@@ -445,7 +445,8 @@ function barf(b: EdBuffer, n: number) {
       const pt = b.pt, gap = j === o + 1 && !isBlank(t.charAt(j)) ? ' ' : '';
       Ed.replaceText(b, j, c + 1, t.charAt(c) + gap + t.slice(j, c));
       b.pt = on ? j : pt >= j ? pt + 1 + gap.length : pt;
-      reach = c + 1;
+      // To the end of the line the element went out on: the line after a trailing comment's newline too.
+      reach = eol(b.rope, c + 1 + gap.length);
     }
     reindent(b, prefixStart(Ed.lexOf(b)!, o), reach);
   }
@@ -582,7 +583,9 @@ function split(b: EdBuffer) {
   if (o === null) return refuse('Not in a list');
   const q = prefixStart(cls, o), c = closeOf(t, cls, o);
   let p0 = p; while (p0 > o + 1 && blankAt(t, cls, p0 - 1)) p0--;
-  if (p0 < p && Ed.inCommentAt(t, cls, p0)) p0++;
+  // The walk back may end in a line comment (on its newline, or in the blanks ending it): the cut goes after that
+  // line, so the new bracket is code, not comment.
+  if (p0 < p && Ed.inCommentAt(t, cls, p0)) p0 = eol(t, p0) + 1;
   let p1 = p; while (p1 < c && isBlank(t.charAt(p1))) p1++;
   const head = t.slice(q, o + 1);
   Ed.replaceText(b, p0, p1, t.charAt(c) + '\n' + head);

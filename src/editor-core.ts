@@ -836,8 +836,10 @@ function deleteText(b: EdBuffer, s: number, e: number) {
   b.modified = true;
   return gone;
 }
-/* Replace [s, e) with str as one edit, keeping point relative to the end of the text when it was after e. */
+/* Replace [s, e) with str as one edit, keeping point relative to the end of the text when it was after e. A
+   read-only buffer refuses before point moves. */
 function replaceText(b: EdBuffer, s: number, e: number, str: string) {
+  if (s !== e || str) checkRO(b);
   const pt = b.pt;
   b.pt = s; deleteText(b, s, e); b.pt = s; insertText(b, str);
   b.pt = pt >= e ? pt - (e - s) + str.length : Math.min(pt, s + str.length);

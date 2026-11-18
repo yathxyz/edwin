@@ -104,6 +104,9 @@ test('barf (<): from the closing bracket, inside, the opening bracket, counts an
   assert.equal(await at('‸(a)', '<'), 'a ‸()');
   // The comments before the last element go out with it; its line stays its own.
   assert.equal(await at('(f a\n   ;; c\n   b‸)', '<'), '(f a‸)\n;; c\nb');
+  // An element with a trailing comment goes out with it, and the line after its newline is indented again.
+  assert.equal(await at('(a ‸b ; c\n) d', '<'), '(a) ‸b ; c\nd');
+  assert.equal(await at('(a b ; c\n‸)', '<'), '(a‸) b ; c\n');
 });
 
 test('raise (M-r) and raise-list (M-R)', async () => {
@@ -143,6 +146,13 @@ test('splice (M-s), split (M-S) and join (M-J)', async () => {
   assert.equal(await at('(f (a ‸b c))', 'M-S M-J'), '(f ‸(a\n    b c))');
   // On a closing bracket split cuts there, before it: the list's second half is empty.
   assert.equal(await at('(f (a b‸))', 'M-S'), '(f (a b)\n   ‸())');
+  // A line comment before the cut, with and without trailing blanks: the first list closes on the line after it,
+  // never inside the comment.
+  assert.equal(await at('(f (a ; c\n   ‸b))', 'M-S'), '(f (a ; c\n    )\n   ‸(b))');
+  assert.equal(await at('(f (a ; c \n   ‸b))', 'M-S'), '(f (a ; c \n    )\n   ‸(b))');
+  assert.equal(await at('(f (a ; c \n   ‸))', 'M-S'), '(f (a ; c \n    )\n   ‸())');
+  assert.equal(await at('(a ; c  \n ‸b)', 'M-S', 'el'), '(a ; c  \n )\n‸(b)');
+  assert.equal(await at('(a #;(z) \n ‸b)', 'M-S', 'clj'), '(a #;(z) \n   )\n‸(b)');
 });
 
 test('an escaped space (?\\ , #\\ , \\ ) is a character, not a blank to trim, before or after a bracket', async () => {
@@ -247,6 +257,24 @@ test('refusals: nothing to act on, a comment, and outside a Lisp buffer', async 
   await ed.keys('C-g');
 });
 
+/* In a read-only buffer each command refuses before anything moves: text and point unchanged, Normal state. */
+test('a read-only buffer refuses every command with buffer-read-only, point unchanged', async () => {
+  const cases: [string, string][] = [
+    ['(x (f (a ‸b) (c d)))', '>'], ['(x (f (a ‸b) (c d)))', '<'], ['(x (f (a ‸b) (c d)))', 'M-r'],
+    ['(x (f (a ‸b) (c d)))', 'M-R'], ['(x (f (a ‸b) (c d)))', 'M-s'], ['(x (f (a ‸b) (c d)))', 'M-S'],
+    ['(x (f (a ‸b) (c d)))', 'M-v'], ['(x (f (a ‸b) (c d)))', 'M-x lispy-clone RET'], ['(x (f (a ‸b) (c d)))', 'M-('],
+    ['(a‸) (b)', 'M-J']];
+  for (const [text, keys] of cases) {
+    const b = await buffer(text);
+    b.readOnly = true;
+    ed.E.echo = '';
+    await press(keys);
+    assert.equal(shown(), text, keys);
+    assert.match(ed.E.echo, /^Buffer is read-only/, keys);
+    assert.equal(stateOf(), 'normal', keys);
+  }
+});
+
 /* A small deterministic generator, so a failure names its seed. */
 function rng(seed: number) { return () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x80000000; }; }
 /* The opening brackets of the Lisp text T, read as DIALECT, left open at its end, innermost last; null when a
@@ -289,7 +317,8 @@ function randomLisp(r: () => number, dialect: string) {
 test('property: every command at random points of random balanced Lisp text, with random counts, keeps it balanced', async () => {
   const keys = ['>', '<', 'M-r', 'M-R', 'M-s', 'M-S', 'M-J', 'M-v', 'M-x lispy-clone RET', 'M-( ESC'];
   let changed = 0, refusals = 0, runs = 0, braces = 0, spaces = 0;
-  for (const seed of [41, 42, 43, 44, 45, 46]) {
+  // 1019 and 1026 reach split after a comment whose piece ends in a blank (Clojure's ` #;(z) `).
+  for (const seed of [41, 42, 43, 44, 45, 46, 1019, 1026]) {
     const r = rng(seed), pick = <T,>(xs: T[]) => xs[Math.floor(r() * xs.length)];
     for (let round = 0; round < 30; round++) {
       const ext = pick(['scm', 'el', 'clj', 'rkt', 'lisp']);
