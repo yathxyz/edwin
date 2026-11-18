@@ -47,6 +47,7 @@
   "scm/gptel.scm",
   "scm/prog.scm",
   "scm/next-error.scm",
-  "scm/lsp.scm"
+  "scm/lsp.scm",
+  "scm/lispy.scm"
  ]
 }

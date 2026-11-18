@@ -1,0 +1,282 @@
+// Structural editing of Lisp code (lang-lispy-structural): scm/lispy.scm's lispy-mode, on in every Lisp buffer, and
+// its commands, slurp, barf, raise, raise-list, splice, split, join, convolute, clone and wrap (src/extras.ts's
+// lispy--edit), each on fixtures by its key in Normal state, each refusal, . and u, and a property: every command at
+// random points of random balanced Lisp text, with random counts, leaves the text balanced.
+// One Edwin per process, so the cases run in order on fresh buffers.
+// Run: node --test test/lispy.test.mts
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { startEdwin } from './headless.mts';
+
+const ed = await startEdwin();
+const ev = (src: string) => ed.eval(src);
+ev('(set! corfu-auto #f)');
+const stateOf = () => (globalThis as typeof globalThis & { EvilCore: { stateOf(b: unknown): string } }).EvilCore.stateOf(ed.E.current);
+let n = 0;
+/* A fresh buffer visiting NAME.EXT holding TEXT, where ‸ marks point (the Normal-state cursor is on the character
+   after it), in Normal state. */
+async function buffer(text: string, ext = 'scm') {
+  if (stateOf() !== 'normal') await ed.keys('ESC');
+  await ed.type(`:e ly${++n}.${ext}\n`);
+  assert.equal(ed.text(), '');
+  const k = text.indexOf('‸');
+  ev(`(insert ${JSON.stringify(text.slice(0, k) + text.slice(k + 1))})`);
+  ed.E.current.pt = k;
+  return ed.E.current;
+}
+/* KEYS typed in Normal state, "M-x NAME RET" among them. */
+async function press(keys: string) {
+  for (const part of keys.split(/(M-x \S+ RET)/)) {
+    const m = /^M-x (\S+) RET$/.exec(part);
+    if (m) { await ed.keys('M-x'); await ed.type(m[1] + '\n'); } else if (part.trim()) await ed.keys(part.trim());
+  }
+}
+const shown = () => { const t = ed.text(), p = ed.point(); return t.slice(0, p) + '‸' + t.slice(p); };
+/* TEXT after KEYS, typed in Normal state, with point shown. */
+async function at(text: string, keys: string, ext = 'scm') {
+  await buffer(text, ext);
+  await press(keys);
+  return shown();
+}
+/* KEYS in TEXT refused with MESSAGE, the text and point unchanged. */
+async function refused(text: string, keys: string, message: string, ext = 'scm') {
+  await buffer(text, ext);
+  ed.E.echo = '';
+  await press(keys);
+  assert.equal(shown(), text, `${keys} in ${JSON.stringify(text)}`);
+  assert.equal(ed.E.echo, message, `${keys} in ${JSON.stringify(text)}`);
+}
+
+test('lispy-mode: on in every Lisp buffer, *scratch* among them, and off elsewhere', async () => {
+  assert.equal(ev('(with-current-buffer "*scratch*" lispy-enabled)'), true);
+  for (const ext of ['scm', 'el', 'clj', 'lisp', 'rkt']) { await buffer('‸', ext); assert.equal(ev('lispy-enabled'), true, ext); }
+  for (const ext of ['txt', 'md', 'py']) { await buffer('‸', ext); assert.equal(ev('lispy-enabled'), false, ext); }
+  await buffer('‸', 'scm');
+  ev('(text-mode)');
+  assert.equal(ev('lispy-enabled'), false);
+  ev('(scheme-mode)');
+  assert.equal(ev('lispy-enabled'), true);
+  assert.equal(ed.L.pr(ev('(key-binding (kbd "M-r"))')), 'lispy-raise-sexp');
+  // Outside a Lisp buffer > and < shift lines, as before.
+  assert.equal(await at('‸a\nb', '> >', 'txt'), '\t‸a\nb'.replace('\t', ' '.repeat(Number(ev('evil-shift-width')))));
+  // Turned off, > and < shift lines again.
+  await buffer('‸(a b)');
+  ev('(lispy-mode -1)');
+  await ed.keys('> >');
+  assert.equal(ed.text(), ' '.repeat(Number(ev('evil-shift-width'))) + '(a b)');
+  // In Visual state they shift the lines of the region, in a Lisp buffer too.
+  const w = ' '.repeat(Number(ev('evil-shift-width')));
+  assert.equal(await at('‸(a b)\n(c d)', 'V j > ESC'), `${w}‸(a b)\n${w}(c d)`);
+  assert.equal(await at(`${w}‸(a b)\n(c d)`, 'V < ESC'), '‸(a b)\n(c d)');
+  // The M- keys reach Visual state through the Normal-state map: they act at point and Visual state stays.
+  assert.equal(await at('(f (a ‸b c))', 'V M-r'), '(f ‸b)');
+  assert.equal(stateOf(), 'visual');
+});
+
+test('slurp (>): from the closing bracket, inside, the opening bracket, counts and comments', async () => {
+  assert.equal(await at('(a b‸) c d', '>'), '(a b c‸) d');
+  assert.equal(await at('(a ‸b) c d', '>'), '(a ‸b c) d');
+  assert.equal(await at('(a ‸b) c d e', '2 >'), '(a ‸b c d) e');
+  assert.equal(await at('(a ‸b) c', '5 >'), '(a ‸b c)');
+  assert.equal(await at('(‸) c', '>'), '(c‸)');
+  assert.equal(await at('(a b‸) (c d)', '>'), '(a b (c d)‸)');
+  assert.equal(await at("(a b‸) 'c", '>'), "(a b 'c‸)");
+  assert.equal(await at('(a b‸) "s )"', '>'), '(a b "s )"‸)');
+  assert.equal(await at('x y ‸(a b) c', '>'), 'x ‸(y a b) c');
+  assert.equal(await at('x y ‸(a b) c', '2 >'), '‸(x y a b) c');
+  assert.equal(await at("x '‸(a b)", '>'), "'‸(x a b)");
+  assert.equal(await at('x ‸()', '>'), '‸(x)');
+  assert.equal(await at('[a‸] b', '>'), '[a b‸]');
+  // What starts its own line goes in on it, indented.
+  assert.equal(await at('(let ((x 1))‸)\n(f x)', '>'), '(let ((x 1))\n  (f x)‸)');
+  assert.equal(await at('(f a‸) ; c\nb', '>'), '(f a ; c\n   b‸)');
+});
+
+test('barf (<): from the closing bracket, inside, the opening bracket, counts and comments', async () => {
+  assert.equal(await at('(a b c‸)', '<'), '(a b‸) c');
+  assert.equal(await at('(a ‸b c)', '<'), '(a ‸b) c');
+  assert.equal(await at('(a b c d‸)', '2 <'), '(a b‸) c d');
+  assert.equal(await at('(a b‸)', '5 <'), '(‸) a b');
+  assert.equal(await at('(a (b c)‸)', '<'), '(a‸) (b c)');
+  assert.equal(await at('‸(a b c)', '<'), 'a ‸(b c)');
+  assert.equal(await at('‸(a b c)', '2 <'), 'a b ‸(c)');
+  assert.equal(await at("'‸(a b)", '<'), "a '‸(b)");
+  assert.equal(await at('‸(a)', '<'), 'a ‸()');
+  // The comments before the last element go out with it; its line stays its own.
+  assert.equal(await at('(f a\n   ;; c\n   b‸)', '<'), '(f a‸)\n;; c\nb');
+});
+
+test('raise (M-r) and raise-list (M-R)', async () => {
+  assert.equal(await at('(f (a ‸b c))', 'M-r'), '(f ‸b)');
+  assert.equal(await at('(f (a ‸b c))', '2 M-r'), '‸b');
+  assert.equal(await at('(f (a b‸c d))', 'M-r'), '(f b‸c)');
+  assert.equal(await at('(f (a ‸(g x) c))', 'M-r'), '(f ‸(g x))');
+  assert.equal(await at('(f (a (g x‸) c))', 'M-r'), '(f (g x‸))');
+  assert.equal(await at('(f (a "s‸t" c))', 'M-r'), '(f "s‸t")');
+  assert.equal(await at("(f '(a ‸'b c))", 'M-r'), "(f '‸'b)");
+  assert.equal(await at('(when t\n  (if a\n      ‸(b c)\n      d))', 'M-r'), '(when t\n  ‸(b c))');
+  assert.equal(await at('(f (a ‸b c))', 'M-R'), '(a ‸b c)');
+  assert.equal(await at('(g (f (a ‸b c)))', '2 M-R'), '(a ‸b c)');
+  assert.equal(await at('(let ((x 1))\n  (when x\n    (f ‸x)))', 'M-R'), '(let ((x 1))\n  (f ‸x))');
+});
+
+test('splice (M-s), split (M-S) and join (M-J)', async () => {
+  assert.equal(await at('(f (a ‸b c))', 'M-s'), '(f a ‸b c)');
+  assert.equal(await at('(f ‸(a b c))', 'M-s'), '(f ‸a b c)');
+  assert.equal(await at('(f (a b c‸))', 'M-s'), '(f a b ‸c)');
+  assert.equal(await at("(f '‸( a b ))", 'M-s'), '(f ‸a b)');
+  assert.equal(await at('(f x‸())', 'M-s'), '(f x‸)');
+  assert.equal(await at('a(‸b)c', 'M-s'), 'a ‸b c');
+  assert.equal(await at('(f (a ‸b c))', 'M-S'), '(f (a)\n   ‸(b c))');
+  assert.equal(await at('(f (a b‸c d))', 'M-S'), '(f (a)\n   ‸(bc d))');
+  assert.equal(await at("(f '(a ‸b))", 'M-S'), "(f '(a)\n   ‸'(b))");
+  assert.equal(await at('(f "ab‸cd")', 'M-S'), '(f "ab"\n   ‸"cd")');
+  assert.equal(await at('(f "ab\\‸"cd")', 'M-S'), '(f "ab\\""\n   ‸"cd")');
+  assert.equal(await at('(a b) ‸(c d)', 'M-J'), '‸(a b c d)');
+  assert.equal(await at('(a b‸) (c d)', 'M-J'), '(a b c d‸)');
+  assert.equal(await at('(a b‸)(c d)', 'M-J'), '(a b c d‸)');
+  assert.equal(await at('(a b‸) ()', 'M-J'), '(a b‸)');
+  assert.equal(await at('(f (a)\n   ‸(b c))', 'M-J'), '(f ‸(a\n    b c))');
+  assert.equal(await at('(f "ab"\n   ‸"cd")', 'M-J'), '(f "ab‸cd")');
+  assert.equal(await at('(f "a‸b" "cd")', 'M-J'), '(f "a‸bcd")');
+  // Split and join are inverses where split leaves the line.
+  assert.equal(await at('(f (a ‸b c))', 'M-S M-J'), '(f ‸(a\n    b c))');
+});
+
+test('convolute (M-v), clone and wrap (M-()', async () => {
+  assert.equal(await at('(a (b ‸(s) c) d)', 'M-v'), '(b ‸(a (s) d) c)');
+  assert.equal(await at('(a (b (s ‸x) c) d)', 'M-v'), '(b ‸(a (s x) d) c)');
+  assert.equal(await at('(let ((x 1))\n  (when x\n    ‸(bar)))', 'M-v'), '(when x\n  ‸(let ((x 1))\n    (bar)))');
+  assert.equal(await at('(f (g ‸(h)))', 'M-v'), '(g ‸(f (h)))');
+  assert.equal(await at('(f (a ‸b))', 'M-x lispy-clone RET'), '(f (a ‸b\n      b))');
+  assert.equal(await at('‸(f x)\n', 'M-x lispy-clone RET'), '‸(f x)\n\n(f x)\n');
+  await buffer('(f ‸(a b))');
+  ev('(lispy-clone 2)');
+  assert.equal(shown(), '(f ‸(a b)\n   (a b)\n   (a b))');
+  assert.equal(await at('(f fo‸o)', 'M-( g'), '(f (g‸ foo))');
+  assert.equal(stateOf(), 'insert');
+  assert.equal(await at('(f fo‸o)', 'M-( g ESC'), '(f (‸g foo))');
+  assert.equal(await at("(f '‸(a))", 'M-( g'), "(f (g‸ '(a)))");
+  assert.equal(await at('(f a ‸"s")', 'M-( g'), '(f a (g‸ "s"))');
+  // A backslash keeps the bracket after it in its atom: Emacs Lisp's a\(b, Clojure's \(.
+  assert.equal(await at('(f ‸a\\(b)', 'M-( g', 'el'), '(f (g‸ a\\(b))');
+  assert.equal(await at('(f ‸\\( x)', 'M-( g', 'clj'), '(f (g‸ \\() x)');
+  assert.equal(await at('(f x‸) \\[', '>', 'clj'), '(f x \\[‸)');
+  // but not one in a comment: the line after `; x \` starts afresh.
+  assert.equal(await at('(f ; x \\\n‸foo)', 'M-( g'), '(f ; x \\\n(g‸ foo))');
+});
+
+test('each command is one undo step and the Normal-state ones repeat with .', async () => {
+  assert.equal(await at('(a ‸b) c d', '> .'), '(a ‸b c d)');
+  assert.equal(await at('(a b c d‸)', '< .'), '(a b‸) c d');
+  await at('(a ‸b) c d', '2 > u');
+  assert.equal(ed.text(), '(a b) c d');
+  await at('(let ((x 1))\n  (when x\n    ‸(bar)))', 'M-v u');
+  assert.equal(ed.text(), '(let ((x 1))\n  (when x\n    (bar)))');
+  assert.equal(await at('(f (g (a ‸b c)))', 'M-r .'), '(f ‸b)');
+  assert.equal(await at('(f (g (a ‸b c)))', 'M-R .'), '(a ‸b c)');
+  assert.equal(await at('(f (g (a ‸b c)))', 'M-s .'), '(f g a ‸b c)');
+  assert.equal(await at('(a b c ‸d)', 'M-S .'), '(a b c)\n‸(d)');
+  assert.equal(await at('(a‸) (b) (c)', 'M-J .'), '(a b c‸)');
+  assert.equal(await at('(x (a (b ‸(s) c) d))', 'M-v .'), '(b ‸(x (a (s) d)) c)');
+  assert.equal(await at('(f ‸x)', 'M-x lispy-clone RET .'), '(f ‸x\n   x\n   x)');
+});
+
+/* Each refusal, text and point unchanged. */
+test('refusals: nothing to act on, a comment, and outside a Lisp buffer', async () => {
+  await refused('a ‸b', '>', 'Not in a list');
+  await refused('(a b‸)', '>', 'Nothing to slurp');
+  await refused('(a b‸) ; c', '>', 'Nothing to slurp');
+  await refused('‸(a b)', '>', 'Nothing to slurp');
+  await refused('a ‸b', '<', 'Not in a list');
+  await refused('(‸)', '<', 'Nothing to barf');
+  await refused('(; c\n ‸)', '<', 'Nothing to barf');
+  await refused('(‸ ; c\n)', '<', 'Nothing to barf');
+  await refused('a ‸b', 'M-r', 'No list to raise out of');
+  await refused('‸a', 'M-r', 'No list to raise out of');
+  await refused('(a)‸ ', 'M-r', 'No expression here');
+  await refused('(a ‸b)', 'M-R', 'No list to raise out of');
+  await refused('a ‸b', 'M-R', 'Not in a list');
+  await refused('a ‸b', 'M-s', 'Not in a list');
+  await refused('a ‸b', 'M-S', 'Not in a list');
+  await refused('(a ; c‸d\n b)', 'M-S', 'Cannot split a comment');
+  await refused('(a ‸b)', 'M-J', 'Nothing to join here');
+  await refused('‸(a b)', 'M-J', 'No list to join with');
+  await refused('x ‸(a b)', 'M-J', 'No list to join with');
+  await refused('(a b‸) x', 'M-J', 'No list to join with');
+  await refused('(a b‸) [c]', 'M-J', 'The lists are of different kinds');
+  await refused('(f "a‸b")', 'M-J', 'Nothing to join here');
+  await refused('(a (‸b))', 'M-v', 'Not enough depth to convolute');
+  await refused('(‸b)', 'M-v', 'Not enough depth to convolute');
+  await refused('‸b', 'M-v', 'Not enough depth to convolute');
+  await refused('(a)‸ ', 'M-x lispy-clone RET', 'No expression here');
+  await refused('(a)‸ ', 'M-(', 'No expression here');
+  assert.equal(stateOf(), 'normal');
+  await refused('(a ‸b c', '>', 'Unbalanced parentheses');
+  await refused('a b‸) c', '>', 'Unbalanced parentheses');
+  await buffer('(a ‸b) c', 'txt');
+  assert.throws(() => ev("(lispy--edit 'slurp 1)"), /Not a Lisp buffer/);
+  assert.equal(shown(), '(a ‸b) c');
+  await buffer('(a ‸b) c');
+  assert.throws(() => ev("(lispy--edit 'nonsense 1)"), /no such edit/);
+});
+
+/* A small deterministic generator, so a failure names its seed. */
+function rng(seed: number) { return () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x80000000; }; }
+/* Whether the Lisp text T, read as DIALECT, is balanced: its brackets never close more than they opened and end closed, and no
+   string, #| comment or #; datum runs on to its end. */
+function balanced(t: string, dialect = 'scheme') {
+  const info: { dirty?: boolean } = {}, cls = ed.Ed.lex(t, info, dialect) as Uint8Array;
+  let d = 0;
+  for (let k = 0; k < t.length; k++) if (cls[k] === ed.Ed.C.PAR) { d += '(['.includes(t[k]) ? 1 : -1; if (d < 0) return false; }
+  return d === 0 && !info.dirty;
+}
+/* A random balanced Lisp text of 24 pieces drawn with R, as test/prog.test.mts draws them: lists and vectors, strings
+   with escapes, character literals, comments, quote prefixes and lists in column 0. */
+const PIECES = ['(a ', '(b ', '[c ', ')', ')', ']', ' "x)y" ', ' "(" ', ' #\\( ', ' #\\) ', ' #\\" ', ' ; )\n', ' ;; "\n',
+  ' #;(z) ', ' #| ( |# ', ' "b\\"c" ', ' w ', 'v', '\n(d ', " '(e) ", " '(", ' `(f ,', '\n', '()', ' ; \\\n'];
+function randomLisp(r: () => number) {
+  let text = '';
+  const open: string[] = [];
+  for (let i = 0; i < 24; i++) {
+    const piece = PIECES[Math.floor(r() * PIECES.length)];
+    if (piece === ')' || piece === ']') { if (open.length) text += open.pop(); continue; }
+    if (!balanced(piece)) open.push(piece.trimStart().replace(/^['`]/, '')[0] === '(' ? ')' : ']');
+    text += piece;
+  }
+  while (open.length) text += open.pop();
+  text += '\n';
+  assert.ok(balanced(text), JSON.stringify(text));
+  return text;
+}
+test('property: every command at random points of random balanced Lisp text, with random counts, keeps it balanced', async () => {
+  const keys = ['>', '<', 'M-r', 'M-R', 'M-s', 'M-S', 'M-J', 'M-v', 'M-x lispy-clone RET', 'M-( ESC'];
+  let changed = 0, refusals = 0, runs = 0;
+  for (const seed of [41, 42, 43, 44, 45, 46]) {
+    const r = rng(seed), pick = <T,>(xs: T[]) => xs[Math.floor(r() * xs.length)];
+    for (let round = 0; round < 30; round++) {
+      const ext = pick(['scm', 'el', 'clj']);
+      await buffer('‸', ext);
+      const dialect = ed.Ed.lispDialect(ed.E.current);
+      let text = randomLisp(r);
+      // The pieces are Scheme's; a text another dialect reads as unbalanced (#| or #\( are not its syntax) is drawn again.
+      while (!balanced(text, dialect)) text = randomLisp(r);
+      ev(`(insert ${JSON.stringify(text)})`);
+      const typed: string[] = [];
+      for (let k = 0; k < 6; k++) {
+        ed.E.current.pt = Math.floor(r() * ed.text().length);
+        const k0 = pick(keys), key = (r() < 0.3 && !k0.startsWith('M-x') ? `${1 + Math.floor(r() * 3)} ` : '') + k0, before = ed.text();
+        typed.push(`${ed.point()}:${key}`);
+        ed.E.echo = '';
+        await press(key);
+        runs++;
+        if (ed.text() !== before) changed++; else if (ed.E.echo) refusals++;
+        assert.ok(balanced(ed.text(), dialect), `seed ${seed} round ${round} (${ext}): ${typed.join(' ')} from ${JSON.stringify(text)} gave ${JSON.stringify(ed.text())}`);
+        assert.equal(stateOf(), 'normal', typed.join(' '));
+      }
+    }
+  }
+  console.log(`lispy property: ${runs} commands, ${changed} changed the text, ${refusals} refused`);
+  assert.ok(changed >= 500, `${changed} of ${runs} changed the text`);
+  assert.ok(refusals >= 50, `${refusals} refused`);
+});
