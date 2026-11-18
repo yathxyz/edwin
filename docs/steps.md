@@ -7628,7 +7628,7 @@ lang-evil-minor-maps): lispy's structural commands, with the keys the owner's Em
   Each refusal and scan-error site made not to signal fails the suite (23 mutations: the 17 `refuse` calls, `Not
   a Lisp buffer` among them, convolute's `deep` and its 3 calls, `closeOf`'s and `openOf`'s scan errors), and so does
   taking out `|| b.minibuf`, any of the escape checks in the blank trims (`spaceAt`, `blankAt`, `escapedBlank`
-  at their 8 sites; the sites where an escaped blank cannot occur use plain `isBlank`), or split's own case for
+  at their 8 sites; the walks where an escaped blank cannot change the result use plain `isBlank`), or split's own case for
   the closing bracket; the new tests and the property fail on the code before the escape fix. So does taking out
   the core change, its comment guard, the step back over an escape in the
   expression at point, or the Visual-state binding. Also passed: `edwin-prog` (76),
