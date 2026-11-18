@@ -141,6 +141,24 @@ test('splice (M-s), split (M-S) and join (M-J)', async () => {
   assert.equal(await at('(f "a‸b" "cd")', 'M-J'), '(f "a‸bcd")');
   // Split and join are inverses where split leaves the line.
   assert.equal(await at('(f (a ‸b c))', 'M-S M-J'), '(f ‸(a\n    b c))');
+  // On a closing bracket split cuts there, before it: the list's second half is empty.
+  assert.equal(await at('(f (a b‸))', 'M-S'), '(f (a b)\n   ‸())');
+});
+
+test('an escaped space (?\\ , #\\ , \\ ) is a character, not a blank to trim, before or after a bracket', async () => {
+  for (const [ext, ch] of [['el', '?\\ '], ['scm', '#\\ '], ['clj', '\\ ']]) {
+    assert.equal(await at(`(f ‸(a ${ch}))`, 'M-s', ext), `(f ‸a ${ch})`, ext);
+    assert.equal(await at(`(f ${ch} ‸())`, '>', ext), `(f ‸(${ch}))`, ext);
+    assert.equal(await at(`(f ${ch}‸(a))`, '>', ext), `(f ‸(${ch} a))`, ext);
+    assert.equal(await at(`(f ${ch}‸(a))`, 'M-s', ext), `(f ${ch} ‸a)`, ext);
+    assert.equal(await at(`(f (‸a ${ch})b)`, 'M-s', ext), `(f ‸a ${ch} b)`, ext);
+    assert.equal(await at(`(f (a ${ch} ‸b))`, 'M-S', ext), `(f (a ${ch})\n   ‸(b))`, ext);
+    assert.equal(await at(`(f (a ${ch} ‸b))`, '<', ext), `(f (a ${ch}) ‸b)`, ext);
+    assert.equal(await at(`(f ‸(${ch}))`, '<', ext), `(f ${ch} ‸())`, ext);
+  }
+  // The trims at a list's end keep the newline that ends a comment.
+  assert.equal(await at('(f ‸(a ; c\n   ))', 'M-s'), '(f ‸a ; c\n)');
+  assert.equal(await at('(f x ; c\n   ‸())', '>'), '(f ‸(x ; c\n    ))');
 });
 
 test('convolute (M-v), clone and wrap (M-()', async () => {
@@ -219,48 +237,67 @@ test('refusals: nothing to act on, a comment, and outside a Lisp buffer', async 
   assert.equal(shown(), '(a ‸b) c');
   await buffer('(a ‸b) c');
   assert.throws(() => ev("(lispy--edit 'nonsense 1)"), /no such edit/);
+  // The minibuffer's mode reads as Scheme, but it is not a Lisp buffer to edit.
+  await ed.keys('M-x');
+  assert.equal(ed.E.current.minibuf, true);
+  ev('(insert "(a b) c")');
+  ed.E.current.pt = 2;
+  assert.throws(() => ev("(lispy--edit 'slurp 1)"), /Not a Lisp buffer/);
+  assert.equal(ed.text(), '(a b) c');
+  await ed.keys('C-g');
 });
 
 /* A small deterministic generator, so a failure names its seed. */
 function rng(seed: number) { return () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x80000000; }; }
-/* Whether the Lisp text T, read as DIALECT, is balanced: its brackets never close more than they opened and end closed, and no
-   string, #| comment or #; datum runs on to its end. */
-function balanced(t: string, dialect = 'scheme') {
-  const info: { dirty?: boolean } = {}, cls = ed.Ed.lex(t, info, dialect) as Uint8Array;
-  let d = 0;
-  for (let k = 0; k < t.length; k++) if (cls[k] === ed.Ed.C.PAR) { d += '(['.includes(t[k]) ? 1 : -1; if (d < 0) return false; }
-  return d === 0 && !info.dirty;
-}
-/* A random balanced Lisp text of 24 pieces drawn with R, as test/prog.test.mts draws them: lists and vectors, strings
-   with escapes, character literals, comments, quote prefixes and lists in column 0. */
-const PIECES = ['(a ', '(b ', '[c ', ')', ')', ']', ' "x)y" ', ' "(" ', ' #\\( ', ' #\\) ', ' #\\" ', ' ; )\n', ' ;; "\n',
-  ' #;(z) ', ' #| ( |# ', ' "b\\"c" ', ' w ', 'v', '\n(d ', " '(e) ", " '(", ' `(f ,', '\n', '()', ' ; \\\n'];
-function randomLisp(r: () => number) {
-  let text = '';
-  const open: string[] = [];
-  for (let i = 0; i < 24; i++) {
-    const piece = PIECES[Math.floor(r() * PIECES.length)];
-    if (piece === ')' || piece === ']') { if (open.length) text += open.pop(); continue; }
-    if (!balanced(piece)) open.push(piece.trimStart().replace(/^['`]/, '')[0] === '(' ? ')' : ']');
-    text += piece;
+/* The opening brackets of the Lisp text T, read as DIALECT, left open at its end, innermost last; null when a
+   bracket closes one of another kind or none, or a string, #| comment or #; datum runs on to the end. */
+const CLOSER: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
+function openers(t: string, dialect: string) {
+  const info: { dirty?: boolean } = {}, cls = ed.Ed.lex(t, info, dialect) as Uint8Array, open: string[] = [];
+  for (let k = 0; k < t.length; k++) {
+    if (cls[k] !== ed.Ed.C.PAR) continue;
+    if (CLOSER[t[k]]) open.push(t[k]); else if (CLOSER[open.pop() ?? ''] !== t[k]) return null;
   }
-  while (open.length) text += open.pop();
+  return info.dirty ? null : open;
+}
+/* Whether the Lisp text T, read as DIALECT, is balanced: every bracket closed by one of its kind. */
+const balanced = (t: string, dialect: string) => openers(t, dialect)?.length === 0;
+/* A random balanced Lisp text of 24 pieces drawn with R, as test/prog.test.mts draws them: lists, vectors and
+   Clojure's maps and sets, strings with escapes, character literals (escaped spaces among them), comments, quote
+   prefixes and lists in column 0. A piece DIALECT reads as leaving the text unbalanced is left out; CLOSE closes
+   the innermost list open, on a new line when a comment (Clojure reads #; as one) runs to the end of this one. */
+const CLOSE = ')';
+const PIECES = ['(a ', '(b ', '[c ', '{k ', '#{s ', CLOSE, CLOSE, CLOSE, ' "x)y" ', ' "(" ', ' #\\( ', ' #\\) ', ' #\\" ',
+  ' ?\\  ', ' #\\  ', ' \\  ', ' ; )\n', ' ;; "\n', ' #;(z) ', ' #| ( |# ', ' "b\\"c" ', ' w ', 'v', '\n(d ', " '(e) ",
+  " '(", ' `(f ,', '\n', '()', ' ; \\\n'];
+function randomLisp(r: () => number, dialect: string) {
+  let text = '';
+  const close = (open: string[]) => {
+    const c = CLOSER[open[open.length - 1]];
+    text += openers(text + c, dialect)?.length === open.length - 1 ? c : '\n' + c;
+  };
+  for (let i = 0; i < 24; i++) {
+    const piece = PIECES[Math.floor(r() * PIECES.length)], open = openers(text, dialect)!;
+    if (piece === CLOSE) { if (open.length) close(open); }
+    else if (openers(text + piece, dialect)) text += piece;
+  }
+  for (let open = openers(text, dialect)!; open.length; open = openers(text, dialect)!) close(open);
   text += '\n';
-  assert.ok(balanced(text), JSON.stringify(text));
+  assert.ok(balanced(text, dialect), JSON.stringify(text));
   return text;
 }
 test('property: every command at random points of random balanced Lisp text, with random counts, keeps it balanced', async () => {
   const keys = ['>', '<', 'M-r', 'M-R', 'M-s', 'M-S', 'M-J', 'M-v', 'M-x lispy-clone RET', 'M-( ESC'];
-  let changed = 0, refusals = 0, runs = 0;
+  let changed = 0, refusals = 0, runs = 0, braces = 0, spaces = 0;
   for (const seed of [41, 42, 43, 44, 45, 46]) {
     const r = rng(seed), pick = <T,>(xs: T[]) => xs[Math.floor(r() * xs.length)];
     for (let round = 0; round < 30; round++) {
-      const ext = pick(['scm', 'el', 'clj']);
+      const ext = pick(['scm', 'el', 'clj', 'rkt', 'lisp']);
       await buffer('‸', ext);
-      const dialect = ed.Ed.lispDialect(ed.E.current);
-      let text = randomLisp(r);
-      // The pieces are Scheme's; a text another dialect reads as unbalanced (#| or #\( are not its syntax) is drawn again.
-      while (!balanced(text, dialect)) text = randomLisp(r);
+      const dialect = ed.Ed.lispDialect(ed.E.current), text = randomLisp(r, dialect), cls = ed.Ed.lex(text, {}, dialect) as Uint8Array;
+      // How many texts hold Clojure's { } and #{ } as brackets, and an escaped space (?\ , #\  or \ ) as code.
+      if ([...text].some((c, k) => c === '{' && cls[k] === ed.Ed.C.PAR)) braces++;
+      if ([...text].some((c, k) => c === ' ' && cls[k] !== ed.Ed.C.CMT && ed.Ed.escapingAt(text, cls, k - 1))) spaces++;
       ev(`(insert ${JSON.stringify(text)})`);
       const typed: string[] = [];
       for (let k = 0; k < 6; k++) {
@@ -276,7 +313,8 @@ test('property: every command at random points of random balanced Lisp text, wit
       }
     }
   }
-  console.log(`lispy property: ${runs} commands, ${changed} changed the text, ${refusals} refused`);
+  console.log(`lispy property: ${runs} commands, ${changed} changed the text, ${refusals} refused; ${braces} texts with { }, ${spaces} with an escaped space`);
   assert.ok(changed >= 500, `${changed} of ${runs} changed the text`);
   assert.ok(refusals >= 50, `${refusals} refused`);
+  assert.ok(braces >= 10 && spaces >= 50, `${braces} texts with { }, ${spaces} with an escaped space`);
 });

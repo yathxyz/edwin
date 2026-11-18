@@ -7574,8 +7574,14 @@ lang-evil-minor-maps): lispy's structural commands, with the keys the owner's Em
   - **splice**: the list whose bracket the cursor is on, or the list around it, loses its brackets, its quote
     prefixes and the blanks just inside; a blank is put where code would otherwise run together (`a(b)c` gives
     `a b c`). From the opening bracket the cursor goes to the first element, from the closing one to the last.
+  - **Escaped blanks.** The space of a character literal (Emacs Lisp's `?\ `, Scheme's `#\ `, Clojure's `\ `) is
+    code: splice, slurp, barf and split, which trim the blanks at a list's end or at a cut, keep it, so the bracket
+    put after it never joins the literal (`(f (a ?\ ))` spliced gives `(f a ?\ )`, not `(f a ?\)`), and they put
+    a blank after it as after any atom (`(f ?\ (a))` slurped from the opening bracket gives `(f (?\  a))`). The
+    trims at a list's end take spaces and tabs only, so the newline ending a comment stays.
   - **split**: the list around the cursor becomes two before the expression at the cursor (from the middle of an
-    atom, before the atom), the second on the next line with the same quote prefixes and bracket; in a string, the
+    atom, before the atom; on the closing bracket, before it, the second list empty), the second on the next line
+    with the same quote prefixes and bracket; in a string, the
     string becomes two. **join**: on an opening bracket, the list with the expression before it; on a closing
     bracket, with the one after it; in a string, with the string before it, or else after it, when only blanks lie
     between. Only the two brackets in the middle go (the second list's quote prefix stays, as lispy-join leaves it).
@@ -7608,15 +7614,23 @@ lang-evil-minor-maps): lispy's structural commands, with the keys the owner's Em
 - **Not in it:** lispy's special keys (one-letter commands at a bracket), drag (`M-j`, `M-k`), `M-t`, the
   `additional-insert` keys (`M-i`, `M-a`, `M-o`, `M-O`), Visual-state and Insert-state forms of these commands,
   lispyville's operators (lang-lispy-operators), and wrapping in `[ ]` or `{ }`.
-- **Checked by** `nix build .#checks.x86_64-linux.edwin-lispy`, a new suite (test/lispy.test.mts, 9 tests): the mode
+- **Checked by** `nix build .#checks.x86_64-linux.edwin-lispy`, a new suite (test/lispy.test.mts, 10 tests): the mode
   on in .scm, .el, .clj, .lisp, .rkt and *scratch*, off in .txt, .md and .py and after a change to text-mode;
   `>>` shifting with the mode off, Visual `>` and `<` shifting lines and Visual `M-r` acting at point; each command
   by its key on fixtures, with text and point, counts, comments, quote prefixes, strings, vectors and escaped
-  brackets (and a backslash at the end of a comment, which escapes nothing); `.` after each command but wrap, and
-  `u`; each refusal with text and point unchanged; and a property: 1080 commands, random keys with random counts
-  at random points of random balanced Scheme, Emacs Lisp and Clojure texts (6 seeds, 30 texts each), every
-  result balanced as its dialect reads it (593 changed the text, 467 refused). Each of the 23 refusal and scan-error sites, its guard taken out,
-  fails the suite; so does taking out the core change, its comment guard, the step back over an escape in the
+  brackets (and a backslash at the end of a comment, which escapes nothing); escaped-space literals in .el, .scm and
+  .clj before and after brackets under splice, slurp, barf and split, and a comment's newline kept at a list's end;
+  `.` after each command but wrap, and `u`; each refusal with text and point unchanged, `Not a Lisp buffer` in
+  the minibuffer among them; and a property: 1080 commands, random keys with random counts at random points of
+  random balanced Scheme, Emacs Lisp, Clojure, Racket and Common Lisp texts (6 seeds, 30 texts each; 28 of them
+  with Clojure's `{ }` or `#{ }` read as brackets, 166 with an escaped-space literal, both asserted), every result
+  balanced as its dialect reads it, each bracket closed by one of its kind (612 changed the text, 461 refused).
+  Each refusal and scan-error site made not to signal fails the suite (23 mutations: the 17 `refuse` calls, `Not
+  a Lisp buffer` among them, convolute's `deep` and its 3 calls, `closeOf`'s and `openOf`'s scan errors), and so does
+  taking out `|| b.minibuf`, any of the escape checks in the blank trims (`spaceAt`, `blankAt`, `escapedBlank`
+  at their 8 sites; the sites where an escaped blank cannot occur use plain `isBlank`), or split's own case for
+  the closing bracket; the new tests and the property fail on the code before the escape fix. So does taking out
+  the core change, its comment guard, the step back over an escape in the
   expression at point, or the Visual-state binding. Also passed: `edwin-prog` (76),
   `edwin-structural` (219), `edwin-scheme` (38), `edwin-headless` (21, its list of shipped Scheme now naming
   lispy), `edwin-typecheck`, `nix build .#edwin` (unit 41 and 3 ignored, `tests/gui.rs` 5 and 1 ignored,

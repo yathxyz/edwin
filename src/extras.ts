@@ -350,9 +350,10 @@ function sexpAt(t: EdText, cls: ArrayLike<number>, p: number): [number, number] 
   const a = Ed.backwardSexp(t, cls, e);
   return a === null ? null : [a, e];
 }
-const blanks = /^[ \t]*/, trailingBlanks = /[ \t]*$/;
-/* Whether two pieces of code put side by side would run together into one atom. */
-const runTogether = (l: string, r: string) => /[^\s([{'`,@#]$/.test(l) && /^[^\s)\]}]/.test(r);
+const blanks = /^[ \t]*/;
+/* Whether two pieces of code put side by side would run together into one atom; ESC when L ends in an escaped
+   blank (the space of Emacs Lisp's ?\ , Scheme's #\  or Clojure's \ ), which is code, not a blank. */
+const runTogether = (l: string, r: string, esc = false) => (esc || /[^\s([{'`,@#]$/.test(l)) && /^[^\s)\]}]/.test(r);
 /* Indent again, as Lisp, each line that starts after S and before E, but blank ones; point stays on its character
    (or goes to the first non-blank when it was in the indentation). */
 function reindent(b: EdBuffer, s: number, e: number) {
@@ -370,6 +371,12 @@ function reindent(b: EdBuffer, s: number, e: number) {
   b.pt = pt;
 }
 const isBlank = (c: string) => c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f';
+/* Whether the character at K is an escaped blank: the space of ?\  or #\ , a character literal's, which an edit
+   trimming blanks keeps, or the bracket put after it would join the literal. blankAt: a blank that is not;
+   spaceAt: a space or tab that is not (the trims that keep the newline ending a comment). */
+const escapedBlank = (t: EdText, cls: ArrayLike<number>, k: number) => k > 0 && isBlank(t.charAt(k)) && Ed.escapingAt(t, cls, k - 1);
+const blankAt = (t: EdText, cls: ArrayLike<number>, k: number) => isBlank(t.charAt(k)) && !escapedBlank(t, cls, k);
+const spaceAt = (t: EdText, cls: ArrayLike<number>, k: number) => (t.charAt(k) === ' ' || t.charAt(k) === '\t') && !escapedBlank(t, cls, k);
 /* The end of the list that opens at O, in the buffer as it is now. */
 const listEnd = (b: EdBuffer, o: number) => closeOf(b.rope, Ed.lexOf(b)!, o) + 1;
 /* The list a slurp or barf acts on: the one whose bracket the cursor is on, else the one around it. */
@@ -389,8 +396,9 @@ function slurp(b: EdBuffer, n: number) {
     if (front) {
       const s = Ed.backwardSexp(t, cls, q);
       if (s === null) break;
-      let mid = t.slice(s, q);
-      if (c === o + 1) mid = mid.replace(trailingBlanks, ''); else if (!isBlank(mid.charAt(mid.length - 1))) mid += ' ';
+      let me = q;
+      if (c === o + 1) while (me > s && spaceAt(t, cls, me - 1)) me--;
+      const mid = t.slice(s, me) + (c !== o + 1 && !blankAt(t, cls, q - 1) ? ' ' : '');
       const head = t.slice(q, o + 1);
       Ed.replaceText(b, s, o + 1, head + mid);
       o = s + head.length - 1; b.pt = o;
@@ -420,7 +428,7 @@ function barf(b: EdBuffer, n: number) {
       if (fe === null) break;
       let k = fe; while (k < c && isBlank(t.charAt(k))) k++;
       let first = t.slice(o + 1, k).replace(/^\s*/, '');
-      if (!isBlank(first.charAt(first.length - 1))) first += ' ';
+      if (!blankAt(t, cls, k - 1)) first += ' ';
       const head = t.slice(q, o + 1);
       Ed.replaceText(b, q, k, first + head);
       o = q + first.length + head.length - 1; b.pt = o;
@@ -430,7 +438,7 @@ function barf(b: EdBuffer, n: number) {
       if (ls === null) break;
       let j = ls;
       for (;;) {
-        while (j > o + 1 && isBlank(t.charAt(j - 1))) j--;
+        while (j > o + 1 && blankAt(t, cls, j - 1)) j--;
         if (j > o + 1 && cls[j - 1] === LC.CMT) { while (j > o + 1 && cls[j - 1] === LC.CMT) j--; continue; }
         break;
       }
@@ -467,9 +475,11 @@ function splice(b: EdBuffer) {
   const t = b.rope, cls = Ed.lexOf(b)!, p = b.pt;
   const o = openAt(t, cls, p) ? p : closeAt(t, cls, p) ? openOf(t, cls, p) : listAround(t, cls, p);
   if (o === null) return refuse('Not in a list');
-  const q = prefixStart(cls, o), c = closeOf(t, cls, o), raw = t.slice(o + 1, c), lead = blanks.exec(raw)![0].length;
-  const inner = raw.slice(lead).replace(trailingBlanks, ''), l = t.charAt(q - 1), r = t.charAt(c + 1);
-  const gl = runTogether(l, inner || r) ? ' ' : '', gr = inner && runTogether(inner, r) ? ' ' : '';
+  const q = prefixStart(cls, o), c = closeOf(t, cls, o), lead = blanks.exec(t.slice(o + 1, c))![0].length;
+  let ie = c; while (ie > o + 1 + lead && spaceAt(t, cls, ie - 1)) ie--;
+  const inner = t.slice(o + 1 + lead, ie), l = t.charAt(q - 1), r = t.charAt(c + 1);
+  const gl = runTogether(l, inner || r, escapedBlank(t, cls, q - 1)) ? ' ' : '';
+  const gr = inner && runTogether(inner, r, escapedBlank(t, cls, ie - 1)) ? ' ' : '';
   Ed.replaceText(b, q, c + 1, gl + inner + gr);
   const from = q + gl.length, last = from + Math.max(0, inner.length - 1);
   b.pt = p === o ? from : p === c ? last : Math.min(Math.max(from, from + p - (o + 1) - lead), last);
@@ -571,7 +581,7 @@ function split(b: EdBuffer) {
   const o = listAround(t, cls, p);
   if (o === null) return refuse('Not in a list');
   const q = prefixStart(cls, o), c = closeOf(t, cls, o);
-  let p0 = p; while (p0 > o + 1 && isBlank(t.charAt(p0 - 1))) p0--;
+  let p0 = p; while (p0 > o + 1 && blankAt(t, cls, p0 - 1)) p0--;
   if (p0 < p && Ed.inCommentAt(t, cls, p0)) p0++;
   let p1 = p; while (p1 < c && isBlank(t.charAt(p1))) p1++;
   const head = t.slice(q, o + 1);
