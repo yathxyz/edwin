@@ -324,6 +324,14 @@ const openAt = (t: EdText, cls: ArrayLike<number>, k: number) => k >= 0 && k < t
 const closeAt = (t: EdText, cls: ArrayLike<number>, k: number) => k >= 0 && k < t.length && cls[k] === LC.PAR && !isOpenCh(t.charAt(k));
 /* The start of the quote prefixes (' ` , @ #) before K. */
 const prefixStart = (cls: ArrayLike<number>, k: number) => { while (k > 0 && cls[k - 1] === LC.QUO) k--; return k; };
+/* The start of the # prefix that belongs to the bracket at O, O when it has none: from the last # in the quote
+   prefixes before it (#( #'( #s( #?( #?@( #{), which the reader takes with the bracket as one token. The quotes
+   before that # (' ` , ,@) stand apart, as before an atom. No edit parts a bracket from its #: what it put after a
+   lone # would read as another token (##( #| #_ #; #c). */
+function bracketStart(t: EdText, cls: ArrayLike<number>, o: number) {
+  for (let k = o - 1; k >= 0 && cls[k] === LC.QUO; k--) if (t.charAt(k) === '#') return k;
+  return o;
+}
 const scanFail = (): never => signal('scan-error');
 const refuse = (msg: string): never => signal('user-error', msg);
 /* The closing bracket of the list that opens at O; the opening bracket of the one that closes at C. */
@@ -352,8 +360,11 @@ function sexpAt(t: EdText, cls: ArrayLike<number>, p: number): [number, number] 
 }
 const blanks = /^[ \t]*/;
 /* Whether two pieces of code put side by side would run together into one atom; ESC when L ends in an escaped
-   blank (the space of Emacs Lisp's ?\ , Scheme's #\  or Clojure's \ ), which is code, not a blank. */
-const runTogether = (l: string, r: string, esc = false) => (esc || /[^\s([{'`,@#]$/.test(l)) && /^[^\s)\]}]/.test(r);
+   blank (the space of Emacs Lisp's ?\ , Scheme's #\  or Clojure's \ ), which is code, not a blank. A quote
+   character ending L runs on as well: splice takes a list's quote prefixes away with its brackets, so one left
+   before them belongs to an atom (a#, ?', or #?@ where the dialect reads that as an atom), which what came after
+   would join (#?@#| opens no comment). */
+const runTogether = (l: string, r: string, esc = false) => (esc || /[^\s([{]$/.test(l)) && /^[^\s)\]}]/.test(r);
 /* Indent again, as Lisp, each line that starts after S and before E, but blank ones; point stays on its character
    (or goes to the first non-blank when it was in the indentation). */
 function reindent(b: EdBuffer, s: number, e: number) {
@@ -462,9 +473,11 @@ function raise(b: EdBuffer, n: number, list: boolean) {
   for (; done < n; done++) {
     const t = b.rope, cls = Ed.lexOf(b)!, o = listAround(t, cls, s);
     if (o === null) break;
-    const e = Ed.forwardSexp(t, cls, s)!, c = closeOf(t, cls, o), text = t.slice(s, e), off = Math.max(0, b.pt - s);
-    Ed.replaceText(b, o, c + 1, text);
-    s = o; b.pt = s + off;
+    const e = Ed.forwardSexp(t, cls, s)!, c = closeOf(t, cls, o), text = t.slice(s, e), h = bracketStart(t, cls, o);
+    const off = Math.max(0, b.pt - s);
+    // The list goes from its bracket's # on; its other quote prefixes stay, as lispy-raise-sexp keeps them.
+    Ed.replaceText(b, h, c + 1, text);
+    s = h; b.pt = s + off;
     reindent(b, s, s + text.length);
   }
   if (!done) refuse('No list to raise out of');
@@ -530,7 +543,8 @@ function clone(b: EdBuffer, n: number) {
 const joint = (mid: string, empty: boolean) => (/^\s*$/.test(mid) ? (empty ? '' : mid || ' ') : mid);
 /* Join (lispy-join): on an opening bracket, the list with the one before it; on a closing bracket, with the one
    after it; in a string, the string with the one before it, or else after it, when only blanks lie between. The
-   first list's opening bracket and the second's closing one stay, so both must be of one kind. The cursor goes to
+   first list's opening bracket and the second's closing one stay, so both must be of one kind with one # prefix
+   (a list does not join a vector, #( or #{), checked before anything changes. The cursor goes to
    the joined list's bracket on its side, or stays on its character in a string. */
 function join(b: EdBuffer) {
   const t = b.rope, cls = Ed.lexOf(b)!, p = b.pt, str = Ed.stringAt(t, cls, p);
@@ -551,13 +565,13 @@ function join(b: EdBuffer) {
     o1 = openOf(t, cls, e - 1); c1 = e - 1; o2 = p;
   } else if (closeAt(t, cls, p)) {
     const e = Ed.forwardSexp(t, cls, p + 1);
-    let s = e === null ? null : Ed.backwardSexp(t, cls, e);
-    if (s !== null) while (cls[s] === LC.QUO) s++;
-    if (s === null || !openAt(t, cls, s)) return refuse('No list to join with');
-    o1 = openOf(t, cls, p); c1 = p; o2 = s;
+    if (e === null || !closeAt(t, cls, e - 1)) return refuse('No list to join with');
+    o1 = openOf(t, cls, p); c1 = p; o2 = openOf(t, cls, e - 1);
   } else return refuse('Nothing to join here');
-  if (t.charAt(o1) !== t.charAt(o2)) return refuse('The lists are of different kinds');
-  const empty = c1 === o1 + 1 || closeAt(t, cls, o2 + 1), mid = joint(t.slice(c1 + 1, o2), empty);
+  const h1 = bracketStart(t, cls, o1), h2 = bracketStart(t, cls, o2);
+  if (t.slice(h1, o1 + 1) !== t.slice(h2, o2 + 1)) return refuse('The lists are of different kinds');
+  // The second list's # goes with its bracket; its other quote prefixes stay, before its first element.
+  const empty = c1 === o1 + 1 || closeAt(t, cls, o2 + 1), mid = joint(t.slice(c1 + 1, h2), empty);
   Ed.replaceText(b, c1, o2 + 1, mid);
   const end = listEnd(b, o1);
   b.pt = p === o2 ? o1 : end - 1;
@@ -603,6 +617,7 @@ changing nothing, outside a Lisp buffer and where OP has nothing to act on.`, ([
   if (!Ed.isLisp(b) || b.minibuf) refuse('Not a Lisp buffer');
   const count = typeof n === 'number' && Number.isInteger(n) && n > 0 ? n : 1;
   LISPY[name](b, count);
+  b.pt = Math.min(Math.max(b.pt, 0), b.rope.length);
   return false;
 });
 /* ---------- paragraphs, centred view, bookmarks ---------- */

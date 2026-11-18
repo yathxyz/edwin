@@ -1,7 +1,8 @@
 // Structural editing of Lisp code (lang-lispy-structural): scm/lispy.scm's lispy-mode, on in every Lisp buffer, and
 // its commands, slurp, barf, raise, raise-list, splice, split, join, convolute, clone and wrap (src/extras.ts's
 // lispy--edit), each on fixtures by its key in Normal state, each refusal, . and u, and a property: every command at
-// random points of random balanced Lisp text, with random counts, leaves the text balanced.
+// random points of random balanced Lisp text, with random counts, leaves the text balanced or refuses, changing
+// nothing, and leaves point in the buffer.
 // One Edwin per process, so the cases run in order on fresh buffers.
 // Run: node --test test/lispy.test.mts
 import { test } from 'node:test';
@@ -210,6 +211,69 @@ test('each command is one undo step and the Normal-state ones repeat with .', as
   assert.equal(await at('(f ‸x)', 'M-x lispy-clone RET .'), '(f ‸x\n   x\n   x)');
 });
 
+/* A # right before a bracket (#( #'( #s( #?( #{) is part of the bracket's token: raise replaces a list from its #
+   and the raised form keeps its own, join takes only lists of one bracket and one #, and no edit leaves a lone #
+   before what it put there (##( #| #_). The other quote prefixes (' ` , ,@) stand apart, as before an atom. */
+test('a # before a bracket goes with the bracket: raise, raise-list with counts, join', async () => {
+  for (const ext of ['scm', 'clj', 'el']) {
+    assert.equal(await at('(x #(a #(b ‸c)))', 'M-r', ext), '(x #(a ‸c))', ext);
+    assert.equal(await at('(x #(a #(b ‸c)))', 'M-R', ext), '(x #(b ‸c))', ext);
+    assert.equal(await at('(f #(a ‸|p|))', 'M-r', ext), '(f ‸|p|)', ext);
+    assert.equal(await at('(f (g #(a #(b c d e ‸f))) h)', '2 M-r', ext), '(f (g ‸f) h)', ext);
+    assert.equal(await at('(f (g #(a #(b c d e ‸f))) h)', '3 M-r', ext), '(f ‸f h)', ext);
+    assert.equal(await at('(f (g #(a #(b c d e ‸f))) h)', '2 M-R', ext), '(f #(b c d e ‸f) h)', ext);
+    assert.equal(await at('(f (g #(a #(b c d e ‸f))) h)', '3 M-R', ext), '#(b c d e ‸f)', ext);
+    assert.equal(await at('(y #(x #(a ‸b)))', '2 M-R', ext), '#(a ‸b)', ext);
+    assert.equal(await at('(y #(x #(a ‸b)))', '2 M-r', ext), '(y ‸b)', ext);
+    // The quotes before the # stay, as before a list without one.
+    assert.equal(await at("(f '#(a ‸b))", 'M-r', ext), "(f '‸b)", ext);
+    assert.equal(await at('`(f ,@#(a ‸b))', 'M-r', ext), '`(f ,@‸b)', ext);
+    assert.equal(await at('#(a b) #‸(c d)', 'M-J', ext), '#‸(a b c d)', ext);
+    assert.equal(await at('#(a b‸) #(c d)', 'M-J', ext), '#(a b c d‸)', ext);
+    assert.equal(await at('#(a b‸) #(|p| d)', 'M-J', ext), '#(a b |p| d‸)', ext);
+    assert.equal(await at("#(a b‸) '#(c d)", 'M-J', ext), "#(a b 'c d‸)", ext);
+  }
+  // Clojure's fn literal and set, Emacs Lisp's #' and #s.
+  assert.equal(await at('(filter #(contains? ‸#{:a :b} %) xs)', 'M-r', 'clj'), '(filter ‸#{:a :b} xs)');
+  assert.equal(await at('(f #{#{:a ‸:b}})', 'M-R', 'clj'), '(f #{:a ‸:b})');
+  assert.equal(await at('(f #{:a ‸:b})', 'M-r', 'clj'), '(f ‸:b)');
+  assert.equal(await at('(f #?(:clj ‸a :cljs b))', 'M-r', 'clj'), '(f ‸a)');
+  assert.equal(await at('#{a‸} #{b}', 'M-J', 'clj'), '#{a b‸}');
+  assert.equal(await at("(mapcar #'(lambda ‸(x) x) l)", 'M-r', 'el'), '(mapcar ‸(x) l)');
+  assert.equal(await at("(f #'(a ‸b))", 'M-r', 'el'), '(f ‸b)');
+  assert.equal(await at("#'(a‸) #'(b)", 'M-J', 'el'), "#'(a b‸)");
+  assert.equal(await at('(f #s(a ‸b))', 'M-r', 'el'), '(f ‸b)');
+  // The other commands move the # with its bracket.
+  assert.equal(await at('(f x #‸(a b))', 'M-s'), '(f x ‸a b)');
+  assert.equal(await at('(f #(a ‸b))', 'M-S'), '(f #(a)\n   ‸#(b))');
+  assert.equal(await at('x #‸(a)', '>'), '#‸(x a)');
+  assert.equal(await at('#‸(|p| a)', '<'), '|p| #‸(a)');
+  assert.equal(await at('(a #(b #‸(s) c) d)', 'M-v'), '#(b ‸(a #(s) d) c)');
+});
+
+/* Two the widened property found: an atom right after a block comment starts after it (the comment's |# is no
+   delimiter), and splice puts a blank after a quote character left before the list, which is an atom's. */
+test('an atom right after #| |#, and splice after an atom ending in a quote character', async () => {
+  assert.equal(await at('(o #| c |#‸k)', 'M-S'), '(o #| c |#)\n‸(k)');
+  assert.equal(await at('(f #| c |#‸k)', 'M-( g'), '(f #| c |#(g‸ k))');
+  assert.equal(await at('(f #?@‸(#| c |# a))', 'M-s', 'lisp'), '(f #?@ ‸#| c |# a)');
+  assert.equal(await at('(f a#‸(b))', 'M-s'), '(f a# ‸b)');
+});
+
+test('join refuses lists of another bracket or # before changing anything', async () => {
+  for (const ext of ['scm', 'clj', 'el']) {
+    await refused('(a b‸) #(c d)', 'M-J', 'The lists are of different kinds', ext);
+    await refused('(a b‸) #(|p| d)', 'M-J', 'The lists are of different kinds', ext);
+    await refused('#(a b) ‸(c d)', 'M-J', 'The lists are of different kinds', ext);
+    await refused('(a b‸) [c d]', 'M-J', 'The lists are of different kinds', ext);
+  }
+  await refused('(a b‸) #{c d}', 'M-J', 'The lists are of different kinds', 'clj');
+  await refused('{a 1‸} #{b}', 'M-J', 'The lists are of different kinds', 'clj');
+  await refused('[a‸] #(b %)', 'M-J', 'The lists are of different kinds', 'clj');
+  await refused("#'(a‸) (b)", 'M-J', 'The lists are of different kinds', 'el');
+  await refused('#s(a‸) #(b)', 'M-J', 'The lists are of different kinds', 'el');
+});
+
 /* Each refusal, text and point unchanged. */
 test('refusals: nothing to act on, a comment, and outside a Lisp buffer', async () => {
   await refused('a ‸b', '>', 'Not in a list');
@@ -292,12 +356,14 @@ function openers(t: string, dialect: string) {
 const balanced = (t: string, dialect: string) => openers(t, dialect)?.length === 0;
 /* A random balanced Lisp text of 24 pieces drawn with R, as test/prog.test.mts draws them: lists, vectors and
    Clojure's maps and sets, strings with escapes, character literals (escaped spaces among them), comments, quote
-   prefixes and lists in column 0. A piece DIALECT reads as leaving the text unbalanced is left out; CLOSE closes
-   the innermost list open, on a new line when a comment (Clojure reads #; as one) runs to the end of this one. */
+   prefixes (a bracket's # among them, alone and after other quotes: #( '#( ,@#( #'( #{ #?@( #s( ), |symbols| and
+   lists in column 0. A piece DIALECT reads as leaving the text unbalanced is left out; CLOSE closes the innermost
+   list open, on a new line when a comment (Clojure reads #; as one) runs to the end of this one. */
 const CLOSE = ')';
 const PIECES = ['(a ', '(b ', '[c ', '{k ', '#{s ', CLOSE, CLOSE, CLOSE, ' "x)y" ', ' "(" ', ' #\\( ', ' #\\) ', ' #\\" ',
   ' ?\\  ', ' #\\  ', ' \\  ', ' ; )\n', ' ;; "\n', ' #;(z) ', ' #| ( |# ', ' "b\\"c" ', ' w ', 'v', '\n(d ', " '(e) ",
-  " '(", ' `(f ,', '\n', '()', ' ; \\\n'];
+  " '(", ' `(f ,', '\n', '()', ' ; \\\n', ' #(g ', ' #{', ' ,@(h ', " #'fn ", ' |p q| ', ' |p| ', " '#(i ", " #'(j ",
+  ' ,@#(m ', ' `#{n ', ' #s(o ', ' #?(:p ', ' #?@(q ', ' #(|r| '];
 function randomLisp(r: () => number, dialect: string) {
   let text = '';
   const close = (open: string[]) => {
@@ -314,13 +380,20 @@ function randomLisp(r: () => number, dialect: string) {
   assert.ok(balanced(text, dialect), JSON.stringify(text));
   return text;
 }
-test('property: every command at random points of random balanced Lisp text, with random counts, keeps it balanced', async () => {
+/* The seeds the property runs: LISPY_SEEDS (FROM-TO, or a comma-separated list) when set, for a wider run. */
+const seedsFrom = (v: string | undefined, dflt: number[]) => {
+  const m = v && /^(\d+)-(\d+)$/.exec(v);
+  if (m) return Array.from({ length: Number(m[2]) - Number(m[1]) + 1 }, (_, k) => Number(m[1]) + k);
+  return v ? v.split(',').map(Number) : dflt;
+};
+test('property: every command at random points of random balanced Lisp text, with random counts, keeps it balanced or refuses', async () => {
   const keys = ['>', '<', 'M-r', 'M-R', 'M-s', 'M-S', 'M-J', 'M-v', 'M-x lispy-clone RET', 'M-( ESC'];
   let changed = 0, refusals = 0, runs = 0, braces = 0, spaces = 0;
-  // 1019 and 1026 reach split after a comment whose piece ends in a blank (Clojure's ` #;(z) `).
-  for (const seed of [41, 42, 43, 44, 45, 46, 1019, 1026]) {
+  const rounds = Number(process.env.LISPY_ROUNDS) || 30;
+  // 19 and 29 reach split after a comment whose piece ends in a blank (Clojure's ` #;(z) `).
+  for (const seed of seedsFrom(process.env.LISPY_SEEDS, [19, 29, 41, 42, 43, 44, 45, 46])) {
     const r = rng(seed), pick = <T,>(xs: T[]) => xs[Math.floor(r() * xs.length)];
-    for (let round = 0; round < 30; round++) {
+    for (let round = 0; round < rounds; round++) {
       const ext = pick(['scm', 'el', 'clj', 'rkt', 'lisp']);
       await buffer('‸', ext);
       const dialect = ed.Ed.lispDialect(ed.E.current), text = randomLisp(r, dialect), cls = ed.Ed.lex(text, {}, dialect) as Uint8Array;
@@ -330,14 +403,21 @@ test('property: every command at random points of random balanced Lisp text, wit
       ev(`(insert ${JSON.stringify(text)})`);
       const typed: string[] = [];
       for (let k = 0; k < 6; k++) {
-        ed.E.current.pt = Math.floor(r() * ed.text().length);
-        const k0 = pick(keys), key = (r() < 0.3 && !k0.startsWith('M-x') ? `${1 + Math.floor(r() * 3)} ` : '') + k0, before = ed.text();
-        typed.push(`${ed.point()}:${key}`);
+        const before = ed.text();
+        // Off a line's newline, as Normal state keeps the cursor, so a refusal leaves point exactly where it was.
+        let pt = Math.floor(r() * before.length);
+        if (pt > 0 && before[pt] === '\n' && before[pt - 1] !== '\n') pt--;
+        ed.E.current.pt = pt;
+        const k0 = pick(keys), key = (r() < 0.3 && !k0.startsWith('M-x') ? `${1 + Math.floor(r() * 3)} ` : '') + k0;
+        typed.push(`${pt}:${key}`);
         ed.E.echo = '';
         await press(key);
         runs++;
-        if (ed.text() !== before) changed++; else if (ed.E.echo) refusals++;
-        assert.ok(balanced(ed.text(), dialect), `seed ${seed} round ${round} (${ext}): ${typed.join(' ')} from ${JSON.stringify(text)} gave ${JSON.stringify(ed.text())}`);
+        const after = ed.text(), where = `seed ${seed} round ${round} (${ext}): ${typed.join(' ')} from ${JSON.stringify(text)} gave ${JSON.stringify(after)} with point ${ed.point()}`;
+        if (after !== before) changed++; else if (ed.E.echo) refusals++;
+        assert.ok(ed.point() >= 0 && ed.point() <= after.length, where);
+        if (ed.E.echo) assert.ok(after === before && ed.point() === pt, `refused with ${ed.E.echo} but changed: ${where}`);
+        assert.ok(balanced(after, dialect), where);
         assert.equal(stateOf(), 'normal', typed.join(' '));
       }
     }

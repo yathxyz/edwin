@@ -1208,7 +1208,8 @@ function backwardSexp(t: EdText, cls: ArrayLike<number>, p: number) {
   } else {
     for (;;) {
       const k = p - 1;
-      if (k < 0) break;
+      // An atom right after a comment (#| c |#k) starts after it: the comment's last characters are no delimiters.
+      if (k < 0 || cls[k] === C.CMT) break;
       if (cls[k] === C.NUM || (!isDelim(t.charAt(k)) && cls[k] !== C.PAR)) { p--; continue; }
       let j = k; while (j > 0 && t.charCodeAt(j - 1) === 92 && cls[j - 1] !== C.CMT) j--;
       if (cls[k] !== C.PAR && (k - j) % 2 === 1) { p = k - 1; continue; }
