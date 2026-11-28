@@ -1283,6 +1283,7 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
 
 const TEST_WELCOME_MS: u64 = 500;
 const WELCOME: &[u8] = b"{\"t\":\"welcome\",\"proto\":1,\"build\":\"test\",\"boot\":\"boot\",\"imageEpoch\":\"epoch\",\"gen\":0,\"caps\":{}}\n";
+const FRAME_WELCOME: &[u8] = b"{\"t\":\"welcome\",\"proto\":1,\"build\":\"test\",\"boot\":\"boot\",\"imageEpoch\":\"epoch\",\"gen\":0,\"caps\":{\"bootstrap\":true}}\n";
 
 fn accept_peer(listener: &UnixListener) -> BufReader<UnixStream> {
     let mut fd = libc::pollfd {
@@ -1386,10 +1387,45 @@ fn edwinclient_reports_close_before_welcome() {
 }
 
 #[test]
+fn frame_explains_an_unsupported_bootstrap() {
+    let (mut t, _listener, mut peer) = hello("welcome-legacy-frame", false);
+    t.answer_queries = false;
+    peer.get_mut().write_all(WELCOME).unwrap();
+    assert_eq!(t.exit(), 70);
+    t.assert_final_leave(1);
+    assert!(
+        contains(&t.out, b"edwind does not support frame bootstrap"),
+        "{:?}",
+        tail(&t.out)
+    );
+}
+
+#[test]
+fn frame_shows_an_init_read_error_on_first_draw() {
+    let (mut t, _listener, mut peer) = hello("welcome-init-error", false);
+    peer.get_mut().write_all(FRAME_WELCOME).unwrap();
+    peer.get_mut()
+        .write_all(
+            b"{\"t\":\"bootstrap-init\",\"userInit\":null,\"userInitError\":\"Access refused\"}\n\
+              {\"t\":\"bootstrap-ready\",\"stubs\":[],\"candidates\":[]}\n",
+        )
+        .unwrap();
+    t.ready();
+    assert!(
+        contains(&t.out, b"Cannot read ~/.config/edwin/init.scm: Access refused"),
+        "{:?}",
+        tail(&t.out)
+    );
+}
+
+#[test]
 fn frame_answers_ping_after_welcome_deadline() {
     let (mut t, _listener, mut peer) = hello("welcome-frame", false);
-    peer.get_mut().write_all(WELCOME).unwrap();
-    expect_message(&mut peer, "\"t\":\"call\"");
+    peer.get_mut().write_all(FRAME_WELCOME).unwrap();
+    // Leave the streamed bootstrap incomplete past the welcome deadline.
+    peer.get_mut()
+        .write_all(b"{\"t\":\"bootstrap-init\",\"userInit\":null}\n")
+        .unwrap();
     t.pump(TEST_WELCOME_MS + 100);
     assert_eq!(t.status, None, "{:?}", tail(&t.out));
     peer.get_mut()
@@ -1416,7 +1452,7 @@ fn eval_prints_result_after_welcome_deadline() {
 #[test]
 fn frame_reconnects_when_welcome_is_immediately_followed_by_close() {
     let (_t, listener, mut peer) = hello("welcome-reconnect", false);
-    peer.get_mut().write_all(WELCOME).unwrap();
+    peer.get_mut().write_all(FRAME_WELCOME).unwrap();
     drop(peer);
     expect_message(&mut accept_peer(&listener), "\"t\":\"hello\"");
 }

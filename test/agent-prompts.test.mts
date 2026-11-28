@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { FakeAgentHub } from './fake-agent-hub.mts';
-import { makeDir, startEdwind, stopEdwind, EditClient, transport } from './edit-client.mts';
+import { makeDir, startEdwind as launchEdwind, stopEdwind, EditClient, transport } from './edit-client.mts';
 import type { TestDir, EdwindChild, Msg } from './edit-client.mts';
 
 type Core = any; // any: classic-script frame runtime and extensible ACP JSON
@@ -19,12 +19,16 @@ async function until(f: () => unknown, message: string) {
   while (!f()) { if (Date.now() - start > 8000) throw new Error(message); await sleep(10); }
 }
 
+// These crashes exercise prompt durability, not boot-loop recovery. Wait for the real settle
+// marker so a faster restart cannot put the next daemon in a different image epoch.
 async function startPromptDaemon() {
-  // These tests crash a running daemon to exercise prompt durability, not startup recovery.
-  const daemon = await startEdwind(dir, { env: { EDWIND_BOOT_SETTLE_MS: '1' } });
-  const boot = path.join(dir.dirs.state, 'boot.json');
+  const daemon = await launchEdwind(dir, { env: { EDWIND_BOOT_SETTLE_MS: '1' } });
+  const marker = path.join(dir.dirs.state, 'boot.json');
   try {
-    await until(() => JSON.parse(fs.readFileSync(boot, 'utf8')).unsettled === 0, 'prompt daemon did not settle');
+    await until(() => {
+      try { return JSON.parse(fs.readFileSync(marker, 'utf8')).unsettled === 0; }
+      catch { return false; }
+    }, `daemon did not settle:\n${daemon.logs}`);
     return daemon;
   } catch (e) {
     await stopEdwind(daemon);

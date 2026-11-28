@@ -1418,6 +1418,7 @@ interface EdHooks {
   modeStatus?: ((b: EdBuffer, frame?: EdFrameState) => string) | null;
   statusKey?: (() => string) | null;
   serverCommand?: ((name: string, f?: SchemeProcedure) => unknown) | null;
+  loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
   evalServer?: ((text: string, opts?: { insert?: 'inline' | 'line' | null; buf?: EdBuffer; done?: string }) => boolean) | null;
   visit?: ((name: string) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
   saveShared?: ((b: EdBuffer) => boolean) | null;
@@ -1702,7 +1703,7 @@ interface EdSyncApi {
   close(id: string): unknown;
   shutdown(): void;
   call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown }): Promise<EdServerReply>;
-  /* FN is called on EV: 'state' with the new state, 'tasks' when a task changed in brain. The result removes it. */
+  /* FN is called on EV: 'state' with the new state, 'welcome' on receipt, 'tasks' when a task changed in brain. The result removes it. */
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;
   save(b: EdBuffer | string): Promise<EdServerReply>;
   revert(b: EdBuffer | string): Promise<EdServerReply>;

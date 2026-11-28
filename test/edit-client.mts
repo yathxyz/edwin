@@ -44,6 +44,7 @@ export interface OpenResult {
 
 export const EDWIN: string = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const MAIN: string = path.join(EDWIN, 'server/main.mts');
+export const LAUNCH: string = path.join(EDWIN, 'server/launch.mts');
 const windows = process.platform === 'win32';
 
 /* A temp directory with notes, state, config and edit.json, plus a 0700 socket dir on Unix. */
@@ -77,7 +78,7 @@ export function nodeFlags(): string[] {
 
 /* A regular stdout file matches the packaged registry generator: the CLI exits explicitly and
    a POSIX pipe's asynchronous final write need not have drained by then. */
-export function readPrimitiveRegistry(dir: TestDir, { nodeArgs = nodeFlags(), main = MAIN }: LaunchOptions = {}): PrimitiveEntry[] {
+export function readPrimitiveRegistry(dir: TestDir, { nodeArgs = nodeFlags(), main = LAUNCH }: LaunchOptions = {}): PrimitiveEntry[] {
   const out = path.join(dir.root, 'primitives.json.out'), fd = fs.openSync(out, 'wx', 0o600);
   try {
     execFileSync(process.execPath, [...nodeArgs, main, '--config', dir.file, '--primitives'], {
@@ -91,7 +92,7 @@ export function readPrimitiveRegistry(dir: TestDir, { nodeArgs = nodeFlags(), ma
 const children = new Set<EdwindChild>();
 process.once('exit', () => { for (const c of children) { try { c.kill('SIGKILL'); } catch (e) { /* gone */ } } });
 
-export function startEdwind(dir: TestDir, { nodeArgs = nodeFlags(), main = MAIN, env = {} }: StartOptions = {}): Promise<EdwindChild> {
+export function startEdwind(dir: TestDir, { nodeArgs = nodeFlags(), main = LAUNCH, env = {} }: StartOptions = {}): Promise<EdwindChild> {
   const child = spawn(process.execPath, [...nodeArgs, main, '--config', dir.file], {
     stdio: windows ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
     env: edwindEnv(dir, env),
