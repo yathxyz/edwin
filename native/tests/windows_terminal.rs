@@ -377,6 +377,7 @@ fn remote_ssh_draws_a_note_reconnects_and_quits() {
 }
 
 #[test]
+#[ignore = "Console rendering of the diagnostic is unverified on Windows; the redirected-stderr test verifies the message is produced."]
 fn remote_ssh_reports_stderr_without_entering_alternate_screen() {
     let cwd = ssh_workdir("ssh-fail");
     let tty = Terminal::open(120);

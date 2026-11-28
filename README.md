@@ -79,15 +79,6 @@ ConPTY smoke tests separately, including SSH attach, reconnect, and startup fail
 general process signal handling, and starting a local edwind with `--daemon`, `--fg-daemon`, or `-a` are not
 supported on Windows.
 
-To rerun the `edwin-conpty-x64` CI artifact, put Node.js 24 on `PATH`, extract the artifact, and run this in
-PowerShell from the extracted directory:
-
-```powershell
-$env:EDWIN_TEST_EXE = (Resolve-Path .\edwin.exe).Path
-$env:EDWIN_TEST_SSH_FIXTURE = (Resolve-Path .\windows-ssh.cjs).Path
-.\windows_terminal.exe --nocapture
-```
-
 ### Releasing for Windows
 
 The Windows release version is `[package].version` in `native/Cargo.toml`. Update it and refresh
