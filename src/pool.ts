@@ -11,11 +11,14 @@ interface PoolLimits { SCHEME_TIMEOUT: number; MIRROR_BUDGET: number }
 type PoolEnc = boolean | number | string | bigint | ArrayBuffer | ArrayBufferView | PoolNode;
 interface PoolBufHandle { $: 'b'; id: PoolId; name: string; pt: number; ver: number }
 interface PoolList { $: 'l'; a: PoolEnc[]; t?: PoolEnc }
+type SnapshotData = string | Uint16Array<SharedArrayBuffer>;
+interface PoolSnapshot extends SchemeForeign { readonly revision: number }
 type PoolNode =
   | { $: 'nil' } | { $: 'u' } | { $: 'eof' } | { $: 'y'; n: string } | { $: 'c'; c: number } | PoolList
   | { $: 'v'; a: PoolEnc[] } | { $: 'h'; e: [PoolEnc, PoolEnc][] } | { $: 'r'; t: string; f: PoolEnc[] }
   | { $: 'vals'; a: PoolEnc[] } | { $: 'rx'; s: string; f: string } | { $: 'e'; k: string; m: string; i: PoolEnc[] }
-  | PoolBufHandle | { $: 'p'; v: PoolEnc } | { $: 'proc'; f: PoolEnc } | { $: 'ch'; id: number };
+  | PoolBufHandle | { $: 'p'; v: PoolEnc } | { $: 'proc'; f: PoolEnc } | { $: 'ch'; id: number }
+  | { $: 'snapshot'; revision: number; data: SnapshotData };
 /* what encode reports: the buffers met, procedures to ship, record types met */
 interface PoolCodecMeta {
   buffers?: Set<EdBuffer>;
@@ -28,6 +31,7 @@ interface PoolCodec {
   encode(x: SchemeValue, meta?: PoolCodecMeta): PoolEnc;
   /* a Scheme value, or a JS job's plain data as it came */
   decode(x: unknown): SchemeValue;
+  snapshot(text: string, revision: number, share: boolean): PoolSnapshot;
   hooks: {
     buffer: ((h: PoolBufHandle) => SchemeValue) | null;
     exportChannel?: (v: SchemeValue, channels: Map<number, Channel>) => number | undefined;
@@ -158,6 +162,35 @@ function codecModule(g: PoolCodecRealm) {
   if (!S) { g.EdCodec = null; return; }
   const hooks: PoolCodec['hooks'] = { buffer: null };    // set per realm: a buffer handle { id, name, pt, ver } -> the buffer or mirror
   const shipErr = (msg: string) => new S.SchemeError('ship-error', msg, []);
+  /* The writable view stays in this module. Workers get a read API, not the view. */
+  const snapshotData = new WeakMap<PoolSnapshot, SnapshotData>();
+  const snapshotStrings = new WeakMap<PoolSnapshot, string>();
+  function snapshot(data: SnapshotData, revision: number): PoolSnapshot {
+    const handle = Object.freeze({ revision, __print: () => '#<buffer-snapshot ' + revision + '>' });
+    snapshotData.set(handle, data);
+    return handle;
+  }
+  function snapshotArg(x: SchemeValue, who: string) {
+    const data = snapshotData.get(x as PoolSnapshot);
+    if (data === undefined) throw S.typeErr('buffer snapshot', x, who);
+    return data;
+  }
+  S.D('snapshot-length', 'SNAPSHOT', 'Length of SNAPSHOT in UTF-16 code units.', ([x]) => snapshotArg(x, 'snapshot-length').length);
+  S.D('snapshot-char-code', 'SNAPSHOT POS', 'UTF-16 code unit at one-based POS, or #f outside SNAPSHOT.', ([x, at]) => {
+    const data = snapshotArg(x, 'snapshot-char-code'), p = S.int(at, 'snapshot-char-code') - 1;
+    return p < 0 || p >= data.length ? false : typeof data === 'string' ? data.charCodeAt(p) : data[p];
+  });
+  S.D('snapshot-string', 'SNAPSHOT', 'The text of SNAPSHOT as a Scheme string (materializes shared text in this isolate).', ([x]) => {
+    const data = snapshotArg(x, 'snapshot-string');
+    if (typeof data === 'string') return data;
+    const handle = x as PoolSnapshot, cached = snapshotStrings.get(handle);
+    if (cached !== undefined) return cached;
+    const chunks = [];
+    for (let i = 0; i < data.length; i += 16384) chunks.push(String.fromCharCode(...data.subarray(i, i + 16384)));
+    const text = chunks.join('');
+    snapshotStrings.set(handle, text);
+    return text;
+  });
   /* META.buffers collects every buffer met; META.ship turns a procedure into an (encoded) form;
      META.record is told the type of every record met (the converter ships it ahead of the data). */
   function encode(x: SchemeValue, meta?: PoolCodecMeta): PoolEnc {
@@ -185,6 +218,11 @@ function codecModule(g: PoolCodecRealm) {
       }
       if (typeof x === 'function') { if (meta && meta.ship) return { $: 'proc', f: meta.ship(x as SchemeProcedure) }; throw shipErr('cannot send ' + S.write(x) + ' to a thread'); }
       if (typeof x !== 'object') throw shipErr('cannot send ' + S.write(x) + ' to a thread');
+      const data = snapshotData.get(x as PoolSnapshot);
+      if (data !== undefined) {
+        if (meta?.channelPayload) throw shipErr('a channel message cannot carry a buffer snapshot');
+        return { $: 'snapshot', revision: (x as PoolSnapshot).revision, data };
+      }
       if (ArrayBuffer.isView(x) || x instanceof ArrayBuffer) {
         if (meta?.channelPayload) throw shipErr('a channel message cannot carry a binary host object');
         return x;
@@ -239,12 +277,18 @@ function codecModule(g: PoolCodecRealm) {
         case 'p': return new S.Param(dec(x.v), null);
         case 'proc': return S.evalForm(dec(x.f));
         case 'ch': if (hooks.importChannel) return hooks.importChannel(x.id); throw shipErr('channel endpoints cannot be returned from a worker');
+        case 'snapshot': return snapshot(x.data, x.revision);
       }
       return x;   /* a plain object from a JS job stays as it is */
     };
     return dec(x as PoolEnc | null);
   }
-  g.EdCodec = { encode, decode, hooks };
+  g.EdCodec = { encode, decode, hooks, snapshot(text, revision, share) {
+    if (!share) return snapshot(text, revision);
+    const units = new Uint16Array(new SharedArrayBuffer(text.length * Uint16Array.BYTES_PER_ELEMENT));
+    for (let i = 0; i < text.length; i++) units[i] = text.charCodeAt(i);
+    return snapshot(units, revision);
+  } };
 }
 
 /* ---------- worker side: the read-only buffer primitives of a thread (1-based, as editor-prims.ts) ---------- */
@@ -1629,12 +1673,17 @@ function lexAsync(b: EdBuffer) {
   b._lexBusy = true;
   const ver = b.ver;
   jobsOf(b).set(LEX_KEY, ver);   /* keeps the log back to VER until the lex is installed */
-  run('lex', { id: b.id }, { buffers: [b], affinity: b.id }).then(m => {
-    b._lexBusy = false; jobsOf(b).delete(LEX_KEY);
-    /* Install the result at the version it was made for; lexOf brings it up to date from the log. */
-    if (b._lv! < ver || !b._lc) Ed.installLex(b, ver, m.cls, m.d);
+  const id = b.id;
+  const job = run('lex', { id }, { buffers: [b], affinity: id, priority: 'ui' });
+  const clear = () => { b._lexBusy = false; jobsOf(b).delete(LEX_KEY); };
+  job.then(m => {
+    clear();
+    const read = job.versions?.get(id);
+    if (read === undefined || b.id !== id || !E.buffers.includes(b)) return;
+    /* The job may wait for an isolate while keys change the text. Label classes with what it read. */
+    if (!b._lc || b._lv! < read) Ed.installLex(b, read, m.cls, m.d);
     Ed.render();
-  }, () => { b._lexBusy = false; jobsOf(b).delete(LEX_KEY); });
+  }, clear);
   return true;
 }
 
@@ -1785,6 +1834,25 @@ D('in-thread?', '', '#t in a thread, #f on the main thread.', () => false);
 D('thread-id', '', 'Index of this thread, #f on the main thread.', () => false);
 D('buffer-version', '&optional BUFFER', 'The version number of the text of BUFFER (it grows with every change).', ([b]: SchemeValue[]) => Ed.toBuffer(b).ver);
 D('buffer-changed-since?', 'BUFFER VERSION', '#t when the text of BUFFER differs from what it was at VERSION.', ([b, v]: SchemeValue[]) => Ed.changedSince(Ed.toBuffer(b), Number(v)));
+const snapshotOwners = new WeakMap<PoolSnapshot, { buffer: EdBuffer; id: PoolId }>();
+D('buffer-snapshot', '[BUFFER]', 'Capture a read-only text snapshot. It can be used by workers after BUFFER changes.', ([arg]: SchemeValue[]) => {
+  const buffer = Ed.toBuffer(arg);
+  const share = typeof SharedArrayBuffer === 'function' && (!!nodeHost || globalThis.crossOriginIsolated);
+  const snap = codec.snapshot(buffer.text, buffer.ver, share && buffer.rope.length >= 65536);
+  snapshotOwners.set(snap, { buffer, id: buffer.id });
+  return snap;
+});
+D('apply-buffer-edit-proposal!', 'SNAPSHOT START END TEXT', 'Replace the one-based range [START, END) from SNAPSHOT only if its buffer is live and the revision is still exact; return #f if stale.', ([arg, start, end, value]: SchemeValue[]) => {
+  const snapshot = arg as PoolSnapshot, owner = snapshotOwners.get(snapshot);
+  if (!owner) throw S.typeErr('owner buffer snapshot', arg, 'apply-buffer-edit-proposal!');
+  const b = owner.buffer;
+  if (b.id !== owner.id || b.ver !== snapshot.revision || !E.buffers.includes(b)) return false;
+  const a = S.int(start, 'apply-buffer-edit-proposal!') - 1, z = S.int(end, 'apply-buffer-edit-proposal!') - 1;
+  if (a < 0 || z < a || z > b.rope.length) throw mkErr('args-out-of-range', 'Edit proposal lies outside the snapshot');
+  const text = S.str(value, 'apply-buffer-edit-proposal!');
+  if (a !== z || text) Ed.applyBackgroundEdit(b, a, z, text);
+  return true;
+});
 L.magic('thread-pool-size', () => size, v => { setSize(v as number); }, 'Maximum number of pool threads; lowering it retires excess workers.');
 L.evalText(`
 (define-syntax future

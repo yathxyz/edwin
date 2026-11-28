@@ -1509,6 +1509,7 @@ interface EdApi {
   insertText(b: EdBuffer, s: string): void;
   deleteText(b: EdBuffer, s: number, e: number): string;
   replaceText(b: EdBuffer, s: number, e: number, str: string): void;
+  applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;
   spanOf(b: EdBuffer, old: number): { pre: number; suf: number } | null;
   changedSince(b: EdBuffer, ver: number): boolean;
   installLex(b: EdBuffer, ver: number, cls: Uint8Array | number[], d: unknown): void;

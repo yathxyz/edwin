@@ -20,7 +20,39 @@ A job has one outcome: successful value, failure, cancellation, or worker death.
 - `make-worker-thread`, `worker-thread-start!`, `worker-thread-future`, `worker-thread-join!` and `worker-thread-cancel!` give a single-start lifecycle. These aren't SRFI 18 threads and don't repurpose the daemon's cooperative names.
 - `(make-channel [capacity])`, `(channel-send! c v)`, `(channel-receive c)` and `(channel-close! c)` provide an owner-side FIFO (64 messages by default). Give a worker the channel by argument or capture for job-scoped, nonblocking sends. Close drains queued messages, then yields EOF; cancelling a receive future releases its place. A worker overflow or send after close fails the producer's future; previously accepted messages remain. Worker receives aren't allowed, so a bounded pool can't deadlock awaiting another pool job.
 - A command captures a read-only revision, queues the heavy part and returns immediately if typing is to continue. Returning a pending future from an ordinary interactive command waits, and Edwin's serialized command loop then queues keys. Complete work at a command safe point, check buffer identity and revision, then apply a proposal as a normal owner-side edit/undo group or discard it. Never carry point/undo/command globals across async waits. Do not try to parallelize side-effecting command bodies.
-- Preserve the existing incremental rope mirror path. For a multi-reader reset, materialize UTF-16 once into host-managed shared storage when the transport and consumer can use it; publish immutable revision-tagged data. The rope stores JS strings, so creating shared storage from it requires a copy, and RegExp needs a string; use copies rather than pretending every consumer is zero-copy. Start with a whole-file/project operation after profiling. Lisp lexing already has a worker job; native should gain it through the same transport. Stale result handling must use the revision actually read, not the one guessed when a job was queued.
+- `(buffer-snapshot [buffer])` captures text and binds the local handle to the buffer object, ID and exact revision. `snapshot-length`, `snapshot-char-code` (one-based UTF-16 offset) and `snapshot-string` work on either side. Snapshots of at least 64 Ki code units use host-owned shared UTF-16 storage on Node and cross-origin-isolated browsers: one publication copy from the rope, no text copy per receiver for length and code-unit reads. `snapshot-string` materializes a local string. Native and other browsers clone strings. They still reuse per-worker rope mirrors and deltas for existing buffer jobs.
+
+For example, an interactive command can compute an edit without holding point, command state or a buffer lock while it waits:
+
+```scheme
+(define-command (capitalize-header-in-background)
+  "Capitalize the first four UTF-16 code units off the editor thread."
+  (let ((snap (buffer-snapshot)))
+    (when (>= (snapshot-length snap) 4)
+      (future-then
+        (thread-run (lambda (s) (list 1 5 (string-upcase (substring (snapshot-string s) 0 4)))) snap)
+        (lambda (edit)
+          (unless (apply apply-buffer-edit-proposal! snap edit)
+            (message "Discarded stale edit"))))))
+  #f)
+```
+
+`(apply-buffer-edit-proposal! snapshot start end text)` accepts one replacement at one-based offsets `[start, end)`. It returns `#f` on a stale or killed buffer. Even an intervening edit followed by undo invalidates a proposal. Hooks, read-only checks, markers and undo stay on the owner.
+
+### Editor workload: whole-buffer Lisp redisplay
+
+The first profile found 290–382 ms for the local lexer on an 8.73 million UTF-16 code-unit Lisp fixture. Native redisplay now uses the existing asynchronous soft lexer, leaves the initial draw plain, and installs data tagged with the actual mirror revision the job read. It retains incremental relexing and the synchronous path for commands that require syntax immediately. Independent buffers can lex at the same time; a single buffer isn't partitioned. Search command UX and its file-I/O pipeline are unchanged.
+
+`node test/threads-bench.mts --lex`: four new 4.85 M-code-unit buffers per sample, warmed workers, same `lexOf(buffer, true)` path as redisplay, a real input key queued before lexing begins. Node headless, i5-13500, 1 warm-up and 5 measured samples; medians in ms with slowest input in parentheses.
+
+| Lex workers | All four buffers | Key to edit |
+| ---: | ---: | ---: |
+| 0 (owner) | 944 | 944 (993) |
+| 1 | 1,367 | 2.6 (17) |
+| 2 | 791 | 1.4 (33) |
+| 4 | 506 | 17.3 (45) |
+
+Four workers cut elapsed time by 46% versus synchronous lexing. One worker improves input latency, not throughput; transfers, initial rope construction, GC and scheduling still cost time. These measurements exclude terminal output and GUI paint.
 
 ## Stages and measurements
 

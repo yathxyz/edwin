@@ -184,6 +184,48 @@ test('a shared buffer (edwind\'s string id) reports its version under that id', 
   assert.equal(ed.eval('(eq? (car (car (future-versions f3s))) (current-buffer))'), true);
 });
 
+test('workers read the captured UTF-16 revision, while proposals require the live revision', async () => {
+  const text = '🦉\ud800tail\n' + 'text\n'.repeat(14000);
+  const b = await fresh(text);
+  ed.eval('(define old-text (buffer-snapshot))');
+  const old = ed.eval('(thread-run (lambda (s) (list (snapshot-length s) (snapshot-char-code s 3) (snapshot-string s))) old-text)');
+  ed.Ed.insertText(b, '!');
+  const [length, unit, value] = ed.L.S.arr(await old);
+  assert.equal(length, text.length);
+  assert.equal(unit, 0xd800);
+  assert.equal(value, text);
+  assert.equal(ed.eval('(apply-buffer-edit-proposal! old-text 1 2 "wrong")'), false);
+  assert.equal(b.text, '!' + text);
+  const other = await fresh('other');
+  const name = ed.L.write(b.name);
+  assert.equal(ed.eval(`(apply-buffer-edit-proposal! (buffer-snapshot (get-buffer ${name})) 1 2 "?")`), true);
+  assert.equal(b.text, '?' + text);
+  assert.equal(other.text, 'other');
+  ed.Ed.undoStep(b);
+  assert.equal(b.text, '!' + text);
+});
+
+test('redisplay lex labels its result with the revision read after queuing', async () => {
+  const saved = P.size;
+  P.size = 1;
+  const b = await fresh('(define (f) #t)\n');
+  const occupying = ed.eval('(thread-run (lambda () (let spin () (spin))) :worker 0)');
+  const cancelled = assert.rejects(pr(occupying), (e: Condition) => e.kind === 'thread-cancelled');
+  try {
+    await until(() => P.stats().busy.includes(0));
+    assert.equal(P.lexAsync(b), true);
+    ed.Ed.insertText(b, '; comment\n');
+    occupying.job.promise.cancel({ hard: true });
+    await cancelled;
+    await until(() => !b._lexBusy);
+    assert.equal(b._lv, b.ver);
+    assert.deepEqual(b._lc, ed.Ed.markDocstrings(b.text, ed.Ed.lex(b.text)));
+  } finally {
+    occupying.job.promise.cancel({ hard: true });
+    P.size = saved;
+  }
+});
+
 test('define-threaded and thread-broadcast define in every thread; output lands in *Messages*', async () => {
   ed.eval('(define-threaded (sq x) (* x x))');
   assert.equal(await ed.eval('(thread-run (lambda () (sq 7)))'), 49);
