@@ -148,6 +148,33 @@ function deferredStorage(): EdHostStorage & { flush(): void; open(file: string):
   };
 }
 
+/* The Rust worker owns the process and deadline. Poll from the existing desktop event loop so an
+   awaited program does not block timers, redisplay, or input. */
+function runProgram(program: string, args: string[], input: string | null, timeoutMs: number,
+  onOutput?: (stdout: string, stderr: string) => void): Promise<EdProgramResult> {
+  const { promise, resolve } = Promise.withResolvers<EdProgramResult>();
+  let id: number;
+  try { id = N.programStart(program, args, input, timeoutMs); }
+  catch (e) { resolve({ status: 'error', stdout: '', stderr: '', error: String(e) }); return promise; }
+  let stdout = '', stderr = '';
+  const poll = () => {
+    const update = N.programPoll(id);
+    if (update) {
+      stdout += update.stdout; stderr += update.stderr;
+      if (onOutput && (update.stdout || update.stderr)) {
+        try { onOutput(update.stdout, update.stderr); } catch (e) { console.error(e); }
+      }
+      if (update.status) {
+        resolve({ ...update, status: update.status, stdout, stderr });
+        return;
+      }
+    }
+    setTimeout(poll, 15);
+  };
+  setTimeout(poll, 0);
+  return promise;
+}
+
 function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdHost {
   const attrs = new Map<string, unknown>(), vars = new Map<string, string>(), suspend: (() => void)[] = [];
   const storage = opts.storage || deferredStorage();
@@ -182,6 +209,8 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     /* The program has started: its directories, its storage file. */
     init() {
       readDirs(); shapes.clear(); listCache = null;
+      // SSH edwind supplies Scheme init and image entries; they must not launch programs on this machine.
+      if (!N.edwind()?.[0].startsWith('ssh://')) this.runProgram = runProgram;
       if (storage.open) storage.open(join(STATE_DIR, 'storage.json'));
     },
   };

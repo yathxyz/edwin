@@ -1771,6 +1771,13 @@ interface EdHostJobs {
   fns: Map<string, EdPoolJobFn>;
   localOnly: Set<string>;
 }
+interface EdProgramResult {
+  status: 'exited' | 'missing' | 'timeout' | 'error';
+  code?: number;
+  stdout: string;
+  stderr: string;
+  error?: string;
+}
 interface EdHost {
   kind: 'browser' | 'node' | 'native';
   headless: boolean;
@@ -1799,6 +1806,9 @@ interface EdHost {
   nextFrame(f: () => void): unknown;
   /* native */
   files?: EdHostFiles;
+  /* Literal argv, no shell. Output updates are incremental; the result contains the captured totals. */
+  runProgram?(program: string, args: string[], input: string | null, timeoutMs: number,
+    onOutput?: (stdout: string, stderr: string) => void): Promise<EdProgramResult>;
   readonly dirs?: { home: string; cwd: string; config: string; state: string };
   init?(): void;
   /* node: worker threads for the pool (host-node.cts) */
@@ -2191,6 +2201,8 @@ interface EdNatives {
   copyTree(src: string, dst: string): void;
   removeDir(path: string, recursive: boolean): void;
   readStdin(): string;
+  programStart(program: string, args: string[], input: string | null, timeoutMs: number): number;
+  programPoll(id: number): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status'] }) | null;
   ttyOpen(): boolean;
   ttyClose(): void;
   ttyWrite(s: string): void;

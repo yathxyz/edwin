@@ -13,6 +13,7 @@ mod bridge;
 #[cfg(feature = "gui")]
 mod gui;
 mod natives;
+mod program;
 mod snapshot;
 mod sources;
 mod sys;
