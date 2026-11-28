@@ -22,6 +22,34 @@ fn scheme_path(path: &Path) -> String {
     format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+#[cfg(target_os = "linux")]
+struct TestLibrary(*mut libc::c_void);
+
+#[cfg(target_os = "linux")]
+impl TestLibrary {
+    fn open(path: &Path) -> Self {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        assert!(!handle.is_null(), "could not open {}", path.display());
+        Self(handle)
+    }
+
+    fn finalized_count(&self) -> i32 {
+        // The fixture exports this C function, and self keeps the library mapped.
+        let symbol = unsafe { libc::dlsym(self.0, c"rejected_module_finalized_count".as_ptr()) };
+        assert!(!symbol.is_null());
+        let count = unsafe { std::mem::transmute::<_, unsafe extern "C" fn() -> i32>(symbol) };
+        unsafe { count() }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TestLibrary {
+    fn drop(&mut self) {
+        unsafe { libc::dlclose(self.0) };
+    }
+}
+
 fn expect(scope: &mut v8::HandleScope, evaluator: v8::Local<v8::Function>, source: &str, want: &str) {
     let scope = &mut v8::HandleScope::new(scope);
     let tc = &mut v8::TryCatch::new(scope);
@@ -105,6 +133,9 @@ fn exercise(dir: &Path) {
     );
     #[cfg(target_os = "linux")]
     {
+        expect(scope, evaluator, "(define (rejected-module-throw) #f) #t", "#t");
+        let signaled = TestLibrary::open(&dir.join("failed-init.so"));
+        let before = signaled.finalized_count();
         for (file, message) in [
             ("wrong-abi.so", "unsupported native module ABI version"),
             ("failed-init.so", "deliberately failed init"),
@@ -122,6 +153,32 @@ fn exercise(dir: &Path) {
             );
         }
         expect(scope, evaluator, "(bound? 'rejected-module-primitive)", "#f");
+        scope.low_memory_notification();
+        scope.perform_microtask_checkpoint();
+        assert_eq!(signaled.finalized_count(), before + 1);
+        // A successful Scheme callback above lets init signal its own error. Below, Scheme
+        // throws instead; load through a distinct copy so the failed-path cache is not involved.
+        for (file, body, kind) in [
+            ("failed-status.so", "#f", "module-error"),
+            ("failed-throw.so", "(car 17)", "wrong-type-argument"),
+        ] {
+            let path = dir.join(file);
+            let library = TestLibrary::open(&path);
+            let before = library.finalized_count();
+            expect(
+                scope,
+                evaluator,
+                &format!(
+                    "(define (rejected-module-throw) {body})
+                     (guard (e (#t (error-kind e))) (load-module {}))",
+                    scheme_path(&path),
+                ),
+                kind,
+            );
+            scope.low_memory_notification();
+            scope.perform_microtask_checkpoint();
+            assert_eq!(library.finalized_count(), before + 1, "{file}");
+        }
     }
     let completes = v8::String::new(scope, "L.functionNames().includes('example-c-add')").unwrap();
     assert!(

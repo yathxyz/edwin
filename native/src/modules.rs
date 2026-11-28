@@ -338,7 +338,7 @@ fn open_module(path: &Path) -> Result<(Library, Init), String> {
     Ok((library, unsafe { mem::transmute::<*mut c_void, Init>(init) }))
 }
 
-/// Native callback addresses and global roots live until this isolate is disposed, even if init fails.
+/// Keep native callback addresses valid until isolate teardown, even after failed init.
 #[derive(Default)]
 struct Modules(Vec<Box<Module>>);
 
@@ -394,6 +394,9 @@ pub fn module_load<'s>(
         frame.fail(format!("edwin_module_init returned {status}"));
     }
     let failure = frame.failure;
+    if failure.is_some() || tc.has_caught() {
+        module.globals.borrow_mut().clear();
+    }
     if !tc.has_caught() {
         if let Some(failure) = failure {
             module_error(tc, bridge, failure.message());
