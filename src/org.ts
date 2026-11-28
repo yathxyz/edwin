@@ -1052,6 +1052,9 @@ async function openLink(target: string) {
       try { await Brain.open('org-id:' + id); return; }
       catch (e) { if (!file) throw e; Ed.message(`${Ed.errorText(e)}: following the id in ${Ed.fileLabel(file)}`); }
     }
+    if (!file && Ed.host.runProgram && L.get('brain-program') !== false) {
+      await Brain.open('org-id:' + id); return;
+    }
     if (!file) signal('user-error', `Cannot find entry with ID "${id}"`);
     const b = await Ed.visit(file!);
     if (b instanceof Ed.Buffer) gotoId(b, id);
