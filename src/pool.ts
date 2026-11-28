@@ -1,14 +1,6 @@
-/* Threads: a pool of Web Workers that each run the full Edwin Scheme (scheme.ts, runtime.ts), the
-   rope (text.js) and the Lisp lexer, all built from the module sources into one blob: URL, so no
-   separate file is served. Each worker keeps a mirror of every buffer it has been asked about and
-   follows it through the edit log (deltas), so a job copies the text across once. Jobs are either
-   named pure JS functions (EdPool.define/run/map: the word index, candidate filtering, lex, :s,
-   grep) or Scheme code shipped by closure conversion (thread-run, future, parallel-map). Results
-   come back as promises for JS callers and as futures for Scheme, whose handlers run on the main
-   thread at a safe point of the command loop. When workers are not available every job still runs
-   on the main thread, only without parallelism. In edwind (R4.47, R15.3) the Node host makes each
-   thread from the file server/worker.mts, which loads the same modules from their files and the named
-   jobs from server/jobs.mts; the pool's own code is the same on both hosts. */
+/* Isolate pool: Scheme jobs use the same codec and worker loop on the desktop, edwind and the
+   browser. Each worker also runs named JS jobs and caches read-only buffer mirrors by revision.
+   Node loads the worker from server/worker.mts; native and browser run the core worker script. */
 (function () {
 'use strict';
 /* ---------- types (erased) ---------- */
@@ -140,10 +132,10 @@ const Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, L: LispApi = globalThis.L, S =
 const { intern, NIL, UNSPEC, listOf, arr, truthy, SchemeError, Sym, Pair } = L;
 const { D, CMD } = L;
 
-/* The Node host (host-node.cts) makes the threads itself, from a file (R4.47, R15.3): makeWorker, workerCount,
-   jobs and the workers switch; the browser host has none of these and the pool builds blob workers. */
 const nodeHost = Ed.host && typeof Ed.host.makeWorker === 'function' ? Ed.host as PoolNodeHost : null;
-const SIZE = nodeHost && nodeHost.workerCount ? Math.max(1, Math.min(16, nodeHost.workerCount)) : Math.min(6, Math.max(1, ((globalThis.navigator && navigator.hardwareConcurrency) || 2) - 1));
+const nativeHost = Ed.host && typeof Ed.host.makeWorkerSource === 'function' ? Ed.host : null;
+/* The native snapshot has no runtime CPU count. Its host sets the limit on restore/boot. */
+const SIZE = nativeHost ? 1 : nodeHost?.workerCount ?? Math.min(6, Math.max(1, ((globalThis.navigator && navigator.hardwareConcurrency) || 2) - 1));
 const DELTA_CAP = 4096;          // a mirror more than this many versions behind is reset, not patched (trimLog's own cutoff)
 const MIRROR_BUDGET = 64 << 20;  // per worker: total mirror characters before LRU eviction
 const SCHEME_TIMEOUT = 30000;    // watchdog limit for Scheme jobs in a worker (the main thread uses 8000)
@@ -429,15 +421,17 @@ const codec = mainG.EdCodec!;
 const bufferById = (id: PoolId) => E.buffers.find(b => b.id === id) || Ed.allMinibufs().find(m => m.id === id) || null;
 codec.hooks.buffer = h => bufferById(h.id) || false;
 
-const canWorkers = nodeHost ? nodeHost.workers !== false && !!nodeHost.jobs && !!Ed.LEX_SOURCE
-  : typeof Worker === 'function' && typeof Blob === 'function' && !!globalThis.ropeSource && !!Ed.LEX_SOURCE;
-const hasScheme = nodeHost ? true : !!(globalThis.schemeSource && globalThis.runtimeSource);
+const hasScheme = !!(globalThis.schemeSource && globalThis.runtimeSource);
+const canWorkers = Ed.host.workers !== false && !!Ed.LEX_SOURCE && (nodeHost ? !!nodeHost.jobs
+  : !!globalThis.ropeSource && (!!nativeHost || (typeof Worker === 'function' && typeof Blob === 'function')));
 const registry = new Map<string, PoolJobDef>();         // job name -> { name, fn, src, depsSrc, localOnly }
 /* Every job of server/jobs.mts is known from the start: a server module runs its own without a define call. */
 if (nodeHost && nodeHost.jobs) for (const [name, fn] of nodeHost.jobs.fns) registry.set(name, { name, fn, src: null, depsSrc: null, localOnly: false });
-/* The thread of slot S: the host's (a file) or a blob built from the module sources. */
+/* Node loads from files. The other hosts consume the same classic worker script. */
+let nativeSource: string | null = null;
 function makeWorker(s: PoolSlot): EdPoolThread {
   if (nodeHost) return nodeHost.makeWorker({ k: s.k, withScheme: s.withScheme, lexSource: Ed.LEX_SOURCE, limits: { SCHEME_TIMEOUT, MIRROR_BUDGET } });
+  if (nativeHost) return nativeHost.makeWorkerSource!(nativeSource ??= workerSource(s.withScheme));
   s.url = buildUrl(s.withScheme);
   return new Worker(s.url) as unknown as EdPoolThread;
 }
@@ -450,10 +444,8 @@ function updateRefs() {
 }
 const urls: Record<'true' | 'false', string | null> = { true: null, false: null };
 const jobSource = (j: PoolJobDef) => 'JOBS[' + JSON.stringify(j.name) + '] = (function () { ' + j.depsSrc + '\nreturn (' + j.src + '); })();';
-function buildUrl(withScheme: boolean) {
-  const key = withScheme ? 'true' : 'false';
-  if (urls[key]) return urls[key];
-  const parts = [
+function workerSource(withScheme: boolean) {
+  return [
     'self.window = self;',
     globalThis.ropeSource,
     withScheme ? globalThis.schemeSource : '',
@@ -464,8 +456,11 @@ function buildUrl(withScheme: boolean) {
     ...[...registry.values()].map(jobSource),
     withScheme ? '(' + workerPrims.toString() + ')(self);' : '',
     '(' + workerMain.toString() + ')(self, ' + JSON.stringify({ SCHEME_TIMEOUT, MIRROR_BUDGET }) + ');',
-  ];
-  return urls[key] = URL.createObjectURL(new Blob([parts.join('\n')], { type: 'text/javascript' }));
+  ].join('\n');
+}
+function buildUrl(withScheme: boolean) {
+  const key = withScheme ? 'true' : 'false';
+  return urls[key] ??= URL.createObjectURL(new Blob([workerSource(withScheme)], { type: 'text/javascript' }));
 }
 function invalidateUrls() { for (const k of ['true', 'false'] as const) if (urls[k]) { try { URL.revokeObjectURL(urls[k]!); } catch (e) { /* gone */ } urls[k] = null; } }
 
@@ -490,7 +485,7 @@ const idle = (f: () => void) => Ed.host.idle(f);
 
 function mkSlot(k: number): PoolSlot {
   return { k, w: null, url: null, ready: false, scheme: false, busy: null, gen: 0, mirrors: new Map(), meta: new Map(), have: new Map(), names: null, macros: null,
-    lastUse: 0, crashes: [], dead: false, retired: false, bootFails: 0, withScheme: hasScheme && schemeState !== 'no' };
+    lastUse: 0, crashes: [], dead: false, retired: false, bootFails: 0, withScheme: hasScheme };
 }
 const aliveCount = () => slots.reduce((n, s) => n + (s && s.ready ? 1 : 0), 0);
 const isOk = () => canWorkers && !gaveUp;
@@ -511,7 +506,7 @@ function spawn(k: number) {
   return s;
 }
 function ensure(k: number) { if (!gaveUp && canWorkers && (!slots[k] || !slots[k].w) && !(slots[k] && slots[k].dead)) spawn(k); }
-/* Boot failures go down a ladder: twice with Scheme, twice with the JS-only blob, then the slot is dead. */
+/* Fail a slot after two failed boots. No work has executed yet. */
 function onError(s: PoolSlot, ev: { message: string } | null | undefined) {
   const msg = ev && ev.message ? ev.message : 'worker error';
   if (!s.ready) {
@@ -519,14 +514,13 @@ function onError(s: PoolSlot, ev: { message: string } | null | undefined) {
     const w = s.w; s.w = null;
     try { w!.terminate(); } catch (e) { /* gone */ }
     spawning = Math.max(0, spawning - 1);
-    if (s.bootFails >= 2 && s.withScheme) { s.withScheme = false; s.bootFails = 0; if (schemeState === 'unknown') { schemeState = 'no'; schemeUnavailable(); } }
-    else if (s.bootFails >= 2) { s.dead = true; checkDead(); schedule(); return; }
-    setTimeout(() => spawn(s.k), 0);
+    if (s.bootFails >= 2) { s.dead = true; checkDead(); schedule(); return; }
+    setTimeout(() => { if (s.k < size && !s.retired) spawn(s.k); }, 0);
     return;
   }
   terminateSlot(s, 'thread-died', 'the thread crashed: ' + msg, true);
 }
-/* Stop the worker of S (a crash, a cancel or a timeout), fail its job, and spawn it again. */
+/* Stop the worker of S and fail its job. A later request may start a replacement. */
 function terminateSlot(s: PoolSlot, kind: string, msg: string, isCrash: boolean) {
   const w = s.w; s.w = null;
   if (w) try { w.terminate(); } catch (e) { /* gone */ }
@@ -540,7 +534,6 @@ function terminateSlot(s: PoolSlot, kind: string, msg: string, isCrash: boolean)
     s.crashes = s.crashes.filter(t => now - t < CRASH_WINDOW); s.crashes.push(now);
     if (s.crashes.length >= CRASH_LIMIT) { s.dead = true; checkDead(); schedule(); return; }
   }
-  if (!s.retired && !gaveUp) spawn(s.k);
   schedule();
 }
 function retire(s: PoolSlot) {
@@ -555,34 +548,21 @@ function checkDead() {
 }
 function giveUp() {
   gaveUp = true;
-  localizeSchemeJobs();
   for (const q of [ui, batch]) for (const job of q.splice(0)) rejectJob(job, mkErr('thread-died', 'no thread is alive'));
   for (const b of E.buffers) if (b._jobs) b._jobs.clear();
   readyResolve!(false);
-}
-/* The workers cannot run Scheme (or none is left): queued Scheme futures run on the main thread. */
-function schemeUnavailable() { localizeSchemeJobs(); }
-function localizeSchemeJobs() {
-  for (const q of [ui, batch]) for (const job of q.slice()) {
-    if (job.kind !== 'eval') continue;
-    const f = job.parent || job.future;
-    if (!f || !f.localFn) continue;
-    if (job.parent) { if (f.localized) { removeFromQueue(job); rejectJob(job, mkErr('thread-cancelled', 'cancelled')); continue; } f.localized = true; for (const j of f.parts!) if (j.status === 'queued') { removeFromQueue(j); j.status = 'done'; } }
-    else removeFromQueue(job);
-    job.future = null;
-    localFuture(f, f.localFn);
-  }
 }
 function onMessage(s: PoolSlot, m: PoolFromWorker) {
   switch (m.t) {
     case 'ready': {
       s.ready = true; spawning = Math.max(0, spawning - 1); s.scheme = m.scheme; s.names = new Set(m.names); s.macros = new Set(m.macros);
+      s.bootFails = 0;
       for (const [n, v] of broadcastNames) s.have.set('g:' + n, v);
       if (!baseNames && m.scheme) { baseNames = s.names; baseMacros = s.macros; }
-      if (schemeState === 'unknown') { schemeState = m.scheme ? 'yes' : 'no'; if (!m.scheme) schemeUnavailable(); }
+      if (schemeState === 'unknown') schemeState = m.scheme ? 'yes' : 'no';
       readyResolve!(true);
       if (s.retired || s.k >= size) { retire(s); break; }
-      schedule(); warm(); break;
+      schedule(); break;
     }
     case 'done': { const job = pending.get(m.req); if (!job || job.slot !== s) break; for (const id of m.evicted || []) s.mirrors.delete(id); settleDone(s, job, m); break; }
     case 'fail': { const job = pending.get(m.req); if (!job || job.slot !== s) break; settleFail(s, job, m); break; }
@@ -592,7 +572,7 @@ function onMessage(s: PoolSlot, m: PoolFromWorker) {
     case 'bdone': { const bw = bWaiters.get(m.req); if (bw && --bw.left <= 0) { bWaiters.delete(m.req); bw.resolve(); } break; }
     case 'defined': lateUrlDone(m.url); break;
     /* The thread could not load a job defined after it booted: it is replaced by one whose blob has the job. */
-    case 'define-failed': lateUrlDone(m.url); retire(s); schedule(); warm(); break;
+    case 'define-failed': lateUrlDone(m.url); retire(s); schedule(); break;
   }
   updateRefs();
 }
@@ -667,32 +647,27 @@ function runSchedule() {
   if (!canWorkers || gaveUp) { for (const q of [ui, batch]) for (const job of q.splice(0)) rejectJob(job, mkErr(gaveUp ? 'thread-died' : 'no-worker', gaveUp ? 'no thread is alive' : 'no worker')); return; }
   if (!ui.length && !batch.length) return;
   const live = sweepKilled();
+  let booting = spawning;
   for (const q of [ui, batch]) {
     for (let i = 0; i < q.length; ) {
       const job = q[i];
       let killed = null;
       for (const b of job.buffers) if (!live.has(b.id)) { killed = b; break; }
       if (killed) { q.splice(i, 1); rejectJob(job, mkErr('buffer-killed', 'Buffer ' + killed.name + ' was killed')); continue; }
+      if (job.kind === 'eval' && schemeState === 'no') { q.splice(i, 1); rejectJob(job, mkErr('no-worker', 'no Scheme worker')); continue; }
       const s = pick(job);
       if (s) { q.splice(i, 1); dispatch(s, job); continue; }
       if (job.worker !== undefined) {
         const t = slots[job.worker];
         if (job.worker >= size || (t && t.dead)) { q.splice(i, 1); rejectJob(job, mkErr('thread-died', 'thread ' + job.worker + ' is not available')); continue; }
         if (!t || !t.w) spawn(job.worker);
-      } else if (aliveCount() + spawning < size) spawnNext();
+      } else if (booting > 0) booting--;
+      else if (aliveCount() + spawning < size) spawnNext();
       i++;
     }
   }
 }
 function spawnNext() { for (let k = 0; k < size; k++) { const s = slots[k]; if (!s || (!s.w && !s.dead)) { spawn(k); return; } } }
-/* Boot the threads one at a time while the page is idle: a parallel job then starts at once
-   instead of waiting a boot (about 30 ms) on its critical path. */
-let warming = false;
-function warm() {
-  if (warming || gaveUp || !canWorkers || aliveCount() + spawning >= size) return;
-  warming = true;
-  idle(() => { warming = false; if (!gaveUp && canWorkers && aliveCount() + spawning < size) spawnNext(); });
-}
 /* The cost of bringing B up to date on S: 0 (current), the delta bytes (patchable) or the text (a reset). */
 function syncCost(s: PoolSlot, b: EdBuffer) {
   const have = s.mirrors.get(b.id);
@@ -782,7 +757,7 @@ function settleFail(s: PoolSlot, job: PoolJob, m: Extract<PoolFromWorker, { t: '
     /* The thread lacks a job defined after it booted (define-failed): run it on a fresh thread. */
     if (job.timer) { clearTimeout(job.timer); job.timer = 0; }
     pending.delete(job.req); s.busy = null; job.slot = null; job.status = 'queued';
-    retire(s); enqueue(job); warm();
+    retire(s); enqueue(job);
     return;
   }
   if (job.kind === 'eval' && job.added) for (const k of job.added) s.have.delete(k);
@@ -849,9 +824,15 @@ function define(name: string, fn: EdPoolJobFn, deps?: Function[]) {
   const def = { name, fn, src, depsSrc, localOnly: false };
   registry.set(name, def);
   invalidateUrls();
+  nativeSource = null;
   /* Threads already running load the job from its own blob: URL; importScripts needs no eval. */
   const live = slots.filter(s => s && s.w);
   if (!live.length) return;
+  if (nativeHost) {
+    const source = jobSource(def);
+    for (const s of live) { try { s!.w!.postMessage({ t: 'define', name, url: source }); } catch (e) { /* dying */ } }
+    return;
+  }
   let url: string | null = null;
   try { url = URL.createObjectURL(new Blob([jobSource(def)], { type: 'text/javascript' })); lateUrls.set(url, live.length); } catch (e) { /* the threads report define-failed */ }
   for (const s of live) { try { s!.w!.postMessage({ t: 'define', name, url }); } catch (e) { /* dying */ } }
@@ -948,7 +929,7 @@ function shards(b: EdBuffer, from: number, to: number, n: number) {
 function sync(b: EdBuffer) { for (const s of slots) if (s && s.w && s.ready && s.mirrors.has(b.id)) syncTo(s, b); }
 function release(b: EdBuffer) { for (const s of slots) if (s && s.w && s.mirrors.has(b.id)) { s.mirrors.delete(b.id); try { s.w!.postMessage({ t: 'drop', id: b.id }); } catch (e) { /* dying */ } } }
 function setSize(n: number) {
-  n = Math.max(1, Math.min(16, Math.floor(Number(n) || 1)));
+  n = Math.max(1, Math.min(nativeHost?.workerCount ?? 16, Math.floor(Number(n) || 1)));
   size = n;
   for (const s of slots) if (s && s.k >= n && s.w) retire(s);
   if (ui.length || batch.length) schedule();
@@ -1308,7 +1289,7 @@ function checkBuffers(o: Record<string, SchemeValue>) {
   for (const b of bufs) if (!(b instanceof Ed.Buffer)) L.signal('wrong-type-argument', intern('bufferp'), b);
   return bufs as EdBuffer[];
 }
-const schemeOff = () => !isOk() || schemeState === 'no';
+const schemeOff = () => !canWorkers || !hasScheme;
 /* A future of WHAT applied to ARGS in a worker (or on the main thread without one). */
 function startFuture(what: SchemeValue, args: SchemeValue[], o: Record<string, SchemeValue>, evalOnly?: boolean) {
   const f = new Future();
@@ -1663,7 +1644,7 @@ D('in-thread?', '', '#t in a thread, #f on the main thread.', () => false);
 D('thread-id', '', 'Index of this thread, #f on the main thread.', () => false);
 D('buffer-version', '&optional BUFFER', 'The version number of the text of BUFFER (it grows with every change).', ([b]: SchemeValue[]) => Ed.toBuffer(b).ver);
 D('buffer-changed-since?', 'BUFFER VERSION', '#t when the text of BUFFER differs from what it was at VERSION.', ([b, v]: SchemeValue[]) => Ed.changedSince(Ed.toBuffer(b), Number(v)));
-L.magic('thread-pool-size', () => size, v => { setSize(v as number); }, 'How many threads the pool may run; set! starts or retires threads.');
+L.magic('thread-pool-size', () => size, v => { setSize(v as number); }, 'Maximum number of pool threads; lowering it retires excess workers.');
 L.evalText(`
 (define-syntax future
   (syntax-rules () ((_ body ...) (thread-run (lambda () body ...)))))
@@ -1719,13 +1700,9 @@ globalThis.EdPool = {
   get scheme() { return schemeState === 'yes' && slots.some(s => s && s.ready && s.scheme); },
   get size() { return size; }, set size(n: number) { setSize(n); },
   get alive() { return aliveCount(); },
-  get ready() { ensure(0); return readyPromise; },
+  get ready() { if (!isOk()) return Promise.resolve(false); ensure(0); return readyPromise; },
   setSize, stats, define, run, map, local, shards, cancel: p => p.cancel!(), cancelAll, sync, release, evalForm, callProc, broadcast, deliver, grep, interruptible, JOB_LIMIT,
   wordIndex, wordsIn, wordsWithPrefix, filterItems, filterAsync, unlist, lexAsync, _fail, _slots: slots, _codec: codec, Future,
 };
-/* The threads boot while the page is idle after load (the old pool started its worker at load), so
-   the first job of a session, often a :s or a lex of a big file, does not wait for a boot. A job
-   that comes first still spawns at once. */
 snapshotLoad();
-if (isOk()) idle(warm);
 })();

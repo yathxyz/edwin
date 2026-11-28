@@ -28,3 +28,7 @@ A job has one outcome: successful value, failure, cancellation, or worker death.
 2. Expose the API above and verify completion/cancellation ordering, condition delivery, queueing and worker loss.
 3. Exercise revisioned text reads, reject stale proposals and offload a measured workload. Record single/multi-worker elapsed time and actual key-to-edit latency while work is in flight.
 4. Measure 1/2/4/8 workers on fixed total Scheme work, with startup distinguished from warmed runs. Measure tagged list/vector/string copying and use `fixed overhead / (1 - 1/workers)` as the theoretical lower bound on serial work for breaking even; also measure the real crossover. Compare ordinary commands and idle worker count/RSS against the original checkout. Record runtime, CPU and methodology alongside the numbers.
+
+### First pool measurement
+
+Three fresh Node 24.20.0 processes loaded the checkout (including in-process TS stripping). The first no-op Scheme future took 79–83 ms and brought RSS up by 33.7–33.9 MiB (process-wide marginal RSS, including worker startup and parsing). The mean of 50 warm no-op requests was 0.053–0.095 ms. A boot with no requests starts zero pool workers. These are cold/warm end-to-end costs, not measures of V8 isolate allocation alone.

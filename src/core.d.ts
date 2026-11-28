@@ -1807,6 +1807,8 @@ interface EdHost {
   workerCount?: number;
   jobs?: EdHostJobs | null;
   makeWorker?(data: EdPoolWorkerData): EdPoolThread;
+  /* Native V8: run the pool's trusted classic worker script in a separate isolate. */
+  makeWorkerSource?(source: string): EdPoolThread;
 }
 
 /* ---------- OT: EdOT (ot.ts) ----------
@@ -1947,7 +1949,7 @@ interface EdPoolWorkerData {
   lexSource: string;
   limits: { SCHEME_TIMEOUT: number; MIRROR_BUDGET: number };
 }
-/* A worker as the pool drives it: a page Worker, or host-node's thread wrapper. */
+/* A worker as the pool drives it: a Web Worker or a native/Node transport. */
 interface EdPoolThread {
   onmessage: ((ev: { data: any }) => void) | null; // any: messages are checked by their t field
   onerror: ((ev: { message: string; preventDefault(): void }) => void) | null;
@@ -2213,6 +2215,10 @@ interface EdNatives {
   guiDraw(json: string): void;
   guiAction(name: string, arg?: string): void;
   guiClipboard(): string | null;
+  workerCount(): number;
+  workerCreate(source: string, receive: (data: unknown, error?: string) => void): number;
+  workerPost(id: number, data: unknown, transfer?: unknown[]): void;
+  workerTerminate(id: number): void;
 }
 /* __native: what the shell's event loop calls (prelude.ts); main.ts sets the handlers. */
 interface EdNativeLoop {

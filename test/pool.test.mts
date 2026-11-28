@@ -43,15 +43,16 @@ test('the thread count is min(6, CPUs - 1), at least 1 (R4.47)', () => {
   assert.equal(ed.eval('thread-pool-size'), workerCount());
 });
 
-test('the host runs the pool from a file: threads boot and run Scheme', async () => {
+test('only demand boots an isolate; its Scheme base is available on the first job', async () => {
   assert.equal(ed.host.workers, true);
   assert.equal(P.ok, true);
-  assert.equal(await P.ready, true);
-  assert.ok(P.alive >= 1);
-  assert.equal(P.stats().scheme, 'yes');
-  assert.equal(P.scheme, true);
+  await sleep(40);
+  assert.equal(P.alive, 0);
+  const first = await ed.eval(`(thread-run (lambda () (list #\\λ (+ 9007199254740992 1) (vector 'name "💡"))))`);
+  assert.equal(ed.L.write(first), '(#\\λ 9007199254740993 #(name "💡"))');
+  assert.equal(P.alive, 1);
   assert.equal(ed.eval('(thread-pool-ok?)'), true);
-  assert.ok(ed.eval('(thread-count)') >= 1);
+  assert.equal(ed.eval('(thread-count)'), 1);
 });
 
 test('the flags in effect: code generation from strings is off when the suite asks for it (R14.11)', () => {
@@ -211,7 +212,7 @@ test('define: an exported name is accepted, a LOCAL_ONLY name runs on the main t
   await assert.rejects(P.run('no-such-job', {}), /no such job/);
 });
 
-test('a thread that dies is replaced: its job fails with thread-died, the slot comes back and runs again', async () => {
+test('a killed thread fails its job; the next request can start a replacement', async () => {
   await P.ready;
   const s = P._slots.find((s: Edwin) => s && s.ready && !s.busy);
   assert.ok(s, 'a ready slot');
@@ -220,7 +221,7 @@ test('a thread that dies is replaced: its job fails with thread-died, the slot c
   await until(() => P.stats().busy.includes(k));
   s.w.thread.terminate();   /* the thread under the slot, as a crash of the thread would */
   await assert.rejects(pr(f), (e: Condition) => e.kind === 'thread-died');
-  await until(() => P._slots[k] && P._slots[k].ready);
+  assert.equal(P._slots[k].w, null);
   assert.equal(P.stats().crashes, crashes + 1);
   assert.equal(P._slots[k].dead, false);
   assert.equal(await ed.eval(`(thread-run (lambda () (* 6 7)) :worker ${k})`), 42);
