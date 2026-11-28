@@ -1,0 +1,73 @@
+name: Windows release
+
+'on':
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version in native/Cargo.toml (without v)'
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install stable Rust (MSVC)
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - name: Install daemon runtime dependencies
+        working-directory: server
+        run: npm ci --omit=dev --ignore-scripts --no-bin-links
+      - name: Strip JavaScript sources
+        run: node tools/strip.mts --in-place src native/js
+      - name: Build GUI editor
+        run: cargo build --manifest-path native/Cargo.toml --locked --target x86_64-pc-windows-msvc --release --features gui
+      - name: Assemble and smoke-test the unpacked release
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          $expected = $env:REQUESTED_VERSION
+          if ($env:GITHUB_EVENT_NAME -eq 'push') { $expected = $env:GITHUB_REF_NAME.Substring(1) }
+          $archive = & './tools/package-windows.ps1' -OutputDirectory "$env:RUNNER_TEMP/edwin-windows" -ExpectedVersion $expected
+          $unpacked = Join-Path $env:RUNNER_TEMP 'unpacked Edwin'
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive, $unpacked)
+          node tools/smoke-windows.mts $unpacked $expected
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: edwin-windows-x64
+          path: ${{ runner.temp }}/edwin-windows/
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: edwin-windows-x64
+          path: release
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip="release/edwin-${GITHUB_REF_NAME#v}-windows-x64.zip"
+          gh release create "$GITHUB_REF_NAME" "$zip" "$zip.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
