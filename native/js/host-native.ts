@@ -160,7 +160,9 @@ function moduleLoader(suffix: string): EdHostModules {
       throw error(`Not a local module path: ${name}`);
     }
     // Let the OS resolve '..' after following symlinks. Never pass a bare name to the dynamic loader.
-    const absolute = p.startsWith('~/') ? join(HOME, p.slice(2)) : join(CWD, p);
+    const absolute = p.startsWith('~/')
+      ? `${HOME.endsWith('/') ? HOME : HOME + '/'}${p.slice(2).replace(/^\/+/, '')}`
+      : join(CWD, p);
     let resolved: string | null;
     try { resolved = N.modulePath(absolute); }
     catch (e) { throw error(String(e instanceof Error ? e.message : e)); }
