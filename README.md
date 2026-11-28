@@ -56,9 +56,9 @@ so edwind and the suites need no step. `src/host-node.cts` is checked with the s
 The snapshot builder and the desktop binary share the platform host in `native/src/sys/`.
 Windows CI checks and links both the terminal-only and GUI-enabled builds, then requires `edwin.exe --version`
 to load the V8 snapshot and print `edwin DT3`. To build locally, strip the JavaScript as above and run
-`cargo build --locked` from `native/` (`--no-default-features` for terminal-only). Use the native MSVC
-toolchain without `--target` so `native/.cargo/config.toml` selects V8's static release CRT for the snapshot
-builder as well as the executable.
+`cargo build --locked` from `native/` (`--no-default-features` for terminal-only). Use Rust 1.100 or newer
+with the native MSVC toolchain and omit `--target` so `native/.cargo/config.toml` selects V8's static release
+CRT for the snapshot builder as well as the executable.
 
 Run `edwind` separately. `edwinclient.exe` can target a running local daemon at
 `\\.\pipe\edwin-USERNAME-edit`, or at a named pipe selected with `EDWIN_SOCKET` or `--socket`.
@@ -66,7 +66,8 @@ Run `edwind` separately. `edwinclient.exe` can target a running local daemon at
 For a Linux edwind, run `edwin.exe --remote user@host:/run/user/1000/edwin/edit.sock journal.md`.
 To make it the default in PowerShell, set `$env:EDWIN_SOCKET = 'ssh://user@host/run/user/1000/edwin/edit.sock'`.
 Edwin runs `ssh.exe` from `PATH` in batch mode; set up keys and accept the host key first. To use WSL SSH,
-set `$env:EDWIN_SSH = 'wsl.exe ssh'`. Edwin splits the override on spaces without shell quoting.
+set `$env:EDWIN_SSH = 'wsl.exe ssh'`. Edwin splits the override on spaces without shell quoting, so a program
+path containing spaces cannot be given this way. Put the executable on `PATH` and use its name instead.
 
 Native file saves sync a temporary sibling and rename it over the old file. The replacement inherits the
 directory's ACL and replaces the named entry rather than updating other hard links or following symlinks.

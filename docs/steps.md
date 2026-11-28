@@ -454,8 +454,9 @@ edwind when none answers, as `emacsclient -a ''` starts an Emacs daemon. Both ar
   connection cheap). edwind's socket directory is mode 0700, so the ssh user must have access to it.
   OpenSSH forwards Unix sockets by default
   (`AllowStreamLocalForwarding`). `EDWIN_SOCKET=ssh://ex44/run/workbench-edit/edit.sock` makes the remote
-  edwind the default. On Windows both forms also work with `edwin.exe`. `EDWIN_SSH` overrides the executable
-  and any prefix arguments on either platform (space-separated, no shell quoting, e.g. `wsl.exe ssh`).
+  edwind the default. On Windows both forms also work with `edwin.exe`. `EDWIN_SSH` overrides the executable,
+  optional positional launcher words (as in `wsl.exe ssh`), and SSH options. Edwin splits on spaces without
+  shell quoting and places `-o BatchMode=yes` before the override's SSH options.
 - **Names.** A FILE argument that is not a path on this machine (not `/…`, `~…`, `./…` or `../…`) is a note on
   the remote host, named as under its notes directory (`journal.md`, `projects/edwin.md`); `./draft.txt` is a file
   here, and so is a full path, even when this machine has a notes directory at the same path. Inside, a full path under the remote notes directory is a note there; other names are files on this

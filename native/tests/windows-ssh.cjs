@@ -1,9 +1,16 @@
-// The ConPTY stand-in for `ssh -W`: newline-delimited edwind messages on stdio.
+// Stand-in for `ssh -W`: newline-delimited edwind messages on stdio.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const readline = require('node:readline');
 const [mode, ...args] = process.argv.slice(2);
-assert.deepEqual(args, ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-W', '/run/edwind.sock', '--', 'ssh://box']);
+if (mode === 'echo') {
+  readline.createInterface({ input: process.stdin }).on('line', line => {
+    if (line === '{"t":"close"}') process.stdout.write('{"t":"last"}\n', () => process.exit(0));
+    else process.stdout.write(line + '\n');
+  });
+  return;
+}
+assert.deepEqual(args, ['-o', 'BatchMode=yes', '-oBatchMode=no', '-o', 'ConnectTimeout=10', '-W', '/run/edwind.sock', '--', 'ssh://box']);
 if (mode === 'fail') {
   fs.writeSync(2, 'ssh: fixture refused the connection\n');
   process.exit(255);

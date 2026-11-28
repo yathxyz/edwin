@@ -26,7 +26,7 @@ fn ssh_command(spec: &str, default: &str) -> Result<std::process::Command, Strin
         return Err("no host in the ssh:// address".into());
     }
     let setting = std::env::var("EDWIN_SSH").unwrap_or_default();
-    let mut words = setting.split_ascii_whitespace();
+    let mut words = setting.split_ascii_whitespace().peekable();
     let program = words.next().unwrap_or(default);
     // Rust runs batch files through cmd.exe, not as direct children.
     if cfg!(windows)
@@ -38,16 +38,14 @@ fn ssh_command(spec: &str, default: &str) -> Result<std::process::Command, Strin
         return Err("EDWIN_SSH must name an executable, not a batch file".into());
     }
     let mut cmd = std::process::Command::new(program);
-    cmd.args(words)
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-W",
-            socket,
-            "--",
-        ])
+    // Positional launcher words go first (`wsl.exe ssh`), then BatchMode before
+    // any SSH option: OpenSSH keeps the first value it sees for an option.
+    while let Some(word) = words.next_if(|word| !word.starts_with('-')) {
+        cmd.arg(word);
+    }
+    cmd.args(["-o", "BatchMode=yes"])
+        .args(words)
+        .args(["-o", "ConnectTimeout=10", "-W", socket, "--"])
         .arg(format!("{SSH_PREFIX}{dest}"));
     Ok(cmd)
 }

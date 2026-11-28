@@ -7,9 +7,9 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, PipeReader, Read, Write};
 use std::os::windows::fs::{self as winfs, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::os::windows::process::CommandExt;
+use std::os::windows::process::{ChildExt, CommandExt};
 use std::path::Path;
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -30,7 +30,9 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::{
     PeekNamedPipe, SetNamedPipeHandleState, PIPE_NOWAIT, PIPE_READMODE_BYTE,
 };
-use windows_sys::Win32::System::Threading::{WaitForSingleObject, CREATE_NO_WINDOW};
+use windows_sys::Win32::System::Threading::{
+    ResumeThread, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+};
 use windows_sys::Win32::System::WindowsProgramming::GetUserNameW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VkKeyScanW, VK_MENU};
 
@@ -628,7 +630,10 @@ impl Pipe {
     }
 
     fn ssh(spec: &str) -> Result<Self, String> {
-        let mut cmd = super::ssh_command(spec, "ssh.exe")?;
+        Self::spawn_ssh(super::ssh_command(spec, "ssh.exe")?)
+    }
+
+    fn spawn_ssh(mut cmd: Command) -> Result<Self, String> {
         let result = (|| -> io::Result<Self> {
             let job = ssh_job()?;
             let (stdin, tx) = io::pipe()?;
@@ -636,20 +641,22 @@ impl Pipe {
             let (stderr, err) = io::pipe()?;
             nonblocking(tx.as_raw_handle())?;
             let mut child = cmd
-                .creation_flags(CREATE_NO_WINDOW)
+                .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
                 .stdin(Stdio::from(stdin))
                 .stdout(Stdio::from(rx))
                 .stderr(Stdio::from(err))
                 .spawn()?;
-            // SAFETY: the job and process handles are live. If ssh already exited,
-            // keep the connection long enough to collect its stderr.
+            // SAFETY: both handles are live. No child code can run before the job is assigned.
             if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0
             {
                 let error = io::Error::last_os_error();
-                if !matches!(child.try_wait(), Ok(Some(_))) {
-                    let _ = child.kill();
-                    return Err(error);
-                }
+                let _ = child.kill();
+                return Err(error);
+            }
+            // SAFETY: Child owns the handle to its suspended main thread. If resume
+            // fails, dropping the job terminates the suspended process.
+            if unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } == u32::MAX {
+                return Err(io::Error::last_os_error());
             }
             Ok(Self::new(
                 File::from(OwnedHandle::from(tx)),
@@ -695,11 +702,19 @@ impl Pipe {
     fn flush(&mut self) -> io::Result<()> {
         while !self.output.is_empty() {
             let (part, _) = self.output.as_slices();
-            let n = self.file.write(part)?;
-            if n == 0 {
-                break; // Pipe buffer is full; try again on the next poll.
-            }
-            self.output.drain(..n);
+            // A NOWAIT pipe can report no progress for a write that does not fit.
+            let mut len = part.len().min(4096);
+            let written = loop {
+                let n = self.file.write(&part[..len])?;
+                if n != 0 {
+                    break n;
+                }
+                if len == 1 {
+                    return Ok(()); // No space even for one byte; try on the next poll.
+                }
+                len /= 2;
+            };
+            self.output.drain(..written);
         }
         Ok(())
     }
@@ -708,9 +723,13 @@ impl Pipe {
         let mut buf = [0u8; 65536];
         if let Some(ssh) = &mut self.ssh {
             ssh.record_stderr();
-            let n = read_available(&mut ssh.stdout, &mut buf)?;
-            self.input.extend_from_slice(&buf[..n]);
-            return Ok(());
+            loop {
+                let n = read_available(&mut ssh.stdout, &mut buf)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                self.input.extend_from_slice(&buf[..n]);
+            }
         }
         loop {
             match self.file.read(&mut buf) {
@@ -724,10 +743,8 @@ impl Pipe {
 
     fn probe(&mut self, ms: u32) -> Result<(), String> {
         let end = Instant::now() + Duration::from_millis(ms.max(1) as u64);
-        self.send(r#"{"t":"ping","rid":"edwin-probe"}"#)
-            .map_err(|e| self.error(e))?;
+        let mut written = self.send(r#"{"t":"ping","rid":"edwin-probe"}"#);
         loop {
-            self.flush().map_err(|e| self.error(e))?;
             let received = self.receive();
             if let Some(lf) = self.input.iter().position(|&b| b == b'\n') {
                 if self.input.first() != Some(&b'{') {
@@ -739,12 +756,13 @@ impl Pipe {
                 self.input.drain(..=lf);
                 return Ok(());
             }
-            received.map_err(|e| self.error(e))?;
+            written.and(received).map_err(|e| self.error(e))?;
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(format!("no answer in {} s", ms / 1000));
             }
             std::thread::sleep(left.min(PIPE_POLL_INTERVAL));
+            written = self.flush();
         }
     }
 }
@@ -766,13 +784,17 @@ pub fn sock_open(path: &str, wait: Option<u32>) -> Result<u32, String> {
     if let Some(ms) = wait {
         pipe.probe(ms)?;
     }
-    Ok(PIPES.with(|pipes| {
+    Ok(register_pipe(pipe))
+}
+
+fn register_pipe(pipe: Pipe) -> u32 {
+    PIPES.with(|pipes| {
         let mut pipes = pipes.borrow_mut();
         pipes.next_id += 1;
         let id = pipes.next_id;
         pipes.open.insert(id, pipe);
         id
-    }))
+    })
 }
 
 pub fn sock_send(id: u32, line: &str) -> bool {
@@ -809,10 +831,10 @@ fn poll_pipes() -> Ready {
     PIPES.with(|pipes| {
         let Pipes { open, errors, .. } = &mut *pipes.borrow_mut();
         open.retain(|&id, pipe| {
-            let result = match pipe.failed.take() {
-                Some(e) => Err(e),
-                None => pipe.flush().and_then(|()| pipe.receive()),
-            };
+            let written = pipe.failed.take().map_or_else(|| pipe.flush(), Err);
+            // Even a failed write can have a final reply waiting on stdout.
+            let received = pipe.receive();
+            let result = written.and(received);
             if let Some(lf) = pipe.input.iter().rposition(|&b| b == b'\n') {
                 for line in pipe.input[..lf].split(|&b| b == b'\n') {
                     ready
@@ -897,6 +919,40 @@ pub fn wait(timeout: i32) -> Ready {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_round_trips_large_line_and_delivers_final_reply_on_write_failure() {
+        let mut cmd = Command::new("node.exe");
+        cmd.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/windows-ssh.cjs"))
+            .arg("echo");
+        let pipe = Pipe::spawn_ssh(cmd).expect("start SSH echo fixture");
+        let child = pipe.ssh.as_ref().unwrap().child.as_raw_handle();
+        let id = register_pipe(pipe);
+        let payload = format!(r#"{{"data":"{}"}}"#, "0é2😁456789".repeat(12_000));
+        assert!(sock_send(id, &payload));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let echoed = loop {
+            let ready = wait(20);
+            if !ready.socket_lines.is_empty() {
+                break ready.socket_lines;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "large SSH message did not round trip"
+            );
+        };
+        assert_eq!(echoed, [(id, Some(payload))]);
+
+        assert!(sock_send(id, r#"{"t":"close"}"#));
+        // SAFETY: the child is owned by the registered pipe, which isn't polled here.
+        assert_eq!(unsafe { WaitForSingleObject(child, 5_000) }, WAIT_OBJECT_0);
+        assert!(!sock_send(id, r#"{"t":"ping"}"#));
+        assert_eq!(
+            wait(0).socket_lines,
+            [(id, Some(r#"{"t":"last"}"#.into())), (id, None)]
+        );
+        let _ = sock_error(id);
+    }
 
     #[test]
     fn vt_input_disables_line_editing_echo_and_interrupts() {

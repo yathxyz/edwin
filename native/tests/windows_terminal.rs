@@ -272,7 +272,7 @@ fn remote_ssh_draws_a_note_reconnects_and_quits() {
     let mut tty = Terminal::start(
         &cwd,
         "--remote box:/run/edwind.sock fixture.md .\\local.txt",
-        &[("EDWIN_SSH", "node.exe windows-ssh.cjs serve")],
+        &[("EDWIN_SSH", "node.exe windows-ssh.cjs serve -oBatchMode=no")],
     );
     tty.see("Remote first connection");
     std::fs::write(cwd.0.join("drop-ssh"), "").unwrap();
@@ -319,7 +319,7 @@ fn remote_ssh_reports_stderr_without_entering_alternate_screen() {
         "",
         &[
             ("EDWIN_SOCKET", "ssh://box/run/edwind.sock"),
-            ("EDWIN_SSH", "node.exe windows-ssh.cjs fail"),
+            ("EDWIN_SSH", "node.exe windows-ssh.cjs fail -oBatchMode=no"),
         ],
     );
     tty.see("ssh: fixture refused the connection");
