@@ -4,7 +4,7 @@ use super::{Ready, SSH_PREFIX};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, PipeReader, Read, Write};
+use std::io::{self, IsTerminal, PipeReader, Read, Write};
 use std::os::windows::fs::{self as winfs, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::{ChildExt, CommandExt};
@@ -208,17 +208,17 @@ fn console_device(name: PCWSTR) -> io::Result<OwnedHandle> {
 pub fn write_stderr(text: &str) {
     let stderr = io::stderr();
     let handle = stderr.as_raw_handle();
-    // Rust can silently discard writes to a missing standard stream.
-    // Preserve redirection when stderr works; otherwise use the attached console.
-    if !handle.is_null()
-        && handle != INVALID_HANDLE_VALUE
-        && stderr.lock().write_all(text.as_bytes()).is_ok()
-    {
+    // Preserve redirection. For an interactive console, write directly to the
+    // active buffer rather than relying on the standard handle or its code page.
+    let redirected = !handle.is_null() && handle != INVALID_HANDLE_VALUE && !stderr.is_terminal();
+    if redirected && stderr.lock().write_all(text.as_bytes()).is_ok() {
         return;
     }
     if let Ok(console) = console_device(CONOUT) {
         let text: Vec<_> = text.encode_utf16().collect();
         let _ = write_console(console.as_raw_handle(), &text);
+    } else if !redirected {
+        let _ = stderr.lock().write_all(text.as_bytes());
     }
 }
 
@@ -591,9 +591,12 @@ struct Ssh {
 }
 
 impl Ssh {
-    fn record_stderr(&mut self) {
+    fn record_stderr(&mut self, reads: usize) {
         let mut tail = [0; 8192];
-        if let Ok(n @ 1..) = read_available(&mut self.stderr, &mut tail) {
+        for _ in 0..reads {
+            let Ok(n @ 1..) = read_available(&mut self.stderr, &mut tail) else {
+                break;
+            };
             let discard = (self.diagnostic.len() + n).saturating_sub(tail.len());
             self.diagnostic.drain(..discard);
             self.diagnostic.extend_from_slice(&tail[..n]);
@@ -601,7 +604,7 @@ impl Ssh {
     }
 
     fn reason(&mut self) -> String {
-        self.record_stderr();
+        self.record_stderr(8);
         let text = String::from_utf8_lossy(&self.diagnostic);
         let mut lines: Vec<_> = text
             .lines()
@@ -734,7 +737,7 @@ impl Pipe {
     fn receive(&mut self) -> io::Result<()> {
         let mut buf = [0u8; 65536];
         if let Some(ssh) = &mut self.ssh {
-            ssh.record_stderr();
+            ssh.record_stderr(1);
             loop {
                 let n = read_available(&mut ssh.stdout, &mut buf)?;
                 if n == 0 {
@@ -768,7 +771,15 @@ impl Pipe {
                 self.input.drain(..=lf);
                 return Ok(());
             }
-            written.and(received).map_err(|e| self.error(e))?;
+            if let Err(error) = written.and(received) {
+                // A pipe can close before ssh finishes writing its diagnostic.
+                // Bound the startup wait in case another process holds a pipe.
+                if let Some(ssh) = &self.ssh {
+                    // SAFETY: Child owns the live process handle.
+                    unsafe { WaitForSingleObject(ssh.child.as_raw_handle(), 100) };
+                }
+                return Err(self.error(error));
+            }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(format!("no answer in {} s", ms / 1000));

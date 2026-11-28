@@ -255,7 +255,12 @@ fn run() -> i32 {
             Ok(c) => Some(c),
             Err(why) => {
                 #[cfg(windows)]
-                sys::write_stderr(&format!("{}: {why}\n", name()));
+                {
+                    // Attach is probed before opening the terminal; if this changes,
+                    // restore the console before writing the final diagnostic.
+                    let _ = sys::tty_close();
+                    sys::write_stderr(&format!("{}: {why}\n", name()));
+                }
                 #[cfg(not(windows))]
                 eprintln!("{}: {why}", name());
                 return 1;

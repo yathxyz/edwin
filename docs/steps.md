@@ -465,7 +465,7 @@ edwind when none answers, as `emacsclient -a ''` starts an Emacs daemon. Both ar
 - **The connection.** The start waits up to 30 s for the remote edwind to answer (a ping before hello, which
   draws an error reply and proves the whole path; since 2026-11-13 a local edwind is asked the same way) and otherwise exits with status 1 and ssh's reason ("Could not
   resolve hostname", "open failed: connect failed"), before the terminal or a window is taken. On Windows
-  the diagnostic goes to stderr, or to the attached console if stderr is unavailable. The subsequent
+  the diagnostic is written directly to the attached console unless stderr is redirected. The subsequent
   hello must receive welcome within another 30 s; a timeout or a connection that closes before welcome ends the
   client with status 1 and a message naming the edwind, restoring the terminal if taken. After welcome, a dropped connection is retried while the
   editor runs, as the browser's frames retry: the frame keeps its replica, edits wait in its queue, and ssh's
