@@ -617,6 +617,9 @@ fn run_worker(exit: &ReportExit, source: Packet, inbox: mpsc::Receiver<Packet>) 
 }
 
 #[cfg(test)]
+pub(crate) use tests::exercise_retirement;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -645,20 +648,8 @@ mod tests {
         assert!(replies.pop().is_none());
     }
 
-    #[test]
-    fn cancelled_threads_keep_their_slots_and_shutdown_joins_them() {
-        // init_v8 configures a 64 MiB V8 stack, larger than the test harness stack.
-        std::thread::Builder::new().stack_size(96 << 20).spawn(exercise_retirement)
-            .unwrap().join().unwrap();
-    }
-
-    fn exercise_retirement() {
-        crate::module_tests::init_test_v8();
-        let isolate = &mut v8::Isolate::new(Default::default());
+    pub(crate) fn exercise_retirement(scope: &mut v8::HandleScope) {
         let runtime = Runtime::start();
-        let scope = &mut v8::HandleScope::new(isolate);
-        let context = v8::Context::new(scope, Default::default());
-        let scope = &mut v8::ContextScope::new(scope, context);
         fn ignore(_: &mut v8::HandleScope, _: v8::FunctionCallbackArguments, _: v8::ReturnValue) {}
         let receive = v8::Function::new(scope, ignore).unwrap();
         let (release, blocked) = mpsc::channel();
