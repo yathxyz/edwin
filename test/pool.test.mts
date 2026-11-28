@@ -205,6 +205,39 @@ test('workers read the captured UTF-16 revision, while proposals require the liv
   assert.equal(b.text, '!' + text);
 });
 
+test('an encoded snapshot cannot mutate the captured text without an edit', async () => {
+  const b = await fresh('a'.repeat(65536));
+  const snapshot = ed.eval('(define wire-snapshot (buffer-snapshot)) wire-snapshot');
+  const revision = b.ver;
+  const encoded = P._codec.encode(snapshot);
+  if (ArrayBuffer.isView(encoded.data)) (encoded.data as Uint16Array)[0] = 90;
+  encoded.data = 'X';
+  assert.equal(await ed.eval('(future (snapshot-char-code wire-snapshot 1))'), 97);
+  assert.equal(b.ver, revision);
+});
+
+test('closing a channel notifies all receivers even when an inline listener throws', () => {
+  ed.eval('(define close-ch (make-channel))');
+  const first = ed.eval('(channel-receive close-ch)');
+  const second = ed.eval('(channel-receive close-ch)');
+  first.then(() => { throw new Error('broken listener'); }, assert.fail);
+  let notified = false;
+  first.then(() => { notified = true; }, assert.fail);
+  ed.eval('(channel-close! close-ch)');
+  assert.equal(notified, true);
+  assert.equal(second.settled, true);
+  assert.equal(second.value, ed.L.S.EOF);
+});
+
+test('pending receives are bounded and cancellation frees capacity', () => {
+  ed.eval('(define waiting-ch (make-channel 1)) (define waits (map (lambda (n) (channel-receive waiting-ch)) (iota 64)))');
+  assert.throws(() => ed.eval('(channel-receive waiting-ch)'), (e: Condition) => e.kind === 'channel-full');
+  assert.equal(ed.eval('(future-cancel (car waits))'), true);
+  const last = ed.eval('(channel-receive waiting-ch)');
+  ed.eval('(channel-close! waiting-ch)');
+  assert.equal(last.value, ed.L.S.EOF);
+});
+
 test('redisplay lex labels its result with the revision read after queuing', async () => {
   const saved = P.size;
   P.size = 1;

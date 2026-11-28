@@ -148,16 +148,16 @@ function deferredStorage(): EdHostStorage & { flush(): void; open(file: string):
   };
 }
 
-function makeWorkerSource(source: string): EdPoolThread {
+function makeWorkerSource(source: string): EdPoolThread | null {
   const thread: EdPoolThread = {
     closed: false,
     onmessage: null,
     onerror: null,
-    postMessage(data, transfer) { if (!thread.closed) N.workerPost(id, data, transfer); },
+    postMessage(data, transfer) { if (!thread.closed) N.workerPost(id!, data, transfer); },
     terminate() {
       if (thread.closed) return;
       thread.closed = true;
-      N.workerTerminate(id);
+      N.workerTerminate(id!);
     },
   };
   const id = N.workerCreate(source, (data, error) => {
@@ -170,7 +170,7 @@ function makeWorkerSource(source: string): EdPoolThread {
       }
     } catch (e) { console.error(e); }
   });
-  return thread;
+  return id === null ? null : thread;
 }
 
 /* Per evaluator, not shared with another V8 context or with edwind. The snapshot's map starts empty. */

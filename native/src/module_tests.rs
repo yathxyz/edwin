@@ -1,6 +1,11 @@
 use super::{natives, snapshot, ICU_DATA, SNAPSHOT};
 use std::path::{Path, PathBuf};
 
+pub(crate) fn init_test_v8() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| snapshot::init_v8(&ICU_DATA.0));
+}
+
 #[test]
 fn native_modules_from_scheme() {
     let Some(dir) = std::env::var_os("EDWIN_TEST_MODULE_DIR").map(PathBuf::from) else {
@@ -71,7 +76,7 @@ fn exercise(dir: &Path) {
         let file = dir.join(name);
         assert!(file.is_file(), "missing module fixture: {}", file.display());
     }
-    snapshot::init_v8(&ICU_DATA.0);
+    init_test_v8();
     natives::start_clock(std::time::Instant::now());
     let params = v8::CreateParams::default()
         .external_references(&**natives::external_refs())

@@ -1818,7 +1818,7 @@ interface EdHost {
   jobs?: EdHostJobs | null;
   makeWorker?(data: EdPoolWorkerData): EdPoolThread;
   /* Native V8: run the pool's trusted classic worker script in a separate isolate. */
-  makeWorkerSource?(source: string): EdPoolThread;
+  makeWorkerSource?(source: string): EdPoolThread | null;
 }
 
 /* ---------- OT: EdOT (ot.ts) ----------
@@ -2232,7 +2232,7 @@ interface EdNatives {
   guiAction(name: string, arg?: string): void;
   guiClipboard(): string | null;
   workerCount(): number;
-  workerCreate(source: string, receive: (data: unknown, error?: string) => void): number;
+  workerCreate(source: string, receive: (data: unknown, error?: string) => void): number | null;
   workerPost(id: number, data: unknown, transfer?: unknown[]): void;
   workerTerminate(id: number): void;
 }

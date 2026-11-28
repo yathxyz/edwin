@@ -2,9 +2,9 @@
 //! structured-clone bytes and moved ArrayBuffer backing stores go through the channels.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, LazyLock, OnceLock};
+use std::sync::{mpsc, Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 
@@ -80,6 +80,13 @@ impl v8::ValueSerializerImpl for CloneDelegate {
 impl v8::ValueDeserializerImpl for CloneDelegate {}
 
 impl Packet {
+    fn retained_bytes(&self) -> usize {
+        self.moved.iter().fold(
+            self.bytes.capacity() + self.moved.capacity() * std::mem::size_of::<MovedBuffer>(),
+            |total, buffer| total.saturating_add(buffer.0.byte_length()),
+        )
+    }
+
     fn write<'s>(
         scope: &mut v8::HandleScope<'s>,
         data: v8::Local<'s, v8::Value>,
@@ -172,17 +179,89 @@ enum Reply {
     Failed(Id, String),
 }
 
+const REPLY_COUNT: usize = 64;
+const REPLY_BYTES: usize = 128 << 20;
+
+impl Reply {
+    fn id(&self) -> Id {
+        match self {
+            Self::Message(id, _) | Self::Finished(id) | Self::Failed(id, _) => *id,
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Message(_, packet) => packet.retained_bytes(),
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReplyBudget {
+    count: usize,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Replies {
+    queue: VecDeque<Reply>,
+    // A failed worker keeps its registry entry, but cannot enqueue again.
+    workers: HashMap<Id, Option<ReplyBudget>>,
+}
+
+impl Replies {
+    fn push(&mut self, reply: Reply) -> bool {
+        let id = reply.id();
+        let Some(Some(budget)) = self.workers.get_mut(&id) else { return false };
+        let bytes = reply.retained_bytes();
+        if budget.count >= REPLY_COUNT || bytes > REPLY_BYTES - budget.bytes {
+            self.queue.retain(|r| r.id() != id);
+            self.fail(id, "native worker reply transport overflow".into());
+            return false;
+        }
+        budget.count += 1;
+        budget.bytes += bytes;
+        self.queue.push_back(reply);
+        true
+    }
+
+    fn fail(&mut self, id: Id, error: String) {
+        if let Some(budget) = self.workers.get_mut(&id) {
+            if budget.take().is_some() {
+                self.queue.push_back(Reply::Failed(id, error));
+            }
+        }
+    }
+
+    fn pop(&mut self) -> Option<Reply> {
+        let reply = self.queue.pop_front()?;
+        if let Some(Some(budget)) = self.workers.get_mut(&reply.id()) {
+            budget.count -= 1;
+            budget.bytes -= reply.retained_bytes();
+        }
+        Some(reply)
+    }
+
+    fn remove(&mut self, id: Id) {
+        self.workers.remove(&id);
+        self.queue.retain(|r| r.id() != id);
+    }
+}
+
 struct Worker {
     input: mpsc::Sender<Packet>,
     control: Arc<Control>,
     receive: v8::Global<v8::Function>,
     pending: usize,
+    thread: std::thread::JoinHandle<()>,
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
+impl Worker {
+    fn stop(self) -> std::thread::JoinHandle<()> {
         self.control.cancel();
-        // Dropping `input` below also wakes an idle worker blocked in recv().
+        // The input sender drops here, waking an idle worker blocked in recv().
+        self.thread
     }
 }
 
@@ -191,14 +270,48 @@ struct Host {
     workers: HashMap<Id, Worker>,
     next_id: Id,
     pending: usize,
-    replies: Option<(mpsc::Sender<Reply>, mpsc::Receiver<Reply>)>,
+    replies: Option<Arc<Mutex<Replies>>>,
+    retiring: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Host {
-    fn remove(&mut self, id: Id) -> Option<Worker> {
+    fn remove(&mut self, id: Id) -> Option<v8::Global<v8::Function>> {
         let worker = self.workers.remove(&id)?;
         self.pending -= worker.pending;
-        Some(worker)
+        self.replies.as_ref().unwrap().lock().unwrap().remove(id);
+        let Worker { input, control, receive, thread, .. } = worker;
+        control.cancel();
+        drop(input);
+        self.retiring.push(thread);
+        Some(receive)
+    }
+
+    fn reap(&mut self) {
+        let mut i = 0;
+        while i < self.retiring.len() {
+            if self.retiring[i].is_finished() {
+                let _ = self.retiring.swap_remove(i).join();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn has_capacity(&mut self, limit: usize) -> bool {
+        self.reap();
+        self.workers.len() + self.retiring.len() < limit
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if let Some(replies) = &self.replies {
+            *replies.lock().unwrap() = Replies::default();
+        }
+        self.retiring.extend(self.workers.drain().map(|(_, worker)| worker.stop()));
+        for thread in self.retiring.drain(..) {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -207,7 +320,7 @@ thread_local! {
 }
 
 /// Only the editor runtime has a host; snapshot creation must not start workers. Drop the host
-/// before the editor isolate, without joining any worker threads.
+/// and join its workers before the editor isolate is disposed.
 pub struct Runtime;
 
 impl Runtime {
@@ -238,27 +351,32 @@ pub fn create<'s>(
         throw(scope, "native worker source must be a string");
         return;
     }
-    let Some(source) = Packet::write(scope, source, None) else { return };
-    let result = HOST.with(|h| -> Result<Id, String> {
+    let result = HOST.with(|h| -> Result<Option<Id>, String> {
         let mut h = h.borrow_mut();
         let host = h.as_mut().ok_or("native workers are unavailable during snapshot creation")?;
-        if host.workers.len() >= *WORKER_COUNT {
-            return Err("native worker limit reached".into());
+        if !host.has_capacity(*WORKER_COUNT) {
+            return Ok(None);
         }
+        let Some(source) = Packet::write(scope, source, None) else { return Ok(None) };
         let id = host.next_id.checked_add(1).ok_or("native worker identifiers exhausted")?;
         let (send, inbox) = mpsc::channel();
         let control = Arc::new(Control::default());
         let worker_control = control.clone();
-        let replies = host.replies.get_or_insert_with(mpsc::channel).0.clone();
+        let replies = host.replies.get_or_insert_with(Default::default);
+        replies.lock().unwrap().workers.insert(id, Some(ReplyBudget::default()));
+        let worker_replies = replies.clone();
         // V8's --stack-size=65536 applies here too. Match the editor's OS-thread stack reservation.
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("edwin-worker".into())
             .stack_size(96 << 20)
             .spawn(move || {
-                let mut exit = ReportExit { id, replies, control: worker_control, reason: None };
+                let mut exit = ReportExit { id, replies: worker_replies, control: worker_control, reason: None };
                 exit.reason = run_worker(&exit, source, inbox).err();
-            })
-            .map_err(|err| format!("could not start native worker: {err}"))?;
+            });
+        let thread = thread.map_err(|err| {
+            replies.lock().unwrap().remove(id);
+            format!("could not start native worker: {err}")
+        })?;
         host.next_id = id;
         host.pending += 1;
         host.workers.insert(id, Worker {
@@ -266,11 +384,13 @@ pub fn create<'s>(
             control,
             receive: v8::Global::new(scope, receive),
             pending: 1,
+            thread,
         });
-        Ok(id)
+        Ok(Some(id))
     });
     match result {
-        Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
+        Ok(Some(id)) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
+        Ok(None) => rv.set(v8::null(scope).into()),
         Err(err) => throw(scope, &err),
     }
 }
@@ -296,13 +416,14 @@ pub fn post<'s>(scope: &mut v8::HandleScope<'s>, args: v8::FunctionCallbackArgum
 
 pub fn terminate(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
     if let Some(id) = args.get(0).uint32_value(scope) {
-        let worker = HOST.with(|h| h.borrow_mut().as_mut()?.remove(id));
-        drop(worker);
+        HOST.with(|h| {
+            if let Some(host) = h.borrow_mut().as_mut() { host.remove(id); }
+        });
     }
 }
 
 pub fn busy() -> bool {
-    HOST.with(|h| h.borrow().as_ref().is_some_and(|host| host.pending != 0))
+    HOST.with(|h| h.borrow().as_ref().is_some_and(|host| host.pending != 0 || !host.retiring.is_empty()))
 }
 
 /// Bound terminal/window sleep only when there is work in flight. Idle workers block in recv(),
@@ -319,9 +440,12 @@ pub fn limit_wait(ms: f64) -> f64 {
 }
 
 pub fn pump(scope: &mut v8::HandleScope) {
+    HOST.with(|h| {
+        if let Some(host) = h.borrow_mut().as_mut() { host.reap(); }
+    });
     // Yield to input even if a worker floods the channel with progress events.
     for _ in 0..64 {
-        let reply = HOST.with(|h| h.borrow().as_ref()?.replies.as_ref()?.1.try_recv().ok());
+        let reply = HOST.with(|h| h.borrow().as_ref()?.replies.as_ref()?.lock().unwrap().pop());
         let Some(reply) = reply else { break };
         if let Reply::Finished(id) = reply {
             HOST.with(|h| {
@@ -361,9 +485,8 @@ pub fn pump(scope: &mut v8::HandleScope) {
 }
 
 fn fail(scope: &mut v8::HandleScope, id: Id, error: &str) {
-    if let Some(worker) = HOST.with(|h| h.borrow_mut().as_mut()?.remove(id)) {
-        let receive = v8::Local::new(scope, &worker.receive);
-        drop(worker);
+    if let Some(receive) = HOST.with(|h| h.borrow_mut().as_mut()?.remove(id)) {
+        let receive = v8::Local::new(scope, &receive);
         let error = v8::String::new(scope, error).unwrap();
         let undef = v8::undefined(scope);
         receive.call(scope, undef.into(), &[undef.into(), error.into()]);
@@ -374,7 +497,7 @@ fn fail(scope: &mut v8::HandleScope, id: Id, error: &str) {
 /// the slot out of the registry first, so even responses already queued cannot reach a new job.
 struct ReportExit {
     id: Id,
-    replies: mpsc::Sender<Reply>,
+    replies: Arc<Mutex<Replies>>,
     control: Arc<Control>,
     reason: Option<String>,
 }
@@ -383,21 +506,23 @@ impl Drop for ReportExit {
     fn drop(&mut self) {
         if !self.control.cancelled() {
             let reason = self.reason.take().unwrap_or_else(|| "native worker exited unexpectedly".into());
-            let _ = self.replies.send(Reply::Failed(self.id, reason));
+            self.replies.lock().unwrap().fail(self.id, reason);
         }
     }
 }
 
 struct Realm {
     id: Id,
-    replies: mpsc::Sender<Reply>,
+    replies: Arc<Mutex<Replies>>,
     clock: Instant,
 }
 
 fn post_reply<'s>(scope: &mut v8::HandleScope<'s>, args: v8::FunctionCallbackArguments<'s>, _: v8::ReturnValue) {
     if let Some(packet) = packet_from_args(scope, &args, 0) {
         let realm = scope.get_slot::<Realm>().unwrap();
-        let _ = realm.replies.send(Reply::Message(realm.id, packet));
+        if !realm.replies.lock().unwrap().push(Reply::Message(realm.id, packet)) {
+            scope.terminate_execution();
+        }
     }
 }
 
@@ -466,7 +591,9 @@ fn run_worker(exit: &ReportExit, source: Packet, inbox: mpsc::Receiver<Packet>) 
         v8::Script::compile(scope, source, None)?.run(scope)?;
         Some(())
     })?;
-    let _ = exit.replies.send(Reply::Finished(exit.id));
+    if !exit.replies.lock().unwrap().push(Reply::Finished(exit.id)) {
+        return Ok(());
+    }
     while let Ok(packet) = inbox.recv() {
         if exit.control.cancelled() {
             break;
@@ -482,7 +609,82 @@ fn run_worker(exit: &ReportExit, source: Packet, inbox: mpsc::Receiver<Packet>) 
             receive.call(scope, global.into(), &[event.into()])?;
             Some(())
         })?;
-        let _ = exit.replies.send(Reply::Finished(exit.id));
+        if !exit.replies.lock().unwrap().push(Reply::Finished(exit.id)) {
+            break;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflow_replaces_replies_with_one_failure_and_removal_discards_old_packets() {
+        let mut replies = Replies::default();
+        for id in 1..=3 {
+            replies.workers.insert(id, Some(ReplyBudget::default()));
+        }
+        let message = |id, bytes| Reply::Message(id, Packet { bytes: Vec::with_capacity(bytes), moved: Vec::new() });
+        for _ in 0..REPLY_COUNT {
+            assert!(replies.push(message(1, 0)));
+        }
+        assert!(replies.push(message(2, REPLY_BYTES / 2 + 1)));
+        assert!(replies.push(message(3, 1)));
+        assert!(!replies.push(message(1, 0)));
+        assert!(!replies.push(message(2, REPLY_BYTES / 2 + 1)));
+        replies.fail(1, "duplicate failure".into());
+        replies.remove(3);
+        assert!(!replies.push(message(3, 0)));
+        for id in 1..=2 {
+            let Some(Reply::Failed(actual, message)) = replies.pop() else { panic!("overflow must be delivered") };
+            assert_eq!(actual, id);
+            assert!(message.contains("transport overflow"));
+        }
+        assert!(replies.pop().is_none());
+    }
+
+    #[test]
+    fn cancelled_threads_keep_their_slots_and_shutdown_joins_them() {
+        crate::module_tests::init_test_v8();
+        let isolate = &mut v8::Isolate::new(Default::default());
+        let runtime = Runtime::start();
+        let scope = &mut v8::HandleScope::new(isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let receive = v8::Function::new(scope, |_, _, _| {}).unwrap();
+        let (release, blocked) = mpsc::channel();
+        let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exited = retired.clone();
+        let (input, inbox) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            // Model a worker which remains in a native callback after cancellation.
+            assert!(inbox.recv().is_err());
+            blocked.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            exited.store(true, Ordering::Release);
+        });
+        HOST.with(|h| {
+            let mut h = h.borrow_mut();
+            let host = h.as_mut().unwrap();
+            host.replies = Some(Default::default());
+            host.workers.insert(1, Worker {
+                input, control: Default::default(), receive: v8::Global::new(scope, receive), pending: 0, thread,
+            });
+            assert!(host.remove(1).is_some());
+            assert!(!host.has_capacity(1));
+
+            let (input, inbox) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                // Shutdown must cancel active workers before joining a retiring worker.
+                assert!(inbox.recv().is_err());
+                release.send(()).unwrap();
+            });
+            host.workers.insert(2, Worker {
+                input, control: Default::default(), receive: v8::Global::new(scope, receive), pending: 0, thread,
+            });
+        });
+        drop(runtime);
+        assert!(retired.load(Ordering::Acquire));
+    }
 }
