@@ -109,6 +109,9 @@ fn print(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: 
 }
 fn eprint(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let s = arg_str(scope, &args, 0);
+    #[cfg(windows)]
+    sys::write_stderr(&s);
+    #[cfg(not(windows))]
     let _ = std::io::stderr().write_all(s.as_bytes());
 }
 fn env(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
@@ -472,15 +475,14 @@ fn sock_close(
     sys::sock_close(id);
 }
 
-/* ---------- edwinclient: main.rs found its edwind before V8 started ---------- */
+/* ---------- main.rs finds edwind before taking the terminal ---------- */
 thread_local! {
     static CLIENT: Cell<bool> = const { Cell::new(false) };
     static EDWIND: std::cell::RefCell<Option<(String, u32)>> = const { std::cell::RefCell::new(None) };
 }
-/// The program runs as edwinclient; EDWIND is the edwind it attached to and the connection it opened (none
-/// when main.ts is to answer first: --help, --version, a usage error).
-pub fn set_client(edwind: Option<(String, u32)>) {
-    CLIENT.with(|c| c.set(true));
+/// The executable name and the initial connection (none for standalone or for a usage answer).
+pub fn set_attachment(client: bool, edwind: Option<(String, u32)>) {
+    CLIENT.with(|c| c.set(client));
     EDWIND.with(|e| *e.borrow_mut() = edwind);
 }
 /// Whether the program runs as edwinclient.
@@ -490,6 +492,13 @@ fn client(
     mut rv: v8::ReturnValue,
 ) {
     rv.set(v8::Boolean::new(scope, CLIENT.with(|c| c.get())).into());
+}
+fn windows(
+    scope: &mut v8::HandleScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    rv.set(v8::Boolean::new(scope, cfg!(windows)).into());
 }
 /// [address, connection] of edwinclient's edwind, or null.
 fn edwind(
@@ -589,7 +598,8 @@ macro_rules! natives {
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree, "removeDir" remove_dir, "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,
-            "guiDraw" gui_draw, "guiAction" gui_action, "guiClipboard" gui_clipboard, "client" client, "edwind" edwind
+            "guiDraw" gui_draw, "guiAction" gui_action, "guiClipboard" gui_clipboard, "client" client, "edwind" edwind,
+            "windows" windows
         )
     };
 }

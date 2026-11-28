@@ -1213,7 +1213,7 @@ fn remote_notes_go_through_ssh() {
     let d = workdir("remote");
     std::fs::write(d.join("local.txt"), "local\n").unwrap();
     let ssh = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-ssh");
-    let ssh = ssh.to_str().unwrap();
+    let ssh = format!("{} -oBatchMode=no", ssh.display());
     let remote = format!("box:{}", up.socket);
     // The same path on both machines here: as an argument, a full path is a file on this machine all the same.
     let here = format!("{}/here.md", up.notes);
@@ -1224,7 +1224,7 @@ fn remote_notes_go_through_ssh() {
         &d,
         &c,
         &["--remote", &remote, "a.md", "./local.txt", &here],
-        &[("EDWIN_SSH", ssh), ("NODE_OPTIONS", &node_options())],
+        &[("EDWIN_SSH", &ssh), ("NODE_OPTIONS", &node_options())],
     );
     t.ready();
     t.pump(500);
@@ -1245,7 +1245,7 @@ fn remote_notes_go_through_ssh() {
         &d,
         &c,
         &["--remote", "unreachable:/run/edwind.sock", "a.md"],
-        &[("EDWIN_SSH", ssh), ("NODE_OPTIONS", &node_options())],
+        &[("EDWIN_SSH", &ssh), ("NODE_OPTIONS", &node_options())],
     );
     assert_eq!(t.exit(), 1);
     t.pump(200);
@@ -1260,7 +1260,7 @@ fn remote_notes_go_through_ssh() {
         &d,
         &c,
         &["--remote", "box", "a.md"],
-        &[("EDWIN_SSH", ssh), ("NODE_OPTIONS", &node_options())],
+        &[("EDWIN_SSH", &ssh), ("NODE_OPTIONS", &node_options())],
     );
     assert_eq!(t.exit(), 1);
     t.pump(200);

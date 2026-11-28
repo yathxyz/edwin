@@ -1,6 +1,6 @@
 /* edwin, the program: Edwin in a terminal (DT1), as a Vim or Emacs would run, and a usable $EDITOR; or in a
    window of its own (DT2, --gui). Under the name edwinclient it is a frame of an edwind, as emacsclient is of an
-   Emacs daemon; edwin never attaches to one.
+   Emacs daemon. On Windows, edwin also attaches when explicitly pointed at a remote edwind.
 
      edwin [-nw | -g] [-R] [+LINE] [FILE | -]...
      edwinclient [-t | -c] [-R] [-a] [--socket PATH | --remote HOST:SOCKET] [+LINE] [FILE | -]...
@@ -17,13 +17,13 @@
 (function () {
 'use strict';
 const N = globalThis.__n, H = globalThis.EdNativeHost, T = globalThis.EdTerm;
-const client = N.client(), NAME = client ? 'edwinclient' : 'edwin';
+const client = N.client(), windows = N.windows(), NAME = client ? 'edwinclient' : 'edwin';
 /* The command line, as parseArgs reads it. line: +LINE (Infinity for + alone); files: with -e, the FORMs (every
    argument after it, and a FILE before it too, as emacsclient takes them). */
 interface MainOpts { files: string[]; line: number | null; readOnly: boolean; eval: boolean; stdin: boolean; help: boolean; version: boolean }
 const VERSION = `${NAME} DT3`;
 const LEAVE = `Leave with :q (or :wq, ZZ, C-x C-c); :cq leaves with exit status 1.
-C-z suspends to the shell.`;
+${windows ? 'Shell suspend is not supported on Windows.' : 'C-z suspends to the shell.'}`;
 const USAGE = client ? `Usage: edwinclient [OPTION]... [+LINE] [FILE]...
        edwinclient [OPTION]... -e FORM...
 Edit FILEs in a frame of edwind, Edwin's daemon (edwin --daemon), in this terminal or in a window.
@@ -36,24 +36,25 @@ Edit FILEs in a frame of edwind, Edwin's daemon (edwin --daemon), in this termin
   --socket PATH      the edwind listening on PATH
   --remote HOST:SOCKET  the edwind listening on SOCKET on HOST, through ssh; FILEs are then its notes, by
                      their names under its notes directory
-  -a, --start-daemon start your own edwind (edwin --daemon) when none answers
+  -a, --start-daemon ${windows ? 'not supported on Windows' : 'start your own edwind (edwin --daemon) when none answers'}
   +LINE, +           start on line LINE of the first file (+ alone: its last line)
   -                  edit what arrives on standard input
   -h, --help         show this text;  --version  show the version
 
-Without --socket or --remote the edwind is the one on $EDWIN_SOCKET, else on $XDG_RUNTIME_DIR/edwin/edit.sock;
+Without --socket or --remote the edwind is the one on $EDWIN_SOCKET, else on ${windows ? 'the user’s local named pipe' : '$XDG_RUNTIME_DIR/edwin/edit.sock'};
 when none answers edwinclient says so and exits with status 1. Notes under edwind's notes directory are its
 buffers, shared with its other frames; every other file is this frame's own.
 ${LEAVE} edwind's init file is the one that runs.
 ` : `Usage: edwin [OPTION]... [+LINE] [FILE]...
-Edit FILEs in Edwin, in this terminal or in a window. edwin never attaches to edwind; edwinclient does.
+Edit FILEs in Edwin, in this terminal or in a window. ${windows ? 'Set $EDWIN_SOCKET to ssh://HOST/SOCKET to attach remotely.' : 'edwin never attaches to edwind; edwinclient does.'}
 
   -nw, -t, --no-window  use this terminal (the default)
   -g, --gui          open a window (EDWIN_FONT="Family 11" sets its font)
   --geometry=COLSxROWS  the window's first size in characters (100x36)
   -R, --read-only    visit the files read-only
-  --daemon           start your own edwind in the background (--fg-daemon: in the foreground), for
-                     edwinclient to attach to, as emacsclient does to emacs --daemon
+${windows ? `  --remote HOST:SOCKET  attach to edwind through SSH; FILEs are its notes
+  --daemon           not supported on Windows` : `  --daemon           start your own edwind in the background (--fg-daemon: in the foreground), for
+                     edwinclient to attach to, as emacsclient does to emacs --daemon`}
   +LINE, +           start on line LINE of the first file (+ alone: its last line)
   -                  edit what arrives on standard input
   -h, --help         show this text;  --version  show the version
@@ -90,10 +91,16 @@ function parseArgs(argv: string[]) {
     else if (!client && ['-nw', '--no-window', '-t', '-g', '--gui'].includes(a)) { /* main.rs chose */ }
     else if (client && ['-t', '-nw', '--tty', '-c', '--create-frame', '-a', '--start-daemon'].includes(a)) { /* main.rs chose, or started it */ }
     else if (client && (a === '-e' || a === '--eval')) o.eval = true;
-    else if (client && /^--(socket|remote)(=|$)/.test(a)) {
+    else if ((client && /^--socket(=|$)/.test(a)) || ((client || windows) && /^--remote(=|$)/.test(a))) {
       const v = a.includes('=') ? a.slice(a.indexOf('=') + 1) : argv[++i];
       if (!v) throw new Error(`${a.replace(/=.*/, '')} needs ${a.startsWith('--socket') ? 'a path' : 'a host'}`);
       if (++named > 1) throw new Error('--socket and --remote name one edwind; give one of them once');
+    }
+    else if (windows && /^(--daemon|--fg-daemon|-a|--start-daemon)$/.test(a)) {
+      throw new Error(`starting edwind with ${a} is not supported on Windows`);
+    }
+    else if (windows && !client && /^--socket(=|$)/.test(a)) {
+      throw new Error('for a local edwind on Windows, use edwinclient.exe --socket PIPE');
     }
     else if (a.startsWith('-') && a.length > 1) {
       const theirs = !client && /^(-a|-c|-e|--(standalone|socket|remote|start-daemon|create-frame|eval)(=.*)?)$/.test(a);
@@ -109,8 +116,8 @@ let opts: MainOpts;
 try { opts = parseArgs(N.args()); } catch (e) { N.eprint(`${NAME}: ${e.message}\n`); N.exit(2); return; }
 if (opts.help) { N.print(USAGE); N.exit(0); return; }
 if (opts.version) { N.print(VERSION + '\n'); N.exit(0); return; }
-/* edwinclient's edwind: main.rs attached to it, or said why not and left. */
-const edwind = client ? N.edwind() : null;
+/* main.rs opened the initial connection before taking the terminal. */
+const edwind = N.edwind();
 if (client && !edwind) { N.eprint('edwinclient: no edwind was attached\n'); N.exit(70); return; }
 if (opts.eval) { evaluate(opts.files, edwind!); return; }
 
@@ -200,7 +207,7 @@ const isRemote = (p: string) => p.startsWith('ssh://');
 let firstId: number | null = edwind ? edwind[1] : null;
 
 /* ---------- the core: in the startup snapshot already (boot.ts, edwin's), or loaded now (edwinclient's) ---------- */
-if (!globalThis.EdBooted) { globalThis.EdBootAttach = client; N.load('native/boot'); trace('core loaded'); }
+if (!globalThis.EdBooted) { globalThis.EdBootAttach = !!edwind; N.load('native/boot'); trace('core loaded'); }
 const host = globalThis.EdHost;
 host.init!();
 globalThis.__native.thaw();
@@ -217,9 +224,10 @@ function leaveTerminal() {
 function finish(code: number, why?: string) {
   if (exiting) return;
   exiting = true;
-  if (why) { console.error(why); N.eprint(why + '\n'); }
+  if (why) { console.error(why); if (!windows) N.eprint(why + '\n'); }
   leaveTerminal();
   if (!gui) N.ttyClose();   // Flush the leave string, then restore termios and close /dev/tty.
+  if (why && windows) N.eprint(why + '\n');
   N.exit(code);
 }
 /* End the program: storage flushed, the terminal given back, then exit with CODE. */
@@ -236,16 +244,17 @@ async function quit(code: number) {
     return;
   }
   try { host.suspend!(); } catch (e) { console.error(e); }
-  finish(code, attached?.unconfirmed ? `edwinclient: edwind had not confirmed ${attached.unconfirmed} edit(s) when edwinclient quit` : undefined);
+  finish(code, attached?.unconfirmed ? `${NAME}: edwind had not confirmed ${attached.unconfirmed} edit(s) when ${NAME} quit` : undefined);
 }
 Ed.hooks.killEmacs = code => { quit(code); };
 Ed.hooks.suspendFrame = () => {
   if (exiting) return;
+  if (!gui && windows) { Ed.message('Shell suspend is not supported on Windows'); return; }
   try { host.suspend!(); } catch (e) { console.error(e); }
   if (gui) { screen!.iconify(); return; }
   leaveTerminal();
   try { N.suspend(); }       // Flushes the leave string, then stops until the shell resumes us (SIGCONT).
-  finally {                  // An unsupported suspend throws; restore the screen before reporting it.
+  finally {
     terminalActive = true;
     size = N.ttySize();
     out(enc!.enter()); N.ttyFlush();
@@ -312,25 +321,30 @@ globalThis.__native.handlers.sock = (id, line) => {
   if (!ws) return;
   if (line === null) {
     sockets.delete(id);
+    if (windows && ws.onclose) ws.onclose({ code: 1006 }); // Let startup consume the reason first.
     const why = N.sockError(id);
     if (why) console.error(`edwind connection closed: ${why}`);
-    if (ws.onclose) ws.onclose({ code: 1006 });
+    if (!windows && ws.onclose) ws.onclose({ code: 1006 });
   }
   else if (ws.onmessage) ws.onmessage({ data: line });
 };
-/* A WebSocket-shaped transport over edwind's Unix socket (one JSON message per line), as sync.ts wants. A remote
+/* A WebSocket-shaped transport over edwind's stream (one JSON message per line), as sync.ts wants. A remote
    one reconnects without waiting: ssh connects while the editor runs, and a failure is a close. */
 const transport = (path: string) => (): EdTransport => {
   const ws: EdTransport = { onopen: null, onmessage: null, onclose: null, onerror: null, readyState: 0 };
   const initial = firstId !== null;
   let id: number;
-  try { if (firstId !== null) { id = firstId; firstId = null; } else id = N.sockOpen(path); } catch (e) { setTimeout(() => { if (ws.onerror) ws.onerror(e); if (ws.onclose) ws.onclose({ code: 1006 }); }, 0); return ws; }
+  try { if (firstId !== null) { id = firstId; firstId = null; } else id = N.sockOpen(path); } catch (e) {
+    if (windows && isRemote(path)) console.error(`edwind connection failed: ${e.message}`);
+    setTimeout(() => { if (ws.onerror) ws.onerror(e); if (ws.onclose) ws.onclose({ code: 1006 }); }, 0);
+    return ws;
+  }
   sockets.set(id, ws);
   ws.send = s => N.sockSend(id, s);
   ws.close = () => { sockets.delete(id); N.sockClose(id); ws.readyState = 3; };
   if (initial) {
     const welcome = welcomeDeadline(path, why => {
-      stop(); finish(1, `edwinclient: ${why}`);
+      stop(); finish(1, `${NAME}: ${why}`);
     });
     const send = ws.send;
     ws.send = hello => { ws.send = send; send(hello); welcome.sent(); };
@@ -367,7 +381,8 @@ function lineMessage(b: EdBuffer) {
    the notes directory's path. Inside, names resolve against the buffer's directory, as in TRAMP: from a note, the
    remote notes directory. */
 let remote = false, notesRoot = '', visitHere = (name: string) => Ed.visit(name);
-const remoteNote = (name: string) => remote && notesRoot && !/^(\/|~|\.\.?(\/|$))/.test(name);
+const remoteNote = (name: string) => remote && notesRoot && !/^(\/|~|\.\.?(\/|$))/.test(name)
+  && !(windows && /^(?:[a-z]:[/\\]|\\|\.\.?\\)/i.test(name));
 async function start() {
   Ed.reloadPersistent();
   L.set('load-path', L.listOf(host.loadPath));

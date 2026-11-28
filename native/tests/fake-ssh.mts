@@ -3,7 +3,7 @@
 import net from 'node:net';
 const a = process.argv.slice(2);
 const fail = (msg: string, code = 255): never => { process.stderr.write(msg + '\n'); process.exit(code); };
-if (!a.includes('BatchMode=yes')) fail('fake-ssh: edwin must run ssh in batch mode (it holds the terminal)', 2);
+if (a[0] !== '-o' || a[1] !== 'BatchMode=yes') fail('fake-ssh: BatchMode=yes must precede user options', 2);
 const w = a[a.indexOf('-W') + 1], dest = a[a.length - 1];
 if (dest === 'ssh://unreachable') fail('ssh: Could not resolve hostname unreachable: Name or service not known');
 const s = net.connect(w);
