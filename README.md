@@ -60,7 +60,9 @@ host snapshot builder.
 
 On Windows, run `edwind` separately. `edwinclient.exe` can target the local
 `\\.\pipe\edwin-USERNAME-edit` named pipe or one selected with `EDWIN_SOCKET` or `--socket`.
-Native file saves write in place, not atomically; new directories inherit Windows ACLs rather than Unix modes.
+Native file saves sync a temporary sibling and rename it over the old file. The replacement inherits the
+directory's ACL and replaces the named entry rather than updating other hard links or following symlinks.
+New directories inherit Windows ACLs rather than Unix modes.
 Native console I/O and resize, shell suspend/resume, signal handling, SSH transport, and starting edwind
 through Edwin report that they are not supported yet.
 

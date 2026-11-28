@@ -14,6 +14,13 @@ use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 use windows_sys::Win32::System::Pipes::{SetNamedPipeHandleState, PIPE_NOWAIT, PIPE_READMODE_BYTE};
 use windows_sys::Win32::System::WindowsProgramming::GetUserNameW;
 
+// V8's GN build lists these imports, but rusty_v8 130.0.1 does not emit them.
+// Declare them here so both build.rs (the snapshot generator) and edwin link them.
+#[link(name = "advapi32")]
+extern "C" {}
+#[link(name = "ws2_32")]
+extern "C" {}
+
 pub const CLIENT_EXE: &str = "edwinclient.exe";
 const PIPE_PREFIX: &str = r"\\.\pipe\";
 pub const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -60,10 +67,24 @@ pub fn same_dir(p: &str) -> bool {
 }
 
 pub fn write_file(p: &str, text: &[u8]) -> io::Result<()> {
-    // In-place write preserves links and ACLs. Atomic replacement on Windows is not provided here.
-    let mut f = File::create(p)?;
-    f.write_all(text)?;
-    f.sync_all()
+    let path = Path::new(p);
+    let base = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?;
+    let tmp = path.with_file_name(format!(
+        ".{}.edwin-{}~",
+        base.to_string_lossy(),
+        std::process::id()
+    ));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = file.write_all(text).and_then(|()| file.sync_all());
+    drop(file);
+
+    let result = written.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 pub fn append_file(p: &str, text: &[u8]) -> io::Result<()> {
