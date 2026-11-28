@@ -82,6 +82,9 @@ in
   # Edwin's editing core in Node with no browser and no page stand-ins (step E0 of the edwind plan).
   edwin-headless = suite "headless" [ "headless.test.mts" ];
 
+  # Build the desktop package and run its existing native suites, including the real module fixtures.
+  edwin-native-modules = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin;
+
   # The real standalone page, in a private headless Chromium with no external requests.
   edwin-standalone = pkgs.runCommand "edwin-standalone" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR
