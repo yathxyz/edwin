@@ -137,3 +137,13 @@ jobs:
           }
           $report
           $report >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Test Windows console logic
+        working-directory: native
+        run: cargo test --locked --no-default-features --bin edwin
+
+      - name: Smoke-test Edwin in ConPTY
+        working-directory: native
+        continue-on-error: true
+        timeout-minutes: 3
+        run: cargo test --locked --no-default-features --test windows_terminal
