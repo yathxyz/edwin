@@ -148,6 +148,31 @@ function deferredStorage(): EdHostStorage & { flush(): void; open(file: string):
   };
 }
 
+function makeWorkerSource(source: string): EdPoolThread | null {
+  const thread: EdPoolThread = {
+    closed: false,
+    onmessage: null,
+    onerror: null,
+    postMessage(data, transfer) { if (!thread.closed) N.workerPost(id!, data, transfer); },
+    terminate() {
+      if (thread.closed) return;
+      thread.closed = true;
+      N.workerTerminate(id!);
+    },
+  };
+  const id = N.workerCreate(source, (data, error) => {
+    if (thread.closed) return;
+    try {
+      if (error === undefined) thread.onmessage?.({ data });
+      else {
+        thread.closed = true;
+        thread.onerror?.({ message: error, preventDefault() {} });
+      }
+    } catch (e) { console.error(e); }
+  });
+  return id === null ? null : thread;
+}
+
 /* The Rust worker owns the process and deadline. Poll from the existing desktop event loop so an
    awaited program does not block timers, redisplay, or input. */
 function runProgram(program: string, args: string[], input: string | null, timeoutMs: number,
@@ -297,12 +322,14 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     onCspViolation() {},
     idle: f => setTimeout(f, 0),
     nextFrame: f => setTimeout(f, 0),
-    workers: false,
+    workers: true, makeWorkerSource,
+    get workerCount() { return N.workerCount(); },
     get dirs() { return { home: HOME, cwd: CWD, config: CONFIG_DIR, state: STATE_DIR }; },
     get loadPath() { return [join(CONFIG_DIR, 'lisp')]; },
     /* The program has started: its directories, its storage file. */
     init() {
       readDirs(); shapes.clear(); listCache = null;
+      globalThis.EdPool.setSize(N.workerCount());
       // SSH edwind supplies Scheme init and image entries; they must not launch programs on this machine.
       if (!N.edwind()?.[0].startsWith('ssh://')) this.runProgram = runProgram;
       if (storage.open) storage.open(join(STATE_DIR, 'storage.json'));

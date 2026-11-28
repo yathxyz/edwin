@@ -1559,6 +1559,14 @@ function recordUndo(b: EdBuffer, before: EdSnap) {
   b.typeRun = 0; b.undo.push(before); b.redo = [];
   if (b.undo.length > 500) b.undo.shift();
 }
+/* Background results may target a buffer other than the one in the command/undo scope. */
+function applyBackgroundEdit(b: EdBuffer, s: number, e: number, text: string) {
+  checkRO(b);
+  const before = b !== E.current && !E.suppressUndo && !b.shared ? snap(b) : null;
+  editText(b, s, e - s, text);
+  b.modified = true;
+  if (before) { b.typeRun = 20; recordUndo(b, before); }
+}
 /* Bring the text back to its content at snapshot S, then put point at the first changed position. */
 function restoreSnap(b: EdBuffer, s: EdSnap) {
   // Restoring the text discards owner ranges; a pending command may not redraw for some time.
@@ -2568,6 +2576,7 @@ globalThis.Ed = {
   E, hooks, host, Frame, FrameState, makeFrame, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   Marker, shiftMarkers, editText, applyOps, withOrigin, runHookSafely, removeHookEverywhere,
   setBufferFolds, getBufferFolds,
+  applyBackgroundEdit,
   localized, localize, makeLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, indentLine, lispIndentFor, isLisp, modeFor, MODE_NAMES,

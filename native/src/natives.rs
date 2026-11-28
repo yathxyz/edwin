@@ -2,6 +2,9 @@
 //! missing file gives null, as host.files.read promises.
 
 use crate::modules::{module_load, module_path, module_suffix};
+use crate::workers::{
+    count as worker_count, create as worker_create, post as worker_post, terminate as worker_terminate,
+};
 use crate::{bridge, program, sources, sys};
 use std::cell::{Cell, OnceCell};
 use std::io::{Read, Write};
@@ -695,7 +698,9 @@ macro_rules! natives {
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,
             "guiDraw" gui_draw, "guiAction" gui_action, "guiClipboard" gui_clipboard, "client" client, "edwind" edwind,
-            "windows" windows, "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load,
+            "windows" windows, "workerCount" worker_count, "workerCreate" worker_create,
+            "workerPost" worker_post, "workerTerminate" worker_terminate,
+            "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load,
             "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel
         )
     };

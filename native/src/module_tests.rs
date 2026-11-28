@@ -3,15 +3,12 @@ use std::path::{Path, PathBuf};
 
 #[test]
 fn native_modules_from_scheme() {
-    let Some(dir) = std::env::var_os("EDWIN_TEST_MODULE_DIR").map(PathBuf::from) else {
-        eprintln!("skipping native module fixtures (set EDWIN_TEST_MODULE_DIR)");
-        return;
-    };
-    assert!(dir.is_absolute(), "EDWIN_TEST_MODULE_DIR must be absolute");
-    // As in the desktop binary, allow for V8's configured stack size.
+    let dir = std::env::var_os("EDWIN_TEST_MODULE_DIR").map(PathBuf::from);
+    // Both V8 checks use the same owner thread. Isolates on sibling test threads do not inherit
+    // its V8 protection-key permissions. Match the editor's stack reservation as well.
     std::thread::Builder::new()
         .stack_size(96 << 20)
-        .spawn(move || exercise(&dir))
+        .spawn(move || exercise(dir.as_deref()))
         .unwrap()
         .join()
         .unwrap();
@@ -63,14 +60,7 @@ fn expect(scope: &mut v8::HandleScope, evaluator: v8::Local<v8::Function>, sourc
     assert_eq!(value.to_rust_string_lossy(tc), want, "{source}");
 }
 
-fn exercise(dir: &Path) {
-    let suffix = std::env::consts::DLL_SUFFIX;
-    let c_file = format!("example-c{suffix}");
-    let rust_file = format!("example-rust{suffix}");
-    for name in [&c_file, &rust_file] {
-        let file = dir.join(name);
-        assert!(file.is_file(), "missing module fixture: {}", file.display());
-    }
+fn exercise(dir: Option<&Path>) {
     snapshot::init_v8(&ICU_DATA.0);
     natives::start_clock(std::time::Instant::now());
     let params = v8::CreateParams::default()
@@ -80,6 +70,19 @@ fn exercise(dir: &Path) {
     let scope = &mut v8::HandleScope::new(isolate);
     let context = v8::Context::new(scope, Default::default());
     let scope = &mut v8::ContextScope::new(scope, context);
+    crate::workers::exercise_retirement(scope);
+    let Some(dir) = dir else {
+        eprintln!("skipping native module fixtures (set EDWIN_TEST_MODULE_DIR)");
+        return;
+    };
+    assert!(dir.is_absolute(), "EDWIN_TEST_MODULE_DIR must be absolute");
+    let suffix = std::env::consts::DLL_SUFFIX;
+    let c_file = format!("example-c{suffix}");
+    let rust_file = format!("example-rust{suffix}");
+    for name in [&c_file, &rust_file] {
+        let file = dir.join(name);
+        assert!(file.is_file(), "missing module fixture: {}", file.display());
+    }
     let code = v8::String::new(scope, "source => L.write(L.evalText(source))").unwrap();
     let evaluator = v8::Local::<v8::Function>::try_from(
         v8::Script::compile(scope, code, None).unwrap().run(scope).unwrap(),

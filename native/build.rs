@@ -24,6 +24,9 @@ mod sources;
 #[allow(dead_code)]
 #[path = "src/sys/host.rs"]
 mod sys;
+#[allow(dead_code)]
+#[path = "src/workers.rs"]
+mod workers;
 
 use std::path::PathBuf;
 

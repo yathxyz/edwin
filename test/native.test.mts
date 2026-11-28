@@ -148,7 +148,7 @@ test('a slow frame open leaves the whole welcome deadline after hello', () => {
     __scm: Object.fromEntries(readdirSync(scm).map(f => [f, readFileSync(new URL(f, scm), 'utf8')])),
     __n: {
       now: () => now, args: () => [], client: () => true, windows: () => false, edwind: () => ['/test.sock', 1],
-      moduleSuffix: () => null,
+      moduleSuffix: () => null, workerCount: () => 1,
       env: () => null, cwd: () => '/', readFile: () => null, mkdirs() {}, guiSize: () => null,
       ttyOpen: () => true, ttySize: () => [80, 24], ttyWrite() {}, ttyFlush() {}, ttyClose() {},
       sockSend: (_id: number, s: string) => sent.push(JSON.parse(s).t),

@@ -68,6 +68,17 @@ test('R4.40 future-wait blocks a thread on a pool future; failure and timeout ar
   c.close();
 });
 
+test('an edwind command can wait for a worker channel and join its sender', async () => {
+  const c = await client();
+  try {
+    assert.equal(await value(c, `
+      (let* ((out (make-channel))
+             (t (make-worker-thread (lambda () (channel-send! out 'hello) 42))))
+        (worker-thread-start! t)
+        (list (touch (channel-receive out) 5) (worker-thread-join! t 5)))`), '(hello 42)');
+  } finally { c.close(); }
+});
+
 test('R4.39, R4.42 a command that blocks does not block other clients; the deadline is runnable time', async () => {
   const a = await client(), b = await client();
   const t0 = Date.now();

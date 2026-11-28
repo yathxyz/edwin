@@ -20,6 +20,7 @@ mod program;
 mod snapshot;
 mod sources;
 mod sys;
+mod workers;
 
 use std::path::Path;
 use std::time::Instant;
@@ -289,6 +290,7 @@ fn run() -> i32 {
         Err(code) => return code,
     };
     let isolate = &mut v8::Isolate::new(params);
+    let _workers = workers::Runtime::start();
     let scope = &mut v8::HandleScope::new(isolate);
     let context = v8::Context::new(scope, Default::default());
     let scope = &mut v8::ContextScope::new(scope, context);
@@ -360,10 +362,11 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
         if let Some(code) = natives::exit_code() {
             return code;
         }
-        let timeout = if next_ms < 0.0 {
+        let next_wait = workers::limit_wait(next_ms);
+        let timeout = if next_wait < 0.0 {
             -1
         } else {
-            next_ms.ceil().min(i32::MAX as f64) as i32
+            next_wait.ceil().min(i32::MAX as f64) as i32
         };
         let ready = sys::wait(timeout);
         for sig in ready.signals {
@@ -393,6 +396,7 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
             sock.call(tc, recv, &[a0, a1]);
             tc.perform_microtask_checkpoint();
         }
+        workers::pump(scope);
         if natives::exit_code().is_some() {
             continue;
         }
@@ -403,8 +407,8 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
             .call(tc, recv, &[])
             .and_then(|v| v.number_value(tc))
             .unwrap_or(-1.0);
-        if natives::idle_without_work() && next_ms < 0.0 {
-            // No terminal, no socket, no timer: nothing can happen any more.
+        if natives::idle_without_work() && next_ms < 0.0 && !workers::busy() {
+            // No terminal, socket, timer or outstanding worker message.
             return natives::exit_code().unwrap_or(0);
         }
     }
@@ -443,8 +447,9 @@ fn gui_loop(
             signal.call(scope, recv, &[s.into()]);
             return natives::exit_code().unwrap_or(1);
         }
-        let timeout =
-            (next_ms >= 0.0).then(|| std::time::Duration::from_micros((next_ms * 1000.0) as u64));
+        let next_wait = workers::limit_wait(next_ms);
+        let timeout = (next_wait >= 0.0)
+            .then(|| std::time::Duration::from_micros((next_wait * 1000.0) as u64));
         gui.pump(timeout);
         let ready = sys::wait(0);
         for sig in ready.signals {
@@ -471,6 +476,7 @@ fn gui_loop(
                 tc.perform_microtask_checkpoint();
             }
         }
+        workers::pump(scope);
         if natives::exit_code().is_some() {
             continue;
         }
