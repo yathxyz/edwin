@@ -511,8 +511,8 @@ split is in Edwin itself, on every host, and the terminal stays the default of b
   `--geometry` sizes; `-g` is edwin's.
   Both a frame and `-e` start the 30 s wait for welcome when they send their first hello. If welcome does not
   arrive, or the connection closes first, edwinclient names the edwind and the reason and exits with status 1;
-  a frame resets the terminal modes and leaves the alternate screen before saying why. A close after welcome
-  starts the frame's usual reconnect instead.
+  a terminal frame logs the diagnostic in `edwin.log` and sends it to stderr before restoring the terminal.
+  It writes nothing after leaving the alternate screen. A close after welcome starts the frame's usual reconnect.
 - **`-e`, `--eval`.** The arguments after it are Scheme forms, not files (a FILE before it is one too, as
   emacsclient takes it), and at least one must follow it. edwinclient says hello as a client of kind `cli` (device
   `edwinclient`) and sends the forms as `call`s, one after another; a cli client's failing form answers with its
@@ -1050,9 +1050,10 @@ Build and run (the prebuilt V8 is downloaded by the `v8` crate's build script, o
   a region, the wheel scrolls three lines. Bracketed paste arrives as one insertion; focus events change the cursor.
   The kitty keyboard protocol's first level is asked for, so ESC, `C-i` and `M-` keys are unambiguous where the
   terminal has it; elsewhere a lone ESC waits 25 ms for the rest of a sequence (`EDWIN_ESC_MS`).
-- **Signals.** `C-z` suspends in Vim's states (Normal, Motion, Visual, Insert) and `C-x C-z` in every state; `fg`
-  resumes and redraws. A resize redraws. On `SIGHUP` (the SSH connection dropped) or `SIGTERM`, changed files are
-  copied into `~/.local/state/edwin/rescue/` before the program exits.
+- **Signals.** `C-z` suspends in Vim's states (Normal, Motion, Visual, Insert) and `C-x C-z` in every state.
+  Edwin writes nothing after returning to the main screen; `fg` re-enters the alternate screen and redraws it
+  in full. A resize redraws. On `SIGHUP` (including terminal hangup) or `SIGTERM`, Edwin rescues changed files to
+  `~/.local/state/edwin/rescue/` and attempts the same terminal restoration as on quit, even if the tty is gone.
 - **Startup.** `build.rs` runs `native/js/boot.ts` (the host, the core, `Ed.boot` with the shipped Scheme, the
   terminal key settings) in a V8 snapshot creator and the binary carries the heap; a start restores it and runs
   `main.ts` for the process (arguments, terminal, directories, storage, then the user's `init.scm`). First draw of a

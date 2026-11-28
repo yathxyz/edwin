@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 interface TermEvent { type: string; key?: string; text?: string; focused?: boolean; kind?: string; value?: unknown; action?: string; x?: number; y?: number; dy?: number }
 interface Decoder { feed(text: string): TermEvent[]; pending(): boolean; flush(): TermEvent[] }
 interface Face { fg: string; bg: string; weight: number; italic?: boolean }
-interface Model { cols: number; rows: number; faces: Face[]; lines: { x: number; w: number; text: string; f: number }[][]; cursor: { x: number; y: number; shape: string } | null }
+interface Model { cols: number; rows: number; faces: Face[]; lines: { x: number; w: number; text: string; f: number }[][]; cursor: { x: number; y: number; shape: string; color?: string } | null }
 interface Encoder { draw(m: Model): string; invalidate(): void; enter(): string; leave(): string; clipboard(text: string): string }
 interface Term {
   decoder(): Decoder; encoder(opts?: { color?: string; defaultColors?: boolean }): Encoder;
@@ -117,9 +117,18 @@ test('defaultColors draws the default face in the terminal\'s own colours', () =
 
 test('enter and leave set and undo the terminal modes', () => {
   const e = T.encoder();
-  const on = e.enter(), off = e.leave();
-  for (const m of ['?1049', '?1000', '?1002', '?1006', '?2004', '?1004']) { assert.ok(on.includes('\x1b[' + m + 'h'), m); assert.ok(off.includes('\x1b[' + m + 'l'), m); }
-  assert.ok(on.includes('\x1b[>1u') && off.includes('\x1b[<u'));
-  assert.ok(off.includes('\x1b[0 q'));
+  const on = e.enter();
+  const draw = e.draw(model([[[0, 'hello', 0]]], { x: 0, y: 0, shape: 'bar', color: '#123456' }));
+  assert.ok(draw.includes('\x1b[6 q\x1b]12;#123456\x1b\\'));
+  const off = e.leave(), leave = '\x1b[?1049l';
+  assert.ok(on.startsWith('\x1b[?1049h'));
+  assert.ok(off.endsWith(leave));
+  const reset = off.slice(0, -leave.length);
+  for (const m of ['?1000', '?1002', '?1006', '?2004', '?1004']) {
+    assert.ok(on.includes('\x1b[' + m + 'h'), m);
+    assert.ok(reset.includes('\x1b[' + m + 'l'), m);
+  }
+  for (const m of ['\x1b[?7l', '\x1b[?25l', '\x1b[>1u']) assert.ok(on.includes(m), m);
+  for (const m of ['\x1b[<u', '\x1b[0 q', '\x1b]112\x1b\\', '\x1b[0m', '\x1b[?7h', '\x1b[?25h']) assert.ok(reset.includes(m), m);
   assert.equal(e.clipboard('hi'), '\x1b]52;c;aGk=\x1b\\');
 });

@@ -18,12 +18,16 @@ mod common;
 use common::{client, have_node, EdwindUp};
 
 const BIN: &str = env!("CARGO_BIN_EXE_edwin");
+const ENTER: &[u8] = b"\x1b[?1049h";
+const LEAVE: &[u8] = b"\x1b[?1049l";
+static PTY_SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Pty {
     fd: RawFd,
     pid: libc::pid_t,
     out: Vec<u8>,
     status: Option<i32>,
+    answer_queries: bool,
 }
 
 fn cstr(s: &str) -> CString {
@@ -72,6 +76,7 @@ impl Pty {
             ws_ypixel: 0,
         };
         let mut fd: RawFd = -1;
+        let spawn = PTY_SPAWN.lock().unwrap();
         // SAFETY: the child only calls chdir and execve (async-signal-safe) with data prepared before fork.
         let pid = unsafe { libc::forkpty(&mut fd, std::ptr::null_mut(), std::ptr::null(), &ws) };
         assert!(pid >= 0, "forkpty failed");
@@ -82,11 +87,15 @@ impl Pty {
                 libc::_exit(127);
             }
         }
+        // SAFETY: fd is the new master. Other children must not keep it open on hangup.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }, 0);
+        drop(spawn);
         Pty {
             fd,
             pid,
             out: Vec::new(),
             status: None,
+            answer_queries: true,
         }
     }
     /// Read what the program wrote for MS milliseconds, answering its terminal queries.
@@ -111,11 +120,13 @@ impl Pty {
                     return;
                 }
                 let chunk = &b[..k as usize];
-                if contains(chunk, b"\x1b]11;?") {
-                    self.send_raw(b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\");
-                }
-                if contains(chunk, b"\x1b[c") {
-                    self.send_raw(b"\x1b[?62;22c");
+                if self.status.is_none() && self.answer_queries {
+                    if contains(chunk, b"\x1b]11;?") {
+                        self.send_raw(b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\");
+                    }
+                    if contains(chunk, b"\x1b[c") {
+                        self.send_raw(b"\x1b[?62;22c");
+                    }
                 }
                 self.out.extend_from_slice(chunk);
             }
@@ -126,16 +137,20 @@ impl Pty {
     }
     /// Wait for the first complete draw.
     fn ready(&mut self) -> &mut Self {
+        self.wait_for(0, b"\x1b[?2026l");
+        self
+    }
+    fn wait_for(&mut self, from: usize, needle: &[u8]) {
         let end = Instant::now() + Duration::from_secs(10);
-        while !contains(&self.out, b"\x1b[?2026l") {
+        while !contains(&self.out[from..], needle) {
             assert!(
-                Instant::now() < end,
-                "no first draw; output: {:?}",
-                String::from_utf8_lossy(&self.out)
+                Instant::now() < end && self.status.is_none(),
+                "no {:?}; screen tail: {:?}",
+                String::from_utf8_lossy(needle),
+                tail(&self.out)
             );
             self.pump(20);
         }
-        self
     }
     fn send_raw(&self, s: &[u8]) {
         // SAFETY: writing a local buffer to our pty.
@@ -185,6 +200,21 @@ impl Pty {
         }
         self.status.unwrap()
     }
+    fn assert_final_leave(&mut self, visits: usize) {
+        assert!(self.status.is_some(), "check output after waiting for exit");
+        self.pump(100); // Drain bytes still in the master after waitpid.
+        let count = |seq: &[u8]| self.out.windows(seq.len()).filter(|w| *w == seq).count();
+        assert_eq!(count(ENTER), visits, "alternate screen enters");
+        assert_eq!(count(LEAVE), visits, "alternate screen leaves");
+        let left = self.out.windows(LEAVE.len()).rposition(|w| w == LEAVE).unwrap();
+        let after = &self.out[left + LEAVE.len()..];
+        assert!(
+            after.is_empty(),
+            "{} bytes after leaving the alternate screen: {:?}",
+            after.len(),
+            String::from_utf8_lossy(&after[..after.len().min(80)])
+        );
+    }
     fn signal(&self, sig: libc::c_int) {
         // SAFETY: signalling our own child.
         unsafe { libc::kill(self.pid, sig) };
@@ -203,6 +233,11 @@ impl Pty {
     fn take(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.out)
     }
+    fn hangup(&mut self) {
+        let fd = std::mem::replace(&mut self.fd, -1);
+        // SAFETY: closing our pty master.
+        unsafe { libc::close(fd) };
+    }
 }
 
 impl Drop for Pty {
@@ -211,8 +246,9 @@ impl Drop for Pty {
             self.signal(libc::SIGKILL);
             self.reap(true);
         }
-        // SAFETY: closing our pty master.
-        unsafe { libc::close(self.fd) };
+        if self.fd != -1 {
+            self.hangup();
+        }
     }
 }
 
@@ -234,6 +270,35 @@ fn read(p: impl AsRef<Path>) -> String {
     std::fs::read_to_string(p).unwrap()
 }
 
+fn quit_leaves_terminal(name: &str, keys: &str) {
+    let d = workdir(name);
+    std::fs::write(d.join("a.txt"), "first line\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    t.ready().keys(keys);
+    assert_eq!(t.exit(), 0);
+    t.assert_final_leave(1);
+}
+
+#[test]
+fn c_x_c_c_leaves_terminal_silent() {
+    quit_leaves_terminal("leave-c-x-c-c", "\x18\x03");
+}
+
+#[test]
+fn q_leaves_terminal_silent() {
+    quit_leaves_terminal("leave-q", ":q\r");
+}
+
+#[test]
+fn qa_bang_leaves_terminal_silent() {
+    quit_leaves_terminal("leave-qa", ":qa!\r");
+}
+
+#[test]
+fn zz_leaves_terminal_silent() {
+    quit_leaves_terminal("leave-zz", "ZZ");
+}
+
 #[test]
 fn wq_saves_and_exits_zero() {
     let d = workdir("wq");
@@ -251,10 +316,12 @@ fn cq_exits_nonzero_and_saves_nothing() {
     let mut t = Pty::spawn(&d, &["COMMIT_EDITMSG"], &[]);
     t.ready().keys("dd:cq\r");
     assert_eq!(t.exit(), 1);
+    t.assert_final_leave(1);
     assert_eq!(read(d.join("COMMIT_EDITMSG")), "msg\n");
     let mut t = Pty::spawn(&d, &["COMMIT_EDITMSG"], &[]);
     t.ready().keys(":cq 3\r");
     assert_eq!(t.exit(), 3);
+    t.assert_final_leave(1);
 }
 
 #[test]
@@ -580,14 +647,20 @@ fn help_version_and_bad_options_need_no_terminal() {
     }
 }
 
-#[test]
-fn sigterm_rescues_changes_and_exits_143() {
-    let d = workdir("term");
+fn terminal_loss_rescues_changes(name: &str, sig: Option<libc::c_int>, code: i32) {
+    let d = workdir(name);
     std::fs::write(d.join("r.txt"), "r\n").unwrap();
     let mut t = Pty::spawn(&d, &["r.txt"], &[]);
     t.ready().keys("Arescued").esc();
-    t.signal(libc::SIGTERM);
-    assert_eq!(t.exit(), 143);
+    if let Some(sig) = sig {
+        t.signal(sig);
+        assert_eq!(t.exit(), code);
+        t.assert_final_leave(1);
+    } else {
+        // Once the master closes there is no reader left for the leave string.
+        t.hangup();
+        assert_eq!(t.exit(), code);
+    }
     assert_eq!(read(d.join("r.txt")), "r\n");
     let rescue: Vec<_> = std::fs::read_dir(d.join("state/edwin/rescue"))
         .unwrap()
@@ -598,7 +671,22 @@ fn sigterm_rescues_changes_and_exits_143() {
 }
 
 #[test]
-fn terminal_events_clipboard_mouse_paste_resize_suspend() {
+fn sigterm_rescues_changes_and_exits_143() {
+    terminal_loss_rescues_changes("term", Some(libc::SIGTERM), 143);
+}
+
+#[test]
+fn sighup_rescues_changes_and_exits_1() {
+    terminal_loss_rescues_changes("hup", Some(libc::SIGHUP), 1);
+}
+
+#[test]
+fn terminal_hangup_rescues_changes_and_exits_1() {
+    terminal_loss_rescues_changes("hangup", None, 1);
+}
+
+#[test]
+fn terminal_events_clipboard_mouse_paste_resize() {
     let d = workdir("events");
     std::fs::write(d.join("m.txt"), "alpha beta\ngamma delta\n").unwrap();
     let mut t = Pty::spawn(&d, &["m.txt"], &[("COLORTERM", "truecolor")]);
@@ -625,18 +713,6 @@ fn terminal_events_clipboard_mouse_paste_resize_suspend() {
         contains(&t.out, b"\x1b[2J") && contains(&t.out, b"\x1b[30;1H"),
         "a resize draws the whole screen again"
     );
-    t.take();
-    t.keys("\x1a");
-    t.pump(200);
-    let out = t.take();
-    let left = out
-        .windows(8)
-        .position(|w| w == b"\x1b[?1049l")
-        .expect("C-z leaves the alternate screen");
-    assert!(
-        contains(&out[left..], b"\x1b[?1049h"),
-        "and enters it again on resume"
-    );
     t.keys(":wq\r");
     assert_eq!(t.exit(), 0);
     let text = read(d.join("m.txt"));
@@ -644,6 +720,55 @@ fn terminal_events_clipboard_mouse_paste_resize_suspend() {
         text.starts_with("alpha beta\ng") && text.contains("PASTE") && text.ends_with("delta\n"),
         "{text:?}"
     );
+}
+
+#[test]
+fn suspend_is_silent_until_fg_and_then_redraws() {
+    let d = workdir("suspend");
+    std::fs::write(d.join("a.txt"), "first line\n").unwrap();
+    let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("bash"))
+        .find(|path| path.is_file())
+        .expect("bash for job control");
+    // forkpty starts an orphaned process group, where SIGTSTP does not stop the editor. Run it
+    // under a job-control shell and silence the shell's own job messages.
+    let script = r#"
+        exec 3>&2 2>/dev/null
+        "$1" -nw a.txt 2>&3
+        read -r command
+        [ "$command" = fg ] && fg >/dev/null 2>&1
+    "#;
+    let mut t = Pty::spawn_program(
+        &d,
+        bash.to_str().unwrap(),
+        &["--noprofile", "--norc", "-ic", script, "bash", BIN],
+        &[],
+    );
+    t.ready();
+    t.send_raw(b"\x1a");
+    t.wait_for(0, LEAVE);
+    t.pump(200);
+    let left = t.out.windows(LEAVE.len()).position(|w| w == LEAVE).unwrap() + LEAVE.len();
+    assert_eq!(
+        t.out.len(),
+        left,
+        "bytes after suspend: {:?}",
+        tail(&t.out)
+    );
+
+    t.send_raw(b"fg\n");
+    t.wait_for(left, b"\x1b[?2026l");
+    let after_resume = &t.out[left..];
+    let entered = after_resume
+        .windows(ENTER.len())
+        .position(|w| w == ENTER)
+        .expect("fg re-enters the alternate screen");
+    let frame = &after_resume[entered + ENTER.len()..];
+    assert!(contains(frame, b"\x1b[?2026h\x1b[?25l\x1b[0m\x1b[2J\x1b[1;1H"));
+    assert!(contains(frame, b"first line") && contains(frame, b"\x1b[24;1H"));
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+    t.assert_final_leave(2);
 }
 
 #[test]
@@ -836,6 +961,8 @@ fn welcome_failure(closes: bool) {
     for eval in [false, true] {
         let name = if closes { "welcome-close" } else { "welcome-timeout" };
         let (mut t, listener, mut peer) = hello(name, eval);
+        // No first draw is expected. Late query replies would be echoed by the restored tty.
+        t.answer_queries = false;
         if closes {
             drop(peer);
         } else {
@@ -844,7 +971,6 @@ fn welcome_failure(closes: bool) {
             assert!(rest.is_empty(), "sent requests before welcome: {rest:?}");
         }
         assert_eq!(t.exit(), 1, "screen tail: {:?}", tail(&t.out));
-        t.pump(100);
         let why = if closes {
             "connection closed before welcome"
         } else {
@@ -852,23 +978,14 @@ fn welcome_failure(closes: bool) {
         };
         let addr = listener.local_addr().unwrap();
         let socket = addr.as_pathname().unwrap().display();
-        let said = format!("edwinclient: cannot attach to edwind at {socket}: {why}\r\n");
+        let said = format!("edwinclient: cannot attach to edwind at {socket}: {why}");
         if eval {
-            assert_eq!(String::from_utf8_lossy(&t.out), said);
+            t.pump(100);
+            assert_eq!(String::from_utf8_lossy(&t.out), format!("{said}\r\n"));
         } else {
+            t.assert_final_leave(1);
             assert!(
-                contains(&t.out, b"\x1b[?1049h"),
-                "the terminal was not taken"
-            );
-            let reset = b"\x1b[<u\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l";
-            assert!(contains(&t.out, reset), "terminal modes not reset");
-            let leave = t
-                .out
-                .windows(8)
-                .position(|w| w == b"\x1b[?1049l")
-                .expect("alternate screen not left");
-            assert!(
-                contains(&t.out[leave + 8..], said.as_bytes()),
+                contains(&t.out, format!("{said}\n").as_bytes()),
                 "{:?}",
                 tail(&t.out)
             );
@@ -1001,6 +1118,7 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
     // :wq on the note: edwind's save answers later, and the quit still goes through once it has.
     t.keys(":b a.md\r").keys("Goand quit").esc().keys(":wq\r");
     assert_eq!(t.exit(), 0);
+    t.assert_final_leave(1);
     assert_eq!(read(d.join("local.txt")), "localedited\n");
     // A save edwind refuses keeps the program open, as Vim stays when :wq cannot write; :q! still leaves.
     let b = Path::new(&notes).join("b.md");
@@ -1023,6 +1141,7 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
     );
     t.keys(":q!\r");
     assert_eq!(t.exit(), 0);
+    t.assert_final_leave(1);
     assert_eq!(
         up.finish(),
         r##"{"server":"# Shared page\ntyped in the terminal\nand quit\n","disk":"# Shared page\ntyped in the terminal\nand quit\n","opened":["a.md","b.md"]}"##
