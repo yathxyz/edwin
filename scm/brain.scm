@@ -1,0 +1,110 @@
+;;; Edwin's Brain command-line client. The desktop runs literal argv; the
+;;; existing record, agenda and capture buffers consume the service JSON.
+
+(defvar brain-program "brain"
+  "Brain executable on PATH or an absolute path. A list adds fixed arguments, e.g. (\"python.exe\" \"C:/Brain/brain.py\"). #f selects the legacy edwind transport for data commands.")
+(defvar brain-timeout 15
+  "Seconds to wait for a Brain command. Browser-based login gets at least five minutes.")
+(defvar brain-note-tags '()
+  "Tags for notes created by the CLI. No tags by default; set hiding tags before saving private notes.")
+
+(define (%brain-run args input output)
+  "Run brain with ARGS, INPUT (#f for no input), and optional OUTPUT callback."
+  (let ((prefix (cond ((not brain-program) '("brain"))
+                      ((string? brain-program) (list brain-program))
+                      (else brain-program))))
+    (unless (and (list? prefix) (pair? prefix) (every string? prefix)
+                 (not (string-null? (car prefix))))
+      (user-error "Set brain-program to an executable name or a list of an executable and arguments"))
+    (unless (and (real? brain-timeout) (> brain-timeout 0) (<= brain-timeout 3600))
+      (user-error "Set brain-timeout to a positive number of seconds (at most 3600)"))
+    (%brain-spawn (car prefix) (append (cdr prefix) args) input
+                  (* 1000 (if output (max 300 brain-timeout) brain-timeout)) output)))
+
+(define (%brain-option name value)
+  (string-append "--" name "=" (if (string? value) value (number->string value))))
+
+(define (%brain-options fields names)
+  (apply append
+    (map (lambda (name)
+           (let ((entry (assoc name fields)))
+             (if entry (list (%brain-option name (cdr entry))) '())))
+         names)))
+
+(define (%brain-tags flag tags)
+  (map (lambda (tag) (%brain-option flag tag)) tags))
+
+(define (%brain-task-options fields)
+  (append
+   (map (lambda (entry)
+          (%brain-option (car entry) (or (cdr entry) "none")))
+        (filter (lambda (entry)
+                  (member (car entry) '("state" "priority" "due" "scheduled" "recur" "waiting-on" "base-revision")))
+                fields))
+   (%brain-tags "tag" (or (assoc-ref fields "tags") (assoc-ref fields "add-tags") '()))
+   (%brain-tags "untag" (or (assoc-ref fields "remove-tags") '()))))
+
+(define (%brain-request operation ref fields)
+  "Build and run one of the editor's Brain JSON requests."
+  (let* ((body (assoc "body" fields))
+         (body-args (if body '("--body-file=-") '()))
+         (args
+          (case operation
+            ((brain-titles)
+             (let ((q (assoc-ref fields "q")) (opts (%brain-options fields '("limit" "kind"))))
+               (if (string-null? (string-trim q)) (cons "recent" opts)
+                   (append '("search") opts (list "--" q)))))
+            ((brain-node) (list "show" "--" ref))
+            ((brain-agenda) (cons "agenda" (%brain-options fields '("from" "days"))))
+            ((brain-tasks) (cons "tasks" (%brain-options fields '("state" "limit"))))
+            ((brain-task-add)
+             (append '("task" "add") (%brain-task-options fields) body-args
+                     (list "--" (assoc-ref fields "title"))))
+            ((brain-task-set)
+             (append '("task" "set") (%brain-options fields '("title")) (%brain-task-options fields) body-args
+                     (list "--" ref)))
+            ((brain-note-add)
+             (unless (and (list? brain-note-tags) (every string? brain-note-tags))
+               (user-error "Set brain-note-tags to a list of tag strings"))
+             (append '("add") (%brain-tags "tag" brain-note-tags) body-args
+                     (list "--" "note" (assoc-ref fields "title"))))
+            ((brain-note-set)
+             (append '("edit") (%brain-options fields '("expect-revision")) body-args (list "--" ref)))
+            (else (user-error "Unknown Brain operation: ~a" operation)))))
+    (%brain-run (cons "--json" args) (if body (or (cdr body) "") #f) #f)))
+
+(define brain--unsigned
+  (regexp "not (signed|logged) in|BRAIN_(OWNER_)?TOKEN_FILE is not set|cannot read the token|HTTP 401" "i"))
+
+(define (%brain-diagnostic status code stdout stderr detail)
+  ;; SIG/exit messages and CLI diagnostics belong to the CLI; only add an action
+  ;; for authentication failures. Never infer that a failed write should be retried.
+  (let ((text (string-trim (if (string-null? (string-trim stderr)) stdout stderr))))
+    (case status
+      ((missing) (list 'brain-program-missing "Brain program not found. Install brain on PATH or set brain-program to its executable path."))
+      ((timeout) (list 'brain-unavailable "Brain command timed out."))
+      ((error) (list 'brain-unavailable (string-append "Cannot run brain: " detail)))
+      (else
+       (cond ((equal? code 0) #f)
+             ((regexp-match brain--unsigned text)
+              (list 'brain-unavailable (string-append text " — Run M-x brain-login.")))
+             ((string-null? text)
+              (list 'brain-unavailable (if code (format "Brain exited with status ~a." code) "Brain exited without a status.")))
+             (else (list 'brain-refused text)))))))
+
+(define-command (brain-login)
+  "Sign in using the local brain program. Follow the browser or the URL in *brain login*."
+  (interactive)
+  (%brain-auth "login"))
+
+(define-command (brain-logout)
+  "Sign out using the local brain program."
+  (interactive)
+  (%brain-auth "logout"))
+
+(define-command (brain-whoami)
+  "Show the identity and clearance reported by the local brain program."
+  (interactive)
+  (%brain-auth "whoami"))
+
+(provide 'brain)

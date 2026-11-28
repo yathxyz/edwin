@@ -801,6 +801,146 @@ fn the_user_init_runs_and_settings_persist() {
     assert_eq!(read(d.join("p.txt")), "a\nb\nd\n");
 }
 
+/// A local CLI with a space in its name. Keep the argv and stdin as seen by the process, not as displayed by
+/// Edwin. The fixture makes no network requests.
+fn brain_fixture(name: &str, init: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = workdir(name);
+    std::fs::create_dir_all(d.join("config/edwin")).unwrap();
+    std::fs::write(d.join("config/edwin/init.scm"), init).unwrap();
+    let bin = d.join("fixture brain");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > argv
+case "$1" in
+  "fixed words") [ "$2" = "--fixed" ]; shift 2 ;;
+  signed-out) printf '%s\n' 'brain: not signed in; run `brain login`' >&2; exit 1 ;;
+  refused) printf '%s\n' 'brain: fixture scope denied' >&2; exit 1 ;;
+  untranslated) printf '%s\n' 'This is not JSON'; exit 0 ;;
+  slow) exec sleep 15 ;;
+esac
+if [ "$1" = --json ]; then shift; fi
+case "$1" in
+  whoami)
+    printf '%s\n' '{"actor_name":"Fixture User","trust":"owner"}' ;;
+  task)
+    [ "$2" = add ]
+    cat > body
+    printf '%s\n' '{"id":"fixture-task","revision":1,"number":42,"title":"-title with spaces","tags":[]}' ;;
+  login)
+    printf '%s\n' 'https://example.invalid/brain-sign-in'
+    polls=0
+    while [ ! -f finish-login ]; do
+      [ "$polls" -lt 15 ]
+      polls=$((polls + 1))
+      sleep 1
+    done
+    : > login-finished
+    printf '%s\n' 'Signed in to brain.' >&2 ;;
+  *)
+    printf 'Unexpected command: %s\n' "$*" >&2; exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    d
+}
+
+#[test]
+fn brain_cli_passes_literal_argv_and_utf8_stdin() {
+    let d = brain_fixture(
+        "brain-argv",
+        r#"(set! brain-program "./fixture brain")
+(define-command (test-write-whoami)
+  (with-current-buffer "*brain whoami*" (write-region #f #f "whoami.out")))
+(define-command (test-add-task)
+  (set! brain-program '("./fixture brain" "fixed words" "--fixed"))
+  (brain-task-add "-title with spaces" "\n  café 🦉\nline two\r\n\n"))
+(define-key global-map "C-x B" 'brain-whoami)
+(define-key global-map "C-x W" 'test-write-whoami)
+(define-key global-map "C-x T" 'test-add-task)
+"#,
+    );
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready().keys("\x18B").keys("\x18W");
+    t.wait_for(0, b"Wrote whoami.out");
+    assert_eq!(
+        read(d.join("whoami.out")).trim_end(),
+        "{\n  \"actor_name\": \"Fixture User\",\n  \"trust\": \"owner\"\n}"
+    );
+    assert_eq!(read(d.join("argv")), "--json\nwhoami\n");
+    let from = t.out.len();
+    t.keys("\x18T");
+    t.wait_for(from, b"task:42 added");
+    assert_eq!(
+        read(d.join("argv")),
+        "fixed words\n--fixed\n--json\ntask\nadd\n--body-file=-\n--\n-title with spaces\n"
+    );
+    assert_eq!(
+        std::fs::read(d.join("body")).unwrap().as_slice(),
+        "\n  café 🦉\nline two\r\n\n".as_bytes()
+    );
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn brain_cli_reports_actionable_failures() {
+    let d = brain_fixture(
+        "brain-errors",
+        r#"(define-command (test-brain-error mode)
+  (interactive "sMode: ")
+  (when (string=? mode "slow") (set! brain-timeout 1))
+  (set! brain-program (if (string=? mode "missing")
+                         "./missing brain" (list "./fixture brain" mode)))
+  (brain-whoami))
+(define-key global-map "C-x B" 'test-brain-error)
+"#,
+    );
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready().resize(132, 24);
+    for (mode, expected) in [
+        ("missing", "brain-program"),
+        ("signed-out", "brain-login"),
+        ("refused", "fixture scope denied"),
+        ("untranslated", "invalid JSON"),
+        ("slow", "timed out"),
+    ] {
+        let from = t.out.len();
+        t.keys("\x18B").keys(&format!("{mode}\r"));
+        t.wait_for(from, expected.as_bytes());
+    }
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn brain_cli_login_displays_url_before_the_process_exits() {
+    let d = brain_fixture(
+        "brain-login",
+        "(define-key global-map \"C-x B\" 'brain-login)\n",
+    );
+    std::os::unix::fs::symlink("fixture brain", d.join("brain")).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(d.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+    )
+    .unwrap();
+    let mut t = Pty::spawn(&d, &["-nw"], &[("PATH", path.to_str().unwrap())]);
+    t.ready().keys("\x18B");
+    t.wait_for(0, b"https://example.invalid/brain-sign-in");
+    assert!(!d.join("login-finished").exists());
+    std::fs::write(d.join("finish-login"), "").unwrap();
+    t.wait_for(0, b"Signed in to brain.");
+    assert!(d.join("login-finished").exists());
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
 /// edwin is the editor on its own, as emacs is: an edwind answering on $EDWIN_SOCKET and on the user's socket is
 /// not asked, the note is the disk's file, and the user's own init.scm runs.
 #[test]

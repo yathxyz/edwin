@@ -3,15 +3,14 @@
    memories and references. Here Edwin finds a node by name, links to one, opens one, lists what links to the
    note at point, shows the agenda and the open tasks, and writes tasks and notes held in brain.
 
-   A frame holds no token: it asks edwind (server/brain.mts), with the commands brain-titles, brain-node,
-   brain-agenda, brain-tasks, brain-task-add, brain-task-set, brain-tasks-follow, brain-note-add and brain-note-set.
-   Without an attached edwind the commands say why not, in a sentence.
+   The desktop runs Brain CLI requests from scm/brain.scm. Browser frames and configured legacy hosts can
+   still ask edwind (server/brain.mts); no frame holds a token.
 
    A projected note opens as its file, with point on its entry; a held note opens as editable Markdown.
    Anything else opens as a read-only record in brain-mode, written as Org so its links are links.
    The backlinks of the note at point are such a buffer too,
    in a side window that follows point. The agenda is a read-only buffer in brain-agenda-mode, a line a task;
-   while a window shows it, it follows brain: a task changed anywhere is in it without r. A new task is written
+   in legacy mode it follows edwind's task feed. A new task is written
    in a Markdown buffer of its own, its fields in the front matter (brain-task-capture). */
 (function () {
 'use strict';
@@ -29,31 +28,134 @@ interface BrainNode {
   id: string; kind: string; title: string; body: string | null; props: Record<string, unknown> | null; tags: string[]; trust: string; revision: number;
   identifiers: { scheme: string; value: string }[]; links: BrainLink[];
 }
-interface BrainReply { value?: unknown; error?: { condition: string; report: string; currentBody?: string } }
+interface BrainReply { value?: unknown; error?: { condition: string; report: string; currentBody?: string }; legacy?: boolean }
 
 /* ---------- asking ---------- */
 const attached = () => !!(Ed.sync && Ed.sync.started);
 const NO_EDWIND = 'No brain here: this Edwin is not attached to edwind';
-/* One question to brain, through edwind. The answer, or why there is none: edwind's own words when it has
-   some (no token to read with, brain unreachable, brain's refusal). */
-async function reply(cmd: string, ...args: unknown[]): Promise<BrainReply> {
+const useCli = () => !!Ed.host.runProgram && L.get('brain-program') !== false;
+
+/* The native process primitive: strings and argv go in, a Scheme vector of status and text comes out. */
+L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT', 'Run PROGRAM directly, capturing stdout and stderr (internal).',
+  async ([program, args, input, ms, output]: SchemeValue[]) => {
+    const run = Ed.host.runProgram;
+    if (!run) signal('user-error', 'Run brain on the desktop; this Edwin cannot start a local program.');
+    const result = await run(L.S.str(program), L.arr(args).map(x => L.S.str(x)), input === false ? null : L.S.str(input),
+      Math.max(1, Math.round(L.S.num(ms))), output === false ? undefined : (out, err) => { L.apply(output, [out, err]); });
+    return [intern(result.status), result.code ?? false, result.stdout, result.stderr, result.error ?? ''];
+  });
+
+function diagnostic(result: SchemeValue): BrainReply['error'] {
+  const error = L.call('%brain-diagnostic', L.S.vec(result));
+  if (error === false) return undefined;
+  const [kind, report] = L.arr(error);
+  return { condition: (kind as SchemeSym).name, report: report as string };
+}
+
+function jsonReply(result: SchemeValue): BrainReply {
+  const error = diagnostic(result);
+  if (error) return { error };
+  try { return { value: JSON.parse(L.S.vec(result)[2] as string) }; }
+  catch { return { error: { condition: 'brain-unavailable', report: 'Brain returned invalid JSON.' } }; }
+}
+
+/* Auth is always local, even when its data commands use the legacy daemon. */
+L.D('%brain-auth', 'COMMAND', 'Run a Brain authentication command (internal).', async ([command]: SchemeValue[]) => {
+  if (!Ed.host.runProgram) signal('user-error', 'Run brain ' + String(command) + ' in a terminal or use desktop Edwin.');
+  const name = L.S.str(command), login = name === 'login', who = name === 'whoami';
+  const b = Ed.getBufferCreate(`*brain ${name}*`);
+  const append = (text: string) => {
+    if (!text) return;
+    b.text += text;
+    Ed.scheduleRender();
+  };
+  let output: SchemeValue = false;
+  if (login) {
+    if (b.saving) signal('user-error', 'Brain login is already running.');
+    show(b, 'Starting Brain login. Follow the browser, or copy the URL shown here.\n\n', null);
+    b.pt = 0; Ed.setWindowBuffer(b);
+    output = ([out, err]: SchemeValue[]) => { append(String(out) + String(err)); return false; };
+  }
+  if (login) b.saving = true;
+  try {
+    const result = await L.call('%brain-run', [L.listOf(who ? ['--json', name] : [name]), false, output]);
+    const r: BrainReply = who ? jsonReply(result) : { error: diagnostic(result) };
+    if (r.error) {
+      if (login) append('\n' + r.error.report + '\n');
+      signal('user-error', r.error.report);
+    }
+    if (!login) {
+      const [, , out, err] = L.S.vec(result);
+      show(b, who ? JSON.stringify(r.value, null, 2) + '\n' : [out, err].filter(Boolean).join('') || 'Signed out of Brain.\n', null);
+      b.pt = 0; Ed.setWindowBuffer(b);
+    }
+  } finally { if (login) b.saving = false; }
+  return false;
+});
+
+async function cliReply(cmd: string, ref: unknown, fields: unknown): Promise<BrainReply> {
+  try {
+    const entries = Object.entries(isObj(fields) ? fields : {}).map(([key, v]) =>
+      L.S.cons(key.replace(/_/g, '-'), Array.isArray(v) ? L.listOf(v) : v === null ? false : v as SchemeValue));
+    const result = await L.call('%brain-request', [intern(cmd), typeof ref === 'string' ? ref : false, L.listOf(entries)]);
+    return jsonReply(result);
+  } catch (e) {
+    return { error: { condition: 'brain-unavailable', report: Ed.errorText(e) } };
+  }
+}
+
+/* One question to the legacy daemon; file operations are unrelated to Brain transport. */
+async function legacyReply(cmd: string, ...args: unknown[]): Promise<BrainReply> {
   if (!attached()) return { error: { condition: 'brain-unavailable', report: NO_EDWIND } };
   const r = await Ed.sync.call({ cmd, args });
-  if (!r.error) return { value: r.value };
+  if (!r.error) return { value: r.value, legacy: true };
   const { condition, report, currentBody } = r.error;
   return { error: { condition, report: condition === 'offline' ? 'Not connected to edwind' : report || condition, ...(typeof currentBody === 'string' ? { currentBody } : {}) } };
 }
-async function ask(cmd: string, ...args: unknown[]): Promise<unknown> {
-  const r = await reply(cmd, ...args);
+
+const heldNote = (n: unknown): n is Record<string, unknown> => isObj(n) && n.kind === 'note' && !(isObj(n.props) && Object.hasOwn(n.props, 'sources'));
+const noteConflict = (report: string, n: unknown): BrainReply =>
+  ({ error: { condition: 'brain-note-conflict', report, ...(heldNote(n) ? { currentBody: typeof n.body === 'string' ? n.body : '' } : {}) } });
+
+/* Never edit a projected note. A stale revision opens the current body without replacing the draft. */
+async function setCliNote(id: unknown, fields: unknown): Promise<BrainReply> {
+  const current = await cliReply('brain-node', id, null);
+  if (current.error) return current;
+  if (!heldNote(current.value)) return { error: { condition: 'brain-refused', report: 'Only notes held in Brain can be saved here.' } };
+  if (!isObj(fields) || current.value.revision !== fields.expect_revision)
+    return noteConflict('Brain note changed since it was opened.', current.value);
+  const saved = await cliReply('brain-note-set', id, fields);
+  if (saved.error?.condition === 'brain-refused' && /\bHTTP 409\b/.test(saved.error.report))
+    return noteConflict(saved.error.report, (await cliReply('brain-node', id, null)).value);
+  return saved;
+}
+
+async function reply(cmd: string, ...args: unknown[]): Promise<BrainReply> {
+  if (!useCli()) return legacyReply(cmd, ...args);
+  const hasRef = cmd === 'brain-node' || cmd === 'brain-task-set' || cmd === 'brain-note-set';
+  const r = cmd === 'brain-note-set' ? await setCliNote(args[0], args[1])
+    : await cliReply(cmd, hasRef ? args[0] : null, args[hasRef ? 1 : 0]);
+  /* Only the default executable failing to start can select legacy credentials automatically. Never fall
+     back on an auth error, a refusal, a timeout or any other result from a running client. */
+  if (r.error?.condition === 'brain-program-missing' && L.get('brain-program') === 'brain' && attached()) {
+    const legacy = await legacyReply(cmd, ...args);
+    if (!legacy.error || legacy.error.condition === 'brain-note-conflict' || legacy.error.condition === 'brain-refused') return legacy;
+    return { error: { ...legacy.error, report: `${r.error.report} Legacy edwind: ${legacy.error.report}` } };
+  }
+  return r;
+}
+function replyValue(r: BrainReply): unknown {
   if (r.error) signal('user-error', r.error.report);
   return r.value;
 }
+async function ask(cmd: string, ...args: unknown[]) { return replyValue(await reply(cmd, ...args)); }
 const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
 /* As many names as the minibuffer can show at once and narrow from. */
 const LIMIT = 50;
 async function titles(q: string, kind?: string): Promise<BrainRow[]> {
   const v = await ask('brain-titles', kind ? { q, kind, limit: LIMIT } : { q, limit: LIMIT });
-  const rows = isObj(v) && Array.isArray(v.results) ? v.results : [];
+  if (!isObj(v) || !Array.isArray(v.results)) signal('user-error', 'Brain did not return search results.');
+  const rows = v.results;
   return rows.filter((r): r is BrainRow => isObj(r) && typeof r.id === 'string' && typeof r.kind === 'string' && typeof r.title === 'string');
 }
 /* The row of ROWS whose title, or the alias that matched, is TEXT whatever the case; null with none. */
@@ -72,9 +174,8 @@ async function node(ref: string): Promise<BrainNode> {
 const linksOf = (n: { links?: unknown }): BrainLink[] =>
   (Array.isArray(n.links) ? n.links : []).filter((l): l is BrainLink => isObj(l) && typeof l.rel === 'string' && typeof l.id === 'string' && typeof l.title === 'string');
 const orgId = (n: BrainNode) => { const i = n.identifiers.find(x => x.scheme === 'org-id'); return i && typeof i.value === 'string' ? i.value : null; };
-/* The reference of the note whose title or alias is TITLE; null with none, and where there is no edwind to ask:
-   only brain knows the notes by their titles. */
-async function noteTitled(title: string) { const r = attached() ? await titled(title, 'note') : null; return r ? r.id : null; }
+/* Only Brain knows the notes by title. With no desktop runner or daemon there is nothing to ask. */
+async function noteTitled(title: string) { const r = useCli() || attached() ? await titled(title, 'note') : null; return r ? r.id : null; }
 
 /* ---------- reading a node in the minibuffer ---------- */
 /* A title on one line: a line break or a control character would break a candidate or a heading, and one that
@@ -218,10 +319,10 @@ async function saveNote(b: EdBuffer): Promise<false> {
 async function open(ref: string): Promise<EdBuffer | false> {
   const n = await node(ref), src = n.kind === 'note' && n.props && Array.isArray(n.props.sources) ? n.props.sources[0] : null;
   if (typeof src === 'string' && src) {
-    /* brain has a note until the projector has read that its file is gone. A visit would make the file
-       again, empty, so edwind is asked first whether it is there. */
-    const at = await reply('fs-stat', { path: src });
-    if (at.error || !isObj(at.value) || !at.value.entry) signal('user-error', `brain has the note "${oneLine(n.title)}" in ${src}, and that file is not there${at.error ? ` (${at.error.report})` : ''}`);
+    /* A visit would recreate a missing projection. Check on the same host that will visit the file. */
+    const at = attached() ? await legacyReply('fs-stat', { path: src }) : null;
+    const exists = at ? isObj(at.value) && !!at.value.entry : Ed.host.files?.exists(src);
+    if (!exists) signal('user-error', `brain has the note "${oneLine(n.title)}" in ${src}, and that file is not there${at?.error ? ` (${at.error.report})` : ''}`);
     const b = await Org.visitNote(src);
     if (!(b instanceof Ed.Buffer)) return false;
     Org.gotoId(b, orgId(n));
@@ -243,10 +344,10 @@ async function open(ref: string): Promise<EdBuffer | false> {
 const refOf = (x: SchemeValue) => (typeof x === 'string' && x.trim() ? x.trim() : null);
 const titleOf = (x: SchemeValue) => { const t = typeof x === 'string' ? x.trim() : ''; if (!t) signal('user-error', 'No title'); return t; };
 CMD('brain-new-note', async () => {
-  if (!attached()) signal('user-error', NO_EDWIND);
+  if (!useCli() && !attached()) signal('user-error', NO_EDWIND);
   return [await Ed.readMini('Note title: ', '')];
 }, 'TITLE', 'Open an empty Markdown buffer titled TITLE, creating a note in brain on its first save.', ([title]: SchemeValue[]) => {
-  if (!attached()) signal('user-error', NO_EDWIND);
+  if (!useCli() && !attached()) signal('user-error', NO_EDWIND);
   noteBuffer(titleOf(title), '', null, 0);
   return false;
 });
@@ -348,7 +449,8 @@ type AgendaView = 'week' | 'list';
 /* OWN: the window was made for the agenda, so q closes it. STALE: a task changed in brain and the view could
    not be asked for again, so its lines are not what brain has. ASKED: which question to brain it answers,
    counted in `fills`. */
-interface Agenda { view: AgendaView; lines: AgendaLine[]; win: EdWinConfig | null; own: boolean; stale: boolean; asked: number }
+interface Agenda { view: AgendaView; lines: AgendaLine[]; win: EdWinConfig | null; own: boolean; stale: boolean; asked: number; legacy?: boolean }
+interface AgendaRows { lines: AgendaLine[]; today: number; legacy?: boolean }
 let fills = 0;
 interface AgendaLex { ver: number; from: number; to: number; cls: Uint8Array; names: string[] }
 const AGENDA = '*Agenda*';
@@ -400,9 +502,11 @@ function taskLine(t: BrainTask, label: string | null, over: boolean, time: strin
 const dayHeader = (d: Date) => `${Org.strftime('%A', d).padEnd(10)} ${Org.strftime('%e %B %Y', d)}`;
 /* The week from today: what is overdue, then each day with what is due or scheduled on it, then the next
    actions with no date. TODAY is the line of today's header. */
-async function weekView(): Promise<{ lines: AgendaLine[]; today: number }> {
+async function weekView(): Promise<AgendaRows> {
   const now = Org.ORG.now(), from = Org.strftime('%F', now);
-  const v = await ask('brain-agenda', { from, days: DAYS }), a = isObj(v) ? v : {};
+  const r = await reply('brain-agenda', { from, days: DAYS }), a = replyValue(r);
+  if (!isObj(a) || !Array.isArray(a.overdue) || !Array.isArray(a.dated) || !Array.isArray(a.next))
+    signal('user-error', 'Brain did not return an agenda.');
   const lines = [agendaLine([[`Agenda for ${DAYS} days from ${from}`, F.TITLE]])];
   const overdue = tasksOf(a.overdue);
   if (overdue.length) lines.push(agendaLine([['Overdue', F.HEAD]]));
@@ -421,28 +525,36 @@ async function weekView(): Promise<{ lines: AgendaLine[]; today: number }> {
   const next = tasksOf(a.next);
   if (next.length) lines.push(agendaLine([['Next', F.HEAD]]));
   for (const t of next) lines.push(taskLine(t, null, false, '', false));
-  return { lines, today };
+  return { lines, today, legacy: r.legacy };
 }
-/* Every open task, by state, in brain's order within one: asked for a page at a time. */
-async function listView(): Promise<{ lines: AgendaLine[]; today: number }> {
-  const all: BrainTask[] = [];
-  let more = true;
-  for (let offset = 0; more && offset < MOST; offset += PAGE) {
-    const v = await ask('brain-tasks', { state: 'open', limit: PAGE, offset }), page = isObj(v) && Array.isArray(v.tasks) ? v.tasks : [];
-    all.push(...tasksOf(page)); more = page.length >= PAGE;
+/* The CLI offers one page. The legacy daemon supports offsets in the same ordered list. */
+async function listView(): Promise<AgendaRows> {
+  const first = await reply('brain-tasks', { state: 'open', limit: PAGE, offset: 0 });
+  const rows = (r: BrainReply) => {
+    const v = replyValue(r);
+    if (!isObj(v) || !Array.isArray(v.tasks)) signal('user-error', 'Brain did not return a task list.');
+    return v.tasks as unknown[];
+  };
+  const page = rows(first), all = tasksOf(page);
+  let more = page.length >= PAGE;
+  if (first.legacy) {
+    for (let offset = PAGE; more && offset < MOST; offset += PAGE) {
+      const next = rows(await legacyReply('brain-tasks', { state: 'open', limit: PAGE, offset }));
+      all.push(...tasksOf(next)); more = next.length >= PAGE;
+    }
+    if (more) more = rows(await legacyReply('brain-tasks', { state: 'open', limit: 1, offset: MOST })).length > 0;
   }
-  /* A last page that is full does not say that more follow it. */
-  if (more) { const v = await ask('brain-tasks', { state: 'open', limit: 1, offset: MOST }); more = isObj(v) && Array.isArray(v.tasks) && v.tasks.length > 0; }
   const groups = new Map<string, BrainTask[]>(OPEN.map(([st]) => [st, []]));
   for (const t of all) { const st = taskState(t); if (!groups.has(st)) groups.set(st, []); groups.get(st)!.push(t); }
-  const lines = [agendaLine([[`Open tasks (${all.length}${more ? ', and more that are not shown' : ''})`, F.TITLE]])];
+  const capped = more ? (first.legacy ? ', and more that are not shown' : ', CLI limit reached') : '';
+  const lines = [agendaLine([[`Open tasks (${all.length}${capped})`, F.TITLE]])];
   const names = new Map(OPEN);
   for (const [st, ts] of groups) {
     if (!ts.length) continue;
     lines.push(agendaLine([[`${names.get(st) || st} (${ts.length})`, F.HEAD]]));
     for (const t of ts) lines.push(taskLine(t, null, false, '', true));
   }
-  return { lines, today: -1 };
+  return { lines, today: -1, legacy: first.legacy };
 }
 /* Ask brain and write VIEW into the agenda buffer. brain is asked first, so a brain that cannot answer leaves
    the buffer as it was. With KEEP point stays on its task where the new view has it, else on its line; without,
@@ -456,7 +568,7 @@ async function fillAgenda(view: AgendaView, keep: boolean) {
   const was = keep && old ? lineNoB(b, b.pt) - 1 : -1, held = was >= 0 && old!.lines[was] ? old!.lines[was].task : undefined;
   b.mode = 'brain-agenda-mode'; b.readOnly = true; b.evilState = 'motion';
   b.text = built.lines.map(l => l.text).join('\n') + '\n';
-  b.agenda = { view, lines: built.lines, win: old ? old.win : null, own: old ? old.own : false, stale: false, asked: mine };
+  b.agenda = { view, lines: built.lines, win: old ? old.win : null, own: old ? old.own : false, stale: false, asked: mine, legacy: built.legacy };
   b.modified = false; b.undo = []; b.redo = [];
   let line = built.today >= 0 ? built.today : Math.max(0, built.lines.findIndex(l => l.task));
   if (was >= 0) {
@@ -476,8 +588,9 @@ async function fillAgenda(view: AgendaView, keep: boolean) {
    opened from the agenda is shown in the agenda's window): q closes that one, and gives any other window back
    what it showed. */
 async function showAgenda(view: AgendaView) {
-  /* edwind follows brain's tasks before brain is asked for them, so no change falls between the two. */
-  await watch(true);
+  /* For an explicitly legacy frame, place the feed before the first query. Auto-fallback places it in
+     postCommand and refreshes once to catch any intervening change. */
+  if (!useCli()) await watch(true);
   const b = await fillAgenda(view, false), ag = b.agenda as Agenda, shown = Ed.windowFor(b);
   if (shown) { Ed.selectWindow(shown); return; }
   const sel = E.sel!, before = Ed.windowList().length;
@@ -514,7 +627,7 @@ async function live() {
     do {
       again = false;
       const b = agendaShown();
-      if (!b) break;
+      if (!b || !(b.agenda as Agenda).legacy) break;
       try { await fillAgenda((b.agenda as Agenda).view, true); liveFailed = false; }
       catch (e) {
         if (b.agenda) (b.agenda as Agenda).stale = true;
@@ -537,7 +650,7 @@ async function watch(on: boolean): Promise<boolean> {
       watching = false;
       if (state !== 'online') return;
       deaf = false;
-      if (agendaShown()) void watch(true).then(soon);
+      if ((agendaShown()?.agenda as Agenda | undefined)?.legacy) void watch(true).then(soon);
     });
   }
   watching = on;
@@ -549,7 +662,7 @@ async function watch(on: boolean): Promise<boolean> {
   const prev = H.postCommand;
   H.postCommand = (def, b, failed) => {
     if (prev) prev(def, b, failed);
-    const shown = !!agendaShown();
+    const shown = !!(agendaShown()?.agenda as Agenda | undefined)?.legacy;
     if (shown === watching) return;
     /* Shown some other way than asked for: what changed before edwind followed is not in it. */
     if (shown) void watch(true).then(follows => { if (follows) soon(); }); else void watch(false);

@@ -817,6 +817,26 @@ adding it again.
   the stale draft and reopen the note before applying them. The buffer visits no file: save-as, tangle
   and relative file links refuse, and grep treats it as it does other fileless buffers.
 
+## Brain through the local command line
+
+The daemon requests above are the legacy transport. On a standalone or locally attached
+desktop, `scm/brain.scm` builds literal argv for `brain --json`; `src/brain.ts` uses its
+output in the existing finder, record, backlinks, agenda and capture buffers. Note and
+task bodies go on stdin. The CLI owns authentication and the service URL. The desktop's
+native process worker captures both streams off the editor thread and reaps the command
+on timeout. The daemon's process guard and the note projector are unchanged.
+
+An SSH client and a browser cannot start a desktop command with daemon-supplied Scheme;
+they keep using the existing static credentials. A missing default CLI on a locally
+attached desktop, or explicitly setting `brain-program` to `#f`, also uses those credentials.
+Auth failures and timed-out writes never fall back or retry.
+
+The CLI has full-text search and recent records, not the title/alias completion endpoint;
+it has no task offset and no resumable JSON cursor for empty change feeds. The legacy
+finder, paged list and pushed agenda still provide those behaviors. On the CLI transport,
+`r` refreshes the agenda. `brain-login` streams the CLI's browser sign-in output; redirects
+and credentials stay with the CLI. See the README for settings and installation.
+
 ## Dired: directories as buffers (done)
 
 Asked 2026-11-10: Emacs's dired, so directories and paths are navigated in Edwin as in Emacs, with the file

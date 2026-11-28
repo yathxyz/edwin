@@ -7,6 +7,7 @@
 ;; notes index: ((sequence "TODO(t)" "NEXT(n)" "WAITING(w@/!)" "HOLD(h@/!)" "SOMEDAY(s)" "|" "DONE(d!)"
 ;; "CANCELLED(c@/!)")) from the shipped table. notes-set-task-keywords! changes it for both modes.
 (require 'notes-syntax)
+(require 'brain)
 (define org-todo-keywords (notes-org-todo-keywords))
 (define org-ellipsis " [...]")
 (define org-modern-star "◉○◈◇✳")
