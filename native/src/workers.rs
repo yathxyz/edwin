@@ -647,6 +647,12 @@ mod tests {
 
     #[test]
     fn cancelled_threads_keep_their_slots_and_shutdown_joins_them() {
+        // init_v8 configures a 64 MiB V8 stack, larger than the test harness stack.
+        std::thread::Builder::new().stack_size(96 << 20).spawn(exercise_retirement)
+            .unwrap().join().unwrap();
+    }
+
+    fn exercise_retirement() {
         crate::module_tests::init_test_v8();
         let isolate = &mut v8::Isolate::new(Default::default());
         let runtime = Runtime::start();
