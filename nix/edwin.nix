@@ -117,6 +117,7 @@ rustPlatform.buildRustPackage {
     mkdir -p "$EDWIN_TEST_MODULE_DIR"
     cc -std=c11 -shared -fPIC -fvisibility=hidden -Inative/include \
       native/examples/modules/example-c.c -o "$EDWIN_TEST_MODULE_DIR/example-c.so"
+    ln -s example-c.so "$EDWIN_TEST_MODULE_DIR/example-c-link.so"
     rustc --edition=2021 --crate-name example_rust --crate-type cdylib -C panic=unwind \
       native/examples/modules/example-rust.rs -o "$EDWIN_TEST_MODULE_DIR/example-rust.so"
     cc -std=c11 -shared -fPIC -fvisibility=hidden -Inative/include -DEDWIN_TEST_WRONG_ABI \

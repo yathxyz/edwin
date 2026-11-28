@@ -115,17 +115,46 @@ impl Library {
     }
 
     fn symbol(&self, path: &Path, name: &CStr) -> Option<*mut c_void> {
-        use std::os::unix::ffi::OsStrExt;
+        let symbol = unsafe { libc::dlsym(self.0, name.as_ptr()) };
+        // dlsym also searches dependencies; only accept exports from this object.
+        (!symbol.is_null() && self.owns_symbol(path, symbol)).then_some(symbol)
+    }
+
+    #[cfg(target_env = "gnu")]
+    fn owns_symbol(&self, _path: &Path, symbol: *mut c_void) -> bool {
+        const RTLD_DL_LINKMAP: c_int = 2; // glibc <dlfcn.h>, not exported by libc.
+        let mut info = MaybeUninit::<libc::Dl_info>::uninit();
+        let mut object: *mut c_void = ptr::null_mut();
+        let mut owner: *mut c_void = ptr::null_mut();
+        // Both calls write opaque link_map pointers. The opened handle keeps its object live.
         unsafe {
-            let symbol = libc::dlsym(self.0, name.as_ptr());
-            // dlsym also searches dependencies; the entry points must belong to this file.
-            let mut info = MaybeUninit::<libc::Dl_info>::uninit();
-            if symbol.is_null() || libc::dladdr(symbol, info.as_mut_ptr()) == 0 {
-                return None;
+            libc::dlinfo(self.0, libc::RTLD_DI_LINKMAP, ptr::from_mut(&mut object).cast()) == 0
+                && libc::dladdr1(symbol, info.as_mut_ptr(), &mut owner, RTLD_DL_LINKMAP) != 0
+                && !owner.is_null()
+                && object == owner
+        }
+    }
+
+    #[cfg(not(target_env = "gnu"))]
+    fn owns_symbol(&self, path: &Path, symbol: *mut c_void) -> bool {
+        use std::ffi::OsStr;
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+        let mut info = MaybeUninit::<libc::Dl_info>::uninit();
+        let owner = unsafe {
+            if libc::dladdr(symbol, info.as_mut_ptr()) == 0 {
+                return false;
             }
-            let owner = info.assume_init().dli_fname;
-            (!owner.is_null() && CStr::from_ptr(owner).to_bytes() == path.as_os_str().as_bytes())
-                .then_some(symbol)
+            let name = info.assume_init().dli_fname;
+            if name.is_null() {
+                return false;
+            }
+            OsStr::from_bytes(CStr::from_ptr(name).to_bytes())
+        };
+        // Without dladdr1, compare filesystem identity so alternate spellings still match.
+        match (std::fs::metadata(owner), path.metadata()) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
         }
     }
 }

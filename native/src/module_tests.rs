@@ -86,6 +86,10 @@ fn exercise(dir: &Path) {
     )
     .unwrap();
 
+    // Seed dladdr with an alias spelling before Scheme opens the canonical path.
+    #[cfg(target_os = "linux")]
+    let _preloaded = TestLibrary::open(&dir.join("example-c-link.so"));
+
     expect(scope, evaluator, "(bound? 'example-c-add)", "#f");
     expect(
         scope,
