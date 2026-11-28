@@ -459,9 +459,15 @@ function updateRefs() {
     retireTimer = setTimeout(() => {
       retireTimer = undefined;
       if (hasWork()) return;
-      let keep = NODE_WARM_WORKERS;
+      // A retained Scheme slot can serve as the warm worker. Otherwise prefer Scheme over JS-only.
+      let warm: PoolSlot | undefined;
       for (const s of slots) {
-        if (!s?.w || keep-- > 0) continue;
+        if (!s?.w) continue;
+        if (s.ranScheme) { warm = s; break; }
+        if (!warm || (s.scheme && !warm.scheme)) warm = s;
+      }
+      for (const s of slots) {
+        if (!s?.w || s === warm) continue;
         // `define-thread-local` initializes every Scheme worker; arbitrary Scheme jobs can also
         // leave globals or mutate objects that a subsequent job will see. Neither is a cache.
         if (!s.ranScheme && !(s.scheme && threadLocal.size)) retire(s);
