@@ -16,6 +16,8 @@ A job has one outcome: successful value, failure, cancellation, or worker death.
 
 Native cancellation keeps the slot charged until its OS thread exits; shutdown cancels and joins all workers before disposing of the owner isolate. The native reply transport limits each worker to 64 queued replies and 128 MiB of serialized or transferred payload. Overflow drops that worker's queued replies and reports `thread-died`; removing a worker discards any remaining replies.
 
+In the daemon, after 30 seconds with no pool work, release surplus cache-only workers. Keep a warm slot, preferring one that can run Scheme, and retain any worker that has evaluated Scheme or initialized a `define-thread-local` binding. This policy does not start workers at launch.
+
 ## API and editor integration
 
 - Keep `(future body ...)`, `(thread-run proc arg ...)`, `future-cancel` and callback combinators. `(touch f [timeout])` is the conventional wait: blocks only a cooperative daemon thread; a native/browser direct caller must return a future to an explicitly waiting entry point, or use `future-then` and return immediately. `(pmap proc list [chunk])` returns an ordered future, like `parallel-map`.
@@ -92,5 +94,5 @@ Verification: Node pool (30 cases), daemon Lisp scheduler (20), browser standalo
 ### Next
 
 1. Make the first cold submission capture bindings at the same point as a warm submission; make worker-local persistent state explicit rather than relying on reused evaluator globals.
-2. Measure idle eviction against warm latency and reassess read-only text transport if it can beat mirror deltas without exposing writable memory.
+2. Measure the merged idle policy against warm latency and reassess read-only text transport if it can beat mirror deltas without exposing writable memory.
 3. Move project-wide file reads/search to background jobs without holding the command loop; partition a single buffer's syntax only at safe restart points.

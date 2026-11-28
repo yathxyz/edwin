@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { EDWIN, MAIN, EditClient, edwindEnv, makeDir, nodeFlags, readPrimitiveRegistry, startEdwind, stopEdwind, transport } from './edit-client.mts';
+import { EDWIN, LAUNCH, EditClient, edwindEnv, makeDir, nodeFlags, readPrimitiveRegistry, startEdwind, stopEdwind, transport } from './edit-client.mts';
 import type { EdwindChild, Msg, TestDir } from './edit-client.mts';
 import { createHost, loadEdwin, memoryStorage } from './headless.mts';
 import { assertOrdinaryFrameInput } from './frame-input.mts';
@@ -26,6 +26,20 @@ async function expectStartupFailure(dir: TestDir, message: RegExp) {
     const unexpected = await startEdwind(dir, { env: fixtureEnv });
     await stopEdwind(unexpected, 'SIGKILL'); assert.fail('edwind unexpectedly listened');
   }, message);
+}
+
+// Source offsets may move, but every entry must resolve to a real source line.
+function checkRegistrySources(registry: ReturnType<typeof readPrimitiveRegistry>, tree: string) {
+  const lines = new Map<string, string[]>(), prefix = (tree + '/').slice((tree + '/').indexOf('/edwin/') + 1);
+  for (const row of registry) {
+    assert.ok(row.source && row.source.startsWith(prefix), `${row.name}: ${row.source}`);
+    const match = /^((?:src|server)\/[^/]+):(\d+)$/.exec(row.source.slice(prefix.length));
+    assert.ok(match, `${row.name}: ${row.source}`);
+    const [, file, number] = match;
+    if (!lines.has(file)) lines.set(file, fs.readFileSync(path.join(tree, file), 'utf8').split('\n'));
+    const line = lines.get(file)![Number(number) - 1];
+    assert.ok(line, `${row.name}: missing definition at ${row.source}`);
+  }
 }
 
 // An observer in the fixture daemon, not a replacement filesystem: all observed calls go to Node unchanged.
@@ -103,7 +117,7 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
   const probe = observe(dir, [watched, metadata, fifo]);
   // Debugger.defSource recognizes the packaged /edwin/ path. Use that spelling even in renamed worktrees.
   const tree = path.join(dir.root, 'edwin'); fs.symlinkSync(EDWIN, tree);
-  const launch = { main: path.join(tree, 'server/main.mts'), nodeArgs: [...nodeFlags(), '--preserve-symlinks', '--preserve-symlinks-main'] };
+  const launch = { main: path.join(tree, 'server', path.basename(LAUNCH)), nodeArgs: [...nodeFlags(), '--preserve-symlinks', '--preserve-symlinks-main'] };
   daemon = await startEdwind(dir, { ...launch, env: fixtureEnv, nodeArgs: [...launch.nodeArgs, '--require', probe.preload] });
   const client = c = await connect(dir);
   await t.test('an unreadable notes snapshot reports its underlying error and file path', () => {
@@ -124,7 +138,7 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     }
     assert.equal(fs.readFileSync(draft, 'utf8'), base, 'draft-looking ordinary file still has unsaved edits');
     const out = path.join(dir.root, 'export');
-    await runNode([...nodeFlags(), MAIN, '--config', dir.file, '--export', out]);
+    await runNode([...nodeFlags(), LAUNCH, '--config', dir.file, '--export', out]);
     for (const id of [draft, headerOnly, unreadable]) {
       const name = id.replace(/^\//, '').replace(/[/:]/g, '%2F');
       assert.equal(fs.readFileSync(path.join(out, name), 'utf8'), insert + (id === headerOnly ? '' : base));
@@ -199,12 +213,13 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     assert.equal((await client.call('kill-buffer', [fifo])).value, true);
   });
 
-  await t.test('live and CLI primitive registries agree without configuring agentHub', async () => {
+  await t.test('live primitives and --primitives agree on the shipped registry and its source locations', async () => {
     const live = (await client.call('primitives')).value;
     assert.ok(fs.lstatSync(dir.cfg.socket).isSocket());
     // Run after the last new connection: main's metadata CLI unlinks the configured socket on exit.
     const registry = readPrimitiveRegistry(dir, launch);
     assert.deepEqual(live, registry);
+    checkRegistrySources(registry, tree);
     assert.ok(!registry.some(row => row.name === 'agent-session-open'), 'agentHub is not configured');
     for (const name of ['load-module', 'module-error?']) {
       assert.ok(registry.some(row => row.name === name), `${name} is in the shipped registry`);

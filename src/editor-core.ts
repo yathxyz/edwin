@@ -1461,10 +1461,16 @@ async function readChar(prompt?: string) {
 function firstLine(s?: string | null) { return (s || '').split('\n')[0]; }
 function annotateCommand(name: string) {
   const f = L.fnOrNull(intern(name)); if (!f) return '';
+  hooks.loadPrimitiveDocs?.(f);
   const keys = whereIs(intern(name));
   return (keys.length ? keys.slice(0, 2).join(', ') + '  ' : '') + firstLine(f.doc);
 }
-function annotateFunction(name: string) { const f = L.fnOrNull(intern(name)); if (!f) return L.S.macros.has(name) ? 'macro' : ''; return firstLine(f.doc); }
+function annotateFunction(name: string) {
+  const f = L.fnOrNull(intern(name));
+  if (!f) return L.S.macros.has(name) ? 'macro' : '';
+  hooks.loadPrimitiveDocs?.(f);
+  return firstLine(f.doc);
+}
 function annotateVariable(name: string) { let v: SchemeValue; try { v = L.get(name); } catch (e) { return ''; } const s = v === undefined ? '' : pr(v, true); return (s.length > 40 ? s.slice(0, 40) + '…' : s) + (L.S.gdoc.get(name) ? '  ' + firstLine(L.S.gdoc.get(name)) : ''); }
 function annotateBuffer(name: string) { const b = getBuffer(name); if (!b) return ''; return `${b.modified ? '*' : ' '}${b.readOnly ? '%' : ' '} ${String(b.rope.length).padStart(7)}  ${MODE_NAMES[b.mode] || b.mode}${b.file ? '  ' + b.file : ''}`; }
 function annotateFile(name: string) { const v = Store.get(name), f = host.files && host.files.resolve ? host.files.resolve(name) : name; const b = E.buffers.find(x => x.file === f); return (v === null ? 'new' : String(v.length).padStart(7) + ' chars') + (b ? '  (visiting)' : ''); }
