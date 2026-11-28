@@ -77,7 +77,7 @@ struct Args {
     /// cells (--geometry=COLSxROWS).
     window: bool,
     size: (u32, u32),
-    /// edwinclient: the edwind --socket or --remote names, as an address sys::sock_open takes; -a.
+    /// The edwind named by --socket (edwinclient) or --remote (also edwin on Windows).
     named: Option<String>,
     start: bool,
     /// --help, --version or a usage error: main.ts answers, and no edwind, terminal or window is opened.
@@ -114,7 +114,7 @@ fn args(client: bool) -> Args {
             "-c" | "--create-frame" if client => o.window = true,
             "-t" | "-nw" | "--tty" if client => o.window = false,
             "-a" | "--start-daemon" if client => o.start = true,
-            "--socket" | "--remote" if client => {
+            "--socket" | "--remote" if client || (cfg!(windows) && a == "--remote") => {
                 let v = it.next().unwrap_or_default();
                 naming(&mut o, &a, &v);
             }
@@ -127,7 +127,11 @@ fn args(client: bool) -> Args {
                 break;
             }
             _ => match a.split_once('=') {
-                Some((k @ ("--socket" | "--remote"), v)) if client => naming(&mut o, k, v),
+                Some((k @ ("--socket" | "--remote"), v))
+                    if client || (cfg!(windows) && k == "--remote") =>
+                {
+                    naming(&mut o, k, v);
+                }
                 // As main.ts checks it.
                 Some(("--geometry", g)) => match g
                     .split_once('x')
@@ -240,26 +244,30 @@ fn fallback(why: &str) -> Result<Window, i32> {
 
 fn run() -> i32 {
     let client = is_client();
-    let args = args(client);
-    if client {
-        let edwind = if args.answer {
-            None
-        } else {
-            match attach(&args) {
-                Ok(c) => Some(c),
-                Err(why) => {
-                    eprintln!("edwinclient: {why}");
-                    return 1;
-                }
-            }
-        };
-        natives::set_client(edwind);
+    let mut args = args(client);
+    if cfg!(windows) && !client && args.named.is_none() {
+        args.named = std::env::var("EDWIN_SOCKET")
+            .ok()
+            .filter(|s| s.starts_with(sys::SSH_PREFIX));
     }
+    let edwind = if !args.answer && (client || args.named.is_some()) {
+        match attach(&args) {
+            Ok(c) => Some(c),
+            Err(why) => {
+                eprintln!("{}: {why}", name());
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let attached = edwind.is_some();
+    natives::set_attachment(client, edwind);
     snapshot::init_v8(&ICU_DATA.0);
     natives::start_clock(Instant::now());
     let signals = sys::install_signals();
-    // The snapshot holds edwin's own boot; edwinclient's is edwind's (Ed.bootServed), so it starts cold.
-    let restore = std::env::var_os("EDWIN_NO_SNAPSHOT").is_none() && !client;
+    // The snapshot holds edwin's own boot; an attached frame starts cold with Ed.bootServed.
+    let restore = std::env::var_os("EDWIN_NO_SNAPSHOT").is_none() && !client && !attached;
     let mut params = v8::CreateParams::default().external_references(&**natives::external_refs());
     if restore {
         params = params.snapshot_blob(&SNAPSHOT.0[..]);

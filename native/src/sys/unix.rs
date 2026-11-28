@@ -583,13 +583,7 @@ fn ssh_spawn(spec: &str) -> Result<(UnixStream, Ssh), String> {
     use std::process::Stdio;
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
-    let (dest, socket) = match spec.find('/') {
-        Some(i) => (&spec[..i], &spec[i..]),
-        None => return Err(format!("{SSH_PREFIX}{spec} names no socket: say HOST:/PATH")),
-    };
-    if dest.is_empty() {
-        return Err("no host in the ssh:// address".into());
-    }
+    let mut cmd = super::ssh_command(spec, "ssh")?;
     let err = |e: std::io::Error| e.to_string();
     let (ours, theirs) = UnixStream::pair().map_err(err)?;
     let name = std::env::temp_dir().join(format!(
@@ -605,29 +599,14 @@ fn ssh_spawn(spec: &str) -> Result<(UnixStream, Ssh), String> {
         .open(&name)
         .map_err(err)?;
     let _ = std::fs::remove_file(&name);
-    let program = std::env::var("EDWIN_SSH")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "ssh".into());
-    // BatchMode: ssh never asks on the terminal, which edwin holds in raw mode (keys come from the agent, or a
-    // ControlMaster connection). Its own process group: the terminal's signals are edwin's to handle.
-    let child = std::process::Command::new(&program)
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-W",
-            socket,
-            "--",
-        ])
-        .arg(format!("{SSH_PREFIX}{dest}"))
+    // Its own process group: the terminal's signals are edwin's to handle.
+    let child = cmd
         .stdin(Stdio::from(OwnedFd::from(theirs.try_clone().map_err(err)?)))
         .stdout(Stdio::from(OwnedFd::from(theirs)))
         .stderr(Stdio::from(stderr.try_clone().map_err(err)?))
         .process_group(0)
         .spawn()
-        .map_err(|e| format!("cannot run {program}: {e}"))?;
+        .map_err(|e| format!("cannot run {}: {e}", cmd.get_program().to_string_lossy()))?;
     Ok((ours, Ssh { child, stderr }))
 }
 

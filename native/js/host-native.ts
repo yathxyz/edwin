@@ -10,26 +10,30 @@
 (function () {
 'use strict';
 const N = globalThis.__n;
+const windows = N.windows();
 
 const env = (k: string) => { const v = N.env(k); return v === undefined || v === null || v === '' ? null : v; };
 /* The directories are the process's: read by init(), when the program starts (not when the startup snapshot
    was made). */
 let HOME = '/', CWD = '/', CONFIG_DIR = '/', STATE_DIR = '/';
-const join = (a: string, b: string) => (b.startsWith('/') ? b : (a.endsWith('/') ? a : a + '/') + b);
+const slashes = (p: string) => windows ? p.replace(/\\/g, '/') : p;
+const VOLUME = /^(?:[a-z]:\/|\/\/[^/]+\/[^/]+\/?)/i;
+const join = (a: string, b: string) => (b.startsWith('/') || (windows && VOLUME.test(b)) ? b : (a.endsWith('/') ? a : a + '/') + b);
 const dirname = (p: string) => { const i = p.lastIndexOf('/'); return i <= 0 ? '/' : p.slice(0, i); };
 /* An absolute path without empty, . and .. segments (as the shell's cd does, not following links). */
 function normalize(p: string) {
+  const root = (windows && VOLUME.exec(p)?.[0]) || '/';
   const out: string[] = [];
-  for (const seg of p.split('/')) {
+  for (const seg of (root === '/' ? p : p.slice(root.length)).split('/')) {
     if (seg === '' || seg === '.') continue;
     if (seg === '..') out.pop(); else out.push(seg);
   }
-  return '/' + out.join('/');
+  return (out.length && !root.endsWith('/') ? root + '/' : root) + out.join('/');
 }
 /* A file name as the user gave it to an absolute path: ~ is the home directory, others are under CWD. So
    foo, ./foo and bar/../foo are one file. */
 function resolve(name: string) {
-  const n = String(name);
+  const n = slashes(String(name));
   if (n === '~') return HOME;
   if (n.startsWith('~/')) return normalize(join(HOME, n.slice(2)));
   return normalize(join(CWD, n));
@@ -37,10 +41,10 @@ function resolve(name: string) {
 /* The file's true name, every symbolic link resolved: two names for one file have the same true name. */
 const truename = (name: string) => { const p = resolve(name); return N.realpath(p) || p; };
 function readDirs() {
-  HOME = env('HOME') || '/';
-  CWD = N.cwd();
-  CONFIG_DIR = join(env('XDG_CONFIG_HOME') || join(HOME, '.config'), 'edwin');
-  STATE_DIR = join(env('XDG_STATE_HOME') || join(HOME, '.local/state'), 'edwin');
+  HOME = slashes(env('HOME') || (windows && env('USERPROFILE')) || '/');
+  CWD = slashes(N.cwd());
+  CONFIG_DIR = join(slashes(env('XDG_CONFIG_HOME') || join(HOME, '.config')), 'edwin');
+  STATE_DIR = join(slashes(env('XDG_STATE_HOME') || join(HOME, '.local/state')), 'edwin');
 }
 readDirs();
 

@@ -1,24 +1,26 @@
-//! One headless Windows console smoke test. ConPTY renders its own VT stream; it
+//! Headless Windows console smoke tests. ConPTY renders its own VT stream; it
 //! need not forward Edwin's synchronized-update markers as a Unix pty would.
 
 #![cfg(windows)]
 
-use std::ffi::OsStr;
-use std::io::{self, Read, Write};
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, PipeWriter, Read, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Console::{ClosePseudoConsole, CreatePseudoConsole, COORD, HPCON};
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
-    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
+    InitializeProcThreadAttributeList, OpenProcess, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_edwin");
@@ -34,6 +36,14 @@ impl Drop for PseudoConsole {
 
 struct Workdir(PathBuf);
 
+impl Workdir {
+    fn new(test: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("edwin-conpty-{}-{test}", std::process::id()));
+        std::fs::create_dir(&path).expect("create isolated workdir");
+        Self(path)
+    }
+}
+
 impl Drop for Workdir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -44,17 +54,35 @@ fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain([0]).collect()
 }
 
-fn spawn_edwin(console: &PseudoConsole, cwd: &Path) -> io::Result<OwnedHandle> {
+fn spawn_edwin(
+    console: &PseudoConsole,
+    cwd: &Path,
+    args: &str,
+    extra_env: &[(&str, &str)],
+) -> io::Result<OwnedHandle> {
     let bin = wide(OsStr::new(BIN));
-    let mut command = wide(OsStr::new(&format!("\"{BIN}\" -nw")));
+    let mut command = wide(OsStr::new(&format!("\"{BIN}\" -nw {args}")));
     let cwd = wide(cwd.as_os_str());
     // Fresh settings and state, with the system directory retained for Windows.
-    let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
-    let env: Vec<u16> = "EDWIN_THEME=dark\0HOME=.\0SystemRoot="
-        .encode_utf16()
-        .chain(system_root.encode_wide())
-        .chain("\0XDG_CONFIG_HOME=./config\0XDG_STATE_HOME=./state\0\0".encode_utf16())
-        .collect();
+    let mut vars = BTreeMap::from([
+        ("EDWIN_THEME", OsString::from("dark")),
+        ("HOME", ".".into()),
+        ("PATH", std::env::var_os("PATH").expect("PATH")),
+        ("SYSTEMROOT", std::env::var_os("SystemRoot").expect("SystemRoot")),
+        ("XDG_CONFIG_HOME", "./config".into()),
+        ("XDG_STATE_HOME", "./state".into()),
+    ]);
+    vars.extend(extra_env.iter().map(|&(key, value)| (key, value.into())));
+    let mut env = Vec::new();
+    for (key, value) in vars {
+        env.extend(
+            key.encode_utf16()
+                .chain([b'=' as u16])
+                .chain(value.encode_wide())
+                .chain([0]),
+        );
+    }
+    env.push(0);
     let mut info = STARTUPINFOEXW::default();
     info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     let mut child = PROCESS_INFORMATION::default();
@@ -102,76 +130,196 @@ fn spawn_edwin(console: &PseudoConsole, cwd: &Path) -> io::Result<OwnedHandle> {
     }
 }
 
-fn see(output: &Receiver<Vec<u8>>, marker: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut transcript = Vec::new();
-    while let Ok(chunk) = output.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        transcript.extend(chunk);
-        if transcript
-            .windows(marker.len())
-            .any(|bytes| bytes == marker.as_bytes())
-        {
-            return;
+struct Process(OwnedHandle);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // SAFETY: the process handle is live. Also works if the process already exited.
+        unsafe { TerminateProcess(self.0.as_raw_handle(), 1) };
+    }
+}
+
+struct Terminal {
+    child: Process,
+    input: PipeWriter,
+    console: PseudoConsole,
+    output: Receiver<Vec<u8>>,
+    reader: JoinHandle<()>,
+    transcript: Vec<u8>,
+}
+
+impl Terminal {
+    fn see(&mut self, marker: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !contains(&self.transcript, marker) {
+            match self
+                .output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(chunk) => self.transcript.extend(chunk),
+                Err(_) => {
+                    let tail = &self.transcript[self.transcript.len().saturating_sub(1024)..];
+                    panic!(
+                        "ConPTY did not render {marker:?}; output tail: {:?}",
+                        String::from_utf8_lossy(tail)
+                    );
+                }
+            }
         }
     }
-    let tail = &transcript[transcript.len().saturating_sub(1024)..];
-    panic!(
-        "ConPTY did not render {marker:?}; output tail: {:?}",
-        String::from_utf8_lossy(tail)
-    );
+
+    fn start(cwd: &Workdir, args: &str, env: &[(&str, &str)]) -> Self {
+        let (pty_input, input) = io::pipe().unwrap();
+        let (mut output, pty_output) = io::pipe().unwrap();
+        let (send, receive) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = output.read(&mut buf) {
+                // Keep draining if the test fails and closes the receiver before ConPTY.
+                let _ = send.send(buf[..n].to_vec());
+            }
+        });
+        let mut handle = 0;
+        // SAFETY: both pipes are synchronous and live, and handle is writable.
+        let hr = unsafe {
+            CreatePseudoConsole(
+                COORD { X: 80, Y: 24 },
+                pty_input.as_raw_handle(),
+                pty_output.as_raw_handle(),
+                0,
+                &mut handle,
+            )
+        };
+        assert!(hr >= 0, "CreatePseudoConsole: HRESULT {hr:#010x}");
+        let console = PseudoConsole(handle);
+        let child = Process(
+            spawn_edwin(&console, &cwd.0, args, env).expect("launch Edwin attached to ConPTY"),
+        );
+        Self {
+            child,
+            input,
+            console,
+            output: receive,
+            reader,
+            transcript: Vec::new(),
+        }
+    }
+
+    fn finish(self, expected: u32) -> Vec<u8> {
+        let Self {
+            child,
+            input,
+            console,
+            output,
+            reader,
+            mut transcript,
+        } = self;
+        let handle = child.0.as_raw_handle();
+        let mut code = 0;
+        // SAFETY: the process handle is live and code is writable.
+        unsafe {
+            if WaitForSingleObject(handle, 10_000) != WAIT_OBJECT_0 {
+                drop(child);
+                panic!("Edwin did not quit");
+            }
+            assert_ne!(GetExitCodeProcess(handle, &mut code), 0);
+        }
+        assert_eq!(code, expected, "Edwin exit code");
+        drop(input);
+        drop(console);
+        reader.join().unwrap();
+        transcript.extend(output.into_iter().flatten());
+        transcript
+    }
+}
+
+fn contains(output: &[u8], marker: &str) -> bool {
+    output
+        .windows(marker.len())
+        .any(|bytes| bytes == marker.as_bytes())
 }
 
 #[test]
 fn conpty_draws_accepts_input_and_quits() {
-    let path = std::env::temp_dir().join(format!("edwin-conpty-{}", std::process::id()));
-    std::fs::create_dir(&path).expect("create isolated workdir");
-    let cwd = Workdir(path);
-    let (pty_input, mut input) = io::pipe().unwrap();
-    let (mut output, pty_output) = io::pipe().unwrap();
-    let (send, receive) = mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        let mut buf = [0; 4096];
-        while let Ok(n @ 1..) = output.read(&mut buf) {
-            // Keep draining if the test fails and closes the receiver before ConPTY.
-            let _ = send.send(buf[..n].to_vec());
-        }
-    });
-    let mut handle = 0;
-    // SAFETY: both pipes are synchronous and live, and handle is writable.
-    let hr = unsafe {
-        CreatePseudoConsole(
-            COORD { X: 80, Y: 24 },
-            pty_input.as_raw_handle(),
-            pty_output.as_raw_handle(),
-            0,
-            &mut handle,
-        )
+    let cwd = Workdir::new("local");
+    let mut tty = Terminal::start(&cwd, "", &[]);
+    tty.see("*scratch*");
+    tty.input.write_all("ié".as_bytes()).unwrap();
+    tty.see("é");
+    tty.input.write_all(b"\x1b").unwrap();
+    tty.see(" NORMAL ");
+    tty.input.write_all(b"\x18\x03").unwrap(); // C-x C-c: Ctrl-C must reach the editor as a key.
+    tty.finish(0);
+}
+
+fn ssh_workdir(test: &str) -> Workdir {
+    let cwd = Workdir::new(test);
+    std::fs::write(
+        cwd.0.join("windows-ssh.cjs"),
+        include_str!("windows-ssh.cjs"),
+    )
+    .unwrap();
+    cwd
+}
+
+#[test]
+fn remote_ssh_draws_a_note_reconnects_and_quits() {
+    let cwd = ssh_workdir("ssh");
+    let mut tty = Terminal::start(
+        &cwd,
+        "--remote box:/run/edwind.sock fixture.md",
+        &[("EDWIN_SSH", "node.exe windows-ssh.cjs serve")],
+    );
+    tty.see("Remote first connection");
+    std::fs::write(cwd.0.join("drop-ssh"), "").unwrap();
+    tty.see("After reconnect");
+    let pid = std::fs::read_to_string(cwd.0.join("ssh.pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    // SAFETY: the returned process handle, if non-null, is newly owned.
+    let ssh = unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        assert!(!handle.is_null(), "the reconnected SSH process is gone");
+        OwnedHandle::from_raw_handle(handle)
     };
-    assert!(hr >= 0, "CreatePseudoConsole: HRESULT {hr:#010x}");
-    let console = PseudoConsole(handle);
-    let child = spawn_edwin(&console, &cwd.0);
-    drop((pty_input, pty_output));
-    let child = child.expect("launch Edwin attached to ConPTY");
-
-    see(&receive, "*scratch*");
-    input.write_all("ié".as_bytes()).unwrap();
-    see(&receive, "é");
-    input.write_all(b"\x1b").unwrap();
-    see(&receive, " NORMAL ");
-    input.write_all(b"\x18\x03").unwrap(); // C-x C-c: Ctrl-C must reach the editor as a key.
-
-    let mut code = 0;
-    // SAFETY: child is a live process handle and code is writable.
+    // SAFETY: ssh owns the process handle for both waits.
+    unsafe {
+        assert_eq!(WaitForSingleObject(ssh.as_raw_handle(), 0), WAIT_TIMEOUT);
+    }
+    tty.input.write_all(b"\x18\x03").unwrap();
+    let output = tty.finish(0);
+    // ConPTY need not forward the editor's alternate-screen transitions verbatim.
+    if contains(&output, "\x1b[?1049h") {
+        assert!(
+            contains(&output, "\x1b[?1049l"),
+            "alternate screen was not left"
+        );
+    }
     unsafe {
         assert_eq!(
-            WaitForSingleObject(child.as_raw_handle(), 10_000),
+            WaitForSingleObject(ssh.as_raw_handle(), 5_000),
             WAIT_OBJECT_0,
-            "Edwin did not quit"
+            "SSH process survived Edwin"
         );
-        assert_ne!(GetExitCodeProcess(child.as_raw_handle(), &mut code), 0);
     }
-    assert_eq!(code, 0, "Edwin exit code");
-    drop(input);
-    drop(console);
-    reader.join().unwrap();
+}
+
+#[test]
+fn remote_ssh_reports_stderr_without_entering_alternate_screen() {
+    let cwd = ssh_workdir("ssh-fail");
+    let mut tty = Terminal::start(
+        &cwd,
+        "",
+        &[
+            ("EDWIN_SOCKET", "ssh://box/run/edwind.sock"),
+            ("EDWIN_SSH", "node.exe windows-ssh.cjs fail"),
+        ],
+    );
+    tty.see("ssh: fixture refused the connection");
+    let output = tty.finish(1);
+    assert!(
+        !contains(&output, "\x1b[?1049h"),
+        "alternate screen was entered"
+    );
 }

@@ -88,7 +88,7 @@ test('a file under a second name (a symbolic link) is the buffer already open', 
 
 test('host-native.ts: foo, ./foo and bar/../foo are one path; ~ is the home directory', () => {
   const src = coreSource('host-native', NATIVE_JS).text;
-  const N = { env: (k: string) => ({ HOME: '/home/u' } as Record<string, string>)[k], cwd: () => '/w', realpath: (p: string) => (p === '/w/l' ? '/w/t' : null) };
+  const N = { windows: () => false, env: (k: string) => ({ HOME: '/home/u' } as Record<string, string>)[k], cwd: () => '/w', realpath: (p: string) => (p === '/w/l' ? '/w/t' : null) };
   const ctx = vm.createContext({ __n: N });
   vm.runInContext(src, ctx);
   const H = ctx.EdNativeHost;
@@ -99,6 +99,18 @@ test('host-native.ts: foo, ./foo and bar/../foo are one path; ~ is the home dire
   assert.equal(H.truename('new.txt'), '/w/new.txt');
 });
 
+test('host-native.ts: Windows local files keep their volume and home', () => {
+  const ctx = vm.createContext({
+    __n: { windows: () => true, env: (k: string) => k === 'USERPROFILE' ? 'C:\\Users\\u' : null, cwd: () => 'D:\\work' },
+  });
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const H = ctx.EdNativeHost;
+  assert.equal(H.resolve('.\\draft.txt'), 'D:/work/draft.txt');
+  assert.equal(H.resolve('C:\\a\\..\\draft.txt'), 'C:/draft.txt');
+  assert.equal(H.resolve('~\\draft.txt'), 'C:/Users/u/draft.txt');
+  assert.equal(H.resolve('\\\\host\\share\\..\\draft.txt'), '//host/share/draft.txt');
+});
+
 test('a slow frame open leaves the whole welcome deadline after hello', () => {
   let now = 0;
   const sent: string[] = [], errors: string[] = [], exits: number[] = [];
@@ -106,7 +118,7 @@ test('a slow frame open leaves the whole welcome deadline after hello', () => {
   const ctx = vm.createContext({
     __scm: Object.fromEntries(readdirSync(scm).map(f => [f, readFileSync(new URL(f, scm), 'utf8')])),
     __n: {
-      now: () => now, args: () => [], client: () => true, edwind: () => ['/test.sock', 1],
+      now: () => now, args: () => [], client: () => true, windows: () => false, edwind: () => ['/test.sock', 1],
       env: () => null, cwd: () => '/', readFile: () => null, mkdirs() {}, guiSize: () => null,
       ttyOpen: () => true, ttySize: () => [80, 24], ttyWrite() {}, ttyFlush() {}, ttyClose() {},
       sockSend: (_id: number, s: string) => sent.push(JSON.parse(s).t),

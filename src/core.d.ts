@@ -2190,9 +2190,9 @@ interface EdNatives {
   /* why remote socket id closed (ssh's last line), or null */
   sockError(id: number): string | null;
   sockClose(id: number): void;
-  /* edwinclient (the program under that name), and the edwind main.rs attached it to with the connection it
-     opened: null when main.ts is to answer first (--help, --version, a usage error) */
+  /* The executable is named edwinclient; the platform is Windows; an initial edwind connection, if attached. */
   client(): boolean;
+  windows(): boolean;
   edwind(): [address: string, id: number] | null;
   /* the window: its size and theme (null in a terminal), the model as JSON, an action, the clipboard */
   guiSize(): { cols: number; rows: number; theme?: 'light' | 'dark' } | null;

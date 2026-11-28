@@ -1,13 +1,15 @@
-//! The Windows floor: the console, standard file operations and edwind's local named pipes.
+//! The Windows floor: the console, files and edwind's local named pipes or SSH streams.
 
 use super::{Ready, SSH_PREFIX};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, PipeReader, Read, Write};
 use std::os::windows::fs::{self as winfs, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
 use std::path::Path;
+use std::process::{Child, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -20,8 +22,15 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SECURITY_IDENTIFICATION,
 };
 use windows_sys::Win32::System::Console::*;
-use windows_sys::Win32::System::Pipes::{SetNamedPipeHandleState, PIPE_NOWAIT, PIPE_READMODE_BYTE};
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows_sys::Win32::System::Pipes::{
+    PeekNamedPipe, SetNamedPipeHandleState, PIPE_NOWAIT, PIPE_READMODE_BYTE,
+};
+use windows_sys::Win32::System::Threading::{WaitForSingleObject, CREATE_NO_WINDOW};
 use windows_sys::Win32::System::WindowsProgramming::GetUserNameW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VkKeyScanW, VK_MENU};
 
@@ -498,8 +507,109 @@ thread_local! {
     static PIPES: RefCell<Pipes> = RefCell::new(Pipes::default());
 }
 
+fn nonblocking(handle: HANDLE) -> io::Result<()> {
+    // SAFETY: the caller owns the live pipe handle; only the mode is changed.
+    let mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+    if unsafe { SetNamedPipeHandleState(handle, &mode, null(), null()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn ssh_job() -> io::Result<OwnedHandle> {
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the unnamed job is non-inheritable and becomes owned here. `info` is the
+    // structure specified by the information class.
+    unsafe {
+        let job = CreateJobObjectW(null(), null());
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(job);
+        if SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&info) as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+
+/// Only read bytes already in the pipe. There is no other reader; the child uses
+/// ordinary blocking stdio and can't make a read on this thread wait.
+fn read_available(pipe: &mut PipeReader, buf: &mut [u8]) -> io::Result<usize> {
+    let mut available = 0;
+    // SAFETY: the pipe is live and only the available byte count is requested.
+    if unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let n = (available as usize).min(buf.len());
+    if n == 0 {
+        return Ok(0);
+    }
+    match pipe.read(&mut buf[..n])? {
+        0 => Err(io::ErrorKind::BrokenPipe.into()),
+        n => Ok(n),
+    }
+}
+
+struct Ssh {
+    _job: OwnedHandle, // Closing this kills ssh, also when the editor process is terminated.
+    child: Child,
+    stdout: PipeReader,
+    stderr: PipeReader,
+    diagnostic: Vec<u8>,
+}
+
+impl Ssh {
+    fn record_stderr(&mut self) {
+        let mut tail = [0; 8192];
+        if let Ok(n @ 1..) = read_available(&mut self.stderr, &mut tail) {
+            let discard = (self.diagnostic.len() + n).saturating_sub(tail.len());
+            self.diagnostic.drain(..discard);
+            self.diagnostic.extend_from_slice(&tail[..n]);
+        }
+    }
+
+    fn reason(&mut self) -> String {
+        self.record_stderr();
+        let text = String::from_utf8_lossy(&self.diagnostic);
+        let mut lines: Vec<_> = text
+            .lines()
+            .rev()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(3)
+            .collect();
+        if !lines.is_empty() {
+            lines.reverse();
+            return lines.join("; ");
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => format!("ssh ended ({status})"),
+            _ => "ssh closed the connection".into(),
+        }
+    }
+}
+
 struct Pipe {
     file: File,
+    ssh: Option<Ssh>,
     input: Vec<u8>,
     output: VecDeque<u8>,
     failed: Option<io::Error>,
@@ -513,30 +623,69 @@ impl Pipe {
             .share_mode(0)
             .security_qos_flags(SECURITY_IDENTIFICATION)
             .open(path)?;
-        // SAFETY: file owns a live pipe handle; only the mode is changed.
-        let mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
-        if unsafe {
-            SetNamedPipeHandleState(
-                file.as_raw_handle(),
-                &mode,
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
+        nonblocking(file.as_raw_handle())?;
+        Ok(Self::new(file, None))
+    }
+
+    fn ssh(spec: &str) -> Result<Self, String> {
+        let mut cmd = super::ssh_command(spec, "ssh.exe")?;
+        let result = (|| -> io::Result<Self> {
+            let job = ssh_job()?;
+            let (stdin, tx) = io::pipe()?;
+            let (stdout, rx) = io::pipe()?;
+            let (stderr, err) = io::pipe()?;
+            nonblocking(tx.as_raw_handle())?;
+            let mut child = cmd
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::from(stdin))
+                .stdout(Stdio::from(rx))
+                .stderr(Stdio::from(err))
+                .spawn()?;
+            // SAFETY: the job and process handles are live. If ssh already exited,
+            // keep the connection long enough to collect its stderr.
+            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0
+            {
+                let error = io::Error::last_os_error();
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    let _ = child.kill();
+                    return Err(error);
+                }
+            }
+            Ok(Self::new(
+                File::from(OwnedHandle::from(tx)),
+                Some(Ssh {
+                    _job: job,
+                    child,
+                    stdout,
+                    stderr,
+                    diagnostic: Vec::new(),
+                }),
+            ))
+        })();
+        // `cmd` drops here, including its copies of the child's pipe ends.
+        result.map_err(|e| format!("cannot run {}: {e}", cmd.get_program().to_string_lossy()))
+    }
+
+    fn new(file: File, ssh: Option<Ssh>) -> Self {
+        Self {
             file,
+            ssh,
             input: Vec::new(),
             output: VecDeque::new(),
             failed: None,
-        })
+        }
+    }
+
+    fn error(&mut self, error: io::Error) -> String {
+        match &mut self.ssh {
+            Some(ssh) => ssh.reason(),
+            None => error.to_string(),
+        }
     }
 
     fn send(&mut self, line: &str) -> io::Result<()> {
         if line.len() >= OUTQ_MAX - self.output.len() {
-            return Err(io::Error::other("named pipe output queue is full"));
+            return Err(io::Error::other("pipe output queue is full"));
         }
         self.output.extend(line.bytes());
         self.output.push_back(b'\n');
@@ -557,6 +706,12 @@ impl Pipe {
 
     fn receive(&mut self) -> io::Result<()> {
         let mut buf = [0u8; 65536];
+        if let Some(ssh) = &mut self.ssh {
+            ssh.record_stderr();
+            let n = read_available(&mut ssh.stdout, &mut buf)?;
+            self.input.extend_from_slice(&buf[..n]);
+            return Ok(());
+        }
         loop {
             match self.file.read(&mut buf) {
                 Ok(0) => return Err(io::ErrorKind::BrokenPipe.into()),
@@ -570,9 +725,9 @@ impl Pipe {
     fn probe(&mut self, ms: u32) -> Result<(), String> {
         let end = Instant::now() + Duration::from_millis(ms.max(1) as u64);
         self.send(r#"{"t":"ping","rid":"edwin-probe"}"#)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| self.error(e))?;
         loop {
-            self.flush().map_err(|e| e.to_string())?;
+            self.flush().map_err(|e| self.error(e))?;
             let received = self.receive();
             if let Some(lf) = self.input.iter().position(|&b| b == b'\n') {
                 if self.input.first() != Some(&b'{') {
@@ -584,7 +739,7 @@ impl Pipe {
                 self.input.drain(..=lf);
                 return Ok(());
             }
-            received.map_err(|e| e.to_string())?;
+            received.map_err(|e| self.error(e))?;
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(format!("no answer in {} s", ms / 1000));
@@ -595,16 +750,19 @@ impl Pipe {
 }
 
 pub fn sock_open(path: &str, wait: Option<u32>) -> Result<u32, String> {
-    if path.starts_with(SSH_PREFIX) {
-        return Err("SSH transport is not supported on Windows yet".into());
-    }
-    if !path
-        .strip_prefix(PIPE_PREFIX)
-        .is_some_and(|name| !name.is_empty() && !name.contains(['\\', '\0']))
-    {
-        return Err(format!("expected a local named pipe ({PIPE_PREFIX}NAME)"));
-    }
-    let mut pipe = Pipe::connect(path).map_err(|e| e.to_string())?;
+    let mut pipe = if let Some(spec) = path.strip_prefix(SSH_PREFIX) {
+        Pipe::ssh(spec)?
+    } else {
+        if !path
+            .strip_prefix(PIPE_PREFIX)
+            .is_some_and(|name| !name.is_empty() && !name.contains(['\\', '\0']))
+        {
+            return Err(format!(
+                "local edwind on Windows requires a named pipe ({PIPE_PREFIX}NAME)"
+            ));
+        }
+        Pipe::connect(path).map_err(|e| e.to_string())?
+    };
     if let Some(ms) = wait {
         pipe.probe(ms)?;
     }
@@ -664,8 +822,8 @@ fn poll_pipes() -> Ready {
                 pipe.input.drain(..=lf);
             }
             if let Err(e) = result {
-                if e.kind() != io::ErrorKind::BrokenPipe {
-                    errors.insert(id, e.to_string());
+                if pipe.ssh.is_some() || e.kind() != io::ErrorKind::BrokenPipe {
+                    errors.insert(id, pipe.error(e));
                 }
                 ready.socket_lines.push((id, None));
                 return false;
