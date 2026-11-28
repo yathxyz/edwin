@@ -54,17 +54,22 @@ so edwind and the suites need no step. `src/host-node.cts` is checked with the s
 ## Rust desktop on Windows
 
 The snapshot builder and the desktop binary share the platform host in `native/src/sys/`.
-The Windows CI job checks the Rust code, then attempts to build and link the executable, with and without
-the `gui` feature. A successful `cargo check` is not a final link, and the check itself needs V8 for the
-host snapshot builder.
+Windows CI checks and links both the terminal-only and GUI-enabled builds, then requires `edwin.exe --version`
+to load the V8 snapshot and print `edwin DT3`. To build locally, strip the JavaScript as above and run
+`cargo build --locked` from `native/` (`--no-default-features` for terminal-only). Use the native MSVC
+toolchain without `--target` so `native/.cargo/config.toml` selects V8's static release CRT for the snapshot
+builder as well as the executable.
 
 On Windows, run `edwind` separately. `edwinclient.exe` can target the local
 `\\.\pipe\edwin-USERNAME-edit` named pipe or one selected with `EDWIN_SOCKET` or `--socket`.
 Native file saves sync a temporary sibling and rename it over the old file. The replacement inherits the
 directory's ACL and replaces the named entry rather than updating other hard links or following symlinks.
 New directories inherit Windows ACLs rather than Unix modes.
-Native console I/O and resize, shell suspend/resume, signal handling, SSH transport, and starting edwind
-through Edwin report that they are not supported yet.
+`edwin.exe` uses the attached Windows console: raw VT input, Unicode VT output, and the visible viewport
+size. It polls the viewport every 100 ms for resize notifications because changes to the visible window
+need not change the console buffer size. CI requires console logic unit tests and attempts an experimental
+ConPTY smoke test separately. Shell suspend/resume, general process signal handling, SSH transport, and
+starting edwind through Edwin are not supported on Windows.
 
 ## Host-supplied folds
 

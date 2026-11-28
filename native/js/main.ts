@@ -166,7 +166,10 @@ const stdinText = opts.stdin ? N.readStdin() : null;
 /* The window main.rs opened (edwin -g, edwinclient -c), else the terminal. */
 const gui = N.guiSize() !== null;
 if (gui) N.load('native/gui');
-if (!gui && !N.ttyOpen()) { N.eprint(`${NAME}: no terminal to draw on (/dev/tty)\n`); N.exit(1); return; }
+if (!gui) {
+  try { if (!N.ttyOpen()) throw new Error('no terminal to draw on (/dev/tty)'); }
+  catch (e) { N.eprint(`${NAME}: ${e.message}\n`); N.exit(1); return; }
+}
 const screen = gui ? globalThis.EdGui.screen() : null;
 
 /* ---------- the terminal ---------- */
@@ -240,11 +243,13 @@ Ed.hooks.suspendFrame = () => {
   try { host.suspend!(); } catch (e) { console.error(e); }
   if (gui) { screen!.iconify(); return; }
   leaveTerminal();
-  N.suspend();              // Flushes the leave string, then stops until the shell resumes us (SIGCONT).
-  terminalActive = true;
-  size = N.ttySize();
-  out(enc!.enter()); N.ttyFlush();
-  if (frame) Ed.display.input(frame, { type: 'resize' });
+  try { N.suspend(); }       // Flushes the leave string, then stops until the shell resumes us (SIGCONT).
+  finally {                  // An unsupported suspend throws; restore the screen before reporting it.
+    terminalActive = true;
+    size = N.ttySize();
+    out(enc!.enter()); N.ttyFlush();
+    if (frame) Ed.display.input(frame, { type: 'resize' });
+  }
 };
 
 /* Modified files when the terminal hangs up or edwin is killed: copied into the state directory's rescue/,
