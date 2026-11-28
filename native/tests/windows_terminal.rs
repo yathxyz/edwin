@@ -33,6 +33,14 @@ const FAILED_SSH: [(&str, &str); 2] = [
 ];
 const SSH_DIAGNOSTIC: &str = "ssh: fixture refused the connection";
 
+fn edwin_path() -> PathBuf {
+    let path = std::env::var_os("EDWIN_TEST_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(BIN));
+    path.canonicalize()
+        .unwrap_or_else(|e| panic!("cannot locate test editor {}: {e}", path.display()))
+}
+
 struct PseudoConsole(HPCON);
 
 impl Drop for PseudoConsole {
@@ -62,13 +70,13 @@ fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain([0]).collect()
 }
 
-fn spawn_in_console(
+fn spawn_edwin(
     console: &PseudoConsole,
-    program: &Path,
     cwd: &Path,
     args: &str,
     extra_env: &[(&str, &str)],
 ) -> io::Result<OwnedHandle> {
+    let program = edwin_path();
     let bin = wide(program.as_os_str());
     let mut command = vec![b'"' as u16];
     command.extend(program.as_os_str().encode_wide());
@@ -178,7 +186,7 @@ struct Terminal {
     input: PipeWriter,
     console: PseudoConsole,
     output: Receiver<Vec<u8>>,
-    reader: JoinHandle<()>,
+    reader: JoinHandle<io::Result<()>>,
     transcript: Vec<u8>,
     seen: usize,
 }
@@ -216,9 +224,13 @@ impl Terminal {
         let (pty_input, input) = io::pipe().unwrap();
         let (mut output, pty_output) = io::pipe().unwrap();
         let (send, receive) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || -> io::Result<()> {
             let mut buf = [0; 4096];
-            while let Ok(n @ 1..) = output.read(&mut buf) {
+            loop {
+                let n = output.read(&mut buf)?;
+                if n == 0 {
+                    return Ok(());
+                }
                 // Keep draining if the test fails and closes the receiver before ConPTY.
                 let _ = send.send(buf[..n].to_vec());
             }
@@ -250,8 +262,7 @@ impl Terminal {
 
     fn edwin(&self, cwd: &Workdir, args: &str, env: &[(&str, &str)]) -> Process {
         Process(
-            spawn_in_console(&self.console, Path::new(BIN), &cwd.0, args, env)
-                .expect("launch Edwin attached to ConPTY"),
+            spawn_edwin(&self.console, &cwd.0, args, env).expect("launch Edwin attached to ConPTY"),
         )
     }
 
@@ -266,10 +277,17 @@ impl Terminal {
         } = self;
         let status = child.wait(10_000);
         drop(child);
+        // The reader is already draining. Closing the pseudoconsole can emit its
+        // final frame, so keep the pipe open and join only once it reaches EOF.
         drop(console);
         drop(input);
-        reader.join().unwrap();
+        let drained = reader.join().unwrap();
         transcript.extend(output.into_iter().flatten());
+        assert!(
+            drained.is_ok(),
+            "ConPTY read failed: {drained:?}; Edwin status: {status:?}; full output: {:?}",
+            String::from_utf8_lossy(&transcript),
+        );
         assert!(
             matches!(status, Ok(Some(code)) if code == expected),
             "expected Edwin exit {expected}, got {status:?} (None means still running); full output: {:?}",
@@ -303,11 +321,11 @@ fn conpty_draws_accepts_input_and_quits() {
 
 fn ssh_workdir(test: &str) -> Workdir {
     let cwd = Workdir::new(test);
-    std::fs::write(
-        cwd.0.join("windows-ssh.cjs"),
-        include_str!("windows-ssh.cjs"),
-    )
-    .unwrap();
+    let fixture = std::env::var_os("EDWIN_TEST_SSH_FIXTURE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/windows-ssh.cjs"));
+    std::fs::copy(&fixture, cwd.0.join("windows-ssh.cjs"))
+        .unwrap_or_else(|e| panic!("cannot copy SSH fixture {}: {e}", fixture.display()));
     cwd
 }
 
@@ -361,28 +379,14 @@ fn remote_ssh_draws_a_note_reconnects_and_quits() {
 #[test]
 fn remote_ssh_reports_stderr_without_entering_alternate_screen() {
     let cwd = ssh_workdir("ssh-fail");
-    let mut tty = Terminal::open(120);
-    // Model a shell that stays attached: ConPTY may discard a last client's
-    // pending screen update when that client is the only one and exits.
-    let node = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
-        .map(|dir| dir.join("node.exe"))
-        .find(|path| path.is_file())
-        .expect("node.exe on PATH");
-    let keeper = Process(
-        spawn_in_console(
-            &tty.console,
-            &node,
-            &cwd.0,
-            "windows-ssh.cjs keep-console",
-            &[],
-        )
-        .expect("launch the preceding console client"),
-    );
-    tty.see(&keeper, "Console ready");
+    let tty = Terminal::open(120);
     let child = tty.edwin(&cwd, "-nw", &FAILED_SSH);
-    tty.see(&child, SSH_DIAGNOSTIC);
-    drop(keeper);
     let output = tty.finish(child, 1);
+    assert!(
+        contains(&output, SSH_DIAGNOSTIC),
+        "Edwin exited 1 without the SSH diagnostic; full output: {:?}",
+        String::from_utf8_lossy(&output),
+    );
     assert!(
         !contains(&output, "\x1b[?1049h"),
         "Edwin exited 1 but entered the alternate screen; full output: {:?}",
@@ -393,7 +397,7 @@ fn remote_ssh_reports_stderr_without_entering_alternate_screen() {
 #[test]
 fn remote_ssh_preserves_redirected_stderr_without_a_console() {
     let cwd = ssh_workdir("ssh-stderr");
-    let output = Command::new(BIN)
+    let output = Command::new(edwin_path())
         .creation_flags(CREATE_NO_WINDOW)
         .current_dir(&cwd.0)
         .envs(FAILED_SSH)

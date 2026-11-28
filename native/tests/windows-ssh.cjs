@@ -3,11 +3,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const readline = require('node:readline');
 const [mode, ...args] = process.argv.slice(2);
-if (mode === 'keep-console') {
-  process.stdout.write('Console ready\n');
-  setInterval(() => {}, 1000);
-  return;
-}
 if (mode === 'echo') {
   readline.createInterface({ input: process.stdin }).on('line', line => {
     if (line === '{"t":"close"}') process.stdout.write('{"t":"last"}\n', () => process.exit(0));

@@ -102,6 +102,12 @@ jobs:
             $built = $LASTEXITCODE -eq 0
             Write-Output '::endgroup::'
             if ($built) {
+              if ($mode -eq 'terminal') {
+                # The GUI build will overwrite target/debug/edwin.exe.
+                $stage = Join-Path $env:RUNNER_TEMP 'edwin-conpty-x64'
+                New-Item -ItemType Directory -Path $stage -Force | Out-Null
+                Copy-Item -LiteralPath ./target/debug/edwin.exe -Destination $stage
+              }
               "${mode}_link=finished" >> $env:GITHUB_OUTPUT
               Write-Output "::group::$mode - Start Edwin with the V8 snapshot"
               $version = & ./target/debug/edwin.exe --version
@@ -138,12 +144,61 @@ jobs:
           $report
           $report >> $env:GITHUB_STEP_SUMMARY
 
+      - name: Build and stage the ConPTY test
+        if: always() && steps.native.outputs.terminal_link == 'finished'
+        working-directory: native
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'edwin-conpty-x64'
+          $testExe = @(cargo test --locked --no-default-features --test windows_terminal --no-run --message-format=json |
+            ForEach-Object {
+              $event = ConvertFrom-Json -InputObject $_
+              if ($event.reason -eq 'compiler-message' -and $event.message.rendered) {
+                Write-Host $event.message.rendered
+              }
+              if ($event.reason -eq 'compiler-artifact' -and $event.target.name -eq 'windows_terminal' -and
+                  $event.target.kind -contains 'test' -and $event.executable) {
+                $event.executable
+              }
+            })
+          if ($LASTEXITCODE -ne 0 -or $testExe.Count -ne 1) { throw 'Expected one windows_terminal test executable.' }
+          Copy-Item -LiteralPath $testExe[0] -Destination (Join-Path $stage 'windows_terminal.exe')
+          Copy-Item -LiteralPath ./tests/windows-ssh.cjs -Destination $stage
+
+          # App-local x64 release CRT, as in tools/package-windows.ps1.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'Visual Studio x64 C++ build tools were not found.' }
+          $crt = Get-ChildItem -Path "$vs/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT" -Directory |
+            Sort-Object { [version]$_.Parent.Parent.Name } -Descending | Select-Object -First 1
+          if (-not $crt) { throw 'The x64 MSVC redistributable files were not found.' }
+          Copy-Item -Path (Join-Path $crt.FullName '*.dll') -Destination $stage
+
+          $node = (Get-Command node.exe -CommandType Application).Source
+          Copy-Item -LiteralPath $node -Destination $stage
+          Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $node) 'LICENSE') -Destination (Join-Path $stage 'LICENSE.node')
+          Copy-Item -LiteralPath ../LICENSE -Destination $stage
+
       - name: Test Windows console logic
         working-directory: native
         run: cargo test --locked --no-default-features --bin edwin
 
       - name: Smoke-test Edwin in ConPTY
-        working-directory: native
+        env:
+          EDWIN_TEST_EXE: ${{ runner.temp }}/edwin-conpty-x64/edwin.exe
+          EDWIN_TEST_SSH_FIXTURE: ${{ runner.temp }}/edwin-conpty-x64/windows-ssh.cjs
         continue-on-error: true
         timeout-minutes: 3
-        run: cargo test --locked --no-default-features --test windows_terminal
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'edwin-conpty-x64'
+          $env:PATH = "$stage;$env:PATH"
+          & (Join-Path $stage 'windows_terminal.exe') --nocapture
+          exit $LASTEXITCODE
+
+      - name: Upload Windows terminal repro bundle
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: edwin-conpty-x64
+          path: ${{ runner.temp }}/edwin-conpty-x64/
+          retention-days: 3
+          if-no-files-found: warn
