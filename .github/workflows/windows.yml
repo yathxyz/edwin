@@ -75,12 +75,14 @@ jobs:
 
       - name: Build Rust desktop (MSVC)
         id: native
+        working-directory: native
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $env:EDWIN_NO_SNAPSHOT = $null
           $failed = $false
           foreach ($mode in @('terminal', 'gui')) {
-            $cargoArgs = @('--manifest-path', 'native/Cargo.toml', '--locked', '--target', 'x86_64-pc-windows-msvc')
+            # No --target: build.rs embeds V8 too and must use the same CRT as edwin.exe.
+            $cargoArgs = @('--locked')
             if ($mode -eq 'terminal') { $cargoArgs += '--no-default-features' }
 
             Write-Output "::group::$mode - Rust compilation (cargo check)"
@@ -102,7 +104,7 @@ jobs:
             if ($built) {
               "${mode}_link=finished" >> $env:GITHUB_OUTPUT
               Write-Output "::group::$mode - Start Edwin with the V8 snapshot"
-              $version = & ./native/target/x86_64-pc-windows-msvc/debug/edwin.exe --version
+              $version = & ./target/debug/edwin.exe --version
               $started = $LASTEXITCODE
               Write-Output $version
               Write-Output '::endgroup::'
