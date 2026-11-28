@@ -207,7 +207,7 @@ function connect() {
   s.onopen = () => {
     if (sync.sock !== s) return;
     sync.sockOpen = true;
-    send({ t: 'hello', proto: 1, cid: sync.cid, kind: 'frame', device: sync.device, caps: bootstrap ? { bootstrap: sync.gen } : {} });
+    send({ t: 'hello', proto: 1, cid: sync.cid, kind: 'frame', device: sync.device, caps: bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {} });
   };
   s.onmessage = ev => { if (sync.sock === s) onLine(typeof ev === 'string' ? ev : ev.data); };
   s.onclose = () => onClose(s);
@@ -238,6 +238,7 @@ function failBootstrap(message: string) {
 
 /* ---------- messages from edwind ---------- */
 function onLine(text: string) {
+  if (sync.epochChanged) return;
   let msg: { t?: unknown } | null; try { msg = JSON.parse(text); } catch (e) { return; }
   if (!msg || typeof msg.t !== 'string') return;
   try { dispatch(msg as SyncServerMsg); } catch (e) { console.error('sync', msg.t, e); }
@@ -280,6 +281,7 @@ function onWelcome(msg: SyncWelcomeMsg) {
   if (sync.epoch && (msg.imageEpoch !== sync.epoch || previousAgent?.steer !== msg.caps.agentHub?.steer)) {
     /* Either the image or the installed command surface changed; start a fresh frame runtime. */
     sync.epochChanged = true; sync.emit('epoch', { epoch: msg.imageEpoch, was: sync.epoch });
+    if (bootstrap) failBootstrap('The edwind image or command surface changed during frame attach. Reopen the frame.');
     return;
   }
   const first = !sync.boot;

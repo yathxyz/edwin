@@ -65,6 +65,60 @@ test('a legacy welcome rejects boot instead of leaving an online, unready frame'
   assert.ok(!states.includes('online'));
 });
 
+test('an epoch change halfway through boot rejects the obsolete frame without applying the new image', { timeout: 5000 }, async () => {
+  const { Ed, L } = freshFrame();
+  const epochs: unknown[] = [];
+  const resumes: unknown[] = [];
+  Ed.sync.on('epoch', (event: unknown) => epochs.push(event));
+  let dials = 0;
+  const boot = Ed.bootServed({ transport: () => {
+    const first = ++dials === 1;
+    const epoch = first ? 'A' : 'B';
+    const ws: FakeSocket = {
+      onopen: null, onclose: null, onmessage: null, onerror: null,
+      send(data) {
+        resumes.push(JSON.parse(data).caps.bootstrap);
+        const recv = (msg: Msg) => ws.onmessage!({ data: JSON.stringify(msg) });
+        recv({ t: 'welcome', proto: 1, imageEpoch: epoch, boot: epoch, caps: { bootstrap: true } });
+        recv({ t: 'bootstrap-init', userInit: null });
+        recv({ t: 'image', gen: 3, forms: [`(define image-probe "${epoch}")`] });
+        if (first) ws.onclose!();
+        else recv({ t: 'bootstrap-ready', stubs: [], candidates: [], notesRoot: null });
+      },
+      close() {},
+    };
+    queueMicrotask(() => ws.onopen!());
+    return ws;
+  } });
+  try {
+    await assert.rejects(boot, /image or command surface changed during frame attach/);
+    assert.deepEqual(resumes, [{ epoch: null, gen: 0 }, { epoch: 'A', gen: 3 }]);
+    assert.deepEqual(epochs.map(e => JSON.stringify(e)), ['{"epoch":"B","was":"A"}']);
+    assert.equal(L.get('image-probe'), 'A');
+    assert.equal(Ed.sync.ready, false);
+  } finally { Ed.sync.shutdown(); }
+});
+
+test('edwind honors a bootstrap resume generation only in its own image epoch', async () => {
+  const writer = await client();
+  const first = '(define bootstrap-replay-first 1)', second = '(define bootstrap-replay-second 2)';
+  try {
+    for (const form of [first, second]) assert.ok(!(await writer.form(form)).error);
+    const { imageEpoch, imageGen } = (await writer.call('status')).value;
+    for (const [epoch, expected] of [[imageEpoch, [second]], ['another-image', [first, second]]] as const) {
+      const frame = new EditClient(dir.cfg.socket, { kind: 'frame' });
+      try {
+        await frame.connect();
+        const w = await frame.hello({ caps: { bootstrap: { epoch, gen: imageGen - 1 } } });
+        assert.equal(w.caps.bootstrap, true);
+        await frame.next(m => m.t === 'bootstrap-ready');
+        const forms = frame.queue.filter(m => m.t === 'image').flatMap(m => m.forms);
+        assert.deepEqual(forms.filter(form => form === first || form === second), expected);
+      } finally { frame.close(); }
+    }
+  } finally { writer.close(); }
+});
+
 /* A second writer whose replica follows R7.12 (the ot-sim Client over a real socket). */
 class Writer {
   declare c: EditClient; declare id: string; declare inflight: Batch | null; declare queue: { ops: EditOp[] }[]; declare seq: number; declare acks: Set<number>; declare gen: number;
