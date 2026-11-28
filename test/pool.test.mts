@@ -192,6 +192,62 @@ test('define-threaded and thread-broadcast define in every thread; output lands 
   await ed.eval('(thread-run (lambda () (display "from-a-thread") 1))');
   assert.match(ed.Ed.getBuffer('*Messages*').text, /\[thread \d+\] from-a-thread/);
 });
+test('worker threads start once and touch/join re-signal the worker failure', async () => {
+  ed.eval('(define wt (make-worker-thread (lambda () (error "worker boom" 17))))');
+  assert.throws(() => ed.eval('(worker-thread-join! wt)'), (e: Condition) => e.kind === 'control-error');
+  ed.eval('(worker-thread-start! wt)');
+  assert.throws(() => ed.eval('(worker-thread-start! wt)'), (e: Condition) => e.kind === 'control-error');
+  await assert.rejects(pr(ed.eval('(worker-thread-future wt)')), /worker boom/);
+  assert.equal(ed.eval('(guard (e (#t (error-kind e))) (worker-thread-join! wt))').name, 'error');
+  assert.equal(ed.eval('(guard (e (#t (error-kind e))) (touch (worker-thread-future wt)))').name, 'error');
+  assert.equal(ed.eval('(worker-thread-cancel! wt)'), false);
+  assert.equal(ed.L.write(await ed.eval("(pmap (lambda (x) (+ x 1)) '(3 1 2) 1)")), '(4 2 3)');
+});
+
+test('channels copy data, order queued messages, and remove a cancelled receive', async () => {
+  const work = ed.eval(`
+    (define ch (make-channel 2))
+    (define abandoned (channel-receive ch))
+    (future-cancel abandoned)
+    (define first-msg (channel-receive ch))
+    (thread-run (lambda (out)
+      (let ((value (vector 'first)))
+        (channel-send! out value)
+        (vector-set! value 0 'second)
+        (channel-send! out value))) ch)`);
+  await assert.rejects(pr(ed.eval('abandoned')), (e: Condition) => e.kind === 'thread-cancelled');
+  assert.equal(ed.L.write(await ed.eval('first-msg')), '#(first)');
+  await work;
+  ed.eval('(channel-close! ch)');
+  assert.equal(ed.L.write(await ed.eval('(channel-receive ch)')), '#(second)');
+  assert.equal(ed.eval('(eof-object? (touch (channel-receive ch)))'), true);
+  assert.throws(() => ed.eval('(channel-send! ch 1)'), (e: Condition) => e.kind === 'channel-closed');
+});
+
+test('channel overflow wins over an already-posted worker completion', async () => {
+  const work = ed.eval(`
+    (define small-ch (make-channel 1))
+    (thread-run (lambda (out) (channel-send! out 1) (channel-send! out 2) 3) small-ch)`);
+  await assert.rejects(pr(work), (e: Condition) => e.kind === 'channel-full');
+  assert.equal(ed.eval('(touch (channel-receive small-ch))'), 1);
+  assert.equal(await ed.eval('(future 42)'), 42);
+});
+
+test('cancellation after the worker has executed Scheme cannot deliver a result', async () => {
+  const work = ed.eval(`
+    (define started-ch (make-channel))
+    (define observed (channel-receive started-ch))
+    (define wt-run (make-worker-thread (lambda ()
+      (channel-send! started-ch 'started)
+      (let loop () (loop)))))
+    (worker-thread-start! wt-run)
+    (worker-thread-future wt-run)`);
+  assert.equal((await ed.eval('observed')).name, 'started');
+  assert.equal(ed.eval('(worker-thread-cancel! wt-run)'), true);
+  await assert.rejects(pr(work), (e: Condition) => e.kind === 'thread-cancelled');
+  assert.equal(ed.eval('(worker-thread-cancel! wt-run)'), false);
+  assert.equal(await ed.eval('(future 17)'), 17);
+});
 
 test('an error on a thread comes back as the condition, with its kind', async () => {
   const f = ed.eval('(define f4 (thread-run (lambda () (car 1)))) f4');

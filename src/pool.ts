@@ -15,18 +15,24 @@ type PoolNode =
   | { $: 'nil' } | { $: 'u' } | { $: 'eof' } | { $: 'y'; n: string } | { $: 'c'; c: number } | PoolList
   | { $: 'v'; a: PoolEnc[] } | { $: 'h'; e: [PoolEnc, PoolEnc][] } | { $: 'r'; t: string; f: PoolEnc[] }
   | { $: 'vals'; a: PoolEnc[] } | { $: 'rx'; s: string; f: string } | { $: 'e'; k: string; m: string; i: PoolEnc[] }
-  | PoolBufHandle | { $: 'p'; v: PoolEnc } | { $: 'proc'; f: PoolEnc };
+  | PoolBufHandle | { $: 'p'; v: PoolEnc } | { $: 'proc'; f: PoolEnc } | { $: 'ch'; id: number };
 /* what encode reports: the buffers met, procedures to ship, record types met */
 interface PoolCodecMeta {
   buffers?: Set<EdBuffer>;
   ship?: (p: SchemeProcedure) => PoolEnc;
   record?: (rt: SchemeRecordType) => void;
+  channels?: Map<number, Channel>;
+  channelPayload?: boolean;
 }
 interface PoolCodec {
   encode(x: SchemeValue, meta?: PoolCodecMeta): PoolEnc;
   /* a Scheme value, or a JS job's plain data as it came */
   decode(x: unknown): SchemeValue;
-  hooks: { buffer: ((h: PoolBufHandle) => SchemeValue) | null };
+  hooks: {
+    buffer: ((h: PoolBufHandle) => SchemeValue) | null;
+    exportChannel?: (v: SchemeValue, channels: Map<number, Channel>) => number | undefined;
+    importChannel?: (id: number) => SchemeValue;
+  };
 }
 interface PoolCodecRealm { Scheme?: SchemeApi | null; EdCodec?: PoolCodec | null }
 /* a thread's global object: a page worker's self, or server/worker.mts's stand-in */
@@ -77,6 +83,7 @@ type PoolFromWorker =
   | { t: 'done'; req: number; val: unknown; versions: PoolVersions; ms: number; evicted: PoolId[] }
   | { t: 'fail'; req: number; error: PoolWireError; versions: PoolVersions }
   | { t: 'progress'; req: number; x: unknown }
+  | { t: 'send'; req: number; id: number; value: PoolEnc }
   | { t: 'out'; s: string }
   | { t: 'msg'; s: string }
   | { t: 'bdone'; req: number; ok: boolean }
@@ -103,6 +110,7 @@ interface PoolJob {
   req: number; kind: 'run' | 'map' | 'eval'; priority: number; worker: number | undefined; affinity: unknown;
   timeout: number | undefined; tag: string | undefined; transfer: ArrayBufferLike[] | undefined; onProgress: ((v: unknown) => void) | undefined;
   buffers: Set<EdBuffer>; status: 'queued' | 'running' | 'done' | 'failed'; slot: PoolSlot | null; gen: number; timer: number;
+  channels?: Map<number, Channel>;
   versions: PoolVersions | null; future: Future | null; parent: Future | null;
   cbs: { onDone?: (v: unknown, versions: PoolVersions) => void; onFail?: (e: PoolErr) => void } | null;
   added: string[] | null; name: string | null; args: unknown; items: unknown[] | null; form: PoolEnc | null;
@@ -177,7 +185,14 @@ function codecModule(g: PoolCodecRealm) {
       }
       if (typeof x === 'function') { if (meta && meta.ship) return { $: 'proc', f: meta.ship(x as SchemeProcedure) }; throw shipErr('cannot send ' + S.write(x) + ' to a thread'); }
       if (typeof x !== 'object') throw shipErr('cannot send ' + S.write(x) + ' to a thread');
-      if (ArrayBuffer.isView(x) || x instanceof ArrayBuffer) return x;
+      if (ArrayBuffer.isView(x) || x instanceof ArrayBuffer) {
+        if (meta?.channelPayload) throw shipErr('a channel message cannot carry a binary host object');
+        return x;
+      }
+      if (meta?.channels) {
+        const id = hooks.exportChannel?.(x, meta.channels);
+        if (id !== undefined) return { $: 'ch', id };
+      }
       if (active.has(x)) throw shipErr('cannot send a cyclic structure to a thread');
       active.add(x);
       try {
@@ -187,7 +202,7 @@ function codecModule(g: PoolCodecRealm) {
         if (x instanceof S.Values) return { $: 'vals', a: x.vals.map(enc) };
         if (x instanceof RegExp) return { $: 'rx', s: x.source, f: x.flags };
         if (x instanceof S.SchemeError) return { $: 'e', k: x.kind, m: x.message, i: x.irritants.map(enc) };
-        if ((x as SchemeForeign).__type === 'buffer') { if (meta && meta.buffers) meta.buffers.add(x as EdBuffer); return { $: 'b', id: (x as EdBuffer).id, name: (x as EdBuffer).name, pt: (x as EdBuffer).pt, ver: (x as EdBuffer).ver }; }
+        if ((x as SchemeForeign).__type === 'buffer' && !meta?.channelPayload) { if (meta && meta.buffers) meta.buffers.add(x as EdBuffer); return { $: 'b', id: (x as EdBuffer).id, name: (x as EdBuffer).name, pt: (x as EdBuffer).pt, ver: (x as EdBuffer).ver }; }
         if (x instanceof S.Param) return { $: 'p', v: enc(x.value) };
         throw shipErr('cannot send ' + S.write(x) + ' to a thread');
       } finally { active.delete(x); }
@@ -223,6 +238,7 @@ function codecModule(g: PoolCodecRealm) {
         case 'b': return hooks.buffer ? hooks.buffer(x) : false;
         case 'p': return new S.Param(dec(x.v), null);
         case 'proc': return S.evalForm(dec(x.f));
+        case 'ch': if (hooks.importChannel) return hooks.importChannel(x.id); throw shipErr('channel endpoints cannot be returned from a worker');
       }
       return x;   /* a plain object from a JS job stays as it is */
     };
@@ -304,6 +320,19 @@ function workerPrims(self: PoolRealm) {
   D('%thread-restore!', 'NAME', 'Give the global NAME back the value this thread booted with (a shipped redefinition is undone).', ([n]: SchemeValue[]) => { const v = W!.base && W!.base.get((n as SchemeSym).name); if (v !== undefined) S.gdef((n as SchemeSym).name, v); return S.UNSPEC; });
   D('thread-id', '', 'Index of this thread.', () => W!.k);
   D('thread-report', 'X', 'Send X to the future-progress handlers of this job.', ([x]: SchemeValue[]) => { W!.report(x); return S.UNSPEC; });
+  const endpoints = new WeakMap<object, { id: number; req: number }>();
+  const codec = self.EdCodec!;
+  codec.hooks.importChannel = id => {
+    const endpoint = { __print: () => '#<channel-sender>' };
+    endpoints.set(endpoint, { id, req: W!.req });
+    return endpoint;
+  };
+  D('channel-send!', 'CHANNEL VALUE', 'Send a copied message to CHANNEL on the owner.', ([c, x]: SchemeValue[]) => {
+    const end = endpoints.get(c as object);
+    if (!end || !W!.req || end.req !== W!.req) throw S.typeErr('channel sender for this job', c, 'channel-send!');
+    self.postMessage({ t: 'send', req: end.req, id: end.id, value: codec.encode(x, { channelPayload: true }) });
+    return S.UNSPEC;
+  });
   D('thread-elapsed', '', 'Milliseconds since this job started.', () => performance.now() - W!.t0);
   D('message', 'FORMAT . ARGS', 'Show a message in the echo area of the editor and log it in *Messages*.', ([f, ...a]: SchemeValue[]) => {
     if (f === false) { self.postMessage({ t: 'msg', s: '' }); return false; }
@@ -566,7 +595,16 @@ function onMessage(s: PoolSlot, m: PoolFromWorker) {
     }
     case 'done': { const job = pending.get(m.req); if (!job || job.slot !== s) break; for (const id of m.evicted || []) s.mirrors.delete(id); settleDone(s, job, m); break; }
     case 'fail': { const job = pending.get(m.req); if (!job || job.slot !== s) break; settleFail(s, job, m); break; }
-    case 'progress': { const job = pending.get(m.req); if (job) progress(job, m.x); break; }
+    case 'progress': { const job = pending.get(m.req); if (job?.slot === s) progress(job, m.x); break; }
+    case 'send': {
+      const job = pending.get(m.req);
+      if (job?.slot !== s) break;
+      const channel = job.channels?.get(m.id);
+      if (!channel) break;
+      try { channel.send(m.value); }
+      catch (e) { const c = asCondition(e); terminateSlot(s, c.kind!, c.message, false); }
+      break;
+    }
     case 'out': appendMessages(s.k, m.s); break;
     case 'msg': deliver(() => Ed.message(m.s), true); break;
     case 'bdone': { const bw = bWaiters.get(m.req); if (bw && --bw.left <= 0) { bWaiters.delete(m.req); bw.resolve(); } break; }
@@ -606,6 +644,7 @@ function finishJob(job: PoolJob) {
   pending.delete(job.req);
   if (job.slot && job.slot.busy === job) job.slot.busy = null;
   for (const b of job.buffers) if (b._jobs) b._jobs.delete(job.req);
+  job.channels?.clear();
   updateRefs();
 }
 function resolveJob(job: PoolJob, val: unknown, versions?: PoolVersions) {
@@ -1190,6 +1229,7 @@ interface Future {
   awaited: boolean; now: boolean; delivered: boolean; job: PoolJob | null; parts: PoolJob[] | null;
   localFn: (() => SchemeValue) | null; localQueued: boolean; localized: boolean; name: string | null;
 }
+interface Future { cancelWait?: () => void }
 class Future {
   constructor() {
     this.id = ++futureN; this.status = 'queued'; this.value = undefined; this.error = null; this.versions = new Map();
@@ -1203,16 +1243,21 @@ class Future {
   then(res: (v: SchemeValue) => void, rej: (e: unknown) => void) {
     this.awaited = true;
     if (!this.settled && this.localQueued) runLocalNow(this);
-    if (this.settled) { if (this.status === 'done') res(this.value); else rej(this.error); }
+    if (this.settled) { if (this.status === 'done') res(this.value); else rej(copyError(this.error!)); }
     else this.js.push([res, rej]);
   }
 }
 const threadError = (e: PoolErr) => { const t = new SchemeError(e.kind!, 'Thread error: ' + e.message, e.irritants); if (e.stack) t.stack = e.stack; return t; };
+function copyError(e: PoolErr) {
+  const c = new SchemeError(e.kind!, e.message, e.irritants?.slice());
+  if (e.stack) c.stack = e.stack;
+  return c;
+}
 function settleFuture(f: Future, status: PoolStatus, value: SchemeValue, error: PoolErr | null, versions?: PoolVersions | null) {
   if (f.settled) return;
   f.status = status; f.value = value; f.error = error || null; f.versions = versions || new Map();
   if (f.handlers.length || status === 'failed') deliverFor(f, () => runHandlers(f)); else f.delivered = true;
-  for (const [res, rej] of f.js.splice(0)) status === 'done' ? res(value) : rej(error);
+  for (const [res, rej] of f.js.splice(0)) status === 'done' ? res(value) : rej(copyError(error!));
   for (const w of f.waiters.splice(0)) { try { w(f); } catch (e) { Ed.reportError(e); } }
 }
 /* Where the handlers of F run: at once inside the command awaiting it, at once for :now, else at the next safe point. */
@@ -1245,6 +1290,60 @@ function addHandler(f: Future, h: PoolHandler) {
 }
 const onSettle = (f: Future, cb: (f: Future) => void) => { if (f.settled) cb(f); else f.waiters.push(cb); };
 function doneFuture(v: SchemeValue) { const f = new Future(); f.status = 'done'; f.value = v; f.delivered = true; return f; }
+
+/* Owner-side FIFO. A worker endpoint is valid only during the job it was sent to. */
+let channelN = 0;
+class Channel {
+  readonly id = ++channelN;
+  readonly pending = new Set<Future>();
+  readonly values: PoolEnc[] = [];
+  readonly capacity: number;
+  closed = false;
+  constructor(capacity: number) { this.capacity = capacity; }
+  __print() { return '#<channel ' + this.id + (this.closed ? ' closed>' : '>'); }
+  send(value: PoolEnc) {
+    if (this.closed) throw mkErr('channel-closed', 'Cannot send to a closed channel');
+    const receiver = this.pending.values().next().value;
+    if (receiver) {
+      const decoded = codec.decode(value);
+      this.pending.delete(receiver);
+      receiver.cancelWait = undefined;
+      settleFuture(receiver, 'done', decoded, null);
+    } else {
+      if (this.values.length >= this.capacity) throw mkErr('channel-full', 'Channel capacity exceeded');
+      this.values.push(value);
+    }
+  }
+  receive() {
+    if (this.values.length) return doneFuture(codec.decode(this.values.shift()!));
+    if (this.closed) return doneFuture(S.EOF);
+    const f = new Future();
+    this.pending.add(f);
+    f.cancelWait = () => { this.pending.delete(f); };
+    return f;
+  }
+  close() {
+    this.closed = true;
+    for (const f of this.pending) {
+      this.pending.delete(f);
+      f.cancelWait = undefined;
+      settleFuture(f, 'done', S.EOF, null);
+    }
+  }
+}
+codec.hooks.exportChannel = (v, channels) => {
+  if (!(v instanceof Channel)) return undefined;
+  channels.set(v.id, v);
+  return v.id;
+};
+
+class WorkerThread {
+  thunk: SchemeValue;
+  readonly name: SchemeValue;
+  future: Future | null = null;
+  constructor(thunk: SchemeValue, name: SchemeValue) { this.thunk = thunk; this.name = name; }
+  __print() { return '#<worker-thread ' + (this.future?.status ?? 'new') + '>'; }
+}
 /* Scheme work on the main thread (no worker): queued for a safe point, or run at once when a command awaits it. */
 function localFuture(f: Future, fn: () => SchemeValue) {
   f.localFn = fn; f.localQueued = true; f.job = null;
@@ -1293,14 +1392,15 @@ const schemeOff = () => !canWorkers || !hasScheme;
 /* A future of WHAT applied to ARGS in a worker (or on the main thread without one). */
 function startFuture(what: SchemeValue, args: SchemeValue[], o: Record<string, SchemeValue>, evalOnly?: boolean) {
   const f = new Future();
-  f.name = typeof o.name === 'string' ? o.name : null; f.now = truthy(o.now);
+  f.name = typeof o.name === 'string' ? o.name : null; f.now = o.now !== undefined && truthy(o.now);
   const bufs = checkBuffers(o);
   const localFn = localThunk(what, args, evalOnly);
   if (schemeOff()) return localFuture(f, localFn);
-  const meta = { buffers: new Set(bufs) };
+  const meta = { buffers: new Set(bufs), channels: new Map<number, Channel>() };
   const job = newJob('eval', jobOpts(o));
   job.promise.catch(() => {});
   job.future = f; f.job = job; f.localFn = localFn; job.buffers = meta.buffers;
+  job.channels = meta.channels;
   job.convert = names => {
     const r = convertCall(what, args, names, meta, evalOnly);
     job.form = r.form; job.defs = r.defs;
@@ -1326,10 +1426,11 @@ function parallel(items: SchemeValue[], chunkSize: number, defsSeed: (cv: PoolCo
   f.parts = jobs;
   const finish = () => { if (unbind) unbind(); };
   chunks.forEach((its, ci) => {
-    const meta = { buffers: new Set<EdBuffer>() };
+    const meta = { buffers: new Set<EdBuffer>(), channels: new Map<number, Channel>() };
     const job = newJob('eval', {});
     job.promise.catch(() => {});
     job.parent = f; job.buffers = meta.buffers;
+    job.channels = meta.channels;
     job.convert = names => { const cv = converter(names, meta); defsSeed(cv); job.form = mkForm(cv, its); job.defs = cv.defs; job.cur = null; };
     job.cbs = {
       onDone: v => {
@@ -1343,10 +1444,10 @@ function parallel(items: SchemeValue[], chunkSize: number, defsSeed: (cv: PoolCo
         }
       },
       onFail: e => {
-        if (f.settled || f.localized) return;
-        for (const j of jobs) if (j !== job) cancelJob(j, false);
+        if (f.settled) return;
         finish();
         settleFuture(f, e.kind === 'thread-cancelled' ? 'cancelled' : 'failed', undefined, e, new Map());
+        for (const j of jobs) if (j !== job) cancelJob(j, false);
       },
     };
     if (baseNames) job.convert(baseNames);
@@ -1611,18 +1712,58 @@ D('future-wait', 'F [TIMEOUT]', 'The value of F, waiting for it to settle; a fai
   fut(f);
   if ((f as Future).localQueued) runLocalNow(f as Future);
   if ((f as Future).status === 'done') return (f as Future).value;
-  if ((f as Future).settled) throw (f as Future).error;
+  if ((f as Future).settled) throw copyError((f as Future).error!);
   throw new SchemeError('cannot-block', 'future-wait: cannot wait here for ' + (f as Future).__print() + ': return the future from the command, or use future-then', [f]);
 });
 D('future-error', 'F', 'The condition F failed with, or #f.', ([f]: SchemeValue[]) => fut(f).error || false);
 D('future-versions', 'F', 'An alist ((BUFFER . VERSION) ...) of the buffer mirrors the job of F read.', ([f]: SchemeValue[]) => listOf([...fut(f).versions].map(([id, v]) => new Pair(bufferById(id) || id, v))));
-D('future-cancel', 'F', 'Cancel F: #t if it was queued or running (a running job stops when its thread is restarted). F then fails with kind thread-cancelled.', ([f]: SchemeValue[]) => {
-  fut(f);
-  if ((f as Future).localQueued) { (f as Future).localQueued = false; settleFuture(f as Future, 'cancelled', undefined, mkErr('thread-cancelled', 'cancelled'), new Map()); return true; }
-  if ((f as Future).settled) return false;
-  if ((f as Future).parts) { let any = false; for (const j of (f as Future).parts!) any = cancelJob(j, true) || any; if (!(f as Future).settled) settleFuture(f as Future, 'cancelled', undefined, mkErr('thread-cancelled', 'cancelled'), new Map()); return any; }
-  return (f as Future).job ? cancelJob((f as Future).job!, true) : false;
+function cancelFuture(f: Future) {
+  if (f.settled) return false;
+  if (f.localQueued || f.cancelWait) {
+    f.localQueued = false;
+    f.cancelWait?.();
+    f.cancelWait = undefined;
+    settleFuture(f, 'cancelled', undefined, mkErr('thread-cancelled', 'cancelled'));
+    return true;
+  }
+  if (f.parts) { for (const j of f.parts) cancelJob(j, true); return true; }
+  return f.job ? cancelJob(f.job, true) : false;
+}
+D('future-cancel', 'F', 'Cancel a queued or running F. A running worker is stopped; F fails with thread-cancelled.', ([f]: SchemeValue[]) => cancelFuture(fut(f)));
+const workerThread = (t: SchemeValue, who: string) => { if (!(t instanceof WorkerThread)) throw S.typeErr('worker thread', t, who); return t; };
+D('make-worker-thread', 'THUNK [NAME]', 'Make an unstarted worker thread from THUNK.', ([f, name]: SchemeValue[]) => new WorkerThread(S.proc(f, 'make-worker-thread'), name));
+D('worker-thread-start!', 'THREAD', 'Start THREAD once and return its handle.', ([x]: SchemeValue[]) => {
+  const t = workerThread(x, 'worker-thread-start!');
+  if (t.future) throw mkErr('control-error', 'worker-thread-start!: thread was already started or cancelled');
+  t.future = startFuture(t.thunk, [], { name: t.name });
+  t.thunk = undefined;
+  return t;
 });
+D('worker-thread-future', 'THREAD', 'The future of a started or cancelled THREAD.', ([x]: SchemeValue[]) => {
+  const t = workerThread(x, 'worker-thread-future');
+  if (!t.future) throw mkErr('control-error', 'worker thread has not started');
+  return t.future;
+});
+D('worker-thread-cancel!', 'THREAD', 'Cancel THREAD, even if it has not been started.', ([x]: SchemeValue[]) => {
+  const t = workerThread(x, 'worker-thread-cancel!');
+  if (t.future) return cancelFuture(t.future);
+  t.future = new Future();
+  t.thunk = undefined;
+  settleFuture(t.future, 'cancelled', undefined, mkErr('thread-cancelled', 'cancelled'));
+  return true;
+});
+const channelArg = (c: SchemeValue, who: string) => { if (!(c instanceof Channel)) throw S.typeErr('channel', c, who); return c; };
+D('make-channel', '[CAPACITY]', 'Make a FIFO of up to CAPACITY messages (default 64).', ([cap]: SchemeValue[]) => {
+  const n = cap === undefined ? 64 : S.int(cap, 'make-channel');
+  if (n < 1 || n > 65536) throw mkErr('range-error', 'make-channel: capacity must be between 1 and 65536');
+  return new Channel(n);
+});
+D('channel-send!', 'CHANNEL VALUE', 'Send a copied message; a full or closed channel rejects the send.', ([c, x]: SchemeValue[]) => {
+  channelArg(c, 'channel-send!').send(codec.encode(x, { channelPayload: true }));
+  return UNSPEC;
+});
+D('channel-receive', 'CHANNEL', 'A future of the next message, or EOF when closed and empty.', ([c]: SchemeValue[]) => channelArg(c, 'channel-receive').receive());
+D('channel-close!', 'CHANNEL', 'Close CHANNEL; queued messages can still be read.', ([c]: SchemeValue[]) => { channelArg(c, 'channel-close!').close(); return UNSPEC; });
 D('futures-all', 'LIST', 'A future of the list of the values of the futures in LIST; it fails with the first failure.', ([l]: SchemeValue[]) => {
   const fs = arr(l).map(fut), out = new Future(), vals = new Array(fs.length);
   let left = fs.length;
@@ -1648,6 +1789,9 @@ L.magic('thread-pool-size', () => size, v => { setSize(v as number); }, 'Maximum
 L.evalText(`
 (define-syntax future
   (syntax-rules () ((_ body ...) (thread-run (lambda () body ...)))))
+(define (touch f . timeout) (apply future-wait f timeout))
+(define (worker-thread-join! t . timeout) (apply future-wait (worker-thread-future t) timeout))
+(define pmap parallel-map)
 (define-syntax define-threaded
   (syntax-rules ()
     ((_ (name . args) body ...) (begin (define (name . args) body ...) (%thread-define 'name '(define (name . args) body ...))))

@@ -1970,13 +1970,6 @@ interface EdPrimsApi {
   install(w: unknown): void;
   setId(k: number): void;
 }
-/* pool.ts loaded without Ed (a Node worker thread): the parts the thread builds itself from. */
-interface EdPoolWorkerModule {
-  codecModule: (g: TPoolCodecRealm) => void;
-  workerPrims: (self: TPoolRealm) => void;
-  workerMain: (self: TPoolRealm, limits: EdPoolWorkerData['limits']) => void;
-  [field: string]: unknown;
-}
 
 /* ---------- display: model frames (display.ts) ---------- */
 
@@ -2330,7 +2323,7 @@ declare var EdPool: EdPoolApi;
 declare var EdCodec: EdCodecApi | null;
 declare var EdPrims: EdPrimsApi;
 declare var JOBS: Record<string, EdPoolJobFn>;
-declare var EdPoolWorker: EdPoolWorkerModule;
+declare var EdPoolWorker: object;   // server/worker.mts consumes it across the vm boundary
 /* complete.ts, stack.ts */
 declare var Complete: CompleteApi;
 declare var Yas: YasApi;
@@ -2357,124 +2350,3 @@ declare var EdBooted: 'loaded' | 'booted' | undefined;
 declare var EdBootAttach: boolean | undefined;
 declare var EdNativeFiles: string[] | undefined;
 
-/* ---------- types (erased) ---------- */
-type TPoolId = number | string;
-type TPoolVersions = Map<TPoolId, number>;
-interface TPoolLimits { SCHEME_TIMEOUT: number; MIRROR_BUDGET: number }
-/* the codec's trees: plain data, typed arrays, or a node tagged by $ */
-type TPoolEnc = boolean | number | string | bigint | ArrayBuffer | ArrayBufferView | TPoolNode;
-interface TPoolBufHandle { $: 'b'; id: TPoolId; name: string; pt: number; ver: number }
-interface TPoolList { $: 'l'; a: TPoolEnc[]; t?: TPoolEnc }
-type TPoolNode =
-  | { $: 'nil' } | { $: 'u' } | { $: 'eof' } | { $: 'y'; n: string } | { $: 'c'; c: number } | TPoolList
-  | { $: 'v'; a: TPoolEnc[] } | { $: 'h'; e: [TPoolEnc, TPoolEnc][] } | { $: 'r'; t: string; f: TPoolEnc[] }
-  | { $: 'vals'; a: TPoolEnc[] } | { $: 'rx'; s: string; f: string } | { $: 'e'; k: string; m: string; i: TPoolEnc[] }
-  | TPoolBufHandle | { $: 'p'; v: TPoolEnc } | { $: 'proc'; f: TPoolEnc };
-/* what encode reports: the buffers met, procedures to ship, record types met */
-interface TPoolCodecMeta {
-  buffers?: Set<EdBuffer>;
-  ship?: (p: SchemeProcedure) => TPoolEnc;
-  record?: (rt: SchemeRecordType) => void;
-}
-interface TPoolCodec {
-  encode(x: SchemeValue, meta?: TPoolCodecMeta): TPoolEnc;
-  /* a Scheme value, or a JS job's plain data as it came */
-  decode(x: unknown): SchemeValue;
-  hooks: { buffer: ((h: TPoolBufHandle) => SchemeValue) | null };
-}
-interface TPoolCodecRealm { Scheme?: SchemeApi | null; EdCodec?: TPoolCodec | null }
-/* a thread's global object: a page worker's self, or server/worker.mts's stand-in */
-interface TPoolRealm extends TPoolCodecRealm {
-  L?: LispApi | null;
-  EdPrims?: TPoolPrims;
-  JOBS: Record<string, EdPoolJobFn>;
-  Rope: RopeConstructor;
-  postMessage(m: TPoolFromWorker, transfer?: ArrayBufferLike[]): void;
-  importScripts(url: string | null): void;
-  onmessage: ((ev: { data: TPoolToWorker }) => void) | null;
-}
-interface TPoolPrims { install(w: TPoolWorkerState): void; setId(k: number): void }
-/* a thread's copy of a buffer (rope null once dropped) */
-interface TPoolMirror {
-  id: TPoolId; name: string; ver: number; pt: number; rope: Rope | null; lastUse: number; dead?: boolean;
-  __type: 'buffer';
-  __print(): string;
-}
-interface TPoolWorkerState {
-  mirrors: Map<TPoolId, TPoolMirror>;
-  state: Map<string, unknown>;
-  k: number;
-  cur: TPoolMirror | null;
-  req: number;
-  t0: number;
-  chars: number;
-  touch: (r: TPoolMirror) => void;
-  report: (x: SchemeValue) => void;
-  base?: Map<string, SchemeValue>;
-}
-/* an error as it crosses from a thread */
-interface TPoolWireError { kind: string; message: string; irritants?: TPoolEnc[]; obj?: TPoolEnc; stack?: string }
-type TPoolJobMsg =
-  | { t: 'run'; req: number; name: string; args: unknown; timeout: number }
-  | { t: 'map'; req: number; name: string; items: unknown[]; args: unknown; timeout: number }
-  | { t: 'eval'; req: number; prelude: TPoolEnc[]; form: TPoolEnc; cur: TPoolId | null; timeout: number; args?: undefined };
-type TPoolToWorker =
-  | { t: 'init'; k: number; size: number; broadcast: TPoolEnc[] }
-  | { t: 'reset'; id: TPoolId; name: string; ver: number; pt: number; text: string }
-  | { t: 'edits'; id: TPoolId; name?: string; ver: number; pt: number; ops: [pos: number, del: number, ins: string][] }
-  | { t: 'drop'; id: TPoolId }
-  | { t: 'define'; name: string; url: string | null }
-  | { t: 'broadcast'; form: TPoolEnc; req?: number }
-  | TPoolJobMsg;
-type TPoolFromWorker =
-  | { t: 'ready'; k: number; scheme: boolean; names: string[]; macros: string[] }
-  | { t: 'done'; req: number; val: unknown; versions: TPoolVersions; ms: number; evicted: TPoolId[] }
-  | { t: 'fail'; req: number; error: TPoolWireError; versions: TPoolVersions }
-  | { t: 'progress'; req: number; x: unknown }
-  | { t: 'out'; s: string }
-  | { t: 'msg'; s: string }
-  | { t: 'bdone'; req: number; ok: boolean }
-  | { t: 'defined'; name: string; url: string | null }
-  | { t: 'define-failed'; name: string; url: string | null; error: string };
-/* the Node host, when it makes the threads */
-type TPoolNodeHost = EdHost & { makeWorker(data: EdPoolWorkerData): EdPoolThread };
-/* a condition or a JS error a job failed with */
-interface TPoolErr extends Error { kind?: string; irritants?: SchemeValue[] }
-type TPoolStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
-interface TPoolPromise extends EdPoolPromise { versions?: TPoolVersions }
-interface TPoolJobDef { name: string; fn: EdPoolJobFn; src: string | null; depsSrc: string | null; localOnly: boolean }
-interface TPoolDef { value: unknown; enc: TPoolEnc | null; data?: boolean }
-interface TPoolSlot {
-  k: number; w: EdPoolThread | null; url: string | null; ready: boolean; scheme: boolean; busy: TPoolJob | null; gen: number;
-  /* the version of each buffer mirrored there, and the point and name last sent */
-  mirrors: Map<TPoolId, number>; meta: Map<TPoolId, { pt: number; name: string }>;
-  /* the definitions it holds ('g:' globals, 'm:' macros, 'r:' record types) by the value shipped */
-  have: Map<string, unknown>;
-  names: Set<string> | null; macros: Set<string> | null;
-  lastUse: number; crashes: number[]; dead: boolean; retired: boolean; bootFails: number; withScheme: boolean;
-}
-interface TPoolJob {
-  req: number; kind: 'run' | 'map' | 'eval'; priority: number; worker: number | undefined; affinity: unknown;
-  timeout: number | undefined; tag: string | undefined; transfer: ArrayBufferLike[] | undefined; onProgress: ((v: unknown) => void) | undefined;
-  buffers: Set<EdBuffer>; status: 'queued' | 'running' | 'done' | 'failed'; slot: TPoolSlot | null; gen: number; timer: number;
-  versions: TPoolVersions | null; future: unknown | null; parent: unknown | null;
-  cbs: { onDone?: (v: unknown, versions: TPoolVersions) => void; onFail?: (e: TPoolErr) => void } | null;
-  added: string[] | null; name: string | null; args: unknown; items: unknown[] | null; form: TPoolEnc | null;
-  defs: Map<string, TPoolDef> | null; cur: TPoolId | null; convert: ((names: Set<string> | null) => void) | null; localFn: (() => SchemeValue) | null;
-  promise: TPoolPromise; res: (v: unknown) => void; rej: (e: unknown) => void; parts?: TPoolJob[];
-}
-interface TPoolHandler { onValue?: SchemeValue; onError?: SchemeValue; onFinally?: SchemeValue }
-/* compile-time references, as Scheme.scanClosure collects them */
-type TPoolLookup = { macro: SchemeMacro; at: SchemeScope; index?: undefined } | { macro?: undefined; depth: number; index: number; at: SchemeScope };
-interface TPoolScan { scopes: Set<SchemeScope>; refs: [SchemeSym | SchemeAlias, TPoolLookup | null][]; macros: [SchemeValue, TPoolLookup | null][] }
-interface TPoolConverter {
-  defs: Map<string, TPoolDef>;
-  encode: (v: SchemeValue) => TPoolEnc;
-  global: (name: string) => void;
-  proc: (p: SchemeProcedure) => TPoolEnc;
-  walk: (datum: SchemeValue) => void;
-  addDef: (key: string, value: unknown, enc: TPoolEnc, data?: boolean) => void;
-}
-/* the word index of a text */
-interface TPoolWordIndex { n: number; words: string; lower: string; off: Int32Array; loff: Int32Array }
-interface TPoolGrepHit { target: EdBuffer | string | { id: TPoolId; from: number; to: number }; hits: Int32Array; truncated: boolean }
