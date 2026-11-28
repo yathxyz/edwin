@@ -113,12 +113,27 @@ rustPlatform.buildRustPackage {
   # The window's renders need a font (and a GPU adapter, which the sandbox lacks, so they skip after it).
   preCheck = ''
     export HOME=$TMPDIR FONTCONFIG_FILE=${makeFontsConf { fontDirectories = [ dejavu_fonts ]; }}
+    export EDWIN_TEST_MODULE_DIR="$TMPDIR/edwin-test-modules"
+    mkdir -p "$EDWIN_TEST_MODULE_DIR"
+    cc -std=c11 -shared -fPIC -fvisibility=hidden -Inative/include \
+      native/examples/modules/example-c.c -o "$EDWIN_TEST_MODULE_DIR/example-c.so"
+    ln -s example-c.so "$EDWIN_TEST_MODULE_DIR/example-c-link.so"
+    rustc --edition=2021 --crate-name example_rust --crate-type cdylib -C panic=unwind \
+      native/examples/modules/example-rust.rs -o "$EDWIN_TEST_MODULE_DIR/example-rust.so"
+    cc -std=c11 -shared -fPIC -fvisibility=hidden -Inative/include -DEDWIN_TEST_WRONG_ABI \
+      native/tests/module-rejected.c -o "$EDWIN_TEST_MODULE_DIR/wrong-abi.so"
+    cc -std=c11 -shared -fPIC -fvisibility=hidden -Inative/include \
+      native/tests/module-rejected.c -o "$EDWIN_TEST_MODULE_DIR/failed-init.so"
+    cp "$EDWIN_TEST_MODULE_DIR/failed-init.so" "$EDWIN_TEST_MODULE_DIR/failed-throw.so"
+    cc -std=c11 -shared -fPIC -fvisibility=hidden -Inative/include -DEDWIN_TEST_FAILED_STATUS \
+      native/tests/module-rejected.c -o "$EDWIN_TEST_MODULE_DIR/failed-status.so"
   '';
 
   postInstall = ''
     ln -s edwin $out/bin/edwinclient
     ln -s ${daemon} $out/bin/edwin-daemon
     ln -s ${edwind}/bin/edwind $out/bin/edwind
+    install -Dm644 native/include/edwin-module.h "$out/include/edwin-module.h"
   '';
   # After the fixup's RPATH shrinking, which would drop libraries no DT_NEEDED names.
   postFixup = ''
