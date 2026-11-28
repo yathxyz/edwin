@@ -782,6 +782,61 @@ fn the_cold_start_works_as_the_snapshot_does() {
 }
 
 #[test]
+fn scheme_workers_start_on_demand_and_return_values_through_the_terminal_host() {
+    let d = workdir("scheme-workers");
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("init.scm"),
+        r#"
+(define-command (worker-smoke)
+  (interactive)
+  (if (not (= (thread-count) 0))
+      (message "Unexpected idle worker")
+      (future-then
+        (future (vector (in-thread?) (+ 9007199254740992 1) "🐝"))
+        (lambda (v)
+          (when (equal? v #(#t 9007199254740993 "🐝")) (message "Worker result OK")))))
+  #f)
+(define-key evil-normal-state-map "Q" 'worker-smoke)
+(define spinning #f)
+(define-command (worker-spin)
+  (interactive)
+  (set! spinning (future (message "Worker is running") (let spin () (spin))))
+  #f)
+(define-command (worker-stop)
+  (interactive)
+  (when (future-cancel spinning) (message "Worker stopped"))
+  #f)
+(define-key evil-normal-state-map "W" 'worker-spin)
+(define-key evil-normal-state-map "X" 'worker-stop)
+"#,
+    )
+    .unwrap();
+    std::fs::write(d.join("busy.txt"), "before\n").unwrap();
+    for cold in ["", "1"] {
+        let mut t = Pty::spawn(&d, &["busy.txt"], &[("EDWIN_NO_SNAPSHOT", cold)]);
+        t.ready();
+        let start = t.out.len();
+        t.send_raw(b"Q");
+        t.wait_for(start, b"Worker result OK");
+        let start = t.out.len();
+        t.send_raw(b"W");
+        t.wait_for(start, b"Worker is running");
+        let start = t.out.len();
+        t.send_raw(b"Abusy-marker");
+        t.wait_for(start, b"busy-marker");
+        t.esc();
+        let start = t.out.len();
+        t.send_raw(b"X");
+        t.wait_for(start, b"Worker stopped");
+        t.keys(":wq\r");
+        assert_eq!(t.exit(), 0);
+    }
+    assert!(read(d.join("busy.txt")).contains("busy-marker"));
+}
+
+#[test]
 fn the_user_init_runs_and_settings_persist() {
     let d = workdir("init");
     std::fs::create_dir_all(d.join("config/edwin")).unwrap();
