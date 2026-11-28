@@ -156,11 +156,13 @@ function moduleLoader(suffix: string): EdHostModules {
     const S = globalThis.Scheme;
     const error = (message: string) => new S.SchemeError('module-error', message);
     const p = slashes(name);
-    if (p === '' || p.includes('\0') || /^[a-z][a-z\d+.-]*:\/\//i.test(p) || (windows && p.startsWith('//'))) {
+    const verbatimDrive = windows && /^\/\/\?\/[a-z]:\//i.test(p);
+    if (p === '' || p.includes('\0') || /^[a-z][a-z\d+.-]*:\/\//i.test(p) ||
+        (windows && p.startsWith('//') && !verbatimDrive)) {
       throw error(`Not a local module path: ${name}`);
     }
-    // Let the OS resolve '..' after following symlinks. Never pass a bare name to the dynamic loader.
-    const absolute = p.startsWith('~/')
+    // Windows verbatim paths need backslashes. Otherwise leave '..' for the OS to resolve after symlinks.
+    const absolute = verbatimDrive ? p.replace(/\//g, '\\') : p.startsWith('~/')
       ? `${HOME.endsWith('/') ? HOME : HOME + '/'}${p.slice(2).replace(/^\/+/, '')}`
       : join(CWD, p);
     let resolved: string | null;

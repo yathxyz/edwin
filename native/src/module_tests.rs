@@ -105,10 +105,24 @@ fn exercise(dir: &Path) {
         evaluator,
         &format!(
             "(define add-before-reload example-c-add) (list (load-module {}) (eq? add-before-reload example-c-add))",
-            scheme_path(&dir.join(".").join(c_file)),
+            scheme_path(&dir.join(".").join(&c_file)),
         ),
         "(#t #t)",
     );
+    #[cfg(windows)]
+    {
+        let verbatim = dir.join(&c_file).canonicalize().unwrap();
+        assert!(verbatim.to_str().unwrap().starts_with(r"\\?\"));
+        expect(
+            scope,
+            evaluator,
+            &format!(
+                "(list (load-module {}) (eq? add-before-reload example-c-add))",
+                scheme_path(&verbatim),
+            ),
+            "(#t #t)",
+        );
+    }
     expect(
         scope,
         evaluator,

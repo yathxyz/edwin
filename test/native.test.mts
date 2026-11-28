@@ -122,6 +122,24 @@ test('host-native.ts: Windows local files keep their volume and home', () => {
   assert.equal(H.resolve('\\\\host\\share\\..\\draft.txt'), '//host/share/draft.txt');
 });
 
+test('host-native.ts: Windows verbatim drives reach the module loader, but UNC and devices do not', () => {
+  const resolved: string[] = [];
+  const ctx = vm.createContext({ __n: {
+    windows: () => true, env: () => null, cwd: () => 'D:\\work', moduleSuffix: () => '.dll',
+    modulePath: (p: string) => { resolved.push(p); return null; },
+  } });
+  vm.runInContext(coreSource('scheme').text, ctx);
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const modules = ctx.EdNativeHost.createHost().modules;
+  const local = String.raw`\\?\C:\plugins\x.dll`;
+  assert.equal(modules.load(local), false);
+  for (const path of [String.raw`\\host\share\x.dll`, String.raw`\\?\UNC\host\share\x.dll`,
+                      String.raw`\\.\C:\plugins\x.dll`, String.raw`\\?\GLOBALROOT\Device\x.dll`]) {
+    assert.throws(() => modules.load(path), /Not a local module path/);
+  }
+  assert.deepEqual(resolved, [local]);
+});
+
 test('a slow frame open leaves the whole welcome deadline after hello', () => {
   let now = 0;
   const sent: string[] = [], errors: string[] = [], exits: number[] = [];
