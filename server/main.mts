@@ -13,7 +13,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { Worker, isMainThread, parentPort } from 'node:worker_threads';
+import { isMainThread, parentPort } from 'node:worker_threads';
 import { Authority, absoluteFilePath, expandHome, pathToId } from './paths.mts';
 import { daemonDefaults, resolveLocalEndpoint, checkLocalEndpointLength, localEndpointDirectory, prepareLocalEndpoint, verifyLocalEndpoint, removeLocalEndpoint, onProcessStop } from './platform.mts';
 import { AgentAuthority, ProtectedFileError } from './agent-files.mts';
@@ -51,6 +51,7 @@ import type { Agents } from './agent.mts';
 import type { Hub } from './hub.mts';
 import type { Processes } from './process.mts';
 import type { Anchors } from './anchors.mts';
+import type { DaemonOptions } from './launch.mts';
 
 /* src, loaded through host-node.cts, is outside this program's types: these name what the server holds of it. */
 export type Ed = any; // any: the Edwin core (src) is outside this program's types
@@ -102,10 +103,6 @@ const MODULES: ServerModule[] = [imageModule, notesModule, threadsModule, debugM
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EDWIN = path.join(HERE, '..');
 export const BUILD = process.env.EDWIND_BUILD || 'dev';
-const MIN_NODE = [22, 13];
-/* The JS stack of the server thread in MiB (R4.34): the Scheme cap of 10,000 frames needs about 8 MiB in
-   generator mode; 32 leaves room for deep primitives. EDWIND_STACK_MIB overrides it. */
-const STACK_MB = Math.max(8, Number(process.env.EDWIND_STACK_MIB) || 32);
 
 /* ---------- log (R15.10): one line per event, never buffer text ---------- */
 const LEVELS: Record<string, number> = { error: 0, warn: 1, info: 2, debug: 3 };
@@ -531,7 +528,6 @@ export async function exportAll(cfg: Config, dir: string, log: Log): Promise<num
 }
 
 /* ---------- main ---------- */
-function usage() { process.stderr.write('usage: edwind --config PATH [--check | --export DIR | --write-roots | --primitives]\n'); return 2; }
 /* R4.45, R14.12: edwind never starts processes. Node's permission model would enforce this, but it also
    disables fsync and fdatasync (Node 22 and 24), which the journal and atomic save need (R8.3, R8.7). So the
    backstop is in-process: every function of child_process is replaced before anything else runs, for CJS
@@ -543,25 +539,11 @@ export function guardProcesses() {
   syncBuiltinESMExports();
 }
 
-export async function main(argv: string[]): Promise<number | undefined> {
+export async function run({ config, mode, exportDir }: DaemonOptions): Promise<number | undefined> {
   lockdown();
   guardProcesses();
-  const args = [...argv];
-  let config: string | null | undefined = null, mode = 'run', exportDir: string | null | undefined = null;
-  while (args.length) {
-    const a = args.shift();
-    if (a === '--config') config = args.shift();
-    else if (a === '--check') mode = 'check';
-    else if (a === '--export') { mode = 'export'; exportDir = args.shift(); }
-    else if (a === '--write-roots') mode = 'roots';
-    else if (a === '--primitives') mode = 'primitives';
-    else return usage();
-  }
-  if (!config || (mode === 'export' && !exportDir)) return usage();
-  const [maj, min] = process.versions.node.split('.').map(Number);
-  if (maj < MIN_NODE[0] || (maj === MIN_NODE[0] && min < MIN_NODE[1])) { process.stderr.write(`edwind needs Node ${MIN_NODE.join('.')} or newer (R15.2); this is ${process.versions.node}\n`); return 1; }
   let cfg: Config;
-  try { cfg = loadConfig(config); } catch (e) { process.stderr.write(`edwind: ${e.message}\n`); return 1; }
+  try { cfg = loadConfig(config); } catch (e) { fs.writeSync(2, `edwind: ${e.message}\n`); return 1; }
   const log = makeLog(cfg.logLevel);
   if (mode === 'roots') {
     const a = new Authority(cfg), socketDir = localEndpointDirectory(cfg.socket);
@@ -579,7 +561,6 @@ export async function main(argv: string[]): Promise<number | undefined> {
     await server.stop();
     return 0;
   }
-  if (isMainThread && !process.env.EDWIND_NO_THREAD) return runInThread(argv, log);
   let server = cfg.agentHub ? undefined : new Server(cfg, log);
   try { server ??= new Server(cfg, log); await server.start(); await server.listen(); }
   catch (e) {
@@ -596,22 +577,3 @@ export async function main(argv: string[]): Promise<number | undefined> {
   return new Promise(() => {});
 }
 
-/* The server runs on a worker thread with a stack sized for the Scheme cap (STACK_MB): Node's main thread
-   gets about 1,500 Scheme frames from its default stack and `ulimit -s` belongs to the operator, while a
-   worker's stack is the process's own choice. The main thread only relays stop requests to the server
-   and exits with its code. EDWIND_NO_THREAD=1 runs the server on the main thread (debugging, benchmarks). */
-function runInThread(argv: string[], log: Log): Promise<number> {
-  return new Promise(resolve => {
-    const resourceLimits: import('node:worker_threads').ResourceLimits = { stackSizeMb: STACK_MB };
-    if (Number(process.env.EDWIND_MEMORY_MIB) > 0) resourceLimits.maxOldGenerationSizeMb = Number(process.env.EDWIND_MEMORY_MIB);
-    const w = new Worker(fileURLToPath(import.meta.url), { argv, resourceLimits });
-    const stop = (sig: string) => w.postMessage({ t: 'stop', sig });
-    onProcessStop(stop);
-    w.on('error', e => { log.error('thread', { error: e.stack || String(e) }); });
-    w.on('exit', code => resolve(code));
-  });
-}
-
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main(process.argv.slice(2)).then(code => { if (code !== undefined) process.exit(code); });
-}

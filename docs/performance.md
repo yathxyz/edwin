@@ -124,3 +124,55 @@ Review regressions were exercised against the pre-review renderer/search and aga
 After restoring the baseline renderer, `node --test test/<name>.test.mts` ran the touched suites one at a time: `scheme-editor` **20/20**, `headless` **27/27**, `display` **21/21**, `frame` **26/26**. No performance threshold is part of a correctness gate.
 
 Then `nix flake check -L --max-jobs 1 --keep-going` finished with **all checks passed**, including typechecking.
+
+## Idle worker pool
+
+Linux x86-64, Node 24.21, five fresh daemon/frame pairs per build. The daemon used the packaged flags
+and pre-stripped core files. A headless frame attached over a private Unix socket and opened a 4 KiB
+plain-text file; daemon RSS is `/proc/PID/smaps_rollup` 1.5 seconds later. First job is wall time from
+a local `call` to its result: `(future-wait (thread-run (lambda () (if (in-thread?) 42 0))))`.
+
+| Startup policy | Idle worker count | Median daemon RSS (MiB) | First job median (range), ms |
+|---|---:|---:|---:|
+| Warm the whole pool | 6 | 347.9 | 10.0 (7.2–20.1) |
+| No warm worker (trial) | 0 | 208.6 | 89.0 (77.4–155.2) |
+| Keep one warm | 1 | 227.1 | 9.5 (6.7–10.3) |
+
+The cold tail crossed 150 ms, so the daemon keeps one worker ready in the background. Unserved work
+grows the pool up to the existing limit. After 30 seconds with no queued, running, starting or
+broadcast work, surplus workers exit unless they have run Scheme jobs or initialized a
+`define-thread-local` binding. A new worker replays the broadcast log and rebuilds its mirrors
+and caches on demand. Browser workers keep their existing startup policy.
+
+## Served frame attach
+
+Same Node harness and fixture as above. Five interleaved before/after pairs, with one warm worker
+on both sides. Wall time starts at Unix-socket connect and ends at `Ed.bootServed` returning ready;
+bytes are UTF-8 NDJSON in **both directions**, including newlines, through that point. Local core
+loading, the subsequent file open, paint, and the first help/completion request are not timed.
+
+| Attach | Before | After |
+|---|---:|---:|
+| Median wall time | 25.98 ms | 2.90 ms |
+| Median wire bytes | 240,753 | 5,658 |
+| Request/response exchanges, including hello | 6 | 1 |
+
+The daemon acknowledges bootstrap support in `welcome`; a frame refuses attach without that
+acknowledgement. The response streams init (or its read error), image replay and shared variables in
+order, then stub signatures and notes completion state. A resume generation applies only to the same
+image epoch. Stub calls still signal `server-only`; help or an annotation fetches the server-only
+docstrings once per frame.
+
+## Daemon supervisor and standalone terminal
+
+The daemon used to load its server modules in both the supervisor and its evaluator thread. Five
+interleaved pairs with the same idle fixture and one warm worker: a launcher that only parses CLI
+arguments and relays signals reduced median daemon RSS from **221.4 to 210.3 MiB**, lower in all five
+pairs. Spawn to the first successful socket probe (50 ms polling) was **1,236 to 1,122 ms** at the
+median; the paired improvement ranged from 55 to 249 ms.
+
+No terminal asset change. The terminal already skips loading the GUI script. Disabling V8's
+startup snapshot was worse: five interleaved pairs of the packaged baseline `edwin -nw` on a
+4 KiB file in an 80×24 PTY measured **45.4 vs 62.1 MiB** RSS 1.5 seconds after first draw and
+**68 vs 258 ms** from spawn to the first draw containing file text (snapshot vs cold boot, medians).
+No change to notes index initialization or cache budgets; those affect live work, not just launch.

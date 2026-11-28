@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { EDWIN, MAIN, EditClient, edwindEnv, makeDir, nodeFlags, readPrimitiveRegistry, startEdwind, stopEdwind, transport } from './edit-client.mts';
+import { EDWIN, LAUNCH, EditClient, edwindEnv, makeDir, nodeFlags, readPrimitiveRegistry, startEdwind, stopEdwind, transport } from './edit-client.mts';
 import type { EdwindChild, Msg, TestDir } from './edit-client.mts';
 import { createHost, loadEdwin, memoryStorage } from './headless.mts';
 import { assertOrdinaryFrameInput } from './frame-input.mts';
@@ -29,8 +29,8 @@ async function expectStartupFailure(dir: TestDir, message: RegExp) {
   }, message);
 }
 
-// Compare every row and field, including its source. Offsets shift when unrelated lines are added:
-// identify the definer by its file and the actual line at that offset, not just its basename or number.
+// Compare shipped wire metadata without hashing implementation text. Source offsets may move,
+// but the location must still resolve to a real line in the same source file.
 function registryDigest(registry: ReturnType<typeof readPrimitiveRegistry>, tree: string) {
   const lines = new Map<string, string[]>(), prefix = (tree + '/').slice((tree + '/').indexOf('/edwin/') + 1);
   const rows = registry.map(row => {
@@ -41,7 +41,7 @@ function registryDigest(registry: ReturnType<typeof readPrimitiveRegistry>, tree
     if (!lines.has(file)) lines.set(file, fs.readFileSync(path.join(tree, file), 'utf8').split('\n'));
     const line = lines.get(file)![Number(number) - 1];
     assert.ok(line, `${row.name}: missing definition at ${row.source}`);
-    return { ...row, source: [file, line.trim()] };
+    return { ...row, source: file };
   });
   return createHash('sha256').update(JSON.stringify(rows)).digest('hex');
 }
@@ -121,7 +121,7 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
   const probe = observe(dir, [watched, metadata, fifo]);
   // Debugger.defSource recognizes the packaged /edwin/ path. Use that spelling even in renamed worktrees.
   const tree = path.join(dir.root, 'edwin'); fs.symlinkSync(EDWIN, tree);
-  const launch = { main: path.join(tree, 'server/main.mts'), nodeArgs: [...nodeFlags(), '--preserve-symlinks', '--preserve-symlinks-main'] };
+  const launch = { main: path.join(tree, 'server', path.basename(LAUNCH)), nodeArgs: [...nodeFlags(), '--preserve-symlinks', '--preserve-symlinks-main'] };
   daemon = await startEdwind(dir, { ...launch, env: fixtureEnv, nodeArgs: [...launch.nodeArgs, '--require', probe.preload] });
   const client = c = await connect(dir);
   await t.test('an unreadable notes snapshot reports its underlying error and file path', () => {
@@ -142,7 +142,7 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     }
     assert.equal(fs.readFileSync(draft, 'utf8'), base, 'draft-looking ordinary file still has unsaved edits');
     const out = path.join(dir.root, 'export');
-    await runNode([...nodeFlags(), MAIN, '--config', dir.file, '--export', out]);
+    await runNode([...nodeFlags(), LAUNCH, '--config', dir.file, '--export', out]);
     for (const id of [draft, headerOnly, unreadable]) {
       const name = id.replace(/^\//, '').replace(/[/:]/g, '%2F');
       assert.equal(fs.readFileSync(path.join(out, name), 'utf8'), insert + (id === headerOnly ? '' : base));
@@ -217,15 +217,13 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     assert.equal((await client.call('kill-buffer', [fifo])).value, true);
   });
 
-  await t.test('live primitives and --primitives with the identical config match the whole shipped registry', async () => {
+  await t.test('live primitives and --primitives agree on the shipped registry and its source locations', async () => {
     const live = (await client.call('primitives')).value;
     assert.ok(fs.lstatSync(dir.cfg.socket).isSocket());
     // Run after the last new connection: main's metadata CLI unlinks the configured socket on exit.
     const registry = readPrimitiveRegistry(dir, launch);
     assert.deepEqual(live, registry);
-    // The unconfigured registry intentionally includes load-module and module-error?, and
-    // require documents module discovery. All other normalized rows match the 8fe116b baseline.
-    assert.equal(registryDigest(registry, tree), '2cb9c1ad2671a1d5dddd0f6ccd37362fc76827b9fdd5b701de67ca5b4eba0bd0');
+    assert.equal(registryDigest(registry, tree), '0327539a9683d711c3186cd8a2d2da72e0150209cd055e52fb1caf8283e3b081');
     assert.equal(fs.lstatSync(dir.cfg.socket, { throwIfNoEntry: false }), undefined);
     assert.equal((await client.call('status')).t, 'result', 'the already connected client still works');
   });

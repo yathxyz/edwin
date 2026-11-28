@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { makeDir, startEdwind, stopEdwind, EditClient, EDWIN, transport } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild, ClientOptions, FakeSocket } from './edit-client.mts';
@@ -17,10 +18,11 @@ type EdwinCore = any; // any: Edwin's core (src) is outside this program's types
 type Batch = { seq: number; base: number; ops: EditOp[] };
 
 const require = createRequire(import.meta.url);
-const { createHost, loadEdwin, memoryStorage } = require('../src/host-node.cts');
+const { createHost, loadEdwin, memoryStorage, coreSource, FILES } = require('../src/host-node.cts');
 const OT = require('../src/ot.ts') as OTModule;
 
 let dir: TestDir, child: EdwindChild, Ed: EdwinCore, E: EdwinCore, L: EdwinCore, sync: EdwinCore;
+let primitiveDocRequests = 0;
 const note = (name: string, text: string) => { fs.writeFileSync(path.join(dir.dirs.notes, name), text); return name; };
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 async function until(pred: () => unknown, what = 'condition', ms = 8000) { const t0 = Date.now(); while (!pred()) { if (Date.now() - t0 > ms) throw new Error(`timeout waiting for ${what}`); await sleep(10); } }
@@ -32,6 +34,108 @@ const type = (s: string) => feed([...s].map(ch => (ch === ' ' ? 'SPC' : ch === '
 const show = (b: EdwinCore) => { Ed.setWindowBuffer(b); E.current = b; };
 const messages = () => Ed.getBuffer('*Messages*').text;
 async function serverText(id: string) { const c = await client(); const o = await c.open(id); c.close(); return o.text; }
+
+function freshFrame() {
+  const ctx = vm.createContext({ console, performance, queueMicrotask, setTimeout, clearTimeout, TextEncoder, TextDecoder, EdHost: createHost({ workers: false }) });
+  for (const name of FILES) {
+    const { text, filename } = coreSource(name);
+    vm.runInContext(text, ctx, { filename });
+  }
+  return ctx;
+}
+
+test('a legacy welcome rejects boot instead of leaving an online, unready frame', { timeout: 3000 }, async () => {
+  const { Ed } = freshFrame();
+  const states: string[] = [];
+  let closed = false;
+  const ws: FakeSocket = {
+    onopen: null, onclose: null, onmessage: null, onerror: null,
+    send(data) {
+      assert.equal(JSON.parse(data).t, 'hello');
+      queueMicrotask(() => ws.onmessage!({ data: JSON.stringify({ t: 'welcome', proto: 1, imageEpoch: 'old', boot: 'old', caps: {} }) }));
+    },
+    close() { closed = true; },
+  };
+  Ed.sync.on('state', (s: string) => states.push(s));
+  const boot = Ed.bootServed({ transport: () => ws });
+  ws.onopen!();
+  await assert.rejects(boot, /edwind does not support frame bootstrap/i);
+  assert.equal(closed, true);
+  assert.equal(Ed.sync.state, 'offline');
+  assert.ok(!states.includes('online'));
+});
+
+test('an epoch change halfway through boot rejects the obsolete frame without applying the new image', { timeout: 5000 }, async () => {
+  const { Ed, L } = freshFrame();
+  const epochs: unknown[] = [];
+  const resumes: unknown[] = [];
+  Ed.sync.on('epoch', (event: unknown) => epochs.push(event));
+  let dials = 0;
+  const boot = Ed.bootServed({ transport: () => {
+    const first = ++dials === 1;
+    const epoch = first ? 'A' : 'B';
+    const ws: FakeSocket = {
+      onopen: null, onclose: null, onmessage: null, onerror: null,
+      send(data) {
+        resumes.push(JSON.parse(data).caps.bootstrap);
+        const recv = (msg: Msg) => ws.onmessage!({ data: JSON.stringify(msg) });
+        recv({ t: 'welcome', proto: 1, imageEpoch: epoch, boot: epoch, caps: { bootstrap: true } });
+        recv({ t: 'bootstrap-init', userInit: null });
+        recv({ t: 'image', gen: 3, forms: [`(define image-probe "${epoch}")`] });
+        if (first) ws.onclose!();
+        else recv({ t: 'bootstrap-ready', stubs: [], candidates: [], notesRoot: null });
+      },
+      close() {},
+    };
+    queueMicrotask(() => ws.onopen!());
+    return ws;
+  } });
+  try {
+    await assert.rejects(boot, /image or command surface changed during frame attach/);
+    assert.deepEqual(resumes, [{ epoch: null, gen: 0 }, { epoch: 'A', gen: 3 }]);
+    assert.deepEqual(epochs.map(e => JSON.stringify(e)), ['{"epoch":"B","was":"A"}']);
+    assert.equal(L.get('image-probe'), 'A');
+    assert.equal(Ed.sync.ready, false);
+  } finally { Ed.sync.shutdown(); }
+});
+
+test('edwind honors a bootstrap resume generation only in its own image epoch', async () => {
+  const writer = await client();
+  const first = '(define bootstrap-replay-first 1)', second = '(define bootstrap-replay-second 2)';
+  try {
+    for (const form of [first, second]) assert.ok(!(await writer.form(form)).error);
+    const { imageEpoch, imageGen } = (await writer.call('status')).value;
+    for (const [epoch, expected] of [[imageEpoch, [second]], ['another-image', [first, second]]] as const) {
+      const frame = new EditClient(dir.cfg.socket, { kind: 'frame' });
+      try {
+        await frame.connect();
+        const w = await frame.hello({ caps: { bootstrap: { epoch, gen: imageGen - 1 } } });
+        assert.equal(w.caps.bootstrap, true);
+        await frame.next(m => m.t === 'bootstrap-ready');
+        const forms = frame.queue.filter(m => m.t === 'image').flatMap(m => m.forms);
+        assert.deepEqual(forms.filter(form => form === first || form === second), expected);
+      } finally { frame.close(); }
+    }
+  } finally { writer.close(); }
+});
+
+test('attach reports a refused init in the frame and still completes boot', async () => {
+  const { Ed } = freshFrame();
+  const init = path.join(dir.dirs.config, 'init.scm');
+  fs.mkdirSync(path.join(dir.dirs.home, '.ssh'), { recursive: true });
+  const protectedFile = path.join(dir.dirs.home, '.ssh', 'not-for-the-frame');
+  fs.writeFileSync(protectedFile, '(define private-init 42)\n');
+  fs.symlinkSync(protectedFile, init);
+  try {
+    const sync = await Ed.bootServed({ transport: transport(dir.cfg.socket) });
+    assert.equal(sync.ready, true);
+    assert.match(Ed.getBuffer('*Messages*').text, /Cannot read .*init\.scm: .*refused/i);
+  } finally {
+    Ed.sync.shutdown();
+    fs.unlinkSync(init);
+    fs.unlinkSync(protectedFile);
+  }
+});
 
 /* A second writer whose replica follows R7.12 (the ot-sim Client over a real socket). */
 class Writer {
@@ -77,7 +181,12 @@ before(async () => {
   child = await startEdwind(dir);
   const host = createHost({ storage: memoryStorage(), workers: false });
   Ed = loadEdwin(host); E = Ed.E; L = (globalThis as unknown as { L: EdwinCore }).L;
-  sync = await Ed.bootServed({ transport: transport(dir.cfg.socket), device: 'frame-test' });
+  const dial = transport(dir.cfg.socket);
+  sync = await Ed.bootServed({ device: 'frame-test', transport: () => {
+    const ws = dial(), send = ws.send;
+    ws.send = (text: string) => { if (JSON.parse(text).cmd === 'primitive-docs') primitiveDocRequests++; send(text); };
+    return ws;
+  } });
   await Ed.whenIdle();
 });
 after(async () => { if (sync) sync.shutdown(); if (child) await stopEdwind(child); });
@@ -460,6 +569,15 @@ test('R4.30 server-only primitives are stubs that signal server-only with a hint
   try { L.evalText('(anchor-add! "x" 1)'); } catch (e) { err = e; }
   assert.ok(err && err.kind === 'server-only', String(err));
   assert.match(String(err.message), /runs in edwind/);
+  assert.equal(primitiveDocRequests, 0, 'boot and the stub invocation did not fetch help');
+  await L.call('describe-function', [L.intern('anchor-add!')]);
+  const help = Ed.getBuffer('*Help*').text;
+  assert.match(help, /Add a shared anchor to BUFFER.*\(runs in edwind only\)/);
+  assert.match(help, /\(anchor-add! BUFFER POS &optional LABEL ID\)/);
+  assert.equal(primitiveDocRequests, 1);
+  await L.call('describe-function', [L.intern('anchor-remove!')]);
+  assert.match(Ed.getBuffer('*Help*').text, /Remove the shared anchor ID from BUFFER/);
+  assert.equal(primitiveDocRequests, 1);
 });
 
 test('presence: another writer\'s sel is recorded per buffer with a colour and label', async () => {

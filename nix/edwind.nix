@@ -1,7 +1,7 @@
 # edwind, the text daemon: Edwin's core, Scheme files and the server (R15.3), and the wrapper with the Node
 # flags of R14.11. R14.12's permission model is not among them: Node disables fsync under it, which the journal
 # and atomic save need (R8.3, R8.7); edwind guards child_process in-process instead (docs/steps.md, E1).
-# No --stack-size: main.mts runs the server on a worker thread whose stack it sizes for the Scheme cap.
+# No --stack-size: launch.mts runs the server on a worker thread whose stack it sizes for the Scheme cap.
 # No --frozen-intrinsics: it slowed the Scheme evaluator 2.3 times; each thread runs lockdown.mts instead.
 # The edwin package installs it (edwin --daemon), and so may any package that runs edwind as a service.
 # server/node_modules is edwind-deps (pi-ai for the model layer), linked in, never the checkout's own.
@@ -44,7 +44,7 @@ stdenv.mkDerivation {
     export EDWIND_BUILD=${builtins.substring 11 32 (toString src)}
     exec ${nodejs}/bin/node --disallow-code-generation-from-strings \
       --no-warnings=ExperimentalWarning --max-old-space-size="\$EDWIND_MEMORY_MIB" \
-      $out/share/edwin/server/main.mts "\$@"
+      $out/share/edwin/server/launch.mts "\$@"
     EOF
     chmod 555 $out/bin/edwind
     # edwin-front (server/front.mts): edwin-web and /edit on an origin of its own, for services.edwind.front.

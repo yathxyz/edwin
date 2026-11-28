@@ -10,6 +10,8 @@ export function agentEncoder({ tokenFile, steer }: AgentHubConfig): (message: Ou
     if (message.t === 'welcome')
       return encode({ ...message, caps: { ...(isObj(message.caps) ? message.caps : {}), agentHub: { steer: steer === true } } });
     if (message.t === 'error' && typeof message.msg === 'string') return encode({ ...message, msg: redact(message.msg) });
+    if (message.t === 'bootstrap-init' && typeof message.userInitError === 'string')
+      return encode({ ...message, userInitError: redact(message.userInitError) });
     if (message.t === 'msg' && (message.level === 'warn' || message.level === 'error') && typeof message.text === 'string')
       return encode({ ...message, text: redact(message.text) });
     if (message.t === 'result') {
