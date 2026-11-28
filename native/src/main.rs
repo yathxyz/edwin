@@ -16,6 +16,7 @@ mod gui;
 mod module_tests;
 mod modules;
 mod natives;
+mod program;
 mod snapshot;
 mod sources;
 mod sys;
@@ -291,6 +292,7 @@ fn run() -> i32 {
     let scope = &mut v8::HandleScope::new(isolate);
     let context = v8::Context::new(scope, Default::default());
     let scope = &mut v8::ContextScope::new(scope, context);
+    let _programs = program::CancelOnExit;
     let fresh: &[&str] = &[
         "native/prelude",
         "native/host-native",

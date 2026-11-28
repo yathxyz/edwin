@@ -13,6 +13,9 @@ mod modules;
 #[path = "src/natives.rs"]
 mod natives;
 #[allow(dead_code)]
+#[path = "src/program.rs"]
+mod program;
+#[allow(dead_code)]
 #[path = "src/snapshot.rs"]
 mod snapshot;
 #[allow(dead_code)]

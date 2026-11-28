@@ -1,12 +1,12 @@
 //! __n: what the JavaScript host gets from Rust. Files throw JS errors with the system's message; reading a
 //! missing file gives null, as host.files.read promises.
 
-use crate::{bridge, sources, sys};
 use crate::modules::{module_load, module_path, module_suffix};
+use crate::{bridge, program, sources, sys};
 use std::cell::{Cell, OnceCell};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 thread_local! {
     static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
@@ -588,6 +588,101 @@ fn args(
     rv.set(argv.into());
 }
 
+/* ---------- standalone argv programs ---------- */
+fn program_start(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let name = arg_str(scope, &args, 0);
+    let Ok(array) = v8::Local::<v8::Array>::try_from(args.get(1)) else {
+        return throw(scope, "program arguments must be an array");
+    };
+    let mut argv = Vec::with_capacity(array.length() as usize);
+    for i in 0..array.length() {
+        let Some(value) = array.get_index(scope, i) else {
+            return; // the array access already threw
+        };
+        if !value.is_string() {
+            return throw(scope, "program arguments must be strings");
+        }
+        argv.push(value.to_rust_string_lossy(scope));
+    }
+    let input = (!args.get(2).is_null()).then(|| arg_str(scope, &args, 2));
+    let Some(ms) = args.get(3).number_value(scope) else {
+        return;
+    };
+    if !ms.is_finite() || ms < 0.0 {
+        return throw(scope, "program timeout must be a finite nonnegative number");
+    }
+    match program::start(name, argv, input, Duration::from_millis(ms.ceil() as u64)) {
+        Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
+        Err(err) => throw(scope, &sys_msg(&err)),
+    }
+}
+
+fn set_text(scope: &mut v8::HandleScope, obj: v8::Local<v8::Object>, key: &str, text: &str) {
+    let value = v8::String::new(scope, text).unwrap();
+    set(scope, obj, key, value.into());
+}
+
+fn program_poll(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    let Some(update) = program::poll(id) else {
+        return rv.set(v8::null(scope).into());
+    };
+    let obj = v8::Object::new(scope);
+    match std::str::from_utf8(&update.stdout) {
+        Ok(text) => set_text(scope, obj, "stdout", text),
+        Err(_) => {
+            set_text(scope, obj, "stdout", &String::from_utf8_lossy(&update.stdout));
+            let invalid = v8::Boolean::new(scope, true).into();
+            set(scope, obj, "stdoutInvalidUtf8", invalid);
+        }
+    }
+    set_text(scope, obj, "stderr", &String::from_utf8_lossy(&update.stderr));
+    if let Some(outcome) = update.status {
+        use program::Status;
+        let status = match outcome {
+            Status::Exited(code) => {
+                if let Some(code) = code {
+                    let value = v8::Integer::new(scope, code).into();
+                    set(scope, obj, "code", value);
+                }
+                "exited"
+            }
+            Status::Missing(err) => {
+                set_text(scope, obj, "error", &sys_msg(&err));
+                "missing"
+            }
+            Status::Timeout => "timeout",
+            Status::Cancelled => "cancelled",
+            Status::Error(err) => {
+                set_text(scope, obj, "error", &sys_msg(&err));
+                "error"
+            }
+        };
+        set_text(scope, obj, "status", status);
+        let truncated = v8::Boolean::new(scope, update.stdout_truncated).into();
+        set(scope, obj, "stdoutTruncated", truncated);
+    }
+    rv.set(obj.into());
+}
+
+fn program_cancel(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    if let Some(id) = args.get(0).uint32_value(scope) {
+        program::cancel(id);
+    }
+}
+
 /// Every native, by its name on __n. The startup snapshot refers to them by their place in this list, so the
 /// binary that made it and the one that restores it must agree: both are built from this file. (A macro, as
 /// V8 wants each callback as its own zero-sized function item, not a function pointer.)
@@ -600,7 +695,8 @@ macro_rules! natives {
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,
             "guiDraw" gui_draw, "guiAction" gui_action, "guiClipboard" gui_clipboard, "client" client, "edwind" edwind,
-            "windows" windows, "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load
+            "windows" windows, "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load,
+            "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel
         )
     };
 }

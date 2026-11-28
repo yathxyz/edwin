@@ -105,6 +105,56 @@ the app-local MSVC runtime. `edwind.cmd` uses the packaged `server/` (with produ
 `src/` (with stripped JavaScript) and `scm/`. It needs Node 22.19.0 or newer on `PATH` (Node 24 is used
 in CI), and takes the usual `--config` argument. Node is not included.
 
+## Brain: notes and tasks
+
+Edwin's Brain features require the **`brain` command-line client**. Install it on the desktop's
+`PATH`; the pinned nixpkgs does not package it, and the Windows archive does not include it.
+The standalone editor and desktop clients of a local daemon launch it on the desktop, not in
+edwind. Plain `edwin.exe` works without starting Node or edwind. Windows needs a real `.exe`
+(not a `.cmd` or `.bat` file); a Python installation can use `python.exe` as the executable:
+
+```scheme
+(require 'brain)
+(set! brain-program '("C:/Program Files/Python/python.exe" "-X" "utf8" "C:/Brain/brain_cli.py"))
+;; Or a single executable, with no quoting around spaces inside the string:
+;; (set! brain-program "C:/Program Files/Brain/brain.exe")
+(set! brain-timeout 15)                 ; seconds; login gets at least five minutes
+(set! brain-note-tags '("private"))     ; use a hiding tag your Brain identity can write
+```
+
+`M-x brain-login` delegates browser sign-in to Brain and streams its URL and prompts into
+`*brain login*`. Sign-in output stays in that buffer, not the echo area or `*Messages*`.
+Open the URL in a browser if Brain doesn't open it. If your client requires
+typed terminal input, run `brain login` in an external terminal. Use `M-x brain-whoami` to see
+the active identity and clearance and `M-x brain-logout` to sign out. These commands require a
+Brain client that supports the respective subcommand. Edwin does not configure a service URL,
+store tokens or issue Brain HTTP requests on this path.
+
+Edwin cancels a CLI search when its input is superseded. JSON replies with truncated or invalid
+UTF-8 stdout are refused. A non-authentication timeout includes a short stderr excerpt, if any.
+
+`SPC n r f` finds and opens nodes, `SPC n r i` inserts links, and `SPC n r b` shows backlinks.
+`M-x brain-new-note` opens a fileless Markdown draft; saving creates or updates the held note.
+`SPC m a` opens the agenda or open tasks, `SPC o` captures a task, and `M-x brain-task-add` adds
+one directly. The agenda and capture keys are unchanged. CLI note creation uses `brain-note-tags`:
+no tags by default, which leaves a note open to all Brain clients. The CLI's interactive `new`
+defaults and edwind's `noteTags` do not apply to `add note`.
+
+**Legacy transport.** Browser frames and desktop clients attached by SSH still use the daemon's
+existing `brain.readCredential`, `brain.taskCredential` and `brain.notesCredential` settings.
+SSH edwind supplies Scheme config and image entries; those must not start programs on the desktop.
+For a local daemon, `(set! brain-program #f)` selects its static credentials for data commands.
+If the default `brain` is missing, an attached desktop also tries the old daemon path. A custom
+executable that is missing, a sign-in failure, a timeout or a refusal does not switch credentials.
+The note projector is unchanged.
+
+**CLI gaps.** `search` and `recent` replace title completion; they don't offer the daemon's
+partial-title/alias ranking or matching path annotations. `tasks` has no offset, so the CLI
+open-task list shows up to 200 rows and marks a full page. `changes --json` does not return
+the cursor on an empty response, so CLI agendas refresh with `r` or after an Edwin write.
+Title/alias completion, task pagination and pushed agenda updates remain available on the
+legacy transport.
+
 ## Host-supplied folds
 
 `Ed.setBufferFolds(buffer, ranges)` replaces the closed folds in every window on that buffer, including
@@ -144,7 +194,7 @@ build a block index.
 | Path | What |
 | --- | --- |
 | `src/*.js` | the editor, in the order `index.html` loads it: `scheme` `runtime` `text` `editor-core` `editor-prims` `evil-core` `pool` `complete` `extras` `stack` `ai` `evil-ex` `org` `markdown` `dired` `brain` `agent-sessions` `agent-transcript` `agent-prompts` `ot` `sync` `display` |
-| `scm/*.scm` | the shipped Scheme configuration (`emacs`, `evil`, `org`, `ai`, `init`, and `notes-syntax`, `address`, `markdown`, `babel` through `require`), fetched by `index.html` and the console from `scm/` |
+| `scm/*.scm` | the shipped Scheme configuration (`emacs`, `evil`, `org`, `ai`, `init`, and `notes-syntax`, `address`, `markdown`, `babel`, `brain` through `require`), fetched by `index.html` and the console from `scm/` |
 | `index.html` | the page: styles and the script tags. It loads `src/*.js` and fetches `scm/*.scm` relative to itself, so serving this directory runs it, and a published copy keeps the `src/` and `scm/` paths |
 | `src/host-browser.ts`, `src/host-node.cts` | the host layer (R4.1): storage, the shipped Scheme, page attributes, suspend, clipboard, scheduling. The core reaches the page only through it and through frame objects |
 | `test/headless.mts` | loads and boots the editor in Node on `host-node.cts` (no page objects exist in the process) and drives it with keys |

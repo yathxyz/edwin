@@ -129,8 +129,7 @@
 ;; SPC, then the group letter, as in init-evil.el; pause after SPC to see
 ;; what comes next.  Edwin adds groups of its own where they do not
 ;; collide: w windows, t toggles, b buffers, f files, h help, m eval.
-;; brain-*, dailies-*, org-id-get-create and the gptel commands come from
-;; brain.ts, org.ts and ai.scm.  Normal and Visual state only, as
+;; Brain, Org and gptel commands come from their shipped modules.  Normal and Visual state only, as
 ;; general.el's :states; after an operator SPC is a motion again (d SPC).
 (evil-define-key '(normal visual) 'global
   ;; files and buffers

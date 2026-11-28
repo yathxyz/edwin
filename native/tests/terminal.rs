@@ -801,6 +801,382 @@ fn the_user_init_runs_and_settings_persist() {
     assert_eq!(read(d.join("p.txt")), "a\nb\nd\n");
 }
 
+/// A local CLI with a space in its name. Keep the argv and stdin as seen by the process, not as displayed by
+/// Edwin. The fixture makes no network requests.
+fn brain_fixture(name: &str, init: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = workdir(name);
+    std::fs::create_dir_all(d.join("config/edwin")).unwrap();
+    std::fs::write(d.join("config/edwin/init.scm"), init).unwrap();
+    let bin = d.join("fixture brain");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > argv
+wait_with_helper() {
+  read -r stat < "/proc/$$/stat"
+  printf '%s\n' "$stat" > direct.stat
+  sleep 30 &
+  helper=$!
+  read -r stat < "/proc/$helper/stat"
+  printf '%s\n' "$stat" > helper.stat
+  printf '%s\n' 'fixture was waiting' >&2
+  wait "$helper"
+}
+case "$1" in
+  "fixed words") [ "$2" = "--fixed" ]; shift 2 ;;
+  signed-out|signed-out-auth) printf '%s\n' 'brain: not signed in; run `brain login`' >&2; exit 1 ;;
+  refused) printf '%s\n' 'brain: fixture scope denied' >&2; exit 1 ;;
+  untranslated) printf '%s\n' 'This is not JSON'; exit 0 ;;
+  truncated)
+    [ "$2" = --json ] && [ "$3" = whoami ] || exit 2
+    json='{"actor_name":"Fixture User","trust":"owner"}'
+    padding=$((4194304 - ${#json}))
+    printf '%s' "$json"
+    printf "%${padding}s" ''
+    printf '%s' 'extra bytes'
+    exit 0 ;;
+  invalid-utf8)
+    [ "$2" = --json ] && [ "$3" = whoami ] || exit 2
+    printf '{"actor_name":"Bad \377","trust":"owner"}\n'
+    exit 0 ;;
+  slow-task)
+    [ "$2" = --json ] && [ "$3" = task ] && [ "$4" = add ] || exit 2
+    wait_with_helper
+    exit 0 ;;
+  slow-login)
+    [ "$2" = login ] || exit 2
+    wait_with_helper
+    exit 0 ;;
+  failed-login)
+    [ "$2" = login ] || exit 2
+    printf '%s\n' 'https://example.invalid/private-brain-sign-in'
+    exit 1 ;;
+esac
+if [ "$1" = --json ]; then shift; fi
+case "$1" in
+  whoami)
+    printf '%s\n' '{"actor_name":"Fixture User","trust":"owner"}' ;;
+  recent)
+    printf '%s\n' '{"results":[]}' ;;
+  search)
+    case "$*" in
+      *' -- old') wait_with_helper ;;
+      *' -- older') printf '%s\n' '{"results":[{"id":"fixture","kind":"note","title":"older fixture result"}]}' ;;
+      *) exit 2 ;;
+    esac ;;
+  task)
+    [ "$2" = add ]
+    cat > body
+    printf '%s\n' '{"id":"fixture-task","revision":1,"number":42,"title":"-title with spaces","tags":[]}' ;;
+  login)
+    printf '%s\n' 'https://example.invalid/brain-sign-in'
+    polls=0
+    while [ ! -f finish-login ]; do
+      [ "$polls" -lt 15 ]
+      polls=$((polls + 1))
+      sleep 1
+    done
+    : > login-finished
+    printf '%s\n' 'Signed in to brain.' >&2 ;;
+  *)
+    printf 'Unexpected command: %s\n' "$*" >&2; exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    d
+}
+
+#[test]
+fn brain_cli_passes_literal_argv_and_utf8_stdin() {
+    let d = brain_fixture(
+        "brain-argv",
+        r#"(set! brain-program "./fixture brain")
+(define-command (test-write-whoami)
+  (with-current-buffer "*brain whoami*" (write-region #f #f "whoami.out")))
+(define-command (test-add-task)
+  (set! brain-program '("./fixture brain" "fixed words" "--fixed"))
+  (brain-task-add "-title with spaces" "\n  café 🦉\nline two\r\n\n"))
+(define-key global-map "C-x B" 'brain-whoami)
+(define-key global-map "C-x W" 'test-write-whoami)
+(define-key global-map "C-x T" 'test-add-task)
+"#,
+    );
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready().keys("\x18B").keys("\x18W");
+    t.wait_for(0, b"Wrote whoami.out");
+    assert_eq!(
+        read(d.join("whoami.out")).trim_end(),
+        "{\n  \"actor_name\": \"Fixture User\",\n  \"trust\": \"owner\"\n}"
+    );
+    assert_eq!(read(d.join("argv")), "--json\nwhoami\n");
+    let from = t.out.len();
+    t.keys("\x18T");
+    t.wait_for(from, b"task:42 added");
+    assert_eq!(
+        read(d.join("argv")),
+        "fixed words\n--fixed\n--json\ntask\nadd\n--body-file=-\n--\n-title with spaces\n"
+    );
+    assert_eq!(
+        std::fs::read(d.join("body")).unwrap().as_slice(),
+        "\n  café 🦉\nline two\r\n\n".as_bytes()
+    );
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn brain_cli_reports_actionable_failures() {
+    let d = brain_fixture(
+        "brain-errors",
+        r#"(define-command (test-brain-error mode)
+  (interactive "sMode: ")
+  (set! brain-program (if (string=? mode "missing")
+                         "./missing brain" (list "./fixture brain" mode)))
+  (if (member mode '("missing" "signed-out" "refused"))
+      (brain-task-add "fixture task")
+      (brain-whoami)))
+(define-key global-map "C-x B" 'test-brain-error)
+"#,
+    );
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready().resize(132, 24);
+    for (mode, expected) in [
+        ("missing", "brain-program"),
+        ("signed-out", "not signed in"),
+        ("signed-out-auth", "Not signed in. Run M-x brain-login."),
+        ("refused", "fixture scope denied"),
+        ("untranslated", "invalid JSON"),
+        ("truncated", "stdout was truncated"),
+        ("invalid-utf8", "stdout is not valid UTF-8"),
+    ] {
+        let from = t.out.len();
+        t.keys("\x18B").keys(&format!("{mode}\r"));
+        t.wait_for(from, expected.as_bytes());
+        if mode == "signed-out" {
+            t.wait_for(from, b"M-x brain-login");
+        } else if mode == "signed-out-auth" {
+            assert!(!contains(&t.out[from..], b"brain: not signed in"));
+        }
+    }
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn brain_cli_login_displays_url_before_the_process_exits() {
+    let d = brain_fixture(
+        "brain-login",
+        "(define-key global-map \"C-x B\" 'brain-login)\n",
+    );
+    std::os::unix::fs::symlink("fixture brain", d.join("brain")).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(d.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+    )
+    .unwrap();
+    let mut t = Pty::spawn(&d, &["-nw"], &[("PATH", path.to_str().unwrap())]);
+    t.ready().keys("\x18B");
+    t.wait_for(0, b"https://example.invalid/brain-sign-in");
+    assert!(!d.join("login-finished").exists());
+    std::fs::write(d.join("finish-login"), "").unwrap();
+    t.wait_for(0, b"Signed in to brain.");
+    assert!(d.join("login-finished").exists());
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn brain_cli_failed_login_keeps_url_out_of_messages_and_echo() {
+    let d = brain_fixture(
+        "brain-login-failed",
+        r#"(set! brain-program '("./fixture brain" "failed-login"))
+(define-command (test-write-login-buffers)
+  (with-current-buffer "*brain login*" (write-region #f #f "login.out"))
+  (with-current-buffer "*Messages*" (write-region #f #f "messages.out")))
+(define-key global-map "C-x B" 'brain-login)
+(define-key global-map "C-x W" 'test-write-login-buffers)
+"#,
+    );
+    let url = "https://example.invalid/private-brain-sign-in";
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready();
+    // One text row hides the URL in the login buffer; the echo row is still visible.
+    let from = t.out.len();
+    t.resize(132, 3);
+    t.wait_for(from, b"\x1b[?2026l");
+    let from = t.out.len();
+    t.keys("\x18B");
+    t.wait_for(from, b"Brain login failed");
+    assert!(!contains(&t.out[from..], url.as_bytes()), "URL echoed");
+    let from = t.out.len();
+    t.keys("\x18W");
+    t.wait_for(from, b"messages.out");
+    assert!(read(d.join("login.out")).contains(url));
+    let messages = read(d.join("messages.out"));
+    assert!(messages.contains("Brain login failed"));
+    assert!(!messages.contains(url), "URL logged in *Messages*");
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+// The fixture records /proc stat before it waits, so polling does not depend on the reader
+// getting scheduled before the timeout. Start time distinguishes the process from a reused PID.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+struct BrainFixturePid {
+    pid: libc::pid_t,
+    start: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl BrainFixturePid {
+    fn parse(stat: &str) -> Option<(Self, u8)> {
+        let (head, fields) = stat.rsplit_once(") ")?;
+        let (pid, _) = head.split_once(" (")?;
+        let mut fields = fields.split_ascii_whitespace();
+        let state = fields.next()?.as_bytes()[0];
+        let start = fields.nth(18)?.parse().ok()?; // /proc stat field 22
+        Some((
+            Self {
+                pid: pid.parse().ok()?,
+                start,
+            },
+            state,
+        ))
+    }
+
+    fn state(&self) -> Option<u8> {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.pid)).ok()?;
+        let (process, state) = Self::parse(&stat)?;
+        (process == *self).then_some(state)
+    }
+
+    fn assert_stopped(&self) {
+        let end = Instant::now() + Duration::from_secs(3);
+        // Orphans may remain as zombies until the system's reaper gets to them.
+        while !matches!(self.state(), None | Some(b'Z')) {
+            assert!(Instant::now() < end, "{self:?} is still running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct BrainFixtureGroup(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl BrainFixtureGroup {
+    fn recorded(&self, name: &str) -> Option<BrainFixturePid> {
+        let stat = std::fs::read_to_string(self.0.join(name)).ok()?;
+        BrainFixturePid::parse(stat.strip_suffix('\n')?).map(|(p, _)| p)
+    }
+
+    fn started(&self, t: &mut Pty) -> [BrainFixturePid; 2] {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let (Some(direct), Some(helper)) =
+                (self.recorded("direct.stat"), self.recorded("helper.stat"))
+            {
+                return [direct, helper];
+            }
+            assert!(
+                Instant::now() < end && t.status.is_none(),
+                "Brain fixture did not start both processes; screen tail: {:?}",
+                tail(&t.out)
+            );
+            t.pump(20);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for BrainFixtureGroup {
+    fn drop(&mut self) {
+        for name in ["direct.stat", "helper.stat"] {
+            if let Some(p) = self.recorded(name) {
+                if !matches!(p.state(), None | Some(b'Z')) {
+                    // SAFETY: the recorded fixture process is still present.
+                    unsafe { libc::kill(p.pid, libc::SIGKILL) };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn brain_cli_timeout_reaps_the_program_and_kills_its_helper() {
+    let d = brain_fixture(
+        "brain-timeout-group",
+        r#"(set! brain-program '("./fixture brain" "slow-task"))
+(set! brain-timeout 2)
+(define-command (test-add-task) (brain-task-add "fixture task"))
+(define-key global-map "C-x B" 'test-add-task)
+"#,
+    );
+    let group = BrainFixtureGroup(d.clone());
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready().resize(132, 24);
+    let from = t.out.len();
+    t.keys("\x18B");
+    let [direct, helper] = group.started(&mut t);
+    t.wait_for(from, b"timed out");
+    assert_eq!(direct.state(), None, "Brain CLI not reaped at timeout");
+    t.wait_for(from, b"fixture was waiting");
+    helper.assert_stopped();
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn brain_cli_editor_exit_kills_login_and_its_helper() {
+    let d = brain_fixture(
+        "brain-exit-group",
+        r#"(set! brain-program '("./fixture brain" "slow-login"))
+(define-key global-map "C-x B" 'brain-login)
+"#,
+    );
+    let group = BrainFixtureGroup(d.clone());
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready().keys("\x18B");
+    let [direct, helper] = group.started(&mut t);
+    // Terminal signals can exit while the login command is still awaiting its result.
+    t.signal(libc::SIGTERM);
+    assert_eq!(t.exit(), 143);
+    direct.assert_stopped();
+    helper.assert_stopped();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn brain_cli_new_search_retires_the_superseded_search() {
+    let d = brain_fixture(
+        "brain-superseded-search",
+        r#"(set! brain-program "./fixture brain")
+(define-key global-map "C-x B" 'brain-node-find)
+"#,
+    );
+    let group = BrainFixtureGroup(d.clone());
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready().keys("\x18B");
+    t.wait_for(0, b"Node:");
+    t.keys("old");
+    let [direct, helper] = group.started(&mut t);
+    let from = t.out.len();
+    t.keys("er");
+    t.wait_for(from, b"fixture result");
+    direct.assert_stopped();
+    helper.assert_stopped();
+    t.signal(libc::SIGTERM);
+    assert_eq!(t.exit(), 143);
+}
+
 /// edwin is the editor on its own, as emacs is: an edwind answering on $EDWIN_SOCKET and on the user's socket is
 /// not asked, the note is the disk's file, and the user's own init.scm runs.
 #[test]
