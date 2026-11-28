@@ -228,6 +228,13 @@ function scheduleReconnect() {
   if (sync.reconnectTimer.unref) sync.reconnectTimer.unref();
 }
 function close() { sync.closing = true; if (sync.reconnectTimer) clearTimeout(sync.reconnectTimer); if (sync.sock) { try { sync.sock.close!(); } catch (e) { /* closing */ } } }
+function failBootstrap(message: string) {
+  bootstrap?.reject(new Error(message));
+  bootstrap = undefined;
+  close();
+  sync.sock = null; sync.sockOpen = false;
+  setState('offline');
+}
 
 /* ---------- messages from edwind ---------- */
 function onLine(text: string) {
@@ -264,6 +271,10 @@ function dispatch(msg: SyncServerMsg) {
   }
 }
 function onWelcome(msg: SyncWelcomeMsg) {
+  if (bootstrap && msg.caps.bootstrap !== true) {
+    failBootstrap('This edwind does not support frame bootstrap. Upgrade edwind to match this frame.');
+    return;
+  }
   const previousAgent = sync.welcome?.caps.agentHub;
   sync.welcome = msg;
   if (sync.epoch && (msg.imageEpoch !== sync.epoch || previousAgent?.steer !== msg.caps.agentHub?.steer)) {

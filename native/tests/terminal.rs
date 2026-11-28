@@ -907,6 +907,7 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
 
 const TEST_WELCOME_MS: u64 = 500;
 const WELCOME: &[u8] = b"{\"t\":\"welcome\",\"proto\":1,\"build\":\"test\",\"boot\":\"boot\",\"imageEpoch\":\"epoch\",\"gen\":0,\"caps\":{}}\n";
+const FRAME_WELCOME: &[u8] = b"{\"t\":\"welcome\",\"proto\":1,\"build\":\"test\",\"boot\":\"boot\",\"imageEpoch\":\"epoch\",\"gen\":0,\"caps\":{\"bootstrap\":true}}\n";
 
 fn accept_peer(listener: &UnixListener) -> BufReader<UnixStream> {
     let mut fd = libc::pollfd {
@@ -1012,7 +1013,7 @@ fn edwinclient_reports_close_before_welcome() {
 #[test]
 fn frame_answers_ping_after_welcome_deadline() {
     let (mut t, _listener, mut peer) = hello("welcome-frame", false);
-    peer.get_mut().write_all(WELCOME).unwrap();
+    peer.get_mut().write_all(FRAME_WELCOME).unwrap();
     // Leave the streamed bootstrap incomplete past the welcome deadline.
     peer.get_mut()
         .write_all(b"{\"t\":\"bootstrap-init\",\"userInit\":null}\n")
@@ -1043,7 +1044,7 @@ fn eval_prints_result_after_welcome_deadline() {
 #[test]
 fn frame_reconnects_when_welcome_is_immediately_followed_by_close() {
     let (_t, listener, mut peer) = hello("welcome-reconnect", false);
-    peer.get_mut().write_all(WELCOME).unwrap();
+    peer.get_mut().write_all(FRAME_WELCOME).unwrap();
     drop(peer);
     expect_message(&mut accept_peer(&listener), "\"t\":\"hello\"");
 }

@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { makeDir, startEdwind, stopEdwind, EditClient, EDWIN, transport } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild, ClientOptions, FakeSocket } from './edit-client.mts';
@@ -17,7 +18,7 @@ type EdwinCore = any; // any: Edwin's core (src) is outside this program's types
 type Batch = { seq: number; base: number; ops: EditOp[] };
 
 const require = createRequire(import.meta.url);
-const { createHost, loadEdwin, memoryStorage } = require('../src/host-node.cts');
+const { createHost, loadEdwin, memoryStorage, coreSource, FILES } = require('../src/host-node.cts');
 const OT = require('../src/ot.ts') as OTModule;
 
 let dir: TestDir, child: EdwindChild, Ed: EdwinCore, E: EdwinCore, L: EdwinCore, sync: EdwinCore;
@@ -33,6 +34,36 @@ const type = (s: string) => feed([...s].map(ch => (ch === ' ' ? 'SPC' : ch === '
 const show = (b: EdwinCore) => { Ed.setWindowBuffer(b); E.current = b; };
 const messages = () => Ed.getBuffer('*Messages*').text;
 async function serverText(id: string) { const c = await client(); const o = await c.open(id); c.close(); return o.text; }
+
+function freshFrame() {
+  const ctx = vm.createContext({ console, performance, queueMicrotask, setTimeout, clearTimeout, TextEncoder, TextDecoder, EdHost: createHost({ workers: false }) });
+  for (const name of FILES) {
+    const { text, filename } = coreSource(name);
+    vm.runInContext(text, ctx, { filename });
+  }
+  return ctx;
+}
+
+test('a legacy welcome rejects boot instead of leaving an online, unready frame', { timeout: 3000 }, async () => {
+  const { Ed } = freshFrame();
+  const states: string[] = [];
+  let closed = false;
+  const ws: FakeSocket = {
+    onopen: null, onclose: null, onmessage: null, onerror: null,
+    send(data) {
+      assert.equal(JSON.parse(data).t, 'hello');
+      queueMicrotask(() => ws.onmessage!({ data: JSON.stringify({ t: 'welcome', proto: 1, imageEpoch: 'old', boot: 'old', caps: {} }) }));
+    },
+    close() { closed = true; },
+  };
+  Ed.sync.on('state', (s: string) => states.push(s));
+  const boot = Ed.bootServed({ transport: () => ws });
+  ws.onopen!();
+  await assert.rejects(boot, /edwind does not support frame bootstrap/i);
+  assert.equal(closed, true);
+  assert.equal(Ed.sync.state, 'offline');
+  assert.ok(!states.includes('online'));
+});
 
 /* A second writer whose replica follows R7.12 (the ot-sim Client over a real socket). */
 class Writer {
