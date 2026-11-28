@@ -54,6 +54,8 @@ The first profile found 290–382 ms for the local lexer on an 8.73 million UTF-
 
 Four workers cut elapsed time by 46% versus synchronous lexing. One worker improves input latency, not throughput; transfers, initial rope construction, GC and scheduling still cost time. These measurements exclude terminal output and GUI paint.
 
+Native terminal check (five paired PTYs, terminal-only release binaries): send `:e large.scm` and an insert in the same input batch, then wait for the inserted text in the terminal output. Median fell from 591 ms in `a3323bd1f3` to 83 ms with workers. This includes synchronous file open and drawing; the headless numbers above measure the lex workload separately.
+
 ## Stages and measurements
 
 1. Make the existing pool demand-driven; implement the V8 native transport. Test the same Scheme values on both hosts, measure cold first request, warm no-op and incremental RSS. Keep a separate worker startup snapshot only if its measured improvement repays build/blob cost; do not restore the editor snapshot in workers.
@@ -64,6 +66,8 @@ Four workers cut elapsed time by 46% versus synchronous lexing. One worker impro
 ### First pool measurement
 
 Three fresh Node 24.20.0 processes loaded the checkout (including in-process TS stripping). The first no-op Scheme future took 79–83 ms and brought RSS up by 33.7–33.9 MiB (process-wide marginal RSS, including worker startup and parsing). The mean of 50 warm no-op requests was 0.053–0.095 ms. A boot with no requests starts zero pool workers. These are cold/warm end-to-end costs, not measures of V8 isolate allocation alone.
+
+Five paired native PTYs on the same host: idle anonymous RSS medians were 16.44 MiB before and 16.46 MiB after, with zero workers. Total RSS was 45.30 versus 45.74 MiB. The first trivial future took 47–61 ms from key press through terminal echo (median 51 ms); the median warmed echo was 5 ms. The process gained about 16 MiB RSS after one worker and 20 trivial futures. Native workers load the small Scheme base from source rather than restoring the editor snapshot; there is no separate worker snapshot.
 
 ### Fixed-work Scheme benchmark
 
@@ -80,6 +84,8 @@ Three fresh Node 24.20.0 processes loaded the checkout (including in-process TS 
 - Warm round trips with one worker: 0.11 ms for a ping, 0.22 ms for a scalar echo, 12.0 ms for a 512-row nested list/vector, and 11.7 ms for 2.74 M UTF-16 code units of mixed text. After its first request the worker added about 34 MiB RSS; the startup request in the larger matrix took 206–264 ms. The after-workload RSS of the eight-worker process was 652 MiB, including V8 heaps, compiled code and payloads; idle requests don't prepay this.
 - The zero-work eight-job batch minus direct `map` is the fixed overhead column. The idealized break-even is 2.1–3.2 ms of serial CPU for 2–8 warmed workers, absent payload costs. In the sweep, 2 and 8 workers first beat every higher tested serial point at about 6 ms of serial work; 4 first did so at 96 ms (previous sample 13 ms). There is no universal cut-off. Group cheap work and amortize cold start and any large copies separately.
 - `node test/threads-bench.mts --commands ../original-checkout` compared three pairs of fresh processes against `a3323bd1f3`. Median of process medians for ordinary insert/backspace and model redisplay: 0.561 ms versus 0.594 ms before; the run distributions overlap. One second after boot the new owner was at 122–124 MiB RSS with zero workers; the original was at 272–303 MiB with 4–5 ready and 5–6 already started. Neither runtime modifies the evaluator hot path.
+
+Verification: Node pool (30 cases), daemon Lisp scheduler (20), browser standalone/row offsets (7), strict TypeScript for all three projects, and the native PTY test (restored and cold editor boots, typed edit during a spinning worker, and cancellation). `nix flake check --no-build --offline` evaluated successfully. The full offline build could not reach the suites after the pinned Nix bootstrap's TinyCC source failed its fixed-output hash check.
 
 ### Next
 
