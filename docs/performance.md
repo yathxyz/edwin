@@ -142,3 +142,20 @@ The cold tail crossed 150 ms, so the daemon keeps one worker ready in the backgr
 grows the pool up to the existing limit. After 30 seconds with no queued, running, starting or
 broadcast work, the surplus exits; a new worker replays the broadcast log and rebuilds its mirrors
 and caches on demand. Browser workers keep their existing startup policy.
+
+## Served frame attach
+
+Same Node harness and fixture as above. Five interleaved before/after pairs, with one warm worker
+on both sides. Wall time starts at Unix-socket connect and ends at `Ed.bootServed` returning ready;
+bytes are UTF-8 NDJSON in **both directions**, including newlines, through that point. Local core
+loading, the subsequent file open, paint, and the first help/completion request are not timed.
+
+| Attach | Before | After |
+|---|---:|---:|
+| Median wall time | 25.98 ms | 2.90 ms |
+| Median wire bytes | 240,753 | 5,658 |
+| Request/response exchanges, including hello | 6 | 1 |
+
+The hello response streams init, image replay and shared variables in order, then stub signatures and
+notes completion state. Reconnect still resumes from the frame's image generation. Stub calls still
+signal `server-only`; help or an annotation fetches the server-only docstrings once per frame.

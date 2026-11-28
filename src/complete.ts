@@ -117,7 +117,28 @@ function candidates(b: EdBuffer, prefix: string) {
 function open(b: EdBuffer, auto: boolean, min?: number) {
   const r = completionAt(b, min || 1);
   if (!r) { close(); return false; }
-  E.corfu = { start: r.p.start, prefix: r.p.text, cands: r.cs, index: 0, scroll: 0, auto };
+  const popup = E.corfu = { start: r.p.start, prefix: r.p.text, cands: r.cs, index: 0, scroll: 0, auto };
+  if (H.loadPrimitiveDocs && !r.p.file && Ed.isLisp(b)) {
+    for (const c of r.cs) {
+      if (!c.ann.startsWith('proc ')) continue;
+      const f = L.fnOrNull(L.intern(c.text));
+      const pending = f && H.loadPrimitiveDocs(f);
+      if (!pending) continue;
+      pending.then(() => {
+        if (E.corfu !== popup) return;
+        let changed = false;
+        for (const item of popup.cands) {
+          if (!item.ann.startsWith('proc ')) continue;
+          const proc = L.fnOrNull(L.intern(item.text));
+          if (proc?.where !== 'server' || !proc.doc) continue;
+          const ann = 'proc ' + proc.doc.split('\n')[0];
+          if (ann !== item.ann) { item.ann = ann; changed = true; }
+        }
+        if (changed) { popup.cands = popup.cands.slice(); Ed.scheduleRender(); }
+      });
+      break;
+    }
+  }
   return true;
 }
 function close() { E.corfu = null; }

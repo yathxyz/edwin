@@ -20,6 +20,8 @@ type SyncCondition = { condition: string; report: string; restarts?: unknown[]; 
 type SyncAnchor = { id: string; pos: number; label?: string };
 type SyncMeta = { file: string | null; mode: string; modified: boolean; readOnly: string | boolean; saved: number; diskChanged: string | null; eol: 'lf' | 'crlf'; anchors: SyncAnchor[]; locals: Record<string, unknown>; ver: number };
 type SyncWelcomeMsg = { t: 'welcome'; proto: number; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> & { agentHub?: { steer: boolean } } };
+type SyncBootstrapInitMsg = { t: 'bootstrap-init'; userInit: string | null };
+type SyncBootstrapReadyMsg = { t: 'bootstrap-ready'; stubs: [string, string][]; candidates: string[]; notesRoot: string | null };
 type SyncPingMsg = { t: 'ping' | 'pong'; rid?: string };
 type SyncErrorMsg = { t: 'error'; code: string; msg: string; rid?: string; buf?: string; seq?: number; [k: string]: unknown };
 type SyncResultMsg = { t: 'result'; rid?: string; value?: unknown; error?: SyncCondition; msg?: string; out?: string };
@@ -39,7 +41,7 @@ type SyncVarMsg = { t: 'var'; name: string; value: unknown };
 type SyncAskMsg = { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown };
 /* A task changed in brain (edwind's brain-tasks-follow; brain.ts asks for it and listens). */
 type SyncTasksMsg = { t: 'tasks' };
-type SyncServerMsg = SyncWelcomeMsg | SyncPingMsg | SyncErrorMsg | SyncResultMsg | SyncOpenedMsg | SyncSnapMsg | SyncChunkMsg | SyncMetaMsg | SyncMovedMsg
+type SyncServerMsg = SyncWelcomeMsg | SyncBootstrapInitMsg | SyncBootstrapReadyMsg | SyncPingMsg | SyncErrorMsg | SyncResultMsg | SyncOpenedMsg | SyncSnapMsg | SyncChunkMsg | SyncMetaMsg | SyncMovedMsg
   | SyncKilledMsg | SyncAckMsg | SyncEditsMsg | SyncSelMsg | SyncEchoMsg | SyncDisplayMsg | SyncImageMsg | SyncVarMsg | SyncAskMsg | SyncTasksMsg;
 /* a message to edwind */
 type SyncOut = { t: string; [k: string]: unknown };
@@ -173,6 +175,8 @@ const sync: SyncClient = {
   on(ev, fn) { let l = this.listeners.get(ev); if (!l) this.listeners.set(ev, l = []); l.push(fn); return () => { const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); }; },
   emit(ev, ...args) { const l = this.listeners.get(ev); let handled = false; if (l) for (const fn of l.slice()) { try { if (fn(...args) === true) handled = true; } catch (e) { console.error(e); } } return handled; },
 };
+let bootstrap: PromiseWithResolvers<void> | undefined;
+let initApplied = false;
 const newRid = () => 'f' + (++sync.ridN);
 function setState(s: string) { if (sync.state === s) return; sync.state = s; sync.emit('state', s); statusChanged(); }
 function statusChanged() { for (const f of E.frames) Ed.frameEvent('status', f); Ed.scheduleRender(); }
@@ -200,7 +204,11 @@ function connect() {
   let s: EdTransport;
   try { s = sync.transport!(); } catch (e) { scheduleReconnect(); return; }
   sync.sock = s; sync.sockOpen = false;
-  s.onopen = () => { if (sync.sock !== s) return; sync.sockOpen = true; send({ t: 'hello', proto: 1, cid: sync.cid, kind: 'frame', device: sync.device, caps: {} }); };
+  s.onopen = () => {
+    if (sync.sock !== s) return;
+    sync.sockOpen = true;
+    send({ t: 'hello', proto: 1, cid: sync.cid, kind: 'frame', device: sync.device, caps: bootstrap ? { bootstrap: sync.gen } : {} });
+  };
   s.onmessage = ev => { if (sync.sock === s) onLine(typeof ev === 'string' ? ev : ev.data); };
   s.onclose = () => onClose(s);
   s.onerror = () => { /* onclose follows */ };
@@ -231,6 +239,8 @@ function onLine(text: string) {
 function dispatch(msg: SyncServerMsg) {
   switch (msg.t) {
     case 'welcome': return onWelcome(msg);
+    case 'bootstrap-init': return applyUserInit(msg.userInit);
+    case 'bootstrap-ready': return finishBootstrap(msg);
     case 'ping': return void send({ t: 'pong', rid: msg.rid });
     case 'pong': return;
     case 'error': return onError(msg);
@@ -265,7 +275,7 @@ function onWelcome(msg: SyncWelcomeMsg) {
   sync.epoch = msg.imageEpoch; sync.boot = msg.boot; sync.backoff = BACKOFF_MIN;
   setState('online');
   for (const b of sync.buffers.values()) sendOpen(b);
-  if (!first) imageQuery(sync.gen).catch(() => {});
+  if (!first && !bootstrap) imageQuery(sync.gen).catch(() => {});
   if (sync.firstWelcome) { const r = sync.firstWelcome; sync.firstWelcome = null; r(msg); }
 }
 function sendOpen(b: SyncBuffer, opts: { snap?: boolean } = {}) {
@@ -937,18 +947,50 @@ function memoryStorage(): EdHostStorage {
   const map = new Map<string, string>();
   return { get: k => (map.has(k) ? map.get(k)! : null), set: (k, v) => { map.set(k, String(v)); return true; }, remove: k => { map.delete(k); }, keys: () => [...map.keys()] };
 }
-/* Primitives the registry marks server-only exist here as stubs that signal server-only (R4.30). */
-function defineStubs(registry: unknown) {
-  if (!Array.isArray(registry)) return 0;
-  let n = 0;
-  for (const p of registry as ({ where?: unknown; name?: unknown; args?: string; doc?: string } | null)[]) {
-    if (!p || p.where !== 'server' || typeof p.name !== 'string' || p.name === '%image-server?') continue;
-    if (L.get(p.name) !== undefined) continue;
-    const name = p.name;
-    const f = L.D<SchemeProcedure>(name, p.args || '', `${p.doc || ''} (runs in edwind only)`.trim(), () => signal('server-only', name, `runs in edwind: declare the command (:where 'server)`));
-    f.where = 'server'; n++;
+/* A server-only stub must be callable (and signal with its hint) without fetching help. */
+const SERVER_DOC_SUFFIX = '(runs in edwind only)';
+let undocumentedStubs: Map<string, SchemeProcedure> | undefined;
+let loadingDocs: Promise<void> | undefined;
+function defineStubs(entries: SyncBootstrapReadyMsg['stubs']) {
+  const stubs = new Map<string, SchemeProcedure>();
+  for (const [name, args] of entries) {
+    if (L.get(name) !== undefined) continue;
+    const f = L.D<SchemeProcedure>(name, args, SERVER_DOC_SUFFIX, () => signal('server-only', name, `runs in edwind: declare the command (:where 'server)`));
+    f.where = 'server'; stubs.set(name, f);
   }
-  return n;
+  if (stubs.size) undocumentedStubs = stubs;
+}
+function loadPrimitiveDocs(f: SchemeProcedure) {
+  if (!undocumentedStubs || undocumentedStubs.get(f.procName ?? '') !== f || f.doc !== SERVER_DOC_SUFFIX) return;
+  if (!loadingDocs) loadingDocs = call({ cmd: 'primitive-docs', ctx: {} }).then(r => {
+    if (!Array.isArray(r.value)) return; // offline: a later help or completion can try again
+    for (const [name, doc] of r.value as [string, string][]) {
+      const stub = undocumentedStubs!.get(name);
+      if (stub?.doc === SERVER_DOC_SUFFIX && doc) stub.doc = `${doc} ${SERVER_DOC_SUFFIX}`;
+    }
+    undocumentedStubs = undefined;
+    H.loadPrimitiveDocs = undefined;
+    Ed.scheduleRender();
+  }).finally(() => { loadingDocs = undefined; });
+  return loadingDocs;
+}
+function applyUserInit(text: string | null) {
+  if (!bootstrap || initApplied) return;
+  initApplied = true;
+  if (sync.welcome?.caps.agentHub) Ed.installAgentSessions(sync.welcome.caps.agentHub.steer === true);
+  if (text?.trim()) { try { for (const f of L.readAll(text)) { L.resetOps(); L.ev(f); } } catch (e) { Ed.message(`Error in ~/.config/edwin/init.scm: ${Ed.errorText(e)}`); } }
+}
+function finishBootstrap(msg: SyncBootstrapReadyMsg) {
+  if (!bootstrap) return;
+  defineStubs(msg.stubs);
+  if (undocumentedStubs) H.loadPrimitiveDocs = loadPrimitiveDocs;
+  L.set('wiki-candidates', listOf(msg.candidates));
+  if (typeof msg.notesRoot === 'string') L.set('notes-directory', msg.notesRoot);
+  const op = L.get('open-page'); if (typeof op === 'function') L.set('wiki-follow-function', op);
+  L.set('resolve-ref-function', L.D('%sync-resolve-ref', 'address', 'The text an ((ADDRESS)) shows, from the server\'s notes index (R10.4): cached; #f while the answer is on its way.', ([a]: SchemeValue[]) => resolveRef(String(a))));
+  const { resolve } = bootstrap; bootstrap = undefined;
+  sync.ready = true; sync.emit('ready');
+  resolve();
 }
 async function bootServed({ sources, transport, device, cid, pending }: { sources?: Record<string, string>; transport?: () => EdTransport; device?: string; cid?: string; pending?: unknown } = {}) {
   if (sync.booted) throw new Error('Ed.bootServed was already called');
@@ -968,19 +1010,9 @@ async function bootServed({ sources, transport, device, cid, pending }: { source
   Ed.hooks.revertShared = revertShared as (b: EdBuffer) => unknown;
   Ed.hooks.killShared = b => closeBuffer(b as SyncBuffer);
   if (pending) importPending(pending as (SyncPending | null)[]);
-  await start({ transport, device, cid });
-  if (sync.welcome?.caps.agentHub) Ed.installAgentSessions(sync.welcome.caps.agentHub.steer === true);
-  const ui = await call({ cmd: 'user-init' });
-  if (ui && typeof ui.value === 'string' && ui.value.trim()) { try { for (const f of L.readAll(ui.value)) { L.resetOps(); L.ev(f); } } catch (e) { Ed.message(`Error in ~/.config/edwin/init.scm: ${Ed.errorText(e)}`); } }
-  await imageQuery(0);
-  const prims = await call({ cmd: 'primitives' });
-  if (prims && prims.value) defineStubs(prims.value);
-  await refreshCandidates();
-  const info = await call({ cmd: 'notes-info' });
-  if (info && info.value && typeof (info.value as { root?: unknown }).root === 'string') L.set('notes-directory', (info.value as { root: string }).root);
-  const op = L.get('open-page'); if (typeof op === 'function') L.set('wiki-follow-function', op);
-  L.set('resolve-ref-function', L.D('%sync-resolve-ref', 'address', 'The text an ((ADDRESS)) shows, from the server\'s notes index (R10.4): cached; #f while the answer is on its way.', ([a]: SchemeValue[]) => resolveRef(String(a))));
-  sync.ready = true; sync.emit('ready');
+  const { promise } = bootstrap = Promise.withResolvers<void>();
+  start({ transport, device, cid });
+  await promise;
   return sync as SyncClient & EdSyncApi;
 }
 async function refreshCandidates() {

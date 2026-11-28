@@ -694,7 +694,13 @@ function describeFn(sym: SchemeValue) {
   if (f.procName && f.procName !== name) out = `${name} is an alias for ‘${f.procName}’.\n\n` + out;
   return out;
 }
-CMD('describe-function', 'aDescribe function: ', 'FUNCTION', 'Show the documentation of FUNCTION.', ([s]) => { helpBuffer(describeFn(s)); return false; });
+function showFunctionHelp(sym: SchemeValue, heading = '') {
+  const f = L.fnOrNull(sym);
+  const pending = f && Ed.hooks.loadPrimitiveDocs?.(f);
+  if (pending) return pending.then(() => { helpBuffer(heading + describeFn(sym)); return false; });
+  helpBuffer(heading + describeFn(sym)); return false;
+}
+CMD('describe-function', 'aDescribe function: ', 'FUNCTION', 'Show the documentation of FUNCTION.', ([s]) => showFunctionHelp(s));
 CMD('describe-variable', 'vDescribe variable: ', 'VARIABLE', 'Show the value and documentation of VARIABLE.', ([s]) => {
   let v: SchemeValue; try { v = L.get((s as SchemeSym).name); } catch (e) { v = undefined; }
   helpBuffer(`${(s as SchemeSym).name}’s value is ${v === undefined ? 'unbound' : pr(v, true)}\n\n${L.S.gdoc.get((s as SchemeSym).name) || 'Not documented as a variable.'}\n`); return false;
@@ -702,8 +708,7 @@ CMD('describe-variable', 'vDescribe variable: ', 'VARIABLE', 'Show the value and
 CMD('describe-key', 'kDescribe key: ', 'KEY', 'Show which command KEY runs, with its documentation.', ([k]) => {
   const d = Ed.lookupKey(k as string, E.win!);
   if (d === undefined || d === Ed.PREFIX) { Ed.message(`${k} is undefined`); return false; }
-  helpBuffer(`${k} runs the command ${L.cmdName(d)} (found in ${keyOwner(k as string)}).\n\n` + describeFn(d));
-  return false;
+  return showFunctionHelp(d, `${k} runs the command ${L.cmdName(d)} (found in ${keyOwner(k as string)}).\n\n`);
 });
 CMD('describe-key-briefly', 'kDescribe key briefly: ', 'KEY', 'Show which command KEY runs in the echo area.', ([k]) => {
   const d = Ed.lookupKey(k as string, E.win!); Ed.message(d === undefined || d === Ed.PREFIX ? `${k} is undefined` : `${k} runs the command ${pr(d)}`); return false;

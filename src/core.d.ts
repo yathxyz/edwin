@@ -1415,6 +1415,7 @@ interface EdHooks {
   modeStatus?: ((b: EdBuffer, frame?: EdFrameState) => string) | null;
   statusKey?: (() => string) | null;
   serverCommand?: ((name: string, f?: SchemeProcedure) => unknown) | null;
+  loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
   evalServer?: ((text: string, opts?: { insert?: 'inline' | 'line' | null; buf?: EdBuffer; done?: string }) => boolean) | null;
   visit?: ((name: string) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
   saveShared?: ((b: EdBuffer) => boolean) | null;

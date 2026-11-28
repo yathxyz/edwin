@@ -166,6 +166,8 @@ export type ClientMessage = HelloMsg | PingMsg | PongMsg | OpenMsg | CloseMsg | 
 
 /* Server → client. */
 export interface WelcomeMsg { t: 'welcome'; proto: number; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> }
+export interface BootstrapInitMsg { t: 'bootstrap-init'; userInit: string | null }
+export interface BootstrapReadyMsg { t: 'bootstrap-ready'; stubs: [string, string][]; candidates: string[]; notesRoot: string | null }
 export interface ErrorMsg { t: 'error'; code: ErrorCode; msg: string; rid?: string; buf?: string; seq?: number; [k: string]: unknown }
 export type ResultMsg = { t: 'result'; rid?: string } & ({ value: unknown; error?: never; msg?: string; out?: string } | { error: Condition; value?: never; msg?: string; out?: string });
 export interface OpenedMsg { t: 'opened'; rid?: string; buf: string; ver: number }
@@ -185,6 +187,6 @@ export interface NotesMsg { t: 'notes'; gen: number }
 /* A task changed in brain (brain.mts, brain-tasks-follow): that one did, and nothing of which or how. */
 export interface TasksMsg { t: 'tasks' }
 export interface AskMsg { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown }
-export type ServerMessage = WelcomeMsg | ErrorMsg | PingMsg | PongMsg | ResultMsg | OpenedMsg | SnapMsg | ChunkMsg | MetaMsg | MovedMsg | KilledMsg | AckMsg | EditsMsg | SelOutMsg | EchoMsg | DisplayMsg | ImageMsg | VarMsg | NotesMsg | TasksMsg | AskMsg;
+export type ServerMessage = WelcomeMsg | BootstrapInitMsg | BootstrapReadyMsg | ErrorMsg | PingMsg | PongMsg | ResultMsg | OpenedMsg | SnapMsg | ChunkMsg | MetaMsg | MovedMsg | KilledMsg | AckMsg | EditsMsg | SelOutMsg | EchoMsg | DisplayMsg | ImageMsg | VarMsg | NotesMsg | TasksMsg | AskMsg;
 /* What Client.send takes: a §7 message, or a module's own (sample.text, …). */
 export type OutMessage = ServerMessage | WireMessage;

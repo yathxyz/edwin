@@ -1013,7 +1013,10 @@ fn edwinclient_reports_close_before_welcome() {
 fn frame_answers_ping_after_welcome_deadline() {
     let (mut t, _listener, mut peer) = hello("welcome-frame", false);
     peer.get_mut().write_all(WELCOME).unwrap();
-    expect_message(&mut peer, "\"t\":\"call\"");
+    // Leave the streamed bootstrap incomplete past the welcome deadline.
+    peer.get_mut()
+        .write_all(b"{\"t\":\"bootstrap-init\",\"userInit\":null}\n")
+        .unwrap();
     t.pump(TEST_WELCOME_MS + 100);
     assert_eq!(t.status, None, "{:?}", tail(&t.out));
     peer.get_mut()

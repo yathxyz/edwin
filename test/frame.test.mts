@@ -21,6 +21,7 @@ const { createHost, loadEdwin, memoryStorage } = require('../src/host-node.cts')
 const OT = require('../src/ot.ts') as OTModule;
 
 let dir: TestDir, child: EdwindChild, Ed: EdwinCore, E: EdwinCore, L: EdwinCore, sync: EdwinCore;
+let primitiveDocRequests = 0;
 const note = (name: string, text: string) => { fs.writeFileSync(path.join(dir.dirs.notes, name), text); return name; };
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 async function until(pred: () => unknown, what = 'condition', ms = 8000) { const t0 = Date.now(); while (!pred()) { if (Date.now() - t0 > ms) throw new Error(`timeout waiting for ${what}`); await sleep(10); } }
@@ -77,7 +78,12 @@ before(async () => {
   child = await startEdwind(dir);
   const host = createHost({ storage: memoryStorage(), workers: false });
   Ed = loadEdwin(host); E = Ed.E; L = (globalThis as unknown as { L: EdwinCore }).L;
-  sync = await Ed.bootServed({ transport: transport(dir.cfg.socket), device: 'frame-test' });
+  const dial = transport(dir.cfg.socket);
+  sync = await Ed.bootServed({ device: 'frame-test', transport: () => {
+    const ws = dial(), send = ws.send;
+    ws.send = (text: string) => { if (JSON.parse(text).cmd === 'primitive-docs') primitiveDocRequests++; send(text); };
+    return ws;
+  } });
   await Ed.whenIdle();
 });
 after(async () => { if (sync) sync.shutdown(); if (child) await stopEdwind(child); });
@@ -460,6 +466,15 @@ test('R4.30 server-only primitives are stubs that signal server-only with a hint
   try { L.evalText('(anchor-add! "x" 1)'); } catch (e) { err = e; }
   assert.ok(err && err.kind === 'server-only', String(err));
   assert.match(String(err.message), /runs in edwind/);
+  assert.equal(primitiveDocRequests, 0, 'boot and the stub invocation did not fetch help');
+  await L.call('describe-function', [L.intern('anchor-add!')]);
+  const help = Ed.getBuffer('*Help*').text;
+  assert.match(help, /Add a shared anchor to BUFFER.*\(runs in edwind only\)/);
+  assert.match(help, /\(anchor-add! BUFFER POS &optional LABEL ID\)/);
+  assert.equal(primitiveDocRequests, 1);
+  await L.call('describe-function', [L.intern('anchor-remove!')]);
+  assert.match(Ed.getBuffer('*Help*').text, /Remove the shared anchor ID from BUFFER/);
+  assert.equal(primitiveDocRequests, 1);
 });
 
 test('presence: another writer\'s sel is recorded per buffer with a colour and label', async () => {
