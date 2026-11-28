@@ -71,6 +71,30 @@ need not change the console buffer size. CI requires console logic unit tests an
 ConPTY smoke test separately. Shell suspend/resume, general process signal handling, SSH transport, and
 starting edwind through Edwin are not supported on Windows.
 
+### Releasing for Windows
+
+The Windows release version is `[package].version` in `native/Cargo.toml`. Update it and refresh
+`native/Cargo.lock` before pushing `vVERSION`. The tag must match. The **Windows release** workflow also
+accepts `VERSION` (without `v`) on manual dispatch, which builds the artifacts but never publishes a release.
+The archive's `VERSION` file carries that version; `edwin.exe --version` still reports the desktop
+milestone (`edwin DT3`).
+
+To build and package locally on Windows x64, use PowerShell 7.4+, Node 24, stable MSVC Rust and the Visual
+Studio x64 C++ build tools (including their redistributable files). From the repository root:
+
+```powershell
+npm ci --prefix server --omit=dev --ignore-scripts --no-bin-links
+node tools/strip.mts --in-place src native/js
+cargo build --manifest-path native/Cargo.toml --locked --target x86_64-pc-windows-msvc --release --features gui
+./tools/package-windows.ps1 -OutputDirectory ../edwin-windows
+```
+
+Scoop downloads `edwin-VERSION-windows-x64.zip` from `vVERSION`; its `.sha256` companion contains only the
+lowercase digest. The editor embeds its V8 snapshot, ICU data and shipped sources; the archive includes
+the app-local MSVC runtime. `edwind.cmd` uses the packaged `server/` (with production `node_modules`),
+`src/` (with stripped JavaScript) and `scm/`. It needs Node 22.19.0 or newer on `PATH` (Node 24 is used
+in CI), and takes the usual `--config` argument. Node is not included.
+
 ## Host-supplied folds
 
 `Ed.setBufferFolds(buffer, ranges)` replaces the closed folds in every window on that buffer, including
