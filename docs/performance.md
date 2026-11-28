@@ -140,7 +140,8 @@ a local `call` to its result: `(future-wait (thread-run (lambda () (if (in-threa
 
 The cold tail crossed 150 ms, so the daemon keeps one worker ready in the background. Unserved work
 grows the pool up to the existing limit. After 30 seconds with no queued, running, starting or
-broadcast work, the surplus exits; a new worker replays the broadcast log and rebuilds its mirrors
+broadcast work, surplus workers exit unless they have run Scheme jobs or initialized a
+`define-thread-local` binding. A new worker replays the broadcast log and rebuilds its mirrors
 and caches on demand. Browser workers keep their existing startup policy.
 
 ## Served frame attach

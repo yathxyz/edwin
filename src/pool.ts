@@ -105,6 +105,7 @@ interface PoolSlot {
   /* the definitions it holds ('g:' globals, 'm:' macros, 'r:' record types) by the value shipped */
   have: Map<string, unknown>;
   names: Set<string> | null; macros: Set<string> | null;
+  ranScheme: boolean;
   lastUse: number; crashes: number[]; dead: boolean; retired: boolean; bootFails: number; withScheme: boolean;
 }
 interface PoolJob {
@@ -459,8 +460,13 @@ function updateRefs() {
       retireTimer = undefined;
       if (hasWork()) return;
       let keep = NODE_WARM_WORKERS;
-      for (const s of slots) if (s && s.w && keep-- <= 0) retire(s);
-      lastSlotFor.clear();
+      for (const s of slots) {
+        if (!s?.w || keep-- > 0) continue;
+        // `define-thread-local` initializes every Scheme worker; arbitrary Scheme jobs can also
+        // leave globals or mutate objects that a subsequent job will see. Neither is a cache.
+        if (!s.ranScheme && !(s.scheme && threadLocal.size)) retire(s);
+      }
+      for (const [key, k] of lastSlotFor) if (!slots[k]?.w) lastSlotFor.delete(key);
     }, WORKER_IDLE_MS);
     retireTimer.unref?.();
   }
@@ -506,7 +512,7 @@ const idle = (f: () => void) => Ed.host.idle(f);
 
 function mkSlot(k: number): PoolSlot {
   return { k, w: null, url: null, ready: false, scheme: false, busy: null, gen: 0, mirrors: new Map(), meta: new Map(), have: new Map(), names: null, macros: null,
-    lastUse: 0, crashes: [], dead: false, retired: false, bootFails: 0, withScheme: hasScheme && schemeState !== 'no' };
+    ranScheme: false, lastUse: 0, crashes: [], dead: false, retired: false, bootFails: 0, withScheme: hasScheme && schemeState !== 'no' };
 }
 const aliveCount = () => slots.reduce((n, s) => n + (s && s.ready ? 1 : 0), 0);
 const isOk = () => canWorkers && !gaveUp;
@@ -520,6 +526,7 @@ function spawn(k: number) {
   catch (e) { s.dead = true; checkDead(); return s; }
   spawning++;
   s.w = w; s.ready = false; s.scheme = false; s.mirrors = new Map(); s.have = new Map(); s.busy = null;
+  s.ranScheme = false;
   w.onmessage = ev => { if (s.w === w) onMessage(s, ev.data); };
   w.onerror = ev => { if (ev && ev.preventDefault) ev.preventDefault(); if (s.w === w) onError(s, ev); };
   try { w.postMessage({ t: 'init', k, size, broadcast: broadcastLog.map(x => x.enc) }); } catch (e) { /* reported by onerror */ }
@@ -816,6 +823,7 @@ function dispatch(s: PoolSlot, job: PoolJob) {
   if (job.future) job.future.status = 'running';
   try { s.w!.postMessage(msg, job.transfer || []); }
   catch (e) { rejectJob(job, mkErr('job-error', 'cannot send the job to a thread: ' + e.message)); return; }
+  if (job.kind === 'eval') s.ranScheme = true;
   updateRefs();
   const ms = job.timeout ? (job.kind === 'eval' ? job.timeout + 1000 : job.timeout) : 0;
   if (ms) job.timer = setTimeout(() => { if (pending.get(job.req) === job) terminateSlot(s, 'thread-timeout', 'the job ran for more than ' + Math.round(ms / 1000) + ' s', false); }, ms);

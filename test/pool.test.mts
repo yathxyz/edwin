@@ -280,3 +280,22 @@ test('createHost: the worker switch, the job table and the thread factory are th
   assert.ok(h.jobs!.localOnly.has('subst'));
   assert.equal(h.workerCount, workerCount());
 });
+
+test('idle retirement keeps Scheme state on the slot, but releases a cache-only worker', { timeout: 5000 }, async t => {
+  const size = P.size, stateful = size, cacheOnly = size + 1;
+  P.setSize(size + 2);
+  t.after(() => P.setSize(size));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await ed.eval(`(thread-eval '(define idle-private-value 42) :worker ${stateful})`);
+  const grep = { args: { source: 'test', flags: 'g', max: 10 }, worker: cacheOnly };
+  assert.equal((await P.map('grep', [{ text: 'test' }], grep))[0].hits[0], 0);
+  t.mock.timers.tick(30000);
+  assert.ok(!P._slots[cacheOnly].ready, 'an idle cache-only worker was retired');
+  assert.equal(await ed.eval(`(thread-eval '(+ idle-private-value 0) :worker ${stateful})`), 42);
+
+  ed.eval('(define-thread-local idle-thread-id (thread-id))');
+  await P.map('grep', [{ text: 'test' }], grep);
+  t.mock.timers.tick(30000);
+  assert.ok(P._slots[cacheOnly].ready, 'a new Scheme worker initializes the thread-local even before its first Scheme job');
+  assert.equal(await ed.eval(`(thread-eval '(+ idle-thread-id 0) :worker ${cacheOnly})`), cacheOnly);
+});
