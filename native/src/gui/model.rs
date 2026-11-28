@@ -15,6 +15,52 @@ pub struct Model {
     pub cursor: Option<Cursor>,
     pub ghosts: Vec<Pt>,
     pub presence: Vec<Presence>,
+    pub windows: Vec<Pane>,
+    pub motion: Motion,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+pub(super) struct Motion {
+    pub(super) enabled: bool,
+    pub(super) cursor: f32,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Self { enabled: true, cursor: 80.0 }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Pane {
+    pub(super) id: u32,
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) w: i32,
+    pub(super) h: i32,
+    pub(super) buffer: String,
+}
+
+impl Model {
+    pub(super) fn cursor_pane(&self, c: &Cursor) -> Option<&Pane> {
+        self.windows.iter().find(|p| {
+            c.x >= p.x && c.x < p.x + p.w && c.y >= p.y && c.y < p.y + p.h - 1
+        })
+    }
+
+    pub(super) fn same_cursor_space(&self, next: &Self) -> bool {
+        let (Some(c), Some(n)) = (&self.cursor, &next.cursor) else { return false };
+        if (self.cols, self.rows, self.focused) != (next.cols, next.rows, next.focused) {
+            return false;
+        }
+        match (self.cursor_pane(c), next.cursor_pane(n)) {
+            (Some(a), Some(b)) => (a.id, a.x, a.y, a.w, a.h, &a.buffer) ==
+                (b.id, b.x, b.y, b.w, b.h, &b.buffer),
+            (None, None) => c.y == n.y, // minibuffer
+            _ => false,
+        }
+    }
 }
 
 #[derive(Deserialize, Default, Clone)]

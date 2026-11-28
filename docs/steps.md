@@ -965,6 +965,14 @@ in the terminal; with no terminal either it exits with status 1.
   `EDWIN_LINE_HEIGHT`). The font is `EDWIN_FONT` ("Iosevka 12", "Iosevka" or "12"), else the first of JetBrains Mono
   (the page's), its Nerd Font build, DejaVu Sans Mono and Liberation Mono, at 10.5 points; characters the font lacks
   fall back to the system's fonts (CJK, emoji in colour). `--geometry=COLSxROWS` sets the first size (100x36).
+- **Cursor motion.** Within a pane the cursor eases between cells and shapes in 80 ms. Long jumps leave a short
+  trailing stretch; one- or two-cell Insert steps snap. Switching panes, changing the grid, and leaving the
+  editor for the minibuffer snap to the new cursor. Only the native window animates. In `init.scm`,
+  `(set! gui-motion #f)` disables all motion and `(set! gui-cursor-duration 0)` disables just the cursor
+  (durations are in milliseconds, capped at 1000). Windows and GNOME (when `gsettings` is available) read
+  the system's animation preference at launch.
+  To dump timed cursor frames using the existing offscreen renderer, run from `native/`:
+  `EDWIN_TEST_MOTION_DUMP=/tmp/edwin-frames cargo test --release --bin edwin cursor_motion_draws -- --nocapture`.
 - **Events.** Keys arrive as the page's keydown does (key, code, modifiers) and are named by the core's own
   `Ed.keyName`, so a key means in the window what it means on the page. An input method's preedit is drawn at the
   cursor and its commit inserted as typed text. Mouse, wheel, focus and resize are `Ed.display.input` events, as in

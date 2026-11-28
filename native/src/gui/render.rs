@@ -2,6 +2,7 @@
 //! order they stack; glyphs come from an atlas texture filled as characters first appear.
 
 use super::model::{self, cells, Model, Rgba};
+use super::motion::CursorFrame;
 use super::text::{self, Text};
 use cosmic_text::CacheKey;
 use std::collections::HashMap;
@@ -20,9 +21,12 @@ pub struct Inst {
 const RECT: u32 = 0;
 const MASK: u32 = 1;
 const COLOR: u32 = 2;
+const CURSOR_MASK: u32 = 3;
+const TRAIL: u32 = 4;
+const CURSOR_QUADS: usize = 5; // trail + four sides in a hollow cursor
 
 const SHADER: &str = r#"
-struct Globals { screen: vec2<f32>, atlas: vec2<f32> };
+struct Globals { screen: vec2<f32>, atlas: vec2<f32>, cursor_fg: vec4<f32> };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var tex: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
@@ -37,7 +41,10 @@ struct Out {
 };
 @vertex fn vs(i: In) -> Out {
   let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
-  let px = i.pos + corner * i.size;
+  var px = i.pos + corner * i.size;
+  if (i.kind == 4u) {
+    px = i.pos + corner.x * i.size + corner.y * i.uv.xy;
+  }
   var o: Out;
   o.p = vec4<f32>(px.x / g.screen.x * 2.0 - 1.0, 1.0 - px.y / g.screen.y * 2.0, 0.0, 1.0);
   o.uv = (i.uv.xy + corner * i.uv.zw) / g.atlas;
@@ -46,9 +53,12 @@ struct Out {
   return o;
 }
 @fragment fn fs(o: Out) -> @location(0) vec4<f32> {
-  if (o.kind == 0u) { return o.color; }
+  if (o.kind == 0u || o.kind == 4u) { return o.color; }
   let t = textureSampleLevel(tex, samp, o.uv, 0.0);
-  if (o.kind == 1u) { return vec4<f32>(o.color.rgb, o.color.a * t.a); }
+  if (o.kind == 1u || o.kind == 3u) {
+    let c = select(o.color, g.cursor_fg, o.kind == 3u && g.cursor_fg.a > 0.0);
+    return vec4<f32>(c.rgb, c.a * t.a);
+  }
   return t;
 }
 "#;
@@ -76,6 +86,13 @@ struct Atlas {
 
 struct Full;
 
+#[derive(Default)]
+struct Scene {
+    len: u32,
+    cursor_at: u32,
+    cursor_width: u32,
+}
+
 pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -86,6 +103,7 @@ pub struct Renderer {
     atlas: Atlas,
     insts: wgpu::Buffer,
     cap: u64,
+    scene: Option<Scene>,
     /// The target stores linear colours (an sRGB format): the model's sRGB colours are converted.
     linear: bool,
     /// Extra things to draw over the model: the input method's text being composed at the cursor.
@@ -111,7 +129,7 @@ impl Renderer {
         });
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -235,6 +253,7 @@ impl Renderer {
             atlas: Atlas::default(),
             insts,
             cap,
+            scene: None,
             linear: format.is_srgb(),
             preedit: String::new(),
         }
@@ -336,10 +355,11 @@ impl Renderer {
         text: &mut Text,
         pad: f32,
         scale: f32,
-    ) -> Result<Vec<Inst>, Full> {
+    ) -> Result<(Vec<Inst>, Scene), Full> {
         let (cw, ch) = (text.cell_w as f32, text.cell_h as f32);
         let line = scale.round().max(1.0);
-        let def = m.faces.first().cloned().unwrap_or_default();
+        let default = model::Face::default();
+        let def = m.faces.first().unwrap_or(&default);
         let def_fg = model::color(def.fg.as_deref()).unwrap_or([0.5, 0.5, 0.5, 1.0]);
         let def_bg = Self::background(m);
         let at = |x: f32, y: f32| (pad + x * cw, pad + y * ch);
@@ -354,21 +374,12 @@ impl Renderer {
         let (mut under, mut glyphs, mut over, mut top) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let cursor = m.cursor.as_ref();
-        let focused = m.focused;
-        let cur_color = cursor
-            .and_then(|c| model::color(c.color.as_deref()))
-            .unwrap_or(def_fg);
-        let shape = match cursor {
-            Some(_) if !focused => "hollow",
-            Some(c) => c.shape.as_str(),
-            None => "",
-        };
+        let mut cursor_w = 1;
         let on_cursor =
             |x: u32, y: usize| cursor.is_some_and(|c| c.x == x as i32 && c.y == y as i32);
-        let mut cursor_w = 1u32;
         for (y, row) in m.lines.iter().enumerate() {
             for seg in row {
-                let face = m.faces.get(seg.f).cloned().unwrap_or_else(|| def.clone());
+                let face = m.faces.get(seg.f).unwrap_or(def);
                 let fg = model::color(face.fg.as_deref()).unwrap_or(def_fg);
                 let bg = model::color(face.bg.as_deref()).unwrap_or(def_bg);
                 let (sx, sy) = at(seg.x as f32, y as f32);
@@ -385,14 +396,9 @@ impl Renderer {
                 } | if face.italic { text::ITALIC } else { 0 };
                 for (dx, s, cells_w) in cells(seg) {
                     let x = seg.x + dx;
-                    let mut color = fg;
-                    if on_cursor(x, y) {
+                    let on_cursor = on_cursor(x, y);
+                    if on_cursor {
                         cursor_w = cells_w;
-                        if shape == "box" {
-                            color = cursor
-                                .and_then(|c| model::color(c.fg.as_deref()))
-                                .unwrap_or(def_bg);
-                        }
                     }
                     if s.trim().is_empty() {
                         continue;
@@ -405,8 +411,8 @@ impl Renderer {
                                 pos: [gx + (g.x + e.left) as f32, gy + (g.y - e.top) as f32],
                                 size: [e.w as f32, e.h as f32],
                                 uv: [e.u as f32, e.v as f32, e.w as f32, e.h as f32],
-                                color: self.col(color),
-                                kind: if e.color { COLOR } else { MASK },
+                                color: self.col(fg),
+                                kind: if e.color { COLOR } else if on_cursor { CURSOR_MASK } else { MASK },
                                 _pad: [0; 3],
                             });
                         }
@@ -430,26 +436,6 @@ impl Renderer {
                         line,
                     );
                 }
-            }
-        }
-        if let Some(c) = cursor {
-            let (x, y) = at(c.x as f32, c.y as f32);
-            let w = cursor_w as f32 * cw;
-            let bar = (2.0 * scale).round().max(1.0);
-            match shape {
-                "box" => under.push(rect(self, x, y, w, ch, cur_color)),
-                "bar" => over.push(rect(self, x, y, bar, ch, cur_color)),
-                "hbar" => over.push(rect(self, x, y + ch - bar, w, bar, cur_color)),
-                "half" => under.push(rect(self, x, y + ch / 2.0, w, ch / 2.0, cur_color)),
-                _ => outline(
-                    &mut over,
-                    |a, b, cw2, ch2| rect(self, a, b, cw2, ch2, cur_color),
-                    x,
-                    y,
-                    w,
-                    ch,
-                    line,
-                ),
             }
         }
         for g in &m.ghosts {
@@ -531,11 +517,20 @@ impl Renderer {
             }
         }
         let mut all = under;
+        let cursor_at = all.len() as u32;
+        if cursor.is_some() {
+            all.resize(all.len() + CURSOR_QUADS, bytemuck::Zeroable::zeroed());
+        }
         all.append(&mut glyphs);
         all.append(&mut over);
         all.append(&mut top);
         all.append(&mut top_glyphs);
-        Ok(all)
+        let scene = Scene { len: all.len() as u32, cursor_at, cursor_width: cursor_w };
+        Ok((all, scene))
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.scene = None;
     }
 
     /// Draws M into TARGET, (W, H) pixels.
@@ -547,27 +542,45 @@ impl Renderer {
         (w, h): (u32, u32),
         pad: f32,
         scale: f32,
+        cursor: Option<&CursorFrame>,
     ) {
-        let insts = match self.scene(m, text, pad, scale) {
-            Ok(v) => v,
-            Err(Full) => {
-                // The atlas is full: start it again with this frame's glyphs only.
-                self.atlas = Atlas::default();
-                self.scene(m, text, pad, scale).unwrap_or_default()
+        if self.scene.is_none() {
+            let (insts, scene) = match self.scene(m, text, pad, scale) {
+                Ok(v) => v,
+                Err(Full) => {
+                    // The atlas is full: start it again with this frame's glyphs only.
+                    self.atlas = Atlas::default();
+                    self.scene(m, text, pad, scale).unwrap_or_default()
+                }
+            };
+            let n = insts.len() as u64;
+            if n > self.cap {
+                self.cap = n.next_power_of_two();
+                self.insts = Self::inst_buffer(&self.device, self.cap);
             }
-        };
-        let n = insts.len() as u64;
-        if n > self.cap {
-            self.cap = n.next_power_of_two();
-            self.insts = Self::inst_buffer(&self.device, self.cap);
+            if n > 0 {
+                self.queue.write_buffer(&self.insts, 0, bytemuck::cast_slice(&insts));
+            }
+            self.scene = Some(scene);
         }
-        if n > 0 {
-            self.queue
-                .write_buffer(&self.insts, 0, bytemuck::cast_slice(&insts));
+        let scene = self.scene.as_ref().unwrap();
+        let mut inverse = [0.0; 4];
+        if let (Some(f), Some(c)) = (cursor, &m.cursor) {
+            let color = model::color(c.color.as_deref())
+                .or_else(|| model::color(m.faces.first()?.fg.as_deref()))
+                .unwrap_or([0.5, 0.5, 0.5, 1.0]);
+            let quads = cursor_quads(f, text, pad, scale, scene.cursor_width as f32, self.col(color));
+            if f.end.is_none() && f.shape == [0.0; 4] {
+                inverse = self.col(model::color(c.fg.as_deref()).unwrap_or_else(|| Self::background(m)));
+            }
+            if scene.len != 0 {
+                self.queue.write_buffer(&self.insts, u64::from(scene.cursor_at) * std::mem::size_of::<Inst>() as u64,
+                    bytemuck::cast_slice(&quads));
+            }
         }
-        let g: [f32; 4] = [w as f32, h as f32, ATLAS as f32, ATLAS as f32];
-        self.queue
-            .write_buffer(&self.globals, 0, bytemuck::cast_slice(&g));
+        let g = [w as f32, h as f32, ATLAS as f32, ATLAS as f32, inverse[0], inverse[1], inverse[2], inverse[3]];
+        self.queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&g));
+        let n = u64::from(scene.len);
         let bg = self.col(Self::background(m));
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
@@ -604,6 +617,52 @@ impl Renderer {
         }
         self.queue.submit([enc.finish()]);
     }
+}
+
+fn cursor_quads(f: &CursorFrame, text: &Text, pad: f32, scale: f32, cells_w: f32, color: Rgba) -> [Inst; CURSOR_QUADS] {
+    let [cw, ch] = [text.cell_w as f32, text.cell_h as f32];
+    let [x, y] = [pad + f.head[0] * cw, pad + f.head[1] * ch];
+    let [bar, underline, half, hollow] = f.shape;
+    let stroke = (2.0 * scale).round().max(1.0);
+    let full_w = cells_w * cw;
+    let w = full_w + (stroke.min(full_w) - full_w) * bar;
+    let h = ch - (ch - stroke.min(ch)) * underline - ch * 0.5 * half;
+    let y = y + ch - h;
+    let rect = |pos, size, alpha| Inst {
+        pos, size, color: [color[0], color[1], color[2], alpha],
+        uv: [0.0; 4], kind: RECT, _pad: [0; 3],
+    };
+    let mut out = [bytemuck::Zeroable::zeroed(); CURSOR_QUADS];
+    let mut fill = if f.end.is_some() { 0.35 + 0.65 * (bar + underline) } else { 1.0 };
+    fill *= 1.0 - hollow;
+    out[0] = rect([x, y], [w, h], fill);
+    if hollow > 0.0 {
+        let t = scale.round().max(1.0).min(w / 2.0).min(h / 2.0);
+        out[1] = rect([x, y], [w, t], hollow);
+        out[2] = rect([x, y + h - t], [w, t], hollow);
+        out[3] = rect([x, y + t], [t, h - 2.0 * t], hollow);
+        out[4] = rect([x + w - t, y + t], [t, h - 2.0 * t], hollow);
+    } else {
+        let dx = (f.tail[0] - f.head[0]) * cw;
+        let dy = (f.tail[1] - f.head[1]) * ch;
+        let len = dx.hypot(dy);
+        // Cap the stretch, not the travel. Long jumps leave a short directional trail.
+        if len > cw {
+            let length = (len - cw).min(3.0 * cw.max(ch));
+            let [ux, uy] = [dx / len, dy / len];
+            let thickness = (0.45 * w.min(h)).max(1.0);
+            out[1] = Inst {
+                pos: [x + w / 2.0 + uy * thickness / 2.0, y + h / 2.0 - ux * thickness / 2.0],
+                size: [-uy * thickness, ux * thickness],
+                uv: [ux * length, uy * length, 0.0, 0.0],
+                kind: TRAIL,
+                color: [color[0], color[1], color[2], 0.28 * (length / cw).min(1.0)],
+                _pad: [0; 3],
+            };
+            out.swap(0, 1); // head over trail
+        }
+    }
+    out
 }
 
 /// Four lines of thickness T around the rectangle X, Y, W, H.
@@ -651,6 +710,18 @@ pub async fn device(
 /// Draws M offscreen at W x H and returns the pixels (RGBA, rows top to bottom): for tests.
 #[cfg(test)]
 pub fn render_rgba(m: &Model, text: &mut Text, w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let cursor = m.cursor.as_ref().map(|c| {
+        use super::motion::{CursorMotion, Shape};
+        let now = std::time::Instant::now();
+        CursorMotion::new([c.x as f32, c.y as f32], Shape::new(&c.shape, m.focused), now).frame(now)
+    });
+    render_rgba_cursor(m, text, w, h, cursor.as_ref())
+}
+
+#[cfg(test)]
+pub(super) fn render_rgba_cursor(
+    m: &Model, text: &mut Text, w: u32, h: u32, cursor: Option<&CursorFrame>,
+) -> Result<Vec<u8>, String> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let (_a, device, queue) = pollster::block_on(device(&instance, None))?;
@@ -671,7 +742,7 @@ pub fn render_rgba(m: &Model, text: &mut Text, w: u32, h: u32) -> Result<Vec<u8>
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
-    r.draw(m, text, &view, (w, h), 0.0, 1.0);
+    r.draw(m, text, &view, (w, h), 0.0, 1.0, cursor);
     let row = (4 * w).div_ceil(256) * 256;
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("readback"),

@@ -2268,6 +2268,7 @@ interface EdGuiScreen {
 }
 interface EdGuiApi {
   screen(): EdGuiScreen;
+  installSettings(): void;
   handle(json: string, frame: EdFrame, on: { close(): void; drop(path: string): void }): void;
   keydown(ev: { key: unknown; code?: unknown; ctrlKey?: unknown; altKey?: unknown; shiftKey?: unknown; metaKey?: unknown; altGraph?: unknown }): EdKeyEvent;
   withWidths(m: EdDisplayModel): EdDisplayModel;
