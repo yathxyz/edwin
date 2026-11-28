@@ -196,31 +196,45 @@ export class Buffers {
     return windows ? sb.file !== root && under(sb.file, root) : sb.file.startsWith(root + '/');
   }
 
-  /* ---------- start: reload what the index names (R8.4, R8.6) ---------- */
-  reload(skip?: (e: IndexEntry) => boolean): void {
+  /* ---------- start: reload journals; use the index for metadata (R8.4, R8.6) ---------- */
+  reload(skip?: (e: Pick<IndexEntry, 'id' | 'file'>) => boolean): void {
     for (const e of [...this.index.buffers.values()]) {
       if (skip?.(e)) continue;
-      try { this.reloadOne(e); }
+      try { this.reloadOne(e.jid, e); }
       catch (err) { this.log.error('reload', { jid: e.jid, id: e.id, error: err.message }); }
     }
+    /* A new journal can already contain acknowledged edits before the first index flush. Load those
+       journals too, without letting an old orphan replace a buffer recovered from the index. */
+    for (const f of fs.readdirSync(path.join(this.stateDir, 'buffers'), { withFileTypes: true })) {
+      if (!f.isFile() || !/^[a-f0-9]{24}\.jsonl$/.test(f.name)) continue;
+      const jid = f.name.slice(0, -6);
+      if (this.index.buffers.has(jid)) continue;
+      try {
+        const sb = this.reloadOne(jid, undefined, skip);
+        if (sb) this.index.set(sb.indexEntry());
+      } catch (err) { this.log.error('reload', { jid, error: err.message }); }
+    }
   }
-  reloadOne(e: IndexEntry): SBuf | undefined {
-    const jfile = jidPath(this.stateDir, e.jid, '.jsonl');
-    if (!fs.existsSync(jfile)) { this.index.delete(e.jid); return; }
+  private reloadOne(jid: string, e?: IndexEntry, skip?: (e: Pick<IndexEntry, 'id' | 'file'>) => boolean): SBuf | undefined {
+    const jfile = jidPath(this.stateDir, jid, '.jsonl');
+    if (e && !fs.existsSync(jfile)) { this.index.delete(jid); return; }
     /* Unload stale saved buffers: a header-only journal and no open for 7 days (R8.6). */
     const read = readJournal(jfile), { header, batches, mv, anchors, torn, count } = read;
+    if (!e && (header.jid !== jid || (!batches.length && !mv.length && !anchors && header.base.ver === 0))) return;
     /* The newest mv line names the current id, file and name (R8.1); compaction folds them into the header. */
     let last: { id: string; file?: string | null; name?: string } | null = mv.length ? mv[mv.length - 1] : null;
     /* A rename whose mv line never became durable (a crash right after it, or a full disk): the index, written
        at the rename, names the moved file. It wins only when the journal's file is gone and the index's is there. */
     const jfileOf = last && last.file !== undefined ? last.file : header.file;
     let mvLost = false;
-    if (jfileOf && e.file && e.file !== jfileOf && typeof e.id === 'string' && !fs.existsSync(jfileOf) && fs.existsSync(e.file)) {
+    if (jfileOf && e?.file && e.file !== jfileOf && typeof e.id === 'string' && !fs.existsSync(jfileOf) && fs.existsSync(e.file)) {
       last = { id: e.id, file: e.file, name: e.name || path.basename(e.file) }; mvLost = true;
     }
     const id = last ? last.id : header.id;
     let base: string | null = null, baseWhy = '';
-    const saved = jidPath(this.stateDir, e.jid, '.saved'), snap = jidPath(this.stateDir, e.jid, '.snap'), next = jidPath(this.stateDir, e.jid, SNAP_NEW);
+    const file = last && last.file !== undefined ? last.file : header.file;
+    if (!e && (skip?.({ id, file }) || this.byId.has(id) || (file && this.byFile(file)))) return;
+    const saved = jidPath(this.stateDir, jid, '.saved'), snap = jidPath(this.stateDir, jid, '.snap'), next = jidPath(this.stateDir, jid, SNAP_NEW);
     /* A compaction killed after its journal was in place left the snapshot of that journal in SNAP_NEW: it
        becomes the snapshot now, before a later compaction writes SNAP_NEW again. */
     for (const f of [snap, next, saved]) {
@@ -229,13 +243,13 @@ export class Buffers {
       if (sha256(t) === header.base.sha256) { base = t; if (f === next) promoteSnap(next, snap, this.log, header.id); break; }
       if (f !== next) baseWhy = `${path.basename(f)} does not match the journal base`;
     }
-    let file: string | null = last && last.file !== undefined ? last.file : header.file, eol: Eol = 'lf', disk: DiskState | null = null, savedText: string | null = null;
+    let eol: Eol = 'lf', disk: DiskState | null = null, savedText: string | null = null;
     if (file) {
       try { const r = readText(file); eol = r.eol; disk = diskState(r.stat); savedText = r.text; if (base === null && sha256(r.text) === header.base.sha256) base = r.text; }
       catch (err) { if (err.code !== 'no_buffer') baseWhy = `${file}: ${err.message}`; }
     }
     if (base === null && header.base.ver === 0 && !batches.length && header.base.sha256 === sha256('')) base = '';
-    const sb = this.create({ id, jid: e.jid, name: (last && last.name) || header.name, file, text: base ?? '', eol });
+    const sb = this.create({ id, jid, name: (last && last.name) || header.name, file, text: base ?? '', eol });
     sb.disk = disk;
     if (fs.existsSync(saved)) { const t = fs.readFileSync(saved, 'utf8'); sb.savedText = t; sb.savedHash = sha256(t); }
     else if (savedText !== null) { sb.savedText = savedText; sb.savedHash = sha256(savedText); }
@@ -259,7 +273,7 @@ export class Buffers {
     sb.journal.lines = count;   // every line on disk, anchors lines too, as appends count them
     if (mvLost) sb.journal.append({ t: 'mv', id: sb.id, file: sb.file, name: sb.name, at: Date.now() }).catch(err => this.log.error('reload', { buf: id, journal: err.code || err.message }));
     if (bad) { sb.setReadOnly(`journal replay failed: ${bad}`); this.log.error('reload', { buf: id, error: bad }); return sb; }
-    sb.lastOpen = e.lastOpen || Date.now();
+    sb.lastOpen = e?.lastOpen || Date.now();
     /* The file may have changed while edwind was down. */
     if (file) { this.watcher.add(sb); this.watcher.check(sb); }
     this.log.info('reload', { buf: id, ver: sb.ver, batches: batches.length });
@@ -357,10 +371,17 @@ export class Buffers {
   }
 
   /* ---------- open / close (§7.3) ---------- */
-  open(client: Client, msg: { buf: string }, { rid, since, create }: OpenOptions): void {
+  async open(client: Client, msg: { buf: string }, { rid, since, create }: OpenOptions): Promise<void> {
     const r = this.resolve(msg.buf, create);
     if ((r as Moved).moved) { client.send({ t: 'moved', buf: msg.buf, to: (r as Moved).moved }); return; }
     const sb = r as SBuf;
+    /* A resume can send a replay ack. Wait for the newest batch before publishing the buffer;
+       on failure the sequencer rolls the group back before this continuation runs. */
+    for (let pending; (pending = sb.hist.at(-1)?.pending);) {
+      try { await pending; } catch { /* rolled back */ }
+      if (client.closed) return;
+      if (!this.byJid.has(sb.jid)) throw new ProtoError('no_buffer', `no buffer ${JSON.stringify(msg.buf)}`);
+    }
     sb.clients.add(client); client.buffers.add(sb);
     sb.lastOpen = Date.now();
     if (since !== undefined && since <= sb.ver && this.seq.inHistory(sb, since)) {

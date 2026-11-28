@@ -178,10 +178,10 @@ export class Client {
     image.sendAfter(this, from);
     this.sendBulk({ t: 'bootstrap-ready', stubs: dbg.primitiveStubs(), candidates: anchors?.candidates({ kind: 'wiki' }) ?? [], notesRoot: notes?.root ?? null });
   }
-  onOpen(msg: WireMessage): void {
+  onOpen(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg), buf = str(msg, 'buf'), since = int(msg, 'since', true);
     const create = msg.create === true;
-    this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, create });
+    return this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, create });
   }
   onEdit(msg: WireMessage): Promise<void> {
     const buf = str(msg, 'buf'), base = int(msg, 'base'), seq = int(msg, 'seq');

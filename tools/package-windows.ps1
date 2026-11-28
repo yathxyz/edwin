@@ -57,6 +57,9 @@ try {
     Copy-Item -LiteralPath $Executable -Destination (Join-Path $stage 'edwin.exe')
     Copy-Item -Path (Join-Path $crt.FullName '*.dll') -Destination $stage
     Copy-Item -LiteralPath (Join-Path $root 'LICENSE'), (Join-Path $root 'src'), (Join-Path $root 'scm') -Destination $stage -Recurse
+    $include = Join-Path $stage 'include'
+    [IO.Directory]::CreateDirectory($include) > $null
+    Copy-Item -LiteralPath (Join-Path $root 'native/include/edwin-module.h') -Destination $include
     $server = Join-Path $stage 'server'
     [IO.Directory]::CreateDirectory($server) > $null
     Copy-Item -Path (Join-Path $root 'server/*.mts') -Destination $server

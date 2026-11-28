@@ -62,6 +62,35 @@ class LiveClient extends SimClient {
   get settled() { return !this.inflight && !this.queue.length; }
 }
 
+test('R16.5 the first ack survives SIGKILL before the index is written', async () => {
+  const dir = makeDir(), id = '~/first.md', index = path.join(dir.dirs.state, 'index.json');
+  fs.writeFileSync(path.join(dir.dirs.home, 'first.md'), 'start\n');
+  const a = new EditClient(dir.cfg.socket), b = new EditClient(dir.cfg.socket, { cid: a.cid });
+  let child;
+  try {
+    child = await startEdwind(dir, { env: { EDWIND_FAULT: 'skip-index-timer' } });
+    await a.connect(); await a.hello();
+    assert.equal((await a.open(id)).text, 'start\n');
+    assert.deepEqual(await a.edit(id, 0, [[0, '', 'edited ']]), { t: 'ack', buf: id, seq: 1, ver: 1 });
+    await stopEdwind(child, 'SIGKILL');
+    assert.equal(child.signalCode, 'SIGKILL');
+    assert.equal(fs.existsSync(index), false, 'no index was written before the kill');
+
+    child = await startEdwind(dir);
+    await b.connect(); await b.hello();
+    const resumed = await b.open(id, { since: 1 });
+    assert.equal(resumed.error, null);
+    assert.equal(resumed.ver, 1);
+    assert.equal(resumed.text, null, 'resume did not fall back to a snapshot');
+    assert.equal((await b.open(id)).text, 'edited start\n');
+  } finally {
+    if (a.sock) a.close();
+    if (b.sock) b.close();
+    if (child) await stopEdwind(child);
+    fs.rmSync(dir.root, { recursive: true, force: true });
+  }
+});
+
 test('R16.5 SIGKILL at random points under a three-client load: acked batches survive, resends apply once, versions are continuous', { timeout: 3600000 }, async () => {
   const dir = makeDir();
   const r = rng(SEED);

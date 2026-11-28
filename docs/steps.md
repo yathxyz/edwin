@@ -83,9 +83,12 @@ Choices E1 made where the spec left one open, and where it had to deviate:
   `EDWIND_STACK_MIB`), so neither `bin/edwind` nor the unit depends on the soft limit. `guard` catches the JS
   stack running out as the `recursion-depth` condition when the stack is smaller than the cap. Browser frames
   keep the browser's depth.
-- **Resend acks wait for the disk.** A batch's `(cid, seq)` is recorded when it is applied, but a resend arriving
-  before its `fdatasync` returns gets the ack only after it (R7.15 with R8.3). Edits for a batch go to the clients
-  attached when it was applied; a client that opens in between gets it from the `open{since}` replay, never twice.
+- **Resend and replay acks wait for the disk.** A batch's `(cid, seq)` is recorded when it is applied, but a
+  resend arriving before its `fdatasync` returns gets the ack only after it (R7.15 with R8.3). An open waits
+  for any pending commit before attaching, then reads the committed state for replay or snapshot.
+- **The journal is recoverable without its index entry.** Startup replays indexed journals first, then
+  replays unindexed journals with recorded changes. The index timer need not run before an edit is
+  acknowledged: the journal and its base are enough to recover its text and version.
 - **Journal `ENOSPC`.** An append that fails rolls the batch back (text, history, version) and refuses the edit
   with `read_only` naming the error; the buffer stays read-only until a save or a restart. A save needs no
   append and clears it. Nothing acked is lost (R16.7). `EDWIND_FAULT=enospc-save|enospc-journal` injects the

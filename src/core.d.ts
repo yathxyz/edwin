@@ -270,8 +270,10 @@ interface SchemeProcedure {
   params?: string;
   /* fixed argument count, and whether more are taken */
   arity?: number;
-  rest?: boolean;
   optional?: number;
+  rest?: boolean;
+  /* The canonical library path for a dynamically loaded primitive. */
+  nativeModule?: string;
   /* the closure's source, compile scope, captured frame and definition site */
   src?: SchemeValue;
   scope?: SchemeScope | null;
@@ -325,6 +327,7 @@ interface SchemeHooks {
   errorOutput?: ((s: string) => void) | null;
   /* load and require read through it (editor-prims.ts, markdown.ts) */
   readFile?: ((path: string) => string | null | undefined | false) | null;
+  modules?: EdHostModules | null;
   /* the arguments of an interactive restart (the debugger asks) */
   restartArgs?: ((r: SchemeRestart) => SchemeValue[] | null) | null;
   /* generator mode: a thread switch, and the debugger's step */
@@ -1772,6 +1775,11 @@ interface EdHostJobs {
   fns: Map<string, EdPoolJobFn>;
   localOnly: Set<string>;
 }
+interface EdHostModules {
+  suffix: string;
+  /* Init once per resolved path. False only when the path does not exist. */
+  load(path: string): boolean;
+}
 interface EdHost {
   kind: 'browser' | 'node' | 'native';
   headless: boolean;
@@ -1783,6 +1791,7 @@ interface EdHost {
   userConfig(name: string): string | null;
   readFile(p: string): string | null;
   loadPath: string[];
+  modules?: EdHostModules;
   page: EdHostPage;
   /* the page was hidden or the program ends: flush what must persist */
   onSuspend(f: () => void): void;
@@ -2167,7 +2176,20 @@ interface BrainApi {
 
 /* __n: the natives the Rust shell gives (native/src/natives.rs). File calls throw with the system's
    message; reading a missing file gives null. */
+/* Values and operations crossing the native module bridge; V8 owns the opaque externals. */
+type EdModuleBridge = (...args:
+  | ['error' | 'intern', string]
+  | ['symbolName' | 'isNil' | 'car' | 'cdr' | 'getUser', SchemeValue]
+  | ['nil']
+  | ['cons', SchemeValue, SchemeValue]
+  | ['call', SchemeValue, SchemeValue[]]
+  | ['define', string, number, number, string, (args: SchemeValue[]) => SchemeValue]
+  | ['makeUser', unknown]
+) => unknown;
 interface EdNatives {
+  moduleSuffix(): string | null;
+  modulePath(path: string): string | null;
+  moduleLoad(canonical: string, bridge: EdModuleBridge): void;
   /* run an embedded source (native/js/NAME or a core file) */
   load(name: string): void;
   args(): string[];

@@ -56,7 +56,7 @@ const nameOf = (d: Draft) => `*Agent Prompt: ${d.key}*`;
 const idOf = (d: Draft) => `name:${nameOf(d)}`;
 
 // A process without the prompt writer lock must not open or heal the writer's draft journals.
-export function isPromptDraft(dir: string, e: IndexEntry): boolean {
+export function isPromptDraft(dir: string, e: Pick<IndexEntry, 'id' | 'file'>): boolean {
   const key = /^name:\*Agent Prompt: ([A-Za-z0-9_-]+)\*$/.exec(e.id)?.[1];
   return !!key && e.file === path.join(dir, `${key}.md`);
 }

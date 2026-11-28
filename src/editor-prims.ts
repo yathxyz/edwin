@@ -679,13 +679,18 @@ function describeFn(sym: SchemeValue) {
   if (L.S.macros.has(name)) return `${name} is a macro.\n\n${L.S.gdoc.get(name) || 'Not documented.'}\n`;
   let f: SchemeProcedure; try { f = L.toFn(sym); } catch (e) { return `${name} is not defined as a procedure.`; }
   const scheme = typeof f.params !== 'string';
-  const kind = scheme ? 'a procedure defined in Scheme' : 'a built-in procedure written in JavaScript';
+  const kind = f.nativeModule ? 'a native module primitive' : scheme ? 'a procedure defined in Scheme' : 'a built-in procedure written in JavaScript';
   const inter = Ed.isCommand(f) ? 'an interactive command, ' + kind : kind;
   const keys = Ed.whereIs(sym);
   let out = `${name} is ${inter}.\n\n`;
   /* Where it runs (R4.48, R4.27): a primitive's or command's where mark; plain Scheme runs in every runtime. */
-  const where = f.where || (scheme ? null : 'both');
+  const where = f.where || (scheme || f.nativeModule ? null : 'both');
   if (where) out += `It runs ${where === 'server' ? 'on the server' : where === 'frame' ? 'in frames' : 'in every runtime'}.\n\n`;
+  if (f.nativeModule) {
+    const min = f.arity!, max = min + f.optional!;
+    out += `It runs in this native editor; loaded from ${f.nativeModule}.\n`;
+    out += `Arity: ${f.rest ? `${min} or more` : min === max ? min : `${min} to ${max}`}.\n\n`;
+  }
   if (keys.length) out += `It is bound to ${keys.join(', ')}.\n\n`;
   out += signature(name, f) + '\n\n' + (f.doc || 'Not documented.') + '\n';
   const ads = Ed.adviceOf(name);
@@ -1217,6 +1222,7 @@ L.S.hooks.readFile = path => {
   const c = m ? host.config(m[1]) : null;
   return c !== null && c !== undefined ? c : null;
 };
+L.S.hooks.modules = host.modules ?? null;
 L.set('load-path', listOf(host.loadPath.slice()));
 
 /* ---------- buffer ports (R4.4): output inserted at a marker, as edits ---------- */

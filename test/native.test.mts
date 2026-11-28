@@ -99,6 +99,17 @@ test('host-native.ts: foo, ./foo and bar/../foo are one path; ~ is the home dire
   assert.equal(H.truename('new.txt'), '/w/new.txt');
 });
 
+test('host-native.ts: repeated home separators do not select a root-relative module', () => {
+  const loaded: string[] = [];
+  const ctx = vm.createContext({ __n: {
+    windows: () => false, env: (k: string) => k === 'HOME' ? '/home/u' : null, cwd: () => '/w',
+    moduleSuffix: () => '.so', modulePath: (p: string) => p, moduleLoad: (p: string) => loaded.push(p),
+  } });
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  assert.equal(ctx.EdNativeHost.createHost().modules.load('~//plugins/x.so'), true);
+  assert.deepEqual(loaded, ['/home/u/plugins/x.so']);
+});
+
 test('host-native.ts: Windows local files keep their volume and home', () => {
   const ctx = vm.createContext({
     __n: { windows: () => true, env: (k: string) => k === 'USERPROFILE' ? 'C:\\Users\\u' : null, cwd: () => 'D:\\work' },
@@ -111,6 +122,24 @@ test('host-native.ts: Windows local files keep their volume and home', () => {
   assert.equal(H.resolve('\\\\host\\share\\..\\draft.txt'), '//host/share/draft.txt');
 });
 
+test('host-native.ts: Windows verbatim drives reach the module loader, but UNC and devices do not', () => {
+  const resolved: string[] = [];
+  const ctx = vm.createContext({ __n: {
+    windows: () => true, env: () => null, cwd: () => 'D:\\work', moduleSuffix: () => '.dll',
+    modulePath: (p: string) => { resolved.push(p); return null; },
+  } });
+  vm.runInContext(coreSource('scheme').text, ctx);
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const modules = ctx.EdNativeHost.createHost().modules;
+  const local = String.raw`\\?\C:\plugins\x.dll`;
+  assert.equal(modules.load(local), false);
+  for (const path of [String.raw`\\host\share\x.dll`, String.raw`\\?\UNC\host\share\x.dll`,
+                      String.raw`\\.\C:\plugins\x.dll`, String.raw`\\?\GLOBALROOT\Device\x.dll`]) {
+    assert.throws(() => modules.load(path), /Not a local module path/);
+  }
+  assert.deepEqual(resolved, [local]);
+});
+
 test('a slow frame open leaves the whole welcome deadline after hello', () => {
   let now = 0;
   const sent: string[] = [], errors: string[] = [], exits: number[] = [];
@@ -119,6 +148,7 @@ test('a slow frame open leaves the whole welcome deadline after hello', () => {
     __scm: Object.fromEntries(readdirSync(scm).map(f => [f, readFileSync(new URL(f, scm), 'utf8')])),
     __n: {
       now: () => now, args: () => [], client: () => true, windows: () => false, edwind: () => ['/test.sock', 1],
+      moduleSuffix: () => null,
       env: () => null, cwd: () => '/', readFile: () => null, mkdirs() {}, guiSize: () => null,
       ttyOpen: () => true, ttySize: () => [80, 24], ttyWrite() {}, ttyFlush() {}, ttyClose() {},
       sockSend: (_id: number, s: string) => sent.push(JSON.parse(s).t),
