@@ -206,6 +206,7 @@ host.init!();
 globalThis.__native.thaw();
 host.onClipboard = gui ? s => screen!.clipboard(s) : s => { if (s.length <= 100000 && envOf('EDWIN_OSC52') !== '0') out(enc!.clipboard(s)); };
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
+if (gui) globalThis.EdGui.installSettings();
 
 let frame: EdFrame | null = null, quitting = false, exiting = false, escTimer: number | null = null;
 function leaveTerminal() {

@@ -1997,6 +1997,9 @@ interface EdFace {
   underline?: boolean;
   strike?: boolean;
   box?: boolean;
+  /* GUI-only alternate backgrounds for selection and modeline transitions. */
+  selectionBase?: string;
+  focusOther?: string;
 }
 /* A segment of a row: TEXT takes W cells from column X in face F. cw: each character's width (gui.ts). */
 interface EdSegment {
@@ -2008,6 +2011,16 @@ interface EdSegment {
 }
 type EdCursorShape = 'box' | 'bar' | 'hbar' | 'half' | 'hollow';
 /* What display.ts hands the backend each redisplay: plain data, so it can go as JSON. */
+interface EdDisplayScroll {
+  bufferId: string;
+  version: number;
+  folds: number;
+  textX: number;
+  textW: number;
+  horizontal: number;
+  /* Visible text rows as (buffer line start, wrapped row index), in order. */
+  keys: [number, number][];
+}
 interface EdDisplayModel {
   cols: number;
   rows: number;
@@ -2023,7 +2036,8 @@ interface EdDisplayModel {
   ghosts: { x: number; y: number }[];
   /* other writers' cursors */
   presence: { x: number; y: number; label: string; color: string }[];
-  windows: { id: number; x: number; y: number; w: number; h: number; selected: boolean; buffer: string; start: number; lastLine: number }[];
+  windows: { id: number; x: number; y: number; w: number; h: number; selected: boolean; buffer: string; start: number; lastLine: number; scroll?: EdDisplayScroll }[];
+  scrollBlocked?: boolean;
 }
 /* An input event in cell terms, for Ed.display.input. */
 type EdDisplayEvent =
@@ -2268,6 +2282,7 @@ interface EdGuiScreen {
 }
 interface EdGuiApi {
   screen(): EdGuiScreen;
+  installSettings(): void;
   handle(json: string, frame: EdFrame, on: { close(): void; drop(path: string): void }): void;
   keydown(ev: { key: unknown; code?: unknown; ctrlKey?: unknown; altKey?: unknown; shiftKey?: unknown; metaKey?: unknown; altGraph?: unknown }): EdKeyEvent;
   withWidths(m: EdDisplayModel): EdDisplayModel;

@@ -965,6 +965,20 @@ in the terminal; with no terminal either it exits with status 1.
   `EDWIN_LINE_HEIGHT`). The font is `EDWIN_FONT` ("Iosevka 12", "Iosevka" or "12"), else the first of JetBrains Mono
   (the page's), its Nerd Font build, DejaVu Sans Mono and Liberation Mono, at 10.5 points; characters the font lacks
   fall back to the system's fonts (CJK, emoji in colour). `--geometry=COLSxROWS` sets the first size (100x36).
+- **Cursor motion.** Within a pane the cursor eases between cells and shapes in 80 ms. Long jumps leave a short
+  trailing stretch; one- or two-cell Insert steps snap. Switching panes, changing the grid, and leaving the
+  editor for the minibuffer snap to the new cursor. Only the native window animates. In `init.scm`,
+  `(define gui-motion #f)` disables all motion and `(define gui-cursor-duration 0)` disables just the cursor
+  (durations are in milliseconds, capped at 1000). The window registers the defaults before loading user init.
+  Windows reads the system preference at launch; GNOME checks `gsettings` in the background and ignores
+  answers that take more than 100 ms.
+  **Scroll** slides pane text and gutters over 100 ms, capped at one pane for a distant jump. Modelines,
+  dividers and the minibuffer stay still. Reflow, edits and completion popups snap the viewport.
+  `(define gui-scroll-duration 0)` disables just scrolling. **Selection** backgrounds fade in and out in
+  60 ms (`gui-selection-duration`), and focus transfers between split modelines in 100 ms
+  (`gui-focus-duration`). Selection fades out only if the buffer and viewport still match.
+  There is no yank highlight. To dump timed frames through the existing offscreen renderer, run from `native/`:
+  `EDWIN_TEST_MOTION_DUMP=/tmp/edwin-frames cargo test --release --bin edwin motion_draws -- --nocapture`.
 - **Events.** Keys arrive as the page's keydown does (key, code, modifiers) and are named by the core's own
   `Ed.keyName`, so a key means in the window what it means on the page. An input method's preedit is drawn at the
   cursor and its commit inserted as typed text. Mouse, wheel, focus and resize are `Ed.display.input` events, as in
@@ -1009,7 +1023,7 @@ otherwise. The binary is 48.6 MB (37.6 without the window). The window opens in 
 renderer before the snapshot restores, so the first frame is drawn at about 146 ms (40 ms in a terminal).
 
 Not in DT2: ligatures (each cell is shaped alone, as the grid needs), proportional fonts, the pulse animation,
-images, a menubar, smooth scrolling, opening the window while the snapshot restores, and Nix packaging (DT4, above).
+images, a menubar, opening the window while the snapshot restores, and Nix packaging (DT4, above).
 
 ## Step DT1: `edwin` in a terminal (done)
 
