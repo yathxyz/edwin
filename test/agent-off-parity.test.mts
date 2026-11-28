@@ -217,14 +217,15 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     assert.equal((await client.call('kill-buffer', [fifo])).value, true);
   });
 
-  await t.test('live primitives and --primitives with the identical config match the whole main registry', async () => {
+  await t.test('live primitives and --primitives with the identical config match the whole shipped registry', async () => {
     const live = (await client.call('primitives')).value;
     assert.ok(fs.lstatSync(dir.cfg.socket).isSocket());
     // Run after the last new connection: main's metadata CLI unlinks the configured socket on exit.
     const registry = readPrimitiveRegistry(dir, launch);
     assert.deepEqual(live, registry);
-    // Measured from the packaged layout of origin/main (8fe116b), with an empty user image.
-    assert.equal(registryDigest(registry, tree), '21e9a06cb33961d9dcdb6bda2edbfea2d00d26cabe310bf19f4c6dbca1bf5c2b');
+    // The unconfigured registry intentionally includes load-module and module-error?, and
+    // require documents module discovery. All other normalized rows match the 8fe116b baseline.
+    assert.equal(registryDigest(registry, tree), '2cb9c1ad2671a1d5dddd0f6ccd37362fc76827b9fdd5b701de67ca5b4eba0bd0');
     assert.equal(fs.lstatSync(dir.cfg.socket, { throwIfNoEntry: false }), undefined);
     assert.equal((await client.call('status')).t, 'result', 'the already connected client still works');
   });
