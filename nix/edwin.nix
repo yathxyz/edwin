@@ -4,6 +4,7 @@
 # emacs --daemon and emacsclient. edwin never attaches to an edwind; edwinclient always does.
 {
   lib,
+  bash,
   rustPlatform,
   fetchurl,
   writeShellScript,
@@ -108,7 +109,7 @@ rustPlatform.buildRustPackage {
 
   # The pseudo-terminal suite (edwinclient's tests run node on test/) and the window's unit tests,
   # which skip without a GPU adapter; tests/gui.rs skips without Xvfb and xdotool.
-  nativeCheckInputs = [ nodejs ];
+  nativeCheckInputs = [ nodejs bash ];
   # The window's renders need a font (and a GPU adapter, which the sandbox lacks, so they skip after it).
   preCheck = ''
     export HOME=$TMPDIR FONTCONFIG_FILE=${makeFontsConf { fontDirectories = [ dejavu_fonts ]; }}

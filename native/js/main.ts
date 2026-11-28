@@ -173,12 +173,13 @@ const screen = gui ? globalThis.EdGui.screen() : null;
 const envOf = (k: string) => H.env(k) || '';
 const enc = gui ? null : T.encoder({ color: envOf('EDWIN_COLOR') || T.colorMode({ COLORTERM: envOf('COLORTERM'), TERM: envOf('TERM'), TERM_PROGRAM: envOf('TERM_PROGRAM') }), defaultColors: envOf('EDWIN_DEFAULT_COLORS') === '1' });
 const dec = gui ? null : T.decoder();
-const out = gui ? () => {} : (s: string) => N.ttyWrite(s);
+let terminalActive = !gui;
+const out = (s: string) => { if (terminalActive) N.ttyWrite(s); };
 let size = gui ? null : N.ttySize();
 const backend: EdDisplayBackend = gui ? screen!.backend : {
   tty: true,
   size: () => ({ cols: Math.max(8, size![0]), rows: Math.max(3, size![1]) }),
-  draw: m => out(enc!.draw(m)),
+  draw: m => { if (terminalActive) N.ttyWrite(enc!.draw(m)); },
   bell: () => out(enc!.bell()),
 };
 /* The theme: EDWIN_THEME, else the background colour the terminal reports (the desktop's, in the window), else
@@ -203,8 +204,20 @@ globalThis.__native.thaw();
 host.onClipboard = gui ? s => screen!.clipboard(s) : s => { if (s.length <= 100000 && envOf('EDWIN_OSC52') !== '0') out(enc!.clipboard(s)); };
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
 
-let frame: EdFrame | null = null, quitting = false, escTimer: number | null = null;
-function leaveTerminal() { if (gui) return; out(enc!.leave()); N.ttyFlush(); N.ttyClose(); }
+let frame: EdFrame | null = null, quitting = false, exiting = false, escTimer: number | null = null;
+function leaveTerminal() {
+  if (!terminalActive) return;
+  out(enc!.leave());
+  terminalActive = false;  // The command loop can still redisplay before the native loop returns.
+}
+function finish(code: number, why?: string) {
+  if (exiting) return;
+  exiting = true;
+  if (why) { console.error(why); N.eprint(why + '\n'); }
+  leaveTerminal();
+  if (!gui) N.ttyClose();   // Flush the leave string, then restore termios and close /dev/tty.
+  N.exit(code);
+}
 /* End the program: storage flushed, the terminal given back, then exit with CODE. */
 async function quit(code: number) {
   if (quitting) return;
@@ -219,23 +232,20 @@ async function quit(code: number) {
     return;
   }
   try { host.suspend!(); } catch (e) { console.error(e); }
-  leaveTerminal();
-  if (attached && attached.unconfirmed) N.eprint(`edwinclient: edwind had not confirmed ${attached.unconfirmed} edit(s) when edwinclient quit\n`);
-  N.exit(code);
+  finish(code, attached?.unconfirmed ? `edwinclient: edwind had not confirmed ${attached.unconfirmed} edit(s) when edwinclient quit` : undefined);
 }
 Ed.hooks.killEmacs = code => { quit(code); };
 Ed.hooks.suspendFrame = () => {
+  if (exiting) return;
   try { host.suspend!(); } catch (e) { console.error(e); }
   if (gui) { screen!.iconify(); return; }
-  out(enc!.leave()); N.ttyFlush();
-  N.suspend();              // returns once the shell has resumed us (SIGCONT)
-  resumed();
-};
-function resumed() {
+  leaveTerminal();
+  N.suspend();              // Flushes the leave string, then stops until the shell resumes us (SIGCONT).
+  terminalActive = true;
   size = N.ttySize();
-  enc!.invalidate(); out(enc!.enter()); N.ttyFlush();
+  out(enc!.enter()); N.ttyFlush();
   if (frame) Ed.display.input(frame, { type: 'resize' });
-}
+};
 
 /* Modified files when the terminal hangs up or edwin is killed: copied into the state directory's rescue/,
    since nobody can be asked any more. */
@@ -277,15 +287,14 @@ globalThis.__native.handlers.gui = json => {
   });
 };
 globalThis.__native.handlers.signal = name => {
-  if (gui && (name === 'WINCH' || name === 'TSTP' || name === 'CONT')) return;
-  if (name === 'WINCH') { size = N.ttySize(); if (frame) Ed.display.input(frame, { type: 'resize' }); }
-  else if (name === 'TSTP') Ed.hooks.suspendFrame!();
-  else if (name === 'CONT') resumed();
+  if (exiting) return;
+  if (name === 'WINCH' || name === 'CONT') {
+    if (terminalActive) { size = N.ttySize(); if (frame) Ed.display.input(frame, { type: 'resize' }); }
+  } else if (name === 'TSTP') Ed.hooks.suspendFrame!();
   else if (name === 'HUP' || name === 'TERM' || name === 'INT' || name === 'QUIT') {
     rescue();
     try { host.suspend!(); } catch (e) { /* best effort */ }
-    if (name !== 'HUP') leaveTerminal();
-    N.exit(name === 'HUP' ? 1 : 128 + ({ INT: 2, QUIT: 3, TERM: 15 })[name]);
+    finish(name === 'HUP' ? 1 : 128 + ({ INT: 2, QUIT: 3, TERM: 15 })[name]);
   }
 };
 
@@ -315,7 +324,7 @@ const transport = (path: string) => (): EdTransport => {
   ws.close = () => { sockets.delete(id); N.sockClose(id); ws.readyState = 3; };
   if (initial) {
     const welcome = welcomeDeadline(path, why => {
-      stop(); leaveTerminal(); N.eprint(`edwinclient: ${why}\n`); N.exit(1);
+      stop(); finish(1, `edwinclient: ${why}`);
     });
     const send = ws.send;
     ws.send = hello => { ws.send = send; send(hello); welcome.sent(); };
@@ -410,5 +419,5 @@ async function start() {
   Ed.render();
   if (N.env('EDWIN_TRACE')) setTimeout(() => trace('first draw'), 0);
 }
-start().catch(e => { console.error(e); leaveTerminal(); N.eprint(`${NAME}: ` + (e && e.stack || e) + '\n'); N.exit(70); });
+start().catch(e => finish(70, `${NAME}: ` + (e && e.stack || e)));
 })();

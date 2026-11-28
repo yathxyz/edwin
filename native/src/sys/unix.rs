@@ -433,7 +433,12 @@ pub fn tty_close() -> Result<(), &'static str> {
 }
 
 pub fn tty_write(s: &str) -> Result<(), &'static str> {
-    ST.with(|st| st.borrow_mut().out.extend_from_slice(s.as_bytes()));
+    ST.with(|st| {
+        let mut st = st.borrow_mut();
+        if st.tty.is_some() {
+            st.out.extend_from_slice(s.as_bytes());
+        }
+    });
     Ok(())
 }
 
@@ -449,14 +454,9 @@ pub fn flush_out() {
             return;
         }
         let out = std::mem::take(&mut st.out);
-        match st.tty.as_mut() {
-            Some(t) => {
-                let _ = t.file.write_all(&out);
-                let _ = t.file.flush();
-            }
-            None => {
-                let _ = std::io::stdout().write_all(&out);
-            }
+        if let Some(t) = st.tty.as_mut() {
+            let _ = t.file.write_all(&out);
+            let _ = t.file.flush();
         }
     });
 }
@@ -500,7 +500,7 @@ pub fn suspend() -> Result<(), &'static str> {
     if let Some((fd, t)) = saved {
         make_raw(fd, &t);
     }
-    // The SIGCONT that woke us is in the pipe; its handler in JS redraws, which resume did already.
+    // The SIGCONT that woke us is in the pipe; the caller redraws on return.
     drain_signal(libc::SIGCONT);
     Ok(())
 }
