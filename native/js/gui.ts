@@ -23,10 +23,12 @@ function withWidths(m: EdDisplayModel) {
 }
 
 const cursorDuration = 'gui-cursor-duration';
+const scrollDuration = 'gui-scroll-duration';
 const motionEnabled = 'gui-motion';
 function installSettings() {
   globalThis.L.defvar(motionEnabled, true, 'Animate the native window unless the desktop requests reduced motion.');
   globalThis.L.defvar(cursorDuration, 80, 'Native window cursor animation in milliseconds; 0 snaps.');
+  globalThis.L.defvar(scrollDuration, 100, 'Native window scrolling animation in milliseconds; 0 snaps.');
 }
 
 function duration(name: string, fallback: number) {
@@ -41,7 +43,11 @@ function screen(): EdGuiScreen {
       size: () => { const s = N.guiSize(); return s ? { cols: Math.max(8, s.cols), rows: Math.max(3, s.rows) } : { cols: 80, rows: 24 }; },
       draw: m => N.guiDraw(JSON.stringify({
         ...withWidths(m),
-        motion: { enabled: globalThis.L.truthy(globalThis.L.get(motionEnabled)), cursor: duration(cursorDuration, 80) },
+        motion: {
+          enabled: globalThis.L.truthy(globalThis.L.get(motionEnabled)),
+          cursor: duration(cursorDuration, 80),
+          scroll: duration(scrollDuration, 100),
+        },
       })),
       bell: () => N.guiAction('bell'),
     },

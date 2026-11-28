@@ -81,6 +81,14 @@ impl CursorMotion {
         Self { head: Tween::still(pos, now), tail: Tween::still(pos, now), shape: Tween::still(shape.mix(), now) }
     }
 
+    /// Move the tween into the new viewport's coordinate space without moving it on screen.
+    pub(super) fn rebase_y(&mut self, dy: f32) {
+        self.head.from[1] += dy;
+        self.head.to[1] += dy;
+        self.tail.from[1] += dy;
+        self.tail.to[1] += dy;
+    }
+
     /// A tap of an Insert key (including a wide glyph) should never leave the caret behind the text.
     pub(super) fn update(&mut self, pos: [f32; 2], shape: Shape, now: Instant, duration: Duration) {
         let [x, y] = self.head.to;

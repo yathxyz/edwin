@@ -3,9 +3,11 @@
 
 use super::model::{self, cells, Model, Rgba};
 use super::motion::CursorFrame;
+use super::scroll::{Scroll, SCROLL_SLOTS};
 use super::text::{self, Text};
 use cosmic_text::CacheKey;
 use std::collections::HashMap;
+use std::time::Instant;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -15,7 +17,8 @@ pub struct Inst {
     uv: [f32; 4],
     color: [f32; 4],
     kind: u32,
-    _pad: [u32; 3],
+    motion: u32,
+    _pad: [u32; 2],
 }
 
 const RECT: u32 = 0;
@@ -24,20 +27,26 @@ const COLOR: u32 = 2;
 const CURSOR_MASK: u32 = 3;
 const TRAIL: u32 = 4;
 const CURSOR_QUADS: usize = 5; // trail + four sides in a hollow cursor
+const CURSOR_CLIP_ONLY: u32 = 1 << 31;
 
 const SHADER: &str = r#"
 struct Globals { screen: vec2<f32>, atlas: vec2<f32>, cursor_fg: vec4<f32> };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var tex: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
+// 512 slots, matching SCROLL_SLOTS in scroll.rs (16 KiB).
+struct ScrollPose { clip: vec4<f32>, shift: vec4<f32> };
+@group(0) @binding(3) var<uniform> panes: array<ScrollPose, 512>;
 struct In {
   @builtin(vertex_index) vi: u32,
   @location(0) pos: vec2<f32>, @location(1) size: vec2<f32>, @location(2) uv: vec4<f32>,
   @location(3) color: vec4<f32>, @location(4) kind: u32,
+  @location(5) motion: u32,
 };
 struct Out {
   @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32>,
   @location(2) @interpolate(flat) kind: u32,
+  @location(3) @interpolate(flat) pane: u32,
 };
 @vertex fn vs(i: In) -> Out {
   let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
@@ -45,14 +54,23 @@ struct Out {
   if (i.kind == 4u) {
     px = i.pos + corner.x * i.size + corner.y * i.uv.xy;
   }
+  let pane = i.motion & 0x7fffffffu;
+  if (pane != 0u && i.motion == pane) {
+    px.y += panes[pane - 1u].shift.x;
+  }
   var o: Out;
   o.p = vec4<f32>(px.x / g.screen.x * 2.0 - 1.0, 1.0 - px.y / g.screen.y * 2.0, 0.0, 1.0);
   o.uv = (i.uv.xy + corner * i.uv.zw) / g.atlas;
   o.color = i.color;
   o.kind = i.kind;
+  o.pane = pane;
   return o;
 }
 @fragment fn fs(o: Out) -> @location(0) vec4<f32> {
+  if (o.pane != 0u) {
+    let clip = panes[o.pane - 1u].clip;
+    if (any(o.p.xy < clip.xy) || any(o.p.xy >= clip.zw)) { discard; }
+  }
   if (o.kind == 0u || o.kind == 4u) { return o.color; }
   let t = textureSampleLevel(tex, samp, o.uv, 0.0);
   if (o.kind == 1u || o.kind == 3u) {
@@ -99,6 +117,8 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
     globals: wgpu::Buffer,
+    scroll_poses: wgpu::Buffer,
+    poses: Vec<[f32; 8]>,
     atlas_tex: wgpu::Texture,
     atlas: Atlas,
     insts: wgpu::Buffer,
@@ -130,6 +150,12 @@ impl Renderer {
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let scroll_poses = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scroll poses"),
+            size: (SCROLL_SLOTS * std::mem::size_of::<[f32; 8]>()) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -182,6 +208,16 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -201,6 +237,10 @@ impl Renderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: scroll_poses.as_entire_binding(),
+                },
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -208,7 +248,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Uint32];
+        let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Uint32, 5 => Uint32];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("edwin"),
             layout: Some(&pl),
@@ -249,6 +289,8 @@ impl Renderer {
             pipeline,
             bind,
             globals,
+            scroll_poses,
+            poses: Vec::new(),
             atlas_tex,
             atlas: Atlas::default(),
             insts,
@@ -355,6 +397,7 @@ impl Renderer {
         text: &mut Text,
         pad: f32,
         scale: f32,
+        scroll: &Scroll,
     ) -> Result<(Vec<Inst>, Scene), Full> {
         let (cw, ch) = (text.cell_w as f32, text.cell_h as f32);
         let line = scale.round().max(1.0);
@@ -369,22 +412,20 @@ impl Renderer {
             uv: [0.0; 4],
             color: r.col(c),
             kind: RECT,
-            _pad: [0; 3],
+            motion: 0,
+            _pad: [0; 2],
         };
         let (mut under, mut glyphs, mut over, mut top) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let cursor = m.cursor.as_ref();
         let mut cursor_w = 1;
-        let on_cursor =
-            |x: u32, y: usize| cursor.is_some_and(|c| c.x == x as i32 && c.y == y as i32);
-        for (y, row) in m.lines.iter().enumerate() {
-            for seg in row {
-                let face = m.faces.get(seg.f).unwrap_or(def);
+        let mut paint = |this: &mut Self, seg: &model::Seg, face: &model::Face, y: i32, slot, current| -> Result<(), Full> {
+                let paint_rect = |r: &Self, x, y, w, h, c| Inst { motion: slot, ..rect(r, x, y, w, h, c) };
                 let fg = model::color(face.fg.as_deref()).unwrap_or(def_fg);
                 let bg = model::color(face.bg.as_deref()).unwrap_or(def_bg);
                 let (sx, sy) = at(seg.x as f32, y as f32);
                 if bg != def_bg {
-                    under.push(rect(self, sx, sy, seg.w as f32 * cw, ch, bg));
+                    under.push(paint_rect(this, sx, sy, seg.w as f32 * cw, ch, bg));
                 }
                 let w = face.weight.unwrap_or(400.0);
                 let style = if face.bold || w >= 600.0 {
@@ -396,7 +437,7 @@ impl Renderer {
                 } | if face.italic { text::ITALIC } else { 0 };
                 for (dx, s, cells_w) in cells(seg) {
                     let x = seg.x + dx;
-                    let on_cursor = on_cursor(x, y);
+                    let on_cursor = current && cursor.is_some_and(|c| c.x == x as i32 && c.y == y);
                     if on_cursor {
                         cursor_w = cells_w;
                     }
@@ -406,29 +447,30 @@ impl Renderer {
                     let (gx, gy) = at(x as f32, y as f32);
                     let placed: Vec<text::Glyph> = text.shape(&s, style).to_vec();
                     for g in placed {
-                        if let Some(e) = self.glyph(text, g.key)? {
+                        if let Some(e) = this.glyph(text, g.key)? {
                             glyphs.push(Inst {
                                 pos: [gx + (g.x + e.left) as f32, gy + (g.y - e.top) as f32],
                                 size: [e.w as f32, e.h as f32],
                                 uv: [e.u as f32, e.v as f32, e.w as f32, e.h as f32],
-                                color: self.col(fg),
+                                color: this.col(fg),
                                 kind: if e.color { COLOR } else if on_cursor { CURSOR_MASK } else { MASK },
-                                _pad: [0; 3],
+                                motion: slot,
+                                _pad: [0; 2],
                             });
                         }
                     }
                 }
                 let sw = seg.w as f32 * cw;
                 if face.underline {
-                    over.push(rect(self, sx, sy + text.baseline + line, sw, line, fg));
+                    over.push(paint_rect(this, sx, sy + text.baseline + line, sw, line, fg));
                 }
                 if face.strike {
-                    over.push(rect(self, sx, sy + ch / 2.0, sw, line, fg));
+                    over.push(paint_rect(this, sx, sy + ch / 2.0, sw, line, fg));
                 }
                 if face.boxed {
                     outline(
                         &mut over,
-                        |x, y, w, h| rect(self, x, y, w, h, fg),
+                        |x, y, w, h| paint_rect(this, x, y, w, h, fg),
                         sx,
                         sy,
                         sw,
@@ -436,14 +478,29 @@ impl Renderer {
                         line,
                     );
                 }
+                Ok(())
+        };
+        for (y, row) in m.lines.iter().enumerate() {
+            for seg in row {
+                let slot = scroll.slot_at(seg.x as i32, y as i32);
+                paint(self, seg, m.faces.get(seg.f).unwrap_or(def), y as i32, slot, true)?;
+            }
+        }
+        for (i, pane) in scroll.panes.iter().enumerate() {
+            for row in &pane.history {
+                for seg in &row.segments {
+                    paint(self, seg, row.faces.get(seg.f).unwrap_or(def),
+                        pane.bounds[1] + row.index, i as u32 + 1, false)?;
+                }
             }
         }
         for g in &m.ghosts {
+            let motion = scroll.slot_at(g.x, g.y);
             let (x, y) = at(g.x as f32, g.y as f32);
             let c = [def_fg[0], def_fg[1], def_fg[2], 0.5];
             outline(
                 &mut over,
-                |a, b, w, h| rect(self, a, b, w, h, c),
+                |a, b, w, h| Inst { motion, ..rect(self, a, b, w, h, c) },
                 x,
                 y,
                 cw,
@@ -453,15 +510,16 @@ impl Renderer {
         }
         let mut top_glyphs = Vec::new();
         for p in &m.presence {
+            let motion = scroll.slot_at(p.x, p.y);
             let c = model::color(p.color.as_deref()).unwrap_or(def_fg);
             let (x, y) = at(p.x as f32, p.y as f32);
-            over.push(rect(self, x, y, (2.0 * scale).round().max(1.0), ch, c));
+            over.push(Inst { motion, ..rect(self, x, y, (2.0 * scale).round().max(1.0), ch, c) });
             if !p.label.is_empty() {
                 // The writer's name in a tag above the line (below it on the first row).
                 let ly = if p.y > 0 { p.y - 1 } else { p.y + 1 };
                 let label: Vec<char> = p.label.chars().take(24).collect();
                 let (lx, lyp) = at(p.x as f32, ly as f32);
-                top.push(rect(self, lx, lyp, label.len() as f32 * cw, ch, c));
+                top.push(Inst { motion, ..rect(self, lx, lyp, label.len() as f32 * cw, ch, c) });
                 for (i, chr) in label.iter().enumerate() {
                     let s = chr.to_string();
                     let placed: Vec<text::Glyph> = text.shape(&s, text::MEDIUM).to_vec();
@@ -476,7 +534,8 @@ impl Renderer {
                                 uv: [e.u as f32, e.v as f32, e.w as f32, e.h as f32],
                                 color: self.col([1.0, 1.0, 1.0, 1.0]),
                                 kind: if e.color { COLOR } else { MASK },
-                                _pad: [0; 3],
+                                motion,
+                                _pad: [0; 2],
                             });
                         }
                     }
@@ -509,7 +568,8 @@ impl Renderer {
                             uv: [e.u as f32, e.v as f32, e.w as f32, e.h as f32],
                             color: self.col(def_fg),
                             kind: if e.color { COLOR } else { MASK },
-                            _pad: [0; 3],
+                            motion: 0,
+                            _pad: [0; 2],
                         });
                     }
                 }
@@ -543,14 +603,16 @@ impl Renderer {
         pad: f32,
         scale: f32,
         cursor: Option<&CursorFrame>,
+        scroll: &Scroll,
+        now: Instant,
     ) {
         if self.scene.is_none() {
-            let (insts, scene) = match self.scene(m, text, pad, scale) {
+            let (insts, scene) = match self.scene(m, text, pad, scale, scroll) {
                 Ok(v) => v,
                 Err(Full) => {
                     // The atlas is full: start it again with this frame's glyphs only.
                     self.atlas = Atlas::default();
-                    self.scene(m, text, pad, scale).unwrap_or_default()
+                    self.scene(m, text, pad, scale, scroll).unwrap_or_default()
                 }
             };
             let n = insts.len() as u64;
@@ -564,13 +626,39 @@ impl Renderer {
             self.scene = Some(scene);
         }
         let scene = self.scene.as_ref().unwrap();
+        let (cw, ch) = (text.cell_w as f32, text.cell_h as f32);
+        self.poses.clear();
+        self.poses.extend(scroll.panes.iter().map(|p| {
+            let [l, t, r, b] = p.bounds;
+            let shift = (p.shift(now) * ch).round();
+            [pad + l as f32 * cw, pad + t as f32 * ch, pad + r as f32 * cw, pad + b as f32 * ch,
+                shift, 0.0, 0.0, 0.0]
+        }));
+        if !self.poses.is_empty() {
+            self.queue.write_buffer(&self.scroll_poses, 0, bytemuck::cast_slice(&self.poses));
+        }
         let mut inverse = [0.0; 4];
         if let (Some(f), Some(c)) = (cursor, &m.cursor) {
             let color = model::color(c.color.as_deref())
                 .or_else(|| model::color(m.faces.first()?.fg.as_deref()))
                 .unwrap_or([0.5, 0.5, 0.5, 1.0]);
-            let quads = cursor_quads(f, text, pad, scale, scene.cursor_width as f32, self.col(color));
-            if f.end.is_none() && f.shape == [0.0; 4] {
+            let slot = scroll.slot_at(c.x, c.y);
+            let mut quads = cursor_quads(f, text, pad, scale, scene.cursor_width as f32, self.col(color));
+            let mut clipped = false;
+            if slot != 0 {
+                let pose = self.poses[(slot - 1) as usize];
+                let y = pad + f.head[1] * ch + pose[4];
+                let pin = y.clamp(pose[1], pose[3] - ch) - y;
+                clipped = pin != 0.0;
+                for inst in &mut quads {
+                    inst.pos[1] += pose[4] + pin;
+                    inst.motion = slot | CURSOR_CLIP_ONLY;
+                    if clipped {
+                        inst.color[3] *= 0.45;
+                    }
+                }
+            }
+            if !clipped && f.end.is_none() && f.shape == [0.0; 4] {
                 inverse = self.col(model::color(c.fg.as_deref()).unwrap_or_else(|| Self::background(m)));
             }
             if scene.len != 0 {
@@ -630,7 +718,7 @@ fn cursor_quads(f: &CursorFrame, text: &Text, pad: f32, scale: f32, cells_w: f32
     let y = y + ch - h;
     let rect = |pos, size, alpha| Inst {
         pos, size, color: [color[0], color[1], color[2], alpha],
-        uv: [0.0; 4], kind: RECT, _pad: [0; 3],
+        uv: [0.0; 4], kind: RECT, motion: 0, _pad: [0; 2],
     };
     let mut out = [bytemuck::Zeroable::zeroed(); CURSOR_QUADS];
     let mut fill = if f.end.is_some() { 0.35 + 0.65 * (bar + underline) } else { 1.0 };
@@ -657,7 +745,8 @@ fn cursor_quads(f: &CursorFrame, text: &Text, pad: f32, scale: f32, cells_w: f32
                 uv: [ux * length, uy * length, 0.0, 0.0],
                 kind: TRAIL,
                 color: [color[0], color[1], color[2], 0.28 * (length / cw).min(1.0)],
-                _pad: [0; 3],
+                motion: 0,
+                _pad: [0; 2],
             };
             out.swap(0, 1); // head over trail
         }
@@ -715,12 +804,13 @@ pub fn render_rgba(m: &Model, text: &mut Text, w: u32, h: u32) -> Result<Vec<u8>
         let now = std::time::Instant::now();
         CursorMotion::new([c.x as f32, c.y as f32], Shape::new(&c.shape, m.focused), now).frame(now)
     });
-    render_rgba_cursor(m, text, w, h, cursor.as_ref())
+    render_rgba_cursor(m, text, w, h, cursor.as_ref(), &Scroll::default(), Instant::now())
 }
 
 #[cfg(test)]
 pub(super) fn render_rgba_cursor(
     m: &Model, text: &mut Text, w: u32, h: u32, cursor: Option<&CursorFrame>,
+    scroll: &Scroll, now: Instant,
 ) -> Result<Vec<u8>, String> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -742,7 +832,7 @@ pub(super) fn render_rgba_cursor(
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
-    r.draw(m, text, &view, (w, h), 0.0, 1.0, cursor);
+    r.draw(m, text, &view, (w, h), 0.0, 1.0, cursor, scroll, now);
     let row = (4 * w).div_ceil(256) * 256;
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("readback"),

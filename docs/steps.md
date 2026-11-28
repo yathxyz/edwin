@@ -971,8 +971,11 @@ in the terminal; with no terminal either it exits with status 1.
   `(set! gui-motion #f)` disables all motion and `(set! gui-cursor-duration 0)` disables just the cursor
   (durations are in milliseconds, capped at 1000). Windows and GNOME (when `gsettings` is available) read
   the system's animation preference at launch.
-  To dump timed cursor frames using the existing offscreen renderer, run from `native/`:
-  `EDWIN_TEST_MOTION_DUMP=/tmp/edwin-frames cargo test --release --bin edwin cursor_motion_draws -- --nocapture`.
+  **Scroll** slides pane text and gutters over 100 ms, capped at one pane for a distant jump. Modelines,
+  dividers and the minibuffer stay still. Reflow, edits and completion popups snap the viewport.
+  `(set! gui-scroll-duration 0)` disables just scrolling. To dump timed cursor and scroll frames through the
+  existing offscreen renderer, run from `native/`:
+  `EDWIN_TEST_MOTION_DUMP=/tmp/edwin-frames cargo test --release --bin edwin motion_draws -- --nocapture`.
 - **Events.** Keys arrive as the page's keydown does (key, code, modifiers) and are named by the core's own
   `Ed.keyName`, so a key means in the window what it means on the page. An input method's preedit is drawn at the
   cursor and its commit inserted as typed text. Mouse, wheel, focus and resize are `Ed.display.input` events, as in
@@ -1017,7 +1020,7 @@ otherwise. The binary is 48.6 MB (37.6 without the window). The window opens in 
 renderer before the snapshot restores, so the first frame is drawn at about 146 ms (40 ms in a terminal).
 
 Not in DT2: ligatures (each cell is shaped alone, as the grid needs), proportional fonts, the pulse animation,
-images, a menubar, smooth scrolling, opening the window while the snapshot restores, and Nix packaging (DT4, above).
+images, a menubar, opening the window while the snapshot restores, and Nix packaging (DT4, above).
 
 ## Step DT1: `edwin` in a terminal (done)
 

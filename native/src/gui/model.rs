@@ -4,6 +4,7 @@ use serde::Deserialize;
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+#[serde(rename_all = "camelCase")]
 pub struct Model {
     pub cols: u32,
     pub rows: u32,
@@ -17,6 +18,7 @@ pub struct Model {
     pub presence: Vec<Presence>,
     pub windows: Vec<Pane>,
     pub motion: Motion,
+    pub scroll_blocked: bool,
 }
 
 #[derive(Deserialize)]
@@ -24,15 +26,17 @@ pub struct Model {
 pub(super) struct Motion {
     pub(super) enabled: bool,
     pub(super) cursor: f32,
+    pub(super) scroll: f32,
 }
 
 impl Default for Motion {
     fn default() -> Self {
-        Self { enabled: true, cursor: 80.0 }
+        Self { enabled: true, cursor: 80.0, scroll: 100.0 }
     }
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Pane {
     pub(super) id: u32,
     pub(super) x: i32,
@@ -40,13 +44,38 @@ pub(super) struct Pane {
     pub(super) w: i32,
     pub(super) h: i32,
     pub(super) buffer: String,
+    pub(super) scroll: Option<Viewport>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Viewport {
+    pub(super) buffer_id: String,
+    pub(super) version: u64,
+    pub(super) folds: u64,
+    pub(super) text_x: i32,
+    pub(super) text_w: i32,
+    pub(super) horizontal: i32,
+    pub(super) keys: Vec<[u64; 2]>,
+}
+
+impl Pane {
+    pub(super) fn contains_text(&self, x: i32, y: i32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h - 1
+    }
+
+    pub(super) fn same_space(&self, other: &Self) -> bool {
+        (self.id, self.x, self.y, self.w, self.h) == (other.id, other.x, other.y, other.w, other.h)
+            && match (&self.scroll, &other.scroll) {
+                (Some(a), Some(b)) => a.buffer_id == b.buffer_id,
+                _ => self.buffer == other.buffer,
+            }
+    }
 }
 
 impl Model {
     pub(super) fn cursor_pane(&self, c: &Cursor) -> Option<&Pane> {
-        self.windows.iter().find(|p| {
-            c.x >= p.x && c.x < p.x + p.w && c.y >= p.y && c.y < p.y + p.h - 1
-        })
+        self.windows.iter().find(|p| p.contains_text(c.x, c.y))
     }
 
     pub(super) fn same_cursor_space(&self, next: &Self) -> bool {
@@ -55,8 +84,7 @@ impl Model {
             return false;
         }
         match (self.cursor_pane(c), next.cursor_pane(n)) {
-            (Some(a), Some(b)) => (a.id, a.x, a.y, a.w, a.h, &a.buffer) ==
-                (b.id, b.x, b.y, b.w, b.h, &b.buffer),
+            (Some(a), Some(b)) => a.same_space(b),
             (None, None) => c.y == n.y, // minibuffer
             _ => false,
         }
@@ -77,7 +105,7 @@ pub struct Face {
     pub boxed: bool,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct Seg {
     pub x: u32,

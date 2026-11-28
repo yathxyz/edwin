@@ -37,7 +37,7 @@ type DispEchoGlyph = Omit<EdGlyph, 'cur'> & { cur?: boolean };
 /* A text row of a window as drawn: the buffer position of each cell (-1: none), the end of its text. */
 interface DispRow { y: number; pos: Int32Array; end: number; endX: number }
 /* A window's rectangle from layout; drawWindow fills map, textX and textW. */
-interface DispRect { win: EdWindow; x: number; y: number; w: number; h: number; map: DispRow[]; textX: number; textW: number }
+interface DispRect { win: EdWindow; x: number; y: number; w: number; h: number; map: DispRow[]; textX: number; textW: number; scroll?: EdDisplayScroll }
 interface DispDivider { x: number; y: number; h: number }
 interface DispLaid { line: EdRenderedLine; gl: DispGlyph[]; rows: DispGlyph[][] }
 type DispPainter = (g: Grid, y: number) => void;
@@ -269,13 +269,13 @@ class Grid {
   fill(x: number, y: number, n: number, k: string) { for (let i = 0; i < n; i++) if (x + i >= 0 && x + i < this.cols && y >= 0 && y < this.rows) this.cell(x + i, y, ' ', k); }
   addClass(x: number, y: number, c: string) { if (y >= 0 && y < this.rows && x >= 0 && x < this.cols) this.fc[y][x] += ' ' + c; }
   /* Row Y as segments {x, w, text, f}: runs of equal classes, F from FACE (classes -> face index). */
-  segments(y: number, face: (k: string) => number) {
+  segments(y: number, face: (k: string) => number, cuts?: ReadonlySet<number>) {
     const row = this.ch[y], fr = this.fc[y], out: EdSegment[] = [];
     let x = 0;
     while (x < this.cols) {
       const k = fr[x];
       let e = x + 1;
-      while (e < this.cols && (fr[e] === k || row[e] === '')) e++;
+      while (e < this.cols && (row[e] === '' || (fr[e] === k && !cuts?.has(e)))) e++;
       out.push({ x, w: e - x, text: row.slice(x, e).join(''), f: face(k) });
       x = e;
     }
@@ -368,7 +368,7 @@ function cursorColor(state: string | null, theme: DispTheme) {
 
 /* Draw window R (a rectangle from layout) into G; ST is its windowState. Fills R.map (each text row's buffer
    positions, for posAt) and returns where its cursor went. */
-function drawWindow(g: Grid, r: DispRect, st: EdWindowState): { x: number; y: number } | null {
+function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean): { x: number; y: number } | null {
   const w = r.win, { b, selected, numbers, nowrap, centered, pt, opts } = st;
   const textRows = Math.max(0, r.h - 1);
   const total = Ed.lineCountB(b);
@@ -401,6 +401,8 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState): { x: number; y: nu
      view: the rows above it are skipped. */
   let skip = textRows > 0 && curRow >= textRows ? curRow - textRows + 1 : 0;
   r.map = []; r.textX = x0; r.textW = cols;
+  const keys: EdDisplayScroll['keys'] | null = gui ? [] : null;
+  if (keys) r.scroll = { bufferId: String(b.id), version: b.ver, folds: b._foldVer || 0, textX: x0, textW: cols, horizontal: hs, keys };
   let y = r.y, shownLines = 0, cursor: { x: number; y: number } | null = null;
   for (const x of laid) {
     if (y >= r.y + textRows) break;
@@ -409,6 +411,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState): { x: number; y: nu
     x.rows.forEach((rw, i) => {
       if (skip > 0) { skip--; return; }
       if (y >= r.y + textRows) return;
+      keys?.push([l.o, i]);
       g.fill(r.x, y, r.w, 'default');
       if (gw && i === 0 && l.n !== null && l.n !== undefined) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), l.cl && selected ? 'default ln cl' : 'default ln', r.x + gw);
       g.fill(x0, y, Math.min(cols, r.x + r.w - x0), rowBase);
@@ -571,6 +574,7 @@ function frameModel(f: EdFrame): EdDisplayModel {
   const size: { cols?: number; rows?: number } = f.backend!.size() || {}, cols = Math.max(1, size.cols! | 0), rows = Math.max(1, size.rows! | 0);
   const theme = f.theme || f.backend!.theme || (host.page.prefersDark && host.page.prefersDark() ? 'dark' : 'light');
   const g = new Grid(cols, rows);
+  const gui = !!f.backend!.gui;
   const wins = Ed.windowList(), states = new Map<EdWindow, EdWindowState>(wins.map(w => [w, Ed.windowState(w)]));
   const look = states.get(E.sel!) ? states.get(E.sel!)!.look : {};
   const echo = echoRows(f, look, cols, Math.max(1, Math.floor(rows / 2)));
@@ -580,7 +584,7 @@ function frameModel(f: EdFrame): EdDisplayModel {
   let cursor: EdDisplayModel['cursor'] = null;
   const ghosts: EdDisplayModel['ghosts'] = [];
   for (const r of rects) {
-    const st = states.get(r.win)!, c = drawWindow(g, r, st);
+    const st = states.get(r.win)!, c = drawWindow(g, r, st, gui);
     if (!c) continue;
     if (st.selected && !E.mini) {   // the frame's own cursor, hollow while the frame does not have the keyboard
       const state = st.look.state || null;
@@ -620,13 +624,18 @@ function frameModel(f: EdFrame): EdDisplayModel {
   };
   face('default');
   const lines: EdSegment[][] = [];
-  for (let y = 0; y < rows; y++) lines.push(g.segments(y, face));
+  // GUI segments stop at pane edges so Rust can move a pane without touching its neighbours.
+  const cuts = gui ? new Set(rects.flatMap(r => [r.x, r.x + r.w])) : undefined;
+  for (let y = 0; y < rows; y++) lines.push(g.segments(y, face, cuts));
   f._layout = { rects, winH, cols, rows, echoRows: echo.rows.length };
   const sb = E.sel && E.sel.buffer;
   return {
     cols, rows, theme, focused: !!f.focused, title: sb ? sb.name : '',
     faces, lines, cursor, ghosts, presence,
-    windows: rects.map(r => ({ id: r.win.id, x: r.x, y: r.y, w: r.w, h: r.h, selected: r.win === E.sel, buffer: r.win.buffer.name, start: r.win.start, lastLine: r.win.lastLine })),
+    windows: rects.map(r => ({ id: r.win.id, x: r.x, y: r.y, w: r.w, h: r.h, selected: r.win === E.sel, buffer: r.win.buffer.name, start: r.win.start, lastLine: r.win.lastLine,
+      ...(r.scroll ? { scroll: r.scroll } : {}) })),
+    // Completion is painted over the text grid and must remain anchored to the current model.
+    ...(gui && E.corfu && !E.mini && cursor ? { scrollBlocked: true } : {}),
   };
 }
 H.renderModel = f => {

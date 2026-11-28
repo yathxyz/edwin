@@ -10,6 +10,7 @@
 mod model;
 mod motion;
 mod render;
+mod scroll;
 mod text;
 
 use crate::bridge;
@@ -17,6 +18,7 @@ use crate::sys::{self, window::Waker, Wake};
 use model::Model;
 use motion::{CursorMotion, Shape};
 use render::Renderer;
+use scroll::Scroll;
 use serde_json::json;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -57,6 +59,7 @@ struct App {
     events: Vec<String>,
     model: Option<Model>,
     cursor: Option<CursorMotion>,
+    scroll: Scroll,
     reduced_motion: bool,
     frame_period: Duration,
     next_frame: Option<Instant>,
@@ -97,6 +100,10 @@ impl App {
 
     fn reset_motion(&mut self) {
         self.next_frame = None;
+        self.scroll.panes.clear();
+        if let Some(g) = self.gfx.as_mut() {
+            g.renderer.invalidate();
+        }
         self.cursor = self.model.as_ref().and_then(|m| m.cursor.as_ref().map(|c| {
             CursorMotion::new([c.x as f32, c.y as f32], Shape::new(&c.shape, m.focused), Instant::now())
         }));
@@ -285,12 +292,14 @@ impl App {
         if let Some(j) = json {
             match serde_json::from_str::<Model>(&j) {
                 Ok(m) => {
-                    self.update_cursor(&m, now);
+                    let shift = self.update_scroll(&m, now);
+                    self.update_cursor(&m, now, shift);
                     self.model = Some(m);
                     fresh = true;
                     if let Some(g) = self.gfx.as_mut() {
                         g.renderer.invalidate();
                     }
+                    self.update_window();
                 }
                 Err(e) => trace(&format!("bad model: {e}")),
             }
@@ -303,22 +312,41 @@ impl App {
         }
     }
 
-    fn update_cursor(&mut self, m: &Model, now: Instant) {
+    /// Return the change in viewport transform under the new cursor.
+    fn update_scroll(&mut self, m: &Model, now: Instant) -> f32 {
+        let pane = m.cursor.as_ref().and_then(|c| m.cursor_pane(c));
+        let before = pane.map_or(0.0, |p| self.scroll.shift(p.id, now));
+        let composing = self.gfx.as_ref().is_some_and(|g| !g.renderer.preedit.is_empty());
+        let duration = if composing { Duration::ZERO } else { self.duration(m, m.motion.scroll) };
+        self.scroll.update(self.model.as_ref(), m, now, duration);
+        before - pane.map_or(0.0, |p| self.scroll.shift(p.id, now))
+    }
+
+    fn duration(&self, m: &Model, ms: f32) -> Duration {
+        if m.motion.enabled && !self.reduced_motion {
+            Duration::from_secs_f32(ms.clamp(0.0, 1000.0) / 1000.0)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn update_cursor(&mut self, m: &Model, now: Instant, rebase_y: f32) {
         let Some(c) = &m.cursor else {
             self.cursor = None;
             return;
         };
         let pos = [c.x as f32, c.y as f32];
         let shape = Shape::new(&c.shape, m.focused);
-        let duration = if m.motion.enabled && !self.reduced_motion && m.focused
-            && self.model.as_ref().is_some_and(|old| old.same_cursor_space(m))
-        {
-            Duration::from_secs_f32(m.motion.cursor.clamp(0.0, 1000.0) / 1000.0)
+        let duration = if m.focused && self.model.as_ref().is_some_and(|old| old.same_cursor_space(m)) {
+            self.duration(m, m.motion.cursor)
         } else {
             Duration::ZERO
         };
-        self.cursor.get_or_insert_with(|| CursorMotion::new(pos, shape, now))
-            .update(pos, shape, now, duration);
+        let cursor = self.cursor.get_or_insert_with(|| CursorMotion::new(pos, shape, now));
+        if rebase_y != 0.0 {
+            cursor.rebase_y(rebase_y);
+        }
+        cursor.update(pos, shape, now, duration);
     }
 
     fn action(&mut self, name: &str, arg: &str) {
@@ -342,12 +370,9 @@ impl App {
         }
     }
 
-    fn draw(&mut self) {
-        let now = Instant::now();
-        let cursor = self.cursor.as_ref().map(|c| c.frame(now));
-        self.next_frame = cursor.as_ref().and_then(|f| f.end).map(|end| end.min(now + self.frame_period));
+    fn update_window(&mut self) {
         let (Some(g), Some(text), Some(m)) =
-            (self.gfx.as_mut(), self.text.as_mut(), self.model.as_ref())
+            (self.gfx.as_ref(), self.text.as_ref(), self.model.as_ref())
         else {
             return;
         };
@@ -372,11 +397,24 @@ impl App {
                 PhysicalSize::new(cw, ch),
             );
         }
+    }
+
+    fn draw(&mut self) {
+        let now = Instant::now();
+        let cursor = self.cursor.as_ref().map(|c| c.frame(now));
+        self.next_frame = cursor.as_ref().and_then(|f| f.end).max(self.scroll.end(now))
+            .map(|end| end.min(now + self.frame_period));
+        let (Some(g), Some(text), Some(m)) =
+            (self.gfx.as_mut(), self.text.as_mut(), self.model.as_ref())
+        else {
+            return;
+        };
         let frame = match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 g.surface.configure(&g.renderer.device, &g.config);
+                g.window.request_redraw();
                 return;
             }
             _ => return,
@@ -390,6 +428,8 @@ impl App {
             self.pad,
             self.scale as f32,
             cursor.as_ref(),
+            &self.scroll,
+            now,
         );
         g.window.pre_present_notify();
         g.renderer.queue.present(frame);
@@ -425,9 +465,6 @@ impl ApplicationHandler<Wake> for App {
                 self.fonts();
                 if let Some(g) = self.gfx.as_ref() {
                     let size = g.window.inner_size();
-                    if let Some(g) = self.gfx.as_mut() {
-                        g.renderer.invalidate();
-                    }
                     self.set_size(size);
                 }
                 self.push(json!({"type": "resize"}));
@@ -438,6 +475,7 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::Ime(ime) => match ime {
                 Ime::Enabled | Ime::Disabled => {}
                 Ime::Preedit(s, _) => {
+                    self.reset_motion();
                     if let Some(g) = self.gfx.as_mut() {
                         g.renderer.preedit = s;
                         g.renderer.invalidate();
@@ -581,6 +619,7 @@ impl Gui {
             mouse: None,
             buttons: 0,
             cursor: None,
+            scroll: Scroll::default(),
             reduced_motion: prefers_reduced_motion(),
             frame_period: Duration::from_nanos(16_666_667),
             next_frame: None,
@@ -687,6 +726,7 @@ mod tests {
         let (cw, ch) = (text.cell_w, text.cell_h);
         let (w, h) = (m.cols * cw, m.rows * ch);
         let now = Instant::now();
+        let scroll = super::Scroll::default();
         let mut motion = CursorMotion::new([1.0, 2.0], Shape::Bar, now);
         motion.update([18.0, 2.0], Shape::Box, now, Duration::from_millis(80));
         let dump_dir = std::env::var_os("EDWIN_TEST_MOTION_DUMP").map(std::path::PathBuf::from);
@@ -694,8 +734,9 @@ mod tests {
             if dump_dir.is_none() && ms != 32 && ms != 80 {
                 continue;
             }
-            let f = motion.frame(now + Duration::from_millis(ms));
-            let px = match render_rgba_cursor(&m, &mut text, w, h, Some(&f)) {
+            let at = now + Duration::from_millis(ms);
+            let f = motion.frame(at);
+            let px = match render_rgba_cursor(&m, &mut text, w, h, Some(&f), &scroll, at) {
                 Ok(p) => p,
                 Err(e) => {
                     assert!(dump_dir.is_none(), "cannot dump motion: {e}");
@@ -715,6 +756,91 @@ mod tests {
             if let Some(dir) = &dump_dir {
                 std::fs::create_dir_all(dir).unwrap();
                 dump_ppm(dir.join(format!("cursor-{ms:03}.ppm")), &px, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_motion_draws_outgoing_rows_without_moving_split_chrome() {
+        use super::render::render_rgba_cursor;
+        use super::{CursorMotion, Duration, Instant, Scroll, Shape};
+        use serde_json::json;
+        let viewport = |start: u32, cursor_y: u32| -> Model {
+            let keys: Vec<_> = (start..start + 4).map(|i| [10 * i, 0]).collect();
+            let lines: Vec<_> = (0..7).map(|y| {
+                let (s, f) = if (1..=4).contains(&y) {
+                    let n = start + y - 1;
+                    (format!(" row {n:02}   "), n + 1)
+                } else { (" modeline ".to_owned(), 7) };
+                json!([{"x":0,"w":10,"text":s,"f":f},
+                    {"x":11,"w":12,"text":" other pane ","f":8}])
+            }).collect();
+            serde_json::from_value(json!({
+                "cols":23,"rows":7,"focused":true,
+                "faces":[{"bg":"#000","fg":"#fff"},{"bg":"#200"},{"bg":"#400"},{"bg":"#600"},
+                    {"bg":"#800"},{"bg":"#a00"},{"bg":"#c00"},{"bg":"#008"},{"bg":"#080"}],
+                "lines":lines,"cursor":{"x":2,"y":cursor_y,"shape":"bar","color":"#fff"},
+                "windows":[{"id":1,"x":0,"y":1,"w":10,"h":5,"buffer":"test",
+                    "scroll":{"bufferId":"1","version":1,"folds":0,"textX":0,"textW":10,
+                              "horizontal":0,"keys":keys}}]
+            })).unwrap()
+        };
+        let (old, new) = (viewport(0, 3), viewport(2, 2));
+        let mut text = Text::new(None, 14.0);
+        if text.empty {
+            eprintln!("skipped: no fonts");
+            return;
+        }
+        let (cw, ch) = (text.cell_w, text.cell_h);
+        let (w, h) = (new.cols * cw, new.rows * ch);
+        let start = Instant::now();
+        let time = Duration::from_millis(100);
+        let mut scroll = Scroll::default();
+        scroll.update(Some(&old), &new, start, time);
+        let mut cursor = CursorMotion::new([2.0, 3.0], Shape::Bar, start);
+        cursor.rebase_y(-scroll.shift(1, start));
+        cursor.update([2.0, 2.0], Shape::Bar, start, Duration::from_millis(80));
+        let dump_dir = std::env::var_os("EDWIN_TEST_MOTION_DUMP").map(std::path::PathBuf::from);
+        for ms in [0, 16, 33, 50, 67, 83, 100] {
+            if dump_dir.is_none() && !matches!(ms, 0 | 50 | 100) {
+                continue;
+            }
+            let at = start + Duration::from_millis(ms);
+            let px = match render_rgba_cursor(&new, &mut text, w, h, Some(&cursor.frame(at)), &scroll, at) {
+                Ok(p) => p,
+                Err(e) => {
+                    assert!(dump_dir.is_none(), "cannot dump motion: {e}");
+                    eprintln!("skipped: {e}");
+                    return;
+                }
+            };
+            let rgb = |x, y| {
+                let i = ((y * w + x) * 4) as usize;
+                [px[i], px[i + 1], px[i + 2]]
+            };
+            assert_eq!(rgb(10 * cw, 2 * ch), [0, 0, 0], "divider");
+            assert_eq!(rgb(w - 1, 2 * ch), [0, 0x88, 0], "right pane");
+            assert_eq!(rgb(10 * cw - 1, 5 * ch), [0, 0, 0x88], "modeline");
+            assert_eq!(rgb(10 * cw - 1, ch / 2), [0, 0, 0x88], "area above pane");
+            match ms {
+                0 => {
+                    assert_eq!(rgb(10 * cw - 1, ch), [0x22, 0, 0], "old top row");
+                    assert_eq!(rgb(2 * cw, 3 * ch + 1), [255; 3], "caret starts at its previous screen position");
+                }
+                50 => {
+                    assert_eq!(rgb(10 * cw - 1, ch), [0x44, 0, 0], "outgoing strip");
+                    assert_eq!(rgb(10 * cw - 1, ch + ch / 2), [0x66, 0, 0], "incoming strip");
+                }
+                100 => {
+                    assert_eq!(rgb(10 * cw - 1, ch), [0x66, 0, 0], "new top row");
+                    assert_eq!(rgb(2 * cw, 2 * ch + 1), [255; 3], "caret lands in its logical cell");
+                    assert_eq!(scroll.end(at), None);
+                }
+                _ => {}
+            }
+            if let Some(dir) = &dump_dir {
+                std::fs::create_dir_all(dir).unwrap();
+                dump_ppm(dir.join(format!("scroll-{ms:03}.ppm")), &px, w, h);
             }
         }
     }
