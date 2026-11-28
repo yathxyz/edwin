@@ -68,12 +68,14 @@ struct edwin_env {
     void (*free_global_ref)(edwin_env *, edwin_value);
 };
 
-/* Check the version and the byte length of the prefix used by the module. */
+/* Inside init, the module must check the version and size of the prefix it uses. */
 #define EDWIN_ENV_HAS(env, member) \
     ((env)->size >= offsetof(edwin_env, member) + sizeof((env)->member) && \
      (env)->abi_version == EDWIN_MODULE_ABI_VERSION)
 
-/* Use EDWIN_MODULE_VERSION once in the library; init returns zero on success. */
+/* Use EDWIN_MODULE_VERSION once in the library; init returns zero on success.
+   Module paths must be valid UTF-8. Rust modules must catch their own panics in
+   init, primitives, and finalizers; an uncaught panic at the C boundary aborts Edwin. */
 EDWIN_MODULE_EXPORT extern const uint32_t edwin_module_abi_version;
 #define EDWIN_MODULE_VERSION \
     EDWIN_MODULE_EXPORT const uint32_t edwin_module_abi_version = EDWIN_MODULE_ABI_VERSION

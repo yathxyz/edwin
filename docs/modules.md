@@ -4,7 +4,7 @@ A native module is a shared library that runs **with Edwin's full rights**. Load
 
 ## Build and load
 
-Use the single [edwin-module.h](../native/include/edwin-module.h) header (`include/edwin-module.h` in the packaged desktop). Export `EDWIN_MODULE_VERSION` and `edwin_module_init(edwin_env *)`. Check `EDWIN_ENV_HAS(env, last_field_used)` before using the table, register primitives with `define_primitive`, and return zero on success. Names and docstrings are UTF-8. Prefix primitive names to avoid replacing other Scheme bindings.
+Use the single [edwin-module.h](../native/include/edwin-module.h) header (`include/edwin-module.h` in the packaged desktop). Export `EDWIN_MODULE_VERSION` and `edwin_module_init(edwin_env *)`. The module must check the table size and version **inside init**, with `EDWIN_ENV_HAS(env, last_field_used)`, before using the table. Register primitives with `define_primitive` and return zero on success. Names and docstrings are UTF-8. Prefix primitive names to avoid replacing other Scheme bindings.
 
 From the checkout on Linux:
 
@@ -35,7 +35,7 @@ In Scheme (use `.dll` on Windows):
 (example-rust-counter-next counter)
 ```
 
-`load-module` uses the named path, relative to Edwin's working directory or absolute; `~/` expands to home. `require` searches directories in order, trying `FEATURE.scm` before `FEATURE.so` (Linux) or `FEATURE.dll` (Windows) in each. A Scheme file must call `provide`; a successful native load through `require` provides the requested feature automatically. An explicit filename ending in `.so`, `.dll` or `.dylib` selects native loading, not the Scheme reader. `.dylib` is the macOS suffix; Edwin has no macOS module host. Successfully resolved paths are initialized once per Scheme runtime; symlink aliases share that path. A failed load at a resolved path is not retried until restart. Libraries are not unloaded or hot-reloaded.
+Module paths must be valid UTF-8. `load-module` uses the named path, relative to Edwin's working directory or absolute; `~/` expands to home. `require` searches directories in order, trying `FEATURE.scm` before `FEATURE.so` (Linux) or `FEATURE.dll` (Windows) in each. A Scheme file must call `provide`; a successful native load through `require` provides the requested feature automatically. An explicit filename ending in `.so`, `.dll` or `.dylib` selects native loading, not the Scheme reader. `.dylib` is the macOS suffix; Edwin has no macOS module host. Successfully resolved paths are initialized once per Scheme runtime; symlink aliases share that path. A failed load at a resolved path is not retried until restart. Libraries are not unloaded or hot-reloaded.
 
 A registered primitive is a regular Scheme procedure: function-name completion, `describe-function` and `procedure-documentation` see it. It is not an interactive command by itself; wrap it in `define-command` for `M-x` or a key binding.
 
@@ -45,7 +45,7 @@ A registered primitive is a regular Scheme procedure: function-name completion, 
 - Save Scheme values with `make_global_ref`; the returned token is valid across callbacks in that module and runtime until `free_global_ref`. This is a GC root, not a serialized value. The same library can be called by separate evaluators, so synchronize shared native state.
 - User pointers carry an opaque address. Only the owning module can extract it. On successful construction, Edwin takes responsibility for calling the optional finalizer when the object is collected. Do not depend on when it runs or on process-exit cleanup. A finalizer gets no environment and must not call Scheme or unwind out of native code.
 - `funcall` accepts a Scheme procedure or a symbol naming a global procedure; it cannot wait for asynchronous operations. A Scheme error/control transfer from that call is propagated when native code returns. `signal_error` records a `module-error`; the first failure wins. After failure, the remaining env operations do nothing and return their failure sentinel. Return promptly. Zero is not a valid value token.
-- The Rust example mirrors the header with `#[repr(C)]` and catches unwinding panics **in the library**, before returning across `extern "C"`. It reports them with `signal_error` when there is an active environment. Edwin cannot recover from aborts, memory faults or unwinding across the C boundary.
+- Rust modules must catch their own panics inside init, primitives, and finalizers, before they reach the `extern "C"` boundary. An uncaught panic at that boundary aborts Edwin; so does a panic in a module built with `panic=abort`. The Rust example uses `panic=unwind`, catches panics inside the library, and calls `signal_error` when there is an active environment.
 
 ## Process and ABI
 
