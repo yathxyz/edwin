@@ -1997,6 +1997,9 @@ interface EdFace {
   underline?: boolean;
   strike?: boolean;
   box?: boolean;
+  /* GUI-only alternate backgrounds for selection and modeline transitions. */
+  selectionBase?: string;
+  focusOther?: string;
 }
 /* A segment of a row: TEXT takes W cells from column X in face F. cw: each character's width (gui.ts). */
 interface EdSegment {

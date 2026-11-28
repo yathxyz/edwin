@@ -275,7 +275,11 @@ class Grid {
     while (x < this.cols) {
       const k = fr[x];
       let e = x + 1;
-      while (e < this.cols && (row[e] === '' || (fr[e] === k && !cuts?.has(e)))) e++;
+      if (cuts) {
+        while (e < this.cols && (row[e] === '' || (fr[e] === k && !cuts.has(e)))) e++;
+      } else {
+        while (e < this.cols && (fr[e] === k || row[e] === '')) e++;
+      }
       out.push({ x, w: e - x, text: row.slice(x, e).join(''), f: face(k) });
       x = e;
     }
@@ -616,7 +620,18 @@ function frameModel(f: EdFrame): EdDisplayModel {
   const face = (k: string) => {
     let i = byKey.get(k);
     if (i !== undefined) return i;
-    const fc = resolveFace(k, theme), j = JSON.stringify(fc);
+    const fc = resolveFace(k, theme);
+    if (gui && k.includes(' rg')) {
+      const rest = k.split(' ').filter(c => c !== 'rg').join(' ');
+      const base = resolveFace(rest, theme).bg;
+      if (base !== fc.bg) fc.selectionBase = base;
+    } else if (gui && (k === 'modeline' || k.startsWith('modeline '))) {
+      const cls = k.split(' ');
+      const other = cls.includes('inactive') ? cls.filter(c => c !== 'inactive') : [...cls, 'inactive'];
+      const bg = resolveFace(other.join(' '), theme).bg;
+      if (bg !== fc.bg) fc.focusOther = bg;
+    }
+    const j = JSON.stringify(fc);
     i = byJson.get(j);
     if (i === undefined) { i = faces.length; faces.push(fc); byJson.set(j, i); }
     byKey.set(k, i);
@@ -629,14 +644,18 @@ function frameModel(f: EdFrame): EdDisplayModel {
   for (let y = 0; y < rows; y++) lines.push(g.segments(y, face, cuts));
   f._layout = { rects, winH, cols, rows, echoRows: echo.rows.length };
   const sb = E.sel && E.sel.buffer;
-  return {
+  const model: EdDisplayModel = {
     cols, rows, theme, focused: !!f.focused, title: sb ? sb.name : '',
     faces, lines, cursor, ghosts, presence,
-    windows: rects.map(r => ({ id: r.win.id, x: r.x, y: r.y, w: r.w, h: r.h, selected: r.win === E.sel, buffer: r.win.buffer.name, start: r.win.start, lastLine: r.win.lastLine,
-      ...(r.scroll ? { scroll: r.scroll } : {}) })),
-    // Completion is painted over the text grid and must remain anchored to the current model.
-    ...(gui && E.corfu && !E.mini && cursor ? { scrollBlocked: true } : {}),
+    windows: rects.map(r => {
+      const w: EdDisplayModel['windows'][number] = { id: r.win.id, x: r.x, y: r.y, w: r.w, h: r.h, selected: r.win === E.sel, buffer: r.win.buffer.name, start: r.win.start, lastLine: r.win.lastLine };
+      if (r.scroll) w.scroll = r.scroll;
+      return w;
+    }),
   };
+  // Completion is painted over the text grid and must remain anchored to the current model.
+  if (gui && E.corfu && !E.mini && cursor) model.scrollBlocked = true;
+  return model;
 }
 H.renderModel = f => {
   const model = frameModel(f);

@@ -7,6 +7,7 @@
 //! The loop is main.rs's: winit's events are pumped (EventLoopExtPumpEvents) between turns of JS, and a helper
 //! thread waits on the signal pipe and edwind's sockets so that either wakes the pump.
 
+mod fades;
 mod model;
 mod motion;
 mod render;
@@ -15,9 +16,10 @@ mod text;
 
 use crate::bridge;
 use crate::sys::{self, window::Waker, Wake};
+use fades::Fades;
 use model::Model;
 use motion::{CursorMotion, Shape};
-use render::Renderer;
+use render::{Projection, Renderer};
 use scroll::Scroll;
 use serde_json::json;
 use std::cell::RefCell;
@@ -60,6 +62,7 @@ struct App {
     model: Option<Model>,
     cursor: Option<CursorMotion>,
     scroll: Scroll,
+    fades: Fades,
     reduced_motion: bool,
     frame_period: Duration,
     next_frame: Option<Instant>,
@@ -101,6 +104,7 @@ impl App {
     fn reset_motion(&mut self) {
         self.next_frame = None;
         self.scroll.panes.clear();
+        self.fades = Fades::default();
         if let Some(g) = self.gfx.as_mut() {
             g.renderer.invalidate();
         }
@@ -294,6 +298,9 @@ impl App {
                 Ok(m) => {
                     let shift = self.update_scroll(&m, now);
                     self.update_cursor(&m, now, shift);
+                    let selection = self.duration(&m, m.motion.selection);
+                    let focus = self.duration(&m, m.motion.focus);
+                    self.fades.update(self.model.as_ref(), &m, now, selection, focus);
                     self.model = Some(m);
                     fresh = true;
                     if let Some(g) = self.gfx.as_mut() {
@@ -403,6 +410,7 @@ impl App {
         let now = Instant::now();
         let cursor = self.cursor.as_ref().map(|c| c.frame(now));
         self.next_frame = cursor.as_ref().and_then(|f| f.end).max(self.scroll.end(now))
+            .max(self.fades.end(now))
             .map(|end| end.min(now + self.frame_period));
         let (Some(g), Some(text), Some(m)) =
             (self.gfx.as_mut(), self.text.as_mut(), self.model.as_ref())
@@ -427,9 +435,7 @@ impl App {
             (g.config.width, g.config.height),
             self.pad,
             self.scale as f32,
-            cursor.as_ref(),
-            &self.scroll,
-            now,
+            Projection { cursor: cursor.as_ref(), scroll: &self.scroll, fades: &self.fades, now },
         );
         g.window.pre_present_notify();
         g.renderer.queue.present(frame);
@@ -620,6 +626,7 @@ impl Gui {
             buttons: 0,
             cursor: None,
             scroll: Scroll::default(),
+            fades: Fades::default(),
             reduced_motion: prefers_reduced_motion(),
             frame_period: Duration::from_nanos(16_666_667),
             next_frame: None,
@@ -710,7 +717,7 @@ mod tests {
 
     #[test]
     fn cursor_motion_draws_a_readable_transit_and_a_wide_block_at_rest() {
-        use super::render::render_rgba_cursor;
+        use super::render::{render_rgba_frame, Projection};
         use super::{CursorMotion, Duration, Instant, Shape};
         let m: Model = serde_json::from_str(r##"{
             "cols":24,"rows":5,"focused":true,
@@ -727,6 +734,7 @@ mod tests {
         let (w, h) = (m.cols * cw, m.rows * ch);
         let now = Instant::now();
         let scroll = super::Scroll::default();
+        let fades = super::Fades::default();
         let mut motion = CursorMotion::new([1.0, 2.0], Shape::Bar, now);
         motion.update([18.0, 2.0], Shape::Box, now, Duration::from_millis(80));
         let dump_dir = std::env::var_os("EDWIN_TEST_MOTION_DUMP").map(std::path::PathBuf::from);
@@ -736,7 +744,9 @@ mod tests {
             }
             let at = now + Duration::from_millis(ms);
             let f = motion.frame(at);
-            let px = match render_rgba_cursor(&m, &mut text, w, h, Some(&f), &scroll, at) {
+            let px = match render_rgba_frame(&m, &mut text, (w, h), Projection {
+                cursor: Some(&f), scroll: &scroll, fades: &fades, now: at,
+            }) {
                 Ok(p) => p,
                 Err(e) => {
                     assert!(dump_dir.is_none(), "cannot dump motion: {e}");
@@ -762,7 +772,7 @@ mod tests {
 
     #[test]
     fn scroll_motion_draws_outgoing_rows_without_moving_split_chrome() {
-        use super::render::render_rgba_cursor;
+        use super::render::{render_rgba_frame, Projection};
         use super::{CursorMotion, Duration, Instant, Scroll, Shape};
         use serde_json::json;
         let viewport = |start: u32, cursor_y: u32| -> Model {
@@ -796,6 +806,7 @@ mod tests {
         let start = Instant::now();
         let time = Duration::from_millis(100);
         let mut scroll = Scroll::default();
+        let fades = super::Fades::default();
         scroll.update(Some(&old), &new, start, time);
         let mut cursor = CursorMotion::new([2.0, 3.0], Shape::Bar, start);
         cursor.rebase_y(-scroll.shift(1, start));
@@ -806,7 +817,9 @@ mod tests {
                 continue;
             }
             let at = start + Duration::from_millis(ms);
-            let px = match render_rgba_cursor(&new, &mut text, w, h, Some(&cursor.frame(at)), &scroll, at) {
+            let px = match render_rgba_frame(&new, &mut text, (w, h), Projection {
+                cursor: Some(&cursor.frame(at)), scroll: &scroll, fades: &fades, now: at,
+            }) {
                 Ok(p) => p,
                 Err(e) => {
                     assert!(dump_dir.is_none(), "cannot dump motion: {e}");
@@ -843,6 +856,74 @@ mod tests {
                 dump_ppm(dir.join(format!("scroll-{ms:03}.ppm")), &px, w, h);
             }
         }
+    }
+
+    #[test]
+    fn fade_motion_draws_selection_and_transfers_modeline_emphasis() {
+        use super::render::{render_rgba_frame, Projection};
+        use super::{Duration, Fades, Instant, Scroll};
+        use serde_json::json;
+        let model = |selected: bool| -> Model {
+            let (region, left, right) = if selected { (1, 2, 3) } else { (0, 3, 2) };
+            serde_json::from_value(json!({
+                "cols":9,"rows":3,"focused":true,
+                "faces":[{"bg":"#000"},{"bg":"#f00","selectionBase":selected.then_some("#000")},
+                    {"bg":"#0f0","focusOther":"#040"},{"bg":"#040","focusOther":"#0f0"}],
+                "lines":[[{"x":0,"w":2,"text":"  ","f":region}],
+                    [{"x":0,"w":4,"text":"    ","f":left},{"x":5,"w":4,"text":"    ","f":right}]],
+                "windows":[{"id":1,"x":0,"y":0,"w":4,"h":2,"buffer":"left","selected":selected},
+                    {"id":2,"x":5,"y":0,"w":4,"h":2,"buffer":"right","selected":!selected}]
+            })).unwrap()
+        };
+        let (a, b) = (model(false), model(true));
+        let mut text = Text::new(None, 14.0);
+        if text.empty {
+            eprintln!("skipped: no fonts");
+            return;
+        }
+        let (cw, ch) = (text.cell_w, text.cell_h);
+        let (w, h) = (b.cols * cw, b.rows * ch);
+        let start = Instant::now();
+        let duration = Duration::from_millis(60);
+        let scroll = Scroll::default();
+        let mut fades = Fades::default();
+        let dump_dir = std::env::var_os("EDWIN_TEST_MOTION_DUMP").map(std::path::PathBuf::from);
+        let ms_values = if dump_dir.is_some() { &[0, 15, 30, 45, 60][..] } else { &[0, 30, 60][..] };
+        for (direction, old, new, start) in [("in", &a, &b, start), ("out", &b, &a, start + duration)] {
+            fades.update(Some(old), new, start, duration, duration);
+            for &ms in ms_values {
+                let at = start + Duration::from_millis(ms);
+                let px = match render_rgba_frame(new, &mut text, (w, h), Projection {
+                    cursor: None, scroll: &scroll, fades: &fades, now: at,
+                }) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        assert!(dump_dir.is_none(), "cannot dump motion: {e}");
+                        eprintln!("skipped: {e}");
+                        return;
+                    }
+                };
+                let channel = |x, y, c| px[((y * w + x) * 4 + c) as usize];
+                let red = channel(0, 0, 0);
+                let left = channel(0, ch, 1);
+                let right = channel(6 * cw, ch, 1);
+                if ms == 30 {
+                    assert!((1..255).contains(&red), "region is partially tinted");
+                    assert!((0x45..255).contains(&left) && (0x45..255).contains(&right));
+                }
+                if ms == 0 || ms == 60 {
+                    let on = (direction == "in") == (ms == 60);
+                    assert_eq!([red, left, right], if on { [255, 255, 0x44] } else { [0, 0x44, 255] });
+                }
+                if let Some(dir) = &dump_dir {
+                    std::fs::create_dir_all(dir).unwrap();
+                    dump_ppm(dir.join(format!("fade-{direction}-{ms:03}.ppm")), &px, w, h);
+                }
+            }
+            assert_eq!(fades.end(start + duration), None);
+        }
+        fades.update(Some(&a), &b, start + duration * 3, Duration::ZERO, Duration::ZERO);
+        assert_eq!(fades.end(start + duration * 3), None);
     }
 
     #[test]

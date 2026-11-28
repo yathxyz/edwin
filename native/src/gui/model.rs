@@ -27,11 +27,13 @@ pub(super) struct Motion {
     pub(super) enabled: bool,
     pub(super) cursor: f32,
     pub(super) scroll: f32,
+    pub(super) selection: f32,
+    pub(super) focus: f32,
 }
 
 impl Default for Motion {
     fn default() -> Self {
-        Self { enabled: true, cursor: 80.0, scroll: 100.0 }
+        Self { enabled: true, cursor: 80.0, scroll: 100.0, selection: 60.0, focus: 100.0 }
     }
 }
 
@@ -45,9 +47,11 @@ pub(super) struct Pane {
     pub(super) h: i32,
     pub(super) buffer: String,
     pub(super) scroll: Option<Viewport>,
+    #[serde(default)]
+    pub(super) selected: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Viewport {
     pub(super) buffer_id: String,
@@ -93,9 +97,12 @@ impl Model {
 
 #[derive(Deserialize, Default, Clone)]
 #[serde(default)]
+#[serde(rename_all = "camelCase")]
 pub struct Face {
     pub fg: Option<String>,
     pub bg: Option<String>,
+    pub selection_base: Option<String>,
+    pub focus_other: Option<String>,
     pub weight: Option<f64>,
     pub bold: bool,
     pub italic: bool,

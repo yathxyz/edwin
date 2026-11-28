@@ -24,11 +24,15 @@ function withWidths(m: EdDisplayModel) {
 
 const cursorDuration = 'gui-cursor-duration';
 const scrollDuration = 'gui-scroll-duration';
+const selectionDuration = 'gui-selection-duration';
+const focusDuration = 'gui-focus-duration';
 const motionEnabled = 'gui-motion';
 function installSettings() {
   globalThis.L.defvar(motionEnabled, true, 'Animate the native window unless the desktop requests reduced motion.');
   globalThis.L.defvar(cursorDuration, 80, 'Native window cursor animation in milliseconds; 0 snaps.');
   globalThis.L.defvar(scrollDuration, 100, 'Native window scrolling animation in milliseconds; 0 snaps.');
+  globalThis.L.defvar(selectionDuration, 60, 'Native window selection fade in milliseconds; 0 snaps.');
+  globalThis.L.defvar(focusDuration, 100, 'Native window modeline focus fade in milliseconds; 0 snaps.');
 }
 
 function duration(name: string, fallback: number) {
@@ -44,9 +48,11 @@ function screen(): EdGuiScreen {
       draw: m => N.guiDraw(JSON.stringify({
         ...withWidths(m),
         motion: {
-          enabled: globalThis.L.truthy(globalThis.L.get(motionEnabled)),
+          enabled: globalThis.L.get(motionEnabled) !== false,
           cursor: duration(cursorDuration, 80),
           scroll: duration(scrollDuration, 100),
+          selection: duration(selectionDuration, 60),
+          focus: duration(focusDuration, 100),
         },
       })),
       bell: () => N.guiAction('bell'),

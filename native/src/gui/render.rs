@@ -1,6 +1,7 @@
 //! Drawing a model with wgpu: one pipeline, one instanced quad per background run, glyph, line or cursor, in the
 //! order they stack; glyphs come from an atlas texture filled as characters first appear.
 
+use super::fades::Fades;
 use super::model::{self, cells, Model, Rgba};
 use super::motion::CursorFrame;
 use super::scroll::{Scroll, SCROLL_SLOTS};
@@ -26,11 +27,14 @@ const MASK: u32 = 1;
 const COLOR: u32 = 2;
 const CURSOR_MASK: u32 = 3;
 const TRAIL: u32 = 4;
+const SELECTION_IN: u32 = 5;
+const SELECTION_OUT: u32 = 6;
+const FOCUS: u32 = 7;
 const CURSOR_QUADS: usize = 5; // trail + four sides in a hollow cursor
 const CURSOR_CLIP_ONLY: u32 = 1 << 31;
 
 const SHADER: &str = r#"
-struct Globals { screen: vec2<f32>, atlas: vec2<f32>, cursor_fg: vec4<f32> };
+struct Globals { screen: vec2<f32>, atlas: vec2<f32>, cursor_fg: vec4<f32>, fades: vec4<f32> };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var tex: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
@@ -62,6 +66,10 @@ struct Out {
   o.p = vec4<f32>(px.x / g.screen.x * 2.0 - 1.0, 1.0 - px.y / g.screen.y * 2.0, 0.0, 1.0);
   o.uv = (i.uv.xy + corner * i.uv.zw) / g.atlas;
   o.color = i.color;
+  // Background rectangles reuse the atlas coordinates for their starting colour.
+  if (i.kind == 5u) { o.color = mix(i.uv, i.color, g.fades.x); }
+  if (i.kind == 6u) { o.color.a *= g.fades.x; }
+  if (i.kind == 7u) { o.color = mix(i.uv, i.color, g.fades.y); }
   o.kind = i.kind;
   o.pane = pane;
   return o;
@@ -71,7 +79,7 @@ struct Out {
     let clip = panes[o.pane - 1u].clip;
     if (any(o.p.xy < clip.xy) || any(o.p.xy >= clip.zw)) { discard; }
   }
-  if (o.kind == 0u || o.kind == 4u) { return o.color; }
+  if (o.kind == 0u || o.kind >= 4u) { return o.color; }
   let t = textureSampleLevel(tex, samp, o.uv, 0.0);
   if (o.kind == 1u || o.kind == 3u) {
     let c = select(o.color, g.cursor_fg, o.kind == 3u && g.cursor_fg.a > 0.0);
@@ -149,7 +157,7 @@ impl Renderer {
         });
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -398,6 +406,7 @@ impl Renderer {
         pad: f32,
         scale: f32,
         scroll: &Scroll,
+        fades: &Fades,
     ) -> Result<(Vec<Inst>, Scene), Full> {
         let (cw, ch) = (text.cell_w as f32, text.cell_h as f32);
         let line = scale.round().max(1.0);
@@ -424,8 +433,24 @@ impl Renderer {
                 let fg = model::color(face.fg.as_deref()).unwrap_or(def_fg);
                 let bg = model::color(face.bg.as_deref()).unwrap_or(def_bg);
                 let (sx, sy) = at(seg.x as f32, y as f32);
-                if bg != def_bg {
-                    under.push(paint_rect(this, sx, sy, seg.w as f32 * cw, ch, bg));
+                let mut background = paint_rect(this, sx, sy, seg.w as f32 * cw, ch, bg);
+                if current {
+                    if let Some(base) = model::color(face.selection_base.as_deref()) {
+                        background.kind = SELECTION_IN;
+                        background.uv = this.col(base);
+                    } else if let Some(other) = model::color(face.focus_other.as_deref()) {
+                        let from = m.windows.iter()
+                            .find(|p| y == p.y + p.h - 1 && (p.x..p.x + p.w).contains(&(seg.x as i32)))
+                            .and_then(|p| fades.focus_from(p));
+                        if let Some(from) = from {
+                            background.kind = FOCUS;
+                            let other = this.col(other);
+                            background.uv = std::array::from_fn(|i| other[i] + (background.color[i] - other[i]) * from);
+                        }
+                    }
+                }
+                if bg != def_bg || background.kind != RECT {
+                    under.push(background);
                 }
                 let w = face.weight.unwrap_or(400.0);
                 let style = if face.bold || w >= 600.0 {
@@ -493,6 +518,14 @@ impl Renderer {
                         pane.bounds[1] + row.index, i as u32 + 1, false)?;
                 }
             }
+        }
+        for band in &fades.released {
+            let (x, y) = at(band.x as f32, band.y as f32);
+            under.push(Inst {
+                kind: SELECTION_OUT,
+                motion: scroll.slot_at(band.x, band.y),
+                ..rect(self, x, y, band.w as f32 * cw, ch, band.color)
+            });
         }
         for g in &m.ghosts {
             let motion = scroll.slot_at(g.x, g.y);
@@ -602,17 +635,16 @@ impl Renderer {
         (w, h): (u32, u32),
         pad: f32,
         scale: f32,
-        cursor: Option<&CursorFrame>,
-        scroll: &Scroll,
-        now: Instant,
+        motion: Projection<'_>,
     ) {
+        let Projection { cursor, scroll, fades, now } = motion;
         if self.scene.is_none() {
-            let (insts, scene) = match self.scene(m, text, pad, scale, scroll) {
+            let (insts, scene) = match self.scene(m, text, pad, scale, scroll, fades) {
                 Ok(v) => v,
                 Err(Full) => {
                     // The atlas is full: start it again with this frame's glyphs only.
                     self.atlas = Atlas::default();
-                    self.scene(m, text, pad, scale, scroll).unwrap_or_default()
+                    self.scene(m, text, pad, scale, scroll, fades).unwrap_or_default()
                 }
             };
             let n = insts.len() as u64;
@@ -666,7 +698,9 @@ impl Renderer {
                     bytemuck::cast_slice(&quads));
             }
         }
-        let g = [w as f32, h as f32, ATLAS as f32, ATLAS as f32, inverse[0], inverse[1], inverse[2], inverse[3]];
+        let [selection, focus] = fades.weights(now);
+        let g = [w as f32, h as f32, ATLAS as f32, ATLAS as f32,
+            inverse[0], inverse[1], inverse[2], inverse[3], selection, focus, 0.0, 0.0];
         self.queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&g));
         let n = u64::from(scene.len);
         let bg = self.col(Self::background(m));
@@ -796,6 +830,13 @@ pub async fn device(
     Ok((adapter, device, queue))
 }
 
+pub(super) struct Projection<'a> {
+    pub(super) cursor: Option<&'a CursorFrame>,
+    pub(super) scroll: &'a Scroll,
+    pub(super) fades: &'a Fades,
+    pub(super) now: Instant,
+}
+
 /// Draws M offscreen at W x H and returns the pixels (RGBA, rows top to bottom): for tests.
 #[cfg(test)]
 pub fn render_rgba(m: &Model, text: &mut Text, w: u32, h: u32) -> Result<Vec<u8>, String> {
@@ -804,13 +845,14 @@ pub fn render_rgba(m: &Model, text: &mut Text, w: u32, h: u32) -> Result<Vec<u8>
         let now = std::time::Instant::now();
         CursorMotion::new([c.x as f32, c.y as f32], Shape::new(&c.shape, m.focused), now).frame(now)
     });
-    render_rgba_cursor(m, text, w, h, cursor.as_ref(), &Scroll::default(), Instant::now())
+    render_rgba_frame(m, text, (w, h), Projection {
+        cursor: cursor.as_ref(), scroll: &Scroll::default(), fades: &Fades::default(), now: Instant::now(),
+    })
 }
 
 #[cfg(test)]
-pub(super) fn render_rgba_cursor(
-    m: &Model, text: &mut Text, w: u32, h: u32, cursor: Option<&CursorFrame>,
-    scroll: &Scroll, now: Instant,
+pub(super) fn render_rgba_frame(
+    m: &Model, text: &mut Text, (w, h): (u32, u32), motion: Projection<'_>,
 ) -> Result<Vec<u8>, String> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -832,7 +874,7 @@ pub(super) fn render_rgba_cursor(
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
-    r.draw(m, text, &view, (w, h), 0.0, 1.0, cursor, scroll, now);
+    r.draw(m, text, &view, (w, h), 0.0, 1.0, motion);
     let row = (4 * w).div_ceil(256) * 256;
     let buf = r.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("readback"),

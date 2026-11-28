@@ -968,13 +968,15 @@ in the terminal; with no terminal either it exits with status 1.
 - **Cursor motion.** Within a pane the cursor eases between cells and shapes in 80 ms. Long jumps leave a short
   trailing stretch; one- or two-cell Insert steps snap. Switching panes, changing the grid, and leaving the
   editor for the minibuffer snap to the new cursor. Only the native window animates. In `init.scm`,
-  `(set! gui-motion #f)` disables all motion and `(set! gui-cursor-duration 0)` disables just the cursor
+  `(define gui-motion #f)` disables all motion and `(define gui-cursor-duration 0)` disables just the cursor
   (durations are in milliseconds, capped at 1000). Windows and GNOME (when `gsettings` is available) read
   the system's animation preference at launch.
   **Scroll** slides pane text and gutters over 100 ms, capped at one pane for a distant jump. Modelines,
   dividers and the minibuffer stay still. Reflow, edits and completion popups snap the viewport.
-  `(set! gui-scroll-duration 0)` disables just scrolling. To dump timed cursor and scroll frames through the
-  existing offscreen renderer, run from `native/`:
+  `(define gui-scroll-duration 0)` disables just scrolling. **Selection** backgrounds fade in and out in
+  60 ms (`gui-selection-duration`), and focus transfers between split modelines in 100 ms
+  (`gui-focus-duration`). Selection fades out only if the buffer and viewport still match.
+  There is no yank highlight. To dump timed frames through the existing offscreen renderer, run from `native/`:
   `EDWIN_TEST_MOTION_DUMP=/tmp/edwin-frames cargo test --release --bin edwin motion_draws -- --nocapture`.
 - **Events.** Keys arrive as the page's keydown does (key, code, modifiers) and are named by the core's own
   `Ed.keyName`, so a key means in the window what it means on the page. An input method's preedit is drawn at the
