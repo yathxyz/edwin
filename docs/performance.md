@@ -157,9 +157,11 @@ loading, the subsequent file open, paint, and the first help/completion request 
 | Median wire bytes | 240,753 | 5,658 |
 | Request/response exchanges, including hello | 6 | 1 |
 
-The hello response streams init, image replay and shared variables in order, then stub signatures and
-notes completion state. Reconnect still resumes from the frame's image generation. Stub calls still
-signal `server-only`; help or an annotation fetches the server-only docstrings once per frame.
+The daemon acknowledges bootstrap support in `welcome`; a frame refuses attach without that
+acknowledgement. The response streams init (or its read error), image replay and shared variables in
+order, then stub signatures and notes completion state. A resume generation applies only to the same
+image epoch. Stub calls still signal `server-only`; help or an annotation fetches the server-only
+docstrings once per frame.
 
 ## Daemon supervisor and standalone terminal
 

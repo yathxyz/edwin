@@ -272,6 +272,7 @@ function dispatch(msg: SyncServerMsg) {
   }
 }
 function onWelcome(msg: SyncWelcomeMsg) {
+  sync.emit('welcome');
   if (bootstrap && msg.caps.bootstrap !== true) {
     failBootstrap('This edwind does not support frame bootstrap. Upgrade edwind to match this frame.');
     return;

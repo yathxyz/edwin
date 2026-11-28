@@ -343,14 +343,15 @@ const transport = (path: string) => (): EdTransport => {
   ws.send = s => N.sockSend(id, s);
   ws.close = () => { sockets.delete(id); N.sockClose(id); ws.readyState = 3; };
   if (initial) {
+    const stop = () => { offWelcome(); offState(); };
     const welcome = welcomeDeadline(path, why => {
       stop(); finish(1, `${NAME}: ${why}`);
     });
     const send = ws.send;
     ws.send = hello => { ws.send = send; send(hello); welcome.sent(); };
-    const stop = Ed.sync.on('state', state => {
-      if (state === 'online') { welcome.received(); stop(); }
-      else if (state === 'offline') welcome.closed(N.sockError(id));
+    const offWelcome = Ed.sync.on('welcome', () => { welcome.received(); stop(); });
+    const offState = Ed.sync.on('state', state => {
+      if (state === 'offline') welcome.closed(N.sockError(id));
     });
   }
   setTimeout(() => { ws.readyState = 1; if (ws.onopen) ws.onopen(); }, 0);

@@ -1011,6 +1011,20 @@ fn edwinclient_reports_close_before_welcome() {
 }
 
 #[test]
+fn frame_explains_an_unsupported_bootstrap() {
+    let (mut t, _listener, mut peer) = hello("welcome-legacy-frame", false);
+    t.answer_queries = false;
+    peer.get_mut().write_all(WELCOME).unwrap();
+    assert_eq!(t.exit(), 70);
+    t.assert_final_leave(1);
+    assert!(
+        contains(&t.out, b"edwind does not support frame bootstrap"),
+        "{:?}",
+        tail(&t.out)
+    );
+}
+
+#[test]
 fn frame_answers_ping_after_welcome_deadline() {
     let (mut t, _listener, mut peer) = hello("welcome-frame", false);
     peer.get_mut().write_all(FRAME_WELCOME).unwrap();
