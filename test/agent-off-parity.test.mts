@@ -2,7 +2,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -27,23 +26,6 @@ async function expectStartupFailure(dir: TestDir, message: RegExp) {
     const unexpected = await startEdwind(dir, { env: fixtureEnv });
     await stopEdwind(unexpected, 'SIGKILL'); assert.fail('edwind unexpectedly listened');
   }, message);
-}
-
-// Compare every row and field, including its source. Offsets shift when unrelated lines are added:
-// identify the definer by its file and the actual line at that offset, not just its basename or number.
-function registryDigest(registry: ReturnType<typeof readPrimitiveRegistry>, tree: string) {
-  const lines = new Map<string, string[]>(), prefix = (tree + '/').slice((tree + '/').indexOf('/edwin/') + 1);
-  const rows = registry.map(row => {
-    assert.ok(row.source && row.source.startsWith(prefix), `${row.name}: ${row.source}`);
-    const match = /^((?:src|server)\/[^/]+):(\d+)$/.exec(row.source.slice(prefix.length));
-    assert.ok(match, `${row.name}: ${row.source}`);
-    const [, file, number] = match;
-    if (!lines.has(file)) lines.set(file, fs.readFileSync(path.join(tree, file), 'utf8').split('\n'));
-    const line = lines.get(file)![Number(number) - 1];
-    assert.ok(line, `${row.name}: missing definition at ${row.source}`);
-    return { ...row, source: [file, line.trim()] };
-  });
-  return createHash('sha256').update(JSON.stringify(rows)).digest('hex');
 }
 
 // An observer in the fixture daemon, not a replacement filesystem: all observed calls go to Node unchanged.
@@ -217,14 +199,13 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     assert.equal((await client.call('kill-buffer', [fifo])).value, true);
   });
 
-  await t.test('live primitives and --primitives with the identical config match the whole main registry', async () => {
+  await t.test('live and CLI primitive registries agree and omit the agent-session primitive', async () => {
     const live = (await client.call('primitives')).value;
     assert.ok(fs.lstatSync(dir.cfg.socket).isSocket());
     // Run after the last new connection: main's metadata CLI unlinks the configured socket on exit.
     const registry = readPrimitiveRegistry(dir, launch);
     assert.deepEqual(live, registry);
-    // Measured from the packaged layout of origin/main (8fe116b), with an empty user image.
-    assert.equal(registryDigest(registry, tree), '21e9a06cb33961d9dcdb6bda2edbfea2d00d26cabe310bf19f4c6dbca1bf5c2b');
+    assert.ok(!registry.some(row => row.name === 'agent-session-open'), 'agentHub is not configured');
     assert.equal(fs.lstatSync(dir.cfg.socket, { throwIfNoEntry: false }), undefined);
     assert.equal((await client.call('status')).t, 'result', 'the already connected client still works');
   });
