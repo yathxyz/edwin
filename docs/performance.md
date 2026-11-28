@@ -124,3 +124,21 @@ Review regressions were exercised against the pre-review renderer/search and aga
 After restoring the baseline renderer, `node --test test/<name>.test.mts` ran the touched suites one at a time: `scheme-editor` **20/20**, `headless` **27/27**, `display` **21/21**, `frame` **26/26**. No performance threshold is part of a correctness gate.
 
 Then `nix flake check -L --max-jobs 1 --keep-going` finished with **all checks passed**, including typechecking.
+
+## Idle worker pool
+
+Linux x86-64, Node 24.21, five fresh daemon/frame pairs per build. The daemon used the packaged flags
+and pre-stripped core files. A headless frame attached over a private Unix socket and opened a 4 KiB
+plain-text file; daemon RSS is `/proc/PID/smaps_rollup` 1.5 seconds later. First job is wall time from
+a local `call` to its result: `(future-wait (thread-run (lambda () (if (in-thread?) 42 0))))`.
+
+| Startup policy | Idle worker count | Median daemon RSS (MiB) | First job median (range), ms |
+|---|---:|---:|---:|
+| Warm the whole pool | 6 | 347.9 | 10.0 (7.2–20.1) |
+| No warm worker (trial) | 0 | 208.6 | 89.0 (77.4–155.2) |
+| Keep one warm | 1 | 227.1 | 9.5 (6.7–10.3) |
+
+The cold tail crossed 150 ms, so the daemon keeps one worker ready in the background. Unserved work
+grows the pool up to the existing limit. After 30 seconds with no queued, running, starting or
+broadcast work, the surplus exits; a new worker replays the broadcast log and rebuilds its mirrors
+and caches on demand. Browser workers keep their existing startup policy.
