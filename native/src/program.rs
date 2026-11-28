@@ -5,17 +5,20 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const OUTPUT_LIMIT: usize = 4 << 20; // raw bytes per stream, retained from the beginning
 const CHUNK: usize = 8192;
+const RUN_LIMIT: usize = 8;
 
 pub enum Status {
     Exited(Option<i32>),
     Missing(io::Error),
     Timeout,
+    Cancelled,
     Error(io::Error),
 }
 
@@ -23,14 +26,15 @@ pub struct Update {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub status: Option<Status>,
-    pub truncated: bool,
+    /// Cumulative for this run; stderr overflow does not count.
+    pub stdout_truncated: bool,
 }
 
 #[derive(Default)]
 struct Pending {
     output: [Vec<u8>; 2],
     kept: [usize; 2],
-    truncated: bool,
+    stdout_truncated: bool,
     status: Option<Status>,
 }
 
@@ -39,14 +43,21 @@ impl Pending {
         let n = bytes.len().min(OUTPUT_LIMIT - self.kept[stream]);
         self.output[stream].extend_from_slice(&bytes[..n]);
         self.kept[stream] += n;
-        self.truncated |= n < bytes.len();
+        if stream == 0 && n < bytes.len() {
+            self.stdout_truncated = true;
+        }
     }
 }
 
+#[derive(Default)]
+struct Shared {
+    pending: Mutex<Pending>,
+    cancelled: AtomicBool,
+}
+
 struct Run {
-    pending: Arc<Mutex<Pending>>,
-    started: Instant,
-    timeout: Duration,
+    shared: Arc<Shared>,
+    worker: thread::JoinHandle<()>,
 }
 
 #[derive(Default)]
@@ -59,34 +70,68 @@ thread_local! {
     static PROGRAMS: RefCell<Programs> = RefCell::new(Programs::default());
 }
 
+/// Lives on the V8 thread so every exit from the editor loop and boot code
+/// cancels its runs and joins their workers before the thread ends.
+pub struct CancelOnExit;
+
+impl Drop for CancelOnExit {
+    fn drop(&mut self) {
+        let runs = PROGRAMS.with(|programs| std::mem::take(&mut programs.borrow_mut().runs));
+        for run in runs.values() {
+            run.shared.cancelled.store(true, Ordering::Relaxed);
+        }
+        for (_, run) in runs {
+            let _ = run.worker.join();
+        }
+    }
+}
+
 pub fn start(
     program: String,
     args: Vec<String>,
     input: Option<String>,
     timeout: Duration,
 ) -> io::Result<u32> {
-    let started = Instant::now();
-    let pending = Arc::new(Mutex::new(Pending::default()));
-    let worker = Arc::clone(&pending);
-    thread::Builder::new()
-        .name("edwin-program".into())
-        .spawn(move || {
-            let status = run(program, args, input, started, timeout, &worker);
-            worker.lock().unwrap().status = Some(status);
-        })?;
-    Ok(PROGRAMS.with(|programs| {
+    PROGRAMS.with(|programs| {
         let mut programs = programs.borrow_mut();
+        if programs.runs.len() >= RUN_LIMIT {
+            return Err(io::Error::other(format!(
+                "too many outstanding programs (limit {RUN_LIMIT})"
+            )));
+        }
+        let started = Instant::now();
+        let shared = Arc::new(Shared::default());
+        let state = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("edwin-program".into())
+            .spawn(move || {
+                let status = run(program, args, input, started, timeout, &state);
+                state.pending.lock().unwrap().status = Some(status);
+            })?;
         programs.next = programs.next.wrapping_add(1);
+        while programs.runs.contains_key(&programs.next) {
+            programs.next = programs.next.wrapping_add(1);
+        }
         let id = programs.next;
-        programs.runs.insert(id, Run { pending, started, timeout });
-        id
-    }))
+        programs.runs.insert(id, Run { shared, worker });
+        Ok(id)
+    })
+}
+
+/// Request cancellation; the terminal update is available only after cleanup.
+pub fn cancel(id: u32) {
+    PROGRAMS.with(|programs| {
+        if let Some(run) = programs.borrow().runs.get(&id) {
+            run.shared.cancelled.store(true, Ordering::Relaxed);
+        }
+    });
 }
 
 /// Leave an unfinished UTF-8 character for the next poll. Invalid UTF-8 (including an incomplete
 /// sequence at EOF or the capture limit) is decoded lossily by the bridge.
 fn take_output(buf: &mut Vec<u8>, done: bool) -> Vec<u8> {
     if !done {
+        // A partial four-byte character has at most three bytes so far.
         let start = buf.len().saturating_sub(3);
         if let Some(i) = buf[start..].iter().rposition(|b| b & 0xc0 != 0x80) {
             let split = start + i;
@@ -106,25 +151,24 @@ pub fn poll(id: u32) -> Option<Update> {
     PROGRAMS.with(|programs| {
         let mut programs = programs.borrow_mut();
         let run = programs.runs.get(&id)?;
-        let mut pending = run.pending.try_lock().ok()?;
-        let status = pending.status.take().or_else(|| {
-            // The deadline also covers filesystem work in spawn and OS termination/reaping, which
-            // may still be finishing on the worker. They never hold the pending-output lock.
-            (run.started.elapsed() >= run.timeout).then_some(Status::Timeout)
-        });
+        let mut pending = run.shared.pending.try_lock().ok()?;
+        let status = pending.status.take();
         let done = status.is_some();
         let stdout = take_output(&mut pending.output[0], done);
         let stderr = take_output(&mut pending.output[1], done);
-        let truncated = pending.truncated;
+        let stdout_truncated = pending.stdout_truncated;
         drop(pending);
         if done {
-            programs.runs.remove(&id);
+            let _ = programs.runs.remove(&id).unwrap().worker.join();
         }
-        (done || !stdout.is_empty() || !stderr.is_empty()).then_some(Update {
+        if !done && stdout.is_empty() && stderr.is_empty() {
+            return None;
+        }
+        Some(Update {
             stdout,
             stderr,
             status,
-            truncated,
+            stdout_truncated,
         })
     })
 }
@@ -135,43 +179,64 @@ fn run(
     input: Option<String>,
     started: Instant,
     timeout: Duration,
-    pending: &Mutex<Pending>,
+    state: &Shared,
 ) -> Status {
-    let remaining = || timeout.saturating_sub(started.elapsed());
+    let remaining = || {
+        if state.cancelled.load(Ordering::Relaxed) {
+            return Err(Status::Cancelled);
+        }
+        let time = timeout.saturating_sub(started.elapsed());
+        if time.is_zero() {
+            Err(Status::Timeout)
+        } else {
+            Ok(time)
+        }
+    };
+    let spawn_error = |err: io::Error| {
+        if err.kind() == io::ErrorKind::NotFound {
+            Status::Missing(err)
+        } else {
+            Status::Error(err)
+        }
+    };
     let mut input = input.as_deref().unwrap_or("").as_bytes();
-    let mut command = match platform::command(&program) {
-        Ok(command) => command,
-        Err(err) => return Status::Error(err),
+    let spawn = || {
+        remaining()?;
+        let mut command = platform::command(&program).map_err(spawn_error)?;
+        command.args(args);
+        let pipes = Pipes::new(&mut command, !input.is_empty()).map_err(Status::Error)?;
+        remaining()?;
+        let (child, group) = platform::spawn(&mut command).map_err(spawn_error)?;
+        // `command` drops here, including its copies of the child's pipe ends.
+        Ok((child, group, pipes))
     };
-    command.args(args);
-    let mut pipes = match Pipes::new(&mut command, !input.is_empty()) {
-        Ok(pipes) => pipes,
-        Err(err) => return Status::Error(err),
+    let (mut child, group, mut pipes) = match spawn() {
+        Ok(process) => process,
+        Err(status) => return remaining().err().unwrap_or(status),
     };
-    if remaining().is_zero() {
-        return Status::Timeout;
-    }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Status::Missing(err),
-        Err(err) => return Status::Error(err),
-    };
-    drop(command); // the command owns the editor's copies of the child's pipe ends
     let mut buf = [0; CHUNK];
-    let outcome = pipes.drive(&mut child, &mut input, remaining, pending, &mut buf);
-    match outcome {
-        Ok(Some(status)) => Status::Exited(status.code()),
-        other => {
-            drop(pipes.stdin.take());
-            let _ = child.kill(); // if it raced with exit, wait still reaps it
-            let _ = child.wait();
-            let _ = pipes.drain(pending, &mut buf);
-            match other {
+    let outcome = pipes.drive(&mut child, &mut input, remaining, &state.pending, &mut buf);
+    drop(pipes.stdin.take());
+    let status = match outcome {
+        Ok(status) => Status::Exited(status.code()),
+        Err(status) => {
+            platform::terminate(&mut child, &group);
+            match child.wait() {
+                Ok(_) => status,
                 Err(err) => Status::Error(err),
-                Ok(_) => Status::Timeout,
             }
         }
+    };
+    // Drain queued bytes, never wait for EOF. Bound the final pass in case a
+    // descendant is still writing, while letting each pipe empty its kernel buffer.
+    for _ in 0..(1 << 20) / CHUNK {
+        match pipes.drain(&state.pending, &mut buf) {
+            Ok(true) => (),
+            Err(err) if matches!(status, Status::Exited(_)) => return Status::Error(err),
+            _ => break,
+        }
     }
+    status
 }
 
 struct Pipes {
@@ -220,25 +285,16 @@ impl Pipes {
         &mut self,
         child: &mut Child,
         input: &mut &[u8],
-        remaining: impl Fn() -> Duration,
+        remaining: impl Fn() -> Result<Duration, Status>,
         pending: &Mutex<Pending>,
         buf: &mut [u8],
-    ) -> io::Result<Option<ExitStatus>> {
+    ) -> Result<ExitStatus, Status> {
         loop {
-            if remaining().is_zero() {
-                return Ok(None);
+            let time = remaining()?;
+            if let Some(status) = child.try_wait().map_err(Status::Error)? {
+                return Ok(status);
             }
-            if let Some(status) = child.try_wait()? {
-                // Drain queued bytes, never wait for EOF. Bound the final pass in case a
-                // descendant is still writing, while letting each pipe empty its kernel buffer.
-                for _ in 0..(1 << 20) / CHUNK {
-                    if remaining().is_zero() || !self.drain(pending, buf)? {
-                        break;
-                    }
-                }
-                return Ok(Some(status));
-            }
-            let mut progress = self.drain(pending, buf)?;
+            let mut progress = self.drain(pending, buf).map_err(Status::Error)?;
             if let Some(pipe) = self.stdin.as_mut() {
                 match pipe.write(&input[..input.len().min(CHUNK / 2)]) {
                     Ok(n) => {
@@ -250,11 +306,11 @@ impl Pipes {
                     }
                     Err(e) if e.kind() == io::ErrorKind::BrokenPipe => self.stdin = None,
                     Err(e) if would_wait(&e) => (),
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(Status::Error(e)),
                 }
             }
             if !progress {
-                thread::sleep(remaining().min(Duration::from_millis(5)));
+                thread::sleep(time.min(Duration::from_millis(5)));
             }
         }
     }
@@ -274,6 +330,17 @@ mod platform {
         let mut command = Command::new(program);
         command.process_group(0); // the editor handles terminal signals itself
         Ok(command)
+    }
+
+    pub fn spawn(command: &mut Command) -> io::Result<(Child, ())> {
+        Ok((command.spawn()?, ()))
+    }
+
+    pub fn terminate(child: &mut Child, _: &()) {
+        // SAFETY: spawn made the still-unreaped child the leader of this process group.
+        if unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) } == -1 {
+            let _ = child.kill();
+        }
     }
 
     fn nonblocking(fd: RawFd) -> io::Result<()> {
@@ -303,15 +370,20 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::os::windows::{io::AsRawHandle, process::CommandExt};
-    use std::path::Path;
+    use std::ffi::OsString;
+    use std::os::windows::io::{AsRawHandle, OwnedHandle};
+    use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::JobObjects::TerminateJobObject;
     use windows_sys::Win32::System::Pipes::{PeekNamedPipe, SetNamedPipeHandleState, PIPE_NOWAIT};
-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     pub fn command(program: &str) -> io::Result<Command> {
-        // An explicit .exe suffix also constrains Rust's PATH lookup to executables. Rust
-        // normally launches .bat/.cmd via cmd.exe (including names Windows strips dots from).
+        Ok(Command::new(resolve(program, || std::env::var_os("PATH"))?))
+    }
+
+    fn resolve(program: &str, search: impl FnOnce() -> Option<OsString>) -> io::Result<PathBuf> {
+        // Rust normally launches .bat/.cmd via cmd.exe. Always use an absolute
+        // .exe path, so CreateProcess cannot look in implicit search locations.
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -328,13 +400,43 @@ mod platform {
         {
             return Err(invalid());
         }
-        let mut command = match path.extension() {
-            Some(ext) if ext.eq_ignore_ascii_case("exe") => Command::new(program),
-            None => Command::new(format!("{program}.exe")),
+        let suffixed;
+        let executable = match path.extension() {
+            Some(ext) if ext.eq_ignore_ascii_case("exe") => path,
+            None if name.eq_ignore_ascii_case(".exe") => path,
+            None => {
+                suffixed = format!("{program}.exe");
+                Path::new(&suffixed)
+            }
             _ => return Err(invalid()),
         };
-        command.creation_flags(CREATE_NO_WINDOW);
-        Ok(command)
+        if path.parent() != Some(Path::new("")) {
+            return std::path::absolute(executable);
+        }
+        let search = search();
+        search
+            .as_deref()
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .filter_map(|dir| std::path::absolute(dir.join(executable)).ok())
+            .find(|candidate| candidate.is_file())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("{program} not found in PATH"))
+            })
+    }
+
+    pub fn spawn(command: &mut Command) -> io::Result<(Child, OwnedHandle)> {
+        // No kill-on-close: normal exit can leave browser/helpers running.
+        // On forced exit we explicitly terminate this job before waiting.
+        crate::sys::spawn_in_job(command, false)
+    }
+
+    pub fn terminate(child: &mut Child, job: &OwnedHandle) {
+        // SAFETY: the unnamed job handle is owned by this worker.
+        if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
+            let _ = child.kill();
+        }
     }
 
     pub fn prepare_writer(pipe: &PipeWriter) -> io::Result<()> {
@@ -363,5 +465,66 @@ mod platform {
         // There is no other reader, so these bytes cannot disappear before the read.
         let n = (available as usize).min(buf.len());
         pipe.read(&mut buf[..n])
+    }
+
+    #[test]
+    fn bare_names_use_only_directories_in_path() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        let stem = exe.file_stem().unwrap().to_str().unwrap();
+        for search in [None, Some(OsString::from(";;"))] {
+            assert_eq!(
+                resolve(name, || search).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+
+        let search = || Some(std::env::join_paths([exe.parent().unwrap()]).unwrap());
+        let absolute = std::path::absolute(&exe).unwrap();
+        assert_eq!(resolve(name, search).unwrap(), absolute);
+        assert_eq!(resolve(stem, search).unwrap(), absolute);
+
+        let explicit = Path::new(".").join(name);
+        assert_eq!(
+            resolve(explicit.to_str().unwrap(), || None).unwrap(),
+            std::path::absolute(&explicit).unwrap()
+        );
+        assert_eq!(
+            resolve("script.cmd", search).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_retains_each_partial_four_byte_character() {
+        let owl = "🦉".as_bytes();
+        for split in 1..owl.len() {
+            let mut buf = b"text".to_vec();
+            buf.extend_from_slice(&owl[..split]);
+            assert_eq!(take_output(&mut buf, false).as_slice(), b"text");
+            assert!(take_output(&mut buf, false).is_empty());
+            assert_eq!(buf.as_slice(), &owl[..split]);
+            buf.extend_from_slice(&owl[split..]);
+            assert_eq!(take_output(&mut buf, false).as_slice(), owl);
+        }
+        let mut buf = owl[..3].to_vec();
+        assert!(std::str::from_utf8(&take_output(&mut buf, true)).is_err());
+    }
+
+    #[test]
+    fn stderr_overflow_does_not_mark_stdout_truncated() {
+        let mut pending = Pending {
+            kept: [OUTPUT_LIMIT; 2],
+            ..Pending::default()
+        };
+        pending.append(1, b"stderr overflow");
+        assert!(!pending.stdout_truncated);
+        pending.append(0, b"stdout overflow");
+        assert!(pending.stdout_truncated);
     }
 }

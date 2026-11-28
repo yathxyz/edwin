@@ -636,7 +636,14 @@ fn program_poll(
         return rv.set(v8::null(scope).into());
     };
     let obj = v8::Object::new(scope);
-    set_text(scope, obj, "stdout", &String::from_utf8_lossy(&update.stdout));
+    match std::str::from_utf8(&update.stdout) {
+        Ok(text) => set_text(scope, obj, "stdout", text),
+        Err(_) => {
+            set_text(scope, obj, "stdout", &String::from_utf8_lossy(&update.stdout));
+            let invalid = v8::Boolean::new(scope, true).into();
+            set(scope, obj, "stdoutInvalidUtf8", invalid);
+        }
+    }
     set_text(scope, obj, "stderr", &String::from_utf8_lossy(&update.stderr));
     if let Some(outcome) = update.status {
         use program::Status;
@@ -646,9 +653,6 @@ fn program_poll(
                     let value = v8::Integer::new(scope, code).into();
                     set(scope, obj, "code", value);
                 }
-                if update.truncated {
-                    set_text(scope, obj, "error", "program output truncated (4 MiB per stream)");
-                }
                 "exited"
             }
             Status::Missing(err) => {
@@ -656,14 +660,27 @@ fn program_poll(
                 "missing"
             }
             Status::Timeout => "timeout",
+            Status::Cancelled => "cancelled",
             Status::Error(err) => {
                 set_text(scope, obj, "error", &sys_msg(&err));
                 "error"
             }
         };
         set_text(scope, obj, "status", status);
+        let truncated = v8::Boolean::new(scope, update.stdout_truncated).into();
+        set(scope, obj, "stdoutTruncated", truncated);
     }
     rv.set(obj.into());
+}
+
+fn program_cancel(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    if let Some(id) = args.get(0).uint32_value(scope) {
+        program::cancel(id);
+    }
 }
 
 /// Every native, by its name on __n. The startup snapshot refers to them by their place in this list, so the
@@ -679,7 +696,7 @@ macro_rules! natives {
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,
             "guiDraw" gui_draw, "guiAction" gui_action, "guiClipboard" gui_clipboard, "client" client, "edwind" edwind,
             "windows" windows, "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load,
-            "programStart" program_start, "programPoll" program_poll
+            "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel
         )
     };
 }

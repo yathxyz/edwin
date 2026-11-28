@@ -8,8 +8,8 @@
 (defvar brain-note-tags '()
   "Tags for notes created by the CLI. No tags by default; set hiding tags before saving private notes.")
 
-(define (%brain-run args input output)
-  "Run brain with ARGS, INPUT (#f for no input), and optional OUTPUT callback."
+(define (%brain-run args input output cancel)
+  "Run brain with ARGS and INPUT (#f for EOF). OUTPUT receives chunks; CANCEL receives the cancellation procedure."
   (let ((prefix (cond ((not brain-program) '("brain"))
                       ((string? brain-program) (list brain-program))
                       (else brain-program))))
@@ -19,7 +19,7 @@
     (unless (and (real? brain-timeout) (> brain-timeout 0) (<= brain-timeout 3600))
       (user-error "Set brain-timeout to a positive number of seconds (at most 3600)"))
     (%brain-spawn (car prefix) (append (cdr prefix) args) input
-                  (* 1000 (if output (max 300 brain-timeout) brain-timeout)) output)))
+                  (* 1000 (if output (max 300 brain-timeout) brain-timeout)) output cancel)))
 
 (define (%brain-option name value)
   (string-append "--" name "=" (if (string? value) value (number->string value))))
@@ -44,7 +44,7 @@
    (%brain-tags "tag" (or (assoc-ref fields "tags") (assoc-ref fields "add-tags") '()))
    (%brain-tags "untag" (or (assoc-ref fields "remove-tags") '()))))
 
-(define (%brain-request operation ref fields)
+(define (%brain-request operation ref fields cancel)
   "Build and run one of the editor's Brain JSON requests."
   (let* ((body (assoc "body" fields))
          (body-args (if body '("--body-file=-") '()))
@@ -71,26 +71,34 @@
             ((brain-note-set)
              (append '("edit") (%brain-options fields '("expect-revision")) body-args (list "--" ref)))
             (else (user-error "Unknown Brain operation: ~a" operation)))))
-    (%brain-run (cons "--json" args) (if body (or (cdr body) "") #f) #f)))
+    (%brain-run (cons "--json" args) (if body (or (cdr body) "") #f) #f cancel)))
 
 (define brain--unsigned
   (regexp "not (signed|logged) in|BRAIN_(OWNER_)?TOKEN_FILE is not set|cannot read the token|HTTP 401" "i"))
 
-(define (%brain-diagnostic status code stdout stderr detail)
-  ;; SIG/exit messages and CLI diagnostics belong to the CLI; only add an action
-  ;; for authentication failures. Never infer that a failed write should be retried.
-  (let ((text (string-trim (if (string-null? (string-trim stderr)) stdout stderr))))
-    (case status
-      ((missing) (list 'brain-program-missing "Brain program not found. Install brain on PATH or set brain-program to its executable path."))
-      ((timeout) (list 'brain-unavailable "Brain command timed out."))
-      ((error) (list 'brain-unavailable (string-append "Cannot run brain: " detail)))
-      (else
-       (cond ((equal? code 0) #f)
-             ((regexp-match brain--unsigned text)
-              (list 'brain-unavailable (string-append text " — Run M-x brain-login.")))
-             ((string-null? text)
-              (list 'brain-unavailable (if code (format "Brain exited with status ~a." code) "Brain exited without a status.")))
-             (else (list 'brain-refused text)))))))
+(define (%brain-diagnostic status code stdout stderr detail auth)
+  ;; Auth output can contain a one-time browser URL. Only the login buffer may show it.
+  (case status
+    ((missing) (list 'brain-program-missing "Brain program not found. Install brain on PATH or set brain-program to its executable path."))
+    ((cancelled) (list 'brain-unavailable "Brain command cancelled."))
+    ((timeout)
+     (let ((excerpt (if auth "" (string-trim (substring stderr 0 (min 240 (string-length stderr)))))))
+       (list 'brain-unavailable
+             (if (string-null? excerpt) "Brain command timed out."
+                 (string-append "Brain command timed out. " excerpt)))))
+    ((error) (list 'brain-unavailable (string-append "Cannot run brain: " detail)))
+    (else
+     (if (equal? code 0) #f
+         (let ((text (string-trim (if (string-null? (string-trim stderr)) stdout stderr))))
+           (cond ((equal? auth "login")
+                  (list 'brain-refused "Brain login failed. See *brain login* for details."))
+                 ((regexp-match brain--unsigned text)
+                  (list 'brain-unavailable (if auth "Not signed in. Run M-x brain-login."
+                                               (string-append text " — Run M-x brain-login."))))
+                 (auth (list 'brain-refused (format "Brain ~a failed." auth)))
+                 ((string-null? text)
+                  (list 'brain-unavailable (if code (format "Brain exited with status ~a." code) "Brain exited without a status.")))
+                 (else (list 'brain-refused text))))))))
 
 ;; Do not add desktop-only commands to a browser frame or to the daemon registry.
 (when (bound? '%brain-auth)

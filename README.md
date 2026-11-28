@@ -123,11 +123,15 @@ edwind. Plain `edwin.exe` works without starting Node or edwind. Windows needs a
 ```
 
 `M-x brain-login` delegates browser sign-in to Brain and streams its URL and prompts into
-`*brain login*`. Open the URL in a browser if Brain doesn't open it. If your client requires
+`*brain login*`. Sign-in output stays in that buffer, not the echo area or `*Messages*`.
+Open the URL in a browser if Brain doesn't open it. If your client requires
 typed terminal input, run `brain login` in an external terminal. Use `M-x brain-whoami` to see
 the active identity and clearance and `M-x brain-logout` to sign out. These commands require a
 Brain client that supports the respective subcommand. Edwin does not configure a service URL,
 store tokens or issue Brain HTTP requests on this path.
+
+Edwin cancels a CLI search when its input is superseded. JSON replies with truncated or invalid
+UTF-8 stdout are refused. A non-authentication timeout includes a short stderr excerpt, if any.
 
 `SPC n r f` finds and opens nodes, `SPC n r i` inserts links, and `SPC n r b` shows backlinks.
 `M-x brain-new-note` opens a fileless Markdown draft; saving creates or updates the held note.

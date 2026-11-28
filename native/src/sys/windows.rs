@@ -530,9 +530,7 @@ fn nonblocking(handle: HANDLE) -> io::Result<()> {
     Ok(())
 }
 
-fn ssh_job() -> io::Result<OwnedHandle> {
-    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+fn create_job(kill_on_close: bool) -> io::Result<OwnedHandle> {
     // SAFETY: the unnamed job is non-inheritable and becomes owned here. `info` is the
     // structure specified by the information class.
     unsafe {
@@ -541,6 +539,11 @@ fn ssh_job() -> io::Result<OwnedHandle> {
             return Err(io::Error::last_os_error());
         }
         let job = OwnedHandle::from_raw_handle(job);
+        if !kill_on_close {
+            return Ok(job);
+        }
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if SetInformationJobObject(
             job.as_raw_handle(),
             JobObjectExtendedLimitInformation,
@@ -552,6 +555,25 @@ fn ssh_job() -> io::Result<OwnedHandle> {
         }
         Ok(job)
     }
+}
+
+pub fn spawn_in_job(cmd: &mut Command, kill_on_close: bool) -> io::Result<(Child, OwnedHandle)> {
+    let job = create_job(kill_on_close)?;
+    let mut child = cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).spawn()?;
+    // SAFETY: the job, child and main-thread handles are live. Short-circuiting
+    // ensures no child code can run before the job is assigned.
+    let resumed = unsafe {
+        AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0
+            && ResumeThread(child.main_thread_handle().as_raw_handle()) != u32::MAX
+    };
+    if !resumed {
+        let error = io::Error::last_os_error();
+        let _ = child.kill();
+        drop(job);
+        child.wait()?;
+        return Err(error);
+    }
+    Ok((child, job))
 }
 
 /// Only read bytes already in the pipe. There is no other reader; the child uses
@@ -650,29 +672,14 @@ impl Pipe {
 
     fn spawn_ssh(mut cmd: Command) -> Result<Self, String> {
         let result = (|| -> io::Result<Self> {
-            let job = ssh_job()?;
             let (stdin, tx) = io::pipe()?;
             let (stdout, rx) = io::pipe()?;
             let (stderr, err) = io::pipe()?;
             nonblocking(tx.as_raw_handle())?;
-            let mut child = cmd
-                .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
-                .stdin(Stdio::from(stdin))
+            cmd.stdin(Stdio::from(stdin))
                 .stdout(Stdio::from(rx))
-                .stderr(Stdio::from(err))
-                .spawn()?;
-            // SAFETY: both handles are live. No child code can run before the job is assigned.
-            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0
-            {
-                let error = io::Error::last_os_error();
-                let _ = child.kill();
-                return Err(error);
-            }
-            // SAFETY: Child owns the handle to its suspended main thread. If resume
-            // fails, dropping the job terminates the suspended process.
-            if unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } == u32::MAX {
-                return Err(io::Error::last_os_error());
-            }
+                .stderr(Stdio::from(err));
+            let (child, job) = spawn_in_job(&mut cmd, true)?;
             Ok(Self::new(
                 File::from(OwnedHandle::from(tx)),
                 Some(Ssh {

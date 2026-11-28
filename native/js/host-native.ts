@@ -151,27 +151,30 @@ function deferredStorage(): EdHostStorage & { flush(): void; open(file: string):
 /* The Rust worker owns the process and deadline. Poll from the existing desktop event loop so an
    awaited program does not block timers, redisplay, or input. */
 function runProgram(program: string, args: string[], input: string | null, timeoutMs: number,
-  onOutput?: (stdout: string, stderr: string) => void): Promise<EdProgramResult> {
+  onOutput?: (stdout: string, stderr: string) => void,
+  onCancel?: (cancel: () => void) => void): Promise<EdProgramResult> {
   const { promise, resolve } = Promise.withResolvers<EdProgramResult>();
   let id: number;
   try { id = N.programStart(program, args, input, timeoutMs); }
   catch (e) { resolve({ status: 'error', stdout: '', stderr: '', error: String(e) }); return promise; }
-  let stdout = '', stderr = '';
+  let stdout = '', stderr = '', stdoutInvalidUtf8 = false;
   const poll = () => {
     const update = N.programPoll(id);
     if (update) {
       stdout += update.stdout; stderr += update.stderr;
+      stdoutInvalidUtf8 ||= update.stdoutInvalidUtf8 === true;
       if (onOutput && (update.stdout || update.stderr)) {
         try { onOutput(update.stdout, update.stderr); } catch (e) { console.error(e); }
       }
       if (update.status) {
-        resolve({ ...update, status: update.status, stdout, stderr });
+        resolve({ ...update, status: update.status, stdout, stderr, stdoutInvalidUtf8 });
         return;
       }
     }
     setTimeout(poll, 15);
   };
   setTimeout(poll, 0);
+  onCancel?.(() => N.programCancel(id));
   return promise;
 }
 

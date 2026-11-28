@@ -36,27 +36,32 @@ const NO_EDWIND = 'No brain here: this Edwin is not attached to edwind';
 const useCli = () => !!Ed.host.runProgram && L.get('brain-program') !== false;
 
 /* The native process primitive: strings and argv go in, a Scheme vector of status and text comes out. */
-if (Ed.host.kind === 'native') L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT',
+if (Ed.host.kind === 'native') L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT CANCEL',
   'Run PROGRAM directly, capturing stdout and stderr (internal).',
-  async ([program, args, input, ms, output]: SchemeValue[]) => {
+  async ([program, args, input, ms, output, cancel]: SchemeValue[]) => {
     const run = Ed.host.runProgram;
     if (!run) return signal('user-error', 'Run brain on the desktop; this Edwin cannot start a local program.');
     const result = await run(L.S.str(program), L.arr(args).map(x => L.S.str(x)), input === false ? null : L.S.str(input),
-      Math.max(1, Math.round(L.S.num(ms))), output === false ? undefined : (out, err) => { L.apply(output, [out, err]); });
-    return [intern(result.status), result.code ?? false, result.stdout, result.stderr, result.error ?? ''];
+      Math.max(1, Math.round(L.S.num(ms))),
+      output === false ? undefined : (out, err) => { L.apply(output, [out, err]); },
+      cancel === false ? undefined : stop => { L.apply(cancel, [() => { stop(); return false; }]); });
+    return [intern(result.status), result.code ?? false, result.stdout, result.stderr, result.error ?? '',
+      result.stdoutTruncated === true, result.stdoutInvalidUtf8 === true];
   });
 
-function diagnostic(result: SchemeValue): BrainReply['error'] {
-  const error = L.call('%brain-diagnostic', L.S.vec(result));
+function diagnostic(result: SchemeValue[], auth: string | false): BrainReply['error'] {
+  const error = L.call('%brain-diagnostic', [...result.slice(0, 5), auth]);
   if (error === false) return undefined;
   const [kind, report] = L.arr(error);
   return { condition: (kind as SchemeSym).name, report: report as string };
 }
 
-function jsonReply(result: SchemeValue): BrainReply {
-  const error = diagnostic(result);
+function jsonReply(result: SchemeValue, auth: string | false = false): BrainReply {
+  const parts = L.S.vec(result), error = diagnostic(parts, auth);
   if (error) return { error };
-  try { return { value: JSON.parse(L.S.vec(result)[2] as string) }; }
+  if (parts[5]) return { error: { condition: 'brain-unavailable', report: 'Brain stdout was truncated (4 MiB limit).' } };
+  if (parts[6]) return { error: { condition: 'brain-unavailable', report: 'Brain stdout is not valid UTF-8.' } };
+  try { return { value: JSON.parse(parts[2] as string) }; }
   catch { return { error: { condition: 'brain-unavailable', report: 'Brain returned invalid JSON.' } }; }
 }
 
@@ -79,8 +84,8 @@ if (Ed.host.kind === 'native') L.D('%brain-auth', 'COMMAND', 'Run a Brain authen
   }
   if (login) b.saving = true;
   try {
-    const result = await L.call('%brain-run', [L.listOf(who ? ['--json', name] : [name]), false, output]);
-    const r: BrainReply = who ? jsonReply(result) : { error: diagnostic(result) };
+    const result = await L.call('%brain-run', [L.listOf(who ? ['--json', name] : [name]), false, output, false]);
+    const r: BrainReply = who ? jsonReply(result, name) : { error: diagnostic(L.S.vec(result), name) };
     if (r.error) {
       if (login) append('\n' + r.error.report + '\n');
       signal('user-error', r.error.report);
@@ -94,11 +99,12 @@ if (Ed.host.kind === 'native') L.D('%brain-auth', 'COMMAND', 'Run a Brain authen
   return false;
 });
 
-async function cliReply(cmd: string, ref: unknown, fields: unknown): Promise<BrainReply> {
+async function cliReply(cmd: string, ref: unknown, fields: unknown, onCancel?: (cancel: () => void) => void): Promise<BrainReply> {
   try {
     const entries = Object.entries(isObj(fields) ? fields : {}).map(([key, v]) =>
       L.S.cons(key.replace(/_/g, '-'), Array.isArray(v) ? L.listOf(v) : v === null ? false : v as SchemeValue));
-    const result = await L.call('%brain-request', [intern(cmd), typeof ref === 'string' ? ref : false, L.listOf(entries)]);
+    const cancel = onCancel ? ([fn]: SchemeValue[]) => { onCancel(() => { L.apply(fn); }); return false; } : false;
+    const result = await L.call('%brain-request', [intern(cmd), typeof ref === 'string' ? ref : false, L.listOf(entries), cancel]);
     return jsonReply(result);
   } catch (e) {
     return { error: { condition: 'brain-unavailable', report: Ed.errorText(e) } };
@@ -131,11 +137,11 @@ async function setCliNote(id: unknown, fields: unknown): Promise<BrainReply> {
   return saved;
 }
 
-async function reply(cmd: string, ...args: unknown[]): Promise<BrainReply> {
+async function request(cmd: string, args: unknown[], onCancel?: (cancel: () => void) => void): Promise<BrainReply> {
   if (!useCli()) return legacyReply(cmd, ...args);
   const hasRef = cmd === 'brain-node' || cmd === 'brain-task-set' || cmd === 'brain-note-set';
   const r = cmd === 'brain-note-set' ? await setCliNote(args[0], args[1])
-    : await cliReply(cmd, hasRef ? args[0] : null, args[hasRef ? 1 : 0]);
+    : await cliReply(cmd, hasRef ? args[0] : null, args[hasRef ? 1 : 0], onCancel);
   /* Only the default executable failing to start can select legacy credentials automatically. Never fall
      back on an auth error, a refusal, a timeout or any other result from a running client. */
   if (r.error?.condition === 'brain-program-missing' && L.get('brain-program') === 'brain' && attached()) {
@@ -145,6 +151,7 @@ async function reply(cmd: string, ...args: unknown[]): Promise<BrainReply> {
   }
   return r;
 }
+const reply = (cmd: string, ...args: unknown[]) => request(cmd, args);
 function replyValue(r: BrainReply): unknown {
   if (r.error) signal('user-error', r.error.report);
   return r.value;
@@ -153,8 +160,8 @@ async function ask(cmd: string, ...args: unknown[]) { return replyValue(await re
 const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
 /* As many names as the minibuffer can show at once and narrow from. */
 const LIMIT = 50;
-async function titles(q: string, kind?: string): Promise<BrainRow[]> {
-  const v = await ask('brain-titles', kind ? { q, kind, limit: LIMIT } : { q, limit: LIMIT });
+async function titles(q: string, kind?: string, onCancel?: (cancel: () => void) => void): Promise<BrainRow[]> {
+  const v = replyValue(await request('brain-titles', [kind ? { q, kind, limit: LIMIT } : { q, limit: LIMIT }], onCancel));
   if (!isObj(v) || !Array.isArray(v.results)) return signal('user-error', 'Brain did not return search results.');
   const rows: unknown[] = v.results;
   return rows.filter((r): r is BrainRow => isObj(r) && typeof r.id === 'string' && typeof r.kind === 'string' && typeof r.title === 'string');
@@ -216,27 +223,34 @@ const DEBOUNCE_MS = 120;
    candidates would have taken. */
 async function readNode(prompt: string, initial: string): Promise<{ row: BrainRow | null; text: string }> {
   let shown = labelRows(await titles(initial)), answered = initial, typed = initial, timer = 0;
+  let generation = 0, cancel: (() => void) | undefined;
+  const supersede = () => { generation++; cancel?.(); cancel = undefined; clearTimeout(timer); };
   /* Whether the candidates are for the input: brain's answer for it, or the input is one of them, completed. */
   const current = () => typed === answered || shown.by.has(typed);
   const onChange = (text: string) => {
     const m = E.mini;
-    typed = text; clearTimeout(timer);
+    typed = text; supersede();
     if (!m || current()) return;
+    const mine = generation;
     timer = setTimeout(() => {
-      titles(text).then(rows => {
-        if (E.mini !== m || E.minibuf.text !== text) return;
+      titles(text, undefined, stop => { if (generation === mine) cancel = stop; else stop(); }).then(rows => {
+        if (generation !== mine || E.mini !== m || E.minibuf.text !== text) return;
+        cancel = undefined;
         /* A candidate the highlight was moved to stays highlighted where the new answer has it. */
         const c = m.cache, held = c && m.index > 0 && m.index < c.length ? c[m.index] : null;
         shown = labelRows(rows); answered = text;
         /* The minibuffer caches the candidates by input: these are new ones for the same input. */
         m.cache = null; m.scroll = 0; if (m.index > 0) m.index = Math.max(0, held === null ? 0 : shown.labels.indexOf(held));
         Ed.scheduleRender();
-      }, e => { if (E.mini === m) { E.miniFlash = ` [${Ed.errorText(e)}]`; Ed.scheduleRender(); } });
+      }, e => {
+        if (generation !== mine || E.mini !== m) return;
+        cancel = undefined; E.miniFlash = ` [${Ed.errorText(e)}]`; Ed.scheduleRender();
+      });
     }, DEBOUNCE_MS);
   };
   let text: string;
   try { text = (await Ed.readMini(prompt, initial, () => shown.labels, { kind: 'brain-node', keepOrder: true, filtered: t => t === answered, annotate: l => annotation(shown.by.get(l)), onChange })); }
-  finally { clearTimeout(timer); }
+  finally { supersede(); }
   if (current()) return { row: shown.by.get(text) || (text.trim() ? await titled(text.trim()) : null), text: text.trim() };
   const name = typed.trim(), rows = name ? await titles(name) : [];
   return { row: named(rows, name) || rows[0] || null, text: name };

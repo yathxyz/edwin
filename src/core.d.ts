@@ -1775,7 +1775,9 @@ interface EdHostJobs {
   localOnly: Set<string>;
 }
 interface EdProgramResult {
-  status: 'exited' | 'missing' | 'timeout' | 'error';
+  status: 'exited' | 'missing' | 'timeout' | 'cancelled' | 'error';
+  stdoutTruncated?: boolean;
+  stdoutInvalidUtf8?: boolean;
   code?: number;
   stdout: string;
   stderr: string;
@@ -1817,7 +1819,8 @@ interface EdHost {
   files?: EdHostFiles;
   /* Literal argv, no shell. Output updates are incremental; the result contains the captured totals. */
   runProgram?(program: string, args: string[], input: string | null, timeoutMs: number,
-    onOutput?: (stdout: string, stderr: string) => void): Promise<EdProgramResult>;
+    onOutput?: (stdout: string, stderr: string) => void,
+    onCancel?: (cancel: () => void) => void): Promise<EdProgramResult>;
   readonly dirs?: { home: string; cwd: string; config: string; state: string };
   init?(): void;
   /* node: worker threads for the pool (host-node.cts) */
@@ -2225,6 +2228,7 @@ interface EdNatives {
   readStdin(): string;
   programStart(program: string, args: string[], input: string | null, timeoutMs: number): number;
   programPoll(id: number): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status'] }) | null;
+  programCancel(id: number): void;
   ttyOpen(): boolean;
   ttyClose(): void;
   ttyWrite(s: string): void;
