@@ -7,6 +7,8 @@
 #[allow(dead_code)]
 #[path = "src/bridge.rs"]
 mod bridge;
+#[path = "src/modules.rs"]
+mod modules;
 #[allow(dead_code)]
 #[path = "src/natives.rs"]
 mod natives;

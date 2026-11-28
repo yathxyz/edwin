@@ -174,7 +174,8 @@ export class Index {
   }
   set(entry: IndexEntry): void { this.buffers.set(entry.jid, entry); this.schedule(); }
   delete(jid: string): void { this.buffers.delete(jid); this.schedule(); }
-  schedule(): void { if (!this.timer) this.timer = setTimeout(() => this.write(), 50); }
+  /* R16.5 can hold back the index timer without changing journal writes or explicit index flushes. */
+  schedule(): void { if (!this.timer && process.env.EDWIND_FAULT !== 'skip-index-timer') this.timer = setTimeout(() => this.write(), 50); }
   write(): void {
     if (this.timer) { clearTimeout(this.timer); this.timer = null; }
     const moved = [...this.moved].map(([from, m]) => ({ from, to: m.to, at: m.at, ...(m.dir ? { dir: true } : {}) }));

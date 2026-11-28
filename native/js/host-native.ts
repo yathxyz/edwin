@@ -175,6 +175,97 @@ function runProgram(program: string, args: string[], input: string | null, timeo
   return promise;
 }
 
+/* Per evaluator, not shared with another V8 context or with edwind. The snapshot's map starts empty. */
+function moduleLoader(suffix: string): EdHostModules {
+  const states = new Map<string, 'loading' | 'loaded' | 'failed'>();
+  return { suffix, load(name) {
+    if (name.startsWith('edwin:scm/')) return false;  // the virtual directory of shipped Scheme sources
+    const S = globalThis.Scheme;
+    const error = (message: string) => new S.SchemeError('module-error', message);
+    const p = slashes(name);
+    const verbatimDrive = windows && /^\/\/\?\/[a-z]:\//i.test(p);
+    if (p === '' || p.includes('\0') || /^[a-z][a-z\d+.-]*:\/\//i.test(p) ||
+        (windows && p.startsWith('//') && !verbatimDrive)) {
+      throw error(`Not a local module path: ${name}`);
+    }
+    // Windows verbatim paths need backslashes. Otherwise leave '..' for the OS to resolve after symlinks.
+    const absolute = verbatimDrive ? p.replace(/\//g, '\\') : p.startsWith('~/')
+      ? `${HOME.endsWith('/') ? HOME : HOME + '/'}${p.slice(2).replace(/^\/+/, '')}`
+      : join(CWD, p);
+    let resolved: string | null;
+    try { resolved = N.modulePath(absolute); }
+    catch (e) { throw error(String(e instanceof Error ? e.message : e)); }
+    if (resolved === null) return false;
+    const path = resolved;
+    switch (states.get(path)) {
+      case 'loaded': return true;
+      case 'loading': throw error(`Recursive module initialization: ${path}`);
+      case 'failed': throw error(`Previous module initialization failed: ${path} (restart Edwin to retry)`);
+    }
+    states.set(path, 'loading');
+    const pending: [string, SchemeProcedure][] = [];
+    const pointers = new WeakMap<object, unknown>();
+    const bridge: EdModuleBridge = (...a) => {
+      switch (a[0]) {
+        case 'error': return error(a[1]);
+        case 'intern': return S.intern(a[1]);
+        case 'symbolName': return S.sym(a[1], 'module symbol_name').name;
+        case 'nil': return S.NIL;
+        case 'isNil': return a[1] === S.NIL;
+        case 'cons': return S.cons(a[1], a[2]);
+        case 'car': return S.car(a[1]);
+        case 'cdr': return S.cdr(a[1]);
+        case 'call': {
+          const result = S.callProc(a[1] instanceof S.Sym ? S.gref(a[1].name) : a[1], a[2]);
+          if (result instanceof Promise) throw error('Native modules cannot wait for an asynchronous Scheme call');
+          return result;
+        }
+        case 'define': {
+          const [, fnName, min, max, doc, call] = a;
+          const fn: SchemeProcedure = args => {
+            if (args.length < min || (max !== -1 && args.length > max)) {
+              const expected = max === -1 ? `at least ${min}` : min === max ? min : `${min} to ${max}`;
+              throw new S.SchemeError('wrong-number-of-arguments', `${fnName}: expected ${expected} arguments, got ${args.length}`);
+            }
+            return call(args);
+          };
+          fn.arity = min;
+          fn.optional = max === -1 ? 0 : max - min;
+          fn.rest = max === -1;
+          fn.doc = doc;
+          fn.nativeModule = path;
+          fn.params = max === 0 ? '' : '…';
+          pending.push([fnName, fn]);
+          return;
+        }
+        case 'makeUser': {
+          const object = { __print: () => '#<module-user-pointer>' };
+          pointers.set(object, a[1]);
+          return object;
+        }
+        case 'getUser': {
+          const object = a[1];
+          if (!object || typeof object !== 'object' || !pointers.has(object)) {
+            throw S.typeErr('user pointer from this module', object, 'module get_user_ptr');
+          }
+          return pointers.get(object);
+        }
+      }
+    };
+    try {
+      N.moduleLoad(path, bridge);
+      for (const [fnName, fn] of pending) S.def(fnName, fn);
+      states.set(path, 'loaded');
+      return true;
+    } catch (e) {
+      states.set(path, 'failed');
+      throw e;
+    } finally {
+      pending.length = 0;
+    }
+  } };
+}
+
 function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdHost {
   const attrs = new Map<string, unknown>(), vars = new Map<string, string>(), suspend: (() => void)[] = [];
   const storage = opts.storage || deferredStorage();
@@ -214,6 +305,8 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
       if (storage.open) storage.open(join(STATE_DIR, 'storage.json'));
     },
   };
+  const suffix = N.moduleSuffix();
+  if (suffix !== null) host.modules = moduleLoader(suffix);
   return host;
 }
 
