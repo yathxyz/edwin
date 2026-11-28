@@ -68,7 +68,10 @@ fn spawn_edwin(
         ("EDWIN_THEME", OsString::from("dark")),
         ("HOME", ".".into()),
         ("PATH", std::env::var_os("PATH").expect("PATH")),
-        ("SYSTEMROOT", std::env::var_os("SystemRoot").expect("SystemRoot")),
+        (
+            "SYSTEMROOT",
+            std::env::var_os("SystemRoot").expect("SystemRoot"),
+        ),
         ("XDG_CONFIG_HOME", "./config".into()),
         ("XDG_STATE_HOME", "./state".into()),
     ]);
@@ -265,14 +268,17 @@ fn ssh_workdir(test: &str) -> Workdir {
 #[test]
 fn remote_ssh_draws_a_note_reconnects_and_quits() {
     let cwd = ssh_workdir("ssh");
+    std::fs::write(cwd.0.join("local.txt"), "local file\n").unwrap();
     let mut tty = Terminal::start(
         &cwd,
-        "--remote box:/run/edwind.sock fixture.md",
+        "--remote box:/run/edwind.sock fixture.md .\\local.txt",
         &[("EDWIN_SSH", "node.exe windows-ssh.cjs serve")],
     );
     tty.see("Remote first connection");
     std::fs::write(cwd.0.join("drop-ssh"), "").unwrap();
     tty.see("After reconnect");
+    tty.input.write_all(b"\x1a").unwrap(); // C-z reports unsupported without leaving the screen.
+    tty.see("Shell suspend is not supported on Windows");
     let pid = std::fs::read_to_string(cwd.0.join("ssh.pid"))
         .unwrap()
         .parse()

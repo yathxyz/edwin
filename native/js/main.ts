@@ -381,7 +381,7 @@ function lineMessage(b: EdBuffer) {
    remote notes directory. */
 let remote = false, notesRoot = '', visitHere = (name: string) => Ed.visit(name);
 const remoteNote = (name: string) => remote && notesRoot && !/^(\/|~|\.\.?(\/|$))/.test(name)
-  && !(windows && /^(?:[a-z]:|\\|\.\.?\\)/i.test(name));
+  && !(windows && /^(?:[a-z]:[/\\]|\\|\.\.?\\)/i.test(name));
 async function start() {
   Ed.reloadPersistent();
   L.set('load-path', L.listOf(host.loadPath));

@@ -447,17 +447,20 @@ edwind when none answers, as `emacsclient -a ''` starts an Emacs daemon. Both ar
 
 - **`--remote HOST:SOCKET`** attaches through ssh:
   `edwinclient -c --remote ex44:/run/workbench-edit/edit.sock journal.md`. The program runs
-  `ssh -o BatchMode=yes -W SOCKET ssh://HOST` with ssh's standard input and output on one end of a socket pair, so
-  the rest of the program sees one more Unix socket and the protocol is unchanged. HOST is anything ssh takes (`user@host`, `host:port`, a `Host` of
-  `~/.ssh/config`). BatchMode: ssh never asks on the terminal the frame holds, so keys come from the agent (or a
-  ControlMaster connection, which also makes each connection cheap). edwind's socket directory is mode 0700, so the
-  ssh user is the one `services.workbench.user` names; OpenSSH forwards Unix sockets by default
+  `ssh -o BatchMode=yes -o ConnectTimeout=10 -W SOCKET -- ssh://HOST`. Unix uses a socket pair; Windows uses
+  pipes and owns its `ssh.exe` in a job that ends it when the connection or editor closes. HOST is anything
+  ssh takes (`user@host`, `host:port`, a `Host` of `~/.ssh/config`). BatchMode: ssh never asks on the terminal
+  the frame holds, so keys come from the agent (or a ControlMaster connection, which also makes each
+  connection cheap). edwind's socket directory is mode 0700, so the ssh user must have access to it.
+  OpenSSH forwards Unix sockets by default
   (`AllowStreamLocalForwarding`). `EDWIN_SOCKET=ssh://ex44/run/workbench-edit/edit.sock` makes the remote
-  edwind the default (since 2026-10-19 the address names the socket); `EDWIN_SSH` names the ssh program.
+  edwind the default. On Windows both forms also work with `edwin.exe`. `EDWIN_SSH` overrides the executable
+  and any prefix arguments on either platform (space-separated, no shell quoting, e.g. `wsl.exe ssh`).
 - **Names.** A FILE argument that is not a path on this machine (not `/…`, `~…`, `./…` or `../…`) is a note on
   the remote host, named as under its notes directory (`journal.md`, `projects/edwin.md`); `./draft.txt` is a file
   here, and so is a full path, even when this machine has a notes directory at the same path. Inside, a full path under the remote notes directory is a note there; other names are files on this
   machine (DT1).
+  On Windows absolute drive paths, backslash-rooted paths, and `.\` or `..\` prefixes also name local files.
 - **The connection.** The start waits up to 30 s for the remote edwind to answer (a ping before hello, which
   draws an error reply and proves the whole path; since 2026-11-13 a local edwind is asked the same way) and otherwise exits with status 1 and ssh's reason ("Could not
   resolve hostname", "open failed: connect failed"), before the terminal or a window is taken. The subsequent
@@ -490,11 +493,12 @@ split is in Edwin itself, on every host, and the terminal stays the default of b
 - **One program, two names.** `edwinclient` is `edwin` run under that name (the last part of `argv[0]`). The
   package installs `bin/edwinclient` as a link to `edwin`; a cargo build gets it with
   `ln -s edwin target/release/edwinclient`. `edwin-daemon` is looked for beside the real file, so a link finds it.
-- **edwin is emacs.** It never attaches: `$EDWIN_SOCKET` and the user's socket are not asked, its init file is
+- **edwin is emacs.** On Unix it never attaches: `$EDWIN_SOCKET` and the user's socket are not asked, its init file is
   `~/.config/edwin/init.scm`, every file is its own (DT1), and its start restores the snapshot. It keeps `-nw`
   (`-t`, `--no-window`), `-g`, `--geometry`, `-R`, `+LINE`, `-`, `--daemon` and `--fg-daemon`. `--standalone`,
   `--socket`, `--remote`, `-a` and `EDWIN_NO_ATTACH` are gone; given one of edwinclient's options, edwin says it is
   edwinclient's. `programs.edwin.defaultEditor` still sets `EDITOR=edwin`, the editor that never waits on a daemon.
+  Windows also accepts `edwin.exe --remote` or a remote `$EDWIN_SOCKET`; otherwise it edits on its own.
 - **edwinclient is emacsclient.** It always attaches: to the edwind `--socket PATH` or `--remote HOST:SOCKET`
   names, else to the first of `$EDWIN_SOCKET` and `$XDG_RUNTIME_DIR/edwin/edit.sock` that answers; a remote
   `$EDWIN_SOCKET` (`ssh://…`) that does not answer ends the search with ssh's reason, as `--remote` would. Its frame
@@ -511,8 +515,8 @@ split is in Edwin itself, on every host, and the terminal stays the default of b
   `--geometry` sizes; `-g` is edwin's.
   Both a frame and `-e` start the 30 s wait for welcome when they send their first hello. If welcome does not
   arrive, or the connection closes first, edwinclient names the edwind and the reason and exits with status 1;
-  a terminal frame logs the diagnostic in `edwin.log` and sends it to stderr before restoring the terminal.
-  It writes nothing after leaving the alternate screen. A close after welcome starts the frame's usual reconnect.
+  a terminal frame logs the diagnostic in `edwin.log` and sends it to stderr (before restoring the terminal
+  on Unix, after on Windows). A close after welcome starts the frame's usual reconnect.
 - **`-e`, `--eval`.** The arguments after it are Scheme forms, not files (a FILE before it is one too, as
   emacsclient takes it), and at least one must follow it. edwinclient says hello as a client of kind `cli` (device
   `edwinclient`) and sends the forms as `call`s, one after another; a cli client's failing form answers with its

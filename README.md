@@ -60,16 +60,23 @@ to load the V8 snapshot and print `edwin DT3`. To build locally, strip the JavaS
 toolchain without `--target` so `native/.cargo/config.toml` selects V8's static release CRT for the snapshot
 builder as well as the executable.
 
-On Windows, run `edwind` separately. `edwinclient.exe` can target the local
-`\\.\pipe\edwin-USERNAME-edit` named pipe or one selected with `EDWIN_SOCKET` or `--socket`.
+Run `edwind` separately. `edwinclient.exe` can target a running local daemon at
+`\\.\pipe\edwin-USERNAME-edit`, or at a named pipe selected with `EDWIN_SOCKET` or `--socket`.
+
+For a Linux edwind, run `edwin.exe --remote user@host:/run/user/1000/edwin/edit.sock journal.md`.
+To make it the default in PowerShell, set `$env:EDWIN_SOCKET = 'ssh://user@host/run/user/1000/edwin/edit.sock'`.
+Edwin runs `ssh.exe` from `PATH` in batch mode; set up keys and accept the host key first. To use WSL SSH,
+set `$env:EDWIN_SSH = 'wsl.exe ssh'`. Edwin splits the override on spaces without shell quoting.
+
 Native file saves sync a temporary sibling and rename it over the old file. The replacement inherits the
 directory's ACL and replaces the named entry rather than updating other hard links or following symlinks.
 New directories inherit Windows ACLs rather than Unix modes.
 `edwin.exe` uses the attached Windows console: raw VT input, Unicode VT output, and the visible viewport
 size. It polls the viewport every 100 ms for resize notifications because changes to the visible window
-need not change the console buffer size. CI requires console logic unit tests and attempts an experimental
-ConPTY smoke test separately. Shell suspend/resume, general process signal handling, SSH transport, and
-starting edwind through Edwin are not supported on Windows.
+need not change the console buffer size. CI requires console logic unit tests and attempts experimental
+ConPTY smoke tests separately, including SSH attach, reconnect, and startup failure. Terminal suspend/resume,
+general process signal handling, and starting a local edwind with `--daemon`, `--fg-daemon`, or `-a` are not
+supported on Windows.
 
 ### Releasing for Windows
 
