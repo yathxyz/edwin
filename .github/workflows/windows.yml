@@ -173,9 +173,6 @@ jobs:
           if (-not $crt) { throw 'The x64 MSVC redistributable files were not found.' }
           Copy-Item -Path (Join-Path $crt.FullName '*.dll') -Destination $stage
 
-          $node = (Get-Command node.exe -CommandType Application).Source
-          Copy-Item -LiteralPath $node -Destination $stage
-          Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $node) 'LICENSE') -Destination (Join-Path $stage 'LICENSE.node')
           Copy-Item -LiteralPath ../LICENSE -Destination $stage
 
       - name: Test Windows console logic
@@ -190,7 +187,6 @@ jobs:
         timeout-minutes: 3
         run: |
           $stage = Join-Path $env:RUNNER_TEMP 'edwin-conpty-x64'
-          $env:PATH = "$stage;$env:PATH"
           & (Join-Path $stage 'windows_terminal.exe') --nocapture
           exit $LASTEXITCODE
 

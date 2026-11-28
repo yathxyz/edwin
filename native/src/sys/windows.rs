@@ -311,7 +311,7 @@ fn high_surrogate(unit: u16) -> bool {
 fn decode_input(carry: &mut Option<u16>, mut units: &[u16]) -> String {
     let mut text = String::with_capacity(units.len());
     if let Some(high) = carry.take() {
-        if let Some((&(low @ 0xdc00..=0xdfff), rest)) = units.split_first() {
+        if let Some((&low @ 0xdc00..=0xdfff, rest)) = units.split_first() {
             text.extend(char::decode_utf16([high, low]).flatten());
             units = rest;
         } else {
