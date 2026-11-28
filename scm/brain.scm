@@ -92,19 +92,21 @@
               (list 'brain-unavailable (if code (format "Brain exited with status ~a." code) "Brain exited without a status.")))
              (else (list 'brain-refused text)))))))
 
-(define-command (brain-login)
-  "Sign in using the local brain program. Follow the browser or the URL in *brain login*."
-  (interactive)
-  (%brain-auth "login"))
+;; Do not add desktop-only commands to a browser frame or to the daemon registry.
+(when (bound? '%brain-auth)
+  (define-command (brain-login)
+    "Sign in using the local brain program. Follow the browser or the URL in *brain login*."
+    (interactive)
+    (%brain-auth "login"))
 
-(define-command (brain-logout)
-  "Sign out using the local brain program."
-  (interactive)
-  (%brain-auth "logout"))
+  (define-command (brain-logout)
+    "Sign out using the local brain program."
+    (interactive)
+    (%brain-auth "logout"))
 
-(define-command (brain-whoami)
-  "Show the identity and clearance reported by the local brain program."
-  (interactive)
-  (%brain-auth "whoami"))
+  (define-command (brain-whoami)
+    "Show the identity and clearance reported by the local brain program."
+    (interactive)
+    (%brain-auth "whoami")))
 
 (provide 'brain)

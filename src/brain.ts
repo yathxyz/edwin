@@ -36,10 +36,11 @@ const NO_EDWIND = 'No brain here: this Edwin is not attached to edwind';
 const useCli = () => !!Ed.host.runProgram && L.get('brain-program') !== false;
 
 /* The native process primitive: strings and argv go in, a Scheme vector of status and text comes out. */
-L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT', 'Run PROGRAM directly, capturing stdout and stderr (internal).',
+if (Ed.host.kind === 'native') L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT',
+  'Run PROGRAM directly, capturing stdout and stderr (internal).',
   async ([program, args, input, ms, output]: SchemeValue[]) => {
     const run = Ed.host.runProgram;
-    if (!run) signal('user-error', 'Run brain on the desktop; this Edwin cannot start a local program.');
+    if (!run) return signal('user-error', 'Run brain on the desktop; this Edwin cannot start a local program.');
     const result = await run(L.S.str(program), L.arr(args).map(x => L.S.str(x)), input === false ? null : L.S.str(input),
       Math.max(1, Math.round(L.S.num(ms))), output === false ? undefined : (out, err) => { L.apply(output, [out, err]); });
     return [intern(result.status), result.code ?? false, result.stdout, result.stderr, result.error ?? ''];
@@ -60,7 +61,7 @@ function jsonReply(result: SchemeValue): BrainReply {
 }
 
 /* Auth is always local, even when its data commands use the legacy daemon. */
-L.D('%brain-auth', 'COMMAND', 'Run a Brain authentication command (internal).', async ([command]: SchemeValue[]) => {
+if (Ed.host.kind === 'native') L.D('%brain-auth', 'COMMAND', 'Run a Brain authentication command (internal).', async ([command]: SchemeValue[]) => {
   if (!Ed.host.runProgram) signal('user-error', 'Run brain ' + String(command) + ' in a terminal or use desktop Edwin.');
   const name = L.S.str(command), login = name === 'login', who = name === 'whoami';
   const b = Ed.getBufferCreate(`*brain ${name}*`);
@@ -154,8 +155,8 @@ const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 
 const LIMIT = 50;
 async function titles(q: string, kind?: string): Promise<BrainRow[]> {
   const v = await ask('brain-titles', kind ? { q, kind, limit: LIMIT } : { q, limit: LIMIT });
-  if (!isObj(v) || !Array.isArray(v.results)) signal('user-error', 'Brain did not return search results.');
-  const rows = v.results;
+  if (!isObj(v) || !Array.isArray(v.results)) return signal('user-error', 'Brain did not return search results.');
+  const rows: unknown[] = v.results;
   return rows.filter((r): r is BrainRow => isObj(r) && typeof r.id === 'string' && typeof r.kind === 'string' && typeof r.title === 'string');
 }
 /* The row of ROWS whose title, or the alias that matched, is TEXT whatever the case; null with none. */
@@ -506,7 +507,7 @@ async function weekView(): Promise<AgendaRows> {
   const now = Org.ORG.now(), from = Org.strftime('%F', now);
   const r = await reply('brain-agenda', { from, days: DAYS }), a = replyValue(r);
   if (!isObj(a) || !Array.isArray(a.overdue) || !Array.isArray(a.dated) || !Array.isArray(a.next))
-    signal('user-error', 'Brain did not return an agenda.');
+    return signal('user-error', 'Brain did not return an agenda.');
   const lines = [agendaLine([[`Agenda for ${DAYS} days from ${from}`, F.TITLE]])];
   const overdue = tasksOf(a.overdue);
   if (overdue.length) lines.push(agendaLine([['Overdue', F.HEAD]]));
@@ -532,7 +533,7 @@ async function listView(): Promise<AgendaRows> {
   const first = await reply('brain-tasks', { state: 'open', limit: PAGE, offset: 0 });
   const rows = (r: BrainReply) => {
     const v = replyValue(r);
-    if (!isObj(v) || !Array.isArray(v.tasks)) signal('user-error', 'Brain did not return a task list.');
+    if (!isObj(v) || !Array.isArray(v.tasks)) return signal('user-error', 'Brain did not return a task list.');
     return v.tasks as unknown[];
   };
   const page = rows(first), all = tasksOf(page);
