@@ -119,6 +119,24 @@ test('edwind honors a bootstrap resume generation only in its own image epoch', 
   } finally { writer.close(); }
 });
 
+test('attach reports a refused init in the frame and still completes boot', async () => {
+  const { Ed } = freshFrame();
+  const init = path.join(dir.dirs.config, 'init.scm');
+  fs.mkdirSync(path.join(dir.dirs.home, '.ssh'), { recursive: true });
+  const protectedFile = path.join(dir.dirs.home, '.ssh', 'not-for-the-frame');
+  fs.writeFileSync(protectedFile, '(define private-init 42)\n');
+  fs.symlinkSync(protectedFile, init);
+  try {
+    const sync = await Ed.bootServed({ transport: transport(dir.cfg.socket) });
+    assert.equal(sync.ready, true);
+    assert.match(Ed.getBuffer('*Messages*').text, /Cannot read .*init\.scm: .*refused/i);
+  } finally {
+    Ed.sync.shutdown();
+    fs.unlinkSync(init);
+    fs.unlinkSync(protectedFile);
+  }
+});
+
 /* A second writer whose replica follows R7.12 (the ot-sim Client over a real socket). */
 class Writer {
   declare c: EditClient; declare id: string; declare inflight: Batch | null; declare queue: { ops: EditOp[] }[]; declare seq: number; declare acks: Set<number>; declare gen: number;

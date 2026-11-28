@@ -166,7 +166,7 @@ export type ClientMessage = HelloMsg | PingMsg | PongMsg | OpenMsg | CloseMsg | 
 
 /* Server → client. */
 export interface WelcomeMsg { t: 'welcome'; proto: number; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> }
-export interface BootstrapInitMsg { t: 'bootstrap-init'; userInit: string | null }
+export interface BootstrapInitMsg { t: 'bootstrap-init'; userInit: string | null; userInitError?: string }
 export interface BootstrapReadyMsg { t: 'bootstrap-ready'; stubs: [string, string][]; candidates: string[]; notesRoot: string | null }
 export interface ErrorMsg { t: 'error'; code: ErrorCode; msg: string; rid?: string; buf?: string; seq?: number; [k: string]: unknown }
 export type ResultMsg = { t: 'result'; rid?: string } & ({ value: unknown; error?: never; msg?: string; out?: string } | { error: Condition; value?: never; msg?: string; out?: string });

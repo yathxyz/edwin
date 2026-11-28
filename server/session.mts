@@ -171,10 +171,10 @@ export class Client {
   /* One hello exchange, with image replay still streamed in its normal bounded batches. */
   private bootstrap(from: number): void {
     const { anchors, debugger: dbg, image, notes } = this.server;
-    let userInit = null;
+    let userInit = null, userInitError: string | undefined;
     try { userInit = anchors?.userInit() ?? null; }
-    catch (e) { if (!(e instanceof ProtoError)) throw e; } // the frame never runs an unreadable init
-    this.sendBulk({ t: 'bootstrap-init', userInit });
+    catch (e) { userInitError = e instanceof ProtoError ? e.message : 'could not read the file'; }
+    this.sendBulk({ t: 'bootstrap-init', userInit, userInitError });
     image.sendAfter(this, from);
     this.sendBulk({ t: 'bootstrap-ready', stubs: dbg.primitiveStubs(), candidates: anchors?.candidates({ kind: 'wiki' }) ?? [], notesRoot: notes?.root ?? null });
   }

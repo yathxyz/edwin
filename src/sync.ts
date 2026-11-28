@@ -20,7 +20,7 @@ type SyncCondition = { condition: string; report: string; restarts?: unknown[]; 
 type SyncAnchor = { id: string; pos: number; label?: string };
 type SyncMeta = { file: string | null; mode: string; modified: boolean; readOnly: string | boolean; saved: number; diskChanged: string | null; eol: 'lf' | 'crlf'; anchors: SyncAnchor[]; locals: Record<string, unknown>; ver: number };
 type SyncWelcomeMsg = { t: 'welcome'; proto: number; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> & { agentHub?: { steer: boolean } } };
-type SyncBootstrapInitMsg = { t: 'bootstrap-init'; userInit: string | null };
+type SyncBootstrapInitMsg = { t: 'bootstrap-init'; userInit: string | null; userInitError?: string };
 type SyncBootstrapReadyMsg = { t: 'bootstrap-ready'; stubs: [string, string][]; candidates: string[]; notesRoot: string | null };
 type SyncPingMsg = { t: 'ping' | 'pong'; rid?: string };
 type SyncErrorMsg = { t: 'error'; code: string; msg: string; rid?: string; buf?: string; seq?: number; [k: string]: unknown };
@@ -247,7 +247,7 @@ function onLine(text: string) {
 function dispatch(msg: SyncServerMsg) {
   switch (msg.t) {
     case 'welcome': return onWelcome(msg);
-    case 'bootstrap-init': return applyUserInit(msg.userInit);
+    case 'bootstrap-init': return applyUserInit(msg);
     case 'bootstrap-ready': return finishBootstrap(msg);
     case 'ping': return void send({ t: 'pong', rid: msg.rid });
     case 'pong': return;
@@ -987,10 +987,11 @@ function loadPrimitiveDocs(f: SchemeProcedure) {
   }).finally(() => { loadingDocs = undefined; });
   return loadingDocs;
 }
-function applyUserInit(text: string | null) {
+function applyUserInit({ userInit: text, userInitError }: SyncBootstrapInitMsg) {
   if (!bootstrap || initApplied) return;
   initApplied = true;
   if (sync.welcome?.caps.agentHub) Ed.installAgentSessions(sync.welcome.caps.agentHub.steer === true);
+  if (userInitError) { Ed.message(`Cannot read ~/.config/edwin/init.scm: ${userInitError}`); return; }
   if (text?.trim()) { try { for (const f of L.readAll(text)) { L.resetOps(); L.ev(f); } } catch (e) { Ed.message(`Error in ~/.config/edwin/init.scm: ${Ed.errorText(e)}`); } }
 }
 function finishBootstrap(msg: SyncBootstrapReadyMsg) {
