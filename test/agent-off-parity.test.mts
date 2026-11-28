@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { EDWIN, MAIN, EditClient, edwindEnv, makeDir, nodeFlags, readPrimitiveRegistry, startEdwind, stopEdwind, transport } from './edit-client.mts';
+import { EDWIN, LAUNCH, EditClient, edwindEnv, makeDir, nodeFlags, readPrimitiveRegistry, startEdwind, stopEdwind, transport } from './edit-client.mts';
 import type { EdwindChild, Msg, TestDir } from './edit-client.mts';
 import { createHost, loadEdwin, memoryStorage } from './headless.mts';
 import { assertOrdinaryFrameInput } from './frame-input.mts';
@@ -117,7 +117,7 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
   const probe = observe(dir, [watched, metadata, fifo]);
   // Debugger.defSource recognizes the packaged /edwin/ path. Use that spelling even in renamed worktrees.
   const tree = path.join(dir.root, 'edwin'); fs.symlinkSync(EDWIN, tree);
-  const launch = { main: path.join(tree, 'server/main.mts'), nodeArgs: [...nodeFlags(), '--preserve-symlinks', '--preserve-symlinks-main'] };
+  const launch = { main: path.join(tree, 'server', path.basename(LAUNCH)), nodeArgs: [...nodeFlags(), '--preserve-symlinks', '--preserve-symlinks-main'] };
   daemon = await startEdwind(dir, { ...launch, env: fixtureEnv, nodeArgs: [...launch.nodeArgs, '--require', probe.preload] });
   const client = c = await connect(dir);
   await t.test('an unreadable notes snapshot reports its underlying error and file path', () => {
@@ -138,7 +138,7 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     }
     assert.equal(fs.readFileSync(draft, 'utf8'), base, 'draft-looking ordinary file still has unsaved edits');
     const out = path.join(dir.root, 'export');
-    await runNode([...nodeFlags(), MAIN, '--config', dir.file, '--export', out]);
+    await runNode([...nodeFlags(), LAUNCH, '--config', dir.file, '--export', out]);
     for (const id of [draft, headerOnly, unreadable]) {
       const name = id.replace(/^\//, '').replace(/[/:]/g, '%2F');
       assert.equal(fs.readFileSync(path.join(out, name), 'utf8'), insert + (id === headerOnly ? '' : base));

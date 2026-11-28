@@ -50,8 +50,9 @@ the files on disk. `crates/wb-cli` is `wb buf`, `wb eval`, `wb edit` and `wb rep
 `services.workbench.edit.*` and `workbench-edit.service`; `nix/checks.nix` has `edwin-ot`, `edit-conformance`,
 `edit-crash` (about thirteen minutes: 1,000 kills) and `edit-disk`; `nix/vm.nix` step 10 covers R16.18's E1 part.
 
-Layout of `server/`: `main.mts` (config, start, listen, `--check`, `--export`, evaluation, the E1 server
-commands), `session.mts` (one client: §7 messages), `sequencer.mts` (rebase, apply, journal, ack, replay, undo),
+Layout of `server/`: `launch.mts` (CLI and signal relay), `main.mts` (config, start, listen, `--check`,
+`--export`, evaluation, the E1 server commands), `session.mts` (one client: §7 messages), `sequencer.mts`
+(rebase, apply, journal, ack, replay, undo),
 `buffers.mts` (open, save, revert, disk changes, compaction, index), `journal.mts` (group commit, snapshots, the
 image log), `files.mts` (text files, CRLF, atomic save), `paths.mts` (ids and the file authority of R14.8),
 `watch.mts` (inotify, the line-then-character diff, the three-way merge), `proto.mts` (constants and field
@@ -64,13 +65,13 @@ Choices E1 made where the spec left one open, and where it had to deviate:
 - **No `--permission` (R14.12).** Node 22 and 24 disable `fsync` and `fdatasync` under the permission model, and the
   journal and atomic save need both (R8.3, R8.7). `bin/edwind` runs with `--disallow-code-generation-from-strings`
   and `--max-old-space-size` (the intrinsics lockdown is in-process, next item); `main.mts` replaces every function of
-  `child_process` before anything else runs (`guardProcesses`, R4.45), and the Authority in `paths.mts` is the
+  `child_process` before running the evaluator (`guardProcesses`, R4.45), and the Authority in `paths.mts` is the
   one check on file writes, with the unit's `ProtectSystem=strict` and `ReadWritePaths` behind it. The
   conformance suite checks the flags in effect and the guard (R16.16).
 - **No `--frozen-intrinsics` (R14.11), since 2026-10-16.** The flag made the Scheme evaluator 2.3 times slower
   (gen mode, geometric mean of the server bench: 131 ms against 59): V8 leaves its fast paths for every
   object once any property of `Array.prototype` or `Object.prototype` is read-only. `server/lockdown.mts`
-  does the flag's work with Node's own lists, in every thread of edwind (`main()`, `worker.mts`, the notes
+  does the flag's work with Node's own lists in every evaluator realm (`main.mts`, `worker.mts`, the notes
   thread), except that those two prototypes are sealed, not frozen: they take no new keys and lose none (the
   prototype-pollution case), but an assignment over one of their existing methods is no longer refused. The
   functions they hold are frozen. Iterator and generator prototypes keep read-only data properties instead
@@ -78,7 +79,7 @@ Choices E1 made where the spec left one open, and where it had to deviate:
   `"lockdown":"locked"` on its `listen` line; `test/lockdown.test.mts` is the suite.
 - **Stack size.** The Scheme cap of 10,000 frames (R4.34) needs about 7 MiB of JS stack in direct mode (about
   8.4 MiB in E2's generator mode); Node's default reaches about 1,500. E1 sized `--stack-size` from `ulimit -s`;
-  since E2 `main.mts` runs the server on a worker thread whose stack it sizes itself (`runInThread`, 32 MiB,
+  `launch.mts` runs the server on a worker thread whose stack it sizes itself (32 MiB,
   `EDWIND_STACK_MIB`), so neither `bin/edwind` nor the unit depends on the soft limit. `guard` catches the JS
   stack running out as the `recursion-depth` condition when the stack is smaller than the cap. Browser frames
   keep the browser's depth.
@@ -223,8 +224,9 @@ Choices E2 made where the spec left one open, and where it had to deviate:
 - **Handlers in direct nodes run in place and cannot block.** A primitive error raised from a `.d` node with
   handlers installed runs the handlers synchronously (R4.31 holds), but a handler that blocks there gets
   `cannot-block`; the generator path has no such limit.
-- **The server runs on a worker thread** (`runInThread` in `main.mts`) with `resourceLimits.stackSizeMb` 32, so
-  the 10,000-frame cap holds whatever `ulimit -s` is; the main thread relays SIGTERM and SIGINT. Logs are
+- **The server runs on a worker thread** (`launch.mts`) with `resourceLimits.stackSizeMb` 32, so
+  the 10,000-frame cap holds whatever `ulimit -s` is; the main thread relays SIGTERM and SIGINT without
+  loading the server modules. Logs are
   written synchronously (`fs.writeSync(2, …)`) because a worker's `process.stderr` is an asynchronous relay.
   `--stack-size` left `bin/edwind` and the test flags; `EDWIND_NO_THREAD=1` runs on the main thread.
 - **`timeout` and `thread-cancelled` never enter the debugger**; `quit` and `scheme-interrupt` are passive

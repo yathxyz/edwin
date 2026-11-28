@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { edwindEnv, makeDir, startEdwind, stopEdwind, EditClient, MAIN } from './edit-client.mts';
+import { edwindEnv, makeDir, startEdwind, stopEdwind, EditClient, LAUNCH, MAIN } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild, ClientOptions } from './edit-client.mts';
 import type { OTModule } from './ot-sim.mts';
 import { windowsPathId, windowsUnder } from '../server/paths.mts';
@@ -464,7 +464,7 @@ test('R15.12 edwind --check verifies the journals; --export writes the buffers',
   const id = note('chk.md', 'c\n');
   const a = await client(); await a.open(id); await a.edit(id, 0, [[0, '', 'C ']]); a.close();
   await new Promise(r => setTimeout(r, 100));
-  const run = (args: string[]) => new Promise<RunResult>(resolve => { const p = spawn(process.execPath, [MAIN, '--config', dir.file, ...args], { env: edwindEnv(dir) }); let out = ''; p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { out += d; }); p.on('exit', code => resolve({ code, out })); });
+  const run = (args: string[]) => new Promise<RunResult>(resolve => { const p = spawn(process.execPath, [LAUNCH, '--config', dir.file, ...args], { env: edwindEnv(dir) }); let out = ''; p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { out += d; }); p.on('exit', code => resolve({ code, out })); });
   const r = await run(['--check']);
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /chk\.md: ok, 1 batches, version 1/);
@@ -501,7 +501,7 @@ test('R16.16 the Node flags of bin/edwind are in effect: no eval, locked intrins
      the evaluator 2.3 times slower; the server thread reports its state when it listens. */
   assert.ok(!cmd.includes('--frozen-intrinsics'), 'no --frozen-intrinsics');
   assert.match(child.logs, /info listen \{[^\n]*"lockdown":"locked"/, 'the server thread is locked down');
-  /* The stack is the server thread's own (main.mts runInThread), not a flag that depends on `ulimit -s`: the
+  /* The stack is the server thread's own (launch.mts), not a flag that depends on `ulimit -s`: the
      Scheme cap of 10,000 frames (R4.34) holds whatever the soft limit is. */
   assert.ok(!cmd.some(f => f.startsWith('--stack-size=')), 'no --stack-size flag');
   const c = await client();

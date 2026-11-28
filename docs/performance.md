@@ -159,3 +159,17 @@ loading, the subsequent file open, paint, and the first help/completion request 
 The hello response streams init, image replay and shared variables in order, then stub signatures and
 notes completion state. Reconnect still resumes from the frame's image generation. Stub calls still
 signal `server-only`; help or an annotation fetches the server-only docstrings once per frame.
+
+## Daemon supervisor and standalone terminal
+
+The daemon used to load its server modules in both the supervisor and its evaluator thread. Five
+interleaved pairs with the same idle fixture and one warm worker: a launcher that only parses CLI
+arguments and relays signals reduced median daemon RSS from **221.4 to 210.3 MiB**, lower in all five
+pairs. Spawn to the first successful socket probe (50 ms polling) was **1,236 to 1,122 ms** at the
+median; the paired improvement ranged from 55 to 249 ms.
+
+No terminal asset change. The terminal already skips loading the GUI script. Disabling V8's
+startup snapshot was worse: five interleaved pairs of the packaged baseline `edwin -nw` on a
+4 KiB file in an 80×24 PTY measured **45.4 vs 62.1 MiB** RSS 1.5 seconds after first draw and
+**68 vs 258 ms** from spawn to the first draw containing file text (snapshot vs cold boot, medians).
+No change to notes index initialization or cache budgets; those affect live work, not just launch.

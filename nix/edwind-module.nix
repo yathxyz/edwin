@@ -528,7 +528,7 @@ in
           TimeoutStopSec = 10;
           OOMScoreAdjust = 100;
           MemoryMax = "${toString (cfg.memoryMiB * 5 / 4)}M";
-          # The server runs on a worker thread whose stack main.mts sizes itself (32 MiB); the limit only has to
+          # The server runs on a worker thread whose stack launch.mts sizes itself (32 MiB); the limit only has to
           # admit that thread's stack.
           LimitSTACK = "64M";
 

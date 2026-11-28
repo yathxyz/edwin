@@ -37,7 +37,7 @@ if not defined NODE_EXE (
     >&2 echo edwind requires Node.js 22.19.0 or newer; node.exe was not found on PATH.
     exit /b 1
 )
-rem The locked pi-ai and pi-agent-core packages need Node 22.19, newer than main.mts's own minimum.
+rem The locked pi-ai and pi-agent-core packages need Node 22.19, newer than launch.mts's own minimum.
 "%NODE_EXE%" -e "var v=process.versions.node.split('.').map(Number); process.exit(v[0]>22 || (v[0]===22 && v[1]>=19) ? 0 : 1)"
 if not "%ERRORLEVEL%"=="0" (
     >&2 echo edwind requires Node.js 22.19.0 or newer; check the version of node.exe on PATH.
@@ -45,7 +45,7 @@ if not "%ERRORLEVEL%"=="0" (
 )
 if not defined EDWIND_MEMORY_MIB set "EDWIND_MEMORY_MIB=1024"
 set /p "EDWIND_BUILD=" < "%~dp0VERSION"
-"%NODE_EXE%" --experimental-strip-types --disallow-code-generation-from-strings --no-warnings=ExperimentalWarning "--max-old-space-size=%EDWIND_MEMORY_MIB%" "%~dp0server\main.mts" %*
+"%NODE_EXE%" --experimental-strip-types --disallow-code-generation-from-strings --no-warnings=ExperimentalWarning "--max-old-space-size=%EDWIND_MEMORY_MIB%" "%~dp0server\launch.mts" %*
 exit /b %ERRORLEVEL%
 '@
 

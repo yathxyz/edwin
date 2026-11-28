@@ -8,7 +8,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { edwindEnv, makeDir, readPrimitiveRegistry, startEdwind, stopEdwind, EditClient, MAIN } from './edit-client.mts';
+import { edwindEnv, makeDir, readPrimitiveRegistry, startEdwind, stopEdwind, EditClient, LAUNCH, MAIN } from './edit-client.mts';
 import { writeAtomic } from '../server/files.mts';
 import { AgentAuthority, PrivateStore } from '../server/agent-files.mts';
 import { openPromptWriter, PromptStoreBusy } from '../server/agent-startup.mts';
@@ -380,7 +380,7 @@ test('prompt store lock excludes only configured writers; live metadata commands
       await client.open('name:ordinary', { create: true }); await client.edit('name:ordinary', 0, [[0, '', 'export me']]);
       const draft = await client.call('agent-prompt-create', [{ text: 'private draft' }]); assert.ok(draft.value, JSON.stringify(draft));
       const dirOut = path.join(firstDir.root, 'export');
-      const cli = (args: string[]) => promisify(execFile)(process.execPath, [MAIN, '--config', firstDir.file, ...args], { env: edwindEnv(firstDir), maxBuffer: 16 << 20 });
+      const cli = (args: string[]) => promisify(execFile)(process.execPath, [LAUNCH, '--config', firstDir.file, ...args], { env: edwindEnv(firstDir), maxBuffer: 16 << 20 });
       await cli(['--export', dirOut]);
       const exported = fs.readdirSync(dirOut).map(f => fs.readFileSync(path.join(dirOut, f), 'utf8'));
       assert.ok(exported.includes('export me')); assert.ok(!exported.includes('private draft'));
