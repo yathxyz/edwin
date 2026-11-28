@@ -199,13 +199,16 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     assert.equal((await client.call('kill-buffer', [fifo])).value, true);
   });
 
-  await t.test('live and CLI primitive registries agree and omit the agent-session primitive', async () => {
+  await t.test('live and CLI primitive registries agree without configuring agentHub', async () => {
     const live = (await client.call('primitives')).value;
     assert.ok(fs.lstatSync(dir.cfg.socket).isSocket());
     // Run after the last new connection: main's metadata CLI unlinks the configured socket on exit.
     const registry = readPrimitiveRegistry(dir, launch);
     assert.deepEqual(live, registry);
     assert.ok(!registry.some(row => row.name === 'agent-session-open'), 'agentHub is not configured');
+    for (const name of ['load-module', 'module-error?']) {
+      assert.ok(registry.some(row => row.name === name), `${name} is in the shipped registry`);
+    }
     assert.equal(fs.lstatSync(dir.cfg.socket, { throwIfNoEntry: false }), undefined);
     assert.equal((await client.call('status')).t, 'result', 'the already connected client still works');
   });
