@@ -1,4 +1,4 @@
-//! The Windows floor: standard file operations and edwind's local named pipes.
+//! The Windows floor: the console, standard file operations and edwind's local named pipes.
 
 use super::{Ready, SSH_PREFIX};
 use std::cell::RefCell;
@@ -6,13 +6,24 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::{self as winfs, FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
+use std::ptr::{null, null_mut};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::ERROR_NO_DATA;
-use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+use windows_sys::core::PCWSTR;
+use windows_sys::Win32::Foundation::{
+    ERROR_NO_DATA, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+};
+use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::Pipes::{SetNamedPipeHandleState, PIPE_NOWAIT, PIPE_READMODE_BYTE};
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::Win32::System::WindowsProgramming::GetUserNameW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VkKeyScanW, VK_MENU};
 
 // V8's GN build lists these imports, but rusty_v8 130.0.1 does not emit them.
 // Declare them here so both build.rs (the snapshot generator) and edwin link them.
@@ -24,6 +35,7 @@ extern "C" {}
 pub const CLIENT_EXE: &str = "edwinclient.exe";
 const PIPE_PREFIX: &str = r"\\.\pipe\";
 pub const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const OUTQ_MAX: usize = 64 << 20;
 
 pub fn user_socket() -> Option<String> {
@@ -148,35 +160,322 @@ pub fn copy_into(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 pub fn install_signals() -> Result<(), &'static str> {
-    Err("signal handling is not supported on Windows yet")
+    // WINCH and HUP come from console polling, not Unix-style process signals.
+    // Rust's panic hook also runs in release builds (panic = "abort").
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = restore_modes();
+        previous(info);
+    }));
+    Ok(())
+}
+
+const CONIN: PCWSTR = windows_sys::w!("CONIN$");
+const CONOUT: PCWSTR = windows_sys::w!("CONOUT$");
+
+fn console_device(name: PCWSTR) -> io::Result<OwnedHandle> {
+    // Open the devices directly, independent of stdin/stdout redirection (notably `edwin -`).
+    // SAFETY: name is one of the NUL-terminated device names above.
+    let handle = unsafe {
+        CreateFileW(
+            name,
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful call returned a new owned handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 pub fn terminal_available() -> bool {
-    false
+    console_device(CONIN).is_ok() && console_device(CONOUT).is_ok()
+}
+
+struct Tty {
+    input: OwnedHandle,
+    output: OwnedHandle,
+    out: Vec<u16>,
+    high_surrogate: Option<u16>,
+    size: (u16, u16),
+    next_resize: Instant,
+}
+
+thread_local! {
+    static TTY: RefCell<Option<Tty>> = const { RefCell::new(None) };
+}
+
+struct SavedModes([(HANDLE, CONSOLE_MODE); 2]);
+
+// SAFETY: Win32 handles may be used from any thread. Tty keeps them open until
+// after restoration under this lock, including when another thread panics.
+unsafe impl Send for SavedModes {}
+
+// Kept separate from the I/O state so a panic hook can restore while TTY is borrowed.
+static SAVED_MODES: Mutex<Option<SavedModes>> = Mutex::new(None);
+
+fn restore_modes() -> Result<(), &'static str> {
+    let mut saved = SAVED_MODES.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(SavedModes([(input, in_mode), (output, out_mode)])) = saved.take() else {
+        return Ok(());
+    };
+    // SAFETY: both handles are still open; the modes came from GetConsoleMode.
+    let input_ok = unsafe { SetConsoleMode(input, in_mode) };
+    // SAFETY: the output handle is still open for the same reason as input.
+    let output_ok = unsafe { SetConsoleMode(output, out_mode) };
+    if input_ok == 0 || output_ok == 0 {
+        Err("cannot restore Windows console modes")
+    } else {
+        Ok(())
+    }
+}
+
+impl Drop for Tty {
+    fn drop(&mut self) {
+        let _ = restore_modes();
+    }
+}
+
+fn raw_input_mode(saved: CONSOLE_MODE) -> CONSOLE_MODE {
+    // Processed input consumes Ctrl-C; Quick Edit can pause the console on a click.
+    (saved | ENABLE_EXTENDED_FLAGS | ENABLE_VIRTUAL_TERMINAL_INPUT)
+        & !(ENABLE_PROCESSED_INPUT
+            | ENABLE_LINE_INPUT
+            | ENABLE_ECHO_INPUT
+            | ENABLE_MOUSE_INPUT
+            | ENABLE_WINDOW_INPUT
+            | ENABLE_QUICK_EDIT_MODE)
+}
+
+fn raw_output_mode(saved: CONSOLE_MODE) -> CONSOLE_MODE {
+    saved
+        | ENABLE_PROCESSED_OUTPUT
+        | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        | DISABLE_NEWLINE_AUTO_RETURN
+}
+
+fn window_size(rect: SMALL_RECT) -> Option<(u16, u16)> {
+    // srWindow uses inclusive edges, in screen-buffer coordinates.
+    let cols = u16::try_from(i32::from(rect.Right) - i32::from(rect.Left) + 1).ok()?;
+    let rows = u16::try_from(i32::from(rect.Bottom) - i32::from(rect.Top) + 1).ok()?;
+    (cols != 0 && rows != 0).then_some((cols, rows))
+}
+
+fn console_size(output: HANDLE) -> Result<(u16, u16), &'static str> {
+    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+    // SAFETY: output is a live console handle and info is writable.
+    if unsafe { GetConsoleScreenBufferInfo(output, &mut info) } == 0 {
+        return Err("cannot query Windows console size");
+    }
+    window_size(info.srWindow).ok_or("invalid Windows console size")
+}
+
+fn high_surrogate(unit: u16) -> bool {
+    (0xd800..=0xdbff).contains(&unit)
+}
+
+fn decode_input(carry: &mut Option<u16>, mut units: &[u16]) -> String {
+    let mut text = String::with_capacity(units.len());
+    if let Some(high) = carry.take() {
+        if let Some((&(low @ 0xdc00..=0xdfff), rest)) = units.split_first() {
+            text.extend(char::decode_utf16([high, low]).flatten());
+            units = rest;
+        } else {
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    if let Some((&last, rest)) = units.split_last().filter(|(&last, _)| high_surrogate(last)) {
+        *carry = Some(last);
+        units = rest;
+    }
+    text.extend(
+        char::decode_utf16(units.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
+    );
+    text
+}
+
+/// A pending event may not be readable by ReadConsoleW (e.g. focus or a modifier release).
+fn stream_char(record: &INPUT_RECORD) -> bool {
+    if u32::from(record.EventType) != KEY_EVENT {
+        return false;
+    }
+    // SAFETY: KEY_EVENT selects the key member; UnicodeChar is a 16-bit code unit for the W API.
+    let key = unsafe { record.Event.KeyEvent };
+    // SAFETY: ReadConsoleInputW and PeekConsoleInputW store the wide character here.
+    let unit = unsafe { key.uChar.UnicodeChar };
+    if key.bKeyDown == 0 {
+        return unit != 0 && key.wVirtualKeyCode == VK_MENU; // Alt+numpad composition
+    }
+    if unit != 0 {
+        return true;
+    }
+    // Conhost represents a VT NUL (Ctrl-@) as the layout's zero key, not as an empty key event.
+    // SAFETY: VkKeyScanW takes a UTF-16 code unit by value.
+    let zero = unsafe { VkKeyScanW(0) } as u16;
+    zero != u16::MAX
+        && key.wVirtualKeyCode == zero & 0xff
+        && (key.dwControlKeyState & SHIFT_PRESSED != 0) == (zero & 0x100 != 0)
+        && (key.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0)
+            == (zero & 0x200 != 0)
+        && (key.dwControlKeyState & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0)
+            == (zero & 0x400 != 0)
+}
+
+impl Tty {
+    fn poll_input(&mut self) -> Result<Option<String>, &'static str> {
+        let input = self.input.as_raw_handle();
+        let mut records = [INPUT_RECORD::default(); 32];
+        let mut n = 0;
+        // SAFETY: the arrays below are writable and input is the console handle we own.
+        unsafe {
+            if PeekConsoleInputW(input, records.as_mut_ptr(), records.len() as u32, &mut n) == 0 {
+                return Err("cannot peek Windows console input");
+            }
+            if n == 0 {
+                return Ok(None);
+            }
+            if !records[..n as usize].iter().any(stream_char) {
+                // Discard only events already inspected. Reading them as text could block
+                // the editor even with line mode disabled. Conhost still encodes all VT keys.
+                if ReadConsoleInputW(input, records.as_mut_ptr(), n, &mut n) == 0 {
+                    return Err("cannot clear non-text Windows console input");
+                }
+                return Ok(None);
+            }
+            let mut buf = [0u16; 4096];
+            if ReadConsoleW(
+                input,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut n,
+                null(),
+            ) == 0
+                || n == 0
+            {
+                return Err("cannot read Windows console input");
+            }
+            let text = decode_input(&mut self.high_surrogate, &buf[..n as usize]);
+            Ok((!text.is_empty()).then_some(text))
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), &'static str> {
+        let mut remaining = self.out.as_slice();
+        let mut result = Ok(());
+        while !remaining.is_empty() {
+            let mut len = remaining.len().min(16 * 1024);
+            if len < remaining.len() && high_surrogate(remaining[len - 1]) {
+                len -= 1;
+            }
+            let mut written = 0;
+            // SAFETY: output is a live console handle; len bounds the UTF-16 slice being read.
+            if unsafe {
+                WriteConsoleW(
+                    self.output.as_raw_handle(),
+                    remaining.as_ptr(),
+                    len as u32,
+                    &mut written,
+                    null(),
+                )
+            } == 0
+                || written == 0
+            {
+                result = Err("cannot write Windows console output");
+                break;
+            }
+            remaining = &remaining[written as usize..];
+        }
+        self.out.clear();
+        result
+    }
 }
 
 pub fn tty_is_open() -> bool {
-    false
+    TTY.with(|tty| tty.borrow().is_some())
 }
 
 pub fn tty_open() -> Result<bool, &'static str> {
-    Err("terminal raw mode and input are not supported on Windows yet")
+    TTY.with(|tty| {
+        let mut tty = tty.borrow_mut();
+        if tty.is_some() {
+            return Ok(true);
+        }
+        let input =
+            console_device(CONIN).map_err(|_| "cannot open Windows console input (CONIN$)")?;
+        let output =
+            console_device(CONOUT).map_err(|_| "cannot open Windows console output (CONOUT$)")?;
+        let (in_handle, out_handle) = (input.as_raw_handle(), output.as_raw_handle());
+        let size = console_size(out_handle)?;
+        let mut in_mode = 0;
+        let mut out_mode = 0;
+        // SAFETY: both handles are live and the requested mode locations are writable.
+        if unsafe {
+            GetConsoleMode(in_handle, &mut in_mode) == 0
+                || GetConsoleMode(out_handle, &mut out_mode) == 0
+        } {
+            return Err("cannot read Windows console modes");
+        }
+        let console = Tty {
+            input,
+            output,
+            out: Vec::new(),
+            high_surrogate: None,
+            size,
+            next_resize: Instant::now() + RESIZE_POLL_INTERVAL,
+        };
+        {
+            let mut saved = SAVED_MODES.lock().unwrap_or_else(PoisonError::into_inner);
+            *saved = Some(SavedModes([(in_handle, in_mode), (out_handle, out_mode)]));
+            // SAFETY: console owns the handles. On failure the lock is dropped first,
+            // then console restores both modes before closing either handle.
+            if unsafe {
+                SetConsoleMode(in_handle, raw_input_mode(in_mode)) == 0
+                    || SetConsoleMode(out_handle, raw_output_mode(out_mode)) == 0
+            } {
+                return Err("cannot enable Windows virtual terminal raw mode");
+            }
+        }
+        *tty = Some(console);
+        Ok(true)
+    })
 }
 
 pub fn tty_close() -> Result<(), &'static str> {
-    Err("restoring terminal mode is not supported on Windows yet")
+    TTY.with(|tty| {
+        if let Some(mut tty) = tty.borrow_mut().take() {
+            tty.flush().and(restore_modes())
+        } else {
+            Ok(())
+        }
+    })
 }
 
-pub fn tty_write(_s: &str) -> Result<(), &'static str> {
-    Err("terminal output is not supported on Windows yet")
+pub fn tty_write(s: &str) -> Result<(), &'static str> {
+    TTY.with(|tty| {
+        let mut tty = tty.borrow_mut();
+        let tty = tty.as_mut().ok_or("Windows console is not open")?;
+        // Preserve UTF-8 text and VT escapes without changing the console's shared code page.
+        tty.out.extend(s.encode_utf16());
+        Ok(())
+    })
 }
 
 pub fn tty_flush() -> Result<(), &'static str> {
-    Err("flushing terminal output is not supported on Windows yet")
+    TTY.with(|tty| tty.borrow_mut().as_mut().map_or(Ok(()), Tty::flush))
 }
 
 pub fn tty_size() -> Result<(u16, u16), &'static str> {
-    Err("terminal size and resize are not supported on Windows yet")
+    TTY.with(|tty| {
+        let tty = tty.borrow();
+        let tty = tty.as_ref().ok_or("Windows console is not open")?;
+        console_size(tty.output.as_raw_handle())
+    })
 }
 
 pub fn suspend() -> Result<(), &'static str> {
@@ -184,6 +483,7 @@ pub fn suspend() -> Result<(), &'static str> {
 }
 
 pub fn flush_out() {
+    let _ = tty_flush();
     let _ = io::stdout().flush();
 }
 
@@ -378,21 +678,127 @@ fn poll_pipes() -> Ready {
 
 pub fn wait(timeout: i32) -> Ready {
     let end = (timeout >= 0).then(|| Instant::now() + Duration::from_millis(timeout as u64));
-    loop {
-        let ready = poll_pipes();
-        if !ready.socket_lines.is_empty() || timeout == 0 {
-            return ready;
-        }
-        let left = end.map(|t| t.saturating_duration_since(Instant::now()));
-        if left.is_some_and(|d| d.is_zero()) {
-            return ready;
-        }
-        if sock_count() == 0 {
-            if let Some(left) = left {
-                std::thread::sleep(left);
+    TTY.with(|tty| {
+        let mut tty = tty.borrow_mut();
+        loop {
+            let mut ready = poll_pipes();
+            let resize = tty.as_mut().map(|tty| {
+                match tty.poll_input() {
+                    Ok(input) => ready.input = input,
+                    Err(_) => ready.tty_gone = true,
+                }
+                let now = Instant::now();
+                // Buffer-size events don't necessarily track the visible viewport, and
+                // ReadConsoleW filters them out. Poll the viewport even while input is idle.
+                if now >= tty.next_resize {
+                    tty.next_resize = now + RESIZE_POLL_INTERVAL;
+                    if let Ok(size) = console_size(tty.output.as_raw_handle()) {
+                        if std::mem::replace(&mut tty.size, size) != size {
+                            ready.signals.push("WINCH");
+                        }
+                    }
+                }
+                tty.next_resize.saturating_duration_since(now)
+            });
+            if timeout == 0
+                || ready.input.is_some()
+                || ready.tty_gone
+                || !ready.signals.is_empty()
+                || !ready.socket_lines.is_empty()
+            {
+                return ready;
             }
-            return ready;
+            let left = end.map(|t| t.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|d| d.is_zero()) {
+                return ready;
+            }
+            let pipe_poll = (sock_count() != 0).then_some(PIPE_POLL_INTERVAL);
+            let delay = [left, resize, pipe_poll].into_iter().flatten().min();
+            if let Some(tty) = tty.as_ref() {
+                let ms = delay
+                    .unwrap_or(RESIZE_POLL_INTERVAL)
+                    .as_nanos()
+                    .div_ceil(1_000_000);
+                // SAFETY: the console input handle remains alive and is waitable.
+                match unsafe { WaitForSingleObject(tty.input.as_raw_handle(), ms as u32) } {
+                    WAIT_OBJECT_0 | WAIT_TIMEOUT => {}
+                    _ => {
+                        ready.tty_gone = true;
+                        return ready;
+                    }
+                }
+            } else if let Some(delay) = delay {
+                std::thread::sleep(delay);
+            } else {
+                return ready;
+            }
         }
-        std::thread::sleep(left.map_or(PIPE_POLL_INTERVAL, |d| d.min(PIPE_POLL_INTERVAL)));
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vt_input_disables_line_editing_echo_and_interrupts() {
+        let cooked = ENABLE_LINE_INPUT
+            | ENABLE_ECHO_INPUT
+            | ENABLE_PROCESSED_INPUT
+            | ENABLE_QUICK_EDIT_MODE
+            | ENABLE_WINDOW_INPUT
+            | ENABLE_MOUSE_INPUT;
+        let raw = raw_input_mode(cooked | ENABLE_INSERT_MODE);
+        assert_eq!(raw & cooked, 0);
+        assert_eq!(
+            raw & ENABLE_VIRTUAL_TERMINAL_INPUT,
+            ENABLE_VIRTUAL_TERMINAL_INPUT
+        );
+        assert_eq!(raw & ENABLE_EXTENDED_FLAGS, ENABLE_EXTENDED_FLAGS);
+        assert_eq!(raw & ENABLE_INSERT_MODE, ENABLE_INSERT_MODE);
+    }
+
+    #[test]
+    fn vt_output_processes_escapes_and_delays_end_of_line_wrap() {
+        assert_eq!(
+            raw_output_mode(ENABLE_WRAP_AT_EOL_OUTPUT),
+            ENABLE_WRAP_AT_EOL_OUTPUT
+                | ENABLE_PROCESSED_OUTPUT
+                | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                | DISABLE_NEWLINE_AUTO_RETURN
+        );
+    }
+
+    #[test]
+    fn viewport_size_uses_inclusive_edges_and_ignores_window_origin() {
+        assert_eq!(
+            window_size(SMALL_RECT {
+                Left: 4,
+                Top: 400,
+                Right: 83,
+                Bottom: 423,
+            }),
+            Some((80, 24)),
+        );
+        assert_eq!(window_size(SMALL_RECT::default()), Some((1, 1)));
+        assert_eq!(
+            window_size(SMALL_RECT {
+                Left: 1,
+                ..SMALL_RECT::default()
+            }),
+            None,
+        );
+    }
+
+    #[test]
+    fn input_keeps_split_surrogates_and_vt_control_bytes() {
+        let mut carry = None;
+        assert_eq!(
+            decode_input(&mut carry, &[0x1b, b'[' as u16, b'A' as u16, 0xd83d]),
+            "\x1b[A",
+        );
+        assert_eq!(decode_input(&mut carry, &[0xde00, 3, 0]), "😀\x03\0");
+        assert_eq!(decode_input(&mut carry, &[0xd800]), "");
+        assert_eq!(decode_input(&mut carry, &[b'q' as u16, 0xdc00]), "�q�");
     }
 }

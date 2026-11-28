@@ -166,7 +166,10 @@ const stdinText = opts.stdin ? N.readStdin() : null;
 /* The window main.rs opened (edwin -g, edwinclient -c), else the terminal. */
 const gui = N.guiSize() !== null;
 if (gui) N.load('native/gui');
-if (!gui && !N.ttyOpen()) { N.eprint(`${NAME}: no terminal to draw on (/dev/tty)\n`); N.exit(1); return; }
+if (!gui) {
+  try { if (!N.ttyOpen()) throw new Error('no terminal to draw on (/dev/tty)'); }
+  catch (e) { N.eprint(`${NAME}: ${e.message}\n`); N.exit(1); return; }
+}
 const screen = gui ? globalThis.EdGui.screen() : null;
 
 /* ---------- the terminal ---------- */
@@ -228,8 +231,8 @@ Ed.hooks.suspendFrame = () => {
   try { host.suspend!(); } catch (e) { console.error(e); }
   if (gui) { screen!.iconify(); return; }
   out(enc!.leave()); N.ttyFlush();
-  N.suspend();              // returns once the shell has resumed us (SIGCONT)
-  resumed();
+  try { N.suspend(); }       // returns once the shell has resumed us (SIGCONT)
+  finally { resumed(); }    // an unsupported suspend throws; restore the screen before reporting it
 };
 function resumed() {
   size = N.ttySize();
