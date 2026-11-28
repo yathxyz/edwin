@@ -254,6 +254,9 @@ fn run() -> i32 {
         match attach(&args) {
             Ok(c) => Some(c),
             Err(why) => {
+                #[cfg(windows)]
+                sys::write_stderr(&format!("{}: {why}\n", name()));
+                #[cfg(not(windows))]
                 eprintln!("{}: {why}", name());
                 return 1;
             }

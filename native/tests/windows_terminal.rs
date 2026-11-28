@@ -135,6 +135,26 @@ fn spawn_edwin(
 
 struct Process(OwnedHandle);
 
+impl Process {
+    fn wait(&self, ms: u32) -> io::Result<Option<u32>> {
+        let handle = self.0.as_raw_handle();
+        // SAFETY: the process handle is live and code is writable.
+        unsafe {
+            match WaitForSingleObject(handle, ms) {
+                WAIT_TIMEOUT => Ok(None),
+                WAIT_OBJECT_0 => {
+                    let mut code = 0;
+                    if GetExitCodeProcess(handle, &mut code) == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(Some(code))
+                }
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         // SAFETY: the process handle is live. Also works if the process already exited.
@@ -149,29 +169,39 @@ struct Terminal {
     output: Receiver<Vec<u8>>,
     reader: JoinHandle<()>,
     transcript: Vec<u8>,
+    seen: usize,
 }
 
 impl Terminal {
     fn see(&mut self, marker: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !contains(&self.transcript, marker) {
+        loop {
+            // A marker from an earlier frame is not a synchronization point.
+            let bytes = &self.transcript[self.seen..];
+            if let Some(offset) = bytes
+                .windows(marker.len())
+                .position(|bytes| bytes == marker.as_bytes())
+            {
+                self.seen += offset + marker.len();
+                return;
+            }
             match self
                 .output
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             {
                 Ok(chunk) => self.transcript.extend(chunk),
-                Err(_) => {
-                    let tail = &self.transcript[self.transcript.len().saturating_sub(1024)..];
+                Err(error) => {
                     panic!(
-                        "ConPTY did not render {marker:?}; output tail: {:?}",
-                        String::from_utf8_lossy(tail)
+                        "ConPTY did not render {marker:?} ({error}); Edwin status: {:?}; output tail: {:?}",
+                        self.child.wait(0),
+                        tail(&self.transcript),
                     );
                 }
             }
         }
     }
 
-    fn start(cwd: &Workdir, args: &str, env: &[(&str, &str)]) -> Self {
+    fn start(cwd: &Workdir, cols: i16, args: &str, env: &[(&str, &str)]) -> Self {
         let (pty_input, input) = io::pipe().unwrap();
         let (mut output, pty_output) = io::pipe().unwrap();
         let (send, receive) = mpsc::channel();
@@ -186,7 +216,7 @@ impl Terminal {
         // SAFETY: both pipes are synchronous and live, and handle is writable.
         let hr = unsafe {
             CreatePseudoConsole(
-                COORD { X: 80, Y: 24 },
+                COORD { X: cols, Y: 24 },
                 pty_input.as_raw_handle(),
                 pty_output.as_raw_handle(),
                 0,
@@ -198,6 +228,7 @@ impl Terminal {
         let child = Process(
             spawn_edwin(&console, &cwd.0, args, env).expect("launch Edwin attached to ConPTY"),
         );
+        drop((pty_input, pty_output));
         Self {
             child,
             input,
@@ -205,6 +236,7 @@ impl Terminal {
             output: receive,
             reader,
             transcript: Vec::new(),
+            seen: 0,
         }
     }
 
@@ -216,22 +248,19 @@ impl Terminal {
             output,
             reader,
             mut transcript,
+            ..
         } = self;
-        let handle = child.0.as_raw_handle();
-        let mut code = 0;
-        // SAFETY: the process handle is live and code is writable.
-        unsafe {
-            if WaitForSingleObject(handle, 10_000) != WAIT_OBJECT_0 {
-                drop(child);
-                panic!("Edwin did not quit");
-            }
-            assert_ne!(GetExitCodeProcess(handle, &mut code), 0);
-        }
-        assert_eq!(code, expected, "Edwin exit code");
-        drop(input);
+        let status = child.wait(10_000);
+        drop(child);
         drop(console);
+        drop(input);
         reader.join().unwrap();
         transcript.extend(output.into_iter().flatten());
+        assert!(
+            matches!(status, Ok(Some(code)) if code == expected),
+            "expected Edwin exit {expected}, got {status:?} (None means still running); output tail: {:?}",
+            tail(&transcript),
+        );
         transcript
     }
 }
@@ -242,15 +271,21 @@ fn contains(output: &[u8], marker: &str) -> bool {
         .any(|bytes| bytes == marker.as_bytes())
 }
 
+fn tail(output: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(&output[output.len().saturating_sub(1024)..])
+}
+
 #[test]
 fn conpty_draws_accepts_input_and_quits() {
     let cwd = Workdir::new("local");
-    let mut tty = Terminal::start(&cwd, "", &[]);
+    let mut tty = Terminal::start(&cwd, 80, "", &[]);
     tty.see("*scratch*");
-    tty.input.write_all("ié".as_bytes()).unwrap();
+    tty.input.write_all(b"i").unwrap();
+    tty.see("INSERT");
+    tty.input.write_all("é".as_bytes()).unwrap();
     tty.see("é");
     tty.input.write_all(b"\x1b").unwrap();
-    tty.see(" NORMAL ");
+    tty.see("NORMAL"); // Wait for the new frame, not the initial Normal mode.
     tty.input.write_all(b"\x18\x03").unwrap(); // C-x C-c: Ctrl-C must reach the editor as a key.
     tty.finish(0);
 }
@@ -271,6 +306,7 @@ fn remote_ssh_draws_a_note_reconnects_and_quits() {
     std::fs::write(cwd.0.join("local.txt"), "local file\n").unwrap();
     let mut tty = Terminal::start(
         &cwd,
+        80,
         "--remote box:/run/edwind.sock fixture.md .\\local.txt",
         &[("EDWIN_SSH", "node.exe windows-ssh.cjs serve -oBatchMode=no")],
     );
@@ -314,18 +350,25 @@ fn remote_ssh_draws_a_note_reconnects_and_quits() {
 #[test]
 fn remote_ssh_reports_stderr_without_entering_alternate_screen() {
     let cwd = ssh_workdir("ssh-fail");
-    let mut tty = Terminal::start(
+    let tty = Terminal::start(
         &cwd,
+        120, // The full startup diagnostic must fit on one row.
         "",
         &[
             ("EDWIN_SOCKET", "ssh://box/run/edwind.sock"),
             ("EDWIN_SSH", "node.exe windows-ssh.cjs fail -oBatchMode=no"),
         ],
     );
-    tty.see("ssh: fixture refused the connection");
+    // ConPTY can defer its final screen update until the client exits or the console closes.
     let output = tty.finish(1);
     assert!(
+        contains(&output, "ssh: fixture refused the connection"),
+        "Edwin exited 1 without the SSH diagnostic; output tail: {:?}",
+        tail(&output),
+    );
+    assert!(
         !contains(&output, "\x1b[?1049h"),
-        "alternate screen was entered"
+        "Edwin exited 1 but entered the alternate screen; output tail: {:?}",
+        tail(&output),
     );
 }

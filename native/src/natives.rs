@@ -109,6 +109,9 @@ fn print(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: 
 }
 fn eprint(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let s = arg_str(scope, &args, 0);
+    #[cfg(windows)]
+    sys::write_stderr(&s);
+    #[cfg(not(windows))]
     let _ = std::io::stderr().write_all(s.as_bytes());
 }
 fn env(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {

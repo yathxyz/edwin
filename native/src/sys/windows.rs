@@ -205,6 +205,23 @@ fn console_device(name: PCWSTR) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
+pub fn write_stderr(text: &str) {
+    let stderr = io::stderr();
+    let handle = stderr.as_raw_handle();
+    // Rust can silently discard writes to a missing standard stream.
+    // Preserve redirection when stderr works; otherwise use the attached console.
+    if !handle.is_null()
+        && handle != INVALID_HANDLE_VALUE
+        && stderr.lock().write_all(text.as_bytes()).is_ok()
+    {
+        return;
+    }
+    if let Ok(console) = console_device(CONOUT) {
+        let text: Vec<_> = text.encode_utf16().collect();
+        let _ = write_console(console.as_raw_handle(), &text);
+    }
+}
+
 pub fn terminal_available() -> bool {
     console_device(CONIN).is_ok() && console_device(CONOUT).is_ok()
 }
@@ -338,6 +355,25 @@ fn stream_char(record: &INPUT_RECORD) -> bool {
             == (zero & 0x400 != 0)
 }
 
+fn write_console(output: HANDLE, mut remaining: &[u16]) -> Result<(), &'static str> {
+    while !remaining.is_empty() {
+        let mut len = remaining.len().min(16 * 1024);
+        if len < remaining.len() && high_surrogate(remaining[len - 1]) {
+            len -= 1;
+        }
+        let mut written = 0;
+        // SAFETY: output is a live console handle; len bounds the UTF-16 slice being read.
+        if unsafe { WriteConsoleW(output, remaining.as_ptr(), len as u32, &mut written, null()) }
+            == 0
+            || written == 0
+        {
+            return Err("cannot write Windows console output");
+        }
+        remaining = &remaining[written as usize..];
+    }
+    Ok(())
+}
+
 impl Tty {
     fn poll_input(&mut self) -> Result<Option<String>, &'static str> {
         let input = self.input.as_raw_handle();
@@ -377,31 +413,7 @@ impl Tty {
     }
 
     fn flush(&mut self) -> Result<(), &'static str> {
-        let mut remaining = self.out.as_slice();
-        let mut result = Ok(());
-        while !remaining.is_empty() {
-            let mut len = remaining.len().min(16 * 1024);
-            if len < remaining.len() && high_surrogate(remaining[len - 1]) {
-                len -= 1;
-            }
-            let mut written = 0;
-            // SAFETY: output is a live console handle; len bounds the UTF-16 slice being read.
-            if unsafe {
-                WriteConsoleW(
-                    self.output.as_raw_handle(),
-                    remaining.as_ptr(),
-                    len as u32,
-                    &mut written,
-                    null(),
-                )
-            } == 0
-                || written == 0
-            {
-                result = Err("cannot write Windows console output");
-                break;
-            }
-            remaining = &remaining[written as usize..];
-        }
+        let result = write_console(self.output.as_raw_handle(), &self.out);
         self.out.clear();
         result
     }
