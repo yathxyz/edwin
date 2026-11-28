@@ -653,7 +653,8 @@ mod tests {
         let scope = &mut v8::HandleScope::new(isolate);
         let context = v8::Context::new(scope, Default::default());
         let scope = &mut v8::ContextScope::new(scope, context);
-        let receive = v8::Function::new(scope, |_, _, _| {}).unwrap();
+        fn ignore(_: &mut v8::HandleScope, _: v8::FunctionCallbackArguments, _: v8::ReturnValue) {}
+        let receive = v8::Function::new(scope, ignore).unwrap();
         let (release, blocked) = mpsc::channel();
         let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let exited = retired.clone();
