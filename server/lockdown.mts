@@ -13,8 +13,8 @@
 // openai SDK assigns `return` on an async generator (core/streaming.mjs), and an accessor there costs nothing
 // measurable (gen-mode geo 51.7-54.2 ms against 50.9-55.2 ms before, 2026-11-09).
 //
-// The lockdown is plain JavaScript and engine-neutral. It runs once per realm: main() in main.mts (the main
-// thread and the server thread), worker.mts (the pool) and notes-parse.mts (the notes thread).
+// The lockdown is plain JavaScript and engine-neutral. It runs once per evaluator realm: run() in main.mts
+// (the daemon), worker.mts (the pool) and notes-parse.mts (the notes thread).
 
 export type LockdownState = 'locked' | 'partial' | 'open';
 /* Constructors looked up by name (WebAssembly.Module, Intl.Collator, …), any of which a build may lack. */

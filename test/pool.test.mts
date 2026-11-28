@@ -8,8 +8,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { startEdwin, createHost } from './headless.mts';
+import { startEdwin, createHost, coreSource, FILES } from './headless.mts';
 import type { Edwin } from './headless.mts';
 import { createRequire } from 'node:module';
 
@@ -279,4 +280,48 @@ test('createHost: the worker switch, the job table and the thread factory are th
   assert.ok(h.jobs!.fns.has('words'));
   assert.ok(h.jobs!.localOnly.has('subst'));
   assert.equal(h.workerCount, workerCount());
+});
+
+test('idle retirement keeps Scheme state on the slot, but releases a cache-only worker', { timeout: 5000 }, async t => {
+  const size = P.size, stateful = size, cacheOnly = size + 1;
+  P.setSize(size + 2);
+  t.after(() => P.setSize(size));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await ed.eval(`(thread-eval '(define idle-private-value 42) :worker ${stateful})`);
+  const grep = { args: { source: 'test', flags: 'g', max: 10 }, worker: cacheOnly };
+  assert.equal((await P.map('grep', [{ text: 'test' }], grep))[0].hits[0], 0);
+  t.mock.timers.tick(30000);
+  assert.ok(!P._slots[cacheOnly].ready, 'an idle cache-only worker was retired');
+  assert.equal(await ed.eval(`(thread-eval '(+ idle-private-value 0) :worker ${stateful})`), 42);
+
+  ed.eval('(define-thread-local idle-thread-id (thread-id))');
+  await P.map('grep', [{ text: 'test' }], grep);
+  t.mock.timers.tick(30000);
+  assert.ok(P._slots[cacheOnly].ready, 'a new Scheme worker initializes the thread-local even before its first Scheme job');
+  assert.equal(await ed.eval(`(thread-eval '(+ idle-thread-id 0) :worker ${cacheOnly})`), cacheOnly);
+});
+
+test('the warm worker can still run Scheme when a lower slot is JS-only', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const host = createHost(), make = host.makeWorker;
+  host.workerCount = 2;
+  host.makeWorker = data => {
+    const options = data as { k: number; withScheme: boolean };
+    return make(options.k === 0 ? { ...options, withScheme: false } : options);
+  };
+  const ctx = vm.createContext({ console, performance, queueMicrotask, setTimeout, clearTimeout, EdHost: host });
+  for (const file of FILES) {
+    const { text, filename } = coreSource(file);
+    vm.runInContext(text, ctx, { filename });
+  }
+  const { Ed, EdPool: pool, L } = ctx;
+  t.after(() => pool._fail());
+  Ed.boot({ host });
+  for (const worker of [1, 0]) {
+    await pool.map('grep', [{ text: 'test' }], { args: { source: 'test', flags: 'g', max: 10 }, worker });
+  }
+  assert.equal(pool.alive, 2);
+  t.mock.timers.tick(30000);
+  assert.equal(pool.alive, 1);
+  assert.equal(L.evalText('(thread-pool-ok?)'), true, 'the sole warm worker still supports Scheme');
 });
