@@ -64,3 +64,25 @@ Four workers cut elapsed time by 46% versus synchronous lexing. One worker impro
 ### First pool measurement
 
 Three fresh Node 24.20.0 processes loaded the checkout (including in-process TS stripping). The first no-op Scheme future took 79–83 ms and brought RSS up by 33.7–33.9 MiB (process-wide marginal RSS, including worker startup and parsing). The mean of 50 warm no-op requests was 0.053–0.095 ms. A boot with no requests starts zero pool workers. These are cold/warm end-to-end costs, not measures of V8 isolate allocation alone.
+
+### Fixed-work Scheme benchmark
+
+`node test/threads-bench.mts`: 1,048,576 Scheme loop iterations in 32 inputs, 4 inputs per job. Direct Scheme is an ordinary `map` on the owner. Linux x64, i5-13500 (14 physical cores, 20 logical), Node 24.20.0. Each row starts a fresh process; throughput is the median of seven measured runs after four warm-ups. Speedup is relative to one worker, not the ordinary `map` row. The benchmark sets the worker cap explicitly.
+
+| Workers | Wall (ms) | Speedup | Fixed batch overhead (ms) |
+| ---: | ---: | ---: | ---: |
+| 0 (direct) | 484.5 | — | — |
+| 1 | 321.7 | 1.00× | 2.38 |
+| 2 | 172.9 | 1.86× | 1.59 |
+| 4 | 121.4 | 2.65× | 1.54 |
+| 8 | 91.5 | 3.51× | 2.29 |
+
+- Warm round trips with one worker: 0.11 ms for a ping, 0.22 ms for a scalar echo, 12.0 ms for a 512-row nested list/vector, and 11.7 ms for 2.74 M UTF-16 code units of mixed text. After its first request the worker added about 34 MiB RSS; the startup request in the larger matrix took 206–264 ms. The after-workload RSS of the eight-worker process was 652 MiB, including V8 heaps, compiled code and payloads; idle requests don't prepay this.
+- The zero-work eight-job batch minus direct `map` is the fixed overhead column. The idealized break-even is 2.1–3.2 ms of serial CPU for 2–8 warmed workers, absent payload costs. In the sweep, 2 and 8 workers first beat every higher tested serial point at about 6 ms of serial work; 4 first did so at 96 ms (previous sample 13 ms). There is no universal cut-off. Group cheap work and amortize cold start and any large copies separately.
+- `node test/threads-bench.mts --commands ../original-checkout` compared three pairs of fresh processes against `a3323bd1f3`. Median of process medians for ordinary insert/backspace and model redisplay: 0.561 ms versus 0.594 ms before; the run distributions overlap. One second after boot the new owner was at 122–124 MiB RSS with zero workers; the original was at 272–303 MiB with 4–5 ready and 5–6 already started. Neither runtime modifies the evaluator hot path.
+
+### Next
+
+1. Make the first cold submission capture bindings at the same point as a warm submission; make worker-local persistent state explicit rather than relying on reused evaluator globals.
+2. Bound in-flight transport bytes, measure idle eviction against warm latency, and add native read-only shared text backing if it beats mirror deltas.
+3. Move project-wide file reads/search to background jobs without holding the command loop; partition a single buffer's syntax only at safe restart points.
