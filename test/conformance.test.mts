@@ -150,6 +150,23 @@ test('R7.16 reconnect with the same cid and open{since}: own batches come back a
   a2.close(); b.close();
 });
 
+test('R7.16 open{since} does not ack a batch that fails journal commit', async t => {
+  const dir = makeDir(), id = 'uncommitted.md';
+  fs.writeFileSync(path.join(dir.dirs.notes, id), 'base\n');
+  const child = await startEdwind(dir, { env: { EDWIND_FAULT: 'enospc-journal' } });
+  const a = new EditClient(dir.cfg.socket);
+  t.after(async () => { a.close(); await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); });
+  await a.connect(); await a.hello(); await a.open(id);
+  // Dispatch both requests before the group commit timer can resolve the append.
+  const rid = a.newRid();
+  const edit = { t: 'edit', buf: id, base: 0, seq: 1, ops: [[0, '', 'refused ']] };
+  const open = { t: 'open', rid, buf: id, since: 0 };
+  a.sock.write(`${JSON.stringify(edit)}\n${JSON.stringify(open)}\n`);
+  const opened = await a.next(m => m.t === 'ack' || m.rid === rid);
+  assert.deepEqual(opened, { t: 'opened', rid, buf: id, ver: 0 });
+  assert.equal((await a.next(m => m.t === 'error' && m.seq === 1)).code, 'read_only');
+});
+
 test('R7.3 rid rules and §7.8 bad_id, no_buffer, read_only, refused_path, not_text', async () => {
   const a = await client();
   for (const id of ['../x', 'a//b', '', 'name:', '/etc/../x']) { const o = await a.open(id); assert.equal(o.error && o.error.code, 'bad_id', id); }

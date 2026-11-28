@@ -12,6 +12,9 @@
 mod bridge;
 #[cfg(feature = "gui")]
 mod gui;
+#[cfg(test)]
+mod module_tests;
+mod modules;
 mod natives;
 mod snapshot;
 mod sources;

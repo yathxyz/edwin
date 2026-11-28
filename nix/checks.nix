@@ -82,6 +82,14 @@ in
   # Edwin's editing core in Node with no browser and no page stand-ins (step E0 of the edwind plan).
   edwin-headless = suite "headless" [ "headless.test.mts" ];
 
+  # The real native fixtures need the desktop V8 host, not the GUI or the PTY suite.
+  edwin-native-modules = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin.overrideAttrs {
+    cargoBuildNoDefaultFeatures = true;
+    cargoCheckNoDefaultFeatures = true;
+    cargoTestFlags = [ "--bin" "edwin" "native_modules_from_scheme" ];
+    postFixup = "";
+  };
+
   # The real standalone page, in a private headless Chromium with no external requests.
   edwin-standalone = pkgs.runCommand "edwin-standalone" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR

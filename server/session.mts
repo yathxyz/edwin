@@ -161,10 +161,10 @@ export class Client {
     this.log.info('client', { event: 'connect', cid, kind, device: this.device });
     if (this.server.stopping) { this.send({ t: 'error', code: 'shutting_down', msg: 'edwind is stopping' }); this.destroy(); }
   }
-  onOpen(msg: WireMessage): void {
+  onOpen(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg), buf = str(msg, 'buf'), since = int(msg, 'since', true);
     const create = msg.create === true;
-    this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, create });
+    return this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, create });
   }
   onEdit(msg: WireMessage): Promise<void> {
     const buf = str(msg, 'buf'), base = int(msg, 'base'), seq = int(msg, 'seq');

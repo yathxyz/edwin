@@ -1,6 +1,7 @@
 //! __n: what the JavaScript host gets from Rust. Files throw JS errors with the system's message; reading a
 //! missing file gives null, as host.files.read promises.
 
+use crate::modules::{module_load, module_path, module_suffix};
 use crate::workers::{
     count as worker_count, create as worker_create, post as worker_post, terminate as worker_terminate,
 };
@@ -603,7 +604,8 @@ macro_rules! natives {
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,
             "guiDraw" gui_draw, "guiAction" gui_action, "guiClipboard" gui_clipboard, "client" client, "edwind" edwind,
             "windows" windows, "workerCount" worker_count, "workerCreate" worker_create,
-            "workerPost" worker_post, "workerTerminate" worker_terminate
+            "workerPost" worker_post, "workerTerminate" worker_terminate,
+            "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load
         )
     };
 }

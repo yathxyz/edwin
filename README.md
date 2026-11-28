@@ -26,6 +26,8 @@ nix flake check -L          # the suites below, the type check (edwin-typecheck)
 See [performance measurements](docs/performance.md) for the private text, redisplay, startup and replication benchmarks, baseline distributions and trade-offs.
 See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revisioned edits, and multicore benchmarks.
 
+Native desktop Edwin can load trusted C and Rust modules at runtime. See [native modules](docs/modules.md).
+
 ## TypeScript
 
 edwind (`server/*.mts`) and the suites (`test/*.mts`) are TypeScript that Node 24 runs as it is: Node strips
@@ -168,7 +170,7 @@ the source.
 ## Edwin without Workbench
 
 Since 2026-10-19 Edwin is its own repository, and Workbench depends on it, never the reverse. Edwin is the Emacs
-replacement: it grows the features an Emacs user expects and loads no extensions. Workbench uses it as an
+replacement: it grows the features an Emacs user expects without depending on external extensions. Workbench uses it as an
 edit.sock client.
 - **No default hub.** edwind connects to a process hub only when edit.json names `hubSocket`. With none, as under
   `edwin --daemon`, it dials no process hub, and process primitives raise `hub-error` (code `unconfigured`) at once.
