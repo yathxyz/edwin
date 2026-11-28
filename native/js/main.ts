@@ -411,6 +411,7 @@ async function start() {
     Ed.loadUserInit();
   }
   trace('booted');
+  const bootMessage = edwind ? E.echo : '';
   let first: EdBuffer | null = null;
   if (stdinText !== null) {
     const b = Ed.getBufferCreate('*stdin*'); b.text = stdinText; b.pt = 0; b.modified = false; Ed.setWindowBuffer(b); first = b;
@@ -438,6 +439,8 @@ async function start() {
   /* Said once the frame is there: the echo area belongs to a frame. */
   if (failed.length) Ed.message(failed.join('; '));
   else if (first && first.file) Ed.message(fresh.has(first) ? `"${Ed.fileLabel(first.file)}" [New]` : lineMessage(first));
+  // The served boot logged this before the frame had its own echo area.
+  if (bootMessage) frame.echo = bootMessage;
   Ed.render();
   if (N.env('EDWIN_TRACE')) setTimeout(() => trace('first draw'), 0);
 }

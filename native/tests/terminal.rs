@@ -1025,6 +1025,24 @@ fn frame_explains_an_unsupported_bootstrap() {
 }
 
 #[test]
+fn frame_shows_an_init_read_error_on_first_draw() {
+    let (mut t, _listener, mut peer) = hello("welcome-init-error", false);
+    peer.get_mut().write_all(FRAME_WELCOME).unwrap();
+    peer.get_mut()
+        .write_all(
+            b"{\"t\":\"bootstrap-init\",\"userInit\":null,\"userInitError\":\"Access refused\"}\n\
+              {\"t\":\"bootstrap-ready\",\"stubs\":[],\"candidates\":[]}\n",
+        )
+        .unwrap();
+    t.ready();
+    assert!(
+        contains(&t.out, b"Cannot read ~/.config/edwin/init.scm: Access refused"),
+        "{:?}",
+        tail(&t.out)
+    );
+}
+
+#[test]
 fn frame_answers_ping_after_welcome_deadline() {
     let (mut t, _listener, mut peer) = hello("welcome-frame", false);
     peer.get_mut().write_all(FRAME_WELCOME).unwrap();
