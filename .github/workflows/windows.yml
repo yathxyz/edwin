@@ -57,7 +57,6 @@ jobs:
 
   native-build:
     runs-on: windows-latest
-    continue-on-error: true
     env:
       RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
     steps:
@@ -78,6 +77,7 @@ jobs:
         id: native
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
+          $env:EDWIN_NO_SNAPSHOT = $null
           $failed = $false
           foreach ($mode in @('terminal', 'gui')) {
             $cargoArgs = @('--manifest-path', 'native/Cargo.toml', '--locked', '--target', 'x86_64-pc-windows-msvc')
@@ -101,6 +101,15 @@ jobs:
             Write-Output '::endgroup::'
             if ($built) {
               "${mode}_link=finished" >> $env:GITHUB_OUTPUT
+              Write-Output "::group::$mode - Start Edwin with the V8 snapshot"
+              $version = & ./native/target/x86_64-pc-windows-msvc/debug/edwin.exe --version
+              $started = $LASTEXITCODE
+              Write-Output $version
+              Write-Output '::endgroup::'
+              if ($started -ne 0 -or $version -isnot [string] -or $version -cne 'edwin DT3') {
+                Write-Output "::error::$mode edwin --version: expected exit 0 and 'edwin DT3', got exit $started"
+                $failed = $true
+              }
             } else {
               "${mode}_link=did not finish (see cargo build log)" >> $env:GITHUB_OUTPUT
               $failed = $true
