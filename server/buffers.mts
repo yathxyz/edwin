@@ -371,10 +371,17 @@ export class Buffers {
   }
 
   /* ---------- open / close (§7.3) ---------- */
-  open(client: Client, msg: { buf: string }, { rid, since, create }: OpenOptions): void {
+  async open(client: Client, msg: { buf: string }, { rid, since, create }: OpenOptions): Promise<void> {
     const r = this.resolve(msg.buf, create);
     if ((r as Moved).moved) { client.send({ t: 'moved', buf: msg.buf, to: (r as Moved).moved }); return; }
     const sb = r as SBuf;
+    /* A resume can send a replay ack. Wait for the newest batch before publishing the buffer;
+       on failure the sequencer rolls the group back before this continuation runs. */
+    for (let pending; (pending = sb.hist.at(-1)?.pending);) {
+      try { await pending; } catch { /* rolled back */ }
+      if (client.closed) return;
+      if (!this.byJid.has(sb.jid)) throw new ProtoError('no_buffer', `no buffer ${JSON.stringify(msg.buf)}`);
+    }
     sb.clients.add(client); client.buffers.add(sb);
     sb.lastOpen = Date.now();
     if (since !== undefined && since <= sb.ver && this.seq.inHistory(sb, since)) {
