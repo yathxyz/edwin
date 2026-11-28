@@ -25,6 +25,8 @@ use serde_json::json;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use text::Text;
 use winit::application::ApplicationHandler;
@@ -64,6 +66,8 @@ struct App {
     scroll: Scroll,
     fades: Fades,
     reduced_motion: bool,
+    #[cfg(target_os = "linux")]
+    reduced_motion_probe: Option<mpsc::Receiver<bool>>,
     frame_period: Duration,
     next_frame: Option<Instant>,
     title: String,
@@ -293,6 +297,21 @@ impl App {
         let (json, actions) = bridge::with(|b| (b.model.take(), std::mem::take(&mut b.actions)));
         let now = Instant::now();
         let mut fresh = false;
+        #[cfg(target_os = "linux")]
+        if let Some(probe) = &self.reduced_motion_probe {
+            match probe.try_recv() {
+                Ok(reduced) => {
+                    self.reduced_motion_probe = None;
+                    self.reduced_motion = reduced;
+                    if reduced && self.next_frame.is_some() {
+                        self.reset_motion();
+                        fresh = true;
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.reduced_motion_probe = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(j) = json {
             match serde_json::from_str::<Model>(&j) {
                 Ok(m) => {
@@ -581,16 +600,80 @@ fn prefers_reduced_motion() -> bool {
             SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut enabled as *mut i32).cast(), 0) != 0
         } && enabled == 0;
     }
-    #[cfg(target_os = "linux")]
-    if std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|s| s.eq_ignore_ascii_case("gnome"))) {
-        return std::process::Command::new("gsettings")
-            .args(["get", "org.gnome.desktop.interface", "enable-animations"])
-            .stderr(std::process::Stdio::null())
-            .output().is_ok_and(|o| o.status.success() && o.stdout.strip_suffix(b"\n") == Some(b"false"));
-    }
     #[cfg(not(target_os = "windows"))]
     false
 }
+
+#[cfg(target_os = "linux")]
+fn start_gnome_motion_probe(event_loop: &EventLoop<Wake>) -> Option<mpsc::Receiver<bool>> {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok()?;
+    if !desktop.split(':').any(|s| s.eq_ignore_ascii_case("gnome")) {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    let proxy = event_loop.create_proxy();
+    let deadline = Instant::now() + Duration::from_millis(100);
+    std::thread::Builder::new()
+        .name("edwin-reduced-motion".into())
+        .spawn(move || {
+            let reduced = query_gnome_motion(
+                std::process::Command::new("gsettings")
+                    .args(["get", "org.gnome.desktop.interface", "enable-animations"]),
+                deadline,
+            );
+            if tx.send(reduced).is_ok() {
+                let _ = proxy.send_event(Wake);
+            }
+        })
+        .ok()?;
+    Some(rx)
+}
+
+#[cfg(target_os = "linux")]
+fn query_gnome_motion(command: &mut std::process::Command, deadline: Instant) -> bool {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+
+    if Instant::now() >= deadline {
+        return false;
+    }
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return false,
+                Ok(None) => {
+                    std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                    continue;
+                }
+                Err(_) => {}
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    let mut stdout = child.stdout.take().unwrap();
+    let mut pipe = libc::pollfd { fd: stdout.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one initialized descriptor, still owned by stdout. HUP guarantees a read cannot
+    // wait on a descendant that inherited the pipe even though the direct child has exited.
+    if unsafe { libc::poll(&mut pipe, 1, 0) } != 1 || pipe.revents & libc::POLLHUP == 0 {
+        return false;
+    }
+    let mut output = [0; 7];
+    matches!(stdout.read(&mut output), Ok(6)) && &output[..6] == b"false\n" && Instant::now() < deadline
+}
+
 pub struct Gui {
     event_loop: EventLoop<Wake>,
     app: App,
@@ -628,6 +711,8 @@ impl Gui {
             scroll: Scroll::default(),
             fades: Fades::default(),
             reduced_motion: prefers_reduced_motion(),
+            #[cfg(target_os = "linux")]
+            reduced_motion_probe: start_gnome_motion_probe(&event_loop),
             frame_period: Duration::from_nanos(16_666_667),
             next_frame: None,
             exit: false,
@@ -702,6 +787,25 @@ mod tests {
     use super::model::Model;
     use super::render::render_rgba;
     use super::text::Text;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gnome_motion_probe_accepts_a_prompt_answer_and_times_out_a_hung_child() {
+        use super::query_gnome_motion;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        assert!(query_gnome_motion(
+            Command::new("bash").args(["-c", "printf 'false\\n'"]),
+            Instant::now() + Duration::from_secs(2),
+        ));
+        let start = Instant::now();
+        assert!(!query_gnome_motion(
+            Command::new("sleep").arg("30"),
+            start + Duration::from_millis(100),
+        ));
+        assert!(start.elapsed() < Duration::from_secs(5), "hung process delayed the result");
+    }
 
     fn sample() -> Model {
         serde_json::from_str(include_str!("../../tests/model.json")).unwrap()

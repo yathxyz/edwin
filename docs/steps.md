@@ -969,8 +969,9 @@ in the terminal; with no terminal either it exits with status 1.
   trailing stretch; one- or two-cell Insert steps snap. Switching panes, changing the grid, and leaving the
   editor for the minibuffer snap to the new cursor. Only the native window animates. In `init.scm`,
   `(define gui-motion #f)` disables all motion and `(define gui-cursor-duration 0)` disables just the cursor
-  (durations are in milliseconds, capped at 1000). Windows and GNOME (when `gsettings` is available) read
-  the system's animation preference at launch.
+  (durations are in milliseconds, capped at 1000). The window registers the defaults before loading user init.
+  Windows reads the system preference at launch; GNOME checks `gsettings` in the background and ignores
+  answers that take more than 100 ms.
   **Scroll** slides pane text and gutters over 100 ms, capped at one pane for a distant jump. Modelines,
   dividers and the minibuffer stay still. Reflow, edits and completion popups snap the viewport.
   `(define gui-scroll-duration 0)` disables just scrolling. **Selection** backgrounds fade in and out in
