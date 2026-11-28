@@ -5,6 +5,8 @@
 //! Each test runs the binary on a pty in its own directory, answers the terminal queries as a terminal
 //! would (DA1, background colour), types keys and waits for the exit status.
 
+#![cfg(unix)]
+
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, RawFd};

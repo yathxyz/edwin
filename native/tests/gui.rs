@@ -3,7 +3,7 @@
 //!
 //! Each test starts its own Xvfb. Without Xvfb or xdotool, or without a GPU adapter (lavapipe will do), the tests
 //! say so and pass.
-#![cfg(feature = "gui")]
+#![cfg(all(unix, feature = "gui"))]
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

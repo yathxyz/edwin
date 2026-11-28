@@ -20,7 +20,6 @@ gui = ["dep:winit", "dep:wgpu", "dep:cosmic-text", "dep:arboard", "dep:serde", "
 
 [dependencies]
 v8 = "=130.0.1"
-libc = "0.2"
 winit = { version = "0.30", optional = true }
 wgpu = { version = "30", optional = true }
 cosmic-text = { version = "0.19", optional = true }
@@ -31,13 +30,24 @@ bytemuck = { version = "1", optional = true, features = ["derive"] }
 pollster = { version = "0.4", optional = true }
 unicode-width = { version = "0.2", optional = true }
 
-[dev-dependencies]
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_WindowsProgramming"] }
+
+[target.'cfg(unix)'.dev-dependencies]
 # The window tests send the window manager's close message (WM_DELETE_WINDOW), as a close button does.
 x11rb = "0.13"
 
 [build-dependencies]
 v8 = "=130.0.1"
+
+[target.'cfg(unix)'.build-dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.build-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_WindowsProgramming"] }
 
 [profile.release.build-override]
 opt-level = 1
