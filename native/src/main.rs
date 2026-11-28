@@ -17,7 +17,7 @@ mod snapshot;
 mod sources;
 mod sys;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 /// ICU's data, for V8's \p{...} classes and Unicode case folding (build.rs finds it).
@@ -41,18 +41,7 @@ fn main() {
         .nth(1)
         .filter(|a| !is_client() && (a == "--daemon" || a == "--fg-daemon"))
     {
-        match daemon_program() {
-            Some(d) => {
-                let mut cmd = std::process::Command::new(d);
-                if a == "--fg-daemon" {
-                    cmd.arg("--fg");
-                }
-                cmd.args(std::env::args().skip(2));
-                let err = std::os::unix::process::CommandExt::exec(&mut cmd);
-                eprintln!("edwin: cannot start edwin-daemon: {err}");
-            }
-            None => eprintln!("edwin: {a} needs edwin-daemon beside edwin (the Nix package installs it with edwind)"),
-        }
+        eprintln!("edwin: {}", sys::run_daemon(&a));
         std::process::exit(1);
     }
     // V8 runs on a thread whose stack holds the Scheme evaluator's depth cap (R4.34; edwind sizes it alike).
@@ -70,7 +59,7 @@ fn main() {
 fn is_client() -> bool {
     std::env::args_os()
         .next()
-        .is_some_and(|a| Path::new(&a).file_name() == Some("edwinclient".as_ref()))
+        .is_some_and(|a| Path::new(&a).file_name() == Some(sys::CLIENT_EXE.as_ref()))
 }
 
 fn name() -> &'static str {
@@ -79,22 +68,6 @@ fn name() -> &'static str {
     } else {
         "edwin"
     }
-}
-
-/// edwin-daemon beside this program (the real file: a link named edwinclient leads here too).
-fn daemon_program() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|e| Some(e.parent()?.join("edwin-daemon")))
-        .filter(|d| d.exists())
-}
-
-/// The socket of the user's own edwind (`edwin --daemon`): $XDG_RUNTIME_DIR/edwin/edit.sock.
-fn user_socket() -> Option<String> {
-    std::env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|d| !d.is_empty())
-        .map(|d| format!("{d}/edwin/edit.sock"))
 }
 
 /// The command line as far as this file acts on it before V8 starts. main.ts reads it again, files and all, and
@@ -205,7 +178,7 @@ fn attach(a: &Args) -> Result<(String, u32), String> {
     }
     let env = std::env::var("EDWIN_SOCKET").ok().filter(|s| !s.is_empty());
     let mut tried: Vec<String> = Vec::new();
-    for p in env.into_iter().chain(user_socket()) {
+    for p in env.into_iter().chain(sys::user_socket()) {
         if tried.contains(&p) {
             continue;
         }
@@ -218,38 +191,9 @@ fn attach(a: &Args) -> Result<(String, u32), String> {
         }
     }
     if !a.start {
-        return Err(if tried.is_empty() {
-            "no edwind to attach to: neither EDWIN_SOCKET nor XDG_RUNTIME_DIR is set; give --socket PATH, or set XDG_RUNTIME_DIR and start one with `edwin --daemon`".into()
-        } else {
-            format!(
-                "no edwind answers at {}; start one with `edwin --daemon`, or give -a",
-                tried.join(" or ")
-            )
-        });
+        return Err(sys::no_daemon(&tried));
     }
-    // -a: the user's own edwind, started as `edwin --daemon` starts it (it outlives the frame).
-    let sock = user_socket().ok_or("-a needs XDG_RUNTIME_DIR for the daemon's socket")?;
-    let daemon = daemon_program()
-        .ok_or("-a needs edwin-daemon beside the edwin program (the Nix package installs it)")?;
-    match std::process::Command::new(daemon)
-        .stdin(std::process::Stdio::null())
-        .status()
-    {
-        Ok(st) if st.success() => {}
-        // It refuses when an edwind already answers there: one another edwinclient -a started meanwhile.
-        Ok(st) => return open(&sock).map_err(|_| format!("edwin-daemon failed ({st})")),
-        Err(e) => return Err(format!("cannot run edwin-daemon: {e}")),
-    }
-    let end = Instant::now() + std::time::Duration::from_secs(10);
-    while Instant::now() < end {
-        if let Ok(c) = open(&sock) {
-            return Ok(c);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    Err(format!(
-        "the edwind -a started did not answer on {sock} (its log: ~/.local/state/edwin/edwind.log)"
-    ))
+    sys::start_daemon(open)
 }
 
 #[cfg(feature = "gui")]
@@ -265,7 +209,7 @@ fn open_window(a: &Args) -> Result<Window, i32> {
     }
     #[cfg(feature = "gui")]
     {
-        let why = match gui::unavailable() {
+        let why = match sys::window::unavailable() {
             Some(why) => why,
             None => match gui::Gui::open(a.size) {
                 Ok(g) => return Ok(Some(g)),
@@ -281,15 +225,7 @@ fn open_window(a: &Args) -> Result<Window, i32> {
 }
 
 fn fallback(why: &str) -> Result<Window, i32> {
-    // The terminal program draws on /dev/tty, whatever the standard descriptors are, so that decides.
-    // SAFETY: open and close of a constant path.
-    let tty = unsafe {
-        let fd = libc::open(
-            c"/dev/tty".as_ptr(),
-            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-        );
-        fd >= 0 && libc::close(fd) == 0
-    };
+    let tty = sys::terminal_available();
     eprintln!(
         "{}: cannot open a window: {why}{}",
         name(),
@@ -321,7 +257,7 @@ fn run() -> i32 {
     }
     snapshot::init_v8(&ICU_DATA.0);
     natives::start_clock(Instant::now());
-    sys::install_signals();
+    let signals = sys::install_signals();
     // The snapshot holds edwin's own boot; edwinclient's is edwind's (Ed.bootServed), so it starts cold.
     let restore = std::env::var_os("EDWIN_NO_SNAPSHOT").is_none() && !client;
     let mut params = v8::CreateParams::default().external_references(&**natives::external_refs());
@@ -350,14 +286,17 @@ fn run() -> i32 {
     };
     for name in names {
         if !natives::run_source(scope, name) {
-            sys::tty_close();
+            let _ = sys::tty_close();
             return 70;
         }
         scope.perform_microtask_checkpoint();
         if let Some(code) = natives::exit_code() {
-            sys::tty_close();
+            let _ = sys::tty_close();
             return code;
         }
+    }
+    if let Err(why) = signals {
+        eprintln!("{}: {why}", name());
     }
     #[cfg(feature = "gui")]
     if let Some(gui) = window {
@@ -366,7 +305,7 @@ fn run() -> i32 {
     #[cfg(not(feature = "gui"))]
     let _ = window;
     let code = event_loop(scope, context);
-    sys::tty_close();
+    let _ = sys::tty_close();
     code
 }
 
@@ -485,7 +424,7 @@ fn gui_loop(
         }
         let timeout =
             (next_ms >= 0.0).then(|| std::time::Duration::from_micros((next_ms * 1000.0) as u64));
-        gui.pump(timeout, sys::poll_fds());
+        gui.pump(timeout);
         let ready = sys::wait(0);
         for sig in ready.signals {
             let s = v8::String::new(scope, sig).unwrap();

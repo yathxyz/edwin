@@ -4,7 +4,6 @@
 use crate::{bridge, sources, sys};
 use std::cell::{Cell, OnceCell};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Instant;
 
@@ -90,7 +89,7 @@ pub fn run_source(scope: &mut v8::HandleScope, name: &str) -> bool {
         }
         None => "terminated".into(),
     };
-    sys::tty_close();
+    let _ = sys::tty_close();
     eprintln!("edwin: {file}: {msg}");
     false
 }
@@ -121,20 +120,13 @@ fn env(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv:
 fn cwd(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let d = std::env::var("PWD")
         .ok()
-        .filter(|p| Path::new(p).is_absolute() && same_dir(p))
+        .filter(|p| Path::new(p).is_absolute() && sys::same_dir(p))
         .or_else(|| {
             std::env::current_dir()
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned())
         });
     ret_str(scope, &mut rv, &d.unwrap_or_else(|| "/".into()));
-}
-/// $PWD keeps the user's spelling of the directory (through symlinks), when it still names where we are.
-fn same_dir(p: &str) -> bool {
-    match (std::fs::metadata(p), std::fs::metadata(".")) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
 }
 fn now(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let ms = CLOCK.with(|c| {
@@ -169,66 +161,6 @@ fn read_file(
     }
 }
 
-/// Write TEXT to PATH. An ordinary file is replaced atomically: a temporary file beside it with the old
-/// file's mode, written and synced, then renamed over it. A symlink, a file with other hard links, or a file
-/// in a directory we may not create files in is written in place, so the link and the inode stay as they are.
-fn write_atomic(p: &str, text: &[u8]) -> std::io::Result<()> {
-    let path = Path::new(p);
-    let meta = std::fs::symlink_metadata(path).ok();
-    let in_place = meta
-        .as_ref()
-        .map(|m| m.file_type().is_symlink() || m.nlink() > 1)
-        .unwrap_or(false);
-    let write_in_place = || -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
-        f.write_all(text)?;
-        f.sync_all()
-    };
-    if in_place {
-        return write_in_place();
-    }
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let base = path
-        .file_name()
-        .map(|b| b.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = dir.join(format!(".{base}.edwin-{}~", std::process::id()));
-    let mode = meta.as_ref().map(|m| m.permissions().mode() & 0o7777);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true)
-        .create_new(true)
-        .mode(mode.unwrap_or(0o666));
-    let mut f = match opts.open(&tmp) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && meta.is_some() => {
-            return write_in_place()
-        }
-        Err(e) => return Err(e),
-    };
-    let done = (|| {
-        f.write_all(text)?;
-        if let Some(m) = mode {
-            f.set_permissions(std::fs::Permissions::from_mode(m))?;
-        }
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if done.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return done;
-    }
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
-    Ok(())
-}
 fn write_file(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -236,7 +168,7 @@ fn write_file(
 ) {
     let p = arg_str(scope, &args, 0);
     let t = arg_str(scope, &args, 1);
-    if let Err(e) = write_atomic(&p, t.as_bytes()) {
+    if let Err(e) = sys::write_file(&p, t.as_bytes()) {
         throw(scope, &sys_msg(&e));
     }
 }
@@ -247,12 +179,7 @@ fn append_file(
 ) {
     let p = arg_str(scope, &args, 0);
     let t = arg_str(scope, &args, 1);
-    let r = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(&p)
-        .and_then(|mut f| f.write_all(t.as_bytes()));
+    let r = sys::append_file(&p, t.as_bytes());
     if let Err(e) = r {
         throw(scope, &io_msg(&p, &e));
     }
@@ -270,13 +197,9 @@ fn stat(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv
             set(scope, o, "dir", dir);
             let size = v8::Number::new(scope, m.len() as f64).into();
             set(scope, o, "size", size);
-            let mtime = v8::Number::new(
-                scope,
-                m.mtime() as f64 * 1000.0 + (m.mtime_nsec() / 1_000_000) as f64,
-            )
-            .into();
+            let mtime = v8::Number::new(scope, sys::mtime_ms(&m)).into();
             set(scope, o, "mtime", mtime);
-            let mode = v8::Integer::new(scope, (m.mode() & 0o7777) as i32).into();
+            let mode = v8::Integer::new(scope, sys::mode(&m)).into();
             set(scope, o, "mode", mode);
             rv.set(o.into());
         }
@@ -332,14 +255,13 @@ fn read_dir(
 }
 fn remove(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let p = arg_str(scope, &args, 0);
-    if let Err(e) = std::fs::remove_file(&p) {
+    if let Err(e) = sys::remove_file(&p) {
         if e.kind() != std::io::ErrorKind::NotFound {
             throw(scope, &io_msg(&p, &e));
         }
     }
 }
-/// Make a directory and the parents it lacks: private (0700) unless a second argument gives the mode, which
-/// the umask then narrows.
+/// Make a directory and the parents it lacks. On Unix the default mode is 0700, narrowed by the umask.
 fn mkdirs(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let p = arg_str(scope, &args, 0);
     let mode = if args.length() > 1 {
@@ -347,11 +269,7 @@ fn mkdirs(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv:
     } else {
         0o700
     };
-    if let Err(e) = std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(mode)
-        .create(&p)
-    {
+    if let Err(e) = sys::mkdirs(&p, mode) {
         throw(scope, &io_msg(&p, &e));
     }
 }
@@ -382,13 +300,9 @@ fn lstat(
     set(scope, o, "kind", v);
     let v = v8::Number::new(scope, m.len() as f64).into();
     set(scope, o, "size", v);
-    let v = v8::Number::new(
-        scope,
-        m.mtime() as f64 * 1000.0 + (m.mtime_nsec() / 1_000_000) as f64,
-    )
-    .into();
+    let v = v8::Number::new(scope, sys::mtime_ms(&m)).into();
     set(scope, o, "mtime", v);
-    let v = v8::Integer::new(scope, (m.mode() & 0o7777) as i32).into();
+    let v = v8::Integer::new(scope, sys::mode(&m)).into();
     set(scope, o, "mode", v);
     if t.is_symlink() {
         if let Ok(target) = std::fs::read_link(&p) {
@@ -412,40 +326,13 @@ fn rename(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv:
         throw(scope, &io_msg(&src, &e));
     }
 }
-/// Copy a file, a symbolic link (as a link) or a directory with everything in it. Every name is made new,
-/// so nothing is overwritten; a socket, a device or a pipe is refused.
-fn copy_into(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let m = std::fs::symlink_metadata(src)?;
-    let t = m.file_type();
-    if t.is_symlink() {
-        std::os::unix::fs::symlink(std::fs::read_link(src)?, dst)
-    } else if t.is_dir() {
-        // Writable while it is filled; the source's permissions once it is.
-        std::fs::DirBuilder::new().mode(0o700).create(dst)?;
-        for ent in std::fs::read_dir(src)? {
-            let ent = ent?;
-            copy_into(&ent.path(), &dst.join(ent.file_name()))?;
-        }
-        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(m.mode() & 0o777))
-    } else if t.is_file() {
-        let mut from = std::fs::File::open(src)?;
-        let mut to = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(m.mode() & 0o777)
-            .open(dst)?;
-        std::io::copy(&mut from, &mut to).map(|_| ())
-    } else {
-        Err(std::io::Error::other("Not a file, a link or a directory"))
-    }
-}
 fn copy_tree(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
     let (src, dst) = (arg_str(scope, &args, 0), arg_str(scope, &args, 1));
-    if let Err(e) = copy_into(Path::new(&src), Path::new(&dst)) {
+    if let Err(e) = sys::copy_into(Path::new(&src), Path::new(&dst)) {
         throw(scope, &io_msg(&src, &e));
     }
 }
@@ -481,14 +368,19 @@ fn tty_open(
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    rv.set(v8::Boolean::new(scope, sys::tty_open()).into());
+    match sys::tty_open() {
+        Ok(opened) => rv.set(v8::Boolean::new(scope, opened).into()),
+        Err(e) => throw(scope, e),
+    }
 }
 fn tty_close(
-    _scope: &mut v8::HandleScope,
+    scope: &mut v8::HandleScope,
     _args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    sys::tty_close();
+    if let Err(e) = sys::tty_close() {
+        throw(scope, e);
+    }
 }
 fn tty_write(
     scope: &mut v8::HandleScope,
@@ -496,21 +388,28 @@ fn tty_write(
     _rv: v8::ReturnValue,
 ) {
     let s = arg_str(scope, &args, 0);
-    sys::tty_write(&s);
+    if let Err(e) = sys::tty_write(&s) {
+        throw(scope, e);
+    }
 }
 fn tty_flush(
-    _scope: &mut v8::HandleScope,
+    scope: &mut v8::HandleScope,
     _args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    sys::flush_out();
+    if let Err(e) = sys::tty_flush() {
+        throw(scope, e);
+    }
 }
 fn tty_size(
     scope: &mut v8::HandleScope,
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let (c, r) = sys::tty_size();
+    let (c, r) = match sys::tty_size() {
+        Ok(size) => size,
+        Err(e) => return throw(scope, e),
+    };
     let arr = v8::Array::new(scope, 2);
     let a = v8::Integer::new(scope, c as i32).into();
     arr.set_index(scope, 0, a);
@@ -519,11 +418,13 @@ fn tty_size(
     rv.set(arr.into());
 }
 fn suspend(
-    _scope: &mut v8::HandleScope,
+    scope: &mut v8::HandleScope,
     _args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    sys::suspend();
+    if let Err(e) = sys::suspend() {
+        throw(scope, e);
+    }
 }
 fn exit(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let code = args.get(0).int32_value(scope).unwrap_or(0);

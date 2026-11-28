@@ -509,6 +509,7 @@ dependencies = [
  "unicode-width",
  "v8",
  "wgpu",
+ "windows-sys 0.61.2",
  "winit",
  "x11rb",
 ]

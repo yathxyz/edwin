@@ -12,20 +12,19 @@ mod render;
 mod text;
 
 use crate::bridge;
+use crate::sys::{self, window::Waker, Wake};
 use model::Model;
 use render::Renderer;
 use serde_json::json;
 use std::cell::RefCell;
-use std::os::fd::RawFd;
 use std::rc::Rc;
-use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use text::Text;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
@@ -34,9 +33,6 @@ use winit::window::{Theme, Window, WindowId};
 /// Points to pixels at a scale of 1 (CSS's 96 per inch); 10.5 points is the page's 14 pixels.
 const DEFAULT_POINTS: f32 = 10.5;
 /// The window's first size, in cells.
-
-#[derive(Debug)]
-struct Wake;
 
 struct Gfx {
     window: Arc<Window>,
@@ -474,101 +470,17 @@ fn latency(d: Duration) {
     }
 }
 
-/// Wakes the pump when the signal pipe or a socket has something: a thread that polls the descriptors it is
-/// handed (arm) until main.rs takes them back (disarm), so the two never read the same descriptor at once.
-struct Waker {
-    arm: mpsc::Sender<Vec<(RawFd, i16)>>,
-    done: mpsc::Receiver<()>,
-    ctl: [RawFd; 2],
-}
-
-impl Waker {
-    fn start(proxy: EventLoopProxy<Wake>) -> Waker {
-        let mut ctl = [-1; 2];
-        // SAFETY: pipe(2) fills the two descriptors.
-        unsafe { libc::pipe(ctl.as_mut_ptr()) };
-        let (arm, rx) = mpsc::channel::<Vec<(RawFd, i16)>>();
-        let (tx_done, done) = mpsc::channel();
-        let ctl_r = ctl[0];
-        std::thread::Builder::new()
-            .name("edwin-wake".into())
-            .spawn(move || {
-                while let Ok(fds) = rx.recv() {
-                    let mut p: Vec<libc::pollfd> = fds
-                        .iter()
-                        .chain(std::iter::once(&(ctl_r, libc::POLLIN)))
-                        .map(|&(fd, events)| libc::pollfd {
-                            fd,
-                            events,
-                            revents: 0,
-                        })
-                        .collect();
-                    // SAFETY: p is a valid pollfd array for the call.
-                    let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, -1) };
-                    let ctl_ready = p.last().is_some_and(|c| c.revents != 0);
-                    if n > 0 && !(ctl_ready && n == 1) {
-                        let _ = proxy.send_event(Wake);
-                    }
-                    // Wait for disarm's byte, then say the descriptors are main.rs's again.
-                    let mut b = [0u8; 1];
-                    // SAFETY: reading one byte from our own pipe.
-                    unsafe { libc::read(ctl_r, b.as_mut_ptr() as *mut libc::c_void, 1) };
-                    if tx_done.send(()).is_err() {
-                        break;
-                    }
-                }
-            })
-            .expect("start the wake thread");
-        Waker { arm, done, ctl }
-    }
-    fn arm(&self, fds: Vec<(RawFd, i16)>) {
-        let _ = self.arm.send(fds);
-    }
-    fn disarm(&self) {
-        let b = [1u8];
-        // SAFETY: writing one byte to our own pipe.
-        unsafe { libc::write(self.ctl[1], b.as_ptr() as *const libc::c_void, 1) };
-        let _ = self.done.recv();
-    }
-}
-
 pub struct Gui {
     event_loop: EventLoop<Wake>,
     app: App,
     waker: Waker,
 }
 
-/// Why a window cannot be opened, or None: a display to open it on and the system libraries winit loads at
-/// run time (it aborts the process when one is missing, so they are looked for first).
-pub fn unavailable() -> Option<String> {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    if !wayland && std::env::var_os("DISPLAY").is_none() {
-        return Some("no display (DISPLAY and WAYLAND_DISPLAY are unset)".into());
-    }
-    let libs: &[&str] = if wayland {
-        &["libwayland-client.so.0", "libxkbcommon.so.0"]
-    } else {
-        &["libX11.so.6", "libX11-xcb.so.1", "libxkbcommon-x11.so.0"]
-    };
-    let missing: Vec<&str> = libs
-        .iter()
-        .copied()
-        .filter(|l| {
-            let c = std::ffi::CString::new(*l).unwrap();
-            // SAFETY: dlopen with a valid name; the handle stays open, as winit will open it again.
-            unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL).is_null() }
-        })
-        .collect();
-    (!missing.is_empty()).then(|| format!("missing system libraries: {}", missing.join(", ")))
-}
-
 impl Gui {
     /// Opens a window of COLS x ROWS cells, or says why it cannot be opened.
     pub fn open((cols, rows): (u32, u32)) -> Result<Gui, String> {
         let mut builder = EventLoop::<Wake>::with_user_event();
-        // V8's thread is not the process's first; X11 and Wayland do not mind.
-        winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
-        winit::platform::wayland::EventLoopBuilderExtWayland::with_any_thread(&mut builder, true);
+        sys::window::configure(&mut builder);
         let mut event_loop = builder
             .build()
             .map_err(|e| format!("cannot reach the display: {e}"))?;
@@ -626,11 +538,11 @@ impl Gui {
         })
     }
 
-    /// Waits up to TIMEOUT (None: until something happens) for window events or FDS, and handles the window's.
-    pub fn pump(&mut self, timeout: Option<Duration>, fds: Vec<(RawFd, i16)>) {
-        self.waker.arm(fds);
-        let status = self.event_loop.pump_app_events(timeout, &mut self.app);
-        self.waker.disarm();
+    /// Waits up to TIMEOUT (None: until something happens) and handles the window's events.
+    pub fn pump(&mut self, timeout: Option<Duration>) {
+        let status = self.waker.pump(timeout, |timeout| {
+            self.event_loop.pump_app_events(timeout, &mut self.app)
+        });
         if let PumpStatus::Exit(_) = status {
             self.app.exit = true;
         }

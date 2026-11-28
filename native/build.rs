@@ -17,7 +17,7 @@ mod snapshot;
 #[path = "src/sources.rs"]
 mod sources;
 #[allow(dead_code)]
-#[path = "src/sys.rs"]
+#[path = "src/sys/host.rs"]
 mod sys;
 
 use std::path::PathBuf;
@@ -30,7 +30,7 @@ fn icu_data() -> PathBuf {
         .or_else(|| {
             let home = std::env::var_os("CARGO_HOME")
                 .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))?;
+                .or_else(|| std::env::home_dir().map(|h| h.join(".cargo")))?;
             let reg = home.join("registry").join("src");
             std::fs::read_dir(reg)
                 .ok()?

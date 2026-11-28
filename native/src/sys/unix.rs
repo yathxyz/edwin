@@ -5,7 +5,225 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use super::{Ready, SSH_PREFIX};
+
+pub const CLIENT_EXE: &str = "edwinclient";
+
+pub fn run_daemon(flag: &str) -> String {
+    use std::os::unix::process::CommandExt;
+
+    match daemon_program() {
+        Some(d) => {
+            let mut cmd = std::process::Command::new(d);
+            if flag == "--fg-daemon" {
+                cmd.arg("--fg");
+            }
+            cmd.args(std::env::args().skip(2));
+            let err = cmd.exec();
+            format!("cannot start edwin-daemon: {err}")
+        }
+        None => format!(
+            "{flag} needs edwin-daemon beside edwin (the Nix package installs it with edwind)"
+        ),
+    }
+}
+
+/// edwin-daemon beside this program (the real file: a link named edwinclient leads here too).
+fn daemon_program() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| Some(e.parent()?.join("edwin-daemon")))
+        .filter(|d| d.exists())
+}
+
+/// The socket of the user's own edwind (`edwin --daemon`): $XDG_RUNTIME_DIR/edwin/edit.sock.
+pub fn user_socket() -> Option<String> {
+    std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("{d}/edwin/edit.sock"))
+}
+
+pub fn no_daemon(tried: &[String]) -> String {
+    if tried.is_empty() {
+        "no edwind to attach to: neither EDWIN_SOCKET nor XDG_RUNTIME_DIR is set; give --socket PATH, or set XDG_RUNTIME_DIR and start one with `edwin --daemon`".into()
+    } else {
+        format!(
+            "no edwind answers at {}; start one with `edwin --daemon`, or give -a",
+            tried.join(" or ")
+        )
+    }
+}
+
+pub fn start_daemon(
+    open: impl Fn(&str) -> Result<(String, u32), String>,
+) -> Result<(String, u32), String> {
+    // -a: the user's own edwind, started as `edwin --daemon` starts it (it outlives the frame).
+    let sock = user_socket().ok_or("-a needs XDG_RUNTIME_DIR for the daemon's socket")?;
+    let daemon = daemon_program()
+        .ok_or("-a needs edwin-daemon beside the edwin program (the Nix package installs it)")?;
+    match std::process::Command::new(daemon)
+        .stdin(std::process::Stdio::null())
+        .status()
+    {
+        Ok(st) if st.success() => {}
+        // It refuses when an edwind already answers there: one another edwinclient -a started meanwhile.
+        Ok(st) => return open(&sock).map_err(|_| format!("edwin-daemon failed ({st})")),
+        Err(e) => return Err(format!("cannot run edwin-daemon: {e}")),
+    }
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    while Instant::now() < end {
+        if let Ok(c) = open(&sock) {
+            return Ok(c);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Err(format!(
+        "the edwind -a started did not answer on {sock} (its log: ~/.local/state/edwin/edwind.log)"
+    ))
+}
+
+pub fn terminal_available() -> bool {
+    // The terminal program draws on /dev/tty, whatever the standard descriptors are, so that decides.
+    // SAFETY: open and close of a constant path.
+    unsafe {
+        let fd = libc::open(
+            c"/dev/tty".as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
+        fd >= 0 && libc::close(fd) == 0
+    }
+}
+
+/// $PWD keeps the user's spelling of the directory (through symlinks), when it still names where we are.
+pub fn same_dir(p: &str) -> bool {
+    match (std::fs::metadata(p), std::fs::metadata(".")) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+pub fn append_file(p: &str, text: &[u8]) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(p)
+        .and_then(|mut f| f.write_all(text))
+}
+
+/// Write TEXT to PATH. An ordinary file is replaced atomically: a temporary file beside it with the old
+/// file's mode, written and synced, then renamed over it. A symlink, a file with other hard links, or a file
+/// in a directory we may not create files in is written in place, so the link and the inode stay as they are.
+pub fn write_file(p: &str, text: &[u8]) -> std::io::Result<()> {
+    let path = Path::new(p);
+    let meta = std::fs::symlink_metadata(path).ok();
+    let in_place = meta
+        .as_ref()
+        .map(|m| m.file_type().is_symlink() || m.nlink() > 1)
+        .unwrap_or(false);
+    let write_in_place = || -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        f.write_all(text)?;
+        f.sync_all()
+    };
+    if in_place {
+        return write_in_place();
+    }
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let base = path
+        .file_name()
+        .map(|b| b.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{base}.edwin-{}~", std::process::id()));
+    let mode = meta.as_ref().map(|m| m.permissions().mode() & 0o7777);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true)
+        .create_new(true)
+        .mode(mode.unwrap_or(0o666));
+    let mut f = match opts.open(&tmp) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && meta.is_some() => {
+            return write_in_place()
+        }
+        Err(e) => return Err(e),
+    };
+    let done = (|| {
+        f.write_all(text)?;
+        if let Some(m) = mode {
+            f.set_permissions(std::fs::Permissions::from_mode(m))?;
+        }
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return done;
+    }
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+pub fn mtime_ms(m: &std::fs::Metadata) -> f64 {
+    m.mtime() as f64 * 1000.0 + (m.mtime_nsec() / 1_000_000) as f64
+}
+
+pub fn mode(m: &std::fs::Metadata) -> i32 {
+    (m.mode() & 0o7777) as i32
+}
+
+pub fn remove_file(p: &str) -> std::io::Result<()> {
+    std::fs::remove_file(p)
+}
+
+pub fn mkdirs(p: &str, mode: u32) -> std::io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(mode)
+        .create(p)
+}
+
+/// Copy a file, a symbolic link (as a link) or a directory with everything in it. Every name is made new,
+/// so nothing is overwritten; a socket, a device or a pipe is refused.
+pub fn copy_into(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let m = std::fs::symlink_metadata(src)?;
+    let t = m.file_type();
+    if t.is_symlink() {
+        std::os::unix::fs::symlink(std::fs::read_link(src)?, dst)
+    } else if t.is_dir() {
+        // Writable while it is filled; the source's permissions once it is.
+        std::fs::DirBuilder::new().mode(0o700).create(dst)?;
+        for ent in std::fs::read_dir(src)? {
+            let ent = ent?;
+            copy_into(&ent.path(), &dst.join(ent.file_name()))?;
+        }
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(m.mode() & 0o777))
+    } else if t.is_file() {
+        let mut from = std::fs::File::open(src)?;
+        let mut to = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(m.mode() & 0o777)
+            .open(dst)?;
+        std::io::copy(&mut from, &mut to).map(|_| ())
+    } else {
+        Err(std::io::Error::other("Not a file, a link or a directory"))
+    }
+}
 
 struct Tty {
     file: std::fs::File,
@@ -129,7 +347,7 @@ fn handle(sig: libc::c_int, f: libc::sighandler_t) {
     }
 }
 
-pub fn install_signals() {
+pub fn install_signals() -> Result<(), &'static str> {
     // SAFETY: pipe2 fills the array; the descriptors live as long as the process.
     unsafe {
         let mut fds = [0 as RawFd; 2];
@@ -144,6 +362,7 @@ pub fn install_signals() {
         );
     }
     handle(libc::SIGPIPE, libc::SIG_IGN);
+    Ok(())
 }
 
 fn signal_name(sig: libc::c_int) -> &'static str {
@@ -173,20 +392,20 @@ fn make_raw(fd: RawFd, saved: &libc::termios) {
 }
 
 /// Open /dev/tty and put it in raw mode (no echo, no line editing, no signals from keys, no flow control).
-pub fn tty_open() -> bool {
+pub fn tty_open() -> Result<bool, &'static str> {
     let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
     else {
-        return false;
+        return Ok(false);
     };
     let fd = file.as_raw_fd();
     // SAFETY: tcgetattr fills the struct for a descriptor we own.
     let saved = unsafe {
         let mut t: libc::termios = std::mem::zeroed();
         if libc::tcgetattr(fd, &mut t) != 0 {
-            return false;
+            return Ok(false);
         }
         t
     };
@@ -198,11 +417,11 @@ pub fn tty_open() -> bool {
             raw: true,
         })
     });
-    true
+    Ok(true)
 }
 
 /// Give the terminal back as it was.
-pub fn tty_close() {
+pub fn tty_close() -> Result<(), &'static str> {
     flush_out();
     ST.with(|s| {
         if let Some(t) = s.borrow_mut().tty.take() {
@@ -210,10 +429,17 @@ pub fn tty_close() {
             unsafe { libc::tcsetattr(t.file.as_raw_fd(), libc::TCSADRAIN, &t.saved) };
         }
     });
+    Ok(())
 }
 
-pub fn tty_write(s: &str) {
+pub fn tty_write(s: &str) -> Result<(), &'static str> {
     ST.with(|st| st.borrow_mut().out.extend_from_slice(s.as_bytes()));
+    Ok(())
+}
+
+pub fn tty_flush() -> Result<(), &'static str> {
+    flush_out();
+    Ok(())
 }
 
 pub fn flush_out() {
@@ -235,7 +461,7 @@ pub fn flush_out() {
     });
 }
 
-pub fn tty_size() -> (u16, u16) {
+pub fn tty_size() -> Result<(u16, u16), &'static str> {
     ST.with(|st| {
         let st = st.borrow();
         let fd = st.tty.as_ref().map(|t| t.file.as_raw_fd()).unwrap_or(1);
@@ -243,16 +469,16 @@ pub fn tty_size() -> (u16, u16) {
         unsafe {
             let mut ws: libc::winsize = std::mem::zeroed();
             if libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
-                (ws.ws_col, ws.ws_row)
+                Ok((ws.ws_col, ws.ws_row))
             } else {
-                (80, 24)
+                Ok((80, 24))
             }
         }
     })
 }
 
 /// Stop the process as the shell's job control expects (C-z): the terminal restored first, raw again after.
-pub fn suspend() {
+pub fn suspend() -> Result<(), &'static str> {
     flush_out();
     let saved = ST.with(|st| {
         st.borrow()
@@ -276,6 +502,7 @@ pub fn suspend() {
     }
     // The SIGCONT that woke us is in the pipe; its handler in JS redraws, which resume did already.
     drain_signal(libc::SIGCONT);
+    Ok(())
 }
 
 fn drain_signal(skip: libc::c_int) {
@@ -304,10 +531,6 @@ pub fn tty_is_open() -> bool {
 }
 
 /* ---------- sockets ---------- */
-
-/// A remote edwind: `ssh://DEST/SOCKET`, DEST as ssh takes it (`host`, `user@host`, `host:port`, a Host of
-/// ~/.ssh/config), SOCKET its socket there.
-pub const SSH_PREFIX: &str = "ssh://";
 
 /// Open edwind's socket at PATH. A remote one runs `ssh -W SOCKET DEST` with its standard input and output on
 /// one end of a socket pair, so the rest of this file sees one more Unix socket. With WAIT (ms) this returns once
@@ -498,14 +721,6 @@ pub fn poll_fds() -> Vec<(RawFd, i16)> {
 }
 
 /* ---------- waiting ---------- */
-
-#[derive(Default)]
-pub struct Ready {
-    pub input: Option<String>,
-    pub signals: Vec<&'static str>,
-    pub socket_lines: Vec<(u32, Option<String>)>,
-    pub tty_gone: bool,
-}
 
 /// Bytes to text: whole UTF-8 sequences now, an unfinished one kept for the next read, bad bytes as U+FFFD.
 fn decode(carry: &mut Vec<u8>, bytes: &[u8]) -> String {

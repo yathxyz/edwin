@@ -51,6 +51,21 @@ stale `.js`) and the nix packages all strip first. In a checkout:
 `host-node.cts` loads a `.js` only when it is at least as new as its `.ts`, and strips the `.ts` itself otherwise,
 so edwind and the suites need no step. `src/host-node.cts` is checked with the server (`tsc -p .`).
 
+## Rust desktop on Windows
+
+The snapshot builder and the desktop binary share the platform host in `native/src/sys/`.
+The Windows CI job checks the Rust code, then attempts to build and link the executable, with and without
+the `gui` feature. A successful `cargo check` is not a final link, and the check itself needs V8 for the
+host snapshot builder.
+
+On Windows, run `edwind` separately. `edwinclient.exe` can target the local
+`\\.\pipe\edwin-USERNAME-edit` named pipe or one selected with `EDWIN_SOCKET` or `--socket`.
+Native file saves sync a temporary sibling and rename it over the old file. The replacement inherits the
+directory's ACL and replaces the named entry rather than updating other hard links or following symlinks.
+New directories inherit Windows ACLs rather than Unix modes.
+Native console I/O and resize, shell suspend/resume, signal handling, SSH transport, and starting edwind
+through Edwin report that they are not supported yet.
+
 ## Host-supplied folds
 
 `Ed.setBufferFolds(buffer, ranges)` replaces the closed folds in every window on that buffer, including
