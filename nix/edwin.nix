@@ -196,7 +196,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "edwin";
-  version = "0.1.8";
+  version = "0.1.9";
 
   src = lib.fileset.toSource {
     root = ../.;
