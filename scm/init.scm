@@ -181,6 +181,14 @@
   "SPC m e e" 'eval-last-sexp
   "SPC m e d" 'eval-defun
   "SPC m e b" 'eval-buffer
+  "SPC m e r" 'eval-region
+  "SPC m e s" 'scheme-send-form
+  "SPC m e z" 'scheme-repl
+  "SPC m e x" 'scheme-debug-last-error
+  "SPC m e t" 'scheme-step-form
+  "SPC m e p" 'scheme-breakpoint
+  "SPC m e h" 'scheme-help-at-point
+  "SPC m e j" 'scheme-find-definition-at-point
   ;; help (helpful on the desktop)
   "SPC h h" 'evil-help
   "SPC h k" 'describe-function

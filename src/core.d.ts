@@ -602,6 +602,7 @@ interface LispApi {
   /* hooks: a variable holding a procedure or a list of them */
   runHook(name: string, ...args: SchemeValue[]): void;
   hookFns(name: string): SchemeValue[];
+  liveCallback(f: SchemeValue): SchemeValue;
   /* how a buffer-local hook's #t finds the default value (editor-core replaces defaultValue) */
   hooking: { defaultValue: (name: string) => SchemeValue };
   addHook(name: string, f: SchemeValue, append?: boolean): void;
@@ -1369,6 +1370,9 @@ interface EdHooks {
   applied?: ((b: EdBuffer, ops: EdAppliedOp[], origin: unknown) => void) | null;
   /* A buffer's text changed; null means a replacement snapshot with no incremental delta. */
   edited?: ((b: EdBuffer, entry: EdLogEntry | null) => void) | null;
+  /* Reject an edit before it changes the rope, e.g. a REPL's protected transcript. */
+  checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
+  interruptEvaluation?: () => boolean;
   /* before a key is dispatched: true when the hook consumed it */
   beforeKey?: ((k: string) => Promise<boolean | void> | boolean | void) | null;
   recordKey?: ((it: EdQueuedKey) => void) | null;
@@ -1414,6 +1418,8 @@ interface EdHooks {
   renderOverlay?: ((f?: EdFrame) => void) | null;
   renderPresence?: ((f: EdFrame) => void) | null;
   renderModel?: ((f: EdFrame) => void) | null;
+  lineAdornments?: (b: EdBuffer) => ReadonlyMap<number, { text: string; error: boolean }> | undefined;
+  schemeHighlight?: (b: EdBuffer) => [number, number] | null;
   /* the page's frame wiring (editor-prims.ts) */
   wireFrame?: ((f: EdFrame) => void) | null;
   wireWindow?: ((w: EdWindow) => void) | null;
@@ -1430,7 +1436,6 @@ interface EdHooks {
   statusKey?: (() => string) | null;
   serverCommand?: ((name: string, f?: SchemeProcedure) => unknown) | null;
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
-  evalServer?: ((text: string, opts?: { insert?: 'inline' | 'line' | null; buf?: EdBuffer; done?: string }) => boolean) | null;
   visit?: ((name: string, display?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
   saveShared?: ((b: EdBuffer) => boolean) | null;
   revertShared?: ((b: EdBuffer) => unknown) | null;
@@ -1688,6 +1693,34 @@ interface EdApi {
   /* set by display.ts */
   display: EdDisplayApi;
 }
+
+interface EdSchemeRequest {
+  text: string;
+  buf?: EdBuffer;
+  start?: number;
+  step?: boolean;
+  output?: (text: string) => void;
+  onResult: (result: EdSchemeResult) => void;
+}
+interface EdSchemeResult {
+  value?: SchemeValue;
+  printed?: string;
+  error?: string;
+  quit?: boolean;
+  inspect?: () => void;
+  debug?: () => void;
+}
+interface EdSchemeLocation { file: string | null; line: number; col?: number; end?: number }
+interface EdSchemeDevelopment {
+  evaluate(req: EdSchemeRequest): boolean;
+  interrupt(): boolean;
+  send?: (req: Pick<EdSchemeRequest, 'text' | 'buf' | 'start'>) => void;
+  remoteEvaluate?: (req: EdSchemeRequest) => boolean;
+  remoteInterrupt?: () => boolean;
+  highlight(loc: EdSchemeLocation | null): void;
+  visitDefinition(loc: EdSchemeLocation): Promise<boolean>;
+}
+declare var EdSchemeDev: EdSchemeDevelopment;
 
 /* ---------- editor: edwind's client (sync.ts) ---------- */
 

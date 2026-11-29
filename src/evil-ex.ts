@@ -332,11 +332,10 @@ function checkLines(t: EdText, lines: [number, number]): [number, number] {
   if (l1 < 0 || l2 > last) signal('user-error', 'E16: Invalid range');
   return [Math.max(1, l1), Math.max(1, l2)];
 }
-function evalString(s: string) { let v: SchemeValue = false; for (const f of L.readAll(s)) { L.resetOps(); v = L.ev(f); } return v; }
 async function exExecute(line: string) {
   const s = line.replace(/^[\s:]+/, '');
   if (!s) return;
-  if (s[0] === '(') { const v = await evalString(s); Ed.message(pr(v, true)); return; }
+  if (s[0] === '(') { L.call('%eval-scheme-in-frame', [s]); return; }
   const b = cur(), t = b.rope;
   const r = parseRange(b, s);
   const command = s.slice(r.i).replace(/^\s+/, '');

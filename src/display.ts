@@ -89,6 +89,7 @@ const FACES: Record<string, DispFaceSpec> = {
   default: { fg: 'fg', bg: 'bg', p: 0 }, cl: { bg: 'hl', p: 0 },
   kw: { fg: 'kw', w: 500 }, fn: { fg: 'fn', w: 500 }, st: { fg: 'st' }, dc: { fg: 'dc', i: 1 }, cm: { fg: 'cm', i: 1 },
   co: { fg: 'co' }, nu: { fg: 'co' }, qu: { fg: 'co' }, pa: { fg: 'pa' },
+  'scheme-result': { fg: 'dc' }, 'scheme-error': { fg: 'rb1', w: 600 },
   'pa.d0': { fg: 'rb0', p: 2 }, 'pa.d1': { fg: 'rb1', p: 2 }, 'pa.d2': { fg: 'rb2', p: 2 }, 'pa.d3': { fg: 'rb3', p: 2 }, 'pa.d4': { fg: 'rb4', p: 2 }, 'pa.d5': { fg: 'rb5', p: 2 },
   rg: { bg: 'region', p: 3 }, lz: { bg: 'lazy', p: 3 }, im: { bg: 'match', p: 3 }, pm: { bg: 'paren', p: 3 }, px: { bg: 'mismatch', p: 3 },
   snipe: { bg: 'snipe', a: 0.45, p: 3 },
@@ -312,7 +313,7 @@ function glyphsOf1(line: EdRenderedLine) {
   for (const r of line.runs!) {
     const isCur = r.k === 'cur';
     const k = isCur ? r.cls.split(' ').filter(c => c && !CURSOR_CLS.has(c)).join(' ') : r.cls;
-    if (r.k === 'eol' || r.k === 'ell') { for (const ch of r.t!) push(ch, charWidth(ch.codePointAt(0)!), r.s, k, false); continue; }
+    if (r.k === 'eol' || r.k === 'ell' || r.k === 'virtual') { for (const ch of r.t!) push(ch, charWidth(ch.codePointAt(0)!), r.s, k, false); continue; }
     if (isCur && r.e === r.s) { push(' ', 1, r.s, k, true); continue; }
     if (r.k === 'avy') { let p = r.s; for (const ch of r.t!) { push(ch, charWidth(ch.codePointAt(0)!), p, k, false); p += ch.length; } pos = Math.max(pos, r.e); continue; }
     const sp = special(k);
