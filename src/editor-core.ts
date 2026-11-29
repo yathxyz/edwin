@@ -756,6 +756,17 @@ function setText(b: EdBuffer, v: string) {
   const { pre, suf } = diffSpan(old, v);
   applyOps(b, [[pre, old.length - suf - pre, v.slice(pre, v.length - suf)]], undefined, v);
 }
+/* Install an already-built disk snapshot. The old deltas don't describe the new revision. */
+function resetLocalText(b: EdBuffer, rope: Rope) {
+  globalThis.EdPool?.release(b);
+  b.rope = rope;
+  b.ver++; b.log = []; b.undo = []; b.redo = []; b.pendingUndo = null;
+  b.pt = Math.min(b.pt, rope.length);
+  for (const m of b.markers) if (m.pos !== null) m.pos = Math.min(m.pos, rope.length);
+  if (b.folds?.length) { b.folds = []; b._ownerFolds = undefined; b._foldVer = (b._foldVer || 0) + 1; }
+  hooks.edited?.(b);
+  scheduleRender();
+}
 /* Redisplay in the next frame, once for any number of changes. */
 let renderQueued = false;
 function scheduleRender() {
@@ -2580,6 +2591,7 @@ globalThis.Ed = {
   Marker, shiftMarkers, editText, applyOps, withOrigin, runHookSafely, removeHookEverywhere,
   setBufferFolds, getBufferFolds,
   applyBackgroundEdit,
+  resetLocalText,
   localized, localize, makeLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, indentLine, lispIndentFor, isLisp, modeFor, MODE_NAMES,

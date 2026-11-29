@@ -1,36 +1,86 @@
 /* One invocation per operation. Requests are JSON in one shell-quoted argv word; stdin is raw
    file text, stdout is one JSON header followed by raw text for read. No remote installation. */
 const edwinRemoteHelper = String.raw`
-import errno, json, os, re, shutil, stat, sys, tempfile
+import ctypes, errno, fcntl, json, os, re, secrets, select, shutil, signal, stat, sys, time
+from contextlib import contextmanager
 
-op, path, *args = json.loads(sys.argv[1])
-length = int(sys.argv[2])
+DIR = os.O_RDONLY | os.O_DIRECTORY
+REG = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+def main_args():
+    global request_id, op, path, args, length
+    request_id, op, path, *args = json.loads(sys.argv[1])
+    length = int(sys.argv[2])
 
 def reply(value):
-    print(json.dumps(value), flush=True)
+    print(json.dumps([request_id, op, value]), flush=True)
 
-def info(path):
+def inode(st):
+    return st.st_dev, st.st_ino
+
+class Entry:
+    def __init__(self, fd, name):
+        self.fd, self.name = fd, name
+        self.key = inode(os.fstat(fd)) + (name,)
+
+    def info(self):
+        try:
+            return os.stat(self.name, dir_fd=self.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+
+    def token(self, st):
+        if st is None:
+            return None
+        return json.dumps([self.key, inode(st), st.st_size, st.st_mode,
+                           st.st_uid, st.st_gid, st.st_mtime_ns, st.st_ctime_ns])
+
+    def regular(self):
+        fd = os.open(self.name, REG, dir_fd=self.fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise ValueError('Not a regular file: ' + repr(self.name))
+        return os.fdopen(fd, 'rb')
+
+@contextmanager
+def locate(path, follow=True):
+    # Open the path as spelled; realpath() would erase a missing component before '..'.
+    parent, name = os.path.split(path)
+    fd = os.open(parent or '.', DIR)
     try:
-        return os.stat(path)
-    except FileNotFoundError:
-        return None
+        name = name or '.'
+        for _ in range(41):
+            if not follow:
+                break
+            try:
+                link = os.readlink(name, dir_fd=fd)
+            except OSError as e:
+                if e.errno in (errno.ENOENT, errno.EINVAL):
+                    break
+                raise
+            if link.endswith('/'):
+                next_fd = os.open(link, DIR, dir_fd=fd)
+                os.close(fd)
+                fd, name = next_fd, '.'
+                break
+            parent, name = os.path.split(link)
+            if parent:
+                next_fd = os.open(parent, DIR, dir_fd=fd)
+                os.close(fd)
+                fd = next_fd
+            name = name or '.'
+        else:
+            raise OSError(errno.ELOOP, 'Too many symbolic links', path)
+        yield Entry(fd, name)
+    finally:
+        os.close(fd)
 
-def token(path, st):
-    if st is None:
-        return None
-    return identity(os.path.realpath(path), st)
-
-def identity(target, st):
-    return json.dumps([target, st.st_dev, st.st_ino, st.st_size,
-                       st.st_mode, st.st_mtime_ns, st.st_ctime_ns])
+def version(path, follow=True):
+    with locate(path, follow) as entry:
+        return entry.token(entry.info())
 
 def regular(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    f = os.fdopen(fd, 'rb')
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        f.close()
-        raise ValueError('Not a regular file: ' + repr(path))
-    return f
+    with locate(path) as entry:
+        return entry.regular()
 
 def entry(path, name):
     st = os.lstat(path)
@@ -42,18 +92,80 @@ def entry(path, name):
         e['kind'] = 'dir' if stat.S_ISDIR(mode) else 'file' if stat.S_ISREG(mode) else 'other'
     return e
 
-def stage(fn, path, mode):
-    fd, tmp = tempfile.mkstemp(prefix='.edwin-', dir=os.path.dirname(path))
+def empty_dir(fd):
+    for name in os.listdir(fd):
+        if stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+            child = os.open(name, DIR | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                os.fchmod(child, 0o700)
+                empty_dir(child)
+            finally:
+                os.close(child)
+            os.rmdir(name, dir_fd=fd)
+        else:
+            os.unlink(name, dir_fd=fd)
+
+@contextmanager
+def staging(entry):
+    # The parent may be shared and its entries movable. Only use the pinned private dirfd
+    # after opening it, and don't clean up a different entry at its original name.
+    name = '.edwin-' + secrets.token_hex(16)
+    os.mkdir(name, 0o700, dir_fd=entry.fd)
+    fd = os.open(name, DIR | os.O_NOFOLLOW, dir_fd=entry.fd)
     try:
-        with os.fdopen(fd, 'wb') as f:
-            fn(f)
-            f.flush()
-            os.fchmod(fd, mode)
-            os.fsync(fd)
-        return tmp
-    except BaseException:
-        os.unlink(tmp)
-        raise
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise ValueError('SSH staging directory is not private')
+        try:
+            yield fd
+        finally:
+            empty_dir(fd)
+            leftover = Entry(entry.fd, name).info()
+            if leftover is not None and inode(leftover) == inode(st):
+                os.rmdir(name, dir_fd=entry.fd)
+    finally:
+        os.close(fd)
+
+def staging_file(fd, name):
+    return os.fdopen(os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=fd), 'w+b')
+
+def access_metadata(fd):
+    try:
+        return {key: os.getxattr(fd, key) for key in os.listxattr(fd)
+                if key.startswith(('system.', 'security.', 'trusted.'))}
+    except (AttributeError, OSError) as e:
+        raise ValueError('Cannot verify SSH file ACLs or security attributes: ' + str(e)) from e
+
+def preserve_access(src, dst, original):
+    wanted = (original.st_uid, original.st_gid)
+    current = os.fstat(dst)
+    if (current.st_uid, current.st_gid) != wanted:
+        try:
+            os.fchown(dst, *wanted)
+        except OSError as e:
+            raise ValueError('Cannot preserve SSH file owner or group: ' + str(e)) from e
+    mode = stat.S_IMODE(original.st_mode)
+    os.fchmod(dst, mode)
+    current = os.fstat(dst)
+    if (current.st_uid, current.st_gid, stat.S_IMODE(current.st_mode)) != (*wanted, mode):
+        raise ValueError('Cannot preserve SSH file owner, group or mode')
+    if access_metadata(src) != access_metadata(dst):
+        raise ValueError('Cannot preserve SSH file ACLs or security attributes')
+
+def publish_backup(staged, target):
+    # Hard-link publication is atomic and never replaces an existing backup, even a dangling link.
+    for i in range(10000):
+        leaf = target.name + ('~' if not i else '.~' + str(i) + '~')
+        if len(os.fsencode(leaf)) > os.fpathconf(target.fd, 'PC_NAME_MAX'):
+            leaf = '.edwin-backup-' + secrets.token_hex(16) + '~'
+        try:
+            os.link('backup', leaf, src_dir_fd=staged, dst_dir_fd=target.fd, follow_symlinks=False)
+        except FileExistsError:
+            continue
+        os.fsync(target.fd)
+        return
+    raise ValueError('No unused SSH backup name')
 
 def upload(f):
     left = length
@@ -67,47 +179,92 @@ def upload(f):
         raise ValueError('Unexpected data after SSH upload')
 
 def replace(path, expected, backup, auto=False):
-    # Keep a final symlink and replace its referent; detect a retargeted link too.
-    target = path if auto else os.path.realpath(path)
-    before = info(path)
-    if before is not None and not stat.S_ISREG(before.st_mode) and not auto:
-        raise ValueError('Cannot replace a non-regular file: ' + repr(path))
-    current = token(path, before)
-    if not auto and current != expected:
-        return dict(conflict=current)
-    mode = (stat.S_IMODE(before.st_mode) if before is not None else 0o644) if not auto else 0o600
-    if before is None and not auto:
-        mask = os.umask(0o077)
-        os.umask(mask)
-        mode = 0o666 & ~mask
-    tmp = stage(upload, target, mode)
-    saved = None
-    try:
-        if backup and before is not None:
-            with regular(target) as original:
-                if token(path, os.fstat(original.fileno())) != current:
-                    return dict(conflict=token(path, info(path)))
-                saved = stage(lambda f: shutil.copyfileobj(original, f, 65536), path, mode)
-        if not auto:
-            latest = token(path, info(path))
-            if latest != current or os.path.realpath(path) != target:
+    with locate(path, not auto) as target:
+        before = target.info()
+        if before is not None and not stat.S_ISREG(before.st_mode):
+            raise ValueError('Cannot replace a non-regular file: ' + repr(path))
+        current = target.token(before)
+        if current != expected:
+            return dict(conflict=current)
+        with staging(target) as staged, staging_file(staged, 'data') as payload:
+            upload(payload)
+            payload.flush()
+            # Serialize cooperating Edwin saves, not unrelated writers. Hold the lock only
+            # after receiving the upload, then validate again just before publication.
+            fcntl.flock(target.fd, fcntl.LOCK_EX)
+            latest = version(path, not auto)
+            if latest != current:
                 return dict(conflict=latest)
-        if saved is not None:
-            os.replace(saved, path + '~')
-            saved = None
-        # No truncate in place. A broken channel before a complete upload never gets here.
-        # Get the committed inode's token, not a subsequent writer's replacement.
-        fd = os.open(tmp, os.O_RDONLY)
+            if before is not None and not auto:
+                with target.regular() as original:
+                    if target.token(os.fstat(original.fileno())) != current:
+                        return dict(conflict=version(path))
+                    preserve_access(original.fileno(), payload.fileno(), before)
+                    if backup:
+                        with staging_file(staged, 'backup') as saved:
+                            shutil.copyfileobj(original, saved, 65536)
+                            saved.flush()
+                            os.fsync(saved.fileno())
+                        publish_backup(staged, target)
+            elif not auto:
+                mask = os.umask(0o077)
+                os.umask(mask)
+                os.fchmod(payload.fileno(), 0o666 & ~mask)
+            os.fsync(payload.fileno())
+            with locate(path, not auto) as latest:
+                rev = latest.token(latest.info())
+                if rev != current:
+                    return dict(conflict=rev)
+                if latest.key != target.key:
+                    raise ValueError('SSH save target changed during upload; file not replaced')
+            if before is None:
+                try:
+                    os.link('data', target.name, src_dir_fd=staged, dst_dir_fd=target.fd, follow_symlinks=False)
+                except FileExistsError:
+                    return dict(conflict=version(path, not auto))
+                os.unlink('data', dir_fd=staged)
+            else:
+                os.replace('data', target.name, src_dir_fd=staged, dst_dir_fd=target.fd)
+            os.fsync(target.fd)
+            return dict(token=target.token(os.fstat(payload.fileno())))
+
+def no_replace(src, dst):
+    # POSIX rename() is not no-clobber. Fail closed when the remote kernel has no such primitive.
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, 'renameat2', None)
+    if rename is None:
+        raise ValueError('Atomic no-clobber rename is unavailable on this SSH host')
+    if rename(src.fd, os.fsencode(src.name), dst.fd, os.fsencode(dst.name), 1):
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), dst.name)
+
+def copy_private(src, dst):
+    # Build under a private directory; publish only when all bytes and access checks are done.
+    st = src.info()
+    if st is None:
+        raise FileNotFoundError(src.name)
+    if stat.S_ISLNK(st.st_mode):
+        os.symlink(os.readlink(src.name, dir_fd=src.fd), dst.name, dir_fd=dst.fd)
+    elif stat.S_ISDIR(st.st_mode):
+        os.mkdir(dst.name, 0o700, dir_fd=dst.fd)
+        source = os.open(src.name, DIR | os.O_NOFOLLOW, dir_fd=src.fd)
         try:
-            os.replace(tmp, target)
-            tmp = None
-            return dict(token=identity(target, os.fstat(fd)))
+            target = os.open(dst.name, DIR | os.O_NOFOLLOW, dir_fd=dst.fd)
+            try:
+                for name in os.listdir(source):
+                    copy_private(Entry(source, name), Entry(target, name))
+                preserve_access(source, target, os.fstat(source))
+                os.fsync(target)
+            finally:
+                os.close(target)
         finally:
-            os.close(fd)
-    finally:
-        for leftover in (tmp, saved):
-            if leftover is not None:
-                os.unlink(leftover)
+            os.close(source)
+    else:
+        with src.regular() as original, staging_file(dst.fd, dst.name) as payload:
+            shutil.copyfileobj(original, payload, 65536)
+            payload.flush()
+            preserve_access(original.fileno(), payload.fileno(), os.fstat(original.fileno()))
+            os.fsync(payload.fileno())
 
 def grep(path, pattern):
     try:
@@ -137,26 +294,71 @@ def grep(path, pattern):
                 continue
     return rows
 
+def supervise_search(fn, seconds=30):
+    # The client intentionally leaves stdin open during a search. EOF means that
+    # its channel went away. The supervisor can kill a child stuck inside re.search.
+    pid = os.fork()
+    if pid == 0:
+        try:
+            fn()
+            sys.stdout.flush()
+        except BaseException as e:
+            print(str(e), file=sys.stderr, flush=True)
+            os._exit(1)
+        os._exit(0)
+    poller = select.poll()
+    poller.register(sys.stdin.fileno(), select.POLLIN | select.POLLHUP | select.POLLERR)
+    end = time.monotonic() + seconds
+    reaped = False
+    try:
+        while True:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                reaped = True
+                if status:
+                    raise ValueError('SSH search failed')
+                return
+            left = end - time.monotonic()
+            if left <= 0:
+                raise ValueError('SSH search exceeded its remote deadline')
+            if poller.poll(min(50, max(1, int(left * 1000)))):
+                raise ValueError('SSH search channel closed')
+    finally:
+        if not reaped:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(pid, 0)
+
+def interrupted(_signum, _frame):
+    raise ValueError('SSH channel interrupted')
+
+signal.signal(signal.SIGHUP, interrupted)
+signal.signal(signal.SIGTERM, interrupted)
+
 def main():
     if op == 'read':
-        try:
-            f = regular(path)
-        except FileNotFoundError:
-            # Distinguish a missing directory from a new file in it.
-            if not os.path.isdir(os.path.dirname(path)):
-                raise
-            reply(dict(token=None))
-            return
-        with f:
-            st = os.fstat(f.fileno())
-            before = token(path, st)
-            reply(dict(token=before, size=st.st_size))
-            shutil.copyfileobj(f, sys.stdout.buffer, 65536)
-            if token(path, info(path)) != before:
-                raise ValueError('Remote file changed while being read; try again')
+        with locate(path) as target:
+            try:
+                f = target.regular()
+            except FileNotFoundError:
+                reply(dict(token=None, size=0))
+                return
+            with f:
+                st = os.fstat(f.fileno())
+                before = target.token(st)
+                reply(dict(token=before, size=st.st_size))
+                shutil.copyfileobj(f, sys.stdout.buffer, 65536)
+                if version(path) != before:
+                    raise ValueError('Remote file changed while being read; try again')
     elif op == 'stat':
-        st = info(path)
-        reply(dict(token=token(path, st), dir=st is not None and stat.S_ISDIR(st.st_mode)))
+        try:
+            with locate(path) as target:
+                st = target.info()
+                reply(dict(token=target.token(st), dir=st is not None and stat.S_ISDIR(st.st_mode)))
+        except FileNotFoundError:
+            reply(dict(token=None, dir=False))
     elif op == 'list':
         rows = []
         truncated = False
@@ -173,7 +375,20 @@ def main():
     elif op == 'write':
         reply(replace(path, *args))
     elif op == 'auto-save':
-        reply(replace(path, None, False, auto=True))
+        result = replace(path, args[0], False, auto=True)
+        if 'conflict' in result:
+            raise ValueError('SSH recovery name is already in use or changed on disk')
+        reply(result)
+    elif op == 'remove-recovery':
+        with locate(path, False) as target:
+            fcntl.flock(target.fd, fcntl.LOCK_EX)
+            st = target.info()
+            if st is not None:
+                if target.token(st) != args[0]:
+                    raise ValueError('SSH recovery file changed on disk')
+                os.unlink(target.name, dir_fd=target.fd)
+                os.fsync(target.fd)
+        reply(True)
     elif op == 'remove':
         if os.path.islink(path) or not os.path.isdir(path):
             try:
@@ -199,31 +414,31 @@ def main():
         dst = args[0]
         if os.path.isdir(dst):
             dst = os.path.join(dst, os.path.basename(path))
-        if os.path.lexists(dst):
-            raise FileExistsError('Destination exists: ' + repr(dst))
-        if op == 'rename':
-            os.rename(path, dst)
-        elif os.path.islink(path):
-            os.symlink(os.readlink(path), dst)
-        elif os.path.isdir(path):
-            if os.path.commonpath((os.path.realpath(dst), os.path.realpath(path))) == os.path.realpath(path):
-                raise ValueError('Cannot copy a directory into itself')
-            shutil.copytree(path, dst, symlinks=True)
-        else:
-            with regular(path) as src, open(dst, 'xb') as f:
-                shutil.copyfileobj(src, f)
-            shutil.copystat(path, dst)
+        with locate(path, False) as src, locate(dst, False) as target:
+            if op == 'rename':
+                no_replace(src, target)
+                os.fsync(src.fd)
+            else:
+                if os.path.isdir(path) and os.path.commonpath((os.path.realpath(dst), os.path.realpath(path))) == os.path.realpath(path):
+                    raise ValueError('Cannot copy a directory into itself')
+                with staging(target) as work:
+                    staged = Entry(work, 'data')
+                    copy_private(src, staged)
+                    no_replace(staged, target)
+            os.fsync(target.fd)
         reply(dst)
     elif op == 'grep':
         os.chdir(path)
-        reply(grep(os.getcwd(), args[0]))
+        supervise_search(lambda: reply(grep(os.getcwd(), args[0])))
     else:
         raise ValueError('Unknown remote file operation')
 
-try:
-    main()
-    sys.stdout.flush()
-except (OSError, ValueError) as e:
-    print(str(e), file=sys.stderr)
-    sys.exit(1)
+if __name__ == '__main__':
+    try:
+        main_args()
+        main()
+        sys.stdout.flush()
+    except (OSError, ValueError) as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
 `;

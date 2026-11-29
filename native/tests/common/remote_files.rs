@@ -157,3 +157,97 @@ fn ssh_read_cancels_and_idle_edits_leave_private_recovery() {
     t.wait_for(from, b"batch mode");
     assert_eq!(t.keys(":q!\r").exit(), 0);
 }
+
+#[test]
+fn ssh_helper_fault_injections() {
+    let test = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/remote-helper-test.py");
+    let out = std::process::Command::new("python3").arg(test).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn ssh_rejects_a_false_save_confirmation_and_truncated_read() {
+    let f = Fixture::new("ssh-reply");
+    let file = f.file("reply.txt");
+    fs::write(&file, "original\n").unwrap();
+    let mut t = f.start(&[&f.name("fake", "reply.txt")]);
+    t.ready().wait_for(0, b"original");
+    t.keys("A unsaved edit").esc();
+    fs::write(&file, "external editor\n").unwrap();
+    for bad in [".banner", ".extra"] {
+        fs::write(f.0.join(bad), "").unwrap();
+        ex(&mut t, "w", "Invalid SSH reply");
+        assert_eq!(read(&file), "external editor\n");
+        ex(&mut t, "(buffer-modified-p)", "#t");
+        fs::remove_file(f.0.join(bad)).unwrap();
+    }
+    ex(&mut t, &format!("e {}", f.name("fake", "short.txt")), "Invalid SSH reply");
+    ex(&mut t, "(buffer-modified-p)", "#t");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_alias_buffers_keep_independent_recovery_files() {
+    let f = Fixture::new("ssh-aliases");
+    fs::write(f.file("alias.txt"), "original\n").unwrap();
+    let mut t = f.start(&[&f.name("fake", "alias.txt")]);
+    t.ready().wait_for(0, b"original");
+    t.keys(":(set! remote-auto-save-delay 0.05)\r");
+    t.keys("A one").esc();
+    fn copies(f: &Fixture, t: &mut Pty, want: usize) -> Vec<PathBuf> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let paths: Vec<_> = fs::read_dir(f.file("")).unwrap().flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("#alias.txt."))
+                .map(|e| e.path()).collect();
+            if paths.len() == want { return paths; }
+            assert!(Instant::now() < until, "expected {want} recovery copies, got {paths:?}");
+            t.pump(20);
+        }
+    }
+    let first = copies(&f, &mut t, 1).pop().unwrap();
+    ex(&mut t, &format!("e {}", f.name("fake", "./alias.txt")), "original");
+    t.keys("A two").esc();
+    let second = copies(&f, &mut t, 2).into_iter().find(|p| *p != first).unwrap();
+    assert_eq!(read(&first), "original one\n");
+    assert_eq!(read(&second), "original two\n");
+    ex(&mut t, &format!("e {}", f.name("fake", "alias.txt")), "original one");
+    ex(&mut t, "w", "Wrote");
+    assert_eq!(read(f.file("alias.txt")), "original one\n");
+    assert!(!first.exists());
+    assert_eq!(read(&second), "original two\n");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_write_region_rejects_a_split_surrogate() {
+    let f = Fixture::new("ssh-unicode");
+    fs::write(f.0.join("local.txt"), "😀\n").unwrap();
+    let mut t = f.start(&["local.txt"]);
+    t.ready();
+    let name = f.name("fake", "utf8.txt");
+    ex(&mut t, &format!("(write-region 1 2 {name:?})"), "unpaired UTF-16 surrogate");
+    assert!(!f.file("utf8.txt").exists());
+    ex(&mut t, &format!("(write-region 1 3 {name:?})"), "#f");
+    assert_eq!(read(f.file("utf8.txt")), "😀");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_large_text_round_trips_without_changing_bom_or_line_endings() {
+    let f = Fixture::new("ssh-large");
+    let disk = f.file("large.txt");
+    let lines = format!("{}🦉\r\n", "x".repeat(16382)).repeat(400);
+    let before = format!("\u{feff}first\r\n{lines}end\r\n");
+    fs::write(&disk, &before).unwrap();
+    let mut t = f.start(&[&f.name("fake", "large.txt")]);
+    t.ready().wait_for(0, b"first");
+    t.keys("A edit").esc();
+    let from = t.out.len();
+    t.send_raw(b":w\r");
+    t.wait_for(from, b"preparing SSH upload");
+    t.wait_for(from, b"Wrote");
+    assert!(read(disk) == format!("\u{feff}first edit\r\n{lines}end\r\n"));
+    assert!(read(f.file("large.txt~")) == before);
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}

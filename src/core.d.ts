@@ -665,6 +665,7 @@ interface Rope {
   lineStart(n: number): number;
   /* replace DEL units at POS by INS; gives back the removed text */
   splice(pos: number, del: number, ins: string): string;
+  append(s: string): void;
 }
 interface RopeConstructor {
   new(s?: string): Rope;
@@ -1514,6 +1515,7 @@ interface EdApi {
   insertText(b: EdBuffer, s: string): void;
   deleteText(b: EdBuffer, s: number, e: number): string;
   replaceText(b: EdBuffer, s: number, e: number, str: string): void;
+  resetLocalText(b: EdBuffer, rope: Rope): void;
   applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;
   spanOf(b: EdBuffer, old: number): { pre: number; suf: number } | null;
   changedSince(b: EdBuffer, ver: number): boolean;
@@ -1758,7 +1760,7 @@ interface EdRemoteFiles {
   exists(path: string): Promise<boolean>;
   verify(b: EdBuffer): Promise<boolean>;
   insertFile(b: EdBuffer, path: string): Promise<number>;
-  writeRegion(path: string, text: string): Promise<boolean>;
+  writeRegion(path: string, b: EdBuffer, from: number, to: number): Promise<boolean>;
   list(dir: string | null, background?: boolean, register?: (cancel: () => void) => void): Promise<{ dir: string; home: string; entries: EdRemoteEntry[]; truncated: boolean }>;
   resolve(path: string): Promise<{ dir: boolean; name: string }>;
   remove(path: string, recursive: boolean): Promise<boolean>;
@@ -1801,6 +1803,8 @@ interface EdProgramResult {
   status: 'exited' | 'missing' | 'timeout' | 'cancelled' | 'error';
   stdoutTruncated?: boolean;
   stdoutInvalidUtf8?: boolean;
+  stdoutChunks?: string[];
+  stdoutBytes?: number;
   code?: number;
   stdout: string;
   stderr: string;
@@ -2244,9 +2248,12 @@ interface EdNatives {
   copyTree(src: string, dst: string): void;
   removeDir(path: string, recursive: boolean): void;
   readStdin(): string;
-  programStart(program: string, args: string[], input: string | null, timeoutMs: number, sshGeneration?: number): number;
-  programPoll(id: number): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status'] }) | null;
+  programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number): number;
+  programPoll(id: number): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status']; stdoutBytes: number }) | null;
   programCancel(id: number): void;
+  sshInputCreate(): number;
+  sshInputAppend(id: number, chunk: string): void;
+  sshInputDrop(id: number): void;
   ttyOpen(): boolean;
   ttyClose(): void;
   ttyWrite(s: string): void;
@@ -2295,8 +2302,8 @@ interface EdNativeLoop {
 /* host-native.ts's module: the host, and the path helpers main.ts uses. */
 interface EdNativeHostModule {
   createHost(opts?: { storage?: EdHostStorage; dark?: boolean }): EdHost;
-  runSsh(dest: string, port: string, command: string, input: string | null, generation: number,
-    onOutput: (stdout: string) => void, onCancel: (cancel: () => void) => void): Promise<EdProgramResult>;
+  runSsh(dest: string, port: string, command: string, input: number | null, generation: number,
+    onOutput: (stdout: string) => void, onCancel: (cancel: () => void) => void, keepInput: boolean): Promise<EdProgramResult>;
   resolve(name: string): string;
   truename(name: string): string;
   label(p: string): string;
