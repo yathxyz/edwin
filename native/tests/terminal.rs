@@ -1978,12 +1978,14 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
     );
     t.ready();
     t.pump(500);
-    t.keys("Gotyped in the terminal").esc().keys(":w\r");
+    // Use an unambiguous Escape key sequence. With a bare ESC, a descheduled
+    // client can read it together with the colon and interpret them as Meta-:.
+    t.keys("Gotyped in the terminal\x1b[27u:w\r");
     t.pump(500);
-    t.keys(":e local.txt\r").keys("Aedited").esc().keys(":w\r");
+    t.keys(":e local.txt\r").keys("Aedited\x1b[27u:w\r");
     t.pump(300);
     // :wq on the note: edwind's save answers later, and the quit still goes through once it has.
-    t.keys(":b a.md\r").keys("Goand quit").esc().keys(":wq\r");
+    t.keys(":b a.md\r").keys("Goand quit\x1b[27u:wq\r");
     assert_eq!(t.exit(), 0);
     t.assert_final_leave(1);
     assert_eq!(read(d.join("local.txt")), "localedited\n");
@@ -1993,7 +1995,7 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
     let mut t = Pty::spawn_program(&d, &c, &["--socket", &socket, "./notes-link/b.md"], &[]);
     t.ready();
     t.pump(500);
-    t.keys("Gonot written").esc();
+    t.keys("Gonot written\x1b[27u");
     t.pump(300);
     std::fs::remove_file(&b).unwrap();
     std::fs::create_dir(&b).unwrap();
