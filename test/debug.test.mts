@@ -22,6 +22,7 @@ test('R4.35 a frame call that signals suspends in the debugger: *Backtrace* show
   const d = await f.next(m => m.t === 'display');
   assert.equal(d.buf, BT);
   const o = await f.open(BT);
+  assert.equal(o.meta?.mode, 'backtrace-mode');
   assert.match(o.text!, /Debugger entered: wrong-type-argument/);
   assert.match(o.text!, /0: \[abort\] Abort the command\./);
   assert.match(o.text!, /\n  0:  \(car\) at :1/); assert.match(o.text!, /\n  1:  \(bad x=5\)/);
@@ -34,6 +35,19 @@ test('R4.35 a frame call that signals suspends in the debugger: *Backtrace* show
   const line = o.text!.indexOf('  1:  (bad');
   const r = await f.request({ t: 'call', cmd: 'debugger-show-locals', args: [], ctx: { point: line + 3 }, buf: BT });
   assert.equal(r.msg, 'x = 5');
+  const evalRid = f.newRid();
+  f.send({ t: 'call', rid: evalRid, cmd: 'debugger-eval-in-frame', buf: BT, ctx: { point: line + 3 } });
+  assert.equal((await f.next(m => m.t === 'ask' && m.rid === evalRid)).prompt, 'Eval in frame: ');
+  f.send({ t: 'answer', rid: evalRid, value: '(+ x 2)' });
+  assert.equal((await f.next(m => m.t === 'result' && m.rid === evalRid)).msg, '7');
+  const inspectRid = f.newRid();
+  f.send({ t: 'call', rid: inspectRid, cmd: 'debugger-inspect-local', buf: BT, ctx: { point: line + 3 } });
+  assert.equal((await f.next(m => m.t === 'ask' && m.rid === inspectRid)).prompt, 'Inspect local: ');
+  f.send({ t: 'answer', rid: inspectRid, value: 'x' });
+  assert.equal((await f.next(m => m.t === 'result' && m.rid === inspectRid)).error, undefined);
+  const inspector = await f.open('name:*Inspector*');
+  assert.equal(inspector.meta?.mode, 'inspector-mode');
+  assert.match(inspector.text!, /Inspecting the number 5/);
   /* Other clients are served while the thread is parked; the thread holds nothing and still exists. */
   const c = await client();
   assert.equal(await value(c, '(+ 2 2)'), '4');
@@ -150,4 +164,93 @@ test('R4.48 the primitive registry: every JS primitive with arity, documentation
   assert.equal(await (async () => (await c.form('(primitive-where (quote make-thread))')).value)(), 'server');
   assert.equal((await c.form('(primitive-where (quote car))')).value, 'both');
   c.close();
+});
+
+test('live Scheme evaluation streams output, records definitions and inspects the actual result', async () => {
+  const f = await client({ kind: 'frame' });
+  const replica = await client({ kind: 'frame' });
+  try {
+    const rid = f.newRid();
+    f.send({ t: 'call', rid, form: '(display "first\\n") (thread-sleep! 0.02) (define (live-answer v) "Returns V." v)\n(vector (live-answer 42))',
+      evaluation: { source: { file: 'buffer:live.scm', line: 12, col: 3 } } });
+    const first = await f.next(m => m.rid === rid);
+    assert.equal(first.t, 'scheme-output');
+    assert.equal(first.text, 'first\n');
+    const result = await f.next(m => m.rid === rid && m.t === 'result');
+    assert.equal(result.value, '#(42)');
+    assert.equal(result.out, undefined, 'output was not replayed on completion');
+    const image = await replica.next(m => m.t === 'image');
+    assert.ok(image.forms.some((form: string) => form.includes('(live-answer v)')));
+    const def = (await f.call('scheme-documentation', ['live-answer'])).value;
+    assert.equal(def.file, 'buffer:live.scm');
+    assert.equal(def.line, 12);
+    assert.equal(def.args, '(v)');
+    assert.equal(def.doc, 'Returns V.');
+    assert.equal((await f.request({ t: 'call', form: '(+ 1 2)', evaluation: {} })).value, '3');
+    assert.equal((await f.call('scheme-inspect-value', [rid])).value.buf, 'name:*Inspector*');
+    assert.match((await f.open('name:*Inspector*')).text!, /Inspecting a vector of 1/);
+    assert.equal((await replica.call('scheme-inspect-value', [rid])).code, 'bad_request');
+    const ordinary = await f.form('(display "legacy") (live-answer 43)');
+    assert.equal(ordinary.value, '43'); assert.equal(ordinary.out, 'legacy');
+  } finally { f.close(); replica.close(); }
+});
+
+test('live Scheme stepping, breakpoints, interrupts and the saved error reuse the debugger', async () => {
+  const f = await client({ kind: 'frame' });
+  try {
+    const rid = f.newRid(), file = 'buffer:step.scm';
+    f.send({ t: 'call', rid, form: '(begin\n  (display "step")\n  (+ 1 2))', evaluation: { step: true, source: { file, line: 24, col: 5 } } });
+    const first = await f.next(m => m.t === 'scheme-stop' && m.rid === rid && m.loc);
+    assert.equal(first.loc.file, file);
+    assert.ok(first.loc.line >= 24 && first.loc.line < 26);
+    if (first.loc.line === 24) assert.equal(first.loc.col, 5);
+    await f.next(m => m.t === 'display' && m.buf === BT);
+    assert.match((await f.open(BT)).text!, /Debugger stopped: step/);
+    assert.equal((await f.call('debugger-step-into')).error, undefined);
+    const second = await f.next(m => m.t === 'scheme-stop' && m.rid === rid && m.loc);
+    assert.ok(second.loc.line > first.loc.line);
+    assert.equal((await f.call('debugger-continue-command')).error, undefined);
+    assert.equal((await f.next(m => m.t === 'result' && m.rid === rid)).value, '3');
+
+    const setup = await f.request({ t: 'call', form: '(define (live-break x) (+ x 1)) (breakpoint (quote live-break))', evaluation: {} });
+    assert.equal(setup.error, undefined);
+    const br = f.newRid();
+    f.send({ t: 'call', rid: br, form: '(live-break 17)', evaluation: { source: { file, line: 37, col: 0 } } });
+    await f.next(m => m.t === 'scheme-stop' && m.rid === br && m.loc);
+    assert.equal((await f.call('debugger-state')).value.sessions[0].condition, 'breakpoint');
+    assert.equal((await f.call('debugger-eval', [0, '(+ x 2)'])).value, '19');
+    f.send({ t: 'interrupt', rid: br });
+    assert.equal((await f.next(m => m.t === 'result' && m.rid === br)).error.condition, 'quit');
+    assert.equal((await f.call('debugger-state')).value.sessions.length, 0);
+    await f.request({ t: 'call', form: '(clear-breakpoint (quote live-break))', evaluation: {} });
+
+    const error = await f.request({ t: 'call', form: '(define (live-bad x) (+ 1 (car x))) (live-bad 7)', evaluation: {} });
+    assert.equal(error.error.condition, 'wrong-type-argument');
+    assert.equal((await f.call('scheme-debug-error', [error.rid])).value.buf, BT);
+    const backtrace = await f.open(BT);
+    assert.match(backtrace.text!, /has ended[\s\S]*live-bad x=7/);
+    assert.equal((await f.call('debugger-eval', [1, '(+ x 3)'])).value, '10');
+    assert.equal((await f.call('debugger-abort-command')).error, undefined);
+  } finally { f.close(); }
+});
+
+test('live trace output and interruption are scoped to the evaluation', async () => {
+  const f = await client({ kind: 'frame' });
+  try {
+    const rid = f.newRid();
+    f.send({ t: 'call', rid, form: '(define (live-traced x) (+ x 2)) (trace (quote live-traced)) (live-traced 3)', evaluation: {} });
+    const entry = await f.next(m => m.rid === rid && m.t === 'scheme-output');
+    const exit = await f.next(m => m.rid === rid && m.t === 'scheme-output');
+    assert.match(entry.text, /→ live-traced .*3/);
+    assert.match(exit.text, /← live-traced 5/);
+    assert.equal((await f.next(m => m.rid === rid && m.t === 'result')).value, '5');
+    await f.request({ t: 'call', form: '(untrace (quote live-traced))', evaluation: {} });
+
+    const running = f.newRid();
+    f.send({ t: 'call', rid: running, form: '(guard (x (else (quote caught))) (display "ready") (thread-sleep! 10))', evaluation: {} });
+    assert.equal((await f.next(m => m.rid === running && m.t === 'scheme-output')).text, 'ready');
+    f.send({ t: 'interrupt', rid: running });
+    assert.equal((await f.next(m => m.rid === running && m.t === 'result')).error.condition, 'quit');
+    assert.equal(await value(f, '(+ 3 4)'), '7');
+  } finally { f.close(); }
 });

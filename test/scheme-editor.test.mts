@@ -260,6 +260,23 @@ test('buffer-local variables: make-local-variable, setq-local, defvar-local, def
   assert.equal(ev(`(get 'my-tag 'shared-local)`), true);
 });
 
+test('an active mode dispatches redefined global key and hook procedures', async () => {
+  await fresh();
+  ev(`(define-derived-mode live-mode text-mode "Live")
+      (defvar live-edits '())
+      (define (live-hook) (set! live-edits (cons 'old-hook live-edits)))
+      (define-command (live-key) (run-hooks 'live-mode-hook) (insert "old"))
+      (live-mode)
+      (add-hook! 'live-mode-hook live-hook)
+      (define-key live-mode-map "C-c 7" live-key)`);
+  await ed.keys('C-c 7');
+  ev(`(define (live-hook) (set! live-edits (cons 'new-hook live-edits)))
+      (define-command (live-key) (run-hooks 'live-mode-hook) (goto-char (point-max)) (insert " new"))`);
+  await ed.keys('C-c 7');
+  assert.equal(ed.text(), 'old new');
+  assert.equal(ev('(equal? live-edits (quote (new-hook old-hook)))'), true);
+});
+
 test('define-minor-mode: buffer-local by default, :global, :lighter, keymap between Evil and the major mode (R4.25)', async () => {
   await fresh('text');
   ev(`(define turned '())

@@ -47,6 +47,8 @@ editor. Global references use binding cells. Keymaps and `add-hook!` retain the 
 callback, so the next dispatch in an already active mode sees the new procedure. Hook changes
 apply on the next firing; redefining a mode does not re-run its initializer on existing buffers.
 Re-enter the mode to apply new buffer-local setup.
+Update existing maps with `define-key`; if you replace a map object, re-evaluate definitions
+that inherited the previous object.
 
 Redefinition does not rewrite an active stack frame, a captured lexical binding, a saved procedure
 object, a procedure copied into another binding, or a macro expansion in code already compiled.
@@ -65,8 +67,9 @@ A backtrace saved after an evaluation error is a snapshot; there is no running f
 Put `(break)` in a procedure body to stop at that expression. Set or clear a procedure breakpoint
 with `M-x scheme-breakpoint` / `M-x scheme-clear-breakpoint`, or `(breakpoint 'name)` /
 `(clear-breakpoint 'name)`. `(trace 'name)` and `(untrace 'name)` enable or disable logging calls
-with arguments and returns with their values; `M-x scheme-trace` and `M-x scheme-untrace` prompt
-for a name. Breakpoints and traces on names also apply to subsequent definitions of those names.
+and returns during Scheme evaluation, with indentation by call depth. `M-x scheme-trace` and
+`M-x scheme-untrace` prompt for a name. Named breakpoints and traces follow redefinitions.
+Tail calls replace their caller's stack frame, so stepping out follows the actual stack.
 
 The Scheme scheduler runs evaluation in bounded generator slices. It yields at evaluator safe
 points to let the editor process input, then unwinds the evaluator on `C-g`; the editor and any
