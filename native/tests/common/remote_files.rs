@@ -612,6 +612,24 @@ fn ssh_palette_previews_and_visits_an_unseen_project_file() {
 }
 
 #[test]
+fn ssh_project_file_finder_previews_and_visits_a_nested_file() {
+    let f = Fixture::new("ssh-project-file-finder");
+    let root = f.name("fake", "scope/");
+    let rel = "scope/nested/picker-target.txt";
+    fs::create_dir_all(f.file("scope/nested")).unwrap();
+    fs::write(f.file(rel), "SSH picker excerpt\n").unwrap();
+    fs::write(f.0.join("origin.txt"), "SSH picker origin\n").unwrap();
+    let mut t = f.start_palette("origin.txt", &format!("(set! project-root {root:?})"));
+    t.ready().wait_for(0, b"SSH picker origin");
+    t.keys_until(" pfpkrtrg", b"SSH picker excerpt");
+    assert!(f.calls("read ").is_empty(), "preview must not visit");
+    fs::write(f.file(rel), "SSH picker fresh visit\n").unwrap();
+    t.keys_until("\r", b"SSH picker fresh visit");
+    ex(&mut t, &format!("(string=? (buffer-file-name) {:?})", f.name("fake", rel)), "#t");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
 fn ssh_palette_visit_does_not_hold_keys_or_replace_a_newer_window_choice() {
     let f = Fixture::new("ssh-palette-detached");
     fs::write(f.file("gated.txt"), "Remote gated contents\n").unwrap();

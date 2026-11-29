@@ -129,6 +129,62 @@ test('local project results publish incrementally and cancel with the palette', 
   }
 });
 
+for (const root of [false, '/work/configured'] as const) {
+  test(`SPC p f streams, previews and cancels with ${root ? 'a configured root' : 'the default root'}`, async () => {
+    type Publish = (names: string[], count: number) => void;
+    type Register = (cancel: () => void) => void;
+    const fs = host.files as typeof host.files & { projectFiles?: (dir: string | null, publish: Publish, register: Register) => Promise<void> };
+    const original = { ...fs }, oldRoot = L.get('project-root');
+    const inventory = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<Publish>();
+    const origin = Ed.getBufferCreate('project picker origin');
+    Ed.setWindowBuffer(origin);
+    L.evalText('(evil-normal-state)');
+    L.set('project-root', root);
+    let cancelled = false;
+    const forbidden = () => assert.fail('project finder must not synchronously list, read or stat files');
+    fs.list = fs.read = fs.truename = forbidden;
+    fs.projectFiles = (dir, publish, register) => {
+      assert.equal(dir, root || null);
+      register(() => { cancelled = true; inventory.resolve(); });
+      started.resolve(publish);
+      return inventory.promise;
+    };
+    fs.preview = async path => `excerpt for ${path}`;
+    const names = ['aa-probe-one.txt', 'bb-probe-two.txt'];
+    const buffers = E.buffers.slice();
+    try {
+      await keys('SPC p f');
+      assert.match(E.mini.prompt, /^Find file/);
+      const publish = await started.promise;
+      await feed([...'probe']);
+      assert.equal(E.minibuf.text, 'probe');
+      assert.deepEqual(Ed.miniCandidates(), []);
+      publish(names, names.length);
+      await setImmediate();
+      assert.deepEqual(Ed.miniCandidates(), names);
+      assert.equal(preview()?.buffer.text, `excerpt for ${names[0]}`);
+      await keys('C-n');
+      await setImmediate();
+      assert.equal(preview()?.buffer.text, `excerpt for ${names[1]}`);
+      assert.deepEqual(E.buffers, buffers, 'preview does not visit files');
+      await keys('C-g');
+      assert.ok(cancelled);
+      publish(['late-probe.txt'], 3);
+      await setImmediate();
+      assert.equal(E.mini, null);
+      assert.equal(preview(), null);
+      assert.equal(E.win, origin);
+    } finally {
+      if (E.mini) await keys('C-g');
+      inventory.resolve();
+      delete fs.projectFiles;
+      Object.assign(fs, original);
+      L.set('project-root', oldRoot);
+    }
+  });
+}
+
 test('interactive local file reads keep ordinary keys live and cannot replace a newer selection', async () => {
   const fs = host.files as typeof host.files & { readForVisit?: ReadForVisit };
   const snapshot = Promise.withResolvers<Snapshot>();

@@ -170,8 +170,10 @@ const files: EdHostFiles = {
   sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),
   readForVisit,
   async preview(name, register) {
-    const p = resolve(name), bytes = await fileIo<Uint8Array | null>(done => N.previewFile(p, done), register);
-    return bytes ? EdFileCodec.preview(bytes, bytes.length === 65536 && (N.stat(p)?.size ?? 0) > bytes.length) : null;
+    const bytes = await fileIo<Uint8Array | null>(done => N.previewFile(resolve(name), done), register);
+    if (!bytes) return null;
+    const capped = bytes.length > 65536;
+    return EdFileCodec.preview(capped ? bytes.subarray(0, 65536) : bytes, capped);
   },
   projectFiles(root, publish, register) {
     return fileIo<void>((done, fail) => N.inventoryFiles(root === null ? CWD : resolve(root), root === null, (names, count) => {

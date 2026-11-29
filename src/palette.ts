@@ -110,10 +110,10 @@ function previewWindow(frame: EdFrameState, origin: EdWindow) {
   };
 }
 
-L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), project files (f:), Brain notes (n:), tasks (t:) and commands (c:).', async () => {
+async function choosePalette(projectOnly: boolean, brain?: typeof globalThis.EdBrainPicker): Promise<Pick | null> {
   const owner = E.frame, frame = owner || E.implicit, origin = frame.sel;
-  if (!origin) return false;
-  const preview = previewWindow(frame, origin), files = Ed.host.files, brain = globalThis.EdBrainPicker;
+  if (!origin) return null;
+  const preview = previewWindow(frame, origin), files = Ed.host.files;
   const remote = Ed.hooks.remoteFiles, root = Stack.projectDirectory(origin.buffer);
   const remoteRoot = remote?.isPath(root) ? root : null;
   let cancelPreview: (() => void) | undefined, projectJob: EdJob<void> | undefined;
@@ -127,7 +127,7 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
   }
   for (const b of E.buffers) {
     if (b.file) openFiles.set(b.file, b);
-    if (b.name.startsWith(' ')) continue;
+    if (projectOnly || b.name.startsWith(' ')) continue;
     const name = b.name;
     add(`b:${name}`, { kind: 'b', label: name, buffer: b });
   }
@@ -143,15 +143,18 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
           .then(text => current() && text !== null ? textPreview(label, text) : null);
       }
       if (files) {
-        const real = files.truename(name);
-        if (!canonical) {
-          canonical = new Map();
-          for (const [path, buffer] of openFiles) {
-            if (!buffer.shared && !remote?.isPath(path)) canonical.set(files.truename(path), buffer);
+        // Native previews already resolve paths off-thread. Don't stat or canonicalize on highlight.
+        if (!projectOnly || !files.projectFiles) {
+          const real = files.truename(name);
+          if (!canonical) {
+            canonical = new Map();
+            for (const [path, buffer] of openFiles) {
+              if (!buffer.shared && !remote?.isPath(path)) canonical.set(files.truename(path), buffer);
+            }
           }
+          const open = canonical.get(real);
+          if (open) return live(open);
         }
-        const open = canonical.get(real);
-        if (open) return live(open);
         return files.preview(name, cancel => { if (current()) cancelPreview = cancel; else cancel(); })
           .then(text => current() && text !== null ? textPreview(label, text) : null);
       }
@@ -166,15 +169,17 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     } catch { return null; }
   }
   function addFile(kind: 'r' | 'f', file: string) {
-    add(`${kind}:${file}`, { kind, label: Stack.displayPath(file), file });
+    add(projectOnly ? file : `${kind}:${file}`, { kind, label: Stack.displayPath(file), file });
   }
-  for (const name of Ed.hooks.recentVisits?.() ?? []) addFile('r', name);
-  for (const name of Ed.commandNames()) add(`c:${name}`, { kind: 'c', label: name });
-  let all = KINDS.flatMap(kind => groups[kind]);
+  if (!projectOnly) {
+    for (const name of Ed.hooks.recentVisits?.() ?? []) addFile('r', name);
+    for (const name of Ed.commandNames()) add(`c:${name}`, { kind: 'c', label: name });
+  }
+  let all = projectOnly ? [] : KINDS.flatMap(kind => groups[kind]);
   const complete = (input: string) => {
     const pick = picks.get(input);
     if (pick) return pick.exact ??= [input]; // TAB and history can round-trip the candidate key.
-    const kind = kindOf(input);
+    const kind = projectOnly ? 'f' : kindOf(input);
     return kind ? groups[kind] : all;
   };
 
@@ -242,7 +247,7 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     refresh();
   }
   function refresh() {
-    all = KINDS.flatMap(kind => groups[kind]);
+    if (!projectOnly) all = KINDS.flatMap(kind => groups[kind]);
     Ed.refreshMini();
   }
   let refreshTimer: number | undefined;
@@ -282,9 +287,10 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     }, 120);
   }
   const opts: EdMiniOpts = {
-    kind: 'command-palette', require: true, listOrder: true, query: input => picks.has(input) ? '' : queryOf(input),
+    kind: projectOnly ? 'file' : 'command-palette', require: true, listOrder: true,
+    query: input => picks.has(input) ? '' : projectOnly ? input : queryOf(input),
     label: key => picks.get(key)!.label,
-    group: key => KINDS.indexOf(picks.get(key)!.kind),
+    group: projectOnly ? undefined : key => KINDS.indexOf(picks.get(key)!.kind),
     annotate: key => {
       const pick = picks.get(key)!;
       let why = '';
@@ -295,7 +301,7 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
         case 'n': case 't': why = pick.row.annotation; break;
         case 'c': why = Ed.annotateCommand(pick.label); break;
       }
-      return KIND_LABEL[pick.kind] + (why ? '  ' + why : '');
+      return projectOnly ? why : KIND_LABEL[pick.kind] + (why ? '  ' + why : '');
     },
     onChange, onSelect,
     onExit: () => {
@@ -305,14 +311,15 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
       Ed.withFrame(frame, preview.clear);
     },
   };
-  const answer = Ed.readMini('Palette (b:/r:/f:/c:/n:/t:) ', '', complete, opts);
+  const prompt = projectOnly ? `Find file${root ? ' in ' + Stack.displayPath(root) : ''}: ` : 'Palette (b:/r:/f:/c:/n:/t:) ';
+  const answer = Ed.readMini(prompt, '', complete, opts);
   if (brain && active()) void brain.search().then(rows => {
     if (!active()) return;
     recentBrain = rows;
     Ed.withFrame(frame, publishBrain);
   }, () => {});
   projectJob = Ed.jobs.start({
-    name: 'Palette project files', owner: remoteRoot ?? (files ? files.resolve(root ?? files.cwd) : root),
+    name: projectOnly ? 'Project files' : 'Palette project files', owner: remoteRoot ?? (files ? files.resolve(root ?? files.cwd) : root),
     kind: remoteRoot || (!files && Ed.sync?.started) ? 'network' : 'work', quiet: true,
   }, async ctx => {
     ctx.onCancel(discardFiles);
@@ -355,7 +362,19 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     if (active() && projectJob?.state !== 'cancelled' && !L.isQuit(error))
       Ed.withFrame(frame, () => { Ed.reportError(error); Ed.scheduleRender(); });
   });
-  const pick = picks.get(await answer)!;
+  return picks.get(await answer)!;
+}
+
+L.CMD('project-find-file', async () => {
+  const pick = await choosePalette(true);
+  if (pick?.kind !== 'f') return L.signal('user-error', 'No project file selected');
+  return [pick.file];
+}, 'FILE', 'Find a local or SSH project file with live preview (SPC p f).', ([file]: SchemeValue[]) => L.call('find-file', [file, true]));
+
+L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), project files (f:), Brain notes (n:), tasks (t:) and commands (c:).', async () => {
+  const brain = globalThis.EdBrainPicker;
+  const pick = await choosePalette(false, brain);
+  if (!pick) return false;
   switch (pick.kind) {
     case 'b': Ed.setWindowBuffer(pick.buffer); break;
     case 'r': case 'f': await Ed.visitInBackground(pick.file); break;

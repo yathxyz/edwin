@@ -2002,6 +2002,35 @@ fn draw_containing(t: &mut Pty, needle: &[u8]) -> String {
 }
 
 #[test]
+fn project_file_finder_previews_regular_files_and_skips_unsafe_descendants() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let d = workdir("project-file-finder");
+    let denied = d.join("denied");
+    std::fs::create_dir(&denied).unwrap();
+    std::fs::write(denied.join("hidden.txt"), "must not preview\n").unwrap();
+    std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0)).unwrap();
+    let unreadable = std::fs::read_dir(&denied).is_err();
+    symlink(".", d.join("again")).unwrap();
+    std::fs::write(d.join("00-alpha.txt"), "ALPHA EXCERPT\n").unwrap();
+    std::fs::write(d.join("01-beta.txt"), "BETA EXCERPT\n").unwrap();
+    std::fs::write(d.join("origin.txt"), "ORIGIN TEXT\n").unwrap();
+    let mut t = Pty::spawn(&d, &["origin.txt"], &[]);
+    t.ready().wait_for(0, b"ORIGIN TEXT");
+    t.keys_until(" pf", b"Find file:");
+    t.wait_for(0, b"ALPHA EXCERPT");
+    t.keys_until("\x0e", b"BETA EXCERPT");
+    assert!(!contains(&t.out, b"again/"));
+    if unreadable {
+        assert!(!contains(&t.out, b"hidden.txt"));
+    }
+    t.keys_until("\x07", b"Quit");
+    t.keys(":q!\r");
+    assert_eq!(t.exit(), 0);
+    std::fs::set_permissions(denied, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
 fn multiple_cursors_render_and_edit_in_the_terminal() {
     let d = workdir("multiple-cursors");
     std::fs::write(d.join("mc.txt"), "alpha beta\ngamma delta\nalpha omega\n").unwrap();
