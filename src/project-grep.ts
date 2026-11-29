@@ -1,10 +1,5 @@
+/// <reference path="./project-grep.d.ts" />
 /* Project search runs the same per-file scan on the editor and its workers. */
-type EdProjectGrepItem = { name: string; id?: string | number; text?: string; src: string; flags: string; max: number };
-type EdProjectGrepHit = { name: string; line: number; col: number; text: string };
-declare var EdProjectGrep: {
-  grepLines(name: string, text: string, src: string, flags: string, max: number): EdProjectGrepHit[];
-  projectGrepJob(args: EdProjectGrepItem, ctx: { buffer(id: string | number): unknown; progress(n: number): void }): EdProjectGrepHit[];
-};
 (function () {
 'use strict';
 /* One match per line (zero-based columns). Keep this pure for EdPool's source-based workers. */
