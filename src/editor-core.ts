@@ -1408,7 +1408,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
       if (k === MINI_RESUME) {
         const action = m.action;
         if (E.mini === m && action?.input === before) requestMiniAction(action.kind);
-      } else await dispatch(k);
+      } else if (typeof k !== 'string' || !opts.onKey?.(k)) await dispatch(k);
       if (owner.mini === m && mb.text !== before) {
         m.action = undefined; m.held = undefined;
         m.index = miniIndex0(opts, mb.text); m.scroll = 0;

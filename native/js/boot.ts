@@ -16,6 +16,7 @@ globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'direct';
 for (const f of FILES) N.load(f);
 N.load('brain-status');
+N.load('native/module-manager');
 const Ed = globalThis.Ed, L = globalThis.L;
 /* A remote edwind supplies Scheme code: don't let it initiate SSH from this machine. */
 if (!N.edwind()?.[0].startsWith('ssh://')) {

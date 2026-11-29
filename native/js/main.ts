@@ -46,6 +46,8 @@ when none answers edwinclient says so and exits with status 1. Notes under edwin
 buffers, shared with its other frames; every other file is this frame's own.
 ${LEAVE} edwind's init file is the one that runs.
 ` : `Usage: edwin [OPTION]... [+LINE] [FILE | DIR]...
+       edwin --module-install NAME | --module-update NAME [VERSION] | --module-remove NAME
+       edwin --module-list | --module-index-update
 Edit FILEs or browse DIRs in Edwin, in this terminal or in a window. ${windows ? 'Set $EDWIN_SOCKET to ssh://HOST/SOCKET to attach remotely.' : 'edwin never attaches to edwind; edwinclient does.'}
 
   -nw, -t, --no-window  use this terminal (the default)
@@ -58,6 +60,11 @@ ${windows ? `  --remote HOST:SOCKET  attach to edwind through SSH; FILEs are its
   +LINE, +           start on line LINE of the first file (+ alone: its last line)
   -                  edit what arrives on standard input
   -h, --help         show this text;  --version  show the version
+  --module-install NAME  approve and install a module from the index
+  --module-update NAME [VERSION]  approve an update (default: the indexed version)
+  --module-remove NAME   remove the module's managed versions
+  --module-list         list installed modules and local index entries
+  --module-index-update refresh the built-in index from the Edwin repository
 
 ${LEAVE} Your init file is ~/.config/edwin/init.scm.
 `;
@@ -112,8 +119,14 @@ function parseArgs(argv: string[]) {
   return o;
 }
 
+const argv = N.args();
+if (!client && argv[0]?.startsWith('--module-')) {
+  if (!globalThis.EdBooted) N.load('native/boot');
+  globalThis.EdNativeModules.cli(argv);
+  return;
+}
 let opts: MainOpts;
-try { opts = parseArgs(N.args()); } catch (e) { N.eprint(`${NAME}: ${e.message}\n`); N.exit(2); return; }
+try { opts = parseArgs(argv); } catch (e) { N.eprint(`${NAME}: ${e.message}\n`); N.exit(2); return; }
 if (opts.help) { N.print(USAGE); N.exit(0); return; }
 if (opts.version) { N.print(VERSION + '\n'); N.exit(0); return; }
 /* main.rs opened the initial connection before taking the terminal. */
