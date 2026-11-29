@@ -179,3 +179,50 @@ test('detached tabs drop loaded previews and rebuild only attachments that still
   `, false, {}, true);
   assert.deepEqual(JSON.parse(result), [2, [false, 0], 2, 2, [1], 0, 0, '![sample](sample.png)']);
 });
+
+test('multiple cursors show separately, select occurrences, and toggle on Alt+click', async t => {
+  const result = await inStandalonePage(t, `
+    const b = Ed.E.current;
+    b.text = 'alpha beta\\nalpha delta\\nalpha omega\\n'; b.pt = 0;
+    const send = (key, ctrlKey = false) => doc.activeElement.dispatchEvent(
+      new win.KeyboardEvent('keydown', { key, ctrlKey, bubbles: true, cancelable: true }));
+    send('c', true); send('m'); send('f'); await Ed.whenIdle();
+    const root = doc.querySelector('#windows');
+    const count = () => root.querySelectorAll('.cursor-secondary').length;
+    const first = [root.querySelectorAll('.cur:not(.ghost)').length, count(),
+      !!root.querySelectorAll('.ln')[0].querySelector('.rg'),
+      !!root.querySelectorAll('.ln')[1].querySelector('.rg'),
+      root.textContent.includes('2 cursors')];
+    const line = root.querySelectorAll('.ln')[2], rect = line.firstElementChild.getBoundingClientRect();
+    const toggle = () => line.dispatchEvent(new win.MouseEvent('mousedown', {
+      button: 0, altKey: true, clientX: rect.left + 1, clientY: rect.top + 2, bubbles: true, cancelable: true }));
+    const pt = b.pt;
+    toggle(); const added = count();
+    toggle(); const removed = count();
+    return JSON.stringify([first, added, removed, b.pt === pt]);
+  `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
+  assert.deepEqual(JSON.parse(result), [[1, 1, true, true, true], 2, 1, true]);
+});
+
+test('a secondary cursor reveals the source of a replacement image preview', async t => {
+  const result = await inStandalonePage(t, `
+    Ed.host.loadLocalImage = async () => ({ error: 'missing' });
+    const b = Ed.E.current, f = Ed.E.frame;
+    b.text = 'start\\n![sample](sample.png)\\nend';
+    f.setPoint(8);
+    win.L.call('image-display', [false, true]);
+    f.setPoint(0);
+    const renderLink = () => {
+      Ed.render();
+      const line = f.sel.view.querySelector('.ln[data-o="6"]');
+      return [!!line.querySelector('.inline-assets'), !!line.querySelector('.cursor-secondary'),
+        line.textContent.includes('sample.png')];
+    };
+    const replaced = renderLink();
+    win.L.call('add-cursor', [9]);
+    const revealed = renderLink();
+    win.L.call('remove-cursor', [9]);
+    return JSON.stringify([replaced, revealed, renderLink()]);
+  `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
+  assert.deepEqual(JSON.parse(result), [[true, false, false], [true, true, true], [true, false, false]]);
+});

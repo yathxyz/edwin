@@ -518,6 +518,102 @@ fn explicit_revert_and_save_coding_override_auto_detection() {
 }
 
 #[test]
+fn named_evil_writes_keep_the_format_and_save_the_visited_alias() {
+    let d = workdir("named-write");
+    let original = d.join("original.txt");
+    std::fs::write(&original, utf16_bom("one\r\n", true)).unwrap();
+    std::fs::hard_link(&original, d.join("alias.txt")).unwrap();
+    std::fs::write(d.join("binary.dat"), b"a\0\xff").unwrap();
+    let mut t = Pty::spawn(&d, &["original.txt"], &[]);
+    t.ready().keys("Ax").esc().keys(":w alias.txt\r");
+    t.wait_for(0, b"Wrote original.txt");
+    assert_eq!(std::fs::read(&original).unwrap(), utf16_bom("onex\r\n", true));
+    let from = t.out.len();
+    t.keys(":w copy.txt\r").wait_for(from, b"Wrote copy.txt");
+    assert_eq!(std::fs::read(d.join("copy.txt")).unwrap(), utf16_bom("onex\r\n", true));
+    let from = t.out.len();
+    t.keys(":e binary.dat\r").wait_for(from, b"Binary file opened read-only");
+    let from = t.out.len();
+    t.keys(":w ./binary.dat\r").wait_for(from, b"Buffer is read-only");
+    assert_eq!(std::fs::read(d.join("binary.dat")).unwrap(), b"a\0\xff");
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
+#[test]
+fn local_encoding_failure_does_not_touch_a_linked_target() {
+    use std::os::unix::fs::{symlink, MetadataExt};
+    let d = workdir("linked-encode-failure");
+    let target = d.join("target.txt");
+    let original = b"caf\xe9\r\n";
+    std::fs::write(&target, original).unwrap();
+    std::fs::hard_link(&target, d.join("hard.txt")).unwrap();
+    symlink("target.txt", d.join("soft.txt")).unwrap();
+    let inode = std::fs::metadata(&target).unwrap().ino();
+    for path in ["hard.txt", "soft.txt"] {
+        let mut t = Pty::spawn(&d, &[path], &[]);
+        t.resize(160, 24);
+        t.ready().keys("A€").esc().keys(":w\r");
+        t.wait_for(0, b"cannot be saved as Latin-1");
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+        assert_eq!(std::fs::metadata(d.join(path)).unwrap().ino(), inode);
+        assert_eq!(t.keys(":q!\r").exit(), 0);
+    }
+}
+
+#[test]
+fn ordinary_save_never_falls_back_to_an_in_place_write() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 { return; } // Root can create staging files in a 0555 directory.
+    let d = workdir("save-no-staging-permission");
+    let folder = d.join("locked");
+    let file = folder.join("note.txt");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&file, b"original\n").unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut t = Pty::spawn(&d, &["locked/note.txt"], &[]);
+    t.resize(160, 24);
+    t.ready().keys("Ax").esc().keys(":w\r");
+    t.wait_for(0, b"Permission denied");
+    assert_eq!(std::fs::read(&file).unwrap(), b"original\n");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn local_plain_revert_reuses_only_the_unchanged_read_override() {
+    let d = workdir("local-read-coding");
+    let p = d.join("coding.txt");
+    let bytes = b"A\0B\0";
+    std::fs::write(&p, bytes).unwrap();
+    let mut t = Pty::spawn(&d, &["coding.txt"], &[]);
+    t.resize(160, 24);
+    t.ready().wait_for(0, b"Binary file opened read-only");
+    let from = t.out.len();
+    t.keys("\x1bxrevert-buffer-with-coding-system\r");
+    t.wait_for(from, b"Coding system:");
+    t.keys("utf-16le\r");
+    t.wait_for(from, b"reloaded");
+    let from = t.out.len();
+    t.keys(":(set-buffer-file-coding-system 'latin-1)\r");
+    t.keys("\x1bxrevert-buffer\r:w copy.txt\r").wait_for(from, b"Wrote copy.txt");
+    assert_eq!(std::fs::read(d.join("copy.txt")).unwrap(), bytes);
+    std::fs::write(&p, b"changed on disk").unwrap();
+    let from = t.out.len();
+    t.keys("\x1bxrevert-buffer\r").wait_for(from, b"changed on disk");
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
+#[test]
+fn ordinary_local_open_refuses_a_sparse_file_over_the_byte_limit() {
+    let d = workdir("native-size-cap");
+    let huge = std::fs::File::create(d.join("huge.txt")).unwrap();
+    huge.set_len(1024 * 1024 * 1024).unwrap();
+    let mut t = Pty::spawn(&d, &["huge.txt"], &[]);
+    t.ready().wait_for(0, b"file exceeds 33554432 bytes");
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
+#[test]
 fn session_restore_reads_only_bounded_regular_files() {
     let d = workdir("layout-regular");
     std::fs::create_dir_all(d.join("config/edwin")).unwrap();
@@ -728,6 +824,27 @@ fn non_utf8_argv_cwd_symlink_and_dired_paths_round_trip() {
     t.keys("A saved").esc().keys(":wq\r");
     assert_eq!(t.exit(), 0, "{:?}", tail(&t.out));
     assert_eq!(read(names.join(victim)), "listed byte name saved\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn multicursor_save_preserves_encoding_and_filename_bytes() {
+    let d = workdir("mc-coding");
+    let name = OsStr::from_bytes(b"mc-\xff.txt");
+    let similar = d.join("mc-�.txt");
+    std::fs::write(d.join(name), b"caf\xe9\r\nth\xe9\r\n").unwrap();
+    std::fs::write(&similar, "different file\n").unwrap();
+
+    let mut t = Pty::spawn_os(&d, OsStr::new(BIN), [name], &[]);
+    t.ready().take();
+    t.resize(132, 24);
+    t.keys("\x03mn"); // C-c m n
+    let draw = draw_containing(&mut t, b"2 cursors");
+    assert!(draw.contains("latin-1"));
+    t.keys("iX").esc().keys(":wq\r");
+    assert_eq!(t.exit(), 0, "{:?}", tail(&t.out));
+    assert_eq!(std::fs::read(d.join(name)).unwrap(), b"Xcaf\xe9\r\nXth\xe9\r\n");
+    assert_eq!(read(similar), "different file\n");
 }
 
 #[cfg(target_os = "linux")]
@@ -1231,6 +1348,92 @@ fn terminal_events_clipboard_mouse_paste_resize() {
         text.starts_with("alpha beta\ng") && text.contains("PASTE") && text.ends_with("delta\n"),
         "{text:?}"
     );
+}
+
+// The encoder writes each changed ASCII row as CUP followed by SGR runs. Read the
+// styles of those cells, ignoring the hardware cursor's final CUP.
+fn terminal_row_faces(screen: &str, row: usize) -> Vec<&str> {
+    let marker = format!("\x1b[{row};1H\x1b[0;");
+    let start = screen
+        .rfind(&marker)
+        .unwrap_or_else(|| panic!("row {row} not painted: {:?}", tail(screen.as_bytes())))
+        + marker.len()
+        - "0;".len();
+    screen[start..]
+        .split("\x1b[")
+        .map_while(|run| {
+            let (face, text) = run.split_once('m')?;
+            face.bytes()
+                .all(|c| c.is_ascii_digit() || c == b';')
+                .then_some((face, text))
+        })
+        .flat_map(|(face, text)| text.chars().map(move |_| face))
+        .collect()
+}
+
+fn draw_containing(t: &mut Pty, needle: &[u8]) -> String {
+    t.wait_for(0, needle);
+    let at = t.out.windows(needle.len()).rposition(|b| b == needle).unwrap();
+    t.wait_for(at, b"\x1b[?2026l");
+    String::from_utf8_lossy(&t.take()).into_owned()
+}
+
+#[test]
+fn multiple_cursors_render_and_edit_in_the_terminal() {
+    let d = workdir("multiple-cursors");
+    std::fs::write(d.join("mc.txt"), "alpha beta\ngamma delta\nalpha omega\n").unwrap();
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("init.scm"), "(set! display-line-numbers #f)").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "mc.txt"], &[("COLORTERM", "truecolor")]);
+    let before = String::from_utf8_lossy(&t.ready().take()).into_owned();
+    let main = "\x1b[1;1H\x1b[?25h";
+    assert!(before.contains(main));
+    let row2 = terminal_row_faces(&before, 2);
+    let row3 = terminal_row_faces(&before, 3);
+
+    t.keys("\x03mn"); // C-c m n
+    let added = draw_containing(&mut t, b"2 cursors");
+    assert!(added.contains(main), "the hardware cursor stays on the main point");
+    let added2 = terminal_row_faces(&added, 2);
+    assert_ne!(added2[0], row2[0], "secondary cursor paints its cell");
+    assert_eq!(added2[1], row2[1], "the cell beside it is unchanged");
+
+    let alt_click = "\x1b[<8;3;3M\x1b[<8;3;3m"; // Alt+left button, column 3, row 3
+    t.keys(alt_click);
+    let clicked = draw_containing(&mut t, b"3 cursors");
+    assert!(clicked.contains(main), "Alt+click does not move the main point");
+    let clicked3 = terminal_row_faces(&clicked, 3);
+    assert_ne!(clicked3[2], row3[2], "Alt+click paints the clicked cell");
+    assert_eq!(clicked3[3], row3[3]);
+    t.keys(alt_click);
+    let unclicked = draw_containing(&mut t, b"2 cursors");
+    assert_eq!(terminal_row_faces(&unclicked, 3), row3);
+
+    t.keys("\x07"); // C-g
+    let cleared = draw_containing(&mut t, b"\x1b[2;1H\x1b[0;");
+    assert!(!cleared.contains(" cursors"));
+    assert_eq!(terminal_row_faces(&cleared, 2), row2);
+
+    t.keys("\x03mf"); // C-c m f selects the two occurrences of "alpha"
+    let selected = draw_containing(&mut t, b"2 cursors");
+    assert!(selected.contains("\x1b[1;5H\x1b[?25h"));
+    let selected_main = terminal_row_faces(&selected, 1);
+    let selected_other = terminal_row_faces(&selected, 3);
+    assert_ne!(selected_main[1], terminal_row_faces(&before, 1)[1]);
+    assert_ne!(selected_other[1], row3[1]);
+    assert_eq!(selected_main[1], selected_other[1], "both use the region face");
+    assert_ne!(selected_other[4], selected_other[1], "secondary caret on the region");
+    assert_eq!(selected_other[6], row3[6], "outside the selection");
+
+    t.keys("cX").esc();
+    assert!(draw_containing(&mut t, b"NORMAL").contains("2 cursors"));
+    t.esc(); // Normal-state ESC collapses the cursors.
+    let escaped = draw_containing(&mut t, b"\x1b[3;1H\x1b[0;");
+    assert!(!escaped.contains(" cursors"));
+    t.keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(d.join("mc.txt")), "X beta\ngamma delta\nX omega\n");
 }
 
 #[test]
@@ -2124,12 +2327,14 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
     );
     t.ready();
     t.pump(500);
-    t.keys("Gotyped in the terminal").esc().keys(":w\r");
+    // Use an unambiguous Escape key sequence. With a bare ESC, a descheduled
+    // client can read it together with the colon and interpret them as Meta-:.
+    t.keys("Gotyped in the terminal\x1b[27u:w\r");
     t.pump(500);
-    t.keys(":e local.txt\r").keys("Aedited").esc().keys(":w\r");
+    t.keys(":e local.txt\r").keys("Aedited\x1b[27u:w\r");
     t.pump(300);
     // :wq on the note: edwind's save answers later, and the quit still goes through once it has.
-    t.keys(":b a.md\r").keys("Goand quit").esc().keys(":wq\r");
+    t.keys(":b a.md\r").keys("Goand quit\x1b[27u:wq\r");
     assert_eq!(t.exit(), 0);
     t.assert_final_leave(1);
     assert_eq!(read(d.join("local.txt")), "localedited\n");
@@ -2139,7 +2344,7 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
     let mut t = Pty::spawn_program(&d, &c, &["--socket", &socket, "./notes-link/b.md"], &[]);
     t.ready();
     t.pump(500);
-    t.keys("Gonot written").esc();
+    t.keys("Gonot written\x1b[27u");
     t.pump(300);
     std::fs::remove_file(&b).unwrap();
     std::fs::create_dir(&b).unwrap();

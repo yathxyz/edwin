@@ -1,6 +1,6 @@
 [package]
 name = "edwin"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 description = "Edwin on the desktop: the Edwin core on embedded V8, drawn as a model frame in a terminal (DT1) or a window (DT2)"
 license = "MIT"

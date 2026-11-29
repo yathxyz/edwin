@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Authority, PathError, canonicalFilePath, type AuthorityConfig } from './paths.mts';
-import { FileError, readText, writeAtomic, type TextFile } from './files.mts';
+import { readText, withRegularRead, writeAtomic, type TextFile, type TextReadOptions } from './files.mts';
 
 export class ProtectedFileError extends PathError {
   constructor() { super('refused_path', 'Private file: access refused'); }
@@ -29,8 +29,7 @@ export function checkProtected(files: FileExclusions, file: string, fd?: number)
 }
 
 export function readProtected<T>(files: FileExclusions, file: string, use: (fd: number) => T): T {
-  const fd = fs.openSync(file, 'r');
-  try { checkProtected(files, file, fd); return use(fd); } finally { fs.closeSync(fd); }
+  return withRegularRead(file, fd => { checkProtected(files, file, fd); return use(fd); }, true);
 }
 
 function protectedFile(file: string | undefined, setting: string): string {
@@ -65,12 +64,8 @@ export class AgentAuthority extends Authority {
   checkNamed(file: string): void { checkProtected(this.exclusions, file); }
   withRead<T>(file: string, use: (fd: number) => T): T { return readProtected(this.exclusions, file, use); }
 
-  readText(file: string, coding?: EdFileCoding, known?: TextFile['disk']): TextFile {
-    try { return this.withRead(file, fd => readText(file, fd, coding, known)); }
-    catch (e) {
-      if (e instanceof FileError || e instanceof PathError || !e.code) throw e;
-      throw new FileError(e.code === 'ENOENT' ? 'no_buffer' : 'refused_path', `${file}: ${e.code}`);
-    }
+  readText(file: string, opts?: Omit<TextReadOptions, 'check'>): TextFile {
+    return readText(file, { ...opts, check: fd => checkProtected(this.exclusions, file, fd) });
   }
 }
 

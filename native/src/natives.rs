@@ -211,29 +211,19 @@ fn now(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv
     rv.set(v8::Number::new(scope, ms).into());
 }
 
-fn read_file_data(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Error;
+const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
-    let check = |meta: &std::fs::Metadata| {
-        if meta.is_file() {
-            Ok(())
-        } else {
-            Err(Error::other(if meta.is_dir() { "is a directory" } else { "not a regular file" }))
-        }
-    };
-    check(&std::fs::metadata(path)?)?;
-    let mut file = sys::open_for_read(path, true)?;
-    let meta = file.metadata()?;
-    check(&meta)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(usize::try_from(meta.len()).map_err(Error::other)?).map_err(Error::other)?;
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+fn open_file_for_read(path: &Path) -> std::io::Result<std::fs::File> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other(if meta.is_dir() { "is a directory" } else { "not a regular file" }));
+    }
+    sys::open_for_read(path, true)
 }
 
 fn read_file(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let Some(path) = arg_os(scope, &args, 0) else { return };
-    match read_file_data(Path::new(&path)) {
+    match open_file_for_read(Path::new(&path)).and_then(|file| read_regular_bytes(&file, MAX_FILE_BYTES)) {
         Ok(bytes) => ret_str(scope, &mut rv, &String::from_utf8_lossy(&bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => rv.set_null(),
         Err(e) => throw(scope, &sys_msg(&e)),
@@ -242,8 +232,19 @@ fn read_file(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, m
 
 fn read_file_bytes(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let Some(path) = arg_os(scope, &args, 0) else { return };
-    match read_file_data(Path::new(&path)) {
-        Ok(bytes) => ret_bytes(scope, &mut rv, bytes),
+    let revision_requested = args.get(1).is_true();
+    let result = open_file_for_read(Path::new(&path)).and_then(|file| {
+        let bytes = read_regular_bytes(&file, MAX_FILE_BYTES)?;
+        let revision = revision_requested.then(|| sys::file_revision(&file)).transpose()?;
+        Ok((bytes, revision))
+    });
+    match result {
+        Ok((bytes, None)) => ret_bytes(scope, &mut rv, bytes),
+        Ok((bytes, Some(revision))) => {
+            let Some(bytes) = byte_array(scope, bytes) else { return throw(scope, "byte array too long for V8") };
+            let revision = v8::String::new(scope, &revision).unwrap();
+            rv.set(v8::Array::new_with_elements(scope, &[bytes.into(), revision.into()]).into());
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => rv.set_null(),
         Err(e) => throw(scope, &sys_msg(&e)),
     }
@@ -270,7 +271,7 @@ fn decode_utf8<'s>(
 }
 
 /// The byte limit is checked on the opened file and enforced even if its reported length is stale.
-pub(crate) fn read_regular_bytes(file: std::fs::File, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_regular_bytes(file: &std::fs::File, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind};
 
     let meta = file.metadata()?;
@@ -320,7 +321,7 @@ fn read_regular_file_bytes(
         }
         Err(e) => return throw(scope, &sys_msg(&e)),
     };
-    match read_regular_bytes(file, max as u64) {
+    match read_regular_bytes(&file, max as u64) {
         Ok(bytes) => ret_bytes(scope, &mut rv, bytes),
         Err(e) => throw(scope, &sys_msg(&e)),
     }
@@ -575,6 +576,12 @@ fn stat(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv
         Err(_) => rv.set(v8::null(scope).into()),
     }
 }
+fn same_file(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let Some(a) = arg_os(scope, &args, 0) else { return };
+    let Some(b) = arg_os(scope, &args, 1) else { return };
+    rv.set(v8::Boolean::new(scope, sys::same_file(Path::new(&a), Path::new(&b))).into());
+}
+
 /// The file's true name: the absolute path with every symbolic link resolved. For a file that does not exist
 /// yet, its directory's true name and its own name; null when the directory does not exist either.
 fn realpath(
@@ -706,21 +713,79 @@ fn copy_tree(
         throw(scope, &io_msg(&src, &e));
     }
 }
-/// Remove a directory: an empty one, or with a true second argument everything in it (links are removed,
-/// never followed).
-fn remove_dir(
+/// List the names from the same open directory whose identity we return for Dired deletion.
+fn tree_list(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
+    mut rv: v8::ReturnValue,
 ) {
     let Some(p) = arg_os(scope, &args, 0) else { return };
-    let r = if args.get(1).boolean_value(scope) {
-        std::fs::remove_dir_all(&p)
+    let path = Path::new(&p);
+    #[cfg(target_os = "linux")]
+    let pinned = if Path::new("/proc/self/fd").is_dir() {
+        match sys::dired_directory(path) {
+            Ok(dir) => Some(dir),
+            Err(e) => return throw(scope, &io_msg(&p, &e)),
+        }
     } else {
-        std::fs::remove_dir(&p)
+        None
     };
-    if let Err(e) = r {
-        throw(scope, &io_msg(&p, &e));
+    #[cfg(target_os = "linux")]
+    let (source, identity) = pinned.as_ref().map_or((path, None), |(_, anchor, id)| {
+        (anchor.as_path(), Some(id.as_str()))
+    });
+    #[cfg(not(target_os = "linux"))]
+    let (source, identity): (&Path, Option<&str>) = (path, None);
+    let entries = match std::fs::read_dir(source) {
+        Ok(entries) => entries,
+        Err(e) => return throw(scope, &io_msg(&p, &e)),
+    };
+    let names = v8::Array::new(scope, 0);
+    for (i, ent) in entries.flatten().enumerate() {
+        let Some(n) = os_string::to_js(scope, &ent.file_name()) else {
+            return throw(scope, "file name too long for V8");
+        };
+        names.set_index(scope, i as u32, n.into());
+    }
+    let o = v8::Object::new(scope);
+    set(scope, o, "names", names.into());
+    if let Some(id) = identity {
+        set_text(scope, o, "identity", id);
+    } else {
+        let none = v8::null(scope).into();
+        set(scope, o, "identity", none);
+    }
+    rv.set(o.into());
+}
+fn tree_remove(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let (Some(dir), Some(name)) = (arg_os(scope, &args, 0), arg_os(scope, &args, 2)) else { return };
+    let entry = Path::new(&name);
+    if entry.file_name() != Some(name.as_os_str()) {
+        return throw(scope, "Expected one directory entry name");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let id = arg_str(scope, &args, 1);
+        let recursive = args.get(3).boolean_value(scope);
+        match sys::dired_remove(Path::new(&dir), &id, entry, recursive) {
+            Ok((removed, id)) => {
+                let o = v8::Object::new(scope);
+                let value = v8::Boolean::new(scope, removed).into();
+                set(scope, o, "deleted", value);
+                set_text(scope, o, "identity", &id);
+                rv.set(o.into());
+            }
+            Err(e) => throw(scope, &io_msg(&dir, &e)),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (&dir, &mut rv);
+        throw(scope, "Descriptor-relative deletion is not supported on this platform");
     }
 }
 fn read_stdin(
@@ -1169,8 +1234,10 @@ macro_rules! natives {
             "load" load, "args" args, "print" print, "eprint" eprint, "env" env, "cwd" cwd, "now" now,
             "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat, "realpath" realpath, "readDir" read_dir,
             "previewFile" preview_file, "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
+            "sameFile" same_file,
             "decodeUtf8" decode_utf8, "encodeUtf8" encode_utf8,
-            "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree, "removeDir" remove_dir, "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
+            "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree,
+            "treeList" tree_list, "treeRemove" tree_remove, "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,
             "guiDraw" gui_draw, "guiAction" gui_action, "guiLoadImage" gui_load_image, "client" client, "edwind" edwind,

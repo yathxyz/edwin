@@ -1,4 +1,6 @@
 /* Lmacs primitives: the editor as seen from Lisp, plus the built-in commands and startup. */
+interface EdApi { pushKill(text: string): void }
+
 (function () {
 'use strict';
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E;
@@ -140,7 +142,7 @@ CMD('self-insert-command', '*p', 'N', 'Insert the character you typed, N times.'
   if (c === null || c === undefined) return false;
   Ed.insertText(cur(), c.repeat(Math.max(0, optNum(n, 1)))); return false;
 });
-CMD('clipboard-yank', '*', '', 'Insert text pasted from the system clipboard.', () => { const s = E.pasteText; if (s) { const b = cur(); b.mark = b.pt; Ed.insertText(b, s); E.killRing.unshift(s); } return false; });
+CMD('clipboard-yank', '*', '', 'Insert text pasted from the system clipboard.', () => { const s = E.pasteText; if (s) { const b = cur(); b.mark = b.pt; Ed.insertText(b, s); Ed.pushKill(s); } return false; });
 D('skip-chars-forward', 'STRING &optional LIM', 'Move forward over characters in STRING (a set like "a-z" or "^ \\n").', ([s, lim]) => skipChars(s, lim, 1));
 D('skip-chars-backward', 'STRING &optional LIM', 'Move backward over characters in STRING.', ([s, lim]) => skipChars(s, lim, -1));
 function skipChars(set: SchemeValue, lim: SchemeValue, dir: number) {
@@ -311,11 +313,18 @@ CMD('exchange-point-and-mark', '', '', 'Put the mark where point is and point wh
   const b = cur(); if (b.mark === null) signal('user-error', 'No mark set in this buffer');
   [b.pt, b.mark] = [b.mark!, b.pt]; b.markActive = true; E.keepMark = true; return false;
 });
-function toClipboard(s: string) { host.setClipboard(s); }
-D('kill-new', 'STRING', 'Make STRING the latest kill.', ([s]) => { E.killRing.unshift(str(s)); if (E.killRing.length > 60) E.killRing.pop(); E.killIdx = 0; toClipboard(s as string); return false; });
+Ed.pushKill = (text: string) => {
+  const ring = E.killRing, limit = 60;
+  if (ring.length >= limit) ring.length = limit - 1;
+  ring.unshift(text); E.killIdx = 0;
+};
+function toClipboard(s: string) { if (!globalThis.EdCursors?.secondary()) host.setClipboard(s); }
+D('kill-new', 'STRING', 'Make STRING the latest kill.', ([s]) => { const text = str(s); Ed.pushKill(text); toClipboard(text); return false; });
 D('kill-append', 'STRING BEFORE-P', 'Append STRING to the latest kill (prepend if BEFORE-P).', ([s, before]) => {
-  if (!E.killRing.length) E.killRing.unshift('');
-  E.killRing[0] = truthy(before) ? str(s) + E.killRing[0] : E.killRing[0] + str(s); toClipboard(E.killRing[0]); return false;
+  const text = str(s);
+  if (!E.killRing.length) Ed.pushKill(text);
+  else E.killRing[0] = truthy(before) ? text + E.killRing[0] : E.killRing[0] + text;
+  toClipboard(E.killRing[0]); return false;
 });
 D('current-kill', 'N', 'The Nth most recent kill.', ([n]) => { if (!E.killRing.length) signal('error', 'Kill ring is empty'); return E.killRing[((num(n) % E.killRing.length) + E.killRing.length) % E.killRing.length]; });
 CMD('kill-region', 'r', 'BEG END', 'Kill the text between BEG and END, saving it in the kill ring. Consecutive kills append.', ([s, e]) => {
@@ -342,11 +351,8 @@ function insertYank(text: string) {
   return false;
 }
 function yankText(text: string) {
-  if (E.killRing[0] !== text) {
-    E.killRing.unshift(text);
-    if (E.killRing.length > 60) E.killRing.pop();
-  }
-  E.killIdx = 0;
+  if (E.killRing[0] !== text) Ed.pushKill(text);
+  else E.killIdx = 0;
   return insertYank(text);
 }
 Ed.yankText = yankText;
@@ -360,7 +366,7 @@ CMD('yank', '*P', '&optional ARG', 'Insert the system clipboard or the most rece
     E.killIdx = truthy(a) && typeof a === 'number' ? a - 1 : 0;
     return insertYank(E.killRing[E.killIdx % E.killRing.length]);
   };
-  if (truthy(a) || !E.frame?.backend?.clipboard) return local();
+  if (truthy(a) || !E.frame?.backend?.clipboard || globalThis.EdCursors?.replaying()) return local();
   E.thisCommand = false; // A canceled read did not yank anything.
   return Ed.display.readClipboard('clipboard', text => text ? yankText(text) : local());
 });
@@ -368,7 +374,7 @@ CMD('yank-pop', '*p', '&optional N', 'Replace the text just yanked with an earli
   if (E.lastCommand !== intern('yank')) signal('user-error', 'Previous command was not a yank');
   const b = cur(), last = nativeYank;
   let s, e;
-  if (E.frame?.backend?.clipboard) {
+  if (E.frame?.backend?.clipboard && !globalThis.EdCursors?.replaying()) {
     if (!last || last.buffer !== b || last.ver !== b.ver) return signal('user-error', 'The last yank is no longer here');
     s = last.start; e = last.end;
   } else { s = Math.min(b.pt, b.mark!); e = Math.max(b.pt, b.mark!); }
@@ -562,7 +568,8 @@ CMD('execute-extended-command', async () => {
   E.keepPrefix = true;
   E.thisCommand = s; E.thisKeys = '';
   E.echo = '';
-  await Ed.callInteractively(s);
+  const invoke = () => Ed.callInteractively(s);
+  await (globalThis.EdCursors?.run(s, cur(), invoke) ?? invoke());
   const keys = Ed.whereIs(s);
   if (keys.length && !E.echo) Ed.message(`You can run the command ‘${name}’ with ${keys[0]}`);
   E.keepPrefix = false;
@@ -885,6 +892,8 @@ function fileCoding(value: SchemeValue): EdFileCoding {
   if (!coding) return signal('user-error', `Unknown file coding system: ${name}`);
   return coding;
 }
+// An explicit read override describes an observed disk revision, not the next save.
+const localReadCoding = new WeakMap<EdBuffer, EdReadCoding>();
 function revertFile(b: EdBuffer, coding?: EdFileCoding) {
   if (b.shared && Ed.hooks.revertShared) return Ed.hooks.revertShared(b, coding) as SchemeValue | Promise<unknown>;
   const name = b.file;
@@ -892,9 +901,13 @@ function revertFile(b: EdBuffer, coding?: EdFileCoding) {
   if (Ed.hooks.remoteFiles?.isPath(name)) return Ed.hooks.remoteFiles.revert(b, coding);
   try {
     if (host.files?.readDisk) {
-      const disk = host.files.readDisk(name, coding);
+      const known = localReadCoding.get(b);
+      const disk = host.files.readDisk(name, coding, known);
       if (!disk) return signal('file-error', `No such file: ${name}`);
-      Ed.installDiskFile(b, disk);
+      const { revision, ...file } = disk;
+      Ed.installDiskFile(b, file);
+      if (coding && revision !== undefined) localReadCoding.set(b, { coding, revision });
+      else if (revision !== known?.revision) localReadCoding.delete(b);
     } else {
       if (coding && coding !== 'utf-8') return signal('user-error', 'This host stores files as Unicode text, not disk bytes');
       Ed.resetLocalText(b, new globalThis.Rope(Ed.Store.get(name) ?? '')); Ed.markSaved(b);
@@ -938,6 +951,7 @@ function writeTo(b: EdBuffer, given: string) {
   b.fileCodingVersion = undefined;
   if (Ed.hooks.wrote) Ed.hooks.wrote(b, name);
   Ed.message(ok ? `Wrote ${fileLabel(name)}` : `Wrote ${name} (kept for this session only: browser storage is unavailable)`);
+  localReadCoding.delete(b);
 }
 CMD('save-buffer', async () => (cur().file || cur().brainNote || cur().brainBody ? [] : [await (Ed.hooks.readFileName?.('File to save in: ') ||
   Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))]),
@@ -967,6 +981,41 @@ CMD('write-file', async () => [await readFileName('Write file: ')], 'FILENAME', 
   };
   const r = writeTo(b, name);
   return r instanceof Promise ? r.then(finish) : finish();
+});
+
+D('write-region', 'START END FILENAME', 'Write the text from START to END to FILENAME. With both bounds #f, write the whole buffer.', ([s, e, f]) => {
+  const b = cur(), name = str(f), remote = Ed.hooks.remoteFiles;
+  if (b.fileFormat?.binary) return signal('buffer-read-only', b);
+  const from = s === false ? 0 : pos(b, s), to = e === false ? b.rope.length : pos(b, e);
+  const whole = from === 0 && to === b.rope.length, file = b.file;
+  const write = (visited: boolean) => {
+    if (visited) {
+      if (!whole) return signal('user-error', 'Cannot write only a region to the visited file');
+      const old = E.current; E.current = b;
+      try { return L.call('save-buffer', []); } finally { E.current = old; }
+    }
+    if (remote?.isPath(name)) return remote.writeRegion(name, b, from, to);
+    try { Ed.Store.set(name, b.rope.slice(from, to), whole ? b.fileFormat : undefined); }
+    catch (e) { return signal('file-error', `Cannot write ${name}: ${e && e.message ? e.message : e}`); }
+    Ed.message(`Wrote ${name}`); return false;
+  };
+  if (!file) return write(false);
+  if (file === name || (b.shared && b.id === name)) return write(true);
+  if (remote?.isPath(file)) return remote.isPath(name) ? remote.sameFile(file, name).then(write) : write(false);
+  if (remote?.isPath(name)) return write(false);
+  if (b.shared && Ed.hooks.saveShared) {
+    const target = host.files ? fileOf(name) : name;
+    if (!host.files || Ed.hooks.servedPath?.(target)) {
+      return Ed.sync.call({ cmd: 'visit-id', args: [target, b.id] }).then(reply => {
+        if (reply.error && reply.error.condition !== 'no_buffer')
+          return signal('file-error', reply.error.report || reply.error.condition);
+        return write(reply.value === true);
+      });
+    }
+    return write(false);
+  }
+  const files = host.files;
+  return write(!!files && (files.truename(file) === files.truename(name) || !!files.sameFile?.(file, name)));
 });
 D('file-exists-p', 'FILENAME', 'Non-nil if FILENAME exists. An SSH path returns an asynchronous result.', ([n]) => {
   const name = str(n), remote = Ed.hooks.remoteFiles;
@@ -1660,10 +1709,15 @@ function wire(f: EdFrame) {
     const w = Ed.windowAt(e.clientX, e.clientY);
     if (!w) return;
     if (w !== E.sel) { Ed.selectWindow(w); }
-    const p = Ed.posFromPoint(e.clientX, e.clientY, w);
+    const cursors = e.altKey && globalThis.EdCursors;
+    const p = Ed.posFromPoint(e.clientX, e.clientY, w, !!cursors);
     if (p === null) { Ed.render(); return; }
     const b = w.buffer;
     if (E.isearch) E.isearch = null;
+    if (cursors) {
+      dragFrom = null; dragWin = null;
+      cursors.toggle(w, p); Ed.render(); return;
+    }
     /* The hook gets the event too (modifier keys, the button); older two-argument hooks ignore it. */
     if (Ed.hooks.mouseDown) Ed.hooks.mouseDown(b, p, e);
     else { b.pt = p; b.markActive = false; }

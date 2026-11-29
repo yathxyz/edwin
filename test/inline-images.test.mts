@@ -69,6 +69,11 @@ test('replacement always reveals the editable source on the point line and follo
   Ed.render();
   assert.doesNotMatch(rowText(f), /file:local\.png/);
   assert.equal(f.lastModel.images[0].y, below - 1);
+  ev('(add-cursor 9)');
+  Ed.render();
+  assert.match(rowText(f), /file:local\.png/, 'a secondary cursor also reveals the editable source');
+  assert.equal(f.lastModel.images[0].y, below);
+  ev('(remove-cursor 9)');
   Ed.insertText(b, 0, 'new\n');
   f.setPoint(0);
   Ed.render();

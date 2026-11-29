@@ -104,7 +104,7 @@ fn open_image(path: &Path) -> Result<fs::File, String> {
 }
 
 fn read_image(path: &Path) -> Result<Vec<u8>, String> {
-    read_regular_bytes(open_image(path)?, MAX_BYTES).map_err(|e| {
+    read_regular_bytes(&open_image(path)?, MAX_BYTES).map_err(|e| {
         if e.kind() == io::ErrorKind::FileTooLarge { BYTE_LIMIT.into() } else { io_error(e) }
     })
 }

@@ -200,6 +200,20 @@ test('the disk codec round-trips BOMs, Latin-1, mixed newlines and binary bytes'
   assert.throws(() => EdFileCodec.encode('€', EdFileCodec.withCoding(undefined, 'latin-1')), /Latin-1/);
 });
 
+test('shared encoding cases distinguish structural binary signatures from similar text', () => {
+  const cases: { name: string; hex: string; text: string | null }[] =
+    JSON.parse(readFileSync(new URL('./fixtures/file-codec.json', import.meta.url), 'utf8'));
+  for (const { name, hex, text } of cases) {
+    const bytes = Buffer.from(hex, 'hex'), file = EdFileCodec.decode(bytes);
+    assert.equal(file.binary ? null : file.text, text, name);
+    assert.deepEqual(Buffer.from(EdFileCodec.encode(file.text, file)), bytes, name);
+    if (name === 'GIF version in prose' || name === 'PDF header in prose' || name === 'GIF trailer after logical screen') {
+      const explicit = EdFileCodec.decode(bytes, 'utf-8');
+      assert.deepEqual(explicit, file, name);
+    }
+  }
+});
+
 test('a slow frame open leaves the whole welcome deadline after hello', () => {
   let now = 0;
   const sent: string[] = [], errors: string[] = [], exits: number[] = [];
@@ -780,6 +794,24 @@ test('native GUI paste chooses the live clipboard, primary selection or explicit
     text.clipboard = 'insert yank';
     await keys('i C-y ESC');
     assert.equal(b.text, 'insert yank');
+
+    const multi = buffer('*clipboard with cursors*', 'ab\ncd\n');
+    L.call('add-cursor', [4]);
+    try {
+      const beforePut = reads.length;
+      await type('yiwp');
+      assert.equal(multi.text, 'aabb\nccdd\n', 'default put uses the cursor’s own yank');
+      assert.equal(reads.length, beforePut);
+
+      const beforePaste = reads.length;
+      text.clipboard = '!';
+      Ed.display.input(frame, { type: 'key', key: '<cmd:system-clipboard-yank>' });
+      await Ed.whenIdle();
+      assert.equal(multi.text, 'aa!bb\ncc!dd\n', 'explicit paste uses the same desktop text at both cursors');
+      assert.equal(reads.length, beforePaste + 1);
+    } finally {
+      await keys('C-g');
+    }
 
     let answer: unknown;
     L.CMD('native-clipboard-test-prompt', async () => [await Ed.readMini('Test: ')], 'TEXT', '', ([value]: unknown[]) => { answer = value; });

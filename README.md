@@ -40,7 +40,7 @@ are controlled by the terminal.
 
 - `M-x image-toggle-inline` toggles the Markdown `![alt](path)` or Org `[[file:…]]` image link at point.
   With a prefix argument it toggles the buffer's image links. `M-x image-display` shows an image link at
-  point or prompts for a path; with a prefix it replaces the source line except while point is on it.
+  point or prompts for a path; with a prefix it replaces the source line except while a cursor is on it.
   Scheme: `(image-display "path.png")`, `(image-display "path.jpg" #t)`, `(image-toggle-inline #t)`.
 - `M-x image-remove` removes previews on the current line, or all of this buffer's previews with a prefix.
   Previews follow the text, appear in every split showing that buffer, and stay in the requesting frame.
@@ -54,6 +54,33 @@ are controlled by the terminal.
   Browser grants last until the page closes; the page neither maps absolute paths nor fetches links.
   PNG and JPEG are limited to 16 MiB and 16 million pixels per image; unavailable or rejected images
   get a one-line note.
+
+## Multiple cursors
+
+The same keys work in Emacs and Evil. The solid cursor is the main one; the mode line counts
+the cursors in that window. Other windows on the same buffer have separate cursors.
+
+| Key | Action |
+| --- | --- |
+| `C-c m n` / `C-c m p` | Add a cursor on the next / previous line at the same column |
+| `C-c m f` / `C-c m b` | Select the next / previous occurrence of the word or active selection |
+| `C-c m a` | Select every occurrence |
+| `C-c m s` | Skip the current occurrence and select the next |
+| `C-c m l` | Add a cursor on each line of the active region |
+| `Alt`+left-click | Add or remove a secondary cursor at the clicked position |
+| `C-g` or Evil Normal `Esc` | Keep just the main cursor |
+
+Editing commands run at each cursor. Kills and unnamed Vim register contents are kept per
+cursor, so yanking puts each cursor's own text back. One undo reverts the whole edit and restores
+the cursor set. In Evil, occurrence selections open characterwise Visual state, and insert
+sessions and `.` repeat work across the set.
+Each cursor computes its edit against the same text. Overlapping deletions remove their union;
+nonrectangular unions of Visual blocks keep their individual rectangles so no extra text is selected.
+
+Scheme: `(cursors)` returns `(point mark active main)` entries, main first, with one-based
+positions. Use `(add-cursor point [mark])`, `(remove-cursor point)`, or `(for-each-cursor thunk)`.
+A custom command that acts on the editor rather than at point can set its `multiple-cursors`
+procedure property to the symbol `once`.
 
 ## Tabs and saved layouts
 
@@ -143,7 +170,9 @@ tab setting as `SPC p p`.
 `edwin -g DIR`, and in a daemon client with `edwinclient DIR` or `edwinclient -c DIR`.
 `RET` opens the entry at point, `-` or `^` goes up, and `f` prompts for a filter (enter an
 empty filter to clear it). `+` creates a directory; `d` marks entries for deletion and `x`
-asks before deleting them. `find-file` starts in the listed directory. The palette's file
+asks before deleting them; Edwin refuses a stale listing if the directory was replaced.
+On hosts without safe directory-relative deletion, Dired refuses the operation.
+`find-file` starts in the listed directory and uses the same file backend. The palette's file
 source and project search also start there unless a project root is configured.
 
 ## File encodings
@@ -152,10 +181,15 @@ Edwin recognizes UTF-8 and UTF-8/UTF-16 byte-order marks. Otherwise it opens mal
 UTF-8 as Latin-1, one character per byte. It writes back the buffer's encoding, BOM, and
 line endings; mixed LF/CRLF endings are kept verbatim. Non-default encodings appear in the
 mode line. NUL-containing data and recognized binary formats open read-only in a byte view.
-`M-x revert-buffer-with-coding-system` rereads the file with a chosen encoding;
+`M-x revert-buffer-with-coding-system` rereads the file with a chosen encoding. Plain
+`revert-buffer` keeps that override as long as the on-disk revision has not changed.
 `M-x set-buffer-file-coding-system` changes the next save. Choices are `utf-8`, `utf-8-bom`,
 `utf-16le`, `utf-16be`, and `latin-1`. The UTF-16 save choices write a BOM. Saving as Latin-1
 refuses characters outside that encoding instead of replacing them.
+Named `:w` copies preserve the format; a name for the visited file uses the normal save path.
+Local saves stage regular single-link files beside the original before replacing it. A symlink
+or hard link is written in place, only after encoding succeeds. Desktop and daemon file visits
+refuse non-regular files and files larger than 32 MiB.
 
 On Linux the desktop editor and the SSH file backend preserve non-UTF-8 path bytes. The Node
 daemon skips names its filesystem authorization cannot represent and notes the omission in listings.
@@ -168,7 +202,9 @@ In desktop Edwin, use `C-x C-f`, `SPC f f` or `:e` with `/ssh:host:/absolute/pat
 your local editor; it does not require edwind on the other host. A directory opens Dired with
 or without a trailing slash. `C-x C-f` offers names from the remote directory. To replace a prefilled
 local directory in that prompt, clear it or type a second `/` before `ssh:`. `SPC p g` searches the
-remote directory tree (saved text, Python regular expressions); `SPC p f` completes remote filenames.
+remote directory tree using Python regular expressions and the same automatic decoding as an SSH
+file visit. It searches saved text, skipping binary files and files larger than 64 MiB.
+`SPC p f` completes remote filenames.
 
 Edwin uses the system OpenSSH client (`ssh.exe` on Windows) and the user's SSH config and agent.
 The remote system needs a POSIX login shell and `python3` (3.8 or later). Edwin sends a helper with
