@@ -1,8 +1,8 @@
-//! Drawing a model with wgpu: one pipeline, one instanced quad per background run, glyph, line or cursor, in the
-//! order they stack; glyphs come from an atlas texture filled as characters first appear.
+//! Drawing a model with wgpu: one pipeline and one instanced quad per background run, glyph, image, line or
+//! cursor, in stacking order. Glyphs share an atlas; inline images bind their own textures.
 
 use super::fades::Fades;
-use super::model::{self, cells, Model, Rgba};
+use super::model::{self, ImagePlacement, Model, Rgba};
 use super::motion::CursorFrame;
 use super::scroll::{Scroll, SCROLL_SLOTS};
 use super::text::{self, Text};
@@ -30,6 +30,7 @@ const TRAIL: u32 = 4;
 const SELECTION_IN: u32 = 5;
 const SELECTION_OUT: u32 = 6;
 const FOCUS: u32 = 7;
+const IMAGE: u32 = 8;
 const CURSOR_QUADS: usize = 5; // trail + four sides in a hollow cursor
 const CURSOR_CLIP_ONLY: u32 = 1 << 31;
 
@@ -64,7 +65,8 @@ struct Out {
   }
   var o: Out;
   o.p = vec4<f32>(px.x / g.screen.x * 2.0 - 1.0, 1.0 - px.y / g.screen.y * 2.0, 0.0, 1.0);
-  o.uv = (i.uv.xy + corner * i.uv.zw) / g.atlas;
+  o.uv = i.uv.xy + corner * i.uv.zw;
+  if (i.kind != 8u) { o.uv /= g.atlas; }
   o.color = i.color;
   // Background rectangles reuse the atlas coordinates for their starting colour.
   if (i.kind == 5u) { o.color = mix(i.uv, i.color, g.fades.x); }
@@ -78,6 +80,11 @@ struct Out {
   if (o.pane != 0u) {
     let clip = panes[o.pane - 1u].clip;
     if (any(o.p.xy < clip.xy) || any(o.p.xy >= clip.zw)) { discard; }
+  }
+  if (o.kind == 8u) {
+    // The stored pane bounds clip images even when the pane has no active scroll slot.
+    if (o.pane == 0u && (any(o.p.xy < o.color.xy) || any(o.p.xy >= o.color.zw))) { discard; }
+    return textureSampleLevel(tex, samp, o.uv, 0.0);
   }
   if (o.kind == 0u || o.kind >= 4u) { return o.color; }
   let t = textureSampleLevel(tex, samp, o.uv, 0.0);
@@ -114,16 +121,31 @@ struct Full;
 
 #[derive(Default)]
 struct Scene {
+    image_at: u32,
+    image_ids: Vec<u32>,
     len: u32,
     cursor_at: u32,
     cursor_width: u32,
 }
+
+struct ImageTexture {
+    bind: wgpu::BindGroup,
+    bytes: usize,
+    aspect: f32,
+}
+
+// Enough for all 64 entries in src/inline-images.ts without evicting a still-owned placement.
+const IMAGE_CACHE_BYTES: usize = 64 * 4 * (super::images::MAX_TEXTURE_DIMENSION as usize).pow(2);
 
 pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
+    image_sampler: wgpu::Sampler,
+    images: HashMap<u32, ImageTexture>,
+    image_bytes: usize,
     globals: wgpu::Buffer,
     scroll_poses: wgpu::Buffer,
     poses: Vec<[f32; 8]>,
@@ -147,6 +169,23 @@ fn to_linear(c: Rgba) -> Rgba {
         }
     };
     [f(c[0]), f(c[1]), f(c[2]), c[3]]
+}
+
+fn texture_bind(
+    device: &wgpu::Device, layout: &wgpu::BindGroupLayout, globals: &wgpu::Buffer,
+    scroll_poses: &wgpu::Buffer, texture: &wgpu::Texture, sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("edwin"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+            wgpu::BindGroupEntry { binding: 3, resource: scroll_poses.as_entire_binding() },
+        ],
+    })
 }
 
 impl Renderer {
@@ -228,28 +267,12 @@ impl Renderer {
                 },
             ],
         });
-        let view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("edwin"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: globals.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: scroll_poses.as_entire_binding(),
-                },
-            ],
+        let bind = texture_bind(&device, &layout, &globals, &scroll_poses, &atlas_tex, &sampler);
+        let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("inline image"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("edwin"),
@@ -296,6 +319,10 @@ impl Renderer {
             queue,
             pipeline,
             bind,
+            layout,
+            image_sampler,
+            images: HashMap::new(),
+            image_bytes: 0,
             globals,
             scroll_poses,
             poses: Vec::new(),
@@ -315,6 +342,73 @@ impl Renderer {
             size: n * std::mem::size_of::<Inst>() as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
+        })
+    }
+
+    pub(super) fn add_image(
+        &mut self, id: u32, (width, height): (u32, u32), aspect: f32, rgba: &[u8],
+    ) -> Result<(), &'static str> {
+        if rgba.len() > IMAGE_CACHE_BYTES - self.image_bytes {
+            return Err("Inline image cache is full");
+        }
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("inline image"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: if self.linear { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * width), rows_per_image: Some(height) },
+            size,
+        );
+        let bind = texture_bind(&self.device, &self.layout, &self.globals, &self.scroll_poses,
+            &texture, &self.image_sampler);
+        self.images.insert(id, ImageTexture { bind, bytes: rgba.len(), aspect });
+        self.image_bytes += rgba.len();
+        Ok(())
+    }
+
+    pub(super) fn release_image(&mut self, id: u32) -> bool {
+        let Some(image) = self.images.remove(&id) else { return false };
+        self.image_bytes -= image.bytes;
+        self.invalidate();
+        true
+    }
+
+    fn image_quad(
+        &self, image: &ImagePlacement, (cw, ch): (f32, f32), pad: f32,
+        [l, t, r, b]: [i32; 4], motion: u32, rows: std::ops::Range<i32>,
+    ) -> Option<Inst> {
+        let aspect = self.images.get(&image.id)?.aspect;
+        let width = (image.w as f32 * cw).min(image.h as f32 * ch * aspect);
+        let height = width / aspect;
+        let x = pad + image.x as f32 * cw;
+        let y = pad + image.y as f32 * ch;
+        let first = ((rows.start - image.y) as f32 * ch).max(0.0);
+        let last = ((rows.end - image.y) as f32 * ch).min(height);
+        if width <= 0.0 || last <= first {
+            return None;
+        }
+        Some(Inst {
+            pos: [x, y + first],
+            size: [width, last - first],
+            uv: [0.0, first / height, 1.0, (last - first) / height],
+            color: [pad + l as f32 * cw, pad + t as f32 * ch, pad + r as f32 * cw, pad + b as f32 * ch],
+            kind: IMAGE,
+            motion,
+            _pad: [0; 2],
         })
     }
 
@@ -460,25 +554,27 @@ impl Renderer {
                 } else {
                     0
                 } | if face.italic { text::ITALIC } else { 0 };
-                for (dx, s, cells_w) in cells(seg) {
-                    let x = seg.x + dx;
-                    let on_cursor = current && cursor.is_some_and(|c| c.x == x as i32 && c.y == y);
-                    if on_cursor {
-                        cursor_w = cells_w;
-                    }
-                    if s.trim().is_empty() {
-                        continue;
-                    }
-                    let (gx, gy) = at(x as f32, y as f32);
-                    let placed: Vec<text::Glyph> = text.shape(&s, style).to_vec();
-                    for g in placed {
+                let cursor_x = cursor
+                    .filter(|c| current && c.y == y)
+                    .and_then(|c| u32::try_from(c.x).ok())
+                    .and_then(|x| x.checked_sub(seg.x))
+                    .filter(|&x| x < seg.w);
+                let shaped = text.shape_segment(
+                    &seg.text, &seg.cw, seg.w, style, cursor_x, m.ligatures.unwrap_or(true),
+                );
+                if let Some(w) = shaped.cursor_w {
+                    cursor_w = w;
+                }
+                if !shaped.glyphs.is_empty() {
+                    let color = this.col(fg);
+                    for (i, g) in shaped.glyphs.iter().enumerate() {
                         if let Some(e) = this.glyph(text, g.key)? {
                             glyphs.push(Inst {
-                                pos: [gx + (g.x + e.left) as f32, gy + (g.y - e.top) as f32],
+                                pos: [sx + (g.x + e.left) as f32, sy + (g.y - e.top) as f32],
                                 size: [e.w as f32, e.h as f32],
                                 uv: [e.u as f32, e.v as f32, e.w as f32, e.h as f32],
-                                color: this.col(fg),
-                                kind: if e.color { COLOR } else if on_cursor { CURSOR_MASK } else { MASK },
+                                color,
+                                kind: if e.color { COLOR } else if shaped.cursor_glyphs.contains(&i) { CURSOR_MASK } else { MASK },
                                 motion: slot,
                                 _pad: [0; 2],
                             });
@@ -610,6 +706,25 @@ impl Renderer {
             }
         }
         let mut all = under;
+        let image_at = all.len() as u32;
+        let mut image_ids = Vec::new();
+        for image in &m.images {
+            let Some(pane) = m.windows.iter().find(|p| p.contains_text(image.x, image.y)) else { continue };
+            let bounds = [pane.x, pane.y, pane.x + pane.w, pane.y + pane.h - 1];
+            let motion = scroll.slot_at(image.x, image.y);
+            if let Some(quad) = self.image_quad(image, (cw, ch), pad, bounds, motion, bounds[1]..bounds[3]) {
+                all.push(quad);
+                image_ids.push(image.id);
+            }
+        }
+        for (i, pane) in scroll.panes.iter().enumerate() {
+            for saved in &pane.images {
+                if let Some(quad) = self.image_quad(&saved.image, (cw, ch), pad, pane.bounds, i as u32 + 1, saved.rows.clone()) {
+                    all.push(quad);
+                    image_ids.push(saved.image.id);
+                }
+            }
+        }
         let cursor_at = all.len() as u32;
         if cursor.is_some() {
             all.resize(all.len() + CURSOR_QUADS, bytemuck::Zeroable::zeroed());
@@ -618,7 +733,7 @@ impl Renderer {
         all.append(&mut over);
         all.append(&mut top);
         all.append(&mut top_glyphs);
-        let scene = Scene { len: all.len() as u32, cursor_at, cursor_width: cursor_w };
+        let scene = Scene { len: all.len() as u32, image_at, image_ids, cursor_at, cursor_width: cursor_w };
         Ok((all, scene))
     }
 
@@ -734,12 +849,27 @@ impl Renderer {
             });
             if n > 0 {
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.bind, &[]);
                 pass.set_vertex_buffer(
                     0,
                     self.insts.slice(..n * std::mem::size_of::<Inst>() as u64),
                 );
-                pass.draw(0..4, 0..n as u32);
+                if scene.image_ids.is_empty() {
+                    pass.set_bind_group(0, &self.bind, &[]);
+                    pass.draw(0..4, 0..scene.len);
+                } else {
+                    if scene.image_at != 0 {
+                        pass.set_bind_group(0, &self.bind, &[]);
+                        pass.draw(0..4, 0..scene.image_at);
+                    }
+                    for (i, id) in (scene.image_at..).zip(&scene.image_ids) {
+                        pass.set_bind_group(0, &self.images[id].bind, &[]);
+                        pass.draw(0..4, i..i + 1);
+                    }
+                    if scene.cursor_at < scene.len {
+                        pass.set_bind_group(0, &self.bind, &[]);
+                        pass.draw(0..4, scene.cursor_at..scene.len);
+                    }
+                }
             }
         }
         self.queue.submit([enc.finish()]);

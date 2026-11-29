@@ -4,7 +4,7 @@
    drawn by native/src/gui). The window's events come back as JSON (__native.gui): keys arrive as the
    browser's keydown does, key and code and modifiers, and are named by the core's own Ed.keyName, so a key means
    in the window what it means on the page; text from an input method arrives whole; mouse, focus and resize
-   are display.ts's input events already. Clipboard replies resolve pending reads without touching input. */
+   are display.ts's input events already. Clipboard and image replies resolve pending reads without touching input. */
 (function () {
 'use strict';
 const N = globalThis.__n;
@@ -12,6 +12,7 @@ const N = globalThis.__n;
    dropped file, or a display event. */
 type GuiWindowEvent = ({ type: 'key' } & Parameters<EdGuiApi['keydown']>[0]) | { type: 'text'; text?: unknown } | { type: 'close' } | { type: 'drop'; path?: unknown }
   | { type: 'clipboard'; id: number; text: string | null }
+  | { type: 'image'; request: number; result: EdInlineImageLoadResult }
   | { type: 'zoom'; steps: number }
   | (Extract<EdDisplayEvent, { type: 'mouse' | 'resize' }> & { grid: number })
   | Exclude<EdDisplayEvent, { type: 'key' | 'mouse' | 'resize' }>;
@@ -58,6 +59,19 @@ const clipboard: EdDisplayClipboard = {
   write: (selection, text) => N.guiAction(selection, text),
 };
 
+let imageRequest = 0;
+const imageReads = new Map<number, (result: EdInlineImageLoadResult) => void>();
+
+function loadImage(path: string): Promise<EdInlineImageLoadResult> {
+  const { promise, resolve } = Promise.withResolvers<EdInlineImageLoadResult>();
+  const request = ++imageRequest;
+  const finish = (result: EdInlineImageLoadResult) => { imageReads.delete(request); resolve(result); };
+  imageReads.set(request, finish);
+  try { N.guiAction('image-load', JSON.stringify([request, path])); }
+  catch (e) { finish({ error: String(e) }); }
+  return promise;
+}
+
 const FONT_SIZE_KEY = 'edwin:gui-font-size';
 function fontPixels(px: number) { return Math.max(6, Math.min(72, px)); }
 
@@ -83,6 +97,8 @@ function screen(): EdGuiScreen {
     backend: {
       tty: false, gui: true,
       clipboard: { ...clipboard, primary: launch?.primarySelection === true },
+      loadImage,
+      releaseImage: id => N.guiAction('image-release', String(id)),
       fontScale: {
         get current() { return fitting(requested); },
         get baseline() { return baseline; },
@@ -168,6 +184,7 @@ function handle(json: string, frame: EdFrame, on: { close(): void; drop(path: st
       if (ev.grid === N.guiSize()?.grid) D.input(frame, ev);
       return;
     case 'clipboard': clipboardReads.get(ev.id)?.(typeof ev.text === 'string' ? ev.text : null); return;
+    case 'image': imageReads.get(ev.request)?.(ev.result); return;
     case 'close': D.cancelClipboard(frame); on.close(); return;
     case 'drop': on.drop(String(ev.path)); return;
     default: D.input(frame, ev);

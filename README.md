@@ -28,6 +28,25 @@ See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revis
 
 Native desktop Edwin can load trusted C and Rust modules at runtime. See [native modules](docs/modules.md).
 
+## Graphical display
+
+The native window and browser use the selected font's programming ligatures by default. To disable them,
+use `M-x toggle-ligatures` or put `(set-ligatures! #f)` in your init. The terminal's font and ligatures
+are controlled by the terminal.
+
+- `M-x image-toggle-inline` toggles the Markdown `![alt](path)` or Org `[[file:…]]` image link at point.
+  With a prefix argument it toggles the buffer's image links. `M-x image-display` shows an image link at
+  point or prompts for a path; with a prefix it replaces the source line except while point is on it.
+  Scheme: `(image-display "path.png")`, `(image-display "path.jpg" #t)`, `(image-toggle-inline #t)`.
+- `M-x image-remove` removes previews on the current line, or all of this buffer's previews with a prefix.
+  Previews follow the text, appear in every split showing that buffer, and stay in the requesting frame.
+  They don't modify the buffer or travel through edwind.
+- Paths are local to the client, relative to the document when it has a file name. In the browser, first
+  run `M-x inline-image-grant-file` to select a file or `M-x inline-image-grant-directory` to grant the
+  document's directory (where the browser supports a directory picker). Grants last until the page
+  closes. No link triggers a network request. PNG and JPEG are limited to 16 MiB and 16 million pixels
+  per image; unavailable or rejected images get a one-line note.
+
 ## Tabs and saved layouts
 
 A tab is a set of split windows with its own selected window, buffer history, and window undo/redo.
