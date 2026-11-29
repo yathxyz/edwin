@@ -1,32 +1,10 @@
+/// <reference path="./fuzzy.d.ts" />
 /* Minibuffer scoring, shared by the owner and all three worker transports. Offsets are UTF-16,
    like the editor's other display runs. All terms must match, but they need not be in order. */
-interface FuzzyList {
-  labels: string[];
-  keys?: string[];
-  groups?: Int32Array;
-}
-interface FuzzyQuery {
-  query: string;
-  usage?: Record<string, number>;
-  def?: string;
-  sourceOrder?: boolean;
-  exact?: string;
-}
-type FuzzySpan = [number, number];
-interface FuzzyTerm { word: string; chars: string[]; fold: boolean }
-interface FuzzyJobCtx { state: Map<string, unknown> }
-interface FuzzyWorkerList { list: FuzzyList; lower?: string[] }
-declare var EdFuzzy: {
-  rank(list: FuzzyList, opts: FuzzyQuery): Int32Array;
-  marks(text: string, query: string): FuzzySpan[];
-  listJob(args: { key: number; list: FuzzyList }, ctx: FuzzyJobCtx): boolean;
-  unlistJob(args: { key: number }, ctx: FuzzyJobCtx): boolean;
-  rankJob(args: FuzzyQuery & { key: number }, ctx: FuzzyJobCtx): Int32Array;
-  deps: Function[];
-};
-
 (function () {
 'use strict';
+interface FuzzyTerm { word: string; chars: string[]; fold: boolean }
+interface FuzzyWorkerList { list: FuzzyList; lower?: string[] }
 
 function fuzzyTerms(query: string): FuzzyTerm[] {
   return query.trim().split(/\s+/u).filter(Boolean).map(word => ({ word, chars: [...word], fold: word === word.toLowerCase() }));

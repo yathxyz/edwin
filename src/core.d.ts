@@ -1,3 +1,4 @@
+/// <reference path="./fuzzy.d.ts" />
 /* Edwin's shared types: the model the core files (src/*.ts) and desktop Edwin (native/js/*.ts)
    hand each other, and the globals one file sets and the next reads.
 

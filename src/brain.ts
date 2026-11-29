@@ -220,9 +220,8 @@ function labelRows(rows: BrainRow[]) {
 const annotation = (r: BrainRow | undefined) => (!r ? '' : r.kind.padEnd(10) + ' ' + (r.kind === 'note' ? (r.path || '') + (r.alias ? `  → ${oneLine(r.title)}` : '') : tagText(r.tags)));
 /* Typing pauses this long before brain is asked again. */
 const DEBOUNCE_MS = 120;
-/* Fuzzy-rank the initial names and any extra names Brain finds for the current query. A
-   late reply cannot change the current selection. If RET beats the reply and no local name
-   was selected, make one final request for the input. */
+/* Fuzzy-rank recent names and any extra names Brain finds. When RET beats the reply, an
+   exact remote title takes precedence over the automatically highlighted fuzzy choice. */
 async function readNode(prompt: string, initial: string): Promise<{ row: BrainRow | null; text: string }> {
   const seed = await titles(initial);
   let shown = labelRows(seed), answered = initial, typed = initial, timer = 0;
@@ -253,13 +252,21 @@ async function readNode(prompt: string, initial: string): Promise<{ row: BrainRo
       });
     }, DEBOUNCE_MS);
   };
-  let text: string;
-  try { text = await Ed.readMini(prompt, initial, () => shown.labels, { kind: 'brain-node', keepOrder: true, annotate: l => annotation(shown.by.get(l)), onChange }); }
+  let text: string, moved = false;
+  try {
+    text = await Ed.readMini(prompt, initial, () => shown.labels, {
+      kind: 'brain-node', keepOrder: true, query: t => t.toLowerCase(), annotate: l => annotation(shown.by.get(l)),
+      onChange, onSelect: c => { moved = c !== null && (E.mini?.index ?? 0) > 0; },
+    });
+  }
   finally { supersede(); }
   const selected = shown.by.get(text);
-  if (selected || current()) return { row: selected || (text.trim() ? await titled(text.trim()) : null), text: text.trim() };
-  const name = typed.trim(), rows = name ? await titles(name) : [];
-  return { row: named(rows, name) || rows[0] || null, text: name };
+  if (current() || (selected && moved)) return { row: selected || (text.trim() ? await titled(text.trim()) : null), text: text.trim() };
+  const name = typed.trim();
+  let rows: BrainRow[] = [];
+  try { if (name) rows = await titles(name); }
+  catch (e) { if (!selected) throw e; }
+  return { row: named(rows, name) || selected || rows[0] || null, text: name };
 }
 
 /* ---------- a node as a buffer ---------- */
