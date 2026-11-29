@@ -385,8 +385,9 @@ async function editBody(s: Status, item: Item) {
   const b = existingDraft ?? Ed.getBufferCreate(L.call('generate-new-buffer-name', [`*Brain body: ${cli.oneLine(n.title)}*`]) as string);
   if (!existingDraft) Ed.switchMajorMode(b, 'markdown-mode');
   if (b.text !== (n.body ?? '')) {
+    const point = b.pt;
     b.text = n.body ?? '';
-    b.pt = Math.min(b.pt, b.rope.length);
+    b.pt = Math.min(point, b.rope.length);
     b.undo = []; b.redo = [];
   }
   Ed.markSaved(b);

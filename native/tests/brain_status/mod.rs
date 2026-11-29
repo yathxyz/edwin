@@ -85,10 +85,10 @@ fn actions_confirm_argv_and_rollback_without_blocking_terminal_input() {
     argv(&dir, r#"["--json","task","set","--scheduled=none","--base-revision=5","--","alpha-id"]"#);
     action(&mut t, ":+focus -old\r", saved);
     argv(&dir, r#"["--json","task","set","--base-revision=6","--tag=focus","--untag=old","--","alpha-id"]"#);
-    action(&mut t, "e\x01\x0bRenamed task\r", saved);
+    action(&mut t, &format!("e{}Renamed task\r", "\x7f".repeat("Alpha next task".len())), saved);
     argv(&dir, r#"["--json","task","set","--title=Renamed task","--base-revision=7","--","alpha-id"]"#);
 
-    action(&mut t, "e\x01\x0bDenied edit\r", "[saving…]".as_bytes());
+    action(&mut t, &format!("e{}Denied edit\r", "\x7f".repeat("Renamed task".len())), "[saving…]".as_bytes());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !dir.join("write-started").exists() {
         assert!(std::time::Instant::now() < deadline, "fake Brain did not receive the write");
@@ -105,7 +105,7 @@ fn actions_confirm_argv_and_rollback_without_blocking_terminal_input() {
     assert!(row.contains("Renamed task") && row.contains(":focus:") && !row.contains("saving"), "{row}");
 
     action(&mut t, "b", b"Original task body");
-    t.keys("iChanged: ").esc();
+    t.keys("0iChanged: ").esc();
     action(&mut t, "\x18\x13", saved);
     argv(&dir, r#"["--json","task","set","--base-revision=8","--body-file=-","--","alpha-id"]"#);
     assert_eq!(read(dir.join("alpha-id.stdin")), "Changed: Original task body");
@@ -136,7 +136,7 @@ fn actions_confirm_argv_and_rollback_without_blocking_terminal_input() {
     action(&mut t, "\x18B", b"Recent note");
     go(&mut t, "Recent note");
     action(&mut t, "b", b"Original note body");
-    t.keys("iEdited: ").esc();
+    t.keys("0iEdited: ").esc();
     action(&mut t, "\x18\x13", saved);
     argv(&dir, r#"["--json","edit","--expect-revision=1","--body-file=-","--","note-id"]"#);
     assert_eq!(read(dir.join("note-id.stdin")), "Edited: Original note body");
