@@ -1323,7 +1323,7 @@ const histories = new Map<string, string[]>();
 function historyFor(kind?: string) { if (!kind) return E.history; let h = histories.get(kind); if (!h) { h = []; histories.set(kind, h); } return h; }
 /* Bounded per-kind usage, persisted by stack.ts. Usage boosts fuzzy scores, rather than
    making weak matches outrank strong ones unconditionally. */
-const prescient: EdApi['prescient'] = { tick: 0, kinds: Object.create(null), save: null, limit: 300 };
+const prescient: EdApi['prescient'] = { tick: 0, kinds: Object.create(null), save: null, limit: 300, bump: prescientBump };
 L.defvar('prescient-history-length', 100, 'How many of the last chosen candidates of each kind receive a recency bonus.');
 const histLen = () => Math.max(0, Number(L.get('prescient-history-length')) || 0);
 /* Candidate -> rank among the last prescient-history-length choices of table K (0 is the newest). */
@@ -1332,10 +1332,10 @@ function prescientRecency(k: Record<string, [number, number]>) {
   for (let i = 0; i < n; i++) out.set(keys[i], i);
   return out;
 }
-function prescientBump(kind: string, v: string) {
-  const k = Object.hasOwn(prescient.kinds, kind) ? prescient.kinds[kind] : (prescient.kinds[kind] = Object.create(null));
+function prescientBump(state: EdPrescientState, kind: string, v: string) {
+  const k = Object.hasOwn(state.kinds, kind) ? state.kinds[kind] : (state.kinds[kind] = Object.create(null));
   const e = Object.hasOwn(k, v) ? k[v] : (k[v] = [0, 0]);
-  e[0]++; e[1] = ++prescient.tick;
+  e[0]++; e[1] = ++state.tick;
   const keys = Object.keys(k);
   if (keys.length > prescient.limit) {
     /* Drop the least used and oldest entries outside the recent set first. */
@@ -1343,7 +1343,6 @@ function prescientBump(kind: string, v: string) {
     keys.sort((a, b) => Number(recent.has(a)) - Number(recent.has(b)) || k[a][0] - k[b][0] || k[a][1] - k[b][1]);
     for (const x of keys.slice(0, keys.length >> 2)) if (x !== v) delete k[x];
   }
-  if (prescient.save) prescient.save();
 }
 L.defvar('vertico-cycle', true, 'Non-#f lets the minibuffer highlight wrap from the last candidate to the first and back.');
 L.defvar('vertico-resize', true, 'Non-#f shrinks the candidate list to the candidates; #f keeps it vertico-count rows tall.');
@@ -1443,7 +1442,10 @@ function requestMiniAction(kind: EdMiniAction) {
   else if (m.completer) completeMiniCandidates(m, c);
 }
 function markUsed(m: EdMini, v: string) {
-  if (m.opts.kind) prescientBump(m.opts.kind, v);
+  if (m.opts.kind) {
+    prescientBump(prescient, m.opts.kind, v);
+    prescient.save?.(m.opts.kind, v);
+  }
 }
 /* RET: take the highlighted candidate; with none highlighted, the input itself. */
 function exitMini(inputOnly?: boolean) { requestMiniAction(inputOnly ? 'literal' : 'accept'); }

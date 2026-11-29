@@ -280,6 +280,45 @@ fn quit_leaves_terminal(name: &str, keys: &str) {
 }
 
 #[test]
+fn prescient_choices_merge_across_native_processes() {
+    let d = workdir("shared-prescient");
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let storage = state.join("storage.json");
+    std::fs::write(
+        &storage,
+        r#"{"edwin:prescient":"{\"tick\":0,\"kinds\":{}}"}"#,
+    )
+    .unwrap();
+    std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
+    let mut a = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    let mut b = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    let mut stale = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    a.ready();
+    b.ready();
+    stale.ready();
+    a.keys("\x1bxbeginning-of-buffer\r\x1bxbeginning-of-line\r");
+    b.keys("\x1bxend-of-buffer\r\x1bxbeginning-of-line\r");
+    a.send_raw(b"\x18\x03");
+    b.send_raw(b"\x18\x03");
+    assert_eq!(a.exit(), 0);
+    assert_eq!(b.exit(), 0);
+
+    // The third process opened storage before either update, then flushes only unrelated tables.
+    stale.keys("\x18\x03");
+    assert_eq!(stale.exit(), 0);
+    let saved = read(storage);
+    for (key, count) in [
+        ("beginning-of-buffer", 1),
+        ("end-of-buffer", 1),
+        ("beginning-of-line", 2),
+    ] {
+        assert!(saved.contains(&format!(r#"\"{key}\":[{count},"#)), "{saved}");
+    }
+    assert!(saved.contains(r#"\"tick\":4,"#), "{saved}");
+}
+
+#[test]
 fn c_x_c_c_leaves_terminal_silent() {
     quit_leaves_terminal("leave-c-x-c-c", "\x18\x03");
 }

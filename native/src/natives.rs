@@ -394,6 +394,31 @@ fn append_file(
         throw(scope, &io_msg(&p, &e));
     }
 }
+
+// Lock a sidecar, not storage.json: an atomic replacement changes the data file's inode.
+fn with_storage_lock(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let path = arg_str(scope, &args, 0);
+    let Ok(update) = v8::Local::<v8::Function>::try_from(args.get(1)) else {
+        return throw(scope, "storage update must be a function");
+    };
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path);
+    let lock = match lock.and_then(|file| file.lock().map(|()| file)) {
+        Ok(lock) => lock,
+        Err(e) => return throw(scope, &io_msg(&path, &e)),
+    };
+    let recv = v8::undefined(scope).into();
+    update.call(scope, recv, &[]);
+    drop(lock);
+}
 fn set(scope: &mut v8::HandleScope, o: v8::Local<v8::Object>, k: &str, v: v8::Local<v8::Value>) {
     let key = v8::String::new(scope, k).unwrap();
     o.set(scope, key.into(), v);
@@ -905,7 +930,8 @@ macro_rules! natives {
             "windows" windows, "workerCount" worker_count, "workerCreate" worker_create,
             "workerPost" worker_post, "workerTerminate" worker_terminate,
             "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load,
-            "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel
+            "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel,
+            "withStorageLock" with_storage_lock
         )
     };
 }

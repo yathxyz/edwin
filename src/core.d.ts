@@ -1149,6 +1149,7 @@ interface EdMini {
   rankLarge?: boolean;
   pending?: Promise<void> | null;
 }
+interface EdPrescientState { tick: number; kinds: Record<string, Record<string, [number, number]>> }
 /* E.isearch: an incremental search in progress. */
 interface EdIsearch {
   dir: number;
@@ -1585,7 +1586,7 @@ interface EdApi {
   markUsed(m: EdMini, v: string): void;
   histories: Map<string, string[]>;
   historyFor(kind?: string): string[];
-  prescient: { tick: number; kinds: Record<string, Record<string, [number, number]>>; save: (() => void) | null; limit: number };
+  prescient: EdPrescientState & { save: ((kind: string, key: string) => void) | null; bump(state: EdPrescientState, kind: string, key: string): void; limit: number };
   annotateCommand(name: string): string;
   annotateFunction(name: string): string;
   annotateVariable(name: string): string;
@@ -1737,6 +1738,7 @@ interface EdHostStorage {
   set(k: string, v: unknown): boolean;
   remove(k: string): void;
   keys(): string[];
+  update?(k: string, update: (value: string | null) => string): void | Promise<void>;
   /* native: write the storage file now, open it (init) */
   flush?(): void;
   open?(file: string): void;

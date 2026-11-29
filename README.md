@@ -53,6 +53,8 @@ recent files, `SPC p f` for project files, `SPC p g` for project regexp hits wit
 `find-file`). Space-separated terms can appear in any order; matching characters are
 highlighted, and past picks get a recency and frequency boost. `SPC p g` still reads a
 regexp for searching file contents before offering the fuzzy hit picker.
+With `prescient-persist-mode` on, saved picks are merged across tabs sharing browser storage
+or desktop processes sharing a state directory, so one editor cannot erase another's counts.
 
 Starting standalone Edwin without a file or piped input opens `*Edwin*`, with recent files and
 projects and, when available, today's Brain agenda. `RET` opens the current item, `1`–`9` open

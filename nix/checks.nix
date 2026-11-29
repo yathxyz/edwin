@@ -89,11 +89,18 @@ in
     "start-screen.test.mts"
   ];
 
-  # Native module fixtures and worker lifecycle regressions need V8, not the GUI or PTY suite.
+  # Native module, worker and storage regressions, without the GUI or the full PTY suite.
   edwin-native-modules = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin.overrideAttrs {
     cargoBuildNoDefaultFeatures = true;
     cargoCheckNoDefaultFeatures = true;
     cargoTestFlags = [ "--bin" "edwin" ];
+    checkPhase = ''
+      cargoCheckHook
+      preCheck=""
+      unset checkFlags
+      cargoTestFlags="--test terminal prescient_choices_merge_across_native_processes"
+      cargoCheckHook
+    '';
     postFixup = "";
   };
 
@@ -102,7 +109,7 @@ in
     export HOME=$TMPDIR
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
-    node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts
+    node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts ${edwin}/edwin/test/prescient-browser.test.mts
     touch $out
   '';
 
