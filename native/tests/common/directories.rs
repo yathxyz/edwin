@@ -46,6 +46,52 @@ fn directory_arguments_resolve_trailing_slashes_parent_and_symlinks() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn local_and_ssh_dired_refuse_deletion_from_a_stale_listing() {
+    for remote in [false, true] {
+        let d = workdir(if remote { "cli-dired-ssh-stale" } else { "cli-dired-stale" });
+        fs::create_dir(d.join("inbox")).unwrap();
+        fs::create_dir(d.join("archive")).unwrap();
+        fs::write(d.join("inbox/report.txt"), "visible copy\n").unwrap();
+        fs::write(d.join("archive/report.txt"), "not visible\n").unwrap();
+        let mut t = if remote {
+            fs::write(d.join("ssh.py"), include_str!("../fake-remote-ssh.py")).unwrap();
+            let arg = format!("/ssh:fake:{}/inbox", d.display());
+            Pty::spawn(&d, &[&arg], &[
+                ("EDWIN_SSH", &format!("python3 {}/ssh.py", d.display())),
+                ("EDWIN_FAKE_REMOTE", d.to_str().unwrap()),
+            ])
+        } else {
+            Pty::spawn(&d, &["inbox"], &[])
+        };
+        t.resize(160, 24);
+        t.ready().wait_for(0, b"report.txt");
+        let from = t.out.len();
+        t.keys("dx");
+        t.wait_for(from, b"Delete report.txt?");
+        fs::rename(d.join("inbox"), d.join("old")).unwrap();
+        symlink("archive", d.join("inbox")).unwrap();
+        let from = t.out.len();
+        t.keys("y");
+        t.wait_for(from, b"Listed directory changed");
+        assert_eq!(fs::read_to_string(d.join("archive/report.txt")).unwrap(), "not visible\n");
+        assert_eq!(fs::read_to_string(d.join("old/report.txt")).unwrap(), "visible copy\n");
+        if remote {
+            // Replace the remote path with a local one, then type an explicit SSH path from local Dired.
+            let from = t.out.len();
+            t.keys(&format!(":(dired {:?})\r", d.join("old").to_str().unwrap()));
+            t.wait_for(from, b"/old:");
+            let from = t.out.len();
+            t.keys(" ff");
+            t.wait_for(from, b"Find file:");
+            t.keys(&format!("/ssh:fake:{}/archive/report.txt\r", d.display()));
+            t.wait_for(from, b"not visible");
+        }
+        assert_eq!(t.keys(":q!\r").exit(), 0);
+    }
+}
+
 #[test]
 fn inaccessible_directory_arguments_leave_a_visible_error() {
     // SAFETY: geteuid takes no arguments. Root can read the fixture despite its mode.
@@ -81,12 +127,13 @@ fn attached_directory_arguments_choose_local_or_served_dired() {
     let mut t = Pty::spawn_program(&d, &c, &["--socket", &up.socket, &up.notes], &[]);
     t.ready().wait_for(0, b"a.md");
     t.wait_for(0, b"Skipped 1 name");
-    let from = t.out.len();
-    t.keys("  f:raw-notes-name");
-    t.wait_for(from, b"\\udcff.txt");
-    let from = t.out.len();
-    t.keys("\r");
-    t.wait_for(from, b"opened in the native frame");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+
+    // The daemon skipped the name rather than offering a path it cannot carry. An explicit
+    // native visit can still open the raw name on this machine.
+    let args = [OsStr::new("--socket"), OsStr::new(&up.socket), raw.as_os_str()];
+    let mut t = Pty::spawn_os(&d, OsStr::new(&c), args, &[]);
+    t.ready().wait_for(0, b"opened in the native frame");
     assert_eq!(t.keys(":q!\r").exit(), 0);
     up.finish();
 }

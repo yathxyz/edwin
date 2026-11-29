@@ -20,8 +20,8 @@ export const COMPACT_LINES = 20000;
 
 /* ---------- the journal format (R8.1) ---------- */
 export interface JournalHeader { t: 'hdr'; format?: number; jid: string; id: string; name: string; file: string | null; mode: string; fileState?: FileState; base: { ver: number; sha256: string } & Partial<HistoryStamp> }
-/* One sequenced batch. */
-export interface BatchLine { t: 'b'; ver: number; cid: string | null; seq: number | null; by: By; ops: Op[]; undo?: Undo; at: number }
+/* One sequenced batch. Startup records a mixed-EOL migration and its new format in the same durable line. */
+export interface BatchLine { t: 'b'; ver: number; cid: string | null; seq: number | null; by: By; ops: Op[]; undo?: Undo; at: number; mixedEol?: FileState }
 /* A rename of the buffer (R6.1). */
 export interface MvLine { t: 'mv'; id: string; file: string | null; name: string; at: number }
 /* The shared anchors as of version ver (anchors.mts). */
@@ -227,6 +227,7 @@ export function readJournal(file: string): JournalContents {
     if (o.t === 'b') {
       if (!Number.isInteger(o.ver) || !Array.isArray(o.ops)) throw new JournalError(`line ${i + 1}: bad batch`, i + 1);
       batches.push(o);
+      if (o.mixedEol) fileState = o.mixedEol;
     } else if (o.t === 'mv') mv.push(o);
     else if (o.t === 'a') anchors = o;
     else if (o.t === 'file-format') fileState = o.state;

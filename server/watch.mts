@@ -170,7 +170,7 @@ export class Watcher {
   sweepAll(): void { for (const sb of this.buffers.all()) if (sb.file) this.check(sb); }
   /* Compare the file with what edwind last saw and act (R8.12–R8.15). */
   check(sb: SBuf): void {
-    if (!sb.file || sb.big) return;
+    if (!sb.file) return;
     let st: fs.Stats | null = null;
     try { st = fs.statSync(sb.file); } catch (e) { if (e.code !== 'ENOENT') return; }
     if (!st) {

@@ -518,6 +518,102 @@ fn explicit_revert_and_save_coding_override_auto_detection() {
 }
 
 #[test]
+fn named_evil_writes_keep_the_format_and_save_the_visited_alias() {
+    let d = workdir("named-write");
+    let original = d.join("original.txt");
+    std::fs::write(&original, utf16_bom("one\r\n", true)).unwrap();
+    std::fs::hard_link(&original, d.join("alias.txt")).unwrap();
+    std::fs::write(d.join("binary.dat"), b"a\0\xff").unwrap();
+    let mut t = Pty::spawn(&d, &["original.txt"], &[]);
+    t.ready().keys("Ax").esc().keys(":w alias.txt\r");
+    t.wait_for(0, b"Wrote original.txt");
+    assert_eq!(std::fs::read(&original).unwrap(), utf16_bom("onex\r\n", true));
+    let from = t.out.len();
+    t.keys(":w copy.txt\r").wait_for(from, b"Wrote copy.txt");
+    assert_eq!(std::fs::read(d.join("copy.txt")).unwrap(), utf16_bom("onex\r\n", true));
+    let from = t.out.len();
+    t.keys(":e binary.dat\r").wait_for(from, b"Binary file opened read-only");
+    let from = t.out.len();
+    t.keys(":w ./binary.dat\r").wait_for(from, b"Buffer is read-only");
+    assert_eq!(std::fs::read(d.join("binary.dat")).unwrap(), b"a\0\xff");
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
+#[test]
+fn local_encoding_failure_does_not_touch_a_linked_target() {
+    use std::os::unix::fs::{symlink, MetadataExt};
+    let d = workdir("linked-encode-failure");
+    let target = d.join("target.txt");
+    let original = b"caf\xe9\r\n";
+    std::fs::write(&target, original).unwrap();
+    std::fs::hard_link(&target, d.join("hard.txt")).unwrap();
+    symlink("target.txt", d.join("soft.txt")).unwrap();
+    let inode = std::fs::metadata(&target).unwrap().ino();
+    for path in ["hard.txt", "soft.txt"] {
+        let mut t = Pty::spawn(&d, &[path], &[]);
+        t.resize(160, 24);
+        t.ready().keys("A€").esc().keys(":w\r");
+        t.wait_for(0, b"cannot be saved as Latin-1");
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+        assert_eq!(std::fs::metadata(d.join(path)).unwrap().ino(), inode);
+        assert_eq!(t.keys(":q!\r").exit(), 0);
+    }
+}
+
+#[test]
+fn ordinary_save_never_falls_back_to_an_in_place_write() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 { return; } // Root can create staging files in a 0555 directory.
+    let d = workdir("save-no-staging-permission");
+    let folder = d.join("locked");
+    let file = folder.join("note.txt");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&file, b"original\n").unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut t = Pty::spawn(&d, &["locked/note.txt"], &[]);
+    t.resize(160, 24);
+    t.ready().keys("Ax").esc().keys(":w\r");
+    t.wait_for(0, b"Permission denied");
+    assert_eq!(std::fs::read(&file).unwrap(), b"original\n");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn local_plain_revert_reuses_only_the_unchanged_read_override() {
+    let d = workdir("local-read-coding");
+    let p = d.join("coding.txt");
+    let bytes = b"A\0B\0";
+    std::fs::write(&p, bytes).unwrap();
+    let mut t = Pty::spawn(&d, &["coding.txt"], &[]);
+    t.resize(160, 24);
+    t.ready().wait_for(0, b"Binary file opened read-only");
+    let from = t.out.len();
+    t.keys("\x1bxrevert-buffer-with-coding-system\r");
+    t.wait_for(from, b"Coding system:");
+    t.keys("utf-16le\r");
+    t.wait_for(from, b"reloaded");
+    let from = t.out.len();
+    t.keys(":(set-buffer-file-coding-system 'latin-1)\r");
+    t.keys("\x1bxrevert-buffer\r:w copy.txt\r").wait_for(from, b"Wrote copy.txt");
+    assert_eq!(std::fs::read(d.join("copy.txt")).unwrap(), bytes);
+    std::fs::write(&p, b"changed on disk").unwrap();
+    let from = t.out.len();
+    t.keys("\x1bxrevert-buffer\r").wait_for(from, b"changed on disk");
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
+#[test]
+fn ordinary_local_open_refuses_a_sparse_file_over_the_byte_limit() {
+    let d = workdir("native-size-cap");
+    let huge = std::fs::File::create(d.join("huge.txt")).unwrap();
+    huge.set_len(1024 * 1024 * 1024).unwrap();
+    let mut t = Pty::spawn(&d, &["huge.txt"], &[]);
+    t.ready().wait_for(0, b"file exceeds 33554432 bytes");
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
+#[test]
 fn session_restore_reads_only_bounded_regular_files() {
     let d = workdir("layout-regular");
     std::fs::create_dir_all(d.join("config/edwin")).unwrap();
