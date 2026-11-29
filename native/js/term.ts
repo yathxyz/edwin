@@ -170,7 +170,7 @@ function plainKey(ch: string) {
   if (c < 27) return 'C-' + String.fromCharCode(96 + c);
   if (c < 32) return 'C-' + '\\]^_'[c - 28];
   if (c === 32) return 'SPC';
-  return ch;
+  return c >= 0xd800 && c <= 0xdfff ? '\ufffd' : ch;
 }
 
 function decoder(): EdTermDecoder {
@@ -248,7 +248,10 @@ function decoder(): EdTermDecoder {
           break;
         }
         paste += buf.slice(i, end); i = end + 6;
-        out.push({ type: 'paste', text: paste.replace(/\r\n?/g, '\n') }); paste = null;
+        const invalidUtf8 = !paste.isWellFormed();
+        const text = (invalidUtf8 ? paste.toWellFormed() : paste).replace(/\r\n?/g, '\n');
+        out.push(invalidUtf8 ? { type: 'paste', text, invalidUtf8: true } : { type: 'paste', text });
+        paste = null;
         continue;
       }
       const ch = buf[i];

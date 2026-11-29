@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { isMainThread, parentPort } from 'node:worker_threads';
 import { Authority, absoluteFilePath, canonicalFilePath, expandHome, pathToId, windowsOperand } from './paths.mts';
 import { daemonDefaults, resolveLocalEndpoint, checkLocalEndpointLength, localEndpointDirectory, prepareLocalEndpoint, verifyLocalEndpoint, removeLocalEndpoint, onProcessStop } from './platform.mts';
-import { AgentAuthority, ProtectedFileError } from './agent-files.mts';
+import { AgentAuthority, ProtectedFileError, checkProtected } from './agent-files.mts';
 import { openPromptWriter, PromptStoreBusy } from './agent-startup.mts';
 import { agentEncoder } from './agent-wire.mts';
 import { Buffers } from './buffers.mts';
@@ -25,7 +25,7 @@ import { bufferHistory } from './buffer-history.mts';
 import { Client } from './session.mts';
 import { ImageLog, randomId, readJournal, jidPath, SNAP_NEW } from './journal.mts';
 import { ProtoError } from './proto.mts';
-import { sha256 } from './files.mts';
+import { readText, sha256 } from './files.mts';
 import * as imageModule from './image.mts';
 import * as notesModule from './notes.mts';
 import * as threadsModule from './threads.mts';
@@ -264,15 +264,20 @@ export class Server {
       const safe = this.image.bootGuard();
       const scmDir = path.join(EDWIN, 'scm');
       const host = createHost({ scmDir, configDir: this.cfg.configDir, storage: guardedStorage ?? fileStorage(storageFile, this.log) });
-      /* Scheme loads, including user init, go through the same refusal list as visits. Keep agent's
-         descriptor check too, which catches hard links to the configured token and daemon config. */
-      const read = host.readFile;
+      /* Scheme loads, including user init, go through the same refusal list as visits. Check the open
+         descriptor too for protected agent files, and never let a FIFO stall the evaluator. */
       const readChecked = (file: string): string | null => {
+        let fd: number | undefined;
         try {
           const operand = process.platform === 'win32' ? windowsOperand(file, process.cwd()).path : expandHome(file);
           const real = this.auth.checkRead(canonicalFilePath(operand));
-          return agent ? agent.withRead(real, fd => fs.readFileSync(fd, 'utf8')) : read(real);
+          fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0));
+          if (!fs.fstatSync(fd).isFile()) return null;
+          if (agent) checkProtected(agent.exclusions, real, fd);
+          const r = globalThis.EdFileCodec.decode(fs.readFileSync(fd));
+          return r.binary ? null : r.text;
         } catch (e) { if (e instanceof ProtectedFileError) throw e; return null; }
+        finally { if (fd !== undefined) fs.closeSync(fd); }
       };
       const readConfig = (dir: string, name: string) => { try { return readChecked(path.join(dir, name)); } catch { return null; } };
       host.readFile = readChecked;
@@ -516,10 +521,14 @@ export function check(cfg: Config, out = (s: string): unknown => process.stdout.
     n++;
     const jid = f.slice(0, -6);
     try {
-      const { header, batches, torn } = readJournal(path.join(dir, f));
+      const { header, batches, mv, fileState, torn } = readJournal(path.join(dir, f));
       let base = null;
       for (const ext of ['.snap', SNAP_NEW, '.saved']) { const p = jidPath(cfg.stateDir, jid, ext); if (fs.existsSync(p)) { const t = fs.readFileSync(p, 'utf8'); if (sha256(t) === header.base.sha256) { base = t; break; } } }
-      if (base === null && header.file && fs.existsSync(header.file)) { const t = fs.readFileSync(header.file, 'utf8').replace(/\r\n/g, '\n'); if (sha256(t) === header.base.sha256) base = t; }
+      const disk = mv.length ? mv[mv.length - 1].file : header.file;
+      if (base === null && disk && fs.existsSync(disk)) {
+        const t = readText(disk, undefined, undefined, (fileState ?? header.fileState)?.disk).text;
+        if (sha256(t) === header.base.sha256) base = t;
+      }
       if (base === null && header.base.sha256 === sha256('')) base = '';
       if (base === null) { out(`${jid} ${header.id}: no snapshot, saved copy or file matches the journal base`); bad++; continue; }
       let text = base, ver = header.base.ver;

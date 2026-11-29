@@ -198,7 +198,7 @@ function relay(cfg: FrontConfig, ws: WebSocket, log: Log): (code: number, reason
       if (ended) return;
       ws.send(line, () => { if (!ended && sock.isPaused() && ws.bufferedAmount < HIGH_WATER) sock.resume(); });
       if (ws.bufferedAmount >= HIGH_WATER) sock.pause();
-    }, () => end(CLOSE.TOO_BIG, 'line too long'));
+    }, () => end(CLOSE.TOO_BIG, 'line too long'), () => end(1007, 'edwind sent an invalid UTF-8 frame'));
     sock.on('data', chunk => lines.push(chunk));
     sock.on('close', () => end(CLOSE.LOST, 'edwind connection lost'));
     sock.on('drain', () => { if (!ended) ws.resume(); });

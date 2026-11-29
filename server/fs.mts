@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ProtoError } from './proto.mts';
-import { PathError, canonicalFilePath, home, realPath, under, underConfigured } from './paths.mts';
+import { PathError, canonicalFilePath, decodePathName, directoryNames, home, realPath, under, underConfigured } from './paths.mts';
 import { REFUSED_DST, lexicalPath, osMessage, realEntry } from './buffers.mts';
 import { fsyncDir } from './files.mts';
 import type { Server } from './main.mts';
@@ -24,8 +24,12 @@ function entryOf(full: string, name: string): FsEntry | null {
   try { st = fs.lstatSync(full); } catch (e) { return null; }
   const e: FsEntry = { name, kind: st.isDirectory() ? 'dir' : st.isFile() ? 'file' : st.isSymbolicLink() ? 'link' : 'other', size: st.size, mtime: Math.floor(st.mtimeMs), mode: st.mode & 0o7777 };
   if (e.kind === 'link') {
-    try { e.target = fs.readlinkSync(full); } catch (err) { /* gone since the lstat */ }
-    try { if (fs.statSync(full).isDirectory()) e.dir = true; } catch (err) { /* a dangling link */ }
+    try {
+      const target = decodePathName(fs.readlinkSync(full, { encoding: 'buffer' }));
+      if (target === null) throw new PathError('refused_path', `${full}: link target is a non-UTF-8 path edwind cannot address`);
+      e.target = target;
+      if (fs.statSync(canonicalFilePath(full)).isDirectory()) e.dir = true;
+    } catch (err) { if (err instanceof PathError) throw err; /* dangling or removed link */ }
   }
   return e;
 }
@@ -51,16 +55,23 @@ export class Fs {
 
   /* fs-list [{dir}]: the entries of DIR (the notes directory when absent), unsorted. DIR is resolved, so a
      symlink to a directory lists what it leads to and dir names where that is. */
-  list(dir: unknown): { dir: string; home: string; entries: FsEntry[]; truncated?: true } {
+  list(dir: unknown): { dir: string; home: string; entries: FsEntry[]; truncated?: true; skippedNames?: number } {
     const auth = this.auth;
     let real: string;
     try { real = canonicalFilePath(dir === undefined || dir === null ? auth.notesDir : lexicalPath(auth, dir)); } catch (e) { throw bad(e); }
     if (auth.inRefused(real)) throw new ProtoError('refused_path', `${real}: refused`);
-    let names: string[];
-    try { names = fs.readdirSync(real); } catch (e) { throw bad(e); }
-    const r: { dir: string; home: string; entries: FsEntry[]; truncated?: true } = { dir: real, home: home(), entries: [] };
+    let names: (Buffer | string)[];
+    try { names = directoryNames(real); } catch (e) { throw bad(e); }
+    const r: ReturnType<Fs['list']> = { dir: real, home: home(), entries: [] };
     if (names.length > MAX_ENTRIES) { names.length = MAX_ENTRIES; r.truncated = true; }
-    for (const name of names) { const e = entryOf(path.join(real, name), name); if (e) r.entries.push(e); }
+    let skippedNames = 0;
+    for (const raw of names) {
+      const name = decodePathName(raw);
+      if (name === null) { skippedNames++; continue; }
+      try { const e = entryOf(path.join(real, name), name); if (e) r.entries.push(e); }
+      catch (e) { if (!(e instanceof PathError)) throw e; skippedNames++; }
+    }
+    if (skippedNames) r.skippedNames = skippedNames;
     return r;
   }
 
@@ -70,21 +81,23 @@ export class Fs {
   stat(p: unknown): { path: string; id: string | null; entry: FsEntry | null } {
     const abs = lexicalPath(this.auth, p), real = realEntry(abs);
     if (this.auth.inRefused(real)) throw new ProtoError('refused_path', `${real}: refused`);
-    const entry = entryOf(real, path.basename(real));
+    let entry: FsEntry | null;
+    try { entry = entryOf(real, path.basename(real)); } catch (e) { throw bad(e); }
     let id: string | null = null;
     if (!entry || !(entry.kind === 'dir' || entry.dir)) { try { id = this.auth.idOf(realPath(abs).real); } catch (e) { /* nothing a buffer could visit */ } }
     return { path: real, id, entry };
   }
 
   /* A preview reads an excerpt, without creating a daemon buffer or subscribing the client. */
-  preview(id: unknown): { text: string } {
+  preview(id: unknown): { text: string; binary?: true } {
     try {
       const file = this.auth.parseId(id);
       if (file.kind !== 'file' || !file.exists) throw new ProtoError('no_buffer', 'No file to preview');
       const real = this.auth.checkRead(file.real);
-      if (!fs.statSync(real).isFile()) throw new ProtoError('not_text', 'Not a regular file');
+      if (!fs.statSync(real).isFile()) throw new ProtoError('bad_request', 'Not a regular file');
       const read = (fd: number) => {
-        if (!fs.fstatSync(fd).isFile()) throw new ProtoError('not_text', 'Not a regular file');
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile()) throw new ProtoError('bad_request', 'Not a regular file');
         const bytes = Buffer.allocUnsafe(PREVIEW_BYTES);
         let end = 0;
         while (end < bytes.length) {
@@ -92,10 +105,8 @@ export class Fs {
           if (!n) break;
           end += n;
         }
-        try {
-          const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, end), { stream: end === bytes.length });
-          return { text: text.replace(/\r\n/g, '\n') };
-        } catch { throw new ProtoError('not_text', 'Not UTF-8 text'); }
+        const text = globalThis.EdFileCodec.preview(bytes.subarray(0, end), end === bytes.length && stat.size > end);
+        return text === null ? { text: 'Binary file (read-only)', binary: true as const } : { text };
       };
       if (this.auth.agent) return this.auth.agent.withRead(real, read);
       const fd = fs.openSync(real, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);

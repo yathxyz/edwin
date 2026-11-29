@@ -291,9 +291,13 @@ async function readSeq(r: VcRepo, rebaseStateOnly = false): Promise<GitSeq | nul
   if (!files || !files.tree || !mh) return null;
   const read = (p: string) => {
     try {
+      if (files.readRegularDisk) {
+        const disk = files.readRegularDisk(p, MAX_BYTES);
+        return disk && !disk.binary && disk.encoding !== 'utf-16be' && disk.encoding !== 'utf-16le' ? disk.text : null;
+      }
       if (files.readRegular) return files.readRegular(p, MAX_BYTES);
       const e = files.tree!.entry(p);
-      return e?.kind === 'file' && e.size <= MAX_BYTES ? files.read(p, MAX_BYTES) : null;
+      return e?.kind === 'file' && e.size <= MAX_BYTES ? files.read(p) : null;
     } catch (e) { return null; }
   };
   const isDir = (p: string) => { try { const e = files.tree!.entry(p); return !!e && e.kind === 'dir'; } catch (e) { return false; } };
@@ -2468,13 +2472,15 @@ function rebaseEditor(r: VcRepo, interactive = false): RebaseEditor {
     /* git cleans the message itself, with its own comment character (core.commentChar, `auto` included): it is
        handed back as written. Another rebase's message under the same name gets a name of its own. */
     const base = `*git-rebase-message: ${repoName(r)}*`, b = Ed.getBuffer(base) ? L.call('generate-new-buffer-name', [base]) as string : base;
-    const pending = Vc.message({ name: b, text: files.read(f) || '', comment: '#', raw: true });
+    const disk = files.readDisk?.(f);
+    if (disk?.binary) return signal('file-error', `Not a text message: ${shown(f)}`);
+    const pending = Vc.message({ name: b, text: (files.readDisk ? disk?.text : files.read(f)) ?? '', comment: '#', raw: true });
     const mb = Ed.getBuffer(b);
     if (mb) ed.open.add(mb);
     const m = await pending;
     if (mb) ed.open.delete(mb);
     if (m === null) { ed.aborted = 'message'; return false; }
-    files.write(f, m);
+    files.write(f, m, disk ?? undefined);
     return true;
   } };
   return ed;
@@ -2488,8 +2494,9 @@ async function rebaseRun(r: VcRepo, args: string[], ed: RebaseEditor, beforeWrit
 /* The todo FILE of R's rebase in its buffer: true when it is handed back (C-c C-c), false when the rebase is
    aborted. */
 function editTodo(r: VcRepo, ed: RebaseEditor, file: string): Promise<boolean> {
-  const text = Ed.host.files!.read(file);
-  if (text === null) signal('file-error', `Could not read ${shown(file)}`);
+  const files = Ed.host.files!, disk = files.readDisk?.(file);
+  const text = files.readDisk ? disk?.text ?? null : files.read(file);
+  if (text === null || disk?.binary || disk?.encoding.startsWith('utf-16')) signal('file-error', `Could not read ${shown(file)} as a Git todo`);
   /* another rebase's todo under the same name (a repository of the same name) gets a name of its own */
   const name = `*git-rebase-todo: ${repoName(r)}*`;
   const b = Ed.getBufferCreate(Ed.getBuffer(name) ? L.call('generate-new-buffer-name', [name]) as string : name);
@@ -2501,7 +2508,7 @@ function editTodo(r: VcRepo, ed: RebaseEditor, file: string): Promise<boolean> {
   return new Promise<boolean>(done => {
     b.gitTodo = { repo: r, done: (ok: boolean) => {
       delete b.gitTodo; ed.open.delete(b);
-      if (ok) try { Ed.host.files!.write(file, b.text); } catch (e) { Ed.reportError(e); ok = false; }
+      if (ok) try { files.write(file, b.text, disk ?? undefined); } catch (e) { Ed.reportError(e); ok = false; }
       if (!ok) ed.aborted = 'todo';
       done(ok);
     } } as GitTodoPending;

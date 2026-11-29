@@ -2,8 +2,8 @@
    window of its own (DT2, --gui). Under the name edwinclient it is a frame of an edwind, as emacsclient is of an
    Emacs daemon. On Windows, edwin also attaches when explicitly pointed at a remote edwind.
 
-     edwin [-nw | -g] [--title NAME] [-R] [-f COMMAND] [+LINE[:COL]] [FILE | -]...
-     edwinclient [-t | -c [-n]] [--title NAME] [-R] [-a] [--socket PATH | --remote HOST:SOCKET] [-f COMMAND] [+LINE[:COL]] [FILE | -]...
+     edwin [-nw | -g] [--title NAME] [-R] [-f COMMAND] [+LINE[:COL]] [FILE | DIR | -]...
+     edwinclient [-t | -c [-n]] [--title NAME] [-R] [-a] [--socket PATH | --remote HOST:SOCKET] [-f COMMAND] [+LINE[:COL]] [FILE | DIR | -]...
      edwinclient [-a] [--socket PATH | --remote HOST:SOCKET] -e FORM...
 
    The core runs as a model frame (display.ts) drawn by term.ts, or by the window (gui.ts and the Rust side's
@@ -31,9 +31,9 @@ const COMMAND_NAME = /^[A-Za-z0-9!$%&*+\-./:=?@^_~]+$/;
 const VERSION = `${NAME} DT3`;
 const LEAVE = `Leave with :q (or :wq, ZZ, C-x C-c); :cq leaves with exit status 1.
 ${windows ? 'Shell suspend is not supported on Windows.' : 'C-z suspends to the shell.'}`;
-const USAGE = client ? `Usage: edwinclient [OPTION]... [+LINE[:COL]] [FILE]...
+const USAGE = client ? `Usage: edwinclient [OPTION]... [+LINE[:COL]] [FILE | DIR]...
        edwinclient [OPTION]... -e FORM...
-Edit FILEs in a frame of edwind, Edwin's daemon (edwin --daemon), in this terminal or in a window.
+Edit FILEs or browse DIRs in a frame of edwind, Edwin's daemon (edwin --daemon), in this terminal or in a window.
 
   -t, -nw, --tty     a frame in this terminal (the default)
   -c, --create-frame a frame in a window of its own (EDWIN_FONT="Family 11" sets its font)
@@ -57,8 +57,8 @@ Without --socket or --remote the edwind is the one on $EDWIN_SOCKET, else on ${w
 when none answers edwinclient says so and exits with status 1. Notes under edwind's notes directory are its
 buffers, shared with its other frames; every other file is this frame's own.
 ${LEAVE} edwind's init file is the one that runs.
-` : `Usage: edwin [OPTION]... [+LINE[:COL]] [FILE]...
-Edit FILEs in Edwin, in this terminal or in a window. ${windows ? 'Set $EDWIN_SOCKET to ssh://HOST/SOCKET to attach remotely.' : 'edwin never attaches to edwind; edwinclient does.'}
+` : `Usage: edwin [OPTION]... [+LINE[:COL]] [FILE | DIR]...
+Edit FILEs or browse DIRs in Edwin, in this terminal or in a window. ${windows ? 'Set $EDWIN_SOCKET to ssh://HOST/SOCKET to attach remotely.' : 'edwin never attaches to edwind; edwinclient does.'}
 
   -nw, -t, --no-window  use this terminal (the default)
   -g, --gui          open a window (EDWIN_FONT="Family 11" sets its font)
@@ -215,7 +215,7 @@ function evaluate(forms: string[], [path, id]: [string, number]) {
 }
 
 /* Standard input as a buffer (edwin -), read before the terminal is taken. */
-const stdinText = opts.stdin ? N.readStdin() : null;
+const stdin = opts.stdin ? N.readStdin() : null;
 /* The window main.rs opened (edwin -g, edwinclient -c), else the terminal. */
 const gui = N.guiSize() !== null;
 if (gui) N.load('native/gui');
@@ -330,6 +330,7 @@ function rescue() {
 }
 
 /* ---------- input ---------- */
+let warnedPaste = false;
 function dispatch(evs: EdTermEvent[]) {
   for (const ev of evs) {
     if (ev.type === 'reply') {
@@ -342,7 +343,17 @@ function dispatch(evs: EdTermEvent[]) {
       } else if (ev.kind === 'da1') fenceDone!();
       continue;
     }
-    if (frame) Ed.display.input(frame, ev);
+    if (frame) {
+      Ed.display.input(frame, ev);
+      if (ev.type === 'paste' && ev.invalidUtf8 && !warnedPaste) {
+        warnedPaste = true;
+        const view = frame;
+        void Ed.whenIdle().then(() => Ed.withFrame(view, () => {
+          Ed.message('Clipboard text contained invalid UTF-8; replaced malformed bytes');
+          Ed.scheduleRender();
+        }));
+      }
+    }
   }
 }
 globalThis.__native.handlers.input = s => {
@@ -438,7 +449,7 @@ function lineMessage(b: EdBuffer) {
    notes, named as under its notes directory, and every other one is a file here, even where the two machines share
    the notes directory's path. Inside, names resolve against the buffer's directory, as in TRAMP: from a note, the
    remote notes directory. */
-let remote = false, notesRoot = '', visitHere = (name: string) => Ed.visit(name);
+let remote = false, notesRoot = '';
 const remoteNote = (name: string) => remote && notesRoot && !/^(\/|~|\.\.?(\/|$))/.test(name)
   && !(windows && /^(?:[a-z]:[/\\]|\\|\.\.?\\)/i.test(name));
 async function start() {
@@ -456,20 +467,26 @@ async function start() {
     const served = Ed.hooks.visit, dir = String(L.get('notes-directory') || '');
     /* Compared by true name, so ./notes/a.md, a link into the notes and a linked notes directory all count. A
        remote edwind's notes directory is on its machine: compared as written. */
-    const root = notesRoot = !dir ? '' : remote ? dir.replace(/\/$/, '') : H.truename(dir).replace(/\/$/, '');
+    const root = notesRoot = !dir ? '' : (remote ? dir : H.truename(dir)).replace(/\/+$/, '') || '/';
+    const prefix = root.endsWith('/') ? root : root + '/';
+    /* edwind on Node cannot address raw Unix names. A local frame can, and owns those files. */
+    const servedPath = (name: string) => {
+      if (!root || (!remote && /[\udc80-\udcff]/u.test(name))) return null;
+      const abs = remote ? name : H.truename(name);
+      return (remote || !/[\udc80-\udcff]/u.test(abs)) && (abs === root || abs.startsWith(prefix)) ? abs : null;
+    };
     /* Notes go through edwind; every other file is this program's own. */
     const servedFileId = (name: string) => {
-      const abs = remote ? name : H.truename(name);
-      return root && abs.startsWith(root + '/') ? abs.slice(root.length + 1) : null;
+      const abs = servedPath(name);
+      return abs && abs !== root ? abs.slice(prefix.length) : null;
     };
-    visitHere = name => Ed.openLocalFile(name, true);
     Ed.hooks.visit = (name, display = true) => {
       const id = servedFileId(name);
       return id === null ? Ed.openLocalFile(name, display) : served!(id, display);
     };
     Ed.hooks.servedFileId = servedFileId;
     /* Dired likewise: the notes directory and what is under it are listed and changed by edwind. */
-    Ed.hooks.servedPath = (p: string) => { const abs = remote ? p : H.truename(p); return !!root && (abs === root || abs.startsWith(root + '/')); };
+    Ed.hooks.servedPath = p => servedPath(p) !== null;
   } else {
     screen?.bindScaleKeys();
     Ed.loadUserInit();
@@ -483,8 +500,8 @@ async function start() {
   }
   const bootMessage = edwind ? E.echo : '';
   let first: EdBuffer | null = null;
-  if (stdinText !== null) {
-    const b = Ed.getBufferCreate('*stdin*'); b.text = stdinText; b.pt = 0; b.modified = false; Ed.setWindowBuffer(b); first = b;
+  if (stdin) {
+    const b = Ed.getBufferCreate('*stdin*'); b.text = stdin.text; b.pt = 0; b.modified = false; Ed.setWindowBuffer(b); first = b;
   }
   const visited: EdBuffer[] = [], fresh = new Set<EdBuffer>(), failed: string[] = [];
   const remoteFiles = Ed.hooks.remoteFiles;
@@ -499,17 +516,29 @@ async function start() {
   if (opts.files.some(f => remoteFiles?.isPath(f))) { await makeFrame(); Ed.render(); }
   for (const f of opts.files.slice().reverse()) {
     try {
-      const isNew = !remoteFiles?.isPath(f) && !remoteNote(f) && N.stat(H.resolve(f)) === null;
-      const b = await (remoteFiles?.isPath(f) ? L.call('find-file', [f])
-        : remoteNote(f) ? Ed.visit(notesRoot + '/' + f) : remote ? visitHere(f) : Ed.visit(f));
-      if (b instanceof Ed.Buffer) { if (opts.readOnly) b.readOnly = true; visited.unshift(b); if (isNew) fresh.add(b); }
+      if (!f) { failed.push('No file name given'); continue; }
+      const ssh = !!remoteFiles?.isPath(f), note = !ssh && !!remoteNote(f);
+      const path = note ? notesRoot.replace(/\/?$/, '/') + f : f;
+      const localOnly = remote && !note && !ssh;
+      const stat = ssh || note ? null : N.stat(H.resolve(path));
+      // Do not send the spelling of an ordinary local argument to the daemon's directory API.
+      // An attached file visit routes by true name, including relative paths and links into notes.
+      const directory = ssh || note || stat?.dir || path.endsWith('/')
+        ? await Ed.hooks.findDirectory?.(stat?.dir ? H.truename(path) : path, localOnly) : null;
+      const b = directory ?? await (localOnly ? Ed.openLocalFile(path, true) : Ed.visit(path));
+      if (b instanceof Ed.Buffer) {
+        if (opts.readOnly) b.readOnly = true;
+        visited.unshift(b);
+        if (!b.dired && !ssh && !note && stat === null) fresh.add(b);
+      }
+      else if (b === false && E.echo) failed.push(E.echo);
     } catch (e) { failed.push(L.isQuit(e) ? 'Quit' : Ed.errorText(e)); }
   }
   first = visited[0] || first;
   if (first) { Ed.setWindowBuffer(first); E.current = first; }
   trace('visited');
   const view = frame || await makeFrame();
-  if (first && opts.line !== null) {
+  if (first && !first.dired && opts.line !== null) {
     const n = opts.line === Infinity ? Ed.lineCountB(first) : opts.line, t = first.rope;
     let p = Ed.lineStartB(first, Math.min(n, Ed.lineCountB(first)));
     /* COL counts characters, not UTF-16 units or display cells; past the line's end it stops there, and in
@@ -521,10 +550,11 @@ async function start() {
     view.sel!.pt = first.pt;
   }
   /* Said once the frame is there: the echo area belongs to a frame. */
+  if (stdin?.invalidUtf8) Ed.message('Standard input contained invalid UTF-8; replaced malformed bytes');
   if (failed.length) Ed.message(failed.join('; '));
-  else if (first && first.file) Ed.message(fresh.has(first) ? `"${Ed.fileLabel(first.file)}" [New]` : lineMessage(first));
+  else if (first?.file) Ed.message(Ed.fileNotice(first) ?? (fresh.has(first) ? `"${Ed.fileLabel(first.file)}" [New]` : lineMessage(first)));
   // The served boot logged this before the frame had its own echo area.
-  if (bootMessage) view.echo = bootMessage;
+  else if (bootMessage && !view.echo) view.echo = bootMessage;
   const noFiles = !opts.files.length && !opts.stdin;
   const restored = await Ed.layouts.start(attached?.socket, noFiles);
   if (!restored && !edwind && noFiles) EdStartScreen.show();

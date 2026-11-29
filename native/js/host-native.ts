@@ -51,33 +51,22 @@ function readDirs() {
 }
 readDirs();
 
-/* ---------- files: line ends and the byte order mark are kept per file ---------- */
-const shapes = new Map<string, { crlf: boolean; bom: boolean }>();   // absolute path -> { crlf, bom }
-function normalizeFileText(p: string, t: string | null) {
-  if (t === null) return null;
-  const bom = t.charCodeAt(0) === 0xfeff;
-  if (bom) t = t.slice(1);
-  const crlf = t.includes('\r\n') && !/(^|[^\r])\n/.test(t);
-  if (crlf) t = t.replace(/\r\n/g, '\n');
-  shapes.set(p, { crlf, bom });
-  return t;
+/* Buffer-local file format is set by the editor; other callers read and write plain text. */
+function readDisk(name: string, coding?: EdFileCoding) {
+  const bytes = N.readFileBytes(resolve(name));
+  return bytes === null ? null : EdFileCodec.decode(bytes, coding);
 }
-function read(name: string, max?: number) {
-  const p = resolve(name);
-  return normalizeFileText(p, N.readFile(p, max));
+const readRegularBytes = (name: string, maxBytes: number) => N.readRegularFileBytes(resolve(name), maxBytes);
+function readRegularDisk(name: string, maxBytes: number) {
+  const bytes = readRegularBytes(name, maxBytes);
+  return bytes === null ? null : { ...EdFileCodec.decode(bytes), bytes: bytes.length };
 }
-function readRegular(name: string, maxBytes: number) {
-  const p = resolve(name);
-  return normalizeFileText(p, N.readRegularFile(p, maxBytes));
-}
-function write(name: string, text: string) {
-  const p = resolve(name), sh = shapes.get(p) || { crlf: false, bom: false };
-  let t = String(text);
-  if (sh.crlf) t = t.replace(/\n/g, '\r\n');
-  if (sh.bom) t = '﻿' + t;
-  N.writeFile(p, t);
+const read = (name: string) => readDisk(name)?.text ?? null;
+function write(name: string, text: string, format?: EdFileFormat) {
+  N.writeFile(resolve(name), format ? EdFileCodec.encode(text, format) : text);
   listCache = null;
 }
+const relativeLabel = (path: string) => path === '~' || path.startsWith('~/') ? './' + path : path;
 /* The files completion offers: those under CWD, breadth first, without hidden and build directories, at
    most LIST_MAX of them; listed again when asked after LIST_TTL. */
 const LIST_MAX = 5000, LIST_TTL = 3000, SKIP = new Set(['node_modules', 'target', 'result', '__pycache__', 'dist', 'build']);
@@ -94,7 +83,7 @@ function list() {
     for (const [name, dir] of ents) {
       if (name.startsWith('.')) continue;
       const r = rel ? rel + '/' + name : name;
-      if (dir) { if (!SKIP.has(name)) queue.push(r); } else if (out.length < LIST_MAX) out.push(r);
+      if (dir) { if (!SKIP.has(name)) queue.push(r); } else if (out.length < LIST_MAX) out.push(relativeLabel(r));
     }
   }
   listCache = out; listAt = now;
@@ -103,30 +92,25 @@ function list() {
 /* How a path is shown and offered: relative under CWD, ~/... under the home directory, else absolute. */
 function label(p: string) {
   const a = String(p);
-  if (a.startsWith(CWD === '/' ? '/' : CWD + '/')) return a.slice(CWD === '/' ? 1 : CWD.length + 1);
+  if (a.startsWith(CWD === '/' ? '/' : CWD + '/')) return relativeLabel(a.slice(CWD === '/' ? 1 : CWD.length + 1));
   if (HOME !== '/' && a.startsWith(HOME + '/')) return '~/' + a.slice(HOME.length + 1);
   return a;
 }
-/* A renamed file keeps its line ends and byte order mark: the shapes move with the path, also those under a
-   renamed directory. */
 function rename(src: string, dst: string) {
   N.rename(src, dst);
-  for (const [p, sh] of [...shapes]) if (p === src || p.startsWith(src + '/')) { shapes.delete(p); shapes.set(dst + p.slice(src.length), sh); }
   listCache = null;
 }
 const files: EdHostFiles = {
-  read, readRegular, write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
-  readExact: name => N.readFile(resolve(name)),
-  writeExact(name, text) {
-    const p = resolve(name);
-    N.writeFile(p, text);
-    listCache = null;
-    return normalizeFileText(p, text)!;
-  },
-  async preview(name) { return (await globalThis.__native.previewFile(resolve(name)))?.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n') ?? null; },
   /* An opaque stamp, changed by an edit in place or an atomic replacement. */
   stamp: name => N.fileStamp(resolve(name)),
   get temp() { return TEMP; },
+  read, readDisk, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
+  write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
+  ...(N.pathFromBytes ? { pathFromBytes: (bytes: Uint8Array) => N.pathFromBytes!(bytes) } : {}),
+  async preview(name) {
+    const p = resolve(name), bytes = await globalThis.__native.previewFile(p);
+    return bytes ? EdFileCodec.preview(bytes, bytes.length === 65536 && (N.stat(p)?.size ?? 0) > bytes.length) : null;
+  },
   tree: {
     entry: p => N.lstat(p), names: dir => N.readDir(dir).map(e => e[0]), rename,
     copy: (src, dst) => { N.copyTree(src, dst); listCache = null; },
@@ -269,11 +253,12 @@ function makeWorkerSource(source: string): EdPoolThread | null {
   return id === null ? null : thread;
 }
 
+let warnedProgramEncoding = false;
 /* The Rust worker owns the process and deadline. Poll from the existing desktop event loop so an
    awaited program does not block timers, redisplay, or input. */
 function runProgram(program: string, args: string[], input: string | number | null, timeoutMs: number,
   onOutput?: (stdout: string, stderr: string) => void,
-  onCancel?: (cancel: () => void) => void, sshGeneration?: number): Promise<EdProgramResult> {
+  onCancel?: (cancel: () => void) => void, sshGeneration?: number, rawStdout = false): Promise<EdProgramResult> {
   const { promise, resolve } = Promise.withResolvers<EdProgramResult>();
   let id: number;
   try { id = sshGeneration === undefined ? N.programStart(program, args, input, timeoutMs) : N.programStart(program, args, input, timeoutMs, sshGeneration); }
@@ -282,7 +267,7 @@ function runProgram(program: string, args: string[], input: string | number | nu
   const stdoutChunks: string[] | undefined = sshGeneration === undefined ? undefined : [];
   let stdoutBytes = 0;
   const poll = () => {
-    const update = N.programPoll(id);
+    const update = N.programPoll(id, rawStdout);
     if (update) {
       if (stdoutChunks) {
         if (update.stdout) stdoutChunks.push(update.stdout);
@@ -290,6 +275,10 @@ function runProgram(program: string, args: string[], input: string | number | nu
       } else stdout += update.stdout;
       stderr += update.stderr;
       stdoutInvalidUtf8 ||= update.stdoutInvalidUtf8 === true;
+      if (!warnedProgramEncoding && ((sshGeneration === undefined && update.stdoutInvalidUtf8) || update.stderrInvalidUtf8)) {
+        warnedProgramEncoding = true;
+        globalThis.Ed.message('Subprocess output contained malformed UTF-8; replaced invalid bytes');
+      }
       if (onOutput && (update.stdout || update.stderr)) {
         try { onOutput(update.stdout, update.stderr); } catch (e) { console.error(e); }
       }
@@ -434,7 +423,7 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     get loadPath() { return [join(CONFIG_DIR, 'lisp')]; },
     /* The program has started: its directories, its storage file. */
     init() {
-      readDirs(); shapes.clear(); listCache = null;
+      readDirs(); listCache = null;
       globalThis.EdPool.setSize(N.workerCount());
       if (localPrograms) this.runProgram = runProgram;
       if (storage.open) storage.open(join(STATE_DIR, 'storage.json'));
@@ -446,7 +435,7 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
 }
 
 globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname,
-  runSsh: (dest, port, command, input, generation, output, cancel, keepInput) =>
-    runProgram(dest, keepInput ? [port, command, 'keep-stdin'] : [port, command], input, 120_000, output, cancel, generation),
+  runSsh: (dest, port, command, input, generation, output, cancel, keepInput, rawStdout) =>
+    runProgram(dest, keepInput ? [port, command, 'keep-stdin'] : [port, command], input, 120_000, output, cancel, generation, rawStdout),
   get HOME() { return HOME; }, get CWD() { return CWD; } };
 })();

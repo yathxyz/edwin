@@ -11,7 +11,7 @@ declare var EdNativeLateFiles: string[];
 'use strict';
 const N = globalThis.__n;
 /* The core files, in load order: host-node.cts's FILES (a test keeps the two equal). */
-const FILES = ['scheme', 'runtime', 'text', 'fuzzy', 'undo-tree', 'editor-core', 'editor-prims', 'evil-core', 'pool', 'complete', 'extras', 'stack', 'ai', 'evil-ex', 'org', 'markdown', 'dired', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'proc', 'vc', 'vc-diff', 'vc-git', 'vc-jj', 'compile', 'lsp-rpc', 'syntax', 'editorconfig', 'format', 'lsp', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts', 'display'];
+const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core', 'editor-prims', 'evil-core', 'pool', 'complete', 'extras', 'stack', 'ai', 'evil-ex', 'org', 'markdown', 'dired', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'proc', 'vc', 'vc-diff', 'vc-git', 'vc-jj', 'compile', 'lsp-rpc', 'syntax', 'editorconfig', 'format', 'lsp', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts', 'display'];
 
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;

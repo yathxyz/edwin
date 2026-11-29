@@ -150,9 +150,13 @@ function abbr(dir: string) {
 }
 const label = (s: Session) => `${s.name} in ${abbr(s.root)}`;
 
-/* A file: URI for the absolute path P: each segment percent-encoded as UTF-8. */
+/* file: URI segments use percent-encoded UTF-8 and, on the Unix host, the original escaped path bytes. */
 function uri(p: string) {
-  return 'file://' + p.split('/').map(encodeURIComponent).join('/');
+  return 'file://' + p.split('/').map(s => s.isWellFormed() ? encodeURIComponent(s) : Array.from(s, ch => {
+    const byte = ch.charCodeAt(0) - 0xdc00;
+    return ch.length === 1 && byte >= 0x80 && byte <= 0xff
+      ? '%' + byte.toString(16).toUpperCase() : encodeURIComponent(ch);
+  }).join('')).join('/');
 }
 
 /* ---- the servers ---- */
@@ -180,7 +184,7 @@ function serverFor(b: EdBuffer): LspServer | null {
    Null for a buffer with no file, a file visited through SSH or edwind, and a host with no file system. */
 function rootOf(b: EdBuffer): string | null {
   const f = Ed.host.files;
-  if (!f || !b.file || b.shared || H.remoteFiles?.isPath(b.file)) return null;
+  if (!f || !b.file || b.shared || b.fileFormat?.binary || H.remoteFiles?.isPath(b.file)) return null;
   if (Ed.sync && Ed.sync.started && H.servedPath && H.servedPath(b.file)) return null;
   return projectOf(f, f.resolve(b.file));
 }
@@ -473,7 +477,7 @@ const live = (d: Doc) => d.s.state === 'running' && d.s.gen === d.gen && !!d.s.c
 /* Tell S's server of B as it is now (didOpen), when the server wants it. Never throws: a connection that broke
    has made the session lost, which opens it again on the next start. */
 function openDoc(s: Session, b: EdBuffer) {
-  if (H.remoteFiles?.isPath(b.file)) { detach(b); return; }
+  if (b.fileFormat?.binary || H.remoteFiles?.isPath(b.file)) { detach(b); return; }
   forgetDoc(b);
   place(s, b);
   const sync = syncOf(s.capabilities);
@@ -502,6 +506,7 @@ function closeDoc(b: EdBuffer) {
    (ensure), its old document closed, but no server is started from here: this also runs from a timer, after
    edits that may have been the image's. The suites and the requests of later packages call this before they ask. */
 function flush(b: EdBuffer) {
+  if (b.fileFormat?.binary) { detach(b); return; }
   const d = docs.get(b);
   if (!d) return;
   if (d.timer) { clearTimeout(d.timer); d.timer = null; }
@@ -526,7 +531,7 @@ H.edited = (b, entry) => {
 const prevWrote = H.wrote;
 H.wrote = (b, name) => {
   if (prevWrote) prevWrote(b, name);
-  if (H.remoteFiles?.isPath(b.file)) { detach(b); return; }
+  if (b.fileFormat?.binary || H.remoteFiles?.isPath(b.file)) { detach(b); return; }
   const d = docs.get(b);
   if (!d) return;
   if (d.file !== b.file || d.mode !== b.mode) { ensure(b); return; }
@@ -855,9 +860,21 @@ const back: EdMarker[] = [];
    path or a malformed URI. */
 function pathOf(u: string): string | null {
   const m = /^file:\/\/(?:localhost)?(\/[^?#]*)$/i.exec(u);
-  if (!m) return null;
-  let p: string;
-  try { p = decodeURIComponent(m[1]); } catch (e) { return null; }
+  if (!m || m[1].length > 4096 * 12) return null;
+  let p: string | null;
+  try { p = decodeURIComponent(m[1]); }
+  catch (e) {
+    const fromBytes = Ed.host.files?.pathFromBytes;
+    if (!fromBytes || /%(?![0-9a-f]{2})/i.test(m[1]) || !m[1].isWellFormed()) return null;
+    const text = m[1], bytes = new Uint8Array(text.length * 3), encoder = new TextEncoder();
+    let end = 0;
+    for (const part of text.match(/%[0-9a-f]{2}|[^%]+/gi) ?? []) {
+      if (part[0] === '%') bytes[end++] = parseInt(part.slice(1), 16);
+      else { const raw = encoder.encode(part); bytes.set(raw, end); end += raw.length; }
+    }
+    p = fromBytes(bytes.subarray(0, end));
+  }
+  if (p === null) return null;
   return p.length > 4096 || p.includes('\0') || /\/\/|(?:^|\/)\.\.?(?:\/|$)/.test(p) || H.remoteFiles?.isPath(p) ? null : p;
 }
 /* The offset in T of the LSP position POS, lines ending at \n, \r\n or a lone \r as position counts them: a line
@@ -964,7 +981,7 @@ function inProject(f: EdHostFiles, path: string, root: string): boolean {
 
 function visitXref(x: Xref, root: string, chosen: boolean) {
   const f = Ed.host.files!, where = oneLine(abbr(x.path), 200);
-  if (!f.truename || !f.readRegular || (Ed.sync?.started && H.servedPath?.(x.path)))
+  if (!f.truename || (!f.readRegularDisk && !f.readRegular) || (Ed.sync?.started && H.servedPath?.(x.path)))
     return signal('user-error', `${where}: no verified local file to visit`);
   const inside = inProject(f, x.path, root);
   if (!inside && !chosen) return signal('user-error', `${where}: choose this external target from the list to visit it`);
@@ -975,7 +992,7 @@ function visitXref(x: Xref, root: string, chosen: boolean) {
     b = Ed.openLocalFile(x.path, true, file => {
       if (f.truename(file) !== canonical || (!chosen && !inProject(f, file, root)))
         return signal('user-error', `${where}: the target changed, choose it again`);
-      const text = f.readRegular(canonical, NAV_FILE_MAX);
+      const text = f.readRegularDisk ? f.readRegularDisk(canonical, NAV_FILE_MAX) : f.readRegular!(canonical, NAV_FILE_MAX);
       if (f.truename(file) !== canonical || (!chosen && !inProject(f, file, root)))
         return signal('user-error', `${where}: the target changed, choose it again`);
       return text;

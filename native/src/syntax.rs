@@ -875,7 +875,10 @@ pub(crate) mod tests {
     /// The package's layout: bin/edwin and share/edwin/grammars.
     #[test]
     fn the_bundle_is_found_beside_the_program() {
-        let root = std::env::temp_dir().join(format!("edwin-syntax-exe-{}", std::process::id()));
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = std::env::temp_dir().join(format!("edwin-syntax-exe-{}", std::process::id()));
+        let root = temp.join(std::ffi::OsStr::from_bytes(b"raw-\xff"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("bin")).unwrap();
         let exe = root.join("bin/edwin");
@@ -885,8 +888,10 @@ pub(crate) mod tests {
         );
         std::fs::create_dir_all(root.join("share/edwin")).unwrap();
         std::os::unix::fs::symlink(bundle(), root.join("share/edwin/grammars")).unwrap();
-        assert_eq!(bundle_dir(&exe).unwrap(), root.join("share/edwin/grammars"));
-        std::fs::remove_dir_all(&root).unwrap();
+        let dir = bundle_dir(&exe).unwrap();
+        assert_eq!(dir, root.join("share/edwin/grammars"));
+        assert!(Grammar::load(&dir, "rust").is_ok());
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

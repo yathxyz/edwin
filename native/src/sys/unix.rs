@@ -3,14 +3,16 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use super::{Ready, SSH_PREFIX};
+use super::{Ready, ssh_spec, utf8_prefix_len};
 
 pub const CLIENT_EXE: &str = "edwinclient";
 
@@ -59,7 +61,7 @@ pub fn run_daemon(flag: &str) -> String {
                 cmd.arg("--fg");
             }
             // The rest of the line, checked by edwin-daemon before it starts anything.
-            cmd.args(std::env::args().skip(2));
+            cmd.args(std::env::args_os().skip(2));
             let err = cmd.exec();
             format!("cannot start edwin-daemon: {err}")
         }
@@ -78,27 +80,26 @@ fn daemon_program() -> Option<PathBuf> {
 }
 
 /// The socket of the user's own edwind (`edwin --daemon`): $XDG_RUNTIME_DIR/edwin/edit.sock.
-pub fn user_socket() -> Option<String> {
-    std::env::var("XDG_RUNTIME_DIR")
-        .ok()
+pub fn user_socket() -> Option<OsString> {
+    std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|d| !d.is_empty())
-        .map(|d| format!("{d}/edwin/edit.sock"))
+        .map(|d| Path::new(&d).join("edwin/edit.sock").into_os_string())
 }
 
-pub fn no_daemon(tried: &[String]) -> String {
+pub fn no_daemon(tried: &[OsString]) -> String {
     if tried.is_empty() {
         "no edwind to attach to: neither EDWIN_SOCKET nor XDG_RUNTIME_DIR is set; give --socket PATH, or set XDG_RUNTIME_DIR and start one with `edwin --daemon`".into()
     } else {
         format!(
             "no edwind answers at {}; start one with `edwin --daemon`, or give -a",
-            tried.join(" or ")
+            tried.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join(" or ")
         )
     }
 }
 
 pub fn start_daemon(
-    open: impl Fn(&str) -> Result<(String, u32), String>,
-) -> Result<(String, u32), String> {
+    open: impl Fn(&OsStr) -> Result<(OsString, u32), String>,
+) -> Result<(OsString, u32), String> {
     // -a: the user's own edwind, started as `edwin --daemon` starts it (it outlives the frame).
     let sock = user_socket().ok_or("-a needs XDG_RUNTIME_DIR for the daemon's socket")?;
     let daemon = daemon_program()
@@ -120,7 +121,8 @@ pub fn start_daemon(
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     Err(format!(
-        "the edwind -a started did not answer on {sock} (its log: ~/.local/state/edwin/edwind.log)"
+        "the edwind -a started did not answer on {} (its log: ~/.local/state/edwin/edwind.log)",
+        sock.to_string_lossy()
     ))
 }
 
@@ -137,22 +139,14 @@ pub fn terminal_available() -> bool {
 }
 
 /// $PWD keeps the user's spelling of the directory (through symlinks), when it still names where we are.
-pub fn same_dir(p: &str) -> bool {
+pub fn same_dir(p: &Path) -> bool {
     match (std::fs::metadata(p), std::fs::metadata(".")) {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
         _ => false,
     }
 }
 
-/// Open nonblocking, in case a concurrently replaced file is now a pipe.
-pub fn open_regular(p: &str) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(p)
-}
-
-pub fn file_stamp(p: &str) -> Option<String> {
+pub fn file_stamp(p: &Path) -> Option<String> {
     let m = std::fs::metadata(p).ok()?;
     if !m.is_file() {
         return None;
@@ -163,20 +157,21 @@ pub fn file_stamp(p: &str) -> Option<String> {
     ))
 }
 
-pub fn open_for_regular_read(p: &str) -> std::io::Result<std::fs::File> {
+pub fn open_for_read(p: &Path, follow_links: bool) -> std::io::Result<std::fs::File> {
     // Even a path checked by the caller can become a FIFO before open. Never wait for its writer.
     // The caller checks the opened descriptor before reading it.
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | if follow_links { 0 } else { libc::O_NOFOLLOW })
         .open(p)
 }
 
-pub fn append_file(p: &str, text: &[u8]) -> std::io::Result<()> {
+pub fn append_file(p: &Path, text: &[u8]) -> std::io::Result<()> {
     std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(p)
         .and_then(|mut f| f.write_all(text))
 }
@@ -184,8 +179,7 @@ pub fn append_file(p: &str, text: &[u8]) -> std::io::Result<()> {
 /// Write TEXT to PATH. An ordinary file is replaced atomically: a temporary file beside it with the old
 /// file's mode, written and synced, then renamed over it. A symlink, a file with other hard links, or a file
 /// in a directory we may not create files in is written in place, so the link and the inode stay as they are.
-pub fn write_file(p: &str, text: &[u8]) -> std::io::Result<()> {
-    let path = Path::new(p);
+pub fn write_file(path: &Path, text: &[u8]) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(path).ok();
     let in_place = meta
         .as_ref()
@@ -196,6 +190,7 @@ pub fn write_file(p: &str, text: &[u8]) -> std::io::Result<()> {
             .write(true)
             .create(true)
             .truncate(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(path)?;
         f.write_all(text)?;
         f.sync_all()
@@ -207,11 +202,10 @@ pub fn write_file(p: &str, text: &[u8]) -> std::io::Result<()> {
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let base = path
-        .file_name()
-        .map(|b| b.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = dir.join(format!(".{base}.edwin-{}~", std::process::id()));
+    let mut temp_name = OsString::from(".");
+    temp_name.push(path.file_name().unwrap_or_default());
+    temp_name.push(format!(".edwin-{}~", std::process::id()));
+    let tmp = dir.join(temp_name);
     let mode = meta.as_ref().map(|m| m.permissions().mode() & 0o7777);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true)
@@ -250,11 +244,11 @@ pub fn mode(m: &std::fs::Metadata) -> i32 {
     (m.mode() & 0o7777) as i32
 }
 
-pub fn remove_file(p: &str) -> std::io::Result<()> {
+pub fn remove_file(p: &Path) -> std::io::Result<()> {
     std::fs::remove_file(p)
 }
 
-pub fn mkdirs(p: &str, mode: u32) -> std::io::Result<()> {
+pub fn mkdirs(p: &Path, mode: u32) -> std::io::Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(mode)
@@ -315,9 +309,10 @@ impl Ssh {
     /// What ssh said (its last lines: why it gave up), or how it ended.
     fn reason(&mut self) -> String {
         use std::io::Seek;
-        let mut text = String::new();
+        let mut bytes = Vec::new();
         let _ = self.stderr.seek(std::io::SeekFrom::Start(0));
-        let _ = self.stderr.read_to_string(&mut text);
+        let _ = self.stderr.read_to_end(&mut bytes);
+        let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text
             .lines()
             .map(str::trim)
@@ -607,8 +602,8 @@ pub fn tty_is_open() -> bool {
 /// one end of a socket pair, so the rest of this file sees one more Unix socket. With WAIT (ms) this returns once
 /// edwind has answered through it, or fails with the reason (ssh's, for a remote one); without, a remote
 /// connection is made while the loop runs and a failure is a close (sock_error says why).
-pub fn sock_open(path: &str, wait: Option<u32>) -> Result<u32, String> {
-    let (stream, mut ssh) = match path.strip_prefix(SSH_PREFIX) {
+pub fn sock_open(path: &OsStr, wait: Option<u32>) -> Result<u32, String> {
+    let (stream, mut ssh) = match ssh_spec(path) {
         Some(spec) => {
             let (stream, ssh) = ssh_spawn(spec)?;
             (stream, Some(ssh))
@@ -647,7 +642,7 @@ pub fn sock_open(path: &str, wait: Option<u32>) -> Result<u32, String> {
     }))
 }
 
-fn ssh_spawn(spec: &str) -> Result<(UnixStream, Ssh), String> {
+fn ssh_spawn(spec: &OsStr) -> Result<(UnixStream, Ssh), String> {
     use std::os::fd::OwnedFd;
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::process::CommandExt;
@@ -774,36 +769,17 @@ pub fn poll_fds() -> Vec<(RawFd, i16)> {
 
 /* ---------- waiting ---------- */
 
-/// Bytes to text: whole UTF-8 sequences now, an unfinished one kept for the next read, bad bytes as U+FFFD.
-pub(crate) fn decode(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
-    carry.extend_from_slice(bytes);
-    let mut out = String::new();
-    let mut rest: &[u8] = carry;
-    loop {
-        match std::str::from_utf8(rest) {
-            Ok(s) => {
-                out.push_str(s);
-                rest = &[];
-                break;
-            }
-            Err(e) => {
-                let (good, bad) = rest.split_at(e.valid_up_to());
-                out.push_str(std::str::from_utf8(good).unwrap());
-                match e.error_len() {
-                    Some(n) => {
-                        out.push('\u{fffd}');
-                        rest = &bad[n..];
-                    }
-                    None => {
-                        rest = bad;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    *carry = rest.to_vec();
-    out
+/// Leave a partial UTF-8 character for the next read. Preserve malformed bytes so JS can
+/// distinguish lossy clipboard pastes from literal U+FFFD originating in correctly encoded input.
+fn decode(carry: &mut Vec<u8>, bytes: &[u8]) -> OsString {
+    let mut packet = Vec::with_capacity(carry.len() + bytes.len());
+    packet.extend_from_slice(carry);
+    packet.extend_from_slice(bytes);
+    let end = utf8_prefix_len(&packet);
+    carry.clear();
+    carry.extend_from_slice(&packet[end..]);
+    packet.truncate(end);
+    OsString::from_vec(packet)
 }
 
 /// Wait up to TIMEOUT ms (-1: forever), or until a child's timeout is due, for input, a signal, socket data or a
@@ -893,9 +869,7 @@ pub fn wait(timeout: i32) -> Ready {
                 if k == 0 {
                     ready.tty_gone = true;
                 } else {
-                    let mut carry = std::mem::take(&mut st.carry);
-                    ready.input = Some(decode(&mut carry, &b[..k]));
-                    st.carry = carry;
+                    ready.input = Some(decode(&mut st.carry, &b[..k]));
                 }
             } else if re & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
                 ready.tty_gone = true;
@@ -969,7 +943,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("edwin-sock-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
-        let id = sock_open(path.to_str().unwrap(), None).unwrap();
+        let id = sock_open(path.as_os_str(), None).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
         let line = "x".repeat(1 << 16);
         // 4 MB, far more than the socket buffer holds, while the peer reads nothing.

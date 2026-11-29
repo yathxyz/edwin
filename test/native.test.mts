@@ -13,9 +13,12 @@ const NATIVE_JS = new URL('../native/js', import.meta.url).pathname;
 /* host.files, as host-native.ts shapes it (the Node host has none of its own). */
 interface HostFiles {
   cwd: string;
-  resolve(n: string): string; label(p: string): string; read(n: string): string | null; write(n: string, t: string): void; remove(n: string): void;
+  resolve(n: string): string; label(p: string): string; read(n: string): string | null; write(n: string, t: string, format?: EdFileFormat): void; remove(n: string): void;
   preview(n: string): Promise<string | null>;
   list(): string[]; exists(n: string): boolean; truename(n: string): string;
+  pathFromBytes?(bytes: Uint8Array): string | null;
+  readDisk?(name: string): EdDecodedFile | null;
+  readRegularDisk?(name: string, max: number): (EdDecodedFile & { bytes: number }) | null;
 }
 
 const host = createHost({ workers: false }) as NodeHost & { files?: HostFiles };
@@ -146,25 +149,89 @@ test('host-native.ts: Windows verbatim drives reach the module loader, but UNC a
 });
 
 test('host-native.ts routes previews through the native response callback without visiting the file', async () => {
-  const replies: ((text: string | null) => void)[] = [];
+  const replies: ((bytes: Uint8Array | null) => void)[] = [];
   const ctx = vm.createContext({ __n: {
+    encodeUtf8: (text: string) => new TextEncoder().encode(text),
+    decodeUtf8: (bytes: Uint8Array) => {
+      try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return null; }
+    },
     windows: () => false, env: () => null, cwd: () => '/work', now: () => 0,
     moduleSuffix: () => null, realpath: () => null, edwind: () => null,
+    stat: (path: string) => { assert.equal(path, '/work/notes/sample.org'); return { size: 65537 }; },
     readFile: () => assert.fail('preview must not use the synchronous full-file read'),
-    previewFile: (path: string, done: (text: string | null) => void) => {
+    readFileBytes: () => assert.fail('preview must not use the synchronous full-file read'),
+    previewFile: (path: string, done: (bytes: Uint8Array | null) => void) => {
       assert.equal(path, '/work/notes/sample.org');
       replies.push(done);
     },
   } });
   for (const name of ['prelude', 'host-native']) vm.runInContext(coreSource(name, NATIVE_JS).text, ctx);
+  vm.runInContext(coreSource('file-codec').text, ctx);
   const files: HostFiles = ctx.EdNativeHost.createHost().files;
   const first = files.preview('./notes/sample.org');
   const second = files.preview('notes/sample.org');
   assert.equal(replies.length, 2);
   replies[1](null);
   assert.equal(await second, null);
-  replies[0]('\uFEFFone\r\ntwo\n');
+  replies[0](new TextEncoder().encode('\uFEFFone\r\ntwo\r\n'));
   assert.equal(await first, 'one\ntwo\n');
+  const latin = files.preview('notes/sample.org');
+  replies[2](new Uint8Array([0x63, 0x61, 0x66, 0xe9]));
+  assert.equal(await latin, 'café');
+  const binary = files.preview('notes/sample.org');
+  replies[3](new Uint8Array([0x61, 0, 0x62]));
+  assert.equal(await binary, null);
+  const capped = files.preview('notes/sample.org');
+  const prefix = new Uint8Array(65536).fill(0x61);
+  prefix[prefix.length - 1] = 0xc3;
+  replies[4](prefix);
+  assert.equal(await capped, 'a'.repeat(prefix.length - 1));
+});
+
+test('the disk codec round-trips BOMs, Latin-1, mixed newlines and binary bytes', () => {
+  const utf8 = (text: string) => Buffer.from(text, 'utf8');
+  const utf16 = Buffer.from('\uFEFFone\r\n𝄞é\r\n', 'utf16le');
+  const cases: [bytes: Buffer, text: string, encoding: EdFileEncoding, bom: boolean, eol: EdFileFormat['eol'], binary?: boolean][] = [
+    [utf8('valid é'), 'valid é', 'utf-8', false, 'lf'],
+    [utf8('\uFEFF\uFEFFé\r\n'), '\uFEFFé\n', 'utf-8', true, 'crlf'],
+    [utf8('one\r\ntwo\nthree\r'), 'one\r\ntwo\nthree\r', 'utf-8', false, 'lf'],
+    [utf16, 'one\n𝄞é\n', 'utf-16le', true, 'crlf'],
+    [Buffer.from(utf16).swap16(), 'one\n𝄞é\n', 'utf-16be', true, 'crlf'],
+    [Buffer.from([0xc3, 0x28, 0x0d, 0x0a, 0xe9, 0x80]), 'Ã(\né\u0080', 'latin-1', false, 'crlf'],
+    [Buffer.from([0x61, 0, 0x62, 0xff]), 'a\0bÿ', 'latin-1', false, 'lf', true],
+    [Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff]), '\u0089PNGÿ', 'latin-1', false, 'lf', true],
+  ];
+  for (const [bytes, text, encoding, bom, eol, binary = false] of cases) {
+    const disk = EdFileCodec.decode(bytes);
+    assert.deepEqual(disk, { text, encoding, bom, eol, binary });
+    assert.deepEqual(Buffer.from(EdFileCodec.encode(disk.text, disk)), bytes);
+  }
+  assert.equal(EdFileCodec.preview(utf8('valid é').subarray(0, -1), true), 'valid ');
+  assert.equal(EdFileCodec.preview(Buffer.from([0x61, 0xe9]), false), 'aé');
+  assert.throws(() => EdFileCodec.encode('€', EdFileCodec.withCoding(undefined, 'latin-1')), /Latin-1/);
+});
+
+test('host-native.ts preserves native paths, file formats and bounded byte counts', () => {
+  const name = 'notes-\udcff.txt', path = '/work/' + name;
+  const disk = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0d, 0x0a]);
+  const rawName = Buffer.from('notes-\xff.txt', 'latin1');
+  const ctx = vm.createContext({ TextDecoder, __n: {
+    windows: () => false, env: () => null, cwd: () => '/work',
+    moduleSuffix: () => null, realpath: () => null, edwind: () => null,
+    pathFromBytes(bytes: Uint8Array) { assert.equal(bytes, rawName); return name; },
+    readFileBytes(p: string) { assert.equal(p, path); return disk; },
+    readRegularFileBytes(p: string, limit: number) { assert.equal(p, path); assert.equal(limit, disk.length); return disk; },
+    writeFile(p: string, bytes: Uint8Array) { assert.equal(p, path); assert.deepEqual(Buffer.from(bytes), disk); },
+  } });
+  vm.runInContext(coreSource('file-codec').text, ctx);
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const files: HostFiles = ctx.EdNativeHost.createHost().files;
+  assert.equal(files.pathFromBytes!(rawName), name);
+  const decoded = files.readDisk!(name)!;
+  assert.equal(decoded.text, 'café\n');
+  assert.equal(decoded.encoding, 'latin-1');
+  assert.equal(files.readRegularDisk!(name, disk.length)?.bytes, disk.length);
+  files.write(name, decoded.text, decoded);
 });
 
 test('a slow frame open leaves the whole welcome deadline after hello', () => {
@@ -176,7 +243,7 @@ test('a slow frame open leaves the whole welcome deadline after hello', () => {
     __n: {
       now: () => now, args: () => [], client: () => true, windows: () => false, edwind: () => ['/test.sock', 1],
       moduleSuffix: () => null, workerCount: () => 1,
-      env: () => null, cwd: () => '/', readFile: () => null, mkdirs() {}, guiSize: () => null,
+      env: () => null, cwd: () => '/', readFile: () => null, readFileBytes: () => null, mkdirs() {}, guiSize: () => null,
       realpath: () => null,
       ttyOpen: () => true, ttySize: () => [80, 24], ttyWrite() {}, ttyFlush() {}, ttyClose() {},
       sockSend: (_id: number, s: string) => sent.push(JSON.parse(s).t),
@@ -600,6 +667,7 @@ test('gui.js: window events reach display.input as the page names them; the back
     G.handle(JSON.stringify({ type: 'mouse', action: 'down', x: 1, y: 1, button: 0, grid: 1 }), frame, on);
     G.handle(JSON.stringify({ type: 'close' }), frame, on);
     G.handle(JSON.stringify({ type: 'drop', path: '/w/d.txt' }), frame, on);
+    G.handle(JSON.stringify({ type: 'drop', path: [47, 119, 47, 0xdcff] }), frame, on);
     G.handle('not json', frame, on);
 
     const clip = s.backend.clipboard;
@@ -607,7 +675,8 @@ test('gui.js: window events reach display.input as the page names them; the back
     const [a, b] = calls.slice(-2);
     assert.deepEqual([a[0], b[0]], ['clipboard-read', 'primary-read']);
     assert.notEqual(a[1], b[1]);
-    const reply = (id: unknown, text: string | null) => G.handle(JSON.stringify({ type: 'clipboard', id: Number(id), text }), frame, on);
+    const reply = (id: unknown, text: string | null, replaced = false) =>
+      G.handle(JSON.stringify({ type: 'clipboard', id: Number(id), text, replaced }), frame, on);
     reply(b[1], 'primary');
     reply(a[1], 'clipboard');
     assert.deepEqual(await Promise.all([clipboard, primary]), ['clipboard', 'primary']);
@@ -624,8 +693,17 @@ test('gui.js: window events reach display.input as the page names them; the back
     reply(stale, 'late');
     reply(calls.at(-1)![1], 'healthy paste');
     assert.equal(await next, 'healthy paste', 'a late reply is not delivered to the next read');
+    const message = 'Clipboard text contained invalid Unicode; replaced malformed input';
+    const messages = Ed.getBuffer('*Messages*');
+    const start = messages.text.length;
+    for (let i = 0; i < 2; i++) {
+      const malformed = clip.read('clipboard');
+      reply(calls.at(-1)![1], 'malformed �', true);
+      assert.equal(await malformed, 'malformed �');
+    }
+    assert.equal(messages.text.slice(start), `${message}\n`);
   } finally { D.input = input; delete G0.__n; }
-  assert.deepEqual(seen, ['x', 'C-x', 'C-+', 'C--', 'C-y', 'M-x', 'ESC', 'RET', '@', '<cmd:system-clipboard-yank>', '<cmd:system-clipboard-yank>', 'é', 'SPC', 'a', 'RET', 'mouse', 'close', 'drop /w/d.txt']);
+  assert.deepEqual(seen, ['x', 'C-x', 'C-+', 'C--', 'C-y', 'M-x', 'ESC', 'RET', '@', '<cmd:system-clipboard-yank>', '<cmd:system-clipboard-yank>', 'é', 'SPC', 'a', 'RET', 'mouse', 'close', 'drop /w/d.txt', 'drop /w/\udcff']);
 
   // Segments past U+02FF carry display.ts's widths, so the window cannot count a character otherwise.
   const m = G.withWidths({ lines: [[{ x: 0, w: 3, text: 'abc', f: 0 }, { x: 3, w: 4, text: 'a漢\u0627\u0670', f: 0 }]] });

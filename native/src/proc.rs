@@ -15,8 +15,10 @@
 use crate::program::Pipes;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child as StdChild, Command};
 use std::time::{Duration, Instant};
@@ -38,10 +40,10 @@ const WRITE_CALLS: usize = 16;
 /// What to run and how.
 #[derive(Default)]
 pub struct Spec {
-    pub argv: Vec<String>,
-    pub cwd: Option<String>,
+    pub argv: Vec<OsString>,
+    pub cwd: Option<OsString>,
     /// Changes to the inherited environment: a value set, None removed.
-    pub env: Vec<(String, Option<String>)>,
+    pub env: Vec<(OsString, Option<OsString>)>,
     /// Apply env to an initially empty environment instead of inheriting the editor's environment.
     pub clear_env: bool,
     /// Ended (TERM, then KILL after GRACE) when it runs longer.
@@ -94,7 +96,7 @@ struct Stream {
 
 struct Proc {
     child: StdChild,
-    argv: Vec<String>,
+    argv: Vec<OsString>,
     stdin: Option<PipeWriter>,
     inq: VecDeque<u8>,
     /// Close standard input once the queue is written.
@@ -140,11 +142,12 @@ pub fn spawn(spec: Spec) -> Result<u32, String> {
         ));
     }
     for (k, _) in &spec.env {
-        if k.is_empty() || k.contains(['=', '\0']) {
+        let bytes = k.as_bytes();
+        if bytes.is_empty() || bytes.contains(&b'=') || bytes.contains(&0) {
             return Err(format!("not an environment variable's name: {k:?}"));
         }
     }
-    let err = |e: std::io::Error| format!("cannot run {program}: {}", os_msg(&e));
+    let err = |e: std::io::Error| format!("cannot run {}: {}", program.to_string_lossy(), os_msg(&e));
     let mut cmd = Command::new(program);
     cmd.args(&spec.argv[1..]);
     if let Some(d) = &spec.cwd {
@@ -295,7 +298,7 @@ impl Proc {
                 &mut self.out
             };
             let (text, bad) = if self.lossy {
-                (crate::sys::decode(&mut s.carry, &b[..k]), false)
+                (decode_lossy(&mut s.carry, &b[..k]), false)
             } else {
                 decode_strict(&mut s.carry, &b[..k])
             };
@@ -351,6 +354,15 @@ fn leader_exited(child: &StdChild) -> io::Result<bool> {
             return Err(e);
         }
     }
+}
+
+/// The process API's opt-in lossy mode replaces malformed bytes, unlike terminal input.
+fn decode_lossy(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
+    carry.extend_from_slice(bytes);
+    let end = crate::sys::utf8_prefix_len(carry);
+    let text = String::from_utf8_lossy(&carry[..end]).into_owned();
+    carry.drain(..end);
+    text
 }
 
 /// Bytes to text, a sequence split between reads kept for the next. true: bytes that are not UTF-8 (the text
@@ -449,7 +461,7 @@ pub fn kill(id: u32, sig: libc::c_int) -> bool {
 }
 
 /// The children not yet reported ended: id, pid, argv.
-pub fn list() -> Vec<(u32, u32, Vec<String>)> {
+pub fn list() -> Vec<(u32, u32, Vec<OsString>)> {
     ST.with(|st| {
         st.borrow()
             .procs
@@ -639,7 +651,7 @@ mod tests {
 
     fn run(argv: &[&str], f: impl FnOnce(&mut Spec)) -> u32 {
         let mut spec = Spec {
-            argv: argv.iter().map(|s| s.to_string()).collect(),
+            argv: argv.iter().copied().map(OsString::from).collect(),
             ..Spec::default()
         };
         f(&mut spec);
@@ -782,6 +794,44 @@ mod tests {
     }
 
     #[test]
+    fn spawn_preserves_os_bytes_in_program_cwd_argv_and_env() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let _g = serial();
+        let path = std::env::var_os("PATH").unwrap();
+        let sh = std::env::split_paths(&path)
+            .map(|dir| dir.join("sh"))
+            .find(|path| path.is_file())
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!("edwin-proc-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cwd = root.join(std::ffi::OsStr::from_bytes(b"cwd-\xff"));
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("marker"), b"").unwrap();
+        let exe = root.join(std::ffi::OsStr::from_bytes(b"sh-\xff"));
+        std::os::unix::fs::symlink(sh, &exe).unwrap();
+        let raw = OsString::from_vec(vec![0xff]);
+        let id = spawn(Spec {
+            argv: vec![
+                exe.into_os_string(),
+                "-c".into(),
+                r#"raw=$(printf '\377'); test "$1" = "$raw" && test "$EDWIN_RAW" = "$raw" && test -f marker"#.into(),
+                "sh".into(),
+                raw.clone(),
+            ],
+            cwd: Some(cwd.into_os_string()),
+            env: vec![("EDWIN_RAW".into(), Some(raw.clone()))],
+            ..Spec::default()
+        }).unwrap();
+        assert_eq!(list()[0].2.last(), Some(&raw));
+        let (_, err, exit) = finish(id, LONG);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(exit.code, Some(0), "{err}");
+    }
+
+    #[test]
     fn a_program_that_cannot_run_is_refused_at_once() {
         let _g = serial();
         let e = spawn(Spec {
@@ -832,7 +882,7 @@ mod tests {
         let id = run(&["sh", "-c", "sleep 30 & echo $!; wait"], |_| {});
         let gpid = read_pid(id);
         let pid = list()[0].1;
-        assert_eq!(list()[0].2, ["sh", "-c", "sleep 30 & echo $!; wait"]);
+        assert_eq!(list()[0].2, ["sh", "-c", "sleep 30 & echo $!; wait"].map(OsString::from));
         assert!(kill(id, signal_number("TERM").unwrap()));
         let (_, _, x) = finish(id, LONG);
         assert_eq!(x.code, None);

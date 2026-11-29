@@ -19,7 +19,7 @@ fs.mkdirSync(HOME); fs.mkdirSync(TEMP);
 const at = (p: string) => path.join(HOME, p);
 /* Another program's writes: in place, or a new file renamed over the old one (a new inode), as editors and git do. */
 const writeInPlace = (p: string, text: string) => fs.writeFileSync(p, text);
-const replace = (p: string, text: string) => { fs.writeFileSync(p + '.new', text); fs.renameSync(p + '.new', p); };
+const replace = (p: string, data: string | Uint8Array) => { fs.writeFileSync(p + '.new', data); fs.renameSync(p + '.new', p); };
 
 let stamps = 0, reads = 0;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
@@ -92,6 +92,47 @@ test('another program\'s write updates an unmodified buffer and keeps point on i
   assert.equal(b.text, 'zero\none\ntwo\nthree\n', 'the revert is one undo step');
   assert.equal(b.modified, true, 'and undoing it leaves the buffer differing from its file');
   b.modified = false; L.call('kill-buffer', [b]);
+});
+
+test('auto-revert updates the file format even when decoded text is unchanged and protects binary data', () => {
+  const file = at('encoded.txt'), text = 'café\n', codec = globalThis.EdFileCodec;
+  const le: EdFileFormat = { encoding: 'utf-16le', bom: true, eol: 'crlf', binary: false };
+  const be: EdFileFormat = { ...le, encoding: 'utf-16be' };
+  host.files = {
+    ...files,
+    readDisk(n: string) { return codec.decode(fs.readFileSync(resolve(n))); },
+    write(n: string, t: string, format: EdFileFormat) { replace(resolve(n), codec.encode(t, format)); },
+  };
+  let b: EdwinCore = null;
+  try {
+    replace(file, codec.encode(text, le));
+    b = L.call('find-file', [file]);
+    Ed.setWindowBuffer(b); E.current = b;
+    assert.equal(b.text, text);
+    assert.deepEqual(b.fileFormat, le);
+
+    replace(file, codec.encode(text, be));
+    assert.equal(look(), 1, 'a format-only change is a revert');
+    assert.equal(b.text, text);
+    assert.deepEqual(b.fileFormat, be);
+    assert.equal(b.modified, false);
+    assert.equal(look(), 0, 'the new stamp was installed');
+
+    b.pt = 0; Ed.insertText(b, 'é');
+    L.call('save-buffer', []);
+    assert.deepEqual(fs.readFileSync(file), Buffer.from(codec.encode('é' + text, be)));
+
+    const binary = Buffer.from([0x61, 0, 0x62]);
+    replace(file, binary);
+    assert.equal(look(), 1);
+    assert.equal(b.fileFormat.binary, true);
+    assert.equal(b.readOnly, true);
+    assert.throws(() => Ed.insertText(b, 'x'));
+    assert.deepEqual(fs.readFileSync(file), binary);
+  } finally {
+    if (b) L.call('kill-buffer', [b]);
+    host.files = files;
+  }
 });
 
 test('a modified buffer is not touched; saving it over the changed file asks, n keeps the disk, y writes', async () => {

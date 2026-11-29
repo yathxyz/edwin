@@ -44,12 +44,12 @@ const ALLOWED: &[&str] = &[
 ];
 
 /// Open TARGET with xdg-open. Err says why it was refused or could not start.
-pub fn open(target: &str, confirmed: bool) -> Result<(), String> {
+pub fn open(target: &OsStr, confirmed: bool) -> Result<(), String> {
     open_with(OPENER, target, confirmed)
 }
 
 /// As open, with PROGRAM as the opener (the tests' fake).
-pub fn open_with(program: &str, target: &str, confirmed: bool) -> Result<(), String> {
+fn open_with(program: &str, target: &OsStr, confirmed: bool) -> Result<(), String> {
     let mut target = check(target, confirmed)?;
     launch(program, target.arg())?;
     if let Target::File { stage, .. } = &mut target {
@@ -59,19 +59,23 @@ pub fn open_with(program: &str, target: &str, confirmed: bool) -> Result<(), Str
 }
 
 /// The argument the opener gets for TARGET, or why it is refused.
-fn check(target: &str, confirmed: bool) -> Result<Target<'_>, String> {
-    if target.is_empty() {
+fn check(target: &OsStr, confirmed: bool) -> Result<Target<'_>, String> {
+    let bytes = target.as_bytes();
+    if bytes.is_empty() {
         return Err("Nothing to open".into());
     }
-    if target.chars().any(char::is_control) {
+    if bytes.utf8_chunks().any(|chunk| chunk.valid().chars().any(char::is_control)) {
         return Err(format!("Not opened: {target:?} holds a control character"));
     }
-    if target.starts_with('-') {
-        return Err(format!("Not opened: {target} reads as an option"));
+    if bytes.starts_with(b"-") {
+        return Err(format!("Not opened: {} reads as an option", target.to_string_lossy()));
     }
-    if target.starts_with('/') {
+    if bytes.starts_with(b"/") {
         return check_file(Path::new(target), confirmed);
     }
+    let Some(target) = target.to_str() else {
+        return Err(format!("Not opened: {target:?} is not a valid URL or an absolute file name"));
+    };
     let Some((scheme, rest)) = target.split_once(':').filter(|(s, _)| is_scheme(s)) else {
         return Err(format!(
             "Not opened: {target} is neither a URL nor an absolute file name"
@@ -359,7 +363,7 @@ mod tests {
             pdf.display().to_string(),
         ] {
             let _ = std::fs::remove_file(d.join("argv"));
-            open_with(&prog, &t, false).unwrap();
+            open_with(&prog, t.as_ref(), false).unwrap();
             let args = wait_for(&d.join("argv"));
             let mut lines = args.lines();
             assert_eq!(lines.next(), Some(prog.as_str()));
@@ -372,11 +376,11 @@ mod tests {
             fs::remove_dir_all(staged.parent().unwrap()).unwrap();
         }
         assert_eq!(
-            check("mailto:me@example.org?subject=hi", false).unwrap().arg(),
+            check(OsStr::new("mailto:me@example.org?subject=hi"), false).unwrap().arg(),
             "mailto:me@example.org?subject=hi"
         );
         assert_eq!(
-            check("HTTP://example.org", false).unwrap().arg(),
+            check(OsStr::new("HTTP://example.org"), false).unwrap().arg(),
             "HTTP://example.org"
         );
         std::fs::remove_dir_all(&d).unwrap();
@@ -407,12 +411,12 @@ mod tests {
             "file:///a%zz",
             "file:///a%00b",
         ] {
-            assert!(check(t, true).is_err(), "{t:?} was not refused");
+            assert!(check(OsStr::new(t), true).is_err(), "{t:?} was not refused");
         }
         let d = tmp("refused");
         let prog = fake(&d);
-        assert!(open_with(&prog, "javascript:alert(1)", true).is_err());
-        assert!(open_with(&prog, "-x", true).is_err());
+        assert!(open_with(&prog, OsStr::new("javascript:alert(1)"), true).is_err());
+        assert!(open_with(&prog, OsStr::new("-x"), true).is_err());
         std::thread::sleep(Duration::from_millis(200));
         assert!(!d.join("argv").exists(), "a refused target ran the opener");
         std::fs::remove_dir_all(&d).unwrap();
@@ -441,21 +445,21 @@ mod tests {
             for confirmed in [false, true] {
                 let t = p.display().to_string();
                 assert!(
-                    check(&t, confirmed).is_err(),
+                    check(p.as_os_str(), confirmed).is_err(),
                     "{t} (confirmed {confirmed}) was not refused"
                 );
                 assert!(
-                    check(&format!("file://{t}"), confirmed).is_err(),
+                    check(OsStr::new(&format!("file://{t}")), confirmed).is_err(),
                     "file://{t} was not refused"
                 );
             }
         }
         assert!(
-            check(&d.display().to_string(), true).is_err(),
+            check(d.as_os_str(), true).is_err(),
             "a directory"
         );
         assert!(
-            check(&format!("{}/missing.pdf", d.display()), true).is_err(),
+            check(d.join("missing.pdf").as_os_str(), true).is_err(),
             "a missing file"
         );
         std::fs::remove_dir_all(&d).unwrap();
@@ -466,19 +470,30 @@ mod tests {
         let d = tmp("types");
         let html = d.join("page.HTML");
         write(&html, "<p>x</p>\n", 0o600);
-        let t = html.display().to_string();
-        assert!(check(&t, false).is_err());
-        assert_eq!(Path::new(check(&t, true).unwrap().arg()).file_name(), html.file_name());
+        assert!(check(html.as_os_str(), false).is_err());
+        assert_eq!(Path::new(check(html.as_os_str(), true).unwrap().arg()).file_name(), html.file_name());
         let none = d.join("README");
         write(&none, "text\n", 0o600);
-        assert!(check(&none.display().to_string(), false).is_err());
+        assert!(check(none.as_os_str(), false).is_err());
         let pdf = d.join("Paper.PDF");
         write(&pdf, "%PDF-1.4\n", 0o600);
         assert_eq!(
-            Path::new(check(&pdf.display().to_string(), false).unwrap().arg()).file_name(),
+            Path::new(check(pdf.as_os_str(), false).unwrap().arg()).file_name(),
             pdf.file_name()
         );
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_staged_file_preserves_its_non_utf8_basename() {
+        let dir = tmp("raw");
+        let basename = OsStr::from_bytes(b"raw-\xff.pdf");
+        let original = dir.join(basename);
+        write(&original, "%PDF-1.4\n", 0o600);
+        let staged = check(original.as_os_str(), false).unwrap();
+        assert_eq!(Path::new(staged.arg()).file_name(), Some(basename));
+        assert_eq!(fs::read(staged.arg()).unwrap(), b"%PDF-1.4\n");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -487,7 +502,7 @@ mod tests {
         let prog = fake(&d);
         let original = d.join("message.pdf");
         write(&original, "%PDF-1.4\n", 0o600);
-        open_with(&prog, original.to_str().unwrap(), false).unwrap();
+        open_with(&prog, original.as_os_str(), false).unwrap();
         let args = wait_for(&d.join("argv"));
         let staged = Path::new(args.lines().nth(1).unwrap());
         let pid = wait_for(&d.join("pid"));
@@ -511,14 +526,14 @@ mod tests {
         let path = d.join("notes.txt");
         let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
-        assert!(open_with(&prog, path.to_str().unwrap(), true).unwrap_err().contains("is not a file"));
+        assert!(open_with(&prog, path.as_os_str(), true).unwrap_err().contains("is not a file"));
         assert!(!d.join("argv").exists());
         fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn an_opener_that_is_not_there_is_said() {
-        let e = open_with("edwin-no-such-opener", "https://example.org", false).unwrap_err();
+        let e = open_with("edwin-no-such-opener", OsStr::new("https://example.org"), false).unwrap_err();
         assert_eq!(
             e,
             "Cannot run edwin-no-such-opener: No such file or directory"

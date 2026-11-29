@@ -27,8 +27,15 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const READ_CLIPBOARD: &str = "--edwin-read-clipboard";
 const READ_PRIMARY: &str = "--edwin-read-primary";
+const REPLACED_EXIT: i32 = 2;
 
-type Reply = (u64, Option<String>);
+#[derive(Debug)]
+pub(super) struct ClipboardText {
+    pub text: String,
+    pub replaced: bool,
+}
+
+type Reply = (u64, Option<ClipboardText>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Selection {
@@ -201,7 +208,7 @@ impl Drop for Clipboard {
     }
 }
 
-fn read(selection: Selection, deadline: Instant, closed: &AtomicBool) -> Option<String> {
+fn read(selection: Selection, deadline: Instant, closed: &AtomicBool) -> Option<ClipboardText> {
     if closed.load(Ordering::Relaxed) || Instant::now() >= deadline {
         return None;
     }
@@ -251,7 +258,7 @@ fn append_bounded(bytes: &mut Vec<u8>, chunk: &[u8]) -> io::Result<()> {
 
 type PipeReader = JoinHandle<io::Result<Vec<u8>>>;
 
-fn capture_read(child: &mut Child, deadline: Instant, closed: &AtomicBool) -> io::Result<String> {
+fn capture_read(child: &mut Child, deadline: Instant, closed: &AtomicBool) -> io::Result<ClipboardText> {
     let pipe = child.stdout.take().expect("piped clipboard helper stdout");
     // Drain in parallel: waiting first would deadlock if the output fills the pipe.
     let (result, reader) = match thread::Builder::new().name("edwin-clipboard-pipe".into())
@@ -280,7 +287,7 @@ fn wait_for_read(
     deadline: Instant,
     closed: &AtomicBool,
     reader: &mut Option<PipeReader>,
-) -> io::Result<String> {
+) -> io::Result<ClipboardText> {
     let mut bytes = None;
     loop {
         if closed.load(Ordering::Relaxed) {
@@ -295,11 +302,19 @@ fn wait_for_read(
                 .map_err(|_| io::Error::other("clipboard pipe reader panicked"))??);
         }
         if let Some(status) = child.try_wait()? {
-            if !status.success() {
+            // The helper can flag malformed UTF-16 it already replaced on Windows.
+            let replaced = status.code() == Some(REPLACED_EXIT);
+            if !status.success() && !replaced {
                 return Err(io::Error::other("clipboard helper failed"));
             }
             if let Some(bytes) = bytes.take() {
-                return String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+                return Ok(match String::from_utf8(bytes) {
+                    Ok(text) => ClipboardText { text, replaced },
+                    Err(error) => ClipboardText {
+                        text: String::from_utf8_lossy(error.as_bytes()).into_owned(),
+                        replaced: true,
+                    },
+                });
             }
         }
         thread::sleep(POLL_INTERVAL.min(remaining));
@@ -340,7 +355,7 @@ fn helper_text(selection: Selection) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn helper_text(selection: Selection) -> Option<Vec<u8>> {
+fn helper_text(selection: Selection) -> Option<(Vec<u8>, bool)> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr::null;
     use windows_sys::Win32::System::{
@@ -389,13 +404,17 @@ pub(crate) fn run_helper() {
         Some(arg) if arg == READ_PRIMARY => Selection::Primary,
         _ => return,
     };
-    let Some(bytes) = helper_text(selection) else { std::process::exit(1) };
+    #[cfg(windows)]
+    let data = helper_text(selection);
+    #[cfg(not(windows))]
+    let data = helper_text(selection).map(|bytes| (bytes, false));
+    let Some((bytes, replaced)) = data else { std::process::exit(1) };
     let result = {
         let mut stdout = io::stdout().lock();
         stdout.write_all(&bytes).and_then(|()| stdout.flush())
     };
     // Never owned a selection, so no clipboard manager handoff is needed in this process.
-    std::process::exit(i32::from(result.is_err()));
+    std::process::exit(if result.is_err() { 1 } else if replaced { REPLACED_EXIT } else { 0 });
 }
 
 #[cfg(test)]
@@ -410,6 +429,12 @@ mod tests {
             Ok("healthy") => {
                 let mut stdout = io::stdout().lock();
                 stdout.write_all("healthy clipboard ✓".as_bytes()).unwrap();
+                stdout.flush().unwrap();
+                std::process::exit(0);
+            }
+            Ok("malformed") => {
+                let mut stdout = io::stdout().lock();
+                stdout.write_all(b"malformed \xff clipboard").unwrap();
                 stdout.flush().unwrap();
                 std::process::exit(0);
             }
@@ -455,7 +480,16 @@ mod tests {
         let mut healthy = spawn_helper("healthy");
         let result = capture_read(&mut healthy, Instant::now() + Duration::from_secs(5), closed).unwrap();
         // libtest writes a header to the child stdout before invoking the helper.
-        assert!(result.ends_with("healthy clipboard ✓"), "{result:?}");
+        assert!(result.text.ends_with("healthy clipboard ✓"), "{:?}", result.text);
+        assert!(!result.replaced);
+    }
+
+    #[test]
+    fn malformed_utf8_clipboard_is_pasted_with_replacement() {
+        let mut child = spawn_helper("malformed");
+        let result = capture_read(&mut child, Instant::now() + Duration::from_secs(5), &AtomicBool::new(false)).unwrap();
+        assert!(result.replaced);
+        assert!(result.text.ends_with("malformed � clipboard"), "{:?}", result.text);
     }
 
     #[test]

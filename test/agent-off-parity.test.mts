@@ -18,7 +18,7 @@ async function connect(dir: TestDir) {
   const client = new EditClient(dir.cfg.socket);
   await client.connect();
   const welcome = await client.hello();
-  assert.equal(welcome.t, 'welcome'); assert.deepEqual(welcome.caps, {}, 'main advertises no capabilities');
+  assert.equal(welcome.t, 'welcome'); assert.deepEqual(welcome.caps, { fileCoding: true }, 'main only advertises the core capability');
   return client;
 }
 async function expectStartupFailure(dir: TestDir, message: RegExp) {

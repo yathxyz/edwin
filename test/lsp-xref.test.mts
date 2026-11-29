@@ -27,14 +27,18 @@ const bounds: number[] = [];
 host.files = {
   cwd: tmp, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(tmp, p),
   read: (p: string) => fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null,
-  readRegular: (p: string, max: number) => {
-    bounds.push(max);
+  readRegularDisk: (p: string, max: number) => {
+    if (p.endsWith('.fake')) bounds.push(max);
     if (!fs.existsSync(p)) return null;
     const st = fs.lstatSync(p);
     if (!st.isFile() || st.size > max) throw new Error('not a bounded regular file');
-    return fs.readFileSync(p, 'utf8');
+    const bytes = fs.readFileSync(p);
+    return { ...EdFileCodec.decode(bytes), bytes: bytes.length };
   },
-  write: (p: string, v: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, v); },
+  write: (p: string, v: string, format?: EdFileFormat) => {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, format ? EdFileCodec.encode(v, format) : v);
+  },
   remove: (p: string) => { fs.rmSync(p, { force: true }); },
   list: () => [] as string[], truename: (p: string) => { try { return fs.realpathSync(p); } catch { return p; } }, label: (p: string) => p, temp: [] as string[],
 };
@@ -299,6 +303,23 @@ test('one reference is listed; several definitions are listed and RET visits one
   assert.equal((E.current as Buf).file, pr['big.fake']);
   assert.equal(E.current.pt, 3);
   assert.deepEqual(bounds.slice(-1), [16 * 1024 * 1024], 'a selected file is read as a bounded regular file');
+});
+
+test('definition navigation preserves the encoding of a bounded file visit', async () => {
+  const f = fake();
+  const pr = project('encoded-target', { 'a.fake': 'source\n', 'b.fake': '' });
+  const target = pr['b.fake'], format = EdFileCodec.withCoding(undefined, 'utf-16le');
+  fs.writeFileSync(target, EdFileCodec.encode('target é\n', format));
+  await open(pr['a.fake']);
+  f.answer({ 'textDocument/definition': { result: loc(target, 0, 7) } });
+  await keys('g d');
+  const b = E.current;
+  assert.equal(b.file, target);
+  assert.equal(b.pt, 7);
+  assert.equal(b.text, 'target é\n');
+  Ed.editText(b, 7, 1, 'à');
+  await L.call('save-buffer', []);
+  assert.deepEqual(fs.readFileSync(target), Buffer.from(EdFileCodec.encode('target à\n', format)));
 });
 
 test('B4: a single external definition requires selecting its row and never auto-attaches LSP', async () => {

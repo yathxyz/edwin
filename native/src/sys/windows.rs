@@ -1,10 +1,12 @@
 //! The Windows floor: the console, files and edwind's local named pipes or SSH streams.
 
-use super::{Ready, SSH_PREFIX};
+use super::{Ready, ssh_spec};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, IsTerminal, PipeReader, Read, Write};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{self as winfs, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::{ChildExt, CommandExt};
@@ -51,7 +53,7 @@ pub const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const OUTQ_MAX: usize = 64 << 20;
 
-pub fn user_socket() -> Option<String> {
+pub fn user_socket() -> Option<OsString> {
     // UNLEN (256 UTF-16 code units) plus the terminating NUL, included in len on success.
     let mut name = [0u16; 257];
     let mut len = name.len() as u32;
@@ -59,17 +61,19 @@ pub fn user_socket() -> Option<String> {
     if unsafe { GetUserNameW(name.as_mut_ptr(), &mut len) } == 0 {
         return None;
     }
-    let name = String::from_utf16(&name[..len as usize - 1]).ok()?;
-    Some(format!("{PIPE_PREFIX}edwin-{name}-edit"))
+    let mut pipe = OsString::from(format!("{PIPE_PREFIX}edwin-"));
+    pipe.push(OsString::from_wide(&name[..len as usize - 1]));
+    pipe.push("-edit");
+    Some(pipe)
 }
 
-pub fn no_daemon(tried: &[String]) -> String {
+pub fn no_daemon(tried: &[OsString]) -> String {
     if tried.is_empty() {
         "no edwind to attach to: give --socket PIPE or set EDWIN_SOCKET".into()
     } else {
         format!(
             "no edwind answers at {}; start edwind separately",
-            tried.join(" or ")
+            tried.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join(" or ")
         )
     }
 }
@@ -79,25 +83,21 @@ pub fn run_daemon(_flag: &str) -> String {
 }
 
 pub fn start_daemon(
-    _open: impl Fn(&str) -> Result<(String, u32), String>,
-) -> Result<(String, u32), String> {
+    _open: impl Fn(&OsStr) -> Result<(OsString, u32), String>,
+) -> Result<(OsString, u32), String> {
     Err("starting edwind with -a is not supported on Windows yet".into())
 }
 
-pub fn same_dir(p: &str) -> bool {
+pub fn same_dir(p: &Path) -> bool {
     match (fs::canonicalize(p), fs::canonicalize(".")) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
 }
 
-pub fn open_regular(p: &str) -> io::Result<File> {
-    File::open(p)
-}
-
-pub fn file_stamp(p: &str) -> Option<String> {
+pub fn file_stamp(p: &Path) -> Option<String> {
     // The single handle supplies both the file's identity and the version, without read access.
-    let file = OpenOptions::new().access_mode(0).open(p).ok()?;
+    let file = open_disk_file(p, &OpenOptions::new().access_mode(0)).ok()?;
     let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
     // SAFETY: the handle is live and this call initializes info on success.
     let info = unsafe {
@@ -119,14 +119,26 @@ pub fn file_stamp(p: &str) -> Option<String> {
     ))
 }
 
-pub fn open_for_regular_read(p: &str) -> io::Result<File> {
+pub fn open_for_read(p: &Path, follow_links: bool) -> io::Result<File> {
+    open_disk_file(
+        p,
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(if follow_links { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT }),
+    )
+}
+
+fn open_disk_file(p: &Path, opts: &OpenOptions) -> io::Result<File> {
     use std::path::{Component, Prefix};
 
     // Windows' absolute() normalizes DOS device aliases (such as NUL) via GetFullPathNameW.
     // Open only filesystem paths, not DOS devices, raw device namespaces or SMB pipes.
-    let path = if p.starts_with("//?/") {
+    let path = if p.as_os_str().as_encoded_bytes().starts_with(b"//?/") {
         // The JS host spells canonical Windows paths with forward slashes.
-        p.replace('/', "\\").into()
+        let wide: Vec<_> = p.as_os_str().encode_wide()
+            .map(|c| if c == u16::from(b'/') { u16::from(b'\\') } else { c })
+            .collect();
+        OsString::from_wide(&wide).into()
     } else {
         std::path::absolute(p)?
     };
@@ -145,10 +157,7 @@ pub fn open_for_regular_read(p: &str) -> io::Result<File> {
         _ => return Err(nonregular()),
     }
 
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
+    let file = opts.open(path)?;
     // SAFETY: the file owns the handle; check it before attempting metadata or a read.
     if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
         return Err(nonregular());
@@ -156,16 +165,14 @@ pub fn open_for_regular_read(p: &str) -> io::Result<File> {
     Ok(file)
 }
 
-pub fn write_file(p: &str, text: &[u8]) -> io::Result<()> {
-    let path = Path::new(p);
+pub fn write_file(path: &Path, text: &[u8]) -> io::Result<()> {
     let base = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?;
-    let tmp = path.with_file_name(format!(
-        ".{}.edwin-{}~",
-        base.to_string_lossy(),
-        std::process::id()
-    ));
+    let mut temp_name = OsString::from(".");
+    temp_name.push(base);
+    temp_name.push(format!(".edwin-{}~", std::process::id()));
+    let tmp = path.with_file_name(temp_name);
     let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let written = file.write_all(text).and_then(|()| file.sync_all());
     drop(file);
@@ -177,7 +184,7 @@ pub fn write_file(p: &str, text: &[u8]) -> io::Result<()> {
     result
 }
 
-pub fn append_file(p: &str, text: &[u8]) -> io::Result<()> {
+pub fn append_file(p: &Path, text: &[u8]) -> io::Result<()> {
     OpenOptions::new()
         .append(true)
         .create(true)
@@ -200,7 +207,7 @@ pub fn mode(m: &Metadata) -> i32 {
     rw | if m.is_dir() { 0o111 } else { 0 }
 }
 
-pub fn remove_file(p: &str) -> io::Result<()> {
+pub fn remove_file(p: &Path) -> io::Result<()> {
     if fs::symlink_metadata(p)?.file_type().is_symlink_dir() {
         fs::remove_dir(p)
     } else {
@@ -208,7 +215,7 @@ pub fn remove_file(p: &str) -> io::Result<()> {
     }
 }
 
-pub fn mkdirs(p: &str, _mode: u32) -> io::Result<()> {
+pub fn mkdirs(p: &Path, _mode: u32) -> io::Result<()> {
     // Windows inherits the parent's ACL rather than applying a Unix mode.
     fs::create_dir_all(p)
 }
@@ -375,24 +382,22 @@ fn high_surrogate(unit: u16) -> bool {
     (0xd800..=0xdbff).contains(&unit)
 }
 
-fn decode_input(carry: &mut Option<u16>, mut units: &[u16]) -> String {
-    let mut text = String::with_capacity(units.len());
-    if let Some(high) = carry.take() {
-        if let Some((&low @ 0xdc00..=0xdfff, rest)) = units.split_first() {
-            text.extend(char::decode_utf16([high, low]).flatten());
-            units = rest;
-        } else {
-            text.push(char::REPLACEMENT_CHARACTER);
-        }
-    }
+fn decode_input(carry: &mut Option<u16>, mut units: &[u16]) -> OsString {
+    let high = carry.take();
     if let Some((&last, rest)) = units.split_last().filter(|(&last, _)| high_surrogate(last)) {
         *carry = Some(last);
         units = rest;
     }
-    text.extend(
-        char::decode_utf16(units.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
-    );
-    text
+    // Keep split pairs together. An unpaired code unit still reaches JS, where the terminal
+    // parser can distinguish malformed clipboard input from a literal U+FFFD.
+    if let Some(high) = high {
+        let mut joined = Vec::with_capacity(units.len() + 1);
+        joined.push(high);
+        joined.extend_from_slice(units);
+        OsString::from_wide(&joined)
+    } else {
+        OsString::from_wide(units)
+    }
 }
 
 /// A pending event may not be readable by ReadConsoleW (e.g. focus or a modifier release).
@@ -442,7 +447,7 @@ fn write_console(output: HANDLE, mut remaining: &[u16]) -> Result<(), &'static s
 }
 
 impl Tty {
-    fn poll_input(&mut self) -> Result<Option<String>, &'static str> {
+    fn poll_input(&mut self) -> Result<Option<OsString>, &'static str> {
         let input = self.input.as_raw_handle();
         let mut records = [INPUT_RECORD::default(); 32];
         let mut n = 0;
@@ -722,7 +727,7 @@ struct Pipe {
 }
 
 impl Pipe {
-    fn connect(path: &str) -> io::Result<Self> {
+    fn connect(path: &OsStr) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -733,7 +738,7 @@ impl Pipe {
         Ok(Self::new(file, None))
     }
 
-    fn ssh(spec: &str) -> Result<Self, String> {
+    fn ssh(spec: &OsStr) -> Result<Self, String> {
         Self::spawn_ssh(super::ssh_command(spec)?)
     }
 
@@ -864,13 +869,13 @@ impl Pipe {
     }
 }
 
-pub fn sock_open(path: &str, wait: Option<u32>) -> Result<u32, String> {
-    let mut pipe = if let Some(spec) = path.strip_prefix(SSH_PREFIX) {
+pub fn sock_open(path: &OsStr, wait: Option<u32>) -> Result<u32, String> {
+    let mut pipe = if let Some(spec) = ssh_spec(path) {
         Pipe::ssh(spec)?
     } else {
-        if !path
-            .strip_prefix(PIPE_PREFIX)
-            .is_some_and(|name| !name.is_empty() && !name.contains(['\\', '\0']))
+        if !path.as_encoded_bytes()
+            .strip_prefix(PIPE_PREFIX.as_bytes())
+            .is_some_and(|name| !name.is_empty() && !name.iter().any(|&b| matches!(b, b'\\' | 0)))
         {
             return Err(format!(
                 "local edwind on Windows requires a named pipe ({PIPE_PREFIX}NAME)"
@@ -1110,6 +1115,9 @@ mod tests {
         );
         assert_eq!(decode_input(&mut carry, &[0xde00, 3, 0]), "😀\x03\0");
         assert_eq!(decode_input(&mut carry, &[0xd800]), "");
-        assert_eq!(decode_input(&mut carry, &[b'q' as u16, 0xdc00]), "�q�");
+        assert_eq!(
+            decode_input(&mut carry, &[b'q' as u16, 0xdc00]),
+            OsString::from_wide(&[0xd800, b'q' as u16, 0xdc00]),
+        );
     }
 }

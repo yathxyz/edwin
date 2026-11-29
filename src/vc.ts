@@ -562,7 +562,12 @@ function jjRepoDir(r: VcRepo): string {
 function jjPathIn(file: string, why: string): string {
   const target = onDisk(file), entry = entryOf(target);
   if (entry?.kind !== 'file' || entry.size > 4096) signal('user-error', why);
-  const t = Ed.host.files!.read(target) || '';
+  const files = Ed.host.files!;
+  let t: string | null;
+  if (files.readRegularBytes && files.pathFromBytes) {
+    const bytes = files.readRegularBytes(target, 4096);
+    t = bytes && files.pathFromBytes(bytes);
+  } else t = files.readRegular ? files.readRegular(target, 4096) : files.read(target);
   if (!t || /[\u0000-\u001f\u007f�]/.test(t) || /^\s|\s$/.test(t)) signal('user-error', why);
   return t;
 }

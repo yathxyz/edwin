@@ -21,54 +21,33 @@ const T = path.join(root, 'tree');
 after(() => { L.evalText('(global-auto-revert-mode 0)'); for (const id of proc.running()) proc.kill(id, 'KILL'); fs.rmSync(root, { recursive: true, force: true }); });
 
 const resolve = (n: string) => (n.startsWith('/') ? path.normalize(n) : path.resolve(T, n));
-/* ignoreBOM: the mark is kept, as the native readFile keeps it, for read to take off and note */
-const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const writes: string[] = [];
 let stampFor: ((p: string) => string | null) | null = null;
 let truenames = 0, writeDelay = 0;
-/* As host-native.ts keeps them: each file's line ends and byte order mark, from its last read. */
-const shapes = new Map<string, { crlf: boolean; bom: boolean }>();
-const realStamp = (p: string) => { try { const s = fs.statSync(p, { bigint: true }); return s.isDirectory() ? null : `${s.ino}:${s.mtimeNs}:${s.size}`; } catch (e) { return null; } };
-function readExact(n: string) {
-  let bytes; try { bytes = fs.readFileSync(resolve(n)); } catch (e) { return null; }
-  return utf8.decode(bytes);
-}
-function normalized(p: string, t: string) {
-  const bom = t.charCodeAt(0) === 0xfeff;
-  if (bom) t = t.slice(1);
-  const crlf = t.includes('\r\n') && !/(^|[^\r])\n/.test(t);
-  if (crlf) t = t.replace(/\r\n/g, '\n');
-  shapes.set(p, { crlf, bom });
-  return t;
-}
-function writeExact(n: string, text: string) {
-  const p = resolve(n);
-  writes.push(p); fs.writeFileSync(p + '.new', text); fs.renameSync(p + '.new', p);
-  /* As a native write's fsync on a slow disk: the thread held for writeDelay ms. */
-  const end = performance.now() + writeDelay; while (performance.now() < end);
-  return normalized(p, text);
+/* A single escaped byte in the fixture, as native Unix paths would represent it. */
+const rawName = (p: string) => p.includes('\udcff') ? Buffer.concat(p.split('\udcff').flatMap((s, i) => i ? [Buffer.from([0xff]), Buffer.from(s)] : [Buffer.from(s)])) : p;
+let pathFromBytes: ((bytes: Uint8Array) => string) | undefined;
+const realStamp = (p: string) => { try { const s = fs.statSync(rawName(p), { bigint: true }); return s.isDirectory() ? null : `${s.ino}:${s.mtimeNs}:${s.size}`; } catch (e) { return null; } };
+function readDisk(n: string) {
+  let bytes; try { bytes = fs.readFileSync(rawName(resolve(n))); } catch (e) { return null; }
+  return EdFileCodec.decode(bytes);
 }
 const files = {
   resolve, get cwd() { return T; }, temp: [] as string[],
-  truename: (n: string) => { truenames++; const p = resolve(n); try { return fs.realpathSync(p); } catch (e) { return p; } },
+  truename: (n: string) => { truenames++; const p = resolve(n); try { return p.includes('\udcff') ? p : fs.realpathSync(p); } catch (e) { return p; } },
   label: (p: string) => (p.startsWith(T + '/') ? p.slice(T.length + 1) : p),
-  /* as the native readFile, a file that is not UTF-8 throws; as host-native.ts's read, the shape is taken off */
-  read(n: string) {
-    const t = readExact(n);
-    return t === null ? null : normalized(resolve(n), t);
+  read: (n: string) => readDisk(n)?.text ?? null, readDisk,
+  get pathFromBytes() { return pathFromBytes; },
+  write(n: string, text: string, format?: EdFileFormat) {
+    const p = resolve(n);
+    const content = format ? EdFileCodec.encode(text, format) : text;
+    writes.push(p); fs.writeFileSync(rawName(p + '.new'), content); fs.renameSync(rawName(p + '.new'), rawName(p));
+    /* As a native write's fsync on a slow disk: the thread held for writeDelay ms. */
+    const end = performance.now() + writeDelay; while (performance.now() < end);
   },
-  /* as the native writeFile, a new file renamed over the old one; as host-native.ts's write, the shape put back */
-  write(n: string, text: string) {
-    const p = resolve(n), sh = shapes.get(p) || { crlf: false, bom: false };
-    let t = text;
-    if (sh.crlf) t = t.replace(/\n/g, '\r\n');
-    if (sh.bom) t = '\ufeff' + t;
-    writeExact(p, t);
-  },
-  readExact, writeExact,
   remove(n: string) { fs.rmSync(resolve(n), { force: true }); },
   list: () => [] as string[],
-  exists: (n: string) => fs.existsSync(resolve(n)),
+  exists: (n: string) => fs.existsSync(rawName(resolve(n))),
   stamp: (n: string) => (stampFor ? stampFor(resolve(n)) : realStamp(resolve(n))),
 };
 
@@ -401,18 +380,22 @@ test('rg --vimgrep rows of one line: one changed is written, two changed differe
   assert.deepEqual(glines().slice(4, 6), ['alpha.txt:1:1:pin and needle', 'alpha.txt:1:12:pin and needle'], 'the other row of the line shows the written text');
 });
 
-test('a file that is not UTF-8 is refused even if a matched line in it is UTF-8', async () => {
+test('Latin-1 search edits keep the file encoding and refuse an unencodable replacement', async () => {
   tree();
   const latin = Buffer.concat([Buffer.from('needle readable\nneedle '), Buffer.from([0xe9, 0x0a])]);
   fs.writeFileSync(at('latin.txt'), latin);
   await grep('rg -nSH --no-heading --column needle latin.txt');
-  assert.deepEqual(glines().slice(4, 6), ['latin.txt:1:1:needle readable', 'latin.txt:2:1:[non-UTF-8 line]']);
+  assert.deepEqual(glines().slice(4, 6), ['latin.txt:1:1:needle readable', 'latin.txt:2:1:needle é']);
   await keys('C-c C-p');
   setRow('latin.txt:1:1:', 'needle edited');
+  setRow('latin.txt:2:1:', 'needle €');
   await keys('C-c C-c');
-  assert.match(E.echo, /^Wrote 0 lines in 0 files; not written: latin\.txt: it cannot be read/);
+  assert.match(E.echo, /cannot be saved as Latin-1/);
   assert.deepEqual(fs.readFileSync(at('latin.txt')), latin);
-  await keys('C-c C-k');
+  setRow('latin.txt:2:1:', 'needle à');
+  await keys('C-c C-c');
+  assert.equal(E.echo, 'Wrote 2 lines in 1 file');
+  assert.deepEqual(fs.readFileSync(at('latin.txt')), Buffer.from('needle edited\nneedle à\n', 'latin1'));
 });
 
 test('structured file names and line text round-trip independently of escaped display', async () => {
@@ -430,7 +413,7 @@ test('structured file names and line text round-trip independently of escaped di
   assert.equal(bytes(name), 'new\tlast\rpart \x1b[0m \\r');
 });
 
-test('a filename ripgrep can only report as non-UTF-8 bytes is not editable', async () => {
+test('a host with no byte-path support refuses non-UTF-8 filenames', async () => {
   tree();
   const file = Buffer.concat([Buffer.from(at('note-')), Buffer.from([0xff])]);
   fs.writeFileSync(file, 'needle in file\n');
@@ -439,6 +422,24 @@ test('a filename ripgrep can only report as non-UTF-8 bytes is not editable', as
   assert.throws(() => L.call('grep-change-to-grep-edit-mode', []), /No editable rows/);
   assert.equal(gbuf().readOnly, true);
   assert.equal(fs.readFileSync(file, 'utf8'), 'needle in file\n');
+});
+
+test('a byte-capable host edits the original raw filename, not a similar UTF-8 spelling', async () => {
+  tree();
+  const file = rawName(at('note-\udcff'));
+  const other = at('note-ÿ');
+  fs.writeFileSync(file, 'needle here\n');
+  fs.writeFileSync(other, 'needle here\n');
+  pathFromBytes = bytes => Buffer.from(bytes).toString('latin1').replace(/ÿ/g, '\udcff');
+  try {
+    await grep('rg -F "needle here"');
+    await keys('C-c C-p');
+    setRow('note-\\udcff:1:', 'edited');
+    await keys('C-c C-c');
+    assert.equal(E.echo, 'Wrote 1 line in 1 file');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
+    assert.equal(fs.readFileSync(other, 'utf8'), 'needle here\n');
+  } finally { pathFromBytes = undefined; }
 });
 
 test('shell pipelines and incomplete structured searches remain read-only', async () => {

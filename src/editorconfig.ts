@@ -217,21 +217,23 @@ function matchChars(glob: string, rel: string[]): boolean {
   return at(start, 0);
 }
 
-/* FILE's properties, in the order each was first set: READ gives a file's text or null, NAME is the file looked
-   for in each directory (.editorconfig; the core library's tests name others). FILE must be an absolute path. */
-function properties(file: string, read: (path: string) => string | null, name = '.editorconfig'): Map<string, string> {
+/* FILE's properties, in the order each was first set. Disk readers also report the size before decoding. */
+type ConfigText = string | { text: string; bytes: number };
+function properties(file: string, read: (path: string) => ConfigText | null, name = '.editorconfig'): Map<string, string> {
   const props = new Map<string, string>();
   if (!file.startsWith('/')) return props;
   const parts = file.split('/'), found: { dir: string; ec: EcFile }[] = [];
   let remaining = MAX_FILE, globs = 0;
   for (let k = parts.length - 1; k >= 1; k--) {
     const dir = parts.slice(0, k).join('/');
-    let text: string | null = null;
-    try { text = read(dir + '/' + name); } catch (e) { text = null; }
-    if (typeof text !== 'string' || text.length > MAX_FILE) continue;
-    if (text.length > remaining) break;
-    remaining -= text.length;
-    const ec = parse(text);
+    let data: ConfigText | null = null;
+    try { data = read(dir + '/' + name); } catch (e) { /* absent or over the per-file cap */ }
+    if (data === null) continue;
+    const size = typeof data === 'string' ? data.length : data.bytes;
+    if (size > MAX_FILE) continue;
+    if (size > remaining) break;
+    remaining -= size;
+    const ec = parse(typeof data === 'string' ? data : data.text);
     for (const [glob] of ec.sections) globs += glob.length + SECTION_COST;
     if (globs > MAX_GLOBS) break;
     if (ec.sections.length) found.unshift({ dir, ec });
@@ -248,7 +250,14 @@ function properties(file: string, read: (path: string) => string | null, name = 
 }
 
 /* ---------- in the editor ---------- */
-const storeRead = (path: string) => Ed.Store.get(path, MAX_FILE);
+function storeRead(path: string): ConfigText | null {
+  const f = Ed.host.files;
+  if (f?.readRegularDisk) {
+    const config = f.readRegularDisk(f.truename(path), MAX_FILE);
+    return config && !config.binary ? config : null;
+  }
+  return f?.readRegular ? f.readRegular(path, MAX_FILE) : Ed.Store.get(path);
+}
 /* A width: a whole number from 1 to 9999 (TAB inserts that many spaces at most). */
 const width = (v: string | undefined) => (v !== undefined && /^[1-9]\d{0,3}$/.test(v) ? +v : null);
 

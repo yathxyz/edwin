@@ -178,13 +178,26 @@ test('R7.3 rid rules and §7.8 bad_id, no_buffer, read_only, refused_path, not_t
   fs.writeFileSync(path.join(dir.dirs.home, '.ssh/authorized_keys'), 'k\n');
   assert.equal((await a.open(path.join(dir.dirs.home, '.ssh/authorized_keys'))).error!.code, 'refused_path');
   assert.equal((await a.open(path.join(dir.dirs.home, '.ssh/new'), { create: true })).error!.code, 'refused_path');
-  fs.writeFileSync(path.join(dir.dirs.notes, 'bin.dat'), Buffer.from([0xff, 0xfe, 0x00, 0x41]));
-  assert.equal((await a.open('bin.dat')).error!.code, 'not_text');
+  const binary = Buffer.from([0, 0xff, 0x81, 0x41]);
+  const binPath = path.join(dir.dirs.notes, 'bin.dat');
+  fs.writeFileSync(binPath, binary);
+  const bin = await a.open('bin.dat');
+  assert.equal(bin.error, null);
+  assert.equal(bin.text, '\x00ÿ\x81A');
+  assert.deepEqual(bin.meta?.fileFormat, { encoding: 'latin-1', bom: false, eol: 'lf', binary: true });
+  assert.match(bin.meta?.readOnly, /binary.*read-only/i);
+  assert.equal((await a.edit('bin.dat', bin.ver!, [[0, '', 'x']])).code, 'read_only');
+  assert.equal((await a.request({ t: 'save', buf: 'bin.dat' })).code, 'read_only');
+  assert.equal((await a.request({ t: 'set-file-coding', buf: 'bin.dat', coding: 'utf-8' })).code, 'read_only');
+  assert.deepEqual(fs.readFileSync(binPath), binary);
+  a.sock.write(Buffer.from([0xff, 0x0a]));
+  assert.equal((await a.next(m => m.t === 'error')).code, 'not_text', 'only malformed protocol text is refused as not_text');
   // Outside the writable paths: opens read-only with the reason.
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'edwind-out-'));
   fs.writeFileSync(path.join(outside, 'f.txt'), 'x\n');
   const o = await a.open(path.join(outside, 'f.txt'));
   assert.equal(o.meta!.readOnly, 'outside the writable paths');
+  assert.equal((await a.request({ t: 'set-file-coding', buf: path.join(outside, 'f.txt'), coding: 'utf-8-bom' })).code, 'refused_path');
   fs.rmSync(outside, { recursive: true, force: true });
   // A long rid is bad_request.
   a.send({ t: 'open', rid: 'r'.repeat(65), buf: 'x' });

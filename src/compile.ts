@@ -338,7 +338,7 @@ function structuredGrep(command: string): GrepCommand | null {
 
 /* Escape for display, never for identity or comparison. Escape backslashes too so a row edit can be decoded
    unambiguously, including literal text such as \r, and can't introduce a new physical line. */
-const DISPLAY_SPECIAL = /[\\\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g;
+const DISPLAY_SPECIAL = /[\\\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\udc80-\udcff\ufeff]/gu;
 const displayGrep = (s: string) => s.replace(DISPLAY_SPECIAL, c => {
   if (c === '\\') return '\\\\';
   if (c === '\t') return '\\t';
@@ -351,12 +351,27 @@ function undisplayGrep(s: string) {
     e === '\\' ? '\\' : e === 'r' ? '\r' : e === 't' ? '\t' : String.fromCharCode(parseInt(e.slice(1), 16)));
   return /[\x00\n\uD800-\uDFFF]/u.test(text) || displayGrep(text) !== s ? null : text;
 }
-/* ripgrep's JSON protocol carries text verbatim or, for non-UTF-8 bytes, in base64. Edwin cannot address
-   non-UTF-8 paths or write non-UTF-8 files; never use replacement characters to resolve either. */
+/* ripgrep represents malformed UTF-8 as base64. Decode paths through the host's OS-string bridge,
+   not through a text decoder with replacement characters. */
 type RgBytes = { text?: string; bytes?: string } | null;
 interface RgEvent {
   type: string;
   data?: { path?: RgBytes; lines?: RgBytes; line_number?: number | null; submatches?: { start?: number }[] };
+}
+const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+function grepBytes(value: RgBytes | undefined): Uint8Array | null {
+  const raw = value?.bytes;
+  if (typeof raw !== 'string' || raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(raw)) return null;
+  const padding = raw.endsWith('==') ? 2 : raw.endsWith('=') ? 1 : 0;
+  const bytes = new Uint8Array(raw.length / 4 * 3 - padding);
+  for (let i = 0, j = 0; i < raw.length; i += 4) {
+    const bits = (BASE64.indexOf(raw[i]) << 18) | (BASE64.indexOf(raw[i + 1]) << 12)
+      | (Math.max(0, BASE64.indexOf(raw[i + 2])) << 6) | Math.max(0, BASE64.indexOf(raw[i + 3]));
+    bytes[j++] = bits >> 16;
+    if (j < bytes.length) bytes[j++] = bits >> 8;
+    if (j < bytes.length) bytes[j++] = bits;
+  }
+  return bytes;
 }
 function grepRecord(r: Run, raw: string, emit: (line: string) => void, found: Place[]) {
   const g = r.grep!;
@@ -369,8 +384,12 @@ function grepRecord(r: Run, raw: string, emit: (line: string) => void, found: Pl
   if (event?.type !== 'match' || !d || typeof n !== 'number' || !Number.isSafeInteger(n) || n <= 0 || !Array.isArray(d.submatches)) {
     g.invalid = true; return;
   }
-  const name = d.path?.text;
-  if (typeof name !== 'string' || /[\x00\uD800-\uDFFF]/u.test(name) || name === '<stdin>') {
+  let name = d.path?.text;
+  if (name === undefined && Ed.host.files?.pathFromBytes) {
+    const bytes = grepBytes(d.path);
+    if (bytes && !bytes.includes(0)) name = Ed.host.files.pathFromBytes(bytes) ?? undefined;
+  } else if (typeof name === 'string' && !name.isWellFormed()) name = undefined;
+  if (typeof name !== 'string' || name.includes('\0') || name === '<stdin>') {
     emit('[Match skipped: filename is not representable]'); return;
   }
   const file = place(r.parse, name);
@@ -378,7 +397,16 @@ function grepRecord(r: Run, raw: string, emit: (line: string) => void, found: Pl
   if (!file || /(?:^|\/)\.\.(?:\/|$)/.test(file) || H.remoteFiles?.isPath(file)) {
     emit('[Match skipped: filename is not representable]'); return;
   }
-  const rawText = d.lines?.text, hasText = typeof rawText === 'string' && !/[\x00\uD800-\uDFFF]/u.test(rawText);
+  let rawText = d.lines?.text;
+  const latin = rawText === undefined;
+  if (rawText === undefined) {
+    const bytes = grepBytes(d.lines);
+    if (bytes) {
+      const line = EdFileCodec.decode(bytes, 'latin-1');
+      if (!line.binary) rawText = line.eol === 'crlf' ? line.text.slice(0, -1) + '\r\n' : line.text;
+    }
+  }
+  const hasText = typeof rawText === 'string' && !/[\x00\uD800-\uDFFF]/u.test(rawText);
   const eol = hasText && rawText.endsWith('\r\n') ? '\r\n' : hasText && rawText.endsWith('\n') ? '\n' : '';
   const text = hasText ? rawText.slice(0, rawText.length - eol.length) : null;
   if (text?.includes('\n')) { g.invalid = true; return; }
@@ -398,7 +426,8 @@ function grepRecord(r: Run, raw: string, emit: (line: string) => void, found: Pl
     const col = g.cmd.columns ? start + 1 : null;
     const prefix = `${label}:${n}:${col === null ? '' : `${col}:`}`;
     if (!r.cut && !g.invalid && editable) g.rows.push({ line: g.nextLine, prefix, file, n, text, eol });
-    if (r.parse.found < MAX_ERRORS) { found.push([file, n, col, msg, col === null ? null : 'byte']); r.parse.found++; }
+    const visitCol = col !== null && n === 1 && rawText?.startsWith('\ufeff') ? Math.max(1, col - 3) : col;
+    if (r.parse.found < MAX_ERRORS) { found.push([file, n, visitCol, msg, col === null || latin ? null : 'byte']); r.parse.found++; }
     emit(prefix + shown);
   }
 }
@@ -825,25 +854,36 @@ function writeRows(file: string, f: FileEdit, stamps: Map<string, string | null>
   if (v && v.modified) return `${v.name} has unsaved changes to it`;
   const stamped = canStamp(), s = stamped ? stampOf(file) : null;
   if (stamped && (s === null || s !== stamps.get(file))) return s === null ? 'it is gone' : 'it changed since the search';
-  const fh = Ed.host.files!, exact = !!(fh.readExact && fh.writeExact);
-  let text: string | null;
-  try { text = exact ? fh.readExact!(file) : Ed.Store.get(file); } catch (e) { return `it cannot be read (${thrown(e)})`; }
-  if (text === null) return 'it is gone';
-  if (stamped && stampOf(file) !== s) return 'it changed since the search';
-  const fl = text.split('\n'), cr = new Set<number>();
-  for (const row of f.rows) {
-    const l = fl[row.n - 1];
-    if (l !== row.text + (row.eol === '\r\n' ? '\r' : '') || (row.n < fl.length) !== !!row.eol) return `its line ${row.n} is not what the search found`;
-    if (row.eol === '\r\n') cr.add(row.n);
-  }
-  for (const [n, to] of f.to) fl[n - 1] = to + (cr.has(n) ? '\r' : '');
-  let out = fl.join('\n');
+  const fh = Ed.host.files!;
+  let disk: EdDecodedFile | null;
   try {
-    if (exact) {
-      out = fh.writeExact!(file, out);
-      H.filesChanged?.([{ path: fh.resolve(file), type: 2 }]);
-    } else Ed.Store.set(file, out);
-  } catch (e) { return `it could not be written (${thrown(e)})`; }
+    if (fh.readDisk) disk = fh.readDisk(file);
+    else {
+      const text = Ed.Store.get(file);
+      disk = text === null ? null : { ...EdFileCodec.withCoding(undefined, 'utf-8'), text };
+    }
+  } catch (e) { return `it cannot be read (${thrown(e)})`; }
+  if (disk === null) return 'it is gone';
+  if (disk.binary || disk.encoding === 'utf-16be' || disk.encoding === 'utf-16le') return 'its encoding does not match the raw search';
+  if (v?.fileFormat && (v.fileFormat.encoding !== disk.encoding || v.fileFormat.bom !== disk.bom))
+    return `${v.name} uses a different file coding`;
+  if (stamped && stampOf(file) !== s) return 'it changed since the search';
+  const fl = disk.text.split('\n');
+  const cr = new Set<number>();
+  for (const row of f.rows) {
+    const hasNL = row.n < fl.length;
+    let line = fl[row.n - 1];
+    if (line === undefined) return `its line ${row.n} is not what the search found`;
+    const crlf = hasNL && (disk.eol === 'crlf' || line.endsWith('\r'));
+    if (crlf && disk.eol !== 'crlf') { line = line.slice(0, -1); cr.add(row.n); }
+    if (row.n === 1 && disk.bom) line = '\ufeff' + line;
+    if (line !== row.text || row.eol !== (crlf ? '\r\n' : hasNL ? '\n' : '')) return `its line ${row.n} is not what the search found`;
+  }
+  if (disk.bom && f.to.has(1) && !f.to.get(1)!.startsWith('\ufeff')) return 'its byte order mark cannot be edited';
+  for (const [n, to] of f.to) fl[n - 1] = (n === 1 && disk.bom ? to.slice(1) : to) + (cr.has(n) ? '\r' : '');
+  const out = fl.join('\n');
+  try { Ed.Store.set(file, out, disk); }
+  catch (e) { return `it could not be written (${thrown(e)})`; }
   const now = stamped ? stampOf(file) : null;
   if (stamped) stamps.set(file, now);
   if (v) {
@@ -859,6 +899,7 @@ function writeRows(file: string, f: FileEdit, stamps: Map<string, string | null>
       } finally { v.pin = pin; }
     }
     Ed.markSaved(v);
+    if (v.fileFormat) v.fileFormat = { encoding: disk.encoding, bom: disk.bom, eol: disk.eol, binary: false };
     if (v.disk && now !== null) v.disk = { stamp: now };
   }
   return null;
