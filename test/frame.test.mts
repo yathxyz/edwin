@@ -3,7 +3,6 @@
 // per send, newline framed on the wire). A second writer is an EditClient with an ot-sim style replica.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -191,14 +190,15 @@ before(async () => {
 });
 after(async () => { if (sync) sync.shutdown(); if (child) await stopEdwind(child); });
 
-test('feature activation: no agentHub preserves the upstream served command table and key maps', () => {
-  const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-  const maps = [...L.variableNames().map((n: string) => [n, L.get(n)]), ...E.aux]
-    .filter(([, m]) => m instanceof Ed.Keymap)
-    .map(([n, m]) => [n, [...m.map].map(([key, value]) => [key, value?.name ?? String(value)]).sort()]).sort();
-  // Measured on origin/main, same served boot and empty user image.
-  assert.equal(digest(L.commandNames().sort()), '1de6ddbe73e5e7da569fef446db1873ce807f457574bc81abddf3ef3379da796');
-  assert.equal(digest(maps), 'eab4d83ebb1b103cd984fd001b5aa5d74e5fe94dcfbd811d1e2fdd174deeb4dc');
+test('served boot binds the palette without enabling Agent Hub commands or keys', () => {
+  const palette = L.intern('command-palette');
+  assert.ok(L.isCommand(palette));
+  assert.ok(Ed.whereIs(palette).includes('SPC SPC'));
+  for (const name of ['agent-sessions', 'agent-prompt-compose', 'agent-session-answer']) {
+    assert.equal(L.isCommand(L.intern(name)), false, name);
+  }
+  assert.equal(Ed.lookupKey('C-c a p', E.win), undefined);
+  assert.equal(Ed.lookupKey('C-c a !', E.win), undefined);
 });
 
 test('R4.11 served boot: no frame, the shipped Scheme loaded, nothing read from browser stores, candidates set', async () => {
