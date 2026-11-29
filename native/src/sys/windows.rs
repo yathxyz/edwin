@@ -134,7 +134,55 @@ pub fn open_for_read(p: &Path, follow_links: bool) -> io::Result<File> {
     Ok(file)
 }
 
+fn file_info(file: &File) -> io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+    let mut info = std::mem::MaybeUninit::uninit();
+    // SAFETY: the file keeps the handle alive; the API initializes info on success.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { info.assume_init() })
+}
+
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    let info = |p| OpenOptions::new().access_mode(0).open(p).and_then(|f| file_info(&f));
+    match (info(a), info(b)) {
+        (Ok(a), Ok(b)) => a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
+            && a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow,
+        _ => false,
+    }
+}
+
+pub fn file_revision(file: &File) -> io::Result<String> {
+    let info = file_info(file)?;
+    let m = file.metadata()?;
+    Ok(format!("{}:{}:{}:{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh,
+        info.nFileIndexLow, m.len(), m.creation_time(), m.last_write_time()))
+}
+
 pub fn write_file(path: &Path, text: &[u8]) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            let linked = if m.file_type().is_symlink() {
+                true
+            } else if m.is_file() {
+                file_info(&OpenOptions::new().access_mode(0).open(path)?)?.nNumberOfLinks > 1
+            } else {
+                return Err(io::Error::other("not a regular file"));
+            };
+            if linked {
+                let mut file = OpenOptions::new().write(true).create(m.file_type().is_symlink()).open(path)?;
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::other("not a regular file"));
+                }
+                file.write_all(text)?;
+                file.set_len(text.len() as u64)?;
+                return file.sync_all();
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let base = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?;

@@ -8,6 +8,8 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { readText, sha256 } from '../server/files.mts';
+import { readJournal } from '../server/journal.mts';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild } from './edit-client.mts';
 import type { EditOp } from './ot-sim.mts';
@@ -135,6 +137,100 @@ test('daemon opens and saves untouched UTF-8, BOM, Latin-1, UTF-16 and mixed EOL
     assert.equal((await a.request({ t: 'save', buf: id })).value?.saved, true, name);
     assert.deepEqual(fs.readFileSync(p), bytes, name);
   }
+});
+
+test('legacy mixed LF/CRLF journals keep clean bytes and dirty edits across migration and restart', async t => {
+  const d = makeDir(), buffers = path.join(d.dirs.state, 'buffers');
+  fs.mkdirSync(buffers);
+  const mixed = 'café 🐈\r\nsecond line\nthird\r\n', legacy = mixed.replace(/\r\n/g, '\n');
+  const dirtyOps: EditOp[] = [[0, 'café', 'recafé'], [legacy.indexOf('third') + 2, 'third', 'III']];
+  const conflictOps: EditOp[] = [[0, 'same\n', '']];
+  const fixtures = [
+    { name: 'clean', ops: [], raw: '\ufeff' + mixed, text: mixed },
+    { name: 'dirty', ops: dirtyOps, raw: mixed, text: 'recafé 🐈\r\nsecond line\nIII\r\n' },
+    // A text diff cannot tell which copy was deleted. The journal proves it was the CRLF line.
+    { name: 'conflict', ops: conflictOps, raw: 'same\r\nsame\n', before: 'same\nsame\n', text: 'same\n' },
+  ].map(({ name, ops, raw, before = legacy, text }, i) => {
+    const jid = (i + 1).toString(16).padStart(24, '0'), id = `~/${name}.txt`, file = path.join(d.dirs.home, `${name}.txt`);
+    const record = (ext: string) => path.join(buffers, jid + ext);
+    fs.writeFileSync(file, raw);
+    const entry = { jid, id, name, file, mode: 'text', ver: Number(!!ops.length), modified: !!ops.length, lastOpen: Date.now() };
+    const header = { t: 'hdr', format: 1, jid, id, name, file, mode: 'text', base: { ver: 0, sha256: sha256(before) } };
+    const batch = { t: 'b', ver: 1, cid: 'legacy-writer', seq: 1, by: { kind: 'frame', cid: 'legacy-writer' }, ops, at: Date.now() };
+    fs.writeFileSync(record('.jsonl'), [header, ...(ops.length ? [batch] : [])].map(line => JSON.stringify(line) + '\n').join(''));
+    if (ops.length) {
+      fs.writeFileSync(record('.snap'), before);
+      fs.writeFileSync(record('.saved'), before);
+    } // The clean fixture must recover the hashed base from disk, not a saved artifact.
+    return { ...entry, record, raw, text };
+  });
+  fs.writeFileSync(path.join(d.dirs.state, 'index.json'), JSON.stringify({ format: 1, buffers: fixtures.map(({ record, raw, text, ...entry }) => entry) }));
+  let daemon: EdwindChild | undefined, c: EditClient | undefined;
+  t.after(async () => { c?.close(); if (daemon) await stopEdwind(daemon, 'SIGKILL'); fs.rmSync(d.root, { recursive: true, force: true }); });
+  async function attach() {
+    daemon = await startEdwind(d);
+    const client = c = new EditClient(d.cfg.socket);
+    await client.connect(); assert.equal((await client.hello()).t, 'welcome');
+    return client;
+  }
+  const [clean, dirty, conflict] = fixtures;
+  const check = async (c: EditClient) => {
+    for (const { id, name, text } of fixtures) {
+      const opened = await c.open(id);
+      assert.equal(opened.text, text, name);
+      assert.equal(opened.meta?.modified, name !== 'clean', name);
+      if (name === 'conflict') {
+        assert.equal(opened.meta?.diskChanged, 'conflict');
+        assert.match(opened.meta?.readOnly, /legacy mixed line endings/);
+      } else {
+        assert.equal(opened.meta?.readOnly, false, name);
+        assert.deepEqual(opened.meta?.fileFormat, { encoding: 'utf-8', bom: name === 'clean', eol: 'lf', binary: false }, name);
+      }
+    }
+    const replay = await c.open(dirty.id, { since: 0 });
+    assert.equal(replay.text, null, 'the old version remains replayable');
+    assert.deepEqual(replay.edits.map(m => m.ver), [1, 2]);
+    assert.deepEqual(replay.edits[0].ops, dirtyOps, 'original acknowledged offsets were not rewritten');
+    assert.equal(replay.edits[1].by.kind, 'disk');
+    assert.equal((await c.request({ t: 'save', buf: conflict.id })).code, 'read_only');
+    assert.deepEqual(fs.readFileSync(conflict.file), Buffer.from(conflict.raw));
+  };
+  const first = await attach();
+  await check(first);
+  assert.equal(fs.readFileSync(clean.record('.snap'), 'utf8'), legacy);
+  assert.equal((await first.request({ t: 'save', buf: clean.id })).value?.saved, true);
+  assert.deepEqual(fs.readFileSync(clean.file), Buffer.from(clean.raw), 'untouched save preserves mixed bytes and BOM');
+  first.close(); await stopEdwind(daemon!);
+  // Model interruption after the migrated batch reached disk, before the saved baseline was published.
+  fs.renameSync(dirty.record('.saved'), dirty.record('.saved.mixed'));
+  fs.writeFileSync(dirty.record('.saved'), legacy);
+  const second = await attach();
+  await check(second);
+  assert.equal(fs.existsSync(dirty.record('.saved.mixed')), false);
+  assert.equal(fs.readFileSync(dirty.record('.saved'), 'utf8'), mixed);
+  assert.equal(readJournal(dirty.record('.jsonl')).header.base.sha256, sha256(legacy));
+  assert.equal((await second.request({ t: 'save', buf: dirty.id })).value?.saved, true);
+  assert.deepEqual(fs.readFileSync(dirty.file), Buffer.from(dirty.text));
+});
+
+test('a text read enforces its byte cap even when the file grows after fstat', t => {
+  const p = path.join(dir.dirs.home, 'grows-while-reading.txt'), limit = 7;
+  fs.writeFileSync(p, 'exactly');
+  assert.equal(readText(p, { limit }).text, 'exactly');
+  fs.writeFileSync(p, 'x');
+  let observed: number | undefined, bytes = 0;
+  t.mock.method(fs, 'readSync', new Proxy(fs.readSync, {
+    apply(read, self, args) {
+      const n = Reflect.apply(read, self, args);
+      if (args[0] === observed) bytes += n;
+      return n;
+    },
+  }));
+  assert.throws(() => readText(p, { limit, check: fd => {
+    observed = fd;
+    fs.appendFileSync(p, 'a much longer file than expected');
+  } }), { code: 'refused_path', message: /layout read limit/ });
+  assert.equal(bytes, limit + 1, 'only one extra byte was needed to detect overflow');
 });
 
 test('explicit revert reinterprets bytes; pending save coding and text survive daemon restart', async t => {

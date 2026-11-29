@@ -147,7 +147,9 @@ tab setting as `SPC p p`.
 `edwin -g DIR`, and in a daemon client with `edwinclient DIR` or `edwinclient -c DIR`.
 `RET` opens the entry at point, `-` or `^` goes up, and `f` prompts for a filter (enter an
 empty filter to clear it). `+` creates a directory; `d` marks entries for deletion and `x`
-asks before deleting them. `find-file` starts in the listed directory. The palette's file
+asks before deleting them; Edwin refuses a stale listing if the directory was replaced.
+On hosts without safe directory-relative deletion, Dired refuses the operation.
+`find-file` starts in the listed directory and uses the same file backend. The palette's file
 source and project search also start there unless a project root is configured.
 
 ## File encodings
@@ -156,10 +158,15 @@ Edwin recognizes UTF-8 and UTF-8/UTF-16 byte-order marks. Otherwise it opens mal
 UTF-8 as Latin-1, one character per byte. It writes back the buffer's encoding, BOM, and
 line endings; mixed LF/CRLF endings are kept verbatim. Non-default encodings appear in the
 mode line. NUL-containing data and recognized binary formats open read-only in a byte view.
-`M-x revert-buffer-with-coding-system` rereads the file with a chosen encoding;
+`M-x revert-buffer-with-coding-system` rereads the file with a chosen encoding. Plain
+`revert-buffer` keeps that override as long as the on-disk revision has not changed.
 `M-x set-buffer-file-coding-system` changes the next save. Choices are `utf-8`, `utf-8-bom`,
 `utf-16le`, `utf-16be`, and `latin-1`. The UTF-16 save choices write a BOM. Saving as Latin-1
 refuses characters outside that encoding instead of replacing them.
+Named `:w` copies preserve the format; a name for the visited file uses the normal save path.
+Local saves stage regular single-link files beside the original before replacing it. A symlink
+or hard link is written in place, only after encoding succeeds. Desktop and daemon file visits
+refuse non-regular files and files larger than 32 MiB.
 
 On Linux the desktop editor and the SSH file backend preserve non-UTF-8 path bytes. The Node
 daemon skips names its filesystem authorization cannot represent and notes the omission in listings.
@@ -172,7 +179,9 @@ In desktop Edwin, use `C-x C-f`, `SPC f f` or `:e` with `/ssh:host:/absolute/pat
 your local editor; it does not require edwind on the other host. A directory opens Dired with
 or without a trailing slash. `C-x C-f` offers names from the remote directory. To replace a prefilled
 local directory in that prompt, clear it or type a second `/` before `ssh:`. `SPC p g` searches the
-remote directory tree (saved text, Python regular expressions); `SPC p f` completes remote filenames.
+remote directory tree using Python regular expressions and the same automatic decoding as an SSH
+file visit. It searches saved text, skipping binary files and files larger than 64 MiB.
+`SPC p f` completes remote filenames.
 
 Edwin uses the system OpenSSH client (`ssh.exe` on Windows) and the user's SSH config and agent.
 The remote system needs a POSIX login shell and `python3` (3.8 or later). Edwin sends a helper with

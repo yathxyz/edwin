@@ -892,6 +892,8 @@ function fileCoding(value: SchemeValue): EdFileCoding {
   if (!coding) return signal('user-error', `Unknown file coding system: ${name}`);
   return coding;
 }
+// An explicit read override describes an observed disk revision, not the next save.
+const localReadCoding = new WeakMap<EdBuffer, EdReadCoding>();
 function revertFile(b: EdBuffer, coding?: EdFileCoding) {
   if (b.shared && Ed.hooks.revertShared) return Ed.hooks.revertShared(b, coding) as SchemeValue | Promise<unknown>;
   const name = b.file;
@@ -899,9 +901,13 @@ function revertFile(b: EdBuffer, coding?: EdFileCoding) {
   if (Ed.hooks.remoteFiles?.isPath(name)) return Ed.hooks.remoteFiles.revert(b, coding);
   try {
     if (host.files?.readDisk) {
-      const disk = host.files.readDisk(name, coding);
+      const known = localReadCoding.get(b);
+      const disk = host.files.readDisk(name, coding, known);
       if (!disk) return signal('file-error', `No such file: ${name}`);
-      Ed.installDiskFile(b, disk);
+      const { revision, ...file } = disk;
+      Ed.installDiskFile(b, file);
+      if (coding && revision !== undefined) localReadCoding.set(b, { coding, revision });
+      else if (revision !== known?.revision) localReadCoding.delete(b);
     } else {
       if (coding && coding !== 'utf-8') return signal('user-error', 'This host stores files as Unicode text, not disk bytes');
       Ed.resetLocalText(b, new globalThis.Rope(Ed.Store.get(name) ?? '')); Ed.markSaved(b);
@@ -945,6 +951,7 @@ function writeTo(b: EdBuffer, given: string) {
   b.fileCodingVersion = undefined;
   if (Ed.hooks.wrote) Ed.hooks.wrote(b, name);
   Ed.message(ok ? `Wrote ${fileLabel(name)}` : `Wrote ${name} (kept for this session only: browser storage is unavailable)`);
+  localReadCoding.delete(b);
 }
 CMD('save-buffer', async () => (cur().file || cur().brainNote || cur().brainBody ? [] : [await (Ed.hooks.readFileName?.('File to save in: ') ||
   Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))]),
@@ -974,6 +981,41 @@ CMD('write-file', async () => [await readFileName('Write file: ')], 'FILENAME', 
   };
   const r = writeTo(b, name);
   return r instanceof Promise ? r.then(finish) : finish();
+});
+
+D('write-region', 'START END FILENAME', 'Write the text from START to END to FILENAME. With both bounds #f, write the whole buffer.', ([s, e, f]) => {
+  const b = cur(), name = str(f), remote = Ed.hooks.remoteFiles;
+  if (b.fileFormat?.binary) return signal('buffer-read-only', b);
+  const from = s === false ? 0 : pos(b, s), to = e === false ? b.rope.length : pos(b, e);
+  const whole = from === 0 && to === b.rope.length, file = b.file;
+  const write = (visited: boolean) => {
+    if (visited) {
+      if (!whole) return signal('user-error', 'Cannot write only a region to the visited file');
+      const old = E.current; E.current = b;
+      try { return L.call('save-buffer', []); } finally { E.current = old; }
+    }
+    if (remote?.isPath(name)) return remote.writeRegion(name, b, from, to);
+    try { Ed.Store.set(name, b.rope.slice(from, to), whole ? b.fileFormat : undefined); }
+    catch (e) { return signal('file-error', `Cannot write ${name}: ${e && e.message ? e.message : e}`); }
+    Ed.message(`Wrote ${name}`); return false;
+  };
+  if (!file) return write(false);
+  if (file === name || (b.shared && b.id === name)) return write(true);
+  if (remote?.isPath(file)) return remote.isPath(name) ? remote.sameFile(file, name).then(write) : write(false);
+  if (remote?.isPath(name)) return write(false);
+  if (b.shared && Ed.hooks.saveShared) {
+    const target = host.files ? fileOf(name) : name;
+    if (!host.files || Ed.hooks.servedPath?.(target)) {
+      return Ed.sync.call({ cmd: 'visit-id', args: [target, b.id] }).then(reply => {
+        if (reply.error && reply.error.condition !== 'no_buffer')
+          return signal('file-error', reply.error.report || reply.error.condition);
+        return write(reply.value === true);
+      });
+    }
+    return write(false);
+  }
+  const files = host.files;
+  return write(!!files && (files.truename(file) === files.truename(name) || !!files.sameFile?.(file, name)));
 });
 D('file-exists-p', 'FILENAME', 'Non-nil if FILENAME exists. An SSH path returns an asynchronous result.', ([n]) => {
   const name = str(n), remote = Ed.hooks.remoteFiles;

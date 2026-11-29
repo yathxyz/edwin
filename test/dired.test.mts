@@ -135,6 +135,20 @@ test('D deletes after y; a directory that is not empty takes a typed yes; d and 
   assert.match(messages(), /Deleted 1 of 1/);
 });
 
+test('recursive confirmation never deletes from a directory substituted for the served listing', async () => {
+  put('stale/inbox/full/report.md', 'listed\n');
+  put('stale/archive/full/report.md', 'not listed\n');
+  await dired('stale/inbox');
+  goTo('full'); await keys('D'); await type('y');
+  assert.match(E.mini.prompt, /full is not empty/);
+  fs.renameSync(at('stale/inbox'), at('stale/original'));
+  fs.symlinkSync('archive', at('stale/inbox'));
+  await type('yes\n');
+  assert.match(messages(), /Listed directory changed/);
+  assert.equal(fs.readFileSync(at('stale/archive/full/report.md'), 'utf8'), 'not listed\n');
+  assert.equal(fs.readFileSync(at('stale/original/full/report.md'), 'utf8'), 'listed\n');
+});
+
 test('R renames the file at point and an open buffer follows; with marks R and C go into a directory; + makes one', async () => {
   put('mv/a.md', 'ay\n'); put('mv/b.md', 'bee\n'); put('mv/c.md');
   await dired('mv');
@@ -216,4 +230,57 @@ test('a note starts find-file and dired-jump in its own directory under the note
   await until(() => cur().mode === 'dired-mode', 'the listing');
   assert.equal(cur().dired.dir, area);
   assert.equal(here(), 'next.md');
+});
+
+test('an explicit native listing and an edwind listing can own the same pathname', async () => {
+  const named = at('split/notes'), disk = at('native-side/notes');
+  put('split/notes/report.md', 'served copy\n');
+  put('split/notes/kids/served-only.md');
+  put('native-side/notes/report.md', 'native copy\n');
+  put('native-side/notes/kids/native-only.md', 'native child\n');
+  const files = Ed.host.files, dirs = Ed.host.dirs, { servedPath, visit } = Ed.hooks;
+  const routed = (name: string) => name === named || name.startsWith(named + '/');
+  // Map the client machine's path to separate fixture files but keep its displayed names unchanged.
+  const localPath = (p: string) => routed(p) ? disk + p.slice(named.length) : p;
+  Ed.host.files = {
+    cwd: named, resolve: (p: string) => path.resolve(named, p), truename: (p: string) => path.resolve(named, p),
+    read: (p: string) => fs.readFileSync(localPath(p), 'utf8'), label: (p: string) => p,
+    tree: {
+      list: (p: string) => ({ names: fs.readdirSync(localPath(p)), identity: null }),
+      entry: (p: string) => {
+        const st = fs.statSync(localPath(p), { throwIfNoEntry: false });
+        return st ? { kind: st.isDirectory() ? 'dir' : 'file', size: st.size, mode: st.mode, mtime: st.mtimeMs } : null;
+      },
+    },
+  };
+  Ed.host.dirs = { cwd: named, home: '' };
+  Ed.hooks.servedPath = routed;
+  Ed.hooks.visit = (name: string, display = true) => routed(name) ? visit(name.slice(named.length + 1), display) : Ed.openLocalFile(name, display);
+  try {
+    await Ed.hooks.findDirectory(named + '/', true);
+    const native = cur();
+    goTo('kids'); await keys('RET');
+    assert.deepEqual(names(), ['native-only.md'], 'RET descends on the native machine');
+    await keys('^');
+    assert.equal(cur().dired.dir, named); assert.equal(here(), 'kids');
+    goTo('report.md'); await keys('RET');
+    assert.equal(cur().file, named + '/report.md'); assert.equal(cur().text, 'native copy\n'); assert.ok(!cur().shared);
+    const nativeReport = cur();
+    await Ed.hooks.findDirectory(named + '/', true);
+    await keys('SPC f f'); await type('kids/');
+    await until(() => Ed.miniCandidates().includes('native-only.md'), 'native completion');
+    assert.deepEqual(Ed.miniCandidates(), ['native-only.md']);
+    await type('native-only.md\n');
+    assert.equal(cur().file, named + '/kids/native-only.md'); assert.equal(cur().text, 'native child\n'); assert.ok(!cur().shared);
+
+    await Ed.hooks.findDirectory(named + '/', false);
+    assert.notEqual(cur().dired.fs, native.dired.fs);
+    goTo('kids'); await keys('RET'); assert.deepEqual(names(), ['served-only.md']);
+    await keys('^'); assert.equal(cur().dired.dir, named);
+    goTo('report.md'); await keys('RET');
+    await until(() => cur().shared && cur().text === 'served copy\n', 'served copy opened beside local copy');
+    assert.equal(cur().file, nativeReport.file);
+  } finally {
+    Ed.host.files = files; Ed.host.dirs = dirs; Ed.hooks.servedPath = servedPath; Ed.hooks.visit = visit;
+  }
 });

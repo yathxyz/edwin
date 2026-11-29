@@ -370,7 +370,7 @@ export class Notes {
   /* ---------- buffers (R11.4) ---------- */
   /* The notesDir-relative id of a buffer that the index covers, else null. */
   noteIdOf(sb: SBuf | null | undefined): string | null {
-    if (!sb || !sb.file || sb.special || sb.big) return null;
+    if (!sb || !sb.file || sb.special) return null;
     const id = relativeFileId(sb.file, this.realRoot);
     if (id === null || !NOTE_EXT.test(id) || id.split('/').some(s => s.startsWith('.') && s.length > 1 && s !== '..')) return null;
     if (ignoreMatcher(this.ignorePatterns())(id, false)) return null;
