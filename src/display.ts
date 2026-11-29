@@ -101,6 +101,7 @@ const FACES: Record<string, DispFaceSpec> = {
   co: { fg: 'co' }, nu: { fg: 'co' }, qu: { fg: 'co' }, pa: { fg: 'pa' },
   /* the tree-sitter highlighting's own (syntax.ts): types, builtins, properties */
   ty: { fg: 'ty' }, bi: { fg: 'bi' }, pr: { fg: 'pr' },
+  'scheme-result': { fg: 'dc' }, 'scheme-error': { fg: 'rb1', w: 600 },
   'pa.d0': { fg: 'rb0', p: 2 }, 'pa.d1': { fg: 'rb1', p: 2 }, 'pa.d2': { fg: 'rb2', p: 2 }, 'pa.d3': { fg: 'rb3', p: 2 }, 'pa.d4': { fg: 'rb4', p: 2 }, 'pa.d5': { fg: 'rb5', p: 2 },
   rg: { bg: 'region', p: 3 }, lz: { bg: 'lazy', p: 3 }, im: { bg: 'match', p: 3 }, pm: { bg: 'paren', p: 3 }, px: { bg: 'mismatch', p: 3 },
   snipe: { bg: 'snipe', a: 0.45, p: 3 },
@@ -334,7 +335,7 @@ function glyphsOf1(line: EdRenderedLine) {
     const isCur = r.k === 'cur';
     const isPoint = isCur || r.k === 'secondary';
     const k = isCur ? r.cls.split(' ').filter(c => c && !CURSOR_CLS.has(c)).join(' ') : r.cls;
-    if (r.k === 'eol' || r.k === 'ell') { for (const ch of r.t!) push(ch, charWidth(ch.codePointAt(0)!), r.s, k, false); continue; }
+    if (r.k === 'eol' || r.k === 'ell' || r.k === 'virtual') { for (const ch of r.t!) push(ch, charWidth(ch.codePointAt(0)!), r.s, k, false); continue; }
     if (isPoint && r.e === r.s) { push(' ', 1, r.s, k, isCur); continue; }
     if (r.k === 'avy') { let p = r.s; for (const ch of r.t!) { push(ch, charWidth(ch.codePointAt(0)!), p, k, false); p += ch.length; } pos = Math.max(pos, r.e); continue; }
     const sp = special(k);

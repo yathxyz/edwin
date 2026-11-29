@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
 
-type Globals = typeof globalThis & { L: Edwin };
+type Globals = typeof globalThis & { L: Edwin; EdSchemeDev: Edwin };
 /* The model a model frame hands its backend (src/display.ts). */
 interface Face { fg?: string; bg?: string; weight?: number; bold?: boolean; italic?: boolean; underline?: boolean; strike?: boolean; box?: boolean }
 interface Segment { x: number; w: number; text: string; f: number }
@@ -418,17 +418,18 @@ test('direct undo discards owner folds and redraws the restored text while idle'
 });
 
 for (const action of ['toggle', 'undo']) {
-  test(`direct owner fold ${action} redraws while a keyboard command is pending`, async () => {
+  test(`direct owner fold ${action} redraws while a Scheme evaluation is pending`, async () => {
     const b = await show(`*pending ${action}*`, 'scheme-mode', 'heading\nbody\nnext');
     await type('A!'); await keys('ESC');
     Ed.setBufferFolds(b, [{ s: 8, e: 13 }]);
     await nextDraw();
     assert.equal(row(model!, 1).trimEnd(), 'next');
 
-    // C-c C-b (eval-buffer) waits for its server result without reading another key.
-    const started = Promise.withResolvers<void>(), result = Promise.withResolvers<void>();
-    const original = Ed.hooks.evalServer;
-    Ed.hooks.evalServer = () => { started.resolve(); return result.promise; };
+    const dev = (globalThis as Globals).EdSchemeDev;
+    const started = Promise.withResolvers<void>();
+    let finish: (r: { printed: string }) => void = () => {};
+    const original = dev.remoteEvaluate;
+    dev.remoteEvaluate = (request: Edwin) => { finish = request.onResult; started.resolve(); return true; };
     const command = keys('C-c C-b');
     try {
       await started.promise;
@@ -439,11 +440,29 @@ for (const action of ['toggle', 'undo']) {
       assert.deepEqual([row(model!, 0).trimEnd(), row(model!, 1).trimEnd()],
         [action === 'toggle' ? 'heading!' : 'heading', 'body']);
     } finally {
-      result.resolve(); await command;
-      Ed.hooks.evalServer = original;
+      finish({ printed: '42' }); await command;
+      dev.remoteEvaluate = original;
     }
   });
 }
+
+test('a paused Scheme call shows each frame’s own locals', async () => {
+  const b = await show('debug-frames.scm', 'scheme-mode', [
+    '(define (debug-leaf y) (break) (+ y 1))',
+    '(define (debug-parent x) (+ 10 (debug-leaf (* x 2))))',
+    '(debug-parent 5)',
+  ].join('\n'));
+  await keys('SPC m e d');
+  b.pt = Ed.lineStartB(b, 2); await keys('SPC m e d');
+  b.pt = Ed.lineStartB(b, 3); await keys('SPC m e d');
+  try {
+    assert.match(E.current.text, /1:  \(debug-leaf y=10\).*\n  2:  \(debug-parent x=5\)/);
+    await keys('j RET'); assert.equal(E.echo, 'y = 10');
+    await keys('j RET'); assert.equal(E.echo, 'x = 5');
+  } finally {
+    await keys('q'); await nextDraw();
+  }
+});
 
 test('appending and reinstalling owner folds in one task draws only the folded result', async () => {
   const b = await show('*streaming transcript*', 'fundamental-mode', 'call\nout\n');
@@ -902,6 +921,7 @@ test('FACES mirror the page\'s stylesheets: index.html, markdown-mode, Org, dire
   /* index.html selectors and the face each one is */
   const SEL: Record<string, string> = {
     '.kw': 'kw', '.fn': 'fn', '.st': 'st', '.dc': 'dc', '.cm': 'cm', '.co': 'co', '.nu': 'nu', '.qu': 'qu', '.pa': 'pa', '.ty': 'ty', '.bi': 'bi', '.pr': 'pr',
+    '.scheme-result': 'scheme-result', '.scheme-error': 'scheme-error',
     '.pa.d0': 'pa.d0', '.pa.d1': 'pa.d1', '.pa.d2': 'pa.d2', '.pa.d3': 'pa.d3', '.pa.d4': 'pa.d4', '.pa.d5': 'pa.d5',
     '.rg': 'rg', '.lz': 'lz', '.im': 'im', '.pm': 'pm', '.px': 'px', '.avy': 'avy', '#snipe div': 'snipe',
     '#frame .inline-image-note': 'inline-image-note',

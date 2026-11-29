@@ -45,6 +45,8 @@ pub const JS: &[(&str, &str)] = &[
     ("lsp", include_str!("../../src/lsp.js")),
     ("ot", include_str!("../../src/ot.js")),
     ("sync", include_str!("../../src/sync.js")),
+    ("scheme-dev", include_str!("../../src/scheme-dev.js")),
+    ("scheme-repl", include_str!("../../src/scheme-repl.js")),
     ("history-view", include_str!("../../src/history-view.js")),
     ("window-tabs", include_str!("../../src/window-tabs.js")),
     ("window-layouts", include_str!("../../src/window-layouts.js")),

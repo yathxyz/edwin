@@ -17,6 +17,16 @@ function cursors(): Cursor[] {
 }
 const points = () => cursors().map(([point]) => point);
 
+test('live Scheme evaluation runs once at the primary cursor', async () => {
+  const primary = '(set! cursor-eval-count (+ cursor-eval-count 1))';
+  const secondary = '(set! cursor-eval-count (+ cursor-eval-count 100))';
+  show(`${primary}\n${secondary}\n`, 2);
+  ed.eval(`(scheme-mode) (evil-emacs-state) (define cursor-eval-count 0) (add-cursor ${primary.length + 3})`);
+  await ed.keys('C-M-x');
+  assert.equal(ed.eval('cursor-eval-count'), 1);
+  assert.deepEqual(points(), [2, primary.length + 3]);
+});
+
 // A remote operation is not replayed at every cursor, but must shift their markers.
 test('edits before, between, at, and beyond cursors shift their points', async t => {
   for (const [label, at, del, ins, want] of [

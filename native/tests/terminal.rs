@@ -1933,7 +1933,7 @@ fn a_shipped_library_can_be_loaded_after_startup() {
         let d = workdir("shipped-library");
         let mut t = Pty::spawn(&d, &[], env);
         t.ready().keys_until(
-            ":(begin (require 'debug) (when (bound? 'debugger-show-locals) (message \"Shipped library ~a\" 'loaded)))\r",
+            ":(begin (require 'threads) (when (bound? 'thread-join!) (message \"Shipped library ~a\" 'loaded)))\r",
             b"Shipped library loaded",
         );
         t.keys(":q!\r");
@@ -2077,6 +2077,96 @@ fn a_buffer_follows_its_file_and_a_save_over_a_change_asks() {
     t.keys("ggx:wq\r");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(&a), "ero\none\nwo\n");
+}
+
+#[test]
+fn scheme_evaluation_displays_inline_results_and_discards_them_on_edit() {
+    let d = workdir("scheme-inline");
+    let path = d.join("live.scm");
+    let text = "(+ 417900 32)\n(car 5)\n";
+    std::fs::write(&path, text).unwrap();
+    let mut t = Pty::spawn(&d, &["live.scm"], &[]);
+    t.ready();
+    let shown = t.out.len();
+    t.keys(" med");
+    t.wait_for(shown, "⇒ 417932".as_bytes());
+    assert_eq!(read(&path), text, "an overlay must not write buffer text");
+    let error = t.out.len();
+    t.keys("j med");
+    t.wait_for(error, "⇒ car: expected pair, got 5".as_bytes());
+    t.keys(" mex");
+    t.wait_for(error, b"*Backtrace*");
+    t.keys("q");
+
+    t.keys("ggA ").esc();
+    let redraw = t.out.len();
+    t.resize(84, 24);
+    t.wait_for(redraw, b"417900");
+    assert!(
+        !contains(&t.out[redraw..], "⇒ 417932".as_bytes()),
+        "editing the annotated line must clear its overlay"
+    );
+    t.keys(":q!\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn scheme_definition_visit_keeps_the_source_file_coding() {
+    let d = workdir("scheme-source-coding");
+    std::fs::create_dir_all(d.join("config/edwin")).unwrap();
+    std::fs::write(
+        d.join("config/edwin/init.scm"),
+        "(load \"definition.scm\")\n",
+    )
+    .unwrap();
+    let bytes = utf16_bom("; café source marker\r\n(define (coding-source) 42)\r\n", false);
+    std::fs::write(d.join("definition.scm"), &bytes).unwrap();
+    std::fs::write(d.join("call.scm"), "(coding-source)\n").unwrap();
+    let mut t = Pty::spawn(&d, &["call.scm"], &[]);
+    t.ready().keys(" mej");
+    t.wait_for(0, b"source marker");
+    let from = t.out.len();
+    t.keys(":sav copy.scm\r");
+    t.wait_for(from, b"Wrote copy.scm");
+    assert_eq!(std::fs::read(d.join("copy.scm")).unwrap(), bytes);
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn scheme_repl_reads_multiline_forms_streams_and_recalls_history() {
+    let d = workdir("scheme-repl");
+    std::fs::write(d.join("live.scm"), "(define (twice n) (+ n n))\n").unwrap();
+    let mut t = Pty::spawn(&d, &["live.scm"], &[]);
+    t.ready().keys(" med");
+    let open = t.out.len();
+    t.keys(" mez");
+    t.wait_for(open, b"scheme>");
+    let multiline = t.out.len();
+    t.keys("(+ (twice 11)\r 700000)\r");
+    t.wait_for(multiline, b"700022");
+    let streaming = t.out.len();
+    t.keys("(begin (display (string-append \"streamed-\" \"before-return\\n\")) (let loop () (loop)))\r");
+    t.wait_for(streaming, b"streamed-before-return");
+    let interrupted = t.out.len();
+    t.keys("\x03\x03");
+    t.wait_for(interrupted, b"Interrupted");
+    let next = t.out.len();
+    t.keys("(+ 123000 456)\r");
+    t.wait_for(next, b"123456");
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+
+    let mut t = Pty::spawn(&d, &["live.scm"], &[]);
+    t.ready().keys(" mez");
+    t.wait_for(0, b"scheme>");
+    let recalled = t.out.len();
+    t.keys("\x1bp");
+    t.wait_for(recalled, b"123000");
+    t.keys("\x18\x03");
+    t.wait_for(recalled, b"Modified buffers exist; exit anyway?");
+    t.keys("yes\r");
+    assert_eq!(t.exit(), 0);
 }
 
 /// A local CLI with a space in its name. Keep the argv and stdin as seen by the process, not as displayed by

@@ -59,6 +59,7 @@ body.offline #notice { display: block; }
 <div id="status"><span>Edwin console</span><span class="st" data-state="connecting">connecting</span><span id="who"></span><span style="flex:1"></span><a href="../">back to the board</a></div>
 <!-- The runtime, in the order of index.html (host-browser first; ot and sync last). -->
 <script src="src/host-browser.js"></script>
+<script>globalThis.SCHEME_MODE = 'gen';</script>
 <script src="src/scheme.js"></script>
 <script src="src/runtime.js"></script>
 <script src="src/text.js"></script>
@@ -98,13 +99,15 @@ body.offline #notice { display: block; }
 <script src="src/lsp.js"></script>
 <script src="src/ot.js"></script>
 <script src="src/sync.js"></script>
+<script src="src/scheme-dev.js"></script>
+<script src="src/scheme-repl.js"></script>
 <script src="src/history-view.js"></script>
 <script src="src/window-tabs.js"></script>
 <script src="src/window-layouts.js"></script>
 <script src="src/display.js"></script>
 <script>
 (async () => {
-  const SCM = ['emacs', 'evil', 'org', 'ai', 'init', 'notes-syntax', 'address', 'markdown', 'babel', 'brain', 'pi', 'gptel', 'prog', 'next-error', 'lsp', 'lispy'];
+  const SCM = ['emacs', 'evil', 'org', 'ai', 'init', 'notes-syntax', 'address', 'markdown', 'babel', 'brain', 'pi', 'gptel', 'prog', 'next-error', 'lsp', 'lispy', 'debug'];
   const st = document.querySelector('#status .st'), who = document.getElementById('who');
   const state = s => { st.dataset.state = s; st.textContent = s; document.body.classList.toggle('offline', s !== 'online'); };
   const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* in memory only */ } } };

@@ -13,7 +13,7 @@ export type SchemeMode = 'direct' | 'gen';
 /* A source location, as sourceLocation gives it. */
 export interface SourceLoc { file: string | null; line: number; col: number }
 /* A frame of the shadow stack (R4.34). */
-export interface StackFrame { proc: SchemeValue; frame: SchemeValue; loc: SourceLoc | null }
+export interface StackFrame { proc: SchemeValue; frame: SchemeValue; loc: SourceLoc | null; scope?: SchemeValue }
 export interface SchemeErrorObject extends Error { kind: string; irritants: SchemeValue[]; payload?: SchemeValue; shadow?: unknown; signalled?: boolean }
 export interface SymObject { name: string }
 export interface PairObject { car: SchemeValue; cdr: SchemeValue }

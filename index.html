@@ -149,6 +149,8 @@ body {
 .fn { color: var(--fn); font-weight: 500; }
 .st { color: var(--st); }
 .dc { color: var(--dc); font-style: italic; }
+.scheme-result { color: var(--dc); }
+.scheme-error { color: var(--rb1); font-weight: 600; }
 .cm { color: var(--cm); font-style: italic; }
 .co, .nu, .qu { color: var(--co); }
 .pa { color: var(--pa); }
@@ -248,12 +250,13 @@ body {
 /* The shipped Scheme is scm/*.scm next to this page, fetched as the console page fetches it, while the core files load;
    require and load find the other files there by name (EdHost.sources). */
 const scmLoaded = (async () => {
-  const SCM = ['emacs', 'evil', 'org', 'ai', 'init', 'notes-syntax', 'address', 'markdown', 'babel', 'brain', 'pi', 'prog', 'next-error', 'lsp', 'lispy'];
+  const SCM = ['emacs', 'evil', 'org', 'ai', 'init', 'notes-syntax', 'address', 'markdown', 'babel', 'brain', 'pi', 'prog', 'next-error', 'lsp', 'lispy', 'debug'];
   const texts = await Promise.all(SCM.map(async name => { const r = await fetch(`scm/${name}.scm`); if (!r.ok) throw new Error(`scm/${name}.scm: HTTP ${r.status}`); return r.text(); }));
   return Object.fromEntries(SCM.map((name, i) => [name + '.scm', texts[i]]));
 })();
 </script>
 <script src="src/host-browser.js"></script>
+<script>globalThis.SCHEME_MODE = 'gen';</script>
 <script src="src/scheme.js"></script>
 <script src="src/runtime.js"></script>
 <script src="src/text.js"></script>
@@ -293,6 +296,8 @@ const scmLoaded = (async () => {
 <script src="src/lsp.js"></script>
 <script src="src/ot.js"></script>
 <script src="src/sync.js"></script>
+<script src="src/scheme-dev.js"></script>
+<script src="src/scheme-repl.js"></script>
 <script src="src/history-view.js"></script>
 <script src="src/window-tabs.js"></script>
 <script src="src/window-layouts.js"></script>

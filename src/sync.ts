@@ -16,7 +16,7 @@
 type SyncBy = {
   kind: 'frame' | 'cli' | 'web' | 'disk' | 'server' | 'agent'; cid?: string | null; device?: string | null; session?: string; thread?: string; agent?: string; tab?: unknown;
 };
-type SyncCondition = { condition: string; report: string; restarts?: unknown[]; backtrace?: string[]; currentBody?: string };
+type SyncCondition = { condition: string; report: string; restarts?: unknown[]; backtrace?: string[]; currentBody?: string; thread?: number };
 type SyncAnchor = { id: string; pos: number; label?: string };
 type SyncMeta = { file: string | null; mode: string; modified: boolean; readOnly: string | boolean; saved: number; diskChanged: string | null; eol: 'lf' | 'crlf'; fileFormat?: EdFileFormat | null; anchors: SyncAnchor[]; locals: Record<string, unknown>; ver: number };
 type SyncWelcomeMsg = { t: 'welcome'; proto: number; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> & { agentHub?: { steer: boolean } } };
@@ -35,19 +35,24 @@ type SyncAckMsg = { t: 'ack'; buf: string; seq: number | null; ver: number; h?: 
 type SyncEditsMsg = { t: 'edits'; buf: string; ver: number; ops: EdOTOp[]; by: SyncBy; undo?: SyncUndo; h?: number };
 type SyncSelMsg = { t: 'sel'; buf: string; by: SyncBy; ranges: unknown[] };
 type SyncEchoMsg = { t: 'msg'; text: string; level: string };
-type SyncDisplayMsg = { t: 'display'; buf: string; how: string };
+type SyncDisplayMsg = { t: 'display'; buf: string; how: string; point?: number };
 type SyncImageMsg = { t: 'image'; gen: number; forms: string[] };
 type SyncVarMsg = { t: 'var'; name: string; value: unknown };
 type SyncAskMsg = { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown };
+type SyncSchemeOutputMsg = { t: 'scheme-output'; rid: string; text: string };
+type SyncSchemeStopMsg = { t: 'scheme-stop'; rid: string; loc: EdSchemeLocation | null; buf: string; stopped: boolean };
+type SyncSchemeSourceMsg = { t: 'scheme-source'; loc: EdSchemeLocation };
 /* A task changed in brain (edwind's brain-tasks-follow; brain.ts asks for it and listens). */
 type SyncTasksMsg = { t: 'tasks' };
 type SyncServerMsg = SyncWelcomeMsg | SyncBootstrapInitMsg | SyncBootstrapReadyMsg | SyncPingMsg | SyncErrorMsg | SyncResultMsg | SyncOpenedMsg | SyncSnapMsg | SyncChunkMsg | SyncMetaMsg | SyncMovedMsg
-  | SyncKilledMsg | SyncAckMsg | SyncEditsMsg | SyncSelMsg | SyncEchoMsg | SyncDisplayMsg | SyncImageMsg | SyncVarMsg | SyncAskMsg | SyncTasksMsg;
+  | SyncKilledMsg | SyncAckMsg | SyncEditsMsg | SyncSelMsg | SyncEchoMsg | SyncDisplayMsg | SyncImageMsg | SyncVarMsg | SyncAskMsg | SyncTasksMsg
+  | SyncSchemeOutputMsg | SyncSchemeStopMsg | SyncSchemeSourceMsg;
 /* a message to edwind */
 type SyncOut = { t: string; [k: string]: unknown };
 /* the answer to a call, save or revert: the result frame without t and rid */
 type SyncReply = { value?: unknown; error?: SyncCondition; msg?: string; out?: string };
-type SyncCall = { resolve: (r: SyncReply) => void; frame: EdFrame | null; at: number; rid: string };
+type SyncLiveEval = { rid: string; evaluation: { source?: EdSchemeLocation; step?: boolean; repl?: true }; output?: (text: string) => void };
+type SyncCall = { resolve: (r: SyncReply) => void; frame: EdFrame | null; at: number; rid: string; live?: SyncLiveEval };
 /* an undo group (R6.15), a batch queued and in flight, and a sequenced batch of b.hist */
 type SyncUndo = { g: string | number; of?: string | number; ofCid?: string | null };
 type SyncBatch = { ops: EdOTOp[]; undo: SyncUndo };
@@ -59,7 +64,7 @@ type SyncSnap = { rid?: string; ver: number; text: string; meta: SyncMeta };
 type SyncTimer = number & { unref?: () => void };
 type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null };
 type SyncCtx = { point?: number; mark?: number; buffer?: string | number; prefix?: SchemeValue };
-type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer; ctx?: unknown };
+type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown };
 type SyncPending = { buf: string; sver: number; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
 type SyncListener = (...args: unknown[]) => unknown;
 /* a replica's protocol state (b.sync) */
@@ -124,6 +129,8 @@ type SyncClient = {
   epochChanged: boolean;
   buffers: Map<string, SyncBuffer>;
   calls: Map<string, SyncCall>;
+  liveRid: string | null;
+  stopped: { rid: string; buf: string } | null;
   listeners: Map<string, SyncListener[]>;
   ridN: number;
   backoff: number;
@@ -131,6 +138,7 @@ type SyncClient = {
   closing: boolean;
   spinning: number;
   asks: SyncAsk[];
+  activeAsk: { rid: string; cancel: EdPromptCancel } | null;
   askPending: boolean;
   startP?: Promise<SyncWelcomeMsg>;
   firstWelcome?: ((m: SyncWelcomeMsg) => void) | null;
@@ -182,8 +190,8 @@ const originOf = (by: SyncBy | null | undefined) => (by && by.kind === 'disk' ? 
 const sync: SyncClient = {
   state: 'offline', started: false, ready: false, cid: null, device: null, transport: null, sock: null,
   epoch: null, boot: null, gen: 0, welcome: null, epochChanged: false,
-  buffers: new Map(), calls: new Map(), listeners: new Map(),
-  ridN: 0, backoff: BACKOFF_MIN, reconnectTimer: null, closing: false, spinning: 0, asks: [], askPending: false,
+  buffers: new Map(), calls: new Map(), liveRid: null, stopped: null, listeners: new Map(),
+  ridN: 0, backoff: BACKOFF_MIN, reconnectTimer: null, closing: false, spinning: 0, asks: [], activeAsk: null, askPending: false,
   on(ev, fn) { let l = this.listeners.get(ev); if (!l) this.listeners.set(ev, l = []); l.push(fn); return () => { const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); }; },
   emit(ev, ...args) { const l = this.listeners.get(ev); let handled = false; if (l) for (const fn of l.slice()) { try { if (fn(...args) === true) handled = true; } catch (e) { console.error(e); } } return handled; },
 };
@@ -229,7 +237,7 @@ function onClose(s: EdTransport) {
   if (sync.sock !== s) return;
   sync.sock = null; sync.sockOpen = false;
   setState('offline');
-  for (const [rid, c] of sync.calls) { sync.calls.delete(rid); spinnerOff(c); c.resolve({ error: { condition: 'disconnected', report: 'the connection to edwind closed' } }); }
+  for (const c of sync.calls.values()) settleCall(c, { error: { condition: 'disconnected', report: 'the connection to edwind closed' } });
   for (const b of sync.buffers.values()) {
     finishQueuedEdits(b, false);
     if (b.sync.boundedBytes !== undefined) failOpen(b, new Error('edwind disconnected during layout restore'));
@@ -278,6 +286,9 @@ function dispatch(msg: SyncServerMsg) {
     case 'moved': return onMoved(msg);
     case 'killed': return onKilled(msg);
     case 'result': return onResult(msg);
+    case 'scheme-output': return sync.calls.get(msg.rid)?.live?.output?.(msg.text);
+    case 'scheme-stop': return onSchemeStop(msg);
+    case 'scheme-source': return void globalThis.EdSchemeDev?.visitDefinition(msg.loc).catch(e => Ed.message(Ed.errorText(e)));
     case 'ask': return onAsk(msg);
     case 'msg': Ed.message(String(msg.text)); Ed.scheduleRender(); return;
     case 'var': try { L.set(String(msg.name), fromJSON(msg.value)); } catch (e) { Ed.message(`var ${msg.name}: ${Ed.errorText(e)}`); } return;
@@ -361,6 +372,11 @@ function failOpen(b: SyncBuffer, error: Error) {
 function closeBuffer(id: string | SyncBuffer) {
   const b = typeof id === 'string' ? sync.buffers.get(id) : id;
   if (!b) return;
+  const stop = sync.stopped;
+  if (stop?.buf === b.id) {
+    clearSchemeStop(stop.rid);
+    void call({ cmd: 'scheme-abort-stop', args: [stop.rid, stop.buf], buf: null, ctx: {} });
+  }
   finishQueuedEdits(b, false);
   send({ t: 'close', buf: b.id });
   sync.buffers.delete(b.id); b.shared = false;
@@ -1005,9 +1021,13 @@ function onKilled(msg: SyncKilledMsg) {
   Ed.scheduleRender();
 }
 function onDisplay(msg: SyncDisplayMsg) {
-  if (sync.emit('display', { buf: msg.buf, how: msg.how })) return;
+  if (sync.emit('display', { buf: msg.buf, how: msg.how, point: msg.point })) return;
   if (!E.frame) return;
-  open(msg.buf).then(b => { Ed.popToBuffer(b, false); Ed.scheduleRender(); }, e => Ed.message(String(e && e.message || e)));
+  open(msg.buf).then(b => {
+    const w = Ed.popToBuffer(b, msg.point !== undefined);
+    if (msg.point !== undefined) w.pt = b.pt = Math.max(0, Math.min(msg.point, b.rope.length));
+    Ed.scheduleRender();
+  }, e => Ed.message(String(e && e.message || e)));
 }
 
 /* ---------- calls, results, errors (section 7.4) ---------- */
@@ -1017,23 +1037,33 @@ function ctxNow(buf?: EdBuffer | null) {
   if (E.prefixArg !== null && E.prefixArg !== undefined) ctx.prefix = E.prefixArg;
   return ctx;
 }
-function call({ cmd, form, args, buf, ctx }: SyncCallOpts = {}): Promise<SyncReply> {
+function call({ cmd, form, args, buf, ctx }: SyncCallOpts = {}, live?: SyncLiveEval): Promise<SyncReply> {
   if (sync.state !== 'online') return Promise.resolve({ error: { condition: 'offline', report: 'edwind is not connected' } });
-  const rid = newRid();
-  const m: { t: 'call'; rid: string; ctx: unknown; form?: string; cmd?: string; args?: unknown[]; buf?: string | number } = { t: 'call', rid, ctx: ctx || ctxNow() };
+  const rid = live?.rid ?? newRid();
+  const m: SyncOut = { t: 'call', rid, ctx: ctx || ctxNow() };
+  if (live) m.evaluation = live.evaluation;
   if (typeof form === 'string') m.form = form; else m.cmd = String(cmd);
   if (args !== undefined) m.args = args;
-  const bid = typeof buf === 'string' ? buf : buf && buf.shared ? buf.id : E.current && E.current.shared ? E.current.id : undefined;
+  const bid = typeof buf === 'string' ? buf : buf?.shared ? buf.id : buf !== null && !live && E.current?.shared ? E.current.id : undefined;
   if (bid) m.buf = bid;
   return new Promise(resolve => {
-    sync.calls.set(rid, { resolve, frame: E.frame, at: Date.now(), rid });
+    if (live) sync.liveRid = rid;
+    sync.calls.set(rid, { resolve, frame: E.frame, at: Date.now(), rid, live });
     if (!send(m)) onError({ t: 'error', rid, code: 'disconnected', msg: 'could not send to edwind' });
   });
 }
 function onResult(msg: SyncResultMsg) {
   const c = sync.calls.get(msg.rid!); if (!c) return;
-  sync.calls.delete(msg.rid!); spinnerOff(c);
   const r: SyncReply = {}; for (const k of ['value', 'error', 'msg', 'out'] as const) if (msg[k] !== undefined) (r as Record<string, unknown>)[k] = msg[k];
+  settleCall(c, r);
+}
+function settleCall(c: SyncCall, r: SyncReply) {
+  sync.calls.delete(c.rid);
+  if (c.live) {
+    if (sync.liveRid === c.rid) sync.liveRid = null;
+    clearSchemeStop(c.rid);
+  }
+  discardAsks(c.rid);
   c.resolve(r);
 }
 function spin<T>(p: Promise<T>, c?: unknown) {
@@ -1045,8 +1075,6 @@ function spin<T>(p: Promise<T>, c?: unknown) {
   p.then(done, done);
   return p;
 }
-function spinnerOff(c?: SyncCall): void;
-function spinnerOff() { /* the spinner is per call through spin(); nothing to do for the call record */ }
 function imageQuery(from: number) {
   const rid = newRid();
   return new Promise<SyncReply>(resolve => {
@@ -1056,7 +1084,11 @@ function imageQuery(from: number) {
 }
 function onError(msg: SyncErrorMsg) {
   const code = msg.code || 'bad_request';
-  if (msg.rid && sync.calls.has(msg.rid)) { const c = sync.calls.get(msg.rid)!; sync.calls.delete(msg.rid); c.resolve({ error: { condition: code, report: msg.msg || code } }); return; }
+  const c = msg.rid && sync.calls.get(msg.rid);
+  if (c) {
+    settleCall(c, { error: { condition: code, report: msg.msg || code } });
+    return;
+  }
   const b = msg.buf ? sync.buffers.get(msg.buf) : null;
   if (b && msg.rid && b.sync.opening === msg.rid) {
     /* The open failed: the buffer goes away. */
@@ -1086,36 +1118,79 @@ function onError(msg: SyncErrorMsg) {
 /* ---------- ask (R4.29, R10.10) ---------- */
 function onAsk(msg: SyncAskMsg) {
   const c = sync.calls.get(msg.rid);
-  sync.asks.push({ rid: msg.rid, kind: msg.kind, prompt: String(msg.prompt || ''), init: msg.init, table: Array.isArray(msg.table) ? msg.table.map(String) : null, frame: c ? c.frame : E.frame });
+  if (!c) return;
+  sync.asks.push({ rid: msg.rid, kind: msg.kind, prompt: String(msg.prompt || ''), init: msg.init, table: Array.isArray(msg.table) ? msg.table.map(String) : null, frame: c.frame });
   pumpAsks();
 }
-function pumpAsks() { if (sync.askPending || !sync.asks.length) return; sync.askPending = true; Ed.feedKey('<cmd:%sync-ask>'); }
+function discardAsks(rid: string) {
+  for (let i = sync.asks.length - 1; i >= 0; --i) if (sync.asks[i].rid === rid) sync.asks.splice(i, 1);
+  const active = sync.activeAsk;
+  if (active?.rid === rid) {
+    active.cancel.cancelled = true;
+    active.cancel.onCancel?.();
+  }
+}
+function askBlocked(a: SyncAsk) {
+  return E.pendingKeys || E.mini || E.prompt !== null || a.frame?.mini || (a.frame && a.frame.prompt !== null);
+}
+function pumpAsks() {
+  const a = sync.asks[0];
+  if (sync.askPending || sync.activeAsk || !a) return;
+  sync.askPending = true;
+  if (!Ed.queueLength && !askBlocked(a)) Ed.feedKey('<cmd:%sync-ask>');
+  else setTimeout(() => { sync.askPending = false; pumpAsks(); }, 100);
+}
 L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame\'s minibuffer (internal).', async () => {
   sync.askPending = false;
-  const a = sync.asks[0]; if (!a) return false;
-  if (E.mini) { setTimeout(pumpAsks, 100); return false; }
+  const a = sync.asks[0];
+  if (!a || sync.activeAsk) return false;
+  if (askBlocked(a)) { pumpAsks(); return false; }
   sync.asks.shift();
-  if (a.frame && E.frames.includes(a.frame) && E.frame !== a.frame) Ed.selectFrame(a.frame);
+  if (!sync.calls.has(a.rid)) { pumpAsks(); return false; }
+  if (a.frame ? !E.frames.includes(a.frame) : E.frame !== null) {
+    send({ t: 'answer', rid: a.rid, quit: true });
+    pumpAsks();
+    return false;
+  }
+  if (a.frame && E.frame !== a.frame) Ed.selectFrame(a.frame);
+  const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
+  sync.activeAsk = { rid: a.rid, cancel };
   let value: unknown, quit = false;
   try {
     switch (a.kind) {
-      case 'completing': value = await Ed.readMini(a.prompt, a.init as string || '', () => a.table || [], { kind: 'ask' }); break;
+      case 'completing': value = await Ed.readMini(a.prompt, a.init as string || '', () => a.table || [], { kind: 'ask', cancel }); break;
       case 'y-or-n': {
-        for (;;) { const ch = L.chr(await Ed.readChar(a.prompt + '(y or n) ')); if (ch === 'y' || ch === 'Y') { value = true; break; } if (ch === 'n' || ch === 'N') { value = false; break; } Ed.ding(); }
+        for (;;) { const ch = L.chr(await Ed.readChar(a.prompt + '(y or n) ', cancel)); if (ch === 'y' || ch === 'Y') { value = true; break; } if (ch === 'n' || ch === 'N') { value = false; break; } Ed.ding(); }
         break;
       }
-      case 'char': value = L.chr(await Ed.readChar(a.prompt)); break;
-      case 'number': { const v = await Ed.readMini(a.prompt, a.init as string || ''); const n = Number(v); value = v.trim() !== '' && !isNaN(n) ? n : v; break; }
-      case 'yes-or-no': default: value = await Ed.readMini(a.prompt, a.init as string || ''); break;
+      case 'char': value = L.chr(await Ed.readChar(a.prompt, cancel)); break;
+      case 'number': { const v = await Ed.readMini(a.prompt, a.init as string || '', null, { cancel }); const n = Number(v); value = v.trim() !== '' && !isNaN(n) ? n : v; break; }
+      case 'yes-or-no': default: value = await Ed.readMini(a.prompt, a.init as string || '', null, { cancel }); break;
     }
-  } catch (e) { if (!L.isQuit(e)) throw e; quit = true; }
-  if (quit) { send({ t: 'answer', rid: a.rid, quit: true }); E.echo = 'Quit'; }
-  else send({ t: 'answer', rid: a.rid, value });
-  if (sync.asks.length) pumpAsks();
+  } catch (e) {
+    if (!L.isQuit(e)) throw e;
+    quit = true;
+  } finally {
+    sync.activeAsk = null;
+    pumpAsks();
+  }
+  if (!cancel.cancelled) {
+    if (quit) { send({ t: 'answer', rid: a.rid, quit: true }); E.echo = 'Quit'; }
+    else send({ t: 'answer', rid: a.rid, value });
+  }
   return false;
 });
 /* C-g while a call is pending interrupts it on the server (R4.37). */
-{ const prev = H.beforeKey; H.beforeKey = async k => { if (k === 'C-g' && sync.started && sync.calls.size && sync.state === 'online') send({ t: 'interrupt' }); return prev ? prev(k) : false; }; }
+{
+  const prev = H.beforeKey;
+  H.beforeKey = async k => {
+    // A live evaluation is targeted by the development hook and an active ask answers quit itself.
+    if (k === 'C-g' && sync.liveRid === null && !sync.activeAsk && sync.state === 'online') {
+      for (const c of sync.calls.values()) send({ t: 'interrupt', rid: c.rid });
+    }
+    return prev ? prev(k) : false;
+  };
+}
 
 /* ---------- the image (R4.15-R4.18) ---------- */
 function onImage(msg: SyncImageMsg) {
@@ -1147,18 +1222,51 @@ function serverCommand(name: string) {
   });
   return false;
 }
-function evalServer(text: string, { insert, buf, done }: { insert?: 'inline' | 'line' | null; buf?: EdBuffer; done?: string } = {}) {
-  const b = buf && buf.shared ? buf : null;
-  const p = spin(call({ form: text, buf: b || undefined, ctx: ctxNow(buf) }));
-  p.then(r => {
-    if (r.error) { Ed.message(r.error.condition === 'quit' ? 'Quit' : r.error.report || r.error.condition); Ed.scheduleRender(); return; }
-    const v = r.value === undefined ? '' : String(r.value);
-    if (insert && buf && E.buffers.includes(buf)) Ed.runCallback(() => { const save = E.current; E.current = buf; try { Ed.insertText(buf, insert === 'line' ? '\n' + v + '\n' : v); } finally { E.current = save; } });
-    else if (done) Ed.message(done);
-    else Ed.message((r.msg ? r.msg + ' ' : '') + v);
-    Ed.scheduleRender();
+
+function clearSchemeStop(rid: string) {
+  if (sync.stopped?.rid !== rid) return;
+  sync.stopped = null;
+  globalThis.EdSchemeDev?.highlight(null);
+}
+function onSchemeStop({ rid, loc, buf, stopped }: SyncSchemeStopMsg) {
+  if (sync.liveRid !== rid) return;
+  if (!stopped) { clearSchemeStop(rid); return; }
+  sync.stopped = { rid, buf };
+  globalThis.EdSchemeDev?.highlight(loc);
+}
+function showLiveResult(cmd: string, rid: string) {
+  spin(call({ cmd, args: [rid], buf: null, ctx: {} })).then(r => {
+    if (r.error) { Ed.message(r.error.report); Ed.scheduleRender(); }
   });
-  return false;
+}
+function remoteEvaluate(req: EdSchemeRequest) {
+  if (sync.liveRid !== null) return false;
+  const { buf } = req, rid = newRid();
+  let source: EdSchemeLocation | undefined;
+  if (buf) {
+    const offset = Math.max(0, Math.min(buf.rope.length, req.start ?? 0));
+    const line = buf.rope.lineOf(offset);
+    source = { file: buf.file || `buffer:${buf.name}`, line, col: offset - buf.rope.lineStart(line) };
+  }
+  const evaluation: SyncLiveEval['evaluation'] = { source, step: req.step, repl: req.retainResult ? true : undefined };
+  spin(call({ form: req.text, buf, ctx: ctxNow(buf) }, { rid, evaluation, output: req.output })).then(r => {
+    if (r.error) {
+      if (r.error.condition === 'quit' || r.error.condition === 'aborted') req.onResult({ quit: true });
+      else req.onResult({ error: r.error.report, debug: typeof r.error.thread === 'number' ? () => showLiveResult('scheme-debug-error', rid) : undefined });
+    } else {
+      req.onResult({
+        printed: String(r.value ?? ''),
+        inspect: () => showLiveResult('scheme-inspect-value', rid),
+        release: evaluation.repl ? () => { void call({ cmd: 'scheme-release-value', args: [rid], buf: null, ctx: {} }); } : undefined,
+      });
+    }
+  });
+  return true;
+}
+function remoteInterrupt() {
+  if (sync.state !== 'online') return false;
+  const rid = sync.liveRid;
+  return rid !== null && send({ t: 'interrupt', rid });
 }
 
 /* ---------- files in served mode: visit, save, revert, kill ---------- */
@@ -1331,7 +1439,10 @@ async function bootServed({ sources, transport, device, cid, pending }: { source
      cannot use, having neither the artifact runtime nor a key in the browser (R12.2). */
   if (host.config('gptel.scm') !== null) { try { L.evalText("(require 'gptel)"); } catch (e) { Ed.message(`Error in gptel.scm: ${Ed.errorText(e)}`); } }
   Ed.hooks.serverCommand = serverCommand;
-  Ed.hooks.evalServer = evalServer;
+  if (globalThis.EdSchemeDev) {
+    globalThis.EdSchemeDev.remoteEvaluate = remoteEvaluate;
+    globalThis.EdSchemeDev.remoteInterrupt = remoteInterrupt;
+  }
   Ed.hooks.visit = visit;
   Ed.hooks.saveShared = b => saveShared(b as SyncBuffer);
   Ed.hooks.revertShared = revertShared;

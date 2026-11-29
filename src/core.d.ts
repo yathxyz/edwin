@@ -232,6 +232,7 @@ interface SchemeFrame {
   proc: SchemeValue;
   frame: SchemeValue[] | null;
   loc: SchemePlainLoc | null;
+  scope?: SchemeScope | null;
 }
 /* The shadow stack as captured on a condition: raw holds [proc, loc, frame] triples. */
 interface SchemeStackSnapshot {
@@ -252,9 +253,9 @@ interface SchemeScope {
 }
 /* A macro: syntax-rules (literals, rules) or a procedural transformer. */
 type SchemeMacro =
-  | { kind: 'rules'; literals: Set<SchemeValue>; rules: [pattern: SchemeValue, template: SchemeValue][]; scope: SchemeScope | null; lazy?: undefined; src?: SchemeValue }
+  | { kind: 'rules'; literals: Set<SchemeValue>; rules: [pattern: SchemeValue, template: SchemeValue][]; scope: SchemeScope | null; lazy?: undefined; src?: SchemeValue; loc?: SchemePlainLoc }
   /* LAZY: the compiled transformer expression, evaluated into PROC on first use */
-  | { kind: 'proc'; proc: SchemeValue; lazy?: (env: SchemeValue[] | null) => SchemeValue; src?: SchemeValue };
+  | { kind: 'proc'; proc: SchemeValue; lazy?: (env: SchemeValue[] | null) => SchemeValue; src?: SchemeValue; loc?: SchemePlainLoc };
 /* An object the editor gives Scheme: prints itself, names its type for the predicates. */
 interface SchemeForeign {
   __print(): string;
@@ -603,6 +604,7 @@ interface LispApi {
   /* hooks: a variable holding a procedure or a list of them */
   runHook(name: string, ...args: SchemeValue[]): void;
   hookFns(name: string): SchemeValue[];
+  liveCallback(f: SchemeValue): SchemeValue;
   /* how a buffer-local hook's #t finds the default value (editor-core replaces defaultValue) */
   hooking: { defaultValue: (name: string) => SchemeValue };
   addHook(name: string, f: SchemeValue, append?: boolean): void;
@@ -1146,7 +1148,9 @@ interface EdLocalized {
 
 /* A completion table: the candidates for the input. */
 type EdCompleter = (input: string) => string[];
+interface EdPromptCancel { cancelled: boolean; onCancel: (() => void) | null }
 interface EdMiniOpts {
+  cancel?: EdPromptCancel;
   /* the history list, or the kind whose history to use */
   history?: string[];
   kind?: string;
@@ -1420,6 +1424,10 @@ interface EdHooks {
   applied?: ((b: EdBuffer, ops: EdAppliedOp[], origin: unknown) => void) | null;
   /* A buffer's text changed; null means a replacement snapshot with no incremental delta. */
   edited?: ((b: EdBuffer, entry: EdLogEntry | null) => void) | null;
+  bufferKilled?: (b: EdBuffer) => void;
+  /* Reject an edit before it changes the rope, e.g. a REPL's protected transcript. */
+  checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
+  interruptEvaluation?: () => void;
   /* before a key is dispatched: true when the hook consumed it */
   beforeKey?: ((k: string) => Promise<boolean | void> | boolean | void) | null;
   recordKey?: ((it: EdQueuedKey) => void) | null;
@@ -1471,6 +1479,8 @@ interface EdHooks {
   renderOverlay?: ((f?: EdFrame) => void) | null;
   renderPresence?: ((f: EdFrame) => void) | null;
   renderModel?: ((f: EdFrame) => void) | null;
+  lineAdornments?: (b: EdBuffer) => ReadonlyMap<number, { text: string; error: boolean }> | undefined;
+  schemeHighlight?: (b: EdBuffer) => [number, number] | null;
   /* the page's frame wiring (editor-prims.ts) */
   wireFrame?: ((f: EdFrame) => void) | null;
   wireWindow?: ((w: EdWindow) => void) | null;
@@ -1487,7 +1497,6 @@ interface EdHooks {
   statusKey?: (() => string) | null;
   serverCommand?: ((name: string, f?: SchemeProcedure) => unknown) | null;
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
-  evalServer?: ((text: string, opts?: { insert?: 'inline' | 'line' | null; buf?: EdBuffer; done?: string }) => boolean) | null;
   visit?: ((name: string, display?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
   saveShared?: ((b: EdBuffer) => boolean | Promise<boolean>) | null;
   revertShared?: ((b: EdBuffer, coding?: EdFileCoding) => unknown) | null;
@@ -1691,7 +1700,7 @@ interface EdApi {
   annotateBuffer(name: string): string;
   annotateFile(name: string): string;
   readKeySeq(prompt: string): Promise<string>;
-  readChar(prompt: string): Promise<SchemeChar>;
+  readChar(prompt?: string, cancel?: EdPromptCancel): Promise<SchemeChar>;
   commandNames(): string[];
   functionNames(): string[];
   variableNames(): string[];
@@ -1882,6 +1891,36 @@ interface EdProcApi {
   /* true while the image replays (inside replay, and until the loop's next turn) */
   replaying(): boolean;
 }
+
+interface EdSchemeRequest {
+  text: string;
+  buf?: EdBuffer;
+  start?: number;
+  step?: boolean;
+  retainResult?: boolean;
+  output?: (text: string) => void;
+  onResult: (result: EdSchemeResult) => void;
+}
+interface EdSchemeResult {
+  value?: SchemeValue;
+  printed?: string;
+  error?: string;
+  quit?: boolean;
+  inspect?: () => void;
+  release?: () => void;
+  debug?: () => void;
+}
+interface EdSchemeLocation { file: string | null; line: number; col?: number; end?: number }
+interface EdSchemeDevelopment {
+  evaluate(req: EdSchemeRequest): boolean;
+  interrupt(): boolean;
+  send?: (req: Pick<EdSchemeRequest, 'text' | 'buf' | 'start'>) => void;
+  remoteEvaluate?: (req: EdSchemeRequest) => boolean;
+  remoteInterrupt?: () => boolean;
+  highlight(loc: EdSchemeLocation | null): void;
+  visitDefinition(loc: EdSchemeLocation): Promise<boolean>;
+}
+declare var EdSchemeDev: EdSchemeDevelopment;
 
 /* ---------- editor: edwind's client (sync.ts) ---------- */
 

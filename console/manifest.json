@@ -41,6 +41,8 @@
   "src/lsp.js",
   "src/ot.js",
   "src/sync.js",
+  "src/scheme-dev.js",
+  "src/scheme-repl.js",
   "src/history-view.js",
   "src/window-tabs.js",
   "src/window-layouts.js",
@@ -62,6 +64,7 @@
   "scm/prog.scm",
   "scm/next-error.scm",
   "scm/lsp.scm",
-  "scm/lispy.scm"
+  "scm/lispy.scm",
+  "scm/debug.scm"
  ]
 }
