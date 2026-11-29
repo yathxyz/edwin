@@ -2,7 +2,6 @@ use super::{read, workdir, Pty};
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -37,28 +36,29 @@ impl Drop for Fixture {
 }
 
 fn ex(t: &mut Pty, expr: &str, want: &str) {
-    let from = t.out.len();
-    t.keys(&format!(":{expr}\r"));
-    t.wait_for(from, want.as_bytes());
+    t.keys_until(&format!(":{expr}\r"), want.as_bytes());
 }
-fn wait_path(t: &mut Pty, p: &Path) {
-    let until = Instant::now() + Duration::from_secs(5);
-    while !p.exists() && Instant::now() < until { t.pump(20); }
-    assert!(p.exists(), "missing {}", p.display());
+
+fn ssh_pid(t: &mut Pty, marker: &Path) -> libc::pid_t {
+    t.wait_until(&format!("SSH pid in {}", marker.display()), |_| {
+        fs::read_to_string(marker).ok()?.parse().ok()
+    })
 }
 
 fn palette_stall(t: &mut Pty, f: &Fixture, op: &str) -> libc::pid_t {
-    let marker = f.0.join(format!(".{op}-pid"));
-    wait_path(t, &marker);
-    let pid = read(marker).parse().unwrap();
+    let pid = ssh_pid(t, &f.0.join(format!(".{op}-pid")));
+    // SAFETY: probe the SSH process named by this test's fixture.
     assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "{op} was not stalled");
     pid
 }
 
 fn wait_for_cancelled_ssh(t: &mut Pty, pid: libc::pid_t) {
-    let until = Instant::now() + Duration::from_secs(4);
-    while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < until { t.pump(20); }
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "cancelled SSH process {pid} is still running");
+    t.wait_until(&format!("SSH process {pid} to be reaped"), |_| {
+        // SAFETY: signal 0 probes the process without changing its state.
+        (unsafe { libc::kill(pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+            .then_some(())
+    });
 }
 
 #[test]
@@ -206,24 +206,20 @@ fn ssh_read_cancels_and_idle_edits_leave_private_recovery() {
     t.ready().wait_for(0, b"keep me");
     let from = t.out.len();
     t.keys(&format!(":e {}\r", f.name("fake", "slow.txt")));
-    wait_path(&mut t, &f.0.join(".slow-pid"));
+    let pid = ssh_pid(&mut t, &f.0.join(".slow-pid"));
     t.wait_for(from, b"Ki chars");
     let from = t.out.len();
     t.keys("\x07");
     t.wait_for(from, b"Quit");
     ex(&mut t, "(buffer-file-name)", "keep.txt");
-    let pid: libc::pid_t = read(f.0.join(".slow-pid")).parse().unwrap();
-    let until = Instant::now() + Duration::from_secs(4);
-    while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < until { t.pump(20); }
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "cancelled SSH is still running");
+    wait_for_cancelled_ssh(&mut t, pid);
     t.keys(":(set! remote-auto-save-delay 0.05)\r");
     t.keys("A recover").esc();
-    let until = Instant::now() + Duration::from_secs(5);
-    let recovery = loop {
-        if let Some(p) = fs::read_dir(f.file("")).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("#keep.txt.")) { break p.path(); }
-        assert!(Instant::now() < until, "no auto-save");
-        t.pump(20);
-    };
+    let recovery = t.wait_until("SSH recovery file for keep.txt", |_| {
+        fs::read_dir(f.file("")).unwrap().flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("#keep.txt."))
+            .map(|e| e.path())
+    });
     assert_eq!(read(&recovery), "keep me recover\n");
     assert_eq!(fs::metadata(&recovery).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(read(f.file("keep.txt")), "keep me\n");
@@ -246,16 +242,14 @@ fn ssh_layout_asks_before_opening_and_can_cancel_without_replacing_tabs() {
     ex(&mut t, &format!("tabnew {name}"), "remote layout content");
     t.keys(":(layout-save \"remote\")\r");
     let layouts = f.0.join("state/edwin/layouts");
-    let saved = read(layouts.join("layout-remote.json"));
+    let saved = t.wait_until("saved SSH layout", |_| fs::read_to_string(layouts.join("layout-remote.json")).ok());
     assert!(saved.contains(&name), "{saved}");
     t.keys(":tabclose\r");
     ex(&mut t, "(buffer-file-name)", "keep.txt");
 
     let restore = |t: &mut Pty, name: &str| {
-        t.keys("\x1bxlayout-restore\r");
-        let from = t.out.len();
-        t.keys(&format!("{name}\r"));
-        t.wait_for(from, b"Layout requests");
+        t.keys_until("\x1bxlayout-restore\r", b"Restore layout:");
+        t.keys_until(&format!("{name}\r"), b"Layout requests");
     };
     restore(&mut t, "remote");
     assert_eq!(f.calls("read ").len(), 1, "preflight must not access SSH");
@@ -289,12 +283,9 @@ fn ssh_layout_asks_before_opening_and_can_cancel_without_replacing_tabs() {
     restore(&mut t, "slow");
     assert!(!f.0.join(".slow-pid").exists());
     t.keys("yes\r");
-    let marker = f.0.join(".slow-pid");
-    wait_path(&mut t, &marker);
-    let from = t.out.len();
-    t.keys("\x07");
-    t.wait_for(from, b"Quit");
-    wait_for_cancelled_ssh(&mut t, read(marker).parse().unwrap());
+    let pid = ssh_pid(&mut t, &f.0.join(".slow-pid"));
+    t.keys_until("\x07", b"Quit");
+    wait_for_cancelled_ssh(&mut t, pid);
     ex(&mut t, "(buffer-name)", "large.txt [unavailable]");
     assert_eq!(t.keys(":q!\r").exit(), 0);
 }
@@ -336,15 +327,12 @@ fn ssh_alias_buffers_keep_independent_recovery_files() {
     t.keys(":(set! remote-auto-save-delay 0.05)\r");
     t.keys("A one").esc();
     fn copies(f: &Fixture, t: &mut Pty, want: usize) -> Vec<PathBuf> {
-        let until = Instant::now() + Duration::from_secs(5);
-        loop {
+        t.wait_until(&format!("{want} SSH recovery copies for alias.txt"), |_| {
             let paths: Vec<_> = fs::read_dir(f.file("")).unwrap().flatten()
                 .filter(|e| e.file_name().to_string_lossy().starts_with("#alias.txt."))
                 .map(|e| e.path()).collect();
-            if paths.len() == want { return paths; }
-            assert!(Instant::now() < until, "expected {want} recovery copies, got {paths:?}");
-            t.pump(20);
-        }
+            (paths.len() == want).then_some(paths)
+        })
     }
     let first = copies(&f, &mut t, 1).pop().unwrap();
     ex(&mut t, &format!("e {}", f.name("fake", "./alias.txt")), "original");
@@ -383,7 +371,8 @@ fn ssh_large_text_round_trips_without_changing_bom_or_line_endings() {
     fs::write(&disk, &before).unwrap();
     let mut t = f.start(&[&f.name("fake", "large.txt")]);
     t.ready().wait_for(0, b"first");
-    t.keys("A edit").esc();
+    t.keys_until("A edit", b"first edit");
+    t.esc();
     let from = t.out.len();
     t.send_raw(b":w\r");
     t.wait_for(from, b"preparing SSH upload");

@@ -1097,12 +1097,32 @@ function fileOperation(t: 'save' | 'revert' | 'set-file-coding', b: EdBuffer | s
 function save(b: EdBuffer | string | undefined) { return fileOperation('save', b); }
 function revert(b: EdBuffer | string | undefined, coding?: EdFileCoding) { return fileOperation('revert', b, coding); }
 function setFileCoding(b: EdBuffer | string | undefined, coding: EdFileCoding) { return fileOperation('set-file-coding', b, coding); }
-/* The save goes out behind every edit already sent, so with none queued it covers the whole buffer: the buffer
-   counts as saved at once, which lets :wq go on to quit. A quitting frame waits for the answer while b.saving,
-   and stays when it is a refusal, which marks the buffer modified again and keeps the reason in b.saveError. */
-function saveShared(b: SyncBuffer) {
+/* A save can follow an in-flight edit on the same connection, but it must not overtake batches
+   still in the local queue. Wait only on that slow path; a disconnected or replaced replica must
+   not turn the wait into a save of the older server copy. */
+function waitForSaveEdits(b: SyncBuffer): Promise<void> {
+  const { id, queue } = b, socket = sync.sock, deadline = performance.now() + 30_000;
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const check = () => {
+    if (sync.state !== 'online' || sync.sock !== socket || sync.buffers.get(id) !== b || b.sync.opening || b.queue !== queue) {
+      reject(new Error(`${b.name}: edwind did not confirm edits; not saving`));
+    } else if (!b.inflight && !queue.length) {
+      resolve();
+    } else if (performance.now() >= deadline) {
+      reject(new Error(`${b.name}: timed out waiting for edwind to confirm edits; not saving`));
+    } else {
+      setTimeout(check, 10);
+    }
+  };
+  check();
+  return promise;
+}
+/* Once the entire buffer is covered, it counts as saved at once so :wq can go on to quit. A
+   quitting frame waits for the answer while b.saving, and stays on a refusal. */
+function saveShared(b: SyncBuffer): boolean | Promise<boolean> {
   if (b.fileFormat?.binary) { Ed.message(Ed.fileNotice(b) || 'Binary file (read-only)'); return false; }
-  if (!b.queue.length) b.modified = false;
+  if (b.queue.length) return waitForSaveEdits(b).then(() => saveShared(b));
+  b.modified = false;
   b.saving = true; b.saveError = null;
   spin(save(b)).then(r => {
     b.saving = false;
@@ -1217,7 +1237,7 @@ async function bootServed({ sources, transport, device, cid, pending }: { source
   Ed.hooks.serverCommand = serverCommand;
   Ed.hooks.evalServer = evalServer;
   Ed.hooks.visit = visit;
-  Ed.hooks.saveShared = saveShared as (b: EdBuffer) => boolean;
+  Ed.hooks.saveShared = b => saveShared(b as SyncBuffer);
   Ed.hooks.revertShared = revertShared;
   Ed.hooks.setSharedFileCoding = setSharedFileCoding;
   Ed.hooks.killShared = b => closeBuffer(b as SyncBuffer);

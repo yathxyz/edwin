@@ -6,5 +6,13 @@ const [socket, notes, pidfile] = process.argv.slice(2);
 // The terminal's hang-up when the frame exits is not the end (Node resets nohup's ignored SIGHUP at start).
 process.on('SIGHUP', () => {});
 const child = await startEdwind(makeDir({ socket, notesDir: notes }));
-fs.writeFileSync(pidfile, String(process.pid));
-process.on('SIGTERM', async () => { await stopEdwind(child); fs.writeFileSync(pidfile + '.log', child.logs); process.exit(0); });
+function publish(file: string, content: string) {
+  fs.writeFileSync(file + '.tmp', content);
+  fs.renameSync(file + '.tmp', file);
+}
+process.on('SIGTERM', async () => {
+  await stopEdwind(child);
+  publish(pidfile + '.log', child.logs);
+  process.exit(0);
+});
+publish(pidfile, String(process.pid));
