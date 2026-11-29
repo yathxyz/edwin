@@ -234,7 +234,7 @@ test('write-and-quit saves every queued edit before closing the attached frame',
   const id = note('queued-write-quit.txt', 'base\n');
   const b = await sync.open(id); show(b);
   const sock: FakeSocket = sync.sock, receive = sock.onmessage!, send = sock.send;
-  const firstAck = Promise.withResolvers<FakeEvent>();
+  const firstAck = Promise.withResolvers<Parameters<typeof receive>[0]>();
   let holding = true, saved = false;
   sock.onmessage = event => {
     const msg = JSON.parse(event.data);
@@ -254,7 +254,11 @@ test('write-and-quit saves every queued edit before closing the attached frame',
     return result;
   };
   hooks.killEmacs = (code: number) => exits.push(code);
-  t.after(() => { sock.onmessage = receive; sock.send = send; hooks.saveShared = saveShared; hooks.killEmacs = killEmacs; });
+  t.after(() => {
+    sock.onmessage = receive; sock.send = send;
+    hooks.saveShared = saveShared; hooks.killEmacs = killEmacs;
+    sync.close(id);
+  });
 
   await type('iXY'); await keys('ESC');
   assert.ok(b.inflight && b.queue.length);
