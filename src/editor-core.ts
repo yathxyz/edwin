@@ -808,6 +808,18 @@ function setText(b: EdBuffer, v: string) {
   const { pre, suf } = diffSpan(old, v);
   applyOps(b, [[pre, old.length - suf - pre, v.slice(pre, v.length - suf)]], undefined, v);
 }
+/* Install an already-built disk snapshot. The old deltas don't describe the new revision. */
+function resetLocalText(b: EdBuffer, rope: Rope) {
+  globalThis.EdPool?.release(b);
+  b.rope = rope;
+  b.ver++;
+  clearEditLog(b); clearUndo(b);
+  b.pt = Math.min(b.pt, rope.length);
+  for (const m of b.markers) if (m.pos !== null) m.pos = Math.min(m.pos, rope.length);
+  if (b.folds?.length) { b.folds = []; b._ownerFolds = undefined; b._foldVer = (b._foldVer || 0) + 1; }
+  hooks.edited?.(b, null);
+  scheduleRender();
+}
 /* Redisplay in the next frame, once for any number of changes. */
 let renderQueued = false;
 function scheduleRender() {
@@ -1405,7 +1417,8 @@ function miniCandidates(): string[] {
   if (m.pending) return [];
   const all = m.completer(q), query = miniQuery(m, q);
   const sourceOrder = !!(m.opts.keepOrder || m.opts.listOrder);
-  const usage = miniUsage(m.opts.kind);
+  // An unfiltered keepOrder list (such as grep hits) stays in the producer's order.
+  const usage = m.opts.keepOrder && !query.trim() ? undefined : miniUsage(m.opts.kind);
   const install = (out: string[], highlights?: FuzzyRanks) => {
     if (m.held?.input === q) {
       const i = out.indexOf(m.held.key);
@@ -1566,7 +1579,10 @@ function annotateFunction(name: string) {
 }
 function annotateVariable(name: string) { let v: SchemeValue; try { v = L.get(name); } catch (e) { return ''; } const s = v === undefined ? '' : pr(v, true); return (s.length > 40 ? s.slice(0, 40) + '…' : s) + (L.S.gdoc.get(name) ? '  ' + firstLine(L.S.gdoc.get(name)) : ''); }
 function annotateBuffer(name: string) { const b = getBuffer(name); if (!b) return ''; return `${b.modified ? '*' : ' '}${b.readOnly ? '%' : ' '} ${String(b.rope.length).padStart(7)}  ${MODE_NAMES[b.mode] || b.mode}${b.file ? '  ' + b.file : ''}`; }
-function annotateFile(name: string) { const v = Store.get(name), f = host.files && host.files.resolve ? host.files.resolve(name) : name; const b = E.buffers.find(x => x.file === f); return (v === null ? 'new' : String(v.length).padStart(7) + ' chars') + (b ? '  (visiting)' : ''); }
+function annotateFile(name: string) {
+  if (hooks.remoteFiles?.isPath(name)) return E.buffers.some(b => b.file === name) ? 'SSH (visiting)' : 'SSH';
+  const v = Store.get(name), f = host.files && host.files.resolve ? host.files.resolve(name) : name; const b = E.buffers.find(x => x.file === f); return (v === null ? 'new' : String(v.length).padStart(7) + ' chars') + (b ? '  (visiting)' : '');
+}
 
 /* ---------- interactive specs ---------- */
 const { commandNames, functionNames, variableNames, isCommand } = L;
@@ -2742,6 +2758,7 @@ globalThis.Ed = {
   Marker, shiftMarkers, editText, applyOps, withOrigin, runHookSafely, removeHookEverywhere,
   setBufferFolds, getBufferFolds,
   applyBackgroundEdit,
+  resetLocalText,
   localized, localize, makeLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, indentLine, lispIndentFor, isLisp, modeFor, MODE_NAMES,

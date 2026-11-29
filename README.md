@@ -46,6 +46,9 @@ show just one group:
 Use `C-n`/`C-p` (or the arrow keys) to move, `RET` to open or run, and `C-g` to cancel.
 The other window previews the selected item; the palette restores it when closed.
 Brain results arrive separately and are omitted when Brain is unavailable.
+SSH recent files keep their full `/ssh:…` names. The project source lists SSH files in the
+background when `project-root` is remote or the current buffer visits a remote file or
+directory. Highlighting an unopened SSH file reads up to 64 KiB; `RET` visits it normally.
 
 The individual pickers still work: `M-x` for commands, `SPC b b` for buffers, `SPC f r` for
 recent files, `SPC p f` for project files, `SPC p g` for project regexp hits with preview, and
@@ -60,6 +63,47 @@ Starting standalone Edwin without a file or piped input opens `*Edwin*`, with re
 projects and, when available, today's Brain agenda. `RET` opens the current item, `1`–`9` open
 numbered items, and `q` goes to `*scratch*`. Put `(set! edwin-start-screen #f)` in `init.scm`
 to start in scratch instead.
+
+## Editing files over SSH
+
+In desktop Edwin, use `C-x C-f`, `SPC f f` or `:e` with `/ssh:host:/absolute/path` or
+`/ssh:user@host#2222:/absolute/path`. You can also pass the name to `edwin -nw`. This opens a file in
+your local editor; it does not require edwind on the other host. A path ending in `/` opens Dired, and
+`C-x C-f` offers names from the remote directory. To replace a prefilled local directory in that prompt,
+clear it or type a second `/` before `ssh:`. `SPC p g` searches the remote directory tree from a remote
+buffer (saved text, Python regular expressions); `SPC p f` completes remote filenames. Edwin has no
+compile command.
+
+Edwin uses the system OpenSSH client (`ssh.exe` on Windows) and the user's SSH config and agent.
+The remote system needs a POSIX login shell and `python3` (3.8 or later). Edwin sends a helper with
+each operation. Linux provides the ACL checks and atomic no-clobber renames; a host without the
+needed filesystem primitives refuses the affected operation. Accept the host key and arrange
+noninteractive authentication before opening files. OpenSSH runs with `BatchMode=yes`, no local
+controlling terminal on Unix, and `SSH_ASKPASS_REQUIRE=never` inherited by `ProxyJump`. Custom
+`ProxyCommand` launchers remain responsible for not prompting.
+On Unix, SSH reuses a private `ControlMaster` socket per destination and port, with a 60-second idle
+timeout. Edwin asks masters to exit when it retires their connections or shuts down. Windows uses
+the same `EDWIN_SSH`/`ssh.exe` route without multiplexing because Microsoft OpenSSH does not
+provide it. The file client is not available to browser frames or a client attached to a remote edwind.
+
+Reads show progress and `C-g` cancels the wait and stops the local SSH process. Remote project
+search stops on channel close and has a 30-second server-side deadline. File text is UTF-8, up to
+64 MiB of SSH output per read. `C-x C-s` or `:w` stages writes privately, preserves the target's owner,
+group, mode and access metadata or refuses the save, and syncs the replacement before reporting it
+saved. If the file changed or vanished, Edwin asks before replacing it; `M-x remote-check-file`
+checks without writing. Edwin saves to the same directory serialize. New files never overwrite a
+racing creation. For an existing file, an external writer that ignores the lock can still win the
+window between Edwin's final version check and rename; POSIX has no conditional replacement.
+
+A dropped connection leaves edits intact and marks the buffer. Save tries a fresh connection once;
+if the rename completed but its reply was lost, the retry asks before writing again.
+
+By default the first save in a visit creates a private backup beside the target (`name~`, or a
+versioned name if occupied). Each idle modified buffer auto-saves to its own private `#name.ID#`
+sibling without overwriting the original. Visit that sibling to recover the edits; a successful
+save removes only that buffer's recovery copy. `make-backup-files`, `auto-save-default`
+and `remote-auto-save-delay` control this behaviour. Scheme file operations on SSH paths are asynchronous:
+the command loop waits for a returned Promise, but a Scheme `begin` or `if` does not implicitly await it.
 
 ## TypeScript
 

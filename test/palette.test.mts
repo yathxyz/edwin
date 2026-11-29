@@ -382,3 +382,50 @@ test('a worker-ranked Brain refresh keeps the highlighted command on RET', { tim
     });
   } finally { ready.resolve(); pool.rankAsync = original; Ed.commandNames = commandNames; }
 });
+
+test('SSH candidates keep their paths, bypass local files, and drop a superseded preview', async () => {
+  const origin = show('palette-ssh-origin', 'untouched'), w = E.sel;
+  const { files } = Ed.host, remote = Ed.hooks.remoteFiles, root = L.get('project-root');
+  const dir = '/ssh:user@fixture#2222:/project', recent = `${dir}/slow.txt`, project = `${dir}/nested/fresh.txt `;
+  const listing = Promise.withResolvers<string[]>(), late = Promise.withResolvers<string>();
+  const localCalls: string[] = [], listed: string[] = [], cancelled: string[] = [], visited: string[] = [];
+  const local = (name: string) => { localCalls.push(name); return name; };
+  Ed.host.files = { resolve: local, label: local, truename: local, exists: (name: string) => { local(name); return false; },
+    list: () => { localCalls.push('inventory'); return []; } };
+  Ed.hooks.remoteFiles = {
+    isPath: (name: string | null) => name?.startsWith('/ssh:') ?? false,
+    projectFiles: (name: string) => { listed.push(name); return listing.promise; },
+    preview: (name: string, register: (cancel: () => void) => void) => {
+      register(() => cancelled.push(name));
+      return name === recent ? late.promise : Promise.resolve('a bounded SSH excerpt');
+    },
+    visit: async (name: string) => { visited.push(name); return origin; },
+  };
+  L.set('project-root', dir);
+  Ed.hooks.visited(origin, recent, false);
+  try {
+    await keys('SPC SPC');
+    await type('r:slow');
+    assert.deepEqual(candidates(), [`r:${recent}`]);
+    assert.deepEqual(listed, [dir]);
+    assert.equal(other(), undefined, 'an outstanding preview does not block typing');
+    listing.resolve([project]);
+    await input('f:fresh');
+    await flush();
+    assert.deepEqual(candidates(), [`f:${project}`]);
+    assert.equal(other().buffer.text, 'a bounded SSH excerpt');
+    assert.ok(cancelled.includes(recent));
+    late.resolve('stale SSH excerpt');
+    await flush();
+    assert.equal(other().buffer.text, 'a bounded SSH excerpt');
+    assert.deepEqual(visited, []);
+    await keys('RET');
+    assert.deepEqual(visited, [project]);
+    assert.deepEqual(Ed.windowList(), [w]);
+    assert.equal(other(), undefined);
+    assert.deepEqual(localCalls.filter(name => name.startsWith('/ssh:') || name === 'inventory'), []);
+  } finally {
+    listing.resolve([]); late.resolve('');
+    Ed.host.files = files; Ed.hooks.remoteFiles = remote; L.set('project-root', root);
+  }
+});

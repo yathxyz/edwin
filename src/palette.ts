@@ -108,6 +108,12 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
   const owner = E.frame, frame = owner || E.implicit, origin = frame.sel;
   if (!origin) return false;
   const preview = previewWindow(frame, origin), files = Ed.host.files, brain = globalThis.EdBrainPicker;
+  const remote = Ed.hooks.remoteFiles, configured = L.get('project-root');
+  const root = typeof configured === 'string' && configured ? configured : null;
+  const directory = (origin.buffer.dired as { dir?: string } | undefined)?.dir ?? null;
+  const remoteRoot = remote && (root ? remote.isPath(root) ? root : null
+    : remote.isPath(origin.buffer.file) ? remote.parent(origin.buffer.file) : remote.isPath(directory) ? directory : null);
+  let cancelPreview: (() => void) | undefined, cancelProject: (() => void) | undefined;
   const savedFiles = files ? [] : Ed.Store.list();
   const openFiles = new Map<string, EdBuffer>();
   const picks = new Map<string, Pick>();
@@ -123,17 +129,24 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     const name = b.name;
     add(`b:${name}`, { kind: 'b', label: name, buffer: b });
   }
-  const fileBuffer = (name: string) => openFiles.get(files ? files.resolve(name) : name) ?? openFiles.get(name);
+  const fileBuffer = (name: string) => remote?.isPath(name) || !files
+    ? openFiles.get(name) : openFiles.get(files.resolve(name)) ?? openFiles.get(name);
   let canonical: Map<string, EdBuffer> | undefined;
   function previewFile(name: string, label: string, current: () => boolean): PreviewData {
     const b = fileBuffer(name);
     if (b) return live(b);
     try {
+      if (remote?.isPath(name)) {
+        return remote.preview(name, cancel => { if (current()) cancelPreview = cancel; else cancel(); })
+          .then(text => current() && text !== null ? textPreview(label, text) : null);
+      }
       if (files) {
         const real = files.truename(name);
         if (!canonical) {
           canonical = new Map();
-          for (const [path, buffer] of openFiles) if (!buffer.shared) canonical.set(files.truename(path), buffer);
+          for (const [path, buffer] of openFiles) {
+            if (!buffer.shared && !remote?.isPath(path)) canonical.set(files.truename(path), buffer);
+          }
         }
         const open = canonical.get(real);
         if (open) return live(open);
@@ -149,8 +162,15 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
       return text === null ? null : textPreview(label, text);
     } catch { return null; }
   }
-  for (const name of Ed.hooks.recentVisits?.() ?? []) add(`r:${name}`, { kind: 'r', label: name, file: name });
-  for (const name of projectFiles(savedFiles, files)) add(`f:${name}`, { kind: 'f', label: name, file: name });
+  function addFile(kind: 'r' | 'f', file: string) {
+    const label = remote?.isPath(file) ? file.replace(/[\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ch => {
+      const n = ch.charCodeAt(0);
+      return n < 32 || ch === '\\' ? JSON.stringify(ch).slice(1, -1) : '\\u' + n.toString(16).padStart(4, '0');
+    }) : file;
+    add(`${kind}:${file}`, { kind, label, file });
+  }
+  for (const name of Ed.hooks.recentVisits?.() ?? []) addFile('r', name);
+  if (!remoteRoot) for (const name of projectFiles(savedFiles, files)) addFile('f', name);
   for (const name of Ed.commandNames()) add(`c:${name}`, { kind: 'c', label: name });
   let all = KINDS.flatMap(kind => groups[kind]);
   const complete = (input: string) => {
@@ -182,6 +202,7 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
   function onSelect(key: string | null) {
     if (key === selected) return;
     selected = key;
+    cancelPreview?.(); cancelPreview = undefined;
     const version = ++selectionVersion, pick = key === null ? null : picks.get(key);
     const current = () => selectionVersion === version && !!active();
     let data: PreviewData = null;
@@ -255,14 +276,19 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
       let why = '';
       switch (pick.kind) {
         case 'b': why = Ed.annotateBuffer(pick.label); break;
-        case 'r': case 'f': why = fileBuffer(pick.file) ? 'visiting' : ''; break;
+        case 'r': case 'f': why = remote?.isPath(pick.file) ? (fileBuffer(pick.file) ? 'SSH (visiting)' : 'SSH')
+          : fileBuffer(pick.file) ? 'visiting' : ''; break;
         case 'n': case 't': why = pick.row.annotation; break;
         case 'c': why = Ed.annotateCommand(pick.label); break;
       }
       return KIND_LABEL[pick.kind] + (why ? '  ' + why : '');
     },
     onChange, onSelect,
-    onExit: () => { clearTimeout(searchTimer); Ed.withFrame(frame, preview.clear); },
+    onExit: () => {
+      clearTimeout(searchTimer);
+      cancelPreview?.(); cancelProject?.();
+      Ed.withFrame(frame, preview.clear);
+    },
   };
   const answer = Ed.readMini('Palette (b:/r:/f:/c:/n:/t:) ', '', complete, opts);
   if (brain && active()) void brain.search().then(rows => {
@@ -270,12 +296,15 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     recentBrain = rows;
     Ed.withFrame(frame, publishBrain);
   }, () => {});
-  if (!files && Ed.sync?.started) void servedProjectFiles(() => !!active()).then(names => {
+  const project = remote && remoteRoot ? Promise.resolve().then(() => active()
+    ? remote.projectFiles(remoteRoot, cancel => { if (active()) cancelProject = cancel; else cancel(); }) : [])
+    : !files && Ed.sync?.started ? servedProjectFiles(() => !!active()) : null;
+  if (project) void project.then(names => {
     const m = active();
     if (!m || !names.length) return;
     Ed.withFrame(frame, () => {
       groups.f = groups.f.slice();
-      for (const name of names) add(`f:${name}`, { kind: 'f', label: name, file: name });
+      for (const name of names) addFile('f', name);
       refresh();
     });
   }, () => {});

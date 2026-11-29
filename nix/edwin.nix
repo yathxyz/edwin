@@ -9,6 +9,7 @@
   fetchurl,
   writeShellScript,
   nodejs,
+  python3,
   makeFontsConf,
   dejavu_fonts,
   edwind,
@@ -109,7 +110,7 @@ rustPlatform.buildRustPackage {
 
   # The pseudo-terminal suite (edwinclient's tests run node on test/) and the window's unit tests,
   # which skip without a GPU adapter; tests/gui.rs skips without Xvfb and xdotool.
-  nativeCheckInputs = [ nodejs bash ];
+  nativeCheckInputs = [ nodejs bash python3 ];
   # The window's renders need a font (and a GPU adapter, which the sandbox lacks, so they skip after it).
   preCheck = ''
     export HOME=$TMPDIR FONTCONFIG_FILE=${makeFontsConf { fontDirectories = [ dejavu_fonts ]; }}

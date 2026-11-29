@@ -97,18 +97,11 @@ in
     "shared-history-review.test.mts"
   ];
 
-  # Native module and worker regressions plus the focused storage and Brain PTY suites.
+  # Native module fixtures and real terminal tests (including fake SSH), without the GUI.
   edwin-native-modules = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin.overrideAttrs {
     cargoBuildNoDefaultFeatures = true;
     cargoCheckNoDefaultFeatures = true;
-    cargoTestFlags = [ "--bin" "edwin" ];
-    checkPhase = ''
-      cargoCheckHook
-      preCheck=""
-      cargoTestFlags="--test terminal"
-      checkFlags="brain_status:: prescient_choices_merge_across_native_processes"
-      cargoCheckHook
-    '';
+    cargoTestFlags = [ "--bin" "edwin" "--test" "terminal" ];
     postFixup = "";
   };
 
