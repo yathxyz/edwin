@@ -21,8 +21,9 @@ use windows_sys::Win32::Foundation::{
     WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileType, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TYPE_DISK, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+    CreateFileW, GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_EXISTING, SECURITY_IDENTIFICATION,
 };
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::JobObjects::{
@@ -94,7 +95,26 @@ pub fn same_dir(p: &Path) -> bool {
     }
 }
 
+pub fn file_stamp(p: &Path) -> Option<String> {
+    // The single handle supplies both the file's identity and the version, without read access.
+    let file = open_disk_file(p, &OpenOptions::new().access_mode(0)).ok()?;
+    let info = file_info(&file).ok()?;
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE) != 0 {
+        return None;
+    }
+    Some(revision(&info))
+}
+
 pub fn open_for_read(p: &Path, follow_links: bool) -> io::Result<File> {
+    open_disk_file(
+        p,
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(if follow_links { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT }),
+    )
+}
+
+fn open_disk_file(p: &Path, opts: &OpenOptions) -> io::Result<File> {
     use std::path::{Component, Prefix};
 
     // Windows' absolute() normalizes DOS device aliases (such as NUL) via GetFullPathNameW.
@@ -123,10 +143,7 @@ pub fn open_for_read(p: &Path, follow_links: bool) -> io::Result<File> {
         _ => return Err(nonregular()),
     }
 
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(if follow_links { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT })
-        .open(path)?;
+    let file = opts.open(path)?;
     // SAFETY: the file owns the handle; check it before attempting metadata or a read.
     if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
         return Err(nonregular());
@@ -134,8 +151,7 @@ pub fn open_for_read(p: &Path, follow_links: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn file_info(file: &File) -> io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
-    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+fn file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = std::mem::MaybeUninit::uninit();
     // SAFETY: the file keeps the handle alive; the API initializes info on success.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
@@ -145,7 +161,7 @@ fn file_info(file: &File) -> io::Result<windows_sys::Win32::Storage::FileSystem:
 }
 
 pub fn same_file(a: &Path, b: &Path) -> bool {
-    let info = |p| OpenOptions::new().access_mode(0).open(p).and_then(|f| file_info(&f));
+    let info = |p| open_disk_file(p, &OpenOptions::new().access_mode(0)).and_then(|f| file_info(&f));
     match (info(a), info(b)) {
         (Ok(a), Ok(b)) => a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
             && a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow,
@@ -154,10 +170,19 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 pub fn file_revision(file: &File) -> io::Result<String> {
-    let info = file_info(file)?;
-    let m = file.metadata()?;
-    Ok(format!("{}:{}:{}:{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh,
-        info.nFileIndexLow, m.len(), m.creation_time(), m.last_write_time()))
+    Ok(revision(&file_info(file)?))
+}
+
+fn revision(info: &BY_HANDLE_FILE_INFORMATION) -> String {
+    let wide = |hi, lo| (u64::from(hi) << 32) | u64::from(lo);
+    format!(
+        "{}:{}:{}:{}:{}",
+        info.dwVolumeSerialNumber,
+        wide(info.nFileIndexHigh, info.nFileIndexLow),
+        wide(info.nFileSizeHigh, info.nFileSizeLow),
+        wide(info.ftCreationTime.dwHighDateTime, info.ftCreationTime.dwLowDateTime),
+        wide(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime)
+    )
 }
 
 pub fn write_file(path: &Path, text: &[u8]) -> io::Result<()> {

@@ -78,8 +78,9 @@
   (and (char? c) (or (char-alphabetic? c) (char-numeric? c) (char=? c #\_))))
 
 (define (lisp-buffer?)
-  "#t if the current buffer holds Scheme code."
-  (memq (major-mode) '(scheme-mode scheme-interaction-mode)))
+  "#t if the current buffer holds Lisp code (Scheme, Emacs Lisp, Common Lisp or Clojure: lisp-dialect), the
+minibuffer aside."
+  (and (lisp-dialect) (not (eq? (major-mode) 'minibuffer-mode))))
 
 (define (region-or-line)
   "The active region, or the current line, as two values."
@@ -149,10 +150,13 @@ With a numeric prefix ARG, kill that many whole lines."
                  (point))))
 
 (define-command (newline #!optional n)
-  "Insert N newlines.  In Scheme buffers, indent the new line."
+  "Insert N newlines.  In Scheme buffers, indent the new line, and inside a ; comment go on with it; where the
+buffer's grammar has indent rules, indent it by the tree."
   (interactive "*p")
-  (dotimes (_ (or n 1)) (insert "\n"))
-  (when (lisp-buffer?) (lisp-indent-line)))
+  (let ((prefix (lisp-newline-prefix)))
+    (dotimes (_ (or n 1)) (insert "\n"))
+    (insert prefix))
+  (if (lisp-buffer?) (lisp-indent-line) (syntax-indent-line #t)))
 
 (define-command (open-line n)
   "Insert N newlines after point without moving point."
@@ -162,18 +166,23 @@ With a numeric prefix ARG, kill that many whole lines."
 
 (define-command (delete-backward-char n)
   "Delete the active region, or the N characters before point.
-Between an empty pair of brackets or quotes, delete both."
+Between an empty pair of brackets or quotes, delete both.  In a Lisp
+buffer a bracket takes its list and a quote its string, and the brackets
+stay balanced (electric-pair-delete)."
   (interactive "*p")
   (cond ((region-active?) (delete-region (region-beginning) (region-end)))
-        ((and (= n 1) (electric-pair-delete)) #t)
+        ((electric-pair-delete n) #t)
         (else (delete-char (- n)))))
 
 (define-command (delete-forward-char n)
-  "Delete the active region, or the N characters after point."
+  "Delete the active region, or the N characters after point.  In a Lisp
+buffer a bracket takes its list and a quote its string, a closing bracket
+or quote from inside moves point to the start of its list or string and
+deletes nothing, and the brackets stay balanced (electric-pair-delete)."
   (interactive "*p")
-  (if (region-active?)
-      (delete-region (region-beginning) (region-end))
-      (delete-char n)))
+  (cond ((region-active?) (delete-region (region-beginning) (region-end)))
+        ((electric-pair-delete n #t) #t)
+        (else (delete-char n))))
 
 (define-command (transpose-chars n)
   "Swap the characters around point, then move forward.  At the end
@@ -210,19 +219,117 @@ of a line, swap the two characters before point."
                (begin (search-forward (char->string char) #f #f n)
                       (point))))
 
-(define-command (comment-line n)
-  "Toggle a ;; comment on the current line, or on each line of the region."
-  (interactive "*p")
-  (let ((count (if (region-active?) (count-lines (region-beginning) (region-end)) n))
-        (start (if (region-active?) (region-beginning) (point))))
+;;;; Comment syntax per mode
+
+(define comment-syntaxes '()
+  "Each mode's comment syntax, newest first: (MODE LINE BLOCK-START BLOCK-END), #f where the mode has none.")
+
+(define (set-comment-syntax! mode line . block)
+  "Declare MODE's comments: LINE starts a line comment (\";;\", \"#\"), and BLOCK, when given, is the two
+strings that open and close a block comment (\"/*\" \"*/\"). LINE is #f for a mode with block comments only.
+Every string must be non-empty. A mode with no declaration of its own takes the nearest one of the modes it
+derives from."
+  (unless (or line (pair? block))
+    (error "set-comment-syntax!: neither a line comment nor both block delimiters for" mode))
+  (unless (or (not line) (comment--delimiter? line))
+    (error "set-comment-syntax!: the line comment is neither #f nor a non-empty string for" mode line))
+  (unless (or (null? block)
+              (and (= (length block) 2) (comment--delimiter? (car block)) (comment--delimiter? (cadr block))))
+    (error "set-comment-syntax!: a block comment needs two non-empty strings for" mode block))
+  (let ((open (and (pair? block) (car block)))
+        (close (and (pair? block) (cadr block))))
+    (set! comment-syntaxes (cons (list mode line open close) comment-syntaxes))))
+
+(define (comment--delimiter? s)
+  "Whether S can delimit a comment: a non-empty string."
+  (and (string? s) (> (string-length s) 0)))
+
+(define (comment-syntax)
+  "The current buffer's comment syntax, (LINE BLOCK-START BLOCK-END): its major mode's, else the nearest
+mode's it derives from, else fundamental-mode's."
+  (let loop ((modes (derived-mode-all-parents (major-mode))))
+    (cond ((null? modes) (cdr (assq 'fundamental-mode comment-syntaxes)))
+          ((assq (car modes) comment-syntaxes) => cdr)
+          (else (loop (cdr modes))))))
+
+(define (comment-delimiters)
+  "The strings the comment commands put around a line, (OPEN . CLOSE): the line comment's start and \"\",
+or a block comment's two delimiters in a mode with no line comment."
+  (let ((s (comment-syntax)))
+    (if (car s) (cons (car s) "") (cons (cadr s) (caddr s)))))
+
+(define (comment--strip-close close)
+  "Delete CLOSE, and one space before it, from the end of the current line when the line ends with it."
+  (let* ((eol (line-end-position))
+         (text (buffer-substring (line-beginning-position) eol))
+         (n (string-length close)))
+    (when (and (> n 0) (string-suffix? close text))
+      (delete-region (- eol n (if (string-suffix? (string-append " " close) text) 1 0)) eol))))
+
+(define (comment--opener-re open)
+  "A regexp for OPEN: when OPEN is one character repeated, OPEN and any more of it (// ///, # ##), and for ;; any
+run of ; (a Lisp comment needs one, the second is the convention Emacs's comment-add writes); else OPEN itself."
+  (let* ((c (string-ref open 0))
+         (least (if (char=? c #\;) ";" open)))
+    (if (string=? open (make-string (string-length open) c))
+        (string-append (regexp-quote least) (regexp-quote (char->string c)) "*")
+        (regexp-quote open))))
+
+(define (comment--line-commented? open-re close)
+  "Whether the current line, from its indentation, starts with OPEN-RE and ends with CLOSE; a blank line counts.
+Leaves point at the indentation."
+  (back-to-indentation)
+  (or (eolp)
+      (and (looking-at open-re)
+           (string-suffix? close (buffer-substring (point) (line-end-position))))))
+
+(define (comment-toggle-lines beg lines)
+  "Comment out the LINES lines from the one BEG is on, in the mode's comment syntax, or back in when every
+non-blank one is commented. An opener of one character repeated counts and strips with any more of it, and ;;
+as any run of ;, so ;;; Header, ; x and /// x are comments and / x is not; a block opener (<!--) counts only as
+itself. gc and M-; both use this."
+  (let* ((delims (comment-delimiters))
+         (open (car delims))
+         (close (cdr delims))
+         (open-re (comment--opener-re open))
+         (all-commented
+          (save-excursion
+            (goto-char beg)
+            (let loop ((i 0))
+              (cond ((>= i lines) #t)
+                    ((comment--line-commented? open-re close) (forward-line 1) (loop (+ i 1)))
+                    (else #f))))))
     (save-excursion
-      (goto-char start)
-      (dotimes (_ count)
-        (beginning-of-line)
-        (if (looking-at "\\([ \t]*\\);+ ?")
-            (replace-match "\\1")
-            (begin (back-to-indentation) (insert ";; ")))
+      (goto-char beg)
+      (dotimes (_ lines)
+        (back-to-indentation)
+        (cond (all-commented
+               (when (looking-at (string-append open-re " ?"))
+                 (replace-match "")
+                 (comment--strip-close close)))
+              ((not (eolp))
+               (insert open " ")
+               (unless (string=? close "") (end-of-line) (insert " " close))))
         (forward-line 1)))))
+
+(set-comment-syntax! 'fundamental-mode "#")
+(set-comment-syntax! 'scheme-mode ";;")
+(set-comment-syntax! 'scheme-interaction-mode ";;")
+(set-comment-syntax! 'org-mode "#")
+
+(define-command (comment-line n)
+  "Toggle a comment, in the mode's comment syntax, on the current line and the N-1 after it, or on the lines of
+the region: as gc, they are uncommented when every non-blank one is commented, else commented. A negative N
+takes the -N lines above the current one, as Emacs's; 0 takes none."
+  (interactive "*p")
+  (cond ((region-active?)
+         (comment-toggle-lines (region-beginning) (count-lines (region-beginning) (region-end))))
+        ((< n 0)
+         ;; No further than the first line.
+         (let ((above (min (- n) (count-lines (point-min) (line-beginning-position)))))
+           (comment-toggle-lines (save-excursion (forward-line (- above)) (point)) above)))
+        ;; No further than the last line: a count past it would come back to that line again.
+        (else (comment-toggle-lines (point) (min n (max 1 (count-lines (line-beginning-position) (point-max))))))))
 
 (define-command (delete-trailing-whitespace)
   "Delete spaces and tabs at the end of every line."
@@ -350,15 +457,22 @@ of a line, swap the two characters before point."
    ("C-g" . keyboard-quit)           ("C-u" . universal-argument)
    ("C-s" . isearch-forward)         ("C-r" . isearch-backward)
    ("M-%" . replace-string)
+   ("M-!" . shell-command)           ("M-&" . async-shell-command)
+   ("M-|" . shell-command-on-region)
    ("M-x" . execute-extended-command)
    ("C-]" . command-palette)
    ("M-:" . eval-expression)         ("C-x C-e" . eval-last-sexp)
    ("C-M-f" . forward-sexp)          ("C-M-b" . backward-sexp)
    ("C-M-u" . backward-up-list)      ("C-M-k" . kill-sexp)
+   ("C-M-d" . down-list)             ("C-M-t" . transpose-sexps)
+   ("C-M-n" . forward-list)          ("C-M-p" . backward-list)
+   ("C-M-a" . beginning-of-defun)    ("C-M-e" . end-of-defun)
    ("C-M-\\" . indent-region)
    ("C-x b" . consult-buffer)        ("C-x k" . kill-buffer)
    ("M-s l" . consult-line)          ("M-s i" . consult-imenu)
    ("M-g i" . consult-imenu)         ("M-g r" . consult-recent-file)
+   ("M-." . xref-find-definitions)   ("M-?" . xref-find-references)
+   ("M-," . xref-go-back)
    ("C-x C-b" . list-buffers)
    ("C-x C-f" . find-file)           ("C-x C-s" . save-buffer)
    ("C-x d" . dired)                 ("C-x C-j" . dired-jump)
@@ -403,6 +517,57 @@ of a line, swap the two characters before point."
 (define-key special-mode-map "n" 'next-line)
 (define-key special-mode-map "p" 'previous-line)
 (define-key special-mode-map "SPC" 'scroll-up-command)
+
+;; Commit messages (src/vc.ts opens the buffer): C-c C-c gives the message, C-c C-k aborts
+(define-derived-mode vc-message-mode text-mode "Message"
+  "Major mode for writing a commit message: the summary line, the part of it past
+vc-message-summary-max-length and a second line that is not blank are shown, and comment lines are left out."
+  #f)
+(define-key vc-message-mode-map "C-c C-c" 'vc-message-finish)
+(define-key vc-message-mode-map "C-c C-k" 'vc-message-abort)
+
+;; A rebase's todo (src/vc-git.ts opens it for r i): a plain text buffer; C-c C-c hands it back to git, C-c C-k
+;; aborts the rebase, M-p and M-n move the step at point (magit's keys)
+(define-derived-mode git-rebase-todo-mode text-mode "Rebase"
+  "Major mode for a rebase's todo, which git waits for: each line a step, in order.  C-c C-c rebases as it says,
+C-c C-k aborts the rebase."
+  #f)
+(define-key git-rebase-todo-mode-map "C-c C-c" 'git-rebase-todo-finish)
+(define-key git-rebase-todo-mode-map "C-c C-k" 'git-rebase-todo-abort)
+(define-key git-rebase-todo-mode-map "M-p" 'git-rebase-todo-move-up)
+(define-key git-rebase-todo-mode-map "M-n" 'git-rebase-todo-move-down)
+
+;; Conflict markers (src/vc.ts turns vc-conflict-mode on in a visited file that holds one), smerge's keys:
+;; C-c ^ n and C-c ^ p go to the next and the previous conflict, C-c ^ u, C-c ^ l and C-c ^ a keep ours, theirs, both
+;; C-c ^ d u/l/a do the same only for a known Git diff3 or zdiff3 conflict.
+(define-key vc-conflict-mode-map "C-c ^ n" 'vc-conflict-next)
+(define-key vc-conflict-mode-map "C-c ^ p" 'vc-conflict-previous)
+(define-key vc-conflict-mode-map "C-c ^ u" 'vc-conflict-keep-ours)
+(define-key vc-conflict-mode-map "C-c ^ l" 'vc-conflict-keep-theirs)
+(define-key vc-conflict-mode-map "C-c ^ a" 'vc-conflict-keep-both)
+(define-key vc-conflict-mode-map "C-c ^ d u" 'vc-conflict-diff3-keep-ours)
+(define-key vc-conflict-mode-map "C-c ^ d l" 'vc-conflict-diff3-keep-theirs)
+(define-key vc-conflict-mode-map "C-c ^ d a" 'vc-conflict-diff3-keep-both)
+
+;; The time machine (src/vc-git.ts, SPC g t), git-timemachine's keys: p and n show the file's older and newer
+;; revision, q leaves
+(define-key git-timemachine-mode-map "p" 'git-timemachine-show-previous-revision)
+(define-key git-timemachine-mode-map "n" 'git-timemachine-show-next-revision)
+(define-key git-timemachine-mode-map "q" 'git-timemachine-quit)
+
+;; *grep* (src/compile.ts), out of Evil and in Emacs state: C-c C-p makes it editable once its grep has ended;
+;; then C-c C-c or C-x C-s write its rows, C-c C-k gives them up
+(define-key grep-mode-map "C-c C-p" 'grep-change-to-grep-edit-mode)
+(define-key grep-edit-mode-map "C-c C-c" 'grep-edit-finish)
+(define-key grep-edit-mode-map "C-x C-s" 'grep-edit-finish)
+(define-key grep-edit-mode-map "C-c C-k" 'grep-edit-abort)
+
+;; *xref* (src/lsp.ts), out of Evil and in Emacs state: RET visits the row at point, o shows it
+(define-key xref-mode-map "RET" 'xref-goto-xref)
+(define-key xref-mode-map "o" 'xref-show-location-at-point)
+;; A diagnostics list (src/lsp.ts), the same
+(define-key flymake-diagnostics-buffer-mode-map "RET" 'flymake-goto-diagnostic)
+(define-key flymake-diagnostics-buffer-mode-map "o" 'flymake-show-diagnostic)
 
 ;; The minibuffer
 (define-key minibuffer-local-map "RET" 'exit-minibuffer)

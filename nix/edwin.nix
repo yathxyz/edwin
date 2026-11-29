@@ -13,8 +13,16 @@
   makeFontsConf,
   dejavu_fonts,
   edwind,
+  # The tree-sitter grammars and query files (nix/grammars.nix), linked as share/edwin/grammars.
+  grammars,
   coreutils,
   util-linux,
+  # Window tests: a virtual X display, input, window properties, clipboard selections, and software Vulkan.
+  xvfb,
+  xclip,
+  xdotool,
+  xprop,
+  mesa,
   # What the window loads at run time (winit and wgpu open them with dlopen).
   libxkbcommon,
   wayland,
@@ -24,6 +32,7 @@
   libxcursor,
   libxrandr,
   libxi,
+  withGui ? true,
 }:
 let
   # The prebuilt V8 the v8 crate links (its build script would download it): a fixed-output fetch, so the
@@ -44,8 +53,17 @@ let
   ];
   # edwin --daemon: edwind for this user on $XDG_RUNTIME_DIR/edwin/edit.sock, where edwinclient looks after
   # $EDWIN_SOCKET. The config is EDWIND_CONFIG when set, else one made at each start from
-  # EDWIN_NOTES_DIR (~/notes): state in ~/.local/state/edwin/edwind, the user's Scheme in ~/.config/edwin.
-  # In the background unless --fg (what a systemd user service runs).
+  # EDWIN_NOTES_DIR (~/notes): state in ~/.local/state/edwin/edwind, the user's Scheme in ~/.config/edwin, and
+  # the fields of EDWIND_CONFIG_EXTRA (programs.edwin.daemon.settings) merged in; EDWIND_CONFIG with it is refused.
+  # In the background unless --fg (what a systemd user service runs); a background start returns once the socket
+  # answers, and --wait starts nothing and returns once it answers (failing at once when the process MAINPID
+  # names, the user service's edwind, has exited). Without EDWIND_CONFIG a start holds
+  # ~/.local/state/edwin/edwind.lock from its check until the edwind it started answers (edwind itself never
+  # holds it), so of two starts one runs edwind and the other, which waited on the lock, exits with status 3; a
+  # start that finds an edwind answering at once exits with status 1. The command line is checked before anything
+  # else: --help prints the usage; an unknown option, both modes, or a FILE (edwin --daemon FILE: edwin hands it
+  # every argument after --daemon) is refused with status 2 before any directory, lock or edwind. The edwin-daemon
+  # check tests it.
   daemon = writeShellScript "edwin-daemon" ''
     set -eu
     PATH=${
@@ -54,28 +72,125 @@ let
         util-linux
       ]
     }:$PATH
-    fg=; [ "''${1:-}" = --fg ] && { fg=1; shift; }
+    usage() {
+      cat <<'EOF'
+    Usage: edwin-daemon [--fg | --wait]      (edwin --daemon; edwin --fg-daemon is edwin-daemon --fg)
+    Start your own edwind, Edwin's text daemon, on $XDG_RUNTIME_DIR/edwin/edit.sock, for edwinclient to attach to.
+
+      (none)      start it in the background and return once its socket answers (at most 30 s)
+      --fg        run it in the foreground (what the user service runs)
+      --wait      start nothing; return once the socket answers, or fail after 30 s, or at once when the
+                  process MAINPID names (systemd sets it for the service's ExecStartPost) has exited
+      -h, --help  show this text
+
+    Statuses: 0 it answers; 1 it did not start, or an edwind already runs; 2 a usage error; 3 another start
+    started it meanwhile. It opens no files: once it runs, edit them with edwinclient FILE.
+    EDWIND_CONFIG names edwind's config (its socket among it); without it the config is made at each start, with
+    the notes in EDWIN_NOTES_DIR (~/notes), the state in ~/.local/state/edwin and the Scheme in ~/.config/edwin,
+    and the fields of the JSON object in EDWIND_CONFIG_EXTRA merged in (its refusePaths added to the made ones).
+    EOF
+    }
+    # The whole command line is read before anything else is looked at or made.
+    mode=bg
+    for a in "$@"; do
+      case $a in
+        -h | --help) usage; exit 0 ;;
+        --fg | --wait)
+          if [ "$mode" != bg ]; then echo "edwin: give one of --fg and --wait" >&2; usage >&2; exit 2; fi
+          mode=''${a#--} ;;
+        -?*) echo "edwin: unknown option $a" >&2; usage >&2; exit 2 ;;
+        *) echo "edwin: the daemon opens no files ($a); once it runs, edit them with edwinclient FILE" >&2; exit 2 ;;
+      esac
+    done
+    # How long a start and --wait wait for edwind to answer, and a start for another start's lock.
+    wait_s=30 lock_s=40
+    # answers SECONDS [PID]: whether something accepts on $sock within SECONDS (0: asked once); status 2 when
+    # process PID is gone before then.
+    answers() {
+      ${nodejs}/bin/node -e 'const [sock, s, pid] = process.argv.slice(1), end = Date.now() + 1000 * s;
+        const gone = () => {
+          try { process.kill(Number(pid), 0); return false; } catch (e) { return e.code === "ESRCH"; }
+        };
+        const go = () => require("net").connect(sock).on("connect", () => process.exit(0)).on("error", () =>
+          pid && gone() ? process.exit(2) : Date.now() < end ? setTimeout(go, 20) : process.exit(1));
+        go();' "$sock" "$@"
+    }
     cfg=''${EDWIND_CONFIG:-}
+    if [ -n "$cfg" ] && [ -n "''${EDWIND_CONFIG_EXTRA:-}" ]; then
+      echo "edwin: EDWIND_CONFIG_EXTRA is merged into the config made at a start; with EDWIND_CONFIG, put its fields there" >&2; exit 1
+    fi
     if [ -z "$cfg" ]; then
       run=''${XDG_RUNTIME_DIR:?edwin --daemon needs XDG_RUNTIME_DIR (or EDWIND_CONFIG)}/edwin
+      sock=$run/edit.sock
+    elif [ "$mode" != fg ]; then
+      # The socket edwind listens on, as edwind reads the config.
+      # Load the config without starting the launcher or a server worker.
+      sock=$(${nodejs}/bin/node --no-warnings=ExperimentalWarning --input-type=module -e '
+        const { loadConfig } = await import("${edwind}/share/edwin/server/main.mts");
+        try { process.stdout.write(loadConfig(process.argv[1]).socket); } catch (e) { console.error(`edwin: ''${e.message}`); process.exit(1); }' \
+        "$cfg")
+    fi
+    if [ "$mode" = wait ]; then
+      # As the user service's ExecStartPost, MAINPID (set by systemd) is the service's edwind: once it has exited
+      # nothing will answer, and the start fails at once rather than after wait_s.
+      pid=''${MAINPID:-}
+      case $pid in
+        "") ;;
+        0* | *[!0-9]*) echo "edwin: MAINPID is not a process id: $pid" >&2; exit 2 ;;
+      esac
+      st=0; answers "$wait_s" $pid || st=$?
+      case $st in
+        0) exit 0 ;;
+        2) echo "edwin: the service's edwind (pid $pid) exited before it answered on $sock" >&2; exit 1 ;;
+      esac
+      echo "edwin: no edwind answered on $sock within $wait_s s" >&2; exit 1
+    fi
+    locked=
+    if [ -z "$cfg" ]; then
       home=''${HOME:?}
       notes=''${EDWIN_NOTES_DIR:-$home/notes}
       state=''${XDG_STATE_HOME:-$home/.local/state}/edwin
       mkdir -p -m 700 "$run" "$state/edwind"
       mkdir -p "$notes"
-      if [ -S "$run/edit.sock" ] && ${nodejs}/bin/node -e 'require("net").connect(process.argv[1]).on("connect", () => process.exit(0)).on("error", () => process.exit(1))' "$run/edit.sock"; then
-        echo "edwin: an edwind already runs on $run/edit.sock" >&2; exit 1
+      exec 9>>"$state/edwind.lock"
+      raced=
+      if ! flock -n 9; then
+        raced=1
+        flock -w "$lock_s" 9 || { echo "edwin: another start held $state/edwind.lock for $lock_s s" >&2; exit 1; }
+      fi
+      locked=1
+      if [ -S "$sock" ] && answers 0; then
+        if [ -n "$raced" ]; then echo "edwin: another start started the edwind on $sock" >&2; exit 3; fi
+        echo "edwin: an edwind already runs on $sock" >&2; exit 1
       fi
       cfg=$run/edwind.json
-      ${nodejs}/bin/node -e 'const [f, sock, notes, state, conf] = process.argv.slice(1);
-        require("fs").writeFileSync(f, JSON.stringify({ socket: sock, notesDir: notes, stateDir: state, configDir: conf,
-          refusePaths: ["~/.ssh", "~/.config/systemd", "~/.local/share/systemd"] }), { mode: 0o600 });' \
-        "$cfg" "$run/edit.sock" "$(realpath "$notes")" "$state/edwind" "''${XDG_CONFIG_HOME:-$home/.config}/edwin"
+      # EDWIND_CONFIG_EXTRA (programs.edwin.daemon.settings) names a JSON object of more fields: its refusePaths
+      # are added to these, the four fields made here are not its to set, and any other field is taken as it is.
+      ${nodejs}/bin/node -e 'const fs = require("fs"), [f, sock, notes, state, conf, extra] = process.argv.slice(1);
+        const fail = m => { console.error(`edwin: EDWIND_CONFIG_EXTRA (''${extra}): ''${m}`); process.exit(1); };
+        let x = {};
+        if (extra) {
+          try { x = JSON.parse(fs.readFileSync(extra, "utf8")); } catch (e) { fail(e.message); }
+          if (!x || typeof x !== "object" || Array.isArray(x)) fail("not a JSON object");
+          for (const k of ["socket", "notesDir", "stateDir", "configDir"]) if (k in x) fail(`''${k} is made by edwin-daemon`);
+          if ("refusePaths" in x && !Array.isArray(x.refusePaths)) fail("refusePaths must be a list of paths");
+        }
+        fs.writeFileSync(f, JSON.stringify({ ...x, socket: sock, notesDir: notes, stateDir: state, configDir: conf,
+          refusePaths: ["~/.ssh", "~/.config/systemd", "~/.local/share/systemd", ...(x.refusePaths || [])] }), { mode: 0o600 });' \
+        "$cfg" "$sock" "$(realpath "$notes")" "$state/edwind" "''${XDG_CONFIG_HOME:-$home/.config}/edwin" "''${EDWIND_CONFIG_EXTRA:-}"
     fi
-    if [ -n "$fg" ]; then exec ${edwind}/bin/edwind --config "$cfg"; fi
+    # edwind never gets the lock's descriptor (9>&-), so an edwind that dies leaves no lock held.
+    if [ "$mode" = fg ]; then
+      # A detached helper keeps the lock until this edwind answers, as a background start keeps it.
+      if [ -n "$locked" ]; then (answers "$wait_s" </dev/null >/dev/null 2>&1 &); fi
+      exec ${edwind}/bin/edwind --config "$cfg" 9>&-
+    fi
     log=''${XDG_STATE_HOME:-''${HOME:?}/.local/state}/edwin/edwind.log
     mkdir -p "''${log%/*}"
-    setsid -f ${edwind}/bin/edwind --config "$cfg" </dev/null >>"$log" 2>&1
+    setsid -f ${edwind}/bin/edwind --config "$cfg" </dev/null >>"$log" 2>&1 9>&-
+    if ! answers "$wait_s"; then
+      echo "edwin: the edwind started did not answer on $sock within $wait_s s (log: $log)" >&2; exit 1
+    fi
     echo "edwin: edwind started (log: $log)" >&2
   '';
 in
@@ -85,7 +200,7 @@ rustPlatform.buildRustPackage {
 
   src = lib.fileset.toSource {
     root = ../.;
-    # An in-tree build leaves its target/ beside the sources.
+    # Leave in-tree build products and runtime dependencies out of the source.
     fileset = lib.fileset.difference (lib.fileset.unions [
       ../src
       ../scm
@@ -93,11 +208,25 @@ rustPlatform.buildRustPackage {
       ../test
       ../native
       ../modules
-    ]) (lib.fileset.unions [ (lib.fileset.maybeMissing ../native/target) (lib.fileset.maybeMissing ../server/node_modules) ]);
+    ]) (
+      lib.fileset.unions [
+        (lib.fileset.maybeMissing ../native/target)
+        (lib.fileset.maybeMissing ../server/node_modules)
+        (lib.fileset.fileFilter (f: f.hasExt "js") ../src)
+        (lib.fileset.fileFilter (f: f.hasExt "js") ../native/js)
+      ]
+    );
   };
   buildAndTestSubdir = "native";
   cargoRoot = "native";
   cargoLock.lockFile = ../native/Cargo.lock;
+  buildNoDefaultFeatures = !withGui;
+  cargoTestFlags = lib.optionals (!withGui) [
+    "--bin"
+    "edwin"
+    "--test"
+    "terminal"
+  ];
 
   env.RUSTY_V8_ARCHIVE = rustyV8;
   # build.rs embeds the ICU data the v8 crate carries; here the crate is in the vendored sources.
@@ -109,12 +238,23 @@ rustPlatform.buildRustPackage {
     test -f "$EDWIN_ICU_DATA"
   '';
 
-  # The pseudo-terminal suite (edwinclient's tests run node on test/) and the window's unit tests,
-  # which skip without a GPU adapter; tests/gui.rs skips without Xvfb and xdotool.
-  nativeCheckInputs = [ nodejs bash python3 ];
-  # The window's renders need a font (and a GPU adapter, which the sandbox lacks, so they skip after it).
+  # Both variants run the native unit tests and pseudo-terminal suite (Node for edwinclient, Python
+  # for the fake SSH and remote helper tests). The default package also runs the offscreen renders
+  # and the window tests under Xvfb; EDWIN_TEST_REQUIRE_GUI makes those fail rather than skip.
+  nativeCheckInputs = [
+    nodejs
+    bash
+    python3
+  ] ++ lib.optionals withGui [
+    xvfb
+    xclip
+    xdotool
+    xprop
+  ];
   preCheck = ''
-    export HOME=$TMPDIR FONTCONFIG_FILE=${makeFontsConf { fontDirectories = [ dejavu_fonts ]; }}
+    export HOME=$TMPDIR
+    # The tree-sitter tests (native/src/syntax.rs) load the grammar bundle; the binary under test has no share/.
+    export EDWIN_TEST_GRAMMARS=${grammars}
     export EDWIN_TEST_MODULE_DIR="$TMPDIR/edwin-test-modules"
     mkdir -p "$EDWIN_TEST_MODULE_DIR"
     cc -std=c11 -shared -fPIC -fvisibility=hidden -Inative/include \
@@ -129,16 +269,24 @@ rustPlatform.buildRustPackage {
     cp "$EDWIN_TEST_MODULE_DIR/failed-init.so" "$EDWIN_TEST_MODULE_DIR/failed-throw.so"
     cc -std=c11 -shared -fPIC -fvisibility=hidden -Inative/include -DEDWIN_TEST_FAILED_STATUS \
       native/tests/module-rejected.c -o "$EDWIN_TEST_MODULE_DIR/failed-status.so"
+  '' + lib.optionalString withGui ''
+    # Lavapipe supplies Vulkan. target/'s binary has no RPATH to the window's libraries (postFixup adds it).
+    export FONTCONFIG_FILE=${makeFontsConf { fontDirectories = [ dejavu_fonts ]; }}
+    export VK_DRIVER_FILES=${mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json
+    export LD_LIBRARY_PATH=${lib.makeLibraryPath windowLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+    export EDWIN_TEST_REQUIRE_GUI=1
   '';
 
   postInstall = ''
     ln -s edwin $out/bin/edwinclient
     ln -s ${daemon} $out/bin/edwin-daemon
     ln -s ${edwind}/bin/edwind $out/bin/edwind
+    mkdir -p $out/share/edwin
+    ln -s ${grammars} $out/share/edwin/grammars
     install -Dm644 native/include/edwin-module.h "$out/include/edwin-module.h"
   '';
   # After the fixup's RPATH shrinking, which would drop libraries no DT_NEEDED names.
-  postFixup = ''
+  postFixup = lib.optionalString withGui ''
     patchelf --add-rpath ${lib.makeLibraryPath windowLibs} $out/bin/edwin
   '';
   # The installed link is edwinclient by its name: its own version, and with no edwind one line and status 1.
@@ -151,8 +299,13 @@ rustPlatform.buildRustPackage {
     env -u EDWIN_SOCKET -u XDG_RUNTIME_DIR $out/bin/edwinclient a.txt 2>"$TMPDIR/err" || status=$?
     test "$status" = 1
     grep -q '^edwinclient: no edwind to attach to' "$TMPDIR/err"
+    test -f $out/share/edwin/grammars/grammars.json
+    test -f $out/include/edwin-module.h
     runHook postInstallCheck
   '';
+
+  # The edwin-daemon-models check runs the daemon script without building the program.
+  passthru = { inherit daemon; };
 
   meta = {
     description = "Edwin on the desktop: a terminal editor and $EDITOR, a window, and a daemon whose frames edwinclient opens";

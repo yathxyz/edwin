@@ -1,0 +1,1086 @@
+//! Child processes, for the frame's TypeScript (and through it compile, grep, shell commands, git, jj, formatters
+//! and language servers): one implementation for every area.
+//!
+//! A child is an argv run as it is, never through a shell. Its standard input, output and error are pipes (output
+//! and error one pipe when merged) that sys::wait polls with everything else, so a child never blocks the loop:
+//! what it writes reaches JS as text as it comes, what JS writes to it is queued and written as the pipe takes it.
+//! SIGCHLD wakes the loop. Each child's exit is observed without reaping its PID until its process group
+//! has been cleaned up. Exit is delivered after a bounded output drain, with stdout marked complete only
+//! on EOF. At most MAX_CHILDREN run at once; at editor exit TERM then KILL ends their process groups.
+//!
+//! The child starts in a session of its own (setsid), so it has no controlling terminal (a git or ssh that would
+//! ask on /dev/tty fails instead of fighting the raw terminal Edwin holds) and a signal sent to its process group
+//! reaches what it started too; it inherits no descriptor but its three.
+
+use crate::program::Pipes;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child as StdChild, Command};
+use std::time::{Duration, Instant};
+
+/// Children running at once (counted until reaped): a spawn past it is refused.
+pub const MAX_CHILDREN: usize = 64;
+/// Bytes queued for a child's standard input that it has not taken yet: a write past it is refused.
+const STDIN_MAX: usize = 64 << 20;
+/// From TERM at a timeout or shutdown to KILL.
+const GRACE: Duration = Duration::from_millis(500);
+/// One read of a pipe; a busy child is read one chunk per turn of the loop, so it never starves the rest.
+const CHUNK: usize = 65536;
+/// Time for pipes to reach EOF after the leader exits, and a final bounded nonblocking drain.
+const DRAIN_GRACE: Duration = Duration::from_millis(100);
+const DRAIN_READS: usize = 32;
+/// At most one CHUNK of stdin and this many writes per service turn, even with a very fast reader.
+const WRITE_CALLS: usize = 16;
+
+/// What to run and how.
+#[derive(Default)]
+pub struct Spec {
+    pub argv: Vec<OsString>,
+    pub cwd: Option<OsString>,
+    /// Changes to the inherited environment: a value set, None removed.
+    pub env: Vec<(OsString, Option<OsString>)>,
+    /// Apply env to an initially empty environment instead of inheriting the editor's environment.
+    pub clear_env: bool,
+    /// Ended (TERM, then KILL after GRACE) when it runs longer.
+    pub timeout: Option<Duration>,
+    /// Output and error together, in bytes: past it the child is killed and the rest is not read.
+    pub max_bytes: Option<usize>,
+    /// Bytes that are not UTF-8 become U+FFFD (git's output: file names and contents in any encoding). Without
+    /// it, such output ends the child with an error, so nothing is ever written back changed.
+    pub lossy: bool,
+    /// Preserve standard output bytes as code units for file content; error output still decodes as text.
+    pub raw_stdout: bool,
+    /// Standard error into the output pipe, interleaved as written (compile).
+    pub merge: bool,
+}
+
+/// How a child ended.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Exit {
+    /// Its exit status, or None when a signal ended it.
+    pub code: Option<i32>,
+    pub signal: Option<String>,
+    pub timed_out: bool,
+    pub truncated: bool,
+    /// The actual end of stdout was read, rather than dropping the pipe or encountering an error.
+    pub stdout_complete: bool,
+    /// Why Edwin stopped it or stopped reading it (output that is not UTF-8).
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Out(u32, String),
+    Err(u32, String),
+    Exit(u32, Exit),
+}
+
+/// Which of a child's pipes a polled descriptor is.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pipe {
+    In,
+    Out,
+    Err,
+}
+
+#[derive(Default)]
+struct Stream {
+    file: Option<PipeReader>,
+    eof: bool,
+    /// An unfinished UTF-8 sequence, kept for the next read.
+    carry: Vec<u8>,
+}
+
+struct Proc {
+    child: StdChild,
+    argv: Vec<OsString>,
+    stdin: Option<PipeWriter>,
+    inq: VecDeque<u8>,
+    /// Close standard input once the queue is written.
+    close_stdin: bool,
+    out: Stream,
+    err: Stream,
+    bytes: usize,
+    max_bytes: Option<usize>,
+    lossy: bool,
+    raw_stdout: bool,
+    /// The timeout; after it has sent TERM, when KILL follows.
+    deadline: Option<Instant>,
+    /// Present after observing the leader exit with WNOWAIT; the PID is still owned.
+    drain_deadline: Option<Instant>,
+    terminating: bool,
+    timed_out: bool,
+    truncated: bool,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    procs: BTreeMap<u32, Proc>,
+    next: u32,
+}
+
+thread_local! {
+    static ST: RefCell<State> = RefCell::new(State::default());
+}
+
+fn os_msg(e: &std::io::Error) -> String {
+    let m = e.to_string();
+    m.split(" (os error").next().unwrap_or(&m).to_string()
+}
+
+/// Start ARGV. Err says why it could not run (no such program, a directory that is not there, too many).
+pub fn spawn(spec: Spec) -> Result<u32, String> {
+    let Some(program) = spec.argv.first() else {
+        return Err("no program to run".into());
+    };
+    if count() >= MAX_CHILDREN {
+        return Err(format!(
+            "too many processes: at most {MAX_CHILDREN} run at once"
+        ));
+    }
+    for (k, _) in &spec.env {
+        let bytes = k.as_bytes();
+        if bytes.is_empty() || bytes.contains(&b'=') || bytes.contains(&0) {
+            return Err(format!("not an environment variable's name: {k:?}"));
+        }
+    }
+    let err = |e: std::io::Error| format!("cannot run {}: {}", program.to_string_lossy(), os_msg(&e));
+    let mut cmd = Command::new(program);
+    cmd.args(&spec.argv[1..]);
+    if let Some(d) = &spec.cwd {
+        cmd.current_dir(d);
+    }
+    if spec.clear_env {
+        cmd.env_clear();
+    }
+    for (k, v) in &spec.env {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
+    let Pipes { stdin, output: [out, err_out] } =
+        Pipes::new(&mut cmd, true, spec.merge).map_err(err)?;
+    crate::sys::configure_child_session(&mut cmd, true);
+    let child = cmd.spawn().map_err(err)?;
+    // The child's ends, which the parent must not hold (or no EOF ever comes), go with the command.
+    drop(cmd);
+    let p = Proc {
+        child,
+        argv: spec.argv,
+        stdin,
+        inq: VecDeque::new(),
+        close_stdin: false,
+        out: Stream {
+            file: out,
+            ..Stream::default()
+        },
+        err: Stream {
+            file: err_out,
+            ..Stream::default()
+        },
+        bytes: 0,
+        max_bytes: spec.max_bytes,
+        lossy: spec.lossy,
+        raw_stdout: spec.raw_stdout,
+        deadline: spec.timeout.and_then(|t| Instant::now().checked_add(t)),
+        drain_deadline: None,
+        terminating: false,
+        timed_out: false,
+        truncated: false,
+        error: None,
+    };
+    Ok(ST.with(|st| {
+        let mut st = st.borrow_mut();
+        st.next += 1;
+        let id = st.next;
+        st.procs.insert(id, p);
+        id
+    }))
+}
+
+impl Proc {
+    /// SIG to the child's process group (it leads one: setsid), while the child is not reaped, so its pid
+    /// cannot have been given to another process.
+    fn signal(&self, sig: libc::c_int) -> bool {
+        crate::sys::signal_process_group(self.child.id(), sig)
+    }
+    /// Write what the pipe takes now; a child that closed its input (EPIPE) gets no more.
+    fn flush(&mut self) {
+        let Some(f) = self.stdin.as_mut() else {
+            self.inq.clear();
+            return;
+        };
+        let mut remaining = CHUNK;
+        for _ in 0..WRITE_CALLS {
+            let bytes = self.inq.as_slices().0;
+            let n = bytes.len().min(remaining);
+            if n == 0 {
+                break;
+            }
+            match f.write(&bytes[..n]) {
+                Ok(k) if k != 0 => {
+                    self.inq.drain(..k);
+                    remaining -= k;
+                }
+                Err(e) if was_interrupted(&e) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                _ => {
+                    self.inq.clear();
+                    self.stdin = None;
+                    return;
+                }
+            }
+        }
+        if self.inq.is_empty() && self.close_stdin {
+            self.stdin = None;
+        }
+    }
+    /// Stop reading it and end it: its output went past max_bytes, or is not UTF-8.
+    fn stop(&mut self) {
+        self.signal(libc::SIGKILL);
+        for stream in [&mut self.out, &mut self.err] {
+            stream.file = None;
+            stream.carry.clear();
+        }
+        self.stdin = None;
+        self.inq.clear();
+    }
+    /// Read up to READS chunks of one pipe, as events. EOF closes it.
+    fn pull(&mut self, id: u32, which: Pipe, reads: usize, ev: &mut Vec<Event>) {
+        let mut b = [0; CHUNK];
+        for _ in 0..reads {
+            let s = if which == Pipe::Err {
+                &mut self.err
+            } else {
+                &mut self.out
+            };
+            let Some(f) = s.file.as_mut() else { return };
+            let k = match f.read(&mut b) {
+                Ok(k) => k,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(e) if was_interrupted(&e) => continue,
+                Err(e) => {
+                    s.file = None;
+                    s.carry.clear();
+                    self.error = Some(format!("cannot read its output: {}", os_msg(&e)));
+                    return;
+                }
+            };
+            if k == 0 {
+                s.eof = true;
+                s.file = None;
+                let rest = std::mem::take(&mut s.carry);
+                if !rest.is_empty() {
+                    // It ended inside a UTF-8 sequence.
+                    if self.lossy {
+                        self.emit(id, which, "\u{fffd}".into(), ev);
+                    } else {
+                        self.not_utf8();
+                    }
+                }
+                return;
+            }
+            let mut k = k;
+            if let Some(m) = self.max_bytes {
+                let room = m.saturating_sub(self.bytes);
+                if k > room {
+                    k = room;
+                    self.truncated = true;
+                }
+            }
+            self.bytes += k;
+            let s = if which == Pipe::Err {
+                &mut self.err
+            } else {
+                &mut self.out
+            };
+            let (text, bad) = if self.raw_stdout && which == Pipe::Out {
+                (b[..k].iter().copied().map(char::from).collect(), false)
+            } else if self.lossy {
+                (decode_lossy(&mut s.carry, &b[..k]), false)
+            } else {
+                decode_strict(&mut s.carry, &b[..k])
+            };
+            self.emit(id, which, text, ev);
+            if bad {
+                self.not_utf8();
+                return;
+            }
+            if self.truncated {
+                // An unfinished sequence at the cut is dropped with the rest.
+                self.stop();
+                return;
+            }
+        }
+    }
+    fn not_utf8(&mut self) {
+        self.error = Some("its output is not UTF-8 text".into());
+        self.stop();
+    }
+    fn emit(&self, id: u32, which: Pipe, text: String, ev: &mut Vec<Event>) {
+        if text.is_empty() {
+            return;
+        }
+        ev.push(if which == Pipe::Err {
+            Event::Err(id, text)
+        } else {
+            Event::Out(id, text)
+        });
+    }
+}
+
+fn was_interrupted(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::Interrupted
+}
+
+/// Unlike Child::try_wait, observe exit without releasing the PID that identifies the group.
+fn leader_exited(child: &StdChild) -> io::Result<bool> {
+    loop {
+        // SAFETY: waitid gets a writable siginfo; WNOHANG leaves si_pid zero if there is no exit.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        } == 0 {
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let e = io::Error::last_os_error();
+        if !was_interrupted(&e) {
+            return Err(e);
+        }
+    }
+}
+
+/// The process API's opt-in lossy mode replaces malformed bytes, unlike terminal input.
+fn decode_lossy(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
+    carry.extend_from_slice(bytes);
+    let end = crate::sys::utf8_prefix_len(carry);
+    let text = String::from_utf8_lossy(&carry[..end]).into_owned();
+    carry.drain(..end);
+    text
+}
+
+/// Bytes to text, a sequence split between reads kept for the next. true: bytes that are not UTF-8 (the text
+/// is what came before them).
+fn decode_strict(carry: &mut Vec<u8>, bytes: &[u8]) -> (String, bool) {
+    carry.extend_from_slice(bytes);
+    match std::str::from_utf8(carry) {
+        Ok(s) => {
+            let t = s.to_owned();
+            carry.clear();
+            (t, false)
+        }
+        Err(e) => {
+            let good = e.valid_up_to();
+            let t = String::from_utf8_lossy(&carry[..good]).into_owned();
+            carry.drain(..good);
+            (t, e.error_len().is_some())
+        }
+    }
+}
+
+/// Queue TEXT for the child's standard input. False if its input is closed.
+pub fn write(id: u32, bytes: &[u8]) -> Result<bool, String> {
+    ST.with(|st| {
+        let mut st = st.borrow_mut();
+        let Some(p) = st.procs.get_mut(&id) else {
+            return Ok(false);
+        };
+        if p.stdin.is_none() || p.close_stdin {
+            return Ok(false);
+        }
+        if bytes.len() > STDIN_MAX - p.inq.len() {
+            return Err(format!(
+                "process {id} has not taken the {} MiB already sent to it",
+                STDIN_MAX >> 20
+            ));
+        }
+        p.inq.extend(bytes.iter().copied());
+        Ok(true)
+    })
+}
+
+/// Close the child's standard input once what was written reaches it.
+pub fn close_stdin(id: u32) {
+    ST.with(|st| {
+        if let Some(p) = st.borrow_mut().procs.get_mut(&id) {
+            p.close_stdin = true;
+            if p.inq.is_empty() {
+                p.stdin = None;
+            }
+        }
+    })
+}
+
+/// A signal by its name (TERM or SIGTERM), among those a user sends.
+pub fn signal_number(name: &str) -> Option<libc::c_int> {
+    Some(match name.strip_prefix("SIG").unwrap_or(name) {
+        "TERM" => libc::SIGTERM,
+        "KILL" => libc::SIGKILL,
+        "INT" => libc::SIGINT,
+        "HUP" => libc::SIGHUP,
+        "QUIT" => libc::SIGQUIT,
+        "STOP" => libc::SIGSTOP,
+        "CONT" => libc::SIGCONT,
+        "USR1" => libc::SIGUSR1,
+        "USR2" => libc::SIGUSR2,
+        _ => return None,
+    })
+}
+
+fn signal_name(sig: libc::c_int) -> String {
+    match sig {
+        libc::SIGHUP => "HUP",
+        libc::SIGINT => "INT",
+        libc::SIGQUIT => "QUIT",
+        libc::SIGILL => "ILL",
+        libc::SIGTRAP => "TRAP",
+        libc::SIGABRT => "ABRT",
+        libc::SIGBUS => "BUS",
+        libc::SIGFPE => "FPE",
+        libc::SIGKILL => "KILL",
+        libc::SIGUSR1 => "USR1",
+        libc::SIGSEGV => "SEGV",
+        libc::SIGUSR2 => "USR2",
+        libc::SIGPIPE => "PIPE",
+        libc::SIGALRM => "ALRM",
+        libc::SIGTERM => "TERM",
+        _ => return format!("SIG{sig}"),
+    }
+    .into()
+}
+
+/// SIG to the child ID and what it started. false: no such child running.
+pub fn kill(id: u32, sig: libc::c_int) -> bool {
+    ST.with(|st| st.borrow().procs.get(&id).is_some_and(|p| p.signal(sig)))
+}
+
+/// The children not yet reported ended: id, pid, argv.
+pub fn list() -> Vec<(u32, u32, Vec<OsString>)> {
+    ST.with(|st| {
+        st.borrow()
+            .procs
+            .iter()
+            .map(|(&id, p)| (id, p.child.id(), p.argv.clone()))
+            .collect()
+    })
+}
+
+pub fn count() -> usize {
+    ST.with(|st| st.borrow().procs.len())
+}
+
+/// How long until a child's timeout (or its KILL) is due, for the loop's sleep.
+pub fn until_deadline() -> Option<Duration> {
+    let now = Instant::now();
+    ST.with(|st| {
+        st.borrow()
+            .procs
+            .values()
+            .flat_map(|p| {
+                // If TERM was sent, do not wake just for a drain deadline until after KILL.
+                [p.deadline, p.drain_deadline.filter(|_| !p.terminating || p.deadline.is_none())]
+                    .into_iter().flatten()
+            })
+            .min()
+            .map(|d| d.saturating_duration_since(now))
+    })
+}
+
+/// The children's pipes for poll(2), each with what it is: output and error to read, input while bytes wait.
+pub fn add_fds(fds: &mut Vec<libc::pollfd>) -> Vec<(u32, Pipe)> {
+    let mut tags = Vec::new();
+    each_pipe(|fd, events, id, which| {
+        fds.push(libc::pollfd { fd, events, revents: 0 });
+        tags.push((id, which));
+    });
+    tags
+}
+
+/// The window's wake thread needs the descriptors but not their process ids.
+pub fn poll_fds(mut add: impl FnMut(RawFd, i16)) {
+    each_pipe(|fd, events, _, _| add(fd, events));
+}
+
+fn each_pipe(mut add: impl FnMut(RawFd, i16, u32, Pipe)) {
+    ST.with(|st| {
+        for (&id, p) in &st.borrow().procs {
+            if let Some(f) = p.stdin.as_ref().filter(|_| !p.inq.is_empty()) {
+                add(f.as_raw_fd(), libc::POLLOUT, id, Pipe::In);
+            }
+            if let Some(f) = &p.out.file {
+                add(f.as_raw_fd(), libc::POLLIN, id, Pipe::Out);
+            }
+            if let Some(f) = &p.err.file {
+                add(f.as_raw_fd(), libc::POLLIN, id, Pipe::Err);
+            }
+        }
+    });
+}
+
+/// After poll: read and write what is ready, end the children past their timeout, reap the ones that exited
+/// (each by its pid, every turn: a SIGCHLD only wakes the loop) and report each one's exit after its output.
+pub fn service(fds: &[libc::pollfd], tags: &[(u32, Pipe)], ev: &mut Vec<Event>) {
+    ST.with(|st| {
+        let mut st = st.borrow_mut();
+        for (pfd, &(id, which)) in fds.iter().zip(tags) {
+            if pfd.revents == 0 {
+                continue;
+            }
+            let Some(p) = st.procs.get_mut(&id) else {
+                continue;
+            };
+            match which {
+                Pipe::In => p.flush(),
+                _ => p.pull(id, which, 1, ev),
+            }
+        }
+        let now = Instant::now();
+        st.procs.retain(|&id, p| {
+            if p.drain_deadline.is_none() {
+                match leader_exited(&p.child) {
+                    Ok(true) => {
+                        p.drain_deadline = Some(now + DRAIN_GRACE);
+                        p.stdin = None;
+                        p.inq.clear();
+                        if !p.terminating {
+                            p.deadline = None;
+                        }
+                    }
+                    Ok(false) => (),
+                    Err(e) => {
+                        // Nothing else reaps these children. If ownership is lost, never signal the group.
+                        ev.push(Event::Exit(id, Exit {
+                            timed_out: p.timed_out,
+                            truncated: p.truncated,
+                            stdout_complete: p.out.eof,
+                            error: Some(format!("its exit status was lost: {}", os_msg(&e))),
+                            ..Exit::default()
+                        }));
+                        return false;
+                    }
+                }
+            }
+            if p.deadline.is_some_and(|d| d <= now) {
+                if p.terminating {
+                    p.signal(libc::SIGKILL);
+                    p.deadline = None;
+                } else {
+                    p.timed_out = true;
+                    p.terminating = true;
+                    p.signal(libc::SIGTERM);
+                    p.deadline = Some(now + GRACE);
+                }
+            }
+            let Some(drain_deadline) = p.drain_deadline else { return true };
+            if p.terminating && p.deadline.is_some() {
+                return true;
+            }
+            if p.out.file.is_some() || p.err.file.is_some() {
+                if now < drain_deadline {
+                    return true;
+                }
+                // Don't mistake an idle open pipe or one still full after this budget for EOF.
+                p.pull(id, Pipe::Out, DRAIN_READS, ev);
+                p.pull(id, Pipe::Err, DRAIN_READS, ev);
+            }
+            // Also clean up descendants that closed both pipes. Never signal after reaping the leader.
+            if !p.terminating {
+                p.signal(libc::SIGKILL);
+            }
+            let status = p.child.wait();
+            let exit = Exit {
+                code: status.as_ref().ok().and_then(|s| s.code()),
+                signal: status.as_ref().ok().and_then(|s| s.signal()).map(signal_name),
+                timed_out: p.timed_out,
+                truncated: p.truncated,
+                stdout_complete: p.out.eof,
+                error: p.error.take().or_else(|| status.err().map(|e| format!("its exit status was lost: {}", os_msg(&e)))),
+            };
+            ev.push(Event::Exit(id, exit));
+            false
+        });
+    })
+}
+
+/// End every child (the program ends): TERM to each one's process group, KILL after GRACE to what is left, and
+/// each reaped. Bounded: a child that will not die (stuck in the kernel) is left to init after another GRACE.
+pub fn kill_all() {
+    ST.with(|st| {
+        let mut st = st.borrow_mut();
+        if st.procs.is_empty() {
+            return;
+        }
+        for p in st.procs.values() {
+            p.signal(libc::SIGTERM);
+        }
+        // A dead leader tells us nothing about its descendants. Keep every PID until after KILL.
+        std::thread::sleep(GRACE);
+        for p in st.procs.values() {
+            p.signal(libc::SIGKILL);
+        }
+        let end = Instant::now() + GRACE;
+        while !st.procs.is_empty() && Instant::now() < end {
+            st.procs
+                .retain(|_, p| matches!(p.child.try_wait(), Ok(None)));
+            if !st.procs.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        st.procs.clear();
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys;
+
+    /// The tests share the signal pipe (one per process): one at a time, so none takes another's wake-up.
+    pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        static SIGNALS: std::sync::Once = std::sync::Once::new();
+        SIGNALS.call_once(|| sys::install_signals().unwrap());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn run(argv: &[&str], f: impl FnOnce(&mut Spec)) -> u32 {
+        let mut spec = Spec {
+            argv: argv.iter().copied().map(OsString::from).collect(),
+            ..Spec::default()
+        };
+        f(&mut spec);
+        spawn(spec).unwrap()
+    }
+
+    /// Run the loop until ID's exit (at most LIMIT): its output, error and exit.
+    fn finish(id: u32, limit: Duration) -> (String, String, Exit) {
+        let (mut out, mut err) = (String::new(), String::new());
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            for e in sys::wait(100).procs {
+                match e {
+                    Event::Out(i, t) if i == id => out.push_str(&t),
+                    Event::Err(i, t) if i == id => err.push_str(&t),
+                    Event::Exit(i, x) if i == id => return (out, err, x),
+                    _ => {}
+                }
+            }
+        }
+        panic!("process {id} did not end in {limit:?}: out {out:?} err {err:?}");
+    }
+
+    #[test]
+    fn raw_stdout_preserves_blob_bytes_and_decodes_stderr_as_text() {
+        let _g = serial();
+        let id = run(
+            &["sh", "-c", r#"printf '\000\377\303\251\r\n'; printf '\303\251\n' >&2"#],
+            |s| s.raw_stdout = true,
+        );
+        let (out, err, x) = finish(id, Duration::from_secs(10));
+        assert_eq!(x.code, Some(0));
+        assert_eq!(out, "\0\u{ff}\u{c3}\u{a9}\r\n");
+        assert_eq!(err, "é\n");
+    }
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    fn reaped(pid: u32) -> bool {
+        // A zombie is still in /proc (state Z): only a reaped child is gone.
+        !std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    fn assert_stopped(pid: u32) {
+        let end = Instant::now() + Duration::from_secs(2);
+        while std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| !s.contains(") Z "))
+        {
+            assert!(Instant::now() < end, "the group member {pid} still runs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    const GROUP_WITH_TERM_IGNORED: &str =
+        "trap '' TERM; sleep 10 & trap - TERM; printf '%s\\n' \"$!\"; wait";
+
+    fn read_pid(id: u32) -> u32 {
+        let end = Instant::now() + Duration::from_secs(2);
+        let mut output = String::new();
+        while Instant::now() < end {
+            for event in sys::wait(25).procs {
+                if let Event::Out(i, text) = event {
+                    if i == id {
+                        output.push_str(&text);
+                    }
+                }
+            }
+            if output.ends_with('\n') {
+                return output.trim().parse().unwrap();
+            }
+        }
+        panic!("no pid from process {id}");
+    }
+
+    #[test]
+    fn stdout_is_complete_only_after_eof_and_normal_exit_cleans_the_group() {
+        let _g = serial();
+        for (script, complete) in [
+            ("sleep 10 & printf '%s\\n' \"$!\"", false),
+            ("sleep 10 </dev/null >/dev/null 2>&1 & printf '%s\\n' \"$!\"", true),
+        ] {
+            let id = run(&["sh", "-c", script], |_| {});
+            let leader = list()[0].1;
+            let (out, err, exit) = finish(id, Duration::from_secs(2));
+            assert_eq!(err, "");
+            assert_eq!(exit.code, Some(0));
+            assert_eq!(exit.stdout_complete, complete);
+            assert!(reaped(leader));
+            assert_stopped(out.trim().parse().unwrap());
+        }
+    }
+
+    #[test]
+    fn echo_gives_its_output_then_its_exit() {
+        let _g = serial();
+        let id = run(&["echo", "hello", "wörld"], |_| {});
+        let (out, err, x) = finish(id, LONG);
+        assert_eq!(out, "hello wörld\n");
+        assert_eq!(err, "");
+        assert_eq!(
+            x,
+            Exit {
+                code: Some(0),
+                stdout_complete: true,
+                ..Exit::default()
+            }
+        );
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn argv_is_never_a_shell_line() {
+        let _g = serial();
+        let id = run(&["echo", "$HOME; touch x", "`id`"], |_| {});
+        assert_eq!(finish(id, LONG).0, "$HOME; touch x `id`\n");
+    }
+
+    #[test]
+    fn error_status_cwd_env_and_merge() {
+        let _g = serial();
+        let id = run(&["ls", "/no/such/dir"], |_| {});
+        let (out, err, x) = finish(id, LONG);
+        assert_eq!(out, "");
+        assert!(err.contains("/no/such/dir"), "{err}");
+        assert_eq!(x.code, Some(2));
+        let id = run(&["pwd"], |s| s.cwd = Some("/".into()));
+        assert_eq!(finish(id, LONG).0, "/\n");
+        std::env::set_var("EDWIN_PROC_TEST_GONE", "1");
+        let id = run(&["env"], |s| {
+            s.env = vec![
+                ("EDWIN_PROC_TEST".into(), Some("a b".into())),
+                ("EDWIN_PROC_TEST_GONE".into(), None),
+            ]
+        });
+        let out = finish(id, LONG).0;
+        assert!(out.lines().any(|l| l == "EDWIN_PROC_TEST=a b"), "{out}");
+        assert!(!out.contains("EDWIN_PROC_TEST_GONE"), "{out}");
+        let inherited_path = std::env::var_os("PATH").unwrap();
+        let env = std::env::split_paths(&inherited_path).map(|dir| dir.join("env"))
+            .find(|path| path.is_file()).unwrap();
+        let id = run(&[env.to_str().unwrap()], |s| {
+            s.clear_env = true;
+            s.env = vec![("EDWIN_PROC_TEST".into(), Some("only this".into()))];
+        });
+        assert_eq!(finish(id, LONG).0, "EDWIN_PROC_TEST=only this\n");
+        let id = run(&["ls", "/", "/no/such/dir"], |s| s.merge = true);
+        let (out, err, _) = finish(id, LONG);
+        assert!(
+            out.contains("/no/such/dir") && out.contains("proc"),
+            "{out}"
+        );
+        assert_eq!(err, "");
+    }
+
+    #[test]
+    fn spawn_preserves_os_bytes_in_program_cwd_argv_and_env() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let _g = serial();
+        let path = std::env::var_os("PATH").unwrap();
+        let sh = std::env::split_paths(&path)
+            .map(|dir| dir.join("sh"))
+            .find(|path| path.is_file())
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!("edwin-proc-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cwd = root.join(std::ffi::OsStr::from_bytes(b"cwd-\xff"));
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("marker"), b"").unwrap();
+        let exe = root.join(std::ffi::OsStr::from_bytes(b"sh-\xff"));
+        std::os::unix::fs::symlink(sh, &exe).unwrap();
+        let raw = OsString::from_vec(vec![0xff]);
+        let id = spawn(Spec {
+            argv: vec![
+                exe.into_os_string(),
+                "-c".into(),
+                r#"raw=$(printf '\377'); test "$1" = "$raw" && test "$EDWIN_RAW" = "$raw" && test -f marker"#.into(),
+                "sh".into(),
+                raw.clone(),
+            ],
+            cwd: Some(cwd.into_os_string()),
+            env: vec![("EDWIN_RAW".into(), Some(raw.clone()))],
+            ..Spec::default()
+        }).unwrap();
+        assert_eq!(list()[0].2.last(), Some(&raw));
+        let (_, err, exit) = finish(id, LONG);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(exit.code, Some(0), "{err}");
+    }
+
+    #[test]
+    fn a_program_that_cannot_run_is_refused_at_once() {
+        let _g = serial();
+        let e = spawn(Spec {
+            argv: vec!["edwin-no-such-program".into()],
+            ..Spec::default()
+        })
+        .unwrap_err();
+        assert!(e.starts_with("cannot run edwin-no-such-program: "), "{e}");
+        let e = spawn(Spec {
+            argv: vec!["pwd".into()],
+            cwd: Some("/no/such/dir".into()),
+            ..Spec::default()
+        })
+        .unwrap_err();
+        assert!(e.contains("No such file or directory"), "{e}");
+        assert!(spawn(Spec::default()).is_err());
+        let bad = Spec {
+            argv: vec!["env".into()],
+            env: vec![("A=B".into(), Some("c".into()))],
+            ..Spec::default()
+        };
+        assert!(spawn(bad).is_err());
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn stdin_is_written_as_the_child_takes_it_and_closed() {
+        let _g = serial();
+        let id = run(&["cat"], |_| {});
+        assert!(write(id, b"line one\n").unwrap());
+        // 8 MiB, far more than a pipe holds, queued at once while cat has read nothing: no write blocks.
+        let big = vec![b'x'; 8 << 20];
+        let t0 = Instant::now();
+        assert!(write(id, &big).unwrap());
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        close_stdin(id);
+        assert!(!write(id, b"late").unwrap());
+        let (out, _, x) = finish(id, LONG);
+        assert_eq!(x.code, Some(0));
+        assert_eq!(out.len(), 9 + (8 << 20));
+        assert!(out.starts_with("line one\nxxx"));
+    }
+
+    #[test]
+    fn kill_ends_the_child_and_what_it_started() {
+        let _g = serial();
+        // sh is the child here only to start a grandchild; the argv is still one program and its arguments.
+        let id = run(&["sh", "-c", "sleep 30 & echo $!; wait"], |_| {});
+        let gpid = read_pid(id);
+        let pid = list()[0].1;
+        assert_eq!(list()[0].2, ["sh", "-c", "sleep 30 & echo $!; wait"].map(OsString::from));
+        assert!(kill(id, signal_number("TERM").unwrap()));
+        let (_, _, x) = finish(id, LONG);
+        assert_eq!(x.code, None);
+        assert_eq!(x.signal.as_deref(), Some("TERM"));
+        assert!(reaped(pid));
+        assert_stopped(gpid);
+        // Reaped: no signal reaches the pid again.
+        assert!(!kill(id, libc::SIGKILL));
+    }
+
+    #[test]
+    fn the_65th_spawn_is_refused() {
+        let _g = serial();
+        let ids: Vec<u32> = (0..MAX_CHILDREN)
+            .map(|_| run(&["sleep", "30"], |_| {}))
+            .collect();
+        let e = spawn(Spec {
+            argv: vec!["true".into()],
+            ..Spec::default()
+        })
+        .unwrap_err();
+        assert!(e.contains("too many processes"), "{e}");
+        let pids: Vec<u32> = list().iter().map(|l| l.1).collect();
+        kill_all();
+        assert_eq!(count(), 0);
+        assert!(pids.iter().all(|&p| reaped(p)));
+        // Room again once they are gone.
+        let id = run(&["true"], |_| {});
+        assert_eq!(finish(id, LONG).2.code, Some(0));
+        assert!(!ids.contains(&id));
+    }
+
+    #[test]
+    fn no_zombie_after_exit() {
+        let _g = serial();
+        let id = run(&["true"], |_| {});
+        let pid = list()[0].1;
+        let (_, _, x) = finish(id, LONG);
+        assert_eq!(x.code, Some(0));
+        assert!(reaped(pid));
+        assert!(list().is_empty());
+        // Nothing left that waitpid could take.
+        // SAFETY: waitpid on our own (reaped) child.
+        let r = unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(r, -1);
+    }
+
+    #[test]
+    fn the_timeout_fires_and_kill_follows_a_child_that_ignores_term() {
+        let _g = serial();
+        let t0 = Instant::now();
+        let id = run(&["sleep", "30"], |s| {
+            s.timeout = Some(Duration::from_millis(200))
+        });
+        let (_, _, x) = finish(id, LONG);
+        assert!(x.timed_out);
+        assert_eq!(x.signal.as_deref(), Some("TERM"));
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        // The loop slept until the deadline by itself: nothing else woke it.
+        let t0 = Instant::now();
+        let id = run(
+            &["sh", "-c", "trap '' TERM; while :; do sleep 0.05; done"],
+            |s| s.timeout = Some(Duration::from_millis(100)),
+        );
+        let (_, _, x) = finish(id, LONG);
+        assert!(x.timed_out);
+        assert_eq!(x.signal.as_deref(), Some("KILL"));
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn timeout_keeps_the_group_after_term_ends_only_the_leader() {
+        let _g = serial();
+        let id = run(&["sh", "-c", GROUP_WITH_TERM_IGNORED], |s| {
+            s.timeout = Some(Duration::from_millis(300));
+        });
+        let leader = list()[0].1;
+        let (out, _, exit) = finish(id, Duration::from_secs(2));
+        assert!(exit.timed_out);
+        assert_eq!(exit.signal.as_deref(), Some("TERM"));
+        assert!(reaped(leader));
+        assert_stopped(out.trim().parse().unwrap());
+    }
+
+    #[test]
+    fn max_bytes_cuts_the_output_and_ends_the_child() {
+        let _g = serial();
+        let id = run(&["yes"], |s| s.max_bytes = Some(10_000));
+        let (out, _, x) = finish(id, LONG);
+        assert_eq!(out.len(), 10_000);
+        assert!(x.truncated);
+        assert!(!x.stdout_complete);
+        assert_eq!(x.signal.as_deref(), Some("KILL"));
+    }
+
+    #[test]
+    fn output_that_is_not_utf8_is_an_error_unless_lossy() {
+        let _g = serial();
+        let id = run(&["printf", "ok\\377\\376 rest"], |_| {});
+        let (out, _, x) = finish(id, LONG);
+        assert_eq!(out, "ok");
+        assert_eq!(x.error.as_deref(), Some("its output is not UTF-8 text"));
+        let id = run(&["printf", "ok\\377 rest \\303"], |s| s.lossy = true);
+        let (out, _, x) = finish(id, LONG);
+        assert_eq!(out, "ok\u{fffd} rest \u{fffd}");
+        assert_eq!(
+            x,
+            Exit {
+                code: Some(0),
+                stdout_complete: true,
+                ..Exit::default()
+            }
+        );
+        // A sequence split between two writes is one character.
+        let id = run(
+            &["sh", "-c", "printf '\\303'; sleep 0.1; printf '\\251'"],
+            |_| {},
+        );
+        let (out, _, x) = finish(id, LONG);
+        assert_eq!(out, "é");
+        assert_eq!(x.error, None);
+    }
+
+    #[test]
+    fn the_child_inherits_only_its_three_descriptors_and_no_terminal() {
+        let _g = serial();
+        // A descriptor of ours that is not close-on-exec.
+        // SAFETY: open and later close of our own descriptor.
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        assert!(fd > 2);
+        let id = run(&["ls", "/proc/self/fd"], |_| {});
+        let (out, _, _) = finish(id, LONG);
+        unsafe { libc::close(fd) };
+        // ls's own descriptor on the directory it reads is the fourth.
+        let fds: Vec<&str> = out.lines().collect();
+        assert!(fds.len() <= 4 && fds[..3] == ["0", "1", "2"], "{fds:?}");
+        // Its own session, so no controlling terminal; SIGPIPE not ignored (bit 13 of SigIgn).
+        let id = run(&["cat", "/proc/self/stat", "/proc/self/status"], |_| {});
+        let (out, _, _) = finish(id, LONG);
+        let stat: Vec<&str> = out
+            .lines()
+            .next()
+            .unwrap()
+            .rsplit(") ")
+            .next()
+            .unwrap()
+            .split(' ')
+            .collect();
+        let (pid, sid, tty) = (out.split(' ').next().unwrap(), stat[3], stat[4]);
+        assert_eq!(pid, sid, "the child leads its own session");
+        assert_eq!(tty, "0", "no controlling terminal");
+        let ign = out
+            .lines()
+            .find_map(|l| l.strip_prefix("SigIgn:"))
+            .unwrap()
+            .trim();
+        assert_eq!(
+            u64::from_str_radix(ign, 16).unwrap() & (1 << 12),
+            0,
+            "SigIgn {ign}"
+        );
+    }
+
+    #[test]
+    fn kill_all_ends_every_child_within_its_bound() {
+        let _g = serial();
+        run(&["sleep", "30"], |_| {});
+        run(
+            &["sh", "-c", "trap '' TERM; while :; do sleep 0.05; done"],
+            |_| {},
+        );
+        let group = run(&["sh", "-c", GROUP_WITH_TERM_IGNORED], |_| {});
+        let grandchild = read_pid(group);
+        let pids: Vec<u32> = list().iter().map(|l| l.1).collect();
+        let t0 = Instant::now();
+        kill_all();
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_eq!(count(), 0);
+        assert!(pids.iter().all(|&p| reaped(p)));
+        assert_stopped(grandchild);
+    }
+}

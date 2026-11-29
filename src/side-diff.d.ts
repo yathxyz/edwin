@@ -21,3 +21,9 @@ interface SideDiffApi {
   keys(buffer: EdBuffer): EdKeymap | null;
 }
 declare var EdSideDiff: SideDiffApi;
+
+type SideDiffRevisionSource = { kind: 'index' } | { kind: 'revision'; rev: string; label?: string } | { kind: 'missing'; label: string };
+declare var EdSideDiffVc: {
+  compare(repo: VcRepo, path: string, source: SideDiffRevisionSource, originalPath?: string): Promise<false>;
+  conflict(repo: VcRepo, path: string): Promise<false>;
+};

@@ -730,7 +730,7 @@ fn session_restore_reads_only_bounded_regular_files() {
     assert_eq!(t.exit(), 0);
 }
 
-/// Dired on the program's own files: the natives behind host.files.tree (lstat, rename, copyTree, removeDir).
+/// Dired on the program's own files: the natives behind host.files.tree.
 #[test]
 fn dired_lists_and_changes_the_programs_own_directories() {
     let d = workdir("dired");
@@ -893,6 +893,39 @@ fn edwinclient_can_attach_through_a_non_utf8_socket_option() {
     }
 }
 
+/// A cloned repository decides what the .editorconfig search reads on every visit: a link to the terminal
+/// (/dev/stdin, whose read never ends), a FIFO (whose open blocks) and a file past the 1 MiB bound are each
+/// refused unread, as if absent, and the search goes on to the directory above, whose tab style applies.
+/// (A link to /dev/zero is the terminal's case; it is not tested here, since before the bound it filled memory.)
+#[test]
+fn a_hostile_editorconfig_is_not_read() {
+    let d = workdir("editorconfig");
+    std::fs::write(
+        d.join(".editorconfig"),
+        "root = true\n[*]\nindent_style = tab\ntab_width = 4\n",
+    )
+    .unwrap();
+    for sub in ["stdin", "fifo", "big"] {
+        std::fs::create_dir(d.join(sub)).unwrap();
+        std::fs::write(d.join(sub).join("a.txt"), "x\n").unwrap();
+    }
+    std::os::unix::fs::symlink("/dev/stdin", d.join("stdin/.editorconfig")).unwrap();
+    let fifo = cstr(&d.join("fifo/.editorconfig").display().to_string());
+    // SAFETY: a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let big = format!(
+        "[*]\nindent_style = space\n{}",
+        "# padding\n".repeat((1 << 20) / 10 + 1)
+    );
+    std::fs::write(d.join("big/.editorconfig"), big).unwrap();
+    for sub in ["stdin", "fifo", "big"] {
+        let mut t = Pty::spawn(&d.join(sub), &["a.txt"], &[]);
+        t.ready().keys("i\t").esc().keys(":wq\r");
+        assert_eq!(t.exit(), 0, "{sub}");
+        assert_eq!(read(d.join(sub).join("a.txt")), "\tx\n", "{sub}");
+    }
+}
+
 #[test]
 fn plus_line_starts_on_that_line() {
     let d = workdir("args");
@@ -901,6 +934,182 @@ fn plus_line_starts_on_that_line() {
     t.ready().keys("dd:wq\r");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(d.join("l.txt")), "1\n3\n");
+}
+
+/// The cell the last draw left the cursor on: the CSI y;x H before the cursor is shown (term.ts draw).
+fn cursor_cell(out: &[u8]) -> (u32, u32) {
+    let s = String::from_utf8_lossy(out);
+    let end = s.rfind("H\x1b[?25h").expect("a drawn cursor");
+    let start = s[..end].rfind("\x1b[").unwrap() + 2;
+    let (y, x) = s[start..end].split_once(';').unwrap();
+    (y.parse().unwrap(), x.parse().unwrap())
+}
+
+#[test]
+fn plus_line_col_puts_the_cursor_on_that_cell() {
+    let d = workdir("linecol");
+    std::fs::write(d.join("l.txt"), "one\ntwo\nthree four\n").unwrap();
+    // +3 gives the line's first cell, whatever sits left of the text; +3:5 is four cells on.
+    let mut t = Pty::spawn(&d, &["+3", "l.txt"], &[]);
+    t.ready().pump(200);
+    let (y, x) = cursor_cell(&t.out);
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+    let mut t = Pty::spawn(&d, &["+3:5", "l.txt"], &[]);
+    t.ready().pump(200);
+    assert_eq!(
+        cursor_cell(&t.out),
+        (y, x + 4),
+        "screen tail: {:?}",
+        tail(&t.out)
+    );
+    t.keys("x:wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(d.join("l.txt")), "one\ntwo\nthre four\n");
+}
+
+#[test]
+fn plus_line_col_counts_characters_and_stops_at_the_line_end() {
+    for (text, arg, after) in [
+        // One character that is two UTF-16 units.
+        ("a\u{1F600}bc\n", "+1:3", "a\u{1F600}c\n"),
+        // Past the end of the line: on its last character, as Vim puts it; not onto the next line.
+        ("abc\nde\n", "+1:99", "ab\nde\n"),
+        // Column 0 is the first, as line 0 is.
+        ("ab\ncd\n", "+2:0", "ab\nd\n"),
+        // Past the last line: on the last.
+        ("ab\ncd\n", "+9:2", "ab\nc\n"),
+    ] {
+        let d = workdir("linecol-chars");
+        std::fs::write(d.join("l.txt"), text).unwrap();
+        let mut t = Pty::spawn(&d, &[arg, "l.txt"], &[]);
+        t.ready().keys("x:wq\r");
+        assert_eq!(t.exit(), 0, "{arg}");
+        assert_eq!(read(d.join("l.txt")), after, "{arg} on {text:?}");
+    }
+    // Anything else after + is a file name, as Emacs takes it: main.rs and main.ts both leave it to the files.
+    let d = workdir("linecol-name");
+    let mut t = Pty::spawn(&d, &["+3:"], &[]);
+    t.ready().keys("ihi").esc().keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(d.join("+3:")), "hi\n");
+}
+
+#[test]
+fn edwinclient_plus_line_col_places_the_cursor() {
+    if !have_node() {
+        return;
+    }
+    let up = EdwindUp::start();
+    let d = workdir("linecol-client");
+    std::fs::write(d.join("l.txt"), "one\ntwo words\n").unwrap();
+    let c = client(&d);
+    let mut t = Pty::spawn_program(&d, &c, &["--socket", &up.socket, "+2:5", "l.txt"], &[]);
+    t.ready();
+    t.pump(300);
+    t.keys("x:wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(d.join("l.txt")), "one\ntwo ords\n");
+    up.finish();
+}
+
+/// -f COMMAND runs that command in the frame once the file is open and +LINE has placed point, with no key typed;
+/// the user's init.scm can define the command.
+#[test]
+fn funcall_runs_a_command_in_the_frame() {
+    let d = workdir("funcall");
+    std::fs::create_dir_all(d.join("config/edwin")).unwrap();
+    std::fs::write(
+        d.join("config/edwin/init.scm"),
+        "(define-command (funcall-test-mark)\n  \"Insert a mark.\"\n  (interactive \"*\")\n  (insert \"<f>\"))\n",
+    )
+    .unwrap();
+    std::fs::write(d.join("f.txt"), "one two\nthree four\n").unwrap();
+    for (args, after) in [
+        (
+            &["+2", "-f", "upcase-word", "f.txt"][..],
+            "one two\nTHREE four\n",
+        ),
+        (
+            // +1: save-place would start where the first run left.
+            &["+1", "--funcall=funcall-test-mark", "f.txt"][..],
+            "<f>one two\nTHREE four\n",
+        ),
+    ] {
+        let mut t = Pty::spawn(&d, args, &[]);
+        t.ready().pump(300);
+        t.keys(":wq\r");
+        assert_eq!(t.exit(), 0, "{args:?}: screen tail: {:?}", tail(&t.out));
+        assert_eq!(read(d.join("f.txt")), after, "{args:?}");
+    }
+}
+
+/// A name that is no command (nothing by that name, or a function that is not a command) ends edwin with status 1
+/// and says so, before a frame is drawn or a file touched, and gives the terminal back.
+#[test]
+fn funcall_of_a_name_that_is_no_command_exits_1() {
+    let d = workdir("funcall-none");
+    std::fs::write(d.join("f.txt"), "one\n").unwrap();
+    for name in ["no-such-command", "car"] {
+        let mut t = Pty::spawn(&d, &["-f", name, "f.txt"], &[]);
+        assert_eq!(t.exit(), 1, "{name}");
+        t.pump(200);
+        let said = format!("edwin: {name} is not a command");
+        assert!(contains(&t.out, said.as_bytes()), "{:?}", tail(&t.out));
+        assert!(!contains(&t.out, b"\x1b[?2026l"), "a frame was drawn");
+        assert!(contains(&t.out, b"\x1b[?1049l"), "the terminal was kept");
+    }
+    assert_eq!(read(d.join("f.txt")), "one\n");
+}
+
+/// edwinclient -f: the command runs in the new frame of edwind, a command declared (:where 'server) runs in edwind
+/// and answers there, and a name that is no command ends the client with status 1 before a frame is drawn.
+#[test]
+fn edwinclient_funcall_runs_a_command_in_the_frame() {
+    if !have_node() {
+        return;
+    }
+    let up = EdwindUp::start();
+    let d = workdir("funcall-client");
+    std::fs::write(d.join("f.txt"), "one two\n").unwrap();
+    let c = client(&d);
+    let sock = up.socket.clone();
+    let mut t = Pty::spawn_program(
+        &d,
+        &c,
+        &["--socket", &sock, "-f", "upcase-word", "f.txt"],
+        &[],
+    );
+    t.ready().pump(300);
+    t.keys(":wq\r");
+    assert_eq!(t.exit(), 0, "screen tail: {:?}", tail(&t.out));
+    assert_eq!(read(d.join("f.txt")), "ONE two\n");
+    // image-log is edwind's: its answer is the buffer *image-log*, which the frame then shows.
+    let mut t = Pty::spawn_program(&d, &c, &["--socket", &sock, "-f", "image-log"], &[]);
+    t.ready().pump(800);
+    assert!(
+        contains(&t.out, b"*image-log*"),
+        "screen tail: {:?}",
+        tail(&t.out)
+    );
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+    let mut t = Pty::spawn_program(
+        &d,
+        &c,
+        &["--socket", &sock, "-f", "no-such-command", "f.txt"],
+        &[],
+    );
+    assert_eq!(t.exit(), 1);
+    t.pump(200);
+    assert!(
+        contains(&t.out, b"edwinclient: no-such-command is not a command"),
+        "{:?}",
+        tail(&t.out)
+    );
+    assert!(!contains(&t.out, b"\x1b[?2026l"), "a frame was drawn");
+    assert_eq!(read(d.join("f.txt")), "ONE two\n");
+    up.finish();
 }
 
 #[test]
@@ -1107,7 +1316,8 @@ fn side_diff_cli_has_help_and_rejects_invalid_arity() {
 fn a_window_without_a_display_is_the_terminal() {
     let d = workdir("nodisplay");
     std::fs::write(d.join("a.txt"), "one\n").unwrap();
-    let mut t = Pty::spawn(&d, &["--gui", "a.txt"], &[]);
+    // --title names the window that did not open: its NAME is not a file to edit.
+    let mut t = Pty::spawn(&d, &["--gui", "--title", "b.txt", "a.txt"], &[]);
     t.ready().keys("Atwo").esc().keys(":wq\r");
     assert_eq!(t.exit(), 0);
     assert!(
@@ -1116,6 +1326,7 @@ fn a_window_without_a_display_is_the_terminal() {
         tail(&t.out)
     );
     assert_eq!(read(d.join("a.txt")), "onetwo\n");
+    assert!(!d.join("b.txt").exists());
     // With no terminal either (a new session has no controlling terminal) there is nothing to draw on.
     let mut cmd = std::process::Command::new(BIN);
     cmd.args(["--gui", "a.txt"])
@@ -1154,7 +1365,14 @@ fn help_version_and_bad_options_need_no_terminal() {
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("unknown option --frobnicate"));
     // edwin never attaches: edwinclient's options, and the removed --standalone, are unknown to it.
-    for opt in ["--socket=/x", "--remote", "-a", "--standalone"] {
+    for opt in [
+        "--socket=/x",
+        "--remote",
+        "-a",
+        "--standalone",
+        "-n",
+        "--no-wait",
+    ] {
         let o = std::process::Command::new(BIN).arg(opt).output().unwrap();
         assert_eq!(o.status.code(), Some(2), "{opt}");
         let err = String::from_utf8_lossy(&o.stderr);
@@ -1171,6 +1389,42 @@ fn help_version_and_bad_options_need_no_terminal() {
         .unwrap();
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("--geometry wants COLSxROWS"));
+    for args in [&["-g", "--title"][..], &["--title=", "a.txt"][..]] {
+        let o = std::process::Command::new(BIN).args(args).output().unwrap();
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("edwin: --title needs a name"),
+            "{args:?}"
+        );
+    }
+    // -f takes a command's name, never a form; main.rs refuses what main.ts refuses, so no window opens first.
+    for (args, said) in [
+        (&["-f"][..], "edwin: -f needs a command's name"),
+        (
+            &["--funcall=", "a.txt"][..],
+            "edwin: --funcall needs a command's name",
+        ),
+        (
+            &["-f", "(delete-file \"a.txt\")", "a.txt"][..],
+            "edwin: -f takes a command's name, not (delete-file \"a.txt\")",
+        ),
+        (
+            &["-g", "--funcall=quick calc"][..],
+            "edwin: --funcall takes a command's name, not quick calc",
+        ),
+        (
+            &["-f", "upcase-word", "--funcall=kill-line", "a.txt"][..],
+            "edwin: -f runs one command; give it once",
+        ),
+    ] {
+        let o = std::process::Command::new(BIN).args(args).output().unwrap();
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(said),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
     // A non-option path with non-UTF-8 bytes must not stop help from answering.
     let o = std::process::Command::new(BIN)
         .arg("--help")
@@ -1207,9 +1461,49 @@ fn help_version_and_bad_options_need_no_terminal() {
             "edwinclient: --geometry wants COLSxROWS, not 99999999999x1",
         ),
         (&["--socket"][..], "edwinclient: --socket needs a path"),
+        (&["-c", "--title"][..], "edwinclient: --title needs a name"),
+        (
+            &["--title=", "a.txt"][..],
+            "edwinclient: --title needs a name",
+        ),
         (
             &["--socket=/a", "--remote", "h:/b"][..],
             "give one of them once",
+        ),
+        // -f as edwin takes it; refused before edwinclient looks for an edwind (which would be status 1).
+        (&["-f"][..], "edwinclient: -f needs a command's name"),
+        (
+            &["-f", "(kill-emacs)", "a.txt"][..],
+            "edwinclient: -f takes a command's name, not (kill-emacs)",
+        ),
+        (
+            &["-c", "--funcall=a;b"][..],
+            "edwinclient: --funcall takes a command's name, not a;b",
+        ),
+        (
+            &["-f", "upcase-word", "-e", "1"][..],
+            "edwinclient: -f runs a command in a frame, and -e opens none",
+        ),
+        (
+            &["-c", "-f", "upcase-word", "-f", "kill-line"][..],
+            "edwinclient: -f runs one command; give it once",
+        ),
+        // -n leaves a window, and only a window, behind; refused before it looks for an edwind or detaches.
+        (
+            &["-n", "a.txt"][..],
+            "edwinclient: -n leaves the frame in a window of its own: give -c",
+        ),
+        (
+            &["-c", "--no-wait", "-t", "a.txt"][..],
+            "edwinclient: -n leaves the frame in a window of its own: give -c",
+        ),
+        (
+            &["-n", "-c", "-"][..],
+            "edwinclient: -n reads no standard input (-): the frame outlives this command",
+        ),
+        (
+            &["-c", "-n", "-e", "1"][..],
+            "edwinclient: -n leaves a frame open, and -e opens none",
         ),
     ] {
         let o = std::process::Command::new(&c)
@@ -1225,6 +1519,34 @@ fn help_version_and_bad_options_need_no_terminal() {
             String::from_utf8_lossy(&o.stderr)
         );
     }
+}
+
+/// `edwinclient -n -c` reports an unavailable window before it detaches or takes the terminal.
+#[test]
+fn no_wait_without_a_display_says_so_and_leaves_the_terminal_alone() {
+    let d = workdir("no-wait-no-display");
+    let c = client(&d);
+    let run = d.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let t0 = Instant::now();
+    let mut t = Pty::spawn_program(
+        &d,
+        &c,
+        &["-n", "-c", "a.txt"],
+        &[("XDG_RUNTIME_DIR", run.to_str().unwrap())],
+    );
+    assert_eq!(t.exit(), 1);
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    t.pump(200);
+    let why = if cfg!(feature = "gui") {
+        "no display (DISPLAY and WAYLAND_DISPLAY are unset)"
+    } else {
+        "this edwin was built without the window (the gui feature)"
+    };
+    let message = format!("edwinclient: cannot open a window: {why}");
+    assert!(contains(&t.out, message.as_bytes()), "{:?}", tail(&t.out));
+    assert!(!contains(&t.out, b"\x1b[?1049h"), "the terminal was taken");
+    assert!(!d.join("a.txt").exists());
 }
 
 fn module_update_fixture(dir: &Path, source: &str) -> PathBuf {
@@ -1547,6 +1869,68 @@ fn terminal_events_clipboard_mouse_paste_resize() {
     );
 }
 
+/// The default background of the Modus palettes (src/display.ts PALETTE), as truecolor SGR.
+const DARK_BG: &[u8] = b"48;2;13;14;28";
+const LIGHT_BG: &[u8] = b"48;2;251;247;240";
+
+#[test]
+fn the_frame_follows_the_terminals_colour_scheme_reports() {
+    let d = workdir("scheme");
+    std::fs::write(d.join("s.txt"), "scheme\n").unwrap();
+    let mut t = Pty::spawn(&d, &["s.txt"], &[("COLORTERM", "truecolor")]);
+    // The pty answers the background query dark and never the scheme query: a terminal that does not
+    // report its scheme stays on what it found out.
+    t.ready();
+    assert!(
+        contains(&t.out, b"\x1b[?2031h") && contains(&t.out, b"\x1b[?996n"),
+        "edwin asks for colour-scheme reports"
+    );
+    assert!(contains(&t.out, DARK_BG) && !contains(&t.out, LIGHT_BG));
+    let from = t.out.len();
+    t.keys_until("\x1b[?997;2n", LIGHT_BG);
+    let out = &t.out[from..];
+    assert!(
+        contains(&out, LIGHT_BG) && !contains(&out, DARK_BG),
+        "a light report repaints light: {:?}",
+        tail(&out)
+    );
+    let from = t.out.len();
+    t.keys_until("\x1b[?997;1n", DARK_BG);
+    let out = &t.out[from..];
+    assert!(
+        contains(&out, DARK_BG) && !contains(&out, LIGHT_BG),
+        "a dark report repaints dark: {:?}",
+        tail(&out)
+    );
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+    assert!(
+        contains(&t.out, b"\x1b[?2031l"),
+        "leaving stops the reports"
+    );
+}
+
+#[test]
+fn edwin_theme_wins_over_the_terminals_scheme_reports() {
+    let d = workdir("scheme-forced");
+    std::fs::write(d.join("s.txt"), "scheme\n").unwrap();
+    let mut t = Pty::spawn(
+        &d,
+        &["s.txt"],
+        &[("COLORTERM", "truecolor"), ("EDWIN_THEME", "dark")],
+    );
+    t.ready();
+    let from = t.out.len();
+    t.keys_until("\x1b[?997;2nx", DARK_BG);
+    assert!(
+        !contains(&t.out[from..], LIGHT_BG),
+        "EDWIN_THEME=dark stays dark: {:?}",
+        tail(&t.out[from..])
+    );
+    t.keys(":q!\r");
+    assert_eq!(t.exit(), 0);
+}
+
 // The encoder writes each changed ASCII row as CUP followed by SGR runs. Read the
 // styles of those cells, ignoring the hardware cursor's final CUP.
 fn terminal_row_faces(screen: &str, row: usize) -> Vec<&str> {
@@ -1728,6 +2112,20 @@ fn the_cold_start_works_as_the_snapshot_does() {
 }
 
 #[test]
+fn a_shipped_library_can_be_loaded_after_startup() {
+    for env in [&[][..], &[("EDWIN_NO_SNAPSHOT", "1")][..]] {
+        let d = workdir("shipped-library");
+        let mut t = Pty::spawn(&d, &[], env);
+        t.ready().keys_until(
+            ":(begin (require 'threads) (when (bound? 'thread-join!) (message \"Shipped library ~a\" 'loaded)))\r",
+            b"Shipped library loaded",
+        );
+        t.keys(":q!\r");
+        assert_eq!(t.exit(), 0);
+    }
+}
+
+#[test]
 fn scheme_workers_start_on_demand_and_return_values_through_the_terminal_host() {
     let d = workdir("scheme-workers");
     let config = d.join("config/edwin");
@@ -1801,6 +2199,68 @@ fn the_user_init_runs_and_settings_persist() {
     t.ready().keys("dd:w\rQ");
     assert_eq!(t.exit(), 1);
     assert_eq!(read(d.join("p.txt")), "a\nb\nd\n");
+}
+
+/// global-auto-revert-mode in the program: another program's write (a new file renamed over the old one: a new
+/// inode) reaches the unmodified buffer, point on its line; saving a changed buffer over a file changed since asks.
+/// A file under $TMPDIR is never looked at.
+#[test]
+fn a_buffer_follows_its_file_and_a_save_over_a_change_asks() {
+    let d = workdir("autorevert");
+    std::fs::create_dir_all(d.join("config/edwin")).unwrap();
+    std::fs::write(
+        d.join("config/edwin/init.scm"),
+        "(set! auto-revert-interval 1)\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(d.join("tmp")).unwrap();
+    let (a, tmp) = (d.join("a.txt"), d.join("tmp").display().to_string());
+    std::fs::write(&a, "one\ntwo\n").unwrap();
+    let mut t = Pty::spawn(&d, &["a.txt"], &[("TMPDIR", &tmp)]);
+    t.ready().keys("j");
+    std::fs::write(d.join("a.new"), "zero\none\ntwo\n").unwrap();
+    std::fs::rename(d.join("a.new"), &a).unwrap();
+    t.pump(2500);
+    assert!(
+        contains(&t.out, b"Reverted a.txt"),
+        "no revert: {:?}",
+        tail(&t.out)
+    );
+    // Point stayed on "two", now line 3: x takes its t.
+    t.keys("x");
+    std::fs::write(&a, "outside\n").unwrap();
+    t.pump(1500);
+    t.keys(":w\r");
+    t.pump(200);
+    assert!(
+        contains(&t.out, b"changed on disk; save anyway?"),
+        "no question: {:?}",
+        tail(&t.out)
+    );
+    t.keys("n");
+    t.pump(100);
+    assert_eq!(read(&a), "outside\n", "n keeps the other program's file");
+    t.keys(":w\r");
+    t.pump(200);
+    t.keys("y");
+    t.pump(100);
+    assert_eq!(read(&a), "zero\none\nwo\n");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+
+    // The same file with $TMPDIR its directory: the write is not looked at, and the save does not ask.
+    let home = d.display().to_string();
+    let mut t = Pty::spawn(&d, &["a.txt"], &[("TMPDIR", &home)]);
+    t.ready();
+    std::fs::write(&a, "sops\n").unwrap();
+    t.pump(2500);
+    assert!(
+        !contains(&t.out, b"Reverted"),
+        "a temporary file was looked at"
+    );
+    t.keys("ggx:wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(&a), "ero\none\nwo\n");
 }
 
 #[test]
@@ -2759,6 +3219,11 @@ fn remote_notes_go_through_ssh() {
     t.keys("Gotyped over ssh").esc().keys_until(":w\r", b"Wrote ");
     t.keys_until(":e ./local.txt\r", b"local-only");
     t.keys("Aedited").esc().keys_until(":w\r", b"Wrote ");
+    // Scheme supplied by the SSH daemon cannot access the desktop process host, even in a local buffer.
+    let from = t.out.len();
+    t.keys(":!touch forbidden-proc\r");
+    t.wait_for(from, b"No process here");
+    assert!(!d.join("forbidden-proc").exists());
     // Back to the note by its full path on the remote host.
     t.keys_until(&format!(":e {}/a.md\r", up.notes), b"typed over ssh");
     t.keys(":wq\r");
@@ -2893,4 +3358,316 @@ fn dash_a_starts_the_daemon_and_attaches() {
     assert!(err.contains("an edwind already runs"), "{err}");
     assert_eq!(o.status.code(), Some(0), "{err}");
     assert_eq!(String::from_utf8_lossy(&o.stdout), "3\n");
+}
+
+/// An Org https link goes to the desktop's opener (native/src/open.rs): the `xdg-open` found on PATH, given
+/// exactly the URL as its one argument, never through a shell.
+#[test]
+fn an_org_https_link_goes_to_xdg_open_on_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = workdir("open");
+    let bin = d.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("xdg-open");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\" > {0}/argv.tmp\nmv {0}/argv.tmp {0}/argv\n",
+            d.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let url = "https://example.org/a?b=$HOME;touch%20x&c=`id`";
+    std::fs::create_dir_all(d.join("config/edwin")).unwrap();
+    std::fs::write(
+        d.join("config/edwin/init.scm"),
+        format!("(switch-to-buffer \"links.org\")\n(org-mode)\n(insert \"[[{url}][paper]]\")\n(goto-char 3)\n(org-open-at-point)\n"),
+    )
+    .unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut t = Pty::spawn(&d, &[], &[("PATH", &path)]);
+    t.ready();
+    let end = Instant::now() + Duration::from_secs(10);
+    while !d.join("argv").exists() {
+        assert!(
+            Instant::now() < end,
+            "xdg-open never ran; screen tail: {:?}",
+            tail(&t.out)
+        );
+        t.pump(20);
+    }
+    assert_eq!(read(d.join("argv")), format!("{}\n{url}\n", fake.display()));
+    t.keys(":qa!\r");
+    assert_eq!(t.exit(), 0, "screen tail: {:?}", tail(&t.out));
+}
+
+/// A language server M-x eglot started (here by -f) is told shutdown and exit when edwin quits, and has ended by
+/// the time edwin has: the stand-in server logs each message it gets, with its pid.
+#[test]
+fn quitting_shuts_the_language_servers_down() {
+    if !have_node() {
+        return;
+    }
+    let d = workdir("lsp-quit");
+    std::fs::create_dir_all(d.join("config/edwin")).unwrap();
+    std::fs::create_dir_all(d.join("proj/.git")).unwrap();
+    std::fs::write(d.join("proj/x.nix"), "1\n").unwrap();
+    let server = d.join("server.cjs");
+    let log = d.join("log");
+    std::fs::write(
+        &server,
+        r#"const fs = require('fs'), log = process.argv[2];
+const note = s => fs.appendFileSync(log, process.pid + ' ' + s + '\n');
+const send = m => { const b = Buffer.from(JSON.stringify(m)); process.stdout.write('Content-Length: ' + b.length + '\r\n\r\n'); process.stdout.write(b); };
+let buf = Buffer.alloc(0);
+process.stdin.on('data', d => {
+  buf = Buffer.concat([buf, d]);
+  for (;;) {
+    const end = buf.indexOf('\r\n\r\n');
+    if (end < 0) return;
+    const n = Number(/Content-Length: (\d+)/i.exec(buf.subarray(0, end).toString('latin1'))[1]);
+    if (buf.length < end + 4 + n) return;
+    const m = JSON.parse(buf.subarray(end + 4, end + 4 + n).toString('utf8'));
+    buf = buf.subarray(end + 4 + n);
+    note(m.method);
+    if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { capabilities: {} } });
+    else if (m.method === 'shutdown') send({ jsonrpc: '2.0', id: m.id, result: null });
+    else if (m.method === 'exit') process.exit(0);
+  }
+});
+setInterval(() => {}, 1000);
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("config/edwin/init.scm"),
+        format!(
+            "(define-language-server 'fake :modes '(nix-mode) :command '(\"node\" {:?} {:?}))\n",
+            server.display().to_string(),
+            log.display().to_string()
+        ),
+    )
+    .unwrap();
+    let mut t = Pty::spawn(&d, &["-f", "eglot", "proj/x.nix"], &[]);
+    t.ready();
+    let end = Instant::now() + Duration::from_secs(10);
+    while !(log.exists() && read(&log).contains(" initialized\n")) {
+        assert!(
+            Instant::now() < end,
+            "the server was never initialized; screen tail: {:?}",
+            tail(&t.out)
+        );
+        t.pump(20);
+    }
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0, "screen tail: {:?}", tail(&t.out));
+    let got = read(&log);
+    let methods: Vec<&str> = got
+        .lines()
+        .map(|l| l.split_once(' ').unwrap().1)
+        .collect();
+    assert_eq!(methods, ["initialize", "initialized", "shutdown", "exit"]);
+    #[cfg(target_os = "linux")]
+    {
+        let pid: libc::pid_t = got.split_once(' ').unwrap().0.parse().unwrap();
+        // Ended: gone, or a zombie its new parent has not reaped yet.
+        let running = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|s| !s.rsplit_once(") ").is_some_and(|(_, r)| r.starts_with('Z')))
+                .unwrap_or(false)
+        };
+        let end = Instant::now() + Duration::from_secs(2);
+        while running() {
+            assert!(Instant::now() < end, "the server {pid} is still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// A stand-in `nixd` in D/bin, for the shipped server table to find on PATH: it logs each message it gets (the
+/// settings of a workspace/didChangeConfiguration with it) to D/log. The PATH to give the program, and the log.
+fn table_nixd(d: &Path) -> (String, PathBuf) {
+    std::fs::create_dir_all(d.join("bin")).unwrap();
+    std::fs::create_dir_all(d.join("proj/.git")).unwrap();
+    std::fs::write(d.join("proj/x.nix"), "1\n").unwrap();
+    let log = d.join("log");
+    let _ = std::fs::remove_file(&log);
+    std::fs::write(
+        d.join("server.cjs"),
+        r#"const fs = require('fs'), log = process.argv[2];
+const note = s => fs.appendFileSync(log, s + '\n');
+const send = m => { const b = Buffer.from(JSON.stringify(m)); process.stdout.write('Content-Length: ' + b.length + '\r\n\r\n'); process.stdout.write(b); };
+let buf = Buffer.alloc(0);
+process.stdin.on('data', d => {
+  buf = Buffer.concat([buf, d]);
+  for (;;) {
+    const end = buf.indexOf('\r\n\r\n');
+    if (end < 0) return;
+    const n = Number(/Content-Length: (\d+)/i.exec(buf.subarray(0, end).toString('latin1'))[1]);
+    if (buf.length < end + 4 + n) return;
+    const m = JSON.parse(buf.subarray(end + 4, end + 4 + n).toString('utf8'));
+    buf = buf.subarray(end + 4 + n);
+    note(m.method === 'workspace/didChangeConfiguration' ? m.method + ' ' + JSON.stringify(m.params.settings) : m.method);
+    if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { capabilities: {} } });
+    else if (m.method === 'shutdown') send({ jsonrpc: '2.0', id: m.id, result: null });
+    else if (m.method === 'exit') process.exit(0);
+  }
+});
+setInterval(() => {}, 1000);
+"#,
+    )
+    .unwrap();
+    let nixd = d.join("bin/nixd");
+    std::fs::write(
+        &nixd,
+        format!(
+            "#!/bin/sh\nexec node {:?} {:?}\n",
+            d.join("server.cjs").display().to_string(),
+            log.display().to_string()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&nixd, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        d.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    (path, log)
+}
+
+/// What the stand-in of table_nixd logged once the program in T has quit: the server started by visiting
+/// proj/x.nix, with nixd's settings from the table, then shut down.
+fn table_nixd_quit(t: &mut Pty, log: &Path) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !(log.exists() && read(log).contains("initialized\n")) {
+        assert!(
+            Instant::now() < end,
+            "nixd was never initialized; screen tail: {:?}",
+            tail(&t.out)
+        );
+        t.pump(20);
+    }
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0, "screen tail: {:?}", tail(&t.out));
+    assert_eq!(
+        read(log),
+        "initialize\ninitialized\nworkspace/didChangeConfiguration {\"nixd\":{\"nixpkgs\":{\"expr\":\"import <nixpkgs> { }\"}}}\nshutdown\nexit\n"
+    );
+}
+
+/// The shipped server table (scm/lsp.scm) is the program's own: visiting a Nix file in edwin, with no init.scm,
+/// starts the `nixd` found on PATH with the table's settings.
+#[test]
+fn the_server_table_starts_nixd_in_edwin() {
+    if !have_node() {
+        return;
+    }
+    let d = workdir("lsp-table");
+    let (path, log) = table_nixd(&d);
+    let mut t = Pty::spawn(&d, &["proj/x.nix"], &[("PATH", &path)]);
+    t.ready();
+    table_nixd_quit(&mut t, &log);
+}
+
+/// The same in an edwinclient frame: the frame evaluates its own scm/lsp.scm, not edwind's image, so the table is
+/// there and the server runs on the frame's machine.
+#[test]
+fn the_server_table_starts_nixd_in_edwinclient() {
+    if !have_node() {
+        return;
+    }
+    let up = EdwindUp::start();
+    let d = workdir("lsp-table-client");
+    let (path, log) = table_nixd(&d);
+    let c = client(&d);
+    let mut t = Pty::spawn_program(
+        &d,
+        &c,
+        &["--socket", &up.socket, "proj/x.nix"],
+        &[("PATH", &path)],
+    );
+    t.ready();
+    table_nixd_quit(&mut t, &log);
+    up.finish();
+}
+
+/// The 40 ms first draw (docs/steps.md, "Step DT1"), in an 80x24 terminal: edwin started from its snapshot with no
+/// file, and on a plain Org note, logs `startup first draw N ms` under EDWIN_TRACE within 40 ms of its start, the
+/// best of five starts each. The program runs as the package lays it out (a copy of the binary in bin/ beside
+/// share/edwin/grammars, the bundle EDWIN_TEST_GRAMMARS names). A note of 40 source blocks in Python, Nix and
+/// Rust is measured and printed but not held to 40 ms: its first draw loads those three grammars and compiles
+/// their highlights queries, once a process, as opening a file in each language does (docs/steps.md, "Org
+/// source blocks highlighted with their grammars"). Wall-clock, so ignored as the other timing tests are; run
+/// with `-- --ignored first_draw`.
+#[test]
+#[ignore]
+fn the_first_draw_is_within_40_ms() {
+    let grammars = PathBuf::from(
+        std::env::var_os("EDWIN_TEST_GRAMMARS")
+            .expect("set EDWIN_TEST_GRAMMARS to a grammar bundle (nix build .#edwin-grammars)"),
+    );
+    let d = workdir("first-draw");
+    std::fs::create_dir_all(d.join("prog/bin")).unwrap();
+    std::fs::create_dir_all(d.join("prog/share/edwin")).unwrap();
+    let bin = d.join("prog/bin/edwin");
+    std::fs::copy(BIN, &bin).unwrap();
+    std::os::unix::fs::symlink(&grammars, d.join("prog/share/edwin/grammars")).unwrap();
+    let mut blocks = String::from("#+title: Blocks\n");
+    for i in 0..40 {
+        let (lang, body) = [
+            ("python", "def f(x):\n    return x + 1  # one\n"),
+            ("nix", "{ pkgs, ... }: let a = \"b\"; in a\n"),
+            ("rust", "fn main() { let v = 1; }\n"),
+        ][i % 3];
+        blocks += &format!("* Block {i}\n#+begin_src {lang}\n{body}#+end_src\n");
+    }
+    std::fs::write(d.join("blocks.org"), blocks).unwrap();
+    std::fs::write(
+        d.join("plain.org"),
+        "* A heading\nSome *text*.\n".repeat(40),
+    )
+    .unwrap();
+    let log = d.join("state/edwin/edwin.log");
+    let first_draw = |args: &[&str]| {
+        let mut best = f64::INFINITY;
+        for _ in 0..5 {
+            let _ = std::fs::remove_file(&log);
+            let mut t =
+                Pty::spawn_program(&d, bin.to_str().unwrap(), args, &[("EDWIN_TRACE", "1")]);
+            t.ready();
+            let end = Instant::now() + Duration::from_secs(10);
+            let ms = loop {
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                if let Some(ms) = text
+                    .lines()
+                    .find_map(|l| l.split("startup first draw ").nth(1))
+                    .and_then(|s| s.trim_end_matches(" ms").parse::<f64>().ok())
+                {
+                    break ms;
+                }
+                assert!(Instant::now() < end, "no first draw in the log: {text}");
+                t.pump(20);
+            };
+            best = best.min(ms);
+            t.keys(":q!\r");
+            assert_eq!(t.exit(), 0, "screen tail: {:?}", tail(&t.out));
+        }
+        best
+    };
+    let (none, plain, blocks) = (
+        first_draw(&[]),
+        first_draw(&["plain.org"]),
+        first_draw(&["blocks.org"]),
+    );
+    let report = format!(
+        "first draw: no file {none:.1} ms, a plain Org note {plain:.1} ms, a note of source blocks {blocks:.1} ms"
+    );
+    eprintln!("{report}");
+    assert!(none <= 40.0 && plain <= 40.0, "{report}");
 }

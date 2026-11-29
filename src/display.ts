@@ -22,9 +22,11 @@
    index.html in its light and dark themes. A token set with set-face-color! (host.page vars) wins, as it
    does on the page. test/display.test.mts checks both tables against the stylesheets they mirror.
 
-   What a model frame does not show yet: snipe boxes and the pulse are cell faces or nothing (no animation), the
-   display text of markdown block references (a DOM pass in markdown.ts) shows the reference, and the menubar of a
-   console frame is not drawn. */
+   The pulse after a jump is the pulse face over the line's text (the gutter keeps its own, as on the page) until
+   extras.ts clears E.pulse: what the page shows under prefers-reduced-motion, with no fade.
+
+   What a model frame does not show yet: snipe boxes are a cell face (no box), the display text of markdown block
+   references (a DOM pass in markdown.ts) shows the reference, and the menubar of a console frame is not drawn. */
 (function () {
 'use strict';
 type DispTheme = 'light' | 'dark';
@@ -66,7 +68,7 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
     'ml-inactive': '#dfd9cf', 'cursor': '#000000', 'cursor-fg': '#fbf7f0', 'region': '#c2bcb5', 'match': '#79a8ff',
     'lazy': '#c0efff', 'paren': '#7fdfcf', 'mismatch': '#ffa0a0', 'bell': '#a60000', 'hl': '#f1d5d0',
     'pulse': '#ffdfa0', 'kw': '#531ab6', 'fn': '#721045', 'st': '#3548cf', 'dc': '#2a5045', 'cm': '#7f0000',
-    'co': '#0000b0', 'pa': '#7f7f7f', 'rb0': '#0000b0', 'rb1': '#a60000', 'rb2': '#006800', 'rb3': '#884900',
+    'co': '#0000b0', 'pa': '#7f7f7f', 'ty': '#005f5f', 'bi': '#8f0075', 'pr': '#005e8b', 'rb0': '#0000b0', 'rb1': '#a60000', 'rb2': '#006800', 'rb3': '#884900',
     'rb4': '#721045', 'rb5': '#005e8b', 'avy-bg': '#ffc000', 'avy-fg': '#000000', 's-normal': '#3548cf',
     's-insert': '#006800', 's-visual': '#884900', 's-replace': '#a60000', 's-operator': '#595959',
     's-motion': '#005e8b', 's-emacs': '#531ab6', 's-fg': '#ffffff', 'cursor-normal': '#a60000',
@@ -80,7 +82,7 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
     'ml-inactive': '#292d48', 'cursor': '#ff66ff', 'cursor-fg': '#0d0e1c', 'region': '#555a66', 'match': '#2f7f9f',
     'lazy': '#1f3f4f', 'paren': '#2f7f9f', 'mismatch': '#7f1f1f', 'bell': '#ff5f59', 'hl': '#303a6f',
     'pulse': '#5f4f2f', 'kw': '#b6a0ff', 'fn': '#feacd0', 'st': '#79a8ff', 'dc': '#9ac8e0', 'cm': '#ff9f80',
-    'co': '#00bcff', 'pa': '#7e7e7e', 'rb0': '#00bcff', 'rb1': '#ff5f59', 'rb2': '#44bc44', 'rb3': '#fec43f',
+    'co': '#00bcff', 'pa': '#7e7e7e', 'ty': '#6ae4b9', 'bi': '#f78fe7', 'pr': '#00d3d0', 'rb0': '#00bcff', 'rb1': '#ff5f59', 'rb2': '#44bc44', 'rb3': '#fec43f',
     'rb4': '#feacd0', 'rb5': '#00d3d0', 'avy-bg': '#d0bc00', 'avy-fg': '#000000', 's-normal': '#79a8ff',
     's-insert': '#44bc44', 's-visual': '#d0bc00', 's-replace': '#ff5f59', 's-operator': '#989898',
     's-motion': '#00d3d0', 's-emacs': '#b6a0ff', 's-fg': '#0d0e1c', 'cursor-normal': '#ff5f59',
@@ -97,12 +99,14 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
    colours of other writers. A key "a.b" applies when a cell has both classes. */
 const TAG_BG = 'rgb(127 127 127 / 0.12)', BLOCK_BG = 'rgb(127 127 127 / 0.08)';
 const FACES: Record<string, DispFaceSpec> = {
-  default: { fg: 'fg', bg: 'bg', p: 0 }, cl: { bg: 'hl', p: 0 },
+  default: { fg: 'fg', bg: 'bg', p: 0 }, cl: { bg: 'hl', p: 0 }, pulse: { bg: 'pulse', p: 0.5 },
   'diff-add': { bg: 'rgb(72 149 81 / 0.25)', p: 0.5 }, 'diff-remove': { bg: 'rgb(201 81 85 / 0.25)', p: 0.5 },
   'diff-change': { bg: 'rgb(166 123 35 / 0.25)', p: 0.5 }, 'diff-gap': { fg: ['dim', '#888888'], bg: 'rgb(136 136 136 / 0.18)', p: 0.5 },
   'diff-word': { bg: 'rgb(181 128 25 / 0.5)', p: 2 },
   kw: { fg: 'kw', w: 500 }, fn: { fg: 'fn', w: 500 }, st: { fg: 'st' }, dc: { fg: 'dc', i: 1 }, cm: { fg: 'cm', i: 1 },
   co: { fg: 'co' }, nu: { fg: 'co' }, qu: { fg: 'co' }, pa: { fg: 'pa' },
+  /* the tree-sitter highlighting's own (syntax.ts): types, builtins, properties */
+  ty: { fg: 'ty' }, bi: { fg: 'bi' }, pr: { fg: 'pr' },
   'scheme-result': { fg: 'dc' }, 'scheme-error': { fg: 'rb1', w: 600 },
   'pa.d0': { fg: 'rb0', p: 2 }, 'pa.d1': { fg: 'rb1', p: 2 }, 'pa.d2': { fg: 'rb2', p: 2 }, 'pa.d3': { fg: 'rb3', p: 2 }, 'pa.d4': { fg: 'rb4', p: 2 }, 'pa.d5': { fg: 'rb5', p: 2 },
   rg: { bg: 'region', p: 3 }, lz: { bg: 'lazy', p: 3 }, im: { bg: 'match', p: 3 }, pm: { bg: 'paren', p: 3 }, px: { bg: 'mismatch', p: 3 },
@@ -163,6 +167,11 @@ const FACES: Record<string, DispFaceSpec> = {
   'ba-title': { w: 700, fg: 'fn' }, 'ba-head': { w: 700, fg: 'fg' }, 'ba-today': { w: 700, fg: 'kw' }, 'ba-ref': { fg: 'dim' }, 'ba-dim': { fg: 'dim' },
   'ba-label': { fg: 'co' }, 'ba-time': { fg: 'co' }, 'ba-over': { fg: 'rb1', w: 600 }, 'ba-state': { fg: ['org-todo', 'rb1'], w: 700 }, 'ba-pri': { fg: 'kw', w: 600 },
   'ba-tags': { fg: 'dim', bg: ['org-tag-bg', TAG_BG] },
+  /* A commit message (vc.ts CSS); its comment lines are cm */
+  'vc-message-summary': { fg: 'fn', w: 600 }, 'vc-message-warning': { fg: 'rb1', u: 1 },
+  /* git's status buffer (vc-git.ts CSS) */
+  'git-section': { fg: 'fn', w: 700 }, 'git-dim': { fg: 'dim' }, 'git-branch': { fg: 'st', w: 600 }, 'git-remote': { fg: 'rb2', w: 600 },
+  'git-hash': { fg: 'dim' }, 'git-hunk': { fg: 'dc', w: 600 }, 'git-added': { fg: 'rb2' }, 'git-removed': { fg: 'rb1' },
 };
 const NAMED: Record<string, string> = { black: '#000000', white: '#ffffff', red: '#ff0000', green: '#008000', blue: '#0000ff', yellow: '#ffff00', cyan: '#00ffff', magenta: '#ff00ff',
   gray: '#808080', grey: '#808080', orange: '#ffa500', purple: '#800080', pink: '#ffc0cb', brown: '#a52a2a' };
@@ -488,6 +497,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
       const line = gap ? null : lines[i++];
       if (!line) return { line: { o: pos, n: null, cl: false, html: undefined, pulse: false, text: '' }, gl: [], rows: [[]], height: 1, tone, gap: true, message };
       const gl = glyphsOf(line);
+      // An inline result is part of this line, not another row of the comparison.
       return { line, gl, rows: [gl], height: 1, tone };
     });
   } else for (let tries = 0; tries < 4; tries++) {
@@ -536,14 +546,15 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   let y = r.y, shownLines = 0, cursor: { x: number; y: number } | null = null;
   for (const x of laid) {
     if (y >= r.y + textRows) break;
-    const l = x.line, rowBase = x.tone ? 'default ' + x.tone : l.cl && selected ? 'default cl' : 'default';
+    const l = x.line, cl = l.cl && selected, pl = l.pulse ? ' pulse' : '';
+    const rowBase = (x.tone ? 'default ' + x.tone : cl ? 'default cl' : 'default') + pl;
     if (!x.gap) shownLines++;
     x.rows.forEach((rw, i) => {
       if (skip > 0) { skip--; return; }
       if (y >= r.y + textRows) return;
       keys?.push([l.o, i]);
       g.fill(r.x, y, r.w, 'default');
-      if (gw && i === 0 && l.n !== null && l.n !== undefined) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), l.cl && selected ? 'default ln cl' : 'default ln', r.x + gw);
+      if (gw && i === 0 && l.n !== null && l.n !== undefined) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), cl ? 'default ln cl' : 'default ln', r.x + gw);
       g.fill(x0, y, Math.min(cols, r.x + r.w - x0), rowBase);
       if (x.message || x.gap && x.tone === 'diff-gap') g.text(x0, y, x.message ?? '·', rowBase, x0 + cols);
       const pos = new Int32Array(r.w).fill(-1);
@@ -551,7 +562,8 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
       for (const gl of rw) {
         const sx = x0 + cx;
         if (gl.w && cx >= 0 && cx + gl.w <= cols) {
-          const k = !gl.k ? rowBase : x.tone ? rowBase + ' ' + gl.k : rowBase === 'default' ? gl.kd || (gl.kd = 'default ' + gl.k) : gl.kc || (gl.kc = 'default cl ' + gl.k);
+          /* Cache classes on the two plain row bases, not on diff tones or a transient pulse. */
+          const k = !gl.k ? rowBase : x.tone || pl ? rowBase + ' ' + gl.k : cl ? gl.kc || (gl.kc = 'default cl ' + gl.k) : gl.kd || (gl.kd = 'default ' + gl.k);
           g.put(sx, y, gl.t, gl.w, k, x0 + cols);
           for (let j = 0; j < gl.w; j++) pos[sx - r.x + j] = l.o + gl.p;
         } else if (gl.w && cx < cols && cx + gl.w > 0) g.put(sx, y, ' ', 1, rowBase, x0 + cols);
@@ -718,7 +730,7 @@ function presenceOf(g: Grid, rects: DispRect[], out: EdDisplayModel['presence'])
 /* The model of frame F (the frame being drawn: withFrame). */
 function frameModel(f: EdFrame): EdDisplayModel {
   const size: { cols?: number; rows?: number } = f.backend!.size() || {}, cols = Math.max(1, size.cols! | 0), rows = Math.max(1, size.rows! | 0);
-  const theme = f.theme || f.backend!.theme || (host.page.prefersDark && host.page.prefersDark() ? 'dark' : 'light');
+  const theme = themeOf(f);
   const g = new Grid(cols, rows);
   const gui = !!f.backend!.gui;
   const items = rows >= 4 ? Ed.tabs.items(f) : [];
@@ -856,6 +868,16 @@ function posAt(f: EdFrame, x: number, y: number): EdDisplayHit {
     return { area: 'text', window: w, pos: before ? row.end : Math.max(0, row.pos.find(q => q >= 0) ?? row.end) };
   }
   return { area: 'divider' };
+}
+/* The theme frame F shows, one setting for every kind of frame: the page's data-theme when it is light or dark
+   (load-theme and modus-themes-toggle set it, and the page's stylesheet reads it; else it is the host page's
+   own), else what a model frame found out (setTheme: EDWIN_THEME, the terminal's report, COLORFGBG) or its
+   backend says, else the host's preference. */
+function themeOf(f: EdFrame | null): DispTheme {
+  const t = host.page.getAttr('theme');
+  if (t === 'dark' || t === 'light') return t;
+  const own = f && f.backend ? f.theme || f.backend.theme : null;
+  return own || (host.page.prefersDark && host.page.prefersDark() ? 'dark' : 'light');
 }
 /* The backend's size or theme changed: draw again. */
 function redraw(f: EdFrame) { if (f && f.backend) { f._rkey = null; Ed.scheduleRender(); } }
@@ -1019,5 +1041,5 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   st.from = at.pos; st.win = at.window; st.dragged = false; Ed.frameEvent('point', f, b); Ed.render();
 }
 
-Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, frameModel, posAt, redraw, setTheme, input, readClipboard, cancelClipboard };
+Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
 })();

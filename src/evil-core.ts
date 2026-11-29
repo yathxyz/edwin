@@ -87,26 +87,30 @@ function aux(mode: string, st: string, create?: boolean) {
   if (!m && create) { m = new Ed.Keymap(`${mode}-${st}-state`); E.aux.set(key, m); }
   return m || null;
 }
-H.stateMaps = b => {
-  const st = stateOf(b);
-  if (!st) return [];
-  const out: EdKeymap[] = [];
-  const modes = Ed.modeParents.size ? Ed.modeChain(b.mode) : [b.mode];
-  const add = (s: string) => { for (const m of modes) { const a = aux(m, s, false); if (a) out.push(a); } const g = KM(`evil-${s}-state-map`); if (g) out.push(g); };
-  ({ normal: ['normal', 'motion'], visual: ['visual', 'normal', 'motion'], motion: ['motion'], insert: ['insert'],
-     replace: ['replace', 'insert'], emacs: ['emacs'], operator: ['operator', 'motion'] })[st].forEach(add);
-  return out;
-};
-function opMaps(b: EdBuffer) {
-  const out: EdKeymap[] = [];
-  const modes = Ed.modeParents.size ? Ed.modeChain(b.mode) : [b.mode];
-  for (const s of ['operator', 'motion']) { for (const m of modes) { const a = aux(m, s, false); if (a) out.push(a); } const g = KM(`evil-${s}-state-map`); if (g) out.push(g); }
+/* The modes whose per-state maps apply in B: the minor modes on in B, then the major mode and the
+   modes it derives from. Within each state their maps come before the state's global map. */
+function auxModes(b: EdBuffer) {
+  const out: string[] = [];
+  for (const m of Ed.minorModes.values()) if (Ed.minorOn(b, m)) out.push(m.name);
+  out.push(...(Ed.modeParents.size ? Ed.modeChain(b.mode) : [b.mode]));
   return out;
 }
+const STATE_CHAIN: Record<EdEvilState, string[]> = { normal: ['normal', 'motion'], visual: ['visual', 'normal', 'motion'], motion: ['motion'],
+  insert: ['insert'], replace: ['replace', 'insert'], emacs: ['emacs'], operator: ['operator', 'motion'] };
+function mapsFor(b: EdBuffer, st: EdEvilState) {
+  const out: EdKeymap[] = [], modes = auxModes(b);
+  for (const s of STATE_CHAIN[st]) {
+    for (const m of modes) { const a = aux(m, s, false); if (a) out.push(a); }
+    const g = KM(`evil-${s}-state-map`); if (g) out.push(g);
+  }
+  return out;
+}
+H.stateMaps = b => { const st = stateOf(b); return st ? mapsFor(b, st) : []; };
+const opMaps = (b: EdBuffer) => mapsFor(b, 'operator');
 function modeNameOf(m: SchemeValue) {
   if (m instanceof Sym) return m.name.replace(/-map$/, '');
   if (m instanceof Ed.Keymap && m.name) return m.name.replace(/-map$/, '');
-  signal('wrong-type-argument', 'expected a keymap or major mode, got', m);
+  signal('wrong-type-argument', 'expected a keymap, a major or minor mode, or global, got', m);
 }
 function stateTargets(states: SchemeValue, map: SchemeValue) {
   const sts = states instanceof L.Pair || states === NIL ? arr(states) : [states];
@@ -117,7 +121,7 @@ function stateTargets(states: SchemeValue, map: SchemeValue) {
     return aux(modeNameOf(map)!, name, true);
   });
 }
-D('evil-define-key', 'STATE KEYMAP KEY DEF &rest BINDINGS', 'Bind KEY to DEF in STATE (a state or a list of states) for KEYMAP: a major mode, its keymap, or global.',
+D('evil-define-key', 'STATE KEYMAP KEY DEF &rest BINDINGS', 'Bind KEY to DEF in STATE (a state or a list of states) for KEYMAP: a major or minor mode, its keymap, or global. A minor mode\'s keys apply while it is on and come before the major mode\'s.',
   ([states, map, ...pairs]: SchemeValue[]) => {
     for (const target of stateTargets(states, map))
       for (let k = 0; k + 1 < pairs.length; k += 2) Ed.defineKey(target!, str(pairs[k]), pairs[k + 1]);
@@ -230,6 +234,12 @@ sc.x = async () => {
   return [E.register ? L.mkchar(E.register) : false];
 };
 sc.C = async () => { const r = await Ed.readChar(''); return [r]; };
+/* The pair character of a surround, and for f the name of the function to call, read from the minibuffer. */
+async function surroundChar(): Promise<SchemeValue[]> {
+  const c = await Ed.readChar('');
+  return [c, chr(c) === 'f' ? await Ed.readMini('Function: ', '') : false];
+}
+sc.surround = surroundChar;
 sc.R = async () => { const [b, e, t] = await readRange(); return [b + 1, e + 1, intern(t)]; };
 sc.r = async () => { const [b, e] = await readRange(); return [b + 1, e + 1]; };
 sc.a = async () => [E.ex && E.ex.arg ? E.ex.arg : false];
@@ -312,39 +322,61 @@ async function readRange(): Promise<EdRange> {
     E.opShow = ''; E.prefixArg = null;
   }
 }
-/* ys{motion}{char}, ds{char} and cs{old}{new}: the s after an operator means surround. */
+/* ys{motion}{char}, ds{char} and cs{old}{new}: the s after an operator means surround. ys takes a count before
+   its motion (ys2e), as the operator does (2ysiw), and . repeats it although y alone is not repeated. */
 async function surroundEdit(b: EdBuffer, opSym: SchemeValue, count: number | null) {
   const name = opSym instanceof Sym ? opSym.name : '';
   if (name === 'evil-delete') { const c = await Ed.readChar(''); L.call('evil-surround-delete', [c]); return; }
-  if (name === 'evil-change') { const o = await Ed.readChar(''); const n = await Ed.readChar(''); L.call('evil-surround-change', [o, n]); return; }
-  // yank (or any other operator): read a motion or text object, then the pair character
-  let seq = '', forced: string | null = null;
+  if (name === 'evil-change') {
+    // both characters are read, so the new one never runs as a command, but the pair is found before f asks
+    // for a function name
+    const o = await Ed.readChar(''), c = await Ed.readChar('');
+    if (!truthy(L.call('evil--surround-bounds', [o]))) signal('user-error', `No surrounding ${chr(o)}`);
+    L.call('evil-surround-change', [o, c, chr(c) === 'f' ? await Ed.readMini('Function: ', '') : false]);
+    return;
+  }
+  // yank (or any other operator): read a count, a motion or text object, then the pair character
+  let seq = '', forced: string | null = null, count2 = '';
   for (;;) {
     const k = await Ed.nextKey();
-    if (!seq && (k === 'v' || k === 'V')) { forced = k === 'v' ? 'char' : 'line'; continue; }
     if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
+    if (!seq && (/^[1-9]$/.test(k) || (k === '0' && count2))) { count2 += k; E.opShow += k; continue; }
+    if (!seq && (k === 'v' || k === 'V')) { forced = k === 'v' ? 'char' : 'line'; continue; }
     seq = seq ? seq + ' ' + k : k;
     E.opShow += k;
-    if (k === 's' && seq === 's') { const [bg, en, ty] = lineRange(b, count); const c = await Ed.readChar(''); L.call('evil-surround-region', [bg + 1, en + 1, intern(ty), c]); return; }
-    const def = Ed.lookupWith(opMaps(b), seq);
-    if (def === Ed.PREFIX) continue;
-    if (def === undefined) { Ed.ding(); Ed.quietQuit(); }
-    const [bg, en, ty] = await motionRange(b, def as SchemeValue, count, forced, opSym);
-    const c = await Ed.readChar('');
-    L.call('evil-surround-region', [bg + 1, en + 1, intern(ty), c]);
+    const n = count === null && !count2 ? null : (count || 1) * (+count2 || 1);
+    let range: EdRange;
+    if (seq === 's') range = lineRange(b, n);
+    else {
+      const def = Ed.lookupWith(opMaps(b), seq);
+      if (def === Ed.PREFIX) continue;
+      if (def === undefined) { Ed.ding(); Ed.quietQuit(); }
+      // ysw wraps as cw changes: the word without the blanks after it, as evil-surround does
+      range = await motionRange(b, def as SchemeValue, n, forced, intern('evil-change'));
+    }
+    const [bg, en, ty] = range;
+    const [c, fname] = await surroundChar();
+    L.call('evil--surround-insert', [bg + 1, en + 1, intern(ty), c, fname, false]);
+    if (E.dotCand && E.dotCand.buf === b) E.dotCand.cmd = intern('evil-surround-region');
     return;
   }
 }
 async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, forced: string | null, opSym: SchemeValue): Promise<EdRange> {
   let cmd = def;
+  const start = b.pt;
   if (opSym === intern('evil-change') && cmd instanceof Sym) {
     const ch = b.rope.at(b.pt);
-    if (ch !== undefined && !/\s/.test(ch)) {
-      if (cmd === intern('evil-forward-word-begin')) cmd = intern('evil-forward-word-end');
-      else if (cmd === intern('evil-forward-WORD-begin')) cmd = intern('evil-forward-WORD-end');
+    const big = cmd === intern('evil-forward-WORD-begin');
+    if (ch !== undefined && !/\s/.test(ch) && (big || cmd === intern('evil-forward-word-begin'))) {
+      // cw is ce, except that, as in Vim, point on a word's last character counts that word as the first of
+      // the count: cw there changes the one character, c2w goes on to the next word's end
+      cmd = intern(big ? 'evil-forward-WORD-end' : 'evil-forward-word-end');
+      if (L.call('evil--cls', [start + 2, big]) !== L.call('evil--cls', [start + 1, big])) {
+        if ((count ?? 1) <= 1) return [start, start + 1, 'exclusive'];
+        count = (count as number) - 1;
+      }
     }
   }
-  const start = b.pt;
   E.prefixArg = count;
   if (isTextObject(cmd)) {
     const r = arr(await Ed.callInteractively(cmd));
@@ -431,7 +463,9 @@ D('evil--apply-text-object', 'RANGE', 'In Visual state, extend the selection to 
   if (e <= s) return r;
   const single = b.mark === b.pt;
   if (!single) { s = Math.min(s, b.mark!, b.pt); e = Math.max(e, Math.max(b.mark!, b.pt) + 1); }
+  /* The selection takes the object's type, so a( from linewise Visual selects the list, not its lines. */
   if (type === 'line') b.visual = 'line';
+  else if (b.visual === 'line') b.visual = 'char';
   b.mark = s; b.pt = Math.max(s, e - 1); E.keepMark = true;
   return r;
 });
@@ -787,11 +821,21 @@ D('evil--find-char', 'COUNT CHAR FORWARD TILL &optional REPEAT', 'Position of th
   return p + 1;
 });
 const PAIRS: Record<string, string | undefined> = { '(': ')', '[': ']', '{': '}' }, CLOSE: Record<string, string | undefined> = { ')': '(', ']': '[', '}': '{' };
-function matchBracket(b: EdBuffer, k: number): number | null {
+/* Outside Lisp, in a programming language's buffer (a mode derived from prog-mode): the classes of Ed.codeLexOf
+   by its mode's quotes and comment-syntax, so that % passes over a bracket in a string or a comment (B11); null
+   in any other buffer, where every bracket counts. */
+function codeClasses(b: EdBuffer): Uint8Array | null {
+  if (Ed.isLisp(b) || !Ed.modeChain(b.mode).includes('prog-mode')) return null;
+  const [line, open, close] = arr(L.call('comment-syntax', [])).map(s => typeof s === 'string' ? s : null);
+  return Ed.codeLexOf(b, line ?? null, open ?? null, close ?? null);
+}
+/* The bracket matching the bracket at K, counting only the brackets CODE (codeClasses) classes as code. */
+function matchBracket(b: EdBuffer, k: number, code: Uint8Array | null): number | null {
   const t = b.rope, ch = t.at(k)!;
-  if (Ed.isLisp(b) && (ch === '(' || ch === ')')) { const cls = Ed.lexOf(b)!; if (cls[k] === Ed.C.PAR) { const o = Ed.matchParen(t, cls, k); return o === null || o === undefined ? null : o; } }
-  if (PAIRS[ch]) { let d = 0; for (let j = k; j < t.length; j++) { if (t.at(j) === ch) d++; else if (t.at(j) === PAIRS[ch] && --d === 0) return j; } return null; }
-  if (CLOSE[ch]) { let d = 0; for (let j = k; j >= 0; j--) { if (t.at(j) === ch) d++; else if (t.at(j) === CLOSE[ch] && --d === 0) return j; } return null; }
+  if (Ed.isLisp(b) && (PAIRS[ch] || CLOSE[ch])) { const cls = Ed.lexOf(b)!; if (cls[k] === Ed.C.PAR) { const o = Ed.matchParen(t, cls, k); return o === null || o === undefined ? null : o; } }
+  const counts = (j: number) => !code || code[j] === Ed.C.PLAIN;
+  if (PAIRS[ch]) { let d = 0; for (let j = k; j < t.length; j++) { if (!counts(j)) continue; if (t.at(j) === ch) d++; else if (t.at(j) === PAIRS[ch] && --d === 0) return j; } return null; }
+  if (CLOSE[ch]) { let d = 0; for (let j = k; j >= 0; j--) { if (!counts(j)) continue; if (t.at(j) === ch) d++; else if (t.at(j) === CLOSE[ch] && --d === 0) return j; } return null; }
   return null;
 }
 D('evil--find-string', 'COUNT STRING FORWARD &optional REPEAT TILL', 'Position of the COUNTth STRING on screen after (or before) point, for snipe; #f when none. TILL stops next to it (evil-snipe-t), and a repeat then skips the match beside point.', ([n, s, fwd, rep, till]: SchemeValue[]) => {
@@ -818,6 +862,18 @@ D('symbol-bounds-at-point', '', 'Start and end (exclusive) of the symbol at poin
   while (e < t.length && re.test(t.at(e)!)) e++;
   return s < e ? L.list(s + 1, e + 1) : false;
 });
+D('syntax-node-bounds', 'BEG END', 'Start and end (exclusive) of each node of the buffer\'s syntax tree holding BEG..END, innermost first, as a list of lists; #f when the buffer has no tree (a web frame, edwind, a mode with no grammar).', ([s, e]: SchemeValue[]) => {
+  const ns = Ed.syntax ? Ed.syntax.nodes(cur(), num(s) - 1, num(e) - 1) : null;
+  return ns ? L.listOf(ns.map(([a, z]) => L.list(a + 1, z + 1))) : false;
+});
+D('syntax-indent-line', '[new]', 'Indent the current line by its buffer\'s tree (the grammar\'s indents query), blank or not; point in its blanks goes to its first non-blank character. NEW non-#f: the line was just opened, so a Python statement\'s line takes the likeliest level rather than keep its own. #t when it did, #f when the buffer has no indent rules (a web frame, edwind, a mode with no grammar or no indents query) or they leave the line as it is (inside a string or comment begun above).', ([fresh]: SchemeValue[]) => {
+  const b = cur();
+  return (Ed.syntax?.indent(b, b.pt, b.pt, true, fresh !== undefined && truthy(fresh) ? 'new' : undefined) ?? 0) > 0;
+});
+D('syntax-indent-region', 'BEG END', 'Indent the lines from the one holding BEG to the one before END (the one holding END when it is not a line start) by the buffer\'s tree, the blank lines left as they are: #t when the buffer has indent rules, #f when not.', ([s, e]: SchemeValue[]) => {
+  const b = cur(), a = num(s) - 1, z = Math.max(a, num(e) - 2);
+  return (Ed.syntax?.indent(b, a, z, false) ?? null) !== null;
+});
 D('evil-select-region', 'BEG END', 'Select the text from BEG to END in characterwise Visual state.', ([s, e]: SchemeValue[]) => {
   const b = cur(); const beg = num(s) - 1, end = Math.max(beg, num(e) - 2);
   if (stateOf(b) !== 'visual') { b.mark = beg; b.pt = end; b.markActive = true; b.visual = 'char'; setState(b, 'visual'); }
@@ -826,9 +882,13 @@ D('evil-select-region', 'BEG END', 'Select the text from BEG to END in character
 });
 D('evil--jump-item', '', 'Position of the bracket matching the first bracket at or after point on this line, or nil.', () => {
   const b = cur(), t = b.rope, le = eol(t, b.pt);
-  let k = b.pt; while (k < le && !PAIRS[t.at(k)!] && !CLOSE[t.at(k)!]) k++;
+  /* In Lisp a ( ) [ or ] in a string, a comment or a character literal (#\() is not a bracket, nor in Clojure a { or };
+     in another programming language no bracket in a string or a comment is one. */
+  const cls = Ed.isLisp(b) ? Ed.lexOf(b)! : null, braces = !cls || Ed.lispDialect(b) !== 'clojure', code = codeClasses(b);
+  const bracket = (k: number) => { const c = t.at(k)!; return (PAIRS[c] || CLOSE[c]) && (!cls || (braces && (c === '{' || c === '}')) || cls[k] === Ed.C.PAR) && (!code || code[k] === Ed.C.PLAIN); };
+  let k = b.pt; while (k < le && !bracket(k)) k++;
   if (k >= le) return false;
-  const m = matchBracket(b, k); return m === null ? false : m + 1;
+  const m = matchBracket(b, k, code); return m === null ? false : m + 1;
 });
 function wordObject(b: EdBuffer, count: number, big: boolean, outer: boolean): [number, number] | null {
   const t = b.rope, p = b.pt, ls = bol(t, p), le = eol(t, p);
@@ -850,14 +910,17 @@ D('evil--word-object', 'COUNT BIG OUTER', 'Range (BEG END) of COUNT words at poi
   const r = wordObject(cur(), optNum(n, 1), truthy(big), truthy(outer));
   return r ? L.list(r[0] + 1, r[1] + 1, intern('exclusive')) : false;
 });
-function pairObject(b: EdBuffer, open: string | null, close: string | null, count: number, outer: boolean): EdRange | null {
-  const t = b.rope; let p = b.pt, o: number | null = null;
+/* The COUNTth pair of OPEN and CLOSE around P, as the positions of its two delimiters, or null. Only the positions
+   REAL accepts are delimiters; the scan stays within LO and HI. */
+function scanPair(t: EdText, open: string, close: string, count: number, p: number, lo: number, hi: number, real: (k: number) => boolean): [number, number] | null {
+  let o: number | null = null;
   for (let c = 0; c < count; c++) {
     o = null;
-    if (c === 0 && t.at(p) === open) o = p;
+    if (c === 0 && t.at(p) === open && real(p)) o = p;
     else {
       let d = 0;
-      for (let k = (c === 0 && t.at(p) === close) ? p - 1 : p - 1; k >= 0; k--) {
+      for (let k = p - 1; k >= lo; k--) {
+        if (!real(k)) continue;
         if (t.at(k) === close && open !== close) d++;
         else if (t.at(k) === open) { if (d === 0) { o = k; break; } d--; }
       }
@@ -865,28 +928,105 @@ function pairObject(b: EdBuffer, open: string | null, close: string | null, coun
     if (o === null) return null;
     p = o;
   }
-  let d = 0, cl: number | null = null;
-  for (let k = o!; k < t.length; k++) { if (t.at(k) === open) d++; else if (t.at(k) === close && --d === 0) { cl = k; break; } }
-  if (cl === null) return null;
-  if (outer) return [o!, cl + 1, 'exclusive'];
-  let beg = o! + 1, end = cl;
+  let d = 0;
+  for (let k = o!; k < hi; k++) {
+    if (!real(k)) continue;
+    if (t.at(k) === open) d++; else if (t.at(k) === close && --d === 0) return [o!, k];
+  }
+  return null;
+}
+/* In a Lisp buffer the delimiters are those the lexer sees: ( ) [ ] of class PAR, and a { } < > outside strings,
+   comments and character literals. With point in a string or a comment, the pairs inside that string or comment
+   count first, so di( still works in a commented-out form; a count beyond them goes on among the pairs around it. */
+function pairObject(b: EdBuffer, open: string | null, close: string | null, count: number, outer: boolean): EdRange | null {
+  if (open === null || close === null) return null;
+  const t = b.rope, p = b.pt;
+  let pair: [number, number] | null;
+  if (Ed.isLisp(b)) {
+    const cls = Ed.lexOf(b)!, C = Ed.C;
+    const kind = (k: number) => (cls[k] === C.DOC ? C.STR : cls[k]), pk = kind(p);
+    let owed = count, from = p;
+    pair = null;
+    if (pk === C.STR || pk === C.CMT) {
+      let lo = p, hi = p + 1;
+      while (lo > 0 && kind(lo - 1) === pk) lo--;
+      while (hi < t.length && kind(hi) === pk) hi++;
+      /* One pair out at a time: the 2nd pair from an open delimiter is the one around its own. */
+      for (; owed > 0; owed--) {
+        const q = scanPair(t, open, close, pair ? 2 : 1, pair ? pair[0] : p, lo, hi, () => true);
+        if (!q) break;
+        pair = q;
+      }
+      if (pair) from = lo;
+    }
+    const brackets = '()[]'.includes(open) && '()[]'.includes(close);
+    if (owed > 0) pair = scanPair(t, open, close, owed, from, 0, t.length,
+      brackets ? k => cls[k] === C.PAR : k => { const c = kind(k); return c !== C.STR && c !== C.CMT && c !== C.NUM; });
+  } else pair = scanPair(t, open, close, count, p, 0, t.length, () => true);
+  if (pair === null) return null;
+  const [o, cl] = pair;
+  if (outer) return [o, cl + 1, 'exclusive'];
+  const beg = o + 1;
   if (t.at(beg) === '\n' && /^[ \t]*$/.test(t.slice(bol(t, cl), cl)) && bol(t, cl) > beg) return [beg + 1, bol(t, cl), 'line'];
-  return [beg, end, 'exclusive'];
+  return [beg, cl, 'exclusive'];
 }
 D('evil--pair-object', 'OPEN CLOSE COUNT OUTER', 'Range of the COUNTth pair of OPEN and CLOSE around point.', ([o, c, n, outer]: SchemeValue[]) => {
   const r = pairObject(cur(), chr(o), chr(c), optNum(n, 1), truthy(outer));
   return r ? L.list(r[0] + 1, r[1] + 1, intern(r[2])) : false;
 });
-D('evil--quote-object', 'QUOTE OUTER', 'Range of the QUOTE-delimited string on this line around or after point.', ([q, outer]: SchemeValue[]) => {
-  const b = cur(), t = b.rope, ch = chr(q), p = b.pt, ls = bol(t, p), le = eol(t, p);
-  const qs: number[] = [];
-  for (let k = ls; k < le; k++) if (t.at(k) === ch && t.at(k - 1) !== '\\') qs.push(k);
-  let pair: [number, number] | null = null;
-  for (let i = 0; i + 1 < qs.length; i += 2) if (qs[i] <= p && p <= qs[i + 1]) { pair = [qs[i], qs[i + 1]]; break; }
-  if (!pair) for (let i = 0; i + 1 < qs.length; i += 2) if (qs[i] > p) { pair = [qs[i], qs[i + 1]]; break; }
+D('evil--pair-text-object', 'OPEN CLOSE COUNT OUTER', 'Range of the pair of OPEN and CLOSE for i( a( and the like: in Visual state with more than one character selected, the COUNTth pair that strictly contains the selection, so a( again grows it.', ([o, c, n, outer]: SchemeValue[]) => {
+  const b = cur(), open = chr(o), close = chr(c), count = optNum(n, 1), out = truthy(outer);
+  let r = pairObject(b, open, close, count, out);
+  if (r && stateOf(b) === 'visual' && b.mark !== b.pt) {
+    /* Linewise Visual selects whole lines. */
+    const t = b.rope, line = b.visual === 'line';
+    const s = line ? bol(t, Math.min(b.mark!, b.pt)) : Math.min(b.mark!, b.pt);
+    const e = line ? Math.min(t.length, eol(t, Math.max(b.mark!, b.pt)) + 1) : Math.max(b.mark!, b.pt) + 1;
+    for (let k = 1; ; k++) {
+      const q = pairObject(b, open, close, k, out);
+      if (!q) { r = null; break; }
+      if (q[0] <= s && q[1] >= e && (q[0] < s || q[1] > e)) { r = count === 1 ? q : pairObject(b, open, close, k + count - 1, out); break; }
+    }
+  }
+  return r ? L.list(r[0] + 1, r[1] + 1, intern(r[2])) : false;
+});
+/* Whether the character at K is escaped: an odd run of backslashes before it. */
+function escaped(t: EdText, k: number) { let n = 0; while (k - n > 0 && t.at(k - n - 1) === '\\') n++; return n % 2 === 1; }
+/* The positions of the two quotes of the string QUOTE delimits around or after point. In a Lisp buffer, for ",
+   the strings are the lexer's: the one point is in, which may run over lines, or else the first that starts
+   after point on its line, so #\" is no quote; with point in a comment, the comment's text is scanned as in
+   other buffers. Elsewhere, the unescaped QUOTEs of point's line, paired from its start. */
+function quoteObject(b: EdBuffer, ch: string, p: number): [number, number] | null {
+  const t = b.rope;
+  if (ch === '"' && Ed.isLisp(b)) {
+    const cls = Ed.lexOf(b)!, C = Ed.C, str = (k: number) => cls[k] === C.STR || cls[k] === C.DOC;
+    if (cls[p] !== C.CMT) {
+      let k = p;
+      if (!str(k)) { const le = eol(t, p); k = p + 1; while (k < le && !str(k)) k++; if (k >= le) return null; }
+      /* A run of string characters may hold several strings ("a""b"): walk it from its start as the lexer does. */
+      let s = k; while (s > 0 && str(s - 1)) s--;
+      for (;;) {
+        let e = s + 1;
+        while (e < t.length && t.at(e) !== '"') e += t.at(e) === '\\' ? 2 : 1;
+        if (e >= t.length) return null;
+        if (k <= e) return [s, e];
+        s = e + 1;
+        if (!str(s)) return null;
+      }
+    }
+  }
+  const ls = bol(t, p), le = eol(t, p), qs: number[] = [];
+  for (let k = ls; k < le; k++) if (t.at(k) === ch && !escaped(t, k)) qs.push(k);
+  for (let i = 0; i + 1 < qs.length; i += 2) if (qs[i] <= p && p <= qs[i + 1]) return [qs[i], qs[i + 1]];
+  for (let i = 0; i + 1 < qs.length; i += 2) if (qs[i] > p) return [qs[i], qs[i + 1]];
+  return null;
+}
+D('evil--quote-object', 'QUOTE OUTER', 'Range of the QUOTE-delimited string around or after point: in Lisp the string the lexer sees, else on this line.', ([q, outer]: SchemeValue[]) => {
+  const b = cur(), t = b.rope, pair = quoteObject(b, chr(q)!, b.pt);
   if (!pair) return false;
   let [a, z] = pair;
   if (!truthy(outer)) return L.list(a + 2, z + 1, intern('exclusive'));
+  const ls = bol(t, a), le = eol(t, z);
   let e = z + 1;
   if (e < le && /[ \t]/.test(t.at(e)!)) { while (e < le && /[ \t]/.test(t.at(e)!)) e++; }
   else { while (a > ls && /[ \t]/.test(t.at(a - 1)!)) a--; }

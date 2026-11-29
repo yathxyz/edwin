@@ -188,15 +188,17 @@ export class Authority {
     this.refuse = refusePaths.map(absoluteFilePath);
     /* The roots as the kernel sees them, so a root reached through a symlinked parent still counts. */
     this.realWriteRoots = this.writeRoots.map(r => { try { return canonicalFilePath(r); } catch (e) { return r; } });
-    this.realRefuse = this.refuse.map(r => {
-      if (windows) return windowsRealOrMissing(r);
-      try { return canonicalFilePath(r); } catch (e) { return r; }
-    });
+    this.realRefuse = this.refuse.map(r => this.resolveRefusal(r));
+  }
+  private resolveRefusal(p: string): string {
+    if (windows) return windowsRealOrMissing(p);
+    try { return canonicalFilePath(p); } catch { return p; }
   }
   private matchesRefusal(real: string, above: boolean): boolean {
     const matches = (r: string) => underConfigured(real, r) || (above && underConfigured(r, real));
+    /* Keep the original spellings refused and re-resolve each one to catch symlink rotation. */
     return this.refuse.some(matches) || this.realRefuse.some(matches) ||
-      (windows && this.refuse.some(r => matches(windowsRealOrMissing(r))));
+      this.refuse.some(r => matches(this.resolveRefusal(r)));
   }
   /* Nothing in, on or above a refused path (the rule of POST /api/mv). */
   refused(real: string): boolean { return this.matchesRefusal(real, true); }

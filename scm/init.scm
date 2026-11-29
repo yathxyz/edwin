@@ -32,6 +32,11 @@
 (set! recentf-mode #t)
 (set! savehist-mode #t)
 
+;; A buffer without changes follows its file when something else writes
+;; it (git, a formatter, another editor), looked at every
+;; auto-revert-interval seconds; saving over a file changed since asks.
+(global-auto-revert-mode 1)
+
 ;; How long a prefix key (SPC, g, z ...) waits before its keys are listed.
 (set! which-key-idle-delay 1.0)
 
@@ -112,14 +117,7 @@
      (define-command (name) what
        (message "~a runs ~a on the desktop (~a); it is not in Edwin" key 'name what)))))
 
-(desktop-only vile-vcs-status "SPC g g" "Magit or Majutsu status")
-(desktop-only vile-magit-status "SPC g G" "Magit status")
-(desktop-only vile-majutsu-status "SPC g J" "Majutsu log")
-(desktop-only git-timemachine "SPC g t" "git-timemachine")
-(desktop-only consult-eglot-symbols "SPC p s" "LSP symbols")
 (desktop-only citar-open "SPC y o" "citar: open a reference")
-(desktop-only compile "SPC c c" "compile")
-(desktop-only apheleia-format-buffer "SPC b f" "apheleia: format the buffer")
 (desktop-only embark-act "SPC e a" "embark-act")
 (desktop-only devdocs-lookup "SPC h d" "devdocs")
 (desktop-only org-journal-new-entry "SPC n j j" "org-journal")
@@ -150,23 +148,24 @@
   "SPC b n" 'evil-next-buffer
   "SPC b p" 'evil-prev-buffer
   "SPC b M" 'view-messages
-  "SPC b f" 'apheleia-format-buffer  ; desktop only
+  "SPC b f" 'format-buffer
   "SPC RET" 'bookmark-jump
   ;; project
   "SPC p f" 'project-find-file
   "SPC p g" 'project-find-regexp
   "SPC p p" 'project-switch-project
-  "SPC p s" 'consult-eglot-symbols   ; desktop only
+  "SPC p s" 'consult-eglot-symbols   ; the workspace's symbols (consult-eglot)
   ;; git and LLM (g)
-  "SPC g g" 'vile-vcs-status         ; desktop only
-  "SPC g G" 'vile-magit-status       ; desktop only
-  "SPC g J" 'vile-majutsu-status     ; desktop only
-  "SPC g t" 'git-timemachine         ; desktop only
+  "SPC g g" 'vc-status               ; git's status, a jj workspace's log (vile-vcs-status)
+  "SPC g G" 'git-status              ; git's status, a colocated jj workspace's too (vile-magit-status)
+  "SPC g J" 'jj-log                  ; jj's log (vile-majutsu-status)
+  "SPC g b" 'git-blame               ; the file's blame beside it (magit-blame)
+  "SPC g t" 'git-timemachine         ; step through the file's revisions (git-timemachine)
   "SPC g j" 'gptel-send
   "SPC g l" 'gptel-preset-menu
   "SPC g L" 'gptel-menu
   "SPC g a" 'gptel                   ; agent-shell on the desktop
-  "SPC c c" 'compile                 ; desktop only
+  "SPC c c" 'compile
   ;; notes: the nodes of brain and the dailies (n r), brain's agenda (m a), a new task (o)
   "SPC n r f" 'brain-node-find
   "SPC n r i" 'brain-node-insert
@@ -236,7 +235,12 @@
 ;; Buffers that start in Motion state (help, the buffer list, the agenda)
 ;; share the same leader keys through their own maps.
 (for-each (lambda (mode) (evil-define-key 'motion mode "SPC" (lookup-key evil-normal-state-map "SPC")))
-          '(special-mode brain-agenda-mode brain-mode dired-mode))
+          '(special-mode brain-agenda-mode brain-mode dired-mode git-status-mode git-log-mode git-revision-mode
+            git-blame-mode jj-log-mode jj-change-mode))
+
+;; M-s g: grep (rg, grep-command) in the buffer's directory into *grep*, as
+;; init.el binds it; M-g n steps through the rows, g r in *grep* runs it again.
+(global-set-key "M-s g" 'grep)
 
 ;; C-c keys: i in Insert sends the buffer to the LLM; c in Normal state opens
 ;; a chat (agent-shell on the desktop, gptel here, as SPC g a).

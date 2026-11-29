@@ -1,16 +1,10 @@
-/* Revision sources for side-by-side diff. Commands only read Git data; JJ status takes the
-   usual working-copy snapshot. Saving a conflict resolution is an ordinary buffer save. */
+/* Encoding-aware revision snapshots for the side-by-side commands in the normal VC views. */
 (function () {
 'use strict';
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
 const { CMD, intern, signal } = L;
-const LOG_LIMIT = 20, FILE_LIMIT = 4 << 20, TIMEOUT = 15_000;
-type Repo = { tool: 'git' | 'jj'; root: string };
-type Source = { kind: 'index' } | { kind: 'revision'; rev: string; label?: string } | { kind: 'missing'; label: string };
-type FileRow = { path: string; line: string; source: Source; conflict: boolean; oldPath: string };
-type Row = FileRow | { line: string; path?: undefined };
-type View = { repo: Repo; kind: 'status' | 'log'; rows: Row[]; refreshing?: boolean };
-const views = new WeakMap<EdBuffer, View>();
+const FILE_LIMIT = 4 << 20, TIMEOUT = 15_000;
+type Source = SideDiffRevisionSource;
 const index: Source = { kind: 'index' };
 const fail = (s: string): never => signal('user-error', s);
 const shown = (s: string) => s.replace(/[\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ch =>
@@ -25,46 +19,19 @@ function localFiles(path?: string) {
   return Ed.host.files || fail('Version-control comparisons require a local desktop filesystem');
 }
 
-function repository(path?: string): Repo {
-  const fs = localFiles(path), tree = fs.tree || fail('Version-control comparisons require a local directory tree');
-  if (!Ed.host.runProgram) fail('Version-control programs are unavailable on this host');
-  const here = path === undefined ? fs.cwd : fs.resolve(path);
-  const entry = tree.entry(here);
-  let dir = fs.truename(entry?.kind === 'dir' || entry?.dir ? here : parent(here));
-  for (;;) {
-    if (tree.entry(join(dir, '.jj'))?.kind === 'dir') return { tool: 'jj', root: dir };
-    if (tree.entry(join(dir, '.git'))) return { tool: 'git', root: dir };
-    const up = parent(dir);
-    if (up === dir) return fail(`No Git or Jujutsu repository at ${shown(here)}`);
-    dir = up;
-  }
+async function output(repo: VcRepo, args: string[], blob?: string) {
+  const r = await Vc.run(repo, args, { timeout: TIMEOUT, maxBytes: FILE_LIMIT, literalPaths: true, rawStdout: !!blob });
+  if (r.timedOut) return fail(`${repo.vcs} ${args[0]} timed out`);
+  if (r.truncated) return fail(`${repo.vcs} ${args[0]} output exceeds the comparison size limit`);
+  if (r.error || r.code !== 0 || r.stdoutComplete === false)
+    return fail(`${repo.vcs} ${args[0]}: ${shown(r.error || r.err.trim() || 'incomplete revision data')}`);
+  if (!blob) return r.out;
+  const bytes = new Uint8Array(r.out.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = r.out.charCodeAt(i);
+  const disk = EdFileCodec.decode(bytes);
+  if (disk.binary) return fail(`Cannot compare binary file ${shown(blob)}`);
+  return disk.text;
 }
-
-async function run(repo: Repo, args: string[], opts: { snapshot?: boolean; blob?: string; absent?: number } = {}): Promise<string | null> {
-  const { runProgram, runProgramBytes } = Ed.host;
-  if (!runProgram || (opts.blob && !runProgramBytes)) return fail('Version-control programs are unavailable on this host');
-  const prefix = repo.tool === 'git'
-    ? ['--no-pager', '--no-lazy-fetch', '--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false', '-C', repo.root]
-    : ['--no-pager', '--quiet', '--color=never', '--config', 'fsmonitor.backend=none', '-R', repo.root, ...(opts.snapshot ? [] : ['--ignore-working-copy'])];
-  const argv = [...prefix, ...args];
-  const blob = opts.blob ? await runProgramBytes!(repo.tool, argv, TIMEOUT) : null;
-  const r = blob ?? await runProgram(repo.tool, argv, null, TIMEOUT);
-  if (r.status === 'missing') return fail(`Cannot find ${repo.tool} on PATH`);
-  if (r.status === 'timeout') return fail(`${repo.tool} ${args[0]} timed out`);
-  if (r.status !== 'exited' || r.code !== 0) {
-    if (r.status === 'exited' && r.code !== undefined && r.code === opts.absent) return null;
-    return fail(`${repo.tool} ${args[0]}: ${shown(r.error || r.stderr.trim() || r.status)}`);
-  }
-  if (r.stdoutTruncated) return fail(`${repo.tool} ${args[0]} output exceeds the comparison size limit`);
-  if (blob) {
-    const disk = EdFileCodec.decode(blob.data);
-    if (disk.binary) return fail(`Cannot compare binary file ${shown(opts.blob!)}`);
-    return disk.text;
-  }
-  if (r.stdoutInvalidUtf8) return fail(`${repo.tool} returned non-UTF-8 revision data or paths`);
-  return r.stdout;
-}
-const output = async (repo: Repo, args: string[], opts?: { snapshot?: boolean; blob?: string }) => (await run(repo, args, opts))!;
 
 function fields(s: string): string[] {
   if (!s) return [];
@@ -75,76 +42,7 @@ function validPath(p: string | undefined): string {
   if (!p || p.includes('\0') || p.split('/').some(x => !x || x === '.' || x === '..')) return fail('Invalid repository file path');
   return p;
 }
-function fileRow(status: string, path: string, source: Source, conflict = false, oldPath = path): FileRow {
-  validPath(path);
-  return { path, line: `  ${status} ${oldPath === path ? shown(path) : shown(validPath(oldPath)) + ' → ' + shown(path)}`, source, conflict, oldPath };
-}
-async function gitHead(repo: Repo) {
-  const head = await run(repo, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { absent: 1 });
-  if (head === null) return { kind: 'missing', label: 'unborn HEAD' } as const;
-  const id = head.trim();
-  if (!oid.test(id)) return fail('Malformed Git HEAD');
-  return readRev(id, 'HEAD');
-}
-async function gitStatus(repo: Repo): Promise<Row[]> {
-  const [source, status] = await Promise.all([gitHead(repo), output(repo, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'])]);
-  const rows: FileRow[] = [];
-  for (const line of fields(status)) {
-    const xy = line.slice(0, 2);
-    if (!/^[ MADRCU?!T]{2} $/.test(line.slice(0, 3))) fail('Malformed Git status output');
-    rows.push(fileRow(xy, line.slice(3), source, ['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'].includes(xy)));
-  }
-  return rows;
-}
-
-const JJ_ENTRY = 'concat(status_char, "\\0", source.path(), "\\0", target.path(), "\\0", target.conflict(), "\\0")';
-const JJ_LOG = 'concat("\\0", commit_id, "\\0", description.first_line(), "\\0", diff.files().map(|f| concat(f.status_char(), "\\0", f.path(), "\\0")).join(""))';
-async function jjStatus(repo: Repo): Promise<Row[]> {
-  const changes = fields(await output(repo, ['diff', '--from=first_parent(@)', '--to=@', '-T', JJ_ENTRY], { snapshot: true }));
-  const [parentRev, conflicts] = await Promise.all([
-    output(repo, ['log', '-G', '-r', 'first_parent(@)', '-T', 'commit_id ++ "\\n"']),
-    output(repo, ['file', 'list', '-r', '@', '-T', 'if(conflict, concat(path, "\\0"))']),
-  ]);
-  const base = parentRev.trim();
-  if (!oid.test(base) || changes.length % 4) return fail('Malformed Jujutsu status output');
-  const source = readRev(base, 'first parent'), rows: FileRow[] = [], seen = new Set<string>();
-  for (let i = 0; i < changes.length; i += 4) {
-    const [status, oldPath, path, conflict] = [changes[i], changes[i + 1], changes[i + 2], changes[i + 3]];
-    seen.add(path);
-    rows.push(fileRow(conflict === 'true' ? 'U' : status, path, source, conflict === 'true', oldPath));
-  }
-  for (const path of fields(conflicts)) if (!seen.has(path)) rows.push(fileRow('U', path, source, true));
-  return rows;
-}
-
-// Both commands emit a NUL before each commit, then id/subject and pairs of status/path.
-// Git additionally places one newline before the first status of each commit.
-function logRows(repo: Repo, text: string): Row[] {
-  const items = fields(text), rows: Row[] = [];
-  let i = 0, source: Source | undefined;
-  while (i < items.length) {
-    const status = items[i++];
-    if (!status) {
-      const id = items[i++], subject = items[i++];
-      if (!oid.test(id) || subject === undefined) return fail('Malformed revision log output');
-      source = readRev(id, id.slice(0, 12));
-      rows.push({ line: `${id.slice(0, 12)}  ${shown(subject || '(no description)')}` });
-    } else {
-      const code = repo.tool === 'git' ? status.replace(/^\n/, '') : status;
-      if (!source || !/^[ACDMRTUXB][0-9]*$/.test(code)) return fail('Malformed revision log output');
-      rows.push(fileRow(code, validPath(items[i++]), source));
-    }
-  }
-  return rows;
-}
-async function revisionLog(repo: Repo) {
-  if (repo.tool === 'jj') return logRows(repo, await output(repo, ['log', '-G', '-n', String(LOG_LIMIT), '-r', 'first_ancestors(@) ~ root()', '-T', JJ_LOG]));
-  const head = await gitHead(repo);
-  return head.kind === 'revision' ? logRows(repo, await output(repo, ['log', '--first-parent', '--diff-merges=first-parent', '--root', `-${LOG_LIMIT}`,
-    '--format=%x00%H%x00%s', '--no-renames', '--no-ext-diff', '--no-textconv', '--name-status', '-z', head.rev, '--'])) : [];
-}
-
-async function gitSnapshot(repo: Repo, path: string, source: Exclude<Source, { kind: 'missing' }>) {
+async function gitSnapshot(repo: VcRepo, path: string, source: Exclude<Source, { kind: 'missing' }>) {
   let mode: string, id: string;
   if (source.kind === 'index') {
     const listing = fields(await output(repo, ['ls-files', '--stage', '-z', '--', path]));
@@ -165,20 +63,20 @@ async function gitSnapshot(repo: Repo, path: string, source: Exclude<Source, { k
     [, mode, id] = m;
   }
   if (!/^100\d{3}$/.test(mode) || !oid.test(id)) return fail(`${shown(path)} is not a regular file in Git`);
-  return output(repo, ['cat-file', 'blob', id], { blob: path });
+  return output(repo, ['cat-file', 'blob', id], path);
 }
-async function jjSnapshot(repo: Repo, path: string, source: Exclude<Source, { kind: 'missing' }>) {
+async function jjSnapshot(repo: VcRepo, path: string, source: Exclude<Source, { kind: 'missing' }>) {
   if (source.kind === 'index') return fail('Jujutsu has no index; use diff-file-revision');
-  const rev = (await output(repo, ['log', '-G', `--revision=${source.rev}`, '-T', 'commit_id ++ "\\n"'])).trim();
+  const rev = (await output(repo, ['log', '--ignore-working-copy', '-G', `--revision=${source.rev}`, '-T', 'commit_id ++ "\\n"'])).trim();
   if (!oid.test(rev)) return fail('Choose a single Jujutsu revision for the comparison');
   // JJ strings are not shell strings. Escape each byte that its double-quoted fileset syntax requires.
   const literal = 'root-file:"' + path.replace(/["\\\x00-\x1f\x7f]/g, c => c === '"' || c === '\\' ? '\\' + c : '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0')) + '"';
-  const entries = fields(await output(repo, ['file', 'list', '-r', rev, '-T', 'concat(file_type, "\\0", path, "\\0")', '--', literal]));
+  const entries = fields(await output(repo, ['file', 'list', '--ignore-working-copy', '-r', rev, '-T', 'concat(file_type, "\\0", path, "\\0")', '--', literal]));
   if (!entries.length) return '';
   if (entries.length !== 2 || entries[1] !== path) return fail('Malformed Jujutsu tree entry');
   if (entries[0] === 'conflict') return fail(`${shown(path)} is conflicted in this Jujutsu revision; choose a resolved revision`);
   if (entries[0] !== 'file') return fail(`${shown(path)} is not a regular file in Jujutsu`);
-  return output(repo, ['file', 'show', '-r', rev, '-T', '""', '--', literal], { blob: path });
+  return output(repo, ['file', 'show', '--ignore-working-copy', '-r', rev, '-T', '""', '--', literal], path);
 }
 
 async function working(path: string) {
@@ -192,13 +90,14 @@ async function working(path: string) {
   return b;
 }
 function fileInRepo(path: string) {
-  const fs = localFiles(path), resolved = fs.resolve(path), repo = repository(resolved);
+  const fs = localFiles(path), resolved = fs.resolve(path);
   const absolute = join(fs.truename(parent(resolved)), resolved.slice(resolved.lastIndexOf('/') + 1));
+  const repo = Vc.repo(parent(absolute)) ?? fail(`No Git or Jujutsu repository at ${shown(path)}`);
   const root = join(repo.root, '');
   if (!absolute.startsWith(root)) return fail(`${shown(path)} is not a file in this repository`);
   return { repo, path: validPath(absolute.slice(root.length)) };
 }
-function workingPath(repo: Repo, path: string) {
+function workingPath(repo: VcRepo, path: string) {
   validPath(path);
   if (/^(?:[A-Za-z]:\/|\/\/)/.test(repo.root) && path.split('/').some(s =>
     /[\u0000-\u001f<>:"\\|?*]|[. ]$|^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(s)))
@@ -210,70 +109,35 @@ function workingPath(repo: Repo, path: string) {
   }
   return join(repo.root, path);
 }
-async function compare(repo: Repo, path: string, source: Source, originalPath = path) {
+async function compare(repo: VcRepo, path: string, source: Source, originalPath = path): Promise<false> {
   const absolute = workingPath(repo, path);
-  const original = source.kind === 'missing' ? '' : await (repo.tool === 'git' ? gitSnapshot : jjSnapshot)(repo, originalPath, source);
+  const original = source.kind === 'missing' ? '' : await (repo.vcs === 'git' ? gitSnapshot : jjSnapshot)(repo, validPath(originalPath), source);
   const buffer = await working(absolute);
   const label = source.kind === 'index' ? 'index' : source.kind === 'missing' ? source.label : source.label ?? source.rev;
   await EdSideDiff.open([{ name: `${shown(path)} (${shown(label)})`, text: original }, { buffer }], { focus: 1 });
   return false;
 }
 
-async function conflict(path: string) {
+async function openConflict(path: string): Promise<false> {
   const buffer = await working(path);
   await EdSideDiff.openConflict(buffer, shown(buffer.name));
   return false;
 }
 
-const viewFor = (b = E.current) => views.get(b) || fail('Not a version-control comparison view');
-const rowAt = (b: EdBuffer, v: View) => v.rows[Ed.lineNoB(b, b.pt) - 3];
-const fileAt = (b: EdBuffer, v: View) => {
-  const row = rowAt(b, v);
-  return row?.path ? row : fail('No file on this line');
-};
 function currentFile() {
-  const b = E.current, v = views.get(b);
-  if (b.shared) return fail('Version-control comparisons require a local working buffer, not an edwind file');
-  const row = v && rowAt(b, v);
-  return v && row?.path ? workingPath(v.repo, row.path) : b.file;
+  if (E.current.shared) return fail('Version-control comparisons require a local working buffer, not an edwind file');
+  return E.current.file;
 }
-const repoHere = () => views.get(E.current)?.repo ?? repository((E.current.dired as { dir: string } | undefined)?.dir ?? currentFile() ?? undefined);
 const pickFile = async () => currentFile() || await (Ed.hooks.readFileName?.('Compare file: ') ?? Ed.readMini('Compare file: ', ''));
-function draw(b: EdBuffer, v: View, rows: Row[]) {
-  const previous = rowAt(b, v)?.path;
-  const oldLine = Ed.lineNoB(b, b.pt);
-  v.rows = rows;
-  const help = v.kind === 'log' ? 'd compare revision · g refresh' : v.repo.tool === 'git'
-    ? 'd compare HEAD · i compare index · c conflict · l log · g refresh'
-    : 'd compare first parent · c conflict · l log · g refresh';
-  b.text = `${v.repo.tool === 'git' ? 'Git' : 'Jujutsu'} ${v.kind} · ${shown(v.repo.root)}\n${help}\n${rows.length ? rows.map(r => r.line).join('\n') : '(no entries)'}\n`;
-  b.modified = false; Ed.clearUndo(b);
-  const old = previous ? rows.findIndex(r => r.path === previous) : -1;
-  const firstFile = rows.findIndex(r => r.path !== undefined);
-  b.pt = Ed.lineStartB(b, old >= 0 ? old + 3 : oldLine > 2 ? Math.min(oldLine, rows.length + 3) : Math.max(firstFile, 0) + 3);
-  Ed.scheduleRender();
-}
-const load = (v: View) => v.kind === 'log' ? revisionLog(v.repo) : (v.repo.tool === 'git' ? gitStatus(v.repo) : jjStatus(v.repo));
-async function show(repo: Repo, kind: View['kind']) {
-  const name = `*${repo.tool} ${kind}: ${shown(repo.root)}*`;
-  let b = E.buffers.find(b => { const v = views.get(b); return v?.kind === kind && v.repo.root === repo.root && v.repo.tool === repo.tool; });
-  const v: View = b ? viewFor(b) : { repo, kind, rows: [] };
-  const rows = await load(v);
-  if (!b || !E.buffers.includes(b)) {
-    b = Ed.getBufferCreate(Ed.getBuffer(name) ? L.call('generate-new-buffer-name', [name]) as string : name);
-    views.set(b, v);
-    b.mode = `vc-${kind}-mode`; b.readOnly = true; b.evilState = 'motion';
-  }
-  draw(b, v, rows);
-  Ed.setWindowBuffer(b); Ed.scheduleRender();
-  return false;
-}
-
-CMD('vc-status', '', '&optional DIRECTORY', 'List local Git or Jujutsu changes from the current file or directory.', ([dir]: SchemeValue[]) => show(dir ? repository(String(dir)) : repoHere(), 'status'));
-CMD('vc-log', '', '&optional DIRECTORY', 'List recent local Git or Jujutsu revisions and changed file rows.', ([dir]: SchemeValue[]) => show(dir ? repository(String(dir)) : repoHere(), 'log'));
+CMD('vc-log', '', '', 'Show the Git or Jujutsu log for the current repository.', () => {
+  const b = E.current, view = b.gitView as { repo: VcRepo } | undefined, dir = Ed.compile.directory(b);
+  const repo = view?.repo ?? (dir ? Vc.repo(dir) : null);
+  if (!repo) return fail('Not in a local repository');
+  return L.call(repo.vcs === 'git' ? 'git-log' : 'jj-log', []);
+});
 CMD('diff-file-revision', async () => {
   const file = await pickFile(), f = fileInRepo(file);
-  return [file, await Ed.readMini('Compare with revision: ', f.repo.tool === 'git' ? 'HEAD' : 'first_parent(@)')];
+  return [file, await Ed.readMini('Compare with revision: ', f.repo.vcs === 'git' ? 'HEAD' : 'first_parent(@)')];
 }, 'FILE REVISION', 'Compare a live local file with its read-only revision.', ([file, rev]: SchemeValue[]) => {
   const f = fileInRepo(String(file)), revision = String(rev).trim();
   if (!revision) return fail('No revision given');
@@ -283,37 +147,8 @@ CMD('diff-file-index', async () => [await pickFile()], '&optional FILE', 'Compar
   const f = fileInRepo(file ? String(file) : currentFile() || fail('No file to compare'));
   return compare(f.repo, f.path, index);
 });
-CMD('diff-file-conflict', async () => [await pickFile()], '&optional FILE', 'Open a local conflicted file with ours, the live result, and theirs.', ([file]: SchemeValue[]) => conflict(file ? String(file) : currentFile() || fail('No file to compare')));
-CMD('vc-row-diff', '', '', 'Compare the file on this row (or open its three-pane conflict).', () => {
-  const v = viewFor(), r = fileAt(E.current, v);
-  return r.conflict ? conflict(workingPath(v.repo, r.path)) : compare(v.repo, r.path, r.source, r.oldPath);
-});
-CMD('vc-row-index', '', '', 'Compare the file on this row with the Git index.', () => {
-  const v = viewFor(), r = fileAt(E.current, v);
-  return compare(v.repo, r.path, index);
-});
-CMD('vc-row-conflict', '', '', 'Open a three-pane conflict on this row.', () => {
-  const v = viewFor(), r = fileAt(E.current, v);
-  return conflict(workingPath(v.repo, r.path));
-});
-CMD('vc-refresh', '', '', 'Refresh this version-control view.', async () => {
-  const b = E.current, v = viewFor(b);
-  if (v.refreshing) return false;
-  v.refreshing = true;
-  try { const rows = await load(v); if (E.buffers.includes(b)) draw(b, v, rows); }
-  finally { v.refreshing = false; }
-  return false;
-});
-for (const kind of ['status', 'log']) {
-  const mode = `vc-${kind}-mode`;
-  Ed.modeParents.set(mode, 'special-mode'); Ed.MODE_NAMES[mode] = kind === 'log' ? 'VC Log' : 'VC Status';
-  const map = new Ed.Keymap(mode + '-map');
-  L.set(mode + '-map', map); E.aux.set(mode + ':motion', map); E.aux.set(mode + ':normal', map);
-  for (const [key, command] of [['d', 'vc-row-diff'], ['RET', 'vc-row-diff'], ['g', 'vc-refresh'], ['q', 'kill-current-buffer']])
-    Ed.defineKey(map, key, intern(command));
-  if (kind === 'status') for (const [key, command] of [['i', 'vc-row-index'], ['c', 'vc-row-conflict'], ['l', 'vc-log']])
-    Ed.defineKey(map, key, intern(command));
-}
-for (const command of ['vc-status', 'vc-log', 'diff-file-revision', 'diff-file-index', 'diff-file-conflict', 'vc-row-diff', 'vc-row-index', 'vc-row-conflict', 'vc-refresh'])
+CMD('diff-file-conflict', async () => [await pickFile()], '&optional FILE', 'Open a local conflicted file with ours, the live result, and theirs.', ([file]: SchemeValue[]) => openConflict(file ? String(file) : currentFile() || fail('No file to compare')));
+for (const command of ['vc-log', 'diff-file-revision', 'diff-file-index', 'diff-file-conflict'])
   L.put(intern(command), 'evil-repeat', intern('abort'));
+globalThis.EdSideDiffVc = { compare, conflict: (repo, path) => openConflict(workingPath(repo, path)) };
 })();

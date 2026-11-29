@@ -41,12 +41,24 @@ const hooks: EdHooks = {};
 /* ---------- file store: the host's storage, under its own prefix ---------- */
 /* A host with a file system (host.files: the desktop shell, DT1) keeps files there instead: NAME is a path,
    read gives the text or null, write throws when the file cannot be written, list names the files that
-   completion offers. */
+   completion offers. While a language server watches files (hooks.filesChanged, lsp.ts), a write there is told
+   as the file made or changed, and a removal of a file that was there as it deleted. */
 const PFX = 'lmacs:file:';
 const Store = {
   get(n: string) { return host.files ? host.files.read(n) : host.storage.get(PFX + n); },
-  set(n: string, v: string, format?: EdFileFormat) { if (host.files) { host.files.write(n, v, format); return true; } return host.storage.set(PFX + n, v) !== false; },
-  del(n: string) { if (host.files) host.files.remove(n); else host.storage.remove(PFX + n); },
+  set(n: string, v: string, format?: EdFileFormat) {
+    if (!host.files) return host.storage.set(PFX + n, v) !== false;
+    const told = hooks.filesChanged, had = told ? host.files.exists(n) : true;
+    host.files.write(n, v, format);
+    if (told) told([{ path: host.files.resolve(n), type: had ? 2 : 1 }]);
+    return true;
+  },
+  del(n: string) {
+    if (!host.files) { host.storage.remove(PFX + n); return; }
+    const told = hooks.filesChanged, had = !!told && host.files.exists(n);
+    host.files.remove(n);
+    if (told && had) told([{ path: host.files.resolve(n), type: 3 }]);
+  },
   list() { return host.files ? host.files.list() : host.storage.keys().filter(k => k.startsWith(PFX)).map(k => k.slice(PFX.length)).sort(); },
 };
 
@@ -121,16 +133,24 @@ function marksView(b: Buffer): Record<string, number | undefined> {
 function modeFor(name: string): string {
   if (hooks.modeFor) { const m = hooks.modeFor(name); if (m) return m; }
   if (name === '*scratch*') return 'scheme-interaction-mode';
-  if (/\.(scm|ss|sld|el)$/.test(name)) return 'scheme-mode';
+  if (/\.(scm|ss|sld)$/.test(name)) return 'scheme-mode';
   if (/^\*(Help|Buffer List|Messages|Registers|Marks)\*$/.test(name)) return 'special-mode';
   return 'fundamental-mode';
 }
 const MODE_NAMES: Record<string, string> = { 'scheme-interaction-mode': 'Scheme Interaction', 'scheme-mode': 'Scheme', 'fundamental-mode': 'Fundamental', 'special-mode': 'Special', 'minibuffer-mode': 'Minibuffer', 'org-mode': 'Org', 'text-mode': 'Text' };
-function isLisp(b: EdBuffer) {
-  for (let m: string | undefined = b.mode, n = 0; m && n < 32; m = modeParents.get(m), n++)
-    if (m === 'scheme-mode' || m === 'scheme-interaction-mode' || m === 'minibuffer-mode') return true;
-  return false;
+/* The Lisp dialect of a buffer, by its major mode or the nearest mode it derives from: the lexer, the bracket
+   guard, the list motions and the indenter read Lisp code in these and in no other buffer. Racket is read as Scheme.
+   The modes besides Scheme's are scm/prog.scm's. */
+type LispDialect = 'scheme' | 'elisp' | 'cl' | 'clojure';
+const LISP_DIALECTS: Record<string, LispDialect> = {
+  'scheme-mode': 'scheme', 'scheme-interaction-mode': 'scheme', 'minibuffer-mode': 'scheme', 'racket-mode': 'scheme',
+  'emacs-lisp-mode': 'elisp', 'lisp-mode': 'cl', 'clojure-mode': 'clojure' };
+function lispDialect(b: EdBuffer): LispDialect | null {
+  for (let m: string | undefined = b.mode, n = 0; m && n < 33; m = modeParents.get(m), n++)
+    if (Object.prototype.hasOwnProperty.call(LISP_DIALECTS, m)) return LISP_DIALECTS[m];
+  return null;
 }
+const isLisp = (b: EdBuffer) => lispDialect(b) !== null;
 
 /* E.headless: no page to draw on (edwind, tests), as the host says. Redisplay and the browser wiring are
    then skipped, and everything else runs as in the page. */
@@ -141,7 +161,7 @@ const E = {
   prefixArg: null, keepPrefix: false, uArg: false, uDigits: null, depth: 0,
   lastCommand: false, thisCommand: false, thisKeys: '', killRing: [], killIdx: 0,
   isearch: null, lastSearch: '', goalCol: null, cmdSeq: 0,
-  inhibitRO: false, pasteText: '', timers: new Map(), suppressUndo: false, noUndo: false,
+  inhibitRO: false, pasteText: '', timers: new Map(), suppressUndo: false, noUndo: false, running: 0,
 } as Partial<EdState> as EdState;
 /* The minibuffer, the echo area and the window tree are per frame (R9.2): E.minibuf, E.mini, E.echo,
    E.root, E.sel and the rest are accessors onto the selected frame (below, after Window). */
@@ -697,7 +717,7 @@ function clearEditLog(b: EdBuffer) {
   b.log.length = 0;
   (b as Buffer)._logUnits = 0;
 }
-function logEdit(b: Buffer, pos: number, del: string, ins: string) {
+function logEdit(b: Buffer, pos: number, del: string, ins: string, silent = false) {
   const log = b.log, entry: EdLogEntry = { v: ++b.ver, pos, del, ins, len: b.rope.length, o: E.editOrigin };
   const units = del.length + ins.length;
   const capture = cursorUndoScope.get(b);
@@ -716,7 +736,7 @@ function logEdit(b: Buffer, pos: number, del: string, ins: string) {
       for (let i = 0; i < k; i++) b._logUnits -= log[i].del.length + log[i].ins.length;
       while (b._logUnits > target) { const e = log[k++]; b._logUnits -= e.del.length + e.ins.length; }
       log.splice(0, k);
-    } else if (log.length > 512 && (log.length & 127) === 0) trimLog(b);
+    } else if (!silent && log.length > 512 && (log.length & 127) === 0) trimLog(b);
   }
   // Owner offsets describe exactly one version of the text. Mode folds still follow the edit.
   if (b._ownerFolds) {
@@ -724,7 +744,7 @@ function logEdit(b: Buffer, pos: number, del: string, ins: string) {
     b._ownerFolds = undefined;
     b._foldVer = (b._foldVer || 0) + 1;
   }
-  if (hooks.edited) hooks.edited(b, entry);
+  if (!silent) hooks.edited?.(b, entry);
   return entry;
 }
 function trimLog(b: Buffer) {
@@ -898,6 +918,58 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
   publishEdits(b, out, eff);
   return out;
 }
+
+/* A server edit targets checked local buffers only. Preflight all ranges and commit all ropes, markers
+   and off-current undo groups without callbacks. Notify observers only when no partial batch is visible.
+   A before-change function could mutate another target, so only a post-change notification is sent. */
+function applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null) {
+  let units = 0, count = 0;
+  const seen = new Set<EdBuffer>();
+  for (const { b, ops } of batches) {
+    if (b.shared || b.readOnly || seen.has(b) || !E.buffers.includes(b)) signal('user-error', 'Workspace edit target is no longer editable');
+    seen.add(b);
+    let len = b.rope.length;
+    for (const [pos, del, ins] of ops) {
+      const n = typeof del === 'string' ? del.length : del;
+      if (!Number.isSafeInteger(pos) || pos < 0 || !Number.isSafeInteger(n) || n < 0 || pos + n > len)
+        signal('user-error', 'Workspace edit range is no longer valid');
+      len += ins.length - n;
+      units += n + ins.length; count++;
+      // Keep every change below the edit log's hard trimming thresholds, even with prior history.
+      if (units > LOG_UNITS / 2 || count > LOG_EDITS / 2) signal('user-error', 'Workspace edit exceeds the undo budget');
+    }
+  }
+  const applied: { b: EdBuffer; out: EdAppliedOp[]; pre: number; oldEnd: number; newEnd: number }[] = [];
+  for (const { b, ops } of batches) {
+    if (b !== own) flushPendingUndo(b);
+    const before = b === own ? null : snap(b), oldLen = b.rope.length, out: EdAppliedOp[] = [];
+    let pre = oldLen, suf = oldLen;
+    for (const [pos, del, ins] of ops) {
+      const removed = b.rope.splice(pos, typeof del === 'string' ? del.length : del, ins);
+      if (!removed && !ins) continue;
+      const entry = logEdit(b as Buffer, pos, removed, ins, true);
+      shiftMarkers(b, pos, removed.length, ins.length, entry);
+      pre = Math.min(pre, pos);
+      suf = Math.min(suf, b.rope.length - pos - ins.length);
+      out.push([pos, removed, ins]);
+    }
+    if (!out.length) continue;
+    b.modified = true;
+    if (b.folds?.length) { b.folds = []; b._ownerFolds = undefined; b._foldVer = (b._foldVer || 0) + 1; }
+    if (before) recordUndo(b, before, false);
+    applied.push({ b, out, pre, oldEnd: oldLen - suf, newEnd: b.rope.length - suf });
+  }
+  // Reconcile every window's cursors against the complete edit before notifying observers.
+  for (const { b } of applied) globalThis.EdCursors?.edited(b);
+  const origin = E.editOrigin;
+  for (const { b, out, pre, oldEnd, newEnd } of applied) {
+    try { hooks.edited?.(b, null); hooks.applied?.(b, out, origin); } catch (e) { reportError(e); }
+    for (const f of E.frames) if (f.sel && leaves(f.wroot).some(w => w.buffer === b)) frameEvent('edited', f, b);
+    if (changeHooks()) try { runChangeHook(b, 'after-change-functions', [pre + 1, newEnd + 1, oldEnd - pre]); }
+    catch (e) { reportError(e); }
+  }
+  if (applied.length) scheduleRender();
+}
 function publishEdits(b: EdBuffer, out: EdAppliedOp[], origin: string) {
   if (!out.length) return;
   globalThis.EdCursors?.edited(b);
@@ -974,6 +1046,28 @@ function setText(b: EdBuffer, v: string) {
   const { pre, suf } = diffSpan(old, v);
   applyOps(b, [[pre, old.length - suf - pre, v.slice(pre, v.length - suf)]], undefined, v);
 }
+/* Make B's text TEXT by changing only the lines that differ (Rope.diffLines), as one batch by ORIGIN, so
+   point, the other windows' points and the markers on an unchanged line stay on it. Whole lines inserted at
+   a line start would leave a before marker there (the mark, Evil's marks) on the first inserted line; it is
+   moved past them to stay with the line it was on. Neither the read-only flag nor b.modified is touched:
+   the caller (revert, a formatter) knows which it wants. LIMIT is the diff's work budget (tests only). */
+function applyLineDiff(b: EdBuffer, text: string, origin?: string, limit?: number) {
+  const old = b.rope.toString();
+  const ops = globalThis.Rope.diffLines(old, text, limit);
+  if (!ops.length) return [];
+  const lift: [EdMarker | EdTempMarker, number][] = [];
+  let shift = 0;
+  for (const [pos, del, ins] of ops) {
+    const p = pos - shift;
+    if (!del && ins.charCodeAt(ins.length - 1) === 10 && (p === 0 || old.charCodeAt(p - 1) === 10))
+      for (const m of b.markers) if (m.pos === p && (m as EdMarker).type !== 'after') lift.push([m, ins.length]);
+    shift += ins.length - del;
+  }
+  const out = applyOps(b, ops, origin, ops.length === 1 ? text : undefined);
+  for (const [m, n] of lift) if (m.pos !== null) m.pos += n;
+  return out;
+}
+
 /* Install an already-built disk snapshot. The old deltas don't describe the new revision. */
 function resetLocalText(b: EdBuffer, rope: Rope) {
   globalThis.EdPool?.release(b);
@@ -1049,8 +1143,10 @@ function deleteText(b: EdBuffer, s: number, e: number) {
   b.modified = true;
   return gone;
 }
-/* Replace [s, e) with str as one edit, keeping point relative to the end of the text when it was after e. */
+/* Replace [s, e) with str as one edit, keeping point relative to the end of the text when it was after e. A
+   read-only buffer refuses before point moves. */
 function replaceText(b: EdBuffer, s: number, e: number, str: string) {
+  if (s !== e || str) checkRO(b);
   const pt = b.pt;
   b.pt = s; deleteText(b, s, e); b.pt = s; insertText(b, str);
   b.pt = pt >= e ? pt - (e - s) + str.length : Math.min(pt, s + str.length);
@@ -1082,8 +1178,11 @@ function lineIndex(b: EdBuffer) { const r = b.rope, out = [0]; for (let k = r.in
 /* Syntax classes and paren depths, cached per text version and updated incrementally: an edit
    re-lexes only from the top-level form (a paren in column 0, as Emacs assumes) before the change
    to the one after it, and the untouched classes on both sides are kept. The class and depth arrays
-   are updated in place (with spare capacity), so an edit moves the tail instead of copying both. */
+   are updated in place (with spare capacity), so an edit moves the tail instead of copying both. The lex
+   is of the buffer's Lisp dialect (Scheme's in a buffer of none); a change of dialect lexes it all again. */
 function lexOf(b: EdBuffer, soft?: boolean) {
+  const dia = lispDialect(b) || 'scheme';
+  if (b._ldia !== dia) { b._lc = null; b._ldia = dia; }
   if (b._lv === b.ver && b._lc) return b._lc;
   /* Redisplay (SOFT) does not wait for the lex of a big buffer when most of it must be lexed (the
      first time, or after a change of more than 1MB): the worker pool makes it and the text shows
@@ -1097,7 +1196,7 @@ function lexOf(b: EdBuffer, soft?: boolean) {
   const span = b._lc ? spanOf(b, b._lv!) : null;
   if (!span || Math.abs(n - b._llen!) > 100000) {
     const t = r.toString();
-    b._lcb = b._lc = markDocstrings(t, lex(t)); b._ldb = b._ld = parenDepths(t, b._lc, 0, n, 0); b._lv = b.ver; b._llen = n;
+    b._lcb = b._lc = markDocstrings(t, lex(t, undefined, dia), 0, undefined, 0, dia); b._ldb = b._ld = parenDepths(t, b._lc, 0, n, 0); b._lv = b.ver; b._llen = n;
     return b._lc;
   }
   /* _lc and _ld are views of length n on buffers with spare capacity (_lcb, _ldb), so reads past
@@ -1109,8 +1208,8 @@ function lexOf(b: EdBuffer, soft?: boolean) {
   let e = n - span.suf;
   for (;;) { e = r.indexOf('\n(', e); if (e < 0) { e = n; break; } e++; if (oc[e - shift] === C.PAR) break; }
   const info: EcLexInfo = {};
-  let mid = lex(r.slice(s, e), info);
-  if (info.dirty && e < n) { e = n; mid = lex(r.slice(s), info); }
+  let mid = lex(r.slice(s, e), info, dia);
+  if (info.dirty && e < n) { e = n; mid = lex(r.slice(s), info, dia); }
   const startDepth = s < n && r.charCodeAt(s) === 40 ? od[s] : 0;
   let cls = oc, d = od;
   if (cls.length < n) {
@@ -1120,15 +1219,18 @@ function lexOf(b: EdBuffer, soft?: boolean) {
   } else if (e < n && shift) { cls.copyWithin(e, e - shift, oldN); d.copyWithin(e, e - shift, oldN); }
   cls.set(mid, s);
   const base = Math.max(0, s - 1);
-  markDocstrings(r.slice(base, Math.min(n, e + 65536)), cls, Math.max(0, s - 1), e, base);
+  markDocstrings(r.slice(base, Math.min(n, e + 65536)), cls, Math.max(0, s - 1), e, base, dia);
   d.fill(0, s, e);
   const end = parenDepths(r, cls, s, e, startDepth, d) as number;
   if (e < n && ((end % 6) + 6) % 6 !== d[e]) parenDepths(r, cls, e, n, end, d);
   b._lcb = cls; b._ldb = d; b._lc = cls.subarray(0, n); b._ld = d.subarray(0, n); b._lv = b.ver; b._llen = n;
   return b._lc;
 }
-/* A lex made elsewhere (the worker pool) for version VER of B. */
-function installLex(b: EdBuffer, ver: number, cls: Uint8Array | number[], d: unknown) { b._lcb = b._lc = cls; b._ldb = b._ld = d; b._lv = ver; b._llen = cls.length; }
+/* A lex made elsewhere (the worker pool) for version VER of B in dialect DIA: kept only while B is still read in it. */
+function installLex(b: EdBuffer, ver: number, cls: Uint8Array | number[], d: unknown, dia: string) {
+  if ((lispDialect(b) || 'scheme') !== dia) return;
+  b._lcb = b._lc = cls; b._ldb = b._ld = d; b._lv = ver; b._llen = cls.length; b._ldia = dia;
+}
 /* Lengths of the common prefix and suffix of two texts (the suffix never overlaps the prefix). */
 function diffSpan(a: string, b: string) {
   const n = Math.min(a.length, b.length);
@@ -1139,23 +1241,213 @@ function diffSpan(a: string, b: string) {
 function parenDepths(t: EdText, cls: ArrayLike<number>, from: number, to: number, depth: number, d?: Uint8Array): number | Uint8Array {
   const ret = arguments.length > 5;
   d = d || new Uint8Array(t.length);
-  for (let k = from; k < to; k++) if (cls[k] === C.PAR) { if (t.charCodeAt(k) === 40) { d[k] = ((depth % 6) + 6) % 6; depth++; } else { depth--; d[k] = ((depth % 6) + 6) % 6; } }
+  for (let k = from; k < to; k++) if (cls[k] === C.PAR) { if (openAt(t, k)) { d[k] = ((depth % 6) + 6) % 6; depth++; } else { depth--; d[k] = ((depth % 6) + 6) % 6; } }
   return ret ? depth : d;
+}
+
+/* ---------- strings and comments outside Lisp: what % passes over (se-match-nonlisp) ---------- */
+/* How a language writes its strings: each quote's opener and closer, whether a backslash escapes the next
+   character (BS; NIX: Nix's '' string, where ''$ ''' and ''\ are its escapes), whether it ends at the end of its
+   line (LINE: an unterminated one stops there instead of swallowing the file), and the opener of the code
+   interpolated into it (INTERP, closed by the } matching it), which is code again, and the characters it does not
+   open after (AFTER: Nix's '' after a name, which may end in ' as a' and a'' do). Longer openers first. A
+   language's mode, or the nearest mode it derives from, picks its entry; other programming modes take "…" on
+   one line. A quote goes over lines only where nothing else in the language holds it unpaired: Rust's char
+   literals ('"') and raw strings (r#"…"#) and shell's here-documents and $'…' are not read, so their quotes are
+   one-line ones, and a wrong guess there costs the rest of its line, not of the file. Not here either: Python's
+   f-string {…} and shell's $(…) (string, not code), JavaScript's regexp literals, C++'s raw strings, C#'s
+   verbatim strings. */
+/* Match the first UTF-16 code unit of any delimiter, ignoring null/empty entries. */
+function codeStops(parts: (string | null | undefined)[]) {
+  const units = parts.map(s => s ? '\\u' + s.charCodeAt(0).toString(16).padStart(4, '0') : '');
+  return new RegExp(`[${units.join('')}]`, 'g');
+}
+function nextCodeStop(t: string, stops: RegExp, from: number) {
+  stops.lastIndex = from;
+  return stops.test(t) ? stops.lastIndex - 1 : t.length;
+}
+type Quote = { open: string; close: string; esc: 'bs' | 'nix' | null; line: boolean; stops: RegExp; interp?: string; after?: RegExp };
+const Q = (open: string, close: string, esc: Quote['esc'], line: boolean, interp?: string, after?: RegExp): Quote => ({
+  open, close, esc, line, interp, after, stops: codeStops([close, interp, esc === 'bs' ? '\\' : esc === 'nix' ? "'" : null, line ? '\n' : null]),
+});
+const DQ_LINE = Q('"', '"', 'bs', true), SQ_LINE = Q("'", "'", 'bs', true);
+const C_LIKE = [DQ_LINE, SQ_LINE];
+const DEFAULT_QUOTES = [DQ_LINE];
+const QUOTES: Record<string, Quote[]> = {
+  'python-mode': [Q('"""', '"""', 'bs', false), Q("'''", "'''", 'bs', false), DQ_LINE, SQ_LINE],
+  'js-mode': [DQ_LINE, SQ_LINE, Q('`', '`', 'bs', false, '${')],
+  'typescript-mode': [DQ_LINE, SQ_LINE, Q('`', '`', 'bs', false, '${')],
+  'tsx-mode': [DQ_LINE, SQ_LINE, Q('`', '`', 'bs', false, '${')],
+  'nix-mode': [Q("''", "''", 'nix', false, '${', /[A-Za-z0-9_'-]/),Q('"', '"', 'bs', false, '${')],
+  'c-mode': C_LIKE, 'c++-mode': C_LIKE, 'java-mode': C_LIKE, 'csharp-mode': C_LIKE,
+  'go-mode': [DQ_LINE, SQ_LINE, Q('`', '`', null, false)],
+  'sh-mode': [Q("'", "'", null, true), DQ_LINE],
+};
+const CODE_LEX_STRIDE = 1024;
+/* The classes of text T for a language with QUOTES and comments LINE (a line comment's opener) and OPEN..CLOSE
+   (a block comment's), each null where it has none: C.STR in a string (its quotes, and an interpolation's ${ and
+   }), C.CMT in a comment, C.PLAIN in code, an interpolation's code too. In SHELL a # opens a comment only where it
+   does not follow $, { or a word character ($#, ${#a} and a#b are code); elsewhere every # in code does. */
+function codeLex(t: string, quotes: Quote[], line: string | null, open: string | null, close: string | null, shell: boolean,
+                 old: EdBuffer['_codeLex'], span: { pre: number; suf: number } | null) {
+  const n = t.length, cls = new Uint8Array(n), clean = [0];
+  let i = 0, lastClean = 0, tail = 0, shift = 0, reuseAt = Infinity;
+  if (old && span) {
+    // Restart before any token whose lookahead could reach the edit (including Nix's three-unit escapes).
+    let lookahead = Math.max(3, line?.length ?? 0, open?.length ?? 0);
+    for (const s of quotes) lookahead = Math.max(lookahead, s.open.length, s.close.length, s.interp?.length ?? 0);
+    const left = span.pre - lookahead;
+    for (let k = 1; k < old.clean.length && old.clean[k] <= left; k++) clean.push(old.clean[k]);
+    i = lastClean = clean[clean.length - 1];
+    if (i) cls.set(old.cls.subarray(0, i));
+    // Past the edit, require one unchanged previous character too (shell # and Nix '').
+    const right = old.cls.length - span.suf;
+    tail = clean.length;
+    while ((old.clean[tail] ?? Infinity) <= right) tail++;
+    shift = n - old.cls.length;
+    reuseAt = (old.clean[tail] ?? Infinity) + shift;
+  }
+  // Skip plain spans with a native string search instead of walking each character in JavaScript.
+  const inCode = codeStops([line, open, '{', '}', ...quotes.map(o => o.open)]);
+  /* The strings an interpolation is in, innermost last, each with the depth of { inside its code. */
+  const frames: { q: Quote; depth: number }[] = [];
+  let q: Quote | null = null;
+  const lineAt = (k: number) => {
+    if (!line || !t.startsWith(line, k)) return false;
+    if (!shell || line !== '#' || k === 0) return true;
+    return !/[$\{\p{L}\p{N}_]/u.test(t[k - 1]);
+  };
+  while (i < n) {
+    if (q) {
+      const s: Quote = q, j = nextCodeStop(t, s.stops, i);
+      cls.fill(C.STR, i, j); i = j;
+      if (i >= n) break;
+      if (s.esc === 'bs' && t.charCodeAt(i) === 92) { cls.fill(C.STR, i, Math.min(n, i + 2)); i += 2; continue; }
+      if (s.esc === 'nix' && t.startsWith("''", i) && (t[i + 2] === '$' || t[i + 2] === "'" || t[i + 2] === '\\')) { cls.fill(C.STR, i, Math.min(n, i + 3)); i += 3; continue; }
+      if (s.interp && t.startsWith(s.interp, i)) { cls.fill(C.STR, i, i + s.interp.length); i += s.interp.length; frames.push({ q: s, depth: 0 }); q = null; continue; }
+      if (t.startsWith(s.close, i)) { cls.fill(C.STR, i, i + s.close.length); i += s.close.length; q = null; continue; }
+      if (s.line && t.charCodeAt(i) === 10) { q = null; continue; }
+      cls[i++] = C.STR;
+      continue;
+    }
+    const from = i;
+    i = nextCodeStop(t, inCode, i);
+    if (!frames.length) {
+      // Between FROM and I we are in plain outer code, not in a quote, comment or interpolation.
+      if (old && reuseAt <= i) {
+        while (reuseAt < from) reuseAt = (old.clean[++tail] ?? Infinity) + shift;
+        if (reuseAt <= i) {
+          cls.set(old.cls.subarray(reuseAt - shift), reuseAt);
+          for (; tail < old.clean.length; tail++) {
+            const p = old.clean[tail] + shift;
+            if (p - lastClean >= CODE_LEX_STRIDE) clean.push(lastClean = p);
+          }
+          break;
+        }
+      }
+      if (i < n && i - lastClean >= CODE_LEX_STRIDE) clean.push(lastClean = i);
+    }
+    if (i >= n) break;
+    const ch = t[i];
+    if (lineAt(i)) { const e = t.indexOf('\n', i); const end = e < 0 ? n : e; cls.fill(C.CMT, i, end); i = end; continue; }
+    if (open && close && t.startsWith(open, i)) { const e = t.indexOf(close, i + open.length); const end = e < 0 ? n : e + close.length; cls.fill(C.CMT, i, end); i = end; continue; }
+    const f = frames.length ? frames[frames.length - 1] : null;
+    if (f && ch === '{') f.depth++;
+    else if (f && ch === '}') {
+      if (f.depth === 0) { cls[i++] = C.STR; q = f.q; frames.pop(); continue; }
+      f.depth--;
+    } else {
+      const s = quotes.find(o => t.startsWith(o.open, i) && !(o.after && i > 0 && o.after.test(t[i - 1])));
+      if (s) { cls.fill(C.STR, i, i + s.open.length); i += s.open.length; q = s; continue; }
+    }
+    i++;
+  }
+  return { cls, clean };
+}
+/* The classes codeLex gives buffer B, a programming language's (MODE's QUOTES or the plain "…"), with its comment
+   syntax LINE OPEN CLOSE: kept for B's version, with clean outer-code checkpoints to reuse unchanged classes after edits. */
+function codeLexOf(b: EdBuffer, line: string | null, open: string | null, close: string | null) {
+  const mode = modeChain(b.mode).find(m => Object.prototype.hasOwnProperty.call(QUOTES, m));
+  const old = b._codeLex;
+  const prev = old && old.mode === mode && old.line === line && old.open === open && old.close === close ? old : undefined;
+  if (prev?.ver === b.ver) return prev.cls;
+  const { cls, clean } = codeLex(b.rope.toString(), mode ? QUOTES[mode] : DEFAULT_QUOTES, line, open, close, mode === 'sh-mode',
+    prev, prev ? spanOf(b, prev.ver) : null);
+  b._codeLex = { ver: b.ver, mode, line, open, close, cls, clean };
+  return cls;
 }
 
 /* ---------- Lisp lexer: syntax classes for highlighting and sexp motion ---------- */
 const C = { PLAIN: 0, CMT: 1, STR: 2, PAR: 3, NUM: 4, KW: 5, FN: 6, CONST: 7, QUO: 8, DOC: 9 };
-const KEYWORDS = new Set(('define define-syntax define-macro define-record-type define-command define-values lambda let let* letrec letrec* ' +
-  'named-lambda if when unless cond case and or not do while until dolist dotimes begin set! quote quasiquote syntax-rules ' +
-  'parameterize guard dynamic-wind call/ec catch throw unwind-protect ignore-errors save-excursion with-current-buffer interactive ' +
-  'let-values receive assert delay push! pop! inc! dec! when-let if-let and-let* -> ->> evil-define-motion evil-define-operator ' +
-  'evil-define-text-object evil-define-key evil-ex-define-cmd define-key global-set-key').split(' '));
+/* The words highlighted as keywords after an open paren, and those that define a name (the next token is
+   highlighted as one, and a column-0 form that starts with one is a definition for consult-imenu), per dialect. */
+const words = (s: string) => s.trim().split(/\s+/);
+const LISP_DEFINERS: Record<string, string[]> = {
+  scheme: words('define define-syntax define-macro define-record-type define-command evil-define-motion evil-define-operator evil-define-text-object evil-define-command'),
+  elisp: words(`defun defmacro defsubst defvar defvar-local defconst defcustom defface defgroup defalias define-minor-mode
+    define-derived-mode define-globalized-minor-mode cl-defun cl-defmacro cl-defsubst cl-defmethod cl-defgeneric cl-defstruct ert-deftest
+    transient-define-prefix transient-define-suffix transient-define-infix transient-define-argument`),
+  cl: words(`defun defmacro defvar defparameter defconstant defgeneric defmethod defclass defstruct deftype define-condition
+    defpackage defsetf define-compiler-macro define-modify-macro define-setf-expander`),
+  clojure: words('def defn defn- defmacro defmulti defmethod defonce defprotocol defrecord deftype definterface defstruct ns deftest'),
+};
+const LISP_KEYWORDS: Record<string, string[]> = {
+  scheme: words(`define define-syntax define-macro define-record-type define-command define-values lambda let let* letrec letrec*
+    named-lambda if when unless cond case and or not do while until dolist dotimes begin set! quote quasiquote syntax-rules
+    parameterize guard dynamic-wind call/ec catch throw unwind-protect ignore-errors save-excursion with-current-buffer interactive
+    let-values receive assert delay push! pop! inc! dec! when-let if-let and-let* -> ->> evil-define-motion evil-define-operator
+    evil-define-text-object evil-define-key evil-ex-define-cmd define-key global-set-key`),
+  elisp: words(`lambda let let* letrec if when unless cond and or not progn prog1 prog2 while dolist dotimes catch throw
+    unwind-protect condition-case ignore-errors save-excursion save-restriction save-match-data with-current-buffer
+    with-temp-buffer with-eval-after-load interactive pcase pcase-let pcase-dolist when-let when-let* if-let if-let* and-let*
+    setq setq-local setq-default quote function require provide use-package cl-loop cl-case cl-flet cl-labels cl-letf
+    declare`),
+  cl: words(`lambda let let* flet labels macrolet symbol-macrolet if when unless cond case ecase ccase typecase etypecase and
+    or not progn prog1 prog2 loop do do* dolist dotimes block return return-from catch throw unwind-protect handler-case
+    handler-bind restart-case ignore-errors multiple-value-bind destructuring-bind setf setq declare declaim eval-when
+    tagbody go in-package quote function the locally`),
+  clojure: words(`fn fn* let letfn loop recur if if-not if-let if-some when when-not when-let when-some when-first cond condp case
+    do doto doseq dotimes for while try catch finally throw quote var new set! binding -> ->> as-> some-> some->> cond->
+    cond->> and or not comment reify proxy extend-type extend-protocol`),
+};
+for (const d in LISP_DEFINERS) LISP_KEYWORDS[d].push(...LISP_DEFINERS[d]);
+/* With no prototype, so a dialect that is none of these (constructor, __proto__) finds nothing and lex reads Scheme. */
+const KEYWORDS_OF: Record<string, Set<string>> = Object.create(null), DEFINERS_OF: Record<string, Set<string>> = Object.create(null);
+for (const d in LISP_KEYWORDS) { KEYWORDS_OF[d] = new Set(LISP_KEYWORDS[d]); DEFINERS_OF[d] = new Set(LISP_DEFINERS[d]); }
 const isWS = (c: string) => c === ' ' || c === '\n' || c === '\t' || c === '\r' || c === '\f';
 const isDelim = (c: string | undefined) => c === undefined || isWS(c) || '()";\'`,[]'.includes(c);
-function lex(t: string, info?: EcLexInfo) {
-  const n = t.length, cls = new Uint8Array(n);
+/* Brackets are ( ) and [ ] (Emacs Lisp vectors, R7RS's other parentheses), and in Clojure { } too, one depth for
+   every kind as in Emacs's scan-lists. A datum comment #; (#_ in Clojure) comments out the next datum: PEND holds the
+   start and the depth of each one still waiting, and the first datum that ends at that depth (an atom, a string, a
+   character literal, a list once closed) is classed CMT back to its #;, so #;#;a b comments out both, as R7RS reads
+   it. A close bracket before any datum drops the #; waiting inside the list it closes. A #; whose datum the text ends
+   inside (an open list) comments out the rest, as an unterminated string or #| does: the classes before an
+   edit then never depend on a bracket after it, so lexOf can restart at a column-0 paren. A slice that ends
+   with a #; still waiting is dirty, and lexOf lexes on to the end. A # prefix right before a bracket (#( #u8(
+   #s(, Clojure's #{, #?( and #?@( ) belongs to the list's datum, as the reader takes #( whole, and is no datum of its
+   own. Where Emacs reads it as a prefix too (a # alone, # being an expression prefix in its syntax tables, Clojure's
+   #? and #?@, Emacs Lisp's #s) it is classed a quote prefix, so the sexp motions and the indenter take it with its
+   list; #u8 and Common Lisp's #2A stay a sexp of their own to them, as to Emacs.
+   The CMT fills are made at the end, latest first, each up to the lowest start filled so far, so a run of #; fills
+   each character once. DIALECT (lispDialect's) changes what the reader takes: a character literal is #\c in Scheme
+   and Common Lisp, ?c or ?\c in Emacs Lisp and \c in Clojure, the character after it whatever it is; in Clojure a
+   comma is a blank, ~ unquotes and #"..." is a regexp, read as a string. */
+function lex(t: string, info?: EcLexInfo, dialect = 'scheme') {
+  const n = t.length, cls = new Uint8Array(n), pend: number[] = [], fills: number[] = [];
+  const clj = dialect === 'clojure', el = dialect === 'elisp';
+  const kws = KEYWORDS_OF[dialect] || KEYWORDS_OF.scheme, defs = DEFINERS_OF[dialect] || DEFINERS_OF.scheme;
+  const delim = clj ? (c: string | undefined) => isDelim(c) || c === '{' || c === '}' : isDelim;
   if (info) info.dirty = false;
-  let i = 0, quoted = false, afterParen = false, defName = false;
+  let i = 0, quoted = false, afterParen = false, defName = false, depth = 0;
+  const datum = () => {
+    if (pend.length && pend[pend.length - 1] === depth) { pend.pop(); fills.push(pend.pop()!, i); quoted = false; defName = false; }
+  };
+  /* A character literal from I, its character starting at J: that character whatever it is, then a name (#\space,
+     ?\C-a, \newline) on to the next delimiter when the character is not one. */
+  const charLit = (j: number) => {
+    if (j < n) { if (el && t[j] === '\\' && j + 1 < n) j++; if (!delim(t[j++])) while (j < n && !delim(t[j])) { if (el && t[j] === '\\') j++; j++; } }
+    j = Math.min(j, n); cls.fill(C.NUM, i, j); i = j; quoted = false; afterParen = false; datum();
+  };
   while (i < n) {
     const ch = t[i];
     if (ch === ';') { while (i < n && t[i] !== '\n') cls[i++] = C.CMT; continue; }
@@ -1163,119 +1455,585 @@ function lex(t: string, info?: EcLexInfo) {
       cls[i++] = C.STR;
       while (i < n && t[i] !== '"') { if (t[i] === '\\' && i + 1 < n) cls[i++] = C.STR; cls[i++] = C.STR; }
       if (i < n) cls[i++] = C.STR; else if (info) info.dirty = true;
-      quoted = false; afterParen = false; continue;
+      quoted = false; afterParen = false; datum(); continue;
     }
-    if (ch === '(' || ch === ')') { if (ch === '(' && i > 0 && t[i - 1] === '\n') { quoted = false; defName = false; } cls[i++] = C.PAR; afterParen = ch === '('; continue; }
-    if (isWS(ch)) { i++; continue; }
-    if (ch === "'" || ch === '`' || ch === ',' || ch === '@' || (ch === '#' && t[i + 1] === "'")) {
-      cls[i++] = C.QUO; if (ch === '#') cls[i++] = C.QUO; quoted = ch !== ',' && ch !== '@'; afterParen = false; continue;
+    if (ch === '(' || ch === '[' || (clj && ch === '{')) { if (ch === '(' && i > 0 && t[i - 1] === '\n') { quoted = false; defName = false; } cls[i++] = C.PAR; afterParen = ch === '('; depth++; continue; }
+    if (ch === ')' || ch === ']' || (clj && ch === '}')) {
+      cls[i++] = C.PAR; afterParen = false; depth--;
+      while (pend.length && pend[pend.length - 1] > depth) pend.length -= 2;
+      datum(); continue;
     }
-    if (ch === '#' && t[i + 1] === '\\') {
-      cls[i++] = C.NUM; cls[i++] = C.NUM; while (i < n && !isDelim(t[i])) cls[i++] = C.NUM; afterParen = false; continue;
+    if (isWS(ch) || (clj && ch === ',')) { i++; continue; }
+    if (ch === "'" || ch === '`' || ch === ',' || ch === '@' || (clj && ch === '~') || (ch === '#' && t[i + 1] === "'")) {
+      cls[i++] = C.QUO; if (ch === '#') cls[i++] = C.QUO; quoted = ch !== ',' && ch !== '@' && ch !== '~'; afterParen = false; continue;
     }
-    if (ch === '#' && (t[i + 1] === 't' || t[i + 1] === 'f') && isDelim(t[i + 2])) { cls[i++] = C.CONST; cls[i++] = C.CONST; afterParen = false; continue; }
-    if (ch === '#' && t[i + 1] === ':') { let j = i + 2; while (j < n && !isDelim(t[j])) j++; for (let m = i; m < j; m++) cls[m] = C.CONST; i = j; afterParen = false; continue; }
+    if (clj ? ch === '\\' : el ? ch === '?' : ch === '#' && t[i + 1] === '\\') { charLit(i + (clj || el ? 1 : 2)); continue; }
+    if (clj && ch === '#' && t[i + 1] === '"') { cls[i++] = C.QUO; afterParen = false; continue; }
+    if (ch === '#' && t[i + 1] === (clj ? '_' : ';')) { cls[i] = cls[i + 1] = C.CMT; pend.push(i, depth); i += 2; continue; }
+    if (ch === '#' && (t[i + 1] === 't' || t[i + 1] === 'f') && delim(t[i + 2])) { cls[i++] = C.CONST; cls[i++] = C.CONST; afterParen = false; datum(); continue; }
+    if (ch === '#' && t[i + 1] === ':') { let j = i + 2; while (j < n && !delim(t[j])) j++; for (let m = i; m < j; m++) cls[m] = C.CONST; i = j; afterParen = false; datum(); continue; }
     if (ch === '#' && t[i + 1] === '|') { let j = t.indexOf('|#', i + 2); if (j < 0 && info) info.dirty = true; j = j < 0 ? n : j + 2; for (let m = i; m < j; m++) cls[m] = C.CMT; i = j; continue; }
-    let j = i; while (j < n && !isDelim(t[j])) { if (t[j] === '\\') j++; j++; }
+    let j = i; while (j < n && !delim(t[j])) { if (t[j] === '\\') j++; j++; }
     if (j === i) { i++; continue; }
     const tok = t.slice(i, j);
     let k = C.PLAIN;
-    if (defName) { k = C.FN; defName = false; }
+    if (defName && clj && tok[0] === '^') k = C.CONST;
+    else if (defName) { k = C.FN; defName = false; }
     else if (quoted || tok[0] === ':' || tok[tok.length - 1] === ':' || tok === '#t' || tok === '#f') k = C.CONST;
     else if (/^[+-]?(\d+\.?\d*|\.\d+)$/.test(tok)) k = C.NUM;
-    else if (afterParen && KEYWORDS.has(tok)) { k = C.KW; defName = /^(define|define-syntax|define-macro|define-record-type|define-command|evil-define-(motion|operator|text-object|command))$/.test(tok); }
-    for (let m = i; m < Math.min(j, n); m++) cls[m] = k;
-    i = j; quoted = false; afterParen = false;
+    else if (afterParen && kws.has(tok)) { k = C.KW; defName = defs.has(tok); }
+    const end = Math.min(j, n), list = tok[0] === '#' && (t[end] === '(' || t[end] === '[' || (clj && t[end] === '{'));
+    cls.fill(list && (tok === '#' || (clj && (tok === '#?' || tok === '#?@')) || (el && tok === '#s')) ? C.QUO : k, i, end);
+    i = end; afterParen = false;
+    if (list) continue;
+    quoted = false; datum();
   }
+  if (pend.length) { fills.push(pend[0], n); if (info) info.dirty = true; }
+  for (let f = fills.length - 2, low = n; f >= 0; f -= 2) if (fills[f] < low) { cls.fill(C.CMT, fills[f], Math.min(fills[f + 1], low)); low = fills[f]; }
   return cls;
 }
-/* Docstrings: a string that directly follows the argument list of a defun/defmacro.
+/* Docstrings: a string that directly follows the argument list of a defun/defmacro, (define (f x) "doc" ...) in
+   Scheme, (defun f (x) "doc" ...) in Emacs and Common Lisp, and in Clojure the one after the name, (defn f "doc" [x]).
    T may be a piece of the text that starts at BASE; FROM and TO are positions in the whole text. */
-function markDocstrings(t: string, cls: Uint8Array, from?: number, to?: number, base?: number) {
+function markDocstrings(t: string, cls: Uint8Array, from?: number, to?: number, base?: number, dialect = 'scheme') {
   base = base || 0;
   const view = base ? cls.subarray(base) : cls;
-  const re = /\((?:define|define-command|evil-define-(?:motion|operator|text-object|command))\s+\(/g;
+  const res: Record<string, RegExp> = {
+    scheme: /\((?:define|define-command|evil-define-(?:motion|operator|text-object|command))\s+\(/g,
+    elisp: /\((?:defun|defmacro|defsubst|cl-defun|cl-defmacro|cl-defsubst|cl-defgeneric)\s+[^\s()";']+\s+\(/g,
+    cl: /\((?:defun|defmacro|defgeneric|deftype|define-compiler-macro)\s+[^\s()";']+\s+\(/g,
+    clojure: /\((?:defn-?|defmacro|defmulti|defprotocol)\s+(?:\^[^\s()[\]{}"]+\s+)*[^\s()[\]{}";^]+\s+(?=")/g,
+  };
+  const re = Object.prototype.hasOwnProperty.call(res, dialect) ? res[dialect] : res.scheme, after = dialect === 'clojure';
   let m: RegExpExecArray | null;
   re.lastIndex = from ? from - base : 0;
   while ((m = re.exec(t))) {
     if (to !== undefined && m.index + base >= to) break;
-    const open = m.index + m[0].length - 1;
-    if (view[open] !== C.PAR) continue;
-    const close = forwardSexp(t, view, open); if (close === null) continue;
-    let k = close; while (k < t.length && isWS(t[k])) k++;
+    let k = m.index + m[0].length;
+    if (!after) {
+      const open = k - 1;
+      if (view[open] !== C.PAR) continue;
+      const close = forwardSexp(t, view, open); if (close === null) continue;
+      k = close; while (k < t.length && isWS(t[k])) k++;
+    }
     if (t[k] === '"' && view[k] === C.STR) { const e = forwardSexp(t, view, k)!; for (let q = k; q < e; q++) view[q] = C.DOC; }
   }
   return cls;
 }
-/* The sexp scanners read characters with charAt, so they work on a string or on the buffer's rope. */
+/* The sexp scanners read characters with charAt, so they work on a string or on the buffer's rope. They read the
+   kinds of bracket off the classes, ( [ { and ) ] } each classed as a bracket only in the dialects that have them,
+   and a comma classed plain (Clojure's) as a blank. */
 const inStr = (c: number) => c === C.STR || c === C.DOC;
+const openAt = (t: EdText, k: number) => { const c = t.charCodeAt(k); return c === 40 || c === 91 || c === 123; };
+const blankAt = (t: EdText, cls: ArrayLike<number>, k: number) => { const c = t.charAt(k); return isWS(c) || (c === ',' && cls[k] === C.PLAIN); };
 function forwardSexp(t: EdText, cls: ArrayLike<number>, p: number) {
   const n = t.length;
-  for (;;) { while (p < n && isWS(t.charAt(p))) p++; if (p < n && cls[p] === C.CMT) { while (p < n && t.charCodeAt(p) !== 10) p++; continue; } break; }
+  for (;;) { while (p < n && blankAt(t, cls, p)) p++; if (p < n && cls[p] === C.CMT) { while (p < n && cls[p] === C.CMT) p++; continue; } break; }
   while (p < n && cls[p] === C.QUO) p++;
   if (p >= n) return null;
   const c = t.charAt(p);
   if (c === '"' && inStr(cls[p])) { let k = p + 1; while (k < n && t.charCodeAt(k) !== 34) { if (t.charCodeAt(k) === 92) k++; k++; } return Math.min(n, k + 1); }
-  if (c === ')' && cls[p] === C.PAR) return null;
-  if (c === '(' && cls[p] === C.PAR) {
+  if (cls[p] === C.PAR) {
+    if (!openAt(t, p)) return null;
     let d = 0;
-    for (; p < n; p++) if (cls[p] === C.PAR) { if (t.charCodeAt(p) === 40) d++; else if (--d === 0) return p + 1; }
+    for (; p < n; p++) if (cls[p] === C.PAR) { if (openAt(t, p)) d++; else if (--d === 0) return p + 1; }
     return null;
   }
-  while (p < n && (cls[p] === C.NUM || !isDelim(t.charAt(p)))) p++;
-  return p;
+  /* An atom runs to a delimiter; a backslash takes the character after it in (Emacs Lisp's a\(b, Clojure's \( ). */
+  while (p < n) {
+    if (t.charCodeAt(p) === 92 && p + 1 < n && cls[p] !== C.CMT && cls[p + 1] !== C.PAR) p += 2;
+    else if (cls[p] === C.NUM || (!isDelim(t.charAt(p)) && cls[p] !== C.PAR)) p++;
+    else break;
+  }
+  return Math.min(p, n);
 }
 function backwardSexp(t: EdText, cls: ArrayLike<number>, p: number) {
-  for (;;) { while (p > 0 && isWS(t.charAt(p - 1))) p--; if (p > 0 && cls[p - 1] === C.CMT) { while (p > 0 && cls[p - 1] === C.CMT) p--; continue; } break; }
+  for (;;) { while (p > 0 && blankAt(t, cls, p - 1)) p--; if (p > 0 && cls[p - 1] === C.CMT) { while (p > 0 && cls[p - 1] === C.CMT) p--; continue; } break; }
   if (p <= 0) return null;
-  const c = t.charAt(p - 1);
   if (inStr(cls[p - 1])) { p--; while (p > 0 && inStr(cls[p - 1])) p--; }
-  else if (c === '(' && cls[p - 1] === C.PAR) return null;
-  else if (c === ')' && cls[p - 1] === C.PAR) {
+  else if (cls[p - 1] === C.PAR && openAt(t, p - 1)) return null;
+  else if (cls[p - 1] === C.PAR) {
     let d = 0;
-    for (p = p - 1; p >= 0; p--) if (cls[p] === C.PAR) { if (t.charCodeAt(p) === 41) d++; else if (--d === 0) break; }
+    for (p = p - 1; p >= 0; p--) if (cls[p] === C.PAR) { if (!openAt(t, p)) d++; else if (--d === 0) break; }
     if (p < 0) return null;
   } else {
-    while (p > 0 && (cls[p - 1] === C.NUM || !isDelim(t.charAt(p - 1)))) p--;
+    for (;;) {
+      const k = p - 1;
+      // An atom right after a comment (#| c |#k) starts after it: the comment's last characters are no delimiters.
+      if (k < 0 || cls[k] === C.CMT) break;
+      if (cls[k] === C.NUM || (!isDelim(t.charAt(k)) && cls[k] !== C.PAR)) { p--; continue; }
+      let j = k; while (j > 0 && t.charCodeAt(j - 1) === 92 && cls[j - 1] !== C.CMT) j--;
+      if (cls[k] !== C.PAR && (k - j) % 2 === 1) { p = k - 1; continue; }
+      break;
+    }
   }
   while (p > 0 && cls[p - 1] === C.QUO) p--;
   return p;
 }
-function upList(t: EdText, cls: ArrayLike<number>, p: number) { let d = 0; for (let k = p - 1; k >= 0; k--) if (cls[k] === C.PAR) { if (t.charCodeAt(k) === 41) d++; else if (d-- === 0) return k; } return null; }
+function upList(t: EdText, cls: ArrayLike<number>, p: number) { let d = 0; for (let k = p - 1; k >= 0; k--) if (cls[k] === C.PAR) { if (!openAt(t, k)) d++; else if (d-- === 0) return k; } return null; }
 function matchParen(t: EdText, cls: ArrayLike<number>, k: number) {
-  if (t.charAt(k) === '(') { const e = forwardSexp(t, cls, k); return e === null ? null : e - 1; }
+  if (openAt(t, k)) { const e = forwardSexp(t, cls, k); return e === null ? null : e - 1; }
   return backwardSexp(t, cls, k + 1);
 }
 
+/* ---------- Lisp brackets: where a position stands, and whether an edit keeps the brackets balanced ---------- */
+const isOpen = (c: string) => c === '(' || c === '[' || c === '{';
+/* The string that holds the character at K, as [START, END, CLOSED]: START its opening quote, END past its closing
+   one (the text's end when it has none, CLOSED #f). A run of string classes can hold more than one string ("a""b"),
+   so the run is read from its start, string by string, as the lexer reads it. */
+function stringAt(t: EdText, cls: ArrayLike<number>, k: number): [number, number, boolean] | null {
+  const n = t.length;
+  if (k < 0 || k >= n || !inStr(cls[k])) return null;
+  let s = k; while (s > 0 && inStr(cls[s - 1])) s--;
+  while (s <= k) {
+    let j = s + 1, closed = false;
+    while (j < n) { const c = t.charCodeAt(j); if (c === 92) { j += 2; continue; } j++; if (c === 34) { closed = true; break; } }
+    j = Math.min(j, n);
+    if (k < j) return [s, j, closed];
+    s = j;
+  }
+  return null;
+}
+/* Whether position P (between characters) is inside a string: after its opening quote, up to its closing one. */
+function inStringAt(t: EdText, cls: ArrayLike<number>, p: number) { const r = stringAt(t, cls, p - 1); return !!r && (p < r[1] || !r[2]); }
+/* Whether position P is inside a comment: a ; comment up to its line's end, a #| |# or a #; datum. */
+function inCommentAt(t: EdText, cls: ArrayLike<number>, p: number) {
+  const n = t.length;
+  if (p <= 0 || cls[p - 1] !== C.CMT) return false;
+  if (p < n && cls[p] === C.CMT) return true;
+  if (p < n && t.charAt(p) !== '\n') return false;
+  let s = p - 1; while (s > 0 && cls[s - 1] === C.CMT) s--;
+  return t.charAt(s) === ';';
+}
+/* Whether the character at K is a backslash that escapes the one after it, in code or in a string: the run of
+   backslashes it ends is odd, as the lexer pairs them (#\\( is the character \ before a real bracket). */
+function escapingAt(t: EdText, cls: ArrayLike<number>, k: number) {
+  if (k < 0 || k + 1 >= t.length || t.charCodeAt(k) !== 92 || cls[k] === C.CMT) return false;
+  let j = k; while (j > 0 && t.charCodeAt(j - 1) === 92 && cls[j - 1] !== C.CMT) j--;
+  return (k - j) % 2 === 0;
+}
+/* Forward out of the list around P: the position after its closing bracket, or null at top level. */
+function upListForward(t: EdText, cls: ArrayLike<number>, p: number) {
+  let d = 0;
+  for (let k = p, n = t.length; k < n; k++) if (cls[k] === C.PAR) { if (isOpen(t.charAt(k))) d++; else if (d-- === 0) return k + 1; }
+  return null;
+}
+/* Forward into the next list after P: the position after its opening bracket, or null when a closing bracket or
+   the text's end comes first. */
+function downList(t: EdText, cls: ArrayLike<number>, p: number) {
+  for (let k = p, n = t.length; k < n; k++) if (cls[k] === C.PAR) return isOpen(t.charAt(k)) ? k + 1 : null;
+  return null;
+}
+/* Backward into the list before P: the position before its closing bracket, or null when an opening bracket or the
+   text's start comes first. */
+function backwardDownList(t: EdText, cls: ArrayLike<number>, p: number) {
+  for (let k = p - 1; k >= 0; k--) if (cls[k] === C.PAR) return isOpen(t.charAt(k)) ? null : k;
+  return null;
+}
+/* The start of the next list after P, at P's depth, or null when the list around P closes first. */
+function nextListStart(t: EdText, cls: ArrayLike<number>, p: number) {
+  for (let k = p, n = t.length; k < n; k++) if (cls[k] === C.PAR) return isOpen(t.charAt(k)) ? k : null;
+  return null;
+}
+/* The end of the last list before P, at P's depth, or null when the list around P opens first. */
+function prevListEnd(t: EdText, cls: ArrayLike<number>, p: number) {
+  for (let k = p - 1; k >= 0; k--) if (cls[k] === C.PAR) return isOpen(t.charAt(k)) ? null : k + 1;
+  return null;
+}
+/* A top-level form starts with a bracket in column 0, as Emacs's open-paren-in-column-0 convention has it. */
+const defunAt = (t: EdText, cls: ArrayLike<number>, ls: number) => ls < t.length && isOpen(t.charAt(ls)) && cls[ls] === C.PAR;
+/* The line start of the last top-level form starting at or before P, or -1. */
+function defunBefore(t: EdText, cls: ArrayLike<number>, p: number) {
+  for (let ls = bol(t, Math.min(p, t.length)); ; ls = bol(t, ls - 1)) { if (defunAt(t, cls, ls)) return ls; if (ls === 0) return -1; }
+}
+/* The line start of the first top-level form starting after P, or -1. */
+function defunAfter(t: EdText, cls: ArrayLike<number>, p: number) {
+  const n = t.length;
+  for (let ls = eol(t, p) + 1; ls < n; ls = eol(t, ls) + 1) if (defunAt(t, cls, ls)) return ls;
+  return -1;
+}
+/* Whether the Lisp text S is balanced: its brackets never close more than they opened and end closed, and no
+   string, #| comment or #; datum runs on to its end. With CLOSED, S is a piece of a larger text that ends at a
+   list's closing bracket, so that bracket must still be read as one: a ; comment open at the piece's end would run
+   on past it, through the line's rest outside the piece. */
+function balancedLisp(s: string, closed = false, dialect = 'scheme') {
+  const info = { dirty: false }, cls = lex(s, info, dialect);
+  let d = 0;
+  for (let k = 0; k < s.length; k++) if (cls[k] === C.PAR) { if (isOpen(s[k])) d++; else if (--d < 0) return false; }
+  return d === 0 && !info.dirty && (!closed || cls[s.length - 1] === C.PAR);
+}
+/* Whether S..E of the text T, whose classes are CLS (the buffer's own lex), is balanced, read off CLS with no lexing.
+   S is where the lexer is in its first state (the text's start or a bracket classed as one); E is a bracket classed
+   as one, the position after one, or the text's end. Before a bracket or after one nothing is left open; at the
+   text's end only a string, a #| comment or a #; still waiting can be, so the last of those is lexed again. */
+function balancedRange(t: EdText, cls: ArrayLike<number>, s: number, e: number, dialect = 'scheme') {
+  let d = 0;
+  for (let k = s; k < e; k++) if (cls[k] === C.PAR) { if (openAt(t, k)) d++; else if (--d < 0) return false; }
+  if (d !== 0 || e < t.length) return d === 0;
+  let k = e - 1; while (k >= s && isWS(t.charAt(k))) k--;
+  if (k < s || (!inStr(cls[k]) && cls[k] !== C.CMT)) return true;
+  if (inStr(cls[k])) { const r = stringAt(t, cls, k); return !!r && r[2] && k === r[1] - 1; }
+  let c = k; while (c > s && cls[c - 1] === C.CMT) c--;
+  return balancedLisp(t.slice(c, e), false, dialect);
+}
+/* The span of text an edit of FROM..TO is judged on, as [START, END], or null when that text was not balanced to
+   begin with (a buffer being repaired, which is edited as typed). The span is first the text from the last line
+   that starts with a bracket at or before FROM to the next one after TO, which is one top-level form or one entry of
+   a list written in column 0. When that is not balanced, and the whole text is, the span is the innermost list
+   around FROM that holds TO before its closing bracket, or at top level the whole text. Each is judged on the
+   buffer's classes, with no lexing. */
+function balanceSpan(t: EdText, cls: ArrayLike<number>, from: number, to: number, dialect = 'scheme'): [number, number] | null {
+  const n = t.length, s = Math.max(0, defunBefore(t, cls, from)), a = defunAfter(t, cls, to), e = a < 0 ? n : a;
+  if (balancedRange(t, cls, s, e, dialect)) return [s, e];
+  if (!balancedRange(t, cls, 0, n, dialect)) return null;
+  for (let o = upList(t, cls, from); o !== null; o = upList(t, cls, o)) {
+    const z = forwardSexp(t, cls, o);
+    if (z !== null && to < z) return [o, z];
+  }
+  return [0, n];
+}
+/* Whether replacing FROM..TO of the text T (classes CLS) with TEXT leaves the span SPAN (from balanceSpan)
+   balanced. Only the text around the edit is lexed: from the bracket before FROM to the one after TO (or the span's
+   ends), where the lexer is in its first state. The edit keeps the span balanced when that piece, lexed with TEXT
+   in place, leaves nothing open, ends with the same bracket, changes the depth by as much as before and never goes
+   lower than before: the text outside it then lexes as before, at the same depths. Anything else (a #; that takes
+   the next datum, an edit refused) is judged on the whole span, lexed again; a span that ends at a list's closing
+   bracket (the innermost list around the edit) must still end with that bracket, else a ; comment opened in the
+   span runs on past it (typing ) between the # and ; of a #; datum: #); comments out the line's rest). */
+function keepsBalance(t: EdText, cls: ArrayLike<number>, span: [number, number], from: number, to: number, text: string, dialect = 'scheme') {
+  const [s, e] = span;
+  let a = from; while (a > s && cls[a - 1] !== C.PAR) a--;
+  let z = to; while (z < e && cls[z] !== C.PAR) z++;
+  const bracket = z < e; if (bracket) z++;
+  let d = 0, low = 0;
+  for (let k = a; k < z; k++) if (cls[k] === C.PAR) { d += isOpen(t.charAt(k)) ? 1 : -1; low = Math.min(low, d); }
+  const piece = t.slice(a, from) + text + t.slice(to, z), info = { dirty: false }, pc = lex(piece, info, dialect);
+  let nd = 0, nlow = 0;
+  for (let k = 0; k < piece.length; k++) if (pc[k] === C.PAR) { nd += isOpen(piece[k]) ? 1 : -1; nlow = Math.min(nlow, nd); }
+  if (!info.dirty && nd === d && nlow >= low && (!bracket || pc[piece.length - 1] === C.PAR)) return true;
+  return balancedLisp(t.slice(s, from) + text + t.slice(to, e), e < t.length && cls[e - 1] === C.PAR, dialect);
+}
+
 /* ---------- Lisp indentation ---------- */
-const BODY: Record<string, number> = { lambda: 1, let: 1, 'let*': 1, letrec: 1, 'letrec*': 1, 'named-lambda': 1, when: 1, unless: 1, while: 1, until: 1, if: 2, dolist: 1, dotimes: 1,
-  'condition-case': 2, 'unwind-protect': 1, catch: 1, 'with-current-buffer': 1, 'save-excursion': 0, begin: 0, 'ignore-errors': 0, do: 2,
-  parameterize: 1, guard: 1, 'let-values': 1, receive: 2, 'syntax-rules': 1, 'define-record-type': 2, 'when-let': 1, 'if-let': 1, 'and-let*': 1,
-  'define-syntax': 1, 'define-macro': 1, 'call/ec': 0, 'dynamic-wind': 0, 'let-syntax': 1, case: 1 };
-function lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number) {
-  if (ls > 0 && inStr(cls[ls - 1]) && inStr(cls[ls])) return null;
+/* Emacs's calculate-lisp-indent with scheme-mode's scheme-indent-function or emacs-lisp-mode's lisp-indent-function
+   (Emacs 31). A form's method is how many of its arguments are distinguished (indented by 4 on lines of their own;
+   the body after them by 2), or defun (the body by 2), or let (Scheme's: a named let has two). A head with no method
+   lines its arguments up under the first one, or under the first sexp of the line before. SCHEME is scheme.el's table
+   (with its MIT Scheme forms, on by default, but not the -components ones) and the forms Edwin's own Scheme defines,
+   given the method of their Emacs Lisp namesakes; ELISP is the declare forms of the macros Emacs and the owner's
+   configuration use. In Scheme a head of more than three characters that starts with def and has no method is a
+   defun, as scheme-mode has it; Emacs Lisp no longer has that rule. */
+type IndentMethod = number | 'defun' | 'let';
+const SCHEME_INDENT: Record<string, IndentMethod> = {
+  begin: 0, case: 1, delay: 0, do: 2, lambda: 1, let: 'let', 'let*': 1, letrec: 1, 'let-values': 1, 'let*-values': 1, 'and-let*': 1,
+  sequence: 0, 'let-syntax': 1, 'letrec-syntax': 1, 'syntax-rules': 'defun', 'syntax-case': 2, 'with-syntax': 1, library: 1, 'eval-when': 1,
+  'call-with-input-file': 1, 'call-with-port': 1, 'with-input-from-file': 1, 'with-input-from-port': 1, 'call-with-output-file': 1,
+  'with-output-to-file': 1, 'with-output-to-port': 1, 'call-with-values': 1, 'dynamic-wind': 3, when: 1, unless: 1, 'letrec*': 1,
+  parameterize: 1, 'define-values': 1, 'define-record-type': 1, 'define-library': 1, guard: 1, receive: 2, 'test-group': 1,
+  'test-group-with-cleanup': 1, match: 1, 'match-lambda': 0, 'match-lambda*': 0, 'match-let': 'let', 'match-let*': 1, 'match-letrec': 1,
+  'opt-lambda': 1, 'opt*-lambda': 1, 'let-optionals': 2, 'let-optionals*': 2, 'check-case': 1, 'fluid-let': 1, 'in-package': 1,
+  'local-declare': 1, macro: 1, 'make-environment': 0, 'named-lambda': 1, 'using-syntax': 1, 'with-input-from-string': 1,
+  'with-output-to-string': 0, 'with-values': 1, 'syntax-table-define': 2, 'list-transform-positive': 1, 'list-transform-negative': 1,
+  'list-search-positive': 1, 'list-search-negative': 1,
+  while: 1, dolist: 1, dotimes: 1, 'save-excursion': 0, 'with-current-buffer': 1, 'with-inhibit-read-only': 0, 'ignore-errors': 0,
+  'with-mutex': 1, 'with-timeout': 1, 'on-server': 0, 'on-frames': 0, 'gptel-make-preset': 1, 'evil--bind': 1, 'evil-define-key': 'defun', 'evil-define-command': 'defun',
+  'evil-define-motion': 'defun', 'evil-define-operator': 'defun', 'evil-define-text-object': 'defun' };
+const ELISP_INDENT: Record<string, IndentMethod> = {
+  autoload: 'defun', progn: 0, defvar: 'defun', defalias: 'defun', defvaralias: 'defun', defconst: 'defun', prog1: 1, prog2: 2,
+  'save-excursion': 0, 'save-restriction': 0, 'save-current-buffer': 0, 'save-match-data': 0, 'save-window-excursion': 0,
+  let: 1, 'let*': 1, while: 1, if: 2, catch: 1, 'condition-case': 2, 'unwind-protect': 1, lambda: 'defun', defun: 2, defmacro: 2,
+  defsubst: 2, defcustom: 'defun', defface: 'defun', defgroup: 'defun', 'defvar-local': 'defun', 'defvar-keymap': 1,
+  'define-minor-mode': 'defun', 'define-derived-mode': 'defun', 'define-globalized-minor-mode': 'defun', 'define-advice': 2,
+  'define-inline': 'defun', defclass: 'defun', when: 1, unless: 1, dolist: 1, dotimes: 1, 'dolist-with-progress-reporter': 2,
+  'with-current-buffer': 1, 'with-temp-buffer': 0, 'with-temp-file': 1, 'with-output-to-string': 0, 'with-output-to-temp-buffer': 1,
+  'with-eval-after-load': 1, 'eval-after-load': 1, 'eval-and-compile': 0, 'with-selected-window': 1, 'with-selected-frame': 1,
+  'with-demoted-errors': 1, 'with-no-warnings': 0, 'with-suppressed-warnings': 1, 'with-silent-modifications': 0, 'with-syntax-table': 1,
+  'with-temp-message': 1, 'with-timeout': 1, 'with-local-quit': 0, 'with-help-window': 1, 'with-memoization': 1, 'with-mutex': 1,
+  'ignore-errors': 0, 'ignore-error': 1, 'handler-bind': 1, 'when-let': 1, 'when-let*': 1, 'if-let': 2, 'if-let*': 2, 'and-let*': 1,
+  'while-let': 1, 'named-let': 2, letrec: 1, dlet: 1, 'let-alist': 1, pcase: 1, 'pcase-exhaustive': 1, 'pcase-let': 1, 'pcase-let*': 1,
+  'pcase-dolist': 1, 'seq-doseq': 1, 'seq-let': 2, 'thread-first': 0, 'thread-last': 0, 'cl-defun': 2, 'cl-defmacro': 2, 'cl-defsubst': 2,
+  'cl-defmethod': 'defun', 'cl-defgeneric': 2, 'cl-defstruct': 1, 'cl-flet': 1, 'cl-labels': 1, 'cl-macrolet': 1, 'cl-letf': 1,
+  'cl-letf*': 1, 'cl-case': 1, 'cl-ecase': 1, 'cl-block': 1, 'cl-dolist': 1, 'cl-dotimes': 1, 'cl-destructuring-bind': 2,
+  'cl-multiple-value-bind': 2, 'ert-deftest': 2, 'use-package': 'defun', 'evil-define-key': 'defun', 'evil-define-key*': 'defun',
+  'evil-define-command': 'defun', 'evil-define-motion': 'defun', 'evil-define-operator': 'defun', 'evil-define-text-object': 'defun',
+  'transient-define-prefix': 'defun', 'transient-define-suffix': 'defun', 'transient-define-infix': 'defun',
+  'transient-define-argument': 'defun', 'general-def': 'defun', 'evil-with-state': 'defun', 'gptel-make-openai': 1,
+  'gptel-make-preset': 1, 'org-with-remote-undo': 1 };
+/* Common Lisp's forms as Emacs 31's lisp-mode indents them (common-lisp-indent-function, cl-indent.el), each spec
+   reduced to its number of distinguished arguments: cl-indent puts each of those at +4 and the first body form at +2,
+   and the rest under the line before. cond's spec, (&rest (&whole 2 &rest 1)), is 0 here: its first clause at +2 and
+   the rest under the line before. ignore-errors has no spec of cl-indent's own: Emacs takes its Emacs Lisp indent
+   property, 0. if's spec, (&rest nil), puts every argument under the line before, as no entry does. A head with no
+   entry that starts with def is a defun (two: the name and the lambda list), one that starts with with-, without- or
+   do- has one. CL_INNER names the forms whose subforms are defun-like in their turn: a local function of flet, labels
+   and macrolet (in its first argument's list) and a clause of handler-case and restart-case (each argument after the
+   first), each with one distinguished argument (its lambda list). CL_LAMBDA names the forms whose spec has &lambda,
+   by the argument that is a lambda list (defmethod's comes after its qualifiers). CL_FIRST names the forms whose
+   spec gives their first argument an offset of its own, not 4: unwind-protect's (5 &body), and (&whole 6 ...) or 6
+   for multiple-value-bind's and defclass's first argument and the forms whose spec is theirs. CL_TAGS names the forms
+   whose later arguments are a tagbody (lisp-indent-tagbody), by the index of the first and the offset of a statement:
+   tagbody's from the first argument, prog's and prog*'s after the lambda list, each statement at +3; do's and do*'s
+   after the end test (lisp-indent-do), each statement at +2; a tag, a line that starts with a symbol or word
+   character, at +1 in all of them. */
+const CL_INDENT: Record<string, number> = {
+  block: 1, case: 1, ccase: 1, ecase: 1, typecase: 1, etypecase: 1, ctypecase: 1, catch: 1, cond: 0, defvar: 1,
+  defconstant: 1, defparameter: 1, defclass: 2, 'define-condition': 2, 'define-modify-macro': 2, defsetf: 3, defun: 2,
+  defgeneric: 2, defmethod: 2, 'define-setf-method': 2, 'define-setf-expander': 2, defmacro: 2, defsubst: 2, deftype: 2,
+  defpackage: 1, defstruct: 1, 'destructuring-bind': 2, do: 2, 'do*': 2, dolist: 1, dotimes: 1, 'eval-when': 1, flet: 1,
+  labels: 1, macrolet: 1, 'handler-case': 1, 'restart-case': 1, 'ignore-errors': 0, lambda: 1, let: 1, 'let*': 1,
+  'handler-bind': 1, 'restart-bind': 1, 'symbol-macrolet': 1, locally: 1, ':method': 1, 'multiple-value-bind': 2,
+  'multiple-value-call': 1, 'multiple-value-prog1': 1, 'multiple-value-setq': 1, 'pprint-logical-block': 1,
+  'print-unreadable-object': 1, prog: 1, 'prog*': 1, prog1: 1, prog2: 2, progn: 0, progv: 2, return: 0, 'return-from': 1,
+  throw: 1, unless: 1, 'unwind-protect': 1, when: 1, 'with-accessors': 2, 'with-condition-restarts': 2,
+  'with-compilation-unit': 1, 'with-output-to-string': 1, 'with-slots': 2, 'with-standard-io-syntax': 0 };
+const CL_INNER: Record<string, [depth: number, from: number, to: number]> = {
+  flet: [2, 1, 1], labels: [2, 1, 1], macrolet: [2, 1, 1], 'handler-case': [1, 2, Infinity], 'restart-case': [1, 2, Infinity] };
+const CL_LAMBDA: Record<string, number> = {
+  defun: 2, defmacro: 2, defgeneric: 2, defsubst: 2, deftype: 2, 'define-setf-method': 2, 'define-setf-expander': 2,
+  'define-modify-macro': 2, defsetf: 2, lambda: 1, ':method': 1, prog: 1, 'prog*': 1, 'with-compilation-unit': 1 };
+const CL_FIRST: Record<string, number> = {
+  'unwind-protect': 5, 'multiple-value-bind': 6, 'destructuring-bind': 6, 'with-slots': 6, 'with-accessors': 6,
+  'with-condition-restarts': 6, defclass: 6, 'define-condition': 6 };
+const CL_TAGS: Record<string, [from: number, statement: number]> = { tagbody: [1, 3], prog: [2, 3], 'prog*': [2, 3], do: [3, 2], 'do*': [3, 2] };
+/* A tagbody tag: a line that starts with a symbol or word character, as lisp-mode's syntax table has them. */
+const CL_TAG = /^[\p{L}\p{N}_\-+*/<>=!?$%&~^:@.]/u;
+/* A lambda-list keyword, as cl-indent's lisp-indent-lambda-list-keywords-regexp (case folded, as Emacs searches):
+   anywhere in a text, and at the start of one. */
+const LAMBDA_WORD = '&(?:optional|rest|key|allow-other-keys|aux|whole|body|environment)(?:[ \\t]|$)';
+const LAMBDA_KEY = new RegExp(LAMBDA_WORD, 'gim'), LAMBDA_LEAD = new RegExp('^' + LAMBDA_WORD, 'i');
+/* Clojure's forms as clojure-mode 5.23 indents them (clojure-indent-function, its define-clojure-indent table in the
+   legacy form its backtracking engine reads): N, N special arguments at +4 and the body at +2; defn, the body at +2;
+   a list, a spec for each argument (the last for the rest), a nested list a spec for the forms inside that argument. */
+type CljSpec = number | 'defn' | null | CljSpec[];
+const CLJ_INDENT: Record<string, CljSpec> = {
+  ns: 1, fn: 'defn', def: 'defn', defn: 'defn', 'bound-fn': 'defn', if: 1, 'if-not': 1, case: 1, cond: 0, condp: 2,
+  'cond->': 1, 'cond->>': 1, when: 1, while: 1, 'when-not': 1, 'when-first': 1, do: 0, delay: 0, future: 0, comment: 0,
+  doto: 1, locking: 1, proxy: [2, ['defn']], 'as->': 2, fdef: 1, reify: ['defn', ['defn']], deftype: [2, ['defn']],
+  defrecord: [2, ['defn']], defprotocol: [1, ['defn']], definterface: [1, ['defn']], extend: 1, 'extend-protocol': [1, 'defn'],
+  'extend-type': [1, 'defn'], specify: [1, 'defn'], 'specify!': [1, 'defn'], try: 0, catch: 2, finally: 0, let: 1,
+  letfn: [1, [['defn']], null], binding: 1, loop: 1, for: 1, doseq: 1, dotimes: 1, 'when-let': 1, 'if-let': 1, 'when-some': 1,
+  'if-some': 1, 'this-as': 1, defmethod: 'defn', testing: 1, deftest: 'defn', are: 2, 'use-fixtures': 'defn', async: 1,
+  run: 'defn', 'run*': 'defn', fresh: 'defn', 'alt!': 0, 'alt!!': 0, go: 0, 'go-loop': 1, thread: 0 };
+const own = <T,>(o: Record<string, T>, k: string) => Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined;
+/* clojure--get-indent-method: NAME's spec, or that of its part after a / (str/join), or that of if, when, let or
+   while for a name that goes on from one of them with a symbol character (if-let*, when-foo). */
+function cljMethod(name: string): CljSpec | undefined {
+  let m = own(CLJ_INDENT, name);
+  if (m === undefined && name.includes('/')) m = own(CLJ_INDENT, name.slice(name.lastIndexOf('/') + 1));
+  if (m === undefined) { const w = /^(if|when|let|while)[^\p{L}\p{N}]/u.exec(name); if (w) m = own(CLJ_INDENT, w[1]); }
+  return m;
+}
+/* Whether the text from FROM to P on P's line is blanks only. */
+function blankTo(t: EdText, from: number, p: number) { for (let k = from; k < p; k++) { const c = t.charAt(k); if (c !== ' ' && c !== '\t') return false; } return true; }
+/* The first sexp that starts on P's line, before P: Emacs parses the line from its start, so it may be inside a
+   list that line closes. A string the line starts inside is passed over. */
+function firstSexpOnLine(t: EdText, cls: ArrayLike<number>, p: number) {
+  let k = bol(t, p);
+  if (k > 0 && inStr(cls[k - 1]) && inStr(cls[k])) while (k < p && inStr(cls[k])) k++;
+  for (; k < p; k++) {
+    const c = t.charAt(k);
+    if (c === ' ' || c === '\t' || cls[k] === C.CMT || (cls[k] === C.PAR && !openAt(t, k))) continue;
+    break;
+  }
+  return k;
+}
+/* The number of sexps from P that end before the line that starts at LS, counted up to MAX. */
+function sexpsBefore(t: EdText, cls: ArrayLike<number>, p: number, ls: number, max: number) {
+  let n = 0;
+  while (n < max) { const e = forwardSexp(t, cls, p); if (e === null || e > ls || e <= p) break; n++; p = e; }
+  return n;
+}
+/* The head of the list that opens at OPEN, as [START, END, NAME], NAME past its prefix characters (' ` , @ #),
+   which Emacs passes over to read it, or null for an empty list. */
+function listHead(t: EdText, cls: ArrayLike<number>, open: number): [number, number, string] | null {
+  const fe = forwardSexp(t, cls, open + 1); if (fe === null) return null;
+  const f = backwardSexp(t, cls, fe)!;
+  let h = f; while (h < fe && (cls[h] === C.QUO || t.charAt(h) === '#')) h++;
+  return [f, fe, t.slice(h, fe)];
+}
+/* The column for the line that starts at LS in a Lisp text, or null to leave it: it starts in a string or a
+   comment over lines (#| |#, a #; datum), or with ;;; (Emacs leaves those). DIALECT is the text's (lispDialect's):
+   Scheme and Emacs Lisp as Emacs's calculate-lisp-indent with scheme-mode's scheme-indent-function or
+   emacs-lisp-mode's lisp-indent-function, Common Lisp with lisp-mode's common-lisp-indent-function, Clojure with
+   clojure-mode's clojure-indent-function. */
+function lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect = 'scheme') {
+  if (ls > 0 && (inStr(cls[ls - 1]) || cls[ls - 1] === C.CMT) && (inStr(cls[ls]) || cls[ls] === C.CMT)) return null;
+  let ie = ls; while (ie < t.length && (t.charAt(ie) === ' ' || t.charAt(ie) === '\t')) ie++;
+  if (t.charAt(ie) === ';' && t.charAt(ie + 1) === ';' && t.charAt(ie + 2) === ';') return null;
   const open = upList(t, cls, ls);
   if (open === null) return 0;
-  const oc = column(t, open), le = eol(t, open);
-  let k = open + 1;
-  if (k >= le || t.charAt(k) === '(' || t.charAt(k) === '"' || t.charAt(k) === ';' || cls[k] === C.QUO) return oc + 1;
-  let j = k; while (j < t.length && !isDelim(t.charAt(j))) j++;
-  const head = t.slice(k, j);
-  let spec = BODY[head];
-  if (spec === undefined && /^(def|evil-define-(motion|operator|text-object|command)$)/.test(head)) spec = 0;
-  if (spec !== undefined) {
-    let n = 0, p = j;
-    /* Stop when a sexp makes no progress (a stray delimiter): the original looped forever there. */
-    for (;;) { const e = forwardSexp(t, cls, p); if (e === null || e > ls || e <= p) break; n++; p = e; }
-    return n < spec ? oc + 4 : oc + 2;
+  const oc = column(t, open);
+  /* The last whole sexp before the line; none: under the open paren's next character. */
+  const last = backwardSexp(t, cls, ls);
+  if (last === null || last <= open) return oc + 1;
+  const fe = forwardSexp(t, cls, open + 1)!, f = backwardSexp(t, cls, fe)!;
+  const fLine = last < eol(t, f) + 1;
+  /* The head past its prefix characters (' ` , @ #), which Emacs passes over to read it. */
+  let h = f; while (h < fe && (cls[h] === C.QUO || t.charAt(h) === '#')) h++;
+  const fc = t.charAt(h);
+  /* normal-indent: on the head's line under the first argument, but under the head when it is alone there or the
+     open paren is followed by a blank; on later lines under the line before's first sexp. */
+  let normal: number;
+  if (!fLine) normal = column(t, firstSexpOnLine(t, cls, last));
+  else if (f === last || /\s/.test(t.charAt(open + 1))) normal = column(t, f);
+  else normal = column(t, backwardSexp(t, cls, forwardSexp(t, cls, fe)!)!);
+  if (dialect === 'clojure') return cljIndentFor(t, cls, ls, open, oc, f, fe, normal);
+  /* The head is no symbol (a list, a vector, a string): under it, or under the line before's first sexp; in Common
+     Lisp under it past its prefix (cl-indent puts the line after (#(a) at 2, after (#'(a) at 3), and the lists around
+     may still decide (a lambda list that starts with a specialized parameter). */
+  if (fc === '(' || fc === '[' || fc === '"') {
+    const under = column(t, fLine ? (dialect === 'cl' ? h : f) : firstSexpOnLine(t, cls, last));
+    return dialect === 'cl' ? clIndentFor(t, cls, ls, open, oc, under) : under;
   }
-  let a = j; while (a < le && (t.charAt(a) === ' ' || t.charAt(a) === '\t')) a++;
-  return a < le && t.charAt(a) !== ';' ? column(t, a) : oc + 1;
+  if (dialect === 'cl') return clIndentFor(t, cls, ls, open, oc, normal);
+  const head = t.slice(h, fe), elisp = dialect === 'elisp', table = elisp ? ELISP_INDENT : SCHEME_INDENT;
+  let method: IndentMethod | undefined = own(table, head);
+  if (method === undefined && !elisp && head.length > 3 && head.startsWith('def')) method = 'defun';
+  if (method === 'let') {
+    let a = fe; while (t.charAt(a) === ' ' || t.charAt(a) === '\t') a++;
+    method = /[-a-zA-Z0-9+*/?!@$%^&_:~]/.test(t.charAt(a)) ? 2 : 1;
+  }
+  let want: number | null = null;
+  if (method === 'defun') { if (last < eol(t, open) + 1) want = oc + 2; }
+  else if (typeof method === 'number') {
+    /* The arguments that start before the line, counted up to one past the distinguished ones. */
+    const n = sexpsBefore(t, cls, fe, ls, method + 1), count = method - n;
+    if (count > 0) want = n <= 1 ? oc + 4 : normal;
+    else if (count === 0 && (method === 0 || oc + 2 <= normal)) want = oc + 2;
+    else want = normal;
+  }
+  if (want !== null) return want;
+  /* A line that starts with a keyword goes under the keyword that starts the line before, as Emacs does. */
+  if (t.charAt(ie) === ':') {
+    let p = last;
+    while (!blankTo(t, bol(t, p), p) && !blankTo(t, open + 1, p)) { const q = backwardSexp(t, cls, p); if (q === null || q <= open) break; p = q; }
+    if (p > f && t.charAt(p) === ':') return column(t, p);
+  }
+  return normal;
+}
+/* common-lisp-indent-function, its specs reduced to CL_INDENT, CL_INNER, CL_LAMBDA, CL_FIRST and CL_TAGS. A line
+   directly in a loop goes at +6 in an extended loop (one whose first argument starts with a keyword or a word
+   character, or that has none) and at +1 in a simple one. Else, walking out from the list around the line (OPEN, at
+   column OC) through up to three lists, the first that decides gives the column. A list quoted with ' or written #(
+   holds data: its elements go under the first. A head of its own (its package prefix dropped, cl:when as when) with
+   N distinguished arguments puts an argument at +4 (the first at CL_FIRST's offset where it has one) while there are
+   no more than N before the line (the head counted), the first body form at +2 and the rest at NORMAL, or a line in
+   the tagbody of a CL_TAGS head at its tag or statement offset; around an inner list it gives NORMAL, but for the subforms
+   CL_INNER names, which are defun-like, and for a lambda list: the argument CL_LAMBDA names, or the first argument
+   of a CL_INNER subform. A def head of no entry counts only if nothing around it decides. A method's qualifiers
+   (defmethod foo :around ...), the atoms after its name, are distinguished arguments of their own. */
+function clIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: number, oc: number, normal: number) {
+  const rule = (o: number, fe: number, method: number, first = 4) => {
+    const n = 1 + sexpsBefore(t, cls, fe, ls, method + 1);
+    return n <= method ? column(t, o) + (n === 1 ? first : 4) : n === method + 1 ? column(t, o) + 2 : normal;
+  };
+  /* lisp-indent-tagbody, for the line that is the Nth element of the list at O: a tag at +1, a statement at +STATEMENT. */
+  const tagbody = (o: number, statement: number) => {
+    let ie = ls; while (t.charAt(ie) === ' ' || t.charAt(ie) === '\t') ie++;
+    return column(t, o) + (CL_TAG.test(t.slice(ie, ie + 1)) ? 1 : statement);
+  };
+  /* The index of the element of the list at O that starts at X, the head 0. */
+  const index = (o: number, x: number) => {
+    let k = 0; for (let p = o + 1, e = forwardSexp(t, cls, p); e !== null && e <= x; p = e, e = forwardSexp(t, cls, p)) k++;
+    return k;
+  };
+  /* The number of qualifiers of the defmethod whose head ends at FE: the sexps after its name up to a list. */
+  const qualifiers = (fe: number) => {
+    let p = forwardSexp(t, cls, fe) ?? fe, k = 0;
+    for (let e = forwardSexp(t, cls, p); e !== null && e > p && t.charAt(backwardSexp(t, cls, e)!) !== '('; e = forwardSexp(t, cls, p)) { k++; p = e; }
+    return k;
+  };
+  /* lisp-indent-lambda-list, for the line in the lambda list at OPEN: one that starts with a lambda-list keyword
+     goes under the first parameter, any other at the last keyword before it + 2, or under the first parameter. */
+  const lambdaList = () => {
+    let ie = ls; while (t.charAt(ie) === ' ' || t.charAt(ie) === '\t') ie++;
+    if (LAMBDA_LEAD.test(t.slice(ie, eol(t, ie)))) return oc + 1;
+    let col = oc + 1;
+    for (const m of t.slice(open, ls - 1).matchAll(LAMBDA_KEY)) col = column(t, open + m.index) + 2;
+    return col;
+  };
+  let tentative: number | null = null, grand = open, child = open, o: number | null = open;
+  for (let depth = 0; o !== null && depth < 3; depth++, grand = child, child = o, o = upList(t, cls, o)) {
+    const q = o > 0 ? t.charAt(o - 1) : '';
+    if ((q === "'" && (o < 2 || t.charAt(o - 2) !== '#')) || q === '#') return oc + 1;
+    const hd = listHead(t, cls, o);
+    if (!hd || /^[(["]/.test(t.charAt(hd[0]))) continue;
+    if (depth === 0 && hd[0] === o + 1 && t.slice(hd[0], hd[1]).toLowerCase() === 'loop') {
+      const e2 = forwardSexp(t, cls, hd[1]);
+      const extended = e2 === null || e2 <= hd[1] || /[:\p{L}\p{N}]/u.test(t.charAt(backwardSexp(t, cls, e2)!));
+      return oc + (extended ? 6 : 1);
+    }
+    let name = hd[2].toLowerCase(); const colon = name.lastIndexOf(':');
+    if (colon > 0) name = name.slice(colon + 1);
+    let method = own(CL_INDENT, name);
+    if (depth === 0) {
+      if (method === undefined) {
+        if (name.startsWith('def')) { tentative = rule(o, hd[1], 2); continue; }
+        if (/^(with|without|do)-/.test(name)) method = 1;
+      } else if (name === 'defmethod') method = 2 + qualifiers(hd[1]);
+      const tags = own(CL_TAGS, name);
+      if (tags && 1 + sexpsBefore(t, cls, hd[1], ls, tags[0]) >= tags[0]) return tagbody(o, tags[1]);
+      if (method !== undefined) return rule(o, hd[1], method, own(CL_FIRST, name));
+      continue;
+    }
+    if (method === undefined) continue;
+    const k = index(o, child);
+    if (depth === 1 && k === (name === 'defmethod' ? 2 + qualifiers(hd[1]) : own(CL_LAMBDA, name))) return lambdaList();
+    const inner = own(CL_INNER, name);
+    if (inner && k >= inner[1] && k <= inner[2]) {
+      if (inner[0] === depth) { const ih = listHead(t, cls, open); return ih ? rule(open, ih[1], 1) : normal; }
+      if (inner[0] + 1 === depth && index(child, grand) === 1) return lambdaList();
+    }
+    return tentative ?? normal;
+  }
+  return tentative ?? normal;
+}
+/* clojure-indent-function: a vector, a map, a set, a reader conditional (#?( #?@( ) or a list whose head is no
+   symbol holds data, its elements under the first; else the head's spec, found by walking out through up to three
+   lists around it (clojure--find-indent-spec-backtracking), decides: N puts the arguments up to the Nth at +4, the
+   next at +2 and the rest at NORMAL; defn puts the body at +2. With no spec a head that starts with def (not
+   default) or with-, after any namespace, takes the body at +2, and any other NORMAL. */
+function cljIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: number, oc: number, f: number, fe: number, normal: number) {
+  const bracket = t.charAt(open);
+  let q = open; while (q > 0 && t.charAt(q - 1) === '@') q--;
+  const reader = q > 1 && t.charAt(q - 1) === '?' && t.charAt(q - 2) === '#';
+  if (bracket === '[' || bracket === '{' || reader || f !== open + 1 || /[(["`~^@;\\,{]/.test(t.charAt(f))) return oc + 1;
+  const name = t.slice(f, fe);
+  let method = cljSpecAt(t, cls, open, name, 0);
+  if (Array.isArray(method)) method = method.length === 1 && typeof method[0] === 'number' ? method[0] : null;
+  if (typeof method === 'number') {
+    const pos = 1 + sexpsBefore(t, cls, fe, ls, method + 2);
+    return pos <= method ? oc + 4 : pos === method + 1 ? oc + 2 : normal;
+  }
+  if (method === 'defn') return oc + 2;
+  if (name[0] !== ':') { const m = /^(?:\S+\/)?(def[a-z]*|with-)/.exec(name); if (m && !m[1].startsWith('default')) return oc + 2; }
+  return normal;
+}
+/* The spec that applies at the list opening at OPEN, its head NAME (null when its first element is no symbol), which
+   is the POSth element of its parent's list when DEPTH > 0: the head's own, or else what the lists around it give
+   for this element, read as clojure-mode does (a spec of one element applies to the list itself, or to every element
+   when it is a list; a longer one to the element at its position, the last element to the rest). */
+function cljSpecAt(t: EdText, cls: ArrayLike<number>, open: number, name: string | null, depth: number, pos = 0): CljSpec | undefined {
+  let method = name ? cljMethod(name) : undefined;
+  if (method === undefined && depth < 3) {
+    const up = upList(t, cls, open);
+    if (up !== null && column(t, open) > 0) {
+      let k = 0, p = up + 1;
+      for (let e = forwardSexp(t, cls, p); e !== null && e <= open; p = e, e = forwardSexp(t, cls, p)) k++;
+      const hd = listHead(t, cls, up);
+      method = cljSpecAt(t, cls, up, hd && !/^[(["{`~^@\\]/.test(t.charAt(hd[0])) ? t.slice(hd[0], hd[1]) : null, depth + 1, k);
+    }
+  }
+  if (typeof method === 'number') method = [method];
+  if (method === 'defn') return pos === 0 ? 'defn' : undefined;
+  if (!Array.isArray(method) || !method.length) return undefined;
+  if (method.length === 1) return pos === 0 || Array.isArray(method[0]) ? method[0] : undefined;
+  return method[Math.min(pos, method.length - 1)];
 }
 function indentLine(b: EdBuffer) {
   const t = b.rope, ls = bol(t, b.pt);
   const cls = lexOf(b)!;
-  const want = lispIndentFor(t, cls, ls);
+  const want = lispIndentFor(t, cls, ls, lispDialect(b) || 'scheme');
   if (want === null) return;
   let ie = ls; while (ie < t.length && (t.charAt(ie) === ' ' || t.charAt(ie) === '\t')) ie++;
   const have = column(t, ie);
@@ -1334,7 +2092,8 @@ const KM = (name: string) => { const v = L.get(name); return v instanceof Keymap
    global. Edwin Scheme has one binding per name, so the variable cannot share the command's name as in
    Emacs: it is NAME without -mode plus -enabled (electric-pair-mode sets electric-pair-enabled),
    unless define-minor-mode names one with :variable. Its keymap, the
-   variable NAME-map, is searched after the Evil state maps and before the major mode's map. A derived
+   variable NAME-map, is searched after the Evil state maps and before the major mode's map. Its own
+   Evil state maps (evil-define-key on the mode) are among the state maps, before the major mode's. A derived
    major mode records its parent: its keymap inherits the parent's, and Evil's per-mode maps of the
    parent apply to it too. */
 const minorModes = new Map<string, EdMinorMode>();
@@ -1456,6 +2215,9 @@ const SENTINEL = '\u0000end-of-keys';
 const queue: EdQueuedKey[] = [];
 let wake: (() => void) | null = null;
 const MINI_RESUME = '\u0000minibuffer-ready';
+const DEFERRED_COMMAND = '\u0000deferred-command';
+const deferredCommands: (() => Promise<void>)[] = [];
+function deferCommand(fn: () => Promise<void>) { deferredCommands.push(fn); wakeUp(); }
 function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
 function feedKey(k: string) {
   queue.push({ k, real: true }); wakeUp();
@@ -1471,9 +2233,9 @@ function unreadKeys(keys: string[], real = false) {
 }
 function pushSentinel(keys: string[]) { queue.unshift(...keys.map(k => ({ k, real: false })), { k: SENTINEL, real: false }); wakeUp(); }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
-function nextKey(opts: { sentinel?: boolean; mini?: EdMini; cancel?: EdPromptCancel; commands: true }): Promise<string | EdQueuedClipboardCommand>;
+function nextKey(opts: { sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands: true }): Promise<string | EdQueuedClipboardCommand>;
 function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; cancel?: EdPromptCancel }): Promise<string>;
-async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; cancel?: EdPromptCancel; commands?: boolean }) {
+async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean }) {
   if (opts?.cancel?.cancelled) quietQuit();
   const replay = globalThis.EdCursors?.read();
   if (replay !== undefined) return replay;
@@ -1481,6 +2243,7 @@ async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; cancel?: EdPr
   for (;;) {
     if (opts?.cancel?.cancelled) quietQuit();
     const sentinel = queue[0]?.k === SENTINEL;
+    if (opts?.topLevel && !queue.length && deferredCommands.length) return DEFERRED_COMMAND;
     // Already queued keys (in particular C-g) precede a ready picker action.
     if (m && (m.done || ((!queue.length || sentinel) && m.action && !m.pending && E.mini === m))) return MINI_RESUME;
     if (queue.length && !(sentinel && m?.action && m.pending)) {
@@ -1865,9 +2628,15 @@ async function callInteractively(cmd: SchemeValue) {
     else if (spec === false || spec === undefined || spec === L.UNSPEC) args = [];
     else args = arr(spec);
   }
+  /* A command that saves first waits for the formatters of format-on-save-mode (src/format.ts); what they
+     came to is said after it. Null, at once, for every other command. */
+  const fos = hooks.formatOnSave ? hooks.formatOnSave(L.cmdName(cmd), args) : null;
+  const said = fos ? await fos : null;
   L.resetOps();
   const r = L.callProc(f, args);
-  return r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;
+  const v = r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;
+  if (said) said();
+  return v;
 }
 /* An operator whose work was done while reading its motion (surround) throws OpDone: not an error. */
 const callInteractively0 = callInteractively;
@@ -2098,6 +2867,7 @@ async function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedC
   try { L.resetOps(); L.runHook('pre-command-hook'); } catch (e) { reportError(e); }
   const layout = windowLayout();
   let failed = false;
+  E.running++;
   try {
     const cursors = globalThis.EdCursors;
     if (clipboard && !clipboard.valid()) quietQuit();
@@ -2110,6 +2880,7 @@ async function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedC
   }
   catch (e) { failed = true; reportError(e); flushReplay(); }
   finally {
+    E.running--;
     if (before.cursorEdits) {
       if (priorCapture) cursorUndoScope.set(b, priorCapture); else cursorUndoScope.delete(b);
     }
@@ -2190,7 +2961,13 @@ async function dispatch(k: string | EdQueuedClipboardCommand, cancel?: EdPromptC
 }
 async function commandLoop() {
   for (;;) {
-    try { const k = await nextKey({ sentinel: true, commands: true }); if (k !== SENTINEL) await dispatch(k); }
+    try {
+      const k = await nextKey({ sentinel: true, topLevel: true, commands: true });
+      if (k === DEFERRED_COMMAND) {
+        E.running++;
+        try { await deferredCommands.shift()!(); } finally { E.running--; }
+      } else if (k !== SENTINEL) await dispatch(k);
+    }
     catch (e) { reportError(e); flushReplay(); }
   }
 }
@@ -2362,14 +3139,22 @@ function computeFlags(b: EdBuffer, opts: EcRenderOpts, from: number, to: number,
   if (opts.current) mark(opts.current[0], opts.current[1], FLAG.MATCH);
   return flags;
 }
+const CLOSER: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
 function parenFlags(b: EdBuffer, cls: ArrayLike<number>, flags: Uint8Array, onChar: boolean | undefined, from: number, to: number) {
   const t = b.rope, p = b.pt, c0 = t.charAt(p);
   let k = -1;
-  if (onChar && (c0 === '(' || c0 === ')') && cls[p] === C.PAR) k = p;
-  else if (p > 0 && t.charAt(p - 1) === ')' && cls[p - 1] === C.PAR) k = p - 1;
-  else if (c0 === '(' && cls[p] === C.PAR) k = p;
+  /* ( ), [ ] and { } are counted as one kind (matchParen), so a pair that does not match, ( with ], shows as a
+     mismatch, as show-paren-mode does. */
+  const close = (c: string) => c === ')' || c === ']' || c === '}';
+  if (onChar && cls[p] === C.PAR) k = p;
+  else if (p > 0 && close(t.charAt(p - 1)) && cls[p - 1] === C.PAR) k = p - 1;
+  else if (!close(c0) && cls[p] === C.PAR) k = p;
   const set = (i: number, f: number) => { if (i >= from && i < to) flags[i - from] |= f; };
-  if (k >= 0) { const o = matchParen(t, cls, k); if (o === null || o === undefined) set(k, FLAG.MISMATCH); else { set(k, FLAG.PAREN); set(o, FLAG.PAREN); } }
+  if (k >= 0) {
+    const o = matchParen(t, cls, k);
+    if (o === null || o === undefined || CLOSER[t.charAt(Math.min(k, o))] !== t.charAt(Math.max(k, o))) set(k, FLAG.MISMATCH);
+    else { set(k, FLAG.PAREN); set(o, FLAG.PAREN); }
+  }
 }
 function spanClass(cls: string, f: number) {
   let cn = cls;
@@ -3227,27 +4012,30 @@ function posOfEl(el: HTMLElement | null, off: number, t: EdText) {
 }
 
 /* The lexer's source, for the worker pool (pool.ts) to lex big buffers off the main thread. */
-const LEX_SOURCE = `const C = ${JSON.stringify(C)}; const KEYWORDS = new Set(${JSON.stringify([...KEYWORDS])});
-const isWS = ${isWS}; const isDelim = ${isDelim}; const inStr = ${inStr};
+const LEX_SOURCE = `const C = ${JSON.stringify(C)};
+const KEYWORDS_OF = Object.create(null), DEFINERS_OF = Object.create(null), KW = ${JSON.stringify(LISP_KEYWORDS)}, DEF = ${JSON.stringify(LISP_DEFINERS)};
+for (const d in KW) { KEYWORDS_OF[d] = new Set(KW[d]); DEFINERS_OF[d] = new Set(DEF[d]); }
+const isWS = ${isWS}; const isDelim = ${isDelim}; const inStr = ${inStr}; const openAt = ${openAt}; const blankAt = ${blankAt};
 ${lex}
 ${markDocstrings}
 ${forwardSexp}
 ${parenDepths}`;
 globalThis.Ed = {
   E, hooks, host, Frame, FrameState, makeFrame, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
-  Marker, shiftMarkers, editText, applyOps, withOrigin, runHookSafely, removeHookEverywhere,
+  Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
   applyCursorEdits,
   setBufferFolds, getBufferFolds,
   applyBackgroundEdit, applyBackgroundEdits,
   resetLocalText, installDiskFile, fileNotice,
   localized, localize, makeLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
-  insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, markDocstrings,
-  forwardSexp, backwardSexp, upList, matchParen, indentLine, lispIndentFor, isLisp, modeFor, MODE_NAMES,
+  insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,
+  forwardSexp, backwardSexp, upList, matchParen, stringAt, inStringAt, inCommentAt, escapingAt, upListForward, downList, backwardDownList,
+  nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   reportError, errorText, quietQuit, QUIET, feedKey, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
-  specCodes, callInteractively, undoStep, redoStep, clearUndo, clearEditLog, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
+  specCodes, callInteractively, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
-  setWindowPreview, displayRoot, requireWindow, runCallback,
+  setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand,
 } satisfies Partial<EdApi> as unknown as EdApi;
 })();

@@ -1635,10 +1635,10 @@ const C = Ed.C, lex = Ed.lex, markDocstrings = Ed.markDocstrings;
 function parenDepths(t: string, cls: Uint8Array | number[], from: number, to: number, depth: number, d?: Uint8Array) {
   const ret = arguments.length > 5;
   d = d || new Uint8Array(t.length);
-  for (let k = from; k < to; k++) if (cls[k] === C.PAR) { if (t.charCodeAt(k) === 40) { d[k] = ((depth % 6) + 6) % 6; depth++; } else { depth--; d[k] = ((depth % 6) + 6) % 6; } }
+  for (let k = from; k < to; k++) if (cls[k] === C.PAR) { const c = t.charCodeAt(k); if (c === 40 || c === 91 || c === 123) { d[k] = ((depth % 6) + 6) % 6; depth++; } else { depth--; d[k] = ((depth % 6) + 6) % 6; } }
   return ret ? depth : d;
 }
-define('lex', (a, ctx) => { const t = ctx.buffer(a.id), cls = markDocstrings(t, lex(t)); return { cls, d: parenDepths(t, cls, 0, t.length, 0) }; });
+define('lex', (a, ctx) => { const t = ctx.buffer(a.id), cls = markDocstrings(t, lex(t, undefined, a.dialect), 0, undefined, 0, a.dialect); return { cls, d: parenDepths(t, cls, 0, t.length, 0) }; });
 /* Matches of a regexp in a buffer, a shard of one, or a text: five numbers per hit (index, line, column, line start, line end). */
 define('grep', (it, ctx) => {
   const t = it.text !== undefined ? it.text : ctx.buffer(it.id), re = new RegExp(ctx.args.source, ctx.args.flags.includes('g') ? ctx.args.flags : ctx.args.flags + 'g');
@@ -1740,17 +1740,17 @@ const LEX_KEY = Symbol('lex');
 function lexAsync(b: EdBuffer) {
   if (!isOk() || b._lexBusy) return false;
   b._lexBusy = true;
-  const ver = b.ver;
+  const ver = b.ver, dialect = Ed.lispDialect(b) || 'scheme';
   jobsOf(b).set(LEX_KEY, ver);   /* keeps the log back to VER until the lex is installed */
   const id = b.id;
-  const job = run('lex', { id }, { buffers: [b], affinity: id, priority: 'ui' });
+  const job = run('lex', { id, dialect }, { buffers: [b], affinity: id, priority: 'ui' });
   const clear = () => { b._lexBusy = false; jobsOf(b).delete(LEX_KEY); };
   job.then(m => {
     clear();
     const read = job.versions?.get(id);
     if (read === undefined || b.id !== id || !E.buffers.includes(b)) return;
     /* The job may wait for an isolate while keys change the text. Label classes with what it read. */
-    if (!b._lc || b._lv! < read) Ed.installLex(b, read, m.cls, m.d);
+    if (!b._lc || b._lv! < read) Ed.installLex(b, read, m.cls, m.d, dialect);
     Ed.render();
   }, clear);
   return true;

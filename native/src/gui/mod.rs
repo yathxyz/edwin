@@ -41,6 +41,11 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 use winit::window::{Theme, Window, WindowId};
 
+#[cfg(target_os = "linux")]
+/// The window's app_id (Wayland) and both parts of its WM_CLASS (X11), whichever program opened it (edwin --gui or
+/// edwinclient -c), so one compositor rule matches either.
+const APP_ID: &str = "edwin";
+
 struct Gfx {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -74,6 +79,8 @@ struct App {
     frame_period: Duration,
     next_frame: Option<Instant>,
     title: String,
+    /// --title NAME: the window's title, whatever the frame shows.
+    fixed_title: Option<String>,
     theme: String,
     mods: ModifiersState,
     mouse: Option<PhysicalPosition<f64>>,
@@ -182,9 +189,12 @@ impl App {
             self.start.1 * t.cell_h + 2 * self.pad as u32,
         );
         let attrs = Window::default_attributes()
-            .with_title("Edwin")
+            .with_title(self.fixed_title.as_deref().unwrap_or("Edwin"))
             .with_inner_size(logical)
             .with_min_inner_size(LogicalSize::new(200, 100));
+        // winit's Wayland side takes the same name as its app_id.
+        #[cfg(target_os = "linux")]
+        let attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, APP_ID, APP_ID);
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
         window.set_ime_allowed(true);
         self.scale = window.scale_factor();
@@ -475,7 +485,7 @@ impl App {
         else {
             return;
         };
-        if let Some(t) = &m.title {
+        if let Some(t) = m.title.as_ref().filter(|_| self.fixed_title.is_none()) {
             if *t != self.title {
                 g.window.set_title(&format!("{t} - Edwin"));
                 self.title = t.clone();
@@ -772,15 +782,25 @@ pub struct Gui {
     waker: Waker,
 }
 
-impl Gui {
-    /// Opens a window of COLS x ROWS cells, or says why it cannot be opened.
-    pub fn open((cols, rows): (u32, u32)) -> Result<Gui, String> {
-        let mut builder = EventLoop::<Wake>::with_user_event();
+/// The event loop connected to the display; winit builds only one per process.
+fn event_loop() -> Result<EventLoop<Wake>, String> {
+    let mut builder = EventLoop::<Wake>::with_user_event();
+    sys::window::configure(&mut builder);
+    builder
+        .build()
+        .map_err(|e| format!("cannot reach the display: {e}"))
+}
 
-        sys::window::configure(&mut builder);
-        let mut event_loop = builder
-            .build()
-            .map_err(|e| format!("cannot reach the display: {e}"))?;
+/// Checks the detached frame's display without looking for a GPU adapter.
+#[cfg(target_os = "linux")]
+pub fn probe() -> Option<String> {
+    sys::window::unavailable().or_else(|| event_loop().err())
+}
+
+impl Gui {
+    /// Opens a window of COLS x ROWS cells, titled TITLE for good when one is given, or says why it cannot be opened.
+    pub fn open((cols, rows): (u32, u32), title: Option<String>) -> Result<Gui, String> {
+        let mut event_loop = event_loop()?;
         let (family, points) = text::font_setting();
         let font_override = points.and_then(font_size::from_points);
         let mut app = App {
@@ -800,6 +820,7 @@ impl Gui {
             image_id: 0,
             model: None,
             title: String::new(),
+            fixed_title: title,
             theme: String::new(),
             mods: ModifiersState::empty(),
             mouse: None,
@@ -893,6 +914,16 @@ mod tests {
     use super::model::Model;
     use super::render::render_rgba;
     use super::text::Text;
+
+    /// No font or no GPU adapter here: the test passes, saying so, or fails under EDWIN_TEST_REQUIRE_GUI (the
+    /// package's check sets it, with lavapipe as the adapter).
+    fn skipped(why: &str) {
+        assert!(
+            std::env::var_os("EDWIN_TEST_REQUIRE_GUI").is_none(),
+            "cannot render ({why}), and EDWIN_TEST_REQUIRE_GUI is set"
+        );
+        eprintln!("skipped: {why}");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1141,7 +1172,7 @@ mod tests {
         let m = sample();
         let mut text = Text::new(None, 14.0);
         if text.empty {
-            eprintln!("skipped: no fonts");
+            skipped("no fonts");
             return;
         }
         let (cw, ch) = (text.cell_w, text.cell_h);
@@ -1149,7 +1180,7 @@ mod tests {
         let px = match render_rgba(&m, &mut text, w, h) {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("skipped: {e}");
+                skipped(&e);
                 return;
             }
         };
@@ -1206,7 +1237,7 @@ mod tests {
         });
         let mut text = Text::new(None, 14.0);
         if text.empty {
-            eprintln!("skipped: no fonts");
+            skipped("no fonts");
             return;
         }
         let (cw, ch) = (text.cell_w, text.cell_h);
@@ -1214,7 +1245,7 @@ mod tests {
         let px = match render_rgba(&m, &mut text, w, h) {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("skipped: {e}");
+                skipped(&e);
                 return;
             }
         };

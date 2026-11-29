@@ -332,8 +332,10 @@ fn run_command(
         }
     };
     let spawn = || {
+        remaining()?;
         let mut command = command.map_err(spawn_error)?;
-        let pipes = Pipes::new(&mut command, !input.chunks.is_empty(), keep_stdin).map_err(Status::Error)?;
+        let pipes = Pipes::new(&mut command, keep_stdin || !input.chunks.is_empty(), false)
+            .map_err(Status::Error)?;
         remaining()?;
         let (child, group) = platform::spawn(&mut command).map_err(spawn_error)?;
         // `command` drops here, including its copies of the child's pipe ends.
@@ -344,7 +346,7 @@ fn run_command(
         Err(status) => return remaining().err().unwrap_or(status),
     };
     let mut buf = [0; CHUNK];
-    let outcome = pipes.drive(&mut child, &mut input, remaining, pending, &mut buf);
+    let outcome = pipes.drive(&mut child, &mut input, keep_stdin, remaining, pending, &mut buf);
     drop(pipes.stdin.take());
     let status = match outcome {
         Ok(status) => Status::Exited(status.code()),
@@ -368,15 +370,16 @@ fn run_command(
     status
 }
 
-struct Pipes {
-    stdin: Option<PipeWriter>,
-    keep_stdin: bool,
-    output: [Option<PipeReader>; 2],
+/// Blocking pipes for the child, nonblocking ends for Edwin. The interactive
+/// supervisor polls the same Unix pipe setup as the one-shot worker.
+pub(crate) struct Pipes {
+    pub stdin: Option<PipeWriter>,
+    pub output: [Option<PipeReader>; 2],
 }
 
 impl Pipes {
-    fn new(command: &mut Command, input: bool, keep_stdin: bool) -> io::Result<Self> {
-        let stdin = if input || keep_stdin {
+    pub(crate) fn new(command: &mut Command, pipe_stdin: bool, merge: bool) -> io::Result<Self> {
+        let stdin = if pipe_stdin {
             let (rx, tx) = io::pipe()?;
             platform::prepare_writer(&tx)?;
             command.stdin(Stdio::from(rx));
@@ -386,11 +389,18 @@ impl Pipes {
             None
         };
         let (stdout, out) = io::pipe()?;
-        let (stderr, err) = io::pipe()?;
+        let stderr = if merge {
+            command.stderr(Stdio::from(out.try_clone()?));
+            None
+        } else {
+            let (stderr, err) = io::pipe()?;
+            platform::prepare_reader(&stderr)?;
+            command.stderr(Stdio::from(err));
+            Some(stderr)
+        };
         platform::prepare_reader(&stdout)?;
-        platform::prepare_reader(&stderr)?;
-        command.stdout(Stdio::from(out)).stderr(Stdio::from(err));
-        Ok(Self { stdin, keep_stdin, output: [Some(stdout), Some(stderr)] })
+        command.stdout(Stdio::from(out));
+        Ok(Self { stdin, output: [Some(stdout), stderr] })
     }
 
     fn drain(&mut self, pending: &Mutex<Pending>, buf: &mut [u8]) -> io::Result<bool> {
@@ -415,6 +425,7 @@ impl Pipes {
         &mut self,
         child: &mut Child,
         input: &mut Upload<'_>,
+        keep_stdin: bool,
         remaining: impl Fn() -> Result<Duration, Status>,
         pending: &Mutex<Pending>,
         buf: &mut [u8],
@@ -433,7 +444,7 @@ impl Pipes {
                         Ok(n) => {
                             progress |= n != 0;
                             input.advance(n);
-                            if input.chunks.is_empty() && !self.keep_stdin {
+                            if input.chunks.is_empty() && !keep_stdin {
                                 self.stdin = None; // end of input
                             }
                         }
@@ -488,8 +499,7 @@ mod platform {
     }
 
     pub fn terminate(child: &mut Child, _: &()) {
-        // SAFETY: spawn made the still-unreaped child the leader of this process group.
-        if unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) } == -1 {
+        if !crate::sys::signal_process_group(child.id(), libc::SIGKILL) {
             let _ = child.kill();
         }
     }

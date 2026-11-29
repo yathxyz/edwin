@@ -1,12 +1,14 @@
 // Desktop VC commands through the headless display seam, with actual files and argv programs.
 import assert from 'node:assert/strict';
-import { execFile, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import '../src/file-codec.ts';
 import { createHost, loadEdwin, type Edwin } from './headless.mts';
+import { fakeProc } from './fake-proc.mts';
+import { setTimeout } from 'node:timers/promises';
 
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-side-diff-vc-')));
 after(() => fs.rmSync(temp, { recursive: true, force: true }));
@@ -14,7 +16,6 @@ const env: NodeJS.ProcessEnv = { ...process.env, HOME: temp, USERPROFILE: temp, 
 for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_CONFIG', 'GIT_CONFIG_COUNT', 'JJ_CONFIG']) delete env[key];
 const hasGit = spawnSync('git', ['--no-lazy-fetch', '--version'], { env }).status === 0;
 const hasJJ = spawnSync('jj', ['--version'], { env }).status === 0;
-const decode = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const slash = (name: string) => process.platform === 'win32' ? name.replace(/\\/g, '/') : name;
 let cwd = slash(temp);
 const resolve = (name: string) => slash(path.resolve(cwd, name));
@@ -26,15 +27,12 @@ function readRegularDisk(name: string, limit: number) {
   const bytes = fs.readFileSync(file);
   return { ...globalThis.EdFileCodec.decode(bytes), bytes: bytes.length };
 }
-function programBytes(program: string, args: string[], timeout: number) {
-  return new Promise<{ status: string; code?: number; stdout: string; stderr: string; data: Buffer; error?: string }>(done =>
-    execFile(program, args, { env, cwd, timeout, encoding: 'buffer', maxBuffer: 4 << 20 }, (e, stdout, stderr) => {
-      const output = { stdout: '', stderr: stderr.toString(), data: stdout };
-      if (e && typeof e.code !== 'number') {
-        done({ ...output, status: e.code === 'ENOENT' ? 'missing' : e.killed ? 'timeout' : 'error', error: e.message });
-      } else done({ ...output, status: 'exited', code: typeof e?.code === 'number' ? e.code : 0 });
-    }));
-}
+const proc = fakeProc();
+const spawn = proc.spawn;
+proc.spawn = (argv, opts, on) => spawn(argv, { ...opts, env: {
+  HOME: temp, USERPROFILE: temp, XDG_CONFIG_HOME: temp, GIT_CONFIG_GLOBAL: path.join(temp, 'gitconfig'),
+  GIT_CONFIG_NOSYSTEM: '1', JJ_CONFIG: null, ...opts.env,
+} }, on);
 const host = Object.assign(createHost({ workers: false }), {
   files: {
     get cwd() { return cwd; }, resolve, label: (name: string) => path.relative(cwd, name),
@@ -50,12 +48,7 @@ const host = Object.assign(createHost({ workers: false }), {
       return s ? { kind: s.isDirectory() ? 'dir' : s.isFile() ? 'file' : s.isSymbolicLink() ? 'link' : 'other', size: s.size, mtime: s.mtimeMs, mode: s.mode } : null;
     } },
   },
-  runProgramBytes: programBytes,
-  async runProgram(program: string, args: string[], _input: null, timeout: number) {
-    const { data, ...result } = await programBytes(program, args, timeout);
-    try { return { ...result, stdout: decode.decode(data) }; }
-    catch { return { ...result, stdout: data.toString(), stdoutInvalidUtf8: true }; }
-  },
+  proc,
 });
 const Ed = loadEdwin(host), E = Ed.E, L = (globalThis as typeof globalThis & { L: Edwin }).L;
 Ed.boot({ host });
@@ -65,6 +58,16 @@ frame.focused = true;
 const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await Ed.whenIdle(); };
 const call = async (name: string, ...args: unknown[]) => L.call(name, args);
 function panes() { return Ed.leaves(frame.wroot).map((w: Edwin) => w.buffer); }
+function fileRow(name: RegExp) {
+  const b = E.current;
+  const row = b.text.split('\n').findIndex((line: string) => name.test(line));
+  assert.ok(row >= 0, b.text);
+  b.pt = Ed.lineStartB(b, row + 1);
+}
+async function until(screen: RegExp) {
+  for (let i = 0; i < 100 && !screen.test(E.current.text); i++) await setTimeout(20);
+  assert.match(E.current.text, screen);
+}
 function command(program: string, args: string[], code = 0) {
   const r = spawnSync(program, args, { cwd, env, encoding: 'utf8' });
   assert.equal(r.status, code, String(r.error || r.stderr));
@@ -91,13 +94,13 @@ test('Git status index/HEAD keys and log file rows compare real blobs with the s
   write(file, 'disk\n');
   const live = await Ed.visit(resolve(file), false);
   live.text = 'unsaved\n'; live.modified = true;
-  await call('vc-status'); // current default is the host's cwd
+  await call('vc-status');
   const status = E.current;
-  assert.match(status.text, /Git status/);
-  assert.match(status.text, /MM space \[x\]/);
+  assert.equal(status.mode, 'git-status-mode');
+  fileRow(/^modified +space \[x\]/);
   assert.equal(status.readOnly, true);
 
-  await keys('i');
+  await keys('C-c i');
   assert.deepEqual(panes().map((b: Edwin) => b.text), ['index\n', 'unsaved\n']);
   const [snapshot, working] = panes();
   assert.equal(snapshot.readOnly, true);
@@ -105,17 +108,23 @@ test('Git status index/HEAD keys and log file rows compare real blobs with the s
   await call('diff-close');
   assert.equal(E.current, status);
 
-  await keys('d');
+  await keys('D');
   assert.deepEqual(panes().map((b: Edwin) => b.text), ['old\n', 'unsaved\n']);
   await call('diff-close');
-  await keys('l');
+  await keys('l l');
+  await until(/original subject/);
   const log = E.current;
   assert.match(log.text, /empty subject/);
   assert.match(log.text, /original subject/);
+  fileRow(/original subject/);
   await keys('RET');
+  assert.equal(E.current.mode, 'git-revision-mode');
+  fileRow(/^new file +space \[x\]/);
+  await keys('D');
   assert.deepEqual(panes().map((b: Edwin) => b.text), ['old\n', 'unsaved\n']);
   await call('diff-close');
-  assert.equal(E.current, log);
+  assert.equal(E.current.mode, 'git-revision-mode');
+  assert.notEqual(E.current, log);
 
   await call('diff-file-revision', resolve(file), 'HEAD~1');
   assert.equal(panes()[0].text, 'old\n');
@@ -134,8 +143,9 @@ test('Git unmerged status opens diff3 panes; resolution changes only the live re
   git('config', 'merge.conflictStyle', 'diff3');
   command('git', ['merge', '--no-edit', 'other'], 1);
   const untouchedDisk = fs.readFileSync(resolve(f), 'utf8');
-  await call('vc-status'); assert.match(E.current.text, /UU collision\.txt/);
-  await keys('d');
+  await call('vc-status');
+  fileRow(/^both modified +collision\.txt/);
+  await keys('D');
   const [ours, result, theirs] = panes();
   assert.equal(ours.text, 'before\nours\nafter\n');
   assert.equal(theirs.text, 'before\ntheirs\nafter\n');
@@ -158,12 +168,21 @@ test('Jujutsu status/log use literal filesets; default diff markers preserve abs
   write(f, 'before\nbase'); jj('commit', '-m', 'base revision'); jj('bookmark', 'create', 'base', '-r', '@-');
   write(f, 'before\nours');
 
-  await call('vc-status'); assert.match(E.current.text, /Jujutsu status/);
-  await keys('d');
+  await call('vc-status');
+  assert.equal(E.current.mode, 'jj-log-mode');
+  fileRow(/^@ /);
+  await keys('RET');
+  fileRow(/^modified +odd name \[x\]\.txt/);
+  await keys('D');
   assert.deepEqual(panes().map((b: Edwin) => b.text), ['before\nbase', 'before\nours']);
   await call('diff-close');
-  await keys('l');
-  assert.match(E.current.text, /base revision/);
+  await call('vc-log');
+  fileRow(/base revision/);
+  await keys('RET');
+  fileRow(/^new file +odd name \[x\]\.txt/);
+  await keys('D');
+  assert.deepEqual(panes().map((b: Edwin) => b.text), ['before\nbase', 'before\nours']);
+  await call('diff-close');
   await call('diff-file-revision', resolve(f), 'base');
   assert.equal(panes()[0].text, 'before\nbase');
   await call('diff-close');
@@ -174,8 +193,11 @@ test('Jujutsu status/log use literal filesets; default diff markers preserve abs
   jj('new', 'ours', 'theirs');
   const live = Ed.findLocalFile(resolve(f));
   live.text = fs.readFileSync(resolve(f), 'utf8');
-  await call('vc-status'); assert.match(E.current.text, /U odd name \[x\]\.txt/);
-  await keys('c');
+  await call('vc-status');
+  fileRow(/^@ /);
+  await keys('RET');
+  fileRow(/^(?:unmerged|modified) +odd name \[x\]\.txt/);
+  await keys('C-c c');
   assert.deepEqual(panes().map((b: Edwin) => b.text), ['before\nours', live.text, 'before\ntheirs']);
   await call('diff-close');
 });

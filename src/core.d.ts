@@ -681,6 +681,11 @@ interface RopeConstructor {
   from(s: string): Rope;
   /* how many times a rope was flattened (a test counter) */
   flattens: number;
+  /* the ops that turn A into B changing only the differing lines, in sequential coordinates; one span past
+     LIMIT units of work */
+  diffLines(a: string, b: string, limit?: number): [pos: number, del: number, ins: string][];
+  /* the lines of B that differ from A, as [first, end) ranges of B's lines from 0; a deletion changes none */
+  changedLines(a: string, b: string, limit?: number): [first: number, end: number][];
 }
 
 /* ---------- editor: buffers and markers (editor-core.ts) ---------- */
@@ -851,7 +856,14 @@ interface EdBuffer extends SchemeForeign {
   _lcb?: Uint8Array | number[] | null;
   _ldb?: unknown;
   _llen?: number;
+  /* the Lisp dialect _lc was lexed in */
+  _ldia?: string;
   _lexBusy?: boolean;
+  /* codeLexOf's cached version, syntax, classes and outer-code checkpoint offsets */
+  _codeLex?: {
+    ver: number; mode: string | undefined; line: string | null; open: string | null; close: string | null;
+    cls: Uint8Array; clean: number[];
+  };
   /* a frame's minibuffer */
   minibuf?: boolean;
   /* the window start it was last shown at (setWindowBuffer) */
@@ -878,13 +890,39 @@ interface EdBuffer extends SchemeForeign {
   _ownerFolds?: EdFold[];
   _foldVer?: number;
   _foldPre?: { ver: number | undefined; n: number; pre: Int32Array };
+  /* the visited file's stamp as the buffer last read or wrote it (host.files.stamp), and one a save over it
+     was allowed for, and one auto-revert could not read, and whether a look found the file gone since; absent
+     when the file is not looked at (editor-prims.ts) */
+  disk?: { stamp: string | null; ok?: string; seen?: string; gone?: boolean };
   /* a directory listing (dired.ts) */
   dired?: unknown;
+  /* the visited file's EditorConfig properties, as last read (editorconfig.ts) */
+  editorconfig?: Map<string, string>;
+  /* *compilation* and *grep*: the command it shows and its directory (compile.ts) */
+  compile?: { command: string; dir: string | null };
+  /* Structured grep identities and stamps, separated from their displayed rows (compile.ts). */
+  grepRows?: { rows: EdGrepRow[]; stamps: Map<string, string | null>; ver: number };
+  grepEdit?: { text: string; lines: string[]; rows: EdGrepRow[]; writing?: boolean };
+  /* global-auto-revert-mode's look at a buffer that is not a file's (a dired listing): true when it reads B
+     again (editor-prims.ts) */
+  autoRevert?: (b: EdBuffer) => boolean;
   _cycle?: unknown;
   _gcycle?: unknown;
+  /* the last TAB that indented by the tree: the buffer's version after it and its line's start (editor-prims.ts) */
+  _tab?: { ver: number; ls: number };
   _olx?: unknown;
   _mlx?: unknown;
   _dlx?: unknown;
+  _vlx?: unknown;
+  /* the highlighting of the shown segment (syntax.ts) */
+  _sxl?: unknown;
+  /* a commit message an opener waits for (vc.ts) */
+  vcMessage?: VcPending;
+  /* a git status, log or revision buffer, or a jj log or change buffer: its repository, what its last read gave, its folds and its lines (vc-git.ts) */
+  gitView?: unknown;
+  /* vc-git.ts: a rebase todo's buffer, while git waits for it */
+  gitTodo?: unknown;
+  _glx?: unknown;
   _mdf?: unknown;
   _mdfm?: unknown;
   /* pool.ts: the word index and running jobs */
@@ -1306,6 +1344,8 @@ interface EdState {
   timers: Map<unknown, number>;
   suppressUndo: boolean;
   noUndo: boolean;
+  /* commands started and not yet finished (more than one in a recursive edit) */
+  running: number;
   /* the frame being worked on (accessors) */
   root: EdWindowNode | null;
   sel: EdWindow | null;
@@ -1395,6 +1435,9 @@ interface EdHooks {
   undefinedKey?: ((seq: string) => void) | null;
   preCommand?: ((def: SchemeValue, b: EdBuffer) => void) | null;
   postCommand?: ((def: SchemeValue, b: EdBuffer, failed: boolean) => void) | null;
+  /* before the command NAME runs from the command loop with ARGS: when it saves buffers in format-on-save-mode,
+     their formatting, giving what to say once the command is done (format.ts); else null */
+  formatOnSave?: ((name: string, args: SchemeValue[]) => Promise<() => void> | null) | null;
   /* the keymaps of B's Evil state, ahead of the mode's */
   stateMaps?: ((b: EdBuffer) => EdKeymap[]) | null;
   canSelfInsert?: ((b: EdBuffer) => boolean) | null;
@@ -1430,6 +1473,9 @@ interface EdHooks {
   recentVisits?: (() => string[]) | null;
   visited?: ((b: EdBuffer, name: string, fresh: boolean) => void) | null;
   wrote?: ((b: EdBuffer, name: string) => void) | null;
+  /* files made (1), changed (2) or deleted (3), by absolute path, as Ed.Store's writes, global-auto-revert-mode's
+     looks and dired's listings see them; set only while a language server watches files (lsp.ts) */
+  filesChanged?: ((changes: { path: string; type: 1 | 2 | 3 }[]) => void) | null;
   /* redisplay: overlays, presence, a model frame's draw (complete.ts, stack.ts, sync.ts, display.ts) */
   renderOverlay?: ((f?: EdFrame) => void) | null;
   renderPresence?: ((f: EdFrame) => void) | null;
@@ -1498,6 +1544,10 @@ interface EdApi {
   shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry): void;
   editText(b: EdBuffer, pos: number, n: number, ins: string): string;
   applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string): EdAppliedOp[];
+  applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null): void;
+  /* the line diff (Rope.diffLines), and B's text replaced by it: unchanged lines keep point and markers */
+  diffLines: RopeConstructor['diffLines'];
+  applyLineDiff(b: EdBuffer, text: string, origin?: string, limit?: number): EdAppliedOp[];
   withOrigin<T>(origin: unknown, f: () => T): T;
   runHookSafely(name: string, args?: SchemeValue[]): void;
   removeHookEverywhere(name: string, f: SchemeValue): void;
@@ -1558,7 +1608,7 @@ interface EdApi {
   applyBackgroundEdits(b: EdBuffer, ops: EdEditOp[]): void;
   spanOf(b: EdBuffer, old: number): { pre: number; suf: number } | null;
   changedSince(b: EdBuffer, ver: number): boolean;
-  installLex(b: EdBuffer, ver: number, cls: Uint8Array | number[], d: unknown): void;
+  installLex(b: EdBuffer, ver: number, cls: Uint8Array | number[], d: unknown, dialect: string): void;
   metrics(w: EdWindow): EdMetrics;
   lastMatch(str: string, re: RegExp, from: number, len: number, win?: number): number;
   /* text helpers: T is a string or a rope */
@@ -1569,17 +1619,43 @@ interface EdApi {
   posAtColumn(t: EdText, ls: number, col: number): number;
   lastLineStart(t: EdText): number;
   lineStartOf(t: EdText, n: number): number;
-  lex(t: string, info?: { dirty: boolean }): Uint8Array;
+  lex(t: string, info?: { dirty: boolean }, dialect?: string): Uint8Array;
   lexOf(b: EdBuffer, soft?: boolean): Uint8Array | number[] | null;
-  markDocstrings(t: string, cls: Uint8Array, from?: number, to?: number, base?: number): Uint8Array;
-  forwardSexp(t: EdText, cls: Uint8Array | number[], p: number): number | null;
-  backwardSexp(t: EdText, cls: Uint8Array | number[], p: number): number | null;
-  upList(t: EdText, cls: Uint8Array | number[], p: number): number | null;
-  matchParen(t: EdText, cls: Uint8Array | number[], k: number): number | null;
+  /* outside Lisp: the classes of a programming language's buffer B (C.STR in a string, C.CMT in a comment,
+     C.PLAIN in code) by its mode's quotes and the comment syntax LINE OPEN CLOSE, kept for B's version */
+  codeLexOf(b: EdBuffer, line: string | null, open: string | null, close: string | null): Uint8Array;
+  markDocstrings(t: string, cls: Uint8Array, from?: number, to?: number, base?: number, dialect?: string): Uint8Array;
+  forwardSexp(t: EdText, cls: ArrayLike<number>, p: number): number | null;
+  backwardSexp(t: EdText, cls: ArrayLike<number>, p: number): number | null;
+  upList(t: EdText, cls: ArrayLike<number>, p: number): number | null;
+  matchParen(t: EdText, cls: ArrayLike<number>, k: number): number | null;
+  /* Lisp brackets: the string holding the character at K as [start, end, closed]; whether P is in a string, in a
+     comment, or K a backslash that escapes the next character */
+  stringAt(t: EdText, cls: ArrayLike<number>, k: number): [number, number, boolean] | null;
+  inStringAt(t: EdText, cls: ArrayLike<number>, p: number): boolean;
+  inCommentAt(t: EdText, cls: ArrayLike<number>, p: number): boolean;
+  escapingAt(t: EdText, cls: ArrayLike<number>, k: number): boolean;
+  /* list motions: a position, or null where Emacs's scan-lists would signal */
+  upListForward(t: EdText, cls: ArrayLike<number>, p: number): number | null;
+  downList(t: EdText, cls: ArrayLike<number>, p: number): number | null;
+  backwardDownList(t: EdText, cls: ArrayLike<number>, p: number): number | null;
+  nextListStart(t: EdText, cls: ArrayLike<number>, p: number): number | null;
+  prevListEnd(t: EdText, cls: ArrayLike<number>, p: number): number | null;
+  /* the line start of the top-level form at or before P, or after P; -1 for none */
+  defunBefore(t: EdText, cls: ArrayLike<number>, p: number): number;
+  defunAfter(t: EdText, cls: ArrayLike<number>, p: number): number;
+  balancedLisp(s: string, closed?: boolean, dialect?: string): boolean;
+  /* the span an edit of FROM..TO is judged on, null when it was not balanced */
+  balanceSpan(t: EdText, cls: ArrayLike<number>, from: number, to: number, dialect?: string): [number, number] | null;
+  keepsBalance(t: EdText, cls: ArrayLike<number>, span: [number, number], from: number, to: number, text: string, dialect?: string): boolean;
   indentLine(b: EdBuffer): void;
   /* null inside a string: leave the line alone */
-  lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number): number | null;
+  lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect?: string): number | null;
   isLisp(b: EdBuffer): boolean;
+  /* the buffer's Lisp dialect by its major mode, or null in a buffer of no Lisp */
+  lispDialect(b: EdBuffer): 'scheme' | 'elisp' | 'cl' | 'clojure' | null;
+  /* each dialect's defining words (define, defun, defn ...) */
+  lispDefiners: Record<string, string[]>;
   modeFor(name: string): string;
   MODE_NAMES: Record<string, string>;
   /* keys */
@@ -1642,6 +1718,8 @@ interface EdApi {
   markSaved(b: EdBuffer): void;
   clearUndo(b: EdBuffer): void;
   clearEditLog(b: EdBuffer): void;
+  recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean): void;
+  flushPendingUndo(b: EdBuffer): void;
   redoStep(b: EdBuffer, branch?: number): unknown;
   snap(b: EdBuffer): EdSnap;
   runCommand(def: SchemeValue, keys?: string): Promise<void>;
@@ -1697,6 +1775,7 @@ interface EdApi {
   leaves(node: EdWindowNode | null, out?: EdWindow[]): EdWindow[];
   readonly queueLength: number;
   runCallback<T>(fn: () => T): T | undefined;
+  deferCommand(fn: () => Promise<void>): void;
 
   /* set by editor-prims.ts */
   boot(opts?: { host?: EdHost; frame?: EdFrame; served?: boolean; deferUserInit?: boolean }): void;
@@ -1704,11 +1783,20 @@ interface EdApi {
   setLeaderKey(name: string): string;
   fileLabel(name: string): string;
   visit(name: string, display?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
+  /* B now holds its file as it is on disk: its stamp is taken again, or is STAMP taken before the read. */
+  noteDisk(b: EdBuffer, stamp?: string | null): void;
+  diskStamp(file: string): string | null | undefined;
+  looksAt(path: string): boolean;
+  armPoll(): void;
+  yesOrNo(prompt: string): Promise<boolean>;
   servedName(id: string): string;
   symProp(sym: SchemeValue, name: string): SchemeValue;
   adviceOf(name: string): { how: string; fn: SchemeValue; name: string | null | undefined }[];
   defineMinorMode(...args: unknown[]): unknown;
   switchMajorMode(b: EdBuffer, mode: string): void;
+  /* turn on a visited buffer's mode when it derives from prog-mode (scm/prog.scm) */
+  turnOnVisitedMode(b: EdBuffer): void;
+  runFileVisitHooks(b: EdBuffer): void;
   /* set by stack.ts: read the persistent tables (recentf, savehist...) from storage again */
   reloadPersistent(): void;
   /* set by sync.ts */
@@ -1716,6 +1804,94 @@ interface EdApi {
   bootServed(opts?: { sources?: Record<string, string>; transport?: () => EdTransport; device?: string; cid?: string; pending?: unknown }): Promise<EdSyncApi>;
   /* set by display.ts */
   display: EdDisplayApi;
+  /* set by proc.ts */
+  proc: EdProcApi;
+  /* set by proc.ts: TARGET in the desktop's application, through the host; null when it is on its way, else
+     why not (refused while the image replays, and by the host's checks) */
+  openUrl(target: string, opts?: { confirmed?: boolean }): string | null;
+  /* set by compile.ts */
+  compile: EdCompileApi;
+  /* set by syntax.ts */
+  syntax: EdSyntaxApi;
+  /* set by lsp.ts */
+  lsp: EdLspApi;
+}
+
+/* ---------- editor: compile (compile.ts) ---------- */
+
+/* A row of *grep* being edited: its line in the buffer (from 0), its FILE:LINE:[COLUMN:] prefix, the file and
+   line it names, and the text the search found there. */
+interface EdGrepRow { line: number; prefix: string; file: string; n: number; text: string; eol: '' | '\n' | '\r\n' }
+
+/* A compilation: its command, the directory it runs in (null: where the program runs), its buffer, its exit
+   (after all of its output is in the buffer), and kill (INT unless told), false once it has ended or another
+   compilation replaced it. A grep is one too, in *grep*. */
+interface EdCompilation {
+  command: string;
+  dir: string | null;
+  buffer: EdBuffer;
+  exit: Promise<EdProcExit>;
+  kill(signal?: EdProcSignal): boolean;
+}
+interface EdCompileApi {
+  /* run the shell line COMMAND in DIR (absent: the project of the current buffer) into *compilation* */
+  start(command: string, dir?: string | null): Promise<EdCompilation>;
+  /* the last command again, in its directory */
+  recompile(): Promise<EdCompilation>;
+  running(): boolean;
+  /* Literal supported rg commands provide structured, editable results. Other shell commands produce
+     read-only navigation output. regrep runs the last again, grepping says whether one runs. */
+  grep(command: string, dir?: string | null): Promise<EdCompilation>;
+  regrep(): Promise<EdCompilation>;
+  grepping(): boolean;
+  /* the places errors name in TEXT (lines of output), as [FILE LINE COLUMN MESSAGE UNIT], relative names taken from
+     DIR; what the error list of a compilation is made of. UNIT is 'screen' (gcc's display columns), 'utf-16'
+     (tsc's), 'byte' (nix's UTF-8 bytes) or null (characters). */
+  errors(text: string, dir: string | null): [string, number, number | null, string | null, 'screen' | 'utf-16' | 'byte' | null][];
+  /* buffer B's directory, where a grep from it runs; null with no file system */
+  directory(b: EdBuffer): string | null;
+}
+
+/* ---------- editor: child processes for the core's TypeScript (proc.ts) ---------- */
+
+/* Ed.proc.spawn's options: the host's, and a function for each of output and error as they come. */
+interface EdProcOptions extends EdProcSpawnOptions {
+  onOut?(text: string): void;
+  onErr?(text: string): void;
+}
+/* A running child: its input, signals, and its exit (after all of its output). */
+interface EdProc {
+  readonly id: number;
+  readonly argv: string[];
+  write(text: string): boolean;
+  closeStdin(): void;
+  kill(signal?: EdProcSignal): boolean;
+  readonly exit: Promise<EdProcExit>;
+}
+/* What Ed.proc.run gives back: the exit, and all of the output and error. */
+interface EdProcResult extends EdProcExit {
+  out: string;
+  err: string;
+}
+interface EdProcApi {
+  /* true where a child can start now: in the desktop program, and not while the image replays */
+  available(): boolean;
+  /* why no child can start now (a web frame, a host with none, the image replaying), or null */
+  refusal(): string | null;
+  spawn(argv: string[], opts?: EdProcOptions): EdProc;
+  run(argv: string[], opts?: EdProcSpawnOptions & { input?: string }): Promise<EdProcResult>;
+  /* the environment changes a child run in DIR gets: what direnv exports for an allowed .envrc above it; C-g
+     stops the wait and direnv, unless QUIT is false */
+  envFor(dir: string, opts?: { quit?: boolean }): Promise<Record<string, string | null>>;
+  projectTrusted(dir: string): boolean;
+  requestProjectTrust(dir: string, command?: number): Promise<boolean>;
+  toolFor(argv: string[], dir: string, opts?: { interactive?: boolean; quit?: boolean; requireTrust?: boolean }): Promise<{
+    argv: string[]; env: Record<string, string | null>; clearEnv: boolean;
+  }>;
+  /* run FN as the image's replay (sync.ts): no child starts in it, nor before the next turn of the loop */
+  replay<T>(fn: () => T): T;
+  /* true while the image replays (inside replay, and until the loop's next turn) */
+  replaying(): boolean;
 }
 
 interface EdSchemeRequest {
@@ -1802,6 +1978,7 @@ interface EdSyncApi {
 
 interface EdHostStorage {
   get(k: string): string | null;
+  getFresh?(k: string): string | null;
   set(k: string, v: unknown): boolean;
   remove(k: string): void;
   keys(): string[];
@@ -1863,6 +2040,58 @@ interface EdHostTree {
   removeAt(dir: string, identity: string, name: string, recursive: boolean): EdDiredDeletion;
   mkdir(path: string): void;
 }
+/* A child's events as its host delivers them: output and error text as they come, then its exit, once. */
+type EdHostProcHandler = (kind: 'out' | 'err' | 'exit', data: string | EdProcExit) => void;
+/* native: child processes (host-native.ts, over the natives of native/src/proc.rs). The core reaches them
+   through Ed.proc only (proc.ts), which refuses what this does not. spawn throws when the child cannot run. */
+interface EdHostProc {
+  environment?(key: string): string | null | undefined;
+  executable?(path: string): string | null;
+  spawn(argv: string[], opts: EdProcSpawnOptions, on: EdHostProcHandler): number;
+  write(id: number, text: string): boolean;
+  closeStdin(id: number): void;
+  kill(id: number, signal?: EdProcSignal): boolean;
+}
+/* tree-sitter in the desktop program (host-native.ts over native/src/syntax.rs), trees by number: parse TEXT with
+   the bundle's GRAMMAR, an edit of a tree's text (DEL code units at POS replaced by INS) and its reparse, the
+   captures of the grammar's KIND query between two string indices (as synQuery gives them, MATCHES asking for
+   the match of each), the nodes holding a range (expreg), free */
+interface EdHostSyntax {
+  parse(grammar: string, text: string): number;
+  edit(tree: number, pos: number, del: number, ins: string): boolean | void;
+  query(tree: number, kind: string, start: number, end: number, matches?: boolean): { names: string[]; captures: number[]; matches?: number[] };
+  /* the named nodes holding START..END, innermost first, out to the root, each extent once: [start, end, ...] */
+  nodes(tree: number, start: number, end: number): number[];
+  free(tree: number): boolean;
+}
+interface EdSyntaxApi {
+  /* B's syntax tree with GRAMMAR, kept in step with its text by its edit log: the tree's number, null when the
+     host has no tree-sitter (a web frame, edwind) */
+  tree(b: EdBuffer, grammar: string): number | null;
+  retire(b: EdBuffer): void;
+  /* the grammar of the bundle that highlights MODE, null for none */
+  grammarOf(mode: string): string | null;
+  /* B's definitions from its grammar's tags query, in the order of the text (pos 0-based), for consult-imenu;
+     null when there is no tree or no tags query, and the caller lists its own */
+  imenu(b: EdBuffer): { name: string; kind: string; pos: number }[] | null;
+  /* the extents of the named nodes of B's tree holding FROM..TO, innermost first, out to the root, as [start, end]
+     pairs (0-based, end exclusive), for expreg; null when there is no tree */
+  nodes(b: EdBuffer, from: number, to: number): [number, number][] | null;
+  /* the leading blanks each line from the one holding FROM to the one holding TO should have by the grammar's
+     indents query (STARTS the lines' starts, null in WANT for a line the rules leave alone); null when B has no
+     rules (no tree, no grammar, no indents query); HOW for Python's statement lines */
+  indents(b: EdBuffer, from: number, to: number, how?: IndentHow): { starts: number[]; want: (string | null)[] } | null;
+  /* re-indent those lines (the blank ones too when BLANKS): the number given blanks, null when B has no rules */
+  indent(b: EdBuffer, from: number, to: number, blanks: boolean, how?: IndentHow): number | null;
+  /* the classes of FROM..TO inside B's source block in language LANG (its body BODY..END), from the block's own
+     tree: CLS from max(FROM, BODY), named by NAMES; null when it is drawn plain (no tree, no grammar for LANG, a
+     body too long, a failure) */
+  blockClasses(b: EdBuffer, lang: string, body: number, end: number, from: number, to: number): { cls: Uint8Array; names: string[] } | null;
+}
+/* How Python's statement lines (an @offside grammar's) are indented: by default a line keeps its blanks where
+   they are a level Python takes there; 'new', a line just opened, the likeliest level; 'cycle', TAB after TAB, the
+   next level down. */
+type IndentHow = 'new' | 'cycle';
 interface EdReadCoding { coding: EdFileCoding; revision: string }
 interface EdHostFiles {
   read(name: string): string | null;
@@ -1870,8 +2099,11 @@ interface EdHostFiles {
   /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
   readRegularDisk?(name: string, maxBytes: number): (EdDecodedFile & { bytes: number }) | null;
+  readRegularBytes?(name: string, maxBytes: number): Uint8Array | null;
   preview(name: string): Promise<string | null>;
   write(name: string, text: string, format?: EdFileFormat): void;
+  /* Translate raw OS path bytes, such as a search tool's base64-encoded path. */
+  pathFromBytes?(bytes: Uint8Array): string | null;
   remove(name: string): void;
   list(): string[];
   resolve(name: string): string;
@@ -1880,6 +2112,11 @@ interface EdHostFiles {
   sameFile?(a: string, b: string): boolean;
   exists(name: string): boolean;
   readonly cwd: string;
+  /* what tells two versions of a file apart (auto-revert: inode, modification time, size), null when there is no
+     file; absent where nothing else writes the files */
+  stamp?(name: string): string | null;
+  /* the true names of the temporary directories, whose files are never looked at again (sops's decrypted copies) */
+  readonly temp?: string[];
   /* directories, for dired (src/dired.ts); absent where the files are not a tree */
   tree?: EdHostTree;
 }
@@ -1932,18 +2169,22 @@ interface EdHost {
   setClipboard(s: string): void;
   /* native: the clipboard goes to the terminal or the window */
   onClipboard?: ((s: string) => void) | null;
-  openUrl(url?: string): boolean;
+  /* open TARGET (a URL, or an absolute file name) in the desktop's application: null when it is on its way,
+     else why not. CONFIRMED: the user said to open a file whose type is not on the allow-list */
+  openUrl(target: string, confirmed: boolean): string | null;
   onCspViolation(f?: unknown): void;
   idle(f: () => void): unknown;
   nextFrame(f: () => void): unknown;
   /* native */
   files?: EdHostFiles;
+  proc?: EdHostProc;
+  syntax?: EdHostSyntax;
+  /* a session that keeps nothing of the text and polls no file (edwin --private: ui-sensitive-session sets it) */
+  readonly private?: boolean;
   /* Literal argv, no shell. Output updates are incremental; the result contains the captured totals. */
   runProgram?(program: string, args: string[], input: string | null, timeoutMs: number,
     onOutput?: (stdout: string, stderr: string) => void,
     onCancel?: (cancel: () => void) => void): Promise<EdProgramResult>;
-  /* Lossless stdout for bounded blobs; diagnostics are still decoded as text. */
-  runProgramBytes?(program: string, args: string[], timeoutMs: number): Promise<EdProgramResult & { data: Uint8Array }>;
   readonly dirs?: { home: string; cwd: string; config: string; state: string };
   init?(): void;
   /* node: worker threads for the pool (host-node.cts) */
@@ -2241,6 +2482,8 @@ interface EdDisplayApi {
   posAt(f: EdFrame, x: number, y: number): EdDisplayHit;
   redraw(f: EdFrame): void;
   setTheme(f: EdFrame, theme: string | null): void;
+  /* the theme frame F shows: data-theme (load-theme), else the frame's own, else the host's preference */
+  themeOf(f: EdFrame | null): 'light' | 'dark';
   input(f: EdFrame, ev: EdDisplayEvent): void;
   readClipboard(selection: EdClipboardSelection): Promise<string | null>;
   readClipboard<T>(selection: EdClipboardSelection, apply: (text: string | null) => T): Promise<T>;
@@ -2291,13 +2534,27 @@ interface EvilExApi {
 /* complete.ts: the in-buffer completion popup (corfu). */
 interface CompleteApi {
   open(b: EdBuffer, auto?: boolean, min?: number): boolean;
+  /* the popup over CANDS, completing the text from START (PREFIX) to point */
+  show(start: number, prefix: string, cands: EdCompletion[], auto: boolean): void;
   close(): void;
   accept(): boolean | void;
+  /* TAB and C-SPC: the popup opened (one candidate inserted at once); a promise while a language server is asked */
+  atPoint(b: EdBuffer): boolean | Promise<boolean>;
   prefixAt(b: EdBuffer): { start: number; text: string; [k: string]: unknown } | null;
   fileCandidates(text: string): EdCompletion[];
+  /* lsp.ts's: a language server's candidates before the words and file names */
+  setSource(s: CompleteSource | null): void;
 }
-/* A completion candidate: its text, its score and an annotation shown beside it. */
-interface EdCompletion { text: string; score: number; ann: string }
+/* Candidates that come later (lsp.ts): typed, after a key typed with corfu-auto on, whether it takes the popup
+   over for B, never waiting; ask, for TAB and C-SPC, null when it does not complete in B, else a promise of
+   whether it opened the popup. */
+interface CompleteSource {
+  typed(b: EdBuffer, min: number): boolean;
+  ask(b: EdBuffer): Promise<boolean> | null;
+}
+/* A completion candidate: its text, its score and an annotation shown beside it; APPLY, when given, inserts it
+   instead of the text (a language server's item and its other edits). */
+interface EdCompletion { text: string; score: number; ann: string; apply?: (b: EdBuffer) => void }
 /* stack.ts: snippets. */
 interface YasApi {
   keyAt(b: EdBuffer): { start: number; snippet: { template: string; [k: string]: unknown }; [k: string]: unknown } | null;
@@ -2332,6 +2589,277 @@ interface BrainApi {
   saveNote(b: EdBuffer): Promise<false>;
   status: BrainStatusApi;
 }
+/* vc.ts: the commit message buffer. Vc.message opens one; the promise gives the cleaned message, or null when
+   it is aborted or its buffer killed. */
+interface VcMessageOptions {
+  name: string;
+  text?: string;
+  /* the prefix of a comment line: '#' (git's default), 'JJ:' for jj */
+  comment?: string;
+  /* the message given back as the buffer holds it, uncleaned, to a program that cleans it with its own comment
+     character (a git rebase); whether it is empty is still judged without COMMENT lines */
+  raw?: boolean;
+  /* Run inside the finish command before handing off the text; a rejection leaves the buffer open. */
+  beforeFinish?: () => Promise<void>;
+}
+interface VcPending {
+  comment: string;
+  raw: boolean;
+  beforeFinish?: VcMessageOptions['beforeFinish'];
+  done(msg: string | null): void;
+}
+/* vc.ts: running git and jj. A repository is its program and its root; Vc.start and Vc.run give the child's
+   options but its directory (the root) and environment, which are Vc's. */
+type VcTool = 'git' | 'jj';
+interface VcRepo {
+  vcs: VcTool;
+  root: string;
+}
+/* progress: the child's error output goes to *vc-process* as it comes, a run of progress updates (each ended by a
+   carriage return) shown as its latest, rather than its head once it has ended (fetch, pull and push);
+   keepMessage: for merge, cherry-pick, revert and rebase alone, git's editor is `:`, so a commit git makes going
+   on after a conflict takes the message git prepared as it is; edit: for git rebase alone, the frame is git's
+   sequence editor and editor: each file git gives it to edit (its absolute path) goes to edit, whose true hands
+   it back as it is then, false aborts it, and null leaves it unanswered (not a file it asked for); the timeout
+   counts only while no file is being edited, and the child's input stays open */
+type VcRunOptions = Omit<EdProcOptions, 'cwd' | 'env' | 'clearEnv'> & {
+  progress?: boolean; keepMessage?: boolean; literalPaths?: boolean; edit?: (file: string) => Promise<boolean | null>;
+  beforeWrite?: () => Promise<void>;
+};
+interface VcApi {
+  message(opts: VcMessageOptions): Promise<string | null>;
+  cleanMessage(text: string, comment: string): string;
+  /* the repository an absolute directory is in (jj first; with 'git', git's alone), from the file system;
+     null outside one */
+  repo(dir: string, only?: 'git'): VcRepo | null;
+  start(r: VcRepo, args: string[], opts?: VcRunOptions): Promise<EdProc>;
+  run(r: VcRepo, args: string[], opts?: VcRunOptions & { input?: string }): Promise<EdProcResult>;
+  /* ask once whether to save the changed buffers visiting files in the repository before DOING, and save them on y */
+  offerSave(r: VcRepo, doing: string): Promise<void>;
+  /* the conflicts git's or jj's markers mark in a text, in order */
+  conflicts(text: string): VcConflict[];
+}
+/* vc.ts: a conflict between markers, from its opening marker's line start to the end of its closing marker's
+   line; its two sides as they are kept (jj's side #1 and #2), or, for one that is malformed, why (style null). */
+interface VcConflict {
+  start: number;
+  end: number;
+  style: 'git' | 'jj' | null;
+  ours: string;
+  theirs: string;
+  why: string | null;
+}
+
+/* vc-diff.ts: a unified diff as files and hunks, and the partial patches staging applies. A hunk's lines keep
+   their first character (' ', '-', '+', '\'); a path is unprefixed and unquoted, null for /dev/null; a mode is
+   git's octal text. text is the file's part of the diff as it was given. */
+interface VcDiffHunk {
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: string[];
+}
+type VcDiffStatus = 'modified' | 'added' | 'deleted' | 'renamed' | 'copied' | 'unmerged';
+interface VcDiffFile {
+  oldPath: string | null;
+  newPath: string | null;
+  status: VcDiffStatus;
+  oldMode: string | null;
+  newMode: string | null;
+  binary: boolean;
+  /* a name is not UTF-8 (shown one character per byte): only the whole file can be picked */
+  notUtf8: boolean;
+  header: string[];
+  hunks: VcDiffHunk[];
+  text: string;
+}
+/* a whole file ({file}), a hunk ({file, hunk}) or lines of one by their index in its lines ({file, hunk, lines}) */
+interface VcDiffPick {
+  file: number;
+  hunk?: number;
+  lines?: number[];
+}
+interface VcDiffApi {
+  /* the switches a git diff for parse is taken with, after the subcommand */
+  gitArgs: readonly string[];
+  parse(text: string): VcDiffFile[];
+  /* the patch for the picks, to apply forwards or with --reverse; null when nothing is picked */
+  patch(files: VcDiffFile[], picks: VcDiffPick[], reverse?: boolean): string | null;
+}
+
+/* ---------- modules: JSON-RPC for language servers (lsp-rpc.ts) ---------- */
+
+/* Content-Length framed bodies, in order, to the decoder's function; push throws lsp-error at the first fault in
+   the framing and refuses after it. */
+interface LspRpcDecoder {
+  push(chunk: string): void;
+}
+interface LspRpcOptions {
+  frameTimeout?: number;
+  /* framed text for the server's input; false or a throw closes the connection */
+  write(text: string): boolean | void;
+  /* what to answer the server's requests with, by method (a value or a promise of one); the rest are answered
+     method not found */
+  requests?: Record<string, (params: unknown) => unknown>;
+  onNotification?(method: string, params: unknown): void;
+  /* once, when the connection closes (a broken stream, closed input, or close), with why */
+  onClose?(why: string): void;
+}
+/* A request's result (null when the server gave none); cancel rejects it and tells the server. */
+interface LspRpcRequest extends Promise<unknown> {
+  readonly id: number;
+  cancel(): void;
+}
+interface LspRpcConnection {
+  /* the server's output, as it comes */
+  receive(chunk: string): void;
+  /* TIMEOUT in ms (absent: LspRpc.DEFAULT_TIMEOUT; 0 or Infinity: none) */
+  request(method: string, params?: unknown, opts?: { timeout?: number }): LspRpcRequest;
+  notify(method: string, params?: unknown): void;
+  /* rejects every request still waiting with WHY */
+  close(why?: string): void;
+  /* why it closed, or null while open */
+  closed(): string | null;
+  /* how many requests wait for an answer */
+  pending(): number;
+}
+interface LspRpcApi {
+  encode(msg: unknown): string;
+  decoder(on: (body: string) => void): LspRpcDecoder;
+  connect(opts: LspRpcOptions): LspRpcConnection;
+  readonly HEADER_MAX: number;
+  readonly BODY_MAX: number;
+  readonly DEFAULT_TIMEOUT: number;
+}
+
+/* ---------- modules: EditorConfig (editorconfig.ts) ---------- */
+
+/* One .editorconfig: whether it says root = true, and its sections' names and pairs in order. */
+interface EditorConfigFile {
+  root: boolean;
+  sections: [glob: string, pairs: [name: string, value: string][]][];
+}
+interface EditorConfigApi {
+  parse(text: string): EditorConfigFile;
+  /* whether a section's GLOB matches REL, a path from its file's directory */
+  matches(glob: string, rel: string): boolean;
+  /* FILE's properties (FILE absolute), READ giving each directory's NAME file (.editorconfig) or null */
+  properties(file: string, read: (path: string) => string | null, name?: string): Map<string, string>;
+  /* the longest .editorconfig read; what the sections of one search may come to, each its name's length and
+     SECTION_COST */
+  readonly MAX_FILE: number;
+  readonly MAX_GLOBS: number;
+  readonly SECTION_COST: number;
+}
+
+/* ---------- editor: language server sessions (lsp.ts) ---------- */
+
+/* A declared server: its name, the major modes it serves, its argv, its settings (JSON, null for none, or a
+   function of the project's root giving them). */
+interface LspServer { name: string; modes: string[]; argv: string[]; settings: unknown }
+/* One server process for a root: starting (initialize sent), running, restarting (waiting to start again after
+   it ended), stopping, stopped, failed (ended too often in a row). */
+interface LspSession {
+  readonly name: string;
+  readonly root: string;
+  readonly state: 'starting' | 'running' | 'restarting' | 'stopping' | 'stopped' | 'failed';
+  readonly proc: EdProc | null;
+  readonly conn: LspRpcConnection | null;
+  /* the server's capabilities from its initialize answer, while it runs */
+  readonly capabilities: Record<string, unknown> | null;
+  readonly buffers: Set<EdBuffer>;
+  /* starts again since the last start by the user, or since it last ran for timing.healthy */
+  readonly restarts: number;
+  /* how it last ended */
+  readonly why: string | null;
+  /* the server's settings for this root (null: none) */
+  readonly settings: unknown;
+}
+interface EdLspApi {
+  /* the bounds in ms (and restartMax, a count); the suites shorten them */
+  timing: { connect: number; shutdown: number; exitWait: number; killWait: number; restartDelay: number; restartMax: number; healthy: number; idle: number; change: number; request: number; eldoc: number; diagnostics: number; completion: number; symbols: number };
+  /* a file: URI for an absolute path */
+  uri(path: string): string;
+  /* declare a server; while the image replays it is skipped with a message and null is returned */
+  define(name: string, modes: string[], argv: string[], settings?: unknown): LspServer | null;
+  servers(): LspServer[];
+  serverFor(b: EdBuffer): LspServer | null;
+  /* where B's server runs: its project, else its file's directory; null when its file is not on this machine */
+  rootOf(b: EdBuffer): string | null;
+  /* B's server's session in its root, started when there is none (or it had failed), B attached to it (eglot-mode on,
+     its document opened once the server runs) */
+  start(b: EdBuffer): LspSession;
+  /* settles once the session's server is initialized; rejects when it is shut down or fails */
+  ready(s: LspSession): Promise<void>;
+  shutdown(s: LspSession): Promise<void>;
+  shutdownAll(): Promise<void>;
+  /* null when every server was shut down while S shut down: nothing is started */
+  reconnect(s: LspSession): Promise<LspSession | null>;
+  sessions(): LspSession[];
+  sessionOf(b: EdBuffer): LspSession | null;
+  /* the last of the server's error output */
+  stderr(s: LspSession): string;
+  /* send B's edits since its server last heard of them (didChange), at once: before a request about B */
+  flush(b: EdBuffer): void;
+  /* the LSP languageId of a major mode */
+  languageId(mode: string): string;
+  /* B's diagnostics where they are now in its text, by place: severity 1 (error) to 4, message, source and code */
+  diagnostics(b: EdBuffer): { start: number; end: number; severity: number; message: string; source: string }[];
+  /* whether PATTERN, a watcher's glob, matches the path P as given; null for a pattern refused (the suites) */
+  globMatches(pattern: string, p: string): boolean | null;
+}
+
+/* vc-git.ts: the drawing git's buffers share, for the views of other version control (vc-jj.ts). A span is
+   [from, to, face] from its line's start, the face one of VcView.faces. A line's extra says what RET does there:
+   visit a file of the work tree at a line, show a revision (by the kind's show), or read more (by its more). */
+type VcSpans = [number, number, number][];
+interface VcRowExtra {
+  visit?: { path: string; line: number };
+  show?: string;
+  more?: boolean;
+}
+interface VcDrawer {
+  line(key: string, text: string, spans?: VcSpans, extra?: VcRowExtra): void;
+  /* a section under the current one: its heading, then BODY unless it is folded */
+  section(key: string, heading: string, spans: VcSpans, hasBody: boolean, body: () => void, extra?: VcRowExtra): void;
+}
+/* A kind of view: its buffers' name (`*NAME: REPO*`) and major mode, how its model is drawn and read again (g r),
+   and what RET does on a line that shows a revision or (in a kind that draws such a line) reads more. */
+interface VcViewKind {
+  name: string;
+  mode: string;
+  draw(model: unknown, r: VcRepo, d: VcDrawer): void;
+  read(r: VcRepo, model: unknown): Promise<unknown>;
+  show(r: VcRepo, rev: string): Promise<false>;
+  more?(b: EdBuffer): Promise<false>;
+}
+interface VcViewApi {
+  faces: { SECTION: number; DIM: number; BRANCH: number; REMOTE: number; HASH: number; HUNK: number; ADDED: number; REMOVED: number };
+  /* show MODEL in KIND's buffer for R (made when none is open) in the selected window; FRESH forgets its folds */
+  open(r: VcRepo, kind: VcViewKind, model: unknown, fresh: boolean): EdBuffer;
+  /* B's model, B a buffer of KIND; else a user-error */
+  model(b: EdBuffer, kind: VcViewKind): unknown;
+  /* what the line at point in B, a buffer of KIND, says RET does there; null on a line that says nothing */
+  at(b: EdBuffer, kind: VcViewKind): VcRowExtra | null;
+  /* the same for every selected line in Visual state (which it leaves), else for the line at point */
+  selected(b: EdBuffer, kind: VcViewKind): VcRowExtra[];
+  /* draw B again from its model, without reading */
+  redraw(b: EdBuffer): void;
+  /* read B again (its kind's read) and draw it, keeping folds and point */
+  refresh(b: EdBuffer): Promise<void>;
+  /* a file's hunks under D's current section, each a section of its lines that RET visits */
+  hunks(d: VcDrawer, path: string, hs: VcDiffHunk[]): void;
+  /* a file's heading: its label padded, then its name (`old -> new` for a rename or copy) */
+  fileHeading(label: string, path: string, orig: string | null): { text: string; spans: VcSpans };
+  /* a name as a line shows it: control characters as ? */
+  shown(s: string): string;
+}
+/* vc-jj.ts: a jj workspace's log, the status view SPC g g shows there */
+interface VcJjApi {
+  log(r: VcRepo): Promise<false>;
+}
 
 /* ---------- native: desktop Edwin (native/js) ---------- */
 
@@ -2357,6 +2885,7 @@ interface EdNatives {
   moduleManageCancel(id: number): boolean;
   /* run an embedded source (native/js/NAME or a core file) */
   load(name: string): void;
+  shippedConfig(name: string): string | null;
   args(): string[];
   print(s: string): void;
   eprint(s: string): void;
@@ -2366,6 +2895,7 @@ interface EdNatives {
   readFile(path: string): string | null;
   readFileBytes(path: string): Uint8Array | null;
   readFileBytes(path: string, revision: true): [Uint8Array, string] | null;
+  pathFromBytes?(bytes: Uint8Array): string | null;
   readRegularFileBytes(path: string, maxBytes: number): Uint8Array | null;
   previewFile(path: string, receive: (bytes: Uint8Array | null) => void): void;
   decodeUtf8(bytes: Uint8Array): string | null;
@@ -2373,7 +2903,10 @@ interface EdNatives {
   withStorageLock(path: string, update: () => void): void;
   writeFile(path: string, text: string | Uint8Array): void;
   appendFile(path: string, text: string): void;
+  /* mtime in milliseconds */
   stat(path: string): { dir: boolean; size: number; mtime: number; mode: number } | null;
+  /* Opaque version of the file at PATH, used by auto-revert. */
+  fileStamp(path: string): string | null;
   sameFile(a: string, b: string): boolean;
   realpath(path: string): string | null;
   readDir(path: string): [name: string, dir: boolean][];
@@ -2419,6 +2952,60 @@ interface EdNatives {
   workerCreate(source: string, receive: (data: unknown, error?: string) => void): number | null;
   workerPost(id: number, data: unknown, transfer?: unknown[]): void;
   workerTerminate(id: number): void;
+  /* child processes (native/src/proc.rs): ARGV run as it is, never through a shell, in a session of its own
+     with only its three descriptors; output, error and exit reach __native.handlers.proc. procSpawn throws
+     when it cannot run (no such program or directory, 64 already running). env changes the inherited
+     environment (null removes a name); past timeout ms it gets TERM, then KILL; past maxBytes of output and
+     error it is killed; output that is not UTF-8 ends it with an error unless lossy; merge sends its error
+     into its output. procWrite queues text for its input (false once that is closed); procKill signals its
+     process group (false when it is not running) */
+  procSpawn?(argv: string[], opts?: EdProcSpawnOptions): number;
+  procWrite?(id: number, text: string): boolean;
+  procCloseStdin?(id: number): void;
+  procKill?(id: number, signal?: EdProcSignal): boolean;
+  procList?(): { id: number; pid: number; argv: string[] }[];
+  /* the desktop's opener (native/src/open.rs): xdg-open TARGET once it passes the checks, not waited for;
+     null when it has started, else why not */
+  openExternal?(target: string, confirmed?: boolean): string | null;
+  /* tree-sitter (native/src/syntax.rs), with the grammars of the package's bundle (nix/grammars.nix), each named
+     as there (rust, python, c_sharp, ...), never by a path. synLoad loads NAME's grammar and gives its query
+     kinds (highlights, injections, locals, tags); synParse parses TEXT with it and gives the tree's number (at
+     most 256 kept until synFree); synQuery runs the grammar's KIND query over the tree between string indices
+     START and END, its captures four numbers each: the index in names, start, end, the pattern (with MATCHES
+     true also matches, a number per capture its match's captures share); synNodes gives the extents of the
+     named nodes holding START..END, innermost first, two numbers each. Each throws
+     why it cannot (no such grammar, a library that does not load, an ABI version tree-sitter does not read, a
+     parse or query past 1 s) */
+  synLoad?(name: string): string[];
+  synParse?(name: string, text: string): number;
+  synQuery?(tree: number, kind: string, start?: number, end?: number, matches?: boolean): { names: string[]; captures: number[]; matches?: number[] };
+  synNodes?(tree: number, start: number, end?: number): number[];
+  synFree?(tree: number): boolean;
+  /* the tree's text changed, DEL code units at POS replaced by INS, and the tree parsed again from itself (an edit
+     beside a surrogate pair's half is widened to the whole character); throws when the edit is not in the tree's
+     text, or when the reparse fails, which frees the tree */
+  synEdit?(tree: number, pos: number, del: number, ins: string): boolean | void;
+}
+type EdProcSignal = 'TERM' | 'KILL' | 'INT' | 'HUP' | 'QUIT' | 'STOP' | 'CONT' | 'USR1' | 'USR2';
+interface EdProcSpawnOptions {
+  cwd?: string;
+  env?: Record<string, string | null>;
+  clearEnv?: boolean;
+  timeout?: number;
+  maxBytes?: number;
+  lossy?: boolean;
+  rawStdout?: boolean;   // one code unit per output byte; stderr is still text
+  merge?: boolean;
+}
+/* How a child ended: after all of its output. code is null when a signal ended it; error says why Edwin
+   stopped it (output that is not UTF-8). */
+interface EdProcExit {
+  code: number | null;
+  signal: string | null;
+  timedOut: boolean;
+  truncated: boolean;
+  stdoutComplete?: boolean;
+  error?: string;
 }
 /* __native: what the shell's event loop calls (prelude.ts); main.ts sets the handlers. */
 interface EdNativeLoop {
@@ -2426,6 +3013,7 @@ interface EdNativeLoop {
     input: ((s: string) => void) | null;
     signal: ((name: string) => void) | null;
     sock: ((id: number, line: string | null) => void) | null;
+    proc: EdNativeProcHandler | null;
     gui?: ((json: string) => void) | null;
   };
   /* run the due timers; milliseconds to the next (-1: none) */
@@ -2437,8 +3025,11 @@ interface EdNativeLoop {
   input(s: string): void;
   signal(name: string): void;
   sock(id: number, line: string | null): void;
+  proc: EdNativeProcHandler;
   gui(json: string): void;
 }
+/* A child's output or error as it comes (text), then its exit, once (an EdProcExit). */
+type EdNativeProcHandler = (id: number, kind: 'out' | 'err' | 'exit', data: string | EdProcExit) => void;
 /* host-native.ts's module: the host, and the path helpers main.ts uses. */
 interface EdNativeHostModule {
   createHost(opts?: { storage?: EdHostStorage; dark?: boolean }): EdHost;
@@ -2467,8 +3058,10 @@ interface EdTermEncoder {
   bell(): string;
 }
 /* A decoded terminal event: a display event, or a reply to a query (the background colour, DA1). */
-/* a reply to a query term.ts sent: the kitty keyboard flags, the background colour, the primary device attributes */
-type EdTermEvent = EdDisplayEvent | { type: 'reply'; kind: 'kitty'; value: number } | { type: 'reply'; kind: 'background' | 'da1'; value: string };
+/* a reply to a query term.ts sent: the kitty keyboard flags, the background colour, the primary device attributes,
+   the colour scheme (also sent unasked when it changes) */
+type EdTermEvent = EdDisplayEvent | { type: 'reply'; kind: 'kitty'; value: number } | { type: 'reply'; kind: 'background' | 'da1'; value: string }
+  | { type: 'reply'; kind: 'scheme'; value: 'dark' | 'light' };
 interface EdTermDecoder {
   feed(text: string): EdTermEvent[];
   pending(): boolean;
@@ -2506,7 +3099,7 @@ interface EdClaudeRuntime {
 
 /* ---------- globals ----------
    Set by the file named; read by the files after it in the load order (README: scheme runtime text
-   editor-core editor-prims evil-core pool complete extras stack ai evil-ex org markdown dired ot sync display,
+   editor-core editor-prims evil-core pool complete extras stack ai evil-ex org markdown dired brain proc vc ot sync display,
    after host-browser.ts or the Node or native host). Module objects are typed as present: the readers that
    may run before them check globalThis.X first. */
 
@@ -2547,6 +3140,14 @@ declare var Markdown: EdModuleExports & {
   inFence(b: { rope: Rope; ver?: number; _mdf?: unknown; _mdfm?: unknown }, lineStart: number): boolean;
 };
 declare var Brain: BrainApi;
+declare var Vc: VcApi;
+declare var VcDiff: VcDiffApi;
+declare var VcView: VcViewApi;
+declare var VcJj: VcJjApi;
+/* lsp-rpc.ts */
+declare var LspRpc: LspRpcApi;
+/* editorconfig.ts */
+declare var EditorConfig: EditorConfigApi;
 /* ot.ts */
 declare var EdOT: EdOTApi;
 /* ai.ts reads it (also as window.claude) */
@@ -2554,7 +3155,6 @@ declare var claude: EdClaudeRuntime;
 
 /* native: the shell's natives and shipped Scheme (natives.rs), prelude.ts's loop, the modules */
 declare var __n: EdNatives;
-declare var __scm: Record<string, string>;
 declare var __native: EdNativeLoop;
 declare var EdNativeHost: EdNativeHostModule;
 declare var EdTerm: EdTermApi;
