@@ -54,7 +54,12 @@ function unquoteAt(s: string, i: number): [string, number] | null {
 let notUtf8 = false;
 function utf8(bytes: number[]): string {
   try { return decodeURIComponent(bytes.map(b => '%' + b.toString(16).padStart(2, '0')).join('')); }
-  catch (e) { notUtf8 = true; return String.fromCharCode(...bytes); }
+  catch (e) {
+    notUtf8 = true;
+    let raw = '';
+    for (const b of bytes) raw += String.fromCharCode(b);
+    return raw;
+  }
 }
 /* A name as git apply reads it: C-quoted when it has a quote, a backslash, a control character or a space (git
    apply would read a name with a space on a ---/+++ line as a name and a date). */
@@ -113,11 +118,15 @@ function malformed(lineNo: number, what: string): never {
 /* ---------- parsing ---------- */
 const FILE_START = /^(diff --git |diff --cc |diff --combined |\* Unmerged path )/;
 const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+/* The byte cap still admits millions of short lines. Bound parser and view allocations before building rows. */
+const MAX_LINES = 50000;
 
 /* TEXT, a unified diff as git prints it, as its files in order. Signals error when it is not one. */
 function parse(text: string): VcDiffFile[] {
   if (typeof text !== 'string') signal('wrong-type-argument', 'VcDiff.parse needs the diff\'s text');
-  const lines = text.split('\n');
+  const lines = text.split('\n', MAX_LINES + 2);
+  if (lines.length > MAX_LINES + (lines.at(-1) === '' ? 1 : 0))
+    throw new RangeError(`the diff is not shown: it has more than ${MAX_LINES} lines`);
   if (lines[lines.length - 1] === '') lines.pop();
   const files: VcDiffFile[] = [];
   let i = 0;
@@ -274,7 +283,8 @@ function hunks(f: VcDiffFile, pick: Map<number, true | Set<number>>, reverse: bo
       newStart = n ? before + 1 : before;
     }
     delta += n - o;
-    out.push(`@@ -${oldStart},${o} +${newStart},${n} @@`, ...body);
+    out.push(`@@ -${oldStart},${o} +${newStart},${n} @@`);
+    for (const l of body) out.push(l);
   });
   return out;
 }
@@ -308,7 +318,7 @@ function patch(files: VcDiffFile[], picks: VcDiffPick[], reverse = false): strin
       continue;
     }
     const body = hunks(f, fp as Map<number, true | Set<number>>, reverse);
-    if (body.length) out.push([...partialHeader(f, reverse), ...body].join('\n') + '\n');
+    if (body.length) out.push(partialHeader(f, reverse).join('\n') + '\n' + body.join('\n') + '\n');
   }
   return out.length ? out.join('') : null;
 }

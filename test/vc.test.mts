@@ -172,7 +172,9 @@ const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
 host.files = {
   read(n: string) { try { return fs.readFileSync(n, 'utf8'); } catch (e) { return null; } },
-  exists: (n: string) => fs.existsSync(n), resolve: (n: string) => path.resolve(root, n), truename: (n: string) => n, label: (n: string) => n,
+  exists: (n: string) => fs.existsSync(n), resolve: (n: string) => path.resolve(root, n),
+  truename: (n: string) => { try { return fs.realpathSync(n); } catch (e) { return n; } },
+  label: (n: string) => n,
   write() { throw new Error('not here'); }, remove() { throw new Error('not here'); }, list: () => [] as string[], cwd: root,
   tree: {
     entry(p: string) {
@@ -198,6 +200,12 @@ const T = { timeout: 20000 };
 const last = () => proc.calls[proc.calls.length - 1];
 const callsSince = (n: number) => proc.calls.slice(n);
 const vcLog = () => Ed.getBuffer('*vc-process*').text as string;
+
+async function asTrusted(dir: string, action: () => Promise<void>) {
+  const store = Ed.host.storage, key = `project-trust:${dir}`, was = store.get(key);
+  store.set(key, 'yes');
+  try { await action(); } finally { if (was === null) store.remove(key); else store.set(key, was); }
+}
 
 /* A git repository with one commit and an untracked file. */
 const gitDir = mkdir('git');
@@ -248,10 +256,11 @@ test('status of a git and a jj repository, in the root, with the fixed argv and 
   assert.equal(c.argv.some(a => /safe\.directory/.test(a)), false, 'safe.directory is never set');
   assert.deepEqual(c.opts.env, {
     GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_EDITOR: 'false', GIT_SEQUENCE_EDITOR: 'false', GIT_PAGER: 'cat',
-    GIT_DIR: null, GIT_WORK_TREE: null, GIT_INDEX_FILE: null, LC_ALL: null, LANGUAGE: null, LC_MESSAGES: 'C',
+    GIT_DIR: null, GIT_WORK_TREE: null, GIT_COMMON_DIR: null, GIT_INDEX_FILE: null, GIT_OBJECT_DIRECTORY: null,
+    GIT_NAMESPACE: null, GIT_QUARANTINE_PATH: null, GIT_CONFIG: null, LC_ALL: null, LANGUAGE: null, LC_MESSAGES: 'C',
   });
-  assert.deepEqual(proc.calls[proc.calls.length - 2].argv.slice(-5), ['config', '--show-scope', '--null', '--get-regexp', '^(filter|merge|diff|gpg|mailmap)\\.'], 'a read asks for the repository\'s drivers, signature programs and mailmap first');
-  /* diff-producing subcommands get --no-ext-diff and --no-textconv after the subcommand; commit keeps hooks */
+  assert.deepEqual(proc.calls[proc.calls.length - 2].argv.slice(-5), ['config', '--show-scope', '--null', '--get-regexp', '^(filter|merge|diff|gpg|mailmap|hook)\\.'], 'a read asks for the repository\'s drivers, signature programs and mailmap first');
+  /* diff-producing subcommands get --no-ext-diff and --no-textconv after the subcommand. */
   await Vc.run(g, ['diff', '--stat'], T);
   assert.deepEqual(last().argv.slice(last().argv.indexOf('diff')), ['diff', '--no-ext-diff', '--no-textconv', '--submodule=short', '--ignore-submodules=dirty', '--stat']);
   const j = Vc.repo(jjDir);
@@ -365,11 +374,140 @@ test('a repository whose own configuration names programs runs none of them thro
   direct(dir, 'git', 'checkout', '-q', '-b', 'control');
   assert.ok(fired().includes('post-checkout'), 'the control: plain checkout runs the hook');
   clear();
-  assert.equal((await Vc.run(g, ['checkout', '-q', '-b', 'through-vc'], T)).code, 0);
-  /* (a write keeps the repository's filter drivers: checkout may run them) */
-  assert.ok(!fired().includes('post-checkout'), 'checkout through Vc runs no hook');
-  assert.equal((await Vc.run(g, ['commit', '-q', '--allow-empty', '-m', 'hooked'], T)).code, 0);
-  assert.ok(fired().includes('pre-commit'), 'commit keeps its hooks');
+  await asTrusted(dir, async () => {
+    assert.equal((await Vc.run(g, ['checkout', '-q', '-b', 'through-vc'], T)).code, 0);
+    assert.ok(!fired().includes('post-checkout'), 'checkout through Vc runs no hook');
+    assert.equal((await Vc.run(g, ['commit', '-q', '--allow-empty', '-m', 'hooked'], T)).code, 0);
+    assert.ok(fired().includes('pre-commit'), 'trusted commit keeps its hooks');
+  });
+});
+
+test('untrusted Git writes require trust for configured drivers, not for a raw blob read', async () => {
+  const dir = mkdir('trust-drivers'), alias = path.join(root, 'trust-alias');
+  direct(dir, 'git', 'init', '-q', '-b', 'main');
+  fs.symlinkSync(dir, alias);
+  write(path.join(dir, 'new.txt'), 'ordinary data\n');
+  direct(dir, 'git', 'config', 'filter.fixture.clean', 'cat');
+  const g = Vc.repo(alias), asked: string[] = [], request = Ed.proc.requestProjectTrust;
+  Ed.proc.requestProjectTrust = async (d: string) => { asked.push(d); return false; };
+  try {
+    const n = proc.calls.length;
+    const read = await Vc.run(g, ['hash-object', '--no-filters', '--stdin-paths'], { ...T, input: 'new.txt\n' });
+    assert.match(read.out, /^[0-9a-f]{40}\n$/);
+    assert.deepEqual(asked, [], 'a read never requests trust');
+    await assert.rejects(Vc.run(g, ['add', '--', 'new.txt'], T), (e: unknown) => /needs project trust.*configured drivers/.test(Ed.errorText(e)));
+    assert.deepEqual(asked, [dir], 'one request, keyed by the canonical root');
+    assert.ok(callsSince(n).every(c => !c.argv.includes('add')), 'does not spawn the write');
+    assert.equal(direct(dir, 'git', 'ls-files', '--', 'new.txt'), '');
+  } finally { Ed.proc.requestProjectTrust = request; }
+});
+
+test('an untrusted commit with repository hooks is refused before spawning', async () => {
+  const dir = mkdir('trust-hook');
+  direct(dir, 'git', 'init', '-q', '-b', 'main');
+  const hook = path.join(dir, '.git', 'hooks', 'pre-commit');
+  const tree = host.files.tree, entry = tree.entry;
+  tree.entry = (p: string) => p === hook ? { kind: 'file', mode: 0o755, size: 0, mtime: 0 } : entry(p);
+  const asked: string[] = [], request = Ed.proc.requestProjectTrust;
+  Ed.proc.requestProjectTrust = async (d: string) => { asked.push(d); return false; };
+  try {
+    const n = proc.calls.length;
+    await assert.rejects(Vc.run(Vc.repo(dir), ['commit', '--allow-empty', '-m', 'not written'], T),
+      (e: unknown) => /needs project trust.*hooks/.test(Ed.errorText(e)));
+    assert.deepEqual(asked, [dir]);
+    assert.ok(callsSince(n).every(c => !c.argv.includes('commit')));
+  } finally {
+    tree.entry = entry;
+    Ed.proc.requestProjectTrust = request;
+  }
+});
+
+test('a Git write rejects a mismatched effective worktree', async () => {
+  const dir = mkdir('worktree-claim'), other = mkdir('worktree-other');
+  direct(dir, 'git', 'init', '-q', '-b', 'main');
+  direct(dir, 'git', 'config', 'core.worktree', other);
+  const n = proc.calls.length;
+  await assert.rejects(Vc.run(Vc.repo(dir), ['add', '--all'], T),
+    (e: unknown) => /effective worktree does not match|could not identify the worktree/.test(Ed.errorText(e)));
+  assert.deepEqual(callsSince(n).map(c => c.argv.includes('rev-parse')), [true], 'only the identity probe runs');
+});
+
+test('Git writes pin the linked worktree and its index before asynchronous final validation', async () => {
+  const wt = path.join(root, 'write-wt'), alias = path.join(root, 'write-wt-alias');
+  direct(gitDir, 'git', 'worktree', 'add', '-q', wt);
+  const worktreeGit = direct(wt, 'git', 'rev-parse', '--absolute-git-dir').trimEnd();
+  assert.ok(worktreeGit.startsWith(`${gitDir}/.git/worktrees/`));
+  fs.symlinkSync(wt, alias);
+  write(path.join(wt, 'pinned.txt'), 'linked worktree\n');
+  write(path.join(gitDir, 'pinned.txt'), 'main worktree\n');
+  const g = Vc.repo(alias);
+  const seen: string[] = [];
+  const x = await Vc.run(g, ['add', '--', 'pinned.txt'], { ...T, async beforeWrite() {
+    assert.ok(last().argv.includes('config'), 'validation comes after policy preflights');
+    fs.unlinkSync(alias);
+    fs.symlinkSync(gitDir, alias);
+    seen.push('checked');
+  } });
+  assert.equal(x.code, 0, x.err);
+  assert.deepEqual(seen, ['checked']);
+  assert.equal(last().opts.cwd, wt);
+  assert.ok(last().argv.includes(`--git-dir=${worktreeGit}`));
+  assert.ok(last().argv.includes(`--work-tree=${wt}`));
+  assert.equal(last().opts.env?.GIT_COMMON_DIR, `${gitDir}/.git`);
+  assert.ok(last().argv.includes('core.hooksPath=/dev/null'), 'ordinary writes do not enable hooks');
+  assert.equal(direct(wt, 'git', 'show', ':pinned.txt'), 'linked worktree\n');
+  assert.equal(direct(gitDir, 'git', 'ls-files', '--', 'pinned.txt'), '');
+});
+
+test('every Git rebase pins the todo instruction format, even for a trusted project', async () => {
+  const dir = mkdir('rebase-format'), g = { vcs: 'git', root: dir } as const;
+  direct(dir, 'git', 'init', '-q', '-b', 'main');
+  direct(dir, 'git', 'config', 'rebase.instructionFormat', '%f');
+  await asTrusted(dir, async () => { await Vc.run(g, ['rebase', '--quit'], T); });
+  assert.ok(last().argv.includes('rebase.instructionFormat=%s'));
+  await Vc.run(g, ['rebase', '--quit'], T);
+  assert.ok(last().argv.includes('rebase.instructionFormat=%s'));
+});
+
+test('Git preflights fail closed on an unsuccessful probe even when its code indicates no matches', async () => {
+  const spawn = Ed.proc.spawn, attempts: string[][] = [];
+  let timedOut = true;
+  Ed.proc.spawn = (argv: string[], opts: FakeProc['calls'][number]['opts']) => {
+    attempts.push(argv);
+    assert.ok(opts.timeout! > 0 && opts.timeout! < T.timeout, 'the preflight has its own time limit');
+    assert.ok(opts.maxBytes! > 0, 'the preflight has its own output bound');
+    return { argv, id: -1, write: () => false, closeStdin() {}, kill: () => false,
+      exit: Promise.resolve({ code: 1, signal: null, timedOut, truncated: false, stdoutComplete: timedOut }) };
+  };
+  try {
+    await assert.rejects(Vc.run(Vc.repo(gitDir), ['status'], T), (e: unknown) => /could not list .*timed out/.test(Ed.errorText(e)));
+    assert.equal(attempts.length, 1);
+    assert.ok(attempts[0].includes('config'));
+    timedOut = false;
+    await assert.rejects(Vc.run(Vc.repo(gitDir), ['status'], T), (e: unknown) => /could not list .*output incomplete/.test(Ed.errorText(e)));
+    assert.equal(attempts.length, 2);
+    assert.ok(attempts[1].includes('config'));
+  } finally { Ed.proc.spawn = spawn; }
+});
+
+test('Git transport uses noninteractive SSH and disables both built-in askpass paths', async () => {
+  const dir = mkdir('transport-env');
+  direct(dir, 'git', 'init', '-q', '-b', 'main');
+  direct(dir, 'git', 'remote', 'add', 'origin', gitDir);
+  const n = proc.calls.length;
+  const x = await Vc.run(Vc.repo(dir), ['fetch', '--dry-run', 'origin'], T);
+  assert.equal(x.code, 0, x.err);
+  const env = last().opts.env;
+  assert.equal(env?.GIT_TERMINAL_PROMPT, '0');
+  assert.equal(env?.GIT_ASKPASS, '');
+  assert.equal(env?.SSH_ASKPASS, '');
+  assert.equal(env?.SSH_ASKPASS_REQUIRE, 'never');
+  assert.equal(env?.GIT_SSH_COMMAND, 'ssh -oBatchMode=yes');
+  assert.equal(env?.GIT_SSH_VARIANT, 'ssh');
+  for (const c of callsSince(n).slice(0, -1)) {
+    assert.ok(c.opts.timeout! > 0 && c.opts.timeout! < T.timeout);
+    assert.ok(c.opts.maxBytes! > 0);
+  }
 });
 
 /* A program at BIN/NAME that touches MARKS/NAME, then copies its input or fails. */
@@ -408,9 +546,10 @@ test('every subcommand that is no write is a read, named or not; difftool, merge
   /* a name of no builtin is a read too (its alias emptied, git refuses it) */
   await Vc.run(g, ['zz-none'], T);
   assert.ok(last().argv.includes('--no-lazy-fetch'), 'a name in no list is a read');
-  /* a write keeps the repository's drivers and transport */
-  assert.equal((await Vc.run(g, ['add', 'a.txt'], T)).code, 0);
-  assert.equal(last().argv.includes('--no-lazy-fetch'), false, 'add is a write');
+  await asTrusted(dir, async () => {
+    assert.equal((await Vc.run(g, ['add', 'a.txt'], T)).code, 0);
+    assert.ok(!last().argv.includes('diff.evil.textconv='), 'a trusted write retains project drivers');
+  });
   direct(dir, 'git', 'reset', '-q');
   /* difftool, mergetool and help run the repository's tool commands: the control runs them, Vc starts nothing */
   for (const [c, m] of [[['difftool', '-y'], 'difftool'], [['difftool', 'HEAD~1', '--', 'a.txt'], 'difftool'], [['help', 'log'], 'man']] as const) {

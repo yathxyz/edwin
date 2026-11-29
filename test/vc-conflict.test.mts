@@ -90,6 +90,7 @@ const gitCases: { what: string; ours: string; base: string; theirs: string; flag
   { what: 'zdiff3, marker size 9 over 7-character runs', ours: '=======\nours\n>>>>>>> q\n', base: '=======\nbase\n', theirs: '=======\ntheirs\n|||||||\n', flags: ['--zdiff3', '--marker-size=9'] },
   /* ours starting with a line of jj's marker characters: git's labels, so git's conflict */
   { what: 'two-way, ours starting with +++++++ and %%%%%%% lines', ours: 'a\n+++++++ x\n%%%%%%% y\n', base: 'a\nb\n', theirs: 'a\nt\n', flags: [] },
+  { what: 'two-way, a separator-like line with a label', ours: 'a\n======= note\nmine\n', base: 'a\nbase\n', theirs: 'a\nyours\n', flags: [] },
   /* an opening marker of another length, with no closing marker of its own, before the conflict */
   { what: 'two-way, an 8-character <<<<<<<< line before', ours: 'x\n<<<<<<<< note\na\nmine\n', base: 'x\n<<<<<<<< note\na\nbase\n', theirs: 'x\n<<<<<<<< note\na\nyours\n', flags: [] },
 ];
@@ -97,14 +98,17 @@ const gitCases: { what: string; ours: string; base: string; theirs: string; flag
 test('git\'s two-way, diff3 and zdiff3 markers: each resolution gives git merge-file\'s --ours, --theirs and --union text', async () => {
   for (const { what, ours, base, theirs, flags, count, both, newline } of gitCases) {
     const marked = mergeFile(ours, base, theirs, ...flags);
-    const cs = Vc.conflicts(marked);
+    const diff3 = flags.includes('--diff3') || flags.includes('--zdiff3'), cs = Vc.conflicts(marked);
     assert.equal(cs.length, count ?? 1, `${what}: the conflicts in\n${marked}`);
-    for (const c of cs) { assert.equal(c.why, null, `${what}: well formed`); assert.equal(c.style, 'git'); }
-    for (const [key, flag] of [['C-c ^ u', '--ours'], ['C-c ^ l', '--theirs'], ['C-c ^ a', '--union']]) {
+    for (const c of cs) {
+      assert.equal(c.why, diff3 ? 'has a possible Git base marker of unknown provenance' : null, what);
+      assert.equal(c.style, diff3 ? null : 'git');
+    }
+    for (const [key, flag] of [['u', '--ours'], ['l', '--theirs'], ['a', '--union']]) {
       const b = visitText(marked);
       assert.ok(conflictOn(b), `${what}: the visit turns vc-conflict-mode on`);
       const git = mergeFile(ours, base, theirs, flag), want = flag === '--union' && both !== undefined ? both : newline && !git.endsWith('\n') ? git + '\n' : git;
-      assert.equal(await resolveAll(key), want, `${what}: ${key} as ${flag}`);
+      assert.equal(await resolveAll(`C-c ^ ${diff3 ? 'd ' : ''}${key}`), want, `${what}: ${key} as ${flag}`);
       assert.ok(conflictOn(b), `${what}: still on once the last conflict is resolved`);
       assert.equal(lastMessage(), 'No conflict left');
       kill(b);
@@ -126,7 +130,7 @@ test('in a real merge: diff3 markers from git merge, resolved to ours, are the f
   L('find-file', path.join(w, 'f'));
   const b = E.current;
   assert.ok(conflictOn(b));
-  assert.equal(await resolveAll('C-c ^ u'), want);
+  assert.equal(await resolveAll('C-c ^ d u'), want);
   kill(b);
 });
 
@@ -251,6 +255,22 @@ test('nested and malformed markers are left untouched with a message, by each re
   kill(b);
 });
 
+test('a base-shaped line in the upper side of a two-way Git conflict is preserved', async () => {
+  const marked = mergeFile('a\nours\n||||||| base\nstill ours\n', 'a\n', 'a\ntheirs\n');
+  assert.match(marked, /^<<<<<<< ours\nours\n\|{7} base\nstill ours\n=======\n/m);
+  assert.equal(Vc.conflicts(marked)[0].why, 'has a possible Git base marker of unknown provenance');
+  const b = visitText(marked);
+  assert.ok(conflictOn(b));
+  for (const key of ['C-c ^ u', 'C-c ^ l', 'C-c ^ a']) {
+    b.pt = marked.indexOf('still ours');
+    await keys(key);
+    assert.equal(b.text, marked, `${key} leaves ambiguous content unchanged`);
+    assert.equal(b.modified, false);
+    assert.match(lastMessage(), /unknown provenance.*if you know Git used diff3 or zdiff3/);
+  }
+  kill(b);
+});
+
 test('git\'s markers around a theirs that holds a >>>>>>> line: the conflict is refused, not cut at that line', async () => {
   /* git does not lengthen its markers for such a line, so the file reads the same as a conflict followed by a
      quoted >>>>>>> line: neither reading is taken */
@@ -308,18 +328,18 @@ test('] n and [ n go to the conflicts in order; a resolution is one change, undo
   await keys('[ n'); assert.equal(b.pt, cs[0].start); assert.equal(lastMessage(), 'No earlier conflict');
   await keys('C-c ^ n'); assert.equal(b.pt, cs[1].start, 'C-c ^ n');
   await keys('C-c ^ p'); assert.equal(b.pt, cs[0].start, 'C-c ^ p');
-  await keys('C-c ^ u');
+  await keys('C-c ^ d u');
   assert.equal(Vc.conflicts(b.text).length, 1);
   assert.equal(b.pt, cs[0].start, 'point at the resolved text');
   await keys('u');
   assert.equal(b.text, marked, 'u brings the markers back');
   /* in Insert state too */
-  await keys('i C-c ^ l');
+  await keys('i C-c ^ d l');
   assert.equal(b.text.slice(cs[0].start, cs[0].start + 7), 'zwei\nth');
   await keys('<escape>');
   /* the last conflict resolved, the mode stays on: u brings the markers back with their keys */
   b.pt = Vc.conflicts(b.text)[0].start;
-  await keys('C-c ^ u');
+  await keys('C-c ^ d u');
   assert.equal(Vc.conflicts(b.text).length, 0);
   assert.equal(lastMessage(), 'No conflict left');
   assert.ok(conflictOn(b), 'on after the last resolution');
@@ -328,8 +348,8 @@ test('] n and [ n go to the conflicts in order; a resolution is one change, undo
   b.pt = 0;
   await keys('] n');
   assert.equal(b.pt, Vc.conflicts(b.text)[0].start, '] n goes to it');
-  await keys('C-c ^ l');
-  assert.equal(Vc.conflicts(b.text).length, 0, 'C-c ^ l resolves it');
+  await keys('C-c ^ d l');
+  assert.equal(Vc.conflicts(b.text).length, 0, 'C-c ^ d l resolves it');
   kill(b);
   /* the buffer was open with no conflict when its file was given markers (auto-revert takes them in as text): the
      next visit turns the mode on */

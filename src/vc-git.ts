@@ -68,19 +68,21 @@ const READ = { timeout: 120000, maxBytes: MAX_BYTES };
 /* Commits listed: the recent ones of a branch with no upstream; at most so many unpulled or unpushed. */
 const RECENT = 10, AHEAD_MAX = 100;
 
-interface GitCommit { hash: string; subject: string }
+interface GitCommit { oid: string; hash: string; subject: string }
 /* A stash: its name (stash@{N}), the commit it is, and its subject. */
 interface GitStash { name: string; oid: string; subject: string }
-/* A file of a section: its path (a directory of untracked files ends in /), its old path for a rename or copy,
-   what happened to it, and its part of the section's diff (null: none read, or none). */
-interface GitFile { path: string; orig: string | null; label: string; diff: VcDiffFile | null }
-interface GitModel {
-  branch: string | null; oid: string | null; head: GitCommit | null;
-  upstream: string | null; gone: boolean; merge: GitCommit | null; ahead: number; behind: number;
+/* A file of a section, including its porcelain record (modes and HEAD/index object ids) and the attached diff. */
+interface GitFile { path: string; orig: string | null; label: string; record: string; gitlink: boolean; diff: VcDiffFile | null }
+interface GitStatusData {
+  branch: string | null; oid: string | null; stashCount: number;
+  upstream: string | null; gone: boolean; ahead: number; behind: number;
   untracked: GitFile[]; unmerged: GitFile[]; unstaged: GitFile[]; staged: GitFile[];
-  /* the diffs as parsed (what a pick of a hunk is taken from), and why one is not shown (null: it is) */
-  diffs: { unstaged: VcDiffFile[]; staged: VcDiffFile[] };
+}
+interface GitModel extends GitStatusData {
+  head: GitCommit | null; merge: GitCommit | null;
   notes: { unstaged: string | null; staged: string | null };
+  worktree: Map<string, string>;
+  untrackedPaths: string[] | null;
   stashes: GitStash[]; unpulled: GitCommit[]; unpushed: GitCommit[]; recent: GitCommit[];
   /* the merge, cherry-pick, revert or rebase in progress (null: none) */
   seq: GitSeq | null;
@@ -97,7 +99,7 @@ interface GitMark { path: string; line: number; keyword: string; text: string }
    how many (git am's too); the steps still to do, as the todo lists them. */
 type GitSeqOp = 'merge' | 'cherry-pick' | 'revert' | 'rebase' | 'am';
 interface GitTodo { text: string; oid: string | null }
-interface GitSeq { op: GitSeqOp; current: GitCommit | null; branch: string | null; onto: GitCommit | null; orig: string | null; step: number; of: number; todo: GitTodo[] }
+interface GitSeq { op: GitSeqOp; current: GitCommit | null; branch: string | null; onto: GitCommit | null; orig: string | null; step: number; of: number; todo: GitTodo[]; rebase?: { token: string; exec: boolean; readable: boolean } }
 /* A section: its id (the ids of its parents and its own key, joined by NUL), the line of its heading and the
    line past its end, whether it has a body to fold, its parent and children. */
 interface GitSection { id: string; start: number; end: number; body: boolean; parent: GitSection | null; children: GitSection[] }
@@ -159,15 +161,21 @@ function fields(entry: string, n: number): [string[], string] {
 }
 
 function failed(x: EdProcResult, what: string): never {
-  const why = x.error || (x.timedOut ? 'it took too long' : x.truncated ? 'its output was too long' : `exit ${x.code}`);
+  const why = x.error || (x.timedOut ? 'it took too long' : x.truncated ? 'its output was too long' : x.stdoutComplete === false ? 'its output was incomplete' : `exit ${x.code}`);
   return signal('process-error', `${what} failed (${why}): see *vc-process*`) as never;
 }
+const badRead = (x: EdProcResult) => x.error || x.timedOut || x.truncated || x.stdoutComplete === false;
 
 /* `git status --porcelain=v2 --branch --show-stash -z` into the model's head, upstream, stash count and files.
    Names are decoded lossily: they are shown, and a name that is not UTF-8 is not worth the whole buffer. */
-function readStatus(m: GitModel, out: string): number {
-  let stashes = 0;
-  const tokens = out.split('\0');
+async function readStatus(r: VcRepo, specs: string[] = []): Promise<GitStatusData> {
+  const x = await Vc.run(r, ['status', '--porcelain=v2', '--branch', '--show-stash', '-z', '--untracked-files=normal', '--find-renames', '--', ...specs], { ...READ, lossy: true });
+  if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, 'git status');
+  const m: GitStatusData = {
+    branch: null, oid: null, stashCount: 0, upstream: null, gone: false, ahead: 0, behind: 0,
+    untracked: [], unmerged: [], unstaged: [], staged: [],
+  };
+  const tokens = x.out.split('\0');
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
     if (!t) continue;
@@ -177,63 +185,90 @@ function readStatus(m: GitModel, out: string): number {
       else if (k === 'branch.head') m.branch = v === '(detached)' ? null : v;
       else if (k === 'branch.upstream') { m.upstream = v; m.gone = true; }
       else if (k === 'branch.ab') { const ab = /^\+(\d+) -(\d+)$/.exec(v); if (ab) { m.ahead = +ab[1]; m.behind = +ab[2]; m.gone = false; } }
-      else if (k === 'stash') stashes = +v || 0;
+      else if (k === 'stash') m.stashCount = +v || 0;
       continue;
     }
     const kind = t[0];
-    if (kind === '?') { m.untracked.push({ path: t.slice(2), orig: null, label: '', diff: null }); continue; }
+    if (kind === '?') { m.untracked.push({ path: t.slice(2), orig: null, label: '', record: t, gitlink: false, diff: null }); continue; }
     if (kind === 'u') {
       const [f, path] = fields(t, 10);
-      m.unmerged.push({ path, orig: null, label: U_LABEL[f[1]] || f[1], diff: null });
+      m.unmerged.push({ path, orig: null, label: U_LABEL[f[1]] || f[1], record: t, gitlink: f[2].startsWith('S'), diff: null });
       continue;
     }
     if (kind !== '1' && kind !== '2') continue;   // '!' (ignored) is not asked for
     const [f, path] = fields(t, kind === '2' ? 9 : 8);
     const orig = kind === '2' ? tokens[++i] : null, [x, y] = f[1];
-    const of = (c: string) => ({ path, orig: (c === 'R' || c === 'C') ? orig : null, label: X_LABEL[c] || c, diff: null });
+    const gitlink = f[3] === '160000' || f[4] === '160000' || f[5] === '160000';
+    const of = (c: string) => ({ path, orig: (c === 'R' || c === 'C') ? orig : null, label: X_LABEL[c] || c, record: t, gitlink, diff: null });
     if (x !== '.') m.staged.push(of(x));
     if (y !== '.') m.unstaged.push(of(y));
   }
-  return stashes;
+  return m;
 }
 
 /* The diff git HEAD prints (`diff`, `diff --cached` for the staged one, a `show` of a commit), with REVS after its
    switches, parsed, or why it is not shown. Strict UTF-8 unless LOSSY: a patch is never built from a lossy text,
    so a diff staging reads that is not UTF-8 shows its files without hunks; one only shown (a commit's) is read
    lossily, a byte that is not UTF-8 shown as U+FFFD. */
-async function readDiff(r: VcRepo, head: string[], revs: string[] = [], lossy = false): Promise<{ files: VcDiffFile[]; note: string | null }> {
-  const x = await Vc.run(r, [...head, ...VcDiff.gitArgs, '--find-renames', ...revs, '--'], { ...READ, lossy });
+async function readDiff(r: VcRepo, head: string[], revs: string[] = [], lossy = false, specs: string[] = []): Promise<{ files: VcDiffFile[]; note: string | null }> {
+  const x = await Vc.run(r, [...head, ...VcDiff.gitArgs, '--find-renames', '--full-index', ...revs, '--', ...specs], { ...READ, lossy });
   if (x.error) return { files: [], note: 'the diff is not shown: its text is not UTF-8' };
   if (x.truncated) return { files: [], note: `the diff is not shown: it is larger than ${MAX_BYTES / 1024 / 1024} MiB` };
+  if (x.stdoutComplete === false) return { files: [], note: 'the diff is not shown: its output was incomplete' };
   if (x.code !== 0) failed(x, `git ${head[0]}`);
   try { return { files: VcDiff.parse(x.out), note: null }; }
-  catch (e) { return { files: [], note: 'the diff is not shown: Edwin cannot read what git printed (see *vc-process*)' }; }
+  catch (e) { return { files: [], note: e instanceof RangeError ? e.message : 'the diff is not shown: Edwin cannot read what git printed (see *vc-process*)' }; }
 }
 
-/* Commits as `git log --format=%h %s ARGS --` lists them. */
+/* The display abbreviation is never passed back to Git as a revision. */
 async function readLog(r: VcRepo, args: string[]): Promise<GitCommit[]> {
-  const x = await Vc.run(r, ['log', '--format=%h %s', ...args, '--'], { ...READ, lossy: true });
-  if (x.code !== 0 || x.truncated) failed(x, 'git log');
-  return x.out.split('\n').filter(l => l).map(l => { const sp = l.indexOf(' '); return { hash: l.slice(0, sp), subject: l.slice(sp + 1) }; });
+  const x = await Vc.run(r, ['log', '--format=%H%x00%h%x00%s', ...args, '--'], { ...READ, lossy: true });
+  if (x.code !== 0 || badRead(x)) failed(x, 'git log');
+  return x.out.split('\n').filter(l => l).map(l => {
+    const [oid, hash, ...subject] = l.split('\0');
+    return { oid, hash, subject: subject.join(' ') };
+  });
 }
 /* The stashes, from the stash's reflog (log -g is a read; `git stash list` would keep the repository's
    signature programs). */
 async function readStashes(r: VcRepo): Promise<GitStash[]> {
   const x = await Vc.run(r, ['log', '--walk-reflogs', '--format=%gd%x00%H%x00%gs', 'refs/stash', '--'], { ...READ, lossy: true });
-  if (x.code !== 0 || x.truncated) failed(x, 'git log of the stashes');
+  if (x.code !== 0 || badRead(x)) failed(x, 'git log of the stashes');
   return x.out.split('\n').filter(l => l).map(l => { const [name, oid, ...subject] = l.split('\0'); return { name, oid, subject: subject.join(' ') }; });
 }
 
 /* The lines of a todo (a rebase's git-rebase-todo, the sequencer's todo) still to do, comments and blank lines left
    out: each as `VERB HASH SUBJECT` (the hash shortened, the `# ` git puts before a subject dropped), with the commit
    it names (null: a line that names none, an exec's or a label's). */
-function todoOf(text: string | null): GitTodo[] {
-  return (text || '').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#')).map(l => {
+async function todoOf(r: VcRepo, text: string | null): Promise<GitTodo[]> {
+  const todo = (text || '').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#')).map<GitTodo>(l => {
     const [verb, id = ''] = l.split(/\s+/, 2);
-    if (verb === 'exec' || verb === 'x' || !/^[0-9a-f]{4,64}$/.test(id)) return { text: shown(l), oid: null };
+    if (!/^(pick|p|reword|r|edit|e|squash|s|fixup|f|drop|d|revert)$/.test(verb) || !/^[0-9a-f]{4,64}$/.test(id)) return { text: shown(l), oid: null };
     const rest = l.slice(l.indexOf(id) + id.length).trim().replace(/^# /, '');
     return { text: shown(`${verb} ${id.slice(0, 7)}${rest ? ' ' + rest : ''}`), oid: id };
   });
+  /* A todo may hold Git-generated abbreviated object names. Resolve them as object prefixes, never as refs. */
+  const ids = [...new Set(todo.flatMap(t => t.oid ? [t.oid] : []))];
+  const byId = new Map<string, string | null>();
+  for (let k = 0; k < ids.length; k += 256) {
+    const batch = ids.slice(k, k + 256);
+    const x = await Vc.run(r, ['rev-parse', ...batch.map(id => '--disambiguate=' + id)], READ);
+    if (x.code !== 0 || badRead(x)) failed(x, 'git rev-parse');
+    const matches = [...new Set(x.out.split('\n').filter(oid => OID.test(oid)))];
+    for (const id of batch) {
+      const hits = matches.filter(oid => oid.startsWith(id));
+      byId.set(id, hits.length === 1 ? hits[0] : null);
+    }
+  }
+  for (const t of todo) if (t.oid) t.oid = byId.get(t.oid) ?? null;
+  return todo;
+}
+
+/* Git's full and abbreviated shell-step verbs. Match at a step boundary, not in a commit subject. */
+const hasExec = (todo: string) => /^[ \t\r]*(?:exec|x)(?=[ \t\r\n]|$)/m.test(todo);
+async function requireExecTrust(r: VcRepo) {
+  if (!Ed.proc.projectTrusted(r.root) && !await Ed.proc.requestProjectTrust(r.root))
+    signal('user-error', 'Executable rebase todo steps require a trusted project; the todo was not run');
 }
 const OID = /^[0-9a-f]{40,64}$/;
 const PSEUDO = ['CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD'];
@@ -247,40 +282,53 @@ const PSEUDO = ['CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD'];
    reftable repository needs it). The paths come from `rev-parse --git-path`, so a linked worktree's own are read.
    Precedence as git status has it: a rebase (or am), a merge, a pick, a revert, then a sequence stopped between
    two of its steps (its todo's first word says which). Reads only. */
-async function readSeq(r: VcRepo): Promise<GitSeq | null> {
+async function readSeq(r: VcRepo, rebaseStateOnly = false): Promise<GitSeq | null> {
   const px = await Vc.run(r, ['rev-parse', '--show-ref-format', ...['rebase-merge', 'rebase-apply', 'sequencer', 'MERGE_HEAD', ...PSEUDO].flatMap(p => ['--git-path', p])], { ...READ, lossy: true });
-  if (px.code !== 0 || px.error || px.timedOut || px.truncated) failed(px, 'git rev-parse');
+  if (px.code !== 0 || badRead(px)) failed(px, 'git rev-parse');
   const [format, ...paths] = px.out.split('\n');
   const [rm, ra, sq, mh, ...pseudo] = paths.map(p => (p.startsWith('/') ? p : join(r.root, p)));
   const files = Ed.host.files;
   if (!files || !files.tree || !mh) return null;
-  const read = (p: string) => { try { return files.read(p); } catch (e) { return null; } };
+  const read = (p: string) => {
+    try {
+      if (files.readRegular) return files.readRegular(p, MAX_BYTES);
+      const e = files.tree!.entry(p);
+      return e?.kind === 'file' && e.size <= MAX_BYTES ? files.read(p, MAX_BYTES) : null;
+    } catch (e) { return null; }
+  };
   const isDir = (p: string) => { try { const e = files.tree!.entry(p); return !!e && e.kind === 'dir'; } catch (e) { return false; } };
   const first = (p: string) => (read(p) || '').split('\n')[0].trim();
   const num = (p: string) => { const n = parseInt(first(p), 10); return Number.isFinite(n) ? n : 0; };
   const heads = new Map<string, string>();
   if (format === 'reftable') {
     const hx = await Vc.run(r, ['for-each-ref', '--include-root-refs', '--format=%(refname)%00%(objectname)', ...PSEUDO], { ...READ, lossy: true });
-    if (hx.code !== 0 || hx.error || hx.timedOut || hx.truncated) failed(hx, 'git for-each-ref');
+    if (hx.code !== 0 || badRead(hx)) failed(hx, 'git for-each-ref');
     for (const l of hx.out.split('\n')) { const [name, oid] = l.split('\0'); if (PSEUDO.includes(name) && OID.test(oid)) heads.set(name, oid); }
   } else PSEUDO.forEach((name, i) => { const oid = first(pseudo[i]); if (OID.test(oid)) heads.set(name, oid); });
-  const commit = async (oid: string | undefined): Promise<GitCommit | null> => (oid && OID.test(oid) ? (await readLog(r, ['--max-count=1', oid]))[0] || { hash: oid.slice(0, 7), subject: '' } : null);
+  const commit = async (oid: string | undefined): Promise<GitCommit | null> => (oid && OID.test(oid) ? (await readLog(r, ['--max-count=1', oid]))[0] || { oid, hash: oid.slice(0, 7), subject: '' } : null);
   const none: GitSeq = { op: 'merge', current: null, branch: null, onto: null, orig: null, step: 0, of: 0, todo: [] };
   const dir = isDir(rm) ? rm : isDir(ra) ? ra : null;
   if (dir) {
     const apply = dir === ra, at = (f: string) => dir + '/' + f;
     const [step, of] = [num(at(apply ? 'next' : 'msgnum')), num(at(apply ? 'last' : 'end'))];
     if (apply && read(at('applying')) !== null) return { ...none, op: 'am', step, of };
-    const head = first(at('head-name')), [current, onto] = await Promise.all([commit(heads.get('REBASE_HEAD')), commit(first(at('onto')))]);
+    const head = first(at('head-name')), orig = first(at('orig-head')), ontoOid = first(at('onto')), stopped = heads.get('REBASE_HEAD');
+    const raw = apply ? '' : read(at('git-rebase-todo'));
+    /* The original operation, its pinned commits and its current step. A replaced operation can have the same
+       branch and stopped commit; the private state file's identity and the actual todo/progress also count. */
+    const token = JSON.stringify([dir, files.stamp?.(at('orig-head')), head, orig, ontoOid, stopped, step, of,
+      read(at(apply ? 'original-commit' : 'done')), raw]);
+    const [current, onto] = rebaseStateOnly ? [null, null] : await Promise.all([commit(stopped), commit(ontoOid)]);
     return {
-      op: 'rebase', current, branch: head.startsWith('refs/heads/') ? head.slice(11) : null, onto, orig: OID.test(first(at('orig-head'))) ? first(at('orig-head')) : null,
-      step, of, todo: apply ? [] : todoOf(read(at('git-rebase-todo'))),
+      op: 'rebase', current, branch: head.startsWith('refs/heads/') ? head.slice(11) : null, onto, orig: OID.test(orig) ? orig : null,
+      step, of, todo: rebaseStateOnly ? [] : await todoOf(r, raw), rebase: { token, exec: raw !== null && hasExec(raw), readable: raw !== null },
     };
   }
+  if (rebaseStateOnly) return null;
   const merging = first(mh);
   if (OID.test(merging)) return { ...none, current: await commit(merging) };
   /* the todo's first line is the step it stopped at, done or not: git goes on from the line after it */
-  const todo = todoOf(read(sq + '/todo'));
+  const todo = await todoOf(r, read(sq + '/todo'));
   for (const [ref, op] of [['CHERRY_PICK_HEAD', 'cherry-pick'], ['REVERT_HEAD', 'revert']] as const)
     if (heads.has(ref)) return { ...none, op, current: await commit(heads.get(ref)), todo: todo.slice(1) };
   if (todo.length) return { ...none, op: todo[0].text.startsWith('revert ') ? 'revert' : 'cherry-pick', todo: todo.slice(1) };
@@ -322,38 +370,112 @@ async function readTodos(r: VcRepo): Promise<{ todos: GitMark[]; count: number; 
   return { todos, count, note: null };
 }
 
+/* Match only reversible path identities, including a rename's source. Porcelain paths are lossy,
+   and a C-quoted invalid path in a diff must not take the place of a differently encoded valid one. */
+function attachDiffs(files: GitFile[], diffs: VcDiffFile[]) {
+  const by = new Map<string, VcDiffFile | null>();
+  for (const d of diffs) {
+    if (d.notUtf8 || d.status === 'unmerged' || d.oldPath?.includes('�') || d.newPath?.includes('�')) continue;
+    const path = (d.newPath ?? d.oldPath)!;
+    by.set(path, by.has(path) ? null : d);
+  }
+  for (const f of files) {
+    const d = by.get(f.path);
+    const orig = d?.status === 'renamed' || d?.status === 'copied' ? d.oldPath : null;
+    if (d && f.orig === orig) f.diff = d;
+  }
+}
+
+function* filePaths(files: GitFile[]) {
+  for (const f of files) {
+    if (f.orig !== null) yield f.orig;
+    yield f.path;
+  }
+}
+
+/* The children git clean could delete or git add could pick up under an untracked directory. */
+async function readUntracked(r: VcRepo, specs: string[] = []): Promise<string[] | null> {
+  const x = await Vc.run(r, ['ls-files', '--others', '--exclude-standard', '-z', '--', ...specs], { ...READ, lossy: true });
+  return x.code === 0 && !x.error && !x.timedOut && !x.truncated && x.stdoutComplete !== false ? x.out.split('\0').filter(p => p) : null;
+}
+
+/* Fingerprint regular files by Git's raw blob id (no filters or attribute conversion), without reading
+   their contents into the frame. lstat gives modes and symlink targets; don't hash through a symlink
+   or read a special file. A path we cannot verify is left out, not treated as missing. */
+async function readWorktree(r: VcRepo, paths: Iterable<string>): Promise<Map<string, string>> {
+  const versions = new Map<string, string>(), tree = Ed.host.files?.tree;
+  if (!tree) return versions;
+  const parents = new Map<string, boolean>(), regular = new Map<string, number>();
+  for (const path of paths) {
+    if (versions.has(path) || regular.has(path) || path.includes('�')) continue;
+    const p = path.replace(/\/$/, '');
+    if (!p || p.split('/').some(s => !s || s === '.' || s === '..')) continue;
+    try {
+      let safe = true;
+      for (let k = p.indexOf('/'); k >= 0; k = p.indexOf('/', k + 1)) {
+        const dir = p.slice(0, k);
+        let ok = parents.get(dir);
+        if (ok === undefined) {
+          const e = tree.entry(join(r.root, dir));
+          parents.set(dir, ok = e === null || e.kind === 'dir');
+        }
+        if (!ok) { safe = false; break; }
+      }
+      if (!safe) continue;
+      const e = tree.entry(join(r.root, p));
+      if (!e) versions.set(path, 'missing');
+      else if (e.kind === 'file') regular.set(path, e.mode);
+      else if (e.kind === 'dir') versions.set(path, `dir:${e.mode}`);
+      else if (e.kind === 'link' && e.target !== undefined && !e.target.includes('�')) versions.set(path, `link:${e.target}`);
+    } catch { /* unverifiable */ }
+  }
+  if (regular.size) {
+    const escaped: Record<string, string> = { '\r': '\\r', '\n': '\\n', '"': '\\"', '\\': '\\\\' };
+    const input = [...regular.keys()].map(p => `"${join(r.root, p).replace(/[\r\n"\\]/g, c => escaped[c])}"\n`).join('');
+    const x = await Vc.run(r, ['hash-object', '--no-filters', '--stdin-paths'], { ...READ, input });
+    if (x.code === 0 && !x.error && !x.timedOut && !x.truncated && x.stdoutComplete !== false) {
+      const oids = x.out.trimEnd().split('\n');
+      if (oids.length === regular.size && oids.every(oid => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid))) {
+        let i = 0;
+        for (const [p, mode] of regular) versions.set(p, `${mode}:${oids[i++]}`);
+      }
+    }
+  }
+  return versions;
+}
+
+async function readPreimages(r: VcRepo, m: GitModel) {
+  if (m.untracked.length) m.untrackedPaths = await readUntracked(r);
+  function* paths() {
+    yield* filePaths(m.unmerged);
+    yield* filePaths(m.unstaged);
+    yield* filePaths(m.staged);
+    if (m.untrackedPaths) yield* m.untrackedPaths;
+  }
+  m.worktree = await readWorktree(r, paths());
+}
+
 /* Everything the buffer shows, read from REPO; the TODO lines only with TODOS (a status drawn, not a commit's
    check of what is staged). */
 async function collect(r: VcRepo, todos = false): Promise<GitModel> {
-  const m: GitModel = {
-    branch: null, oid: null, head: null, upstream: null, gone: false, merge: null, ahead: 0, behind: 0,
-    untracked: [], unmerged: [], unstaged: [], staged: [], diffs: { unstaged: [], staged: [] }, notes: { unstaged: null, staged: null },
-    stashes: [], unpulled: [], unpushed: [], recent: [], seq: null, todos: [], todoCount: 0, todoNote: null,
-  };
   const [st, un, ix, todo] = await Promise.all([
-    Vc.run(r, ['status', '--porcelain=v2', '--branch', '--show-stash', '-z', '--untracked-files=normal', '--find-renames'], { ...READ, lossy: true }),
-    readDiff(r, ['diff']), readDiff(r, ['diff', '--cached']), todos ? readTodos(r) : { todos: [], count: 0, note: null },
+    readStatus(r), readDiff(r, ['diff']), readDiff(r, ['diff', '--cached']), todos ? readTodos(r) : { todos: [], count: 0, note: null },
   ]);
-  m.todos = todo.todos; m.todoCount = todo.count; m.todoNote = todo.note;
-  if (st.code !== 0 || st.truncated) failed(st, 'git status');
-  const stashes = readStatus(m, st.out);
-  m.diffs = { unstaged: un.files, staged: ix.files };
-  m.notes = { unstaged: un.note, staged: ix.note };
-  /* each file's part of its section's diff: by the path it has now (the old one for a deletion) */
-  const attach = (files: GitFile[], diff: VcDiffFile[]) => {
-    const by = new Map<string, VcDiffFile>();
-    for (const f of diff) if (f.status !== 'unmerged') by.set((f.newPath ?? f.oldPath)!, f);
-    for (const f of files) f.diff = by.get(f.path) || null;
+  const m: GitModel = {
+    ...st, head: null, merge: null, notes: { unstaged: un.note, staged: ix.note },
+    worktree: new Map(), untrackedPaths: null, stashes: [], unpulled: [], unpushed: [], recent: [], seq: null,
+    todos: todo.todos, todoCount: todo.count, todoNote: todo.note,
   };
-  attach(m.unstaged, un.files); attach(m.staged, ix.files);
+  attachDiffs(m.unstaged, un.files); attachDiffs(m.staged, ix.files);
   const upstream = m.upstream !== null && !m.gone;
   const [head, merge, unpulled, unpushed, stash, seq] = await Promise.all([
-    m.oid === null ? [] : readLog(r, ['--max-count=' + (upstream ? 1 : RECENT), 'HEAD']),
+    m.oid === null ? [] : readLog(r, ['--max-count=' + (upstream ? 1 : RECENT), m.oid]),
     upstream ? readLog(r, ['--max-count=1', '@{upstream}']) : [],
     upstream && m.behind ? readLog(r, ['--max-count=' + AHEAD_MAX, 'HEAD..@{upstream}']) : [],
     upstream && m.oid !== null && m.ahead ? readLog(r, ['--max-count=' + AHEAD_MAX, '@{upstream}..HEAD']) : [],
-    stashes ? readStashes(r) : [],
+    m.stashCount ? readStashes(r) : [],
     readSeq(r),
+    todos ? readPreimages(r, m) : undefined,
   ]);
   m.head = head[0] || null; m.merge = merge[0] || null;
   m.unpulled = unpulled; m.unpushed = unpushed; m.stashes = stash; m.seq = seq;
@@ -368,9 +490,9 @@ async function collect(r: VcRepo, todos = false): Promise<GitModel> {
    switch. */
 async function resolve(r: VcRepo, rev: string): Promise<string | null> {
   const x = await Vc.run(r, ['rev-parse', '--verify', '--quiet', '--end-of-options', rev + '^{commit}'], { ...READ, lossy: true });
-  if (x.code === 1 && !x.error && !x.timedOut) return null;
+  if (x.code === 1 && !badRead(x)) return null;
   const hash = x.out.trim();
-  if (x.code !== 0 || x.error || x.timedOut || x.truncated || !/^[0-9a-f]{40,64}$/.test(hash)) failed(x, 'git rev-parse');
+  if (x.code !== 0 || badRead(x) || !OID.test(hash)) failed(x, 'git rev-parse');
   return hash;
 }
 
@@ -452,18 +574,45 @@ function drawing(v: GitView, draw: (d: Drawer) => void): { lines: string[]; rows
   return { lines, rows, top };
 }
 
+/* Reuse an identity only for an exact, unambiguous match, independent of hunk offsets and array positions. */
+const hunkIds = new WeakMap<VcDiffHunk, number>();
+let nextHunkId = 0;
+function keepHunks(was: GitFile[], now: GitFile[]) {
+  const old = new Map(was.map(f => [f.path, f.diff]));
+  const unique = (hs: VcDiffHunk[]) => {
+    const by = new Map<string, VcDiffHunk | null>();
+    for (const h of hs) {
+      const key = h.lines.join('\n');
+      by.set(key, by.has(key) ? null : h);
+    }
+    return by;
+  };
+  for (const { path, diff } of now) {
+    const prior = old.get(path);
+    if (!prior || !diff || prior.oldPath !== diff.oldPath || prior.newPath !== diff.newPath || prior.status !== diff.status
+        || prior.oldMode !== diff.oldMode || prior.newMode !== diff.newMode || !prior.hunks.some(h => hunkIds.has(h))) continue;
+    const before = unique(prior.hunks);
+    for (const [key, h] of unique(diff.hunks)) {
+      const from = before.get(key), id = from && hunkIds.get(from);
+      if (h && id) hunkIds.set(h, id);
+    }
+  }
+}
+
 /* A file's HUNKS under D's current section, each a section of its lines; RET on a line visits PATH at that line of
    the new side (a removed line where it was). AT, when given, says what s, u and x act on at a hunk or a line. */
 function hunks(d: Drawer, path: string, hs: VcDiffHunk[], at?: (hunk: number, line?: number) => GitAt) {
   hs.forEach((h, k) => {
-    d.section('h' + k, h.header, [[0, h.header.length, F.HUNK]], true, () => {
+    let id = at ? hunkIds.get(h) : k;
+    if (id === undefined) hunkIds.set(h, id = ++nextHunkId);
+    d.section('h' + id, h.header, [[0, h.header.length, F.HUNK]], true, () => {
       let n = h.newStart;
       h.lines.forEach((l, j) => {
         const c = l[0];
-        d.line('l' + j, l, [[0, l.length, c === '+' ? F.ADDED : c === '-' ? F.REMOVED : c === '\\' ? F.DIM : 0]], { visit: { path, line: Math.max(1, n) }, at: at && at(k, j) });
+        d.line('l' + j, l, [[0, l.length, c === '+' ? F.ADDED : c === '-' ? F.REMOVED : c === '\\' ? F.DIM : 0]], { visit: path ? { path, line: Math.max(1, n) } : undefined, at: at && at(k, j) });
         if (c === ' ' || c === '+') n++;
       });
-    }, { visit: { path, line: Math.max(1, h.newStart) }, at: at && at(k) });
+    }, { visit: path ? { path, line: Math.max(1, h.newStart) } : undefined, at: at && at(k) });
   });
 }
 /* A file's heading: its label padded, then its name (`old -> new` for a rename or copy). */
@@ -492,7 +641,7 @@ function seqText(s: GitSeq): string {
 function drawStatus(v: GitStatus, d: Drawer) {
   const m = v.model, { line, section } = d;
   /* a commit's line; with NOFIX (a stash's, an unpulled one: not in HEAD's history) no fixup is for it */
-  const commitLine = (c: GitCommit, noFix = false) => line(c.hash, `${c.hash} ${shown(c.subject)}`, [[0, c.hash.length, F.HASH]], { commit: noFix ? undefined : c.hash, show: c.hash });
+  const commitLine = (c: GitCommit, noFix = false) => line(c.oid, `${c.hash} ${shown(c.subject)}`, [[0, c.hash.length, F.HASH]], { commit: noFix ? undefined : c.oid, show: c.oid });
   const top_ = (key: string, title: string, n: number, body: () => void, at?: GitAt) => {
     if (!n) return;
     const heading = `${title} (${n})`;
@@ -504,15 +653,15 @@ function drawStatus(v: GitStatus, d: Drawer) {
   {
     const h = 'Head:', head = m.head, dim = (n: number): [number, number, number] => [0, n, F.DIM];
     if (m.oid === null) line('head', `${label(h)}${shown(m.branch || '')} (no commit yet)`, [dim(5), [10, 10 + (m.branch || '').length, F.BRANCH]]);
-    else if (m.branch !== null) line('head', `${label(h)}${shown(m.branch)} ${head ? shown(head.subject) : ''}`, [dim(5), [10, 10 + m.branch.length, F.BRANCH]], { show: head ? head.hash : undefined });
-    else line('head', `${label(h)}${head ? head.hash + ' ' + shown(head.subject) : m.oid.slice(0, 7)}`, [dim(5), [10, 10 + (head ? head.hash : m.oid.slice(0, 7)).length, F.HASH]], { show: head ? head.hash : undefined });
+    else if (m.branch !== null) line('head', `${label(h)}${shown(m.branch)} ${head ? shown(head.subject) : ''}`, [dim(5), [10, 10 + m.branch.length, F.BRANCH]], { show: m.oid });
+    else line('head', `${label(h)}${head ? head.hash + ' ' + shown(head.subject) : m.oid.slice(0, 7)}`, [dim(5), [10, 10 + (head ? head.hash : m.oid.slice(0, 7)).length, F.HASH]], { show: m.oid });
     if (m.upstream !== null) {
       const u = shown(m.upstream);
-      line('merge', `${label('Merge:')}${u} ${m.gone ? '(gone)' : m.merge ? shown(m.merge.subject) : ''}`, [dim(6), [10, 10 + u.length, F.REMOTE], ...(m.gone ? [[11 + u.length, 17 + u.length, F.DIM] as [number, number, number]] : [])], { show: m.merge ? m.merge.hash : undefined });
+      line('merge', `${label('Merge:')}${u} ${m.gone ? '(gone)' : m.merge ? shown(m.merge.subject) : ''}`, [dim(6), [10, 10 + u.length, F.REMOTE], ...(m.gone ? [[11 + u.length, 17 + u.length, F.DIM] as [number, number, number]] : [])], { show: m.merge?.oid });
     }
     if (m.seq) {
       const t = seqText(m.seq);
-      line('seq', t, [[0, t.search(/[ ,]|$/), F.SECTION]], { show: m.seq.current ? m.seq.current.hash : undefined });
+      line('seq', t, [[0, t.search(/[ ,]|$/), F.SECTION]], { show: m.seq.current?.oid });
     }
     line('end:head', '');
   }
@@ -531,14 +680,21 @@ function drawStatus(v: GitStatus, d: Drawer) {
     for (const f of fs) {
       const { text, spans } = fileHeading(f.label, f.path, f.orig), hs = f.diff ? f.diff.hunks : [];
       section('f:' + f.path, text, spans, hs.length > 0, () => hunks(d, f.path, hs, (hunk, l) => (l === undefined ? { part, file: f, hunk } : { part, file: f, hunk, line: l })),
-        { visit: { path: f.path, line: 1 }, at: { part, file: f } });
+        { visit: f.path.includes('�') ? undefined : { path: f.path, line: 1 }, at: { part, file: f } });
     }
   };
   top_('untracked', 'Untracked files', m.untracked.length, files('untracked', m.untracked, null), { part: 'untracked', file: null });
   top_('unmerged', 'Unmerged paths', m.unmerged.length, files('unmerged', m.unmerged, null), { part: 'unmerged', file: null });
   top_('unstaged', 'Unstaged changes', m.unstaged.length, files('unstaged', m.unstaged, m.notes.unstaged), { part: 'unstaged', file: null });
   top_('staged', 'Staged changes', m.staged.length, files('staged', m.staged, m.notes.staged), { part: 'staged', file: null });
-  top_('stashes', 'Stashes', m.stashes.length, () => m.stashes.forEach(c => line(c.name, `${c.name} ${shown(c.subject)}`, [[0, c.name.length, F.HASH]], { show: c.name, stash: c })));
+  top_('stashes', 'Stashes', m.stashes.length, () => {
+    const counts = new Map<string, number>();
+    for (const { oid } of m.stashes) counts.set(oid, (counts.get(oid) || 0) + 1);
+    for (const c of m.stashes) {
+      const id = counts.get(c.oid) === 1 ? c.oid : `duplicate:${v.seq}:${c.name}`;
+      line(id, `${c.name} ${shown(c.subject)}`, [[0, c.name.length, F.HASH]], { show: c.oid, stash: c });
+    }
+  });
   const up = m.upstream === null ? '' : shown(m.upstream);
   const ahead = (list: GitCommit[], n: number, mine: boolean) => () => {
     list.forEach(c => commitLine(c, !mine));
@@ -603,7 +759,8 @@ function drawShow(v: GitShowView, d: Drawer) {
     const path = (f.newPath ?? f.oldPath)!, orig = f.status === 'renamed' || f.status === 'copied' ? f.oldPath : null;
     const lab = LABEL[f.status] + (f.binary ? ' (binary)' : f.oldMode && f.newMode && f.oldMode !== f.newMode ? ` (${f.oldMode} -> ${f.newMode})` : '');
     const { text, spans } = fileHeading(lab, path, orig);
-    d.section('f:' + path, text, spans, f.hunks.length > 0, () => hunks(d, path, f.hunks), { visit: { path, line: 1 } });
+    const lossy = f.notUtf8 || path.includes('�');
+    d.section(lossy ? `lossy:${f.header[0]}` : 'f:' + path, text, spans, f.hunks.length > 0, () => hunks(d, lossy ? '' : path, f.hunks), { visit: lossy ? undefined : { path, line: 1 } });
   }
 }
 
@@ -624,10 +781,22 @@ function draw(b: EdBuffer, at: string | null = null) {
   v.rows = rows; v.top = top;
   b.text = lines.join('\n') + '\n';
   b.modified = false; Ed.clearUndo(b);
-  let k = -1;
-  for (let p = id; p !== null && k < 0; p = p.includes('\0') ? p.slice(0, p.lastIndexOf('\0')) : null) k = rows.findIndex(r => r.id === p);
+  let k = id === null ? -1 : rows.findIndex(r => r.id === id);
+  if (k < 0 && at === null && was.row && (was.row.at?.hunk !== undefined || was.row.stash)) {
+    /* A vanished item must not turn into another hunk, stash, or the actionable file/part heading. */
+    const spacer = `\0end:${was.row.at?.part ?? 'stashes'}`;
+    k = rows.findIndex(r => r.id === spacer);
+    if (k < 0) k = rows.findIndex((r, j) => lines[j] === '' && !r.at && !r.stash);
+    if (k < 0) k = rows.length;   // the empty line after the final newline
+    if (EvilCore.stateOf(b) === 'visual') EvilCore.setState(b, 'motion');
+  } else if (k < 0 && id !== null) {
+    for (let p = id; p.includes('\0') && k < 0;) {
+      p = p.slice(0, p.lastIndexOf('\0'));
+      k = rows.findIndex(r => r.id === p);
+    }
+  }
   const line = k >= 0 ? k + 1 : Math.min(was.line, rows.length);
-  b.pt = Math.min(lineStartB(b, line) + (k >= 0 && was.row && rows[k].id === was.row.id ? was.col : 0), Ed.eol(b.rope, lineStartB(b, line)));
+  b.pt = Math.min(lineStartB(b, line) + (k >= 0 && was.row && rows[k]?.id === was.row.id ? was.col : 0), Ed.eol(b.rope, lineStartB(b, line)));
 }
 
 /* ---------- the buffer ---------- */
@@ -640,6 +809,9 @@ async function refresh(b: EdBuffer) {
   if (v.kind === 'status') {
     const m = await collect(v.repo, true);
     if (seq !== v.seq || !E.buffers.includes(b)) return;
+    keepHunks(v.model.unstaged, m.unstaged);
+    keepHunks(v.model.staged, m.staged);
+    if (EvilCore.stateOf(b) === 'visual') EvilCore.setState(b, 'motion');
     v.model = m;
   } else if (v.kind === 'ext') {
     const m = await v.ext.read(v.repo, v.model);
@@ -1166,24 +1338,69 @@ function pathspecs(files: GitFile[], withOrig: boolean): string[] {
 
 /* The patch of what T picks of its part's diff (the whole part, a file, a hunk or the selected lines), for
    `git apply` forwards or, REVERSE, with --reverse. Null when the pick holds no change. */
-function patchOf(v: GitStatus, t: GitTarget, reverse: boolean): string | null {
-  const diffs = v.model.diffs[t.part as 'unstaged' | 'staged'], files = t.file ? [t.file] : v.model[t.part];
-  const picks: VcDiffPick[] = files.map(f => {
-    const k = f.diff ? diffs.indexOf(f.diff) : -1;
-    if (k < 0) signal('user-error', `${shown(f.path)}: its diff is not read (${v.model.notes[t.part as 'unstaged' | 'staged'] || 'it has none'}); use a terminal`);
-    return t.hunk === undefined ? { file: k } : t.lines ? { file: k, hunk: t.hunk, lines: t.lines } : { file: k, hunk: t.hunk };
-  });
+function patchOf(v: GitStatus, t: GitTarget, files: GitFile[], reverse: boolean): string | null {
+  const diffs: VcDiffFile[] = [], picks: VcDiffPick[] = [];
+  for (const f of files) {
+    if (!f.diff || f.diff.notUtf8) signal('user-error', `${shown(f.path)}: its diff is not read (${v.model.notes[t.part as 'unstaged' | 'staged'] || 'it has none'}); use a terminal`);
+    const k = diffs.length;
+    diffs.push(f.diff!);
+    picks.push(t.hunk === undefined ? { file: k } : t.lines ? { file: k, hunk: t.hunk, lines: t.lines } : { file: k, hunk: t.hunk });
+  }
   return VcDiff.patch(diffs, picks, reverse);
 }
 
+function staleStatus(): never {
+  return signal('user-error', 'Git status changed or could not be verified; nothing was written. Review the refreshed status and try again') as never;
+}
+
+/* Freeze the selected paths and their preimages before asking. At the runner's write boundary,
+   compare only those paths, using full diffs as well for anything shown as a patch: git apply
+   can match a hunk at a different offset, and a matching index alone says nothing about the work tree. */
+function checkPreimages(v: GitStatus, part: GitPart, files: GitFile[]): () => Promise<void> {
+  const m = v.model, specs = pathspecs(files, true), untracked = part === 'untracked';
+  if (!specs.length || untracked && !m.untrackedPaths) staleStatus();
+  const paths = new Set<string>();
+  if (untracked) {
+    const roots = new Set(files.map(f => f.path));
+    for (const path of m.untrackedPaths!) {
+      if (roots.has(path)) paths.add(path);
+      else for (let k = path.indexOf('/'); k >= 0; k = path.indexOf('/', k + 1)) {
+        if (roots.has(path.slice(0, k + 1))) { paths.add(path); break; }
+      }
+    }
+  } else for (const p of filePaths(files)) paths.add(p);
+  if (!paths.size || [...paths].some(p => !m.worktree.has(p))) staleStatus();
+  const withDiff = files.some(f => f.diff);
+  if (part === 'unstaged' && files.some(f => f.gitlink && !f.diff)) staleStatus();
+  return async () => {
+    const [worktree, listed, status, diff] = await Promise.all([
+      readWorktree(v.repo, paths),
+      untracked ? readUntracked(v.repo, specs) : null,
+      untracked ? null : readStatus(v.repo, specs),
+      withDiff ? readDiff(v.repo, part === 'staged' ? ['diff', '--cached'] : ['diff'], [], false, specs) : null,
+    ]);
+    for (const path of paths) if (worktree.get(path) !== m.worktree.get(path)) staleStatus();
+    if (untracked) {
+      if (!listed || listed.length !== paths.size || listed.some(p => !paths.has(p))) staleStatus();
+      return;
+    }
+    const actual = status![part];
+    if (diff) attachDiffs(actual, diff.files);
+    const byPath = new Map(actual.map(f => [f.path, f]));
+    for (const f of files) {
+      const g = byPath.get(f.path);
+      if (!g || f.orig !== g.orig || f.record !== g.record || f.diff && f.diff.text !== g.diff?.text) staleStatus();
+    }
+  };
+}
+
 /* git ARGS in V's repository, a write, with INPUT on its standard input; signals when it fails. */
-async function git(v: GitStatus, args: string[], input?: string) {
-  const x = await Vc.run(v.repo, args, { timeout: 120000, maxBytes: 1024 * 1024, lossy: true, input });
+async function git(v: GitStatus, args: string[], beforeWrite: () => Promise<void>, input?: string) {
+  const x = await Vc.run(v.repo, args, { timeout: 120000, maxBytes: 1024 * 1024, lossy: true, input, beforeWrite });
   if (x.code !== 0 || x.error || x.timedOut) failed(x, `git ${args[0]}`);
 }
-/* `git apply` of PATCH with FLAGS: the user's apply.whitespace (which `fix` would make change the lines) and
-   apply.ignoreWhitespace (which would match context loosely) do not count. */
-const apply = (v: GitStatus, flags: string[], patch: string) => git(v, ['apply', ...flags, '--whitespace=nowarn', '--no-ignore-whitespace'], patch);
+/* Do not fix the selected whitespace or let context match it loosely, regardless of apply.* settings. */
+const applyArgs = (...flags: string[]) => ['apply', ...flags, '--whitespace=nowarn', '--no-ignore-whitespace'];
 
 /* What T names, for a message: the selected lines, a hunk, a file or a whole part. */
 function named(v: GitStatus, t: GitTarget): string {
@@ -1210,34 +1427,39 @@ async function act(what: string, actOn: (v: GitStatus, t: GitTarget) => Promise<
 CMD('git-status-stage', '', '', 'Stage what is at point (s): an untracked, unstaged or conflicted file (a conflict is then marked resolved), a hunk, a whole part of the status on its heading; in Visual state, the changed lines selected within one hunk.', () =>
   act('stage', async (v, t) => {
     if (t.part === 'staged') { Ed.message('Already staged'); return; }
-    if (t.hunk === undefined) return git(v, ['add', '--', ...pathspecs(t.file ? [t.file] : v.model[t.part], false)]);
-    const p = patchOf(v, t, false);
+    const files = t.file ? [t.file] : v.model[t.part];
+    if (t.hunk === undefined) return git(v, ['add', '--', ...pathspecs(files, false)], checkPreimages(v, t.part, files));
+    const p = patchOf(v, t, files, false);
     if (!p) { Ed.message('No change selected'); return; }
-    return apply(v, ['--cached'], p);
+    return git(v, applyArgs('--cached'), checkPreimages(v, t.part, files), p);
   }));
 CMD('git-status-unstage', '', '', 'Unstage what is at point (u): a staged file (a rename\'s both names), a hunk, all staged changes on their heading; in Visual state, the changed lines selected within one hunk.', () =>
   act('unstage', async (v, t) => {
     if (t.part !== 'staged') { Ed.message('Not staged'); return; }
-    if (t.hunk === undefined) return git(v, ['reset', '-q', '--', ...pathspecs(t.file ? [t.file] : v.model.staged, true)]);
-    const p = patchOf(v, t, true);
+    const files = t.file ? [t.file] : v.model.staged;
+    if (t.hunk === undefined) return git(v, ['reset', '-q', '--', ...pathspecs(files, true)], checkPreimages(v, t.part, files));
+    const p = patchOf(v, t, files, true);
     if (!p) { Ed.message('No change selected'); return; }
-    return apply(v, ['--cached', '--reverse'], p);
+    return git(v, applyArgs('--cached', '--reverse'), checkPreimages(v, t.part, files), p);
   }));
 CMD('git-status-discard', '', '', 'Discard what is at point, after asking (x): delete an untracked file or directory; put an unstaged file, hunk or the selected lines back as the index has them; take a staged one out of both the index and the work tree (refused where the work tree has other changes there). A conflict is not discarded.', () =>
   act('discard', async (v, t) => {
     if (t.part === 'unmerged') signal('user-error', 'A conflict is not discarded here: resolve it, then stage it with s');
     const files = t.file ? [t.file] : v.model[t.part];
-    let run: () => Promise<void>;
-    if (t.part === 'untracked') { const ps = pathspecs(files, false); run = () => git(v, ['clean', '-f', '-d', '-q', '--', ...ps]); }
-    else if (t.part === 'unstaged' && t.hunk === undefined) { const ps = pathspecs(files, false); run = () => git(v, ['checkout', '-q', '--', ...ps]); }
+    if (files.some(f => f.gitlink)) signal('user-error', 'A submodule is not discarded here: use Git in the submodule');
+    let args: string[], patch: string | undefined;
+    if (t.part === 'untracked') args = ['clean', '-f', '-d', '-q', '--', ...pathspecs(files, false)];
+    else if (t.part === 'unstaged' && t.hunk === undefined) args = ['checkout', '-q', '--no-recurse-submodules', '--', ...pathspecs(files, false)];
     else {
-      const p = patchOf(v, t, true);
+      const p = patchOf(v, t, files, true);
       if (!p) { Ed.message('No change selected'); return; }
-      run = () => apply(v, t.part === 'staged' ? ['--reverse', '--index'] : ['--reverse'], p);
+      patch = p;
+      args = t.part === 'staged' ? applyArgs('--reverse', '--index') : applyArgs('--reverse');
     }
+    const beforeWrite = checkPreimages(v, t.part, files);
     const it = named(v, t);
     if (!await Ed.yesOrNo(`${t.part === 'untracked' ? 'Delete' : 'Discard'} ${it}?`)) { Ed.message('Nothing discarded'); return; }
-    await run();
+    await git(v, args, beforeWrite, patch);
   }));
 
 /* ---------- committing ---------- */
@@ -1299,10 +1521,10 @@ function lastError(x: EdProcResult): string {
 /* git ARGS in R, a write whose hooks may print much (a commit, a rebase): no bound on its output, only a time, and
    kept of it the head of its output and the tail of its error output. INPUT goes to its standard input;
    KEEPMESSAGE and EDIT as Vc.run has them. */
-async function runLong(r: VcRepo, args: string[], input?: string, keepMessage = false, edit?: VcRunOptions['edit']): Promise<EdProcResult> {
+async function runLong(r: VcRepo, args: string[], { input, ...opts }: Pick<VcRunOptions, 'keepMessage' | 'edit' | 'beforeWrite'> & { input?: string } = {}): Promise<EdProcResult> {
   let out = '', err = '';
   const p = await Vc.start(r, args, {
-    timeout: COMMIT_TIMEOUT, lossy: true, keepMessage, edit,
+    timeout: COMMIT_TIMEOUT, lossy: true, ...opts,
     onOut: s => { if (out.length < OUT_KEPT) out += s; },
     onErr: s => { err += s; if (err.length > 2 * ERR_KEPT) err = err.slice(-ERR_KEPT); },
   });
@@ -1313,8 +1535,8 @@ async function runLong(r: VcRepo, args: string[], input?: string, keepMessage = 
   return { ...await p.exit, out, err };
 }
 /* git commit ARGS in R: its result said ("[main 1234567] subject"), the status buffers of R read again. */
-async function commitWith(r: VcRepo, args: string[], input?: string): Promise<EdProcResult> {
-  const x = await runLong(r, ['commit', ...args], input);
+async function commitWith(r: VcRepo, args: string[], input?: string, beforeWrite?: VcRunOptions['beforeWrite']): Promise<EdProcResult> {
+  const x = await runLong(r, ['commit', ...args], { input, beforeWrite });
   /* (a status that cannot be read again is said, the commit done all the same) */
   for (const b of buffersOf(r, 'status')) await refresh(b).catch(Ed.reportError);
   return x;
@@ -1324,29 +1546,63 @@ function said(x: EdProcResult) {
   Ed.message(l ? shown(l) : 'Committed');
 }
 
+interface RewriteHead { ref: string | null; oid: string }
+async function checkRewrite(r: VcRepo, expected: RewriteHead) {
+  const [ref, oid] = await Promise.all([symbolicHead(r), resolve(r, 'HEAD')]);
+  if (ref !== expected.ref || oid !== expected.oid)
+    signal('user-error', 'HEAD changed since this message was opened; no commit rewritten');
+}
+
+/* Publication that is already known locally, without fetching or contacting a remote. */
+async function published(r: VcRepo, head: RewriteHead): Promise<boolean> {
+  const refs = await Vc.run(r, ['for-each-ref', '--count=1', '--contains=' + head.oid, '--format=%(refname)', 'refs/remotes'], READ);
+  if (refs.code !== 0 || badRead(refs)) failed(refs, 'git for-each-ref');
+  if (refs.out) return true;
+  const branch = head.ref?.startsWith('refs/heads/') ? head.ref.slice(11) : null;
+  const up = branch !== null ? await upstreamOf(r, branch) : null;
+  const upstream = up ? await resolve(r, up.tracking) : null;
+  if (!upstream) return false;
+  const x = await Vc.run(r, ['merge-base', '--is-ancestor', head.oid, upstream], READ);
+  if (badRead(x) || x.code !== 0 && x.code !== 1) failed(x, 'git merge-base');
+  return x.code === 0;
+}
+
 /* Commit, amend or reword with a message written in the message buffer. */
 async function commit(kind: CommitKind): Promise<false> {
   const r = commitRepo();
   if (kind !== 'reword') await Vc.offerSave(r, 'committing');
   const m = await ready(r, kind);
+  const head: RewriteHead | null = kind === 'commit' ? null : { ref: m.branch === null ? null : `refs/heads/${m.branch}`, oid: m.oid! };
+  if (head) await checkRewrite(r, head);
   let text = '\n';
-  const key = r.root + '\0' + kind, last = kept.get(key);
+  const key = r.root + '\0' + kind + (head ? `\0${head.ref ?? ''}\0${head.oid}` : ''), last = kept.get(key);
   if (last !== undefined) text = last;
-  else if (kind !== 'commit') {
-    const x = await Vc.run(r, ['log', '-1', '--format=%B', 'HEAD', '--'], READ);
-    if (x.code !== 0 || x.error || x.truncated) failed(x, 'git log');
+  else if (head) {
+    const x = await Vc.run(r, ['log', '-1', '--format=%B', head.oid, '--'], READ);
+    if (x.code !== 0 || badRead(x)) failed(x, 'git log');
     text = x.out.replace(/\n+$/, '') + '\n';
   }
   const name = `*git-commit: ${r.root.slice(r.root.lastIndexOf('/') + 1) || '/'}*`;
   /* The command ends once the buffer is open (commands run one at a time, and C-c C-c is one): the commit runs
      when the message comes, its failure reported as a command's would be. */
-  const pending = Vc.message({ name, text: text + '\n' + template(r, m, kind), comment: '#' });
+  let approvedPublication = false;
+  const beforeFinish = head ? async () => {
+    approvedPublication = false;
+    await checkRewrite(r, head);
+    const known = await published(r, head);
+    await checkRewrite(r, head);
+    if (known && !await Ed.yesOrNo(`Rewrite published commit ${head.oid.slice(0, 7)}?`))
+      signal('user-error', 'No commit rewritten; the message is kept');
+    await checkRewrite(r, head);
+    approvedPublication = known;
+  } : undefined;
+  const pending = Vc.message({ name, text: text + '\n' + template(r, m, kind), comment: '#', beforeFinish });
   kept.delete(key);   // taken: an abort lets it go
-  void pending.then(msg => (msg === null ? undefined : commitMessage(r, kind, key, msg))).catch(Ed.reportError).finally(() => Ed.scheduleRender());
+  void pending.then(msg => (msg === null ? undefined : commitMessage(r, kind, key, msg, head, approvedPublication))).catch(Ed.reportError).finally(() => Ed.scheduleRender());
   return false;
 }
 /* git commit of MSG in R as KIND says. A commit git refuses (a hook said no) keeps MSG under KEY for the next. */
-async function commitMessage(r: VcRepo, kind: CommitKind, key: string, msg: string) {
+async function commitMessage(r: VcRepo, kind: CommitKind, key: string, msg: string, head: RewriteHead | null, approvedPublication: boolean) {
   /* The message on standard input, as written: it is cleaned already, and the repository's commit.cleanup or
      core.commentChar must not clean it again. */
   const args = ['--cleanup=verbatim', '-F', '-'];
@@ -1354,7 +1610,15 @@ async function commitMessage(r: VcRepo, kind: CommitKind, key: string, msg: stri
   /* the message alone: --only with no paths leaves the staged changes out; no pre-commit or commit-msg hook (owner decision 12) */
   if (kind === 'reword') args.unshift('--amend', '--only', '--no-verify');
   let x: EdProcResult;
-  try { x = await commitWith(r, args, msg); }
+  try {
+    if (head) await checkRewrite(r, head);
+    x = await commitWith(r, args, msg, head ? async () => {
+      await checkRewrite(r, head);
+      if (!approvedPublication && await published(r, head))
+        signal('user-error', 'The commit is now known to be published; no commit rewritten. Reopen the message to confirm');
+      await checkRewrite(r, head);
+    } : undefined);
+  }
   catch (e) { kept.set(key, msg); throw e; }
   if (x.code !== 0 || x.error || x.timedOut) {
     kept.set(key, msg);
@@ -1369,10 +1633,7 @@ async function fixupTarget(r: VcRepo): Promise<string> {
   const b = cur(), row = b.gitView ? here(b).row : undefined;
   let rev = row && row.commit;
   if (!rev) rev = (await Ed.readMini('Fix up commit (HEAD): ', '')).trim() || 'HEAD';
-  const x = await Vc.run(r, ['rev-parse', '--verify', '--quiet', '--end-of-options', rev + '^{commit}'], { ...READ, lossy: true });
-  const hash = x.out.trim();
-  if (x.code !== 0 || !/^[0-9a-f]{40,64}$/.test(hash)) signal('user-error', `Not a commit: ${shown(rev)}`);
-  return hash;
+  return await resolve(r, rev) || signal('user-error', `Not a commit: ${shown(rev)}`) as never;
 }
 async function fixup(): Promise<false> {
   const r = commitRepo();
@@ -1399,8 +1660,8 @@ const JJ_HISTORY = 'jj has its own commands for its changes and bookmarks; SPC g
 
 /* git ARGS in R, a write: its result, whatever its exit; one that could not run, ran too long or printed too much
    raised. */
-async function gitWrite(r: VcRepo, args: string[]): Promise<EdProcResult> {
-  const x = await Vc.run(r, args, WRITE);
+async function gitWrite(r: VcRepo, args: string[], beforeWrite?: VcRunOptions['beforeWrite']): Promise<EdProcResult> {
+  const x = await Vc.run(r, args, { ...WRITE, beforeWrite });
   if (x.error || x.timedOut || x.truncated) failed(x, `git ${args[0]}`);
   return x;
 }
@@ -1447,7 +1708,7 @@ function carried(x: EdProcResult): string {
 interface GitRefs { heads: Map<string, string>; remotes: string[]; tags: string[] }
 async function readRefs(r: VcRepo): Promise<GitRefs> {
   const x = await Vc.run(r, ['for-each-ref', '--format=%(objectname)%00%(refname)', 'refs/heads', 'refs/remotes', 'refs/tags'], { ...READ, lossy: true });
-  if (x.code !== 0 || x.truncated || x.error) failed(x, 'git for-each-ref');
+  if (x.code !== 0 || badRead(x)) failed(x, 'git for-each-ref');
   const refs: GitRefs = { heads: new Map(), remotes: [], tags: [] };
   for (const l of x.out.split('\n')) {
     const [oid, ref] = l.split('\0');
@@ -1460,14 +1721,29 @@ async function readRefs(r: VcRepo): Promise<GitRefs> {
   }
   return refs;
 }
-const refNames = (refs: GitRefs) => [...refs.heads.keys(), ...refs.remotes, ...refs.tags];
-/* The branch HEAD is on (an unborn one too), or null when it is detached. */
+const refNames = (refs: GitRefs) => [
+  ...Array.from(refs.heads.keys(), n => `refs/heads/${n}`),
+  ...refs.remotes.map(n => `refs/remotes/${n}`), ...refs.tags.map(n => `refs/tags/${n}`),
+];
+const shortRef = (ref: string) => ref.replace(/^refs\/(?:heads|remotes|tags)\//, '');
+/* Keep convenient short input, but do not let Git silently choose one of several offered refs. */
+function namedRef(refs: GitRefs, rev: string): string | undefined {
+  const names = refNames(refs);
+  if (names.includes(rev)) return rev;
+  const matches = names.filter(n => shortRef(n) === rev);
+  if (matches.length > 1) signal('user-error', `Ambiguous revision ${shown(rev)}: choose a fully qualified ref`);
+  return matches[0];
+}
+/* The full ref that HEAD points to, with no second dereference; null only when detached. */
+async function symbolicHead(r: VcRepo): Promise<string | null> {
+  const x = await Vc.run(r, ['symbolic-ref', '--quiet', '--no-recurse', 'HEAD'], READ);
+  if (x.code === 1 && !badRead(x)) return null;
+  if (x.code !== 0 || badRead(x)) failed(x, 'git symbolic-ref');
+  return x.out.trim();
+}
 async function currentBranch(r: VcRepo): Promise<string | null> {
-  const x = await Vc.run(r, ['symbolic-ref', '--quiet', 'HEAD'], { ...READ, lossy: true });
-  if (x.code === 1 && !x.error && !x.timedOut) return null;
-  if (x.code !== 0 || x.error || x.timedOut) failed(x, 'git symbolic-ref');
-  const ref = x.out.trim();
-  return ref.startsWith('refs/heads/') ? ref.slice(11) : null;
+  const ref = await symbolicHead(r);
+  return ref?.startsWith('refs/heads/') ? ref.slice(11) : null;
 }
 /* The commit point's line in B shows (a commit's line, the Head and Merge lines, a parent's), never a stash's. */
 function commitAt(b: EdBuffer): string | undefined {
@@ -1490,7 +1766,7 @@ async function revAt(r: VcRepo, b: EdBuffer, refs: GitRefs, current: string | nu
    default. */
 async function ask(prompt: string, cands: string[], def?: string, require = false): Promise<string> {
   const list = def === undefined ? cands : [def, ...cands.filter(c => c !== def)];
-  const p = def === undefined ? `${prompt}: ` : `${prompt} (${shown(/^[0-9a-f]{40,64}$/.test(def) ? def.slice(0, 7) : def)}): `;
+  const p = def === undefined ? `${prompt}: ` : `${prompt} (${shown(OID.test(def) ? def.slice(0, 7) : shortRef(def))}): `;
   return (await Ed.readMini(p, '', list.length ? () => list : null, { def, require, kind: 'git-rev', keepOrder: true, noIndex: true })).trim();
 }
 /* REV, typed or offered, as the full hash of its commit; refused when it names none. */
@@ -1528,17 +1804,19 @@ async function historyOp(op: (r: VcRepo, b: EdBuffer) => Promise<void>): Promise
    magit-checkout does. */
 async function checkout(r: VcRepo, b: EdBuffer) {
   const [refs, current] = await Promise.all([readRefs(r), currentBranch(r)]);
-  const rev = await ask('Checkout', refNames(refs), await revAt(r, b, refs, current));
+  const at = await revAt(r, b, refs, current);
+  const rev = await ask('Checkout', refNames(refs), at && refs.heads.has(at) ? 'refs/heads/' + at : at);
   if (!rev) signal('user-error', 'No branch or commit given');
-  if (refs.heads.has(rev)) {
-    const x = await gitWrite(r, ['switch', '--end-of-options', rev]);
+  const ref = namedRef(refs, rev);
+  if (ref?.startsWith('refs/heads/')) {
+    const x = await gitWrite(r, ['switch', '--no-overwrite-ignore', '--no-guess', '--end-of-options', shortRef(ref)]);
     if (x.code !== 0) refused(x, 'Not checked out');
     const said = /^(Switched to branch '.*'|Already on '.*')$/m.exec(x.err);
-    Ed.message((said ? shown(said[1]) : `On branch ${shown(rev)}`) + carried(x));
+    Ed.message((said ? shown(said[1]) : `On branch ${shown(shortRef(ref))}`) + carried(x));
     return;
   }
-  const oid = (await resolve(r, rev)) || signal('user-error', `Not a branch or commit: ${shown(rev)}`) as never;
-  const x = await gitWrite(r, ['switch', '--detach', oid]);
+  const oid = (await resolve(r, ref ?? rev)) || signal('user-error', `Not a branch or commit: ${shown(rev)}`) as never;
+  const x = await gitWrite(r, ['switch', '--no-overwrite-ignore', '--detach', oid]);
   if (x.code !== 0) refused(x, 'Not checked out');
   Ed.message(`HEAD detached at ${await described(r, oid)}` + carried(x));
 }
@@ -1547,10 +1825,12 @@ async function checkout(r: VcRepo, b: EdBuffer) {
    branch.autoSetupMerge); anything else as its commit's hash. */
 async function branchCreate(r: VcRepo, b: EdBuffer, checkout: boolean) {
   const [refs, current] = await Promise.all([readRefs(r), currentBranch(r)]);
-  const start = await ask(checkout ? 'Create and checkout branch starting at' : 'Create branch starting at', refNames(refs), (await revAt(r, b, refs, current)) ?? current ?? 'HEAD');
-  const oid = await commitOf(r, start), at = refNames(refs).includes(start) ? start : oid;
+  const base = await revAt(r, b, refs, current) ?? current ?? 'HEAD';
+  const start = await ask(checkout ? 'Create and checkout branch starting at' : 'Create branch starting at',
+    refNames(refs), refs.heads.has(base) ? 'refs/heads/' + base : base);
+  const ref = namedRef(refs, start), oid = await commitOf(r, ref ?? start), at = ref ?? oid;
   const name = await newName(r, 'branch', (await Ed.readMini('Name for new branch: ', '', null, { kind: 'git-branch-name' })).trim());
-  const x = await gitWrite(r, checkout ? ['switch', '-c', name, '--end-of-options', at] : ['branch', '--end-of-options', name, at]);
+  const x = await gitWrite(r, checkout ? ['switch', '--no-overwrite-ignore', '-c', name, '--end-of-options', at] : ['branch', '--end-of-options', name, at]);
   if (x.code !== 0) refused(x, 'No branch created');
   const where = await described(r, oid);
   Ed.message(checkout ? `Switched to a new branch ${shown(name)} at ${where}` + carried(x) : `Branch ${shown(name)} created at ${where}`);
@@ -1605,7 +1885,7 @@ async function reset(r: VcRepo, b: EdBuffer, mode: 'soft' | 'mixed' | 'hard') {
 async function overwritten(r: VcRepo, oid: string): Promise<string[]> {
   const list = async (args: string[], what: string) => {
     const x = await Vc.run(r, args, { ...READ, lossy: true });
-    if (x.code !== 0 || x.error || x.timedOut || x.truncated) failed(x, what);
+    if (x.code !== 0 || badRead(x)) failed(x, what);
     return x.out.split('\0').filter(p => p);
   };
   const [target, others, deleted] = await Promise.all([
@@ -1634,13 +1914,13 @@ async function overwritten(r: VcRepo, oid: string): Promise<string[]> {
 /* The files git left in conflict. */
 async function conflicted(r: VcRepo): Promise<string[]> {
   const x = await Vc.run(r, ['diff', '--name-only', '--diff-filter=U', '-z'], { ...READ, lossy: true });
-  if (x.code !== 0 || x.error || x.timedOut || x.truncated) failed(x, 'git diff');
+  if (x.code !== 0 || badRead(x)) failed(x, 'git diff');
   return x.out.split('\0').filter(p => p);
 }
 /* The files staged in R: the index differing from HEAD. */
 async function stagedFiles(r: VcRepo): Promise<string[]> {
   const x = await Vc.run(r, ['diff', '--cached', '--name-only', '-z'], { ...READ, lossy: true });
-  if (x.code !== 0 || x.error || x.timedOut || x.truncated) failed(x, 'git diff');
+  if (x.code !== 0 || badRead(x)) failed(x, 'git diff');
   return x.out.split('\0').filter(p => p);
 }
 /* Whether stash S carries staged changes: the tree of its index commit (its second parent) differs from its
@@ -1649,7 +1929,7 @@ async function stashHasIndex(r: VcRepo, s: GitStash): Promise<boolean> {
   const tree = async (parent: number) => {   // --verify takes one revision, and it alone keeps --end-of-options out of the output
     const x = await Vc.run(r, ['rev-parse', '--verify', '--end-of-options', `${s.oid}^${parent}^{tree}`], { ...READ, lossy: true });
     const hash = x.out.trim();
-    if (x.code !== 0 || x.error || x.timedOut || x.truncated || !/^[0-9a-f]{40,64}$/.test(hash)) failed(x, 'git rev-parse');
+    if (x.code !== 0 || badRead(x) || !OID.test(hash)) failed(x, 'git rev-parse');
     return hash;
   };
   return await tree(1) !== await tree(2);
@@ -1673,15 +1953,22 @@ const STASH_NAME = /^stash@\{\d+\}$/;
    shown (a name stands for a different stash once one is pushed or dropped); else one read at a prompt
    (stash@{0} first). */
 async function stashPick(r: VcRepo, b: EdBuffer, verb: string): Promise<GitStash> {
+  const row = b.gitView ? here(b).row?.stash : undefined;
   if (!await resolve(r, 'refs/stash')) signal('user-error', 'No stashes');
-  const stashes = (await readStashes(r)).filter(s => STASH_NAME.test(s.name)), row = b.gitView ? here(b).row : undefined;
-  if (row && row.stash) {
-    const s = stashes.find(x => x.name === row.stash!.name);
-    if (!s || s.oid !== row.stash.oid) signal('user-error', `The stashes changed since ${row.stash.name} was shown: g r reads them again`);
+  const stashes = (await readStashes(r)).filter(s => STASH_NAME.test(s.name));
+  if (row) {
+    const s = stashes.find(x => x.name === row.name && x.oid === row.oid);
+    if (!s) signal('user-error', `The stashes changed since ${row.name} was shown: g r reads them again`);
     return s!;
   }
   const name = await ask(`${verb} stash`, stashes.map(s => s.name), stashes.length ? stashes[0].name : undefined, true);
   return stashes.find(s => s.name === name) || signal('user-error', `Not a stash: ${shown(name)}`) as never;
+}
+
+/* Pop and drop need a reflog selector, not a commit OID. Check that it still names the captured stash. */
+async function checkStash(r: VcRepo, s: GitStash) {
+  if (await resolve(r, 'refs/' + s.name) !== s.oid)
+    signal('user-error', `The stashes changed since ${s.name} was shown: g r reads them again`);
 }
 /* z a and z p: a stash applied (POP: then dropped) with its staged changes staged again; when those do not apply
    to the index (git says so and changes nothing), applied again without, its changes then unstaged. A conflict is
@@ -1694,10 +1981,11 @@ async function stashApply(r: VcRepo, b: EdBuffer, pop: boolean) {
   await unmerged(r, `${s.name} not ${done}`);
   const staged = await stagedFiles(r), them = staged.length === 1 ? 'it' : 'them';
   if (staged.length && await stashHasIndex(r, s)) signal('user-error', `${s.name} not ${done}: ${listed(staged)} ${staged.length === 1 ? 'is' : 'are'} staged, and git would unstage ${them}; commit, unstage (u) or stash (z z) ${them} first`);
-  /* git applies by name alone, and a stash pushed or dropped while the prompt was open moves the names */
-  if (await resolve(r, s.name) !== s.oid) signal('user-error', `The stashes changed since ${s.name} was shown: g r reads them again`);
-  let x = await gitWrite(r, ['stash', sub, '--index', s.name]), unindexed = false;
-  if (x.code !== 0 && /conflicts in index\. Try without --index/i.test(x.err)) { unindexed = true; x = await gitWrite(r, ['stash', sub, s.name]); }
+  const rev = pop ? 'refs/' + s.name : s.oid, beforeWrite = () => checkStash(r, s);
+  let x = await gitWrite(r, ['stash', sub, '--index', rev], beforeWrite), unindexed = false;
+  if (x.code !== 0 && /conflicts in index\. Try without --index/i.test(x.err)) {
+    unindexed = true; x = await gitWrite(r, ['stash', sub, rev], beforeWrite);
+  }
   if (x.code !== 0 && /^CONFLICT /m.test(x.out + '\n' + x.err)) {
     const files = await conflicted(r);
     Ed.message(`${s.name} applied with conflicts${files.length ? ' in ' + listed(files) : ''}: resolve them and stage them (s); the stash is kept${pop ? ' (z k drops it)' : ''}`);
@@ -1711,11 +1999,9 @@ async function stashApply(r: VcRepo, b: EdBuffer, pop: boolean) {
 async function stashDrop(r: VcRepo, b: EdBuffer) {
   const s = await stashPick(r, b, 'Drop');
   if (!await Ed.yesOrNo(`Drop ${s.name} ${shown(s.subject)}?`)) { Ed.message('Nothing dropped'); return; }
-  /* git drops by name alone, and a stash pushed or dropped while the question was open moves the names */
-  if (await resolve(r, s.name) !== s.oid) signal('user-error', `The stashes changed since ${s.name} was shown: g r reads them again`);
-  const x = await gitWrite(r, ['stash', 'drop', s.name]);
+  const x = await gitWrite(r, ['stash', 'drop', 'refs/' + s.name], () => checkStash(r, s));
   if (x.code !== 0) refused(x, `${s.name} not dropped`);
-  Ed.message(firstLine(x.out) || `Dropped ${s.name}`);
+  Ed.message(firstLine(x.out).replace(/^Dropped refs\/stash@/, 'Dropped stash@') || `Dropped ${s.name}`);
 }
 
 /* t t: a lightweight tag at a revision, point's or HEAD; never signed, whatever tag.gpgSign says (a signed tag
@@ -1768,8 +2054,8 @@ const busy = new Map<string, string>();
    not UTF-8 or starts with `-` is left out. */
 async function readRemotes(r: VcRepo): Promise<string[]> {
   const x = await Vc.run(r, ['config', '--null', '--name-only', '--get-regexp', '^remote\\..+\\.url$'], { ...READ, lossy: true });
-  if (x.code === 1 && !x.error && !x.timedOut) return [];
-  if (x.code !== 0 || x.truncated || x.error) failed(x, 'git config');
+  if (x.code === 1 && !badRead(x)) return [];
+  if (x.code !== 0 || badRead(x)) failed(x, 'git config');
   const names = new Set<string>();
   for (const k of x.out.split('\0')) {
     const m = /^remote\.(.+)\.url$/s.exec(k);
@@ -1782,7 +2068,7 @@ async function readRemotes(r: VcRepo): Promise<string[]> {
 interface GitUpstream { remote: string; ref: string; tracking: string }
 async function upstreamOf(r: VcRepo, branch: string): Promise<GitUpstream | null> {
   const x = await Vc.run(r, ['for-each-ref', '--format=%(refname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)', 'refs/heads/' + branch], { ...READ, lossy: true });
-  if (x.code !== 0 || x.truncated || x.error) failed(x, 'git for-each-ref');
+  if (x.code !== 0 || badRead(x)) failed(x, 'git for-each-ref');
   for (const l of x.out.split('\n')) {
     const [ref, tracking, remote, merge] = l.split('\0');
     if (ref !== 'refs/heads/' + branch || !tracking || !remote) continue;
@@ -1900,6 +2186,13 @@ async function pullRun(r: VcRepo, branch: string, from: string): Promise<string>
   return `Pulled ${from} into ${shown(branch)}: now at ${await described(r, after)}${/^Fast-forward$/m.test(x.out) ? ' (fast-forward)' : ''}`;
 }
 
+/* Git's effective push URLs are internal to the comparison, not logged or displayed. */
+async function pushDestination(r: VcRepo, remote: string): Promise<string> {
+  const x = await Vc.run(r, ['remote', 'get-url', '--push', '--all', '--end-of-options', remote], READ);
+  if (x.code !== 0 || badRead(x) || !x.out) failed(x, 'git remote get-url');
+  return x.out;
+}
+
 /* p u and p f: push the current branch to its upstream (p u to a remote asked for, setting it as the upstream,
    when it has none); p f force-pushes after asking, its lease the commit the remote-tracking branch is at when
    asked, so what is overwritten is what the question named. */
@@ -1913,17 +2206,23 @@ async function pushPrep(r: VcRepo, force: boolean): Promise<[string, () => Promi
   }
   const to = upstreamName(up);
   if (!force) return [`Pushing ${shown(branch)} to ${to}`, () => pushRun(r, branch, up.remote, up.ref, [], to)];
-  const lease = await resolve(r, up.tracking);
+  const [lease, source, destination] = await Promise.all([resolve(r, up.tracking), resolve(r, `refs/heads/${branch}`), pushDestination(r, up.remote)]);
   if (!lease) signal('user-error', `${to} has not been fetched: f u fetches it, to see what a force push would discard`);
-  const x = await Vc.run(r, ['rev-list', '--count', `refs/heads/${branch}..${lease}`, '--'], { ...READ, lossy: true });
-  if (x.code !== 0 || x.error || x.timedOut || x.truncated) failed(x, 'git rev-list');
+  if (!source) signal('user-error', `${shown(branch)} has no commit to push`);
+  const x = await Vc.run(r, ['rev-list', '--count', `${source}..${lease}`, '--'], { ...READ, lossy: true });
+  if (x.code !== 0 || badRead(x)) failed(x, 'git rev-list');
   const n = +x.out.trim();
   const lost = n ? `, discarding ${n} commit${n === 1 ? '' : 's'} of ${to} not in ${shown(branch)} (the last ${await described(r, lease!)})` : '';
   if (!await Ed.yesOrNo(`Force push ${shown(branch)} to ${to}${lost}?`)) { Ed.message('Nothing pushed'); return null; }
-  return [`Force-pushing ${shown(branch)} to ${to}`, () => pushRun(r, branch, up.remote, up.ref, [`--force-with-lease=${up.ref}:${lease}`], to)];
+  const beforeWrite = async () => {
+    if (await pushDestination(r, up.remote) !== destination) signal('user-error', `The push destination for ${to} changed while asking; nothing pushed`);
+  };
+  return [`Force-pushing ${shown(branch)} to ${to}`, () => pushRun(r, branch, up.remote, up.ref,
+    ['--no-follow-tags', '--no-mirror', `--force-with-lease=${up.ref}:${lease}`], to, { source: source!, beforeWrite })];
 }
-async function pushRun(r: VcRepo, branch: string, remote: string, ref: string, extra: string[], to: string): Promise<string> {
-  const x = await Vc.run(r, ['push', '--progress', '--porcelain', ...extra, '--end-of-options', remote, `refs/heads/${branch}:${ref}`], REMOTE);
+async function pushRun(r: VcRepo, branch: string, remote: string, ref: string, extra: string[], to: string,
+                       { source = `refs/heads/${branch}`, beforeWrite }: Pick<VcRunOptions, 'beforeWrite'> & { source?: string } = {}): Promise<string> {
+  const x = await Vc.run(r, ['push', '--progress', '--porcelain', ...extra, '--end-of-options', remote, `${source}:${ref}`], { ...REMOTE, beforeWrite });
   if (x.error || x.timedOut || x.truncated) failed(x, 'git push');
   /* --porcelain: `FLAG\tFROM:TO\tSUMMARY` for the ref */
   const line = x.out.split('\n').find(l => /^[ +*!=-]\t/.test(l)), [flag, , summary = ''] = line ? line.split('\t') : [];
@@ -1970,7 +2269,7 @@ async function headNow(r: VcRepo): Promise<string> {
 /* The staged files that still hold a conflict marker, as `diff --cached --check` (a read) finds them. */
 async function markers(r: VcRepo): Promise<string[]> {
   const x = await Vc.run(r, ['diff', '--cached', '--check'], { ...READ, lossy: true });
-  if (x.error || x.timedOut || x.truncated || x.code !== 0 && x.code !== 2) failed(x, 'git diff --check');   // 2: it found something
+  if (badRead(x) || x.code !== 0 && x.code !== 2) failed(x, 'git diff --check');   // 2: it found something
   const files = new Set<string>();
   for (const l of x.out.split('\n')) { const m = /^(.+):\d+: leftover conflict marker$/.exec(l); if (m) files.add(m[1]); }
   return [...files];
@@ -2011,11 +2310,12 @@ async function mergePrep(r: VcRepo, b: EdBuffer): Promise<[string, () => Promise
   if (await seqStart(r, 'merge')) return stepPrep(r, 'merge', 'continue');
   const [refs, current] = await Promise.all([readRefs(r), currentBranch(r)]);
   const head = current !== null ? shown(current) : 'HEAD', at = await revAt(r, b, refs, current);
-  const rev = await ask(`Merge into ${head}`, refNames(refs).filter(n => n !== current), at === current ? undefined : at);
-  const oid = await commitOf(r, rev), named = refNames(refs).includes(rev), it = named ? shown(rev) : await described(r, oid);
+  const rev = await ask(`Merge into ${head}`, refNames(refs).filter(n => n !== 'refs/heads/' + current),
+    at && at !== current ? refs.heads.has(at) ? 'refs/heads/' + at : at : undefined);
+  const ref = namedRef(refs, rev), oid = await commitOf(r, ref ?? rev), it = ref ? shown(shortRef(ref)) : await described(r, oid);
   return [`Merging ${it} into ${head}`, async () => {
     const before = await resolve(r, 'HEAD');
-    const x = await runLong(r, ['merge', '--no-edit', '--end-of-options', named ? rev : oid], undefined, true);
+    const x = await runLong(r, ['merge', '--no-edit', '--end-of-options', ref ?? oid], { keepMessage: true });
     return seqSaid(r, 'merge', x, 'Not merged', async () => {
       const after = await resolve(r, 'HEAD');
       if (after === before) return `${head} already has ${it}: nothing merged`;
@@ -2041,14 +2341,14 @@ async function pickPrep(r: VcRepo, b: EdBuffer, kind: 'cherry-pick' | 'revert', 
     if (dots > 0 && dots + 2 < rev.length && rev[dots + 2] !== '.' && !rev.includes('..', dots + 2)) {
       const [from, to] = [rev.slice(0, dots), rev.slice(dots + 2)], range = `${await commitOf(r, from)}..${await commitOf(r, to)}`;
       const x = await Vc.run(r, ['rev-list', '--count', range, '--'], { ...READ, lossy: true });
-      if (x.code !== 0 || x.error || x.timedOut || x.truncated) failed(x, 'git rev-list');
+      if (x.code !== 0 || badRead(x)) failed(x, 'git rev-list');
       const n = +x.out.trim();
       if (!n) signal('user-error', `${shown(rev)} holds no commit`);
       revs = [range]; it = `${n} commit${n === 1 ? '' : 's'} (${shown(rev)})`;
     } else { revs = [await commitOf(r, rev)]; it = await described(r, revs[0]); }
   }
   return [`${S.doing} ${it}`, async () => {
-    const x = await runLong(r, [kind, '--no-edit', '--end-of-options', ...revs], undefined, true);
+    const x = await runLong(r, [kind, '--no-edit', '--end-of-options', ...revs], { keepMessage: true });
     return seqSaid(r, kind, x, `Not ${S.done.toLowerCase()}`, async () => `${S.done} ${it}: ${await headNow(r)}`);
   }];
 }
@@ -2068,9 +2368,10 @@ async function rebasePrep(r: VcRepo, b: EdBuffer, upstream: boolean): Promise<[s
     onto = up!.tracking;
   } else {
     const refs = await readRefs(r), at = await revAt(r, b, refs, branch);
-    const rev = await ask(`Rebase ${head} onto`, refNames(refs).filter(n => n !== branch), at === branch ? undefined : at);
-    const oid = await commitOf(r, rev), named = refNames(refs).includes(rev);
-    onto = named ? rev : oid; it = named ? shown(rev) : await described(r, oid);
+    const rev = await ask(`Rebase ${head} onto`, refNames(refs).filter(n => n !== 'refs/heads/' + branch),
+      at && at !== branch ? refs.heads.has(at) ? 'refs/heads/' + at : at : undefined);
+    const ref = namedRef(refs, rev), oid = await commitOf(r, ref ?? rev);
+    onto = ref ?? oid; it = ref ? shown(shortRef(ref)) : await described(r, oid);
   }
   return [`Rebasing ${head} onto ${it}`, async () => {
     const before = await resolve(r, 'HEAD'), ed = rebaseEditor(r);
@@ -2107,11 +2408,23 @@ async function stepPrep(r: VcRepo, kind: GitSeqKind, step: 'continue' | 'skip' |
     else q = `Abort the ${S.name}, putting HEAD back where it was before it (the commits it made and your resolutions discarded)?`;
     if (!await Ed.yesOrNo(q)) { Ed.message(`Nothing done: the ${S.name} is where it was`); return null; }
   }
+  if (kind === 'rebase' && step !== 'abort') {
+    if (!s!.rebase?.readable) signal('user-error', 'Cannot read the rebase todo; no rebase step run');
+    if (s!.rebase?.exec) await requireExecTrust(r);
+  }
+  const beforeWrite = kind === 'rebase' ? async () => {
+    const now = (await readSeq(r, true))?.rebase;
+    if (!now || now.token !== s!.rebase?.token) signal('user-error', 'The rebase changed while asking; no rebase step run');
+    if (step === 'abort') return;
+    if (!now!.readable) signal('user-error', 'Cannot read the rebase todo; no rebase step run');
+    if (now!.exec && !Ed.proc.projectTrusted(r.root))
+      signal('user-error', 'Executable rebase todo steps require a trusted project; the todo was not run');
+  } : undefined;
   const doing = step === 'continue' ? `Going on with the ${S.name}` : step === 'skip' ? `Skipping ${at ?? 'a commit'} in the ${S.name}` : `Aborting the ${S.name}`;
   return [doing, async () => {
     /* a rebase going on or skipping may come to a reword or a squash, whose message is written in the frame */
     const ed = kind === 'rebase' && step !== 'abort' ? rebaseEditor(r) : null;
-    const x = ed ? await rebaseRun(r, [kind, '--' + step], ed) : await runLong(r, [kind, '--' + step], undefined, true);
+    const x = ed ? await rebaseRun(r, [kind, '--' + step], ed, beforeWrite) : await runLong(r, [kind, '--' + step], { keepMessage: true, beforeWrite });
     if (step !== 'abort') return seqSaid(r, kind, x, `The ${S.name} did not go on`, async () => `${S.Name} done: ${await headNow(r)}`, ed);
     if (x.error || x.timedOut) failed(x, `git ${kind} --abort`);
     if (x.code !== 0) refused(x, `The ${S.name} is not aborted`);
@@ -2129,7 +2442,7 @@ async function stepPrep(r: VcRepo, kind: GitSeqKind, step: 'continue' | 'skip' |
    conflict on a pick or an edit is handed back unedited, as `:` would (the git-sequencer's way). Every rebase
    Edwin runs but its abort has the frame as its editors, so a reword left in the todo is reached by r r too. */
 interface RebaseEditor { edit: (file: string) => Promise<boolean | null>; aborted: 'todo' | 'message' | null; open: Set<EdBuffer>; todoDue: boolean }
-interface GitTodoPending { done(ok: boolean): void }
+interface GitTodoPending { repo: VcRepo; done(ok: boolean): void }
 /* the steps whose message git asks the frame for, by their todo verb */
 const EDITED_STEPS = new Set(['reword', 'r', 'squash', 's', 'fixup', 'f']);
 
@@ -2141,7 +2454,7 @@ const EDITED_STEPS = new Set(['reword', 'r', 'squash', 's', 'fixup', 'f']);
 function rebaseEditor(r: VcRepo, interactive = false): RebaseEditor {
   const ed: RebaseEditor = { aborted: null, open: new Set(), todoDue: interactive, edit: async file => {
     const px = await Vc.run(r, ['rev-parse', '--git-path', 'rebase-merge/git-rebase-todo', '--git-path', 'COMMIT_EDITMSG', '--git-path', 'rebase-merge/done'], { ...READ, lossy: true });
-    if (px.code !== 0 || px.error || px.timedOut || px.truncated) failed(px, 'git rev-parse');
+    if (px.code !== 0 || badRead(px)) failed(px, 'git rev-parse');
     const [todo, msg, done] = px.out.split('\n').slice(0, 3).map(p => truename(p.startsWith('/') ? p : join(r.root, p)));
     const f = truename(file), files = Ed.host.files!;
     if (f === todo) {
@@ -2167,8 +2480,8 @@ function rebaseEditor(r: VcRepo, interactive = false): RebaseEditor {
   return ed;
 }
 /* A rebase run with ED as its editors; a todo or message buffer still open when git ends goes with it. */
-async function rebaseRun(r: VcRepo, args: string[], ed: RebaseEditor): Promise<EdProcResult> {
-  try { return await runLong(r, args, undefined, false, ed.edit); }
+async function rebaseRun(r: VcRepo, args: string[], ed: RebaseEditor, beforeWrite?: VcRunOptions['beforeWrite']): Promise<EdProcResult> {
+  try { return await runLong(r, args, { edit: ed.edit, beforeWrite }); }
   finally { for (const b of ed.open) if (E.buffers.includes(b)) L.call('kill-buffer', [b]); }
 }
 
@@ -2186,7 +2499,7 @@ function editTodo(r: VcRepo, ed: RebaseEditor, file: string): Promise<boolean> {
   b.pt = Math.max(0, lineStartB(b, todoLines(b)[0] ?? 1));
   ed.open.add(b);
   return new Promise<boolean>(done => {
-    b.gitTodo = { done: (ok: boolean) => {
+    b.gitTodo = { repo: r, done: (ok: boolean) => {
       delete b.gitTodo; ed.open.delete(b);
       if (ok) try { Ed.host.files!.write(file, b.text); } catch (e) { Ed.reportError(e); ok = false; }
       if (!ok) ed.aborted = 'todo';
@@ -2242,8 +2555,8 @@ async function interactivePrep(r: VcRepo, b: EdBuffer): Promise<[string, () => P
   const rev = await ask('Rebase interactively from commit', refNames(await readRefs(r)), commitAt(b));
   const oid = await commitOf(r, rev), it = await described(r, oid);
   const x = await Vc.run(r, ['merge-base', '--is-ancestor', oid, headOid!], { ...READ, lossy: true });
-  if (x.code === 1 && !x.error && !x.timedOut) signal('user-error', `${it} is not in ${head}'s history: r i rebases a commit of it and those after it`);
-  if (x.code !== 0 || x.error || x.timedOut) failed(x, 'git merge-base');
+  if (x.code === 1 && !badRead(x)) signal('user-error', `${it} is not in ${head}'s history: r i rebases a commit of it and those after it`);
+  if (x.code !== 0 || badRead(x)) failed(x, 'git merge-base');
   await Vc.offerSave(r, 'rebasing');
   const parent = await resolve(r, oid + '^');
   const args = parent ? ['rebase', '-i', '--end-of-options', parent] : ['rebase', '-i', '--root'];
@@ -2266,9 +2579,11 @@ CMD('git-rebase-todo-fixup', '', '', 'Fix up the one before with the commit on t
 CMD('git-rebase-todo-drop', '', '', 'Drop the commit on this todo line (d): leave it out.', () => todoSet('drop'));
 CMD('git-rebase-todo-move-up', '', '', 'Move the step at point above the one before it (M-k, M-p).', () => todoMove(true));
 CMD('git-rebase-todo-move-down', '', '', 'Move the step at point below the one after it (M-j, M-n).', () => todoMove(false));
-CMD('git-rebase-todo-finish', '', '', 'Hand the todo back to git as it is (C-c C-c, Z Z): the rebase goes on with it.', () => {
-  const b = cur();
-  todoOfBuffer(b).done(true);
+CMD('git-rebase-todo-finish', '', '', 'Hand the todo back to git as it is (C-c C-c, Z Z): the rebase goes on with it.', async () => {
+  const b = cur(), pending = todoOfBuffer(b), text = b.text;
+  if (hasExec(text)) await requireExecTrust(pending.repo);
+  if (b.gitTodo !== pending || b.text !== text) signal('user-error', 'The rebase todo changed while asking; nothing handed to Git');
+  pending.done(true);
   L.call('kill-buffer', [b]);
   return false;
 });

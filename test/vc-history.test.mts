@@ -85,7 +85,12 @@ const done = async (mark: number) => { await until(() => Ed.getBuffer('*Messages
 const answer = async (text: string) => { await ed.type(text + '\n'); await Ed.whenIdle(); };
 /* git's writes run since call N (every subcommand but the reads these commands make). */
 const READS = new Set(['status', 'diff', 'log', 'config', 'rev-parse', 'for-each-ref', 'symbolic-ref', 'check-ref-format', 'ls-tree', 'ls-files', 'grep']);
-const writes = (n: number) => proc.calls.slice(n).map(c => c.argv).filter(a => a[0] === 'git').map(a => a.find((x, i) => i > 0 && !x.startsWith('-') && a[i - 1] !== '-c')!).filter(s => !READS.has(s));
+const writes = (n: number) => proc.calls.slice(n).flatMap(({ argv: a }) => {
+  if (a[0] !== 'git') return [];
+  const i = a.findIndex((x, k) => k > 0 && !x.startsWith('-') && a[k - 1] !== '-c'), sub = a[i];
+  if (READS.has(sub) || sub === 'hash-object' && a.length === i + 3 && a[i + 1] === '--no-filters' && a[i + 2] === '--stdin-paths') return [];
+  return [sub];
+});
 const argvOf = (sub: string) => { const c = proc.calls.filter(x => x.argv.includes(sub)).at(-1)!.argv; return c.slice(c.indexOf(sub)); };
 
 /* ---------- the fixture ---------- */
@@ -117,7 +122,7 @@ test('b b with local changes git would overwrite: refused with the files named, 
   assert.equal(headName(work), 'main');
   assert.equal(read(path.join(work, 'a.txt')), 'dirty\n');
   assert.deepEqual(writes(n), ['switch']);
-  assert.deepEqual(argvOf('switch'), ['switch', '--end-of-options', 'other']);
+  assert.deepEqual(argvOf('switch'), ['switch', '--no-overwrite-ignore', '--no-guess', '--end-of-options', 'other']);
   const sw = proc.calls.findLastIndex(c => c.argv.includes('switch'));
   assert.ok(proc.calls.slice(sw).some(c => c.argv.includes('status')), 'the status read again after it');
   write(path.join(work, 'a.txt'), 'a2\n');
@@ -159,7 +164,7 @@ test('b b on a log line with no branch detaches HEAD; leaving it with a commit m
   assert.equal(lastMessage(), `HEAD detached at ${FIRST} first`);
   assert.equal(headName(work), '', 'detached');
   assert.equal(rev(work, 'HEAD'), rev(work, 'main~1'));
-  assert.deepEqual(argvOf('switch'), ['switch', '--detach', rev(work, 'main~1')]);
+  assert.deepEqual(argvOf('switch'), ['switch', '--no-overwrite-ignore', '--detach', rev(work, 'main~1')]);
   await until(() => !proc.running().length && lines().some(l => l.startsWith(FIRST + ' (HEAD')), 'the log read again from the new HEAD');
   write(path.join(work, 'd.txt'), 'd\n');
   git(work, 'add', 'd.txt'); git(work, 'commit', '-q', '-m', 'detached work');
@@ -202,7 +207,7 @@ test('b c and b n create a branch at point\'s commit, checked out or not; a name
   assert.equal(lastMessage(), `Branch topic created at ${short(work, 'main')} second`);
   assert.equal(headName(work), 'feature');
   assert.equal(rev(work, 'topic'), rev(work, 'main'));
-  assert.deepEqual(argvOf('branch'), ['branch', '--end-of-options', 'topic', 'main']);
+  assert.deepEqual(argvOf('branch'), ['branch', '--end-of-options', 'topic', 'refs/heads/main']);
   /* refused before any write: a switch as a name, a name git would expand, one that exists, a switch as a revision */
   const n = proc.calls.length;
   for (const [bad, said] of [['--force', 'Not a valid branch name: --force'], ['@{-1}', 'Not a valid branch name: @{-1}'], ['a..b', 'Not a valid branch name: a..b']]) {
@@ -619,7 +624,7 @@ test('z p with local changes in the way: refused, nothing changed; z k drops aft
   await done(m);
   assert.equal(lastMessage(), 'stash@{0} popped');
   assert.deepEqual(writes(k2), ['stash'], 'one write, with --index');
-  assert.deepEqual(argvOf('pop'), ['pop', '--index', 'stash@{0}']);
+  assert.deepEqual(argvOf('pop'), ['pop', '--index', 'refs/stash@{0}']);
   assert.deepEqual(porcelain(work), ['M  a.txt', ' M c.txt'], 'a.txt still staged, c.txt back unstaged');
   assert.equal(read(path.join(work, 'c.txt')), 'plain\n');
   assert.deepEqual(stashes(work), ['stash@{0} On main: index', 'stash@{1} On main: both'], 'the plain stash dropped');
@@ -692,11 +697,18 @@ test('z p with local changes in the way: refused, nothing changed; z k drops aft
   git(work, 'checkout', '-q', '--', 'c.txt');
 });
 
-test('t t tags the commit at point, lightweight and never signed; t x deletes after asking', async () => {
+test('t t tags the commit at point, lightweight and never signed; t x deletes after asking', async t => {
   /* a repository that asks for signed tags, with a gpg program that leaves a marker */
   const marker = path.join(root, 'gpg-ran'), gpg = path.join(root, 'gpg.sh');
   write(gpg, `#!/bin/sh\ntouch '${marker}'\nexit 1\n`); fs.chmodSync(gpg, 0o755);
   git(work, 'config', 'tag.gpgSign', 'true'); git(work, 'config', 'gpg.program', gpg);
+  /* The no-sign assertion must hold even when project programs would otherwise be allowed. */
+  const key = 'project-trust:' + work;
+  Ed.host.storage.set(key, 'yes');
+  t.after(() => {
+    Ed.host.storage.remove(key);
+    git(work, 'config', '--unset', 'tag.gpgSign'); git(work, 'config', '--unset', 'gpg.program');
+  });
   await status();
   goTo(lines().find(l => l.startsWith(FIRST + ' '))!);
   let m = marked();
@@ -733,7 +745,6 @@ test('t t tags the commit at point, lightweight and never signed; t x deletes af
   await done(m);
   assert.match(lastMessage(), /^Deleted tag 'v1' \(was [0-9a-f]+\)$/);
   assert.deepEqual(tags(work), []);
-  git(work, 'config', '--unset', 'tag.gpgSign'); git(work, 'config', '--unset', 'gpg.program');
 });
 
 test('refused: a jj workspace, and every operation under the image\'s replay, no child started', async () => {
@@ -753,4 +764,52 @@ test('refused: a jj workspace, and every operation under the image\'s replay, no
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
   await new Promise(r => setTimeout(r, 5));
   assert.equal(proc.calls.length, k, 'no child started');
+});
+
+test('checkout refuses to overwrite ignored files when switching, detaching, or creating a branch', async () => {
+  const dir = mkdir('ignored-checkout'), file = path.join(dir, '.env');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(path.join(dir, '.gitignore'), '.env\n');
+  git(dir, 'add', '.gitignore'); git(dir, 'commit', '-q', '-m', 'ignore local settings');
+  git(dir, 'switch', '-q', '-c', 'tracks-env');
+  write(file, 'tracked setting\n');
+  git(dir, 'add', '-f', '.env'); git(dir, 'commit', '-q', '-m', 'track settings');
+  const target = rev(dir, 'HEAD');
+  git(dir, 'switch', '-q', 'main');
+  write(file, 'local settings\n');
+  visit(path.join(dir, '.gitignore')); await keys('SPC g g');
+  for (const given of ['refs/heads/tracks-env', target]) {
+    const m = marked();
+    await keys('b b'); await asked('Checkout (main): '); await answer(given); await done(m);
+    assert.match(lastMessage(), /^Not checked out:|^process-error: Not checked out:/);
+    assert.equal(headName(dir), 'main');
+    assert.equal(read(file), 'local settings\n');
+  }
+  const m = marked();
+  await keys('b c'); await asked('Create and checkout branch starting at (main): '); await answer('refs/heads/tracks-env');
+  await asked('Name for new branch: '); await answer('new-branch'); await done(m);
+  assert.equal(rev(dir, 'refs/heads/new-branch'), '');
+  assert.equal(headName(dir), 'main');
+  assert.equal(read(file), 'local settings\n');
+});
+
+test('fully qualified checkout candidates keep a branch and tag of the same short name distinct', async () => {
+  const dir = mkdir('checkout-ref-names');
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'first');
+  git(dir, 'branch', 'same');
+  const branch = rev(dir, 'refs/heads/same');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'second');
+  git(dir, 'tag', 'same');
+  const tag = rev(dir, 'refs/tags/same');
+  visit(path.join(dir, 'file')); await keys('SPC g g');
+  let m = marked();
+  await keys('b b'); await answer('refs/heads/same'); await done(m);
+  assert.equal(git(dir, 'symbolic-ref', '--quiet', '--no-recurse', 'HEAD').trim(), 'refs/heads/same');
+  assert.equal(rev(dir, 'refs/heads/heads/same'), '', 'the checkout did not create another branch');
+  assert.equal(rev(dir, 'HEAD'), branch);
+  m = marked();
+  await keys('b b'); await answer('refs/tags/same'); await done(m);
+  assert.equal(headName(dir), '');
+  assert.equal(rev(dir, 'HEAD'), tag);
 });

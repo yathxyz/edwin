@@ -97,6 +97,7 @@ git(work, 'init', '-q', '-b', 'main');
 write(path.join(work, 'b.txt'), 'b\n'); git(work, 'add', '.'); git(work, 'commit', '-q', '-m', 'base');
 for (const n of [1, 2, 3]) { write(path.join(work, `f${n}.txt`), `${n}\n`); git(work, 'add', '.'); git(work, 'commit', '-q', '-m', `c${n}`); }
 const TIP = rev(work, 'main');
+Ed.host.storage.set('project-trust:' + work, 'yes');
 const reset = () => { git(work, 'rebase', '--abort'); git(work, 'switch', '-q', '-f', 'main'); git(work, 'reset', '-q', '--hard', TIP); git(work, 'clean', '-fdq'); };
 const status = async (dir = work) => { visit(path.join(dir, 'b.txt')); await keys('SPC g g'); assert.equal(E.current.mode, 'git-status-mode'); };
 /* r i from the commit SUBJECT, on its line in the status buffer's recent commits: the todo buffer. */
@@ -439,4 +440,68 @@ test('refused: a commit not in HEAD\'s history, a rebase in progress, the todo k
   assert.match(String(await errorOf(p)), /while the image replays/);
   await new Promise(r => setTimeout(r, 5));
   assert.equal(proc.calls.length, j, 'no child started');
+});
+
+test('rebase pins its instruction format and never hands untrusted command steps to Git', async () => {
+  reset();
+  git(work, 'config', 'rebase.instructionFormat', 'Custom subject %s');
+  const request = Ed.proc.requestProjectTrust, asked: string[] = [];
+  Ed.host.storage.set('project-trust:' + work, 'no');
+  Ed.proc.requestProjectTrust = async (dir: string) => { asked.push(dir); return false; };
+  try {
+    const m = marked();
+    await rebaseFrom('c3');
+    assert.ok(callOf('rebase').argv.includes('rebase.instructionFormat=%s'));
+    assert.match(stepOf('c3'), new RegExp(`^pick ${hashOf('c3')}(?: #)? c3$`));
+    const todo = gitPath(work, 'rebase-merge/git-rebase-todo'), before = fs.readFileSync(todo, 'utf8');
+    /* The bare verb has no runnable command. It is only a buffer fixture and must never be written. */
+    E.current.text = `${stepOf('c3')}\n  x\n`;
+    await keys('Z Z');
+    assert.deepEqual(asked, [work]);
+    assert.match(lastMessage(), /Executable rebase todo steps require a trusted project/);
+    assert.equal(fs.readFileSync(todo, 'utf8'), before);
+    assert.equal(E.current.mode, 'git-rebase-todo-mode', 'leave the rejected text available for editing');
+    await keys('C-c C-k');
+    await done(m);
+    assert.equal(rev(work, 'HEAD'), TIP);
+    noRebase(work);
+  } finally {
+    if (E.current.mode === 'git-rebase-todo-mode') {
+      const m = marked();
+      await keys('C-c C-k');
+      await done(m);
+    }
+    Ed.host.storage.set('project-trust:' + work, 'yes');
+    Ed.proc.requestProjectTrust = request;
+    git(work, 'config', '--unset', 'rebase.instructionFormat');
+    reset();
+  }
+});
+
+test('continue refuses a shell step in an untrusted existing rebase before launching Git', async () => {
+  reset();
+  const m = marked();
+  await rebaseFrom('c3');
+  goTo(stepOf('c3')); await keys('e'); await keys('Z Z');
+  await done(m);
+  const todo = gitPath(work, 'rebase-merge/git-rebase-todo'), original = fs.readFileSync(todo, 'utf8');
+  const request = Ed.proc.requestProjectTrust, readRegular = host.files.readRegular, asked: string[] = [];
+  Ed.host.storage.set('project-trust:' + work, 'no');
+  Ed.proc.requestProjectTrust = async (dir: string) => { asked.push(dir); return false; };
+  /* No command is written to the checkout; only the editor sees this simulated todo. */
+  host.files.readRegular = (file: string) => file === todo ? 'exec\n' : host.files.read(file);
+  try {
+    const n = proc.calls.length, mark = marked(), head = rev(work, 'HEAD');
+    await keys('r r');
+    await until(() => Ed.getBuffer('*Messages*').text.length > mark && /Executable rebase todo steps require a trusted project/.test(lastMessage()), 'the rebase refusal');
+    assert.deepEqual(asked, [work]);
+    assert.ok(!proc.calls.slice(n).some(c => c.argv.includes('rebase') && c.argv.includes('--continue')));
+    assert.equal(rev(work, 'HEAD'), head);
+    assert.equal(fs.readFileSync(todo, 'utf8'), original);
+  } finally {
+    host.files.readRegular = readRegular;
+    Ed.host.storage.set('project-trust:' + work, 'yes');
+    Ed.proc.requestProjectTrust = request;
+    reset();
+  }
 });

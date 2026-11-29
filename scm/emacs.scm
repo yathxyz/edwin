@@ -526,11 +526,15 @@ C-c C-k aborts the rebase."
 
 ;; Conflict markers (src/vc.ts turns vc-conflict-mode on in a visited file that holds one), smerge's keys:
 ;; C-c ^ n and C-c ^ p go to the next and the previous conflict, C-c ^ u, C-c ^ l and C-c ^ a keep ours, theirs, both
+;; C-c ^ d u/l/a do the same only for a known Git diff3 or zdiff3 conflict.
 (define-key vc-conflict-mode-map "C-c ^ n" 'vc-conflict-next)
 (define-key vc-conflict-mode-map "C-c ^ p" 'vc-conflict-previous)
 (define-key vc-conflict-mode-map "C-c ^ u" 'vc-conflict-keep-ours)
 (define-key vc-conflict-mode-map "C-c ^ l" 'vc-conflict-keep-theirs)
 (define-key vc-conflict-mode-map "C-c ^ a" 'vc-conflict-keep-both)
+(define-key vc-conflict-mode-map "C-c ^ d u" 'vc-conflict-diff3-keep-ours)
+(define-key vc-conflict-mode-map "C-c ^ d l" 'vc-conflict-diff3-keep-theirs)
+(define-key vc-conflict-mode-map "C-c ^ d a" 'vc-conflict-diff3-keep-both)
 
 ;; The time machine (src/vc-git.ts, SPC g t), git-timemachine's keys: p and n show the file's older and newer
 ;; revision, q leaves

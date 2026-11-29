@@ -163,6 +163,11 @@ test('a name that is not UTF-8 is shown one character per byte and can be picked
   assert.match(errorOf(() => VcDiff.patch([f], [{ file: 0, hunk: 0, lines: [0] }]))!, /not UTF-8/);
   assert.equal(VcDiff.patch([f], [{ file: 0 }]), text, 'the whole file is as git printed it');
   assert.equal(VcDiff.parse('diff --git "a/\\303\\251" "b/\\303\\251"\nold mode 100644\nnew mode 100755\n')[0].notUtf8, false);
+  const [valid, invalid] = VcDiff.parse(
+    'diff --git "a/\\303\\251" "b/\\303\\251"\nold mode 100644\nnew mode 100755\n' +
+    'diff --git "a/\\351" "b/\\351"\nold mode 100644\nnew mode 100755\n');
+  assert.equal(valid.oldPath, invalid.oldPath, 'the display labels can coincide');
+  assert.deepEqual([valid.notUtf8, invalid.notUtf8], [false, true], 'only the lossless name is an identity');
 });
 
 test('patch: a pick that would leave a line with no newline before another is refused', () => {
@@ -170,6 +175,15 @@ test('patch: a pick that would leave a line with no newline before another is re
   assert.match(errorOf(() => VcDiff.patch([f], [{ file: 0, hunk: 0, lines: [2] }]))!, /no newline before another/);
   assert.match(VcDiff.patch([f], [{ file: 0, hunk: 0, lines: [0] }]), /@@ -1,1 \+0,0 @@\n-a\n\\ No newline at end of file\n$/);
   assert.match(errorOf(() => VcDiff.patch([f], [{ file: 0, hunk: 0, lines: [0] }], true))!, /no newline before another/);
+});
+
+test('diff line limits are enforced before parsing, and large partial patch bodies do not use spread calls', () => {
+  assert.throws(() => VcDiff.parse('diff --git a/x b/x\n' + '+\n'.repeat(100000)), /more than 50000 lines/);
+  const [f] = VcDiff.parse('diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1,3 @@\n a\n+b\n+c\n');
+  Object.assign(f.hunks[0], { oldLines: 150000, newLines: 150002, lines: [...Array(150000).fill(' a'), '+b', '+c'] });
+  const patch = VcDiff.patch([f], [{ file: 0, hunk: 0, lines: [150001] }]);
+  assert.match(patch, /@@ -1,150000 \+1,150001 @@/);
+  assert.ok(patch.endsWith(' a\n+c\n'));
 });
 
 /* ---------- patch: the property ---------- */

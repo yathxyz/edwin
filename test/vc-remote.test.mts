@@ -98,6 +98,7 @@ const work = mkdir('work');
 git(work, 'init', '-q', '-b', 'main');
 commit(work, 'a.txt', 'a\n', 'first');
 git(work, 'remote', 'add', 'origin', remote);
+Ed.host.storage.set('project-trust:' + work, 'yes');
 /* another clone, pushing as someone else would */
 let other = '';
 const status = async (dir = work) => { visit(path.join(dir, 'a.txt')); await keys('SPC g g'); assert.equal(E.current.mode, 'git-status-mode'); };
@@ -135,16 +136,18 @@ test('*vc-process* shows git\'s progress while git still runs', async () => {
   git(w, 'init', '-q', '-b', 'main');
   commit(w, 'a.txt', 'a\n', 'first');
   git(w, 'remote', 'add', 'origin', slow);
+  Ed.host.storage.set('project-trust:' + w, 'yes');
   await status(w);
   const m = marked();
   await keys('p u');
   await asked('Set upstream of main and push to remote (origin): ');
   await answer('');
-  await until(() => /\nremote: the hook waits *\n/.test(vcLog()), 'the hook\'s line in *vc-process*');
-  assert.ok(proc.running().length > 0, 'git still runs');
-  assert.match(vcLog(), /\nWriting objects: 100% \(3\/3\), [^\n]*done\.\n/, 'the objects\' progress logged before git ends');
-  assert.equal(rev(slow, 'main'), '', 'nothing pushed yet');
-  fs.writeFileSync(gate, '');
+  try {
+    await until(() => /\nremote: the hook waits *\n/.test(vcLog()), 'the hook\'s line in *vc-process*');
+    assert.ok(proc.running().length > 0, 'git still runs');
+    assert.match(vcLog(), /\nWriting objects: 100% \(3\/3\), [^\n]*done\.\n/, 'the objects\' progress logged before git ends');
+    assert.equal(rev(slow, 'main'), '', 'nothing pushed yet');
+  } finally { fs.writeFileSync(gate, ''); }
   await done(m);
   assert.equal(lastMessage(), 'Pushed main to origin/main, a new branch there; origin/main is now its upstream');
 });
@@ -247,12 +250,34 @@ test('a push the remote is ahead of is refused; p f asks, n pushes nothing, a le
   await done(m);
   await keys('p f');
   await question(`Force push main to origin/main, discarding 1 commit of origin/main not in main (the last ${short(work, theirs)} theirs)?`);
+  const approved = rev(work, 'main');
+  git(work, 'reset', '-q', '--hard', 'main~1');
+  assert.notEqual(rev(work, 'main'), approved, 'a second client moves the source during confirmation');
   m = marked();
   await ed.type('y');
   await done(m);
-  assert.equal(lastMessage(), `Force-pushed main to origin/main (${short(work, theirs)}...${short(work, 'main')} (forced update))`);
-  assert.deepEqual(argvOf('push'), ['push', '--no-recurse-submodules', '--progress', '--porcelain', `--force-with-lease=refs/heads/main:${theirs}`, '--end-of-options', 'origin', 'refs/heads/main:refs/heads/main']);
-  assert.equal(rev(remote, 'main'), rev(work, 'main'));
+  assert.equal(lastMessage(), `Force-pushed main to origin/main (${short(work, theirs)}...${short(work, approved)} (forced update))`);
+  assert.deepEqual(argvOf('push'), ['push', '--no-recurse-submodules', '--progress', '--porcelain', '--no-follow-tags', '--no-mirror',
+    `--force-with-lease=refs/heads/main:${theirs}`, '--end-of-options', 'origin', `${approved}:refs/heads/main`]);
+  assert.equal(rev(remote, 'main'), approved);
+  git(work, 'reset', '-q', '--hard', approved);
+  const original = rev(remote, 'main');
+  const redirected = mkdir('redirected-force-push.git');
+  git(redirected, 'init', '-q', '--bare', '-b', 'main');
+  git(work, 'push', '-q', redirected, 'main');
+  await keys('p f');
+  await question('Force push main to origin/main?');
+  n = proc.calls.length;
+  git(work, 'remote', 'set-url', '--push', 'origin', redirected);
+  try {
+    m = marked();
+    await keys('y');
+    await done(m);
+    assert.match(lastMessage(), /The push destination for origin\/main changed while asking; nothing pushed/);
+    assert.ok(!ran(n, 'push'));
+    assert.equal(rev(redirected, 'main'), original);
+    assert.equal(rev(remote, 'main'), original);
+  } finally { git(work, 'config', '--unset', 'remote.origin.pushurl'); }
   git(other, 'fetch', '-q'); git(other, 'reset', '-q', '--hard', 'origin/main');
 });
 
@@ -390,6 +415,7 @@ test('core.sshCommand is the user\'s, never the repository\'s', async () => {
   assert.ok(marked_('repo-ssh'), 'the control ran the repository\'s');
   clearMarks();
   git(HOME, 'config', '--global', 'core.sshCommand', marker('user-ssh'));
+  Ed.host.storage.set('project-trust:' + sshRepo, 'yes');
   try {
     await status(sshRepo);
     const m = marked();

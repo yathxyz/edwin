@@ -167,11 +167,13 @@ test('SPC g g shows the sections of a repository with every kind of change', asy
     '',
   ].join('\n'));
   assert.equal(b.pt, 0, 'point at the start');
-  /* only reads ran: status, diff, log, rev-parse, grep (the TODO section, test/vc-todos.test.mts) and config, each
-     hardened by the runner */
+  /* Only reads ran, including blob IDs and untracked directory membership for later staging/discard checks. */
   const subs = proc.calls.map(c => c.argv[c.argv.findIndex((a: string, i: number) => i > 0 && !a.startsWith('-') && c.argv[i - 1] !== '-c')]);
-  assert.deepEqual([...new Set(subs)].sort(), ['config', 'diff', 'grep', 'log', 'rev-parse', 'status']);
-  for (const c of proc.calls) assert.ok(c.argv.includes('core.hooksPath=/dev/null') && (c.argv.includes('config') || c.argv.includes('--no-lazy-fetch')), c.argv.join(' '));
+  assert.deepEqual([...new Set(subs)].sort(), ['config', 'diff', 'grep', 'hash-object', 'log', 'ls-files', 'rev-parse', 'status']);
+  for (const [i, c] of proc.calls.entries()) {
+    assert.ok(c.argv.includes('core.hooksPath=/dev/null') && (c.argv.includes('config') || c.argv.includes('--no-lazy-fetch')), c.argv.join(' '));
+    if (subs[i] === 'hash-object') assert.deepEqual(c.argv.slice(-3), ['hash-object', '--no-filters', '--stdin-paths']);
+  }
   /* faces: a section heading, the head's branch and upstream, a label, a hash */
   assert.deepEqual(new Set(classes(b, lineOf('Untracked files (2)'))), new Set(['git-section']));
   assert.deepEqual(classes(b, 1).slice(0, 14), [...Array(5).fill('git-dim'), ...Array(5).fill(''), ...Array(4).fill('git-branch')]);
@@ -229,13 +231,16 @@ test('g r reads the repository again, keeping the folds and point; a second SPC 
   goTo('-two');
   b.pt += 2;
   write(path.join(work, 'later.txt'), 'later\n');
+  await keys('g r');
+  assert.equal(lineAtPoint(), '-two');
+  assert.equal(b.pt - Ed.lineStartB(b, lineOf('-two')), 2, 'unchanged hunk keeps its line and column');
   write(path.join(work, 'a.txt'), 'one\nTWO\nthree\nfour\n');
   await keys('g r');
   assert.equal(E.current, b);
   assert.deepEqual(lines().slice(4, 8), ['Untracked files (3)', 'dir/', 'later.txt', 'untracked.txt']);
   const at = lineOf('modified   a.txt');
   assert.deepEqual(lines().slice(at, at + 6), ['@@ -1,3 +1,4 @@', ' one', '-two', '+TWO', ' three', '+four'], 'a.txt stays unfolded, with its new hunk');
-  assert.equal(lineAtPoint(), '-two'); assert.equal(b.pt - Ed.lineStartB(b, lineOf('-two')), 2, 'point on its line and column');
+  assert.equal(lineAtPoint(), '', 'replacing the selected hunk clears the actionable selection');
   /* on a blank line between sections: the same one after a refresh */
   b.pt = Ed.lineStartB(b, lineOf('Staged changes (4)') - 1);
   await keys('g r');
@@ -407,4 +412,70 @@ test('a repository whose own configuration names programs runs none of them for 
   await keys('TAB');
   assert.ok(lines().includes('+two'), 'the diff is git\'s own, not the textconv\'s');
   assert.equal(fs.existsSync(marker), false, 'nothing of the repository\'s ran');
+});
+
+test('status selects full object IDs, not a tag matching a displayed hash', async () => {
+  const dir = mkdir('oid-status'), file = path.join(dir, 'a.txt');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(file, 'a\n'); git(dir, 'add', 'a.txt'); git(dir, 'commit', '-q', '-m', 'first');
+  const old = git(dir, 'rev-parse', 'HEAD').trim(), hash = short(dir, old);
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'second');
+  git(dir, 'tag', hash);
+  const tag = git(dir, 'rev-parse', `refs/tags/${hash}`).trim();
+  assert.notEqual(tag, old);
+  from(file); await keys('SPC g g'); goTo(`${hash} first`);
+  await keys('RET');
+  assert.equal(E.current.mode, 'git-revision-mode');
+  assert.equal(lines()[0], `Commit:    ${old}`);
+});
+
+test('refresh tracks an unchanged hunk after an inserted earlier hunk and clears it when removed', async () => {
+  const dir = mkdir('stable-hunks'), file = path.join(dir, 'a.txt'), ls = Array.from({ length: 40 }, (_, k) => `line ${k}`);
+  const body = (...changes: [number, string][]) => {
+    const all = ls.slice();
+    for (const [k, text] of changes) all[k] = text;
+    return all.join('\n') + '\n';
+  };
+  git(dir, 'init', '-q', '-b', 'main');
+  write(file, body()); git(dir, 'add', 'a.txt'); git(dir, 'commit', '-q', '-m', 'first');
+  write(file, body([30, 'late change']));
+  from(file); await keys('SPC g g'); goTo('modified   a.txt…'); await keys('TAB');
+  goTo('+late change');
+  write(file, body([2, 'early change'], [30, 'late change']));
+  await keys('g r');
+  assert.equal(lineAtPoint(), '+late change');
+  assert.ok(lineOf('+early change') < lineOf('+late change'));
+  write(file, body([2, 'early change']));
+  await keys('g r');
+  assert.equal(lineAtPoint(), '');
+  await keys('s');
+  assert.equal(lastMessage(), 'Nothing to stage here');
+  assert.equal(git(dir, 'diff', '--cached', '--name-only'), '');
+});
+
+test('refresh follows a stash past a new stash, then clears its selection if dropped', async () => {
+  const dir = mkdir('stable-stashes'), file = path.join(dir, 'a.txt');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(file, 'a\n'); git(dir, 'add', 'a.txt'); git(dir, 'commit', '-q', '-m', 'first');
+  write(file, 'old stash\n'); git(dir, 'stash', 'push', '-q', '-m', 'old');
+  from(file); await keys('SPC g g'); goTo('Stashes (1)…'); await keys('TAB');
+  goTo('stash@{0} On main: old');
+  write(file, 'new stash\n'); git(dir, 'stash', 'push', '-q', '-m', 'new');
+  await keys('g r');
+  assert.equal(lineAtPoint(), 'stash@{1} On main: old');
+  git(dir, 'stash', 'drop', '-q', 'stash@{1}');
+  await keys('g r');
+  assert.equal(lineAtPoint(), '');
+  assert.ok(lines().includes('stash@{0} On main: new'));
+});
+
+test('a revision diff of many short lines is shown with a limit note instead of expanding rows', async () => {
+  const dir = mkdir('large-revision'), file = path.join(dir, 'blank.txt');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(file, '\n'.repeat(60000)); git(dir, 'add', 'blank.txt'); git(dir, 'commit', '-q', '-m', 'add blank lines');
+  from(file); await keys('SPC g g'); goTo('Head:     main add blank lines');
+  await keys('RET');
+  assert.equal(E.current.mode, 'git-revision-mode');
+  assert.match(E.current.text, /the diff is not shown: it has more than 50000 lines/);
+  assert.ok(lines().length < 20);
 });

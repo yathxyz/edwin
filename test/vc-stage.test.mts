@@ -224,7 +224,7 @@ test('x asks first: n keeps everything; y discards an unstaged hunk, lines, a fi
   await keys('n');
   assert.equal(lastMessage(), 'Nothing discarded');
   assert.equal(read(path.join(work, 'a.txt')), A, 'n: the work tree as it was');
-  const reads = ['status', 'diff', 'log', 'config', 'rev-parse', 'grep'];
+  const reads = ['status', 'diff', 'log', 'config', 'rev-parse', 'grep', 'ls-files', 'hash-object'];
   assert.equal(proc.calls.filter((c, i) => i >= n && !reads.some(s => c.argv.includes(s))).length, 0, 'n: no write ran');
   goTo('+L2');
   await keys('x');
@@ -357,10 +357,125 @@ test('the repository\'s apply.whitespace and apply.ignoreWhitespace do not chang
   assertIndex(ws, 'w.txt', 'a  b\nkeep\ntrailing  \nmore \n');
 });
 
+test('stage and unstage hunks require the shown worktree and index preimages', async () => {
+  const repo = mkdir('stale-hunks'), a = path.join(repo, 'a.txt'), other = path.join(repo, 'other.txt');
+  git(repo, 'init', '-q', '-b', 'main');
+  write(a, text(N)); write(other, 'original\n');
+  git(repo, 'add', '.'); git(repo, 'commit', '-q', '-m', 'base');
+  write(a, with_({ 2: 'picked', 17: 'before' }));
+  from(a); await keys('SPC g g');
+  await unfold('modified   a.txt');
+  goTo('+picked');
+  const current = with_({ 2: 'picked', 17: 'edited' });
+  write(a, current);
+  let n = proc.calls.length;
+  await keys('s');
+  assert.match(lastMessage(), /Git status changed.*nothing was written/);
+  assert.ok(proc.calls.slice(n).every(c => !c.argv.includes('apply')));
+  assertIndex(repo, 'a.txt', text(N));
+  assert.equal(read(a), current);
+  lineOf('+edited'); // the refused action refreshed the view
+
+  goTo('+picked');
+  write(other, 'an unrelated edit\n');
+  await keys('s');
+  assertIndex(repo, 'a.txt', with_({ 2: 'picked' }), 'an unrelated edit does not block staging');
+  assert.equal(read(a), current);
+  await unfold('modified   a.txt');
+  goTo('+picked');
+  git(repo, 'add', 'a.txt'); // only the index changed, outside the picked hunk
+  n = proc.calls.length;
+  await keys('u');
+  assert.match(lastMessage(), /Git status changed.*nothing was written/);
+  assert.ok(proc.calls.slice(n).every(c => !c.argv.includes('apply')));
+  assertIndex(repo, 'a.txt', current);
+  assert.equal(read(a), current);
+  goTo('+picked'); await keys('u');
+  assertIndex(repo, 'a.txt', with_({ 17: 'edited' }));
+  assert.equal(read(a), current);
+});
+
+test('discard rechecks the approved hunk, whole file and untracked directory after the prompt', async () => {
+  const repo = mkdir('stale-discard'), a = path.join(repo, 'a.txt'), leaf = path.join(repo, 'dir', 'first.txt');
+  git(repo, 'init', '-q', '-b', 'main');
+  write(a, text(N)); git(repo, 'add', '.'); git(repo, 'commit', '-q', '-m', 'base');
+  write(a, with_({ 2: 'picked', 17: 'before' })); write(leaf, 'first\n');
+  from(a); await keys('SPC g g');
+  await unfold('modified   a.txt'); goTo('+picked');
+  await keys('x');
+  assert.equal(E.prompt, 'Discard this hunk of a.txt? (y or n) ');
+  const changed = with_({ 2: 'picked', 17: 'edited' });
+  write(a, changed);
+  let n = proc.calls.length;
+  await keys('y');
+  assert.match(lastMessage(), /Git status changed.*nothing was written/);
+  assert.ok(proc.calls.slice(n).every(c => !c.argv.includes('apply')));
+  assert.equal(read(a), changed);
+  assertIndex(repo, 'a.txt', text(N));
+
+  goTo('modified   a.txt');
+  await keys('x');
+  assert.equal(E.prompt, 'Discard the unstaged changes to a.txt? (y or n) ');
+  const latest = with_({ 2: 'picked', 17: 'newest' });
+  write(a, latest); // the same size, but a different worktree blob
+  n = proc.calls.length;
+  await keys('y');
+  assert.match(lastMessage(), /Git status changed.*nothing was written/);
+  assert.ok(proc.calls.slice(n).every(c => !c.argv.includes('checkout')));
+  assert.equal(read(a), latest);
+  assertIndex(repo, 'a.txt', text(N));
+
+  goTo('dir/'); await keys('x');
+  assert.equal(E.prompt, 'Delete untracked dir/? (y or n) ');
+  const added = path.join(repo, 'dir', 'second.txt');
+  write(added, 'second\n');
+  n = proc.calls.length;
+  await keys('y');
+  assert.match(lastMessage(), /Git status changed.*nothing was written/);
+  assert.ok(proc.calls.slice(n).every(c => !c.argv.includes('clean')));
+  assert.equal(read(leaf), 'first\n');
+  assert.equal(read(added), 'second\n');
+});
+
+test('a staged gitlink is not discarded by the ordinary status action', async () => {
+  const repo = mkdir('gitlink'), sub = mkdir('gitlink', 'sub');
+  git(repo, 'init', '-q', '-b', 'main'); git(sub, 'init', '-q', '-b', 'main');
+  git(sub, 'commit', '--allow-empty', '-q', '-m', 'first');
+  const first = git(sub, 'rev-parse', 'HEAD').trim();
+  git(repo, 'update-index', '--add', '--cacheinfo', `160000,${first},sub`);
+  git(repo, 'commit', '-q', '-m', 'record first');
+  git(sub, 'commit', '--allow-empty', '-q', '-m', 'second');
+  const second = git(sub, 'rev-parse', 'HEAD').trim();
+  assert.notEqual(first, second);
+  git(repo, 'update-index', '--cacheinfo', `160000,${second},sub`);
+  from(path.join(repo, 'x')); await keys('SPC g g');
+  await unfold('modified   sub');
+  goTo('modified   sub');
+  const n = proc.calls.length;
+  await keys('x');
+  assert.match(lastMessage(), /A submodule is not discarded here/);
+  assert.equal(E.prompt, null);
+  assert.ok(proc.calls.slice(n).every(c => !c.argv.includes('apply')));
+  assert.equal(git(repo, 'ls-files', '-s', '--', 'sub'), `160000 ${second} 0\tsub\n`);
+  assert.equal(git(sub, 'rev-parse', 'HEAD').trim(), second);
+});
+
+test('a tracked UTF-8 path attaches its own full diff correctly', async () => {
+  const repo = mkdir('utf8'), file = path.join(repo, 'café.txt');
+  git(repo, 'init', '-q', '-b', 'main'); git(repo, 'config', 'core.quotePath', 'true');
+  write(file, 'old\n'); git(repo, 'add', '.'); git(repo, 'commit', '-q', '-m', 'base');
+  write(file, 'new\n');
+  from(file); await keys('SPC g g');
+  await unfold('modified   café.txt');
+  goTo('+new'); await keys('s');
+  assertIndex(repo, 'café.txt', 'new\n');
+});
+
 test('refused: a name that is not UTF-8, under the image\'s replay', async () => {
   const odd = mkdir('odd');
   git(odd, 'init', '-q', '-b', 'main');
-  fs.writeFileSync(Buffer.concat([Buffer.from(odd + '/caf'), Buffer.from([0xe9]), Buffer.from('.txt')]), 'x\n');
+  const file = Buffer.concat([Buffer.from(odd + '/caf'), Buffer.from([0xe9]), Buffer.from('.txt')]);
+  fs.writeFileSync(file, 'x\n');
   from(path.join(odd, 'x'));
   await keys('SPC g g');
   goTo('caf�.txt');
@@ -369,6 +484,11 @@ test('refused: a name that is not UTF-8, under the image\'s replay', async () =>
   assert.match(lastMessage(), /caf�\.txt: its name is not UTF-8/);
   assert.equal(proc.calls.slice(n).filter(c => c.argv.includes('add')).length, 0, 'nothing added');
   assert.deepEqual(inIndex(odd), []);
+  git(odd, 'add', '.'); git(odd, 'commit', '-q', '-m', 'base');
+  fs.writeFileSync(file, 'different\n');
+  await keys('g r');
+  goTo('modified   caf�.txt');
+  assert.ok(!lines().includes('modified   caf�.txt…'), 'the invalid path gets no diff to unfold');
   /* the replay of the image starts nothing */
   const m = proc.calls.length;
   const ps: Promise<unknown>[] = [];

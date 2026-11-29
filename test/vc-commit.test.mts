@@ -88,6 +88,7 @@ write(path.join(work, 'a.txt'), 'a\n');
 write(path.join(work, 'b.txt'), 'b\n');
 git(work, 'add', '.'); git(work, 'commit', '-q', '-m', 'first');
 const NAME = '*git-commit: work*';
+Ed.host.storage.set('project-trust:' + work, 'yes');
 
 test('c c commits what is staged, with the message written in its buffer, on standard input', async () => {
   write(path.join(work, 'a.txt'), 'A\n');
@@ -322,4 +323,89 @@ test('refused before any message is written: nothing staged, a conflict, no comm
   for (const p of ps) { let e: unknown = null; try { await p; } catch (x) { e = x; } assert.match(String(Ed.errorText(e)), /while the image replays/); }
   await new Promise(r => setTimeout(r, 5));
   assert.equal(proc.calls.length, m, 'no child started');
+});
+
+test('amend and reword do not write after the symbolic HEAD or the commit OID changes', async () => {
+  const dir = mkdir('rewrite-stale');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(path.join(dir, 'a.txt'), 'a\n');
+  git(dir, 'add', 'a.txt'); git(dir, 'commit', '-q', '-m', 'first');
+  const old = git(dir, 'rev-parse', 'HEAD').trim();
+  visit(path.join(dir, 'a.txt')); await keys('SPC g g');
+
+  await keys('c a'); await messageBuffer('*git-commit: rewrite-stale*');
+  git(dir, 'switch', '-q', '-c', 'other');
+  const afterSwitch = commits().length;
+  E.current.text = 'Do not amend other\n';
+  await keys('C-c C-c');
+  await until(() => /HEAD changed since this message was opened/.test(lastMessage()), 'the stale amend refusal');
+  assert.equal(commits().length, afterSwitch, 'a ref change with the same OID prevents the write');
+  assert.equal(git(dir, 'rev-parse', 'refs/heads/other').trim(), old);
+  assert.equal(git(dir, 'rev-parse', 'refs/heads/main').trim(), old);
+  assert.equal(E.current.mode, 'vc-message-mode', 'no text is lost on refusal');
+  await keys('C-c C-k');
+
+  await keys('c w'); await messageBuffer('*git-commit: rewrite-stale*');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'external');
+  const moved = git(dir, 'rev-parse', 'HEAD').trim(), afterMove = commits().length;
+  assert.notEqual(moved, old);
+  const mark = Ed.getBuffer('*Messages*').text.length;
+  E.current.text = 'Do not reword external\n';
+  await keys('C-c C-c');
+  await until(() => Ed.getBuffer('*Messages*').text.length > mark && /HEAD changed since this message was opened/.test(lastMessage()), 'the stale reword refusal');
+  assert.equal(commits().length, afterMove, 'an OID change with the same ref prevents the write');
+  assert.equal(git(dir, 'rev-parse', 'HEAD').trim(), moved);
+  await keys('C-c C-k');
+});
+
+test('amend and reword need separate consent for a commit known to be published', async () => {
+  const dir = mkdir('rewrite-published');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(path.join(dir, 'a.txt'), 'a\n');
+  git(dir, 'add', 'a.txt'); git(dir, 'commit', '-q', '-m', 'first');
+  visit(path.join(dir, 'a.txt')); await keys('SPC g g');
+  for (const [key, subject] of [['c a', 'Amended'], ['c w', 'Reworded']]) {
+    const old = git(dir, 'rev-parse', 'HEAD').trim(), n = commits().length;
+    git(dir, 'update-ref', 'refs/remotes/origin/main', old);
+    await keys(key); await messageBuffer('*git-commit: rewrite-published*');
+    E.current.text = subject + '\n';
+    const finishPublished = async () => {
+      await keys('C-c C-c');
+      await until(() => E.prompt === `Rewrite published commit ${old.slice(0, 7)}? (y or n) `, 'publication consent');
+      assert.equal(commits().length, n, 'no write before consent');
+    };
+    await finishPublished();
+    await keys('n');
+    await until(() => /No commit rewritten; the message is kept/.test(lastMessage()), 'the declined rewrite');
+    assert.equal(git(dir, 'rev-parse', 'HEAD').trim(), old);
+    assert.equal(commits().length, n);
+    assert.equal(E.current.mode, 'vc-message-mode', 'declining leaves the text open');
+    assert.equal(E.current.text, subject + '\n');
+    await finishPublished();
+    await keys('y');
+    await until(() => commits().length === n + 1 && !proc.running().length && messages(dir)[0] === subject + '\n', 'the approved rewrite');
+    assert.notEqual(git(dir, 'rev-parse', 'HEAD').trim(), old);
+    assert.equal(git(dir, 'rev-parse', 'refs/remotes/origin/main').trim(), old);
+  }
+});
+
+test('incomplete HEAD verification refuses a rewrite even when the captured output looks valid', async () => {
+  const dir = mkdir('rewrite-incomplete');
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'first');
+  const old = git(dir, 'rev-parse', 'HEAD').trim();
+  visit(path.join(dir, 'a.txt')); await keys('SPC g g');
+  await keys('c w'); await messageBuffer('*git-commit: rewrite-incomplete*');
+  const spawn = proc.spawn, n = commits().length;
+  proc.spawn = (argv, opts, on) => spawn(argv, opts, (kind, data) => {
+    on(kind, kind === 'exit' && typeof data !== 'string' && argv.includes('symbolic-ref')
+      ? { ...data, stdoutComplete: false } : data);
+  });
+  try {
+    E.current.text = 'Do not rewrite\n';
+    await keys('C-c C-c');
+    await until(() => /git symbolic-ref failed \(its output was incomplete\)/.test(lastMessage()), 'the incomplete verification refusal');
+    assert.equal(commits().length, n);
+    assert.equal(git(dir, 'rev-parse', 'HEAD').trim(), old);
+  } finally { proc.spawn = spawn; }
 });

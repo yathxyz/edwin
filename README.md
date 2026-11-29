@@ -110,6 +110,35 @@ to start in scratch instead.
 A restored session takes precedence over the start screen. Recent projects use the same per-project
 tab setting as `SPC p p`.
 
+## Project tool trust
+
+Projects are untrusted by default. Desktop Edwin remembers the answer to “Trust this project to run
+its own tools?” in the user state directory, keyed by the canonical project root. `M-x project-trust`
+grants trust explicitly; `M-x project-untrust` revokes it for future operations.
+
+- Formatters can discover executable config or plugins even when their program is outside the project.
+  Until trusted, Edwin skips external formatting, including format-on-save, and saves the original text.
+- Language-server autostart uses an absolute executable outside the project and does not inherit
+  direnv or language search paths for an untrusted launch. This is not a sandbox for the server.
+- Git writes in an untrusted project do not run project hooks or repository-defined drivers.
+  Commands that require them are refused unless the project is trusted.
+
+Editable `M-s g` results require a supported literal `rg` command. Arbitrary shell output can be
+navigated from `*grep*` but cannot be written back to files.
+
+Edwin applies LSP workspace edits only when it can verify the server's last-sent baseline for every
+target. Open and sync the affected files before a workspace rename. Unsolicited server edits are
+refused; an external cross-reference is opened only after you choose it and does not auto-start a
+language server in the destination project.
+
+## Known limits
+
+- Native tree-sitter keeps a contiguous UTF-16 copy of the text. A small edit can still scan the
+  prefix or move the suffix, taking time proportional to file size. A timed-out incremental parse
+  is not retried synchronously at the same revision.
+- The external document opener passes a private snapshot, not the editable source path.
+  Successful handoffs leave the snapshot in the system temporary directory for the viewer.
+
 ## Editing files over SSH
 
 In desktop Edwin, use `C-x C-f`, `SPC f f` or `:e` with `/ssh:host:/absolute/path` or
@@ -389,7 +418,7 @@ See [Buffer history](docs/history.md) for branching undo and the daemon journal 
 | `native/` | `edwin`, the desktop program (DT1 to DT4, see below): a Rust crate with its own Cargo workspace that embeds V8 and these files; `native/js/` is its JavaScript (prelude, host, terminal, window, startup), `native/src/gui/` the window, `native/src/proc.rs` its child processes (argv only, for the core's TypeScript), `native/src/syntax.rs` tree-sitter (the bundle's grammars loaded by name, texts parsed as UTF-16, queries run, a tree edited and parsed again from itself; its cargo tests parse and query a fixture per grammar, and natives.rs's draw each language's golden faces, list its golden definitions, step expreg through its nodes and re-indent its formatted fixture in the booted core), `native/src/open.rs` its opener (`xdg-open`, after the checks of what it is handed), `native/tests/` its pseudo-terminal and virtual-display suites (`cargo test`) |
 | `test/daemon.test.mts` | `edwin --daemon` from the package: it returns once the socket answers, two starts give one edwind, `--wait` (`edwin-daemon`); the command lines of `edwin-daemon` and `edwind` (refusals with status 2, `--help`, bare `edwind`) |
 | `test/daemon-models.test.mts` | programs.edwin.daemon's settings, credentials, hub and path (`edwin-daemon-models`, whose module part also checks daemon.hub's hubSocket and daemon.path's PATH in the unit file): the module's fragment merged into the edwind.json `edwin-daemon` writes, and no form or frame request (load, include, require, a visit, a symlink, init.scm, the models' introspection) reaching a credential's bytes |
-| `src/proc.ts`, `test/proc.test.mts`, `test/fake-proc.mts` | `Ed.proc`, child processes for the core's TypeScript (argv only; the desktop program's, never a web frame's or edwind's, and none while the image replays) and `Ed.proc.envFor`, the environment direnv exports for an allowed `.envrc` (asked as `direnv export json`, kept until the `.envrc` changes), its suite (with a stand-in direnv and the real one) and the stand-in `host.proc` other suites use (`edwin-proc`) |
+| `src/proc.ts`, `test/proc.test.mts`, `test/fake-proc.mts` | `Ed.proc`, argv-only desktop child processes; none in web frames, edwind or image replay. `Ed.proc.envFor` revalidates allowed `.envrc` environments through `direnv export json` before reuse. The process suite exercises project trust, direnv, and the stand-in host used by other suites (`edwin-proc`). |
 | `test/open.test.mts` | `Ed.openUrl` (in `src/proc.ts`): a URL or a file in the desktop's application through the host, nothing while the image replays (`edwin-open`; the opener's own checks are `native/src/open.rs`'s cargo tests) |
 | `src/vc.ts`, `test/vc.test.mts`, `test/vc-conflict.test.mts` | version control for git and jj: the commit message buffer (`Vc.message`, `vc-message-mode` in `scm/emacs.scm`: summary, overlong and second-line faces, comment lines, C-c C-c gives the message, C-c C-k aborts) and the runner every git and jj child goes through (`Vc.repo` finds the repository, jj first; `Vc.start` and `Vc.run` run only git and jj, hardened against the repository's own configuration, logged to `*vc-process*`); its suite with nixpkgs' git and jujutsu (`edwin-vc`); `vc-conflict-mode`, on in a visited file that holds git's or jj's conflict markers: `] n` and `[ n` (C-c ^ n, C-c ^ p) go to a conflict, C-c ^ u, C-c ^ l and C-c ^ a keep ours, theirs or both, nested and malformed markers refused; `test/vc-conflict.test.mts` comparing each resolution with git merge-file's and jj resolve's (`edwin-vc`) |
 | `src/vc-diff.ts`, `test/vc-diff.test.mts` | diffs as files and hunks (`VcDiff.parse` over `git diff` and `jj diff --git`, with `VcDiff.gitArgs` against the user's diff configuration) and the partial patches staging applies (`VcDiff.patch`: files, hunks or lines picked, forwards to stage, reversed to unstage or discard); fast-check over real git in `edwin-vc` |
@@ -413,7 +442,7 @@ See [Buffer history](docs/history.md) for branching undo and the daemon journal 
 | `src/lsp.ts`, `test/lsp-symbols.test.mts` | symbols: `consult-imenu` (`SPC i`, `M-g i`) lists the buffer's server's document symbols when it gives them (children under their parent, `outer.inner`, in the order of the text), else the buffer's own definitions as before (no server, a server starting or without them, an error, no answer in 10 s, none, the text changed meanwhile); `consult-eglot-symbols` (`SPC p s`) asks the server for the workspace's symbols matching what is typed, 200 ms after the last key, one request at a time, and visits the one chosen as a definition is visited (`M-,` comes back); a stand-in server and nil (`edwin-lsp`) |
 | `scm/lsp.scm`, `src/lsp.ts`, `test/lsp-servers.test.mts` | the server table, evaluated by edwin and by each edwinclient frame alike: nixd (its nixpkgs the root's flake's, else `<nixpkgs>`), rust-analyzer, gopls, pyright, terraform-ls, clangd, typescript-language-server and harper-ls (Markdown), each found on PATH (in edwinclient the table as shipped: edwind's init.scm cannot redeclare a server there); `define-language-server`'s `:settings` (JSON as Scheme, or a procedure of the root), answered by section to `workspace/configuration` and sent in `workspace/didChangeConfiguration`; a stand-in server, and the table's nixd, pyright and harper-ls (`edwin-lsp`); stand-in `nixd`s found on PATH by edwin and edwinclient (`tests/terminal.rs`) |
 | `src/lsp.ts`, `src/editor-core.ts`, `src/editor-prims.ts`, `src/dired.ts`, `test/lsp-watched-files.test.mts` | watched files: a server's `workspace/didChangeWatchedFiles` registrations (globs as strings or relative to a base, by kind), told of the files Edwin writes or removes through `Ed.Store`, the visited files auto-revert's look finds changed, gone or back, and the names a followed dired listing gains or loses; nothing under the temporary directory or in a --private session; no inotify (`edwin-lsp`) |
-| `src/lsp.ts`, `src/proc.ts`, `test/lsp-direnv.test.mts` | servers in the project's direnv environment: each start (the first, one again after a crash, `eglot-reconnect`) asks `Ed.proc.envFor` for the root and looks the program up on the PATH it gives; the session is kept at once and the child spawned once direnv answers, so a visit never waits; C-g typed while a start waits on direnv stops neither (unless it quits a command sharing that direnv run); `M-x eglot` waits (C-g quits only the wait); never `direnv allow` (`edwin-lsp`) |
+| `src/lsp.ts`, `src/proc.ts`, `test/lsp-direnv.test.mts` | Language server startup and restart use the project tool trust decision: clean environment and an absolute outside executable when untrusted, revalidated direnv environment when trusted. Visits do not wait on background startup (`edwin-lsp`). |
 | `test/models.test.mts` | the model layer against a real edwind and a loopback backend (`edit-security`): credentials, http-request, backends, sample, gptel, usage, and the backends an init.scm declares, which edwind loads after its modules |
 | `test/term.test.mts`, `test/native.test.mts` | the terminal encoder and decoder (with the colour-scheme reports a terminal frame follows), and the core's seams for the program: files on a disk, exit statuses, input events (`edwin-native`) |
 | `docs/hub-protocol.md` | the protocol edwind speaks to a hub, the process server that runs its PTYs (R4.45) |

@@ -15,6 +15,7 @@ import { fakeProc, type FakeProc } from './fake-proc.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
+const { Vc } = globalThis as unknown as { Vc: Edwin };
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
 
@@ -145,7 +146,9 @@ test('f f fetches from jj\'s remote and says what moved, in the background; f a 
   assert.equal(commitOf(ws, 'main@origin'), pushed);
   assert.equal(commitOf(ws, 'main'), pushed, 'the tracked bookmark follows');
   const env = configEnvOf(n, 'git', 'fetch');
-  assert.deepEqual(env, [['protocol.ext.allow', 'never'], ['fetch.recurseSubmodules', 'false'], ['push.recurseSubmodules', 'no'], ['core.hooksPath', '/dev/null']]);
+  assert.deepEqual(env.slice(0, 4), [['protocol.ext.allow', 'never'], ['fetch.recurseSubmodules', 'false'], ['push.recurseSubmodules', 'no'], ['core.hooksPath', '/dev/null']]);
+  assert.ok(env.some(([key, value]) => key === 'hook.reference-transaction.enabled' && value === 'false'));
+  assert.ok(proc.calls.slice(n).filter(c => c.argv[0] === 'git').every(c => c.opts.timeout && c.opts.maxBytes), 'Git preflights are bounded');
   assert.ok(lines().some(l => l.includes(' main ') && l.includes(' second ')), `the log read again:\n${E.current.text}`);
   /* the git configuration was read from the colocated git repository */
   assert.ok(proc.calls.slice(n).some(c => c.argv[0] === 'git' && c.argv.includes('--git-dir=' + ws + '/.jj/repo/store/../../../.git') && c.argv.includes('config')));
@@ -195,12 +198,14 @@ test('b c creates a bookmark on the change at point, its name quoted (one starti
   const m = marked(), at = commitOf(ws, `change_id(${W})`);
   await keys('p p');
   await done(m);
-  assert.deepEqual(ops(n, 'git', 'push'), [['git', 'push', '--bookmark=exact:"feat"', '--dry-run'], ['git', 'push', '--bookmark=exact:"feat"']]);
+  const dry = ['git', 'push', '--bookmark=exact:"feat"', '--dry-run'];
+  assert.deepEqual(ops(n, 'git', 'push'), [dry, dry, ['git', 'push', '--bookmark=exact:"feat"']]);
   assert.equal(lastMessage(), `Pushed to origin: bookmark: feat [add to ${at.slice(0, 12)}]`);
   assert.equal(remoteHas(remote, 'feat'), at);
   assert.ok(bookmarks(ws).includes(`feat@origin tracked ${at}`), bookmarks(ws).join('\n'));
-  /* push keeps the hooks (decision 12): no core.hooksPath for it */
-  assert.deepEqual(configEnvOf(n, 'git', 'push'), [['protocol.ext.allow', 'never'], ['fetch.recurseSubmodules', 'false'], ['push.recurseSubmodules', 'no']]);
+  const env = new Map(configEnvOf(n, 'git', 'push'));
+  assert.equal(env.get('core.hooksPath'), '/dev/null', 'an ordinary untrusted push cannot run repository hooks');
+  assert.equal(env.get('hook.pre-push.enabled'), 'false', 'configured hooks are disabled too');
   /* pushing it again: nothing to push, said as jj says it */
   const k = marked();
   n = proc.calls.length;
@@ -209,6 +214,33 @@ test('b c creates a bookmark on the change at point, its name quoted (one starti
   await until(() => marked() > k && !proc.running().length, 'the message');
   assert.equal(lastMessage(), 'Nothing pushed: nothing changed');
   assert.equal(ops(n, 'git', 'push').length, 1, 'the dry run alone');
+});
+
+test('jj Git push requires workspace trust to preserve Git hooks, unlike its dry-run', async () => {
+  const hook = path.join(ws, '.git', 'hooks', 'reference-transaction');
+  const tree = host.files.tree, entry = tree.entry;
+  tree.entry = (p: string) => p === hook ? { kind: 'file', mode: 0o755, size: 0, mtime: 0 } : entry(p);
+  const key = `project-trust:${fs.realpathSync(ws)}`, request = Ed.proc.requestProjectTrust, asked: string[] = [];
+  Ed.proc.requestProjectTrust = async (d: string) => { asked.push(d); return false; };
+  const r = Vc.repo(ws), push = ['git', 'push', '--bookmark=exact:"vc-hook-policy-missing"'], opts = { timeout: 10000 };
+  try {
+    let n = proc.calls.length;
+    await Vc.run(r, [...push, '--dry-run'], opts);
+    assert.deepEqual(asked, []);
+    assert.equal(new Map(configEnvOf(n, 'git', 'push')).get('core.hooksPath'), '/dev/null');
+    n = proc.calls.length;
+    await assert.rejects(Vc.run(r, push, opts), (e: unknown) => /needs project trust.*hooks/.test(Ed.errorText(e)));
+    assert.deepEqual(asked, [ws]);
+    assert.deepEqual(jjCalls(n, 'git', 'push'), [], 'no jj push spawned while untrusted');
+    Ed.host.storage.set(key, 'yes');
+    await Vc.run(r, push, opts);
+    assert.equal(jjCalls(n, 'git', 'push').length, 1, 'the trusted invocation reaches jj');
+    assert.ok(!configEnvOf(n, 'git', 'push').some(([k]) => k === 'core.hooksPath'), 'trust preserves the usual Git hook policy');
+  } finally {
+    tree.entry = entry;
+    Ed.proc.requestProjectTrust = request;
+    Ed.host.storage.remove(key);
+  }
 });
 
 test('b s moves a bookmark sideways only after asking; p p then asks before moving it sideways on the remote, and n pushes nothing', async () => {
@@ -285,7 +317,8 @@ test('p p on a change with no bookmark is refused; p c pushes it under the bookm
   const m = marked(), w = commitOf(ws, `change_id(${W})`), name = 'push-' + W.slice(0, 12);
   await keys('p c');
   await done(m);
-  assert.deepEqual(ops(n, 'git', 'push'), [['git', 'push', '--change', `change_id(${W})`, '--dry-run'], ['git', 'push', '--change', `change_id(${W})`]]);
+  const args = ['git', 'push', '--change', `commit_id(${w})`], dry = [...args, '--dry-run'];
+  assert.deepEqual(ops(n, 'git', 'push'), [dry, dry, args]);
   assert.equal(lastMessage(), `Pushed to origin: bookmark: ${name} [add to ${w.slice(0, 12)}]`);
   assert.equal(remoteHas(remote, name), w);
 });
@@ -327,7 +360,8 @@ test('b r renames, b d deletes after asking and p d pushes the deletion after na
   await question(`Push to origin, bookmark: ${name} [delete from ${w.slice(0, 12)}]?`);
   await keys('y');
   await done(m);
-  assert.deepEqual(ops(n, 'git', 'push'), [['git', 'push', '--deleted', '--dry-run'], ['git', 'push', '--deleted']]);
+  const dry = ['git', 'push', '--deleted', '--dry-run'];
+  assert.deepEqual(ops(n, 'git', 'push'), [dry, dry, ['git', 'push', '--deleted']]);
   assert.equal(lastMessage(), `Pushed to origin: bookmark: ${name} [delete from ${w.slice(0, 12)}]`);
   assert.equal(remoteHas(remote, name), '');
 
@@ -357,6 +391,28 @@ test('b r renames, b d deletes after asking and p d pushes the deletion after na
   n = proc.calls.length;
   await keys('C-g');
   assert.equal(proc.calls.length, n);
+});
+
+test('a second local bookmark deletion while confirming jj push leaves the remote untouched', async () => {
+  const bare = mkdir('delete-race.git');
+  git(bare, 'init', '-q', '--bare', '-b', 'main');
+  git(other, 'push', '-q', bare, 'HEAD:refs/heads/main', 'HEAD:refs/heads/alpha', 'HEAD:refs/heads/beta');
+  jj(root, 'git', 'clone', bare, 'delete-race');
+  const dir = path.join(root, 'delete-race'), alpha = remoteHas(bare, 'alpha'), beta = remoteHas(bare, 'beta');
+  jj(dir, 'bookmark', 'track', 'alpha@origin', 'beta@origin');
+  jj(dir, 'bookmark', 'delete', 'alpha');
+  await openLog(dir);
+  const n = proc.calls.length;
+  await keys('p d');
+  await question(`Push to origin, bookmark: alpha [delete from ${alpha.slice(0, 12)}]?`);
+  jj(dir, 'bookmark', 'delete', 'beta');
+  const m = marked();
+  await keys('y');
+  await done(m);
+  assert.match(lastMessage(), /The jj push plan changed; nothing pushed/);
+  assert.deepEqual(ops(n, 'git', 'push'), [['git', 'push', '--deleted', '--dry-run']]);
+  assert.equal(remoteHas(bare, 'alpha'), alpha);
+  assert.equal(remoteHas(bare, 'beta'), beta);
 });
 
 test('a repository naming its own transport programs: receivepack and uploadpack refused, its sshCommand set back to the user\'s, fetch\'s reference-transaction hook off; plain jj runs each (the controls)', async () => {
@@ -406,8 +462,10 @@ test('a repository naming its own transport programs: receivepack and uploadpack
     fs.rmSync(marker('repo-ssh'));
     fs.rmSync(marker('user-ssh'), { force: true });
     n = proc.calls.length; m = marked();
-    await keys('f a');
-    await done(m);
+    const trustKey = `project-trust:${fs.realpathSync(ws)}`;
+    Ed.host.storage.set(trustKey, 'yes');
+    try { await keys('f a'); await done(m); }
+    finally { Ed.host.storage.remove(trustKey); }
     assert.match(lastMessage(), /^process-error: jj git fetch failed \(exit 1\): Git process failed: .*; jj asks no credentials here: they come from your credential helper or ssh agent \(see \*vc-process\*\)$/);
     assert.ok(!ranMark('repo-ssh'), 'the repository\'s sshCommand not run');
     assert.ok(ranMark('user-ssh'), 'the user\'s ran');
@@ -641,15 +699,20 @@ test('one remote command at a time in a workspace:a second is refused while a pu
   await openLog(sw);
   onChange(changeOf(sw, '@'));
   const m = marked();
-  await keys('p p');
-  await until(() => /\nremote: the hook waits *\n/.test(Ed.getBuffer('*vc-process*').text), 'the hook\'s line in *vc-process*');
-  assert.ok(proc.running().length > 0, 'jj still runs');
-  const n = proc.calls.length;
-  await keys('f f');
-  assert.equal(lastMessage(), `Pushing main to origin still runs in ${sw}: see *vc-process*`);
-  assert.equal(proc.calls.length, n, 'nothing started');
-  fs.writeFileSync(gate, '');
-  await done(m);
+  const key = `project-trust:${fs.realpathSync(sw)}`;
+  Ed.host.storage.set(key, 'yes');
+  try {
+    await keys('p p');
+    await until(() => /\nremote: the hook waits *\n/.test(Ed.getBuffer('*vc-process*').text), 'the hook\'s line in *vc-process*');
+    assert.ok(proc.running().length > 0, 'jj still runs');
+    const n = proc.calls.length;
+    await keys('f f');
+    assert.equal(lastMessage(), `Pushing main to origin still runs in ${sw}: see *vc-process*`);
+    assert.equal(proc.calls.length, n, 'nothing started');
+  } finally {
+    fs.writeFileSync(gate, '');
+  }
+  try { await done(m); } finally { Ed.host.storage.remove(key); }
   assert.match(lastMessage(), /^Pushed to origin: bookmark: main \[add to [0-9a-f]{12}\]$/);
 
   const k = proc.calls.length;

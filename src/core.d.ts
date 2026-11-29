@@ -2491,10 +2491,13 @@ interface VcMessageOptions {
   /* the message given back as the buffer holds it, uncleaned, to a program that cleans it with its own comment
      character (a git rebase); whether it is empty is still judged without COMMENT lines */
   raw?: boolean;
+  /* Run inside the finish command before handing off the text; a rejection leaves the buffer open. */
+  beforeFinish?: () => Promise<void>;
 }
 interface VcPending {
   comment: string;
   raw: boolean;
+  beforeFinish?: VcMessageOptions['beforeFinish'];
   done(msg: string | null): void;
 }
 /* vc.ts: running git and jj. A repository is its program and its root; Vc.start and Vc.run give the child's
@@ -2511,7 +2514,10 @@ interface VcRepo {
    sequence editor and editor: each file git gives it to edit (its absolute path) goes to edit, whose true hands
    it back as it is then, false aborts it, and null leaves it unanswered (not a file it asked for); the timeout
    counts only while no file is being edited, and the child's input stays open */
-type VcRunOptions = Omit<EdProcOptions, 'cwd' | 'env'> & { progress?: boolean; keepMessage?: boolean; edit?: (file: string) => Promise<boolean | null> };
+type VcRunOptions = Omit<EdProcOptions, 'cwd' | 'env' | 'clearEnv'> & {
+  progress?: boolean; keepMessage?: boolean; edit?: (file: string) => Promise<boolean | null>;
+  beforeWrite?: () => Promise<void>;
+};
 interface VcApi {
   message(opts: VcMessageOptions): Promise<string | null>;
   cleanMessage(text: string, comment: string): string;

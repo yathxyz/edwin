@@ -1839,7 +1839,10 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "C-c ^ p" 'vc-conflict-previous
   "C-c ^ u" 'vc-conflict-keep-ours
   "C-c ^ l" 'vc-conflict-keep-theirs
-  "C-c ^ a" 'vc-conflict-keep-both)
+  "C-c ^ a" 'vc-conflict-keep-both
+  "C-c ^ d u" 'vc-conflict-diff3-keep-ours
+  "C-c ^ d l" 'vc-conflict-diff3-keep-theirs
+  "C-c ^ d a" 'vc-conflict-diff3-keep-both)
 
 ;; The time machine (SPC g t, git-timemachine-mode): p and n show the file's
 ;; older and newer revision, as git-timemachine's own keys and over evil's

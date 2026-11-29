@@ -86,8 +86,13 @@ const done = async (mark: number) => {
 /* Answer the minibuffer with TEXT, then wait for the command to end. */
 const answer = async (text: string) => { await ed.type(text + '\n'); await Ed.whenIdle(); };
 /* git's writes run since call N (every subcommand but the reads these commands make). */
-const READS = new Set(['status', 'diff', 'log', 'config', 'rev-parse', 'for-each-ref', 'symbolic-ref', 'rev-list', 'grep']);
-const writes = (n: number) => proc.calls.slice(n).map(c => c.argv).filter(a => a[0] === 'git').map(a => a.find((x, i) => i > 0 && !x.startsWith('-') && a[i - 1] !== '-c')!).filter(s => !READS.has(s));
+const READS = new Set(['status', 'diff', 'log', 'config', 'rev-parse', 'for-each-ref', 'symbolic-ref', 'rev-list', 'grep', 'ls-files']);
+const writes = (n: number) => proc.calls.slice(n).flatMap(({ argv: a }) => {
+  if (a[0] !== 'git') return [];
+  const i = a.findIndex((x, k) => k > 0 && !x.startsWith('-') && a[k - 1] !== '-c'), sub = a[i];
+  if (READS.has(sub) || sub === 'hash-object' && a.length === i + 3 && a[i + 1] === '--no-filters' && a[i + 2] === '--stdin-paths') return [];
+  return [sub];
+});
 const callOf = (sub: string) => proc.calls.filter(x => x.argv.includes(sub)).at(-1)!;
 const argvOf = (sub: string) => { const c = callOf(sub).argv; return c.slice(c.indexOf(sub)); };
 /* The header's line for what is in progress (none: null), and the todo section's lines. */
@@ -117,6 +122,7 @@ write(path.join(work, 'a.txt'), 't1\n'); git(work, 'commit', '-q', '-am', 't1');
 write(path.join(work, 'a.txt'), 't2\n'); git(work, 'commit', '-q', '-am', 't2');
 git(work, 'switch', '-q', 'main');
 const SECOND = rev(work, 'main'), TOPIC = rev(work, 'topic');
+Ed.host.storage.set('project-trust:' + work, 'yes');
 const status = async (dir = work) => { visit(path.join(dir, 'a.txt')); await keys('SPC g g'); assert.equal(E.current.mode, 'git-status-mode'); goTo(lines()[0]); };
 /* Stage FILE's resolution TEXT with s on its line in the status buffer. */
 const resolve = async (file: string, text: string, dir = work) => {
@@ -141,7 +147,7 @@ test('m m merges a branch through a conflict: the header at every step, m m refu
   await done(m);
   const OTHER = short(work, 'other');
   assert.equal(lastMessage(), `The merge of ${OTHER} d on other stopped with conflicts in a.txt: resolve them and stage them (s), then m m commits the merge, m a aborts it`);
-  assert.deepEqual(argvOf('merge'), ['merge', '--no-edit', '--end-of-options', 'other']);
+  assert.deepEqual(argvOf('merge'), ['merge', '--no-edit', '--end-of-options', 'refs/heads/other']);
   assert.ok(!callOf('merge').argv.includes('core.hooksPath=/dev/null'), 'merge keeps the hooks');
   assert.deepEqual(writes(n), ['merge']);
   assert.deepEqual(header(), top(`Merging ${OTHER} d on other`));
@@ -159,15 +165,16 @@ test('m m merges a branch through a conflict: the header at every step, m m refu
   m = marked();
   await keys('m m');
   await done(m);
-  assert.equal(lastMessage(), `Merge done: main at ${short(work, 'HEAD')} Merge branch 'other'`);
+  const mergeSubject = "Merge branch 'refs/heads/other'";
+  assert.equal(lastMessage(), `Merge done: main at ${short(work, 'HEAD')} ${mergeSubject}`);
   assert.deepEqual(argvOf('merge'), ['merge', '--continue']);
   assert.equal(callOf('merge').opts.env!.GIT_EDITOR, ':', 'git\'s prepared message taken as it is');
-  assert.equal(messageOf(work, 'HEAD'), "Merge branch 'other'\n\n", 'no # Conflicts lines');
+  assert.equal(messageOf(work, 'HEAD'), `${mergeSubject}\n\n`, 'no # Conflicts lines');
   assert.equal(rev(work, 'HEAD^1'), SECOND);
   assert.equal(rev(work, 'HEAD^2'), rev(work, 'other'));
   assert.equal(read(path.join(work, 'a.txt')), 'merged\n');
   assert.deepEqual(header(), top(null), 'the header says nothing is in progress');
-  assert.match(lines()[0], /^Head: {5}main Merge branch 'other'$/);
+  assert.equal(lines()[0], `Head:     main ${mergeSubject}`);
   /* a status read meanwhile runs with git's editor false, as every child but the sequencer's going on */
   assert.equal(callOf('status').opts.env!.GIT_EDITOR, 'false');
 });
@@ -347,7 +354,7 @@ test('r e rebases a branch through two conflicts: the header and the todo at eve
   await answer('main');
   await done(m);
   assert.equal(lastMessage(), `Rebasing stopped at ${T1} t1 (1 of 2) with conflicts in a.txt: resolve them and stage them (s), then r r goes on, r s skips the commit, r a aborts`);
-  assert.deepEqual(argvOf('rebase'), ['rebase', '--end-of-options', 'main']);
+  assert.deepEqual(argvOf('rebase'), ['rebase', '--end-of-options', 'refs/heads/main']);
   assert.ok(!callOf('rebase').argv.includes('core.hooksPath=/dev/null'), 'rebase keeps the hooks');
   assert.deepEqual(header(), top(`Rebasing topic onto ${S2} second, stopped at ${T1} t1 (1 of 2)`));
   assert.deepEqual(todoLines(), ['To rebase (1)', `pick ${T2} t2`]);
@@ -435,6 +442,38 @@ test('r u rebases onto the upstream; r s skips a commit after asking; r a aborts
   assert.equal(headName(work), 'topic');
   assert.deepEqual(porcelain(work), []);
   assert.deepEqual(header(), top(null, ['Merge:    main second']));
+});
+
+test('a rebase skip or abort refuses to act if the stopped step or the operation changed while asking', async () => {
+  for (const [key, step] of [['r s', 'skip'], ['r a', 'abort']]) {
+    reset();
+    git(work, 'branch', '-f', 'topic', TOPIC);
+    git(work, 'switch', '-q', 'topic');
+    git(work, 'rebase', 'main');
+    const t1 = short(work, 'topic~1'), t2 = short(work, 'topic');
+    assert.equal(short(work, 'REBASE_HEAD'), t1);
+    await status();
+    await keys(key);
+    await question(step === 'skip'
+      ? `Skip ${t1} t1, leaving it out of the rebase (its changes here and your resolution of them discarded)?`
+      : `Abort the rebase, putting topic back at ${t2} t2 (the commits rebased so far and your resolutions discarded)?`);
+    if (step === 'skip') {
+      git(work, 'rebase', '--skip');
+      assert.equal(short(work, 'REBASE_HEAD'), t2, 'another client advanced the same rebase');
+    } else {
+      git(work, 'rebase', '--abort');
+      git(work, 'rebase', 'other');
+      assert.equal(short(work, 'REBASE_HEAD'), t1, 'another client started a replacement rebase at the same step');
+    }
+    const head = rev(work, 'HEAD'), stopped = rev(work, 'REBASE_HEAD'), n = proc.calls.length, m = marked();
+    await keys('y');
+    await done(m);
+    assert.match(lastMessage(), /The rebase changed while asking; no rebase step run/);
+    assert.deepEqual(writes(n), []);
+    assert.equal(rev(work, 'HEAD'), head);
+    assert.equal(rev(work, 'REBASE_HEAD'), stopped);
+  }
+  reset();
 });
 
 test('a linked worktree: its own merge shown and aborted, the main work tree\'s status untouched', async () => {

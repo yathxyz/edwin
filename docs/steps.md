@@ -1358,7 +1358,9 @@ locations, and the parse stays within budget on 10,000 lines.
   clang's `FILE:L:C: …` and `FILE:L: …` (also go, ghc, mypy, pytest's `FILE:L: Error`); nix's `at /FILE:L:C:`
   (ending in a colon, so a JavaScript stack frame `at /f.js:3:4` is none) under its `error: …` header; python's `File "FILE", line N` (no column). A relative name is taken from the
   directory make last said it entered (`make[1]: Entering directory '…'`, popped at `Leaving`; the innermost 64
-  are kept, past that the outermost goes), else from the compilation's directory; `./` is dropped; with no directory it stays relative.
+  are kept, past that the outermost goes), else from the compilation's directory; `./` is dropped; with no directory
+  it stays relative. A resolved directory or diagnostic path is limited to 4096 characters. An oversized nested
+  directory is not retained as a path and gives no base for relative diagnostics, without unbalancing make's stack.
 - **Not places:** gcc's `note:`, rustc's `note:`/`help:` headers and nix's trace frames (`… while evaluating …`)
   are info, and their places are skipped, as Emacs skips info (`compilation-skip-threshold` 1). A line number 0
   is no place (the line is skipped), a column 0 is none (the line start), and a number past 2^53 is no place.
@@ -1431,20 +1433,20 @@ Asked 2026-11-16 (the Emacs-to-Edwin plan, package `proc-grep`, absorbing ui-gre
 
 - **`grep`** (src/compile.ts, `M-s g` in scm/init.scm, as init.el binds it): reads `Run grep (like this): ` with
   `grep-command`, default `rg -nSH --no-heading --column `, and its own history (`grep-command`, not
-  `project-find-regexp`'s), then runs the line as compile does, with `sh` from PATH, in the current buffer's
-  directory (its file's or its listing's; in `*grep*` or `*compilation*` the directory its run started in, so
+  `project-find-regexp`'s), then runs it in the current buffer's directory (its file's or its listing's; in
+  `*grep*` or `*compilation*` the directory its run started in, so
   `M-s g` from `*grep*` refines the last search where it ran, as Emacs's `default-directory` there; else the
   program's), not the project's. `Ed.compile.grep(COMMAND, [DIR])`,
   `Ed.compile.regrep()` and `Ed.compile.grepping()` are the same from code.
-- **One machinery, two runs.** compile.ts now has two kinds of run, compilation and grep, each with its own
-  buffer, mode, last command and running child: a grep started while a build runs leaves the build alone, and a
-  new grep replaces only a running grep. Everything else is compile's: Ed.proc only (the image never reaches it,
-  R16.15; no grep in a web frame or on edwind, said before the command is read), output streamed in batches,
-  escapes dropped, the line and size bounds, the header (`-*- mode: grep; default-directory: "DIR/" -*-`, `Grep
-  started at TIME`, the command), killing `*grep*` kills its child.
-- **Standard input is /dev/null** for a grep: the child is `sh -c 'exec </dev/null` + newline + COMMAND`. compile
-  closes a pipe, and rg given no path searches a pipe on its standard input instead of the directory, finding
-  nothing; `/dev/null` is no pipe, so rg searches the directory.
+- **Independent runs.** Compilation, grep and async shell each have their own last command and running child.
+  A new grep replaces only a running grep. Output buffers are reused only when owned by the same feature and
+  unmodified; a colliding name gets a unique suffix instead. Grep still uses Ed.proc (no process in a web frame,
+  on edwind or while replaying the image), batches and bounds its output, and kills its child when killed.
+- **Literal rg versus shell grep.** Ordinary literal `rg` arguments, including quoted patterns, the default
+  options and `--vimgrep`, run as literal argv with `--json`, `--no-config` and `--encoding=none`; stderr is
+  displayed separately. Shell syntax or unsupported flags run the original command through `sh` and may supply
+  navigation rows, but not editable results. Both forms open `/dev/null` for stdin so rg given no path searches
+  the directory rather than an input pipe.
 - **`*grep*`** is in `grep-mode`, derived from `compilation-mode`, so `g r` (recompile: the grep again, in its
   directory), `C-c C-k` (kill-compilation: the grep), `q` and the `SPC` leader keys work there as in
   `*compilation*`. The status line: `Grep finished with matches found` (exit 0), `Grep finished with no matches
@@ -1453,37 +1455,27 @@ Asked 2026-11-16 (the Emacs-to-Edwin plan, package `proc-grep`, absorbing ui-gre
 - **rg not on PATH.** The shell says so (`sh: line 2: rg: command not found`, or dash's and busybox's `not found`)
   and exits 127; then the status line and the echo area say `Grep failed: rg is not on PATH (exit 127)`, naming
   the program the shell did not find (also another one in a pipeline).
-- **The rows.** Each line `FILE:LINE:TEXT` is a row of the error list, owner `"grep N"`, so `M-g n`, `M-g p`,
-  `:cn`, `:cp` and `:cc` step through them as they come; with `--column` (or `--vimgrep`) in the command,
-  `FILE:LINE:COLUMN:TEXT`, the column in rg's unit, UTF-8 bytes (unit `byte`), so a row past a tab or past
-  `ééé` lands on the match. Without it a row has no column (`12:30 needle` is text, not a column). The message is
-  the matched text. Only grep's shape is read, not compile's: a matched line `x.c:3:4: error: …` is a row of its
-  own file, not a place in x.c. FILE is the shortest prefix followed by `:LINE:`; a FILE of digits only is none
-  (rg's `LINE:TEXT` for one file searched without `-H`). Relative names are taken from the directory, `./`
-  dropped. At most 20000 rows, the first. A carriage return is not a terminal's here, as it is in
-  `*compilation*`: rg prints file text raw, so `\r\n` is a newline and a bare `\r` inside a matched line is kept
-  (shown `^M`, as Emacs shows it); the row keeps its `FILE:LINE:` prefix and its column.
-- **Choices and differences from Emacs:** the default command adds `-H` (with one file named rg would print no
-  file name; Emacs appends /dev/null for that) and `--column` (Emacs finds the match column from grep's colour
-  escapes, which are dropped here) to the owner's `rg -nS --no-heading `. `grep-command` is not changed by a run;
-  the minibuffer history keeps earlier lines. The directory is the buffer's, as Emacs's `grep`
-  (`default-directory`); `SPC p g` (project-find-regexp) is the project search. No faces on matches, no
-  `RET` on a row (`compile-goto-error`), no context lines read (`-C`), no `--null` parsing: a file name holding
-  `:DIGITS:` is misread, and a pattern argument spelled `--column` turns columns on. Exit 127 is named only when
-  the shell's own line says which program it did not find. In a file that is not UTF-8, rg's column counts the
-  file's raw bytes while the visited buffer holds the lossily decoded text (each bad byte a U+FFFD, three UTF-8
-  bytes), so a row past such bytes lands early on its line (two characters per bad byte before it): fixing it
-  needs the file's raw bytes, which the buffer no longer has.
-- **Not in it:** `rgrep`/`lgrep`/`zgrep` and the find-based commands, editing the results (since "Editing *grep* and writing it back"),
-  `grep-find-ignored-directories` (rg follows .gitignore itself), match faces.
-- **Checked by**, on ex44: `nix build .#checks.x86_64-linux.edwin-compile` (39), with ripgrep in the check's
-  sandbox (nix/checks.nix `suiteWith`) over a copy of `test/fixtures/grep`: `M-s g` offers `grep-command`, the
-  typed line runs as `sh -c 'exec </dev/null⏎rg …'` in the buffer's directory with no path given and finds the
-  six rows (exact file, line, byte column, message, unit `byte`), the header and `Grep finished with matches
+- **The rows.** Each structured match gives the error list its exact file and line, owner `"grep N"`, so
+  `M-g n`, `M-g p`, `:cn`, `:cp` and `:cc` can visit matches as they arrive. With `--column` or `--vimgrep` the
+  column is in UTF-8 bytes; `--vimgrep` gives a row per match. Without either there is no column. The buffer
+  displays `FILE:LINE:[COLUMN:]TEXT`, escaping control characters and backslashes without changing the file
+  identity or line text used for writeback. Names Edwin cannot represent are skipped. At most the first 20000
+  places enter the navigation list.
+- **Shell output** still recognizes `FILE:LINE:[COLUMN:]TEXT` heuristically, never as writeback metadata.
+  Unlike structured matches, these rows can be ambiguous and may lack a filename. Their colors are dropped;
+  a carriage return does not restart the line. The minibuffer history keeps earlier commands and
+  `grep-command` is not changed by a run. No match faces, context-line parsing or `RET` on rows.
+- **Not in it:** `rgrep`/`lgrep`/`zgrep` and the find-based commands; `grep-find-ignored-directories` (rg
+  follows .gitignore itself). See “Editing *grep* and writing it back” below for writeback.
+- **Checks:** `nix build .#checks.x86_64-linux.edwin-compile` uses ripgrep in the sandbox over a copy of
+  `test/fixtures/grep`: `M-s g` offers `grep-command`, the literal command uses JSON argv in the buffer's
+  directory with no path given and finds six rows (exact file, line, byte column, message, unit `byte`), the
+  header and `Grep finished with matches
   found`, a gcc-shaped matched line giving its own file's row; `M-g n` six times lands on `needle` each time
   (past two spaces, `12:30 `, a gcc-shaped prefix, `ééé ` and a tab); no match gives `Grep finished with no
   matches found` and an empty list, `'('` gives exit 2 with rg's error in the buffer, without `--column` no
-  column, without `-H` no row, `./src` resolved; with only `sh` on PATH the buffer has the shell's line and the
+  column, even without `-H` the structured row has a filename, `./src` resolved; with only `sh` on PATH the
+  buffer has the shell's line and the
   status and echo area `Grep failed: rg is not on PATH (exit 127)`; a grep run during a compilation leaves it
   running, `g r` in `*grep*` reruns the grep's argv in its directory, `C-c C-k` there gives `Grep interrupted`,
   killing `*grep*` kills only its child, recompile reruns the compilation's command; inside `Ed.proc.replay`
@@ -1506,17 +1498,17 @@ line numbers drift, so the original line text is checked before writing. The own
   a file, so the writing is TypeScript; the keys are in scm/evil.scm and scm/emacs.scm.
 - **`grep-edit-mode`**, a buffer-local minor mode of `*grep*`, which stays in `grep-mode`, so `g r` and the other
   grep keys still act on the grep. `C-c C-p` in `*grep*` (wgrep's key; `grep-change-to-grep-edit-mode`) turns it on
-  once the grep has ended (refused while it runs, and in any buffer that is not a finished grep's output). The
-  buffer becomes writable, in Normal state, lighter ` Edit`. `C-c C-c`, `C-x C-s` and `ZZ` (`grep-edit-finish`)
+  once a complete structured grep has ended; arbitrary shell output remains read-only. The buffer becomes
+  writable, in Normal state, lighter ` Edit`. `C-c C-c`, `C-x C-s` and `ZZ` (`grep-edit-finish`)
   write. `C-c C-k` and `ZQ` (`grep-edit-abort`, also `M-x grep-edit-mode` off) give the edits up and put back the
   text as it was. Outside Evil and in Emacs state the keys are in scm/emacs.scm: `C-c C-p` in `grep-mode-map`
   (made in src/compile.ts), `C-c C-c`, `C-x C-s` and `C-c C-k` in the mode's own keymap. Emacs state stays Emacs
   state while editing; otherwise the buffer goes to Normal state and back to Motion state.
-- **The rows.** A row is an output line `FILE:LINE:[COLUMN:]TEXT`, read as the error list reads it (the same
-  shortest-prefix rule, the column only when the command asked rg for one, FILE from the grep's directory). It is
-  read whole: the error list cuts lines at 4096 characters and trims them, the editor does neither. Only the lines
-  the output filled are read, kept as line numbers (not offsets, which a written row's new length would move), so
-  neither the command line nor the status line can be taken for a row. TEXT is the line of FILE as rg printed it.
+- **The rows.** File, line number, exact UTF-8 text and line ending come from ripgrep's JSON match records.
+  They are stored separately from the rendered `FILE:LINE:[COLUMN:]TEXT`. Only the known row positions are
+  editable; the header, command, status and stderr never supply writeback preimages. The display escapes
+  controls (such as `\r`, `\t` and `\x1b`) and backslashes (`\\`). Writeback decodes this notation, refusing
+  invalid escapes and changes that would introduce a physical newline.
 - **What can change.** Only the text after a row's prefix is written. A changed line that is no row (the
   header, the command line, the status line) reaches no file, so `C-c C-c` puts it back and says how many. This is
   what lets `:%s/needle/pin/g` over the whole buffer work: the command line holds the pattern and changes too. A
@@ -1525,13 +1517,12 @@ line numbers drift, so the original line text is checked before writing. The own
   taken away refuse the whole write, since the rows are found by line number; nothing is written and the echo
   area says so. Deleting a file line through `*grep*` is not possible.
 - **When a file is written.** Each file with a changed row is checked on its own, and it is written in one
-  `Store.set`. The native write is atomic (a file renamed over it, or written in place for a symbolic link or a
-  hard-linked file, as saving does), so a file is either untouched or wholly new. It is written only when all of
-  these hold:
+  exact UTF-8 write. The native host preserves the file's byte order mark and line endings and presents its
+  normal editor text to a visiting buffer. A file is written only when all of these hold:
   - **Stamp.** Its stamp (`host.files.stamp`: inode, modification time to the nanosecond, size) is the one taken
     during the search, both before and after it is read. The stamp is taken when the file's first row reaches the
-    buffer. Files past the error list's 20000 rows are stamped when editing begins.
-  - **Text.** Each of its rows' lines in the file read now is still the row's TEXT (a CRLF line's `\r` aside).
+    buffer, independently of the navigation list.
+  - **Text.** Each editable row's line in the file read now has the exact text and line ending found by rg.
     This catches drift even where the host gives no stamp, and also between rg's read and the stamp.
   - **Buffers.** No buffer visiting it (by name or true name) has unsaved changes, and it is not edwind's (a
     shared buffer, or a path the served frame sends to edwind).
@@ -1541,8 +1532,7 @@ line numbers drift, so the original line text is checked before writing. The own
   - **Readable.** The file can be read as UTF-8 (a file that is not throws, and it is refused rather than written
     back from a lossy decoding) and it still exists.
   The buffers visiting files are looked up by true name once per `C-c C-c`, not once per file.
-  The changed lines are replaced in the text just read. A line that ended in `\r` keeps it, and the native host
-  keeps a CRLF file's line ends and byte order mark, as saving does.
+  The changed lines replace the corresponding lines in the text just read, retaining line endings.
 - **After `C-c C-c`.** The echo area says `Wrote N lines in M files`, then `; not written: FILE: why` for each
   refused file (`it changed since the search`, `its line N is not what the search found`, `BUFFER has unsaved
   changes to it`, `it is gone`, `it cannot be read (…)`, `two rows of its line N were changed to different texts`,
@@ -1553,9 +1543,8 @@ line numbers drift, so the original line text is checked before writing. The own
   then puts back the refused rows' original text and keeps the written ones. A buffer visiting a written file,
   unmodified, takes the new text through the line diff (point and marks kept, one undo step, the stamp the
   write's, so its next save does not ask about a change on disk).
-- **A new grep while editing.** `M-s g` or `g r` with unwritten edits asks `*grep* has edits not written to their
-  files; discard them?`. n keeps them, y runs the grep and drops them. `Ed.compile.grep` from code drops them
-  without asking.
+- **A new grep while editing.** `M-s g`, `g r` and `Ed.compile.grep` keep unsaved edits in their existing buffer
+  and display the new run in a uniquely named output buffer.
 - **Choices made where the package left one open:**
   - A minor mode, not a major one: `*grep*` stays in `grep-mode`, whose test `recompile` and `kill-compilation`
     use to tell a grep from a compilation.
@@ -1574,29 +1563,19 @@ line numbers drift, so the original line text is checked before writing. The own
   `C-c C-c`. Neither `C-c C-d` (delete the line), `C-c C-r` (undo one region's edit) nor wgrep's faces for changed
   rows are here. There is no `i` key from evil-collection to start the editing: `C-c C-p` (or `M-x
   grep-change-to-grep-edit-mode`) does.
-- **Not in it:** editing `*compilation*` or other searches (consult's, project-find-regexp's); context lines
-  (`-C`); files edwind owns; deleting lines. Known limits: a row whose file name holds `:DIGITS:` is misread, and
-  is then refused by the text check unless the misread file and line happen to hold the same text. A stamp
-  unchanged by a write within the same nanosecond with the same size and inode is not seen, but the text check
-  still applies. rg prints file names raw (no `--null`), so a file whose name holds a newline can make an output
-  line that reads as a row of another file. A name cannot hold `/`, so the forged FILE is the rest of one path
-  component: it can only name a file directly in the grep's directory (`..` is a directory, refused as
-  unreadable), never one deeper or outside. The text check refuses it unless that file's line holds exactly the
-  row's text; a name with a second newline ends the forged row there, so its text can be exactly the victim
-  line, and a wide replace over `*grep*` would then write it. Look at the rows before `C-c C-c` in a tree you do
-  not trust.
+- **Not in it:** editing arbitrary shell output, incomplete or dropped results, `*compilation*` or other
+  searches; context lines; files edwind owns; deleting lines. Filenames not representable by Edwin and lines
+  not representable as UTF-8 do not provide editable rows.
 - **Many files.** Each file is its own native atomic write with an fsync (about 1.5 ms each on ex44, so 3000 files
   take seconds), and `C-c C-c` writes them in slices of 5 ms (the background slice, architecture section 6), one
   per turn of the event loop, so the frame is never held past a slice. The first slice runs in the command; while
   the rest run, `*grep*` is read-only in Motion state, the echo area counts the files written, and a second
-  `C-c C-c`, `C-c C-k` or a new grep (`g r`, `M-s g`) is refused with `The rows of *grep* are being written`. A
-  slice that finds the editing gone (`*grep*` killed, or `Ed.compile.grep` from code) writes no more: the files
-  already written stay written. Each buffer's true name is looked up once per `C-c C-c`, with the buffers listed
-  again at each slice, so one opened or killed between slices is seen.
-- **Checked by**, on ex44: `nix build .#checks.x86_64-linux.edit-grep` (new, test/grep-edit.test.mts, 14 tests: rg
-  from the sandbox over a throwaway tree, the Node host with host.files over the real directory, its read and write
-  keeping the byte order mark and an all-CRLF file's line ends as host-native.ts does, writes, stamps and true
-  names counted):
+  `C-c C-c`, `C-c C-k` or an interactive rerun from that buffer (`g r`) is refused with
+  `The rows of *grep* are being written`. Killing that buffer stops future slices; a separate programmatic
+  search does not overwrite it. Files already written stay written. Each buffer's true name is looked up once
+  per `C-c C-c`, with buffers listed afresh at each slice so one opened or killed between slices is seen.
+- **Checks:** `nix build .#checks.x86_64-linux.edit-grep` runs `test/grep-edit.test.mts` with real rg over a
+  temporary tree and both the shape-normalized editing I/O and exact grep I/O backed by real files.
   - `C-c C-p` makes `*grep*` writable in Normal state with the mode local to it. One row edited by `c w` and two by
     edits, then `C-c C-c` writes three files byte-exact (only the changed lines; a CRLF line keeps its `\r\n`), one
     write per changed file and none for the others, and the buffer is read-only again. `C-c C-p` again after those
@@ -1622,8 +1601,9 @@ line numbers drift, so the original line text is checked before writing. The own
   - Editing is refused while the grep runs and in `*compilation*`, and `C-c C-c` with no change writes nothing.
   - `rg --vimgrep` rows of one line: two different texts are refused, and one changed is written with the other
     row showing it.
-  - A latin-1 file is refused with its bytes unchanged. `g r` with edits asks: n keeps them and runs nothing, y
-    reruns and drops them.
+  - A non-UTF-8 file is refused with its bytes unchanged, and an unrepresentable filename is skipped.
+    A filename with punctuation and a newline and a line with escaped controls round-trip through an edit.
+    Rerunning preserves unsaved edits; shell pipelines and incomplete structured searches stay read-only.
   - 600 files whose stand-in write holds the thread 3 ms each (2.2 s in all, past the 2 s frame deadline) are
     written in slices: the longest stall 9 ms (bound 250 ms), the command back before the last slice with
     `*grep*` read-only in Motion state and the echo area counting, `C-c C-c`, `C-c C-k` and `g r` refused
@@ -1824,9 +1804,8 @@ reference's file or URL to the desktop's own application, which Edwin had only a
 ## direnv for child processes (done)
 
 Asked 2026-11-16 (the Emacs-to-Edwin plan, package `proc-direnv`, on proc-shell-command): `Ed.proc.envFor(dir)`
-asks direnv for the directory's environment, kept per .envrc modification time, for compile, grep, formatters and
-language servers. Risk named: direnv runs project code only where the owner already allowed it; Edwin never calls
-`direnv allow`.
+asks direnv for the directory's environment, for compile, grep, and trusted formatter and language server launches.
+Direnv runs project code only where the owner already allowed it; Edwin never calls `direnv allow`.
 
 - **`Ed.proc.envFor(dir)`** (src/proc.ts) finds the nearest `.envrc` from DIR up through the host's files
   (`host.files.stamp`) and runs `direnv export json` there, through `Ed.proc.spawn`, so the image's replay gate and
@@ -1851,31 +1830,24 @@ language servers. Risk named: direnv runs project code only where the owner alre
   direnv of its own. Every envFor wait is interruptible (but one asked with `{quit: false}`, which lsp-direnv
   added), so C-g quits every caller sharing a run; a stopped run
   never resolves to the plain environment (it is a process-error for any caller still waiting).
-- **Kept** per directory with the `.envrc`'s stamp (inode, modification time, size), in this frame's memory only:
-  never storage, the image, edwind or a log, since an `.envrc` often exports tokens, and each caller gets its own
-  copy. Two asks for one directory and `.envrc` at once run direnv once. Only an allowed `.envrc`'s result is kept, so a
-  blocked one is asked again each time and works as soon as the owner runs `direnv allow` in a shell, without
-  touching the file.
+- **Revalidated** before each subsequent launch, even when the `.envrc` stamp is unchanged: `direnv deny` and
+  `direnv allow` take effect for the next ask. Concurrent asks for the same directory and `.envrc` share a
+  running query. The resulting environment is never written to storage, the image, edwind or a log.
 - **Choices**, each reversible:
   - direnv's own `DIRENV_DIR`, `DIRENV_FILE`, `DIRENV_DIFF` and `DIRENV_WATCHES` are passed on, as a shell with
     the direnv hook would have them, so a child that runs direnv itself sees the environment as loaded.
-  - The key is the `.envrc` alone, as the package says: a file it watches (`watch_file`, a flake.lock under
-    nix-direnv) changing, or `direnv deny`, takes effect when the `.envrc` changes or in a new frame. A host
-    whose files give no stamp asks direnv every time.
   - direnv from PATH (the frame's: the program's own, the unit's for frames edwind's unit starts); no pinned
     path. Timeout 120 s, long enough for nix-direnv building a shell the first time.
-- **Not in it:** formatters and language servers (lang-format, lsp-*) do not exist yet; they get the
-  environment by calling `Ed.proc.envFor` as compile does. No `.env` files (direnv's `load_dotenv`), no `direnv
-  allow`, `deny` or `reload` command, no mode-line indicator. With no `.envrc` above DIR direnv is not asked, so
-  a frame started from a shell that had direnv loaded for another project keeps that project's environment for
-  its children there.
+- **Not in it:** No `.env` files (direnv's `load_dotenv`), no `direnv allow`, `deny` or `reload` command, and no
+  mode-line indicator. Compile and shell commands may retain the environment of their invoking shell; this
+  differs from automatic language server launches in an untrusted project.
 - **Checked by** `nix build .#checks.x86_64-linux.edwin-proc` (now with direnv on the suite's PATH), 13 passed,
   against a stand-in direnv first on PATH that keeps direnv 2.38's protocol (its blocked output measured on
   ex44 with a throwaway HOME): an allowed `.envrc` puts its bin first on PATH and a program only there runs, by
   `Ed.proc.run` with the environment and through `compile`, and not without it; no `.envrc` up from a directory
   runs no direnv; every call is exactly `direnv export json` in DIR; two asks at once run direnv once; a caller
-  changing its copy changes nothing kept; a kept directory runs no direnv again until its `.envrc` is rewritten
-  with a later time; a load past a second shows the loading note and clears it when done, a quick one says
+  gets its own copy; denying the unchanged `.envrc` drops the earlier allowed environment; a load past a second
+  shows the loading note and clears it when done, a quick one says
   nothing; one past the timeout (the suite shortens the 120 s envFor asks to 300 ms in its stand-in host) is said,
   killed and not kept; C-g during a 60 s direnv rejects envFor with quit and kills it, an ask made at once after
   starts a direnv of its own, and through M-! in a
@@ -2397,32 +2369,34 @@ buffer on files, hunks and selected lines, magit's stage, unstage and discard.
 - **How each is done**, every child through `Vc.run` (the runner's hardening, its log in `*vc-process*`):
   - Whole files and parts by name: stage `git add -- PATHS` (untracked, unstaged and conflicted files; a
     deletion is staged too); unstage `git reset -q -- PATHS` (a rename's or copy's both names; with no commit yet
-    reset empties the index entry); discard an unstaged file `git checkout -q -- PATHS` (back to the index), an
-    untracked file or directory `git clean -f -d -q -- PATHS`.
+    reset empties the index entry); discard an unstaged file `git checkout -q --no-recurse-submodules -- PATHS`
+    (back to the index), an untracked file or directory `git clean -f -d -q -- PATHS`.
   - Hunks and lines by a patch `VcDiff.patch` builds from the diff shown, on standard input of `git apply
     --whitespace=nowarn --no-ignore-whitespace` with `--cached` (stage), `--cached --reverse` (unstage),
     `--reverse` (discard unstaged) or `--reverse --index` (discard staged).
-  - Discarding anything staged (a file, a hunk, lines, the whole part) is the reverse patch with `--index`: it
-    leaves the index and the work tree as HEAD has them there. git refuses it (`does not match index`) when the
-    work tree has further changes to that file, and the refusal is shown as git's (`git apply failed (exit 1):
-    see *vc-process*`), nothing changed: the unstaged changes are never thrown away with the staged ones.
+  - Discarding staged changes (a file, a hunk, lines, the whole part) uses the reverse patch with `--index`.
+    Git refuses it when the work tree has further changes to that file (`does not match index`), leaving both
+    untouched. A submodule entry (gitlink) is refused before asking: this patch cannot restore its checkout.
 - **Discard asks first**, a y or n question naming what goes: `Delete untracked NAME?`, `Delete untracked N
   files?`, `Discard the unstaged changes to NAME?`, `Discard this hunk of NAME?`, `Discard the selected lines of
   NAME?`. n says `Nothing discarded` and runs nothing. The patch is built before the question, so a pick that
   cannot be applied is refused before anything is asked.
+- **Stale status.** Immediately before writing, Edwin rechecks the selected paths against the index and
+  work-tree versions read for the status; for hunks it also checks the full diff with full object ids.
+  This happens after giving permission to discard, including whole files and untracked directories. If the
+  selection changed or cannot be verified, nothing is written and status is refreshed for a new selection.
 - **Names.** Every path goes after `--` as a literal pathspec (`:(literal)NAME`), so `star*.txt` names that file
   and not `starX.txt`; `Vc.start` takes no global `--literal-pathspecs`. The names come from status, read
   lossily (git-status-view): a name holding U+FFFD (one that is not UTF-8, or one that has that character) is
   refused (`NAME: its name is not UTF-8, so Edwin does not give it back to git; use a terminal`), never passed
-  back. Hunks and lines come from the diff, read strictly; a part whose diff is not shown (its note) has no hunks
-  to pick, and x on one of its staged files is refused for the same reason.
+  back. Hunks and lines come from a strictly decoded diff, and a diff with a lossy path is never attached
+  to a status row. Without an attached diff there are no hunks to pick and a staged file cannot be discarded.
 - **The repository's configuration.** `apply` runs with the hooks off. With `--cached` it touches only the index
-  and runs no filter; without it, it writes the work tree through the repository's filters, as the runner lets
-  every write.
+  and runs no filter; without it, it can use the repository's filters when the runner trusts the repository.
   `--whitespace=nowarn` and `--no-ignore-whitespace` keep a repository's `apply.whitespace=fix` from changing
   the lines staged and `apply.whitespace=error` from refusing them, and `apply.ignoreWhitespace` from matching
-  context loosely. add, reset, checkout and clean are the runner's writes: they keep the repository's filter
-  drivers (a clean filter on add, a smudge filter on checkout), as git in a terminal does, with the hooks off.
+  context loosely. The runner requires project trust for writes that would keep repository-defined filter drivers
+  (for example a clean filter on add or a smudge filter on checkout).
 - **Keys** (scm/evil.scm): s, u and x for git-status-mode in Motion and in Visual state (Visual state's own s, u
   and x would come first otherwise).
 - **Choices**, each reversible:
@@ -5699,13 +5673,9 @@ tell servers about file changes the editor makes or sees through auto-revert pol
 Asked 2026-11-19 (the Emacs-to-Edwin plan, package `lsp-direnv`, on lsp-watched-files and proc-direnv): server
 lookup and start use `Ed.proc.envFor`; proved by edwin-lsp: a server only on the direnv PATH is found.
 
-- **Every start of a server** (src/lsp.ts, `launch`) asks `Ed.proc.envFor` for the session's root: the first
-  start in a root, a start again after a crash (lost's timer), the new session eglot-reconnect makes, and a start
-  again of a session that had given up. The child is spawned with what direnv gives as its `env`, so its program
-  is looked up on that PATH (the desktop program's spawn and the suites' stand-in both look the program up on the
-  child's PATH). direnv runs in the root (the nearest directory up with a `.git` or `.jj`), so the `.envrc` used
-  is the nearest one at or above the root. envFor's cache means a start again runs no direnv while that `.envrc`
-  is unchanged; a changed one is asked again at the next start. With no `.envrc` above the root direnv is not run.
+- **Every start of a server** resolves its tool for the session's root. Before project trust, only a canonical
+  executable outside the project may run, with a clean environment. After trust, each start asks direnv again
+  for the nearest `.envrc` at or above the project root (the nearest directory with a `.git` or `.jj`).
 - **The start contract changed.** A start used to spawn at once and throw on a missing program. Now the session
   is kept at once (state `starting`, its buffers attached, eglot-mode on) and the child is spawned when envFor
   answers. A visit never waits for direnv, which can take up to envFor's 120 s for nix-direnv. A second start in

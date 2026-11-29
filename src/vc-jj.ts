@@ -87,7 +87,7 @@ const SHOW_TEMPLATE = record([
 ]);
 
 function failed(x: EdProcResult, what: string): never {
-  const why = x.error || (x.timedOut ? 'it took too long' : x.truncated ? 'its output was too long' : `exit ${x.code}`);
+  const why = x.error || (x.timedOut ? 'it took too long' : x.truncated ? 'its output was too long' : x.stdoutComplete === false ? 'its output was incomplete' : `exit ${x.code}`);
   return signal('process-error', `${what} failed (${why}): see *vc-process*`) as never;
 }
 /* One line of a template's output as an array of N values, each of the type TYPES says ('s' string, 'b'
@@ -141,7 +141,7 @@ async function readShow(r: VcRepo, rev: string): Promise<JjShow> {
   else if (dx.code !== 0 || dx.error || dx.timedOut) failed(dx, 'jj diff');
   else {
     try { s.files = VcDiff.parse(dx.out); }
-    catch (e) { s.note = 'the diff is not shown: Edwin cannot read what jj printed (see *vc-process*)'; }
+    catch (e) { s.note = e instanceof RangeError ? e.message : 'the diff is not shown: Edwin cannot read what jj printed (see *vc-process*)'; }
   }
   return s;
 }
@@ -211,7 +211,8 @@ function drawShow(m: JjChangeModel, _r: VcRepo, d: VcDrawer) {
     const path = (f.newPath ?? f.oldPath)!, orig = f.status === 'renamed' || f.status === 'copied' ? f.oldPath : null;
     const lb = LABEL[f.status] + (f.binary ? ' (binary)' : f.oldMode && f.newMode && f.oldMode !== f.newMode ? ` (${f.oldMode} -> ${f.newMode})` : '');
     const { text, spans } = VcView.fileHeading(lb, path, orig);
-    d.section('f:' + path, text, spans, f.hunks.length > 0, () => VcView.hunks(d, path, f.hunks), { visit: { path, line: 1 } });
+    const lossy = f.notUtf8 || path.includes('�');
+    d.section(lossy ? `lossy:${f.header[0]}` : 'f:' + path, text, spans, f.hunks.length > 0, () => VcView.hunks(d, lossy ? '' : path, f.hunks), { visit: lossy ? undefined : { path, line: 1 } });
   }
 }
 
@@ -287,7 +288,7 @@ const OP = { timeout: 120000, maxBytes: 1024 * 1024, lossy: true };
 
 async function readInfo(r: VcRepo, rev: string): Promise<JjInfo> {
   const x = await Vc.run(r, ['log', '--no-graph', '--limit', '2', '-r', rev, '-T', INFO_TEMPLATE], READ);
-  if (x.code !== 0 || x.truncated || x.error || x.timedOut) failed(x, 'jj log');
+  if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, 'jj log');
   const ls = x.out.split('\n').filter(l => l);
   if (ls.length !== 1) signal('user-error', ls.length ? 'That change is divergent: it names more than one commit' : 'No such change');
   const f = fieldsOf(ls[0], 'ssssbll');
@@ -510,7 +511,7 @@ function viewRepo(): VcRepo {
 async function readOp(r: VcRepo, args: string[]): Promise<{ id: string; description: string }> {
   const what = 'jj ' + args.slice(0, 2).join(' ');
   const x = await Vc.run(r, [...args, '--no-graph', '-T', record(['id', 'description'])], READ);
-  if (x.code !== 0 || x.truncated || x.error || x.timedOut) failed(x, what);
+  if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, what);
   const ls = x.out.split('\n').filter(l => l), f = ls.length === 1 ? fieldsOf(ls[0], 'ss') : null;
   if (!f || !/^[0-9a-f]{12,}$/.test(f[0] as string)) return unreadable(what);
   return { id: f[0] as string, description: f[1] as string };
@@ -576,7 +577,7 @@ interface JjBookmark { name: string; remote: string; present: boolean; tracked: 
 const BOOKMARK_TEMPLATE = record(['name', 'if(remote, remote, "")', 'present', 'tracked', 'conflict', 'if(normal_target, normal_target.commit_id(), "")']);
 async function readBookmarks(r: VcRepo): Promise<JjBookmark[]> {
   const x = await Vc.run(r, ['bookmark', 'list', '--all-remotes', '-T', BOOKMARK_TEMPLATE], READ);
-  if (x.code !== 0 || x.truncated || x.error || x.timedOut) failed(x, 'jj bookmark list');
+  if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, 'jj bookmark list');
   return x.out.split('\n').filter(l => l).map(l => {
     const f = fieldsOf(l, 'ssbbbs');
     if (!f || f[5] !== '' && !COMMIT.test(f[5] as string)) return unreadable('jj bookmark list');
@@ -677,7 +678,7 @@ function report(x: EdProcResult): { changes: string[]; warnings: string[]; nothi
 }
 /* jj's failure X to reach a remote, said; when it wanted credentials, where they come from. */
 function unreached(x: EdProcResult, what: string): never {
-  if (x.error || x.timedOut || x.truncated) failed(x, what);
+  if (x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, what);
   const creds = /terminal prompts disabled|Permission denied \(|Host key verification failed|Authentication failed|could not read (Username|Password)/i.test(x.err)
     ? '; jj asks no credentials here: they come from your credential helper or ssh agent' : '';
   return signal('process-error', `${what} failed (exit ${x.code})${jjError(x)}${creds} (see *vc-process*)`) as never;
@@ -720,19 +721,39 @@ async function fetchRun(r: VcRepo, all: boolean): Promise<string> {
   const { changes, warnings } = report(x), from = all ? 'Fetched from every remote' : 'Fetched';
   return `${from}: ${changes.length ? changes.join('; ') : 'nothing new'}${warnings.length ? ` (${warnings.join('; ')})` : ''}`;
 }
-/* p p, p c and p d: jj git push of ARGS (WHAT names it) to the remote jj's configuration names (git.push; else
-   origin, or the one remote). What it would change is read first (--dry-run); when that moves a bookmark
-   backwards or sideways there, or deletes one, it is said and asked. jj's own lease (the remote must be where
-   the last fetch saw it) holds either way. */
+/* A dry run identifies the remote(s) and ref updates. Keep the unmodified records for comparison; only the
+   display copy is cleaned. The operation ID separately pins the full local and remote-tracking ref OIDs. */
+async function pushPlan(r: VcRepo, args: string[]) {
+  const dry = await Vc.run(r, ['git', 'push', ...args, '--dry-run'], { ...OP, lossy: false });
+  if (dry.code !== 0 || dry.error || dry.timedOut || dry.truncated || dry.stdoutComplete === false) unreached(dry, 'jj git push');
+  const rows = dry.err.split('\n').map(l => l.trim());
+  const remotes = rows.flatMap(l => { const m = /^Changes to push to (.+):$/.exec(l); return m ? [m[1]] : []; });
+  const signature = rows.filter(l => /^(Changes to push to |bookmark: |tag: )/.test(l)).join('\n');
+  let destinations = '';
+  if (remotes.length) {
+    const x = await Vc.run(r, ['git', 'remote', 'list'], { ...OP, lossy: false });
+    if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, 'jj git remote list');
+    destinations = x.out;   // retain effective URLs for comparison only
+  }
+  return { dry, remotes, signature: JSON.stringify([signature, destinations]), changes: report(dry).changes };
+}
+
+/* A destructive update needs approval. Before the real push, require the same plan and JJ operation. Without
+   that guard, --deleted in particular could pick up a deletion made in another terminal during the question.
+   JJ still supplies its remote lease. */
 async function pushPrep(r: VcRepo, args: string[], what: string): Promise<[string, () => Promise<string>] | null> {
-  const dry = await Vc.run(r, ['git', 'push', ...args, '--dry-run'], OP);
-  if (dry.code !== 0 || dry.error || dry.timedOut || dry.truncated) unreached(dry, 'jj git push');
-  const plan = report(dry), to = /^Changes to push to (.+):$/m.exec(dry.err), remote = to ? shown(to[1]) : 'the remote';
-  if (!plan.changes.length) { Ed.message(nothingDone(dry, 'Nothing pushed')); return null; }
-  const risky = plan.changes.filter(c => /\[(move sideways|move backward|delete) /.test(c));
-  if (risky.length && !await Ed.yesOrNo(`Push to ${remote}, ${risky.join('; ')}?`)) { Ed.message('Nothing pushed'); return null; }
+  const { id } = await headOp(r), plan = await pushPlan(r, args);
+  if (!plan.changes.length) { Ed.message(nothingDone(plan.dry, 'Nothing pushed')); return null; }
+  if (!plan.remotes.length) unreadable('jj git push --dry-run');
+  const remote = plan.remotes.map(shown).join(', ');
+  const risky = plan.changes.some(c => /\[(move sideways|move backward|delete)(?: |\])/.test(c));
+  if (risky && !await Ed.yesOrNo(`Push to ${remote}, ${plan.changes.join('; ')}?`)) { Ed.message('Nothing pushed'); return null; }
   return [`Pushing ${what} to ${remote}`, async () => {
-    const x = await Vc.run(r, ['git', 'push', ...args], REMOTE);
+    const beforeWrite = async () => {
+      if ((await headOp(r)).id !== id || (await pushPlan(r, args)).signature !== plan.signature || (await headOp(r)).id !== id)
+        signal('user-error', 'The jj push plan changed; nothing pushed. Review it again');
+    };
+    const x = await Vc.run(r, ['git', 'push', ...args], { ...REMOTE, beforeWrite });
     if (x.code !== 0 || x.error || x.timedOut || x.truncated) unreached(x, 'jj git push');
     const done = report(x);
     return done.changes.length ? `Pushed to ${remote}: ${done.changes.join('; ')}` : nothingDone(x, 'Nothing pushed');
@@ -749,7 +770,7 @@ async function pushBookmarks(r: VcRepo) {
 /* p c: the change at point under a bookmark jj names for it (templates.git_push_bookmark; push-CHANGE). */
 async function pushChange(r: VcRepo) {
   const { rev } = target(), i = await readInfo(r, rev);
-  return pushPrep(r, ['--change', rev], named(i));
+  return pushPrep(r, ['--change', `commit_id(${i.commit})`], named(i));
 }
 
 CMD('jj-git-fetch', '', '', 'Fetch from the remotes jj\'s configuration names (f f): jj git fetch, in the background, jj\'s error output in *vc-process*.', () => remoteOp(async r => ['Fetching', () => fetchRun(r, false)]));

@@ -63,7 +63,7 @@ function settle(b: EdBuffer, msg: string | null) {
    is), or null when the user aborts or kills the buffer. NAME must not name a live buffer: a message is never
    written over another buffer, nor over a message still being written. */
 function message(opts: VcMessageOptions): Promise<string | null> {
-  const { name, text = '', comment = '#', raw = false } = opts;
+  const { name, text = '', comment = '#', raw = false, beforeFinish } = opts;
   if (typeof name !== 'string' || !name) signal('error', 'Vc.message needs a buffer name');
   if (typeof text !== 'string' || typeof comment !== 'string' || !comment) signal('error', 'Vc.message: TEXT is a string and COMMENT a non-empty one');
   if (Ed.getBuffer(name)) signal('user-error', `${name} is already open: finish (C-c C-c) or abort (C-c C-k) the message there first`);
@@ -74,15 +74,20 @@ function message(opts: VcMessageOptions): Promise<string | null> {
   try { Ed.switchMajorMode(b, 'vc-message-mode'); }
   catch (e) { L.call('kill-buffer', [b]); throw e; }
   return new Promise<string | null>(done => {
-    b.vcMessage = { comment, raw, done };
+    b.vcMessage = { comment, raw, beforeFinish, done };
     Ed.setWindowBuffer(b); Ed.scheduleRender();
   });
 }
 
-CMD('vc-message-finish', '', '', 'Give the commit message in this buffer to what waits for it, without its comment lines, and kill the buffer (C-c C-c). An empty message is refused.', () => {
-  const b = cur(), p = pendingOf(b), msg = cleanMessage(b.text, p.comment);
+CMD('vc-message-finish', '', '', 'Give the commit message in this buffer to what waits for it, without its comment lines, and kill the buffer (C-c C-c). An empty message is refused.', async () => {
+  const b = cur(), p = pendingOf(b), text = b.text, msg = cleanMessage(text, p.comment);
   if (!msg) signal('user-error', 'The message is empty: write one, or abort with C-c C-k');
-  settle(b, p.raw ? b.text : msg);
+  if (p.beforeFinish) {
+    await p.beforeFinish();
+    if (cur() !== b || b.vcMessage !== p || b.text !== text)
+      signal('user-error', 'The commit message changed while asking; nothing committed');
+  }
+  settle(b, p.raw ? text : msg);
   L.call('kill-buffer', [b]);
   return false;
 });
@@ -139,27 +144,35 @@ Ed.host.page.addStyle('vc-css', CSS);
 
 /* ---------- running git and jj ---------- */
 
-/* git subcommands that keep the repository's hooks: commit, push and the sequencer (owner decision 12). Every
-   other one, a subcommand not named anywhere here included, runs with core.hooksPath=/dev/null. */
+/* Only these writes keep Git hooks, and only once the project is trusted. */
 const GIT_HOOKED = new Set(['commit', 'push', 'merge', 'rebase', 'cherry-pick', 'revert', 'am']);
-/* the sequenced operations, whose commits may take the message git prepared (keepMessage) */
+/* Hooks relevant to client-side writes (including hooks of commands the sequencer itself starts). */
+const COMMIT_HOOKS = ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'post-rewrite'];
+const SEQ_HOOKS = [...COMMIT_HOOKS, 'pre-merge-commit', 'post-merge', 'pre-rebase', 'post-checkout',
+  'applypatch-msg', 'pre-applypatch', 'post-applypatch'];
+const WRITE_HOOKS = ['reference-transaction', 'post-index-change', 'pre-auto-gc'];
+const HOOK_EVENTS = [...SEQ_HOOKS, ...WRITE_HOOKS, 'pre-push', 'fsmonitor-watchman', 'sendemail-validate',
+  'post-update', 'update', 'proc-receive', 'pre-receive', 'post-receive', 'push-to-checkout',
+  'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit'];
+/* The sequenced operations whose commits may take the message Git has prepared (keepMessage). */
 const GIT_SEQUENCER = new Set(['merge', 'rebase', 'cherry-pick', 'revert']);
-/* git subcommands that write: they change the work tree, the index, the history or a remote, so they keep the
-   repository's filter and merge drivers and its signature programs, as the owner expects; those that reach a
-   remote (GIT_TRANSPORT) take its credential helpers, ssh and askpass programs from the user's configuration
-   only (owner decision 12). Every
-   other subcommand, one named nowhere here included, is a read: for it nothing the repository's own configuration
-   names runs. Its filter drivers are emptied (`git diff` runs a clean filter), its merge drivers too (`--remerge-diff`, and `-m` under
-   log.diffMerges=remerge, merge a merge commit's parents again with the drivers of the merge attribute) and its
-   signature programs set back to the user's (a `%G?` format verifies), a submodule's work tree is not looked
-   into (the git that would look runs under the submodule's own configuration, its filters included), and a
-   partial clone fetches nothing it lacks (`--no-lazy-fetch`: a fetch runs the remote's transport, with its
-   core.sshCommand or credential helper, and a repository's protocol.NAME.allow beats `protocol.allow=never`). */
+/* Writes may need repository drivers; dropping a clean, smudge or merge driver can silently change what is
+   written. Require project trust rather than substituting raw content. Reads neutralize repository drivers. */
 const GIT_WRITE = new Set([...GIT_HOOKED, 'add', 'apply', 'bisect', 'branch', 'checkout', 'checkout-index', 'clean', 'clone',
-  'fetch', 'hash-object', 'init', 'ls-remote', 'merge-file', 'mv', 'notes', 'pull', 'read-tree', 'remote', 'reset', 'restore',
-  'rm', 'stash', 'submodule', 'switch', 'tag', 'update-index', 'worktree']);
-/* git subcommands that reach a remote: no program the repository's own configuration names for the transport
-   runs (transportOverrides), nor the ext:: transport (a command line as a URL), whatever protocol.allow says. */
+  'commit-tree', 'fetch', 'gc', 'hash-object', 'init', 'ls-remote', 'maintenance', 'merge-file', 'mv', 'notes', 'pack-refs',
+  'pull', 'read-tree', 'reflog', 'remote', 'repack', 'reset', 'restore', 'rm', 'stash', 'submodule', 'switch',
+  'symbolic-ref', 'tag', 'update-index', 'update-ref', 'worktree']);
+/* Existing read-only calls to the mixed-purpose builtins. */
+function gitWrite(args: string[]): boolean {
+  const [sub, a, b, c, d] = args;
+  if (sub === 'hash-object' && args.length === 3 && a === '--no-filters' && b === '--stdin-paths') return false;
+  if (sub === 'reflog' && (!a || a === 'show' || args.length === 2 && a === '-p')) return false;
+  if (sub === 'symbolic-ref' && a === '--quiet' &&
+      (args.length === 3 && b === 'HEAD' || args.length === 4 && b === '--no-recurse' && c === 'HEAD')) return false;
+  if (sub === 'remote' && args.length === 6 && a === 'get-url' && b === '--push' && c === '--all' && d === '--end-of-options') return false;
+  return GIT_WRITE.has(sub);
+}
+/* Transport commands retain only the user's trusted helpers and cannot use the ext:: transport. */
 const GIT_TRANSPORT = new Set(['fetch', 'pull', 'push', 'ls-remote', 'remote']);
 /* jj git subcommands that reach a remote through a git jj starts: they run with jjTransportEnv. */
 const JJ_TRANSPORT = new Set(['fetch', 'push']);
@@ -209,10 +222,13 @@ const UNDOES: Record<VcTool, string[]> = {
 const ENV: Record<VcTool, Record<string, string | null>> = {
   git: {
     GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_EDITOR: 'false', GIT_SEQUENCE_EDITOR: 'false', GIT_PAGER: 'cat',
-    GIT_DIR: null, GIT_WORK_TREE: null, GIT_INDEX_FILE: null, LC_ALL: null, LANGUAGE: null, LC_MESSAGES: 'C',
+    GIT_DIR: null, GIT_WORK_TREE: null, GIT_COMMON_DIR: null, GIT_INDEX_FILE: null, GIT_OBJECT_DIRECTORY: null,
+    GIT_NAMESPACE: null, GIT_QUARANTINE_PATH: null, GIT_CONFIG: null, LC_ALL: null, LANGUAGE: null, LC_MESSAGES: 'C',
   },
   jj: { JJ_EDITOR: 'false', GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'false' },
 };
+/* An empty GIT_ASKPASS takes precedence over either Git config or SSH_ASKPASS without starting a program. */
+const NO_ASKPASS = { GIT_ASKPASS: '', SSH_ASKPASS: '', SSH_ASKPASS_REQUIRE: 'never' };
 
 const parentOf = (p: string) => p.slice(0, p.lastIndexOf('/')) || '/';
 const inDir = (d: string, name: string) => (d === '/' ? '/' : d + '/') + name;
@@ -261,7 +277,7 @@ function ending(x: EdProcExit) {
   if (x.error) return `stopped: ${x.error}`;
   if (x.timedOut) return 'timed out';
   if (x.signal) return `killed by ${x.signal}`;
-  return `exit ${x.code}${x.truncated ? ', output cut' : ''}`;
+  return `exit ${x.code}${x.truncated ? ', output cut' : x.stdoutComplete === false ? ', output incomplete' : ''}`;
 }
 const UNSAFE = /detected dubious ownership in repository/;
 
@@ -323,6 +339,84 @@ function spawnLogged(r: VcRepo, argv: string[], env: Record<string, string | nul
   return { ...p, exit };
 }
 
+/* Preflights are strict UTF-8, bounded even when the actual operation has a longer (or no) timeout, and
+   fail closed: a timed-out, truncated or incomplete listing is not an empty result. */
+async function gitProbe(r: VcRepo, args: string[], what: string, env = ENV.git, allowNone = false): Promise<string> {
+  const out: string[] = [];
+  const p = spawnLogged(r, ['git', ...GIT_BASE, ...args], env,
+    { timeout: 5000, maxBytes: 1024 * 1024, onOut: s => { out.push(s); } });
+  p.closeStdin();
+  const x = await p.exit;
+  if (x.timedOut || x.truncated || x.stdoutComplete === false || x.error || x.signal ||
+      x.code !== 0 && !(allowNone && x.code === 1 && !out.length))
+    signal('process-error', `git could not ${what} in ${r.root}: ${ending(x)}; see ${LOG}`);
+  return out.join('');
+}
+
+interface GitSetting { key: string; value: string; local: boolean }
+async function gitConfig(r: VcRepo, pattern: string, what: string, pin: string[] = [], env = ENV.git): Promise<GitSetting[]> {
+  const text = await gitProbe(r, [...pin, '-c', 'core.hooksPath=/dev/null', 'config', '--show-scope', '--null', '--get-regexp', pattern],
+    `list ${what}`, env, true);
+  if (!text) return [];
+  const parts = text.split('\0'), settings: GitSetting[] = [];
+  if (parts.length % 2 !== 1 || parts.at(-1) !== '')
+    signal('process-error', `git returned an incomplete config listing for ${r.root}; see ${LOG}`);
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const scope = parts[i], item = parts[i + 1], nl = item.indexOf('\n');
+    settings.push({ key: nl < 0 ? item : item.slice(0, nl), value: nl < 0 ? '' : item.slice(nl + 1),
+      local: scope === 'local' || scope === 'worktree' });
+  }
+  return settings;
+}
+
+const NO_HOOK_SETTINGS: [string, string][] = [['core.hooksPath', '/dev/null'],
+  ...HOOK_EVENTS.map((n): [string, string] => [`hook.${n}.enabled`, 'false'])];
+const NO_HOOKS = NO_HOOK_SETTINGS.flatMap(([key, value]) => ['-c', `${key}=${value}`]);
+
+interface GitPlace { root: string; gitDir: string; commonDir: string; hooks: string }
+async function gitPlace(r: VcRepo): Promise<GitPlace> {
+  const root = onDisk(r.root);
+  const mismatch = () => signal('user-error', `Git's effective worktree does not match ${r.root}; not written`);
+  if (!Ed.host.files || /[\r\n]/.test(root) || !entryOf(inDir(root, '.git'))) mismatch();
+  /* Use ordinary discovery for this probe: supplying --git-dir would bypass Git's safe.directory check. */
+  const out = await gitProbe({ vcs: 'git', root }, ['--no-lazy-fetch', 'rev-parse', '--path-format=absolute',
+    '--is-inside-work-tree', '--show-toplevel', '--absolute-git-dir', '--git-common-dir', '--git-path', 'hooks'], 'identify the worktree');
+  const fields = out.split('\n'), [inside, top, gitDir, commonDir, hooks] = fields;
+  if (fields.length !== 6 || fields[5] !== '' || inside !== 'true' ||
+      ![top, gitDir, commonDir, hooks].every(p => p.startsWith('/') && !p.includes('\r')) || onDisk(top) !== root) mismatch();
+  return { root, gitDir: onDisk(gitDir), commonDir: onDisk(commonDir), hooks };
+}
+
+/* The project must be allowed to run its own commands before a write can use its drivers or hooks.
+   Configuration is checked conservatively: a write may change attributes or enter a sequencer, so the
+   paths mentioned by its arguments are not necessarily all the paths Git will pass through drivers. */
+async function gitWriteTrust(r: VcRepo, hooksPath: string, sub: string, pin: string[], command: number, env = ENV.git): Promise<boolean> {
+  if (Ed.proc.projectTrusted(r.root)) return true;
+  const settings = await gitConfig(r, '^(filter\\..+\\.(clean|smudge|process|required)|merge\\..+\\.driver|diff\\..+\\.(textconv|command)|gpg\\.|hook\\..+\\.(event|command))',
+    'write drivers and hooks', pin, env);
+  const treeDrivers = !/^(branch|commit-tree|fetch|ls-remote|pack-refs|push|reflog|remote|symbolic-ref|tag|update-ref)$/.test(sub);
+  const signing = treeDrivers || sub === 'commit-tree' || sub === 'push' || sub === 'tag';
+  const driver = settings.some(({ key, value, local }) => {
+    if (!local) return false;
+    if (key.startsWith('gpg.')) return signing && (key === 'gpg.ssh.defaultkeycommand' || Object.hasOwn(GPG_KEYS, key));
+    if (!treeDrivers) return false;
+    if (/^(merge|diff)\./.test(key)) return true;
+    return key.startsWith('filter.') && (key.endsWith('.required') ? !/^(?:false|no|off|0)$/i.test(value) : !!value);
+  });
+  const hooks = sub === 'commit' ? COMMIT_HOOKS : sub === 'push' ? ['pre-push'] : SEQ_HOOKS;
+  const hook = GIT_HOOKED.has(sub) && (settings.some(({ key }) => key.startsWith('hook.')) ||
+    [...hooks, ...WRITE_HOOKS].some(name => {
+      const e = entryOf(inDir(hooksPath, name));
+      return e?.kind === 'link' || e?.kind === 'file' && !!(e.mode & 0o111);
+    }));
+  if (!driver && !hook) return false;
+  if (!await Ed.proc.requestProjectTrust(r.root, command)) {
+    const programs = driver ? hook ? 'configured drivers and hooks' : 'configured drivers' : 'hooks';
+    signal('user-error', `git ${sub} in ${r.root} needs project trust to run its ${programs}; not written`);
+  }
+  return true;
+}
+
 /* The `-c` settings a read command runs with, so that nothing the repository's own configuration (local and
    worktree scopes, the files they include) names runs: each filter and merge driver it declares emptied (git
    then fails to run the empty command, `cannot run : No such file`, and goes on), and each signature program it
@@ -330,26 +424,19 @@ function spawnLogged(r: VcRepo, argv: string[], env: Record<string, string | nul
    own drivers (git-lfs) stay. The mailmap.file it names, a file blame and log read (a FIFO there hangs them),
    is set back to the user's too (none when they name none). */
 async function repoOverrides(r: VcRepo): Promise<string[]> {
-  const out: string[] = [];
-  const p = spawnLogged(r, ['git', ...GIT_BASE, '-c', 'core.hooksPath=/dev/null', 'config', '--show-scope', '--null', '--get-regexp', '^(filter|merge|diff|gpg|mailmap)\\.'],
-    ENV.git, { maxBytes: 1024 * 1024, onOut: s => { out.push(s); } });
-  p.closeStdin();
-  const x = await p.exit;
-  if (x.code === 1) return [];   // none
-  if (x.code !== 0 || x.truncated) signal('process-error', `git config could not list ${r.root}'s drivers and signature programs: see ${LOG}`);
-  const parts = out.join('').split('\0'), filters = new Set<string>(), merges = new Set<string>(), diffs = new Set<string>(), repoGpg = new Set<string>(), userGpg: Record<string, string> = {};
+  const settings = await gitConfig(r, '^(filter|merge|diff|gpg|mailmap|hook)\\.', 'read drivers and signature programs');
+  const filters = new Set<string>(), merges = new Set<string>(), diffs = new Set<string>(), repoGpg = new Set<string>(), userGpg: Record<string, string> = {};
   let repoMailmap = false, userMailmap = '';
-  for (let i = 0; i + 1 < parts.length; i += 2) {
-    const ofRepo = parts[i] === 'local' || parts[i] === 'worktree', nl = parts[i + 1].indexOf('\n');
-    const key = nl < 0 ? parts[i + 1] : parts[i + 1].slice(0, nl), format = GPG_KEYS[key];
+  for (const { key, value, local: ofRepo } of settings) {
+    const format = GPG_KEYS[key];
     if (format) {
       if (ofRepo) repoGpg.add(format);
-      else if (nl >= 0) userGpg[format] = parts[i + 1].slice(nl + 1);   // the last one is git's
+      else userGpg[format] = value;   // the last one is git's
       continue;
     }
     if (key === 'mailmap.file') {
       if (ofRepo) repoMailmap = true;
-      else userMailmap = nl < 0 ? '' : parts[i + 1].slice(nl + 1);   // the last one is git's
+      else userMailmap = value;
       continue;
     }
     /* A driver's keys have three parts (filter.NAME.clean, merge.NAME.driver, diff.NAME.textconv); merge's and
@@ -369,14 +456,15 @@ async function repoOverrides(r: VcRepo): Promise<string[]> {
   for (const [key, format] of Object.entries(GPG_KEYS))
     if (repoGpg.has(format)) c.push('-c', `${key}=${userGpg[format] ?? GPG_DEFAULT[format]}`);
   if (repoMailmap) c.push('-c', `mailmap.file=${userMailmap}`);
+  if (settings.some(({ key }) => key.startsWith('hook.'))) c.push(...NO_HOOKS.slice(2));
   return c;
 }
 
 /* The settings a command that reaches a remote runs with, so that no program the repository's own configuration
    (local and worktree scopes, the files they include) names for the transport runs (owner decision 12): its
    credential helpers dropped (`credential.helper=` empties the list, the user's own, by URL too, then named again
-   in their order), its core.sshCommand and core.askPass set back to the user's (`ssh`, and none, when the user
-   names none). They are environment changes for the child (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_N and
+   in their order). Built-in askpass is disabled; use stock noninteractive SSH unless a trusted project
+   can use a custom SSH command from the user's own config. Configuration overrides change the environment (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_N and
    GIT_CONFIG_VALUE_N: command scope, as `-c` is), not switches: *vc-process* logs the command line, anyone on the
    host can read it in /proc, and `-c` cannot name a key holding `=` (a credential.URL.helper's URL may). Refused:
    a remote's uploadpack or receivepack (run here, by the shell, for a remote that is a path) and a core.gitProxy,
@@ -386,29 +474,27 @@ async function repoOverrides(r: VcRepo): Promise<string[]> {
    off); and a remote whose name starts with `-`, or a remote group (remotes.GROUP) holding such a name:
    `fetch --all`, and a fetch or a push of a group (or of a remote that a group of the same name shadows), start a
    git per name with no `--end-of-options` before it, which takes the name as a switch (`--upload-pack=CMD`). */
-async function transportOverrides(r: VcRepo, gitDir: string | null = null): Promise<[string, string][]> {
-  const out: string[] = [];
-  const p = spawnLogged(r, ['git', ...GIT_BASE, '-c', 'core.hooksPath=/dev/null', ...(gitDir ? ['--git-dir=' + gitDir] : []), 'config', '--show-scope', '--null', '--get-regexp',
-    '^(credential\\.(.+\\.)?helper|core\\.(sshcommand|askpass|gitproxy|alternaterefscommand)|remote\\..+\\.(uploadpack|receivepack|vcs)|remote\\.-.*|remotes\\..+)$'],
-  ENV.git, { maxBytes: 1024 * 1024, onOut: s => { out.push(s); } });
-  p.closeStdin();
-  const x = await p.exit;
-  if (x.code === 1) return [];   // none
-  if (x.code !== 0 || x.truncated) signal('process-error', `git config could not list ${r.root}'s transport programs: see ${LOG}`);
-  const parts = out.join('').split('\0'), helpers: [string, string][] = [], set: [string, string][] = [];
-  const user: Record<string, string> = {}, repoSets = new Set<string>();
+async function transportEnv(r: VcRepo, pin: string[], env: Record<string, string | null>, trusted: boolean,
+    set: [string, string][] = []): Promise<Record<string, string | null>> {
+  const settings = await gitConfig(r,
+    '^(credential\\.(.+\\.)?helper|core\\.(sshcommand|askpass|gitproxy|alternaterefscommand)|remote\\..+\\.(uploadpack|receivepack|vcs)|remote\\.-.*|remotes\\..+)$',
+    'transport programs', pin, env);
+  const helpers: [string, string][] = [];
+  let repoSsh = false, repoAskpass = false, userSsh = '';
   let repoHelper = false;
   const own = (what: string): never => signal('user-error', `${r.root}'s own configuration names ${what}: not run here (see ${LOG})`) as never;
-  for (let i = 0; i + 1 < parts.length; i += 2) {
-    const ofRepo = parts[i] === 'local' || parts[i] === 'worktree', nl = parts[i + 1].indexOf('\n');
-    const key = nl < 0 ? parts[i + 1] : parts[i + 1].slice(0, nl), value = nl < 0 ? '' : parts[i + 1].slice(nl + 1);
+  for (const { key, value, local: ofRepo } of settings) {
     if (/^credential\./.test(key)) {
       if (ofRepo) repoHelper = true;
       else helpers.push([key, value]);
       continue;
     }
-    if (key === 'core.sshcommand' || key === 'core.askpass') {
-      if (ofRepo) repoSets.add(key); else user[key] = value;   // the last one is git's
+    if (key === 'core.sshcommand') {
+      if (ofRepo) repoSsh = true; else userSsh = value;   // the last one is Git's
+      continue;
+    }
+    if (key === 'core.askpass') {
+      if (ofRepo) repoAskpass = true;
       continue;
     }
     if (!ofRepo) continue;
@@ -428,9 +514,13 @@ async function transportOverrides(r: VcRepo, gitDir: string | null = null): Prom
     own(`a program as ${m[1]}'s ${m[2]}`);
   }
   if (repoHelper) set.push(['credential.helper', ''], ...helpers);
-  if (repoSets.has('core.sshcommand')) set.push(['core.sshCommand', user['core.sshcommand'] ?? 'ssh']);
-  if (repoSets.has('core.askpass')) set.push(['core.askPass', user['core.askpass'] ?? '']);
-  return set;
+  const customSsh = trusted && userSsh;
+  if (repoSsh) set.push(['core.sshCommand', customSsh || 'ssh -oBatchMode=yes']);
+  if (repoAskpass) set.push(['core.askPass', '']);
+  /* Pin these even if inherited Git/SSH askpass and SSH command variables were set. An arbitrary user
+     credential helper or trusted custom SSH command remains responsible for its own UI. */
+  return { ...NO_ASKPASS, GIT_SSH_COMMAND: customSsh || 'ssh -oBatchMode=yes', GIT_SSH: null,
+    GIT_SSH_VARIANT: customSsh ? null : 'ssh', ...configEnv(set) };
 }
 /* SET as a child's environment changes, command scope (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_N, GIT_CONFIG_VALUE_N);
    none for none. They replace any GIT_CONFIG_COUNT Edwin was started with, for that child alone. */
@@ -470,7 +560,9 @@ function jjRepoDir(r: VcRepo): string {
    no trimming. One that is empty, has a control character, or a blank at either end is refused with WHY, never
    stripped: stripped, it would name another directory than the one jj goes to. */
 function jjPathIn(file: string, why: string): string {
-  const t = Ed.host.files!.read(file) || '';
+  const target = onDisk(file), entry = entryOf(target);
+  if (entry?.kind !== 'file' || entry.size > 4096) signal('user-error', why);
+  const t = Ed.host.files!.read(target) || '';
   if (!t || /[\u0000-\u001f\u007f�]/.test(t) || /^\s|\s$/.test(t)) signal('user-error', why);
   return t;
 }
@@ -482,14 +574,22 @@ function jjGitDir(r: VcRepo): string {
   /* as it is, its `..` left to git to resolve on disk as jj's git does, through any symlink on the way */
   return t.startsWith('/') ? t : inDir(store, t);
 }
-/* What jj's git fetch and push run with, as environment changes of jj, which passes them on to the git it starts
-   for the transport (jj takes no `-c` for it): no ext:: transport, no submodule fetched or pushed, for a fetch no
-   hook (decision 12: commit, push and the sequencer alone run them), and the transport's programs the user's
-   (transportOverrides, read from the git repository jj uses), the refusals of its programs included. */
-async function jjTransportEnv(r: VcRepo, sub: string): Promise<Record<string, string>> {
+/* jj passes these overrides to its own Git child. Fetch and dry-run never need hooks; a real push has the
+   same trust boundary as a direct Git push, but keyed to the canonical jj workspace. */
+async function jjTransportEnv(r: VcRepo, args: string[], command: number) {
+  const pin = [`--git-dir=${jjGitDir(r)}`];
+  const mayRunHooks = args[1] === 'push' && !args.includes('--dry-run');
+  let trusted = Ed.proc.projectTrusted(r.root);
+  if (mayRunHooks && !trusted) {
+    const out = await gitProbe(r, [...pin, '--no-lazy-fetch', 'rev-parse', '--path-format=absolute',
+      '--git-path', 'hooks'], 'identify the Git hooks directory');
+    if (!/^\/[^\r\n]*\n$/.test(out))
+      signal('process-error', `git returned an invalid hooks directory for ${r.root}; see ${LOG}`);
+    trusted = await gitWriteTrust(r, out.slice(0, -1), 'push', pin, command);
+  }
   const set: [string, string][] = [['protocol.ext.allow', 'never'], ['fetch.recurseSubmodules', 'false'], ['push.recurseSubmodules', 'no']];
-  if (sub === 'fetch') set.push(['core.hooksPath', '/dev/null']);
-  return configEnv([...set, ...await transportOverrides(r, jjGitDir(r))]);
+  if (!mayRunHooks || !trusted) set.push(...NO_HOOK_SETTINGS);
+  return { trusted, env: { ...ENV.git, ...await transportEnv(r, pin, ENV.git, trusted, set) } };
 }
 
 /* The jj settings a repository brings in its own .jj that jj would adopt as the user's for good (jj moves
@@ -593,38 +693,64 @@ function editing(start: (opts: VcRunOptions) => EdProc, opts: VcRunOptions): EdP
    Ed.proc.spawn gives it, its argv and environment fixed here. A jj repository that brings settings of its own
    is refused. */
 async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Promise<EdProc> {
-  const { keepMessage, ...opts } = allOpts;
+  const { keepMessage, beforeWrite, ...opts } = allOpts;
+  // A detached Git operation must let the command loop own the trust question.
+  const command = E.running ? E.cmdSeq : -1;
   checkStart(r, args);
   if (opts.edit && (r.vcs !== 'git' || args[0] !== 'rebase')) signal('process-error', 'Vc gives an editor to git rebase alone');
   args = args.slice();
   let argv: string[], env = ENV[r.vcs];
+  let trustedWrite = false;
   if (r.vcs === 'jj') {
+    const transport = args[0] === 'git' && JJ_TRANSPORT.has(args[1]);
+    if (transport) r = { vcs: 'jj', root: onDisk(r.root) };
     const conf = jjAdopts(r);
     if (conf) signal('user-error', `jj not run in ${r.root}: ${conf} is jj settings the repository brings, which jj would take as yours for good (they may run programs). Look at them, then run jj there once in a terminal to take them`);
-    if (args[0] === 'git' && JJ_TRANSPORT.has(args[1])) env = { ...env, ...await jjTransportEnv(r, args[1]) };
+    if (transport) {
+      const policy = await jjTransportEnv(r, args, command);
+      env = { ...env, ...policy.env };
+      trustedWrite = policy.trusted;
+    }
     argv = ['jj', ...JJ_BASE, ...args];
   } else {
     /* git runs a builtin by its name; any other name it looks up as alias.NAME, a shell command when it starts
        with `!`, so the repository's alias under the subcommand's name is emptied (git then refuses the name:
        `expansion of alias failed`) */
     const sub = args[0], pre = [...GIT_BASE, '-c', `alias.${sub}=`];
-    if (!GIT_HOOKED.has(sub)) pre.push('-c', 'core.hooksPath=/dev/null');
-    if (!GIT_WRITE.has(sub)) {
+    const write = gitWrite(args);
+    if (!write) {
+      pre.push('-c', 'core.hooksPath=/dev/null');
       /* (a git too old to know --no-lazy-fetch refuses it, and so runs nothing) */
       pre.splice(1, 0, '--no-lazy-fetch');
       pre.push('-c', 'protocol.allow=never', '-c', 'log.showSignature=false', ...await repoOverrides(r));
+    } else {
+      const git = await gitPlace(r);
+      r = { vcs: 'git', root: git.root };
+      const pin = [`--git-dir=${git.gitDir}`, `--work-tree=${git.root}`];
+      env = { ...env, GIT_COMMON_DIR: git.commonDir };
+      const trusted = await gitWriteTrust(r, git.hooks, sub, pin, command, env);
+      trustedWrite = trusted;
+      pre.splice(1, 0, '--no-lazy-fetch', ...pin);
+      /* A trusted root does not confer trust on separate submodule worktrees. */
+      pre.push('-c', 'submodule.recurse=false');
+      if (!trusted || !GIT_HOOKED.has(sub)) pre.push(...NO_HOOKS);
+      if (sub === 'rebase' || sub === 'pull') pre.push('-c', 'rebase.instructionFormat=%s');
+      if (GIT_TRANSPORT.has(sub)) {
+        pre.push('-c', 'protocol.ext.allow=never');
+        env = { ...env, ...await transportEnv(r, pin, env, trusted) };
+      }
     }
     /* Going on after a conflict, the sequencer commits with the message it prepared: GIT_EDITOR=: is git's
        editor that changes nothing (git starts no program for it), and git cleans the message as an edited one.
        GIT_SEQUENCE_EDITOR stays false; a rebase given an editor has the frame as both (below). */
     if (keepMessage && GIT_SEQUENCER.has(sub)) env = { ...env, GIT_EDITOR: ':' };
     if (opts.edit) env = { ...env, GIT_EDITOR: EDITOR_SH, GIT_SEQUENCE_EDITOR: EDITOR_SH };
-    if (GIT_TRANSPORT.has(sub)) {
-      pre.push('-c', 'protocol.ext.allow=never');
-      env = { ...env, ...configEnv(await transportOverrides(r)) };
-    }
+    if (!write && beforeWrite) signal('process-error', 'Vc beforeWrite is only for a write');
     argv = ['git', ...pre, sub, ...(GIT_AFTER[sub] || []), ...args.slice(1)];
   }
+  if (beforeWrite) await beforeWrite();
+  if (trustedWrite && !Ed.proc.projectTrusted(r.root))
+    signal('user-error', `Project trust was revoked for ${r.root}; not written`);
   return opts.edit ? editing(o => spawnLogged(r, argv, env, o, EDIT_WRAP), opts) : spawnLogged(r, argv, env, opts);
 }
 
@@ -679,9 +805,10 @@ async function offerSave(r: VcRepo, doing: string) {
    markers exist for the files that hold such a line). git never lengthens its markers, so a side that holds a line
    of them is ambiguous: a `<` marker inside is refused below, and so is a git conflict that another `>` marker of
    its length follows before the next `<` marker of its length, since that later `>` marker may be the real closing
-   marker and the one found a line of theirs (a `|` marker in ours of a two-way conflict cannot be told from
-   diff3's base marker, and is read as it). A conflict is jj's when its first line after the opening
-   marker is `%%%%%%%` or `+++++++` and its labels are jj's, `conflict N of M` and `conflict N of M ends`; else it
+   marker and the one found a line of theirs. A `|` line in ours of a two-way conflict cannot be told from
+   diff3's base marker; only the explicit known-diff3 commands permit that reading.
+   A conflict is jj's when its first line after the opening marker is `%%%%%%%` or `+++++++` and its labels
+   are jj's, `conflict N of M` and `conflict N of M ends`; else it
    is git's, and those characters are text in it. For jj, side #1 is ours and side #2 theirs: its first
    and second section, a snapshot (`+++++++`) as it is, a diff (`%%%%%%%`, then its `\\\\\\\` line) as its ` ` and
    `+` lines without that first character; a section's label ending `(no terminating newline)` gives its side
@@ -689,6 +816,7 @@ async function offerSave(r: VcRepo, doing: string) {
    of order or missing, a diff line with no ` `, `-` or `+`, jj's snapshot style's `-------`, more than two sides)
    makes the conflict malformed: it is found, and refused, never resolved by a guess. */
 const MARKER_CHARS = '<|=>%+\\-';
+const AMBIGUOUS_BASE = 'has a possible Git base marker of unknown provenance';
 interface Mark { ch: string; n: number; label: string; ls: number; next: number }
 /* The marker on the line from LS to LE (NEXT: the next line's start), or null. */
 function markOf(text: string, ls: number, le: number, next: number): Mark | null {
@@ -698,6 +826,7 @@ function markOf(text: string, ls: number, le: number, next: number): Mark | null
   while (k < le && text[k] === ch) k++;
   const n = k - ls, rest = text.slice(k, le);
   if (n < 7 || !(rest === '' || rest === '\r' || rest[0] === ' ')) return null;
+  if (ch === '=' && rest !== '' && rest !== '\r') return null;   // Git's separator never has a label
   return { ch, n, label: rest.replace(/\r$/, '').trim(), ls, next };
 }
 const NO_NEWLINE = /\(no terminating newline\)$/;
@@ -734,7 +863,7 @@ function jjSides(text: string, marks: Mark[], closer: Mark): string[] | string {
 /* The conflict whose opening marker OPEN is: up to the first closing marker of its length, its sides when its
    markers are well formed, else why not; null, the opening marker being text, when no closing marker of its
    length follows it (LAST: the start of the last closing marker of each length). */
-function conflictAt(text: string, open: Mark, last: Map<number, number>): VcConflict | null {
+function conflictAt(text: string, open: Mark, last: Map<number, number>, knownDiff3: boolean): VcConflict | null {
   const n = open.n, marks: Mark[] = [];
   if (!((last.get(n) ?? -1) > open.ls)) return null;
   let nested = false, closer: Mark | null = null, followed = false;
@@ -767,6 +896,7 @@ function conflictAt(text: string, open: Mark, last: Map<number, number>): VcConf
   if (followed) return bad('ends ambiguously, another closing marker of its length following it');
   const seq = marks.filter(m => '|='.includes(m.ch));
   if (!(seq.length === 1 && seq[0].ch === '=' || seq.length === 2 && seq[0].ch === '|' && seq[1].ch === '=')) return bad('has its markers out of order, or one missing');
+  if (seq.length === 2 && !knownDiff3) return bad(AMBIGUOUS_BASE);
   const sep = seq[seq.length - 1];
   return { start, end, style: 'git', ours: text.slice(open.next, seq[0].ls), theirs: text.slice(sep.next, closer.ls), why: null };
 }
@@ -775,7 +905,7 @@ const JJ_LABEL = /^conflict \d+ of \d+$/;
 /* The conflicts in TEXT, in order: each from its opening marker's line to the end of its closing marker's. A
    closing or separating marker outside a conflict is text, and so is an opening marker that no closing marker of
    its length follows. */
-function conflicts(text: string): VcConflict[] {
+function conflicts(text: string, knownDiff3 = false): VcConflict[] {
   const last = new Map<number, number>();
   const lines = (each: (ls: number, le: number, next: number) => number) => {
     for (let ls = 0; ls < text.length;) {
@@ -791,7 +921,7 @@ function conflicts(text: string): VcConflict[] {
   });
   const out: VcConflict[] = [];
   lines((ls, le, next) => {
-    const m = text[ls] === '<' ? markOf(text, ls, le, next) : null, c = m && conflictAt(text, m, last);
+    const m = text[ls] === '<' ? markOf(text, ls, le, next) : null, c = m && conflictAt(text, m, last, knownDiff3);
     if (c) out.push(c);
     return c ? c.end : next;
   });
@@ -801,7 +931,7 @@ const HAS_OPENER = /^<{7,}(?: |\r?$)/m;
 
 const conflictMode = 'vc-conflict-mode';
 Ed.defineMinorMode({ name: conflictMode, lighter: ' Conflict', keymap: new Ed.Keymap(conflictMode + '-map'), pretty: 'Conflict mode',
-  doc: 'Toggle vc-conflict-mode, for a file with git\'s or jj\'s conflict markers: ] n and [ n go to the next and the previous conflict, C-c ^ u, C-c ^ l and C-c ^ a keep ours, theirs or both. It turns on when a file with a conflict is visited and stays on after the last one is resolved, so undo brings the markers back with their keys. The state is vc-conflict-enabled.' });
+  doc: 'Toggle vc-conflict-mode, for Git or jj conflict markers. ] n and [ n navigate; C-c ^ u/l/a keep ours, theirs or both. If you know Git used diff3 or zdiff3 to create this conflict, C-c ^ d u/l/a instead explicitly treat the base marker as such. An unverified base marker might be file content. The mode turns on when a file with a conflict is visited and stays on until disabled. The state is vc-conflict-enabled.' });
 
 /* Turn vc-conflict-mode on in B, a file's buffer, when its text holds a conflict. */
 function conflictCheck(b: EdBuffer) {
@@ -829,10 +959,12 @@ function conflictMove(forward: boolean) {
 }
 /* Resolve the conflict around point with what KEEP takes from it, as one change, point at its start. A malformed
    conflict is left as it is, said why. */
-function conflictKeep(keep: (c: VcConflict) => string) {
-  const b = cur(), cs = conflicts(b.text);
+function conflictKeep(keep: (c: VcConflict) => string, knownDiff3: boolean) {
+  const b = cur(), cs = conflicts(b.text, knownDiff3);
   const c = cs.find(x => x.start <= b.pt && (b.pt < x.end || x.end === b.rope.length && b.pt === x.end));
   if (!c) signal('user-error', 'No conflict at point');
+  if (c!.why === AMBIGUOUS_BASE)
+    signal('user-error', `This conflict ${AMBIGUOUS_BASE}: resolve it by hand, or use C-c ^ d u/l/a if you know Git used diff3 or zdiff3`);
   if (c!.why) signal('user-error', `This conflict ${c!.why}: resolve it by hand`);
   Ed.replaceText(b, c!.start, c!.end, keep(c!));
   b.pt = c!.start;
@@ -841,10 +973,14 @@ function conflictKeep(keep: (c: VcConflict) => string) {
 }
 CMD('vc-conflict-next', '', '', 'Go to the next conflict\'s opening marker (] n, C-c ^ n).', () => conflictMove(true));
 CMD('vc-conflict-previous', '', '', 'Go to the previous conflict\'s opening marker ([ n, C-c ^ p).', () => conflictMove(false));
-CMD('vc-conflict-keep-ours', '', '', 'Resolve the conflict at point to ours: git\'s upper side, jj\'s side #1 (C-c ^ u).', () => conflictKeep(c => c.ours));
-CMD('vc-conflict-keep-theirs', '', '', 'Resolve the conflict at point to theirs: git\'s lower side, jj\'s side #2 (C-c ^ l).', () => conflictKeep(c => c.theirs));
-CMD('vc-conflict-keep-both', '', '', 'Resolve the conflict at point to ours, then theirs, the base left out (C-c ^ a).', () =>
-  conflictKeep(c => (c.ours && !c.ours.endsWith('\n') && c.theirs ? c.ours + '\n' : c.ours) + c.theirs));
+for (const [side, key, keep] of [
+  ['ours', 'u', (c: VcConflict) => c.ours],
+  ['theirs', 'l', (c: VcConflict) => c.theirs],
+  ['both', 'a', (c: VcConflict) => (c.ours && !c.ours.endsWith('\n') && c.theirs ? c.ours + '\n' : c.ours) + c.theirs],
+] as const) {
+  CMD(`vc-conflict-keep-${side}`, '', '', `Resolve the conflict at point by keeping ${side} (C-c ^ ${key}).`, () => conflictKeep(keep, false));
+  CMD(`vc-conflict-diff3-keep-${side}`, '', '', `Keep ${side} (C-c ^ d ${key}), treating the base marker as such. Use only when you know Git created this conflict in diff3 or zdiff3 style.`, () => conflictKeep(keep, true));
+}
 
 globalThis.Vc = { message, cleanMessage, repo, start, run, offerSave, conflicts };
 })();
