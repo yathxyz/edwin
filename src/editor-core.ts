@@ -168,18 +168,28 @@ class Window {
 }
 interface Split extends EdSplit {}
 class Split { constructor(dir: 'h' | 'v', children: EdWindowNode[]) { this.dir = dir; this.children = children; this.parent = null; this.el = null; for (const c of children) c.parent = this; } }
-/* The per-frame state (R9.2): a window tree (wroot, sel, the winner history), a minibuffer with its
-   echo area, prompt and flash, and whether the frame has the keyboard. A Frame (below) adds the page
+/* The per-frame state (R9.2): tabs own the window trees, selections and winner history; a frame owns the
+   minibuffer with its echo area, prompt and flash, and whether it has the keyboard. A Frame adds the page
    parts. With no frame (headless: edwind, the tests, a served runtime before its first card) the
    implicit state E.implicit holds one window tree, so the core works unchanged. */
 interface FrameState extends EdFrameState {}
 class FrameState {
   constructor() {
-    this.wroot = null; this.sel = null; this.winHistory = []; this.winFuture = [];
+    this.tabs = [{ wroot: null, sel: null, winHistory: [], winFuture: [], buffers: [] }];
+    this.tabIndex = 0; this.closedTabs = [];
     this.minibuf = new Buffer(' *Minibuf-1*'); this.minibuf.mode = 'minibuffer-mode'; this.minibuf.minibuf = true;
     this.mini = null; this.miniFlash = ''; this.echo = ''; this.prompt = null; this.focused = false;
     this.restoreScroll = false; this.recenter = null;
   }
+  get tab() { return this.tabs[this.tabIndex]; }
+  get wroot() { return this.tab.wroot; }
+  set wroot(v) { this.tab.wroot = v; }
+  get sel() { return this.tab.sel; }
+  set sel(v) { this.tab.sel = v; }
+  get winHistory() { return this.tab.winHistory; }
+  set winHistory(v) { this.tab.winHistory = v; }
+  get winFuture() { return this.tab.winFuture; }
+  set winFuture(v) { this.tab.winFuture = v; }
 }
 E.implicit = new FrameState();
 /* The frame the core is working on: the one being drawn (render swaps it in), else the selected one,
@@ -192,15 +202,35 @@ for (const [k, f] of [['root', 'wroot'], ['sel', 'sel'], ['winHistory', 'winHist
 Object.defineProperty(E, 'win', { get() { return E.sel ? E.sel.buffer : null; }, set(b) { if (E.sel) E.sel.buffer = b; } });
 function leaves(node: EdWindowNode | null, out?: EdWindow[]): EdWindow[] { out = out || []; if (!node) return out; if (node instanceof Window) out.push(node); else for (const c of (node as EdSplit).children) leaves(c, out); return out; }
 function windowList() { return leaves(E.root); }
+/* Live and reopenable windows must follow buffer edits and kills, even when not on screen. */
+function allWindows() {
+  const out: EdWindow[] = [];
+  for (const f of [E.implicit, ...E.frames]) {
+    for (const tab of f.tabs) leaves(tab.wroot, out);
+    for (const { tab } of f.closedTabs) leaves(tab.wroot, out);
+  }
+  return out;
+}
 /* The preview is a renderer-only leaf. Selection, commands and winner history use the real tree. */
 const previewTrees = new WeakMap<EdWindow, { side: EdSplit; copies: WeakMap<EdSplit, EdSplit> }>();
+function previewTarget(node: EdWindowNode, selected: EdWindow | null): EdWindow | null {
+  if (!('children' in node)) return node !== selected && !node.dedicated ? node : null;
+  for (const child of node.children) {
+    const target = previewTarget(child, selected);
+    if (target) return target;
+  }
+  return null;
+}
 function displayRoot(f = FS()): EdWindowNode | null {
   const root = f.wroot, preview = f.preview;
   if (!root || !preview) return root;
   let tree = previewTrees.get(preview);
   if (!tree) previewTrees.set(preview, tree = { side: new Split('h', []), copies: new WeakMap() });
-  const other = leaves(root).find(w => w !== f.sel && !w.dedicated);
-  if (!other) { tree.side.children = [root, preview]; return tree.side; }
+  const other = previewTarget(root, f.sel);
+  if (!other) {
+    tree.side.children[0] = root; tree.side.children[1] = preview;
+    return tree.side;
+  }
   let node: EdWindowNode = other, view: EdWindowNode = preview;
   while (node.parent) {
     const p: EdSplit = node.parent;
@@ -219,17 +249,22 @@ function setWindowPreview(w: EdWindow | null) {
   if (f instanceof Frame) f._rkey = null;
   scheduleRender();
 }
-/* Every window of every frame, the implicit tree included. */
-function allWindows() { const out = leaves(E.implicit.wroot); for (const f of E.frames) leaves(f.wroot, out); return out; }
+
 /* The selected window of the selected frame, whatever frame is being drawn. */
 const selWin = () => (E.frame || E.implicit).sel;
 /* Every minibuffer (one per frame, plus the implicit one). */
 function allMinibufs() { return [E.implicit.minibuf, ...E.frames.map(f => f.minibuf)]; }
 /* Run FN with frame F as the one the accessors read (redisplay of a frame that is not selected). */
 function withFrame<T>(f: EdFrameState | null, fn: () => T): T { const save = rendering; rendering = f; try { return fn(); } finally { rendering = save; } }
+function requireWindow(w: EdWindow) {
+  let n: EdWindowNode = w;
+  while (n.parent && n.parent.children.includes(n)) n = n.parent;
+  if (n !== E.root) signal('user-error', 'Window is not in the active tab');
+}
 function selectWindow(w: EdWindow | null | undefined, keepPoint?: boolean) {
-  if (w?.previewOnly) return;
-  if (!w || w === E.sel) { if (w) E.current = E.mini ? E.minibuf : w.buffer; return; }
+  if (!w || w.previewOnly) return;
+  requireWindow(w);
+  if (w === E.sel) { E.current = E.mini ? E.minibuf : w.buffer; return; }
   if (E.sel && E.sel.buffer) { E.sel.pt = E.sel.buffer.pt; }
   E.sel = w;
   if (!keepPoint && w.buffer) w.buffer.pt = Math.min(w.pt, w.buffer.rope.length);
@@ -244,9 +279,23 @@ function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
   const i = E.buffers.indexOf(b);
   if (i > 0) { E.buffers.splice(i, 1); E.buffers.unshift(b); }
   w.buffer = b; w.pt = b.pt;
-  if (w === E.sel) { E.current = E.mini ? E.minibuf : b; E.restoreScroll = true; }
+  if (w === E.sel) {
+    E.current = E.mini ? E.minibuf : b; E.restoreScroll = true;
+    const history = FS().tab.buffers;
+    if (history[0] !== b) {
+      const j = history.indexOf(b);
+      if (j >= 0) history.splice(j, 1);
+      history.unshift(b);
+      if (history.length > 20) history.pop();
+    }
+  }
 }
-function otherBuffer() { return E.buffers.find(b => b !== E.win && !b.name.startsWith(' ') && !windowList().some(w => w.buffer === b)) || E.buffers.find(b => b !== E.win && !b.name.startsWith(' ')) || E.win!; }
+function otherBuffer() {
+  const ws = windowList(), b = E.win, history = FS().tab.buffers;
+  const eligible = (x: EdBuffer) => x !== b && !x.name.startsWith(' ');
+  const hidden = (x: EdBuffer) => eligible(x) && !ws.some(w => w.buffer === x);
+  return history.find(hidden) || E.buffers.find(hidden) || history.find(eligible) || E.buffers.find(eligible) || b!;
+}
 function replaceNode(oldNode: EdWindowNode, newNode: EdWindowNode) {
   const p = oldNode.parent;
   newNode.parent = p;
@@ -255,6 +304,7 @@ function replaceNode(oldNode: EdWindowNode, newNode: EdWindowNode) {
 function splitWindow(w: EdWindow | null, dir: string, size?: number) {
   // dir: 'below' or 'right'. The new window shows the same buffer and goes after W.
   w = w || E.sel!;
+  requireWindow(w);
   saveWinConfig();
   const nw = new Window(w.buffer); nw.pt = w.buffer.pt; nw.start = w.start;
   const axis = dir === 'right' ? 'h' : 'v';
@@ -265,6 +315,7 @@ function splitWindow(w: EdWindow | null, dir: string, size?: number) {
 }
 function deleteWindow(w: EdWindow | null) {
   w = w || E.sel!;
+  requireWindow(w);
   if (windowList().length === 1) signal('user-error', 'Attempt to delete the sole window');
   saveWinConfig();
   const p = w.parent!;
@@ -276,6 +327,7 @@ function deleteWindow(w: EdWindow | null) {
 }
 function deleteOtherWindows(w: EdWindow | null) {
   w = w || E.sel!;
+  requireWindow(w);
   if (windowList().length === 1) return;
   saveWinConfig();
   for (const x of windowList()) if (x !== w && x.el && x.el.parentNode) x.el.parentNode.removeChild(x.el);
@@ -442,6 +494,7 @@ function selectFrame(f: EdFrame) {
   const old = E.frame || E.implicit;
   if (old.sel && old.sel.buffer) old.sel.pt = old.sel.buffer.pt;
   E.frame = f;
+  Ed.tabs?.frameSelected(old, f);
   wakeUp();
   if (f.sel && f.sel.buffer) { const b = f.sel.buffer; b.pt = Math.min(f.sel.pt, b.rope.length); E.current = f.mini ? f.minibuf : b; }
   return f;
@@ -461,6 +514,7 @@ function deleteFrame(f: EdFrame) {
     else { const s = E.implicit.sel; if (s && s.buffer) E.current = E.implicit.mini ? E.implicit.minibuf : s.buffer; }
   }
   if (!E.frames.length) E.headless = true;
+  Ed.tabs?.collectGenerated();
   frameEvent('blur', f);
   return true;
 }
@@ -2468,8 +2522,16 @@ function fitsRows(seg: string, m: EcMetrics, cols: number, nowrap: boolean) {
   }
   return true;
 }
-/* Build or update the DOM for the window tree, then draw each window. */
-function ensureWindowDom(view = displayRoot()) {
+function watchWindowDom(el: HTMLElement, visible: boolean) {
+  if (!sizeWatch) return;
+  for (const text of el.querySelectorAll<EcView>('.win > .text')) {
+    if (text._win?.previewOnly) continue;
+    if (visible) sizeWatch.observe(text, { box: 'border-box' });
+    else sizeWatch.unobserve(text);
+  }
+}
+/* Outside redisplay this lays out the real windows for geometry queries. */
+function ensureWindowDom(view = E.root!) {
   const root = $('windows')!, doc = root.ownerDocument;
   const build = (node: EdWindowNode): HTMLElement => {
     if (node instanceof Window) {
@@ -2480,10 +2542,7 @@ function ensureWindowDom(view = displayRoot()) {
         node.ml.innerHTML = '<span class="ml-tag" hidden></span><span class="ml-state"></span><span class="ml-name"></span><span class="ml-pos"></span><span class="ml-mode"></span><span class="ml-extra"></span><span class="ml-sync"></span><span class="ml-cmd"></span>';
         node.el.appendChild(node.view); node.el.appendChild(node.ml);
         (node.view as EcView)._win = node;
-        if (!node.previewOnly) {
-          if (sizeWatch) sizeWatch.observe(node.view, { box: 'border-box' });
-          if (hooks.wireWindow) hooks.wireWindow(node);
-        }
+        if (!node.previewOnly) hooks.wireWindow?.(node);
       }
       return node.el;
     }
@@ -2491,12 +2550,25 @@ function ensureWindowDom(view = displayRoot()) {
     node.el.className = 'split ' + (node as EdSplit).dir;
     const kids = (node as EdSplit).children.map(build);
     // Keep children in order; move or append as needed without rebuilding their contents.
-    for (let i = 0; i < kids.length; i++) if (node.el.children[i] !== kids[i]) { node.el.insertBefore(kids[i], node.el.children[i] || null); sizeChanged(); }
-    while (node.el.children.length > kids.length) { node.el.removeChild(node.el.lastChild!); sizeChanged(); }
+    for (let i = 0; i < kids.length; i++) if (node.el.children[i] !== kids[i]) {
+      node.el.insertBefore(kids[i], node.el.children[i] || null);
+      if (sizeWatch && root.contains(node.el)) watchWindowDom(kids[i], true);
+      sizeChanged();
+    }
+    while (node.el.children.length > kids.length) {
+      const child = node.el.lastElementChild as HTMLElement;
+      if (sizeWatch && root.contains(node.el)) watchWindowDom(child, false);
+      child.remove(); sizeChanged();
+    }
     return node.el;
   };
-  const top = build(view!);
-  if (root.firstChild !== top) { root.textContent = ''; root.appendChild(top); sizeChanged(); }
+  const top = build(view);
+  if (root.firstChild !== top) {
+    watchWindowDom(root, false);
+    root.textContent = ''; root.appendChild(top);
+    watchWindowDom(top, true);
+    sizeChanged();
+  }
   while (root.children.length > 1) { root.removeChild(root.lastChild!); sizeChanged(); }
 }
 function windowRows(w: EdWindow) { if (!w.view) return w.rows || 24; const m = metrics(w); return Math.max(1, Math.floor(m.ch0 / m.lh)); }
@@ -2666,7 +2738,10 @@ function render() {
 }
 function frameKey(f: EdFrame) {
   let k = (f.mini ? 'm' : '') + f.echo + '|' + f.miniFlash + '|' + E.metricsGen + '|' + E.sizeGen + '|' + (hooks.statusKey ? hooks.statusKey() : '') + (f.backend ? '|' + f.focused + ':' + f.theme + ':' + JSON.stringify(f.backend.size()) : '');
-  for (const w of leaves(displayRoot(f))) {
+  k += JSON.stringify(Ed.tabs.items(f).map(({ label, selected, modified }) => [label, selected, modified]));
+  const windows = leaves(f.wroot);
+  if (f.preview) windows.push(f.preview);
+  for (const w of windows) {
     const b = w.buffer;
     k += `|${w.id}:${b.id}:${b.ver}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
     if (b._ownerFolds) k += ':f' + b._foldVer;
@@ -2680,7 +2755,8 @@ function renderFrame(f: EdFrame) {
   withFrame(f, () => renderOne(f));
 }
 function renderOne(f: EdFrame) {
-  const view = displayRoot();
+  if (Ed.tabs.dom(f)) sizeChanged();
+  const view = displayRoot(f)!;
   ensureWindowDom(view);
   const echo = $('echo') as EcEcho;
   echoMoved(echo);
@@ -2709,7 +2785,9 @@ function renderOne(f: EdFrame) {
 /* The client rect of LEN characters at buffer position P in window W, from the drawn lines (null when
    the line is not drawn). Overlays (snipe, presence) place themselves with it. */
 function rectAt(w: EdWindow, p: number, len: number) {
-  const view = w.view!, t = w.buffer.rope, ls = bol(t, p);
+  const view = w.view;
+  if (!view?.isConnected) return null;
+  const t = w.buffer.rope, ls = bol(t, p);
   const ln = view.querySelector(`.ln[data-o="${ls}"]`);
   if (!ln) return null;
   let off = p - ls, startNode: Node | null = null, startOff = 0;
@@ -2782,7 +2860,6 @@ globalThis.Ed = {
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, undoStep, redoStep, clearUndo, clearEditLog, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
-  setWindowPreview, displayRoot,
-  runCallback,
+  setWindowPreview, displayRoot, requireWindow, runCallback,
 } satisfies Partial<EdApi> as unknown as EdApi;
 })();

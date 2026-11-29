@@ -28,6 +28,8 @@
   "src/ot.js",
   "src/sync.js",
   "src/history-view.js",
+  "src/window-tabs.js",
+  "src/window-layouts.js",
   "src/display.js"
  ],
  "scm": [

@@ -26,6 +26,38 @@ export function readText(real: string, fd?: number): TextFile {
   let bytes: Buffer, stat: fs.Stats;
   try { stat = fd === undefined ? fs.statSync(real) : fs.fstatSync(fd); bytes = fs.readFileSync(fd ?? real); }
   catch (e) { throw new FileError(e.code === 'ENOENT' ? 'no_buffer' : 'refused_path', `${real}: ${e.code}`); }
+  return decodeText(real, bytes, stat);
+}
+
+/* Layout opens never read devices or FIFOs, even if the entry changed after path authorization. */
+export function readRegularText(real: string, limit: number, check?: (fd: number) => void): TextFile {
+  let fd: number | undefined;
+  try {
+    if (!fs.lstatSync(real).isFile()) throw new FileError('refused_path', `${real}: not a regular file`);
+    fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0));
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new FileError('refused_path', `${real}: not a regular file`);
+    if (stat.size > limit) throw new FileError('refused_path', `${real}: file exceeds the layout read limit`);
+    check?.(fd);
+    const chunks: Buffer[] = [];
+    let size = 0;
+    while (size <= limit) {
+      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, limit + 1 - size));
+      const n = fs.readSync(fd, chunk, 0, chunk.length, null);
+      if (n === 0) return decodeText(real, Buffer.concat(chunks, size), stat);
+      size += n;
+      chunks.push(chunk.subarray(0, n));
+    }
+    throw new FileError('refused_path', `${real}: file exceeds the layout read limit`);
+  } catch (e) {
+    if (e instanceof FileError || !e.code) throw e;
+    throw new FileError(e.code === 'ENOENT' ? 'no_buffer' : 'refused_path', `${real}: ${e.code}`);
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+function decodeText(real: string, bytes: Buffer, stat: fs.Stats): TextFile {
   let text: string;
   try { text = decoder.decode(bytes); } catch (e) { throw new FileError('not_text', `${real}: not UTF-8 text`); }
   if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);

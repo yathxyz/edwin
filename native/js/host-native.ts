@@ -50,9 +50,7 @@ readDirs();
 
 /* ---------- files: line ends and the byte order mark are kept per file ---------- */
 const shapes = new Map<string, { crlf: boolean; bom: boolean }>();   // absolute path -> { crlf, bom }
-function read(name: string) {
-  const p = resolve(name);
-  let t = N.readFile(p);
+function normalizeFileText(p: string, t: string | null) {
   if (t === null) return null;
   const bom = t.charCodeAt(0) === 0xfeff;
   if (bom) t = t.slice(1);
@@ -60,6 +58,14 @@ function read(name: string) {
   if (crlf) t = t.replace(/\r\n/g, '\n');
   shapes.set(p, { crlf, bom });
   return t;
+}
+function read(name: string) {
+  const p = resolve(name);
+  return normalizeFileText(p, N.readFile(p));
+}
+function readRegular(name: string, maxBytes: number) {
+  const p = resolve(name);
+  return normalizeFileText(p, N.readRegularFile(p, maxBytes));
 }
 function write(name: string, text: string) {
   const p = resolve(name), sh = shapes.get(p) || { crlf: false, bom: false };
@@ -106,7 +112,7 @@ function rename(src: string, dst: string) {
   listCache = null;
 }
 const files: EdHostFiles = {
-  read, write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
+  read, readRegular, write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
   async preview(name) { return (await globalThis.__native.previewFile(resolve(name)))?.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n') ?? null; },
   tree: {
     entry: p => N.lstat(p), names: dir => N.readDir(dir).map(e => e[0]), rename,

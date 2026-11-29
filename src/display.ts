@@ -43,7 +43,8 @@ interface DispLaid { line: EdRenderedLine; gl: DispGlyph[]; rows: DispGlyph[][] 
 type DispPainter = (g: Grid, y: number) => void;
 interface DispEcho { rows: DispPainter[]; cursor: { x: number; row: number } | null }
 /* f._layout: what posAt reads. */
-interface DispLayout { rects: DispRect[]; winH: number; cols: number; rows: number; echoRows: number }
+interface DispTabHit { from: number; to: number; tab: EdTab }
+interface DispLayout { tab: EdTab; root: EdWindowNode; rects: DispRect[]; tabs: DispTabHit[]; echoY: number; cols: number; rows: number }
 type DispMouseEvent = Extract<EdDisplayEvent, { type: 'mouse' }>;
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, host = Ed.host;
 const { truthy } = L;
@@ -253,7 +254,13 @@ class Grid {
      character cut by the edge LIM becomes a space. */
   put(x: number, y: number, t: string, w: number, k: string, lim = this.cols) {
     if (y < 0 || y >= this.rows) return x + w;
-    if (w === 0) { if (x > 0 && x <= lim && this.ch[y][x - 1] !== '') this.ch[y][x - 1] += t; return x; }
+    if (w === 0) {
+      if (x > 0 && x <= lim) {
+        const row = this.ch[y], last = row[x - 1] === '' ? x - 2 : x - 1;
+        if (last >= 0) row[last] += t;
+      }
+      return x;
+    }
     if (x < 0 || x + w > lim) { for (let i = 0; i < w; i++) if (x + i >= 0 && x + i < lim) this.cell(x + i, y, ' ', k); return x + w; }
     this.cell(x, y, t, k);
     for (let i = 1; i < w; i++) this.cell(x + i, y, '', k);
@@ -345,23 +352,84 @@ function wrap<G extends EdGlyph>(g: G[], cols: number, nowrap?: boolean) {
 }
 
 /* ---------- laying out a frame ---------- */
-/* The window rectangles of the tree NODE in the area X, Y, W, H: siblings share the room equally, as the page's
-   flex layout does; side-by-side windows have a one-cell divider between them (DIVS). */
-function layout(node: EdWindowNode, x: number, y: number, w: number, h: number, out: DispRect[], divs: DispDivider[]) {
-  if (node instanceof Ed.Window) { out.push({ win: node, x, y, w, h } as DispRect); return; }
+let tabSegmenter: Intl.Segmenter | undefined;
+/* Measure only the part of a label that could fit on the strip. The width includes the number, padding,
+   the modified marker when present, and a cell between tabs. */
+function tabWidth(label: string, number: string, modified: boolean, limit: number, graphemes: Intl.Segmenter) {
+  let w = number.length + 5 + Number(modified);
+  if (w <= limit) for (const { segment } of graphemes.segment(label)) {
+    w += strWidth(segment);
+    if (w > limit) break;
+  }
+  return w;
+}
+function drawTabStrip(g: Grid, items: EdTabItem[]) {
+  // The native startup snapshot must not capture the segmenter's ICU iterator.
+  const graphemes = tabSegmenter ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  const hits: DispTabHit[] = [], widths: number[] = [];
+  g.fill(0, 0, g.cols, 'corfu');
+  let total = 0;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i], w = tabWidth(item.label, String(i + 1), item.modified, g.cols - total, graphemes);
+    if (total + w > g.cols) break;
+    widths.push(w); total += w;
+  }
+  // On overflow, show a slice around the selected tab and give long names only their share of the row.
+  const crowded = widths.length < items.length;
+  const count = crowded ? Math.min(items.length, Math.max(1, Math.floor(g.cols / 10))) : items.length;
+  const selected = crowded ? items.findIndex(item => item.selected) : 0;
+  const first = Math.max(0, Math.min(selected - Math.floor(count / 2), items.length - count)), last = first + count;
+  for (let i = first, x = 0; i < last; i++) {
+    const item = items[i], number = String(i + 1);
+    const room = Math.floor((g.cols - x) / (last - i));
+    const w = crowded ? Math.min(widths[i] ?? tabWidth(item.label, number, item.modified, room, graphemes), room) : widths[i];
+    const inset = w >= 7 ? 1 : 0, end = x + w - inset, limit = end - inset - Number(item.modified);
+    const k = item.selected ? 'modeline ml-name' : 'modeline inactive';
+    g.fill(x, 0, end - x, k);
+    let labelX = g.text(x + inset, 0, number + ': ', k, limit);
+    // Keep the grid's usual code-point widths, but admit or reject a whole grapheme at once.
+    let lastLabelX = -1;
+    for (const { segment } of graphemes.segment(item.label)) {
+      const cells = strWidth(segment);
+      if (labelX + cells > limit) break;
+      if (cells) { lastLabelX = labelX; labelX = g.put(labelX, 0, segment, cells, k, limit); }
+      else if (lastLabelX >= 0) g.ch[0][lastLabelX] += segment;
+    }
+    if (item.modified) g.put(limit, 0, '*', 1, k);
+    hits.push({ from: x, to: end, tab: item.tab });
+    x += w;
+  }
+  return hits;
+}
+function windowRect(win: EdWindow, x: number, y: number, w: number, h: number): DispRect {
+  return { win, x, y, w, h, map: [], textX: x, textW: w };
+}
+/* Siblings share the room equally; side-by-side windows have a one-cell divider. If a split would leave a
+   pane without either text or a modeline, the caller discards this layout and draws just the selected pane. */
+function layout(node: EdWindowNode, x: number, y: number, w: number, h: number, out: DispRect[], divs: DispDivider[]): boolean {
+  if (w < 1 || h < 2) return false;
+  if (node instanceof Ed.Window) { out.push(windowRect(node, x, y, w, h)); return true; }
   const n = node.children.length;
   if (node.dir === 'h') {
-    const avail = Math.max(0, w - (n - 1));
+    const avail = w - n + 1;
+    if (avail < n) return false;
     let cx = x;
-    node.children.forEach((c, i) => {
+    for (let i = 0; i < n; i++) {
       const cw = Math.floor(avail * (i + 1) / n) - Math.floor(avail * i / n);
       if (i) { divs.push({ x: cx, y, h }); cx++; }
-      layout(c, cx, y, cw, h, out, divs); cx += cw;
-    });
+      if (!layout(node.children[i], cx, y, cw, h, out, divs)) return false;
+      cx += cw;
+    }
   } else {
+    if (h < 2 * n) return false;
     let cy = y;
-    node.children.forEach((c, i) => { const ch = Math.floor(h * (i + 1) / n) - Math.floor(h * i / n); layout(c, x, cy, w, ch, out, divs); cy += ch; });
+    for (let i = 0; i < n; i++) {
+      const ch = Math.floor(h * (i + 1) / n) - Math.floor(h * i / n);
+      if (!layout(node.children[i], x, cy, w, ch, out, divs)) return false;
+      cy += ch;
+    }
   }
+  return true;
 }
 const SHAPES: Record<string, EdCursorShape> = { '': 'box', bar: 'bar', hbar: 'hbar', half: 'half' };
 function cursorColor(state: string | null, theme: DispTheme) {
@@ -375,10 +443,10 @@ function cursorColor(state: string | null, theme: DispTheme) {
 function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean): { x: number; y: number } | null {
   const w = r.win, { b, selected, numbers, nowrap, centered, pt, opts } = st;
   const textRows = Math.max(0, r.h - 1);
-  const total = Ed.lineCountB(b);
-  const gw = numbers ? Math.max(2, String(total).length) + 1 : 0;
-  let x0 = r.x + gw, cols = Math.max(1, r.w - gw);
-  if (centered) { const cap = Number(host.page.getVar('center-cols')) || 100; if (cols > cap) { x0 += Math.floor((cols - cap) / 2); cols = cap; } }
+  const gutter = numbers ? Math.max(2, String(Ed.lineCountB(b)).length) + 1 : 0;
+  const gw = gutter < r.w ? gutter : 0;
+  let x0 = r.x + gw, cols = r.w - gw;
+  if (centered) { const cap = Math.max(1, Math.floor(Number(host.page.getVar('center-cols')) || 100)); if (cols > cap) { x0 += Math.floor((cols - cap) / 2); cols = cap; } }
   const ptLine = Ed.vLineNo(b, pt);
   let startLine = Ed.scrollStart(w, b, ptLine, Math.max(1, textRows), selected);
   let lines!: EdRenderedLines, laid!: DispLaid[], curRow = -1;
@@ -404,7 +472,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean): { x:
   /* A wrapped line taller than the window (or one the scroll loop could not bring up) keeps the cursor's row in
      view: the rows above it are skipped. */
   let skip = textRows > 0 && curRow >= textRows ? curRow - textRows + 1 : 0;
-  r.map = []; r.textX = x0; r.textW = cols;
+  r.textX = x0; r.textW = cols;
   const keys: EdDisplayScroll['keys'] | null = gui ? [] : null;
   if (keys) r.scroll = { bufferId: String(b.id), version: b.ver, folds: b._foldVer || 0, textX: x0, textW: cols, horizontal: hs, keys };
   let y = r.y, shownLines = 0, cursor: { x: number; y: number } | null = null;
@@ -453,35 +521,35 @@ function drawModeline(g: Grid, r: DispRect, ml: EdModelineFields, selected: bool
   const cmdW = ml.cmd ? Math.max(6, strWidth(ml.cmd)) : 0, end = lim - 1 - (cmdW ? cmdW + 2 : 0);
   let first = true;
   for (const [s, c] of fields) { if (!s) continue; if (!first) x += 2; first = false; x = g.text(x, y, s, `${base} ${c}${selected ? '' : ' inactive'}`, Math.max(r.x, end)); }
-  if (cmdW) g.text(lim - 1 - strWidth(ml.cmd), y, ml.cmd, `${base} ml-cmd`, lim);
+  if (cmdW) g.text(Math.max(r.x, lim - 1 - strWidth(ml.cmd)), y, ml.cmd, `${base} ml-cmd`, lim);
 }
 
 /* The echo area's rows: the minibuffer line and its candidates, the bindings of a pending prefix, or the message,
    at most MAX rows. Returns {rows: [painter(g, y)], cursor}; painting the rows sets cursor ({x, row}) when the
    minibuffer shows one. */
-function echoRows(f: EdFrame, look: EdLook, cols: number, max: number) {
+function echoRows(look: EdLook, cols: number, max: number) {
   const rows: DispPainter[] = [], out: DispEcho = { rows, cursor: null };
   if (E.mini) {
     const v = Ed.miniView();
     const lines = Ed.renderBuffer(E.minibuf, { active: E.focused, lines: false, cursorClass: 'bar', runs: true, html: false });
     const gl: DispEchoGlyph[] = [];
     lines.forEach((l, i) => { if (i) gl.push({ t: '^J', w: 2, p: -1, k: '' }); gl.push(...glyphsOf(l)); });
-    const head = (v.count !== null ? Math.max(7, strWidth(v.count) + 1) : 0) + strWidth(v.prompt);
+    const promptX = v.count !== null ? Math.max(7, strWidth(v.count) + 1) : 0;
+    const head = promptX + strWidth(v.prompt), x = Math.min(cols - 1, head);
     const flashW = v.flash ? 1 + strWidth(v.flash) : 0, room = Math.max(1, cols - head - flashW);
     let cc = 0, hs = 0; for (const x of gl) { if (x.cur) break; cc += x.w; }
     if (cc >= room) hs = cc - room + 1;
     rows.push((g, y) => {
       g.fill(0, y, cols, 'echo');
-      let x = 0;
-      if (v.count !== null) { g.text(0, y, v.count, 'echo cc'); x = Math.max(7, strWidth(v.count) + 1); }
-      x = g.text(x, y, v.prompt, 'echo prompt');
+      if (v.count !== null) g.text(0, y, v.count, 'echo cc', x);
+      g.text(promptX, y, v.prompt, 'echo prompt', x);
       let cx = -hs;
       for (const gl1 of gl) {
-        if (gl1.cur && cx >= 0) out.cursor = { x: x + cx, row: 0 };
+        if (gl1.cur && cx >= 0 && cx < room) out.cursor = { x: x + cx, row: 0 };
         if (gl1.w && cx >= 0 && cx + gl1.w <= room) g.put(x + cx, y, gl1.t, gl1.w, 'echo' + (gl1.k ? ' ' + gl1.k : ''), x + room);
         cx += gl1.w;
       }
-      if (v.flash) g.text(Math.min(cols - flashW, x + Math.max(0, cx)) + 1, y, v.flash, 'echo flash');
+      if (v.flash) g.text(Math.max(x + 1, Math.min(cols - flashW, x + Math.max(0, cx)) + 1), y, v.flash, 'echo flash');
     });
     let items = v.items;
     const pad = v.pad, room2 = max - 1;
@@ -525,17 +593,17 @@ function echoRows(f: EdFrame, look: EdLook, cols: number, max: number) {
 }
 
 /* The completion popup (corfu) under the cursor of the selected window, or above it when it does not fit. */
-function drawCorfu(g: Grid, cur: { x: number; y: number } | null, limitY: number) {
+function drawCorfu(g: Grid, cur: { x: number; y: number } | null, topY: number, limitY: number) {
   const c = E.corfu;
   if (!c || E.mini || !cur) return;
-  const N = Math.max(3, Number(L.get('corfu-count')) || 10);
+  const N = Math.min(limitY - topY, Math.max(3, Number(L.get('corfu-count')) || 10));
   if (c.index < c.scroll) c.scroll = c.index; if (c.index >= c.scroll + N) c.scroll = c.index - N + 1;
   const items = c.cands.slice(c.scroll, c.scroll + N);
   if (!items.length) return;
   const labW = Math.max(...items.map(x => strWidth(x.text))), annW = Math.max(0, ...items.map(x => x.ann ? strWidth(x.ann) : 0));
   const w = Math.min(g.cols, Math.max(20, labW + (annW ? 2 + annW : 0) + 2), 60), h = items.length;
   const x = Math.max(0, Math.min(cur.x - strWidth(c.prefix), g.cols - w));
-  const y = cur.y + 1 + h <= limitY ? cur.y + 1 : Math.max(0, cur.y - h);
+  const y = cur.y + 1 + h <= limitY ? cur.y + 1 : Math.max(topY, cur.y - h);
   items.forEach((it, i) => {
     const sel = i + c.scroll === c.index ? ' cand sel' : '', k = 'corfu' + sel, lim = x + w;
     g.fill(x, y + i, w, k);
@@ -579,17 +647,22 @@ function frameModel(f: EdFrame): EdDisplayModel {
   const theme = f.theme || f.backend!.theme || (host.page.prefersDark && host.page.prefersDark() ? 'dark' : 'light');
   const g = new Grid(cols, rows);
   const gui = !!f.backend!.gui;
-  const root = Ed.displayRoot(f)!;
-  const wins = Ed.leaves(root), states = new Map<EdWindow, EdWindowState>(wins.map(w => [w, Ed.windowState(w)]));
-  const look = states.get(E.sel!) ? states.get(E.sel!)!.look : {};
-  const echo = echoRows(f, look, cols, Math.max(1, Math.floor(rows / 2)));
-  const winH = Math.max(0, rows - echo.rows.length);
+  const items = rows >= 4 ? Ed.tabs.items(f) : [];
+  const winY = items.length ? 1 : 0;
+  const tabs = winY ? drawTabStrip(g, items) : [];
+  const sel = E.sel!, selectedState = Ed.windowState(sel);
+  const echo = echoRows(selectedState.look, cols, Math.max(1, Math.min(Math.floor(rows / 2), rows - winY - 2)));
+  const echoY = rows - echo.rows.length, winH = echoY - winY;
   const rects: DispRect[] = [], divs: DispDivider[] = [];
-  layout(root, 0, 0, cols, winH, rects, divs);
+  const root = E.root!, view = Ed.displayRoot(f)!;
+  if (winH > 0 && !layout(view, 0, winY, cols, winH, rects, divs)) {
+    rects.length = 0; divs.length = 0;
+    rects.push(windowRect(sel, 0, winY, cols, winH));
+  }
   let cursor: EdDisplayModel['cursor'] = null;
   const ghosts: EdDisplayModel['ghosts'] = [];
   for (const r of rects) {
-    const st = states.get(r.win)!, c = drawWindow(g, r, st, gui);
+    const st = r.win === sel ? selectedState : Ed.windowState(r.win), c = drawWindow(g, r, st, gui);
     if (!c) continue;
     if (st.selected && !E.mini) {   // the frame's own cursor, hollow while the frame does not have the keyboard
       const state = st.look.state || null;
@@ -597,9 +670,9 @@ function frameModel(f: EdFrame): EdDisplayModel {
       cursor = { x: c.x, y: c.y, shape, ...cursorColor(state, theme) };
     } else ghosts.push({ x: c.x, y: c.y });
   }
-  for (const d of divs) for (let y = d.y; y < d.y + d.h && y < winH; y++) g.put(d.x, y, '│', 1, 'default rule');
-  echo.rows.forEach((paint, i) => paint(g, winH + i));
-  if (echo.cursor && E.mini) cursor = { x: echo.cursor.x, y: winH + echo.cursor.row, shape: f.focused ? 'bar' : 'hollow', ...cursorColor(null, theme) };
+  for (const d of divs) for (let y = d.y; y < d.y + d.h; y++) g.put(d.x, y, '│', 1, 'default rule');
+  echo.rows.forEach((paint, i) => paint(g, echoY + i));
+  if (echo.cursor && E.mini) cursor = { x: echo.cursor.x, y: echoY + echo.cursor.row, shape: f.focused ? 'bar' : 'hollow', ...cursorColor(null, theme) };
   /* Snipe matches in the selected window (stack.ts boxes them on the page). */
   const h = E.snipeHl, sr = rects.find(r => r.win === E.sel);
   if (h && sr && sr.win.buffer === h.b && !E.mini && h.str) {
@@ -615,7 +688,7 @@ function frameModel(f: EdFrame): EdDisplayModel {
   const presence: EdDisplayModel['presence'] = [];
   const fadeDue = presenceOf(g, rects, presence);
   if (fadeDue) { clearTimeout(f._fadeTimer); f._fadeTimer = setTimeout(() => { for (const r of rects) r.win.buffer._presTick = (r.win.buffer._presTick || 0) + 1; Ed.scheduleRender(); }, fadeDue + 20); }
-  drawCorfu(g, E.mini ? null : cursor, winH);
+  drawCorfu(g, E.mini ? null : cursor, winY, echoY);
   /* Faces: each distinct set of classes resolves once; equal faces share an index. */
   const faces: EdFace[] = [], byJson = new Map<string, number>(), byKey = new Map<string, number>();
   const face = (k: string) => {
@@ -643,7 +716,7 @@ function frameModel(f: EdFrame): EdDisplayModel {
   // GUI segments stop at pane edges so Rust can move a pane without touching its neighbours.
   const cuts = gui ? new Set(rects.flatMap(r => [r.x, r.x + r.w])) : undefined;
   for (let y = 0; y < rows; y++) lines.push(g.segments(y, face, cuts));
-  f._layout = { rects, winH, cols, rows, echoRows: echo.rows.length };
+  f._layout = { tab: f.tab, root, rects, tabs, echoY, cols, rows };
   const sb = E.sel && E.sel.buffer;
   const model: EdDisplayModel = {
     cols, rows, theme, focused: !!f.focused, title: sb ? sb.name : '',
@@ -665,15 +738,23 @@ H.renderModel = f => {
 };
 
 /* What is at cell X, Y of model frame F as last drawn: {area: 'text', window, pos} (pos the buffer position
-   under the cell, or the end of the row past its text), {area: 'modeline', window}, {area: 'divider'},
-   {area: 'echo'}, or null outside the frame. A backend maps a mouse click with it. */
+   under the cell, or the end of the row past its text), {area: 'modeline', window}, {area: 'tab', tab},
+   {area: 'tab-bar'}, {area: 'divider'}, {area: 'echo'}, or null outside the frame. */
 function posAt(f: EdFrame, x: number, y: number): EdDisplayHit {
   const lay = f && f._layout as DispLayout | undefined;
-  if (!lay || x < 0 || y < 0 || x >= lay.cols || y >= lay.rows) return null;
-  if (y >= lay.winH) return { area: 'echo' };
+  // A command can switch tabs or replace the tree before the next model draw.
+  if (!lay || lay.tab !== f.tab || lay.root !== f.wroot || x < 0 || y < 0 || x >= lay.cols || y >= lay.rows) return null;
+  if (y >= lay.echoY) return { area: 'echo' };
+  if (y === 0 && lay.tabs.length) {
+    const hit = lay.tabs.find(t => x >= t.from && x < t.to);
+    return hit ? { area: 'tab', tab: hit.tab } : { area: 'tab-bar' };
+  }
   for (const r of lay.rects) {
     if (x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h) continue;
     if (r.win.previewOnly) return null;
+    let node: EdWindowNode = r.win;
+    while (node.parent && node.parent.children.includes(node)) node = node.parent;
+    if (node !== lay.root) return null;
     if (y === r.y + r.h - 1) return { area: 'modeline', window: r.win };
     const row = r.map.find(m => m.y === y);
     if (!row) return { area: 'text', window: r.win, pos: r.win.buffer.rope.length };
@@ -804,7 +885,15 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
     st.dragged = true;
     Ed.render(); return;
   }
-  if (ev.action !== 'down' || (button !== 0 && !(button === 1 && clipboard?.primary))) return;
+  if (ev.action !== 'down') return;
+  if (at?.area === 'tab' && (button === 0 || button === 1)) {
+    st.from = null; st.win = null; st.dragged = false;
+    if (E.mini || f.mini) return;
+    take();
+    if (E.frame === f) Ed.tabs.click(at.tab, button);
+    return;
+  }
+  if (button !== 0 && !(button === 1 && clipboard?.primary)) return;
   take();
   if (E.mini || !at || !at.window) return;
   if (button === 1 && (at.area !== 'text' || E.frame !== f || !Ed.windowList().includes(at.window))) return;

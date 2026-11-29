@@ -12,6 +12,7 @@ type Globals = typeof globalThis & { L: Edwin };
 const NATIVE_JS = new URL('../native/js', import.meta.url).pathname;
 /* host.files, as host-native.ts shapes it (the Node host has none of its own). */
 interface HostFiles {
+  cwd: string;
   resolve(n: string): string; label(p: string): string; read(n: string): string | null; write(n: string, t: string): void; remove(n: string): void;
   preview(n: string): Promise<string | null>;
   list(): string[]; exists(n: string): boolean; truename(n: string): string;
@@ -32,6 +33,7 @@ ev('(set! display-line-numbers #f)');
 const disk = new Map<string, string>(), links = new Map<string, string>();   // links: a symbolic link's path -> its target's
 let failWrites = false;
 host.files = {
+  cwd: '/w',
   resolve: (n: string) => (n.startsWith('/') ? n : '/w/' + n),
   label: (p: string) => (p.startsWith('/w/') ? p.slice(3) : p),
   read(n: string) { const p = this.resolve(n); return disk.has(p) ? disk.get(p)! : null; },
@@ -434,6 +436,78 @@ test('native font commands clamp, remember the launch size and reset only the se
   assert.equal(forced.backend.fontScale.current, 20, 'EDWIN_FONT overrides init and saved size');
   await keys('C-x C-+');
   assert.equal(frame.echo, 'Text size is controlled by the terminal');
+});
+
+test('native tabs and restored layouts reflow at the receiving window’s zoom', async () => {
+  const grid = { cols: 80, rows: 16, fontPx: 14, primarySelection: true, grid: 1 };
+  const fonts: number[] = [], reads: string[] = [];
+  const ctx = vm.createContext({ Ed, L, setTimeout, clearTimeout, __n: {
+    guiSize: () => grid, guiDraw() {},
+    guiAction(action: string, arg: string) {
+      if (action.endsWith('-read')) {
+        reads.push(action);
+        queueMicrotask(() => send({ type: 'clipboard', id: +arg, text: 'PRIMARY' }));
+        return;
+      }
+      assert.equal(action, 'font-size');
+      fonts.push(+arg);
+      Object.assign(grid, { cols: 40, rows: 8, fontPx: +arg, grid: 2 });
+    },
+  } });
+  vm.runInContext(coreSource('gui', NATIVE_JS).text, ctx);
+  const s = ctx.EdGui.screen();
+  const view = Ed.makeFrame(null, { backend: s.backend });
+  const send = (e: object) => ctx.EdGui.handle(JSON.stringify({ grid: grid.grid, ...e }), view, {});
+  const mouse = (button: number, x: number, y: number) => send({ type: 'mouse', action: 'down', button, x, y });
+  const call = (name: string, ...args: unknown[]) => { L.resetOps(); return L.call(name, args); };
+  const name = 'native-zoom-tabs', key = `edwin:layout:layout-${name}`;
+  try {
+    Ed.selectFrame(view);
+    const b = Ed.getBufferCreate('*zoomed layout text*');
+    b.text = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n';
+    Ed.setWindowBuffer(b);
+    await call('tab-rename', 'Split');
+    const right = Ed.splitWindow(null, 'right');
+    Ed.selectWindow(right);
+    b.pt = 26;
+    await call('tab-new');
+    await call('tab-rename', 'Single');
+    await call('layout-save', name);
+    const saved = host.storage.get(key);
+    assert.ok(saved);
+    assert.deepEqual(Object.keys(JSON.parse(saved)), ['version', 'selected', 'tabs']);
+
+    ev('(set-font-size! 28)');
+    send({ type: 'resize' });
+    mouse(0, 1, 0); // select the tab that was hidden at the time of zoom
+    const assertSplitAtCurrentZoom = () => {
+      const m = view.lastModel;
+      assert.deepEqual([m.cols, m.rows], [40, 8]);
+      assert.deepEqual(m.windows.map((w: Edwin) => [w.x, w.y, w.w]), [[0, 1, 19], [20, 1, 20]]);
+      assert.equal(b.pt, 26);
+      assert.equal(m.cursor.y, 2, 'point on the wrapped line moves down, not to another character');
+      assert.equal(Ed.display.posAt(view, m.cursor.x, m.cursor.y).pos, 26);
+    };
+    assertSplitAtCurrentZoom();
+
+    mouse(1, 1, 0); // middle click on the strip closes a tab, never pastes
+    await Ed.whenIdle();
+    assert.equal(view.tabs.length, 1);
+    assert.deepEqual(reads, []);
+    await call('layout-restore', name);
+    await Ed.whenIdle();
+    Ed.renderFrame(view);
+    assert.equal(view.tab.name, 'Single');
+    assert.deepEqual([view.lastModel.cols, view.lastModel.rows], [40, 8]);
+    mouse(0, 1, 0);
+    assertSplitAtCurrentZoom();
+    assert.deepEqual(fonts, [28], 'restoring the layout must not set the window’s font');
+    assert.equal(s.backend.fontScale.current, 28);
+  } finally {
+    host.storage.remove(key);
+    Ed.selectFrame(frame);
+    Ed.deleteFrame(view);
+  }
 });
 
 test('native wheel zoom leaves the command prefix intact', async () => {

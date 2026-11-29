@@ -75,6 +75,7 @@ interface SyncBufState extends EdBufferSync {
   /* Acks only move a batch from pending to sequenced; these changes can invalidate a checkout. */
   historyEpoch: number;
   create: boolean;
+  boundedBytes?: number;
   waiters: { resolve: (b: SyncBuffer) => void; reject: (e: Error) => void }[];
   anchorsServer: SyncAnchor[];
   anchorsVer?: number;
@@ -212,7 +213,7 @@ function connect() {
   s.onopen = () => {
     if (sync.sock !== s) return;
     sync.sockOpen = true;
-    send({ t: 'hello', proto: 1, cid: sync.cid, kind: 'frame', device: sync.device, caps: bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {} });
+    send({ t: 'hello', proto: 1, cid: sync.cid, kind: 'frame', device: sync.device, caps: { boundedOpen: true, ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
   };
   s.onmessage = ev => { if (sync.sock === s) onLine(typeof ev === 'string' ? ev : ev.data); };
   s.onclose = () => onClose(s);
@@ -223,7 +224,10 @@ function onClose(s: EdTransport) {
   sync.sock = null; sync.sockOpen = false;
   setState('offline');
   for (const [rid, c] of sync.calls) { sync.calls.delete(rid); spinnerOff(c); c.resolve({ error: { condition: 'disconnected', report: 'the connection to edwind closed' } }); }
-  for (const b of sync.buffers.values()) b.sync.opening = null;
+  for (const b of sync.buffers.values()) {
+    if (b.sync.boundedBytes !== undefined) failOpen(b, new Error('edwind disconnected during layout restore'));
+    else b.sync.opening = null;
+  }
   scheduleReconnect();
 }
 function scheduleReconnect() {
@@ -299,9 +303,14 @@ function onWelcome(msg: SyncWelcomeMsg) {
 }
 function sendOpen(b: SyncBuffer, opts: { snap?: boolean } = {}) {
   const s = b.sync, rid = newRid();
-  const m: { t: 'open'; rid: string; buf: string; since?: number; create?: boolean } = { t: 'open', rid, buf: b.id };
+  if (s.boundedBytes !== undefined && sync.welcome?.caps.boundedOpen !== true) {
+    failOpen(b, new Error('edwind does not support bounded layout opens'));
+    return;
+  }
+  const m: { t: 'open'; rid: string; buf: string; since?: number; create?: boolean; boundedBytes?: number } = { t: 'open', rid, buf: b.id };
   if (!opts.snap && b.sver >= 0) m.since = b.sver;
   if (s.create) m.create = true;
+  if (s.boundedBytes !== undefined) m.boundedBytes = s.boundedBytes;
   s.opening = rid; s.snapText = null;
   s.historyEpoch++;
   send(m);
@@ -310,17 +319,18 @@ function sendOpen(b: SyncBuffer, opts: { snap?: boolean } = {}) {
 function bufOf(msg: { buf: string }) { return sync.buffers.get(msg.buf) || null; }
 
 /* ---------- open, snap, opened ---------- */
-function open(id: string, { create }: { create?: boolean } = {}): Promise<SyncBuffer> {
+function open(id: string, { create, boundedBytes }: { create?: boolean; boundedBytes?: number } = {}): Promise<SyncBuffer> {
   if (typeof id !== 'string' || !id) return Promise.reject(new Error('Ed.sync.open needs a buffer id'));
   let b = sync.buffers.get(id);
   if (b) return b.sync.opening || b.sver < 0 ? openPromise(b) : Promise.resolve(b);
+  if (boundedBytes !== undefined && sync.welcome?.caps.boundedOpen !== true) return Promise.reject(new Error('edwind does not support bounded layout opens'));
   let name = basename(id);
   if (Ed.getBuffer(name)) name = L.call('generate-new-buffer-name', [name]) as string;
   b = new Ed.Buffer(name) as SyncBuffer;
   b.id = id; b.shared = true; b.file = id; b.sver = -1; b.inflight = null; b.queue = []; b.hist = []; b.presence = [];
   b.meta = { file: null, mode: b.mode, modified: false, readOnly: false, saved: 0, diskChanged: null, eol: 'lf', anchors: [], locals: {} };
   b.readOnly = true;   // until the snapshot
-  b.sync = { sverText: '', seq: 0, acked: new Set(), gCount: 0, tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), historyEpoch: 0, create: !!create, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
+  b.sync = { sverText: '', seq: 0, acked: new Set(), gCount: 0, tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), historyEpoch: 0, create: !!create, boundedBytes, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
   E.buffers.push(b); sync.buffers.set(id, b);
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   const p = openPromise(b);
@@ -329,6 +339,13 @@ function open(id: string, { create }: { create?: boolean } = {}): Promise<SyncBu
 }
 function openPromise(b: SyncBuffer) { return new Promise<SyncBuffer>((resolve, reject) => b.sync.waiters.push({ resolve, reject })); }
 function settleOpen(b: SyncBuffer, err?: Error) { const ws = b.sync.waiters.splice(0); for (const w of ws) (err ? w.reject(err) : w.resolve(b)); }
+function failOpen(b: SyncBuffer, error: Error) {
+  b.sync.opening = null;
+  sync.buffers.delete(b.id);
+  b.shared = false;
+  E.buffers = E.buffers.filter(x => x !== b);
+  settleOpen(b, error);
+}
 /* Ed.sync.close(buf): the subscription ends and the replica goes with it at once (close has no answer to wait
    for): kill-buffer moves every window showing it, in any frame, to another buffer first, so closed replicas do
    not pile up in the buffer list. An open still on its way is settled with an error. */
@@ -396,6 +413,8 @@ function onOpened(msg: SyncOpenedMsg) {
   const s = b.sync;
   if (s.opening !== msg.rid && s.opening !== null) return;
   s.opening = null;
+  // Once safely opened, the replica reconnects like any other live buffer.
+  s.boundedBytes = undefined;
   if (b.sver < 0) { b.sver = msg.ver; }
   if (b.inflight) sendEdit(b);   // R7.16: resend the unacknowledged batch
   else if (b.queue.length) { const q = b.queue.shift()!; b.inflight = { seq: ++s.seq, base: b.sver, ops: q.ops, undo: q.undo }; sendEdit(b); }
@@ -937,9 +956,7 @@ function onError(msg: SyncErrorMsg) {
   const b = msg.buf ? sync.buffers.get(msg.buf) : null;
   if (b && msg.rid && b.sync.opening === msg.rid) {
     /* The open failed (no_buffer, bad_id, not_text, refused_path): the buffer goes away. */
-    b.sync.opening = null; sync.buffers.delete(b.id); b.shared = false;
-    E.buffers = E.buffers.filter(x => x !== b);
-    settleOpen(b, Object.assign(new Error(msg.msg || code), { code }));
+    failOpen(b, Object.assign(new Error(msg.msg || code), { code }));
     Ed.message(code === 'not_text' ? `${b.name}: not UTF-8 text` : `${b.name}: ${msg.msg || code}`);
     Ed.scheduleRender(); return;
   }
@@ -1038,12 +1055,12 @@ function evalServer(text: string, { insert, buf, done }: { insert?: 'inline' | '
 }
 
 /* ---------- files in served mode: visit, save, revert, kill ---------- */
-function visit(name: string): SyncBuffer | Promise<SyncBuffer | false> {
+function visit(name: string, display = true): SyncBuffer | Promise<SyncBuffer | false> {
   const id = String(name).trim();
   const existing = (sync.buffers.get(id) || E.buffers.find(b => b.shared && (b.id === id || b.file === id))) as SyncBuffer | undefined;
-  if (existing && existing.sver >= 0) { Ed.setWindowBuffer(existing); if (H.visited) H.visited(existing, id, false); return existing; }
+  if (existing && existing.sver >= 0) { if (display) Ed.setWindowBuffer(existing); if (H.visited) H.visited(existing, id, false); return existing; }
   return open(id, { create: true }).then(b => {
-    Ed.setWindowBuffer(b);
+    if (display) Ed.setWindowBuffer(b);
     if (H.visited) H.visited(b, id, true);
     const save = E.current; E.current = b;
     try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = save; }

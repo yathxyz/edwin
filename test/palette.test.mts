@@ -8,7 +8,7 @@ import type { Edwin } from './headless.mts';
 type BrainRow = { id: string; kind: string; title: string; annotation: string };
 type Brain = { search(query?: string): Promise<readonly BrainRow[]>; preview(id: string): Promise<string>; open(id: string): Promise<Edwin>; today(): Promise<[]> };
 const globals = globalThis as typeof globalThis & { EdBrainPicker?: Brain };
-const { Ed, E, L, keys, type, eval: scheme } = await startEdwin({ workers: false });
+const { Ed, E, L, host, keys, type, eval: scheme } = await startEdwin({ workers: false });
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 const candidates = () => Ed.miniCandidates() as string[];
 afterEach(async () => { if (E.mini) await keys('C-g'); });
@@ -207,6 +207,92 @@ test('a model frame draws the detached preview beside the selected window', asyn
     assert.doesNotMatch(screen, /rendered preview body/);
     assert.deepEqual(Ed.windowList(), [frame.sel]);
   } finally { frame.destroy(); }
+});
+
+test('palette preview stays out of split tabs, saved layouts and reopened tabs', async () => {
+  const buffer = (name: string, text: string) => Object.assign(Ed.getBufferCreate(name), { text });
+  const origin = buffer('palette-tab-origin', 'selected pane body');
+  const sibling = buffer('palette-tab-sibling', 'real sibling body');
+  const neighbor = buffer('palette-tab-neighbor', 'other tab body');
+  const path = 'palette-tab-detached.txt', storageKey = 'edwin:layout:layout-palette-tab-preview';
+  Ed.Store.set(path, 'detached preview body');
+  const frame = Ed.makeFrame(null, { buffer: origin, backend: {
+    size: () => ({ cols: 100, rows: 24 }), draw: () => {},
+  } });
+  const call = (name: string, ...args: unknown[]) => { L.resetOps(); return L.call(name, args); };
+  const draw = () => { Ed.render(); return frame.lastModel; };
+  const mouse = (x: number, y: number) => Ed.display.input(frame, { type: 'mouse', action: 'down', x, y, button: 0 });
+  try {
+    scheme('(evil-normal-state)');
+    const first = frame.tab, selected = frame.sel, right = Ed.splitWindow(selected, 'right');
+    Ed.setWindowBuffer(sibling, right);
+    const root = first.wroot, history = first.winHistory.slice(), mru = first.buffers.slice();
+    await call('tab-new');
+    const second = frame.tab, secondWindow = frame.sel;
+    Ed.setWindowBuffer(neighbor);
+    await call('tab-select', 1);
+
+    await keys('SPC SPC');
+    await type('f:palette-tab-detached');
+    const preview = frame.preview;
+    assert.ok(preview, 'the palette draws a detached preview for the unopened file');
+    assert.equal(preview.buffer.text, 'detached preview body');
+    assert.equal(preview.parent, null);
+    assert.deepEqual(Ed.windowList(), [selected, right]);
+    assert.deepEqual(Ed.leaves(second.wroot), [secondWindow]);
+    assert.ok(!Ed.allWindows().includes(preview));
+    const model = draw(), [originRect, previewRect] = model.windows;
+    assert.deepEqual(model.windows.map((w: Edwin) => [w.id, w.y]), [[selected.id, 1], [preview.id, 1]]);
+    assert.equal(Ed.display.posAt(frame, originRect.x, originRect.y)?.window, selected);
+    assert.equal(Ed.display.posAt(frame, previewRect.x, previewRect.y), null);
+    const tabX = model.lines[0].map((s: Edwin) => s.text).join('').indexOf('2:');
+    assert.ok(tabX >= 0);
+    assert.equal(Ed.display.posAt(frame, tabX, 0)?.tab, second);
+    mouse(previewRect.x, previewRect.y);
+    mouse(tabX, 0);
+    assert.throws(() => call('tab-next'), /Finish or cancel the minibuffer/);
+    assert.equal(frame.tab, first);
+    assert.equal(frame.sel, selected);
+    assert.equal(frame.preview, preview);
+    assert.equal(E.current, E.minibuf);
+
+    await call('layout-save', 'palette-tab-preview');
+    const saved = host.storage.get(storageKey);
+    assert.ok(saved);
+    assert.ok(!saved.includes(path), 'even a layout saved during the prompt omits its preview');
+    const layout = JSON.parse(saved);
+    assert.equal(layout.selected, 0);
+    assert.equal(layout.tabs[0].root.split, 'h');
+    assert.deepEqual(layout.tabs[0].root.children.map((n: Edwin) => n.buffer.name), [origin.name, sibling.name]);
+    assert.equal(layout.tabs[1].root.buffer.name, neighbor.name);
+    assert.equal(first.wroot, root);
+    assert.deepEqual(first.winHistory, history);
+    assert.deepEqual(first.buffers, mru);
+
+    await keys('C-g');
+    assert.equal(frame.preview, null);
+    assert.deepEqual(draw().windows.map((w: Edwin) => w.id), [selected.id, right.id]);
+    call('tab-next');
+    assert.equal(Ed.display.posAt(frame, originRect.x, originRect.y), null, 'old cells must not hit an inactive tab');
+    assert.deepEqual(draw().windows.map((w: Edwin) => w.id), [secondWindow.id]);
+    await call('tab-previous');
+    await call('tab-close');
+    assert.equal(frame.closedTabs[0].tab, first);
+    assert.deepEqual(Ed.leaves(frame.closedTabs[0].tab.wroot), [selected, right]);
+    assert.equal(frame.tab, second);
+    await call('tab-undo');
+    assert.equal(frame.tab, first);
+    assert.equal(frame.sel, selected);
+    assert.equal(frame.wroot, root);
+    assert.equal(frame.preview, null);
+    assert.deepEqual(draw().windows.map((w: Edwin) => w.id), [selected.id, right.id]);
+    assert.equal(Ed.getBuffer(path), null);
+  } finally {
+    if (frame.mini) await keys('C-g');
+    frame.destroy();
+    Ed.Store.del(path);
+    host.storage.remove(storageKey);
+  }
 });
 
 test('a configured native project can be outside the host working directory', async () => {

@@ -401,14 +401,16 @@ async function start() {
        remote edwind's notes directory is on its machine: compared as written. */
     const root = notesRoot = !dir ? '' : remote ? dir.replace(/\/$/, '') : H.truename(dir).replace(/\/$/, '');
     /* Notes go through edwind; every other file is this program's own. */
-    const hook = (name: string) => {
-      const n = String(name), abs = remote ? n : H.truename(n);
-      /* edwind names a note by its path under the notes directory. */
-      if (root && abs.startsWith(root + '/')) return served!(abs.slice(root.length + 1));
-      return visitHere(name);
+    const servedFileId = (name: string) => {
+      const abs = remote ? name : H.truename(name);
+      return root && abs.startsWith(root + '/') ? abs.slice(root.length + 1) : null;
     };
-    visitHere = (name: string) => { Ed.hooks.visit = null; try { return Ed.visit(name); } finally { Ed.hooks.visit = hook; } };
-    Ed.hooks.visit = hook;
+    visitHere = name => Ed.openLocalFile(name, true);
+    Ed.hooks.visit = (name, display = true) => {
+      const id = servedFileId(name);
+      return id === null ? Ed.openLocalFile(name, display) : served!(id, display);
+    };
+    Ed.hooks.servedFileId = servedFileId;
     /* Dired likewise: the notes directory and what is under it are listed and changed by edwind. */
     Ed.hooks.servedPath = (p: string) => { const abs = remote ? p : H.truename(p); return !!root && (abs === root || abs.startsWith(root + '/')); };
   } else {
@@ -445,7 +447,6 @@ async function start() {
   if (first) { Ed.setWindowBuffer(first); E.current = first; }
   trace('visited');
   const view = frame || await makeFrame();
-  if (!edwind && !opts.files.length && !opts.stdin) EdStartScreen.show();
   if (first && opts.line !== null) {
     const n = opts.line === Infinity ? Ed.lineCountB(first) : opts.line;
     first.pt = Ed.lineStartB(first, Math.min(n, Ed.lineCountB(first)));
@@ -456,6 +457,9 @@ async function start() {
   else if (first && first.file) Ed.message(fresh.has(first) ? `"${Ed.fileLabel(first.file)}" [New]` : lineMessage(first));
   // The served boot logged this before the frame had its own echo area.
   if (bootMessage) view.echo = bootMessage;
+  const noFiles = !opts.files.length && !opts.stdin;
+  const restored = await Ed.layouts.start(attached?.socket, noFiles);
+  if (!restored && !edwind && noFiles) EdStartScreen.show();
   Ed.render();
   if (N.env('EDWIN_TRACE')) setTimeout(() => trace('first draw'), 0);
 }

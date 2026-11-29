@@ -85,6 +85,8 @@ body.offline #notice { display: block; }
 <script src="src/ot.js"></script>
 <script src="src/sync.js"></script>
 <script src="src/history-view.js"></script>
+<script src="src/window-tabs.js"></script>
+<script src="src/window-layouts.js"></script>
 <script src="src/display.js"></script>
 <script>
 (async () => {
@@ -112,7 +114,7 @@ body.offline #notice { display: block; }
   frame.focus();
   state(Ed.sync.state);
   window.__edwin = { Ed, frame, get state() { return Ed.sync.state; } };
-  booted.catch(e => { console.error(e); st.textContent = 'boot failed: ' + (e && e.message || e); });
+  booted.then(() => Ed.layouts.start(location.origin), e => { console.error(e); st.textContent = 'boot failed: ' + (e && e.message || e); });
 })();
 </script>
 </body>

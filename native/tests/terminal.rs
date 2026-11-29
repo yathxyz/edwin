@@ -448,6 +448,77 @@ fn files_keep_their_line_ends_mode_and_links() {
     );
 }
 
+#[test]
+fn session_restore_reads_only_bounded_regular_files() {
+    let d = workdir("layout-regular");
+    std::fs::create_dir_all(d.join("config/edwin")).unwrap();
+    std::fs::write(
+        d.join("config/edwin/init.scm"),
+        "(set! layout-restore-last-session #t)\n",
+    )
+    .unwrap();
+    let layouts = d.join("state/edwin/layouts");
+    std::fs::create_dir_all(&layouts).unwrap();
+    let session = layouts.join("session-local.json");
+    let layout = |name: &str| {
+        format!(
+            r#"{{"version":1,"selected":0,"tabs":[{{"selected":0,"root":{{"buffer":{{"kind":"file","name":"{name}"}},"point":0,"start":0,"hscroll":0,"previous":[]}},"history":[]}}]}}"#
+        )
+    };
+
+    // The limit is in on-disk bytes, including a BOM and CRLF. An exact fit is allowed.
+    let mut exact = format!("\u{feff}{}\r\n", layout("shape.txt")).into_bytes();
+    exact.resize(256 * 1024, b' ');
+    std::fs::write(&session, &exact).unwrap();
+    let shape = d.join("shape.txt");
+    std::fs::write(&shape, "\u{feff}restored text\r\nnext line\r\n").unwrap();
+    let mut t = Pty::spawn(&d, &[], &[]);
+    t.ready().wait_for(0, b"restored text");
+    t.keys("Ax").esc().keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(&shape), "\u{feff}restored textx\r\nnext line\r\n");
+
+    // One more byte of valid JSON whitespace exceeds the layout-state cap.
+    exact.push(b' ');
+    std::fs::write(&session, exact).unwrap();
+    let mut t = Pty::spawn(&d, &[], &[]);
+    t.ready().wait_for(0, b"file exceeds 262144 bytes");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+
+    let fifo = cstr(d.join("waiting.pipe").to_str().unwrap());
+    // SAFETY: fifo is a NUL-terminated name in this test's own directory.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    std::fs::write(d.join("invalid.txt"), b"\xff").unwrap();
+    std::fs::File::create(d.join("large.txt"))
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    for (name, warning) in [
+        ("waiting.pipe", "not a regular file"),
+        ("invalid.txt", "not UTF-8 text"),
+        ("missing.txt", "file does not exist"),
+        ("large.txt", "file exceeds 16777216 bytes"),
+    ] {
+        std::fs::write(&session, layout(name)).unwrap();
+        let mut t = Pty::spawn(&d, &[], &[]);
+        // The FIFO has no writer. A blocking open would prevent the frame from becoming ready.
+        t.ready().wait_for(0, warning.as_bytes());
+        t.keys(":q\r");
+        assert_eq!(t.exit(), 0);
+    }
+
+    // The state file itself is untrusted too.
+    std::fs::remove_file(&session).unwrap();
+    let name = cstr(session.to_str().unwrap());
+    // SAFETY: name is a NUL-terminated path in this test's own directory.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let mut t = Pty::spawn(&d, &[], &[]);
+    t.ready().wait_for(0, b"not a regular file");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+}
+
 /// Dired on the program's own files: the natives behind host.files.tree (lstat, rename, copyTree, removeDir).
 #[test]
 fn dired_lists_and_changes_the_programs_own_directories() {
@@ -1663,6 +1734,35 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
         up.finish(),
         r##"{"server":"# Shared page\ntyped in the terminal\nand quit\n","disk":"# Shared page\ntyped in the terminal\nand quit\n","opened":["a.md","b.md"]}"##
     );
+}
+
+#[test]
+fn restoring_a_local_note_uses_the_attached_daemons_live_buffer() {
+    if !have_node() {
+        return;
+    }
+    let up = EdwindUp::start();
+    let d = workdir("layout-attached");
+    let note = Path::new(&up.notes).join("a.md");
+    let mut local = Pty::spawn(&d, &[note.to_str().unwrap()], &[]);
+    local.ready();
+    local.keys(":(layout-save \"local note\")\r").keys(":q\r");
+    assert_eq!(local.exit(), 0);
+
+    let c = client(&d);
+    let mut writer = Pty::spawn_program(&d, &c, &["--socket", &up.socket, note.to_str().unwrap()], &[]);
+    writer.ready();
+    writer.keys("Gounsaved-daemon-edit").esc().keys(":q!\r");
+    assert_eq!(writer.exit(), 0); // Quit waits for edwind to acknowledge the edit.
+    let mut restore = Pty::spawn_program(&d, &c, &["--socket", &up.socket], &[]);
+    restore.ready();
+    let from = restore.out.len();
+    restore.keys(":(layout-restore \"local note\")\r");
+    restore.wait_for(from, b"unsaved-daemon-edit");
+    restore.keys(":q!\r");
+    assert_eq!(restore.exit(), 0);
+    assert_eq!(read(&note), "# Shared page\n");
+    up.finish();
 }
 
 /// In edwinclient, dired asks edwind about the notes directory and lists every other directory itself.

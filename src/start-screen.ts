@@ -40,8 +40,7 @@ function paint(b: EdBuffer, view: Screen) {
   b.pt = pt;
   b.modified = false;
 }
-function show() {
-  if (!L.truthy(L.get('edwin-start-screen')) || !E.sel || E.current !== Ed.getBuffer('*scratch*')) return false;
+function build() {
   const b = Ed.getBufferCreate(NAME);
   b.mode = MODE; b.readOnly = true; b.evilState = 'motion'; b.pt = 0;
   const files = H.recentVisits?.() ?? [];
@@ -52,7 +51,6 @@ function show() {
   paint(b, view);
   const first = view.actions.keys().next().value;
   if (first !== undefined) b.pt = Ed.lineStartB(b, first);
-  Ed.setWindowBuffer(b);
   Ed.scheduleRender();
   void Promise.resolve().then(() => EdBrainPicker.today()).then(tasks => {
     if (tasks === null || Ed.getBuffer(NAME) !== b || b.mode !== MODE || screens.get(b) !== view) return;
@@ -62,6 +60,13 @@ function show() {
   }, () => { /* Brain is optional; the local start screen is already available. */ });
   return b;
 }
+function show() {
+  if (!L.truthy(L.get('edwin-start-screen')) || !E.sel || E.current !== Ed.getBuffer('*scratch*')) return false;
+  const b = build();
+  Ed.setWindowBuffer(b);
+  return b;
+}
+H.startScreenBuffer = name => name === NAME ? build() : undefined;
 
 CMD('edwin-start-screen-open', '', '', 'Open the numbered item or the item on the current line.', async () => {
   const b = E.current, view = screens.get(b);
@@ -70,8 +75,7 @@ CMD('edwin-start-screen-open', '', '', 'Open the numbered item or the item on th
   if (!item) { Ed.message('No item to open'); return false; }
   if (item.kind === 'file') await Ed.visit(item.target);
   else if (item.kind === 'task') await EdBrainPicker.open(item.target);
-  else {
-    L.set('project-root', item.target);
+  else if (!Ed.tabs.switchProject(item.target)) {
     await Ed.callInteractively(intern('project-find-file'));
   }
   return false;

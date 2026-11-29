@@ -1,4 +1,6 @@
+/// <reference path="./window-state.d.ts" />
 /// <reference path="./fuzzy.d.ts" />
+
 /* Edwin's shared types: the model the core files (src/*.ts) and desktop Edwin (native/js/*.ts)
    hand each other, and the globals one file sets and the next reads.
 
@@ -1429,7 +1431,7 @@ interface EdHooks {
   serverCommand?: ((name: string, f?: SchemeProcedure) => unknown) | null;
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
   evalServer?: ((text: string, opts?: { insert?: 'inline' | 'line' | null; buf?: EdBuffer; done?: string }) => boolean) | null;
-  visit?: ((name: string) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
+  visit?: ((name: string, display?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
   saveShared?: ((b: EdBuffer) => boolean) | null;
   revertShared?: ((b: EdBuffer) => unknown) | null;
   killShared?: ((b: EdBuffer) => unknown) | null;
@@ -1672,7 +1674,7 @@ interface EdApi {
   loadUserInit(): string | null;
   setLeaderKey(name: string): string;
   fileLabel(name: string): string;
-  visit(name: string): EdBuffer | null | Promise<EdBuffer | null | false>;
+  visit(name: string, display?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
   servedName(id: string): string;
   symProp(sym: SchemeValue, name: string): SchemeValue;
   adviceOf(name: string): { how: string; fn: SchemeValue; name: string | null | undefined }[];
@@ -1715,7 +1717,7 @@ interface EdSyncApi {
   calls: Map<unknown, unknown>;
   spinning: number;
   start(opts?: { transport?: () => EdTransport; device?: string; cid?: string }): void;
-  open(id: string, opts?: { create?: boolean }): Promise<EdBuffer | null>;
+  open(id: string, opts?: { create?: boolean; boundedBytes?: number }): Promise<EdBuffer | null>;
   close(id: string): unknown;
   shutdown(): void;
   call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown }): Promise<EdServerReply>;
@@ -1767,7 +1769,8 @@ interface EdRemoteHit { name: string; line: number; col: number; text: string }
 interface EdRemoteFiles {
   isPath(path: string | null): path is `/ssh:${string}`;
   parent(path: string): string;
-  visit(path: string): Promise<EdBuffer>;
+  visit(path: string, display?: boolean): Promise<EdBuffer>;
+  openForLayout?(path: string, maxBytes: number): Promise<{ buffer: EdBuffer | null; bytes: number }>;
   save(b: EdBuffer, path: string): Promise<boolean>;
   revert(b: EdBuffer): Promise<boolean>;
   exists(path: string): Promise<boolean>;
@@ -1798,6 +1801,8 @@ interface EdHostTree {
 }
 interface EdHostFiles {
   read(name: string): string | null;
+  /* Read at most maxBytes of UTF-8 from a regular file. Null only when missing; the final path must not be a link. */
+  readRegular(name: string, maxBytes: number): string | null;
   preview(name: string): Promise<string | null>;
   write(name: string, text: string): void;
   remove(name: string): void;
@@ -2124,7 +2129,8 @@ type EdDisplayEvent =
 type EdDisplayHit =
   | { area: 'text'; window: EdWindow; pos: number }
   | { area: 'modeline'; window: EdWindow }
-  | { area: 'divider' | 'echo'; window?: undefined }
+  | { area: 'tab'; tab: EdTab; window?: undefined }
+  | { area: 'divider' | 'echo' | 'tab-bar'; window?: undefined }
   | null;
 /* A glyph of a rendered line: T shown in W cells, at offset P, with classes K; CUR: the cursor's cell. */
 interface EdGlyph {
@@ -2267,6 +2273,7 @@ interface EdNatives {
   cwd(): string;
   now(): number;
   readFile(path: string): string | null;
+  readRegularFile(path: string, maxBytes: number): string | null;
   previewFile(path: string, receive: (text: string | null) => void): void;
   withStorageLock(path: string, update: () => void): void;
   writeFile(path: string, text: string): void;

@@ -23,6 +23,27 @@ test('the standalone page honors the saved init opting out of the start screen',
   assert.equal(name, '*scratch*');
 });
 
+test('a saved session wins over startup and restores the start screen in its own tab', async t => {
+  const tab = (name: string) => ({
+    root: { buffer: { kind: 'buffer', name }, point: 0, start: 0, hscroll: 0, previous: [] },
+    selected: 0, history: [],
+  });
+  const result = await inStandalonePage(t, `
+    const selected = Ed.E.current.name;
+    win.L.call('tab-first', []);
+    Ed.render();
+    const screen = doc.querySelector('#windows').innerText;
+    const ev = new win.KeyboardEvent('keydown', { key: 'q', bubbles: true, cancelable: true });
+    doc.activeElement.dispatchEvent(ev);
+    await Ed.whenIdle();
+    return JSON.stringify([selected, screen.includes('Recent projects'), Ed.E.current.name]);
+  `, false, {
+    'lmacs:file:init.scm': '(set! layout-restore-last-session #t)',
+    'edwin:layout:session-local': JSON.stringify({ version: 2, selected: 1, tabs: [tab('*Edwin*'), tab('restored')] }),
+  });
+  assert.deepEqual(JSON.parse(result), ['restored', true, '*scratch*']);
+});
+
 test('frame lifecycle: a new frame starts at its buffer’s point', async t => {
   const result = await inStandalonePage(t, `
     const root = doc.body.appendChild(doc.createElement('div')), b = Ed.getBufferCreate('point.txt');
@@ -90,4 +111,23 @@ test('frame lifecycle: removing the frame before boot leaves the host bootable',
     return JSON.stringify([Ed.E.frames.length, Ed.E.frame, Ed.E.current.name, windows.childElementCount]);
   `, true);
   assert.deepEqual(JSON.parse(result), [0, null, '*scratch*', 0]);
+});
+
+test('the page tab bar sits above the panes and accepts click and middle click', async t => {
+  const result = await inStandalonePage(t, `
+    const f = Ed.E.frame, first = f.sel;
+    const hiddenWithOne = !doc.querySelector('.ed-tab-bar') || doc.querySelector('.ed-tab-bar').hidden;
+    win.L.call('tab-new', []);
+    const b = Ed.getBufferCreate('web-tab');
+    Ed.setWindowBuffer(b); b.modified = true;
+    Ed.render();
+    const bar = doc.querySelector('.ed-tab-bar'), tabs = bar.querySelectorAll('[role=tab]');
+    const above = bar.getBoundingClientRect().bottom <= f.el('windows').getBoundingClientRect().top;
+    const labels = [...tabs].map(tab => tab.textContent);
+    tabs[0].click();
+    const selectedFirst = f.sel === first && Ed.E.current.name === '*Edwin*';
+    bar.querySelectorAll('[role=tab]')[1].dispatchEvent(new win.MouseEvent('auxclick', { bubbles: true, button: 1, cancelable: true }));
+    return JSON.stringify([hiddenWithOne, above, labels, selectedFirst, bar.hidden, b.modified]);
+  `);
+  assert.deepEqual(JSON.parse(result), [true, true, ['1: *Edwin*', '2*: web-tab'], true, true, true]);
 });

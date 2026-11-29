@@ -19,7 +19,8 @@ use windows_sys::Win32::Foundation::{
     WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+    CreateFileW, GetFileType, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TYPE_DISK, OPEN_EXISTING, SECURITY_IDENTIFICATION,
 };
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::JobObjects::{
@@ -87,6 +88,43 @@ pub fn same_dir(p: &str) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+pub fn open_for_regular_read(p: &str) -> io::Result<File> {
+    use std::path::{Component, Prefix};
+
+    // Windows' absolute() normalizes DOS device aliases (such as NUL) via GetFullPathNameW.
+    // Open only filesystem paths, not DOS devices, raw device namespaces or SMB pipes.
+    let path = if p.starts_with("//?/") {
+        // The JS host spells canonical Windows paths with forward slashes.
+        p.replace('/', "\\").into()
+    } else {
+        std::path::absolute(p)?
+    };
+    let nonregular = || io::Error::other("not a regular file");
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err(nonregular());
+    };
+    match prefix.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+        Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => {
+            let share = share.to_str().unwrap_or("").trim_end_matches([' ', '.']);
+            if share.eq_ignore_ascii_case("pipe") || share.eq_ignore_ascii_case("mailslot") {
+                return Err(nonregular());
+            }
+        }
+        _ => return Err(nonregular()),
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    // SAFETY: the file owns the handle; check it before attempting metadata or a read.
+    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+        return Err(nonregular());
+    }
+    Ok(file)
 }
 
 pub fn write_file(p: &str, text: &[u8]) -> io::Result<()> {
