@@ -28,6 +28,31 @@ See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revis
 
 Native desktop Edwin can load trusted C and Rust modules at runtime. See [native modules](docs/modules.md).
 
+## Multiple cursors
+
+The same keys work in Emacs and Evil. The solid cursor is the main one; the mode line counts
+the cursors in that window. Other windows on the same buffer have separate cursors.
+
+| Key | Action |
+| --- | --- |
+| `C-c m n` / `C-c m p` | Add a cursor on the next / previous line at the same column |
+| `C-c m f` / `C-c m b` | Select the next / previous occurrence of the word or active selection |
+| `C-c m a` | Select every occurrence |
+| `C-c m s` | Skip the current occurrence and select the next |
+| `C-c m l` | Add a cursor on each line of the active region |
+| `Alt`+left-click | Add or remove a secondary cursor at the clicked position |
+| `C-g` or Evil Normal `Esc` | Keep just the main cursor |
+
+Editing commands run at each cursor. Kills and unnamed Vim register contents are kept per
+cursor, so yanking puts each cursor's own text back. One undo reverts the whole edit and restores
+the cursor set. In Evil, occurrence selections open characterwise Visual state, and insert
+sessions and `.` repeat work across the set.
+
+Scheme: `(cursors)` returns `(point mark active main)` entries, main first, with one-based
+positions. Use `(add-cursor point [mark])`, `(remove-cursor point)`, or `(for-each-cursor thunk)`.
+A custom command that acts on the editor rather than at point can set its `multiple-cursors`
+procedure property to the symbol `once`.
+
 ## Tabs and saved layouts
 
 A tab is a set of split windows with its own selected window, buffer history, and window undo/redo.

@@ -131,3 +131,27 @@ test('the page tab bar sits above the panes and accepts click and middle click',
   `);
   assert.deepEqual(JSON.parse(result), [true, true, ['1: *Edwin*', '2*: web-tab'], true, true, true]);
 });
+
+test('multiple cursors show separately, select occurrences, and toggle on Alt+click', async t => {
+  const result = await inStandalonePage(t, `
+    const b = Ed.E.current;
+    b.text = 'alpha beta\\nalpha delta\\nalpha omega\\n'; b.pt = 0;
+    const send = (key, ctrlKey = false) => doc.activeElement.dispatchEvent(
+      new win.KeyboardEvent('keydown', { key, ctrlKey, bubbles: true, cancelable: true }));
+    send('c', true); send('m'); send('f'); await Ed.whenIdle();
+    const root = doc.querySelector('#windows');
+    const count = () => root.querySelectorAll('.cursor-secondary').length;
+    const first = [root.querySelectorAll('.cur:not(.ghost)').length, count(),
+      !!root.querySelectorAll('.ln')[0].querySelector('.rg'),
+      !!root.querySelectorAll('.ln')[1].querySelector('.rg'),
+      root.textContent.includes('2 cursors')];
+    const text = root.querySelectorAll('.ln')[2].querySelector('.text'), rect = text.getBoundingClientRect();
+    const toggle = () => text.dispatchEvent(new win.MouseEvent('mousedown', {
+      button: 0, altKey: true, clientX: rect.left + 1, clientY: rect.top + 2, bubbles: true, cancelable: true }));
+    const pt = b.pt;
+    toggle(); const added = count();
+    toggle(); const removed = count();
+    return JSON.stringify([first, added, removed, b.pt === pt]);
+  `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
+  assert.deepEqual(JSON.parse(result), [[1, 1, true, true, true], 2, 1, true]);
+});

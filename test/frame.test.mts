@@ -490,6 +490,23 @@ test('R6.15-R6.18 undo by group: u takes a whole group back, C-r redoes, a parti
   w.close();
 });
 
+test('shared multicursor undo and redo restore points through another writer’s edit', async t => {
+  const id = note('undo-cursors.txt', 'aa\nbb\n');
+  const b = await sync.open(id); show(b);
+  const points = () => L.arr(L.call('cursors', [])).map((c: unknown) => L.arr(c)[0]);
+  await keys('C-c m n'); assert.deepEqual(points(), [1, 4]);
+  await type('iX'); await keys('ESC'); await settled(b);
+  assert.equal(b.text, 'Xaa\nXbb\n');
+  const w = await client(); t.after(() => w.close()); await w.open(id);
+  assert.equal((await w.edit(id, b.sver, [[0, '', '!']])).t, 'ack');
+  await until(() => b.text === '!Xaa\nXbb\n');
+  assert.deepEqual(points(), [2, 6]);
+  await keys('u'); await settled(b);
+  assert.equal(b.text, '!aa\nbb\n'); assert.deepEqual(points(), [2, 5]);
+  await keys('C-r'); await settled(b);
+  assert.equal(await serverText(id), '!Xaa\nXbb\n'); assert.deepEqual(points(), [2, 6]);
+});
+
 test('replica undo keeps both redo branches and transforms either through other writers', async t => {
   const id = note('undo-branches.txt', 'base\n');
   const b = await sync.open(id); show(b);

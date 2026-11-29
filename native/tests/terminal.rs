@@ -838,6 +838,92 @@ fn terminal_events_clipboard_mouse_paste_resize() {
     );
 }
 
+// The encoder writes each changed ASCII row as CUP followed by SGR runs. Read the
+// styles of those cells, ignoring the hardware cursor's final CUP.
+fn terminal_row_faces(screen: &str, row: usize) -> Vec<&str> {
+    let marker = format!("\x1b[{row};1H\x1b[0;");
+    let start = screen
+        .rfind(&marker)
+        .unwrap_or_else(|| panic!("row {row} not painted: {:?}", tail(screen.as_bytes())))
+        + marker.len()
+        - "0;".len();
+    screen[start..]
+        .split("\x1b[")
+        .map_while(|run| {
+            let (face, text) = run.split_once('m')?;
+            face.bytes()
+                .all(|c| c.is_ascii_digit() || c == b';')
+                .then_some((face, text))
+        })
+        .flat_map(|(face, text)| text.chars().map(move |_| face))
+        .collect()
+}
+
+fn draw_containing(t: &mut Pty, needle: &[u8]) -> String {
+    t.wait_for(0, needle);
+    let at = t.out.windows(needle.len()).rposition(|b| b == needle).unwrap();
+    t.wait_for(at, b"\x1b[?2026l");
+    String::from_utf8_lossy(&t.take()).into_owned()
+}
+
+#[test]
+fn multiple_cursors_render_and_edit_in_the_terminal() {
+    let d = workdir("multiple-cursors");
+    std::fs::write(d.join("mc.txt"), "alpha beta\ngamma delta\nalpha omega\n").unwrap();
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("init.scm"), "(set! display-line-numbers #f)").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "mc.txt"], &[("COLORTERM", "truecolor")]);
+    let before = String::from_utf8_lossy(&t.ready().take()).into_owned();
+    let main = "\x1b[1;1H\x1b[?25h";
+    assert!(before.contains(main));
+    let row2 = terminal_row_faces(&before, 2);
+    let row3 = terminal_row_faces(&before, 3);
+
+    t.keys("\x03mn"); // C-c m n
+    let added = draw_containing(&mut t, b"2 cursors");
+    assert!(added.contains(main), "the hardware cursor stays on the main point");
+    let added2 = terminal_row_faces(&added, 2);
+    assert_ne!(added2[0], row2[0], "secondary cursor paints its cell");
+    assert_eq!(added2[1], row2[1], "the cell beside it is unchanged");
+
+    let alt_click = "\x1b[<8;3;3M\x1b[<8;3;3m"; // Alt+left button, column 3, row 3
+    t.keys(alt_click);
+    let clicked = draw_containing(&mut t, b"3 cursors");
+    assert!(clicked.contains(main), "Alt+click does not move the main point");
+    let clicked3 = terminal_row_faces(&clicked, 3);
+    assert_ne!(clicked3[2], row3[2], "Alt+click paints the clicked cell");
+    assert_eq!(clicked3[3], row3[3]);
+    t.keys(alt_click);
+    let unclicked = draw_containing(&mut t, b"2 cursors");
+    assert_eq!(terminal_row_faces(&unclicked, 3), row3);
+
+    t.keys("\x07"); // C-g
+    let cleared = draw_containing(&mut t, b"\x1b[2;1H\x1b[0;");
+    assert!(!cleared.contains(" cursors"));
+    assert_eq!(terminal_row_faces(&cleared, 2), row2);
+
+    t.keys("\x03mf"); // C-c m f selects the two occurrences of "alpha"
+    let selected = draw_containing(&mut t, b"2 cursors");
+    assert!(selected.contains("\x1b[1;5H\x1b[?25h"));
+    let selected_main = terminal_row_faces(&selected, 1);
+    let selected_other = terminal_row_faces(&selected, 3);
+    assert_ne!(selected_main[1], terminal_row_faces(&before, 1)[1]);
+    assert_ne!(selected_other[1], row3[1]);
+    assert_eq!(selected_main[1], selected_other[1], "both use the region face");
+    assert_ne!(selected_other[4], selected_other[1], "secondary caret on the region");
+    assert_eq!(selected_other[6], row3[6], "outside the selection");
+
+    t.keys("cX").esc();
+    assert!(draw_containing(&mut t, b"NORMAL").contains("2 cursors"));
+    t.esc(); // Normal-state ESC collapses the cursors.
+    let escaped = draw_containing(&mut t, b"\x1b[3;1H\x1b[0;");
+    assert!(!escaped.contains(" cursors"));
+    t.keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(d.join("mc.txt")), "X beta\ngamma delta\nX omega\n");
+}
+
 #[test]
 fn suspend_is_silent_until_fg_and_then_redraws() {
     let d = workdir("suspend");
