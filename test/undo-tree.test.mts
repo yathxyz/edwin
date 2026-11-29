@@ -61,3 +61,46 @@ test('retains only the last 500 groups and reconstructs the new root', async () 
   assert.equal(b.text, 'x'.repeat(50));
   assert.throws(() => ed.Ed.undoStep(b), /Already at oldest change/);
 });
+
+test('a same-text replacement preserves the undo parent and both redo branches', async () => {
+  await ed.type(':e tree-neutral.txt\n');
+  const b = ed.E.current;
+  await insert('ix'); await insert('Ay');
+  const left = tree.current(b);
+  await ed.keys('u'); await insert('Az');
+  const right = tree.current(b);
+  await ed.keys('u');
+  const fork = tree.current(b), ver = b.ver;
+  await ed.type('0');
+  // M-% calls replace-match through the user command loop, not a direct Scheme evaluation.
+  await ed.keys('M-%'); await ed.type('x\nx\n');
+  assert.equal(b.text, 'x'); assert.ok(b.ver > ver);
+  assert.equal(tree.current(b), fork);
+  await ed.keys('u'); assert.equal(b.text, '');
+  await ed.keys('C-r'); assert.equal(b.text, 'x');
+  ed.eval('(undo-redo 1)'); assert.equal(b.text, 'xy'); assert.equal(tree.current(b), left);
+  await ed.keys('u'); ed.eval('(undo-redo 2)'); assert.equal(b.text, 'xz'); assert.equal(tree.current(b), right);
+});
+
+test('large replacements cannot retain over-budget log deltas even with the revision pinned', async t => {
+  await ed.type(':e tree-large-log.txt\n');
+  const b = ed.E.current, cap = 4 * 1024 * 1024;
+  b.text = 'a'.repeat(cap / 2 - 1);
+  b.pin = b.ver;
+  try {
+    for (const ch of ['b', 'c', 'd']) {
+      b.text = ch.repeat(cap / 2 - 1);
+      assert.ok(b.log.reduce((n: number, e: { del: string; ins: string }) => n + e.del.length + e.ins.length, 0) <= cap);
+    }
+    const origin = b.ver, large = 'e'.repeat(8 * 1024 * 1024);
+    ed.L.CMD('history-test-large-replace', '', '', '', () => { b.text = large; return false; });
+    t.after(() => { ed.Ed.clearEditLog(b); b.text = ''; ed.Ed.clearEditLog(b); });
+    await ed.Ed.runCommand(ed.L.intern('history-test-large-replace'));
+    assert.equal(b.text, large);
+    assert.equal(ed.Ed.spanOf(b, origin), null, 'a stale incremental consumer must rebuild');
+    assert.throws(() => ed.Ed.undoStep(b), /Already at oldest change/);
+    await insert('A!');
+    await ed.keys('u');
+    assert.equal(b.text, large, 'undo capture resumes after an oversized group');
+  } finally { b.pin = Infinity; }
+});

@@ -436,7 +436,7 @@ export class Server {
       }
       case 'undo': case 'undo-global': case 'undo-writer': {
         const sb = B.get((buf || args[0]) as string);
-        if (sb.readOnly) throw new ProtoError('read_only', String(sb.readOnly));
+        B.checkHistoryWrite(sb);
         const me = client.by();
         const same = (a: By, b: By) => a.kind === b.kind && (a.device || null) === (b.device || null) && (a.cid || null) === (b.cid || null);
         let pick: (b: HistEntry) => unknown;
@@ -449,7 +449,12 @@ export class Server {
         for (const c of sb.clients) if (c !== client) c.sendBulkish({ t: 'msg', text: msg, level: 'info' });
         return { value: { buf: sb.id, ver: r.ver, partial: r.partial }, msg };
       }
-      case 'list-writers': { const sb = B.get((buf || args[0]) as string); const seen = new Map(); for (const b of sb.history.entries.values()) seen.set(JSON.stringify(b.by), b.by); return { value: [...seen.values()] }; }
+      case 'list-writers': {
+        const sb = B.get((buf || args[0]) as string), seen = new Map();
+        B.checkHistoryWrite(sb);
+        for (const b of sb.history.entries.values()) seen.set(JSON.stringify(b.by), b.by);
+        return { value: [...seen.values()] };
+      }
       case 'kill-buffer': { const sb = B.get((typeof args[0] === 'string' ? args[0] : buf) as string); B.kill(sb); return { value: true }; }
       /* The board's file opener asks before it makes a page card (buffers.mts visitInfo). */
       case 'visit-id': {

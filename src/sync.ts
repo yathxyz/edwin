@@ -32,7 +32,7 @@ type SyncMetaMsg = { t: 'meta'; buf: string } & SyncMeta;
 type SyncMovedMsg = { t: 'moved'; buf: string; to: string };
 type SyncKilledMsg = { t: 'killed'; buf: string };
 type SyncAckMsg = { t: 'ack'; buf: string; seq: number | null; ver: number; h?: number };
-type SyncEditsMsg = { t: 'edits'; buf: string; ver: number; ops: EdOTOp[]; by: SyncBy; h?: number };
+type SyncEditsMsg = { t: 'edits'; buf: string; ver: number; ops: EdOTOp[]; by: SyncBy; undo?: SyncUndo; h?: number };
 type SyncSelMsg = { t: 'sel'; buf: string; by: SyncBy; ranges: unknown[] };
 type SyncEchoMsg = { t: 'msg'; text: string; level: string };
 type SyncDisplayMsg = { t: 'display'; buf: string; how: string };
@@ -49,11 +49,11 @@ type SyncOut = { t: string; [k: string]: unknown };
 type SyncReply = { value?: unknown; error?: SyncCondition; msg?: string; out?: string };
 type SyncCall = { resolve: (r: SyncReply) => void; frame: EdFrame | null; at: number; rid: string };
 /* an undo group (R6.15), a batch queued and in flight, and a sequenced batch of b.hist */
-type SyncUndo = { g: string | number; of?: string | number; redo?: boolean };
+type SyncUndo = { g: string | number; of?: string | number; ofCid?: string | null };
 type SyncBatch = { ops: EdOTOp[]; undo: SyncUndo };
 type SyncInflight = SyncBatch & { seq: number; base: number };
 type SyncHist = { ver: number; ops: EdOTOp[]; cid: string | null; undo?: SyncUndo; by?: SyncBy };
-type SyncHistItem = { ops: EdOTOp[]; cid: string | null; undo: SyncUndo; by?: SyncBy };
+type SyncHistItem = Pick<SyncHist, 'ops' | 'cid' | 'undo' | 'by'>;
 type SyncSnap = { rid?: string; ver: number; text: string; meta: SyncMeta };
 /* a timer handle: a number, or Node's Timeout */
 type SyncTimer = number & { unref?: () => void };
@@ -63,12 +63,17 @@ type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: strin
 type SyncPending = { buf: string; sver: number; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
 type SyncListener = (...args: unknown[]) => unknown;
 /* a replica's protocol state (b.sync) */
-type SharedGroup = { key: string | number; from: number };
+/* A pending group's first sequenced version is unknown until its first ack. */
+type SharedGroup = { key: string | number; from: number | null };
 type SharedEdge = { group: SharedGroup | null; inverse: SharedGroup | null };
 const sharedTree = () => new EdUndoTree<SharedEdge>({ group: null, inverse: null }, e => { e.group = e.inverse = null; });
 interface SyncBufState extends EdBufferSync {
   tree: UndoTree<SharedEdge>;
   histUnits: number;
+  pendingGroups: Map<SharedGroup['key'], SharedGroup>;
+  pendingUndo?: SyncUndo | null;
+  /* Acks only move a batch from pending to sequenced; these changes can invalidate a checkout. */
+  historyEpoch: number;
   create: boolean;
   waiters: { resolve: (b: SyncBuffer) => void; reject: (e: Error) => void }[];
   anchorsServer: SyncAnchor[];
@@ -124,8 +129,6 @@ type SyncClient = {
   firstWelcome?: ((m: SyncWelcomeMsg) => void) | null;
   /* the buffer this file is changing, so hooks.applied ignores it */
   applying?: EdBuffer | null;
-  /* the undo group the next local change carries (an undo or redo batch, the page) */
-  pendingUndo?: SyncUndo | null;
   booted?: boolean;
   on(ev: string, fn: SyncListener): () => void;
   emit(ev: string, ...args: unknown[]): boolean;
@@ -300,6 +303,7 @@ function sendOpen(b: SyncBuffer, opts: { snap?: boolean } = {}) {
   if (!opts.snap && b.sver >= 0) m.since = b.sver;
   if (s.create) m.create = true;
   s.opening = rid; s.snapText = null;
+  s.historyEpoch++;
   send(m);
   return rid;
 }
@@ -316,7 +320,7 @@ function open(id: string, { create }: { create?: boolean } = {}): Promise<SyncBu
   b.id = id; b.shared = true; b.file = id; b.sver = -1; b.inflight = null; b.queue = []; b.hist = []; b.presence = [];
   b.meta = { file: null, mode: b.mode, modified: false, readOnly: false, saved: 0, diskChanged: null, eol: 'lf', anchors: [], locals: {} };
   b.readOnly = true;   // until the snapshot
-  b.sync = { sverText: '', seq: 0, acked: new Set(), gCount: 0, tree: sharedTree(), histUnits: 0, create: !!create, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
+  b.sync = { sverText: '', seq: 0, acked: new Set(), gCount: 0, tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), historyEpoch: 0, create: !!create, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
   E.buffers.push(b); sync.buffers.set(id, b);
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   const p = openPromise(b);
@@ -351,6 +355,7 @@ function onChunk(msg: SyncChunkMsg) {
 function finishSnap(b: SyncBuffer) {
   const s = b.sync, snap = s.snap!; s.snap = null;
   s.tree = sharedTree(); s.histUnits = 0; s.g = undefined;
+  s.pendingGroups.clear();
   if ((b.inflight || b.queue.length) && snap.text.length === s.sverText.length && snap.text === String(s.sverText)) {
     /* The server has no history for us (a restart) but the same text: our pending batches still apply and
        are resent after opened (R7.16). */
@@ -362,7 +367,7 @@ function finishSnap(b: SyncBuffer) {
   }
   /* A snapshot replaces the replica: edits the server never acknowledged are kept aside (R7.14, R7.18). */
   offlineCopy(b, 'the server sent a fresh copy');
-  b.inflight = null; b.queue = []; b.hist = [];
+  discardPending(b); b.hist = [];
   const first = b.sver < 0;
   const was = E.inhibitModHooks; E.inhibitModHooks = first || was;   // the first text is not a change
   try { replaceText(b, snap.text, 'remote'); } finally { E.inhibitModHooks = was; }
@@ -420,17 +425,18 @@ function sendEdit(b: SyncBuffer) {
 function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) {
   const s = b.sync;
   const u = undo || { g: groupFor(b) };
+  if (!undo) recordShared(b, u.g);
   if (!b.inflight) { b.inflight = { seq: ++s.seq, base: b.sver, ops: ops.slice(), undo: u }; sendEdit(b); }
   else if (b.queue.length && b.queue[b.queue.length - 1].undo.g === u.g) b.queue[b.queue.length - 1].ops = b.queue[b.queue.length - 1].ops.concat(ops);
   else b.queue.push({ ops: ops.slice(), undo: u });
-  if (u.of === undefined && !u.redo) recordShared(b, u.g);
   for (const f of E.frames) if (f.sel && f.sel.buffer === b) Ed.frameEvent('status', f, b);
 }
 H.applied = (b, ops, origin) => {
   if (!sync.started || !b.shared || sync.applying === b) return;
   if (origin !== 'local') return;
-  const u = sync.pendingUndo; sync.pendingUndo = null;
-  local(b as SyncBuffer, ops, u);
+  const replica = b as SyncBuffer, u = replica.sync.pendingUndo;
+  replica.sync.pendingUndo = null;
+  local(replica, ops, u);
 };
 
 /* ---------- remote batches and acks (R6.9) ---------- */
@@ -462,6 +468,7 @@ function onEdits(msg: SyncEditsMsg) {
   let R = OT.fromOps(msg.ops, sverLen);
   let base = applyToShadow(s.sverText, msg.ops);
   s.sverText = base; b.sver = msg.ver;
+  s.historyEpoch++;
   if (b.inflight) {
     const [Rp, Ip] = OT.transform(R, OT.fromOps(b.inflight.ops, sverLen));
     b.inflight.ops = OT.toOps(Ip, base); b.inflight.base = b.sver; R = Rp; base = OT.applyOperation(String(base), Ip);
@@ -471,8 +478,9 @@ function onEdits(msg: SyncEditsMsg) {
     q.ops = OT.toOps(Qp, base); R = Rp; base = OT.applyOperation(String(base), Qp);
   }
   const own = !!(msg.by && msg.by.cid === sync.cid);
-  pushHist(b, { ver: msg.ver, ops: msg.ops, cid: own ? sync.cid : writerKey(msg.by), undo: own ? { g: 'server-' + msg.ver } : undefined, by: msg.by });
-  if (own) recordShared(b, 'server-' + msg.ver, msg.ver);   // R4.28: a server command's edits are this frame's own
+  const undo = msg.undo ?? (own ? { g: 'server-' + msg.ver } : undefined);
+  pushHist(b, { ver: msg.ver, ops: msg.ops, cid: msg.by?.cid ?? null, undo, by: msg.by });
+  if (own && undo) recordShared(b, undo.g, msg.ver);
   for (const [pos, del, ins] of msg.ops) for (const a of s.anchorsServer) a.pos = OT.shiftMarker(a.pos, 'after', pos, del.length, ins.length);
   const applied = OT.toOps(R, b.rope);
   sync.applying = b;
@@ -492,6 +500,11 @@ function onAck(msg: SyncAckMsg) {
   s.acked.add(msg.seq);
   const f = b.inflight;
   s.sverText = applyToShadow(s.sverText, f.ops); b.sver = msg.ver;
+  const group = s.pendingGroups.get(f.undo.g);
+  if (group) {
+    group.from = msg.ver;
+    s.pendingGroups.delete(group.key);
+  }
   pushHist(b, { ver: msg.ver, ops: f.ops, cid: sync.cid, undo: f.undo });
   for (const [pos, del, ins] of f.ops) for (const a of s.anchorsServer) a.pos = OT.shiftMarker(a.pos, 'after', pos, del.length, ins.length);
   b.inflight = null;
@@ -519,8 +532,11 @@ function divergence(b: SyncBuffer, why: string) {
   console.warn('edwin sync: divergence on', b.id, why);
   Ed.message(`${b.name}: ${why}; reloading it from edwind`);
   offlineCopy(b, why);
-  b.inflight = null; b.queue = [];
+  discardPending(b);
   reopen(b, why, { snap: true });
+}
+function discardPending(b: SyncBuffer) {
+  b.inflight = null; b.queue = []; b.sync.pendingGroups.clear();
 }
 function offlineCopy(b: SyncBuffer, why: string) {
   if (!b.inflight && !b.queue.length) return null;
@@ -532,96 +548,175 @@ function offlineCopy(b: SyncBuffer, why: string) {
 }
 function reopen(b: SyncBuffer, why: string, opts: { snap?: boolean } = {}) {
   if (sync.state !== 'online') return;
-  if (opts.snap) { b.inflight = null; b.queue = []; }
+  if (opts.snap) discardPending(b);
   sendOpen(b, opts);
 }
 
 /* ---------- undo (R6.15-R6.19) ---------- */
-function recordShared(b: SyncBuffer, key: string | number, from = b.sver + 1) {
-  const tree = b.sync.tree;
+function pendingShared(b: SyncBuffer, key: SharedGroup['key']): SharedGroup {
+  const group = { key, from: null };
+  b.sync.pendingGroups.set(key, group);
+  return group;
+}
+function recordShared(b: SyncBuffer, key: SharedGroup['key'], from?: number) {
+  const s = b.sync, tree = s.tree;
   if (tree.current.data.group?.key === key) return;
-  tree.append({ group: { key, from }, inverse: null });
+  if (from !== undefined) s.g = undefined;
+  tree.append({ group: from === undefined ? pendingShared(b, key) : { key, from }, inverse: null });
   tree.addWeight(0, 0);
 }
-function historyItems(b: SyncBuffer, from: number) {
-  const hist = b.hist, out: SyncHistItem[] = [];
-  for (let i = from; i < hist.length; i++) {
-    const x = hist[i];
-    out.push({ ops: x.ops, cid: x.cid, undo: x.undo || { g: 'v' + x.ver }, by: x.by });
-  }
-  if (b.inflight) out.push({ ops: b.inflight.ops, cid: sync.cid, undo: b.inflight.undo });
-  for (const q of b.queue) out.push({ ops: q.ops, cid: sync.cid, undo: q.undo });
-  return out;
+const historyFloor = (b: SyncBuffer) => b.hist[0]?.ver ?? b.sver + 1;
+function groupAvailable(b: SyncBuffer, group: SharedGroup | null) {
+  return !group || (group.from === null ? b.sync.pendingGroups.get(group.key) === group : group.from >= historyFloor(b));
 }
 function applyUndoBatch(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo) {
-  sync.pendingUndo = undo;
-  try { Ed.applyOps(b, ops, 'local'); } finally { sync.pendingUndo = null; }
-  if (ops.length) { b.pt = Math.min(ops[0][0] + (ops[0][2] ? ops[0][2].length : 0), b.rope.length); if (H.clampPoint) H.clampPoint(b); }
-}
-function otherWriter(items: SyncHistItem[], from: number) {
-  for (let i = items.length - 1; i > from; i--) if (items[i].cid !== sync.cid) return writerLabel(items[i].by);
-  return 'another writer';
+  b.sync.pendingUndo = undo;
+  try { Ed.applyOps(b, ops, 'local'); } finally { b.sync.pendingUndo = null; }
+  b.pt = Math.min(ops[0][0] + ops[0][2].length, b.rope.length);
+  H.clampPoint?.(b);
 }
 type SharedMove = { node: UndoNode<SharedEdge>; undo: boolean };
-function sharedMoves(b: SyncBuffer, to: UndoNode<SharedEdge>): SharedMove[] {
-  const { up, down } = b.sync.tree.path(to);
+function sharedMoves(tree: UndoTree<SharedEdge>, id: number): SharedMove[] {
+  const { up, down } = tree.path(tree.get(id));
   return [...up.map(node => ({ node, undo: true })), ...down.map(node => ({ node, undo: false }))];
 }
-type SharedPlan = { ops: EdOTOp[]; tag: SyncUndo | null; partial: string | null };
-function planShared(b: SyncBuffer, moves: SharedMove[], preview: boolean) {
+type SharedStep = { ops: EdOTOp[]; tag: SyncUndo | null; partial: string | null };
+type SharedPlan = { readonly text: string; step(i: number, sliced: boolean): Generator<void, SharedStep> };
+function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
   const groups = moves.map(({ node, undo }) => undo ? node.data.group : node.data.inverse);
+  const floor = historyFloor(b);
   let from = b.sver + 1;
-  for (const g of groups) if (g && g.from < from) from = g.from;
-  const floor = b.hist[0]?.ver ?? b.sver + 1;
-  if (from < floor) signal('user-error', 'Undo branch is older than the retained replica history; use the daemon journal');
-  // Do not copy the prefix before the first relevant group.
-  const items = historyItems(b, from - floor);
+  for (const g of groups) {
+    if (g && g.from !== null) {
+      if (g.from < floor) signal('user-error', 'Undo branch is older than the retained replica history; use the daemon journal');
+      from = Math.min(from, g.from);
+    }
+  }
   const cid = sync.cid, next = b.sync.gCount;
+  // Capture immutable ops and tags. Incoming edits replace pending ops arrays; acks and trimming
+  // can mutate the live history array and group metadata but cannot mutate this snapshot.
+  const items: SyncHistItem[] = b.hist.slice(from - floor);
+  const pending = new Map<SharedGroup['key'], number>();
+  function addPending(q: SyncBatch) {
+    if (!pending.has(q.undo.g)) pending.set(q.undo.g, items.length);
+    items.push({ ops: q.ops, cid, undo: q.undo });
+  }
+  if (b.inflight) addPending(b.inflight);
+  for (const q of b.queue) addPending(q);
+  const starts = groups.map(g => {
+    if (!g) return -1;
+    const first = g.from === null ? pending.get(g.key) : g.from - from;
+    if (first === undefined || items[first]?.cid !== cid || items[first]?.undo?.g !== g.key)
+      return signal('user-error', 'Undo branch is no longer available') as never;
+    return first;
+  });
+  let foreign = items.length - 1;
+  while (foreign >= 0 && items[foreign].cid === cid) foreign--;
   let text = b.text;
   return {
     get text() { return text; },
-    step(i: number): SharedPlan {
-      const group = groups[i];
+    *step(i: number, sliced: boolean): Generator<void, SharedStep> {
+      const group = groups[i], first = starts[i];
       if (!group) return { ops: [], tag: null, partial: null };
-      const first = items.findIndex(x => x.cid === cid && x.undo.g === group.key);
-      if (first < 0) return signal('user-error', 'Undo branch is no longer available');
       // Redo inverts the undo group. Starting at that inverse excludes the original group, and OT
       // cancels later complete undo pairs before transforming through the remaining remote edits.
-      const r = OT.undoOps({ cid, g: group.key }, items.slice(first), text);
-      const ops = OT.toOps(r.op, text), partial = r.partial ? otherWriter(items, first) : null;
+      const r = yield* OT.undoSteps({ cid, g: group.key }, items, text, first, sliced);
+      const ops = OT.toOps(r.op, text), partial = r.partial ? (foreign > first ? writerLabel(items[foreign].by) : 'another writer') : null;
       if (!ops.length) return { ops, tag: null, partial };
-      const g = preview ? 'preview-' + i : next + i + 1;
-      const tag = moves[i].undo ? { g, of: group.key } : { g, redo: true };
+      let after = text;
+      if (!sliced) after = OT.apply(text, ops);
+      else for (let k = 0; k < ops.length; k++) {
+        if (k && k % 64 === 0) yield;
+        after = OT.applyOp(after, ops[k]);
+      }
+      if (after === text) return { ops: [], tag: null, partial };
+      const g = next + i + 1;
+      const tag = moves[i].undo ? { g, of: group.key } : { g };
       items.push({ ops, undo: tag, cid });
-      text = OT.apply(text, ops);
+      text = after;
       return { ops, tag, partial };
     },
   };
 }
-function checkoutShared(b: SyncBuffer, to: UndoNode<SharedEdge>) {
-  const s = b.sync, moves = sharedMoves(b, to);
+function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, partial }: SharedStep) {
+  const s = b.sync;
+  s.g = undefined;
+  const group = tag ? pendingShared(b, tag.g) : null;
+  if (undo) { node.data.inverse = group; s.tree.move(node.parent!); }
+  else { node.data.group = group; s.tree.move(node); }
+  if (tag) applyUndoBatch(b, ops, tag);
+  const action = undo ? 'Undo' : 'Redo';
+  Ed.message(partial ? `${action} (partial: changed by ${partial})` : tag ? action : `${action} (nothing left of that change)`);
+}
+function shortSharedMove(b: SyncBuffer, move: SharedMove) {
+  const step = planShared(b, [move]).step(0, false).next();
+  if (!step.done) throw new Error('Synchronous shared undo suspended');
+  if (step.value.tag) b.sync.gCount++;
+  applySharedStep(b, move, step.value);
+  return !!step.value.tag;
+}
+function nextSharedTurn() {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setTimeout(resolve, 0);
+  return promise;
+}
+async function planSharedRoute(plan: SharedPlan, length: number, check?: () => void) {
+  const steps: SharedStep[] = [];
+  await nextSharedTurn();
+  check?.();
+  let deadline = performance.now() + 4;
+  for (let i = 0; i < length; i++) {
+    const walk = plan.step(i, true);
+    for (;;) {
+      if (performance.now() >= deadline) {
+        await nextSharedTurn();
+        check?.();
+        deadline = performance.now() + 4;
+      }
+      const r = walk.next();
+      if (r.done) { steps.push(r.value); break; }
+    }
+  }
+  return steps;
+}
+async function checkoutShared(b: SyncBuffer, id: number, abort?: { readonly aborted: boolean }) {
+  const s = b.sync, tree = s.tree, moves = sharedMoves(tree, id);
   if (!moves.length) return;
-  Ed.checkRO(b);
-  // Plan the entire route first: an unavailable branch must not leave a partial checkout.
-  const plan = planShared(b, moves, false), steps = moves.map((_, i) => plan.step(i));
-  s.g = undefined; s.gCount += steps.length;
+  const { sock, state } = sync, { sver, id: buf } = b, { historyEpoch } = s;
+  let expected = tree.current, version = b.ver, applied = 0;
+  const check = () => {
+    if (abort?.aborted) signal('user-error', applied ? 'Checkout canceled after applying part of the route' : 'Checkout canceled');
+    if (!b.shared || b.id !== buf || sync.sock !== sock || sync.state !== state || sync.closing || sync.epochChanged ||
+        s.opening || s.tree !== tree || s.historyEpoch !== historyEpoch || tree.current !== expected || b.ver !== version ||
+        (!applied && b.sver !== sver))
+      signal('user-error', applied ? 'Checkout stopped after applying part of the route: the replica changed' : 'Cannot check out undo state: the replica changed');
+    Ed.checkRO(b);
+  };
+  check();
+  // Reject an unavailable route before making any edit. Then apply one atomic undo group per turn:
+  // composing groups into a single wire edit would lose the daemon's individual `undo.of` links.
+  // A single large group is still atomic, just like a direct undo.
+  const steps = await planSharedRoute(planShared(b, moves), moves.length, check);
+  check();
+  s.gCount += moves.length;
   for (let i = 0; i < moves.length; i++) {
-    const { node, undo } = moves[i], { ops, tag, partial } = steps[i];
-    const group = tag ? { key: tag.g, from: b.sver + 1 } : null;
-    if (undo) { node.data.inverse = group; s.tree.move(node.parent!); }
-    else { node.data.group = group; s.tree.move(node); }
-    if (tag) applyUndoBatch(b, ops, tag);
-    const action = undo ? 'Undo' : 'Redo';
-    Ed.message(partial ? `${action} (partial: changed by ${partial})` : tag ? action : `${action} (nothing left of that change)`);
+    if (i) {
+      await nextSharedTurn();
+      check();
+    }
+    const move = moves[i], step = steps[i];
+    expected = move.undo ? move.node.parent! : move.node;
+    version += step.ops.length;
+    applySharedStep(b, move, step);
+    applied++;
   }
 }
 function undoShared(b: SyncBuffer) {
-  const tree = b.sync.tree, from = tree.current.data.group?.from;
-  if (tree.current.parent && (from === undefined || from >= (b.hist[0]?.ver ?? b.sver + 1))) {
-    checkoutShared(b, tree.current.parent);
-    return false;
-  }
   Ed.checkRO(b);
+  const tree = b.sync.tree;
+  while (tree.current.parent && groupAvailable(b, tree.current.data.group)) {
+    if (shortSharedMove(b, { node: tree.current, undo: true })) return false;
+  }
   if (sync.state !== 'online') signal('user-error', 'No further undo information');
   spin(call({ cmd: 'undo', buf: b.id })).then(r => { Ed.message(r.error ? r.error.report : r.msg || (r.value ? 'Undo' : 'No further undo information')); Ed.scheduleRender(); });
   return false;
@@ -630,7 +725,8 @@ function redoShared(b: SyncBuffer, branch?: number) {
   const current = b.sync.tree.current;
   const node = branch === undefined ? current.preferred : current.children[branch - 1];
   if (!node) return signal('user-error', branch === undefined ? 'Already at newest change' : 'No such redo branch');
-  checkoutShared(b, node);
+  Ed.checkRO(b);
+  shortSharedMove(b, { node, undo: false });
   return false;
 }
 H.undoShared = undoShared as (b: EdBuffer) => unknown;
@@ -639,18 +735,13 @@ globalThis.EdSharedHistory = {
   nodes: b => (b as SyncBuffer).sync.tree.nodes(),
   current: b => (b as SyncBuffer).sync.tree.current.id,
   async text(buffer, id) {
-    const b = buffer as SyncBuffer, moves = sharedMoves(b, b.sync.tree.get(id));
+    const b = buffer as SyncBuffer, moves = sharedMoves(b.sync.tree, id);
     if (!moves.length) return b.text;
-    const plan = planShared(b, moves, true);
-    for (let i = 0; i < moves.length; i++) {
-      const { promise, resolve } = Promise.withResolvers<void>();
-      setTimeout(resolve, 0);
-      await promise;
-      plan.step(i);
-    }
+    const plan = planShared(b, moves);
+    await planSharedRoute(plan, moves.length);
     return plan.text;
   },
-  checkout(buffer, id) { const b = buffer as SyncBuffer; checkoutShared(b, b.sync.tree.get(id)); },
+  checkout: (buffer, id, abort) => checkoutShared(buffer as SyncBuffer, id, abort),
 };
 
 /* ---------- meta, anchors (R9.12), presence (R9.13) ---------- */
@@ -854,7 +945,7 @@ function onError(msg: SyncErrorMsg) {
   }
   switch (code) {
     case 'bad_edit':
-      if (b) { Ed.message(`${b.name}: the server refused an edit (${msg.msg}); reloading`); if (b.inflight && b.inflight.seq === msg.seq) { offlineCopy(b, 'the server refused the edit'); b.inflight = null; b.queue = []; } reopen(b, 'bad_edit'); }
+      if (b) { Ed.message(`${b.name}: the server refused an edit (${msg.msg}); reloading`); if (b.inflight && b.inflight.seq === msg.seq) { offlineCopy(b, 'the server refused the edit'); discardPending(b); } reopen(b, 'bad_edit'); }
       break;
     case 'stale_base':
       if (b) { Ed.message(`${b.name}: your edits were made against a version edwind no longer has`); divergence(b, 'stale base'); }

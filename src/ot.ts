@@ -16,6 +16,7 @@
 
 /* A group of batches: its frame's cid and its undo group. */
 type OTGroup = { cid: unknown; g: unknown };
+interface OTUndo { op: EdTextOperation; partial: boolean }
 interface OTWalk { out: EdOTBatch[]; texts: string[]; text: string; pending: EdTextOperation; partial: boolean }
 
 class OTError extends Error {
@@ -261,20 +262,47 @@ const inGroup = (b: EdOTBatch, g: OTGroup | null) => !!g && b.cid === g.cid && !
    group whose batches all lie inside the walk cancels with them, so undoing one's own batches in reverse
    order is exact, as linear undo is; an undo of a group that started before the walk is an ordinary batch.
    partial is true when another batch deleted text the undo would delete, so the undo shrank. */
-function reduceSeq(items: EdOTBatch[], T: string, skip: OTGroup | null): OTWalk {
+function* reduceSeq(items: EdOTBatch[], T: string, skip: OTGroup, first: number, sliced: boolean): Generator<void, OTWalk> {
   /* Cancel the complete undo pairs first, so the group's inverse never meets a batch that a later batch
      undoes again (the delete would shrink and never grow back). */
-  if (skip) items = walk(items, T, null).out;
-  return walk(items, T, skip);
+  const normalized = yield* walk(items, T, null, first, sliced);
+  return yield* walk(normalized.out, T, skip, 0, sliced);
 }
-function walk(items: EdOTBatch[], T: string, skip: OTGroup | null): OTWalk {
+const UNDO_OP_CHUNK = 64;
+/* The foreground planner normally yields between history batches. Large batches also yield
+   between subsets of their primitive operations. Each compose/transform is still atomic. */
+function* undoApply(text: string, ops: EdOTOp[], reverse: boolean): Generator<void, string> {
+  for (let i = 0; i < ops.length; i++) {
+    if (i && i % UNDO_OP_CHUNK === 0) yield;
+    if (reverse) {
+      const [p, del, ins] = ops[ops.length - 1 - i];
+      text = applyOp(text, [p, ins, del]);
+    } else text = applyOp(text, ops[i]);
+  }
+  return text;
+}
+function* undoOperation(ops: EdOTOp[], len: number, reverse: boolean): Generator<void, EdTextOperation> {
+  let op: EdTextOperation | undefined;
+  for (let i = 0; i < ops.length; i += UNDO_OP_CHUNK) {
+    if (i) yield;
+    const next = reverse
+      ? invert(ops.slice(Math.max(0, ops.length - i - UNDO_OP_CHUNK), ops.length - i))
+      : ops.slice(i, i + UNDO_OP_CHUNK);
+    const chunk = fromOps(next, op ? op.targetLen : len);
+    op = op ? compose(op, chunk) : chunk;
+  }
+  return op || retain(Op(), len);
+}
+function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: number, sliced: boolean): Generator<void, OTWalk> {
   const out: EdOTBatch[] = [], texts: string[] = [];
-  let real = String(T), red = real, pending: EdTextOperation | null = null, partial = false;
-  for (const b of items) {
-    const op = fromOps(b.ops, real.length);
-    const after = apply(real, b.ops);
+  let real = T, red = real, pending: EdTextOperation | null = null, partial = false;
+  for (let i = first; i < items.length; i++) {
+    if (sliced) yield;
+    const b = items[i];
+    const large = sliced && b.ops.length > UNDO_OP_CHUNK;
+    const after = large ? yield* undoApply(real, b.ops, false) : apply(real, b.ops);
     if (inGroup(b, skip)) {
-      const inv = fromOps(invert(b.ops), after.length);
+      const inv = large ? yield* undoOperation(b.ops, after.length, true) : fromOps(invert(b.ops), after.length);
       pending = pending ? compose(inv, pending) : inv;
       real = after; continue;
     }
@@ -282,22 +310,28 @@ function walk(items: EdOTBatch[], T: string, skip: OTGroup | null): OTWalk {
     /* An undo of a group whose batches all lie in out cancels with them: the real text after it is the
        reduced text without that group. Only the first pass (no skip, so pending is null) meets these. */
     if (!pending && b.undo && b.undo.of !== undefined) {
-      const g = { cid: b.undo.ofCid || b.cid, g: b.undo.of };
+      const g = { cid: b.undo.ofCid === undefined ? b.cid : b.undo.ofCid, g: b.undo.of };
       const j = out.findIndex(x => inGroup(x, g));
       if (j >= 0) {
-        const r = reduceSeq(out.slice(j), texts[j], g);
-        out.splice(j, out.length - j, ...r.out); texts.splice(j, texts.length - j, ...r.texts);
+        const r = yield* reduceSeq(out, texts[j], g, j, sliced);
+        out.length = texts.length = j;
+        for (let k = 0; k < r.out.length; k++) {
+          if (sliced && k && k % UNDO_OP_CHUNK === 0) yield;
+          out.push(r.out[k]); texts.push(r.texts[k]);
+        }
         red = r.text;
         cancelled = true;
       }
     }
     if (!cancelled) {
       if (pending) {
+        const op = large ? yield* undoOperation(b.ops, real.length, false) : fromOps(b.ops, real.length);
         const was = deletes(pending);
         const [bp, pp] = transform(op, pending);
         if (deletes(pp) < was) partial = true;
         const ops = toOps(bp, red);
-        texts.push(red); out.push({ ops, cid: b.cid, undo: b.undo }); red = apply(red, ops);
+        texts.push(red); out.push({ ops, cid: b.cid, undo: b.undo });
+        red = sliced && ops.length > UNDO_OP_CHUNK ? yield* undoApply(red, ops, false) : apply(red, ops);
         pending = pp;
       } else { texts.push(red); out.push({ ops: b.ops, cid: b.cid, undo: b.undo }); red = after; }
     }
@@ -309,12 +343,24 @@ function walk(items: EdOTBatch[], T: string, skip: OTGroup | null): OTWalk {
 /* The undo of GROUP ({cid, g}) given HISTORY, the sequential batches [{ver, ops, cid, undo}] from the
    group's first batch to the newest one, and TEXT, the text after them: {op, partial} with op the operation
    on TEXT that undoes the group through everything sequenced after it (R6.17, R6.19). */
-function undoOps(group: OTGroup, history: EdOTBatch[], text: EdText) {
-  const r = reduceSeq(history, textBefore(text, history), group);
+function* undoSteps(group: OTGroup, history: EdOTBatch[], text: EdText, first: number, sliced = true): Generator<void, OTUndo> {
+  let before = String(text);
+  for (let i = history.length - 1; i >= first; i--) {
+    if (sliced) yield;
+    const ops = history[i].ops;
+    before = sliced && ops.length > UNDO_OP_CHUNK ? yield* undoApply(before, ops, true) : apply(before, invert(ops));
+  }
+  const r = yield* reduceSeq(history, before, group, first, sliced);
   return { op: r.pending, partial: r.partial };
 }
+function undoOps(group: OTGroup, history: EdOTBatch[], text: EdText) {
+  // With slicing disabled the very first advance finishes the walk.
+  const r = undoSteps(group, history, text, 0, false).next();
+  if (r.done) return r.value;
+  throw new Error('Synchronous undo suspended');
+}
 
-const OT = { OTError, apply, applyOp, checkOp, check, invert, delta, fromOps, toOps, applyOperation, compose, transform, transformOps, rebase, shiftMarker, killsMarker, hash, splitsPair, undoOps, textBefore, Op, retain, insert, del };
+const OT = { OTError, apply, applyOp, checkOp, check, invert, delta, fromOps, toOps, applyOperation, compose, transform, transformOps, rebase, shiftMarker, killsMarker, hash, splitsPair, undoOps, undoSteps, textBefore, Op, retain, insert, del };
 if (typeof module !== 'undefined' && module.exports) module.exports = OT;
 root.EdOT = OT;
 })(typeof globalThis !== 'undefined' ? globalThis : self);

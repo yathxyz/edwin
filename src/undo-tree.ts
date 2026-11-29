@@ -24,7 +24,7 @@ interface HistoryAccess {
   nodes(b: EdBuffer): UndoNodeInfo[];
   current(b: EdBuffer): number;
   text(b: EdBuffer, id: number): Promise<string>;
-  checkout(b: EdBuffer, id: number): void;
+  checkout(b: EdBuffer, id: number, abort?: { readonly aborted: boolean }): void | Promise<void>;
 }
 declare var EdHistory: HistoryAccess;
 declare var EdSharedHistory: HistoryAccess | undefined;

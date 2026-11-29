@@ -11,7 +11,7 @@
 //
 // Held buffers (R4.41): a thread holds every shared buffer it edits or makes current, from then until
 // its next blocking point or its end. Client edits to a held buffer wait in the sequencer; the thread's
-// own edits (Edwin's edit log, origin local) are sequenced as one batch at release, attributed to the
+// own edits (origin local) are captured at edit time and sequenced as one batch at release, attributed to the
 // thread's by (the frame's cid for a command run for a frame, R4.28). A thread that holds a buffer for
 // more than HOLD_MS of runnable time gets the timeout condition. A server-made batch (applyBatch) or a
 // second thread editing a held buffer first flushes the holder's pending edits as a batch, so the
@@ -64,8 +64,8 @@ export interface PendingAsk { resolve: (v: unknown) => void; reject: (e: unknown
 /* A wait queue entry of a mutex or mailbox (install's awaitTurn). */
 export interface Waiter { wake: ((v: true) => void) | null }
 export interface MutexLike { name: string | null; owner: Thread | null; waiters: Waiter[] }
-/* A buffer held by a thread (R4.41): edits past FROM are its own, sequenced at release. */
-export interface Hold { thread: Thread; from: number }
+/* A buffer held by a thread (R4.41): capture independently of the bounded redisplay log. */
+export interface Hold { thread: Thread; ops: Op[] }
 export interface ThreadInfo { id: number; name: string; kind: ThreadKind; state: ThreadStateName; waiting: string | null; client: string | null; rid: string | null; runnableMs: number; remainingMs: number | null; held: string[]; startedAt: number }
 export interface Timer { id: symbol; fn: SchemeValue; args: SchemeValue[]; repeat: number | boolean | null | undefined; idle: boolean; handle: NodeJS.Timeout | null; fired: boolean; label: string; secs?: number; __print(): string }
 export interface TimerObject { __print(): string; id: symbol; timer: Timer }
@@ -311,18 +311,18 @@ export class Scheduler {
   }
 
   /* ---------- held buffers (R4.41) ---------- */
-  hold(t: Thread, sb: SBuf, from: number = sb.ed.ver): void {
+  hold(t: Thread, sb: SBuf): Hold {
     if (sb.hold && sb.hold.thread !== t) this.flush(sb);
-    if (!sb.hold) { sb.hold = { thread: t, from }; }
+    if (!sb.hold) sb.hold = { thread: t, ops: [] };
     if (!t.held.has(sb)) { if (!t.held.size) t.holdSince = t.runnableMs; t.held.add(sb); }
+    return sb.hold;
   }
   /* Sequence the holder's pending edits of SB as one batch (nothing if there are none). */
   flush(sb: SBuf): Promise<unknown> | null {
     const h = sb.hold; if (!h) return null;
-    const b = sb.ed, ops: Op[] = [];
-    for (const e of b.log) if (e.v > h.from && e.o === 'local') ops.push([e.pos, e.del, e.ins]);
-    h.from = b.ver;
+    const { ops } = h;
     if (!ops.length) return null;
+    h.ops = [];
     const seq = this.server.buffers.seq;
     const entry = seq.recordApplied(sb, ops, h.thread.by);
     /* The promise settles when the batch is on disk (or rolled back): null, or the commit's error. */
@@ -611,15 +611,13 @@ export async function install(server: Server): Promise<void> {
   };
   /* Held buffers: a local edit from a thread, or making a shared buffer current, holds it. */
   const prevEdited = Ed.hooks.edited;
-  Ed.hooks.edited = (b: EdBuffer) => {
-    if (prevEdited) prevEdited(b);
+  Ed.hooks.edited = (b: EdBuffer, entry: { pos: number; del: string; ins: string }) => {
+    if (prevEdited) prevEdited(b, entry);
     const t = sched.current;
     if (!t || E.editOrigin !== 'local') return;
     const sb = server.buffers.ofEd(b);
-    if (sb && !sb.special) sched.hold(t, sb, b.ver - 1); // the edit is logged already
+    if (sb && !sb.special) sched.hold(t, sb).ops.push([entry.pos, entry.del, entry.ins]);
   };
-  const prevFloor = Ed.hooks.logFloor;
-  Ed.hooks.logFloor = (b: EdBuffer) => { const own = prevFloor ? prevFloor(b) : Infinity; const sb = server.buffers.ofEd(b); return sb && sb.hold ? Math.min(own, sb.hold.from) : own; };
   const holdCurrent = () => { const t = sched.current; if (t) sched.holdCurrent(t); };
   for (const nm of ['set-buffer', 'switch-to-buffer']) { const f = L.fnOrNull(S.intern(nm)); if (f) { const inner = f; const wrapped = (args: SchemeValue[]) => { const r = inner(args); holdCurrent(); return r; }; Object.assign(wrapped, { procName: inner.procName, doc: inner.doc, params: inner.params, interactive: inner.interactive, where: inner.where }); S.gdef(nm, wrapped); } }
   const wcb = L.fnOrNull(S.intern('%with-current-buffer'));

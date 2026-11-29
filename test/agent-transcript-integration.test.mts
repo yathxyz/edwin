@@ -304,12 +304,14 @@ test('AS-C3/C4/C9: long tool journal folds, assistant stays open, live OT preser
   connected = true;
   await until(() => Ed.sync.state === 'online' && b.meta.locals.agentSession.head === s.acp.headSeq);
   b.pt = b.meta.locals.agentSession.spans.find((x: { kind: string }) => x.kind === 'tool').start;
-  Ed.feedKey('TAB'); await Ed.whenIdle(); assert.equal(b.folds.length, 1199, 'replay reinstalled versioned structure');
+  Ed.feedKey('TAB'); await Ed.whenIdle(); assert.equal(b.folds.length, 1199, 'reconnect reinstalled versioned structure');
+  const reconnectedUndo = history.nodes(b);
+  assert.equal(reconnectedUndo.length, undo.length, 'the read-only snapshot does not acquire undo groups');
   const large = 'x'.repeat(3 * 1024 * 1024) + 'large-output-end';
   hub.append('long', { e: 'update', update: { sessionUpdate: 'tool_call', toolCallId: 'large', title: 'Large live output', status: 'completed', rawOutput: large } });
   await until(() => b.meta.locals.agentSession.head === s.acp.headSeq);
   assert.equal(Ed.sync.state, 'online'); assert.match(b.text, /EVENT CONTENT TRUNCATED/); assert.ok(!b.text.includes('large-output-end'));
-  assert.deepEqual(history.nodes(b), undo);
+  assert.deepEqual(history.nodes(b), reconnectedUndo);
   t.diagnostic(`Journal smoke: initial 1201 events opened in ${elapsed.toFixed(1)} ms; final ${events.length} events, ${Buffer.byteLength(b.text)} bytes, ${b.folds.length} folds; 3 MiB live output visibly bounded without reconnect.`);
   const fixture = transcriptFixture();
   hub.truncated = true;

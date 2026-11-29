@@ -5,10 +5,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProtoError, CHUNK } from './proto.mts';
 import { PathError, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
 import { readText, saveAtomic, writeAtomic, fsyncDir, sha256, diskState, FileError, BIG } from './files.mts';
-import { Journal, readJournal, healTail, header as journalHeader, Index, randomId, jidPath, SNAP_NEW } from './journal.mts';
+import { Journal, readJournal, healTail, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
 import { Sequencer } from './sequencer.mts';
 import { BufferHistory } from './buffer-history.mts';
 import { Watcher, diffOps, merge3 } from './watch.mts';
@@ -20,7 +21,7 @@ import type { Client } from './session.mts';
 import type { Hold } from './threads.mts';
 import type { By, Meta, Op, Undo } from './proto.mts';
 import type { DiskState, Eol, TextFile } from './files.mts';
-import type { IndexEntry, JournalLine, MovedRecord } from './journal.mts';
+import type { IndexEntry, MovedRecord } from './journal.mts';
 import type { Anchor } from './anchors.mts';
 
 const require = createRequire(import.meta.url);
@@ -35,9 +36,9 @@ const DISK_BY: By = { kind: 'disk' };
 const crashPoint = (name: string): void => { if (process.env.EDWIND_FAULT === name) process.kill(process.pid, 'SIGKILL'); };
 /* The new snapshot of a compaction becomes the snapshot (an atomic rename). A failure is logged: SNAP_NEW still
    matches the journal, and the next reload tries it. */
-function promoteSnap(next: string, snap: string, log: Log, buf: string): void {
-  try { fs.renameSync(next, snap); fsyncDir(path.dirname(snap)); }
-  catch (e) { log.error('compact', { buf, snapshot: e.code || e.message }); }
+function promoteSnap(next: string, snap: string, log: Log, buf: string): boolean {
+  try { fs.renameSync(next, snap); fsyncDir(path.dirname(snap)); return true; }
+  catch (e) { log.error('compact', { buf, snapshot: e.code || e.message }); return false; }
 }
 const SERVER_BY: By = { kind: 'server' };
 /* The refusal of a destination in, on or above a refused path, in words a client can show as they are. */
@@ -143,12 +144,16 @@ export interface OpenOptions { rid?: string; since?: number; create?: boolean }
 export interface VisitInfo { buf: string; readOnly: string | false }
 export interface RenameResult { ok: true; src: string; dst: string; from: string; to: string; dir?: true }
 export interface UndoResult { ver: number; partial: boolean; of: string | number; by: By }
+interface CompactionJob { recover: boolean; done: Promise<void> }
 
 export class Buffers {
   declare Ed: Edwin; declare auth: Authority; declare stateDir: string; declare log: Log;
   declare byId: Map<string, SBuf>; declare byJid: Map<string, SBuf>;
   declare index: Index; declare seq: Sequencer; declare watcher: Watcher;
-  declare moved: Map<string, MovedRecord>; declare compacting: Set<SBuf>;
+  declare moved: Map<string, MovedRecord>;
+  private compacting = new Map<SBuf, CompactionJob>();
+  private compactionQueue = Promise.resolve();
+  private stoppingCompaction = false;
   declare hooks: BufferHooks; declare listeners: Map<keyof BufferEvents, Listener[]>;
   constructor({ Ed, auth, stateDir, log }: BuffersInit) {
     this.Ed = Ed; this.auth = auth; this.stateDir = stateDir; this.log = log;
@@ -161,7 +166,6 @@ export class Buffers {
        ids under it. */
     this.moved = this.index.moved;
     this.pruneMoved();
-    this.compacting = new Set();
     this.hooks = { killed: null, afterBatch: null };
     /* Listeners of the E2 modules: on('afterBatch', (sb, entry) => …), on('killed', sb => …),
        on('created', sb => …), on('saved', sb => …), on('renamed', (fromReal, toReal) => …). */
@@ -277,6 +281,7 @@ export class Buffers {
     sb.lastOpen = e?.lastOpen || Date.now();
     this.index.set(sb.indexEntry());
     if (bad) { sb.setReadOnly(`journal replay failed: ${bad}`); this.log.error('reload', { buf: id, error: bad }); return sb; }
+    if (file) this.markOutsideWriteRoots(sb);
     /* The file may have changed while edwind was down. */
     if (file) { this.watcher.add(sb); this.watcher.check(sb); }
     this.log.info('reload', { buf: id, ver: sb.ver, batches: batches.length });
@@ -307,7 +312,7 @@ export class Buffers {
   startJournal(sb: SBuf): void {
     const jfile = jidPath(this.stateDir, sb.jid, '.jsonl');
     const text = sb.text, stamp = { at: Date.now(), by: null };
-    sb.journal = Journal.create(jfile, journalHeader({ jid: sb.jid, id: sb.id, name: sb.name, file: sb.file, mode: sb.ed.mode, baseVer: sb.ver, baseText: text, stamp }), []);
+    sb.journal = Journal.create(jfile, journalHeader({ jid: sb.jid, id: sb.id, name: sb.name, file: sb.file, mode: sb.ed.mode, baseVer: sb.ver, baseText: text, stamp }));
     writeAtomic(jidPath(this.stateDir, sb.jid, '.snap'), text);
     sb.history.start(sb.ver, text, stamp);
     this.writeSaved(sb);
@@ -370,9 +375,37 @@ export class Buffers {
     if (r.big) { nb.big = true; nb.readOnly = `file larger than ${BIG >> 20} MiB: read-only`; nb.ed.readOnly = true; }
     else this.startJournal(nb);
     this.watcher.add(nb);
-    try { this.auth.checkWrite(p.real); } catch (e) { if (!nb.readOnly) { nb.readOnly = 'outside the writable paths'; nb.ed.readOnly = true; } }
+    this.markOutsideWriteRoots(nb);
     this.log.info('open', { buf: canon, bytes: r.bytes, eol: r.eol });
     return nb;
+  }
+
+  private markOutsideWriteRoots(sb: SBuf): void {
+    if (!sb.file || sb.readOnly) return;
+    try { this.auth.checkWrite(sb.file); }
+    catch { sb.setReadOnly('outside the writable paths'); }
+  }
+
+  checkHistoryWrite(sb: SBuf): void {
+    if (sb.readOnly) throw new ProtoError('read_only', sb.readOnly);
+    if (sb.file) try {
+      // An originally writable path can now resolve outside the roots, or alias a guarded file.
+      this.auth.checkWrite(sb.file);
+      const p = this.auth.parseId(sb.file);
+      if (p.kind !== 'file') throw new Error('not a file');
+      this.auth.checkWrite(p.real);
+      this.auth.agent?.checkNamed(sb.file);
+      this.auth.agent?.checkNamed(p.real);
+    } catch (e) { throw new ProtoError('refused_path', e.message); }
+  }
+
+  private mayReplay(sb: SBuf, since: number): boolean {
+    if (since === sb.ver) return true; // no historical operations to send
+    try { this.checkHistoryWrite(sb); return true; }
+    catch (e) {
+      if (e instanceof ProtoError) return false; // a reader can still receive the current snapshot
+      throw e;
+    }
   }
 
   /* ---------- open / close (§7.3) ---------- */
@@ -389,7 +422,7 @@ export class Buffers {
     }
     sb.clients.add(client); client.buffers.add(sb);
     sb.lastOpen = Date.now();
-    if (since !== undefined && since <= sb.ver && this.seq.inHistory(sb, since)) {
+    if (since !== undefined && this.seq.inHistory(sb, since) && this.mayReplay(sb, since)) {
       this.seq.replay(client, sb, since);
       if (sb.replayMeta) client.send({ t: 'meta', buf: sb.id, ...sb.meta() });
     } else {
@@ -424,7 +457,10 @@ export class Buffers {
   afterBatch(sb: SBuf, entry: HistEntry): void { if (this.hooks.afterBatch) this.hooks.afterBatch(sb, entry); this.emit('afterBatch', sb, entry); }
   on<K extends keyof BufferEvents>(event: K, fn: (...args: BufferEvents[K]) => void): () => void { let l = this.listeners.get(event); if (!l) { l = []; this.listeners.set(event, l); } l.push(fn); return () => { const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); }; }
   emit<K extends keyof BufferEvents>(event: K, ...args: BufferEvents[K]): void { const l = this.listeners.get(event); if (l) for (const fn of l) { try { fn(...args); } catch (e) { this.log.error('listener', { event, error: e.stack || e.message }); } } }
-  compactSoon(sb: SBuf): void { if (this.compacting.has(sb)) return; this.compacting.add(sb); setTimeout(() => { this.compacting.delete(sb); this.compact(sb).catch(e => this.log.error('compact', { buf: sb.id, error: e.message })); }, 0); }
+  compactSoon(sb: SBuf): void {
+    if (this.compacting.has(sb)) return;
+    this.compact(sb, false).catch(e => this.log.error('compact', { buf: sb.id, error: e.message }));
+  }
 
   /* ---------- save / revert (§8.3) ---------- */
   async save(sb: SBuf): Promise<{ buf: string; ver: number; saved: true }> {
@@ -437,7 +473,6 @@ export class Buffers {
     catch (e) { this.log.error('save', { buf: sb.id, error: e.code || e.message }); throw new ProtoError('refused_path', `save failed: ${e.code || e.message}`); }
     sb.savedText = text; sb.savedHash = r.hash; sb.savedVer = ver; sb.disk = diskState(r.stat);
     if (sb.diskChanged) sb.setDiskChanged(null);
-    if (sb.readOnly && typeof sb.readOnly === 'string' && sb.readOnly.startsWith('journal write failed')) sb.setReadOnly(false);
     this.writeSaved(sb);
     this.log.info('save', { buf: sb.id, bytes: r.bytes, ver });
     this.sendMeta(sb);
@@ -610,28 +645,75 @@ export class Buffers {
   fileExists(id: string): boolean { try { const p = this.auth.parseId(id); return p.kind === 'file' && p.exists; } catch (e) { return false; } }
 
   /* ---------- journal compaction (R8.5) ---------- */
-  async compact(sb: SBuf): Promise<void> {
+  compact(sb: SBuf, recover = true): Promise<void> {
+    if (this.stoppingCompaction) return Promise.resolve();
+    const current = this.compacting.get(sb);
+    if (current) { current.recover ||= recover; return current.done; }
+    // Deduplicate saves and automatic attempts on the same buffer, and stage only one buffer at once.
+    const job: CompactionJob = {
+      recover,
+      done: this.compactionQueue.then(async () => {
+        if (this.stoppingCompaction) return;
+        await nextTurn();
+        await this.compactNow(sb, job);
+      })
+        .finally(() => { this.compacting.delete(sb); }),
+    };
+    this.compacting.set(sb, job);
+    this.compactionQueue = job.done.catch(() => { /* the caller reports the error */ });
+    return job.done;
+  }
+
+  private async compactNow(sb: SBuf, job: CompactionJob): Promise<void> {
     const journal = sb.journal;
-    if (!journal || sb.big || !sb.history.available) return;
-    do {
-      await journal.drain();
-      if (sb.journal !== journal || this.byJid.get(sb.jid) !== sb) return;
-    } while (sb.history.entries.get(sb.ver)?.pending);
-    /* The oldest retained version advances as durable batches age out; no reverse replay here. */
-    const base = sb.history.oldest, baseText = sb.history.baseText()!;
-    /* The new snapshot goes beside the old one (SNAP_NEW) until the new journal is in place, so a kill at any step
-       leaves a journal whose base one of the two matches; reloadOne and --check try both. */
+    if (!journal || sb.big || !sb.history.available || (journal.failed && !job.recover)) return;
+    if (typeof sb.readOnly === 'string' && sb.readOnly.startsWith('journal replay failed:')) return;
+    const live = () => !this.stoppingCompaction && !journal.closed && sb.journal === journal && this.byJid.get(sb.jid) === sb;
+    if (!live()) return;
+    // No drain is needed: the retained base is durable and journal.bytes stops at a synced line
+    // boundary. The pending group stays with its writer throughout compaction.
+    const base = sb.history.oldest;
+    const through = journal.bytes, prefixLines = journal.lines;
     const snap = jidPath(this.stateDir, sb.jid, '.snap'), next = jidPath(this.stateDir, sb.jid, SNAP_NEW);
-    writeAtomic(next, baseText);
-    crashPoint('kill-compact-snap');
-    journal.close();
-    const lines: JournalLine[] = Array.from(sb.history.entries.values(), b =>
-      ({ t: 'b' as const, ver: b.ver, cid: b.cid, seq: b.seq, by: b.by, ops: b.ops, undo: b.undo, at: b.at }));
-    if (sb.anchors.length) lines.push(anchorsRecord(sb));
-    sb.journal = Journal.create(journal.file, journalHeader({ jid: sb.jid, id: sb.id, name: sb.name, file: sb.file, mode: sb.ed.mode, baseVer: base.ver, baseText, stamp: base }), lines);
-    crashPoint('kill-compact-journal');
-    promoteSnap(next, snap, this.log, sb.id);
-    this.index.set(sb.indexEntry());
+    const dir = path.dirname(snap), snapshot = path.join(dir, '.snap.compact'), staged = path.join(dir, '.jsonl.compact');
+    try {
+      const prepared = await stageCompaction({
+        source: journal.file, through, snapshot, stagedJournal: staged, nextSnapshot: next,
+        header: { t: 'hdr', format: FORMAT, jid: sb.jid, id: sb.id, name: sb.name, file: sb.file, mode: sb.ed.mode, base },
+        // A head checkpoint can supersede the prefix's anchor record only if all of it is durable.
+        anchors: !journal.pending.length && !sb.history.entries.get(sb.ver)?.pending ? anchorsRecord(sb) : undefined,
+      }, sb.history.baseChunks()!);
+      // Copy only durable appends that weren't in the prefix, including moves and anchor checkpoints.
+      // If they keep outpacing asynchronous catch-up, leave the original journal intact.
+      let copied = through;
+      for (let attempts = 0; live() && copied < journal.bytes && attempts < 4; attempts++) {
+        const end = journal.bytes;
+        await appendCompactionTail(journal.file, staged, copied, end);
+        copied = end;
+      }
+      if (!live() || (journal.failed && !job.recover)) return;
+      if (copied !== journal.bytes) { journal.deferCompaction(); return; }
+
+      // No awaits or tail writes past this point. Publish .snap.new first and keep the old .snap
+      // until the journal rename is durable, so either journal always has its matching snapshot.
+      if (prepared.promotePrevious && !promoteSnap(next, snap, this.log, sb.id)) return;
+      fs.renameSync(snapshot, next);
+      fsyncDir(dir);
+      crashPoint('kill-compact-snap');
+      journal.installCompaction(staged, prepared.bytes + copied - through, prepared.lines + journal.lines - prefixLines);
+      fsyncDir(dir);
+      crashPoint('kill-compact-journal');
+      promoteSnap(next, snap, this.log, sb.id);
+      if (job.recover && typeof sb.readOnly === 'string' && sb.readOnly.startsWith('journal write failed:')) sb.setReadOnly(false);
+      this.index.set(sb.indexEntry());
+    } catch (e) {
+      if (live()) {
+        if (!job.recover) journal.deferCompaction();
+        throw e;
+      }
+    } finally {
+      await Promise.allSettled([fs.promises.rm(snapshot, { force: true }), fs.promises.rm(staged, { force: true })]);
+    }
   }
 
   /* ---------- kill (R6.3) ---------- */
@@ -663,7 +745,10 @@ export class Buffers {
   async undoWhere(sb: SBuf, pick: (b: HistEntry) => unknown, by: By, { cid = null, seq = null }: { cid?: string | null; seq?: number | null } = {}): Promise<UndoResult | null> {
     const entries = sb.history.entries;
     const undone = new Set<string>();
-    for (const b of entries.values()) if (b.undo?.of !== undefined) undone.add(`${b.undo.ofCid || b.cid}:${b.undo.of}`);
+    for (const b of entries.values()) if (b.undo?.of !== undefined) {
+      const cid = b.undo.ofCid === undefined ? b.cid : b.undo.ofCid;
+      undone.add(`${cid}:${b.undo.of}`);
+    }
     let g: HistEntry | undefined;
     for (let ver = sb.ver; ver > sb.history.oldest.ver; ver--) {
       const b = entries.get(ver)!;
@@ -681,7 +766,10 @@ export class Buffers {
 
   async shutdown(): Promise<void> {
     this.watcher.close();
-    for (const sb of this.all()) { if (sb.autosave) { clearTimeout(sb.autosave); sb.autosave = null; } if (sb.journal) { await sb.journal.drain(); sb.journal.close(); } }
+    this.stoppingCompaction = true;
+    for (const sb of this.all()) if (sb.autosave) { clearTimeout(sb.autosave); sb.autosave = null; }
+    await this.compactionQueue;
+    for (const sb of this.all()) if (sb.journal) { await sb.journal.drain(); sb.journal.close(); }
     this.index.write();
   }
 }

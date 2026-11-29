@@ -409,8 +409,56 @@ test('replica undo keeps both redo branches and transforms either through other 
   await keys('C-r'); await settled(b); assert.equal(b.text, 'PQbase!\n');
   await keys('u'); await settled(b);
   L.call('undo-redo', [1]); await settled(b); assert.equal(b.text, 'XYbase!\n');
-  history.checkout(b, children[1].id); await settled(b);
+  await history.checkout(b, children[1].id); await settled(b);
   assert.equal(await serverText(id), 'PQbase!\n');
+});
+
+test('undoing the journal restore cancels the durable restore group for daemon undo', async () => {
+  const id = note('restore-identity.txt', '');
+  const b = await sync.open(id); show(b);
+  await type('ix'); await keys('ESC'); await settled(b);
+  const preview = await sync.call({ cmd: 'buffer-history', buf: id, args: [{ action: 'inspect', version: 0 }] });
+  assert.equal(preview.error, undefined);
+  const { version, latest, incarnation } = preview.value;
+  const restored = await sync.call({ cmd: 'buffer-history', buf: id, args: [{ action: 'restore', version, latest, incarnation }] });
+  assert.equal(restored.error, undefined);
+  assert.equal(b.text, '');
+  await keys('u'); await settled(b);
+  assert.equal(b.text, 'x');
+  const undo = await sync.call({ cmd: 'undo-global', buf: id });
+  assert.equal(undo.error, undefined);
+  assert.equal(await serverText(id), '', 'global undo takes the original insertion, not the canceled restore');
+});
+
+test('reconnect replays an own restore as edits without discarding branches or pending typing', { timeout: 20000 }, async t => {
+  const id = note('restore-reconnect.txt', '');
+  const b = await sync.open(id); show(b);
+  await type('ix'); await keys('ESC'); await settled(b);
+  const history = (globalThis as typeof globalThis & { EdHistory: EdwinCore }).EdHistory;
+  const first = history.current(b);
+  const preview = await sync.call({ cmd: 'buffer-history', buf: id, args: [{ action: 'inspect', version: 0 }] });
+  assert.equal(preview.error, undefined);
+  const { version, latest, incarnation } = preview.value;
+  const sock: FakeSocket = sync.sock, receive = sock.onmessage!;
+  const cut = Promise.withResolvers<void>();
+  sock.onmessage = event => {
+    const msg = JSON.parse(event.data);
+    if (msg.t !== 'edits' || msg.buf !== id || msg.ver !== latest + 1) { receive(event); return; }
+    sock.close();
+    cut.resolve();
+  };
+  t.after(() => { sock.onmessage = receive; });
+  const restore = sync.call({ cmd: 'buffer-history', buf: id, args: [{ action: 'restore', version, latest, incarnation }] });
+  await cut.promise;
+  await until(() => sync.state !== 'online', 'connection cut during restore');
+  await type('Ay'); await keys('ESC');
+  await restore;
+  await until(() => sync.state === 'online' && b.sver > latest + 1, 'restore and pending typing replayed');
+  await settled(b);
+  assert.equal(b.text, 'y');
+  assert.equal(await serverText(id), 'y');
+  assert.ok(history.nodes(b).some((n: { id: number }) => n.id === first));
+  assert.ok(!E.buffers.some((buf: EdwinCore) => buf.name.startsWith(`${b.name}~offline-`)));
 });
 
 test('R7.16 reconnect after edwind restarts: the unacknowledged batch is resent and nothing is lost', async () => {

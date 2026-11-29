@@ -81,7 +81,14 @@ in
 {
   # Edwin's editing core in Node with no browser and no page stand-ins (step E0 of the edwind plan).
   edwin-headless = suite "headless" [ "headless.test.mts" ];
-  edwin-history = suite "history" [ "undo-tree.test.mts" "history-view.test.mts" "journal-history.test.mts" ];
+  edwin-history = suite "history" [
+    "undo-tree.test.mts"
+    "history-view.test.mts"
+    "journal-history.test.mts"
+    "history-compaction-review.test.mts"
+    "history-diff-review.test.mts"
+    "shared-history-review.test.mts"
+  ];
 
   # Native module fixtures and worker lifecycle regressions need V8, not the GUI or PTY suite.
   edwin-native-modules = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin.overrideAttrs {

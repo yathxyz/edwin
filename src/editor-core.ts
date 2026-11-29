@@ -49,7 +49,7 @@ const Store = {
 };
 
 /* ---------- buffers ---------- */
-interface Buffer extends EdBuffer { _mark: EdMarker; _marks: Map<string, EdMarker>; _jumps: EdMarker[]; _lv: number; _history?: LocalHistory }
+interface Buffer extends EdBuffer { _mark: EdMarker; _marks: Map<string, EdMarker>; _jumps: EdMarker[]; _lv: number; _history?: LocalHistory; _logUnits: number }
 class Buffer {
   declare static count: number | undefined;
   constructor(name: string) {
@@ -57,6 +57,7 @@ class Buffer {
     /* The text lives in a rope; every change is logged as a delta (VER, POS, DEL, INS) so caches,
        undo and the worker mirrors can follow it without keeping copies of the whole text. */
     this.rope = new globalThis.Rope(''); this.ver = 0; this.log = []; this.pin = Infinity;
+    this._logUnits = 0;
     /* Markers (R6.11): every position that must follow edits, in one set that shiftMarkers moves.
        Plain { pos } objects in it (temps) are before markers. Point is an after marker, kept as a number. */
     this.markers = new Set(); this.temps = this.markers;
@@ -561,32 +562,52 @@ function checkRO(b: EdBuffer) { if (b.readOnly && !E.inhibitRO && !(L.get('inhib
    Each change appends { v, pos, del, ins, len, o }: at POS, DEL was replaced by INS, leaving a text of
    LEN characters at version V; O is the edit's origin. Caches and the worker mirrors use this log;
    the undo tree owns its own references to recorded deltas. */
-function logEdit(b: EdBuffer, pos: number, del: string, ins: string) {
-  const log = b.log;
-  log.push({ v: ++b.ver, pos, del, ins, len: b.rope.length, o: E.editOrigin });
-  if (log.length > 512 && (log.length & 127) === 0) trimLog(b);
+const LOG_UNITS = 4 * 1024 * 1024, LOG_EDITS = 4096;
+function clearEditLog(b: EdBuffer) {
+  b.log.length = 0;
+  (b as Buffer)._logUnits = 0;
+}
+function logEdit(b: Buffer, pos: number, del: string, ins: string) {
+  const log = b.log, entry: EdLogEntry = { v: ++b.ver, pos, del, ins, len: b.rope.length, o: E.editOrigin };
+  const units = del.length + ins.length;
+  if (units > LOG_UNITS) clearEditLog(b);
+  else {
+    log.push(entry);
+    b._logUnits += units;
+    if (b._logUnits > LOG_UNITS || log.length > LOG_EDITS) {
+      // Keep a contiguous suffix; caches with an older revision already rebuild on a log gap.
+      const target = Math.max(units, LOG_UNITS * 3 / 4);
+      let k = log.length > LOG_EDITS ? log.length - LOG_EDITS * 3 / 4 : 0;
+      for (let i = 0; i < k; i++) b._logUnits -= log[i].del.length + log[i].ins.length;
+      while (b._logUnits > target) { const e = log[k++]; b._logUnits -= e.del.length + e.ins.length; }
+      log.splice(0, k);
+    } else if (log.length > 512 && (log.length & 127) === 0) trimLog(b);
+  }
   // Owner offsets describe exactly one version of the text. Mode folds still follow the edit.
   if (b._ownerFolds) {
     b.folds = b.folds === b._ownerFolds ? [] : b.folds?.filter(f => !f.owner);
     b._ownerFolds = undefined;
     b._foldVer = (b._foldVer || 0) + 1;
   }
-  if (hooks.edited) hooks.edited(b);
+  if (hooks.edited) hooks.edited(b, entry);
 }
-function trimLog(b: EdBuffer) {
+function trimLog(b: Buffer) {
   let min = b.ver;
   if (b.pendingUndo && b.ver - b.pendingUndo.ver <= 4096 && b.pendingUndo.ver < min) min = b.pendingUndo.ver;
   if (b.pin < min) min = b.pin;
   if (b._lv! >= 0 && b._lv! < min && b.ver - b._lv! < 4096) min = b._lv!;
   if (hooks.logFloor) min = Math.min(min, hooks.logFloor(b));
   const log = b.log;
-  let k = 0; while (k < log.length && log[k].v <= min) k++;
+  let k = 0;
+  while (k < log.length && log[k].v <= min) {
+    const e = log[k++]; b._logUnits -= e.del.length + e.ins.length;
+  }
   if (k) log.splice(0, k);
 }
 /* Low-level change: no read-only check, no marker adjustment and no change hooks. Returns the removed text. */
 function ropeEdit(b: EdBuffer, pos: number, n: number, ins: string) {
   const removed = b.rope.splice(pos, n, ins);
-  if (removed || ins) logEdit(b, pos, removed, ins);
+  if (removed || ins) logEdit(b as Buffer, pos, removed, ins);
   return removed;
 }
 /* The one marker-shift routine (R6.11, R6.12), for a change at POS of DEL characters into INS:
@@ -711,9 +732,12 @@ function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: strin
   const hk = changeHooks();
   if (hk) runChangeHook(b, 'before-change-functions', [pos + 1, pos + n + 1]);
   let removed: string;
-  if (whole !== undefined && n + ins.length > (whole.length >> 1)) { removed = b.rope.slice(pos, pos + n); b.rope.reset(whole); if (removed || ins) logEdit(b, pos, removed, ins); }
+  if (whole !== undefined && n + ins.length > (whole.length >> 1)) { removed = b.rope.slice(pos, pos + n); b.rope.reset(whole); if (removed || ins) logEdit(b as Buffer, pos, removed, ins); }
   else removed = ropeEdit(b, pos, n, ins);
-  if (removed || ins) shiftMarkers(b, pos, removed.length, ins.length, b.log[b.log.length - 1]);
+  if (removed || ins) {
+    const entry = b.log[b.log.length - 1];
+    shiftMarkers(b, pos, removed.length, ins.length, entry?.v === b.ver ? entry : null);
+  }
   if (hk) runChangeHook(b, 'after-change-functions', [pos + 1, pos + ins.length + 1, removed.length]);
   return removed;
 }
@@ -1603,9 +1627,17 @@ function applyBackgroundEdit(b: EdBuffer, s: number, e: number, text: string) {
   b.modified = true;
   if (before) recordUndo(b, before, false);
 }
+function advanceNeutralHistory(b: EdBuffer, before: EdSnap) {
+  const h = (b as Buffer)._history;
+  if (!h || h.ver !== before.ver || h.ver === b.ver) return;
+  h.ver = b.ver;
+  if (h.savedVer === before.ver) h.savedVer = b.ver;
+}
 function flushPendingUndo(b: EdBuffer) {
   const p = b.pendingUndo; b.pendingUndo = null;
-  if (p && changedSince(b, p.ver)) recordUndo(b, p, false);
+  if (!p) return;
+  if (changedSince(b, p.ver)) recordUndo(b, p, false);
+  else advanceNeutralHistory(b, p);
 }
 function localTree(b: EdBuffer) {
   flushPendingUndo(b);
@@ -1695,7 +1727,7 @@ function finishUndo(b: EdBuffer, before: EdSnap) {
   if (changedSince(b, base.ver)) {
     const self = intern('self-insert-command');
     recordUndo(b, base, !inSession && E.thisCommand === self && E.lastCommand === self);
-  }
+  } else advanceNeutralHistory(b, base);
 }
 globalThis.EdHistory = {
   nodes: b => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.nodes(b) : localTree(b).tree.nodes()),
@@ -1705,7 +1737,7 @@ globalThis.EdHistory = {
     const { tree } = localTree(b), { ops } = localPath(tree, tree.get(id));
     return replayHistory(b.text, ops.map(({ entry: e, undo }) => undo ? [e.pos, e.ins.length, e.del] : [e.pos, e.del.length, e.ins]));
   },
-  checkout: (b, id) => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.checkout(b, id) : checkoutLocal(b, id)),
+  checkout: (b, id, abort) => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.checkout(b, id, abort) : checkoutLocal(b, id)),
 };
 
 /* ---------- the command loop ---------- */
@@ -2651,7 +2683,7 @@ globalThis.Ed = {
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   reportError, errorText, quietQuit, QUIET, feedKey, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   miniCandidates, miniMove, miniInsert, markUsed, termRegex, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
-  specCodes, callInteractively, undoStep, redoStep, clearUndo, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
+  specCodes, callInteractively, undoStep, redoStep, clearUndo, clearEditLog, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, matchSpans, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   runCallback,
 } satisfies Partial<EdApi> as unknown as EdApi;

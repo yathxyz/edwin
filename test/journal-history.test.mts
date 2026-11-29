@@ -103,7 +103,7 @@ test('history previews durable text; restore is selective, append-only and guard
   } finally { await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); }
 });
 
-test('a failed pending write is never exposed by inspect; restore respects read-only', async () => {
+test('a failed pending write revokes history access before a preview can return', async () => {
   const dir = makeDir();
   fs.writeFileSync(path.join(dir.dirs.home, NAME), firstText);
   const child = await startEdwind(dir, { env: { EDWIND_FAULT: 'enospc-journal-partial' } });
@@ -112,10 +112,70 @@ test('a failed pending write is never exposed by inspect; restore respects read-
     assert.equal((await c.open(BUF)).text, firstText);
     const saved = await inspect(c, BUF);
     const writing = c.edit(BUF, 0, [[0, '', 'in flight']]);
-    const reading = inspect(c, BUF);
+    const reading = command(c, BUF, { action: 'inspect' });
     assert.equal((await writing).code, 'read_only');
-    assert.deepEqual(await reading, saved);
+    const refused = await reading;
+    assert.equal(refused.code, 'read_only');
+    assert.equal(refused.value, undefined);
     assert.equal((await command(c, BUF, restoreRequest(saved))).code, 'read_only');
+    c.close();
+  } finally { await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); }
+});
+
+test('disk history outside writable roots cannot be read or restored before or after restart', async () => {
+  const dir = makeDir({ writablePaths: [] });
+  const file = path.join(dir.dirs.home, NAME);
+  fs.writeFileSync(file, firstText);
+  let child = await startEdwind(dir);
+  try {
+    let c = await connect(dir);
+    assert.equal((await c.open(BUF)).meta?.readOnly, 'outside the writable paths');
+    const next = file + '.external';
+    fs.writeFileSync(next, secondText);
+    fs.renameSync(next, file);
+    const disk = await c.next(m => m.t === 'edits' && m.buf === BUF && m.by?.kind === 'disk');
+    const fileLog = journal(dir), prefix = fs.readFileSync(fileLog, 'utf8');
+    assert.ok(prefix.includes('🍎'), 'the durable journal actually contains the removed text');
+    const incarnation = JSON.parse(prefix.split('\n')[0]).jid;
+    const restore = { action: 'restore', version: 0, latest: disk.ver, incarnation };
+    for (let run = 0; run < 2; run++) {
+      const denied = await command(c, BUF, { action: 'inspect', version: 0 });
+      assert.equal(denied.code, 'read_only');
+      assert.equal(denied.value, undefined);
+      assert.equal((await command(c, BUF, restore)).code, 'read_only');
+      const head = await c.open(BUF);
+      assert.equal(head.text, secondText);
+      assert.equal(head.ver, disk.ver);
+      assert.equal(head.meta?.readOnly, 'outside the writable paths');
+      const resumed = await c.open(BUF, { since: 0 });
+      assert.equal(resumed.text, secondText, 'a denied replay may return only the current snapshot');
+      assert.deepEqual(resumed.edits, []);
+      assert.equal((await c.call('undo-global', [], {}, BUF)).code, 'read_only');
+      assert.equal(fs.readFileSync(fileLog, 'utf8'), prefix);
+      c.close();
+      if (run === 0) { await stopEdwind(child); child = await startEdwind(dir); c = await connect(dir); await c.open(BUF); }
+    }
+  } finally { await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); }
+});
+
+test('history reauthorizes a loaded file whose path now resolves outside writable roots', { skip: process.platform === 'win32' }, async () => {
+  const dir = makeDir({ writablePaths: [] }), id = 'redirected.txt';
+  const file = path.join(dir.dirs.notes, id), outside = path.join(dir.dirs.home, id);
+  fs.writeFileSync(file, firstText);
+  const child = await startEdwind(dir);
+  try {
+    const c = await connect(dir);
+    assert.equal((await c.open(id)).meta?.readOnly, false);
+    const edit = await c.edit(id, 0, [[0, '', 'secret ']]);
+    assert.equal(edit.t, 'ack');
+    const preview = await inspect(c, id, { version: 0 });
+    fs.renameSync(file, outside);
+    fs.symlinkSync(outside, file);
+    const denied = await command(c, id, { action: 'inspect', version: 0 });
+    assert.equal(denied.code, 'refused_path');
+    assert.equal(denied.value, undefined);
+    assert.equal((await command(c, id, restoreRequest(preview))).code, 'refused_path');
+    assert.equal((await c.open(id)).ver, edit.ver);
     c.close();
   } finally { await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); }
 });

@@ -16,8 +16,9 @@ interface Checkpoint { ver: number; text: string }
 
 const lost = () => new ProtoError('stale_base', 'That version is no longer in the retained buffer history');
 interface HistoryRope { length: number; toString(): string; splice(pos: number, del: number, ins: string): unknown }
-function makeRope(text: string): HistoryRope {
-  const { Rope } = globalThis as typeof globalThis & { Rope: new(s: string) => HistoryRope };
+type BaseRope = HistoryRope & { readonly ch: readonly string[] };
+function makeRope(text: string): BaseRope {
+  const { Rope } = globalThis as typeof globalThis & { Rope: new(s: string) => BaseRope };
   return new Rope(text);
 }
 const stale = () => new ProtoError('stale_base', 'The buffer changed since the history preview; inspect it again before restoring');
@@ -26,7 +27,7 @@ export class BufferHistory {
   readonly entries = new Map<number, HistEntry>();
   bytes = 0;
   oldest: HistoryStamp & { ver: number } = { ver: 0, at: null, by: null };
-  private base: HistoryRope | null = null;
+  private base: BaseRope | null = null;
   private checkpoints: Checkpoint[] = [];
   private units = 0;
   private stride = CHECKPOINT_EVERY;
@@ -37,7 +38,8 @@ export class BufferHistory {
     this.base = makeRope(text);
   }
   get available(): boolean { return this.base !== null; }
-  baseText(): string | undefined { return this.base?.toString(); }
+  // A shallow snapshot of immutable strings; later trimming can splice the rope during async I/O.
+  baseChunks(): readonly string[] | undefined { return this.base?.ch.slice(); }
   stamp(ver: number): HistoryStamp {
     const entry = ver === this.oldest.ver ? this.oldest : this.entries.get(ver);
     if (!entry) throw lost();
@@ -156,10 +158,10 @@ export async function bufferHistory(client: Client, sb: SBuf, request: unknown):
     if (version === undefined || optionalInt(request.latest, 'latest') === undefined || typeof request.incarnation !== 'string') {
       throw new ProtoError('bad_request', 'restore requires version, latest and incarnation');
     }
-    if (sb.readOnly) throw new ProtoError('read_only', String(sb.readOnly));
   }
   if (!sb.journal || !sb.history.available) throw new ProtoError('bad_request', 'This buffer has no retained journal history');
   const { owner, history } = sb;
+  owner.checkHistoryWrite(sb);
   const { seq } = owner;
   const ensureLive = () => {
     if (owner.byJid.get(sb.jid) !== sb) throw restore ? stale() : new ProtoError('no_buffer', 'The buffer no longer exists');
@@ -181,6 +183,7 @@ export async function bufferHistory(client: Client, sb: SBuf, request: unknown):
   const stamp = history.stamp(selected);
   const text = await history.text(selected, latest, sb.ed.rope);
   ensureLive();
+  owner.checkHistoryWrite(sb);
   if (!restore) {
     const value = { version: selected, latest, oldest, ...stamp, text, incarnation };
     // The call codec sends one NDJSON result, unlike the chunked ordinary buffer snapshot.
@@ -194,12 +197,12 @@ export async function bufferHistory(client: Client, sb: SBuf, request: unknown):
   // No await between this last guard and applying the batch: disk, thread and client edits all
   // advance the same version. A hold during reconstruction might not have advanced it yet.
   if (sb.ver !== latest || sb.hold) throw stale();
-  if (sb.readOnly) throw new ProtoError('read_only', String(sb.readOnly));
   const by = client.by(), ops = diffOps(sb.text, text);
-  if (JSON.stringify({ t: 'edits', buf: sb.id, ver: latest + 1, by, ops }).length > CLIENT_QUEUE_CAP - 32) {
+  const undo = { g: `history-restore-${latest + 1}` };
+  if (JSON.stringify({ t: 'edits', buf: sb.id, ver: latest + 1, by, ops, undo }).length > CLIENT_QUEUE_CAP - 32) {
     throw new ProtoError('too_large', 'The restore diff is too large for a single edits batch');
   }
-  const entry = seq.applyBatch(sb, ops, by, { cid: client.cid, undo: { g: `history-restore-${latest + 1}` } });
+  const entry = seq.applyBatch(sb, ops, by, { cid: client.cid, undo });
   await seq.commit(sb, entry, null);
   return { version: entry.ver };
 }

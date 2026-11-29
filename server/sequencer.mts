@@ -201,19 +201,26 @@ export class Sequencer {
     } else if (entry.ver === sb.ver) this.trim(sb);
     delete entry.anchorsBefore;
     if (sender) sender.send(h === undefined ? { t: 'ack', buf: sb.id, seq: entry.seq, ver: entry.ver } : { t: 'ack', buf: sb.id, seq: entry.seq, ver: entry.ver, h });
-    const edits: EditsMsg = { t: 'edits', buf: sb.id, ver: entry.ver, ops: entry.ops, by: entry.by };
-    if (h !== undefined) edits.h = h;
+    const edits = this.editsMessage(sb, entry, h);
     for (const c of recipients) if (c !== sender) c.sendBulkish(edits);
     sb.owner.afterBatch(sb, entry);
   }
 
-  /* Replay for open{since}: own batches as ack, others as edits (R7.16). */
+  private editsMessage(sb: SBuf, entry: HistEntry, h: number | undefined): EditsMsg {
+    const msg: EditsMsg = { t: 'edits', buf: sb.id, ver: entry.ver, ops: entry.ops, by: entry.by };
+    // A frame does not know the group for work performed on its behalf by the daemon.
+    if (entry.seq === null && entry.undo) msg.undo = entry.undo;
+    if (h !== undefined) msg.h = h;
+    return msg;
+  }
+
+  /* Replay client edits as acknowledgments and server-made batches as edits, even to their author. */
   replay(client: Client, sb: SBuf, since: number): void {
     for (let ver = since + 1; ver <= sb.ver; ver++) {
       const b = sb.history.entries.get(ver)!;
       const h = b.ver === sb.ver && hashDue(b.ver, sb.ed.rope.length) ? OT.hash(sb.ed.rope) : undefined;
-      if (b.cid === client.cid) client.send(h === undefined ? { t: 'ack', buf: sb.id, seq: b.seq, ver: b.ver } : { t: 'ack', buf: sb.id, seq: b.seq, ver: b.ver, h });
-      else client.sendBulkish(h === undefined ? { t: 'edits', buf: sb.id, ver: b.ver, ops: b.ops, by: b.by } : { t: 'edits', buf: sb.id, ver: b.ver, ops: b.ops, by: b.by, h });
+      if (b.seq !== null && b.cid === client.cid) client.send(h === undefined ? { t: 'ack', buf: sb.id, seq: b.seq, ver: b.ver } : { t: 'ack', buf: sb.id, seq: b.seq, ver: b.ver, h });
+      else client.sendBulkish(this.editsMessage(sb, b, h));
     }
   }
 
