@@ -859,14 +859,6 @@ D('insert-file-contents', 'FILENAME', 'Insert the saved file FILENAME at point. 
   const v = Ed.Store.get(String(f)); if (v === null) signal('user-error', `E484: Can’t open file ${f}`);
   const b = cur(), p = b.pt; Ed.insertText(b, v!); b.pt = p; return v!.length;
 });
-D('revert-buffer', '', 'Reload the current buffer from its saved file, dropping changes.', () => {
-  const b = cur();
-  if (b.shared && Ed.hooks.revertShared) return Ed.hooks.revertShared(b);
-  if (!b.file) signal('user-error', 'E32: No file name');
-  if (H.remoteFiles?.isPath(b.file)) return H.remoteFiles.revert(b);
-  const v = Ed.Store.get(b.file!); b.text = v ?? ''; b.pt = Math.min(b.pt, b.rope.length); Ed.markSaved(b); b.marks = {}; b.jumps = [];
-  Ed.message(`"${b.file}" reloaded`); return false;
-});
 {
   const load = L.toFn(intern('load'));
   D('load', 'FILE [env]', 'Evaluate the file FILE: the buffer visiting it, a saved file, or a file the host can read.', ([f, env]: SchemeValue[]) => {

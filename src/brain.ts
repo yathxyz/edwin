@@ -83,7 +83,7 @@ if (Ed.host.kind === 'native') L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT O
       output === false ? undefined : (out, err) => { L.apply(output, [out, err]); },
       cancel === false ? undefined : stop => { L.apply(cancel, [() => { stop(); return false; }]); });
     return [intern(result.status), result.code ?? false, result.stdout, result.stderr, result.error ?? '',
-      result.stdoutTruncated === true, result.stdoutInvalidUtf8 === true];
+      result.stdoutTruncated === true];
   });
 
 function diagnostic(result: SchemeValue[], auth: string | false): BrainReply['error'] {
@@ -105,7 +105,6 @@ function jsonReply(result: SchemeValue, auth: string | false = false): BrainRepl
   }
   const unusable = (report: string): BrainReply => ({ error: { condition: 'brain-unavailable', report, unknownOutcome: true } });
   if (parts[5]) return unusable('Brain stdout was truncated (4 MiB limit).');
-  if (parts[6]) return unusable('Brain stdout is not valid UTF-8.');
   try { return { value: JSON.parse(parts[2] as string) }; }
   catch { return unusable('Brain returned invalid JSON.'); }
 }

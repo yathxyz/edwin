@@ -24,7 +24,7 @@ import { bufferHistory } from './buffer-history.mts';
 import { Client } from './session.mts';
 import { ImageLog, randomId, readJournal, jidPath, SNAP_NEW } from './journal.mts';
 import { ProtoError } from './proto.mts';
-import { sha256 } from './files.mts';
+import { readText, sha256 } from './files.mts';
 import * as imageModule from './image.mts';
 import * as notesModule from './notes.mts';
 import * as threadsModule from './threads.mts';
@@ -264,7 +264,11 @@ export class Server {
       const scmDir = path.join(EDWIN, 'scm');
       const host = createHost({ scmDir, configDir: this.cfg.configDir, storage: guardedStorage ?? fileStorage(storageFile, this.log) });
       if (agent) {
-        const read = (file: string) => agent.withRead(file, fd => fs.readFileSync(fd, 'utf8'));
+        const read = (file: string) => {
+          const r = agent.readText(file);
+          if (r.disk.format.binary) throw new Error('Cannot load a binary file as Scheme');
+          return r.text;
+        };
         host.readFile = (file: string) => {
           try { return read(file); } catch (e) { if (e instanceof ProtectedFileError) throw e; return null; }
         };
@@ -505,10 +509,14 @@ export function check(cfg: Config, out = (s: string): unknown => process.stdout.
     n++;
     const jid = f.slice(0, -6);
     try {
-      const { header, batches, torn } = readJournal(path.join(dir, f));
+      const { header, batches, mv, fileState, torn } = readJournal(path.join(dir, f));
       let base = null;
       for (const ext of ['.snap', SNAP_NEW, '.saved']) { const p = jidPath(cfg.stateDir, jid, ext); if (fs.existsSync(p)) { const t = fs.readFileSync(p, 'utf8'); if (sha256(t) === header.base.sha256) { base = t; break; } } }
-      if (base === null && header.file && fs.existsSync(header.file)) { const t = fs.readFileSync(header.file, 'utf8').replace(/\r\n/g, '\n'); if (sha256(t) === header.base.sha256) base = t; }
+      const disk = mv.length ? mv[mv.length - 1].file : header.file;
+      if (base === null && disk && fs.existsSync(disk)) {
+        const t = readText(disk, undefined, undefined, (fileState ?? header.fileState)?.disk).text;
+        if (sha256(t) === header.base.sha256) base = t;
+      }
       if (base === null && header.base.sha256 === sha256('')) base = '';
       if (base === null) { out(`${jid} ${header.id}: no snapshot, saved copy or file matches the journal base`); bad++; continue; }
       let text = base, ver = header.base.ver;

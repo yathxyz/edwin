@@ -1,5 +1,6 @@
 /// <reference path="./window-state.d.ts" />
 /// <reference path="./fuzzy.d.ts" />
+/// <reference path="./file-codec.d.ts" />
 
 /* Edwin's shared types: the model the core files (src/*.ts) and desktop Edwin (native/js/*.ts)
    hand each other, and the globals one file sets and the next reads.
@@ -648,6 +649,7 @@ interface Rope {
   flat: string | null;
   ci: number;
   reset(s: string): void;
+  fork(): Rope;
   readonly length: number;
   fix(): void;
   /* the chunk holding P */
@@ -777,6 +779,7 @@ interface EdBufferMeta {
   /* 'conflict', 'deleted' */
   diskChanged?: string | null;
   eol?: string;
+  fileFormat?: EdFileFormat | null;
   anchors?: { id: string; pos: number; label?: string }[];
   locals?: Record<string, unknown>;
   [field: string]: unknown;
@@ -863,6 +866,8 @@ interface EdBuffer extends SchemeForeign {
   queue?: EdBufferBatch[];
   sync?: EdBufferSync;
   meta?: EdBufferMeta;
+  fileFormat?: EdFileFormat;
+  fileCodingVersion?: number;
   saving?: boolean;
   saveError?: string | null;
   _presTick?: number;
@@ -1114,6 +1119,8 @@ interface EdMiniOpts {
   onChange?: (text: string) => void;
   onSelect?: (cand: string | null, text: string) => void;
   onExit?: () => void;
+  /* Handle a key within this prompt, returning true to skip normal dispatch. */
+  onKey?: (key: string) => boolean;
   /* the input must be a candidate */
   require?: boolean;
   def?: string;
@@ -1188,6 +1195,8 @@ interface EdRun {
   k?: string;
   t?: string;
 }
+/* A secondary cursor's point and selection, scoped to the window being rendered. */
+type EdRenderCursor = Pick<EdBuffer, 'pt' | 'mark' | 'markActive' | 'visual'>;
 interface EdRenderOpts {
   runs?: boolean;
   html?: boolean;
@@ -1195,6 +1204,9 @@ interface EdRenderOpts {
   pt?: number;
   from?: number;
   count?: number;
+  cursors?: readonly EdRenderCursor[];
+  /* A parked window's own selection. Undefined uses the buffer's; null suppresses it. */
+  primaryRegion?: EdRenderCursor | null;
   [opt: string]: unknown;
 }
 /* What hooks.look gives a window: the cursor, highlights and the echo/modeline parts the modes add. */
@@ -1221,7 +1233,7 @@ interface EdWindowState {
   nowrap: boolean;
   active: boolean;
   pt: number;
-  opts: Record<string, unknown>;
+  opts: EdRenderOpts;
 }
 interface EdModelineFields {
   tag: string;
@@ -1403,8 +1415,8 @@ interface EdHooks {
   miniExit?: ((m: EdMini) => void) | null;
   /* directories (dired.ts): read a path with the names of its directory as candidates (null: this Edwin has
      no directories), and show NAME when it is a directory (null: it is not one, visit it) */
-  readFileName?: ((prompt: string) => Promise<string> | null) | null;
-  findDirectory?: ((name: string) => unknown) | null;
+  readFileName?: ((prompt: string, base?: string) => Promise<string> | null) | null;
+  findDirectory?: ((name: string, localOnly?: boolean) => EdBuffer | Promise<EdBuffer | false | null> | null) | null;
   remoteFiles?: EdRemoteFiles;
   /* edwinclient, the desktop program attached to edwind (native/js/main.ts): PATH is the notes directory or
      under it, so its files are edwind's and not the program's own */
@@ -1437,8 +1449,9 @@ interface EdHooks {
   serverCommand?: ((name: string, f?: SchemeProcedure) => unknown) | null;
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
   visit?: ((name: string, display?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
-  saveShared?: ((b: EdBuffer) => boolean) | null;
-  revertShared?: ((b: EdBuffer) => unknown) | null;
+  saveShared?: ((b: EdBuffer) => boolean | Promise<boolean>) | null;
+  revertShared?: ((b: EdBuffer, coding?: EdFileCoding) => unknown) | null;
+  setSharedFileCoding?: ((b: EdBuffer, coding: EdFileCoding) => unknown) | null;
   killShared?: ((b: EdBuffer) => unknown) | null;
   undoShared?: ((b: EdBuffer) => unknown) | null;
   redoShared?: ((b: EdBuffer, branch?: number) => unknown) | null;
@@ -1510,7 +1523,7 @@ interface EdApi {
   /* the file store: the host's files, or its storage */
   Store: {
     get(n: string): string | null;
-    set(n: string, v: string): boolean;
+    set(n: string, v: string, format?: EdFileFormat): boolean;
     del(n: string): void;
     list(): string[];
   };
@@ -1531,6 +1544,8 @@ interface EdApi {
   deleteText(b: EdBuffer, s: number, e: number): string;
   replaceText(b: EdBuffer, s: number, e: number, str: string): void;
   resetLocalText(b: EdBuffer, rope: Rope): void;
+  installDiskFile(b: EdBuffer, file: EdDecodedFile): void;
+  fileNotice(b: EdBuffer): string | null;
   applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;
   spanOf(b: EdBuffer, old: number): { pre: number; suf: number } | null;
   changedSince(b: EdBuffer, ver: number): boolean;
@@ -1630,7 +1645,7 @@ interface EdApi {
   /* the lines, or their HTML joined when neither lines nor runs are wanted */
   renderBuffer(b: EdBuffer, o: EdRenderOpts & { runs: true }): EdRenderedLines;
   renderBuffer(b: EdBuffer, o: EdRenderOpts): EdRenderedLines | string;
-  posFromPoint(x: number, y: number, w: EdWindow): number | null;
+  posFromPoint(x: number, y: number, w: EdWindow, pointGlyph?: boolean): number | null;
   windowAt(x: number, y: number): EdWindow | null;
   lineHeight(): number;
   whenIdle(): Promise<void>;
@@ -1757,7 +1772,8 @@ interface EdSyncApi {
   /* FN is called on EV: 'state' with the new state, 'welcome' on receipt, 'tasks' when a task changed in brain. The result removes it. */
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;
   save(b: EdBuffer | string): Promise<EdServerReply>;
-  revert(b: EdBuffer | string): Promise<EdServerReply>;
+  revert(b: EdBuffer | string, coding?: EdFileCoding): Promise<EdServerReply>;
+  setFileCoding(b: EdBuffer | string | undefined, coding: EdFileCoding): Promise<EdServerReply>;
   anchorAdd(buf: EdBuffer | string, pos: number, label: string, id?: string): Promise<unknown>;
   anchorRemove(buf: EdBuffer | string, id: string): Promise<unknown>;
   refreshCandidates(...args: unknown[]): unknown;
@@ -1805,7 +1821,7 @@ interface EdRemoteFiles {
   visit(path: string, display?: boolean): Promise<EdBuffer>;
   openForLayout?(path: string, maxBytes: number): Promise<{ buffer: EdBuffer | null; bytes: number }>;
   save(b: EdBuffer, path: string): Promise<boolean>;
-  revert(b: EdBuffer): Promise<boolean>;
+  revert(b: EdBuffer, coding?: EdFileCoding): Promise<boolean>;
   exists(path: string): Promise<boolean>;
   verify(b: EdBuffer): Promise<boolean>;
   insertFile(b: EdBuffer, path: string): Promise<number>;
@@ -1834,10 +1850,12 @@ interface EdHostTree {
 }
 interface EdHostFiles {
   read(name: string): string | null;
-  /* Read at most maxBytes of UTF-8 from a regular file. Null only when missing; the final path must not be a link. */
+  readDisk?(name: string, coding?: EdFileCoding): EdDecodedFile | null;
+  /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
+  readRegularDisk?(name: string, maxBytes: number): (EdDecodedFile & { bytes: number }) | null;
   preview(name: string): Promise<string | null>;
-  write(name: string, text: string): void;
+  write(name: string, text: string, format?: EdFileFormat): void;
   remove(name: string): void;
   list(): string[];
   resolve(name: string): string;
@@ -1857,6 +1875,7 @@ interface EdProgramResult {
   status: 'exited' | 'missing' | 'timeout' | 'cancelled' | 'error';
   stdoutTruncated?: boolean;
   stdoutInvalidUtf8?: boolean;
+  stderrInvalidUtf8?: boolean;
   stdoutChunks?: string[];
   stdoutBytes?: number;
   code?: number;
@@ -1868,6 +1887,7 @@ interface EdHostModules {
   suffix: string;
   /* Init once per resolved path. False only when the path does not exist. */
   load(path: string): boolean;
+  installedDir?(feature: string): string | null;
 }
 interface EdHost {
   kind: 'browser' | 'node' | 'native';
@@ -1956,7 +1976,8 @@ interface EdOTApi {
   hash(text: EdText): number;
   splitsPair(text: EdText, pos: number): boolean;
   undoOps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText): { op: EdTextOperation; partial: boolean };
-  undoSteps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText, first: number, sliced?: boolean): Generator<void, { op: EdTextOperation; partial: boolean }>;
+  undoSteps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText, first: number, sliced?: boolean,
+    rebased?: (batches: EdOTBatch[]) => void): Generator<void, { op: EdTextOperation; partial: boolean }>;
   textBefore(text: EdText, batches: EdOTBatch[]): string;
   Op(): EdTextOperation;
   retain(o: EdTextOperation, n: number): EdTextOperation;
@@ -2154,7 +2175,7 @@ interface EdDisplayModel {
 /* An input event in cell terms, for Ed.display.input. */
 type EdDisplayEvent =
   | { type: 'key'; key: string }
-  | { type: 'paste'; text: string }
+  | { type: 'paste'; text: string; invalidUtf8?: true }
   | { type: 'focus'; focused: boolean }
   | { type: 'mouse'; action: 'down' | 'drag' | 'up' | 'wheel'; x: number; y: number; button?: number; dy?: number; shift?: boolean; meta?: boolean; ctrl?: boolean }
   | { type: 'resize' };
@@ -2297,6 +2318,10 @@ interface EdNatives {
   moduleSuffix(): string | null;
   modulePath(path: string): string | null;
   moduleLoad(canonical: string, bridge: EdModuleBridge): void;
+  moduleInstalledDir(feature: string): string | null;
+  moduleManageStart(request: string): number;
+  moduleManagePoll(id: number): string | null;
+  moduleManageCancel(id: number): boolean;
   /* run an embedded source (native/js/NAME or a core file) */
   load(name: string): void;
   args(): string[];
@@ -2306,10 +2331,13 @@ interface EdNatives {
   cwd(): string;
   now(): number;
   readFile(path: string): string | null;
-  readRegularFile(path: string, maxBytes: number): string | null;
-  previewFile(path: string, receive: (text: string | null) => void): void;
+  readFileBytes(path: string): Uint8Array | null;
+  readRegularFileBytes(path: string, maxBytes: number): Uint8Array | null;
+  previewFile(path: string, receive: (bytes: Uint8Array | null) => void): void;
+  decodeUtf8(bytes: Uint8Array): string | null;
+  encodeUtf8(text: string): Uint8Array;
   withStorageLock(path: string, update: () => void): void;
-  writeFile(path: string, text: string): void;
+  writeFile(path: string, text: string | Uint8Array): void;
   appendFile(path: string, text: string): void;
   stat(path: string): { dir: boolean; size: number; mtime: number; mode: number } | null;
   realpath(path: string): string | null;
@@ -2323,12 +2351,12 @@ interface EdNatives {
   rename(src: string, dst: string): void;
   copyTree(src: string, dst: string): void;
   removeDir(path: string, recursive: boolean): void;
-  readStdin(): string;
+  readStdin(): { text: string; invalidUtf8: boolean };
   programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number): number;
-  programPoll(id: number): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status']; stdoutBytes: number }) | null;
+  programPoll(id: number, rawStdout?: boolean): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status']; stdoutBytes: number }) | null;
   programCancel(id: number): void;
   sshInputCreate(): number;
-  sshInputAppend(id: number, chunk: string): void;
+  sshInputAppend(id: number, chunk: string | Uint8Array): void;
   sshInputDrop(id: number): void;
   ttyOpen(): boolean;
   ttyClose(): void;
@@ -2369,7 +2397,7 @@ interface EdNativeLoop {
   freeze(): void;
   thaw(): void;
   next(): number;
-  previewFile(path: string): Promise<string | null>;
+  previewFile(path: string): Promise<Uint8Array | null>;
   input(s: string): void;
   signal(name: string): void;
   sock(id: number, line: string | null): void;
@@ -2379,7 +2407,7 @@ interface EdNativeLoop {
 interface EdNativeHostModule {
   createHost(opts?: { storage?: EdHostStorage; dark?: boolean }): EdHost;
   runSsh(dest: string, port: string, command: string, input: number | null, generation: number,
-    onOutput: (stdout: string) => void, onCancel: (cancel: () => void) => void, keepInput: boolean): Promise<EdProgramResult>;
+    onOutput: (stdout: string) => void, onCancel: (cancel: () => void) => void, keepInput: boolean, rawStdout?: boolean): Promise<EdProgramResult>;
   resolve(name: string): string;
   truename(name: string): string;
   label(p: string): string;
@@ -2475,7 +2503,7 @@ declare var EdPoolWorker: object;   // server/worker.mts consumes it across the 
 /* complete.ts, stack.ts */
 declare var Complete: CompleteApi;
 declare var Yas: YasApi;
-declare var Stack: EdModuleExports;
+declare var Stack: EdModuleExports & { projectDirectory(b: EdBuffer): string | null; projectFiles(dir: string | null): string[]; displayPath(path: string): string };
 /* ai.ts, org.ts, markdown.ts, brain.ts */
 declare var EdAI: EdModuleExports;
 declare var Org: OrgApi;

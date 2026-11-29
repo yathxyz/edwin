@@ -226,3 +226,44 @@ test('remote grep distinguishes escaped names and delimiter lookalikes and jumps
     Ed.setWindowBuffer(prev);
   }
 });
+
+test('Dired starts on the first name, filters by typing and keeps raw paths for navigation', async () => {
+  put('other/filter /alpha.txt', 'first\n');
+  put('other/filter /beta.txt ', 'trailing blank\n');
+  const b = await L.call('find-file', [at('other/filter /')]);
+  assert.equal(b.mode, 'dired-mode');
+  assert.equal(b.pt, Ed.lineStartB(b, 2) + NAME);
+  assert.deepEqual(names(), ['alpha.txt', 'beta.txt ']);
+  await keys('f'); await type('TA');
+  assert.deepEqual(b.text.split('\n').slice(1, -1).map((l: string) => l.slice(NAME)), ['beta.txt ']);
+  await keys('RET');
+  assert.deepEqual(names(), ['beta.txt ']);
+  await keys('f C-u'); await type('alpha'); await keys('C-g');
+  assert.deepEqual(names(), ['beta.txt '], 'aborting restores the previous filter');
+  await keys('f C-u RET');
+  assert.deepEqual(names(), ['alpha.txt', 'beta.txt '], 'an empty filter restores the listing');
+  await keys('SPC f f');
+  assert.equal(E.minibuf.text, '~/other/filter /');
+  await type('beta.txt '); await keys('RET');
+  assert.equal(cur().file, at('other/filter /beta.txt '));
+  assert.equal(cur().text, 'trailing blank\n');
+  Ed.setWindowBuffer(b);
+  await keys('^');
+  assert.equal(cur().name, '~/other/');
+  assert.equal(cur().text.split('\n')[Ed.lineNoB(cur(), cur().pt) - 1].slice(NAME), 'filter ');
+});
+
+test('the palette and project grep use the selected Dired directory, not the working tree', async () => {
+  put('proj/outside-scope.txt', 'needle-project-scope\n');
+  const dir = 'other/scope';
+  const file = at(`${dir}/nested/inside-scope.txt`);
+  put(`${dir}/nested/inside-scope.txt`, 'needle-project-scope\n');
+  await L.call('find-file', [at(dir)]);
+  await keys('SPC SPC'); await type('f:');
+  assert.deepEqual(Ed.miniCandidates(), [`f:~/other/scope/nested/inside-scope.txt`]);
+  await keys('C-g');
+  await keys('SPC p g'); await type('needle-project-scope'); await keys('RET');
+  assert.deepEqual(Ed.miniCandidates(), [`${JSON.stringify(file)}:1: needle-project-scope`]);
+  await keys('RET');
+  assert.equal(cur().file, file);
+});

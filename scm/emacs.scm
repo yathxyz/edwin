@@ -380,6 +380,10 @@ of a line, swap the two characters before point."
    ("C-x t m" . tab-move)           ("C-x t r" . tab-rename)
    ("C-x t u" . tab-undo)
    ("C-c <left>" . winner-undo)       ("C-c <right>" . winner-redo)
+   ("C-c m n" . cursor-add-next-line) ("C-c m p" . cursor-add-previous-line)
+   ("C-c m f" . cursor-add-next-match) ("C-c m b" . cursor-add-previous-match)
+   ("C-c m a" . cursor-add-all-matches) ("C-c m l" . cursor-add-region-lines)
+   ("C-c m s" . cursor-skip-match)
    ("C-c d" . insert-date)))
 
 ;; Scheme buffers

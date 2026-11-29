@@ -33,14 +33,16 @@ export const encode = (obj: unknown): string => JSON.stringify(obj) + '\n';
 
 /* Split a byte stream into lines, each at most MAX_LINE bytes. onLine(text) gets each complete line;
    onTooLong() fires once for a line past the limit, whose bytes are then skipped up to its newline. */
+const wireDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 export class LineReader {
   declare onLine: (line: string) => void;
   declare onTooLong: () => void;
+  declare onInvalid: () => void;
   declare max: number;
   declare parts: Buffer[];
   declare size: number;
   declare skipping: boolean;
-  constructor(onLine: (line: string) => void, onTooLong: () => void, max = MAX_LINE) { this.onLine = onLine; this.onTooLong = onTooLong; this.max = max; this.parts = []; this.size = 0; this.skipping = false; }
+  constructor(onLine: (line: string) => void, onTooLong: () => void, onInvalid: () => void, max = MAX_LINE) { this.onLine = onLine; this.onTooLong = onTooLong; this.onInvalid = onInvalid; this.max = max; this.parts = []; this.size = 0; this.skipping = false; }
   push(chunk: Buffer) {
     let start = 0;
     for (;;) {
@@ -57,7 +59,9 @@ export class LineReader {
       if (this.size + piece.length > this.max) { this.parts = []; this.size = 0; this.onTooLong(); start = nl + 1; continue; }
       const line = this.parts.length ? Buffer.concat([...this.parts, piece]) : piece;
       this.parts = []; this.size = 0;
-      this.onLine(line.toString('utf8'));
+      let text: string;
+      try { text = wireDecoder.decode(line); } catch { this.onInvalid(); start = nl + 1; continue; }
+      this.onLine(text);
       start = nl + 1;
     }
   }
@@ -149,6 +153,7 @@ export interface Meta {
   saved: number;
   diskChanged: 'conflict' | 'deleted' | string | null;
   eol: 'lf' | 'crlf';
+  fileFormat: EdFileFormat | null;
   anchors: WireAnchor[];
   locals: Record<string, unknown>;
   ver: number;
@@ -162,7 +167,7 @@ export interface OpenMsg { t: 'open'; rid?: string; buf: string; since?: number;
 export interface CloseMsg { t: 'close'; buf: string }
 export interface EditMsg { t: 'edit'; buf: string; base: number; seq: number; ops: Op[]; undo?: Undo }
 export interface SelMsg { t: 'sel'; buf: string; ranges: unknown[] }
-export interface SaveMsg { t: 'save' | 'revert'; rid?: string; buf: string }
+export interface SaveMsg { t: 'save' | 'revert' | 'set-file-coding'; rid?: string; buf: string; coding?: EdFileCoding }
 export interface CallMsg { t: 'call'; rid: string; cmd?: string; form?: string; args?: unknown[]; ctx?: Record<string, unknown>; buf?: string; evaluation?: SchemeEvaluation }
 export interface ImageQueryMsg { t: 'image?'; rid?: string; from: number }
 export type ClientMessage = HelloMsg | PingMsg | PongMsg | OpenMsg | CloseMsg | EditMsg | SelMsg | SaveMsg | CallMsg | ImageQueryMsg;

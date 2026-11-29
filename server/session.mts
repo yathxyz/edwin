@@ -5,6 +5,7 @@
 import { createRequire } from 'node:module';
 import { PROTO, MAX_LINE, LineReader, ProtoError, encode, isObj, str, int, rid as ridOf, ops as opsOf, undo as undoOf, CLIENT_QUEUE_CAP, PING_EVERY_MS, HELLO_TIMEOUT_MS, SEL_PER_SECOND, CHUNK } from './proto.mts';
 import { randomId } from './journal.mts';
+import { fileCoding } from './files.mts';
 import type net from 'node:net';
 import type { By, CallResult, ClientKind, ErrorMsg, OutMessage, SchemeEvaluation, SelOutMsg, WireMessage } from './proto.mts';
 import type { Server, Log } from './main.mts';
@@ -50,7 +51,9 @@ export class Client {
     this.queue = []; this.queued = 0; this.writing = false; this.bulk = [];
     this.selTimes = [];
     this.calls = new Set();
-    this.reader = new LineReader(line => this.onLine(line), () => this.send({ t: 'error', code: 'too_large', msg: `line longer than ${MAX_LINE} bytes` }));
+    this.reader = new LineReader(line => this.onLine(line),
+      () => this.send({ t: 'error', code: 'too_large', msg: `line longer than ${MAX_LINE} bytes` }),
+      () => this.send({ t: 'error', code: 'not_text', msg: 'Protocol frame is not valid UTF-8' }));
     socket.on('data', (chunk: Buffer) => { try { this.reader.push(chunk); } catch (e) { this.fail(e); } });
     socket.on('error', (e: NodeJS.ErrnoException) => { if (e.code !== 'ECONNRESET' && e.code !== 'EPIPE') this.log.warn('client', { cid: this.cid, error: e.code || e.message }); });
     socket.on('close', () => this.onClose());
@@ -134,7 +137,7 @@ export class Client {
         case 'close': { const sb = this.server.buffers.live(str(msg, 'buf')); if (sb) this.server.buffers.close(this, sb); return; }
         case 'edit': return this.onEdit(msg);
         case 'sel': return this.onSel(msg);
-        case 'save': case 'revert': return this.onSaveRevert(msg);
+        case 'save': case 'revert': case 'set-file-coding': return this.onFileOperation(msg);
         case 'call': return this.onCall(msg);
         case 'image?': return this.onImageQuery(msg);
         default: {
@@ -160,7 +163,7 @@ export class Client {
     const resume = this.caps.bootstrap;
     const bootstrap = kind === 'frame' && isObj(resume);
     const imageEpoch = this.server.image.servedEpoch();
-    const caps: Record<string, unknown> = bootstrap ? { bootstrap: true } : {};
+    const caps: Record<string, unknown> = { fileCoding: true, ...(bootstrap ? { bootstrap: true } : {}) };
     if (kind === 'frame' && this.caps.boundedOpen === true) caps.boundedOpen = true;
     this.send({ t: 'welcome', proto: PROTO, build: this.server.build, boot: this.server.boot, imageEpoch, gen: this.server.image.gen, caps });
     this.log.info('client', { event: 'connect', cid, kind, device: this.device });
@@ -204,10 +207,16 @@ export class Client {
     const out: SelOutMsg = { t: 'sel', buf: sb.id, by: this.by(), ranges: msg.ranges };
     for (const c of sb.clients) if (c !== this) c.sendBulkish(out);
   }
-  async onSaveRevert(msg: WireMessage): Promise<void> {
+  async onFileOperation(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg), buf = str(msg, 'buf');
+    let coding: EdFileCoding | undefined;
+    try { coding = fileCoding(msg.coding); } catch (e) { throw new ProtoError('bad_request', e.message); }
+    if (msg.t === 'set-file-coding' && coding === undefined) throw new ProtoError('bad_request', 'A file coding system is required');
+    if (msg.t === 'save' && coding !== undefined) throw new ProtoError('bad_request', 'Set the file coding system before saving');
     const sb = this.server.buffers.get(buf);
-    const value = msg.t === 'save' ? await this.server.buffers.save(sb) : await this.server.buffers.revert(sb);
+    const value = msg.t === 'save' ? await this.server.buffers.save(sb)
+      : msg.t === 'revert' ? await this.server.buffers.revert(sb, coding)
+      : await this.server.buffers.setFileCoding(sb, coding!);
     if (msg.t === 'save' && sb.serverEdit) sb.serverEdit.saved = true;
     this.send({ t: 'result', rid, value });
   }

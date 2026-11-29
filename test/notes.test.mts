@@ -112,6 +112,21 @@ test('R11.1 the index covers *.md and *.org, skips dot-directories, ignore patte
   c.close();
 });
 
+test('notes parse Latin-1 and BOM UTF-16 text without treating binary files as notes', async t => {
+  const d = makeDir(); tmpRoots.push(d.root);
+  fs.writeFileSync(path.join(d.dirs.notes, 'latin.md'), Buffer.from('# Café\n', 'latin1'));
+  fs.writeFileSync(path.join(d.dirs.notes, 'wide.org'), Buffer.from('\ufeff#+title: Wide café\r\n* Heading\r\n', 'utf16le'));
+  fs.writeFileSync(path.join(d.dirs.notes, 'binary.md'), Buffer.from('# Not a note\n\0'));
+  const daemon = await start(d);
+  const c = await client({ kind: 'web' }, d.cfg.socket);
+  t.after(async () => { c.close(); await stop(daemon); });
+  assert.equal((await info(c)).files, 2);
+  assert.equal((await c.form('(cdr (assq (quote title) (notes-file "latin")))')).value, '"Café"');
+  assert.equal((await c.form('(cdr (assq (quote title) (notes-file "wide")))')).value, '"Wide café"');
+  assert.equal((await c.open('binary.md')).meta?.fileFormat.binary, true);
+  assert.equal((await c.form('(notes-file "binary")')).value, '#f');
+});
+
 test('§11.3 goldens: every command over the fixture notesDir', async () => {
   const c = await client();
   assertGolden('nodes', await value(c, 'notes-nodes', [{ limit: 20000 }]));

@@ -5,6 +5,8 @@ not buffer text: it is not saved, copied or added to undo. Editing that line rem
 other lines leave it in place. The echo area also reports the value or error. Region and buffer
 evaluation return the last value. An Emacs prefix (`C-u`) inserts the printed result instead,
 including the bounded representation for long or circular values.
+With multiple cursors, live Scheme commands run once at the primary cursor (using its region
+for region evaluation). REPL commands also run once; ordinary editing still uses all cursors.
 
 | Action | Emacs keys | Evil normal/visual keys |
 | --- | --- | --- |

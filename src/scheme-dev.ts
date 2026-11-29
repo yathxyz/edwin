@@ -53,7 +53,12 @@ async function sourceBuffer(file: string) {
       return source;
     }
   }
-  if (Ed.host.readFile(file) != null) return await Ed.visit(file, false);
+  const shared = dev.remoteEvaluate && H.servedFileId?.(file);
+  if (shared) return Ed.sync.open(shared).catch(() => null);
+  const files = Ed.host.files;
+  const local = Ed.openLocalFile(file, false, path =>
+    files ? (files.readDisk ? files.readDisk(path) : files.read(path)) : Ed.Store.get(path));
+  if (local) return local;
   if (dev.remoteEvaluate && !file.startsWith('edwin/')) return Ed.sync.open(file).catch(() => null);
   return null;
 }

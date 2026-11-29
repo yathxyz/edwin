@@ -234,6 +234,11 @@ async function install({ layout, refs }: DecodedLayout) {
         b = Ed.openLocalFile(target.name, false, path => {
           const limit = Math.min(budget, MAX_FILE);
           if (!limit) throw new Error('layout file read budget exhausted');
+          if (files?.readRegularDisk) {
+            const disk = files.readRegularDisk(path, limit);
+            if (disk) budget -= disk.bytes;
+            return disk;
+          }
           const text = files ? files.readRegular(path, limit) : Ed.Store.get(path);
           if (text !== null) {
             const size = byteLength(text, limit);

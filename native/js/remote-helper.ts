@@ -1,5 +1,5 @@
-/* One invocation per operation. Requests are JSON in one shell-quoted argv word; stdin is raw
-   file text, stdout is one JSON header followed by raw text for read. No remote installation. */
+/* One invocation per operation. Requests are JSON in one shell-quoted argv word; file bodies
+   are raw bytes, separate from the ASCII JSON response header. No remote installation. */
 const edwinRemoteHelper = String.raw`
 import ctypes, errno, fcntl, json, os, re, secrets, select, shutil, signal, stat, sys, time
 from contextlib import contextmanager
@@ -91,9 +91,10 @@ def preview(path):
         with locate(path) as target:
             st = target.info()
             if st is None or not stat.S_ISREG(st.st_mode):
-                return None
+                return None, False
             # Unbuffered reads keep even read-ahead within the excerpt limit.
             with target.regular(buffering=0) as f:
+                capped = os.fstat(f.fileno()).st_size > PREVIEW_BYTES
                 data = memoryview(bytearray(PREVIEW_BYTES))
                 size = 0
                 while size < PREVIEW_BYTES:
@@ -102,21 +103,8 @@ def preview(path):
                         break
                     size += count
     except (OSError, ValueError):
-        return None
-    try:
-        text = str(data[:size], 'utf-8')
-    except UnicodeDecodeError as e:
-        if size != PREVIEW_BYTES or e.reason != 'unexpected end of data':
-            return None
-        # Keep the valid prefix when the byte cap cuts a character short.
-        text = str(data[:e.start], 'utf-8')
-    if '\0' in text:
-        return None
-    if text.startswith('\ufeff'):
-        text = text[1:]
-    if '\r\n' in text and not re.search(r'(?<!\r)\n', text):
-        text = text.replace('\r\n', '\n')
-    return text
+        return None, False
+    return data[:size], capped
 
 def entry(path, name):
     st = os.lstat(path)
@@ -171,6 +159,9 @@ def access_metadata(fd):
         return {key: os.getxattr(fd, key) for key in os.listxattr(fd)
                 if key.startswith(('system.', 'security.', 'trusted.'))}
     except (AttributeError, OSError) as e:
+        # A filesystem without extended attributes has no ACLs or security attributes to keep.
+        if isinstance(e, OSError) and e.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            return {}
         raise ValueError('Cannot verify SSH file ACLs or security attributes: ' + str(e)) from e
 
 def preserve_access(src, dst, original):
@@ -345,7 +336,7 @@ def project_files(path):
                     break
                 entries_left -= 1
                 name = e.name
-                if name.startswith('.') or re.search(r'[\udc80-\udcff]', name):
+                if name.startswith('.'):
                     continue
                 try:
                     if e.is_dir(follow_symlinks=False):
@@ -448,7 +439,10 @@ def main():
                 if version(path) != before:
                     raise ValueError('Remote file changed while being read; try again')
     elif op == 'preview':
-        reply(preview(path))
+        data, capped = preview(path)
+        reply(dict(size=len(data) if data is not None else 0, capped=capped, found=data is not None))
+        if data is not None:
+            sys.stdout.buffer.write(data)
     elif op == 'stat':
         try:
             with locate(path) as target:
@@ -468,7 +462,7 @@ def main():
                     rows.append(entry(e.path, e.name))
                 except FileNotFoundError:
                     pass
-        reply(dict(entries=rows, truncated=truncated))
+        reply(dict(dir=os.path.realpath(path), entries=rows, truncated=truncated))
     elif op == 'write':
         reply(replace(path, *args))
     elif op == 'auto-save':
