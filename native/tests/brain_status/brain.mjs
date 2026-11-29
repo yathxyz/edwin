@@ -24,6 +24,7 @@ const initial = [
   note('linked-id', 'Outgoing note', 'Linked body opened'),
   note('back-id', 'Incoming note', 'The incoming note body'),
 ];
+if (existsSync('seed-today')) initial.push(task('today-id', 7, 'A task for today', { state: 'todo' }));
 initial[1].links = [
   { rel: 'links to', id: 'linked-id', kind: 'note', title: 'Outgoing note' },
   { rel: 'linked from', id: 'back-id', kind: 'note', title: 'Incoming note' },
@@ -65,14 +66,17 @@ const open = n => n.kind === 'task' && !['done', 'cancelled'].includes(n.props.s
 if (command === 'whoami') out({ actor_name: 'Fixture User', trust: 'owner' });
 else if (command === 'agenda') {
   const hasDate = (n, pred) => ['due', 'scheduled'].some(k => n.props[k] && pred(n.props[k].slice(0, 10)));
-  out({ overdue: nodes.filter(n => open(n) && hasDate(n, d => d < from)), dated: [{ date: from, tasks: nodes.filter(n => open(n) && hasDate(n, d => d === from)) }], next: [] });
+  const today = nodes.filter(n => open(n) && (hasDate(n, d => d === from) || n.id === 'today-id'));
+  out({ overdue: nodes.filter(n => open(n) && hasDate(n, d => d < from)), dated: [{ date: from, tasks: today }], next: [] });
   writeFileSync('agenda-read', '');
 } else if (command === 'tasks') {
   const state = option('state');
   const items = state === 'open' ? nodes.filter(open) : state === 'done' ? nodes.filter(n => n.props.state === 'done') : refuse('Unknown task list');
   out({ tasks: existsSync('reorder') ? items.reverse() : items });
-} else if (command === 'recent') {
-  const results = nodes.filter(n => n.kind === 'note' && !['linked-id', 'back-id'].includes(n.id)).reverse().map(({ id, kind, title, tags }) => ({ id, kind, title, tags }));
+} else if (command === 'recent' || command === 'search') {
+  const kind = option('kind') || 'note', q = positional[0]?.toLowerCase();
+  const results = nodes.filter(n => n.kind === kind && (q ? n.title.toLowerCase().includes(q) : !['linked-id', 'back-id'].includes(n.id)))
+    .reverse().map(({ id, kind, title, tags }) => ({ id, kind, title, tags }));
   if (existsSync('reorder')) results.push({ id: 'newer-note-id', kind: 'note', title: 'New from refresh', tags: [] });
   out({ results });
 } else if (command === 'show') {

@@ -579,12 +579,13 @@ function frameModel(f: EdFrame): EdDisplayModel {
   const theme = f.theme || f.backend!.theme || (host.page.prefersDark && host.page.prefersDark() ? 'dark' : 'light');
   const g = new Grid(cols, rows);
   const gui = !!f.backend!.gui;
-  const wins = Ed.windowList(), states = new Map<EdWindow, EdWindowState>(wins.map(w => [w, Ed.windowState(w)]));
+  const root = Ed.displayRoot(f)!;
+  const wins = Ed.leaves(root), states = new Map<EdWindow, EdWindowState>(wins.map(w => [w, Ed.windowState(w)]));
   const look = states.get(E.sel!) ? states.get(E.sel!)!.look : {};
   const echo = echoRows(f, look, cols, Math.max(1, Math.floor(rows / 2)));
   const winH = Math.max(0, rows - echo.rows.length);
   const rects: DispRect[] = [], divs: DispDivider[] = [];
-  layout(E.root!, 0, 0, cols, winH, rects, divs);
+  layout(root, 0, 0, cols, winH, rects, divs);
   let cursor: EdDisplayModel['cursor'] = null;
   const ghosts: EdDisplayModel['ghosts'] = [];
   for (const r of rects) {
@@ -672,6 +673,7 @@ function posAt(f: EdFrame, x: number, y: number): EdDisplayHit {
   if (y >= lay.winH) return { area: 'echo' };
   for (const r of lay.rects) {
     if (x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h) continue;
+    if (r.win.previewOnly) return null;
     if (y === r.y + r.h - 1) return { area: 'modeline', window: r.win };
     const row = r.map.find(m => m.y === y);
     if (!row) return { area: 'text', window: r.win, pos: r.win.buffer.rope.length };

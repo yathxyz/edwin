@@ -306,8 +306,16 @@ fn contains(output: &[u8], marker: &str) -> bool {
 #[test]
 fn conpty_draws_accepts_input_and_quits() {
     let cwd = Workdir::new("local");
+    std::fs::create_dir_all(cwd.0.join("config/edwin")).unwrap();
+    std::fs::write(
+        cwd.0.join("config/edwin/init.scm"),
+        "(set! brain-program #f)\n",
+    )
+    .unwrap();
     let mut tty = Terminal::open(80);
     let child = tty.edwin(&cwd, "-nw", &[]);
+    tty.see(&child, "*Edwin*");
+    tty.input.write_all(b"q").unwrap();
     tty.see(&child, "*scratch*");
     tty.input.write_all(b"i").unwrap();
     tty.see(&child, "INSERT");

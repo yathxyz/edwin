@@ -125,6 +125,43 @@ test('a shared undo-tree checkout is a normal OT edit, not a daemon-journal rest
   assert.equal(source.text, 'remote'); assert.equal(E.current, source);
 });
 
+test('the palette opens both history views and cancelling its preview leaves the history layout intact', async () => {
+  const file = 'history-palette.txt';
+  fs.writeFileSync(path.join(dir.dirs.notes, file), 'base');
+  const source = use(await Ed.sync.open(file));
+  await type('A-change'); await keys('ESC');
+  await until(() => source.sver > 0 && !source.inflight && !source.queue.length, 'shared edit acknowledgement');
+  await keys('SPC SPC');
+  await type('c:undo-tree-visualize\n');
+  const tree = E.current, prior = preview(), layout = Ed.windowList();
+  assert.match(tree.text, /^Undo Tree: history-palette.txt/);
+  assert.equal(prior.text, 'base-change');
+  await keys('[');
+  await until(() => prior.text === 'base', 'undo parent preview');
+
+  await feed(['<cmd:command-palette>']);
+  await type('c:buffer-history');
+  const frame = E.frame || E.implicit;
+  await until(() => frame.preview?.buffer.text.includes('retained journal'), 'palette command documentation preview');
+  await keys('C-g');
+  assert.equal(frame.preview, null);
+  assert.deepEqual(Ed.windowList(), layout);
+  assert.equal(E.current, tree);
+  assert.equal(preview(), prior);
+  assert.equal(prior.text, 'base');
+  await keys('q');
+
+  await keys('SPC SPC');
+  await type('c:buffer-history\n');
+  const journal = E.current;
+  assert.match(journal.text, /^Daemon Journal: history-palette.txt/);
+  await until(() => preview()?.text === 'base-change', 'journal head');
+  await keys('q');
+  assert.equal(E.current, source);
+  assert.equal(source.text, 'base-change');
+  assert.equal(Ed.windowList().length, 1);
+});
+
 test('journal steps, shows the author and opening diff, accepts relative time, and refuses a racing restore', { timeout: 15000 }, async t => {
   const file = 'history-journal.txt'; fs.writeFileSync(path.join(dir.dirs.notes, file), 'zero\n');
   const writer = new EditClient(dir.cfg.socket, { device: 'history-other-writer' });

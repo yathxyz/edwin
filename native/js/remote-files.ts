@@ -60,6 +60,7 @@ function offline(a: Address) {
 function request<T>(name: string, op: string, args: unknown[] = [], input: number | null = null,
     label?: string, retry = false, register?: (cancel: () => void) => void): Promise<{ meta: T; data?: ReadData }> {
   const a = address(name), c = connection(a);
+  const supervised = op === 'grep' || op === 'project-files';
   let cancelled = false, stop: (() => void) | undefined, lastEcho = '', lastProgress = 0, chars = 0;
   const progress = (text = '') => {
     if (!label || cancelled) return;
@@ -74,7 +75,7 @@ function request<T>(name: string, op: string, args: unknown[] = [], input: numbe
     if (cancelled) return L.quit();
     for (let attempt = 0;; attempt++) {
       const id = crypto.randomUUID(), cmd = helper + quote(JSON.stringify([id, op, a.path, ...args]));
-      const r = await globalThis.EdNativeHost.runSsh(a.dest, a.port, cmd, input, c.generation, progress, cancel => { stop = cancel; }, op === 'grep');
+      const r = await globalThis.EdNativeHost.runSsh(a.dest, a.port, cmd, input, c.generation, progress, cancel => { stop = cancel; }, supervised);
       stop = undefined;
       if (cancelled || r.status === 'cancelled') return L.quit();
       if (r.status === 'exited' && r.code === 255) {
@@ -93,7 +94,8 @@ function request<T>(name: string, op: string, args: unknown[] = [], input: numbe
       if (r.stdoutInvalidUtf8) return signal('file-error', `SSH ${op} returned non-UTF-8 text`);
       const chunks = r.stdoutChunks ?? [];
       const invalid = () => signal('file-error', 'Invalid SSH reply (unexpected shell startup output or incomplete transfer)');
-      const limit = op === 'list' || op === 'grep' ? 64 << 20 : 64 << 10;
+      // The preview is a 64 KiB text excerpt, but its ASCII JSON representation can be larger.
+      const limit = op === 'list' || supervised ? 64 << 20 : op === 'preview' ? 512 << 10 : 64 << 10;
       let header = '', i = 0;
       while (i < chunks.length) {
         const chunk = chunks[i], cut = chunk.indexOf('\n');
@@ -369,6 +371,15 @@ const fs: EdRemoteFiles = {
     const rows = await describe<EdRemoteHit[]>(dir, 'grep', [pattern]);
     for (const row of rows) row.name = a.authority + row.name;
     return rows;
+  },
+  async projectFiles(dir, register) {
+    const { authority } = address(dir);
+    const names = await describe<string[]>(dir, 'project-files', [], true, register);
+    for (let i = 0; i < names.length; i++) names[i] = authority + names[i];
+    return names;
+  },
+  async preview(name, register) {
+    return describe<string | null>(name, 'preview', [], true, register);
   },
 };
 H.remoteFiles = fs;

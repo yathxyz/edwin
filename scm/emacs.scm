@@ -351,6 +351,7 @@ of a line, swap the two characters before point."
    ("C-s" . isearch-forward)         ("C-r" . isearch-backward)
    ("M-%" . replace-string)
    ("M-x" . execute-extended-command)
+   ("C-]" . command-palette)
    ("M-:" . eval-expression)         ("C-x C-e" . eval-last-sexp)
    ("C-M-f" . forward-sexp)          ("C-M-b" . backward-sexp)
    ("C-M-u" . backward-up-list)      ("C-M-k" . kill-sexp)

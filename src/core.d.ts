@@ -1,3 +1,4 @@
+/// <reference path="./fuzzy.d.ts" />
 /* Edwin's shared types: the model the core files (src/*.ts) and desktop Edwin (native/js/*.ts)
    hand each other, and the globals one file sets and the next reads.
 
@@ -918,6 +919,7 @@ interface EdWindow extends SchemeForeign {
   /* made by popToBuffer */
   popup: boolean;
   dedicated: boolean;
+  previewOnly?: boolean;
   parent: EdSplit | null;
   el: HTMLElement | null;
   view: HTMLElement | null;
@@ -961,6 +963,7 @@ interface EdMetrics {
 interface EdFrameState {
   wroot: EdWindowNode | null;
   sel: EdWindow | null;
+  preview?: EdWindow | null;
   winHistory: EdWinConfig[];
   winFuture: EdWinConfig[];
   minibuf: EdBuffer;
@@ -1112,8 +1115,9 @@ interface EdMiniOpts {
   def?: string;
   keepOrder?: boolean;
   listOrder?: boolean;
-  /* whether the completer's candidates are already the matches for INPUT, so the minibuffer does not filter them */
-  filtered?: (input: string) => boolean;
+  query?: (input: string) => string;
+  group?: (cand: string) => number;
+  match?: (cand: string) => string;
   annotate?: ((cand: string) => string) | null;
   label?: (cand: string) => string;
   /* where the completed field starts in the input (a path's last component): the candidates complete what
@@ -1122,6 +1126,7 @@ interface EdMiniOpts {
   [opt: string]: unknown;
 }
 /* E.mini: the minibuffer being read. */
+type EdMiniAction = 'accept' | 'literal' | 'insert' | 'complete';
 interface EdMini {
   prompt: string;
   completer: EdCompleter | null;
@@ -1132,12 +1137,16 @@ interface EdMini {
   index: number;
   cache: string[] | null;
   cacheKey: string | null;
-  cacheAll?: string[] | null;
+  held?: { input: string; key: string };
+  action?: { kind: EdMiniAction; input: string };
+  highlights?: FuzzyRanks;
   scroll: number;
-  matched?: string[] | null;
-  matchedKey?: string | null;
-  asyncKey?: string | null;
+  rankList?: FuzzyList;
+  rankKeys?: string[] | null;
+  rankLarge?: boolean;
+  pending?: Promise<void> | null;
 }
+interface EdPrescientState { tick: number; kinds: Record<string, Record<string, [number, number]>> }
 /* E.isearch: an incremental search in progress. */
 interface EdIsearch {
   dir: number;
@@ -1395,6 +1404,7 @@ interface EdHooks {
   servedPath?: ((path: string) => boolean) | null;
   /* the files offered by find-file, and the file visits (stack.ts) */
   recentFiles?: (() => string[]) | null;
+  recentVisits?: (() => string[]) | null;
   visited?: ((b: EdBuffer, name: string, fresh: boolean) => void) | null;
   wrote?: ((b: EdBuffer, name: string) => void) | null;
   /* redisplay: overlays, presence, a model frame's draw (complete.ts, stack.ts, sync.ts, display.ts) */
@@ -1569,14 +1579,14 @@ interface EdApi {
   abortMini(): void;
   completeMini(): void;
   historyMove(d: number): void;
-  miniCandidates(sync?: boolean): string[];
+  miniCandidates(): string[];
+  refreshMini(): void;
   miniMove(d: number, cycle?: boolean): void;
   miniInsert(): void;
   markUsed(m: EdMini, v: string): void;
-  termRegex(term: string): RegExp;
   histories: Map<string, string[]>;
   historyFor(kind?: string): string[];
-  prescient: { tick: number; kinds: Record<string, Record<string, [number, number]>>; save: (() => void) | null; limit: number };
+  prescient: EdPrescientState & { save: ((kind: string, key: string) => void) | null; bump(state: EdPrescientState, kind: string, key: string): void; limit: number };
   annotateCommand(name: string): string;
   annotateFunction(name: string): string;
   annotateVariable(name: string): string;
@@ -1621,7 +1631,6 @@ interface EdApi {
   modelineFields(w: EdWindow, st: EdWindowState, ptLine: number): EdModelineFields;
   miniView(): EdMiniView;
   echoView(look: EdLook): { text: string; which: boolean };
-  matchSpans(s: string, terms: RegExp[]): [number, number][];
   percent(w: EdWindow): string;
   foldsOf(b: EdBuffer): EdFold[] | null;
   onScroll(w: EdWindow): void;
@@ -1641,6 +1650,8 @@ interface EdApi {
   Window: EdWindowConstructor;
   Split: EdSplitConstructor;
   windowList(): EdWindow[];
+  displayRoot(frame?: EdFrameState): EdWindowNode | null;
+  setWindowPreview(window: EdWindow | null): void;
   selectWindow(w: EdWindow, keepPoint?: boolean): void;
   splitWindow(w: EdWindow | null, dir: string, size?: number): EdWindow;
   deleteWindow(w: EdWindow): void;
@@ -1729,6 +1740,7 @@ interface EdHostStorage {
   set(k: string, v: unknown): boolean;
   remove(k: string): void;
   keys(): string[];
+  update?(k: string, update: (value: string | null) => string): void | Promise<void>;
   /* native: write the storage file now, open it (init) */
   flush?(): void;
   open?(file: string): void;
@@ -1761,6 +1773,8 @@ interface EdRemoteFiles {
   insertFile(b: EdBuffer, path: string): Promise<number>;
   writeRegion(path: string, b: EdBuffer, from: number, to: number): Promise<boolean>;
   list(dir: string | null, background?: boolean, register?: (cancel: () => void) => void): Promise<{ dir: string; home: string; entries: EdRemoteEntry[]; truncated: boolean }>;
+  projectFiles(dir: string, register?: (cancel: () => void) => void): Promise<string[]>;
+  preview(path: string, register?: (cancel: () => void) => void): Promise<string | null>;
   resolve(path: string): Promise<{ dir: boolean; name: string }>;
   remove(path: string, recursive: boolean): Promise<boolean>;
   rename(src: string, dst: string): Promise<unknown>;
@@ -1782,6 +1796,7 @@ interface EdHostTree {
 }
 interface EdHostFiles {
   read(name: string): string | null;
+  preview(name: string): Promise<string | null>;
   write(name: string, text: string): void;
   remove(name: string): void;
   list(): string[];
@@ -1978,10 +1993,8 @@ interface EdPoolApi {
   wordIndex(t: string, src: string, cap: number): EdWordIndex;
   wordsIn(b: EdBuffer, src: string, sync?: boolean): EdWordIndex;
   wordsWithPrefix(ix: EdWordIndex, lower: string, fn: (w: string) => void): void;
-  filterItems(items: string[], terms: [source: string, flags: string][]): Int32Array;
-  /* the matching indexes of ITEMS, in a worker: null when it would not pay */
-  filterAsync(items: string[], terms: RegExp[]): Promise<ArrayLike<number>> | null;
-  unlist(items: string[]): void;
+  rankAsync(list: FuzzyList, opts: FuzzyQuery): Promise<FuzzyRanks> | null;
+  unlist(list: FuzzyList): void;
   /* lex B in a worker: false when it cannot */
   lexAsync(b: EdBuffer): boolean;
   _fail?: unknown;
@@ -2243,6 +2256,8 @@ interface EdNatives {
   cwd(): string;
   now(): number;
   readFile(path: string): string | null;
+  previewFile(path: string, receive: (text: string | null) => void): void;
+  withStorageLock(path: string, update: () => void): void;
   writeFile(path: string, text: string): void;
   appendFile(path: string, text: string): void;
   stat(path: string): { dir: boolean; size: number; mtime: number; mode: number } | null;
@@ -2303,6 +2318,7 @@ interface EdNativeLoop {
   freeze(): void;
   thaw(): void;
   next(): number;
+  previewFile(path: string): Promise<string | null>;
   input(s: string): void;
   signal(name: string): void;
   sock(id: number, line: string | null): void;
@@ -2395,6 +2411,7 @@ declare var ropeSource: string;
 declare var EdHost: EdHost;
 /* editor-core.ts */
 declare var Ed: EdApi;
+declare var EdStartScreen: { show(): EdBuffer | false };
 /* evil-core.ts, evil-ex.ts */
 declare var EvilCore: EvilCoreApi;
 declare var EvilEx: EvilExApi;

@@ -9,9 +9,9 @@ import { validateAgentHub } from '../server/agent-sessions.mts';
 import { clientSurface } from './agent-client-surface.mts';
 
 test('unconfigured served clients: loading the three scripts adds only dormant Ed installers', async t => {
-  // Core load order on main (8fe116b), not an agent-name filter applied to the subject under test.
-  // These ordinary scripts and shipped Scheme are shared by the control and subject in packaged suites.
-  const main = 'scheme runtime text undo-tree editor-core editor-prims evil-core pool complete extras stack ai evil-ex org markdown dired brain ot sync history-view display'.split(' ');
+  // Explicit control inventory, not an agent-name filter applied to the subject under test.
+  // These ordinary scripts and shipped Scheme are shared by the control and subject.
+  const main = 'scheme runtime text fuzzy undo-tree editor-core editor-prims evil-core pool complete extras stack ai evil-ex org markdown dired brain palette start-screen ot sync history-view display'.split(' ');
   const installers = ['installAgentSessions', 'installAgentTranscript', 'installAgentPrompts'];
   // Native boot's FILES is checked against host-node's in native.test.mts. Check the pages' load order too.
   for (const page of ['index.html', 'console/index.html']) {

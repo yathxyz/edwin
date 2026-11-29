@@ -80,7 +80,14 @@ let
 in
 {
   # Edwin's editing core in Node with no browser and no page stand-ins (step E0 of the edwind plan).
-  edwin-headless = suite "headless" [ "headless.test.mts" ];
+  edwin-headless = suite "headless" [
+    "headless.test.mts"
+    "fuzzy.test.mts"
+    "minibuffer-review.test.mts"
+    "palette.test.mts"
+    "preview-local.test.mts"
+    "start-screen.test.mts"
+  ];
   edwin-history = suite "history" [
     "undo-tree.test.mts"
     "history-view.test.mts"
@@ -103,7 +110,7 @@ in
     export HOME=$TMPDIR
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
-    node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts
+    node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts ${edwin}/edwin/test/prescient-browser.test.mts
     touch $out
   '';
 
