@@ -9,6 +9,7 @@ const listeners = new Set<() => void>(), cleaning = new Set<Promise<void>>();
 const mirrored = new Map<number, RemoteJob>();
 const announced = new WeakSet<object>();
 let lastID = 0, closing: Promise<void> | null = null;
+let expiry: (number & { unref?: () => void }) | undefined, expiryAt = Infinity;
 const objectError = (e: unknown): e is object => (typeof e === 'object' && e !== null) || typeof e === 'function';
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 const cancelError = () => new L.SchemeError('job-cancelled', 'Job cancelled', []);
@@ -27,7 +28,19 @@ function publish() {
   for (const fn of listeners) try { fn(); } catch (e) { Ed.reportError(e); }
 }
 function prune(now: number) {
-  while (finished.length && (finished.length > HISTORY_LIMIT || now - finished[0].finishedAt! >= HISTORY_MS)) finished.shift();
+  while (finished.length && (finished.length > HISTORY_LIMIT || finished[0].finishedAt! + HISTORY_MS <= now)) finished.shift();
+  const deadline = finished.length ? finished[0].finishedAt! + HISTORY_MS : Infinity;
+  if (deadline === expiryAt) return;
+  clearTimeout(expiry); expiry = undefined; expiryAt = deadline;
+  if (deadline === Infinity) return;
+  expiry = setTimeout(expire, Math.ceil(deadline - now));
+  expiry.unref?.();
+}
+function expire() {
+  expiry = undefined; expiryAt = Infinity;
+  const before = finished.length;
+  prune(performance.now());
+  if (finished.length !== before) publish();
 }
 function fraction(n: number | undefined) { return Number.isFinite(n) ? Math.max(0, Math.min(n!, 1)) : undefined; }
 function count(n: number | undefined) { return Number.isFinite(n) ? Math.max(0, Math.floor(n!)) : undefined; }
@@ -58,6 +71,8 @@ class Job<T> implements EdJob<T> {
   error: unknown;
   result: T | undefined;
   workFinished: Promise<void> | undefined;
+  private committingNow = false;
+  get committing() { return this.state === 'running' && this.committingNow; }
   private readonly resolve: (v: T) => void;
   private readonly reject: (e: unknown) => void;
   private cancellation: (() => void | PromiseLike<void>)[] = [];
@@ -79,7 +94,7 @@ class Job<T> implements EdJob<T> {
   }
   private stale() {
     const b = this.owner;
-    return b instanceof Ed.Buffer && (!E.buffers.includes(b) || (this.revision !== undefined && this.revision !== b.ver));
+    return !this.committingNow && b instanceof Ed.Buffer && (!E.buffers.includes(b) || (this.revision !== undefined && this.revision !== b.ver));
   }
   launch(work: (ctx: EdJobContext) => T | PromiseLike<T>) {
     const job = this;
@@ -89,6 +104,12 @@ class Job<T> implements EdJob<T> {
       onCancel(fn) {
         if (job.state === 'running') job.cancellation.push(fn);
         else if (job.state === 'cancelled') invokeCancel(fn);
+      },
+      beginCommit() {
+        ctx.throwIfCancelled();
+        if (job.state !== 'running' || job.committingNow) throw new Error('Cannot start a second job commit');
+        job.committingNow = true;
+        return () => { job.committingNow = false; };
       },
       progress(value) {
         if (job.state !== 'running') return;
@@ -121,7 +142,7 @@ class Job<T> implements EdJob<T> {
         this.settle('done');
       } catch (e) {
         if (this.state !== 'running') return;
-        if (this.stale() || L.isQuit(e)) { this.cancel(); return; }
+        if (this.stale() || (!this.committingNow && L.isQuit(e))) { this.cancel(); return; }
         this.error = objectError(e) ? e : new Error(String(e));
         this.reject(this.error);
         if (!this.quiet) {
@@ -134,7 +155,7 @@ class Job<T> implements EdJob<T> {
     });
   }
   cancel() {
-    if (this.state !== 'running') return;
+    if (this.state !== 'running' || this.committingNow) return;
     const callbacks = this.cancellation;
     this.error = cancelError();
     this.reject(this.error);
@@ -163,7 +184,7 @@ class RemoteJob implements EdJob<undefined> {
   private reply = Promise.withResolvers<undefined>();
   readonly promise = this.reply.promise;
   private row: EdJobWire;
-  private readonly peer: EdJobPeer;
+  readonly peer: EdJobPeer;
   error: Error | undefined;
   constructor(row: EdJobWire, peer: EdJobPeer) {
     this.row = row;
@@ -212,18 +233,36 @@ class RemoteJob implements EdJob<undefined> {
   __print() { return `#<job ${this.id} ${this.state} edwind>`; }
 }
 
-function syncPeer(rows: readonly EdJobWire[], peer: EdJobPeer) {
+const validWire = (row: EdJobWire) => Number.isSafeInteger(row.id) && typeof row.name === 'string' && Number.isFinite(row.elapsed);
+function syncPeer(rows: readonly EdJobWire[], peer: EdJobPeer, retired: readonly EdJobWire[] = []) {
   if (!rows.length && !mirrored.size) return;
-  const active = new Set<number>();
+  const visible = new Set<number>();
   for (const row of rows) {
-    if (!Number.isSafeInteger(row.id) || typeof row.name !== 'string' || !Number.isFinite(row.elapsed)) continue;
-    active.add(row.id);
+    if (!validWire(row)) continue;
+    visible.add(row.id);
     const view = mirrored.get(row.id);
     if (view) view.update(row);
     else mirrored.set(row.id, new RemoteJob(row, peer));
   }
-  for (const [id, view] of mirrored) if (!active.has(id)) { view.detach(); mirrored.delete(id); }
+  for (const row of retired) {
+    if (row.state === 'running' || !validWire(row) || visible.has(row.id)) continue;
+    mirrored.get(row.id)?.update(row);
+  }
+  // The wire snapshot is capped. Omission alone cannot settle an active handle.
+  for (const [id, view] of mirrored) {
+    if (view.state !== 'running' && !visible.has(id)) mirrored.delete(id);
+  }
   publish();
+}
+function disconnectPeer(peer: EdJobPeer) {
+  let changed = false;
+  for (const [id, view] of mirrored) {
+    if (view.peer !== peer) continue;
+    view.detach();
+    mirrored.delete(id);
+    changed = true;
+  }
+  if (changed) publish();
 }
 
 const jobs: EdJobs = {
@@ -234,7 +273,7 @@ const jobs: EdJobs = {
     else { job.launch(work); publish(); }
     return job;
   },
-  list() { prune(performance.now()); return [...running.values(), ...mirrored.values(), ...finished.slice().reverse()]; },
+  list() { return [...running.values(), ...mirrored.values(), ...finished.slice().reverse()]; },
   subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
   wait<T>(job: EdJob<T>) {
     const value = job.promise.catch(e => {
@@ -250,6 +289,7 @@ const jobs: EdJobs = {
     return promise;
   },
   syncPeer,
+  disconnectPeer,
   reported: e => objectError(e) && announced.has(e),
   cancelOwner(owner) {
     const key = typeof owner === 'string' ? projectKey(owner) : owner;
@@ -360,7 +400,13 @@ CMD('list-jobs', '', '', 'Show running and recently finished background jobs.', 
   if (b.pt === 0 && rows.length) b.pt = Ed.lineStartB(b, 3);
   return b;
 });
-CMD('jobs-cancel-at-point', '', '', 'Cancel the job on this line.', () => { atPoint().cancel(); refresh(true); return false; });
+CMD('jobs-cancel-at-point', '', '', 'Cancel the job on this line.', () => {
+  const job = atPoint();
+  if (job.committing) Ed.message('Commit already authorized; waiting for the outcome');
+  else job.cancel();
+  refresh(true);
+  return false;
+});
 CMD('jobs-show-output', '', '', 'Show the output, error or textual result of the job on this line.', () => {
   const j = atPoint(), b = Ed.getBufferCreate(`*Job ${j.id}*`);
   const fill = (text: string) => {

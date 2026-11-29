@@ -33,6 +33,8 @@ interface EdJobContext {
   readonly cancelled: boolean;
   throwIfCancelled(): void;
   onCancel(fn: () => void | PromiseLike<void>): void;
+  /** Fence a dispatched irreversible operation until its outcome is known. Release only if not dispatched. */
+  beginCommit(): () => void;
   progress(value: EdJobProgress): void;
   setPlaceholder(mark?: EdJobPlaceholder): void;
   write(text: string): void;
@@ -47,6 +49,7 @@ interface EdJob<T> {
   readonly startedAt: number;
   readonly finishedAt: number | null;
   readonly state: EdJobState;
+  readonly committing?: boolean;
   readonly progress: EdJobProgress | null;
   readonly promise: Promise<T>;
   readonly output: string;
@@ -56,13 +59,15 @@ interface EdJob<T> {
 }
 interface EdJobs {
   start<T>(options: EdJobOptions, work: (ctx: EdJobContext) => T | PromiseLike<T>): EdJob<T>;
+  // Local active jobs are in launch order; they precede the bounded local history.
   list(): readonly EdJob<unknown>[];
   subscribe(fn: () => void): () => void;
   wait<T>(job: EdJob<T>): Promise<T>;
   reported(error: unknown): boolean;
   cancelOwner(owner: EdJobOwner): void;
   shutdown(timeout?: number): Promise<void>;
-  syncPeer(rows: readonly EdJobWire[], peer: EdJobPeer): void;
+  syncPeer(rows: readonly EdJobWire[], peer: EdJobPeer, retired?: readonly EdJobWire[]): void;
+  disconnectPeer(peer: EdJobPeer): void;
 }
 interface EdApi {
   jobs: EdJobs;

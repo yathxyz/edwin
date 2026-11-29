@@ -54,3 +54,20 @@ test('browser job animation changes only the decorative layers and restores the 
   assert.deepEqual(JSON.parse(out), { hiddenInitially: true, active: 'writing', activePaint: true,
     unchangedNodes: true, mutations: 0, staticClock: true, restored: true, idle: true, unchangedText: true });
 });
+
+test('ordinary browser redisplay skips the idle job clock and decorations', async t => {
+  const out = await inStandalonePage(t, `
+    const activity = Ed.jobActivity, clock = win.performance.now, windowActivity = activity.forWindow;
+    let clockReads = 0, decorations = 0;
+    win.performance.now = () => { clockReads++; return clock.call(win.performance); };
+    activity.forWindow = (...args) => { decorations++; return windowActivity(...args); };
+    try {
+      for (let i = 0; i < 5; i++) activity.refresh(true);
+      const idleClockReads = clockReads;
+      Ed.E.current.text = 'typing without any jobs';
+      Ed.render();
+      return JSON.stringify({ idleClockReads, decorations, pending: activity.timerPending });
+    } finally { win.performance.now = clock; activity.forWindow = windowActivity; }
+  `, false, {}, true);
+  assert.deepEqual(JSON.parse(out), { idleClockReads: 0, decorations: 0, pending: false });
+});

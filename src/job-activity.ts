@@ -90,6 +90,10 @@ function arm(at: number) {
   timer = Number.isFinite(at) ? setTimeout(() => { due = Infinity; timer = undefined; refresh(); }, Math.max(0, Math.ceil(at - performance.now()))) : undefined;
 }
 function refresh(painting = false, settings = false) {
+  if (!running.length && !visible.length) {
+    if (timer !== undefined) arm(Infinity);
+    return;
+  }
   const now = performance.now(), frames = E.frames;
   let reveal = Infinity, next: Entry[] = [], ticking = false, marks = '';
   if (frames.length) for (const job of running) {
@@ -155,6 +159,7 @@ Ed.jobActivity = {
   forWindow: activity,
   refresh,
   setNativeReduced(value) { if (nativeReduced !== value) { nativeReduced = value; refresh(false, true); } },
+  get visible() { return visible.length !== 0; },
   get revision() { return revision; },
   get timerPending() { return timer !== undefined; },
 };

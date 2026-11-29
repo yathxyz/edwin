@@ -1,7 +1,11 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { startEdwin } from './headless.mts';
+import vm from 'node:vm';
+import { install as installEditorJobs, shutdown as stopEditorJobs } from '../server/editor-jobs.mts';
+import type { Server } from '../server/main.mts';
+import type { Client } from '../server/session.mts';
+import { FILES, coreSource, createHost, startEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
 
 const ed = await startEdwin(), { Ed, E, L } = ed, jobs = Ed.jobs;
@@ -13,6 +17,26 @@ const until = async (ok: () => boolean, timeout = 5000) => {
     await sleep(5);
   }
 };
+
+type JobFeed = { t: 'editor-jobs'; rows: EdJobWire[]; retired?: EdJobWire[] };
+async function jobFeed(t: TestContext, daemonJobs: EdJobs) {
+  let subscribe!: (c: Client) => void;
+  const server = {
+    Ed: { jobs: daemonJobs },
+    buffers: { byId: new Map() },
+    onDisconnect() {},
+    onMessage(_type: string, receive: typeof subscribe) { subscribe = receive; },
+    defineCommand() {},
+  } as unknown as Server;
+  await installEditorJobs(server);
+  t.after(() => stopEditorJobs(server));
+  return () => {
+    const messages: JobFeed[] = [];
+    const receive = (m: JobFeed) => { messages.push(m); };
+    subscribe({ kind: 'frame', caps: { editorJobs: true }, closed: false, send: receive, sendBulkish: receive } as unknown as Client);
+    return messages;
+  };
+}
 
 test('running jobs publish normalized progress and keep output and result after settling', async () => {
   const gate = Promise.withResolvers<string>();
@@ -105,6 +129,40 @@ test('kill-buffer cancels exactly the dead owner, and a changed revision cannot 
   assert.equal(replacement.text, 'new text');
 });
 
+test('a dispatched commit reports its outcome even after cancellation or loss of its owner', async () => {
+  const b = Ed.getBufferCreate('*Commit owner*');
+  const authorized = Promise.withResolvers<void>(), ack = Promise.withResolvers<void>();
+  const lost = new Error('commit outcome unknown');
+  let cancelledCommit = false;
+  const job = jobs.start({ name: 'Test commit', owner: b, quiet: true }, async (ctx: EdJobContext) => {
+    ctx.onCancel(() => { cancelledCommit = true; });
+    ctx.beginCommit();
+    authorized.resolve();
+    await ack.promise;
+  });
+  await authorized.promise;
+  job.cancel();
+  L.call('kill-buffer', [b]);
+  assert.equal(job.state, 'running');
+  assert.equal(cancelledCommit, false);
+  ack.reject(lost);
+  await assert.rejects(job.promise, error => error === lost);
+  assert.equal(job.state, 'failed');
+  assert.equal(job.committing, false);
+
+  const retract = Promise.withResolvers<void>(), teardown = Promise.withResolvers<void>();
+  const staged = jobs.start({ name: 'Undispatched commit', quiet: true }, async (ctx: EdJobContext) => {
+    const release = ctx.beginCommit();
+    release();
+    retract.resolve();
+    ctx.onCancel(teardown.resolve);
+    await teardown.promise;
+  });
+  await retract.promise;
+  staged.cancel();
+  await assert.rejects(staged.promise, cancelled);
+});
+
 test('closing a project tab cancels its jobs but not editor-owned jobs', async () => {
   ed.eval('(set! project-switch-use-tabs #t)');
   Ed.tabs.switchProject('/job-project/');
@@ -173,6 +231,156 @@ test('idle and sub-300 ms jobs do not animate or redraw the model frame', { time
   assert.equal(Ed.jobActivity.timerPending, false);
   await sleep(325);
   assert.equal(draws, last, 'no model frames are drawn after activity goes idle');
+});
+
+test('omission cannot settle a remote wait or lose its placeholder revision', async t => {
+  const b = Ed.getBufferCreate('remote-job-position');
+  b.sver = 7; b.queue = [];
+  const peer: EdJobPeer = { buffer: id => id === 'target' ? b : undefined, request: async () => assert.fail('unexpected peer request') };
+  const row: EdJobWire = {
+    id: 1, name: 'remote job fixture', state: 'running', kind: 'work',
+    foreground: false, elapsed: 10, owner: null, progress: null,
+    placeholder: { buffer: 'target', ver: 7, pos: 3 },
+  };
+  t.after(() => jobs.disconnectPeer(peer));
+  jobs.syncPeer([row], peer);
+  const current = () => (jobs.list() as readonly EdJob<unknown>[]).find(j => j.name === row.name);
+  const view = current();
+  assert.ok(view);
+  assert.equal(view.placeholder?.position(), 3);
+  const wait = jobs.wait(view);
+  void wait.catch(() => {});
+
+  jobs.syncPeer([], peer);
+  assert.equal(current(), view);
+  assert.equal(view.state, 'running');
+  b.sver = 8;
+  assert.equal(view.placeholder?.position(), -1);
+  jobs.syncPeer([{ ...row, placeholder: { buffer: 'target', ver: 8, pos: 5 } }], peer);
+  assert.equal(current(), view);
+  assert.equal(view.placeholder?.position(), 5);
+  b.queue.push({});
+  assert.equal(view.placeholder?.position(), -1);
+  b.queue.length = 0;
+
+  const rejected = assert.rejects(wait, /actual job failure/);
+  jobs.syncPeer([], peer, [{ ...row, state: 'failed', error: 'actual job failure', placeholder: undefined }]);
+  await rejected;
+  assert.equal(view.state, 'failed');
+  assert.equal(current(), undefined);
+
+  jobs.syncPeer([{ ...row, id: 2, state: 'done', placeholder: undefined }], peer);
+  const completed = current();
+  assert.ok(completed);
+  await completed.promise;
+  jobs.syncPeer([], peer);
+  assert.equal(completed.state, 'done');
+  assert.equal(current(), undefined);
+
+  jobs.syncPeer([{ ...row, id: 3 }], peer);
+  const detached = current();
+  assert.ok(detached);
+  jobs.disconnectPeer(peer);
+  await assert.rejects(detached.promise, cancelled);
+  assert.equal(current(), undefined);
+});
+
+test('bounded job snapshots deliver terminal updates to frames that saw the running job', async t => {
+  const done = Promise.withResolvers<void>(), failed = Promise.withResolvers<void>(), held = Promise.withResolvers<void>();
+  const gates = [done, failed];
+  const active: EdJob<void>[] = Array.from({ length: 129 }, (_, i) =>
+    jobs.start({ name: `wire job ${i}`, quiet: true }, () => (gates[i] ?? held).promise));
+  t.after(() => { for (const job of active) job.cancel(); held.resolve(); });
+  const subscribe = await jobFeed(t, jobs);
+  const early = subscribe();
+  assert.equal(early[0].rows.length, 128);
+  assert.equal(early[0].rows.at(-1)?.id, active[127].id);
+
+  done.resolve();
+  await active[0].promise;
+  assert.ok(jobs.list().includes(active[0]), 'the first terminal row is retained locally');
+  const late = subscribe();
+  assert.equal(late[0].rows.at(-1)?.id, active[128].id);
+  assert.equal(late[0].retired, undefined);
+  await until(() => early.length === 2);
+  assert.equal(late.length, 1, 'the later frame did not see the retired job and its snapshot did not change');
+  assert.equal(early[1].rows.length, 128);
+  assert.equal(early[1].rows.at(-1)?.id, active[128].id);
+  assert.ok(!early[1].rows.some(row => row.id === active[0].id));
+  assert.deepEqual(early[1].retired?.map(row => [row.id, row.state]), [[active[0].id, 'done']]);
+
+  failed.reject(new Error('wire job failed'));
+  await assert.rejects(active[1].promise, /wire job failed/);
+  await Promise.all(Array.from({ length: 33 }, () => jobs.start({ name: 'history churn' }, () => undefined).promise));
+  assert.ok(!jobs.list().includes(active[1]), 'the second terminal row fell out of local history before flush');
+  await until(() => early.length === 3 && late.length === 2);
+  for (const message of [early[2], late[1]]) {
+    assert.equal(message.rows.length, 128);
+    assert.ok(!message.rows.some(row => row.id === active[1].id));
+    assert.deepEqual(message.retired?.map(row => [row.id, row.state, row.error]), [[active[1].id, 'failed', 'wire job failed']]);
+  }
+});
+
+test('one retention timer removes idle jobs from the open list and daemon feed', async t => {
+  let now = 1000, clocked = false;
+  const pending = new Map<symbol, { at: number; run: () => void }>();
+  const host = createHost({ workers: false });
+  const ctx = vm.createContext({
+    EdHost: host, console, performance: { now: () => now }, queueMicrotask, TextEncoder, TextDecoder,
+    setTimeout(run: () => void, ms: number) {
+      if (!clocked) return setTimeout(run, ms);
+      const token = Symbol();
+      pending.set(token, { at: now + ms, run });
+      return token;
+    },
+    clearTimeout(timer: symbol | NodeJS.Timeout | undefined) {
+      if (typeof timer === 'symbol') pending.delete(timer);
+      else clearTimeout(timer);
+    },
+  });
+  for (const name of FILES) {
+    const { text, filename } = coreSource(name);
+    vm.runInContext(text, ctx, { filename });
+  }
+  const { Ed: view } = ctx as { Ed: Edwin };
+  view.boot({ host });
+  await view.whenIdle();
+  clocked = true;
+  const frame = view.makeFrame(null, { backend: { tty: true, size: () => ({ cols: 100, rows: 20 }), draw() {} } });
+  t.after(() => frame.destroy());
+  const advance = (time: number) => {
+    now = time;
+    for (const [token, timer] of pending) if (timer.at <= now) { pending.delete(token); timer.run(); }
+  };
+
+  await view.jobs.start({ name: 'old result' }, () => 'old output').promise;
+  advance(2000);
+  await view.jobs.start({ name: 'new result' }, () => 'new output').promise;
+  const subscribe = await jobFeed(t, view.jobs);
+  const messages = subscribe();
+  view.feedKey('<cmd:list-jobs>');
+  await view.whenIdle();
+  const list = view.E.current;
+  assert.equal(list.name, '*Jobs*');
+  assert.match(list.text, /old result/);
+  assert.match(list.text, /new result/);
+  assert.equal(messages[0].rows.length, 2);
+  assert.deepEqual(Array.from(pending.values(), timer => timer.at), [61_000]);
+
+  advance(61_000);
+  await Promise.resolve(); // Refresh from the expiry publication, without reading the registry.
+  assert.doesNotMatch(list.text, /old result/);
+  assert.match(list.text, /new result/);
+  assert.deepEqual(Array.from(pending.values(), timer => timer.at), [62_000]);
+  await until(() => messages.length === 2);
+  assert.deepEqual(Array.from(messages[1].rows, row => row.name), ['new result']);
+
+  advance(62_000);
+  await Promise.resolve();
+  assert.doesNotMatch(list.text, /new result/);
+  assert.equal(pending.size, 0, 'no retention timer remains with empty history');
+  await until(() => messages.length === 3);
+  assert.equal(messages[2].rows.length, 0);
 });
 
 test('shutdown closes admission, awaits cooperative cancellation and is bounded for uncooperative work', async () => {

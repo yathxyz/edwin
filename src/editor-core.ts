@@ -2993,8 +2993,13 @@ function modelineElement(w: EdWindow, c: string) {
 }
 function putText(el: EcTextEl, s: string) { if (el._t !== s) { el.textContent = s; el._t = s; } }
 const jobMarks = new WeakMap<EdWindow, { layer: HTMLElement; marks: EcTextEl[] }>();
+const paintedJobActivity = new WeakSet<EdWindow>();
 function renderJobActivity(w: EdWindow) {
-  const f = FS() as EdFrame, activity = Ed.jobActivity?.forWindow(f, w);
+  const visuals = Ed.jobActivity;
+  if (!visuals?.visible && !paintedJobActivity.has(w)) return;
+  const f = FS() as EdFrame, activity = visuals?.visible ? visuals.forWindow(f, w) : undefined;
+  if (activity && (activity.owner || activity.global || activity.cursor || activity.placeholders.length)) paintedJobActivity.add(w);
+  else if (!paintedJobActivity.delete(w)) return;
   const owner = modelineElement(w, 'ml-job-owner'), global = modelineElement(w, 'ml-job-global');
   for (const [el, field, prefix] of [[owner, activity?.owner, ''], [global, activity?.global, `Jobs ${activity?.global?.count} `]] as const) {
     if (el.hidden !== !field) el.hidden = !field;

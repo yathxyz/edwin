@@ -14,6 +14,7 @@ interface EdApi {
     forWindow(frame: EdFrame, window: EdWindow): EdJobWindowActivity;
     refresh(painting?: boolean, settings?: boolean): void;
     setNativeReduced(value: boolean): void;
+    readonly visible: boolean;
     readonly revision: number;
     readonly timerPending: boolean;
   };
