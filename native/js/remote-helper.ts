@@ -159,6 +159,9 @@ def access_metadata(fd):
         return {key: os.getxattr(fd, key) for key in os.listxattr(fd)
                 if key.startswith(('system.', 'security.', 'trusted.'))}
     except (AttributeError, OSError) as e:
+        # A filesystem without extended attributes has no ACLs or security attributes to keep.
+        if isinstance(e, OSError) and e.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            return {}
         raise ValueError('Cannot verify SSH file ACLs or security attributes: ' + str(e)) from e
 
 def preserve_access(src, dst, original):
