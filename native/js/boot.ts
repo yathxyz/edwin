@@ -16,9 +16,9 @@ const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'direct';
-/* Agent installers only run in served frames. Standalone keeps views and on-demand protocol code out
-   of the snapshot. Brain supplies primitives needed by shipped Scheme; init extends the start screen map. */
-const LATE = ['palette', 'vc-diff', 'vc-jj', 'lsp-rpc', 'editorconfig', 'history-view', 'window-tabs', 'window-layouts', 'display'];
+/* Keep on-demand views, parsers and the served protocol out of the snapshot. Main loads these
+   before user init. The shipped Scheme needs Brain, the grep/Git maps, and declarations for tools. */
+const LATE = ['palette', 'vc-diff', 'vc-jj', 'lsp-rpc', 'syntax', 'editorconfig', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts', 'display'];
 for (const f of FILES) {
   if (globalThis.EdBootAttach || (!f.startsWith('agent-') && !LATE.includes(f))) N.load(f);
 }
