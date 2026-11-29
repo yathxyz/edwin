@@ -290,6 +290,10 @@ async function readRange(): Promise<EdRange> {
       if (!seq) {
         if (/^[1-9]$/.test(k) || (k === '0' && count2)) { count2 += k; E.opShow += k; continue; }
         if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
+        if (opSym === intern('evil-delete') && opKeys.join(' ') === 'd' && (k === 'o' || k === 'p') && E.sel && globalThis.EdSideDiff?.active(E.sel)) {
+          L.call(k === 'o' ? 'diff-take-change' : 'diff-push-change', []);
+          throw new OpDone();
+        }
         if (k === 'v' || k === 'V' || k === 'C-v') { forced = ({ v: 'char', V: 'line', 'C-v': 'block' } as Record<string, string>)[k]; E.opShow += k; continue; }
       }
       seq = seq ? seq + ' ' + k : k;
@@ -1004,6 +1008,7 @@ D('evil--window-line', 'WHICH &optional COUNT', 'Start of the top (H), middle (M
 });
 function scrollBy(lines: number, movePoint: boolean) {
   const w = E.sel!, b = cur();
+  if (globalThis.EdSideDiff?.scroll(w, lines, movePoint)) return;
   Ed.scrollWindow(w, lines);
   if (movePoint) { const total = Ed.lineCountB(b), target = Math.max(1, Math.min(total, Ed.lineNoB(b, b.pt) + lines)); b.pt = firstNonBlank(b.rope, Ed.lineStartB(b, target)); }
   else {

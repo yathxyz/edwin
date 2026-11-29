@@ -1,0 +1,20 @@
+interface SideDiffConflict { start: number; end: number; ours: string; theirs: string }
+type SideDiffInput = { buffer: EdBuffer } | { name: string; text: string };
+type SideDiffTone = '' | 'diff-add' | 'diff-remove' | 'diff-change' | 'diff-gap';
+interface SideDiffRowView { pos: number; gap: boolean; tone: SideDiffTone }
+interface SideDiffViewport {
+  entries: SideDiffRowView[];
+  from: number;
+  count: number;
+  words?: Map<number, readonly number[]>;
+}
+interface SideDiffApi {
+  open(inputs: SideDiffInput[], options?: { focus?: number; conflicts?: SideDiffConflict[] }): Promise<EdBuffer[]>;
+  openFiles(left: string, right: string, readOnly?: boolean): Promise<EdBuffer[]>;
+  prepare(selected: EdWindow, point: number, rows: number): void;
+  viewport(window: EdWindow, rows: number): SideDiffViewport | null;
+  active(window: EdWindow): boolean;
+  scroll(window: EdWindow, by: number, movePoint?: boolean): boolean;
+  keys(buffer: EdBuffer): EdKeymap | null;
+}
+declare var EdSideDiff: SideDiffApi;

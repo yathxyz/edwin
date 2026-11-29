@@ -3,6 +3,7 @@
    Emacs daemon. On Windows, edwin also attaches when explicitly pointed at a remote edwind.
 
      edwin [-nw | -g] [-R] [+LINE] [FILE | -]...
+     edwin [-nw | -g] [-R] --diff LEFT RIGHT
      edwinclient [-t | -c] [-R] [-a] [--socket PATH | --remote HOST:SOCKET] [+LINE] [FILE | -]...
      edwinclient [-a] [--socket PATH | --remote HOST:SOCKET] -e FORM...
 
@@ -20,7 +21,7 @@ const N = globalThis.__n, H = globalThis.EdNativeHost, T = globalThis.EdTerm;
 const client = N.client(), windows = N.windows(), NAME = client ? 'edwinclient' : 'edwin';
 /* The command line, as parseArgs reads it. line: +LINE (Infinity for + alone); files: with -e, the FORMs (every
    argument after it, and a FILE before it too, as emacsclient takes them). */
-interface MainOpts { files: string[]; line: number | null; readOnly: boolean; eval: boolean; stdin: boolean; help: boolean; version: boolean }
+interface MainOpts { files: string[]; line: number | null; readOnly: boolean; eval: boolean; stdin: boolean; diff: boolean; help: boolean; version: boolean }
 const VERSION = `${NAME} DT3`;
 const LEAVE = `Leave with :q (or :wq, ZZ, C-x C-c); :cq leaves with exit status 1.
 ${windows ? 'Shell suspend is not supported on Windows.' : 'C-z suspends to the shell.'}`;
@@ -46,12 +47,14 @@ when none answers edwinclient says so and exits with status 1. Notes under edwin
 buffers, shared with its other frames; every other file is this frame's own.
 ${LEAVE} edwind's init file is the one that runs.
 ` : `Usage: edwin [OPTION]... [+LINE] [FILE]...
+       edwin [OPTION]... --diff LEFT RIGHT
 Edit FILEs in Edwin, in this terminal or in a window. ${windows ? 'Set $EDWIN_SOCKET to ssh://HOST/SOCKET to attach remotely.' : 'edwin never attaches to edwind; edwinclient does.'}
 
   -nw, -t, --no-window  use this terminal (the default)
   -g, --gui          open a window (EDWIN_FONT="Family 11" sets its font)
   --geometry=COLSxROWS  the window's first size in characters (100x36)
   -R, --read-only    visit the files read-only
+  --diff LEFT RIGHT  compare two files side by side in an editor tab
 ${windows ? `  --remote HOST:SOCKET  attach to edwind through SSH; FILEs are its notes
   --daemon           not supported on Windows` : `  --daemon           start your own edwind in the background (--fg-daemon: in the foreground), for
                      edwinclient to attach to, as emacsclient does to emacs --daemon`}
@@ -71,7 +74,7 @@ trace('main');
 
 /* main.rs read the same command line before V8 started, and acted on it only when this finds nothing wrong. */
 function parseArgs(argv: string[]) {
-  const o: MainOpts = { files: [], line: null, readOnly: false, eval: false, stdin: false, help: false, version: false };
+  const o: MainOpts = { files: [], line: null, readOnly: false, eval: false, stdin: false, diff: false, help: false, version: false };
   let opts = true, named = 0, forms = 0;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -86,6 +89,10 @@ function parseArgs(argv: string[]) {
       if (!g || Number(g[1]) > 0xffffffff || Number(g[2]) > 0xffffffff) throw new Error(`--geometry wants COLSxROWS, not ${a.slice(11)}`);
     }
     else if (a === '-R' || a === '--read-only') o.readOnly = true;
+    else if (!client && a === '--diff') {
+      if (o.diff) throw new Error('--diff can be given only once');
+      o.diff = true;
+    }
     else if (a === '-') o.stdin = true;
     else if (/^\+\d*$/.test(a)) o.line = a === '+' ? Infinity : Number(a.slice(1));
     else if (!client && ['-nw', '--no-window', '-t', '-g', '--gui'].includes(a)) { /* main.rs chose */ }
@@ -109,6 +116,9 @@ function parseArgs(argv: string[]) {
     else o.files.push(a);
   }
   if (o.eval && !forms && !o.help && !o.version) throw new Error('-e needs a form');
+  if (o.diff && (o.files.length !== 2 || o.stdin || o.line !== null)) {
+    throw new Error('--diff needs exactly two file names (no +LINE or standard input)');
+  }
   return o;
 }
 
@@ -434,8 +444,10 @@ async function start() {
     frame = view;
     return view;
   };
-  if (opts.files.some(f => remoteFiles?.isPath(f))) { await makeFrame(); Ed.render(); }
-  for (const f of opts.files.slice().reverse()) {
+  const initialCount = opts.diff ? 0 : opts.files.length;
+  if (initialCount && opts.files.some(f => remoteFiles?.isPath(f))) { await makeFrame(); Ed.render(); }
+  for (let i = initialCount - 1; i >= 0; i--) {
+    const f = opts.files[i];
     try {
       const isNew = !remoteFiles?.isPath(f) && !remoteNote(f) && N.stat(H.resolve(f)) === null;
       const b = await (remoteFiles?.isPath(f) ? L.call('find-file', [f])
@@ -459,7 +471,10 @@ async function start() {
   if (bootMessage) view.echo = bootMessage;
   const noFiles = !opts.files.length && !opts.stdin;
   const restored = await Ed.layouts.start(attached?.socket, noFiles);
-  if (!restored && !edwind && noFiles) EdStartScreen.show();
+  if (opts.diff) {
+    try { await EdSideDiff.openFiles(opts.files[0], opts.files[1], opts.readOnly); }
+    catch (e) { finish(1, `${NAME}: ${Ed.errorText(e)}`); return; }
+  } else if (!restored && !edwind && noFiles) EdStartScreen.show();
   Ed.render();
   if (N.env('EDWIN_TRACE')) setTimeout(() => trace('first draw'), 0);
 }

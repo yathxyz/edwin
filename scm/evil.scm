@@ -1388,6 +1388,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
    ("tabfir[st]" . tab-first) ("tabr[ewind]" . tab-first) ("tabl[ast]" . tab-last)
    ("tabm[ove]" . evil-ex-tab-move) ("tabrename" . evil-ex-tab-rename) ("tabundo" . tab-undo)
    ("undotree" . undo-tree-visualize) ("history" . buffer-history)
+   ("diffsplit" . evil-diffsplit)
    ("sp[lit]" . evil-window-split-file) ("vs[plit]" . evil-window-vsplit-file) ("new" . evil-window-new)
    ("on[ly]" . evil-window-close-others) ("clo[se]" . delete-window) ("q[uit]" . evil-quit)))
 

@@ -16,12 +16,14 @@ type EcLineBoth = { html: string; runs: EdRun[] };
 type EcLineVal = string | EdRun[] | EcLineBoth;
 type EcLineCache = Map<string, EcLineVal> & { names?: string[] };
 type EcLine = { o: number; n: number | null; cl: boolean; html: string | undefined; pulse: boolean; runs?: EdRun[]; text?: string };
+type EcDiffLine = EcLine & { tone?: SideDiffTone };
 type EcRendered = EcLine[] & { seg?: string; cache?: Map<string, EcLineVal> | null };
 type EcLexSeg = { cls: ArrayLike<number>; names: string[] };
 type EcPulse = { b: EdBuffer; ls: number };
 interface EcRenderOpts extends EdRenderOpts {
   active?: boolean; numbers?: 'relative' | 'absolute' | null; cursorClass?: string; onChar?: boolean; hl?: RegExp | null;
   current?: [number, number] | null; isearch?: EdIsearch | null; avy?: Map<number, string> | null; pulse?: number; cache?: Map<string, EcLineVal> | null;
+  unfolded?: boolean; phantom?: boolean; diffWords?: Map<number, readonly number[]>;
 }
 interface EcWindowState extends EdWindowState { opts: EcRenderOpts }
 interface EcMetrics extends EdMetrics { sgen: number; ch: number; mono: boolean; padT: number; padX: number; nowrap: boolean; cw0: number; oh0: number; ow0: number; cw: number; top: number; oh: number }
@@ -1229,6 +1231,8 @@ function activeMaps(b?: EdBuffer | null) {
   b = b || E.current;
   const out: EdKeymap[] = [];
   if (b.minibuf && E.mini) { const m = KM('minibuffer-local-map'); if (m) out.push(m); }
+  const diff = globalThis.EdSideDiff?.keys(b);
+  if (diff) out.push(diff);
   if (hooks.stateMaps) out.push(...hooks.stateMaps(b));
   if (minorModes.size) out.push(...minorMaps(b));
   const mm = KM(b.mode + '-map'); if (mm) out.push(mm);
@@ -1775,6 +1779,15 @@ function applyBackgroundEdit(b: EdBuffer, s: number, e: number, text: string) {
   b.modified = true;
   if (before) recordUndo(b, before, false);
 }
+/* A single undo transaction, including when the target of a command is in another window. */
+function applyBackgroundEdits(b: EdBuffer, ops: EdEditOp[]) {
+  checkRO(b);
+  const before = b !== E.current && !E.suppressUndo && !b.shared ? snap(b) : null;
+  if (applyOps(b, ops).length) {
+    b.modified = true;
+    if (before) recordUndo(b, before, false);
+  }
+}
 function advanceNeutralHistory(b: EdBuffer, before: EdSnap) {
   const h = (b as Buffer)._history;
   if (!h || h.ver !== before.ver || h.ver === b.ver) return;
@@ -2278,7 +2291,7 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
   const lines = o.lines !== false;
   const pt = o.pt === undefined ? b.pt : o.pt;
   const curLine = lines ? lineNoB(b, pt) : 1;
-  const folds = lines ? foldsOf(b) : null;
+  const folds = lines && !o.unfolded ? foldsOf(b) : null;
   let ls = lines ? bol(r, Math.max(0, Math.min(o.from || 0, n))) : 0;
   if (folds) { const f = foldAt(folds, ls); if (f) ls = Math.min(n, f.e + 1); }
   const count = lines ? (o.count || 1e9) : 1e9;
@@ -2305,7 +2318,7 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
   const depths = cls && b._ld && truthy(L.get('rainbow-delimiters-enabled')) ? b._ld as Uint8Array : null;
   const key = (k: number) => ((cls && k < n ? cls[k] : ecls ? ecls[k - from] || 0 : 0) << 8) | flags[k - from] | (depths && cls![k] === C.PAR ? (depths[k] + 1) << 5 : 0);
   const last = lastLineStart(r);
-  const showPhantom = pt === n || n === 0;
+  const showPhantom = o.phantom || pt === n || n === 0;
   const out: EcRendered = [];
   const wantRuns = !!o.runs, wantHtml = o.html !== false || !wantRuns;
   let R: EdRun[] | null = null;
@@ -2329,6 +2342,8 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
     if (folds) vis += seg.slice(ls - from, le - from) + (foldEndingAt(folds, le) ? ellT : '') + seg.slice(le - from, le - from + 1);
     let html = '', start = ls;
     const rel = lines ? ls : 0;
+    const words = o.diffWords?.get(ls);
+    let word = 0, emphasis = '';
     /* The keys (class, flags, depth) of the line's characters and of its end, read once. */
     const len = le - ls + 1;
     if (KBUF.length < len) KBUF = new Uint16Array(len + (len >> 1) + 1024);
@@ -2336,7 +2351,7 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
     for (let k = ls; k <= le; k++) kb[k - ls] = key(k);
     let ck: string | null = null;
     if (next && len <= 8192) {
-      ck = ckPre + (pt >= ls && pt <= le ? pt - ls : -1) + '|' + (le < n ? 1 : 0) + (folds && foldEndingAt(folds, le) ? 'E' : '') + '|' + seg.slice(ls - from, le - from) + '\u0000' + String.fromCharCode.apply(null, kb.subarray(0, len) as unknown as number[]);
+      ck = ckPre + (words ? words.join(',') : '') + '|' + (pt >= ls && pt <= le ? pt - ls : -1) + '|' + (le < n ? 1 : 0) + (folds && foldEndingAt(folds, le) ? 'E' : '') + '|' + seg.slice(ls - from, le - from) + '\u0000' + String.fromCharCode.apply(null, kb.subarray(0, len) as unknown as number[]);
       const hit = cache ? cache.get(ck) : undefined;
       if (hit !== undefined) { next.set(ck, hit); pushLine(hit, le); continue; }
     }
@@ -2344,10 +2359,12 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
     const flush = (end: number) => {
       if (end <= start) return;
       const kk = kb[start - ls];
-      if (R) R.push({ s: start - ls, e: end - ls, cls: spanClass(names[kk >> 8], kk & 255) });
-      if (wantHtml) html += `<span class="${spanClass(names[kk >> 8], kk & 255)}" data-o="${start - rel}">${esc(t.slice(start, end))}</span>`;
+      const classes = spanClass(names[kk >> 8], kk & 255) + emphasis;
+      if (R) R.push({ s: start - ls, e: end - ls, cls: classes });
+      if (wantHtml) html += `<span class="${classes}" data-o="${start - rel}">${esc(t.slice(start, end))}</span>`;
     };
     for (let k = ls; k <= le; k++) {
+      while (words && words[word] <= k - ls) { flush(k); start = k; emphasis = ++word % 2 ? ' diff-word' : ''; }
       if (o.avy && o.avy.has(k)) {
         flush(k);
         const lab = o.avy.get(k)!, w = Math.min(lab.length, Math.max(1, le - k));
@@ -2360,7 +2377,7 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
         const ch = t.charAt(k), atEnd = k === le;
         const kc = atEnd ? '' : cls ? CLS_NAMES[cls[k]] : ecls ? names[ecls[k - from]] || '' : '';
         const fk = flags[k - from] || 0;
-        const ccls = `cur ${cursorClass}${o.active ? '' : ' ghost'}${kc ? ' ' + kc : ''}${fk & FLAG.REGION ? ' rg' : ''}${fk & FLAG.PAREN ? ' pm' : ''}`;
+        const ccls = `cur ${cursorClass}${o.active ? '' : ' ghost'}${kc ? ' ' + kc : ''}${fk & FLAG.REGION ? ' rg' : ''}${fk & FLAG.PAREN ? ' pm' : ''}${emphasis}`;
         if (R) R.push({ s: k - ls, e: atEnd ? k - ls : k - ls + 1, cls: ccls, k: 'cur' });
         if (wantHtml) html += `<span class="${ccls}" data-o="${k - rel}" data-len="${atEnd ? 0 : 1}">${atEnd ? ' ' : esc(ch)}</span>`;
         start = atEnd ? k : k + 1;
@@ -2405,7 +2422,7 @@ function completeOwnerIndicators(out: EcRendered, folds: EdFold[], from: number,
   add(pt);
   if (avy) for (const p of avy.keys()) if (p !== pt) add(p);
 }
-function syncLines(view: EcView, lines: EcLine[]) {
+function syncLines(view: EcView, lines: EcDiffLine[]) {
   const kids = view.children as HTMLCollectionOf<EcLineEl>;
   /* When the window scrolls, the line at index i is the one that was at i+1 (or i-1): its element
      is moved into place rather than refilled, since parsing innerHTML costs more than the rest. */
@@ -2423,7 +2440,7 @@ function syncLines(view: EcView, lines: EcLine[]) {
     if (byO !== null) byO.delete(el._o);
     if (el._h !== L0.html) { el.innerHTML = L0.html!; el._h = L0.html; }
     /* Compare against values kept on the element: reading className and dataset costs more. */
-    const cn = (L0.cl ? 'ln cl' : 'ln') + (L0.pulse ? ' pulse' : '');
+    const cn = (L0.cl ? 'ln cl' : 'ln') + (L0.pulse ? ' pulse' : '') + (L0.tone ? ' ' + L0.tone : '');
     if (el._cn !== cn) { el.className = cn; el._cn = cn; }
     if (el._o !== L0.o) { el.dataset.o = String(L0.o); el._o = L0.o; }
     if (el._n !== L0.n) { if (L0.n === null) el.removeAttribute('data-n'); else el.dataset.n = String(L0.n); el._n = L0.n; }
@@ -2580,8 +2597,9 @@ function windowState(w: EdWindow): EcWindowState {
   const look: EdLook = hooks.look ? hooks.look(b, w) : {};
   const nums = L.get('display-line-numbers');
   const numbers = nums === intern('relative') ? 'relative' : truthy(nums) && nums !== NIL ? 'absolute' : null;
-  const centered = truthy(localValue(b, 'centered-view-enabled'));
-  const nowrap = truthy(L.get('truncate-lines')) && !truthy(localValue(b, 'visual-line-enabled'));
+  const comparison = globalThis.EdSideDiff?.active(w);
+  const centered = !comparison && truthy(localValue(b, 'centered-view-enabled'));
+  const nowrap = !!comparison || (truthy(L.get('truncate-lines')) && !truthy(localValue(b, 'visual-line-enabled')));
   const active = selected && !E.mini && E.focused;
   const pt = selected ? b.pt : Math.min(w.pt, b.rope.length);
   const opts: EcRenderOpts = { active, numbers, cursorClass: look.cursor || '', onChar: look.onChar, hl: look.hl as RegExp | null | undefined, current: selected ? look.current as [number, number] | null : null, isearch: selected ? E.isearch : null, pt, avy: E.avy && E.avy.win === w ? E.avy.labels as Map<number, string> : null, pulse: selected && E.pulse && (E.pulse as EcPulse).b === b ? (E.pulse as EcPulse).ls : -1 };
@@ -2624,14 +2642,31 @@ function renderWindow(w: EdWindow) {
   const vc = (numbers ? 'n' : '') + (nowrap ? 'w' : '') + (centered ? 'c' : '');
   if (w._vc !== vc) { view.classList.toggle('numbers', !!numbers); view.classList.toggle('nowrap', nowrap); view.classList.toggle('centered', centered); w._vc = vc; }
   if (w._selected !== selected) { w.el!.classList.toggle('selected', selected); w._selected = selected; }
+  view.classList.toggle('diff-pane', !!globalThis.EdSideDiff?.active(w));
   if (view._buf !== b) { view.textContent = ''; view._buf = b; }
   const m = metrics(w), rows = Math.max(1, Math.floor(m.ch0 / m.lh));
   /* Line numbers here count shown lines (folds hide some); w.lastLine stays a real line number. */
   const ptLine = vLineNo(b, pt);
-  let startLine = scrollStart(w, b, ptLine, rows, selected);
+  const diff = globalThis.EdSideDiff?.viewport(w, rows);
+  let startLine = diff ? lineNoB(b, diff.from) : scrollStart(w, b, ptLine, rows, selected);
   let lines!: EcRendered, fits = false;
   let cols = Math.floor((m.cw - (numbers ? (Math.max(2, String(total).length) + 2) * m.ch : 0)) / m.ch);
   /* centered-view-mode caps each line's text at --center-cols (index.html, set by extras.ts). */
+  if (diff) {
+    w.start = diff.from;
+    const real = diff.count ? renderBuffer(b, { ...opts, unfolded: true, phantom: true, diffWords: diff.words, from: diff.from,
+      count: diff.count, cache: w._lcache as Map<string, EcLineVal> | undefined }) as EcRendered : [];
+    w._lcache = (real as EcRendered).cache;
+    let i = 0, last = w.start;
+    lines = diff.entries.map(({ gap, pos, tone }): EcDiffLine => {
+      const l = gap ? null : real[i++];
+      if (!l) return { o: pos, n: null, cl: false, pulse: false, html: tone === 'diff-gap' ? '·' : ' ', tone };
+      last = l.o; return { ...l, tone };
+    });
+    syncLines(view, lines);
+    w.lastLine = lineNoB(b, last);
+    w.rows = rows;
+  } else {
   if (centered) cols = Math.min(cols, Number(host.page.getVar('center-cols')) || 100);
   // Wrapped lines take more than one row: render, measure, and move the start down until point fits.
   // When no shown line can wrap, every line is one row of m.lh and the geometry is known without layout.
@@ -2666,6 +2701,7 @@ function renderWindow(w: EdWindow) {
   }
   const shown = Math.min(lastLine - startLine + 1, lines.length);
   w.lastLine = foldsOf(b) && shown > 0 ? lineNoB(b, lines[shown - 1].o) : lastLine; w.rows = rows;
+  }
   view._lines = lines;
   /* The modeline fields are set only when they change: a DOM write dirties the layout even when
      the text is the same. */
@@ -2760,6 +2796,10 @@ function renderOne(f: EdFrame) {
   ensureWindowDom(view);
   const echo = $('echo') as EcEcho;
   echoMoved(echo);
+  if (E.sel && globalThis.EdSideDiff?.active(E.sel)) {
+    const st = windowState(E.sel);
+    globalThis.EdSideDiff.prepare(E.sel, st.pt, windowRows(E.sel));
+  }
   let look: EdLook = {};
   for (const w of leaves(view)) { const l = renderWindow(w); if (w === E.sel) look = l; }
   if (E.mini) {
@@ -2823,6 +2863,8 @@ function posFromPoint(x: number, y: number, w?: EdWindow | null) {
   }
   const el = (node.nodeType === 3 ? node.parentElement : node) as HTMLElement;
   if (!view.contains(el)) return null;
+  const filler = el.closest<HTMLElement>('.ln.diff-gap');
+  if (filler && !filler.querySelector('[data-o]')) return +filler.dataset.o!;
   if (el.classList.contains('ln')) {
     const ls = +el.dataset.o!;
     if (off >= el.childNodes.length) return eol(t, ls);
@@ -2850,7 +2892,7 @@ globalThis.Ed = {
   E, hooks, host, Frame, FrameState, makeFrame, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   Marker, shiftMarkers, editText, applyOps, withOrigin, runHookSafely, removeHookEverywhere,
   setBufferFolds, getBufferFolds,
-  applyBackgroundEdit,
+  applyBackgroundEdit, applyBackgroundEdits,
   resetLocalText,
   localized, localize, makeLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, markDocstrings,

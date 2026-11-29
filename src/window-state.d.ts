@@ -30,8 +30,10 @@ interface EdApi {
     frameSelected(old: EdFrameState, next: EdFrameState): void;
     replace(f: EdFrameState, tabs: EdTab[], selected: number): void;
     requireIdle(f: EdFrameState): void;
-    newGenerated(name: string): EdBuffer;
+    newGenerated(name: string, text?: string): EdBuffer;
     collectGenerated(): void;
+    openTransient(windows: EdWindow[], selected: number, name: string, dispose: () => void): EdTab;
+    close(index: number): void;
   };
   layouts: { start(source?: string, restore?: boolean): Promise<boolean> };
 }

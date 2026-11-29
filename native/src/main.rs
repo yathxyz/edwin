@@ -101,6 +101,7 @@ fn args(client: bool) -> Args {
         answer: false,
     };
     let mut named = 0;
+    let (mut diff, mut files, mut non_file_input) = (false, 0, false);
     let mut naming = |o: &mut Args, k: &str, v: &str| {
         named += 1;
         if v.is_empty() || named > 1 {
@@ -114,9 +115,25 @@ fn args(client: bool) -> Args {
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--" => break,
+            "--" => {
+                if diff {
+                    files += it.len();
+                }
+                break;
+            }
             "-h" | "--help" | "--version" => o.answer = true,
-            "-R" | "--read-only" | "-" => {}
+            "-R" | "--read-only" => {}
+            "-" => non_file_input = true,
+            "--diff" if !client => {
+                o.answer |= diff;
+                diff = true;
+            }
+            _ if a
+                .strip_prefix('+')
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) =>
+            {
+                non_file_input = true;
+            }
             "-g" | "--gui" if !client => o.window = true,
             "-nw" | "--no-window" | "-t" if !client => o.window = false,
             "-c" | "--create-frame" if client => o.window = true,
@@ -148,10 +165,12 @@ fn args(client: bool) -> Args {
                     Some(size) => o.size = size,
                     None => o.answer = true,
                 },
-                _ => o.answer |= a.starts_with('-') && a.len() > 1,
+                _ if a.starts_with('-') && a.len() > 1 => o.answer = true,
+                _ => files += 1,
             },
         }
     }
+    o.answer |= diff && (files != 2 || non_file_input);
     o.window &= !o.answer;
     o
 }

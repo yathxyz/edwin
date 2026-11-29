@@ -1,0 +1,491 @@
+/* A session is owned by a transient tab. The panes edit ordinary buffers; only redisplay sees alignment. */
+
+(function () {
+'use strict';
+const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L;
+const { CMD, D, intern, signal } = L;
+const A = globalThis.EdSideDiffAlgorithm, P = globalThis.EdSideDiffAlignment;
+const fail = (message: string): never => signal('user-error', message);
+const frame = () => E.frame || E.implicit;
+const MAX_BYTES = 16 * 1024 * 1024;
+const WORKER_AT = 64 * 1024;
+const DEBOUNCE = 100;
+interface TrackedConflict extends SideDiffConflict { first: EdMarker; last: EdMarker }
+interface Jump { window: EdWindow; point: number; row: number }
+interface Session {
+  frame: EdFrameState;
+  tab: EdTab | null;
+  windows: EdWindow[];
+  buffers: EdBuffer[];
+  conflicts: TrackedConflict[];
+  ignoreWhitespace: boolean;
+  ignoreCase: boolean;
+  pairs: SideDiffSuccess[];
+  projection: SideDiffAlignment | null;
+  versions: number[];
+  top: number;
+  rows: number;
+  anchor?: { marker: EdMarker; column: number; inset: number };
+  jump?: Jump;
+  manual?: { window: EdWindow; point: number };
+  timer?: number;
+  jobs: EdPoolPromise<SideDiffResult>[];
+  generation: number;
+  pending: boolean;
+  error?: string;
+  closed: boolean;
+}
+const tabs = new WeakMap<EdTab, Session>();
+const panes = new WeakMap<EdWindow, { session: Session; column: number }>();
+const watches = new WeakMap<EdBuffer, Set<Session>>();
+const baseMap = new Ed.Keymap('side-diff-map');
+const normalMap = new Ed.Keymap('side-diff-normal-map');
+normalMap.parent = baseMap;
+
+function pane(w: EdWindow) {
+  const p = panes.get(w);
+  if (p && !p.session.closed && p.session.frame.tab === p.session.tab && p.session.buffers[p.column] === w.buffer) return p;
+  return null;
+}
+function current() {
+  const w = E.sel, p = w && pane(w);
+  if (!w || !p || w.buffer !== E.current) return fail('Not in a comparison pane');
+  return { ...p, window: w, buffer: w.buffer };
+}
+function ready(s: Session) {
+  if (s.pending || s.buffers.some((b, i) => b.ver !== s.versions[i])) return fail('Comparison is updating; try again when it is ready');
+  if (s.error || !s.projection) return fail(s.error || 'No comparison available');
+  return s.projection;
+}
+function line(b: EdBuffer, point: number) { return Ed.lineNoB(b, Math.min(point, b.rope.length)) - 1; }
+// Unlike lineStartB, an exclusive bound beyond the last real line denotes EOF.
+function start(b: EdBuffer, index: number) { return index > b.rope.newlines() ? b.rope.length : Ed.lineStartB(b, index + 1); }
+function tail(b: EdBuffer) { return !b.rope.length || b.rope.charCodeAt(b.rope.length - 1) === 10; }
+function rowOf(c: SideDiffColumn, b: EdBuffer, point: number) { return c.rows[Math.min(c.rows.length - 1, line(b, point))] ?? 0; }
+function posAt(c: SideDiffColumn, b: EdBuffer, row: number) { return start(b, P.lowerBound(c.rows, row)); }
+function fresh(s: Session) { return s.buffers.every((b, i) => b.ver === s.versions[i]); }
+function clampTop(s: Session, top: number) { return Math.max(0, Math.min(Math.max(0, s.projection!.count - 1), top)); }
+
+function rememberTop(s: Session, i: number) {
+  if (!s.projection || !fresh(s)) return;
+  const c = s.projection.columns[i], b = s.buffers[i];
+  if (!c.rows.length) return;
+  const n = Math.min(c.rows.length - 1, P.lowerBound(c.rows, s.top));
+  let a = s.anchor;
+  if (!a || a.column !== i) {
+    a?.marker.release();
+    a = s.anchor = { column: i, marker: new Ed.Marker(b, null, 'after'), inset: 0 };
+  }
+  a.marker.set(b, start(b, n));
+  a.inset = c.rows[n] - s.top;
+}
+function prepare(w: EdWindow, point: number, rows: number) {
+  const p = pane(w);
+  if (!p?.session.projection) return;
+  const { session: s, column: i } = p;
+  s.rows = rows;
+  const c = s.projection!.columns[i];
+  const j = s.jump, row = j?.window === w && j.point === point ? j.row : rowOf(c, w.buffer, point);
+  const mode = s.frame.recenter;
+  const manual = s.manual?.window === w && s.manual.point === point;
+  if (mode || !manual) {
+    s.manual = undefined;
+    let top = s.top;
+    if (mode === 'top') top = row;
+    else if (mode === 'bottom') top = row - rows + 1;
+    else if (mode || row < top || row >= top + rows) top = row - Math.floor(rows / 2);
+    s.top = clampTop(s, top);
+  }
+  s.frame.recenter = null;
+  rememberTop(s, i);
+}
+function viewport(w: EdWindow, rows: number): SideDiffViewport | null {
+  const p = pane(w), a = p?.session.projection;
+  if (!p || !a) return null;
+  const s = p.session, c = a.columns[p.column], b = w.buffer;
+  const wordSpans = b.ver === s.versions[p.column] ? c.words : null;
+  let from = posAt(c, b, s.top), count = 0;
+  const entries: SideDiffRowView[] = [];
+  let words: SideDiffViewport['words'];
+  for (let r = s.top, end = Math.min(a.count, r + rows); r < end; r++) {
+    const n = c.lines[r];
+    const cursorOnEmpty = r === 0 && !b.rope.length;
+    const gap = n < 0 && !cursorOnEmpty;
+    const pos = gap ? posAt(c, b, r) : start(b, Math.max(0, n));
+    entries.push({ gap, pos, tone: P.tone(c, r) });
+    if (!gap) {
+      if (!count++) from = pos;
+      const spans = wordSpans?.get(r);
+      if (spans) (words ??= new Map()).set(pos, spans);
+    }
+  }
+  return { entries, from, count, words };
+}
+function scroll(w: EdWindow, by: number, movePoint = false) {
+  const p = pane(w), a = p?.session.projection;
+  if (!p || !a) return false;
+  const s = p.session, selected = s.frame.sel;
+  if (!selected) return false;
+  const active = pane(selected);
+  if (!active || active.session !== s) return false;
+  s.top = clampTop(s, s.top + by);
+  s.jump = undefined;
+  const c = a.columns[active.column], b = selected.buffer;
+  const ownsPoint = s.frame === frame();
+  const point = ownsPoint ? b.pt : selected.pt;
+  const lo = P.lowerBound(c.rows, s.top), hi = P.lowerBound(c.rows, s.top + s.rows);
+  if (lo < hi && !s.frame.mini) {
+    const currentRow = rowOf(c, b, point);
+    const targetRow = movePoint && w === selected ? currentRow + by : currentRow;
+    const target = Math.max(lo, Math.min(hi - 1, P.lowerBound(c.rows, targetRow)));
+    if (target !== line(b, point)) {
+      selected.pt = start(b, target);
+      if (ownsPoint) { b.pt = selected.pt; Ed.hooks.clampPoint?.(b); }
+    }
+  }
+  s.manual = { window: selected, point: ownsPoint ? b.pt : selected.pt };
+  rememberTop(s, active.column);
+  Ed.scheduleRender();
+  return true;
+}
+
+function validateText(text: string, name: string) {
+  if (text.includes('\0')) fail(`Binary file or buffer cannot be compared: ${name}`);
+  return text;
+}
+function localText(path: string) {
+  if (path.startsWith('/ssh:')) return fail('Side-by-side diff does not read /ssh: files');
+  const files = Ed.host.files;
+  if (!files) return Ed.Store.get(path);
+  let text: string | null;
+  try { text = files.readRegular(files.truename(files.resolve(path)), MAX_BYTES); }
+  catch (e) {
+    const detail = Ed.errorText(e);
+    return fail(/UTF-8/.test(detail) ? `Binary or non-UTF-8 file cannot be compared: ${path}` : `Cannot compare ${path}: ${detail}`);
+  }
+  return text;
+}
+function assertUnchanged(f: EdFrameState, tab: EdTab) {
+  if (frame() !== f || f.tab !== tab) fail('Tab changed while opening the comparison');
+}
+async function fileBuffer(path: string) {
+  if (!path) return fail('Enter a file name');
+  if (path.startsWith('/ssh:')) return fail('Side-by-side diff does not read /ssh: files');
+  const served = Ed.hooks.servedFileId?.(path) ?? (!Ed.host.files && Ed.sync?.ready ? path : null);
+  if (served !== null) {
+    const b = await Ed.sync.open(served, { boundedBytes: MAX_BYTES });
+    if (!b) return fail(`File does not exist: ${path}`);
+    return b;
+  }
+  const text = localText(path);
+  if (text === null) return fail(`File does not exist: ${path}`);
+  validateText(text, path);
+  const b = Ed.openLocalFile(path, false, () => text);
+  if (!b) return fail(`Cannot visit ${path}`);
+  return b;
+}
+async function openFiles(left: string, right: string, readOnly = false) {
+  const f = frame(), tab = f.tab;
+  const a = await fileBuffer(left), b = await fileBuffer(right);
+  assertUnchanged(f, tab);
+  const buffers = await open([{ buffer: a }, { buffer: b }]);
+  if (readOnly) for (const buf of buffers) buf.readOnly = true;
+  return buffers;
+}
+
+function dispose(s: Session) {
+  if (s.closed) return;
+  s.closed = true;
+  if (s.tab) tabs.delete(s.tab);
+  clearTimeout(s.timer);
+  for (const j of s.jobs) j.cancel?.();
+  s.anchor?.marker.release();
+  for (const c of s.conflicts) { c.first.release(); c.last.release(); }
+  for (const b of s.buffers) watches.get(b)?.delete(s);
+  for (const w of s.windows) panes.delete(w);
+}
+function notice(s: Session, message: string) {
+  if (frame() === s.frame && s.frame.tab === s.tab) Ed.message(message);
+}
+async function refresh(s: Session) {
+  const generation = ++s.generation, versions = s.buffers.map(b => b.ver);
+  s.pending = true; s.error = undefined;
+  let result: SideDiffResult[];
+  try {
+    const units = s.buffers.reduce((n, b) => n + b.rope.length, 0);
+    const tooLarge = s.buffers.find(b => b.rope.length > A.limits.chars || Ed.lineCountB(b) > A.limits.lines + 1);
+    if (tooLarge) throw new Error(`Comparison size limit exceeded: ${tooLarge.name}`);
+    const opts = { ignoreWhitespace: s.ignoreWhitespace, ignoreCase: s.ignoreCase };
+    if (units >= WORKER_AT) {
+      if (!globalThis.EdPool?.ok) throw new Error('Large comparisons require an available worker');
+      const jobs = s.buffers.slice(1).map((right, i) => {
+        const left = s.buffers[i];
+        return EdPool.run('side-diff', { left: { id: left.id }, right: { id: right.id }, ...opts },
+          { buffers: [left, right], affinity: left.id, priority: 'ui' }) as EdPoolPromise<SideDiffResult>;
+      });
+      s.jobs = jobs;
+      result = await Promise.all(jobs);
+    } else {
+      const texts = s.buffers.map(b => validateText(b.text, b.name));
+      result = texts.slice(1).map((right, i) => A.job({ left: texts[i], right, ...opts }));
+    }
+    if (s.closed || s.generation !== generation || s.buffers.some((b, i) => b.ver !== versions[i])) return;
+    const pairs: SideDiffSuccess[] = [];
+    for (const r of result) {
+      if (r.status === 'binary') throw new Error('Binary files or buffers cannot be compared');
+      if (r.status !== 'ok') throw new Error(r.reason === 'size' ? 'Comparison size limit exceeded' : 'Comparison is too complex (diff work limit exceeded)');
+      pairs.push(r);
+    }
+    const projection = P.align(pairs, s.buffers.map(tail));
+    s.pairs = pairs; s.projection = projection; s.versions = versions; s.jump = undefined;
+    const a = s.anchor;
+    if (a && a.marker.pos !== null) s.top = rowOf(projection.columns[a.column], s.buffers[a.column], a.marker.pos) - a.inset;
+    s.top = clampTop(s, s.top);
+    // A fresh projection follows the old window anchor rather than recentering on every edit.
+    const w = s.frame.sel;
+    if (s.tab && w && s.windows.includes(w)) s.manual = { window: w, point: s.frame === frame() ? w.buffer.pt : w.pt };
+  } catch (e) {
+    if (s.closed || s.generation !== generation) return;
+    s.versions = versions; s.projection = null; s.pairs = [];
+    s.error = Ed.errorText(e);
+    notice(s, s.error);
+  } finally {
+    if (s.generation === generation) {
+      s.pending = false; s.jobs = [];
+      const f = E.frames.find(f => f === s.frame);
+      if (f) f._rkey = undefined;
+      Ed.scheduleRender();
+    }
+  }
+}
+function queue(s: Session) {
+  s.generation++;
+  for (const job of s.jobs) job.cancel?.();
+  s.jobs = [];
+  s.pending = true;
+  clearTimeout(s.timer);
+  s.timer = setTimeout(() => { s.timer = undefined; void refresh(s); }, DEBOUNCE);
+}
+const edited = Ed.hooks.edited;
+Ed.hooks.edited = (b, entry) => {
+  edited?.(b, entry);
+  watches.get(b)?.forEach(queue);
+};
+Ed.onFrameEvent(({ type, frame: f }) => {
+  if (type === 'blur' && f && !E.frames.includes(f)) for (const tab of f.tabs) {
+    const session = tabs.get(tab);
+    if (session) dispose(session);
+  }
+});
+
+async function open(inputs: SideDiffInput[], options: { focus?: number; conflicts?: SideDiffConflict[] } = {}) {
+  const f = frame(), tab = f.tab;
+  const focus = options.focus ?? 0;
+  if ((inputs.length !== 2 && inputs.length !== 3) || !Number.isInteger(focus) || focus < 0 || focus >= inputs.length) return fail('Expected two or three comparison panes');
+  Ed.tabs.requireIdle(f);
+  for (const input of inputs) {
+    if ('buffer' in input && !E.buffers.includes(input.buffer)) fail('Cannot compare a killed buffer');
+    if ('text' in input) validateText(input.text, input.name);
+  }
+  const buffers = inputs.map(input => {
+    if ('buffer' in input) return input.buffer;
+    const b = Ed.tabs.newGenerated(`*${input.name}*`, input.text);
+    b.readOnly = true;
+    return b;
+  });
+  const windows = buffers.map(b => new Ed.Window(b));
+  const s: Session = { frame: f, tab: null, windows, buffers, conflicts: [], pairs: [], projection: null,
+    versions: [], top: 0, rows: 20, jobs: [], generation: 0, pending: false, closed: false,
+    ignoreWhitespace: L.truthy(L.get('diff-ignore-whitespace')), ignoreCase: L.truthy(L.get('diff-ignore-case')) };
+  try {
+    if (new Set(buffers).size !== buffers.length) fail('Choose different buffers to compare');
+    if (options.conflicts) {
+      const b = buffers[1];
+      for (const c of options.conflicts) s.conflicts.push({ ...c,
+        first: new Ed.Marker(b, null, 'before').set(b, c.start), last: new Ed.Marker(b, null, 'after').set(b, c.end) });
+    }
+    // No tab is created until the first result is valid. A concurrent edit can invalidate that result.
+    await refresh(s);
+    assertUnchanged(f, tab);
+    if (s.error || !s.projection || !fresh(s)) fail(s.error || 'A buffer changed while opening the comparison');
+    for (const [i, b] of buffers.entries()) {
+      panes.set(windows[i], { session: s, column: i });
+      let seen = watches.get(b);
+      if (!seen) watches.set(b, seen = new Set());
+      seen.add(s);
+    }
+    s.tab = Ed.tabs.openTransient(windows, focus, inputs.length === 3 ? 'Merge' : 'Diff', () => dispose(s));
+    tabs.set(s.tab, s);
+    Ed.message(s.projection!.hunks.length ? 'Diff: ]c / [c change · C-c C-q close' : 'No differences');
+    return buffers;
+  } catch (e) { dispose(s); Ed.tabs.collectGenerated(); throw e; }
+}
+
+function lineRange(b: EdBuffer, from: number, to: number): [number, number] { return [start(b, from), start(b, to)]; }
+function rowRange(c: SideDiffColumn, b: EdBuffer, from: number, to: number): [number, number] {
+  return [posAt(c, b, from), posAt(c, b, to)];
+}
+function overlaps(lo: number, hi: number, a: number, z: number) { return a === z ? lo <= a && a < hi : lo < z && a < hi; }
+function selection(b: EdBuffer): [number, number] | null {
+  if (b.visual) { const [lo, hi] = EvilCore.visualBounds(b); return lo < hi ? [lo, hi] : null; }
+  if (!b.markActive || b.mark === null || b.mark === b.pt) return null;
+  return [Math.min(b.mark, b.pt), Math.max(b.mark, b.pt)];
+}
+function conflictRows(s: Session, p: SideDiffAlignment) {
+  const b = s.buffers[1], c = p.columns[1];
+  const changes: { from: number; to: number; conflict: TrackedConflict }[] = [];
+  for (const conflict of s.conflicts) {
+    const a = conflict.first.pos!, z = conflict.last.pos!;
+    if (a >= z || !/^<{7,}(?: |\r?$)/m.test(b.rope.slice(a, Ed.eol(b.rope, a))) ||
+        !/^>{7,}(?: |\r?$)/m.test(b.rope.slice(Ed.bol(b.rope, z - 1), z))) continue;
+    changes.push({ from: rowOf(c, b, a), to: rowOf(c, b, z - 1) + 1, conflict });
+  }
+  return changes;
+}
+function navigate(direction: number, count: SchemeValue) {
+  const { session: s, column: i, window: w, buffer: b } = current(), p = ready(s);
+  const changes = s.conflicts.length ? conflictRows(s, p) : p.hunks;
+  const j = s.jump;
+  const row = j?.window === w && j.point === b.pt ? j.row : rowOf(p.columns[i], b, b.pt);
+  let index = direction > 0 ? changes.findIndex(h => h.from > row) : changes.findLastIndex(h => h.from < row);
+  const n = Math.max(1, Number(count) || 1);
+  if (index >= 0) index += (n - 1) * direction;
+  const h = index < 0 ? undefined : changes[index];
+  if (!h) return fail(direction > 0 ? 'No next change' : 'No previous change');
+  b.pt = posAt(p.columns[i], b, h.from);
+  Ed.hooks.clampPoint?.(b);
+  s.jump = { window: w, point: b.pt, row: h.from };
+  s.manual = undefined;
+  Ed.message(`Change ${index + 1} of ${changes.length}`);
+  return false;
+}
+function apply(s: Session, target: number, ops: EdEditOp[]) {
+  if (!ops.length) return fail('No change at point or in the region');
+  if (ops.length > 4096 || ops.reduce((n, op) => n + Number(op[1]) + op[2].length, 0) > 3 * 1024 * 1024)
+    return fail('Selected changes exceed the undo limit; merge smaller hunks');
+  const b = s.buffers[target];
+  Ed.checkRO(b);
+  // Descending disjoint ranges keep coordinates valid, as one normal undo transaction.
+  Ed.applyBackgroundEdits(b, ops.reverse());
+  b.pt = Math.min(b.pt, b.rope.length);
+  s.windows[target].pt = Math.min(s.windows[target].pt, b.rope.length);
+  if (E.current.visual) EvilCore.setState(E.current, 'normal');
+  else E.current.markActive = false;
+  s.jump = undefined;
+  Ed.message(`Merged ${ops.length} ${ops.length === 1 ? 'change' : 'changes'}`);
+  return false;
+}
+function choose(which: 'ours' | 'theirs' | 'both') {
+  const { session: s, column: i, window: w, buffer: b } = current(), p = ready(s);
+  if (!s.conflicts.length) return fail('Not a conflict comparison');
+  const c = p.columns[i], region = selection(b);
+  const j = s.jump, row = j?.window === w && j.point === b.pt ? j.row : rowOf(c, b, b.pt);
+  const changes = conflictRows(s, p);
+  const hits = region ? changes.filter(h => overlaps(...region, ...rowRange(c, b, h.from, h.to)))
+    : [changes.find(h => h.from <= row && row < h.to) ?? changes.find(h => { const [a, z] = rowRange(c, b, h.from, h.to); return a === z && a === b.pt; })].filter(h => h !== undefined);
+  return apply(s, 1, hits.map(({ conflict: h }) => [h.first.pos!, h.last.pos! - h.first.pos!,
+    which === 'both' ? h.ours + (h.ours && h.theirs && !h.ours.endsWith('\n') ? '\n' : '') + h.theirs : h[which]]));
+}
+function merge(push: boolean) {
+  const { session: s, column: i, window: w, buffer: b } = current(), p = ready(s);
+  if (s.buffers.length === 3) {
+    if (i === 1) return fail('Choose ours, theirs or both (C-c 1, C-c 2, C-c 3)');
+    return choose(i === 0 ? 'ours' : 'theirs');
+  }
+  const other = s.buffers[1 - i], c = p.columns[i], j = s.jump;
+  const region = selection(b), row = j?.window === w && j.point === b.pt ? j.row : rowOf(c, b, b.pt);
+  const pair = s.pairs[0];
+  const changes = pair.hunks.map((h, n) => ({ ...h, rows: p.hunks[n],
+    left: lineRange(s.buffers[0], h.leftFrom, h.leftTo), right: lineRange(s.buffers[1], h.rightFrom, h.rightTo) }));
+  const here = i === 0 ? 'left' : 'right', there = i === 0 ? 'right' : 'left';
+  const hits = region ? changes.filter(h => overlaps(...region, ...h[here]))
+    : [changes.find(h => h.rows && h.rows.from <= row && row < h.rows.to)
+      ?? changes.find(h => h[here][0] === h[here][1] && h[here][0] === b.pt)].filter(h => h !== undefined);
+  return apply(s, push ? 1 - i : i, hits.map(h => {
+    const [a, z] = push ? h[there] : h[here], [x, y] = push ? h[here] : h[there];
+    return [a, z - a, (push ? b : other).rope.slice(x, y)];
+  }));
+}
+
+const pickFile = (prompt: string) => Ed.hooks.readFileName?.(prompt) ?? Ed.readMini(prompt, '', () => Ed.Store.list(), { kind: 'file', annotate: Ed.annotateFile });
+CMD('diff-files', async () => [await pickFile('Compare file: '), await pickFile('With file: ')], 'LEFT RIGHT', 'Compare two files side by side in their own tab.', async ([a, b]: SchemeValue[]) => { await openFiles(String(a), String(b)); return false; });
+CMD('diff-buffers', 'bCompare buffer: \nbWith buffer: ', 'LEFT RIGHT', 'Compare two live buffers in their own tab.', async ([a, b]: SchemeValue[]) => { await open([{ buffer: Ed.toBuffer(a) }, { buffer: Ed.toBuffer(b) }]); return false; });
+CMD('diff-buffer-with-file', '', '&optional BUFFER', 'Compare the buffer with a read-only snapshot of its file on disk.', async ([arg]: SchemeValue[]) => {
+  const b = Ed.toBuffer(L.absent(arg) ? false : arg);
+  if (!b.file) return fail('Buffer is not visiting a file');
+  const f = frame(), tab = f.tab;
+  let text: string | null;
+  if (b.shared) {
+    const reply = await Ed.sync.call({ cmd: 'fs-diff-text', args: [{ path: String(b.id) }] });
+    if (reply.error) return fail(reply.error.report);
+    if (typeof reply.value !== 'string') return fail('Daemon did not return a disk snapshot');
+    text = reply.value;
+  } else text = localText(b.file);
+  assertUnchanged(f, tab);
+  if (text === null) return fail(`File does not exist: ${b.file}`);
+  await open([{ name: `${b.name} on disk`, text }, { buffer: b }], { focus: 1 });
+  return false;
+});
+CMD('evil-diffsplit', '<a>', 'FILE', 'Compare the current buffer with FILE (:diffsplit FILE).', async ([file]: SchemeValue[]) => {
+  if (L.absent(file)) return fail('Usage: :diffsplit FILE');
+  const b = E.current, f = frame(), tab = f.tab;
+  const other = await fileBuffer(String(file));
+  assertUnchanged(f, tab);
+  await open([{ buffer: b }, { buffer: other }]);
+  return false;
+});
+L.put(intern('evil-diffsplit'), 'evil-ex-address', intern('none'));
+CMD('diff-next-change', 'p', '&optional COUNT', 'Go to the next change in the comparison.', ([n]: SchemeValue[]) => navigate(1, n));
+CMD('diff-previous-change', 'p', '&optional COUNT', 'Go to the previous change in the comparison.', ([n]: SchemeValue[]) => navigate(-1, n));
+CMD('diff-take-change', '', '', 'Take the other pane’s hunk at point, or all hunks intersecting the region.', () => merge(false));
+CMD('diff-push-change', '', '', 'Push this pane’s hunk at point, or all hunks intersecting the region.', () => merge(true));
+for (const choice of ['ours', 'theirs', 'both'] as const) CMD(`diff-take-${choice}`, '', '', `Resolve the conflict at point or in the region with ${choice}.`, () => choose(choice));
+CMD('diff-close', '', '', 'Close the comparison tab and restore its previous layout.', () => {
+  const f = frame();
+  if (!tabs.has(f.tab)) return fail('Not in a comparison tab');
+  Ed.tabs.close(f.tabIndex);
+  return false;
+});
+L.defvar('diff-ignore-whitespace', false, 'Ignore whitespace in new side-by-side comparisons.');
+L.defvar('diff-ignore-case', false, 'Ignore case in new side-by-side comparisons.');
+for (const [name, flag] of [['whitespace', 'ignoreWhitespace'], ['case', 'ignoreCase']] as const)
+  CMD(`diff-toggle-ignore-${name}`, '', '', `Toggle ignoring ${name} in this comparison.`, () => {
+    const { session: s } = current();
+    s[flag] = !s[flag]; queue(s);
+    Ed.message(s[flag] ? `Ignoring ${name}` : `Comparing ${name}`);
+    return s[flag];
+  });
+D('diff-start', 'LEFT RIGHT', 'Compare buffers or buffer names LEFT and RIGHT; returns the two buffers.', async ([left, right]: SchemeValue[]) =>
+  L.listOf(await open([{ buffer: Ed.toBuffer(left) }, { buffer: Ed.toBuffer(right) }])));
+D('diff-changes', '', 'List current changes as hunks, each a list of (START END) positions in pane order; positions are one-based, end-exclusive.', () => {
+  const { session: s } = current(), p = ready(s);
+  if (s.buffers.length === 2) return L.listOf(s.pairs[0].hunks.map(h => L.listOf([
+    L.listOf(lineRange(s.buffers[0], h.leftFrom, h.leftTo).map(n => n + 1)),
+    L.listOf(lineRange(s.buffers[1], h.rightFrom, h.rightTo).map(n => n + 1)),
+  ])));
+  return L.listOf(p.hunks.map(h => L.listOf(p.columns.map((c, i) => L.listOf(rowRange(c, s.buffers[i], h.from, h.to).map(n => n + 1))))));
+});
+for (const [key, suffix] of [['C-c C-n', 'next-change'], ['C-c C-p', 'previous-change'], ['C-c C-o', 'take-change'],
+  ['C-c C-d', 'push-change'], ['C-c C-q', 'close'], ['C-c 1', 'take-ours'], ['C-c 2', 'take-theirs'], ['C-c 3', 'take-both']])
+  Ed.defineKey(baseMap, key, intern(`diff-${suffix}`));
+for (const [key, suffix] of [['] c', 'next-change'], ['[ c', 'previous-change']]) {
+  Ed.defineKey(normalMap, key, intern(`diff-${suffix}`));
+  L.put(intern(`diff-${suffix}`), 'evil-repeat', intern('abort'));
+}
+Ed.host.page.addStyle('edwin-side-diff', `
+.edwin-frame .text.diff-pane { overflow-wrap: normal; }
+.edwin-frame .text.diff-pane .ln { min-height: 1.5em; }
+.edwin-frame .win .text.diff-pane .ln.diff-add { background: color-mix(in srgb, #489551 25%, var(--ed-bg)); }
+.edwin-frame .win .text.diff-pane .ln.diff-remove { background: color-mix(in srgb, #c95155 25%, var(--ed-bg)); }
+.edwin-frame .win .text.diff-pane .ln.diff-change { background: color-mix(in srgb, #a67b23 25%, var(--ed-bg)); }
+.edwin-frame .win .text.diff-pane .ln.diff-gap { background: color-mix(in srgb, #888888 18%, var(--ed-bg)); color: var(--ed-dim); }
+.edwin-frame .text.diff-pane .diff-word:not(.rg):not(.cur) { background: color-mix(in srgb, #b58019 50%, var(--ed-bg)); }
+.edwin-frame .win:has(.diff-pane) .modeline { flex-wrap: nowrap; overflow: hidden; }
+`);
+globalThis.EdSideDiff = { open, openFiles, prepare, viewport, scroll, active: w => !!pane(w),
+  keys: b => {
+    if (E.mini || E.sel?.buffer !== b || !pane(E.sel)) return null;
+    const state = EvilCore.stateOf(b);
+    return state === 'normal' || state === 'motion' || state === 'visual' ? normalMap : baseMap;
+  } };
+})();

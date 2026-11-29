@@ -627,6 +627,20 @@ CMD('history-view-diff', '', '', 'Toggle the diff from the text as it was when t
   refreshPreview(v, true);
   return false;
 });
+CMD('history-view-compare', '', '', 'Compare the selected historical version with the live buffer side by side.', async () => {
+  const v = currentView(), s = v.state;
+  let text: string, label: string;
+  if (s.kind === 'tree') {
+    const node = s.rows[selectedRow(v, s)];
+    text = await EdHistory.text(v.source, node.id); label = `undo #${node.id}`;
+  } else {
+    if (!s.shown || s.wanted) return fail('Wait for a journal preview before comparing');
+    text = s.shown.text; label = `version ${s.shown.version}`;
+  }
+  if (!alive(v) || frame() !== v.frame || E.sel !== v.sideWin) return fail('History view changed while reading');
+  await EdSideDiff.open([{ name: `${v.source.name} ${label}`, text }, { buffer: v.source }], { focus: 1 });
+  return false;
+});
 CMD('history-view-restore', '', '', 'Explicitly check out the previewed undo node or restore the previewed journal version.', () => {
   const v = currentView(), s = v.state, b = v.source;
   Ed.checkRO(b);
@@ -656,10 +670,10 @@ for (const [mode, label] of [[SIDE_MODE, 'History'], [PREVIEW_MODE, 'History Pre
     ['n', 'next'], ['j', 'next'], ['<down>', 'next'], ['C-n', 'next'],
     ['p', 'previous'], ['k', 'previous'], ['<up>', 'previous'], ['C-p', 'previous'],
     ['[', 'parent'], [']', 'preferred'], ['RET', 'preview'], ['v', 'goto'],
-    ['t', 'time'], ['G', 'latest'], ['d', 'diff'], ['R', 'restore'],
+    ['t', 'time'], ['G', 'latest'], ['d', 'diff'], ['D', 'compare'], ['R', 'restore'],
   ]) Ed.defineKey(map, key, intern(`history-view-${command}`));
   if (mode === SIDE_MODE) Ed.defineKey(map, 'H', intern('buffer-history'));
 }
-for (const command of ['undo-tree-visualize', 'buffer-history', 'history-view-next', 'history-view-previous', 'history-view-parent', 'history-view-preferred', 'history-view-preview', 'history-view-goto', 'history-view-time', 'history-view-latest', 'history-view-diff', 'history-view-restore', 'history-view-quit'])
+for (const command of ['undo-tree-visualize', 'buffer-history', 'history-view-next', 'history-view-previous', 'history-view-parent', 'history-view-preferred', 'history-view-preview', 'history-view-goto', 'history-view-time', 'history-view-latest', 'history-view-diff', 'history-view-compare', 'history-view-restore', 'history-view-quit'])
   L.put(intern(command), 'evil-repeat', intern('abort'));
 })();

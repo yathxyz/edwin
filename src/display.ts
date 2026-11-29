@@ -39,7 +39,7 @@ interface DispRow { y: number; pos: Int32Array; end: number; endX: number }
 /* A window's rectangle from layout; drawWindow fills map, textX and textW. */
 interface DispRect { win: EdWindow; x: number; y: number; w: number; h: number; map: DispRow[]; textX: number; textW: number; scroll?: EdDisplayScroll }
 interface DispDivider { x: number; y: number; h: number }
-interface DispLaid { line: EdRenderedLine; gl: DispGlyph[]; rows: DispGlyph[][] }
+type DispLaid = { line: EdRenderedLine; gl: DispGlyph[]; rows: DispGlyph[][]; tone?: SideDiffTone; gap?: boolean };
 type DispPainter = (g: Grid, y: number) => void;
 interface DispEcho { rows: DispPainter[]; cursor: { x: number; row: number } | null }
 /* f._layout: what posAt reads. */
@@ -87,6 +87,9 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
 const TAG_BG = 'rgb(127 127 127 / 0.12)', BLOCK_BG = 'rgb(127 127 127 / 0.08)';
 const FACES: Record<string, DispFaceSpec> = {
   default: { fg: 'fg', bg: 'bg', p: 0 }, cl: { bg: 'hl', p: 0 },
+  'diff-add': { bg: '#489551', a: 0.25, p: 0.5 }, 'diff-remove': { bg: '#c95155', a: 0.25, p: 0.5 },
+  'diff-change': { bg: '#a67b23', a: 0.25, p: 0.5 }, 'diff-gap': { fg: 'dim', bg: '#888888', a: 0.18, p: 0.5 },
+  'diff-word': { bg: '#b58019', a: 0.5, p: 2 },
   kw: { fg: 'kw', w: 500 }, fn: { fg: 'fn', w: 500 }, st: { fg: 'st' }, dc: { fg: 'dc', i: 1 }, cm: { fg: 'cm', i: 1 },
   co: { fg: 'co' }, nu: { fg: 'co' }, qu: { fg: 'co' }, pa: { fg: 'pa' },
   'pa.d0': { fg: 'rb0', p: 2 }, 'pa.d1': { fg: 'rb1', p: 2 }, 'pa.d2': { fg: 'rb2', p: 2 }, 'pa.d3': { fg: 'rb3', p: 2 }, 'pa.d4': { fg: 'rb4', p: 2 }, 'pa.d5': { fg: 'rb5', p: 2 },
@@ -447,10 +450,22 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean): { x:
   const gw = gutter < r.w ? gutter : 0;
   let x0 = r.x + gw, cols = r.w - gw;
   if (centered) { const cap = Math.max(1, Math.floor(Number(host.page.getVar('center-cols')) || 100)); if (cols > cap) { x0 += Math.floor((cols - cap) / 2); cols = cap; } }
-  const ptLine = Ed.vLineNo(b, pt);
-  let startLine = Ed.scrollStart(w, b, ptLine, Math.max(1, textRows), selected);
+  const ptLine = Ed.vLineNo(b, pt), diff = globalThis.EdSideDiff?.viewport(w, textRows);
+  let startLine = diff ? Ed.lineNoB(b, diff.from) : Ed.scrollStart(w, b, ptLine, Math.max(1, textRows), selected);
   let lines!: EdRenderedLines, laid!: DispLaid[], curRow = -1;
-  for (let tries = 0; tries < 4; tries++) {
+  if (diff) {
+    w.start = diff.from;
+    lines = diff.count ? Ed.renderBuffer(b, { ...opts, runs: true, html: false, unfolded: true, phantom: true,
+      diffWords: diff.words, from: diff.from, count: diff.count, cache: w._mcache }) : [];
+    w._mcache = lines.cache;
+    let i = 0;
+    laid = diff.entries.map(({ gap, pos, tone }) => {
+      const line = gap ? null : lines[i++];
+      if (!line) return { line: { o: pos, n: null, cl: false, html: undefined, pulse: false, text: '' }, gl: [], rows: [[]], tone, gap: true };
+      const gl = glyphsOf(line);
+      return { line, gl, rows: [gl], tone };
+    });
+  } else for (let tries = 0; tries < 4; tries++) {
     w.start = Ed.vLineStart(b, startLine);
     lines = Ed.renderBuffer(b, { ...opts, runs: true, html: false, from: w.start, count: Math.max(1, textRows) + 1, cache: w._mcache });
     w._mcache = lines.cache;
@@ -474,12 +489,12 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean): { x:
   let skip = textRows > 0 && curRow >= textRows ? curRow - textRows + 1 : 0;
   r.textX = x0; r.textW = cols;
   const keys: EdDisplayScroll['keys'] | null = gui ? [] : null;
-  if (keys) r.scroll = { bufferId: String(b.id), version: b.ver, folds: b._foldVer || 0, textX: x0, textW: cols, horizontal: hs, keys };
+  if (keys && !diff) r.scroll = { bufferId: String(b.id), version: b.ver, folds: b._foldVer || 0, textX: x0, textW: cols, horizontal: hs, keys };
   let y = r.y, shownLines = 0, cursor: { x: number; y: number } | null = null;
   for (const x of laid) {
     if (y >= r.y + textRows) break;
-    const l = x.line, rowBase = l.cl && selected ? 'default cl' : 'default';
-    shownLines++;
+    const l = x.line, rowBase = x.tone ? 'default ' + x.tone : l.cl && selected ? 'default cl' : 'default';
+    if (!x.gap) shownLines++;
     x.rows.forEach((rw, i) => {
       if (skip > 0) { skip--; return; }
       if (y >= r.y + textRows) return;
@@ -487,12 +502,13 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean): { x:
       g.fill(r.x, y, r.w, 'default');
       if (gw && i === 0 && l.n !== null && l.n !== undefined) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), l.cl && selected ? 'default ln cl' : 'default ln', r.x + gw);
       g.fill(x0, y, Math.min(cols, r.x + r.w - x0), rowBase);
+      if (x.gap && x.tone === 'diff-gap') g.text(x0, y, '·', rowBase, x0 + cols);
       const pos = new Int32Array(r.w).fill(-1);
       let cx = -hs, lastP = l.o;
       for (const gl of rw) {
         const sx = x0 + cx;
         if (gl.w && cx >= 0 && cx + gl.w <= cols) {
-          const k = !gl.k ? rowBase : rowBase === 'default' ? gl.kd || (gl.kd = 'default ' + gl.k) : gl.kc || (gl.kc = 'default cl ' + gl.k);
+          const k = !gl.k ? rowBase : x.tone ? rowBase + ' ' + gl.k : rowBase === 'default' ? gl.kd || (gl.kd = 'default ' + gl.k) : gl.kc || (gl.kc = 'default cl ' + gl.k);
           g.put(sx, y, gl.t, gl.w, k, x0 + cols);
           for (let j = 0; j < gl.w; j++) pos[sx - r.x + j] = l.o + gl.p;
         } else if (gl.w && cx < cols && cx + gl.w > 0) g.put(sx, y, ' ', 1, rowBase, x0 + cols);
@@ -661,6 +677,8 @@ function frameModel(f: EdFrame): EdDisplayModel {
   }
   let cursor: EdDisplayModel['cursor'] = null;
   const ghosts: EdDisplayModel['ghosts'] = [];
+  const selectedRect = rects.find(r => r.win === sel);
+  if (selectedRect) globalThis.EdSideDiff?.prepare(sel, selectedState.pt, Math.max(1, selectedRect.h - 1));
   for (const r of rects) {
     const st = r.win === sel ? selectedState : Ed.windowState(r.win), c = drawWindow(g, r, st, gui);
     if (!c) continue;
@@ -872,6 +890,7 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   const at = posAt(f, ev.x, ev.y);
   if (ev.action === 'wheel') {
     const w = at && at.window; if (!w || !ev.dy) return;
+    if (globalThis.EdSideDiff?.scroll(w, ev.dy * WHEEL_LINES)) { Ed.frameRender(); return; }
     Ed.scrollWindow(w, ev.dy * WHEEL_LINES);
     const sel = f.sel === w, b = w.buffer, l = Ed.lineNoB(b, sel ? b.pt : w.pt), l1 = Ed.lineNoB(b, w.start), l2 = l1 + (w.rows || 20) - 1;
     if (sel && !E.mini && (l < l1 || l > l2)) { b.pt = Ed.lineStartB(b, l < l1 ? l1 : l2); if (H.clampPoint) H.clampPoint(b); }
