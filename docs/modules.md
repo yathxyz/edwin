@@ -1,8 +1,63 @@
-# Native modules
+# Modules
 
-A native module is a shared library that runs **with Edwin's full rights**. Load only code and dependencies you trust. Edwin opens an explicitly named filesystem path or a candidate on `load-path`; it does not fetch libraries. The OS still loads the library's dependencies and can run its constructors before Edwin checks the ABI.
+Modules run **with Edwin's full rights**. Install and load only code, indexes and dependencies you trust.
+Native libraries can also run OS constructors before Edwin checks their ABI.
 
-## Build and load
+## Install by name
+
+In standalone desktop Edwin, `M-x module-install RET edwin-example RET` looks up the first-party example.
+Read the approval buffer and type `yes` to download it. Installing only writes files; it does not load or
+execute the module. Use `(require 'edwin-example)` and then `(edwin-example-hello)` to try it.
+
+| Editor command | Scheme form | Shell command |
+| --- | --- | --- |
+| `module-install` | `(module-install "edwin-example")` | `edwin --module-install edwin-example` |
+| `module-update` | `(module-update "edwin-example")` | `edwin --module-update edwin-example` |
+| `module-remove` | `(module-remove "edwin-example")` | `edwin --module-remove edwin-example` |
+| `module-list` | `(module-list)` | `edwin --module-list` |
+| `module-index-update` | `(module-index-update)` | `edwin --module-index-update` |
+
+Use Scheme forms from an open editor frame, for example with `M-:`. The CLI reads approval from stdin.
+An installation requires a `yes` after Edwin shows the name, source URL, version and SHA-256. Updating
+also shows the installed version and hash. Cancel a prompt or an in-progress download with `C-g` in the
+editor. These commands are unavailable in edwind, the browser and attached frames.
+
+The [bundled index](../modules/index.json) is embedded in Edwin. `module-index-update` explicitly fetches
+a replacement from [one fixed HTTPS URL](https://raw.githubusercontent.com/yathxyz/edwin/main/modules/index.json)
+and keeps that copy locally. Edwin never checks in the background. `module-list` reads only the local index
+and installed records. If you trust another index, list its URL in your `init.scm`:
+
+```scheme
+(set! module-index-urls '("https://modules.example.org/index.json"))
+```
+
+For installs, the built-in index (or its refreshed copy) has first claim on a name. Only an explicit
+install lookup for a name absent from that index consults your additional indexes, in order. Updates use
+the original index, which must still be configured. Changing a published version's hash is refused;
+publish new bytes under a new version.
+
+Edwin runs `curl` (`curl.exe` on Windows) from `PATH`, without a shell or curl config; download commands
+fail if it is absent. Only HTTPS is accepted, including redirect targets; built-in index refresh does not
+follow redirects. A module's SHA-256 is checked against the exact downloaded bytes before any extraction.
+**The hash proves that the index and the download agree, not that the module is safe.**
+
+The index maps lowercase module names to objects with `description`, `source`, `version` and lowercase
+`sha256` fields. The source URL path ends in `.scm`, `.so`, `.dll` or `.tar`. Single files install as
+`NAME.EXT`. An archive must be an uncompressed POSIX USTAR (for example `tar --format=ustar -cf module.tar
+NAME.scm support`); place `NAME.scm` or the platform's `NAME.so` / `NAME.dll` at the top level. Archive
+members use portable relative ASCII paths, without dot components, links, special files or aliases. The
+limits are 256 KiB and 1,024 entries per index, 64 MiB per module download, and 4,096 archive paths and
+64 MiB of regular file data when unpacking. The installer stages and validates the whole version before
+publishing it.
+
+Managed versions live under `$XDG_DATA_HOME/edwin/managed-modules` (default
+`~/.local/share/edwin/managed-modules`, or `%LOCALAPPDATA%\edwin\managed-modules` on Windows).
+`require` searches the usual hand-placed `load-path` first, then the active managed version. Updates keep
+previous managed versions on disk; `module-remove` removes all managed versions of that name, not anything
+on `load-path`. Restart Edwin to use a new version if the feature has already been loaded. Windows
+may refuse to remove a loaded DLL until the editor that loaded it exits.
+
+## Build and load native libraries by hand
 
 Use the single [edwin-module.h](../native/include/edwin-module.h) header (`include/edwin-module.h` in the packaged desktop). Export `EDWIN_MODULE_VERSION` and `edwin_module_init(edwin_env *)`. The module must check the table size and version **inside init**, with `EDWIN_ENV_HAS(env, last_field_used)`, before using the table. Register primitives with `define_primitive` and return zero on success. Names and docstrings are UTF-8. Prefix primitive names to avoid replacing other Scheme bindings.
 

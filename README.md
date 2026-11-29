@@ -26,7 +26,10 @@ nix flake check -L          # the suites below, the type check (edwin-typecheck)
 See [performance measurements](docs/performance.md) for the private text, redisplay, startup and replication benchmarks, baseline distributions and trade-offs.
 See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revisioned edits, and multicore benchmarks.
 
-Native desktop Edwin can load trusted C and Rust modules at runtime. See [native modules](docs/modules.md).
+Standalone desktop Edwin installs modules by name: `M-x module-install RET edwin-example RET` or
+`edwin --module-install edwin-example`. Review the URL, version and SHA-256 before approving. Modules run
+with your rights; the hash checks agreement with the index, not safety. See [modules](docs/modules.md) for
+updates, removal, index configuration and loading hand-placed C, Rust or Scheme modules.
 
 ## Tabs and saved layouts
 
