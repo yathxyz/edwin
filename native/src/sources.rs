@@ -5,6 +5,7 @@ pub const JS: &[(&str, &str)] = &[
     ("scheme", include_str!("../../src/scheme.js")),
     ("runtime", include_str!("../../src/runtime.js")),
     ("text", include_str!("../../src/text.js")),
+    ("file-codec", include_str!("../../src/file-codec.js")),
     ("fuzzy", include_str!("../../src/fuzzy.js")),
     ("undo-tree", include_str!("../../src/undo-tree.js")),
     ("editor-core", include_str!("../../src/editor-core.js")),

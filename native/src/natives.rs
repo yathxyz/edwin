@@ -1,6 +1,9 @@
 //! __n: what the JavaScript host gets from Rust. Files throw JS errors with the system's message; reading a
 //! missing file gives null, as host.files.read promises.
 
+#[path = "os_string.rs"]
+pub mod os_string;
+
 use crate::modules::{module_load, module_path, module_suffix};
 use crate::workers::{
     count as worker_count, create as worker_create, post as worker_post, terminate as worker_terminate,
@@ -8,8 +11,9 @@ use crate::workers::{
 use crate::{bridge, program, sources, sys};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -40,6 +44,66 @@ fn throw(scope: &mut v8::HandleScope, msg: &str) {
 fn arg_str(scope: &mut v8::HandleScope, args: &v8::FunctionCallbackArguments, i: i32) -> String {
     args.get(i).to_rust_string_lossy(scope)
 }
+fn arg_os(scope: &mut v8::HandleScope, args: &v8::FunctionCallbackArguments, i: i32) -> Option<OsString> {
+    let text = args.get(i).to_string(scope)?;
+    let result = os_string::from_js(scope, text);
+    if result.is_none() {
+        throw(scope, "path or argument contains an unpaired UTF-16 surrogate outside the surrogateescape range");
+    }
+    result
+}
+fn ret_os(scope: &mut v8::HandleScope, rv: &mut v8::ReturnValue, value: &OsStr) {
+    match os_string::to_js(scope, value) {
+        Some(text) => rv.set(text.into()),
+        None => throw(scope, "string too long for V8"),
+    }
+}
+fn byte_array<'s>(scope: &mut v8::HandleScope<'s>, bytes: Vec<u8>) -> Option<v8::Local<'s, v8::Uint8Array>> {
+    let len = bytes.len();
+    if len > v8::Uint8Array::MAX_LENGTH {
+        return None;
+    }
+    let buffer = if bytes.is_empty() {
+        v8::ArrayBuffer::empty(scope)
+    } else {
+        let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+        v8::ArrayBuffer::with_backing_store(scope, &store)
+    };
+    v8::Uint8Array::new(scope, buffer, 0, len)
+}
+fn ret_bytes(scope: &mut v8::HandleScope, rv: &mut v8::ReturnValue, bytes: Vec<u8>) {
+    match byte_array(scope, bytes) {
+        Some(bytes) => rv.set(bytes.into()),
+        None => throw(scope, "byte array too long for V8"),
+    }
+}
+fn with_array_bytes<'s, R>(
+    scope: &mut v8::HandleScope<'s>,
+    array: v8::Local<'s, v8::Uint8Array>,
+    read: impl FnOnce(&mut v8::HandleScope<'s>, &[u8]) -> R,
+) -> Option<R> {
+    let len = array.byte_length();
+    if len == 0 {
+        return Some(read(scope, &[]));
+    }
+    let store = array.buffer(scope).unwrap().get_backing_store();
+    if store.is_shared() {
+        if len > i32::MAX as usize {
+            throw(scope, "shared byte array is too large for V8");
+            return None;
+        }
+        let mut bytes = vec![0; len];
+        // CopyContents reads shared backing memory without creating an aliased Rust slice.
+        array.copy_contents(&mut bytes);
+        return Some(read(scope, &bytes));
+    }
+    // SAFETY: the view lies within its retained backing store; it is not shared with another isolate
+    // and none of the callbacks below can reenter JS, resize, detach or write the buffer.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(store.data().unwrap().as_ptr().cast::<u8>().add(array.byte_offset()), len)
+    };
+    Some(read(scope, bytes))
+}
 fn ret_str(scope: &mut v8::HandleScope, rv: &mut v8::ReturnValue, s: &str) {
     match v8::String::new(scope, s) {
         Some(v) => rv.set(v.into()),
@@ -52,8 +116,8 @@ fn sys_msg(e: &std::io::Error) -> String {
     let m = e.to_string();
     m.split(" (os error").next().unwrap_or(&m).to_string()
 }
-fn io_msg(path: &str, e: &std::io::Error) -> String {
-    format!("{path}: {}", sys_msg(e))
+fn io_msg(path: &OsStr, e: &std::io::Error) -> String {
+    format!("{}: {}", path.to_string_lossy(), sys_msg(e))
 }
 
 /// Compile and run one of the embedded sources; an exception is printed and reported as false.
@@ -122,21 +186,17 @@ fn eprint(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv:
     let _ = std::io::stderr().write_all(s.as_bytes());
 }
 fn env(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
-    let k = arg_str(scope, &args, 0);
-    if let Ok(v) = std::env::var(&k) {
-        ret_str(scope, &mut rv, &v);
+    let Some(k) = arg_os(scope, &args, 0) else { return };
+    if let Some(v) = std::env::var_os(k) {
+        ret_os(scope, &mut rv, &v);
     }
 }
 fn cwd(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
-    let d = std::env::var("PWD")
-        .ok()
-        .filter(|p| Path::new(p).is_absolute() && sys::same_dir(p))
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-        });
-    ret_str(scope, &mut rv, &d.unwrap_or_else(|| "/".into()));
+    let path = std::env::var_os("PWD")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && sys::same_dir(p))
+        .or_else(|| std::env::current_dir().ok());
+    ret_os(scope, &mut rv, path.as_deref().unwrap_or_else(|| Path::new("/")).as_os_str());
 }
 fn now(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let ms = CLOCK.with(|c| {
@@ -147,32 +207,66 @@ fn now(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv
     rv.set(v8::Number::new(scope, ms).into());
 }
 
-fn read_file(
-    scope: &mut v8::HandleScope,
-    args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue,
-) {
-    let p = arg_str(scope, &args, 0);
-    match std::fs::metadata(&p) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            rv.set(v8::null(scope).into());
-            return;
+fn read_file_data(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Error;
+
+    let check = |meta: &std::fs::Metadata| {
+        if meta.is_file() {
+            Ok(())
+        } else {
+            Err(Error::other(if meta.is_dir() { "is a directory" } else { "not a regular file" }))
         }
-        Ok(m) if m.is_dir() => return throw(scope, "is a directory"),
-        _ => {}
-    }
-    match std::fs::read(&p) {
-        Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(s) => ret_str(scope, &mut rv, &s),
-            Err(_) => throw(scope, "not UTF-8 text"),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => rv.set(v8::null(scope).into()),
+    };
+    check(&std::fs::metadata(path)?)?;
+    let mut file = sys::open_for_read(path, true)?;
+    let meta = file.metadata()?;
+    check(&meta)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(usize::try_from(meta.len()).map_err(Error::other)?).map_err(Error::other)?;
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_file(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    match read_file_data(Path::new(&path)) {
+        Ok(bytes) => ret_str(scope, &mut rv, &String::from_utf8_lossy(&bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => rv.set_null(),
         Err(e) => throw(scope, &sys_msg(&e)),
     }
 }
 
+fn read_file_bytes(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    match read_file_data(Path::new(&path)) {
+        Ok(bytes) => ret_bytes(scope, &mut rv, bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => rv.set_null(),
+        Err(e) => throw(scope, &sys_msg(&e)),
+    }
+}
+
+fn encode_utf8(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let Some(text) = args.get(0).to_string(scope) else { return };
+    let bytes = os_string::js_utf8(scope, text, true);
+    ret_bytes(scope, &mut rv, bytes);
+}
+
+fn decode_utf8<'s>(
+    scope: &mut v8::HandleScope<'s>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue,
+) {
+    let Ok(bytes) = args.get(0).try_cast::<v8::Uint8Array>() else {
+        return throw(scope, "decodeUtf8 requires a Uint8Array");
+    };
+    let _ = with_array_bytes(scope, bytes, |scope, bytes| match std::str::from_utf8(bytes) {
+        Ok(text) => ret_str(scope, &mut rv, text),
+        Err(_) => rv.set_null(),
+    });
+}
+
 /// The byte limit is checked on the opened file and enforced even if its reported length is stale.
-fn read_regular_text(file: std::fs::File, max_bytes: u64) -> std::io::Result<String> {
+fn read_regular_bytes(file: std::fs::File, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind};
 
     let meta = file.metadata()?;
@@ -198,10 +292,10 @@ fn read_regular_text(file: std::fs::File, max_bytes: u64) -> std::io::Result<Str
             Err(e) => return Err(e),
         }
     }
-    String::from_utf8(bytes).map_err(|_| Error::other("not UTF-8 text"))
+    Ok(bytes)
 }
 
-fn read_regular_file(
+fn read_regular_file_bytes(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
@@ -213,8 +307,8 @@ fn read_regular_file(
     if !(0.0..=9_007_199_254_740_991.0).contains(&max) || max.fract() != 0.0 {
         return throw(scope, "invalid file byte limit");
     }
-    let p = arg_str(scope, &args, 0);
-    let file = match sys::open_for_regular_read(&p) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    let file = match sys::open_for_read(Path::new(&path), false) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             rv.set(v8::null(scope).into());
@@ -222,70 +316,43 @@ fn read_regular_file(
         }
         Err(e) => return throw(scope, &sys_msg(&e)),
     };
-    match read_regular_text(file, max as u64) {
-        Ok(text) => ret_str(scope, &mut rv, &text),
+    match read_regular_bytes(file, max as u64) {
+        Ok(bytes) => ret_bytes(scope, &mut rv, bytes),
         Err(e) => throw(scope, &sys_msg(&e)),
     }
 }
 
 const PREVIEW_BYTES: usize = 64 * 1024;
 
-fn read_preview(path: &Path) -> Option<String> {
-    // Avoid opening special names in the first place, then validate the handle we actually opened:
-    // the directory entry could have changed. Nonblocking open keeps even a substituted FIFO safe.
+fn read_preview(path: &Path) -> Option<Vec<u8>> {
+    // Avoid opening special names, then validate the handle. Nonblocking open is safe even
+    // if the directory entry changed into a FIFO before the open.
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    read_preview_handle(options.open(path).ok()?)
+    read_preview_handle(sys::open_for_read(path, true).ok()?)
 }
 
-fn read_preview_handle(file: std::fs::File) -> Option<String> {
+fn read_preview_handle(file: std::fs::File) -> Option<Vec<u8>> {
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK};
-        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
-            return None;
-        }
-    }
     let limit = PREVIEW_BYTES as u64;
     let mut bytes = Vec::with_capacity(metadata.len().min(limit) as usize);
     file.take(limit).read_to_end(&mut bytes).ok()?;
-    match String::from_utf8(bytes) {
-        Ok(text) => Some(text),
-        Err(error) => {
-            let utf8 = error.utf8_error();
-            let mut bytes = error.into_bytes();
-            if bytes.len() != PREVIEW_BYTES || utf8.error_len().is_some() {
-                return None;
-            }
-            // The excerpt can end midway through a character. Reject invalid UTF-8 elsewhere.
-            bytes.truncate(utf8.valid_up_to());
-            String::from_utf8(bytes).ok()
-        }
-    }
+    Some(bytes)
 }
 
 struct PreviewReads {
-    requests: mpsc::Sender<String>,
-    replies: mpsc::Receiver<Option<String>>,
+    requests: mpsc::Sender<OsString>,
+    replies: mpsc::Receiver<Option<Vec<u8>>>,
     pending: VecDeque<v8::Global<v8::Function>>,
 }
 
 impl PreviewReads {
     fn start() -> std::io::Result<Self> {
-        let (requests, work) = mpsc::channel::<String>();
+        let (requests, work) = mpsc::channel::<OsString>();
         let (reply, replies) = mpsc::channel();
         std::thread::Builder::new()
             .name("edwin-file-preview".into())
@@ -303,16 +370,16 @@ impl PreviewReads {
         })
     }
 
-    fn next(&mut self) -> Option<(v8::Global<v8::Function>, Option<String>)> {
+    fn next(&mut self) -> Option<(v8::Global<v8::Function>, Option<Vec<u8>>)> {
         if self.pending.is_empty() {
             return None;
         }
-        let text = match self.replies.try_recv() {
-            Ok(text) => text,
+        let bytes = match self.replies.try_recv() {
+            Ok(bytes) => bytes,
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => None,
         };
-        Some((self.pending.pop_front()?, text))
+        Some((self.pending.pop_front()?, bytes))
     }
 }
 
@@ -330,7 +397,7 @@ fn preview_file<'s>(
     args: v8::FunctionCallbackArguments<'s>,
     _: v8::ReturnValue,
 ) {
-    let path = arg_str(scope, &args, 0);
+    let Some(path) = arg_os(scope, &args, 0) else { return };
     let Ok(receive) = v8::Local::<v8::Function>::try_from(args.get(1)) else {
         return throw(scope, "previewFile requires a callback");
     };
@@ -373,13 +440,13 @@ pub fn limit_preview_wait(ms: f64) -> f64 {
 pub fn pump_previews(scope: &mut v8::HandleScope) {
     for _ in 0..64 {
         let reply = PREVIEW_READS.with(|reads| reads.borrow_mut().as_mut()?.next());
-        let Some((receive, text)) = reply else { break };
+        let Some((receive, bytes)) = reply else { break };
         let scope = &mut v8::HandleScope::new(scope);
         let tc = &mut v8::TryCatch::new(scope);
         let receive = v8::Local::new(tc, &receive);
         let recv = v8::undefined(tc).into();
-        let value = match text.as_deref().and_then(|text| v8::String::new(tc, text)) {
-            Some(text) => text.into(),
+        let value = match bytes.and_then(|bytes| byte_array(tc, bytes)) {
+            Some(bytes) => bytes.into(),
             None => v8::null(tc).into(),
         };
         receive.call(tc, recv, &[value]);
@@ -392,20 +459,18 @@ mod preview_tests {
     use super::*;
 
     #[test]
-    fn preview_reads_a_bounded_utf8_prefix() {
+    fn preview_reads_a_bounded_byte_prefix() {
         let path = std::env::temp_dir().join(format!("edwin-preview-text-{}", std::process::id()));
         let mut bytes = vec![b'x'; PREVIEW_BYTES - 1];
         bytes.extend_from_slice("€".as_bytes());
         bytes.push(0xff);
         std::fs::write(&path, &bytes).unwrap();
         let excerpt = read_preview(&path).unwrap();
-        assert_eq!(excerpt.as_bytes(), &bytes[..PREVIEW_BYTES - 1]);
-        std::fs::write(&path, b"text\xff").unwrap();
-        assert_eq!(read_preview(&path), None);
-        std::fs::write(&path, b"text\xe2").unwrap();
-        assert_eq!(read_preview(&path), None);
+        assert_eq!(excerpt, &bytes[..PREVIEW_BYTES]);
+        std::fs::write(&path, b"text\xff\xe2").unwrap();
+        assert_eq!(read_preview(&path).as_deref(), Some(&b"text\xff\xe2"[..]));
         std::fs::write(&path, b"").unwrap();
-        assert_eq!(read_preview(&path).as_deref(), Some(""));
+        assert_eq!(read_preview(&path).as_deref(), Some(&b""[..]));
         std::fs::remove_file(path).unwrap();
     }
 
@@ -428,14 +493,22 @@ mod preview_tests {
     }
 }
 
-fn write_file(
-    scope: &mut v8::HandleScope,
-    args: v8::FunctionCallbackArguments,
+fn write_file<'s>(
+    scope: &mut v8::HandleScope<'s>,
+    args: v8::FunctionCallbackArguments<'s>,
     _rv: v8::ReturnValue,
 ) {
-    let p = arg_str(scope, &args, 0);
-    let t = arg_str(scope, &args, 1);
-    if let Err(e) = sys::write_file(&p, t.as_bytes()) {
+    let Some(p) = arg_os(scope, &args, 0) else { return };
+    let value = args.get(1);
+    let path = Path::new(&p);
+    let result = if let Ok(bytes) = value.try_cast::<v8::Uint8Array>() {
+        let Some(written) = with_array_bytes(scope, bytes, |_, bytes| sys::write_file(path, bytes)) else { return };
+        written
+    } else {
+        let Some(text) = value.to_string(scope) else { return };
+        sys::write_file(path, &os_string::js_utf8(scope, text, true))
+    };
+    if let Err(e) = result {
         throw(scope, &sys_msg(&e));
     }
 }
@@ -444,9 +517,9 @@ fn append_file(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    let p = arg_str(scope, &args, 0);
+    let Some(p) = arg_os(scope, &args, 0) else { return };
     let t = arg_str(scope, &args, 1);
-    let r = sys::append_file(&p, t.as_bytes());
+    let r = sys::append_file(Path::new(&p), t.as_bytes());
     if let Err(e) = r {
         throw(scope, &io_msg(&p, &e));
     }
@@ -458,7 +531,7 @@ fn with_storage_lock(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    let path = arg_str(scope, &args, 0);
+    let Some(path) = arg_os(scope, &args, 0) else { return };
     let Ok(update) = v8::Local::<v8::Function>::try_from(args.get(1)) else {
         return throw(scope, "storage update must be a function");
     };
@@ -481,7 +554,7 @@ fn set(scope: &mut v8::HandleScope, o: v8::Local<v8::Object>, k: &str, v: v8::Lo
     o.set(scope, key.into(), v);
 }
 fn stat(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
-    let p = arg_str(scope, &args, 0);
+    let Some(p) = arg_os(scope, &args, 0) else { return };
     match std::fs::metadata(&p) {
         Ok(m) => {
             let o = v8::Object::new(scope);
@@ -505,16 +578,13 @@ fn realpath(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let p = std::path::PathBuf::from(arg_str(scope, &args, 0));
+    let Some(p) = arg_os(scope, &args, 0).map(PathBuf::from) else { return };
     let t = std::fs::canonicalize(&p).ok().or_else(|| {
         let (dir, name) = (p.parent()?, p.file_name()?);
         Some(std::fs::canonicalize(dir).ok()?.join(name))
     });
-    match t.and_then(|t| t.to_str().map(|s| s.to_owned())) {
-        Some(t) => {
-            let v = v8::String::new(scope, &t).unwrap();
-            rv.set(v.into());
-        }
+    match t {
+        Some(t) => ret_os(scope, &mut rv, t.as_os_str()),
         None => rv.set(v8::null(scope).into()),
     }
 }
@@ -523,19 +593,21 @@ fn read_dir(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let p = arg_str(scope, &args, 0);
+    let Some(p) = arg_os(scope, &args, 0) else { return };
     match std::fs::read_dir(&p) {
         Ok(rd) => {
             let arr = v8::Array::new(scope, 0);
             for (i, ent) in rd.flatten().enumerate() {
-                let name = ent.file_name().to_string_lossy().into_owned();
                 let dir = ent
                     .file_type()
                     .map(|t| t.is_dir() || (t.is_symlink() && ent.path().is_dir()))
                     .unwrap_or(false);
                 let pair = v8::Array::new(scope, 2);
-                let n = v8::String::new(scope, &name).unwrap().into();
-                pair.set_index(scope, 0, n);
+                let name = ent.file_name();
+                let Some(n) = os_string::to_js(scope, &name) else {
+                    return throw(scope, "file name too long for V8");
+                };
+                pair.set_index(scope, 0, n.into());
                 let d = v8::Boolean::new(scope, dir).into();
                 pair.set_index(scope, 1, d);
                 arr.set_index(scope, i as u32, pair.into());
@@ -546,8 +618,8 @@ fn read_dir(
     }
 }
 fn remove(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
-    let p = arg_str(scope, &args, 0);
-    if let Err(e) = sys::remove_file(&p) {
+    let Some(p) = arg_os(scope, &args, 0) else { return };
+    if let Err(e) = sys::remove_file(Path::new(&p)) {
         if e.kind() != std::io::ErrorKind::NotFound {
             throw(scope, &io_msg(&p, &e));
         }
@@ -555,13 +627,13 @@ fn remove(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv:
 }
 /// Make a directory and the parents it lacks. On Unix the default mode is 0700, narrowed by the umask.
 fn mkdirs(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
-    let p = arg_str(scope, &args, 0);
+    let Some(p) = arg_os(scope, &args, 0) else { return };
     let mode = if args.length() > 1 {
         args.get(1).uint32_value(scope).unwrap_or(0o700)
     } else {
         0o700
     };
-    if let Err(e) = sys::mkdirs(&p, mode) {
+    if let Err(e) = sys::mkdirs(Path::new(&p), mode) {
         throw(scope, &io_msg(&p, &e));
     }
 }
@@ -572,7 +644,7 @@ fn lstat(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let p = arg_str(scope, &args, 0);
+    let Some(p) = arg_os(scope, &args, 0) else { return };
     let Ok(m) = std::fs::symlink_metadata(&p) else {
         rv.set(v8::null(scope).into());
         return;
@@ -598,10 +670,10 @@ fn lstat(
     set(scope, o, "mode", v);
     if t.is_symlink() {
         if let Ok(target) = std::fs::read_link(&p) {
-            let v = v8::String::new(scope, &target.to_string_lossy())
-                .unwrap()
-                .into();
-            set(scope, o, "target", v);
+            let Some(v) = os_string::to_js(scope, target.as_os_str()) else {
+                return throw(scope, "link target too long for V8");
+            };
+            set(scope, o, "target", v.into());
         }
         if std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
             let v = v8::Boolean::new(scope, true).into();
@@ -613,7 +685,8 @@ fn lstat(
 /// Rename or move within a file system. A destination that exists is replaced, as rename(2) does: the
 /// caller looks first.
 fn rename(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
-    let (src, dst) = (arg_str(scope, &args, 0), arg_str(scope, &args, 1));
+    let Some(src) = arg_os(scope, &args, 0) else { return };
+    let Some(dst) = arg_os(scope, &args, 1) else { return };
     if let Err(e) = std::fs::rename(&src, &dst) {
         throw(scope, &io_msg(&src, &e));
     }
@@ -623,7 +696,8 @@ fn copy_tree(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    let (src, dst) = (arg_str(scope, &args, 0), arg_str(scope, &args, 1));
+    let Some(src) = arg_os(scope, &args, 0) else { return };
+    let Some(dst) = arg_os(scope, &args, 1) else { return };
     if let Err(e) = sys::copy_into(Path::new(&src), Path::new(&dst)) {
         throw(scope, &io_msg(&src, &e));
     }
@@ -635,7 +709,7 @@ fn remove_dir(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    let p = arg_str(scope, &args, 0);
+    let Some(p) = arg_os(scope, &args, 0) else { return };
     let r = if args.get(1).boolean_value(scope) {
         std::fs::remove_dir_all(&p)
     } else {
@@ -652,7 +726,12 @@ fn read_stdin(
 ) {
     let mut b = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut b);
-    ret_str(scope, &mut rv, &String::from_utf8_lossy(&b));
+    let text = String::from_utf8_lossy(&b);
+    let obj = v8::Object::new(scope);
+    set_text(scope, obj, "text", &text);
+    let invalid = v8::Boolean::new(scope, matches!(text, std::borrow::Cow::Owned(_)));
+    set(scope, obj, "invalidUtf8", invalid.into());
+    rv.set(obj.into());
 }
 
 fn tty_open(
@@ -728,10 +807,10 @@ fn sock_open(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let p = arg_str(scope, &args, 0);
+    let Some(p) = arg_os(scope, &args, 0) else { return };
     match sys::sock_open(&p, None) {
         Ok(id) => rv.set(v8::Integer::new(scope, id as i32).into()),
-        Err(e) => throw(scope, &format!("{p}: {e}")),
+        Err(e) => throw(scope, &format!("{}: {e}", p.to_string_lossy())),
     }
 }
 fn sock_send(
@@ -767,10 +846,10 @@ fn sock_close(
 /* ---------- main.rs finds edwind before taking the terminal ---------- */
 thread_local! {
     static CLIENT: Cell<bool> = const { Cell::new(false) };
-    static EDWIND: std::cell::RefCell<Option<(String, u32)>> = const { std::cell::RefCell::new(None) };
+    static EDWIND: std::cell::RefCell<Option<(OsString, u32)>> = const { std::cell::RefCell::new(None) };
 }
 /// The executable name and the initial connection (none for standalone or for a usage answer).
-pub fn set_attachment(client: bool, edwind: Option<(String, u32)>) {
+pub fn set_attachment(client: bool, edwind: Option<(OsString, u32)>) {
     CLIENT.with(|c| c.set(client));
     EDWIND.with(|e| *e.borrow_mut() = edwind);
 }
@@ -795,14 +874,14 @@ fn edwind(
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    match EDWIND.with(|e| e.borrow().clone()) {
+    EDWIND.with_borrow(|edwind| match edwind {
         Some((addr, id)) => {
-            let a: v8::Local<v8::Value> = v8::String::new(scope, &addr).unwrap().into();
-            let i: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(scope, id).into();
-            rv.set(v8::Array::new_with_elements(scope, &[a, i]).into());
+            let Some(a) = os_string::to_js(scope, addr) else { return throw(scope, "address too long for V8"); };
+            let i: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(scope, *id).into();
+            rv.set(v8::Array::new_with_elements(scope, &[a.into(), i]).into());
         }
         None => rv.set_null(),
-    }
+    });
 }
 
 /* ---------- the window (DT2): through the bridge, so this file needs no graphics library ---------- */
@@ -870,8 +949,8 @@ fn args(
     mut rv: v8::ReturnValue,
 ) {
     let argv = v8::Array::new(scope, 0);
-    for (i, a) in std::env::args().skip(1).enumerate() {
-        let v = v8::String::new(scope, &a).unwrap();
+    for (i, a) in std::env::args_os().skip(1).enumerate() {
+        let Some(v) = os_string::to_js(scope, &a) else { return throw(scope, "argument too long for V8"); };
         argv.set_index(scope, i as u32, v.into());
     }
     rv.set(argv.into());
@@ -895,22 +974,35 @@ fn ssh_input_create(scope: &mut v8::HandleScope, _: v8::FunctionCallbackArgument
     rv.set(v8::Integer::new_from_unsigned(scope, id).into());
 }
 
-fn ssh_input_append(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
+fn ssh_input_append<'s>(
+    scope: &mut v8::HandleScope<'s>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _: v8::ReturnValue,
+) {
     let Some(id) = args.get(0).uint32_value(scope) else { return };
-    let Ok(text) = v8::Local::<v8::String>::try_from(args.get(1)) else {
-        return throw(scope, "SSH upload requires a string chunk");
-    };
-    if text.length() > 65_536 {
-        return throw(scope, "SSH upload chunk is too large");
-    }
-    let mut utf16 = vec![0; text.length()];
-    text.write(scope, &mut utf16, 0, v8::WriteOptions::NO_NULL_TERMINATION);
-    let Ok(piece) = String::from_utf16(&utf16) else {
-        return throw(scope, "SSH upload contains an unpaired UTF-16 surrogate");
+    const CHUNK_LIMIT: usize = 65_536;
+    let value = args.get(1);
+    let piece = if let Ok(bytes) = value.try_cast::<v8::Uint8Array>() {
+        if bytes.byte_length() > CHUNK_LIMIT {
+            return throw(scope, "SSH upload chunk is too large");
+        }
+        let Some(piece) = with_array_bytes(scope, bytes, |_, bytes| bytes.to_vec()) else { return };
+        piece
+    } else if let Ok(text) = value.try_cast::<v8::String>() {
+        if text.length() > CHUNK_LIMIT {
+            return throw(scope, "SSH upload chunk is too large");
+        }
+        let piece = os_string::js_utf8(scope, text, false);
+        if std::str::from_utf8(&piece).is_err() {
+            return throw(scope, "SSH upload contains an unpaired UTF-16 surrogate");
+        }
+        piece
+    } else {
+        return throw(scope, "SSH upload requires a string or Uint8Array chunk");
     };
     let ok = SSH_INPUTS.with_borrow_mut(|(_, inputs)| {
         let Some(target) = inputs.get_mut(&id).and_then(std::sync::Arc::get_mut) else { return false };
-        target.push(piece.into_bytes());
+        target.push(piece);
         true
     });
     if !ok {
@@ -929,7 +1021,7 @@ fn program_start(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let name = arg_str(scope, &args, 0);
+    let Some(name) = arg_os(scope, &args, 0) else { return };
     let Ok(array) = v8::Local::<v8::Array>::try_from(args.get(1)) else {
         return throw(scope, "program arguments must be an array");
     };
@@ -938,10 +1030,13 @@ fn program_start(
         let Some(value) = array.get_index(scope, i) else {
             return; // the array access already threw
         };
-        if !value.is_string() {
+        let Ok(text) = value.try_cast::<v8::String>() else {
             return throw(scope, "program arguments must be strings");
-        }
-        argv.push(value.to_rust_string_lossy(scope));
+        };
+        let Some(arg) = os_string::from_js(scope, text) else {
+            return throw(scope, "program argument contains an unpaired UTF-16 surrogate outside the surrogateescape range");
+        };
+        argv.push(arg);
     }
     let ssh = if args.get(4).is_undefined() { None } else { args.get(4).uint32_value(scope) };
     let input = if args.get(2).is_null() {
@@ -974,27 +1069,35 @@ fn set_text(scope: &mut v8::HandleScope, obj: v8::Local<v8::Object>, key: &str, 
     set(scope, obj, key, value.into());
 }
 
+fn set_program_stream(scope: &mut v8::HandleScope, obj: v8::Local<v8::Object>, key: &str, flag: &str, bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    if matches!(text, std::borrow::Cow::Owned(_)) {
+        let invalid = v8::Boolean::new(scope, true).into();
+        set(scope, obj, flag, invalid);
+    }
+    set_text(scope, obj, key, &text);
+}
+
 fn program_poll(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
-    let Some(update) = program::poll(id) else {
+    let raw_stdout = args.get(1).boolean_value(scope);
+    let Some(update) = program::poll(id, raw_stdout) else {
         return rv.set(v8::null(scope).into());
     };
     let obj = v8::Object::new(scope);
     let bytes = v8::Integer::new_from_unsigned(scope, update.stdout.len() as u32);
     set(scope, obj, "stdoutBytes", bytes.into());
-    match std::str::from_utf8(&update.stdout) {
-        Ok(text) => set_text(scope, obj, "stdout", text),
-        Err(_) => {
-            set_text(scope, obj, "stdout", &String::from_utf8_lossy(&update.stdout));
-            let invalid = v8::Boolean::new(scope, true).into();
-            set(scope, obj, "stdoutInvalidUtf8", invalid);
-        }
+    if raw_stdout {
+        let stdout = v8::String::new_from_one_byte(scope, &update.stdout, v8::NewStringType::Normal).unwrap();
+        set(scope, obj, "stdout", stdout.into());
+    } else {
+        set_program_stream(scope, obj, "stdout", "stdoutInvalidUtf8", &update.stdout);
     }
-    set_text(scope, obj, "stderr", &String::from_utf8_lossy(&update.stderr));
+    set_program_stream(scope, obj, "stderr", "stderrInvalidUtf8", &update.stderr);
     if let Some(outcome) = update.status {
         use program::Status;
         let status = match outcome {
@@ -1041,7 +1144,8 @@ macro_rules! natives {
         $m!(
             "load" load, "args" args, "print" print, "eprint" eprint, "env" env, "cwd" cwd, "now" now,
             "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat, "realpath" realpath, "readDir" read_dir,
-            "previewFile" preview_file,
+            "previewFile" preview_file, "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
+            "decodeUtf8" decode_utf8, "encodeUtf8" encode_utf8,
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree, "removeDir" remove_dir, "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,
@@ -1051,8 +1155,7 @@ macro_rules! natives {
             "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load,
             "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel,
             "withStorageLock" with_storage_lock,
-            "sshInputCreate" ssh_input_create, "sshInputAppend" ssh_input_append, "sshInputDrop" ssh_input_drop,
-            "readRegularFile" read_regular_file
+            "sshInputCreate" ssh_input_create, "sshInputAppend" ssh_input_append, "sshInputDrop" ssh_input_drop
         )
     };
 }
