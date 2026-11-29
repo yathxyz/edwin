@@ -40,6 +40,7 @@ interface Tree {
 }
 interface View {
   frame: EdFrameState;
+  tab: EdTab;
   source: EdBuffer;
   sourceWin: EdWindow;
   sourceStart: number;
@@ -66,7 +67,8 @@ const errorMessage = (e: unknown) => e instanceof Error ? e.message : Ed.errorTe
 
 function alive(v: View) {
   if (!views.has(v) || !liveFrame(v.frame) || !E.buffers.includes(v.source)) return false;
-  const ws = Ed.leaves(v.frame.wroot);
+  if (!v.frame.tabs.includes(v.tab)) return false;
+  const ws = Ed.leaves(v.tab.wroot);
   return ws.includes(v.sideWin) && v.sideWin.buffer === v.side && ws.includes(v.sourceWin) && v.sourceWin.buffer === v.preview;
 }
 
@@ -80,7 +82,7 @@ function close(v: View, focus = false) {
     v.state.rows.length = 0; v.state.indices.clear();
   }
   else { v.state.wanted = null; v.state.shown = null; }
-  if (liveFrame(v.frame)) {
+  if (liveFrame(v.frame) && v.frame.tab === v.tab) {
     const current = E.current, active = v.frame === frame();
     try {
       Ed.withFrame(v.frame, () => {
@@ -550,7 +552,8 @@ function open(kind: 'tree' | 'journal') {
   const opening = b.text, sourceStart = w.start;
   const side = temp(' *History*', SIDE_MODE), preview = temp(' *History Preview*', PREVIEW_MODE);
   const sideWin = Ed.splitWindow(w, 'right'); sideWin.popup = true;
-  const v: View = { frame: frame(), source: b, sourceWin: w, sourceStart, side, sideWin, preview, opening, selected: null,
+  const f = frame();
+  const v: View = { frame: f, tab: f.tab, source: b, sourceWin: w, sourceStart, side, sideWin, preview, opening, selected: null,
     diff: false, diffReady: false, status: '', state };
   Ed.setWindowBuffer(side, sideWin); Ed.selectWindow(sideWin); Ed.setWindowBuffer(preview, w);
   views.add(v); ofBuffer.set(side, v); ofBuffer.set(preview, v);
