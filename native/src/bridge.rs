@@ -3,6 +3,13 @@
 //! and reads it after each turn of JS: the model to draw, the size it has, the actions asked for.
 
 use std::cell::RefCell;
+use std::ffi::OsString;
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub enum Action {
+    Text(String, String),
+    LoadImage { request: u64, path: OsString },
+}
 
 #[derive(Default)]
 pub struct Bridge {
@@ -22,8 +29,8 @@ pub struct Bridge {
     pub primary_selection: bool,
     /// The last model drawn (JSON, as display.ts builds it) that the window has not taken yet.
     pub model: Option<String>,
-    /// Window actions in request order, with one argument each.
-    pub actions: Vec<(String, String)>,
+    /// Window actions in request order.
+    pub actions: Vec<Action>,
 }
 
 thread_local! {

@@ -111,7 +111,8 @@ in
     export HOME=$TMPDIR
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
-    node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts ${edwin}/edwin/test/prescient-browser.test.mts
+    node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts \
+      ${edwin}/edwin/test/prescient-browser.test.mts ${edwin}/edwin/test/browser-image.test.mts
     touch $out
   '';
 
@@ -186,7 +187,7 @@ in
 
   # The display seam (DT0 of desktop Edwin): model frames laid out on a cell grid for a backend that is not a page,
   # and the face and palette tables checked against index.html's, markdown-mode's and Org's stylesheets.
-  edwin-display = suite "display" [ "display.test.mts" "window-layouts.test.mts" ];
+  edwin-display = suite "display" [ "display.test.mts" "inline-images.test.mts" "window-layouts.test.mts" ];
 
   # The desktop program's JavaScript (DT1): the terminal encoder and decoder (native/js/term.ts), and the
   # core's seams it uses (files on a disk, leaving with an exit status, input events). The program itself is
