@@ -147,7 +147,7 @@ test('host-native.ts routes previews through the native response callback withou
   const replies: ((text: string | null) => void)[] = [];
   const ctx = vm.createContext({ __n: {
     windows: () => false, env: () => null, cwd: () => '/work', now: () => 0,
-    moduleSuffix: () => null,
+    moduleSuffix: () => null, realpath: () => null, edwind: () => null,
     readFile: () => assert.fail('preview must not use the synchronous full-file read'),
     previewFile: (path: string, done: (text: string | null) => void) => {
       assert.equal(path, '/work/notes/sample.org');

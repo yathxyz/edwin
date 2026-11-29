@@ -139,6 +139,23 @@ test('globs: a hostile pattern against a long path costs its length times the pa
   assert.equal(EC.properties('/h/x', p => (p === '/h/.editorconfig' ? '[*]\nk=v\n' + ' '.repeat(EC.MAX_FILE) : null)).size, 0);
 });
 
+test('the cumulative input bound keeps the nearest files, even when their section names are short', () => {
+  const conf = (key: string, c: string) => {
+    const prefix = `[*]\n${key}=`;
+    return prefix + c.repeat(EC.MAX_FILE / 2 - prefix.length - 1) + '\n';
+  };
+  const configs = new Map([
+    ['/a/b/c/d/.editorconfig', conf('local', 'l')],
+    ['/a/b/c/.editorconfig', conf('parent', 'p')],
+    ['/a/b/.editorconfig', conf('over_budget', 'b')],
+    ['/a/.editorconfig', '[*]\nnot_read=yes\n'],
+  ]);
+  const read: string[] = [];
+  const props = EC.properties('/a/b/c/d/x', p => { read.push(p); return configs.get(p) ?? null; });
+  assert.deepEqual(read, [...configs.keys()].slice(0, 3));
+  assert.deepEqual([...props].map(([k, v]) => [k, v[0]]), [['parent', 'p'], ['local', 'l']]);
+});
+
 /* ---------- in the editor ---------- */
 
 /* Store FILES (path to text), then visit NAME in Normal state with point at its start. */

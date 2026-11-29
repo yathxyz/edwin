@@ -2,21 +2,25 @@
 //! PATH, with an argv of exactly those two, never a shell.
 //!
 //! What it is handed decides what runs, so the target is checked first. A URL's scheme is one of http, https,
-//! mailto and file; a mailto never names an attachment. A file (an absolute path or a file: URL) is opened by its
-//! real path, which a symlink cannot change after the check and which never reads as an option. A .desktop file,
-//! a file with an execute bit, and a script or program by its content (#!, ELF) are never opened; any other file
-//! whose type is not on the allow-list below (documents, images, audio, video, plain text) opens only when the
-//! caller says the user confirmed it.
+//! mailto and file; a mailto never names an attachment. A local file is pinned and checked by descriptor.
+//! The opener gets a private read-only snapshot, retaining its canonical basename and file extension but
+//! not allowing a change to the source pathname or contents to change what is handed off. A .desktop file,
+//! a file with an execute bit, and a script or program by its content (#!, ELF) are never opened. Any other
+//! file whose type is not on the allow-list below opens only when the caller says the user confirmed it.
 //!
 //! The opener outlives the call and the program, as the application it starts does: it is not one of proc.rs's
 //! children (those are ended with the program). It runs in a session of its own with no terminal and nothing on
 //! its standard input, output or error, and a thread of its own waits for it, so it is never left a zombie and
 //! the loop never waits for it.
+//! A desktop dispatch may forward the staged pathname to an existing app, so successful handoffs leave the
+//! snapshot for system temporary-file cleanup rather than removing it at xdg-open or editor exit.
 
-use std::ffi::OsString;
-use std::io::Read;
-use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::PermissionsExt;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -46,11 +50,16 @@ pub fn open(target: &str, confirmed: bool) -> Result<(), String> {
 
 /// As open, with PROGRAM as the opener (the tests' fake).
 pub fn open_with(program: &str, target: &str, confirmed: bool) -> Result<(), String> {
-    launch(program, check(target, confirmed)?)
+    let mut target = check(target, confirmed)?;
+    launch(program, target.arg())?;
+    if let Target::File { stage, .. } = &mut target {
+        stage.handed_off = true;
+    }
+    Ok(())
 }
 
 /// The argument the opener gets for TARGET, or why it is refused.
-pub fn check(target: &str, confirmed: bool) -> Result<OsString, String> {
+fn check(target: &str, confirmed: bool) -> Result<Target<'_>, String> {
     if target.is_empty() {
         return Err("Nothing to open".into());
     }
@@ -72,7 +81,7 @@ pub fn check(target: &str, confirmed: bool) -> Result<OsString, String> {
         return Err(format!("Not opened: the URL {target:?} holds a space"));
     }
     match scheme.to_ascii_lowercase().as_str() {
-        "http" | "https" => Ok(target.into()),
+        "http" | "https" => Ok(Target::Url(target)),
         "mailto" => {
             // Some mail programs attach a local file that a mailto: URL names.
             let query = rest.split_once('?').map_or("", |(_, q)| q);
@@ -80,12 +89,54 @@ pub fn check(target: &str, confirmed: bool) -> Result<OsString, String> {
             if query.contains("attach") {
                 return Err(format!("Not opened: {target} names an attachment"));
             }
-            Ok(target.into())
+            Ok(Target::Url(target))
         }
         "file" => check_file(&file_path(rest)?, confirmed),
         s => Err(format!(
             "Not opened: {s}: is not a scheme Edwin opens (http, https, mailto, file)"
         )),
+    }
+}
+
+enum Target<'a> {
+    Url(&'a str),
+    File { path: PathBuf, stage: Staging },
+}
+
+impl Target<'_> {
+    fn arg(&self) -> &OsStr {
+        match self {
+            Self::Url(url) => OsStr::new(url),
+            Self::File { path, .. } => path.as_os_str(),
+        }
+    }
+}
+
+struct Staging {
+    dir: PathBuf,
+    handed_off: bool,
+}
+
+impl Staging {
+    fn new() -> io::Result<Self> {
+        let mut name = *b"/tmp/edwin-open.XXXXXXXX\0";
+        // SAFETY: name is a writable C string with trailing Xs. mkdtemp creates the directory
+        // atomically, with no permissions for group or others regardless of the editor's umask.
+        if unsafe { libc::mkdtemp(name.as_mut_ptr().cast()) }.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            dir: OsStr::from_bytes(&name[..name.len() - 1]).into(),
+            handed_off: false,
+        })
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -146,13 +197,30 @@ fn decode(s: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// The real path of the file at PATH, if it may be opened.
-fn check_file(path: &Path, confirmed: bool) -> Result<OsString, String> {
+/// Open a verified descriptor without ever activating a substituted pipe or device.
+fn pin_file(path: &Path) -> io::Result<File> {
+    // O_PATH obtains a reference without opening the underlying device; NOFOLLOW makes a
+    // substituted final symlink itself (not its target) the object we verify.
+    let pinned = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !pinned.metadata()?.is_file() {
+        return Err(io::Error::other("is not a file"));
+    }
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+}
+
+/// Prepare the exact file contents that will be handed off, not the mutable source pathname.
+fn check_file(path: &Path, confirmed: bool) -> Result<Target<'static>, String> {
     let shown = path.display();
-    let real =
-        std::fs::canonicalize(path).map_err(|e| format!("Not opened: {shown}: {}", os_msg(&e)))?;
-    let meta =
-        std::fs::metadata(&real).map_err(|e| format!("Not opened: {shown}: {}", os_msg(&e)))?;
+    let problem = |e| format!("Not opened: {shown}: {}", os_msg(&e));
+    let real = fs::canonicalize(path).map_err(problem)?;
+    let mut source = pin_file(&real).map_err(problem)?;
+    let meta = source.metadata().map_err(problem)?;
     if !meta.is_file() {
         return Err(format!("Not opened: {shown} is not a file"));
     }
@@ -168,10 +236,18 @@ fn check_file(path: &Path, confirmed: bool) -> Result<OsString, String> {
     if meta.permissions().mode() & 0o111 != 0 {
         return Err(format!("Not opened: {shown} is executable"));
     }
+    // The snapshot starts with these exact inspected bytes, even if another writer later changes
+    // the source. If this reached EOF, do not resume reading a source that may since have grown.
     let mut head = [0u8; 4];
-    let n = std::fs::File::open(&real)
-        .and_then(|mut f| f.read(&mut head))
-        .map_err(|e| format!("Not opened: {shown}: {}", os_msg(&e)))?;
+    let mut n = 0;
+    while n < head.len() {
+        match source.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(problem(e)),
+        }
+    }
     if head[..n].starts_with(b"#!") || head[..n].starts_with(b"\x7fELF") {
         return Err(format!("Not opened: {shown} is a script or a program"));
     }
@@ -180,7 +256,23 @@ fn check_file(path: &Path, confirmed: bool) -> Result<OsString, String> {
             "Not opened: {shown} is not a document, image, audio, video or text file Edwin opens unasked"
         ));
     }
-    Ok(real.into_os_string())
+    let basename = real
+        .file_name()
+        .ok_or_else(|| format!("Not opened: {shown} has no file name"))?;
+    let stage = Staging::new().map_err(problem)?;
+    let staged_path = stage.dir.join(basename);
+    let mut staged = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged_path)
+        .map_err(problem)?;
+    staged.write_all(&head[..n]).map_err(problem)?;
+    if n == head.len() {
+        io::copy(&mut source, &mut staged).map_err(problem)?;
+    }
+    staged.set_permissions(Permissions::from_mode(0o400)).map_err(problem)?;
+    Ok(Target::File { path: staged_path, stage })
 }
 
 fn os_msg(e: &std::io::Error) -> String {
@@ -189,7 +281,7 @@ fn os_msg(e: &std::io::Error) -> String {
 }
 
 /// Start PROGRAM ARG, not waited for here.
-fn launch(program: &str, arg: OsString) -> Result<(), String> {
+fn launch(program: &str, arg: &OsStr) -> Result<(), String> {
     let mut cmd = Command::new(program);
     cmd.arg(arg)
         .stdin(Stdio::null())
@@ -256,7 +348,7 @@ mod tests {
             assert!(Instant::now() < gone, "the opener was left a zombie");
             std::thread::sleep(Duration::from_millis(10));
         }
-        // a file by its real path, through a symlink and a file: URL
+        // Files are private copies with their canonical basename, even through a symlink and file: URL.
         let pdf = d.join("a b.pdf");
         write(&pdf, "%PDF-1.4\n", 0o644);
         std::os::unix::fs::symlink(&pdf, d.join("link.pdf")).unwrap();
@@ -268,18 +360,23 @@ mod tests {
         ] {
             let _ = std::fs::remove_file(d.join("argv"));
             open_with(&prog, &t, false).unwrap();
-            assert_eq!(
-                wait_for(&d.join("argv")),
-                format!("{prog}\n{}\n", pdf.display()),
-                "{t}"
-            );
+            let args = wait_for(&d.join("argv"));
+            let mut lines = args.lines();
+            assert_eq!(lines.next(), Some(prog.as_str()));
+            let staged = Path::new(lines.next().unwrap());
+            assert!(lines.next().is_none());
+            assert_ne!(staged, pdf, "{t}");
+            assert_eq!(staged.file_name(), pdf.file_name(), "{t}");
+            assert_eq!(fs::read(staged).unwrap(), b"%PDF-1.4\n", "{t}");
+            assert_eq!(fs::metadata(staged).unwrap().permissions().mode() & 0o777, 0o400);
+            fs::remove_dir_all(staged.parent().unwrap()).unwrap();
         }
         assert_eq!(
-            check("mailto:me@example.org?subject=hi", false).unwrap(),
+            check("mailto:me@example.org?subject=hi", false).unwrap().arg(),
             "mailto:me@example.org?subject=hi"
         );
         assert_eq!(
-            check("HTTP://example.org", false).unwrap(),
+            check("HTTP://example.org", false).unwrap().arg(),
             "HTTP://example.org"
         );
         std::fs::remove_dir_all(&d).unwrap();
@@ -327,13 +424,13 @@ mod tests {
         let desktop = d.join("x.desktop");
         write(
             &desktop,
-            "[Desktop Entry]\nExec=sh -c 'touch /tmp/owned'\n",
+            "[Desktop Entry]\nName=Example\n",
             0o644,
         );
         let exec = d.join("doc.pdf");
         write(&exec, "%PDF-1.4\n", 0o744);
         let script = d.join("notes.txt");
-        write(&script, "#!/bin/sh\ntouch /tmp/owned\n", 0o644);
+        write(&script, "#!/bin/sh\nprintf 'example\\n'\n", 0o644);
         let sh = d.join("run.sh");
         write(&sh, "#!/bin/sh\necho\n", 0o644);
         let elf = d.join("photo.png");
@@ -371,17 +468,52 @@ mod tests {
         write(&html, "<p>x</p>\n", 0o600);
         let t = html.display().to_string();
         assert!(check(&t, false).is_err());
-        assert_eq!(check(&t, true).unwrap(), html.as_os_str());
+        assert_eq!(Path::new(check(&t, true).unwrap().arg()).file_name(), html.file_name());
         let none = d.join("README");
         write(&none, "text\n", 0o600);
         assert!(check(&none.display().to_string(), false).is_err());
         let pdf = d.join("Paper.PDF");
         write(&pdf, "%PDF-1.4\n", 0o600);
         assert_eq!(
-            check(&pdf.display().to_string(), false).unwrap(),
-            pdf.as_os_str()
+            Path::new(check(&pdf.display().to_string(), false).unwrap().arg()).file_name(),
+            pdf.file_name()
         );
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_opened_document_keeps_its_validated_copy_after_handoff() {
+        let d = tmp("staged");
+        let prog = fake(&d);
+        let original = d.join("message.pdf");
+        write(&original, "%PDF-1.4\n", 0o600);
+        open_with(&prog, original.to_str().unwrap(), false).unwrap();
+        let args = wait_for(&d.join("argv"));
+        let staged = Path::new(args.lines().nth(1).unwrap());
+        let pid = wait_for(&d.join("pid"));
+        let end = Instant::now() + Duration::from_secs(10);
+        while Path::new(&format!("/proc/{}", pid.trim())).exists() {
+            assert!(Instant::now() < end, "the opener was left a zombie");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        write(&original, "%PDF-1.5\n", 0o600);
+        assert_eq!(fs::read(staged).unwrap(), b"%PDF-1.4\n");
+        assert_eq!(fs::metadata(staged.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        fs::remove_dir_all(staged.parent().unwrap()).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_opener_refuses_a_pipe_without_opening_it_for_io() {
+        use std::ffi::CString;
+        let d = tmp("pipe");
+        let prog = fake(&d);
+        let path = d.join("notes.txt");
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert!(open_with(&prog, path.to_str().unwrap(), true).unwrap_err().contains("is not a file"));
+        assert!(!d.join("argv").exists());
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

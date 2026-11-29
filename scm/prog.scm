@@ -132,8 +132,8 @@ prog-mode's. The option values are evaluated. Declaring MODE again replaces all 
 a list of modes). COMMAND is an argv: a list of strings, the program first (found on PATH, and on the PATH the
 directory's direnv gives), and the symbol file anywhere for the buffer's file name, absolute. The formatter gets
 the buffer's text on its standard input and prints it formatted on its standard output; it runs in the file's
-directory. #f for COMMAND takes MODES' formatter away. Declaring a mode again replaces its formatter. Skipped,
-with a message, while the image replays."
+directory, only with project trust. #f for COMMAND takes MODES' formatter away. Declaring a mode again replaces
+its formatter. Skipped, with a message, while the image replays."
   (%format-declare modes command))
 
 ;; Each reads its standard input and writes its standard output, and finds its own settings from the file's
@@ -151,9 +151,9 @@ with a message, while the image replays."
 ;; Format on save (format-on-save-mode, src/format.ts): off in every language unless its mode is listed here.
 (define format-on-save-modes '()
   "The major modes whose buffers turn format-on-save-mode on as the mode starts, so that a save typed by the user
-(SPC f s, C-x C-s, :w, :wq, :x, ZZ, :wa) runs format-buffer first. Empty: no language formats on save unless
-listed, as in (set! format-on-save-modes '(nix-mode rust-mode)) in init.scm. Buffers already open keep their
-state; M-x format-on-save-mode turns it on or off in one buffer.")
+(SPC f s, C-x C-s, :w, :wq, :x, ZZ, :wa) runs format-buffer first in a trusted project.
+Empty: no language formats on save unless listed, as in (set! format-on-save-modes '(nix-mode rust-mode))
+in init.scm. Buffers already open keep their state; M-x format-on-save-mode turns it on or off in one buffer.")
 
 (define (format-on-save--turn-on)
   "On prog-mode-hook: turn format-on-save-mode on when the buffer's major mode is in format-on-save-modes."

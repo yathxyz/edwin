@@ -4,10 +4,9 @@
 //! A child is an argv run as it is, never through a shell. Its standard input, output and error are pipes (output
 //! and error one pipe when merged) that sys::wait polls with everything else, so a child never blocks the loop:
 //! what it writes reaches JS as text as it comes, what JS writes to it is queued and written as the pipe takes it.
-//! Its exit is seen through SIGCHLD on the signal pipe, and each child is reaped by its own pid (never
-//! waitpid(-1), which would take the ssh and edwin-daemon children std::process waits for). Its exit reaches JS
-//! after everything it wrote. At most MAX_CHILDREN run at once; when the program ends, every one still running
-//! is ended (TERM, then KILL), and the kernel kills each one whose parent dies some other way.
+//! SIGCHLD wakes the loop. Each child's exit is observed without reaping its PID until its process group
+//! has been cleaned up. Exit is delivered after a bounded output drain, with stdout marked complete only
+//! on EOF. At most MAX_CHILDREN run at once; at editor exit TERM then KILL ends their process groups.
 //!
 //! The child starts in a session of its own (setsid), so it has no controlling terminal (a git or ssh that would
 //! ask on /dev/tty fails instead of fighting the raw terminal Edwin holds) and a signal sent to its process group
@@ -15,8 +14,8 @@
 
 use crate::program::Pipes;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::io::{PipeReader, PipeWriter, Read, Write};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child as StdChild, Command};
@@ -26,13 +25,15 @@ use std::time::{Duration, Instant};
 pub const MAX_CHILDREN: usize = 64;
 /// Bytes queued for a child's standard input that it has not taken yet: a write past it is refused.
 const STDIN_MAX: usize = 64 << 20;
-/// From TERM to KILL, at a timeout and when the program ends.
+/// From TERM at a timeout or shutdown to KILL.
 const GRACE: Duration = Duration::from_millis(500);
 /// One read of a pipe; a busy child is read one chunk per turn of the loop, so it never starves the rest.
 const CHUNK: usize = 65536;
-/// Reads of a reaped child's pipes before its exit is reported: what it wrote before it exited (a pipe holds at
-/// most 1 MiB), not what something it started goes on writing.
+/// Time for pipes to reach EOF after the leader exits, and a final bounded nonblocking drain.
+const DRAIN_GRACE: Duration = Duration::from_millis(100);
 const DRAIN_READS: usize = 32;
+/// At most one CHUNK of stdin and this many writes per service turn, even with a very fast reader.
+const WRITE_CALLS: usize = 16;
 
 /// What to run and how.
 #[derive(Default)]
@@ -41,6 +42,8 @@ pub struct Spec {
     pub cwd: Option<String>,
     /// Changes to the inherited environment: a value set, None removed.
     pub env: Vec<(String, Option<String>)>,
+    /// Apply env to an initially empty environment instead of inheriting the editor's environment.
+    pub clear_env: bool,
     /// Ended (TERM, then KILL after GRACE) when it runs longer.
     pub timeout: Option<Duration>,
     /// Output and error together, in bytes: past it the child is killed and the rest is not read.
@@ -60,6 +63,8 @@ pub struct Exit {
     pub signal: Option<String>,
     pub timed_out: bool,
     pub truncated: bool,
+    /// The actual end of stdout was read, rather than dropping the pipe or encountering an error.
+    pub stdout_complete: bool,
     /// Why Edwin stopped it or stopped reading it (output that is not UTF-8).
     pub error: Option<String>,
 }
@@ -82,16 +87,16 @@ pub enum Pipe {
 #[derive(Default)]
 struct Stream {
     file: Option<PipeReader>,
+    eof: bool,
     /// An unfinished UTF-8 sequence, kept for the next read.
     carry: Vec<u8>,
 }
 
 struct Proc {
     child: StdChild,
-    reaped: bool,
     argv: Vec<String>,
     stdin: Option<PipeWriter>,
-    inq: Vec<u8>,
+    inq: VecDeque<u8>,
     /// Close standard input once the queue is written.
     close_stdin: bool,
     out: Stream,
@@ -101,6 +106,8 @@ struct Proc {
     lossy: bool,
     /// The timeout; after it has sent TERM, when KILL follows.
     deadline: Option<Instant>,
+    /// Present after observing the leader exit with WNOWAIT; the PID is still owned.
+    drain_deadline: Option<Instant>,
     terminating: bool,
     timed_out: bool,
     truncated: bool,
@@ -143,6 +150,9 @@ pub fn spawn(spec: Spec) -> Result<u32, String> {
     if let Some(d) = &spec.cwd {
         cmd.current_dir(d);
     }
+    if spec.clear_env {
+        cmd.env_clear();
+    }
     for (k, v) in &spec.env {
         match v {
             Some(v) => cmd.env(k, v),
@@ -157,23 +167,23 @@ pub fn spawn(spec: Spec) -> Result<u32, String> {
     drop(cmd);
     let p = Proc {
         child,
-        reaped: false,
         argv: spec.argv,
         stdin,
-        inq: Vec::new(),
+        inq: VecDeque::new(),
         close_stdin: false,
         out: Stream {
             file: out,
-            carry: Vec::new(),
+            ..Stream::default()
         },
         err: Stream {
             file: err_out,
-            carry: Vec::new(),
+            ..Stream::default()
         },
         bytes: 0,
         max_bytes: spec.max_bytes,
         lossy: spec.lossy,
         deadline: spec.timeout.and_then(|t| Instant::now().checked_add(t)),
+        drain_deadline: None,
         terminating: false,
         timed_out: false,
         truncated: false,
@@ -192,7 +202,7 @@ impl Proc {
     /// SIG to the child's process group (it leads one: setsid), while the child is not reaped, so its pid
     /// cannot have been given to another process.
     fn signal(&self, sig: libc::c_int) -> bool {
-        !self.reaped && crate::sys::signal_process_group(self.child.id(), sig)
+        crate::sys::signal_process_group(self.child.id(), sig)
     }
     /// Write what the pipe takes now; a child that closed its input (EPIPE) gets no more.
     fn flush(&mut self) {
@@ -200,27 +210,38 @@ impl Proc {
             self.inq.clear();
             return;
         };
-        while !self.inq.is_empty() {
-            match f.write(&self.inq) {
-                Ok(0) => break,
-                Ok(k) => {
+        let mut remaining = CHUNK;
+        for _ in 0..WRITE_CALLS {
+            let bytes = self.inq.as_slices().0;
+            let n = bytes.len().min(remaining);
+            if n == 0 {
+                break;
+            }
+            match f.write(&bytes[..n]) {
+                Ok(k) if k != 0 => {
                     self.inq.drain(..k);
+                    remaining -= k;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(e) if was_interrupted(&e) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                _ => {
+                    self.inq.clear();
+                    self.stdin = None;
+                    return;
+                }
             }
         }
-        if !self.inq.is_empty() || self.close_stdin {
-            self.inq.clear();
+        if self.inq.is_empty() && self.close_stdin {
             self.stdin = None;
         }
     }
     /// Stop reading it and end it: its output went past max_bytes, or is not UTF-8.
     fn stop(&mut self) {
         self.signal(libc::SIGKILL);
-        self.out = Stream::default();
-        self.err = Stream::default();
+        for stream in [&mut self.out, &mut self.err] {
+            stream.file = None;
+            stream.carry.clear();
+        }
         self.stdin = None;
         self.inq.clear();
     }
@@ -237,10 +258,16 @@ impl Proc {
             let k = match f.read(&mut b) {
                 Ok(k) => k,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => 0,
+                Err(e) if was_interrupted(&e) => continue,
+                Err(e) => {
+                    s.file = None;
+                    s.carry.clear();
+                    self.error = Some(format!("cannot read its output: {}", os_msg(&e)));
+                    return;
+                }
             };
             if k == 0 {
+                s.eof = true;
                 s.file = None;
                 let rest = std::mem::take(&mut s.carry);
                 if !rest.is_empty() {
@@ -300,6 +327,32 @@ impl Proc {
     }
 }
 
+fn was_interrupted(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::Interrupted
+}
+
+/// Unlike Child::try_wait, observe exit without releasing the PID that identifies the group.
+fn leader_exited(child: &StdChild) -> io::Result<bool> {
+    loop {
+        // SAFETY: waitid gets a writable siginfo; WNOHANG leaves si_pid zero if there is no exit.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        } == 0 {
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let e = io::Error::last_os_error();
+        if !was_interrupted(&e) {
+            return Err(e);
+        }
+    }
+}
+
 /// Bytes to text, a sequence split between reads kept for the next. true: bytes that are not UTF-8 (the text
 /// is what came before them).
 fn decode_strict(carry: &mut Vec<u8>, bytes: &[u8]) -> (String, bool) {
@@ -319,7 +372,7 @@ fn decode_strict(carry: &mut Vec<u8>, bytes: &[u8]) -> (String, bool) {
     }
 }
 
-/// Queue TEXT for the child's standard input. false: its input is closed (or it was reaped).
+/// Queue TEXT for the child's standard input. False if its input is closed.
 pub fn write(id: u32, bytes: &[u8]) -> Result<bool, String> {
     ST.with(|st| {
         let mut st = st.borrow_mut();
@@ -329,14 +382,13 @@ pub fn write(id: u32, bytes: &[u8]) -> Result<bool, String> {
         if p.stdin.is_none() || p.close_stdin {
             return Ok(false);
         }
-        if p.inq.len() + bytes.len() > STDIN_MAX {
+        if bytes.len() > STDIN_MAX - p.inq.len() {
             return Err(format!(
                 "process {id} has not taken the {} MiB already sent to it",
                 STDIN_MAX >> 20
             ));
         }
-        p.inq.extend_from_slice(bytes);
-        p.flush();
+        p.inq.extend(bytes.iter().copied());
         Ok(true)
     })
 }
@@ -346,7 +398,9 @@ pub fn close_stdin(id: u32) {
     ST.with(|st| {
         if let Some(p) = st.borrow_mut().procs.get_mut(&id) {
             p.close_stdin = true;
-            p.flush();
+            if p.inq.is_empty() {
+                p.stdin = None;
+            }
         }
     })
 }
@@ -416,7 +470,11 @@ pub fn until_deadline() -> Option<Duration> {
         st.borrow()
             .procs
             .values()
-            .filter_map(|p| p.deadline)
+            .flat_map(|p| {
+                // If TERM was sent, do not wake just for a drain deadline until after KILL.
+                [p.deadline, p.drain_deadline.filter(|_| !p.terminating || p.deadline.is_none())]
+                    .into_iter().flatten()
+            })
             .min()
             .map(|d| d.saturating_duration_since(now))
     })
@@ -471,9 +529,31 @@ pub fn service(fds: &[libc::pollfd], tags: &[(u32, Pipe)], ev: &mut Vec<Event>) 
             }
         }
         let now = Instant::now();
-        let ids: Vec<u32> = st.procs.keys().copied().collect();
-        for id in ids {
-            let p = st.procs.get_mut(&id).unwrap();
+        st.procs.retain(|&id, p| {
+            if p.drain_deadline.is_none() {
+                match leader_exited(&p.child) {
+                    Ok(true) => {
+                        p.drain_deadline = Some(now + DRAIN_GRACE);
+                        p.stdin = None;
+                        p.inq.clear();
+                        if !p.terminating {
+                            p.deadline = None;
+                        }
+                    }
+                    Ok(false) => (),
+                    Err(e) => {
+                        // Nothing else reaps these children. If ownership is lost, never signal the group.
+                        ev.push(Event::Exit(id, Exit {
+                            timed_out: p.timed_out,
+                            truncated: p.truncated,
+                            stdout_complete: p.out.eof,
+                            error: Some(format!("its exit status was lost: {}", os_msg(&e))),
+                            ..Exit::default()
+                        }));
+                        return false;
+                    }
+                }
+            }
             if p.deadline.is_some_and(|d| d <= now) {
                 if p.terminating {
                     p.signal(libc::SIGKILL);
@@ -485,44 +565,34 @@ pub fn service(fds: &[libc::pollfd], tags: &[(u32, Pipe)], ev: &mut Vec<Event>) 
                     p.deadline = Some(now + GRACE);
                 }
             }
-            let status = match p.child.try_wait() {
-                Ok(None) => continue,
-                Ok(Some(st)) => Some(st),
-                // Reaped by someone else (nothing here does): its status is lost.
-                Err(_) => None,
-            };
-            p.reaped = true;
-            p.pull(id, Pipe::Out, DRAIN_READS, ev);
-            p.pull(id, Pipe::Err, DRAIN_READS, ev);
-            for which in [Pipe::Out, Pipe::Err] {
-                let s = if which == Pipe::Err {
-                    &mut p.err
-                } else {
-                    &mut p.out
-                };
-                // Still open: something it started holds the pipe. Its own output is all read; an unfinished
-                // sequence at the end is its last.
-                if s.file.take().is_some() && !std::mem::take(&mut s.carry).is_empty() {
-                    if p.lossy {
-                        p.emit(id, which, "\u{fffd}".into(), ev);
-                    } else {
-                        p.error = Some("its output is not UTF-8 text".into());
-                    }
-                }
+            let Some(drain_deadline) = p.drain_deadline else { return true };
+            if p.terminating && p.deadline.is_some() {
+                return true;
             }
-            let mut exit = Exit {
-                code: status.and_then(|s| s.code()),
-                signal: status.and_then(|s| s.signal()).map(signal_name),
+            if p.out.file.is_some() || p.err.file.is_some() {
+                if now < drain_deadline {
+                    return true;
+                }
+                // Don't mistake an idle open pipe or one still full after this budget for EOF.
+                p.pull(id, Pipe::Out, DRAIN_READS, ev);
+                p.pull(id, Pipe::Err, DRAIN_READS, ev);
+            }
+            // Also clean up descendants that closed both pipes. Never signal after reaping the leader.
+            if !p.terminating {
+                p.signal(libc::SIGKILL);
+            }
+            let status = p.child.wait();
+            let exit = Exit {
+                code: status.as_ref().ok().and_then(|s| s.code()),
+                signal: status.as_ref().ok().and_then(|s| s.signal()).map(signal_name),
                 timed_out: p.timed_out,
                 truncated: p.truncated,
-                error: p.error.take(),
+                stdout_complete: p.out.eof,
+                error: p.error.take().or_else(|| status.err().map(|e| format!("its exit status was lost: {}", os_msg(&e)))),
             };
-            if status.is_none() {
-                exit.error = Some("its exit status was lost".into());
-            }
-            st.procs.remove(&id);
             ev.push(Event::Exit(id, exit));
-        }
+            false
+        });
     })
 }
 
@@ -531,17 +601,22 @@ pub fn service(fds: &[libc::pollfd], tags: &[(u32, Pipe)], ev: &mut Vec<Event>) 
 pub fn kill_all() {
     ST.with(|st| {
         let mut st = st.borrow_mut();
-        for sig in [libc::SIGTERM, libc::SIGKILL] {
-            for p in st.procs.values() {
-                p.signal(sig);
-            }
-            let end = Instant::now() + GRACE;
-            loop {
-                st.procs
-                    .retain(|_, p| matches!(p.child.try_wait(), Ok(None)));
-                if st.procs.is_empty() || Instant::now() >= end {
-                    break;
-                }
+        if st.procs.is_empty() {
+            return;
+        }
+        for p in st.procs.values() {
+            p.signal(libc::SIGTERM);
+        }
+        // A dead leader tells us nothing about its descendants. Keep every PID until after KILL.
+        std::thread::sleep(GRACE);
+        for p in st.procs.values() {
+            p.signal(libc::SIGKILL);
+        }
+        let end = Instant::now() + GRACE;
+        while !st.procs.is_empty() && Instant::now() < end {
+            st.procs
+                .retain(|_, p| matches!(p.child.try_wait(), Ok(None)));
+            if !st.procs.is_empty() {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -595,6 +670,55 @@ mod tests {
         !std::path::Path::new(&format!("/proc/{pid}")).exists()
     }
 
+    fn assert_stopped(pid: u32) {
+        let end = Instant::now() + Duration::from_secs(2);
+        while std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| !s.contains(") Z "))
+        {
+            assert!(Instant::now() < end, "the group member {pid} still runs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    const GROUP_WITH_TERM_IGNORED: &str =
+        "trap '' TERM; sleep 10 & trap - TERM; printf '%s\\n' \"$!\"; wait";
+
+    fn read_pid(id: u32) -> u32 {
+        let end = Instant::now() + Duration::from_secs(2);
+        let mut output = String::new();
+        while Instant::now() < end {
+            for event in sys::wait(25).procs {
+                if let Event::Out(i, text) = event {
+                    if i == id {
+                        output.push_str(&text);
+                    }
+                }
+            }
+            if output.ends_with('\n') {
+                return output.trim().parse().unwrap();
+            }
+        }
+        panic!("no pid from process {id}");
+    }
+
+    #[test]
+    fn stdout_is_complete_only_after_eof_and_normal_exit_cleans_the_group() {
+        let _g = serial();
+        for (script, complete) in [
+            ("sleep 10 & printf '%s\\n' \"$!\"", false),
+            ("sleep 10 </dev/null >/dev/null 2>&1 & printf '%s\\n' \"$!\"", true),
+        ] {
+            let id = run(&["sh", "-c", script], |_| {});
+            let leader = list()[0].1;
+            let (out, err, exit) = finish(id, Duration::from_secs(2));
+            assert_eq!(err, "");
+            assert_eq!(exit.code, Some(0));
+            assert_eq!(exit.stdout_complete, complete);
+            assert!(reaped(leader));
+            assert_stopped(out.trim().parse().unwrap());
+        }
+    }
+
     #[test]
     fn echo_gives_its_output_then_its_exit() {
         let _g = serial();
@@ -606,6 +730,7 @@ mod tests {
             x,
             Exit {
                 code: Some(0),
+                stdout_complete: true,
                 ..Exit::default()
             }
         );
@@ -639,6 +764,14 @@ mod tests {
         let out = finish(id, LONG).0;
         assert!(out.lines().any(|l| l == "EDWIN_PROC_TEST=a b"), "{out}");
         assert!(!out.contains("EDWIN_PROC_TEST_GONE"), "{out}");
+        let inherited_path = std::env::var_os("PATH").unwrap();
+        let env = std::env::split_paths(&inherited_path).map(|dir| dir.join("env"))
+            .find(|path| path.is_file()).unwrap();
+        let id = run(&[env.to_str().unwrap()], |s| {
+            s.clear_env = true;
+            s.env = vec![("EDWIN_PROC_TEST".into(), Some("only this".into()))];
+        });
+        assert_eq!(finish(id, LONG).0, "EDWIN_PROC_TEST=only this\n");
         let id = run(&["ls", "/", "/no/such/dir"], |s| s.merge = true);
         let (out, err, _) = finish(id, LONG);
         assert!(
@@ -697,16 +830,7 @@ mod tests {
         let _g = serial();
         // sh is the child here only to start a grandchild; the argv is still one program and its arguments.
         let id = run(&["sh", "-c", "sleep 30 & echo $!; wait"], |_| {});
-        let mut grandchild = String::new();
-        while !grandchild.ends_with('\n') {
-            for e in sys::wait(100).procs {
-                if let Event::Out(i, t) = e {
-                    assert_eq!(i, id);
-                    grandchild.push_str(&t);
-                }
-            }
-        }
-        let gpid: u32 = grandchild.trim().parse().unwrap();
+        let gpid = read_pid(id);
         let pid = list()[0].1;
         assert_eq!(list()[0].2, ["sh", "-c", "sleep 30 & echo $!; wait"]);
         assert!(kill(id, signal_number("TERM").unwrap()));
@@ -714,14 +838,7 @@ mod tests {
         assert_eq!(x.code, None);
         assert_eq!(x.signal.as_deref(), Some("TERM"));
         assert!(reaped(pid));
-        // The grandchild was in its group: it got TERM too (and init reaped it, or will).
-        let end = Instant::now() + LONG;
-        while std::fs::read_to_string(format!("/proc/{gpid}/stat"))
-            .is_ok_and(|s| !s.contains(") Z "))
-        {
-            assert!(Instant::now() < end, "the grandchild still runs");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert_stopped(gpid);
         // Reaped: no signal reaches the pid again.
         assert!(!kill(id, libc::SIGKILL));
     }
@@ -787,12 +904,27 @@ mod tests {
     }
 
     #[test]
+    fn timeout_keeps_the_group_after_term_ends_only_the_leader() {
+        let _g = serial();
+        let id = run(&["sh", "-c", GROUP_WITH_TERM_IGNORED], |s| {
+            s.timeout = Some(Duration::from_millis(300));
+        });
+        let leader = list()[0].1;
+        let (out, _, exit) = finish(id, Duration::from_secs(2));
+        assert!(exit.timed_out);
+        assert_eq!(exit.signal.as_deref(), Some("TERM"));
+        assert!(reaped(leader));
+        assert_stopped(out.trim().parse().unwrap());
+    }
+
+    #[test]
     fn max_bytes_cuts_the_output_and_ends_the_child() {
         let _g = serial();
         let id = run(&["yes"], |s| s.max_bytes = Some(10_000));
         let (out, _, x) = finish(id, LONG);
         assert_eq!(out.len(), 10_000);
         assert!(x.truncated);
+        assert!(!x.stdout_complete);
         assert_eq!(x.signal.as_deref(), Some("KILL"));
     }
 
@@ -810,6 +942,7 @@ mod tests {
             x,
             Exit {
                 code: Some(0),
+                stdout_complete: true,
                 ..Exit::default()
             }
         );
@@ -871,11 +1004,14 @@ mod tests {
             &["sh", "-c", "trap '' TERM; while :; do sleep 0.05; done"],
             |_| {},
         );
+        let group = run(&["sh", "-c", GROUP_WITH_TERM_IGNORED], |_| {});
+        let grandchild = read_pid(group);
         let pids: Vec<u32> = list().iter().map(|l| l.1).collect();
         let t0 = Instant::now();
         kill_all();
         assert!(t0.elapsed() < Duration::from_secs(2));
         assert_eq!(count(), 0);
         assert!(pids.iter().all(|&p| reaped(p)));
+        assert_stopped(grandchild);
     }
 }

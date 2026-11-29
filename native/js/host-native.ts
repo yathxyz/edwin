@@ -116,6 +116,13 @@ function rename(src: string, dst: string) {
 }
 const files: EdHostFiles = {
   read, readRegular, write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
+  readExact: name => N.readFile(resolve(name)),
+  writeExact(name, text) {
+    const p = resolve(name);
+    N.writeFile(p, text);
+    listCache = null;
+    return normalizeFileText(p, text)!;
+  },
   async preview(name) { return (await globalThis.__native.previewFile(resolve(name)))?.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n') ?? null; },
   /* An opaque stamp, changed by an edit in place or an atomic replacement. */
   stamp: name => N.fileStamp(resolve(name)),
@@ -129,7 +136,7 @@ const files: EdHostFiles = {
 };
 
 /* ---------- storage ---------- */
-type NativeJsonStorage = EdHostStorage & { update: NonNullable<EdHostStorage['update']>; flush(): void };
+type NativeJsonStorage = EdHostStorage & { getFresh(key: string): string | null; update: NonNullable<EdHostStorage['update']>; flush(): void };
 function jsonStorage(file: string): NativeJsonStorage {
   const read = (): Map<string, string> => {
     const text = N.readFile(file);
@@ -162,6 +169,12 @@ function jsonStorage(file: string): NativeJsonStorage {
   const later = () => { if (timer === null) timer = setTimeout(flush, 2000); };
   return {
     get: k => map.get(k) ?? null,
+    getFresh(k) {
+      try {
+        const value = read().get(k);
+        return typeof value === 'string' ? value : null;
+      } catch { return null; }
+    },
     set(k, v) { const text = String(v); map.set(k, text); dirty.set(k, text); later(); return true; },
     remove(k) { if (map.delete(k)) { dirty.set(k, null); later(); } },
     keys: () => [...map.keys()],
@@ -177,6 +190,7 @@ function deferredStorage(): EdHostStorage & { flush(): void; open(file: string):
   const use = () => inner;
   return {
     get: k => (use() ? inner!.get(k) : (mem.has(k) ? mem.get(k)! : null)),
+    getFresh: k => inner?.getFresh(k) ?? null,
     set: (k, v) => { if (use()) return inner!.set(k, v); mem.set(k, String(v)); return true; },
     remove: k => { if (use()) inner!.remove(k); else mem.delete(k); },
     keys: () => (use() ? inner!.keys() : [...mem.keys()]),
@@ -196,6 +210,15 @@ function deliver(id: number, kind: 'out' | 'err' | 'exit', data: string | EdProc
   on(kind, data);
 }
 const proc: EdHostProc = {
+  environment: env,
+  executable(path) {
+    if (!path.startsWith('/')) return null;
+    try {
+      const real = N.realpath(path);
+      const entry = real && N.lstat(real);
+      return real && entry && entry.kind === 'file' && (entry.mode & 0o111) ? real : null;
+    } catch { return null; }
+  },
   spawn(argv, opts, on) {
     globalThis.__native.handlers.proc = deliver;
     const id = N.procSpawn!(argv, opts);

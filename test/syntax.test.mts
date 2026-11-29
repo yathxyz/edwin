@@ -35,7 +35,7 @@ type Tree = { grammar: string; text: string };
 const trees = new Map<number, Tree>();
 let next = 0;
 /* SPANS: the range of each indents query, in order. */
-const calls = { parse: 0, edit: 0, inserted: 0, query: 0, refuse: false, spans: [] as [number, number][] };
+const calls = { parse: 0, edit: 0, inserted: 0, query: 0, refuse: false, timeOut: false, spans: [] as [number, number][] };
 /* What the stand-in's highlights query gives: the capture names and, for a tree's text and a segment, the
    captures as synQuery gives them (four numbers each: the name's index, start, end, pattern). */
 let hl: { names: string[]; of: (text: string, start: number, end: number) => number[] } | null = null;
@@ -54,7 +54,8 @@ const syntax = {
     const t = trees.get(id);
     if (!t) throw new Error(`no syntax tree ${id}`);
     if (pos < 0 || del < 0 || pos + del > t.text.length) throw new Error('synEdit: past the text');
-    if (calls.refuse) { trees.delete(id); throw new Error('parsing took over 1000 ms; the tree is freed'); }
+    if (calls.refuse) throw new Error('edit refused');
+    if (calls.timeOut) { trees.delete(id); return false; }
     calls.edit++; calls.inserted += ins.length;
     t.text = t.text.slice(0, pos) + ins + t.text.slice(pos + del);
   },
@@ -86,7 +87,7 @@ const host = createHost({ workers: false }) as NodeHost & { syntax?: typeof synt
 const Ed: Edwin = loadEdwin(host);
 const E = Ed.E;
 
-const reset = () => { calls.parse = calls.edit = calls.inserted = calls.query = 0; calls.refuse = false; calls.spans = []; };
+const reset = () => { calls.parse = calls.edit = calls.inserted = calls.query = 0; calls.refuse = calls.timeOut = false; calls.spans = []; };
 const fresh = (name: string, text: string) => {
   const b = Ed.getBufferCreate(name);
   Ed.replaceText(b, 0, b.rope.length, text);
@@ -140,7 +141,7 @@ test('a log that no longer reaches the tree\'s version gives a whole parse; so d
   assert.notEqual(other, third); assert.equal(calls.parse, 4); assert.equal(trees.has(third), false);
 });
 
-test('an edit the host refuses (its reparse past its bound frees the tree) gives a whole parse', () => {
+test('an ordinary edit refusal gives a whole parse and retires the old tree', () => {
   host.syntax = syntax; reset();
   const b = fresh('refused', 'x = [1, 2]\n');
   const first = tree(b);
@@ -149,13 +150,19 @@ test('an edit the host refuses (its reparse past its bound frees the tree) gives
   assert.notEqual(again, first); assert.equal(calls.parse, 2); assert.equal(trees.has(first), false);
 });
 
-test('a killed buffer\'s tree is freed before the next whole parse', () => {
+test('killing a buffer immediately frees its tree, even if the host syntax handle is no longer advertised', () => {
   host.syntax = syntax; reset();
   const a = fresh('killed', 'x = 1\n'), id = tree(a);
-  L().call('kill-buffer', [a]);
+  host.syntax = undefined;
+  const hook = L().get('kill-buffer-hook');
+  L().set('kill-buffer-hook', false);
+  try { L().call('kill-buffer', [a]); }
+  finally { L().set('kill-buffer-hook', hook); }
   assert.ok(!E.buffers.includes(a));
-  tree(fresh('after-kill', 'y = 2\n'));
-  assert.equal(trees.has(id), false);
+  assert.equal(trees.has(id), false, 'freed without asking for another tree');
+  host.syntax = syntax;
+  assert.equal(Ed.syntax.tree(a, 'python'), null, 'a stale reference cannot recreate the tree');
+  assert.equal(calls.parse, 1);
 });
 
 test('fast-check: edits, undo, whole-text replacement and forgotten logs keep the tree\'s text the buffer\'s', () => {
@@ -281,6 +288,26 @@ test('the classes of a segment are kept until the buffer or the segment changes;
   Ed.replaceText(b, 6, 6, 'if ');
   assert.deepEqual(faces(b), [['kw', 'if'], ['kw', 'if']]);
   assert.equal(calls.query, 3); assert.equal(calls.parse, 1, 'the edit crossed as an edit');
+  hl = null;
+});
+
+test('an incremental timeout leaves the revision unparsed until it changes, without stale highlighting', () => {
+  host.syntax = syntax; reset();
+  hl = { names: ['number'], of: (t) => { const i = t.search(/\d/); return i < 0 ? [] : [0, i, i + 1, 0]; } };
+  const b = inMode('python-mode', 'x = 1\n');
+  const id = tree(b);
+  assert.deepEqual(faces(b), [['nu', '1']]);
+  Ed.replaceText(b, 4, 5, '2');
+  calls.timeOut = true;
+  assert.equal(faces(b), null);
+  assert.equal(trees.has(id), false);
+  calls.timeOut = false;
+  assert.equal(Ed.syntax.tree(b, 'python'), null);
+  assert.equal(faces(b), null);
+  assert.deepEqual([calls.parse, calls.query], [1, 1], 'no second parse or stale query on this revision');
+  Ed.replaceText(b, 4, 5, '3');
+  assert.deepEqual(faces(b), [['nu', '3']]);
+  assert.equal(calls.parse, 2);
   hl = null;
 });
 
@@ -468,6 +495,34 @@ test('Org source blocks: an edit in a block crosses to its tree; a block moved o
   for (let p = 0; p < many.rope.length; p = Ed.eol(many.rope, p) + 1) blockFaces(many, p, Math.min(many.rope.length, p + 200));
   assert.equal(calls.parse, 101);
   assert.ok(trees.size <= held + 32 && trees.size >= 32, `${trees.size} trees kept, ${held} before`);
+  hl = null;
+});
+
+test('Org source blocks: timed-out edits stay plain; killing the owner clears live and failed entries', () => {
+  host.syntax = syntax; reset();
+  hl = wordsQuery(['def']);
+  const b = inMode('org-mode', '#+begin_src python\ndef retirement_test(): pass\n#+end_src\n');
+  const before = new Set(trees.keys());
+  assert.deepEqual(blockFaces(b), [['osb kw', 'def']]);
+  const id = [...trees.keys()].find(id => !before.has(id))!;
+  assert.ok(id);
+  const at = b.rope.indexOf('retirement_test');
+  Ed.replaceText(b, at, at, 'a_');
+  const failed = b.rope.toString();
+  calls.timeOut = true;
+  assert.deepEqual(blockFaces(b), []);
+  assert.equal(trees.has(id), false);
+  calls.timeOut = false;
+  assert.equal(calls.parse, 1, 'the timed-out edit did not retry as a whole parse');
+  assert.deepEqual(blockFaces(b, b.rope.indexOf('def ')), []);
+  assert.equal(calls.parse, 1, 'a second view of the same body did not retry either');
+  Ed.replaceText(b, at, at, 'b_');
+  assert.deepEqual(blockFaces(b), [['osb kw', 'def']]);
+  const live = [...trees.keys()].find(id => !before.has(id))!;
+  assert.ok(live);
+  L().call('kill-buffer', [b]);
+  assert.equal(trees.has(live), false, 'the live block tree was retired without a later parse');
+  assert.deepEqual(blockFaces(inMode('org-mode', failed)), [['osb kw', 'def']], 'the failed entry was retired as well');
   hl = null;
 });
 
@@ -718,6 +773,22 @@ test('indent: a level is evil-shift-width spaces, or a tab under indent-tabs-mod
   assert.equal(run({ 'evil-shift-width': 4, 'indent-tabs-mode': true }), 'fn f() {\n\tg(x,\n\t  y);\n\tlet s = "a\n  b";\n}\n');
   const b = inMode('rust-mode', text);
   assert.equal(Ed.syntax.indents(b, text.indexOf('  b'), text.indexOf('  b'))!.want[0], null, 'the string\'s line is left alone');
+  ind = null;
+});
+
+test('indent: the total output limit refuses the entire range before changing any text', () => {
+  host.syntax = syntax; reset();
+  ind = brackets;
+  const text = 'fn f() {\n' + 'x;\n'.repeat(425) + '}\n';
+  const b = spaced(inMode('rust-mode', text));
+  b.locals!.set('evil-shift-width', 9999); // Valid EditorConfig width, but over 4 MiB across all the lines.
+  b.pt = text.indexOf('x'); b.modified = false;
+  const ver = b.ver, pt = b.pt;
+  assert.equal(Ed.syntax.indents(b, 0, text.length), null);
+  assert.throws(() => Ed.syntax.indent(b, 0, text.length, false), /indentation exceeds its output limit/);
+  assert.deepEqual([b.rope.toString(), b.ver, b.pt, b.modified], [text, ver, pt, false]);
+  assert.equal(Ed.syntax.indent(b, pt, pt, false), 1, 'the same width is safe for one line');
+  assert.equal(b.rope.length, text.length + 9999);
   ind = null;
 });
 

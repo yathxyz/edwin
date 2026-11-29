@@ -9,8 +9,8 @@
 
    The globs are matched by a table over (pattern position, path position), never by a regular expression, so a
    hostile pattern from a cloned repository costs its length times the path's, with no backtracking; and the
-   search upward stops before a file that would bring the sections read past MAX_GLOBS (each counted as its
-   name's length and SECTION_COST), which bounds a visit's matching at about MAX_GLOBS times the path's length.
+   search upward stops before a file that would bring the input read past MAX_FILE or the sections past
+   MAX_GLOBS (each counted as its name's length and SECTION_COST), bounding retained input and matching.
 
    What the properties set, in the buffer only (buffer-local), on find-file-hook after the file's mode set its
    own indent, and again after a later major mode switch (which drops buffer-local values):
@@ -31,9 +31,9 @@ const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E;
 const { intern, signal, listOf } = L;
 
 /* A .editorconfig past MAX_FILE bytes (characters, where the store is the host's storage) is skipped, as if
-   absent. The sections of all files of one search together, each counted as its name's length and SECTION_COST
-   more (the nodes every match adds, whatever the name), past MAX_GLOBS end the search: a real file's come to a
-   few hundred. */
+   absent. The same bound applies to the total input text accepted in one search, including property data.
+   A file that would exceed the total or bring the section cost past MAX_GLOBS ends the search without
+   contributing properties; the closest files found so far still apply. */
 const MAX_FILE = 1 << 20, MAX_GLOBS = 8192, SECTION_COST = 16;
 /* The properties the core library lowercases the values of. */
 const KNOWN = new Set(['indent_style', 'indent_size', 'tab_width', 'end_of_line', 'charset', 'insert_final_newline', 'trim_trailing_whitespace', 'max_line_length']);
@@ -223,16 +223,18 @@ function properties(file: string, read: (path: string) => string | null, name = 
   const props = new Map<string, string>();
   if (!file.startsWith('/')) return props;
   const parts = file.split('/'), found: { dir: string; ec: EcFile }[] = [];
-  let globs = 0;
+  let remaining = MAX_FILE, globs = 0;
   for (let k = parts.length - 1; k >= 1; k--) {
     const dir = parts.slice(0, k).join('/');
     let text: string | null = null;
     try { text = read(dir + '/' + name); } catch (e) { text = null; }
     if (typeof text !== 'string' || text.length > MAX_FILE) continue;
+    if (text.length > remaining) break;
+    remaining -= text.length;
     const ec = parse(text);
     for (const [glob] of ec.sections) globs += glob.length + SECTION_COST;
     if (globs > MAX_GLOBS) break;
-    found.unshift({ dir, ec });
+    if (ec.sections.length) found.unshift({ dir, ec });
     if (ec.root) break;
   }
   for (const { dir, ec } of found) {

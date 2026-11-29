@@ -368,6 +368,7 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
   }
   if (E.buffers.includes(b)) { const save = E.current; E.current = b; try { Ed.runHookSafely('kill-buffer-hook', []); } finally { E.current = save === b ? b : save; } }
   E.buffers = E.buffers.filter(x => x !== b);
+  Ed.syntax?.retire(b);
   if (!E.buffers.length) Ed.getBufferCreate('*scratch*');
   if (b.shared && Ed.hooks.killShared) Ed.hooks.killShared(b);
   const here = Ed.windowList();

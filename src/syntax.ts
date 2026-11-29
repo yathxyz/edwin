@@ -5,8 +5,8 @@
    tells the tree of the edit and parses again from it, reusing what the edit left alone.
 
    A whole parse instead when the log no longer reaches back to the tree's version (trimmed or forgotten), when
-   the grammar asked for changes, or when an edit fails (a reparse past its bound frees the native tree). Trees of
-   killed buffers are freed before the next whole parse, which is when the native side's bound on trees counts.
+   the grammar changes, or when an edit is refused. A reparse past its time bound frees the old tree and leaves
+   that revision unparsed. Killing a buffer frees its tree and any source block trees it last used.
 
    Only the desktop program has host.syntax: in a web frame and in edwind (the Node host) Ed.syntax.tree gives
    null. Scheme reaches two things here: the extents of the nodes around a range (syntax-node-bounds, for expreg),
@@ -18,39 +18,48 @@
    tree each block, for org.ts's lexer). */
 (function () {
 'use strict';
-const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E;
+const L = globalThis.L, Ed = globalThis.Ed;
 
-type Kept = { grammar: string; tree: number; ver: number; len: number };
+type Kept = { syn: EdHostSyntax; grammar: string; tree: number; ver: number; len: number };
 const kept = new Map<EdBuffer, Kept>();
+const retired = new WeakSet<EdBuffer>();
+const timedOut = new WeakMap<EdBuffer, { syn: EdHostSyntax; ver: number; grammars: Set<string> }>();
 
-function forget(syn: EdHostSyntax, b: EdBuffer, k: Kept) {
+function forget(b: EdBuffer, k: Kept) {
   kept.delete(b);
-  syn.free(k.tree);
+  k.syn.free(k.tree);
 }
 
-/* B's tree with GRAMMAR, brought up to B's version: its number for the host's queries, null when the host
-   parses nothing. Throws what the host throws (no such grammar, a parse past its bound, too many trees). */
+/* B's tree with GRAMMAR, brought up to B's version: its number for the host's queries, null when there is no
+   tree-sitter or the incremental reparse timed out. Throws what a whole parse throws. */
 function tree(b: EdBuffer, grammar: string): number | null {
   const syn = Ed.host.syntax;
-  if (!syn) return null;
+  if (!syn || retired.has(b)) return null;
+  const retry = timedOut.get(b);
+  const refused = retry?.syn === syn && retry.ver === b.ver ? retry.grammars : undefined;
+  if (refused?.has(grammar)) return null;
   const k = kept.get(b);
-  if (k && k.grammar === grammar) {
+  if (k && k.syn === syn && k.grammar === grammar) {
     if (k.ver === b.ver) return k.tree;
     const span = Ed.spanOf(b, k.ver), len = b.rope.length;
     const del = span ? k.len - span.pre - span.suf : -1;
     if (span && del >= 0 && span.pre + span.suf <= len) {
       try {
-        syn.edit(k.tree, span.pre, del, b.rope.slice(span.pre, len - span.suf));
+        if (syn.edit(k.tree, span.pre, del, b.rope.slice(span.pre, len - span.suf)) === false) {
+          kept.delete(b); // the host freed it; don't spend another parse on this revision
+          if (refused) refused.add(grammar);
+          else timedOut.set(b, { syn, ver: b.ver, grammars: new Set([grammar]) });
+          return null;
+        }
         k.ver = b.ver; k.len = len;
         return k.tree;
-      } catch (e) { /* refused, or the reparse failed and freed the tree: a whole parse below */ }
+      } catch (e) { /* refused: a whole parse below */ }
     }
   }
-  if (k) forget(syn, b, k);
-  for (const [o, ok] of kept) if (!E.buffers.includes(o)) forget(syn, o, ok);
+  if (k) forget(b, k);
   const text = b.rope.toString();
   const id = syn.parse(grammar, text);
-  kept.set(b, { grammar, tree: id, ver: b.ver, len: text.length });
+  kept.set(b, { syn, grammar, tree: id, ver: b.ver, len: text.length });
   return id;
 }
 
@@ -176,21 +185,27 @@ function langGrammar(lang: string) {
    all, the buffers' own among them), the least recently drawn freed first. A tree is found by its grammar and
    text, so a block that moved (an edit above it) or that another buffer also has is not parsed again; a block
    edited in place (the same buffer, its body at the same position) tells its old tree of the edit, as a buffer's
-   tree is told. A block whose parse failed is kept as failed (tree null) until it is pushed out, so it is not
-   parsed again on every draw. A block over BLOCK_MAX characters is not highlighted. */
+   tree is told. A block whose parse failed or timed out is kept as failed (tree null) until it is pushed out,
+   so it is not parsed again on every draw. A block over BLOCK_MAX characters is not highlighted. */
 const BLOCK_TREES = 32, BLOCK_MAX = 32 * 1024;
-type BlockTree = { grammar: string; text: string; tree: number | null; b: EdBuffer; body: number };
+type BlockTree = { syn: EdHostSyntax; grammar: string; text: string; tree: number | null; b: EdBuffer; body: number };
 const blocks = new Map<string, BlockTree>();
+function forgetBlock(key: string, k: BlockTree) {
+  blocks.delete(key);
+  if (k.tree !== null) k.syn.free(k.tree);
+}
 function blockTree(syn: EdHostSyntax, b: EdBuffer, body: number, grammar: string, text: string) {
   const key = grammar + '\u0000' + text;
   let k = blocks.get(key);
+  if (k && k.syn !== syn) { forgetBlock(key, k); k = undefined; }
   if (k) {
     blocks.delete(key);
   } else {
     let old: BlockTree | undefined;
     for (const [ok, o] of blocks)
-      if (o.b === b && o.body === body && o.grammar === grammar && o.tree !== null) { old = o; blocks.delete(ok); break; }
-    k = { grammar, text, tree: null, b, body };
+      if (o.b === b && o.body === body && o.grammar === grammar && o.syn === syn && o.tree !== null) { old = o; blocks.delete(ok); break; }
+    k = { syn, grammar, text, tree: null, b, body };
+    let timedOut = false;
     if (old) {
       let pre = 0;
       const n = Math.min(old.text.length, text.length);
@@ -198,18 +213,17 @@ function blockTree(syn: EdHostSyntax, b: EdBuffer, body: number, grammar: string
       let suf = 0;
       while (suf < n - pre && old.text.charCodeAt(old.text.length - 1 - suf) === text.charCodeAt(text.length - 1 - suf)) suf++;
       try {
-        syn.edit(old.tree!, pre, old.text.length - pre - suf, text.slice(pre, text.length - suf));
-        k.tree = old.tree;
-      } catch (e) { syn.free(old.tree!); /* refused, or the reparse failed and freed it: a whole parse below */ }
+        timedOut = syn.edit(old.tree!, pre, old.text.length - pre - suf, text.slice(pre, text.length - suf)) === false;
+        if (!timedOut) k.tree = old.tree;
+      } catch (e) { syn.free(old.tree!); /* refused: a whole parse below */ }
     }
-    if (k.tree === null) try { k.tree = syn.parse(grammar, text); } catch (e) { /* kept as failed */ }
+    if (k.tree === null && !timedOut) try { k.tree = syn.parse(grammar, text); } catch (e) { /* kept as failed */ }
   }
   k.b = b; k.body = body;
   blocks.set(key, k);
   for (const [ok, o] of blocks) {
     if (blocks.size <= BLOCK_TREES) break;
-    blocks.delete(ok);
-    if (o.tree !== null) syn.free(o.tree);
+    forgetBlock(ok, o);
   }
   return k.tree;
 }
@@ -222,13 +236,22 @@ function blockTree(syn: EdHostSyntax, b: EdBuffer, body: number, grammar: string
 function blockClasses(b: EdBuffer, lang: string, body: number, end: number, from: number, to: number) {
   const syn = Ed.host.syntax, grammar = syn ? langGrammar(lang) : null;
   const s = Math.max(from, body), e = Math.min(to, end);
-  if (!syn || !grammar || end - body > BLOCK_MAX || e <= s) return null;
+  if (!syn || !grammar || retired.has(b) || end - body > BLOCK_MAX || e <= s) return null;
   try {
     const id = blockTree(syn, b, body, grammar, b.rope.slice(body, end));
     return id === null ? null : { cls: paint(syn, id, grammar, s - body, e - body), names: NAMES };
   } catch (e) {
     return null;
   }
+}
+
+function retire(b: EdBuffer) {
+  const k = kept.get(b);
+  retired.add(b);
+  if (k) forget(b, k);
+  for (const [key, block] of blocks) if (block.b === b) forgetBlock(key, block);
+  timedOut.delete(b);
+  b._sxl = b._olx = undefined;
 }
 
 /* ---------- imenu: the definitions the grammar's tags query names ---------- */
@@ -486,10 +509,12 @@ function alignAt(t: EdText, s: number) {
 }
 
 type Indents = { starts: number[]; want: (string | null)[] };
+/* Bound both a single string and the total blanks planned (including nested @shift probes) before any edits. */
+const MAX_INDENT = MAX_CHARS, TOO_MUCH_INDENT = Symbol();
 /* What a re-indent knows of its @shift nodes (shifted in indents): whether each gives a level, by extent; and whether a
    lambda's body at the margin stays there (@indent.inner), false while deciding for a node not at the margin; and
    the ERRORs' brackets (errorOpens), which the re-indents deciding share, so that an ERROR is queried once. */
-type Shifts = { known: Map<string, boolean>; margin: boolean; errors: Errors };
+type Shifts = { known: Map<string, boolean>; margin: boolean; errors: Errors; budget: { remaining: number } };
 /* Python's (offside): the statements an else, elif, except, finally or case can go with, by their first word, and
    the statements after which the next line is likeliest a level out. */
 const PY_PAIRS = new Map([
@@ -500,12 +525,15 @@ const PY_ENDERS = new Set(['return', 'pass', 'raise', 'break', 'continue']);
 /* The leading blanks each line from the one holding FROM to the one holding TO should have by B's grammar's
    indents query: STARTS the lines' starts, WANT a string each, null for a line the rules leave alone (@keep). null
    for all when B has no rules: no host.syntax (a web frame, edwind), a mode with no grammar, a minibuffer, a
-   buffer past MAX_CHARS, a grammar with no indents query, a failed parse or query. One query over the lines and
+   buffer past MAX_CHARS, a grammar with no indents query, or a failed parse or query. TOO_MUCH_INDENT if
+   planning the blanks exceeds its limit. One query over the lines and
    the one before the first that is not blank (where an ERROR's last tokens are while typing); one more a line
    above them that a base is looked up on, and one each ERROR, once a re-indent (errorOpens). A failure here leaves
    the highlighting alone. HOW is for Python's statement lines (offside): 'new' for a line just opened (the
    likeliest level, not its own), 'cycle' for a TAB after a TAB (the next level down). */
-function indents(b: EdBuffer, from: number, to: number, how?: IndentHow, shifts: Shifts = { known: new Map(), margin: true, errors: new Map() }): Indents | null {
+function indentPlan(b: EdBuffer, from: number, to: number, how?: IndentHow, shifts: Shifts = {
+  known: new Map(), margin: true, errors: new Map(), budget: { remaining: MAX_INDENT },
+}): Indents | typeof TOO_MUCH_INDENT | null {
   const syn = Ed.host.syntax, grammar = syn && !b.minibuf ? grammarOf(b.mode) : null;
   if (!syn || !grammar || b.rope.length > MAX_CHARS) return null;
   const t = b.rope, len = t.length, clamp = (p: number) => Math.max(0, Math.min(len, p));
@@ -517,8 +545,13 @@ function indents(b: EdBuffer, from: number, to: number, how?: IndentHow, shifts:
     k = ls;
   }
   const width = Math.max(1, Math.floor(Number(Ed.localValue(b, 'evil-shift-width'))) || 1);
-  const unit = L.truthy(Ed.localValue(b, 'indent-tabs-mode')) ? '\t' : ' '.repeat(width);
-  const errors = shifts.errors;
+  const tabs = L.truthy(Ed.localValue(b, 'indent-tabs-mode'));
+  if (!tabs && width > MAX_INDENT) return TOO_MUCH_INDENT;
+  const unit = tabs ? '\t' : ' '.repeat(width), { errors, budget } = shifts;
+  const more = (s: string, levels = 1) => {
+    if (s.length + unit.length * levels > MAX_INDENT) throw TOO_MUCH_INDENT;
+    return levels === 1 ? s + unit : s + unit + unit;
+  };
   try {
     const id = tree(b, grammar);
     if (id === null) return null;
@@ -575,7 +608,7 @@ function indents(b: EdBuffer, from: number, to: number, how?: IndentHow, shifts:
       const ls = Ed.bol(t, n.s), q = nonBlank(t, ls);
       for (const [s, e, on] of hangsOnLine(ls))
         if (on !== 'off' && s > q && (on === 'self' ? s === n.s && e === n.e : s <= n.s && e >= n.e))
-          return baseAt(n.s, n.s) + unit;
+          return more(baseAt(n.s, n.s));
       return baseAt(n.s, n.s);
     };
     /* Whether the root of the @chain node N, for its line beginning at P, spans lines: the smallest @chain.root
@@ -669,7 +702,7 @@ function indents(b: EdBuffer, from: number, to: number, how?: IndentHow, shifts:
       const cur = t.slice(ls, p), keeps = !isBlank && how !== 'new';
       if (continued(ls)) {
         const up = Ed.bol(t, ls - 1), s = stmtOf(up);
-        return keeps && cur.length > lead(s).length ? cur : s === up ? lead(s) + unit : lead(up);
+        return keeps && cur.length > lead(s).length ? cur : s === up ? more(lead(s)) : lead(up);
       }
       let prev = -1;
       for (let k = ls; k > 0 && prev < 0;) {
@@ -692,7 +725,7 @@ function indents(b: EdBuffer, from: number, to: number, how?: IndentHow, shifts:
         }
         if (mates.length) { most = mates[0]; valid = levels = mates; }
         else if (lastOf(prev) === ':') {
-          most = base + unit;
+          most = more(base);
           valid = [cur.length > base.length && base === t.slice(s, nonBlank(t, s)) ? cur : most];
           levels = how === 'cycle' ? [most, ...around(s)] : valid;
         } else {
@@ -724,7 +757,8 @@ function indents(b: EdBuffer, from: number, to: number, how?: IndentHow, shifts:
       else if (z === Ed.eol(t, ls) + 1) r = true;
       else {
         const top = t.slice(ls, nonBlank(t, ls));
-        const sub = indents(b, Ed.eol(t, ls) + 1, z - 1, undefined, { ...shifts, margin: shifts.margin && lead(ls) === '' });
+        const sub = indentPlan(b, Ed.eol(t, ls) + 1, z - 1, undefined, { ...shifts, margin: shifts.margin && lead(ls) === '' });
+        if (sub === TOO_MUCH_INDENT) throw TOO_MUCH_INDENT;
         r = !!sub && sub.starts.some((s, i) => {
           const q = nonBlank(t, s);
           return q < Ed.eol(t, s) && sub.want[i] === top && !/^(\}:|in(?![\w'-]))/.test(t.slice(q, q + 3));
@@ -750,8 +784,9 @@ function indents(b: EdBuffer, from: number, to: number, how?: IndentHow, shifts:
       else if (n.keep || stack.some(s => s.keepAll && holds(s, p, isBlank))) w = null;
       else if (flush.has(p)) w = '';
       else if (n.align && (a = alignOf(n, p)) !== null) {
-        const sl = Ed.bol(t, n.s);
-        w = lead(sl) + t.slice(nonBlank(t, sl), a).replace(/[^\t]/g, ' ');
+        const sl = Ed.bol(t, n.s), begin = nonBlank(t, sl), prefix = lead(sl);
+        if (prefix.length + Math.max(0, a - begin) > budget.remaining) throw TOO_MUCH_INDENT;
+        w = prefix + t.slice(begin, a).replace(/[^\t]/g, ' ');
       } else if (br && t.charAt(p) === '{') w = base(br);
       else if (cont.has(p)) {
         /* Up past the lines that begin with the same token, to the one they continue. */
@@ -761,14 +796,18 @@ function indents(b: EdBuffer, from: number, to: number, how?: IndentHow, shifts:
           const q = nonBlank(t, up);
           if (q < Ed.eol(t, up) && t.charAt(q) !== t.charAt(p)) break;
         }
-        w = lead(up) + unit;
+        w = more(lead(up));
       } else if ((n.flat && !n.unflat) || closes(t, n, outdent.get(p)) || dedent.has(p) || (n.chain && rootSpans(n, p))) w = base(n);
       else if (n.inner && shifts.margin && base(n) === '') w = '';
-      else w = base(n) + unit + (n.twice ? unit : '');
-      if (either.has(p) && w !== null && t.slice(ls, p) === w + unit) w += unit;
+      else w = more(base(n), n.twice ? 2 : 1);
+      if (either.has(p) && w !== null && p - ls === w.length + unit.length && t.slice(ls, p) === w + unit) w = more(w);
       /* A level for each @shift node holding the line that gives one, when the line's base is its line's. */
       if (w !== null && n) for (const P of stack)
-        if (P.shift && P !== n && holds(P, p, isBlank) && Ed.bol(t, P.s) < ls && baseLine(n.s, n.s) <= Ed.bol(t, P.s) && shifted(P)) w += unit;
+        if (P.shift && P !== n && holds(P, p, isBlank) && Ed.bol(t, P.s) < ls && baseLine(n.s, n.s) <= Ed.bol(t, P.s) && shifted(P)) w = more(w);
+      if (w !== null) {
+        if (w.length > budget.remaining) throw TOO_MUCH_INDENT;
+        budget.remaining -= w.length;
+      }
       starts.push(ls); want.push(w);
       made.set(ls, w ?? t.slice(ls, p));
       if (ls >= last || le >= len) break;
@@ -776,15 +815,22 @@ function indents(b: EdBuffer, from: number, to: number, how?: IndentHow, shifts:
     }
     return { starts, want };
   } catch (e) {
-    return null;
+    return e === TOO_MUCH_INDENT ? TOO_MUCH_INDENT : null;
   }
+}
+
+function indents(b: EdBuffer, from: number, to: number, how?: IndentHow): Indents | null {
+  const r = indentPlan(b, from, to, how);
+  return r === TOO_MUCH_INDENT ? null : r;
 }
 
 /* Re-indent the lines from the one holding FROM to the one holding TO by B's indents query, the blank ones too
    when BLANKS, each changed only where its blanks differ: the number of lines the rules gave blanks to, or null
-   when B has none (indents; HOW as there). Point in a line's blanks goes to its first non-blank character. */
+   when B has none (indents; HOW as there). An oversized plan errors without changing the buffer. Point in a
+   line's blanks goes to its first non-blank character. */
 function indent(b: EdBuffer, from: number, to: number, blanks: boolean, how?: IndentHow): number | null {
-  const r = indents(b, from, to, how);
+  const r = indentPlan(b, from, to, how);
+  if (r === TOO_MUCH_INDENT) return L.signal('user-error', 'Syntax indentation exceeds its output limit');
   if (!r) return null;
   let n = 0;
   for (let i = r.starts.length - 1; i >= 0; i--) {
@@ -810,5 +856,5 @@ H.lexSeg = (b, from, to, seg) => {
   return prevLexSeg ? prevLexSeg(b, from, to, seg) : null;
 };
 
-Ed.syntax = { tree, grammarOf, imenu, nodes, indents, indent, blockClasses };
+Ed.syntax = { tree, grammarOf, imenu, nodes, indents, indent, blockClasses, retire };
 })();

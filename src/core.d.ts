@@ -891,11 +891,8 @@ interface EdBuffer extends SchemeForeign {
   editorconfig?: Map<string, string>;
   /* *compilation* and *grep*: the command it shows and its directory (compile.ts) */
   compile?: { command: string; dir: string | null };
-  /* *grep* once its grep has ended: the lines its output fills (from 0, TO excluded), whether its rows carry
-     columns, its directory, and each row's file's stamp as the search saw it (null: none); *grep* being edited:
-     its text when the editing began (the written rows' since), its lines, its rows, and whether a C-c C-c is
-     writing them in slices (compile.ts) */
-  grepRows?: { from: number; to: number; columns: boolean; dir: string | null; stamps: Map<string, string | null> };
+  /* Structured grep identities and stamps, separated from their displayed rows (compile.ts). */
+  grepRows?: { rows: EdGrepRow[]; stamps: Map<string, string | null>; ver: number };
   grepEdit?: { text: string; lines: string[]; rows: EdGrepRow[]; writing?: boolean };
   /* global-auto-revert-mode's look at a buffer that is not a file's (a dired listing): true when it reads B
      again (editor-prims.ts) */
@@ -1519,6 +1516,7 @@ interface EdApi {
   shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry): void;
   editText(b: EdBuffer, pos: number, n: number, ins: string): string;
   applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string): EdAppliedOp[];
+  applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null): void;
   /* the line diff (Rope.diffLines), and B's text replaced by it: unchanged lines keep point and markers */
   diffLines: RopeConstructor['diffLines'];
   applyLineDiff(b: EdBuffer, text: string, origin?: string, limit?: number): EdAppliedOp[];
@@ -1744,6 +1742,7 @@ interface EdApi {
   leaves(node: EdWindowNode | null, out?: EdWindow[]): EdWindow[];
   readonly queueLength: number;
   runCallback<T>(fn: () => T): T | undefined;
+  deferCommand(fn: () => Promise<void>): void;
 
   /* set by editor-prims.ts */
   boot(opts?: { host?: EdHost; frame?: EdFrame; served?: boolean; deferUserInit?: boolean }): void;
@@ -1788,7 +1787,7 @@ interface EdApi {
 
 /* A row of *grep* being edited: its line in the buffer (from 0), its FILE:LINE:[COLUMN:] prefix, the file and
    line it names, and the text the search found there. */
-interface EdGrepRow { line: number; prefix: string; file: string; n: number; text: string }
+interface EdGrepRow { line: number; prefix: string; file: string; n: number; text: string; eol: '' | '\n' | '\r\n' }
 
 /* A compilation: its command, the directory it runs in (null: where the program runs), its buffer, its exit
    (after all of its output is in the buffer), and kill (INT unless told), false once it has ended or another
@@ -1806,8 +1805,8 @@ interface EdCompileApi {
   /* the last command again, in its directory */
   recompile(): Promise<EdCompilation>;
   running(): boolean;
-  /* grep: the shell line COMMAND in DIR (absent: the current buffer's directory) into *grep*, with standard
-     input /dev/null; regrep runs the last again, grepping says whether one runs */
+  /* Literal supported rg commands provide structured, editable results. Other shell commands produce
+     read-only navigation output. regrep runs the last again, grepping says whether one runs. */
   grep(command: string, dir?: string | null): Promise<EdCompilation>;
   regrep(): Promise<EdCompilation>;
   grepping(): boolean;
@@ -1850,6 +1849,11 @@ interface EdProcApi {
   /* the environment changes a child run in DIR gets: what direnv exports for an allowed .envrc above it; C-g
      stops the wait and direnv, unless QUIT is false */
   envFor(dir: string, opts?: { quit?: boolean }): Promise<Record<string, string | null>>;
+  projectTrusted(dir: string): boolean;
+  requestProjectTrust(dir: string, command?: number): Promise<boolean>;
+  toolFor(argv: string[], dir: string, opts?: { interactive?: boolean; quit?: boolean; requireTrust?: boolean }): Promise<{
+    argv: string[]; env: Record<string, string | null>; clearEnv: boolean;
+  }>;
   /* run FN as the image's replay (sync.ts): no child starts in it, nor before the next turn of the loop */
   replay<T>(fn: () => T): T;
   /* true while the image replays (inside replay, and until the loop's next turn) */
@@ -1908,6 +1912,7 @@ interface EdSyncApi {
 
 interface EdHostStorage {
   get(k: string): string | null;
+  getFresh?(k: string): string | null;
   set(k: string, v: unknown): boolean;
   remove(k: string): void;
   keys(): string[];
@@ -1971,6 +1976,8 @@ type EdHostProcHandler = (kind: 'out' | 'err' | 'exit', data: string | EdProcExi
 /* native: child processes (host-native.ts, over the natives of native/src/proc.rs). The core reaches them
    through Ed.proc only (proc.ts), which refuses what this does not. spawn throws when the child cannot run. */
 interface EdHostProc {
+  environment?(key: string): string | null | undefined;
+  executable?(path: string): string | null;
   spawn(argv: string[], opts: EdProcSpawnOptions, on: EdHostProcHandler): number;
   write(id: number, text: string): boolean;
   closeStdin(id: number): void;
@@ -1982,7 +1989,7 @@ interface EdHostProc {
    the match of each), the nodes holding a range (expreg), free */
 interface EdHostSyntax {
   parse(grammar: string, text: string): number;
-  edit(tree: number, pos: number, del: number, ins: string): void;
+  edit(tree: number, pos: number, del: number, ins: string): boolean | void;
   query(tree: number, kind: string, start: number, end: number, matches?: boolean): { names: string[]; captures: number[]; matches?: number[] };
   /* the named nodes holding START..END, innermost first, out to the root, each extent once: [start, end, ...] */
   nodes(tree: number, start: number, end: number): number[];
@@ -1992,6 +1999,7 @@ interface EdSyntaxApi {
   /* B's syntax tree with GRAMMAR, kept in step with its text by its edit log: the tree's number, null when the
      host has no tree-sitter (a web frame, edwind) */
   tree(b: EdBuffer, grammar: string): number | null;
+  retire(b: EdBuffer): void;
   /* the grammar of the bundle that highlights MODE, null for none */
   grammarOf(mode: string): string | null;
   /* B's definitions from its grammar's tags query, in the order of the text (pos 0-based), for consult-imenu;
@@ -2021,6 +2029,9 @@ interface EdHostFiles {
   readRegular(name: string, maxBytes: number): string | null;
   preview(name: string): Promise<string | null>;
   write(name: string, text: string): void;
+  /* Structured grep writeback uses raw UTF-8; return the text as a visiting buffer would see it. */
+  readExact?(name: string): string | null;
+  writeExact?(name: string, text: string): string;
   remove(name: string): void;
   list(): string[];
   resolve(name: string): string;
@@ -2847,12 +2858,13 @@ interface EdNatives {
   /* the tree's text changed, DEL code units at POS replaced by INS, and the tree parsed again from itself (an edit
      beside a surrogate pair's half is widened to the whole character); throws when the edit is not in the tree's
      text, or when the reparse fails, which frees the tree */
-  synEdit?(tree: number, pos: number, del: number, ins: string): void;
+  synEdit?(tree: number, pos: number, del: number, ins: string): boolean | void;
 }
 type EdProcSignal = 'TERM' | 'KILL' | 'INT' | 'HUP' | 'QUIT' | 'STOP' | 'CONT' | 'USR1' | 'USR2';
 interface EdProcSpawnOptions {
   cwd?: string;
   env?: Record<string, string | null>;
+  clearEnv?: boolean;
   timeout?: number;
   maxBytes?: number;
   lossy?: boolean;
@@ -2865,6 +2877,7 @@ interface EdProcExit {
   signal: string | null;
   timedOut: boolean;
   truncated: boolean;
+  stdoutComplete?: boolean;
   error?: string;
 }
 /* __native: what the shell's event loop calls (prelude.ts); main.ts sets the handlers. */

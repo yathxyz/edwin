@@ -285,9 +285,9 @@ in
   # Ed.proc (src/proc.ts): child processes for the core's TypeScript in a served frame against a real edwind, with
   # the desktop program's host.proc stood in by test/fake-proc.mts (coreutils from the build's PATH): run's output
   # and status, spawn, and the refusals in a web frame, with no host.proc and while the image replays (R16.15);
-  # envFor with a stand-in direnv (an allowed .envrc's PATH reaching a child and compile, kept until the .envrc
-  # changes, a blocked one said and the plain environment used, no direnv on PATH, the loading note, the timeout,
-  # C-g killing a slow direnv through M-!, a failing .envrc's own output never shown) and with the real one, whose
+  # envFor with a stand-in direnv (PATH reaching a child and compile, revoked without editing the .envrc,
+  # canonical project trust, missing direnv, loading note and timeout, cancellation through M-!, no secret
+  # leakage in errors) and with the real one, whose
   # blocked .envrc does not run.
   edwin-proc = suiteWith [ pkgs.direnv ] "proc" [ "proc.test.mts" ];
 

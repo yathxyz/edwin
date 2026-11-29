@@ -16,8 +16,9 @@ const FILES = ['scheme', 'runtime', 'text', 'fuzzy', 'undo-tree', 'editor-core',
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'direct';
-/* Agent installers only run in served frames. Standalone loads these views after snapshot restore. */
-const LATE = ['brain', 'history-view', 'display'];
+/* Agent installers only run in served frames. Standalone keeps views and on-demand protocol code out
+   of the snapshot. Brain supplies primitives needed by shipped Scheme; init extends the start screen map. */
+const LATE = ['palette', 'vc-diff', 'vc-jj', 'lsp-rpc', 'editorconfig', 'history-view', 'window-tabs', 'window-layouts', 'display'];
 for (const f of FILES) {
   if (globalThis.EdBootAttach || (!f.startsWith('agent-') && !LATE.includes(f))) N.load(f);
 }

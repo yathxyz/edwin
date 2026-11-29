@@ -832,13 +832,22 @@ fn sock_close(
 
 /* ---------- child processes (proc.rs): argv only, never a shell ---------- */
 #[cfg(target_os = "linux")]
-/// procSpawn(argv, {cwd, env, timeout, maxBytes, lossy, merge}): the child's id; throws when it cannot run.
+/// procSpawn(argv, {cwd, env, clearEnv, timeout, maxBytes, lossy, merge}): the child's id; throws on failure.
 fn proc_spawn(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    match proc_spec(scope, &args).and_then(proc::spawn) {
+    let spec = {
+        let tc = &mut v8::TryCatch::new(scope);
+        let spec = proc_spec(tc, &args);
+        if tc.has_caught() {
+            tc.rethrow();
+            return;
+        }
+        spec
+    };
+    match spec.and_then(proc::spawn) {
         Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
         Err(e) => throw(scope, &e),
     }
@@ -850,10 +859,10 @@ fn opt<'s>(
     scope: &mut v8::HandleScope<'s>,
     o: v8::Local<v8::Object>,
     k: &str,
-) -> Option<v8::Local<'s, v8::Value>> {
+) -> Result<Option<v8::Local<'s, v8::Value>>, &'static str> {
     let key = v8::String::new(scope, k).unwrap();
-    o.get(scope, key.into())
-        .filter(|v| !v.is_null_or_undefined())
+    let value = o.get(scope, key.into()).ok_or("procSpawn: cannot read option")?;
+    Ok((!value.is_null_or_undefined()).then_some(value))
 }
 
 #[cfg(target_os = "linux")]
@@ -884,35 +893,38 @@ fn proc_spec<'s>(
         return Ok(spec);
     };
     let get = |scope: &mut v8::HandleScope<'s>, k: &str| opt(scope, opts, k);
-    if let Some(v) = get(scope, "cwd") {
-        spec.cwd = Some(v.to_rust_string_lossy(scope));
+    if let Some(v) = get(scope, "cwd")? {
+        spec.cwd = Some(v.to_string(scope).ok_or("procSpawn: invalid cwd")?.to_rust_string_lossy(scope));
     }
-    if let Some(v) = get(scope, "env") {
+    if let Some(v) = get(scope, "env")? {
         let env =
             v8::Local::<v8::Object>::try_from(v).map_err(|_| "procSpawn: env is not an object")?;
         let names = env
             .get_own_property_names(scope, Default::default())
             .ok_or("procSpawn: env has no names")?;
         for i in 0..names.length() {
-            let k = names.get_index(scope, i).unwrap();
-            let v = env.get(scope, k).unwrap();
-            let k = k.to_rust_string_lossy(scope);
-            spec.env.push((
-                k,
-                (!v.is_null_or_undefined()).then(|| v.to_rust_string_lossy(scope)),
-            ));
+            let k = names.get_index(scope, i).ok_or("procSpawn: cannot read environment name")?;
+            let v = env.get(scope, k).ok_or("procSpawn: cannot read environment value")?;
+            let k = k.to_string(scope).ok_or("procSpawn: invalid environment name")?.to_rust_string_lossy(scope);
+            let v = if v.is_null_or_undefined() {
+                None
+            } else {
+                Some(v.to_string(scope).ok_or("procSpawn: invalid environment value")?.to_rust_string_lossy(scope))
+            };
+            spec.env.push((k, v));
         }
     }
-    if let Some(v) = get(scope, "timeout") {
+    if let Some(v) = get(scope, "timeout")? {
         // Too long for a Duration is no timeout at all (the loop would never get there).
         spec.timeout =
             std::time::Duration::try_from_secs_f64(amount(scope, v, "timeout")? / 1000.0).ok();
     }
-    if let Some(v) = get(scope, "maxBytes") {
+    if let Some(v) = get(scope, "maxBytes")? {
         spec.max_bytes = Some(amount(scope, v, "maxBytes")? as usize);
     }
-    spec.lossy = get(scope, "lossy").is_some_and(|v| v.boolean_value(scope));
-    spec.merge = get(scope, "merge").is_some_and(|v| v.boolean_value(scope));
+    spec.clear_env = get(scope, "clearEnv")?.is_some_and(|v| v.boolean_value(scope));
+    spec.lossy = get(scope, "lossy")?.is_some_and(|v| v.boolean_value(scope));
+    spec.merge = get(scope, "merge")?.is_some_and(|v| v.boolean_value(scope));
     Ok(spec)
 }
 
@@ -1144,11 +1156,11 @@ fn syn_nodes(
 
 #[cfg(unix)]
 /// synEdit(tree, pos, del, ins): the tree's text changed, DEL code units at POS replaced by INS, and the tree parsed
-/// again from itself (syntax::edit); throws when the edit is not in its text or the reparse fails, which frees it.
+/// again from itself (syntax::edit). Returns false if it timed out and freed the tree; ordinary errors throw.
 fn syn_edit(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
+    mut rv: v8::ReturnValue,
 ) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let mut count = |i: i32| {
@@ -1168,8 +1180,10 @@ fn syn_edit(
     };
     let mut ins = vec![0u16; s.length()];
     s.write(scope, &mut ins, 0, v8::WriteOptions::NO_NULL_TERMINATION);
-    if let Err(e) = syntax::edit(id, pos, del, &ins) {
-        throw(scope, &e);
+    match syntax::edit(id, pos, del, &ins) {
+        Ok(true) => {}
+        Ok(false) => rv.set(v8::Boolean::new(scope, false).into()),
+        Err(e) => throw(scope, &e),
     }
 }
 
@@ -1186,7 +1200,7 @@ fn syn_free(
 
 #[cfg(target_os = "linux")]
 /// A child's event as the arguments of __native.proc: (id, 'out' | 'err', text) or (id, 'exit', {code, signal,
-/// timedOut, truncated, error?}).
+/// timedOut, truncated, stdoutComplete, error?}).
 pub fn proc_event<'s>(
     scope: &mut v8::HandleScope<'s>,
     ev: proc::Event,
@@ -1210,6 +1224,8 @@ pub fn proc_event<'s>(
             set(scope, o, "timedOut", v);
             let v = v8::Boolean::new(scope, x.truncated).into();
             set(scope, o, "truncated", v);
+            let v = v8::Boolean::new(scope, x.stdout_complete).into();
+            set(scope, o, "stdoutComplete", v);
             if let Some(e) = &x.error {
                 let v = v8::String::new(scope, e).unwrap().into();
                 set(scope, o, "error", v);
@@ -1565,6 +1581,34 @@ pub fn install(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) {
 #[cfg(test)]
 mod tests {
     use crate::snapshot::on_v8;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_spawn_preserves_throwing_getters_and_starts_nothing() {
+        on_v8(|| {
+            let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+            let scope = &mut v8::HandleScope::new(isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            super::install(scope, context);
+            let body = v8::String::new(scope, r#"
+                const exception = new Error('test getter');
+                const fail = () => { throw exception; };
+                const before = __n.procList().length;
+                [
+                  { get env() { fail(); } },
+                  { env: { get EDWIN_TEST() { fail(); } } },
+                  { env: { EDWIN_TEST: { toString: fail } } },
+                ].every(opts => {
+                  try { __n.procSpawn(['/bin/true'], opts); }
+                  catch (caught) { return caught === exception && __n.procList().length === before; }
+                  return false;
+                });
+            "#).unwrap();
+            let value = v8::Script::compile(scope, body, None).unwrap().run(scope).unwrap();
+            assert!(value.is_true());
+        });
+    }
 
     /// Isolates asked for from test threads of their own, one after another and two at once, each run on the V8
     /// thread: none faults for want of the memory protection key V8 set up there.

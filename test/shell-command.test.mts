@@ -125,6 +125,24 @@ test('a failing filter, a cut or non-UTF-8 output, a buffer changed meanwhile: t
   Ed.setWindowBuffer(o); o.text = 'keep\n';
   await keys(':'); await type('%!echo gone; exit 1\n'); await settled();
   assert.equal(o.text, 'keep\n'); assert.match(E.echo, /code 1; the text is left as it was/);
+  L.call('kill-buffer', [o]);
+});
+
+test('a zero exit with explicitly incomplete stdout cannot replace or insert text', async () => {
+  const b = fresh('original\n'), spawn = proc.spawn;
+  proc.spawn = (argv, opts, on) => spawn(argv, opts, (kind, data) => {
+    if (kind === 'exit' && typeof data !== 'string') on(kind, { ...data, stdoutComplete: false });
+    else on(kind, data);
+  });
+  try {
+    assert.equal(await L.call('shell-command-on-region', [1, b.rope.length + 1, 'echo partial', true]), false);
+    assert.equal(b.text, 'original\n');
+    assert.match(E.echo, /standard output was incomplete; the text is left as it was/);
+    assert.equal(output().text, 'partial\n', 'the partial output can still be inspected');
+    assert.equal(await L.call('shell-command', ['echo prefix', true]), false);
+    assert.equal(b.text, 'original\n');
+    assert.equal(b.modified, false);
+  } finally { proc.spawn = spawn; }
 });
 
 test(':{range}!, the ! operator and ! in Visual state filter whole lines', async () => {
@@ -238,6 +256,34 @@ test('M-& streams into *Async Shell Command*, leaving compile\'s error list and 
   await until(() => proc.running().length === 1, 'the child');
   L.call('kill-buffer', [a()]);
   await until(() => proc.running().length === 0, 'no child left');
+});
+
+test('shell and async output preserve unrelated and modified buffers with their names', async () => {
+  fresh('original\n');
+  for (const [name, command, result] of [
+    ['*Shell Command Output*', 'shell-command', 'shell result'],
+    ['*Async Shell Command*', 'async-shell-command', 'async result'],
+  ] as const) {
+    const old = Ed.getBuffer(name);
+    if (old) L.call('kill-buffer', [old]);
+    const unrelated = Ed.getBufferCreate(name);
+    unrelated.text = 'unrelated text\n'; unrelated.modified = false;
+    const start = async (suffix: number) => {
+      await L.call(command, [`echo ${result}`]);
+      const b = Ed.getBuffer(`${name}<${suffix}>`);
+      assert.ok(b);
+      await until(() => b.text.includes(result), result);
+      if (command === 'async-shell-command') await until(() => /Shell command finished/.test(b.text), 'the status line');
+      return b;
+    };
+    const first = await start(2);
+    first.readOnly = false;
+    first.pt = 0; Ed.insertText(first, 'unsaved note\n');
+    assert.equal(first.modified, true);
+    await start(3);
+    assert.equal(unrelated.text, 'unrelated text\n');
+    assert.match(first.text, /^unsaved note\n/);
+  }
 });
 
 test('R16.15: no shell command starts while the image replays', async () => {

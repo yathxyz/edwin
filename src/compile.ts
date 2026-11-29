@@ -16,16 +16,13 @@
    nix and python print, and those become the frame's error list (scm/next-error.scm), added to as they come, so
    M-g n steps through them while the command still runs.
 
-   grep (M-s g) is the same with its own buffer, *grep*, and its own run: a shell line (rg by default) run in the
-   buffer's directory, its rows FILE:LINE:[COLUMN:]TEXT the error list. A grep and a compilation run side by side,
-   and neither kills the other. The shell's standard input is /dev/null, not the closed pipe compile has, since
-   rg given no path searches a pipe on its standard input instead of the directory.
+   grep (M-s g) is the same with its own buffer and run. Supported literal ripgrep commands supply JSON match
+   records; other shell commands supply navigation rows FILE:LINE:[COLUMN:]TEXT but cannot write back. The
+   shell's standard input is /dev/null: rg given no path searches a pipe on its input instead of the directory.
 
-   Once a grep has ended, *grep* can be edited (grep-edit-mode, C-c C-p): the text after each row's
-   FILE:LINE:[COLUMN:] is that line of its file, and C-c C-c writes the changed lines back, one whole write per
-   file. A file is written only when it is as the search saw it: its stamp the one taken when its first row came
-   (where the host gives stamps), and each of its rows' lines still the text rg printed; else nothing of it is
-   written and the echo area says why.
+   Once a structured grep has ended, its buffer can be edited (grep-edit-mode, C-c C-p). C-c C-c writes the
+   changed lines back from those match records, one whole write per file. A file is written only when its stamp
+   and the exact text of its matches are as the search saw them; otherwise it is left alone.
 
    The shell commands (M-!, M-&, M-|, :! and the ! operator) run here too, the last part of this file: M-& is a
    third kind of run, into *Async Shell Command*; the others wait for their child and show its output, or filter
@@ -57,12 +54,30 @@ Ed.modeParents.set('grep-mode', 'compilation-mode');
    how its output is read, whether it feeds the error list and has a header, whether its standard input is
    /dev/null, and what its exit status means. */
 interface Kind { buffer: string; mode: string; word: string; label: string; owner: string; read: Reader; restarts: boolean; errors: boolean; header: boolean; devNull: boolean; ending(x: EdProcExit, r: Run): string }
-/* The run of a kind its buffer shows now, or null. gen tells its events from those of a run it replaced. */
-interface Run { kind: Kind; gen: number; command: string; dir: string | null; buffer: EdBuffer; proc: EdProc | null; started: number; head: number; lines: number; cut: boolean; pending: string; carry: string; timer: ReturnType<typeof setTimeout> | null; ended: boolean; parse: Parse; owner: string; stamps: Map<string, string | null> }
+interface GrepCommand { args: string[]; columns: boolean; perMatch: boolean }
+interface GrepStream {
+  cmd: GrepCommand; rows: EdGrepRow[]; stamps: Map<string, string | null>; carry: string; err: string;
+  nextLine: number; skipping: boolean; invalid: boolean; summary: boolean;
+}
+/* The run of a kind its output buffer shows now. */
+interface Run { kind: Kind; buffer: EdBuffer; proc: EdProc | null; started: number; head: number; lines: number; cut: boolean; pending: string; carry: string; timer: number | null; ended: boolean; parse: Parse; owner: string; grep: GrepStream | null }
 const runs = new Map<Kind, Run>();
 let gens = 0;
 /* The last command of each kind and its directory, for recompile. */
 const last = new Map<Kind, { command: string; dir: string | null }>();
+/* A name or mode alone never proves ownership: users can create or repurpose output buffers. */
+const ownedOutput = new WeakMap<EdBuffer, { name: string; ver: number }>();
+const outputBuffers = new Map<string, EdBuffer>();
+function outputBuffer(name: string) {
+  const b = outputBuffers.get(name);
+  if (b && reusableOutput(b) && !b.grepEdit?.writing) return b;
+  const fresh = Ed.getBufferCreate(L.call('generate-new-buffer-name', [name]) as string);
+  ownedOutput.set(fresh, { name, ver: fresh.ver }); outputBuffers.set(name, fresh);
+  return fresh;
+}
+function reusableOutput(b: EdBuffer) {
+  return !b.modified && !b.file && !b.shared && ownedOutput.get(b)?.ver === b.ver && E.buffers.includes(b);
+}
 
 const pad = (n: number) => String(n).padStart(2, '0');
 function stamp(ms: number) {
@@ -75,6 +90,11 @@ function abbr(dir: string) {
 }
 const parentOf = (p: string) => { const k = p.replace(/\/+$/, '').lastIndexOf('/'); return k <= 0 ? '/' : p.slice(0, k); };
 const join = (d: string, n: string) => (d.endsWith('/') ? d + n : d + '/' + n);
+const MAX_PATH = 4096;
+function boundedDirectory(dir: string | null) {
+  if (dir && dir.length > MAX_PATH) signal('process-error', 'The command directory path is too long');
+  return dir;
+}
 
 /* Where a compilation started from buffer B runs: the project around B's directory (the nearest directory up
    from it with a .git or a .jj), else that directory; a grep, B's directory itself (PROJECT false). B's
@@ -92,16 +112,18 @@ function directoryFor(b: EdBuffer, project: boolean): string | null {
   const served = (p: string) => !!(Ed.sync && Ed.sync.started && H.servedPath && H.servedPath(p));
   let d: string | null = null;
   if (ran && typeof ran.dir === 'string') d = ran.dir;
-  else if (listed && typeof listed.dir === 'string' && !served(listed.dir)) d = f.resolve(listed.dir);
-  else if (b.file && !b.shared && !served(b.file)) d = parentOf(f.resolve(b.file));
-  if (!d) return f.cwd;
-  if (!project) return d;
+  else if (listed && typeof listed.dir === 'string' && !served(listed.dir)) d = boundedDirectory(f.resolve(listed.dir));
+  else if (b.file && !b.shared && !served(b.file)) d = parentOf(boundedDirectory(f.resolve(b.file))!);
+  if (!d) return boundedDirectory(f.cwd);
+  if (!project) return boundedDirectory(d);
+  boundedDirectory(d);
   for (let p = d; ; p = parentOf(p)) {
     if (f.exists(join(p, '.git')) || f.exists(join(p, '.jj'))) return p;
     if (p === '/') return d;
   }
 }
 function checkLocalDirectory(dir: string | null) {
+  boundedDirectory(dir);
   if (H.remoteFiles?.isPath(dir)) signal('process-error', 'Local commands cannot run in an SSH directory');
 }
 
@@ -161,9 +183,9 @@ type Unit = 'screen' | 'utf-16' | 'byte' | null;
 type Place = [string, number, number | null, string | null, Unit];
 /* How a line is read: compile's shapes (parseLine) or grep's rows (grepLine). */
 type Reader = (p: Parse, line: string, out: Place[]) => void;
-/* COLUMNS: grep's rows carry a column (rg --column or --vimgrep). MISSING: a program the shell did not find. */
-interface Parse { read: Reader; dir: string | null; dirs: string[]; msg: string | null; info: boolean; carry: string; found: number; columns: boolean; missing: string | null }
-const newParse = (dir: string | null, read: Reader = parseLine, columns = false): Parse => ({ read, dir, dirs: [], msg: null, info: false, carry: '', found: 0, columns, missing: null });
+/* A false resolved directory keeps nesting balanced but supplies no base for relative diagnostics. */
+interface Parse { read: Reader; dir: string | false | null; dirs: (string | null)[]; msg: string | null; info: boolean; carry: string; found: number; columns: boolean; missing: string | null }
+const newParse = (dir: string | null, read: Reader = parseLine, columns = false): Parse => ({ read, dir: dir && dir.length > MAX_PATH ? false : dir, dirs: [], msg: null, info: false, carry: '', found: 0, columns, missing: null });
 const MAKE_DIR = /^\S*make(?:\[\d+\])?: (Entering|Leaving) directory [`'‘"](.*)['’"]$/;
 const HEADER = /^\s*(error|warning|note|help)(?:\[[^\]\s]*\])?:/;
 const TRACE = /^\s*… /;
@@ -178,10 +200,16 @@ const GNU_INFO = /^(?:note|remark|info):/;
 const MAKEFILE = /^(?:GNUmakefile|[Mm]akefile)$/;
 /* FILE taken from the directory make is in, else the run's; ./ dropped. */
 function place(p: Parse, file: string) {
-  while (file.startsWith('./')) file = file.slice(2);
+  let from = 0;
+  while (file.startsWith('./', from)) from += 2;
+  if (from) file = file.slice(from);
+  if (!file || file.length > MAX_PATH) return null;
   if (file.startsWith('/')) return file;
   const base = p.dirs.length ? p.dirs[p.dirs.length - 1] : p.dir;
-  return base ? join(base, file) : file;
+  if (base === false || (base === null && p.dirs.length)) return null;
+  if (!base) return file;
+  const slash = base.endsWith('/') ? 0 : 1;
+  return base.length + slash + file.length <= MAX_PATH ? join(base, file) : null;
 }
 const num = (s: string | undefined) => { const n = s === undefined ? NaN : Number(s); return Number.isSafeInteger(n) && n > 0 ? n : null; };
 const clip = (s: string) => { s = s.trim(); return s.length > MSG_MAX ? s.slice(0, MSG_MAX) + '…' : s; };
@@ -189,7 +217,8 @@ const clip = (s: string) => { s = s.trim(); return s.length > MSG_MAX ? s.slice(
 function addPlace(p: Parse, out: Place[], file: string, l: string, c: string | undefined, text: string, unit: Unit) {
   const n = num(l), col = num(c);
   if (!n || !file || p.found >= MAX_ERRORS) return;
-  out.push([place(p, file), n, col, clip(text), col === null ? null : unit]); p.found++;
+  const path = place(p, file);
+  if (path !== null) { out.push([path, n, col, clip(text), col === null ? null : unit]); p.found++; }
 }
 /* One line, its trailing white space dropped, into OUT. A line 0 is no place, a column 0 none. The header the
    line above set (p.msg, p.info) is taken here and goes: a header holds for one line. */
@@ -208,7 +237,7 @@ function parseLine(p: Parse, line: string, out: Place[]) {
   if (!colon) { if ((m = PYTHON.exec(line)) && !m[1].startsWith('<')) add(m[1], m[2], undefined, line); return; }
   if ((m = MAKE_DIR.exec(line))) {
     if (m[1] === 'Entering') { if (p.dirs.length >= MAX_DIRS) p.dirs.shift(); p.dirs.push(place(p, m[2])); }
-    else p.dirs.pop();
+    else if (p.dirs.length) p.dirs.pop();
     return;
   }
   if ((m = PANIC.exec(line))) { add(m[1], m[2], m[3], line); return; }
@@ -227,7 +256,7 @@ function parseLine(p: Parse, line: string, out: Place[]) {
 const GREP = /^(.+?):(\d+):(.*)$/s;
 const GREP_COLUMN = /^(\d+):(.*)$/s;
 const GREP_COLUMNS = /(?:^|\s)--(?:column|vimgrep)(?=\s|$)/;
-const NOT_FOUND = /^sh: (?:line \d+: |\d+: )?([^\s:]+): (?:command )?not found$/;
+const NOT_FOUND = /^sh: (?:line \d+: |\d+: )?(?:exec: )?([^\s:]+): (?:command )?not found$/;
 function grepLine(p: Parse, line: string, out: Place[]) {
   let m = NOT_FOUND.exec(line);
   if (m) { p.missing = m[1]; return; }
@@ -236,6 +265,158 @@ function grepLine(p: Parse, line: string, out: Place[]) {
   const c = p.columns ? GREP_COLUMN.exec(text) : null;
   if (c) { col = c[1]; text = c[2]; }
   addPlace(p, out, m[1], m[2], col, text, 'byte');
+}
+
+/* Shell syntax and options which can change what is searched into something other than a file's original
+   lines (preprocessors, encodings, binary archives, and so on) always use read-only shell grep. */
+function literalWords(s: string) {
+  if (/[\x00\r\n\uD800-\uDFFF]/u.test(s)) return null;
+  const words: string[] = [];
+  let word = '', started = false, quote = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote === "'") { if (c === quote) quote = ''; else word += c; continue; }
+    if (quote === '"') {
+      if (c === quote) quote = '';
+      else if (c === '$' || c === '`') return null;
+      else if (c === '\\' && /[\\$`"]/.test(s[i + 1] || '')) word += s[++i];
+      else word += c;
+      continue;
+    }
+    if (c === ' ' || c === '\t') {
+      if (started) { words.push(word); word = ''; started = false; }
+      continue;
+    }
+    if (c === "'" || c === '"') quote = c;
+    else if (c === '\\') { if (++i === s.length) return null; word += s[i]; }
+    else if (/[$`|&;()<>*?[\]{}#!~]/.test(c)) return null;
+    else word += c;
+    started = true;
+  }
+  if (quote) return null;
+  if (started) words.push(word);
+  return words;
+}
+const RG_FORMAT = /^--(?:line-number|no-line-number|with-filename|no-filename|heading|no-heading)$/;
+const RG_SWITCH = /^--(?:case-sensitive|smart-case|ignore-case|fixed-strings|invert-match|word-regexp|line-regexp|hidden|follow|no-ignore(?:-vcs|-parent|-global|-dot)?|no-require-git|line-buffered|block-buffered|pcre2|crlf|no-config|text|glob-case-insensitive|one-file-system)$/;
+const RG_VALUE = /^--(?:regexp|file|glob|iglob|type|type-not|sort|sortr|max-count|threads|max-depth|max-filesize|engine|ignore-file)$/;
+const RG_SHORT_VALUE: Partial<Record<string, string>> = { e: 'regexp', f: 'file', g: 'glob', t: 'type', T: 'type-not', m: 'max-count', j: 'threads' };
+function structuredGrep(command: string): GrepCommand | null {
+  const words = literalWords(command);
+  if (words?.[0] !== 'rg') return null;
+  const args = ['rg', '--json', '--no-config', '--encoding=none'];
+  let columns = false, perMatch = false, options = true;
+  for (let i = 1; i < words.length; i++) {
+    const a = words[i];
+    if (a === '--' && options) { args.push(a); options = false; continue; }
+    if (!options || !a.startsWith('-') || a === '-') { args.push(a); continue; }
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('='), flag = eq < 0 ? a : a.slice(0, eq);
+      if (RG_VALUE.test(flag)) {
+        if (eq >= 0) args.push(a);
+        else { if (++i === words.length) return null; args.push(flag + '=' + words[i]); }
+      } else if (eq >= 0) return null;
+      else if (a === '--column' || a === '--no-column') columns = a === '--column';
+      else if (a === '--vimgrep') perMatch = true;
+      else if (RG_SWITCH.test(a)) args.push(a);
+      else if (!RG_FORMAT.test(a)) return null;
+      continue;
+    }
+    for (let j = 1; j < a.length; j++) {
+      const flag = a[j], takes = RG_SHORT_VALUE[flag];
+      if (takes) {
+        if (j + 1 < a.length) args.push(`--${takes}=${a.slice(j + 1)}`);
+        else { if (++i === words.length) return null; args.push(`--${takes}=${words[i]}`); }
+        break;
+      }
+      if ('sSiFvwxuLPa'.includes(flag)) args.push('-' + flag);
+      else if (!'nNH'.includes(flag)) return null;
+    }
+  }
+  return { args, columns: columns || perMatch, perMatch };
+}
+
+/* Escape for display, never for identity or comparison. Escape backslashes too so a row edit can be decoded
+   unambiguously, including literal text such as \r, and can't introduce a new physical line. */
+const DISPLAY_SPECIAL = /[\\\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g;
+const displayGrep = (s: string) => s.replace(DISPLAY_SPECIAL, c => {
+  if (c === '\\') return '\\\\';
+  if (c === '\t') return '\\t';
+  if (c === '\r') return '\\r';
+  const n = c.charCodeAt(0);
+  return n < 0x100 ? '\\x' + n.toString(16).padStart(2, '0') : '\\u' + n.toString(16).padStart(4, '0');
+});
+function undisplayGrep(s: string) {
+  const text = s.replace(/\\(\\|r|t|x[0-9a-f]{2}|u[0-9a-f]{4})/g, (_, e: string) =>
+    e === '\\' ? '\\' : e === 'r' ? '\r' : e === 't' ? '\t' : String.fromCharCode(parseInt(e.slice(1), 16)));
+  return /[\x00\n\uD800-\uDFFF]/u.test(text) || displayGrep(text) !== s ? null : text;
+}
+/* ripgrep's JSON protocol carries text verbatim or, for non-UTF-8 bytes, in base64. Edwin cannot address
+   non-UTF-8 paths or write non-UTF-8 files; never use replacement characters to resolve either. */
+type RgBytes = { text?: string; bytes?: string } | null;
+interface RgEvent {
+  type: string;
+  data?: { path?: RgBytes; lines?: RgBytes; line_number?: number | null; submatches?: { start?: number }[] };
+}
+function grepRecord(r: Run, raw: string, emit: (line: string) => void, found: Place[]) {
+  const g = r.grep!;
+  let event: RgEvent | null;
+  try { event = JSON.parse(raw); } catch (e) { g.invalid = true; return; }
+  if (g.summary) { g.invalid = true; return; }
+  if (event?.type === 'summary') { g.summary = true; return; }
+  if (event?.type === 'begin' || event?.type === 'end') return;
+  const d = event?.data, n = d?.line_number;
+  if (event?.type !== 'match' || !d || typeof n !== 'number' || !Number.isSafeInteger(n) || n <= 0 || !Array.isArray(d.submatches)) {
+    g.invalid = true; return;
+  }
+  const name = d.path?.text;
+  if (typeof name !== 'string' || /[\x00\uD800-\uDFFF]/u.test(name) || name === '<stdin>') {
+    emit('[Match skipped: filename is not representable]'); return;
+  }
+  const file = place(r.parse, name);
+  /* Edwin's file host lexically folds '..', which need not address the same file as the child's lookup. */
+  if (!file || /(?:^|\/)\.\.(?:\/|$)/.test(file) || H.remoteFiles?.isPath(file)) {
+    emit('[Match skipped: filename is not representable]'); return;
+  }
+  const rawText = d.lines?.text, hasText = typeof rawText === 'string' && !/[\x00\uD800-\uDFFF]/u.test(rawText);
+  const eol = hasText && rawText.endsWith('\r\n') ? '\r\n' : hasText && rawText.endsWith('\n') ? '\n' : '';
+  const text = hasText ? rawText.slice(0, rawText.length - eol.length) : null;
+  if (text?.includes('\n')) { g.invalid = true; return; }
+  const label = displayGrep(name.startsWith('./') ? name.slice(2) : name);
+  const shown = text === null ? '[non-UTF-8 line]' : displayGrep(text);
+  const msg = displayGrep(clip(text ?? shown));
+  const occurrences = g.cmd.perMatch ? Math.max(1, d.submatches.length) : 1;
+  /* --vimgrep repeats the full line per match. Do not let one record expand without bound. */
+  const keep = Math.min(occurrences, Math.max(1, Math.floor(MAX_CHARS / (label.length + shown.length + 32))));
+  if (keep < occurrences) g.invalid = true;
+  /* A relative name without a known absolute cwd is still useful for navigation, not for a write. */
+  const editable = text !== null && file.startsWith('/');
+  if (!r.cut && !g.invalid && editable && canStamp() && !g.stamps.has(file)) g.stamps.set(file, stampOf(file));
+  for (let i = 0; i < keep; i++) {
+    const start = d.submatches[i]?.start ?? 0;
+    if (!Number.isSafeInteger(start) || start < 0 || start >= Number.MAX_SAFE_INTEGER) { g.invalid = true; break; }
+    const col = g.cmd.columns ? start + 1 : null;
+    const prefix = `${label}:${n}:${col === null ? '' : `${col}:`}`;
+    if (!r.cut && !g.invalid && editable) g.rows.push({ line: g.nextLine, prefix, file, n, text, eol });
+    if (r.parse.found < MAX_ERRORS) { found.push([file, n, col, msg, col === null ? null : 'byte']); r.parse.found++; }
+    emit(prefix + shown);
+  }
+}
+function grepRecords(r: Run, text: string, final: boolean, emit: (line: string) => void, found: Place[]) {
+  const g = r.grep!;
+  let from = 0;
+  while (from < text.length) {
+    const nl = text.indexOf('\n', from), end = nl < 0 ? text.length : nl;
+    if (g.carry.length + end - from > MAX_CHARS) { g.invalid = g.skipping = true; g.carry = ''; }
+    if (!g.skipping) {
+      const part = g.carry + text.slice(from, end);
+      if (nl < 0) g.carry = part;
+      else { g.carry = ''; grepRecord(r, part, emit, found); }
+    }
+    if (nl < 0) break;
+    g.skipping = false; from = nl + 1;
+  }
+  if (final && (g.carry || g.skipping || !g.summary)) g.invalid = true;
 }
 /* The places in TEXT, output that follows what P has read: complete lines, and the last one too when FINAL.
    RESTART: TEXT starts the line P holds again. */
@@ -256,13 +437,14 @@ function scan(p: Parse, text: string, restart: boolean, final: boolean) {
 const toList = (out: Place[]) => listOf(out.map(([f, l, c, m, u]) => L.list(f, l, c === null ? false : c, m === null ? false : m, u === null ? false : intern(u))));
 
 const current = (r: Run) => runs.get(r.kind) === r;
-const live = (r: Run) => current(r) && E.buffers.includes(r.buffer);
+const live = (r: Run) => current(r) && reusableOutput(r.buffer);
 /* Put TEXT in place of the buffer's text from FROM to its end: points at the end stay at the end. The buffer is
    read-only and never modified. */
 function append(b: EdBuffer, text: string, from = b.rope.length) {
   if (!text && from === b.rope.length) return;
   Ed.editText(b, from, b.rope.length - from, text);
   b.modified = false; Ed.clearUndo(b);
+  ownedOutput.get(b)!.ver = b.ver;
 }
 const countLines = (s: string) => { let n = 0; for (let k = s.indexOf('\n'); k >= 0; k = s.indexOf('\n', k + 1)) n++; return n; };
 const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
@@ -272,12 +454,35 @@ const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
    progress line that only replaces the last line never makes it do, so output would fill memory. */
 function flush(r: Run, final = false) {
   if (r.timer) { clearTimeout(r.timer); r.timer = null; }
-  const { text, restart } = clean(r, r.pending, final); r.pending = '';
-  if (!live(r)) return;
-  const found = r.kind.errors ? scan(r.parse, text, restart, final) : [];
-  /* A row's file is stamped as its first row comes, as close to rg's read of it as the output lets. */
-  if (r.kind === GREP_KIND && canStamp()) for (const [f] of found) if (!r.stamps.has(f)) r.stamps.set(f, stampOf(f));
-  if (text || restart) output(r, text, restart);
+  const pending = r.pending; r.pending = '';
+  if (!live(r)) { if (r.grep) r.grep.invalid = true; return; }
+  const g = r.grep;
+  let found: Place[];
+  if (g) {
+    found = [];
+    let batch = '', batchLines = 0;
+    grepRecords(r, pending, final, line => {
+      batch += line + '\n'; g.nextLine++;
+      batchLines++;
+      if (batch.length >= MAX_CHARS || batchLines >= MAX_LINES || (!r.cut && r.lines + batchLines > MAX_LINES)) {
+        output(r, batch, false); batch = ''; batchLines = 0;
+        if (r.cut) { g.rows.length = 0; g.stamps.clear(); }
+      }
+    }, found);
+    const err = clean(r, g.err, final).text; g.err = '';
+    if (err) {
+      g.nextLine += countLines(err);
+      if (!err.endsWith('\n')) g.nextLine++;
+      batch += err.endsWith('\n') ? err : err + '\n';
+    }
+    if (err || final) scan(r.parse, err, false, final);
+    if (batch) output(r, batch, false);
+    if (r.cut || g.invalid) { g.rows.length = 0; g.stamps.clear(); }
+  } else {
+    const { text, restart } = clean(r, pending, final);
+    found = r.kind.errors ? scan(r.parse, text, restart, final) : [];
+    if (text || restart) output(r, text, restart);
+  }
   /* After the output is in, so a refused hand-over loses none of it. */
   if (found.length) { try { L.call('next-error-add-to-list!', [r.owner, toList(found)]); } catch (e) { Ed.reportError(e); } }
 }
@@ -306,16 +511,17 @@ function output(r: Run, text: string, restart: boolean) {
     const mark = r.cut ? '' : DROPPED;
     Ed.editText(b, r.head, end - r.head, mark);
     b.modified = false; Ed.clearUndo(b);
+    ownedOutput.get(b)!.ver = b.ver;
     r.head += mark.length; r.cut = true;
   }
   /* What a restart edit deleted is in no bound: only its log entry keeps it. */
   if (restart || cuts) Ed.clearEditLog(b);
 }
 /* A batch is flushed at once when it reaches MAX_CHARS, so a flood within one FLUSH_MS is bounded too. */
-function take(r: Run, text: string) {
+function take(r: Run, text: string, stderr = false) {
   if (!current(r)) return;
-  r.pending += text;
-  if (r.pending.length >= MAX_CHARS) flush(r);
+  if (stderr && r.grep) r.grep.err += text; else r.pending += text;
+  if (r.pending.length + (r.grep?.err.length ?? 0) >= MAX_CHARS) flush(r);
   else if (!r.timer) r.timer = setTimeout(() => flush(r), FLUSH_MS);
 }
 
@@ -340,17 +546,18 @@ const GREP_KIND: Kind = { buffer: '*grep*', mode: 'grep-mode', word: 'grep', lab
 /* M-&: a shell command's output as it comes, with no header and no error list. */
 const ASYNC: Kind = { buffer: '*Async Shell Command*', mode: 'async-shell-command-mode', word: 'shell command', label: 'Shell command', owner: 'shell', read: parseLine, restarts: true, errors: false, header: false, devNull: true, ending: ending('Shell command') };
 /* The kind buffer B shows: grep's for *grep*, the shell command's for *Async Shell Command*, else compile's. */
-const kindOf = (b: EdBuffer) => (b.mode === GREP_KIND.mode ? GREP_KIND : b.mode === ASYNC.mode ? ASYNC : COMPILATION);
+const kindOf = (b: EdBuffer) => ownedOutput.get(b)?.name === GREP_KIND.buffer ? GREP_KIND : ownedOutput.get(b)?.name === ASYNC.buffer ? ASYNC : COMPILATION;
 function finish(r: Run, x: EdProcExit) {
   r.ended = true;
   flush(r, true);
   if (!live(r)) return;
   const b = r.buffer, now = Date.now(), why = r.kind.ending(x, r);
   const out = b.rope.length && b.rope.at(b.rope.length - 1) !== '\n' ? '\n' : '';
-  /* The rows as line numbers (from 0), which an edit of a row's text leaves as they are: the line count of *grep*
-     cannot change while it is edited. */
-  if (r.kind === GREP_KIND) { const from = countLines(b.rope.slice(0, r.head)); b.grepRows = { from, to: from + r.lines + (out ? 1 : 0), columns: r.parse.columns, dir: r.dir, stamps: r.stamps }; }
+  const g = r.grep;
   append(b, `${out}\n${why} at ${stamp(now)}, duration ${((now - r.started) / 1000).toFixed(2)} s${x.error ? ` (${x.error})` : ''}\n`);
+  if (g && !g.invalid && !r.cut && !x.truncated && x.stdoutComplete !== false && !x.error && !x.signal && (x.code === 0 || x.code === 1)) {
+    b.grepRows = { rows: g.rows, stamps: g.stamps, ver: b.ver };
+  }
   Ed.message(why);
   Ed.scheduleRender();
 }
@@ -373,22 +580,26 @@ async function start(kind: Kind, command: string, dir?: string | null): Promise<
   const where = dir === undefined ? directoryFor(cur(), kind === COMPILATION) : dir;
   checkLocalDirectory(where);
   /* Asked before the first wait, so that a replayed form is refused here (Ed.proc's gate, R16.15). */
-  const env = await Ed.proc.envFor(where || (Ed.host.files ? Ed.host.files.cwd : '/'));
+  const env = await Ed.proc.envFor(boundedDirectory(where || Ed.host.files?.cwd || '/')!);
   /* From here to the spawn nothing waits. */
   stop(kind, 'KILL');
-  const b = Ed.getBufferCreate(kind.buffer);
+  const b = outputBuffer(kind.buffer);
   editDone(b); delete b.grepRows;
   b.mode = kind.mode; b.readOnly = true; b.evilState = 'motion';
   const header = !kind.header ? '' : `-*- mode: ${kind.word}; default-directory: ${JSON.stringify(where ? abbr(where).replace(/\/?$/, '/') : './')} -*-\n${kind.label} started at ${stamp(Date.now())}\n\n${command}\n`;
   b.text = header; b.pt = 0; b.modified = false; Ed.clearUndo(b); Ed.clearEditLog(b);
+  ownedOutput.get(b)!.ver = b.ver;
   b.compile = { command, dir: where };
-  const grep = kind === GREP_KIND;
-  const r: Run = { kind, gen: ++gens, command, dir: where, buffer: b, proc: null, started: Date.now(), head: header.length, lines: 0, cut: false, pending: '', carry: '', timer: null, ended: false, parse: newParse(where, kind.read, grep && GREP_COLUMNS.test(command)), owner: `${kind.owner} ${gens}`, stamps: new Map() };
+  const rg = kind === GREP_KIND ? structuredGrep(command) : null;
+  const grep: GrepStream | null = rg && { cmd: rg, rows: [], stamps: new Map(), carry: '', err: '', nextLine: countLines(header), skipping: false, invalid: false, summary: false };
+  const r: Run = { kind, buffer: b, proc: null, started: Date.now(), head: header.length, lines: 0, cut: false, pending: '', carry: '', timer: null, ended: false, parse: newParse(where, rg ? (p, line) => { const m = NOT_FOUND.exec(line); if (m) p.missing = m[1]; } : kind.read, kind === GREP_KIND && !rg && GREP_COLUMNS.test(command)), owner: `${kind.owner} ${++gens}`, grep };
+  /* The shell only opens /dev/null and execs literal argv in structured mode; it never sees command text. */
+  const argv = rg ? ['sh', '-c', DEV_NULL + 'exec "$@"', 'sh', ...rg.args] : ['sh', '-c', kind.devNull ? DEV_NULL + command : command];
   let settle: (x: EdProcExit) => void;
   const exit = new Promise<EdProcExit>(res => { settle = res; });
   let p: EdProc;
   try {
-    p = Ed.proc.spawn(['sh', '-c', kind.devNull ? DEV_NULL + command : command], { cwd: where || undefined, env: { ...env, TERM: 'dumb' }, merge: true, lossy: true, onOut: s => take(r, s), onErr: s => take(r, s) });
+    p = Ed.proc.spawn(argv, { cwd: where || undefined, env: { ...env, TERM: 'dumb' }, merge: !rg, lossy: !rg, onOut: s => take(r, s), onErr: s => take(r, s, true) });
   } catch (e) {
     append(b, `\n${kind.label} failed to start at ${stamp(Date.now())}: ${Ed.errorText(e)}\n`);
     show(b);
@@ -412,7 +623,7 @@ function show(b: EdBuffer) {
 
 /* KIND's command its buffer shows (else the last one) again, in its directory. */
 async function again(kind: Kind): Promise<EdCompilation> {
-  const b = Ed.getBuffer(kind.buffer), at = (b && b.compile) as { command: string; dir: string | null } | undefined || last.get(kind);
+  const b = cur(), at = (ownedOutput.get(b)?.name === kind.buffer ? b.compile : undefined) ?? last.get(kind);
   if (!at) signal('user-error', kind === GREP_KIND ? 'No grep to run again: run grep first' : 'No compilation to run again: run compile first');
   return start(kind, at!.command, at!.dir);
 }
@@ -420,11 +631,9 @@ async function again(kind: Kind): Promise<EdCompilation> {
 const running = (kind: Kind) => { const r = runs.get(kind); return !!(r && !r.ended); };
 /* A running compilation or grep is killed when asked (yes), else the command stops there. */
 async function confirmKill(kind: Kind) {
-  if (running(kind) && !await Ed.yesOrNo(`A ${kind.word} process is running; kill it?`)) signal('user-error', `A ${kind.word} is running in ${kind.buffer}`);
-  /* A new grep starts *grep* again: edits not yet written go only when the user says so. */
-  const g = kind === GREP_KIND ? Ed.getBuffer(kind.buffer) : null;
-  if (g && g.grepEdit && g.grepEdit.writing) signal('user-error', WRITING);
-  if (g && g.grepEdit && g.modified && !await Ed.yesOrNo(`${kind.buffer} has edits not written to their files; discard them?`)) signal('user-error', `The edits in ${kind.buffer} are kept: C-c C-c writes them, C-c C-k gives them up`);
+  const r = runs.get(kind);
+  if (r && !r.ended && !await Ed.yesOrNo(`A ${kind.word} process is running; kill it?`)) signal('user-error', `A ${kind.word} is running in ${r.buffer.name}`);
+  if (kind === GREP_KIND && cur().grepEdit?.writing) signal('user-error', WRITING);
 }
 /* No child where none can start: said before the command is read. */
 function needProc(what: string) { if (!Ed.proc.available()) signal('process-error', `No process here: ${what} runs commands in the desktop program (edwin, edwinclient)`); }
@@ -441,14 +650,14 @@ CMD('grep', async () => {
   const command = await Ed.readMini('Run grep (like this): ', String(L.get('grep-command') || ''), null, { kind: 'grep-command' });
   await confirmKill(GREP_KIND);
   return [command];
-}, 'COMMAND', 'Run the shell command COMMAND (rg by default: grep-command) in the buffer\'s directory and show its rows in *grep* (M-s g); M-g n visits them, g r runs it again.',
+}, 'COMMAND', 'Search the buffer\'s directory and show the results in *grep* (M-s g); M-g n visits them, g r runs it again. Only supported literal rg commands produce editable results.',
   async ([command]: SchemeValue[]) => { if (typeof command !== 'string') signal('wrong-type-argument', 'expected a string, got', command); await start(GREP_KIND, command as string); return false; });
 /* In *grep*, recompile and kill-compilation act on the grep, as in Emacs's grep-mode. */
 CMD('recompile', async () => { needProc('recompile'); await confirmKill(kindOf(cur())); return []; }, '', 'Run the last compile command again, in the same directory (g r in *compilation*); in *grep*, the grep.',
   async () => { await again(kindOf(cur())); return false; });
 CMD('kill-compilation', '', '', 'Interrupt the running compilation (C-c C-k in *compilation*); in *grep*, the grep.', () => {
   const kind = kindOf(cur()), r = runs.get(kind);
-  if (!r || r.ended || !r.proc) signal('user-error', `No ${kind.word} is running`);
+  if (!r || r.ended || !r.proc || (ownedOutput.get(cur())?.name === kind.buffer && cur() !== r.buffer)) signal('user-error', `No ${kind.word} is running`);
   r!.proc!.kill('INT');
   return false;
 });
@@ -458,24 +667,23 @@ CMD('grep-mode', '', '', 'Switch the current buffer to Grep mode.', () => Ed.swi
 L.set('grep-mode-map', new Ed.Keymap('grep-mode-map'));
 /* Killing *compilation* or *grep* kills its child: none is left behind. */
 D('compilation--kill-buffer', '', 'Kill the compilation or grep of the current buffer when it shows one.', () => {
-  for (const [kind, r] of runs) if (r.buffer === cur()) stop(kind, 'KILL');
+  const b = cur(), name = ownedOutput.get(b)?.name;
+  for (const [kind, r] of runs) if (r.buffer === b) stop(kind, 'KILL');
+  if (name && outputBuffers.get(name) === b) outputBuffers.delete(name);
   return false;
 });
 L.addHook('kill-buffer-hook', intern('compilation--kill-buffer'));
 
 /* ---- Editing *grep* (grep-edit-mode) ----
 
-   C-c C-p in *grep*, once its grep has ended, makes the buffer editable; C-c C-c (C-x C-s, ZZ) writes each
-   changed row to its file and C-c C-k (ZQ) gives the edits up. A row is a line FILE:LINE:[COLUMN:]TEXT of the
-   output, read as the error list reads it, but whole (not cut at SCAN, nor trimmed); its TEXT is that line of
-   FILE as rg printed it. Only the text after a row's prefix is written. A changed line that is no row (the
-   command line, which holds the pattern a wide :s changes too) is put back; a row whose prefix changed refuses
-   its file; lines added or taken away refuse the whole write, and nothing is written.
+   Once a structured search ends, C-c C-p makes its rows editable, C-c C-c writes the changed rows and C-c C-k
+   gives edits up. Rows keep file identities and raw line text from rg separately from the rendered
+   FILE:LINE:[COLUMN:]TEXT. Only the row's text may change. A changed non-row line is put back; an altered
+   prefix refuses its file; a different line count refuses the entire write.
 
    A file is written in one write (the native host's is atomic: a file renamed over it), and only when
-   - its stamp, before and after it is read, is the one taken during the search (a file past the error list's
-     MAX_ERRORS rows is stamped when the editing begins), where the host gives stamps;
-   - every row of it still holds, on its line, the text the search found (a CRLF line's \r aside);
+   - its stamp, before and after it is read, is the one taken during the search, where the host gives stamps;
+   - every editable row of it has the exact text and line ending found by the search;
    - no buffer visiting it has unsaved changes, and it is not edwind's;
    - none of its rows' prefixes changed, and rows of one line (rg --vimgrep gives one per match) were not
      changed to different texts.
@@ -495,26 +703,20 @@ function editDone(b: EdBuffer) {
   if (!b.grepEdit) return;
   delete b.grepEdit; editMode(b, false);
   b.readOnly = true; if (b.evilState !== 'emacs') b.evilState = 'motion'; b.modified = false; Ed.clearUndo(b); Ed.clearEditLog(b);
+  ownedOutput.get(b)!.ver = b.ver;
+  if (b.grepRows) b.grepRows.ver = b.ver;
 }
 function editBegin(b: EdBuffer) {
   if (b.grepEdit) return;
   const r = runs.get(GREP_KIND);
   if (r && r.buffer === b && !r.ended) signal('user-error', 'The grep is still running: its rows can be edited once it has ended');
+  if (b.mode !== GREP_KIND.mode || ownedOutput.get(b)?.name !== GREP_KIND.buffer) signal('user-error', 'Not a grep\'s output: grep-edit-mode edits *grep* once its grep has ended');
   const g = b.grepRows;
-  if (b.mode !== GREP_KIND.mode || !g) signal('user-error', 'Not a grep\'s output: grep-edit-mode edits *grep* once its grep has ended');
+  if (!g || b.modified || b.file || b.shared || b.ver !== g.ver) signal('user-error', 'This grep is read-only: only complete, unchanged results from a supported ripgrep command can be edited');
   if (!Ed.host.files) signal('user-error', 'No files here: grep-edit-mode writes files in the desktop program');
-  const text = b.text, lines = text.split('\n'), p = newParse(g!.dir, grepLine, g!.columns);
-  const out = lines.slice(g!.from, g!.to);
-  const rows: EdGrepRow[] = [];
-  out.forEach((line, k) => {
-    const m = GREP.exec(line), n = m ? num(m[2]) : null;
-    if (!m || !n || !/\D/.test(m[1])) return;
-    const c = g!.columns ? GREP_COLUMN.exec(m[3]) : null, rest = c ? c[2] : m[3];
-    rows.push({ line: g!.from + k, prefix: line.slice(0, line.length - rest.length), file: place(p, m[1]), n, text: rest });
-  });
-  if (!rows.length) signal('user-error', 'No rows in *grep* to edit');
-  if (canStamp()) for (const row of rows) if (!g!.stamps.has(row.file)) g!.stamps.set(row.file, stampOf(row.file));
-  b.grepEdit = { text, lines, rows };
+  if (!g!.rows.length) signal('user-error', 'No editable rows in this grep');
+  const text = b.text;
+  b.grepEdit = { text, lines: text.split('\n'), rows: g!.rows };
   b.readOnly = false; if (b.evilState !== 'emacs') b.evilState = 'normal'; b.modified = false; Ed.clearUndo(b);
   Ed.message('Editing *grep*: C-c C-c writes the changed rows to their files, C-c C-k gives the edits up');
   Ed.scheduleRender();
@@ -537,7 +739,7 @@ function editFinish(b: EdBuffer) {
   if (e.writing) signal('user-error', WRITING);
   const lines = b.text.split('\n');
   if (lines.length !== e.lines.length) signal('user-error', 'Lines were added to *grep* or taken from it: only the text of its rows can change (C-c C-k gives the edits up)');
-  const rowAt = new Map(e.rows.map(row => [row.line, row] as [number, EdGrepRow]));
+  const rowAt = new Set(e.rows.map(row => row.line));
   /* A changed line that is no row reaches no file: it is put back. */
   let back = 0;
   for (let i = 0; i < lines.length; i++) if (lines[i] !== e.lines[i] && !rowAt.has(i)) { lines[i] = e.lines[i]; back++; }
@@ -549,12 +751,13 @@ function editFinish(b: EdBuffer) {
     const line = lines[row.line];
     if (line === e.lines[row.line]) continue;
     if (!line.startsWith(row.prefix)) { f.bad = f.bad || `its row on line ${row.line + 1} of *grep* had its ${row.prefix} changed`; continue; }
-    const now = line.slice(row.prefix.length);
+    const now = undisplayGrep(line.slice(row.prefix.length));
+    if (now === null) { f.bad = f.bad || `its row on line ${row.line + 1} of *grep* contains an invalid display escape`; continue; }
     if (now === row.text) continue;
     const was = f.to.get(row.n);
     if (was !== undefined && was !== now) f.bad = f.bad || `two rows of its line ${row.n} were changed to different texts`; else f.to.set(row.n, now);
   }
-  const stamps = b.grepRows ? b.grepRows.stamps : new Map<string, string | null>(), left: string[] = [];
+  const stamps = b.grepRows!.stamps, left: string[] = [];
   /* The buffers visiting files: by name, taken afresh each slice (a buffer may open or die between slices); by
      true name on demand, each buffer's true name looked up once per C-c C-c, not once per file. */
   const fh = Ed.host.files!, truename = (n: string) => { try { return fh.truename(n); } catch (e) { return n; } };
@@ -574,8 +777,7 @@ function editFinish(b: EdBuffer) {
   let wrote = 0, changed = 0;
   /* The writes run in slices of WRITE_SLICE_MS, one per turn of the event loop, each file still its own fsync'd
      write: thousands of files do not hold the frame for seconds. *grep* is read-only until the last slice, and no
-     second C-c C-c, C-c C-k or new grep gets in; a slice that finds the editing gone (the buffer killed, a grep
-     started from code) writes no more. */
+     second C-c C-c or C-c C-k gets in. A slice that finds the buffer killed writes no more. */
   const finish = () => {
     const shown = lines.join('\n');
     if (shown !== b.text) Ed.applyLineDiff(b, shown);
@@ -596,12 +798,12 @@ function editFinish(b: EdBuffer) {
       let why: string | null;
       /* What writeRows throws (its host calls are caught there) ends this file, not the write of the rest. */
       try { why = writeRows(file, f, stamps, visitor); } catch (x) { why = thrown(x); }
-      if (why) { left.push(`${Ed.fileLabel(file)}: ${why}`); continue; }
+      if (why) { left.push(`${displayGrep(Ed.fileLabel(file))}: ${why}`); continue; }
       wrote++; changed += f.to.size;
       /* The written rows are the search's now; a row of a written line left as it was shows the new text too. */
       for (const row of f.rows) {
         const t = f.to.get(row.n);
-        if (t !== undefined) { row.text = t; lines[row.line] = e.lines[row.line] = row.prefix + t; }
+        if (t !== undefined) { row.text = t; lines[row.line] = e.lines[row.line] = row.prefix + displayGrep(t); }
       }
     }
     if (!queue.length) { finish(); return; }
@@ -623,19 +825,25 @@ function writeRows(file: string, f: FileEdit, stamps: Map<string, string | null>
   if (v && v.modified) return `${v.name} has unsaved changes to it`;
   const stamped = canStamp(), s = stamped ? stampOf(file) : null;
   if (stamped && (s === null || s !== stamps.get(file))) return s === null ? 'it is gone' : 'it changed since the search';
+  const fh = Ed.host.files!, exact = !!(fh.readExact && fh.writeExact);
   let text: string | null;
-  try { text = Ed.Store.get(file); } catch (e) { return `it cannot be read (${thrown(e)})`; }
+  try { text = exact ? fh.readExact!(file) : Ed.Store.get(file); } catch (e) { return `it cannot be read (${thrown(e)})`; }
   if (text === null) return 'it is gone';
   if (stamped && stampOf(file) !== s) return 'it changed since the search';
   const fl = text.split('\n'), cr = new Set<number>();
   for (const row of f.rows) {
     const l = fl[row.n - 1];
-    if (row.n > fl.length || (l !== row.text && l !== row.text + '\r')) return `its line ${row.n} is not what the search found`;
-    if (l !== row.text) cr.add(row.n);
+    if (l !== row.text + (row.eol === '\r\n' ? '\r' : '') || (row.n < fl.length) !== !!row.eol) return `its line ${row.n} is not what the search found`;
+    if (row.eol === '\r\n') cr.add(row.n);
   }
   for (const [n, to] of f.to) fl[n - 1] = to + (cr.has(n) ? '\r' : '');
-  const out = fl.join('\n');
-  try { Ed.Store.set(file, out); } catch (e) { return `it could not be written (${thrown(e)})`; }
+  let out = fl.join('\n');
+  try {
+    if (exact) {
+      out = fh.writeExact!(file, out);
+      H.filesChanged?.([{ path: fh.resolve(file), type: 2 }]);
+    } else Ed.Store.set(file, out);
+  } catch (e) { return `it could not be written (${thrown(e)})`; }
   const now = stamped ? stampOf(file) : null;
   if (stamped) stamps.set(file, now);
   if (v) {
@@ -656,7 +864,7 @@ function writeRows(file: string, f: FileEdit, stamps: Map<string, string | null>
   return null;
 }
 Ed.defineMinorMode({ name: 'grep-edit-mode', variable: EDIT_VAR, lighter: ' Edit', keymap: new Ed.Keymap('grep-edit-mode-map'),
-  doc: 'Toggle grep-edit-mode in *grep*: on, its rows can be edited (C-c C-c writes them to their files); off, the edits are given up.',
+  doc: 'Toggle editing of a complete, structured ripgrep result: C-c C-c writes its edited rows to their files. The displayed escapes for controls and backslashes are reversible. Turning this mode off gives edits up.',
   body: (on: boolean, b: EdBuffer) => {
     if (!on) { if (b.grepEdit) editAbort(b); return; }
     try { editBegin(b); } catch (e) { editMode(b, false); throw e; }
@@ -695,7 +903,7 @@ async function shellRun(command: string, dir: string | null, input: string | nul
   if (typeof command !== 'string' || !command.trim()) signal('user-error', 'No command to run');
   checkLocalDirectory(dir);
   /* Before the first wait: a replayed form is refused here (R16.15). */
-  const env = await Ed.proc.envFor(dir || (Ed.host.files ? Ed.host.files.cwd : '/'));
+  const env = await Ed.proc.envFor(boundedDirectory(dir || Ed.host.files?.cwd || '/')!);
   const out: string[] = [], err: string[] = [];
   const p = Ed.proc.spawn(['sh', '-c', input === null ? DEV_NULL + command : command], { cwd: dir || undefined, env: { ...env, TERM: 'dumb' }, merge, lossy, maxBytes: SHELL_MAX_BYTES, onOut: s => { out.push(s); }, onErr: s => { err.push(s); } });
   try { if (input) p.write(input); p.closeStdin(); } catch (e) { p.kill('KILL'); throw e; }
@@ -708,14 +916,16 @@ function failure(x: ShellResult) {
   if (x.error) return `Shell command stopped: ${x.error}`;
   if (x.truncated) return `Shell command killed: its output passed ${SHELL_MAX_BYTES / 1024 / 1024} MiB`;
   if (x.signal) return killed('Shell command', x);
+  if (x.stdoutComplete === false) return 'Shell command stopped: its standard output was incomplete';
   return x.code === 0 ? '' : `Shell command exited abnormally with code ${x.code}`;
 }
 /* TEXT in *Shell Command Output*: shown in the echo area when it is one line, else the buffer in another window.
    WHY, when not empty, is said in the echo area. */
 function display(text: string, why: string) {
   text = text.replace(ESC, '').replace(/\x1b/g, '').replace(/\r\n/g, '\n');
-  const b = Ed.getBufferCreate(OUTPUT);
+  const b = outputBuffer(OUTPUT);
   b.readOnly = false; b.text = text; b.pt = 0; b.modified = false; Ed.clearUndo(b); Ed.clearEditLog(b);
+  ownedOutput.get(b)!.ver = b.ver;
   const line = text.replace(/\n$/, '');
   if (!line) Ed.message(why ? `(${why}, with no output)` : '(Shell command succeeded with no output)');
   else if (!line.includes('\n')) Ed.message(why ? `${line}  [${why}]` : line);
@@ -742,7 +952,7 @@ async function filterText(b: EdBuffer, s: number, e: number, command: string, in
   const x = await shellRun(command, directoryFor(b, false), input, false, false);
   const why = failure(x);
   /* What it printed goes to *Shell Command Output*, unless that is the buffer whose text is to stay. */
-  const refuse = (msg: string) => { if (b.name === OUTPUT) Ed.message(msg); else display(x.out + x.err, msg); return false; };
+  const refuse = (msg: string) => { if (ownedOutput.get(b)?.name === OUTPUT) Ed.message(msg); else display(x.out + x.err, msg); return false; };
   if (why) return refuse(`${why}; the text is left as it was`);
   if (!E.buffers.includes(b) || Ed.changedSince(b, ver)) return refuse('The buffer changed while the command ran; its text is left as it was');
   let out = x.out;

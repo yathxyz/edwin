@@ -125,6 +125,7 @@ test('a program that cannot run and an argv that is no argv signal process-error
 const withFiles = async (fn: () => Promise<void>) => {
   const host = Ed.host;
   host.files = { cwd: dir.root, resolve: (p: string) => path.resolve(dir.root, p), exists: (p: string) => fs.existsSync(p),
+    truename: (p: string) => { try { return fs.realpathSync(p); } catch { return path.resolve(dir.root, p); } },
     stamp: (p: string) => { try { const s = fs.statSync(p); return s.isFile() ? `${s.ino}:${s.mtimeMs}:${s.size}` : null; } catch { return null; } } };
   try { await fn(); } finally { delete host.files; }
 };
@@ -160,26 +161,80 @@ test('envFor: an allowed .envrc changes PATH for a child, in compile as well; no
     const c = await Ed.compile.start(p.tool, p.deep);
     assert.equal((await c.exit).code, 0);
     assert.match(c.buffer.text, /ran from allowed PATH_add bin # allowed\n/);
-    assert.equal(direnvCalls().length, n + 1, 'compile was given the kept environment');
+    assert.equal(direnvCalls().length, n + 2, 'compile revalidated the environment');
   });
 });
 
-test('envFor keeps a directory\'s environment until its .envrc changes; two asks at once run direnv once', async () => {
+test('envFor shares concurrent asks but revalidates direnv deny with the .envrc unchanged', async () => {
   await withFiles(async () => {
     const p = project('kept', true);
     const n = direnvCalls().length;
     const [a, b] = await Promise.all([Ed.proc.envFor(p.deep), Ed.proc.envFor(p.deep)]);
     assert.deepEqual(a, b); assert.equal(direnvCalls().length, n + 1, 'one direnv for both');
     a.PATH = 'changed by a caller';
-    assert.equal((await Ed.proc.envFor(p.deep)).FROM_ENVRC, 'PATH_add bin # kept');
-    assert.notEqual((await Ed.proc.envFor(p.deep)).PATH, 'changed by a caller', 'each caller gets its own copy');
-    assert.equal(direnvCalls().length, n + 1, 'kept');
-    await Ed.proc.envFor(p.root);
-    assert.equal(direnvCalls().length, n + 2, 'another directory is asked of its own');
-    fs.writeFileSync(path.join(p.root, '.envrc'), 'PATH_add bin # kept, edited\n');
-    const later = new Date(Date.now() + 5000); fs.utimesSync(path.join(p.root, '.envrc'), later, later);
-    assert.equal((await Ed.proc.envFor(p.deep)).FROM_ENVRC, 'PATH_add bin # kept, edited');
-    assert.equal(direnvCalls().length, n + 3, 'a changed .envrc is asked again');
+    assert.notEqual(b.PATH, 'changed by a caller', 'each caller gets its own copy');
+    fs.unlinkSync(path.join(p.root, '.envrc.allowed'));
+    assert.deepEqual(await Ed.proc.envFor(p.deep), {}, 'revocation invalidates the previously allowed environment');
+    assert.equal(direnvCalls().length, n + 2, 'no cached answer after the first process exits');
+    fs.writeFileSync(path.join(p.root, '.envrc.allowed'), '');
+    assert.equal((await Ed.proc.envFor(p.root)).FROM_ENVRC, 'PATH_add bin # kept', 'the directory is usable once reallowed');
+  });
+});
+
+test('project trust follows canonical roots and changes the tool launch environment', async () => {
+  await withFiles(async () => {
+    const p = project('trust', true), alias = path.join(dir.root, 'trust-alias');
+    fs.mkdirSync(path.join(p.root, '.git'));
+    fs.symlinkSync(p.root, alias, 'dir');
+    const calls = direnvCalls().length, pathBefore = process.env.PATH;
+    process.env.PATH = `${alias}/bin:${pathBefore}`;
+    try {
+      const safe = await Ed.proc.toolFor(['echo', 'hello'], p.deep);
+      assert.ok(path.isAbsolute(safe.argv[0]));
+      assert.equal(safe.clearEnv, true);
+      assert.ok(!safe.env.PATH.split(':').some((d: string) => d.startsWith(p.root) || d.startsWith(alias)));
+      await assert.rejects(Ed.proc.toolFor([p.tool], alias), (e: unknown) => /no executable outside this project/.test(Ed.errorText(e)));
+      assert.equal(direnvCalls().length, calls, 'no project environment was evaluated');
+      let prompts = 0;
+      const ask = Ed.yesOrNo;
+      Ed.yesOrNo = async () => { prompts++; return true; };
+      try {
+        assert.deepEqual(await Promise.all([Ed.proc.requestProjectTrust(alias), Ed.proc.requestProjectTrust(p.deep)]), [true, true]);
+        assert.equal(prompts, 1);
+        assert.equal(Ed.proc.projectTrusted(p.root), true);
+        const trusted = await Ed.proc.toolFor([p.tool], p.deep);
+        assert.equal(trusted.clearEnv, false);
+        assert.equal(trusted.env.FROM_ENVRC, 'PATH_add bin # trust');
+        const b = Ed.getBufferCreate('trust-test');
+        b.file = path.join(alias, 'src', 'demo.txt');
+        Ed.setWindowBuffer(b);
+        await L.call('project-untrust', []);
+        assert.equal(Ed.proc.projectTrusted(p.deep), false);
+        assert.equal(await Ed.proc.requestProjectTrust(p.root), false);
+        assert.equal(prompts, 1, 'explicit revocation does not re-prompt');
+      } finally { Ed.yesOrNo = ask; }
+    } finally { process.env.PATH = pathBefore; }
+  });
+});
+
+test('a detached project trust question waits until the current command releases input', async () => {
+  await withFiles(async () => {
+    const p = project('queued-trust', false);
+    fs.mkdirSync(path.join(p.root, '.git'));
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    L.CMD('proc-test-hold-command', '', '', '', async () => { await gate; return false; });
+    Ed.feedKey('<cmd:proc-test-hold-command>');
+    await until(() => Ed.E.running > 0, 'the held command');
+    const queued = Ed.proc.requestProjectTrust(p.root, -1);
+    try {
+      await turn();
+      assert.ok(!Ed.E.prompt, 'the background request cannot take the active command’s input');
+    } finally { release(); }
+    await until(() => Ed.E.prompt?.includes(`(${p.root})`), 'the deferred trust prompt');
+    Ed.feedKey('n');
+    assert.equal(await queued, false);
+    assert.equal(await Ed.proc.requestProjectTrust(p.deep), false);
   });
 });
 

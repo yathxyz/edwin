@@ -188,12 +188,18 @@ impl Grammar {
 
     /// TEXT parsed (UTF-16, as JS holds it), stopped after PARSE_LIMIT.
     pub fn parse(&self, text: &[u16]) -> Result<Tree, String> {
-        self.reparse(text, None)
+        self.reparse(text, None)?.ok_or_else(|| {
+            format!(
+                "parsing {} took over {} ms",
+                self.name,
+                PARSE_LIMIT.as_millis()
+            )
+        })
     }
 
     /// TEXT parsed again from OLD, a tree of the text before the edits OLD has been told of (Tree::edit):
-    /// tree-sitter reuses what the edits left alone, so the cost follows the edits. None: a whole parse.
-    pub fn reparse(&self, text: &[u16], old: Option<&Tree>) -> Result<Tree, String> {
+    /// tree-sitter reuses what the edits left alone. OLD is None for a whole parse; Ok(None) is cancellation.
+    fn reparse(&self, text: &[u16], old: Option<&Tree>) -> Result<Option<Tree>, String> {
         let mut parser = Parser::new();
         parser
             .set_language(&self.language)
@@ -207,19 +213,11 @@ impl Grammar {
             }
         };
         let len = text.len();
-        parser
-            .parse_utf16_le_with_options(
-                &mut |i, _| if i < len { &text[i..] } else { &[] },
-                old,
-                Some(ParseOptions::new().progress_callback(&mut stop)),
-            )
-            .ok_or_else(|| {
-                format!(
-                    "parsing {} took over {} ms",
-                    self.name,
-                    PARSE_LIMIT.as_millis()
-                )
-            })
+        Ok(parser.parse_utf16_le_with_options(
+            &mut |i, _| if i < len { &text[i..] } else { &[] },
+            old,
+            Some(ParseOptions::new().progress_callback(&mut stop)),
+        ))
     }
 }
 
@@ -383,17 +381,17 @@ fn trail(c: u16) -> bool {
 }
 
 /// Tree ID's text changed, the DEL code units at POS replaced by INS: the tree is told of the edit and parsed
-/// again from itself, so the parse costs what the edit touched. A reparse that fails (past PARSE_LIMIT) frees the
-/// tree, which is never left out of step with its text.
+/// again from itself. A reparse that fails frees the tree, which is never left out of step with its text.
+/// Returns false on cancellation (past PARSE_LIMIT) rather than an ordinary edit error.
 ///
 /// JS indices can fall between the halves of a surrogate pair, and tree-sitter, decoding a lead half, reads the
 /// unit after it without counting it as looked at: a token ending at such an edit would be reused though its
 /// character changed. So an edit is widened to whole characters first, by the lead half before it and the trail
 /// half after it.
-pub fn edit(id: u32, pos: usize, del: usize, ins: &[u16]) -> Result<(), String> {
+pub fn edit(id: u32, pos: usize, del: usize, ins: &[u16]) -> Result<bool, String> {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
-        let p = s.trees.get_mut(&id).ok_or(format!("no syntax tree {id}"))?;
+        let p = s.trees.get_mut(&id).ok_or_else(|| format!("no syntax tree {id}"))?;
         let len = p.text.len();
         if pos > len || del > len - pos {
             return Err(format!(
@@ -423,9 +421,13 @@ pub fn edit(id: u32, pos: usize, del: usize, ins: &[u16]) -> Result<(), String> 
             new_end_position: past(start_position, ins),
         });
         match p.grammar.reparse(&p.text, Some(&p.tree)) {
-            Ok(tree) => {
+            Ok(Some(tree)) => {
                 p.tree = tree;
-                Ok(())
+                Ok(true)
+            }
+            Ok(None) => {
+                s.trees.remove(&id);
+                Ok(false)
             }
             Err(e) => {
                 s.trees.remove(&id);
@@ -1154,7 +1156,7 @@ pub(crate) mod tests {
         };
         let apply =
             |text: &mut Vec<u16>, undo: &mut Vec<_>, pos: usize, del: usize, ins: Vec<u16>| {
-                edit(id, pos, del, &ins).unwrap();
+                assert!(edit(id, pos, del, &ins).unwrap());
                 let old: Vec<u16> = text.splice(pos..pos + del, ins.iter().copied()).collect();
                 undo.push((pos, ins.len(), old));
             };
@@ -1202,7 +1204,7 @@ pub(crate) mod tests {
             check(&text, &format!("round {round}"));
         }
         while let Some((pos, del, ins)) = undo.pop() {
-            edit(id, pos, del, &ins).unwrap();
+            assert!(edit(id, pos, del, &ins).unwrap());
             text.splice(pos..pos + del, ins);
             check(&text, "undoing");
         }
@@ -1305,9 +1307,9 @@ pub(crate) mod tests {
                         .map(|i| {
                             let t = Instant::now();
                             if i % 2 == 0 {
-                                edit(id, at, 0, &utf16("z")).unwrap();
+                                assert!(edit(id, at, 0, &utf16("z")).unwrap());
                             } else {
-                                edit(id, at, 1, &[]).unwrap();
+                                assert!(edit(id, at, 1, &[]).unwrap());
                             }
                             t.elapsed()
                         })

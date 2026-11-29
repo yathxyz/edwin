@@ -557,12 +557,14 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
         };
         let ready = sys::wait(timeout);
         for sig in ready.signals {
+            let scope = &mut v8::HandleScope::new(scope);
             let s = v8::String::new(scope, sig).unwrap();
             let tc = &mut v8::TryCatch::new(scope);
             signal.call(tc, recv, &[s.into()]);
             tc.perform_microtask_checkpoint();
         }
         if let Some(text) = ready.input {
+            let scope = &mut v8::HandleScope::new(scope);
             let s = v8::String::new(scope, &text).unwrap();
             let tc = &mut v8::TryCatch::new(scope);
             input.call(tc, recv, &[s.into()]);
@@ -570,10 +572,12 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
         }
         if ready.tty_gone {
             // The terminal hung up without a SIGHUP reaching us (a closed pty): the same path.
+            let scope = &mut v8::HandleScope::new(scope);
             let s = v8::String::new(scope, "HUP").unwrap();
             signal.call(scope, recv, &[s.into()]);
         }
         for (id, line) in ready.socket_lines {
+            let scope = &mut v8::HandleScope::new(scope);
             let a0 = v8::Integer::new(scope, id as i32).into();
             let a1 = match line {
                 Some(l) => v8::String::new(scope, &l).unwrap().into(),
@@ -585,6 +589,7 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
         }
         #[cfg(target_os = "linux")]
         for ev in ready.procs {
+            let scope = &mut v8::HandleScope::new(scope);
             let a = natives::proc_event(scope, ev);
             let tc = &mut v8::TryCatch::new(scope);
             child.call(tc, recv, &a);
@@ -595,6 +600,7 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
         if natives::exit_code().is_some() {
             continue;
         }
+        let scope = &mut v8::HandleScope::new(scope);
         let tc = &mut v8::TryCatch::new(scope);
         tick.call(tc, recv, &[]);
         tc.perform_microtask_checkpoint();
@@ -640,6 +646,7 @@ fn gui_loop(
         }
         if gui.closed() {
             // The system took the window away: as the terminal hanging up.
+            let scope = &mut v8::HandleScope::new(scope);
             let s = v8::String::new(scope, "HUP").unwrap();
             signal.call(scope, recv, &[s.into()]);
             return natives::exit_code().unwrap_or(1);
@@ -655,12 +662,14 @@ fn gui_loop(
         gui.pump(timeout);
         let ready = sys::wait(0);
         for sig in ready.signals {
+            let scope = &mut v8::HandleScope::new(scope);
             let s = v8::String::new(scope, sig).unwrap();
             let tc = &mut v8::TryCatch::new(scope);
             signal.call(tc, recv, &[s.into()]);
             tc.perform_microtask_checkpoint();
         }
         for (id, line) in ready.socket_lines {
+            let scope = &mut v8::HandleScope::new(scope);
             let a0 = v8::Integer::new(scope, id as i32).into();
             let a1 = match line {
                 Some(l) => v8::String::new(scope, &l).unwrap().into(),
@@ -672,6 +681,7 @@ fn gui_loop(
         }
         #[cfg(target_os = "linux")]
         for ev in ready.procs {
+            let scope = &mut v8::HandleScope::new(scope);
             let a = natives::proc_event(scope, ev);
             let tc = &mut v8::TryCatch::new(scope);
             child.call(tc, recv, &a);
@@ -679,6 +689,7 @@ fn gui_loop(
         }
         if let Some(f) = on_event {
             for ev in gui.take_events() {
+                let scope = &mut v8::HandleScope::new(scope);
                 let s = v8::String::new(scope, &ev).unwrap();
                 let tc = &mut v8::TryCatch::new(scope);
                 f.call(tc, recv, &[s.into()]);
@@ -690,6 +701,7 @@ fn gui_loop(
         if natives::exit_code().is_some() {
             continue;
         }
+        let scope = &mut v8::HandleScope::new(scope);
         let tc = &mut v8::TryCatch::new(scope);
         tick.call(tc, recv, &[]);
         tc.perform_microtask_checkpoint();

@@ -5,13 +5,15 @@
 // them. Every spawn is recorded in `calls`, for a suite to check the argv and options it was given.
 import { spawn as nodeSpawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { accessSync, statSync, constants } from 'node:fs';
+import { accessSync, statSync, realpathSync, constants } from 'node:fs';
 import path from 'node:path';
 
-export type ProcExit = { code: number | null; signal: string | null; timedOut: boolean; truncated: boolean; error?: string };
+export type ProcExit = { code: number | null; signal: string | null; timedOut: boolean; truncated: boolean; stdoutComplete?: boolean; error?: string };
 export type ProcHandler = (kind: 'out' | 'err' | 'exit', data: string | ProcExit) => void;
-export interface SpawnOptions { cwd?: string; env?: Record<string, string | null>; timeout?: number; maxBytes?: number; lossy?: boolean; merge?: boolean }
+export interface SpawnOptions { cwd?: string; env?: Record<string, string | null>; clearEnv?: boolean; timeout?: number; maxBytes?: number; lossy?: boolean; merge?: boolean }
 export interface FakeProc {
+  environment(key: string): string | undefined;
+  executable(file: string): string | null;
   spawn(argv: string[], opts: SpawnOptions, on: ProcHandler): number;
   write(id: number, text: string): boolean;
   closeStdin(id: number): void;
@@ -36,9 +38,11 @@ export function fakeProc(): FakeProc {
   const group = (child: ChildProcess, sig: string) => { try { process.kill(-child.pid!, ('SIG' + sig) as NodeJS.Signals); return true; } catch { return false; } };
   return {
     calls,
+    environment: key => process.env[key],
+    executable: file => runnable(file) ? realpathSync(file) : null,
     running: () => [...kids.keys()],
     spawn(argv, opts, on) {
-      const env: Record<string, string> = { ...process.env } as Record<string, string>;
+      const env: Record<string, string> = opts.clearEnv ? {} : { ...process.env } as Record<string, string>;
       for (const [k, v] of Object.entries(opts.env || {})) { if (v === null) delete env[k]; else env[k] = v; }
       /* As the natives say it, at once: a program or a directory that is not there. */
       if (!findProgram(argv[0], env.PATH || '') || (opts.cwd && !isDir(opts.cwd))) throw new Error(`cannot run ${argv[0]}: No such file or directory`);

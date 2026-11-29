@@ -12,11 +12,10 @@
    (R16.15). An element of the argv that is the symbol file stands for the buffer's file name, absolute, so it
    never reads as an option.
 
-   The child is Ed.proc's (src/proc.ts): only the desktop program runs one, on its own machine, never while the
-   image replays (format-buffer asks Ed.proc.envFor before its first wait, which refuses then), in the file's
-   directory, so the formatter finds its own settings there (.editorconfig, rustfmt.toml, pyproject.toml), with
-   what direnv exports for that directory. The wait holds every key, so it is EdPool.interruptible: C-g kills
-   the formatter and quits; past FORMAT_TIMEOUT it is killed.
+   The child is Ed.proc's: only the desktop runs it, in the file's directory. An arbitrary formatter can
+   discover and execute project configuration even when its executable came from outside the checkout,
+   so both manual formatting and format on save require project trust. C-g kills the formatter and
+   quits; past FORMAT_TIMEOUT it is killed.
 
    Nothing in the buffer changes unless the formatter exited 0 with whole UTF-8 output within FORMAT_MAX_BYTES,
    printed something for a buffer that holds something, and the buffer did not change while it ran. Else the
@@ -33,6 +32,7 @@ const FORMAT_TIMEOUT = 30_000;
 const FORMAT_MAX_BYTES = 16 * 1024 * 1024;
 const OUTPUT = '*Format Output*';
 const ESC = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+let outputBuffer: EdBuffer | null = null;
 
 /* An argv element: a string as it is, or FILE for the buffer's file name. */
 const FILE = Symbol('file');
@@ -73,7 +73,11 @@ function localFile(b: EdBuffer): string | null {
 /* Its error output, without colours, in *Format Output*; its first non-blank line, or ''. */
 function keepError(err: string): string {
   const text = err.replace(ESC, '').replace(/\r\n/g, '\n');
-  const o = Ed.getBufferCreate(OUTPUT);
+  if (!outputBuffer || !E.buffers.includes(outputBuffer) || outputBuffer.modified) {
+    const name = Ed.getBuffer(OUTPUT) ? L.call('generate-new-buffer-name', [OUTPUT]) as string : OUTPUT;
+    outputBuffer = Ed.getBufferCreate(name);
+  }
+  const o = outputBuffer;
   o.readOnly = false; o.text = text; o.pt = 0; o.modified = false; Ed.clearUndo(o); Ed.clearEditLog(o);
   o.mode = 'special-mode'; o.readOnly = true;
   const line = text.split('\n').map(l => l.trim()).find(l => l) || '';
@@ -129,12 +133,16 @@ async function runFormatter(b: EdBuffer): Promise<FormatResult> {
   const files = Ed.host.files;
   const dir = file ? parentOf(file) : files ? files.cwd : null;
   if (dir && files && !files.exists(dir)) signal('user-error', `${prog} runs in ${dir}, which does not exist yet; create it first`);
-  /* Before the first wait: a replayed form is refused here (R16.15). */
-  const env = await Ed.proc.envFor(dir || '/');
-  if (H.remoteFiles?.isPath(b.file)) signal('user-error', 'format-buffer: local formatters do not run on SSH files');
-  const ver = b.ver, text = b.text;
+  // There is no generic no-config flag for user-defined formatter argv.
+  const cwd = dir || '/', ver = b.ver, visited = b.file;
+  if (!await Ed.proc.requestProjectTrust(cwd)) return { changed: false, failed: true, msg: `Formatting skipped: the project is untrusted` };
+  const launch = await Ed.proc.toolFor(args, cwd, { requireTrust: true });
+  if (b.file !== visited || Ed.changedSince(b, ver) || !E.buffers.includes(b))
+    return { changed: false, failed: true, msg: `${b.name} changed before ${prog} started` };
+  const text = b.text;
   const out: string[] = [], err: string[] = [];
-  const p = Ed.proc.spawn(args, { cwd: dir || undefined, env, timeout: FORMAT_TIMEOUT, maxBytes: FORMAT_MAX_BYTES, lossy: false, onOut: s => { out.push(s); }, onErr: s => { err.push(s); } });
+  const p = Ed.proc.spawn(launch.argv, { cwd: dir || undefined, env: launch.env, clearEnv: launch.clearEnv,
+    timeout: FORMAT_TIMEOUT, maxBytes: FORMAT_MAX_BYTES, lossy: false, onOut: s => { out.push(s); }, onErr: s => { err.push(s); } });
   try { if (text) p.write(text); p.closeStdin(); } catch (e) { p.kill('KILL'); throw e; }
   const exit = Object.assign(p.exit, { cancel: () => { p.kill('KILL'); } });
   const x = await (EdPool.interruptible ? EdPool.interruptible(exit) : exit);
@@ -146,9 +154,10 @@ async function runFormatter(b: EdBuffer): Promise<FormatResult> {
   if (x.truncated) return failed(`${prog} printed more than ${FORMAT_MAX_BYTES / 1024 / 1024} MiB`);
   if (x.signal) return failed(`${prog} was killed by ${x.signal}`);
   if (x.code !== 0) return failed(`${prog} exited with code ${x.code}`);
+  if (x.stdoutComplete === false) return failed(`${prog} stopped before closing its output`);
   if (!result && text.trim()) return failed(`${prog} printed nothing`);
   if (!E.buffers.includes(b)) return left(`${b.name} was killed while ${prog} ran`);
-  if (H.remoteFiles?.isPath(b.file)) return left(`${b.name} began visiting an SSH file while ${prog} ran`);
+  if (b.file !== visited) return left(`${b.name} changed its visited file while ${prog} ran`);
   if (Ed.changedSince(b, ver)) return left(`${b.name} changed while ${prog} ran`);
   if (result === text) return { changed: false, failed: false, msg: `${b.name} is formatted already (${prog})` };
   Ed.checkRO(b);

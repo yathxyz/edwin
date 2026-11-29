@@ -42,6 +42,9 @@ host.files = {
   remove: (p: string) => { fs.rmSync(p, { force: true }); },
   list: () => [] as string[], truename: (p: string) => p, temp: [] as string[],
 };
+// All ordinary cases exercise an explicitly trusted fixture checkout.
+fs.mkdirSync(path.join(root, '.git'));
+Ed.host.storage.set(`project-trust:${root}`, 'yes');
 after(() => { L.evalText('(global-auto-revert-mode 0)'); for (const id of proc.running()) proc.kill(id, 'KILL'); fs.rmSync(root, { recursive: true, force: true }); });
 
 const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await Ed.whenIdle(); };
@@ -468,4 +471,49 @@ test('SSH files are never sent to a local formatter, even on save with the mode 
     assert.deepEqual(writes, [[remote, 'abc\n']]);
     assert.equal(proc.calls.length, calls);
   } finally { Ed.hooks.remoteFiles = orig; }
+});
+
+test('an untrusted project saves without starting its formatter and remembers the answer', async () => {
+  const project = path.join(root, 'untrusted');
+  fs.mkdirSync(path.join(project, '.git'), { recursive: true });
+  L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
+  const b = typed('untrusted/a.txt', 'fmt-test-mode', 'abc\n'), calls = proc.calls.length;
+  L.call('format-on-save-mode', [1]);
+  const save = keys('SPC f s');
+  await until(() => /Trust this project to run its own tools/.test(E.prompt || ''), 'the trust prompt');
+  Ed.feedKey('n'); await save; await settled();
+  assert.equal(saved(b), 'abc\n');
+  assert.match(E.echo, /project is untrusted/);
+  assert.equal(proc.calls.length, calls);
+  assert.equal(Ed.host.storage.get(`project-trust:${project}`), 'no');
+  b.text = 'again\n'; b.modified = true;
+  await keys('SPC f s'); await settled();
+  assert.equal(saved(b), 'again\n');
+  assert.equal(proc.calls.length, calls);
+});
+
+test('incomplete formatter output cannot change text or overwrite an unrelated error buffer', async () => {
+  const original = Ed.getBuffer('*Format Output*');
+  if (original) L.call('kill-buffer', [original]);
+  const unrelated = Ed.getBufferCreate('*Format Output*');
+  unrelated.text = 'unsaved note'; unrelated.modified = true;
+  L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
+  const b = visit('incomplete/a.txt', 'fmt-test-mode', 'abc\n');
+  const spawn = proc.spawn;
+  proc.spawn = (_argv, _opts, on) => {
+    queueMicrotask(() => {
+      on('out', 'AB'); on('err', 'worker still active\n');
+      on('exit', { code: 0, signal: null, timedOut: false, truncated: false, stdoutComplete: false });
+    });
+    return -1;
+  };
+  try {
+    await format();
+    assert.equal(b.text, 'abc\n');
+    assert.equal(b.modified, false);
+    assert.equal(unrelated.text, 'unsaved note');
+    assert.equal(unrelated.modified, true);
+    assert.match(E.echo, /stopped before closing its output/);
+    assert.ok(E.buffers.some((o: Edwin) => o !== unrelated && o.name.startsWith('*Format Output*') && o.text === 'worker still active\n'));
+  } finally { proc.spawn = spawn; unrelated.modified = false; L.call('kill-buffer', [unrelated]); }
 });

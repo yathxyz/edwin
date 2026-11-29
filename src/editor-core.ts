@@ -675,7 +675,7 @@ function clearEditLog(b: EdBuffer) {
   b.log.length = 0;
   (b as Buffer)._logUnits = 0;
 }
-function logEdit(b: Buffer, pos: number, del: string, ins: string) {
+function logEdit(b: Buffer, pos: number, del: string, ins: string, silent = false) {
   const log = b.log, entry: EdLogEntry = { v: ++b.ver, pos, del, ins, len: b.rope.length, o: E.editOrigin };
   const units = del.length + ins.length;
   if (units > LOG_UNITS) clearEditLog(b);
@@ -689,7 +689,7 @@ function logEdit(b: Buffer, pos: number, del: string, ins: string) {
       for (let i = 0; i < k; i++) b._logUnits -= log[i].del.length + log[i].ins.length;
       while (b._logUnits > target) { const e = log[k++]; b._logUnits -= e.del.length + e.ins.length; }
       log.splice(0, k);
-    } else if (log.length > 512 && (log.length & 127) === 0) trimLog(b);
+    } else if (!silent && log.length > 512 && (log.length & 127) === 0) trimLog(b);
   }
   // Owner offsets describe exactly one version of the text. Mode folds still follow the edit.
   if (b._ownerFolds) {
@@ -697,7 +697,8 @@ function logEdit(b: Buffer, pos: number, del: string, ins: string) {
     b._ownerFolds = undefined;
     b._foldVer = (b._foldVer || 0) + 1;
   }
-  if (hooks.edited) hooks.edited(b, entry);
+  if (!silent) hooks.edited?.(b, entry);
+  return entry;
 }
 function trimLog(b: Buffer) {
   let min = b.ver;
@@ -870,6 +871,56 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
     scheduleRender();
   }
   return out;
+}
+
+/* A server edit targets checked local buffers only. Preflight all ranges and commit all ropes, markers
+   and off-current undo groups without callbacks. Notify observers only when no partial batch is visible.
+   A before-change function could mutate another target, so only a post-change notification is sent. */
+function applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null) {
+  let units = 0, count = 0;
+  const seen = new Set<EdBuffer>();
+  for (const { b, ops } of batches) {
+    if (b.shared || b.readOnly || seen.has(b) || !E.buffers.includes(b)) signal('user-error', 'Workspace edit target is no longer editable');
+    seen.add(b);
+    let len = b.rope.length;
+    for (const [pos, del, ins] of ops) {
+      const n = typeof del === 'string' ? del.length : del;
+      if (!Number.isSafeInteger(pos) || pos < 0 || !Number.isSafeInteger(n) || n < 0 || pos + n > len)
+        signal('user-error', 'Workspace edit range is no longer valid');
+      len += ins.length - n;
+      units += n + ins.length; count++;
+      // Keep every change below the edit log's hard trimming thresholds, even with prior history.
+      if (units > LOG_UNITS / 2 || count > LOG_EDITS / 2) signal('user-error', 'Workspace edit exceeds the undo budget');
+    }
+  }
+  const applied: { b: EdBuffer; out: EdAppliedOp[]; pre: number; oldEnd: number; newEnd: number }[] = [];
+  for (const { b, ops } of batches) {
+    if (b !== own) flushPendingUndo(b);
+    const before = b === own ? null : snap(b), oldLen = b.rope.length, out: EdAppliedOp[] = [];
+    let pre = oldLen, suf = oldLen;
+    for (const [pos, del, ins] of ops) {
+      const removed = b.rope.splice(pos, typeof del === 'string' ? del.length : del, ins);
+      if (!removed && !ins) continue;
+      const entry = logEdit(b as Buffer, pos, removed, ins, true);
+      shiftMarkers(b, pos, removed.length, ins.length, entry);
+      pre = Math.min(pre, pos);
+      suf = Math.min(suf, b.rope.length - pos - ins.length);
+      out.push([pos, removed, ins]);
+    }
+    if (!out.length) continue;
+    b.modified = true;
+    if (b.folds?.length) { b.folds = []; b._ownerFolds = undefined; b._foldVer = (b._foldVer || 0) + 1; }
+    if (before) recordUndo(b, before, false);
+    applied.push({ b, out, pre, oldEnd: oldLen - suf, newEnd: b.rope.length - suf });
+  }
+  const origin = E.editOrigin;
+  for (const { b, out, pre, oldEnd, newEnd } of applied) {
+    try { hooks.edited?.(b, null); hooks.applied?.(b, out, origin); } catch (e) { reportError(e); }
+    for (const f of E.frames) if (f.sel && leaves(f.wroot).some(w => w.buffer === b)) frameEvent('edited', f, b);
+    if (changeHooks()) try { runChangeHook(b, 'after-change-functions', [pre + 1, newEnd + 1, oldEnd - pre]); }
+    catch (e) { reportError(e); }
+  }
+  if (applied.length) scheduleRender();
 }
 /* The per-op entry the server and the editing primitives use: one change at POS of N characters into INS;
    the origin is the current one (Ed.withOrigin). Returns the removed text. */
@@ -2005,16 +2056,20 @@ const SENTINEL = '\u0000end-of-keys';
 const queue: EdQueuedKey[] = [];
 let wake: (() => void) | null = null;
 const MINI_RESUME = '\u0000minibuffer-ready';
+const DEFERRED_COMMAND = '\u0000deferred-command';
+const deferredCommands: (() => Promise<void>)[] = [];
+function deferCommand(fn: () => Promise<void>) { deferredCommands.push(fn); wakeUp(); }
 function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
 function feedKey(k: string) { queue.push({ k, real: true }); wakeUp(); }
 /* Push keys in front of the queue. Replayed keys are not recorded into keyboard macros. */
 function unreadKeys(keys: string[], real = false) { queue.unshift(...keys.map(k => ({ k, real, noRecord: real }))); wakeUp(); }
 function pushSentinel(keys: string[]) { queue.unshift(...keys.map(k => ({ k, real: false })), { k: SENTINEL, real: false }); wakeUp(); }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
-async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini }) {
+async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; topLevel?: boolean }) {
   const m = opts?.mini;
   for (;;) {
     const sentinel = queue[0]?.k === SENTINEL;
+    if (opts?.topLevel && !queue.length && deferredCommands.length) return DEFERRED_COMMAND;
     // Already queued keys (in particular C-g) precede a ready picker action.
     if (m && (m.done || ((!queue.length || sentinel) && m.action && !m.pending && E.mini === m))) return MINI_RESUME;
     if (queue.length && !(sentinel && m?.action && m.pending)) {
@@ -2655,7 +2710,13 @@ async function dispatch(k: string) {
 }
 async function commandLoop() {
   for (;;) {
-    try { const k = await nextKey({ sentinel: true }); if (k !== SENTINEL) await dispatch(k); }
+    try {
+      const k = await nextKey({ sentinel: true, topLevel: true });
+      if (k === DEFERRED_COMMAND) {
+        E.running++;
+        try { await deferredCommands.shift()!(); } finally { E.running--; }
+      } else if (k !== SENTINEL) await dispatch(k);
+    }
     catch (e) { reportError(e); flushReplay(); }
   }
 }
@@ -3525,7 +3586,7 @@ ${forwardSexp}
 ${parenDepths}`;
 globalThis.Ed = {
   E, hooks, host, Frame, FrameState, makeFrame, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
-  Marker, shiftMarkers, editText, applyOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
+  Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
   setBufferFolds, getBufferFolds,
   applyBackgroundEdit,
   resetLocalText,
@@ -3538,6 +3599,6 @@ globalThis.Ed = {
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
-  setWindowPreview, displayRoot, requireWindow, runCallback,
+  setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand,
 } satisfies Partial<EdApi> as unknown as EdApi;
 })();

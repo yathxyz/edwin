@@ -81,15 +81,12 @@ async function run(argv: string[], opts: EdProcSpawnOptions & { input?: string }
 
 /* direnv (docs/steps.md, "direnv for child processes"): the environment of a directory under an .envrc the user
    has allowed. Only `direnv export json` is ever run, so direnv runs project code only where the user allowed it
-   in a shell; Edwin never allows, denies or edits one. What it gives is kept in this frame's memory alone, never
-   in storage, the image or a log: an .envrc often exports tokens. */
+   in a shell; Edwin never allows, denies or edits one. Only concurrent asks are shared: a direnv deny
+   must take effect even when the .envrc has not changed. */
 const DIRENV_ARGV = ['direnv', 'export', 'json'];
 /* How long direnv may take (a nix-direnv shell built for the first time is slow), and when to say it loads. */
 const DIRENV_TIMEOUT = 120_000, DIRENV_SLOW = 1000;
 type Env = Record<string, string | null>;
-/* By directory: its .envrc, the .envrc's stamp and what direnv gave. Only what an allowed .envrc gave is kept,
-   so a blocked one is asked again, and runs once the user has allowed it. */
-const direnvKept = new Map<string, { file: string; stamp: string; env: Env }>();
 /* The direnv running for a directory and .envrc: its result, and C-g's way to stop it. */
 const direnvAsked = new Map<string, { result: Promise<Env>; stop: () => void }>();
 const parentDir = (d: string) => { const i = d.lastIndexOf('/'); return i <= 0 ? '/' : d.slice(0, i); };
@@ -133,7 +130,7 @@ function askDirenv(dir: string, file: string | null): { result: Promise<Env | nu
     const plain = (why: string) => { Ed.message(`${why}; the plain environment is used`); return null; };
     if (x.timedOut) return plain(`direnv took longer than ${DIRENV_TIMEOUT / 1000} s for ${file || dir}`);
     /* A blocked .envrc ends with 1 and still prints direnv's own DIRENV_ variables: none of it is used. */
-    if (x.code !== 0 || x.truncated || x.error) return plain(direnvError(err.join(''), x.code));
+    if (x.code !== 0 || x.truncated || x.stdoutComplete === false || x.error) return plain(direnvError(err.join(''), x.code));
     let env: unknown;
     const text = out.join('');
     try { env = text.trim() ? JSON.parse(text) : {}; } catch { env = null; }
@@ -145,7 +142,7 @@ function askDirenv(dir: string, file: string | null): { result: Promise<Env | nu
 
 /* The environment changes a child started in DIR gets: what direnv exports for the .envrc above DIR; none where
    there is none, direnv is not on PATH or the .envrc is blocked. Refused at once where a child is (the image's
-   replay above all). Kept per directory until its .envrc changes. A command awaiting it holds every key (pool.ts),
+   replay above all). A command awaiting it holds every key (pool.ts),
    so the wait is EdPool.interruptible: C-g kills direnv and quits, rather than the frame waiting up to the timeout
    for a slow nix-direnv. With QUIT false (a wait outside any command, which holds no key: a language server a
    visit starts) C-g neither stops direnv nor is taken from the command loop. */
@@ -156,8 +153,6 @@ async function envFor(dir: string, opts: { quit?: boolean } = {}): Promise<Env> 
   if (files) dir = files.resolve(dir);
   const at = envrcOf(dir);
   if (at === null) return {};
-  const kept = at && direnvKept.get(dir);
-  if (kept && kept.file === at.file && kept.stamp === at.stamp) return { ...kept.env };
   /* Two asks for the same directory and .envrc at once run direnv once. */
   const key = at ? `${dir}\0${at.file}\0${at.stamp}` : dir;
   let ask = direnvAsked.get(key);
@@ -166,16 +161,149 @@ async function envFor(dir: string, opts: { quit?: boolean } = {}): Promise<Env> 
     /* A stopped run is forgotten at once: an ask made before it has ended starts direnv again. */
     const forget = () => { if (direnvAsked.get(key) === made) direnvAsked.delete(key); };
     const made = {
-      result: result.then(env => {
-        if (env && at) direnvKept.set(dir, { ...at, env });
-        return env || {};
-      }).finally(forget),
+      result: result.then(env => env || {}).finally(forget),
       stop: () => { forget(); stop(); },
     };
     direnvAsked.set(key, ask = made);
   }
   const wait = Object.assign(ask.result.then(env => ({ ...env })), { cancel: ask.stop });
   return opts.quit !== false && EdPool.interruptible ? EdPool.interruptible(wait) : wait;
+}
+
+/* Persist one decision per canonical local project root in the desktop's state (not in the project,
+   Scheme image, or a project configuration file). Read through the native cache so untrust in another
+   window also takes effect for new launches. */
+const pendingTrust = new Map<string, { answer: Promise<boolean>; ask: () => Promise<void> }>();
+const inside = (root: string, p: string) => p === root || p.startsWith(root === '/' ? '/' : root + '/');
+function trustRoot(dir: string) {
+  const files = Ed.host.files;
+  if (!files || Ed.hooks.remoteFiles?.isPath(dir)) return null;
+  const start = files.truename(files.resolve(dir)).replace(/\/+$/, '') || '/';
+  if (!start.startsWith('/') || !files.exists(start)) return null;
+  for (let d = start; ; d = parentDir(d)) {
+    const prefix = d === '/' ? '' : d;
+    if (files.exists(prefix + '/.git') || files.exists(prefix + '/.jj')) return d;
+    if (d === '/') return start;
+  }
+}
+const trustKey = (root: string) => `project-trust:${root}`;
+function trustDecision(root: string): string | null {
+  const store = Ed.host.storage, key = trustKey(root);
+  try { return store.getFresh ? store.getFresh(key) : store.get(key); }
+  catch { return null; }
+}
+function projectTrusted(dir: string): boolean {
+  const root = trustRoot(dir);
+  return root !== null && trustDecision(root) === 'yes';
+}
+async function rememberTrust(root: string, yes: boolean, onlyNew = false) {
+  const store = Ed.host.storage, key = trustKey(root);
+  let value = yes ? 'yes' : 'no';
+  if (store.update) await store.update(key, old => {
+    if (onlyNew && (old === 'yes' || old === 'no')) value = old;
+    return value;
+  });
+  else {
+    const old = trustDecision(root);
+    if (onlyNew && (old === 'yes' || old === 'no')) return old === 'yes';
+    store.set(key, value); store.flush?.();
+  }
+  if (trustDecision(root) !== value) signal('process-error', 'Could not save project trust in the editor state directory');
+  return value === 'yes';
+}
+async function requestProjectTrust(dir: string, command?: number): Promise<boolean> {
+  allowed();
+  const root = trustRoot(dir);
+  if (!root) return false;
+  const recorded = trustDecision(root);
+  if (recorded === 'yes' || recorded === 'no') return recorded === 'yes';
+  let ask = pendingTrust.get(root);
+  const inline = command === undefined || (Ed.E.running > 0 && Ed.E.cmdSeq === command);
+  if (!ask) {
+    const { promise: answer, resolve, reject } = Promise.withResolvers<boolean>();
+    let started = false;
+    ask = { answer, async ask() {
+      if (started) return;
+      started = true;
+      try {
+        const known = trustDecision(root);
+        if (known === 'yes' || known === 'no') { resolve(known === 'yes'); return; }
+        if (trustRoot(dir) !== root) signal('process-error', 'Project changed before asking for trust');
+        const yes = await Ed.yesOrNo(`Trust this project to run its own tools? (${root})`);
+        if (trustRoot(dir) !== root) signal('process-error', 'Project changed while asking for trust');
+        resolve(await rememberTrust(root, yes, true));
+      } catch (e) { reject(e); }
+      finally { pendingTrust.delete(root); }
+    } };
+    pendingTrust.set(root, ask);
+    if (!inline) Ed.deferCommand(ask.ask);
+  }
+  if (inline) void ask.ask();
+  return ask.answer;
+}
+function currentTrustRoot() {
+  allowed();
+  const b = Ed.E.current, files = Ed.host.files;
+  if (!files || b.shared) return signal('user-error', 'No local project to trust');
+  const view = b.gitView as { repo: VcRepo } | undefined;
+  const dir = view?.repo.root ?? Ed.compile?.directory(b);
+  const root = dir && trustRoot(dir);
+  return root || signal('user-error', 'No local project to trust');
+}
+L.CMD('project-trust', '', '', 'Allow project-controlled tools for the current local project.', async () => {
+  const root = currentTrustRoot();
+  if (await Ed.yesOrNo(`Trust this project to run its own tools? (${root})`)) {
+    await rememberTrust(root, true);
+    Ed.message(`Trusted ${root}`);
+  }
+  return false;
+});
+L.CMD('project-untrust', '', '', 'Revoke project tool trust for the current local project.', async () => {
+  const root = currentTrustRoot();
+  await rememberTrust(root, false);
+  Ed.message(`Untrusted ${root}`);
+  return false;
+});
+
+/* A non-project executable, with an allowlist of inherited environment variables. No language
+   search paths, preload variables, or direnv values enter this launch. This is not a sandbox. */
+const BASE_ENV = ['HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME'];
+function safeTool(argv: string[], root: string, proc: EdHostProc) {
+  const files = Ed.host.files!;
+  const path = (proc.environment?.('PATH') ?? '/usr/bin:/bin').split(':')
+    .filter(d => d.startsWith('/') && !inside(root, files.resolve(d)))
+    .map(d => files.truename(d)).filter(d => d.startsWith('/') && !inside(root, d));
+  const cmd = argv[0];
+  const paths = cmd.startsWith('/') ? [cmd] : cmd.includes('/') ? [] : path.map(d => `${d}/${cmd}`);
+  for (const candidate of paths) {
+    if (inside(root, files.resolve(candidate))) continue;
+    const program = proc.executable?.(candidate);
+    if (!program || !program.startsWith('/') || inside(root, program)) continue;
+    const env: Env = { PATH: path.join(':') || '/dev/null' };
+    for (const key of BASE_ENV) {
+      const value = proc.environment?.(key);
+      if (typeof value === 'string') env[key] = value;
+    }
+    return { argv: [program, ...argv.slice(1)], env, clearEnv: true };
+  }
+  return null;
+}
+async function toolFor(argv: string[], dir: string, opts: { interactive?: boolean; quit?: boolean; requireTrust?: boolean } = {}) {
+  const proc = allowed();
+  argv = checkArgv(argv);
+  const root = trustRoot(dir);
+  if (!root) return signal('process-error', 'Cannot identify a canonical local project for this tool');
+  if (!projectTrusted(root)) {
+    if (opts.requireTrust) return signal('process-error', 'This tool requires project trust');
+    const safe = safeTool(argv, root, proc);
+    if (safe) return safe;
+    if (!opts.interactive || !await requestProjectTrust(root))
+      return signal('process-error', `${argv[0]}: no executable outside this project; use M-x project-trust to allow its tools`);
+  }
+  const env = await envFor(dir, opts);
+  if (trustRoot(dir) !== root || !projectTrusted(root))
+    return signal('process-error', 'Project trust changed before tool launch');
+  return { argv, env, clearEnv: false };
 }
 
 /* FN runs as the image's replay: no child starts in it, nor until the loop's next turn, by which time every
@@ -197,6 +325,7 @@ function openUrl(target: string, opts: { confirmed?: boolean } = {}): string | n
   return Ed.host.openUrl(target, opts.confirmed === true);
 }
 
-Ed.proc = { available: () => refusal() === null, refusal, replaying: () => replays > 0, spawn, run, envFor, replay };
+Ed.proc = { available: () => refusal() === null, refusal, replaying: () => replays > 0, spawn, run, envFor,
+  projectTrusted, requestProjectTrust, toolFor, replay };
 Ed.openUrl = openUrl;
 })();

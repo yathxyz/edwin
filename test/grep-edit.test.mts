@@ -3,8 +3,8 @@
 // line that is no longer what rg found, a visiting buffer with unsaved changes, a changed prefix, lines added; a
 // changed line that is no row put back.
 // Headless Edwin on the Node host, host.proc stood in by fake-proc.mts and host.files by a stand-in for
-// host-native.ts's over the real directory (its read takes the byte order mark and an all-CRLF file's \r off, its
-// write puts them back), each read, write, stamp and true name counted.
+// host-native.ts over the real directory, including ordinary shape-normalized I/O and exact UTF-8 I/O for
+// grep preimages. Each write, stamp and true name is counted.
 // Run: node --test test/grep-edit.test.mts
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,21 +29,33 @@ let truenames = 0, writeDelay = 0;
 /* As host-native.ts keeps them: each file's line ends and byte order mark, from its last read. */
 const shapes = new Map<string, { crlf: boolean; bom: boolean }>();
 const realStamp = (p: string) => { try { const s = fs.statSync(p, { bigint: true }); return s.isDirectory() ? null : `${s.ino}:${s.mtimeNs}:${s.size}`; } catch (e) { return null; } };
+function readExact(n: string) {
+  let bytes; try { bytes = fs.readFileSync(resolve(n)); } catch (e) { return null; }
+  return utf8.decode(bytes);
+}
+function normalized(p: string, t: string) {
+  const bom = t.charCodeAt(0) === 0xfeff;
+  if (bom) t = t.slice(1);
+  const crlf = t.includes('\r\n') && !/(^|[^\r])\n/.test(t);
+  if (crlf) t = t.replace(/\r\n/g, '\n');
+  shapes.set(p, { crlf, bom });
+  return t;
+}
+function writeExact(n: string, text: string) {
+  const p = resolve(n);
+  writes.push(p); fs.writeFileSync(p + '.new', text); fs.renameSync(p + '.new', p);
+  /* As a native write's fsync on a slow disk: the thread held for writeDelay ms. */
+  const end = performance.now() + writeDelay; while (performance.now() < end);
+  return normalized(p, text);
+}
 const files = {
   resolve, get cwd() { return T; }, temp: [] as string[],
   truename: (n: string) => { truenames++; const p = resolve(n); try { return fs.realpathSync(p); } catch (e) { return p; } },
   label: (p: string) => (p.startsWith(T + '/') ? p.slice(T.length + 1) : p),
   /* as the native readFile, a file that is not UTF-8 throws; as host-native.ts's read, the shape is taken off */
   read(n: string) {
-    const p = resolve(n);
-    let bytes; try { bytes = fs.readFileSync(p); } catch (e) { return null; }
-    let t = utf8.decode(bytes);
-    const bom = t.charCodeAt(0) === 0xfeff;
-    if (bom) t = t.slice(1);
-    const crlf = t.includes('\r\n') && !/(^|[^\r])\n/.test(t);
-    if (crlf) t = t.replace(/\r\n/g, '\n');
-    shapes.set(p, { crlf, bom });
-    return t;
+    const t = readExact(n);
+    return t === null ? null : normalized(resolve(n), t);
   },
   /* as the native writeFile, a new file renamed over the old one; as host-native.ts's write, the shape put back */
   write(n: string, text: string) {
@@ -51,10 +63,9 @@ const files = {
     let t = text;
     if (sh.crlf) t = t.replace(/\n/g, '\r\n');
     if (sh.bom) t = '\ufeff' + t;
-    writes.push(p); fs.writeFileSync(p + '.new', t); fs.renameSync(p + '.new', p);
-    /* as a native write's fsync on a slow disk: the thread held for writeDelay ms */
-    const end = performance.now() + writeDelay; while (performance.now() < end);
+    writeExact(p, t);
   },
+  readExact, writeExact,
   remove(n: string) { fs.rmSync(resolve(n), { force: true }); },
   list: () => [] as string[],
   exists: (n: string) => fs.existsSync(resolve(n)),
@@ -348,8 +359,8 @@ test('a file of mixed line ends keeps its \\r on the CRLF line written; a byte o
   await grep(`${CMD} mixed.txt bom.txt`);
   await keys('C-c C-p');
   setRow('mixed.txt:2:1:', 'pin crlf'); setRow('mixed.txt:3:1:', 'pin lf');
-  const bomRow = glines().find(l => l.startsWith('bom.txt:1:'))!;
-  setRow(bomRow.slice(0, bomRow.indexOf('needle')), 'pin first');
+  assert.equal(glines()[lineOf('bom.txt:')], 'bom.txt:1:4:\\ufeffneedle first');
+  setRow('bom.txt:1:4:\\ufeff', 'pin first');
   await keys('C-c C-c');
   assert.equal(E.echo, 'Wrote 3 lines in 2 files');
   assert.equal(bytes('mixed.txt'), 'lf\npin crlf\r\npin lf\n');
@@ -390,27 +401,63 @@ test('rg --vimgrep rows of one line: one changed is written, two changed differe
   assert.deepEqual(glines().slice(4, 6), ['alpha.txt:1:1:pin and needle', 'alpha.txt:1:12:pin and needle'], 'the other row of the line shows the written text');
 });
 
-test('a file that is not UTF-8 is refused; a new grep while editing asks before it drops the edits', async () => {
+test('a file that is not UTF-8 is refused even if a matched line in it is UTF-8', async () => {
   tree();
-  fs.writeFileSync(at('latin.txt'), Buffer.from([0x6e, 0x65, 0x65, 0x64, 0x6c, 0x65, 0x20, 0xe9, 0x0a]));
+  const latin = Buffer.concat([Buffer.from('needle readable\nneedle '), Buffer.from([0xe9, 0x0a])]);
+  fs.writeFileSync(at('latin.txt'), latin);
   await grep('rg -nSH --no-heading --column needle latin.txt');
+  assert.deepEqual(glines().slice(4, 6), ['latin.txt:1:1:needle readable', 'latin.txt:2:1:[non-UTF-8 line]']);
   await keys('C-c C-p');
-  setRow('latin.txt:1:1:', 'needle e');
+  setRow('latin.txt:1:1:', 'needle edited');
   await keys('C-c C-c');
   assert.match(E.echo, /^Wrote 0 lines in 0 files; not written: latin\.txt: it cannot be read/);
-  assert.deepEqual([...fs.readFileSync(at('latin.txt'))], [0x6e, 0x65, 0x65, 0x64, 0x6c, 0x65, 0x20, 0xe9, 0x0a]);
-  /* g r in *grep* while it holds edits: n keeps them, y runs the grep again and drops them. */
-  const n = proc.calls.length;
-  await keys('<escape>'); await keys('C-c C-p');
-  Ed.feedKey('g'); Ed.feedKey('r'); await Ed.whenIdle(); await keys('n');
-  assert.equal(proc.calls.length, n, 'no grep ran');
-  assert.match(E.echo, /The edits in \*grep\* are kept/);
-  assert.equal(glines()[4], 'latin.txt:1:1:needle e');
-  Ed.feedKey('g'); Ed.feedKey('r'); await Ed.whenIdle(); await keys('y');
-  await Ed.whenIdle();
-  const end = Date.now() + 5000; while (Ed.compile.grepping() && Date.now() < end) await new Promise(r => setTimeout(r, 10));
-  assert.equal(proc.calls.length, n + 1);
-  assert.equal(gbuf().readOnly, true); assert.equal(gbuf().grepEdit, undefined);
+  assert.deepEqual(fs.readFileSync(at('latin.txt')), latin);
+  await keys('C-c C-k');
+});
+
+test('structured file names and line text round-trip independently of escaped display', async () => {
+  tree();
+  const name = 'chapter:2:notes\nmore.txt';
+  fs.writeFileSync(at(name), 'needle\tlast\rpart \x1b[0m \\r'); // intentionally no final newline
+  const prefix = 'chapter:2:notes\\x0amore.txt:1:1:';
+  await grep("rg --column -F -e 'needle' --sort path");
+  assert.equal(glines()[lineOf(prefix)], prefix + 'needle\\tlast\\rpart \\x1b[0m \\\\r');
+  await keys('C-c C-p');
+  setRow(prefix, 'new\\tlast\\rpart \\x1b[0m \\\\r');
+  writes.length = 0;
+  await keys('C-c C-c');
+  assert.deepEqual(writes, [at(name)]);
+  assert.equal(bytes(name), 'new\tlast\rpart \x1b[0m \\r');
+});
+
+test('a filename ripgrep can only report as non-UTF-8 bytes is not editable', async () => {
+  tree();
+  const file = Buffer.concat([Buffer.from(at('note-')), Buffer.from([0xff])]);
+  fs.writeFileSync(file, 'needle in file\n');
+  await grep('rg -F "needle in file"');
+  assert.match(gbuf().text, /Match skipped: filename is not representable/);
+  assert.throws(() => L.call('grep-change-to-grep-edit-mode', []), /No editable rows/);
+  assert.equal(gbuf().readOnly, true);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'needle in file\n');
+});
+
+test('shell pipelines and incomplete structured searches remain read-only', async () => {
+  tree();
+  await grep('rg -nH -F needle alpha.txt | cat');
+  assert.ok(glines().includes('alpha.txt:2:old needle one'));
+  assert.equal(gbuf().grepRows, undefined);
+  assert.throws(() => L.call('grep-change-to-grep-edit-mode', []), /read-only/);
+  const spawn = proc.spawn;
+  proc.spawn = (argv, opts, on) => spawn(argv, opts, (kind, data) => {
+    if (kind === 'exit' && typeof data !== 'string') on(kind, { ...data, stdoutComplete: false });
+    else on(kind, data);
+  });
+  try {
+    await grep();
+    assert.ok(glines().includes('alpha.txt:2:5:old needle one'));
+    assert.throws(() => L.call('grep-change-to-grep-edit-mode', []), /read-only/);
+  } finally { proc.spawn = spawn; }
+  assert.equal(bytes('alpha.txt'), 'first line\nold needle one\nmiddle\nold needle two\nlast\n');
 });
 
 test('C-c C-c over many slow files writes them in slices: the frame is never held long, and *grep* is read-only until the last', async () => {
@@ -446,4 +493,23 @@ test('C-c C-c over many slow files writes them in slices: the frame is never hel
   assert.equal(bytes('f000.txt'), 'a pin\n'); assert.equal(bytes('f599.txt'), 'a pin\n');
   assert.ok(!b.grepEdit && b.readOnly, 'read-only, the editing over');
   console.log(`# ${N} files of ${took} ms written in slices: the longest stall ${stalled} ms`);
+});
+
+test('rerunning a grep preserves unsaved rows in its old buffer', async () => {
+  tree(); await grep();
+  const before = gbuf();
+  await keys('C-c C-p');
+  before.pt = before.text.indexOf('old needle one');
+  Ed.insertText(before, 'unsaved edition: ');
+  assert.equal(before.modified, true);
+  const oldText = before.text;
+  await keys('g r');
+  const end = Date.now() + 5000;
+  while (Ed.compile.grepping() && Date.now() < end) await new Promise(r => setTimeout(r, 10));
+  const newer = Ed.getBuffer('*grep*<2>');
+  assert.ok(newer && newer.readOnly && newer.text.includes('alpha.txt:2:5:old needle one'));
+  assert.equal(before.text, oldText);
+  assert.equal(before.modified, true);
+  assert.ok(before.grepEdit);
+  assert.match(bytes('alpha.txt'), /old needle one/);
 });

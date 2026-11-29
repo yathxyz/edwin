@@ -480,6 +480,27 @@ test('make\'s directory stack keeps the innermost 64: past it the outermost goes
   assert.deepEqual(Ed.compile.errors(text + 'x.c:1:1: error: e\n', '/w'), [['/w/x.c', 1, 1, 'x.c:1:1: error: e', 'screen']]);
 });
 
+test('oversized resolved directories are not retained or used for relative diagnostics', async () => {
+  scratch();
+  const a = 'a'.repeat(2500), b = 'b'.repeat(2000), tooLong = '/' + a + '/' + b;
+  assert.deepEqual(Ed.compile.errors(
+    `make: Entering directory '${a}'\nmake: Entering directory '${b}'\nignored.c:1:1: error: x\n/absolute.c:2:1: error: y\n` +
+    `make: Leaving directory '${b}'\nvalid.c:3:1: error: z\n`, '/w'), [
+    ['/absolute.c', 2, 1, '/absolute.c:2:1: error: y', 'screen'],
+    [`/w/${a}/valid.c`, 3, 1, 'valid.c:3:1: error: z', 'screen'],
+  ]);
+  assert.deepEqual(Ed.compile.errors('ignored.c:1:1: error: x\n', tooLong), []);
+  const n = proc.calls.length;
+  host.files = { cwd: root, resolve: () => tooLong, exists: () => assert.fail('should not probe an oversized directory') };
+  const denied = (e: unknown) => isProcErr(e) && /directory path is too long/.test(Ed.errorText(e));
+  try {
+    E.current.dired = { dir: root };
+    await assert.rejects(Ed.compile.start('true'), denied);
+    await assert.rejects(Ed.compile.grep('rg needle', tooLong), denied);
+  } finally { delete E.current.dired; delete host.files; }
+  assert.equal(proc.calls.length, n);
+});
+
 test('a refused hand-over to the error list loses no output; a refused new list still starts and shows the compilation', async () => {
   scratch();
   L.evalText('(define compile-test--add next-error-add-to-list!)');
@@ -578,7 +599,8 @@ test('M-s g reads the command, offering grep-command; rg searches the buffer\'s 
     await until(() => !Ed.compile.grepping() && /\n\nGrep /.test(gtext()), 'the status line');
   } finally { E.current.file = null; delete host.files; }
   const call = proc.calls[proc.calls.length - 1];
-  assert.deepEqual(call.argv, ['sh', '-c', 'exec </dev/null\nrg -nSH --no-heading --column --sort=path needle'], 'standard input is /dev/null, so rg given no path searches the directory');
+  assert.deepEqual(call.argv, ['sh', '-c', 'exec </dev/null\nexec "$@"', 'sh', 'rg', '--json', '--no-config', '--encoding=none', '-S', '--sort=path', 'needle']);
+  assert.equal(call.opts.merge, false, 'only stdout carries JSON matches; stderr is displayed separately');
   assert.equal(call.opts.cwd, G, 'the buffer\'s directory');
   const b = gbuf();
   assert.equal(b.mode, 'grep-mode'); assert.equal(b.readOnly, true);
@@ -616,9 +638,9 @@ test('no match is no failure; a bad pattern exits abnormally; without --column a
   assert.match(gtext(), /regex parse error/, 'rg\'s error is in the buffer');
   /* 12:30 is text, not a line and a column, when rg was not asked for columns. */
   assert.deepEqual(await grepShows('rg -nSH --no-heading needle clock.txt'), [[`${G}/clock.txt`, 1, false, '12:30 needle at noon']]);
-  /* Without -H rg names no file when it searches one: such a line is no row (no file named 1, line 12). */
-  assert.deepEqual(await grepShows('rg -n --no-heading needle clock.txt'), []);
-  assert.match(gtext(), /\n1:12:30 needle at noon\n/);
+  /* The structured result names the file even without -H. */
+  assert.deepEqual(await grepShows('rg -n --no-heading needle clock.txt'), [[`${G}/clock.txt`, 1, false, '12:30 needle at noon']]);
+  assert.match(gtext(), /\nclock\.txt:1:12:30 needle at noon\n/);
   /* A relative path given to rg is taken from the directory, ./ dropped. */
   assert.deepEqual((await grepShows('rg -nSH --no-heading --column needle ./src')).map(r => r[0]), [`${G}/src/beta.rs`]);
 });
@@ -629,8 +651,8 @@ test('a bare \\r in a matched line is a character of it, not a terminal\'s resta
   fs.writeFileSync(path.join(d, 'cr file.txt'), 'abc\rneedle cr\n');
   fs.writeFileSync(path.join(d, 'crlf.txt'), 'x needle crlf\r\n');
   const rows = await grepShows('rg -nSH --no-heading --column --sort=path needle', d);
-  assert.deepEqual(rows, [[`${d}/cr file.txt`, 1, 5, 'abc\rneedle cr'], [`${d}/crlf.txt`, 1, 3, 'x needle crlf']]);
-  assert.match(gtext(), /\ncr file\.txt:1:5:abc\rneedle cr\ncrlf\.txt:1:3:x needle crlf\n/, 'the \\r is kept, the \\r\\n is a newline');
+  assert.deepEqual(rows, [[`${d}/cr file.txt`, 1, 5, 'abc\\rneedle cr'], [`${d}/crlf.txt`, 1, 3, 'x needle crlf']]);
+  assert.match(gtext(), /\ncr file\.txt:1:5:abc\\rneedle cr\ncrlf\.txt:1:3:x needle crlf\n/, 'the bare \\r is escaped and the \\r\\n is a newline');
   Ed.Store.set(path.join(d, 'cr file.txt'), 'abc\rneedle cr\n');
   await keys('M-g n');
   assert.deepEqual([E.current.file, L.evalText('(buffer-substring (point) (+ (point) 6))')], [path.join(d, 'cr file.txt'), 'needle']);
@@ -638,6 +660,7 @@ test('a bare \\r in a matched line is a character of it, not a terminal\'s resta
   const c = await Ed.compile.grep("printf 'a.txt:1:x\\r'; sleep 0.1; printf '\\na.txt:2:y\\r\\n'", d); await c.exit;
   assert.deepEqual(errorList(), [[`${d}/a.txt`, 1, false, 'x'], [`${d}/a.txt`, 2, false, 'y']]);
   assert.match(gtext(), /\na\.txt:1:x\na\.txt:2:y\n/);
+  assert.equal(c.buffer.grepRows, undefined, 'shell output can be navigated but has no editable preimages');
 });
 
 test('M-s g from *grep* searches the directory that grep ran in, not the program\'s', async () => {
@@ -734,4 +757,29 @@ test('R16.15 and the web frame: no grep starts while the image replays, nor wher
     assert.match(E.echo, /No process here: grep runs commands in the desktop program/); assert.equal(E.current.name, '*compile-scratch*', 'no minibuffer');
   } finally { Ed.host.kind = 'node'; }
   assert.equal(proc.calls.length, n);
+});
+
+test('compile and grep preserve colliding buffers and only reuse their own unmodified output', async () => {
+  scratch();
+  for (const [name, start, run] of [
+    ['*compilation*', Ed.compile.start, 'echo build result'],
+    ['*grep*', Ed.compile.grep, 'rg -nH needle alpha.txt'],
+  ] as const) {
+    const old = Ed.getBuffer(name);
+    if (old) L.call('kill-buffer', [old]);
+    const unrelated = Ed.getBufferCreate(name);
+    unrelated.text = 'unrelated text\n'; unrelated.modified = false;
+    const first = await start(run, G); await first.exit;
+    assert.equal(first.buffer.name, `${name}<2>`);
+    assert.equal(unrelated.text, 'unrelated text\n');
+    first.buffer.readOnly = false;
+    first.buffer.pt = 0; Ed.insertText(first.buffer, 'unsaved note\n');
+    assert.equal(first.buffer.modified, true);
+    const second = await start(run, G); await second.exit;
+    assert.equal(second.buffer.name, `${name}<3>`);
+    assert.match(first.buffer.text, /^unsaved note\n/);
+    const third = await start(run, G); await third.exit;
+    assert.equal(third.buffer, second.buffer, 'an unmodified buffer owned by the feature is reused');
+    assert.equal(unrelated.text, 'unrelated text\n');
+  }
 });
