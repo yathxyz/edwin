@@ -29,6 +29,7 @@ const Ed: Edwin = loadEdwin(host);
 Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
+const history = (globalThis as typeof globalThis & { EdHistory: Edwin }).EdHistory;
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-lsp-docs-')));
 host.files = {
   cwd: tmp, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(tmp, p),
@@ -156,7 +157,7 @@ function project(name: string, file: string, text: string) {
   return p;
 }
 const visit = (p: string) => L.call('find-file', [p]) as EdBufferLike;
-type EdBufferLike = { text: string; ver: number; file: string | null; mode: string; pt: number; mark: number | null; modified: boolean; name: string; undo: unknown[]; redo: unknown[] };
+type EdBufferLike = { text: string; ver: number; file: string | null; mode: string; pt: number; mark: number | null; modified: boolean; name: string };
 const uriOf = (p: string) => Ed.lsp.uri(p);
 const on = (b: EdBufferLike) => L.truthy(Ed.localValue(b, 'eglot-enabled'));
 /* What the server holds of B, once B's changes are sent. */
@@ -258,20 +259,24 @@ async function randomRuns(sync: unknown, dir: string) {
   let runs = 0, undos = 0;
   await fc.assert(fc.asyncProperty(fc.string({ maxLength: 20 }).map((s: string) => s.replace(/[\ud800-\udfff]/g, 'u')), fc.array(op, { maxLength: 25 }), fc.boolean(), async (init: string, ops: Op[], idle: boolean) => {
     runs++;
-    b.text = init; b.undo = []; b.redo = [];
+    b.text = init; Ed.clearUndo(b);
     for (const o of ops) {
       const t = b.text, at = whole(t, (o as { at?: number }).at! % (t.length + 1));
       /* an edit is an undo step, as a command's is */
-      if (o.k === 'ins' || o.k === 'del' || o.k === 'rep' || o.k === 'set') { b.undo.push({ ver: b.ver, pt: b.pt, mark: b.mark, modified: b.modified }); b.redo = []; }
+      const before = o.k === 'ins' || o.k === 'del' || o.k === 'rep' || o.k === 'set' ? Ed.snap(b) : null;
       if (o.k === 'ins') { b.pt = at; Ed.insertText(b, o.s); }
       else if (o.k === 'del') Ed.deleteText(b, at, whole(t, Math.min(t.length, at + o.n)));
       else if (o.k === 'rep') Ed.replaceText(b, at, whole(t, Math.min(t.length, at + o.n)), o.s);
       else if (o.k === 'set') b.text = o.s;
-      else if (o.k === 'forget') { Ed.forgetLog(b); b.undo = []; b.redo = []; }
+      else if (o.k === 'forget') { Ed.clearEditLog(b); Ed.clearUndo(b); }
       else if (o.k === 'flush') Ed.lsp.flush(b);
       else if (o.k === 'save') { run('save-buffer', b); }
-      else if (o.k === 'undo') { if (b.undo.length) { Ed.undoStep(b); undos++; } }
-      else if (o.k === 'redo') { if (b.redo.length) { Ed.redoStep(b); undos++; } }
+      else if (o.k === 'undo' || o.k === 'redo') {
+        const current = history.current(b), node = history.nodes(b).find((n: { id: number }) => n.id === current);
+        if (o.k === 'undo' && node.parent !== null) { Ed.undoStep(b); undos++; }
+        else if (o.k === 'redo' && node.preferred !== null) { Ed.redoStep(b); undos++; }
+      }
+      if (before && Ed.changedSince(b, before.ver)) Ed.recordUndo(b, before, false);
       if (o.k === 'flush' || o.k === 'save') await sleep(0);
     }
     if (idle) await sleep(10);   // sent by the idle timer, else by the flush below
@@ -467,6 +472,33 @@ test('eglot-mode turns on by itself only where a server can start: no server for
   await until(() => !on(d), 'eglot-mode off once the start failed');
   assert.match(E.echo, /^eglot: process-error: cannot run edwin-no-such-server/);
   assert.equal(Ed.lsp.sessionOf(d), null);
+});
+
+test('an SSH buffer never uses a local language server, including when a local buffer is saved to SSH', async () => {
+  const f = fake(2);
+  const calls = proc.calls.length, remote = '/ssh:fake:/project/a.fake';
+  const orig = Ed.hooks.remoteFiles;
+  Ed.hooks.remoteFiles = { isPath: (name: string | null) => name?.startsWith('/ssh:') ?? false };
+  try {
+    const r = Ed.getBufferCreate('ssh a.fake');
+    r.file = remote;
+    run('fake-mode', r);
+    assert.equal(on(r), false);
+    assert.equal(Ed.lsp.rootOf(r), null);
+    assert.throws(() => run('eglot', r), /not a file on this machine/);
+    assert.equal(proc.calls.length, calls);
+
+    const p = project('retarget-ssh', 'a.fake', 'local\n');
+    const b = visit(p), s = Ed.lsp.sessionOf(b);
+    await Ed.lsp.ready(s);
+    b.file = remote; Ed.hooks.wrote(b, remote);
+    assert.equal(on(b), false);
+    assert.equal(Ed.lsp.sessionOf(b), null);
+    await until(() => f.of('textDocument/didClose').length === 1, 'the old local document closed');
+    assert.deepEqual(f.of('textDocument/didOpen').map(m => m.textDocument.uri), [uriOf(p)]);
+    assert.equal(proc.calls.length, calls + 1, 'only the local visit started a server');
+    assert.deepEqual(f.errors(), []);
+  } finally { Ed.hooks.remoteFiles = orig; }
 });
 
 test('nil: a definition found after edits around astral characters, so the server holds the buffer\'s text', { skip: !process.env.EDWIN_LSP_REAL && 'EDWIN_LSP_REAL names no nil' }, async () => {

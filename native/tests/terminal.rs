@@ -14,7 +14,12 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[path = "brain_status/mod.rs"]
+mod brain_status;
+
 mod common;
+#[path = "common/remote_files.rs"]
+mod remote_files;
 use common::{client, have_node, EdwindUp};
 
 const BIN: &str = env!("CARGO_BIN_EXE_edwin");
@@ -733,6 +738,7 @@ fn a_dash_edits_standard_input() {
     assert_eq!(read(d.join("out.txt")), "piped text\n");
 }
 
+#[cfg(feature = "gui")]
 #[test]
 fn a_window_without_a_display_is_the_terminal() {
     let d = workdir("nodisplay");
@@ -2155,6 +2161,11 @@ fn remote_notes_go_through_ssh() {
         .esc()
         .keys(":w\r");
     t.pump(300);
+    // Scheme supplied by the SSH daemon cannot access the desktop process host, even in a local buffer.
+    let from = t.out.len();
+    t.keys(":!touch forbidden-proc\r");
+    t.wait_for(from, b"No process here");
+    assert!(!d.join("forbidden-proc").exists());
     // Back to the note by its full path on the remote host.
     t.keys(&format!(":e {}/a.md\r", up.notes)).keys(":wq\r");
     assert_eq!(t.exit(), 0);

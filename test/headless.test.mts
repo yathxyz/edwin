@@ -262,11 +262,13 @@ test('the owner replaces a read-only buffer’s folds in UTF-16 offsets without 
   await ed.type('A?'); await ed.keys('ESC'); await ed.type('u');
   await ed.type(':w\n');
   assert.equal(b.modified, false);
-  assert.ok(b.undo.length && b.redo.length);
+  const history = (globalThis as Globals & { EdHistory: Edwin }).EdHistory;
+  const node = history.nodes(b).find((n: Edwin) => n.id === history.current(b));
+  assert.ok(node.parent && node.preferred);
   await fresh(); // The host can fold a transcript while the user edits another buffer.
   const current = E.current, win = E.sel;
   b.readOnly = true; b.pt = 10; b.mark = 26; b.markActive = true;
-  const state = () => structuredClone({ text: b.text, ver: b.ver, log: b.log, undo: b.undo, redo: b.redo,
+  const state = () => structuredClone({ text: b.text, ver: b.ver, log: b.log, history: history.nodes(b), node: history.current(b),
     modified: b.modified, readOnly: b.readOnly, pt: b.pt, mark: b.mark, active: b.markActive });
   const before = state(), first = { s: 7, e: 13 }, second = { s: 21, e: 32 };
   const ranges = [{ ...first }, { ...second }];

@@ -16,6 +16,7 @@ import { fakeProc, type FakeProc } from './fake-proc.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
+const { EdHistory: history } = globalThis as unknown as { EdHistory: Edwin };
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
 
@@ -110,6 +111,22 @@ write(path.join(work, 'a.txt'), 'one\nTWO\nthree\n');
 write(path.join(work, 'untracked.txt'), 'u\n');
 write(path.join(work, 'dir/x.txt'), 'x\n');
 
+test('Git status, blame and time machine do not probe SSH files on the local host', async () => {
+  const remote = '/ssh:host:/project', b = from(`${remote}/ssh-test.txt`), n = proc.calls.length;
+  Ed.hooks.remoteFiles = { isPath: (p: string | null) => p?.startsWith('/ssh:'), parent: () => remote };
+  const { truename, resolve } = host.files;
+  host.files.truename = host.files.resolve = () => assert.fail('SSH path reached the local file system');
+  try {
+    assert.match(await errorOf(ed.eval('(git-status)')) ?? '', /Not in a git repository/);
+    assert.throws(() => ed.eval('(git-blame)'), /not available for SSH files/);
+    assert.throws(() => ed.eval('(git-timemachine)'), /not available for SSH files/);
+    assert.equal(proc.calls.length, n);
+  } finally {
+    host.files.truename = truename; host.files.resolve = resolve;
+    b.file = null; ed.L.call('kill-buffer', [b]); delete Ed.hooks.remoteFiles;
+  }
+});
+
 test('SPC g g shows the sections of a repository with every kind of change', async () => {
   from(path.join(work, 'a.txt'));
   await keys('SPC g g');
@@ -117,7 +134,7 @@ test('SPC g g shows the sections of a repository with every kind of change', asy
   assert.equal(b.name, '*git-status: work*');
   assert.equal(b.mode, 'git-status-mode');
   assert.equal(Ed.MODE_NAMES['git-status-mode'], 'Git Status');
-  assert.ok(b.readOnly); assert.equal(b.evilState, 'motion'); assert.equal(b.modified, false); assert.deepEqual(b.undo, []);
+  assert.ok(b.readOnly); assert.equal(b.evilState, 'motion'); assert.equal(b.modified, false); assert.equal(history.nodes(b).length, 1);
   assert.equal(b.text, [
     'Head:     main local change',
     'Merge:    origin/main upstream change',

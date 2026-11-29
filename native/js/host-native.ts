@@ -211,24 +211,30 @@ function makeWorkerSource(source: string): EdPoolThread | null {
 
 /* The Rust worker owns the process and deadline. Poll from the existing desktop event loop so an
    awaited program does not block timers, redisplay, or input. */
-function runProgram(program: string, args: string[], input: string | null, timeoutMs: number,
+function runProgram(program: string, args: string[], input: string | number | null, timeoutMs: number,
   onOutput?: (stdout: string, stderr: string) => void,
-  onCancel?: (cancel: () => void) => void): Promise<EdProgramResult> {
+  onCancel?: (cancel: () => void) => void, sshGeneration?: number): Promise<EdProgramResult> {
   const { promise, resolve } = Promise.withResolvers<EdProgramResult>();
   let id: number;
-  try { id = N.programStart(program, args, input, timeoutMs); }
+  try { id = sshGeneration === undefined ? N.programStart(program, args, input, timeoutMs) : N.programStart(program, args, input, timeoutMs, sshGeneration); }
   catch (e) { resolve({ status: 'error', stdout: '', stderr: '', error: String(e) }); return promise; }
   let stdout = '', stderr = '', stdoutInvalidUtf8 = false;
+  const stdoutChunks: string[] | undefined = sshGeneration === undefined ? undefined : [];
+  let stdoutBytes = 0;
   const poll = () => {
     const update = N.programPoll(id);
     if (update) {
-      stdout += update.stdout; stderr += update.stderr;
+      if (stdoutChunks) {
+        if (update.stdout) stdoutChunks.push(update.stdout);
+        stdoutBytes += update.stdoutBytes;
+      } else stdout += update.stdout;
+      stderr += update.stderr;
       stdoutInvalidUtf8 ||= update.stdoutInvalidUtf8 === true;
       if (onOutput && (update.stdout || update.stderr)) {
         try { onOutput(update.stdout, update.stderr); } catch (e) { console.error(e); }
       }
       if (update.status) {
-        resolve({ ...update, status: update.status, stdout, stderr, stdoutInvalidUtf8 });
+        resolve({ ...update, status: update.status, stdout, stderr, stdoutInvalidUtf8, stdoutChunks, stdoutBytes });
         return;
       }
     }
@@ -332,12 +338,14 @@ function moduleLoader(suffix: string): EdHostModules {
 
 function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdHost {
   const attrs = new Map<string, unknown>(), vars = new Map<string, string>(), suspend: (() => void)[] = [];
+  // SSH edwind supplies Scheme init and image entries; they must not launch programs on this machine.
+  const localPrograms = !N.edwind()?.[0].startsWith('ssh://');
   const storage = opts.storage || deferredStorage();
   const tryRead = (p: string) => { try { return read(p); } catch (e) { return null; } };
   const host: EdHost = {
     kind: 'native', headless: true,
     storage, files,
-    ...(N.procSpawn ? { proc } : {}),
+    ...(localPrograms && N.procSpawn ? { proc } : {}),
     ...(N.synParse ? { syntax } : {}),
     config: name => (Object.prototype.hasOwnProperty.call(globalThis.__scm, name) ? globalThis.__scm[name] : null),
     userConfig: name => tryRead(join(CONFIG_DIR, name)),
@@ -368,8 +376,7 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     init() {
       readDirs(); shapes.clear(); listCache = null;
       globalThis.EdPool.setSize(N.workerCount());
-      // SSH edwind supplies Scheme init and image entries; they must not launch programs on this machine.
-      if (!N.edwind()?.[0].startsWith('ssh://')) this.runProgram = runProgram;
+      if (localPrograms) this.runProgram = runProgram;
       if (storage.open) storage.open(join(STATE_DIR, 'storage.json'));
     },
   };
@@ -378,5 +385,8 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
   return host;
 }
 
-globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname, get HOME() { return HOME; }, get CWD() { return CWD; } };
+globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname,
+  runSsh: (dest, port, command, input, generation, output, cancel, keepInput) =>
+    runProgram(dest, keepInput ? [port, command, 'keep-stdin'] : [port, command], input, 120_000, output, cancel, generation),
+  get HOME() { return HOME; }, get CWD() { return CWD; } };
 })();

@@ -41,11 +41,26 @@ const fresh = (text: string) => {
   if (old) L.call('kill-buffer', [old]);
   const b = Ed.getBufferCreate('*shell-scratch*');
   Ed.setWindowBuffer(b);
-  b.text = text; b.pt = 0; b.mark = null; b.modified = false; b.undo = []; b.redo = [];
+  b.text = text; b.pt = 0; b.mark = null; b.modified = false; Ed.clearUndo(b);
   return b;
 };
 /* Wait for the command the keys started to end: the command loop is idle again with no child left. */
 const settled = async () => { await until(() => proc.running().length === 0 && E.running === 0, 'the command to end'); await Ed.whenIdle(); };
+
+test('local shell commands do not run from SSH buffers or pipe their text to a local process', async () => {
+  const b = fresh('remote text\n'), remote = '/ssh:host:/project', n = proc.calls.length;
+  Ed.hooks.remoteFiles = { isPath: (p: string | null) => p?.startsWith('/ssh:'), parent: () => remote };
+  const denied = (e: unknown) => isProcErr(e) && /SSH directory/.test(Ed.errorText(e));
+  try {
+    b.file = `${remote}/source`;
+    await assert.rejects(L.call('shell-command-on-region', [1, b.rope.length + 1, 'cat', true]), denied);
+    assert.equal(b.text, 'remote text\n');
+    b.file = null; b.dired = { dir: remote };
+    await assert.rejects(L.call('shell-command', ['true']), denied);
+    await assert.rejects(L.call('async-shell-command', ['true']), denied);
+    assert.equal(proc.calls.length, n);
+  } finally { b.file = null; delete b.dired; delete Ed.hooks.remoteFiles; }
+});
 
 test('C-u M-| replaces the region with sort\'s output, as one undo step; M-! is reached from Normal state', async () => {
   const b = fresh('pear\napple\nfig\n');

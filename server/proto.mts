@@ -177,7 +177,7 @@ export type MetaMsg = { t: 'meta'; buf: string } & Meta;
 export interface MovedMsg { t: 'moved'; buf: string; to: string }
 export interface KilledMsg { t: 'killed'; buf: string }
 export interface AckMsg { t: 'ack'; buf: string; seq: number | null; ver: number; h?: number }
-export interface EditsMsg { t: 'edits'; buf: string; ver: number; ops: Op[]; by: By; h?: number }
+export interface EditsMsg { t: 'edits'; buf: string; ver: number; ops: Op[]; by: By; undo?: Undo & { ofCid?: string | null }; h?: number }
 export interface SelOutMsg { t: 'sel'; buf: string; by: By; ranges: unknown[] }
 export interface EchoMsg { t: 'msg'; text: string; level: string }
 export interface DisplayMsg { t: 'display'; buf: string; how: string }

@@ -15,7 +15,20 @@ pub use windows::*;
 /// A remote edwind: `ssh://DEST/SOCKET`, where DEST is an ssh destination.
 pub const SSH_PREFIX: &str = "ssh://";
 
-fn ssh_command(spec: &str, default: &str) -> Result<std::process::Command, String> {
+/// EDWIN_SSH may name a launcher such as `wsl.exe ssh` followed by SSH options.
+pub fn ssh_launcher() -> (String, Vec<String>, Vec<String>) {
+    let setting = std::env::var("EDWIN_SSH").unwrap_or_default();
+    let mut words = setting.split_ascii_whitespace().peekable();
+    let program = words
+        .next()
+        .unwrap_or(if cfg!(windows) { "ssh.exe" } else { "ssh" });
+    let launcher = std::iter::from_fn(|| words.next_if(|word| !word.starts_with('-')))
+        .map(str::to_owned)
+        .collect();
+    (program.to_owned(), launcher, words.map(str::to_owned).collect())
+}
+
+fn ssh_command(spec: &str) -> Result<std::process::Command, String> {
     let Some(i) = spec.find('/') else {
         return Err(format!(
             "{SSH_PREFIX}{spec} names no socket: say HOST:/PATH"
@@ -25,9 +38,7 @@ fn ssh_command(spec: &str, default: &str) -> Result<std::process::Command, Strin
     if dest.is_empty() {
         return Err("no host in the ssh:// address".into());
     }
-    let setting = std::env::var("EDWIN_SSH").unwrap_or_default();
-    let mut words = setting.split_ascii_whitespace().peekable();
-    let program = words.next().unwrap_or(default);
+    let (program, launcher, options) = ssh_launcher();
     // Rust runs batch files through cmd.exe, not as direct children.
     if cfg!(windows)
         && std::path::Path::new(program.trim_end_matches('.'))
@@ -38,13 +49,10 @@ fn ssh_command(spec: &str, default: &str) -> Result<std::process::Command, Strin
         return Err("EDWIN_SSH must name an executable, not a batch file".into());
     }
     let mut cmd = std::process::Command::new(program);
-    // Positional launcher words go first (`wsl.exe ssh`), then BatchMode before
-    // any SSH option: OpenSSH keeps the first value it sees for an option.
-    while let Some(word) = words.next_if(|word| !word.starts_with('-')) {
-        cmd.arg(word);
-    }
-    cmd.args(["-o", "BatchMode=yes"])
-        .args(words)
+    // OpenSSH keeps the first value it sees for an option.
+    cmd.args(launcher)
+        .args(["-o", "BatchMode=yes"])
+        .args(options)
         .args(["-o", "ConnectTimeout=10", "-W", socket, "--"])
         .arg(format!("{SSH_PREFIX}{dest}"));
     Ok(cmd)

@@ -362,6 +362,10 @@ CMD('switch-to-buffer', 'BSwitch to buffer: ', 'BUFFER-OR-NAME', 'Display BUFFER
 CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffer.', ([n]) => {
   const b = Ed.toBuffer(n === undefined ? false : n);
   if (b.minibuf) return false;
+  if (b.brainBody || b.brainNote) {
+    if (b.saving) return signal('user-error', `${b.name}: Brain save in progress; not killing buffer`);
+    if (b.modified) return signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
+  }
   if (E.buffers.includes(b)) { const save = E.current; E.current = b; try { Ed.runHookSafely('kill-buffer-hook', []); } finally { E.current = save === b ? b : save; } }
   E.buffers = E.buffers.filter(x => x !== b);
   if (!E.buffers.length) Ed.getBufferCreate('*scratch*');
@@ -529,7 +533,9 @@ CMD('universal-argument', '', '', 'Begin a numeric argument for the next command
 });
 CMD('keyboard-quit', '', '', 'Cancel the current operation and deactivate the mark.', () => { cur().markActive = false; E.pendingKeys = ''; signal('quit'); });
 CMD('undo', '', '', 'Undo the last change.', () => { Ed.undoStep(cur()); Ed.message('Undo'); return false; });
-CMD('undo-redo', '', '', 'Redo the last change that was undone.', () => { Ed.redoStep(cur()); Ed.message('Redo'); return false; });
+CMD('undo-redo', 'P', '&optional BRANCH', 'Redo along the preferred branch. With a numeric argument, choose that child (1 = oldest).', ([branch]) => {
+  Ed.redoStep(cur(), branch === undefined || branch === false ? undefined : Ed.prefixNumeric(branch)); Ed.message('Redo'); return false;
+});
 CMD('ding', '', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
 D('message', 'FORMAT . ARGS', 'Show a formatted message in the echo area and log it in *Messages* (~a ~s or %s %d).', ([f, ...a]) => { if (f === false) { E.echo = ''; return false; } const s = L.S.fmt(str(f), a); Ed.message(s); return s; });
 D('beep', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
@@ -754,7 +760,7 @@ CMD('indent-region', '*r', 'START END', 'Indent each line in the region: as Lisp
 /* ---------- help ---------- */
 function helpBuffer(text: string) {
   const h = Ed.getBufferCreate('*Help*'); h.mode = 'special-mode'; h.readOnly = true;
-  h.text = text; h.pt = 0; h.mark = null; h.modified = false; h.undo = [];
+  h.text = text; h.pt = 0; h.mark = null; h.modified = false; Ed.clearUndo(h);
   Ed.popToBuffer(h, true);
   Ed.message('Type q to close');
 }
@@ -843,16 +849,18 @@ CMD('view-messages', '', '', 'Show the *Messages* buffer.', () => { Ed.setWindow
 /* hooks.visited(b, name, fresh) lets stack.ts keep recentf and restore the saved place (save-place). */
 /* With a file system (host.files) a buffer's file is the absolute path; its name is the name as given. */
 const fileOf = (name: string) => (host.files && host.files.resolve ? host.files.resolve(name) : name);
-const fileLabel = (f: string) => (host.files && host.files.label ? host.files.label(f) : f);
+const fileLabel = (f: string) => (!Ed.hooks.remoteFiles?.isPath(f) && host.files?.label ? host.files.label(f) : f);
 Ed.fileLabel = fileLabel;
 /* A buffer visiting the same file under another name (a symbolic link): with host.files.truename, the buffer
    already open is the one visited, as Emacs's find-file-existing-other-name does. */
 function sameFile(file: string) {
   if (!host.files || !host.files.truename) return null;
   const t = host.files.truename(file);
-  return E.buffers.find(b => b.file && !b.shared && host.files!.truename(b.file) === t) || null;
+  return E.buffers.find(b => b.file && !b.shared && !Ed.hooks.remoteFiles?.isPath(b.file) && host.files!.truename(b.file) === t) || null;
 }
 function visit(name: string) {
+  const remote = Ed.hooks.remoteFiles;
+  if (remote?.isPath(name)) return remote.visit(name);
   /* In served mode files are edwind's buffers: the protocol client opens the replica (sync.ts). */
   if (Ed.hooks.visit) return Ed.hooks.visit(name);
   const file = fileOf(name);
@@ -862,8 +870,9 @@ function visit(name: string) {
   try { stamp = diskStamp(file); content = Ed.Store.get(file) ?? (host.files ? null : shippedConfig(name)); }
   catch (e) { signal('file-error', `Cannot read ${name}: ${e && e.message ? e.message : e}`); }
   const b = Ed.getBufferCreate(Ed.getBuffer(name) ? L.call('generate-new-buffer-name', [name]) as string : name);
-  b.text = content ?? ''; b.pt = 0; b.file = file; b.mode = Ed.modeFor(name); b.modified = false; b.undo = [];
+  b.text = content ?? ''; b.pt = 0; b.file = file; b.mode = Ed.modeFor(name); Ed.clearUndo(b);
   noteDisk(b, stamp);
+  Ed.markSaved(b);
   if (Ed.hooks.visited) Ed.hooks.visited(b, file, true);
   Ed.setWindowBuffer(b);
   if (content === null) Ed.message('(New file)');
@@ -880,7 +889,7 @@ Ed.servedName = id => { const notes = String(L.get('notes-directory') || ''); re
    directory is shown as a listing; elsewhere the candidates are the recent files. */
 const readFileName = (prompt: string) => (Ed.hooks.readFileName && Ed.hooks.readFileName(prompt)) || Ed.readMini(prompt, '', () => (Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list()), { kind: 'file', annotate: Ed.annotateFile, listOrder: true });
 CMD('find-file', async () => [await readFileName('Find file: ')], 'FILENAME', 'Visit FILENAME, or list it when it is a directory (dired).', ([n]) => {
-  const name = str(n).trim();
+  const given = str(n), name = Ed.hooks.remoteFiles?.isPath(given) ? given : given.trim();
   if (!name) signal('user-error', 'No file name given');
   return (Ed.hooks.findDirectory && Ed.hooks.findDirectory(name)) || visit(name);
 });
@@ -924,56 +933,69 @@ D('visit-location', 'FILENAME LINE &optional COLUMN UNIT', 'Visit FILENAME and p
   return r && typeof (r as Promise<SchemeValue>).then === 'function' ? (r as Promise<SchemeValue>).then(place) : place(r);
 });
 /* Whether a location's file is gone, asked before it is visited so that a step to it is refused with no buffer
-   made. A file edwind opens is not asked: in a served page every visit goes to edwind, and in the desktop program
-   attached to edwind so does a path under the notes directory (hooks.servedPath), whose file is on edwind's
-   machine. Elsewhere the desktop program asks its file system, a page its store. */
-D('location-missing?', 'FILENAME', 'True when FILENAME is known to be absent; #f for a file edwind opens, which is not asked here.', ([n]) => {
+   made. A file edwind or SSH opens is not asked: its existence is not known synchronously on this machine.
+   Elsewhere the desktop program asks its file system, a page its store. */
+D('location-missing?', 'FILENAME', 'True when FILENAME is known to be absent; #f for files opened by edwind or SSH.', ([n]) => {
   const name = str(n);
+  if (Ed.hooks.remoteFiles?.isPath(name)) return false;
   if (Ed.hooks.visit && (!host.files || (Ed.hooks.servedPath && Ed.hooks.servedPath(name)))) return false;
   return bool(host.files ? !host.files.exists(name) : Ed.Store.get(name) === null);
 });
 L.defvar('require-final-newline', false, 'When true, saving a file adds a newline at its end if it has none (the terminal program sets it, as Vim does).');
 function writeTo(b: EdBuffer, given: string) {
-  const name = fileOf(given);
-  if (name === b.file && superseded(b)) askSupersession(b);
+  const remote = Ed.hooks.remoteFiles, ssh = remote?.isPath(given) ? remote : null;
+  const name = ssh ? given : fileOf(given);
+  if (!ssh && name === b.file && superseded(b)) askSupersession(b);
   if (truthy(L.get('require-final-newline')) && b.rope.length && b.rope.charCodeAt(b.rope.length - 1) !== 10) {
     const pt = b.pt; b.pt = b.rope.length; Ed.insertText(b, '\n'); b.pt = Math.min(pt, b.rope.length);
   }
-  let ok;
+  if (ssh) return ssh.save(b, name).then(saved => {
+    if (b.file === name) b.disk = undefined;
+    return saved;
+  });
+  let ok: boolean;
   try { ok = Ed.Store.set(name, b.text); }
-  catch (e) { signal('file-error', `Cannot write ${name}: ${e && e.message ? e.message : e}`); }
+  catch (e) { return signal('file-error', `Cannot write ${name}: ${e && e.message ? e.message : e}`); }
   b.file = name; Ed.markSaved(b); noteDisk(b);
   if (Ed.hooks.wrote) Ed.hooks.wrote(b, name);
   Ed.message(ok ? `Wrote ${fileLabel(name)}` : `Wrote ${name} (kept for this session only: browser storage is unavailable)`);
 }
-CMD('save-buffer', async () => (cur().file || cur().brainNote ? [] : [await Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list())]),
+CMD('save-buffer', async () => (cur().file || cur().brainNote || cur().brainBody ? [] : [await (Ed.hooks.readFileName?.('File to save in: ') ||
+  Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))]),
   '&optional FILENAME', 'Save the current buffer. A buffer without a save target asks for a file name.', ([n]) => {
     const b = cur();
+    if (b.brainBody) {
+      if (n !== undefined) signal('user-error', 'A Brain body cannot be saved as a file');
+      return b.brainBody.save();
+    }
     if (b.brainNote) {
       if (n !== undefined) signal('user-error', 'A brain note cannot be saved as a file');
       return Brain.saveNote(b);
     }
     if (b.shared && Ed.hooks.saveShared) return Ed.hooks.saveShared(b);
     if (b.file && !b.modified && n === undefined) { Ed.message('(No changes need to be saved)'); return false; }
-    writeTo(b, n === undefined ? b.file! : str(n)); return false;
+    return writeTo(b, n === undefined ? b.file! : str(n)) ?? false;
   });
-CMD('write-file', 'FWrite file: ', 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
+CMD('write-file', async () => [await readFileName('Write file: ')], 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
   const b = cur();
+  if (b.brainBody) signal('user-error', 'A Brain body cannot be saved as a file');
   if (b.brainNote) signal('user-error', 'A brain note cannot be saved as a file');
-  writeTo(b, str(n));
-  if (!Ed.getBuffer(n as string) && !b.name.startsWith('*')) b.name = n as string;
-  const m = Ed.modeFor(n as string); if (m !== 'fundamental-mode' && m !== b.mode) { b.mode = m; turnOnVisitedMode(b); }
-  return false;
+  const name = str(n);
+  const finish = () => {
+    if (!Ed.getBuffer(name) && !b.name.startsWith('*')) b.name = name;
+    const mode = Ed.modeFor(name);
+    if (mode !== 'fundamental-mode' && mode !== b.mode) { b.mode = mode; turnOnVisitedMode(b); }
+    return false;
+  };
+  const r = writeTo(b, name);
+  return r instanceof Promise ? r.then(() => E.buffers.includes(b) && b.file === name ? finish() : false) : finish();
 });
-/* With a file system, anything there (a directory too, as in Emacs); in a page, a saved file. */
-D('file-exists-p', 'FILENAME', 'Non-nil if FILENAME exists: a file or a directory in the desktop program, a saved file in a page.', ([n]) => bool(host.files ? host.files.exists(str(n)) : Ed.Store.get(str(n)) !== null));
-D('delete-file', 'FILENAME', 'Remove FILENAME from this browser’s storage.', ([n]) => { Ed.Store.del(str(n)); return false; });
-D('directory-files', '&rest IGNORED', 'Names of all saved files.', () => listOf(Ed.Store.list()));
+
 /* The lines a save would change in the visited file (Rope.changedLines of the file's text and the buffer's),
    which ws-butler trims (scm/prog.scm). Read from the store, so the file as it is now, not as it was visited. */
-D('buffer-changed-lines', '', 'The lines of the current buffer that differ from its visited file, as a list of (FIRST . LAST) line numbers, ascending; every line when the file does not exist yet; #f for a buffer with no file, one edwind saves, or a file that cannot be read.', () => {
+D('buffer-changed-lines', '', 'The lines of the current buffer that differ from its visited file, as a list of (FIRST . LAST) line numbers, ascending; every line when the file does not exist yet; #f for a buffer with no file, one on another machine, or a file that cannot be read.', () => {
   const b = cur();
-  if (!b.file || b.shared) return false;
+  if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) return false;
   let old: string | null;
   try { old = Ed.Store.get(b.file); } catch (e) { return false; }
   /* The desktop program reads null for a file it cannot read (not UTF-8, no permission) as for one that is absent. */
@@ -1000,6 +1022,22 @@ D('delete-trailing-blanks', 'RANGES', 'Delete the spaces and tabs at the end of 
   if (ops.length) { Ed.applyOps(b, ops); b.modified = true; }
   return false;
 });
+D('file-exists-p', 'FILENAME', 'Non-nil if FILENAME exists. An SSH path returns an asynchronous result.', ([n]) => {
+  const name = str(n), remote = Ed.hooks.remoteFiles;
+  return remote?.isPath(name) ? remote.exists(name).then(bool) : bool(host.files ? host.files.exists(name) : Ed.Store.get(name) !== null);
+});
+D('delete-file', 'FILENAME', 'Remove FILENAME.', ([n]) => {
+  const name = str(n), remote = Ed.hooks.remoteFiles;
+  if (remote?.isPath(name)) return remote.remove(name, false).then(() => false);
+  Ed.Store.del(name); return false;
+});
+D('directory-files', '&rest ARGS', 'Names in an SSH directory, or all local saved files.', ([dir]) => {
+  const remote = Ed.hooks.remoteFiles;
+  if (typeof dir === 'string' && remote?.isPath(dir)) return remote.list(dir).then(r => listOf(r.entries.map(e => e.name).sort()));
+  return listOf(Ed.Store.list());
+});
+D('%after-file-save', 'RESULT THEN', 'Call THEN after RESULT completes (internal).', ([r, then]) =>
+  r instanceof Promise ? r.then(() => L.apply(then, [])) : L.apply(then, []));
 
 /* ---------- leaving Edwin (DT1) ----------
    A host that runs Edwin as a program sets hooks.killEmacs(code), which ends it with exit status CODE, and
@@ -1008,11 +1046,20 @@ D('delete-trailing-blanks', 'RANGES', 'Delete the spaces and tabs at the end of 
 const LEAVE_PAGE = 'Edwin runs inside this page; close the tab to quit. Unsaved buffers are lost.';
 const exitCode = (a: SchemeValue) => (a === undefined || a === false || a === NIL ? 0 : a === true ? 1 : num(a) & 255);
 const modifiedFiles = () => E.buffers.filter(b => b.file && b.modified);
+function saveFrom(b: EdBuffer) {
+  const was = E.current; E.current = b;
+  try { return L.call('save-buffer', []); } finally { E.current = was; }
+}
+function guardBrainDraftsOnExit() {
+  const b = E.buffers.find(b => (b.brainBody || b.brainNote) && (b.saving || b.modified));
+  if (b) signal('user-error', `${b.name}: ${b.saving ? 'Brain save in progress' : 'unsaved Brain draft'}; not exiting`);
+}
 D('can-kill-emacs?', '', 'True when this host runs Edwin as a program that kill-emacs can end (the desktop shell); #f in a page.', () => bool(Ed.hooks.killEmacs));
 D('display-graphic-p', '&optional FRAME', 'True unless the selected frame is drawn on a character terminal.', () => bool(!(E.frame && E.frame.backend && E.frame.backend.tty)));
 D('modified-file-buffers', '', 'The buffers that visit a file and have unsaved changes.', () => listOf(modifiedFiles()));
 CMD('kill-emacs', '', '&optional ARG', 'End the program with exit status ARG (0 when absent, 1 for #t), dropping unsaved changes.', ([a]) => {
   if (!Ed.hooks.killEmacs) { Ed.message(LEAVE_PAGE); return false; }
+  guardBrainDraftsOnExit();
   Ed.hooks.killEmacs(exitCode(a)); return false;
 });
 CMD('suspend-frame', '', '', 'Stop the program until the shell resumes it (C-z in a terminal, then fg).', () => {
@@ -1023,6 +1070,7 @@ CMD('suspend-frame', '', '', 'Stop the program until the shell resumes it (C-z i
    With a prefix argument every changed file is saved without asking. */
 CMD('save-buffers-kill-terminal', async () => {
   if (!Ed.hooks.killEmacs) return [false];
+  guardBrainDraftsOnExit();
   const all = E.prefixArg !== null && E.prefixArg !== undefined;
   for (const b of modifiedFiles()) {
     let save = all;
@@ -1030,11 +1078,11 @@ CMD('save-buffers-kill-terminal', async () => {
       const ch = L.chr(await Ed.readChar(`Save file ${b.file}? (y, n, ! or q) `));
       if (ch === 'y' || ch === 'Y' || ch === ' ') { save = true; break; }
       if (ch === 'n' || ch === 'N') break;
-      if (ch === '!') { save = true; for (const x of modifiedFiles()) if (x !== b) { const was = E.current; E.current = x; try { L.call('save-buffer', []); } finally { E.current = was; } } break; }
+      if (ch === '!') { for (const x of modifiedFiles()) await saveFrom(x); break; }
       if (ch === 'q' || ch === 'Q') return [false];
       Ed.ding();
     }
-    if (save) { const was = E.current; E.current = b; try { L.call('save-buffer', []); } finally { E.current = was; } }
+    if (save) await saveFrom(b);
   }
   if (modifiedFiles().length) {
     const v = (await Ed.readMini('Modified buffers exist; exit anyway? (yes or no) ', '')).trim();
@@ -1043,7 +1091,7 @@ CMD('save-buffers-kill-terminal', async () => {
   return [true];
 }, '&optional GO', 'Offer to save each changed file, then end the program (C-x C-c). In a page it says how to leave.', ([go]) => {
   if (!Ed.hooks.killEmacs) { Ed.message(LEAVE_PAGE); return false; }
-  if (truthy(go)) Ed.hooks.killEmacs(0);
+  if (truthy(go)) { guardBrainDraftsOnExit(); Ed.hooks.killEmacs(0); }
   return false;
 });
 /* ---------- consult-style commands: pick from a live list with preview ---------- */
@@ -1339,10 +1387,9 @@ D('minor-mode-active-p', 'mode [buffer]', '#t if minor MODE is on in BUFFER.', (
    an unmodified buffer whose file has another stamp reads it again through the line diff (Ed.applyLineDiff, by
    origin disk), so point, the other windows' points and the marks stay on their lines, and the revert is one undo
    step. A modified buffer is left as it is; saving it over a file that changed since asks first. Never looked at:
-   edwind's buffers (b.shared: edwind follows their files itself, server/watch.mts), any buffer of a --private
-   session (host.private), and files under the system's temporary directory (host.files.temp: sops's decrypted
-   copies). The poll is armed by the first buffer it has to look at, not at boot: the startup snapshot holds the
-   boot. */
+   SSH files, edwind's buffers (b.shared: edwind follows their files itself, server/watch.mts), any buffer of a
+   --private session (host.private), and files under the system's temporary directory (host.files.temp: sops's
+   decrypted copies). The first buffer to follow arms the poll, not boot: the startup snapshot holds the boot. */
 async function yesOrNo(prompt: string) {
   for (;;) {
     const ch = L.chr(await Ed.readChar(prompt + ' (y or n) '));
@@ -1358,14 +1405,16 @@ function underTemp(file: string) {
 }
 /* Auto-revert looks at PATH, a file or a directory: the desktop program's, outside a --private session and the
    temporary directory. */
-function looksAt(path: string) { const f = host.files; return !!f && !!f.stamp && !host.private && !underTemp(path); }
+function looksAt(path: string) {
+  return !!host.files?.stamp && !host.private && !Ed.hooks.remoteFiles?.isPath(path) && !underTemp(path);
+}
 Ed.looksAt = looksAt;
 function diskStamp(file: string) { return looksAt(file) ? host.files!.stamp!(file) : undefined; }
 Ed.diskStamp = diskStamp;
 /* A reader takes the stamp before it reads (STAMP): a write in between then leaves the buffer an older stamp
    than its text, and the next look reads the file again, rather than a newer stamp on older text. */
 function noteDisk(b: EdBuffer, stamp?: string | null) {
-  const s = !b.file || b.shared ? undefined : stamp !== undefined ? stamp : diskStamp(b.file);
+  const s = !b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file) ? undefined : stamp !== undefined ? stamp : diskStamp(b.file);
   if (s === undefined) { b.disk = undefined; return; }
   b.disk = { stamp: s };
   armPoll();
@@ -1374,8 +1423,8 @@ Ed.noteDisk = noteDisk;
 /* The file changed on disk since B read or wrote it, and no save over this version was allowed. A file gone
    since is no change: saving makes it again. */
 function superseded(b: EdBuffer) {
-  if (!b.disk) return false;
-  const now = host.files!.stamp!(b.file!);
+  if (!b.disk || !b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) return false;
+  const now = host.files!.stamp!(b.file);
   return now !== null && now !== b.disk.stamp && now !== b.disk.ok;
 }
 L.defvar('auto-revert-interval', 5, 'Seconds between global-auto-revert-mode\'s looks at the visited files; read when the look is armed (the mode turned on, or the first file visited).');
@@ -1404,7 +1453,7 @@ function autoRevert() {
     /* A buffer that is not a file's and follows by a look of its own (a dired listing): true when it is read
        again. */
     if (b.autoRevert) { looked = true; if (b.autoRevert(b)) n++; continue; }
-    if (!b.disk) continue;
+    if (!b.disk || !b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) continue;
     looked = true;
     if (b.modified || b.pendingUndo || (Ed.hooks.inSession && Ed.hooks.inSession(b))) continue;
     let now: string | null, text: string | null = null;
@@ -1418,8 +1467,12 @@ function autoRevert() {
     try { text = Ed.Store.get(b.file!); } catch (e) { /* below */ }
     if (text === null) { b.disk.seen = now; continue; }
     if (text !== b.text) {
-      b.undo.push(Ed.snap(b)); b.redo = [];
-      Ed.applyLineDiff(b, text, 'disk');
+      const before = Ed.snap(b), pin = b.pin;
+      b.pin = Math.min(pin, before.ver);
+      try {
+        Ed.applyLineDiff(b, text, 'disk');
+        Ed.recordUndo(b, before, false);
+      } finally { b.pin = pin; }
       Ed.markSaved(b);
       Ed.message(`Reverted ${fileLabel(b.file!)}`);
       n++;
@@ -1635,7 +1688,7 @@ CMD('reset-config', '', '', 'Restore the shipped emacs.scm, evil.scm and init.sc
     if (orig === null) continue;
     if (!host.files) Ed.Store.del(name);
     const b = Ed.getBuffer(name);
-    if (b) { b.text = orig; b.pt = 0; b.modified = false; b.undo = []; b.redo = []; }
+    if (b) { b.text = orig; b.pt = 0; b.modified = false; Ed.clearUndo(b); }
     evalText(orig);
   }
   Ed.message('Restored the shipped configuration'); return false;

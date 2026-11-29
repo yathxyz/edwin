@@ -696,7 +696,7 @@ impl Pipe {
     }
 
     fn ssh(spec: &str) -> Result<Self, String> {
-        Self::spawn_ssh(super::ssh_command(spec, "ssh.exe")?)
+        Self::spawn_ssh(super::ssh_command(spec)?)
     }
 
     fn spawn_ssh(mut cmd: Command) -> Result<Self, String> {

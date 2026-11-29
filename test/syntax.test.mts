@@ -128,7 +128,7 @@ test('a log that no longer reaches the tree\'s version gives a whole parse; so d
   host.syntax = syntax; reset();
   const b = fresh('log', 'a = 1\n'.repeat(100));
   const first = tree(b);
-  Ed.replaceText(b, 0, 1, 'b'); Ed.forgetLog(b);
+  Ed.replaceText(b, 0, 1, 'b'); Ed.clearEditLog(b);
   const second = tree(b);
   assert.notEqual(second, first); assert.equal(calls.parse, 2); assert.equal(trees.has(first), false, 'the old tree is freed');
   // Past 512 edits the log is trimmed from the front, past the tree's version.
@@ -167,20 +167,30 @@ test('fast-check: edits, undo, whole-text replacement and forgotten logs keep th
   );
   fc.assert(fc.property(fc.array(step, { maxLength: 60 }), fc.string({ maxLength: 40 }), (steps: Edwin[], start: string) => {
     const b = fresh('prop', start);
+    Ed.clearUndo(b);
     tree(b);
-    const snaps: Edwin[] = [];
+    let undo = 0;
     for (const s of steps) {
       const len = b.rope.length;
       if (s.t === 'edit') {
         const at = s.at % (len + 1);
-        snaps.push(Ed.snap(b));
+        const before = Ed.snap(b);
         Ed.replaceText(b, at, Math.min(len, at + s.del), s.ins.join(''));
-      } else if (s.t === 'undo' && snaps.length) {
-        b.undo.push(snaps.pop()); Ed.undoStep(b);
+        if (b.ver !== before.ver) {
+          Ed.recordUndo(b, before, false);
+          undo++;
+        }
+      } else if (s.t === 'undo' && undo > 0) {
+        Ed.undoStep(b); undo--;
       } else if (s.t === 'whole') {
+        const before = Ed.snap(b);
         b.text = b.rope.toString().split('').reverse().join('');
+        if (b.ver !== before.ver) {
+          Ed.recordUndo(b, before, false);
+          undo++;
+        }
       } else if (s.t === 'forget') {
-        Ed.forgetLog(b); snaps.length = 0;   // undo cannot reach back past a forgotten log
+        Ed.clearEditLog(b); Ed.clearUndo(b); undo = 0;
       } else tree(b);
     }
     tree(b);

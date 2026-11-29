@@ -1,0 +1,101 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { EditClient, makeDir, startEdwind, stopEdwind } from './edit-client.mts';
+import type { EdwindChild } from './edit-client.mts';
+import type { JournalHeader, JournalLine } from '../server/journal.mts';
+
+async function waitForFile(file: string, child: EdwindChild): Promise<void> {
+  const deadline = Date.now() + 15000;
+  while (!fs.existsSync(file)) {
+    assert.ok(child.exitCode === null && !child.signalCode && Date.now() < deadline, `compaction did not reach its gate:\n${child.logs}`);
+    await delay(10);
+  }
+}
+
+test('compaction keeps acknowledging writes, moves and anchors while staging and recovers them after a crash', { timeout: 60000 }, async () => {
+  const dir = makeDir();
+  const from = '~/before.md', to = '~/after.md', source = path.join(dir.dirs.home, 'before.md');
+  const initial = 'A😀β line\n', anchorPos = initial.indexOf('β');
+  const journalDir = path.join(dir.dirs.state, 'buffers');
+  const ready = path.join(journalDir, '.compact-ready'), release = path.join(journalDir, '.compact-release');
+  const seeded = 10002, old = Date.now() - 2 * 24 * 60 * 60 * 1000;
+  let child: EdwindChild | undefined, client: EditClient | undefined;
+  const connect = async (): Promise<EditClient> => {
+    const c = new EditClient(dir.cfg.socket, { kind: 'frame' });
+    client = c;
+    await c.connect(); assert.equal((await c.hello()).t, 'welcome');
+    return c;
+  };
+  try {
+    fs.writeFileSync(source, initial);
+    child = await startEdwind(dir);
+    const first = await connect();
+    assert.equal((await first.open(from)).text, initial);
+    assert.deepEqual((await first.call('anchor-add', [from, anchorPos, 'prefix', 'prefix'])).value, { id: 'prefix', pos: anchorPos });
+    first.close(); await stopEdwind(child);
+
+    const name = fs.readdirSync(journalDir).find(f => /^[a-f0-9]+\.jsonl$/.test(f));
+    assert.ok(name);
+    const file = path.join(journalDir, name);
+    const lines = Array.from({ length: seeded }, (_, i) => JSON.stringify({
+      t: 'b', ver: i + 1, cid: null, seq: null, by: { kind: 'server' }, ops: [[0, '', 'x']], at: old + i,
+    }) + '\n');
+    fs.appendFileSync(file, lines.join(''));
+    const oldHead = 'x'.repeat(seeded) + initial;
+
+    child = await startEdwind(dir, { env: { EDWIND_FAULT: 'hold-compact' } });
+    const during = await connect();
+    assert.equal((await during.open(from)).text, oldHead);
+    const rid = during.newRid();
+    during.send({ t: 'save', rid, buf: from });
+    await waitForFile(ready, child); // The exact durable prefix is captured; the worker has yet to read it.
+    const headerBefore = fs.readFileSync(file, 'utf8').split('\n', 1)[0];
+    const insert = '𐐷new ';
+    const ack = await during.edit(from, seeded, [[0, '', insert]], { g: 'while-compacting' });
+    assert.equal(ack.t, 'ack'); assert.equal(ack.ver, seeded + 1);
+    assert.equal((await during.call('rename-file', [{ src: from, dst: to }])).t, 'result');
+    const tailPos = seeded + anchorPos + insert.length + 1;
+    assert.deepEqual((await during.call('anchor-add', [to, tailPos, 'tail', 'tail'])).value, { id: 'tail', pos: tailPos });
+    assert.ok(!during.queue.some(m => m.rid === rid), 'the save is still waiting for compaction');
+    const beforeCutover = fs.readFileSync(file, 'utf8');
+    assert.ok(beforeCutover.startsWith(headerBefore + '\n'), 'the original journal is still active');
+    assert.ok(beforeCutover.includes(insert), 'the acknowledged edit is on disk before staging resumes');
+
+    fs.writeFileSync(release, '');
+    const saved = await during.next(m => m.rid === rid);
+    assert.equal(saved.t, 'result', JSON.stringify(saved));
+    assert.equal(saved.value.saved, true);
+    during.seqs.set(to, ack.seq); // Sequence numbers follow the buffer incarnation, not the old path.
+    const after = await during.edit(to, seeded + 1, [[0, '', '>']]);
+    assert.equal(after.t, 'ack'); assert.equal(after.ver, seeded + 2);
+    const records = fs.readFileSync(file, 'utf8').trimEnd().split('\n').map(l => JSON.parse(l)) as [JournalHeader, ...JournalLine[]];
+    const [header, ...body] = records;
+    assert.equal(header.base.ver, 2, 'compaction actually advanced the durable base');
+    assert.equal(header.id, from, 'the worker used the metadata at the captured prefix');
+    assert.deepEqual(body.filter(l => l.t === 'mv').map(l => l.id), [to], 'the durable rename crossed cutover');
+    const prefix = body.find(l => l.t === 'a');
+    assert.equal(prefix?.ver, seeded, 'the durable head checkpoint is current at the captured prefix');
+    assert.equal(prefix?.anchors[0]?.pos, anchorPos + seeded);
+    const edits = body.filter(l => l.t === 'b').filter(l => l.ver > seeded);
+    assert.deepEqual(edits.map(l => l.ver), [seeded + 1, seeded + 2]);
+    assert.equal(edits[0]?.undo?.g, 'while-compacting');
+
+    await stopEdwind(child, 'SIGKILL'); during.close();
+    child = await startEdwind(dir);
+    const reopened = await connect(), loaded = await reopened.open(to);
+    assert.equal(loaded.text, '>' + insert + oldHead);
+    assert.equal(loaded.ver, seeded + 2);
+    assert.equal(loaded.meta?.readOnly, false);
+    assert.deepEqual(loaded.meta?.anchors, [
+      { id: 'prefix', pos: tailPos, label: 'prefix' }, { id: 'tail', pos: tailPos + 1, label: 'tail' },
+    ]);
+    assert.equal((await reopened.open(from)).moved, to);
+  } finally {
+    client?.close();
+    if (child) await stopEdwind(child, 'SIGKILL');
+    fs.rmSync(dir.root, { recursive: true, force: true });
+  }
+});

@@ -68,7 +68,7 @@ function message(opts: VcMessageOptions): Promise<string | null> {
   if (typeof text !== 'string' || typeof comment !== 'string' || !comment) signal('error', 'Vc.message: TEXT is a string and COMMENT a non-empty one');
   if (Ed.getBuffer(name)) signal('user-error', `${name} is already open: finish (C-c C-c) or abort (C-c C-k) the message there first`);
   const b = Ed.getBufferCreate(name);
-  b.text = text; b.pt = 0; b.modified = false; b.undo = []; b.redo = [];
+  b.text = text; b.pt = 0; b.modified = false; Ed.clearUndo(b);
   /* A signal from the mode's hooks (a broken vc-message-mode-hook in init.scm) leaves no buffer behind: a
      leftover one, with no message waiting, would refuse every later message under its name. */
   try { Ed.switchMajorMode(b, 'vc-message-mode'); }
@@ -229,7 +229,7 @@ const isDirEntry = (e: EdFileEntry | null) => !!e && (e.kind === 'dir' || e.kind
    where the host has no file tree (a web frame, edwind). Read from the file system: no process runs, so nothing
    in the repository can run either. */
 function repo(dir: string, only?: 'git'): VcRepo | null {
-  if (typeof dir !== 'string' || !dir.startsWith('/') || !(Ed.host.files && Ed.host.files.tree)) return null;
+  if (typeof dir !== 'string' || !dir.startsWith('/') || H.remoteFiles?.isPath(dir) || !(Ed.host.files && Ed.host.files.tree)) return null;
   for (let d = dir.replace(/\/+$/, '') || '/'; ; d = parentOf(d)) {
     if (only !== 'git' && isDirEntry(entryOf(inDir(d, '.jj')))) return { vcs: 'jj', root: d };
     const g = entryOf(inDir(d, '.git'));
@@ -255,7 +255,7 @@ function log(text: string, by: object | null = null, over = 0) {
     const nl = b.rope.indexOf('\n', b.rope.length - LOG_MAX);
     Ed.editText(b, 0, nl < 0 ? b.rope.length - LOG_MAX : nl + 1, '');
   }
-  b.modified = false; b.undo = []; b.redo = [];
+  b.modified = false; Ed.clearUndo(b);
 }
 function ending(x: EdProcExit) {
   if (x.error) return `stopped: ${x.error}`;
@@ -508,6 +508,7 @@ function checkStart(r: VcRepo, args: string[]) {
   if (why) signal('process-error', why);
   if (!r || (r.vcs !== 'git' && r.vcs !== 'jj')) signal('process-error', 'Vc runs git and jj only');
   if (typeof r.root !== 'string' || !r.root.startsWith('/')) signal('process-error', 'Vc needs the repository\'s root, an absolute path');
+  if (H.remoteFiles?.isPath(r.root)) signal('process-error', 'Local version control cannot run in an SSH directory');
   if (!Array.isArray(args) || !args.length || args.some(a => typeof a !== 'string')) signal('process-error', 'Vc needs a subcommand and its arguments, as strings');
   /* (a name of git's shape that is no builtin would be looked up as the repository's alias.NAME: start empties
      that alias, so it runs nothing; jj's aliases are the user's own, a repository's settings being refused) */
@@ -646,7 +647,7 @@ async function run(r: VcRepo, args: string[], opts: VcRunOptions & { input?: str
 const shown = (s: string) => s.replace(/[\u0000-\u001f\u007f]/g, '?');
 async function offerSave(r: VcRepo, doing: string) {
   const under = r.root === '/' ? '/' : r.root + '/';
-  const bs = E.buffers.filter(b => b.file && b.modified && b.file.startsWith(under));
+  const bs = E.buffers.filter(b => b.file && b.modified && b.file.startsWith(under) && !H.remoteFiles?.isPath(b.file));
   if (!bs.length) return;
   const what = bs.length === 1 ? shown(bs[0].file!.slice(under.length)) : `${bs.length} changed buffers of ${shown(r.root)}`;
   if (!await Ed.yesOrNo(`Save ${what} before ${doing}?`)) return;

@@ -28,6 +28,47 @@ See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revis
 
 Native desktop Edwin can load trusted C and Rust modules at runtime. See [native modules](docs/modules.md).
 
+## Editing files over SSH
+
+In desktop Edwin, use `C-x C-f`, `SPC f f` or `:e` with `/ssh:host:/absolute/path` or
+`/ssh:user@host#2222:/absolute/path`. You can also pass the name to `edwin -nw`. This opens a file in
+your local editor; it does not require edwind on the other host. A path ending in `/` opens Dired, and
+`C-x C-f` offers names from the remote directory. To replace a prefilled local directory in that prompt,
+clear it or type a second `/` before `ssh:`. `SPC p g` searches the remote directory tree from a remote
+buffer (saved text, Python regular expressions); `SPC p f` completes remote filenames. Compile, shell
+commands, formatters, local version control and language servers do not run against SSH paths.
+
+Edwin uses the system OpenSSH client (`ssh.exe` on Windows) and the user's SSH config and agent.
+The remote system needs a POSIX login shell and `python3` (3.8 or later). Edwin sends a helper with
+each operation. Linux provides the ACL checks and atomic no-clobber renames; a host without the
+needed filesystem primitives refuses the affected operation. Accept the host key and arrange
+noninteractive authentication before opening files. OpenSSH runs with `BatchMode=yes`, no local
+controlling terminal on Unix, and `SSH_ASKPASS_REQUIRE=never` inherited by `ProxyJump`. Custom
+`ProxyCommand` launchers remain responsible for not prompting.
+On Unix, SSH reuses a private `ControlMaster` socket per destination and port, with a 60-second idle
+timeout. Edwin asks masters to exit when it retires their connections or shuts down. Windows uses
+the same `EDWIN_SSH`/`ssh.exe` route without multiplexing because Microsoft OpenSSH does not
+provide it. The file client is not available to browser frames or a client attached to a remote edwind.
+
+Reads show progress and `C-g` cancels the wait and stops the local SSH process. Remote project
+search stops on channel close and has a 30-second server-side deadline. File text is UTF-8, up to
+64 MiB of SSH output per read. `C-x C-s` or `:w` stages writes privately, preserves the target's owner,
+group, mode and access metadata or refuses the save, and syncs the replacement before reporting it
+saved. If the file changed or vanished, Edwin asks before replacing it; `M-x remote-check-file`
+checks without writing. Edwin saves to the same directory serialize. New files never overwrite a
+racing creation. For an existing file, an external writer that ignores the lock can still win the
+window between Edwin's final version check and rename; POSIX has no conditional replacement.
+
+A dropped connection leaves edits intact and marks the buffer. Save tries a fresh connection once;
+if the rename completed but its reply was lost, the retry asks before writing again.
+
+By default the first save in a visit creates a private backup beside the target (`name~`, or a
+versioned name if occupied). Each idle modified buffer auto-saves to its own private `#name.ID#`
+sibling without overwriting the original. Visit that sibling to recover the edits; a successful
+save removes only that buffer's recovery copy. `make-backup-files`, `auto-save-default`
+and `remote-auto-save-delay` control this behaviour. Scheme file operations on SSH paths are asynchronous:
+the command loop waits for a returned Promise, but a Scheme `begin` or `if` does not implicitly await it.
+
 ## TypeScript
 
 edwind (`server/*.mts`) and the suites (`test/*.mts`) are TypeScript that Node 24 runs as it is: Node strips
@@ -147,6 +188,43 @@ one directly. The agenda and capture keys are unchanged. CLI note creation uses 
 no tags by default, which leaves a note open to all Brain clients. The CLI's interactive `new`
 defaults and edwind's `noteTags` do not apply to `add note`.
 
+`M-x brain-status` opens the local CLI dashboard. It shows the signed-in identity, today's
+agenda (including overdue tasks), next and waiting tasks, recently changed notes, and recently
+done tasks. `TAB` folds the current section; `g` refreshes without losing folds or point on an
+item that is still visible. `?` opens the action menu; press a listed key to use it or `Esc` to
+dismiss it. The keys work in Evil Motion state and in Emacs. Evil Normal state retains its
+usual motions.
+
+| Key | Action |
+| --- | --- |
+| `x`, `t`, `p` | Mark done, change state, or set priority (`SPC` clears priority) |
+| `d`, `s` | Set due or scheduled date (`+3d`, `mon`, `2026-12-04`; blank clears) |
+| `:`, `e` | Change tags (`+tag -tag`) or edit title |
+| `b`, `RET` | Edit the body in a Markdown buffer (`C-x C-s` saves to Brain), or open the item |
+| `a`, `n` | Add a next task or a blank note |
+| `o`, `l` | Follow an outgoing link or list backlinks |
+| `u`, `q` | Undo the last write or quit the window |
+
+All actions are also `M-x brain-status-*` commands. The task-field keys apply the same change
+to every distinct task in the active region (or Evil Visual selection), skipping notes and
+headings. Reselect if a refresh changed which tasks the region covers. A refused write rolls
+back its row; a timeout or unusable reply leaves the outcome unknown, so Edwin rereads the item
+or lists. Check the result before retrying, especially after a creation: the retry may duplicate it.
+
+`u` can reverse ordinary task-field and held-body edits, but cannot delete creations, rewind
+recurrence, or erase completion history. Brain's note edit takes an expected revision. Its task
+edit takes only a merge base, so Edwin rereads each task immediately before saving its body or
+applying its inverse, and refuses if the revision or affected fields differ. This is **not atomic**:
+another client can still write between that read and the merge. A reported clash does not undo
+the server write or mark the draft saved. When Brain supplies the replaced body, Edwin shows it
+without replacing the draft. Dirty drafts and saves in progress block killing the draft or
+exiting Edwin.
+
+The CLI adapter exposes body editing for Brain-held notes, but not title or tag edits on
+notes. Use `RET` to visit a projected note's source file instead. The open and done queries
+read one page (up to 200 tasks each); the recent sections show up to 20 items each. If an
+installed CLI refuses a query, the section shows the error and keeps its previous rows.
+
 **Legacy transport.** Browser frames and desktop clients attached by SSH still use the daemon's
 existing `brain.readCredential`, `brain.taskCredential` and `brain.notesCredential` settings.
 SSH edwind supplies Scheme config and image entries; those must not start programs on the desktop.
@@ -196,12 +274,16 @@ fold hides a block opener and more than that much text after it, a window starti
 can highlight the following lines differently from one starting at the heading. Folding does not
 build a block index.
 
+## Buffer history
+
+See [Buffer history](docs/history.md) for branching undo and the daemon journal scrubber.
+
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `src/*.js` | the editor, in the order `index.html` loads it: `scheme` `runtime` `text` `editor-core` `editor-prims` `evil-core` `pool` `complete` `extras` `stack` `ai` `evil-ex` `org` `markdown` `dired` `brain` `agent-sessions` `agent-transcript` `agent-prompts` `proc` `vc` `vc-diff` `vc-git` `vc-jj` `compile` `lsp-rpc` `syntax` `editorconfig` `format` `lsp` `ot` `sync` `display` |
-| `scm/*.scm` | the shipped Scheme configuration, including `brain`, programming modes and language declarations (`prog`), the shared navigation list (`next-error`), and language server declarations (`lsp`); fetched by `index.html` and the console from `scm/` |
+| `src/*.js` | the editor, in [the page's script order](index.html) |
+| `scm/*.scm` | the shipped Scheme configuration, including `emacs`, `evil`, `org`, `ai`, `init`, `notes-syntax`, `address`, `markdown`, `babel`, `brain`, programming modes (`prog`), Lisp structural editing (`lispy`), the shared navigation list (`next-error`), and language server declarations (`lsp`); fetched by `index.html` and the console from `scm/` |
 | `index.html` | the page: styles and the script tags. It loads `src/*.js` and fetches `scm/*.scm` relative to itself, so serving this directory runs it, and a published copy keeps the `src/` and `scm/` paths |
 | `src/host-browser.ts`, `src/host-node.cts` | the host layer (R4.1): storage, the shipped Scheme, page attributes, suspend, clipboard, scheduling. The core reaches the page only through it and through frame objects |
 | `test/headless.mts` | loads and boots the editor in Node on `host-node.cts` (no page objects exist in the process) and drives it with keys |

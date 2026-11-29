@@ -17,7 +17,7 @@ const diff = (a: string, b: string, limit?: number): Op[] => (globalThis as unkn
 const apply = (t: string, ops: Op[]) => ops.reduce((s, [p, d, i]) => s.slice(0, p) + i + s.slice(p + d), t);
 /* One buffer for every case, so the runs do not pile up buffers. */
 const buf0 = Ed.getBufferCreate('linediff');
-function buffer(text: string) { buf0.text = text; buf0.pt = 0; buf0.mark = null; buf0.undo = []; buf0.redo = []; return buf0; }
+function buffer(text: string) { buf0.text = text; buf0.pt = 0; buf0.mark = null; Ed.clearUndo(buf0); return buf0; }
 const RUNS = { numRuns: Number(process.env.LINEDIFF_RUNS || 2000) };
 
 /* Texts from a few lines, so lines repeat as they do in code: empty lines, CR, an astral character. */
@@ -82,15 +82,19 @@ test('point and markers on an unchanged line stay on it, at the same column', ()
   }), RUNS);
 });
 
-test('a before marker moved past inserted lines goes back on undo', () => {
+test('a before marker follows its unchanged line through undo and redo', () => {
   const buf = buffer('a\nb\nc\n');
   const m = buf.marker(2, 'before');
-  buf.undo.push(Ed.snap(buf));
+  const before = Ed.snap(buf);
   Ed.applyLineDiff(buf, 'a\nnew\nb\nc\n');
+  Ed.recordUndo(buf, before, false);
   assert.equal(m.pos, 6);
   Ed.undoStep(buf);
   assert.equal(buf.text, 'a\nb\nc\n');
   assert.equal(m.pos, 2);
+  Ed.redoStep(buf);
+  assert.equal(buf.text, 'a\nnew\nb\nc\n');
+  assert.equal(m.pos, 6);
 });
 
 test('a whole-line edit is a line edit, a changed line is changed in its differing characters', () => {

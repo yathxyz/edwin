@@ -213,6 +213,11 @@ test('a buffer visiting the file with unsaved changes refuses it; an unmodified 
   try {
   beta.pt = 0; Ed.insertText(beta, '// mine\n');
   assert.equal(beta.modified, true);
+  Ed.setWindowBuffer(alpha);
+  await keys('i x ESC'); L.call('save-buffer', []);
+  const before = 'xfirst line\nold needle one\nmiddle\nold needle two\nlast\n';
+  const after = 'xfirst line\nA\nmiddle\nold needle two\nlast\n';
+  assert.equal(alpha.text, before); assert.equal(alpha.modified, false);
   await grep();
   await keys('C-c C-p');
   setRow('alpha.txt:2:5:', 'A');
@@ -220,13 +225,24 @@ test('a buffer visiting the file with unsaved changes refuses it; an unmodified 
   await keys('C-c C-c');
   assert.equal(E.echo, `Wrote 1 line in 1 file; not written: src/beta.rs: ${at('src/beta.rs')} has unsaved changes to it`);
   assert.equal(bytes('src/beta.rs'), 'fn main() {\n    let needle = 1;\n}\n');
-  assert.equal(alpha.text, 'first line\nA\nmiddle\nold needle two\nlast\n', 'the visiting buffer follows');
+  assert.equal(alpha.text, after, 'the visiting buffer follows');
   assert.equal(alpha.modified, false);
+  Ed.undoStep(alpha);
+  assert.equal(alpha.text, before, 'one undo restores the pre-write text');
+  assert.equal(alpha.modified, true, 'the pre-write text now differs from disk');
+  assert.equal(bytes('alpha.txt'), after, 'undo does not rewrite the file');
+  Ed.undoStep(alpha);
+  assert.equal(alpha.text, before.slice(1), 'the previous edit stays in the undo tree');
+  Ed.redoStep(alpha);
+  assert.equal(alpha.text, before); assert.equal(alpha.modified, true);
+  Ed.redoStep(alpha);
+  assert.equal(alpha.text, after);
+  assert.equal(alpha.modified, false, 'redo returns to the saved node');
   await keys('C-c C-k');
   /* Its stamp is the write's: saving it does not ask about a change on disk. */
-  E.current = alpha; alpha.pt = 0; Ed.insertText(alpha, 'x'); L.call('save-buffer', []);
+  E.current = alpha; alpha.pt = 0; Ed.insertText(alpha, 'y'); L.call('save-buffer', []);
   assert.match(E.echo, /^Wrote /);
-  assert.equal(bytes('alpha.txt'), 'xfirst line\nA\nmiddle\nold needle two\nlast\n');
+  assert.equal(bytes('alpha.txt'), 'y' + after);
   } finally { for (const b of [alpha, beta]) { b.modified = false; L.call('kill-buffer', [b]); } }
 });
 

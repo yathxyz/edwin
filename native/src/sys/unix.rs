@@ -645,7 +645,7 @@ fn ssh_spawn(spec: &str) -> Result<(UnixStream, Ssh), String> {
     use std::process::Stdio;
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
-    let mut cmd = super::ssh_command(spec, "ssh")?;
+    let mut cmd = super::ssh_command(spec)?;
     let err = |e: std::io::Error| e.to_string();
     let (ours, theirs) = UnixStream::pair().map_err(err)?;
     let name = std::env::temp_dir().join(format!(

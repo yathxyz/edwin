@@ -61,6 +61,14 @@ class Rope {
     chunkify(s, this.ch, this.nl);
     this.len = s.length; this.flat = s; this.dirty = 0; this.ci = 0;
   }
+  /* Append a prepared stream chunk without looking up or flattening the existing text. */
+  append(s: string) {
+    if (!s) return;
+    if (this.dirty < 0) this.dirty = this.ch.length;
+    this.flat = null;
+    chunkify(s, this.ch, this.nl);
+    this.len += s.length;
+  }
   get length() { return this.len; }
   /* Bring the prefix sums up to date. */
   fix() {

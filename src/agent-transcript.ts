@@ -126,7 +126,7 @@ CMD('agent-session-diff', '', '', 'Show every supplied structural diff for the t
     out.push(`## ${oneLine(d.path)}\n\n### Old text\n`, old, '\n\n### New text\n', current, '\n\n');
   }
   const b = Ed.getBufferCreate(`*Agent Diff: ${m.sid}: ${s.seq}*`);
-  b.mode = 'markdown-mode'; b.text = out.join(''); b.readOnly = true; b.modified = false; b.undo = []; b.redo = []; b.pt = 0; b.evilState = 'motion';
+  b.mode = 'markdown-mode'; b.text = out.join(''); b.readOnly = true; b.modified = false; Ed.clearUndo(b); b.pt = 0; b.evilState = 'motion';
   Ed.popToBuffer(b, true); Ed.scheduleRender(); return false;
 });
 CMD('agent-session-recall', '', '', 'Recall the immutable journal prompt at or before point into a new durable draft (R), preserving its content blocks.', async () => {

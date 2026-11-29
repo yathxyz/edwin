@@ -61,10 +61,10 @@ function declare(modes: SchemeValue, command: SchemeValue): boolean {
 }
 
 const parentOf = (p: string) => { const k = p.replace(/\/+$/, '').lastIndexOf('/'); return k <= 0 ? '/' : p.slice(0, k); };
-/* B's file, absolute, when it is on this machine: not one of edwind's (a shared buffer, a served note). */
+/* B's file, absolute, when it is on this machine: not an SSH file or one of edwind's. */
 function localFile(b: EdBuffer): string | null {
   const f = Ed.host.files;
-  if (!b.file || b.shared) return null;
+  if (!b.file || b.shared || H.remoteFiles?.isPath(b.file)) return null;
   if (Ed.sync && Ed.sync.started && H.servedPath && H.servedPath(b.file)) return null;
   const p = f ? f.resolve(b.file) : b.file;
   return p.startsWith('/') ? p : null;
@@ -74,7 +74,7 @@ function localFile(b: EdBuffer): string | null {
 function keepError(err: string): string {
   const text = err.replace(ESC, '').replace(/\r\n/g, '\n');
   const o = Ed.getBufferCreate(OUTPUT);
-  o.readOnly = false; o.text = text; o.pt = 0; o.modified = false; o.undo = []; o.redo = []; Ed.forgetLog(o);
+  o.readOnly = false; o.text = text; o.pt = 0; o.modified = false; Ed.clearUndo(o); Ed.clearEditLog(o);
   o.mode = 'special-mode'; o.readOnly = true;
   const line = text.split('\n').map(l => l.trim()).find(l => l) || '';
   return line;
@@ -118,6 +118,7 @@ interface FormatResult { changed: boolean; failed: boolean; msg: string }
 async function runFormatter(b: EdBuffer): Promise<FormatResult> {
   const why = Ed.proc.refusal();
   if (why) signal('process-error', `format-buffer: ${why}`);
+  if (H.remoteFiles?.isPath(b.file)) signal('user-error', 'format-buffer: local formatters do not run on SSH files');
   Ed.checkRO(b);
   const argv = formatters.get(b.mode);
   if (!argv) signal('user-error', `No formatter for ${b.mode} (define-formatter declares one)`);
@@ -130,6 +131,7 @@ async function runFormatter(b: EdBuffer): Promise<FormatResult> {
   if (dir && files && !files.exists(dir)) signal('user-error', `${prog} runs in ${dir}, which does not exist yet; create it first`);
   /* Before the first wait: a replayed form is refused here (R16.15). */
   const env = await Ed.proc.envFor(dir || '/');
+  if (H.remoteFiles?.isPath(b.file)) signal('user-error', 'format-buffer: local formatters do not run on SSH files');
   const ver = b.ver, text = b.text;
   const out: string[] = [], err: string[] = [];
   const p = Ed.proc.spawn(args, { cwd: dir || undefined, env, timeout: FORMAT_TIMEOUT, maxBytes: FORMAT_MAX_BYTES, lossy: false, onOut: s => { out.push(s); }, onErr: s => { err.push(s); } });
@@ -146,6 +148,7 @@ async function runFormatter(b: EdBuffer): Promise<FormatResult> {
   if (x.code !== 0) return failed(`${prog} exited with code ${x.code}`);
   if (!result && text.trim()) return failed(`${prog} printed nothing`);
   if (!E.buffers.includes(b)) return left(`${b.name} was killed while ${prog} ran`);
+  if (H.remoteFiles?.isPath(b.file)) return left(`${b.name} began visiting an SSH file while ${prog} ran`);
   if (Ed.changedSince(b, ver)) return left(`${b.name} changed while ${prog} ran`);
   if (result === text) return { changed: false, failed: false, msg: `${b.name} is formatted already (${prog})` };
   Ed.checkRO(b);

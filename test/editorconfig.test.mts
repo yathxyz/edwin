@@ -255,3 +255,23 @@ test('values out of range set nothing: a width of 0, a word, more than 9999', as
   assert.deepEqual(vars(), { tabs: false, tab: 4, shift: 4, fill: 70 });
   assert.equal(ed.E.current.editorconfig.get('max_line_length'), 'off');
 });
+
+test('an SSH file does not read or apply the local EditorConfig', async () => {
+  const file = '/ssh:config:/project/a.py', origRemote = ed.Ed.hooks.remoteFiles;
+  const b = await visit('/e10/a.py', { '/.editorconfig': 'root=true\n[*]\nindent_size=7\ntrim_trailing_whitespace=true\n' });
+  assert.equal(ev('tab-width'), 7);
+  ed.Ed.hooks.remoteFiles = { isPath: (p: string | null) => p?.startsWith('/ssh:') ?? false };
+  try {
+    b.file = file;
+    ev('(insert "x  \\n") (editorconfig--before-save)');
+    assert.equal(ed.text(), 'x  \n', 'a previous local visit does not trim an SSH buffer');
+    ev('(python-mode) (editorconfig--apply)');
+    assert.equal(ev('tab-width'), 4);
+    assert.equal(b.editorconfig, undefined);
+    assert.equal(ed.L.arr(ed.L.call('editorconfig-properties', [file])).length, 0);
+  } finally {
+    b.file = '/e10/a.py';
+    ed.Ed.hooks.remoteFiles = origRemote;
+    ed.Ed.Store.del('/.editorconfig');
+  }
+});

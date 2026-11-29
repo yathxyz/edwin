@@ -21,8 +21,8 @@
      insert_final_newline    require-final-newline
      trim_trailing_whitespace true: a save deletes the trailing blanks of every line; false: ws-butler-mode #f
    Files are read through the store (Ed.Store), so the desktop program reads its disk, edwind its own under its
-   path rules, and a buffer whose file is edwind's (a shared one) or has no absolute path is left alone. The
-   search runs on every visit, in every directory up to /, so a cloned repository decides what it reads: the
+   path rules, and buffers visiting a shared file, an SSH file or no absolute path are left alone. The
+   search runs on every local visit, in every directory up to /, so a cloned repository decides what it reads: the
    store is asked for a regular file of at most MAX_FILE bytes (links followed), and refuses a device, a FIFO
    or a larger file before reading a byte of it; a refusal is as if the file were absent. */
 (function () {
@@ -253,7 +253,10 @@ const width = (v: string | undefined) => (v !== undefined && /^[1-9]\d{0,3}$/.te
 /* Read B's properties (when it visits a file of its own with an absolute path) and set its buffer-local values
    from them; B.editorconfig keeps them for the save. */
 function apply(b: EdBuffer) {
-  if (!b.file || b.shared || !b.file.startsWith('/')) return;
+  if (!b.file || b.shared || !b.file.startsWith('/') || Ed.hooks.remoteFiles?.isPath(b.file)) {
+    b.editorconfig = undefined;
+    return;
+  }
   const p = properties(b.file, storeRead);
   b.editorconfig = p;
   const local = (name: string, v: SchemeValue) => { Ed.makeLocal(b, name); b.locals!.set(name, v); };
@@ -268,9 +271,10 @@ function apply(b: EdBuffer) {
   if (p.get('trim_trailing_whitespace') === 'false') local('ws-butler-mode', false);
 }
 
-L.D('editorconfig-properties', 'FILENAME', 'The EditorConfig properties of FILENAME, an absolute path, from the .editorconfig files of its directory and those above it up to the one with root = true: a list of (NAME . VALUE) strings in the order each was first set.', ([f]: [SchemeValue]) => {
-  if (typeof f !== 'string') signal('wrong-type-argument', 'editorconfig-properties: the file name is not a string:', f);
-  return listOf([...properties(f as string, storeRead)].map(([k, v]) => L.cons(k, v)));
+L.D('editorconfig-properties', 'FILENAME', 'The EditorConfig properties of the local absolute path FILENAME, from the .editorconfig files of its directory and those above it up to the one with root = true: a list of (NAME . VALUE) strings in the order each was first set.', ([f]: [SchemeValue]) => {
+  if (typeof f !== 'string') return signal('wrong-type-argument', 'editorconfig-properties: the file name is not a string:', f);
+  if (Ed.hooks.remoteFiles?.isPath(f)) return L.NIL;
+  return listOf([...properties(f, storeRead)].map(([k, v]) => L.cons(k, v)));
 });
 L.D('editorconfig--apply', '', 'find-file-hook: set the visited file\'s indent, fill column, final newline and trimming from its .editorconfig files.', () => { apply(E.current); return false; });
 /* A major mode switch drops buffer-local values and sets the mode's own indent: a buffer the hook above has
@@ -278,7 +282,7 @@ L.D('editorconfig--apply', '', 'find-file-hook: set the visited file\'s indent, 
 L.D('editorconfig--reapply', '', 'after-change-major-mode-hook: set the .editorconfig values again in a buffer that has them.', () => { if (E.current.editorconfig) apply(E.current); return false; });
 L.D('editorconfig--before-save', '', 'before-save-hook: with trim_trailing_whitespace = true, delete the trailing blanks of every line of a modified, writable buffer.', () => {
   const b = E.current;
-  if (b.editorconfig && b.editorconfig.get('trim_trailing_whitespace') === 'true' && b.modified && !b.readOnly)
+  if (b.editorconfig?.get('trim_trailing_whitespace') === 'true' && b.modified && !b.readOnly && !Ed.hooks.remoteFiles?.isPath(b.file))
     L.call('delete-trailing-blanks', [listOf([L.cons(1, b.rope.length + 1)])]);
   return false;
 });

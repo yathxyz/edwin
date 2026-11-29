@@ -57,7 +57,7 @@ L.defvar('recentf-max-saved-items', 300, 'How many recently visited files are re
 L.defvar('prescient-persist-mode', true, 'Non-#f keeps the prescient frequency table (M-x, buffers, files) across reloads.');
 L.defvar('which-key-idle-delay', 1.0, 'Seconds a prefix key waits before its bindings are listed in the echo area.');
 L.defvar('evil-want-C-u-delete', true, 'Non-#f: C-u in Insert state deletes back to the indentation; #f: C-u is the prefix argument (init.scm binds it).');
-L.defvar('evil-undo-system', intern('undo-redo'), "Edwin's undo is linear with redo, as Emacs's undo-redo: u undoes, C-r redoes.");
+L.defvar('evil-undo-system', intern('undo-redo'), "Edwin's undo tree: u undoes, C-r redoes along the preferred branch.");
 L.defvar('evil-respect-visual-line-mode', true, 'Non-#f: j and k move by screen lines in buffers where visual-line-mode is on (init.scm binds the -visual-line motions).');
 L.defvar('evil-snipe-scope', intern('visible'), 's and S (and f, F, t, T under evil-snipe-override-mode) look in the visible part of the buffer (the only scope Edwin searches).');
 L.defvar('evil-snipe-repeat-scope', intern('whole-visible'), '; and , repeat a snipe over the visible part of the buffer; whole-visible also highlights every visible match.');
@@ -150,6 +150,7 @@ H.wrote = (b, name) => touchRecent(name);
 H.recentFiles = () => {
   const all = Ed.Store.list(), left = new Set(all), out: string[] = [];
   for (const f of recent) {
+    if (H.remoteFiles?.isPath(f)) { out.push(f); continue; }
     const l = label(f);
     if (left.has(l)) { out.push(l); left.delete(l); }
     else if (fsys() && fsys()!.exists && !out.includes(l) && fsys()!.exists!(f)) out.push(l);
@@ -159,7 +160,7 @@ H.recentFiles = () => {
 };
 D('recentf-list', '', 'The recently visited files, most recent first.', () => listOf(H.recentFiles!()));
 CMD('recentf-cleanup', '', '', 'Forget recent files that no longer exist.', () => {
-  if (fsys() && fsys()!.exists) recent = recent.filter(f => fsys()!.exists!(f));
+  if (fsys() && fsys()!.exists) recent = recent.filter(f => H.remoteFiles?.isPath(f) || fsys()!.exists!(f));
   else { const all = new Set(Ed.Store.list()); recent = recent.filter(f => all.has(f)); }
   saveRecent(); return false;
 });
@@ -322,8 +323,17 @@ D('custom-enabled-themes', '', 'The theme in effect, as a one-element list.', ()
 L.defvar('project-root', false, 'A folder of the saved files (a name prefix ending in /) that SPC p f and SPC p g work in; #f for all of them.');
 const root = () => { const r = L.get('project-root'); return typeof r === 'string' && r ? r : null; };
 function projectFiles() { const r = root(), all = H.recentFiles!(); return r ? all.filter(f => f.startsWith(r)) : all; }
-CMD('project-find-file', async () => { const r = root(); return [await Ed.readMini(`Find file${r ? ' in ' + r : ''}: `, '', projectFiles, { kind: 'file', require: true, annotate: Ed.annotateFile, listOrder: true })]; },
-  'FILE', 'Visit a saved file of the project, matched with orderless (SPC p f).', ([f]: SchemeValue[]) => Ed.visit(str(f)));
+function remoteProject() {
+  const remote = H.remoteFiles, b = cur(), dir = (b.dired as { dir?: string } | undefined)?.dir;
+  if (remote?.isPath(b.file)) return { remote, dir: remote.parent(b.file) };
+  if (dir && remote?.isPath(dir)) return { remote, dir };
+  return null;
+}
+CMD('project-find-file', async () => {
+  if (remoteProject()) return [await H.readFileName!('Find remote project file: ')];
+  const r = root(); return [await Ed.readMini(`Find file${r ? ' in ' + r : ''}: `, '', projectFiles, { kind: 'file', require: true, annotate: Ed.annotateFile, listOrder: true })];
+},
+  'FILE', 'Visit a saved file of the project, matched with orderless (SPC p f).', ([f]: SchemeValue[]) => L.call('find-file', [str(f)]));
 function folders() {
   const out = new Set<string>();
   for (const f of Ed.Store.list()) { const k = f.indexOf('/'); if (k > 0) out.add(f.slice(0, k + 1)); }
@@ -367,13 +377,28 @@ function patternOf(pat: string) {
   const ci = pat === pat.toLowerCase() ? 'i' : '';
   try { new RegExp(pat, 'u'); return { src: pat, flags: 'u' + ci }; } catch (e) { return { src: pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags: 'u' + ci }; }
 }
+/* Quote paths so a colon in a file name cannot be mistaken for the line or text delimiter. */
+const quoteGrepField = (s: string) => JSON.stringify(s).replace(/[\u007f-\u009f\u2028\u2029]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
 CMD('project-find-regexp', async () => {
-  const pat = await Ed.readMini(`Find regexp${root() ? ' in ' + root() : ''}: `, '', null, { kind: 'grep' });
+  const project = remoteProject(), dir = project?.dir ?? root();
+  const at = project ? quoteGrepField(project.dir) : dir;
+  const pat = await Ed.readMini(`Find regexp${at ? ' in ' + at : ''}: `, '', null, { kind: 'grep' });
   if (!pat.trim()) signal('user-error', 'No pattern');
+  if (project) {
+    const origin = cur(), pt = origin.pt;
+    const results = await project.remote.grep(project.dir, pat);
+    if (!results.length) signal('user-error', `No matches for ${pat}`);
+    const hits = new Map<string, StackGrepHit>();
+    for (const x of results) hits.set(`${quoteGrepField(x.name)}:${x.line}: ${quoteGrepField(x.text).slice(1, -1)}`, x);
+    const labels = [...hits.keys()];
+    const picked = await Ed.readMini('Match: ', '', () => labels, { kind: 'grep-match', require: true, keepOrder: true });
+    const x = hits.get(picked)!;
+    return [x.name, x.line, x.col, origin, pt];
+  }
   const { src, flags } = patternOf(pat), r = root(), max = 2000;
-  const bufs = E.buffers.filter(b => !b.name.startsWith(' ') && b.mode !== 'special-mode' && (r ? b.file && b.file.startsWith(r) : true));
+  const bufs = E.buffers.filter(b => !b.name.startsWith(' ') && b.mode !== 'special-mode' && !H.remoteFiles?.isPath(b.file) && (r ? b.file && b.file.startsWith(r) : true));
   const items: StackGrepItem[] = bufs.map(b => ({ name: b.file || b.name, id: b.id, src, flags, max }));
-  for (const f of Ed.Store.list()) if (!(r && !f.startsWith(r)) && !bufs.some(b => b.file === f)) items.push({ name: f, text: Ed.Store.get(f) || '', src, flags, max });
+  for (const f of Ed.Store.list()) if (!H.remoteFiles?.isPath(f) && !(r && !f.startsWith(r)) && !bufs.some(b => b.file === f)) items.push({ name: f, text: Ed.Store.get(f) || '', src, flags, max });
   const results = (await grepAll(items, bufs)).flat().slice(0, 5000);
   if (!results.length) signal('user-error', `No matches for ${pat}`);
   const byLabel = new Map<string, StackGrepHit>(), labels: string[] = [];
@@ -382,7 +407,7 @@ CMD('project-find-regexp', async () => {
   const w = E.sel!, orig = { b: w.buffer, pt: w.buffer.pt, start: w.start }, opened = new Set<EdBuffer>();
   const bufferFor = (name: string) => {
     let b = E.buffers.find(x => x.file === name) || Ed.getBuffer(name);
-    if (!b) { b = Ed.getBufferCreate(name); b.text = Ed.Store.get(name) || ''; b.file = name; b.mode = Ed.modeFor(name); b.modified = false; b.undo = []; opened.add(b); }
+    if (!b) { b = Ed.getBufferCreate(name); b.text = Ed.Store.get(name) || ''; b.file = name; b.mode = Ed.modeFor(name); b.modified = false; Ed.clearUndo(b); opened.add(b); }
     return b;
   };
   const show = (x: StackGrepHit) => { const b = bufferFor(x.name); if (w.buffer !== b) Ed.setWindowBuffer(b, w); b.pt = Math.min(b.rope.length, Ed.lineStartB(b, x.line) + x.col); E.recenter = 'center'; };

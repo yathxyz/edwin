@@ -139,12 +139,12 @@ function frontMatterEnd(b: EdBuffer) {
   return end;
 }
 const prevEdited = H.edited;
-H.edited = b => {
-  if (prevEdited) prevEdited(b);
+H.edited = (b, ed) => {
+  if (prevEdited) prevEdited(b, ed);
   MD.gen++;
-  if (!isMd(b)) return;
-  const c = b._mdf as MdFences | undefined, ed = b.log[b.log.length - 1];
-  if (!c || !ed || ed.v !== b.ver) return;
+  if (!ed || !isMd(b)) return;
+  const c = b._mdf as MdFences | undefined;
+  if (!c || ed.v !== b.ver) return;
   /* The touched lines in the new text run from LS to LE; in the old text the same lines ended at LE - D.
      Fence lines before them stay, those after move by D, and the touched lines are scanned again. */
   const r = b.rope, d = ed.ins.length - ed.del.length, ls = bol(r, ed.pos), le = eol(r, ed.pos + ed.ins.length), oldLe = le - d;

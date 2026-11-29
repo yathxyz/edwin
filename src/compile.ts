@@ -81,13 +81,16 @@ const join = (d: string, n: string) => (d.endsWith('/') ? d + n : d + '/' + n);
    directory is its listing's, or its file's; a path on edwind's machine (a note, a served listing) is not this
    machine's, so then the program's own directory. *compilation* and *grep* have neither: theirs is the directory
    their run started in, so a grep from *grep* searches where the last one did. Null where there is no file system
-   (no host.files): the child starts where the program runs. */
+   (no host.files): the child starts where the program runs. An SSH directory is returned without consulting
+   the local file system, so local callers can refuse it rather than silently running in the program's cwd. */
 function directoryFor(b: EdBuffer, project: boolean): string | null {
+  const listed = b.dired as { dir?: string } | undefined, ran = b.compile as { dir?: string | null } | undefined;
+  const path = ran?.dir ?? listed?.dir ?? b.file, remote = H.remoteFiles;
+  if (remote?.isPath(path)) return ran?.dir != null || listed?.dir != null ? path : remote.parent(path);
   const f = Ed.host.files;
   if (!f) return null;
   const served = (p: string) => !!(Ed.sync && Ed.sync.started && H.servedPath && H.servedPath(p));
   let d: string | null = null;
-  const listed = b.dired as { dir?: string } | undefined, ran = b.compile as { dir?: string | null } | undefined;
   if (ran && typeof ran.dir === 'string') d = ran.dir;
   else if (listed && typeof listed.dir === 'string' && !served(listed.dir)) d = f.resolve(listed.dir);
   else if (b.file && !b.shared && !served(b.file)) d = parentOf(f.resolve(b.file));
@@ -97,6 +100,9 @@ function directoryFor(b: EdBuffer, project: boolean): string | null {
     if (f.exists(join(p, '.git')) || f.exists(join(p, '.jj'))) return p;
     if (p === '/') return d;
   }
+}
+function checkLocalDirectory(dir: string | null) {
+  if (H.remoteFiles?.isPath(dir)) signal('process-error', 'Local commands cannot run in an SSH directory');
 }
 
 /* Terminal escapes (colours, cursor moves, titles) are not shown. A carriage return starts its line again, as on
@@ -256,7 +262,7 @@ const live = (r: Run) => current(r) && E.buffers.includes(r.buffer);
 function append(b: EdBuffer, text: string, from = b.rope.length) {
   if (!text && from === b.rope.length) return;
   Ed.editText(b, from, b.rope.length - from, text);
-  b.modified = false; b.undo = []; b.redo = [];
+  b.modified = false; Ed.clearUndo(b);
 }
 const countLines = (s: string) => { let n = 0; for (let k = s.indexOf('\n'); k >= 0; k = s.indexOf('\n', k + 1)) n++; return n; };
 const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
@@ -299,11 +305,11 @@ function output(r: Run, text: string, restart: boolean) {
   if (cuts) {
     const mark = r.cut ? '' : DROPPED;
     Ed.editText(b, r.head, end - r.head, mark);
-    b.modified = false; b.undo = []; b.redo = [];
+    b.modified = false; Ed.clearUndo(b);
     r.head += mark.length; r.cut = true;
   }
   /* What a restart edit deleted is in no bound: only its log entry keeps it. */
-  if (restart || cuts) Ed.forgetLog(b);
+  if (restart || cuts) Ed.clearEditLog(b);
 }
 /* A batch is flushed at once when it reaches MAX_CHARS, so a flood within one FLUSH_MS is bounded too. */
 function take(r: Run, text: string) {
@@ -365,6 +371,7 @@ function stop(kind: Kind, sig: EdProcSignal) {
 async function start(kind: Kind, command: string, dir?: string | null): Promise<EdCompilation> {
   if (typeof command !== 'string' || !command.trim()) signal('user-error', 'No command to run');
   const where = dir === undefined ? directoryFor(cur(), kind === COMPILATION) : dir;
+  checkLocalDirectory(where);
   /* Asked before the first wait, so that a replayed form is refused here (Ed.proc's gate, R16.15). */
   const env = await Ed.proc.envFor(where || (Ed.host.files ? Ed.host.files.cwd : '/'));
   /* From here to the spawn nothing waits. */
@@ -373,7 +380,7 @@ async function start(kind: Kind, command: string, dir?: string | null): Promise<
   editDone(b); delete b.grepRows;
   b.mode = kind.mode; b.readOnly = true; b.evilState = 'motion';
   const header = !kind.header ? '' : `-*- mode: ${kind.word}; default-directory: ${JSON.stringify(where ? abbr(where).replace(/\/?$/, '/') : './')} -*-\n${kind.label} started at ${stamp(Date.now())}\n\n${command}\n`;
-  b.text = header; b.pt = 0; b.modified = false; b.undo = []; b.redo = []; Ed.forgetLog(b);
+  b.text = header; b.pt = 0; b.modified = false; Ed.clearUndo(b); Ed.clearEditLog(b);
   b.compile = { command, dir: where };
   const grep = kind === GREP_KIND;
   const r: Run = { kind, gen: ++gens, command, dir: where, buffer: b, proc: null, started: Date.now(), head: header.length, lines: 0, cut: false, pending: '', carry: '', timer: null, ended: false, parse: newParse(where, kind.read, grep && GREP_COLUMNS.test(command)), owner: `${kind.owner} ${gens}`, stamps: new Map() };
@@ -481,13 +488,13 @@ const EDIT_VAR = 'grep-edit-enabled';
 const WRITE_SLICE_MS = 5;
 const WRITING = 'The rows of *grep* are being written: wait for it to end';
 const canStamp = () => !!(Ed.host.files && Ed.host.files.stamp);
-function stampOf(f: string) { try { return Ed.host.files!.stamp!(f); } catch (e) { return null; } }
+function stampOf(f: string) { if (H.remoteFiles?.isPath(f)) return null; try { return Ed.host.files!.stamp!(f); } catch (e) { return null; } }
 function editMode(b: EdBuffer, on: boolean) { Ed.makeLocal(b, EDIT_VAR); b.locals!.set(EDIT_VAR, on); }
 /* Back to a read-only *grep*, its text as it is now. */
 function editDone(b: EdBuffer) {
   if (!b.grepEdit) return;
   delete b.grepEdit; editMode(b, false);
-  b.readOnly = true; if (b.evilState !== 'emacs') b.evilState = 'motion'; b.modified = false; b.undo = []; b.redo = []; Ed.forgetLog(b);
+  b.readOnly = true; if (b.evilState !== 'emacs') b.evilState = 'motion'; b.modified = false; Ed.clearUndo(b); Ed.clearEditLog(b);
 }
 function editBegin(b: EdBuffer) {
   if (b.grepEdit) return;
@@ -508,7 +515,7 @@ function editBegin(b: EdBuffer) {
   if (!rows.length) signal('user-error', 'No rows in *grep* to edit');
   if (canStamp()) for (const row of rows) if (!g!.stamps.has(row.file)) g!.stamps.set(row.file, stampOf(row.file));
   b.grepEdit = { text, lines, rows };
-  b.readOnly = false; if (b.evilState !== 'emacs') b.evilState = 'normal'; b.modified = false; b.undo = []; b.redo = [];
+  b.readOnly = false; if (b.evilState !== 'emacs') b.evilState = 'normal'; b.modified = false; Ed.clearUndo(b);
   Ed.message('Editing *grep*: C-c C-c writes the changed rows to their files, C-c C-k gives the edits up');
   Ed.scheduleRender();
 }
@@ -553,7 +560,7 @@ function editFinish(b: EdBuffer) {
   const fh = Ed.host.files!, truename = (n: string) => { try { return fh.truename(n); } catch (e) { return n; } };
   const trueOf = new Map<string, string>();
   let byName = new Map<string, EdBuffer>(), byTrue: Map<string, EdBuffer> | null = null;
-  const refresh = () => { byName = new Map(); byTrue = null; for (const x of E.buffers) if (x.file && !byName.has(x.file)) byName.set(x.file, x); };
+  const refresh = () => { byName = new Map(); byTrue = null; for (const x of E.buffers) if (x.file && !H.remoteFiles?.isPath(x.file) && !byName.has(x.file)) byName.set(x.file, x); };
   const visitor = (file: string) => {
     const v = byName.get(file);
     if (v) return v;
@@ -577,7 +584,7 @@ function editFinish(b: EdBuffer) {
     const said = `Wrote ${changed} line${changed === 1 ? '' : 's'} in ${wrote} file${wrote === 1 ? '' : 's'}${put}`;
     if (!asked) { editDone(b); Ed.message(`(No changes to write${put})`); }
     else if (!left.length) { editDone(b); Ed.message(said); }
-    else { b.readOnly = false; if (b.evilState !== 'emacs') b.evilState = 'normal'; b.modified = true; b.undo = []; b.redo = []; Ed.message(`${said}; not written: ${left.join('; ')}`); }
+    else { b.readOnly = false; if (b.evilState !== 'emacs') b.evilState = 'normal'; b.modified = true; Ed.clearUndo(b); Ed.message(`${said}; not written: ${left.join('; ')}`); }
     Ed.scheduleRender();
   };
   const slice = () => {
@@ -609,6 +616,7 @@ const thrown = (e: unknown) => String(e && (e as Error).message ? (e as Error).m
 /* FILE's changed lines into it, in one write; null when written, else why not (and nothing of it is written). */
 function writeRows(file: string, f: FileEdit, stamps: Map<string, string | null>, visitor: (file: string) => EdBuffer | undefined): string | null {
   if (f.bad) return f.bad;
+  if (H.remoteFiles?.isPath(file)) return 'it is on SSH: edit it there';
   if (Ed.sync && Ed.sync.started && H.servedPath && H.servedPath(file)) return 'it is edwind\'s: edit it there';
   const v = visitor(file);
   if (v && v.shared) return 'it is edwind\'s: edit it there';
@@ -631,7 +639,17 @@ function writeRows(file: string, f: FileEdit, stamps: Map<string, string | null>
   const now = stamped ? stampOf(file) : null;
   if (stamped) stamps.set(file, now);
   if (v) {
-    if (v.text !== out) { v.undo.push(Ed.snap(v)); v.redo = []; Ed.applyLineDiff(v, out, 'disk'); }
+    if (v.text !== out) {
+      Ed.flushPendingUndo(v);
+      const before = Ed.snap(v), pin = v.pin;
+      // Keep every part of the line diff available until the undo group owns it.
+      v.pin = Math.min(pin, before.ver);
+      try {
+        Ed.applyLineDiff(v, out, 'disk');
+        v.modified = true;
+        Ed.recordUndo(v, before, false);
+      } finally { v.pin = pin; }
+    }
     Ed.markSaved(v);
     if (v.disk && now !== null) v.disk = { stamp: now };
   }
@@ -675,6 +693,7 @@ interface ShellResult extends EdProcExit { out: string; err: string }
    error in its output, in order; LOSSY shows a byte that is not UTF-8 as U+FFFD instead of stopping it. */
 async function shellRun(command: string, dir: string | null, input: string | null, merge: boolean, lossy: boolean): Promise<ShellResult> {
   if (typeof command !== 'string' || !command.trim()) signal('user-error', 'No command to run');
+  checkLocalDirectory(dir);
   /* Before the first wait: a replayed form is refused here (R16.15). */
   const env = await Ed.proc.envFor(dir || (Ed.host.files ? Ed.host.files.cwd : '/'));
   const out: string[] = [], err: string[] = [];
@@ -696,7 +715,7 @@ function failure(x: ShellResult) {
 function display(text: string, why: string) {
   text = text.replace(ESC, '').replace(/\x1b/g, '').replace(/\r\n/g, '\n');
   const b = Ed.getBufferCreate(OUTPUT);
-  b.readOnly = false; b.text = text; b.pt = 0; b.modified = false; b.undo = []; b.redo = []; Ed.forgetLog(b);
+  b.readOnly = false; b.text = text; b.pt = 0; b.modified = false; Ed.clearUndo(b); Ed.clearEditLog(b);
   const line = text.replace(/\n$/, '');
   if (!line) Ed.message(why ? `(${why}, with no output)` : '(Shell command succeeded with no output)');
   else if (!line.includes('\n')) Ed.message(why ? `${line}  [${why}]` : line);

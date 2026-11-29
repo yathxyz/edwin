@@ -178,11 +178,10 @@ function serverFor(b: EdBuffer): LspServer | null {
   return found;
 }
 /* Where B's server runs: the nearest directory up from its file's with a .git or a .jj, else the file's own.
-   Null for a buffer with no file, a file of edwind's (a note, a shared buffer: not on this machine) and a host
-   with no file system. */
+   Null for a buffer with no file, a file visited through SSH or edwind, and a host with no file system. */
 function rootOf(b: EdBuffer): string | null {
   const f = Ed.host.files;
-  if (!f || !b.file || b.shared) return null;
+  if (!f || !b.file || b.shared || H.remoteFiles?.isPath(b.file)) return null;
   if (Ed.sync && Ed.sync.started && H.servedPath && H.servedPath(b.file)) return null;
   const d = parentOf(f.resolve(b.file));
   for (let p = d; ; p = parentOf(p)) {
@@ -396,6 +395,7 @@ function shutdownAll(): Promise<void> {
 
 /* B uses S: eglot-mode is on in it, and its document is opened now when S runs, else once S is initialized. */
 function attach(s: Session, b: EdBuffer) {
+  if (H.remoteFiles?.isPath(b.file)) return;
   const was = ofBuffer.get(b);
   if (was && was !== s) detach(b);
   setFlag(b, true);
@@ -467,6 +467,7 @@ const live = (d: Doc) => d.s.state === 'running' && d.s.gen === d.gen && !!d.s.c
 /* Tell S's server of B as it is now (didOpen), when the server wants it. Never throws: a connection that broke
    has made the session lost, which opens it again on the next start. */
 function openDoc(s: Session, b: EdBuffer) {
+  if (H.remoteFiles?.isPath(b.file)) { detach(b); return; }
   forgetDoc(b);
   place(s, b);
   const sync = syncOf(s.capabilities);
@@ -508,8 +509,8 @@ function flush(b: EdBuffer) {
   catch (e) { /* lost: it is opened again on the next start */ }
 }
 const prevEdited = H.edited;
-H.edited = b => {
-  if (prevEdited) prevEdited(b);
+H.edited = (b, entry) => {
+  prevEdited?.(b, entry);
   const d = docs.get(b);
   if (d && !d.timer) d.timer = setTimeout(() => { d.timer = null; if (docs.get(b) === d) flush(b); }, timing.change);
 };
@@ -518,6 +519,7 @@ H.edited = b => {
 const prevWrote = H.wrote;
 H.wrote = (b, name) => {
   if (prevWrote) prevWrote(b, name);
+  if (H.remoteFiles?.isPath(b.file)) { detach(b); return; }
   const d = docs.get(b);
   if (!d) return;
   if (d.file !== b.file || d.mode !== b.mode) { ensure(b); return; }
@@ -707,7 +709,7 @@ function watches(s: Session, p: string, type: number) {
 /* The changes CHANGES (absolute paths) told to each running server that watches them, one notification a server. */
 function filesChanged(changes: { path: string; type: 1 | 2 | 3 }[]) {
   try {
-    const looked = changes.filter(c => Ed.looksAt(c.path));
+    const looked = changes.filter(c => !H.remoteFiles?.isPath(c.path) && Ed.looksAt(c.path));
     for (const s of sessions.values()) {
       if (s.state !== 'running' || !s.conn || !s.watched.size) continue;
       const out = looked.filter(c => watches(s, c.path, c.type)).map(c => ({ uri: uri(c.path), type: c.type }));
@@ -834,13 +836,14 @@ const xrefRows = new WeakMap<EdBuffer, Map<number, Xref>>();
 /* Where point was before each visit, the newest last (xref-go-back). */
 const back: EdMarker[] = [];
 
-/* The absolute path a file: URI names (with no host, or localhost); null for another scheme or a malformed one. */
+/* The local absolute path a file: URI names (with no host, or localhost); null for another scheme, an SSH
+   path or a malformed URI. */
 function pathOf(u: string): string | null {
   const m = /^file:\/\/(?:localhost)?(\/[^?#]*)$/i.exec(u);
   if (!m) return null;
   let p: string;
   try { p = decodeURIComponent(m[1]); } catch (e) { return null; }
-  return p.includes('\0') ? null : p;
+  return p.includes('\0') || H.remoteFiles?.isPath(p) ? null : p;
 }
 /* The offset in T of the LSP position POS, lines ending at \n, \r\n or a lone \r as position counts them: a line
    past the last is T's end, a character past its line's end that end, one between the halves of a surrogate pair
@@ -964,7 +967,7 @@ function list(xs: Xref[], root: string, what: string) {
   let budget = PREVIEW_TOTAL;
   for (const [path, g] of files) {
     g.sort((a, c) => a.line - c.line || a.character - c.character);
-    const open = E.buffers.find(o => o.file && !o.shared && f.resolve(o.file) === path);
+    const open = E.buffers.find(o => o.file && !o.shared && !H.remoteFiles?.isPath(o.file) && f.resolve(o.file) === path);
     let text: string | null = open ? open.text : null;
     if (!open && budget > 0) try { text = f.read(path, Math.min(PREVIEW_MAX, budget)); } catch (e) { text = null; }
     if (!open && text !== null) budget -= text.length;
@@ -981,7 +984,7 @@ function list(xs: Xref[], root: string, what: string) {
   }
   const b = Ed.getBufferCreate('*xref*');
   b.readOnly = false; b.text = out.join('\n') + '\n'; b.readOnly = true; b.modified = false;
-  b.mode = 'xref-mode'; b.evilState = 'motion'; b.undo = []; b.redo = []; Ed.forgetLog(b);
+  b.mode = 'xref-mode'; b.evilState = 'motion'; Ed.clearUndo(b); Ed.clearEditLog(b);
   xrefRows.set(b, rows);
   try { L.call('next-error-set-list!', [L.list(...errors), 'xref']); } catch (e) { Ed.reportError(e); }
   const w = Ed.popToBuffer(b, true);
@@ -1222,7 +1225,7 @@ const byPlace = (a: { line: number; character: number }, c: { line: number; char
 function bufferAt(s: Session, path: string): EdBuffer | null {
   const f = Ed.host.files;
   if (!f) return null;
-  for (const b of s.buffers) if (b.file && !b.shared && f.resolve(b.file) === path) return b;
+  for (const b of s.buffers) if (b.file && !b.shared && !H.remoteFiles?.isPath(b.file) && f.resolve(b.file) === path) return b;
   return null;
 }
 /* textDocument/publishDiagnostics: PARAMS' file's diagnostics replaced (none: forgotten), placed in the buffer
@@ -1266,7 +1269,7 @@ function offsetsIn(t: string) {
 function place(s: Session, b: EdBuffer) {
   unplace(b);
   const f = Ed.host.files;
-  if (!f || !b.file) return;
+  if (!f || !b.file || H.remoteFiles?.isPath(b.file)) return;
   const path = f.resolve(b.file), list = s.diags.get(path);
   if (!list) return;
   const d = docs.get(b), base = d && d.s === s && live(d) ? d.text : b.text, now = b.text;
@@ -1390,7 +1393,7 @@ function drawDiags(lb: EdBuffer, dl: DiagList) {
   if (!errors.length) out.push(s.state === 'stopping' || s.state === 'stopped' ? `No diagnostics: ${label(s)} was shut down` : 'No diagnostics');
   const line = Ed.lineNoB(lb, lb.pt);
   lb.readOnly = false; lb.text = out.join('\n') + '\n'; lb.readOnly = true; lb.modified = false;
-  lb.mode = 'flymake-diagnostics-buffer-mode'; lb.evilState = 'motion'; lb.undo = []; lb.redo = []; Ed.forgetLog(lb);
+  lb.mode = 'flymake-diagnostics-buffer-mode'; lb.evilState = 'motion'; Ed.clearUndo(lb); Ed.clearEditLog(lb);
   lb.pt = Ed.lineStartB(lb, Math.min(line, Ed.lineCountB(lb)));
   for (const w of Ed.windowList()) if (w.buffer === lb && w !== E.sel) w.pt = lb.pt;
   diagRows.set(lb, rows);
@@ -1503,7 +1506,7 @@ function fileEdits(edit: unknown, nm: (p: string) => string): FileEdit[] {
 function visitors(): (path: string) => EdBuffer | null {
   const f = Ed.host.files!, by = new Map<string, EdBuffer>();
   for (const o of E.buffers) {
-    if (!o.file) continue;
+    if (!o.file || H.remoteFiles?.isPath(o.file)) continue;
     const p = f.resolve(o.file);
     if (!by.has(p)) by.set(p, o);
     const t = f.truename ? f.truename(p) : p;
@@ -1645,12 +1648,15 @@ function applyEditNow(s: Session, edit: unknown, own: EdBuffer | null, held: Map
   const changed: EdBuffer[] = [];
   for (const { b, ops } of batches) {
     if (!ops.length) continue;
-    if (b !== own) {
-      if (b.pendingUndo) { if (Ed.changedSince(b, b.pendingUndo.ver)) b.undo.push(b.pendingUndo); b.pendingUndo = null; }
-      b.undo.push(Ed.snap(b)); b.redo = [];
-    }
-    Ed.applyOps(b, ops);
-    b.modified = true;
+    if (b !== own) Ed.flushPendingUndo(b);
+    const before = b === own ? null : Ed.snap(b), pin = b.pin;
+    /* Keep the off-current batch's deltas through periodic log trimming until its edge is recorded. */
+    if (before) b.pin = Math.min(pin, before.ver);
+    try {
+      Ed.applyOps(b, ops);
+      b.modified = true;
+      if (before) Ed.recordUndo(b, before, false);
+    } finally { if (before) b.pin = pin; }
     edits += ops.length; changed.push(b);
   }
   return { edits, files: changed.length, opened: opened.length, changed };
@@ -2443,6 +2449,7 @@ CMD('eglot-stderr-buffer', '', '', "Show the last of what this buffer's language
   const s = sessionHere();
   const b = Ed.getBufferCreate(`*EGLOT ${s.name} stderr*`);
   b.readOnly = false; b.text = s.err.slice(-STDERR_MAX); b.readOnly = true; b.modified = false;
+  Ed.clearUndo(b); Ed.clearEditLog(b);
   Ed.setWindowBuffer(b);
   return false;
 });

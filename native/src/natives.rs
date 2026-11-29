@@ -1050,6 +1050,52 @@ fn args(
 }
 
 /* ---------- standalone argv programs ---------- */
+thread_local! {
+    static SSH_INPUTS: std::cell::RefCell<(u32, std::collections::HashMap<u32, std::sync::Arc<program::Input>>)> = Default::default();
+}
+
+fn ssh_input_create(scope: &mut v8::HandleScope, _: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let id = SSH_INPUTS.with_borrow_mut(|(next, inputs)| {
+        loop {
+            *next = next.wrapping_add(1);
+            if let std::collections::hash_map::Entry::Vacant(e) = inputs.entry(*next) {
+                e.insert(Default::default());
+                return *next;
+            }
+        }
+    });
+    rv.set(v8::Integer::new_from_unsigned(scope, id).into());
+}
+
+fn ssh_input_append(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
+    let Some(id) = args.get(0).uint32_value(scope) else { return };
+    let Ok(text) = v8::Local::<v8::String>::try_from(args.get(1)) else {
+        return throw(scope, "SSH upload requires a string chunk");
+    };
+    if text.length() > 65_536 {
+        return throw(scope, "SSH upload chunk is too large");
+    }
+    let mut utf16 = vec![0; text.length()];
+    text.write(scope, &mut utf16, 0, v8::WriteOptions::NO_NULL_TERMINATION);
+    let Ok(piece) = String::from_utf16(&utf16) else {
+        return throw(scope, "SSH upload contains an unpaired UTF-16 surrogate");
+    };
+    let ok = SSH_INPUTS.with_borrow_mut(|(_, inputs)| {
+        let Some(target) = inputs.get_mut(&id).and_then(std::sync::Arc::get_mut) else { return false };
+        target.push(piece.into_bytes());
+        true
+    });
+    if !ok {
+        throw(scope, "Invalid SSH upload handle");
+    }
+}
+
+fn ssh_input_drop(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
+    if let Some(id) = args.get(0).uint32_value(scope) {
+        SSH_INPUTS.with_borrow_mut(|(_, inputs)| inputs.remove(&id));
+    }
+}
+
 fn program_start(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -1069,14 +1115,27 @@ fn program_start(
         }
         argv.push(value.to_rust_string_lossy(scope));
     }
-    let input = (!args.get(2).is_null()).then(|| arg_str(scope, &args, 2));
+    let ssh = if args.get(4).is_undefined() { None } else { args.get(4).uint32_value(scope) };
+    let input = if args.get(2).is_null() {
+        None
+    } else if ssh.is_some() {
+        let Some(id) = args.get(2).uint32_value(scope) else { return };
+        let Some(bytes) = SSH_INPUTS.with_borrow(|(_, inputs)| inputs.get(&id).cloned()) else {
+            return throw(scope, "Invalid SSH upload handle");
+        };
+        Some(bytes)
+    } else {
+        let mut input = program::Input::default();
+        input.push(arg_str(scope, &args, 2).into_bytes());
+        Some(std::sync::Arc::new(input))
+    };
     let Some(ms) = args.get(3).number_value(scope) else {
         return;
     };
     if !ms.is_finite() || ms < 0.0 {
         return throw(scope, "program timeout must be a finite nonnegative number");
     }
-    match program::start(name, argv, input, Duration::from_millis(ms.ceil() as u64)) {
+    match program::start(name, argv, input, Duration::from_millis(ms.ceil() as u64), ssh) {
         Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
         Err(err) => throw(scope, &sys_msg(&err)),
     }
@@ -1097,6 +1156,8 @@ fn program_poll(
         return rv.set(v8::null(scope).into());
     };
     let obj = v8::Object::new(scope);
+    let bytes = v8::Integer::new_from_unsigned(scope, update.stdout.len() as u32);
+    set(scope, obj, "stdoutBytes", bytes.into());
     match std::str::from_utf8(&update.stdout) {
         Ok(text) => set_text(scope, obj, "stdout", text),
         Err(_) => {
@@ -1161,6 +1222,7 @@ macro_rules! natives {
             "workerPost" worker_post, "workerTerminate" worker_terminate,
             "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load,
             "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel,
+            "sshInputCreate" ssh_input_create, "sshInputAppend" ssh_input_append, "sshInputDrop" ssh_input_drop,
             #[cfg(target_os = "linux")] "procSpawn" proc_spawn,
             #[cfg(target_os = "linux")] "procWrite" proc_write,
             #[cfg(target_os = "linux")] "procCloseStdin" proc_close_stdin,

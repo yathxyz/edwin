@@ -623,7 +623,7 @@ function draw(b: EdBuffer, at: string | null = null) {
   const { lines, rows, top } = build(v);
   v.rows = rows; v.top = top;
   b.text = lines.join('\n') + '\n';
-  b.modified = false; b.undo = []; b.redo = [];
+  b.modified = false; Ed.clearUndo(b);
   let k = -1;
   for (let p = id; p !== null && k < 0; p = p.includes('\0') ? p.slice(0, p.lastIndexOf('\0')) : null) k = rows.findIndex(r => r.id === p);
   const line = k >= 0 ? k + 1 : Math.min(was.line, rows.length);
@@ -935,7 +935,7 @@ async function loadBlame(b: EdBuffer) {
   g.reading = true; g.note = null;
   draw(b); Ed.scheduleRender();
   try {
-    const src = E.buffers.find(x => x.modified && x.file && !x.gitView && truename(x.file) === g.file);
+    const src = E.buffers.find(x => x.modified && x.file && !x.gitView && !H.remoteFiles?.isPath(x.file) && truename(x.file) === g.file);
     const x = await Vc.run(v.repo, ['blame', '--porcelain', ...(src ? ['--contents', '-'] : []), '--', g.path], { ...READ, lossy: true, input: src ? src.text : undefined });
     if (x.error || x.timedOut || x.truncated) failed(x, 'git blame');
     if (x.code !== 0) signal('process-error', `Not blamed: ${reason(x)} (see *vc-process*)`);
@@ -970,6 +970,7 @@ function openBlame(): false {
   if (why) signal('process-error', why);
   const src = cur(), visited = src.gitView ? null : src.file;
   if (!visited || !visited.startsWith('/')) signal('user-error', `${shown(src.name)} visits no file: git-blame blames a file's lines`);
+  if (H.remoteFiles?.isPath(visited)) signal('user-error', 'Git blame is not available for SSH files');
   const file = truename(visited!);
   const dir = file!.slice(0, file!.lastIndexOf('/')) || '/', r = Vc.repo(dir, 'git');
   if (!r) signal('user-error', `Not in a git repository: ${shown(dir)}`);
@@ -1022,7 +1023,7 @@ function readRevs(out: string): GitTimeRev[] {
 
 /* The note B shows in place of a revision: while its revisions are read, or why none is shown. */
 function timeNote(b: EdBuffer, text: string) {
-  b.text = `(${text})\n`; b.modified = false; b.undo = []; b.redo = []; b.pt = 0;
+  b.text = `(${text})\n`; b.modified = false; Ed.clearUndo(b); b.pt = 0;
   Ed.scheduleRender();
 }
 
@@ -1039,7 +1040,7 @@ async function timeShow(b: EdBuffer, k: number) {
     if (!live()) return;
     let line = t.line, col = t.col;
     if (t.at >= 0) { const w = E.sel && E.sel.buffer === b ? null : Ed.windowFor(b), pt = w ? w.pt : b.pt; line = lineNoB(b, pt); col = pt - lineStartB(b, line); }
-    b.text = x.out; b.modified = false; b.undo = []; b.redo = [];
+    b.text = x.out; b.modified = false; Ed.clearUndo(b);
     const s = lineStartB(b, Math.max(1, Math.min(line, Ed.lineCountB(b))));
     b.pt = Math.min(s + col, Ed.eol(b.rope, s));
     if (H.clampPoint) H.clampPoint(b);   // in Normal state, on the last character, as evil keeps it
@@ -1098,6 +1099,7 @@ function openTime(): false {
   if (why) signal('process-error', why);
   const src = cur(), visited = src.gitView ? null : src.file;
   if (!visited || !visited.startsWith('/')) signal('user-error', `${shown(src.name)} visits no file: git-timemachine shows a file's revisions`);
+  if (H.remoteFiles?.isPath(visited)) signal('user-error', 'Git time machine is not available for SSH files');
   const file = truename(visited!);
   const dir = file.slice(0, file.lastIndexOf('/')) || '/', r = Vc.repo(dir, 'git');
   if (!r) signal('user-error', `Not in a git repository: ${shown(dir)}`);
@@ -1121,7 +1123,7 @@ function openTime(): false {
 
 /* Leave the time machine: its buffer killed, the file's buffer back in its windows. */
 function timeQuit(): false {
-  const b = cur(), t = timeOf(b), src = E.buffers.includes(t.src) ? t.src : E.buffers.find(x => !!x.file && !x.gitView && truename(x.file) === t.file);
+  const b = cur(), t = timeOf(b), src = E.buffers.includes(t.src) ? t.src : E.buffers.find(x => !!x.file && !x.gitView && !H.remoteFiles?.isPath(x.file) && truename(x.file) === t.file);
   if (src) for (const w of Ed.windowList()) if (w.buffer === b) Ed.setWindowBuffer(src, w);
   L.call('kill-buffer', [b]);
   return false;
@@ -2178,7 +2180,7 @@ function editTodo(r: VcRepo, ed: RebaseEditor, file: string): Promise<boolean> {
   /* another rebase's todo under the same name (a repository of the same name) gets a name of its own */
   const name = `*git-rebase-todo: ${repoName(r)}*`;
   const b = Ed.getBufferCreate(Ed.getBuffer(name) ? L.call('generate-new-buffer-name', [name]) as string : name);
-  b.text = text!; b.pt = 0; b.modified = false; b.undo = []; b.redo = [];
+  b.text = text!; b.pt = 0; b.modified = false; Ed.clearUndo(b);
   try { Ed.switchMajorMode(b, 'git-rebase-todo-mode'); }
   catch (e) { L.call('kill-buffer', [b]); throw e; }
   b.pt = Math.max(0, lineStartB(b, todoLines(b)[0] ?? 1));

@@ -16,6 +16,7 @@ import { fakeProc, type FakeProc } from './fake-proc.mts';
 const ed = await startEdwin();
 const { Ed, E } = ed;
 const Vc = (globalThis as unknown as { Vc: Edwin }).Vc;
+const { EdHistory: history } = globalThis as unknown as { EdHistory: Edwin };
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
 const PENDING = Symbol('pending');
@@ -46,7 +47,7 @@ test('faces: the summary, the part past vc-message-summary-max-length, a second 
   assert.equal(b.mode, 'vc-message-mode');
   assert.equal(Ed.MODE_NAMES['vc-message-mode'], 'Message');
   assert.ok(Ed.modeChain(b.mode).includes('text-mode'), 'derived from text-mode');
-  assert.equal(b.pt, 0); assert.equal(b.modified, false); assert.deepEqual(b.undo, [], 'the opening text is not an edit');
+  assert.equal(b.pt, 0); assert.equal(b.modified, false); assert.equal(history.nodes(b).length, 1, 'the opening text is not an edit');
   const cls = classes(b), at = (line: string) => text.indexOf(line);
   const s = at(summary);
   assert.deepEqual(cls.slice(0, s - 1), ['', ...Array(6).fill('cm')], 'a blank line, then a comment line before the summary');
@@ -677,12 +678,25 @@ test('nothing starts while the image replays, at once or after awaits in the sam
   assert.equal((await Vc.run(g, ['status'], T)).code, 0, 'after the replay, it runs');
 });
 
+test('SSH roots are neither probed as local repositories nor passed to git or jj', async () => {
+  const remote = '/ssh:host:/project', n = proc.calls.length;
+  Ed.hooks.remoteFiles = { isPath: (p: string | null) => p?.startsWith('/ssh:') };
+  const tree = host.files.tree, entry = tree.entry;
+  tree.entry = () => assert.fail('SSH root reached the local file system');
+  try {
+    assert.equal(Vc.repo(remote), null);
+    for (const vcs of ['git', 'jj'])
+      await assert.rejects(Vc.start({ vcs, root: remote }, ['status']), (e: unknown) => /SSH directory/.test(Ed.errorText(e)));
+    assert.equal(proc.calls.length, n);
+  } finally { tree.entry = entry; delete Ed.hooks.remoteFiles; }
+});
+
 test('*vc-process*: each child\'s argv, its error output and how it ended, bounded', async () => {
   const g = Vc.repo(gitDir);
   const r = await Vc.run(g, ['show', 'no-such-revision'], T);
   assert.equal(r.code, 128);
   const b = Ed.getBuffer('*vc-process*'), id = last().id;
-  assert.ok(b.readOnly); assert.equal(b.modified, false); assert.deepEqual(b.undo, []);
+  assert.ok(b.readOnly); assert.equal(b.modified, false); assert.equal(history.nodes(b).length, 1);
   assert.ok(vcLog().includes(`$ git --no-pager --no-lazy-fetch -c core.fsmonitor=false -c core.pager=cat -c diff.external= -c alias.show= -c core.hooksPath=/dev/null`));
   assert.ok(vcLog().includes(`  [${id}] in ${gitDir}\n`));
   assert.match(vcLog(), new RegExp(`fatal: ambiguous argument 'no-such-revision'[^]*\\n  \\[${id}\\] exit 128\\n$`));

@@ -9,6 +9,7 @@
   fetchurl,
   writeShellScript,
   nodejs,
+  python3,
   makeFontsConf,
   dejavu_fonts,
   edwind,
@@ -220,7 +221,12 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../native/Cargo.lock;
   cargoBuildNoDefaultFeatures = !withGui;
   cargoCheckNoDefaultFeatures = !withGui;
-  cargoTestFlags = lib.optionals (!withGui) [ "--bin" "edwin" ];
+  cargoTestFlags = lib.optionals (!withGui) [
+    "--bin"
+    "edwin"
+    "--test"
+    "terminal"
+  ];
 
   env.RUSTY_V8_ARCHIVE = rustyV8;
   # build.rs embeds the ICU data the v8 crate carries; here the crate is in the vendored sources.
@@ -232,12 +238,13 @@ rustPlatform.buildRustPackage {
     test -f "$EDWIN_ICU_DATA"
   '';
 
-  # The native module and worker checks run with or without the GUI. The default package also runs the
-  # pseudo-terminal suite (edwinclient's tests run node on test/), the offscreen renders, and the window
-  # under Xvfb. EDWIN_TEST_REQUIRE_GUI makes the GUI tests fail rather than skip without a display or GPU.
+  # Both variants run the native unit tests and pseudo-terminal suite (Node for edwinclient, Python
+  # for the fake SSH and remote helper tests). The default package also runs the offscreen renders
+  # and the window tests under Xvfb; EDWIN_TEST_REQUIRE_GUI makes those fail rather than skip.
   nativeCheckInputs = [
     nodejs
     bash
+    python3
   ] ++ lib.optionals withGui [
     xvfb
     xdotool

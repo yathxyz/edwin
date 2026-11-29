@@ -86,6 +86,14 @@ export function lex(a: { id: string; dialect?: string }, ctx: JobCtx): { cls: un
   const t = ctx.buffer(a.id), cls = g.markDocstrings(t, g.lex(t, undefined, a.dialect), 0, undefined, 0, a.dialect);
   return { cls, d: g.parenDepths(t, cls, 0, t.length, 0) };
 }
+/* Keep in step with historyReplay in undo-tree.ts (the browser/native job). */
+function historyReplay({ text, ops }: { text: string; ops: [number, number, string][] }) {
+  const { Rope } = globalThis as typeof globalThis & { Rope: new (s: string) => { splice(p: number, d: number, s: string): void; toString(): string } };
+  const rope = new Rope(text);
+  for (const [pos, del, ins] of ops) rope.splice(pos, del, ins);
+  return rope.toString();
+}
+export { historyReplay as 'history-replay' };
 /* Matches of a regexp (ctx.args: source, flags, max) in a buffer, a shard of one, or a text: five numbers
    per hit (index, line, column, line start, line end). */
 export interface GrepArgs { source: string; flags: string; max: number }

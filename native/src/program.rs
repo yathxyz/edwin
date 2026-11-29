@@ -10,9 +10,51 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "remote_ssh.rs"]
+mod remote_ssh;
+
+const SSH_OUTPUT_LIMIT: usize = 64 << 20;
+const SSH_POLL_LIMIT: usize = 64 << 10;
 const OUTPUT_LIMIT: usize = 4 << 20; // raw bytes per stream, retained from the beginning
 const CHUNK: usize = 8192;
 const RUN_LIMIT: usize = 8;
+
+/// The editor validates and encodes one bounded chunk at a time. Sharing the immutable
+/// chunks lets a reconnect reuse an upload without flattening or reallocating its bytes.
+#[derive(Default)]
+pub struct Input {
+    chunks: Vec<Vec<u8>>,
+    len: usize,
+}
+
+impl Input {
+    pub fn push(&mut self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            self.len += bytes.len();
+            self.chunks.push(bytes);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Upload<'a> {
+    chunks: &'a [Vec<u8>],
+    pos: usize,
+}
+
+impl Upload<'_> {
+    fn current(&self) -> &[u8] {
+        self.chunks.first().map_or(&[], |chunk| &chunk[self.pos..])
+    }
+
+    fn advance(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos == self.chunks[0].len() {
+            self.chunks = &self.chunks[1..];
+            self.pos = 0;
+        }
+    }
+}
 
 pub enum Status {
     Exited(Option<i32>),
@@ -33,19 +75,53 @@ pub struct Update {
 #[derive(Default)]
 struct Pending {
     output: [Vec<u8>; 2],
+    read: [usize; 2],
     kept: [usize; 2],
     stdout_truncated: bool,
     status: Option<Status>,
+    ssh: bool,
 }
 
 impl Pending {
     fn append(&mut self, stream: usize, bytes: &[u8]) {
-        let n = bytes.len().min(OUTPUT_LIMIT - self.kept[stream]);
-        self.output[stream].extend_from_slice(&bytes[..n]);
+        let limit = if self.ssh && stream == 0 { SSH_OUTPUT_LIMIT } else { OUTPUT_LIMIT };
+        let n = bytes.len().min(limit - self.kept[stream]);
+        let buf = &mut self.output[stream];
+        let read = &mut self.read[stream];
+        // When a capped SSH poll leaves a backlog, move its unread suffix only if that
+        // reclaims substantial space and avoids growing the allocation on this append.
+        if *read != 0 && n > buf.capacity() - buf.len() && *read >= buf.len() - *read {
+            buf.copy_within(*read.., 0);
+            buf.truncate(buf.len() - *read);
+            *read = 0;
+        }
+        buf.extend_from_slice(&bytes[..n]);
         self.kept[stream] += n;
         if stream == 0 && n < bytes.len() {
             self.stdout_truncated = true;
         }
+    }
+
+    fn take(&mut self, stream: usize, done: bool) -> Vec<u8> {
+        let buf = &mut self.output[stream];
+        let read = &mut self.read[stream];
+        if !self.ssh || (*read == 0 && buf.len() <= SSH_POLL_LIMIT) {
+            return take_output(buf, done);
+        }
+        let end = buf.len().min(*read + SSH_POLL_LIMIT);
+        let bytes = &buf[*read..end];
+        let n = if done && end == buf.len() {
+            bytes.len()
+        } else {
+            utf8_prefix_len(bytes)
+        };
+        let out = bytes[..n].to_vec();
+        *read += n;
+        if *read == buf.len() {
+            buf.clear();
+            *read = 0;
+        }
+        out
     }
 }
 
@@ -70,8 +146,8 @@ thread_local! {
     static PROGRAMS: RefCell<Programs> = RefCell::new(Programs::default());
 }
 
-/// Lives on the V8 thread so every exit from the editor loop and boot code
-/// cancels its runs and joins their workers before the thread ends.
+/// Lives on the V8 thread so every exit from the editor loop and boot code cancels its runs,
+/// joins their workers, and closes any persistent SSH sessions.
 pub struct CancelOnExit;
 
 impl Drop for CancelOnExit {
@@ -83,14 +159,16 @@ impl Drop for CancelOnExit {
         for (_, run) in runs {
             let _ = run.worker.join();
         }
+        remote_ssh::cleanup();
     }
 }
 
 pub fn start(
     program: String,
     args: Vec<String>,
-    input: Option<String>,
+    input: Option<Arc<Input>>,
     timeout: Duration,
+    ssh: Option<u32>,
 ) -> io::Result<u32> {
     PROGRAMS.with(|programs| {
         let mut programs = programs.borrow_mut();
@@ -100,12 +178,15 @@ pub fn start(
             )));
         }
         let started = Instant::now();
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            pending: Mutex::new(Pending { ssh: ssh.is_some(), ..Pending::default() }),
+            cancelled: AtomicBool::new(false),
+        });
         let state = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("edwin-program".into())
             .spawn(move || {
-                let status = run(program, args, input, started, timeout, &state);
+                let status = run(program, args, input, started, timeout, &state, ssh);
                 state.pending.lock().unwrap().status = Some(status);
             })?;
         programs.next = programs.next.wrapping_add(1);
@@ -129,19 +210,27 @@ pub fn cancel(id: u32) {
 
 /// Leave an unfinished UTF-8 character for the next poll. Invalid UTF-8 (including an incomplete
 /// sequence at EOF or the capture limit) is decoded lossily by the bridge.
+fn utf8_prefix_len(buf: &[u8]) -> usize {
+    // A partial four-byte character has at most three bytes so far.
+    let start = buf.len().saturating_sub(3);
+    if let Some(i) = buf[start..].iter().rposition(|b| b & 0xc0 != 0x80) {
+        let split = start + i;
+        if std::str::from_utf8(&buf[split..]).is_err_and(|err| err.error_len().is_none()) {
+            return split;
+        }
+    }
+    buf.len()
+}
+
 fn take_output(buf: &mut Vec<u8>, done: bool) -> Vec<u8> {
     if !done {
-        // A partial four-byte character has at most three bytes so far.
-        let start = buf.len().saturating_sub(3);
-        if let Some(i) = buf[start..].iter().rposition(|b| b & 0xc0 != 0x80) {
-            let split = start + i;
-            if std::str::from_utf8(&buf[split..]).is_err_and(|err| err.error_len().is_none()) {
-                if split == 0 {
-                    return Vec::new();
-                }
-                let tail = buf.split_off(split);
-                return std::mem::replace(buf, tail);
-            }
+        let split = utf8_prefix_len(buf);
+        if split == 0 {
+            return Vec::new();
+        }
+        if split < buf.len() {
+            let tail = buf.split_off(split);
+            return std::mem::replace(buf, tail);
         }
     }
     std::mem::take(buf)
@@ -152,10 +241,15 @@ pub fn poll(id: u32) -> Option<Update> {
         let mut programs = programs.borrow_mut();
         let run = programs.runs.get(&id)?;
         let mut pending = run.shared.pending.try_lock().ok()?;
-        let status = pending.status.take();
+        let finished = pending.status.is_some();
+        let stdout = pending.take(0, finished);
+        let stderr = pending.take(1, finished);
+        let status = if finished && pending.output.iter().all(Vec::is_empty) {
+            pending.status.take()
+        } else {
+            None
+        };
         let done = status.is_some();
-        let stdout = take_output(&mut pending.output[0], done);
-        let stderr = take_output(&mut pending.output[1], done);
         let stdout_truncated = pending.stdout_truncated;
         drop(pending);
         if done {
@@ -175,11 +269,12 @@ pub fn poll(id: u32) -> Option<Update> {
 
 fn run(
     program: String,
-    args: Vec<String>,
-    input: Option<String>,
+    mut args: Vec<String>,
+    input: Option<Arc<Input>>,
     started: Instant,
     timeout: Duration,
     state: &Shared,
+    ssh: Option<u32>,
 ) -> Status {
     let remaining = || {
         if state.cancelled.load(Ordering::Relaxed) {
@@ -192,6 +287,49 @@ fn run(
             Ok(time)
         }
     };
+    let len = input.as_ref().map_or(0, |input| input.len);
+    let input = Upload { chunks: input.as_ref().map_or(&[], |input| input.chunks.as_slice()), pos: 0 };
+    if let Some(generation) = ssh {
+        let keep_stdin = args.len() == 3 && args[2] == "keep-stdin";
+        if keep_stdin {
+            args.pop();
+        }
+        let [port, script]: [String; 2] = match args.try_into() {
+            Ok(args) => args,
+            Err(_) => return Status::Error(io::Error::new(
+                io::ErrorKind::InvalidInput, "SSH requires port and command arguments",
+            )),
+        };
+        let status = match remaining() {
+            Ok(_) => run_command(
+                remote_ssh::command(&program, &port, script, len, generation),
+                input, keep_stdin, &remaining, &state.pending,
+            ),
+            Err(status) => status,
+        };
+        if matches!(status, Status::Exited(Some(255)) | Status::Timeout) {
+            // The JS connection queue discards this generation even without a follow-up request.
+            remote_ssh::retire(&program, &port, generation);
+        }
+        status
+    } else if let Err(status) = remaining() {
+        status
+    } else {
+        let command = platform::command(&program).map(|mut command| {
+            command.args(args);
+            command
+        });
+        run_command(command, input, false, &remaining, &state.pending)
+    }
+}
+
+fn run_command(
+    command: io::Result<Command>,
+    mut input: Upload<'_>,
+    keep_stdin: bool,
+    remaining: &impl Fn() -> Result<Duration, Status>,
+    pending: &Mutex<Pending>,
+) -> Status {
     let spawn_error = |err: io::Error| {
         if err.kind() == io::ErrorKind::NotFound {
             Status::Missing(err)
@@ -199,12 +337,11 @@ fn run(
             Status::Error(err)
         }
     };
-    let mut input = input.as_deref().unwrap_or("").as_bytes();
     let spawn = || {
         remaining()?;
-        let mut command = platform::command(&program).map_err(spawn_error)?;
-        command.args(args);
-        let pipes = Pipes::new(&mut command, !input.is_empty(), false).map_err(Status::Error)?;
+        let mut command = command.map_err(spawn_error)?;
+        let pipes = Pipes::new(&mut command, keep_stdin || !input.chunks.is_empty(), false)
+            .map_err(Status::Error)?;
         remaining()?;
         let (child, group) = platform::spawn(&mut command).map_err(spawn_error)?;
         // `command` drops here, including its copies of the child's pipe ends.
@@ -215,7 +352,7 @@ fn run(
         Err(status) => return remaining().err().unwrap_or(status),
     };
     let mut buf = [0; CHUNK];
-    let outcome = pipes.drive(&mut child, &mut input, remaining, &state.pending, &mut buf);
+    let outcome = pipes.drive(&mut child, &mut input, keep_stdin, remaining, pending, &mut buf);
     drop(pipes.stdin.take());
     let status = match outcome {
         Ok(status) => Status::Exited(status.code()),
@@ -230,7 +367,7 @@ fn run(
     // Drain queued bytes, never wait for EOF. Bound the final pass in case a
     // descendant is still writing, while letting each pipe empty its kernel buffer.
     for _ in 0..(1 << 20) / CHUNK {
-        match pipes.drain(&state.pending, &mut buf) {
+        match pipes.drain(pending, &mut buf) {
             Ok(true) => (),
             Err(err) if matches!(status, Status::Exited(_)) => return Status::Error(err),
             _ => break,
@@ -247,8 +384,8 @@ pub(crate) struct Pipes {
 }
 
 impl Pipes {
-    pub(crate) fn new(command: &mut Command, input: bool, merge: bool) -> io::Result<Self> {
-        let stdin = if input {
+    pub(crate) fn new(command: &mut Command, pipe_stdin: bool, merge: bool) -> io::Result<Self> {
+        let stdin = if pipe_stdin {
             let (rx, tx) = io::pipe()?;
             platform::prepare_writer(&tx)?;
             command.stdin(Stdio::from(rx));
@@ -293,7 +430,8 @@ impl Pipes {
     fn drive(
         &mut self,
         child: &mut Child,
-        input: &mut &[u8],
+        input: &mut Upload<'_>,
+        keep_stdin: bool,
         remaining: impl Fn() -> Result<Duration, Status>,
         pending: &Mutex<Pending>,
         buf: &mut [u8],
@@ -304,18 +442,22 @@ impl Pipes {
                 return Ok(status);
             }
             let mut progress = self.drain(pending, buf).map_err(Status::Error)?;
-            if let Some(pipe) = self.stdin.as_mut() {
-                match pipe.write(&input[..input.len().min(CHUNK / 2)]) {
-                    Ok(n) => {
-                        progress |= n != 0;
-                        *input = &input[n..];
-                        if input.is_empty() {
-                            self.stdin = None; // end of input
+            // SSH cancellable queries hold stdin open without sending any bytes.
+            if !input.chunks.is_empty() {
+                if let Some(pipe) = self.stdin.as_mut() {
+                    let bytes = input.current();
+                    match pipe.write(&bytes[..bytes.len().min(CHUNK / 2)]) {
+                        Ok(n) => {
+                            progress |= n != 0;
+                            input.advance(n);
+                            if input.chunks.is_empty() && !keep_stdin {
+                                self.stdin = None; // end of input
+                            }
                         }
+                        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => self.stdin = None,
+                        Err(e) if would_wait(&e) => (),
+                        Err(e) => return Err(Status::Error(e)),
                     }
-                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => self.stdin = None,
-                    Err(e) if would_wait(&e) => (),
-                    Err(e) => return Err(Status::Error(e)),
                 }
             }
             if !progress {
@@ -338,6 +480,23 @@ mod platform {
     pub fn command(program: &str) -> io::Result<Command> {
         let mut command = Command::new(program);
         command.process_group(0); // the editor handles terminal signals itself
+        Ok(command)
+    }
+
+    pub fn ssh_command(program: &str) -> io::Result<Command> {
+        let mut command = Command::new(program);
+        // Unlike process_group(0), setsid also detaches the controlling tty, including for
+        // OpenSSH's ProxyJump subprocess. The new session still has a killable process group.
+        // SAFETY: setsid is async-signal-safe and does not touch Rust process state.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
         Ok(command)
     }
 
@@ -388,6 +547,9 @@ mod platform {
     pub fn command(program: &str) -> io::Result<Command> {
         Ok(Command::new(resolve(program, || std::env::var_os("PATH"))?))
     }
+
+    // spawn_in_job also launches this command with CREATE_NO_WINDOW.
+    pub use command as ssh_command;
 
     fn resolve(program: &str, search: impl FnOnce() -> Option<OsString>) -> io::Result<PathBuf> {
         // Rust normally launches .bat/.cmd via cmd.exe. Always use an absolute
@@ -534,5 +696,93 @@ mod tests {
         assert!(!pending.stdout_truncated);
         pending.append(0, b"stdout overflow");
         assert!(pending.stdout_truncated);
+    }
+
+    #[test]
+    fn ssh_polls_split_both_streams_without_splitting_utf8_or_losing_terminal_data() {
+        let owl = "🦉".as_bytes();
+        let mut stdout = vec![b'a'; SSH_POLL_LIMIT - 2];
+        stdout.extend_from_slice(owl);
+        stdout.resize(2 * SSH_POLL_LIMIT + 2, b'b');
+        let mut stderr = vec![b'c'; 2 * SSH_POLL_LIMIT + 2];
+        stderr.extend_from_slice(&owl[..2]); // malformed EOF must still be reported
+        let mut pending = Pending { ssh: true, ..Pending::default() };
+        pending.append(0, &stdout);
+        pending.append(1, &stderr);
+        pending.status = Some(Status::Exited(Some(0)));
+        PROGRAMS.with(|programs| {
+            programs.borrow_mut().runs.insert(1, Run {
+                shared: Arc::new(Shared {
+                    pending: Mutex::new(pending),
+                    ..Shared::default()
+                }),
+                worker: thread::spawn(|| ()),
+            });
+        });
+
+        let mut collected = [Vec::new(), Vec::new()];
+        for i in 0..3 {
+            let update = poll(1).unwrap();
+            assert!(update.stdout.len() <= SSH_POLL_LIMIT);
+            assert!(update.stderr.len() <= SSH_POLL_LIMIT);
+            assert!(std::str::from_utf8(&update.stdout).is_ok());
+            if i < 2 {
+                assert!(update.status.is_none());
+                assert!(std::str::from_utf8(&update.stderr).is_ok());
+            } else {
+                assert!(matches!(update.status, Some(Status::Exited(Some(0)))));
+                assert!(std::str::from_utf8(&update.stderr).is_err());
+            }
+            collected[0].extend(update.stdout);
+            collected[1].extend(update.stderr);
+        }
+        assert_eq!(collected, [stdout, stderr]);
+        assert!(poll(1).is_none());
+    }
+
+    #[test]
+    fn local_program_polls_keep_the_uncapped_output() {
+        let mut pending = Pending::default();
+        pending.append(0, &vec![b'a'; 2 * SSH_POLL_LIMIT]);
+        assert_eq!(pending.take(0, true).len(), 2 * SSH_POLL_LIMIT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_stdin_stays_open_until_cancellation() {
+        for keep_stdin in [false, true] {
+            let mut pending = Mutex::new(Pending::default());
+            let ready = std::cell::Cell::new(None::<Instant>);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let remaining = || {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(Status::Timeout);
+                }
+                if keep_stdin && pending.lock().unwrap().output[0].starts_with(b"ready") {
+                    let ready_at = ready.get().unwrap_or_else(|| {
+                        ready.set(Some(now));
+                        now
+                    });
+                    if now - ready_at >= Duration::from_millis(100) {
+                        return Err(Status::Cancelled);
+                    }
+                }
+                Ok(deadline - now)
+            };
+            let command = platform::ssh_command("/bin/sh").map(|mut command| {
+                command.args(["-c", "printf ready; read -r line; printf eof"]);
+                command
+            });
+            let status = run_command(command, Upload::default(), keep_stdin, &remaining, &pending);
+            let stdout = &pending.get_mut().unwrap().output[0];
+            if keep_stdin {
+                assert!(matches!(status, Status::Cancelled));
+                assert!(stdout.starts_with(b"ready"));
+            } else {
+                assert!(matches!(status, Status::Exited(Some(0))));
+                assert_eq!(stdout.as_slice(), b"readyeof");
+            }
+        }
     }
 }

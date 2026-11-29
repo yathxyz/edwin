@@ -31,6 +31,7 @@ const Ed: Edwin = loadEdwin(host);
 Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
+const history = (globalThis as typeof globalThis & { EdHistory: Edwin }).EdHistory;
 L.evalText('(set! corfu-auto #f)');
 host.files = {
   cwd: root, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(root, p),
@@ -58,7 +59,7 @@ function visit(file: string | null, mode: string, text: string) {
   Ed.setWindowBuffer(b);
   if (file) { fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true }); b.file = path.join(root, file); }
   L.call(mode, []);
-  b.text = text; b.pt = 0; b.mark = null; b.modified = false; b.undo = []; b.redo = [];
+  b.text = text; b.pt = 0; b.mark = null; b.modified = false; Ed.clearUndo(b);
   L.evalText('(evil-normal-state)');
   return b;
 }
@@ -89,13 +90,17 @@ test('alejandra formats a Nix buffer: its output in place, point and the mark on
   assert.match(E.echo, /^Formatted \*format-\d+\* with alejandra$/);
   await keys('u');
   assert.equal(b.text, src, 'one undo brings the text back');
+  assert.equal(b.modified, false);
   await keys('C-r');
   assert.equal(b.text, want);
+  assert.equal(b.modified, true);
   /* Formatted text again: nothing changes. */
   b.modified = false;
-  const undo = b.undo.length;
+  const nodes = history.nodes(b), current = history.current(b);
   await format();
-  assert.equal(b.text, want); assert.equal(b.modified, false); assert.equal(b.undo.length, undo);
+  assert.equal(b.text, want); assert.equal(b.modified, false);
+  assert.deepEqual(history.nodes(b), nodes);
+  assert.equal(history.current(b), current);
   assert.match(E.echo, /is formatted already \(alejandra\)/);
 });
 
@@ -163,12 +168,15 @@ test('a failing formatter leaves text, point, the mark, undo and the modified fl
   b.pt = 5; b.mark = 2;
   const check = (what: string) => {
     assert.equal(b.text, src, what); assert.equal(b.pt, 5, what); assert.equal(b.mark, 2, what);
-    assert.equal(b.modified, false, what); assert.equal(b.undo.length, 0, what);
+    assert.equal(b.modified, false, what); assert.equal(history.nodes(b).length, 1, what);
   };
   await format();
   check('alejandra');
   assert.match(E.echo, /^alejandra exited with code 1: Failed! .*; the buffer is left as it was$/);
-  assert.match(Ed.getBuffer('*Format Output*').text, /unexpected end of file/, 'its whole error is kept');
+  const output = Ed.getBuffer('*Format Output*');
+  assert.match(output.text, /unexpected end of file/, 'its whole error is kept');
+  assert.equal(history.nodes(output).length, 1);
+  assert.equal(output.log.length, 0);
   /* Formatters that fail in the other ways, as sh. */
   const cases: [string, RegExp][] = [
     ['printf "half"; echo bad >&2; exit 2', /^sh exited with code 2: bad; the buffer is left as it was$/],
@@ -183,7 +191,7 @@ test('a failing formatter leaves text, point, the mark, undo and the modified fl
     t.pt = 5; t.mark = 2;
     await format();
     assert.equal(t.text, src, line); assert.equal(t.pt, 5, line); assert.equal(t.mark, 2, line);
-    assert.equal(t.modified, false, line); assert.equal(t.undo.length, 0, line);
+    assert.equal(t.modified, false, line); assert.equal(history.nodes(t).length, 1, line);
     assert.match(E.echo, why, line);
   }
   /* A program not on PATH. */
@@ -437,4 +445,27 @@ test('R16.15: no formatter starts on save while the image replays, in a web fram
   const d = typed('fos/r4.txt', 'fmt-test-mode', 'abc\n');
   await keys('SPC f s'); await settled();
   assert.equal(saved(d), 'ABC\n');
+});
+
+test('SSH files are never sent to a local formatter, even on save with the mode enabled', async () => {
+  L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
+  const b = typed(null, 'fmt-test-mode', 'abc\n');
+  const remote = '/ssh:fake:/project/a.txt', orig = Ed.hooks.remoteFiles;
+  const calls = proc.calls.length, writes: [string, string][] = [];
+  b.file = remote;
+  Ed.hooks.remoteFiles = {
+    isPath: (name: string | null) => name?.startsWith('/ssh:') ?? false,
+    async save(buf: Edwin, name: string) { writes.push([name, buf.text]); Ed.markSaved(buf); return false; },
+  };
+  try {
+    L.call('format-on-save-mode', [1]);
+    assert.equal(on(b), true);
+    await format();
+    assert.match(E.echo, /local formatters do not run on SSH files/);
+    assert.equal(b.text, 'abc\n');
+    assert.equal(b.modified, true);
+    await keys('SPC f s'); await settled();
+    assert.deepEqual(writes, [[remote, 'abc\n']]);
+    assert.equal(proc.calls.length, calls);
+  } finally { Ed.hooks.remoteFiles = orig; }
 });

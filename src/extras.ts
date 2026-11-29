@@ -697,10 +697,12 @@ CMD('bookmark-set', async () => [await Ed.readMini('Bookmark name: ', '', () => 
 });
 CMD('bookmark-jump', async () => [await Ed.readMini('Jump to bookmark: ', '', () => Object.keys(bookmarks()), { kind: 'bookmark', require: true, annotate: n => { const x = bookmarks()[n]; return x ? `${x.file || x.buffer} L${x.pt}` : ''; } })], 'name', 'Go to the bookmark NAME (SPC RET).', ([name]) => {
   const x = bookmarks()[name as string]; if (!x) signal('user-error', `No bookmark named ${name}`);
-  let b = Ed.getBuffer(x.buffer) || (x.file ? L.call('find-file', [x.file]) : null);
-  if (!b) signal('user-error', `The buffer of bookmark ${name} is gone`);
-  if (b instanceof Ed.Buffer) Ed.setWindowBuffer(b); b = E.win;
-  (b as EdBuffer).pt = Math.min(x.pt, (b as EdBuffer).rope.length); pulse(b as EdBuffer); return false;
+  const finish = (b: SchemeValue) => {
+    if (!(b instanceof Ed.Buffer)) return signal('user-error', `The buffer of bookmark ${name} is gone`);
+    Ed.setWindowBuffer(b); b.pt = Math.min(x.pt, b.rope.length); pulse(b); return false;
+  };
+  const b = Ed.getBuffer(x.buffer) || (x.file ? L.call('find-file', [x.file]) : null);
+  return b instanceof Promise ? b.then(finish) : finish(b);
 });
 CMD('bookmark-delete', async () => [await Ed.readMini('Delete bookmark: ', '', () => Object.keys(bookmarks()), { kind: 'bookmark', require: true })], 'name', 'Forget the bookmark NAME.', ([name]) => { const m = bookmarks(); delete m[name as string]; saveBookmarks(m); return false; });
 

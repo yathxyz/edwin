@@ -25,7 +25,11 @@ fs.symlinkSync('a.txt', at('proj/link')); fs.symlinkSync('sub', at('proj/sublink
 
 /* host.files as host-native.ts shapes it, over node:fs. */
 let readdirs = 0;
-const resolve = (n: string) => (n === '~' ? HOME : n.startsWith('~/') ? path.join(HOME, n.slice(2)) : path.resolve(CWD, n));
+let localSshProbes = 0;
+const resolve = (n: string) => {
+  if (n.startsWith('/ssh:')) { localSshProbes++; assert.fail(`local filesystem received SSH path ${n}`); }
+  return n === '~' ? HOME : n.startsWith('~/') ? path.join(HOME, n.slice(2)) : path.resolve(CWD, n);
+};
 const truename = (n: string) => { const p = resolve(n); try { return fs.realpathSync(p); } catch (e) { try { return path.join(fs.realpathSync(path.dirname(p)), path.basename(p)); } catch (e2) { return p; } } };
 const files = {
   resolve, truename, cwd: CWD,
@@ -276,4 +280,113 @@ test('a listing of 10000 names follows its directory; one cut at 10000 is not fo
   assert.equal(look(), 0, 'a cut listing is not followed');
   L.call('kill-buffer', [b]);
   fs.rmSync(dir, { recursive: true });
+});
+
+test('Dired escapes directory headers and visits the raw file on each displayed row', async () => {
+  const dir = 'other/display\npath', rows = [
+    ['name\n.txt', String.raw`name\n.txt`],
+    ['name?.txt', 'name?.txt'],
+    ['name\\n.txt', String.raw`name\\n.txt`],
+  ] as const;
+  for (const [raw] of rows) put(`${dir}/${raw}`, raw);
+  await L.call('dired', [at(dir)]);
+  await Ed.whenIdle();
+  const listing = cur();
+  assert.equal(listing.text.split('\n')[0], String.raw`  ~/other/display\npath:`);
+  assert.deepEqual(names(), rows.map(([, display]) => display));
+  for (const [raw, display] of rows) {
+    Ed.setWindowBuffer(listing);
+    goTo(display); await keys('RET');
+    assert.equal(cur().file, at(`${dir}/${raw}`));
+    assert.equal(cur().text, raw);
+  }
+});
+
+test('remote grep distinguishes escaped names and delimiter lookalikes and jumps to each raw path', async () => {
+  const dir = '/ssh:display:/work\nspace';
+  const aliases = ['name\n.txt', 'name?.txt', 'name\\n.txt'].map(name => [name, 'needle\tend']);
+  const hits = [...aliases, ['colon', 'needle:2: needle again'], ['colon:2: needle', 'needle again']]
+    .map(([name, text]) => ({ name: `${dir}/${name}`, line: 2, col: 4, text }));
+  const expected = hits.map(({ name, line, text }) => `${JSON.stringify(name)}:${line}: ${text.replace(/\t/g, '\\t')}`);
+  const prev = cur(), origin = Ed.getBufferCreate('remote grep origin'), origRemote = Ed.hooks.remoteFiles;
+  origin.file = `${dir}/origin`;
+  const visits: string[] = [];
+  Ed.hooks.remoteFiles = {
+    isPath: (name: string | null) => name?.startsWith('/ssh:') ?? false,
+    parent: (name: string) => name.slice(0, name.lastIndexOf('/')),
+    async grep(path: string, pattern: string) {
+      assert.equal(path, dir);
+      assert.equal(pattern, 'needle');
+      return hits;
+    },
+    async visit(name: string) {
+      visits.push(name);
+      const b = Ed.getBufferCreate(`remote grep result ${visits.length}`);
+      b.file = name; b.text = 'first\n0123needle\n';
+      return b;
+    },
+  };
+  try {
+    for (let i = 0; i < hits.length; i++) {
+      Ed.setWindowBuffer(origin);
+      await keys('SPC p g');
+      assert.equal(E.mini?.prompt, String.raw`Find regexp in "/ssh:display:/work\nspace": `);
+      await type('needle'); await keys('RET');
+      assert.equal(E.mini?.opts.kind, 'grep-match');
+      assert.deepEqual(Ed.miniCandidates(), expected);
+      await feed([...Array<string>(i).fill('C-n'), 'RET']);
+      assert.equal(cur().file, hits[i].name);
+      assert.equal(cur().pt, 'first\n0123'.length);
+    }
+    assert.deepEqual(visits, hits.map(hit => hit.name));
+  } finally {
+    if (E.mini) await keys('C-g');
+    Ed.hooks.remoteFiles = origRemote;
+    Ed.setWindowBuffer(prev);
+  }
+});
+
+test('write-file to SSH leaves local file tracking behind and turns on the new mode after saving', async () => {
+  const src = 'other/write-origin.txt', dst = '/ssh:display:/project/main.go';
+  put(src, 'package main\n');
+  const prev = cur(), origRemote = Ed.hooks.remoteFiles, b = L.call('find-file', [at(src)]);
+  assert.ok(b.disk, 'the local visit has a disk stamp');
+  let complete!: () => void;
+  const pending = new Promise<void>(resolve => { complete = resolve; });
+  Ed.hooks.remoteFiles = {
+    isPath: (name: string | null) => name?.startsWith('/ssh:') ?? false,
+    async save(buf: EdwinCore, name: string) {
+      assert.equal(buf, b);
+      assert.equal(name, dst);
+      await pending;
+      buf.file = name;
+      Ed.markSaved(buf);
+      return false;
+    },
+  };
+  try {
+    const saving = L.call('write-file', [dst]);
+    assert.equal(b.file, at(src), 'no change of visit while the save is pending');
+    assert.equal(b.mode, 'fundamental-mode');
+    complete();
+    await saving;
+    assert.equal(b.file, dst);
+    assert.equal(b.mode, 'go-mode');
+    assert.equal(ev('evil-shift-width'), 4, 'the language mode hook ran');
+    assert.equal(b.disk, undefined);
+    assert.equal(Ed.looksAt(dst), false);
+    assert.equal(L.call('buffer-changed-lines', []), false);
+    assert.equal(L.call('location-missing?', [dst]), false, 'a local lookup cannot rule out an SSH path');
+
+    await dired('other');
+    goTo('write-origin.txt'); await keys('R'); await type('write-renamed.txt'); await keys('RET');
+    assert.ok(fs.existsSync(at('other/write-renamed.txt')));
+    assert.equal(b.file, dst, 'a local rename does not include SSH buffers');
+    assert.equal(localSshProbes, 0);
+  } finally {
+    complete();
+    L.call('kill-buffer', [b]);
+    Ed.hooks.remoteFiles = origRemote;
+    Ed.setWindowBuffer(prev);
+  }
 });

@@ -21,6 +21,7 @@ const Ed: Edwin = loadEdwin(host);
 Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
+const { EdHistory: history } = globalThis as unknown as { EdHistory: Edwin };
 const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await Ed.whenIdle(); };
 const type = async (s: string) => { for (const ch of s) Ed.feedKey(ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch); await Ed.whenIdle(); };
 L.evalText('(set! corfu-auto #f)');
@@ -111,6 +112,30 @@ test('the project is the nearest directory up with a .git or a .jj, else the fil
   } finally { delete host.files; }
 });
 
+test('compile and local grep refuse SSH file, Dired, run and explicit directories', async () => {
+  scratch();
+  const b = E.current, remote = '/ssh:host:/project', n = proc.calls.length, accesses: string[] = [];
+  Ed.hooks.remoteFiles = { isPath: (p: string | null) => p?.startsWith('/ssh:'), parent: () => remote };
+  host.files = {
+    cwd: root, resolve: (p: string) => { accesses.push(p); return p; },
+    exists: (p: string) => { accesses.push(p); return false; },
+  };
+  const denied = (e: unknown) => isProcErr(e) && /SSH directory/.test(Ed.errorText(e));
+  try {
+    b.file = `${remote}/source`;
+    await assert.rejects(Ed.compile.start('true'), denied);
+    b.file = null; b.dired = { dir: remote };
+    await assert.rejects(Ed.compile.grep('true'), denied);
+    delete b.dired; b.compile = { dir: remote };
+    await assert.rejects(Ed.compile.start('true'), denied);
+    await assert.rejects(Ed.compile.grep('true', remote), denied);
+    assert.deepEqual(accesses, [], 'SSH paths never reach the local file system');
+    assert.equal(proc.calls.length, n, 'no local command started');
+  } finally {
+    b.file = null; delete b.dired; delete b.compile; delete Ed.hooks.remoteFiles; delete host.files;
+  }
+});
+
 test('kill-compilation (C-c C-k) interrupts it; the last line says so', async () => {
   scratch();
   await Ed.compile.start('echo started; sleep 10', root);
@@ -151,7 +176,7 @@ test('past 20000 lines the oldest go, below the header; a line there says so', a
   assert.match(text(), STATUS('Compilation finished'));
   assert.ok(text().startsWith('-*- mode: compilation;'), 'the header stays');
   assert.equal(text().split(DROPPED).length, 2, 'said once');
-  assert.deepEqual([buf().undo.length, buf().modified], [0, false], 'no undo history kept');
+  assert.deepEqual([history.nodes(buf()).length, buf().modified], [1, false], 'no undo history kept');
 });
 
 test('output with no newlines is bounded too: at most 4 MiB of it is kept', async () => {
@@ -162,7 +187,7 @@ test('output with no newlines is bounded too: at most 4 MiB of it is kept', asyn
   assert.ok(text().startsWith('-*- mode: compilation;'), 'the header stays');
   assert.ok(b.rope.length - head <= 4 * 1024 * 1024 + 300, `kept ${b.rope.length - head}`);
   assert.match(kept(), /^(x*\n)?tail\n/); assert.match(text(), STATUS('Compilation finished'));
-  assert.deepEqual([b.undo.length, b.modified], [0, false]);
+  assert.deepEqual([history.nodes(b).length, b.modified], [1, false]);
 });
 
 test('a line longer than 4 MiB is cut mid-line: its last 4 MiB stay', async () => {

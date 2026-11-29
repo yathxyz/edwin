@@ -6,8 +6,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 import { writeAtomic, sha256 } from './files.mts';
 import type { By, Op, Undo } from './proto.mts';
+import type { HistoryStamp } from './buffer-history.mts';
+import type { CompactPrefix, StagedPrefix } from './journal-compact-worker.mts';
 
 export const FORMAT = 1;
 export const GROUP_COMMIT_MS = 2;
@@ -15,7 +18,7 @@ export const COMPACT_BYTES = 4 * 1024 * 1024;
 export const COMPACT_LINES = 20000;
 
 /* ---------- the journal format (R8.1) ---------- */
-export interface JournalHeader { t: 'hdr'; format?: number; jid: string; id: string; name: string; file: string | null; mode: string; base: { ver: number; sha256: string } }
+export interface JournalHeader { t: 'hdr'; format?: number; jid: string; id: string; name: string; file: string | null; mode: string; base: { ver: number; sha256: string } & Partial<HistoryStamp> }
 /* One sequenced batch. */
 export interface BatchLine { t: 'b'; ver: number; cid: string | null; seq: number | null; by: By; ops: Op[]; undo?: Undo; at: number }
 /* A rename of the buffer (R6.1). */
@@ -44,6 +47,8 @@ export class Journal {
   declare syncing: Promise<void> | null;
   declare closed: boolean;
   declare failed: Error | undefined;
+  private compactBytes = COMPACT_BYTES;
+  private compactLines = COMPACT_LINES;
   constructor(file: string) { this.file = file; this.fd = null; this.pending = []; this.timer = null; this.lines = 0; this.bytes = 0; this.syncing = null; this.closed = false; }
   open(): this {
     if (this.fd === null) {
@@ -52,13 +57,47 @@ export class Journal {
     }
     return this;
   }
-  /* Write the header and the given batch lines fresh (a new journal, or a compaction's rewrite). */
-  static create(file: string, header: JournalHeader, batches: JournalLine[]): Journal {
-    const lines = [JSON.stringify(header), ...batches.map(b => JSON.stringify(b))].join('\n') + '\n';
-    writeAtomic(file, lines);
+  /* Start a new journal. Later compaction stages its replacement without touching this open writer. */
+  static create(file: string, header: JournalHeader): Journal {
+    writeAtomic(file, JSON.stringify(header) + '\n');
     const j = new Journal(file).open();
-    j.lines = 1 + batches.length;
+    j.lines = 1;
+    j.setCompactionLimits();
     return j;
+  }
+  /* Install a fully synced replacement without yielding. Keep the pending group and its promises: its
+     lines weren't in the old durable byte count and will flush to the new descriptor in order. */
+  installCompaction(staged: string, bytes: number, lines: number): void {
+    const fd = fs.openSync(staged, fs.constants.O_WRONLY | fs.constants.O_APPEND);
+    const old = this.fd;
+    try {
+      if (process.platform === 'win32' && old !== null) {
+        // Windows may refuse to replace an open destination.
+        fs.closeSync(old);
+        this.fd = null;
+      }
+      fs.renameSync(staged, this.file);
+    } catch (e) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+      if (old !== null && this.fd === null) this.open();
+      throw e;
+    }
+    if (this.fd !== null) try { fs.closeSync(this.fd); } catch { /* already closed */ }
+    this.fd = fd;
+    this.bytes = bytes;
+    this.lines = lines;
+    this.failed = undefined;
+    this.setCompactionLimits();
+  }
+  private setCompactionLimits(): void {
+    // The retained window alone can exceed either trigger. Leave room for growth after a rewrite.
+    this.compactBytes = COMPACT_BYTES + (this.bytes >= COMPACT_BYTES ? this.bytes : 0);
+    this.compactLines = COMPACT_LINES + (this.lines >= COMPACT_LINES ? this.lines : 0);
+  }
+  deferCompaction(): void {
+    // A hot journal outran catch-up. Retry automatically on enough new growth, not on each edit.
+    this.compactBytes = this.bytes + COMPACT_BYTES;
+    this.compactLines = this.lines + COMPACT_LINES;
   }
   /* Append OBJ as a line; resolves once it is on disk (fdatasync). Rejects on a write error (ENOSPC), in
      which case nothing of the line counts as written: the caller drops the batch. */
@@ -105,7 +144,57 @@ export class Journal {
   /* Flush now and wait (shutdown). */
   async drain(): Promise<void> { if (this.timer) { clearTimeout(this.timer); this.timer = null; } await this.flush(); }
   close(): void { if (this.fd !== null) { try { fs.closeSync(this.fd); } catch (e) { /* closed */ } this.fd = null; } this.closed = true; }
-  needsCompaction(): boolean { return this.bytes > COMPACT_BYTES || this.lines > COMPACT_LINES; }
+  needsCompaction(): boolean { return this.bytes > this.compactBytes || this.lines > this.compactLines; }
+}
+
+/* Snapshot writes yield between bounded chunks, without flattening the rope or splitting a UTF-16 pair. */
+const COMPACT_CHUNK = 64 * 1024;
+function* snapshotBlocks(chunks: readonly string[]): Generator<string> {
+  let block = '';
+  for (const chunk of chunks) {
+    block += chunk;
+    if (block.length < COMPACT_CHUNK) continue;
+    const last = block.charCodeAt(block.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) { yield block.slice(0, -1); block = block.slice(-1); }
+    else { yield block; block = ''; }
+  }
+  if (block) yield block;
+}
+
+export async function stageCompaction(job: CompactPrefix, chunks: readonly string[]): Promise<StagedPrefix> {
+  await fs.promises.writeFile(job.snapshot, snapshotBlocks(chunks), { mode: 0o600, flush: true });
+  return new Promise<StagedPrefix>((resolve, reject) => {
+    const worker = new Worker(new URL('./journal-compact-worker.mts', import.meta.url), { workerData: job });
+    let result: StagedPrefix | undefined, failure: Error | undefined;
+    worker.once('message', (value: StagedPrefix) => { result = value; });
+    worker.once('error', e => { failure = e; });
+    worker.once('exit', code => {
+      if (code === 0 && result) resolve(result);
+      else reject(failure ?? new Error(`journal compaction worker exited without a result (${code})`));
+    });
+  });
+}
+
+/* Copy and sync one exact range of durable appends. No JSON parsing, encoding or synchronous disk I/O. */
+export async function appendCompactionTail(source: string, staged: string, from: number, through: number): Promise<void> {
+  const input = await fs.promises.open(source, 'r');
+  try {
+    const output = await fs.promises.open(staged, fs.constants.O_WRONLY | fs.constants.O_APPEND);
+    try {
+      const data = Buffer.allocUnsafe(Math.min(COMPACT_CHUNK, through - from));
+      while (from < through) {
+        const { bytesRead } = await input.read(data, 0, Math.min(data.length, through - from), from);
+        if (!bytesRead) throw new Error('incomplete journal compaction tail');
+        for (let at = 0; at < bytesRead;) {
+          const { bytesWritten } = await output.write(data, at, bytesRead - at);
+          if (!bytesWritten) throw new Error('short write to compacted journal');
+          at += bytesWritten;
+        }
+        from += bytesRead;
+      }
+      await output.sync();
+    } finally { await output.close(); }
+  } finally { await input.close(); }
 }
 
 /* Read a journal: {header, batches, mv, anchors, torn, count, whole, unterminated}. `anchors` is the last anchors line ({t: 'a', ver, anchors},
@@ -149,8 +238,9 @@ export function healTail(file: string, { torn, whole, unterminated }: Pick<Journ
 }
 
 /* The header line of R8.1. */
-export interface HeaderFields { jid: string; id: string; name: string; file: string | null; mode: string; baseVer: number; baseText: string }
-export const header = ({ jid, id, name, file, mode, baseVer, baseText }: HeaderFields): JournalHeader => ({ t: 'hdr', format: FORMAT, jid, id, name, file, mode, base: { ver: baseVer, sha256: sha256(baseText) } });
+export interface HeaderFields { jid: string; id: string; name: string; file: string | null; mode: string; baseVer: number; baseText: string; stamp: HistoryStamp }
+export const header = ({ jid, id, name, file, mode, baseVer, baseText, stamp }: HeaderFields): JournalHeader =>
+  ({ t: 'hdr', format: FORMAT, jid, id, name, file, mode, base: { ver: baseVer, sha256: sha256(baseText), at: stamp.at, by: stamp.by } });
 
 /* ---------- the index (R8.1) ---------- */
 /* The buffers by jid, and the moved records of renames (R6.1, §7: old id → {to, at, dir}). The moved records live
