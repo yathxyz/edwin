@@ -89,7 +89,7 @@ in
     "start-screen.test.mts"
   ];
 
-  # Native module, worker and storage regressions, without the GUI or the full PTY suite.
+  # Native module and worker regressions plus the focused storage and Brain PTY suites.
   edwin-native-modules = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin.overrideAttrs {
     cargoBuildNoDefaultFeatures = true;
     cargoCheckNoDefaultFeatures = true;
@@ -97,8 +97,8 @@ in
     checkPhase = ''
       cargoCheckHook
       preCheck=""
-      unset checkFlags
-      cargoTestFlags="--test terminal prescient_choices_merge_across_native_processes"
+      cargoTestFlags="--test terminal"
+      checkFlags="brain_status:: prescient_choices_merge_across_native_processes"
       cargoCheckHook
     '';
     postFixup = "";

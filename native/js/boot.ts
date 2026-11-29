@@ -15,6 +15,7 @@ const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'direct';
 for (const f of FILES) N.load(f);
+N.load('brain-status');
 const Ed = globalThis.Ed, L = globalThis.L;
 
 /* A terminal's settings, after the shipped Scheme and before the user's init.scm, which may change them:

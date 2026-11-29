@@ -174,6 +174,43 @@ one directly. The agenda and capture keys are unchanged. CLI note creation uses 
 no tags by default, which leaves a note open to all Brain clients. The CLI's interactive `new`
 defaults and edwind's `noteTags` do not apply to `add note`.
 
+`M-x brain-status` opens the local CLI dashboard. It shows the signed-in identity, today's
+agenda (including overdue tasks), next and waiting tasks, recently changed notes, and recently
+done tasks. `TAB` folds the current section; `g` refreshes without losing folds or point on an
+item that is still visible. `?` opens the action menu; press a listed key to use it or `Esc` to
+dismiss it. The keys work in Evil Motion state and in Emacs. Evil Normal state retains its
+usual motions.
+
+| Key | Action |
+| --- | --- |
+| `x`, `t`, `p` | Mark done, change state, or set priority (`SPC` clears priority) |
+| `d`, `s` | Set due or scheduled date (`+3d`, `mon`, `2026-12-04`; blank clears) |
+| `:`, `e` | Change tags (`+tag -tag`) or edit title |
+| `b`, `RET` | Edit the body in a Markdown buffer (`C-x C-s` saves to Brain), or open the item |
+| `a`, `n` | Add a next task or a blank note |
+| `o`, `l` | Follow an outgoing link or list backlinks |
+| `u`, `q` | Undo the last write or quit the window |
+
+All actions are also `M-x brain-status-*` commands. The task-field keys apply the same change
+to every distinct task in the active region (or Evil Visual selection), skipping notes and
+headings. Reselect if a refresh changed which tasks the region covers. A refused write rolls
+back its row; a timeout or unusable reply leaves the outcome unknown, so Edwin rereads the item
+or lists. Check the result before retrying, especially after a creation: the retry may duplicate it.
+
+`u` can reverse ordinary task-field and held-body edits, but cannot delete creations, rewind
+recurrence, or erase completion history. Brain's note edit takes an expected revision. Its task
+edit takes only a merge base, so Edwin rereads each task immediately before saving its body or
+applying its inverse, and refuses if the revision or affected fields differ. This is **not atomic**:
+another client can still write between that read and the merge. A reported clash does not undo
+the server write or mark the draft saved. When Brain supplies the replaced body, Edwin shows it
+without replacing the draft. Dirty drafts and saves in progress block killing the draft or
+exiting Edwin.
+
+The CLI adapter exposes body editing for Brain-held notes, but not title or tag edits on
+notes. Use `RET` to visit a projected note's source file instead. The open and done queries
+read one page (up to 200 tasks each); the recent sections show up to 20 items each. If an
+installed CLI refuses a query, the section shows the error and keeps its previous rows.
+
 **Legacy transport.** Browser frames and desktop clients attached by SSH still use the daemon's
 existing `brain.readCredential`, `brain.taskCredential` and `brain.notesCredential` settings.
 SSH edwind supplies Scheme config and image entries; those must not start programs on the desktop.

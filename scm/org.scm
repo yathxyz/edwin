@@ -44,7 +44,7 @@
 (define brain-task-tags "")
 
 ;; Agenda and brain buffers are read only and start in Motion state.
-(set! evil-motion-state-modes (append evil-motion-state-modes '(brain-agenda-mode brain-mode)))
+(set! evil-motion-state-modes (append evil-motion-state-modes '(brain-agenda-mode brain-mode brain-status-mode)))
 (define brain-agenda-mode-map (make-sparse-keymap "brain-agenda-mode-map"))
 (define brain-mode-map (make-sparse-keymap "brain-mode-map"))
 (define markdown-mode-map (make-sparse-keymap "markdown-mode-map"))
