@@ -441,6 +441,7 @@ async function start() {
   else if (first && first.file) Ed.message(fresh.has(first) ? `"${Ed.fileLabel(first.file)}" [New]` : lineMessage(first));
   // The served boot logged this before the frame had its own echo area.
   if (bootMessage) frame.echo = bootMessage;
+  await Ed.layouts.start(attached?.socket, !opts.files.length && !opts.stdin);
   Ed.render();
   if (N.env('EDWIN_TRACE')) setTimeout(() => trace('first draw'), 0);
 }

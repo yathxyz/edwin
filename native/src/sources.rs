@@ -26,6 +26,8 @@ pub const JS: &[(&str, &str)] = &[
     ("agent-prompts", include_str!("../../src/agent-prompts.js")),
     ("ot", include_str!("../../src/ot.js")),
     ("sync", include_str!("../../src/sync.js")),
+    ("window-tabs", include_str!("../../src/window-tabs.js")),
+    ("window-layouts", include_str!("../../src/window-layouts.js")),
     ("display", include_str!("../../src/display.js")),
     ("native/prelude", include_str!("../js/prelude.js")),
     ("native/host-native", include_str!("../js/host-native.js")),

@@ -23,6 +23,8 @@
   "src/agent-prompts.js",
   "src/ot.js",
   "src/sync.js",
+  "src/window-tabs.js",
+  "src/window-layouts.js",
   "src/display.js"
  ],
  "scm": [

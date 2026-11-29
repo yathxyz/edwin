@@ -260,6 +260,8 @@ const scmLoaded = (async () => {
 <script src="src/agent-prompts.js"></script>
 <script src="src/ot.js"></script>
 <script src="src/sync.js"></script>
+<script src="src/window-tabs.js"></script>
+<script src="src/window-layouts.js"></script>
 <script src="src/display.js"></script>
 <script>
 /* R9.1: boot once all the core files and the shipped Scheme have loaded, with this page as the host and #frame as the
@@ -267,6 +269,7 @@ const scmLoaded = (async () => {
 scmLoaded.then(sources => {
   EdHost.sources = sources;
   Ed.boot({ host: EdHost, frame: Ed.makeFrame(document.getElementById('frame'), { input: document.getElementById('input') }) });
+  Ed.layouts.start();
 }, e => { document.getElementById('echo').textContent = 'Cannot load the Scheme sources: ' + e.message; });
 </script>
 

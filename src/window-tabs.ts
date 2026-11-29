@@ -1,0 +1,192 @@
+/* Tabs own window trees, points, winner stacks and buffer MRU; buffers themselves stay shared. */
+(function () {
+'use strict';
+const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L;
+const { CMD, signal, truthy } = L;
+const frame = () => E.frame || E.implicit;
+const useProjects = () => truthy(L.get('project-switch-use-tabs'));
+function projectRoot() { const p = L.get('project-root'); return typeof p === 'string' && p ? p : null; }
+function rememberProject(tab: EdTab) { if (useProjects()) tab.project = projectRoot(); }
+function setProject(tab: EdTab) { L.set('project-root', tab.project || false); }
+L.defvar('tab-bar-show-always', false, 'Show the tab bar even when the frame has only one tab.');
+L.defvar('project-switch-use-tabs', false, 'Switch projects in their own tabs, preserving each project’s windows.');
+
+function label(tab: EdTab, project?: string | null) {
+  const root = tab.project === undefined ? project : tab.project;
+  return (tab.name || root?.replace(/[/\\]+$/, '').split(/[/\\]/).pop() || tab.sel?.buffer.name || 'Tab')
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+}
+function items(f: EdFrameState): EdTabItem[] {
+  if (f.tabs.length === 1 && !truthy(L.get('tab-bar-show-always'))) return [];
+  return f.tabs.map(tab => {
+    const selected = tab === f.tab;
+    return {
+      tab, selected, label: label(tab, selected && f === frame() ? projectRoot() : null),
+      modified: tab.buffers.some(b => b.modified) || Ed.leaves(tab.wroot).some(w => w.buffer.modified || w.prev.some(b => b.modified)),
+    };
+  });
+}
+function activate(f: EdFrameState, index: number) {
+  f.tabIndex = index;
+  f.restoreScroll = true;
+  f.recenter = null;
+  if (f === frame() && f.sel) {
+    const w = f.sel, b = w.buffer;
+    b.pt = Math.min(w.pt, b.rope.length);
+    E.current = f.mini ? f.minibuf : b;
+    E.isearch = null;
+    E.goalCol = null;
+    if (useProjects()) setProject(f.tab);
+    if (E.frame) Ed.frameEvent('point', E.frame, b);
+  }
+  Ed.scheduleRender();
+}
+function select(index: number, f = frame()) {
+  if (index === f.tabIndex) return;
+  if (f.sel) f.sel.pt = f.sel.buffer.pt;
+  rememberProject(f.tab);
+  activate(f, index);
+}
+function replace(f: EdFrameState, tabs: EdTab[], selected: number) {
+  f.tabs = tabs;
+  f.closedTabs = [];
+  activate(f, selected);
+}
+function makeTab(project?: string | null) {
+  const f = frame();
+  const name = L.call('generate-new-buffer-name', ['*untitled*']) as string;
+  const w = new Ed.Window(Ed.getBufferCreate(name));
+  f.tabs.splice(f.tabIndex + 1, 0, { wroot: w, sel: w, buffers: [w.buffer], winHistory: [], winFuture: [], project });
+  select(f.tabIndex + 1, f);
+}
+function switchProject(root: string | null) {
+  const f = frame();
+  if (!useProjects()) {
+    f.tab.project = root;
+    L.set('project-root', root || false);
+    return false;
+  }
+  rememberProject(f.tab);
+  const index = f.tabs.findIndex(tab => (tab.project ?? null) === root);
+  if (index < 0) { makeTab(root); return false; }
+  select(index, f);
+  return true;
+}
+function frameSelected(old: EdFrameState, next: EdFrameState) {
+  if (!useProjects()) return;
+  rememberProject(old.tab);
+  if (old === E.implicit && next.tab.project === undefined) next.tab.project = old.tab.project;
+  setProject(next.tab);
+}
+function close(index: number) {
+  const f = frame();
+  if (f.tabs.length === 1) signal('user-error', 'Cannot close the sole tab');
+  const active = f.tab;
+  if (index === f.tabIndex && f.sel) { f.sel.pt = f.sel.buffer.pt; rememberProject(active); }
+  const [tab] = f.tabs.splice(index, 1);
+  f.closedTabs.push({ tab, index });
+  if (f.closedTabs.length > 20) f.closedTabs.shift();
+  if (tab === active) activate(f, Math.min(index, f.tabs.length - 1));
+  else { f.tabIndex = f.tabs.indexOf(active); Ed.scheduleRender(); }
+}
+function reopen() {
+  const f = frame(), closed = f.closedTabs.pop();
+  if (!closed) return signal('user-error', 'No closed tab');
+  const active = f.tab, index = Math.min(closed.index, f.tabs.length);
+  f.tabs.splice(index, 0, closed.tab);
+  f.tabIndex = f.tabs.indexOf(active);
+  select(index, f);
+}
+function move(index: number) {
+  const f = frame(), from = f.tabIndex;
+  if (index === from) return;
+  f.tabs.splice(index, 0, f.tabs.splice(from, 1)[0]);
+  f.tabIndex = index;
+  Ed.scheduleRender();
+}
+function step(n: number) {
+  const f = frame(), len = f.tabs.length;
+  select(((f.tabIndex + n) % len + len) % len, f);
+}
+function number(x: SchemeValue, what: string, min: number, max: number) {
+  const n = typeof x === 'string' && /^[+-]?\d+$/.test(x.trim()) ? Number(x) : x;
+  if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < min || n > max)
+    return signal('user-error', `${what} must be an integer${min >= 0 ? ` from ${min} to ${max}` : ''}`) as never;
+  return n;
+}
+const absent = (x: SchemeValue) => L.absent(x) || x === '';
+const tabNumber = (x: SchemeValue) => number(x, 'Tab number', 1, frame().tabs.length) - 1;
+const count = (x: SchemeValue) => absent(x) ? 1 : number(x, 'Count', -Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
+CMD('tab-new', '', '&optional FILE', 'Open an empty tab, or visit FILE in a new tab.', ([file]) => {
+  makeTab(useProjects() ? null : undefined);
+  return absent(file) ? false : Ed.visit(String(file));
+});
+CMD('tab-close', '', '&optional NUMBER', 'Close tab NUMBER (default: current), keeping its buffers open.', ([n]) => { close(absent(n) ? frame().tabIndex : tabNumber(n)); return false; });
+CMD('tab-next', 'p', '&optional COUNT', 'Switch to the next tab, wrapping at the end.', ([n]) => { step(count(n)); return false; });
+CMD('tab-previous', '<c>', '&optional COUNT', 'Switch to the previous tab, wrapping at the start.', ([n]) => { step(-count(n)); return false; });
+CMD('evil-tab-next', '<c>', '&optional NUMBER', 'Switch to the next tab, or to tab NUMBER (gt).', ([n]) => { if (absent(n)) step(1); else select(tabNumber(n)); return false; });
+CMD('tab-first', '', '', 'Switch to the first tab.', () => { select(0); return false; });
+CMD('tab-last', '', '', 'Switch to the last tab.', () => { select(frame().tabs.length - 1); return false; });
+CMD('tab-select', 'nSelect tab number: ', 'NUMBER', 'Switch to tab NUMBER, starting at 1.', ([n]) => { select(tabNumber(n)); return false; });
+CMD('tab-move', 'nMove tab to position: ', 'NUMBER', 'Move the current tab to position NUMBER, starting at 1.', ([n]) => { move(tabNumber(n)); return false; });
+CMD('evil-tab-move', '', '&optional NUMBER', 'Move this tab after tab NUMBER (0: first; default: last).', ([n]) => {
+  const f = frame(), z = absent(n) ? f.tabs.length : number(n, 'Tab number', 0, f.tabs.length);
+  move(z > f.tabIndex ? z - 1 : z); return false;
+});
+CMD('tab-rename', 'sRename tab (empty for default): ', 'NAME', 'Name the current tab NAME; empty restores its default name.', ([n]) => { frame().tab.name = String(n).trim() || undefined; Ed.scheduleRender(); return false; });
+CMD('tab-undo', '', '', 'Reopen the most recently closed tab.', () => { reopen(); return false; });
+
+function click(tab: EdTab, button: number) {
+  const f = frame(), index = f.tabs.indexOf(tab);
+  if (f.mini || index < 0) return;
+  if (button === 0) select(index, f);
+  else if (button === 1) { try { close(index); } catch (e) { Ed.reportError(e); } }
+  Ed.render();
+}
+const domKeys = new WeakMap<HTMLElement, string>();
+function dom(f: EdFrame) {
+  const entries = items(f);
+  let bar = f.parts.tabs;
+  if (!bar && !entries.length) return false;
+  const windows = f.el('windows')!, doc = windows.ownerDocument;
+  if (!bar) {
+    Ed.host.page.addStyle('edwin-tab-bar-style', `
+.ed-tab-bar { flex: none; display: flex; overflow-x: auto; align-items: stretch; background: var(--ed-ml-inactive, var(--panel)); color: var(--ed-fg, var(--fg)); }
+.ed-tab-bar[hidden] { display: none; }
+.ed-tab-bar button { flex: 0 0 auto; max-width: 28ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: inherit; color: inherit; background: transparent; border: 0; padding: 2px 1ch; }
+.ed-tab-bar button[aria-selected=true] { background: var(--ed-ml-bg, var(--ml-bg, var(--panel))); font-weight: 700; box-shadow: inset 0 -2px var(--accent); }
+`);
+    bar = f.parts.tabs = doc.createElement('div');
+    bar.className = 'ed-tab-bar'; bar.setAttribute('role', 'tablist'); bar.setAttribute('aria-label', 'Editor tabs');
+    windows.before(bar);
+    const down = (e: MouseEvent) => { if (e.button <= 1) e.preventDefault(); };
+    const action = (e: MouseEvent) => {
+      if (e.button > 1) return;
+      const button = (e.target as Element).closest('button');
+      const tab = button && f.tabs[Number(button.dataset.tab)];
+      if (!tab) return;
+      e.preventDefault(); f.focus(); click(tab, e.button);
+    };
+    for (const [name, fn] of [['mousedown', down], ['click', action], ['auxclick', action]] as const) {
+      bar.addEventListener(name, fn); f.listeners.push([bar, name, fn]);
+    }
+  }
+  const changed = bar.hidden !== !entries.length;
+  bar.hidden = !entries.length;
+  const key = JSON.stringify(entries.map(({ label, selected, modified }) => [label, selected, modified]));
+  if (domKeys.get(bar) === key) return changed;
+  domKeys.set(bar, key);
+  const buttons = entries.map(({ label, selected, modified }, i) => {
+    const b = doc.createElement('button'); b.type = 'button'; b.dataset.tab = String(i);
+    b.textContent = `${i + 1}${modified ? '*' : ''}: ${label}`;
+    b.title = label; b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', String(selected));
+    return b;
+  });
+  bar.replaceChildren(...buttons);
+  const selected = buttons[f.tabIndex];
+  if (selected && (selected.offsetLeft < bar.scrollLeft || selected.offsetLeft + selected.offsetWidth > bar.scrollLeft + bar.clientWidth))
+    bar.scrollLeft = selected.offsetLeft;
+  return true;
+}
+Ed.tabs = { items, dom, click, switchProject, frameSelected, replace };
+})();

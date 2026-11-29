@@ -374,6 +374,10 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
     Ed.setWindowBuffer(prev || E.buffers.find(x => !x.name.startsWith(' ') && x !== b) || E.buffers[0], w);
   }
   for (const w of Ed.allWindows()) w.prev = w.prev.filter(x => x !== b);
+  for (const f of [E.implicit, ...E.frames]) {
+    for (const tab of f.tabs) tab.buffers = tab.buffers.filter(x => x !== b);
+    for (const { tab } of f.closedTabs) tab.buffers = tab.buffers.filter(x => x !== b);
+  }
   if (E.current === b) E.current = E.mini ? E.minibuf : E.win!;
   Ed.runHookSafely('buffer-list-update-hook', []);
   return T;
@@ -767,20 +771,32 @@ function sameFile(file: string) {
 function visit(name: string) {
   /* In served mode files are edwind's buffers: the protocol client opens the replica (sync.ts). */
   if (Ed.hooks.visit) return Ed.hooks.visit(name);
+  return visitLocal(name, true);
+}
+/* Load a local file without changing the current window when building a saved layout. */
+function visitLocal(name: string, display: boolean) {
   const file = fileOf(name);
-  const existing = E.buffers.find(b => b.file === file) || sameFile(file);
-  if (existing) { Ed.setWindowBuffer(existing); if (Ed.hooks.visited) Ed.hooks.visited(existing, file, false); return existing; }
+  const existing = E.buffers.find(b => !b.shared && b.file === file) || sameFile(file);
+  if (existing) {
+    if (display) Ed.setWindowBuffer(existing);
+    if (Ed.hooks.visited) Ed.hooks.visited(existing, file, false);
+    return existing;
+  }
   let content;
   try { content = Ed.Store.get(file) ?? (host.files ? null : shippedConfig(name)); }
   catch (e) { signal('file-error', `Cannot read ${name}: ${e && e.message ? e.message : e}`); }
+  if (!display && content === null) return null;
   const b = Ed.getBufferCreate(Ed.getBuffer(name) ? L.call('generate-new-buffer-name', [name]) as string : name);
   b.text = content ?? ''; b.pt = 0; b.file = file; b.mode = Ed.modeFor(name); b.modified = false; b.undo = [];
   if (Ed.hooks.visited) Ed.hooks.visited(b, file, true);
-  Ed.setWindowBuffer(b);
-  if (content === null) Ed.message('(New file)');
+  if (display) {
+    Ed.setWindowBuffer(b);
+    if (content === null) Ed.message('(New file)');
+  }
   { const save = E.current; E.current = b; try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = save; } }
   return b;
 }
+Ed.openLocalFile = name => visitLocal(name, false);
 Ed.visit = visit;
 /* The name visit takes for edwind's buffer ID. In a frame it is the id. The desktop program's visit sends a
    path under the notes directory to edwind and opens every other one itself (native/js/main.ts), so there a

@@ -370,6 +370,11 @@ of a line, swap the two characters before point."
    ("C-x 2" . split-window-below)     ("C-x 3" . split-window-right)
    ("C-x 0" . delete-window)          ("C-x 1" . delete-other-windows)
    ("C-x o" . other-window)           ("M-o" . other-window)
+   ("C-x t 2" . tab-new)            ("C-x t 0" . tab-close)
+   ("C-x t o" . tab-next)           ("C-x t O" . tab-previous)
+   ("C-x t p" . tab-previous)       ("C-x t RET" . tab-select)
+   ("C-x t m" . tab-move)           ("C-x t r" . tab-rename)
+   ("C-x t u" . tab-undo)
    ("C-c <left>" . winner-undo)       ("C-c <right>" . winner-redo)
    ("C-c d" . insert-date)))
 

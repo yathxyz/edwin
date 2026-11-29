@@ -167,18 +167,28 @@ class Window {
 }
 interface Split extends EdSplit {}
 class Split { constructor(dir: 'h' | 'v', children: EdWindowNode[]) { this.dir = dir; this.children = children; this.parent = null; this.el = null; for (const c of children) c.parent = this; } }
-/* The per-frame state (R9.2): a window tree (wroot, sel, the winner history), a minibuffer with its
-   echo area, prompt and flash, and whether the frame has the keyboard. A Frame (below) adds the page
+/* The per-frame state (R9.2): tabs own the window trees, selections and winner history; a frame owns the
+   minibuffer with its echo area, prompt and flash, and whether it has the keyboard. A Frame adds the page
    parts. With no frame (headless: edwind, the tests, a served runtime before its first card) the
    implicit state E.implicit holds one window tree, so the core works unchanged. */
 interface FrameState extends EdFrameState {}
 class FrameState {
   constructor() {
-    this.wroot = null; this.sel = null; this.winHistory = []; this.winFuture = [];
+    this.tabs = [{ wroot: null, sel: null, winHistory: [], winFuture: [], buffers: [] }];
+    this.tabIndex = 0; this.closedTabs = [];
     this.minibuf = new Buffer(' *Minibuf-1*'); this.minibuf.mode = 'minibuffer-mode'; this.minibuf.minibuf = true;
     this.mini = null; this.miniFlash = ''; this.echo = ''; this.prompt = null; this.focused = false;
     this.restoreScroll = false; this.recenter = null;
   }
+  get tab() { return this.tabs[this.tabIndex]; }
+  get wroot() { return this.tab.wroot; }
+  set wroot(v) { this.tab.wroot = v; }
+  get sel() { return this.tab.sel; }
+  set sel(v) { this.tab.sel = v; }
+  get winHistory() { return this.tab.winHistory; }
+  set winHistory(v) { this.tab.winHistory = v; }
+  get winFuture() { return this.tab.winFuture; }
+  set winFuture(v) { this.tab.winFuture = v; }
 }
 E.implicit = new FrameState();
 /* The frame the core is working on: the one being drawn (render swaps it in), else the selected one,
@@ -191,8 +201,15 @@ for (const [k, f] of [['root', 'wroot'], ['sel', 'sel'], ['winHistory', 'winHist
 Object.defineProperty(E, 'win', { get() { return E.sel ? E.sel.buffer : null; }, set(b) { if (E.sel) E.sel.buffer = b; } });
 function leaves(node: EdWindowNode | null, out?: EdWindow[]): EdWindow[] { out = out || []; if (!node) return out; if (node instanceof Window) out.push(node); else for (const c of (node as EdSplit).children) leaves(c, out); return out; }
 function windowList() { return leaves(E.root); }
-/* Every window of every frame, the implicit tree included. */
-function allWindows() { const out = leaves(E.implicit.wroot); for (const f of E.frames) leaves(f.wroot, out); return out; }
+/* Live and reopenable windows must follow buffer edits and kills, even when not on screen. */
+function allWindows() {
+  const out: EdWindow[] = [];
+  for (const f of [E.implicit, ...E.frames]) {
+    for (const tab of f.tabs) leaves(tab.wroot, out);
+    for (const { tab } of f.closedTabs) leaves(tab.wroot, out);
+  }
+  return out;
+}
 /* The selected window of the selected frame, whatever frame is being drawn. */
 const selWin = () => (E.frame || E.implicit).sel;
 /* Every minibuffer (one per frame, plus the implicit one). */
@@ -215,9 +232,23 @@ function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
   const i = E.buffers.indexOf(b);
   if (i > 0) { E.buffers.splice(i, 1); E.buffers.unshift(b); }
   w.buffer = b; w.pt = b.pt;
-  if (w === E.sel) { E.current = E.mini ? E.minibuf : b; E.restoreScroll = true; }
+  if (w === E.sel) {
+    E.current = E.mini ? E.minibuf : b; E.restoreScroll = true;
+    const history = FS().tab.buffers;
+    if (history[0] !== b) {
+      const j = history.indexOf(b);
+      if (j >= 0) history.splice(j, 1);
+      history.unshift(b);
+      if (history.length > 20) history.pop();
+    }
+  }
 }
-function otherBuffer() { return E.buffers.find(b => b !== E.win && !b.name.startsWith(' ') && !windowList().some(w => w.buffer === b)) || E.buffers.find(b => b !== E.win && !b.name.startsWith(' ')) || E.win!; }
+function otherBuffer() {
+  const ws = windowList(), b = E.win, history = FS().tab.buffers;
+  const eligible = (x: EdBuffer) => x !== b && !x.name.startsWith(' ');
+  const hidden = (x: EdBuffer) => eligible(x) && !ws.some(w => w.buffer === x);
+  return history.find(hidden) || E.buffers.find(hidden) || history.find(eligible) || E.buffers.find(eligible) || b!;
+}
 function replaceNode(oldNode: EdWindowNode, newNode: EdWindowNode) {
   const p = oldNode.parent;
   newNode.parent = p;
@@ -413,6 +444,7 @@ function selectFrame(f: EdFrame) {
   const old = E.frame || E.implicit;
   if (old.sel && old.sel.buffer) old.sel.pt = old.sel.buffer.pt;
   E.frame = f;
+  Ed.tabs?.frameSelected(old, f);
   if (f.sel && f.sel.buffer) { const b = f.sel.buffer; b.pt = Math.min(f.sel.pt, b.rope.length); E.current = f.mini ? f.minibuf : b; }
   return f;
 }
@@ -2268,6 +2300,7 @@ function fitsRows(seg: string, m: EcMetrics, cols: number, nowrap: boolean) {
 /* Build or update the DOM for the window tree, then draw each window. */
 function ensureWindowDom() {
   const root = $('windows')!, doc = root.ownerDocument;
+  const switched = root.firstChild !== E.root!.el;
   const build = (node: EdWindowNode): HTMLElement => {
     if (node instanceof Window) {
       if (!node.el) {
@@ -2276,7 +2309,8 @@ function ensureWindowDom() {
         node.ml = doc.createElement('div'); node.ml.className = 'modeline';
         node.ml.innerHTML = '<span class="ml-tag" hidden></span><span class="ml-state"></span><span class="ml-name"></span><span class="ml-pos"></span><span class="ml-mode"></span><span class="ml-extra"></span><span class="ml-sync"></span><span class="ml-cmd"></span>';
         node.el.appendChild(node.view); node.el.appendChild(node.ml);
-        (node.view as EcView)._win = node; if (sizeWatch) sizeWatch.observe(node.view, { box: 'border-box' });
+        (node.view as EcView)._win = node;
+        if (!switched && sizeWatch) sizeWatch.observe(node.view, { box: 'border-box' });
         if (hooks.wireWindow) hooks.wireWindow(node);
       }
       return node.el;
@@ -2290,7 +2324,13 @@ function ensureWindowDom() {
     return node.el;
   };
   const top = build(E.root!);
-  if (root.firstChild !== top) { root.textContent = ''; root.appendChild(top); sizeChanged(); }
+  if (root.firstChild !== top) {
+    if (sizeWatch) {
+      for (const view of root.querySelectorAll('.win > .text')) sizeWatch.unobserve(view);
+      for (const view of top.querySelectorAll('.win > .text')) sizeWatch.observe(view, { box: 'border-box' });
+    }
+    root.textContent = ''; root.appendChild(top); sizeChanged();
+  }
   while (root.children.length > 1) { root.removeChild(root.lastChild!); sizeChanged(); }
 }
 function windowRows(w: EdWindow) { if (!w.view) return w.rows || 24; const m = metrics(w); return Math.max(1, Math.floor(m.ch0 / m.lh)); }
@@ -2471,6 +2511,7 @@ function render() {
 }
 function frameKey(f: EdFrame) {
   let k = (f.mini ? 'm' : '') + f.echo + '|' + f.miniFlash + '|' + E.metricsGen + '|' + E.sizeGen + '|' + (hooks.statusKey ? hooks.statusKey() : '') + (f.backend ? '|' + f.focused + ':' + f.theme + ':' + JSON.stringify(f.backend.size()) : '');
+  k += JSON.stringify(Ed.tabs.items(f).map(({ label, selected, modified }) => [label, selected, modified]));
   for (const w of leaves(f.wroot)) {
     const b = w.buffer;
     k += `|${w.id}:${b.id}:${b.ver}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
@@ -2485,6 +2526,7 @@ function renderFrame(f: EdFrame) {
   withFrame(f, () => renderOne(f));
 }
 function renderOne(f: EdFrame) {
+  if (Ed.tabs.dom(f)) sizeChanged();
   ensureWindowDom();
   const echo = $('echo') as EcEcho;
   echoMoved(echo);

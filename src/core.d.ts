@@ -1,3 +1,5 @@
+/// <reference path="./window-state.d.ts" />
+
 /* Edwin's shared types: the model the core files (src/*.ts) and desktop Edwin (native/js/*.ts)
    hand each other, and the globals one file sets and the next reads.
 
@@ -2069,7 +2071,8 @@ type EdDisplayEvent =
 type EdDisplayHit =
   | { area: 'text'; window: EdWindow; pos: number }
   | { area: 'modeline'; window: EdWindow }
-  | { area: 'divider' | 'echo'; window?: undefined }
+  | { area: 'tab'; tab: EdTab; window?: undefined }
+  | { area: 'divider' | 'echo' | 'tab-bar'; window?: undefined }
   | null;
 /* A glyph of a rendered line: T shown in W cells, at offset P, with classes K; CUR: the cursor's cell. */
 interface EdGlyph {
