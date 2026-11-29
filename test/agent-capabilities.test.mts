@@ -9,8 +9,9 @@ import { validateAgentHub } from '../server/agent-sessions.mts';
 import { clientSurface } from './agent-client-surface.mts';
 
 test('unconfigured served clients: loading the three scripts adds only dormant Ed installers', async t => {
+  // Explicit control inventory, not an agent-name filter applied to the subject under test.
   // Both clients boot the same ordinary runtime; only the subject loads the three optional installers.
-  const ordinary = 'scheme runtime text undo-tree editor-core editor-prims evil-core pool complete extras stack ai evil-ex org markdown dired brain proc vc vc-diff vc-git vc-jj compile lsp-rpc syntax editorconfig format lsp ot sync history-view display'.split(' ');
+  const ordinary = 'scheme runtime text fuzzy undo-tree editor-core editor-prims evil-core pool complete extras stack ai evil-ex org markdown dired brain palette start-screen proc vc vc-diff vc-git vc-jj compile lsp-rpc syntax editorconfig format lsp ot sync history-view window-tabs window-layouts display'.split(' ');
   const installers = ['installAgentSessions', 'installAgentTranscript', 'installAgentPrompts'];
   // Native boot's FILES is checked against host-node's in native.test.mts. Check the pages' load order too.
   for (const page of ['index.html', 'console/index.html']) {

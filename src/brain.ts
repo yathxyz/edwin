@@ -12,6 +12,14 @@
    in a side window that follows point. The agenda is a read-only buffer in brain-agenda-mode, a line a task;
    in legacy mode it follows edwind's task feed. A new task is written
    in a Markdown buffer of its own, its fields in the front matter (brain-task-capture). */
+interface BrainPickerRow { id: string; kind: string; title: string; annotation: string }
+declare var EdBrainPicker: {
+  search(query?: string): Promise<readonly BrainPickerRow[]>;
+  preview(id: string): Promise<string>;
+  open(id: string): Promise<EdBuffer | false>;
+  today(): Promise<readonly { id: string; title: string }[] | null>;
+};
+
 /* A row of brain-titles: ALIAS is the alias that matched when the title did not, ORG_ID the node's Org id when
    it has one, PATH the file of a note under the notes root. */
 interface BrainRow { id: string; kind: string; title: string; alias: string | null; tags: string[]; org_id: string | null; path: string | null }
@@ -200,8 +208,8 @@ async function ask(cmd: string, ...args: unknown[]) { return replyValue(await re
 const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
 /* As many names as the minibuffer can show at once and narrow from. */
 const LIMIT = 50;
-async function titles(q: string, kind?: string, onCancel?: (cancel: () => void) => void): Promise<BrainRow[]> {
-  const v = replyValue(await request('brain-titles', [kind ? { q, kind, limit: LIMIT } : { q, limit: LIMIT }], onCancel));
+async function titles(q: string, kind?: string, onCancel?: (cancel: () => void) => void, limit = LIMIT): Promise<BrainRow[]> {
+  const v = replyValue(await request('brain-titles', [kind ? { q, kind, limit } : { q, limit }], onCancel));
   if (!isObj(v) || !Array.isArray(v.results)) return signal('user-error', 'Brain did not return search results.');
   const rows: unknown[] = v.results;
   return rows.filter((r): r is BrainRow => isObj(r) && typeof r.id === 'string' && typeof r.kind === 'string' && typeof r.title === 'string');
@@ -252,17 +260,11 @@ function labelRows(rows: BrainRow[]) {
 const annotation = (r: BrainRow | undefined) => (!r ? '' : r.kind.padEnd(10) + ' ' + (r.kind === 'note' ? (r.path || '') + (r.alias ? `  → ${oneLine(r.title)}` : '') : tagText(r.tags)));
 /* Typing pauses this long before brain is asked again. */
 const DEBOUNCE_MS = 120;
-/* Read a node: the candidates are brain's names for the input, asked for again as it changes (empty: the nodes
-   changed last). The completer answers with the rows of the last answer. While they are the answer for the input
-   shown they are shown as brain gave them, since brain matched them and the minibuffer's own filter reads
-   capitals and regexp characters otherwise; meanwhile the minibuffer filters them. An answer replaces them when
-   it is for the input still shown, and one that is not is dropped.
-   The answer is the row picked, or the text when it names none: one last question finds the row whose title is
-   exactly that text. RET typed ahead of brain's answer picks nothing from the names of an earlier input: brain
-   is asked for what was typed, and the row is the one titled exactly so, else the first, as RET on the
-   candidates would have taken. */
+/* Fuzzy-rank recent names and any extra names Brain finds. When RET beats the reply, an
+   exact remote title takes precedence over the automatically highlighted fuzzy choice. */
 async function readNode(prompt: string, initial: string): Promise<{ row: BrainRow | null; text: string }> {
-  let shown = labelRows(await titles(initial)), answered = initial, typed = initial, timer = 0;
+  const seed = await titles(initial);
+  let shown = labelRows(seed), answered = initial, typed = initial, timer = 0;
   let generation = 0, cancel: (() => void) | undefined;
   const supersede = () => { generation++; cancel?.(); cancel = undefined; clearTimeout(timer); };
   /* Whether the candidates are for the input: brain's answer for it, or the input is one of them, completed. */
@@ -278,9 +280,11 @@ async function readNode(prompt: string, initial: string): Promise<{ row: BrainRo
         cancel = undefined;
         /* A candidate the highlight was moved to stays highlighted where the new answer has it. */
         const c = m.cache, held = c && m.index > 0 && m.index < c.length ? c[m.index] : null;
-        shown = labelRows(rows); answered = text;
+        const ids = new Set(rows.map(r => r.id));
+        shown = labelRows([...rows, ...seed.filter(r => !ids.has(r.id))]); answered = text;
         /* The minibuffer caches the candidates by input: these are new ones for the same input. */
-        m.cache = null; m.scroll = 0; if (m.index > 0) m.index = Math.max(0, held === null ? 0 : shown.labels.indexOf(held));
+        m.cache = null; m.scroll = 0;
+        if (m.index > 0 && held !== null) m.index = Math.max(0, Ed.miniCandidates().indexOf(held));
         Ed.scheduleRender();
       }, e => {
         if (generation !== mine || E.mini !== m) return;
@@ -288,12 +292,21 @@ async function readNode(prompt: string, initial: string): Promise<{ row: BrainRo
       });
     }, DEBOUNCE_MS);
   };
-  let text: string;
-  try { text = (await Ed.readMini(prompt, initial, () => shown.labels, { kind: 'brain-node', keepOrder: true, filtered: t => t === answered, annotate: l => annotation(shown.by.get(l)), onChange })); }
+  let text: string, moved = false;
+  try {
+    text = await Ed.readMini(prompt, initial, () => shown.labels, {
+      kind: 'brain-node', keepOrder: true, query: t => t.toLowerCase(), annotate: l => annotation(shown.by.get(l)),
+      onChange, onSelect: c => { moved = c !== null && (E.mini?.index ?? 0) > 0; },
+    });
+  }
   finally { supersede(); }
-  if (current()) return { row: shown.by.get(text) || (text.trim() ? await titled(text.trim()) : null), text: text.trim() };
-  const name = typed.trim(), rows = name ? await titles(name) : [];
-  return { row: named(rows, name) || rows[0] || null, text: name };
+  const selected = shown.by.get(text);
+  if (current() || (selected && moved)) return { row: selected || (text.trim() ? await titled(text.trim()) : null), text: text.trim() };
+  const name = typed.trim();
+  let rows: BrainRow[] = [];
+  try { if (name) rows = await titles(name); }
+  catch (e) { if (!selected) throw e; }
+  return { row: named(rows, name) || selected || rows[0] || null, text: name };
 }
 
 /* ---------- a node as a buffer ---------- */
@@ -1050,6 +1063,49 @@ for (const n of ['brain-new-note', 'brain-node-find', 'brain-node-insert', 'brai
   'brain-task-state', 'brain-task-done', 'brain-task-schedule', 'brain-task-due', 'brain-task-priority', 'brain-task-title', 'brain-task-tag', 'brain-task-add',
   'brain-task-capture', 'brain-task-edit', 'brain-capture-finalize', 'brain-capture-kill', 'brain-capture-state', 'brain-capture-priority', 'brain-capture-schedule', 'brain-capture-due', 'brain-capture-tags']) L.put(intern(n), 'evil-repeat', intern('abort'));
 
+globalThis.EdBrainPicker = {
+  async search(query = '') {
+    if (!useCli() && !attached()) return [];
+    const kinds = ['note', 'task'];
+    const rows = (await Promise.all(kinds.map(kind => titles(query, kind, undefined, 200).catch(() => [])))).flat();
+    return rows.filter(r => kinds.includes(r.kind)).map(r => ({
+      id: r.id, kind: r.kind, title: oneLine(r.alias || r.title) || r.id,
+      annotation: r.kind === 'note' ? [r.path, r.alias ? oneLine(r.title) : ''].filter(Boolean).join(' · ') : tagText(r.tags),
+    }));
+  },
+  async preview(id) {
+    const held = E.buffers.find(b => b.brainNote?.id === id);
+    if (held) return held.text;
+    const n = await node(id);
+    if (n.kind !== 'note') return recordText(n);
+    const src = Array.isArray(n.props?.sources) ? n.props.sources[0] : null;
+    if (typeof src === 'string') {
+      const open = E.buffers.find(b => b.file === src || b.id === src);
+      if (open) return open.text;
+      if (attached()) {
+        const result = (await legacyReply('fs-preview', { path: src })).value;
+        if (isObj(result) && typeof result.text === 'string') return result.text;
+      } else {
+        const files = Ed.host.files;
+        const text = files ? await files.preview(src) : Ed.Store.get(src);
+        if (text !== null) return text;
+      }
+    }
+    return n.body ?? oneLine(n.title);
+  },
+  open,
+  async today() {
+    if (!useCli() && !attached()) return null;
+    const from = Org.strftime('%F', Org.ORG.now());
+    const { value } = await reply('brain-agenda', { from, days: 1 });
+    if (!isObj(value) || !Array.isArray(value.dated)) return null;
+    const unique = new Map<string, { id: string; title: string }>();
+    for (const d of value.dated) if (isObj(d) && d.date === from) {
+      for (const t of tasksOf(d.tasks)) unique.set(t.id, { id: t.id, title: oneLine(t.title) || refOfTask(t) });
+    }
+    return [...unique.values()];
+  },
+};
 globalThis.Brain = {
   open, noteTitled, saveNote,
   status: {

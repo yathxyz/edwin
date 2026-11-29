@@ -80,7 +80,10 @@ export async function clientSurface(socket: string, files: string[], kind: 'brow
     const el = doc.createElement('div'); doc.body.appendChild(el);
     Ed.makeFrame(el, { buffer: Ed.getBuffer('*scratch*'), kind: 'console' });
     const sync = await boot; await Ed.whenIdle(); Ed.frameRender();
-    assert.equal(sync.ready, true); assert.deepEqual(Object.entries(sync.welcome.caps), [['bootstrap', true]]);
+    assert.equal(sync.ready, true);
+    assert.equal(sync.welcome.caps.bootstrap, true);
+    assert.equal(sync.welcome.caps.boundedOpen, true);
+    assert.equal(sync.welcome.caps.agentHub, undefined);
     assert.ok(Ed.getBuffer('*scratch*') && L.isCommand(L.intern('evil-normal-state')) && el.querySelector('.ml-name'));
     const dom: unknown[] = []; domListeners(doc.documentElement, 'html', dom);
     const names = (obj: object) => Reflect.ownKeys(obj).map(String).sort();

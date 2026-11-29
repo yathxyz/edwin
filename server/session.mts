@@ -160,7 +160,9 @@ export class Client {
     const resume = this.caps.bootstrap;
     const bootstrap = kind === 'frame' && isObj(resume);
     const imageEpoch = this.server.image.servedEpoch();
-    this.send({ t: 'welcome', proto: PROTO, build: this.server.build, boot: this.server.boot, imageEpoch, gen: this.server.image.gen, caps: bootstrap ? { bootstrap: true } : {} });
+    const caps: Record<string, unknown> = bootstrap ? { bootstrap: true } : {};
+    if (kind === 'frame' && this.caps.boundedOpen === true) caps.boundedOpen = true;
+    this.send({ t: 'welcome', proto: PROTO, build: this.server.build, boot: this.server.boot, imageEpoch, gen: this.server.image.gen, caps });
     this.log.info('client', { event: 'connect', cid, kind, device: this.device });
     if (this.server.stopping) { this.send({ t: 'error', code: 'shutting_down', msg: 'edwind is stopping' }); this.destroy(); return; }
     if (bootstrap) {
@@ -180,8 +182,10 @@ export class Client {
   }
   onOpen(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg), buf = str(msg, 'buf'), since = int(msg, 'since', true);
-    const create = msg.create === true;
-    return this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, create });
+    const boundedBytes = int(msg, 'boundedBytes', true);
+    if (boundedBytes !== undefined && (boundedBytes < 1 || boundedBytes > 16 * 1024 * 1024 || msg.create === true))
+      throw new ProtoError('bad_request', 'Invalid bounded open');
+    return this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, create: msg.create === true, boundedBytes });
   }
   onEdit(msg: WireMessage): Promise<void> {
     const buf = str(msg, 'buf'), base = int(msg, 'base'), seq = int(msg, 'seq');

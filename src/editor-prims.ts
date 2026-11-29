@@ -378,6 +378,10 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
     Ed.setWindowBuffer(prev || E.buffers.find(x => !x.name.startsWith(' ') && x !== b) || E.buffers[0], w);
   }
   for (const w of Ed.allWindows()) w.prev = w.prev.filter(x => x !== b);
+  for (const f of [E.implicit, ...E.frames]) {
+    for (const tab of f.tabs) tab.buffers = tab.buffers.filter(x => x !== b);
+    for (const { tab } of f.closedTabs) tab.buffers = tab.buffers.filter(x => x !== b);
+  }
   if (E.current === b) E.current = E.mini ? E.minibuf : E.win!;
   Ed.runHookSafely('buffer-list-update-hook', []);
   return T;
@@ -423,7 +427,12 @@ D('window-buffer', '[window]', 'The buffer WINDOW shows.', ([w]) => (w instanceo
 D('window?', 'x', '#t if X is a window.', ([x]) => x instanceof Ed.Window);
 D('get-buffer-window', 'buffer', 'A window showing BUFFER, or #f.', ([b]) => Ed.windowFor(Ed.toBuffer(b)) || false);
 D('select-window', 'window', 'Make WINDOW the selected window.', ([w]) => { if (!(w instanceof Ed.Window)) signal('wrong-type-argument', 'expected a window, got', w); Ed.selectWindow(w as EdWindow); return w; });
-D('set-window-buffer', 'window buffer', 'Show BUFFER in WINDOW.', ([w, b]) => { Ed.setWindowBuffer(Ed.toBuffer(b), w instanceof Ed.Window ? w : E.sel); return false; });
+D('set-window-buffer', 'window buffer', 'Show BUFFER in WINDOW of the active tab.', ([w, b]) => {
+  const win = w instanceof Ed.Window ? w : E.sel!;
+  Ed.requireWindow(win);
+  Ed.setWindowBuffer(Ed.toBuffer(b), win);
+  return false;
+});
 D('window-point', '[window]', 'Point in WINDOW.', ([w]) => { const win = w instanceof Ed.Window ? w : E.sel!; return (win === E.sel ? win.buffer.pt : win.pt) + 1; });
 D('pop-to-buffer', 'buffer [select]', 'Show BUFFER in another window (splitting if needed) and select it unless SELECT is #f.', ([b, sel]) => { const buf = b instanceof Ed.Buffer ? b : Ed.getBufferCreate(str(b)); return Ed.popToBuffer(buf, sel === undefined || truthy(sel)); });
 D('display-buffer', 'buffer', 'Show BUFFER in another window without selecting it.', ([b]) => Ed.popToBuffer(b instanceof Ed.Buffer ? b : Ed.getBufferCreate(str(b)), false));
@@ -442,6 +451,7 @@ CMD('winner-redo', '', '', 'Go forward again after winner-undo (C-c <right>).', 
 });
 function windowRect(w: EdWindow) { if (!w.el) Ed.ensureWindowDom(); return w.el!.getBoundingClientRect(); }
 function windowInDirection(dir: string) {
+  if (E.frame?.root && E.frame.preview) { Ed.ensureWindowDom(); Ed.scheduleRender(); }
   const me = windowRect(E.sel!), cx = (me.left + me.right) / 2, cy = (me.top + me.bottom) / 2;
   let best: EdWindow | null = null, bestD = Infinity;
   for (const w of Ed.windowList()) {
@@ -858,28 +868,48 @@ function sameFile(file: string) {
   const t = host.files.truename(file);
   return E.buffers.find(b => b.file && !b.shared && !Ed.hooks.remoteFiles?.isPath(b.file) && host.files!.truename(b.file) === t) || null;
 }
-function visit(name: string) {
+function visit(name: string, display = true) {
   const remote = Ed.hooks.remoteFiles;
-  if (remote?.isPath(name)) return remote.visit(name);
+  if (remote?.isPath(name)) return remote.visit(name, display);
   /* In served mode files are edwind's buffers: the protocol client opens the replica (sync.ts). */
-  if (Ed.hooks.visit) return Ed.hooks.visit(name);
+  return Ed.hooks.visit ? Ed.hooks.visit(name, display) : visitLocal(name, display);
+}
+function findLocalFile(name: string) {
   const file = fileOf(name);
-  const existing = E.buffers.find(b => b.file === file) || sameFile(file);
-  if (existing) { Ed.setWindowBuffer(existing); if (Ed.hooks.visited) Ed.hooks.visited(existing, file, false); return existing; }
+  return E.buffers.find(b => !b.shared && b.file === file) || sameFile(file);
+}
+/* READ is supplied by layout restore: use the bounded host reader and never create missing files. */
+function visitLocal(name: string, display: boolean, read?: (file: string) => string | null) {
+  const file = fileOf(name);
+  const existing = findLocalFile(file);
+  if (existing) {
+    if (display) Ed.setWindowBuffer(existing);
+    Ed.hooks.visited?.(existing, file, false);
+    return existing;
+  }
   let content, stamp;
-  try { stamp = diskStamp(file); content = Ed.Store.get(file) ?? (host.files ? null : shippedConfig(name)); }
+  try {
+    stamp = diskStamp(file);
+    content = read ? read(file) : Ed.Store.get(file) ?? (host.files ? null : shippedConfig(name));
+  }
   catch (e) { signal('file-error', `Cannot read ${name}: ${e && e.message ? e.message : e}`); }
-  const b = Ed.getBufferCreate(Ed.getBuffer(name) ? L.call('generate-new-buffer-name', [name]) as string : name);
+  if (read && content === null) return null;
+  const label = read ? fileLabel(file) : name;
+  const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
   b.text = content ?? ''; b.pt = 0; b.file = file; b.mode = Ed.modeFor(name); Ed.clearUndo(b);
   noteDisk(b, stamp);
   Ed.markSaved(b);
   if (Ed.hooks.visited) Ed.hooks.visited(b, file, true);
-  Ed.setWindowBuffer(b);
-  if (content === null) Ed.message('(New file)');
+  if (display) {
+    Ed.setWindowBuffer(b);
+    if (content === null) Ed.message('(New file)');
+  }
   try { L.resetOps(); turnOnVisitedMode(b); } catch (e) { Ed.reportError(e); }
   { const save = E.current; E.current = b; try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = save; } }
   return b;
 }
+Ed.openLocalFile = visitLocal;
+Ed.findLocalFile = findLocalFile;
 Ed.visit = visit;
 /* The name visit takes for edwind's buffer ID. In a frame it is the id. The desktop program's visit sends a
    path under the notes directory to edwind and opens every other one itself (native/js/main.ts), so there a
@@ -887,7 +917,12 @@ Ed.visit = visit;
 Ed.servedName = id => { const notes = String(L.get('notes-directory') || ''); return host.files && notes && !/^(\/|~\/)/.test(id) ? notes.replace(/\/?$/, '/') + id : id; };
 /* Where there are directories (dired.ts) the name is read as a path, completed from its directory, and a
    directory is shown as a listing; elsewhere the candidates are the recent files. */
-const readFileName = (prompt: string) => (Ed.hooks.readFileName && Ed.hooks.readFileName(prompt)) || Ed.readMini(prompt, '', () => (Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list()), { kind: 'file', annotate: Ed.annotateFile, listOrder: true });
+const readFileName = (prompt: string) => {
+  const path = Ed.hooks.readFileName?.(prompt);
+  if (path) return path;
+  const files = Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list();
+  return Ed.readMini(prompt, '', () => files, { kind: 'file', annotate: Ed.annotateFile, listOrder: true });
+};
 CMD('find-file', async () => [await readFileName('Find file: ')], 'FILENAME', 'Visit FILENAME, or list it when it is a directory (dired).', ([n]) => {
   const given = str(n), name = Ed.hooks.remoteFiles?.isPath(given) ? given : given.trim();
   if (!name) signal('user-error', 'No file name given');
@@ -1046,6 +1081,7 @@ D('%after-file-save', 'RESULT THEN', 'Call THEN after RESULT completes (internal
 const LEAVE_PAGE = 'Edwin runs inside this page; close the tab to quit. Unsaved buffers are lost.';
 const exitCode = (a: SchemeValue) => (a === undefined || a === false || a === NIL ? 0 : a === true ? 1 : num(a) & 255);
 const modifiedFiles = () => E.buffers.filter(b => b.file && b.modified);
+const modifiedBuffers = () => E.buffers.filter(b => b.modified);
 function saveFrom(b: EdBuffer) {
   const was = E.current; E.current = b;
   try { return L.call('save-buffer', []); } finally { E.current = was; }
@@ -1057,6 +1093,7 @@ function guardBrainDraftsOnExit() {
 D('can-kill-emacs?', '', 'True when this host runs Edwin as a program that kill-emacs can end (the desktop shell); #f in a page.', () => bool(Ed.hooks.killEmacs));
 D('display-graphic-p', '&optional FRAME', 'True unless the selected frame is drawn on a character terminal.', () => bool(!(E.frame && E.frame.backend && E.frame.backend.tty)));
 D('modified-file-buffers', '', 'The buffers that visit a file and have unsaved changes.', () => listOf(modifiedFiles()));
+D('modified-buffers', '', 'All live buffers with unsaved changes, including fileless buffers.', () => listOf(modifiedBuffers()));
 CMD('kill-emacs', '', '&optional ARG', 'End the program with exit status ARG (0 when absent, 1 for #t), dropping unsaved changes.', ([a]) => {
   if (!Ed.hooks.killEmacs) { Ed.message(LEAVE_PAGE); return false; }
   guardBrainDraftsOnExit();
@@ -1084,7 +1121,7 @@ CMD('save-buffers-kill-terminal', async () => {
     }
     if (save) await saveFrom(b);
   }
-  if (modifiedFiles().length) {
+  if (modifiedBuffers().length) {
     const v = (await Ed.readMini('Modified buffers exist; exit anyway? (yes or no) ', '')).trim();
     if (v !== 'yes') return [false];
   }
@@ -1157,7 +1194,10 @@ CMD('consult-imenu', async () => {
   } finally { if (cancelled) { b.pt = start; w.start = startScroll; } }
   return [items[names.indexOf(v)].pos + 1];
 }, 'position', 'Jump to a definition or heading in this buffer, with live preview (SPC s i).', ([p]) => { const b = cur(); EvilCore.pushJump(b, b.pt); b.pt = (p as number) - 1; E.recenter = 'top'; return false; });
-CMD('consult-recent-file', async () => [await Ed.readMini('Recent file: ', '', () => (Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list()), { kind: 'file', require: true, annotate: Ed.annotateFile, keepOrder: true })], 'file', 'Visit a saved file, the last visited first (SPC f r): recentf order, unsorted, as consult does.', ([f]) => visit(f as string));
+CMD('consult-recent-file', async () => {
+  const files = Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list();
+  return [await Ed.readMini('Recent file: ', '', () => files, { kind: 'file', require: true, annotate: Ed.annotateFile, keepOrder: true })];
+}, 'file', 'Visit a saved file, with fuzzy matching and recentf order among ties (SPC f r).', ([f]) => visit(f as string));
 CMD('kill-current-buffer', '', '', 'Kill the current buffer without asking (SPC b k).', () => L.call('kill-buffer', [cur()]));
 
 /* ---------- Scheme-style names for the Emacs predicates ---------- */

@@ -3,6 +3,7 @@
 // per send, newline framed on the wire). A second writer is an EditClient with an ot-sim style replica.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -198,6 +199,98 @@ test('feature activation: no agentHub leaves the agent UI and key bindings absen
   assert.deepEqual([...E.aux.keys()].filter((name: string) => agentName.test(name)), []);
   assert.equal(L.evalText('(lookup-key global-map "C-c a !")'), false);
   assert.equal(L.evalText('(lookup-key global-map "C-c a p")'), false);
+});
+
+test('restoring a shared file opens a fresh replica through edwind', async t => {
+  const id = note('layout-shared.md', '# heading\ntext from edwind\n');
+  const { Ed: core, L: l } = freshFrame();
+  await core.bootServed({ transport: transport(dir.cfg.socket) });
+  await core.layouts.start(dir.cfg.socket, false);
+  t.after(() => core.sync.shutdown());
+  const b = await core.visit(id);
+  b.pt = 10;
+  await l.call('layout-save', ['notes']);
+  core.sync.close(id);
+  assert.equal(core.sync.buffers.has(id), false);
+  await l.call('layout-restore', ['notes']);
+  const restored = core.E.current;
+  assert.notEqual(restored, b);
+  assert.equal(restored, core.sync.buffers.get(id));
+  assert.equal(restored.text, '# heading\ntext from edwind\n');
+  assert.equal(restored.pt, 10);
+});
+
+test('a disconnected restore keeps the unsaved replica of the same daemon and ID', async () => {
+  const id = note('layout-offline.md', 'disk\n');
+  const { Ed: core, L: l } = freshFrame();
+  await core.bootServed({ transport: transport(dir.cfg.socket) });
+  await core.layouts.start(dir.cfg.socket, false);
+  const b = await core.visit(id);
+  await l.call('layout-save', ['offline']);
+  core.sync.shutdown();
+  await until(() => core.sync.state === 'offline', 'frame to disconnect');
+  b.pt = 0; core.insertText(b, 'unsaved ');
+  core.setWindowBuffer(core.getBuffer('*scratch*'));
+  await l.call('layout-restore', ['offline']);
+  assert.equal(core.E.current, b);
+  assert.equal(b.text, 'unsaved disk\n');
+  assert.equal(b.modified, true);
+});
+
+test('saving a wrong-daemon placeholder retains its original shared identity', async t => {
+  const id = note('layout-same-name.md', 'only the original daemon is permitted\n');
+  const { Ed: core, L: l } = freshFrame();
+  await core.bootServed({ transport: transport(dir.cfg.socket) });
+  t.after(() => core.sync.shutdown());
+  await core.layouts.start('/tmp/first-edwind.sock', false);
+  await core.visit(id);
+  await l.call('layout-save', ['from A']);
+  core.sync.close(id);
+  await core.layouts.start('/tmp/second-edwind.sock', false);
+  await l.call('layout-restore', ['from A']);
+  const unavailable = core.E.current;
+  assert.equal(unavailable.text, '');
+  assert.match(core.E.echo, /different edwind connection/);
+  await l.call('layout-save', ['copied on B']);
+  core.setWindowBuffer(core.getBuffer('*scratch*'));
+  await l.call('layout-restore', ['copied on B']);
+  assert.equal(core.E.current, unavailable);
+  assert.equal(core.sync.buffers.has(id), false);
+  await core.layouts.start('/tmp/first-edwind.sock', false);
+  await l.call('layout-restore', ['copied on B']);
+  assert.equal(core.E.current, core.sync.buffers.get(id));
+  assert.equal(core.E.current.text, 'only the original daemon is permitted\n');
+});
+
+test('layout reads through edwind refuse a FIFO without blocking the daemon', { skip: process.platform === 'win32', timeout: 8000 }, async t => {
+  // Own the daemon: if the regular-file guard regresses, a blocked FIFO cannot wedge the suite cleanup.
+  const fixture = makeDir(), daemon = await startEdwind(fixture);
+  const { Ed: core, L: l } = freshFrame();
+  t.after(async () => { core.sync.shutdown(); await stopEdwind(daemon, 'SIGKILL'); fs.rmSync(fixture.root, { recursive: true, force: true }); });
+  await core.bootServed({ transport: transport(fixture.cfg.socket) });
+  await core.layouts.start(fixture.cfg.socket, false);
+  const id = 'layout-fifo.md';
+  const file = path.join(fixture.dirs.notes, id);
+  const buffer = { kind: 'shared', name: id, source: fixture.cfg.socket };
+  execFileSync('mkfifo', [file]);
+  core.host.storage.set('edwin:layout:layout-fifo', JSON.stringify({ version: 2, selected: 0, tabs: [{
+    selected: 0, history: [], root: { buffer, point: 0, start: 0, hscroll: 0, previous: [] },
+  }] }));
+  await l.call('layout-restore', ['fifo']);
+  assert.equal(core.E.current.text, '');
+  assert.match(core.E.echo, /not a regular file/);
+  assert.ok(!(await core.sync.call({ cmd: 'status' })).error);
+});
+
+test('served boot binds the palette without enabling Agent Hub commands or keys', () => {
+  const palette = L.intern('command-palette');
+  assert.ok(L.isCommand(palette));
+  assert.ok(Ed.whereIs(palette).includes('SPC SPC'));
+  for (const name of ['agent-sessions', 'agent-prompt-compose', 'agent-session-answer']) {
+    assert.equal(L.isCommand(L.intern(name)), false, name);
+  }
+  assert.equal(Ed.lookupKey('C-c a p', E.win), undefined);
+  assert.equal(Ed.lookupKey('C-c a !', E.win), undefined);
 });
 
 test('R4.11 served boot: no frame, the shipped Scheme loaded, nothing read from browser stores, candidates set', async () => {

@@ -12,14 +12,51 @@
 'use strict';
 const doc = document, root = doc.documentElement;
 const mem = new Map<string, string>();
+const volatile = new Map<string, string>();
+let storageDB: Promise<IDBDatabase> | undefined;
+/* IndexedDB holds the authoritative value for update(), including on plain HTTP. A renderer's
+   localStorage cache can lag another renderer, so use it only to migrate old data and boot fast. */
+function openStorageDB() {
+  if (storageDB) return storageDB;
+  const { promise, resolve, reject } = Promise.withResolvers<IDBDatabase>();
+  const open = indexedDB.open('edwin-storage', 1);
+  open.onupgradeneeded = () => open.result.createObjectStore('updates');
+  open.onsuccess = () => resolve(open.result);
+  open.onerror = () => reject(open.error);
+  return storageDB = promise;
+}
 const storage: EdHostStorage = {
-  get(k) { try { const v = localStorage.getItem(k); if (v !== null) return v; } catch (e) { /* in memory only */ } return mem.has(k) ? mem.get(k)! : null; },
-  set(k, v) { v = String(v); mem.set(k, v as string); try { localStorage.setItem(k, v as string); return true; } catch (e) { return false; } },
-  remove(k) { mem.delete(k); try { localStorage.removeItem(k); } catch (e) { /* in memory only */ } },
+  get(k) {
+    if (volatile.has(k)) return volatile.get(k)!;
+    try { const v = localStorage.getItem(k); if (v !== null) return v; } catch (e) { /* in memory only */ }
+    return mem.get(k) ?? null;
+  },
+  set(k, v) { v = String(v); volatile.delete(k); mem.set(k, v as string); try { localStorage.setItem(k, v as string); return true; } catch (e) { return false; } },
+  remove(k) { volatile.delete(k); mem.delete(k); try { localStorage.removeItem(k); } catch (e) { /* in memory only */ } },
   keys() {
     const s = new Set(mem.keys());
+    for (const k of volatile.keys()) s.add(k);
     try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k !== null) s.add(k); } } catch (e) { /* in memory only */ }
     return [...s];
+  },
+  async update(k, update) {
+    let db: IDBDatabase;
+    try { db = await openStorageDB(); }
+    catch { volatile.set(k, update(storage.get(k))); return; }
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const tx = db.transaction('updates', 'readwrite'), store = tx.objectStore('updates');
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+    const read = store.get(k);
+    read.onsuccess = () => {
+      try {
+        const value = update(typeof read.result === 'string' ? read.result : storage.get(k));
+        const write = store.put(value, k);
+        // Mirror in transaction order. Never use the mirror to merge once the record exists.
+        write.onsuccess = () => { if (!storage.set(k, value)) volatile.set(k, value); };
+      } catch (e) { tx.abort(); reject(e); }
+    };
+    await promise;
   },
 };
 /* The shipped Scheme: the texts the page fetched from scm/ (EdHost.sources = {name: text}), set by the standalone

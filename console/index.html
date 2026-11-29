@@ -62,6 +62,7 @@ body.offline #notice { display: block; }
 <script src="src/scheme.js"></script>
 <script src="src/runtime.js"></script>
 <script src="src/text.js"></script>
+<script src="src/fuzzy.js"></script>
 <script src="src/undo-tree.js"></script>
 <script src="src/editor-core.js"></script>
 <script src="src/editor-prims.js"></script>
@@ -76,6 +77,8 @@ body.offline #notice { display: block; }
 <script src="src/markdown.js"></script>
 <script src="src/dired.js"></script>
 <script src="src/brain.js"></script>
+<script src="src/palette.js"></script>
+<script src="src/start-screen.js"></script>
 <script src="src/agent-sessions.js"></script>
 <script src="src/agent-transcript.js"></script>
 <script src="src/agent-prompts.js"></script>
@@ -93,6 +96,8 @@ body.offline #notice { display: block; }
 <script src="src/ot.js"></script>
 <script src="src/sync.js"></script>
 <script src="src/history-view.js"></script>
+<script src="src/window-tabs.js"></script>
+<script src="src/window-layouts.js"></script>
 <script src="src/display.js"></script>
 <script>
 (async () => {
@@ -120,7 +125,7 @@ body.offline #notice { display: block; }
   frame.focus();
   state(Ed.sync.state);
   window.__edwin = { Ed, frame, get state() { return Ed.sync.state; } };
-  booted.catch(e => { console.error(e); st.textContent = 'boot failed: ' + (e && e.message || e); });
+  booted.then(() => Ed.layouts.start(location.origin), e => { console.error(e); st.textContent = 'boot failed: ' + (e && e.message || e); });
 })();
 </script>
 </body>

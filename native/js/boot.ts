@@ -5,18 +5,21 @@
    edwinclient, whose boot is edwind's, Ed.bootServed) main.ts loads this file itself.
 
    EdBootAttach set: load the core without booting it. */
+declare var EdNativeLateFiles: string[];
+
 (function () {
 'use strict';
 const N = globalThis.__n;
 /* The core files, in load order: host-node.cts's FILES (a test keeps the two equal). */
-const FILES = ['scheme', 'runtime', 'text', 'undo-tree', 'editor-core', 'editor-prims', 'evil-core', 'pool', 'complete', 'extras', 'stack', 'ai', 'evil-ex', 'org', 'markdown', 'dired', 'brain', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'proc', 'vc', 'vc-diff', 'vc-git', 'vc-jj', 'compile', 'lsp-rpc', 'syntax', 'editorconfig', 'format', 'lsp', 'ot', 'sync', 'history-view', 'display'];
+const FILES = ['scheme', 'runtime', 'text', 'fuzzy', 'undo-tree', 'editor-core', 'editor-prims', 'evil-core', 'pool', 'complete', 'extras', 'stack', 'ai', 'evil-ex', 'org', 'markdown', 'dired', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'proc', 'vc', 'vc-diff', 'vc-git', 'vc-jj', 'compile', 'lsp-rpc', 'syntax', 'editorconfig', 'format', 'lsp', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts', 'display'];
 
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'direct';
-/* Agent installers only run in served frames. Standalone loads views and rendering after snapshot restore. */
+/* Agent installers only run in served frames. Standalone loads these views after snapshot restore. */
+const LATE = ['brain', 'history-view', 'display'];
 for (const f of FILES) {
-  if (globalThis.EdBootAttach || (!f.startsWith('agent-') && f !== 'history-view' && f !== 'display')) N.load(f);
+  if (globalThis.EdBootAttach || (!f.startsWith('agent-') && !LATE.includes(f))) N.load(f);
 }
 const Ed = globalThis.Ed, L = globalThis.L;
 
@@ -30,4 +33,5 @@ Ed.hooks.beforeUserInit = () => L.evalText(`(begin
 if (!globalThis.EdBootAttach) Ed.boot({ deferUserInit: true });
 globalThis.EdBooted = globalThis.EdBootAttach ? 'loaded' : 'booted';
 globalThis.EdNativeFiles = FILES;
+globalThis.EdNativeLateFiles = LATE;
 })();

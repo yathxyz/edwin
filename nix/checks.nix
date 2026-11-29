@@ -82,7 +82,14 @@ let
 in
 {
   # Edwin's editing core in Node with no browser and no page stand-ins (step E0 of the edwind plan).
-  edwin-headless = suite "headless" [ "headless.test.mts" ];
+  edwin-headless = suite "headless" [
+    "headless.test.mts"
+    "fuzzy.test.mts"
+    "minibuffer-review.test.mts"
+    "palette.test.mts"
+    "preview-local.test.mts"
+    "start-screen.test.mts"
+  ];
   edwin-history = suite "history" [
     "undo-tree.test.mts"
     "history-view.test.mts"
@@ -102,7 +109,7 @@ in
     export HOME=$TMPDIR
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
-    node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts
+    node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts ${edwin}/edwin/test/prescient-browser.test.mts
     touch $out
   '';
 
@@ -265,7 +272,7 @@ in
   # and the face and palette tables checked against index.html's, markdown-mode's and Org's stylesheets; one theme
   # setting (load-theme) reaching the terminal's, the window's and the page's frames; the jump pulse drawn as a
   # face in both kinds of model frame and cleared again.
-  edwin-display = suite "display" [ "display.test.mts" ];
+  edwin-display = suite "display" [ "display.test.mts" "window-layouts.test.mts" ];
 
   # The desktop program's JavaScript (DT1): the terminal encoder and decoder (native/js/term.ts, with the
   # colour-scheme reports, mode 2031, that a terminal frame follows), and the core's seams it uses (files on a disk, leaving with an exit status, input events). The program itself is

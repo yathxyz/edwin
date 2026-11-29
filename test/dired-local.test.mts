@@ -35,6 +35,7 @@ const files = {
   resolve, truename, cwd: CWD,
   label: (p: string) => (p.startsWith(CWD + '/') ? p.slice(CWD.length + 1) : p.startsWith(HOME + '/') ? '~/' + p.slice(HOME.length + 1) : p),
   read(n: string) { try { return fs.readFileSync(resolve(n), 'utf8'); } catch (e) { return null; } },
+  async preview(n: string) { throw new Error('Unexpected file preview in Dired: ' + n); },
   write(n: string, t: string) { fs.writeFileSync(resolve(n), t); },
   remove(n: string) { fs.rmSync(resolve(n), { force: true }); },
   list: () => [] as string[],

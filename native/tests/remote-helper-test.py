@@ -1,4 +1,5 @@
 """Fault-injection regressions for the Python sent over SSH, on a local temporary filesystem."""
+from contextlib import nullcontext
 import errno
 import os
 from pathlib import Path
@@ -173,6 +174,65 @@ supervise_search(busy, 0.5)
                     self.assertIn(b'channel closed' if disconnect else b'remote deadline', err)
                     with self.assertRaises(ProcessLookupError):
                         os.kill(pid, 0)
+
+    def test_12_preview_bounds_reads_and_preserves_utf8_prefix(self):
+        limit = 64 * 1024
+        header = b'\xef\xbb\xbffirst\r\n'
+        padding = b'x' * (limit - len(header) - 1)
+        self.path.write_bytes(header + padding + '€'.encode() + b'\xff')
+        preview = self.helper['preview']
+        expected = 'first\n' + padding.decode()
+        self.assertEqual(preview(str(self.path)), expected)
+        with self.path.open('rb', buffering=0) as f:
+            with patch.object(self.helper['Entry'], 'regular', return_value=nullcontext(f)) as opened:
+                self.assertEqual(preview(str(self.path)), expected)
+            opened.assert_called_once_with(buffering=0)
+            self.assertEqual(f.tell(), limit)
+
+    def test_13_preview_rejects_unpreviewable_entries(self):
+        preview = self.helper['preview']
+        self.assertIsNone(preview(str(self.path)))
+        os.mkfifo(self.path)
+        self.assertIsNone(preview(str(self.path)))
+        self.assertIsNone(preview(str(self.root)))
+        self.path.unlink()
+        for data in (b'binary\0text', b'invalid\xff', b'incomplete\xe2'):
+            with self.subTest(data=data):
+                self.path.write_bytes(data)
+                self.assertIsNone(preview(str(self.path)))
+        self.path.write_bytes(b'mixed\r\nlines\n')
+        self.assertEqual(preview(str(self.path)), 'mixed\r\nlines\n')
+
+    def test_14_project_inventory_recurses_only_into_visible_directories(self):
+        project = self.root / 'project'
+        (project / 'sub').mkdir(parents=True)
+        (project / '.hidden-dir').mkdir()
+        outside = self.root / 'outside'
+        outside.mkdir()
+        top, nested = project / 'top.txt', project / 'sub' / 'é file.txt'
+        for file in (top, nested, project / '.hidden', project / 'sub' / '.dot',
+                     project / '.hidden-dir' / 'hidden.txt', outside / 'outside.txt'):
+            file.touch()
+        (project / 'dir-link').symlink_to(outside, target_is_directory=True)
+        (project / 'file-link').symlink_to(top)
+        os.mkfifo(project / 'fifo')
+        self.assertEqual(self.helper['project_files'](str(project) + '/'),
+                         sorted([str(top), str(nested)]))
+
+    def test_15_project_inventory_caps_directory_and_entry_work(self):
+        project_files = self.helper['project_files']
+        for name in ('one', 'two', 'three', 'four'):
+            subdir = self.root / name
+            subdir.mkdir()
+            (subdir / 'visible').touch()
+        with patch.dict(self.helper, PROJECT_LIMIT=3):
+            self.assertEqual(len(project_files(str(self.root))), 2)
+        with patch.dict(self.helper, PROJECT_WORK=1):
+            self.assertEqual(project_files(str(self.root)), [])
+        for name in ('first', 'second', 'third', 'fourth'):
+            (self.root / name).touch()
+        with patch.dict(self.helper, PROJECT_LIMIT=3):
+            self.assertEqual(len(project_files(str(self.root))), 3)
 
 
 if __name__ == '__main__':

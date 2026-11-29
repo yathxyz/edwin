@@ -6,6 +6,10 @@ from contextlib import contextmanager
 
 DIR = os.O_RDONLY | os.O_DIRECTORY
 REG = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+PREVIEW_BYTES = 64 * 1024
+PROJECT_LIMIT = 5000
+PROJECT_WORK = 50000
+
 def main_args():
     global request_id, op, path, args, length
     request_id, op, path, *args = json.loads(sys.argv[1])
@@ -34,12 +38,12 @@ class Entry:
         return json.dumps([self.key, inode(st), st.st_size, st.st_mode,
                            st.st_uid, st.st_gid, st.st_mtime_ns, st.st_ctime_ns])
 
-    def regular(self):
+    def regular(self, buffering=-1):
         fd = os.open(self.name, REG, dir_fd=self.fd)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
             raise ValueError('Not a regular file: ' + repr(self.name))
-        return os.fdopen(fd, 'rb')
+        return os.fdopen(fd, 'rb', buffering=buffering)
 
 @contextmanager
 def locate(path, follow=True):
@@ -81,6 +85,38 @@ def version(path, follow=True):
 def regular(path):
     with locate(path) as entry:
         return entry.regular()
+
+def preview(path):
+    try:
+        with locate(path) as target:
+            st = target.info()
+            if st is None or not stat.S_ISREG(st.st_mode):
+                return None
+            # Unbuffered reads keep even read-ahead within the excerpt limit.
+            with target.regular(buffering=0) as f:
+                data = memoryview(bytearray(PREVIEW_BYTES))
+                size = 0
+                while size < PREVIEW_BYTES:
+                    count = f.readinto(data[size:])
+                    if not count:
+                        break
+                    size += count
+    except (OSError, ValueError):
+        return None
+    try:
+        text = str(data[:size], 'utf-8')
+    except UnicodeDecodeError as e:
+        if size != PREVIEW_BYTES or e.reason != 'unexpected end of data':
+            return None
+        # Keep the valid prefix when the byte cap cuts a character short.
+        text = str(data[:e.start], 'utf-8')
+    if '\0' in text:
+        return None
+    if text.startswith('\ufeff'):
+        text = text[1:]
+    if '\r\n' in text and not re.search(r'(?<!\r)\n', text):
+        text = text.replace('\r\n', '\n')
+    return text
 
 def entry(path, name):
     st = os.lstat(path)
@@ -294,9 +330,52 @@ def grep(path, pattern):
                 continue
     return rows
 
+def project_files(path):
+    rows = []
+    dirs_left, entries_left = PROJECT_LIMIT - 1, PROJECT_WORK
+    # Reserve space for the reply envelope; the transport caps output at 64 MiB.
+    wire_left = (64 << 20) - 256
+
+    def walk(fd, root, depth):
+        nonlocal dirs_left, entries_left, wire_left
+        with os.scandir(fd) as listing:
+            while entries_left and len(rows) < PROJECT_LIMIT:
+                e = next(listing, None)
+                if e is None:
+                    break
+                entries_left -= 1
+                name = e.name
+                if name.startswith('.') or re.search(r'[\udc80-\udcff]', name):
+                    continue
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        # Keep the number of open directory descriptors bounded too.
+                        if dirs_left and depth < 64:
+                            dirs_left -= 1
+                            child = os.open(name, DIR | os.O_NOFOLLOW, dir_fd=fd)
+                            try:
+                                walk(child, os.path.join(root, name), depth + 1)
+                            finally:
+                                os.close(child)
+                    elif e.is_file(follow_symlinks=False):
+                        full = os.path.join(root, name)
+                        cost = 6 * len(os.fsencode(full)) + 4  # worst-case ASCII JSON escaping
+                        if cost <= wire_left:
+                            wire_left -= cost
+                            rows.append(full)
+                except OSError:
+                    continue  # ignore inaccessible or concurrently removed children
+
+    fd = os.open(path, DIR)
+    try:
+        walk(fd, path, 0)
+    finally:
+        os.close(fd)
+    return sorted(rows)
+
 def supervise_search(fn, seconds=30):
-    # The client intentionally leaves stdin open during a search. EOF means that
-    # its channel went away. The supervisor can kill a child stuck inside re.search.
+    # The client intentionally leaves stdin open. EOF means that its channel went away.
+    # The supervisor can kill a child stuck in regex evaluation or filesystem traversal.
     pid = os.fork()
     if pid == 0:
         try:
@@ -339,6 +418,9 @@ signal.signal(signal.SIGTERM, interrupted)
 
 def main():
     if op == 'read':
+        limit = args[0] if args else None
+        if args and (len(args) != 1 or type(limit) is not int or not 0 < limit <= 16 * 1024 * 1024):
+            raise ValueError('Invalid layout read limit')
         with locate(path) as target:
             try:
                 f = target.regular()
@@ -347,11 +429,26 @@ def main():
                 return
             with f:
                 st = os.fstat(f.fileno())
+                if limit is not None and st.st_size > limit:
+                    raise ValueError('Remote file exceeds the layout read limit')
                 before = target.token(st)
                 reply(dict(token=before, size=st.st_size))
-                shutil.copyfileobj(f, sys.stdout.buffer, 65536)
+                if limit is None:
+                    shutil.copyfileobj(f, sys.stdout.buffer, 65536)
+                else:
+                    remaining = st.st_size
+                    while remaining:
+                        chunk = f.read(min(remaining, 65536))
+                        if not chunk:
+                            raise ValueError('Remote file changed while being read; try again')
+                        sys.stdout.buffer.write(chunk)
+                        remaining -= len(chunk)
+                    if f.read(1):
+                        raise ValueError('Remote file changed while being read; try again')
                 if version(path) != before:
                     raise ValueError('Remote file changed while being read; try again')
+    elif op == 'preview':
+        reply(preview(path))
     elif op == 'stat':
         try:
             with locate(path) as target:
@@ -430,6 +527,8 @@ def main():
     elif op == 'grep':
         os.chdir(path)
         supervise_search(lambda: reply(grep(os.getcwd(), args[0])))
+    elif op == 'project-files':
+        supervise_search(lambda: reply(project_files(path)))
     else:
         raise ValueError('Unknown remote file operation')
 

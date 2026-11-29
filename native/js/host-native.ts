@@ -53,9 +53,7 @@ readDirs();
 
 /* ---------- files: line ends and the byte order mark are kept per file ---------- */
 const shapes = new Map<string, { crlf: boolean; bom: boolean }>();   // absolute path -> { crlf, bom }
-function read(name: string, max?: number) {
-  const p = resolve(name);
-  let t = N.readFile(p, max);
+function normalizeFileText(p: string, t: string | null) {
   if (t === null) return null;
   const bom = t.charCodeAt(0) === 0xfeff;
   if (bom) t = t.slice(1);
@@ -63,6 +61,14 @@ function read(name: string, max?: number) {
   if (crlf) t = t.replace(/\r\n/g, '\n');
   shapes.set(p, { crlf, bom });
   return t;
+}
+function read(name: string, max?: number) {
+  const p = resolve(name);
+  return normalizeFileText(p, N.readFile(p, max));
+}
+function readRegular(name: string, maxBytes: number) {
+  const p = resolve(name);
+  return normalizeFileText(p, N.readRegularFile(p, maxBytes));
 }
 function write(name: string, text: string) {
   const p = resolve(name), sh = shapes.get(p) || { crlf: false, bom: false };
@@ -109,7 +115,8 @@ function rename(src: string, dst: string) {
   listCache = null;
 }
 const files: EdHostFiles = {
-  read, write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
+  read, readRegular, write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
+  async preview(name) { return (await globalThis.__native.previewFile(resolve(name)))?.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n') ?? null; },
   /* An opaque stamp, changed by an edit in place or an atomic replacement. */
   stamp: name => N.fileStamp(resolve(name)),
   get temp() { return TEMP; },
@@ -122,26 +129,50 @@ const files: EdHostFiles = {
 };
 
 /* ---------- storage ---------- */
-function jsonStorage(file: string): EdHostStorage & { flush(): void } {
-  let map = new Map<string, string>(), timer: number | null = null;
-  try { const t = N.readFile(file); if (t) map = new Map(Object.entries(JSON.parse(t))); } catch (e) { console.error('storage: ' + e.message); }
-  const flush = () => {
-    if (timer !== null) { clearTimeout(timer); timer = null; }
-    try { N.mkdirs(dirname(file)); N.writeFile(file, JSON.stringify(Object.fromEntries(map))); } catch (e) { console.error('storage: ' + e.message); }
+type NativeJsonStorage = EdHostStorage & { update: NonNullable<EdHostStorage['update']>; flush(): void };
+function jsonStorage(file: string): NativeJsonStorage {
+  const read = (): Map<string, string> => {
+    const text = N.readFile(file);
+    if (text) {
+      try { return new Map(Object.entries(JSON.parse(text))); }
+      catch (e) { console.error('storage: ' + e.message); }
+    }
+    return new Map();
   };
+  let map: Map<string, string>, timer: number | null = null;
+  try { map = read(); } catch (e) { console.error('storage: ' + e.message); map = new Map(); }
+  const dirty = new Map<string, string | null>();
+  const commit = (update?: (latest: Map<string, string>) => void) => {
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+    if (!dirty.size && !update) return;
+    try {
+      N.mkdirs(dirname(file));
+      N.withStorageLock(file + '.lock', () => {
+        /* Other editors may have committed since this editor opened. Only apply this editor's writes. */
+        const latest = read();
+        for (const [k, v] of dirty) { if (v === null) latest.delete(k); else latest.set(k, v); }
+        update?.(latest);
+        N.writeFile(file, JSON.stringify(Object.fromEntries(latest)));
+        map = latest;
+        dirty.clear();
+      });
+    } catch (e) { console.error('storage: ' + e.message); }
+  };
+  const flush = () => commit();
   const later = () => { if (timer === null) timer = setTimeout(flush, 2000); };
   return {
-    get: k => (map.has(k) ? map.get(k)! : null),
-    set: (k, v) => { map.set(k, String(v)); later(); return true; },
-    remove: k => { if (map.delete(k)) later(); },
+    get: k => map.get(k) ?? null,
+    set(k, v) { const text = String(v); map.set(k, text); dirty.set(k, text); later(); return true; },
+    remove(k) { if (map.delete(k)) { dirty.set(k, null); later(); } },
     keys: () => [...map.keys()],
+    update(k, update) { commit(latest => latest.set(k, update(latest.get(k) ?? null))); },
     flush,
   };
 }
 
 /* The storage the core holds: in memory until init() opens the state file behind it. */
 function deferredStorage(): EdHostStorage & { flush(): void; open(file: string): void } {
-  let inner: EdHostStorage & { flush(): void } | null = null;
+  let inner: NativeJsonStorage | null = null;
   const mem = new Map<string, string>();
   const use = () => inner;
   return {
@@ -149,6 +180,7 @@ function deferredStorage(): EdHostStorage & { flush(): void; open(file: string):
     set: (k, v) => { if (use()) return inner!.set(k, v); mem.set(k, String(v)); return true; },
     remove: k => { if (use()) inner!.remove(k); else mem.delete(k); },
     keys: () => (use() ? inner!.keys() : [...mem.keys()]),
+    update(k, update) { if (inner) return inner.update(k, update); mem.set(k, update(mem.get(k) ?? null)); },
     flush: () => { if (inner) inner.flush(); },
     open(file) { inner = jsonStorage(file); },
   };

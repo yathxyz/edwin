@@ -334,28 +334,40 @@ function checkLines(t: EdText, lines: [number, number]): [number, number] {
 }
 function evalString(s: string) { let v: SchemeValue = false; for (const f of L.readAll(s)) { L.resetOps(); v = L.ev(f); } return v; }
 async function exExecute(line: string) {
-  let s = line.replace(/^[\s:]+/, '');
+  const s = line.replace(/^[\s:]+/, '');
   if (!s) return;
   if (s[0] === '(') { const v = await evalString(s); Ed.message(pr(v, true)); return; }
   const b = cur(), t = b.rope;
   const r = parseRange(b, s);
-  s = s.slice(r.i).replace(/^\s+/, '');
-  const lines = r.lines ? checkLines(t, r.lines) : null;
-  if (!s || s === '|') {
+  const command = s.slice(r.i).replace(/^\s+/, '');
+  if (!command || command === '|') {
+    const lines = r.lines && checkLines(t, r.lines);
     if (!lines) return;
     EC.pushJump(b, b.pt);
     b.pt = firstNonBlank(b.rope, lineStartOf(b.rope, lines[1] === 0 ? 1 : lines[1]));
     return;
   }
   /* :!COMMAND: all that follows the ! is the shell line, whatever its first character. */
-  const m = /^(!|[a-zA-Z]+|&&|[&<>=~@*#]+)/.exec(s);
+  const m = /^(!|[a-zA-Z]+|&&|[&<>=~@*#]+)/.exec(command);
   if (!m) signal('user-error', `E492: Not an editor command: ${line}`);
-  let name = m![1], rest = s.slice(name.length);
+  let name = m![1], rest = command.slice(name.length);
   let bang = false;
   if (/^[<>]+$/.test(name) && name.length > 1) { rest = name.slice(1) + rest; name = name[0]; }
   if (rest[0] === '!' && name !== '!') { bang = true; rest = rest.slice(1); }
-  const arg = rest.replace(/^\s+/, '');
+  let arg = rest.replace(/^\s+/, '');
   const e = resolveEx(name);
+  let lines = r.lines;
+  if (lines) {
+    const address = e && L.prop(e.cmd, 'evil-ex-address');
+    // Tab commands read a leading decimal address as their argument, not as a buffer line.
+    if (address === intern('tab')) {
+      const number = s.slice(0, r.i);
+      if (!/^\d+$/.test(number) || arg) signal('user-error', 'Expected a single tab number');
+      arg = number;
+      lines = null;
+    } else if (address === intern('none')) signal('user-error', 'E481: No range allowed');
+    else lines = checkLines(t, lines);
+  }
   if (!e) signal('user-error', `E492: Not an editor command: ${line}`);
   const saved = E.ex;
   E.ex = { lines: lines && lines[0] === 0 ? [1, Math.max(1, lines[1])] : lines, arg: arg || null, bang, name, line };
@@ -389,7 +401,7 @@ CMD('evil-ex', async () => {
   let init = '';
   if (st === 'visual') { EC.visualRange(b, true); init = "'<,'>"; }
   else if (E.prefixArg !== null) { const c = Ed.prefixNumeric(E.prefixArg); init = c === 1 ? '.' : `.,.+${c - 1}`; }
-  return [await Ed.readMini(':', init, exCompleter, { history: E.exHistory, label: exLabel, kind: 'ex', keepOrder: true, noIndex: true })];
+  return [await Ed.readMini(':', init, exCompleter, { history: E.exHistory, label: exLabel, match: c => c, kind: 'ex', keepOrder: true, noIndex: true })];
 }, 'COMMAND', 'Read an ex command line and run it (:). A line that starts with ( is evaluated as Lisp.', async ([s]: [string]) => {
   if (!s.trim()) return false;
   E.lastEx = s;
