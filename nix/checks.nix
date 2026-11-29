@@ -96,6 +96,13 @@ in
     "history-diff-review.test.mts"
     "shared-history-review.test.mts"
   ];
+  edwin-side-diff = pkgs.runCommand "edwin-side-diff" {
+    nativeBuildInputs = [ pkgs.nodejs pkgs.gitMinimal pkgs.jujutsu ];
+  } ''
+    export HOME=$TMPDIR
+    node --test ${edwin}/edwin/test/side-diff*.test.mts
+    touch $out
+  '';
 
   # Native module fixtures and real terminal tests (including fake SSH), without the GUI.
   edwin-native-modules = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin.overrideAttrs {

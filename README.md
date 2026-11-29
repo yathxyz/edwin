@@ -74,6 +74,42 @@ All three settings default to `#f`. Enable any of them in `init.scm`:
 (set! layout-restore-last-session #t)  ; save on exit and restore on startup without file/stdin args
 ```
 
+## Side-by-side diff and merge
+
+Use `M-x diff-files`, `M-x diff-buffers`, `M-x diff-buffer-with-file`, `:diffsplit FILE`, or
+`edwin --diff LEFT RIGHT`. A comparison opens in its own tab. Panes scroll together, do not wrap,
+and show filler rows, line colours, and word highlights. Select a pane by clicking it or with
+`C-x o` / `C-w w`. Closing the comparison returns to the opening tab without discarding edits.
+
+| Action | Evil | Emacs (also works in Evil) |
+| --- | --- | --- |
+| Next / previous change | `]c` / `[c` | `C-c C-n` / `C-c C-p` |
+| Take a change into this pane | `do` | `C-c C-o` |
+| Push a change into the other pane | `dp` | `C-c C-d` |
+| Resolve with ours / theirs / both | | `C-c 1` / `C-c 2` / `C-c 3` |
+| Close comparison | `:tabclose` | `C-c C-q` |
+
+An active selection applies the command to every hunk intersecting it; use the `C-c` chords
+in Evil visual state. A merge is one ordinary undo step in the destination buffer. Snapshots
+from disk, history, a revision, or the index are read-only. In a three-pane conflict only the
+centre result is writable; save it normally after resolving the marker blocks.
+
+On the desktop, `M-x vc-status` and `M-x vc-log` show local Git or Jujutsu file rows. On a file
+row, `d` or `RET` compares it with the indicated source; in status, `i` compares with the Git
+index and `c` opens conflict resolution. `l` opens the log from status. You can also run
+`diff-file-revision`, `diff-file-index`, or `diff-file-conflict` directly. In the history view,
+`D` compares the selected historical state with the live buffer without checking it out.
+
+`M-x diff-toggle-ignore-whitespace` and `M-x diff-toggle-ignore-case` change the current
+comparison. Set `diff-ignore-whitespace` or `diff-ignore-case` in Scheme to default them on.
+`(diff-start LEFT RIGHT)` accepts buffers or their names. `(diff-changes)` returns one list per
+hunk with `(START END)` for each pane, using one-based buffer positions and exclusive ends.
+
+Edits trigger a debounced re-diff. Large comparisons use a worker; a pane over 8 Mi UTF-16
+code units or 400,000 lines, or a diff over the work limit, is refused. Binary (NUL-containing
+or non-UTF-8) files aren't supported. `/ssh:` file entry points report that they cannot read
+those paths; already-open text buffers can be compared without another file read.
+
 ## Pickers and startup
 
 Open the command palette with **`SPC SPC`** in Evil normal or visual state (also on the

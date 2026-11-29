@@ -23,6 +23,26 @@ test('the standalone page honors the saved init opting out of the start screen',
   assert.equal(name, '*scratch*');
 });
 
+test('side-by-side diff paints filler, word changes, and matching DOM rows', async t => {
+  const result = await inStandalonePage(t, `
+    const left = Ed.getBufferCreate('left.txt'), right = Ed.getBufferCreate('right.txt');
+    left.text = 'heading\\nold apple\\nanchor\\n';
+    right.text = 'heading\\nnew apple\\ninserted\\nanchor\\n';
+    await win.EdSideDiff.open([{buffer: left}, {buffer: right}]);
+    Ed.render();
+    const panes = [...doc.querySelectorAll('#windows .diff-pane')];
+    const a = panes[0].querySelectorAll('.ln'), b = panes[1].querySelectorAll('.ln');
+    return JSON.stringify({
+      filler: a[2].classList.contains('diff-gap'),
+      inserted: b[2].textContent,
+      words: panes.map(p => [...p.querySelectorAll('.diff-word')].map(w => w.textContent).join('')),
+      anchors: [a[3].textContent, b[3].textContent],
+      aligned: a[3].getBoundingClientRect().top === b[3].getBoundingClientRect().top,
+    });
+  `);
+  assert.deepEqual(JSON.parse(result), { filler: true, inserted: 'inserted', words: ['old', 'new'], anchors: ['anchor', 'anchor'], aligned: true });
+});
+
 test('a saved session wins over startup and restores the start screen in its own tab', async t => {
   const tab = (name: string) => ({
     root: { buffer: { kind: 'buffer', name }, point: 0, start: 0, hscroll: 0, previous: [] },

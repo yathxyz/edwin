@@ -639,6 +639,123 @@ fn a_dash_edits_standard_input() {
     assert_eq!(read(d.join("out.txt")), "piped text\n");
 }
 
+// The encoder starts each changed grid row with CUP to column 1. Ignore styling and any
+// same-row repositioning; count both copies within one physical row and synchronized draw.
+fn side_diff_paired_row(out: &[u8], marker: &[u8]) -> Option<usize> {
+    let (mut row, mut hits) = (0, 0);
+    for part in out.split(|&b| b == b'\x1b') {
+        let Some(csi) = part.strip_prefix(b"[") else {
+            continue;
+        };
+        let Some(end) = csi.iter().position(|b| (b'@'..=b'~').contains(b)) else {
+            continue;
+        };
+        let params = &csi[..end];
+        match csi[end] {
+            b'H' if params.ends_with(b";1") => {
+                row = std::str::from_utf8(&params[..params.len() - 2])
+                    .ok()?
+                    .parse()
+                    .ok()?;
+                hits = 0;
+            }
+            b'h' | b'l' if params == b"?2026" => row = 0,
+            _ => {}
+        }
+        if row != 0 {
+            hits += csi[end + 1..]
+                .windows(marker.len())
+                .filter(|w| *w == marker)
+                .count();
+            if hits >= 2 {
+                return Some(row);
+            }
+        }
+    }
+    None
+}
+
+fn wait_for_side_diff_row(t: &mut Pty, from: usize, marker: &[u8]) -> usize {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(row) = side_diff_paired_row(&t.out[from..], marker) {
+            return row;
+        }
+        assert!(
+            Instant::now() < end && t.status.is_none(),
+            "no aligned row for {:?}; screen tail: {:?}",
+            String::from_utf8_lossy(marker),
+            tail(&t.out)
+        );
+        t.pump(20);
+    }
+}
+
+#[test]
+fn side_diff_cli_aligns_merges_undoes_and_restores_the_tab() {
+    let d = workdir("side-diff");
+    let common = "seam-alpha\nseam-beta\nseam-gamma\nseam-delta\nseam-epsilon\n";
+    let left = format!("common-start\nleft-one\n{common}left-two\ncommon-end\n");
+    let right = format!("common-start\nright-one\nright-extra\n{common}right-two\ncommon-end\n");
+    let merged = format!("common-start\nright-one\nright-extra\n{common}left-two\ncommon-end\n");
+    std::fs::write(d.join("left.txt"), &left).unwrap();
+    std::fs::write(d.join("right work.txt"), &right).unwrap();
+    std::fs::write(d.join("prior.txt"), "prior-head\nprior-middle\nprior-tail\n").unwrap();
+    let mut t = Pty::spawn(
+        &d,
+        &["-nw", "--diff", "--", "left.txt", "right work.txt"],
+        &[],
+    );
+    t.ready();
+    let start = wait_for_side_diff_row(&mut t, 0, b"common-start");
+    assert_eq!(wait_for_side_diff_row(&mut t, 0, b"seam-alpha"), start + 3);
+    assert_eq!(wait_for_side_diff_row(&mut t, 0, b"common-end"), start + 9);
+
+    // Give the normal tab a buffer and point of its own, then return to the comparison.
+    t.keys("gt").keys(":e prior.txt\r").keys("jgt");
+    let from = t.out.len();
+    t.keys("gg]cdo");
+    wait_for_side_diff_row(&mut t, from, b"right-extra");
+    t.keys("G[cdp");
+    let from = t.out.len();
+    t.keys(":wa\r");
+    t.wait_for(from, b"Saved 2 buffers");
+    assert_eq!(read(d.join("left.txt")), merged);
+    assert_eq!(read(d.join("right work.txt")), merged);
+
+    let from = t.out.len();
+    t.keys("\x03\x11");
+    t.wait_for(from, b"prior-middle");
+    t.keys("dd:w\r").keys(":b left.txt\r").keys("u:wq\r");
+    assert_eq!(t.exit(), 0);
+    t.assert_final_leave(1);
+    assert_eq!(read(d.join("prior.txt")), "prior-head\nprior-tail\n");
+    assert_eq!(read(d.join("left.txt")), left);
+    assert_eq!(read(d.join("right work.txt")), merged);
+}
+
+#[test]
+fn side_diff_cli_has_help_and_rejects_invalid_arity() {
+    let d = workdir("side-diff-arity");
+    let o = std::process::Command::new(BIN)
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    assert!(contains(&o.stdout, b"--diff LEFT RIGHT"));
+    for args in [
+        &["--diff"][..],
+        &["--diff", "one"][..],
+        &["-g", "--diff", "one", "two", "three"][..],
+    ] {
+        let mut t = Pty::spawn(&d, args, &[]);
+        assert_eq!(t.exit(), 2, "{args:?}: {}", tail(&t.out));
+        t.pump(100);
+        assert!(contains(&t.out, b"--diff needs exactly two file names"));
+        assert!(!contains(&t.out, ENTER));
+    }
+}
+
 #[cfg(feature = "gui")]
 #[test]
 fn a_window_without_a_display_is_the_terminal() {
