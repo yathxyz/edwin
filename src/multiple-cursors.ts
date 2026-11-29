@@ -564,9 +564,8 @@ function each(w: EdWindow, s: SetOfCursors, invoke: () => SchemeValue, command: 
   } catch (error) { clean(); throw error; }
 }
 
-/* Commands with one target per buffer, window, or editor. Keep point-relative
-   motions and edits replayable, even in these areas (e.g. evil-window-top,
-   eval-last-sexp, org-cycle). A minibuffer read can also make a command run once. */
+/* Commands with one target per buffer, window, or editor. Keep point-relative motions and edits
+   replayable (e.g. evil-window-top, org-cycle). A minibuffer read can also make a command run once. */
 const once = new Set([
   'undo', 'undo-only', 'undo-redo', 'redo', 'evil-undo', 'evil-redo', 'undo-tree-visualize', 'buffer-history',
   'execute-extended-command', 'command-palette', 'evil-ex', 'isearch-forward', 'isearch-backward',
@@ -597,11 +596,14 @@ const once = new Set([
   'org-mode', 'markdown-mode', 'brain-mode',
   'org-global-cycle', 'org-overview', 'org-content', 'org-show-all', 'evil-close-folds', 'evil-open-folds',
   'eval-buffer', 'eval-expression', 'eval-in-frame', 'evil-source',
+  'eval-last-sexp', 'eval-print-last-sexp', 'eval-defun', 'eval-region', 'scheme-step-form',
+  'scheme-send-form', 'scheme-debug-last-error', 'scheme-help-at-point', 'scheme-find-definition-at-point',
+  'scheme-breakpoint', 'scheme-clear-breakpoint', 'scheme-trace', 'scheme-untrace', 'scheme-repl',
   'delete-trailing-whitespace', 'recentf-cleanup',
   'gptel', 'gptel-send', 'gptel-abort', 'gptel-resume', 'gptel-edit-memory',
   'gptel-rewrite', 'gptel-rewrite-apply', 'gptel-chat', 'gptel-chat-open', 'brain-backlinks',
 ]);
-const onceFamilies = /^(?:cursor-|tab-|layout-|evil-tab-|describe-|help-|corfu-|module-)/;
+const onceFamilies = /^(?:cursor-|tab-|layout-|evil-tab-|describe-|help-|corfu-|module-|scheme-repl-|debugger-)/;
 const replacesSelection = /^(?:self-insert-command|clipboard-yank|system-clipboard-yank|yank)$/;
 async function run(def: SchemeValue, b: EdBuffer, invoke: () => Promise<SchemeValue>) {
   const w = selected(), s = w && get(w);
