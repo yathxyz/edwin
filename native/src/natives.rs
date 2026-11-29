@@ -1804,7 +1804,7 @@ mod tests {
                 const old = __n.fileStamp(p);
                 assert(old && old === __n.fileStamp(link), 'stamp through symlink');
                 const [bytes, revision] = __n.readFileBytes(link, true);
-                assert(bytes.join() === '255,13,10' && revision === old, 'snapshot through symlink');
+                assert(bytes.join() === '255,13,10' && revision && revision === __n.readFileBytes(p, true)[1], 'snapshot through symlink');
                 assert(__n.sameFile(p, link), 'identity through symlink');
                 assert(__n.readRegularFileBytes(p, 3).join() === '255,13,10', 'exact byte limit');
                 const error = (p, limit) => {
@@ -1814,6 +1814,7 @@ mod tests {
                 assert(error(link, 3) === 'not a regular file', 'bounded reads do not follow symlinks');
                 __n.writeFile(p, Uint8Array.of(0xff));
                 assert(__n.fileStamp(p) !== old, 'stamp after replacement');
+                assert(__n.readFileBytes(link, true)[1] !== revision, 'revision after replacement');
                 'ok';
             "#).unwrap();
             let tc = &mut v8::TryCatch::new(scope);
