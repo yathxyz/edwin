@@ -655,23 +655,9 @@ On whole lines the first line and its indentation stay."
   (interactive "<c><x>")
   (apply (lambda (b e) (evil-yank b e 'line register)) (evil--lines count)))
 
-(evil-define-command (evil-paste-after count register)
-  "Paste the text of REGISTER after point, COUNT times (p)."
-  (interactive "<c><x>")
-  (evil--paste (evil-get-register register) (evil-register-type register) count #t))
-
-(evil-define-command (evil-paste-before count register)
-  "Paste the text of REGISTER before point, COUNT times (P)."
-  (interactive "<c><x>")
-  (evil--paste (evil-get-register register) (evil-register-type register) count #f))
-
-(evil-define-command (evil-visual-paste count register)
-  "Replace the selection with the text of REGISTER (p in Visual state).
-The replaced text goes to the unnamed register."
-  (interactive "<c><x>")
-  (let* ((text (evil-get-register register))
-         (rtype (evil-register-type register))
-         (range (evil-visual-range))
+(define (evil--visual-paste text rtype count)
+  "Replace the Visual selection with TEXT of type RTYPE, COUNT times."
+  (let* ((range (evil-visual-range))
          (beg (car range)) (end (cadr range)) (type (caddr range)))
     (evil-delete beg end type #f)
     (cond ((eq? type 'line)

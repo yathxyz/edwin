@@ -38,6 +38,7 @@ pub struct Text {
     swash: SwashCache,
     family: Option<String>,
     pub px: f32,
+    pub(super) line_ratio: f32,
     pub cell_w: u32,
     pub cell_h: u32,
     /// The baseline's distance from the top of a cell.
@@ -89,6 +90,11 @@ impl Text {
             swash: SwashCache::new(),
             family,
             px,
+            line_ratio: std::env::var("EDWIN_LINE_HEIGHT")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|r| (0.8..=4.0).contains(r))
+                .unwrap_or(1.5),
             cell_w: 1,
             cell_h: 1,
             baseline: 0.0,
@@ -102,17 +108,23 @@ impl Text {
         t
     }
 
+    pub(super) fn resize(&mut self, px: f32) -> bool {
+        if px == self.px {
+            return false;
+        }
+        self.px = px;
+        self.shaped = HashMap::new();
+        self.swash = SwashCache::new();
+        self.measure();
+        true
+    }
+
     pub fn family(&self) -> &str {
         self.family.as_deref().unwrap_or("monospace")
     }
 
     fn line_height(&self) -> f32 {
-        let ratio = std::env::var("EDWIN_LINE_HEIGHT")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|r| (0.8..=4.0).contains(r))
-            .unwrap_or(1.5);
-        (self.px * ratio).round().max(1.0)
+        super::font_size::line_height(self.px, self.line_ratio)
     }
 
     fn buffer(&mut self, s: &str, style: u8) -> Buffer {

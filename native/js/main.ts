@@ -263,7 +263,7 @@ if (!edwind || !isRemote(edwind[0])) N.load('native/remote-files');
 const host = globalThis.EdHost;
 host.init!();
 globalThis.__native.thaw();
-host.onClipboard = gui ? s => screen!.clipboard(s) : s => { if (s.length <= 100000 && envOf('EDWIN_OSC52') !== '0') out(enc!.clipboard(s)); };
+host.onClipboard = gui ? s => screen!.backend.clipboard.write('clipboard', s) : s => { if (s.length <= 100000 && envOf('EDWIN_OSC52') !== '0') out(enc!.clipboard(s)); };
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
 if (gui) globalThis.EdGui.installSettings();
 
@@ -447,6 +447,10 @@ async function start() {
   if (edwind) {
     const sock = edwind[0];
     remote = isRemote(sock);
+    if (screen) {
+      const beforeUserInit = Ed.hooks.beforeUserInit;
+      Ed.hooks.beforeUserInit = () => { beforeUserInit?.(); screen.bindScaleKeys(); };
+    }
     await Ed.bootServed({ transport: transport(sock), device: gui ? 'window' : 'terminal' });
     attached = { socket: sock, unconfirmed: 0 };
     const served = Ed.hooks.visit, dir = String(L.get('notes-directory') || '');
@@ -467,8 +471,10 @@ async function start() {
     /* Dired likewise: the notes directory and what is under it are listed and changed by edwind. */
     Ed.hooks.servedPath = (p: string) => { const abs = remote ? p : H.truename(p); return !!root && (abs === root || abs.startsWith(root + '/')); };
   } else {
+    screen?.bindScaleKeys();
     Ed.loadUserInit();
   }
+  screen?.restoreFont(host);
   trace('booted');
   /* -f's name, checked once the init files (edwind's, or the user's own) have defined their commands, and before
      a file is visited: a name that is no command changes nothing. The name is only interned, never read. */

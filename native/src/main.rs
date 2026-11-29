@@ -42,6 +42,9 @@ static SNAPSHOT: &Aligned<[u8]> =
     &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/snapshot.bin")));
 
 fn main() {
+    #[cfg(feature = "gui")]
+    gui::run_clipboard_helper();
+
     // Every reading of the command line after this one takes it as UTF-8.
     if let Some(a) = std::env::args_os().find(|a| a.to_str().is_none()) {
         eprintln!("{}: not UTF-8: {}", name(), a.to_string_lossy());

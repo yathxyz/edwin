@@ -6,6 +6,7 @@ import path from 'node:path';
 import { makeDir, startEdwind, stopEdwind, EditClient } from '../../test/edit-client.mts';
 const dir = makeDir();
 fs.writeFileSync(path.join(dir.dirs.notes, 'a.md'), '# Shared page\n');
+if (process.argv[2]) fs.writeFileSync(path.join(dir.dirs.config, 'init.scm'), process.argv[2]);
 const child = await startEdwind(dir);
 console.log(JSON.stringify({ socket: dir.cfg.socket, notes: dir.dirs.notes }));
 process.stdin.once('data', async () => {

@@ -372,7 +372,10 @@ fn edwinclient_c_is_a_frame_of_edwind_in_a_window() {
     let Some(d) = Display::start("client") else {
         return;
     };
-    let up = common::EdwindUp::start();
+    let up = common::EdwindUp::start_with_init(Some(
+        r#"(define-command (client-zoom-override) (insert "custom zoom key "))
+           (global-set-key "C-0" 'client-zoom-override)"#,
+    ));
     let dir = workdir("client");
     let c = common::client(&dir);
     let note = format!("{}/a.md", up.notes);
@@ -382,7 +385,7 @@ fn edwinclient_c_is_a_frame_of_edwind_in_a_window() {
     };
     assert_eq!(d.prop(&e.win, "WM_CLASS"), WM_CLASS);
     e.settle();
-    e.typed("Gotyped in the window").key("Escape");
+    e.typed("Go").key("ctrl+0").typed("typed in the window").key("Escape");
     e.settle();
     assert_eq!(
         d.prop(&e.win, "_NET_WM_NAME"),
@@ -392,7 +395,7 @@ fn edwinclient_c_is_a_frame_of_edwind_in_a_window() {
     assert_eq!(e.exit(), 0, "{}", e.stderr());
     assert_eq!(
         up.finish(),
-        r##"{"server":"# Shared page\ntyped in the window\n","disk":"# Shared page\ntyped in the window\n","opened":["a.md"]}"##
+        r##"{"server":"# Shared page\ncustom zoom key typed in the window\n","disk":"# Shared page\ncustom zoom key typed in the window\n","opened":["a.md"]}"##
     );
 }
 
@@ -752,6 +755,33 @@ fn the_window_is_edwin_and_title_names_it_for_good() {
         assert_eq!(e.exit(), 0, "{}", e.stderr());
     }
     assert_eq!(read(dir.join("a.txt")), "onetwotwo\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn x11_incremental_clipboard_accepts_the_limit_and_rejects_one_extra_byte() {
+    if !has("xclip", "-version") {
+        skipped("clipboard-incr", "needs xclip");
+        return;
+    }
+    let Some(d) = Display::start("clipboard-incr") else { return };
+    let dir = workdir("clipboard-incr");
+    let path = dir.join("selection");
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+    let mut text = vec![b'a'; MAX_BYTES];
+    for accepted in [true, false] {
+        if !accepted { text.push(b'b'); }
+        std::fs::write(&path, &text).unwrap();
+        assert!(Command::new("xclip").args(["-i", "-selection", "clipboard"])
+            .env("DISPLAY", &d.name).stdin(std::fs::File::open(&path).unwrap())
+            .stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success());
+        let read = Command::new(BIN).arg("--edwin-read-clipboard")
+            .env("DISPLAY", &d.name).env_remove("WAYLAND_DISPLAY")
+            .current_dir(&dir).output().unwrap();
+        assert_eq!(read.status.success(), accepted);
+        if accepted { assert_eq!(read.stdout, text); }
+        else { assert!(read.stdout.is_empty()); }
+    }
 }
 
 /// The budget (docs/steps.md, step DT2): from a key's arrival to the frame's present, on a 200x50 window full of

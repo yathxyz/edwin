@@ -17,9 +17,9 @@
   grammars,
   coreutils,
   util-linux,
-  # The window's tests: a virtual X display, keys and the mouse sent to it, its properties read, and Mesa's
-  # software Vulkan driver (lavapipe) as the GPU.
+  # Window tests: a virtual X display, input, window properties, clipboard selections, and software Vulkan.
   xvfb,
+  xclip,
   xdotool,
   xprop,
   mesa,
@@ -246,6 +246,7 @@ rustPlatform.buildRustPackage {
     python3
   ] ++ lib.optionals withGui [
     xvfb
+    xclip
     xdotool
     xprop
   ];

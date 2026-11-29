@@ -141,7 +141,12 @@ function jsonStorage(file: string): NativeJsonStorage {
   const read = (): Map<string, string> => {
     const text = N.readFile(file);
     if (text) {
-      try { return new Map(Object.entries(JSON.parse(text))); }
+      try {
+        const raw: unknown = JSON.parse(text);
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          return new Map(Object.entries(raw).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+        }
+      }
       catch (e) { console.error('storage: ' + e.message); }
     }
     return new Map();
