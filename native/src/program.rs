@@ -3,12 +3,15 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::sys::utf8_prefix_len;
 
 #[path = "remote_ssh.rs"]
 mod remote_ssh;
@@ -102,15 +105,15 @@ impl Pending {
         }
     }
 
-    fn take(&mut self, stream: usize, done: bool) -> Vec<u8> {
+    fn take(&mut self, stream: usize, done: bool, raw: bool) -> Vec<u8> {
         let buf = &mut self.output[stream];
         let read = &mut self.read[stream];
         if !self.ssh || (*read == 0 && buf.len() <= SSH_POLL_LIMIT) {
-            return take_output(buf, done);
+            return take_output(buf, done || raw);
         }
         let end = buf.len().min(*read + SSH_POLL_LIMIT);
         let bytes = &buf[*read..end];
-        let n = if done && end == buf.len() {
+        let n = if raw || (done && end == buf.len()) {
             bytes.len()
         } else {
             utf8_prefix_len(bytes)
@@ -164,8 +167,8 @@ impl Drop for CancelOnExit {
 }
 
 pub fn start(
-    program: String,
-    args: Vec<String>,
+    program: OsString,
+    args: Vec<OsString>,
     input: Option<Arc<Input>>,
     timeout: Duration,
     ssh: Option<u32>,
@@ -208,20 +211,6 @@ pub fn cancel(id: u32) {
     });
 }
 
-/// Leave an unfinished UTF-8 character for the next poll. Invalid UTF-8 (including an incomplete
-/// sequence at EOF or the capture limit) is decoded lossily by the bridge.
-fn utf8_prefix_len(buf: &[u8]) -> usize {
-    // A partial four-byte character has at most three bytes so far.
-    let start = buf.len().saturating_sub(3);
-    if let Some(i) = buf[start..].iter().rposition(|b| b & 0xc0 != 0x80) {
-        let split = start + i;
-        if std::str::from_utf8(&buf[split..]).is_err_and(|err| err.error_len().is_none()) {
-            return split;
-        }
-    }
-    buf.len()
-}
-
 fn take_output(buf: &mut Vec<u8>, done: bool) -> Vec<u8> {
     if !done {
         let split = utf8_prefix_len(buf);
@@ -236,14 +225,14 @@ fn take_output(buf: &mut Vec<u8>, done: bool) -> Vec<u8> {
     std::mem::take(buf)
 }
 
-pub fn poll(id: u32) -> Option<Update> {
+pub fn poll(id: u32, raw_stdout: bool) -> Option<Update> {
     PROGRAMS.with(|programs| {
         let mut programs = programs.borrow_mut();
         let run = programs.runs.get(&id)?;
         let mut pending = run.shared.pending.try_lock().ok()?;
         let finished = pending.status.is_some();
-        let stdout = pending.take(0, finished);
-        let stderr = pending.take(1, finished);
+        let stdout = pending.take(0, finished, raw_stdout);
+        let stderr = pending.take(1, finished, false);
         let status = if finished && pending.output.iter().all(Vec::is_empty) {
             pending.status.take()
         } else {
@@ -268,8 +257,8 @@ pub fn poll(id: u32) -> Option<Update> {
 }
 
 fn run(
-    program: String,
-    mut args: Vec<String>,
+    program: OsString,
+    mut args: Vec<OsString>,
     input: Option<Arc<Input>>,
     started: Instant,
     timeout: Duration,
@@ -294,22 +283,27 @@ fn run(
         if keep_stdin {
             args.pop();
         }
-        let [port, script]: [String; 2] = match args.try_into() {
+        let [port, script]: [OsString; 2] = match args.try_into() {
             Ok(args) => args,
             Err(_) => return Status::Error(io::Error::new(
                 io::ErrorKind::InvalidInput, "SSH requires port and command arguments",
             )),
         };
+        let (Some(program), Ok(port), Ok(script)) = (program.to_str(), port.into_string(), script.into_string()) else {
+            return Status::Error(io::Error::new(
+                io::ErrorKind::InvalidInput, "SSH host, port and command must be valid Unicode",
+            ));
+        };
         let status = match remaining() {
             Ok(_) => run_command(
-                remote_ssh::command(&program, &port, script, len, generation),
+                remote_ssh::command(program, &port, script, len, generation),
                 input, keep_stdin, &remaining, &state.pending,
             ),
             Err(status) => status,
         };
         if matches!(status, Status::Exited(Some(255)) | Status::Timeout) {
             // The JS connection queue discards this generation even without a follow-up request.
-            remote_ssh::retire(&program, &port, generation);
+            remote_ssh::retire(program, &port, generation);
         }
         status
     } else if let Err(status) = remaining() {
@@ -466,7 +460,7 @@ mod platform {
     use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::process::CommandExt;
 
-    pub fn command(program: &str) -> io::Result<Command> {
+    pub fn command(program: &OsStr) -> io::Result<Command> {
         let mut command = Command::new(program);
         command.process_group(0); // the editor handles terminal signals itself
         Ok(command)
@@ -534,14 +528,16 @@ mod platform {
     use windows_sys::Win32::System::JobObjects::TerminateJobObject;
     use windows_sys::Win32::System::Pipes::{PeekNamedPipe, SetNamedPipeHandleState, PIPE_NOWAIT};
 
-    pub fn command(program: &str) -> io::Result<Command> {
+    pub fn command(program: &OsStr) -> io::Result<Command> {
         Ok(Command::new(resolve(program, || std::env::var_os("PATH"))?))
     }
 
     // spawn_in_job also launches this command with CREATE_NO_WINDOW.
-    pub use command as ssh_command;
+    pub fn ssh_command(program: &str) -> io::Result<Command> {
+        command(OsStr::new(program))
+    }
 
-    fn resolve(program: &str, search: impl FnOnce() -> Option<OsString>) -> io::Result<PathBuf> {
+    fn resolve(program: &OsStr, search: impl FnOnce() -> Option<OsString>) -> io::Result<PathBuf> {
         // Rust normally launches .bat/.cmd via cmd.exe. Always use an absolute
         // .exe path, so CreateProcess cannot look in implicit search locations.
         let invalid = || {
@@ -554,7 +550,7 @@ mod platform {
         let Some(name) = path.file_name() else {
             return Err(invalid());
         };
-        if program.ends_with([' ', '.', '/', '\\'])
+        if program.as_encoded_bytes().last().is_some_and(|&b| matches!(b, b' ' | b'.' | b'/' | b'\\'))
             || name.eq_ignore_ascii_case(".bat")
             || name.eq_ignore_ascii_case(".cmd")
         {
@@ -565,7 +561,11 @@ mod platform {
             Some(ext) if ext.eq_ignore_ascii_case("exe") => path,
             None if name.eq_ignore_ascii_case(".exe") => path,
             None => {
-                suffixed = format!("{program}.exe");
+                suffixed = {
+                    let mut name = program.to_owned();
+                    name.push(".exe");
+                    name
+                };
                 Path::new(&suffixed)
             }
             _ => return Err(invalid()),
@@ -582,7 +582,7 @@ mod platform {
             .filter_map(|dir| std::path::absolute(dir.join(executable)).ok())
             .find(|candidate| candidate.is_file())
             .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("{program} not found in PATH"))
+                io::Error::new(io::ErrorKind::NotFound, format!("{} not found in PATH", program.to_string_lossy()))
             })
     }
 
@@ -630,8 +630,8 @@ mod platform {
     #[test]
     fn bare_names_use_only_directories_in_path() {
         let exe = std::env::current_exe().unwrap();
-        let name = exe.file_name().unwrap().to_str().unwrap();
-        let stem = exe.file_stem().unwrap().to_str().unwrap();
+        let name = exe.file_name().unwrap();
+        let stem = exe.file_stem().unwrap();
         for search in [None, Some(OsString::from(";;"))] {
             assert_eq!(
                 resolve(name, || search).unwrap_err().kind(),
@@ -646,11 +646,11 @@ mod platform {
 
         let explicit = Path::new(".").join(name);
         assert_eq!(
-            resolve(explicit.to_str().unwrap(), || None).unwrap(),
+            resolve(explicit.as_os_str(), || None).unwrap(),
             std::path::absolute(&explicit).unwrap()
         );
         assert_eq!(
-            resolve("script.cmd", search).unwrap_err().kind(),
+            resolve(OsStr::new("script.cmd"), search).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
     }
@@ -712,7 +712,7 @@ mod tests {
 
         let mut collected = [Vec::new(), Vec::new()];
         for i in 0..3 {
-            let update = poll(1).unwrap();
+            let update = poll(1, false).unwrap();
             assert!(update.stdout.len() <= SSH_POLL_LIMIT);
             assert!(update.stderr.len() <= SSH_POLL_LIMIT);
             assert!(std::str::from_utf8(&update.stdout).is_ok());
@@ -727,14 +727,26 @@ mod tests {
             collected[1].extend(update.stderr);
         }
         assert_eq!(collected, [stdout, stderr]);
-        assert!(poll(1).is_none());
+        assert!(poll(1, false).is_none());
+    }
+
+    #[test]
+    fn raw_ssh_stdout_polls_an_exact_byte_prefix_without_waiting_for_utf8() {
+        let mut pending = Pending { ssh: true, ..Pending::default() };
+        pending.append(0, &[0xf0, 0x9f]);
+        assert_eq!(pending.take(0, false, true), [0xf0, 0x9f]);
+        let mut bytes = vec![0xff; SSH_POLL_LIMIT - 1];
+        bytes.extend_from_slice(&[0xc3, 0xa9, 0, 0x80]);
+        pending.append(0, &bytes);
+        assert_eq!(pending.take(0, false, true), &bytes[..SSH_POLL_LIMIT]);
+        assert_eq!(pending.take(0, true, true), &bytes[SSH_POLL_LIMIT..]);
     }
 
     #[test]
     fn local_program_polls_keep_the_uncapped_output() {
         let mut pending = Pending::default();
         pending.append(0, &vec![b'a'; 2 * SSH_POLL_LIMIT]);
-        assert_eq!(pending.take(0, true).len(), 2 * SSH_POLL_LIMIT);
+        assert_eq!(pending.take(0, true, false).len(), 2 * SSH_POLL_LIMIT);
     }
 
     #[cfg(unix)]

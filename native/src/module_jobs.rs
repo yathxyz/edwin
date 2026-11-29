@@ -1,6 +1,6 @@
 //! V8 bridge for the standalone module manager. Only bounded local lookup runs on the editor thread.
 use crate::module_manager::{self, Job};
-use crate::natives::{arg_str, module_management_local, ret_str, throw};
+use crate::natives::{arg_str, module_management_local, ret_os, ret_str, throw};
 use std::cell::RefCell;
 use std::io::{self, BufRead, Read};
 use std::sync::{mpsc, Arc};
@@ -120,10 +120,7 @@ pub(crate) fn cancel(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgu
 pub(crate) fn installed_dir(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let name = arg_str(scope, &args, 0);
     match module_manager::installed_path(&name) {
-        Ok(Some(path)) => match path.to_str() {
-            Some(p) => ret_str(scope, &mut rv, p),
-            None => throw(scope, "The user module directory is not UTF-8"),
-        },
+        Ok(Some(path)) => ret_os(scope, &mut rv, path.as_os_str()),
         Ok(None) => rv.set_null(),
         Err(error) => throw(scope, &diagnostic(&error)),
     }

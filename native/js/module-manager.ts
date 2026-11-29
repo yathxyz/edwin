@@ -95,12 +95,13 @@ function schemeIndexes(): string[] {
 function cliIndexes(): string[] {
   const name = 'module-indexes.json';
   const path = globalThis.EdNativeHost.join(globalThis.EdHost.dirs!.config, name);
-  let text: string | null;
-  try { text = N.readRegularFile(path, 32 * 1024); }
+  let file: (EdDecodedFile & { bytes: number }) | null;
+  try { file = globalThis.EdHost.files!.readRegularDisk!(path, 32 * 1024); }
   catch (e) { throw new Error(`${name}: ${Ed.errorText(e)}`); }
-  if (text === null) return [];
+  if (file === null) return [];
+  if (file.binary) throw new Error(`${name}: expected a text file`);
   let urls: unknown;
-  try { urls = JSON.parse(text); }
+  try { urls = JSON.parse(file.text); }
   catch { throw new Error(`${name}: invalid JSON`); }
   if (!Array.isArray(urls) || urls.length > 8 || !urls.every(url => typeof url === 'string')) {
     throw new Error(`${name}: expected a JSON array of at most eight URL strings`);

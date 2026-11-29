@@ -116,15 +116,36 @@ to start in scratch instead.
 A restored session takes precedence over the start screen. Recent projects use the same per-project
 tab setting as `SPC p p`.
 
+`edwin .` and `edwin DIR` open a Dired listing. The same works in a native window with
+`edwin -g DIR`, and in a daemon client with `edwinclient DIR` or `edwinclient -c DIR`.
+`RET` opens the entry at point, `-` or `^` goes up, and `f` prompts for a filter (enter an
+empty filter to clear it). `+` creates a directory; `d` marks entries for deletion and `x`
+asks before deleting them. `find-file` starts in the listed directory. The palette's file
+source and project search also start there unless a project root is configured.
+
+## File encodings
+
+Edwin recognizes UTF-8 and UTF-8/UTF-16 byte-order marks. Otherwise it opens malformed
+UTF-8 as Latin-1, one character per byte. It writes back the buffer's encoding, BOM, and
+line endings; mixed LF/CRLF endings are kept verbatim. Non-default encodings appear in the
+mode line. NUL-containing data and recognized binary formats open read-only in a byte view.
+`M-x revert-buffer-with-coding-system` rereads the file with a chosen encoding;
+`M-x set-buffer-file-coding-system` changes the next save. Choices are `utf-8`, `utf-8-bom`,
+`utf-16le`, `utf-16be`, and `latin-1`. The UTF-16 save choices write a BOM. Saving as Latin-1
+refuses characters outside that encoding instead of replacing them.
+
+On Linux the desktop editor and the SSH file backend preserve non-UTF-8 path bytes. The Node
+daemon skips names its filesystem authorization cannot represent and notes the omission in listings.
+Malformed subprocess output and clipboard text are decoded with replacement and a notice.
+
 ## Editing files over SSH
 
 In desktop Edwin, use `C-x C-f`, `SPC f f` or `:e` with `/ssh:host:/absolute/path` or
 `/ssh:user@host#2222:/absolute/path`. You can also pass the name to `edwin -nw`. This opens a file in
-your local editor; it does not require edwind on the other host. A path ending in `/` opens Dired, and
-`C-x C-f` offers names from the remote directory. To replace a prefilled local directory in that prompt,
-clear it or type a second `/` before `ssh:`. `SPC p g` searches the remote directory tree from a remote
-buffer (saved text, Python regular expressions); `SPC p f` completes remote filenames. Edwin has no
-compile command.
+your local editor; it does not require edwind on the other host. A directory opens Dired with
+or without a trailing slash. `C-x C-f` offers names from the remote directory. To replace a prefilled
+local directory in that prompt, clear it or type a second `/` before `ssh:`. `SPC p g` searches the
+remote directory tree (saved text, Python regular expressions); `SPC p f` completes remote filenames.
 
 Edwin uses the system OpenSSH client (`ssh.exe` on Windows) and the user's SSH config and agent.
 The remote system needs a POSIX login shell and `python3` (3.8 or later). Edwin sends a helper with
@@ -139,8 +160,8 @@ the same `EDWIN_SSH`/`ssh.exe` route without multiplexing because Microsoft Open
 provide it. The file client is not available to browser frames or a client attached to a remote edwind.
 
 Reads show progress and `C-g` cancels the wait and stops the local SSH process. Remote project
-search stops on channel close and has a 30-second server-side deadline. File text is UTF-8, up to
-64 MiB of SSH output per read. `C-x C-s` or `:w` stages writes privately, preserves the target's owner,
+search stops on channel close and has a 30-second server-side deadline. A read is limited to
+64 MiB of SSH output. `C-x C-s` or `:w` stages writes privately, preserves the target's owner,
 group, mode and access metadata or refuses the save, and syncs the replacement before reporting it
 saved. If the file changed or vanished, Edwin asks before replacing it; `M-x remote-check-file`
 checks without writing. Edwin saves to the same directory serialize. New files never overwrite a

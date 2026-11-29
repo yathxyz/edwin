@@ -34,7 +34,8 @@ only the local index and installed records. For additional indexes in the editor
 ```
 
 The management CLI does not run `init.scm`. For CLI install and update, set additional indexes in
-`module-indexes.json` beside `init.scm` (normally `~/.config/edwin/module-indexes.json`), as a JSON array:
+`module-indexes.json` beside `init.scm` (normally `~/.config/edwin/module-indexes.json`), as a JSON array.
+Edwin reads it with the same text encoding detection as other local files:
 
 ```json
 ["https://modules.example.org/index.json"]
@@ -106,7 +107,7 @@ In Scheme (use `.dll` on Windows):
 (example-rust-counter-next counter)
 ```
 
-Module paths must be valid UTF-8. `load-module` uses the named path, relative to Edwin's working directory or absolute; `~/` expands to home. `require` searches directories in order, trying `FEATURE.scm` before `FEATURE.so` (Linux) or `FEATURE.dll` (Windows) in each. A Scheme file must call `provide`; a successful native load through `require` provides the requested feature automatically. An explicit filename ending in `.so`, `.dll` or `.dylib` selects native loading, not the Scheme reader. `.dylib` is the macOS suffix; Edwin has no macOS module host. Successfully resolved paths are initialized once per Scheme runtime; symlink aliases share that path. A failed load at a resolved path is not retried until restart. Libraries are not unloaded or hot-reloaded.
+`load-module` uses the named path, relative to Edwin's working directory or absolute; `~/` expands to home. Module paths preserve their filesystem spelling, including non-UTF-8 bytes on Unix. `require` searches directories in order, trying `FEATURE.scm` before `FEATURE.so` (Linux) or `FEATURE.dll` (Windows) in each. A Scheme file must call `provide`; a successful native load through `require` provides the requested feature automatically. An explicit filename ending in `.so`, `.dll` or `.dylib` selects native loading, not the Scheme reader. `.dylib` is the macOS suffix; Edwin has no macOS module host. Successfully resolved paths are initialized once per Scheme runtime; symlink aliases share that path. A failed load at a resolved path is not retried until restart. Libraries are not unloaded or hot-reloaded.
 
 A registered primitive is a regular Scheme procedure: function-name completion, `describe-function` and `procedure-documentation` see it. It is not an interactive command by itself; wrap it in `define-command` for `M-x` or a key binding.
 
