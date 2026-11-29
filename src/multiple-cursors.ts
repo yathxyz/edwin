@@ -454,17 +454,17 @@ D('cursors', '', 'Return the window cursors as (POINT MARK ACTIVE MAIN), main fi
   const extras = s?.extras.map(position).sort((a, b) => a.pt - b.pt) ?? [];
   return L.listOf([main(w, s), ...extras].map((p, i) => L.list(p.pt + 1, p.mark === null ? false : p.mark + 1, p.markActive, i === 0)));
 });
-D('add-cursor', 'POINT &optional MARK', 'Add a cursor at POINT and optionally an active MARK.', ([p, m]) => {
+D('add-cursor', 'POINT &optional MARK', 'Add a cursor at POINT and optionally an active MARK.', ([p, m]: SchemeValue[]) => {
   const w = currentWindow(), b = w.buffer, mark = L.absent(m) ? null : schemePos(m, b);
   add(w, { ...caret(schemePos(p, b)), mark, markActive: mark !== null });
   normalize(w); Ed.scheduleRender(); return false;
 });
-D('remove-cursor', 'POINT', 'Remove a secondary cursor at POINT, leaving the main cursor alone.', ([p]) => {
+D('remove-cursor', 'POINT', 'Remove a secondary cursor at POINT, leaving the main cursor alone.', ([p]: SchemeValue[]) => {
   const w = currentWindow(), s = get(w), pt = schemePos(p, w.buffer), c = s?.extras.find(c => c.pt.pos === pt);
   if (!c || !s) return false;
   remove(s, c); Ed.scheduleRender(); return true;
 });
-D('for-each-cursor', 'THUNK', 'Call THUNK at each cursor of the selected window, main first.', ([f]) => {
+D('for-each-cursor', 'THUNK', 'Call THUNK at each cursor of the selected window, main first.', ([f]: SchemeValue[]) => {
   const w = currentWindow(), s = get(w), invoke = () => L.callProc(f, []);
   return s?.extras.length ? each(w, s, invoke, false) : invoke();
 });
