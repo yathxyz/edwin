@@ -95,7 +95,7 @@ export interface UsageSummary {
 /* A sample being streamed to a web client (§12.2). */
 export interface ToolAnswer { error?: string; result?: unknown }
 export interface SampleStream {
-  sid: string; client: Client; tab: string | null; text: string;
+  text: string;
   pending: Map<string, { resolve: (a: ToolAnswer) => void; reject: (e: unknown) => void }>;
   ended: boolean; job: EdJob<ModelResult> | null;
 }
@@ -399,7 +399,7 @@ export class Models {
   declare credentials: Map<string, string | null>;
   declare backends: Map<string, Backend>;
   declare gate: Gate; declare http: Http; declare usageFile: string;
-  declare streams: Map<string, SampleStream>;
+  declare streams: Map<Client, Map<string, SampleStream>>;
   declare requests: Map<number, RequestRecord>;
   declare stopped: boolean;
   constructor(server: Server) {
@@ -410,7 +410,7 @@ export class Models {
     this.gate = new Gate(MAX_CONCURRENT);
     this.http = new Http(this.S, this.log);
     this.usageFile = path.join(server.cfg.stateDir, 'usage.jsonl');
-    this.streams = new Map();                           // `${cid}/${sid}` -> a sample stream
+    this.streams = new Map();                           // connection -> sid -> sample stream
     this.requests = new Map();                          // thread id -> {backend, model, tier, caller, startedAt}
     this.stopped = false;
   }
@@ -756,23 +756,31 @@ export class Models {
     const { model, tier } = b.resolve(msg.modelTier, msg.model);
     return { model, tier, messages, tools: Array.isArray(tools) ? tools.filter(t => t && typeof t.name === 'string') : [], effort: typeof effort === 'string' && effort ? effort : null, caller: caller || 'web' };
   }
-  streamKey(client: Client, sid: string): string { return `${client.cid}/${sid}`; }
   onSample(client: Client, msg: WireMessage) {
     const S = this.S;
+    if (client.closed) return;
     const sid = msg.sid;
     if (typeof sid !== 'string' || !sid) throw new ProtoError('bad_request', 'sample needs a sid');
     const fail = (code: string, message: string, text?: string) => { const m: SampleError = { t: 'sample.error', sid, code, message }; if (text) m.text = text; client.send(m); };
     /* §7.9: streams are routed only for web clients, which deliver them to a page's tab. */
     if (client.kind !== 'web') { fail('bad_request', 'sample streams are routed for web clients only'); return; }
-    if (this.streams.has(this.streamKey(client, sid))) { fail('bad_request', `stream ${sid} is already running`); return; }
+    const existing = this.streams.get(client);
+    if (existing?.has(sid)) { fail('bad_request', `stream ${sid} is already running`); return; }
     const b = this.currentBackend();
     if (!this.usable(b)) { fail('sampling_disabled', b && b.credential ? `no language model: ${b.credential.__print()} is not loaded` : 'no language model is configured'); return; }
     if (Buffer.byteLength(JSON.stringify(msg.input ?? '')) + Buffer.byteLength(JSON.stringify(msg.images ?? [])) > MAX_PROMPT_BYTES) { fail('too_large', `the prompt is over ${MAX_PROMPT_BYTES >> 20} MiB`); return; }
     let req: ModelRequest;
     try { req = this.sampleRequest(b!, msg); } catch (e) { fail('bad_request', e.message); return; }
-    const stream: SampleStream = { sid, client, tab: typeof msg.tab === 'string' ? msg.tab : null, text: '', pending: new Map(), ended: false, job: null };
-    const key = this.streamKey(client, sid);
-    this.streams.set(key, stream);
+    const tab = typeof msg.tab === 'string' ? msg.tab : null;
+    const stream: SampleStream = { text: '', pending: new Map(), ended: false, job: null };
+    const streams = existing ?? new Map<string, SampleStream>();
+    if (!existing) this.streams.set(client, streams);
+    streams.set(sid, stream);
+    const finish = () => {
+      stream.ended = true;
+      streams.delete(sid);
+      if (!streams.size) this.streams.delete(client);
+    };
     const self = this;
     const send = (m: WireMessage) => { if (!stream.ended && !client.closed) client.send(m); };
     const cancelled = () => new S.SchemeError('cancelled', 'the sample was cancelled', []);
@@ -795,10 +803,12 @@ export class Models {
             const p = Promise.withResolvers<ToolAnswer>();
             stream.pending.set(call.callId, p);
             context?.progress({ message: `Waiting for ${call.name}` });
-            send({ t: 'sample.tool', sid, callId: call.callId, name: call.name, input: call.input });
-            const a: ToolAnswer = yield new S.Block(p.promise, `tool ${call.name} in the tab`);
-            context?.progress({ message: 'Thinking' });
-            return a.error !== undefined ? `Error: ${a.error}` : (typeof a.result === 'string' ? a.result : JSON.stringify(a.result ?? ''));
+            try {
+              send({ t: 'sample.tool', sid, callId: call.callId, name: call.name, input: call.input });
+              const a: ToolAnswer = yield new S.Block(p.promise, `tool ${call.name} in the tab`);
+              context?.progress({ message: 'Thinking' });
+              return a.error !== undefined ? `Error: ${a.error}` : (typeof a.result === 'string' ? a.result : JSON.stringify(a.result ?? ''));
+            } finally { stream.pending.delete(call.callId); }
           },
         });
         send({ t: 'sample.done', sid, text: r.text, truncated: r.truncated, modelTierApplied: r.tier, modelApplied: r.model });
@@ -808,15 +818,18 @@ export class Models {
         const m: SampleError = { t: 'sample.error', sid, code: self.codeOf(e), message: self.messageOf(e) };
         if (stream.text) m.text = stream.text;
         send(m);
-      } finally { stream.ended = true; self.streams.delete(key); }
-    }, { kind: 'background', name: `sample ${sid}`, by: { kind: 'web', cid: client.cid, device: client.device, tab: stream.tab }, debugOnError: false });
+      } finally { finish(); }
+    }, { kind: 'background', name: `sample ${sid}`, by: { kind: 'web', cid: client.cid, device: client.device, tab }, debugOnError: false });
     const stop = () => {
-      thread.interrupt(cancelled());
+      const error = cancelled();
+      for (const waiter of stream.pending.values()) waiter.reject(error);
+      stream.pending.clear();
+      thread.interrupt(error);
       return thread.done.then(() => {}, () => {
         // Interrupting a never-entered generator cannot run its catch/finally.
         if (!stream.ended) {
           send({ t: 'sample.error', sid, code: 'cancelled', message: 'the sample was cancelled' });
-          stream.ended = true; self.streams.delete(key);
+          finish();
         }
       });
     };
@@ -833,7 +846,7 @@ export class Models {
     void job.promise.catch(() => { if (job.state === 'cancelled' && !context) void stop(); });
   }
   onToolAnswer(client: Client, msg: WireMessage) {
-    const s = this.streams.get(this.streamKey(client, typeof msg.sid === 'string' ? msg.sid : ''));
+    const s = this.streams.get(client)?.get(typeof msg.sid === 'string' ? msg.sid : '');
     if (!s || typeof msg.callId !== 'string') return;
     const p = s.pending.get(msg.callId); if (!p) return;
     s.pending.delete(msg.callId);
@@ -842,8 +855,12 @@ export class Models {
   }
   /* R12.8: cancel aborts the HTTP request (the thread is interrupted at its wait and tears it down). */
   onCancel(client: Client, msg: WireMessage) {
-    const s = this.streams.get(this.streamKey(client, typeof msg.sid === 'string' ? msg.sid : ''));
+    const s = this.streams.get(client)?.get(typeof msg.sid === 'string' ? msg.sid : '');
     s?.job?.cancel();
+  }
+  onDisconnect(client: Client) {
+    const streams = this.streams.get(client);
+    if (streams) for (const stream of streams.values()) stream.job?.cancel();
   }
   limits() { const b = this.currentBackend(); return { maxPromptBytes: MAX_PROMPT_BYTES, images: !!(b && b.images), tools: true }; }
 
@@ -886,6 +903,7 @@ export class Models {
     server.onMessage('tool_result', (client, msg) => this.onToolAnswer(client, msg));
     server.onMessage('tool_error', (client, msg) => this.onToolAnswer(client, msg));
     server.onMessage('cancel', (client, msg) => this.onCancel(client, msg));
+    server.onDisconnect(client => this.onDisconnect(client));
     /* `call{cmd: "sample-limits"}` (§12.2): what a sample may carry. */
     server.defineCommand('sample-limits', () => ({ value: this.limits() }));
     server.defineCommand('model-usage', (client, args) => { const d = Array.isArray(args) && Number.isInteger(args[0]) && (args[0] as number) > 0 ? args[0] as number : USAGE_DAYS; return { value: this.usage(d) }; });
@@ -1059,7 +1077,10 @@ export class Models {
   }
   shutdown() {
     this.stopped = true;
-    for (const s of this.streams.values()) { s.ended = true; s.job?.cancel(); }
+    for (const streams of this.streams.values()) for (const stream of streams.values()) {
+      stream.ended = true;
+      stream.job?.cancel();
+    }
     this.streams.clear();
   }
 }

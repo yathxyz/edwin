@@ -10,7 +10,7 @@ import type { TestDir, EdwindChild, ClientOptions } from './edit-client.mts';
 import { FakeHub } from './fake-hub.mts';
 import type { PtySession } from './fake-hub.mts';
 import { inputFrames, PTY_INPUT_FRAME } from '../server/hub.mts';
-import { stripAnsi, newSid, exitEvent } from '../server/process.mts';
+import { COLLECT_MAX_BYTES, stripAnsi, newSid, exitEvent } from '../server/process.mts';
 
 let dir: TestDir, child: EdwindChild, hub: FakeHub, hubPath: string;
 before(async () => {
@@ -51,7 +51,6 @@ test('R4.43 make-process spawns through the hub: bash -c, the ed- sid, 120x40, o
   assert.equal(open.cols, 120); assert.equal(open.rows, 40);
   assert.equal(await value(c, '(process-wait p 5)'), '0');
   assert.equal(await value(c, '(list (process-status p) (process-exit-status p) (process-live-p p))'), '(exit 0 #f)');
-  await until(async () => (await value(c, 'events')) !== '()', 'the sentinel');
   assert.equal(await value(c, 'events'), '("finished\\n")');
   assert.equal(await value(c, '(with-current-buffer "*hello*" (buffer-string))'), '"hi\r\\n"', 'raw output at the process mark (the writer prints CR raw); with a sentinel, no exit note is inserted');
   assert.equal(await value(c, '(define pn (make-process :name "noted" :command "echo bye" :buffer "*noted*")) (process-wait pn 5) (accept-process-output pn 1) (with-current-buffer "*noted*" (buffer-string))'), '"bye\r\\n\\nProcess noted finished\\n"', 'without a sentinel the exit note goes to the buffer');
@@ -63,7 +62,7 @@ test('R4.43 filters run in order on background threads; accept-process-output; p
   const c = await client(); await hubUp(c);
   hub.programs.set('chunks', async io => { io.write('one '); await io.delay(10); io.write('two '); await io.delay(10); io.write('three'); return 0; });
   assert.equal(await value(c, "(define got \"\") (define pf (make-process :name \"f\" :command \"chunks\" :filter (lambda (p s) (thread-sleep! 0.02) (set! got (string-append got s))))) (process-wait pf 5)"), '0');
-  await until(async () => (await value(c, 'got')) === '"one two three"', 'the filter to see every chunk in order');
+  assert.equal(await value(c, 'got'), '"one two three"', 'process-wait drains the filters in order');
   assert.equal(await value(c, '(process-status pf)'), 'exit');
   assert.equal(await value(c, '(define pc (make-process :name "cat" :command "cat" :buffer (get-buffer-create "*cat*"))) (process-send-string pc "abc\\n") (accept-process-output pc 5)'), '#t');
   const sid = JSON.parse(await value(c, '(process-sid pc)'));
@@ -77,12 +76,73 @@ test('R4.43 filters run in order on background threads; accept-process-output; p
   c.close();
 });
 
+test('a sentinel can wait for its own PTY without waiting for itself', async () => {
+  const c = await client(); await hubUp(c);
+  try {
+    assert.equal(await value(c, `(define sentinel-status #f)
+      (define sentinel-process (make-process :command "exit 7"
+        :sentinel (lambda (p event) (set! sentinel-status (process-wait p 2)))))
+      (list (process-wait sentinel-process 5) sentinel-status)`), '(7 7)');
+  } finally { c.close(); }
+});
+
+test('killing a process owner aborts a blocked filter and drops pending filters and the sentinel', async () => {
+  const c = await client(); await hubUp(c);
+  try {
+    for (const exited of [false, true]) {
+      const name = exited ? 'exited-owner' : 'live-owner';
+      const sid = JSON.parse(await value(c, `(define owner (get-buffer-create "*${name}*"))
+        (define entered-filter (make-mailbox))
+        (define release-filter (make-mailbox))
+        (define owned-filter #f)
+        (define callbacks '())
+        (define earlier-jobs (background-jobs))
+        (define owned-process (make-process :name "${name}" :command "cat" :buffer owner
+          :filter (lambda (p text)
+            (set! callbacks (cons text callbacks))
+            (when (equal? text "first")
+              (set! owned-filter (current-thread))
+              (mailbox-send! entered-filter #t)
+              (mailbox-receive! release-filter)
+              (set! callbacks (cons "resumed" callbacks))))
+          :sentinel (lambda (p event) (set! callbacks (cons "sentinel" callbacks)))))
+        (define owned-job (car (filter (lambda (j) (not (memq j earlier-jobs))) (background-jobs))))
+        (process-sid owned-process)`));
+      hub.emitOut(sid, 'first');
+      assert.equal(await value(c, '(mailbox-receive! entered-filter 5)'), '#t');
+      assert.equal(await value(c, '(thread-state owned-filter)'), 'blocked');
+      hub.emitOut(sid, 'second');
+      if (exited) {
+        hub.exitSession(sid);
+        await until(async () => (await value(c, '(job-status owned-job)')) === 'done', 'the job to finish independently of its blocked filter', 5000);
+      }
+      const waiting = c.form('(process-wait owned-process 5)');
+      assert.equal(await value(c, '(kill-buffer owner)'), '#t');
+      const result = await waiting;
+      assert.equal(result.error, undefined, JSON.stringify(result.error));
+      assert.equal(result.value, exited ? '0' : '1');
+      assert.equal((await c.form('(thread-join owned-filter 5)')).error?.condition, 'thread-cancelled');
+      await value(c, '(mailbox-send! release-filter #t)');
+      assert.equal(await value(c, 'callbacks'), '("first")');
+      if (!exited) {
+        await hub.waitFor(r => r.t === 'pty.kill' && r.sid === sid && r.forget);
+        assert.equal(await value(c, '(job-status owned-job)'), 'cancelled');
+      } else await value(c, '(kill-process owned-process)');
+    }
+  } finally { c.close(); }
+});
+
 test('R4.43 kill-process and delete-process send pty.kill with forget; the process leaves the list', async () => {
   const c = await client(); await hubUp(c);
-  assert.equal(await value(c, '(define pk (make-process :name "k" :command "sleep 30")) (define pd (make-process :name "d" :command "sleep 30")) (list (process-live-p pk) (process-live-p pd))'), '(#t #t)');
+  assert.equal(await value(c, `(define killed-event #f)
+    (define pk (make-process :name "k" :command "sleep 30" :buffer "*explicit-kill*"
+      :sentinel (lambda (p event) (set! killed-event event))))
+    (define pd (make-process :name "d" :command "sleep 30"))
+    (list (process-live-p pk) (process-live-p pd))`), '(#t #t)');
   const sidK = JSON.parse(await value(c, '(process-sid pk)')), sidD = JSON.parse(await value(c, '(process-sid pd)'));
   await hub.waitFor(r => r.t === 'pty.open' && r.sid === sidD);
   assert.equal(await value(c, '(kill-process pk) (process-status pk)'), 'deleted');
+  assert.equal(await value(c, '(process-wait pk 5) killed-event'), '"hangup\\n"', 'an explicit kill still runs the sentinel when its owner is alive');
   const [k1] = await hub.waitFor(r => r.t === 'pty.kill' && r.sid === sidK);
   assert.equal(k1.forget, true);
   assert.ok(!hub.sessions.has(sidK), 'the hub forgot it');
@@ -105,13 +165,51 @@ test('R4.44 call-process: the TERM prefix for POSIX shells, ANSI stripped, exit 
   assert.equal(await value(c, '(shell-command-to-string "echo plain" :shell "nu")'), '"plain\\n"');
   const nu = await hub.waitFor(r => r.t === 'pty.open' && r.spawn && r.spawn.shell === 'nu');
   assert.equal(nu[0].spawn.argv[2], 'echo plain', 'a non-POSIX shell gets no prefix');
-  assert.equal(await value(c, '(call-process "exit 7")'), '7');
+  assert.equal(await value(c, `(define earlier-jobs (background-jobs))
+    (define command-status (call-process "exit 7"))
+    (define failed-command-job (car (filter (lambda (j) (not (memq j earlier-jobs))) (background-jobs))))
+    (list command-status (job-status failed-command-job) (job-error failed-command-job))`),
+    '(7 failed "exited abnormally with code 7")');
   assert.equal(await value(c, '(call-process "echo cwd" :cwd "/tmp" :env (quote (("FOO" . "bar"))))'), '0');
   const [withEnv] = await hub.waitFor(r => r.t === 'pty.open' && r.spawn && r.spawn.argv[2] && r.spawn.argv[2].endsWith('echo cwd'));
   assert.equal(withEnv.spawn.cwd, '/tmp'); assert.deepEqual(withEnv.spawn.env, { FOO: 'bar' });
   assert.equal((await c.form('(call-process "sleep 30" :timeout 0.2)')).error.condition, 'timeout');
   assert.equal((await c.form('(call-process "x" :cwd "relative")')).error.condition, 'error', 'cwd must be absolute');
   c.close();
+});
+
+test('call-process bounds raw UTF-8 output, fails the waiter and job, and cancels the PTY', async () => {
+  const c = await client(); await hubUp(c);
+  const gate = Promise.withResolvers<void>();
+  hub.programs.set('collect-overflow', async () => { await gate.promise; return 0; });
+  try {
+    await value(c, '(define earlier-jobs (background-jobs))');
+    const pending = c.form('(call-process "collect-overflow" :buffer "*overflow-destination*")');
+    void pending.catch(() => {});
+    const [open] = await hub.waitFor(r => r.t === 'pty.open' && r.spawn?.argv[2]?.endsWith('collect-overflow'));
+    assert.equal(await value(c, `(define overflow-job (car (filter (lambda (j) (not (memq j earlier-jobs))) (background-jobs))))
+      (job-status overflow-job)`), 'running');
+    const chunk = 'λ'.repeat(1 << 18);
+    const frames = COLLECT_MAX_BYTES / Buffer.byteLength(chunk);
+    for (let i = 1; i < frames; i++) hub.emitOut(open.sid, chunk);
+    hub.emitOut(open.sid, chunk.slice(1) + '!!'); // two ASCII bytes, replacing one two-byte code point
+    await until(async () => (await value(c, `(let ((text (job-output overflow-job)))
+      (and (> (string-length text) 0) (char=? (string-ref text (- (string-length text) 1)) #\\!)))`)) === '#t', 'the exact limit to be accepted');
+    assert.equal(hub.sessions.get(open.sid)?.summary.alive, true);
+
+    hub.emitOut(open.sid, 'x');
+    const r = await pending;
+    assert.equal(r.error?.condition, 'process-error');
+    assert.match(r.error.report, new RegExp(`output exceeds ${COLLECT_MAX_BYTES} bytes`));
+    assert.equal(await value(c, '(job-status overflow-job)'), 'failed');
+    assert.match(await value(c, '(job-error overflow-job)'), /output exceeds/);
+    await hub.waitFor(req => req.t === 'pty.kill' && req.sid === open.sid && req.forget);
+    assert.equal(hub.sessions.has(open.sid), false);
+    assert.equal(await value(c, '(get-buffer "*overflow-destination*")'), '#f', 'no partial Scheme output is published');
+  } finally {
+    gate.resolve();
+    c.close();
+  }
 });
 
 test('interrupting a call-process wait leaves the hub PTY alive until the job is explicitly cancelled', async () => {

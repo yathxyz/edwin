@@ -8,6 +8,7 @@ import path from 'node:path';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { TestDir, EdwindChild, Msg } from './edit-client.mts';
 import { FakeHub } from './fake-hub.mts';
+import { loadConfig, makeLog, Server } from '../server/main.mts';
 import { parse, resultText, expand, tangleFiles, delimited, orgTable, markdownAttrs, orgArgs } from '../server/babel.mts';
 
 const fence = '```';
@@ -280,6 +281,106 @@ test('babel-tangle writes the tangled files relative to the note through the buf
   const bad = await ctrlC(c, 't/bad.md', '1', 'babel-tangle');
   assert.equal(bad.error!.condition, 'file-error'); assert.match(bad.error!.report, /refused/);
   c.close();
+});
+
+test('tangle guards the exact replacement version and serializes writes through canonical aliases', { skip: process.platform === 'win32' }, async t => {
+  const d = makeDir(), output = path.join(d.root, 'target.scm'), alias = path.join(d.root, 'alias.scm');
+  t.after(() => fs.rmSync(d.root, { recursive: true, force: true }));
+  fs.writeFileSync(output, 'original\n');
+  fs.symlinkSync('target.scm', alias);
+  const server = new Server(loadConfig(d.file), makeLog('error'));
+  await server.start();
+  const tangler = new EditClient(d.cfg.socket), editor = new EditClient(d.cfg.socket);
+  const releases: (() => void)[] = [];
+  const hold = () => {
+    const h = Promise.withResolvers<void>(); releases.push(h.resolve); return h;
+  };
+  const reached = (barrier: Promise<void>, run: Promise<Msg>) =>
+    Promise.race([barrier, run.then(r => { assert.fail(`tangle finished before the barrier: ${JSON.stringify(r)}`); })]);
+  try {
+    await server.listen();
+    for (const c of [tangler, editor]) { await c.connect(); await c.hello(); }
+    assert.equal((await editor.open(output)).text, 'original\n');
+    const B = server.buffers, target = B.get(output), saved: string[] = [];
+    B.on('saved', sb => { if (sb === target) saved.push(fs.readFileSync(output, 'utf8')); });
+    const run = async (c: EditClient, body: string, dest = output) => {
+      const id = `${body}.md`;
+      fs.writeFileSync(path.join(d.dirs.notes, id), `${fence}scheme {tangle=${JSON.stringify(dest)}}\n${body}\n${fence}\n`);
+      return ctrlC(c, id, body, 'babel-tangle');
+    };
+    const edit = async () => assert.equal((await editor.edit(target.id, target.ver, [[0, '', 'ordinary ']])).t, 'ack');
+    const refused = async (r: Promise<Msg>, text: string, disk = 'original\n') => {
+      const { error } = await r;
+      assert.equal(error?.condition, 'file-error');
+      assert.match(error.report, /tangle target changed before saving/);
+      assert.equal(fs.readFileSync(output, 'utf8'), disk);
+      assert.equal(target.text, text, 'the ordinary edit remains in the buffer');
+    };
+
+    const committed = Promise.withResolvers<void>(), resumeCommit = hold();
+    const commit = B.seq.commit.bind(B.seq);
+    t.mock.method(B.seq, 'commit', async (...args: Parameters<typeof commit>) => {
+      await commit(...args);
+      if (args[0] === target && args[1].ver === 1) {
+        committed.resolve();
+        await resumeCommit.promise;
+      }
+    });
+    const duringCommit = run(tangler, 'during-commit');
+    await reached(committed.promise, duringCommit);
+    await edit();
+    resumeCommit.resolve();
+    await refused(duringCommit, 'ordinary during-commit\n');
+
+    let onSaveQueued: (() => void) | undefined;
+    const save = B.save.bind(B);
+    t.mock.method(B, 'save', (...args: Parameters<typeof save>) => {
+      const result = save(...args);
+      if (args[0] === target) onSaveQueued?.();
+      return result;
+    });
+    const waitForSave = () => {
+      const waiting = Promise.withResolvers<void>(), resume = hold();
+      onSaveQueued = waiting.resolve;
+      void target.runFileOp(() => resume.promise);
+      return { waiting: waiting.promise, release: resume.resolve };
+    };
+    const admission = waitForSave();
+    const beforeSave = run(tangler, 'before-save');
+    await reached(admission.waiting, beforeSave);
+    await edit();
+    admission.release();
+    await refused(beforeSave, 'ordinary before-save\n');
+
+    const serial = waitForSave();
+    const first = run(tangler, 'first');
+    await reached(serial.waiting, first);
+    const aliasOpened = Promise.withResolvers<void>();
+    const resolve = B.resolve.bind(B);
+    t.mock.method(B, 'resolve', (...args: Parameters<typeof resolve>) => {
+      const sb = resolve(...args);
+      if (args[0] === alias) aliasOpened.resolve();
+      return sb;
+    });
+    const second = run(editor, 'second', alias);
+    await reached(aliasOpened.promise, second);
+    serial.release();
+    for (const r of await Promise.all([first, second])) assert.equal(r.error, undefined, JSON.stringify(r.error));
+    assert.deepEqual(saved, ['first\n', 'second\n']);
+    assert.ok(fs.lstatSync(alias).isSymbolicLink());
+
+    // No replacement batch is needed, but save admission must still check the observed version.
+    const same = waitForSave();
+    const noReplacement = ctrlC(tangler, 'second.md', 'second', 'babel-tangle');
+    await reached(same.waiting, noReplacement);
+    await edit();
+    same.release();
+    await refused(noReplacement, 'ordinary second\n', 'second\n');
+  } finally {
+    for (const release of releases) release();
+    for (const c of [tangler, editor]) if (c.sock) c.close();
+    await server.stop();
+  }
 });
 
 test('a block removed while it runs leaves the result below it alone; tangle refuses the note itself and keeps name: as a file name; a plain call that cannot wait stores nothing', async () => {

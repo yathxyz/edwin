@@ -148,9 +148,10 @@ export class SBuf {
     this.anchors = []; this.anchorsDirty = false;
   }
   get text(): string { return this.ed.rope.toString(); }
-  get modified(): boolean {
+  get modified(): boolean { return this.isModified(); }
+  isModified(text?: string): boolean {
     return (this.fileState?.writeCoding !== undefined && !sameFormat(this.ed.fileFormat!, this.fileState.disk.format))
-      || this.ed.rope.length !== this.savedText.length || this.text !== this.savedText;
+      || this.ed.rope.length !== this.savedText.length || (text ?? this.text) !== this.savedText;
   }
   setFileState(state: FileState): void {
     this.fileState = state;
@@ -639,14 +640,23 @@ export class Buffers {
       return { buf: sb.id, fileFormat: sb.ed.fileFormat! };
     });
   }
-  save(sb: SBuf): Promise<{ buf: string; ver: number; saved: true }> {
+  /* A tangle admits only the version it produced, not a later edit made while it waited for the file queue. */
+  save(sb: SBuf, expected?: { file: string; ver: number }): Promise<{ buf: string; ver: number; saved: true }> {
     return sb.runFileOp(async () => {
-      for (let pending; (pending = sb.history.entries.get(sb.ver)?.pending);) {
+      for (;;) {
+        if (expected && sb.hold) this.seq.flushHold?.(sb);
+        const pending = sb.history.entries.get(sb.ver)?.pending;
+        if (!pending) break;
         try { await pending; } catch { /* the sequencer rolls uncommitted edits back */ }
+      }
+      if (expected) {
+        if (sb.file !== expected.file || this.byJid.get(sb.jid) !== sb) throw new ProtoError('no_buffer', `${sb.id}: tangle target moved or closed`);
+        if (sb.ver !== expected.ver) throw new ProtoError('stale_base', `${sb.id}: tangle target changed before saving`);
       }
       const file = this.checkSavePath(sb);
       if (sb.readOnly && !sb.readOnly.startsWith('journal write failed:')) throw new ProtoError('read_only', sb.readOnly);
       const text = sb.text, ver = sb.ver, format = sb.ed.fileFormat!;
+      if (expected && !sb.isModified(text)) return { buf: sb.id, ver, saved: true };
       const before = sb.fileState!.disk;
       let r: ReturnType<typeof saveAtomic>;
       try { r = saveAtomic(file, text, format, before); }

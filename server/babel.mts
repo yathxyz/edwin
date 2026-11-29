@@ -401,6 +401,7 @@ export async function install(srv: Server): Promise<void> {
   const D = (nm: string, args: string, doc: string, fn: (args: SchemeValue[]) => SchemeValue, gen?: (args: SchemeValue[]) => SchemeGen) => { const f = L.D(nm, args, doc, fn); f.where = 'server'; if (gen) f.gen = gen; return f; };
   const syntaxArg = (x: SchemeValue, who: string): Syntax => { const s = x instanceof S.Sym ? x.name : x; if (s !== 'org' && s !== 'markdown') throw new S.SchemeError('wrong-type-argument', `${who}: syntax must be org or markdown`, [x]); return s; };
   const jobs: EdJobs = srv.Ed.jobs;
+  const targetWrites = new Map<string, Promise<void>>();
 
   D('%babel-blocks', 'text syntax', 'The source, data and table blocks of TEXT, a note in SYNTAX (org or markdown), as alists with their results (babel.scm).', ([text, syn]) => {
     const parsed = parse(S.str(text, '%babel-blocks'), syntaxArg(syn, '%babel-blocks'));
@@ -448,13 +449,38 @@ export async function install(srv: Server): Promise<void> {
         if (!path.isAbsolute(f)) throw new S.SchemeError('error', `%babel-tangle: ${f} is not an absolute path`, []);
         const sb = sbufOf(f, true);
         if (sb === self) throw new S.SchemeError('file-error', `${f}: a note cannot tangle onto itself`, []);
-        ctx.setPlaceholder({ buffer: sb.ed, position: () => 0 });
-        ctx.progress({ count: ids.length, total: files.length, message: `Writing ${sb.id}` });
-        // Once a file is replaced, finish saving it; cancellation stops before opening the next file.
-        writing = (async () => { await srv.buffers.replaceText(sb, t, by); if (sb.modified) await srv.buffers.save(sb); })();
-        await writing;
-        ctx.setPlaceholder();
-        writing = undefined;
+        const file = sb.file;
+        if (!file) throw new S.SchemeError('file-error', `${f}: not a file buffer`, []);
+        // Resolve aliases before queuing, and serialize only this target. Ordinary edits can still run.
+        writing = (targetWrites.get(file) ?? Promise.resolve()).then(async () => {
+          ctx.throwIfCancelled();
+          if (sb.file !== file || srv.buffers.byJid.get(sb.jid) !== sb)
+            throw new S.SchemeError('file-error', `${f}: tangle target moved or closed`, []);
+          ctx.setPlaceholder({ buffer: sb.ed, position: () => 0 });
+          ctx.progress({ count: ids.length, total: files.length, message: `Writing ${sb.id}` });
+          try {
+            srv.buffers.checkHistoryWrite(sb);
+            if (sb.hold) srv.buffers.seq.flushHold?.(sb);
+            const before = sb.ver;
+            const pending = sb.history.entries.get(before)?.pending;
+            // Once replaced, finish saving this version even if cancelled.
+            const entry = await srv.buffers.replaceText(sb, t, by);
+            // A no-op only owns the version it observed if that version survives its journal commit.
+            if (!entry && pending) await pending;
+            await srv.buffers.save(sb, { file, ver: entry?.ver ?? before });
+          } catch (e) {
+            if (e instanceof ProtoError) throw new S.SchemeError('file-error', e.message, []);
+            throw e;
+          }
+        });
+        const tail = writing.catch(() => {});
+        targetWrites.set(file, tail);
+        try { await writing; }
+        finally {
+          if (targetWrites.get(file) === tail) targetWrites.delete(file);
+          ctx.setPlaceholder();
+          writing = undefined;
+        }
         ids.push(sb.id);
         ctx.write(`${sb.id}\n`);
       }

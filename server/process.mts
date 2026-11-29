@@ -21,7 +21,7 @@ import { HubError, PTY_INPUT_FRAME, KILL_TIMEOUT_MS } from './hub.mts';
 import { jsonToScheme } from './threads.mts';
 import type { Server, Log, Lisp, Ed as Edwin, EdBuffer, SchemeValue } from './main.mts';
 import type { Hub, HubMessage, HubRequest, PtyOpenReply, Summary } from './hub.mts';
-import type { Scheduler, SchemeGen } from './threads.mts';
+import type { Scheduler, SchemeGen, Thread } from './threads.mts';
 import type { SBuf } from './buffers.mts';
 import type { By } from './proto.mts';
 
@@ -41,8 +41,15 @@ export interface SpawnOptions {
 export interface ProcessInit extends Omit<SpawnOptions, 'shell'> { sid: string; argv: string[]; shell: string }
 /* The spawn of pty.open. */
 interface SpawnPty { argv: string[]; shell: string; cwd?: string; env?: Record<string, string> }
-/* A callback thread waiting in a process's queue; done resolves the exit promise in order. */
-type QueueItem = { kind: 'out' | 'exit'; job: (self: Processes) => SchemeGen } | { kind: 'done'; job: () => void };
+/* A callback thread waiting in a process's queue. */
+interface QueueItem { kind: 'out' | 'exit'; job: (self: Processes) => SchemeGen }
+interface Collection {
+  text: string;
+  bytes: number;
+  done: PromiseWithResolvers<void>;
+  overflowed: boolean;
+  status: number | null;                         // Scheme result, even if the process job failed
+}
 /* accept-process-output waiting for output from one of PROCS. */
 interface OutWaiter { procs: Process[]; resolve: (v: boolean) => void }
 
@@ -50,6 +57,7 @@ export const name = 'process';
 export const DEFAULT_COLS = 120;
 export const DEFAULT_ROWS = 40;
 export const ENV_MAX = 32;                                  // spawn.env: at most 32 entries
+export const COLLECT_MAX_BYTES = 4 << 20;           // raw UTF-8 bytes, before stripping terminal escapes
 export const SID_PREFIX = 'ed-';
 /* Shells whose -c syntax accepts the TERM prefix of R4.44 (the hub sets TERM itself). */
 export const POSIX_SHELLS = ['bash', 'sh', 'zsh'];
@@ -93,9 +101,12 @@ export class Process {
   declare pid: number | null; declare epoch: number | null; declare stream: number | null; declare out: number; declare startedAt: number;
   declare status: ProcessStatus;
   declare exitCode: number | null; declare exitSignal: number | null; declare exitReason: string | null; declare alive: boolean; declare exited: boolean;
-  declare collect: string | null; declare unseen: number;
-  declare queue: QueueItem[]; declare busy: boolean; declare deleted: boolean;
-  declare exitPromise: Promise<number | null>; declare resolveExit: (v: number | null) => void;
+  declare collect: Collection | null; declare unseen: number;
+  readonly queue: QueueItem[] = [];
+  callback: Thread | null = null;
+  declare deleted: boolean;
+  readonly exit = Promise.withResolvers<void>();
+  readonly callbacksDone = Promise.withResolvers<void>();
   job!: EdJob<number>;
   jobContext: EdJobContext | null = null;
   opening: Promise<Process> | null = null;
@@ -107,11 +118,10 @@ export class Process {
     this.pid = null; this.epoch = null; this.stream = null; this.out = 0; this.startedAt = Date.now();
     this.status = 'starting';                             // starting | run | exit | signal | failed | deleted
     this.exitCode = null; this.exitSignal = null; this.exitReason = null; this.alive = false; this.exited = false;
-    this.collect = o.collect ? '' : null;                 // accumulated raw output (call-process, shell-run), or null
+    this.collect = o.collect ? { text: '', bytes: 0, done: Promise.withResolvers<void>(), overflowed: false, status: null } : null;
+    void this.collect?.done.promise.catch(() => {});
     this.unseen = 0;                                      // output chunks processed since the last accept-process-output
-    this.queue = []; this.busy = false; this.deleted = false;
-    this.exitPromise = new Promise(r => { this.resolveExit = r; });
-    this.exitPromise.catch(() => {});
+    this.deleted = false;
     if (o.buffer) this.setBuffer(o.buffer);
   }
   setBuffer(b: EdBuffer | null): void {
@@ -127,6 +137,7 @@ export class Process {
 export class Processes {
   declare server: Server; declare log: Log; declare L: Lisp; declare S: Scheme; declare Ed: Edwin; declare E: SchemeValue; // E: Edwin's editor state (src)
   declare byId: Map<string, Process>; declare outWaiters: OutWaiter[];
+  private readonly callbackProcesses = new Set<Process>();
   declare listTimer: NodeJS.Timeout | null;
   declare jobs: EdJobs;
   constructor(server: Server) {
@@ -157,7 +168,9 @@ export class Processes {
     if (o.env) spawn.env = o.env;
     const ready = Promise.withResolvers<Process>();
     void ready.promise.catch(() => {});
-    p.job = this.jobs.start({ name: `Process ${p.name}`, owner: o.owner ?? o.buffer ?? null, foreground: !!o.collect }, async ctx => {
+    const { collect } = p;
+    const owner = o.owner ?? o.buffer ?? null;
+    p.job = this.jobs.start({ name: `Process ${p.name}`, owner, foreground: collect !== null }, async ctx => {
       if (o.buffer) p.setBuffer(o.buffer);
       this.byId.set(sid, p);
       p.jobContext = ctx;
@@ -171,37 +184,47 @@ export class Processes {
         this.scheduleList();
         return p;
       }, e => {
-        this.byId.delete(sid); p.status = 'failed'; p.exited = true; p.resolveExit(null);
+        this.byId.delete(sid); p.status = 'failed'; p.exited = true; p.exit.resolve();
+        this.discardCallbacks(p);
         p.setBuffer(null);
         this.log.info('process', { event: 'refused', sid, code: e.code || null });
         if (e instanceof HubError && e.code !== 'unavailable' && e.code !== 'timeout') throw new S.SchemeError('process-error', `${o.who}: ${e.message}`, [e.code]);
         throw this.hubErr(e, o.who);
       });
-      ctx.onCancel(() => this.kill(p).catch(e => { this.log.warn('process', { event: 'cancel', sid, code: e.code || null }); }));
+      ctx.onCancel(() => {
+        if (this.ownerDead(p)) this.discardCallbacks(p);
+        return this.kill(p).catch(e => { this.log.warn('process', { event: 'cancel', sid, code: e.code || null }); });
+      });
       let timer: NodeJS.Timeout | undefined;
       try {
         await p.opening;
         ctx.throwIfCancelled();
         ready.resolve(p);
         ctx.progress({ message: 'Running' });
+        const done = collect?.done.promise ?? p.exit.promise;
         if (timeout !== null) {
           const expired = Promise.withResolvers<never>();
           timer = setTimeout(() => expired.reject(new S.SchemeError('timeout', `${o.who}: the command did not finish in ${timeout} s`, [p])), timeout * 1000);
           timer.unref();
-          await Promise.race([p.exitPromise, expired.promise]);
-        } else await p.exitPromise;
+          await Promise.race([done, expired.promise]);
+        } else await done;
         ctx.throwIfCancelled();
         const status = this.exitStatusOf(p);
-        if (!o.collect && (status !== 0 || p.exitReason !== 'exited')) {
-          throw new S.SchemeError('process-error', exitEvent(p.exitCode, p.exitSignal, p.exitReason).trim(), [p]);
+        if (collect) collect.status = status;
+        if (status !== 0 || p.exitReason !== 'exited') {
+          throw new S.SchemeError('process-error', exitEvent(p.exitCode, p.exitSignal, p.exitReason).trim(), collect ? [status] : [p]);
         }
         return status;
       } finally {
         clearTimeout(timer);
         p.jobContext = null;
-        if (o.collect) {
+        if (collect) {
+          if (collect.status === null) collect.text = '';
           try { await this.kill(p); }
-          catch (e) { this.byId.delete(sid); p.deleted = true; }
+          catch (e) {
+            // Retain an overflowing PTY for another kill attempt if the hub reconnects.
+            if (!collect.overflowed) { this.byId.delete(sid); p.deleted = true; }
+          }
         }
       }
     });
@@ -236,7 +259,18 @@ export class Processes {
   }
   deliver(p: Process, d: string | undefined): void {
     if (typeof d !== 'string' || !d) return;
-    if (p.collect !== null) p.collect += d;
+    const { collect } = p;
+    if (collect) {
+      if (collect.overflowed || p.exited) return;
+      collect.bytes += Buffer.byteLength(d);
+      if (collect.bytes > COLLECT_MAX_BYTES) {
+        collect.overflowed = true;
+        collect.text = '';
+        collect.done.reject(new this.S.SchemeError('process-error', `call-process: command output exceeds ${COLLECT_MAX_BYTES} bytes`, []));
+        return;
+      }
+      collect.text += d;
+    }
     p.jobContext?.write(stripAnsi(d));
     if (p.filter) this.enqueue(p, 'out', function* (self: Processes): SchemeGen { yield* self.S.applyG(p.filter, [p, d]); });
     else if (p.buffer) this.enqueue(p, 'out', function* (self: Processes): SchemeGen { self.insertAtMark(p, d); });
@@ -261,7 +295,7 @@ export class Processes {
   /* The hub came back: re-attach to every live process, resuming its stream where we left it. */
   onUp(): void {
     for (const p of this.byId.values()) {
-      if (p.job.state === 'cancelled') {
+      if (p.job.state === 'cancelled' || p.collect?.overflowed) {
         void this.kill(p).catch(e => { this.log.warn('process', { event: 'cancel', sid: p.sid, code: e.code || null }); });
         continue;
       }
@@ -284,26 +318,56 @@ export class Processes {
     if (p.exited) return;
     p.exited = true; p.alive = false; p.exitCode = ex.code === undefined ? null : ex.code; p.exitSignal = ex.signal === undefined ? null : ex.signal; p.exitReason = ex.reason || 'exited';
     p.status = ex.reason === 'spawn_failed' ? 'failed' : p.exitSignal !== null ? 'signal' : 'exit';
+    p.exit.resolve();
+    p.collect?.done.resolve();
     this.log.info('process', { event: 'exit', sid: p.sid, code: p.exitCode, signal: p.exitSignal, reason: p.exitReason });
     const event = exitEvent(p.exitCode, p.exitSignal, p.exitReason);
     if (p.sentinel) this.enqueue(p, 'exit', function* (self: Processes): SchemeGen { yield* self.S.applyG(p.sentinel, [p, event]); });
     else if (p.buffer) this.enqueue(p, 'exit', function* (self: Processes): SchemeGen { self.insertAtMark(p, `\nProcess ${p.name} ${event}`); });
-    this.enqueue(p, 'done', () => p.resolveExit(p.status === 'signal' ? p.exitSignal : p.exitCode));
+    this.settleCallbacks(p);
     this.scheduleList();
   }
 
   /* ---------- the per-process queue of callback threads ---------- */
-  enqueue(p: Process, kind: 'done', job: () => void): void;
-  enqueue(p: Process, kind: 'out' | 'exit', job: (self: Processes) => SchemeGen): void;
-  enqueue(p: Process, kind: QueueItem['kind'], job: QueueItem['job']): void { p.queue.push({ kind, job } as QueueItem); this.pump(p); }
-  pump(p: Process): void {
-    if (p.busy || !p.queue.length) return;
+  private ownerDead(p: Process): boolean {
+    const owner = p.job.owner;
+    return !!owner && typeof owner !== 'string' && !this.E.buffers.includes(owner);
+  }
+  stopDeadCallbacks(): void {
+    for (const p of this.callbackProcesses) if (this.ownerDead(p)) this.discardCallbacks(p);
+  }
+  private discardCallbacks(p: Process): void {
+    p.queue.length = 0;
+    const t = p.callback;
+    p.callback = null;
+    t?.kill();
+    this.settleCallbacks(p);
+  }
+  private settleCallbacks(p: Process): void {
+    if (p.callback || p.queue.length) return;
+    this.callbackProcesses.delete(p);
+    if (p.exited) p.callbacksDone.resolve();
+  }
+  enqueue(p: Process, kind: QueueItem['kind'], job: QueueItem['job']): void {
+    p.queue.push({ kind, job });
+    this.pump(p);
+  }
+  private pump(p: Process): void {
+    if (!p.queue.length) return;
+    if (this.ownerDead(p)) { this.discardCallbacks(p); return; }
+    if (p.callback) return;
     const { kind, job } = p.queue.shift()!;
-    if (kind === 'done') { job(); this.pump(p); return; }
-    p.busy = true;
     const self = this;
-    const t = this.threads.spawn(function* () { return yield* job(self); }, { kind: 'background', name: `process ${p.name}`, debugOnError: false, buffer: p.buffer && this.E.buffers.includes(p.buffer) ? p.buffer : null });
-    t.done.then(() => {}, () => {}).then(() => { p.busy = false; if (kind === 'out') this.wakeOut(p); this.pump(p); });
+    const t = p.callback = this.threads.spawn(function* () { return yield* job(self); }, { kind: 'background', name: `process ${p.name}`, debugOnError: false, buffer: p.buffer && this.E.buffers.includes(p.buffer) ? p.buffer : null });
+    this.callbackProcesses.add(p);
+    const next = () => {
+      if (p.callback !== t) return; // the owner died while this callback was active
+      p.callback = null;
+      if (kind === 'out') this.wakeOut(p);
+      this.pump(p);
+      this.settleCallbacks(p);
+    };
+    void t.done.then(next, next);
   }
   /* Output in the process buffer at the process mark (an after marker, so it advances); point follows as
      Edwin's point does for any insertion at it. No read-only check, as Emacs binds inhibit-read-only. */
@@ -400,6 +464,9 @@ export async function install(server: Server): Promise<void> {
 
   const D = (nm: string, args: string, doc: string, fn: (args: SchemeValue[]) => SchemeValue, gen?: (args: SchemeValue[]) => SchemeGen) => { const f = L.D(nm, args, doc, fn); f.where = 'server'; if (gen) f.gen = gen; return f; };
   const blocking = (nm: string, args: string, doc: string, gen: (args: SchemeValue[]) => SchemeGen) => D(nm, args, doc, () => { throw new S.SchemeError('cannot-block', `${nm}: cannot wait here`, []); }, gen);
+  /* The PTY's job may already be finished (or explicitly cancelled) with callbacks still pending.
+     The editor's buffer-list hook also sees local-only buffers, unlike the server's 'killed' event. */
+  L.addHook('buffer-list-update-hook', D('%stop-dead-process-callbacks', '', 'Stop process callbacks whose owner was killed.', () => { P.stopDeadCallbacks(); return S.UNSPEC; }));
   const sleep = (ms: number) => new Promise(r => { const h = setTimeout(r, ms); h.unref(); });
   const isKw = (x: SchemeValue): boolean => x instanceof S.Sym && x.name.length > 1 && x.name[0] === ':';
   /* Keyword arguments as an object of raw Scheme values. */
@@ -457,7 +524,7 @@ export async function install(server: Server): Promise<void> {
     return yield* P.spawnG({ ...spawnOpts(o, who), name: nm, command, buffer: bufferArg(o.buffer, who), filter: optProc(o.filter, ':filter', who), sentinel: optProc(o.sentinel, ':sentinel', who), noquery: S.truthy(o.noquery) && o.noquery !== undefined });
   });
   /* (%call-process command . opts) -> (status . output): a PTY run to completion (R4.44). */
-  blocking('%call-process', 'command &rest :shell :cwd :env :size :timeout', 'Run COMMAND to completion in a hub PTY; (exit-status . output) with ANSI sequences stripped.', function* ([command, ...rest]) {
+  blocking('%call-process', 'command &rest :shell :cwd :env :size :timeout', `Run COMMAND to completion in a hub PTY; (exit-status . output) with ANSI sequences stripped. Signals process-error if raw output exceeds ${COLLECT_MAX_BYTES} bytes.`, function* ([command, ...rest]) {
     const who = 'call-process';
     S.str(command, who);
     const o = kw(rest, who);
@@ -468,8 +535,13 @@ export async function install(server: Server): Promise<void> {
     const cmd = POSIX_SHELLS.includes(shell) ? TERM_PREFIX + command : command;
     const timeout = absent(o.timeout) ? null : secs(o.timeout, who);
     const { p } = P.start({ ...so, shell, name: 'call-process', command: cmd, owner: E.current, collect: true }, timeout);
-    const status = yield new S.Block(p.job.promise, `process ${p.sid}`);
-    return S.cons(status, stripAnsi(p.collect || ''));
+    const collect = p.collect!;
+    const result = p.job.promise.catch(e => {
+      if (p.job.state === 'failed' && collect.status !== null) return collect.status;
+      throw e;
+    });
+    const status = yield new S.Block(result, `process ${p.sid}`);
+    return S.cons(status, stripAnsi(collect.text));
   });
   D('process?', 'x', '#t if X is a process.', ([x]) => x instanceof Process);
   L.alias('processp', 'process?');
@@ -526,12 +598,12 @@ export async function install(server: Server): Promise<void> {
     if (!absent(s)) r = Promise.race([r, sleep(secs(s, 'accept-process-output') * 1000).then(() => false)]);
     return yield new S.Block(r, 'process output');
   });
-  blocking('process-wait', 'process [seconds]', 'Wait until PROCESS exits; its exit status, or the timeout condition after SECONDS.', function* ([p, s]) {
+  blocking('process-wait', 'process [seconds]', 'Wait until PROCESS exits and its callbacks drain (only for exit if called from its own callback); return the exit status or signal timeout after SECONDS.', function* ([p, s]) {
     const q = proc(p, 'process-wait');
-    let r: Promise<{ v?: number | null; timeout?: boolean }> = q.exitPromise.then(v => ({ v }));
-    if (!absent(s)) r = Promise.race([r, sleep(secs(s, 'process-wait') * 1000).then(() => ({ timeout: true }))]);
-    const got = yield new S.Block(r, `process ${q.sid}`);
-    if (got.timeout) throw new S.SchemeError('timeout', `process-wait: ${q.name} did not exit in ${s} s`, [q]);
+    // A callback may wait for its PTY, but cannot wait for its own completion.
+    let r: Promise<void | true> = q.callback && q.callback === P.threads.current ? q.exit.promise : q.callbacksDone.promise;
+    if (!absent(s)) r = Promise.race([r, sleep(secs(s, 'process-wait') * 1000).then(() => true as const)]);
+    if (yield new S.Block(r, `process ${q.sid}`)) throw new S.SchemeError('timeout', `process-wait: ${q.name} did not exit in ${s} s`, [q]);
     return P.exitStatusOf(q);
   });
   blocking('%process-list-refresh', '', 'Render *Process List* and share it as name:*Process List*; the buffer id.', function* () {
