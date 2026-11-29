@@ -157,7 +157,7 @@ test('host-native.ts routes previews through the native response callback withou
     },
     windows: () => false, env: () => null, cwd: () => '/work', now: () => 0,
     moduleSuffix: () => null, realpath: () => null, edwind: () => null,
-    stat: (path: string) => { assert.equal(path, '/work/notes/sample.org'); return { size: 65537 }; },
+    stat: () => assert.fail('preview must not synchronously stat the file'),
     readFile: () => assert.fail('preview must not use the synchronous full-file read'),
     readFileBytes: () => assert.fail('preview must not use the synchronous full-file read'),
     previewFile: (path: string, done: (bytes: Uint8Array | null) => void) => {
@@ -182,10 +182,14 @@ test('host-native.ts routes previews through the native response callback withou
   replies[3](new Uint8Array([0x61, 0, 0x62]));
   assert.equal(await binary, null);
   const capped = files.preview('notes/sample.org');
-  const prefix = new Uint8Array(65536).fill(0x61);
-  prefix[prefix.length - 1] = 0xc3;
+  const prefix = new Uint8Array(65537).fill(0x61);
+  prefix[65535] = 0xc3;
+  prefix[65536] = 0xa9;
   replies[4](prefix);
-  assert.equal(await capped, 'a'.repeat(prefix.length - 1));
+  assert.equal(await capped, 'a'.repeat(65535), 'the lookahead is not part of the preview');
+  const exact = files.preview('notes/sample.org');
+  replies[5](new Uint8Array(65536).fill(0x61));
+  assert.equal(await exact, 'a'.repeat(65536), 'an exact-fit file is not truncated');
 });
 
 test('the disk codec round-trips BOMs, Latin-1, mixed newlines and binary bytes', () => {
