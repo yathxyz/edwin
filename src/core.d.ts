@@ -908,7 +908,6 @@ interface EdBuffer extends SchemeForeign {
   /* the last TAB that indented by the tree: the buffer's version after it and its line's start (editor-prims.ts) */
   _tab?: { ver: number; ls: number };
   _olx?: unknown;
-  _fences?: unknown;
   _mlx?: unknown;
   _dlx?: unknown;
   _vlx?: unknown;
@@ -1507,6 +1506,10 @@ interface EdApi {
   E: EdState;
   hooks: EdHooks;
   host: EdHost;
+  inlineImages: {
+    active(frame: EdFrame, buffer: EdBuffer): boolean;
+    at(frame: EdFrame, buffer: EdBuffer, line: number): readonly EdInlineImageView[] | undefined;
+  };
   /* frames */
   Frame: EdFrameConstructor;
   FrameState: EdFrameStateConstructor;
@@ -1909,6 +1912,7 @@ interface EdSyncApi {
   spinning: number;
   start(opts?: { transport?: () => EdTransport; device?: string; cid?: string }): void;
   open(id: string, opts?: { create?: boolean; boundedBytes?: number }): Promise<EdBuffer | null>;
+  visit(id: string, display?: boolean): EdBuffer | Promise<EdBuffer | false>;
   close(id: string): unknown;
   shutdown(): void;
   call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown }): Promise<EdServerReply>;
@@ -1958,6 +1962,7 @@ interface EdHostPage {
    set on a link that leads to a directory. mtime is in milliseconds, mode the permission bits. */
 interface EdFileEntry { kind: 'dir' | 'file' | 'link' | 'other'; size: number; mtime: number; mode: number; target?: string; dir?: boolean }
 interface EdRemoteEntry extends EdFileEntry { name: string }
+interface EdDiredDeletion { deleted: boolean; identity: string }
 interface EdRemoteHit { name: string; line: number; col: number; text: string }
 interface EdRemoteFiles {
   isPath(path: string | null): path is `/ssh:${string}`;
@@ -1966,30 +1971,32 @@ interface EdRemoteFiles {
   openForLayout?(path: string, maxBytes: number): Promise<{ buffer: EdBuffer | null; bytes: number }>;
   save(b: EdBuffer, path: string): Promise<boolean>;
   revert(b: EdBuffer, coding?: EdFileCoding): Promise<boolean>;
+  sameFile(a: string, b: string): Promise<boolean>;
   exists(path: string): Promise<boolean>;
   verify(b: EdBuffer): Promise<boolean>;
   insertFile(b: EdBuffer, path: string): Promise<number>;
   writeRegion(path: string, b: EdBuffer, from: number, to: number): Promise<boolean>;
-  list(dir: string | null, background?: boolean, register?: (cancel: () => void) => void): Promise<{ dir: string; home: string; entries: EdRemoteEntry[]; truncated: boolean }>;
+  list(dir: string | null, background?: boolean, register?: (cancel: () => void) => void): Promise<{ dir: string; home: string; entries: EdRemoteEntry[]; truncated: boolean; identity: string }>;
   projectFiles(dir: string, register?: (cancel: () => void) => void): Promise<string[]>;
   preview(path: string, register?: (cancel: () => void) => void): Promise<string | null>;
   resolve(path: string): Promise<{ dir: boolean; name: string }>;
   remove(path: string, recursive: boolean): Promise<boolean>;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdDiredDeletion>;
   rename(src: string, dst: string): Promise<unknown>;
   copy(src: string, dst: string): Promise<unknown>;
   mkdir(path: string): Promise<unknown>;
   grep(dir: string, pattern: string): Promise<EdRemoteHit[]>;
 }
-/* A host's directories, on absolute paths: what a name is (null: nothing there), the names in a directory, and
-   the changes, which throw the system's message. rename replaces a destination that exists; copy takes a
-   directory with everything in it, keeps links as links and overwrites nothing; rmdir takes an empty directory
-   unless RECURSIVE. */
+/* A host's directories, on absolute paths. list supplies the directory's identity and revision; removeAt
+   refuses a stale listing and returns the resulting identity, with deleted false for a nonempty directory. */
 interface EdHostTree {
+  windows?: boolean;
   entry(path: string): EdFileEntry | null;
   names(dir: string): string[];
+  list(dir: string): { names: string[]; identity: string | null };
   rename(src: string, dst: string): void;
   copy(src: string, dst: string): void;
-  rmdir(path: string, recursive: boolean): void;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean): EdDiredDeletion;
   mkdir(path: string): void;
 }
 /* A child's events as its host delivers them: output and error text as they come, then its exit, once. */
@@ -2044,9 +2051,10 @@ interface EdSyntaxApi {
    they are a level Python takes there; 'new', a line just opened, the likeliest level; 'cycle', TAB after TAB, the
    next level down. */
 type IndentHow = 'new' | 'cycle';
+interface EdReadCoding { coding: EdFileCoding; revision: string }
 interface EdHostFiles {
   read(name: string): string | null;
-  readDisk?(name: string, coding?: EdFileCoding): EdDecodedFile | null;
+  readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
   /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
   readRegularDisk?(name: string, maxBytes: number): (EdDecodedFile & { bytes: number }) | null;
@@ -2060,6 +2068,7 @@ interface EdHostFiles {
   resolve(name: string): string;
   label(path: string): string;
   truename(name: string): string;
+  sameFile?(a: string, b: string): boolean;
   exists(name: string): boolean;
   readonly cwd: string;
   /* what tells two versions of a file apart (auto-revert: inode, modification time, size), null when there is no
@@ -2103,6 +2112,9 @@ interface EdHost {
   config(name: string): string | null;
   userConfig(name: string): string | null;
   readFile(p: string): string | null;
+  loadLocalImage?(path: string): Promise<EdInlineImageLoadResult>;
+  releaseLocalImage?(id: number): void;
+  grantLocalImageAccess?(kind: 'file' | 'directory'): Promise<boolean>;
   loadPath: string[];
   modules?: EdHostModules;
   page: EdHostPage;
@@ -2319,6 +2331,13 @@ interface EdDisplayClipboard {
   write(selection: EdClipboardSelection, text: string): void;
 }
 
+type EdInlineImageLoadResult =
+  | { id: number; width: number; height: number; src?: string }
+  | { error: string };
+type EdInlineImageView = (Extract<EdInlineImageLoadResult, { id: number }> & { replace: boolean; note?: never })
+  | { replace: boolean; note: string; id?: never; width?: never; height?: never; src?: never };
+interface EdInlineImagePlacement { id: number; x: number; y: number; w: number; h: number }
+
 /* A model frame's backend: a terminal (native main.ts), a window (native gui.ts), a test. */
 interface EdDisplayBackend {
   size(): { cols: number; rows: number } | null;
@@ -2329,6 +2348,8 @@ interface EdDisplayBackend {
   gui?: boolean;
   fontScale?: { readonly current: number; readonly baseline: number; set(px: number, frame: EdFrame): void };
   clipboard?: EdDisplayClipboard;
+  loadImage?(path: string): Promise<EdInlineImageLoadResult>;
+  releaseImage?(id: number): void;
 }
 /* A face: colours '#rrggbb'. */
 interface EdFace {
@@ -2374,6 +2395,8 @@ interface EdDisplayModel {
   faces: EdFace[];
   /* one list of segments per row */
   lines: EdSegment[][];
+  ligatures?: boolean;
+  images?: EdInlineImagePlacement[];
   cursor: { x: number; y: number; shape: EdCursorShape; color?: string; fg?: string } | null;
   /* the cursors of the windows without the keyboard */
   ghosts: { x: number; y: number }[];
@@ -2829,6 +2852,7 @@ interface EdNatives {
   now(): number;
   readFile(path: string): string | null;
   readFileBytes(path: string): Uint8Array | null;
+  readFileBytes(path: string, revision: true): [Uint8Array, string] | null;
   pathFromBytes?(bytes: Uint8Array): string | null;
   readRegularFileBytes(path: string, maxBytes: number): Uint8Array | null;
   previewFile(path: string, receive: (bytes: Uint8Array | null) => void): void;
@@ -2841,17 +2865,18 @@ interface EdNatives {
   stat(path: string): { dir: boolean; size: number; mtime: number; mode: number } | null;
   /* Opaque version of the file at PATH, used by auto-revert. */
   fileStamp(path: string): string | null;
+  sameFile(a: string, b: string): boolean;
   realpath(path: string): string | null;
   readDir(path: string): [name: string, dir: boolean][];
   remove(path: string): void;
   /* private (0700) unless MODE is given, which the umask narrows */
   mkdirs(path: string, mode?: number): void;
-  /* dired: a name with a final link not followed (null: nothing there); rename replaces a destination that
-     exists, copyTree makes every name new, removeDir takes an empty directory unless RECURSIVE */
+  /* Dired: a name with a final link not followed (null: nothing there), and descriptor-relative deletion. */
   lstat(path: string): EdFileEntry | null;
   rename(src: string, dst: string): void;
   copyTree(src: string, dst: string): void;
-  removeDir(path: string, recursive: boolean): void;
+  treeList(dir: string): { names: string[]; identity: string | null };
+  treeRemove(dir: string, identity: string, name: string, recursive: boolean): EdDiredDeletion;
   readStdin(): { text: string; invalidUtf8: boolean };
   programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number): number;
   programPoll(id: number, rawStdout?: boolean): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status']; stdoutBytes: number }) | null;
@@ -2880,6 +2905,7 @@ interface EdNatives {
   guiSize(): { cols: number; rows: number; grid: number; theme?: 'light' | 'dark'; fontPx: number; fontOverride: boolean; maxFontPx: number; primarySelection: boolean } | null;
   guiDraw(json: string): void;
   guiAction(name: string, arg?: string): void;
+  guiLoadImage(request: number, path: string): void;
   workerCount(): number;
   workerCreate(source: string, receive: (data: unknown, error?: string) => void): number | null;
   workerPost(id: number, data: unknown, transfer?: unknown[]): void;
@@ -3067,7 +3093,9 @@ declare var Stack: EdModuleExports & { projectDirectory(b: EdBuffer): string | n
 /* ai.ts, org.ts, markdown.ts, brain.ts */
 declare var EdAI: EdModuleExports;
 declare var Org: OrgApi;
-declare var Markdown: EdModuleExports;
+declare var Markdown: EdModuleExports & {
+  inFence(b: { rope: Rope; ver?: number; _mdf?: unknown; _mdfm?: unknown }, lineStart: number): boolean;
+};
 declare var Brain: BrainApi;
 declare var Vc: VcApi;
 declare var VcDiff: VcDiffApi;

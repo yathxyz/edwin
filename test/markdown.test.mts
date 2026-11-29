@@ -128,6 +128,116 @@ test('R10.1 faces: headings (ATX and Setext), lists, tasks, emphasis, code, link
   assert.ok(faces.every((f: string) => f.startsWith('markdown-')));
 });
 
+test('shared Markdown rows render editable source with styled headings, emphasis, links, lists and tables', async () => {
+  const text = [
+    '# Sample ###', 'Subtitle', '========', '',
+    String.raw`***both*** **outer and *inner*** *near \* escaped* foo_bar_baz`,
+    'Use ``a ` b`` and [read `literal`](https://example.test).',
+    '1) ordered', '- [x] checked', '- [x]ordinary', '',
+    'Name | Value', ':--- | ---:', String.raw`plain | **bold cell**`, String.raw`escaped \| pipe | [cell](https://example.test)`,
+    '| `x | y` | ~~strike~~ |', '', 'not | a table',
+  ].join('\n') + '\n';
+  const b = await page(text);
+  const rows = ed.Ed.renderBuffer(b, { active: false, runs: true });
+  const styled = (line: string, word: string, name: string, shown = rows) => {
+    const row = shown.find((r: Edwin) => r.text === line);
+    assert.ok(row, line);
+    const cls = `markdown-${name}`;
+    assert.ok(row.runs.some((r: Edwin) => r.cls === cls && row.text.slice(r.s, r.e).includes(word)), `${word}: ${cls}`);
+    assert.ok(row.html.includes(`class="${cls}"`), `${word}: ${cls} in HTML`);
+  };
+  styled('# Sample ###', 'Sample', 'heading-1');
+  styled('# Sample ###', '###', 'markup');
+  styled('Subtitle', 'Subtitle', 'heading-1');
+  styled(rows[4].text, 'both', 'bold-italic');
+  const modelFace = ed.Ed.display.resolveFace('default markdown-bold-italic', 'light');
+  assert.equal(modelFace.weight, 700);
+  assert.equal(modelFace.italic, true);
+  styled(rows[4].text, 'outer', 'bold');
+  styled(rows[4].text, 'inner', 'bold-italic');
+  styled(rows[4].text, 'near \\* escaped', 'italic');
+  assert.equal(faceOf('foo_bar_baz', 4), null);
+  styled(rows[5].text, 'a ` b', 'code');
+  styled(rows[5].text, 'read', 'link');
+  styled(rows[5].text, 'literal', 'code');
+  styled('1) ordered', '1)', 'list');
+  styled('- [x] checked', '[x]', 'checkbox-done');
+  assert.equal(faceOf('[x]ordinary'), null);
+  styled('Name | Value', 'Value', 'table');
+  styled(':--- | ---:', ':--- | ---:', 'table-delimiter');
+  styled('plain | **bold cell**', 'bold cell', 'bold');
+  const body = String.raw`escaped \| pipe | [cell](https://example.test)`;
+  styled(body, 'escaped \\| pipe', 'table');
+  styled(body, 'cell', 'link', ed.Ed.renderBuffer(b, { from: posOf(body), active: false, runs: true }));
+  styled('| `x | y` | ~~strike~~ |', 'x | y', 'code');
+  styled('| `x | y` | ~~strike~~ |', 'strike', 'strike');
+  assert.equal(faceOf('not | a table', 4), null);
+});
+
+test('Markdown applies deeply nested emphasis in one sweep', async () => {
+  const count = 100_001, run = '*'.repeat(count);
+  const b = await page(`${run}x${run}\n`);
+  ev('(markdown-reset-stats)');
+  assert.equal(MK.faceAt(b, count), 'markdown-bold-italic');
+  const work = stats();
+  assert.ok(work['emphasis-paint'] > count && work['emphasis-paint'] <= 2 * count + 1, 'one face sweep of the paired region');
+  assert.ok(work['emphasis-lookups'] <= 6 * Math.ceil(count / 2), 'constant opener work for each consumed pair');
+});
+
+test('Markdown skips mismatched and rule-of-three opener buckets without scanning the stack', async () => {
+  const count = 5_000, text = '*p '.repeat(count) + 'q_ '.repeat(count) + 'a**b '.repeat(count) + 'end*';
+  const b = await page(text);
+  ev('(markdown-reset-stats)');
+  assert.equal(MK.faceAt(b, text.indexOf('q_')), 'markdown-italic');
+  const lookups = stats()['emphasis-lookups'];
+  assert.ok(lookups >= 6 * 2 * count && lookups <= 6 * (2 * count + 1), 'constant opener work for each closer');
+  assert.equal(faceOf('*p', 1), null, 'the closer uses the latest of the remaining eligible openers');
+  assert.equal(faceOf('a**b', 3), 'markdown-bold-italic', 'a size-two closer skips size-one dual matches');
+});
+
+test('a new Markdown viewport reuses table context until the buffer changes', async () => {
+  const header = 'left | right', rows = Array.from({ length: 1_250 }, (_, i) => `row ${i} | data ${i}`);
+  const b = await page([header, '--- | ---', ...rows].join('\n'));
+  const tableFace = (i: number) => MK.faceAt(b, posOf(rows[i]));
+  ev('(markdown-reset-stats)');
+  assert.equal(tableFace(1_200), 'markdown-table');
+  assert.ok(stats()['table-rows'] >= 1_200);
+  ev('(markdown-reset-stats)');
+  for (let i = 1_190; i <= 1_210; i++) assert.equal(tableFace(i), 'markdown-table');
+  assert.equal(stats()['table-rows'], 10, 'only newly encountered rows are read');
+  ed.Ed.replaceText(b, 0, header.length, 'left - right');
+  assert.equal(tableFace(1_210), '', 'changing the header invalidates context for the old version');
+});
+
+test('Markdown image faces cover balanced and angle destinations but not literal examples', async () => {
+  const balanced = '![plot](plot(1(nested)).png)', angle = '![angle](<some) file.png> "a (title)")';
+  const escaped = String.raw`\![escaped](escaped.png)`, code = '`![span](code.png)`';
+  const bad = '![broken](unbalanced(1.png)', fenced = '![fenced](block.png)';
+  const recovered = '![recovered](valid.png)', repeated = '![bad]('.repeat(2_000) + recovered;
+  await page([`# ${balanced} ${angle} ###`, `${escaped} ${code} ${bad}`, '````md', '```', fenced, '````', repeated].join('\n'));
+  for (const token of [balanced, angle]) {
+    assert.equal(faceOf(token), 'markdown-image');
+    assert.equal(faceOf(token, token.length - 1), 'markdown-image');
+  }
+  assert.equal(faceOf(escaped, 1), null);
+  assert.equal(faceOf(code, 1), 'markdown-code');
+  assert.equal(faceOf(bad), null);
+  assert.equal(faceOf(fenced), 'markdown-code-block');
+  assert.equal(faceOf(recovered), 'markdown-image', 'unterminated candidates do not swallow a later valid image');
+});
+
+test('Markdown follows only link tokens, leaving punctuation, escaped text and code literal', async () => {
+  await page([
+    'A [read `this`](notes.md), https://example.test/path.',
+    String.raw`\[escaped](notes.md) and \[[wiki]] and \((ref))`,
+    '`[inline code](notes.md)`', '~~~', '[code block](notes.md)', '~~~', '',
+  ].join('\n'));
+  const at = (s: string, off = 0) => ev(`(markdown-link-at ${posOf(s, off) + 1})`);
+  assert.deepEqual(at('this').slice(0, 2).map(String), ['inline', 'notes.md']);
+  assert.deepEqual(at('https://').slice(0, 2).map(String), ['url', 'https://example.test/path']);
+  for (const s of ['.\n', 'escaped', 'wiki', 'ref', 'inline code', 'code block']) assert.equal(at(s), false, s);
+});
+
 test('R10.2 wiki links and block references: faces, raw on the point\'s line, display text elsewhere', async () => {
   await page('# Other\n\n## Plan\n\nfirst para of the plan\n- item one ^blk1\n- item two\n', 'Other');
   const other = ed.E.current;
@@ -224,6 +334,9 @@ test('markdown-outline-enter: RET in Insert state makes a sibling bullet, counts
   await page('- alpha beta\n');
   ev('(goto-char 9)'); await ed.type('i\n'); await ed.keys('ESC');
   assert.equal(ed.text(), '- alpha \n- beta\n');   // the first half keeps its trailing space, as app.js leaves it
+  await page('7) parenthesized');
+  await ed.type('A\n'); await ed.keys('ESC');
+  assert.equal(ed.text(), '7) parenthesized\n8) ');
   // Emacs state has the same RET.
   await page('- x\n');
   await ed.keys('C-z'); assert.equal(EC.stateOf(ed.E.current), 'emacs');
@@ -635,6 +748,33 @@ test('the shipped Markdown renderer keeps visible faces across a folded opener',
   }
 });
 
+test('matching fences agree with imenu and outline motion after scrolling and edits', async () => {
+  const b = await page([
+    '---', 'summary: |', '  ```', '---',
+    '# First', '````js', '```', '# literal short', '~~~~', '# literal tilde', '````text', '# literal suffix',
+    '`````', '## Second ###', '~~~sh', '```', '# literal tick', '~~~', '# Third', '',
+  ].join('\n'));
+  for (const s of ['# literal short', '# literal tilde', '````text', '# literal suffix', '# literal tick'])
+    assert.equal(faceOf(s), 'markdown-code-block', s);
+  assert.equal(faceOf('`````'), 'markdown-fence');
+  assert.equal(faceOf('## Second', 3), 'markdown-heading-2');
+  assert.equal(faceOf('# Third', 2), 'markdown-heading-1');
+  const items = () => MK.imenuItems(b).map((x: Edwin) => x.name);
+  assert.deepEqual(items(), ['First', '  Second', 'Third']);
+  ev(`(goto-char ${posOf('# First') + 1})`);
+  await ed.type(']]'); assert.equal(line(), '## Second ###');
+  await ed.type(']]'); assert.equal(line(), '# Third');
+  const start = posOf('# literal short'), shown = () => ed.Ed.renderBuffer(b, { from: start, active: false, runs: true })[0];
+  assert.equal(shown().runs[0].cls, 'markdown-code-block');
+  ev('(markdown-reset-stats)');
+  const opener = posOf('````js');
+  ed.Ed.replaceText(b, opener, opener + 1, '');
+  assert.equal(faceOf('# literal short', 2), 'markdown-heading-1');
+  assert.equal(faceOf('# Third'), 'markdown-code-block', 'the formerly literal long tilde line now opens a fence');
+  assert.deepEqual(items(), ['First', 'literal short']);
+  assert.equal(stats()['fence-scans'], 0);
+});
+
 test('R10.5 font-lock is incremental: a keystroke in a 10,000-line page re-fontifies in 2 ms (median of 50) and lexes only the shown lines', async () => {
   const lines = [];
   for (let i = 0; i < 10000; i++) {
@@ -645,7 +785,7 @@ test('R10.5 font-lock is incremental: a keystroke in a 10,000-line page re-fonti
   }
   const b = await page(lines.join('\n') + '\n', 'big');
   assert.ok(b.rope.length > 500000);
-  // Fences open at lines 1, 98, 195... and close five lines later, so line 150 (Section 3) is outside one.
+  // The first fences close before Section 3. Farther down, headings sometimes replace an opener or closer.
   const r0 = b.rope, mid = r0.indexOf('item 5001'); assert.ok(mid > 0);
   const from = Ed_bol(b, mid - 2000), to = Ed_eol(b, mid + 2000) + 1;
   ev(`(goto-char ${mid + 1})`);
@@ -674,9 +814,15 @@ test('R10.5 font-lock is incremental: a keystroke in a 10,000-line page re-fonti
   assert.ok(st.lexed <= 50 * (to - from + 60), 'only the shown segment is lexed per keystroke, not the buffer');
   assert.ok(st.lexed < b.rope.length, 'fifty keystrokes lexed less than one pass over the buffer');
   await ed.keys('ESC');
-  // The fence index stays right after incremental updates: a heading after the edited fence lines is still a heading.
-  const full = MK.fenceIndex(b), fresh: number[] = []; for (let k = b.rope.indexOf('```'); k >= 0; k = b.rope.indexOf('```', k + 1)) { const ls = Ed_bol(b, k); if (/^\s*$/.test(b.rope.slice(ls, k)) && !fresh.includes(ls)) fresh.push(ls); }
-  assert.deepEqual(full, fresh.sort((x, y) => x - y));
+  // Check the incrementally updated index against a straight scan of this fixture's two delimiter
+  // forms. If a heading replaced the closer, the next ```js line is literal, not a new delimiter.
+  const fresh: number[] = [];
+  let start = 0, inside = false;
+  for (const text of b.text.split('\n')) {
+    if (text === '```' || (!inside && text === '```js')) { fresh.push(start); inside = !inside; }
+    start += text.length + 1;
+  }
+  assert.deepEqual(MK.fenceIndex(b), fresh);
   // An edit that opens a fence changes the context of the lines after it, from the changed line on.
   ev(`(goto-char ${b.rope.indexOf('# Section 3') + 1})`);
   await ed.type('O```'); await ed.keys('ESC');

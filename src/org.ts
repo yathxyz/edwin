@@ -147,25 +147,7 @@ function levelAt(b: OrgOutline, ls: number) {
   let k = ls + 1; while (r.charAt(k) === st) k++;
   const c = r.charAt(k);
   if (c !== ' ' && c !== '\t') return 0;
-  return st === '#' && inFence(b, ls) ? 0 : k - ls;
-}
-/* Markdown: whether the line at LS is inside a ``` fence, where # starts a code comment, not a heading.
-   The fence lines are found once per buffer version, and only when a # line asks. */
-function inFence(b: OrgOutline, ls: number) {
-  let c = b._fences as OrgFences | undefined;
-  if (!c || c.ver !== b.ver) {
-    const r = b.rope, list: number[] = [];
-    for (let k = r.indexOf('```'); k >= 0; ) {
-      const l = bol(r, k);
-      if (/^[ \t]*$/.test(r.slice(l, k))) { list.push(l); k = eol(r, k); }
-      k = r.indexOf('```', k + 1);
-    }
-    c = b._fences = { ver: b.ver, list };
-  }
-  const F = c.list;
-  let lo = 0, hi = F.length;
-  while (lo < hi) { const m = (lo + hi) >> 1; if (F[m] < ls) lo = m + 1; else hi = m; }
-  return (lo & 1) === 1;
+  return st === '#' && (k - ls > 6 || globalThis.Markdown.inFence(b, ls)) ? 0 : k - ls;
 }
 /* Start of the headline whose entry holds POS: that line, or the nearest one before it; null above the first. */
 function headlineBefore(b: OrgOutline, pos: number) {
@@ -1527,8 +1509,7 @@ globalThis.Org = { ORG, parseFile: orgParseFile, refreshIndex, ensureIndex, inde
 /* the keyword sets of org-todo-keywords */
 interface OrgKeywords { src: SchemeValue; all: string[]; todo: string[]; done: string[]; keys: Record<string, string> }
 /* what the outline functions read: a buffer, or a stand-in over a file's text */
-interface OrgOutline { rope: Rope; mode: string; ver?: number; _fences?: unknown }
-interface OrgFences { ver: number | undefined; list: number[] }
+interface OrgOutline { rope: Rope; mode: string; ver?: number; _mdf?: unknown; _mdfm?: unknown }
 interface OrgCycle { hs: number; status: 'children' | 'subtree' | 'folded' }
 /* what hooks.lexSeg gives back, cached as b._olx */
 interface OrgLex { ver: number; from: number; to: number; fv: number; kw: SchemeValue; mode: string; he: boolean; cls: Uint8Array; names: string[] }

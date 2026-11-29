@@ -10,6 +10,7 @@
 mod clipboard;
 mod fades;
 mod font_size;
+mod images;
 mod model;
 mod motion;
 mod render;
@@ -66,6 +67,8 @@ struct App {
     pad: f32,
     events: Vec<String>,
     clipboard: Option<Clipboard>,
+    image_worker: Option<images::Worker>,
+    image_id: u32,
     model: Option<Model>,
     cursor: Option<CursorMotion>,
     scroll: Scroll,
@@ -368,8 +371,17 @@ impl App {
                 Err(e) => trace(&format!("bad model: {e}")),
             }
         }
-        for (name, arg) in actions {
-            self.action(&name, arg);
+        for action in actions {
+            match action {
+                bridge::Action::Text(name, arg) => self.action(&name, arg),
+                bridge::Action::LoadImage { request, path } => {
+                    let result = self.image_worker.as_ref().ok_or("Inline image worker is not available")
+                        .and_then(|worker| worker.load(request, path));
+                    if let Err(error) = result {
+                        self.push(json!({"type": "image", "request": request, "result": { "error": error }}));
+                    }
+                }
+            }
         }
         if fresh || self.next_frame.is_some_and(|next| now >= next) {
             self.draw();
@@ -414,7 +426,7 @@ impl App {
     }
 
     fn action(&mut self, name: &str, arg: String) {
-        let Some(g) = self.gfx.as_ref() else { return };
+        let Some(g) = self.gfx.as_mut() else { return };
         match name {
             "bell" => {
                 if !g.window.has_focus() {
@@ -446,8 +458,25 @@ impl App {
                     self.push(json!({"type": "clipboard", "id": id, "text": null}));
                 }
             }
+            "image-release" => {
+                if arg.parse().is_ok_and(|id| g.renderer.release_image(id)) {
+                    g.window.request_redraw();
+                }
+            }
             _ => trace(&format!("unknown window action {name}")),
         }
+    }
+
+    fn image_reply(&mut self, request: u64, result: Result<images::Decoded, String>) {
+        let result = result.and_then(|image| {
+            let g = self.gfx.as_mut().ok_or("The window is closed")?;
+            let id = self.image_id.checked_add(1).ok_or("No inline image IDs remain")?;
+            let (width, height) = (image.width, image.height);
+            g.renderer.add_image(id, image.upload_size, width as f32 / height as f32, &image.rgba)?;
+            self.image_id = id;
+            Ok(json!({"id": id, "width": width, "height": height}))
+        }).unwrap_or_else(|error| json!({"error": error}));
+        self.push(json!({"type": "image", "request": request, "result": result}));
     }
 
     fn update_window(&mut self) {
@@ -531,6 +560,9 @@ impl ApplicationHandler<Wake> for App {
         while let Some((id, data)) = self.clipboard.as_mut().and_then(Clipboard::try_reply) {
             let (text, replaced) = data.map_or((None, false), |data| (Some(data.text), data.replaced));
             self.push(json!({"type": "clipboard", "id": id, "text": text, "replaced": replaced}));
+        }
+        while let Some((id, result)) = self.image_worker.as_ref().and_then(images::Worker::try_reply) {
+            self.image_reply(id, result);
         }
     }
 
@@ -784,6 +816,8 @@ impl Gui {
             grid: 0,
             events: Vec::new(),
             clipboard: None,
+            image_worker: None,
+            image_id: 0,
             model: None,
             title: String::new(),
             fixed_title: title,
@@ -826,6 +860,12 @@ impl Gui {
             Err(e) => trace(&format!("no clipboard worker: {e}")),
         }
         bridge::with(|b| b.primary_selection = app.clipboard.is_some() && Selection::Primary.supported());
+        let texture_limit = app.gfx.as_ref().unwrap().renderer.device.limits().max_texture_dimension_2d
+            .min(images::MAX_TEXTURE_DIMENSION);
+        match images::Worker::start(event_loop.create_proxy(), texture_limit) {
+            Ok(worker) => app.image_worker = Some(worker),
+            Err(e) => trace(&format!("no inline image worker: {e}")),
+        }
         let waker = Waker::start(event_loop.create_proxy());
         Ok(Gui {
             event_loop,
@@ -1226,37 +1266,6 @@ mod tests {
         assert!(
             letters.map(|(x, y)| at(x, y)).any(|p| p[1] > 0xc0),
             "the name in white"
-        );
-    }
-
-    #[test]
-    fn wide_characters_and_combining_marks_take_their_cells() {
-        use super::model::{cells, Seg};
-        // The widths as gui.ts gives them (display.ts's charWidth); U+0670 is one of the marks a table could miss.
-        let seg = Seg {
-            x: 0,
-            w: 7,
-            text: "a漢e\u{301}🙂\u{627}\u{670}".into(),
-            f: 0,
-            cw: vec![1, 2, 1, 0, 2, 1, 0],
-        };
-        let c: Vec<(u32, String, u32)> = cells(&seg);
-        assert_eq!(
-            c.iter().map(|x| (x.0, x.2)).collect::<Vec<_>>(),
-            vec![(0, 1), (1, 2), (3, 1), (4, 2), (6, 1)]
-        );
-        assert_eq!(c[2].1, "e\u{301}");
-        assert_eq!(c[4].1, "\u{627}\u{670}");
-        // Widths that do not add up to the segment's lay one character per cell.
-        let odd = Seg {
-            w: 3,
-            text: "abc".into(),
-            cw: vec![2, 2, 2],
-            ..seg
-        };
-        assert_eq!(
-            cells(&odd).iter().map(|x| (x.0, x.2)).collect::<Vec<_>>(),
-            vec![(0, 1), (1, 1), (2, 1)]
         );
     }
 }

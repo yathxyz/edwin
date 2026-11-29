@@ -32,6 +32,29 @@ with your rights. For fetched metadata, the index over HTTPS is the trust root: 
 authorize different code. The hash checks agreement with the index, not safety. See [modules](docs/modules.md)
 for updates, removal, index configuration and loading hand-placed C, Rust or Scheme modules.
 
+## Graphical display
+
+The native window and browser use the selected font's programming ligatures by default. To disable them,
+use `M-x toggle-ligatures` or put `(set-ligatures! #f)` in your init. The terminal's font and ligatures
+are controlled by the terminal.
+
+- `M-x image-toggle-inline` toggles the Markdown `![alt](path)` or Org `[[file:…]]` image link at point.
+  With a prefix argument it toggles the buffer's image links. `M-x image-display` shows an image link at
+  point or prompts for a path; with a prefix it replaces the source line except while a cursor is on it.
+  Scheme: `(image-display "path.png")`, `(image-display "path.jpg" #t)`, `(image-toggle-inline #t)`.
+- `M-x image-remove` removes previews on the current line, or all of this buffer's previews with a prefix.
+  Previews follow the text, appear in every split showing that buffer, and stay in the requesting frame.
+  They don't modify the buffer or travel through edwind.
+  In a daemon client, run these commands with `M-x`, or evaluate the Scheme forms with
+  `M-x eval-in-frame`; `M-:` evaluates on the daemon, not in the window.
+- Native image paths are local to the client and relative to the document when it has a file name.
+  Windows previews reject network drives, `SUBST` aliases, and paths through junctions or symlinks.
+  In the browser, use `M-x inline-image-grant-file` and refer to that file by its bare name, or use
+  `M-x inline-image-grant-directory` and refer to files by paths relative to the picked directory.
+  Browser grants last until the page closes; the page neither maps absolute paths nor fetches links.
+  PNG and JPEG are limited to 16 MiB and 16 million pixels per image; unavailable or rejected images
+  get a one-line note.
+
 ## Multiple cursors
 
 The same keys work in Emacs and Evil. The solid cursor is the main one; the mode line counts
@@ -152,7 +175,9 @@ tab setting as `SPC p p`.
 `edwin -g DIR`, and in a daemon client with `edwinclient DIR` or `edwinclient -c DIR`.
 `RET` opens the entry at point, `-` or `^` goes up, and `f` prompts for a filter (enter an
 empty filter to clear it). `+` creates a directory; `d` marks entries for deletion and `x`
-asks before deleting them. `find-file` starts in the listed directory. The palette's file
+asks before deleting them; Edwin refuses a stale listing if the directory was replaced.
+On hosts without safe directory-relative deletion, Dired refuses the operation.
+`find-file` starts in the listed directory and uses the same file backend. The palette's file
 source and project search also start there unless a project root is configured.
 
 ## File encodings
@@ -161,10 +186,15 @@ Edwin recognizes UTF-8 and UTF-8/UTF-16 byte-order marks. Otherwise it opens mal
 UTF-8 as Latin-1, one character per byte. It writes back the buffer's encoding, BOM, and
 line endings; mixed LF/CRLF endings are kept verbatim. Non-default encodings appear in the
 mode line. NUL-containing data and recognized binary formats open read-only in a byte view.
-`M-x revert-buffer-with-coding-system` rereads the file with a chosen encoding;
+`M-x revert-buffer-with-coding-system` rereads the file with a chosen encoding. Plain
+`revert-buffer` keeps that override as long as the on-disk revision has not changed.
 `M-x set-buffer-file-coding-system` changes the next save. Choices are `utf-8`, `utf-8-bom`,
 `utf-16le`, `utf-16be`, and `latin-1`. The UTF-16 save choices write a BOM. Saving as Latin-1
 refuses characters outside that encoding instead of replacing them.
+Named `:w` copies preserve the format; a name for the visited file uses the normal save path.
+Local saves stage regular single-link files beside the original before replacing it. A symlink
+or hard link is written in place, only after encoding succeeds. Desktop and daemon file visits
+refuse non-regular files and files larger than 32 MiB.
 
 On Linux the desktop editor and the SSH file backend preserve non-UTF-8 path bytes. The Node
 daemon skips names its filesystem authorization cannot represent and notes the omission in listings.
@@ -207,7 +237,9 @@ In desktop Edwin, use `C-x C-f`, `SPC f f` or `:e` with `/ssh:host:/absolute/pat
 your local editor; it does not require edwind on the other host. A directory opens Dired with
 or without a trailing slash. `C-x C-f` offers names from the remote directory. To replace a prefilled
 local directory in that prompt, clear it or type a second `/` before `ssh:`. `SPC p g` searches the
-remote directory tree (saved text, Python regular expressions); `SPC p f` completes remote filenames.
+remote directory tree using Python regular expressions and the same automatic decoding as an SSH
+file visit. It searches saved text, skipping binary files and files larger than 64 MiB.
+`SPC p f` completes remote filenames.
 Compile, shell commands, formatters, local version control and language servers do not run against SSH paths.
 
 Edwin uses the system OpenSSH client (`ssh.exe` on Windows) and the user's SSH config and agent.
@@ -461,13 +493,13 @@ See [Buffer history](docs/history.md) for branching undo and the daemon journal 
 | `test/headless.mts` | loads and boots the editor in Node on `host-node.cts` (no page objects exist in the process) and drives it with keys |
 | `test/headless.test.mts` | the headless suite: `node --test test/headless.test.mts`, or `nix build .#checks.x86_64-linux.edwin-headless` |
 | `test/standalone.test.mts`, `test/row-offsets.test.mts` | boot the standalone page, edit `*scratch*`, and hit-test rendered text in private headless Chromium. `nix build .#checks.x86_64-linux.edwin-standalone` supplies DejaVu locally; external fonts are blocked. |
-| `test/scheme.test.mts`, `test/scheme-editor.test.mts` | the Scheme suite: the language, and the editor-level forms (minor modes with their keymaps and their Evil state maps among them). `nix build .#checks.x86_64-linux.edwin-scheme` runs both and the benchmark |
+| `test/scheme.test.mts`, `test/scheme-editor.test.mts` | the Scheme language and editor-level forms, including minor-mode keymaps and Evil state maps (`edwin-scheme`) |
 | `test/prog.test.mts` | programming modes: `define-language` (`scm/prog.scm`), each declared file name opening in its mode with its indent and hooks, each mode's comment syntax (`set-comment-syntax!` in `scm/emacs.scm`) with `gc`, `gcc` and `M-;` using it, ws-butler trimming on save only the lines that differ from the file (`buffer-changed-lines`, `delete-trailing-blanks`, `Rope.changedLines`), and balanced brackets in Lisp buffers: typing, Replace state, `DEL`, `C-d` and `RET` keeping them balanced (`src/extras.ts`, the balance guard `balanceSpan` and `keepsBalance` in `src/editor-core.ts`) with a property test over random keys in Insert, Emacs and Replace state, one of the guard's soundness over every edit at every point of random texts against the whole text lexed again, and a 2 ms keystroke budget, and the list motions `down-list`, `forward-list`, `beginning-of-defun`, `end-of-defun`, `transpose-sexps` and `up-list` (`src/editor-prims.ts`), and the Lisp modes `emacs-lisp-mode`, `lisp-mode`, `clojure-mode` and `racket-mode` (`scm/prog.scm`), each read as its dialect (`lispDialect` in `src/editor-core.ts`: character syntax, Clojure's `{ }`, imenu) and indented as its Emacs mode, against Emacs 31.1's output in `test/fixtures/indent/lisp-modes.*` (`edwin-prog`) |
 | `test/structural.test.mts` | structural editing in Lisp buffers, the fix track of the Emacs-to-Edwin plan: the audit's cases by id, the Lisp lexer (character literals, `[ ]`, `#;`) through `%`, the sexp motions, `=` and show-paren, the pair and quote text objects, `ds`, `cs` and expreg through the lexer with Visual `a(` growing and the buffer kept balanced, the Lisp indenter against Emacs 31's scheme-mode and emacs-lisp-mode (`test/fixtures/indent`, gg=G on every `scm/*.scm`), `gc`, `gcc` and `M-;` sharing one comment rule (`comment-toggle-lines`), `ys`, `ds`, `cs` and Visual `S` (counts, `.`, lines, inner blanks, `f`), Org `M-RET` on items and the last headline and the subtree commands' docstrings, `%` outside Lisp passing over brackets in strings and comments (Python, TypeScript, Nix and others) within 2 ms on 10,000 lines, the incremental lex against a whole one, the worker pool's lexer and the 2 ms keystroke budget (`edwin-structural`) |
 | `scm/lispy.scm`, `src/extras.ts`, `test/lispy.test.mts` | structural editing of Lisp code (lang-lispy-structural): `lispy-mode`, on in every Lisp buffer, its Normal-state keys `>` and `<` (slurp, barf), `M-r` and `M-R` (raise the expression, the list), `M-s` (splice), `M-S` (split), `M-J` (join), `M-v` (convolute) and `M-(` (wrap), and `lispy-clone`, all through `lispy--edit` in `src/extras.ts`; fixtures, every refusal, `.` and `u`, and a property of random commands on random balanced Scheme, Emacs Lisp and Clojure text keeping it balanced (`edwin-lispy`) |
 | `nix/grammars.nix`, `test/grammars.py` | `edwin-grammars`: the tree-sitter grammar of each language `scm/prog.scm` declares but the Lisps, which the Lisp lexer reads (nixpkgs', Helix's for HCL and GDScript), a `parser.so` and its query files per language and `grammars.json` naming each one's mode, entry point and query kinds; the edwin package links it as `share/edwin/grammars`. Its check loads every grammar and compiles every query against it (`edwin-grammars`) |
 | `test/next-error.test.mts` | the error list (`scm/next-error.scm`): a list seeded across files stepped through by `M-g n`, `M-g p`, `:cn`, `:cp` and `:cc`, its ends and refusals, clamping, a producer adding to and replacing its own list, and a visit that waits for edwind (`edwin-next-error`) |
-| `test/scheme-bench.mts` | evaluator benchmarks; fails when the shadow stack costs more than 10% (R4.34) |
+| `test/scheme-bench.mts` | evaluator budgets (`edwin-bench`): geometric means of median paired evaluator-thread CPU-time ratios; at most 10% shadow-stack overhead (R4.34) and 3× direct time in generator mode |
 | `src/ot.ts` | the OT library (ops, transform, rebase, undo, markers, hash) shared by edwind and its clients (E1) |
 | `server/*.mts` | edwind, the text daemon (E1; see "Step E1" below) |
 | `test/ot.test.mts`, `test/ot-sim.mts` | the OT properties with fast-check (`edwin-ot`; needs `NODE_PATH` at `tools/node_modules`) |

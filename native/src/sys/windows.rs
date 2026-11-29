@@ -98,25 +98,11 @@ pub fn same_dir(p: &Path) -> bool {
 pub fn file_stamp(p: &Path) -> Option<String> {
     // The single handle supplies both the file's identity and the version, without read access.
     let file = open_disk_file(p, &OpenOptions::new().access_mode(0)).ok()?;
-    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-    // SAFETY: the handle is live and this call initializes info on success.
-    let info = unsafe {
-        if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
-            return None;
-        }
-        info.assume_init()
-    };
+    let info = file_info(&file).ok()?;
     if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE) != 0 {
         return None;
     }
-    let wide = |hi, lo| (u64::from(hi) << 32) | u64::from(lo);
-    Some(format!(
-        "{}:{}:{}:{}",
-        info.dwVolumeSerialNumber,
-        wide(info.nFileIndexHigh, info.nFileIndexLow),
-        wide(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime),
-        wide(info.nFileSizeHigh, info.nFileSizeLow)
-    ))
+    Some(revision(&info))
 }
 
 pub fn open_for_read(p: &Path, follow_links: bool) -> io::Result<File> {
@@ -165,7 +151,63 @@ fn open_disk_file(p: &Path, opts: &OpenOptions) -> io::Result<File> {
     Ok(file)
 }
 
+fn file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = std::mem::MaybeUninit::uninit();
+    // SAFETY: the file keeps the handle alive; the API initializes info on success.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { info.assume_init() })
+}
+
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    let info = |p| open_disk_file(p, &OpenOptions::new().access_mode(0)).and_then(|f| file_info(&f));
+    match (info(a), info(b)) {
+        (Ok(a), Ok(b)) => a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
+            && a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow,
+        _ => false,
+    }
+}
+
+pub fn file_revision(file: &File) -> io::Result<String> {
+    Ok(revision(&file_info(file)?))
+}
+
+fn revision(info: &BY_HANDLE_FILE_INFORMATION) -> String {
+    let wide = |hi, lo| (u64::from(hi) << 32) | u64::from(lo);
+    format!(
+        "{}:{}:{}:{}:{}",
+        info.dwVolumeSerialNumber,
+        wide(info.nFileIndexHigh, info.nFileIndexLow),
+        wide(info.nFileSizeHigh, info.nFileSizeLow),
+        wide(info.ftCreationTime.dwHighDateTime, info.ftCreationTime.dwLowDateTime),
+        wide(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime)
+    )
+}
+
 pub fn write_file(path: &Path, text: &[u8]) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            let linked = if m.file_type().is_symlink() {
+                true
+            } else if m.is_file() {
+                file_info(&OpenOptions::new().access_mode(0).open(path)?)?.nNumberOfLinks > 1
+            } else {
+                return Err(io::Error::other("not a regular file"));
+            };
+            if linked {
+                let mut file = OpenOptions::new().write(true).create(m.file_type().is_symlink()).open(path)?;
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::other("not a regular file"));
+                }
+                file.write_all(text)?;
+                file.set_len(text.len() as u64)?;
+                return file.sync_all();
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let base = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?;

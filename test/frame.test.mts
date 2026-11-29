@@ -236,6 +236,23 @@ test('served replica receives encoding metadata and dispatches the file coding c
   assert.equal(core.getBufferFolds(folded).length, 0);
 });
 
+test('named Evil write to a served alias uses the daemon save', async t => {
+  const { Ed: core, L: l } = freshFrame();
+  const replica = await core.bootServed({ transport: transport(dir.cfg.socket) });
+  t.after(() => replica.shutdown());
+  const id = 'frame-named-write.txt', file = path.join(dir.dirs.notes, id);
+  const alias = 'frame-named-write-alias.txt', link = path.join(dir.dirs.notes, alias);
+  fs.writeFileSync(file, Buffer.from('caf\xe9\r\n', 'latin1'));
+  fs.linkSync(file, link);
+  const b = await core.visit(id); core.setWindowBuffer(b);
+  core.insertText(b, 'x');
+  await settled(b);
+  await l.call('evil-ex-execute', [`w ${alias}`]);
+  await until(() => !b.saving && !b.modified, 'named save acknowledged');
+  assert.deepEqual(fs.readFileSync(file), Buffer.from('xcaf\xe9\r\n', 'latin1'));
+  assert.equal(b.file, file);
+});
+
 test('write-and-quit saves every queued edit before closing the attached frame', { timeout: 8000 }, async t => {
   const id = note('queued-write-quit.txt', 'base\n');
   const b = await sync.open(id); show(b);

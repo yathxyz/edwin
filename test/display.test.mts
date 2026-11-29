@@ -904,6 +904,7 @@ test('FACES mirror the page\'s stylesheets: index.html, markdown-mode, Org, dire
     '.kw': 'kw', '.fn': 'fn', '.st': 'st', '.dc': 'dc', '.cm': 'cm', '.co': 'co', '.nu': 'nu', '.qu': 'qu', '.pa': 'pa', '.ty': 'ty', '.bi': 'bi', '.pr': 'pr',
     '.pa.d0': 'pa.d0', '.pa.d1': 'pa.d1', '.pa.d2': 'pa.d2', '.pa.d3': 'pa.d3', '.pa.d4': 'pa.d4', '.pa.d5': 'pa.d5',
     '.rg': 'rg', '.lz': 'lz', '.im': 'im', '.pm': 'pm', '.px': 'px', '.avy': 'avy', '#snipe div': 'snipe',
+    '#frame .inline-image-note': 'inline-image-note',
     '.cursor-secondary': 'cursor-secondary',
     '.win.selected .ln.cl': 'cl', '.ln.pulse': 'pulse', '.text.numbers .ln::before': 'ln', '.text.numbers .ln.cl::before': 'ln.cl',
     '.modeline': 'modeline', '.win:not(.selected) .modeline': 'modeline.inactive', '.ml-tag': 'ml-tag',

@@ -730,4 +730,17 @@ D('set-font-size!', 'px', 'Set the text size in logical pixels.', ([n]) => {
 });
 D('set-font-family!', 'family', 'Set the text font family.', ([f]) => { Ed.host.page.setVar('font-mono', str(f) + ', ' + 'ui-monospace, monospace'); E.metricsGen++; return false; });
 D('theme-dark?', '', '#t when the selected frame shows the dark theme (Ed.display.themeOf).', () => Ed.display.themeOf(E.frame) === 'dark');
+function setLigatures(on: boolean) {
+  Ed.host.page.setVar('ligatures', on ? 'normal' : 'none');
+  for (const f of E.frames) f._rkey = null;
+  Ed.scheduleRender();
+  return on;
+}
+D('set-ligatures!', 'enabled', 'Enable or disable font ligatures in graphical views. On by default.', ([on]) => setLigatures(truthy(on)));
+CMD('toggle-ligatures', '', '', 'Toggle programming ligatures in graphical views.', () => {
+  if (E.frame?.backend?.tty) { Ed.message('Ligatures are controlled by the terminal'); return false; }
+  const on = setLigatures(Ed.host.page.getVar('ligatures') === 'none');
+  Ed.message('Ligatures ' + (on ? 'on' : 'off'));
+  return on;
+});
 })();

@@ -11,6 +11,7 @@
      faces    [{fg, bg, weight, bold, italic, underline, strike, box}], colours as '#rrggbb'; faces[0] is the default
      lines    one entry per row, each a list of segments {x, w, text, f} that cover the row from column 0: text
               takes w cells from column x (a wide character takes two), f indexes faces
+     images   optional native image placements {id, x, y, w, h} in cells, over reserved text rows
      cursor   {x, y, shape: 'box' | 'bar' | 'hbar' | 'half' | 'hollow', color, fg} or null; the cursor is not
               painted into the cells, so a terminal can use its own cursor (and its shape) there
      ghosts   [{x, y}], the cursors of the windows that do not have the keyboard
@@ -45,7 +46,8 @@ interface DispRect {
   map: DispRow[]; scroll?: EdDisplayScroll;
 }
 interface DispDivider { x: number; y: number; h: number }
-interface DispLaid { line: EdRenderedLine; gl: DispGlyph[]; rows: DispGlyph[][] }
+interface DispImage { value: EdInlineImageView; w: number; h: number }
+interface DispLaid { line: EdRenderedLine; gl: DispGlyph[]; rows: DispGlyph[][]; images?: DispImage[]; height: number }
 type DispPainter = (g: Grid, y: number) => void;
 interface DispEcho { rows: DispPainter[]; cursor: { x: number; row: number } | null }
 /* f._layout: what posAt reads. */
@@ -105,6 +107,7 @@ const FACES: Record<string, DispFaceSpec> = {
   'cursor-secondary': { bg: 'cursor-secondary', box: 1, p: 4 },
   avy: { bg: 'avy-bg', fg: 'avy-fg', w: 700, p: 4 },
   ln: { fg: 'gutter' }, 'ln.cl': { fg: 'fg', w: 500, bg: 'hl', p: 2 }, rule: { fg: 'rule' },
+  'inline-image-note': { fg: 'dim' },
   modeline: { fg: 'ml-fg', bg: 'ml-bg', p: 0 }, 'modeline.inactive': { fg: 'ml-dim', bg: 'ml-inactive', p: 0.5 },
   'ml-tag': { fg: 's-fg', bg: 's-normal', w: 600 },
   'ml-tag.insert': { bg: 's-insert', p: 2 }, 'ml-tag.visual': { bg: 's-visual', p: 2 }, 'ml-tag.replace': { bg: 's-replace', p: 2 },
@@ -121,6 +124,7 @@ const FACES: Record<string, DispFaceSpec> = {
   'markdown-heading-3': { fg: ['md-heading', 'org-l3', 'st'], w: 600 }, 'markdown-heading-4': { fg: ['md-heading', 'org-l4', 'dc'], w: 600 },
   'markdown-heading-5': { fg: ['md-heading', 'org-l4', 'dc'], w: 600 }, 'markdown-heading-6': { fg: ['md-heading', 'org-l4', 'dc'], w: 600 },
   'markdown-markup': { fg: ['md-markup', 'dim'] }, 'markdown-bold': { w: 700 }, 'markdown-italic': { i: 1 },
+  'markdown-bold-italic': { w: 700, i: 1 },
   'markdown-strike': { s: 1, fg: ['md-markup', 'dim'] },
   'markdown-code': { fg: ['md-code', 'st'], bg: ['md-code-bg', 'org-code-bg', TAG_BG] }, 'markdown-code-block': { fg: ['md-code', 'st'], bg: ['md-code-bg', 'org-code-bg', TAG_BG] },
   'markdown-fence': { fg: ['md-markup', 'dim'], bg: ['md-code-bg', 'org-code-bg', TAG_BG] },
@@ -460,7 +464,7 @@ function cursorColor(state: string | null, theme: DispTheme) {
 
 /* Draw window R (a rectangle from layout) into G; ST is its windowState. Fills R.map (each text row's buffer
    positions, for posAt) and returns where its cursor went. */
-function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean): { x: number; y: number } | null {
+function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: EdFrame, images: EdInlineImagePlacement[]): { x: number; y: number } | null {
   const w = r.win, { b, selected, numbers, nowrap, centered, pt, opts } = st;
   const textRows = Math.max(0, r.h - 1);
   const gutter = numbers ? Math.max(2, String(Ed.lineCountB(b)).length) + 1 : 0;
@@ -468,18 +472,40 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean): { x:
   let x0 = r.x + gw, cols = r.w - gw;
   if (centered) { const cap = Math.max(1, Math.floor(Number(host.page.getVar('center-cols')) || 100)); if (cols > cap) { x0 += Math.floor((cols - cap) / 2); cols = cap; } }
   const ptLine = Ed.vLineNo(b, pt);
+  const hasImages = gui && Ed.inlineImages.active(f, b);
+  const ptStart = hasImages ? Ed.bol(b.rope, pt) : -1;
+  // Reserve against the default grid ratio; the GPU fits the bitmap to the actual pixel bounds.
+  const cellAspect = 2.5;
+  const linePx = hasImages ? (f.backend!.fontScale?.current ?? 14) * 1.5 : 1;
   let startLine = Ed.scrollStart(w, b, ptLine, Math.max(1, textRows), selected);
   let lines!: EdRenderedLines, laid!: DispLaid[], curRow = -1;
   for (let tries = 0; tries < 4; tries++) {
     w.start = Ed.vLineStart(b, startLine);
     lines = Ed.renderBuffer(b, { ...opts, runs: true, html: false, from: w.start, count: Math.max(1, textRows) + 1, cache: w._mcache });
     w._mcache = lines.cache;
-    laid = lines.map(l => { const gl = glyphsOf(l); return { line: l, gl, rows: wrap(gl, cols, nowrap) }; });
+    laid = lines.map(l => {
+      const gl = glyphsOf(l), previews = hasImages ? Ed.inlineImages.at(f, b, l.o) : undefined;
+      const replace = previews && l.o !== ptStart && previews.some(im => im.replace) && !l.runs?.some(run => run.k === 'secondary');
+      const rows = replace ? [] : wrap(gl, cols, nowrap);
+      let height = rows.length;
+      let pics: DispImage[] | undefined;
+      if (previews?.length) {
+        const cap = Math.max(1, Math.min(12, Math.floor((textRows - 1) / previews.length)));
+        pics = previews.map(value => {
+          const aspect = value.id === undefined ? cols : value.width / value.height * cellAspect;
+          const h = value.id === undefined ? 1 : Math.max(1, Math.min(cap, Math.ceil(value.height / linePx), Math.floor(cols / aspect)));
+          const w = Math.min(cols, Math.max(1, Math.ceil(aspect * h)));
+          height += h;
+          return { value, w, h };
+        });
+      }
+      return { line: l, gl, rows, images: pics, height };
+    });
     let row = 0; curRow = -1;
-    for (const x of laid) { const i = x.rows.findIndex(rw => rw.some(y => y.cur)); if (i >= 0) { curRow = row + i; break; } row += x.rows.length; }
+    for (const x of laid) { const i = x.rows.findIndex(rw => rw.some(y => y.cur)); if (i >= 0) { curRow = row + i; break; } row += x.height; }
     if (curRow < textRows || ptLine <= startLine) break;
     let need = curRow - textRows + 1, k = 0, acc = 0;
-    while (k < laid.length - 1 && acc < need) { acc += laid[k].rows.length; k++; }
+    while (k < laid.length - 1 && acc < need) { acc += laid[k].height; k++; }
     startLine += Math.max(1, k);
   }
   /* Truncated lines scroll sideways to keep the cursor in view. */
@@ -495,6 +521,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean): { x:
   r.start = w.start; r.horizontal = w._hs;
   const keys: EdDisplayScroll['keys'] | null = gui ? [] : null;
   if (keys) r.scroll = { bufferId: String(b.id), version: r.version, folds: r.folds ?? 0, textX: x0, textW: cols, horizontal: hs, keys };
+  const imageHit = hasImages ? new Int32Array(r.w).fill(-1) : null;
   let y = r.y, shownLines = 0, cursor: { x: number; y: number } | null = null;
   for (const x of laid) {
     if (y >= r.y + textRows) break;
@@ -525,6 +552,21 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean): { x:
       r.map.push({ y, pos, end: last ? l.o + l.text!.length : lastP, endX: Math.max(0, Math.min(r.w - 1, x0 - r.x + cx)) });
       y++;
     });
+    if (x.images) {
+      // Distinct from the wrapped text indices; stable when a replacement reveals its source line.
+      let i = 0;
+      for (const { value, w: iw, h } of x.images) {
+        if (y >= r.y + textRows) break;
+        if (skip > 0) { skip = Math.max(0, skip - h); i += h; continue; }
+        if (value.id !== undefined) images.push({ id: value.id, x: x0, y, w: iw, h });
+        else g.text(x0, y, value.note, 'default inline-image-note', x0 + cols);
+        if (gw && !x.rows.length && i === 0 && l.n != null) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), 'default ln', r.x + gw);
+        for (let j = 0; j < h && y < r.y + textRows; j++, y++) {
+          keys?.push([l.o, 2 ** 32 + i++]);
+          r.map.push({ y, pos: imageHit!, end: l.o, endX: x0 - r.x });
+        }
+      }
+    }
   }
   const shown = Math.min(shownLines, lines.length);
   w.lastLine = shown > 0 ? Ed.lineNoB(b, lines[shown - 1].o) : startLine - 1; w.rows = Math.max(1, textRows);
@@ -682,8 +724,9 @@ function frameModel(f: EdFrame): EdDisplayModel {
   }
   let cursor: EdDisplayModel['cursor'] = null;
   const ghosts: EdDisplayModel['ghosts'] = [];
+  const images: EdInlineImagePlacement[] = [];
   for (const r of rects) {
-    const st = r.win === sel ? selectedState : Ed.windowState(r.win), c = drawWindow(g, r, st, gui);
+    const st = r.win === sel ? selectedState : Ed.windowState(r.win), c = drawWindow(g, r, st, gui, f, images);
     if (!c) continue;
     if (st.selected && !E.mini) {   // the frame's own cursor, hollow while the frame does not have the keyboard
       const state = st.look.state || null;
@@ -748,6 +791,8 @@ function frameModel(f: EdFrame): EdDisplayModel {
       return w;
     }),
   };
+  if (gui) model.ligatures = host.page.getVar('ligatures') !== 'none';
+  if (images.length) model.images = images;
   // Completion is painted over the text grid and must remain anchored to the current model.
   if (gui && E.corfu && !E.mini && cursor) model.scrollBlocked = true;
   return model;

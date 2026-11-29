@@ -163,8 +163,10 @@ fn actions_confirm_argv_and_rollback_without_blocking_terminal_input() {
     argv(&dir, r#"["--json","task","set","--state=next","--base-revision=12","--","alpha-id"]"#);
 
     go(&mut t, "Renamed task");
+    let show = r#"["--json","show","--","alpha-id"]"#;
+    let before = calls(&dir, show);
     action(&mut t, "l", b"Incoming note");
-    assert!(read(dir.join("calls")).ends_with("[\"--json\",\"show\",\"--\",\"alpha-id\"]\n"));
+    assert_eq!(calls(&dir, show), before + 1, "backlinks must fetch the selected task");
     t.keys("q");
     go(&mut t, "Renamed task");
     action(&mut t, "o", b"Linked body opened");

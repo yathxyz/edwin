@@ -3,10 +3,12 @@
 (function () {
 'use strict';
 const UTF8 = [0xef, 0xbb, 0xbf], LE = [0xff, 0xfe], BE = [0xfe, 0xff];
+const GIF8 = [0x47, 0x49, 0x46, 0x38], PDF = [0x25, 0x50, 0x44, 0x46, 0x2d];
 const magic = [
-  [0x89, 0x50, 0x4e, 0x47], [0xff, 0xd8, 0xff], [0x47, 0x49, 0x46, 0x38], // images
-  [0x7f, 0x45, 0x4c, 0x46], [0x4d, 0x5a, 0x90, 0], [0xfe, 0xed, 0xfa], [0xcf, 0xfa, 0xed, 0xfe],
-  [0x50, 0x4b, 3, 4], [0x1f, 0x8b, 8], [0x25, 0x50, 0x44, 0x46, 0x2d], // zip, gzip, PDF
+  [0x89, 0x50, 0x4e, 0x47], [0xff, 0xd8, 0xff], // PNG, JPEG
+  [0x7f, 0x45, 0x4c, 0x46], [0x4d, 0x5a, 0x90, 0],
+  [0xfe, 0xed, 0xfa, 0xce], [0xfe, 0xed, 0xfa, 0xcf], [0xcf, 0xfa, 0xed, 0xfe],
+  [0x50, 0x4b, 3, 4], [0x1f, 0x8b, 8], // zip, gzip
 ];
 type Decoder = new (label: string, options: { fatal: boolean; ignoreBOM: boolean }) => { decode(bytes: Uint8Array): string };
 const { TextDecoder: Decoder } = globalThis as { TextDecoder?: Decoder };
@@ -16,6 +18,31 @@ function latin(bytes: Uint8Array) {
   let text = '';
   for (let i = 0; i < bytes.length; i += 16384) text += String.fromCharCode(...bytes.subarray(i, i + 16384));
   return text;
+}
+function binaryMagic(bytes: Uint8Array) {
+  // The SSH helper mirrors this policy; both use test/fixtures/file-codec.json.
+  if (magic.some(m => starts(bytes, m))) return true;
+  // GIF's ASCII version string is only a hint. Check for a screen descriptor
+  // and the first block after the optional global color table.
+  if (starts(bytes, GIF8) && bytes.length >= 14
+      && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61
+      && (bytes[6] || bytes[7]) && (bytes[8] || bytes[9])) {
+    const block = 13 + (bytes[10] & 0x80 ? 6 << (bytes[10] & 7) : 0);
+    if (block > 13 && bytes[block] === 0x3b && block === bytes.length - 1) return true; // palette-only stream
+    if (bytes[block] === 0x21 && [0x01, 0xf9, 0xfe, 0xff].includes(bytes[block + 1])) return true;
+    if (bytes[block] === 0x2c && block + 10 < bytes.length) {
+      const packed = bytes[block + 9];
+      const lzw = bytes[block + 10 + (packed & 0x80 ? 6 << (packed & 7) : 0)];
+      if (lzw >= 2 && lzw <= 8) return true;
+    }
+  }
+  if (starts(bytes, PDF)) {
+    const head = latin(bytes.subarray(0, 1024));
+    return /^%PDF-[0-9]\.[0-9][\r\n]/.test(head) &&
+      (/[\r\n][ \t]*[0-9]+[ \t]+[0-9]+[ \t]+obj\b/.test(head) ||
+       /[\r\n]startxref[\r\n]+[0-9]+[\r\n]+%%EOF[ \t\r\n\f]*$/.test(latin(bytes.subarray(-1024))));
+  }
+  return false;
 }
 function utf16(bytes: Uint8Array, le: boolean) {
   if (bytes.length % 2) return null;
@@ -44,7 +71,7 @@ function decode(bytes: Uint8Array, coding?: EdFileCoding): EdDecodedFile {
   let encoding = coding === 'utf-8-bom' ? 'utf-8' : coding ?? detected ?? 'utf-8';
   let bom = encoding === detected;
   const binary = (): EdDecodedFile => ({ text: latin(bytes), encoding: 'latin-1', bom: false, eol: 'lf', binary: true });
-  if (magic.some(m => starts(bytes, m))) return binary();
+  if (binaryMagic(bytes)) return binary();
   const body = bom ? bytes.subarray(encoding === 'utf-8' ? 3 : 2) : bytes;
   if ((encoding === 'utf-8' || encoding === 'latin-1') && body.includes(0)) return binary();
   let text = encoding === 'utf-8' ? utf8(body) : encoding === 'latin-1' ? latin(body) : utf16(body, encoding === 'utf-16le');

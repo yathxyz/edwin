@@ -19,7 +19,11 @@ let HOME = '/', CWD = '/', CONFIG_DIR = '/', STATE_DIR = '/', TEMP: string[] = [
 const slashes = (p: string) => windows ? p.replace(/\\/g, '/') : p;
 const VOLUME = /^(?:[a-z]:\/|\/\/[^/]+\/[^/]+\/?)/i;
 const join = (a: string, b: string) => (b.startsWith('/') || (windows && VOLUME.test(b)) ? b : (a.endsWith('/') ? a : a + '/') + b);
-const dirname = (p: string) => { const i = p.lastIndexOf('/'); return i <= 0 ? '/' : p.slice(0, i); };
+const dirname = (p: string) => {
+  const volume = windows ? VOLUME.exec(p)?.[0] : undefined, i = p.lastIndexOf('/');
+  if (volume && i < volume.length) return join(volume, '');
+  return i <= 0 ? '/' : p.slice(0, i);
+};
 /* An absolute path without empty, . and .. segments (as the shell's cd does, not following links). */
 function normalize(p: string) {
   const root = (windows && VOLUME.exec(p)?.[0]) || '/';
@@ -28,7 +32,7 @@ function normalize(p: string) {
     if (seg === '' || seg === '.') continue;
     if (seg === '..') out.pop(); else out.push(seg);
   }
-  return (out.length && !root.endsWith('/') ? root + '/' : root) + out.join('/');
+  return (root.endsWith('/') ? root : root + '/') + out.join('/');
 }
 /* A file name as the user gave it to an absolute path: ~ is the home directory, others are under CWD. So
    foo, ./foo and bar/../foo are one file. */
@@ -39,10 +43,17 @@ function resolve(name: string) {
   return normalize(join(CWD, n));
 }
 /* The file's true name, every symbolic link resolved: two names for one file have the same true name. */
-const truename = (name: string) => { const p = resolve(name); return N.realpath(p) || p; };
+function truename(name: string) {
+  const p = resolve(name), real = N.realpath(p);
+  if (!real) return p;
+  if (!windows) return real;
+  const s = slashes(real).replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\/(?=[a-z]:\/)/i, '');
+  return normalize(s);
+}
 function readDirs() {
   HOME = slashes(env('HOME') || (windows && env('USERPROFILE')) || '/');
   CWD = slashes(N.cwd());
+  if (windows) { HOME = normalize(HOME); CWD = normalize(CWD); }
   CONFIG_DIR = join(slashes(env('XDG_CONFIG_HOME') || join(HOME, '.config')), 'edwin');
   STATE_DIR = join(slashes(env('XDG_STATE_HOME') || join(HOME, '.local/state')), 'edwin');
   /* The system's temporary directory, by its true name. Do not track changes to files under it. */
@@ -52,9 +63,15 @@ function readDirs() {
 readDirs();
 
 /* Buffer-local file format is set by the editor; other callers read and write plain text. */
-function readDisk(name: string, coding?: EdFileCoding) {
-  const bytes = N.readFileBytes(resolve(name));
-  return bytes === null ? null : EdFileCodec.decode(bytes, coding);
+function readDisk(name: string, coding?: EdFileCoding, known?: EdReadCoding) {
+  if (!coding && !known) {
+    const bytes = N.readFileBytes(resolve(name));
+    return bytes === null ? null : EdFileCodec.decode(bytes);
+  }
+  const snapshot = N.readFileBytes(resolve(name), true);
+  if (snapshot === null) return null;
+  const [bytes, revision] = snapshot;
+  return { ...EdFileCodec.decode(bytes, coding ?? (known?.revision === revision ? known.coding : undefined)), revision };
 }
 const readRegularBytes = (name: string, maxBytes: number) => N.readRegularFileBytes(resolve(name), maxBytes);
 function readRegularDisk(name: string, maxBytes: number) {
@@ -107,14 +124,19 @@ const files: EdHostFiles = {
   read, readDisk, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
   write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
   ...(N.pathFromBytes ? { pathFromBytes: (bytes: Uint8Array) => N.pathFromBytes!(bytes) } : {}),
+  sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),
   async preview(name) {
     const p = resolve(name), bytes = await globalThis.__native.previewFile(p);
     return bytes ? EdFileCodec.preview(bytes, bytes.length === 65536 && (N.stat(p)?.size ?? 0) > bytes.length) : null;
   },
   tree: {
-    entry: p => N.lstat(p), names: dir => N.readDir(dir).map(e => e[0]), rename,
+    windows, entry: p => N.lstat(p), names: dir => N.readDir(dir).map(e => e[0]), list: dir => N.treeList(dir), rename,
     copy: (src, dst) => { N.copyTree(src, dst); listCache = null; },
-    rmdir: (p, recursive) => { N.removeDir(p, recursive); listCache = null; },
+    removeAt: (dir, identity, name, recursive) => {
+      const result = N.treeRemove(dir, identity, name, recursive);
+      if (result.deleted) listCache = null;
+      return result;
+    },
     mkdir: p => N.mkdirs(p, 0o777),
   },
 };

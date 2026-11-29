@@ -33,13 +33,17 @@ assert Path(path).resolve().is_relative_to(root) or (op == 'list' and path == '/
 socket.touch(exist_ok=True)
 with (root / '.calls').open('a') as log:
     log.write(f'{op} {dest} {socket}\n')
+
+def publish_pid(marker):
+    tmp = root / f'.pid-{os.getpid()}.tmp'
+    tmp.write_text(str(os.getpid()))
+    tmp.replace(root / marker)
+
+
 if op in ('project-files', 'preview'):
     stall = root / f'.stall-{op}'
     if stall.exists() and Path(stall.read_text()) == Path(path):
-        marker = root / f'.{op}-pid'
-        tmp = root / f'.{op}-{os.getpid()}.tmp'
-        tmp.write_text(str(os.getpid()))
-        tmp.replace(marker)
+        publish_pid(f'.{op}-pid')
         deadline = time.monotonic() + 60
         while stall.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -55,12 +59,15 @@ if op == 'read' and Path(path).name == 'short.txt':
     os.write(1, b'\xc3\xa9')
     sys.exit(0)
 if op == 'read' and Path(path).name == 'slow.txt':
-    (root / '.slow-pid').write_text(str(os.getpid()))
+    publish_pid('.slow-pid')
     print(json.dumps([request, op, {'token': 'slow', 'size': 2000000}]), flush=True)
-    os.write(1, b'a' * 16384)
-    time.sleep(0.2)
-    os.write(1, b'a' * 16384)
-    time.sleep(60)
+    # Keep delivering input until cancellation. Two fixed writes can land in the same
+    # editor tick under load and both miss its progress-reporting interval.
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        os.write(1, b'a' * 4096)
+        time.sleep(0.2)
+    sys.exit(1)
 if op == 'write' and (root / '.drops').exists():
     remaining = int((root / '.drops').read_text())
     if remaining:

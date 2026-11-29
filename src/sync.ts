@@ -81,7 +81,7 @@ interface SyncBufState extends EdBufferSync {
   create: boolean;
   boundedBytes?: number;
   waiters: { resolve: (b: SyncBuffer) => void; reject: (e: Error) => void }[];
-  queuedEditsSent?: PromiseWithResolvers<boolean>;
+  queuedEditsSent?: PromiseWithResolvers<boolean | 'timeout'> & { timer: SyncTimer };
   anchorsServer: SyncAnchor[];
   anchorsVer?: number;
   lastSel: string | null;
@@ -453,10 +453,11 @@ function sendEdit(b: SyncBuffer) {
   if (sync.state !== 'online' || b.sync.opening) return;
   send({ t: 'edit', buf: b.id, base: f.base, seq: f.seq, ops: f.ops, undo: wireUndo(f.undo) });
 }
-function finishQueuedEdits(b: SyncBuffer, sent: boolean) {
+function finishQueuedEdits(b: SyncBuffer, sent: boolean | 'timeout') {
   const waiting = b.sync.queuedEditsSent;
   if (!waiting) return;
   b.sync.queuedEditsSent = undefined;
+  clearTimeout(waiting.timer);
   waiting.resolve(sent);
 }
 function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) {
@@ -1200,8 +1201,14 @@ function saveShared(b: SyncBuffer): boolean | Promise<boolean> {
   if (b.queue.length) {
     const interrupted = () => signal('user-error', `${b.name}: queued edits could not be sent; not saved`);
     if (sync.state !== 'online') return interrupted();
-    const waiting = b.sync.queuedEditsSent ??= Promise.withResolvers<boolean>();
-    return waiting.promise.then(sent => sent ? saveShared(b) : interrupted());
+    const waiting = b.sync.queuedEditsSent ??= {
+      ...Promise.withResolvers<boolean | 'timeout'>(),
+      timer: setTimeout(() => finishQueuedEdits(b, 'timeout'), 30_000),
+    };
+    return waiting.promise.then(sent => {
+      if (sent === 'timeout') return signal('user-error', `${b.name}: timed out waiting for edwind to confirm edits; not saving`);
+      return sent ? saveShared(b) : interrupted();
+    });
   }
   b.modified = false;
   b.saving = true; b.saveError = null;
@@ -1326,7 +1333,7 @@ async function bootServed({ sources, transport, device, cid, pending }: { source
   Ed.hooks.serverCommand = serverCommand;
   Ed.hooks.evalServer = evalServer;
   Ed.hooks.visit = visit;
-  Ed.hooks.saveShared = saveShared as (b: EdBuffer) => boolean | Promise<boolean>;
+  Ed.hooks.saveShared = b => saveShared(b as SyncBuffer);
   Ed.hooks.revertShared = revertShared;
   Ed.hooks.setSharedFileCoding = setSharedFileCoding;
   Ed.hooks.killShared = b => closeBuffer(b as SyncBuffer);
@@ -1389,6 +1396,6 @@ function importPending(list: (SyncPending | null)[]) {
   }
 }
 
-Ed.sync = Object.assign(sync, { start, open, close: closeBuffer, shutdown: close, call, save, revert, setFileCoding, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
+Ed.sync = Object.assign(sync, { start, open, visit, close: closeBuffer, shutdown: close, call, save, revert, setFileCoding, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
 Ed.bootServed = bootServed;
 })();

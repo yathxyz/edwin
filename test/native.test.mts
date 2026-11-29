@@ -234,6 +234,20 @@ test('host-native.ts preserves native paths, file formats and bounded byte count
   files.write(name, decoded.text, decoded);
 });
 
+test('shared encoding cases distinguish structural binary signatures from similar text', () => {
+  const cases: { name: string; hex: string; text: string | null }[] =
+    JSON.parse(readFileSync(new URL('./fixtures/file-codec.json', import.meta.url), 'utf8'));
+  for (const { name, hex, text } of cases) {
+    const bytes = Buffer.from(hex, 'hex'), file = EdFileCodec.decode(bytes);
+    assert.equal(file.binary ? null : file.text, text, name);
+    assert.deepEqual(Buffer.from(EdFileCodec.encode(file.text, file)), bytes, name);
+    if (name === 'GIF version in prose' || name === 'PDF header in prose' || name === 'GIF trailer after logical screen') {
+      const explicit = EdFileCodec.decode(bytes, 'utf-8');
+      assert.deepEqual(explicit, file, name);
+    }
+  }
+});
+
 test('a slow frame open leaves the whole welcome deadline after hello', () => {
   let now = 0;
   const sent: string[] = [], errors: string[] = [], exits: number[] = [];

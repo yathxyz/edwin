@@ -15,6 +15,7 @@ import { AgentSessions, validateAgentHub } from '../server/agent-sessions.mts';
 import { sessionsFixture } from './agent-render-fixture.mts';
 import type { Server } from '../server/main.mts';
 import { AgentAuthority } from '../server/agent-files.mts';
+import { BIG } from '../server/files.mts';
 import { Notes } from '../server/notes.mts';
 const require = createRequire(import.meta.url);
 const { createHost, loadEdwin } = require('../src/host-node.cts');
@@ -419,9 +420,11 @@ test('configured ordinary file I/O follows main', async t => {
   await c.connect(); await c.hello();
 
   const permissions = { skip: process.getuid?.() === 0 && 'root bypasses read permission' };
-  await t.test('/dev/null opens as empty read-only text', async () => {
+  await t.test('device opens are refused', { skip: process.platform === 'win32' }, async () => {
     const opened = await c.open('/dev/null');
-    assert.equal(opened.text, ''); assert.equal(opened.meta?.readOnly, 'outside the writable paths');
+    assert.equal(opened.text, null);
+    assert.equal(opened.error?.code, 'refused_path');
+    assert.match(opened.error?.msg, /not a regular file/);
   });
   await t.test('directory open reports the ordinary path and errno', async () => {
     const { error } = await c.open(config);
@@ -440,22 +443,21 @@ test('configured ordinary file I/O follows main', async t => {
     assert.equal(fs.statSync(file).mode & 0o777, 0o200);
     fs.chmodSync(file, 0o600); assert.equal(fs.readFileSync(file, 'utf8'), 'saved\n');
   });
-  await t.test('FIFO waits for a writer', async () => {
+  await t.test('FIFO open is refused without waiting for a writer', { skip: process.platform === 'win32' }, async () => {
     const fifo = path.join(config, 'pipe'); execFileSync('mkfifo', [fifo]);
-    const reading = c.open(fifo);
-    // No blocking writer in the test runner. ENXIO means the daemon has not opened its
-    // read end yet; returning before a writer arrives is not a successful empty read.
-    let writer: number | undefined;
-    for (let i = 0; i < 500 && writer === undefined; i++) {
-      try { writer = fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK); }
-      catch (e) {
-        if (e.code !== 'ENXIO') throw e;
-        assert.equal(await Promise.race([reading, sleep(10)]), undefined, 'FIFO open returned before a writer');
-      }
-    }
-    assert.notEqual(writer, undefined, 'no FIFO reader');
-    try { fs.writeFileSync(writer!, 'ordinary FIFO\n'); } finally { fs.closeSync(writer!); }
-    const opened = await reading; assert.equal(opened.error, null); assert.equal(opened.text, 'ordinary FIFO\n');
+    const opened = await c.open(fifo);
+    assert.equal(opened.text, null);
+    assert.equal(opened.error?.code, 'refused_path');
+    assert.match(opened.error?.msg, /not a regular file/);
+    assert.equal((await c.call('status')).t, 'result');
+  });
+  await t.test('ordinary open refuses a file over the read cap', async () => {
+    const file = path.join(config, 'oversized');
+    fs.writeFileSync(file, ''); fs.truncateSync(file, BIG + 1);
+    const opened = await c.open(file);
+    assert.equal(opened.text, null);
+    assert.equal(opened.error?.code, 'refused_path');
+    assert.match(opened.error?.msg, /32 MiB read limit/);
   });
 });
 

@@ -12,9 +12,10 @@ interface Connection { generation: number; tail: Promise<unknown> }
 interface Address { authority: string; dest: string; port: string; path: string }
 interface State {
   name: string; authority: string; token: Version; backedUp: boolean;
+  readCoding?: EdFileCoding;
   timer?: number; auto?: string; autoToken?: Version; autoJob?: Promise<void>; saving?: boolean; mark?: string;
 }
-interface RemoteStat { token: Version; dir: boolean }
+interface RemoteStat { token: Version; dir: boolean; identity?: string | null }
 interface RemoteWrite { token?: Version; conflict?: Version }
 interface ReadHeader { token: Version; size: number }
 function tick() {
@@ -154,9 +155,10 @@ const describe = <T>(name: string, op: string, args: unknown[] = [], background 
   request<T>(name, op, args, null, background ? undefined : `SSH ${op} ${printable(name)}`, false, register).then(r => r.meta);
 const stat = (name: string) => describe<RemoteStat>(name, 'stat');
 
-async function read(name: string, maxBytes?: number, coding?: EdFileCoding) {
+async function read(name: string, maxBytes?: number, coding?: EdFileCoding, known?: State) {
   const { meta, data } = await request<ReadHeader>(name, 'read', maxBytes === undefined ? [] : [maxBytes], null, `Reading ${printable(name)}`);
-  try { return { file: EdFileCodec.decode(data!, coding), token: meta.token, bytes: meta.size }; }
+  coding ??= meta.token !== null && meta.token === known?.token ? known.readCoding : undefined;
+  try { return { file: EdFileCodec.decode(data!, coding), token: meta.token, bytes: meta.size, coding }; }
   catch (e) { return signal('file-error', `${printable(name)}: ${Ed.errorText(e)}`) as never; }
 }
 
@@ -196,8 +198,8 @@ async function prepare(b: EdBuffer, from: number, to: number, format?: EdFileFor
   } catch (e) { N.sshInputDrop(id); throw e; }
   finally { if (shown && E.echo === shown) { E.echo = ''; Ed.scheduleRender(); } }
 }
-function use(b: EdBuffer, name: string, { token }: { token: Version }) {
-  const s: State = { name, authority: address(name).authority, token, backedUp: false };
+function use(b: EdBuffer, name: string, { token, coding }: { token: Version; coding?: EdFileCoding }) {
+  const s: State = { name, authority: address(name).authority, token, readCoding: coding, backedUp: false };
   states.set(b, s);
   return s;
 }
@@ -306,6 +308,7 @@ async function save(b: EdBuffer, name: string) {
     if (!E.buffers.includes(b)) return false;
     const s = same || use(b, name, { token });
     s.token = token; s.backedUp ||= backup; s.mark = undefined; b.file = name;
+    s.readCoding = undefined;
     if (b.ver === ver && b.fileFormat === format) { Ed.markSaved(b); b.fileCodingVersion = undefined; }
     else armAutoSave(b, s);
     H.wrote?.(b, name);
@@ -315,10 +318,10 @@ async function save(b: EdBuffer, name: string) {
   } finally { if (input !== undefined) N.sshInputDrop(input); if (old) old.saving = false; }
 }
 async function revert(b: EdBuffer, coding?: EdFileCoding) {
-  const name = b.file!, ver = b.ver, r = await read(name, undefined, coding);
+  const name = b.file!, ver = b.ver, old = states.get(b);
+  const r = await read(name, undefined, coding, old);
   if (r.token === null) return signal('file-error', `Remote file no longer exists: ${printable(name)}`);
   if (b.ver !== ver || b.file !== name || !E.buffers.includes(b)) return signal('user-error', 'Buffer changed while reverting');
-  const old = states.get(b);
   Ed.installDiskFile(b, r.file); b.fileCodingVersion = undefined; b.marks = {}; b.jumps = [];
   use(b, name, r);
   await removeRecovery(old);
@@ -338,15 +341,23 @@ const fs: EdRemoteFiles = {
   async list(dir, background, register) {
     if (dir === null) return signal('file-error', 'No SSH directory given');
     const { authority } = address(dir);
-    const listing = await describe<{ dir: string; entries: EdRemoteEntry[]; truncated: boolean }>(dir, 'list', [], background, register);
+    const listing = await describe<{ dir: string; entries: EdRemoteEntry[]; identity: string; truncated: boolean }>(dir, 'list', [], background, register);
     return { ...listing, dir: authority + listing.dir, home: '' };
   },
   async resolve(name) { return { dir: (await stat(name)).dir, name }; },
   remove: (name, recursive) => describe(name, 'remove', [recursive]),
+  removeAt: (dir, identity, name, recursive) => describe(dir, 'remove-at', [identity, name, recursive]),
   rename: (src, dst) => transfer('rename', src, dst),
   copy: (src, dst) => transfer('copy', src, dst),
   mkdir: name => describe(name, 'mkdir'),
   async exists(name) { return (await stat(name)).token !== null; },
+  async sameFile(a, b) {
+    const from = address(a), to = address(b);
+    if (from.authority !== to.authority) return false;
+    if (from.path === to.path) return true;
+    const original = await stat(a), other = await stat(b);
+    return original.identity != null && original.identity === other.identity;
+  },
   async verify(b) {
     const s = states.get(b), r = await stat(b.file!);
     const ok = !!s && s.token === r.token;
@@ -354,7 +365,7 @@ const fs: EdRemoteFiles = {
     return ok;
   },
   async writeRegion(name, b, from, to) {
-    const input = await prepare(b, from, to);
+    const input = await prepare(b, from, to, from === 0 && to === b.rope.length ? b.fileFormat : undefined);
     try { await write(name, input, null, false); Ed.message(`Wrote ${printable(name)}`); return false; }
     finally { N.sshInputDrop(input); }
   },

@@ -7,6 +7,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import vm from 'node:vm';
+import { coreSource } from './headless.mts';
 
 type EdwinCore = any; // any: Edwin's core (src) is outside this program's types
 
@@ -31,6 +33,7 @@ const resolve = (n: string) => {
   return n === '~' ? HOME : n.startsWith('~/') ? path.join(HOME, n.slice(2)) : path.resolve(CWD, n);
 };
 const truename = (n: string) => { const p = resolve(n); try { return fs.realpathSync(p); } catch (e) { try { return path.join(fs.realpathSync(path.dirname(p)), path.basename(p)); } catch (e2) { return p; } } };
+const directoryId = (st: fs.BigIntStats) => `${st.dev}:${st.ino}:${st.ctimeNs}`;
 const files = {
   resolve, truename, cwd: CWD,
   label: (p: string) => (p.startsWith(CWD + '/') ? p.slice(CWD.length + 1) : p.startsWith(HOME + '/') ? '~/' + p.slice(HOME.length + 1) : p),
@@ -53,9 +56,23 @@ const files = {
       return e;
     },
     names: (d: string) => { readdirs++; return fs.readdirSync(d); },
+    list(d: string) {
+      const identity = directoryId(fs.lstatSync(d, { bigint: true }));
+      return { names: this.names(d), identity };
+    },
     rename: (src: string, dst: string) => fs.renameSync(src, dst),
     copy: (src: string, dst: string) => fs.cpSync(src, dst, { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true }),
-    rmdir: (p: string, recursive: boolean) => (recursive ? fs.rmSync(p, { recursive: true }) : fs.rmdirSync(p)),
+    removeAt(dir: string, identity: string, name: string, recursive: boolean) {
+      const st = fs.lstatSync(dir, { bigint: true });
+      if (!st.isDirectory() || directoryId(st) !== identity) throw new Error('Listed directory changed');
+      const p = path.join(dir, name);
+      if (!fs.lstatSync(p).isDirectory()) fs.unlinkSync(p);
+      else if (recursive) fs.rmSync(p, { recursive: true });
+      else {
+        try { fs.rmdirSync(p); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOTEMPTY') return { deleted: false, identity }; throw e; }
+      }
+      return { deleted: true, identity: directoryId(fs.lstatSync(dir, { bigint: true })) };
+    },
     mkdir: (p: string) => { fs.mkdirSync(p, { recursive: true }); },
   },
 };
@@ -133,6 +150,63 @@ test('delete: a file after y, a directory with contents after a typed yes', asyn
   goTo('link -> a.txt'); await keys('D'); await keys('y');
   assert.equal(fs.existsSync(at('proj/a.txt')), true, 'a link goes, its target stays');
   assert.equal(names().includes('link -> a.txt'), false);
+});
+
+test('a stale local listing does not delete an identically named file from a replaced directory', async () => {
+  put('stale/inbox/report.txt', 'shown\n');
+  put('stale/archive/report.txt', 'not shown\n');
+  await dired('stale/inbox');
+  goTo('report.txt'); await keys('d x');
+  assert.match(E.prompt, /Delete report.txt/);
+  fs.renameSync(at('stale/inbox'), at('stale/old'));
+  fs.symlinkSync('archive', at('stale/inbox'));
+  await keys('y');
+  assert.match(messages(), /Listed directory changed/);
+  assert.equal(fs.readFileSync(at('stale/archive/report.txt'), 'utf8'), 'not shown\n');
+  assert.equal(fs.readFileSync(at('stale/old/report.txt'), 'utf8'), 'shown\n');
+});
+
+test('Windows native true names and Dired preserve drive and share roots; Unix backslashes stay raw', async () => {
+  const source = coreSource('host-native', new URL('../native/js', import.meta.url).pathname).text;
+  const mock = (windows: boolean, cwd: string, realpath: (p: string) => string) => {
+    const folders = new Map([['C:/', ['work']], ['C:/work', []], ['//box/share/', ['room']], ['//box/share/room', []]]);
+    const treeList = (d: string) => {
+      const names = folders.get(d);
+      assert.ok(names, `expected normalized directory, got ${d}`);
+      return { names, identity: null };
+    };
+    const ctx = vm.createContext({ __n: {
+      windows: () => windows, cwd: () => cwd, env: (k: string) => k === 'USERPROFILE' ? String.raw`C:\Users\test` : null,
+      realpath, treeList, lstat: (p: string) => folders.has(p) ? { kind: 'dir', mode: 0o755, size: 0, mtime: 0 } : null,
+      moduleSuffix: () => null,
+    } });
+    vm.runInContext(source, ctx);
+    return ctx.EdNativeHost;
+  };
+  const win = mock(true, String.raw`C:\work`, p => (p.startsWith('//') ? '\\\\?\\UNC\\' + p.slice(2) : '\\\\?\\' + p).replace(/\//g, '\\'));
+  const unix = mock(false, '/work', p => p);
+  assert.equal(unix.truename(String.raw`data\file`), String.raw`/work/data\file`);
+  assert.equal(win.truename(String.raw`C:\work`), 'C:/work');
+  assert.equal(win.truename(String.raw`\\box\share`), '//box/share/');
+  const nativeHost = win.createHost({ storage: memoryStorage() });
+  const originalFiles = Ed.host.files, originalDirs = Ed.host.dirs;
+  Ed.host.files = nativeHost.files; Ed.host.dirs = nativeHost.dirs;
+  try {
+    E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current);
+    await L.call('dired', ['C:/work/']);
+    await keys('^'); assert.equal(cur().dired.dir, 'C:/');
+    await keys('SPC f f'); assert.equal(E.minibuf.text, 'C:/'); assert.deepEqual(Ed.miniCandidates(), ['work/']);
+    await keys('RET'); assert.equal(cur().dired.dir, 'C:/');
+    goTo('work'); await keys('RET'); assert.equal(cur().dired.dir, 'C:/work');
+    await L.call('dired', ['//box/share/room/']);
+    await keys('^'); assert.equal(cur().dired.dir, '//box/share/');
+    await keys('SPC f f'); assert.equal(E.minibuf.text, '//box/share/'); assert.deepEqual(Ed.miniCandidates(), ['room/']);
+    await keys('RET'); assert.equal(cur().dired.dir, '//box/share/');
+    await keys('^'); assert.match(messages(), /Already at \/\/box\/share\//);
+  } finally {
+    Ed.host.files = originalFiles; Ed.host.dirs = originalDirs;
+    E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current);
+  }
 });
 
 test('rename takes the open buffer along and never overwrites; copy, mkdir', async () => {
@@ -257,6 +331,8 @@ test('a quiet directory costs a look one lstat and no readdir; a name made in th
   put('quiet/c.txt'); fs.utimesSync(dir, st.atime, st.mtime);
   assert.equal(look(), 1); await Ed.whenIdle();
   assert.ok(names().includes('c.txt'));
+  goTo('c.txt'); await keys('D'); await keys('y');
+  assert.equal(fs.existsSync(at('quiet/c.txt')), false, 'auto-revert refreshed the deletion identity too');
   L.call('kill-buffer', [cur()]);
   fs.rmSync(dir, { recursive: true });
 });
