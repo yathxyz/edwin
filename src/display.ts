@@ -352,22 +352,25 @@ function wrap<G extends EdGlyph>(g: G[], cols: number, nowrap?: boolean) {
 }
 
 /* ---------- laying out a frame ---------- */
+let tabSegmenter: Intl.Segmenter | undefined;
 /* Measure only the part of a label that could fit on the strip. The width includes the number, padding,
    the modified marker when present, and a cell between tabs. */
-function tabWidth(label: string, number: string, modified: boolean, limit: number) {
+function tabWidth(label: string, number: string, modified: boolean, limit: number, graphemes: Intl.Segmenter) {
   let w = number.length + 5 + Number(modified);
-  if (w <= limit) for (const ch of label) {
-    w += charWidth(ch.codePointAt(0)!);
+  if (w <= limit) for (const { segment } of graphemes.segment(label)) {
+    w += strWidth(segment);
     if (w > limit) break;
   }
   return w;
 }
 function drawTabStrip(g: Grid, items: EdTabItem[]) {
+  // The native startup snapshot must not capture the segmenter's ICU iterator.
+  const graphemes = tabSegmenter ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' });
   const hits: DispTabHit[] = [], widths: number[] = [];
   g.fill(0, 0, g.cols, 'corfu');
   let total = 0;
   for (let i = 0; i < items.length; i++) {
-    const item = items[i], w = tabWidth(item.label, String(i + 1), item.modified, g.cols - total);
+    const item = items[i], w = tabWidth(item.label, String(i + 1), item.modified, g.cols - total, graphemes);
     if (total + w > g.cols) break;
     widths.push(w); total += w;
   }
@@ -379,16 +382,18 @@ function drawTabStrip(g: Grid, items: EdTabItem[]) {
   for (let i = first, x = 0; i < last; i++) {
     const item = items[i], number = String(i + 1);
     const room = Math.floor((g.cols - x) / (last - i));
-    const w = crowded ? Math.min(widths[i] ?? tabWidth(item.label, number, item.modified, room), room) : widths[i];
+    const w = crowded ? Math.min(widths[i] ?? tabWidth(item.label, number, item.modified, room, graphemes), room) : widths[i];
     const inset = w >= 7 ? 1 : 0, end = x + w - inset, limit = end - inset - Number(item.modified);
     const k = item.selected ? 'modeline ml-name' : 'modeline inactive';
     g.fill(x, 0, end - x, k);
     let labelX = g.text(x + inset, 0, number + ': ', k, limit);
-    const labelStart = labelX;
-    for (const ch of item.label) {
-      const cells = charWidth(ch.codePointAt(0)!);
+    // Keep the grid's usual code-point widths, but admit or reject a whole grapheme at once.
+    let lastLabelX = -1;
+    for (const { segment } of graphemes.segment(item.label)) {
+      const cells = strWidth(segment);
       if (labelX + cells > limit) break;
-      if (cells || labelX > labelStart) labelX = g.put(labelX, 0, ch, cells, k, limit);
+      if (cells) { lastLabelX = labelX; labelX = g.put(labelX, 0, segment, cells, k, limit); }
+      else if (lastLabelX >= 0) g.ch[0][lastLabelX] += segment;
     }
     if (item.modified) g.put(limit, 0, '*', 1, k);
     hits.push({ from: x, to: end, tab: item.tab });
@@ -642,7 +647,7 @@ function frameModel(f: EdFrame): EdDisplayModel {
   const theme = f.theme || f.backend!.theme || (host.page.prefersDark && host.page.prefersDark() ? 'dark' : 'light');
   const g = new Grid(cols, rows);
   const gui = !!f.backend!.gui;
-  const items = rows > 1 ? Ed.tabs.items(f) : [];
+  const items = rows >= 4 ? Ed.tabs.items(f) : [];
   const winY = items.length ? 1 : 0;
   const tabs = winY ? drawTabStrip(g, items) : [];
   const sel = E.sel!, selectedState = Ed.windowState(sel);

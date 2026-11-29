@@ -97,6 +97,53 @@ test('text, the modeline and the echo area land on their rows; the cursor is rep
   ev('(evil-normal-state)');
 });
 
+test('a three-row frame hides the tab strip to give text, modeline, and echo a row each', async t => {
+  await ev('(tab-new)');
+  t.after(async () => { size.rows = 16; await ev('(tab-close)'); });
+  await show('tiny-grid.txt', 'fundamental-mode', 'editable text');
+  Ed.message('tiny echo');
+  size.rows = 4;
+  assert.equal(draw().windows[0].y, 1);
+  assert.equal(D.posAt(frame, 1, 0).area, 'tab');
+
+  size.rows = 3;
+  const m = draw();
+  assert.equal(row(m, 0).trimEnd(), 'editable text');
+  assert.match(row(m, 1), /tiny-grid\.txt/);
+  assert.equal(row(m, 2).trimEnd(), 'tiny echo');
+  assert.deepEqual([m.windows[0].y, m.windows[0].h, m.cursor?.y], [0, 2, 0]);
+  assert.deepEqual([0, 1, 2].map(y => D.posAt(frame, 1, y).area), ['text', 'modeline', 'echo']);
+});
+
+test('narrow tab labels clip whole emoji and keep painted tab cells aligned with mouse hits', async t => {
+  const buf = await show('tab-label.txt', 'fundamental-mode', '');
+  const first = frame.tab, emoji = '👩‍💻';
+  buf.modified = true;
+  await ev(`(tab-rename "x${emoji}tail")`);
+  await ev('(tab-new)');
+  t.after(async () => {
+    size.cols = 60;
+    await ev('(tab-close 2)');
+    await ev('(tab-rename "")');
+    buf.modified = false;
+  });
+  await ev('(tab-rename "next")');
+  const second = frame.tab;
+  const tabAt = (x: number) => D.posAt(frame, x, 0).tab;
+
+  size.cols = 20;
+  assert.equal(row(draw(), 0).trimEnd(), ' 1: x  *   2: next');
+  assert.equal(tabAt(7), first, 'the modified marker belongs to the first tab');
+  assert.equal(D.posAt(frame, 9, 0).area, 'tab-bar');
+  assert.equal(tabAt(11), second);
+
+  size.cols = 24;
+  assert.equal(row(draw(), 0).trimEnd(), ` 1: x${emoji}*   2: next`);
+  for (let x = 5; x < 10; x++) assert.equal(tabAt(x), first, 'all emoji and marker cells hit the first tab');
+  assert.equal(D.posAt(frame, 11, 0).area, 'tab-bar');
+  assert.equal(tabAt(13), second);
+});
+
 test('long lines wrap after the last space that fits; truncate-lines keeps one row and scrolls to the cursor', async () => {
   const words = Array.from({ length: 20 }, (_, i) => 'word' + i).join(' ');
   const b = await show('d2.txt', 'fundamental-mode', words + '\nnext\n', 0);   // text-mode turns on visual-line-mode, which wraps truncated lines
