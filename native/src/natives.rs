@@ -6,14 +6,17 @@ use crate::workers::{
     count as worker_count, create as worker_create, post as worker_post, terminate as worker_terminate,
 };
 use crate::{bridge, program, sources, sys};
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 thread_local! {
     static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
     static CLOCK: OnceCell<Instant> = const { OnceCell::new() };
+    static PREVIEW_READS: RefCell<Option<PreviewReads>> = const { RefCell::new(None) };
 }
 
 pub fn start_clock(t: Instant) {
@@ -168,6 +171,206 @@ fn read_file(
     }
 }
 
+const PREVIEW_BYTES: usize = 64 * 1024;
+
+fn read_preview(path: &Path) -> Option<String> {
+    // Avoid opening special names in the first place, then validate the handle we actually opened:
+    // the directory entry could have changed. Nonblocking open keeps even a substituted FIFO safe.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    read_preview_handle(options.open(path).ok()?)
+}
+
+fn read_preview_handle(file: std::fs::File) -> Option<String> {
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK};
+        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+            return None;
+        }
+    }
+    let limit = PREVIEW_BYTES as u64;
+    let mut bytes = Vec::with_capacity(metadata.len().min(limit) as usize);
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(error) => {
+            let utf8 = error.utf8_error();
+            let mut bytes = error.into_bytes();
+            if bytes.len() != PREVIEW_BYTES || utf8.error_len().is_some() {
+                return None;
+            }
+            // The excerpt can end midway through a character. Reject invalid UTF-8 elsewhere.
+            bytes.truncate(utf8.valid_up_to());
+            String::from_utf8(bytes).ok()
+        }
+    }
+}
+
+struct PreviewReads {
+    requests: mpsc::Sender<String>,
+    replies: mpsc::Receiver<Option<String>>,
+    pending: VecDeque<v8::Global<v8::Function>>,
+}
+
+impl PreviewReads {
+    fn start() -> std::io::Result<Self> {
+        let (requests, work) = mpsc::channel::<String>();
+        let (reply, replies) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("edwin-file-preview".into())
+            .spawn(move || {
+                while let Ok(path) = work.recv() {
+                    if reply.send(read_preview(Path::new(&path))).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            requests,
+            replies,
+            pending: VecDeque::new(),
+        })
+    }
+
+    fn next(&mut self) -> Option<(v8::Global<v8::Function>, Option<String>)> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let text = match self.replies.try_recv() {
+            Ok(text) => text,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        Some((self.pending.pop_front()?, text))
+    }
+}
+
+/// Drop V8 callbacks before the editor isolate is disposed, without joining a blocked filesystem read.
+pub struct PreviewRuntime;
+
+impl Drop for PreviewRuntime {
+    fn drop(&mut self) {
+        PREVIEW_READS.with(|reads| drop(reads.borrow_mut().take()));
+    }
+}
+
+fn preview_file<'s>(
+    scope: &mut v8::HandleScope<'s>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _: v8::ReturnValue,
+) {
+    let path = arg_str(scope, &args, 0);
+    let Ok(receive) = v8::Local::<v8::Function>::try_from(args.get(1)) else {
+        return throw(scope, "previewFile requires a callback");
+    };
+    let queued = PREVIEW_READS.with(|reads| {
+        let mut reads = reads.borrow_mut();
+        if reads.is_none() {
+            *reads = PreviewReads::start().ok();
+        }
+        let Some(reads) = reads.as_mut() else {
+            return false;
+        };
+        if reads.requests.send(path).is_err() {
+            return false;
+        }
+        reads.pending.push_back(v8::Global::new(scope, receive));
+        true
+    });
+    if !queued {
+        let recv = v8::undefined(scope).into();
+        let value = v8::null(scope).into();
+        receive.call(scope, recv, &[value]);
+    }
+}
+
+pub fn preview_busy() -> bool {
+    PREVIEW_READS.with(|reads| reads.borrow().as_ref().is_some_and(|r| !r.pending.is_empty()))
+}
+
+pub fn limit_preview_wait(ms: f64) -> f64 {
+    const POLL_MS: f64 = 4.0;
+    if !preview_busy() {
+        ms
+    } else if ms < 0.0 {
+        POLL_MS
+    } else {
+        ms.min(POLL_MS)
+    }
+}
+
+pub fn pump_previews(scope: &mut v8::HandleScope) {
+    for _ in 0..64 {
+        let reply = PREVIEW_READS.with(|reads| reads.borrow_mut().as_mut()?.next());
+        let Some((receive, text)) = reply else { break };
+        let scope = &mut v8::HandleScope::new(scope);
+        let tc = &mut v8::TryCatch::new(scope);
+        let receive = v8::Local::new(tc, &receive);
+        let recv = v8::undefined(tc).into();
+        let value = match text.as_deref().and_then(|text| v8::String::new(tc, text)) {
+            Some(text) => text.into(),
+            None => v8::null(tc).into(),
+        };
+        receive.call(tc, recv, &[value]);
+        tc.perform_microtask_checkpoint();
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn preview_reads_a_bounded_utf8_prefix() {
+        let path = std::env::temp_dir().join(format!("edwin-preview-text-{}", std::process::id()));
+        let mut bytes = vec![b'x'; PREVIEW_BYTES - 1];
+        bytes.extend_from_slice("€".as_bytes());
+        bytes.push(0xff);
+        std::fs::write(&path, &bytes).unwrap();
+        let excerpt = read_preview(&path).unwrap();
+        assert_eq!(excerpt.as_bytes(), &bytes[..PREVIEW_BYTES - 1]);
+        std::fs::write(&path, b"text\xff").unwrap();
+        assert_eq!(read_preview(&path), None);
+        std::fs::write(&path, b"text\xe2").unwrap();
+        assert_eq!(read_preview(&path), None);
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(read_preview(&path).as_deref(), Some(""));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_rejects_a_fifo_even_after_open() {
+        use std::ffi::CString;
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+        let path = std::env::temp_dir().join(format!("edwin-preview-fifo-{}", std::process::id()));
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_preview(&path), None);
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        assert_eq!(read_preview_handle(opened), None);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 fn write_file(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -190,6 +393,31 @@ fn append_file(
     if let Err(e) = r {
         throw(scope, &io_msg(&p, &e));
     }
+}
+
+// Lock a sidecar, not storage.json: an atomic replacement changes the data file's inode.
+fn with_storage_lock(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let path = arg_str(scope, &args, 0);
+    let Ok(update) = v8::Local::<v8::Function>::try_from(args.get(1)) else {
+        return throw(scope, "storage update must be a function");
+    };
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path);
+    let lock = match lock.and_then(|file| file.lock().map(|()| file)) {
+        Ok(lock) => lock,
+        Err(e) => return throw(scope, &io_msg(&path, &e)),
+    };
+    let recv = v8::undefined(scope).into();
+    update.call(scope, recv, &[]);
+    drop(lock);
 }
 fn set(scope: &mut v8::HandleScope, o: v8::Local<v8::Object>, k: &str, v: v8::Local<v8::Value>) {
     let key = v8::String::new(scope, k).unwrap();
@@ -755,6 +983,7 @@ macro_rules! natives {
         $m!(
             "load" load, "args" args, "print" print, "eprint" eprint, "env" env, "cwd" cwd, "now" now,
             "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat, "realpath" realpath, "readDir" read_dir,
+            "previewFile" preview_file,
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree, "removeDir" remove_dir, "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,
@@ -763,6 +992,7 @@ macro_rules! natives {
             "workerPost" worker_post, "workerTerminate" worker_terminate,
             "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load,
             "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel,
+            "withStorageLock" with_storage_lock,
             "sshInputCreate" ssh_input_create, "sshInputAppend" ssh_input_append, "sshInputDrop" ssh_input_drop
         )
     };

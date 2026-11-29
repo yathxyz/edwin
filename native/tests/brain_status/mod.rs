@@ -2,7 +2,7 @@ use super::{read, workdir, Pty};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn fixture(name: &str) -> (PathBuf, Pty) {
+fn setup(name: &str) -> PathBuf {
     let dir = workdir(name);
     fs::create_dir_all(dir.join("config/edwin")).unwrap();
     fs::write(dir.join("brain.mjs"), include_str!("brain.mjs")).unwrap();
@@ -56,6 +56,11 @@ fn fixture(name: &str) -> (PathBuf, Pty) {
 "#,
     )
     .unwrap();
+    dir
+}
+
+fn fixture(name: &str) -> (PathBuf, Pty) {
+    let dir = setup(name);
     let mut t = Pty::spawn(&dir, &["-nw"], &[]);
     t.ready().resize(118, 32);
     t.keys("\x1bxbrain-status\r");
@@ -80,6 +85,23 @@ fn dump(t: &mut Pty) {
 fn argv(dir: &Path, expected: &str) {
     let calls = read(dir.join("calls"));
     assert!(calls.lines().any(|line| line == expected), "missing {expected} in\n{calls}");
+}
+
+#[test]
+fn palette_and_start_screen_share_brain_with_the_dashboard() {
+    let dir = setup("brain-surfaces");
+    fs::write(dir.join("seed-today"), "").unwrap();
+    let mut t = Pty::spawn(&dir, &["-nw"], &[]);
+    t.ready().resize(118, 32);
+    t.wait_for(0, b"Today's Brain agenda");
+    t.wait_for(0, b"A task for today");
+
+    action(&mut t, "  n:Recent note", b"Original note body");
+    action(&mut t, "\x07", b"Quit");
+    action(&mut t, "  t:Alpha", b"Original task body");
+    action(&mut t, "\x07", b"Quit");
+    action(&mut t, "  c:brain-status\r", b"Fixture User");
+    t.wait_for(0, b"Overdue agenda task");
 }
 
 #[test]

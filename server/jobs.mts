@@ -27,6 +27,10 @@
    browser's workers and for the main thread; pool.test.mts checks that a thread and the main thread agree.
    Keep the two in step. */
 
+import '../src/fuzzy.ts';
+const { listJob, unlistJob, rankJob } = globalThis.EdFuzzy;
+export { listJob as list, unlistJob as unlist, rankJob as 'rank-candidates' };
+
 /* What a job gets besides its arguments (see above); A is the type of the shared args of a map. */
 export interface JobCtx<A = unknown> {
   buffer(id: string): string;
@@ -56,21 +60,9 @@ function wordIndex(t: string, src: string, cap: number): WordIndex {
   for (let i = 0; i < n; i++) { lower += arr[i][0]; words += arr[i][1]; loff[i + 1] = lower.length; off[i + 1] = words.length; }
   return { n, words, lower, off, loff };
 }
-/* Indices of the items that match every term ([source, flags] pairs). */
-function filterItems(items: string[], terms: [string, string][]): Int32Array {
-  const res = terms.map(([s, f]) => new RegExp(s, f)), out: number[] = [];
-  for (let i = 0; i < items.length; i++) { let ok = true; for (const r of res) if (!r.test(items[i])) { ok = false; break; } if (ok) out.push(i); }
-  return Int32Array.from(out);
-}
 
 /* The word index of buffer A.id (words of the character class A.src, at most A.cap of them). */
 export function words(a: { id: string; src: string; cap: number }, ctx: JobCtx): WordIndex { return wordIndex(ctx.buffer(a.id), a.src, a.cap); }
-/* Keep the candidate list A.items on this thread under A.key, for filter. */
-export function list(a: { key: string; items: string[] }, ctx: JobCtx): boolean { ctx.state.set('list:' + a.key, a.items); return true; }
-/* Forget the candidate list A.key. */
-export function unlist(a: { key: string }, ctx: JobCtx): boolean { ctx.state.delete('list:' + a.key); return true; }
-/* Indices of the items of list A.key matching every term of A.terms ([source, flags] pairs). */
-export function filter(a: { key: string; terms: [string, string][] }, ctx: JobCtx): Int32Array { return filterItems((ctx.state.get('list:' + a.key) as string[] | undefined) || [], a.terms); }
 /* Syntax classes and paren depths of the Lisp buffer A.id. The lexer (lex, markDocstrings, parenDepths)
    is editor-core.ts's, which worker.mts installs in the thread's global scope from Ed.LEX_SOURCE; the
    main thread runs pool.ts's own version of this job against Ed.lex. */

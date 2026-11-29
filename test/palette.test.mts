@@ -1,0 +1,431 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { posix } from 'node:path';
+import { afterEach, test } from 'node:test';
+import { startEdwin } from './headless.mts';
+import type { Edwin } from './headless.mts';
+
+type BrainRow = { id: string; kind: string; title: string; annotation: string };
+type Brain = { search(query?: string): Promise<readonly BrainRow[]>; preview(id: string): Promise<string>; open(id: string): Promise<Edwin>; today(): Promise<[]> };
+const globals = globalThis as typeof globalThis & { EdBrainPicker?: Brain };
+const { Ed, E, L, keys, type, eval: scheme } = await startEdwin({ workers: false });
+const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+const candidates = () => Ed.miniCandidates() as string[];
+afterEach(async () => { if (E.mini) await keys('C-g'); });
+const other = () => (E.frame || E.implicit).preview ?? undefined;
+function show(name: string, text: string, point = 0) {
+  const b = Ed.getBufferCreate(name);
+  b.text = text; b.pt = point;
+  Ed.setWindowBuffer(b);
+  E.sel.start = 0;
+  scheme('(evil-normal-state)');
+  return b;
+}
+async function input(query: string) { await keys('C-u'); await type(query); }
+async function withBrain(overrides: Partial<Brain>, use: () => Promise<void>) {
+  const before = globals.EdBrainPicker;
+  globals.EdBrainPicker = { search: async () => [], preview: async () => '', open: async () => false, today: async () => [], ...overrides };
+  try { await use(); } finally { globals.EdBrainPicker = before; }
+}
+
+const note = { id: 'fixture-note', kind: 'note', title: 'Palette fixture needle', annotation: 'notes/needle.org' };
+const task = { id: 'fixture-task', kind: 'task', title: 'Palette fixture needle', annotation: 'open' };
+
+test('both keymaps open one palette with six grouped sources and active command bindings', async () => {
+  const terminal = createRequire(import.meta.url)('../native/js/term.ts');
+  const [ctrlBracket] = terminal.decoder().feed('\x1d');
+  assert.deepEqual(ctrlBracket, { type: 'key', key: 'C-]' });
+  const live = show('Palette fixture needle buffer', 'live text');
+  const path = 'palette-fixture/needle.txt';
+  Ed.Store.set(path, 'recent and project content');
+  Ed.Store.set('palette-fixture/never-visited.txt', 'project only');
+  Ed.hooks.visited(live, path, false);
+  scheme(`(define palette-fixture-runs 0)
+    (define-command (palette-fixture-needle-command)
+      "Record that the palette command ran."
+      (interactive)
+      (set! palette-fixture-runs (+ palette-fixture-runs 1)))
+    (global-set-key "C-c P" 'palette-fixture-needle-command)`);
+  await withBrain({ search: async () => [note, task] }, async () => {
+    await keys('SPC SPC');
+    assert.equal(E.mini.opts.kind, 'command-palette');
+    await type('needle');
+    const items = candidates();
+    assert.deepEqual([...new Set(items.map(key => key[0]))], ['b', 'r', 'f', 'n', 't', 'c']);
+    assert.deepEqual([...new Set(Ed.miniView().items.map((it: Edwin) => it.ann.split('  ')[0]))], ['Buffer', 'Recent file', 'Project file', 'Note', 'Task', 'Command']);
+    for (const prefix of ['b:', 'r:', 'f:', 'n:', 't:', 'c:']) {
+      await input(prefix + 'needle');
+      assert.ok(candidates().length && candidates().every(key => key.startsWith(prefix)));
+    }
+    await input('r:');
+    assert.deepEqual(candidates(), [`r:${path}`], 'arbitrary saved files are not recent');
+    await input('c:command needle');
+    assert.match(Ed.miniView().items[0].ann, /Command\s+C-c P/);
+    assert.match(other().buffer.text, /Keys: C-c P\n\nRecord that the palette command ran/);
+    assert.equal(L.get('palette-fixture-runs'), 0);
+    await keys('RET');
+    assert.equal(E.mini, null);
+    assert.equal(Ed.windowList().length, 1);
+    assert.equal(L.get('palette-fixture-runs'), 1);
+  });
+  const before = globals.EdBrainPicker;
+  try {
+    delete globals.EdBrainPicker;
+    scheme('(evil-emacs-state)');
+    await keys(ctrlBracket.key);
+    assert.equal(E.mini.opts.kind, 'command-palette');
+    await type('n:');
+    assert.deepEqual(candidates(), []);
+    await keys('C-g');
+  } finally { globals.EdBrainPicker = before; }
+});
+
+test('buffer preview reuses another window without moving point, MRU, or window history', async () => {
+  const main = show('palette-main', 'main\nline\nthree\nfour', 7);
+  const original = E.sel;
+  const oldBuffer = Ed.getBufferCreate('palette-other-window');
+  oldBuffer.text = 'old\none\ntwo'; oldBuffer.pt = 8; oldBuffer.lastStart = 2;
+  const live = Ed.getBufferCreate('palette-unsaved.txt');
+  live.text = 'live unsaved content\nnot a visit'; live.pt = 5; live.lastStart = 1;
+  const w = Ed.splitWindow(original, 'below');
+  Ed.setWindowBuffer(oldBuffer, w);
+  w.pt = 6; w.start = 4; original.start = 5;
+  const root = E.root, history = E.winHistory, future = E.winFuture;
+  const order = E.buffers.slice(), prev = w.prev;
+  await keys('SPC SPC');
+  await type('b:unsaved');
+  assert.equal(E.sel, original);
+  assert.equal(E.root, root);
+  assert.equal(w.buffer, oldBuffer, 'preview does not repurpose the real window object');
+  assert.equal(other().buffer, live);
+  assert.equal(other().pt, 5);
+  assert.deepEqual(E.buffers, order);
+  await keys('C-g');
+  assert.equal(E.root, root);
+  assert.deepEqual(Ed.windowList(), [original, w]);
+  assert.equal(E.sel, original);
+  assert.equal(E.win, main);
+  assert.equal(main.pt, 7);
+  assert.equal(original.start, 5);
+  assert.equal(w.buffer, oldBuffer);
+  assert.deepEqual([w.pt, w.start, oldBuffer.pt, oldBuffer.lastStart, live.pt, live.lastStart], [6, 4, 8, 2, 5, 1]);
+  assert.equal(w.prev, prev);
+  assert.equal(E.winHistory, history);
+  assert.equal(E.winFuture, future);
+  assert.deepEqual(E.buffers, order);
+  await keys('SPC SPC');
+  await type('b:unsaved');
+  await keys('RET');
+  assert.equal(E.root, root);
+  assert.equal(E.sel, original);
+  assert.equal(E.win, live);
+  assert.equal(w.buffer, oldBuffer);
+  assert.deepEqual([w.pt, w.start, oldBuffer.pt, live.pt], [6, 4, 8, 5]);
+  Ed.deleteOtherWindows();
+});
+
+test('an unopened project file previews its text without visiting, then uses normal visit on RET', async () => {
+  const main = show('palette-file-origin', 'first\nsecond\nlast', 8);
+  const origin = E.sel, history = E.winHistory, future = E.winFuture;
+  const path = 'palette-root/body.txt';
+  Ed.Store.set(path, 'actual file contents\nnot a hint');
+  Ed.Store.set('palette-root-neighbor/body.txt', 'outside');
+  scheme(`(set! project-root "palette-root")
+    (define palette-fixture-visits 0)
+    (define (palette-fixture-visited) (set! palette-fixture-visits (+ palette-fixture-visits 1)))
+    (add-hook! 'find-file-hook palette-fixture-visited)`);
+  const order = E.buffers.slice();
+  try {
+    await keys('SPC SPC');
+    await type('f:');
+    assert.deepEqual(candidates(), [`f:${path}`]);
+    const p = other();
+    assert.ok(p);
+    assert.equal(p.buffer.text, 'actual file contents\nnot a hint');
+    assert.equal(p.buffer.readOnly, true);
+    assert.equal(Ed.getBuffer(path), null);
+    assert.deepEqual(E.buffers, order);
+    assert.equal(L.get('palette-fixture-visits'), 0);
+    await keys('C-g');
+    assert.deepEqual(Ed.windowList(), [origin]);
+    assert.equal(E.win, main);
+    assert.equal(main.pt, 8);
+    assert.equal(E.winHistory, history);
+    assert.equal(E.winFuture, future);
+    assert.deepEqual(E.buffers, order);
+    await keys('SPC SPC');
+    await type('f:body');
+    await keys('TAB');
+    assert.equal(E.minibuf.text, `f:${path}`);
+    await keys('RET');
+    assert.equal(L.get('palette-fixture-visits'), 1);
+    assert.deepEqual(Ed.windowList(), [origin]);
+    assert.equal(E.win.file, path);
+    assert.equal(E.win.text, 'actual file contents\nnot a hint');
+    assert.equal(E.win.readOnly, false);
+    assert.equal(E.winHistory, history);
+    assert.equal(E.winFuture, future);
+    await keys('SPC SPC M-p');
+    assert.equal(E.minibuf.text, `f:${path}`);
+    assert.deepEqual(candidates(), [`f:${path}`]);
+    await keys('C-g');
+    assert.equal(L.get('palette-fixture-visits'), 1);
+  } finally {
+    scheme("(remove-hook! 'find-file-hook palette-fixture-visited) (set! project-root #f)");
+  }
+});
+
+test('a model frame draws the detached preview beside the selected window', async () => {
+  const origin = show('palette-render-origin', 'origin side text');
+  const path = 'palette-render-body.txt';
+  Ed.Store.set(path, 'rendered preview body');
+  let screen = '';
+  const frame = Ed.makeFrame(null, { buffer: origin, backend: {
+    size: () => ({ cols: 100, rows: 24 }),
+    draw: (model: Edwin) => {
+      screen = model.lines.map((line: Edwin[]) => line.map(segment => segment.text).join('')).join('\n');
+    },
+  } });
+  try {
+    await keys('SPC SPC');
+    await type('f:palette-render-body');
+    Ed.render();
+    assert.match(screen, /origin side text.*rendered preview body/);
+    assert.match(screen, /Project file/);
+    const real = frame.sel, before = E.winHistory.slice();
+    const previewRect = frame.lastModel.windows.find((w: Edwin) => !w.selected);
+    assert.ok(previewRect, 'the preview is drawn despite not being a real window');
+    assert.equal(Ed.display.posAt(frame, previewRect.x, previewRect.y), null);
+    await keys('C-x o');
+    assert.equal(frame.sel, real, 'other-window cannot select the preview');
+    await keys('C-x 0');
+    assert.match(Ed.getBuffer('*Messages*').text, /Attempt to delete the sole window/);
+    assert.deepEqual(Ed.windowList(), [real]);
+    assert.deepEqual(E.winHistory, before, 'the preview never enters layout history');
+    await keys('C-g');
+    Ed.render();
+    assert.doesNotMatch(screen, /rendered preview body/);
+    assert.deepEqual(Ed.windowList(), [frame.sel]);
+  } finally { frame.destroy(); }
+});
+
+test('a configured native project can be outside the host working directory', async () => {
+  const before = Ed.host.files;
+  const table = new Map([['/cwd', ['outside.txt']], ['/work/proj', ['sub']], ['/work/proj/sub', ['body.txt']]]);
+  const resolve = (p: string) => posix.resolve('/cwd', p);
+  const path = '/work/proj/sub/body.txt';
+  Ed.host.files = {
+    cwd: '/cwd', resolve, truename: resolve, exists: (p: string) => resolve(p) === path,
+    label: (p: string) => p.startsWith('/cwd/') ? p.slice(5) : p,
+    list: () => ['outside.txt'], read: (p: string) => resolve(p) === path ? 'native contents' : null,
+    preview: async (p: string) => resolve(p) === path ? 'native contents' : null,
+    tree: {
+      names: (p: string) => [...(table.get(p) ?? [])],
+      entry: (p: string) => table.has(p) ? { kind: 'dir' } : p === path ? { kind: 'file' } : null,
+    },
+  };
+  scheme('(set! project-root "/work/proj")');
+  try {
+    await keys('SPC SPC');
+    await type('f:');
+    assert.deepEqual(candidates(), [`f:${path}`]);
+    assert.equal(other().buffer.text, 'native contents');
+    await keys('RET');
+    assert.equal(E.win.file, path);
+    assert.equal(E.win.text, 'native contents');
+  } finally { Ed.host.files = before; scheme('(set! project-root #f)'); }
+});
+
+test('Brain previews are actual content and late previews cannot follow selection or exit', async () => {
+  const n = Promise.withResolvers<string>(), t = Promise.withResolvers<string>();
+  const requested: string[] = [], opened: string[] = [];
+  const main = show('palette-brain-origin', 'origin', 3), origin = E.sel;
+  const order = E.buffers.slice();
+  await withBrain({ search: async () => [note, task], preview: id => {
+    requested.push(id);
+    return id === note.id ? n.promise : t.promise;
+  }, open: async id => { opened.push(id); return false; } }, async () => {
+    await keys('SPC SPC');
+    await type('n:needle');
+    await input('t:needle');
+    assert.deepEqual(requested, [note.id, task.id]);
+    n.resolve('stale note body');
+    await flush();
+    assert.equal(other(), undefined);
+    t.resolve('* Task\nLive task body');
+    await flush();
+    assert.equal(other().buffer.text, '* Task\nLive task body');
+    assert.deepEqual(E.buffers, order);
+    await keys('C-g');
+    assert.deepEqual(opened, []);
+    assert.deepEqual(Ed.windowList(), [origin]);
+    assert.equal(E.win, main);
+    assert.equal(main.pt, 3);
+  });
+  const late = Promise.withResolvers<string>();
+  await withBrain({ search: async () => [note], preview: () => late.promise }, async () => {
+    await keys('SPC SPC');
+    await type('n:needle');
+    await keys('C-g');
+    late.resolve('late body after exit');
+    await flush();
+    assert.deepEqual(Ed.windowList(), [origin]);
+    assert.deepEqual(E.buffers, order);
+  });
+});
+
+test('late Brain search cannot replace a newer match, and TAB keeps the supplemental choice', { timeout: 5000 }, async () => {
+  const old = Promise.withResolvers<BrainRow[]>(), fresh = Promise.withResolvers<BrainRow[]>();
+  const askedOld = Promise.withResolvers<void>(), askedFresh = Promise.withResolvers<void>();
+  const main = show('palette-supplemental-origin', 'origin'), origin = E.sel, opened: string[] = [];
+  await withBrain({ search: async q => {
+    if (q === 'older query') { askedOld.resolve(); return old.promise; }
+    if (q === 'fresh query') { askedFresh.resolve(); return fresh.promise; }
+    return [];
+  }, preview: async () => 'supplemental preview', open: async id => {
+    assert.deepEqual(Ed.windowList(), [origin], 'preview split was removed before Brain open');
+    assert.equal(E.win, main);
+    opened.push(id);
+    return Ed.getBufferCreate('opened Brain result');
+  } }, async () => {
+    await keys('SPC SPC');
+    await type('n:older query');
+    await askedOld.promise;
+    await input('n:fresh query');
+    await askedFresh.promise;
+    fresh.resolve([{ id: 'fresh', kind: 'note', title: 'Fresh query result', annotation: 'latest' }]);
+    await flush();
+    const chosen = candidates()[0];
+    assert.match(chosen, /Fresh query result/);
+    assert.equal(other().buffer.text, 'supplemental preview');
+    await keys('TAB');
+    assert.equal(E.minibuf.text, chosen);
+    old.resolve([{ id: 'stale', kind: 'note', title: 'Older query result', annotation: 'stale' }]);
+    await flush();
+    assert.deepEqual(candidates(), [chosen]);
+    await keys('RET');
+    assert.deepEqual(opened, ['fresh']);
+    assert.equal(E.win.name, 'opened Brain result');
+    assert.deepEqual(Ed.windowList(), [origin]);
+  });
+});
+
+test('an attached browser lists daemon project files and previews them without visiting', async () => {
+  const main = show('Remote fixture origin', 'unchanged');
+  const sync = Ed.sync, root = L.get('project-root'), visit = Ed.visit;
+  const visited: string[] = [];
+  const before = Ed.windowList(), buffers = E.buffers.slice();
+  try {
+    L.set('project-root', 'remote');
+    Ed.sync = {
+      started: true,
+      async call({ cmd, args: [arg] }: { cmd: string; args: [{ dir?: string; path?: string }] }) {
+        if (cmd === 'fs-list') {
+          assert.equal(arg.dir, 'remote');
+          return { value: { entries: [{ kind: 'file', name: 'quick-start.txt' }] } };
+        }
+        assert.equal(cmd, 'fs-preview');
+        assert.equal(arg.path, 'remote/quick-start.txt');
+        return { value: { text: 'A daemon-side preview that never visits the file.' } };
+      },
+    };
+    Ed.visit = (name: string) => { visited.push(name); return false; };
+    await withBrain({}, async () => {
+      await keys('SPC SPC');
+      await type('f:qkst');
+      await flush();
+      assert.deepEqual(candidates(), ['f:remote/quick-start.txt']);
+      assert.match(other().buffer.text, /daemon-side preview/);
+      assert.deepEqual(visited, []);
+      assert.deepEqual(E.buffers, buffers);
+      await keys('RET');
+      assert.deepEqual(visited, ['remote/quick-start.txt']);
+      assert.deepEqual(Ed.windowList(), before);
+      assert.equal(E.win, main);
+    });
+  } finally { Ed.sync = sync; L.set('project-root', root); Ed.visit = visit; }
+});
+
+test('a worker-ranked Brain refresh keeps the highlighted command on RET', { timeout: 5000 }, async () => {
+  show('palette-rank-origin', '');
+  const brain = Promise.withResolvers<BrainRow[]>(), refreshStarted = Promise.withResolvers<void>(), ready = Promise.withResolvers<void>();
+  const pool = Reflect.get(globalThis, 'EdPool') as { rankAsync(list: FuzzyList, opts: FuzzyQuery): Promise<FuzzyRanks> | null };
+  const original = pool.rankAsync, commandNames = Ed.commandNames;
+  const commands = ['review-refresh-alpha', 'review-refresh-beta'];
+  const matches = 'review-refresh';
+  let action = '';
+  for (const command of commands) L.CMD(command, '', '', 'Review fixture', () => { action = command; return false; });
+  Ed.commandNames = () => [...commands, ...Array.from({ length: 5000 }, (_, i) => `dummy-${i}`)];
+  pool.rankAsync = async (list, opts) => {
+    if (opts.query === matches && list.labels.includes('review-refresh new note')) {
+      refreshStarted.resolve();
+      await ready.promise;
+    }
+    return EdFuzzy.rankWithMarks(list, opts);
+  };
+  try {
+    await withBrain({ search: async q => q ? [] : brain.promise, open: async () => { action = 'note'; return false; } }, async () => {
+      await keys('SPC SPC');
+      await type(matches);
+      await flush();
+      assert.deepEqual(candidates(), commands.map(c => `c:${c}`));
+      await keys('C-n');
+      assert.equal(candidates()[E.mini.index], `c:${commands[1]}`);
+      brain.resolve([{ ...note, title: 'review-refresh new note' }]);
+      await refreshStarted.promise;
+      ready.resolve();
+      await flush();
+      assert.equal(candidates()[0][0], 'n', 'the new note displaced both command rows');
+      assert.equal(Ed.miniView().items.find((row: Edwin) => row.sel)?.label, commands[1]);
+      await keys('RET');
+      assert.equal(action, commands[1]);
+    });
+  } finally { ready.resolve(); pool.rankAsync = original; Ed.commandNames = commandNames; }
+});
+
+test('SSH candidates keep their paths, bypass local files, and drop a superseded preview', async () => {
+  const origin = show('palette-ssh-origin', 'untouched'), w = E.sel;
+  const { files } = Ed.host, remote = Ed.hooks.remoteFiles, root = L.get('project-root');
+  const dir = '/ssh:user@fixture#2222:/project', recent = `${dir}/slow.txt`, project = `${dir}/nested/fresh.txt `;
+  const listing = Promise.withResolvers<string[]>(), late = Promise.withResolvers<string>();
+  const localCalls: string[] = [], listed: string[] = [], cancelled: string[] = [], visited: string[] = [];
+  const local = (name: string) => { localCalls.push(name); return name; };
+  Ed.host.files = { resolve: local, label: local, truename: local, exists: (name: string) => { local(name); return false; },
+    list: () => { localCalls.push('inventory'); return []; } };
+  Ed.hooks.remoteFiles = {
+    isPath: (name: string | null) => name?.startsWith('/ssh:') ?? false,
+    projectFiles: (name: string) => { listed.push(name); return listing.promise; },
+    preview: (name: string, register: (cancel: () => void) => void) => {
+      register(() => cancelled.push(name));
+      return name === recent ? late.promise : Promise.resolve('a bounded SSH excerpt');
+    },
+    visit: async (name: string) => { visited.push(name); return origin; },
+  };
+  L.set('project-root', dir);
+  Ed.hooks.visited(origin, recent, false);
+  try {
+    await keys('SPC SPC');
+    await type('r:slow');
+    assert.deepEqual(candidates(), [`r:${recent}`]);
+    assert.deepEqual(listed, [dir]);
+    assert.equal(other(), undefined, 'an outstanding preview does not block typing');
+    listing.resolve([project]);
+    await input('f:fresh');
+    await flush();
+    assert.deepEqual(candidates(), [`f:${project}`]);
+    assert.equal(other().buffer.text, 'a bounded SSH excerpt');
+    assert.ok(cancelled.includes(recent));
+    late.resolve('stale SSH excerpt');
+    await flush();
+    assert.equal(other().buffer.text, 'a bounded SSH excerpt');
+    assert.deepEqual(visited, []);
+    await keys('RET');
+    assert.deepEqual(visited, [project]);
+    assert.deepEqual(Ed.windowList(), [w]);
+    assert.equal(other(), undefined);
+    assert.deepEqual(localCalls.filter(name => name.startsWith('/ssh:') || name === 'inventory'), []);
+  } finally {
+    listing.resolve([]); late.resolve('');
+    Ed.host.files = files; Ed.hooks.remoteFiles = remote; L.set('project-root', root);
+  }
+});

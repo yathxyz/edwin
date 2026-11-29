@@ -131,9 +131,11 @@
 ;; collide: w windows, t toggles, b buffers, f files, h help, m eval.
 ;; Brain, Org and gptel commands come from their shipped modules.  Normal and Visual state only, as
 ;; general.el's :states; after an operator SPC is a motion again (d SPC).
+(evil-define-key 'motion 'edwin-start-screen-mode "SPC SPC" 'command-palette)
+
 (evil-define-key '(normal visual) 'global
   ;; files and buffers
-  "SPC SPC" 'consult-buffer          ; consult-project-buffer
+  "SPC SPC" 'command-palette
   "SPC <"   'switch-to-buffer
   "SPC f f" 'find-file
   "SPC f d" 'dired

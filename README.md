@@ -28,6 +28,42 @@ See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revis
 
 Native desktop Edwin can load trusted C and Rust modules at runtime. See [native modules](docs/modules.md).
 
+## Pickers and startup
+
+Open the command palette with **`SPC SPC`** in Evil normal or visual state (also on the
+start screen), or **`C-]`** in the Emacs map. Results are grouped by source. Type a prefix to
+show just one group:
+
+| Prefix | Source |
+| --- | --- |
+| `b:` | Open buffers |
+| `r:` | Recently visited files |
+| `f:` | Project files (`project-root`, or the default file inventory) |
+| `c:` | Commands, with their active key bindings |
+| `n:` | Brain notes |
+| `t:` | Brain tasks |
+
+Use `C-n`/`C-p` (or the arrow keys) to move, `RET` to open or run, and `C-g` to cancel.
+The other window previews the selected item; the palette restores it when closed.
+Brain results arrive separately and are omitted when Brain is unavailable.
+SSH recent files keep their full `/ssh:…` names. The project source lists SSH files in the
+background when `project-root` is remote or the current buffer visits a remote file or
+directory. Highlighting an unopened SSH file reads up to 64 KiB; `RET` visits it normally.
+
+The individual pickers still work: `M-x` for commands, `SPC b b` for buffers, `SPC f r` for
+recent files, `SPC p f` for project files, `SPC p g` for project regexp hits with preview, and
+`SPC n r f` for Brain nodes. In candidate lists, type part of a name (`ff` can match
+`find-file`). Space-separated terms can appear in any order; matching characters are
+highlighted, and past picks get a recency and frequency boost. `SPC p g` still reads a
+regexp for searching file contents before offering the fuzzy hit picker.
+With `prescient-persist-mode` on, saved picks are merged across tabs sharing browser storage
+or desktop processes sharing a state directory, so one editor cannot erase another's counts.
+
+Starting standalone Edwin without a file or piped input opens `*Edwin*`, with recent files and
+projects and, when available, today's Brain agenda. `RET` opens the current item, `1`–`9` open
+numbered items, and `q` goes to `*scratch*`. Put `(set! edwin-start-screen #f)` in `init.scm`
+to start in scratch instead.
+
 ## Editing files over SSH
 
 In desktop Edwin, use `C-x C-f`, `SPC f f` or `:e` with `/ssh:host:/absolute/path` or

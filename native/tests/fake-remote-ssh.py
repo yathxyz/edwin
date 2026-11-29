@@ -33,6 +33,17 @@ assert Path(path).resolve().is_relative_to(root) or (op == 'list' and path == '/
 socket.touch(exist_ok=True)
 with (root / '.calls').open('a') as log:
     log.write(f'{op} {dest} {socket}\n')
+if op in ('project-files', 'preview'):
+    stall = root / f'.stall-{op}'
+    if stall.exists() and Path(stall.read_text()) == Path(path):
+        marker = root / f'.{op}-pid'
+        tmp = root / f'.{op}-{os.getpid()}.tmp'
+        tmp.write_text(str(os.getpid()))
+        tmp.replace(marker)
+        deadline = time.monotonic() + 60
+        while stall.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        sys.exit(1)
 if op == 'write' and (root / '.banner').exists():
     print('{"token":"bogus startup banner"}', flush=True)
 if op == 'write' and (root / '.extra').exists():

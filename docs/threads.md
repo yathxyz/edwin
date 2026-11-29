@@ -60,6 +60,30 @@ Four workers cut elapsed time by 46% versus synchronous lexing. One worker impro
 
 Native terminal check (five paired PTYs, terminal-only release binaries): send `:e large.scm` and an insert in the same input batch, then wait for the inserted text in the terminal output. Median fell from 591 ms in `a3323bd1f3` to 83 ms with workers. This includes synchronous file open and drawing; the headless numbers above measure the lex workload separately.
 
+### Editor workload: fuzzy picker ranking
+
+`node test/fuzzy-bench.mts` uses one Node worker and 100,000 synthetic paths. The first query
+includes worker startup, transfer of the paths and case folding. Warm queries reuse that
+snapshot; the worker ranks matches and returns both indices and packed highlight spans.
+The editor materializes the rows; the run excludes directory enumeration and paint.
+
+Linux x64, i5-13500, Node 24.21.0. Fifteen warm samples per query, after three warmups:
+
+| Query | Matches | Warm p50/p95 (ms) |
+| --- | ---: | ---: |
+| `s` | 100,000 | 47.79 / 70.84 |
+| `src` | 100,000 | 43.16 / 49.82 |
+| `bm` | 29,168 | 26.61 / 30.34 |
+| `wp ts` | 16,664 | 27.96 / 34.21 |
+| `ps cmp` | 100,000 | 164.45 / 185.74 |
+| `fpk` | 16,668 | 23.60 / 24.78 |
+| `ss 42` | 23,677 | 75.81 / 88.85 |
+| `xyzq` | 0 | 10.61 / 10.98 |
+
+Cold `s`: 255.66 ms to results, 0.31 ms to queue on the editor thread. Warm editor submission
+p95 stayed at or below 0.05 ms. Typing continues while a job runs; intermediate queries are
+coalesced. RET and TAB defer the action, not key processing. `C-g` can cancel either.
+
 ## Stages and measurements
 
 1. Make the existing pool demand-driven; implement the V8 native transport. Test the same Scheme values on both hosts, measure cold first request, warm no-op and incremental RSS. Keep a separate worker startup snapshot only if its measured improvement repays build/blob cost; do not restore the editor snapshot in workers.

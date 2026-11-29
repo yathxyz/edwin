@@ -64,7 +64,7 @@ test('the flags in effect: code generation from strings is off when the suite as
 test('every job of jobs.mts is registered without a define call; the core\'s own are too', () => {
   const defs = new Set(P.stats().defs);
   for (const [k, v] of Object.entries(jobs)) if (typeof v === 'function') assert.ok(defs.has(k), k);
-  for (const k of ['words', 'list', 'unlist', 'filter', 'lex', 'grep']) assert.ok(defs.has(k), k);
+  for (const k of ['words', 'list', 'unlist', 'rank-candidates', 'lex', 'grep']) assert.ok(defs.has(k), k);
   for (const k of jobs.LOCAL_ONLY) assert.ok(defs.has(k), k + ' (main thread only)');
 });
 
@@ -99,13 +99,16 @@ test('run(grep) over a buffer, through map: the same hits as the main thread, ty
   assert.equal(res[0].truncated, false);
 });
 
-test('list and filter keep a candidate list on one thread', async () => {
-  const items = ['apple pie', 'banana split', 'apple tart', 'cherry', 'pineapple'];
-  const terms = [/apple/, /p/];
-  const got = await P.filterAsync(items, terms);
-  assert.deepEqual(got, P.filterItems(items, terms.map(r => [r.source, r.flags])));
-  assert.deepEqual([...got], [0, 2, 4]);
-  P.unlist(items);
+test('candidate ranking reuses a worker list and agrees with local scores', async () => {
+  const list = { labels: ['apple pie', 'banana split', 'apple tart', 'cherry', 'pineapple'] };
+  for (const [query, expected] of [['apl tar', [2]], ['apple', [0, 2, 4]]] as const) {
+    const opts = { query, highlight: true };
+    const got = await P.rankAsync(list, opts);
+    assert.deepEqual(got, EdFuzzy.rankWithMarks(list, opts));
+    assert.deepEqual([...got.indices], expected);
+    assert.ok(got.offsets && got.spans?.length, 'the worker returns display spans along with the rank');
+  }
+  P.unlist(list);
 });
 
 test('(thread-run (lambda () (+ 1 2))) is a future whose value is 3', async () => {
