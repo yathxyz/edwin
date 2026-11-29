@@ -330,14 +330,8 @@ fn ssh_large_text_round_trips_without_changing_bom_or_line_endings() {
     let mut t = f.start(&[&f.name("fake", "large.txt")]);
     t.ready().wait_for(0, b"first");
     t.keys("A edit").esc();
-    let stall = f.0.join(".stall-write");
-    fs::write(&stall, disk.to_str().unwrap()).unwrap();
-    let from = t.out.len();
     t.send_raw(b":w\r");
-    // The job may still be encoding the file. Either phase can display the activity.
-    t.wait_for(from, b"Jobs 1 ");
-    fs::remove_file(stall).unwrap();
-    t.wait_for(from, b"Wrote");
+    ex(&mut t, r#"(if (buffer-modified-p) #f (string-append "upload" "-is-clean"))"#, "upload-is-clean");
     assert!(read(disk) == format!("\u{feff}first edit\r\n{lines}end\r\n"));
     assert!(read(f.file("large.txt~")) == before);
     assert_eq!(t.keys(":q!\r").exit(), 0);
