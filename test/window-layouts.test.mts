@@ -156,6 +156,71 @@ test('named restore keeps topology, file points, scroll and selection; missing f
   assert.deepEqual(draw().windows.map((w: { id: number }) => w.id), original.map((w: { id: number }) => w.id));
 });
 
+test('a saved layout omits the selected disk diff and restores its previous editing tab', async t => {
+  const { frame } = modelFrame();
+  t.after(() => frame.destroy());
+  const name = 'layout-disk-diff.txt';
+  Ed.Store.set(name, 'live file contents\n');
+  await call('tab-rename', 'First');
+  await call('tab-new', name);
+  await call('tab-rename', 'Before diff');
+  const file = E.current;
+  file.pt = 5;
+  await call('tab-new');
+  await call('tab-rename', 'Last');
+  await call('tab-select', 2);
+  Ed.Store.set(name, 'disk file contents\n');
+  await call('diff-buffer-with-file');
+  assert.equal(frame.tab.name, 'Diff');
+  const snapshotWindow = Ed.windowList()[0], snapshot = snapshotWindow.buffer;
+  assert.equal(snapshot.readOnly, true);
+  assert.equal(snapshot.text, 'disk file contents\n');
+  Ed.selectWindow(snapshotWindow);
+
+  await call('layout-save', 'disk-diff');
+  await call('diff-close');
+  assert.equal(Ed.getBuffer(snapshot.name), null, 'the closed comparison releases its snapshot');
+  await call('tab-last');
+  await call('layout-restore', 'disk-diff');
+
+  assert.deepEqual(frame.tabs.map((tab: Edwin) => tab.name), ['First', 'Before diff', 'Last']);
+  assert.equal(frame.tab.name, 'Before diff');
+  assert.equal(Ed.windowList().length, 1);
+  assert.equal(E.current, file);
+  assert.equal(file.pt, 5);
+  assert.equal(Ed.getBuffer(snapshot.name), null, 'restoring does not recreate an empty snapshot');
+});
+
+test('layout selection follows nested comparison predecessors and falls back if the editing tab was closed', async t => {
+  const { frame } = modelFrame();
+  t.after(() => frame.destroy());
+  const left = Ed.getBufferCreate('nested-layout-left'), right = Ed.getBufferCreate('nested-layout-right');
+  left.text = 'left\n'; right.text = 'right\n';
+  await call('tab-rename', 'Fallback');
+  await call('tab-new');
+  await call('tab-rename', 'Editing');
+  await call('diff-buffers', left, right);
+  await call('diff-buffers', left, right);
+  const inner = frame.tab;
+  await call('layout-save', 'nested-diff');
+  await call('tab-close', 3);
+  assert.equal(frame.tab, inner);
+  await call('layout-save', 'nested-diff-after-intermediate-close');
+  await call('tab-close', 2);
+  assert.equal(frame.tab, inner);
+  assert.throws(() => call('tab-close', 1), /Cannot close the last normal tab/);
+  await call('layout-save', 'nested-diff-after-editing-close');
+
+  await call('layout-restore', 'nested-diff-after-editing-close');
+  assert.deepEqual(frame.tabs.map((tab: Edwin) => tab.name), ['Fallback']);
+  assert.equal(frame.tab.name, 'Fallback');
+  for (const layout of ['nested-diff', 'nested-diff-after-intermediate-close']) {
+    await call('layout-restore', layout);
+    assert.deepEqual(frame.tabs.map((tab: Edwin) => tab.name), ['Fallback', 'Editing']);
+    assert.equal(frame.tab.name, 'Editing');
+  }
+});
+
 test('last session is opt-in and restores on an empty start', async t => {
   const { frame } = modelFrame();
   t.after(() => { frame.destroy(); ev('(set! layout-restore-last-session #f)'); });

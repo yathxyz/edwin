@@ -12,10 +12,18 @@ L.defvar('tab-bar-show-always', false, 'Show the tab bar even when the frame has
 L.defvar('project-switch-use-tabs', false, 'Switch projects in their own tabs, preserving each project’s windows.');
 
 const generated = new WeakMap<EdBuffer, { name: string; ver: number }>();
+function updateGenerated(b: EdBuffer, text: string) {
+  const stamp = generated.get(b);
+  const pristine = stamp && stamp.name === b.name && stamp.ver === b.ver && !b.modified && !b.file;
+  b.text = text;
+  Ed.clearEditLog(b);
+  Ed.clearUndo(b);
+  if (pristine) stamp.ver = b.ver;
+}
 function newGenerated(name: string, text?: string) {
   const b = Ed.getBufferCreate(L.call('generate-new-buffer-name', [name]) as string);
-  if (text !== undefined) { b.text = text; b.pt = 0; Ed.clearEditLog(b); Ed.clearUndo(b); }
   generated.set(b, { name: b.name, ver: b.ver });
+  if (text !== undefined) { updateGenerated(b, text); b.pt = 0; }
   return b;
 }
 function collectGenerated() {
@@ -46,6 +54,12 @@ function collectGenerated() {
 }
 
 const transient = new WeakMap<EdTab, { previous: EdTab; dispose: () => void }>();
+const isTransient = (tab: EdTab) => transient.has(tab);
+function persistentPredecessor(tab: EdTab) {
+  let temporary;
+  while ((temporary = transient.get(tab))) tab = temporary.previous;
+  return tab;
+}
 
 function openTransient(windows: EdWindow[], selected: number, name: string, dispose: () => void) {
   const f = frame(), previous = f.tab;
@@ -144,15 +158,22 @@ function close(index: number) {
   const f = frame();
   requireIdle(f);
   if (f.tabs.length === 1) signal('user-error', 'Cannot close the sole tab');
+  const tab = f.tabs[index], temporary = transient.get(tab);
+  if (!temporary && !f.tabs.some(other => other !== tab && !isTransient(other)))
+    signal('user-error', 'Cannot close the last normal tab');
   const active = f.tab;
   if (index === f.tabIndex && f.sel) {
     f.sel.pt = f.sel.buffer.pt; if (f === frame()) globalThis.EdCursors?.park(f.sel);
     rememberProject(f.tab);
   }
-  const [tab] = f.tabs.splice(index, 1);
-  const temporary = transient.get(tab);
-  if (temporary) transient.delete(tab);
-  else f.closedTabs.push({ tab, index });
+  f.tabs.splice(index, 1);
+  if (temporary) {
+    transient.delete(tab);
+    for (const other of f.tabs) {
+      const link = transient.get(other);
+      if (link?.previous === tab) link.previous = temporary.previous;
+    }
+  } else f.closedTabs.push({ tab, index });
   const evicted = f.closedTabs.length > 20 && f.closedTabs.shift();
   if (evicted) for (const w of Ed.leaves(evicted.tab.wroot)) globalThis.EdCursors?.discard(w);
   if (temporary) for (const w of Ed.leaves(tab.wroot)) globalThis.EdCursors?.discard(w);
@@ -280,5 +301,6 @@ function dom(f: EdFrame) {
     bar.scrollLeft = selected.offsetLeft;
   return true;
 }
-Ed.tabs = { items, dom, click, switchProject, frameSelected, replace, requireIdle, newGenerated, collectGenerated, openTransient, close };
+Ed.tabs = { items, dom, click, switchProject, frameSelected, replace, requireIdle, newGenerated, updateGenerated, collectGenerated,
+  openTransient, isTransient, persistentPredecessor, close };
 })();

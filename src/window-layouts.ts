@@ -74,7 +74,12 @@ function ref(b: EdBuffer): BufferRef {
 }
 function capture(): Layout {
   const f = E.frame || E.implicit;
-  const tabs = f.tabs.map((tab): Tab => {
+  const preferred = Ed.tabs.persistentPredecessor(f.tab), tabs: Tab[] = [];
+  const currentProject = L.get('project-root');
+  let selectedTab = 0; // Fall back to the first normal tab if the predecessor was closed.
+  for (const tab of f.tabs) {
+    if (Ed.tabs.isTransient(tab)) continue;
+    if (tab === preferred) selectedTab = tabs.length;
     let selected = 0, i = 0;
     const node = (n: EdWindowNode): Node => {
       if (!(n instanceof Ed.Window)) return { split: n.dir, children: n.children.map(node) };
@@ -83,12 +88,11 @@ function capture(): Layout {
       return { buffer: ref(n.buffer), point: n === f.sel ? n.buffer.pt : n.pt, start: n.start, hscroll: n._hs || 0, previous: n.prev.map(ref) };
     };
     const root = node(tab.wroot!);
-    const currentProject = L.get('project-root');
     const project = tab === f.tab && truthy(L.get('project-switch-use-tabs'))
       ? (typeof currentProject === 'string' && currentProject ? currentProject : null) : tab.project;
-    return { name: tab.name, project, selected, root, history: tab.buffers.map(ref) };
-  });
-  return { version: 2, source: connection(), selected: f.tabIndex, tabs };
+    tabs.push({ name: tab.name, project, selected, root, history: tab.buffers.map(ref) });
+  }
+  return { version: 2, source: connection(), selected: selectedTab, tabs };
 }
 
 function decode(text: string): DecodedLayout {

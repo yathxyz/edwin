@@ -279,6 +279,7 @@ function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
     globalThis.EdCursors?.discard(w);
     w.prev = [w.buffer, ...w.prev.filter(x => x !== w.buffer)].slice(0, 20);
     w.buffer.lastStart = w.start; w.start = b.lastStart || 0;
+    globalThis.EdSideDiff?.windowRebound(w);
   }
   const i = E.buffers.indexOf(b);
   if (i > 0) { E.buffers.splice(i, 1); E.buffers.unshift(b); }
@@ -1909,10 +1910,17 @@ function applyBackgroundEdit(b: EdBuffer, s: number, e: number, text: string) {
 /* A single undo transaction, including when the target of a command is in another window. */
 function applyBackgroundEdits(b: EdBuffer, ops: EdEditOp[]) {
   checkRO(b);
-  const before = b !== E.current && !E.suppressUndo && !b.shared ? snap(b) : null;
-  if (applyOps(b, ops).length) {
-    b.modified = true;
-    if (before) recordUndo(b, before, false);
+  const record = b !== E.current && !E.suppressUndo && !b.shared;
+  if (record) flushPendingUndo(b);
+  const before = record ? snap(b) : null, pin = b.pin;
+  if (before) b.pin = Math.min(pin, before.ver);
+  try {
+    if (applyOps(b, ops).length) {
+      b.modified = true;
+      if (before) recordUndo(b, before, false);
+    }
+  } finally {
+    if (before) b.pin = pin;
   }
 }
 function advanceNeutralHistory(b: EdBuffer, before: EdSnap) {
@@ -2878,9 +2886,9 @@ function renderWindow(w: EdWindow) {
       count: diff.count, cache: w._lcache as Map<string, EcLineVal> | undefined }) as EcRendered : [];
     w._lcache = (real as EcRendered).cache;
     let i = 0, last = w.start;
-    lines = diff.entries.map(({ gap, pos, tone }): EcDiffLine => {
+    lines = diff.entries.map(({ gap, pos, tone, message }): EcDiffLine => {
       const l = gap ? null : real[i++];
-      if (!l) return { o: pos, n: null, cl: false, pulse: false, html: tone === 'diff-gap' ? '·' : ' ', tone };
+      if (!l) return { o: pos, n: null, cl: false, pulse: false, html: message ? esc(message) : tone === 'diff-gap' ? '·' : ' ', tone };
       last = l.o; return { ...l, tone };
     });
     syncLines(view, lines);

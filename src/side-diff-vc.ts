@@ -219,76 +219,9 @@ async function compare(repo: Repo, path: string, source: Source, originalPath = 
   return false;
 }
 
-// Conflict parsing is purely text-based: ours and theirs retain every edit outside a marker
-// block, and each replacement records the offsets of that entire block in the live result.
-const marker = /^([<|=>+%\\-])\1{6,}(?:[ \t][^\r\n]*)?\r?\n?$/;
-const jjLabel = /^[<]{7,} conflict \d+ of \d+\r?\n?$/;
-const noEnding = / \(no terminating newline\)\r?\n?$/;
-const trimEnding = (s: string, mark: string) => noEnding.test(mark) ? s.replace(/\r?\n$/, '') : s;
-function parseConflicts(text: string): { conflicts: SideDiffConflict[]; ours: string; theirs: string } {
-  const conflicts: SideDiffConflict[] = [], left: string[] = [], right: string[] = [];
-  let start = 0, at = 0, copied = 0;
-  const readLine = () => { start = at; const next = text.indexOf('\n', at); at = next < 0 ? text.length : next + 1; return text.slice(start, at); };
-  const delim = (line: string) => marker.exec(line)?.[1];
-  const widthOf = (line: string) => { let i = 1; while (line[i] === line[0]) i++; return i; };
-  const broken = () => fail('Unsupported or incomplete text conflict markers (expected two sides)');
-  while (at < text.length) {
-    const opening = readLine();
-    if (delim(opening) !== '<') continue;
-    const block = start, width = widthOf(opening), kind = (line: string) => delim(line) && widthOf(line) === width ? line[0] : undefined;
-    let ours = '', theirs = '', ended = false;
-    if (jjLabel.test(opening)) {
-      let section = '', content = '', label = '', sawDeltaLabel = false;
-      const sides: string[] = [];
-      const finish = () => { if (section === '+' || section === '%') sides.push(trimEnding(content, label)); content = ''; };
-      while (at < text.length) {
-        const line = readLine(), mark = kind(line);
-        if (mark === '>') { finish(); ended = true; break; }
-        if (mark === '<') return broken();
-        if (mark === '+' || mark === '-' || mark === '%') {
-          finish(); section = mark; label = line; sawDeltaLabel = false;
-        } else if (mark === '\\' && section === '%' && !content && !sawDeltaLabel) {
-          label = line; sawDeltaLabel = true;
-        } else if (section === '%') {
-          if (line[0] !== '+' && line[0] !== '-' && line[0] !== ' ') return broken();
-          if (line[0] !== '-') content += line.slice(1);
-        } else if (section) content += line;
-        else return broken();
-      }
-      if (sides.length !== 2) return broken();
-      [ours, theirs] = sides;
-    } else {
-      let section: 'ours' | 'base' | 'theirs' = 'ours';
-      while (at < text.length) {
-        const line = readLine(), mark = kind(line);
-        if (mark === '>') {
-          if (section !== 'theirs') return broken();
-          ours = trimEnding(ours, opening); theirs = trimEnding(theirs, line);
-          ended = true; break;
-        }
-        if (mark === '<' || (mark === '|' && section !== 'ours') || (mark === '=' && section === 'theirs')) return broken();
-        if (mark === '|') section = 'base';
-        else if (mark === '=') section = 'theirs';
-        else if (section === 'ours') ours += line;
-        else if (section === 'theirs') theirs += line;
-      }
-    }
-    if (!ended) return broken();
-    conflicts.push({ start: block, end: at, ours, theirs });
-    const context = text.slice(copied, block);
-    left.push(context, ours); right.push(context, theirs); copied = at;
-  }
-  const tail = text.slice(copied);
-  left.push(tail); right.push(tail);
-  return { conflicts, ours: left.join(''), theirs: right.join('') };
-}
 async function conflict(path: string) {
   const buffer = await working(path);
-  if (buffer.rope.length > FILE_LIMIT) return fail('Conflict text exceeds the comparison size limit');
-  const { conflicts, ours, theirs } = parseConflicts(buffer.text);
-  if (!conflicts.length) return fail('No two-sided text conflict markers in the working buffer');
-  await EdSideDiff.open([{ name: `${shown(buffer.name)} (ours)`, text: ours }, { buffer },
-    { name: `${shown(buffer.name)} (theirs)`, text: theirs }], { focus: 1, conflicts });
+  await EdSideDiff.openConflict(buffer, shown(buffer.name));
   return false;
 }
 

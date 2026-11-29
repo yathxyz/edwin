@@ -111,6 +111,7 @@ Use `M-x diff-files`, `M-x diff-buffers`, `M-x diff-buffer-with-file`, `:diffspl
 `edwin --diff LEFT RIGHT`. A comparison opens in its own tab. Panes scroll together, do not wrap,
 and show filler rows, line colours, and word highlights. Select a pane by clicking it or with
 `C-x o` / `C-w w`. Closing the comparison returns to the opening tab without discarding edits.
+Saved layouts omit comparison tabs. Replacing a comparison pane's buffer ends the comparison.
 
 | Action | Evil | Emacs (also works in Evil) |
 | --- | --- | --- |
@@ -138,10 +139,11 @@ comparison. Set `diff-ignore-whitespace` or `diff-ignore-case` in Scheme to defa
 `(diff-start LEFT RIGHT)` accepts buffers or their names. `(diff-changes)` returns one list per
 hunk with `(START END)` for each pane, using one-based buffer positions and exclusive ends.
 
-Edits trigger a debounced re-diff. Large comparisons use a worker; a pane over 8 Mi UTF-16
-code units or 400,000 lines, or a diff over the work limit, is refused. Binary files aren't
-supported. `/ssh:` file entry points report that they cannot read
-those paths; already-open text buffers can be compared without another file read.
+Edits trigger a debounced re-diff. While it runs, the panes show an updating message and keep
+their scroll anchor. Large comparisons use a worker. A pane over 8 Mi UTF-16 code units or
+400,000 lines, a line over 8,192 UTF-16 code units, or a diff over the work limit is refused.
+Binary files aren't supported. `/ssh:` file entry points cannot read those paths; already-open
+text buffers can be compared without another file read.
 
 ## Pickers and startup
 

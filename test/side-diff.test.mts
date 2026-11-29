@@ -115,10 +115,7 @@ test('taking a hunk in a mixed-ending file preserves the destination terminators
 test('three panes follow a shared result, and conflict resolution is ordinary undo', async () => {
   const text = 'before\n<<<<<<< ours\nkeep ours\n=======\nuse theirs\n>>>>>>> theirs\nafter\n';
   const b = buffer('conflicted', text);
-  await sideDiff.open([{ name: 'ours', text: 'before\nkeep ours\nafter\n' }, { buffer: b },
-    { name: 'theirs', text: 'before\nuse theirs\nafter\n' }], { focus: 1, conflicts: [
-    { start: text.indexOf('<<<<<<<'), end: text.indexOf('after'), ours: 'keep ours\n', theirs: 'use theirs\n' },
-  ] });
+  await sideDiff.openConflict(b, 'conflicted');
   Ed.render();
   assert.ok(model.lines.some((r: Edwin[]) => /after.*│.*after.*│.*after/.test(rowText(r))));
   await keys('] c C-c 3');
@@ -129,5 +126,97 @@ test('three panes follow a shared result, and conflict resolution is ordinary un
   b.pt = text.indexOf('use theirs');
   await keys('C-c 2');
   assert.equal(b.text, 'before\nuse theirs\nafter\n');
+  await keys('C-c C-q');
+});
+
+test('resolution reparses edited payloads without consuming an adjacent pasted block', async () => {
+  const first = '<<<<<<< ours\nold ours\n=======\nfirst theirs\n>>>>>>> theirs\n';
+  const second = '<<<<<<< ours\nsecond ours\n=======\nsecond theirs\n>>>>>>> theirs\n';
+  const b = buffer('adjacent-conflicts', first);
+  const [ours, , theirs] = await sideDiff.openConflict(b, 'adjacent-conflicts');
+  Ed.editText(b, first.length, 0, second);
+  Ed.editText(b, first.indexOf('old ours'), 'old ours'.length, 'edited ours');
+  await settled();
+  assert.equal(ours.text, 'edited ours\nsecond ours\n');
+  assert.equal(theirs.text, 'first theirs\nsecond theirs\n');
+  b.pt = 0;
+  await keys('C-c 1');
+  assert.equal(b.text, `edited ours\n${second}`);
+  await settled();
+  const result = frame.sel;
+  await keys('C-c C-q');
+  assert.ok(!Ed.windowList().includes(result) && !E.buffers.includes(ours) && !E.buffers.includes(theirs));
+});
+
+test('replacing, removing, or killing a compared pane cannot push into an old buffer', async () => {
+  const a = buffer('original-left', 'common\nleft\n'), b = buffer('original-right', 'common\nright\n');
+  const c = buffer('replacement-right', 'common\nreplacement\n');
+  for (const cancel of [
+    (w: Edwin) => { Ed.setWindowBuffer(c, w); Ed.setWindowBuffer(b, w); },
+    (w: Edwin) => Ed.deleteWindow(w),
+    () => L.call('kill-buffer', [b]),
+  ]) {
+    await sideDiff.open([{ buffer: a }, { buffer: b }]);
+    a.pt = a.text.indexOf('left');
+    cancel(Ed.leaves(frame.wroot)[1]);
+    assert.throws(() => L.call('diff-push-change', []), /Comparison panes changed/);
+    assert.equal(b.text, 'common\nright\n');
+    assert.equal(c.text, 'common\nreplacement\n');
+    await keys('C-c C-q');
+    assert.notEqual(frame.tab.name, 'Diff');
+  }
+});
+
+test('Org motion and change jumps use displayed physical lines without opening folds', async () => {
+  const text = '* Heading\nfirst line\nold inside\nlast line\n* Next heading\n';
+  const a = buffer('folded.org', text), b = buffer('other.org', text.replace('old inside', 'new inside'));
+  Ed.setWindowBuffer(a);
+  await L.call('org-mode', []);
+  await keys('TAB');
+  assert.ok(a.folds?.length);
+  const folds = a.folds;
+  await sideDiff.open([{ buffer: a }, { buffer: b }]);
+  await keys('] c');
+  assert.equal(a.pt, text.indexOf('old inside'));
+  await keys('j');
+  assert.equal(a.pt, text.indexOf('last line'));
+  await keys('k');
+  assert.equal(a.pt, text.indexOf('old inside'));
+  await keys('C-p');
+  assert.equal(a.pt, text.indexOf('first line'));
+  await keys('C-c C-q');
+  assert.equal(a.folds, folds);
+});
+
+test('pending alignment never applies old row numbers and restores the scroll anchor', async () => {
+  const text = Array.from({ length: 24 }, (_, n) => `line-${n.toString().padStart(2, '0')}\n`).join('');
+  const a = buffer('pending-left', text), b = buffer('pending-right', text);
+  await sideDiff.open([{ buffer: a }, { buffer: b }]);
+  Ed.render();
+  sideDiff.scroll(frame.sel, 6);
+  Ed.render();
+  assert.match(rowText(model.lines[1]), /line-06.*│.*line-06/);
+  Ed.editText(a, text.indexOf('line-02'), 0, 'inserted\n');
+  Ed.render();
+  assert.match(rowText(model.lines[1]), /Updating comparison/);
+  assert.ok(!model.lines.some((row: Edwin[]) => /inserted|line-0[1-9]/.test(rowText(row))));
+  await settled();
+  Ed.render();
+  assert.match(rowText(model.lines[1]), /line-06.*│.*line-06/);
+  await keys('C-c C-q');
+});
+
+test('an overlong line is reported before projecting it into the display', async () => {
+  const a = buffer('bounded-left', 'normal\n'), b = buffer('bounded-right', 'normal\n');
+  const tab = frame.tab, giant = 'x'.repeat(65_536);
+  a.text = giant;
+  await assert.rejects(sideDiff.open([{ buffer: a }, { buffer: b }]), /Comparison line limit exceeded/);
+  assert.equal(frame.tab, tab);
+  a.text = 'normal\n';
+  await sideDiff.open([{ buffer: a }, { buffer: b }]);
+  Ed.editText(a, 0, 0, giant);
+  await assert.rejects(settled(), /Comparison line limit exceeded/);
+  Ed.render();
+  assert.match(rowText(model.lines[1]), /Comparison line limit exceeded/);
   await keys('C-c C-q');
 });

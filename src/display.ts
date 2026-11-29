@@ -43,7 +43,7 @@ interface DispRect {
   map: DispRow[]; scroll?: EdDisplayScroll;
 }
 interface DispDivider { x: number; y: number; h: number }
-type DispLaid = { line: EdRenderedLine; gl: DispGlyph[]; rows: DispGlyph[][]; tone?: SideDiffTone; gap?: boolean };
+type DispLaid = { line: EdRenderedLine; gl: DispGlyph[]; rows: DispGlyph[][]; tone?: SideDiffTone; gap?: boolean; message?: string };
 type DispPainter = (g: Grid, y: number) => void;
 interface DispEcho { rows: DispPainter[]; cursor: { x: number; row: number } | null }
 /* f._layout: what posAt reads. */
@@ -470,9 +470,9 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean): { x:
       diffWords: diff.words, from: diff.from, count: diff.count, cache: w._mcache }) : [];
     w._mcache = lines.cache;
     let i = 0;
-    laid = diff.entries.map(({ gap, pos, tone }) => {
+    laid = diff.entries.map(({ gap, pos, tone, message }) => {
       const line = gap ? null : lines[i++];
-      if (!line) return { line: { o: pos, n: null, cl: false, html: undefined, pulse: false, text: '' }, gl: [], rows: [[]], tone, gap: true };
+      if (!line) return { line: { o: pos, n: null, cl: false, html: undefined, pulse: false, text: '' }, gl: [], rows: [[]], tone, gap: true, message };
       const gl = glyphsOf(line);
       return { line, gl, rows: [gl], tone };
     });
@@ -513,7 +513,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean): { x:
       g.fill(r.x, y, r.w, 'default');
       if (gw && i === 0 && l.n !== null && l.n !== undefined) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), l.cl && selected ? 'default ln cl' : 'default ln', r.x + gw);
       g.fill(x0, y, Math.min(cols, r.x + r.w - x0), rowBase);
-      if (x.gap && x.tone === 'diff-gap') g.text(x0, y, '·', rowBase, x0 + cols);
+      if (x.message || x.gap && x.tone === 'diff-gap') g.text(x0, y, x.message ?? '·', rowBase, x0 + cols);
       const pos = new Int32Array(r.w).fill(-1);
       let cx = -hs, lastP = l.o;
       for (const gl of rw) {
