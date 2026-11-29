@@ -36,8 +36,12 @@ type DispGlyph = EdGlyph & { kd?: string; kc?: string };
 type DispEchoGlyph = Omit<EdGlyph, 'cur'> & { cur?: boolean };
 /* A text row of a window as drawn: the buffer position of each cell (-1: none), the end of its text. */
 interface DispRow { y: number; pos: Int32Array; end: number; endX: number }
-/* A window's rectangle from layout; drawWindow fills map, textX and textW. */
-interface DispRect { win: EdWindow; x: number; y: number; w: number; h: number; map: DispRow[]; textX: number; textW: number; scroll?: EdDisplayScroll }
+/* A window's rectangle and the buffer/view state its cell-to-position map was drawn from. */
+interface DispRect {
+  win: EdWindow; x: number; y: number; w: number; h: number;
+  b: EdBuffer; version: number; folds?: number; start: number; horizontal?: number;
+  map: DispRow[]; scroll?: EdDisplayScroll;
+}
 interface DispDivider { x: number; y: number; h: number }
 type DispLaid = { line: EdRenderedLine; gl: DispGlyph[]; rows: DispGlyph[][]; tone?: SideDiffTone; gap?: boolean };
 type DispPainter = (g: Grid, y: number) => void;
@@ -62,6 +66,7 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
     's-insert': '#006800', 's-visual': '#884900', 's-replace': '#a60000', 's-operator': '#595959',
     's-motion': '#005e8b', 's-emacs': '#531ab6', 's-fg': '#ffffff', 'cursor-normal': '#a60000',
     'cursor-insert': '#006800', 'cursor-emacs': '#005e8b', 'cursor-visual': '#884900', 'cursor-replace': '#a60000',
+    'cursor-secondary': '#d5c0e4',
     'snipe': '#ffc000',
   },
   dark: {
@@ -75,6 +80,7 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
     's-insert': '#44bc44', 's-visual': '#d0bc00', 's-replace': '#ff5f59', 's-operator': '#989898',
     's-motion': '#00d3d0', 's-emacs': '#b6a0ff', 's-fg': '#0d0e1c', 'cursor-normal': '#ff5f59',
     'cursor-insert': '#44bc44', 'cursor-emacs': '#00d3d0', 'cursor-visual': '#d0bc00', 'cursor-replace': '#ff5f59',
+    'cursor-secondary': '#644b74',
     'snipe': '#d0bc00',
   },
 };
@@ -95,6 +101,7 @@ const FACES: Record<string, DispFaceSpec> = {
   'pa.d0': { fg: 'rb0', p: 2 }, 'pa.d1': { fg: 'rb1', p: 2 }, 'pa.d2': { fg: 'rb2', p: 2 }, 'pa.d3': { fg: 'rb3', p: 2 }, 'pa.d4': { fg: 'rb4', p: 2 }, 'pa.d5': { fg: 'rb5', p: 2 },
   rg: { bg: 'region', p: 3 }, lz: { bg: 'lazy', p: 3 }, im: { bg: 'match', p: 3 }, pm: { bg: 'paren', p: 3 }, px: { bg: 'mismatch', p: 3 },
   snipe: { bg: 'snipe', a: 0.45, p: 3 },
+  'cursor-secondary': { bg: 'cursor-secondary', box: 1, p: 4 },
   avy: { bg: 'avy-bg', fg: 'avy-fg', w: 700, p: 4 },
   ln: { fg: 'gutter' }, 'ln.cl': { fg: 'fg', w: 500, bg: 'hl', p: 2 }, rule: { fg: 'rule' },
   modeline: { fg: 'ml-fg', bg: 'ml-bg', p: 0 }, 'modeline.inactive': { fg: 'ml-dim', bg: 'ml-inactive', p: 0.5 },
@@ -299,7 +306,8 @@ class Grid {
 
 /* The glyphs of one rendered line (renderBuffer with runs): {t, w, p, k, cur} each, where T is what is shown, W
    its cells, P its offset in the line, K its classes. A tab reaches the next stop of 8, a control character shows
-   as ^X, hidden markup takes no cell, and the cursor's own classes are dropped (the backend draws it). */
+   as ^X and hidden markup takes no cell. The backend draws the primary point itself; secondary points
+   keep their grid face without taking over viewport tracking or popup placement. */
 const glyphCache = new WeakMap<EdRun[], DispGlyph[]>();   // a line's runs (renderBuffer reuses them for an unchanged line) -> its glyphs
 function glyphsOf(line: EdRenderedLine) {
   const hit = glyphCache.get(line.runs!);
@@ -314,9 +322,10 @@ function glyphsOf1(line: EdRenderedLine) {
   const push = (t: string, w: number, p: number, k: string, cur: boolean) => { out.push({ t, w, p, k, cur }); col += w; };
   for (const r of line.runs!) {
     const isCur = r.k === 'cur';
+    const isPoint = isCur || r.k === 'secondary';
     const k = isCur ? r.cls.split(' ').filter(c => c && !CURSOR_CLS.has(c)).join(' ') : r.cls;
     if (r.k === 'eol' || r.k === 'ell') { for (const ch of r.t!) push(ch, charWidth(ch.codePointAt(0)!), r.s, k, false); continue; }
-    if (isCur && r.e === r.s) { push(' ', 1, r.s, k, true); continue; }
+    if (isPoint && r.e === r.s) { push(' ', 1, r.s, k, isCur); continue; }
     if (r.k === 'avy') { let p = r.s; for (const ch of r.t!) { push(ch, charWidth(ch.codePointAt(0)!), p, k, false); p += ch.length; } pos = Math.max(pos, r.e); continue; }
     const sp = special(k);
     for (let i = Math.max(r.s, pos); i < r.e;) {
@@ -325,7 +334,7 @@ function glyphsOf1(line: EdRenderedLine) {
       if (cp === 9) { w = 8 - (col % 8); t = ' '.repeat(w); }
       else if (cp < 0x20 || cp === 0x7f) { t = '^' + String.fromCharCode(cp ^ 0x40); w = 2; }
       else { t = String.fromCodePoint(cp); w = charWidth(cp); }
-      if (sp && !isCur) { if (sp.hide) { t = ''; w = 0; } else if (sp.glyph) { t = sp.glyph; w = charWidth(sp.glyph.codePointAt(0)!); } }
+      if (sp && !isCur) { if (sp.hide && !isPoint) { t = ''; w = 0; } else if (sp.glyph) { t = sp.glyph; w = charWidth(sp.glyph.codePointAt(0)!); } }
       if (w === 0 && t && out.length && !isCur) out[out.length - 1].t += t;
       else push(t || '', w, i, k, isCur);
       i += n; pos = i;
@@ -405,13 +414,15 @@ function drawTabStrip(g: Grid, items: EdTabItem[]) {
   return hits;
 }
 function windowRect(win: EdWindow, x: number, y: number, w: number, h: number): DispRect {
-  return { win, x, y, w, h, map: [], textX: x, textW: w };
+  const b = win.buffer;
+  return { win, x, y, w, h, b, version: b.ver, folds: b._foldVer, start: win.start, horizontal: win._hs, map: [] };
 }
 /* Siblings share the room equally; side-by-side windows have a one-cell divider. If a split would leave a
    pane without either text or a modeline, the caller discards this layout and draws just the selected pane. */
-function layout(node: EdWindowNode, x: number, y: number, w: number, h: number, out: DispRect[], divs: DispDivider[]): boolean {
+function layout(node: EdWindowNode, x: number, y: number, w: number, h: number,
+                placeWindow: (win: EdWindow, x: number, y: number, w: number, h: number) => void, divs?: DispDivider[]): boolean {
   if (w < 1 || h < 2) return false;
-  if (node instanceof Ed.Window) { out.push(windowRect(node, x, y, w, h)); return true; }
+  if (node instanceof Ed.Window) { placeWindow(node, x, y, w, h); return true; }
   const n = node.children.length;
   if (node.dir === 'h') {
     const avail = w - n + 1;
@@ -419,8 +430,8 @@ function layout(node: EdWindowNode, x: number, y: number, w: number, h: number, 
     let cx = x;
     for (let i = 0; i < n; i++) {
       const cw = Math.floor(avail * (i + 1) / n) - Math.floor(avail * i / n);
-      if (i) { divs.push({ x: cx, y, h }); cx++; }
-      if (!layout(node.children[i], cx, y, cw, h, out, divs)) return false;
+      if (i) { divs?.push({ x: cx, y, h }); cx++; }
+      if (!layout(node.children[i], cx, y, cw, h, placeWindow, divs)) return false;
       cx += cw;
     }
   } else {
@@ -428,7 +439,7 @@ function layout(node: EdWindowNode, x: number, y: number, w: number, h: number, 
     let cy = y;
     for (let i = 0; i < n; i++) {
       const ch = Math.floor(h * (i + 1) / n) - Math.floor(h * i / n);
-      if (!layout(node.children[i], x, cy, w, ch, out, divs)) return false;
+      if (!layout(node.children[i], x, cy, w, ch, placeWindow, divs)) return false;
       cy += ch;
     }
   }
@@ -487,9 +498,9 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean): { x:
   /* A wrapped line taller than the window (or one the scroll loop could not bring up) keeps the cursor's row in
      view: the rows above it are skipped. */
   let skip = textRows > 0 && curRow >= textRows ? curRow - textRows + 1 : 0;
-  r.textX = x0; r.textW = cols;
+  r.start = w.start; r.horizontal = w._hs;
   const keys: EdDisplayScroll['keys'] | null = gui ? [] : null;
-  if (keys && !diff) r.scroll = { bufferId: String(b.id), version: b.ver, folds: b._foldVer || 0, textX: x0, textW: cols, horizontal: hs, keys };
+  if (keys && !diff) r.scroll = { bufferId: String(b.id), version: r.version, folds: r.folds ?? 0, textX: x0, textW: cols, horizontal: hs, keys };
   let y = r.y, shownLines = 0, cursor: { x: number; y: number } | null = null;
   for (const x of laid) {
     if (y >= r.y + textRows) break;
@@ -671,7 +682,7 @@ function frameModel(f: EdFrame): EdDisplayModel {
   const echoY = rows - echo.rows.length, winH = echoY - winY;
   const rects: DispRect[] = [], divs: DispDivider[] = [];
   const root = E.root!, view = Ed.displayRoot(f)!;
-  if (winH > 0 && !layout(view, 0, winY, cols, winH, rects, divs)) {
+  if (winH > 0 && !layout(view, 0, winY, cols, winH, (w, x, y, width, height) => rects.push(windowRect(w, x, y, width, height)), divs)) {
     rects.length = 0; divs.length = 0;
     rects.push(windowRect(sel, 0, winY, cols, winH));
   }
@@ -755,6 +766,18 @@ H.renderModel = f => {
   f.backend!.draw(model);
 };
 
+/* Splits can change in place, even if the hit window is still under the same root. */
+function sameWindowGeometry(f: EdFrame, lay: DispLayout, r: DispRect): boolean {
+  const winY = lay.tabs.length ? 1 : 0, winH = lay.echoY - winY, view = Ed.displayRoot(f)!;
+  const full = r.x === 0 && r.y === winY && r.w === lay.cols && r.h === winH;
+  if (view === r.win) return full;
+  let same = false;
+  const fits = layout(view, 0, winY, lay.cols, winH, (w, x, y, width, height) => {
+    if (w === r.win) same = x === r.x && y === r.y && width === r.w && height === r.h;
+  });
+  return fits ? same : full && r.win === f.sel;
+}
+
 /* What is at cell X, Y of model frame F as last drawn: {area: 'text', window, pos} (pos the buffer position
    under the cell, or the end of the row past its text), {area: 'modeline', window}, {area: 'tab', tab},
    {area: 'tab-bar'}, {area: 'divider'}, {area: 'echo'}, or null outside the frame. */
@@ -769,17 +792,18 @@ function posAt(f: EdFrame, x: number, y: number): EdDisplayHit {
   }
   for (const r of lay.rects) {
     if (x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h) continue;
-    if (r.win.previewOnly) return null;
-    let node: EdWindowNode = r.win;
-    while (node.parent && node.parent.children.includes(node)) node = node.parent;
-    if (node !== lay.root) return null;
-    if (y === r.y + r.h - 1) return { area: 'modeline', window: r.win };
+    const w = r.win, modeline = y === r.y + r.h - 1;
+    if (w.previewOnly) return null;
+    // A cell in the old model must not address a different buffer, revision or viewport.
+    if (!modeline && (w.buffer !== r.b || r.b.ver !== r.version || r.b._foldVer !== r.folds || w.start !== r.start || w._hs !== r.horizontal)) return null;
+    if (!sameWindowGeometry(f, lay, r)) return null;
+    if (modeline) return { area: 'modeline', window: w };
     const row = r.map.find(m => m.y === y);
-    if (!row) return { area: 'text', window: r.win, pos: r.win.buffer.rope.length };
+    if (!row) return { area: 'text', window: w, pos: r.b.rope.length };
     const i = x - r.x, p = row.pos[i];
-    if (p >= 0) return { area: 'text', window: r.win, pos: p };
+    if (p >= 0) return { area: 'text', window: w, pos: p };
     const before = i > 0 && row.pos.slice(0, i).some(q => q >= 0);
-    return { area: 'text', window: r.win, pos: before ? row.end : Math.max(0, row.pos.find(q => q >= 0) ?? row.end) };
+    return { area: 'text', window: w, pos: before ? row.end : Math.max(0, row.pos.find(q => q >= 0) ?? row.end) };
   }
   return { area: 'divider' };
 }
@@ -851,12 +875,14 @@ function input(f: EdFrame, ev: EdDisplayEvent) {
       take();
       if (ev.key === '<cmd:system-clipboard-yank>' && f.backend.clipboard) {
         const pending = clipboardCohort(f);
+        let text: string | null | undefined;
         Ed.feedClipboardCommand({
           name: 'system-clipboard-yank',
           valid: () => E.frame === f && clipboardRequests.get(f) === pending,
-          run() {
+          async run() {
             Ed.checkRO(E.current);
-            return readClipboard('clipboard', yankClipboardText);
+            if (text !== undefined) return yankClipboardText(text);
+            return readClipboard('clipboard', value => yankClipboardText(text = value));
           },
         });
       } else Ed.feedKey(ev.key);
@@ -868,7 +894,7 @@ function input(f: EdFrame, ev: EdDisplayEvent) {
       if (f.focused) take();
       hook(f.focused ? 'focus-in-hook' : 'focus-out-hook'); Ed.frameEvent(f.focused ? 'focus' : 'blur', f); redraw(f); return;
     }
-    case 'resize': redraw(f); return;
+    case 'resize': f._layout = undefined; redraw(f); return;
     case 'mouse': mouse(f, ev, take); return;
   }
 }
@@ -933,6 +959,11 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
     return;
   }
   if (E.isearch) E.isearch = null;
+  const cursors = ev.meta && globalThis.EdCursors;
+  if (cursors) {
+    st.from = null; st.win = null;
+    cursors.toggle(at.window, at.pos); Ed.render(); return;
+  }
   if (H.mouseDown) H.mouseDown(b, at.pos, { button: 0, shiftKey: !!ev.shift, ctrlKey: !!ev.ctrl, altKey: !!ev.meta });
   else { b.pt = at.pos; b.markActive = false; }
   st.from = at.pos; st.win = at.window; st.dragged = false; Ed.frameEvent('point', f, b); Ed.render();

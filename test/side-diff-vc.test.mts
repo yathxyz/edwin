@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
+import '../src/file-codec.ts';
 import { createHost, loadEdwin, type Edwin } from './headless.mts';
 
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-side-diff-vc-')));
@@ -17,19 +18,30 @@ const decode = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const slash = (name: string) => process.platform === 'win32' ? name.replace(/\\/g, '/') : name;
 let cwd = slash(temp);
 const resolve = (name: string) => slash(path.resolve(cwd, name));
-function readRegular(name: string, limit: number) {
+function readRegularDisk(name: string, limit: number) {
   const file = resolve(name), stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return null;
   if (!stat.isFile()) throw new Error('not a regular file');
   if (stat.size > limit) throw new Error(`file exceeds ${limit} bytes`);
-  try { return decode.decode(fs.readFileSync(file)); }
-  catch (e) { if (e instanceof TypeError) throw new Error('not UTF-8 text'); throw e; }
+  const bytes = fs.readFileSync(file);
+  return { ...globalThis.EdFileCodec.decode(bytes), bytes: bytes.length };
+}
+function programBytes(program: string, args: string[], timeout: number) {
+  return new Promise<{ status: string; code?: number; stdout: string; stderr: string; data: Buffer; error?: string }>(done =>
+    execFile(program, args, { env, cwd, timeout, encoding: 'buffer', maxBuffer: 4 << 20 }, (e, stdout, stderr) => {
+      const output = { stdout: '', stderr: stderr.toString(), data: stdout };
+      if (e && typeof e.code !== 'number') {
+        done({ ...output, status: e.code === 'ENOENT' ? 'missing' : e.killed ? 'timeout' : 'error', error: e.message });
+      } else done({ ...output, status: 'exited', code: typeof e?.code === 'number' ? e.code : 0 });
+    }));
 }
 const host = Object.assign(createHost({ workers: false }), {
   files: {
     get cwd() { return cwd; }, resolve, label: (name: string) => path.relative(cwd, name),
-    read: (name: string) => readRegular(name, 4 << 20),
-    readRegular,
+    readDisk: (name: string) => readRegularDisk(name, 4 << 20),
+    read: (name: string) => readRegularDisk(name, 4 << 20)?.text ?? null,
+    readRegular: (name: string, limit: number) => readRegularDisk(name, limit)?.text ?? null,
+    readRegularDisk,
     truename: (name: string) => { const abs = resolve(name); return fs.existsSync(abs) ? slash(fs.realpathSync(abs)) : abs; },
     exists: fs.existsSync,
     list: () => fs.readdirSync(cwd),
@@ -38,15 +50,11 @@ const host = Object.assign(createHost({ workers: false }), {
       return s ? { kind: s.isDirectory() ? 'dir' : s.isFile() ? 'file' : s.isSymbolicLink() ? 'link' : 'other', size: s.size, mtime: s.mtimeMs, mode: s.mode } : null;
     } },
   },
-  runProgram(program: string, args: string[], _input: null, timeout: number) {
-    return new Promise(done => execFile(program, args, { env, cwd, timeout, encoding: 'buffer', maxBuffer: 4 << 20 }, (e, stdout, stderr) => {
-      let text: string, stdoutInvalidUtf8 = false;
-      try { text = decode.decode(stdout); }
-      catch { text = stdout.toString(); stdoutInvalidUtf8 = true; }
-      if (e && typeof e.code !== 'number') {
-        done({ status: e.code === 'ENOENT' ? 'missing' : e.killed ? 'timeout' : 'error', stdout: text, stderr: stderr.toString(), error: e.message });
-      } else done({ status: 'exited', code: e?.code ?? 0, stdout: text, stderr: stderr.toString(), stdoutInvalidUtf8 });
-    }));
+  runProgramBytes: programBytes,
+  async runProgram(program: string, args: string[], _input: null, timeout: number) {
+    const { data, ...result } = await programBytes(program, args, timeout);
+    try { return { ...result, stdout: decode.decode(data) }; }
+    catch { return { ...result, stdout: data.toString(), stdoutInvalidUtf8: true }; }
   },
 });
 const Ed = loadEdwin(host), E = Ed.E, L = (globalThis as typeof globalThis & { L: Edwin }).L;
@@ -172,13 +180,20 @@ test('Jujutsu status/log use literal filesets; default diff markers preserve abs
   await call('diff-close');
 });
 
-test('VC comparisons refuse SSH names and both binary and invalid UTF-8 sources', { skip: !hasGit }, async () => {
+test('VC comparison decodes legacy and BOM revisions but refuses binary sources', { skip: !hasGit }, async () => {
   gitInit('git-binary');
   write('binary.dat', Uint8Array.of(0x61, 0, 0x62));
-  write('legacy.dat', Uint8Array.of(0x61, 0xff, 0x62));
-  git('add', '--', 'binary.dat', 'legacy.dat'); git('commit', '-qm', 'binary sources');
+  write('legacy.dat', Buffer.from('café\r\n', 'latin1'));
+  write('wide.txt', Buffer.from('\ufeffbefore\r\n', 'utf16le').swap16());
+  git('add', '--', 'binary.dat', 'legacy.dat', 'wide.txt'); git('commit', '-qm', 'encoded sources');
   write('legacy.dat', 'text now\n');
-  await assert.rejects(call('diff-file-revision', resolve('legacy.dat'), 'HEAD'), /binary or non-UTF-8/i);
+  await call('diff-file-revision', resolve('legacy.dat'), 'HEAD');
+  assert.equal(panes()[0].text, 'café\n');
+  await call('diff-close');
+  write('wide.txt', 'text now\n');
+  await call('diff-file-index', resolve('wide.txt'));
+  assert.equal(panes()[0].text, 'before\n');
+  await call('diff-close');
   await assert.rejects(call('diff-file-revision', resolve('binary.dat'), 'HEAD'), /binary/i);
   await assert.rejects(call('diff-file-conflict', resolve('binary.dat')), /binary/i);
   await assert.rejects(call('diff-file-revision', '/ssh:example:/x', 'HEAD'), /remote.*not supported/i);

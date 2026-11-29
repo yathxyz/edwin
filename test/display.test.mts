@@ -513,6 +513,76 @@ test('posAt maps cells to buffer positions, the modeline and the echo area', asy
   assert.equal(D.posAt(frame, 99, 0), null);
 });
 
+test('native model input ignores cells drawn before a remote edit', async () => {
+  const b = await show('stale-remote-hit.txt', 'fundamental-mode', 'abcdefghi\nuvwxyz');
+  const before = draw(), x = before.windows[0].x + 3, y = before.windows[0].y + 1;
+  const click = (meta: boolean) => D.input(frame, { type: 'mouse', action: 'down', x, y, button: 0, meta });
+  const points = () => L.arr(ev('(cursors)')).map((c: Edwin) => L.arr(c)[0]);
+  assert.equal(D.posAt(frame, x, y).pos, 13);
+
+  Ed.applyOps(b, [[2, 1, '\n']], 'remote');
+  assert.equal(frame.lastModel, before, 'the next frame has not drawn the remote edit yet');
+  click(true); // The old offset is still in bounds, but belongs to the old text layout.
+  assert.deepEqual(points(), [1]);
+  click(false);
+  assert.equal(b.pt, 0);
+
+  draw();
+  assert.equal(D.posAt(frame, x, y).pos, 6);
+  click(true);
+  assert.deepEqual(points(), [1, 7]);
+  click(true);
+  assert.deepEqual(points(), [1]);
+});
+
+test('model hit maps expire on a buffer switch, scroll, fold or resize before redraw', async () => {
+  const b = await show('stale-view-hit.txt', 'fundamental-mode', 'one\ntwo\nthree');
+  const replacement = Ed.getBufferCreate('stale-view-replacement.txt');
+  replacement.text = b.text;
+  assert.equal(replacement.ver, b.ver, 'the revision alone does not identify the buffer');
+  const hit = () => {
+    const { x, y } = model!.windows[0];
+    return D.posAt(frame, x + 1, y + 1);
+  };
+  draw();
+  assert.equal(hit().pos, 5);
+  Ed.setWindowBuffer(replacement);
+  assert.equal(hit(), null);
+  draw();
+  assert.equal(hit().pos, 5);
+  Ed.scrollWindow(frame.sel, 1);
+  assert.equal(hit(), null);
+  draw();
+  Ed.setBufferFolds(replacement, [{ s: 3, e: 7 }]);
+  assert.equal(hit(), null);
+  draw();
+  assert.equal(hit().pos, 9);
+
+  const oldCols = size.cols;
+  try {
+    size.cols = 40;
+    D.input(frame, { type: 'resize' });
+    assert.equal(hit(), null);
+    draw();
+    assert.equal(hit().pos, 9);
+  } finally { size.cols = oldCols; }
+});
+
+test('model hit maps expire when a live split changes its geometry in place', async () => {
+  await show('stale-split-hit.txt', 'fundamental-mode', 'window text');
+  const left = frame.sel, right = Ed.splitWindow(left, 'right'), root = frame.wroot;
+  try {
+    const rect = draw().windows[1], x = rect.x + 3, y = rect.y;
+    assert.equal(D.posAt(frame, x, y).window, right);
+    const middle = Ed.splitWindow(left, 'right');
+    assert.equal(frame.wroot, root);
+    D.input(frame, { type: 'mouse', action: 'down', x, y, button: 0 });
+    assert.equal(frame.sel, left);
+    draw();
+    assert.equal(D.posAt(frame, x, y).window, middle);
+  } finally { Ed.deleteOtherWindows(left); }
+});
+
 test('themes, set-face-color!, markdown and Org faces resolve to colours', async () => {
   await show('d11.md', 'markdown-mode', '# Title\n\nsome *it* text\n', 12);
   let m = draw();
@@ -744,6 +814,7 @@ test('FACES mirror the page and mode stylesheets, including side-by-side diff', 
     '.kw': 'kw', '.fn': 'fn', '.st': 'st', '.dc': 'dc', '.cm': 'cm', '.co': 'co', '.nu': 'nu', '.qu': 'qu', '.pa': 'pa',
     '.pa.d0': 'pa.d0', '.pa.d1': 'pa.d1', '.pa.d2': 'pa.d2', '.pa.d3': 'pa.d3', '.pa.d4': 'pa.d4', '.pa.d5': 'pa.d5',
     '.rg': 'rg', '.lz': 'lz', '.im': 'im', '.pm': 'pm', '.px': 'px', '.avy': 'avy', '#snipe div': 'snipe',
+    '.cursor-secondary': 'cursor-secondary',
     '.win.selected .ln.cl': 'cl', '.text.numbers .ln::before': 'ln', '.text.numbers .ln.cl::before': 'ln.cl',
     '.modeline': 'modeline', '.win:not(.selected) .modeline': 'modeline.inactive', '.ml-tag': 'ml-tag',
     '.ml-tag[data-state="insert"]': 'ml-tag.insert', '.ml-tag[data-state="visual"]': 'ml-tag.visual', '.ml-tag[data-state="replace"]': 'ml-tag.replace',

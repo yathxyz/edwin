@@ -1536,6 +1536,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 (evil-define-key 'motion 'dired-mode
   "RET" 'dired-find-file
   "-" 'dired-up-directory
+  "^" 'dired-up-directory
+  "f" 'dired-filter
   "g r" 'dired-revert
   "q" 'quit-window
   "m" 'dired-mark

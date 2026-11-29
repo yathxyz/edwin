@@ -518,8 +518,9 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn user_event(&mut self, _el: &ActiveEventLoop, _ev: Wake) {
-        while let Some((id, text)) = self.clipboard.as_mut().and_then(Clipboard::try_reply) {
-            self.push(json!({"type": "clipboard", "id": id, "text": text}));
+        while let Some((id, data)) = self.clipboard.as_mut().and_then(Clipboard::try_reply) {
+            let (text, replaced) = data.map_or((None, false), |data| (Some(data.text), data.replaced));
+            self.push(json!({"type": "clipboard", "id": id, "text": text, "replaced": replaced}));
         }
     }
 
@@ -615,7 +616,12 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             WindowEvent::DroppedFile(path) => {
-                self.push(json!({"type": "drop", "path": path.to_string_lossy()}));
+                let path = match path.to_str() {
+                    Some(text) => json!(text),
+                    // serde's strings are UTF-8; leave surrogateescape units in an array.
+                    None => json!(crate::natives::os_string::to_utf16(path.as_os_str())),
+                };
+                self.push(json!({"type": "drop", "path": path}));
             }
             WindowEvent::RedrawRequested => self.draw(),
             _ => {}

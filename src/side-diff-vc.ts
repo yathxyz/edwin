@@ -19,13 +19,6 @@ const join = (dir: string, name: string) => dir + (dir.endsWith('/') ? '' : '/')
 const parent = (p: string) => p === '/' || /^[A-Za-z]:\/$/.test(p) || /^\/\/[^/]+\/[^/]+\/?$/.test(p) ? p : p.slice(0, p.lastIndexOf('/')).replace(/^([A-Za-z]:)$/, '$1/') || '/';
 const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const readRev = (rev: string, label?: string): Source => ({ kind: 'revision', rev, label });
-const syncText = (s: string) => {
-  const text = s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
-  return text.includes('\r\n') && !/(^|[^\r])\n/.test(text) ? text.replace(/\r\n/g, '\n') : text;
-};
-const checkBinary = (text: string, name: string) => {
-  if (text.includes('\0')) fail(`Cannot compare binary file ${shown(name)}`);
-};
 
 function localFiles(path?: string) {
   if (path && (/^\/ssh:/.test(path) || Ed.hooks.remoteFiles?.isPath(path))) fail('Remote (/ssh:) revision comparisons are not supported');
@@ -47,12 +40,15 @@ function repository(path?: string): Repo {
   }
 }
 
-async function run(repo: Repo, args: string[], opts: { snapshot?: boolean; binary?: string; absent?: number } = {}): Promise<string | null> {
-  const runProgram = Ed.host.runProgram || fail('Version-control programs are unavailable on this host');
+async function run(repo: Repo, args: string[], opts: { snapshot?: boolean; blob?: string; absent?: number } = {}): Promise<string | null> {
+  const { runProgram, runProgramBytes } = Ed.host;
+  if (!runProgram || (opts.blob && !runProgramBytes)) return fail('Version-control programs are unavailable on this host');
   const prefix = repo.tool === 'git'
     ? ['--no-pager', '--no-lazy-fetch', '--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false', '-C', repo.root]
     : ['--no-pager', '--quiet', '--color=never', '--config', 'fsmonitor.backend=none', '-R', repo.root, ...(opts.snapshot ? [] : ['--ignore-working-copy'])];
-  const r = await runProgram(repo.tool, [...prefix, ...args], null, TIMEOUT);
+  const argv = [...prefix, ...args];
+  const blob = opts.blob ? await runProgramBytes!(repo.tool, argv, TIMEOUT) : null;
+  const r = blob ?? await runProgram(repo.tool, argv, null, TIMEOUT);
   if (r.status === 'missing') return fail(`Cannot find ${repo.tool} on PATH`);
   if (r.status === 'timeout') return fail(`${repo.tool} ${args[0]} timed out`);
   if (r.status !== 'exited' || r.code !== 0) {
@@ -60,11 +56,15 @@ async function run(repo: Repo, args: string[], opts: { snapshot?: boolean; binar
     return fail(`${repo.tool} ${args[0]}: ${shown(r.error || r.stderr.trim() || r.status)}`);
   }
   if (r.stdoutTruncated) return fail(`${repo.tool} ${args[0]} output exceeds the comparison size limit`);
-  if (r.stdoutInvalidUtf8) return fail(opts.binary ? `Cannot compare binary or non-UTF-8 file ${shown(opts.binary)}` : `${repo.tool} returned non-UTF-8 revision data or paths`);
-  if (opts.binary) checkBinary(r.stdout, opts.binary);
+  if (blob) {
+    const disk = EdFileCodec.decode(blob.data);
+    if (disk.binary) return fail(`Cannot compare binary file ${shown(opts.blob!)}`);
+    return disk.text;
+  }
+  if (r.stdoutInvalidUtf8) return fail(`${repo.tool} returned non-UTF-8 revision data or paths`);
   return r.stdout;
 }
-const output = async (repo: Repo, args: string[], opts?: { snapshot?: boolean; binary?: string }) => (await run(repo, args, opts))!;
+const output = async (repo: Repo, args: string[], opts?: { snapshot?: boolean; blob?: string }) => (await run(repo, args, opts))!;
 
 function fields(s: string): string[] {
   if (!s) return [];
@@ -165,7 +165,7 @@ async function gitSnapshot(repo: Repo, path: string, source: Exclude<Source, { k
     [, mode, id] = m;
   }
   if (!/^100\d{3}$/.test(mode) || !oid.test(id)) return fail(`${shown(path)} is not a regular file in Git`);
-  return output(repo, ['cat-file', 'blob', id], { binary: path });
+  return output(repo, ['cat-file', 'blob', id], { blob: path });
 }
 async function jjSnapshot(repo: Repo, path: string, source: Exclude<Source, { kind: 'missing' }>) {
   if (source.kind === 'index') return fail('Jujutsu has no index; use diff-file-revision');
@@ -178,22 +178,17 @@ async function jjSnapshot(repo: Repo, path: string, source: Exclude<Source, { ki
   if (entries.length !== 2 || entries[1] !== path) return fail('Malformed Jujutsu tree entry');
   if (entries[0] === 'conflict') return fail(`${shown(path)} is conflicted in this Jujutsu revision; choose a resolved revision`);
   if (entries[0] !== 'file') return fail(`${shown(path)} is not a regular file in Jujutsu`);
-  return output(repo, ['file', 'show', '-r', rev, '-T', '""', '--', literal], { binary: path });
+  return output(repo, ['file', 'show', '-r', rev, '-T', '""', '--', literal], { blob: path });
 }
 
 async function working(path: string) {
-  const fs = localFiles(path);
-  let disk: string | null;
-  try { disk = fs.readRegular(path, FILE_LIMIT); }
-  catch (e) {
-    const why = e instanceof Error ? e.message : Ed.errorText(e);
-    return fail(/not UTF-8/i.test(why) ? `Cannot compare binary or non-UTF-8 file ${shown(path)}` : `Cannot compare ${shown(path)}: ${why}`);
-  }
-  if (disk !== null) checkBinary(disk, path);
-  const b = await Ed.visit(path, false);
+  localFiles(path);
+  if (Ed.hooks.servedFileId?.(path) != null) return fail('Version-control comparisons require a local working buffer, not an edwind file');
+  const disk = EdSideDiff.readLocal(path, FILE_LIMIT, false);
+  const b = disk === null ? await Ed.visit(path, false) : Ed.openLocalFile(path, false, () => disk);
   if (!b) return fail(`Cannot visit working file ${shown(path)}`);
   if (b.shared) return fail('Version-control comparisons require a local working buffer, not an edwind file');
-  checkBinary(b.text, path);
+  if (b.fileFormat?.binary || b.rope.indexOf('\0') >= 0) return fail(`Cannot compare binary file ${shown(path)}`);
   return b;
 }
 function fileInRepo(path: string) {
@@ -220,7 +215,7 @@ async function compare(repo: Repo, path: string, source: Source, originalPath = 
   const original = source.kind === 'missing' ? '' : await (repo.tool === 'git' ? gitSnapshot : jjSnapshot)(repo, originalPath, source);
   const buffer = await working(absolute);
   const label = source.kind === 'index' ? 'index' : source.kind === 'missing' ? source.label : source.label ?? source.rev;
-  await EdSideDiff.open([{ name: `${shown(path)} (${shown(label)})`, text: syncText(original) }, { buffer }], { focus: 1 });
+  await EdSideDiff.open([{ name: `${shown(path)} (${shown(label)})`, text: original }, { buffer }], { focus: 1 });
   return false;
 }
 

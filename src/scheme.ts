@@ -2768,7 +2768,10 @@ D('require', 'feature [filename]', 'Load FEATURE unless provided. Search load-pa
   const absolute = name.startsWith('/') || (nativeFile && /^(?:~[/\\]|[a-z]:[/\\]|\\\\|[a-z][a-z\d+.-]*:\/\/)/i.test(name));
   const moduleName = modules && !explicit && !/[/\\:\0]/.test(feature.name) ? feature.name + modules.suffix : null;
   const dirs = absolute ? [''] : arr(gbox('load-path').value || NIL).map(d => str(d, 'require'));
-  for (const dir of dirs) {
+  // Hand-placed modules keep load-path precedence. Consult the managed store only as a fallback.
+  for (let i = 0; i <= dirs.length; i++) {
+    const dir = i < dirs.length ? dirs[i] : explicit ? null : modules?.installedDir?.(feature.name);
+    if (dir == null) break;
     const path = joinPath(dir, name);
     if (!nativeFile && hooks.readFile) {
       const text = hooks.readFile(path);

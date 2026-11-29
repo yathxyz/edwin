@@ -50,6 +50,7 @@ function pane(w: EdWindow) {
 function current() {
   const w = E.sel, p = w && pane(w);
   if (!w || !p || w.buffer !== E.current) return fail('Not in a comparison pane');
+  requireSingleCursor(w);
   return { ...p, window: w, buffer: w.buffer };
 }
 function ready(s: Session) {
@@ -149,21 +150,27 @@ function scroll(w: EdWindow, by: number, movePoint = false) {
   return true;
 }
 
+function requireSingleCursor(w: EdWindow | null) {
+  if (w && (globalThis.EdCursors?.count(w) ?? 1) > 1) fail('Comparison commands require one cursor; cancel the extra cursors first');
+}
 function validateText(text: string, name: string) {
   if (text.includes('\0')) fail(`Binary file or buffer cannot be compared: ${name}`);
   return text;
 }
-function localText(path: string) {
+function readLocal(path: string, maxBytes: number, followLinks = true) {
   if (path.startsWith('/ssh:')) return fail('Side-by-side diff does not read /ssh: files');
   const files = Ed.host.files;
-  if (!files) return Ed.Store.get(path);
-  let text: string | null;
-  try { text = files.readRegular(files.truename(files.resolve(path)), MAX_BYTES); }
-  catch (e) {
-    const detail = Ed.errorText(e);
-    return fail(/UTF-8/.test(detail) ? `Binary or non-UTF-8 file cannot be compared: ${path}` : `Cannot compare ${path}: ${detail}`);
+  if (!files) {
+    const text = Ed.Store.get(path);
+    return text === null ? null : validateText(text, path);
   }
-  return text;
+  const resolved = files.resolve(path), name = followLinks ? files.truename(resolved) : resolved;
+  let disk: EdDecodedFile | string | null;
+  try { disk = files.readRegularDisk ? files.readRegularDisk(name, maxBytes) : files.readRegular(name, maxBytes); }
+  catch (e) { return fail(`Cannot compare ${path}: ${Ed.errorText(e)}`); }
+  if (typeof disk === 'string') validateText(disk, path);
+  else if (disk?.binary) fail(`Binary file cannot be compared: ${path}`);
+  return disk;
 }
 function assertUnchanged(f: EdFrameState, tab: EdTab) {
   if (frame() !== f || f.tab !== tab) fail('Tab changed while opening the comparison');
@@ -175,12 +182,12 @@ async function fileBuffer(path: string) {
   if (served !== null) {
     const b = await Ed.sync.open(served, { boundedBytes: MAX_BYTES });
     if (!b) return fail(`File does not exist: ${path}`);
+    if (b.fileFormat?.binary) return fail(`Binary file cannot be compared: ${path}`);
     return b;
   }
-  const text = localText(path);
-  if (text === null) return fail(`File does not exist: ${path}`);
-  validateText(text, path);
-  const b = Ed.openLocalFile(path, false, () => text);
+  const disk = readLocal(path, MAX_BYTES);
+  if (disk === null) return fail(`File does not exist: ${path}`);
+  const b = Ed.openLocalFile(path, false, () => disk);
   if (!b) return fail(`Cannot visit ${path}`);
   return b;
 }
@@ -212,6 +219,8 @@ async function refresh(s: Session) {
   s.pending = true; s.error = undefined;
   let result: SideDiffResult[];
   try {
+    const binary = s.buffers.find(b => b.fileFormat?.binary);
+    if (binary) throw new Error(`Binary file cannot be compared: ${binary.name}`);
     const units = s.buffers.reduce((n, b) => n + b.rope.length, 0);
     const tooLarge = s.buffers.find(b => b.rope.length > A.limits.chars || Ed.lineCountB(b) > A.limits.lines + 1);
     if (tooLarge) throw new Error(`Comparison size limit exceeded: ${tooLarge.name}`);
@@ -283,6 +292,7 @@ async function open(inputs: SideDiffInput[], options: { focus?: number; conflict
   const focus = options.focus ?? 0;
   if ((inputs.length !== 2 && inputs.length !== 3) || !Number.isInteger(focus) || focus < 0 || focus >= inputs.length) return fail('Expected two or three comparison panes');
   Ed.tabs.requireIdle(f);
+  requireSingleCursor(f.sel);
   for (const input of inputs) {
     if ('buffer' in input && !E.buffers.includes(input.buffer)) fail('Cannot compare a killed buffer');
     if ('text' in input) validateText(input.text, input.name);
@@ -307,6 +317,7 @@ async function open(inputs: SideDiffInput[], options: { focus?: number; conflict
     // No tab is created until the first result is valid. A concurrent edit can invalidate that result.
     await refresh(s);
     assertUnchanged(f, tab);
+    requireSingleCursor(f.sel);
     if (s.error || !s.projection || !fresh(s)) fail(s.error || 'A buffer changed while opening the comparison');
     for (const [i, b] of buffers.entries()) {
       panes.set(windows[i], { session: s, column: i });
@@ -359,11 +370,34 @@ function navigate(direction: number, count: SchemeValue) {
   Ed.message(`Change ${index + 1} of ${changes.length}`);
   return false;
 }
+/* File buffers keep the destination's format. Uniform CRLF lives as LF in the rope;
+   for mixed endings, keep the replaced lines' terminators and inherit a neighbour for additions. */
+function fileMergeText(b: EdBuffer, at: number, end: number, text: string) {
+  const format = b.fileFormat;
+  if (!format) return text;
+  if (format.encoding === 'latin-1' && /[^\u0000-\u00ff]/.test(text))
+    return fail('This hunk contains characters that cannot be saved as Latin-1');
+  if (format.eol === 'crlf') return text.replace(/\r\n/g, '\n');
+  if (!text.includes('\n')) return text;
+  const t = b.rope, before = at ? t.lastIndexOf('\n', at - 1) : -1;
+  const after = t.indexOf('\n', end);
+  let old = at, crlf = (after >= 0 ? t.charCodeAt(after - 1) : before >= 0 ? t.charCodeAt(before - 1) : 0) === 13;
+  return text.replace(/\r?\n/g, () => {
+    if (old < end) {
+      const next = t.indexOf('\n', old);
+      if (next >= 0 && next < end) { crlf = t.charCodeAt(next - 1) === 13; old = next + 1; }
+      else old = end;
+    }
+    return crlf ? '\r\n' : '\n';
+  });
+}
 function apply(s: Session, target: number, ops: EdEditOp[]) {
   if (!ops.length) return fail('No change at point or in the region');
+  const b = s.buffers[target];
+  requireSingleCursor(s.windows[target]);
+  for (const op of ops) op[2] = fileMergeText(b, op[0], op[0] + Number(op[1]), op[2]);
   if (ops.length > 4096 || ops.reduce((n, op) => n + Number(op[1]) + op[2].length, 0) > 3 * 1024 * 1024)
     return fail('Selected changes exceed the undo limit; merge smaller hunks');
-  const b = s.buffers[target];
   Ed.checkRO(b);
   // Descending disjoint ranges keep coordinates valid, as one normal undo transaction.
   Ed.applyBackgroundEdits(b, ops.reverse());
@@ -420,7 +454,10 @@ CMD('diff-buffer-with-file', '', '&optional BUFFER', 'Compare the buffer with a 
     if (reply.error) return fail(reply.error.report);
     if (typeof reply.value !== 'string') return fail('Daemon did not return a disk snapshot');
     text = reply.value;
-  } else text = localText(b.file);
+  } else {
+    const disk = readLocal(b.file, MAX_BYTES);
+    text = typeof disk === 'string' ? disk : disk?.text ?? null;
+  }
   assertUnchanged(f, tab);
   if (text === null) return fail(`File does not exist: ${b.file}`);
   await open([{ name: `${b.name} on disk`, text }, { buffer: b }], { focus: 1 });
@@ -472,6 +509,10 @@ for (const [key, suffix] of [['] c', 'next-change'], ['[ c', 'previous-change']]
   Ed.defineKey(normalMap, key, intern(`diff-${suffix}`));
   L.put(intern(`diff-${suffix}`), 'evil-repeat', intern('abort'));
 }
+for (const name of ['diff-files', 'diff-buffers', 'diff-buffer-with-file', 'evil-diffsplit', 'diff-next-change',
+  'diff-previous-change', 'diff-take-change', 'diff-push-change', 'diff-take-ours', 'diff-take-theirs',
+  'diff-take-both', 'diff-close', 'diff-toggle-ignore-whitespace', 'diff-toggle-ignore-case'])
+  L.put(intern(name), 'multiple-cursors', intern('once'));
 Ed.host.page.addStyle('edwin-side-diff', `
 .edwin-frame .text.diff-pane { overflow-wrap: normal; }
 .edwin-frame .text.diff-pane .ln { min-height: 1.5em; }
@@ -482,7 +523,7 @@ Ed.host.page.addStyle('edwin-side-diff', `
 .edwin-frame .text.diff-pane .diff-word:not(.rg):not(.cur) { background: rgb(181 128 25 / 0.5); }
 .edwin-frame .win:has(.diff-pane) .modeline { flex-wrap: nowrap; overflow: hidden; }
 `);
-globalThis.EdSideDiff = { open, openFiles, prepare, viewport, scroll, active: w => !!pane(w),
+globalThis.EdSideDiff = { open, openFiles, readLocal, prepare, viewport, scroll, active: w => !!pane(w),
   keys: b => {
     if (E.mini || E.sel?.buffer !== b || !pane(E.sel)) return null;
     const state = EvilCore.stateOf(b);

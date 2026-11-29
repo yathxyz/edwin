@@ -11,6 +11,7 @@ interface SideDiffViewport {
 interface SideDiffApi {
   open(inputs: SideDiffInput[], options?: { focus?: number; conflicts?: SideDiffConflict[] }): Promise<EdBuffer[]>;
   openFiles(left: string, right: string, readOnly?: boolean): Promise<EdBuffer[]>;
+  readLocal(path: string, maxBytes: number, followLinks?: boolean): EdDecodedFile | string | null;
   prepare(selected: EdWindow, point: number, rows: number): void;
   viewport(window: EdWindow, rows: number): SideDiffViewport | null;
   active(window: EdWindow): boolean;

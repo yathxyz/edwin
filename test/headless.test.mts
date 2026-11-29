@@ -368,6 +368,64 @@ test('Scheme: define a command, bind it, run it from a key', async () => {
   await ed.type('gS'); assert.equal(ed.text(), 'ONE TWO');
 });
 
+test('M-x eval-buffer and the Scheme evaluation key evaluate the buffer once', async () => {
+  await fresh('scm');
+  ed.E.current.text = '(set! cursor-eval-runs (+ cursor-eval-runs 1))\n;; second cursor\n';
+  ed.eval('(define cursor-eval-runs 0) (evil-emacs-state) (goto-char 1) (add-cursor (point-max))');
+  try {
+    await ed.keys('M-x'); await ed.type('eval-buffer\n');
+    assert.equal(ed.eval('cursor-eval-runs'), 1);
+    await ed.keys('C-c C-b');
+    assert.equal(ed.eval('cursor-eval-runs'), 2);
+    assert.equal(ed.L.arr(ed.eval('(cursors)')).length, 2);
+  } finally {
+    ed.eval('(evil-normal-state)');
+  }
+});
+
+test('C-w r rotates window points once when two windows show the same buffer', async () => {
+  await fresh();
+  const b = ed.E.current, main = ed.E.sel;
+  b.text = 'abcdef'; b.pt = 0;
+  const other = ed.Ed.splitWindow(main, 'below');
+  other.pt = 2;
+  try {
+    ed.eval('(add-cursor 5)');
+    await ed.keys('C-w r');
+    assert.equal(ed.E.sel, main);
+    assert.deepEqual([b.pt, other.pt], [2, 0]);
+    assert.equal(ed.L.arr(ed.eval('(cursors)')).length, 2);
+  } finally {
+    ed.Ed.deleteOtherWindows(main);
+  }
+});
+
+test('line numbers cycle once even when called through a command alias', async () => {
+  await fresh();
+  ed.E.current.text = 'abc';
+  const previous = ed.L.get('display-line-numbers');
+  try {
+    ed.eval("(define cursor-test-cycle-line-numbers cycle-line-numbers) (set! display-line-numbers 'relative) (goto-char 1) (add-cursor 3)");
+    await ed.keys('SPC t n');
+    assert.equal(ed.L.get('display-line-numbers'), true);
+    await ed.keys('<cmd:cursor-test-cycle-line-numbers>');
+    assert.equal(ed.L.get('display-line-numbers'), false);
+  } finally {
+    ed.L.set('display-line-numbers', previous);
+  }
+});
+
+test('Org global folding advances only one step with multiple cursors', async () => {
+  await fresh('org');
+  const b = ed.E.current;
+  b.text = '* First\nbody\n* Second\nbody\n';
+  ed.eval(`(goto-char 1) (add-cursor ${b.text.indexOf('* Second') + 1})`);
+  await ed.keys('S-TAB S-TAB');
+  assert.equal(ed.Ed.getBufferFolds(b).length, 2, 'the second key hides entry bodies, not shows all');
+  await ed.keys('S-TAB');
+  assert.deepEqual(ed.Ed.getBufferFolds(b), []);
+});
+
 test('saving writes the file store', async () => {
   await fresh();
   await ed.type('isaved text'); await ed.keys('ESC');
@@ -506,4 +564,40 @@ test('local-set-key binds in the current major mode’s keymap', async () => {
   await fresh('scm');
   await ed.type('ione'); await ed.keys('ESC'); await ed.keys('C-c z');
   assert.equal(ed.text(), 'one', 'another major mode keeps its own keys');
+});
+
+test('Emacs and Evil kill insertions trim an already oversized ring', async () => {
+  await fresh();
+  ed.eval('(insert "yanked")');
+  const older = Array.from({ length: 64 }, (_, i) => `kill ${i}`);
+  for (const [command, latest] of [
+    ['(kill-new "new kill")', 'new kill'],
+    ['(evil--yank 1 7 \'char #f)', 'yanked'],
+    ['(evil-set-register #\\" "unnamed")', 'unnamed'],
+  ]) {
+    ed.E.killRing = older.slice();
+    ed.eval(command);
+    assert.deepEqual(ed.E.killRing, [latest, ...older.slice(0, 59)], command);
+  }
+});
+
+test('clipboard pastes bound the ring at every cursor without writing to the clipboard', async () => {
+  await fresh();
+  ed.eval('(insert "abc\\ndef") (goto-char 2) (evil-emacs-state) (add-cursor 6)');
+  const older = Array.from({ length: 64 }, (_, i) => `kill ${i}`);
+  ed.E.killRing = older.slice();
+  ed.host.clipboard = 'clipboard unchanged';
+
+  for (const text of ['<first>', '<second>']) {
+    ed.E.pasteText = text;
+    ed.Ed.feedKey('<cmd:clipboard-yank>');
+    await ed.Ed.whenIdle();
+  }
+  assert.equal(ed.text(), 'a<first><second>bc\nd<first><second>ef');
+  assert.deepEqual(ed.E.killRing, ['<second>', '<first>', ...older.slice(0, 58)]);
+  assert.equal(ed.host.clipboard, 'clipboard unchanged');
+
+  // The 61st entry wraps to the latest only if each cursor's ring was trimmed.
+  await ed.keys('C-u 6 1 C-y');
+  assert.equal(ed.text(), 'a<first><second><second>bc\nd<first><second><second>ef');
 });

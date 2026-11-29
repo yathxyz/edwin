@@ -1,6 +1,6 @@
 [package]
 name = "edwin"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "Edwin on the desktop: the Edwin core on embedded V8, drawn as a model frame in a terminal (DT1) or a window (DT2)"
 license = "MIT"
@@ -17,7 +17,7 @@ path = "src/main.rs"
 default = ["gui"]
 # The window (DT2). Without it the binary is the terminal program alone, with no graphics libraries.
 gui = [
-    "dep:winit", "dep:wgpu", "dep:cosmic-text", "dep:arboard", "dep:serde", "dep:serde_json",
+    "dep:winit", "dep:wgpu", "dep:cosmic-text", "dep:arboard",
     "dep:bytemuck", "dep:pollster", "dep:unicode-width", "dep:wl-clipboard-rs", "dep:x11rb",
     "windows-sys/Win32_UI_WindowsAndMessaging", "windows-sys/Win32_System_DataExchange",
     "windows-sys/Win32_System_Memory",
@@ -29,8 +29,10 @@ winit = { version = "0.30", optional = true }
 wgpu = { version = "30", optional = true }
 cosmic-text = { version = "0.19", optional = true }
 arboard = { version = "3", optional = true, default-features = false, features = ["wayland-data-control"] }
-serde = { version = "1", optional = true, features = ["derive"] }
-serde_json = { version = "1", optional = true }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
 bytemuck = { version = "1", optional = true, features = ["derive"] }
 pollster = { version = "0.4", optional = true }
 unicode-width = { version = "0.2", optional = true }
@@ -55,6 +57,10 @@ x11rb = "0.13"
 
 [build-dependencies]
 v8 = "=130.0.1"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
 
 [target.'cfg(unix)'.build-dependencies]
 libc = "0.2"

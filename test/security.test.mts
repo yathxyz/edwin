@@ -133,7 +133,7 @@ test('visit-id: the board\'s file opener learns the canonical id and whether edw
   fs.writeFileSync(path.join(home, '.ssh', 'config'), 'Host x\n');
   fs.writeFileSync(path.join(dir.dirs.notes, 'vi.md'), '# vi\n');
   fs.symlinkSync(path.join(dir.dirs.notes, 'vi.md'), path.join(home, 'vi-link.md'));
-  fs.writeFileSync(path.join(home, 'bin.dat'), Buffer.from([0xff, 0xfe, 0x00, 0x80]));
+  fs.writeFileSync(path.join(home, 'bin.dat'), Buffer.from([0, 0xff, 0x81, 0x80]));
   const outside = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'edwind-visit-')));
   fs.writeFileSync(path.join(outside, 'ro.md'), 'ro\n');
   const visit = (p: string) => c.call('visit-id', [p]);
@@ -142,10 +142,10 @@ test('visit-id: the board\'s file opener learns the canonical id and whether edw
     assert.deepEqual((await visit('~/vi-link.md')).value, { buf: 'vi.md', readOnly: false }, 'a symlink and its target are one buffer');
     assert.deepEqual((await visit(path.join(outside, 'ro.md'))).value, { buf: pathToId(path.join(outside, 'ro.md')), readOnly: 'outside the writable paths' });
     assert.equal((await visit('~/.ssh/config')).code, 'refused_path');
-    assert.equal((await visit('~/bin.dat')).code, 'not_text');
+    assert.deepEqual((await visit('~/bin.dat')).value, { buf: '~/bin.dat', readOnly: 'Binary file (read-only)' });
     assert.equal((await visit('~/nothing-here.md')).code, 'no_buffer');
     fs.mkdirSync(path.join(home, 'vdir'));
-    assert.equal((await visit('~/vdir')).code, 'not_text', 'a directory is not a page');
+    assert.equal((await visit('~/vdir')).code, 'bad_request', 'a directory is not a page');
     assert.equal((await visit('../x.md')).code, 'bad_id');
     const listed: string[] = (await c.call('buffer-list')).value.map((b: Msg) => b.id);
     assert.ok(!listed.includes('vi.md') && !listed.some(id => id.endsWith('ro.md')), 'nothing was loaded');

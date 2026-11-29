@@ -77,6 +77,41 @@ test('an empty destination takes a non-newline line and a snapshot cannot be pus
   await keys('C-c C-q');
 });
 
+test('comparison commands refuse extra cursors without changing either pane', async () => {
+  const a = buffer('cursors-left', 'start\nleft value\nend\n');
+  const b = buffer('cursors-right', 'start\nright value\nend\n');
+  await sideDiff.open([{ buffer: a }, { buffer: b }]);
+  await keys('] c');
+  const pos = a.pt, otherPoint = a.text.indexOf('end') + 1;
+  L.call('add-cursor', [otherPoint]);
+  await keys('C-c C-o');
+  assert.match(E.echo, /require one cursor/);
+  assert.equal(a.pt, pos);
+  assert.equal(a.text, 'start\nleft value\nend\n');
+  await keys('d o');
+  assert.match(E.echo, /require one cursor/);
+  assert.equal(a.text, 'start\nleft value\nend\n');
+  L.call('remove-cursor', [otherPoint]);
+  const [left, right] = Ed.leaves(frame.wroot);
+  Ed.selectWindow(right);
+  L.call('add-cursor', [b.text.indexOf('end') + 1]);
+  Ed.selectWindow(left);
+  await keys('C-c C-d');
+  assert.match(E.echo, /require one cursor/);
+  assert.equal(b.text, 'start\nright value\nend\n');
+  await keys('C-c C-q');
+});
+
+test('taking a hunk in a mixed-ending file preserves the destination terminators', async () => {
+  const a = buffer('mixed-left', 'start\nleft value\r\nend\n');
+  a.fileFormat = { encoding: 'utf-8', eol: 'lf', bom: false, binary: false };
+  const b = buffer('mixed-right', 'start\nright value\nend\n');
+  await sideDiff.open([{ buffer: a }, { buffer: b }]);
+  await keys('] c d o');
+  assert.equal(a.text, 'start\nright value\r\nend\n');
+  await keys('C-c C-q');
+});
+
 test('three panes follow a shared result, and conflict resolution is ordinary undo', async () => {
   const text = 'before\n<<<<<<< ours\nkeep ours\n=======\nuse theirs\n>>>>>>> theirs\nafter\n';
   const b = buffer('conflicted', text);

@@ -26,7 +26,38 @@ nix flake check -L          # the suites below, the type check (edwin-typecheck)
 See [performance measurements](docs/performance.md) for the private text, redisplay, startup and replication benchmarks, baseline distributions and trade-offs.
 See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revisioned edits, and multicore benchmarks.
 
-Native desktop Edwin can load trusted C and Rust modules at runtime. See [native modules](docs/modules.md).
+Standalone desktop Edwin installs modules by name: `M-x module-install RET edwin-example RET` or
+`edwin --module-install edwin-example`. Review the URL, version and SHA-256 before approving. Modules run
+with your rights. For fetched metadata, the index over HTTPS is the trust root: a compromised index can
+authorize different code. The hash checks agreement with the index, not safety. See [modules](docs/modules.md)
+for updates, removal, index configuration and loading hand-placed C, Rust or Scheme modules.
+
+## Multiple cursors
+
+The same keys work in Emacs and Evil. The solid cursor is the main one; the mode line counts
+the cursors in that window. Other windows on the same buffer have separate cursors.
+
+| Key | Action |
+| --- | --- |
+| `C-c m n` / `C-c m p` | Add a cursor on the next / previous line at the same column |
+| `C-c m f` / `C-c m b` | Select the next / previous occurrence of the word or active selection |
+| `C-c m a` | Select every occurrence |
+| `C-c m s` | Skip the current occurrence and select the next |
+| `C-c m l` | Add a cursor on each line of the active region |
+| `Alt`+left-click | Add or remove a secondary cursor at the clicked position |
+| `C-g` or Evil Normal `Esc` | Keep just the main cursor |
+
+Editing commands run at each cursor. Kills and unnamed Vim register contents are kept per
+cursor, so yanking puts each cursor's own text back. One undo reverts the whole edit and restores
+the cursor set. In Evil, occurrence selections open characterwise Visual state, and insert
+sessions and `.` repeat work across the set.
+Each cursor computes its edit against the same text. Overlapping deletions remove their union;
+nonrectangular unions of Visual blocks keep their individual rectangles so no extra text is selected.
+
+Scheme: `(cursors)` returns `(point mark active main)` entries, main first, with one-based
+positions. Use `(add-cursor point [mark])`, `(remove-cursor point)`, or `(for-each-cursor thunk)`.
+A custom command that acts on the editor rather than at point can set its `multiple-cursors`
+procedure property to the symbol `once`.
 
 ## Tabs and saved layouts
 
@@ -93,6 +124,8 @@ An active selection applies the command to every hunk intersecting it; use the `
 in Evil visual state. A merge is one ordinary undo step in the destination buffer. Snapshots
 from disk, history, a revision, or the index are read-only. In a three-pane conflict only the
 centre result is writable; save it normally after resolving the marker blocks.
+Navigation and merging require a single cursor. Hunks use the destination file's encoding and
+line endings; a hunk that cannot be represented in a Latin-1 destination is refused.
 
 On the desktop, `M-x vc-status` and `M-x vc-log` show local Git or Jujutsu file rows. On a file
 row, `d` or `RET` compares it with the indicated source; in status, `i` compares with the Git
@@ -106,8 +139,8 @@ comparison. Set `diff-ignore-whitespace` or `diff-ignore-case` in Scheme to defa
 hunk with `(START END)` for each pane, using one-based buffer positions and exclusive ends.
 
 Edits trigger a debounced re-diff. Large comparisons use a worker; a pane over 8 Mi UTF-16
-code units or 400,000 lines, or a diff over the work limit, is refused. Binary (NUL-containing
-or non-UTF-8) files aren't supported. `/ssh:` file entry points report that they cannot read
+code units or 400,000 lines, or a diff over the work limit, is refused. Binary files aren't
+supported. `/ssh:` file entry points report that they cannot read
 those paths; already-open text buffers can be compared without another file read.
 
 ## Pickers and startup
@@ -148,15 +181,36 @@ to start in scratch instead.
 A restored session takes precedence over the start screen. Recent projects use the same per-project
 tab setting as `SPC p p`.
 
+`edwin .` and `edwin DIR` open a Dired listing. The same works in a native window with
+`edwin -g DIR`, and in a daemon client with `edwinclient DIR` or `edwinclient -c DIR`.
+`RET` opens the entry at point, `-` or `^` goes up, and `f` prompts for a filter (enter an
+empty filter to clear it). `+` creates a directory; `d` marks entries for deletion and `x`
+asks before deleting them. `find-file` starts in the listed directory. The palette's file
+source and project search also start there unless a project root is configured.
+
+## File encodings
+
+Edwin recognizes UTF-8 and UTF-8/UTF-16 byte-order marks. Otherwise it opens malformed
+UTF-8 as Latin-1, one character per byte. It writes back the buffer's encoding, BOM, and
+line endings; mixed LF/CRLF endings are kept verbatim. Non-default encodings appear in the
+mode line. NUL-containing data and recognized binary formats open read-only in a byte view.
+`M-x revert-buffer-with-coding-system` rereads the file with a chosen encoding;
+`M-x set-buffer-file-coding-system` changes the next save. Choices are `utf-8`, `utf-8-bom`,
+`utf-16le`, `utf-16be`, and `latin-1`. The UTF-16 save choices write a BOM. Saving as Latin-1
+refuses characters outside that encoding instead of replacing them.
+
+On Linux the desktop editor and the SSH file backend preserve non-UTF-8 path bytes. The Node
+daemon skips names its filesystem authorization cannot represent and notes the omission in listings.
+Malformed subprocess output and clipboard text are decoded with replacement and a notice.
+
 ## Editing files over SSH
 
 In desktop Edwin, use `C-x C-f`, `SPC f f` or `:e` with `/ssh:host:/absolute/path` or
 `/ssh:user@host#2222:/absolute/path`. You can also pass the name to `edwin -nw`. This opens a file in
-your local editor; it does not require edwind on the other host. A path ending in `/` opens Dired, and
-`C-x C-f` offers names from the remote directory. To replace a prefilled local directory in that prompt,
-clear it or type a second `/` before `ssh:`. `SPC p g` searches the remote directory tree from a remote
-buffer (saved text, Python regular expressions); `SPC p f` completes remote filenames. Edwin has no
-compile command.
+your local editor; it does not require edwind on the other host. A directory opens Dired with
+or without a trailing slash. `C-x C-f` offers names from the remote directory. To replace a prefilled
+local directory in that prompt, clear it or type a second `/` before `ssh:`. `SPC p g` searches the
+remote directory tree (saved text, Python regular expressions); `SPC p f` completes remote filenames.
 
 Edwin uses the system OpenSSH client (`ssh.exe` on Windows) and the user's SSH config and agent.
 The remote system needs a POSIX login shell and `python3` (3.8 or later). Edwin sends a helper with
@@ -171,8 +225,8 @@ the same `EDWIN_SSH`/`ssh.exe` route without multiplexing because Microsoft Open
 provide it. The file client is not available to browser frames or a client attached to a remote edwind.
 
 Reads show progress and `C-g` cancels the wait and stops the local SSH process. Remote project
-search stops on channel close and has a 30-second server-side deadline. File text is UTF-8, up to
-64 MiB of SSH output per read. `C-x C-s` or `:w` stages writes privately, preserves the target's owner,
+search stops on channel close and has a 30-second server-side deadline. A read is limited to
+64 MiB of SSH output. `C-x C-s` or `:w` stages writes privately, preserves the target's owner,
 group, mode and access metadata or refuses the save, and syncs the replacement before reporting it
 saved. If the file changed or vanished, Edwin asks before replacing it; `M-x remote-check-file`
 checks without writing. Edwin saves to the same directory serialize. New files never overwrite a

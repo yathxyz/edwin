@@ -87,6 +87,7 @@ function activate(f: EdFrameState, index: number) {
     const w = f.sel, b = w.buffer;
     b.pt = Math.min(w.pt, b.rope.length);
     E.current = f.mini ? f.minibuf : b;
+    globalThis.EdCursors?.activate(w);
     E.isearch = null;
     E.goalCol = null;
     if (useProjects()) setProject(f.tab);
@@ -97,13 +98,15 @@ function activate(f: EdFrameState, index: number) {
 function select(index: number, f = frame()) {
   if (index === f.tabIndex) return;
   requireIdle(f);
-  if (f.sel) f.sel.pt = f.sel.buffer.pt;
+  if (f.sel) { f.sel.pt = f.sel.buffer.pt; if (f === frame()) globalThis.EdCursors?.park(f.sel); }
   rememberProject(f.tab);
   activate(f, index);
 }
 function replace(f: EdFrameState, tabs: EdTab[], selected: number) {
   requireIdle(f);
   const old = f.tabs;
+  for (const tab of old) for (const w of Ed.leaves(tab.wroot)) globalThis.EdCursors?.discard(w);
+  for (const { tab } of f.closedTabs) for (const w of Ed.leaves(tab.wroot)) globalThis.EdCursors?.discard(w);
   f.tabs = tabs;
   f.closedTabs = [];
   activate(f, selected);
@@ -142,12 +145,17 @@ function close(index: number) {
   requireIdle(f);
   if (f.tabs.length === 1) signal('user-error', 'Cannot close the sole tab');
   const active = f.tab;
-  if (index === f.tabIndex && f.sel) { f.sel.pt = f.sel.buffer.pt; rememberProject(active); }
+  if (index === f.tabIndex && f.sel) {
+    f.sel.pt = f.sel.buffer.pt; if (f === frame()) globalThis.EdCursors?.park(f.sel);
+    rememberProject(f.tab);
+  }
   const [tab] = f.tabs.splice(index, 1);
   const temporary = transient.get(tab);
   if (temporary) transient.delete(tab);
   else f.closedTabs.push({ tab, index });
   const evicted = f.closedTabs.length > 20 && f.closedTabs.shift();
+  if (evicted) for (const w of Ed.leaves(evicted.tab.wroot)) globalThis.EdCursors?.discard(w);
+  if (temporary) for (const w of Ed.leaves(tab.wroot)) globalThis.EdCursors?.discard(w);
   const previous = temporary ? f.tabs.indexOf(temporary.previous) : -1;
   if (tab === active) activate(f, previous < 0 ? Math.min(index, f.tabs.length - 1) : previous);
   else { f.tabIndex = f.tabs.indexOf(active); Ed.scheduleRender(); }

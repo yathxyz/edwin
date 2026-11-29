@@ -1,8 +1,80 @@
-# Native modules
+# Modules
 
-A native module is a shared library that runs **with Edwin's full rights**. Load only code and dependencies you trust. Edwin opens an explicitly named filesystem path or a candidate on `load-path`; it does not fetch libraries. The OS still loads the library's dependencies and can run its constructors before Edwin checks the ABI.
+Modules run **with Edwin's full rights**. Install and load only code, indexes and dependencies you trust.
+Native libraries can also run OS constructors before Edwin checks their ABI.
 
-## Build and load
+## Install by name
+
+In standalone desktop Edwin, `M-x module-install RET edwin-example RET` looks up the first-party example.
+Read the approval buffer and type `yes` to download it. Installing only writes files; it does not load or
+execute the module. Use `(require 'edwin-example)` and then `(edwin-example-hello)` to try it.
+
+| Editor command | Scheme form | Shell command |
+| --- | --- | --- |
+| `module-install` | `(module-install "edwin-example")` | `edwin --module-install edwin-example` |
+| `module-update` | `(module-update "edwin-example")` | `edwin --module-update edwin-example [VERSION]` |
+| `module-remove` | `(module-remove "edwin-example")` | `edwin --module-remove edwin-example` |
+| `module-list` | `(module-list)` | `edwin --module-list` |
+| `module-index-update` | `(module-index-update)` | `edwin --module-index-update` |
+
+Use Scheme forms from an open editor frame, for example with `M-:`. The CLI reads approval from stdin.
+An installation requires a `yes` after Edwin shows the name, version, SHA-256, source origin, full URL
+and index provenance. Updating also shows the installed version and hash. Use `PageUp` and `PageDown`
+to review long approval text without closing the prompt, or `C-g` to cancel the prompt or a download.
+Module management is unavailable in edwind, the browser and attached frames.
+
+The [bundled index](../modules/index.json) is embedded in Edwin. `module-index-update` explicitly fetches
+a replacement from [one fixed HTTPS URL](https://raw.githubusercontent.com/yathxyz/edwin/main/modules/index.json)
+and keeps that copy locally. Approvals distinguish the embedded index from the refreshed copy and show
+the refresh URL and UTC fetch date when known. Edwin never checks in the background. `module-list` reads
+only the local index and installed records. For additional indexes in the editor, set their URLs in `init.scm`:
+
+```scheme
+(set! module-index-urls '("https://modules.example.org/index.json"))
+```
+
+The management CLI does not run `init.scm`. For CLI install and update, set additional indexes in
+`module-indexes.json` beside `init.scm` (normally `~/.config/edwin/module-indexes.json`), as a JSON array.
+Edwin reads it with the same text encoding detection as other local files:
+
+```json
+["https://modules.example.org/index.json"]
+```
+
+Names from the embedded official index and any cached official refresh remain reserved when the
+official index drops them. Additional indexes are consulted in order only for unreserved names.
+Updates look up the original index, which must still be configured and allowed to supply the name.
+An implicit update requires strictly higher SemVer precedence. To select a lower or otherwise unordered
+release, give its exact version explicitly, for example `(module-update "edwin-example" "1.0.0")`.
+The target must be either an already retained local version or the
+version now offered by its index. A retained version is reactivated locally without a download.
+Publish changed bytes under a new version, not a new hash for the same version.
+
+Edwin runs `curl` from `PATH`, without a shell or curl config; download commands fail if it is absent.
+All downloads use HTTPS and refuse redirects. The index over HTTPS is the trust root for fetched
+metadata: a compromised index can supply both a different URL and a new hash. Edwin checks SHA-256
+against the exact downloaded bytes before extraction. **The hash proves that the index and the download
+agree, not that the module is safe.**
+
+The index maps lowercase module names to objects with `description`, `source`, `version` and lowercase
+`sha256` fields. The source URL path ends in `.scm`, `.so`, `.dll` or `.tar`. Single files install as
+`NAME.EXT`. An archive must be an uncompressed POSIX USTAR (for example `tar --format=ustar -cf module.tar
+NAME.scm support`); place `NAME.scm` or the platform's `NAME.so` / `NAME.dll` at the top level. Archive
+members use portable relative ASCII paths, without dot components, links, special files or aliases. The
+limits are 256 KiB and 1,024 entries per index, 64 MiB per module download, and 4,096 archive paths and
+64 MiB of regular file data when unpacking. The installer stages and validates the whole version before
+publishing it.
+
+Managed versions live under `$XDG_DATA_HOME/edwin/managed-modules` (default
+`~/.local/share/edwin/managed-modules`, or `%LOCALAPPDATA%\edwin\managed-modules` on Windows).
+`require` searches the usual hand-placed `load-path` first, then the active managed version. Updates keep
+previous managed versions on disk; `module-remove` removes all managed versions of that name, not anything
+on `load-path`. Restart Edwin to use a new version if the feature has already been loaded.
+On Unix, Edwin flushes staged files and directories before publication and makes the version durable
+before changing the active pointer. Managed-store changes are unavailable on Windows because Edwin
+cannot guarantee durable directory publication there. Listing and hand-placed loading still work.
+
+## Build and load native libraries by hand
 
 Use the single [edwin-module.h](../native/include/edwin-module.h) header (`include/edwin-module.h` in the packaged desktop). Export `EDWIN_MODULE_VERSION` and `edwin_module_init(edwin_env *)`. The module must check the table size and version **inside init**, with `EDWIN_ENV_HAS(env, last_field_used)`, before using the table. Register primitives with `define_primitive` and return zero on success. Names and docstrings are UTF-8. Prefix primitive names to avoid replacing other Scheme bindings.
 
@@ -35,7 +107,7 @@ In Scheme (use `.dll` on Windows):
 (example-rust-counter-next counter)
 ```
 
-Module paths must be valid UTF-8. `load-module` uses the named path, relative to Edwin's working directory or absolute; `~/` expands to home. `require` searches directories in order, trying `FEATURE.scm` before `FEATURE.so` (Linux) or `FEATURE.dll` (Windows) in each. A Scheme file must call `provide`; a successful native load through `require` provides the requested feature automatically. An explicit filename ending in `.so`, `.dll` or `.dylib` selects native loading, not the Scheme reader. `.dylib` is the macOS suffix; Edwin has no macOS module host. Successfully resolved paths are initialized once per Scheme runtime; symlink aliases share that path. A failed load at a resolved path is not retried until restart. Libraries are not unloaded or hot-reloaded.
+`load-module` uses the named path, relative to Edwin's working directory or absolute; `~/` expands to home. Module paths preserve their filesystem spelling, including non-UTF-8 bytes on Unix. `require` searches directories in order, trying `FEATURE.scm` before `FEATURE.so` (Linux) or `FEATURE.dll` (Windows) in each. A Scheme file must call `provide`; a successful native load through `require` provides the requested feature automatically. An explicit filename ending in `.so`, `.dll` or `.dylib` selects native loading, not the Scheme reader. `.dylib` is the macOS suffix; Edwin has no macOS module host. Successfully resolved paths are initialized once per Scheme runtime; symlink aliases share that path. A failed load at a resolved path is not retried until restart. Libraries are not unloaded or hot-reloaded.
 
 A registered primitive is a regular Scheme procedure: function-name completion, `describe-function` and `procedure-documentation` see it. It is not an interactive command by itself; wrap it in `define-command` for `M-x` or a key binding.
 
