@@ -45,35 +45,38 @@ impl Display {
             skipped(test, "needs Xvfb, xdotool and xprop");
             return None;
         }
-        // A display number of this process's own, one per test.
-        let n = 300 + (std::process::id() % 200) * 10 + test.len() as u32 % 10;
-        let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{n}"));
+        // Let Xvfb choose an unused display and publish its number only when ready.
+        let dir = workdir(&format!("{test}-xvfb"));
+        let selected = dir.join("display");
+        let log = dir.join("stderr");
         let xvfb = Command::new("Xvfb")
-            .args([
-                &format!(":{n}"),
-                "-screen",
-                "0",
-                "1920x1200x24",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let d = Display {
-            name: format!(":{n}"),
-            xvfb,
+            .args(["-displayfd", "1", "-screen", "0", "1920x1200x24", "-nolisten", "tcp"])
+            .stdout(std::fs::File::create(&selected).unwrap())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn();
+        let xvfb = match xvfb {
+            Ok(child) => child,
+            Err(err) => {
+                skipped(test, &format!("cannot launch Xvfb: {err}"));
+                return None;
+            }
         };
+        let mut d = Display { name: String::new(), xvfb };
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists() {
-            if Instant::now() > deadline {
-                skipped(test, "Xvfb did not start");
+        loop {
+            if let Ok(value) = std::fs::read_to_string(&selected) {
+                if let Some(n) = value.strip_suffix('\n').and_then(|s| s.parse::<u32>().ok()) {
+                    d.name = format!(":{n}");
+                    return Some(d);
+                }
+            }
+            if d.xvfb.try_wait().unwrap().is_some() || Instant::now() > deadline {
+                let stderr = std::fs::read_to_string(&log).unwrap_or_default();
+                skipped(test, &format!("Xvfb did not start: {stderr}"));
                 return None;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        Some(d)
     }
 
     fn xdo(&self, args: &[&str]) -> String {
