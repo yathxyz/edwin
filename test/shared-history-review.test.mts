@@ -1,0 +1,215 @@
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import vm from 'node:vm';
+import { FILES, coreSource, createHost, type Edwin } from './headless.mts';
+import type { FakeSocket, Msg } from './edit-client.mts';
+import type { EditOp, OTModule } from './ot-sim.mts';
+
+const OT = createRequire(import.meta.url)('../src/ot.ts') as OTModule;
+type Edit = { base: number; seq: number; ops: EditOp[]; undo: { g: string | number; of?: string | number } };
+
+/* A real frame runtime on a scripted socket, so peer edits and acks can be sequenced exactly. */
+async function replica(t: TestContext, clock: { now(): number } = performance) {
+  const host = createHost({ configDir: null, workers: false });
+  const hooks: { edit?: (m: Edit) => void; turn?: () => void } = {};
+  const timer: typeof setTimeout = setTimeout;
+  const ctx = vm.createContext({
+    EdHost: host, console, performance: clock, queueMicrotask, clearTimeout, TextEncoder, TextDecoder,
+    setTimeout(f: () => void, ms: number) {
+      return timer(() => { if (ms === 0) hooks.turn?.(); f(); }, ms);
+    },
+  });
+  for (const name of FILES) {
+    const { text, filename } = coreSource(name);
+    vm.runInContext(text, ctx, { filename });
+  }
+  const { Ed, EdHistory: history } = ctx as { Ed: Edwin; EdHistory: Edwin };
+  Ed.boot({ host, served: true });
+  const id = 'replica.txt';
+  const edits: Edit[] = [], calls: string[] = [];
+  const entries: { ops: EditOp[]; len: number }[] = [];
+  let acked = 0, shadow = '';
+  const deliver = (m: Msg) => socket.onmessage!({ data: JSON.stringify(m) });
+  const socket: FakeSocket = {
+    onopen: null, onmessage: null, onclose: null, onerror: null,
+    close() { socket.onclose?.(); },
+    send(raw) {
+      const m = JSON.parse(raw);
+      if (m.t === 'hello') queueMicrotask(() => deliver({ t: 'welcome', proto: 1, boot: 'boot', imageEpoch: 'image', caps: {} }));
+      if (m.t === 'open') queueMicrotask(() => {
+        const ver = entries.length;
+        deliver({ t: 'snap', rid: m.rid, buf: id, ver, text: shadow, meta: { file: id, readOnly: false, locals: {} } });
+        deliver({ t: 'opened', rid: m.rid, buf: id, ver });
+      });
+      if (m.t === 'edit') { edits.push(m); hooks.edit?.(m); }
+      if (m.t === 'call') { calls.push(m.cmd); queueMicrotask(() => deliver({ t: 'result', rid: m.rid, value: false })); }
+    },
+  };
+  const start = Ed.sync.start({ cid: 'local', transport: () => socket });
+  t.after(() => Ed.sync.shutdown());
+  socket.onopen!();
+  await start;
+  const b = await Ed.sync.open(id);
+  const root = history.current(b);
+
+  function sequence(ops: EditOp[]) {
+    entries.push({ ops, len: shadow.length });
+    shadow = OT.apply(shadow, ops);
+    return entries.length;
+  }
+  function peer(ops: EditOp[]) {
+    deliver({ t: 'edits', buf: id, ver: sequence(ops), ops, by: { kind: 'cli', cid: 'peer' } });
+  }
+  function ack() {
+    const edit = edits[acked++];
+    assert.ok(edit, 'a client edit must be in flight');
+    const later = entries.slice(edit.base);
+    const op = later.length ? OT.rebase(edit.ops, later[0].len, later) : OT.fromOps(edit.ops, shadow.length);
+    deliver({ t: 'ack', buf: id, seq: edit.seq, ver: sequence(OT.toOps(op, shadow)) });
+    if (!b.inflight && !b.queue.length) assert.equal(b.text, shadow, 'settled frame matches the sequencer');
+  }
+  function append(text: string, sameGroup = false) {
+    if (!sameGroup) Ed.E.cmdSeq++;
+    Ed.applyOps(b, [[b.text.length, '', text]], 'local');
+  }
+  function advance(ver: number) {
+    while (entries.length < ver) peer([]);
+  }
+  return { Ed, b, root, history, edits, calls, hooks, socket, peer, ack, append, advance };
+}
+
+test('the first acknowledged version survives OT and rejects a partially trimmed group', async t => {
+  const { Ed, b, root, history, calls, edits, peer, ack, append, advance } = await replica(t);
+  append('a'); append('b', true);
+  assert.equal(await history.text(b, root), '', 'pending groups are already visible to undo');
+  peer([[0, '', 'r']]); ack(); ack();
+  assert.equal(b.text, 'rab');
+  assert.equal(edits[0].undo.g, edits[1].undo.g);
+  advance(10_001);
+  assert.equal(b.hist[0].ver, 2, 'the true start is exactly the retained floor');
+  assert.equal(await history.text(b, root), 'r');
+
+  advance(10_002);
+  assert.equal(b.hist[0].ver, 3, 'the tail of the same group is still retained');
+  await assert.rejects(history.checkout(b, root), /older than the retained replica history/);
+  Ed.undoStep(b);
+  assert.deepEqual(calls, ['undo'], 'plain undo hands an incomplete group to the daemon');
+  assert.equal(edits.length, 2);
+  assert.equal(b.text, 'rab');
+});
+
+test('checkout succeeds while a rebased normal group is still fully retained', async t => {
+  const { b, root, history, peer, ack, append, advance } = await replica(t);
+  append('a');
+  peer([[0, '', 'r']]); ack();
+  advance(10_001);
+  await history.checkout(b, root);
+  assert.equal(b.text, 'r');
+  assert.equal(history.current(b), root);
+  ack();
+});
+
+test('redo uses the inverse group’s first acknowledged version, not its optimistic base', async t => {
+  const { Ed, b, history, peer, ack, append, advance } = await replica(t);
+  append('x'); ack();
+  const tip = history.current(b);
+  Ed.undoStep(b);
+  assert.equal(b.text, '', 'ordinary undo applies synchronously');
+  peer([[0, '', 'r']]); ack();
+  advance(10_002);
+  assert.equal(b.hist[0].ver, 3, 'the inverse landed at v3 with the peer sequenced first');
+  assert.equal(await history.text(b, tip), 'rx');
+  Ed.redoStep(b);
+  assert.equal(b.text, 'rx', 'ordinary redo applies synchronously');
+  ack();
+});
+
+test('one undo skips a fully consumed inverse and undoes the next effective group', async t => {
+  const { Ed, b, root, history, edits, peer, ack, append } = await replica(t);
+  append('x'); ack();
+  append('y'); ack();
+  peer([[1, 'y', '']]);
+  Ed.undoStep(b);
+  assert.equal(b.text, '');
+  assert.equal(history.current(b), root);
+  assert.equal(edits.length, 3, 'the consumed group emitted no edit');
+  assert.equal(edits[2].undo.of, edits[0].undo.g, 'only the effective group was undone');
+  ack();
+});
+
+test('checkout yields inside one history walk, before applying anything', async t => {
+  let time = 0;
+  const { b, root, history, hooks, ack, append, advance } = await replica(t, { now: () => time++ });
+  append('x'); ack();
+  advance(25);
+  let turnsBeforeEdit = 0;
+  hooks.turn = () => { if (b.text === 'x') turnsBeforeEdit++; };
+  await history.checkout(b, root);
+  assert.ok(turnsBeforeEdit > 2, 'a single edge with a long suffix was planned across multiple turns');
+  assert.equal(b.text, '');
+  ack();
+});
+
+test('checkout stages groups in separate turns and preserves their daemon undo links', async t => {
+  const { Ed, b, root, history, hooks, edits, ack, append } = await replica(t);
+  for (const ch of 'xyz') { append(ch); ack(); }
+  const scratch = Ed.getBufferCreate('checkout-input');
+  Ed.setWindowBuffer(scratch); Ed.E.current = scratch;
+  const progress: string[] = [];
+  hooks.edit = () => queueMicrotask(() => {
+    progress.push(b.text);
+    ack();
+    if (progress.length === 1) {
+      for (const key of ['i', 'q', 'ESC']) Ed.feedKey(key);
+      void Ed.whenIdle().then(() => progress.push(`key:${scratch.text}`));
+    }
+  });
+  await history.checkout(b, root);
+  await Ed.whenIdle();
+  assert.deepEqual(progress, ['xy', 'key:q', 'x', '']);
+  assert.equal(history.current(b), root);
+  assert.deepEqual(edits.slice(3).map(e => e.undo.of), edits.slice(0, 3).reverse().map(e => e.undo.g));
+});
+
+test('checkout rejects a changed text revision, sequence, or connection before applying', async t => {
+  for (const change of ['local edit', 'ack only', 'connection closed']) await t.test(change, async st => {
+    const { b, root, history, edits, socket, ack, append } = await replica(st);
+    append('x');
+    if (change !== 'ack only') ack();
+    const pending = history.checkout(b, root);
+    if (change === 'local edit') append('!');
+    else if (change === 'ack only') ack();
+    else socket.close();
+    await assert.rejects(pending, /Cannot check out undo state: the replica changed/);
+    assert.equal(b.text, change === 'local edit' ? 'x!' : 'x');
+    assert.equal(edits.filter(e => e.undo.of !== undefined).length, 0);
+  });
+});
+
+test('an interrupted checkout preserves staged edits and concurrent batches', async t => {
+  const { b, root, history, hooks, edits, peer, ack, append } = await replica(t);
+  for (const ch of 'xyz') { append(ch); ack(); }
+  hooks.edit = () => {
+    hooks.edit = undefined;
+    queueMicrotask(() => {
+      append('q'); // queued behind the first checkout batch
+      peer([[0, '', '!']]); // rebase both outstanding batches, then ack them
+      ack(); ack();
+    });
+  };
+  await assert.rejects(history.checkout(b, root), /Checkout stopped after applying part of the route/);
+  assert.equal(b.text, '!xyq');
+  assert.equal(b.inflight, null);
+  assert.deepEqual(edits.slice(3).map(e => e.undo.of), [edits[2].undo.g, undefined]);
+});
+
+test('canceling a staged checkout prevents further groups from being applied', async t => {
+  const { b, root, history, hooks, edits, ack, append } = await replica(t);
+  for (const ch of 'xyz') { append(ch); ack(); }
+  const abort = { aborted: false };
+  hooks.edit = () => queueMicrotask(() => { abort.aborted = true; ack(); });
+  await assert.rejects(history.checkout(b, root, abort), /Checkout canceled after applying part of the route/);
+  assert.equal(b.text, 'xy');
+  assert.equal(edits.length, 4);
+});

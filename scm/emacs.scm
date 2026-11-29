@@ -346,6 +346,7 @@ of a line, swap the two characters before point."
    ("M-;" . comment-line)            ("C-x C-;" . comment-line)
    ("C-/" . undo)                    ("C-_" . undo)
    ("C-x u" . undo)                  ("C-?" . undo-redo)
+   ("C-x U" . undo-tree-visualize)   ("C-x H" . buffer-history)
    ("C-g" . keyboard-quit)           ("C-u" . universal-argument)
    ("C-s" . isearch-forward)         ("C-r" . isearch-backward)
    ("M-%" . replace-string)

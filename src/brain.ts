@@ -301,7 +301,7 @@ CMD('brain-mode', '', '', 'Switch the current buffer to Brain mode.', () => Ed.s
 /* TEXT in the read-only brain buffer B, which shows WHAT. */
 function show(b: EdBuffer, text: string, what: unknown) {
   b.mode = 'brain-mode'; b.readOnly = true; b.evilState = 'motion';
-  if (b.text !== text) { b.text = text; b.pt = Math.min(b.pt, b.rope.length); b.modified = false; b.undo = []; b.redo = []; }
+  if (b.text !== text) { b.text = text; b.pt = Math.min(b.pt, b.rope.length); b.modified = false; Ed.clearUndo(b); }
   b.brain = what;
 }
 /* The links of a node as Org: a heading per relation in the order brain gives them, then a heading per node
@@ -353,7 +353,7 @@ async function saveNote(b: EdBuffer): Promise<false> {
         const current = Ed.getBufferCreate(`*brain current: ${b.name}*`);
         Ed.switchMajorMode(current, 'markdown-mode');
         current.text = r.error.currentBody; current.pt = 0; current.readOnly = true;
-        current.modified = false; current.undo = []; current.redo = [];
+        current.modified = false; Ed.clearUndo(current);
         Ed.popToBuffer(current, false);
         signal('user-error', `${r.error.report} — current text shown in another window`);
       }
@@ -621,7 +621,7 @@ async function fillAgenda(view: AgendaView, keep: boolean) {
   b.mode = 'brain-agenda-mode'; b.readOnly = true; b.evilState = 'motion';
   b.text = built.lines.map(l => l.text).join('\n') + '\n';
   b.agenda = { view, lines: built.lines, win: old ? old.win : null, own: old ? old.own : false, stale: false, asked: mine, legacy: built.legacy };
-  b.modified = false; b.undo = []; b.redo = [];
+  b.modified = false; Ed.clearUndo(b);
   let line = built.today >= 0 ? built.today : Math.max(0, built.lines.findIndex(l => l.task));
   if (was >= 0) {
     /* The task's line nearest to where it was: a task can be on two days. */
@@ -988,7 +988,7 @@ function writeTask(values: Record<string, string>, text: string, task?: Edited) 
   const c: Capture = { win: Ed.winConfig(), sending: false, task }, b = Ed.getBufferCreate(CAPTURE), head = '---\ntitle: ';
   Ed.switchMajorMode(b, 'markdown-mode');
   b.text = `${head}${values.title || ''}\n${FIELDS.slice(1).filter(k => LISTED.includes(k) || values[k]).map(k => `${k}: ${values[k] || ''}`).join('\n')}\n---\n\n${text ? text + '\n' : ''}`;
-  b.modified = false; b.undo = []; b.redo = [];
+  b.modified = false; Ed.clearUndo(b);
   b.capture = c;
   Ed.makeLocal(b, 'brain-capture-enabled'); b.locals!.set('brain-capture-enabled', true);
   Ed.popToBuffer(b, true);

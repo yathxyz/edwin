@@ -533,7 +533,9 @@ CMD('universal-argument', '', '', 'Begin a numeric argument for the next command
 });
 CMD('keyboard-quit', '', '', 'Cancel the current operation and deactivate the mark.', () => { cur().markActive = false; E.pendingKeys = ''; signal('quit'); });
 CMD('undo', '', '', 'Undo the last change.', () => { Ed.undoStep(cur()); Ed.message('Undo'); return false; });
-CMD('undo-redo', '', '', 'Redo the last change that was undone.', () => { Ed.redoStep(cur()); Ed.message('Redo'); return false; });
+CMD('undo-redo', 'P', '&optional BRANCH', 'Redo along the preferred branch. With a numeric argument, choose that child (1 = oldest).', ([branch]) => {
+  Ed.redoStep(cur(), branch === undefined || branch === false ? undefined : Ed.prefixNumeric(branch)); Ed.message('Redo'); return false;
+});
 CMD('ding', '', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
 D('message', 'FORMAT . ARGS', 'Show a formatted message in the echo area and log it in *Messages* (~a ~s or %s %d).', ([f, ...a]) => { if (f === false) { E.echo = ''; return false; } const s = L.S.fmt(str(f), a); Ed.message(s); return s; });
 D('beep', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
@@ -670,7 +672,7 @@ CMD('indent-region', '*r', 'START END', 'Indent each line in the region.', ([s, 
 /* ---------- help ---------- */
 function helpBuffer(text: string) {
   const h = Ed.getBufferCreate('*Help*'); h.mode = 'special-mode'; h.readOnly = true;
-  h.text = text; h.pt = 0; h.mark = null; h.modified = false; h.undo = [];
+  h.text = text; h.pt = 0; h.mark = null; h.modified = false; Ed.clearUndo(h);
   Ed.popToBuffer(h, true);
   Ed.message('Type q to close');
 }
@@ -778,7 +780,7 @@ function visit(name: string) {
   try { content = Ed.Store.get(file) ?? (host.files ? null : shippedConfig(name)); }
   catch (e) { signal('file-error', `Cannot read ${name}: ${e && e.message ? e.message : e}`); }
   const b = Ed.getBufferCreate(Ed.getBuffer(name) ? L.call('generate-new-buffer-name', [name]) as string : name);
-  b.text = content ?? ''; b.pt = 0; b.file = file; b.mode = Ed.modeFor(name); b.modified = false; b.undo = [];
+  b.text = content ?? ''; b.pt = 0; b.file = file; b.mode = Ed.modeFor(name); b.modified = false; Ed.clearUndo(b);
   if (Ed.hooks.visited) Ed.hooks.visited(b, file, true);
   Ed.setWindowBuffer(b);
   if (content === null) Ed.message('(New file)');
@@ -1343,7 +1345,7 @@ CMD('reset-config', '', '', 'Restore the shipped emacs.scm, evil.scm and init.sc
     if (orig === null) continue;
     if (!host.files) Ed.Store.del(name);
     const b = Ed.getBuffer(name);
-    if (b) { b.text = orig; b.pt = 0; b.modified = false; b.undo = []; b.redo = []; }
+    if (b) { b.text = orig; b.pt = 0; b.modified = false; Ed.clearUndo(b); }
     evalText(orig);
   }
   Ed.message('Restored the shipped configuration'); return false;

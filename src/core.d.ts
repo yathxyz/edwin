@@ -688,7 +688,7 @@ interface EdLogEntry {
   len: number;
   o: unknown;
 }
-/* What the undo list holds: the buffer's state at a version. */
+/* Command boundary used to group edits. */
 interface EdSnap {
   ver: number;
   pt: number;
@@ -752,8 +752,6 @@ interface EdBufferSync {
   /* the seqs edwind acknowledged (null: an ack of a batch with no seq) */
   acked: Set<number | null>;
   gCount: number;
-  undoStack: unknown[];
-  redoStack: unknown[];
   create?: boolean;
   /* the rid of the open on its way */
   opening?: string | null;
@@ -803,7 +801,7 @@ interface EdBuffer extends SchemeForeign {
   id: number | string;
   name: string;
   rope: Rope;
-  /* the edit log: VER counts changes; entries before PIN may be dropped */
+  /* VER counts changes; PIN is a retention hint, not an override of the edit log budget. */
   ver: number;
   log: EdLogEntry[];
   pin: number;
@@ -824,10 +822,7 @@ interface EdBuffer extends SchemeForeign {
   file: string | null;
   modified: boolean;
   readOnly: boolean;
-  undo: EdSnap[];
-  redo: EdSnap[];
   pendingUndo: EdSnap | null;
-  typeRun: number;
   scroll: number;
   /* Evil */
   visual: 'char' | 'line' | 'block' | null;
@@ -1360,7 +1355,7 @@ interface EdHooks {
   /* after edits were applied to B (sync.ts sends them) */
   applied?: ((b: EdBuffer, ops: EdAppliedOp[], origin: unknown) => void) | null;
   /* a buffer's text changed (org.ts, markdown.ts drop caches) */
-  edited?: ((b: EdBuffer) => void) | null;
+  edited?: ((b: EdBuffer, entry: EdLogEntry) => void) | null;
   /* before a key is dispatched: true when the hook consumed it */
   beforeKey?: ((k: string) => Promise<boolean | void> | boolean | void) | null;
   recordKey?: ((it: EdQueuedKey) => void) | null;
@@ -1426,7 +1421,7 @@ interface EdHooks {
   revertShared?: ((b: EdBuffer) => unknown) | null;
   killShared?: ((b: EdBuffer) => unknown) | null;
   undoShared?: ((b: EdBuffer) => unknown) | null;
-  redoShared?: ((b: EdBuffer) => unknown) | null;
+  redoShared?: ((b: EdBuffer, branch?: number) => unknown) | null;
   /* the host: kill-emacs and suspend-frame (native main.ts) */
   killEmacs?: ((code: number) => void) | null;
   suspendFrame?: (() => void) | null;
@@ -1598,7 +1593,9 @@ interface EdApi {
   callInteractively(cmd: SchemeValue): Promise<SchemeValue>;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
-  redoStep(b: EdBuffer): unknown;
+  clearUndo(b: EdBuffer): void;
+  clearEditLog(b: EdBuffer): void;
+  redoStep(b: EdBuffer, branch?: number): unknown;
   snap(b: EdBuffer): EdSnap;
   runCommand(def: SchemeValue, keys?: string): Promise<void>;
   dispatch(k: string): Promise<void>;
@@ -1878,6 +1875,7 @@ interface EdOTApi {
   hash(text: EdText): number;
   splitsPair(text: EdText, pos: number): boolean;
   undoOps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText): { op: EdTextOperation; partial: boolean };
+  undoSteps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText, first: number, sliced?: boolean): Generator<void, { op: EdTextOperation; partial: boolean }>;
   textBefore(text: EdText, batches: EdOTBatch[]): string;
   Op(): EdTextOperation;
   retain(o: EdTextOperation, n: number): EdTextOperation;
