@@ -1990,7 +1990,7 @@ CMD('consult-grep', async () => [await Ed.readMini('Grep: ', '', null, { history
   }
   const loc = locs[at.get(picked!)!];
   if (loc.target instanceof Ed.Buffer) { if (E.buffers.includes(loc.target)) { EvilCore.pushJump(start, startPt); Ed.setWindowBuffer(loc.target, w); loc.target.pt = loc.pos; } }
-  else {
+  else if (typeof loc.target === 'string') {
     const b = await Ed.visit(loc.target);
     if (b) b.pt = Math.min(b.rope.length, loc.pos);
   }

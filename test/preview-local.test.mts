@@ -38,6 +38,7 @@ const host = Object.assign(createHost({ workers: false }), {
   },
 });
 const Ed = loadEdwin(host), E = Ed.E, { L } = globalThis as typeof globalThis & { L: Edwin };
+const { Rope } = globalThis as typeof globalThis & { Rope: new (s: string) => Edwin };
 Ed.boot({ host });
 await Ed.whenIdle();
 L.evalText('(set! brain-program "fixture-brain") (evil-normal-state)');
@@ -125,7 +126,6 @@ test('local project results publish incrementally and cancel with the palette', 
 test('interactive local file reads keep ordinary keys live and cannot replace a newer selection', async () => {
   type Snapshot = { rope: Edwin; keepShape(): void };
   const fs = host.files as typeof host.files & { readForVisit?: (name: string, register: (cancel: () => void) => void) => Promise<Snapshot> };
-  const { Rope } = globalThis as typeof globalThis & { Rope: new (s: string) => Edwin };
   const snapshot = Promise.withResolvers<Snapshot>();
   const origin = Ed.getBufferCreate('offloaded visit origin');
   origin.text = 'origin';
