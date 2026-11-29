@@ -881,7 +881,6 @@ interface EdBuffer extends SchemeForeign {
   _cycle?: unknown;
   _gcycle?: unknown;
   _olx?: unknown;
-  _fences?: unknown;
   _mlx?: unknown;
   _dlx?: unknown;
   _mdf?: unknown;
@@ -1462,6 +1461,10 @@ interface EdApi {
   E: EdState;
   hooks: EdHooks;
   host: EdHost;
+  inlineImages: {
+    active(frame: EdFrame, buffer: EdBuffer): boolean;
+    at(frame: EdFrame, buffer: EdBuffer, line: number): readonly EdInlineImageView[] | undefined;
+  };
   /* frames */
   Frame: EdFrameConstructor;
   FrameState: EdFrameStateConstructor;
@@ -1874,6 +1877,9 @@ interface EdHost {
   config(name: string): string | null;
   userConfig(name: string): string | null;
   readFile(p: string): string | null;
+  loadLocalImage?(path: string): Promise<EdInlineImageLoadResult>;
+  releaseLocalImage?(id: number): void;
+  grantLocalImageAccess?(kind: 'file' | 'directory'): Promise<boolean>;
   loadPath: string[];
   modules?: EdHostModules;
   page: EdHostPage;
@@ -2086,6 +2092,13 @@ interface EdDisplayClipboard {
   write(selection: EdClipboardSelection, text: string): void;
 }
 
+type EdInlineImageLoadResult =
+  | { id: number; width: number; height: number; src?: string }
+  | { error: string };
+type EdInlineImageView = (Extract<EdInlineImageLoadResult, { id: number }> & { replace: boolean; note?: never })
+  | { replace: boolean; note: string; id?: never; width?: never; height?: never; src?: never };
+interface EdInlineImagePlacement { id: number; x: number; y: number; w: number; h: number }
+
 /* A model frame's backend: a terminal (native main.ts), a window (native gui.ts), a test. */
 interface EdDisplayBackend {
   size(): { cols: number; rows: number } | null;
@@ -2096,6 +2109,8 @@ interface EdDisplayBackend {
   gui?: boolean;
   fontScale?: { readonly current: number; readonly baseline: number; set(px: number, frame: EdFrame): void };
   clipboard?: EdDisplayClipboard;
+  loadImage?(path: string): Promise<EdInlineImageLoadResult>;
+  releaseImage?(id: number): void;
 }
 /* A face: colours '#rrggbb'. */
 interface EdFace {
@@ -2141,6 +2156,8 @@ interface EdDisplayModel {
   faces: EdFace[];
   /* one list of segments per row */
   lines: EdSegment[][];
+  ligatures?: boolean;
+  images?: EdInlineImagePlacement[];
   cursor: { x: number; y: number; shape: EdCursorShape; color?: string; fg?: string } | null;
   /* the cursors of the windows without the keyboard */
   ghosts: { x: number; y: number }[];
@@ -2358,6 +2375,7 @@ interface EdNatives {
   guiSize(): { cols: number; rows: number; grid: number; theme?: 'light' | 'dark'; fontPx: number; fontOverride: boolean; maxFontPx: number; primarySelection: boolean } | null;
   guiDraw(json: string): void;
   guiAction(name: string, arg?: string): void;
+  guiLoadImage(request: number, path: string): void;
   workerCount(): number;
   workerCreate(source: string, receive: (data: unknown, error?: string) => void): number | null;
   workerPost(id: number, data: unknown, transfer?: unknown[]): void;
@@ -2486,7 +2504,9 @@ declare var Stack: EdModuleExports & { projectDirectory(b: EdBuffer): string | n
 /* ai.ts, org.ts, markdown.ts, brain.ts */
 declare var EdAI: EdModuleExports;
 declare var Org: OrgApi;
-declare var Markdown: EdModuleExports;
+declare var Markdown: EdModuleExports & {
+  inFence(b: { rope: Rope; ver?: number; _mdf?: unknown; _mdfm?: unknown }, lineStart: number): boolean;
+};
 declare var Brain: BrainApi;
 /* ot.ts */
 declare var EdOT: EdOTApi;

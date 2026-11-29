@@ -42,8 +42,9 @@
 ;;;; The mode
 
 (define-derived-mode markdown-mode text-mode "Markdown"
-  "Major mode for Markdown pages: headings, lists and tasks, emphasis, code, links, [[wiki links]],
-((block references)), ^anchors, key:: fields and [#A] priorities, folded by heading as Org folds."
+  "Edit Markdown source with syntax faces for headings, lists and tasks, emphasis, code, links and tables.
+Markup stays editable; headings fold as in Org. Also supports [[wiki links]], ((block references)),
+^anchors, key:: fields and [#A] priorities."
   #f)
 
 ;;;; Editing commands (the text work is in markdown.ts)
@@ -93,7 +94,7 @@ empty item outdent it or end the list; elsewhere a plain newline."
 
 (define-command (wiki-follow)
   "Follow the link at point: a [[wiki link]] through wiki-follow-function, a ((reference)) to its block,
-a URL or [label](target) through org-open-at-point."
+a URL or [label](target) through the same target opener as Org."
   (interactive)
   (let ((lk (markdown-link-at)))
     (unless lk (user-error "No link at point"))
@@ -103,7 +104,7 @@ a URL or [label](target) through org-open-at-point."
              (if (procedure? wiki-follow-function)
                  (wiki-follow-function target)
                  (markdown-default-wiki-follow target)))
-            (else (org-open-at-point))))))
+            (else (%markdown-open-link target))))))
 
 (define-command (markdown-follow-ref)
   "Jump to the block a ((reference)) at point names, in its page."
@@ -191,6 +192,7 @@ a URL or [label](target) through org-open-at-point."
 (define-key markdown-mode-map "C-c C-t" 'markdown-todo-cycle)
 (define-key markdown-mode-map "C-c C-w" 'wiki-copy-ref)
 (define-key markdown-mode-map "C-c C-f" 'wiki-follow)
+(define-key markdown-mode-map "C-c C-o" 'wiki-follow)
 (define-key markdown-mode-map "C-c C-j" 'journal-today)
 ;; Not C-c C-m: that is C-c RET, the key that sends a chat (pi.scm).
 (define-key markdown-mode-map "C-c C-u" 'markdown-unlinked-mentions)

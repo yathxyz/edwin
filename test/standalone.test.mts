@@ -43,6 +43,33 @@ test('side-by-side diff paints filler, word changes, and matching DOM rows', asy
   assert.deepEqual(JSON.parse(result), { filler: true, inserted: 'inserted', words: ['old', 'new'], anchors: ['anchor', 'anchor'], aligned: true });
 });
 
+test('a browser comparison shows the source of a preview without adding aligned rows', async t => {
+  const result = await inStandalonePage(t, `
+    Ed.host.loadLocalImage = async () => ({error: 'missing'});
+    const left = Ed.getBufferCreate('image-left.md'), right = Ed.getBufferCreate('image-right.md');
+    left.text = 'start\\n![sample](sample.png)\\nanchor\\n';
+    right.text = 'start\\nreplacement\\nanchor\\n';
+    Ed.setWindowBuffer(left);
+    const f = Ed.E.frame, original = f.sel;
+    f.setPoint(8);
+    win.L.call('image-display', [false, true]);
+    f.setPoint(0);
+    Ed.render();
+    const previewBefore = !!original.view.querySelector('.inline-assets');
+    await win.EdSideDiff.open([{buffer: left}, {buffer: right}]);
+    Ed.render();
+    const panes = [...doc.querySelectorAll('#windows .diff-pane')];
+    const anchors = panes.map(pane => [...pane.querySelectorAll('.ln')].find(line => line.textContent === 'anchor'));
+    const aligned = anchors[0].getBoundingClientRect().top === anchors[1].getBoundingClientRect().top;
+    const sourceVisible = panes[0].textContent.includes('sample.png');
+    const imagesInDiff = panes.some(pane => pane.querySelector('.inline-assets'));
+    win.L.call('diff-close', []);
+    Ed.render();
+    return JSON.stringify([previewBefore, aligned, sourceVisible, imagesInDiff, !!original.view.querySelector('.inline-assets')]);
+  `);
+  assert.deepEqual(JSON.parse(result), [true, true, true, false, true]);
+});
+
 test('a saved session wins over startup and restores the start screen in its own tab', async t => {
   const tab = (name: string) => ({
     root: { buffer: { kind: 'buffer', name }, point: 0, start: 0, hscroll: 0, previous: [] },
@@ -152,6 +179,54 @@ test('the page tab bar sits above the panes and accepts click and middle click',
   assert.deepEqual(JSON.parse(result), [true, true, ['1: *Edwin*', '2*: web-tab'], true, true, true]);
 });
 
+test('detached tabs drop loaded previews and rebuild only attachments that still exist', async t => {
+  const result = await inStandalonePage(t, `
+    const canvas = doc.createElement('canvas');
+    canvas.width = canvas.height = 2;
+    const bytes = Uint8Array.from(win.atob(canvas.toDataURL().split(',')[1]), ch => ch.charCodeAt(0));
+    const src = win.URL.createObjectURL(new win.Blob([bytes], {type: 'image/png'}));
+    Ed.host.loadLocalImage = async path => {
+      if (path !== 'sample.png') throw Error('Expected a path relative to the browser grant');
+      return {id: 1, width: 2, height: 2, src};
+    };
+    const released = [];
+    Ed.host.releaseLocalImage = id => { released.push(id); win.URL.revokeObjectURL(src); };
+    const b = Ed.getBufferCreate('image-tabs.md');
+    b.file = 'saved/notes/image-tabs.md';
+    b.text = '![sample](sample.png)';
+    Ed.setWindowBuffer(b);
+    const first = Ed.E.sel;
+    win.L.call('image-toggle-inline', [true]);
+    const image = async view => {
+      for (let tries = 0; tries < 10; tries++) {
+        Ed.render();
+        const img = view.querySelector('.inline-assets img');
+        if (img) { await img.decode(); return img.naturalWidth; }
+        await new Promise(r => win.requestAnimationFrame(r));
+      }
+      throw Error('Preview never appeared');
+    };
+    const firstWidth = await image(first.view);
+    win.L.call('tab-new', []);
+    Ed.setWindowBuffer(b);
+    Ed.render();
+    const detached = [first.view.isConnected, first.view.querySelectorAll('img').length];
+    const secondWidth = await image(Ed.E.sel.view);
+    win.L.call('tab-previous', []);
+    const rebuilt = await image(first.view);
+    win.L.call('tab-next', []);
+    Ed.render();
+    win.L.call('image-remove', [true]);
+    Ed.render();
+    const inactiveAfterRemove = first.view.querySelectorAll('img').length;
+    win.L.call('tab-previous', []);
+    Ed.render();
+    return JSON.stringify([firstWidth, detached, secondWidth, rebuilt, released, inactiveAfterRemove,
+      first.view.querySelectorAll('img').length, first.view.textContent.trim()]);
+  `, false, {}, true);
+  assert.deepEqual(JSON.parse(result), [2, [false, 0], 2, 2, [1], 0, 0, '![sample](sample.png)']);
+});
+
 test('multiple cursors show separately, select occurrences, and toggle on Alt+click', async t => {
   const result = await inStandalonePage(t, `
     const b = Ed.E.current;
@@ -174,4 +249,27 @@ test('multiple cursors show separately, select occurrences, and toggle on Alt+cl
     return JSON.stringify([first, added, removed, b.pt === pt]);
   `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
   assert.deepEqual(JSON.parse(result), [[1, 1, true, true, true], 2, 1, true]);
+});
+
+test('a secondary cursor reveals the source of a replacement image preview', async t => {
+  const result = await inStandalonePage(t, `
+    Ed.host.loadLocalImage = async () => ({ error: 'missing' });
+    const b = Ed.E.current, f = Ed.E.frame;
+    b.text = 'start\\n![sample](sample.png)\\nend';
+    f.setPoint(8);
+    win.L.call('image-display', [false, true]);
+    f.setPoint(0);
+    const renderLink = () => {
+      Ed.render();
+      const line = f.sel.view.querySelector('.ln[data-o="6"]');
+      return [!!line.querySelector('.inline-assets'), !!line.querySelector('.cursor-secondary'),
+        line.textContent.includes('sample.png')];
+    };
+    const replaced = renderLink();
+    win.L.call('add-cursor', [9]);
+    const revealed = renderLink();
+    win.L.call('remove-cursor', [9]);
+    return JSON.stringify([replaced, revealed, renderLink()]);
+  `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
+  assert.deepEqual(JSON.parse(result), [[true, false, false], [true, true, true], [true, false, false]]);
 });

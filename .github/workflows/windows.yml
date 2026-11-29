@@ -156,6 +156,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --no-default-features --bin edwin
 
+      - name: Test Windows local inline image paths
+        working-directory: native
+        run: cargo test --locked --bin edwin gui::images::windows::tests
+
       - name: Smoke-test Edwin in ConPTY
         working-directory: native
         continue-on-error: true

@@ -32,6 +32,29 @@ with your rights. For fetched metadata, the index over HTTPS is the trust root: 
 authorize different code. The hash checks agreement with the index, not safety. See [modules](docs/modules.md)
 for updates, removal, index configuration and loading hand-placed C, Rust or Scheme modules.
 
+## Graphical display
+
+The native window and browser use the selected font's programming ligatures by default. To disable them,
+use `M-x toggle-ligatures` or put `(set-ligatures! #f)` in your init. The terminal's font and ligatures
+are controlled by the terminal.
+
+- `M-x image-toggle-inline` toggles the Markdown `![alt](path)` or Org `[[file:…]]` image link at point.
+  With a prefix argument it toggles the buffer's image links. `M-x image-display` shows an image link at
+  point or prompts for a path; with a prefix it replaces the source line except while a cursor is on it.
+  Scheme: `(image-display "path.png")`, `(image-display "path.jpg" #t)`, `(image-toggle-inline #t)`.
+- `M-x image-remove` removes previews on the current line, or all of this buffer's previews with a prefix.
+  Previews follow the text, appear in every split showing that buffer, and stay in the requesting frame.
+  They don't modify the buffer or travel through edwind.
+  In a daemon client, run these commands with `M-x`, or evaluate the Scheme forms with
+  `M-x eval-in-frame`; `M-:` evaluates on the daemon, not in the window.
+- Native image paths are local to the client and relative to the document when it has a file name.
+  Windows previews reject network drives, `SUBST` aliases, and paths through junctions or symlinks.
+  In the browser, use `M-x inline-image-grant-file` and refer to that file by its bare name, or use
+  `M-x inline-image-grant-directory` and refer to files by paths relative to the picked directory.
+  Browser grants last until the page closes; the page neither maps absolute paths nor fetches links.
+  PNG and JPEG are limited to 16 MiB and 16 million pixels per image; unavailable or rejected images
+  get a one-line note.
+
 ## Multiple cursors
 
 The same keys work in Emacs and Evil. The solid cursor is the main one; the mode line counts
@@ -112,6 +135,7 @@ Use `M-x diff-files`, `M-x diff-buffers`, `M-x diff-buffer-with-file`, `:diffspl
 and show filler rows, line colours, and word highlights. Select a pane by clicking it or with
 `C-x o` / `C-w w`. Closing the comparison returns to the opening tab without discarding edits.
 Saved layouts omit comparison tabs. Replacing a comparison pane's buffer ends the comparison.
+Comparison panes show image links as source text so inline previews never shift aligned rows.
 
 | Action | Evil | Emacs (also works in Evil) |
 | --- | --- | --- |
