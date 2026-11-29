@@ -1066,7 +1066,11 @@ async function openLink(target: string) {
     const k = name.indexOf('::'); if (k >= 0) { search = name.slice(k + 2); name = name.slice(0, k); }
     if (m[2]) search = m[2].slice(2);
     if (cur().brainNote && !/^(?:\/|~\/)/.test(name)) signal('user-error', 'A brain note has no directory for relative file links');
-    const b = L.call('find-file', [name.replace(/^\.?\//, '')]);
+    const remote = H.remoteFiles, file = cur().file;
+    const path = remote?.isPath(name) ? name : remote?.isPath(file) && !/^(?:\/|~\/)/.test(name)
+      ? remote.parent(file).replace(/\/$/, '') + '/' + name
+      : name.replace(/^\.?\//, '');
+    const b = await L.call('find-file', [path]);
     if (search && b instanceof Ed.Buffer) {
       const r = b.rope;
       if (/^\*/.test(search)) { const want = search.slice(1).trim(); for (let h = nextHeadline(b, 0); h >= 0; h = nextHeadline(b, eol(r, h) + 1)) if (headingInfo(b, h).title === want) { b.pt = h; reveal(b, h); break; } }
@@ -1416,10 +1420,14 @@ for (const n of ['dailies-goto-today', 'dailies-goto-date', 'org-id-get-create']
 for (const name of ['save-buffer', 'write-file']) {
   const f = L.toFn(intern(name));
   const g: SchemeProcedure = CMD(name, f.interactive as string, f.params as string, f.doc as string, (args: SchemeValue[]) => {
-    const r = f(args), b = cur();
-    try { L.runHook('after-save-hook'); } catch (e) { Ed.reportError(e); }
-    if (isOutline(b) || /\.(org|md)$/i.test(b.file || '')) scheduleRefresh();
-    return r;
+    const b = cur(), r = f(args);
+    const finish = (value: SchemeValue) => {
+      const prev = E.current; E.current = b;
+      try { L.runHook('after-save-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = prev; }
+      if (isOutline(b) || /\.(org|md)$/i.test(b.file || '')) scheduleRefresh();
+      return value;
+    };
+    return r instanceof Promise ? r.then(finish) : finish(r);
   });
   if (f.props) g.props = new Map(f.props);
 }

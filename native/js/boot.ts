@@ -16,6 +16,11 @@ globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'direct';
 for (const f of FILES) N.load(f);
 const Ed = globalThis.Ed, L = globalThis.L;
+/* A remote edwind supplies Scheme code: don't let it initiate SSH from this machine. */
+if (!N.edwind()?.[0].startsWith('ssh://')) {
+  N.load('native/remote-helper');
+  N.load('native/remote-files');
+}
 
 /* A terminal's settings, after the shipped Scheme and before the user's init.scm, which may change them:
    C-z suspends in Vim's states, as in Vim, and C-x C-z in every state, as in Emacs; a saved file ends in a

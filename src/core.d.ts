@@ -1392,6 +1392,7 @@ interface EdHooks {
      no directories), and show NAME when it is a directory (null: it is not one, visit it) */
   readFileName?: ((prompt: string) => Promise<string> | null) | null;
   findDirectory?: ((name: string) => unknown) | null;
+  remoteFiles?: EdRemoteFiles;
   /* edwinclient, the desktop program attached to edwind (native/js/main.ts): PATH is the notes directory or
      under it, so its files are edwind's and not the program's own */
   servedPath?: ((path: string) => boolean) | null;
@@ -1746,6 +1747,26 @@ interface EdHostPage {
 /* What a name in a directory is, a final symbolic link not followed: target is a link's as written, and dir is
    set on a link that leads to a directory. mtime is in milliseconds, mode the permission bits. */
 interface EdFileEntry { kind: 'dir' | 'file' | 'link' | 'other'; size: number; mtime: number; mode: number; target?: string; dir?: boolean }
+interface EdRemoteEntry extends EdFileEntry { name: string }
+interface EdRemoteHit { name: string; line: number; col: number; text: string }
+interface EdRemoteFiles {
+  isPath(path: string | null): path is `/ssh:${string}`;
+  parent(path: string): string;
+  visit(path: string): Promise<EdBuffer>;
+  save(b: EdBuffer, path: string): Promise<boolean>;
+  revert(b: EdBuffer): Promise<boolean>;
+  exists(path: string): Promise<boolean>;
+  verify(b: EdBuffer): Promise<boolean>;
+  insertFile(b: EdBuffer, path: string): Promise<number>;
+  writeRegion(path: string, text: string): Promise<boolean>;
+  list(dir: string | null, background?: boolean, register?: (cancel: () => void) => void): Promise<{ dir: string; home: string; entries: EdRemoteEntry[]; truncated: boolean }>;
+  resolve(path: string): Promise<{ dir: boolean; name: string }>;
+  remove(path: string, recursive: boolean): Promise<boolean>;
+  rename(src: string, dst: string): Promise<unknown>;
+  copy(src: string, dst: string): Promise<unknown>;
+  mkdir(path: string): Promise<unknown>;
+  grep(dir: string, pattern: string): Promise<EdRemoteHit[]>;
+}
 /* A host's directories, on absolute paths: what a name is (null: nothing there), the names in a directory, and
    the changes, which throw the system's message. rename replaces a destination that exists; copy takes a
    directory with everything in it, keeps links as links and overwrites nothing; rmdir takes an empty directory
@@ -2223,7 +2244,7 @@ interface EdNatives {
   copyTree(src: string, dst: string): void;
   removeDir(path: string, recursive: boolean): void;
   readStdin(): string;
-  programStart(program: string, args: string[], input: string | null, timeoutMs: number): number;
+  programStart(program: string, args: string[], input: string | null, timeoutMs: number, sshGeneration?: number): number;
   programPoll(id: number): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status'] }) | null;
   programCancel(id: number): void;
   ttyOpen(): boolean;
@@ -2274,6 +2295,8 @@ interface EdNativeLoop {
 /* host-native.ts's module: the host, and the path helpers main.ts uses. */
 interface EdNativeHostModule {
   createHost(opts?: { storage?: EdHostStorage; dark?: boolean }): EdHost;
+  runSsh(dest: string, port: string, command: string, input: string | null, generation: number,
+    onOutput: (stdout: string) => void, onCancel: (cancel: () => void) => void): Promise<EdProgramResult>;
   resolve(name: string): string;
   truename(name: string): string;
   label(p: string): string;

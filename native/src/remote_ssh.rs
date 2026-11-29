@@ -51,19 +51,13 @@ pub(super) fn command(
     cmd.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-S"])
         .arg(control_path(generation)?);
     #[cfg(windows)]
-    {
-        // Microsoft OpenSSH does not support connection multiplexing.
-        let _ = generation;
-        cmd.args(["-o", "ControlMaster=no", "-o", "ControlPath=none"]);
-    }
+    let _ = generation; // Microsoft OpenSSH does not support connection multiplexing.
     if !port.is_empty() {
         cmd.args(["-p", &port]);
     }
-    if !script.is_empty() {
-        // The helper verifies the exact UTF-8 byte count before committing an upload.
-        use std::fmt::Write;
-        write!(script, " {input_len}").unwrap();
-    }
+    // The helper verifies the exact UTF-8 byte count before committing an upload.
+    use std::fmt::Write;
+    write!(script, " {input_len}").unwrap();
     cmd.args(options)
         .args(["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", "--", dest, &script]);
     Ok(cmd)

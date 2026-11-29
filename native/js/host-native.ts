@@ -177,10 +177,10 @@ function makeWorkerSource(source: string): EdPoolThread | null {
    awaited program does not block timers, redisplay, or input. */
 function runProgram(program: string, args: string[], input: string | null, timeoutMs: number,
   onOutput?: (stdout: string, stderr: string) => void,
-  onCancel?: (cancel: () => void) => void): Promise<EdProgramResult> {
+  onCancel?: (cancel: () => void) => void, sshGeneration?: number): Promise<EdProgramResult> {
   const { promise, resolve } = Promise.withResolvers<EdProgramResult>();
   let id: number;
-  try { id = N.programStart(program, args, input, timeoutMs); }
+  try { id = sshGeneration === undefined ? N.programStart(program, args, input, timeoutMs) : N.programStart(program, args, input, timeoutMs, sshGeneration); }
   catch (e) { resolve({ status: 'error', stdout: '', stderr: '', error: String(e) }); return promise; }
   let stdout = '', stderr = '', stdoutInvalidUtf8 = false;
   const poll = () => {
@@ -340,5 +340,7 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
   return host;
 }
 
-globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname, get HOME() { return HOME; }, get CWD() { return CWD; } };
+globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname,
+  runSsh: (dest, port, command, input, generation, output, cancel) => runProgram(dest, [port, command], input, 120_000, output, cancel, generation),
+  get HOME() { return HOME; }, get CWD() { return CWD; } };
 })();
