@@ -30,6 +30,18 @@ fn fixture(name: &str) -> (PathBuf, Pty) {
   (evil-emacs-state)
   (evil-exit-emacs-state))
 (define-command (fixture-mark) (set-mark (point)))
+(define-command (fixture-back) (switch-to-buffer "*Brain Status*"))
+(define-command (fixture-buffer-info)
+  (let ((names (map buffer-name (buffer-list))) (dirty (buffer-modified-p)))
+    (with-current-buffer (get-buffer-create " *fixture info*")
+      (erase-buffer)
+      (insert (if dirty "dirty\n" "clean\n"))
+      (for-each (lambda (name) (insert name "\n")) names)
+      (write-region #f #f "info.out"))))
+(define-command (fixture-kill) (kill-buffer (current-buffer)))
+(define-command (fixture-dump-conflict)
+  (let ((name (string-append "*brain current: " (buffer-name) "*")))
+    (with-current-buffer name (write-region #f #f "conflict.out"))))
 (define-key global-map "C-x B" 'brain-status)
 (define-key global-map "C-x P" 'fixture-goto)
 (define-key global-map "C-x W" 'fixture-dump)
@@ -37,6 +49,10 @@ fn fixture(name: &str) -> (PathBuf, Pty) {
 (define-key global-map "C-x N" 'fixture-normal)
 (define-key global-map "C-x M" 'fixture-motion)
 (define-key global-map "C-x K" 'fixture-mark)
+(define-key global-map "C-x R" 'fixture-back)
+(define-key global-map "C-x I" 'fixture-buffer-info)
+(define-key global-map "C-x Y" 'fixture-kill)
+(define-key global-map "C-x J" 'fixture-dump-conflict)
 "#,
     )
     .unwrap();
@@ -196,4 +212,246 @@ fn refresh_keeps_point_and_folds_and_both_keymaps_apply_to_regions() {
     action(&mut t, "\t", b"Waiting task body");
     t.keys("q\x18\x03");
     assert_eq!(t.exit(), 0);
+}
+
+fn mark(dir: &Path, name: &str) {
+    fs::write(dir.join(name), "").unwrap();
+}
+
+fn wait_file(t: &mut Pty, dir: &Path, name: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !dir.join(name).exists() {
+        assert!(std::time::Instant::now() < deadline, "fixture never created {name}");
+        t.pump(20);
+    }
+}
+
+fn remote(dir: &Path, changes: &str) {
+    fs::write(dir.join("remote.new"), changes).unwrap();
+    fs::rename(dir.join("remote.new"), dir.join("remote.json")).unwrap();
+}
+
+fn calls(dir: &Path, needle: &str) -> usize {
+    read(dir.join("calls")).lines().filter(|line| line.contains(needle)).count()
+}
+
+fn replace_title(t: &mut Pty, before: &str, title: &str, confirmation: &[u8]) {
+    action(t, &format!("e{}{title}\r", "\x7f".repeat(before.len())), confirmation);
+}
+
+#[test]
+fn body_save_refuses_a_stale_draft_and_preserves_remote_text() {
+    let (dir, mut t) = fixture("brain-body-stale");
+    go(&mut t, "Alpha next task");
+    action(&mut t, "b", b"Original task body");
+    t.keys("0iLocal: ").esc();
+    remote(&dir, r#"{"alpha-id":{"revision":2,"body":"Remote body version"}}"#);
+    action(&mut t, "\x18\x13", b"no write sent");
+    assert_eq!(calls(&dir, "\"set\""), 0);
+    action(&mut t, "\x18J", b"Wrote conflict.out");
+    assert_eq!(read(dir.join("conflict.out")), "Remote body version");
+    dump(&mut t);
+    assert_eq!(read(dir.join("status.out")), "Local: Original task body");
+    action(&mut t, "\x18I", b"Wrote info.out");
+    assert!(read(dir.join("info.out")).starts_with("dirty\n"));
+}
+
+#[test]
+fn body_merge_clash_keeps_the_draft_dirty_and_shows_the_replaced_text() {
+    let (dir, mut t) = fixture("brain-body-clash");
+    go(&mut t, "Alpha next task");
+    action(&mut t, "b", b"Original task body");
+    t.keys("0iLocal: ").esc();
+    mark(&dir, "hold-body-write");
+    t.keys("\x18\x13");
+    wait_file(&mut t, &dir, "held-body-write");
+    remote(&dir, r#"{"alpha-id":{"revision":2,"body":"Won the preflight race"}}"#);
+    mark(&dir, "release-body-write");
+    t.wait_for(0, b"replaced what had changed since");
+    action(&mut t, "\x18J", b"Wrote conflict.out");
+    assert_eq!(read(dir.join("conflict.out")), "Won the preflight race");
+    action(&mut t, "\x18I", b"Wrote info.out");
+    assert!(read(dir.join("info.out")).starts_with("dirty\n"));
+}
+
+#[test]
+fn batch_undo_checks_each_task_immediately_before_its_own_write() {
+    let (dir, mut t) = fixture("brain-undo-race");
+    go(&mut t, "Alpha next task");
+    action(&mut t, "Vjpb", b"Saved 2/2 Brain item(s)");
+    mark(&dir, "hold-undo-alpha-id");
+    t.keys("u");
+    wait_file(&mut t, &dir, "held-undo-alpha-id");
+    remote(&dir, r#"{"beta-id":{"revision":3,"props":{"priority":"C"}}}"#);
+    mark(&dir, "release-undo-alpha-id");
+    t.wait_for(0, b"Undid 1/2 Brain item(s)");
+    assert_eq!(calls(&dir, "--priority=none"), 1);
+    argv(&dir, r#"["--json","task","set","--priority=none","--base-revision=2","--","alpha-id"]"#);
+    dump(&mut t);
+    assert!(read(dir.join("status.out")).contains("[#C]  Beta next task"));
+}
+
+#[test]
+fn dirty_and_saving_drafts_block_kill_and_terminal_exit() {
+    let (dir, mut t) = fixture("brain-draft-quit");
+    go(&mut t, "Alpha next task");
+    action(&mut t, "b", b"Original task body");
+    t.keys("0iUnsaved: ").esc();
+    action(&mut t, "\x18Y", b"unsaved Brain draft; not killing buffer");
+    action(&mut t, "\x18\x03", b"unsaved Brain draft; not exiting");
+    mark(&dir, "hold-body-write");
+    t.keys("\x18\x13");
+    wait_file(&mut t, &dir, "held-body-write");
+    action(&mut t, "\x18Y", b"Brain save in progress; not killing buffer");
+    action(&mut t, "\x18\x03", b"Brain save in progress; not exiting");
+    mark(&dir, "release-body-write");
+    t.wait_for(0, b"Saved 1/1 Brain item(s)");
+    assert_eq!(read(dir.join("alpha-id.stdin")), "Unsaved: Original task body");
+    t.keys("\x18Y\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn reopened_dashboard_waits_for_the_existing_write() {
+    let (dir, mut t) = fixture("brain-reopen-write");
+    go(&mut t, "Alpha next task");
+    mark(&dir, "hold-title-write");
+    replace_title(&mut t, "Alpha next task", "Delayed title", "[saving…]".as_bytes());
+    wait_file(&mut t, &dir, "held-title-write");
+    t.keys("\x18Y\x18B");
+    action(&mut t, "a", b"A Brain status write is already running");
+    let from = t.out.len();
+    mark(&dir, "release-title-write");
+    t.wait_for(from, b"Delayed title");
+    dump(&mut t);
+    assert!(read(dir.join("status.out")).contains("Delayed title"));
+    assert_eq!(calls(&dir, "\"set\""), 1);
+    assert_eq!(calls(&dir, "\"add\""), 0);
+}
+
+#[test]
+fn refreshed_title_neither_rewrites_unchanged_prefill_nor_rebases_a_typed_title() {
+    for changed_input in [false, true] {
+        let (dir, mut t) = fixture(if changed_input { "brain-title-edit" } else { "brain-title-accept" });
+        go(&mut t, "Alpha next task");
+        mark(&dir, "hold-open");
+        t.keys("g");
+        wait_file(&mut t, &dir, "held-open");
+        action(&mut t, "e", b"Title:");
+        remote(&dir, r#"{"alpha-id":{"revision":2,"title":"Remote renamed task"}}"#);
+        let from = t.out.len();
+        mark(&dir, "release-open");
+        t.wait_for(from, b"Remote renamed task");
+        if changed_input {
+            action(&mut t, " extra\r", b"title changed while prompting");
+        } else {
+            action(&mut t, "\r", b"No Brain changes");
+        }
+        assert_eq!(calls(&dir, "\"set\""), 0);
+    }
+}
+
+#[test]
+fn refreshed_range_with_a_new_task_requires_reselection() {
+    let (dir, mut t) = fixture("brain-reselect");
+    go(&mut t, "Alpha next task");
+    mark(&dir, "hold-open");
+    t.keys("g");
+    wait_file(&mut t, &dir, "held-open");
+    t.keys("Vj");
+    remote(&dir, r#"{"inserted-id":{"index":2,"title":"Inserted between tasks","props":{"state":"next"}}}"#);
+    let from = t.out.len();
+    mark(&dir, "release-open");
+    t.wait_for(from, b"Inserted between tasks");
+    action(&mut t, "x", b"reselect tasks before writing");
+    assert_eq!(calls(&dir, "\"set\""), 0);
+    go(&mut t, "Inserted between tasks");
+    action(&mut t, "Vx", b"Saved 1/1 Brain item(s)");
+    argv(&dir, r#"["--json","task","set","--state=done","--base-revision=1","--","inserted-id"]"#);
+}
+
+#[test]
+fn overlapping_body_opens_and_both_note_paths_reuse_the_live_draft() {
+    let (dir, mut t) = fixture("brain-shared-drafts");
+    go(&mut t, "Alpha next task");
+    mark(&dir, "hold-show-alpha-id");
+    t.keys("b");
+    wait_file(&mut t, &dir, "held-show-alpha-id");
+    remote(&dir, r#"{"alpha-id":{"revision":2,"body":"Newer task body"}}"#);
+    action(&mut t, "b", b"Newer task body");
+    t.keys("0iLocal: ").esc().keys("\x18R");
+    let from = t.out.len();
+    mark(&dir, "release-show-alpha-id");
+    t.wait_for(from, b"Local: Newer task body");
+    action(&mut t, "\x18I", b"Wrote info.out");
+    let info = read(dir.join("info.out"));
+    assert!(info.starts_with("dirty\n"));
+    assert_eq!(info.lines().filter(|l| l.contains("Brain body: Alpha next task")).count(), 1);
+
+    t.keys("\x18R");
+    go(&mut t, "Recent note");
+    action(&mut t, "\r", b"Original note body");
+    t.keys("0iNote draft: ").esc().keys("\x18R");
+    go(&mut t, "Recent note");
+    action(&mut t, "b", b"Note draft: Original note body");
+    action(&mut t, "\x18I", b"Wrote info.out");
+    let info = read(dir.join("info.out"));
+    assert!(info.starts_with("dirty\n"));
+    assert_eq!(info.lines().filter(|l| l.contains("note: Recent note")).count(), 1);
+}
+
+#[test]
+fn unusable_write_replies_refetch_the_item_or_creation_list() {
+    let (dir, mut t) = fixture("brain-unknown");
+    go(&mut t, "Alpha next task");
+    replace_title(&mut t, "Alpha next task", "Unconfirmed edit", b"item refetched");
+    argv(&dir, r#"["--json","show","--","alpha-id"]"#);
+    dump(&mut t);
+    let text = read(dir.join("status.out"));
+    assert!(text.contains("Unconfirmed edit") && !text.contains("[saving"));
+    let open_reads = calls(&dir, "--state=open");
+    action(&mut t, "aUnconfirmed task\r", b"check refreshed status before retrying");
+    assert!(calls(&dir, "--state=open") > open_reads);
+    dump(&mut t);
+    let text = read(dir.join("status.out"));
+    assert_eq!(text.matches("Unconfirmed task").count(), 1);
+    assert!(!text.contains("[saving"));
+    assert_eq!(calls(&dir, "\"add\""), 1);
+}
+
+#[test]
+fn newest_record_filters_agenda_and_concurrent_due_removal_refetches_it() {
+    let (dir, mut t) = fixture("brain-agenda-skew");
+    fs::remove_file(dir.join("agenda-read")).unwrap();
+    mark(&dir, "hold-done");
+    t.keys("g");
+    wait_file(&mut t, &dir, "held-done");
+    wait_file(&mut t, &dir, "agenda-read");
+    remote(&dir, r#"{"agenda-id":{"revision":2,"title":"Concurrently closed task","props":{"state":"done"}},"alpha-id":{"revision":2,"props":{"due":"2000-01-01"}}}"#);
+    let from = t.out.len();
+    mark(&dir, "release-done");
+    t.wait_for(from, b"Concurrently closed task");
+    dump(&mut t);
+    let text = read(dir.join("status.out"));
+    assert!(text.contains("agenda (0)"));
+    assert_eq!(text.matches("Concurrently closed task").count(), 1);
+    action(&mut t, "g", b"agenda (1)");
+    go(&mut t, "Alpha next task");
+    remote(&dir, r#"{"agenda-id":{"revision":2,"title":"Concurrently closed task","props":{"state":"done"}},"alpha-id":{"revision":3,"props":{"due":null}}}"#);
+    fs::remove_file(dir.join("agenda-read")).unwrap();
+    action(&mut t, "pa", b"Saved 1/1 Brain item(s)");
+    wait_file(&mut t, &dir, "agenda-read");
+    dump(&mut t);
+    let text = read(dir.join("status.out"));
+    assert!(text.contains("agenda (0)") && text.contains("[#A]  Alpha next task"));
+}
+
+#[test]
+fn task_region_skips_notes_and_section_headers() {
+    let (dir, mut t) = fixture("brain-mixed-region");
+    go(&mut t, "Waiting task body");
+    action(&mut t, "V4jpa", b"Saved 2/2 Brain item(s)");
+    argv(&dir, r#"["--json","task","set","--priority=A","--base-revision=1","--","waiting-id"]"#);
+    argv(&dir, r#"["--json","task","set","--priority=A","--base-revision=1","--","new-done-id"]"#);
+    assert_eq!(calls(&dir, "\"set\""), 2);
 }

@@ -13,7 +13,7 @@ type Fields = Record<string, unknown>;
 type Item = (BrainTask & { kind: 'task'; updated_at?: string }) | {
   kind: 'note'; id: string; title: string; tags: string[]; revision?: number; body?: string | null;
 };
-interface Line { start: number; end: number; section?: Section; id?: string }
+interface Line { start: number; end: number; section?: Section; id?: string; task?: boolean }
 interface Anchor { line?: Line; column: number; atEnd: boolean }
 interface Plan { before: Item; fields: Fields }
 interface Status {
@@ -28,15 +28,16 @@ interface Status {
   pending: Map<string, Item>;
   refresh: number;
   loading: boolean;
-  reading: boolean;
-  busy: boolean;
+  reading: Promise<void> | null;
+  regionEpoch: number;
+  reselect: boolean;
   refreshQueued: boolean;
   undo: Plan[];
   undoNote: string;
 }
 const models = new WeakMap<EdBuffer, Status>();
 const linkBuffers = new WeakSet<EdBuffer>();
-const drafts = new WeakMap<EdBuffer, string>();
+let activeWrite: Status | null = null;
 const object = (x: unknown): x is Fields => !!x && typeof x === 'object' && !Array.isArray(x);
 const stateOf = (t: BrainTask) => t.props.state || 'todo';
 const closed = (t: BrainTask & { updated_at?: string }) => Date.parse(String(t.props.closed ?? t.updated_at ?? '')) || 0;
@@ -60,6 +61,7 @@ function formatItem(item: Item) {
 function render(s: Status) {
   if (!live(s)) return;
   const b = s.b, old = s.lines;
+  const selected = taskRegion(s);
   const anchor = (p: number) => {
     const line = old[Ed.lineNoB(b, p) - 1];
     return { line, column: line ? Math.max(0, p - line.start) : 0, atEnd: !!line && p >= line.end };
@@ -68,8 +70,8 @@ function render(s: Status) {
   const windows = Ed.windowList().filter(w => w.buffer === b).map(w => ({ w, point: anchor(w.pt), start: anchor(w.start) }));
   let text = '';
   const lines: Line[] = [];
-  const line = (content: string, section?: Section, id?: string) => {
-    lines.push({ start: text.length, end: text.length + content.length, section, id });
+  const line = (content: string, section?: Section, id?: string, task?: boolean) => {
+    lines.push({ start: text.length, end: text.length + content.length, section, id, task });
     text += content + '\n';
   };
   line(`Brain · ${s.identity}${s.loading ? ' · Refreshing…' : ''}   [? keys]`);
@@ -78,7 +80,7 @@ function render(s: Status) {
     line(`${folded ? '▸' : '▾'} ${SECTIONS[section]} (${ids.length})${err ? ' ! ' + cli.oneLine(err) : ''}`, section);
     if (!folded) for (const id of ids) {
       const optimistic = s.pending.get(id), item = optimistic || s.items.get(id)!;
-      line(`  ${formatItem(item)}${optimistic ? '  [saving…]' : ''}`, section, id);
+      line(`  ${formatItem(item)}${optimistic ? '  [saving…]' : ''}`, section, id, !!id && item.kind === 'task');
     }
   }
   function relocate(a: Anchor) {
@@ -94,6 +96,15 @@ function render(s: Status) {
   s.lines = lines;
   b.pt = nextPoint;
   b.mark = nextMark;
+  if (selected) {
+    const now = taskRegion(s);
+    if (!now || selected.size !== now.size || [...selected].some(id => !now.has(id))) {
+      s.regionEpoch++;
+      s.reselect = true;
+      if (Evil.stateOf(b) === 'visual') Evil.setState(b, 'motion');
+      b.markActive = false;
+    }
+  }
   for (const { w, point, start } of windows) {
     w.pt = w === E.sel ? b.pt : relocate(point);
     w.start = relocate(start);
@@ -108,16 +119,16 @@ function tasks(value: unknown, key: string) {
 }
 
 async function refresh(s: Status) {
-  if (s.busy || s.reading) { s.refreshQueued = true; return; }
+  if (activeWrite || s.reading) { s.refreshQueued = true; render(s); return; }
   if (!cli.enabled()) return signal('user-error', 'Brain status requires the local Brain CLI');
-  s.reading = true;
   s.refreshQueued = false;
-  try { await loadSnapshot(s); }
-  finally { s.reading = false; resumeRefresh(s); }
+  s.reading = loadSnapshot(s);
+  try { await s.reading; }
+  finally { s.reading = null; resumeRefresh(s); }
 }
 
 function resumeRefresh(s: Status) {
-  if (s.refreshQueued && !s.reading && !s.busy && live(s))
+  if (s.refreshQueued && !s.reading && !activeWrite && live(s))
     void refresh(s).catch(e => { Ed.message(Ed.errorText(e)); Ed.scheduleRender(); });
 }
 
@@ -148,30 +159,42 @@ async function loadSnapshot(s: Status) {
         .slice(0, RECENT).map(n => ({ kind: 'note' as const, id: n.id as string, title: n.title as string,
           tags: Array.isArray(n.tags) ? n.tags.filter((tag: unknown): tag is string => typeof tag === 'string') : [] }));
     }),
-    cli.request('brain-tasks', { state: 'done', limit: PAGE }).then(value => tasks(object(value) && value.tasks, 'done tasks')
-      .filter(t => stateOf(t) === 'done').sort((a, b) => closed(b) - closed(a)).slice(0, RECENT)),
+    cli.request('brain-tasks', { state: 'done', limit: PAGE }).then(value => tasks(object(value) && value.tasks, 'done tasks')),
   ]);
   if (!live(s) || s.refresh !== generation) return;
   s.loading = false;
   const items = new Map<string, Item>();
+  function newest(rows: Item[]) {
+    for (const item of rows) {
+      const previous = items.get(item.id) ?? s.items.get(item.id);
+      items.set(item.id, previous && (previous.revision ?? -1) > (item.revision ?? -1) && item.kind === 'task' ? previous : item);
+    }
+  }
+  for (const result of [agenda, open, done, notes]) if (result.status === 'fulfilled') newest(result.value);
   function replace(section: Section, rows: Item[]) {
     delete s.errors[section];
-    s.rows[section] = [...new Set(rows.map(item => {
-      if (item.kind === 'note' || (items.get(item.id)?.revision ?? -1) <= item.revision) items.set(item.id, item);
-      return item.id;
-    }))];
+    s.rows[section] = [...new Set(rows.map(item => item.id))];
   }
   s.identity = identity.status === 'fulfilled' ? identity.value : cli.oneLine(Ed.errorText(identity.reason));
   if (agenda.status === 'fulfilled') { s.day = day; replace('agenda', agenda.value); }
   else failed(agenda.reason, 'agenda');
   if (open.status === 'fulfilled') {
-    replace('next', open.value.filter(t => stateOf(t) === 'next'));
-    replace('waiting', open.value.filter(t => stateOf(t) === 'waiting'));
+    replace('next', open.value);
+    replace('waiting', open.value);
   } else failed(open.reason, 'next', 'waiting');
   if (notes.status === 'fulfilled') replace('notes', notes.value); else failed(notes.reason, 'notes');
   if (done.status === 'fulfilled') replace('done', done.value); else failed(done.reason, 'done');
   // Keep the last snapshot of a section that could not refresh, but prefer a newer copy of any shared item.
-  for (const section of sections) for (const id of s.rows[section]) if (!items.has(id)) items.set(id, s.items.get(id)!);
+  for (const section of sections) {
+    s.rows[section] = s.rows[section].filter(id => {
+      const item = items.get(id) ?? s.items.get(id);
+      if (!item || item.kind === 'task' && !belongs(section, item, s.day)) return false;
+      items.set(id, item);
+      return true;
+    });
+  }
+  s.rows.done.sort((a, b) => closed(items.get(b) as BrainTask) - closed(items.get(a) as BrainTask));
+  s.rows.done.splice(RECENT);
   s.items = items;
   render(s);
 }
@@ -183,14 +206,24 @@ function start(name: string, run: () => Promise<unknown>): false {
   return false;
 }
 
-function targets(s: Status, several: boolean) {
+function taskRegion(s: Status): Set<string> | null {
   const b = s.b, visual = Evil.stateOf(b) === 'visual';
-  const lo = several && b.markActive && b.mark !== null ? Math.min(b.pt, b.mark) : b.pt;
-  const hi = several && b.markActive && b.mark !== null ? Math.max(b.pt, b.mark) + (visual ? 1 : 0) : b.pt;
+  if (!b.markActive || b.mark === null || !visual && b.mark === b.pt) return null;
+  const lo = Math.min(b.pt, b.mark), hi = Math.max(b.pt, b.mark) + (visual ? 1 : 0);
   const first = Ed.lineNoB(b, lo) - 1, last = Ed.lineNoB(b, Math.max(lo, hi - 1)) - 1;
-  const ids = [...new Set(s.lines.slice(first, last + 1).flatMap(l => l.id === undefined ? [] : [l.id]))];
-  if (!ids.length) return signal('user-error', 'No Brain item selected');
+  const ids = new Set<string>();
+  for (let i = first; i <= last; i++) {
+    const row = s.lines[i];
+    if (row?.task && row.id) ids.add(row.id);
+  }
   return ids;
+}
+
+function itemAt(s: Status) {
+  const id = s.lines[Ed.lineNoB(s.b, s.b.pt) - 1]?.id;
+  if (id === undefined) return signal('user-error', 'No Brain item selected');
+  if (!id) return signal('user-error', 'This item is still being created');
+  return id;
 }
 
 function existing(s: Status, id: string) {
@@ -202,7 +235,7 @@ function existing(s: Status, id: string) {
 function ready(s: Status) {
   if (!live(s)) signal('user-error', 'Open Brain status before saving this change');
   if (!cli.enabled()) signal('user-error', 'Brain status requires the local Brain CLI');
-  if (s.busy) signal('user-error', 'A Brain status write is already running');
+  if (activeWrite) signal('user-error', 'A Brain status write is already running');
 }
 
 function patched(before: Item, fields: Fields): Item {
@@ -232,7 +265,18 @@ function inverse(before: Item, after: Item, fields: Fields) {
   return back;
 }
 
-function place(s: Status, item: Item, fields: Fields | null) {
+function belongs(section: Section, task: BrainTask, day: string) {
+  const state = stateOf(task);
+  if (section === 'notes') return false;
+  if (section !== 'agenda') return state === section;
+  return state !== 'done' && state !== 'cancelled' && ['due', 'scheduled'].some(key => {
+    const value = task.props[key];
+    return typeof value === 'string' && value.slice(0, 10) <= day;
+  });
+}
+
+function place(s: Status, item: Item) {
+  const previous = s.items.get(item.id);
   s.items.set(item.id, item);
   function show(section: Section, yes: boolean, recent = false) {
     const ids = s.rows[section], at = ids.indexOf(item.id);
@@ -243,27 +287,24 @@ function place(s: Status, item: Item, fields: Fields | null) {
     }
   }
   if (item.kind === 'note') { show('notes', true, true); return; }
-  const state = stateOf(item);
-  // Do not reclassify an agenda occurrence on an unrelated write; the server owns that query.
-  if (!fields || 'state' in fields || 'due' in fields || 'scheduled' in fields) {
-    const dated = ['due', 'scheduled'].some(k => typeof item.props[k] === 'string' && item.props[k].slice(0, 10) <= s.day);
-    show('agenda', state !== 'done' && state !== 'cancelled' && dated);
-  }
-  show('next', state === 'next');
-  show('waiting', state === 'waiting');
-  show('done', state === 'done', !s.rows.done.includes(item.id));
+  if (!previous || previous.kind !== 'task' || ['state', 'due', 'scheduled'].some(key => previous.props[key] !== item.props[key]))
+    s.refreshQueued = true;
+  // Only the authoritative agenda can add an occurrence; remove one known to be obsolete now.
+  if (!belongs('agenda', item, s.day)) show('agenda', false);
+  for (const section of ['next', 'waiting', 'done'] as const)
+    show(section, belongs(section, item, s.day), section === 'done' && !s.rows.done.includes(item.id));
 }
 
 function taskReply(value: unknown, id?: string) {
   const t = tasks([value], 'a saved task')[0];
-  if (!t || (id !== undefined && t.id !== id)) return signal('user-error', 'Brain did not confirm the saved task');
+  if (!t || (id !== undefined && t.id !== id)) throw new BrainWriteError('Brain did not confirm the saved task', true);
   return t;
 }
 
 function noteReply(value: unknown, predicted: Item & { kind: 'note' }, id?: string) {
   if (!object(value) || typeof value.id !== 'string' || !value.id || (id !== undefined && value.id !== id)
       || typeof value.revision !== 'number' || !Number.isSafeInteger(value.revision))
-    return signal('user-error', 'Brain did not confirm the saved note');
+    throw new BrainWriteError('Brain did not confirm the saved note', true);
   return { ...predicted, id: value.id, revision: value.revision,
     title: typeof value.title === 'string' ? value.title : predicted.title,
     body: typeof value.body === 'string' || value.body === null ? value.body : predicted.body,
@@ -272,50 +313,90 @@ function noteReply(value: unknown, predicted: Item & { kind: 'note' }, id?: stri
 
 function begin(s: Status) {
   ready(s);
-  s.busy = true;
+  activeWrite = s;
   if (s.loading) s.refreshQueued = true;
   s.refresh++;
   s.loading = false;
 }
 
 function finish(s: Status) {
-  s.busy = false;
+  activeWrite = null;
   s.pending.clear();
   render(s);
   resumeRefresh(s);
+  const current = Ed.getBuffer(NAME), reopened = current && models.get(current);
+  if (reopened && reopened !== s) resumeRefresh(reopened);
 }
 
-async function change(s: Status, plans: Plan[], undo = false, saved?: (item: Item) => void) {
+function bodyConflict(b: EdBuffer, text: string) {
+  const current = Ed.getBufferCreate(`*brain current: ${b.name}*`);
+  Ed.switchMajorMode(current, 'markdown-mode');
+  current.text = text; current.pt = 0; current.readOnly = true;
+  current.modified = false; current.undo = []; current.redo = [];
+  if (E.sel?.buffer === b && !E.mini) Ed.popToBuffer(current, false);
+  return current.name;
+}
+
+function taskFieldsMatch(before: BrainTask, latest: BrainTask, fields: Fields) {
+  if (before.revision !== latest.revision) return false;
+  return Object.keys(fields).every(key => {
+    if (key === 'body') return (before.body ?? '') === (latest.body ?? '');
+    if (key === 'title') return before.title === latest.title;
+    if (key === 'add_tags' || key === 'remove_tags')
+      return (fields[key] as string[]).every(tag => before.tags.includes(tag) === latest.tags.includes(tag));
+    return (before.props[key] ?? null) === (latest.props[key] ?? null);
+  });
+}
+
+async function reconcileItem(s: Status, before: Item) {
+  const n = await cli.node(before.id);
+  if (n.id !== before.id) throw new BrainWriteError('Brain returned a different item', false);
+  place(s, before.kind === 'task' ? taskReply(n, before.id) : noteReply(n, before, before.id));
+}
+
+async function change(s: Status, plans: Plan[], undo = false, draft?: EdBuffer, saved?: (item: Item) => void) {
   begin(s);
   const back: Plan[] = [], failedUndos: Plan[] = [], reports: string[] = [], irreversible: string[] = [];
-  let succeeded = 0;
+  let succeeded = 0, unknown = false;
   try {
-    if (undo) for (const { before } of plans) {
-      // Note edits already compare the expected revision in the CLI. Tasks only have a merge base.
-      if (before.kind === 'note') continue;
-      const latest = await cli.node(before.id);
-      if (latest.id !== before.id || latest.revision !== before.revision)
-        return signal('user-error', `Cannot undo ${cli.oneLine(before.title)}: its revision changed`);
-    }
-    for (const { before, fields } of plans) {
-      s.pending.set(before.id, patched(s.items.get(before.id) || before, fields));
-    }
+    for (const { before, fields } of plans) s.pending.set(before.id, patched(s.items.get(before.id) || before, fields));
     render(s);
-    // A batch is not atomic in Brain. Confirm or roll back each id independently, using bounded concurrency.
+    // Check each guarded task immediately before its own merge, not before the batch.
     for (const plan of plans) {
       const { before, fields } = plan;
+      let sent = false;
       try {
+        if (before.kind === 'task' && (undo || 'body' in fields)) {
+          const latest = taskReply(await cli.node(before.id), before.id);
+          if (!taskFieldsMatch(before, latest, fields)) {
+            place(s, latest);
+            throw new BrainWriteError('Brain task changed since it was seen; no write sent', false,
+              'body' in fields ? (typeof latest.body === 'string' ? latest.body : '') : undefined);
+          }
+        }
+        sent = true;
         const value = before.kind === 'task'
-          ? await cli.request('brain-task-set', { ...fields, base_revision: before.revision }, before.id)
-          : await cli.request('brain-note-set', { ...fields, expect_revision: before.revision }, before.id);
+          ? await cli.write('brain-task-set', { ...fields, base_revision: before.revision }, before.id)
+          : await cli.write('brain-note-set', { ...fields, expect_revision: before.revision }, before.id);
         const after = before.kind === 'task' ? taskReply(value, before.id) : noteReply(value, { ...before, body: fields.body as string }, before.id);
-        place(s, after, fields);
-        succeeded++;
+        place(s, after);
         const clash = cli.replacedText(value);
-        if (clash) reports.push(cli.oneLine(before.title) + clash);
-        if (!undo) {
+        if (clash) {
+          let report = cli.oneLine(before.title) + clash;
+          const replaced = object(value) && Array.isArray(value.clashes) ? value.clashes.find(c => object(c) && c.field === 'body') : undefined;
+          if (draft) {
+            draft.modified = true;
+            if (replaced && (typeof replaced.was === 'string' || replaced.was === null))
+              report += `; replaced body in ${bodyConflict(draft, replaced.was ?? '')}`;
+          }
+          reports.push(report);
+          irreversible.push(cli.oneLine(before.title));
+          if (undo || draft) continue;
+        }
+        succeeded++;
+        if (!undo && !clash) {
           const repeating = before.kind === 'task' && fields.state === 'done' && (before.props.recur || (after.kind === 'task' && stateOf(after) !== 'done'));
-          if (repeating || clash) irreversible.push(cli.oneLine(before.title));
+          if (repeating) irreversible.push(cli.oneLine(before.title));
           else {
             const fieldsBack = inverse(before, after, fields);
             if (Object.keys(fieldsBack).length) back.push({ before: after, fields: fieldsBack });
@@ -323,20 +404,36 @@ async function change(s: Status, plans: Plan[], undo = false, saved?: (item: Ite
         }
         saved?.(after);
       } catch (e) {
-        if (undo) failedUndos.push(plan);
-        reports.push(`${cli.oneLine(before.title)}: ${Ed.errorText(e)}`);
+        const message = e instanceof BrainWriteError ? e.message : Ed.errorText(e);
+        let report = `${cli.oneLine(before.title)}: ${message}`;
+        if (draft) draft.modified = true;
+        if (sent && e instanceof BrainWriteError && e.unknownOutcome) {
+          unknown = true;
+          s.pending.delete(before.id);
+          render(s);
+          report += '; write outcome unknown';
+          try { await reconcileItem(s, before); report += '; item refetched, check before retrying'; }
+          catch (readError) {
+            report += `; could not refetch: ${readError instanceof BrainWriteError ? readError.message : Ed.errorText(readError)}; refresh before retrying`;
+            s.refreshQueued = true;
+          }
+        } else if (undo) failedUndos.push(plan);
+        if (draft && e instanceof BrainWriteError && e.currentBody !== undefined)
+          report += `; current body in ${bodyConflict(draft, e.currentBody)}`;
+        reports.push(report);
       } finally {
         s.pending.delete(before.id);
         render(s);
       }
     }
     if (undo) { s.undo = failedUndos; s.undoNote = 'Nothing to undo'; }
-    else if (succeeded) {
+    else if (succeeded || irreversible.length || unknown) {
       s.undo = back;
-      s.undoNote = irreversible.length ? `Cannot undo: ${irreversible.join(', ')} (recurrence or concurrent edits)` : 'Nothing to undo';
+      s.undoNote = irreversible.length ? `Cannot undo: ${irreversible.join(', ')} (recurrence or concurrent edits)`
+        : unknown ? 'Cannot undo a write with an unknown outcome' : 'Nothing to undo';
     }
     Ed.message([`${undo ? 'Undid' : 'Saved'} ${succeeded}/${plans.length} Brain item(s)`, ...reports,
-      ...(irreversible.length ? [s.undoNote] : [])].join(' — '));
+      ...(!undo && irreversible.length ? [s.undoNote] : [])].join(' — '));
   } finally { finish(s); }
 }
 
@@ -351,14 +448,32 @@ async function create(s: Status, kind: Item['kind'], title: string) {
   render(s);
   try {
     const after = optimistic.kind === 'task'
-      ? taskReply(await cli.request('brain-task-add', { title, state: 'next', ...(tags.length ? { tags } : {}) }))
-      : noteReply(await cli.request('brain-note-add', { title, body: '' }), optimistic);
+      ? taskReply(await cli.write('brain-task-add', { title, state: 'next', ...(tags.length ? { tags } : {}) }))
+      : noteReply(await cli.write('brain-note-add', { title, body: '' }), optimistic);
     s.rows[section].shift();
     for (const line of s.lines) if (line.id === '') line.id = after.id;
-    place(s, after, null);
+    place(s, after);
     s.undo = [];
     s.undoNote = 'Brain CLI does not expose deletion; creation cannot be undone';
     Ed.message(`Added Brain ${kind}: ${cli.oneLine(after.title)}`);
+  } catch (e) {
+    if (!(e instanceof BrainWriteError)) throw e;
+    if (!e.unknownOutcome) return signal('user-error', e.message);
+    s.rows[section].shift();
+    s.pending.delete('');
+    s.undo = [];
+    s.undoNote = 'Cannot undo a creation with an unknown outcome';
+    render(s);
+    Ed.message(`Brain creation outcome unknown: ${e.message}; checking status before retry`);
+    await s.reading;
+    const current = Ed.getBuffer(NAME), displayed = current && models.get(current);
+    if (displayed && live(displayed)) {
+      displayed.refreshQueued = false;
+      await loadSnapshot(displayed);
+    }
+    Ed.message(`Brain creation outcome unknown: ${e.message}; ${displayed && live(displayed) && !displayed.errors[section]
+      ? 'check refreshed status before retrying; a retry can duplicate it'
+      : 'could not confirm in status; refresh before retrying'}`);
   } finally {
     if (s.rows[section][0] === '') s.rows[section].shift();
     finish(s);
@@ -371,42 +486,54 @@ function selectedFrom(s: Status) {
   return () => live(s) && E.sel === w && w?.buffer === s.b && !E.mini;
 }
 
-async function editBody(s: Status, item: Item) {
-  const selected = selectedFrom(s), existingDraft = E.buffers.find(b => drafts.get(b) === item.id);
-  if (existingDraft && (existingDraft.modified || existingDraft.saving)) { Ed.setWindowBuffer(existingDraft); return; }
-  const n = await cli.node(item.id);
-  if (!selected()) return;
-  if (existingDraft && (existingDraft.modified || existingDraft.saving)) { Ed.setWindowBuffer(existingDraft); return; }
-  if (n.id !== item.id || !Number.isSafeInteger(n.revision)) return signal('user-error', 'Brain did not return this item and its revision');
-  if (item.kind === 'note' && n.props && Object.hasOwn(n.props, 'sources'))
-    return signal('user-error', 'This note is projected from a file; use RET to visit the source');
-  let before: Item = item.kind === 'task' ? { ...item, props: n.props || {}, title: n.title, body: n.body, revision: n.revision }
-    : { ...item, title: n.title, body: n.body, revision: n.revision };
-  const b = existingDraft ?? Ed.getBufferCreate(L.call('generate-new-buffer-name', [`*Brain body: ${cli.oneLine(n.title)}*`]) as string);
-  if (!existingDraft) Ed.switchMajorMode(b, 'markdown-mode');
-  if (b.text !== (n.body ?? '')) {
-    const point = b.pt;
-    b.text = n.body ?? '';
-    b.pt = Math.min(point, b.rope.length);
-    b.undo = []; b.redo = [];
-  }
-  Ed.markSaved(b);
-  drafts.set(b, item.id);
-  b.brainBodySave = () => {
-    const body = b.text;
+function enableBodySave(b: EdBuffer, opened: Item) {
+  if (b.brainBody) return;
+  let baseline = opened;
+  b.brainBody = { id: opened.id, save() {
+    if (b.saving) return signal('user-error', 'Brain save in progress');
+    const body = b.text, note = b.brainNote;
+    const before = note ? { ...baseline, title: note.title, revision: note.revision, body: note.body } : baseline;
     if (body === (before.body ?? '')) { Ed.markSaved(b); Ed.message('No Brain body changes'); return false; }
     const current = Ed.getBuffer(NAME), owner = current && models.get(current);
     if (!owner) return signal('user-error', 'Open Brain status before saving this draft');
     ready(owner);
     return start('Brain body', async () => {
       b.saving = true;
-      try { await change(owner, [{ before, fields: { body } }], false, after => {
-        before = after;
+      try { await change(owner, [{ before, fields: { body } }], false, b, after => {
+        baseline = after;
+        if (note) { note.revision = after.revision!; note.body = body; }
         if (b.text === body) Ed.markSaved(b); else b.modified = true;
       }); } finally { b.saving = false; }
     });
-  };
-  Ed.setWindowBuffer(b);
+  } };
+}
+
+function showNoteDraft(n: BrainNode) {
+  const b = cli.openNoteDraft(n);
+  enableBodySave(b, { kind: 'note', id: n.id, title: n.title, tags: n.tags ?? [], revision: n.revision, body: n.body });
+  return b;
+}
+
+async function editBody(s: Status, item: Item) {
+  const selected = selectedFrom(s);
+  const existingDraft = cli.draft(item.id);
+  if (existingDraft?.brainBody) { Ed.setWindowBuffer(existingDraft); return; }
+  const n = await cli.node(item.id);
+  if (!selected()) return;
+  if (n.id !== item.id || !Number.isSafeInteger(n.revision)) return signal('user-error', 'Brain did not return this item and its revision');
+  if (item.kind === 'note') {
+    if (n.props && Object.hasOwn(n.props, 'sources')) return signal('user-error', 'This note is projected from a file; use RET to visit the source');
+    showNoteDraft(n);
+  } else {
+    const liveDraft = cli.draft(item.id);
+    if (liveDraft) { Ed.setWindowBuffer(liveDraft); Ed.scheduleRender(); return; }
+    const b = Ed.getBufferCreate(L.call('generate-new-buffer-name', [`*Brain body: ${cli.oneLine(n.title)}*`]) as string);
+    Ed.switchMajorMode(b, 'markdown-mode');
+    b.text = n.body ?? ''; b.pt = 0;
+    Ed.markSaved(b);
+    enableBodySave(b, taskReply(n, item.id));
+    Ed.setWindowBuffer(b);
+  }
   Ed.message('C-x C-s saves this body to Brain');
   Ed.scheduleRender();
 }
@@ -463,7 +590,7 @@ CMD('brain-status', '', '', 'Open the local Brain CLI dashboard.', () => {
     b.evilState = 'motion'; b.readOnly = true;
     s = { b, identity: 'Identity not loaded', day: Org.strftime('%F', Org.ORG.now()), folded: new Set(),
       rows: { agenda: [], next: [], waiting: [], notes: [], done: [] }, items: new Map(), lines: [], errors: {}, pending: new Map(),
-      refresh: 0, loading: false, reading: false, busy: false, refreshQueued: false, undo: [], undoNote: 'Nothing to undo' };
+      refresh: 0, loading: false, reading: null, regionEpoch: 0, reselect: false, refreshQueued: false, undo: [], undoNote: 'Nothing to undo' };
     models.set(b, s);
   }
   const window = Ed.windowFor(b);
@@ -481,16 +608,25 @@ command('TAB', 'fold', 'Fold or unfold section', () => {
 });
 command('g', 'refresh', 'Refresh', () => { const s = status(); return start('Brain refresh', () => refresh(s)); });
 
-function editTask(key: string, name: string, label: string, read: (first: BrainTask) => Fields | Promise<Fields>) {
+function editTask(key: string, name: string, label: string, read: (tasks: BrainTask[]) => Fields | null | Promise<Fields | null>) {
   command(key, name, label, async () => {
     const s = status();
     ready(s);
-    const ids = targets(s, true), first = existing(s, ids[0]);
-    if (first.kind !== 'task' || ids.some(id => existing(s, id).kind !== 'task'))
-      return signal('user-error', 'Select tasks only; the Brain CLI cannot change note titles or tags');
-    const fields = await read(first);
-    const plans = ids.map(id => ({ before: existing(s, id), fields }))
-      .filter(({ before }) => Object.keys(inverse(before, patched(before, fields), fields)).length);
+    const region = taskRegion(s), epoch = s.regionEpoch;
+    if (s.reselect && !region) return signal('user-error', 'Brain selection changed; reselect tasks before writing');
+    const ids = region ? [...region] : [itemAt(s)];
+    const shown = ids.map(id => existing(s, id)).filter((t): t is BrainTask & { kind: 'task' } => t.kind === 'task');
+    if (!shown.length) return signal('user-error', 'No task selected; the Brain CLI cannot change note titles or tags');
+    s.reselect = false;
+    const fields = await read(shown);
+    if (fields === null) { Ed.message('No Brain changes'); return false; }
+    if (s.regionEpoch !== epoch) return signal('user-error', 'Brain selection changed; reselect tasks before writing');
+    const plans = shown.map(old => {
+      const before = existing(s, old.id);
+      if ('title' in fields && old.title !== before.title)
+        return signal('user-error', 'Brain title changed while prompting; start the edit again');
+      return { before, fields };
+    }).filter(({ before }) => Object.keys(inverse(before, patched(before, fields), fields)).length);
     if (!plans.length) { Ed.message('No Brain changes'); return false; }
     if (Evil.stateOf(s.b) === 'visual') Evil.setState(s.b, 'motion');
     s.b.markActive = false;
@@ -527,13 +663,16 @@ editTask(':', 'tag', 'Add or remove tags', async () => {
   }
   return { ...(add.length ? { add_tags: add } : {}), ...(remove.length ? { remove_tags: remove } : {}) };
 });
-editTask('e', 'title', 'Edit title', async t => {
-  const title = (await Ed.readMini('Title: ', cli.oneLine(t.title))).trim();
+editTask('e', 'title', 'Edit title', async tasks => {
+  const prefill = tasks.length === 1 ? cli.oneLine(tasks[0].title) : '';
+  const input = await Ed.readMini('Title: ', prefill);
+  if (tasks.length === 1 && input === prefill) return null;
+  const title = input.trim();
   if (!title) return signal('user-error', 'No title');
   return { title };
 });
 command('b', 'body', 'Edit body', () => {
-  const s = status(), item = existing(s, targets(s, false)[0]);
+  const s = status(), item = existing(s, itemAt(s));
   return start('Brain body', () => editBody(s, item));
 });
 for (const [key, kind] of [['a', 'task'], ['n', 'note']] as const) command(key, `add-${kind}`, `Add ${kind}`, async () => {
@@ -550,14 +689,12 @@ command('u', 'undo', 'Undo last Brain change', () => {
   return start('Brain undo', () => change(s, s.undo, true));
 });
 command('RET', 'open', 'Open item', () => {
-  const s = status(), id = targets(s, false)[0], selected = selectedFrom(s);
-  if (!id) return signal('user-error', 'This item is still being created');
+  const s = status(), id = itemAt(s), selected = selectedFrom(s);
   return start('Brain open', async () => { await Brain.open(id, selected); Ed.scheduleRender(); });
 });
 for (const [key, name, label] of [['o', 'follow', 'Follow outgoing link'], ['l', 'backlinks', 'Show backlinks']]) {
   command(key, name, label, () => {
-    const s = status(), id = targets(s, false)[0], selected = selectedFrom(s);
-    if (!id) return signal('user-error', 'This item is still being created');
+    const s = status(), id = itemAt(s), selected = selectedFrom(s);
     return start(`Brain ${name}`, async () => {
       const n = await cli.node(id);
       if (!selected()) return;

@@ -159,11 +159,19 @@ usual motions.
 | `u`, `q` | Undo the last write or quit the window |
 
 All actions are also `M-x brain-status-*` commands. The task-field keys apply the same change
-to every distinct task in the active region (or Evil Visual selection). Writes show immediately
-and run in the background. A refused item rolls back without undoing successful writes to
-others in the region. `u` can reverse ordinary task-field and held-body edits if their revisions
-are unchanged. It cannot delete creations, rewind recurrence, or erase completion history.
-If a write collided with a concurrent edit, Edwin does not offer an inverse for that item.
+to every distinct task in the active region (or Evil Visual selection), skipping notes and
+headings. Reselect if a refresh changed which tasks the region covers. A refused write rolls
+back its row; a timeout or unusable reply leaves the outcome unknown, so Edwin rereads the item
+or lists. Check the result before retrying, especially after a creation: the retry may duplicate it.
+
+`u` can reverse ordinary task-field and held-body edits, but cannot delete creations, rewind
+recurrence, or erase completion history. Brain's note edit takes an expected revision. Its task
+edit takes only a merge base, so Edwin rereads each task immediately before saving its body or
+applying its inverse, and refuses if the revision or affected fields differ. This is **not atomic**:
+another client can still write between that read and the merge. A reported clash does not undo
+the server write or mark the draft saved. When Brain supplies the replaced body, Edwin shows it
+without replacing the draft. Dirty drafts and saves in progress block killing the draft or
+exiting Edwin.
 
 The CLI adapter exposes body editing for Brain-held notes, but not title or tag edits on
 notes. Use `RET` to visit a projected note's source file instead. The open and done queries

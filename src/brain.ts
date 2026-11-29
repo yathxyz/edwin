@@ -21,7 +21,7 @@ interface BrainNode {
   id: string; kind: string; title: string; body: string | null; props: Record<string, unknown> | null; tags: string[]; trust: string; revision: number;
   identifiers: { scheme: string; value: string }[]; links: BrainLink[];
 }
-interface BrainReply { value?: unknown; error?: { condition: string; report: string; currentBody?: string }; legacy?: boolean }
+interface BrainReply { value?: unknown; error?: { condition: string; report: string; currentBody?: string; unknownOutcome?: boolean }; legacy?: boolean }
 /* A task as brain answers it: its node with NUMBER (task:N) and who made it. On a row of the agenda WHY says
    which date put it there, and on an overdue one DAY is that date's day. */
 interface BrainTask {
@@ -29,9 +29,20 @@ interface BrainTask {
   body?: unknown; created_by_title?: unknown; why?: string; day?: string;
 }
 
+class BrainWriteError extends Error {
+  constructor(report: string, unknownOutcome: boolean, currentBody?: string) {
+    super(report); this.unknownOutcome = unknownOutcome; this.currentBody = currentBody;
+  }
+  readonly unknownOutcome: boolean;
+  readonly currentBody?: string;
+}
+
 interface BrainStatusApi {
   enabled(): boolean;
   request(cmd: string, fields: Record<string, unknown>, ref?: string): Promise<unknown>;
+  write(cmd: string, fields: Record<string, unknown>, ref?: string): Promise<unknown>;
+  draft(id: string): EdBuffer | undefined;
+  openNoteDraft(n: BrainNode): EdBuffer;
   identity(): Promise<unknown>;
   node(ref: string): Promise<BrainNode>;
   showLinks(name: string, title: string, links: BrainLink[]): EdBuffer;
@@ -74,13 +85,21 @@ function diagnostic(result: SchemeValue[], auth: string | false): BrainReply['er
   return { condition: (kind as SchemeSym).name, report: report as string };
 }
 
+function draft(id: string) {
+  return E.buffers.find(b => b.brainNote?.id === id || b.brainBody?.id === id);
+}
+
 function jsonReply(result: SchemeValue, auth: string | false = false): BrainReply {
   const parts = L.S.vec(result), error = diagnostic(parts, auth);
-  if (error) return { error };
-  if (parts[5]) return { error: { condition: 'brain-unavailable', report: 'Brain stdout was truncated (4 MiB limit).' } };
-  if (parts[6]) return { error: { condition: 'brain-unavailable', report: 'Brain stdout is not valid UTF-8.' } };
+  if (error) {
+    const status = (parts[0] as SchemeSym).name;
+    return { error: { ...error, unknownOutcome: status !== 'missing' && (status !== 'exited' || parts[1] === false || /\bHTTP 5\d\d\b/.test(error.report)) } };
+  }
+  const unusable = (report: string): BrainReply => ({ error: { condition: 'brain-unavailable', report, unknownOutcome: true } });
+  if (parts[5]) return unusable('Brain stdout was truncated (4 MiB limit).');
+  if (parts[6]) return unusable('Brain stdout is not valid UTF-8.');
   try { return { value: JSON.parse(parts[2] as string) }; }
-  catch { return { error: { condition: 'brain-unavailable', report: 'Brain returned invalid JSON.' } }; }
+  catch { return unusable('Brain returned invalid JSON.'); }
 }
 
 /* Auth is always local, even when its data commands use the legacy daemon. */
@@ -147,7 +166,7 @@ const noteConflict = (report: string, n: unknown): BrainReply =>
 /* Never edit a projected note. A stale revision opens the current body without replacing the draft. */
 async function setCliNote(id: unknown, fields: unknown): Promise<BrainReply> {
   const current = await cliReply('brain-node', id, null);
-  if (current.error) return current;
+  if (current.error) return { error: { ...current.error, unknownOutcome: false } };
   if (!heldNote(current.value)) return { error: { condition: 'brain-refused', report: 'Only notes held in Brain can be saved here.' } };
   if (!isObj(fields) || current.value.revision !== fields.expect_revision)
     return noteConflict('Brain note changed since it was opened.', current.value);
@@ -314,7 +333,7 @@ function noteBuffer(title: string, text: string, id: string | null, revision: nu
   const b = Ed.getBufferCreate(L.call('generate-new-buffer-name', [`*brain note: ${oneLine(title) || id}*`]) as string);
   Ed.switchMajorMode(b, 'markdown-mode');
   b.text = text; b.pt = 0; b.modified = id === null;
-  b.brainNote = { id, title, revision };
+  b.brainNote = { id, title, revision, body: text };
   Ed.setWindowBuffer(b);
   return b;
 }
@@ -343,11 +362,18 @@ async function saveNote(b: EdBuffer): Promise<false> {
     const v = r.value;
     if (!isObj(v) || typeof v.id !== 'string' || typeof v.revision !== 'number' || !Number.isSafeInteger(v.revision))
       return signal('user-error', 'brain did not return the saved note and its revision');
-    note.id = v.id; note.revision = v.revision;
+    note.id = v.id; note.revision = v.revision; note.body = body;
     if (b.text === body) Ed.markSaved(b); else b.modified = true;
     Ed.message(`Saved brain note: ${oneLine(note.title)}`);
     return false;
   } finally { b.saving = false; }
+}
+
+function openNoteDraft(n: BrainNode) {
+  const b = draft(n.id);
+  if (b) { Ed.setWindowBuffer(b); return b; }
+  if (!Number.isSafeInteger(n.revision)) signal('user-error', 'brain did not return the note revision');
+  return noteBuffer(n.title, n.body ?? '', n.id, n.revision);
 }
 
 /* Open REF as its file, a held note, or a read-only record. */
@@ -365,12 +391,7 @@ async function open(ref: string, active?: () => boolean): Promise<EdBuffer | fal
     Org.gotoId(b, orgId(n));
     return b;
   }
-  if (n.kind === 'note' && !(n.props && Object.hasOwn(n.props, 'sources'))) {
-    const b = E.buffers.find(b => b.brainNote?.id === n.id);
-    if (b) { Ed.setWindowBuffer(b); return b; }
-    if (!Number.isSafeInteger(n.revision)) signal('user-error', 'brain did not return the note revision');
-    return noteBuffer(n.title, n.body ?? '', n.id, n.revision);
-  }
+  if (heldNote(n)) return openNoteDraft(n);
   const b = Ed.getBufferCreate(`*brain: ${oneLine(n.title) || n.id}*`);
   show(b, recordText(n), { ref: n.id }); b.pt = 0;
   Ed.setWindowBuffer(b);
@@ -1033,8 +1054,14 @@ globalThis.Brain = {
   status: {
     enabled: useCli,
     async request(cmd, fields, ref) {
-      return replyValue(cmd === 'brain-note-set' ? await setCliNote(ref, fields) : await cliReply(cmd, ref, fields));
+      return replyValue(await cliReply(cmd, ref, fields));
     },
+    async write(cmd, fields, ref) {
+      const r = cmd === 'brain-note-set' ? await setCliNote(ref, fields) : await cliReply(cmd, ref, fields);
+      if (r.error) throw new BrainWriteError(r.error.report, r.error.unknownOutcome === true, r.error.currentBody);
+      return r.value;
+    },
+    draft, openNoteDraft,
     async identity() { return replyValue(jsonReply(await whoami(), 'whoami')); },
     node: ref => node(ref, async (cmd, id) => replyValue(await cliReply(cmd, id, null))),
     showLinks(name, title, links) {

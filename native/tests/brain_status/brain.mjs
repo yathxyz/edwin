@@ -28,8 +28,37 @@ initial[1].links = [
   { rel: 'links to', id: 'linked-id', kind: 'note', title: 'Outgoing note' },
   { rel: 'linked from', id: 'back-id', kind: 'note', title: 'Incoming note' },
 ];
+function gate(key) {
+  if (!existsSync(`hold-${key}`)) return;
+  try { writeFileSync(`held-${key}`, '', { flag: 'wx' }); }
+  catch (e) { if (e.code === 'EEXIST') return; throw e; }
+  const wait = new Int32Array(new SharedArrayBuffer(4)), end = Date.now() + 10_000;
+  while (!existsSync(`release-${key}`) && Date.now() < end) Atomics.wait(wait, 0, 0, 10);
+  if (!existsSync(`release-${key}`)) refuse(`fixture gate ${key} timed out`);
+}
+if (command === 'tasks') gate(option('state'));
+if (command === 'task' && sub === 'set') {
+  if (option('body-file') === '-') gate('body-write');
+  if (option('priority') === 'none') gate(`undo-${positional[0]}`);
+  if (option('title') === 'Delayed title') gate('title-write');
+}
 const nodes = existsSync('nodes.json') ? JSON.parse(readFileSync('nodes.json', 'utf8')) : initial;
-const save = value => { writeFileSync('nodes.json', JSON.stringify(nodes)); out(value); };
+const fields = n => ({ title: n.title, body: n.body, ...n.props });
+if (existsSync('remote.json')) for (const [id, change] of Object.entries(JSON.parse(readFileSync('remote.json', 'utf8')))) {
+  const n = nodes.find(node => node.id === id);
+  if (!n) { nodes.splice(change.index, 0, task(id, 42, change.title, change.props)); continue; }
+  if (n.revision >= change.revision) continue;
+  const { props, ...rest } = change;
+  (n.history ??= {})[n.revision] = fields(n);
+  Object.assign(n, rest);
+  for (const [key, value] of Object.entries(props ?? {})) {
+    if (value === null) delete n.props[key]; else n.props[key] = value;
+  }
+}
+const save = (value, invalid = false) => {
+  writeFileSync('nodes.json', JSON.stringify(nodes));
+  if (invalid) console.log('unusable reply'); else out(value);
+};
 const byId = id => nodes.find(n => n.id === id) || refuse('Unknown fixture reference: ' + id);
 const from = option('from');
 const open = n => n.kind === 'task' && !['done', 'cancelled'].includes(n.props.state);
@@ -37,6 +66,7 @@ if (command === 'whoami') out({ actor_name: 'Fixture User', trust: 'owner' });
 else if (command === 'agenda') {
   const hasDate = (n, pred) => ['due', 'scheduled'].some(k => n.props[k] && pred(n.props[k].slice(0, 10)));
   out({ overdue: nodes.filter(n => open(n) && hasDate(n, d => d < from)), dated: [{ date: from, tasks: nodes.filter(n => open(n) && hasDate(n, d => d === from)) }], next: [] });
+  writeFileSync('agenda-read', '');
 } else if (command === 'tasks') {
   const state = option('state');
   const items = state === 'open' ? nodes.filter(open) : state === 'done' ? nodes.filter(n => n.props.state === 'done') : refuse('Unknown task list');
@@ -45,31 +75,43 @@ else if (command === 'agenda') {
   const results = nodes.filter(n => n.kind === 'note' && !['linked-id', 'back-id'].includes(n.id)).reverse().map(({ id, kind, title, tags }) => ({ id, kind, title, tags }));
   if (existsSync('reorder')) results.push({ id: 'newer-note-id', kind: 'note', title: 'New from refresh', tags: [] });
   out({ results });
-} else if (command === 'show') out(byId(positional[0]));
+} else if (command === 'show') {
+  const id = positional[0], n = byId(id);
+  gate(`show-${id}`);
+  out(n);
+  writeFileSync(`show-returned-${id}-${n.revision}`, '');
+}
 else if (command === 'task' && sub === 'add') {
-  const n = task('created-task-id', 7, positional[0], { state: option('state') || 'todo' });
-  n.tags = many('tag'); nodes.push(n); save(n);
+  const n = task(`created-task-${nodes.length}`, nodes.length + 1, positional[0], { state: option('state') || 'todo' });
+  n.tags = many('tag'); nodes.push(n); save(n, n.title === 'Unconfirmed task');
 } else if (command === 'task' && sub === 'set') {
   const n = byId(positional[0]);
-  if (String(n.revision) !== option('base-revision')) refuse('Wrong task revision');
   if (option('title') === 'Denied edit') {
     writeFileSync('write-started', '');
-    const wait = new Int32Array(new SharedArrayBuffer(4)), end = Date.now() + 15_000;
-    while (!existsSync('release-write') && Date.now() < end) Atomics.wait(wait, 0, 0, 20);
+    const wait = new Int32Array(new SharedArrayBuffer(4)), end = Date.now() + 10_000;
+    while (!existsSync('release-write') && Date.now() < end) Atomics.wait(wait, 0, 0, 10);
     refuse('fixture refused the title');
   }
-  if (option('title') !== undefined) n.title = option('title');
+  const prior = fields(n), base = n.history?.[option('base-revision')], clashes = [];
+  (n.history ??= {})[n.revision] = prior;
+  function set(key, value, record) {
+    if (value === undefined || base && (value ?? null) === (base[key] ?? null)) return;
+    const was = prior[key] ?? null;
+    if (base && was !== (base[key] ?? null)) clashes.push({ field: key, was });
+    if (value === null) delete record[key]; else record[key] = value;
+  }
+  set('title', option('title'), n);
   for (const key of ['state', 'priority', 'due', 'scheduled']) {
     const value = option(key);
-    if (value === 'none') delete n.props[key]; else if (value !== undefined) n.props[key] = value;
+    set(key, value === 'none' ? null : value, n.props);
   }
   n.tags = [...new Set(n.tags.filter(t => !many('untag').includes(t)).concat(many('tag')))].sort();
   if (option('body-file') === '-') {
-    n.body = readFileSync(0, 'utf8');
+    set('body', readFileSync(0, 'utf8'), n);
     writeFileSync(`${n.id}.stdin`, n.body);
   }
   n.revision++;
-  save(n);
+  save({ ...n, clashes }, option('title') === 'Unconfirmed edit');
 } else if (command === 'add' && positional[0] === 'note') {
   const n = note('created-note-id', positional[1], readFileSync(0, 'utf8'));
   n.tags = many('tag'); nodes.push(n); save(n);
