@@ -644,14 +644,14 @@ export class Buffers {
   save(sb: SBuf, expected?: { file: string; ver: number }): Promise<{ buf: string; ver: number; saved: true }> {
     return sb.runFileOp(async () => {
       for (;;) {
-        if (expected && sb.hold) this.seq.flushHold?.(sb);
+        if (expected) {
+          if (sb.file !== expected.file || this.byJid.get(sb.jid) !== sb) throw new ProtoError('no_buffer', `${sb.id}: tangle target moved or closed`);
+          if (sb.hold) this.seq.flushHold?.(sb);
+          if (sb.ver !== expected.ver) throw new ProtoError('stale_base', `${sb.id}: tangle target changed before saving`);
+        }
         const pending = sb.history.entries.get(sb.ver)?.pending;
         if (!pending) break;
         try { await pending; } catch { /* the sequencer rolls uncommitted edits back */ }
-      }
-      if (expected) {
-        if (sb.file !== expected.file || this.byJid.get(sb.jid) !== sb) throw new ProtoError('no_buffer', `${sb.id}: tangle target moved or closed`);
-        if (sb.ver !== expected.ver) throw new ProtoError('stale_base', `${sb.id}: tangle target changed before saving`);
       }
       const file = this.checkSavePath(sb);
       if (sb.readOnly && !sb.readOnly.startsWith('journal write failed:')) throw new ProtoError('read_only', sb.readOnly);

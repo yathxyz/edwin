@@ -348,9 +348,22 @@ test('tangle guards the exact replacement version and serializes writes through 
     const admission = waitForSave();
     const beforeSave = run(tangler, 'before-save');
     await reached(admission.waiting, beforeSave);
-    await edit();
+    const journal = target.journal!, append = journal.append.bind(journal);
+    const competingAppend = Promise.withResolvers<void>(), resumeEdit = hold();
+    let pauseEdit = true;
+    t.mock.method(journal, 'append', (...args: Parameters<typeof append>) => {
+      if (!pauseEdit) return append(...args);
+      pauseEdit = false;
+      competingAppend.resolve();
+      return resumeEdit.promise.then(() => append(...args));
+    });
+    const laterEdit = edit();
+    await competingAppend.promise;
     admission.release();
     await refused(beforeSave, 'ordinary before-save\n');
+    // A tangle has no reason to wait on a journal entry it cannot publish.
+    resumeEdit.resolve();
+    await laterEdit;
 
     const serial = waitForSave();
     const first = run(tangler, 'first');
