@@ -380,7 +380,8 @@ function projectDirectory(b: EdBuffer): string | null {
   if (typeof configured === 'string' && configured) return configured;
   const dir = (b.dired as { dir: string } | undefined)?.dir;
   const remote = H.remoteFiles;
-  return dir ?? (remote?.isPath(b.file) ? remote.parent(b.file) : null);
+  return dir ?? (remote?.isPath(b.file) ? remote.parent(b.file) : null)
+    ?? (b.mode === 'edwin-start-screen-mode' && Ed.host.files ? Vc.repo(Ed.host.files.cwd)?.root ?? null : null);
 }
 const PROJECT_LIMIT = 5000;
 function projectFiles(dir: string | null) {

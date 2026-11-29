@@ -208,6 +208,7 @@ rustPlatform.buildRustPackage {
       ../test
       ../native
       ../modules
+      ../docs/changes.md
     ]) (
       lib.fileset.unions [
         (lib.fileset.maybeMissing ../native/target)

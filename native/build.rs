@@ -101,6 +101,7 @@ fn main() {
     for dir in ["src", "js", "../src", "../scm", "../modules"] {
         println!("cargo:rerun-if-changed={dir}");
     }
+    println!("cargo:rerun-if-changed=../docs/changes.md");
     check_stripped();
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let icu = icu_data();

@@ -69,12 +69,13 @@ pub const JS: &[(&str, &str)] = &[
     ("native/main", include_str!("../js/main.js")),
 ];
 
-/// The shipped Scheme, by file name (host.config).
+/// The shipped Scheme and release highlights, by file name (host.config).
 pub const SCM: &[(&str, &str)] = &[
     ("address.scm", include_str!("../../scm/address.scm")),
     ("ai.scm", include_str!("../../scm/ai.scm")),
     ("babel.scm", include_str!("../../scm/babel.scm")),
     ("brain.scm", include_str!("../../scm/brain.scm")),
+    ("changes.md", include_str!("../../docs/changes.md")),
     ("debug.scm", include_str!("../../scm/debug.scm")),
     ("emacs.scm", include_str!("../../scm/emacs.scm")),
     ("evil.scm", include_str!("../../scm/evil.scm")),

@@ -42,7 +42,7 @@ export async function inStandalonePage(t: TestContext, script: string, beforeBoo
       else if (!finished) { releaseDump = () => res.writeHead(204).end(); return; }
       res.writeHead(204).end(); return;
     }
-    if (!/^\/(index\.html|src\/[\w-]+\.js|scm\/[\w-]+\.scm)$/.test(url)) { res.writeHead(404).end(); return; }
+    if (!/^\/(index\.html|docs\/changes\.md|src\/[\w-]+\.js|scm\/[\w-]+\.scm)$/.test(url)) { res.writeHead(404).end(); return; }
     res.setHeader('Content-Type', url.endsWith('.html') ? 'text/html; charset=utf-8' : url.endsWith('.js') ? 'text/javascript' : 'text/plain; charset=utf-8');
     try {
       const file = new URL('..' + url, import.meta.url);

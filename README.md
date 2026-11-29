@@ -228,12 +228,11 @@ regexp for searching file contents before offering the fuzzy hit picker.
 With `prescient-persist-mode` on, saved picks are merged across tabs sharing browser storage
 or desktop processes sharing a state directory, so one editor cannot erase another's counts.
 
-Starting standalone Edwin without a file or piped input opens `*Edwin*`, with recent files and
-projects and, when available, today's Brain agenda. `RET` opens the current item, `1`–`9` open
-numbered items, and `q` goes to `*scratch*`. Put `(set! edwin-start-screen #f)` in `init.scm`
-to start in scratch instead.
-A restored session takes precedence over the start screen. Recent projects use the same per-project
-tab setting as `SPC p p`.
+Starting standalone Edwin without a file or piped input opens `*Edwin*`: recent files and projects,
+actions for the current project, Brain's agenda and next tasks when available, key hints and release
+highlights. `RET` runs the action at point, `1`–`9` open numbered items, and `q` goes to `*scratch*`.
+A restored session takes precedence. Recent projects use the same per-project tab setting as
+`SPC p p`. See [start screen customization](docs/start-screen.md) to reorder, extend or disable it.
 
 `edwin .` and `edwin DIR` open a Dired listing. The same works in a native window with
 `edwin -g DIR`, and in a daemon client with `edwinclient DIR` or `edwinclient -c DIR`.
