@@ -34,6 +34,23 @@ const IMAGE: u32 = 8;
 const CURSOR_QUADS: usize = 5; // trail + four sides in a hollow cursor
 const CURSOR_CLIP_ONLY: u32 = 1 << 31;
 
+/// Consume the ghost columns of this segment. Current row segments are visited
+/// left to right, so their portion of the scratch slice can be rebased in place.
+fn segment_carets<'a>(
+    seg: &model::Seg, cursor: Option<u32>, pending: &mut &'a mut [u32],
+) -> text::Carets<'a> {
+    let cursor = cursor.and_then(|x| x.checked_sub(seg.x)).filter(|&x| x < seg.w);
+    let first = pending.partition_point(|&x| x < seg.x);
+    let (_, rest) = std::mem::take(pending).split_at_mut(first);
+    let end = rest.partition_point(|&x| x - seg.x < seg.w);
+    let (ghosts, rest) = rest.split_at_mut(end);
+    *pending = rest;
+    for x in &mut *ghosts {
+        *x -= seg.x;
+    }
+    text::Carets { cursor, ghosts }
+}
+
 const SHADER: &str = r#"
 struct Globals { screen: vec2<f32>, atlas: vec2<f32>, cursor_fg: vec4<f32>, fades: vec4<f32> };
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -521,8 +538,10 @@ impl Renderer {
         let (mut under, mut glyphs, mut over, mut top) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let cursor = m.cursor.as_ref();
+        let ligatures = m.ligatures.unwrap_or(true);
         let mut cursor_w = 1;
-        let mut paint = |this: &mut Self, seg: &model::Seg, face: &model::Face, y: i32, slot, current| -> Result<(), Full> {
+        let mut paint = |this: &mut Self, seg: &model::Seg, face: &model::Face, y: i32,
+                         slot, current, carets: text::Carets<'_>| -> Result<(), Full> {
                 let paint_rect = |r: &Self, x, y, w, h, c| Inst { motion: slot, ..rect(r, x, y, w, h, c) };
                 let fg = model::color(face.fg.as_deref()).unwrap_or(def_fg);
                 let bg = model::color(face.bg.as_deref()).unwrap_or(def_bg);
@@ -554,13 +573,8 @@ impl Renderer {
                 } else {
                     0
                 } | if face.italic { text::ITALIC } else { 0 };
-                let cursor_x = cursor
-                    .filter(|c| current && c.y == y)
-                    .and_then(|c| u32::try_from(c.x).ok())
-                    .and_then(|x| x.checked_sub(seg.x))
-                    .filter(|&x| x < seg.w);
                 let shaped = text.shape_segment(
-                    &seg.text, &seg.cw, seg.w, style, cursor_x, m.ligatures.unwrap_or(true),
+                    &seg.text, &seg.cw, seg.w, style, carets, ligatures,
                 );
                 if let Some(w) = shaped.cursor_w {
                     cursor_w = w;
@@ -601,17 +615,27 @@ impl Renderer {
                 }
                 Ok(())
         };
+        let ghosts = if ligatures { m.ghosts.as_slice() } else { &[] };
+        let mut columns = Vec::with_capacity(ghosts.len()); // Reused across every row and segment.
         for (y, row) in m.lines.iter().enumerate() {
+            let y = y as i32;
+            let cursor_x = cursor.filter(|c| c.y == y).and_then(|c| u32::try_from(c.x).ok());
+            columns.clear();
+            columns.extend(ghosts.iter().filter(|g| g.y == y).filter_map(|g| u32::try_from(g.x).ok()));
+            columns.sort_unstable();
+            columns.dedup();
+            let mut pending = columns.as_mut_slice();
             for seg in row {
-                let slot = scroll.slot_at(seg.x as i32, y as i32);
-                paint(self, seg, m.faces.get(seg.f).unwrap_or(def), y as i32, slot, true)?;
+                let slot = scroll.slot_at(seg.x as i32, y);
+                let carets = segment_carets(seg, cursor_x, &mut pending);
+                paint(self, seg, m.faces.get(seg.f).unwrap_or(def), y, slot, true, carets)?;
             }
         }
         for (i, pane) in scroll.panes.iter().enumerate() {
             for row in &pane.history {
                 for seg in &row.segments {
                     paint(self, seg, row.faces.get(seg.f).unwrap_or(def),
-                        pane.bounds[1] + row.index, i as u32 + 1, false)?;
+                        pane.bounds[1] + row.index, i as u32 + 1, false, text::Carets::default())?;
                 }
             }
         }
@@ -1060,4 +1084,46 @@ fn preedit_width(c: char) -> u32 {
     unicode_width::UnicodeWidthChar::width(c)
         .unwrap_or(1)
         .max(1) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ghost_carets_break_ligatures_without_taking_the_active_mask() {
+        // The Nix test font set supplies the standard ff ligature.
+        let family = "DejaVu Serif";
+        let mut text = Text::new(Some(family), 15.0);
+        if text.family() != family {
+            return;
+        }
+        let seg = model::Seg { x: 7, w: 11, text: "ff ff ff ff".into(), ..Default::default() };
+        let mut shape = |carets: text::Carets<'_>, ligatures| {
+            text.shape_segment(&seg.text, &seg.cw, seg.w, 0, carets, ligatures)
+        };
+        let plain = shape(text::Carets::default(), true);
+        let separate = shape(text::Carets::default(), false);
+        assert_eq!(plain.glyphs.len(), 4);
+        assert_eq!(separate.glyphs.len(), 8);
+
+        let mut columns = [6, 8, 13, 18];
+        let mut pending = columns.as_mut_slice();
+        let mixed = shape(segment_carets(&seg, Some(11), &mut pending), true);
+        assert_eq!(&*pending, &[18]);
+        assert_eq!(mixed.glyphs.len(), 7);
+        assert_eq!(mixed.glyphs[..6], separate.glyphs[..6]);
+        assert_eq!(mixed.glyphs[6], plain.glyphs[3]);
+        assert_eq!(mixed.cursor_glyphs, 3..4);
+        assert_eq!(mixed.cursor_w, Some(1));
+        let mut columns = [8, 13];
+        let cached = shape(segment_carets(&seg, Some(11), &mut columns.as_mut_slice()), true);
+        assert!(std::rc::Rc::ptr_eq(&mixed, &cached));
+
+        let mut columns = [8, 11, 13];
+        let ghost_only = shape(segment_carets(&seg, None, &mut columns.as_mut_slice()), true);
+        assert_eq!(ghost_only.glyphs, mixed.glyphs);
+        assert!(ghost_only.cursor_glyphs.is_empty());
+        assert_eq!(ghost_only.cursor_w, None);
+    }
 }

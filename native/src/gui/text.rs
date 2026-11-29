@@ -36,6 +36,14 @@ pub struct ShapedRun {
     pub cursor_w: Option<u32>,
 }
 
+/// Cell offsets relative to the segment. Only the active caret supplies a foreground mask.
+#[derive(Clone, Copy, Default)]
+pub struct Carets<'a> {
+    pub cursor: Option<u32>,
+    /// In ascending order.
+    pub ghosts: &'a [u32],
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RunOptions {
     w: u32,
@@ -47,6 +55,7 @@ struct RunOptions {
 struct CachedRun {
     text: Box<str>,
     widths: Box<[u8]>,
+    ghosts: Box<[u32]>,
     options: RunOptions,
     shaped: Rc<ShapedRun>,
 }
@@ -322,53 +331,66 @@ impl Text {
         }
     }
 
-    /// Shape one face segment. The cursor cell is isolated from its prefix and suffix so a
-    /// substitution never spans the cursor boundary. Borrowed lookup avoids per-frame text copies.
+    /// Shape one face segment, isolating each caret's cell from its neighbours.
+    /// Borrowed lookup avoids per-frame copies of the text, widths and caret offsets.
     pub fn shape_segment(
         &mut self,
         s: &str,
         widths: &[u8],
         w: u32,
         style: u8,
-        cursor: Option<u32>,
+        carets: Carets<'_>,
         ligatures: bool,
     ) -> Rc<ShapedRun> {
         let options = RunOptions {
             w,
             style,
-            cursor,
+            cursor: carets.cursor,
             ligatures,
         };
-        let index = (s.len() + widths.len() <= RUN_INPUT_LIMIT)
-            .then(|| self.hash.hash_one((s, widths, options)) as usize % RUN_SLOTS);
+        let input_size = s.len() + widths.len() + std::mem::size_of_val(carets.ghosts);
+        let index = (input_size <= RUN_INPUT_LIMIT)
+            .then(|| self.hash.hash_one((s, widths, options, carets.ghosts)) as usize % RUN_SLOTS);
         if let Some(entry) = index.and_then(|i| self.runs[i].as_ref()) {
             if entry.options == options
                 && entry.text.as_ref() == s
                 && entry.widths.as_ref() == widths
+                && entry.ghosts.as_ref() == carets.ghosts
             {
                 // Share the placements while the renderer mutably borrows Text to fill the atlas.
                 return Rc::clone(&entry.shaped);
             }
         }
         let mut out = ShapedRun::default();
-        let grid = Grid::new(s, widths, w);
-        let mut after = grid.clone();
-        let cell = cursor.and_then(|x| after.find(|c| x < c.x + c.w));
-        if let Some(cell) = cell {
-            out.cursor_w = cursor.map(|x| cell.x + cell.w - x);
-            self.append_span(s, grid.clone(), 0..cell.start, style, ligatures, &mut out.glyphs);
+        let mut grid = Grid::new(s, widths, w);
+        let (mut cursor, mut ghosts) = (carets.cursor, carets.ghosts);
+        let mut start_byte = 0;
+        while let Some(x) = cursor.into_iter().chain(ghosts.first().copied()).min() {
+            let mut after = grid.clone();
+            let Some(cell) = after.find(|c| x < c.x + c.w) else { break };
+            let end_x = cell.x + cell.w;
+            self.append_span(s, grid, start_byte..cell.start, style, ligatures, &mut out.glyphs);
             let start = out.glyphs.len();
             self.append_cell(s, cell, style, &mut out.glyphs);
-            out.cursor_glyphs = start..out.glyphs.len();
-            self.append_span(s, after, cell.end..s.len(), style, ligatures, &mut out.glyphs);
-        } else {
-            self.append_span(s, grid, 0..s.len(), style, ligatures, &mut out.glyphs);
+            if let Some(x) = cursor.filter(|&x| x < end_x) {
+                out.cursor_w = Some(end_x - x);
+                out.cursor_glyphs = start..out.glyphs.len();
+                cursor = None;
+            }
+            // Multiple carets in a wide character isolate its cell only once.
+            while ghosts.first().is_some_and(|&x| x < end_x) {
+                ghosts = &ghosts[1..];
+            }
+            start_byte = cell.end;
+            grid = after;
         }
+        self.append_span(s, grid, start_byte..s.len(), style, ligatures, &mut out.glyphs);
         let shaped = Rc::new(out);
         if let Some(i) = index.filter(|_| shaped.glyphs.capacity() <= RUN_GLYPH_LIMIT) {
             self.runs[i] = Some(CachedRun {
                 text: s.into(),
                 widths: widths.into(),
+                ghosts: carets.ghosts.into(),
                 options,
                 shaped: Rc::clone(&shaped),
             });
@@ -535,32 +557,35 @@ mod tests {
         if text.family() != family {
             return;
         }
-        let shaped = text.shape_segment("ff z", &[], 4, 0, None, true);
+        let plain = Carets::default();
+        let shaped = text.shape_segment("ff z", &[], 4, 0, plain, true);
         assert!(Rc::ptr_eq(
             &shaped,
-            &text.shape_segment("ff z", &[], 4, 0, None, true)
+            &text.shape_segment("ff z", &[], 4, 0, plain, true)
         ));
-        let separate = text.shape_segment("ff z", &[], 4, 0, None, false);
+        let separate = text.shape_segment("ff z", &[], 4, 0, plain, false);
         assert_eq!(shaped.glyphs.len(), 2, "ff shapes to one glyph");
         assert_eq!(separate.glyphs.len(), 3);
         assert_eq!(shaped.glyphs[1], separate.glyphs[2]);
         assert_eq!(shaped.glyphs[1].x, 3 * text.cell_w as i32);
 
         for x in [0, 1] {
-            let at_cursor = text.shape_segment("ff z", &[], 4, 0, Some(x as u32), true);
+            let carets = Carets { cursor: Some(x as u32), ..plain };
+            let at_cursor = text.shape_segment("ff z", &[], 4, 0, carets, true);
             assert_eq!(at_cursor.glyphs, separate.glyphs);
             assert_eq!(at_cursor.cursor_glyphs, x..x + 1);
             assert_eq!(at_cursor.cursor_w, Some(1));
         }
 
-        let wide = text.shape_segment("漢e\u{301} z", &[2, 1, 0, 1, 1], 5, 0, None, true);
+        let wide = text.shape_segment("漢e\u{301} z", &[2, 1, 0, 1, 1], 5, 0, plain, true);
         assert_eq!(wide.glyphs.last().unwrap().x, 4 * text.cell_w as i32);
-        let cursor = text.shape_segment("漢z", &[2, 1], 3, 0, Some(0), true);
+        let carets = Carets { cursor: Some(0), ..plain };
+        let cursor = text.shape_segment("漢z", &[2, 1], 3, 0, carets, true);
         assert_eq!(cursor.cursor_w, Some(2));
         assert!(cursor.cursor_glyphs.contains(&0));
 
         assert!(text.resize(19.0));
-        let resized = text.shape_segment("ff z", &[], 4, 0, None, true);
+        let resized = text.shape_segment("ff z", &[], 4, 0, plain, true);
         assert_ne!(resized.glyphs[0].key, shaped.glyphs[0].key);
     }
 }
