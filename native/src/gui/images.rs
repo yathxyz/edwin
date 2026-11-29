@@ -1,9 +1,11 @@
 //! The GUI's one local image worker. No filesystem access or pixel decoding on the editor thread.
 
-use crate::sys::Wake;
+use crate::natives::read_regular_bytes;
+use crate::sys::{self, Wake};
 use png::{ColorType, Transformations};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Cursor, Read};
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Cursor};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use winit::event_loop::EventLoopProxy;
@@ -30,17 +32,17 @@ pub(super) struct Decoded {
 type Reply = (u64, Result<Decoded, String>);
 
 pub(super) struct Worker {
-    requests: SyncSender<(u64, String)>,
+    requests: SyncSender<(u64, OsString)>,
     replies: Receiver<Reply>,
 }
 
 impl Worker {
     pub(super) fn start(proxy: EventLoopProxy<Wake>, max_texture: u32) -> io::Result<Self> {
-        let (requests, pending) = mpsc::sync_channel::<(u64, String)>(8);
+        let (requests, pending) = mpsc::sync_channel::<(u64, OsString)>(8);
         let (finished, replies) = mpsc::sync_channel(1);
         std::thread::Builder::new().name("edwin-images".into()).spawn(move || {
             while let Ok((id, path)) = pending.recv() {
-                let result = read_image(&path).and_then(|bytes| {
+                let result = read_image(Path::new(&path)).and_then(|bytes| {
                     decode(&bytes, max_texture).map_err(String::from)
                 });
                 if finished.send((id, result)).is_err() || proxy.send_event(Wake).is_err() {
@@ -51,7 +53,7 @@ impl Worker {
         Ok(Self { requests, replies })
     }
 
-    pub(super) fn load(&self, id: u64, path: String) -> Result<(), &'static str> {
+    pub(super) fn load(&self, id: u64, path: OsString) -> Result<(), &'static str> {
         self.requests.try_send((id, path)).map_err(|e| match e {
             TrySendError::Full(_) => "Inline image worker is busy",
             TrySendError::Disconnected(_) => "Inline image worker is not available",
@@ -63,9 +65,9 @@ impl Worker {
     }
 }
 
-fn local_path(name: &str) -> Result<&Path, &'static str> {
-    let path = Path::new(name);
-    if !path.is_absolute() || name.starts_with("/ssh:") || name.starts_with("//") {
+fn local_path(path: &Path) -> Result<(), &'static str> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if !path.is_absolute() || bytes.starts_with(b"/ssh:") || bytes.starts_with(b"//") {
         return Err(NOT_LOCAL);
     }
     #[cfg(windows)]
@@ -78,38 +80,20 @@ fn local_path(name: &str) -> Result<&Path, &'static str> {
             return Err(NOT_LOCAL);
         }
     }
-    Ok(path)
+    Ok(())
 }
 
-fn read_image(name: &str) -> Result<Vec<u8>, String> {
-    let path = local_path(name)?;
+fn read_image(path: &Path) -> Result<Vec<u8>, String> {
+    local_path(path)?;
     let io_error = |e| format!("Cannot read inline image: {e}");
-    let regular = |m: fs::Metadata| {
-        if !m.is_file() {
-            Err("Inline image is not a regular file")
-        } else if m.len() > MAX_BYTES {
-            Err(BYTE_LIMIT)
-        } else {
-            Ok(m.len())
-        }
-    };
-    regular(fs::metadata(path).map_err(io_error)?)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // The name could have been replaced with a FIFO after the metadata check.
-        options.custom_flags(libc::O_NONBLOCK);
+    // Refuse special names before opening; the shared opener and reader also check the handle.
+    if !fs::metadata(path).map_err(io_error)?.is_file() {
+        return Err("Inline image is not a regular file".into());
     }
-    let file = options.open(path).map_err(io_error)?;
-    let size = regular(file.metadata().map_err(io_error)?)?;
-    let mut bytes = Vec::with_capacity(size as usize + 1);
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(io_error)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(BYTE_LIMIT.into());
-    }
-    Ok(bytes)
+    let file = sys::open_for_read(path, true).map_err(io_error)?;
+    read_regular_bytes(file, MAX_BYTES).map_err(|e| {
+        if e.kind() == io::ErrorKind::FileTooLarge { BYTE_LIMIT.into() } else { io_error(e) }
+    })
 }
 
 fn pixel_count(width: u32, height: u32) -> Result<usize, &'static str> {
@@ -252,16 +236,31 @@ mod tests {
         for name in ["https://example.org/p.png", "file:///tmp/p.png", "/ssh:host:/tmp/p.png",
             "//server/share/p.png", r"\\server\share\p.png", "relative.png"]
         {
-            assert_eq!(local_path(name).err(), Some(NOT_LOCAL), "{name}");
+            assert_eq!(local_path(Path::new(name)).err(), Some(NOT_LOCAL), "{name}");
         }
         let temp = std::env::temp_dir();
-        assert_eq!(read_image(temp.to_str().unwrap()).unwrap_err(), "Inline image is not a regular file");
+        assert_eq!(read_image(&temp).unwrap_err(), "Inline image is not a regular file");
         let path = temp.join(format!("edwin-inline-size-{}", std::process::id()));
-        let file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let file = fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
         file.set_len(MAX_BYTES + 1).unwrap();
         drop(file);
-        let err = read_image(path.to_str().unwrap()).unwrap_err();
+        let err = read_image(&path).unwrap_err();
         fs::remove_file(path).unwrap();
         assert_eq!(err, BYTE_LIMIT);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_the_image_at_a_non_utf8_path_not_its_lossy_spelling() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("edwin-inline-path-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(std::ffi::OsStr::from_bytes(b"image-\xff.jpg"));
+        fs::write(&path, JPEG).unwrap();
+        fs::write(dir.join("image-�.jpg"), b"not the image").unwrap();
+        let image = read_image(&path).and_then(|bytes| decode(&bytes, 1024).map_err(String::from));
+        fs::remove_dir_all(dir).unwrap();
+        let image = image.unwrap();
+        assert_eq!((image.width, image.height), (8, 8));
     }
 }

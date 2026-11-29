@@ -62,6 +62,63 @@ fn wait_for_cancelled_ssh(t: &mut Pty, pid: libc::pid_t) {
 }
 
 #[test]
+fn ssh_file_formats_survive_an_actual_write_without_text_changes() {
+    let f = Fixture::new("ssh-file-formats");
+    let le: Vec<_> = "\u{feff}one\r\n𝄞\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let be: Vec<_> = "\u{feff}one\r\n𝄞\r\n".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    for (name, bytes, visible) in [
+        ("utf8-bom.txt", b"\xef\xbb\xbfone\r\nend".as_slice(), "utf-8-bom"),
+        ("utf16le.txt", &le, "utf-16le"),
+        ("utf16be.txt", &be, "utf-16be"),
+        ("latin1.txt", b"caf\xe9\r\n", "latin-1"),
+        ("invalid.txt", b"one\xc3(\n", "latin-1"),
+        ("crlf.txt", b"first CRLF line\r\ntwo", "first CRLF line"),
+    ] {
+        let disk = f.file(name);
+        fs::write(&disk, bytes).unwrap();
+        let path = f.name("fake", name);
+        let mut t = f.start(&[&path]);
+        t.resize(132, 24);
+        t.ready().wait_for(0, visible.as_bytes());
+        let from = t.out.len();
+        t.keys(&format!(":sav {path}\r"));
+        t.wait_for(from, b"Wrote");
+        assert_eq!(fs::read(&disk).unwrap(), bytes, "{name}");
+        assert_eq!(fs::read(f.file(&format!("{name}~"))).unwrap(), bytes, "backup {name}");
+        assert_eq!(t.keys(":q!\r").exit(), 0);
+    }
+    let disk = f.file("binary.scm");
+    fs::write(&disk, b"one\0\xff").unwrap();
+    let path = f.name("fake", "binary.scm");
+    let mut t = f.start(&[&path]);
+    t.ready().wait_for(0, b"Binary file opened read-only");
+    let from = t.out.len();
+    t.keys(&format!(":sav {path}\r"));
+    t.wait_for(from, b"Buffer is read-only");
+    assert_eq!(fs::read(&disk).unwrap(), b"one\0\xff");
+    assert!(!f.file("binary.scm~").exists());
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_dired_visits_and_saves_a_non_utf8_name() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let f = Fixture::new("ssh-byte-name");
+    let disk = f.file("").join(OsStr::from_bytes(b"odd-\xff.txt"));
+    fs::write(&disk, b"raw path\n").unwrap();
+    let mut t = f.start(&[&f.name("fake", "")]);
+    t.ready().wait_for(0, b"odd-");
+    let from = t.out.len();
+    t.keys("\r").wait_for(from, b"raw path");
+    t.keys("A saved").esc();
+    ex(&mut t, "w", "Wrote");
+    assert_eq!(fs::read(&disk).unwrap(), b"raw path saved\n");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
 fn ssh_files_quote_names_list_search_and_check_existence() {
     let f = Fixture::new("ssh-files");
     let odd = "-literal ' \" $(touch PWNED) `touch PWNED`\nlast  ";

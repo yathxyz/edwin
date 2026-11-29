@@ -62,12 +62,16 @@ D('%release-buffer-images', '', 'Release inline display attachments when the buf
 L.addHook('kill-buffer-hook', L.intern('%release-buffer-images'));
 
 /* Preserve raw paths on the page: only the browser host can interpret them relative to its grants. */
-const pathLike = (p: string) => /^[a-z]:[\\/]/i.test(p);
-const remote = (p: string) => /^[/\\]{2}/.test(p) || (/^[a-z][a-z0-9+.-]*:/i.test(p) && !pathLike(p));
+const windowsPaths = host.kind !== 'native' || globalThis.__n.windows();
+const pathLike = (p: string) => windowsPaths && /^[a-z]:[\\/]/i.test(p);
+const remote = (p: string) => (windowsPaths ? /^[/\\]{2}/.test(p) : p.startsWith('//')) || (/^[a-z][a-z0-9+.-]*:/i.test(p) && !pathLike(p));
 function imagePath(b: EdBuffer, p: string) {
-  if (!p || /[\x00-\x1f\x7f]/.test(p) || remote(p)) return '';
-  if (!/^[/\\~]/.test(p) && !pathLike(p) && b.file && !remote(b.file)) {
-    const i = Math.max(b.file.lastIndexOf('/'), b.file.lastIndexOf('\\'));
+  if (!p || p.includes('\0') || remote(p)) return '';
+  const independent = p.startsWith('/') || p === '~' || p.startsWith('~/') ||
+    (windowsPaths && (p.startsWith('\\') || p.startsWith('~\\'))) || pathLike(p);
+  if (!independent && b.file && !remote(b.file)) {
+    // Native host paths already use the platform's canonical separators; a Unix backslash is a filename byte.
+    const i = host.kind === 'native' ? b.file.lastIndexOf('/') : Math.max(b.file.lastIndexOf('/'), b.file.lastIndexOf('\\'));
     if (i >= 0) p = b.file.slice(0, i + 1) + p;
   }
   return host.files ? host.files.resolve(p) : p;

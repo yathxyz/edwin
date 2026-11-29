@@ -175,13 +175,13 @@ supervise_search(busy, 0.5)
                     with self.assertRaises(ProcessLookupError):
                         os.kill(pid, 0)
 
-    def test_12_preview_bounds_reads_and_preserves_utf8_prefix(self):
+    def test_12_preview_bounds_raw_reads_and_marks_a_clipped_excerpt(self):
         limit = 64 * 1024
         header = b'\xef\xbb\xbffirst\r\n'
         padding = b'x' * (limit - len(header) - 1)
         self.path.write_bytes(header + padding + '€'.encode() + b'\xff')
         preview = self.helper['preview']
-        expected = 'first\n' + padding.decode()
+        expected = (header + padding + b'\xe2', True)
         self.assertEqual(preview(str(self.path)), expected)
         with self.path.open('rb', buffering=0) as f:
             with patch.object(self.helper['Entry'], 'regular', return_value=nullcontext(f)) as opened:
@@ -189,19 +189,19 @@ supervise_search(busy, 0.5)
             opened.assert_called_once_with(buffering=0)
             self.assertEqual(f.tell(), limit)
 
-    def test_13_preview_rejects_unpreviewable_entries(self):
+    def test_13_preview_skips_nonregular_entries_but_carries_raw_bytes(self):
         preview = self.helper['preview']
-        self.assertIsNone(preview(str(self.path)))
+        self.assertEqual(preview(str(self.path)), (None, False))
         os.mkfifo(self.path)
-        self.assertIsNone(preview(str(self.path)))
-        self.assertIsNone(preview(str(self.root)))
+        self.assertEqual(preview(str(self.path)), (None, False))
+        self.assertEqual(preview(str(self.root)), (None, False))
         self.path.unlink()
         for data in (b'binary\0text', b'invalid\xff', b'incomplete\xe2'):
             with self.subTest(data=data):
                 self.path.write_bytes(data)
-                self.assertIsNone(preview(str(self.path)))
+                self.assertEqual(preview(str(self.path)), (data, False))
         self.path.write_bytes(b'mixed\r\nlines\n')
-        self.assertEqual(preview(str(self.path)), 'mixed\r\nlines\n')
+        self.assertEqual(preview(str(self.path)), (b'mixed\r\nlines\n', False))
 
     def test_14_project_inventory_recurses_only_into_visible_directories(self):
         project = self.root / 'project'

@@ -278,40 +278,13 @@ fn canonical_file(path: &Path) -> io::Result<PathBuf> {
 
 fn path_arg(scope: &mut v8::HandleScope, value: Js) -> io::Result<PathBuf> {
     let text = value.try_cast::<v8::String>().map_err(|_| invalid_path("expected a module path string"))?;
-    #[cfg(windows)]
-    {
-        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-        let mut units = vec![0; text.length()];
-        text.write(scope, &mut units, 0, v8::WriteOptions::NO_NULL_TERMINATION);
-        Ok(OsString::from_wide(&units).into())
-    }
-    #[cfg(not(windows))]
-    {
-        let length = text.utf8_length(scope);
-        let mut bytes = Vec::with_capacity(length);
-        let written = text.write_utf8_uninit(
-            scope,
-            bytes.spare_capacity_mut(),
-            None,
-            v8::WriteOptions::NO_NULL_TERMINATION,
-        );
-        // V8 initializes exactly the number of bytes it reports writing.
-        unsafe { bytes.set_len(written) };
-        String::from_utf8(bytes).map(PathBuf::from).map_err(|_| invalid_path("module path is not UTF-8"))
-    }
+    crate::natives::os_string::from_js(scope, text)
+        .map(PathBuf::from)
+        .ok_or_else(|| invalid_path("module path contains an unpaired UTF-16 surrogate outside the surrogateescape range"))
 }
 
 fn path_value<'s>(scope: &mut v8::HandleScope<'s>, path: &Path) -> Option<v8::Local<'s, v8::String>> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<_> = path.as_os_str().encode_wide().collect();
-        v8::String::new_from_two_byte(scope, &wide, v8::NewStringType::Normal)
-    }
-    #[cfg(not(windows))]
-    {
-        v8::String::new(scope, path.to_str()?)
-    }
+    crate::natives::os_string::to_js(scope, path.as_os_str())
 }
 
 fn js_error(scope: &mut v8::HandleScope, message: &str) {

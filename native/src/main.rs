@@ -22,6 +22,7 @@ mod sources;
 mod sys;
 mod workers;
 
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::time::Instant;
 
@@ -38,18 +39,13 @@ fn main() {
     #[cfg(feature = "gui")]
     gui::run_clipboard_helper();
 
-    // Every reading of the command line after this one takes it as UTF-8.
-    if let Some(a) = std::env::args_os().find(|a| a.to_str().is_none()) {
-        eprintln!("{}: not UTF-8: {}", name(), a.to_string_lossy());
-        std::process::exit(2);
-    }
     // `edwin --daemon` (in the background) and `edwin --fg-daemon` start the user's edwind, as Emacs's do: through
     // edwin-daemon beside this program, which the package installs with edwind.
-    if let Some(a) = std::env::args()
+    if let Some(a) = std::env::args_os()
         .nth(1)
         .filter(|a| !is_client() && (a == "--daemon" || a == "--fg-daemon"))
     {
-        eprintln!("edwin: {}", sys::run_daemon(&a));
+        eprintln!("edwin: {}", sys::run_daemon(a.to_str().unwrap()));
         std::process::exit(1);
     }
     // V8 runs on a thread whose stack holds the Scheme evaluator's depth cap (R4.34; edwind sizes it alike).
@@ -86,7 +82,7 @@ struct Args {
     window: bool,
     size: (u32, u32),
     /// The edwind named by --socket (edwinclient) or --remote (also edwin on Windows).
-    named: Option<String>,
+    named: Option<OsString>,
     start: bool,
     /// --help, --version or a usage error: main.ts answers, and no edwind, terminal or window is opened.
     answer: bool,
@@ -101,19 +97,19 @@ fn args(client: bool) -> Args {
         answer: false,
     };
     let mut named = 0;
-    let mut naming = |o: &mut Args, k: &str, v: &str| {
+    let mut naming = |o: &mut Args, k: &str, v: &OsStr| {
         named += 1;
         if v.is_empty() || named > 1 {
             o.answer = true;
         } else if k == "--remote" {
             o.named = Some(remote_address(v));
         } else {
-            o.named = Some(v.to_string());
+            o.named = Some(v.to_owned());
         }
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = std::env::args_os().skip(1);
     while let Some(a) = it.next() {
-        match a.as_str() {
+        match a.to_str().unwrap_or("") {
             "--" => break,
             "-h" | "--help" | "--version" => o.answer = true,
             "-R" | "--read-only" | "-" => {}
@@ -122,9 +118,9 @@ fn args(client: bool) -> Args {
             "-c" | "--create-frame" if client => o.window = true,
             "-t" | "-nw" | "--tty" if client => o.window = false,
             "-a" | "--start-daemon" if client => o.start = true,
-            "--socket" | "--remote" if client || (cfg!(windows) && a == "--remote") => {
+            k @ ("--socket" | "--remote") if client || (cfg!(windows) && k == "--remote") => {
                 let v = it.next().unwrap_or_default();
-                naming(&mut o, &a, &v);
+                naming(&mut o, k, &v);
             }
             // The rest are forms, evaluated with no frame.
             "-e" | "--eval" if client => {
@@ -134,22 +130,26 @@ fn args(client: bool) -> Args {
                 }
                 break;
             }
-            _ => match a.split_once('=') {
-                Some((k @ ("--socket" | "--remote"), v))
-                    if client || (cfg!(windows) && k == "--remote") =>
-                {
-                    naming(&mut o, k, v);
+            _ => {
+                let bytes = a.as_encoded_bytes();
+                let parts = sys::split_os_ascii(&a, "=", 1).and_then(|(key, value)| Some((key.to_str()?, value)));
+                match parts {
+                    Some((k @ ("--socket" | "--remote"), v))
+                        if client || (cfg!(windows) && k == "--remote") =>
+                    {
+                        naming(&mut o, k, v);
+                    }
+                    // As main.ts checks it.
+                    Some(("--geometry", g)) => match g.to_str()
+                        .and_then(|g| g.split_once('x'))
+                        .and_then(|(c, r)| Some((cells(c)?, cells(r)?)))
+                    {
+                        Some(size) => o.size = size,
+                        None => o.answer = true,
+                    },
+                    _ => o.answer |= bytes.starts_with(b"-") && bytes.len() > 1,
                 }
-                // As main.ts checks it.
-                Some(("--geometry", g)) => match g
-                    .split_once('x')
-                    .and_then(|(c, r)| Some((cells(c)?, cells(r)?)))
-                {
-                    Some(size) => o.size = size,
-                    None => o.answer = true,
-                },
-                _ => o.answer |= a.starts_with('-') && a.len() > 1,
-            },
+            }
         }
     }
     o.window &= !o.answer;
@@ -165,11 +165,15 @@ fn cells(n: &str) -> Option<u32> {
 }
 
 /// --remote HOST:SOCKET as the address sys::sock_open takes: ssh://HOST/SOCKET.
-fn remote_address(r: &str) -> String {
-    match r.find(":/") {
-        Some(i) => format!("{}{}{}", sys::SSH_PREFIX, &r[..i], &r[i + 1..]),
-        None => format!("{}{r}", sys::SSH_PREFIX),
+fn remote_address(r: &OsStr) -> OsString {
+    let mut address = OsString::from(sys::SSH_PREFIX);
+    if let Some((host, socket)) = sys::split_os_ascii(r, ":/", 1) {
+        address.push(host);
+        address.push(socket);
+    } else {
+        address.push(r);
     }
+    address
 }
 
 /// How long edwinclient waits for an edwind (through ssh, for a remote one) to answer.
@@ -179,17 +183,17 @@ const ANSWER_MS: u32 = 30000;
 /// that answers; a remote $EDWIN_SOCKET that does not answer ends the search. With -a, when none does, the user's
 /// own is started first, as `emacsclient -a ''` starts an Emacs daemon. Nothing is drawn before this answers, and
 /// the connection it opens is the frame's first.
-fn attach(a: &Args) -> Result<(String, u32), String> {
-    let open = |p: &str| {
+fn attach(a: &Args) -> Result<(OsString, u32), String> {
+    let open = |p: &OsStr| {
         sys::sock_open(p, Some(ANSWER_MS))
-            .map(|id| (p.to_string(), id))
-            .map_err(|e| format!("cannot attach to edwind at {p}: {e}"))
+            .map(|id| (p.to_owned(), id))
+            .map_err(|e| format!("cannot attach to edwind at {}: {e}", p.to_string_lossy()))
     };
     if let Some(p) = &a.named {
         return open(p);
     }
-    let env = std::env::var("EDWIN_SOCKET").ok().filter(|s| !s.is_empty());
-    let mut tried: Vec<String> = Vec::new();
+    let env = std::env::var_os("EDWIN_SOCKET").filter(|s| !s.is_empty());
+    let mut tried: Vec<OsString> = Vec::new();
     for p in env.into_iter().chain(sys::user_socket()) {
         if tried.contains(&p) {
             continue;
@@ -198,7 +202,7 @@ fn attach(a: &Args) -> Result<(String, u32), String> {
             Ok(c) => return Ok(c),
             // A remote edwind in $EDWIN_SOCKET is the one asked for: why it did not answer (ssh's reason) is the
             // answer, rather than a frame of another edwind, or one -a starts here.
-            Err(e) if p.starts_with(sys::SSH_PREFIX) => return Err(e),
+            Err(e) if sys::ssh_spec(&p).is_some() => return Err(e),
             Err(_) => tried.push(p),
         }
     }
@@ -254,9 +258,7 @@ fn run() -> i32 {
     let client = is_client();
     let mut args = args(client);
     if cfg!(windows) && !client && args.named.is_none() {
-        args.named = std::env::var("EDWIN_SOCKET")
-            .ok()
-            .filter(|s| s.starts_with(sys::SSH_PREFIX));
+        args.named = std::env::var_os("EDWIN_SOCKET").filter(|s| sys::ssh_spec(s).is_some());
     }
     let edwind = if !args.answer && (client || args.named.is_some()) {
         match attach(&args) {
@@ -380,7 +382,7 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
             tc.perform_microtask_checkpoint();
         }
         if let Some(text) = ready.input {
-            let s = v8::String::new(scope, &text).unwrap();
+            let s = natives::os_string::to_js(scope, &text).unwrap();
             let tc = &mut v8::TryCatch::new(scope);
             input.call(tc, recv, &[s.into()]);
             tc.perform_microtask_checkpoint();

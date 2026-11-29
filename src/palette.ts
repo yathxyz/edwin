@@ -24,45 +24,15 @@ type Pick = { label: string; exact?: string[] } & (
   | { kind: 'c' }
 );
 
-function projectFiles(saved: string[], files: EdHostFiles | undefined) {
-  const root = L.get('project-root');
-  if (typeof root !== 'string' || !root) return files ? Ed.Store.list() : saved;
-  if (!files) {
-    const prefix = root.replace(/\/?$/, '/');
-    return prefix === '/' ? saved : saved.filter(name => name.startsWith(prefix));
-  }
-  const dir = files.resolve(root), prefix = dir.replace(/\/?$/, '/'), tree = files.tree;
-  if (!tree) return Ed.Store.list().filter(name => files.resolve(name).startsWith(prefix));
-  // A configured root need not lie within the native host's normal CWD inventory.
-  // Stay bounded as that inventory does, and don't descend through directory symlinks.
-  const found: string[] = [], dirs = [dir];
-  for (let i = 0; i < dirs.length && found.length < PROJECT_LIMIT; i++) {
-    const parent = dirs[i].replace(/\/?$/, '/');
-    let names: string[];
-    try { names = tree.names(dirs[i]).sort(); } catch { continue; }
-    for (const name of names) {
-      if (name.startsWith('.')) continue;
-      const path = parent + name;
-      let entry: EdFileEntry | null;
-      try { entry = tree.entry(path); } catch { continue; }
-      if (entry?.kind === 'dir') { if (dirs.length < PROJECT_LIMIT) dirs.push(path); }
-      else if (entry?.kind === 'file' || (entry?.kind === 'link' && !entry.dir)) {
-        found.push(files.label(path));
-        if (found.length === PROJECT_LIMIT) break;
-      }
-    }
-  }
-  return found;
-}
-
-async function servedProjectFiles(current: () => boolean) {
-  const root = L.get('project-root');
-  const start = typeof root === 'string' && root ? root.replace(/\/+$/, '') || '/' : null;
+async function servedProjectFiles(root: string | null, current: () => boolean) {
+  const start = root ? root.replace(/\/+$/, '') || '/' : null;
   const dirs = [start], found: string[] = [];
+  let skipped = 0;
   for (let i = 0; i < dirs.length && found.length < PROJECT_LIMIT && current(); i++) {
     const prefix = dirs[i] ? dirs[i]!.replace(/\/?$/, '/') : '';
     const { error, value } = await Ed.sync.call({ cmd: 'fs-list', args: [dirs[i] ? { dir: dirs[i] } : {}] });
     if (error || !value || typeof value !== 'object' || !('entries' in value) || !Array.isArray(value.entries)) continue;
+    if ('skippedNames' in value && typeof value.skippedNames === 'number') skipped += value.skippedNames;
     for (const e of value.entries) {
       if (!e || typeof e.name !== 'string') continue;
       if (e.name.startsWith('.')) continue;
@@ -74,7 +44,7 @@ async function servedProjectFiles(current: () => boolean) {
       }
     }
   }
-  return found;
+  return { names: found, skipped };
 }
 
 const live = (buffer: EdBuffer): Preview => ({ buffer, point: buffer.pt, start: buffer.lastStart || 0 });
@@ -108,13 +78,9 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
   const owner = E.frame, frame = owner || E.implicit, origin = frame.sel;
   if (!origin) return false;
   const preview = previewWindow(frame, origin), files = Ed.host.files, brain = globalThis.EdBrainPicker;
-  const remote = Ed.hooks.remoteFiles, configured = L.get('project-root');
-  const root = typeof configured === 'string' && configured ? configured : null;
-  const directory = (origin.buffer.dired as { dir?: string } | undefined)?.dir ?? null;
-  const remoteRoot = remote && (root ? remote.isPath(root) ? root : null
-    : remote.isPath(origin.buffer.file) ? remote.parent(origin.buffer.file) : remote.isPath(directory) ? directory : null);
+  const remote = Ed.hooks.remoteFiles, root = Stack.projectDirectory(origin.buffer);
+  const remoteRoot = remote?.isPath(root) ? root : null;
   let cancelPreview: (() => void) | undefined, cancelProject: (() => void) | undefined;
-  const savedFiles = files ? [] : Ed.Store.list();
   const openFiles = new Map<string, EdBuffer>();
   const picks = new Map<string, Pick>();
   const groups: Record<Kind, string[]> = { b: [], r: [], f: [], n: [], t: [], c: [] };
@@ -163,14 +129,10 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     } catch { return null; }
   }
   function addFile(kind: 'r' | 'f', file: string) {
-    const label = remote?.isPath(file) ? file.replace(/[\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ch => {
-      const n = ch.charCodeAt(0);
-      return n < 32 || ch === '\\' ? JSON.stringify(ch).slice(1, -1) : '\\u' + n.toString(16).padStart(4, '0');
-    }) : file;
-    add(`${kind}:${file}`, { kind, label, file });
+    add(`${kind}:${file}`, { kind, label: Stack.displayPath(file), file });
   }
   for (const name of Ed.hooks.recentVisits?.() ?? []) addFile('r', name);
-  if (!remoteRoot) for (const name of projectFiles(savedFiles, files)) addFile('f', name);
+  if (!remoteRoot) for (const name of Stack.projectFiles(root)) addFile('f', name);
   for (const name of Ed.commandNames()) add(`c:${name}`, { kind: 'c', label: name });
   let all = KINDS.flatMap(kind => groups[kind]);
   const complete = (input: string) => {
@@ -296,18 +258,25 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     recentBrain = rows;
     Ed.withFrame(frame, publishBrain);
   }, () => {});
-  const project = remote && remoteRoot ? Promise.resolve().then(() => active()
-    ? remote.projectFiles(remoteRoot, cancel => { if (active()) cancelProject = cancel; else cancel(); }) : [])
-    : !files && Ed.sync?.started ? servedProjectFiles(() => !!active()) : null;
-  if (project) void project.then(names => {
+  const project = remote && remoteRoot ? Promise.resolve().then(async () => ({
+    names: active() ? await remote.projectFiles(remoteRoot, cancel => { if (active()) cancelProject = cancel; else cancel(); }) : [], skipped: 0,
+  })) : !files && Ed.sync?.started ? servedProjectFiles(root, () => !!active()) : null;
+  if (project) void project.then(({ names, skipped }) => {
     const m = active();
-    if (!m || !names.length) return;
+    if (!m) return;
     Ed.withFrame(frame, () => {
+      if (skipped) {
+        const notice = `Skipped ${skipped} ${skipped === 1 ? 'name' : 'names'} that edwind cannot address as UTF-8`;
+        Ed.message(notice); E.miniFlash = ` [${notice}]`; Ed.scheduleRender();
+      }
+      if (!names.length) return;
       groups.f = groups.f.slice();
       for (const name of names) addFile('f', name);
       refresh();
     });
-  }, () => {});
+  }, error => {
+    if (active() && !L.isQuit(error)) Ed.withFrame(frame, () => { Ed.reportError(error); Ed.scheduleRender(); });
+  });
   const pick = picks.get(await answer)!;
   switch (pick.kind) {
     case 'b': Ed.setWindowBuffer(pick.buffer); break;

@@ -27,7 +27,6 @@
 // true | false; anchors [buf] -> [{id, pos, label?}]; user-init -> the user's <configDir>/init.scm or null
 // (R4.11); capf-candidates [{kind: 'wiki'}] -> note titles, aliases and folder names from the notes index
 // (R10.9). Scheme: anchor-add!, anchor-remove!, buffer-anchors (server-only, R4.48).
-import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { ProtoError, isObj } from './proto.mts';
@@ -199,11 +198,14 @@ export class Anchors {
   /* The user's init.scm (R4.11), read through the authority: its text, or null when absent. */
   userInit(): string | null {
     const file = path.join(this.server.cfg.configDir, 'init.scm');
-    let real;
-    try { real = fs.realpathSync.native(file); } catch (e) { if (e.code === 'ENOENT') return null; throw new ProtoError('refused_path', `${file}: ${e.code}`); }
-    try { this.server.auth.checkRead(real); } catch (e) { throw new ProtoError('refused_path', e.message); }
-    try { return this.server.auth.agent ? this.server.auth.agent.withRead(real, fd => fs.readFileSync(fd, 'utf8')) : fs.readFileSync(real, 'utf8'); }
-    catch (e) { if (e.code === 'ENOENT') return null; throw new ProtoError('refused_path', e.code === 'refused_path' ? e.message : `${file}: ${e.code}`); }
+    try {
+      const r = this.server.buffers.readVisited(file);
+      if (r.disk.format.binary) throw new ProtoError('bad_request', `${file}: cannot load a binary file as Scheme`);
+      return r.text;
+    } catch (e) {
+      if (e.code === 'no_buffer') return null;
+      throw new ProtoError(e.code || 'refused_path', e.message);
+    }
   }
   /* Completion candidates for the frames' cache (R10.9): for kind wiki, the note titles and aliases and the
      folder names of the notes index, sorted and unique; [] without an index. */

@@ -43,7 +43,7 @@ const hooks: EdHooks = {};
 const PFX = 'lmacs:file:';
 const Store = {
   get(n: string) { return host.files ? host.files.read(n) : host.storage.get(PFX + n); },
-  set(n: string, v: string) { if (host.files) { host.files.write(n, v); return true; } return host.storage.set(PFX + n, v) !== false; },
+  set(n: string, v: string, format?: EdFileFormat) { if (host.files) { host.files.write(n, v, format); return true; } return host.storage.set(PFX + n, v) !== false; },
   del(n: string) { if (host.files) host.files.remove(n); else host.storage.remove(PFX + n); },
   list() { return host.files ? host.files.list() : host.storage.keys().filter(k => k.startsWith(PFX)).map(k => k.slice(PFX.length)).sort(); },
 };
@@ -647,7 +647,10 @@ const FRAME_CSS = `
 `;
 
 /* ---------- text primitives (0-based internally; Lisp sees 1-based) ---------- */
-function checkRO(b: EdBuffer) { if (b.readOnly && !E.inhibitRO && !(L.get('inhibit-read-only') && (L.get('inhibit-read-only') as SchemeParam).value)) signal('buffer-read-only', b); }
+function checkRO(b: EdBuffer) {
+  if (b.fileFormat?.binary || b.readOnly && !E.inhibitRO && !(L.get('inhibit-read-only') && (L.get('inhibit-read-only') as SchemeParam).value))
+    signal('buffer-read-only', b);
+}
 /* ---------- the edit log ----------
    Each change appends { v, pos, del, ins, len, o }: at POS, DEL was replaced by INS, leaving a text of
    LEN characters at version V; O is the edit's origin. Caches and the worker mirrors use this log;
@@ -880,6 +883,15 @@ function resetLocalText(b: EdBuffer, rope: Rope) {
   hooks.edited?.(b, null);
   scheduleRender();
 }
+function installDiskFile(b: EdBuffer, { text, ...format }: EdDecodedFile) {
+  b.readOnly = format.binary || (b.readOnly && !b.fileFormat?.binary);
+  if (format.binary) b.mode = 'fundamental-mode';
+  else if (b.fileFormat?.binary && b.file) b.mode = modeFor(b.file);
+  b.fileFormat = format;
+  resetLocalText(b, new globalThis.Rope(text));
+  markSaved(b);
+}
+const fileNotice = (b: EdBuffer) => b.fileFormat?.binary ? 'Binary file opened read-only (byte view)' : null;
 /* Redisplay in the next frame, once for any number of changes. */
 let renderQueued = false;
 function scheduleRender() {
@@ -2276,10 +2288,40 @@ function sameClassNames(a: string[], b: string[]) {
    line start and the class string of the span, plus k: 'cur' (the cursor; e === s at the end of a line),
    'avy' and 'ell' (t: the label or the fold ellipsis shown instead), 'eol' (the region past the end).
    The two never share a cache; o.html === false skips the html. */
+/* Binary is still a byte-for-byte buffer, but never lex it or walk an entire long line on redraw. */
+function renderBinary(b: EdBuffer, o: EcRenderOpts): EcRendered {
+  const r = b.rope, pt = o.pt ?? b.pt, pointLine = r.lineOf(pt), out: EcRendered = [];
+  const from = r.lineOf(o.from ?? 0), last = r.newlines() + 1, to = Math.min(last, from + (o.count ?? 1) - 1);
+  const wantHtml = !o.runs || o.html !== false, ccls = `cur ${o.cursorClass || ''}${o.active ? '' : ' ghost'}`;
+  let ls = r.lineStart(from);
+  for (let ln = from; ln <= to; ln++) {
+    const next = ln < last ? r.lineStart(ln + 1) : r.length;
+    const end = ln < last ? next - 1 : next, cl = ln === pointLine;
+    const start = cl && pt - ls >= 256 ? pt - 128 : ls;
+    const text = r.slice(start, Math.min(end, start + 256)).replace(/[\x00-\x1f\x7f-\x9f]/g, ch => {
+      const c = ch.charCodeAt(0); return c < 32 ? String.fromCharCode(0x2400 + c) : c === 127 ? '␡' : '·';
+    });
+    const n = o.numbers ? (o.numbers === 'relative' && !cl ? Math.abs(ln - pointLine) : ln) : null;
+    const at = cl ? pt - start : text.length, after = cl ? Math.min(at + 1, text.length) : at;
+    const runs: EdRun[] = [];
+    if (o.runs) {
+      if (at) runs.push({ s: 0, e: at, cls: '' });
+      if (cl) runs.push({ s: at, e: after, cls: ccls, k: 'cur' });
+      if (after < text.length) runs.push({ s: after, e: text.length, cls: '' });
+    }
+    const html = !wantHtml ? undefined : `<span data-o="0">${esc(text.slice(0, at))}</span>` + (cl
+      ? `<span class="${ccls}" data-o="${at}" data-len="${after - at}">${esc(text.slice(at, after) || ' ')}</span><span data-o="${after}">${esc(text.slice(after))}</span>` : '');
+    out.push({ o: start, n, cl, html, text, runs, pulse: false });
+    ls = next;
+  }
+  out.seg = out.map(l => l.text).join('\n');
+  return out;
+}
 let KBUF = new Uint16Array(1024);
 function renderBuffer(b: EdBuffer, o: EcRenderOpts & { runs: true }): EcRendered;
 function renderBuffer(b: EdBuffer, o: EcRenderOpts): EcRendered | string;
 function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
+  if (b.fileFormat?.binary) return renderBinary(b, o);
   const r = b.rope, n = r.length;
   const lines = o.lines !== false;
   const pt = o.pt === undefined ? b.pt : o.pt;
@@ -2587,7 +2629,7 @@ function windowState(w: EdWindow): EcWindowState {
   const nums = L.get('display-line-numbers');
   const numbers = nums === intern('relative') ? 'relative' : truthy(nums) && nums !== NIL ? 'absolute' : null;
   const centered = truthy(localValue(b, 'centered-view-enabled'));
-  const nowrap = truthy(L.get('truncate-lines')) && !truthy(localValue(b, 'visual-line-enabled'));
+  const nowrap = !!b.fileFormat?.binary || truthy(L.get('truncate-lines')) && !truthy(localValue(b, 'visual-line-enabled'));
   const active = selected && !E.mini && E.focused;
   const pt = selected ? b.pt : Math.min(w.pt, b.rope.length);
   const opts: EcRenderOpts = { active, numbers, cursorClass: look.cursor || '', onChar: look.onChar, hl: look.hl as RegExp | null | undefined, current: selected ? look.current as [number, number] | null : null, isearch: selected ? E.isearch : null, pt, avy: E.avy && E.avy.win === w ? E.avy.labels as Map<number, string> : null, pulse: selected && E.pulse && (E.pulse as EcPulse).b === b ? (E.pulse as EcPulse).ls : -1 };
@@ -2614,10 +2656,12 @@ function scrollStart(w: EdWindow, b: EdBuffer, ptLine: number, rows: number, sel
    macro note, the sync status and the pending command. */
 function modelineFields(w: EdWindow, st: EdWindowState, ptLine: number): EdModelineFields {
   const { b, look, pt, selected } = st;
+  const format = b.fileFormat, coding = format && (format.encoding !== 'utf-8' || format.bom)
+    ? ` ${format.encoding}${format.encoding === 'utf-8' && format.bom ? '-bom' : ''}` : '';
   return {
     tag: look.tag || '', state: look.state || '', mark: b.readOnly ? '%%' : b.modified ? '**' : '--', name: b.name,
-    pos: `L${foldsOf(b) ? lineNoB(b, pt) : ptLine} C${column(b.rope, pt)}  ${percent(w)}`,
-    mode: `(${MODE_NAMES[b.mode] || b.mode}${lighters(b)}${selected && E.isearch ? ' Isearch' : ''})`,
+    pos: `L${foldsOf(b) ? lineNoB(b, pt) : ptLine} C${format?.binary ? pt - b.rope.lineStart(ptLine) : column(b.rope, pt)}  ${percent(w)}`,
+    mode: `(${MODE_NAMES[b.mode] || b.mode}${coding}${lighters(b)}${selected && E.isearch ? ' Isearch' : ''})`,
     extra: look.extra || '', sync: hooks.modeStatus ? hooks.modeStatus(b, FS()) : '', cmd: selected ? look.showcmd || '' : '',
   };
 }
@@ -2913,7 +2957,7 @@ globalThis.Ed = {
   Marker, shiftMarkers, editText, applyOps, withOrigin, runHookSafely, removeHookEverywhere,
   setBufferFolds, getBufferFolds,
   applyBackgroundEdit,
-  resetLocalText,
+  resetLocalText, installDiskFile, fileNotice,
   localized, localize, makeLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, indentLine, lispIndentFor, isLisp, modeFor, MODE_NAMES,

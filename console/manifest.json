@@ -5,6 +5,7 @@
   "src/scheme.js",
   "src/runtime.js",
   "src/text.js",
+  "src/file-codec.js",
   "src/fuzzy.js",
   "src/undo-tree.js",
   "src/editor-core.js",
