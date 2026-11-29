@@ -507,6 +507,63 @@ test('shared multicursor undo and redo restore points through another writer’s
   assert.equal(await serverText(id), '!Xaa\nXbb\n'); assert.deepEqual(points(), [2, 6]);
 });
 
+test('shared multicursor snapshots rebase at pending group boundaries before and after the first ack', async t => {
+  const id = note('pending-undo-cursors.txt', 'aa\nbb\n');
+  const b = await sync.open(id); show(b);
+  const w = await client(); t.after(() => w.close()); await w.open(id);
+  const points = () => L.arr(L.call('cursors', [])).map((c: unknown) => L.arr(c)[0]);
+  await keys('C-c m n'); assert.deepEqual(points(), [1, 4]);
+  L.call('evil-set-register', [L.mkchar('"'), 'Z']);
+
+  const inbox: Msg[] = [], sock: FakeSocket = sync.sock, receive = sock.onmessage!;
+  sock.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.buf === id && (m.t === 'edits' || m.t === 'ack')) inbox.push(m); else receive(e);
+  };
+  t.after(() => { sock.onmessage = receive; });
+  async function deliver(kind: 'edits' | 'ack', ver: number) {
+    await until(() => inbox.length, `${kind} v${ver}`);
+    const m = inbox.shift()!; assert.equal(m.t, kind); assert.equal(m.ver, ver);
+    receive({ data: JSON.stringify(m) });
+    assert.equal(b.sver, ver);
+  }
+
+  // The # insert is at the original secondary cursor, but later in the pending
+  // text. The ? insert is past both cursors despite its earlier server offset.
+  const first = await w.edit(id, b.sver, [[0, '', '!'], [4, '', '#'], [6, '', '?']]);
+  assert.equal(first.t, 'ack');
+  await type('iXY'); await keys('ESC p');
+  assert.equal(b.text, 'XYZaa\nXYZbb\n'); assert.deepEqual(points(), [3, 9]);
+  assert.equal(b.queue.length, 2);
+  assert.equal(b.queue[0].undo.g, b.inflight.undo.g, 'Y continues the group begun by X');
+  assert.notEqual(b.queue[1].undo.g, b.inflight.undo.g, 'paste starts another group');
+  await deliver('edits', first.ver);
+
+  // Sequence a second remote edit after X, but before we release X's ack and send
+  // Y. This edit belongs in the first group's end snapshot, not in its start.
+  await until(() => inbox.length, 'first local ack');
+  assert.equal(inbox[0].t, 'ack');
+  const xVer = inbox[0].ver;
+  const second = await w.edit(id, xVer, [[1, '', '>']]); assert.equal(second.t, 'ack');
+  await deliver('ack', xVer);
+  await deliver('edits', second.ver);
+  await deliver('ack', second.ver + 1);
+  await deliver('ack', second.ver + 2);
+  sock.onmessage = receive;
+  assert.equal(b.text, '!>XYZaa\n#XYZb?b\n'); assert.deepEqual(points(), [5, 12]);
+
+  for (const [key, text, want] of [
+    ['u', '!>XYaa\n#XYb?b\n', [4, 10]],
+    ['C-r', '!>XYZaa\n#XYZb?b\n', [5, 12]],
+    ['u', '!>XYaa\n#XYb?b\n', [4, 10]],
+    ['u', '!>aa\n#b?b\n', [3, 7]],
+    ['C-r', '!>XYaa\n#XYb?b\n', [4, 10]],
+  ] as const) {
+    await keys(key); await settled(b);
+    assert.equal(b.text, text); assert.deepEqual(points(), want);
+  }
+});
+
 test('replica undo keeps both redo branches and transforms either through other writers', async t => {
   const id = note('undo-branches.txt', 'base\n');
   const b = await sync.open(id); show(b);
