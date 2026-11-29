@@ -40,6 +40,7 @@ use winit::window::{Theme, Window, WindowId};
 
 /// Points to pixels at a scale of 1 (CSS's 96 per inch); 10.5 points is the page's 14 pixels.
 const DEFAULT_POINTS: f32 = 10.5;
+#[cfg(target_os = "linux")]
 /// The window's app_id (Wayland) and both parts of its WM_CLASS (X11), whichever program opened it (edwin --gui or
 /// edwinclient -c), so one compositor rule matches either.
 const APP_ID: &str = "edwin";
@@ -145,15 +146,13 @@ impl App {
             self.start.0 * t.cell_w + 2 * self.pad as u32,
             self.start.1 * t.cell_h + 2 * self.pad as u32,
         );
+        let attrs = Window::default_attributes()
+            .with_title(self.fixed_title.as_deref().unwrap_or("Edwin"))
+            .with_inner_size(logical)
+            .with_min_inner_size(LogicalSize::new(200, 100));
         // winit's Wayland side takes the same name as its app_id.
-        let attrs = winit::platform::x11::WindowAttributesExtX11::with_name(
-            Window::default_attributes(),
-            APP_ID,
-            APP_ID,
-        )
-        .with_title(self.fixed_title.as_deref().unwrap_or("Edwin"))
-        .with_inner_size(logical)
-        .with_min_inner_size(LogicalSize::new(200, 100));
+        #[cfg(target_os = "linux")]
+        let attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, APP_ID, APP_ID);
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
         window.set_ime_allowed(true);
         self.scale = window.scale_factor();
