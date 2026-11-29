@@ -418,9 +418,10 @@ fn ssh_large_text_round_trips_without_changing_bom_or_line_endings() {
     fs::write(&disk, &before).unwrap();
     let mut t = f.start(&[&f.name("fake", "large.txt")]);
     t.ready().wait_for(0, b"first");
-    t.keys("A edit").esc();
+    t.keys("A edit");
     let from = t.out.len();
-    t.send_raw(b":w\r");
+    // CSI-u Escape is complete on arrival; a lone ESC can combine with ':' if both reach a busy PTY together.
+    t.send_raw(b"\x1b[27u:w\r");
     t.wait_for(from, b"preparing SSH upload");
     t.wait_for(from, b"Wrote");
     assert!(read(disk) == format!("\u{feff}first edit\r\n{lines}end\r\n"));
