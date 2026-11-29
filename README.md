@@ -57,11 +57,12 @@ only reopen on the daemon recorded for that reference; an older daemon without b
 load a new replica from a layout. Desktop clients restore notes through their attached daemon. Last
 sessions are separate for standalone Edwin and for each daemon endpoint.
 
-Restore asks before opening new paths outside the working directory or unusual daemon IDs, including
-paths in hidden histories. Answering no leaves the current layout in place. The JSON is limited to
-256 KiB, 32 tabs, 128 windows, and 20 history entries per tab or window. New files must be regular,
-at most 16 MiB each and within a 64 MiB restore budget. A small terminal shows only the selected
-pane when splits cannot fit, and hides the tab strip below four rows.
+Restore asks before opening new paths outside the working directory, unusual daemon IDs, or any
+`/ssh:…` path, including paths in hidden histories. Answering no leaves the current layout in place.
+SSH restores run asynchronously and `C-g` cancels the read. The JSON is limited to 256 KiB, 32 tabs,
+128 windows, and 20 history entries per tab or window. New files must be regular, at most 16 MiB each
+and within a 64 MiB restore budget. A small terminal shows only the selected pane when splits cannot
+fit, and hides the tab strip below four rows.
 
 All three settings default to `#f`. Enable any of them in `init.scm`:
 
@@ -70,6 +71,85 @@ All three settings default to `#f`. Enable any of them in `init.scm`:
 (set! project-switch-use-tabs #t)       ; project-switch-project (SPC p p) reuses a tab per project
 (set! layout-restore-last-session #t)  ; save on exit and restore on startup without file/stdin args
 ```
+
+## Pickers and startup
+
+Open the command palette with **`SPC SPC`** in Evil normal or visual state (also on the
+start screen), or **`C-]`** in the Emacs map. Results are grouped by source. Type a prefix to
+show just one group:
+
+| Prefix | Source |
+| --- | --- |
+| `b:` | Open buffers |
+| `r:` | Recently visited files |
+| `f:` | Project files (`project-root`, or the default file inventory) |
+| `c:` | Commands, with their active key bindings |
+| `n:` | Brain notes |
+| `t:` | Brain tasks |
+
+Use `C-n`/`C-p` (or the arrow keys) to move, `RET` to open or run, and `C-g` to cancel.
+The other pane previews the selected item without changing the tab's window tree or history.
+Brain results arrive separately and are omitted when Brain is unavailable.
+SSH recent files keep their full `/ssh:…` names. The project source lists SSH files in the
+background when `project-root` is remote or the current buffer visits a remote file or
+directory. Highlighting an unopened SSH file reads up to 64 KiB; `RET` visits it normally.
+
+The individual pickers still work: `M-x` for commands, `SPC b b` for buffers, `SPC f r` for
+recent files, `SPC p f` for project files, `SPC p g` for project regexp hits with preview, and
+`SPC n r f` for Brain nodes. In candidate lists, type part of a name (`ff` can match
+`find-file`). Space-separated terms can appear in any order; matching characters are
+highlighted, and past picks get a recency and frequency boost. `SPC p g` still reads a
+regexp for searching file contents before offering the fuzzy hit picker.
+With `prescient-persist-mode` on, saved picks are merged across tabs sharing browser storage
+or desktop processes sharing a state directory, so one editor cannot erase another's counts.
+
+Starting standalone Edwin without a file or piped input opens `*Edwin*`, with recent files and
+projects and, when available, today's Brain agenda. `RET` opens the current item, `1`–`9` open
+numbered items, and `q` goes to `*scratch*`. Put `(set! edwin-start-screen #f)` in `init.scm`
+to start in scratch instead.
+A restored session takes precedence over the start screen. Recent projects use the same per-project
+tab setting as `SPC p p`.
+
+## Editing files over SSH
+
+In desktop Edwin, use `C-x C-f`, `SPC f f` or `:e` with `/ssh:host:/absolute/path` or
+`/ssh:user@host#2222:/absolute/path`. You can also pass the name to `edwin -nw`. This opens a file in
+your local editor; it does not require edwind on the other host. A path ending in `/` opens Dired, and
+`C-x C-f` offers names from the remote directory. To replace a prefilled local directory in that prompt,
+clear it or type a second `/` before `ssh:`. `SPC p g` searches the remote directory tree from a remote
+buffer (saved text, Python regular expressions); `SPC p f` completes remote filenames. Edwin has no
+compile command.
+
+Edwin uses the system OpenSSH client (`ssh.exe` on Windows) and the user's SSH config and agent.
+The remote system needs a POSIX login shell and `python3` (3.8 or later). Edwin sends a helper with
+each operation. Linux provides the ACL checks and atomic no-clobber renames; a host without the
+needed filesystem primitives refuses the affected operation. Accept the host key and arrange
+noninteractive authentication before opening files. OpenSSH runs with `BatchMode=yes`, no local
+controlling terminal on Unix, and `SSH_ASKPASS_REQUIRE=never` inherited by `ProxyJump`. Custom
+`ProxyCommand` launchers remain responsible for not prompting.
+On Unix, SSH reuses a private `ControlMaster` socket per destination and port, with a 60-second idle
+timeout. Edwin asks masters to exit when it retires their connections or shuts down. Windows uses
+the same `EDWIN_SSH`/`ssh.exe` route without multiplexing because Microsoft OpenSSH does not
+provide it. The file client is not available to browser frames or a client attached to a remote edwind.
+
+Reads show progress and `C-g` cancels the wait and stops the local SSH process. Remote project
+search stops on channel close and has a 30-second server-side deadline. File text is UTF-8, up to
+64 MiB of SSH output per read. `C-x C-s` or `:w` stages writes privately, preserves the target's owner,
+group, mode and access metadata or refuses the save, and syncs the replacement before reporting it
+saved. If the file changed or vanished, Edwin asks before replacing it; `M-x remote-check-file`
+checks without writing. Edwin saves to the same directory serialize. New files never overwrite a
+racing creation. For an existing file, an external writer that ignores the lock can still win the
+window between Edwin's final version check and rename; POSIX has no conditional replacement.
+
+A dropped connection leaves edits intact and marks the buffer. Save tries a fresh connection once;
+if the rename completed but its reply was lost, the retry asks before writing again.
+
+By default the first save in a visit creates a private backup beside the target (`name~`, or a
+versioned name if occupied). Each idle modified buffer auto-saves to its own private `#name.ID#`
+sibling without overwriting the original. Visit that sibling to recover the edits; a successful
+save removes only that buffer's recovery copy. `make-backup-files`, `auto-save-default`
+and `remote-auto-save-delay` control this behaviour. Scheme file operations on SSH paths are asynchronous:
+the command loop waits for a returned Promise, but a Scheme `begin` or `if` does not implicitly await it.
 
 ## TypeScript
 

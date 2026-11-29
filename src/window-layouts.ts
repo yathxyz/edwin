@@ -14,7 +14,7 @@ interface Layout { version: 1 | 2; source?: string; selected: number; tabs: Tab[
 interface DecodedLayout { layout: Layout; refs: Map<string, BufferRef> }
 const missing = new WeakMap<EdBuffer, BufferRef>();
 let session: { source?: string; key: string; ready: boolean } | undefined;
-let startup: { decoded: DecodedLayout; resolve: () => void; reject: (e: unknown) => void } | undefined;
+let startup: { decoded: DecodedLayout; resolve: (restored: boolean) => void; reject: (e: unknown) => void } | undefined;
 const MAX_LAYOUT = 256 * 1024, MAX_FILE = 16 * 1024 * 1024, MAX_TOTAL = 64 * 1024 * 1024;
 const MAX_TABS = 32, MAX_WINDOWS = 128, MAX_DEPTH = 16, MAX_HISTORY = 20, MAX_REFS = 256;
 function connection() {
@@ -148,7 +148,7 @@ function decode(text: string): DecodedLayout {
   return { layout: layout as unknown as Layout, refs };
 }
 
-type Target = { kind: 'local' | 'shared' | 'unavailable'; name: string; reason?: string };
+type Target = { kind: 'local' | 'remote' | 'shared' | 'unavailable'; name: string; reason?: string };
 function liveShared(id: string) {
   const b = Ed.sync.buffers.get(id);
   return b?.shared && (b.sver ?? -1) >= 0 ? b : null;
@@ -166,6 +166,12 @@ async function install({ layout, refs }: DecodedLayout) {
     if (r.kind === 'buffer') continue;
     if (r.kind === 'shared' && (r.source === null || r.source !== source)) {
       targets.set(key, { kind: 'unavailable', name: r.name, reason: 'unknown or different edwind connection' });
+      continue;
+    }
+    // SSH is not a local absolute path, even on a host without SSH support.
+    if (r.kind === 'file' && r.name.startsWith('/ssh:')) {
+      targets.set(key, { kind: 'remote', name: r.name });
+      unexpected.add(JSON.stringify(r.name));
       continue;
     }
     const path = r.kind === 'file' && files ? files.truename(r.name) : r.name;
@@ -198,11 +204,13 @@ async function install({ layout, refs }: DecodedLayout) {
     let b: EdBuffer | null = null;
     let why = 'file does not exist';
     const target = targets.get(key);
-    const name = r.kind === 'file' ? Ed.fileLabel(r.name) : r.name;
+    const name = target?.kind === 'remote' ? r.name.split('/').pop() || r.name :
+      r.kind === 'file' ? Ed.fileLabel(r.name) : r.name;
     try {
       if (!target) {
         const existing = Ed.getBuffer(name);
-        b = existing && !existing.file && !missing.has(existing) ? existing : Ed.tabs.newGenerated(name);
+        b = existing && !existing.file && !missing.has(existing) ? existing :
+          Ed.hooks.startScreenBuffer?.(name) ?? Ed.tabs.newGenerated(name);
       } else if (target.kind === 'unavailable') why = target.reason!;
       else if (target.kind === 'shared') {
         b = liveShared(target.name);
@@ -213,6 +221,14 @@ async function install({ layout, refs }: DecodedLayout) {
             b = await Ed.sync.open(target.name, { boundedBytes: Math.min(budget, MAX_FILE) });
             if (b) budget = Math.max(0, budget - byteLength(b.text, budget));
           }
+        }
+      } else if (target.kind === 'remote') {
+        const remote = Ed.hooks.remoteFiles;
+        if (!remote?.openForLayout) why = 'SSH files are not available on this host';
+        else {
+          const result = await remote.openForLayout(target.name, Math.min(budget, MAX_FILE));
+          b = result.buffer;
+          budget -= result.bytes;
         }
       } else {
         b = Ed.openLocalFile(target.name, false, path => {
@@ -227,7 +243,10 @@ async function install({ layout, refs }: DecodedLayout) {
           return text;
         });
       }
-    } catch (e) { why = e instanceof Error ? e.message : Ed.errorText(e); }
+    } catch (e) {
+      if (L.isQuit(e)) throw e;
+      why = e instanceof Error ? e.message : Ed.errorText(e);
+    }
     if (!b) {
       b = placeholders.get(key) ?? Ed.tabs.newGenerated(`${name} [unavailable]`);
       missing.set(b, r);
@@ -263,11 +282,12 @@ async function install({ layout, refs }: DecodedLayout) {
   }
   if (frame !== E.implicit && !E.frames.includes(frame as EdFrame)) {
     Ed.tabs.collectGenerated();
-    return;
+    return false;
   }
   checkFrame();
   Ed.tabs.replace(frame, tabs, layout.selected);
   if (warnings.length) Ed.withFrame(frame, () => Ed.message(warnings.join('; ')));
+  return true;
 }
 
 CMD('layout-save', 'sSave layout as: ', 'NAME', 'Save the frame’s tabs, splits and file positions as NAME.', ([name]: SchemeValue[]) => {
@@ -291,7 +311,7 @@ CMD('%layout-restore-startup', '', '', 'Restore the queued startup layout.', asy
   const request = startup;
   startup = undefined;
   if (!request) return false;
-  try { await install(request.decoded); request.resolve(); }
+  try { request.resolve(await install(request.decoded)); }
   catch (e) { request.reject(e); }
   return false;
 });
@@ -316,16 +336,17 @@ async function start(source?: string, restore = true) {
       if (text !== null) {
         const decoded = decode(text);
         if (decoded.layout.source === source) {
-          const { promise, resolve, reject } = Promise.withResolvers<void>();
+          const { promise, resolve, reject } = Promise.withResolvers<boolean>();
           startup = { decoded, resolve, reject };
           // Own the command queue while asking for paths, just as interactive restore does.
           Ed.unreadKeys(['<cmd:%layout-restore-startup>']);
-          await promise;
+          return await promise;
         }
       }
     }
   } catch (e) { Ed.message(`Cannot restore last session: ${Ed.errorText(e)}`); Ed.scheduleRender(); }
   finally { active.ready = true; }
+  return false;
 }
 Ed.layouts = { start };
 })();

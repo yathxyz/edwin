@@ -9,7 +9,7 @@
 'use strict';
 const N = globalThis.__n;
 /* The core files, in load order: host-node.cts's FILES (a test keeps the two equal). */
-const FILES = ['scheme', 'runtime', 'text', 'undo-tree', 'editor-core', 'editor-prims', 'evil-core', 'pool', 'complete', 'extras', 'stack', 'ai', 'evil-ex', 'org', 'markdown', 'dired', 'brain', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts', 'display'];
+const FILES = ['scheme', 'runtime', 'text', 'fuzzy', 'undo-tree', 'editor-core', 'editor-prims', 'evil-core', 'pool', 'complete', 'extras', 'stack', 'ai', 'evil-ex', 'org', 'markdown', 'dired', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts', 'display'];
 
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
@@ -17,6 +17,11 @@ globalThis.SCHEME_MODE = 'direct';
 for (const f of FILES) N.load(f);
 N.load('brain-status');
 const Ed = globalThis.Ed, L = globalThis.L;
+/* A remote edwind supplies Scheme code: don't let it initiate SSH from this machine. */
+if (!N.edwind()?.[0].startsWith('ssh://')) {
+  N.load('native/remote-helper');
+  N.load('native/remote-files');
+}
 
 /* A terminal's settings, after the shipped Scheme and before the user's init.scm, which may change them:
    C-z suspends in Vim's states, as in Vim, and C-x C-z in every state, as in Emacs; a saved file ends in a

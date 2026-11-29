@@ -113,6 +113,7 @@ function rename(src: string, dst: string) {
 }
 const files: EdHostFiles = {
   read, readRegular, write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
+  async preview(name) { return (await globalThis.__native.previewFile(resolve(name)))?.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n') ?? null; },
   tree: {
     entry: p => N.lstat(p), names: dir => N.readDir(dir).map(e => e[0]), rename,
     copy: (src, dst) => { N.copyTree(src, dst); listCache = null; },
@@ -122,26 +123,50 @@ const files: EdHostFiles = {
 };
 
 /* ---------- storage ---------- */
-function jsonStorage(file: string): EdHostStorage & { flush(): void } {
-  let map = new Map<string, string>(), timer: number | null = null;
-  try { const t = N.readFile(file); if (t) map = new Map(Object.entries(JSON.parse(t))); } catch (e) { console.error('storage: ' + e.message); }
-  const flush = () => {
-    if (timer !== null) { clearTimeout(timer); timer = null; }
-    try { N.mkdirs(dirname(file)); N.writeFile(file, JSON.stringify(Object.fromEntries(map))); } catch (e) { console.error('storage: ' + e.message); }
+type NativeJsonStorage = EdHostStorage & { update: NonNullable<EdHostStorage['update']>; flush(): void };
+function jsonStorage(file: string): NativeJsonStorage {
+  const read = (): Map<string, string> => {
+    const text = N.readFile(file);
+    if (text) {
+      try { return new Map(Object.entries(JSON.parse(text))); }
+      catch (e) { console.error('storage: ' + e.message); }
+    }
+    return new Map();
   };
+  let map: Map<string, string>, timer: number | null = null;
+  try { map = read(); } catch (e) { console.error('storage: ' + e.message); map = new Map(); }
+  const dirty = new Map<string, string | null>();
+  const commit = (update?: (latest: Map<string, string>) => void) => {
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+    if (!dirty.size && !update) return;
+    try {
+      N.mkdirs(dirname(file));
+      N.withStorageLock(file + '.lock', () => {
+        /* Other editors may have committed since this editor opened. Only apply this editor's writes. */
+        const latest = read();
+        for (const [k, v] of dirty) { if (v === null) latest.delete(k); else latest.set(k, v); }
+        update?.(latest);
+        N.writeFile(file, JSON.stringify(Object.fromEntries(latest)));
+        map = latest;
+        dirty.clear();
+      });
+    } catch (e) { console.error('storage: ' + e.message); }
+  };
+  const flush = () => commit();
   const later = () => { if (timer === null) timer = setTimeout(flush, 2000); };
   return {
-    get: k => (map.has(k) ? map.get(k)! : null),
-    set: (k, v) => { map.set(k, String(v)); later(); return true; },
-    remove: k => { if (map.delete(k)) later(); },
+    get: k => map.get(k) ?? null,
+    set(k, v) { const text = String(v); map.set(k, text); dirty.set(k, text); later(); return true; },
+    remove(k) { if (map.delete(k)) { dirty.set(k, null); later(); } },
     keys: () => [...map.keys()],
+    update(k, update) { commit(latest => latest.set(k, update(latest.get(k) ?? null))); },
     flush,
   };
 }
 
 /* The storage the core holds: in memory until init() opens the state file behind it. */
 function deferredStorage(): EdHostStorage & { flush(): void; open(file: string): void } {
-  let inner: EdHostStorage & { flush(): void } | null = null;
+  let inner: NativeJsonStorage | null = null;
   const mem = new Map<string, string>();
   const use = () => inner;
   return {
@@ -149,6 +174,7 @@ function deferredStorage(): EdHostStorage & { flush(): void; open(file: string):
     set: (k, v) => { if (use()) return inner!.set(k, v); mem.set(k, String(v)); return true; },
     remove: k => { if (use()) inner!.remove(k); else mem.delete(k); },
     keys: () => (use() ? inner!.keys() : [...mem.keys()]),
+    update(k, update) { if (inner) return inner.update(k, update); mem.set(k, update(mem.get(k) ?? null)); },
     flush: () => { if (inner) inner.flush(); },
     open(file) { inner = jsonStorage(file); },
   };
@@ -181,24 +207,30 @@ function makeWorkerSource(source: string): EdPoolThread | null {
 
 /* The Rust worker owns the process and deadline. Poll from the existing desktop event loop so an
    awaited program does not block timers, redisplay, or input. */
-function runProgram(program: string, args: string[], input: string | null, timeoutMs: number,
+function runProgram(program: string, args: string[], input: string | number | null, timeoutMs: number,
   onOutput?: (stdout: string, stderr: string) => void,
-  onCancel?: (cancel: () => void) => void): Promise<EdProgramResult> {
+  onCancel?: (cancel: () => void) => void, sshGeneration?: number): Promise<EdProgramResult> {
   const { promise, resolve } = Promise.withResolvers<EdProgramResult>();
   let id: number;
-  try { id = N.programStart(program, args, input, timeoutMs); }
+  try { id = sshGeneration === undefined ? N.programStart(program, args, input, timeoutMs) : N.programStart(program, args, input, timeoutMs, sshGeneration); }
   catch (e) { resolve({ status: 'error', stdout: '', stderr: '', error: String(e) }); return promise; }
   let stdout = '', stderr = '', stdoutInvalidUtf8 = false;
+  const stdoutChunks: string[] | undefined = sshGeneration === undefined ? undefined : [];
+  let stdoutBytes = 0;
   const poll = () => {
     const update = N.programPoll(id);
     if (update) {
-      stdout += update.stdout; stderr += update.stderr;
+      if (stdoutChunks) {
+        if (update.stdout) stdoutChunks.push(update.stdout);
+        stdoutBytes += update.stdoutBytes;
+      } else stdout += update.stdout;
+      stderr += update.stderr;
       stdoutInvalidUtf8 ||= update.stdoutInvalidUtf8 === true;
       if (onOutput && (update.stdout || update.stderr)) {
         try { onOutput(update.stdout, update.stderr); } catch (e) { console.error(e); }
       }
       if (update.status) {
-        resolve({ ...update, status: update.status, stdout, stderr, stdoutInvalidUtf8 });
+        resolve({ ...update, status: update.status, stdout, stderr, stdoutInvalidUtf8, stdoutChunks, stdoutBytes });
         return;
       }
     }
@@ -346,5 +378,8 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
   return host;
 }
 
-globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname, get HOME() { return HOME; }, get CWD() { return CWD; } };
+globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname,
+  runSsh: (dest, port, command, input, generation, output, cancel, keepInput) =>
+    runProgram(dest, keepInput ? [port, command, 'keep-stdin'] : [port, command], input, 120_000, output, cancel, generation),
+  get HOME() { return HOME; }, get CWD() { return CWD; } };
 })();

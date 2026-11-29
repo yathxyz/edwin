@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { inStandalonePage } from './standalone.mts';
 
-test('the standalone page opens *scratch* and edits it with the keyboard', async t => {
+test('the standalone page opens the start screen, with an editable *scratch* one key away', async t => {
   const firstLine = await inStandalonePage(t, `
-    for (const key of ['i', 'X', 'Y', 'Z', 'Escape']) {
+    if (Ed.E.current.name !== '*Edwin*') throw Error('Expected the start screen: ' + Ed.E.current.name);
+    for (const key of ['q', 'i', 'X', 'Y', 'Z', 'Escape']) {
       const ev = new win.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
       if (doc.activeElement.dispatchEvent(ev)) throw Error('Key not handled: ' + key);
     }
@@ -13,6 +14,34 @@ test('the standalone page opens *scratch* and edits it with the keyboard', async
     return doc.querySelector('#windows .ln').textContent;
   `);
   assert.match(firstLine, /XYZ;; Edwin/);
+});
+
+test('the standalone page honors the saved init opting out of the start screen', async t => {
+  const name = await inStandalonePage(t, `return Ed.E.current.name;`, false, {
+    'lmacs:file:init.scm': '(set! edwin-start-screen #f)',
+  });
+  assert.equal(name, '*scratch*');
+});
+
+test('a saved session wins over startup and restores the start screen in its own tab', async t => {
+  const tab = (name: string) => ({
+    root: { buffer: { kind: 'buffer', name }, point: 0, start: 0, hscroll: 0, previous: [] },
+    selected: 0, history: [],
+  });
+  const result = await inStandalonePage(t, `
+    const selected = Ed.E.current.name;
+    win.L.call('tab-first', []);
+    Ed.render();
+    const screen = doc.querySelector('#windows').innerText;
+    const ev = new win.KeyboardEvent('keydown', { key: 'q', bubbles: true, cancelable: true });
+    doc.activeElement.dispatchEvent(ev);
+    await Ed.whenIdle();
+    return JSON.stringify([selected, screen.includes('Recent projects'), Ed.E.current.name]);
+  `, false, {
+    'lmacs:file:init.scm': '(set! layout-restore-last-session #t)',
+    'edwin:layout:session-local': JSON.stringify({ version: 2, selected: 1, tabs: [tab('*Edwin*'), tab('restored')] }),
+  });
+  assert.deepEqual(JSON.parse(result), ['restored', true, '*scratch*']);
 });
 
 test('frame lifecycle: a new frame starts at its buffer’s point', async t => {
@@ -96,9 +125,9 @@ test('the page tab bar sits above the panes and accepts click and middle click',
     const above = bar.getBoundingClientRect().bottom <= f.el('windows').getBoundingClientRect().top;
     const labels = [...tabs].map(tab => tab.textContent);
     tabs[0].click();
-    const selectedFirst = f.sel === first;
+    const selectedFirst = f.sel === first && Ed.E.current.name === '*Edwin*';
     bar.querySelectorAll('[role=tab]')[1].dispatchEvent(new win.MouseEvent('auxclick', { bubbles: true, button: 1, cancelable: true }));
     return JSON.stringify([hiddenWithOne, above, labels, selectedFirst, bar.hidden, b.modified]);
   `);
-  assert.deepEqual(JSON.parse(result), [true, true, ['1: *scratch*', '2*: web-tab'], true, true, true]);
+  assert.deepEqual(JSON.parse(result), [true, true, ['1: *Edwin*', '2*: web-tab'], true, true, true]);
 });

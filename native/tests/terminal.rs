@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 mod brain_status;
 
 mod common;
+#[path = "common/remote_files.rs"]
+mod remote_files;
 use common::{client, have_node, EdwindUp};
 
 const BIN: &str = env!("CARGO_BIN_EXE_edwin");
@@ -280,6 +282,45 @@ fn quit_leaves_terminal(name: &str, keys: &str) {
     t.ready().keys(keys);
     assert_eq!(t.exit(), 0);
     t.assert_final_leave(1);
+}
+
+#[test]
+fn prescient_choices_merge_across_native_processes() {
+    let d = workdir("shared-prescient");
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let storage = state.join("storage.json");
+    std::fs::write(
+        &storage,
+        r#"{"edwin:prescient":"{\"tick\":0,\"kinds\":{}}"}"#,
+    )
+    .unwrap();
+    std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
+    let mut a = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    let mut b = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    let mut stale = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    a.ready();
+    b.ready();
+    stale.ready();
+    a.keys("\x1bxbeginning-of-buffer\r\x1bxbeginning-of-line\r");
+    b.keys("\x1bxend-of-buffer\r\x1bxbeginning-of-line\r");
+    a.send_raw(b"\x18\x03");
+    b.send_raw(b"\x18\x03");
+    assert_eq!(a.exit(), 0);
+    assert_eq!(b.exit(), 0);
+
+    // The third process opened storage before either update, then flushes only unrelated tables.
+    stale.keys("\x18\x03");
+    assert_eq!(stale.exit(), 0);
+    let saved = read(storage);
+    for (key, count) in [
+        ("beginning-of-buffer", 1),
+        ("end-of-buffer", 1),
+        ("beginning-of-line", 2),
+    ] {
+        assert!(saved.contains(&format!(r#"\"{key}\":[{count},"#)), "{saved}");
+    }
+    assert!(saved.contains(r#"\"tick\":4,"#), "{saved}");
 }
 
 #[test]
@@ -598,6 +639,7 @@ fn a_dash_edits_standard_input() {
     assert_eq!(read(d.join("out.txt")), "piped text\n");
 }
 
+#[cfg(feature = "gui")]
 #[test]
 fn a_window_without_a_display_is_the_terminal() {
     let d = workdir("nodisplay");
@@ -938,7 +980,11 @@ fn brain_fixture(name: &str, init: &str) -> PathBuf {
 
     let d = workdir(name);
     std::fs::create_dir_all(d.join("config/edwin")).unwrap();
-    std::fs::write(d.join("config/edwin/init.scm"), init).unwrap();
+    std::fs::write(
+        d.join("config/edwin/init.scm"),
+        format!("(set! edwin-start-screen #f)\n{init}"),
+    )
+    .unwrap();
     let bin = d.join("fixture brain");
     std::fs::write(
         &bin,

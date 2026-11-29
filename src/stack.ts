@@ -92,18 +92,56 @@ function extra(name: string) { try { return arr(L.get('savehist-additional-varia
 
 /* ---------- prescient-persist-mode: the frequency table behind M-x, buffers and files ---------- */
 {
-  persistent(() => {
-    const saved = Meta.get('prescient', null) as { tick?: unknown; kinds?: Record<string, unknown> } | null;
-    /* Prototype-free copies, as the tables in editor-core.ts are, so __proto__ is a candidate like any other. */
-    if (saved && saved.kinds && typeof saved.kinds === 'object') {
-      const kinds: Record<string, Record<string, [number, number]>> = Object.create(null);
-      for (const [k, t] of Object.entries(saved.kinds)) if (t && typeof t === 'object') kinds[k] = Object.assign(Object.create(null), t);
-      Ed.prescient.kinds = kinds; Ed.prescient.tick = Number(saved.tick) || 0;
+  const key = 'edwin:prescient', storage = host.storage;
+  const decode = (text: string | null): EdPrescientState => {
+    if (text) {
+      try {
+        const saved = JSON.parse(text) as EdPrescientState | null;
+        if (saved?.kinds && typeof saved.kinds === 'object' && !Array.isArray(saved.kinds)) {
+          /* Prototype-free tables, so __proto__ is a candidate like any other. */
+          const kinds = Object.setPrototypeOf(saved.kinds, null);
+          for (const kind in kinds) {
+            const table = kinds[kind];
+            if (table && typeof table === 'object' && !Array.isArray(table)) Object.setPrototypeOf(table, null);
+            else delete kinds[kind];
+          }
+          return { tick: Number(saved.tick) || 0, kinds };
+        }
+      } catch (e) { /* Missing or unreadable history starts empty. */ }
     }
+    return { tick: 0, kinds: Object.create(null) };
+  };
+  persistent(() => {
+    const saved = decode(storage.get(key));
+    Ed.prescient.kinds = saved.kinds; Ed.prescient.tick = saved.tick;
   });
-  Ed.prescient.save = later(() => { if (truthy(L.get('prescient-persist-mode'))) Meta.set('prescient', { tick: Ed.prescient.tick, kinds: Ed.prescient.kinds }); }, 500);
+  const write = (update: (value: string | null) => string) => {
+    try {
+      if (storage.update) {
+        const committed = storage.update(key, update);
+        if (committed) void committed.catch(e => console.error(e));
+      } else storage.set(key, update(storage.get(key))); // The in-process Node host is synchronous.
+    } catch (e) { console.error(e); }
+  };
+  let choices: [string, string][] = [];
+  const flush = later(() => {
+    if (!choices.length) return;
+    const batch = choices; choices = [];
+    if (!truthy(L.get('prescient-persist-mode'))) return;
+    write(text => {
+      const saved = decode(text);
+      for (const [kind, candidate] of batch) Ed.prescient.bump(saved, kind, candidate);
+      return JSON.stringify(saved);
+    });
+  }, 500);
+  Ed.prescient.save = (kind, candidate) => { choices.push([kind, candidate]); flush(); };
+  D('prescient-forget!', '', 'Empty the prescient frequency table.', () => {
+    choices.length = 0;
+    Ed.prescient.kinds = Object.create(null); Ed.prescient.tick = 0;
+    write(() => 'null');
+    return false;
+  });
 }
-D('prescient-forget!', '', 'Empty the prescient frequency table.', () => { Ed.prescient.kinds = Object.create(null); Ed.prescient.tick = 0; Meta.set('prescient', null); return false; });
 
 /* ---------- save-place and recentf ---------- */
 /* File -> point, the least recently visited first (a file moves to the end when visited). */
@@ -146,10 +184,21 @@ H.visited = (b, name, fresh) => {
   if (fresh && truthy(L.get('save-place-mode')) && !placeIgnored(name) && own(places, name) && typeof places[name] === 'number') { b.pt = Math.max(0, Math.min(b.rope.length, places[name])); placeOf(name, places[name]); }
 };
 H.wrote = (b, name) => touchRecent(name);
+/* Only saved visits, in MRU order. On a filesystem host do not enumerate the working tree for these. */
+H.recentVisits = () => {
+  const fs = fsys(), saved = fs?.exists ? null : new Set(Ed.Store.list()), names = new Set<string>();
+  for (const f of recent) {
+    if (H.remoteFiles?.isPath(f)) { names.add(f); continue; }
+    const n = label(f);
+    if (!names.has(n) && (fs?.exists?.(f) ?? (Ed.sync?.started || saved?.has(n)))) names.add(n);
+  }
+  return [...names];
+};
 /* Saved files, the most recently visited first and the rest by name. */
 H.recentFiles = () => {
   const all = Ed.Store.list(), left = new Set(all), out: string[] = [];
   for (const f of recent) {
+    if (H.remoteFiles?.isPath(f)) { out.push(f); continue; }
     const l = label(f);
     if (left.has(l)) { out.push(l); left.delete(l); }
     else if (fsys() && fsys()!.exists && !out.includes(l) && fsys()!.exists!(f)) out.push(l);
@@ -159,7 +208,7 @@ H.recentFiles = () => {
 };
 D('recentf-list', '', 'The recently visited files, most recent first.', () => listOf(H.recentFiles!()));
 CMD('recentf-cleanup', '', '', 'Forget recent files that no longer exist.', () => {
-  if (fsys() && fsys()!.exists) recent = recent.filter(f => fsys()!.exists!(f));
+  if (fsys() && fsys()!.exists) recent = recent.filter(f => H.remoteFiles?.isPath(f) || fsys()!.exists!(f));
   else { const all = new Set(Ed.Store.list()); recent = recent.filter(f => all.has(f)); }
   saveRecent(); return false;
 });
@@ -322,8 +371,17 @@ D('custom-enabled-themes', '', 'The theme in effect, as a one-element list.', ()
 L.defvar('project-root', false, 'A folder of the saved files (a name prefix ending in /) that SPC p f and SPC p g work in; #f for all of them.');
 const root = () => { const r = L.get('project-root'); return typeof r === 'string' && r ? r : null; };
 function projectFiles() { const r = root(), all = H.recentFiles!(); return r ? all.filter(f => f.startsWith(r)) : all; }
-CMD('project-find-file', async () => { const r = root(); return [await Ed.readMini(`Find file${r ? ' in ' + r : ''}: `, '', projectFiles, { kind: 'file', require: true, annotate: Ed.annotateFile, listOrder: true })]; },
-  'FILE', 'Visit a saved file of the project, matched with orderless (SPC p f).', ([f]: SchemeValue[]) => Ed.visit(str(f)));
+function remoteProject() {
+  const remote = H.remoteFiles, b = cur(), dir = (b.dired as { dir?: string } | undefined)?.dir;
+  if (remote?.isPath(b.file)) return { remote, dir: remote.parent(b.file) };
+  if (dir && remote?.isPath(dir)) return { remote, dir };
+  return null;
+}
+CMD('project-find-file', async () => {
+  if (remoteProject()) return [await H.readFileName!('Find remote project file: ')];
+  const r = root(), files = projectFiles();
+  return [await Ed.readMini(`Find file${r ? ' in ' + r : ''}: `, '', () => files, { kind: 'file', require: true, annotate: Ed.annotateFile, listOrder: true })];
+}, 'FILE', 'Visit a local or SSH project file (SPC p f).', ([f]: SchemeValue[]) => L.call('find-file', [str(f)]));
 function folders() {
   const out = new Set<string>();
   for (const f of Ed.Store.list()) { const k = f.indexOf('/'); if (k > 0) out.add(f.slice(0, k + 1)); }
@@ -367,11 +425,26 @@ function patternOf(pat: string) {
   const ci = pat === pat.toLowerCase() ? 'i' : '';
   try { new RegExp(pat, 'u'); return { src: pat, flags: 'u' + ci }; } catch (e) { return { src: pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags: 'u' + ci }; }
 }
+/* Quote paths so a colon in a file name cannot be mistaken for the line or text delimiter. */
+const quoteGrepField = (s: string) => JSON.stringify(s).replace(/[\u007f-\u009f\u2028\u2029]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
 CMD('project-find-regexp', async () => {
-  const pat = await Ed.readMini(`Find regexp${root() ? ' in ' + root() : ''}: `, '', null, { kind: 'grep' });
+  const project = remoteProject(), dir = project?.dir ?? root();
+  const at = project ? quoteGrepField(project.dir) : dir;
+  const pat = await Ed.readMini(`Find regexp${at ? ' in ' + at : ''}: `, '', null, { kind: 'grep' });
   if (!pat.trim()) signal('user-error', 'No pattern');
+  if (project) {
+    const origin = cur(), pt = origin.pt;
+    const results = await project.remote.grep(project.dir, pat);
+    if (!results.length) signal('user-error', `No matches for ${pat}`);
+    const hits = new Map<string, StackGrepHit>();
+    for (const x of results) hits.set(`${quoteGrepField(x.name)}:${x.line}: ${quoteGrepField(x.text).slice(1, -1)}`, x);
+    const labels = [...hits.keys()];
+    const picked = await Ed.readMini('Match: ', '', () => labels, { kind: 'grep-match', require: true, keepOrder: true });
+    const x = hits.get(picked)!;
+    return [x.name, x.line, x.col, origin, pt];
+  }
   const { src, flags } = patternOf(pat), r = root(), max = 2000;
-  const bufs = E.buffers.filter(b => !b.name.startsWith(' ') && b.mode !== 'special-mode' && (r ? b.file && b.file.startsWith(r) : true));
+  const bufs = E.buffers.filter(b => !b.name.startsWith(' ') && b.mode !== 'special-mode' && !H.remoteFiles?.isPath(b.file) && (r ? b.file && b.file.startsWith(r) : true));
   const items: StackGrepItem[] = bufs.map(b => ({ name: b.file || b.name, id: b.id, src, flags, max }));
   for (const f of Ed.Store.list()) if (!(r && !f.startsWith(r)) && !bufs.some(b => b.file === f)) items.push({ name: f, text: Ed.Store.get(f) || '', src, flags, max });
   const results = (await grepAll(items, bufs)).flat().slice(0, 5000);

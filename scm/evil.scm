@@ -1123,16 +1123,15 @@ It refuses to drop unsaved changes unless FORCE (:q!)."
   #:no-repeat
   (if (brain-note-buffer?)
       (%brain-note-save-and-quit)
-      (begin (evil-write #f #f) (evil-quit #f))))
+      (%after-file-save (evil-write #f #f) (lambda () (evil-quit #f)))))
 
 (evil-define-command (evil-save-modified-and-close)
   "Save if there are changes, then close this buffer (:x and ZZ)."
   #:no-repeat
   (if (brain-note-buffer?)
       (%brain-note-save-and-quit)
-      (begin
-        (when (and (buffer-file-name) (buffer-modified?)) (save-buffer))
-        (evil-quit #f))))
+      (%after-file-save (when (and (buffer-file-name) (buffer-modified?)) (save-buffer))
+                        (lambda () (evil-quit #f)))))
 
 (evil-define-command (evil-quit-without-saving)
   "Close this buffer, dropping changes (ZQ)."
@@ -1142,14 +1141,11 @@ It refuses to drop unsaved changes unless FORCE (:q!)."
 (evil-define-command (evil-write-all)
   "Save every buffer that visits a file and has changes (:wa)."
   #:no-repeat
-  (let ((n 0))
-    (for-each (lambda (b)
-                (with-current-buffer b
-                  (when (and (buffer-file-name) (buffer-modified?))
-                    (save-buffer)
-                    (inc! n))))
-              (buffer-list))
-    (message "Saved ~a buffer~a" n (if (= n 1) "" "s"))))
+  (let loop ((files (modified-file-buffers)) (n 0))
+    (if (null? files)
+        (message "Saved ~a buffer~a" n (if (= n 1) "" "s"))
+        (%after-file-save (with-current-buffer (car files) (save-buffer))
+                          (lambda () (loop (cdr files) (+ n 1)))))))
 
 (evil-define-command (evil-quit-all force)
   "End the program (:qa), refusing while buffers have unsaved changes unless
@@ -1163,8 +1159,7 @@ FORCE (:qa!).  In a page, explain that Edwin cannot close it."
 (evil-define-command (evil-save-and-quit-all)
   "Save every changed file, then end the program (:wqa, :xa)."
   #:no-repeat
-  (evil-write-all)
-  (evil-quit-all #f))
+  (%after-file-save (evil-write-all) (lambda () (evil-quit-all #f))))
 
 (evil-define-command (evil-quit-all-with-error-code code)
   "End the program at once with exit status CODE, 1 by default (:cq).
@@ -1318,7 +1313,7 @@ EX       :w [file]  :q[!]  :wq  :x  :e file  :e!  :sav file  :r file
          :set nu rnu wrap ic scs hls ws sw=4  :reg  :marks  :so
          :(+ 1 2) evaluates Scheme.  :h name describes a procedure.
 
-LEADER   SPC f f find file   SPC b b switch buffer   SPC SPC M-x
+LEADER   SPC f f find file   SPC b b switch buffer   SPC SPC palette
          SPC h k describe key   SPC e b evaluate buffer  (see init.scm)
 
 FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm

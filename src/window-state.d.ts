@@ -16,6 +16,7 @@ interface EdFrameState {
 interface EdTabItem { tab: EdTab; label: string; selected: boolean; modified: boolean }
 interface EdHooks {
   servedFileId?: (path: string) => string | null;
+  startScreenBuffer?: (name: string) => EdBuffer | undefined;
 }
 interface EdApi {
   requireWindow(w: EdWindow): void;
@@ -32,5 +33,5 @@ interface EdApi {
     newGenerated(name: string): EdBuffer;
     collectGenerated(): void;
   };
-  layouts: { start(source?: string, restore?: boolean): Promise<void> };
+  layouts: { start(source?: string, restore?: boolean): Promise<boolean> };
 }

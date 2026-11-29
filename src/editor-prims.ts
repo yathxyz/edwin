@@ -451,6 +451,7 @@ CMD('winner-redo', '', '', 'Go forward again after winner-undo (C-c <right>).', 
 });
 function windowRect(w: EdWindow) { if (!w.el) Ed.ensureWindowDom(); return w.el!.getBoundingClientRect(); }
 function windowInDirection(dir: string) {
+  if (E.frame?.root && E.frame.preview) { Ed.ensureWindowDom(); Ed.scheduleRender(); }
   const me = windowRect(E.sel!), cx = (me.left + me.right) / 2, cy = (me.top + me.bottom) / 2;
   let best: EdWindow | null = null, bestD = Infinity;
   for (const w of Ed.windowList()) {
@@ -770,16 +771,18 @@ CMD('view-messages', '', '', 'Show the *Messages* buffer.', () => { Ed.setWindow
 /* hooks.visited(b, name, fresh) lets stack.ts keep recentf and restore the saved place (save-place). */
 /* With a file system (host.files) a buffer's file is the absolute path; its name is the name as given. */
 const fileOf = (name: string) => (host.files && host.files.resolve ? host.files.resolve(name) : name);
-const fileLabel = (f: string) => (host.files && host.files.label ? host.files.label(f) : f);
+const fileLabel = (f: string) => (!Ed.hooks.remoteFiles?.isPath(f) && host.files?.label ? host.files.label(f) : f);
 Ed.fileLabel = fileLabel;
 /* A buffer visiting the same file under another name (a symbolic link): with host.files.truename, the buffer
    already open is the one visited, as Emacs's find-file-existing-other-name does. */
 function sameFile(file: string) {
   if (!host.files || !host.files.truename) return null;
   const t = host.files.truename(file);
-  return E.buffers.find(b => b.file && !b.shared && host.files!.truename(b.file) === t) || null;
+  return E.buffers.find(b => b.file && !b.shared && !Ed.hooks.remoteFiles?.isPath(b.file) && host.files!.truename(b.file) === t) || null;
 }
 function visit(name: string, display = true) {
+  const remote = Ed.hooks.remoteFiles;
+  if (remote?.isPath(name)) return remote.visit(name, display);
   /* In served mode files are edwind's buffers: the protocol client opens the replica (sync.ts). */
   return Ed.hooks.visit ? Ed.hooks.visit(name, display) : visitLocal(name, display);
 }
@@ -820,26 +823,34 @@ Ed.visit = visit;
 Ed.servedName = id => { const notes = String(L.get('notes-directory') || ''); return host.files && notes && !/^(\/|~\/)/.test(id) ? notes.replace(/\/?$/, '/') + id : id; };
 /* Where there are directories (dired.ts) the name is read as a path, completed from its directory, and a
    directory is shown as a listing; elsewhere the candidates are the recent files. */
-const readFileName = (prompt: string) => (Ed.hooks.readFileName && Ed.hooks.readFileName(prompt)) || Ed.readMini(prompt, '', () => (Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list()), { kind: 'file', annotate: Ed.annotateFile, listOrder: true });
+const readFileName = (prompt: string) => {
+  const path = Ed.hooks.readFileName?.(prompt);
+  if (path) return path;
+  const files = Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list();
+  return Ed.readMini(prompt, '', () => files, { kind: 'file', annotate: Ed.annotateFile, listOrder: true });
+};
 CMD('find-file', async () => [await readFileName('Find file: ')], 'FILENAME', 'Visit FILENAME, or list it when it is a directory (dired).', ([n]) => {
-  const name = str(n).trim();
+  const given = str(n), name = Ed.hooks.remoteFiles?.isPath(given) ? given : given.trim();
   if (!name) signal('user-error', 'No file name given');
   return (Ed.hooks.findDirectory && Ed.hooks.findDirectory(name)) || visit(name);
 });
 L.defvar('require-final-newline', false, 'When true, saving a file adds a newline at its end if it has none (the terminal program sets it, as Vim does).');
 function writeTo(b: EdBuffer, given: string) {
-  const name = fileOf(given);
   if (truthy(L.get('require-final-newline')) && b.rope.length && b.rope.charCodeAt(b.rope.length - 1) !== 10) {
     const pt = b.pt; b.pt = b.rope.length; Ed.insertText(b, '\n'); b.pt = Math.min(pt, b.rope.length);
   }
-  let ok;
+  const remote = Ed.hooks.remoteFiles;
+  if (remote?.isPath(given)) return remote.save(b, given);
+  const name = fileOf(given);
+  let ok: boolean;
   try { ok = Ed.Store.set(name, b.text); }
-  catch (e) { signal('file-error', `Cannot write ${name}: ${e && e.message ? e.message : e}`); }
+  catch (e) { return signal('file-error', `Cannot write ${name}: ${e && e.message ? e.message : e}`); }
   b.file = name; Ed.markSaved(b);
   if (Ed.hooks.wrote) Ed.hooks.wrote(b, name);
   Ed.message(ok ? `Wrote ${fileLabel(name)}` : `Wrote ${name} (kept for this session only: browser storage is unavailable)`);
 }
-CMD('save-buffer', async () => (cur().file || cur().brainNote || cur().brainBody ? [] : [await Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list())]),
+CMD('save-buffer', async () => (cur().file || cur().brainNote || cur().brainBody ? [] : [await (Ed.hooks.readFileName?.('File to save in: ') ||
+  Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))]),
   '&optional FILENAME', 'Save the current buffer. A buffer without a save target asks for a file name.', ([n]) => {
     const b = cur();
     if (b.brainBody) {
@@ -852,18 +863,37 @@ CMD('save-buffer', async () => (cur().file || cur().brainNote || cur().brainBody
     }
     if (b.shared && Ed.hooks.saveShared) return Ed.hooks.saveShared(b);
     if (b.file && !b.modified && n === undefined) { Ed.message('(No changes need to be saved)'); return false; }
-    writeTo(b, n === undefined ? b.file! : str(n)); return false;
+    return writeTo(b, n === undefined ? b.file! : str(n)) ?? false;
   });
-CMD('write-file', 'FWrite file: ', 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
+CMD('write-file', async () => [await readFileName('Write file: ')], 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
   const b = cur();
   if (b.brainBody) signal('user-error', 'A Brain body cannot be saved as a file');
   if (b.brainNote) signal('user-error', 'A brain note cannot be saved as a file');
-  writeTo(b, str(n));
-  if (!Ed.getBuffer(n as string) && !b.name.startsWith('*')) b.name = n as string; b.mode = Ed.modeFor(n as string) === 'fundamental-mode' ? b.mode : Ed.modeFor(n as string); return false;
+  const name = str(n);
+  const finish = () => {
+    if (!Ed.getBuffer(name) && !b.name.startsWith('*')) b.name = name;
+    const mode = Ed.modeFor(name); if (mode !== 'fundamental-mode') b.mode = mode;
+    return false;
+  };
+  const r = writeTo(b, name);
+  return r instanceof Promise ? r.then(finish) : finish();
 });
-D('file-exists-p', 'FILENAME', 'Non-nil if FILENAME is saved in this browser.', ([n]) => bool(Ed.Store.get(str(n)) !== null));
-D('delete-file', 'FILENAME', 'Remove FILENAME from this browser’s storage.', ([n]) => { Ed.Store.del(str(n)); return false; });
-D('directory-files', '&rest IGNORED', 'Names of all saved files.', () => listOf(Ed.Store.list()));
+D('file-exists-p', 'FILENAME', 'Non-nil if FILENAME exists. An SSH path returns an asynchronous result.', ([n]) => {
+  const name = str(n), remote = Ed.hooks.remoteFiles;
+  return remote?.isPath(name) ? remote.exists(name).then(bool) : bool(Ed.Store.get(name) !== null);
+});
+D('delete-file', 'FILENAME', 'Remove FILENAME.', ([n]) => {
+  const name = str(n), remote = Ed.hooks.remoteFiles;
+  if (remote?.isPath(name)) return remote.remove(name, false).then(() => false);
+  Ed.Store.del(name); return false;
+});
+D('directory-files', '&rest ARGS', 'Names in an SSH directory, or all local saved files.', ([dir]) => {
+  const remote = Ed.hooks.remoteFiles;
+  if (typeof dir === 'string' && remote?.isPath(dir)) return remote.list(dir).then(r => listOf(r.entries.map(e => e.name).sort()));
+  return listOf(Ed.Store.list());
+});
+D('%after-file-save', 'RESULT THEN', 'Call THEN after RESULT completes (internal).', ([r, then]) =>
+  r instanceof Promise ? r.then(() => L.apply(then, [])) : L.apply(then, []));
 
 /* ---------- leaving Edwin (DT1) ----------
    A host that runs Edwin as a program sets hooks.killEmacs(code), which ends it with exit status CODE, and
@@ -873,6 +903,10 @@ const LEAVE_PAGE = 'Edwin runs inside this page; close the tab to quit. Unsaved 
 const exitCode = (a: SchemeValue) => (a === undefined || a === false || a === NIL ? 0 : a === true ? 1 : num(a) & 255);
 const modifiedFiles = () => E.buffers.filter(b => b.file && b.modified);
 const modifiedBuffers = () => E.buffers.filter(b => b.modified);
+function saveFrom(b: EdBuffer) {
+  const was = E.current; E.current = b;
+  try { return L.call('save-buffer', []); } finally { E.current = was; }
+}
 function guardBrainDraftsOnExit() {
   const b = E.buffers.find(b => (b.brainBody || b.brainNote) && (b.saving || b.modified));
   if (b) signal('user-error', `${b.name}: ${b.saving ? 'Brain save in progress' : 'unsaved Brain draft'}; not exiting`);
@@ -902,11 +936,11 @@ CMD('save-buffers-kill-terminal', async () => {
       const ch = L.chr(await Ed.readChar(`Save file ${b.file}? (y, n, ! or q) `));
       if (ch === 'y' || ch === 'Y' || ch === ' ') { save = true; break; }
       if (ch === 'n' || ch === 'N') break;
-      if (ch === '!') { save = true; for (const x of modifiedFiles()) if (x !== b) { const was = E.current; E.current = x; try { L.call('save-buffer', []); } finally { E.current = was; } } break; }
+      if (ch === '!') { for (const x of modifiedFiles()) await saveFrom(x); break; }
       if (ch === 'q' || ch === 'Q') return [false];
       Ed.ding();
     }
-    if (save) { const was = E.current; E.current = b; try { L.call('save-buffer', []); } finally { E.current = was; } }
+    if (save) await saveFrom(b);
   }
   if (modifiedBuffers().length) {
     const v = (await Ed.readMini('Modified buffers exist; exit anyway? (yes or no) ', '')).trim();
@@ -974,7 +1008,10 @@ CMD('consult-imenu', async () => {
   } finally { if (cancelled) { b.pt = start; w.start = startScroll; } }
   return [items[names.indexOf(v)].pos + 1];
 }, 'position', 'Jump to a definition or heading in this buffer, with live preview (SPC s i).', ([p]) => { const b = cur(); EvilCore.pushJump(b, b.pt); b.pt = (p as number) - 1; E.recenter = 'top'; return false; });
-CMD('consult-recent-file', async () => [await Ed.readMini('Recent file: ', '', () => (Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list()), { kind: 'file', require: true, annotate: Ed.annotateFile, keepOrder: true })], 'file', 'Visit a saved file, the last visited first (SPC f r): recentf order, unsorted, as consult does.', ([f]) => visit(f as string));
+CMD('consult-recent-file', async () => {
+  const files = Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list();
+  return [await Ed.readMini('Recent file: ', '', () => files, { kind: 'file', require: true, annotate: Ed.annotateFile, keepOrder: true })];
+}, 'file', 'Visit a saved file, with fuzzy matching and recentf order among ties (SPC f r).', ([f]) => visit(f as string));
 CMD('kill-current-buffer', '', '', 'Kill the current buffer without asking (SPC b k).', () => L.call('kill-buffer', [cur()]));
 
 /* ---------- Scheme-style names for the Emacs predicates ---------- */

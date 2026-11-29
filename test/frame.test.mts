@@ -276,6 +276,17 @@ test('layout reads through edwind refuse a FIFO without blocking the daemon', { 
   assert.ok(!(await core.sync.call({ cmd: 'status' })).error);
 });
 
+test('served boot binds the palette without enabling Agent Hub commands or keys', () => {
+  const palette = L.intern('command-palette');
+  assert.ok(L.isCommand(palette));
+  assert.ok(Ed.whereIs(palette).includes('SPC SPC'));
+  for (const name of ['agent-sessions', 'agent-prompt-compose', 'agent-session-answer']) {
+    assert.equal(L.isCommand(L.intern(name)), false, name);
+  }
+  assert.equal(Ed.lookupKey('C-c a p', E.win), undefined);
+  assert.equal(Ed.lookupKey('C-c a !', E.win), undefined);
+});
+
 test('R4.11 served boot: no frame, the shipped Scheme loaded, nothing read from browser stores, candidates set', async () => {
   assert.equal(E.frames.length, 0); assert.equal(E.frame, null);
   assert.equal(sync.state, 'online'); assert.equal(sync.cid.length, 32); assert.equal(sync.ready, true);

@@ -1,0 +1,460 @@
+use super::{read, workdir, Pty};
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let d = workdir(name);
+        fs::write(d.join("ssh.py"), include_str!("../fake-remote-ssh.py")).unwrap();
+        fs::create_dir(d.join("repo")).unwrap();
+        Self(d)
+    }
+    fn start(&self, args: &[&str]) -> Pty {
+        Pty::spawn(&self.0, args, &[
+            ("EDWIN_SSH", &format!("python3 {}/ssh.py", self.0.display())),
+            ("EDWIN_FAKE_REMOTE", self.0.to_str().unwrap()),
+        ])
+    }
+    fn start_palette(&self, file: &str, init: &str) -> Pty {
+        let config = self.0.join("config/edwin");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("init.scm"), format!("(set! brain-program #f)\n{init}\n")).unwrap();
+        self.start(&["-nw", file])
+    }
+    fn name(&self, dest: &str, rel: &str) -> String {
+        format!("/ssh:{dest}:{}/repo/{rel}", self.0.display())
+    }
+    fn file(&self, rel: &str) -> PathBuf { self.0.join("repo").join(rel) }
+    fn calls(&self, op: &str) -> Vec<String> {
+        read(self.0.join(".calls")).lines().filter(|l| l.starts_with(op)).map(str::to_owned).collect()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+fn ex(t: &mut Pty, expr: &str, want: &str) {
+    let from = t.out.len();
+    t.keys(&format!(":{expr}\r"));
+    t.wait_for(from, want.as_bytes());
+}
+fn wait_path(t: &mut Pty, p: &Path) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !p.exists() && Instant::now() < until { t.pump(20); }
+    assert!(p.exists(), "missing {}", p.display());
+}
+
+fn palette_stall(t: &mut Pty, f: &Fixture, op: &str) -> libc::pid_t {
+    let marker = f.0.join(format!(".{op}-pid"));
+    wait_path(t, &marker);
+    let pid = read(marker).parse().unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "{op} was not stalled");
+    pid
+}
+
+fn wait_for_cancelled_ssh(t: &mut Pty, pid: libc::pid_t) {
+    let until = Instant::now() + Duration::from_secs(4);
+    while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < until { t.pump(20); }
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "cancelled SSH process {pid} is still running");
+}
+
+#[test]
+fn ssh_files_quote_names_list_search_and_check_existence() {
+    let f = Fixture::new("ssh-files");
+    let odd = "-literal ' \" $(touch PWNED) `touch PWNED`\nlast  ";
+    let disk = f.file(odd);
+    fs::write(&disk, "Remote origin\n").unwrap();
+    fs::set_permissions(&disk, Permissions::from_mode(0o751)).unwrap();
+    fs::write(f.file("project.txt"), "completion opened this file\n").unwrap();
+    fs::write(f.file("match.txt"), "needle from remote project\n").unwrap();
+    let name = f.name("some-user@fake#2222", odd);
+    let mut t = f.start(&[&name]);
+    t.ready().wait_for(0, b"Remote origin");
+    ex(&mut t, "(file-exists-p (buffer-file-name))", "#t");
+    ex(&mut t, &format!("(file-exists-p {:?})", f.name("some-user@fake#2222", "absent")), "#f");
+    t.keys("A edit").esc();
+    ex(&mut t, "w", "Wrote");
+    assert_eq!(read(&disk), "Remote origin edit\n");
+    assert_eq!(read(f.file(&format!("{odd}~"))), "Remote origin\n");
+    assert_eq!(fs::metadata(&disk).unwrap().permissions().mode() & 0o777, 0o751);
+    assert!(!f.0.join("PWNED").exists());
+    let from = t.out.len();
+    t.keys(" ffproj");
+    t.wait_for(from, b"ect.txt"); // the matching prefix has a separate terminal face
+    t.keys("\t\r");
+    t.wait_for(from, b"completion opened this file");
+    let from = t.out.len();
+    t.keys(" pgneedle\r");
+    t.wait_for(from, b"Match:");
+    t.keys("\r");
+    ex(&mut t, "(string=? (buffer-name) \"match.txt\")", "#t");
+    ex(&mut t, &format!("(dired {:?})", f.name("some-user@fake#2222", "")), "-literal");
+    ex(&mut t, &format!("(find-file {:?})", f.name("-bad", "x")), "must not start with -");
+    let calls = f.calls("");
+    let socket = calls[0].split_whitespace().last().unwrap();
+    assert!(calls.iter().all(|c| c.ends_with(socket)), "{calls:?}");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_save_refuses_conflicts_and_retries_on_fresh_connections() {
+    let f = Fixture::new("ssh-save");
+    let disk = f.file("save.txt");
+    fs::write(&disk, "first\n").unwrap();
+    let mut t = f.start(&[&f.name("fake", "save.txt")]);
+    t.ready().wait_for(0, b"first");
+    t.keys("A my-edit").esc();
+    fs::write(&disk, "other writer\n").unwrap();
+    ex(&mut t, "(verify-visited-file-modtime)", "#f");
+    let from = t.out.len();
+    t.keys(":w\r");
+    t.wait_for(from, b"Overwrite?");
+    t.keys("n");
+    t.wait_for(from, b"buffer unchanged");
+    assert_eq!(read(&disk), "other writer\n");
+    assert!(!f.file("save.txt~").exists());
+    // Refuse once more, then lose both channels after the server reads incomplete stdin.
+    fs::write(f.0.join(".drops"), "2").unwrap();
+    let from = t.out.len();
+    t.keys(":w\r");
+    t.wait_for(from, b"Overwrite?");
+    t.keys("y");
+    t.wait_for(from, b"SSH disconnected");
+    assert_eq!(read(&disk), "other writer\n");
+    assert!(!f.file("save.txt~").exists());
+    assert!(fs::read_dir(f.file("")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".edwin-")));
+    // Confirmation belongs to one attempted save only; the next save still asks.
+    let from = t.out.len();
+    t.keys(":wq\r");
+    t.wait_for(from, b"Overwrite?");
+    t.keys("y");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(&disk), "first my-edit\n");
+    assert_eq!(read(f.file("save.txt~")), "other writer\n");
+    let writes = f.calls("write ");
+    assert_eq!(writes.len(), 6, "{writes:?}");
+    assert_ne!(writes[2], writes[3]);
+    assert_ne!(writes[3], writes[4]);
+    assert_eq!(writes[4], writes[5]);
+}
+
+#[test]
+fn ssh_read_cancels_and_idle_edits_leave_private_recovery() {
+    let f = Fixture::new("ssh-cancel");
+    fs::write(f.file("keep.txt"), "keep me\n").unwrap();
+    let mut t = f.start(&[&f.name("fake", "keep.txt")]);
+    t.ready().wait_for(0, b"keep me");
+    let from = t.out.len();
+    t.keys(&format!(":e {}\r", f.name("fake", "slow.txt")));
+    wait_path(&mut t, &f.0.join(".slow-pid"));
+    t.wait_for(from, b"Ki chars");
+    let from = t.out.len();
+    t.keys("\x07");
+    t.wait_for(from, b"Quit");
+    ex(&mut t, "(buffer-file-name)", "keep.txt");
+    let pid: libc::pid_t = read(f.0.join(".slow-pid")).parse().unwrap();
+    let until = Instant::now() + Duration::from_secs(4);
+    while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < until { t.pump(20); }
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "cancelled SSH is still running");
+    t.keys(":(set! remote-auto-save-delay 0.05)\r");
+    t.keys("A recover").esc();
+    let until = Instant::now() + Duration::from_secs(5);
+    let recovery = loop {
+        if let Some(p) = fs::read_dir(f.file("")).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("#keep.txt.")) { break p.path(); }
+        assert!(Instant::now() < until, "no auto-save");
+        t.pump(20);
+    };
+    assert_eq!(read(&recovery), "keep me recover\n");
+    assert_eq!(fs::metadata(&recovery).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(read(f.file("keep.txt")), "keep me\n");
+    ex(&mut t, "w", "Wrote");
+    assert!(!recovery.exists());
+    let from = t.out.len();
+    t.keys(&format!(":e {}\r", f.name("noagent", "keep.txt")));
+    t.wait_for(from, b"batch mode");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_layout_asks_before_opening_and_can_cancel_without_replacing_tabs() {
+    let f = Fixture::new("ssh-layout");
+    fs::write(f.file("keep.txt"), "keep this tab\n").unwrap();
+    let name = f.name("fake", "layout.txt");
+    fs::write(f.file("layout.txt"), "remote layout content\n").unwrap();
+    let mut t = f.start(&["repo/keep.txt"]);
+    t.ready().wait_for(0, b"keep this tab");
+    ex(&mut t, &format!("tabnew {name}"), "remote layout content");
+    t.keys(":(layout-save \"remote\")\r");
+    let layouts = f.0.join("state/edwin/layouts");
+    let saved = read(layouts.join("layout-remote.json"));
+    assert!(saved.contains(&name), "{saved}");
+    t.keys(":tabclose\r");
+    ex(&mut t, "(buffer-file-name)", "keep.txt");
+
+    let restore = |t: &mut Pty, name: &str| {
+        t.keys("\x1bxlayout-restore\r");
+        let from = t.out.len();
+        t.keys(&format!("{name}\r"));
+        t.wait_for(from, b"Layout requests");
+    };
+    restore(&mut t, "remote");
+    assert_eq!(f.calls("read ").len(), 1, "preflight must not access SSH");
+    let from = t.out.len();
+    t.keys("no\r");
+    t.wait_for(from, b"Layout not restored");
+    ex(&mut t, "(buffer-file-name)", "keep.txt");
+
+    // Discard the live copy so affirmative restore has to reopen the SSH file.
+    ex(&mut t, "(kill-buffer \"layout.txt\")", "#t");
+    restore(&mut t, "remote");
+    assert_eq!(f.calls("read ").len(), 1, "SSH read started before approval");
+    let from = t.out.len();
+    t.keys("yes\r");
+    t.wait_for(from, b"remote layout content");
+    assert_eq!(f.calls("read ").len(), 2);
+    ex(&mut t, "(buffer-file-name)", "layout.txt");
+
+    let write_variant = |variant: &str, file: &str| {
+        fs::write(layouts.join(format!("layout-{variant}.json")), saved.replace(&name, &f.name("fake", file))).unwrap();
+    };
+    write_variant("large", "large.txt");
+    fs::File::create(f.file("large.txt")).unwrap().set_len(16 * 1024 * 1024 + 1).unwrap();
+    restore(&mut t, "large");
+    let from = t.out.len();
+    t.keys("yes\r");
+    t.wait_for(from, b"large.txt:");
+    ex(&mut t, "(buffer-name)", "large.txt [unavailable]");
+
+    write_variant("slow", "slow.txt");
+    restore(&mut t, "slow");
+    assert!(!f.0.join(".slow-pid").exists());
+    t.keys("yes\r");
+    let marker = f.0.join(".slow-pid");
+    wait_path(&mut t, &marker);
+    let from = t.out.len();
+    t.keys("\x07");
+    t.wait_for(from, b"Quit");
+    wait_for_cancelled_ssh(&mut t, read(marker).parse().unwrap());
+    ex(&mut t, "(buffer-name)", "large.txt [unavailable]");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_helper_fault_injections() {
+    let test = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/remote-helper-test.py");
+    let out = std::process::Command::new("python3").arg(test).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn ssh_rejects_a_false_save_confirmation_and_truncated_read() {
+    let f = Fixture::new("ssh-reply");
+    let file = f.file("reply.txt");
+    fs::write(&file, "original\n").unwrap();
+    let mut t = f.start(&[&f.name("fake", "reply.txt")]);
+    t.ready().wait_for(0, b"original");
+    t.keys("A unsaved edit").esc();
+    fs::write(&file, "external editor\n").unwrap();
+    for bad in [".banner", ".extra"] {
+        fs::write(f.0.join(bad), "").unwrap();
+        ex(&mut t, "w", "Invalid SSH reply");
+        assert_eq!(read(&file), "external editor\n");
+        ex(&mut t, "(buffer-modified-p)", "#t");
+        fs::remove_file(f.0.join(bad)).unwrap();
+    }
+    ex(&mut t, &format!("e {}", f.name("fake", "short.txt")), "Invalid SSH reply");
+    ex(&mut t, "(buffer-modified-p)", "#t");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_alias_buffers_keep_independent_recovery_files() {
+    let f = Fixture::new("ssh-aliases");
+    fs::write(f.file("alias.txt"), "original\n").unwrap();
+    let mut t = f.start(&[&f.name("fake", "alias.txt")]);
+    t.ready().wait_for(0, b"original");
+    t.keys(":(set! remote-auto-save-delay 0.05)\r");
+    t.keys("A one").esc();
+    fn copies(f: &Fixture, t: &mut Pty, want: usize) -> Vec<PathBuf> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let paths: Vec<_> = fs::read_dir(f.file("")).unwrap().flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("#alias.txt."))
+                .map(|e| e.path()).collect();
+            if paths.len() == want { return paths; }
+            assert!(Instant::now() < until, "expected {want} recovery copies, got {paths:?}");
+            t.pump(20);
+        }
+    }
+    let first = copies(&f, &mut t, 1).pop().unwrap();
+    ex(&mut t, &format!("e {}", f.name("fake", "./alias.txt")), "original");
+    t.keys("A two").esc();
+    let second = copies(&f, &mut t, 2).into_iter().find(|p| *p != first).unwrap();
+    assert_eq!(read(&first), "original one\n");
+    assert_eq!(read(&second), "original two\n");
+    ex(&mut t, &format!("e {}", f.name("fake", "alias.txt")), "original one");
+    ex(&mut t, "w", "Wrote");
+    assert_eq!(read(f.file("alias.txt")), "original one\n");
+    assert!(!first.exists());
+    assert_eq!(read(&second), "original two\n");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_write_region_rejects_a_split_surrogate() {
+    let f = Fixture::new("ssh-unicode");
+    fs::write(f.0.join("local.txt"), "😀\n").unwrap();
+    let mut t = f.start(&["local.txt"]);
+    t.ready();
+    let name = f.name("fake", "utf8.txt");
+    ex(&mut t, &format!("(write-region 1 2 {name:?})"), "unpaired UTF-16 surrogate");
+    assert!(!f.file("utf8.txt").exists());
+    ex(&mut t, &format!("(write-region 1 3 {name:?})"), "#f");
+    assert_eq!(read(f.file("utf8.txt")), "😀");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_large_text_round_trips_without_changing_bom_or_line_endings() {
+    let f = Fixture::new("ssh-large");
+    let disk = f.file("large.txt");
+    let lines = format!("{}🦉\r\n", "x".repeat(16382)).repeat(400);
+    let before = format!("\u{feff}first\r\n{lines}end\r\n");
+    fs::write(&disk, &before).unwrap();
+    let mut t = f.start(&[&f.name("fake", "large.txt")]);
+    t.ready().wait_for(0, b"first");
+    t.keys("A edit").esc();
+    let from = t.out.len();
+    t.send_raw(b":w\r");
+    t.wait_for(from, b"preparing SSH upload");
+    t.wait_for(from, b"Wrote");
+    assert!(read(disk) == format!("\u{feff}first edit\r\n{lines}end\r\n"));
+    assert!(read(f.file("large.txt~")) == before);
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_revert_discards_undo_history_for_the_old_snapshot() {
+    let f = Fixture::new("ssh-revert-history");
+    let file = f.file("notes.md");
+    fs::write(&file, "saved text\n").unwrap();
+    let mut t = f.start(&[&f.name("fake", "notes.md")]);
+    t.ready().wait_for(0, b"saved text");
+    t.keys("A local edit").esc();
+    fs::write(&file, "new disk version\n").unwrap();
+    ex(&mut t, "e!", "new disk version");
+    let from = t.out.len();
+    t.keys("u");
+    t.wait_for(from, b"Already at oldest change");
+    ex(&mut t, "(buffer-modified-p)", "#f");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_palette_previews_and_visits_an_unseen_project_file() {
+    let f = Fixture::new("ssh-palette-project");
+    let dest = "some-user@fake#2222";
+    let root = f.name(dest, "scope/");
+    let rel = "scope/nested/odd path.txt";
+    let name = f.name(dest, rel);
+    fs::create_dir_all(f.file("scope/nested")).unwrap();
+    fs::write(f.file(rel), "Project preview from SSH\n").unwrap();
+    fs::write(f.0.join("origin.txt"), "Local palette origin\n").unwrap();
+    let mut t = f.start_palette("origin.txt", &format!("(set! project-root {root:?})"));
+    t.ready().resize(120, 32);
+    t.wait_for(0, b"Local palette origin");
+
+    let from = t.out.len();
+    t.keys("  f:odd path.txt");
+    t.wait_for(from, b"Project preview from SSH");
+    assert_eq!(f.calls("project-files some-user@fake ").len(), 1);
+    assert!(!f.calls("preview some-user@fake ").is_empty());
+    assert!(f.calls("read ").is_empty(), "preview must not visit");
+
+    // RET must visit the selected path, not merely keep displaying the preview contents.
+    fs::write(f.file(rel), "Fresh project visit from SSH\n").unwrap();
+    let from = t.out.len();
+    t.keys("\r");
+    t.wait_for(from, b"Fresh project visit from SSH");
+    ex(&mut t, &format!("(string=? (buffer-file-name) {name:?})"), "#t");
+    assert_eq!(f.calls("read "), f.calls("read some-user@fake "));
+    assert_eq!(f.calls("read ").len(), 1);
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_palette_previews_a_recent_file_after_its_buffer_is_killed() {
+    let f = Fixture::new("ssh-palette-recent");
+    let rel = "recent-remote.txt";
+    let name = f.name("some-user@fake#2222", rel);
+    fs::write(f.file(rel), "First remote visit\n").unwrap();
+    fs::write(f.0.join("origin.txt"), "Recent palette origin\n").unwrap();
+    let mut t = f.start_palette("origin.txt", "");
+    t.ready().resize(120, 32);
+    t.wait_for(0, b"Recent palette origin");
+    ex(&mut t, &format!("e {name}"), "First remote visit");
+    let from = t.out.len();
+    t.keys(" bk");
+    t.wait_for(from, b"Recent palette origin");
+    let reads = f.calls("read ");
+    assert_eq!(reads.len(), 1);
+
+    fs::write(f.file(rel), "Fresh recent preview from SSH\n").unwrap();
+    let from = t.out.len();
+    t.keys("  r:recent-remote.txt");
+    t.wait_for(from, b"Fresh recent preview from SSH");
+    assert!(!f.calls("preview some-user@fake ").is_empty());
+    assert_eq!(f.calls("read "), reads, "recent preview must not revisit");
+
+    fs::write(f.file(rel), "Fresh recent visit from SSH\n").unwrap();
+    let from = t.out.len();
+    t.keys("\r");
+    t.wait_for(from, b"Fresh recent visit from SSH");
+    ex(&mut t, &format!("(string=? (buffer-file-name) {name:?})"), "#t");
+    assert_eq!(f.calls("read some-user@fake ").len(), 2);
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_palette_cancels_stalled_inventory_and_preview_without_blocking_keys() {
+    let f = Fixture::new("ssh-palette-cancel");
+    let origin = f.name("fake", "anchor.txt");
+    fs::write(f.file("anchor.txt"), "Cancellation palette origin\n").unwrap();
+    fs::write(f.file("zz-blocked.txt"), "Stalled preview body\n").unwrap();
+    fs::write(f.file("yy-fast.txt"), "Fast preview after navigation\n").unwrap();
+    let stall_listing = f.0.join(".stall-project-files");
+    fs::write(&stall_listing, f.file("").to_str().unwrap()).unwrap();
+    let mut t = f.start_palette(&origin, "");
+    t.ready().resize(120, 32);
+    t.wait_for(0, b"Cancellation palette origin");
+    let reads = f.calls("read ");
+    assert_eq!(reads.len(), 1);
+
+    t.keys("  f:zz");
+    let pid = palette_stall(&mut t, &f, "project-files");
+    let from = t.out.len();
+    t.keys("\x15b:"); // C-u replaces the pending file query with the buffer source.
+    t.wait_for(from, b"Buffer");
+    let from = t.out.len();
+    t.keys("\x07");
+    t.wait_for(from, b"Quit");
+    wait_for_cancelled_ssh(&mut t, pid);
+    fs::remove_file(stall_listing).unwrap();
+
+    fs::write(f.0.join(".stall-preview"), f.file("zz-blocked.txt").to_str().unwrap()).unwrap();
+    t.keys("  f:zz");
+    let pid = palette_stall(&mut t, &f, "preview");
+    let from = t.out.len();
+    t.keys("\x15f:yy");
+    t.wait_for(from, b"Fast preview after navigation");
+    wait_for_cancelled_ssh(&mut t, pid);
+    let from = t.out.len();
+    t.keys("\x07");
+    t.wait_for(from, b"Quit");
+    ex(&mut t, &format!("(string=? (buffer-file-name) {origin:?})"), "#t");
+    assert_eq!(f.calls("read "), reads, "cancelled picker must not visit");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}

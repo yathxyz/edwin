@@ -26,6 +26,15 @@ before(async () => {
 });
 after(async () => { c.close(); await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); fs.rmSync(outside, { recursive: true, force: true }); });
 
+test('fs-preview reads a bounded UTF-8 excerpt and applies refusal rules to a link target', async () => {
+  const p = put('preview/a.md', 'Hello\r\nworld.\r\n');
+  assert.deepEqual((await call('fs-preview', { path: p })).value, { text: 'Hello\nworld.\n' });
+  const big = put('preview/big.md', 'X'.repeat(65535) + '🐈 and more');
+  assert.equal((await call('fs-preview', { path: big })).value.text, 'X'.repeat(65535), 'no partial UTF-8 character');
+  await refused('fs-preview', { path: '~/sshlink/authorized_keys' }, 'check the link target');
+  assert.equal((await call('fs-preview', { path: '~/preview' })).code, 'not_text');
+});
+
 test('fs-list: every name with its kind, size, mode and time; links with their target; the notes directory by default', async () => {
   put('ls/a.md', 'hello\n'); put('ls/.dot'); put('ls/sub/in.md');
   fs.chmodSync(at('ls/a.md'), 0o640);

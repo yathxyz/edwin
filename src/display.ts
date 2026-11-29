@@ -44,7 +44,7 @@ type DispPainter = (g: Grid, y: number) => void;
 interface DispEcho { rows: DispPainter[]; cursor: { x: number; row: number } | null }
 /* f._layout: what posAt reads. */
 interface DispTabHit { from: number; to: number; tab: EdTab }
-interface DispLayout { rects: DispRect[]; tabs: DispTabHit[]; echoY: number; cols: number; rows: number }
+interface DispLayout { tab: EdTab; root: EdWindowNode; rects: DispRect[]; tabs: DispTabHit[]; echoY: number; cols: number; rows: number }
 type DispMouseEvent = Extract<EdDisplayEvent, { type: 'mouse' }>;
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, host = Ed.host;
 const { truthy } = L;
@@ -654,7 +654,8 @@ function frameModel(f: EdFrame): EdDisplayModel {
   const echo = echoRows(selectedState.look, cols, Math.max(1, Math.min(Math.floor(rows / 2), rows - winY - 2)));
   const echoY = rows - echo.rows.length, winH = echoY - winY;
   const rects: DispRect[] = [], divs: DispDivider[] = [];
-  if (winH > 0 && !layout(E.root!, 0, winY, cols, winH, rects, divs)) {
+  const root = E.root!, view = Ed.displayRoot(f)!;
+  if (winH > 0 && !layout(view, 0, winY, cols, winH, rects, divs)) {
     rects.length = 0; divs.length = 0;
     rects.push(windowRect(sel, 0, winY, cols, winH));
   }
@@ -715,7 +716,7 @@ function frameModel(f: EdFrame): EdDisplayModel {
   // GUI segments stop at pane edges so Rust can move a pane without touching its neighbours.
   const cuts = gui ? new Set(rects.flatMap(r => [r.x, r.x + r.w])) : undefined;
   for (let y = 0; y < rows; y++) lines.push(g.segments(y, face, cuts));
-  f._layout = { rects, tabs, echoY, cols, rows };
+  f._layout = { tab: f.tab, root, rects, tabs, echoY, cols, rows };
   const sb = E.sel && E.sel.buffer;
   const model: EdDisplayModel = {
     cols, rows, theme, focused: !!f.focused, title: sb ? sb.name : '',
@@ -741,7 +742,8 @@ H.renderModel = f => {
    {area: 'tab-bar'}, {area: 'divider'}, {area: 'echo'}, or null outside the frame. */
 function posAt(f: EdFrame, x: number, y: number): EdDisplayHit {
   const lay = f && f._layout as DispLayout | undefined;
-  if (!lay || x < 0 || y < 0 || x >= lay.cols || y >= lay.rows) return null;
+  // A command can switch tabs or replace the tree before the next model draw.
+  if (!lay || lay.tab !== f.tab || lay.root !== f.wroot || x < 0 || y < 0 || x >= lay.cols || y >= lay.rows) return null;
   if (y >= lay.echoY) return { area: 'echo' };
   if (y === 0 && lay.tabs.length) {
     const hit = lay.tabs.find(t => x >= t.from && x < t.to);
@@ -749,6 +751,10 @@ function posAt(f: EdFrame, x: number, y: number): EdDisplayHit {
   }
   for (const r of lay.rects) {
     if (x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h) continue;
+    if (r.win.previewOnly) return null;
+    let node: EdWindowNode = r.win;
+    while (node.parent && node.parent.children.includes(node)) node = node.parent;
+    if (node !== lay.root) return null;
     if (y === r.y + r.h - 1) return { area: 'modeline', window: r.win };
     const row = r.map.find(m => m.y === y);
     if (!row) return { area: 'text', window: r.win, pos: r.win.buffer.rope.length };

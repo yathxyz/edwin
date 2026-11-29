@@ -13,6 +13,7 @@ import type { Authority } from './paths.mts';
 
 /* The most entries one fs-list returns; a longer directory comes back cut, with truncated set. */
 export const MAX_ENTRIES = 10000;
+const PREVIEW_BYTES = 64 * 1024;
 
 /* One name of a directory. kind is the entry's own (a symlink is 'link', with its target as written and dir set
    when it leads to a directory); mode is the permission bits; mtime is in milliseconds. */
@@ -73,6 +74,33 @@ export class Fs {
     let id: string | null = null;
     if (!entry || !(entry.kind === 'dir' || entry.dir)) { try { id = this.auth.idOf(realPath(abs).real); } catch (e) { /* nothing a buffer could visit */ } }
     return { path: real, id, entry };
+  }
+
+  /* A preview reads an excerpt, without creating a daemon buffer or subscribing the client. */
+  preview(id: unknown): { text: string } {
+    try {
+      const file = this.auth.parseId(id);
+      if (file.kind !== 'file' || !file.exists) throw new ProtoError('no_buffer', 'No file to preview');
+      const real = this.auth.checkRead(file.real);
+      if (!fs.statSync(real).isFile()) throw new ProtoError('not_text', 'Not a regular file');
+      const read = (fd: number) => {
+        if (!fs.fstatSync(fd).isFile()) throw new ProtoError('not_text', 'Not a regular file');
+        const bytes = Buffer.allocUnsafe(PREVIEW_BYTES);
+        let end = 0;
+        while (end < bytes.length) {
+          const n = fs.readSync(fd, bytes, end, bytes.length - end, null);
+          if (!n) break;
+          end += n;
+        }
+        try {
+          const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, end), { stream: end === bytes.length });
+          return { text: text.replace(/\r\n/g, '\n') };
+        } catch { throw new ProtoError('not_text', 'Not UTF-8 text'); }
+      };
+      if (this.auth.agent) return this.auth.agent.withRead(real, read);
+      const fd = fs.openSync(real, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+      try { return read(fd); } finally { fs.closeSync(fd); }
+    } catch (e) { throw bad(e); }
   }
 
   /* fs-delete [{path, recursive}]: remove a file, a symlink (never its target) or a directory, for good. A
@@ -147,6 +175,7 @@ export class Fs {
     const D = (name: string, fn: (a: Record<string, unknown>) => unknown) => this.server.defineCommand(name, async (_client, args) => ({ value: await fn(arg(args)) }));
     D('fs-list', a => this.list(a.dir));
     D('fs-stat', a => this.stat(a.path));
+    D('fs-preview', a => this.preview(a.path));
     D('fs-delete', a => this.delete(a.path, a.recursive === true));
     D('fs-copy', a => this.copy(a.src, a.dst));
     D('fs-mkdir', a => this.mkdir(a.path));

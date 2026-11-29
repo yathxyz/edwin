@@ -464,16 +464,16 @@ test('appending and reinstalling owner folds in one task draws only the folded r
 
 test('the minibuffer: prompt, input, candidates with every matching term marked, and the cursor in the echo area', async () => {
   await show('d7.txt', 'text-mode', '', 0);
-  await keys('M-x'); await type('find fi');
+  await keys('M-x'); await type('find fle');
   const m = draw();
   const first = m.rows - (m.rows - m.windows[0].h);
-  assert.match(row(m, first), /^\d+\/\d+ +M-x find fi/);
+  assert.match(row(m, first), /^\d+\/\d+ +M-x find fle/);
   assert.equal(m.cursor!.y, first); assert.equal(m.cursor!.shape, 'bar');
   const cands = rows(m).slice(first + 1).map(s => s.trim()).filter(Boolean);
   assert.ok(cands.some(s => s.startsWith('find-file')), cands.join('\n'));
   const v = Ed.miniView();
   const ff = v.items.find((it: Edwin) => it.label === 'find-file');
-  assert.deepEqual(ff.marks, [[0, 4], [5, 7]], 'both terms are marked (the page marked only the last one)');
+  assert.deepEqual(ff.marks, [[0, 4], [5, 6], [7, 9]], 'both terms are marked, including the noncontiguous match');
   const y = first + 1 + v.items.indexOf(ff), pal = D.PALETTE[m.theme];
   assert.equal(faceAt(m, 1, y).fg, pal.co, 'a matched part');
   await keys('C-g');

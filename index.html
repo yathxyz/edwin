@@ -242,6 +242,7 @@ const scmLoaded = (async () => {
 <script src="src/scheme.js"></script>
 <script src="src/runtime.js"></script>
 <script src="src/text.js"></script>
+<script src="src/fuzzy.js"></script>
 <script src="src/undo-tree.js"></script>
 <script src="src/editor-core.js"></script>
 <script src="src/editor-prims.js"></script>
@@ -256,6 +257,8 @@ const scmLoaded = (async () => {
 <script src="src/markdown.js"></script>
 <script src="src/dired.js"></script>
 <script src="src/brain.js"></script>
+<script src="src/palette.js"></script>
+<script src="src/start-screen.js"></script>
 <script src="src/agent-sessions.js"></script>
 <script src="src/agent-transcript.js"></script>
 <script src="src/agent-prompts.js"></script>
@@ -271,7 +274,7 @@ const scmLoaded = (async () => {
 scmLoaded.then(sources => {
   EdHost.sources = sources;
   Ed.boot({ host: EdHost, frame: Ed.makeFrame(document.getElementById('frame'), { input: document.getElementById('input') }) });
-  Ed.layouts.start();
+  Ed.layouts.start().then(restored => { if (!restored) EdStartScreen.show(); });
 }, e => { document.getElementById('echo').textContent = 'Cannot load the Scheme sources: ' + e.message; });
 </script>
 

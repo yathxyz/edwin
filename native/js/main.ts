@@ -269,7 +269,7 @@ function rescue() {
   try { N.mkdirs(dir); } catch (e) { return; }
   for (const b of E.buffers) {
     if (!b.file || !b.modified || b.shared) continue;
-    const name = H.resolve(b.file).replace(/\//g, '%');
+    const name = Ed.hooks.remoteFiles?.isPath(b.file) ? 'ssh-' + crypto.randomUUID() : H.resolve(b.file).replace(/\//g, '%');
     try { N.writeFile(H.join(dir, `${name}.${stamp}`), b.text); } catch (e) { console.error('rescue: ' + e.message); }
   }
 }
@@ -419,31 +419,41 @@ async function start() {
     const b = Ed.getBufferCreate('*stdin*'); b.text = stdinText; b.pt = 0; b.modified = false; Ed.setWindowBuffer(b); first = b;
   }
   const visited: EdBuffer[] = [], fresh = new Set<EdBuffer>(), failed: string[] = [];
+  const remoteFiles = Ed.hooks.remoteFiles;
+  const makeFrame = async () => {
+    await fence;
+    trace('fence');
+    const view = Ed.makeFrame(null, { backend, kind: 'console', theme, buffer: first || undefined });
+    view.focused = true;
+    frame = view;
+    return view;
+  };
+  if (opts.files.some(f => remoteFiles?.isPath(f))) { await makeFrame(); Ed.render(); }
   for (const f of opts.files.slice().reverse()) {
     try {
-      const isNew = !remoteNote(f) && N.stat(H.resolve(f)) === null;
-      const b = await (remoteNote(f) ? Ed.visit(notesRoot + '/' + f) : remote ? visitHere(f) : Ed.visit(f));
-      if (b) { if (opts.readOnly) b.readOnly = true; visited.unshift(b); if (isNew) fresh.add(b); }
-    } catch (e) { failed.push(Ed.errorText(e)); }
+      const isNew = !remoteFiles?.isPath(f) && !remoteNote(f) && N.stat(H.resolve(f)) === null;
+      const b = await (remoteFiles?.isPath(f) ? L.call('find-file', [f])
+        : remoteNote(f) ? Ed.visit(notesRoot + '/' + f) : remote ? visitHere(f) : Ed.visit(f));
+      if (b instanceof Ed.Buffer) { if (opts.readOnly) b.readOnly = true; visited.unshift(b); if (isNew) fresh.add(b); }
+    } catch (e) { failed.push(L.isQuit(e) ? 'Quit' : Ed.errorText(e)); }
   }
   first = visited[0] || first;
   if (first) { Ed.setWindowBuffer(first); E.current = first; }
   trace('visited');
-  await fence;
-  trace('fence');
-  frame = Ed.makeFrame(null, { backend, kind: 'console', theme, buffer: first || undefined });
-  frame.focused = true;
+  const view = frame || await makeFrame();
   if (first && opts.line !== null) {
     const n = opts.line === Infinity ? Ed.lineCountB(first) : opts.line;
     first.pt = Ed.lineStartB(first, Math.min(n, Ed.lineCountB(first)));
-    frame.sel!.pt = first.pt;
+    view.sel!.pt = first.pt;
   }
   /* Said once the frame is there: the echo area belongs to a frame. */
   if (failed.length) Ed.message(failed.join('; '));
   else if (first && first.file) Ed.message(fresh.has(first) ? `"${Ed.fileLabel(first.file)}" [New]` : lineMessage(first));
   // The served boot logged this before the frame had its own echo area.
-  if (bootMessage) frame.echo = bootMessage;
-  await Ed.layouts.start(attached?.socket, !opts.files.length && !opts.stdin);
+  if (bootMessage) view.echo = bootMessage;
+  const noFiles = !opts.files.length && !opts.stdin;
+  const restored = await Ed.layouts.start(attached?.socket, noFiles);
+  if (!restored && !edwind && noFiles) EdStartScreen.show();
   Ed.render();
   if (N.env('EDWIN_TRACE')) setTimeout(() => trace('first draw'), 0);
 }

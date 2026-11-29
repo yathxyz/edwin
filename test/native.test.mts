@@ -13,6 +13,7 @@ const NATIVE_JS = new URL('../native/js', import.meta.url).pathname;
 /* host.files, as host-native.ts shapes it (the Node host has none of its own). */
 interface HostFiles {
   resolve(n: string): string; label(p: string): string; read(n: string): string | null; write(n: string, t: string): void; remove(n: string): void;
+  preview(n: string): Promise<string | null>;
   list(): string[]; exists(n: string): boolean; truename(n: string): string;
 }
 
@@ -34,6 +35,7 @@ host.files = {
   resolve: (n: string) => (n.startsWith('/') ? n : '/w/' + n),
   label: (p: string) => (p.startsWith('/w/') ? p.slice(3) : p),
   read(n: string) { const p = this.resolve(n); return disk.has(p) ? disk.get(p)! : null; },
+  async preview(n: string) { return disk.get(this.resolve(n)) ?? null; },
   write(n: string, t: string) { if (failWrites) throw new Error('Permission denied'); disk.set(this.resolve(n), t); },
   remove(n: string) { disk.delete(this.resolve(n)); },
   list: () => [...disk.keys()].filter(p => p.startsWith('/w/')).map(p => p.slice(3)),
@@ -138,6 +140,28 @@ test('host-native.ts: Windows verbatim drives reach the module loader, but UNC a
     assert.throws(() => modules.load(path), /Not a local module path/);
   }
   assert.deepEqual(resolved, [local]);
+});
+
+test('host-native.ts routes previews through the native response callback without visiting the file', async () => {
+  const replies: ((text: string | null) => void)[] = [];
+  const ctx = vm.createContext({ __n: {
+    windows: () => false, env: () => null, cwd: () => '/work', now: () => 0,
+    moduleSuffix: () => null,
+    readFile: () => assert.fail('preview must not use the synchronous full-file read'),
+    previewFile: (path: string, done: (text: string | null) => void) => {
+      assert.equal(path, '/work/notes/sample.org');
+      replies.push(done);
+    },
+  } });
+  for (const name of ['prelude', 'host-native']) vm.runInContext(coreSource(name, NATIVE_JS).text, ctx);
+  const files: HostFiles = ctx.EdNativeHost.createHost().files;
+  const first = files.preview('./notes/sample.org');
+  const second = files.preview('notes/sample.org');
+  assert.equal(replies.length, 2);
+  replies[1](null);
+  assert.equal(await second, null);
+  replies[0]('\uFEFFone\r\ntwo\n');
+  assert.equal(await first, 'one\ntwo\n');
 });
 
 test('a slow frame open leaves the whole welcome deadline after hello', () => {
