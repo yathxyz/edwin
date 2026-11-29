@@ -377,16 +377,21 @@ function patternOf(pat: string) {
   const ci = pat === pat.toLowerCase() ? 'i' : '';
   try { new RegExp(pat, 'u'); return { src: pat, flags: 'u' + ci }; } catch (e) { return { src: pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags: 'u' + ci }; }
 }
+/* Quote paths so a colon in a file name cannot be mistaken for the line or text delimiter. */
+const quoteGrepField = (s: string) => JSON.stringify(s).replace(/[\u007f-\u009f\u2028\u2029]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
 CMD('project-find-regexp', async () => {
   const project = remoteProject(), dir = project?.dir ?? root();
-  const pat = await Ed.readMini(`Find regexp${dir ? ' in ' + dir : ''}: `, '', null, { kind: 'grep' });
+  const at = project ? quoteGrepField(project.dir) : dir;
+  const pat = await Ed.readMini(`Find regexp${at ? ' in ' + at : ''}: `, '', null, { kind: 'grep' });
   if (!pat.trim()) signal('user-error', 'No pattern');
   if (project) {
     const origin = cur(), pt = origin.pt;
     const results = await project.remote.grep(project.dir, pat);
     if (!results.length) signal('user-error', `No matches for ${pat}`);
-    const hits = new Map(results.map(x => [`${x.name.replace(/[\u0000-\u001f\u007f]/g, '?')}:${x.line}: ${x.text}`, x]));
-    const picked = await Ed.readMini('Match: ', '', () => [...hits.keys()], { kind: 'grep-match', require: true, keepOrder: true });
+    const hits = new Map<string, StackGrepHit>();
+    for (const x of results) hits.set(`${quoteGrepField(x.name)}:${x.line}: ${quoteGrepField(x.text).slice(1, -1)}`, x);
+    const labels = [...hits.keys()];
+    const picked = await Ed.readMini('Match: ', '', () => labels, { kind: 'grep-match', require: true, keepOrder: true });
     const x = hits.get(picked)!;
     return [x.name, x.line, x.col, origin, pt];
   }

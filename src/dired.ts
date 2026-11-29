@@ -44,8 +44,11 @@ const baseOf = (p: string) => p.slice(p.lastIndexOf('/') + 1);
 const stripSlash = (p: string) => (/^\/ssh:[^/]+:\/+$/.test(p) ? p.replace(/\/+$/, '/') : p.replace(/\/+$/, '') || '/');
 const abbr = (p: string, home: string) => (home && p === home ? '~' : home && p.startsWith(home + '/') ? '~' + p.slice(home.length) : p);
 const expand = (p: string, home: string) => (home && (p === '~' || p.startsWith('~/')) ? home + p.slice(1) : p);
-/* A name as a line shows it: control characters would break the line. */
-const shown = (s: string) => s.replace(/[\u0000-\u001f\u007f]/g, '?');
+/* Display paths on one line without confusing a literal backslash with an escape. */
+const shown = (s: string) => s.replace(/[\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ch => {
+  const n = ch.charCodeAt(0);
+  return n < 32 || ch === '\\' ? JSON.stringify(ch).slice(1, -1) : '\\u' + n.toString(16).padStart(4, '0');
+});
 
 /* ---------- the backends ---------- */
 async function rpc(cmd: string, a: Record<string, unknown>): Promise<unknown> {
@@ -163,7 +166,7 @@ function goLine(b: EdBuffer, line: number) { const n = (b.dired as Dired).entrie
 function draw(b: EdBuffer, at?: string | null) {
   const d = b.dired as Dired, line = lineNoB(b, b.pt);
   if (at === undefined) { const e = entryAt(b); at = e ? e.name : null; }
-  const lines = ['  ' + abbr(d.dir, d.home) + ':'];
+  const lines = ['  ' + shown(abbr(d.dir, d.home)) + ':'];
   for (const e of d.entries) lines.push(lineOf(d, e));
   if (d.truncated) lines.push(`  (the first ${d.entries.length} names; the directory has more)`);
   b.text = lines.join('\n') + '\n';
@@ -413,7 +416,7 @@ H.lexSeg = (b, from, to, seg) => {
     const e = d.entries[line - 2];
     if (!e) cls.fill(line === 1 ? F.HEADER : F.DIM, ls, le);
     else {
-      const m = d.marks.get(e.name), name = Math.min(le, ls + NAME_COL), end = Math.min(le, name + e.name.length);
+      const m = d.marks.get(e.name), name = Math.min(le, ls + NAME_COL), end = Math.min(le, name + shown(e.name).length);
       if (m) cls.fill(m === 'D' ? F.FLAG : F.MARK, ls, Math.min(le, ls + 1));
       cls.fill(F.DIM, Math.min(le, ls + 1), name);
       const face = m === 'D' ? F.FLAGGED : m ? F.MARKED : isDirEntry(e) ? F.DIR : e.kind === 'link' ? F.LINK : 0;
