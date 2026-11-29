@@ -626,6 +626,11 @@ impl Renderer {
         self.scene = None;
     }
 
+    pub(super) fn clear_glyphs(&mut self) {
+        self.atlas = Atlas::default();
+        self.invalidate();
+    }
+
     /// Draws M into TARGET, (W, H) pixels.
     pub fn draw(
         &mut self,

@@ -341,6 +341,52 @@ test('save-place leaves commit messages at the top, as Vim and Emacs do', async 
   }
 });
 
+test('native font commands clamp, remember the launch size and reset only the selected frame', async () => {
+  const calls: [string, string][] = [];
+  const launch = { cols: 60, rows: 16, fontPx: 14, fontOverride: false };
+  const ctx = vm.createContext({ Ed, L, __n: {
+    guiSize: () => launch, guiDraw() {},
+    guiAction: (name: string, arg: string) => { calls.push([name, arg]); },
+  } });
+  vm.runInContext(coreSource('gui', NATIVE_JS).text, ctx);
+  const h = createHost({ workers: false });
+  const s = ctx.EdGui.screen();
+  s.restoreFont(h);
+  const other = ctx.EdGui.screen();
+  other.restoreFont(h);
+  const view = Ed.makeFrame(null, { backend: s.backend });
+  try {
+    Ed.selectFrame(view);
+    await keys('C-x C-+');
+    await keys('C-x C--');
+    ev('(set-font-size! 25)');
+    const reopened = ctx.EdGui.screen();
+    reopened.restoreFont(h);
+    assert.equal(reopened.backend.fontScale.current, 25, 'restores the preferred size');
+    assert.equal(other.backend.fontScale.current, 14, 'does not change another open frame');
+    L.call('text-scale-increase', [999]);
+    L.call('text-scale-decrease', [999]);
+    await keys('C-x C-0');
+    assert.deepEqual(calls, ['15', '14', '25', '25', '72', '6', '14'].map(n => ['font-size', n]));
+    assert.equal(view.echo, 'Text size: 14 px');
+  } finally {
+    Ed.selectFrame(frame);
+    Ed.deleteFrame(view);
+  }
+  h.page.setVar('text-size', '16px');
+  const configured = ctx.EdGui.screen();
+  configured.restoreFont(h);
+  assert.equal(configured.backend.fontScale.current, 16);
+  assert.equal(configured.backend.fontScale.baseline, 16);
+  launch.fontPx = 20;
+  launch.fontOverride = true;
+  const forced = ctx.EdGui.screen();
+  forced.restoreFont(h);
+  assert.equal(forced.backend.fontScale.current, 20, 'EDWIN_FONT overrides init and saved size');
+  await keys('C-x C-+');
+  assert.equal(frame.echo, 'Text size is controlled by the terminal');
+});
+
 test('gui.js: window events reach display.input as the page names them; the backend draws through __n', async () => {
   /* The natives gui.ts uses (natives.rs), and what it defines. */
   interface GuiNatives {

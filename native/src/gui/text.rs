@@ -102,6 +102,17 @@ impl Text {
         t
     }
 
+    pub(super) fn resize(&mut self, px: f32) -> bool {
+        if px == self.px {
+            return false;
+        }
+        self.px = px;
+        self.shaped = HashMap::new();
+        self.swash = SwashCache::new();
+        self.measure();
+        true
+    }
+
     pub fn family(&self) -> &str {
         self.family.as_deref().unwrap_or("monospace")
     }

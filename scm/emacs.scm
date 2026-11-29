@@ -363,6 +363,8 @@ of a line, swap the two characters before point."
    ("C-x d" . dired)                 ("C-x C-j" . dired-jump)
    ("C-x C-w" . write-file)          ("C-x C-q" . read-only-mode)
    ("C-x =" . what-cursor-position)  ("M-=" . count-words-region)
+   ("C-x C-+" . text-scale-adjust)  ("C-x C-=" . text-scale-adjust)
+   ("C-x C--" . text-scale-adjust)  ("C-x C-0" . text-scale-adjust)
    ("C-h k" . describe-key)          ("C-h c" . describe-key-briefly)
    ("C-h f" . describe-function)     ("C-h v" . describe-variable)
    ("C-h b" . describe-bindings)     ("C-h w" . where-is)

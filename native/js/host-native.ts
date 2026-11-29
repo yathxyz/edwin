@@ -117,17 +117,32 @@ const files: EdHostFiles = {
 
 /* ---------- storage ---------- */
 function jsonStorage(file: string): EdHostStorage & { flush(): void } {
+  const readState = () => {
+    const t = N.readFile(file);
+    return new Map<string, string>(t ? Object.entries(JSON.parse(t)) : []);
+  };
   let map = new Map<string, string>(), timer: number | null = null;
-  try { const t = N.readFile(file); if (t) map = new Map(Object.entries(JSON.parse(t))); } catch (e) { console.error('storage: ' + e.message); }
+  const pending = new Map<string, string | null>();
+  try { map = readState(); } catch (e) { console.error('storage: ' + e.message); }
   const flush = () => {
     if (timer !== null) { clearTimeout(timer); timer = null; }
-    try { N.mkdirs(dirname(file)); N.writeFile(file, JSON.stringify(Object.fromEntries(map))); } catch (e) { console.error('storage: ' + e.message); }
+    if (!pending.size) return;
+    try {
+      // A different native window may have saved preferences since this one opened.
+      let latest = map;
+      try { latest = readState(); } catch (e) { console.error('storage: ' + e.message); }
+      for (const [k, v] of pending) if (v === null) latest.delete(k); else latest.set(k, v);
+      N.mkdirs(dirname(file));
+      N.writeFile(file, JSON.stringify(Object.fromEntries(latest)));
+      map = latest;
+      pending.clear();
+    } catch (e) { console.error('storage: ' + e.message); }
   };
   const later = () => { if (timer === null) timer = setTimeout(flush, 2000); };
   return {
     get: k => (map.has(k) ? map.get(k)! : null),
-    set: (k, v) => { map.set(k, String(v)); later(); return true; },
-    remove: k => { if (map.delete(k)) later(); },
+    set(k, v) { const s = String(v); map.set(k, s); pending.set(k, s); later(); return true; },
+    remove(k) { if (map.delete(k)) { pending.set(k, null); later(); } },
     keys: () => [...map.keys()],
     flush,
   };

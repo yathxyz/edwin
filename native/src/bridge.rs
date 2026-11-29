@@ -13,6 +13,9 @@ pub struct Bridge {
     pub rows: u32,
     /// The desktop's theme when the window system says it ("dark" or "light").
     pub theme: Option<String>,
+    /// Logical font pixels at startup; an explicit EDWIN_FONT size overrides saved state and init.
+    pub font_px: f32,
+    pub font_override: bool,
     /// The last model drawn (JSON, as display.ts builds it) that the window has not taken yet.
     pub model: Option<String>,
     /// Actions in the order asked: ("bell", ""), ("clipboard", text), ("iconify", ""), ("raise", "").

@@ -2029,6 +2029,7 @@ interface EdDisplayBackend {
   theme?: 'light' | 'dark' | null;
   tty?: boolean;
   gui?: boolean;
+  fontScale?: { readonly current: number; readonly baseline: number; set(px: number): number };
 }
 /* A face: colours '#rrggbb'. */
 interface EdFace {
@@ -2272,7 +2273,7 @@ interface EdNatives {
   windows(): boolean;
   edwind(): [address: string, id: number] | null;
   /* the window: its size and theme (null in a terminal), the model as JSON, an action, the clipboard */
-  guiSize(): { cols: number; rows: number; theme?: 'light' | 'dark' } | null;
+  guiSize(): { cols: number; rows: number; theme?: 'light' | 'dark'; fontPx: number; fontOverride: boolean } | null;
   guiDraw(json: string): void;
   guiAction(name: string, arg?: string): void;
   guiClipboard(): string | null;
@@ -2345,6 +2346,8 @@ interface EdTermApi {
 /* gui.ts: the window instead of the terminal (edwin --gui). */
 interface EdGuiScreen {
   backend: EdDisplayBackend;
+  restoreFont(host: EdHost): void;
+  bindScaleKeys(): void;
   theme(): 'light' | 'dark' | null;
   clipboard(s: string): void;
   iconify(): void;

@@ -996,6 +996,11 @@ in the terminal; with no terminal either it exits with status 1.
   `EDWIN_LINE_HEIGHT`). The font is `EDWIN_FONT` ("Iosevka 12", "Iosevka" or "12"), else the first of JetBrains Mono
   (the page's), its Nerd Font build, DejaVu Sans Mono and Liberation Mono, at 10.5 points; characters the font lacks
   fall back to the system's fonts (CJK, emoji in colour). `--geometry=COLSxROWS` sets the first size (100x36).
+  Font size follows the display's scale factor. Use `C-x C-+`, `C-x C--` and `C-x C-0`, or directly `C-=`,
+  `C-+`, `C--` and `C-0`; `Ctrl` with the wheel also zooms. Each window reflows its own panes, without changing
+  any shared buffer or another client. Sizes are 6–72 logical pixels. Edwin remembers the selected size in
+  its usual state file; `(set-font-size! 16)` in `init.scm` sets the startup and reset size instead. An explicit
+  size in `EDWIN_FONT` (in points) takes precedence at startup and on reset. The terminal controls its own font.
 - **Cursor motion.** Within a pane the cursor eases between cells and shapes in 80 ms. Long jumps leave a short
   trailing stretch; one- or two-cell Insert steps snap. Switching panes, changing the grid, and leaving the
   editor for the minibuffer snap to the new cursor. Only the native window animates. In `init.scm`,

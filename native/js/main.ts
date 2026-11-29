@@ -391,6 +391,7 @@ async function start() {
     const sock = edwind[0];
     remote = isRemote(sock);
     await Ed.bootServed({ transport: transport(sock), device: gui ? 'window' : 'terminal' });
+    screen?.bindScaleKeys();
     attached = { socket: sock, unconfirmed: 0 };
     const served = Ed.hooks.visit, dir = String(L.get('notes-directory') || '');
     /* Compared by true name, so ./notes/a.md, a link into the notes and a linked notes directory all count. A
@@ -408,8 +409,10 @@ async function start() {
     /* Dired likewise: the notes directory and what is under it are listed and changed by edwind. */
     Ed.hooks.servedPath = (p: string) => { const abs = remote ? p : H.truename(p); return !!root && (abs === root || abs.startsWith(root + '/')); };
   } else {
+    screen?.bindScaleKeys();
     Ed.loadUserInit();
   }
+  screen?.restoreFont(host);
   trace('booted');
   const bootMessage = edwind ? E.echo : '';
   let first: EdBuffer | null = null;

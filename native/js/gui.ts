@@ -11,6 +11,7 @@ const N = globalThis.__n;
 /* What the window sends (native/src/gui), as JSON: a keydown, an input method's text, the close button, a
    dropped file, or a display event. */
 type GuiWindowEvent = ({ type: 'key' } & Parameters<EdGuiApi['keydown']>[0]) | { type: 'text'; text?: unknown } | { type: 'close' } | { type: 'drop'; path?: unknown }
+  | { type: 'zoom'; steps: number }
   | Exclude<EdDisplayEvent, { type: 'key' }>;
 
 /* Each segment's character widths as display.ts counts them (charWidth), so the window lays characters out as the
@@ -40,10 +41,38 @@ function duration(name: string, fallback: number) {
   return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? Math.min(1000, n) : fallback;
 }
 
+const FONT_SIZE_KEY = 'edwin:gui-font-size';
+function fontPixels(px: number) { return Math.max(6, Math.min(72, px)); }
+
+function bindScaleKeys() {
+  const { Ed, L } = globalThis, map = L.get('global-map') as EdKeymap;
+  for (const key of ['C-=', 'C-+', 'C--', 'C-0']) Ed.defineKey(map, key, L.intern('text-scale-adjust'));
+}
+
 function screen(): EdGuiScreen {
+  const launch = N.guiSize();
+  let current = launch?.fontPx ?? 14, baseline = current, storage: EdHostStorage | undefined;
+  const set = (px: number) => {
+    if (px !== current) {
+      N.guiAction('font-size', String(px));
+      current = px;
+    }
+    return current;
+  };
   return {
     backend: {
       tty: false, gui: true,
+      fontScale: {
+        get current() { return current; },
+        get baseline() { return baseline; },
+        set(px) {
+          if (!Number.isNaN(px)) {
+            set(fontPixels(px));
+            storage?.set(FONT_SIZE_KEY, String(current));
+          }
+          return current;
+        },
+      },
       size: () => { const s = N.guiSize(); return s ? { cols: Math.max(8, s.cols), rows: Math.max(3, s.rows) } : { cols: 80, rows: 24 }; },
       draw: m => N.guiDraw(JSON.stringify({
         ...withWidths(m),
@@ -56,6 +85,15 @@ function screen(): EdGuiScreen {
         },
       })),
       bell: () => N.guiAction('bell'),
+    },
+    bindScaleKeys,
+    restoreFont(host) {
+      storage = host.storage;
+      if (launch?.fontOverride) return;
+      const configured = parseFloat(host.page.getVar('text-size'));
+      if (Number.isFinite(configured)) { baseline = set(fontPixels(configured)); return; }
+      const saved = parseFloat(storage.get(FONT_SIZE_KEY) ?? '');
+      if (Number.isFinite(saved)) set(fontPixels(saved));
     },
     theme: () => { const s = N.guiSize(); return s && s.theme ? s.theme : null; },
     clipboard: s => N.guiAction('clipboard', s),
@@ -81,6 +119,9 @@ function handle(json: string, frame: EdFrame, on: { close(): void; drop(path: st
   switch (ev.type) {
     case 'key': { const k = Ed.keyName(keydown(ev)); if (k) D.input(frame, { type: 'key', key: k }); return; }
     case 'text': for (const ch of String(ev.text || '')) D.input(frame, { type: 'key', key: charKey(ch) }); return;
+    case 'zoom':
+      for (let i = 0; i < Math.abs(ev.steps); i++) D.input(frame, { type: 'key', key: ev.steps > 0 ? 'C-+' : 'C--' });
+      return;
     case 'close': on.close(); return;
     case 'drop': on.drop(String(ev.path)); return;
     default: D.input(frame, ev);

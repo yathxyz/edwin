@@ -521,20 +521,24 @@ fn edwind(
 }
 
 /* ---------- the window (DT2): through the bridge, so this file needs no graphics library ---------- */
-/// {cols, rows, theme} of the open window, or null when the program runs in a terminal.
+/// Grid, theme and launch font of the open window, or null when the program runs in a terminal.
 fn gui_size(
     scope: &mut v8::HandleScope,
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let size = bridge::with(|b| b.open.then(|| (b.cols, b.rows, b.theme.clone())));
+    let size = bridge::with(|b| b.open.then(|| (b.cols, b.rows, b.theme.clone(), b.font_px, b.font_override)));
     match size {
-        Some((cols, rows, theme)) => {
+        Some((cols, rows, theme, font_px, font_override)) => {
             let o = v8::Object::new(scope);
             let c = v8::Integer::new_from_unsigned(scope, cols).into();
             set(scope, o, "cols", c);
             let r = v8::Integer::new_from_unsigned(scope, rows).into();
             set(scope, o, "rows", r);
+            let px = v8::Number::new(scope, f64::from(font_px)).into();
+            set(scope, o, "fontPx", px);
+            let forced = v8::Boolean::new(scope, font_override).into();
+            set(scope, o, "fontOverride", forced);
             if let Some(t) = theme {
                 let t = v8::String::new(scope, &t).unwrap().into();
                 set(scope, o, "theme", t);
