@@ -3,16 +3,18 @@
    The frame is the same model frame (display.ts); its backend hands each model to the window (__n.guiDraw,
    drawn by native/src/gui). The window's events come back as JSON (__native.gui): keys arrive as the
    browser's keydown does, key and code and modifiers, and are named by the core's own Ed.keyName, so a key means
-   in the window what it means on the page; text from an input method arrives whole; mouse, focus, paste and
-   resize are display.ts's input events already. */
+   in the window what it means on the page; text from an input method arrives whole; mouse, focus and resize
+   are display.ts's input events already. Clipboard replies resolve pending reads without touching input. */
 (function () {
 'use strict';
 const N = globalThis.__n;
 /* What the window sends (native/src/gui), as JSON: a keydown, an input method's text, the close button, a
    dropped file, or a display event. */
 type GuiWindowEvent = ({ type: 'key' } & Parameters<EdGuiApi['keydown']>[0]) | { type: 'text'; text?: unknown } | { type: 'close' } | { type: 'drop'; path?: unknown }
-  | { type: 'clipboard-invalid' }
-  | Exclude<EdDisplayEvent, { type: 'key' }>;
+  | { type: 'clipboard'; id: number; text: string | null; replaced?: boolean }
+  | { type: 'zoom'; steps: number }
+  | (Extract<EdDisplayEvent, { type: 'mouse' | 'resize' }> & { grid: number })
+  | Exclude<EdDisplayEvent, { type: 'key' | 'mouse' | 'resize' }>;
 
 /* Each segment's character widths as display.ts counts them (charWidth), so the window lays characters out as the
    model did; a segment of characters below U+0300 needs none (each takes one cell). */
@@ -41,11 +43,64 @@ function duration(name: string, fallback: number) {
   return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? Math.min(1000, n) : fallback;
 }
 
+/* The native worker resolves each request after it has finished or reaped its reader. */
+let clipboardId = 0;
+const clipboardReads = new Map<number, (text: string | null) => void>();
+const clipboard: EdDisplayClipboard = {
+  read: selection => {
+    const { promise, resolve } = Promise.withResolvers<string | null>();
+    const id = ++clipboardId;
+    const finish = (text: string | null) => { clipboardReads.delete(id); resolve(text); };
+    clipboardReads.set(id, finish);
+    try { N.guiAction(`${selection}-read`, String(id)); } catch (e) { finish(null); }
+    return promise;
+  },
+  write: (selection, text) => N.guiAction(selection, text),
+};
+
+const FONT_SIZE_KEY = 'edwin:gui-font-size';
+function fontPixels(px: number) { return Math.max(6, Math.min(72, px)); }
+
+function bindScaleKeys() {
+  const { Ed, L } = globalThis, map = L.get('global-map') as EdKeymap;
+  for (const key of ['C-=', 'C-+', 'C--', 'C-0']) {
+    if (Ed.lookupIn(map, [key]) === undefined) Ed.defineKey(map, key, L.intern('text-scale-adjust'));
+  }
+}
+
 function screen(): EdGuiScreen {
+  const launch = N.guiSize();
+  let requested = launch?.fontPx ?? 14, baseline = requested, storage: EdHostStorage | undefined;
+  let echoTimer: number | undefined;
+  const fitting = (px: number) => Math.min(px, N.guiSize()?.maxFontPx ?? 72);
+  const set = (px: number) => {
+    if (px !== requested) {
+      N.guiAction('font-size', String(px));
+      requested = px;
+    }
+  };
   return {
     backend: {
       tty: false, gui: true,
-      size: () => { const s = N.guiSize(); return s ? { cols: Math.max(8, s.cols), rows: Math.max(3, s.rows) } : { cols: 80, rows: 24 }; },
+      clipboard: { ...clipboard, primary: launch?.primarySelection === true },
+      fontScale: {
+        get current() { return fitting(requested); },
+        get baseline() { return baseline; },
+        set(px, frame) {
+          if (!Number.isNaN(px)) {
+            set(fitting(fontPixels(px)));
+            storage?.set(FONT_SIZE_KEY, String(requested));
+          }
+          const Ed = globalThis.Ed, notice = `Text size: ${+fitting(requested).toFixed(2)} px`;
+          Ed.withFrame(frame, () => Ed.message(notice));
+          Ed.scheduleRender();
+          clearTimeout(echoTimer);
+          echoTimer = setTimeout(() => {
+            if (frame.echo === notice) { frame.echo = ''; Ed.scheduleRender(); }
+          }, 1500);
+        },
+      },
+      size: () => { const s = N.guiSize(); return s ? { cols: s.cols, rows: s.rows } : { cols: 80, rows: 24 }; },
       // The renderer consumes UTF-8 JSON; keep surrogateescape in editor state, not in drawn text.
       draw: m => N.guiDraw(JSON.stringify({
         ...withWidths(m),
@@ -59,8 +114,16 @@ function screen(): EdGuiScreen {
       }, (_key, value) => typeof value === 'string' ? value.toWellFormed() : value)),
       bell: () => N.guiAction('bell'),
     },
+    bindScaleKeys,
+    restoreFont(host) {
+      storage = host.storage;
+      if (launch?.fontOverride) return;
+      const configured = parseFloat(host.page.getVar('text-size'));
+      if (Number.isFinite(configured)) { baseline = fontPixels(configured); set(baseline); return; }
+      const saved = parseFloat(storage.get(FONT_SIZE_KEY) ?? '');
+      if (Number.isFinite(saved)) set(fontPixels(saved));
+    },
     theme: () => { const s = N.guiSize(); return s && s.theme ? s.theme : null; },
-    clipboard: s => N.guiAction('clipboard', s),
     iconify: () => N.guiAction('iconify'),
   };
 }
@@ -82,16 +145,43 @@ function handle(json: string, frame: EdFrame, on: { close(): void; drop(path: st
   try { ev = JSON.parse(json); } catch (e) { return; }
   const Ed = globalThis.Ed, D = Ed.display;
   switch (ev.type) {
-    case 'key': { const k = Ed.keyName(keydown(ev)); if (k) D.input(frame, { type: 'key', key: k }); return; }
-    case 'text': for (const ch of String(ev.text || '')) D.input(frame, { type: 'key', key: charKey(ch) }); return;
-    case 'close': on.close(); return;
-    case 'drop': on.drop(Array.isArray(ev.path) ? ev.path.map(unit => String.fromCharCode(unit)).join('') : String(ev.path)); return;
-    case 'clipboard-invalid':
-      if (!clipboardWarned) {
-        clipboardWarned = true;
-        Ed.message('Clipboard text could not be decoded; nothing pasted');
-      }
+    case 'key': {
+      const e = keydown(ev);
+      const paste = e.shiftKey && !e.altKey && !e.metaKey
+        && (e.ctrlKey ? e.code === 'KeyV' : e.key === 'Insert');
+      const zoom = e.ctrlKey && !e.altKey && !e.metaKey && /^[=+\-0]$/.test(e.key);
+      const k = paste ? '<cmd:system-clipboard-yank>' : zoom ? `C-${e.key}` : Ed.keyName(e);
+      if (k) D.input(frame, { type: 'key', key: k });
       return;
+    }
+    case 'text': for (const ch of String(ev.text || '')) D.input(frame, { type: 'key', key: charKey(ch) }); return;
+    case 'zoom': {
+      const font = frame.backend?.fontScale;
+      if (font) font.set(font.current + ev.steps, frame);
+      return;
+    }
+    case 'resize':
+      if (ev.grid !== N.guiSize()?.grid) return;
+      // Native mouse coordinates use the new metrics before the next scheduled frame.
+      frame._rkey = null;
+      Ed.renderFrame(frame);
+      return;
+    case 'mouse':
+      if (ev.grid === N.guiSize()?.grid) D.input(frame, ev);
+      return;
+    case 'clipboard': {
+      const finish = clipboardReads.get(ev.id);
+      if (!finish) return;
+      if (ev.replaced && !clipboardWarned) {
+        clipboardWarned = true;
+        Ed.withFrame(frame, () => Ed.message('Clipboard text contained invalid Unicode; replaced malformed input'));
+        Ed.scheduleRender();
+      }
+      finish(typeof ev.text === 'string' ? ev.text : null);
+      return;
+    }
+    case 'close': D.cancelClipboard(frame); on.close(); return;
+    case 'drop': on.drop(Array.isArray(ev.path) ? ev.path.map(unit => String.fromCharCode(unit)).join('') : String(ev.path)); return;
     default: D.input(frame, ev);
   }
 }

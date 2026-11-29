@@ -1000,7 +1000,7 @@ interface EdFrame extends EdFrameState, SchemeForeign {
   _rkey?: string | null;
   _fadeTimer?: number;
   _layout?: unknown;
-  _mouse?: { from: number | null; win: EdWindow | null };
+  _mouse?: { from: number | null; win: EdWindow | null; dragged: boolean };
   /* the font size text-scale steps from (editor-prims.ts), the point last reported (sync.ts) */
   baseFontSize?: number;
   _lastPoint?: string;
@@ -1076,6 +1076,7 @@ interface EdQueuedKey {
   k: string;
   real: boolean;
   noRecord?: boolean;
+  clipboard?: EdQueuedClipboardCommand;
 }
 /* The lexer's character classes (Ed.C). */
 interface EdLexClasses {
@@ -1526,6 +1527,7 @@ interface EdApi {
   otherBuffer(): EdBuffer;
   checkRO(b: EdBuffer): void;
   insertText(b: EdBuffer, s: string): void;
+  yankText(s: string): void;
   deleteText(b: EdBuffer, s: number, e: number): string;
   replaceText(b: EdBuffer, s: number, e: number, str: string): void;
   resetLocalText(b: EdBuffer, rope: Rope): void;
@@ -1578,6 +1580,7 @@ interface EdApi {
   QUIET: SchemeSym;
   /* set by pool.ts too (C-g cancels the awaited jobs) */
   feedKey(k: string): void;
+  feedClipboardCommand(command: EdQueuedClipboardCommand): void;
   unreadKeys(keys: string[], real?: boolean): void;
   flushReplay(): void;
   nextKey(opts?: { sentinel?: boolean }): Promise<string>;
@@ -2050,6 +2053,19 @@ interface EdPrimsApi {
 
 /* ---------- display: model frames (display.ts) ---------- */
 
+type EdClipboardSelection = 'clipboard' | 'primary';
+interface EdQueuedClipboardCommand {
+  name: 'primary-yank' | 'system-clipboard-yank';
+  valid(): boolean;
+  run(): Promise<void>;
+}
+interface EdDisplayClipboard {
+  /* Without a separate primary selection, Evil's * aliases + and mouse does not use primary. */
+  primary?: boolean;
+  read(selection: EdClipboardSelection): Promise<string | null>;
+  write(selection: EdClipboardSelection, text: string): void;
+}
+
 /* A model frame's backend: a terminal (native main.ts), a window (native gui.ts), a test. */
 interface EdDisplayBackend {
   size(): { cols: number; rows: number } | null;
@@ -2058,6 +2074,8 @@ interface EdDisplayBackend {
   theme?: 'light' | 'dark' | null;
   tty?: boolean;
   gui?: boolean;
+  fontScale?: { readonly current: number; readonly baseline: number; set(px: number, frame: EdFrame): void };
+  clipboard?: EdDisplayClipboard;
 }
 /* A face: colours '#rrggbb'. */
 interface EdFace {
@@ -2148,6 +2166,9 @@ interface EdDisplayApi {
   redraw(f: EdFrame): void;
   setTheme(f: EdFrame, theme: string | null): void;
   input(f: EdFrame, ev: EdDisplayEvent): void;
+  readClipboard(selection: EdClipboardSelection): Promise<string | null>;
+  readClipboard<T>(selection: EdClipboardSelection, apply: (text: string | null) => T): Promise<T>;
+  cancelClipboard(f: EdFrame): void;
 }
 
 /* ---------- modules: the other files' exports ---------- */
@@ -2307,11 +2328,10 @@ interface EdNatives {
   client(): boolean;
   windows(): boolean;
   edwind(): [address: string, id: number] | null;
-  /* the window: its size and theme (null in a terminal), the model as JSON, an action, the clipboard */
-  guiSize(): { cols: number; rows: number; theme?: 'light' | 'dark' } | null;
+  /* the window: its size and theme (null in a terminal), the model as JSON, and actions */
+  guiSize(): { cols: number; rows: number; grid: number; theme?: 'light' | 'dark'; fontPx: number; fontOverride: boolean; maxFontPx: number; primarySelection: boolean } | null;
   guiDraw(json: string): void;
   guiAction(name: string, arg?: string): void;
-  guiClipboard(): string | null;
   workerCount(): number;
   workerCreate(source: string, receive: (data: unknown, error?: string) => void): number | null;
   workerPost(id: number, data: unknown, transfer?: unknown[]): void;
@@ -2381,9 +2401,10 @@ interface EdTermApi {
 }
 /* gui.ts: the window instead of the terminal (edwin --gui). */
 interface EdGuiScreen {
-  backend: EdDisplayBackend;
+  backend: EdDisplayBackend & { clipboard: EdDisplayClipboard };
+  restoreFont(host: EdHost): void;
+  bindScaleKeys(): void;
   theme(): 'light' | 'dark' | null;
-  clipboard(s: string): void;
   iconify(): void;
 }
 interface EdGuiApi {

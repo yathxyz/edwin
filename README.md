@@ -56,6 +56,8 @@ before opening a file. Missing or refused files get an empty buffer and a messag
 only reopen on the daemon recorded for that reference; an older daemon without bounded opens cannot
 load a new replica from a layout. Desktop clients restore notes through their attached daemon. Last
 sessions are separate for standalone Edwin and for each daemon endpoint.
+Native window zoom is a separate window preference: switching tabs or restoring a layout reflows
+it at the current zoom. Saved layouts do not change the window's text size.
 
 Restore asks before opening new paths outside the working directory, unusual daemon IDs, or any
 `/ssh:…` path, including paths in hidden histories. Answering no leaves the current layout in place.
@@ -130,8 +132,7 @@ refuses characters outside that encoding instead of replacing them.
 
 On Linux the desktop editor and the SSH file backend preserve non-UTF-8 path bytes. The Node
 daemon skips names its filesystem authorization cannot represent and notes the omission in listings.
-Malformed terminal paste and subprocess text are replaced with a notice; if the native GUI
-clipboard provider rejects text before handing over any bytes, Edwin reports that nothing was pasted.
+Malformed subprocess output and clipboard text are decoded with replacement and a notice.
 
 ## Editing files over SSH
 

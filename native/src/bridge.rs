@@ -4,10 +4,6 @@
 
 use std::cell::RefCell;
 
-/// Clipboard text declared by its owner but rejected by the platform text decoder.
-#[derive(Debug)]
-pub struct ClipboardEncodingError;
-
 #[derive(Default)]
 pub struct Bridge {
     /// A window is open (the program was started with --gui and the display answered).
@@ -15,14 +11,19 @@ pub struct Bridge {
     /// The window's size in character cells.
     pub cols: u32,
     pub rows: u32,
+    /// Revision of the grid used to convert native pointer coordinates to cells.
+    pub grid: u32,
     /// The desktop's theme when the window system says it ("dark" or "light").
     pub theme: Option<String>,
+    /// Logical font pixels at startup; an explicit EDWIN_FONT size overrides saved state and init.
+    pub font_px: f32,
+    pub font_override: bool,
+    pub max_font_px: f32,
+    pub primary_selection: bool,
     /// The last model drawn (JSON, as display.ts builds it) that the window has not taken yet.
     pub model: Option<String>,
-    /// Actions in the order asked: ("bell", ""), ("clipboard", text), ("iconify", ""), ("raise", "").
+    /// Window actions in request order, with one argument each.
     pub actions: Vec<(String, String)>,
-    /// Reads the system clipboard (set by the window, which owns the clipboard connection).
-    pub clipboard: Option<Box<dyn FnMut() -> Result<Option<String>, ClipboardEncodingError>>>,
 }
 
 thread_local! {
@@ -31,12 +32,4 @@ thread_local! {
 
 pub fn with<R>(f: impl FnOnce(&mut Bridge) -> R) -> R {
     BRIDGE.with(|b| f(&mut b.borrow_mut()))
-}
-
-/// The system clipboard's text, read without holding the bridge (the reader may take a while).
-pub fn clipboard_text() -> Result<Option<String>, ClipboardEncodingError> {
-    let Some(mut reader) = with(|b| b.clipboard.take()) else { return Ok(None) };
-    let text = reader();
-    with(|b| b.clipboard = Some(reader));
-    text
 }

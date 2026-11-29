@@ -36,6 +36,9 @@ static SNAPSHOT: &Aligned<[u8]> =
     &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/snapshot.bin")));
 
 fn main() {
+    #[cfg(feature = "gui")]
+    gui::run_clipboard_helper();
+
     // `edwin --daemon` (in the background) and `edwin --fg-daemon` start the user's edwind, as Emacs's do: through
     // edwin-daemon beside this program, which the package installs with edwind.
     if let Some(a) = std::env::args_os()
