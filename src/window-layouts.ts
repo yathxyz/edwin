@@ -5,28 +5,49 @@ const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L, host = Ed.host;
 const { CMD, signal, truthy } = L;
 L.defvar('layout-restore-last-session', false, 'Save the layout on exit and restore it on the next start without a file argument.');
 
-type BufferRef = { kind: 'file' | 'shared' | 'buffer'; name: string };
+type BufferRef = { kind: 'file' | 'buffer'; name: string } | { kind: 'shared'; name: string; source: string | null };
 type Node = { split: 'h' | 'v'; children: Node[] } | {
   buffer: BufferRef; point: number; start: number; hscroll: number; previous: BufferRef[];
 };
 interface Tab { name?: string; project?: string | null; selected: number; root: Node; history: BufferRef[] }
-interface Layout { version: 1; source?: string; selected: number; tabs: Tab[] }
+interface Layout { version: 1 | 2; source?: string; selected: number; tabs: Tab[] }
+interface DecodedLayout { layout: Layout; refs: Map<string, BufferRef> }
 const missing = new WeakMap<EdBuffer, BufferRef>();
-let source: string | undefined;
+let session: { source?: string; key: string; ready: boolean } | undefined;
+let startup: { decoded: DecodedLayout; resolve: () => void; reject: (e: unknown) => void } | undefined;
+const MAX_LAYOUT = 256 * 1024, MAX_FILE = 16 * 1024 * 1024, MAX_TOTAL = 64 * 1024 * 1024;
+const MAX_TABS = 32, MAX_WINDOWS = 128, MAX_DEPTH = 16, MAX_HISTORY = 20, MAX_REFS = 256;
+function connection() {
+  return session?.source ?? (host.kind === 'browser' && Ed.sync.started && typeof location !== 'undefined' ? location.origin : undefined);
+}
+function byteLength(s: string, limit = Infinity) {
+  let bytes = 0;
+  for (let i = 0; i < s.length && bytes <= limit; i++) {
+    const c = s.codePointAt(i)!;
+    bytes += c < 0x80 ? 1 : c < 0x800 ? 2 : c <= 0xffff ? 3 : 4;
+    if (c > 0xffff) i++;
+  }
+  return bytes;
+}
+function refKey(r: BufferRef) { return JSON.stringify([r.kind, r.name, r.kind === 'shared' ? r.source : null]); }
 const browserStore = () => host.pageStorage || host.storage;
 const dir = () => host.dirs && host.files?.tree ? host.dirs.state + '/layouts' : null;
 const prefix = 'edwin:layout:';
 const named = 'layout-';
 function get(key: string) {
   const root = dir();
-  return root ? host.files!.read(`${root}/${key}.json`) : browserStore().get(prefix + key);
+  return root ? host.files!.readRegular(`${root}/${key}.json`, MAX_LAYOUT) : browserStore().get(prefix + key);
 }
 function put(key: string, data: Layout) {
   const text = JSON.stringify(data, null, 2) + '\n', root = dir();
+  decode(text);
   if (root) {
     const files = host.files!;
-    if (!files.exists(root)) files.tree!.mkdir(root);
-    files.write(`${root}/${key}.json`, text);
+    const parent = root + (key.includes('/') ? '/' + key.slice(0, key.lastIndexOf('/')) : '');
+    if (!files.exists(parent)) files.tree!.mkdir(parent);
+    const file = `${root}/${key}.json`, entry = files.tree!.entry(file);
+    if (entry && entry.kind !== 'file') signal('file-error', 'Layout state is not a regular file');
+    files.write(file, text);
   } else if (!browserStore().set(prefix + key, text)) signal('file-error', 'Could not store the layout');
 }
 function names() {
@@ -47,7 +68,9 @@ function nameKey(name: SchemeValue) {
   return key;
 }
 function ref(b: EdBuffer): BufferRef {
-  return missing.get(b) || (b.shared ? { kind: 'shared', name: String(b.id) } : b.file ? { kind: 'file', name: b.file } : { kind: 'buffer', name: b.name });
+  if (b.shared) return { kind: 'shared', name: String(b.id), source: connection() ?? null };
+  if (b.file) return { kind: 'file', name: b.file };
+  return missing.get(b) ?? { kind: 'buffer', name: b.name };
 }
 function capture(): Layout {
   const f = E.frame || E.implicit;
@@ -65,63 +88,150 @@ function capture(): Layout {
       ? (typeof currentProject === 'string' && currentProject ? currentProject : null) : tab.project;
     return { name: tab.name, project, selected, root, history: tab.buffers.map(ref) };
   });
-  return { version: 1, source, selected: f.tabIndex, tabs };
+  return { version: 2, source: connection(), selected: f.tabIndex, tabs };
 }
 
-function decode(text: string): Layout {
-  const bad = () => signal('file-error', 'Invalid saved layout') as never;
-  const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
-  const offset = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
-  const buffer = (v: unknown): v is BufferRef => object(v) && (v.kind === 'file' || v.kind === 'shared' || v.kind === 'buffer') && typeof v.name === 'string' && v.name.length > 0;
-  const list = (v: unknown): v is BufferRef[] => Array.isArray(v) && v.every(buffer);
-  const layout: unknown = JSON.parse(text);
-  if (!object(layout) || layout.version !== 1 || (layout.source !== undefined && typeof layout.source !== 'string') ||
-      !Array.isArray(layout.tabs) || !offset(layout.selected) || layout.selected >= layout.tabs.length) return bad();
+function decode(text: string): DecodedLayout {
+  const bad = () => signal('file-error', 'Invalid or oversized saved layout') as never;
+  if (text.length > MAX_LAYOUT || byteLength(text, MAX_LAYOUT) > MAX_LAYOUT) return bad();
+  const shape = (v: unknown, keys: string[]): v is Record<string, unknown> =>
+    !!v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).every(k => keys.includes(k));
+  const string = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 4096 &&
+    !/[\x00-\x1f\x7f-\x9f]/.test(v) && v.isWellFormed();
+  const offset = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 0x40000000;
+  let layout: unknown;
+  try { layout = JSON.parse(text); } catch { return bad(); }
+  if (!shape(layout, ['version', 'source', 'selected', 'tabs']) || (layout.version !== 1 && layout.version !== 2) ||
+      (layout.source !== undefined && !string(layout.source)) || !Array.isArray(layout.tabs) || layout.tabs.length > MAX_TABS ||
+      !offset(layout.selected) || layout.selected >= layout.tabs.length) return bad();
+  const version = layout.version, source = layout.source;
+  const refs = new Map<string, BufferRef>();
+  const buffer = (v: unknown) => {
+    if (!shape(v, ['kind', 'name', 'source']) || !string(v.name)) return bad();
+    if (v.kind === 'shared') {
+      if (version === 1) {
+        if ('source' in v) return bad();
+        v.source = source ?? null;
+      } else if (v.source !== null && !string(v.source)) return bad();
+    } else if ((v.kind !== 'file' && v.kind !== 'buffer') || 'source' in v) return bad();
+    const r = v as BufferRef;
+    if (r.kind !== 'buffer') {
+      refs.set(refKey(r), r);
+      if (refs.size > MAX_REFS) return bad();
+    }
+  };
+  const list = (v: unknown) => {
+    if (!Array.isArray(v) || v.length > MAX_HISTORY) return bad();
+    for (const r of v) buffer(r);
+  };
+  let windows = 0;
   for (const t of layout.tabs) {
-    if (!object(t) || (t.name !== undefined && typeof t.name !== 'string') ||
-        (t.project != null && typeof t.project !== 'string') || !offset(t.selected) || !list(t.history)) return bad();
-    let leaves = 0;
-    const node = (v: unknown) => {
-      if (!object(v)) return bad();
-      if (v.split === 'h' || v.split === 'v') {
-        if (!Array.isArray(v.children) || v.children.length < 2) return bad();
-        for (const child of v.children) node(child);
+    if (!shape(t, ['name', 'project', 'selected', 'root', 'history']) || (t.name !== undefined && !string(t.name)) ||
+        (t.project != null && !string(t.project)) || !offset(t.selected)) return bad();
+    const first = windows;
+    const node = (v: unknown, depth: number) => {
+      if (depth > MAX_DEPTH) return bad();
+      if (shape(v, ['split', 'children']) && (v.split === 'h' || v.split === 'v')) {
+        if (!Array.isArray(v.children) || v.children.length < 2 || v.children.length > MAX_WINDOWS) return bad();
+        for (const child of v.children) node(child, depth + 1);
       } else {
-        if (!buffer(v.buffer) || !offset(v.point) || !offset(v.start) || !offset(v.hscroll) || !list(v.previous)) return bad();
-        leaves++;
+        if (!shape(v, ['buffer', 'point', 'start', 'hscroll', 'previous']) ||
+            !offset(v.point) || !offset(v.start) || !offset(v.hscroll) || ++windows > MAX_WINDOWS) return bad();
+        buffer(v.buffer);
+        list(v.previous);
       }
     };
-    node(t.root);
-    if (t.selected >= leaves) return bad();
+    node(t.root, 0);
+    if (t.selected >= windows - first) return bad();
+    list(t.history);
   }
-  return layout as unknown as Layout;
+  return { layout: layout as unknown as Layout, refs };
 }
 
-async function install(layout: Layout) {
-  const frame = E.frame || E.implicit, buffers = new Map<string, EdBuffer>(), warnings: string[] = [];
-  const empty = (name: string) => Ed.getBufferCreate(L.call('generate-new-buffer-name', [name]) as string);
+type Target = { kind: 'local' | 'shared' | 'unavailable'; name: string; reason?: string };
+function liveShared(id: string) {
+  const b = Ed.sync.buffers.get(id);
+  return b?.shared && (b.sver ?? -1) >= 0 ? b : null;
+}
+async function install({ layout, refs }: DecodedLayout) {
+  const frame = E.frame || E.implicit, original = frame.tab, source = connection(), files = host.files;
+  const checkFrame = () => {
+    if ((E.frame || E.implicit) !== frame || frame.tab !== original) signal('user-error', 'Tab or frame changed during layout restore');
+    Ed.tabs.requireIdle(frame);
+  };
+  checkFrame();
+  const targets = new Map<string, Target>(), unexpected = new Set<string>();
+  const cwd = files?.truename(files.cwd).replace(/\/$/, '');
+  for (const [key, r] of refs) {
+    if (r.kind === 'buffer') continue;
+    if (r.kind === 'shared' && (r.source === null || r.source !== source)) {
+      targets.set(key, { kind: 'unavailable', name: r.name, reason: 'unknown or different edwind connection' });
+      continue;
+    }
+    const path = r.kind === 'file' && files ? files.truename(r.name) : r.name;
+    const id = r.kind === 'shared' ? r.name : Ed.hooks.servedFileId?.(path) ?? null;
+    if (id !== null) {
+      targets.set(key, { kind: 'shared', name: id });
+      if (!liveShared(id) && /^(?:[~/\\]|[a-z]:|name:)|(?:^|[/\\])\.\.(?:[/\\]|$)/i.test(id)) unexpected.add(`edwind buffer ${JSON.stringify(id)}`);
+    } else {
+      targets.set(key, { kind: 'local', name: path });
+      if (files && !Ed.findLocalFile(path) && (!cwd || /^[a-z]:$/i.test(cwd) || !path.startsWith(cwd + '/') ||
+          r.name.split(/[/\\]/).includes('..'))) unexpected.add(JSON.stringify(path));
+    }
+  }
+  for (const name of unexpected) {
+    const answer = await Ed.readMini(`Layout requests ${name}. Open it? (yes or no) `, '');
+    checkFrame();
+    if (answer.trim() !== 'yes') signal('user-error', 'Layout not restored');
+  }
+
+  const buffers = new Map<string, EdBuffer>(), placeholders = new Map<string, EdBuffer>(), warnings: string[] = [];
+  for (const b of E.buffers) {
+    const r = missing.get(b);
+    if (r && !b.file) placeholders.set(refKey(r), b);
+  }
+  let budget = MAX_TOTAL;
   const reopen = async (r: BufferRef) => {
-    const key = JSON.stringify([r.kind, r.name]), seen = buffers.get(key);
+    const key = refKey(r), seen = buffers.get(key);
     if (seen) return seen;
+    checkFrame();
     let b: EdBuffer | null = null;
     let why = 'file does not exist';
+    const target = targets.get(key);
     const name = r.kind === 'file' ? Ed.fileLabel(r.name) : r.name;
     try {
-      if (r.kind === 'shared') {
-        if (layout.source && layout.source !== source) why = 'different edwind connection';
-        else if (Ed.sync.state !== 'online') why = 'edwind is not connected';
-        else b = await Ed.sync.open(r.name, { create: false });
-      } else if (r.kind === 'file') {
-        if (!host.files || host.files.exists(r.name)) b = Ed.openLocalFile(name);
-      } else {
+      if (!target) {
         const existing = Ed.getBuffer(name);
-        b = existing && !existing.file && !missing.has(existing) ? existing : empty(name);
+        b = existing && !existing.file && !missing.has(existing) ? existing : Ed.tabs.newGenerated(name);
+      } else if (target.kind === 'unavailable') why = target.reason!;
+      else if (target.kind === 'shared') {
+        b = liveShared(target.name);
+        if (!b) {
+          if (Ed.sync.state !== 'online') why = 'edwind is not connected';
+          else if (budget === 0) why = 'layout file read budget exhausted';
+          else {
+            b = await Ed.sync.open(target.name, { boundedBytes: Math.min(budget, MAX_FILE) });
+            if (b) budget = Math.max(0, budget - byteLength(b.text, budget));
+          }
+        }
+      } else {
+        b = Ed.openLocalFile(target.name, false, path => {
+          const limit = Math.min(budget, MAX_FILE);
+          if (!limit) throw new Error('layout file read budget exhausted');
+          const text = files ? files.readRegular(path, limit) : Ed.Store.get(path);
+          if (text !== null) {
+            const size = byteLength(text, limit);
+            if (size > limit) throw new Error('file exceeds the layout read limit');
+            budget -= size;
+          }
+          return text;
+        });
       }
-    } catch (e) { why = Ed.errorText(e); }
+    } catch (e) { why = e instanceof Error ? e.message : Ed.errorText(e); }
     if (!b) {
-      b = empty(`${name} [unavailable]`);
+      b = placeholders.get(key) ?? Ed.tabs.newGenerated(`${name} [unavailable]`);
       missing.set(b, r);
-      warnings.push(`${name}: ${why}; opened an empty buffer`);
+      warnings.push(`${name}: ${why}; ${b.modified ? 'kept the unsaved buffer' : 'opened an empty buffer'}`);
     }
     buffers.set(key, b);
     return b;
@@ -151,7 +261,11 @@ async function install(layout: Layout) {
     const wroot = await build(t.root);
     tabs.push({ wroot, sel: windows[t.selected], buffers: await reopenList(t.history), winHistory: [], winFuture: [], name: t.name, project: t.project });
   }
-  if (frame !== E.implicit && !E.frames.includes(frame as EdFrame)) return;
+  if (frame !== E.implicit && !E.frames.includes(frame as EdFrame)) {
+    Ed.tabs.collectGenerated();
+    return;
+  }
+  checkFrame();
   Ed.tabs.replace(frame, tabs, layout.selected);
   if (warnings.length) Ed.withFrame(frame, () => Ed.message(warnings.join('; ')));
 }
@@ -166,29 +280,52 @@ CMD('layout-restore', async () => {
   if (!choices.length) signal('user-error', 'No saved layouts');
   return [await Ed.readMini('Restore layout: ', '', () => choices, { kind: 'layout', require: true })];
 }, 'NAME', 'Restore a saved layout by name, replacing this frame’s tabs.', async ([name]: SchemeValue[]) => {
+  Ed.tabs.requireIdle(E.frame || E.implicit);
   const text = get(nameKey(name));
   if (text === null) return signal('user-error', `No layout named ${name}`);
   await install(decode(text));
   return false;
 });
 
-async function start(connection?: string, restore = true) {
-  source = connection;
-  const key = connection ? 'session-edwind' : 'session-local';
-  let ready = false;
-  host.onSuspend(() => {
-    if (ready && truthy(L.get('layout-restore-last-session')) && (E.frame || E.implicit).wroot) put(key, capture());
+CMD('%layout-restore-startup', '', '', 'Restore the queued startup layout.', async () => {
+  const request = startup;
+  startup = undefined;
+  if (!request) return false;
+  try { await install(request.decoded); request.resolve(); }
+  catch (e) { request.reject(e); }
+  return false;
+});
+
+/* Reversible, case-insensitive-filesystem-safe key. Chunks keep each path component short. */
+function sessionKey(source?: string) {
+  if (!source) return 'session-local';
+  let hex = '';
+  for (const byte of new TextEncoder().encode(source)) hex += byte.toString(16).padStart(2, '0');
+  return `sessions/${hex.match(/.{1,96}/g)!.join('/')}/session`;
+}
+async function start(source?: string, restore = true) {
+  const active = { source, key: sessionKey(source), ready: false };
+  if (!session) host.onSuspend(() => {
+    if (session?.ready && truthy(L.get('layout-restore-last-session')) && (E.frame || E.implicit).wroot) put(session.key, capture());
   });
+  session = active;
+
   try {
     if (restore && truthy(L.get('layout-restore-last-session'))) {
-      const text = get(key);
+      const text = get(active.key) ?? (source ? get('session-edwind') : null);
       if (text !== null) {
-        const layout = decode(text);
-        if (layout.source === source) await install(layout);
+        const decoded = decode(text);
+        if (decoded.layout.source === source) {
+          const { promise, resolve, reject } = Promise.withResolvers<void>();
+          startup = { decoded, resolve, reject };
+          // Own the command queue while asking for paths, just as interactive restore does.
+          Ed.unreadKeys(['<cmd:%layout-restore-startup>']);
+          await promise;
+        }
       }
     }
   } catch (e) { Ed.message(`Cannot restore last session: ${Ed.errorText(e)}`); Ed.scheduleRender(); }
-  finally { ready = true; }
+  finally { active.ready = true; }
 }
 Ed.layouts = { start };
 })();

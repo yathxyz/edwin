@@ -7,7 +7,8 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { ProtoError, CHUNK } from './proto.mts';
 import { PathError, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
-import { readText, saveAtomic, writeAtomic, fsyncDir, sha256, diskState, FileError, BIG } from './files.mts';
+import { readText, readRegularText, saveAtomic, writeAtomic, fsyncDir, sha256, diskState, FileError, BIG } from './files.mts';
+import { checkProtected } from './agent-files.mts';
 import { Journal, readJournal, healTail, header as journalHeader, Index, randomId, jidPath, SNAP_NEW } from './journal.mts';
 import { Sequencer } from './sequencer.mts';
 import { Watcher, diffOps, merge3 } from './watch.mts';
@@ -138,7 +139,7 @@ export interface BuffersInit { Ed: Edwin; auth: Authority; stateDir: string; log
 export interface CreateInit { id: string; jid: string; name: string; file: string | null; text: string; eol?: Eol; special?: boolean }
 /* buffer-list (§13.1). */
 export interface BufferListEntry { id: string; name: string; mode: string; modified: boolean; readOnly: string | false; ver: number; file: string | null; writers: By[] }
-export interface OpenOptions { rid?: string; since?: number; create?: boolean }
+export interface OpenOptions { rid?: string; since?: number; create?: boolean; boundedBytes?: number }
 export interface VisitInfo { buf: string; readOnly: string | false }
 export interface RenameResult { ok: true; src: string; dst: string; from: string; to: string; dir?: true }
 export interface UndoResult { ver: number; partial: boolean; of: string | number; by: By }
@@ -311,12 +312,15 @@ export class Buffers {
   writeSaved(sb: SBuf): void { writeAtomic(jidPath(this.stateDir, sb.jid, '.saved'), sb.savedText); }
 
   /* Find or load the buffer for ID; CREATE makes a missing file buffer. Throws ProtoError. */
-  resolve(id: string, create?: boolean): SBuf | Moved {
+  resolve(id: string, create?: boolean, boundedBytes?: number): SBuf | Moved {
     const existing = this.byId.get(id);
     if (existing) return existing;
     /* A renamed file's old id names where it went, unless a file is at the old path again. */
     const to = this.movedTo(id);
-    if (to && !this.fileExists(id)) return { moved: to };
+    if (to && !this.fileExists(id)) {
+      if (boundedBytes !== undefined) throw new ProtoError('no_buffer', `file moved to ${to}; visit it explicitly`);
+      return { moved: to };
+    }
     /* A new note under a directory that does not exist yet (R6.1 relative ids only): the directories are made
        inside notesDir with the walk notes-append uses; elsewhere a missing directory stays no_buffer. */
     if (create && windows && typeof id === 'string' && !id.startsWith('name:')) {
@@ -359,7 +363,11 @@ export class Buffers {
       return nb;
     }
     let r: TextFile;
-    try { r = this.auth.agent ? this.auth.agent.readText(p.real) : readText(p.real); } catch (e) { if (e instanceof FileError || e instanceof PathError) throw new ProtoError(e.code, e.message); throw e; }
+    try {
+      const agent = this.auth.agent;
+      r = boundedBytes === undefined ? (agent ? agent.readText(p.real) : readText(p.real))
+        : readRegularText(p.real, boundedBytes, agent && (fd => checkProtected(agent.exclusions, p.real, fd)));
+    } catch (e) { if (e instanceof FileError || e instanceof PathError) throw new ProtoError(e.code, e.message); throw e; }
     const nb = this.create({ id: canon, jid: randomId(), name: path.basename(p.real), file: p.real, text: r.text, eol: r.eol });
     nb.disk = diskState(r.stat);
     if (r.big) { nb.big = true; nb.readOnly = `file larger than ${BIG >> 20} MiB: read-only`; nb.ed.readOnly = true; }
@@ -371,10 +379,11 @@ export class Buffers {
   }
 
   /* ---------- open / close (§7.3) ---------- */
-  async open(client: Client, msg: { buf: string }, { rid, since, create }: OpenOptions): Promise<void> {
-    const r = this.resolve(msg.buf, create);
+  async open(client: Client, msg: { buf: string }, { rid, since, create, boundedBytes }: OpenOptions): Promise<void> {
+    const r = this.resolve(msg.buf, create, boundedBytes);
     if ((r as Moved).moved) { client.send({ t: 'moved', buf: msg.buf, to: (r as Moved).moved }); return; }
     const sb = r as SBuf;
+    if (boundedBytes !== undefined && Buffer.byteLength(sb.text) > boundedBytes) throw new ProtoError('refused_path', 'Buffer exceeds the layout read limit');
     /* A resume can send a replay ack. Wait for the newest batch before publishing the buffer;
        on failure the sequencer rolls the group back before this continuation runs. */
     for (let pending; (pending = sb.hist.at(-1)?.pending);) {

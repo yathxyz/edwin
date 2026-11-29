@@ -1422,7 +1422,7 @@ interface EdHooks {
   serverCommand?: ((name: string, f?: SchemeProcedure) => unknown) | null;
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
   evalServer?: ((text: string, opts?: { insert?: 'inline' | 'line' | null; buf?: EdBuffer; done?: string }) => boolean) | null;
-  visit?: ((name: string) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
+  visit?: ((name: string, display?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
   saveShared?: ((b: EdBuffer) => boolean) | null;
   revertShared?: ((b: EdBuffer) => unknown) | null;
   killShared?: ((b: EdBuffer) => unknown) | null;
@@ -1659,7 +1659,7 @@ interface EdApi {
   loadUserInit(): string | null;
   setLeaderKey(name: string): string;
   fileLabel(name: string): string;
-  visit(name: string): EdBuffer | null | Promise<EdBuffer | null | false>;
+  visit(name: string, display?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
   servedName(id: string): string;
   symProp(sym: SchemeValue, name: string): SchemeValue;
   adviceOf(name: string): { how: string; fn: SchemeValue; name: string | null | undefined }[];
@@ -1702,7 +1702,7 @@ interface EdSyncApi {
   calls: Map<unknown, unknown>;
   spinning: number;
   start(opts?: { transport?: () => EdTransport; device?: string; cid?: string }): void;
-  open(id: string, opts?: { create?: boolean }): Promise<EdBuffer | null>;
+  open(id: string, opts?: { create?: boolean; boundedBytes?: number }): Promise<EdBuffer | null>;
   close(id: string): unknown;
   shutdown(): void;
   call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown }): Promise<EdServerReply>;
@@ -1762,6 +1762,8 @@ interface EdHostTree {
 }
 interface EdHostFiles {
   read(name: string): string | null;
+  /* Read at most maxBytes of UTF-8 from a regular file. Null only when missing; the final path must not be a link. */
+  readRegular(name: string, maxBytes: number): string | null;
   write(name: string, text: string): void;
   remove(name: string): void;
   list(): string[];
@@ -2211,6 +2213,7 @@ interface EdNatives {
   cwd(): string;
   now(): number;
   readFile(path: string): string | null;
+  readRegularFile(path: string, maxBytes: number): string | null;
   writeFile(path: string, text: string): void;
   appendFile(path: string, text: string): void;
   stat(path: string): { dir: boolean; size: number; mtime: number; mode: number } | null;

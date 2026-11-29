@@ -397,14 +397,16 @@ async function start() {
        remote edwind's notes directory is on its machine: compared as written. */
     const root = notesRoot = !dir ? '' : remote ? dir.replace(/\/$/, '') : H.truename(dir).replace(/\/$/, '');
     /* Notes go through edwind; every other file is this program's own. */
-    const hook = (name: string) => {
-      const n = String(name), abs = remote ? n : H.truename(n);
-      /* edwind names a note by its path under the notes directory. */
-      if (root && abs.startsWith(root + '/')) return served!(abs.slice(root.length + 1));
-      return visitHere(name);
+    const servedFileId = (name: string) => {
+      const abs = remote ? name : H.truename(name);
+      return root && abs.startsWith(root + '/') ? abs.slice(root.length + 1) : null;
     };
-    visitHere = (name: string) => { Ed.hooks.visit = null; try { return Ed.visit(name); } finally { Ed.hooks.visit = hook; } };
-    Ed.hooks.visit = hook;
+    visitHere = name => Ed.openLocalFile(name, true);
+    Ed.hooks.visit = (name, display = true) => {
+      const id = servedFileId(name);
+      return id === null ? Ed.openLocalFile(name, display) : served!(id, display);
+    };
+    Ed.hooks.servedFileId = servedFileId;
     /* Dired likewise: the notes directory and what is under it are listed and changed by edwind. */
     Ed.hooks.servedPath = (p: string) => { const abs = remote ? p : H.truename(p); return !!root && (abs === root || abs.startsWith(root + '/')); };
   } else {

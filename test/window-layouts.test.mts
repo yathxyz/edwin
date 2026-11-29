@@ -151,7 +151,7 @@ test('named restore keeps topology, file points, scroll and selection; missing f
   const tiny = draw();
   assert.equal(tiny.windows.length, 1);
   assert.equal(tiny.windows[0].id, E.sel.id);
-  assert.ok(tiny.windows[0].y > 0 && tiny.windows[0].y + tiny.windows[0].h < tiny.rows);
+  assert.deepEqual([tiny.windows[0].y, tiny.windows[0].h], [0, 2]);
   size.cols = 80; size.rows = 20;
   assert.deepEqual(draw().windows.map((w: { id: number }) => w.id), original.map((w: { id: number }) => w.id));
 });
@@ -170,4 +170,200 @@ test('last session is opt-in and restores on an empty start', async t => {
   assert.equal(Ed.tabs.items(frame).length, 0, 'an explicit file launch does not replace its frame');
   await Ed.layouts.start();
   assert.equal(Ed.tabs.items(frame).find((i: Edwin) => i.selected).label, 'Previous session');
+});
+
+test('normal Evil and Emacs quit protect a draft in a closed tab', async t => {
+  const { frame } = modelFrame();
+  const prev = Ed.hooks.killEmacs, exits: number[] = [];
+  Ed.hooks.killEmacs = (code: number) => exits.push(code);
+  await call('tab-new');
+  const draft = E.current;
+  t.after(() => { Ed.hooks.killEmacs = prev; call('kill-buffer', draft); frame.destroy(); });
+  ev('(evil-insert-state)');
+  await type('unwritten draft'); await keys('ESC');
+  await call('tab-close');
+  assert.equal(draft.file, null);
+  assert.equal(draft.text, 'unwritten draft');
+  ev('(evil-normal-state)');
+  await ex('q');
+  assert.match(E.echo, /No write since last change for buffer/);
+  assert.deepEqual(exits, []);
+
+  ev('(evil-emacs-state)');
+  await keys('C-x C-c');
+  assert.match(E.mini.prompt, /Modified buffers exist; exit anyway/);
+  await type('no'); await keys('RET');
+  assert.deepEqual(exits, []);
+  await keys('C-x C-c'); await type('yes'); await keys('RET');
+  assert.deepEqual(exits, [0]);
+});
+
+test('a file or grep minibuffer cannot switch tabs or replace its window tree', async t => {
+  const { frame } = modelFrame();
+  const a = Ed.getBufferCreate('prompt-tab-a'), b = Ed.getBufferCreate('prompt-tab-b');
+  a.text = 'A'; b.text = 'B';
+  t.after(() => { frame.destroy(); call('kill-buffer', a); call('kill-buffer', b); });
+  Ed.setWindowBuffer(a);
+  await call('tab-new');
+  Ed.setWindowBuffer(b);
+  await call('layout-save', 'prompt-tabs');
+  await call('tab-select', 1);
+  const win = E.sel;
+  ev('(evil-emacs-state)');
+  await keys('C-x C-f');
+  await keys('C-x t o');
+  await assert.rejects(call('layout-restore', 'prompt-tabs'), /Finish or cancel the minibuffer/);
+  assert.equal(E.sel, win);
+  assert.equal(E.current, E.minibuf);
+  await keys('C-g'); await type('x');
+  assert.equal(E.win, a);
+  assert.equal(a.text, 'Ax');
+  assert.equal(b.text, 'B');
+
+  Ed.Store.set('prompt-grep-target.txt', 'layout-grep-unique\n');
+  await keys('M-x'); await type('project-find-regexp'); await keys('RET');
+  await type('layout-grep-unique'); await keys('RET');
+  assert.match(E.mini.prompt, /^Match:/);
+  await keys('C-x t o');
+  await keys('RET');
+  assert.equal(E.sel, win);
+  assert.equal(E.current.name, 'prompt-grep-target.txt');
+  await call('tab-next');
+  assert.equal(E.current, b);
+});
+
+test('a layout prefers the dirty live local file after it was removed from disk', async t => {
+  const { frame } = modelFrame();
+  const file = 'unlinked-live.txt';
+  Ed.Store.set(file, 'disk version');
+  const b = await Ed.visit(file);
+  t.after(() => { frame.destroy(); call('kill-buffer', b); });
+  await call('layout-save', 'dirty-unlinked');
+  b.pt = 0; Ed.insertText(b, 'unsaved ');
+  Ed.Store.del(file);
+  Ed.setWindowBuffer(scratch);
+  await call('layout-restore', 'dirty-unlinked');
+  assert.equal(E.current, b);
+  assert.equal(E.current.text, 'unsaved disk version');
+  assert.equal(E.current.modified, true);
+});
+
+const fileRef = (name: string) => ({ kind: 'file', name });
+const leaf = (name: string) => ({ buffer: fileRef(name), point: 0, start: 0, hscroll: 0, previous: [] });
+const tab = (root: object, history: object[] = []) => ({ selected: 0, history, root });
+const saved = (name: string, tabs: object[]) => {
+  host.storage.set(`edwin:layout:layout-${name}`, JSON.stringify({ version: 2, selected: 0, tabs }));
+};
+test('preflights even hidden history and asks about canonical targets outside the workspace', async t => {
+  const { frame } = modelFrame(), original = E.sel;
+  const reads: string[] = [];
+  const pathOf = (name: string) => name.startsWith('/') ? name : `/work/${name}`;
+  const truename = (name: string) => {
+    const path = pathOf(name);
+    return path === '/work/link.txt' ? '/outside/secret.txt' : path;
+  };
+  Ed.host.files = { cwd: '/work', resolve: pathOf, truename, label: pathOf,
+    readRegular: (path: string) => { reads.push(path); return 'fixture contents'; } };
+  t.after(() => { delete Ed.host.files; frame.destroy(); });
+  saved('hidden-path', [tab(leaf('/work/file.txt')), tab(leaf('/work/other.txt'), [fileRef('link.txt')])]);
+  const start = async () => { await keys('M-x'); await type('layout-restore'); await keys('RET'); await type('hidden-path'); await keys('RET'); };
+  await start();
+  assert.equal(E.mini.prompt, 'Layout requests "/outside/secret.txt". Open it? (yes or no) ');
+  assert.deepEqual(reads, [], 'all confirmations precede even the first tab’s read');
+  await type('no'); await keys('RET');
+  assert.equal(E.sel, original);
+  assert.deepEqual(reads, []);
+  await start(); await type('yes'); await keys('RET');
+  assert.deepEqual(reads, ['/work/file.txt', '/work/other.txt', '/outside/secret.txt']);
+  assert.equal(E.win.text, 'fixture contents');
+});
+
+test('invalid node shapes, indices and resource limits fail before opening any buffer', async t => {
+  const { frame } = modelFrame(), original = E.sel;
+  t.after(() => frame.destroy());
+  const first = 'validate-before-opening.txt';
+  Ed.Store.set(first, 'must never open');
+  const root = leaf('validate-invalid.txt');
+  let nested: object = root;
+  for (let i = 0; i < 17; i++) nested = { split: 'h', children: [root, nested] };
+  const bad = [
+    tab({ ...root, split: 'diagonal' }),
+    tab({ ...root, split: 'v', children: [root, root] }),
+    { ...tab(root), selected: 1 },
+    tab(nested),
+    tab({ split: 'v', children: Array(128).fill(root) }),
+    tab(root, Array(21).fill(fileRef('too-many-history.txt'))),
+  ];
+  for (const invalid of bad) {
+    saved('bad-layout', [tab(leaf(first)), invalid]);
+    await assert.rejects(call('layout-restore', 'bad-layout'), /Invalid or oversized/);
+  }
+  const body = JSON.stringify({ version: 2, selected: 0, tabs: [tab(leaf(first))] });
+  host.storage.set('edwin:layout:layout-bad-layout', body + ' '.repeat(256 * 1024));
+  await assert.rejects(call('layout-restore', 'bad-layout'), /Invalid or oversized/);
+  assert.equal(Ed.getBuffer(first), null);
+  assert.equal(E.sel, original);
+});
+
+test('foreign window handles cannot select, split, delete or replace the active tree', async t => {
+  const { frame } = modelFrame(), foreignFrame = modelFrame().frame;
+  t.after(() => { foreignFrame.destroy(); frame.destroy(); });
+  const foreignTab = Ed.splitWindow(null, 'below');
+  await call('tab-new');
+  const active = E.sel, b = E.win;
+  for (const w of [foreignTab, foreignFrame.sel]) {
+    assert.throws(() => call('select-window', w), /not in the active tab/);
+    assert.throws(() => call('set-window-buffer', w, b), /not in the active tab/);
+    assert.throws(() => Ed.splitWindow(w, 'right'), /not in the active tab/);
+    assert.throws(() => Ed.deleteWindow(w), /not in the active tab/);
+    assert.throws(() => Ed.deleteOtherWindows(w), /not in the active tab/);
+    assert.deepEqual(Ed.windowList(), [active]);
+    assert.equal(E.current, b);
+  }
+  await call('tab-previous');
+  assert.equal(Ed.windowList().length, 2);
+});
+
+test('each daemon keeps its own last session, even when another client exits later', async t => {
+  const { frame } = modelFrame();
+  t.after(async () => { frame.destroy(); ev('(set! layout-restore-last-session #f)'); await Ed.layouts.start(undefined, false); });
+  ev('(set! layout-restore-last-session #t)');
+  await Ed.layouts.start('/tmp/test-A.sock', false);
+  await call('tab-new'); await call('tab-rename', 'Daemon A');
+  host.suspend();
+  await Ed.layouts.start('/tmp/test-B.sock', false);
+  await call('tab-rename', 'Daemon B');
+  host.suspend();
+  await Ed.layouts.start('/tmp/test-A.sock');
+  assert.equal(Ed.tabs.items(frame).find((item: Edwin) => item.selected).label, 'Daemon A');
+  await Ed.layouts.start('/tmp/test-B.sock');
+  assert.equal(Ed.tabs.items(frame).find((item: Edwin) => item.selected).label, 'Daemon B');
+});
+
+test('generated buffers do not accumulate with file tabs, evicted empty tabs or repeated missing restores', async t => {
+  const { frame } = modelFrame();
+  t.after(() => frame.destroy());
+  const file = 'churn-open.txt';
+  Ed.Store.set(file, 'existing');
+  const before = new Set(E.buffers);
+  for (let i = 0; i < 22; i++) { await call('tab-new', file); await call('tab-close'); }
+  assert.deepEqual(E.buffers.filter((b: Edwin) => !before.has(b)).map((b: Edwin) => b.file), [file]);
+  await call('tab-new');
+  const dirty = E.current;
+  t.after(() => call('kill-buffer', dirty));
+  Ed.insertText(dirty, 'draft kept after eviction');
+  await call('tab-close');
+  let evicted: Edwin;
+  for (let i = 0; i < 21; i++) {
+    await call('tab-new'); if (!i) evicted = E.current;
+    await call('tab-close');
+  }
+  assert.equal(E.buffers.includes(evicted), false);
+  assert.equal(E.buffers.includes(dirty), true);
+  saved('churn-missing', [tab(leaf('churn-does-not-exist.txt'))]);
+  await call('layout-restore', 'churn-missing');
+  const placeholder = E.current, count = E.buffers.length;
+  for (let i = 0; i < 22; i++) await call('layout-restore', 'churn-missing');
+  assert.equal(E.current, placeholder);
+  assert.equal(E.buffers.length, count);
 });

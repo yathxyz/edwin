@@ -168,6 +168,63 @@ fn read_file(
     }
 }
 
+/// The byte limit is checked on the opened file and enforced even if its reported length is stale.
+fn read_regular_text(file: std::fs::File, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::other("not a regular file"));
+    }
+    let too_large = || Error::other(format!("file exceeds {max_bytes} bytes"));
+    let size = meta.len();
+    if size > max_bytes {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(usize::try_from(size).map_err(Error::other)?)
+        .map_err(Error::other)?;
+    let mut reader = file.take(max_bytes);
+    reader.read_to_end(&mut bytes)?;
+    if reader.limit() == 0 {
+        // Read at most one extra byte to distinguish an exact fit from an oversize file.
+        match reader.into_inner().read_exact(&mut [0]) {
+            Ok(()) => return Err(too_large()),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {}
+            Err(e) => return Err(e),
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| Error::other("not UTF-8 text"))
+}
+
+fn read_regular_file(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Ok(max) = v8::Local::<v8::Number>::try_from(args.get(1)) else {
+        return throw(scope, "invalid file byte limit");
+    };
+    let max = max.value();
+    if !(0.0..=9_007_199_254_740_991.0).contains(&max) || max.fract() != 0.0 {
+        return throw(scope, "invalid file byte limit");
+    }
+    let p = arg_str(scope, &args, 0);
+    let file = match sys::open_for_regular_read(&p) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            rv.set(v8::null(scope).into());
+            return;
+        }
+        Err(e) => return throw(scope, &sys_msg(&e)),
+    };
+    match read_regular_text(file, max as u64) {
+        Ok(text) => ret_str(scope, &mut rv, &text),
+        Err(e) => throw(scope, &sys_msg(&e)),
+    }
+}
+
 fn write_file(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -693,7 +750,7 @@ macro_rules! natives {
     ($m:ident) => {
         $m!(
             "load" load, "args" args, "print" print, "eprint" eprint, "env" env, "cwd" cwd, "now" now,
-            "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat, "realpath" realpath, "readDir" read_dir,
+            "readFile" read_file, "readRegularFile" read_regular_file, "writeFile" write_file, "appendFile" append_file, "stat" stat, "realpath" realpath, "readDir" read_dir,
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree, "removeDir" remove_dir, "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,

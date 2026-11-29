@@ -14,8 +14,13 @@ interface EdFrameState {
   readonly tab: EdTab;
 }
 interface EdTabItem { tab: EdTab; label: string; selected: boolean; modified: boolean }
+interface EdHooks {
+  servedFileId?: (path: string) => string | null;
+}
 interface EdApi {
-  openLocalFile(name: string): EdBuffer | null;
+  requireWindow(w: EdWindow): void;
+  openLocalFile(name: string, display: boolean, read?: (file: string) => string | null): EdBuffer | null;
+  findLocalFile(name: string): EdBuffer | null;
   tabs: {
     items(f: EdFrameState): EdTabItem[];
     dom(f: EdFrame): boolean;
@@ -23,6 +28,9 @@ interface EdApi {
     switchProject(root: string | null): boolean;
     frameSelected(old: EdFrameState, next: EdFrameState): void;
     replace(f: EdFrameState, tabs: EdTab[], selected: number): void;
+    requireIdle(f: EdFrameState): void;
+    newGenerated(name: string): EdBuffer;
+    collectGenerated(): void;
   };
   layouts: { start(source?: string, restore?: boolean): Promise<void> };
 }

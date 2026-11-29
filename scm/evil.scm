@@ -1074,8 +1074,8 @@ line-local finds.  With ARG, on when it is positive."
 
 (define (evil--quit-program force code)
   "End the program with exit status CODE, as Vim does on its last window.
-Unless FORCE, refuse while a buffer visiting a file has unsaved changes."
-  (let ((changed (modified-file-buffers)))
+Unless FORCE, refuse while any buffer has unsaved changes."
+  (let ((changed (modified-buffers)))
     (cond ((or force (null? changed)) (kill-emacs code))
           ((memq (current-buffer) changed)
            (user-error "E37: No write since last change (add ! to override)"))
@@ -1089,7 +1089,7 @@ It refuses to drop unsaved changes unless FORCE (:q!)."
   (interactive "<!>")
   (cond ((pair? (cdr (window-list))) (delete-window))
         ((can-kill-emacs?) (evil--quit-program force 0))
-        ((and (or (buffer-file-name) (brain-note-buffer?)) (buffer-modified?) (not force))
+        ((and (buffer-modified?) (not force))
          (user-error "E37: No write since last change (add ! to override)"))
         ((equal? (buffer-name) "*scratch*")
          (message "Edwin lives in this page; close the tab to leave"))
@@ -1152,7 +1152,7 @@ It refuses to drop unsaved changes unless FORCE (:q!)."
     (message "Saved ~a buffer~a" n (if (= n 1) "" "s"))))
 
 (evil-define-command (evil-quit-all force)
-  "End the program (:qa), refusing while files have unsaved changes unless
+  "End the program (:qa), refusing while buffers have unsaved changes unless
 FORCE (:qa!).  In a page, explain that Edwin cannot close it."
   #:no-repeat
   (interactive "<!>")

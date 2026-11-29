@@ -216,8 +216,15 @@ const selWin = () => (E.frame || E.implicit).sel;
 function allMinibufs() { return [E.implicit.minibuf, ...E.frames.map(f => f.minibuf)]; }
 /* Run FN with frame F as the one the accessors read (redisplay of a frame that is not selected). */
 function withFrame<T>(f: EdFrameState | null, fn: () => T): T { const save = rendering; rendering = f; try { return fn(); } finally { rendering = save; } }
+function requireWindow(w: EdWindow) {
+  let n: EdWindowNode = w;
+  while (n.parent && n.parent.children.includes(n)) n = n.parent;
+  if (n !== E.root) signal('user-error', 'Window is not in the active tab');
+}
 function selectWindow(w: EdWindow | null | undefined, keepPoint?: boolean) {
-  if (!w || w === E.sel) { if (w) E.current = E.mini ? E.minibuf : w.buffer; return; }
+  if (!w) return;
+  requireWindow(w);
+  if (w === E.sel) { E.current = E.mini ? E.minibuf : w.buffer; return; }
   if (E.sel && E.sel.buffer) { E.sel.pt = E.sel.buffer.pt; }
   E.sel = w;
   if (!keepPoint && w.buffer) w.buffer.pt = Math.min(w.pt, w.buffer.rope.length);
@@ -257,6 +264,7 @@ function replaceNode(oldNode: EdWindowNode, newNode: EdWindowNode) {
 function splitWindow(w: EdWindow | null, dir: string, size?: number) {
   // dir: 'below' or 'right'. The new window shows the same buffer and goes after W.
   w = w || E.sel!;
+  requireWindow(w);
   saveWinConfig();
   const nw = new Window(w.buffer); nw.pt = w.buffer.pt; nw.start = w.start;
   const axis = dir === 'right' ? 'h' : 'v';
@@ -267,6 +275,7 @@ function splitWindow(w: EdWindow | null, dir: string, size?: number) {
 }
 function deleteWindow(w: EdWindow | null) {
   w = w || E.sel!;
+  requireWindow(w);
   if (windowList().length === 1) signal('user-error', 'Attempt to delete the sole window');
   saveWinConfig();
   const p = w.parent!;
@@ -278,6 +287,7 @@ function deleteWindow(w: EdWindow | null) {
 }
 function deleteOtherWindows(w: EdWindow | null) {
   w = w || E.sel!;
+  requireWindow(w);
   if (windowList().length === 1) return;
   saveWinConfig();
   for (const x of windowList()) if (x !== w && x.el && x.el.parentNode) x.el.parentNode.removeChild(x.el);
@@ -462,6 +472,7 @@ function deleteFrame(f: EdFrame) {
     else { const s = E.implicit.sel; if (s && s.buffer) E.current = E.implicit.mini ? E.implicit.minibuf : s.buffer; }
   }
   if (!E.frames.length) E.headless = true;
+  Ed.tabs?.collectGenerated();
   frameEvent('blur', f);
   return true;
 }
@@ -2627,6 +2638,6 @@ globalThis.Ed = {
   miniCandidates, miniMove, miniInsert, markUsed, termRegex, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, undoStep, redoStep, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, matchSpans, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
-  runCallback,
+  runCallback, requireWindow,
 } satisfies Partial<EdApi> as unknown as EdApi;
 })();
