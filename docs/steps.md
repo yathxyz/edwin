@@ -8297,6 +8297,8 @@ tree-sitter grammars and highlighting included) covers it.
   - `the_snapshot_stays_within_its_size` (native/src/main.rs): the startup snapshot is capped at 8 MiB.
     It was 7,773,870 bytes before the main merge. The merged snapshot keeps the booted editor state but
     leaves V8 to compile function code on demand, instead of bundling its build-time function code.
+    Agent session, transcript and prompt installers are loaded for attached native frames only; standalone
+    startup does not put their code in the snapshot.
 - **Choices where the plan left one open:**
   - Org only, as the package's title says (below).
   - A block's own tree, not tree-sitter injections into a tree of the note: the bundle has no Org grammar.

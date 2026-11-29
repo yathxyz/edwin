@@ -14,7 +14,8 @@ const FILES = ['scheme', 'runtime', 'text', 'editor-core', 'editor-prims', 'evil
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'direct';
-for (const f of FILES) N.load(f);
+/* Agent installers only run in a served frame. Leave their source out of the standalone snapshot. */
+for (const f of FILES) if (globalThis.EdBootAttach || !f.startsWith('agent-')) N.load(f);
 const Ed = globalThis.Ed, L = globalThis.L;
 
 /* A terminal's settings, after the shipped Scheme and before the user's init.scm, which may change them:
