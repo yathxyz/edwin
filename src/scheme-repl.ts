@@ -64,8 +64,11 @@ function ensureRepl(): Repl {
   for (let n = 2; Ed.getBuffer(name); n++) name = `${NAME}<${n}>`;
   const b = Ed.getBufferCreate(name);
   Ed.switchMajorMode(b, MODE);
-  // This mode's annotated completion is explicit, so RET always reaches the REPL reader.
-  Ed.makeLocal(b, 'corfu-auto'); b.locals!.set('corfu-auto', false);
+  // RET is owned by the reader. Don't let a completion popup or an auto-inserted
+  // closing delimiter turn an unfinished input line into a complete submission.
+  for (const setting of ['corfu-auto', 'electric-pair-enabled']) {
+    Ed.makeLocal(b, setting); b.locals!.set(setting, false);
+  }
   const r = repl = { buf: b, start: 0, writing: false, job: null, historyIndex: -1, draft: '' };
   writePrompt(r);
   return r;

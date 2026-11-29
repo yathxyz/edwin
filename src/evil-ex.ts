@@ -335,7 +335,7 @@ function checkLines(t: EdText, lines: [number, number]): [number, number] {
 async function exExecute(line: string) {
   const s = line.replace(/^[\s:]+/, '');
   if (!s) return;
-  if (s[0] === '(') { L.call('%eval-scheme-in-frame', [s]); return; }
+  if (s[0] === '(') { await L.call('%eval-scheme-in-frame', [s]); return; }
   const b = cur(), t = b.rope;
   const r = parseRange(b, s);
   const command = s.slice(r.i).replace(/^\s+/, '');

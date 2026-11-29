@@ -170,12 +170,12 @@ interface Evaluation {
   output: string;
 }
 let running: Evaluation | null = null;
-function localEvaluate(req: EdSchemeRequest, environment?: SchemeEnvironment) {
+function localEvaluate(req: EdSchemeRequest, environment?: SchemeEnvironment, foreground = false) {
   const parent = running;
   if (parent && (!environment || !parent.pause)) return false;
   const ts = new S.ThreadState('interactive Scheme');
-  ts.canSuspend = !environment;
-  ts.liveEvaluation = !environment;
+  ts.canSuspend = !environment && !foreground;
+  ts.liveEvaluation = ts.canSuspend;
   if (ts.liveEvaluation && (req.step || S.needsStepper(req.text))) ts.stepper = S.createStepper(req.step ? 'into' : 'continue');
   const job: Evaluation = { req, ts, parent, gen: evaluateForms(), pause: null, cancelled: false, waiting: false, output: '' };
   function* evaluateForms(): SchemeGen {
@@ -188,6 +188,9 @@ function localEvaluate(req: EdSchemeRequest, environment?: SchemeEnvironment) {
       const forms = S.readAll(req.text, req.buf ? origin(req.buf, req.start ?? 0) : {});
       let value: SchemeValue = S.UNSPEC;
       for (const expr of forms) value = yield* S.evalInG(expr, environment);
+      const pending = value as unknown as Promise<SchemeValue>;
+      if (pending && typeof pending.then === 'function')
+        return (yield new S.Block(Promise.resolve(pending), 'the editor operation')) as SchemeValue;
       return value;
     } finally { unbindErr(); unbind(); }
   }
@@ -296,6 +299,8 @@ const dev: EdSchemeDevelopment = {
 };
 globalThis.EdSchemeDev = dev;
 function interruptKey() {
+  // A host operation may have asked the minibuffer a question of its own.
+  if (E.mini && running?.waiting) return false;
   if (!interrupt()) return false;
   E.echo = 'Interrupting Scheme…'; Ed.scheduleRender();
   return true;
@@ -392,7 +397,14 @@ function evalEcho(text: string, local = false) {
   if (!(local ? localEvaluate(request) : dev.evaluate(request))) signal('user-error', 'A Scheme evaluation is already running');
   return false;
 }
-D('%eval-scheme-in-frame', 'TEXT', 'Evaluate Scheme TEXT in the frame and show its result.', ([text]: SchemeValue[]) => evalEcho(S.str(text), true));
+D('%eval-scheme-in-frame', 'TEXT', 'Evaluate Scheme TEXT in the frame and show its result.', ([text]: SchemeValue[]) => {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  if (!localEvaluate({ text: S.str(text), onResult(r) {
+    Ed.message(r.quit ? 'Quit' : r.error ?? r.printed ?? '');
+    resolve();
+  } }, undefined, true)) signal('user-error', 'A Scheme evaluation is already running');
+  return promise;
+});
 CMD('eval-expression', 'xEval: ', 'FORM', 'Evaluate FORM and show its value.', ([form]: SchemeValue[]) => evalEcho(S.write(form)));
 CMD('eval-in-frame', 'xEval in frame: ', 'FORM', 'Evaluate FORM in this frame, not on its daemon.', ([form]: SchemeValue[]) => evalEcho(S.write(form), true));
 D('%inspect-eval-local', 'FORM', 'Evaluate FORM cooperatively and inspect its result.', ([form]: SchemeValue[]) => {
