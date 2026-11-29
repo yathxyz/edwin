@@ -62,6 +62,7 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
     's-insert': '#006800', 's-visual': '#884900', 's-replace': '#a60000', 's-operator': '#595959',
     's-motion': '#005e8b', 's-emacs': '#531ab6', 's-fg': '#ffffff', 'cursor-normal': '#a60000',
     'cursor-insert': '#006800', 'cursor-emacs': '#005e8b', 'cursor-visual': '#884900', 'cursor-replace': '#a60000',
+    'cursor-secondary': '#d5c0e4',
     'snipe': '#ffc000',
   },
   dark: {
@@ -75,6 +76,7 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
     's-insert': '#44bc44', 's-visual': '#d0bc00', 's-replace': '#ff5f59', 's-operator': '#989898',
     's-motion': '#00d3d0', 's-emacs': '#b6a0ff', 's-fg': '#0d0e1c', 'cursor-normal': '#ff5f59',
     'cursor-insert': '#44bc44', 'cursor-emacs': '#00d3d0', 'cursor-visual': '#d0bc00', 'cursor-replace': '#ff5f59',
+    'cursor-secondary': '#644b74',
     'snipe': '#d0bc00',
   },
 };
@@ -92,6 +94,7 @@ const FACES: Record<string, DispFaceSpec> = {
   'pa.d0': { fg: 'rb0', p: 2 }, 'pa.d1': { fg: 'rb1', p: 2 }, 'pa.d2': { fg: 'rb2', p: 2 }, 'pa.d3': { fg: 'rb3', p: 2 }, 'pa.d4': { fg: 'rb4', p: 2 }, 'pa.d5': { fg: 'rb5', p: 2 },
   rg: { bg: 'region', p: 3 }, lz: { bg: 'lazy', p: 3 }, im: { bg: 'match', p: 3 }, pm: { bg: 'paren', p: 3 }, px: { bg: 'mismatch', p: 3 },
   snipe: { bg: 'snipe', a: 0.45, p: 3 },
+  'cursor-secondary': { bg: 'cursor-secondary', box: 1, p: 4 },
   avy: { bg: 'avy-bg', fg: 'avy-fg', w: 700, p: 4 },
   ln: { fg: 'gutter' }, 'ln.cl': { fg: 'fg', w: 500, bg: 'hl', p: 2 }, rule: { fg: 'rule' },
   modeline: { fg: 'ml-fg', bg: 'ml-bg', p: 0 }, 'modeline.inactive': { fg: 'ml-dim', bg: 'ml-inactive', p: 0.5 },
@@ -296,7 +299,8 @@ class Grid {
 
 /* The glyphs of one rendered line (renderBuffer with runs): {t, w, p, k, cur} each, where T is what is shown, W
    its cells, P its offset in the line, K its classes. A tab reaches the next stop of 8, a control character shows
-   as ^X, hidden markup takes no cell, and the cursor's own classes are dropped (the backend draws it). */
+   as ^X and hidden markup takes no cell. The backend draws the primary point itself; secondary points
+   keep their grid face without taking over viewport tracking or popup placement. */
 const glyphCache = new WeakMap<EdRun[], DispGlyph[]>();   // a line's runs (renderBuffer reuses them for an unchanged line) -> its glyphs
 function glyphsOf(line: EdRenderedLine) {
   const hit = glyphCache.get(line.runs!);
@@ -311,9 +315,10 @@ function glyphsOf1(line: EdRenderedLine) {
   const push = (t: string, w: number, p: number, k: string, cur: boolean) => { out.push({ t, w, p, k, cur }); col += w; };
   for (const r of line.runs!) {
     const isCur = r.k === 'cur';
+    const isPoint = isCur || r.k === 'secondary';
     const k = isCur ? r.cls.split(' ').filter(c => c && !CURSOR_CLS.has(c)).join(' ') : r.cls;
     if (r.k === 'eol' || r.k === 'ell') { for (const ch of r.t!) push(ch, charWidth(ch.codePointAt(0)!), r.s, k, false); continue; }
-    if (isCur && r.e === r.s) { push(' ', 1, r.s, k, true); continue; }
+    if (isPoint && r.e === r.s) { push(' ', 1, r.s, k, isCur); continue; }
     if (r.k === 'avy') { let p = r.s; for (const ch of r.t!) { push(ch, charWidth(ch.codePointAt(0)!), p, k, false); p += ch.length; } pos = Math.max(pos, r.e); continue; }
     const sp = special(k);
     for (let i = Math.max(r.s, pos); i < r.e;) {
@@ -322,7 +327,7 @@ function glyphsOf1(line: EdRenderedLine) {
       if (cp === 9) { w = 8 - (col % 8); t = ' '.repeat(w); }
       else if (cp < 0x20 || cp === 0x7f) { t = '^' + String.fromCharCode(cp ^ 0x40); w = 2; }
       else { t = String.fromCodePoint(cp); w = charWidth(cp); }
-      if (sp && !isCur) { if (sp.hide) { t = ''; w = 0; } else if (sp.glyph) { t = sp.glyph; w = charWidth(sp.glyph.codePointAt(0)!); } }
+      if (sp && !isCur) { if (sp.hide && !isPoint) { t = ''; w = 0; } else if (sp.glyph) { t = sp.glyph; w = charWidth(sp.glyph.codePointAt(0)!); } }
       if (w === 0 && t && out.length && !isCur) out[out.length - 1].t += t;
       else push(t || '', w, i, k, isCur);
       i += n; pos = i;
@@ -827,6 +832,11 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   if (at.area !== 'text') { Ed.render(); return; }
   const b = at.window.buffer;
   if (E.isearch) E.isearch = null;
+  const cursors = ev.meta && globalThis.EdCursors;
+  if (cursors) {
+    st.from = null; st.win = null;
+    cursors.toggle(at.window, at.pos); Ed.render(); return;
+  }
   if (H.mouseDown) H.mouseDown(b, at.pos, { button: 0, shiftKey: !!ev.shift, ctrlKey: !!ev.ctrl, altKey: !!ev.meta });
   else { b.pt = at.pos; b.markActive = false; }
   st.from = at.pos; st.win = at.window; Ed.frameEvent('point', f, b); Ed.render();

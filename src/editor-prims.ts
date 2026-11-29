@@ -1552,10 +1552,15 @@ function wire(f: EdFrame) {
     const w = Ed.windowAt(e.clientX, e.clientY);
     if (!w) return;
     if (w !== E.sel) { Ed.selectWindow(w); }
-    const p = Ed.posFromPoint(e.clientX, e.clientY, w);
+    const cursors = e.altKey && globalThis.EdCursors;
+    const p = Ed.posFromPoint(e.clientX, e.clientY, w, !!cursors);
     if (p === null) { Ed.render(); return; }
     const b = w.buffer;
     if (E.isearch) E.isearch = null;
+    if (cursors) {
+      dragFrom = null; dragWin = null;
+      cursors.toggle(w, p); Ed.render(); return;
+    }
     /* The hook gets the event too (modifier keys, the button); older two-argument hooks ignore it. */
     if (Ed.hooks.mouseDown) Ed.hooks.mouseDown(b, p, e);
     else { b.pt = p; b.markActive = false; }

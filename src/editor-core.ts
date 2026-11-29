@@ -598,6 +598,7 @@ const FRAME_CSS = `
 .edwin-frame .im { background: var(--ed-match); }
 .edwin-frame .pm { background: var(--ed-paren); }
 .edwin-frame .px { background: var(--ed-mismatch); }
+.edwin-frame .text .cursor-secondary { display: inline; background: var(--cursor-secondary, var(--accent-soft, #d5c0e4)); box-shadow: inset 0 0 0 1px currentColor; }
 .edwin-frame .cur { background: var(--ed-cursor); color: var(--ed-cursor-fg) !important; border-radius: 1px; }
 .edwin-frame .cur.bar { background: transparent; color: inherit !important; box-shadow: inset 2px 0 0 var(--ed-cursor); border-radius: 0; }
 .edwin-frame .cur.hbar { background: transparent; color: inherit !important; box-shadow: inset 0 -3px 0 var(--ed-cursor); border-radius: 0; }
@@ -2164,23 +2165,29 @@ function markMatches(t: string, flags: Uint8Array, re: RegExp, limit: number) {
     for (let j = m.index; j < m.index + m[0].length; j++) flags[j] |= FLAG.LAZY;
   }
 }
+function markRegion(t: EdBuffer['rope'], { pt, mark: anchor, markActive, visual }: EdRenderCursor,
+                    from: number, to: number, mark: (a: number, z: number, f: number) => void) {
+  if (anchor === null || (!visual && !markActive)) return;
+  const s = Math.min(pt, anchor), e = Math.max(pt, anchor), n = t.length;
+  if (visual === 'char') mark(s, Math.min(e + 1, n), FLAG.REGION);
+  else if (visual === 'line') mark(bol(t, s), Math.min(n, eol(t, e) + 1), FLAG.REGION);
+  else if (visual === 'block') {
+    if (e < from || s >= to) return;
+    const pc = column(t, pt), mc = column(t, anchor), c1 = Math.min(pc, mc), c2 = Math.max(pc, mc);
+    for (let ls = bol(t, Math.max(s, from)); ls <= e && ls < to; ) {
+      const le = eol(t, ls); let c = 0;
+      for (let k = ls; k < le; k++) { const w = t.charCodeAt(k) === 9 ? ((c + 8) & ~7) - c : 1; if (c + w - 1 >= c1 && c <= c2) mark(k, k + 1, FLAG.REGION); c += w; }
+      if (le >= n) break; ls = le + 1;
+    }
+  } else mark(s, e, FLAG.REGION);
+}
 /* Display flags for the text from FROM to TO only; the array is indexed from FROM. */
 function computeFlags(b: EdBuffer, opts: EcRenderOpts, from: number, to: number, slice?: string) {
-  const t = b.rope, n = t.length, flags = new Uint8Array(to - from + 1);
+  const t = b.rope, flags = new Uint8Array(to - from + 1);
   const mark = (a: number, z: number, f: number) => { a = Math.max(a, from); z = Math.min(z, to); for (let k = a; k < z; k++) flags[k - from] |= f; };
-  if (b.visual && b.mark !== null) {
-    const s = Math.min(b.pt, b.mark), e = Math.max(b.pt, b.mark);
-    if (b.visual === 'char') mark(s, Math.min(e + 1, n), FLAG.REGION);
-    else if (b.visual === 'line') mark(bol(t, s), Math.min(n, eol(t, e) + 1), FLAG.REGION);
-    else if (b.visual === 'block') {
-      const c1 = Math.min(column(t, b.pt), column(t, b.mark)), c2 = Math.max(column(t, b.pt), column(t, b.mark));
-      for (let ls = bol(t, Math.max(s, from)); ls <= e && ls < to; ) {
-        const le = eol(t, ls); let c = 0;
-        for (let k = ls; k < le; k++) { const w = t.charCodeAt(k) === 9 ? ((c + 8) & ~7) - c : 1; if (c + w - 1 >= c1 && c <= c2) mark(k, k + 1, FLAG.REGION); c += w; }
-        if (le >= n) break; ls = le + 1;
-      }
-    }
-  } else if (b.markActive && b.mark !== null) mark(Math.min(b.pt, b.mark), Math.max(b.pt, b.mark), FLAG.REGION);
+  const primary = opts.primaryRegion === undefined ? b : opts.primaryRegion;
+  if (primary) markRegion(t, primary, from, to, mark);
+  if (opts.cursors) for (const cursor of opts.cursors) markRegion(t, cursor, from, to, mark);
   if (slice === undefined) slice = t.slice(from, to);
   if (opts.hl) { const r = new RegExp(opts.hl.source, opts.hl.flags.includes('g') ? opts.hl.flags : opts.hl.flags + 'g'); let m: RegExpExecArray | null, count = 0; while ((m = r.exec(slice)) && count++ < 3000) { if (m[0] === '') { r.lastIndex++; continue; } mark(from + m.index, from + m.index + m[0].length, FLAG.LAZY); } }
   if (opts.isearch && opts.isearch.str) {
@@ -2305,7 +2312,7 @@ function sameClassNames(a: string[], b: string[]) {
    built again from spans; the Map of the lines just rendered is returned as .cache.
    With o.runs (DT0, the display seam), each line instead carries .text (its text, no newline) and .runs,
    the same spans as data for a backend that is not a page (display.ts): {s, e, cls} with offsets from the
-   line start and the class string of the span, plus k: 'cur' (the cursor; e === s at the end of a line),
+   line start and the class string of the span, plus k: 'cur' or 'secondary' (e === s at the end of a line),
    'avy' and 'ell' (t: the label or the fold ellipsis shown instead), 'eol' (the region past the end).
    The two never share a cache; o.html === false skips the html. */
 let KBUF = new Uint16Array(1024);
@@ -2343,7 +2350,10 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
   const depths = cls && b._ld && truthy(L.get('rainbow-delimiters-enabled')) ? b._ld as Uint8Array : null;
   const key = (k: number) => ((cls && k < n ? cls[k] : ecls ? ecls[k - from] || 0 : 0) << 8) | flags[k - from] | (depths && cls![k] === C.PAR ? (depths[k] + 1) << 5 : 0);
   const last = lastLineStart(r);
-  const showPhantom = pt === n || n === 0;
+  let secondaryPoints: number[] | undefined;
+  if (o.cursors) for (const c of o.cursors) if (c.pt !== pt && c.pt >= from && c.pt <= to) (secondaryPoints ??= []).push(c.pt);
+  secondaryPoints?.sort((a, z) => a - z);
+  const showPhantom = pt === n || n === 0 || secondaryPoints?.at(-1) === n;
   const out: EcRendered = [];
   const wantRuns = !!o.runs, wantHtml = o.html !== false || !wantRuns;
   let R: EdRun[] | null = null;
@@ -2360,9 +2370,17 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
   const ckPre = next ? `${o.active ? 1 : 0}|${cursorClass.length}:${cursorClass}|${ext ? 'x' : ''}|${ellT.length}:${ellT}|`
     + (wantRuns ? (wantHtml ? 'RH|' : 'R|') : '') : '';
   let ln = lines ? lineNoB(b, ls) : 1, made = 0, vis = '';
+  let cursorEnd = 0;
   for (; ls <= n && made < count; ln++, made++) {
     const le = eolS(ls);
     if (lines && ls === n && ls > 0 && !showPhantom && ls > last) break;
+    // Skip points hidden by folds and take just this line's cursor offsets for the row cache.
+    let cursorIndex = cursorEnd;
+    if (secondaryPoints) {
+      while (secondaryPoints[cursorIndex] < ls) cursorIndex++;
+      cursorEnd = cursorIndex;
+      while (secondaryPoints[cursorEnd] <= le) cursorEnd++;
+    }
     /* VIS is what fitsRows measures: a folded line also shows the ellipsis after its text. */
     if (folds) vis += seg.slice(ls - from, le - from) + (foldEndingAt(folds, le) ? ellT : '') + seg.slice(le - from, le - from + 1);
     let html = '', start = ls;
@@ -2374,7 +2392,9 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
     for (let k = ls; k <= le; k++) kb[k - ls] = key(k);
     let ck: string | null = null;
     if (next && len <= 8192) {
-      ck = ckPre + (pt >= ls && pt <= le ? pt - ls : -1) + '|' + (le < n ? 1 : 0) + (folds && foldEndingAt(folds, le) ? 'E' : '') + '|' + seg.slice(ls - from, le - from) + '\u0000' + String.fromCharCode.apply(null, kb.subarray(0, len) as unknown as number[]);
+      let secondaryKey = '';
+      for (let i = cursorIndex; i < cursorEnd; i++) secondaryKey += ',' + (secondaryPoints![i] - ls);
+      ck = ckPre + (pt >= ls && pt <= le ? pt - ls : -1) + secondaryKey + '|' + (le < n ? 1 : 0) + (folds && foldEndingAt(folds, le) ? 'E' : '') + '|' + seg.slice(ls - from, le - from) + '\u0000' + String.fromCharCode.apply(null, kb.subarray(0, len) as unknown as number[]);
       const hit = cache ? cache.get(ck) : undefined;
       if (hit !== undefined) { next.set(ck, hit); pushLine(hit, le); continue; }
     }
@@ -2385,28 +2405,43 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
       if (R) R.push({ s: start - ls, e: end - ls, cls: spanClass(names[kk >> 8], kk & 255) });
       if (wantHtml) html += `<span class="${spanClass(names[kk >> 8], kk & 255)}" data-o="${start - rel}">${esc(t.slice(start, end))}</span>`;
     };
+    let secondaryAt = cursorIndex < cursorEnd ? secondaryPoints![cursorIndex] : Infinity;
     for (let k = ls; k <= le; k++) {
       if (o.avy && o.avy.has(k)) {
         flush(k);
         const lab = o.avy.get(k)!, w = Math.min(lab.length, Math.max(1, le - k));
         if (R) R.push({ s: k - ls, e: k - ls + w, cls: 'avy', k: 'avy', t: lab.slice(0, w) });
         if (wantHtml) html += `<span class="avy" data-o="${k - rel}">${esc(lab.slice(0, w))}</span>`;
+        while (secondaryAt < k + w) secondaryAt = ++cursorIndex < cursorEnd ? secondaryPoints![cursorIndex] : Infinity;
         start = k + w; k += w - 1; continue;
       }
-      if (k === pt) {
+      const secondary = k === secondaryAt;
+      if (k === pt || secondary) {
+        if (secondary) {
+          do { secondaryAt = ++cursorIndex < cursorEnd ? secondaryPoints![cursorIndex] : Infinity; } while (secondaryAt === k);
+        }
         flush(k);
-        const ch = t.charAt(k), atEnd = k === le;
-        const kc = atEnd ? '' : cls ? CLS_NAMES[cls[k]] : ecls ? names[ecls[k - from]] || '' : '';
-        const fk = flags[k - from] || 0;
-        const ccls = `cur ${cursorClass}${o.active ? '' : ' ghost'}${kc ? ' ' + kc : ''}${fk & FLAG.REGION ? ' rg' : ''}${fk & FLAG.PAREN ? ' pm' : ''}`;
-        if (R) R.push({ s: k - ls, e: atEnd ? k - ls : k - ls + 1, cls: ccls, k: 'cur' });
-        if (wantHtml) html += `<span class="${ccls}" data-o="${k - rel}" data-len="${atEnd ? 0 : 1}">${atEnd ? ' ' : esc(ch)}</span>`;
-        start = atEnd ? k : k + 1;
-        continue;
+        const atEnd = k === le, kk = kb[k - ls];
+        let ccls: string;
+        if (secondary) {
+          const base = spanClass(names[kk >> 8], kk & 255);
+          ccls = base ? `${base} cursor-secondary` : 'cursor-secondary';
+        } else {
+          const kc = atEnd ? '' : cls ? CLS_NAMES[cls[k]] : ecls ? names[ecls[k - from]] || '' : '';
+          const fk = flags[k - from] || 0;
+          ccls = `cur ${cursorClass}${o.active ? '' : ' ghost'}${kc ? ' ' + kc : ''}${fk & FLAG.REGION ? ' rg' : ''}${fk & FLAG.PAREN ? ' pm' : ''}`;
+        }
+        const width = atEnd ? 0 : secondary && k + 1 !== pt && k + 1 !== secondaryAt && !o.avy?.has(k + 1) &&
+          seg.codePointAt(k - from)! > 0xffff ? 2 : 1;
+        if (R) R.push({ s: k - ls, e: k - ls + width, cls: ccls, k: secondary ? 'secondary' : 'cur' });
+        if (wantHtml) html += `<span class="${ccls}" data-o="${k - rel}" data-len="${width}">${atEnd ? ' ' : esc(width === 1 ? t.charAt(k) : t.slice(k, k + width))}</span>`;
+        start = k + width;
+        if (!atEnd) { k += width - 1; continue; }
+        if (!secondary) continue;
       }
       if (k === le) {
         flush(k);
-        if (le < n && (flags[le - from] & FLAG.REGION)) { if (R) R.push({ s: le - ls, e: le - ls, cls: 'rg eolsel', k: 'eol', t: ' ' }); if (wantHtml) html += `<span class="rg eolsel" data-o="${le - rel}"> </span>`; }
+        if (!secondary && le < n && (flags[le - from] & FLAG.REGION)) { if (R) R.push({ s: le - ls, e: le - ls, cls: 'rg eolsel', k: 'eol', t: ' ' }); if (wantHtml) html += `<span class="rg eolsel" data-o="${le - rel}"> </span>`; }
         if (folds && foldEndingAt(folds, le)) { if (R) R.push({ s: le - ls, e: le - ls, cls: 'oe', k: 'ell', t: ellT }); if (wantHtml) html += ell; }
         break;
       }
@@ -2621,8 +2656,9 @@ function windowState(w: EdWindow): EcWindowState {
   const centered = truthy(localValue(b, 'centered-view-enabled'));
   const nowrap = truthy(L.get('truncate-lines')) && !truthy(localValue(b, 'visual-line-enabled'));
   const active = selected && !E.mini && E.focused;
-  const pt = selected ? b.pt : Math.min(w.pt, b.rope.length);
-  const opts: EcRenderOpts = { active, numbers, cursorClass: look.cursor || '', onChar: look.onChar, hl: look.hl as RegExp | null | undefined, current: selected ? look.current as [number, number] | null : null, isearch: selected ? E.isearch : null, pt, avy: E.avy && E.avy.win === w ? E.avy.labels as Map<number, string> : null, pulse: selected && E.pulse && (E.pulse as EcPulse).b === b ? (E.pulse as EcPulse).ls : -1 };
+  const cursors = globalThis.EdCursors, primaryRegion = cursors?.primaryRegion(w);
+  const pt = selected ? b.pt : Math.min(primaryRegion?.pt ?? w.pt, b.rope.length);
+  const opts: EcRenderOpts = { active, numbers, cursorClass: look.cursor || '', onChar: look.onChar, hl: look.hl as RegExp | null | undefined, current: selected ? look.current as [number, number] | null : null, isearch: selected ? E.isearch : null, pt, avy: E.avy && E.avy.win === w ? E.avy.labels as Map<number, string> : null, pulse: selected && E.pulse && (E.pulse as EcPulse).b === b ? (E.pulse as EcPulse).ls : -1, cursors: cursors?.overlays(w), primaryRegion };
   return { b, selected, look, numbers, centered, nowrap, active, pt, opts };
 }
 /* The first shown line (shown-line numbers: folds hide some) of a window ROWS rows tall with point on shown
@@ -2646,10 +2682,11 @@ function scrollStart(w: EdWindow, b: EdBuffer, ptLine: number, rows: number, sel
    macro note, the sync status and the pending command. */
 function modelineFields(w: EdWindow, st: EdWindowState, ptLine: number): EdModelineFields {
   const { b, look, pt, selected } = st;
+  const cursorCount = (st.opts.cursors?.length ?? 0) + 1;
   return {
     tag: look.tag || '', state: look.state || '', mark: b.readOnly ? '%%' : b.modified ? '**' : '--', name: b.name,
     pos: `L${foldsOf(b) ? lineNoB(b, pt) : ptLine} C${column(b.rope, pt)}  ${percent(w)}`,
-    mode: `(${MODE_NAMES[b.mode] || b.mode}${lighters(b)}${selected && E.isearch ? ' Isearch' : ''})`,
+    mode: `(${MODE_NAMES[b.mode] || b.mode}${lighters(b)}${selected && E.isearch ? ' Isearch' : ''})${cursorCount > 1 ? `  ${cursorCount} cursors` : ''}`,
     extra: look.extra || '', sync: hooks.modeStatus ? hooks.modeStatus(b, FS()) : '', cmd: selected ? look.showcmd || '' : '',
   };
 }
@@ -2779,10 +2816,15 @@ function frameKey(f: EdFrame) {
   k += JSON.stringify(Ed.tabs.items(f).map(({ label, selected, modified }) => [label, selected, modified]));
   const windows = leaves(f.wroot);
   if (f.preview) windows.push(f.preview);
+  const cursorApi = globalThis.EdCursors;
   for (const w of windows) {
     const b = w.buffer;
     k += `|${w.id}:${b.id}:${b.ver}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
     if (b._ownerFolds) k += ':f' + b._foldVer;
+    const primary = cursorApi?.primaryRegion(w), cursors = cursorApi?.overlays(w);
+    if (primary === null) k += ':p';
+    else if (primary) k += `:p${primary.pt},${primary.mark},${primary.markActive},${primary.visual}`;
+    if (cursors) for (const c of cursors) k += `:c${c.pt},${c.mark},${c.markActive},${c.visual}`;
   }
   return k;
 }
@@ -2846,15 +2888,19 @@ function windowAt(x: number, y: number) {
   const we = el && el.closest ? el.closest('.win') : null;
   return we ? windowList().find(w => w.el === we) || null : null;
 }
-function posFromPoint(x: number, y: number, w?: EdWindow | null) {
+function posFromPoint(x: number, y: number, w?: EdWindow | null, pointGlyph?: boolean) {
   w = w || windowAt(x, y) || E.sel;
   if (!w || !w.view) return null;
   let node: Node, off: number;
   const doc = (FS() as EdFrame).root!.ownerDocument;
+  if (pointGlyph) {
+    const cursor = doc.elementFromPoint(x, y)?.closest<HTMLElement>('.cur, .cursor-secondary');
+    if (cursor && w.view.contains(cursor)) return posOfEl(cursor, 0, w.buffer.rope);
+  }
   if (doc.caretPositionFromPoint) { const r = doc.caretPositionFromPoint(x, y); if (!r) return null; node = r.offsetNode; off = r.offset; }
   else if (doc.caretRangeFromPoint) { const r = doc.caretRangeFromPoint(x, y); if (!r) return null; node = r.startContainer; off = r.startOffset; }
   else return null;
-  const view = w.view, t = w.buffer.text;
+  const view = w.view, t = w.buffer.rope;
   if (node === view) {
     for (const ln of view.querySelectorAll<HTMLElement>('.ln')) { const r = ln.getBoundingClientRect(); if (y >= r.top && y < r.bottom) return eol(t, +ln.dataset.o!); }
     return t.length;
@@ -2868,11 +2914,11 @@ function posFromPoint(x: number, y: number, w?: EdWindow | null) {
   }
   return posOfEl(el.closest<HTMLElement>('[data-o]'), node.nodeType === 3 ? off : 0, t);
 }
-function posOfEl(el: HTMLElement | null, off: number, t: string) {
+function posOfEl(el: HTMLElement | null, off: number, t: EdText) {
   if (!el || !el.dataset) return null;
   if (el.classList.contains('ln')) return off ? eol(t, +el.dataset.o!) : +el.dataset.o!;
   const line = el.closest<HTMLElement>('.ln'), base = (line ? +line.dataset.o! : 0) + (+el.dataset.o!);
-  if (el.classList.contains('cur')) return base + Math.min(off, +el.dataset.len!);
+  if (el.dataset.len !== undefined) return base + Math.min(off, +el.dataset.len);
   if (el.classList.contains('eolsel')) return base;
   return Math.min(base + off, t.length);
 }
