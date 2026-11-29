@@ -28,6 +28,41 @@ See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revis
 
 Native desktop Edwin can load trusted C and Rust modules at runtime. See [native modules](docs/modules.md).
 
+## Tabs and saved layouts
+
+A tab is a set of split windows with its own selected window, buffer history, and window undo/redo.
+Buffers are shared: closing a tab does not close its buffers or discard edits. The bar at the top
+shows each tab's number and name (the project or selected buffer by default); `*` marks unsaved
+changes. Left click selects a tab, and middle click closes it when the front end reports that button.
+
+| Action | Evil | Emacs |
+| --- | --- | --- |
+| New tab | `:tabnew [file]` | `C-x t 2` |
+| Close | `:tabclose [number]` | `C-x t 0` |
+| Next / previous | `gt` / `gT` | `C-x t o` / `C-x t O` or `C-x t p` |
+| Select by number | `{number}gt` or `:tabnext {number}` | `C-x t RET` |
+| Move | `:tabmove [number]` | `C-x t m` |
+| Rename | `:tabrename name` | `C-x t r` |
+| Reopen last closed | `:tabundo` | `C-x t u` |
+
+Tab numbers start at 1. In Evil, `:tabmove N` moves after the original tab N (`0` first, no
+argument last); the Emacs command takes the final position. An empty name restores the default.
+
+`M-x layout-save` saves the tabs, splits, and each file window's point and scroll position under a
+name. `M-x layout-restore` picks a name and replaces the frame's tabs. Desktop layouts are readable
+JSON under `$XDG_STATE_HOME/edwin/layouts/` (default `~/.local/state/edwin/layouts/`); the web page
+uses browser storage. Layouts do not back up unsaved text. A missing file gets an empty buffer and a
+message; shared buffers reopen through the connected edwind. When the terminal is too small for
+the splits, only the selected pane is drawn until there is room again.
+
+All three settings default to `#f`. Enable any of them in `init.scm`:
+
+```scheme
+(set! tab-bar-show-always #t)           ; show the bar even with one tab
+(set! project-switch-use-tabs #t)       ; project-switch-project (SPC p p) reuses a tab per project
+(set! layout-restore-last-session #t)  ; save on exit and restore on startup without file/stdin args
+```
+
 ## TypeScript
 
 edwind (`server/*.mts`) and the suites (`test/*.mts`) are TypeScript that Node 24 runs as it is: Node strips
@@ -194,7 +229,7 @@ build a block index.
 
 | Path | What |
 | --- | --- |
-| `src/*.js` | the editor, in the order `index.html` loads it: `scheme` `runtime` `text` `editor-core` `editor-prims` `evil-core` `pool` `complete` `extras` `stack` `ai` `evil-ex` `org` `markdown` `dired` `brain` `agent-sessions` `agent-transcript` `agent-prompts` `ot` `sync` `display` |
+| `src/*.js` | the editor, in the order `index.html` loads it: `scheme` `runtime` `text` `editor-core` `editor-prims` `evil-core` `pool` `complete` `extras` `stack` `ai` `evil-ex` `org` `markdown` `dired` `brain` `agent-sessions` `agent-transcript` `agent-prompts` `ot` `sync` `window-tabs` `window-layouts` `display` |
 | `scm/*.scm` | the shipped Scheme configuration (`emacs`, `evil`, `org`, `ai`, `init`, and `notes-syntax`, `address`, `markdown`, `babel`, `brain` through `require`), fetched by `index.html` and the console from `scm/` |
 | `index.html` | the page: styles and the script tags. It loads `src/*.js` and fetches `scm/*.scm` relative to itself, so serving this directory runs it, and a published copy keeps the `src/` and `scm/` paths |
 | `src/host-browser.ts`, `src/host-node.cts` | the host layer (R4.1): storage, the shipped Scheme, page attributes, suspend, clipboard, scheduling. The core reaches the page only through it and through frame objects |

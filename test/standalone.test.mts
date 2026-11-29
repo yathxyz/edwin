@@ -83,3 +83,22 @@ test('frame lifecycle: removing the frame before boot leaves the host bootable',
   `, true);
   assert.deepEqual(JSON.parse(result), [0, null, '*scratch*', 0]);
 });
+
+test('the page tab bar sits above the panes and accepts click and middle click', async t => {
+  const result = await inStandalonePage(t, `
+    const f = Ed.E.frame, first = f.sel;
+    const hiddenWithOne = !doc.querySelector('.ed-tab-bar') || doc.querySelector('.ed-tab-bar').hidden;
+    win.L.call('tab-new', []);
+    const b = Ed.getBufferCreate('web-tab');
+    Ed.setWindowBuffer(b); b.modified = true;
+    Ed.render();
+    const bar = doc.querySelector('.ed-tab-bar'), tabs = bar.querySelectorAll('[role=tab]');
+    const above = bar.getBoundingClientRect().bottom <= f.el('windows').getBoundingClientRect().top;
+    const labels = [...tabs].map(tab => tab.textContent);
+    tabs[0].click();
+    const selectedFirst = f.sel === first;
+    bar.querySelectorAll('[role=tab]')[1].dispatchEvent(new win.MouseEvent('auxclick', { bubbles: true, button: 1, cancelable: true }));
+    return JSON.stringify([hiddenWithOne, above, labels, selectedFirst, bar.hidden, b.modified]);
+  `);
+  assert.deepEqual(JSON.parse(result), [true, true, ['1: *scratch*', '2*: web-tab'], true, true, true]);
+});

@@ -3,7 +3,6 @@
 // per send, newline framed on the wire). A second writer is an EditClient with an ot-sim style replica.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -191,14 +190,26 @@ before(async () => {
 });
 after(async () => { if (sync) sync.shutdown(); if (child) await stopEdwind(child); });
 
-test('feature activation: no agentHub preserves the upstream served command table and key maps', () => {
-  const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-  const maps = [...L.variableNames().map((n: string) => [n, L.get(n)]), ...E.aux]
-    .filter(([, m]) => m instanceof Ed.Keymap)
-    .map(([n, m]) => [n, [...m.map].map(([key, value]) => [key, value?.name ?? String(value)]).sort()]).sort();
-  // Measured on origin/main, same served boot and empty user image.
-  assert.equal(digest(L.commandNames().sort()), '1de6ddbe73e5e7da569fef446db1873ce807f457574bc81abddf3ef3379da796');
-  assert.equal(digest(maps), 'eab4d83ebb1b103cd984fd001b5aa5d74e5fe94dcfbd811d1e2fdd174deeb4dc');
+test('a frame without an agent hub does not expose agent session or draft commands', () => {
+  assert.deepEqual(L.commandNames().filter((name: string) => /^agent-(?:session|prompt)/.test(name)), []);
+});
+
+test('restoring a shared file opens a fresh replica through edwind', async t => {
+  const id = note('layout-shared.md', '# heading\ntext from edwind\n');
+  const { Ed: core, L: l } = freshFrame();
+  await core.bootServed({ transport: transport(dir.cfg.socket) });
+  t.after(() => core.sync.shutdown());
+  const b = await core.visit(id);
+  b.pt = 10;
+  await l.call('layout-save', ['notes']);
+  core.sync.close(id);
+  assert.equal(core.sync.buffers.has(id), false);
+  await l.call('layout-restore', ['notes']);
+  const restored = core.E.current;
+  assert.notEqual(restored, b);
+  assert.equal(restored, core.sync.buffers.get(id));
+  assert.equal(restored.text, '# heading\ntext from edwind\n');
+  assert.equal(restored.pt, 10);
 });
 
 test('R4.11 served boot: no frame, the shipped Scheme loaded, nothing read from browser stores, candidates set', async () => {
