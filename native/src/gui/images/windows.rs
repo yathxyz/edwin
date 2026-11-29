@@ -1,4 +1,4 @@
-use crate::os_string::to_utf16;
+use crate::natives::os_string::to_utf16;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::mem::{size_of, size_of_val};
