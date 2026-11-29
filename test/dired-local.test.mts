@@ -178,7 +178,7 @@ test('Windows native true names and Dired preserve drive and share roots; Unix b
     const ctx = vm.createContext({ __n: {
       windows: () => windows, cwd: () => cwd, env: (k: string) => k === 'USERPROFILE' ? String.raw`C:\Users\test` : null,
       realpath, treeList, lstat: (p: string) => folders.has(p) ? { kind: 'dir', mode: 0o755, size: 0, mtime: 0 } : null,
-      moduleSuffix: () => null,
+      moduleSuffix: () => null, edwind: () => null,
     } });
     vm.runInContext(source, ctx);
     return ctx.EdNativeHost;

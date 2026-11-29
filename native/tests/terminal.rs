@@ -1702,18 +1702,17 @@ fn the_frame_follows_the_terminals_colour_scheme_reports() {
         "edwin asks for colour-scheme reports"
     );
     assert!(contains(&t.out, DARK_BG) && !contains(&t.out, LIGHT_BG));
-    t.take();
-    t.send_raw(b"\x1b[?997;2n");
-    t.pump(200);
-    let out = t.take();
+    let from = t.out.len();
+    t.keys_until("\x1b[?997;2n", LIGHT_BG);
+    let out = &t.out[from..];
     assert!(
         contains(&out, LIGHT_BG) && !contains(&out, DARK_BG),
         "a light report repaints light: {:?}",
         tail(&out)
     );
-    t.send_raw(b"\x1b[?997;1n");
-    t.pump(200);
-    let out = t.take();
+    let from = t.out.len();
+    t.keys_until("\x1b[?997;1n", DARK_BG);
+    let out = &t.out[from..];
     assert!(
         contains(&out, DARK_BG) && !contains(&out, LIGHT_BG),
         "a dark report repaints dark: {:?}",
@@ -1737,16 +1736,13 @@ fn edwin_theme_wins_over_the_terminals_scheme_reports() {
         &[("COLORTERM", "truecolor"), ("EDWIN_THEME", "dark")],
     );
     t.ready();
-    t.take();
-    t.send_raw(b"\x1b[?997;2n");
-    t.pump(200);
-    t.keys("x");
+    let from = t.out.len();
+    t.keys_until("\x1b[?997;2nx", DARK_BG);
     assert!(
-        !contains(&t.out, LIGHT_BG),
+        !contains(&t.out[from..], LIGHT_BG),
         "EDWIN_THEME=dark stays dark: {:?}",
-        tail(&t.out)
+        tail(&t.out[from..])
     );
-    assert!(contains(&t.out, DARK_BG), "the edit is drawn dark");
     t.keys(":q!\r");
     assert_eq!(t.exit(), 0);
 }
