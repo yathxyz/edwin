@@ -13,12 +13,23 @@ pub struct Model {
     pub title: Option<String>,
     pub faces: Vec<Face>,
     pub lines: Vec<Vec<Seg>>,
+    pub ligatures: Option<bool>,
+    pub images: Vec<ImagePlacement>,
     pub cursor: Option<Cursor>,
     pub ghosts: Vec<Pt>,
     pub presence: Vec<Presence>,
     pub windows: Vec<Pane>,
     pub motion: Motion,
     pub scroll_blocked: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ImagePlacement {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
 }
 
 #[derive(Deserialize)]
@@ -164,31 +175,4 @@ pub fn color(s: Option<&str>) -> Option<Rgba> {
         _ => return None,
     };
     Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0])
-}
-
-/// A segment's text cut into cells: (column offset, text drawn there, cells it takes). A zero-width character
-/// joins the one before it. When the widths do not add up to the segment's, the characters are laid one per cell
-/// from the left.
-pub fn cells(seg: &Seg) -> Vec<(u32, String, u32)> {
-    let mut out: Vec<(u32, String, u32)> = Vec::new();
-    let mut x = 0;
-    for (i, ch) in seg.text.chars().enumerate() {
-        let w = seg.cw.get(i).map_or(1, |&w| w as u32);
-        if w == 0 {
-            if let Some(last) = out.last_mut() {
-                last.1.push(ch);
-                continue;
-            }
-        }
-        let w = w.max(1);
-        out.push((x, ch.to_string(), w));
-        x += w;
-    }
-    if x != seg.w {
-        for (x, c) in out.iter_mut().enumerate() {
-            c.0 = x as u32;
-            c.2 = 1;
-        }
-    }
-    out
 }

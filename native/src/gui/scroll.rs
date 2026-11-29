@@ -1,7 +1,8 @@
-//! The native compositor's scroll offset and the rows revealed outside the new logical viewport.
+//! The native compositor's scroll offset and the text and images revealed outside the new logical viewport.
 
-use super::model::{Face, Model, Pane, Seg};
+use super::model::{Face, ImagePlacement, Model, Pane, Seg};
 use super::motion::Tween;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ pub(super) struct PaneScroll {
     /// Pane text bounds in cells: left, top, right, bottom (excluding the modeline).
     pub(super) bounds: [i32; 4],
     pub(super) history: Vec<SavedRow>,
+    pub(super) images: Vec<SavedImage>,
 }
 
 pub(super) struct SavedRow {
@@ -26,6 +28,12 @@ pub(super) struct SavedRow {
     pub(super) index: i32,
     pub(super) segments: Vec<Seg>,
     pub(super) faces: Rc<[Face]>,
+}
+
+pub(super) struct SavedImage {
+    pub(super) image: ImagePlacement,
+    /// Paint only the outgoing portion, in rebased cell coordinates.
+    pub(super) rows: Range<i32>,
 }
 
 impl PaneScroll {
@@ -72,7 +80,9 @@ impl Scroll {
                 Some(i) => &mut self.panes[i],
                 None if self.panes.len() < SCROLL_SLOTS => {
                     let bounds = [pane.x, pane.y, pane.x + pane.w, pane.y + height];
-                    self.panes.push(PaneScroll { id: pane.id, bounds, offset: Tween::still([0.0], now), history: Vec::new() });
+                    self.panes.push(PaneScroll {
+                        id: pane.id, bounds, offset: Tween::still([0.0], now), history: Vec::new(), images: Vec::new(),
+                    });
                     self.panes.last_mut().unwrap()
                 }
                 None => continue,
@@ -96,6 +106,28 @@ impl Scroll {
                         segments: row[l..r].to_vec(),
                         faces: Rc::clone(old_faces.get_or_insert_with(|| Rc::from(old.faces.as_slice()))),
                     });
+                }
+            }
+            let outgoing = pane.y + needed.start..pane.y + needed.end;
+            scroll.images.retain_mut(|saved| {
+                saved.image.y -= delta;
+                saved.rows.start = (saved.rows.start - delta).max(outgoing.start);
+                saved.rows.end = (saved.rows.end - delta).min(outgoing.end);
+                !saved.rows.is_empty()
+            });
+            if first < last {
+                let visible = pane.y + first..pane.y + last;
+                for i in &old.images {
+                    if before.contains_text(i.x, i.y) {
+                        let y = i.y - delta;
+                        let rows = y.max(visible.start)..y.saturating_add_unsigned(i.h).min(visible.end);
+                        if !rows.is_empty() {
+                            scroll.images.push(SavedImage {
+                                image: ImagePlacement { id: i.id, x: i.x, y, w: i.w, h: i.h },
+                                rows,
+                            });
+                        }
+                    }
                 }
             }
             scroll.offset = Tween::still([from], now);
@@ -153,6 +185,30 @@ mod tests {
         assert_eq!(row_delta(&old, &far, 4), Some(4));
         assert_eq!(row_delta(&far, &old, 4), Some(-4));
         assert_eq!(row_delta(&old, &[[115, 0], [125, 0]], 4), None);
+    }
+
+    #[test]
+    fn outgoing_images_preserve_only_the_rows_the_old_pane_showed() {
+        let model = |first, images| -> Model {
+            serde_json::from_value(serde_json::json!({
+                "cols": 10, "rows": 7, "images": images,
+                "windows": [{
+                    "id": 2, "x": 1, "y": 1, "w": 8, "h": 5, "buffer": "note",
+                    "scroll": { "bufferId": "note", "version": 0, "folds": 0,
+                        "textX": 1, "textW": 8, "horizontal": 0,
+                        "keys": [[first, 0], [first + 1, 0], [first + 2, 0], [first + 3, 0]] }
+                }],
+            })).unwrap()
+        };
+        let old = model(3, serde_json::json!([{"id": 10, "x": 2, "y": 3, "w": 4, "h": 4}]));
+        let next = model(1, serde_json::json!([]));
+        let now = Instant::now();
+        let mut scroll = Scroll::default();
+        scroll.update(Some(&old), &next, now, Duration::from_millis(100));
+        assert_eq!(scroll.panes[0].images.len(), 1);
+        let saved = &scroll.panes[0].images[0];
+        assert_eq!((saved.image.id, saved.image.y, saved.image.h), (10, 5, 4));
+        assert_eq!(saved.rows, 5..7);
     }
 
     #[test]

@@ -120,7 +120,6 @@
               "z r" 'evil-open-folds
               "z R" 'evil-open-folds))
           '(org-mode markdown-mode))
-(define-key markdown-mode-map "C-c C-o" 'org-open-at-point)
 (define-key markdown-mode-map "C-c C-l" 'org-insert-link)
 (define-key markdown-mode-map "C-c C-x C-b" 'org-toggle-checkbox)
 (define-key markdown-mode-map "C-c n l" 'brain-backlinks)
