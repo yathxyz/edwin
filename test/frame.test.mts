@@ -230,6 +230,45 @@ test('served replica receives encoding metadata and dispatches the file coding c
   assert.equal(core.getBufferFolds(folded).length, 0);
 });
 
+test('write-and-quit saves every queued edit before closing the attached frame', { timeout: 8000 }, async t => {
+  const id = note('queued-write-quit.txt', 'base\n');
+  const b = await sync.open(id); show(b);
+  const sock: FakeSocket = sync.sock, receive = sock.onmessage!, send = sock.send;
+  const firstAck = Promise.withResolvers<FakeEvent>();
+  let holding = true, saved = false;
+  sock.onmessage = event => {
+    const msg = JSON.parse(event.data);
+    if (holding && msg.buf === id && msg.t === 'ack') firstAck.resolve(event);
+    else receive(event);
+  };
+  sock.send = text => {
+    const msg = JSON.parse(text);
+    if (msg.buf === id && msg.t === 'save') saved = true;
+    send(text);
+  };
+  const hooks = Ed.hooks, saveShared = hooks.saveShared, killEmacs = hooks.killEmacs;
+  const saveStarted = Promise.withResolvers<boolean>(), exits: number[] = [];
+  hooks.saveShared = (buf: EdwinCore) => {
+    const result = saveShared(buf);
+    saveStarted.resolve(saved);
+    return result;
+  };
+  hooks.killEmacs = (code: number) => exits.push(code);
+  t.after(() => { sock.onmessage = receive; sock.send = send; hooks.saveShared = saveShared; hooks.killEmacs = killEmacs; });
+
+  await type('iXY'); await keys('ESC');
+  assert.ok(b.inflight && b.queue.length);
+  const ack = await firstAck.promise;
+  const command = type(':wq\n');
+  const savedEarly = await saveStarted.promise;
+  holding = false; receive(ack);
+  await command;
+  assert.equal(savedEarly, false, 'save must not overtake queued edits');
+  assert.deepEqual(exits, [0]);
+  await until(() => !b.saving, 'save response');
+  assert.equal(fs.readFileSync(path.join(dir.dirs.notes, id), 'utf8'), 'XYbase\n');
+});
+
 test('restoring a shared file opens a fresh replica through edwind', async t => {
   const id = note('layout-shared.md', '# heading\ntext from edwind\n');
   const { Ed: core, L: l } = freshFrame();

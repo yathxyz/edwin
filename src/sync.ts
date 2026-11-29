@@ -81,6 +81,7 @@ interface SyncBufState extends EdBufferSync {
   create: boolean;
   boundedBytes?: number;
   waiters: { resolve: (b: SyncBuffer) => void; reject: (e: Error) => void }[];
+  queuedEditsSent?: PromiseWithResolvers<boolean>;
   anchorsServer: SyncAnchor[];
   anchorsVer?: number;
   lastSel: string | null;
@@ -230,6 +231,7 @@ function onClose(s: EdTransport) {
   setState('offline');
   for (const [rid, c] of sync.calls) { sync.calls.delete(rid); spinnerOff(c); c.resolve({ error: { condition: 'disconnected', report: 'the connection to edwind closed' } }); }
   for (const b of sync.buffers.values()) {
+    finishQueuedEdits(b, false);
     if (b.sync.boundedBytes !== undefined) failOpen(b, new Error('edwind disconnected during layout restore'));
     else b.sync.opening = null;
   }
@@ -347,6 +349,7 @@ function openPromise(b: SyncBuffer) { return new Promise<SyncBuffer>((resolve, r
 function settleOpen(b: SyncBuffer, err?: Error) { const ws = b.sync.waiters.splice(0); for (const w of ws) (err ? w.reject(err) : w.resolve(b)); }
 function failOpen(b: SyncBuffer, error: Error) {
   b.sync.opening = null;
+  finishQueuedEdits(b, false);
   sync.buffers.delete(b.id);
   b.shared = false;
   E.buffers = E.buffers.filter(x => x !== b);
@@ -358,6 +361,7 @@ function failOpen(b: SyncBuffer, error: Error) {
 function closeBuffer(id: string | SyncBuffer) {
   const b = typeof id === 'string' ? sync.buffers.get(id) : id;
   if (!b) return;
+  finishQueuedEdits(b, false);
   send({ t: 'close', buf: b.id });
   sync.buffers.delete(b.id); b.shared = false;
   if (b.sync && b.sync.opening) { b.sync.opening = null; settleOpen(b, Object.assign(new Error(`${b.id}: closed`), { code: 'closed' })); }
@@ -448,6 +452,12 @@ function sendEdit(b: SyncBuffer) {
   const f = b.inflight; if (!f) return;
   if (sync.state !== 'online' || b.sync.opening) return;
   send({ t: 'edit', buf: b.id, base: f.base, seq: f.seq, ops: f.ops, undo: wireUndo(f.undo) });
+}
+function finishQueuedEdits(b: SyncBuffer, sent: boolean) {
+  const waiting = b.sync.queuedEditsSent;
+  if (!waiting) return;
+  b.sync.queuedEditsSent = undefined;
+  waiting.resolve(sent);
 }
 function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) {
   const s = b.sync;
@@ -550,6 +560,7 @@ function onAck(msg: SyncAckMsg) {
   b.inflight = null;
   if (msg.h !== undefined && OT.hash(s.sverText) !== msg.h) { divergence(b, 'the text hash differs'); return; }
   if (b.queue.length) { const q = b.queue.shift()!; b.inflight = { seq: ++s.seq, base: b.sver, ops: q.ops, undo: q.undo }; sendEdit(b); }
+  if (!b.inflight) finishQueuedEdits(b, true);
   anchorsChanged(b);
   for (const fr of E.frames) if (fr.sel && fr.sel.buffer === b) Ed.frameEvent('status', fr, b);
   Ed.scheduleRender();
@@ -577,6 +588,7 @@ function divergence(b: SyncBuffer, why: string) {
 }
 function discardPending(b: SyncBuffer) {
   b.inflight = null; b.queue = []; b.sync.pendingGroups.clear();
+  finishQueuedEdits(b, false);
 }
 function offlineCopy(b: SyncBuffer, why: string) {
   if (!b.inflight && !b.queue.length) return null;
@@ -968,6 +980,7 @@ function onMoved(msg: SyncMovedMsg) {
      would detach the replica that stays. Its opens settle with the one that stays. */
   const have = sync.buffers.get(msg.to);
   if (have && have !== b) {
+    finishQueuedEdits(b, false);
     b.shared = false; b.sync.opening = null;
     const ws = b.sync.waiters.splice(0);
     if (have.sync.opening || have.sver < 0) have.sync.waiters.push(...ws); else for (const w of ws) w.resolve(have);
@@ -984,6 +997,7 @@ function onMoved(msg: SyncMovedMsg) {
 }
 function onKilled(msg: SyncKilledMsg) {
   const b = bufOf(msg); if (!b) return;
+  finishQueuedEdits(b, false);
   sync.buffers.delete(b.id); b.shared = false;
   if (E.buffers.includes(b)) { try { L.call('kill-buffer', [b]); } catch (e) { Ed.reportError(e); } }
   Ed.message(`${b.name} was killed on the server`);
@@ -1179,12 +1193,17 @@ function fileOperation(t: 'save' | 'revert' | 'set-file-coding', b: EdBuffer | s
 function save(b: EdBuffer | string | undefined) { return fileOperation('save', b); }
 function revert(b: EdBuffer | string | undefined, coding?: EdFileCoding) { return fileOperation('revert', b, coding); }
 function setFileCoding(b: EdBuffer | string | undefined, coding: EdFileCoding) { return fileOperation('set-file-coding', b, coding); }
-/* The save goes out behind every edit already sent, so with none queued it covers the whole buffer: the buffer
-   counts as saved at once, which lets :wq go on to quit. A quitting frame waits for the answer while b.saving,
-   and stays when it is a refusal, which marks the buffer modified again and keeps the reason in b.saveError. */
-function saveShared(b: SyncBuffer) {
+/* In-flight edits are already ahead of a save on the wire. If more edits are
+   still queued locally, drain the queue before marking saved or continuing :wq. */
+function saveShared(b: SyncBuffer): boolean | Promise<boolean> {
   if (b.fileFormat?.binary) { Ed.message(Ed.fileNotice(b) || 'Binary file (read-only)'); return false; }
-  if (!b.queue.length) b.modified = false;
+  if (b.queue.length) {
+    const interrupted = () => signal('user-error', `${b.name}: queued edits could not be sent; not saved`);
+    if (sync.state !== 'online') return interrupted();
+    const waiting = b.sync.queuedEditsSent ??= Promise.withResolvers<boolean>();
+    return waiting.promise.then(sent => sent ? saveShared(b) : interrupted());
+  }
+  b.modified = false;
   b.saving = true; b.saveError = null;
   spin(save(b)).then(r => {
     b.saving = false;
@@ -1299,7 +1318,7 @@ async function bootServed({ sources, transport, device, cid, pending }: { source
   Ed.hooks.serverCommand = serverCommand;
   Ed.hooks.evalServer = evalServer;
   Ed.hooks.visit = visit;
-  Ed.hooks.saveShared = saveShared as (b: EdBuffer) => boolean;
+  Ed.hooks.saveShared = saveShared as (b: EdBuffer) => boolean | Promise<boolean>;
   Ed.hooks.revertShared = revertShared;
   Ed.hooks.setSharedFileCoding = setSharedFileCoding;
   Ed.hooks.killShared = b => closeBuffer(b as SyncBuffer);

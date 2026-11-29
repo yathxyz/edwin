@@ -1442,7 +1442,7 @@ interface EdHooks {
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
   evalServer?: ((text: string, opts?: { insert?: 'inline' | 'line' | null; buf?: EdBuffer; done?: string }) => boolean) | null;
   visit?: ((name: string, display?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
-  saveShared?: ((b: EdBuffer) => boolean) | null;
+  saveShared?: ((b: EdBuffer) => boolean | Promise<boolean>) | null;
   revertShared?: ((b: EdBuffer, coding?: EdFileCoding) => unknown) | null;
   setSharedFileCoding?: ((b: EdBuffer, coding: EdFileCoding) => unknown) | null;
   killShared?: ((b: EdBuffer) => unknown) | null;
