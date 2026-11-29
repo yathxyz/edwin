@@ -6891,8 +6891,8 @@ or a TypeScript string ended a call.
 - **Cost**: the classes are kept for the buffer's version. Typing pays nothing; the first `%` after a change lexes
   the whole buffer once, and `%` again, or after moving, reuses that. On 10,000 lines of Python, TypeScript or
   Nix, `%` after a one-character change took 0.9 to 1.4 ms (median of 50) on ex44; the test holds it to 2 ms.
-  Only the characters that can begin something are looked at one by one: an opener in code, and the escape,
-  closer, interpolation or line end inside a string.
+  Native string search skips to the next possible opener in code, or the escape, closer, interpolation or line
+  end inside a string. The lexer checks only those positions in JavaScript.
 - **Choices** (where Edwin differs from Emacs and Evil):
   - It uses Edwin's own lexer, not the tree-sitter tree: one path that works in a terminal frame, the window, a
     web frame and edwind alike (the last two have no tree), and that the headless suite can prove.

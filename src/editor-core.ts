@@ -969,8 +969,19 @@ function parenDepths(t: EdText, cls: ArrayLike<number>, from: number, to: number
    one-line ones, and a wrong guess there costs the rest of its line, not of the file. Not here either: Python's
    f-string {…} and shell's $(…) (string, not code), JavaScript's regexp literals, C++'s raw strings, C#'s
    verbatim strings. */
-type Quote = { open: string; close: string; esc: 'bs' | 'nix' | null; line: boolean; interp?: string; after?: RegExp };
-const Q = (open: string, close: string, esc: Quote['esc'], line: boolean, interp?: string, after?: RegExp): Quote => ({ open, close, esc, line, interp, after });
+/* Match the first UTF-16 code unit of any delimiter, ignoring null/empty entries. */
+function codeStops(parts: (string | null | undefined)[]) {
+  const units = parts.map(s => s ? '\\u' + s.charCodeAt(0).toString(16).padStart(4, '0') : '');
+  return new RegExp(`[${units.join('')}]`, 'g');
+}
+function nextCodeStop(t: string, stops: RegExp, from: number) {
+  stops.lastIndex = from;
+  return stops.test(t) ? stops.lastIndex - 1 : t.length;
+}
+type Quote = { open: string; close: string; esc: 'bs' | 'nix' | null; line: boolean; stops: RegExp; interp?: string; after?: RegExp };
+const Q = (open: string, close: string, esc: Quote['esc'], line: boolean, interp?: string, after?: RegExp): Quote => ({
+  open, close, esc, line, interp, after, stops: codeStops([close, interp, esc === 'bs' ? '\\' : esc === 'nix' ? "'" : null, line ? '\n' : null]),
+});
 const DQ_LINE = Q('"', '"', 'bs', true), SQ_LINE = Q("'", "'", 'bs', true);
 const C_LIKE = [DQ_LINE, SQ_LINE];
 const QUOTES: Record<string, Quote[]> = {
@@ -989,11 +1000,8 @@ const QUOTES: Record<string, Quote[]> = {
    does not follow $, { or a word character ($#, ${#a} and a#b are code); elsewhere every # in code does. */
 function codeLex(t: string, quotes: Quote[], line: string | null, open: string | null, close: string | null, shell = false) {
   const n = t.length, cls = new Uint8Array(n);
-  /* The code units that can begin something in code (a comment, a string, an interpolation's { or }), and in each
-     quote's string (its escape, its closer, its interpolation, its line's end): the text between is skipped. */
-  const table = (ss: (string | null | undefined)[]) => { const u = new Uint8Array(65536); for (const x of ss) if (x) u[x.charCodeAt(0)] = 1; return u; };
-  const inCode = table([line, open, '{', '}', ...quotes.map(o => o.open)]);
-  const inString = new Map(quotes.map(o => [o, table([o.close, o.interp, o.esc === 'bs' ? '\\' : o.esc === 'nix' ? "''" : null, o.line ? '\n' : null])]));
+  // Skip plain spans with a native string search instead of walking each character in JavaScript.
+  const inCode = codeStops([line, open, '{', '}', ...quotes.map(o => o.open)]);
   /* The strings an interpolation is in, innermost last, each with the depth of { inside its code. */
   const frames: { q: Quote; depth: number }[] = [];
   let q: Quote | null = null, i = 0;
@@ -1004,8 +1012,7 @@ function codeLex(t: string, quotes: Quote[], line: string | null, open: string |
   };
   while (i < n) {
     if (q) {
-      const s: Quote = q, stop = inString.get(s)!;
-      let j = i; while (j < n && !stop[t.charCodeAt(j)]) j++;
+      const s: Quote = q, j = nextCodeStop(t, s.stops, i);
       cls.fill(C.STR, i, j); i = j;
       if (i >= n) break;
       if (s.esc === 'bs' && t.charCodeAt(i) === 92) { cls.fill(C.STR, i, Math.min(n, i + 2)); i += 2; continue; }
@@ -1016,7 +1023,7 @@ function codeLex(t: string, quotes: Quote[], line: string | null, open: string |
       cls[i++] = C.STR;
       continue;
     }
-    while (i < n && !inCode[t.charCodeAt(i)]) i++;
+    i = nextCodeStop(t, inCode, i);
     if (i >= n) break;
     const ch = t[i];
     if (lineAt(i)) { const e = t.indexOf('\n', i); const end = e < 0 ? n : e; cls.fill(C.CMT, i, end); i = end; continue; }
