@@ -343,7 +343,7 @@ mod tests {
         let d = tmp("argv");
         let prog = fake(&d);
         let url = "https://example.org/a?b=$HOME;touch%20x&c=`id`";
-        open_with(&prog, url, false).unwrap();
+        open_with(&prog, OsStr::new(url), false).unwrap();
         assert_eq!(wait_for(&d.join("argv")), format!("{prog}\n{url}\n"));
         // the pid file is written last: once it is there, the opener has done; it is reaped, never a zombie
         let pid = wait_for(&d.join("pid"));

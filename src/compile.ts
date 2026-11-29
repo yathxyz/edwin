@@ -406,9 +406,9 @@ function grepRecord(r: Run, raw: string, emit: (line: string) => void, found: Pl
       if (!line.binary) rawText = line.eol === 'crlf' ? line.text.slice(0, -1) + '\r\n' : line.text;
     }
   }
-  const hasText = typeof rawText === 'string' && !/[\x00\uD800-\uDFFF]/u.test(rawText);
-  const eol = hasText && rawText.endsWith('\r\n') ? '\r\n' : hasText && rawText.endsWith('\n') ? '\n' : '';
-  const text = hasText ? rawText.slice(0, rawText.length - eol.length) : null;
+  const matched = typeof rawText === 'string' && !/[\x00\uD800-\uDFFF]/u.test(rawText) ? rawText : null;
+  const eol = matched?.endsWith('\r\n') ? '\r\n' : matched?.endsWith('\n') ? '\n' : '';
+  const text = matched === null ? null : matched.slice(0, matched.length - eol.length);
   if (text?.includes('\n')) { g.invalid = true; return; }
   const label = displayGrep(name.startsWith('./') ? name.slice(2) : name);
   const shown = text === null ? '[non-UTF-8 line]' : displayGrep(text);

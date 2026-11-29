@@ -317,7 +317,7 @@ test('definition navigation preserves the encoding of a bounded file visit', asy
   assert.equal(b.file, target);
   assert.equal(b.pt, 7);
   assert.equal(b.text, 'target é\n');
-  Ed.editText(b, 7, 1, 'à');
+  Ed.replaceText(b, 7, 8, 'à');
   await L.call('save-buffer', []);
   assert.deepEqual(fs.readFileSync(target), Buffer.from(EdFileCodec.encode('target à\n', format)));
 });

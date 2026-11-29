@@ -568,7 +568,7 @@ function jjPathIn(file: string, why: string): string {
     const bytes = files.readRegularBytes(target, 4096);
     t = bytes && files.pathFromBytes(bytes);
   } else t = files.readRegular ? files.readRegular(target, 4096) : files.read(target);
-  if (!t || /[\u0000-\u001f\u007f�]/.test(t) || /^\s|\s$/.test(t)) signal('user-error', why);
+  if (!t || /[\u0000-\u001f\u007f�]/.test(t) || /^\s|\s$/.test(t)) return signal('user-error', why);
   return t;
 }
 /* The git repository a jj workspace keeps its commits in, read from the file system as jj reads it, with no
