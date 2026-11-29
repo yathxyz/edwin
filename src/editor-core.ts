@@ -855,8 +855,10 @@ function deleteText(b: EdBuffer, s: number, e: number) {
   b.modified = true;
   return gone;
 }
-/* Replace [s, e) with str as one edit, keeping point relative to the end of the text when it was after e. */
+/* Replace [s, e) with str as one edit, keeping point relative to the end of the text when it was after e. A
+   read-only buffer refuses before point moves. */
 function replaceText(b: EdBuffer, s: number, e: number, str: string) {
+  if (s !== e || str) checkRO(b);
   const pt = b.pt;
   b.pt = s; deleteText(b, s, e); b.pt = s; insertText(b, str);
   b.pt = pt >= e ? pt - (e - s) + str.length : Math.min(pt, s + str.length);
@@ -1205,8 +1207,13 @@ function forwardSexp(t: EdText, cls: ArrayLike<number>, p: number) {
     for (; p < n; p++) if (cls[p] === C.PAR) { if (openAt(t, p)) d++; else if (--d === 0) return p + 1; }
     return null;
   }
-  while (p < n && (cls[p] === C.NUM || (!isDelim(t.charAt(p)) && cls[p] !== C.PAR))) p++;
-  return p;
+  /* An atom runs to a delimiter; a backslash takes the character after it in (Emacs Lisp's a\(b, Clojure's \( ). */
+  while (p < n) {
+    if (t.charCodeAt(p) === 92 && p + 1 < n && cls[p] !== C.CMT && cls[p + 1] !== C.PAR) p += 2;
+    else if (cls[p] === C.NUM || (!isDelim(t.charAt(p)) && cls[p] !== C.PAR)) p++;
+    else break;
+  }
+  return Math.min(p, n);
 }
 function backwardSexp(t: EdText, cls: ArrayLike<number>, p: number) {
   for (;;) { while (p > 0 && blankAt(t, cls, p - 1)) p--; if (p > 0 && cls[p - 1] === C.CMT) { while (p > 0 && cls[p - 1] === C.CMT) p--; continue; } break; }
@@ -1218,7 +1225,15 @@ function backwardSexp(t: EdText, cls: ArrayLike<number>, p: number) {
     for (p = p - 1; p >= 0; p--) if (cls[p] === C.PAR) { if (!openAt(t, p)) d++; else if (--d === 0) break; }
     if (p < 0) return null;
   } else {
-    while (p > 0 && (cls[p - 1] === C.NUM || (!isDelim(t.charAt(p - 1)) && cls[p - 1] !== C.PAR))) p--;
+    for (;;) {
+      const k = p - 1;
+      // An atom right after a comment (#| c |#k) starts after it: the comment's last characters are no delimiters.
+      if (k < 0 || cls[k] === C.CMT) break;
+      if (cls[k] === C.NUM || (!isDelim(t.charAt(k)) && cls[k] !== C.PAR)) { p--; continue; }
+      let j = k; while (j > 0 && t.charCodeAt(j - 1) === 92 && cls[j - 1] !== C.CMT) j--;
+      if (cls[k] !== C.PAR && (k - j) % 2 === 1) { p = k - 1; continue; }
+      break;
+    }
   }
   while (p > 0 && cls[p - 1] === C.QUO) p--;
   return p;

@@ -313,6 +313,313 @@ D('lisp-newline-prefix', '', 'The text RET puts after the new line\'s indentatio
   return prefix;
 });
 
+/* ---------- structural editing of Lisp code (lispy--edit, for scm/lispy.scm's commands) ----------
+   Point is taken as the Normal-state cursor shows it: on the character after point. Each edit moves brackets
+   whole (with their quote prefixes) or takes whole expressions, read off the lexer's classes, so brackets in
+   strings, comments and character literals are never moved and a balanced buffer stays balanced. A step with
+   nothing to act on ends a count, and is refused when it is the first. The lines an edit moved are indented again. */
+const LC = Ed.C;
+const isOpenCh = (c: string) => c === '(' || c === '[' || c === '{';
+const openAt = (t: EdText, cls: ArrayLike<number>, k: number) => k >= 0 && k < t.length && cls[k] === LC.PAR && isOpenCh(t.charAt(k));
+const closeAt = (t: EdText, cls: ArrayLike<number>, k: number) => k >= 0 && k < t.length && cls[k] === LC.PAR && !isOpenCh(t.charAt(k));
+/* The start of the quote prefixes (' ` , @ #) before K. */
+const prefixStart = (cls: ArrayLike<number>, k: number) => { while (k > 0 && cls[k - 1] === LC.QUO) k--; return k; };
+/* The start of the # prefix that belongs to the bracket at O, O when it has none: from the last # in the quote
+   prefixes before it (#( #'( #s( #?( #?@( #{), which the reader takes with the bracket as one token. The quotes
+   before that # (' ` , ,@) stand apart, as before an atom. No edit parts a bracket from its #: what it put after a
+   lone # would read as another token (##( #| #_ #; #c). */
+function bracketStart(t: EdText, cls: ArrayLike<number>, o: number) {
+  for (let k = o - 1; k >= 0 && cls[k] === LC.QUO; k--) if (t.charAt(k) === '#') return k;
+  return o;
+}
+const scanFail = (): never => signal('scan-error');
+const refuse = (msg: string): never => signal('user-error', msg);
+/* The closing bracket of the list that opens at O; the opening bracket of the one that closes at C. */
+function closeOf(t: EdText, cls: ArrayLike<number>, o: number) { const e = Ed.forwardSexp(t, cls, o); return e === null ? scanFail() : e - 1; }
+function openOf(t: EdText, cls: ArrayLike<number>, c: number) {
+  let s = Ed.backwardSexp(t, cls, c + 1); if (s === null) return scanFail();
+  while (cls[s] === LC.QUO) s++;
+  return s;
+}
+/* The opening bracket of the list around position P, or null at top level. */
+const listAround = (t: EdText, cls: ArrayLike<number>, p: number) => Ed.upList(t, cls, p);
+/* The expression the cursor at P is on, as [START, END], START before its quote prefixes: the string around it, the
+   list whose bracket it is on, the atom or character literal it is in, or on a blank or a comment the next
+   expression in the same list; null when there is none. */
+function sexpAt(t: EdText, cls: ArrayLike<number>, p: number): [number, number] | null {
+  if (p > 0 && Ed.escapingAt(t, cls, p - 1)) p--;
+  if (p >= t.length) return null;
+  const s = Ed.stringAt(t, cls, p);
+  if (s) return [prefixStart(cls, s[0]), s[1]];
+  if (closeAt(t, cls, p)) return [prefixStart(cls, openOf(t, cls, p)), p + 1];
+  if (openAt(t, cls, p)) return [prefixStart(cls, p), closeOf(t, cls, p) + 1];
+  const e = Ed.forwardSexp(t, cls, p);
+  if (e === null) return null;
+  const a = Ed.backwardSexp(t, cls, e);
+  return a === null ? null : [a, e];
+}
+const blanks = /^[ \t]*/;
+/* Whether two pieces of code put side by side would run together into one atom; ESC when L ends in an escaped
+   blank (the space of Emacs Lisp's ?\ , Scheme's #\  or Clojure's \ ), which is code, not a blank. A quote
+   character ending L runs on as well: splice takes a list's quote prefixes away with its brackets, so one left
+   before them belongs to an atom (a#, ?', or #?@ where the dialect reads that as an atom), which what came after
+   would join (#?@#| opens no comment). */
+const runTogether = (l: string, r: string, esc = false) => (esc || /[^\s([{]$/.test(l)) && /^[^\s)\]}]/.test(r);
+/* Indent again, as Lisp, each line that starts after S and before E, but blank ones; point stays on its character
+   (or goes to the first non-blank when it was in the indentation). */
+function reindent(b: EdBuffer, s: number, e: number) {
+  let pt = b.pt;
+  for (let nl = b.rope.indexOf('\n', s); nl >= 0 && nl + 1 < e; nl = b.rope.indexOf('\n', nl + 1)) {
+    const t = b.rope, ls = nl + 1;
+    let ie = ls; while (ie < t.length && (t.charAt(ie) === ' ' || t.charAt(ie) === '\t')) ie++;
+    if (ie >= t.length || t.charAt(ie) === '\n') continue;
+    const len = t.length;
+    b.pt = ls; Ed.indentLine(b);
+    const d = b.rope.length - len;
+    e += d;
+    if (pt >= ie) pt += d; else if (pt >= ls) pt = ie + d;
+  }
+  b.pt = pt;
+}
+const isBlank = (c: string) => c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f';
+/* Whether the character at K is an escaped blank: the space of ?\  or #\ , a character literal's, which an edit
+   trimming blanks keeps, or the bracket put after it would join the literal. blankAt: a blank that is not;
+   spaceAt: a space or tab that is not (the trims that keep the newline ending a comment). */
+const escapedBlank = (t: EdText, cls: ArrayLike<number>, k: number) => k > 0 && isBlank(t.charAt(k)) && Ed.escapingAt(t, cls, k - 1);
+const blankAt = (t: EdText, cls: ArrayLike<number>, k: number) => isBlank(t.charAt(k)) && !escapedBlank(t, cls, k);
+const spaceAt = (t: EdText, cls: ArrayLike<number>, k: number) => (t.charAt(k) === ' ' || t.charAt(k) === '\t') && !escapedBlank(t, cls, k);
+/* The end of the list that opens at O, in the buffer as it is now. */
+const listEnd = (b: EdBuffer, o: number) => closeOf(b.rope, Ed.lexOf(b)!, o) + 1;
+/* The list a slurp or barf acts on: the one whose bracket the cursor is on, else the one around it. */
+function sideList(t: EdText, cls: ArrayLike<number>, p: number): [number, boolean, boolean] {
+  if (openAt(t, cls, p)) return [p, true, true];
+  if (closeAt(t, cls, p)) return [openOf(t, cls, p), false, true];
+  const o = listAround(t, cls, p);
+  return o === null ? refuse('Not in a list') : [o, false, false];
+}
+/* Slurp (lispyville-slurp): the list takes in the expression before its opening bracket, the cursor on that bracket
+   and moving with it, or the one after its closing bracket, the cursor on that bracket or inside the list (where it
+   stays); N times. As lispy-slurp: a blank between what it takes and the list's elements, unless that starts a line. */
+function slurp(b: EdBuffer, n: number) {
+  let [o, front, on] = sideList(b.rope, Ed.lexOf(b)!, b.pt), done = 0;
+  for (; done < n; done++) {
+    const t = b.rope, cls = Ed.lexOf(b)!, q = prefixStart(cls, o), c = closeOf(t, cls, o);
+    if (front) {
+      const s = Ed.backwardSexp(t, cls, q);
+      if (s === null) break;
+      let me = q;
+      if (c === o + 1) while (me > s && spaceAt(t, cls, me - 1)) me--;
+      const mid = t.slice(s, me) + (c !== o + 1 && !blankAt(t, cls, q - 1) ? ' ' : '');
+      const head = t.slice(q, o + 1);
+      Ed.replaceText(b, s, o + 1, head + mid);
+      o = s + head.length - 1; b.pt = o;
+    } else {
+      const e = Ed.forwardSexp(t, cls, c + 1);
+      if (e === null) break;
+      let mid = t.slice(c + 1, e).replace(blanks, '');
+      if (c !== o + 1 && mid[0] !== '\n') mid = ' ' + mid;
+      const pt = b.pt;
+      Ed.replaceText(b, c, e, mid + t.charAt(c));
+      b.pt = on ? c + mid.length : pt;
+    }
+    reindent(b, prefixStart(Ed.lexOf(b)!, o), listEnd(b, o));
+  }
+  if (!done) refuse('Nothing to slurp');
+}
+/* Barf (lispyville-barf): the list puts out its first element, its opening bracket moving past it with the cursor
+   on it, or its last element, the closing bracket moving back past it with the cursor on it, or from inside the
+   list with the cursor where it was; N times. The comments before the last element go out with it. */
+function barf(b: EdBuffer, n: number) {
+  let [o, front, on] = sideList(b.rope, Ed.lexOf(b)!, b.pt), done = 0;
+  for (; done < n; done++) {
+    const t = b.rope, cls = Ed.lexOf(b)!, q = prefixStart(cls, o), c = closeOf(t, cls, o);
+    let reach: number;
+    if (front) {
+      const fe = Ed.forwardSexp(t, cls, o + 1);
+      if (fe === null) break;
+      let k = fe; while (k < c && isBlank(t.charAt(k))) k++;
+      let first = t.slice(o + 1, k).replace(/^\s*/, '');
+      if (!blankAt(t, cls, k - 1)) first += ' ';
+      const head = t.slice(q, o + 1);
+      Ed.replaceText(b, q, k, first + head);
+      o = q + first.length + head.length - 1; b.pt = o;
+      reach = listEnd(b, o);
+    } else {
+      const ls = Ed.backwardSexp(t, cls, c);
+      if (ls === null) break;
+      let j = ls;
+      for (;;) {
+        while (j > o + 1 && blankAt(t, cls, j - 1)) j--;
+        if (j > o + 1 && cls[j - 1] === LC.CMT) { while (j > o + 1 && cls[j - 1] === LC.CMT) j--; continue; }
+        break;
+      }
+      const pt = b.pt, gap = j === o + 1 && !isBlank(t.charAt(j)) ? ' ' : '';
+      Ed.replaceText(b, j, c + 1, t.charAt(c) + gap + t.slice(j, c));
+      b.pt = on ? j : pt >= j ? pt + 1 + gap.length : pt;
+      // To the end of the line the element went out on: the line after a trailing comment's newline too.
+      reach = eol(b.rope, c + 1 + gap.length);
+    }
+    reindent(b, prefixStart(Ed.lexOf(b)!, o), reach);
+  }
+  if (!done) refuse('Nothing to barf');
+}
+/* Raise (lispy-raise-sexp, and with LIST lispyville-raise-list): the expression at the cursor, or with LIST the list
+   around it, takes the place of the list around it, N times; the cursor keeps its place in what was raised. */
+function raise(b: EdBuffer, n: number, list: boolean) {
+  const t0 = b.rope, cls0 = Ed.lexOf(b)!;
+  let s: number, done = 0;
+  if (list) { const o = listAround(t0, cls0, b.pt); if (o === null) return refuse('Not in a list'); s = prefixStart(cls0, o); }
+  else { const x = sexpAt(t0, cls0, b.pt); if (!x) return refuse('No expression here'); s = x[0]; }
+  for (; done < n; done++) {
+    const t = b.rope, cls = Ed.lexOf(b)!, o = listAround(t, cls, s);
+    if (o === null) break;
+    const e = Ed.forwardSexp(t, cls, s)!, c = closeOf(t, cls, o), text = t.slice(s, e), h = bracketStart(t, cls, o);
+    const off = Math.max(0, b.pt - s);
+    // The list goes from its bracket's # on; its other quote prefixes stay, as lispy-raise-sexp keeps them.
+    Ed.replaceText(b, h, c + 1, text);
+    s = h; b.pt = s + off;
+    reindent(b, s, s + text.length);
+  }
+  if (!done) refuse('No list to raise out of');
+}
+/* Splice (lispy-splice): the brackets of the list whose bracket the cursor is on, or of the one around it, go, with
+   its quote prefixes and the blanks just inside it. The cursor goes to the first element (from the opening
+   bracket), the last (from the closing one), or stays on its character. */
+function splice(b: EdBuffer) {
+  const t = b.rope, cls = Ed.lexOf(b)!, p = b.pt;
+  const o = openAt(t, cls, p) ? p : closeAt(t, cls, p) ? openOf(t, cls, p) : listAround(t, cls, p);
+  if (o === null) return refuse('Not in a list');
+  const q = prefixStart(cls, o), c = closeOf(t, cls, o), lead = blanks.exec(t.slice(o + 1, c))![0].length;
+  let ie = c; while (ie > o + 1 + lead && spaceAt(t, cls, ie - 1)) ie--;
+  const inner = t.slice(o + 1 + lead, ie), l = t.charAt(q - 1), r = t.charAt(c + 1);
+  const gl = runTogether(l, inner || r, escapedBlank(t, cls, q - 1)) ? ' ' : '';
+  const gr = inner && runTogether(inner, r, escapedBlank(t, cls, ie - 1)) ? ' ' : '';
+  Ed.replaceText(b, q, c + 1, gl + inner + gr);
+  const from = q + gl.length, last = from + Math.max(0, inner.length - 1);
+  b.pt = p === o ? from : p === c ? last : Math.min(Math.max(from, from + p - (o + 1) - lead), last);
+  reindent(b, q, q + gl.length + inner.length + gr.length);
+}
+/* Wrap (lispy-wrap-round): the expression at the cursor goes in a new list, point after its opening bracket and
+   before a blank, where the head is typed. */
+function wrap(b: EdBuffer) {
+  const t = b.rope, x = sexpAt(t, Ed.lexOf(b)!, b.pt);
+  if (!x) return refuse('No expression here');
+  const text = t.slice(x[0], x[1]);
+  Ed.replaceText(b, x[0], x[1], '( ' + text + ')');
+  b.pt = x[0] + 1;
+  reindent(b, x[0], x[0] + text.length + 3);
+}
+/* Convolute (lispy-convolute-sexp): S, the list whose opening bracket the cursor is on or the one around it, sits in
+   a list I, itself in a list O. What comes before S in I and what comes before I in O change places, and so do
+   what follows S in I and what follows I in O, as lispy-convolute moves them: (A (B S C) D) becomes
+   (B (A S D) C). The cursor goes to the opening bracket of the new inner list. */
+function convolute(b: EdBuffer) {
+  const t = b.rope, cls = Ed.lexOf(b)!, p = b.pt, deep = () => refuse('Not enough depth to convolute');
+  const so = openAt(t, cls, p) ? p : listAround(t, cls, p);
+  if (so === null) return deep();
+  const ss = prefixStart(cls, so), se = closeOf(t, cls, so) + 1, i = listAround(t, cls, ss);
+  if (i === null) return deep();
+  const iq = prefixStart(cls, i), ic = closeOf(t, cls, i), o = listAround(t, cls, iq);
+  if (o === null) return deep();
+  const oq = prefixStart(cls, o), oc = closeOf(t, cls, o);
+  const ip = t.slice(iq, i + 1), before = t.slice(i + 1, ss), op = t.slice(oq, o + 1), outer = t.slice(o + 1, iq);
+  const text = ip + before + op + outer + t.slice(ss, se) + t.slice(ic + 1, oc) + t.charAt(oc) + t.slice(se, ic) + t.charAt(ic);
+  Ed.replaceText(b, oq, oc + 1, text);
+  b.pt = oq + ip.length + before.length + op.length - 1;
+  reindent(b, oq, oq + text.length);
+}
+/* Clone (lispy-clone): N copies of the expression at the cursor, each on a line of its own after it, a blank line
+   between them for a form in column 0; the cursor stays on the original. */
+function clone(b: EdBuffer, n: number) {
+  const t = b.rope, x = sexpAt(t, Ed.lexOf(b)!, b.pt);
+  if (!x) return refuse('No expression here');
+  const add = ((x[0] === bol(t, x[0]) ? '\n\n' : '\n') + t.slice(x[0], x[1])).repeat(n), pt = b.pt;
+  Ed.replaceText(b, x[1], x[1], add);
+  b.pt = pt;
+  reindent(b, x[1], x[1] + add.length);
+}
+/* The text between two lists being joined: what lay between them, or a blank when nothing did, and nothing when
+   only blanks did and one of them is empty. */
+const joint = (mid: string, empty: boolean) => (/^\s*$/.test(mid) ? (empty ? '' : mid || ' ') : mid);
+/* Join (lispy-join): on an opening bracket, the list with the one before it; on a closing bracket, with the one
+   after it; in a string, the string with the one before it, or else after it, when only blanks lie between. The
+   first list's opening bracket and the second's closing one stay, so both must be of one kind with one # prefix
+   (a list does not join a vector, #( or #{), checked before anything changes. The cursor goes to
+   the joined list's bracket on its side, or stays on its character in a string. */
+function join(b: EdBuffer) {
+  const t = b.rope, cls = Ed.lexOf(b)!, p = b.pt, str = Ed.stringAt(t, cls, p);
+  if (str) {
+    const [s0, e0, closed] = str;
+    let k = s0; while (k > 0 && isBlank(t.charAt(k - 1))) k--;
+    const prev = k > 0 && t.charAt(k - 1) === '"' ? Ed.stringAt(t, cls, k - 1) : null;
+    if (prev && prev[2] && prev[1] === k) { Ed.replaceText(b, k - 1, s0 + 1, ''); b.pt = p > s0 ? p - (s0 + 2 - k) : k - 1; return; }
+    let m = e0; while (m < t.length && isBlank(t.charAt(m))) m++;
+    const next = closed && t.charAt(m) === '"' ? Ed.stringAt(t, cls, m) : null;
+    if (next && next[0] === m && next[2]) { Ed.replaceText(b, e0 - 1, m + 1, ''); b.pt = Math.min(p, e0 - 1); return; }
+    return refuse('Nothing to join here');
+  }
+  let o1: number, c1: number, o2: number;
+  if (openAt(t, cls, p)) {
+    const s = Ed.backwardSexp(t, cls, prefixStart(cls, p)), e = s === null ? null : Ed.forwardSexp(t, cls, s);
+    if (e === null || !closeAt(t, cls, e - 1)) return refuse('No list to join with');
+    o1 = openOf(t, cls, e - 1); c1 = e - 1; o2 = p;
+  } else if (closeAt(t, cls, p)) {
+    const e = Ed.forwardSexp(t, cls, p + 1);
+    if (e === null || !closeAt(t, cls, e - 1)) return refuse('No list to join with');
+    o1 = openOf(t, cls, p); c1 = p; o2 = openOf(t, cls, e - 1);
+  } else return refuse('Nothing to join here');
+  const h1 = bracketStart(t, cls, o1), h2 = bracketStart(t, cls, o2);
+  if (t.slice(h1, o1 + 1) !== t.slice(h2, o2 + 1)) return refuse('The lists are of different kinds');
+  // The second list's # goes with its bracket; its other quote prefixes stay, before its first element.
+  const empty = c1 === o1 + 1 || closeAt(t, cls, o2 + 1), mid = joint(t.slice(c1 + 1, h2), empty);
+  Ed.replaceText(b, c1, o2 + 1, mid);
+  const end = listEnd(b, o1);
+  b.pt = p === o2 ? o1 : end - 1;
+  reindent(b, prefixStart(Ed.lexOf(b)!, o1), end);
+}
+/* Split (lispy-split): the list around the cursor becomes two at the cursor (or at the start of the atom it is in),
+   the second on the next line with the first's quote prefixes and brackets, the blanks at the cut going; in a
+   string, the string becomes two, the second on the next line. The cursor goes to the second. */
+function split(b: EdBuffer) {
+  const t = b.rope, cls = Ed.lexOf(b)!;
+  let p = b.pt;
+  if (Ed.inStringAt(t, cls, p)) {
+    if (p > 0 && Ed.escapingAt(t, cls, p - 1)) p++;
+    Ed.replaceText(b, p, p, '"\n"');
+    b.pt = p + 2;
+    reindent(b, p, p + 3);
+    return;
+  }
+  if (Ed.inCommentAt(t, cls, p)) return refuse('Cannot split a comment');
+  const x = closeAt(t, cls, p) ? null : sexpAt(t, cls, p);
+  if (x && x[0] < p) p = x[0];
+  const o = listAround(t, cls, p);
+  if (o === null) return refuse('Not in a list');
+  const q = prefixStart(cls, o), c = closeOf(t, cls, o);
+  let p0 = p; while (p0 > o + 1 && blankAt(t, cls, p0 - 1)) p0--;
+  // The walk back may end in a line comment (on its newline, or in the blanks ending it): the cut goes after that
+  // line, so the new bracket is code, not comment.
+  if (p0 < p && Ed.inCommentAt(t, cls, p0)) p0 = eol(t, p0) + 1;
+  let p1 = p; while (p1 < c && isBlank(t.charAt(p1))) p1++;
+  const head = t.slice(q, o + 1);
+  Ed.replaceText(b, p0, p1, t.charAt(c) + '\n' + head);
+  b.pt = p0 + 2;
+  reindent(b, q, listEnd(b, p0 + 2 + head.length - 1));
+}
+const LISPY: Record<string, (b: EdBuffer, n: number) => void> = {
+  slurp, barf, raise: (b, n) => raise(b, n, false), 'raise-list': (b, n) => raise(b, n, true), splice, wrap, convolute, clone, join, split };
+D('lispy--edit', 'OP &optional N', `Edit the Lisp code at point by its structure, for scm/lispy.scm's commands: OP is slurp, barf,
+raise, raise-list, splice, wrap, convolute, clone, join or split, N the count of the ones that take one (1 when
+absent or not a positive integer). Point is where the Normal-state cursor is, on the character after point. Refuses,
+changing nothing, outside a Lisp buffer and where OP has nothing to act on.`, ([op, n]) => {
+  const b = cur(), name = op instanceof L.Sym ? op.name : '';
+  if (!Object.prototype.hasOwnProperty.call(LISPY, name)) signal('wrong-type-argument', 'lispy--edit: no such edit', op);
+  if (!Ed.isLisp(b) || b.minibuf) refuse('Not a Lisp buffer');
+  const count = typeof n === 'number' && Number.isInteger(n) && n > 0 ? n : 1;
+  LISPY[name](b, count);
+  b.pt = Math.min(Math.max(b.pt, 0), b.rope.length);
+  return false;
+});
 /* ---------- paragraphs, centred view, bookmarks ---------- */
 CMD('fill-paragraph', '*', '', 'Re-wrap the paragraph at point to fill-column (SPC y w).', () => {
   const b = cur(), t = b.rope, width = Number(L.get('fill-column')) || 70;

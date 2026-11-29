@@ -229,6 +229,13 @@ in
   # TypeScript's template strings, Nix's '' strings, interpolations as code), within 2 ms on 10,000 lines.
   edwin-structural = suite "structural" [ "structural.test.mts" ];
 
+  # Structural editing of Lisp code (scm/lispy.scm, src/extras.ts's lispy--edit): lispy-mode on in every Lisp buffer,
+  # *scratch* among them, and off elsewhere; slurp, barf, raise, raise-list, splice, split, join, convolute, clone and
+  # wrap on fixtures by their Normal-state keys, their counts, . and u, each refusal leaving text and point as they
+  # were, atoms with escaped brackets, and the property that every command at random points of random balanced
+  # Scheme, Emacs Lisp and Clojure text, with random counts, leaves it balanced.
+  edwin-lispy = suite "lispy" [ "lispy.test.mts" ];
+
   # The tree-sitter grammar bundle (nix/grammars.nix, test/grammars.py): one grammar for each mode scm/prog.scm
   # declares; each library loads with py-tree-sitter, exports its symbol and has an ABI version tree-sitter
   # accepts, and each query file the manifest lists is there, has patterns and compiles against its grammar.

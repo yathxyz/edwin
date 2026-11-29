@@ -8424,6 +8424,115 @@ keys and git's conflict and time-machine modes need Evil keys that hold only whi
   and `nix build .#edwin` (unit 17, `tests/gui.rs` 5 and 1 ignored, `tests/terminal.rs` 31). `nix flake check`:
   all checks passed (`edwin-dired` 22, `edwin-front` 9, `edwin-brain` 34, `edwin-lockdown` 6, `edwin-security` 18 among them).
 
+## Structural editing of Lisp code: slurp, barf, raise, splice, wrap, convolute, clone, join and split (done)
+
+Asked 2026-11-18 (the Emacs-to-Edwin plan, package `lang-lispy-structural`, on lang-lisp-modes and
+lang-evil-minor-maps): lispy's structural commands, with the keys the owner's Emacs gives them through lispyville's
+`slurp/barf-lispy` and `additional` key themes (items 2, 3 and 9 of the structural-editing audit, in part).
+
+- **`lispy-mode`** (scm/lispy.scm, a buffer-local minor mode, no lighter) is on in every Lisp buffer
+  (`lisp-buffer?`: Scheme, Emacs Lisp, Common Lisp, Clojure, Racket, *scratch*) and off in any other: turned on or
+  off from `find-file-hook` and `after-change-major-mode-hook`, as eglot-mode is, and in the buffers that exist when
+  the file loads. Its keys are Normal-state keys of the mode (lang-evil-minor-maps): `>` lispy-slurp, `<`
+  lispy-barf, `M-r` lispy-raise-sexp, `M-R` lispy-raise-list, `M-s` lispy-splice, `M-S` lispy-split, `M-J`
+  lispy-join, `M-v` lispy-convolute-sexp and `M-(` lispy-wrap-round. `lispy-clone` has no key (M-x).
+- **The edits** are one primitive, `lispy--edit OP N` (src/extras.ts), the commands thin wrappers around it. Each
+  works on the buffer's Lisp lexer: it moves whole brackets (with their quote prefixes) or whole expressions, so a
+  balanced buffer stays balanced, then indents the lines it moved or changed as `=` would. One command is one undo
+  step, and each but wrap is `.`'s repeat. Point is read as the Normal-state cursor shows it: on the character
+  after it.
+  - **slurp**, with a count: on a list's closing bracket, the expressions after it come in and the bracket and
+    cursor move on; inside the list the same, the cursor staying; on its opening bracket, the expressions before
+    it come in, the bracket and cursor moving back (lispyville-slurp). A blank goes between unless what comes in
+    starts its own line. It stops early when there is nothing more to take.
+  - **barf**, with a count: from the closing bracket or inside, the last element goes out, with the comments before
+    it (the closing bracket moves before them), the cursor following the bracket only when it was on it; from the
+    opening bracket, the first element goes out to the left and the bracket moves on with the cursor. The lines
+    indented again run to the end of the line the element went out on: when it carries a line comment, the line
+    after that comment's newline too (`(a b ; c\n) d` gives `(a) b ; c\nd`, not `(a) b ; c\n d`).
+  - **raise-sexp** (count): the expression at the cursor (the list whose bracket it is on, the string or atom it is
+    in, or the expression after a blank or comment) replaces the list around it, keeping that list's quote
+    prefixes; the cursor keeps its place in what was raised. **raise-list** (count) does so with the list around
+    the cursor, as lispyville-raise-list.
+  - **splice**: the list whose bracket the cursor is on, or the list around it, loses its brackets, its quote
+    prefixes and the blanks just inside; a blank is put where code would otherwise run together (`a(b)c` gives
+    `a b c`). From the opening bracket the cursor goes to the first element, from the closing one to the last.
+  - **Escaped blanks.** The space of a character literal (Emacs Lisp's `?\ `, Scheme's `#\ `, Clojure's `\ `) is
+    code: splice, slurp, barf and split, which trim the blanks at a list's end or at a cut, keep it, so the bracket
+    put after it never joins the literal (`(f (a ?\ ))` spliced gives `(f a ?\ )`, not `(f a ?\)`), and they put
+    a blank after it as after any atom (`(f ?\ (a))` slurped from the opening bracket gives `(f (?\  a))`). The
+    trims at a list's end take spaces and tabs only, so the newline ending a comment stays.
+  - **split**: the list around the cursor becomes two before the expression at the cursor (from the middle of an
+    atom, before the atom; on the closing bracket, before it, the second list empty), the second on the next line
+    with the same quote prefixes and bracket; in a string, the string becomes two. The blanks at the cut go; when
+    they end in a line comment (on its newline, or in the blanks ending it, as after Clojure's ` #;(z) `), the
+    first list closes on the line after the comment, so its bracket is code: `(f (a ; c \n   b))` gives `(f (a ; c
+    \n    )\n   (b))`, never `(f (a ; c )...`, which would comment the bracket out. **join**: on an opening bracket, the list with the expression before it; on a closing
+    bracket, with the one after it; in a string, with the string before it, or else after it, when only blanks lie
+    between. Only the two brackets in the middle go (the second list's quote prefix stays, as lispy-join leaves it).
+  - **convolute**: `(A (B S C) D)` becomes `(B (A S D) C)`, S the list whose opening bracket the cursor is on or the
+    list around it; the cursor goes to the new inner list's opening bracket.
+  - **clone** (count): copies of the expression at the cursor, each on a line of its own after it, a blank line
+    between for a form in column 0; the cursor stays on the original.
+  - **wrap** (`M-(`): the expression at the cursor goes into `( EXPR)`, point after the new bracket, Insert state,
+    so the head is typed next.
+- **Refusals** (user-error, nothing changed): `Not in a list` (slurp, barf, raise-list, splice, split at top
+  level), `Nothing to slurp`, `Nothing to barf` (an empty list, or one of comments only), `No expression here`
+  (raise, wrap, clone with nothing after point), `No list to raise out of`, `Cannot split a comment`, `Nothing to
+  join here`, `No list to join with`, `The lists are of different kinds` (`(a)` with `[b]`), `Not enough depth to
+  convolute`, and `Not a Lisp buffer` for `lispy--edit` (so the M-x commands) anywhere else. A bracket with no
+  partner signals scan-error (`Unbalanced parentheses`). In a read-only buffer every command signals
+  buffer-read-only with point where it was.
+- **Core changes.** `Ed.forwardSexp` and `Ed.backwardSexp` (src/editor-core.ts) read a backslash and the character
+  after it as part of an atom, so Emacs Lisp's `a\(b` and Clojure's `\(` are one expression; before, the atom ended
+  before the escaped bracket and wrapping or slurping it split the escape from its bracket (the property test found
+  it). A backslash in a comment escapes nothing. The rule is the same in every dialect, so every sexp motion
+  gets it (Scheme's `#\(` already lexed as one atom). `Ed.replaceText` checks the buffer's read-only state before
+  it moves point: before, it set point to the start of the replaced span and only then let `deleteText` signal, so
+  a refused edit (`>` in a read-only `(a ‸b) c`) left point on the `)`.
+- **Choices and differences from Emacs.** `>` and `<` in Normal state are slurp and barf in Lisp buffers, as
+  lispyville's theme makes them, so `>>` and `<<` no longer shift lines there. Visual `>` and `<` still shift:
+  the mode binds them to the shifts in Visual state, which otherwise reads the Normal-state maps; and with the
+  mode turned off `>>` and `<<` shift again. The `M-` keys reach Visual state through the Normal-state map: they
+  act at point, ignoring the region, and Visual state stays. In Normal state in a Lisp buffer `M-s` is splice, so
+  the `M-s` prefix (`M-s g` grep, `M-s l`, `M-s i`) is not reached there, and `M-v` is convolute, not
+  scroll-down-command, as in the owner's Emacs. Counts are taken by `>`, `<`, `M-r`, `M-R` and clone; the others
+  ignore one. join refuses lists of different kinds and split refuses in a comment, where lispy does something;
+  convolute's cursor and splice's are Edwin's choice, as are the blanks splice adds.
+- **Not in it:** lispy's special keys (one-letter commands at a bracket), drag (`M-j`, `M-k`), `M-t`, the
+  `additional-insert` keys (`M-i`, `M-a`, `M-o`, `M-O`), Visual-state and Insert-state forms of these commands,
+  lispyville's operators (lang-lispy-operators), and wrapping in `[ ]` or `{ }`.
+- **Checked by** `nix build .#checks.x86_64-linux.edwin-lispy`, a new suite (test/lispy.test.mts, 11 tests): the mode
+  on in .scm, .el, .clj, .lisp, .rkt and *scratch*, off in .txt, .md and .py and after a change to text-mode;
+  `>>` shifting with the mode off, Visual `>` and `<` shifting lines and Visual `M-r` acting at point; each command
+  by its key on fixtures, with text and point, counts, comments, quote prefixes, strings, vectors and escaped
+  brackets (and a backslash at the end of a comment, which escapes nothing); escaped-space literals in .el, .scm and
+  .clj before and after brackets under splice, slurp, barf and split, and a comment's newline kept at a list's end;
+  split with a line comment before the cut, without trailing blanks, with them (in .scm, on a closing bracket, in
+  .el, and after Clojure's `#;(z) `), and barf of an element with a trailing comment (from inside and from the
+  closing bracket), the line after it indented again; `.` after each command but wrap, and `u`; each refusal
+  with text and point unchanged, `Not a Lisp buffer` in the minibuffer among them; every command in a read-only
+  buffer (the 9 keys and M-x lispy-clone), text, point and Normal state unchanged and `Buffer is read-only`
+  echoed; and a property: 1440 commands, random keys with random counts at random points of random balanced Scheme,
+  Emacs Lisp, Clojure, Racket and Common Lisp texts (8 seeds, 30 texts each; 37 of them with Clojure's `{ }` or
+  `#{ }` read as brackets, 219 with an escaped-space literal, both asserted), every result balanced as its dialect
+  reads it, each bracket closed by one of its kind (817 changed the text, 610 refused). Seeds 1019 and 1026 are
+  two the reviewer's wider run found: they reach `M-S` after a ` #;(z) ` piece, which Clojure reads as a line
+  comment ending in a blank. Each refusal and scan-error site made not to signal fails the suite (23 mutations:
+  the 17 `refuse` calls, `Not a Lisp buffer` among them, convolute's `deep` and its 3 calls, `closeOf`'s and
+  `openOf`'s scan errors), and so does taking out `|| b.minibuf`, any of the escape checks in the blank trims
+  (`spaceAt`, `blankAt`, `escapedBlank` at their 8 sites; the walks where an escaped blank cannot change the result
+  use plain `isBlank`), or split's own case for the closing bracket; the new tests and the property fail on the code
+  before the escape fix. With split's step past the comment put back to one character (`p0++`), the split fixtures
+  and the property (seed 1019, round 27) fail; with barf's reach put back to `c + 1`, the barf fixture fails; with
+  `replaceText`'s read-only check taken out, the read-only test fails (point on the `)`). So does taking out the
+  sexp core change, its comment guard, the step back over an escape in the
+  expression at point, or the Visual-state binding. Also passed: `edwin-prog` (76),
+  `edwin-structural` (219), `edwin-scheme` (38), `edwin-headless` (21, its list of shipped Scheme now naming
+  lispy), `edwin-typecheck`, `nix build .#edwin` (unit 41 and 3 ignored, `tests/gui.rs` 5 and 1 ignored,
+  `tests/terminal.rs` 37 and 1 ignored) and `nix flake check --max-jobs 2` (exit 0; `edwin-dired` 26, `edwin-front`
+  9, `edwin-brain` 34, `edwin-lockdown` 6, `edwin-security` 21 among them).
+
 ## The desktop daemon can be given a hub (done)
 
 Asked 2026-11-16 (the Emacs-to-Edwin plan, package `proc-daemon-hub-option`; owner decision 3: no desktop hub for
