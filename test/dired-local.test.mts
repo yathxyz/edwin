@@ -311,6 +311,7 @@ test('remote grep distinguishes escaped names and delimiter lookalikes and jumps
   const prev = cur(), origin = Ed.getBufferCreate('remote grep origin'), origRemote = Ed.hooks.remoteFiles;
   origin.file = `${dir}/origin`;
   const visits: string[] = [];
+  const results: EdwinCore[] = [];
   Ed.hooks.remoteFiles = {
     isPath: (name: string | null) => name?.startsWith('/ssh:') ?? false,
     parent: (name: string) => name.slice(0, name.lastIndexOf('/')),
@@ -323,6 +324,7 @@ test('remote grep distinguishes escaped names and delimiter lookalikes and jumps
       visits.push(name);
       const b = Ed.getBufferCreate(`remote grep result ${visits.length}`);
       b.file = name; b.text = 'first\n0123needle\n';
+      results.push(b);
       return b;
     },
   };
@@ -341,6 +343,7 @@ test('remote grep distinguishes escaped names and delimiter lookalikes and jumps
     assert.deepEqual(visits, hits.map(hit => hit.name));
   } finally {
     if (E.mini) await keys('C-g');
+    for (const b of [origin, ...results]) L.call('kill-buffer', [b]);
     Ed.hooks.remoteFiles = origRemote;
     Ed.setWindowBuffer(prev);
   }

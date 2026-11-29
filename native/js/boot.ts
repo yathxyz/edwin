@@ -14,15 +14,11 @@ const FILES = ['scheme', 'runtime', 'text', 'undo-tree', 'editor-core', 'editor-
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'direct';
-/* Agent installers only run in a served frame. Leave their source out of the standalone snapshot. */
-for (const f of FILES) if (globalThis.EdBootAttach || !f.startsWith('agent-')) N.load(f);
-N.load('brain-status');
-const Ed = globalThis.Ed, L = globalThis.L;
-/* A remote edwind supplies Scheme code: don't let it initiate SSH from this machine. */
-if (!N.edwind()?.[0].startsWith('ssh://')) {
-  N.load('native/remote-helper');
-  N.load('native/remote-files');
+/* Agent installers only run in served frames. Standalone loads views and rendering after snapshot restore. */
+for (const f of FILES) {
+  if (globalThis.EdBootAttach || (!f.startsWith('agent-') && f !== 'history-view' && f !== 'display')) N.load(f);
 }
+const Ed = globalThis.Ed, L = globalThis.L;
 
 /* A terminal's settings, after the shipped Scheme and before the user's init.scm, which may change them:
    C-z suspends in Vim's states, as in Vim, and C-x C-z in every state, as in Emacs; a saved file ends in a

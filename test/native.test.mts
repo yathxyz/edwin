@@ -103,7 +103,7 @@ test('host-native.ts: repeated home separators do not select a root-relative mod
   const loaded: string[] = [];
   const ctx = vm.createContext({ __n: {
     windows: () => false, env: (k: string) => k === 'HOME' ? '/home/u' : null, cwd: () => '/w',
-    realpath: () => null,
+    realpath: () => null, edwind: () => null,
     moduleSuffix: () => '.so', modulePath: (p: string) => p, moduleLoad: (p: string) => loaded.push(p),
   } });
   vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
@@ -126,7 +126,7 @@ test('host-native.ts: Windows local files keep their volume and home', () => {
 test('host-native.ts: Windows verbatim drives reach the module loader, but UNC and devices do not', () => {
   const resolved: string[] = [];
   const ctx = vm.createContext({ __n: {
-    windows: () => true, env: () => null, cwd: () => 'D:\\work', moduleSuffix: () => '.dll',
+    windows: () => true, env: () => null, cwd: () => 'D:\\work', edwind: () => null, moduleSuffix: () => '.dll',
     modulePath: (p: string) => { resolved.push(p); return null; },
   } });
   vm.runInContext(coreSource('scheme').text, ctx);

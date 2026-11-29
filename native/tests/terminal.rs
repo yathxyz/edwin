@@ -947,8 +947,7 @@ fn help_version_and_bad_options_need_no_terminal() {
     }
 }
 
-/// edwinclient -n -c with no display to open the window on: said, with status 1, before it detaches, and at once;
-/// the terminal it was run from is not taken.
+/// `edwinclient -n -c` reports an unavailable window before it detaches or takes the terminal.
 #[test]
 fn no_wait_without_a_display_says_so_and_leaves_the_terminal_alone() {
     let d = workdir("no-wait-no-display");
@@ -965,14 +964,13 @@ fn no_wait_without_a_display_says_so_and_leaves_the_terminal_alone() {
     assert_eq!(t.exit(), 1);
     assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
     t.pump(200);
-    assert!(
-        contains(
-            &t.out,
-            b"edwinclient: cannot open a window: no display (DISPLAY and WAYLAND_DISPLAY are unset)"
-        ),
-        "{:?}",
-        tail(&t.out)
-    );
+    let why = if cfg!(feature = "gui") {
+        "no display (DISPLAY and WAYLAND_DISPLAY are unset)"
+    } else {
+        "this edwin was built without the window (the gui feature)"
+    };
+    let message = format!("edwinclient: cannot open a window: {why}");
+    assert!(contains(&t.out, message.as_bytes()), "{:?}", tail(&t.out));
     assert!(!contains(&t.out, b"\x1b[?1049h"), "the terminal was taken");
     assert!(!d.join("a.txt").exists());
 }

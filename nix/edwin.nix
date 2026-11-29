@@ -219,8 +219,7 @@ rustPlatform.buildRustPackage {
   buildAndTestSubdir = "native";
   cargoRoot = "native";
   cargoLock.lockFile = ../native/Cargo.lock;
-  cargoBuildNoDefaultFeatures = !withGui;
-  cargoCheckNoDefaultFeatures = !withGui;
+  buildNoDefaultFeatures = !withGui;
   cargoTestFlags = lib.optionals (!withGui) [
     "--bin"
     "edwin"

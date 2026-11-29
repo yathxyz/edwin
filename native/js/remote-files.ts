@@ -41,7 +41,7 @@ function parent(name: string) {
   return a.authority + (path.slice(0, path.lastIndexOf('/')) || '/');
 }
 const quote = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'";
-const helper = 'exec python3 -X utf8 -c ' + quote(edwinRemoteHelper) + ' ';
+let helper: string | undefined;
 const connection = (a: Address) => {
   let c = connections.get(a.authority);
   if (!c) connections.set(a.authority, c = { generation: ++generation, tail: Promise.resolve() });
@@ -72,6 +72,10 @@ function request<T>(name: string, op: string, args: unknown[] = [], input: numbe
   };
   const run = async () => {
     if (cancelled) return L.quit();
+    if (helper === undefined) {
+      N.load('native/remote-helper');
+      helper = 'exec python3 -X utf8 -c ' + quote(edwinRemoteHelper) + ' ';
+    }
     for (let attempt = 0;; attempt++) {
       const id = crypto.randomUUID(), cmd = helper + quote(JSON.stringify([id, op, a.path, ...args]));
       const r = await globalThis.EdNativeHost.runSsh(a.dest, a.port, cmd, input, c.generation, progress, cancel => { stop = cancel; }, op === 'grep');
