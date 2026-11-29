@@ -116,6 +116,37 @@ test('fs-delete: files and links go, a link never takes its target, a full direc
   assert.deepEqual(fs.readdirSync(at('rm')), ['target.md']);
 });
 
+test('listed deletion verifies the directory identity and never follows a final link', { skip: process.platform !== 'linux' }, async () => {
+  const inbox = at('listed-delete/inbox'), old = at('listed-delete/old');
+  put('listed-delete/inbox/report.txt', 'listed\n');
+  put('listed-delete/inbox/full/nested/item.txt');
+  const listed = (await call('fs-list', { dir: inbox })).value;
+  assert.equal(typeof listed.identity, 'string');
+  fs.renameSync(inbox, old);
+  put('listed-delete/inbox/report.txt', 'replacement\n');
+  const req = { dir: listed.dir, identity: listed.identity, name: 'report.txt' };
+  await refused('fs-delete', req, 'a different directory at the same path');
+  assert.equal(fs.readFileSync(path.join(inbox, 'report.txt'), 'utf8'), 'replacement\n');
+  fs.rmSync(inbox, { recursive: true });
+  fs.symlinkSync(old, inbox);
+  await refused('fs-delete', req, 'even a link to the original directory is not a valid listing');
+  assert.equal(fs.readFileSync(path.join(old, 'report.txt'), 'utf8'), 'listed\n');
+  fs.unlinkSync(inbox);
+  fs.renameSync(old, inbox);
+  fs.symlinkSync('full', path.join(inbox, 'to-full'));
+  req.identity = (await call('fs-list', { dir: inbox })).value.identity;
+  assert.equal((await call('fs-delete', { ...req, name: '../inbox/report.txt' })).code, 'bad_request');
+  const link = (await call('fs-delete', { ...req, name: 'to-full', recursive: true })).value;
+  assert.equal(link.deleted, true);
+  const full = { ...req, identity: link.identity, name: 'full' };
+  assert.equal((await call('fs-delete', full)).value.nonEmpty, true);
+  const removed = (await call('fs-delete', { ...full, recursive: true })).value;
+  assert.equal(removed.deleted, true);
+  assert.equal((await call('fs-delete', { ...req, identity: removed.identity })).value.deleted, true);
+  const protectedListing = (await call('fs-list', { dir: '~' })).value;
+  await refused('fs-delete', { dir: protectedListing.dir, identity: protectedListing.identity, name: '.ssh', recursive: true }, 'listing does not grant write authority');
+});
+
 test('fs-delete: an open buffer of a deleted file stays, marked deleted', async () => {
   const f = put('rm2/open.md', 'kept in the buffer\n');
   const o = await c.open(f);

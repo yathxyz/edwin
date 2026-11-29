@@ -1,7 +1,8 @@
-// Files (spec §8.3): byte-preserving reads with a 32 MiB edit limit, atomic encoded saves, hashes.
+// Files (spec §8.3): bounded, byte-preserving reads, atomic encoded saves, hashes.
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
+import { PathError } from './paths.mts';
 import '../src/file-codec.ts';
 
 const windows = process.platform === 'win32';
@@ -31,51 +32,72 @@ export function fileCoding(coding: unknown): EdFileCoding | undefined {
   }
 }
 
-/* Every regular file has a decoding; binary and files over 32 MiB can only open read-only. */
-export interface TextFile { text: string; disk: DiskFormat; big: boolean; stat: fs.Stats; bytes: number }
-export function readText(real: string, fd?: number, coding?: EdFileCoding, known?: DiskFormat): TextFile {
+/* Reject devices and directories before opening, and validate the same descriptor we will read.
+   O_NONBLOCK prevents a pathname replacement with a FIFO from stalling the opener. */
+export function withRegularRead<T>(real: string, use: (fd: number, stat: fs.Stats) => T, followSymlink = false): T {
+  const check = (stat: fs.Stats) => {
+    if (!stat.isFile()) throw new FileError('refused_path', `${real}: ${stat.isDirectory() ? 'EISDIR' : 'not a regular file'}`);
+    return stat;
+  };
+  check(followSymlink ? fs.statSync(real) : fs.lstatSync(real));
+  const fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) |
+    (followSymlink ? 0 : (fs.constants.O_NOFOLLOW ?? 0)));
+  try { return use(fd, check(fs.fstatSync(fd))); } finally { fs.closeSync(fd); }
+}
+
+/* Use the stat size for the common case, but always test for EOF at that size. If the file
+   grew or reports a synthetic size, never read more than one byte past the cap. */
+const probeByte = Buffer.allocUnsafe(1);
+function readAtMost(fd: number, initial: number, limit: number, exceeded: () => FileError): Buffer {
+  const bytes = Buffer.allocUnsafe(initial);
+  let size = 0;
+  while (size < initial) {
+    const n = fs.readSync(fd, bytes, size, initial - size, null);
+    if (!n) return bytes.subarray(0, size);
+    size += n;
+  }
+  if (!fs.readSync(fd, probeByte, 0, 1, null)) return bytes;
+  if (size === limit) throw exceeded();
+  const chunks = [bytes, Buffer.from(probeByte)];
+  size++;
+  while (size <= limit) {
+    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, limit + 1 - size));
+    const n = fs.readSync(fd, chunk, 0, chunk.length, null);
+    if (!n) return Buffer.concat(chunks, size);
+    size += n;
+    chunks.push(chunk.subarray(0, n));
+  }
+  throw exceeded();
+}
+
+export interface TextFile { text: string; disk: DiskFormat; bytes: number }
+export interface TextReadOptions { limit?: number; coding?: EdFileCoding; known?: DiskFormat; check?: (fd: number) => void; followSymlink?: boolean }
+export function readText(real: string, { limit, coding, known, check, followSymlink }: TextReadOptions = {}): TextFile {
+  const cap = limit ?? BIG;
+  const exceeded = () => new FileError('refused_path', `${real}: file exceeds the ${limit === undefined ? `${BIG >> 20} MiB` : 'layout'} read limit`);
   try {
-    const stat = fd === undefined ? fs.statSync(real) : fs.fstatSync(fd);
-    const bytes = fs.readFileSync(fd ?? real);
-    return decodeText(bytes, stat, coding ?? (known && sameDisk(diskState(stat), known.identity) ? known.coding : undefined));
+    return withRegularRead(real, (fd, stat) => {
+      check?.(fd);
+      if (stat.size > cap) throw exceeded();
+      const identity = diskState(stat);
+      const selected = coding ?? (known && sameDisk(identity, known.identity) ? known.coding : undefined);
+      const bytes = readAtMost(fd, stat.size, cap, exceeded);
+      const { text, ...format } = globalThis.EdFileCodec.decode(bytes, selected);
+      return { text, disk: { format, coding: selected, trailing: !bytes.length || text.endsWith('\n'), identity }, bytes: bytes.length };
+    }, followSymlink);
   } catch (e) {
-    if (e instanceof FileError || !e.code) throw e;
+    if (e instanceof FileError || e instanceof PathError || !e.code) throw e;
     throw new FileError(e.code === 'ENOENT' ? 'no_buffer' : 'refused_path', `${real}: ${e.code}`);
   }
 }
 
-/* Layout opens never read devices or FIFOs, even if the entry changed after path authorization. */
-export function readRegularText(real: string, limit: number, check?: (fd: number) => void): TextFile {
-  let fd: number | undefined;
-  try {
-    if (!fs.lstatSync(real).isFile()) throw new FileError('refused_path', `${real}: not a regular file`);
-    fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0));
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile()) throw new FileError('refused_path', `${real}: not a regular file`);
-    if (stat.size > limit) throw new FileError('refused_path', `${real}: file exceeds the layout read limit`);
-    check?.(fd);
-    const chunks: Buffer[] = [];
-    let size = 0;
-    while (size <= limit) {
-      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, limit + 1 - size));
-      const n = fs.readSync(fd, chunk, 0, chunk.length, null);
-      if (n === 0) return decodeText(Buffer.concat(chunks, size), stat);
-      size += n;
-      chunks.push(chunk.subarray(0, n));
-    }
-    throw new FileError('refused_path', `${real}: file exceeds the layout read limit`);
-  } catch (e) {
-    if (e instanceof FileError || !e.code) throw e;
-    throw new FileError(e.code === 'ENOENT' ? 'no_buffer' : 'refused_path', `${real}: ${e.code}`);
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+/* Before format metadata, the daemon stripped a second leading UTF-8 BOM and normalized every CRLF.
+   Only mixed UTF-8 files need an offset-preserving migration; uniform CRLF still decodes as LF. */
+export function legacyMixedText(disk: TextFile): string | undefined {
+  const { encoding, binary, eol } = disk.disk.format;
+  if (!binary && encoding === 'utf-8' && eol === 'lf' && disk.text.includes('\r\n')) {
+    return disk.text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   }
-}
-
-function decodeText(bytes: Buffer, stat: fs.Stats, coding?: EdFileCoding): TextFile {
-  const { text, ...format } = globalThis.EdFileCodec.decode(bytes, coding);
-  const disk = { format, coding, trailing: !bytes.length || text.endsWith('\n'), identity: diskState(stat) };
-  return { text, disk, big: bytes.length > BIG, stat, bytes: bytes.length };
 }
 
 /* Write TEXT to REAL atomically (R8.7): fsync a temp file in the same directory, then rename.
@@ -87,22 +109,22 @@ export function saveAtomic(real: string, text: string, format: EdFileFormat, bef
   const dir = path.dirname(real);
   let existing: fs.Stats | null = null;
   try { existing = fs.statSync(real); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  if (existing && !existing.isFile()) throw new FileError('refused_path', `${real}: not a regular file`);
   let trailing = true;
   if (existing?.size) {
     trailing = before.trailing;
     if (!sameDisk(diskState(existing), before.identity)) {
       // An external write can land before the watcher. Keep its trailing-newline policy just
       // as for an unchanged file; UTF-16's final newline is a code unit, not its last byte.
-      const fd = fs.openSync(real, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
-      try {
+      withRegularRead(real, (fd, { size }) => {
         const bytes = Buffer.alloc(2);
-        const size = fs.fstatSync(fd).size, head = fs.readSync(fd, bytes, 0, 2, 0);
+        const head = fs.readSync(fd, bytes, 0, 2, 0);
         const le = head === 2 && bytes[0] === 0xff && bytes[1] === 0xfe;
         const be = head === 2 && bytes[0] === 0xfe && bytes[1] === 0xff;
         const n = le || be ? 2 : 1;
         trailing = size === 0 || (fs.readSync(fd, bytes, 0, n, Math.max(0, size - n)) === n &&
           (le ? bytes[0] === 10 && bytes[1] === 0 : be ? bytes[0] === 0 && bytes[1] === 10 : bytes[0] === 10));
-      } finally { fs.closeSync(fd); }
+      });
     }
   }
   const appendNewline = trailing && text.length > 0 && !text.endsWith('\n');

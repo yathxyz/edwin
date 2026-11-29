@@ -850,11 +850,6 @@ for (const n of ['evil-ex', 'evil-ex-substitute', 'evil-ex-global', 'evil-ex-vgl
   put(n, 'evil-repeat', intern('abort'));
 
 /* ---------- files and buffers for the ex commands ---------- */
-D('write-region', 'START END FILENAME', 'Save the text from START to END as FILENAME without visiting it.', ([s, e, f]: SchemeValue[]) => {
-  const b = cur(), a = s === false ? 0 : num(s) - 1, z = e === false ? b.rope.length : num(e) - 1;
-  if (H.remoteFiles?.isPath(String(f))) return H.remoteFiles.writeRegion(String(f), b, a, z);
-  Ed.Store.set(String(f), b.rope.slice(a, z)); Ed.message(`Wrote ${f}`); return false;
-});
 D('insert-file-contents', 'FILENAME', 'Insert the saved file FILENAME at point. Return its length.', ([f]: SchemeValue[]) => {
   if (H.remoteFiles?.isPath(String(f))) return H.remoteFiles.insertFile(cur(), String(f));
   const v = Ed.Store.get(String(f)); if (v === null) signal('user-error', `E484: Can’t open file ${f}`);
