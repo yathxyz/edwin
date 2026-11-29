@@ -103,6 +103,7 @@ test('host-native.ts: repeated home separators do not select a root-relative mod
   const loaded: string[] = [];
   const ctx = vm.createContext({ __n: {
     windows: () => false, env: (k: string) => k === 'HOME' ? '/home/u' : null, cwd: () => '/w',
+    realpath: () => null,
     moduleSuffix: () => '.so', modulePath: (p: string) => p, moduleLoad: (p: string) => loaded.push(p),
   } });
   vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
@@ -112,7 +113,7 @@ test('host-native.ts: repeated home separators do not select a root-relative mod
 
 test('host-native.ts: Windows local files keep their volume and home', () => {
   const ctx = vm.createContext({
-    __n: { windows: () => true, env: (k: string) => k === 'USERPROFILE' ? 'C:\\Users\\u' : null, cwd: () => 'D:\\work' },
+    __n: { windows: () => true, env: (k: string) => k === 'USERPROFILE' ? 'C:\\Users\\u' : null, cwd: () => 'D:\\work', realpath: () => null },
   });
   vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
   const H = ctx.EdNativeHost;
@@ -144,12 +145,14 @@ test('a slow frame open leaves the whole welcome deadline after hello', () => {
   let now = 0;
   const sent: string[] = [], errors: string[] = [], exits: number[] = [];
   const scm = new URL('../scm/', import.meta.url);
+  const sources = new Map(readdirSync(scm).map(f => [f, readFileSync(new URL(f, scm), 'utf8')]));
   const ctx = vm.createContext({
-    __scm: Object.fromEntries(readdirSync(scm).map(f => [f, readFileSync(new URL(f, scm), 'utf8')])),
     __n: {
+      scmSource: (name: string) => sources.get(name) ?? null,
       now: () => now, args: () => [], client: () => true, windows: () => false, edwind: () => ['/test.sock', 1],
       moduleSuffix: () => null, workerCount: () => 1,
       env: () => null, cwd: () => '/', readFile: () => null, mkdirs() {}, guiSize: () => null,
+      realpath: () => null,
       ttyOpen: () => true, ttySize: () => [80, 24], ttyWrite() {}, ttyFlush() {}, ttyClose() {},
       sockSend: (_id: number, s: string) => sent.push(JSON.parse(s).t),
       eprint: (s: string) => errors.push(s), exit: (code: number) => exits.push(code),
