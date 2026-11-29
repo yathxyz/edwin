@@ -197,9 +197,9 @@ test('cancel and a timeout reject the request, tell the server, and drop its lat
   assert.equal(c.pending(), 2);
   z.cancel(); y.cancel();
   await assert.rejects(z); await assert.rejects(y, /longer: cancelled/);
-  /* C-g: EdPool.interruptible cancels it */
+  /* C-g: interrupt the foreground wait and cancel its request. */
   const g = c.request('waits');
-  const w = (globalThis as unknown as { EdPool: Edwin }).EdPool.interruptible(g);
+  const w = Ed.jobs.waitFor(g, () => g.cancel());
   Ed.feedKey('C-g');
   await assert.rejects(w, (e: unknown) => kind(e) === 'quit');
   await assert.rejects(g, /cancelled/);

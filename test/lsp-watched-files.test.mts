@@ -32,6 +32,7 @@ const replace = (p: string, text: string) => { fs.writeFileSync(p + '.new', text
 
 let exists = 0;
 const resolve = (n: string) => (n.startsWith('/') ? path.normalize(n) : path.resolve(DIR, n));
+const directoryId = (st: fs.BigIntStats) => `${st.dev}:${st.ino}:${st.ctimeNs}`;
 host.files = {
   resolve, cwd: DIR, temp: [TEMP],
   truename: (n: string) => { const p = resolve(n); try { return fs.realpathSync(p); } catch (e) { return p; } },
@@ -52,9 +53,22 @@ host.files = {
     /* BIG holds 10001 names that are not there, each read turning them by one: a listing cut at 10000 keeps
        another set of them every time */
     names: (d: string) => (d === BIG ? (big.push(big.shift()!), big.slice()) : d === VAR ? varNames.slice() : fs.readdirSync(d)),
+    list(d: string) {
+      return { names: this.names(d), identity: directoryId(fs.lstatSync(d, { bigint: true })) };
+    },
     rename: (src: string, dst: string) => fs.renameSync(src, dst),
     copy: (src: string, dst: string) => fs.cpSync(src, dst, { recursive: true, force: false, errorOnExist: true }),
-    rmdir: (p: string, recursive: boolean) => (recursive ? fs.rmSync(p, { recursive: true }) : fs.rmdirSync(p)),
+    removeAt(dir: string, identity: string, name: string, recursive: boolean) {
+      const st = fs.lstatSync(dir, { bigint: true });
+      if (!st.isDirectory() || directoryId(st) !== identity) throw new Error('Listed directory changed');
+      const p = path.join(dir, name);
+      if (!fs.lstatSync(p).isDirectory()) fs.unlinkSync(p);
+      else if (recursive) fs.rmSync(p, { recursive: true });
+      else {
+        try { fs.rmdirSync(p); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOTEMPTY') return { deleted: false, identity }; throw e; }
+      }
+      return { deleted: true, identity: directoryId(fs.lstatSync(dir, { bigint: true })) };
+    },
     mkdir: (p: string) => { fs.mkdirSync(p, { recursive: true }); },
   },
 };
