@@ -813,20 +813,32 @@ fn edwind(
 }
 
 /* ---------- the window (DT2): through the bridge, so this file needs no graphics library ---------- */
-/// {cols, rows, theme} of the open window, or null when the program runs in a terminal.
+/// Grid, theme and launch font of the open window, or null when the program runs in a terminal.
 fn gui_size(
     scope: &mut v8::HandleScope,
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let size = bridge::with(|b| b.open.then(|| (b.cols, b.rows, b.theme.clone())));
+    let size = bridge::with(|b| b.open.then(|| {
+        (b.cols, b.rows, b.grid, b.theme.clone(), b.font_px, b.font_override, b.max_font_px, b.primary_selection)
+    }));
     match size {
-        Some((cols, rows, theme)) => {
+        Some((cols, rows, grid, theme, font_px, font_override, max_font_px, primary_selection)) => {
             let o = v8::Object::new(scope);
             let c = v8::Integer::new_from_unsigned(scope, cols).into();
             set(scope, o, "cols", c);
             let r = v8::Integer::new_from_unsigned(scope, rows).into();
             set(scope, o, "rows", r);
+            let revision = v8::Integer::new_from_unsigned(scope, grid).into();
+            set(scope, o, "grid", revision);
+            let px = v8::Number::new(scope, f64::from(font_px)).into();
+            set(scope, o, "fontPx", px);
+            let forced = v8::Boolean::new(scope, font_override).into();
+            set(scope, o, "fontOverride", forced);
+            let limit = v8::Number::new(scope, f64::from(max_font_px)).into();
+            set(scope, o, "maxFontPx", limit);
+            let primary = v8::Boolean::new(scope, primary_selection).into();
+            set(scope, o, "primarySelection", primary);
             if let Some(t) = theme {
                 let t = v8::String::new(scope, &t).unwrap().into();
                 set(scope, o, "theme", t);
@@ -845,7 +857,7 @@ fn gui_draw(
     let json = arg_str(scope, &args, 0);
     bridge::with(|b| b.model = Some(json));
 }
-/// An action for the window: bell, clipboard TEXT, iconify, raise.
+/// Queues a window action for the end of this JS turn.
 fn gui_action(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -858,17 +870,6 @@ fn gui_action(
         String::new()
     };
     bridge::with(|b| b.actions.push((name, arg)));
-}
-/// The system clipboard's text, or null.
-fn gui_clipboard(
-    scope: &mut v8::HandleScope,
-    _args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue,
-) {
-    match bridge::clipboard_text() {
-        Some(t) => ret_str(scope, &mut rv, &t),
-        None => rv.set(v8::null(scope).into()),
-    }
 }
 fn args(
     scope: &mut v8::HandleScope,
@@ -1051,7 +1052,7 @@ macro_rules! natives {
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree, "removeDir" remove_dir, "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,
-            "guiDraw" gui_draw, "guiAction" gui_action, "guiClipboard" gui_clipboard, "client" client, "edwind" edwind,
+            "guiDraw" gui_draw, "guiAction" gui_action, "client" client, "edwind" edwind,
             "windows" windows, "workerCount" worker_count, "workerCreate" worker_create,
             "workerPost" worker_post, "workerTerminate" worker_terminate,
             "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load,

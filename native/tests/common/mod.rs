@@ -41,11 +41,16 @@ pub struct EdwindUp {
 
 impl EdwindUp {
     pub fn start() -> EdwindUp {
+        Self::start_with_init(None)
+    }
+
+    pub fn start_with_init(init: Option<&str>) -> EdwindUp {
         use std::io::BufRead;
         let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/edwind-up.mts");
         let mut node = Helper(
             std::process::Command::new("node")
                 .arg(&helper)
+                .args(init)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()

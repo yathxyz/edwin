@@ -16,7 +16,12 @@ path = "src/main.rs"
 [features]
 default = ["gui"]
 # The window (DT2). Without it the binary is the terminal program alone, with no graphics libraries.
-gui = ["dep:winit", "dep:wgpu", "dep:cosmic-text", "dep:arboard", "dep:bytemuck", "dep:pollster", "dep:unicode-width", "windows-sys/Win32_UI_WindowsAndMessaging"]
+gui = [
+    "dep:winit", "dep:wgpu", "dep:cosmic-text", "dep:arboard",
+    "dep:bytemuck", "dep:pollster", "dep:unicode-width", "dep:wl-clipboard-rs", "dep:x11rb",
+    "windows-sys/Win32_UI_WindowsAndMessaging", "windows-sys/Win32_System_DataExchange",
+    "windows-sys/Win32_System_Memory",
+]
 
 [dependencies]
 v8 = "=130.0.1"
@@ -33,6 +38,10 @@ unicode-width = { version = "0.2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wl-clipboard-rs = { version = "0.9", optional = true }
+x11rb = { version = "0.13", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

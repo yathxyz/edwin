@@ -7,7 +7,9 @@
 //! The loop is main.rs's: winit's events are pumped (EventLoopExtPumpEvents) between turns of JS, and a helper
 //! thread waits on the signal pipe and edwind's sockets so that either wakes the pump.
 
+mod clipboard;
 mod fades;
+mod font_size;
 mod model;
 mod motion;
 mod render;
@@ -16,14 +18,14 @@ mod text;
 
 use crate::bridge;
 use crate::sys::{self, window::Waker, Wake};
+pub(crate) use clipboard::run_helper as run_clipboard_helper;
+use clipboard::{Clipboard, Selection};
 use fades::Fades;
 use model::Model;
 use motion::{CursorMotion, Shape};
 use render::{Projection, Renderer};
 use scroll::Scroll;
 use serde_json::json;
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::mpsc;
@@ -38,10 +40,6 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 use winit::window::{Theme, Window, WindowId};
 
-/// Points to pixels at a scale of 1 (CSS's 96 per inch); 10.5 points is the page's 14 pixels.
-const DEFAULT_POINTS: f32 = 10.5;
-/// The window's first size, in cells.
-
 struct Gfx {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -55,12 +53,14 @@ struct App {
     instance: Option<wgpu::Instance>,
     text: Option<Text>,
     family: Option<String>,
-    points: f32,
+    font_px: f32,
     /// The first size in cells (--geometry, else 100x36).
     start: (u32, u32),
     scale: f64,
+    grid: u32,
     pad: f32,
     events: Vec<String>,
+    clipboard: Option<Clipboard>,
     model: Option<Model>,
     cursor: Option<CursorMotion>,
     scroll: Scroll,
@@ -73,7 +73,8 @@ struct App {
     title: String,
     theme: String,
     mods: ModifiersState,
-    mouse: Option<(i32, i32)>,
+    mouse: Option<PhysicalPosition<f64>>,
+    zoom_wheel: f32,
     buttons: u32,
     exit: bool,
     /// When the oldest key not yet drawn arrived (for the latency log).
@@ -92,16 +93,33 @@ impl App {
     }
 
     fn set_size(&mut self, size: PhysicalSize<u32>) {
+        self.pad = (2.0 * self.scale as f32).round();
+        let ratio = self.text.as_ref().unwrap().line_ratio;
+        let limit = font_size::fitting_raster(size.height, self.pad, ratio, self.scale);
+        let max_font_px = if limit == font_size::raster(font_size::MAX, self.scale) {
+            font_size::MAX
+        } else {
+            limit / self.scale as f32
+        };
+        self.fonts(font_size::raster(self.font_px, self.scale).min(limit));
+        // A model for the old grid must not be drawn or used for animation after the change.
+        self.model = None;
+        self.grid = self.grid.wrapping_add(1);
         self.reset_motion();
         let (cols, rows) = self.cells(size);
         bridge::with(|b| {
             b.cols = cols;
             b.rows = rows;
+            b.grid = self.grid;
+            b.max_font_px = max_font_px;
         });
         if let Some(g) = self.gfx.as_mut() {
-            g.config.width = size.width.max(1);
-            g.config.height = size.height.max(1);
-            g.surface.configure(&g.renderer.device, &g.config);
+            let (w, h) = (size.width.max(1), size.height.max(1));
+            if (g.config.width, g.config.height) != (w, h) {
+                g.config.width = w;
+                g.config.height = h;
+                g.surface.configure(&g.renderer.device, &g.config);
+            }
         }
     }
 
@@ -123,16 +141,35 @@ impl App {
         self.frame_period = Duration::from_secs_f64(1000.0 / f64::from(rate));
     }
 
-    fn fonts(&mut self) {
-        let px = self.points * 4.0 / 3.0 * self.scale as f32;
-        self.text = Some(Text::new(self.family.as_deref(), px.round()));
-        self.pad = (2.0 * self.scale as f32).round();
+    fn fonts(&mut self, px: f32) {
+        if let Some(text) = self.text.as_mut() {
+            if text.resize(px) {
+                if let Some(g) = self.gfx.as_mut() {
+                    g.renderer.clear_glyphs();
+                }
+            }
+        } else {
+            self.text = Some(Text::new(self.family.as_deref(), px));
+        }
+    }
+
+    fn reflow_font(&mut self) {
+        if let Some(g) = self.gfx.as_ref() {
+            let size = g.window.inner_size();
+            self.set_size(size);
+            let t = self.text.as_ref().unwrap();
+            trace(&format!(
+                "font {}px, cell {}x{}, scale {}, grid {:?}",
+                t.px, t.cell_w, t.cell_h, self.scale, self.cells(size)
+            ));
+            self.push(json!({"type": "resize", "grid": self.grid}));
+        }
     }
 
     fn open(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         // The first size from fonts at a scale of 1; the window's own scale is known once it exists.
         self.scale = 1.0;
-        self.fonts();
+        self.fonts(font_size::raster(self.font_px, self.scale));
         let t = self.text.as_ref().unwrap();
         if t.empty {
             return Err("no fonts (fontconfig lists none)".into());
@@ -148,9 +185,6 @@ impl App {
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
         window.set_ime_allowed(true);
         self.scale = window.scale_factor();
-        if (self.scale - 1.0).abs() > f64::EPSILON {
-            self.fonts();
-        }
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
                 Box::new(el.owned_display_handle()),
@@ -191,6 +225,14 @@ impl App {
             view_formats: vec![],
         };
         surface.configure(&device, &config);
+        self.instance = Some(instance);
+        self.gfx = Some(Gfx {
+            window,
+            surface,
+            config,
+            renderer: Renderer::new(device, queue, format),
+        });
+        self.set_size(size);
         trace(&format!(
             "window: {} ({:?}), {format:?}, {present_mode:?}, font {} {}px, cell {}x{}, scale {}",
             adapter.get_info().name,
@@ -201,14 +243,6 @@ impl App {
             self.text.as_ref().unwrap().cell_h,
             self.scale
         ));
-        self.instance = Some(instance);
-        self.gfx = Some(Gfx {
-            window,
-            surface,
-            config,
-            renderer: Renderer::new(device, queue, format),
-        });
-        self.set_size(size);
         self.update_refresh_rate();
         let theme = self.gfx.as_ref().unwrap().window.theme().map(|t| match t {
             Theme::Dark => "dark".to_string(),
@@ -258,13 +292,6 @@ impl App {
             PhysicalKey::Code(c) => format!("{c:?}"),
             PhysicalKey::Unidentified(_) => String::new(),
         };
-        if m.control_key() && m.shift_key() && code == "KeyV" {
-            // Paste from the system clipboard, as a page does on C-S-v.
-            if let Some(text) = bridge::clipboard_text() {
-                self.push(json!({"type": "paste", "text": text}));
-            }
-            return;
-        }
         // AltGr on Windows-style layouts reports Control and Alt with the character they make (AltGr+Q is @ on a
         // German layout): a character other than the key's own is typed, as the page's AltGraph does. With Shift
         // held the key's own character cannot be told from the shifted one, so it stays a C-M- key.
@@ -284,11 +311,12 @@ impl App {
     }
 
     fn mouse_event(&mut self, action: &str, button: u32) {
-        let Some((x, y)) = self.mouse else { return };
+        let Some((x, y)) = self.mouse.map(|p| self.cell_at(p)) else { return };
         let m = self.mods;
         self.push(json!({
             "type": "mouse", "action": action, "x": x, "y": y, "button": button,
             "shift": m.shift_key(), "ctrl": m.control_key(), "meta": m.alt_key(),
+            "grid": self.grid,
         }));
     }
 
@@ -331,7 +359,7 @@ impl App {
             }
         }
         for (name, arg) in actions {
-            self.action(&name, &arg);
+            self.action(&name, arg);
         }
         if fresh || self.next_frame.is_some_and(|next| now >= next) {
             self.draw();
@@ -375,7 +403,7 @@ impl App {
         cursor.update(pos, shape, now, duration);
     }
 
-    fn action(&mut self, name: &str, arg: &str) {
+    fn action(&mut self, name: &str, arg: String) {
         let Some(g) = self.gfx.as_ref() else { return };
         match name {
             "bell" => {
@@ -387,11 +415,27 @@ impl App {
             }
             "iconify" => g.window.set_minimized(true),
             "raise" => g.window.focus_window(),
-            "clipboard" => CLIPBOARD.with(|c| {
-                if let Some(cb) = c.borrow().as_ref() {
-                    let _ = cb.borrow_mut().set_text(arg.to_string());
+            "font-size" => {
+                if let Some(px) = arg.parse().ok().and_then(font_size::logical) {
+                    if self.font_px != px {
+                        self.font_px = px;
+                        self.reflow_font();
+                    }
                 }
-            }),
+            }
+            "clipboard" | "primary" => {
+                if let Some(cb) = &self.clipboard {
+                    let selection = if name == "primary" { Selection::Primary } else { Selection::Clipboard };
+                    cb.write(selection, arg);
+                }
+            }
+            "clipboard-read" | "primary-read" => {
+                let Ok(id) = arg.parse() else { return };
+                let selection = if name == "primary-read" { Selection::Primary } else { Selection::Clipboard };
+                if !self.clipboard.as_mut().is_some_and(|cb| cb.read(selection, id)) {
+                    self.push(json!({"type": "clipboard", "id": id, "text": null}));
+                }
+            }
             _ => trace(&format!("unknown window action {name}")),
         }
     }
@@ -473,7 +517,11 @@ impl ApplicationHandler<Wake> for App {
         }
     }
 
-    fn user_event(&mut self, _el: &ActiveEventLoop, _ev: Wake) {}
+    fn user_event(&mut self, _el: &ActiveEventLoop, _ev: Wake) {
+        while let Some((id, text)) = self.clipboard.as_mut().and_then(Clipboard::try_reply) {
+            self.push(json!({"type": "clipboard", "id": id, "text": text}));
+        }
+    }
 
     fn window_event(&mut self, _el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
         match ev {
@@ -482,20 +530,21 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::Moved(_) => self.update_refresh_rate(),
             WindowEvent::Resized(size) => {
                 self.set_size(size);
-                self.push(json!({"type": "resize"}));
-                self.draw();
+                self.push(json!({"type": "resize", "grid": self.grid}));
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.scale = scale_factor;
-                self.fonts();
-                if let Some(g) = self.gfx.as_ref() {
-                    let size = g.window.inner_size();
-                    self.set_size(size);
+                if self.scale != scale_factor {
+                    self.scale = scale_factor;
+                    self.reflow_font();
                 }
-                self.push(json!({"type": "resize"}));
             }
             WindowEvent::Focused(f) => self.push(json!({"type": "focus", "focused": f})),
-            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                if !self.mods.control_key() {
+                    self.zoom_wheel = 0.0;
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => self.key(&event),
             WindowEvent::Ime(ime) => match ime {
                 Ime::Enabled | Ime::Disabled => {}
@@ -517,9 +566,8 @@ impl ApplicationHandler<Wake> for App {
                 }
             },
             WindowEvent::CursorMoved { position, .. } => {
-                let c = self.cell_at(position);
-                let moved = self.mouse != Some(c);
-                self.mouse = Some(c);
+                let moved = self.mouse.is_none_or(|p| self.cell_at(p) != self.cell_at(position));
+                self.mouse = Some(position);
                 if moved && self.buttons & 1 != 0 {
                     self.mouse_event("drag", 0);
                 }
@@ -547,11 +595,21 @@ impl ApplicationHandler<Wake> for App {
                         p.y as f32 / self.text.as_ref().map(|t| t.cell_h as f32).unwrap_or(16.0)
                     }
                 };
+                if self.mods.control_key() {
+                    self.zoom_wheel += lines;
+                    let steps = self.zoom_wheel.trunc();
+                    self.zoom_wheel -= steps;
+                    if steps != 0.0 {
+                        self.push(json!({"type": "zoom", "steps": (steps as i32).clamp(-10, 10)}));
+                    }
+                    return;
+                }
                 let notches = lines.round() as i32;
                 for _ in 0..notches.unsigned_abs().min(10) {
-                    let Some((x, y)) = self.mouse else { break };
+                    let Some((x, y)) = self.mouse.map(|p| self.cell_at(p)) else { break };
                     self.push(
                         json!({"type": "mouse", "action": "wheel", "x": x, "y": y, "button": 0,
+                                     "grid": self.grid,
                                      "dy": if notches > 0 { -1 } else { 1 }}),
                     );
                 }
@@ -563,10 +621,6 @@ impl ApplicationHandler<Wake> for App {
             _ => {}
         }
     }
-}
-
-thread_local! {
-    static CLIPBOARD: RefCell<Option<Rc<RefCell<arboard::Clipboard>>>> = const { RefCell::new(None) };
 }
 
 /// EDWIN_TRACE's log line (stderr is the terminal's no longer; the trace goes to the log file JS keeps).
@@ -690,22 +744,26 @@ impl Gui {
             .build()
             .map_err(|e| format!("cannot reach the display: {e}"))?;
         let (family, points) = text::font_setting();
+        let font_override = points.and_then(font_size::from_points);
         let mut app = App {
             gfx: None,
             error: None,
             instance: None,
             text: None,
             family,
-            points: points.unwrap_or(DEFAULT_POINTS),
+            font_px: font_override.unwrap_or(font_size::DEFAULT),
             start: (cols.clamp(8, 1000), rows.clamp(3, 500)),
             scale: 1.0,
             pad: 2.0,
+            grid: 0,
             events: Vec::new(),
+            clipboard: None,
             model: None,
             title: String::new(),
             theme: String::new(),
             mods: ModifiersState::empty(),
             mouse: None,
+            zoom_wheel: 0.0,
             buttons: 0,
             cursor: None,
             scroll: Scroll::default(),
@@ -732,17 +790,15 @@ impl Gui {
         if app.gfx.is_none() {
             return Err("the window did not open".into());
         }
-        match arboard::Clipboard::new() {
-            Ok(cb) => {
-                let cb = Rc::new(RefCell::new(cb));
-                let reader = cb.clone();
-                CLIPBOARD.with(|c| *c.borrow_mut() = Some(cb));
-                bridge::with(|b| {
-                    b.clipboard = Some(Box::new(move || reader.borrow_mut().get_text().ok()))
-                });
-            }
-            Err(e) => trace(&format!("no clipboard: {e}")),
+        bridge::with(|b| {
+            b.font_px = app.font_px;
+            b.font_override = font_override.is_some();
+        });
+        match Clipboard::start(event_loop.create_proxy()) {
+            Ok(clipboard) => app.clipboard = Some(clipboard),
+            Err(e) => trace(&format!("no clipboard worker: {e}")),
         }
+        bridge::with(|b| b.primary_selection = app.clipboard.is_some() && Selection::Primary.supported());
         let waker = Waker::start(event_loop.create_proxy());
         Ok(Gui {
             event_loop,
@@ -754,9 +810,13 @@ impl Gui {
     /// Waits up to TIMEOUT (None: until something happens) and handles the window's events.
     pub fn pump(&mut self, timeout: Option<Duration>) {
         let frame = self.app.next_frame.map(|at| at.saturating_duration_since(Instant::now()));
-        let timeout = match (timeout, frame) {
-            (Some(js), Some(frame)) => Some(js.min(frame)),
-            (js, frame) => js.or(frame),
+        let timeout = if self.app.events.is_empty() {
+            match (timeout, frame) {
+                (Some(js), Some(frame)) => Some(js.min(frame)),
+                (js, frame) => js.or(frame),
+            }
+        } else {
+            Some(Duration::ZERO)
         };
         let status = self.waker.pump(timeout, |timeout| {
             self.event_loop.pump_app_events(timeout, &mut self.app)
