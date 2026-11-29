@@ -1,6 +1,5 @@
-//! The window only queues clipboard work. A worker keeps ownership of Edwin's writes; reads use a
-//! disposable process because arboard's Wayland pipe read has no deadline and X11 can also wait on
-//! an unresponsive selection owner. Killing a reader never takes down our own clipboard source.
+//! A worker keeps clipboard ownership for writes and dispatches reads to disposable helpers.
+//! Each helper has its own deadline: a stalled selection owner cannot hold up later reads.
 
 use crate::sys::Wake;
 use std::collections::VecDeque;
@@ -12,10 +11,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use winit::event_loop::EventLoopProxy;
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))))]
-use arboard::{GetExtLinux, LinuxClipboardKind, SetExtLinux};
+#[cfg(target_os = "linux")]
+use arboard::{LinuxClipboardKind, SetExtLinux};
+#[cfg(target_os = "linux")]
+mod x11;
+#[cfg(windows)]
+mod windows;
 
 const MAX_READS: usize = 4;
+const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(any(target_os = "linux", windows))]
+const HELPER_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(1);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -38,27 +44,19 @@ impl Selection {
         }
     }
 
-    fn supported(self) -> bool {
-        self == Self::Clipboard
-            || cfg!(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))))
-    }
-
-    fn get(self, cb: &mut arboard::Clipboard) -> Result<String, arboard::Error> {
+    pub(super) fn supported(self) -> bool {
         match self {
-            Self::Clipboard => cb.get_text(),
-            #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))))]
-            Self::Primary => cb.get().clipboard(LinuxClipboardKind::Primary).text(),
-            #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "emscripten")))))]
-            Self::Primary => Err(arboard::Error::ClipboardNotSupported),
+            Self::Clipboard => cfg!(any(target_os = "linux", windows)),
+            Self::Primary => cfg!(target_os = "linux"),
         }
     }
 
     fn set(self, cb: &mut arboard::Clipboard, text: String) -> Result<(), arboard::Error> {
         match self {
             Self::Clipboard => cb.set_text(text),
-            #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))))]
+            #[cfg(target_os = "linux")]
             Self::Primary => cb.set().clipboard(LinuxClipboardKind::Primary).text(text),
-            #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "emscripten")))))]
+            #[cfg(not(target_os = "linux"))]
             Self::Primary => Err(arboard::Error::ClipboardNotSupported),
         }
     }
@@ -105,6 +103,7 @@ impl Clipboard {
         let (send, replies) = mpsc::channel();
         let worker = thread::Builder::new().name("edwin-clipboard".into()).spawn(move || {
             let mut owner = None;
+            let mut readers: Vec<JoinHandle<()>> = Vec::new();
             while let Some(job) = worker_queue.next() {
                 match job {
                     Job::Write(selection, text) => {
@@ -122,12 +121,28 @@ impl Clipboard {
                         }
                     }
                     Job::Read(selection, id, deadline) => {
-                        let text = read(selection, deadline, &worker_queue.closed);
-                        if !worker_queue.closed.load(Ordering::Relaxed) && send.send((id, text)).is_ok() {
-                            let _ = proxy.send_event(Wake);
+                        readers.retain(|reader| !reader.is_finished());
+                        let worker_queue = Arc::clone(&worker_queue);
+                        let reader_send = send.clone();
+                        let reader_proxy = proxy.clone();
+                        match thread::Builder::new().name("edwin-clipboard-read".into()).spawn(move || {
+                            let text = read(selection, deadline, &worker_queue.closed);
+                            if !worker_queue.closed.load(Ordering::Relaxed) && reader_send.send((id, text)).is_ok() {
+                                let _ = reader_proxy.send_event(Wake);
+                            }
+                        }) {
+                            Ok(reader) => readers.push(reader),
+                            Err(_) => {
+                                if send.send((id, None)).is_ok() {
+                                    let _ = proxy.send_event(Wake);
+                                }
+                            }
                         }
                     }
                 }
+            }
+            for reader in readers {
+                let _ = reader.join();
             }
         })?;
         Ok(Self { queue, worker, replies, pending_reads: 0 })
@@ -150,8 +165,7 @@ impl Clipboard {
             return;
         }
         let mut jobs = self.queue.jobs.lock().unwrap();
-        // Between reads only the latest write to each selection matters. Do not move a write
-        // across a read: in particular, a paste immediately following a copy needs that copy.
+        // Do not coalesce across a read: a paste must be dispatched after its preceding copy.
         for job in jobs.iter_mut().rev() {
             let Job::Write(kind, pending) = job else { break };
             if *kind == selection {
@@ -178,8 +192,8 @@ impl Drop for Clipboard {
             jobs.retain(|job| matches!(job, Job::Write(..)));
             self.queue.ready.notify_one();
         }
-        // The UI is already closing. Give the worker a bounded chance to reap its reader, finish
-        // the last writes and let arboard hand the regular X11 clipboard to the clipboard manager.
+        // The UI is already closing. Give the worker time to finish its last writes, reap active
+        // readers and let arboard hand the regular X11 clipboard to the clipboard manager.
         let deadline = Instant::now() + CLOSE_TIMEOUT;
         while !self.worker.is_finished() && Instant::now() < deadline {
             thread::sleep(POLL_INTERVAL);
@@ -200,34 +214,171 @@ fn read(selection: Selection, deadline: Instant, closed: &AtomicBool) -> Option<
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn().ok()?;
-    let mut pipe = child.stdout.take().unwrap();
-    // Drain concurrently: waiting before reading would deadlock on output larger than the pipe.
-    let output = thread::Builder::new().name("edwin-clipboard-pipe".into()).spawn(move || {
-        let mut bytes = Vec::new();
-        pipe.read_to_end(&mut bytes)?;
-        Ok::<_, io::Error>(bytes)
-    });
-    let completed = output.is_ok() && wait_for_read(&mut child, deadline, closed);
-    if !completed {
+    capture_read(&mut child, deadline, closed).ok()
+}
+
+fn read_bounded(mut source: impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        // Probe for one extra byte without storing it or growing the buffer past the limit.
+        let remaining = MAX_READ_BYTES - bytes.len();
+        let read_len = chunk.len().min(remaining + 1);
+        match source.read(&mut chunk[..read_len]) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) if n > remaining => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "clipboard text exceeds size limit"));
+            }
+            Ok(n) => append_bounded(&mut bytes, &chunk[..n])?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn append_bounded(bytes: &mut Vec<u8>, chunk: &[u8]) -> io::Result<()> {
+    let end = bytes.len() + chunk.len();
+    if end > MAX_READ_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "clipboard text exceeds size limit"));
+    }
+    if end > bytes.capacity() {
+        let capacity = (2 * bytes.capacity()).max(end).min(MAX_READ_BYTES);
+        bytes.try_reserve_exact(capacity - bytes.len()).map_err(io::Error::other)?;
+    }
+    bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
+type PipeReader = JoinHandle<io::Result<Vec<u8>>>;
+
+fn capture_read(child: &mut Child, deadline: Instant, closed: &AtomicBool) -> io::Result<String> {
+    let pipe = child.stdout.take().expect("piped clipboard helper stdout");
+    // Drain in parallel: waiting first would deadlock if the output fills the pipe.
+    let (result, reader) = match thread::Builder::new().name("edwin-clipboard-pipe".into())
+        .spawn(move || read_bounded(pipe))
+    {
+        Ok(reader) => {
+            let mut reader = Some(reader);
+            let result = wait_for_read(child, deadline, closed, &mut reader);
+            (result, reader)
+        }
+        Err(e) => (Err(e), None),
+    };
+    if result.is_err() {
         let _ = child.kill();
         let _ = child.wait();
     }
-    let bytes = output.ok()?.join().ok()?.ok()?;
-    if completed { String::from_utf8(bytes).ok() } else { None }
+    // Only the helper owns the write end. Reaping it also releases a reader blocked in read().
+    if let Some(reader) = reader {
+        let _ = reader.join();
+    }
+    result
 }
 
-fn wait_for_read(child: &mut Child, deadline: Instant, closed: &AtomicBool) -> bool {
+fn wait_for_read(
+    child: &mut Child,
+    deadline: Instant,
+    closed: &AtomicBool,
+    reader: &mut Option<PipeReader>,
+) -> io::Result<String> {
+    let mut bytes = None;
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || closed.load(Ordering::Relaxed) {
-            return false;
+        if closed.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "clipboard closed"));
         }
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => thread::sleep(POLL_INTERVAL.min(remaining)),
-            Err(_) => return false,
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "clipboard read timed out"));
+        }
+        if reader.as_ref().is_some_and(JoinHandle::is_finished) {
+            bytes = Some(reader.take().unwrap().join()
+                .map_err(|_| io::Error::other("clipboard pipe reader panicked"))??);
+        }
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err(io::Error::other("clipboard helper failed"));
+            }
+            if let Some(bytes) = bytes.take() {
+                return String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+            }
+        }
+        thread::sleep(POLL_INTERVAL.min(remaining));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn helper_text(selection: Selection) -> Option<Vec<u8>> {
+    use wl_clipboard_rs::paste::{self, ClipboardType, MimeType, Seat};
+    use wl_clipboard_rs::utils::is_primary_selection_supported;
+
+    // Cap the whole helper as well as the selection bytes, including protocol and decoding overhead.
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: limit points to a live rlimit, and both calls affect only this process.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_AS, &mut limit) != 0 {
+            return None;
+        }
+        limit.rlim_cur = limit.rlim_cur.min(HELPER_MEMORY_LIMIT as _);
+        if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+            return None;
         }
     }
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        // Match arboard 3.7's backend probe, but read the actual offer pipe under our byte cap.
+        // Probe success means data-control is usable, even if primary selection is unsupported.
+        if is_primary_selection_supported().is_ok() {
+            let kind = match selection {
+                Selection::Clipboard => ClipboardType::Regular,
+                Selection::Primary => ClipboardType::Primary,
+            };
+            let (pipe, _) = paste::get_contents(kind, Seat::Unspecified, MimeType::Text).ok()?;
+            return read_bounded(pipe).ok();
+        }
+    }
+    x11::text(selection)
+}
+
+#[cfg(windows)]
+fn helper_text(selection: Selection) -> Option<Vec<u8>> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::null;
+    use windows_sys::Win32::System::{
+        JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_PROCESS_MEMORY},
+        Threading::GetCurrentProcess,
+    };
+
+    if selection != Selection::Clipboard {
+        return None;
+    }
+    // Cap committed memory even if a delayed rendering or clipboard mapping happens in Win32.
+    // SAFETY: the unnamed job becomes owned here; `limits` is the structure for this info class.
+    let _job = unsafe {
+        let job = CreateJobObjectW(null(), null());
+        if job.is_null() {
+            return None;
+        }
+        let job = OwnedHandle::from_raw_handle(job);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limits.ProcessMemoryLimit = HELPER_MEMORY_LIMIT;
+        if SetInformationJobObject(
+            job.as_raw_handle(), JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        ) == 0 || AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) == 0 {
+            return None;
+        }
+        job
+    };
+    windows::text()
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn helper_text(_selection: Selection) -> Option<Vec<u8>> {
+    // This native host has no supported, capped retrieval backend on other targets.
+    None
 }
 
 /// Internal process entry point, before booting V8, opening the window, or handling user options.
@@ -238,12 +389,99 @@ pub(crate) fn run_helper() {
         Some(arg) if arg == READ_PRIMARY => Selection::Primary,
         _ => return,
     };
-    let Ok(mut cb) = arboard::Clipboard::new() else { std::process::exit(1) };
-    let Ok(text) = selection.get(&mut cb) else { std::process::exit(1) };
+    let Some(bytes) = helper_text(selection) else { std::process::exit(1) };
     let result = {
         let mut stdout = io::stdout().lock();
-        stdout.write_all(text.as_bytes()).and_then(|()| stdout.flush())
+        stdout.write_all(&bytes).and_then(|()| stdout.flush())
     };
     // Never owned a selection, so no clipboard manager handoff is needed in this process.
     std::process::exit(i32::from(result.is_err()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HELPER_MODE: &str = "EDWIN_CLIPBOARD_TEST_HELPER";
+
+    #[test]
+    fn clipboard_helper_process() {
+        match std::env::var(HELPER_MODE).as_deref() {
+            Ok("healthy") => {
+                let mut stdout = io::stdout().lock();
+                stdout.write_all("healthy clipboard ✓".as_bytes()).unwrap();
+                stdout.flush().unwrap();
+                std::process::exit(0);
+            }
+            Ok("oversize") => {
+                let mut stdout = io::stdout().lock();
+                let chunk = [b'x'; 8192];
+                for _ in 0..=MAX_READ_BYTES / chunk.len() {
+                    if stdout.write_all(&chunk).is_err() {
+                        break; // Rejected by the pipe reader. Remain alive until the supervisor kills us.
+                    }
+                }
+            }
+            Ok("stall") => {}
+            _ => return, // The test runner also invokes this test in its own process.
+        }
+        loop {
+            thread::park();
+        }
+    }
+
+    fn spawn_helper(mode: &str) -> Child {
+        // Invoke this test binary rather than depending on a shell or a host clipboard.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        Command::new(std::env::current_exe().unwrap())
+            .arg("--exact").arg(format!("{module}::clipboard_helper_process")).arg("--nocapture")
+            .env(HELPER_MODE, mode)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn().unwrap()
+    }
+
+    fn assert_killed_and_reaped(child: &mut Child) {
+        #[cfg(unix)]
+        {
+            // SAFETY: a null status is allowed; WNOHANG ensures this test cannot block.
+            let waited = unsafe { libc::waitpid(child.id() as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+            assert_eq!(waited, -1, "supervisor still owns a live child or zombie");
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+        }
+        assert!(!child.try_wait().unwrap().unwrap().success());
+    }
+
+    fn assert_healthy_paste(closed: &AtomicBool) {
+        let mut healthy = spawn_helper("healthy");
+        let result = capture_read(&mut healthy, Instant::now() + Duration::from_secs(5), closed).unwrap();
+        // libtest writes a header to the child stdout before invoking the helper.
+        assert!(result.ends_with("healthy clipboard ✓"), "{result:?}");
+    }
+
+    #[test]
+    fn clipboard_receiver_allows_exact_limit_and_rejects_larger_stream() {
+        let exact = read_bounded(io::repeat(b'x').take(MAX_READ_BYTES as u64)).unwrap();
+        assert_eq!(exact.len(), MAX_READ_BYTES);
+        assert_eq!(read_bounded(io::repeat(b'x')).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn clipboard_oversize_stdout_kills_helper_and_next_paste_succeeds() {
+        let closed = AtomicBool::new(false);
+        let mut child = spawn_helper("oversize");
+        let error = capture_read(&mut child, Instant::now() + Duration::from_secs(5), &closed).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_killed_and_reaped(&mut child);
+        assert_healthy_paste(&closed);
+    }
+
+    #[test]
+    fn clipboard_timeout_reaps_helper_and_next_paste_succeeds() {
+        let closed = AtomicBool::new(false);
+        let mut child = spawn_helper("stall");
+        let error = capture_read(&mut child, Instant::now() + Duration::from_millis(30), &closed).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_killed_and_reaped(&mut child);
+        assert_healthy_paste(&closed);
+    }
 }
