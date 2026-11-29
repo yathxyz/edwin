@@ -23,6 +23,7 @@ export class Client {
   declare server: Server;
   declare socket: net.Socket;
   declare log: Log;
+  private readonly encode: (obj: OutMessage) => string;
   /* Set by hello (§7.2). */
   declare cid: string | null;
   declare kind: ClientKind | null;
@@ -41,8 +42,9 @@ export class Client {
   declare reader: LineReader;
   declare helloTimer: NodeJS.Timeout;
   declare pinger: NodeJS.Timeout;
-  constructor(server: Server, socket: net.Socket) {
+  constructor(server: Server, socket: net.Socket, encoder: (obj: OutMessage) => string = encode) {
     this.server = server; this.socket = socket; this.log = server.log;
+    this.encode = encoder;
     this.cid = null; this.kind = null; this.device = null; this.session = null; this.caps = {};
     this.buffers = new Set(); this.closed = false; this.hello = false;
     this.queue = []; this.queued = 0; this.writing = false; this.bulk = [];
@@ -67,11 +69,11 @@ export class Client {
 
   /* ---------- sending ---------- */
   /* Small frames: queued and written as the socket allows. */
-  send(obj: OutMessage): void { if (this.closed) return; this.queue.push(encode(obj)); this.pump(); }
+  send(obj: OutMessage): void { if (this.closed) return; this.queue.push(this.encode(obj)); this.pump(); }
   /* edits, sel and msg count toward the slow-client cap (R14.14). */
   sendBulkish(obj: OutMessage): void {
     if (this.closed) return;
-    const line = encode(obj);
+    const line = this.encode(obj);
     this.queued += line.length;
     /* Everything not yet on the wire counts: our queue and what Node holds for a socket that stopped draining. */
     const held = this.queued + this.socket.writableLength;
@@ -84,7 +86,7 @@ export class Client {
     this.queue.push(line); this.pump();
   }
   /* Bulk frames (snap, chunk, image): written one at a time, each after the previous one drained. */
-  sendBulk(obj: OutMessage): void { if (this.closed) return; this.queue.push(encode(obj)); this.pump(); }
+  sendBulk(obj: OutMessage): void { if (this.closed) return; this.queue.push(this.encode(obj)); this.pump(); }
   pump() {
     if (this.closed || this.writing) return;
     while (this.queue.length && !this.closed) {
@@ -155,14 +157,31 @@ export class Client {
     this.cid = cid; this.kind = kind as ClientKind; this.device = str(msg, 'device', true) || kind + ':' + cid.slice(0, 8);
     this.session = str(msg, 'session', true) || null; this.caps = isObj(msg.caps) ? msg.caps : {};
     this.hello = true; clearTimeout(this.helloTimer);
-    this.send({ t: 'welcome', proto: PROTO, build: this.server.build, boot: this.server.boot, imageEpoch: this.server.image.servedEpoch(), gen: this.server.image.gen, caps: {} });
+    const resume = this.caps.bootstrap;
+    const bootstrap = kind === 'frame' && isObj(resume);
+    const imageEpoch = this.server.image.servedEpoch();
+    this.send({ t: 'welcome', proto: PROTO, build: this.server.build, boot: this.server.boot, imageEpoch, gen: this.server.image.gen, caps: bootstrap ? { bootstrap: true } : {} });
     this.log.info('client', { event: 'connect', cid, kind, device: this.device });
-    if (this.server.stopping) { this.send({ t: 'error', code: 'shutting_down', msg: 'edwind is stopping' }); this.destroy(); }
+    if (this.server.stopping) { this.send({ t: 'error', code: 'shutting_down', msg: 'edwind is stopping' }); this.destroy(); return; }
+    if (bootstrap) {
+      const gen = resume.gen;
+      this.bootstrap(resume.epoch === imageEpoch && typeof gen === 'number' && Number.isSafeInteger(gen) && gen >= 0 ? gen : 0);
+    }
   }
-  onOpen(msg: WireMessage): void {
+  /* One hello exchange, with image replay still streamed in its normal bounded batches. */
+  private bootstrap(from: number): void {
+    const { anchors, debugger: dbg, image, notes } = this.server;
+    let userInit = null, userInitError: string | undefined;
+    try { userInit = anchors?.userInit() ?? null; }
+    catch (e) { userInitError = e instanceof ProtoError ? e.message : 'could not read the file'; }
+    this.sendBulk({ t: 'bootstrap-init', userInit, userInitError });
+    image.sendAfter(this, from);
+    this.sendBulk({ t: 'bootstrap-ready', stubs: dbg.primitiveStubs(), candidates: anchors?.candidates({ kind: 'wiki' }) ?? [], notesRoot: notes?.root ?? null });
+  }
+  onOpen(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg), buf = str(msg, 'buf'), since = int(msg, 'since', true);
     const create = msg.create === true;
-    this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, create });
+    return this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, create });
   }
   onEdit(msg: WireMessage): Promise<void> {
     const buf = str(msg, 'buf'), base = int(msg, 'base'), seq = int(msg, 'seq');

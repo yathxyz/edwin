@@ -62,7 +62,7 @@ function edwinds(cfg: string): number[] {
     try {
       const argv = fs.readFileSync(`/proc/${d}/cmdline`, 'utf8').split('\0');
       const i = argv.indexOf('--config');
-      if (i < 0 || argv[i + 1] !== cfg || !argv.some(a => a.endsWith('/server/main.mts'))) continue;
+      if (i < 0 || argv[i + 1] !== cfg || !argv.some(a => a.endsWith('/server/launch.mts'))) continue;
       if (/^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${d}/stat`, 'utf8'))) continue;
       out.push(Number(d));
     } catch { /* gone meanwhile */ }

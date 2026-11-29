@@ -5,20 +5,23 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { makeDir, startEdwind, stopEdwind, EditClient, EDWIN, transport } from './edit-client.mts';
-import type { Msg, TestDir, EdwindChild, ClientOptions } from './edit-client.mts';
+import type { Msg, TestDir, EdwindChild, ClientOptions, FakeSocket } from './edit-client.mts';
 import { rng, randOp } from './ot-sim.mts';
 import type { EditOp, OTModule } from './ot-sim.mts';
+import { makeDocument, assertOrdinaryFrameInput, type FakeEvent } from './frame-input.mts';
 
 type EdwinCore = any; // any: Edwin's core (src) is outside this program's types
 type Batch = { seq: number; base: number; ops: EditOp[] };
 
 const require = createRequire(import.meta.url);
-const { createHost, loadEdwin, memoryStorage } = require('../src/host-node.cts');
+const { createHost, loadEdwin, memoryStorage, coreSource, FILES } = require('../src/host-node.cts');
 const OT = require('../src/ot.ts') as OTModule;
 
 let dir: TestDir, child: EdwindChild, Ed: EdwinCore, E: EdwinCore, L: EdwinCore, sync: EdwinCore;
+let primitiveDocRequests = 0;
 const note = (name: string, text: string) => { fs.writeFileSync(path.join(dir.dirs.notes, name), text); return name; };
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 async function until(pred: () => unknown, what = 'condition', ms = 8000) { const t0 = Date.now(); while (!pred()) { if (Date.now() - t0 > ms) throw new Error(`timeout waiting for ${what}`); await sleep(10); } }
@@ -30,6 +33,108 @@ const type = (s: string) => feed([...s].map(ch => (ch === ' ' ? 'SPC' : ch === '
 const show = (b: EdwinCore) => { Ed.setWindowBuffer(b); E.current = b; };
 const messages = () => Ed.getBuffer('*Messages*').text;
 async function serverText(id: string) { const c = await client(); const o = await c.open(id); c.close(); return o.text; }
+
+function freshFrame() {
+  const ctx = vm.createContext({ console, performance, queueMicrotask, setTimeout, clearTimeout, TextEncoder, TextDecoder, EdHost: createHost({ workers: false }) });
+  for (const name of FILES) {
+    const { text, filename } = coreSource(name);
+    vm.runInContext(text, ctx, { filename });
+  }
+  return ctx;
+}
+
+test('a legacy welcome rejects boot instead of leaving an online, unready frame', { timeout: 3000 }, async () => {
+  const { Ed } = freshFrame();
+  const states: string[] = [];
+  let closed = false;
+  const ws: FakeSocket = {
+    onopen: null, onclose: null, onmessage: null, onerror: null,
+    send(data) {
+      assert.equal(JSON.parse(data).t, 'hello');
+      queueMicrotask(() => ws.onmessage!({ data: JSON.stringify({ t: 'welcome', proto: 1, imageEpoch: 'old', boot: 'old', caps: {} }) }));
+    },
+    close() { closed = true; },
+  };
+  Ed.sync.on('state', (s: string) => states.push(s));
+  const boot = Ed.bootServed({ transport: () => ws });
+  ws.onopen!();
+  await assert.rejects(boot, /edwind does not support frame bootstrap/i);
+  assert.equal(closed, true);
+  assert.equal(Ed.sync.state, 'offline');
+  assert.ok(!states.includes('online'));
+});
+
+test('an epoch change halfway through boot rejects the obsolete frame without applying the new image', { timeout: 5000 }, async () => {
+  const { Ed, L } = freshFrame();
+  const epochs: unknown[] = [];
+  const resumes: unknown[] = [];
+  Ed.sync.on('epoch', (event: unknown) => epochs.push(event));
+  let dials = 0;
+  const boot = Ed.bootServed({ transport: () => {
+    const first = ++dials === 1;
+    const epoch = first ? 'A' : 'B';
+    const ws: FakeSocket = {
+      onopen: null, onclose: null, onmessage: null, onerror: null,
+      send(data) {
+        resumes.push(JSON.parse(data).caps.bootstrap);
+        const recv = (msg: Msg) => ws.onmessage!({ data: JSON.stringify(msg) });
+        recv({ t: 'welcome', proto: 1, imageEpoch: epoch, boot: epoch, caps: { bootstrap: true } });
+        recv({ t: 'bootstrap-init', userInit: null });
+        recv({ t: 'image', gen: 3, forms: [`(define image-probe "${epoch}")`] });
+        if (first) ws.onclose!();
+        else recv({ t: 'bootstrap-ready', stubs: [], candidates: [], notesRoot: null });
+      },
+      close() {},
+    };
+    queueMicrotask(() => ws.onopen!());
+    return ws;
+  } });
+  try {
+    await assert.rejects(boot, /image or command surface changed during frame attach/);
+    assert.deepEqual(resumes, [{ epoch: null, gen: 0 }, { epoch: 'A', gen: 3 }]);
+    assert.deepEqual(epochs.map(e => JSON.stringify(e)), ['{"epoch":"B","was":"A"}']);
+    assert.equal(L.get('image-probe'), 'A');
+    assert.equal(Ed.sync.ready, false);
+  } finally { Ed.sync.shutdown(); }
+});
+
+test('edwind honors a bootstrap resume generation only in its own image epoch', async () => {
+  const writer = await client();
+  const first = '(define bootstrap-replay-first 1)', second = '(define bootstrap-replay-second 2)';
+  try {
+    for (const form of [first, second]) assert.ok(!(await writer.form(form)).error);
+    const { imageEpoch, imageGen } = (await writer.call('status')).value;
+    for (const [epoch, expected] of [[imageEpoch, [second]], ['another-image', [first, second]]] as const) {
+      const frame = new EditClient(dir.cfg.socket, { kind: 'frame' });
+      try {
+        await frame.connect();
+        const w = await frame.hello({ caps: { bootstrap: { epoch, gen: imageGen - 1 } } });
+        assert.equal(w.caps.bootstrap, true);
+        await frame.next(m => m.t === 'bootstrap-ready');
+        const forms = frame.queue.filter(m => m.t === 'image').flatMap(m => m.forms);
+        assert.deepEqual(forms.filter(form => form === first || form === second), expected);
+      } finally { frame.close(); }
+    }
+  } finally { writer.close(); }
+});
+
+test('attach reports a refused init in the frame and still completes boot', async () => {
+  const { Ed } = freshFrame();
+  const init = path.join(dir.dirs.config, 'init.scm');
+  fs.mkdirSync(path.join(dir.dirs.home, '.ssh'), { recursive: true });
+  const protectedFile = path.join(dir.dirs.home, '.ssh', 'not-for-the-frame');
+  fs.writeFileSync(protectedFile, '(define private-init 42)\n');
+  fs.symlinkSync(protectedFile, init);
+  try {
+    const sync = await Ed.bootServed({ transport: transport(dir.cfg.socket) });
+    assert.equal(sync.ready, true);
+    assert.match(Ed.getBuffer('*Messages*').text, /Cannot read .*init\.scm: .*refused/i);
+  } finally {
+    Ed.sync.shutdown();
+    fs.unlinkSync(init);
+    fs.unlinkSync(protectedFile);
+  }
+});
 
 /* A second writer whose replica follows R7.12 (the ot-sim Client over a real socket). */
 class Writer {
@@ -70,158 +175,30 @@ class Writer {
   settled() { return until(() => !this.inflight && !this.queue.length, 'writer settled'); }
 }
 
-/* ---------- a small DOM for the frame tests ----------
-   Enough of Element and Document for Ed.makeFrame and a render with no browser (R9.2): a node tree, class,
-   id and data attributes, inline style, listeners, innerHTML parsed for the simple markup the core writes,
-   the selectors the core and the overlay hooks use (.c, #i, tag.c, .c[data-x="v"], lists), and a fixed
-   geometry: a monospace grid of 8 x 21 px in a 600 x 400 view, each .ln at its index. */
-interface FakeEvent { type: string; target: FakeElement; defaultPrevented: boolean; preventDefault(): void; [k: string]: unknown }
-type Handler = (e: FakeEvent) => void;
-type FakeChild = FakeElement | FakeText;
-interface Query { tag: string | null; classes: string[]; id: string | null; attrs: { name: string; value: string | null }[] }
-interface Rect { left: number; top: number; width: number; height: number; right: number; bottom: number }
-interface FakeDocument {
-  nodeType: 9; listeners: [string, Handler][]; hit: FakeElement | null;
-  createElement(tag: string): FakeElement; createTextNode(s: string): FakeText;
-  documentElement: FakeElement; body: FakeElement; activeElement: FakeElement;
-  getElementById(id: string): FakeElement | null;
-  addEventListener(t: string, fn: Handler): void; removeEventListener(): void;
-  elementFromPoint(): FakeElement | null;
-  caretPositionFromPoint(): { offsetNode: FakeElement; offset: number } | null;
-  defaultView: {
-    document: FakeDocument;
-    getComputedStyle(): { lineHeight: string; paddingTop: string; paddingLeft: string; paddingRight: string };
-    addEventListener(t: string, fn: Handler): void; removeEventListener(): void; getSelection(): null;
-  };
-}
-class FakeNode {
-  declare ownerDocument: FakeDocument; declare nodeType: number; declare nodeName: string; declare parentNode: FakeElement | null; declare childNodes: FakeChild[];
-  constructor(doc: FakeDocument, type: number, name: string) { this.ownerDocument = doc; this.nodeType = type; this.nodeName = name; this.parentNode = null; this.childNodes = []; } get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; } }
-class FakeText extends FakeNode { declare nodeType: 3; declare nodeValue: string; constructor(doc: FakeDocument, s: string) { super(doc, 3, '#text'); this.nodeValue = s; } get textContent() { return this.nodeValue; } }
-const kebab = (k: string) => k.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
-const ENT: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
-const decode = (s: string) => s.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (m, e) => (e[0] === '#' ? String.fromCodePoint(e[1] === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1))) : ENT[e] !== undefined ? ENT[e] : m));
-function parseSelector(sel: unknown): Query[] {
-  return String(sel).split(',').map(part => {
-    const m = /^\s*([a-zA-Z0-9-]+)?((?:[.#][-\w]+|\[[-\w]+(?:="[^"]*")?\])*)\s*$/.exec(part);
-    if (!m) throw new Error('fake DOM: unsupported selector ' + sel);
-    const q: Query = { tag: m[1] ? m[1].toLowerCase() : null, classes: [], id: null, attrs: [] };
-    for (const t of m[2].match(/[.#][-\w]+|\[[^\]]*\]/g) || []) {
-      if (t[0] === '.') q.classes.push(t.slice(1));
-      else if (t[0] === '#') q.id = t.slice(1);
-      else { const a = /^\[([-\w]+)(?:="([^"]*)")?\]$/.exec(t)!; q.attrs.push({ name: a[1], value: a[2] === undefined ? null : a[2] }); }
-    }
-    return q;
-  });
-}
-function matches(el: FakeElement, q: Query) {
-  if (q.tag && el.localName !== q.tag) return false;
-  if (q.id !== null && el.id !== q.id) return false;
-  for (const c of q.classes) if (!el.classList.contains(c)) return false;
-  for (const a of q.attrs) { if (!el.attrs.has(a.name)) return false; if (a.value !== null && el.attrs.get(a.name) !== a.value) return false; }
-  return true;
-}
-function walk(n: FakeChild, fn: (n: FakeChild) => void) { fn(n); for (const c of n.childNodes) walk(c, fn); }
-class FakeElement extends FakeNode {
-  declare nodeType: 1; declare tagName: string; declare localName: string; declare attrs: Map<string, string>; declare listeners: [string, Handler, unknown][]; declare value: string; declare _html: string;
-  declare style: { cssText: string; setProperty(k: string, v: unknown): void; getPropertyValue(k: string): string };
-  declare classList: { contains(c: string): boolean; add(...cs: string[]): void; remove(...cs: string[]): void; toggle(c: string, force?: unknown): boolean };
-  declare dataset: Record<string, string | undefined>;
-  constructor(doc: FakeDocument, tag: string) {
-    super(doc, 1, tag.toUpperCase());
-    this.tagName = tag.toUpperCase(); this.localName = tag.toLowerCase(); this.attrs = new Map(); this.listeners = []; this.value = ''; this._html = '';
-    const props = new Map();
-    this.style = { cssText: '', setProperty: (k, v) => { props.set(k, String(v)); }, getPropertyValue: k => props.get(k) || '' };
-    const el = this, classes = () => (el.attrs.get('class') || '').split(/\s+/).filter(Boolean), setClasses = (cs: string[]) => { el.attrs.set('class', cs.join(' ')); };
-    this.classList = {
-      contains: c => classes().includes(c),
-      add: (...cs) => { const l = classes(); for (const c of cs) if (!l.includes(c)) l.push(c); setClasses(l); },
-      remove: (...cs) => setClasses(classes().filter(c => !cs.includes(c))),
-      toggle: (c, force) => { const on = force === undefined ? !classes().includes(c) : !!force; if (on) el.classList.add(c); else el.classList.remove(c); return on; },
-    };
-    this.dataset = new Proxy({} as Record<string, string | undefined>, {
-      get: (t, k) => (typeof k === 'string' ? el.attrs.get('data-' + kebab(k)) : undefined),
-      set: (t, k, v) => { el.attrs.set('data-' + kebab(k as string), String(v)); return true; },
-      deleteProperty: (t, k) => { el.attrs.delete('data-' + kebab(k as string)); return true; },
-      has: (t, k) => el.attrs.has('data-' + kebab(k as string)),
-    });
-  }
-  get id() { return this.attrs.get('id') || ''; } set id(v) { this.attrs.set('id', String(v)); }
-  get className() { return this.attrs.get('class') || ''; } set className(v) { this.attrs.set('class', String(v)); }
-  get hidden() { return this.attrs.has('hidden'); } set hidden(v) { if (v) this.attrs.set('hidden', ''); else this.attrs.delete('hidden'); }
-  get title() { return this.attrs.get('title') || ''; } set title(v) { this.attrs.set('title', String(v)); }
-  getAttribute(n: string) { return this.attrs.has(n) ? this.attrs.get(n) : null; } setAttribute(n: string, v: unknown) { this.attrs.set(n, String(v)); } removeAttribute(n: string) { this.attrs.delete(n); } hasAttribute(n: string) { return this.attrs.has(n); }
-  /* Live, as HTMLCollection is: the core reads length and indexes while it adds and removes. */
-  get children() { const el = this, now = () => el.childNodes.filter((c): c is FakeElement => c.nodeType === 1); return new Proxy([] as FakeElement[], { get(t, k) { const c = now(); const v = (c as unknown as Record<string | symbol, unknown>)[k]; return typeof v === 'function' ? v.bind(c) : v; }, has(t, k) { return k in now(); } }); }
-  get firstChild() { return this.childNodes[0] || null; } get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
-  get isConnected() { let n: FakeElement = this; while (n.parentNode) n = n.parentNode; return n === this.ownerDocument.documentElement; }
-  appendChild(c: FakeChild) { if (c.parentNode) c.parentNode.removeChild(c); c.parentNode = this; this.childNodes.push(c); return c; }
-  insertBefore(c: FakeChild, ref: FakeChild | null) { if (!ref) return this.appendChild(c); if (c.parentNode) c.parentNode.removeChild(c); const i = this.childNodes.indexOf(ref); if (i < 0) throw new Error('fake DOM: insertBefore of a non-child'); c.parentNode = this; this.childNodes.splice(i, 0, c); return c; }
-  removeChild(c: FakeChild) { const i = this.childNodes.indexOf(c); if (i < 0) throw new Error('fake DOM: removeChild of a non-child'); this.childNodes.splice(i, 1); c.parentNode = null; return c; }
-  contains(n: FakeChild | null) { for (; n; n = n.parentNode) if (n === this) return true; return false; }
-  get textContent(): string { return this.childNodes.map(c => c.textContent).join(''); }
-  set textContent(s: string | null | undefined) { for (const c of this.childNodes) c.parentNode = null; this.childNodes = []; this._html = ''; if (s !== '' && s !== null && s !== undefined) this.appendChild(new FakeText(this.ownerDocument, String(s))); }
-  get innerHTML() { return this._html; }
-  set innerHTML(s) {
-    this.textContent = ''; this._html = String(s);
-    const re = /<\/([a-zA-Z0-9-]+)\s*>|<([a-zA-Z0-9-]+)((?:\s+[a-zA-Z_:][-\w:.]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*)\s*(\/?)>|([^<]+)|(<)/g;
-    const voids = new Set(['br', 'hr', 'img', 'input', 'wbr']);
-    let cur: FakeElement = this, m: RegExpExecArray | null;
-    while ((m = re.exec(this._html))) {
-      if (m[1]) { if (cur !== this) cur = cur.parentNode!; }
-      else if (m[2]) {
-        const el = this.ownerDocument.createElement(m[2]);
-        for (const a of m[3].matchAll(/([a-zA-Z_:][-\w:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) el.attrs.set(a[1], decode(a[2] ?? a[3] ?? a[4] ?? ''));
-        cur.appendChild(el);
-        if (!m[4] && !voids.has(el.localName)) cur = el;
-      } else cur.appendChild(new FakeText(this.ownerDocument, m[5] !== undefined ? decode(m[5]) : '<'));
-    }
-  }
-  querySelectorAll(sel: string) { const qs = parseSelector(sel), out: FakeElement[] = []; walk(this, n => { if (n !== this && n.nodeType === 1 && qs.some(q => matches(n, q))) out.push(n); }); return out; }
-  querySelector(sel: string) { return this.querySelectorAll(sel)[0] || null; }
-  closest(sel: string) { const qs = parseSelector(sel); for (let n: FakeElement | null = this; n && n.nodeType === 1; n = n.parentNode) if (qs.some(q => matches(n, q))) return n; return null; }
-  addEventListener(t: string, fn: Handler, o?: unknown) { this.listeners.push([t, fn, o]); } removeEventListener(t: string, fn: Handler) { this.listeners = this.listeners.filter(l => !(l[0] === t && l[1] === fn)); }
-  /* Dispatch TYPE from this element up through its ancestors; returns the event. */
-  dispatch(type: string, init?: Record<string, unknown>): FakeEvent { const e: FakeEvent = { type, target: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...init }; for (let n: FakeElement | null = this; n; n = n.parentNode) for (const [t, fn] of n.listeners || []) if (t === type) fn(e); return e; }
-  focus() { this.ownerDocument.activeElement = this; } blur() { if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body; }
-  getBoundingClientRect() {
-    const rect = (left: number, top: number, width: number, height: number): Rect => ({ left, top, width, height, right: left + width, bottom: top + height });
-    const p = this.parentNode;
-    if (this.localName === 'span' && p && p.nodeType === 1 && p.classList.contains('text')) return rect(0, 0, this.textContent.length * 8, 21);   // the metrics probe
-    if (this.classList.contains('ln')) return rect(0, p!.children.indexOf(this) * 21, 600, 21);
-    return rect(0, 0, 600, 400);
-  }
-  get clientWidth() { return 600; } get clientHeight() { return 400; } get offsetWidth() { return 600; } get offsetHeight() { return this.classList.contains('ln') ? 21 : 400; } get clientTop() { return 0; }
-}
-function makeDocument() {
-  const doc = { nodeType: 9, listeners: [], hit: null } as unknown as FakeDocument;
-  doc.createElement = tag => new FakeElement(doc, tag);
-  doc.createTextNode = s => new FakeText(doc, s);
-  doc.documentElement = doc.createElement('html'); doc.body = doc.createElement('body'); doc.documentElement.appendChild(doc.body);
-  doc.activeElement = doc.body;
-  doc.getElementById = id => { let r: FakeElement | null = null; walk(doc.documentElement, n => { if (!r && n.nodeType === 1 && n.id === id) r = n; }); return r; };
-  doc.addEventListener = (t, fn) => { doc.listeners.push([t, fn]); }; doc.removeEventListener = () => {};
-  /* The element and caret under a point: whatever the test put in doc.hit (the view), so posFromPoint
-     falls back to the line rectangles. */
-  doc.elementFromPoint = () => doc.hit;
-  doc.caretPositionFromPoint = () => (doc.hit ? { offsetNode: doc.hit, offset: 0 } : null);
-  doc.defaultView = { document: doc, getComputedStyle: () => ({ lineHeight: '21px', paddingTop: '0px', paddingLeft: '0px', paddingRight: '0px' }), addEventListener: (t, fn) => { doc.listeners.push([t, fn]); }, removeEventListener: () => {}, getSelection: () => null };
-  return doc;
-}
-
-/* The owner's init.scm, read by edwind and by every frame: what is for edwind's models alone sits under the guard
-   scm/models.scm names, which only edwind passes. */
-const GUARDED_INIT = "(when (featurep 'models) (define init-models-side #t))\n(define init-tail #t)\n";
 before(async () => {
   dir = makeDir();
-  fs.writeFileSync(path.join(dir.dirs.config, 'init.scm'), GUARDED_INIT);
   child = await startEdwind(dir);
   const host = createHost({ storage: memoryStorage(), workers: false });
   Ed = loadEdwin(host); E = Ed.E; L = (globalThis as unknown as { L: EdwinCore }).L;
-  sync = await Ed.bootServed({ transport: transport(dir.cfg.socket), device: 'frame-test' });
+  const dial = transport(dir.cfg.socket);
+  sync = await Ed.bootServed({ device: 'frame-test', transport: () => {
+    const ws = dial(), send = ws.send;
+    ws.send = (text: string) => { if (JSON.parse(text).cmd === 'primitive-docs') primitiveDocRequests++; send(text); };
+    return ws;
+  } });
   await Ed.whenIdle();
 });
 after(async () => { if (sync) sync.shutdown(); if (child) await stopEdwind(child); });
+
+test('feature activation: no agentHub leaves the agent UI and key bindings absent', () => {
+  const agentName = /^agent-(?:session|prompt)/;
+  assert.equal(Ed.agentSessions, undefined);
+  assert.deepEqual(L.commandNames().filter((name: string) => agentName.test(name)), []);
+  assert.deepEqual(L.variableNames().filter((name: string) => agentName.test(name) && name.endsWith('-map')), []);
+  assert.deepEqual([...E.aux.keys()].filter((name: string) => agentName.test(name)), []);
+  assert.equal(L.evalText('(lookup-key global-map "C-c a !")'), false);
+  assert.equal(L.evalText('(lookup-key global-map "C-c a p")'), false);
+});
 
 test('R4.11 served boot: no frame, the shipped Scheme loaded, nothing read from browser stores, candidates set', async () => {
   assert.equal(E.frames.length, 0); assert.equal(E.frame, null);
@@ -244,13 +221,28 @@ test('E3 H3 gap 4: served boot evaluates the shipped Scheme without buffers; the
 });
 
 test('R4.11: the guard of scm/models.scm holds in edwind only, and the rest of init.scm runs in the frame', async () => {
-  assert.equal(L.truthy(L.evalText("(featurep 'models)")), false);
-  assert.equal(L.truthy(L.evalText('init-tail')), true);
-  assert.equal(L.truthy(L.evalText("(bound? 'init-models-side)")), false);
-  assert.doesNotMatch(L.evalText('(with-current-buffer "*Messages*" (buffer-string))'), /init\.scm/);
-  const s = await client();
-  assert.equal((await s.form("(list (featurep 'models) init-models-side init-tail)")).value, '(#t #t #t)');
-  s.close();
+  const guarded = makeDir();
+  /* The owner's init.scm runs in edwind and in each frame, but only edwind passes the models guard. */
+  fs.writeFileSync(path.join(guarded.dirs.config, 'init.scm'),
+    "(when (featurep 'models) (define init-models-side #t))\n(define init-tail #t)\n");
+  const { Ed, L } = freshFrame();
+  const daemon = await startEdwind(guarded);
+  const s = new EditClient(guarded.cfg.socket);
+  try {
+    await s.connect();
+    assert.equal((await s.hello()).t, 'welcome');
+    await Ed.bootServed({ transport: transport(guarded.cfg.socket) });
+    await Ed.whenIdle();
+    assert.equal(L.truthy(L.evalText("(featurep 'models)")), false);
+    assert.equal(L.truthy(L.evalText('init-tail')), true);
+    assert.equal(L.truthy(L.evalText("(bound? 'init-models-side)")), false);
+    assert.doesNotMatch(L.evalText('(with-current-buffer "*Messages*" (buffer-string))'), /init\.scm/);
+    assert.equal((await s.form("(list (featurep 'models) init-models-side init-tail)")).value, '(#t #t #t)');
+  } finally {
+    s.close();
+    Ed.sync.shutdown();
+    await stopEdwind(daemon);
+  }
 });
 
 test('open, snap, typing becomes one edit batch per command, the ack lands and the server has the text', async () => {
@@ -312,8 +304,98 @@ test('randomised convergence: 200 interleaved steps of frame and writer edits en
   await until(() => b.sver === w.sver, 'both replicas at the same version');
   assert.equal(b.text, w.text);
   assert.equal(b.text, await serverText(id));
-  assert.equal(b.sync.sverText, b.text);
+  assert.equal(String(b.sync.sverText), b.text);
   wc.close();
+});
+
+// Exercise slices spanning a real chunk seam, not merely offset 2048 of a flat string.
+function assertShadowSeam(b: EdwinCore, left: string, right: string) {
+  const shadow = b.sync.sverText;
+  assert.equal(shadow.ch[0].at(-1), left);
+  assert.equal(shadow.ch[1][0], right);
+  assert.equal(shadow.flat, null);
+}
+
+test('remote CRLF replacement and hashed acks agree with a flat shadow through both pending batches', async t => {
+  const p = 2047, prefix = 'x'.repeat(p), suffix = 'AB' + 'y'.repeat(2400);
+  const id = note('shadow-crlf.txt', prefix + '\n' + suffix);
+  const w = await client(); t.after(() => w.close()); await w.open(id);
+  // A disk open normalizes CRLF. Put a literal CR into the server text *before* the frame snapshots it.
+  assert.equal((await w.edit(id, 0, [[p, '', '\r']])).t, 'ack');
+  const b = await sync.open(id);
+  const initial = prefix + '\r\n' + suffix + '!';
+  assert.equal((await w.edit(id, 1, [[initial.length - 1, '', '!']])).t, 'ack');
+  await until(() => b.sver === 2);
+  assertShadowSeam(b, '\r', '\n');
+
+  const remote: EditOp[] = [[p, '\r\n', '<remote>']], local: EditOp[] = [[p + 2, 'A', 'ii']], queued: EditOp[] = [[p + 3, 'iB', 'q']];
+  const [remoteAfterLocal, ip] = OT.transformOps(remote, local, initial);
+  const [, qp] = OT.transformOps(remoteAfterLocal, queued, OT.apply(initial, local));
+  const afterRemote = OT.apply(initial, remote), afterLocal = OT.apply(afterRemote, ip), final = OT.apply(afterLocal, qp);
+
+  // Hold the sequenced edits in the receive path. Both local edits then really go through local(); the
+  // daemon must rebase the first on its stale base, and only its durable ack can send the queued one.
+  const inbox: Msg[] = [], receive = sync.sock.onmessage;
+  t.mock.method(sync.sock, 'onmessage', (e: { data: string }) => {
+    const m = JSON.parse(e.data);
+    if (m.buf === id && (m.t === 'edits' || m.t === 'ack')) inbox.push(m); else receive(e);
+  });
+  async function deliver(kind: 'edits' | 'ack', ver: number, text: string) {
+    await until(() => inbox.length, `${kind} v${ver}`);
+    const m = inbox.shift()!; assert.equal(m.t, kind); assert.equal(m.ver, ver);
+    const h = OT.hash(text); // the flat reference, not the frame's current shadow or display
+    receive({ data: JSON.stringify({ ...m, h }) });
+    assert.equal(b.sver, ver); assert.equal(b.sync.opening, null, 'the reference hash was accepted without a resnapshot');
+    assert.equal(OT.hash(b.sync.sverText), h);
+    assert.equal(String(b.sync.sverText), text); assert.equal(b.text, final);
+  }
+  assert.equal((await w.edit(id, 2, remote)).t, 'ack');
+  Ed.applyOps(b, local, 'local'); Ed.applyOps(b, queued, 'local');
+  assert.deepEqual(b.inflight.ops, local); assert.deepEqual(b.queue.map((q: Batch) => q.ops), [queued]);
+  await deliver('edits', 3, afterRemote);
+  assert.equal(b.inflight.base, 3); assert.deepEqual(b.inflight.ops, ip); assert.deepEqual(b.queue.map((q: Batch) => q.ops), [qp]);
+  await deliver('ack', 4, afterLocal);
+  assert.equal(b.inflight.base, 4); assert.deepEqual(b.inflight.ops, qp); assert.deepEqual(b.queue, []);
+  await deliver('ack', 5, final);
+  assert.equal(b.inflight, null); assert.equal(await serverText(id), final);
+});
+
+test('a refused later op leaves previously acknowledged text intact', async t => {
+  const id = note('shadow.txt', 'abc😀\n');
+  const b = await sync.open(id);
+  const w = await client(); await w.open(id);
+  assert.equal((await w.edit(id, 0, [[0, '', 'Z']])).t, 'ack');
+  await until(() => b.sver === 1);
+  const shadow = b.sync.sverText; assert.notEqual(typeof shadow, 'string', 'rollback on an already published mutable rope');
+  const error = t.mock.method(console, 'error', (..._args: unknown[]) => {});
+  // The second replacement consumes part of the first. The third deletes the wrong text;
+  // restoring the original requires undoing both successful ops in reverse order.
+  sync.sock.onmessage({ data: JSON.stringify({ t: 'edits', buf: id, ver: 2, by: { kind: 'server' }, ops: [[1, 'a', 'xy'], [2, 'yb', 'Q'], [3, '?', '']] }) });
+  assert.equal(error.mock.callCount(), 1);
+  assert.match(String(error.mock.calls[0].arguments[2]), /text at 3 is not the one the op deletes/); error.mock.restore();
+  assert.equal(String(b.sync.sverText), 'Zabc😀\n'); assert.equal(b.text, 'Zabc😀\n'); assert.equal(b.sver, 1);
+  assert.equal((await w.edit(id, 1, [[1, 'a', 'xy'], [3, 'b', '']])).t, 'ack');
+  await until(() => b.sver === 2);
+  assert.equal(b.text, 'Zxyc😀\n'); assert.equal(String(b.sync.sverText), b.text);
+  w.close();
+});
+
+test('a remote deletion spans a surrogate pair split across acknowledged chunks', async t => {
+  const p = 2046, prefix = 'x'.repeat(p), suffix = 'y'.repeat(2400), hi = '\ud83d', lo = '\ude00';
+  const id = note('shadow-surrogate.txt', '');
+  const w = await client(); t.after(() => w.close()); await w.open(id);
+  // chunkify normally keeps a pair together. Delete its separator *after* chunking to make a legal
+  // pair across the seam: [... high _] [low ...] → [... high] [low ...].
+  assert.equal((await w.edit(id, 0, [[0, '', prefix + hi + '_' + lo + suffix]])).t, 'ack');
+  const b = await sync.open(id);
+  assert.equal((await w.edit(id, 1, [[p + 1, '_', '']])).t, 'ack');
+  await until(() => b.sver === 2); assertShadowSeam(b, hi, lo);
+  const error = t.mock.method(console, 'error', (..._args: unknown[]) => {});
+  sync.sock.onmessage({ data: JSON.stringify({ t: 'edits', buf: id, ver: 3, by: { kind: 'server' }, ops: [[p, hi, '']] }) });
+  assert.equal(error.mock.callCount(), 1); assert.match(String(error.mock.calls[0].arguments[2]), /splits a surrogate pair/);
+  error.mock.restore(); assert.equal(b.sver, 2);
+  assert.equal((await w.edit(id, 2, [[p, '😀', '']])).t, 'ack'); await until(() => b.sver === 3);
+  assert.equal(String(b.sync.sverText), prefix + suffix); assert.equal(b.text, prefix + suffix);
 });
 
 test('R6.15-R6.18 undo by group: u takes a whole group back, C-r redoes, a partial undo names the other writer', async () => {
@@ -357,6 +439,8 @@ test('R7.16 reconnect after edwind restarts: the unacknowledged batch is resent 
   /* Offline edits queue up: the mode line shows the dot. */
   await type('A2'); await keys('ESC');
   assert.ok(b.inflight, 'held while offline'); assert.equal(b.text, '1keep2\n');
+  assert.ok(b.sync.sverText instanceof b.rope.constructor, 'the acknowledged text is a rope before export');
+  assert.equal(sync.exportPending().find((p: Msg) => p.buf === id).sverText, '1keep\n', 'pending state exports text, not the rope');
   assert.ok(Ed.hooks.modeStatus(b).includes('•') && Ed.hooks.modeStatus(b).includes('offline'));
   child = await startEdwind(dir);
   await until(() => sync.state === 'online', 'online again', 15000);
@@ -369,6 +453,26 @@ test('R7.16 reconnect after edwind restarts: the unacknowledged batch is resent 
   /* The replica keeps working after the reconnect. */
   await type('A3'); await keys('ESC'); await settled(b);
   assert.equal(await serverText(id), '1keep23\n');
+});
+
+test('requests fail before the close event when the transport is closing or closed', { timeout: 5000 }, async t => {
+  const b = await sync.open(note('closing.md', 'keep\n'));
+  t.after(() => sync.close(b));
+  const sock: FakeSocket & { readyState?: number } = sync.sock;
+  const send = t.mock.method(sock, 'send');
+  try {
+    for (const state of [2, 3]) {
+      sock.readyState = state;
+      const replies = [sync.call({ cmd: 'notes-info' }), sync.save(b), sync.revert(b)];
+      assert.equal(send.mock.callCount(), 0, `write attempted in readyState ${state}`);
+      for (const reply of await Promise.all(replies)) assert.equal(reply.error?.condition, 'disconnected');
+      assert.equal(sync.state, 'online', 'close event has not fired');
+    }
+  } finally {
+    delete sock.readyState;
+  }
+  const reply = await sync.call({ cmd: 'notes-info' });
+  assert.equal(reply.value?.root, dir.dirs.notes);
 });
 
 test('R4.15-R4.18 the image replicates: definitions arrive, on-server forms are skipped, shared variables follow', async () => {
@@ -489,6 +593,15 @@ test('R4.30 server-only primitives are stubs that signal server-only with a hint
   try { L.evalText('(anchor-add! "x" 1)'); } catch (e) { err = e; }
   assert.ok(err && err.kind === 'server-only', String(err));
   assert.match(String(err.message), /runs in edwind/);
+  assert.equal(primitiveDocRequests, 0, 'boot and the stub invocation did not fetch help');
+  await L.call('describe-function', [L.intern('anchor-add!')]);
+  const help = Ed.getBuffer('*Help*').text;
+  assert.match(help, /Add a shared anchor to BUFFER.*\(runs in edwind only\)/);
+  assert.match(help, /\(anchor-add! BUFFER POS &optional LABEL ID\)/);
+  assert.equal(primitiveDocRequests, 1);
+  await L.call('describe-function', [L.intern('anchor-remove!')]);
+  assert.match(Ed.getBuffer('*Help*').text, /Remove the shared anchor ID from BUFFER/);
+  assert.equal(primitiveDocRequests, 1);
 });
 
 test('presence: another writer\'s sel is recorded per buffer with a colour and label', async () => {
@@ -628,6 +741,11 @@ test('E3 H3 gap 3: hooks.renderOverlay runs for every frame drawn, with that fra
     await settled(bb);
   } finally { Ed.hooks.renderOverlay = prev; f1.destroy(); f2.destroy(); sync.close(ba); sync.close(bb); }
   assert.equal(E.frames.length, 0); assert.equal(E.frame, null);
+});
+
+test('ordinary modeline tap selects its window and a physical mouse press after touch reaches the DOM handler', async () => {
+  const b = await sync.open(note('touch.md', 'first line\nsecond line\nthird line\n'));
+  try { assertOrdinaryFrameInput(Ed, b); } finally { sync.close(b); }
 });
 
 test('E3 H3 gap 5: hooks.mouseDown gets the event as third argument; readFile falls back to the shipped files by basename', async () => {

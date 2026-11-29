@@ -4,6 +4,7 @@
 # emacs --daemon and emacsclient. edwin never attaches to an edwind; edwinclient always does.
 {
   lib,
+  bash,
   rustPlatform,
   fetchurl,
   writeShellScript,
@@ -30,6 +31,7 @@
   libxcursor,
   libxrandr,
   libxi,
+  withGui ? true,
 }:
 let
   # The prebuilt V8 the v8 crate links (its build script would download it): a fixed-output fetch, so the
@@ -121,7 +123,7 @@ let
       sock=$run/edit.sock
     elif [ "$mode" != fg ]; then
       # The socket edwind listens on, as edwind reads the config.
-      # (main.mts runs edwind when process.argv[1] names it, so the config is the only argument.)
+      # Load the config without starting the launcher or a server worker.
       sock=$(${nodejs}/bin/node --no-warnings=ExperimentalWarning --input-type=module -e '
         const { loadConfig } = await import("${edwind}/share/edwin/server/main.mts");
         try { process.stdout.write(loadConfig(process.argv[1]).socket); } catch (e) { console.error(`edwin: ''${e.message}`); process.exit(1); }' \
@@ -193,22 +195,32 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "edwin";
-  version = "0.1.0";
+  version = "0.1.5";
 
   src = lib.fileset.toSource {
     root = ../.;
-    # An in-tree build leaves its target/ beside the sources.
+    # Leave in-tree build products and runtime dependencies out of the source.
     fileset = lib.fileset.difference (lib.fileset.unions [
       ../src
       ../scm
       ../server
       ../test
       ../native
-    ]) (lib.fileset.unions [ (lib.fileset.maybeMissing ../native/target) (lib.fileset.maybeMissing ../server/node_modules) ]);
+    ]) (
+      lib.fileset.unions [
+        (lib.fileset.maybeMissing ../native/target)
+        (lib.fileset.maybeMissing ../server/node_modules)
+        (lib.fileset.fileFilter (f: f.hasExt "js") ../src)
+        (lib.fileset.fileFilter (f: f.hasExt "js") ../native/js)
+      ]
+    );
   };
   buildAndTestSubdir = "native";
   cargoRoot = "native";
   cargoLock.lockFile = ../native/Cargo.lock;
+  cargoBuildNoDefaultFeatures = !withGui;
+  cargoCheckNoDefaultFeatures = !withGui;
+  cargoTestFlags = lib.optionals (!withGui) [ "--bin" "edwin" ];
 
   env.RUSTY_V8_ARCHIVE = rustyV8;
   # build.rs embeds the ICU data the v8 crate carries; here the crate is in the vendored sources.
@@ -220,24 +232,41 @@ rustPlatform.buildRustPackage {
     test -f "$EDWIN_ICU_DATA"
   '';
 
-  # The pseudo-terminal suite (edwinclient's tests run node on test/), the window's unit tests (offscreen
-  # renders) and tests/gui.rs (the window on its own Xvfb, driven by xdotool). The window's tests skip without a
-  # display or a GPU adapter; EDWIN_TEST_REQUIRE_GUI makes them fail instead, so here they run or the build fails.
+  # The native module and worker checks run with or without the GUI. The default package also runs the
+  # pseudo-terminal suite (edwinclient's tests run node on test/), the offscreen renders, and the window
+  # under Xvfb. EDWIN_TEST_REQUIRE_GUI makes the GUI tests fail rather than skip without a display or GPU.
   nativeCheckInputs = [
     nodejs
+    bash
+  ] ++ lib.optionals withGui [
     xvfb
     xdotool
     xprop
   ];
-  # The renders need a font and a GPU adapter: lavapipe, the one Vulkan driver the loader is given. The binary
-  # under test is target/'s, which has no RPATH to the window's libraries yet (postFixup adds it).
   preCheck = ''
-    export HOME=$TMPDIR FONTCONFIG_FILE=${makeFontsConf { fontDirectories = [ dejavu_fonts ]; }}
+    export HOME=$TMPDIR
+    # The tree-sitter tests (native/src/syntax.rs) load the grammar bundle; the binary under test has no share/.
+    export EDWIN_TEST_GRAMMARS=${grammars}
+    export EDWIN_TEST_MODULE_DIR="$TMPDIR/edwin-test-modules"
+    mkdir -p "$EDWIN_TEST_MODULE_DIR"
+    cc -std=c11 -shared -fPIC -fvisibility=hidden -Inative/include \
+      native/examples/modules/example-c.c -o "$EDWIN_TEST_MODULE_DIR/example-c.so"
+    ln -s example-c.so "$EDWIN_TEST_MODULE_DIR/example-c-link.so"
+    rustc --edition=2021 --crate-name example_rust --crate-type cdylib -C panic=unwind \
+      native/examples/modules/example-rust.rs -o "$EDWIN_TEST_MODULE_DIR/example-rust.so"
+    cc -std=c11 -shared -fPIC -fvisibility=hidden -Inative/include -DEDWIN_TEST_WRONG_ABI \
+      native/tests/module-rejected.c -o "$EDWIN_TEST_MODULE_DIR/wrong-abi.so"
+    cc -std=c11 -shared -fPIC -fvisibility=hidden -Inative/include \
+      native/tests/module-rejected.c -o "$EDWIN_TEST_MODULE_DIR/failed-init.so"
+    cp "$EDWIN_TEST_MODULE_DIR/failed-init.so" "$EDWIN_TEST_MODULE_DIR/failed-throw.so"
+    cc -std=c11 -shared -fPIC -fvisibility=hidden -Inative/include -DEDWIN_TEST_FAILED_STATUS \
+      native/tests/module-rejected.c -o "$EDWIN_TEST_MODULE_DIR/failed-status.so"
+  '' + lib.optionalString withGui ''
+    # Lavapipe supplies Vulkan. target/'s binary has no RPATH to the window's libraries (postFixup adds it).
+    export FONTCONFIG_FILE=${makeFontsConf { fontDirectories = [ dejavu_fonts ]; }}
     export VK_DRIVER_FILES=${mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json
     export LD_LIBRARY_PATH=${lib.makeLibraryPath windowLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
     export EDWIN_TEST_REQUIRE_GUI=1
-    # The tree-sitter tests (native/src/syntax.rs) load the grammar bundle; the binary under test has no share/.
-    export EDWIN_TEST_GRAMMARS=${grammars}
   '';
 
   postInstall = ''
@@ -246,9 +275,10 @@ rustPlatform.buildRustPackage {
     ln -s ${edwind}/bin/edwind $out/bin/edwind
     mkdir -p $out/share/edwin
     ln -s ${grammars} $out/share/edwin/grammars
+    install -Dm644 native/include/edwin-module.h "$out/include/edwin-module.h"
   '';
   # After the fixup's RPATH shrinking, which would drop libraries no DT_NEEDED names.
-  postFixup = ''
+  postFixup = lib.optionalString withGui ''
     patchelf --add-rpath ${lib.makeLibraryPath windowLibs} $out/bin/edwin
   '';
   # The installed link is edwinclient by its name: its own version, and with no edwind one line and status 1.
@@ -262,6 +292,7 @@ rustPlatform.buildRustPackage {
     test "$status" = 1
     grep -q '^edwinclient: no edwind to attach to' "$TMPDIR/err"
     test -f $out/share/edwin/grammars/grammars.json
+    test -f $out/include/edwin-module.h
     runHook postInstallCheck
   '';
 

@@ -7,25 +7,32 @@
 //! The loop is main.rs's: winit's events are pumped (EventLoopExtPumpEvents) between turns of JS, and a helper
 //! thread waits on the signal pipe and edwind's sockets so that either wakes the pump.
 
+mod fades;
 mod model;
+mod motion;
 mod render;
+mod scroll;
 mod text;
 
 use crate::bridge;
+use crate::sys::{self, window::Waker, Wake};
+use fades::Fades;
 use model::Model;
-use render::Renderer;
+use motion::{CursorMotion, Shape};
+use render::{Projection, Renderer};
+use scroll::Scroll;
 use serde_json::json;
 use std::cell::RefCell;
-use std::os::fd::RawFd;
 use std::rc::Rc;
-use std::sync::mpsc;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use text::Text;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
@@ -36,9 +43,6 @@ const DEFAULT_POINTS: f32 = 10.5;
 /// The window's app_id (Wayland) and both parts of its WM_CLASS (X11), whichever program opened it (edwin --gui or
 /// edwinclient -c), so one compositor rule matches either.
 const APP_ID: &str = "edwin";
-
-#[derive(Debug)]
-struct Wake;
 
 struct Gfx {
     window: Arc<Window>,
@@ -60,6 +64,14 @@ struct App {
     pad: f32,
     events: Vec<String>,
     model: Option<Model>,
+    cursor: Option<CursorMotion>,
+    scroll: Scroll,
+    fades: Fades,
+    reduced_motion: bool,
+    #[cfg(target_os = "linux")]
+    reduced_motion_probe: Option<mpsc::Receiver<bool>>,
+    frame_period: Duration,
+    next_frame: Option<Instant>,
     title: String,
     /// --title NAME: the window's title, whatever the frame shows.
     fixed_title: Option<String>,
@@ -84,6 +96,7 @@ impl App {
     }
 
     fn set_size(&mut self, size: PhysicalSize<u32>) {
+        self.reset_motion();
         let (cols, rows) = self.cells(size);
         bridge::with(|b| {
             b.cols = cols;
@@ -94,6 +107,24 @@ impl App {
             g.config.height = size.height.max(1);
             g.surface.configure(&g.renderer.device, &g.config);
         }
+    }
+
+    fn reset_motion(&mut self) {
+        self.next_frame = None;
+        self.scroll.panes.clear();
+        self.fades = Fades::default();
+        if let Some(g) = self.gfx.as_mut() {
+            g.renderer.invalidate();
+        }
+        self.cursor = self.model.as_ref().and_then(|m| m.cursor.as_ref().map(|c| {
+            CursorMotion::new([c.x as f32, c.y as f32], Shape::new(&c.shape, m.focused), Instant::now())
+        }));
+    }
+
+    fn update_refresh_rate(&mut self) {
+        let rate = self.gfx.as_ref().and_then(|g| g.window.current_monitor())
+            .and_then(|m| m.refresh_rate_millihertz()).filter(|&rate| rate > 0).unwrap_or(60_000);
+        self.frame_period = Duration::from_secs_f64(1000.0 / f64::from(rate));
     }
 
     fn fonts(&mut self) {
@@ -187,6 +218,7 @@ impl App {
             renderer: Renderer::new(device, queue, format),
         });
         self.set_size(size);
+        self.update_refresh_rate();
         let theme = self.gfx.as_ref().unwrap().window.theme().map(|t| match t {
             Theme::Dark => "dark".to_string(),
             Theme::Light => "light".to_string(),
@@ -269,22 +301,87 @@ impl App {
         }));
     }
 
-    /// Draws the model JS gave last (or the one already drawn, after a resize), then the actions JS asked for.
+    /// Draw fresh editor state first; otherwise repaint only when an animation frame is due.
     fn present(&mut self) {
         let (json, actions) = bridge::with(|b| (b.model.take(), std::mem::take(&mut b.actions)));
-        let fresh = json.is_some();
+        let now = Instant::now();
+        let mut fresh = false;
+        #[cfg(target_os = "linux")]
+        if let Some(probe) = &self.reduced_motion_probe {
+            match probe.try_recv() {
+                Ok(reduced) => {
+                    self.reduced_motion_probe = None;
+                    self.reduced_motion = reduced;
+                    if reduced && self.next_frame.is_some() {
+                        self.reset_motion();
+                        fresh = true;
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.reduced_motion_probe = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(j) = json {
             match serde_json::from_str::<Model>(&j) {
-                Ok(m) => self.model = Some(m),
+                Ok(m) => {
+                    let shift = self.update_scroll(&m, now);
+                    self.update_cursor(&m, now, shift);
+                    let selection = self.duration(&m, m.motion.selection);
+                    let focus = self.duration(&m, m.motion.focus);
+                    self.fades.update(self.model.as_ref(), &m, now, selection, focus);
+                    self.model = Some(m);
+                    fresh = true;
+                    if let Some(g) = self.gfx.as_mut() {
+                        g.renderer.invalidate();
+                    }
+                    self.update_window();
+                }
                 Err(e) => trace(&format!("bad model: {e}")),
             }
         }
         for (name, arg) in actions {
             self.action(&name, &arg);
         }
-        if fresh {
+        if fresh || self.next_frame.is_some_and(|next| now >= next) {
             self.draw();
         }
+    }
+
+    /// Return the change in viewport transform under the new cursor.
+    fn update_scroll(&mut self, m: &Model, now: Instant) -> f32 {
+        let pane = m.cursor.as_ref().and_then(|c| m.cursor_pane(c));
+        let before = pane.map_or(0.0, |p| self.scroll.shift(p.id, now));
+        let composing = self.gfx.as_ref().is_some_and(|g| !g.renderer.preedit.is_empty());
+        let duration = if composing { Duration::ZERO } else { self.duration(m, m.motion.scroll) };
+        self.scroll.update(self.model.as_ref(), m, now, duration);
+        before - pane.map_or(0.0, |p| self.scroll.shift(p.id, now))
+    }
+
+    fn duration(&self, m: &Model, ms: f32) -> Duration {
+        if m.motion.enabled && !self.reduced_motion {
+            Duration::from_secs_f32(ms.clamp(0.0, 1000.0) / 1000.0)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn update_cursor(&mut self, m: &Model, now: Instant, rebase_y: f32) {
+        let Some(c) = &m.cursor else {
+            self.cursor = None;
+            return;
+        };
+        let pos = [c.x as f32, c.y as f32];
+        let shape = Shape::new(&c.shape, m.focused);
+        let duration = if m.focused && self.model.as_ref().is_some_and(|old| old.same_cursor_space(m)) {
+            self.duration(m, m.motion.cursor)
+        } else {
+            Duration::ZERO
+        };
+        let cursor = self.cursor.get_or_insert_with(|| CursorMotion::new(pos, shape, now));
+        if rebase_y != 0.0 {
+            cursor.rebase_y(rebase_y);
+        }
+        cursor.update(pos, shape, now, duration);
     }
 
     fn action(&mut self, name: &str, arg: &str) {
@@ -308,9 +405,9 @@ impl App {
         }
     }
 
-    fn draw(&mut self) {
+    fn update_window(&mut self) {
         let (Some(g), Some(text), Some(m)) =
-            (self.gfx.as_mut(), self.text.as_mut(), self.model.as_ref())
+            (self.gfx.as_ref(), self.text.as_ref(), self.model.as_ref())
         else {
             return;
         };
@@ -335,11 +432,25 @@ impl App {
                 PhysicalSize::new(cw, ch),
             );
         }
+    }
+
+    fn draw(&mut self) {
+        let now = Instant::now();
+        let cursor = self.cursor.as_ref().map(|c| c.frame(now));
+        self.next_frame = cursor.as_ref().and_then(|f| f.end).max(self.scroll.end(now))
+            .max(self.fades.end(now))
+            .map(|end| end.min(now + self.frame_period));
+        let (Some(g), Some(text), Some(m)) =
+            (self.gfx.as_mut(), self.text.as_mut(), self.model.as_ref())
+        else {
+            return;
+        };
         let frame = match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 g.surface.configure(&g.renderer.device, &g.config);
+                g.window.request_redraw();
                 return;
             }
             _ => return,
@@ -352,6 +463,7 @@ impl App {
             (g.config.width, g.config.height),
             self.pad,
             self.scale as f32,
+            Projection { cursor: cursor.as_ref(), scroll: &self.scroll, fades: &self.fades, now },
         );
         g.window.pre_present_notify();
         g.renderer.queue.present(frame);
@@ -376,6 +488,7 @@ impl ApplicationHandler<Wake> for App {
         match ev {
             WindowEvent::CloseRequested => self.push(json!({"type": "close"})),
             WindowEvent::Destroyed => self.exit = true,
+            WindowEvent::Moved(_) => self.update_refresh_rate(),
             WindowEvent::Resized(size) => {
                 self.set_size(size);
                 self.push(json!({"type": "resize"}));
@@ -396,14 +509,17 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::Ime(ime) => match ime {
                 Ime::Enabled | Ime::Disabled => {}
                 Ime::Preedit(s, _) => {
+                    self.reset_motion();
                     if let Some(g) = self.gfx.as_mut() {
                         g.renderer.preedit = s;
+                        g.renderer.invalidate();
                     }
                     self.draw();
                 }
                 Ime::Commit(s) => {
                     if let Some(g) = self.gfx.as_mut() {
                         g.renderer.preedit.clear();
+                        g.renderer.invalidate();
                     }
                     self.key_at.get_or_insert_with(Instant::now);
                     self.push(json!({"type": "text", "text": s}));
@@ -483,62 +599,88 @@ fn latency(d: Duration) {
     }
 }
 
-/// Wakes the pump when the signal pipe or a socket has something: a thread that polls the descriptors it is
-/// handed (arm) until main.rs takes them back (disarm), so the two never read the same descriptor at once.
-struct Waker {
-    arm: mpsc::Sender<Vec<(RawFd, i16)>>,
-    done: mpsc::Receiver<()>,
-    ctl: [RawFd; 2],
+fn prefers_reduced_motion() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+        let mut enabled = 1i32;
+        // SAFETY: this query writes one Win32 BOOL to the supplied pointer.
+        return unsafe {
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut enabled as *mut i32).cast(), 0) != 0
+        } && enabled == 0;
+    }
+    #[cfg(not(target_os = "windows"))]
+    false
 }
 
-impl Waker {
-    fn start(proxy: EventLoopProxy<Wake>) -> Waker {
-        let mut ctl = [-1; 2];
-        // SAFETY: pipe(2) fills the two descriptors.
-        unsafe { libc::pipe(ctl.as_mut_ptr()) };
-        let (arm, rx) = mpsc::channel::<Vec<(RawFd, i16)>>();
-        let (tx_done, done) = mpsc::channel();
-        let ctl_r = ctl[0];
-        std::thread::Builder::new()
-            .name("edwin-wake".into())
-            .spawn(move || {
-                while let Ok(fds) = rx.recv() {
-                    let mut p: Vec<libc::pollfd> = fds
-                        .iter()
-                        .chain(std::iter::once(&(ctl_r, libc::POLLIN)))
-                        .map(|&(fd, events)| libc::pollfd {
-                            fd,
-                            events,
-                            revents: 0,
-                        })
-                        .collect();
-                    // SAFETY: p is a valid pollfd array for the call.
-                    let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, -1) };
-                    let ctl_ready = p.last().is_some_and(|c| c.revents != 0);
-                    if n > 0 && !(ctl_ready && n == 1) {
-                        let _ = proxy.send_event(Wake);
-                    }
-                    // Wait for disarm's byte, then say the descriptors are main.rs's again.
-                    let mut b = [0u8; 1];
-                    // SAFETY: reading one byte from our own pipe.
-                    unsafe { libc::read(ctl_r, b.as_mut_ptr() as *mut libc::c_void, 1) };
-                    if tx_done.send(()).is_err() {
-                        break;
-                    }
+#[cfg(target_os = "linux")]
+fn start_gnome_motion_probe(event_loop: &EventLoop<Wake>) -> Option<mpsc::Receiver<bool>> {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok()?;
+    if !desktop.split(':').any(|s| s.eq_ignore_ascii_case("gnome")) {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    let proxy = event_loop.create_proxy();
+    let deadline = Instant::now() + Duration::from_millis(100);
+    std::thread::Builder::new()
+        .name("edwin-reduced-motion".into())
+        .spawn(move || {
+            let reduced = query_gnome_motion(
+                std::process::Command::new("gsettings")
+                    .args(["get", "org.gnome.desktop.interface", "enable-animations"]),
+                deadline,
+            );
+            if tx.send(reduced).is_ok() {
+                let _ = proxy.send_event(Wake);
+            }
+        })
+        .ok()?;
+    Some(rx)
+}
+
+#[cfg(target_os = "linux")]
+fn query_gnome_motion(command: &mut std::process::Command, deadline: Instant) -> bool {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+
+    if Instant::now() >= deadline {
+        return false;
+    }
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return false,
+                Ok(None) => {
+                    std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                    continue;
                 }
-            })
-            .expect("start the wake thread");
-        Waker { arm, done, ctl }
+                Err(_) => {}
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
     }
-    fn arm(&self, fds: Vec<(RawFd, i16)>) {
-        let _ = self.arm.send(fds);
+    let mut stdout = child.stdout.take().unwrap();
+    let mut pipe = libc::pollfd { fd: stdout.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one initialized descriptor, still owned by stdout. HUP guarantees a read cannot
+    // wait on a descendant that inherited the pipe even though the direct child has exited.
+    if unsafe { libc::poll(&mut pipe, 1, 0) } != 1 || pipe.revents & libc::POLLHUP == 0 {
+        return false;
     }
-    fn disarm(&self) {
-        let b = [1u8];
-        // SAFETY: writing one byte to our own pipe.
-        unsafe { libc::write(self.ctl[1], b.as_ptr() as *const libc::c_void, 1) };
-        let _ = self.done.recv();
-    }
+    let mut output = [0; 7];
+    matches!(stdout.read(&mut output), Ok(6)) && &output[..6] == b"false\n" && Instant::now() < deadline
 }
 
 pub struct Gui {
@@ -547,47 +689,19 @@ pub struct Gui {
     waker: Waker,
 }
 
-/// Why a window cannot be opened, or None: a display to open it on and the system libraries winit loads at
-/// run time (it aborts the process when one is missing, so they are looked for first).
-pub fn unavailable() -> Option<String> {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    if !wayland && std::env::var_os("DISPLAY").is_none() {
-        return Some("no display (DISPLAY and WAYLAND_DISPLAY are unset)".into());
-    }
-    let libs: &[&str] = if wayland {
-        &["libwayland-client.so.0", "libxkbcommon.so.0"]
-    } else {
-        &["libX11.so.6", "libX11-xcb.so.1", "libxkbcommon-x11.so.0"]
-    };
-    let missing: Vec<&str> = libs
-        .iter()
-        .copied()
-        .filter(|l| {
-            let c = std::ffi::CString::new(*l).unwrap();
-            // SAFETY: dlopen with a valid name; the handle stays open, as winit will open it again.
-            unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL).is_null() }
-        })
-        .collect();
-    (!missing.is_empty()).then(|| format!("missing system libraries: {}", missing.join(", ")))
-}
-
-/// The event loop, connected to the display (Wayland's, else X11's, as winit chooses), or why the display does not
-/// answer. winit builds one per process.
+/// The event loop connected to the display; winit builds only one per process.
 fn event_loop() -> Result<EventLoop<Wake>, String> {
     let mut builder = EventLoop::<Wake>::with_user_event();
-    // V8's thread is not the process's first; X11 and Wayland do not mind.
-    winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
-    winit::platform::wayland::EventLoopBuilderExtWayland::with_any_thread(&mut builder, true);
+    sys::window::configure(&mut builder);
     builder
         .build()
         .map_err(|e| format!("cannot reach the display: {e}"))
 }
 
-/// Why a window cannot be opened, or None, the display connected to as a window's would be and closed again:
-/// unavailable's reasons, then a display that does not answer (a stale DISPLAY or WAYLAND_DISPLAY). A GPU adapter
-/// is not looked for. As winit builds one event loop per process, the process that asked opens no window after.
+/// Checks the detached frame's display without looking for a GPU adapter.
+#[cfg(target_os = "linux")]
 pub fn probe() -> Option<String> {
-    unavailable().or_else(|| event_loop().err())
+    sys::window::unavailable().or_else(|| event_loop().err())
 }
 
 impl Gui {
@@ -613,6 +727,14 @@ impl Gui {
             mods: ModifiersState::empty(),
             mouse: None,
             buttons: 0,
+            cursor: None,
+            scroll: Scroll::default(),
+            fades: Fades::default(),
+            reduced_motion: prefers_reduced_motion(),
+            #[cfg(target_os = "linux")]
+            reduced_motion_probe: start_gnome_motion_probe(&event_loop),
+            frame_period: Duration::from_nanos(16_666_667),
+            next_frame: None,
             exit: false,
             key_at: None,
         };
@@ -649,11 +771,16 @@ impl Gui {
         })
     }
 
-    /// Waits up to TIMEOUT (None: until something happens) for window events or FDS, and handles the window's.
-    pub fn pump(&mut self, timeout: Option<Duration>, fds: Vec<(RawFd, i16)>) {
-        self.waker.arm(fds);
-        let status = self.event_loop.pump_app_events(timeout, &mut self.app);
-        self.waker.disarm();
+    /// Waits up to TIMEOUT (None: until something happens) and handles the window's events.
+    pub fn pump(&mut self, timeout: Option<Duration>) {
+        let frame = self.app.next_frame.map(|at| at.saturating_duration_since(Instant::now()));
+        let timeout = match (timeout, frame) {
+            (Some(js), Some(frame)) => Some(js.min(frame)),
+            (js, frame) => js.or(frame),
+        };
+        let status = self.waker.pump(timeout, |timeout| {
+            self.event_loop.pump_app_events(timeout, &mut self.app)
+        });
         if let PumpStatus::Exit(_) = status {
             self.app.exit = true;
         }
@@ -691,8 +818,246 @@ mod tests {
         eprintln!("skipped: {why}");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gnome_motion_probe_accepts_a_prompt_answer_and_times_out_a_hung_child() {
+        use super::query_gnome_motion;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        assert!(query_gnome_motion(
+            Command::new("bash").args(["-c", "printf 'false\\n'"]),
+            Instant::now() + Duration::from_secs(2),
+        ));
+        let start = Instant::now();
+        assert!(!query_gnome_motion(
+            Command::new("sleep").arg("30"),
+            start + Duration::from_millis(100),
+        ));
+        assert!(start.elapsed() < Duration::from_secs(5), "hung process delayed the result");
+    }
+
     fn sample() -> Model {
         serde_json::from_str(include_str!("../../tests/model.json")).unwrap()
+    }
+
+    fn dump_ppm(out: impl AsRef<std::path::Path>, px: &[u8], w: u32, h: u32) {
+        let mut ppm = format!("P6 {w} {h} 255\n").into_bytes();
+        for p in px.chunks_exact(4) {
+            ppm.extend_from_slice(&p[..3]);
+        }
+        std::fs::write(out, ppm).unwrap();
+    }
+
+    #[test]
+    fn cursor_motion_draws_a_readable_transit_and_a_wide_block_at_rest() {
+        use super::render::{render_rgba_frame, Projection};
+        use super::{CursorMotion, Duration, Instant, Shape};
+        let m: Model = serde_json::from_str(r##"{
+            "cols":24,"rows":5,"focused":true,
+            "faces":[{"bg":"#000","fg":"#fff"}],
+            "lines":[[],[],[{"x":18,"w":2,"text":"漢","f":0,"cw":[2]}]],
+            "cursor":{"x":18,"y":2,"shape":"box","color":"#fff","fg":"#000"}
+        }"##).unwrap();
+        let mut text = Text::new(None, 14.0);
+        if text.empty {
+            eprintln!("skipped: no fonts");
+            return;
+        }
+        let (cw, ch) = (text.cell_w, text.cell_h);
+        let (w, h) = (m.cols * cw, m.rows * ch);
+        let now = Instant::now();
+        let scroll = super::Scroll::default();
+        let fades = super::Fades::default();
+        let mut motion = CursorMotion::new([1.0, 2.0], Shape::Bar, now);
+        motion.update([18.0, 2.0], Shape::Box, now, Duration::from_millis(80));
+        let dump_dir = std::env::var_os("EDWIN_TEST_MOTION_DUMP").map(std::path::PathBuf::from);
+        for ms in [0, 16, 32, 48, 64, 80] {
+            if dump_dir.is_none() && ms != 32 && ms != 80 {
+                continue;
+            }
+            let at = now + Duration::from_millis(ms);
+            let f = motion.frame(at);
+            let px = match render_rgba_frame(&m, &mut text, (w, h), Projection {
+                cursor: Some(&f), scroll: &scroll, fades: &fades, now: at,
+            }) {
+                Ok(p) => p,
+                Err(e) => {
+                    assert!(dump_dir.is_none(), "cannot dump motion: {e}");
+                    eprintln!("skipped: {e}");
+                    return;
+                }
+            };
+            let red = |x, y| px[((y * w + x) * 4) as usize];
+            if ms == 32 {
+                assert!((1..255).contains(&red(14 * cw, 2 * ch + ch / 2)));
+                assert_eq!(red(0, 2 * ch + ch / 2), 0);
+            }
+            if ms == 80 {
+                assert_eq!(red(20 * cw - 1, 2 * ch), 255, "block includes the wide glyph's second cell");
+                assert_eq!(red(20 * cw, 2 * ch), 0);
+            }
+            if let Some(dir) = &dump_dir {
+                std::fs::create_dir_all(dir).unwrap();
+                dump_ppm(dir.join(format!("cursor-{ms:03}.ppm")), &px, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_motion_draws_outgoing_rows_without_moving_split_chrome() {
+        use super::render::{render_rgba_frame, Projection};
+        use super::{CursorMotion, Duration, Instant, Scroll, Shape};
+        use serde_json::json;
+        let viewport = |start: u32, cursor_y: u32| -> Model {
+            let keys: Vec<_> = (start..start + 4).map(|i| [10 * i, 0]).collect();
+            let lines: Vec<_> = (0..7).map(|y| {
+                let (s, f) = if (1..=4).contains(&y) {
+                    let n = start + y - 1;
+                    (format!(" row {n:02}   "), n + 1)
+                } else { (" modeline ".to_owned(), 7) };
+                json!([{"x":0,"w":10,"text":s,"f":f},
+                    {"x":11,"w":12,"text":" other pane ","f":8}])
+            }).collect();
+            serde_json::from_value(json!({
+                "cols":23,"rows":7,"focused":true,
+                "faces":[{"bg":"#000","fg":"#fff"},{"bg":"#200"},{"bg":"#400"},{"bg":"#600"},
+                    {"bg":"#800"},{"bg":"#a00"},{"bg":"#c00"},{"bg":"#008"},{"bg":"#080"}],
+                "lines":lines,"cursor":{"x":2,"y":cursor_y,"shape":"bar","color":"#fff"},
+                "windows":[{"id":1,"x":0,"y":1,"w":10,"h":5,"buffer":"test",
+                    "scroll":{"bufferId":"1","version":1,"folds":0,"textX":0,"textW":10,
+                              "horizontal":0,"keys":keys}}]
+            })).unwrap()
+        };
+        let (old, new) = (viewport(0, 3), viewport(2, 2));
+        let mut text = Text::new(None, 14.0);
+        if text.empty {
+            eprintln!("skipped: no fonts");
+            return;
+        }
+        let (cw, ch) = (text.cell_w, text.cell_h);
+        let (w, h) = (new.cols * cw, new.rows * ch);
+        let start = Instant::now();
+        let time = Duration::from_millis(100);
+        let mut scroll = Scroll::default();
+        let fades = super::Fades::default();
+        scroll.update(Some(&old), &new, start, time);
+        let mut cursor = CursorMotion::new([2.0, 3.0], Shape::Bar, start);
+        cursor.rebase_y(-scroll.shift(1, start));
+        cursor.update([2.0, 2.0], Shape::Bar, start, Duration::from_millis(80));
+        let dump_dir = std::env::var_os("EDWIN_TEST_MOTION_DUMP").map(std::path::PathBuf::from);
+        for ms in [0, 16, 33, 50, 67, 83, 100] {
+            if dump_dir.is_none() && !matches!(ms, 0 | 50 | 100) {
+                continue;
+            }
+            let at = start + Duration::from_millis(ms);
+            let px = match render_rgba_frame(&new, &mut text, (w, h), Projection {
+                cursor: Some(&cursor.frame(at)), scroll: &scroll, fades: &fades, now: at,
+            }) {
+                Ok(p) => p,
+                Err(e) => {
+                    assert!(dump_dir.is_none(), "cannot dump motion: {e}");
+                    eprintln!("skipped: {e}");
+                    return;
+                }
+            };
+            let rgb = |x, y| {
+                let i = ((y * w + x) * 4) as usize;
+                [px[i], px[i + 1], px[i + 2]]
+            };
+            assert_eq!(rgb(10 * cw, 2 * ch), [0, 0, 0], "divider");
+            assert_eq!(rgb(w - 1, 2 * ch), [0, 0x88, 0], "right pane");
+            assert_eq!(rgb(10 * cw - 1, 5 * ch), [0, 0, 0x88], "modeline");
+            assert_eq!(rgb(10 * cw - 1, ch / 2), [0, 0, 0x88], "area above pane");
+            match ms {
+                0 => {
+                    assert_eq!(rgb(10 * cw - 1, ch), [0x22, 0, 0], "old top row");
+                    assert_eq!(rgb(2 * cw, 3 * ch + 1), [255; 3], "caret starts at its previous screen position");
+                }
+                50 => {
+                    assert_eq!(rgb(10 * cw - 1, ch), [0x44, 0, 0], "outgoing strip");
+                    assert_eq!(rgb(10 * cw - 1, ch + ch / 2), [0x66, 0, 0], "incoming strip");
+                }
+                100 => {
+                    assert_eq!(rgb(10 * cw - 1, ch), [0x66, 0, 0], "new top row");
+                    assert_eq!(rgb(2 * cw, 2 * ch + 1), [255; 3], "caret lands in its logical cell");
+                    assert_eq!(scroll.end(at), None);
+                }
+                _ => {}
+            }
+            if let Some(dir) = &dump_dir {
+                std::fs::create_dir_all(dir).unwrap();
+                dump_ppm(dir.join(format!("scroll-{ms:03}.ppm")), &px, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn fade_motion_draws_selection_and_transfers_modeline_emphasis() {
+        use super::render::{render_rgba_frame, Projection};
+        use super::{Duration, Fades, Instant, Scroll};
+        use serde_json::json;
+        let model = |selected: bool| -> Model {
+            let (region, left, right) = if selected { (1, 2, 3) } else { (0, 3, 2) };
+            serde_json::from_value(json!({
+                "cols":9,"rows":3,"focused":true,
+                "faces":[{"bg":"#000"},{"bg":"#f00","selectionBase":selected.then_some("#000")},
+                    {"bg":"#0f0","focusOther":"#040"},{"bg":"#040","focusOther":"#0f0"}],
+                "lines":[[{"x":0,"w":2,"text":"  ","f":region}],
+                    [{"x":0,"w":4,"text":"    ","f":left},{"x":5,"w":4,"text":"    ","f":right}]],
+                "windows":[{"id":1,"x":0,"y":0,"w":4,"h":2,"buffer":"left","selected":selected},
+                    {"id":2,"x":5,"y":0,"w":4,"h":2,"buffer":"right","selected":!selected}]
+            })).unwrap()
+        };
+        let (a, b) = (model(false), model(true));
+        let mut text = Text::new(None, 14.0);
+        if text.empty {
+            eprintln!("skipped: no fonts");
+            return;
+        }
+        let (cw, ch) = (text.cell_w, text.cell_h);
+        let (w, h) = (b.cols * cw, b.rows * ch);
+        let start = Instant::now();
+        let duration = Duration::from_millis(60);
+        let scroll = Scroll::default();
+        let mut fades = Fades::default();
+        let dump_dir = std::env::var_os("EDWIN_TEST_MOTION_DUMP").map(std::path::PathBuf::from);
+        let ms_values = if dump_dir.is_some() { &[0, 15, 30, 45, 60][..] } else { &[0, 30, 60][..] };
+        for (direction, old, new, start) in [("in", &a, &b, start), ("out", &b, &a, start + duration)] {
+            fades.update(Some(old), new, start, duration, duration);
+            for &ms in ms_values {
+                let at = start + Duration::from_millis(ms);
+                let px = match render_rgba_frame(new, &mut text, (w, h), Projection {
+                    cursor: None, scroll: &scroll, fades: &fades, now: at,
+                }) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        assert!(dump_dir.is_none(), "cannot dump motion: {e}");
+                        eprintln!("skipped: {e}");
+                        return;
+                    }
+                };
+                let channel = |x, y, c| px[((y * w + x) * 4 + c) as usize];
+                let red = channel(0, 0, 0);
+                let left = channel(0, ch, 1);
+                let right = channel(6 * cw, ch, 1);
+                if ms == 30 {
+                    assert!((1..255).contains(&red), "region is partially tinted");
+                    assert!((0x45..255).contains(&left) && (0x45..255).contains(&right));
+                }
+                if ms == 0 || ms == 60 {
+                    let on = (direction == "in") == (ms == 60);
+                    assert_eq!([red, left, right], if on { [255, 255, 0x44] } else { [0, 0x44, 255] });
+                }
+                if let Some(dir) = &dump_dir {
+                    std::fs::create_dir_all(dir).unwrap();
+                    dump_ppm(dir.join(format!("fade-{direction}-{ms:03}.ppm")), &px, w, h);
+                }
+            }
+            assert_eq!(fades.end(start + duration), None);
+        }
+        fades.update(Some(&a), &b, start + duration * 3, Duration::ZERO, Duration::ZERO);
+        assert_eq!(fades.end(start + duration * 3), None);
     }
 
     #[test]
@@ -713,11 +1078,7 @@ mod tests {
             }
         };
         if let Some(out) = std::env::var_os("EDWIN_TEST_DUMP") {
-            let mut ppm = format!("P6 {w} {h} 255\n").into_bytes();
-            for p in px.chunks(4) {
-                ppm.extend_from_slice(&p[..3]);
-            }
-            std::fs::write(out, ppm).unwrap();
+            dump_ppm(out, &px, w, h);
         }
         let at = |x: u32, y: u32| {
             let i = ((y * w + x) * 4) as usize;

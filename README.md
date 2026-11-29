@@ -23,6 +23,11 @@ nix flake check -L          # the suites below, the type check (edwin-typecheck)
 (cd tools && npm ci)        # without nix: typescript, @types/node and fast-check for tsc and the OT suite
 ```
 
+See [performance measurements](docs/performance.md) for the private text, redisplay, startup and replication benchmarks, baseline distributions and trade-offs.
+See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revisioned edits, and multicore benchmarks.
+
+Native desktop Edwin can load trusted C and Rust modules at runtime. See [native modules](docs/modules.md).
+
 ## TypeScript
 
 edwind (`server/*.mts`) and the suites (`test/*.mts`) are TypeScript that Node 24 runs as it is: Node strips
@@ -49,16 +54,159 @@ stale `.js`) and the nix packages all strip first. In a checkout:
 `host-node.cts` loads a `.js` only when it is at least as new as its `.ts`, and strips the `.ts` itself otherwise,
 so edwind and the suites need no step. `src/host-node.cts` is checked with the server (`tsc -p .`).
 
+## Rust desktop on Windows
+
+The snapshot builder and the desktop binary share the platform host in `native/src/sys/`.
+Windows CI checks and links both the terminal-only and GUI-enabled builds, then requires `edwin.exe --version`
+to load the V8 snapshot and print `edwin DT3`. To build locally, strip the JavaScript as above and run
+`cargo build --locked` from `native/` (`--no-default-features` for terminal-only). Use Rust 1.100 or newer
+with the native MSVC toolchain and omit `--target` so `native/.cargo/config.toml` selects V8's static release
+CRT for the snapshot builder as well as the executable.
+
+Run `edwind` separately. `edwinclient.exe` can target a running local daemon at
+`\\.\pipe\edwin-USERNAME-edit`, or at a named pipe selected with `EDWIN_SOCKET` or `--socket`.
+
+The branch's streaming child-process backend is Linux-only. LSP, Git/Jujutsu buffers, compile, grep,
+shell commands, and formatters require that backend; the interactive Git editor bridge also uses POSIX
+shell and file-descriptor conventions. Tree-sitter's grammar bundle currently uses Unix `.so` libraries,
+and the external opener requires `xdg-open`. Those paths are disabled on Windows; Brain still uses the
+cross-platform argv runner.
+
+For a Linux edwind, run `edwin.exe --remote user@host:/run/user/1000/edwin/edit.sock journal.md`.
+To make it the default in PowerShell, set `$env:EDWIN_SOCKET = 'ssh://user@host/run/user/1000/edwin/edit.sock'`.
+Edwin runs `ssh.exe` from `PATH` in batch mode; set up keys and accept the host key first. To use WSL SSH,
+set `$env:EDWIN_SSH = 'wsl.exe ssh'`. Edwin splits the override on spaces without shell quoting, so a program
+path containing spaces cannot be given this way. Put the executable on `PATH` and use its name instead.
+
+Native file saves sync a temporary sibling and rename it over the old file. The replacement inherits the
+directory's ACL and replaces the named entry rather than updating other hard links or following symlinks.
+New directories inherit Windows ACLs rather than Unix modes.
+`edwin.exe` uses the attached Windows console: raw VT input, Unicode VT output, and the visible viewport
+size. It polls the viewport every 100 ms for resize notifications because changes to the visible window
+need not change the console buffer size. CI requires console logic unit tests and attempts experimental
+ConPTY smoke tests separately, including SSH attach, reconnect, and startup failure. Terminal suspend/resume,
+general process signal handling, and starting a local edwind with `--daemon`, `--fg-daemon`, or `-a` are not
+supported on Windows.
+
+### Releasing for Windows
+
+The Windows release version is `[package].version` in `native/Cargo.toml`. Update it and refresh
+`native/Cargo.lock` before pushing `vVERSION`. The tag must match. The **Windows release** workflow also
+accepts `VERSION` (without `v`) on manual dispatch, which builds the artifacts but never publishes a release.
+The archive's `VERSION` file carries that version; `edwin.exe --version` still reports the desktop
+milestone (`edwin DT3`).
+
+To build and package locally on Windows x64, use PowerShell 7.4+, Node 24, stable MSVC Rust and the Visual
+Studio x64 C++ build tools (including their redistributable files). From the repository root:
+
+```powershell
+npm ci --prefix server --omit=dev --ignore-scripts --no-bin-links
+node tools/strip.mts --in-place src native/js
+cargo build --manifest-path native/Cargo.toml --locked --target x86_64-pc-windows-msvc --release --features gui
+./tools/package-windows.ps1 -OutputDirectory ../edwin-windows
+```
+
+Scoop downloads `edwin-VERSION-windows-x64.zip` from `vVERSION`; its `.sha256` companion contains only the
+lowercase digest. The editor embeds its V8 snapshot, ICU data and shipped sources; the archive includes
+the app-local MSVC runtime. `edwind.cmd` uses the packaged `server/` (with production `node_modules`),
+`src/` (with stripped JavaScript) and `scm/`. It needs Node 22.19.0 or newer on `PATH` (Node 24 is used
+in CI), and takes the usual `--config` argument. Node is not included.
+
+## Brain: notes and tasks
+
+Edwin's Brain features require the **`brain` command-line client**. Install it on the desktop's
+`PATH`; the pinned nixpkgs does not package it, and the Windows archive does not include it.
+The standalone editor and desktop clients of a local daemon launch it on the desktop, not in
+edwind. Plain `edwin.exe` works without starting Node or edwind. Windows needs a real `.exe`
+(not a `.cmd` or `.bat` file); a Python installation can use `python.exe` as the executable:
+
+```scheme
+(require 'brain)
+(set! brain-program '("C:/Program Files/Python/python.exe" "-X" "utf8" "C:/Brain/brain_cli.py"))
+;; Or a single executable, with no quoting around spaces inside the string:
+;; (set! brain-program "C:/Program Files/Brain/brain.exe")
+(set! brain-timeout 15)                 ; seconds; login gets at least five minutes
+(set! brain-note-tags '("private"))     ; use a hiding tag your Brain identity can write
+```
+
+`M-x brain-login` delegates browser sign-in to Brain and streams its URL and prompts into
+`*brain login*`. Sign-in output stays in that buffer, not the echo area or `*Messages*`.
+Open the URL in a browser if Brain doesn't open it. If your client requires
+typed terminal input, run `brain login` in an external terminal. Use `M-x brain-whoami` to see
+the active identity and clearance and `M-x brain-logout` to sign out. These commands require a
+Brain client that supports the respective subcommand. Edwin does not configure a service URL,
+store tokens or issue Brain HTTP requests on this path.
+
+Edwin cancels a CLI search when its input is superseded. JSON replies with truncated or invalid
+UTF-8 stdout are refused. A non-authentication timeout includes a short stderr excerpt, if any.
+
+`SPC n r f` finds and opens nodes, `SPC n r i` inserts links, and `SPC n r b` shows backlinks.
+`M-x brain-new-note` opens a fileless Markdown draft; saving creates or updates the held note.
+`SPC m a` opens the agenda or open tasks, `SPC o` captures a task, and `M-x brain-task-add` adds
+one directly. The agenda and capture keys are unchanged. CLI note creation uses `brain-note-tags`:
+no tags by default, which leaves a note open to all Brain clients. The CLI's interactive `new`
+defaults and edwind's `noteTags` do not apply to `add note`.
+
+**Legacy transport.** Browser frames and desktop clients attached by SSH still use the daemon's
+existing `brain.readCredential`, `brain.taskCredential` and `brain.notesCredential` settings.
+SSH edwind supplies Scheme config and image entries; those must not start programs on the desktop.
+For a local daemon, `(set! brain-program #f)` selects its static credentials for data commands.
+If the default `brain` is missing, an attached desktop also tries the old daemon path. A custom
+executable that is missing, a sign-in failure, a timeout or a refusal does not switch credentials.
+The note projector is unchanged.
+
+**CLI gaps.** `search` and `recent` replace title completion; they don't offer the daemon's
+partial-title/alias ranking or matching path annotations. `tasks` has no offset, so the CLI
+open-task list shows up to 200 rows and marks a full page. `changes --json` does not return
+the cursor on an empty response, so CLI agendas refresh with `r` or after an Edwin write.
+Title/alias completion, task pagination and pushed agenda updates remain available on the
+legacy transport.
+
+## Host-supplied folds
+
+`Ed.setBufferFolds(buffer, ranges)` replaces the closed folds in every window on that buffer, including
+read-only buffers. For example, on `"Tool\noutput\nNext\n"`, `[{s: 4, e: 11}]` leaves `Tool` and `Next`
+visible. Both offsets count UTF-16 code units from zero and must point to actual newline characters.
+Pass a plain array of plain `{s, e}` objects, ordered and disjoint (`s < e`, then `e < next.s`).
+Invalid ranges throw without replacing the previous folds. Getters or proxies that edit the buffer or
+call the setter during a read are unsupported: the setter never publishes a malformed list, but it
+cannot undo those side effects. `[]` clears the folds. If there are neither closed folds nor owner
+targets, `[]` does nothing: it preserves the outline cycle and does not queue a draw. The setter neither
+selects the buffer nor edits it. Point, mark and selection stay at their text offsets, even if hidden;
+subsequent navigation uses the usual fold rules.
+
+`Ed.getBufferFolds(buffer)` returns a detached list of the currently closed `{s, e}` ranges, including
+folds made by the mode (which can also end at EOF). Immediately after a successful setter, that list is
+exactly the supplied offsets in order. In Org and Markdown, fold-all closes the owner ranges and adds
+disjoint outline folds; an overlapping outline fold does not replace an owner range. Normal-state `za`
+toggles a supplied fold without requiring a heading; an explicit mode binding still takes precedence.
+`zo` and `zO` open a closed owner fold directly. With the owner target open, they use the outline
+command at point, even if a native fold has exactly the owner's offsets. Direct owner toggles and
+undo redraw on the next frame without waiting for a pending keyboard command to finish.
+With owner ranges, a keyboard fold command may draw the same state twice: once from the input loop
+and once from the queued draw. Buffers without owner ranges draw as before.
+
+An edit, including undo or a remote edit, forgets the supplied ranges, open or closed. After appending
+text, reinstall the full list inside the same `Ed.runCallback` as the append. It renders in `finally`:
+wrapping only the append can show one unfolded frame. Without `Ed.runCallback`, keep both calls in
+the same task with no synchronous render between them. Mode-created folds follow the mode's usual edit rules.
+
+Org highlighting looks back at most 65,536 UTF-16 code units from the start of a window. If an owner
+fold hides a block opener and more than that much text after it, a window starting beyond the fold
+can highlight the following lines differently from one starting at the heading. Folding does not
+build a block index.
+
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `src/*.js` | the editor, in the order `index.html` loads it: `scheme` `runtime` `text` `editor-core` `editor-prims` `evil-core` `pool` `complete` `extras` `stack` `ai` `evil-ex` `org` `markdown` `dired` `brain` `proc` `vc` `vc-diff` `vc-git` `vc-jj` `compile` `ot` `sync` `display` |
-| `scm/*.scm` | the shipped Scheme configuration (`emacs`, `evil`, `org`, `ai`, `init`, `prog` (prog-mode and `define-language`: each language's files, comments and indent; the Lisp modes for `.el`, `.lisp`, `.clj` and `.rkt`), `next-error` (the error list: `M-g n`, `M-g p`, `:cn`, `:cp`, `:cc`; a producer such as compile adds to the list it owns, a language server's diagnostics list replaces its own keeping the place), and `notes-syntax`, `address`, `markdown`, `babel` through `require`), fetched by `index.html` and the console from `scm/` |
+| `src/*.js` | the editor, in the order `index.html` loads it: `scheme` `runtime` `text` `editor-core` `editor-prims` `evil-core` `pool` `complete` `extras` `stack` `ai` `evil-ex` `org` `markdown` `dired` `brain` `agent-sessions` `agent-transcript` `agent-prompts` `proc` `vc` `vc-diff` `vc-git` `vc-jj` `compile` `lsp-rpc` `syntax` `editorconfig` `format` `lsp` `ot` `sync` `display` |
+| `scm/*.scm` | the shipped Scheme configuration, including `brain`, programming modes and language declarations (`prog`), the shared navigation list (`next-error`), and language server declarations (`lsp`); fetched by `index.html` and the console from `scm/` |
 | `index.html` | the page: styles and the script tags. It loads `src/*.js` and fetches `scm/*.scm` relative to itself, so serving this directory runs it, and a published copy keeps the `src/` and `scm/` paths |
 | `src/host-browser.ts`, `src/host-node.cts` | the host layer (R4.1): storage, the shipped Scheme, page attributes, suspend, clipboard, scheduling. The core reaches the page only through it and through frame objects |
 | `test/headless.mts` | loads and boots the editor in Node on `host-node.cts` (no page objects exist in the process) and drives it with keys |
 | `test/headless.test.mts` | the headless suite: `node --test test/headless.test.mts`, or `nix build .#checks.x86_64-linux.edwin-headless` |
+| `test/standalone.test.mts`, `test/row-offsets.test.mts` | boot the standalone page, edit `*scratch*`, and hit-test rendered text in private headless Chromium. `nix build .#checks.x86_64-linux.edwin-standalone` supplies DejaVu locally; external fonts are blocked. |
 | `test/scheme.test.mts`, `test/scheme-editor.test.mts` | the Scheme suite: the language, and the editor-level forms (minor modes with their keymaps and their Evil state maps among them). `nix build .#checks.x86_64-linux.edwin-scheme` runs both and the benchmark |
 | `test/prog.test.mts` | programming modes: `define-language` (`scm/prog.scm`), each declared file name opening in its mode with its indent and hooks, each mode's comment syntax (`set-comment-syntax!` in `scm/emacs.scm`) with `gc`, `gcc` and `M-;` using it, ws-butler trimming on save only the lines that differ from the file (`buffer-changed-lines`, `delete-trailing-blanks`, `Rope.changedLines`), and balanced brackets in Lisp buffers: typing, Replace state, `DEL`, `C-d` and `RET` keeping them balanced (`src/extras.ts`, the balance guard `balanceSpan` and `keepsBalance` in `src/editor-core.ts`) with a property test over random keys in Insert, Emacs and Replace state, one of the guard's soundness over every edit at every point of random texts against the whole text lexed again, and a 2 ms keystroke budget, and the list motions `down-list`, `forward-list`, `beginning-of-defun`, `end-of-defun`, `transpose-sexps` and `up-list` (`src/editor-prims.ts`), and the Lisp modes `emacs-lisp-mode`, `lisp-mode`, `clojure-mode` and `racket-mode` (`scm/prog.scm`), each read as its dialect (`lispDialect` in `src/editor-core.ts`: character syntax, Clojure's `{ }`, imenu) and indented as its Emacs mode, against Emacs 31.1's output in `test/fixtures/indent/lisp-modes.*` (`edwin-prog`) |
 | `test/structural.test.mts` | structural editing in Lisp buffers, the fix track of the Emacs-to-Edwin plan: the audit's cases by id, the Lisp lexer (character literals, `[ ]`, `#;`) through `%`, the sexp motions, `=` and show-paren, the pair and quote text objects, `ds`, `cs` and expreg through the lexer with Visual `a(` growing and the buffer kept balanced, the Lisp indenter against Emacs 31's scheme-mode and emacs-lisp-mode (`test/fixtures/indent`, gg=G on every `scm/*.scm`), `gc`, `gcc` and `M-;` sharing one comment rule (`comment-toggle-lines`), `ys`, `ds`, `cs` and Visual `S` (counts, `.`, lines, inner blanks, `f`), Org `M-RET` on items and the last headline and the subtree commands' docstrings, `%` outside Lisp passing over brackets in strings and comments (Python, TypeScript, Nix and others) within 2 ms on 10,000 lines, the incremental lex against a whole one, the worker pool's lexer and the 2 ms keystroke budget (`edwin-structural`) |
@@ -105,6 +253,7 @@ so edwind and the suites need no step. `src/host-node.cts` is checked with the s
 | `test/term.test.mts`, `test/native.test.mts` | the terminal encoder and decoder (with the colour-scheme reports a terminal frame follows), and the core's seams for the program: files on a disk, exit statuses, input events (`edwin-native`) |
 | `docs/hub-protocol.md` | the protocol edwind speaks to a hub, the process server that runs its PTYs (R4.45) |
 | `console/manifest.json` | what a page that hosts frames loads, in order: `files` (the scripts) and `scm` (the Scheme sources), with `api` 1; `edwin-web` ships it as `manifest.json` |
+| `server/agent-sessions.mts`, `src/agent-sessions.ts` | daemon-owned mesh agent sessions (`agentHub: {url, tokenFile}`); `M-x agent-sessions`, Step AS1 |
 
 These files came from the published Edwin artifact (version 1791768765, 2026-10-12). From now on this directory is
 the source.
@@ -112,10 +261,10 @@ the source.
 ## Edwin without Workbench
 
 Since 2026-10-19 Edwin is its own repository, and Workbench depends on it, never the reverse. Edwin is the Emacs
-replacement: it grows the features an Emacs user expects and loads no extensions. Workbench uses it as an
+replacement: it grows the features an Emacs user expects without depending on external extensions. Workbench uses it as an
 edit.sock client.
-- **No default hub.** edwind connects to a hub only when edit.json names `hubSocket`. With none, as under
-  `edwin --daemon`, it dials nothing, and process primitives raise `hub-error` (code `unconfigured`) at once.
+- **No default hub.** edwind connects to a process hub only when edit.json names `hubSocket`. With none, as under
+  `edwin --daemon`, it dials no process hub, and process primitives raise `hub-error` (code `unconfigured`) at once.
 - **The §5 session API is gone**: `wb.mts`, `scm/wb.scm` (sessions, cards, `acp-prompt`, `shell-run`, the `wb-*`
   hooks, feature `wb-hub`), board watching, and `:card` on processes. Nothing in Workbench or here called it.
   `boardsDir` was ignored with a warning for one release; since Workbench's module stopped writing it, edwind
@@ -123,6 +272,38 @@ edit.sock client.
 - **The hub protocol is Edwin's**: `docs/hub-protocol.md` specifies what edwind speaks to a hub (version 1, the
   messages edwind already used). Workbench's wb-hub serves it unchanged; `test/fake-hub.mts` is a reference
   server, without the ACP messages it served for the session API.
+- **Agent sessions** (Step AS1): `agentHub: {"url":"https://host-a:PORT","tokenFile":"/private/api-token"}`
+  in edit.json configures the session API. Never put token contents in init. `M-x agent-sessions` opens the
+  live shared list; RET opens a read-only, structurally folded journal. `p` composes an ordinary durable
+  Markdown draft (`C-c C-p` preview, `C-c C-k` leave retaining it). By default clients can read sessions
+  and write and keep drafts, but cannot send them. With `agentHub.steer: true`, **every client admitted to
+  the daemon can steer**. This includes answering permission questions, so agents running as the daemon's
+  user can answer them too. Admission already permits editing the user's files through the daemon.
+  Workbench v0.1.14 and later refuse prompts, mode and config changes, cancel and remove for a replaced
+  session. They also refuse an answer unless its `req` and `epoch` match the published question.
+  These guards are the hub's: an older Workbench hub or another server at the configured URL may lack them,
+  so keep `steer` off unless the hub is known to enforce them.
+  If the hub refuses a guarded action, Edwin does not retry without the guard.
+  Revive has no hub-side guard: if the hub replaces the session after Edwin checks it, revive can act on the replacement.
+  `C-c C-c` then sends a draft and `C-c a !` answers permissions/elicitations. Resource attachments,
+  named reuse and several destinations are `agent-prompt-*` commands. Drafts live under stateDir/agent-prompts.
+  Only configured prompt-store writers take the exclusive lock. Without `agentHub`, startup, recovery
+  and live export use the ordinary editor paths; nothing reserves `stateDir/agent-prompts/`.
+  With `agentHub` configured, the daemon's file commands refuse to open or write the hub token and daemon
+  config, to keep their contents out of buffers, journals and other frames. This is not a security boundary:
+  clients admitted to the daemon have its user's file access. Protect the token with file permissions.
+
+  On NixOS, set `services.edwind.agentHub = { url = "https://hub.example"; tokenFile = "/run/secrets/agent-hub"; };`.
+  The module loads the token as a systemd credential and sets `RestartPreventExitStatus=73` so the service
+  does not retry when another writer owns the store. Set that restart policy on custom agent-enabled units too.
+  `agent-session-open SID` returns `name:*Agent: SID*`, which any attached frame/card can show through
+  `Ed.sync.open(id)` and `Ed.setWindowBuffer(buffer)`. The HTTP API does not restore the removed §5 socket API.
+  For HTTP outside loopback, explicitly set `allowCleartext: true` **only on an encrypted private network**.
+  For a read-only live check, run `node tools/agent-live.mts [--allow-cleartext] URL TOKEN_FILE [SID]` from this checkout
+  (Node 24). Without SID it prints the session list; with SID it prints replay metrics, first/last
+  60 frame-visible lines with default/all-open folds, host control state and truncation notices.
+  It uses temporary state, loads no user init, installs no agent mutation commands and permits GET only.
+  All-open lines are cut to 200 Unicode characters; errors exit nonzero without dumping headers.
 - **Task rows carry `fields`**: every `key::` field (and Org property) of a task, by its lowercased key, in
   `notes-tasks`, `notes-task` and the reply of `notes-task-set`. The rows no longer single out `session`,
   `dispatched` and `target`, which only Workbench's dispatch gives a meaning.

@@ -7,15 +7,19 @@
 //   edwind --config … --primitives                    print the primitive registry as JSON (R4.48)
 //   edwind --help                                     the usage; bare edwind says to start one with edwin --daemon
 //
-// The process loads Edwin's core headless (host-node.cts), replays the journals, then listens on edit.sock.
+// The process loads Edwin's core headless (host-node.cts), replays the journals, then listens on a local endpoint.
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import os from 'node:os';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { Worker, isMainThread, parentPort } from 'node:worker_threads';
-import { Authority, expandHome, realPath } from './paths.mts';
+import { isMainThread, parentPort } from 'node:worker_threads';
+import { Authority, absoluteFilePath, canonicalFilePath, expandHome, pathToId, windowsOperand } from './paths.mts';
+import { daemonDefaults, resolveLocalEndpoint, checkLocalEndpointLength, localEndpointDirectory, prepareLocalEndpoint, verifyLocalEndpoint, removeLocalEndpoint, onProcessStop } from './platform.mts';
+import { AgentAuthority, ProtectedFileError } from './agent-files.mts';
+import { openPromptWriter, PromptStoreBusy } from './agent-startup.mts';
+import { agentEncoder } from './agent-wire.mts';
 import { Buffers } from './buffers.mts';
 import { Client } from './session.mts';
 import { ImageLog, randomId, readJournal, jidPath, SNAP_NEW } from './journal.mts';
@@ -34,6 +38,8 @@ import * as babelModule from './babel.mts';
 import * as fsModule from './fs.mts';
 import * as projectorModule from './projector.mts';
 import * as brainModule from './brain.mts';
+import * as agentSessionsModule from './agent-sessions.mts';
+import { isPromptDraft } from './agent-prompts.mts';
 import { TAG } from './projector.mts';
 import { lockdown, lockdownState } from './lockdown.mts';
 import type { By, CallCtx, CallResult, Condition, WireMessage } from './proto.mts';
@@ -46,6 +52,7 @@ import type { Agents } from './agent.mts';
 import type { Hub } from './hub.mts';
 import type { Processes } from './process.mts';
 import type { Anchors } from './anchors.mts';
+import type { DaemonOptions } from './launch.mts';
 
 /* src, loaded through host-node.cts, is outside this program's types: these name what the server holds of it. */
 export type Ed = any; // any: the Edwin core (src) is outside this program's types
@@ -75,9 +82,11 @@ export interface Config {
   refusePaths: string[];
   models: ModelsConfig;
   /* brain: `credential` is what the note projector writes with (server/projector.mts), `readCredential` what the
-     brain-* commands read with and `taskCredential` what they write tasks with (server/brain.mts); without
-     one, that part is off. */
-  brain?: { url: string; credential?: string; readCredential?: string; taskCredential?: string; tags: string[] };
+     brain-* commands read with, and `taskCredential` and `notesCredential` what they write with
+     (server/brain.mts); without one, that part is off. */
+  brain?: { url: string; credential?: string; readCredential?: string; taskCredential?: string; notesCredential?: string; tags: string[]; noteTags: string[] };
+  agentHub?: agentSessionsModule.AgentHubConfig;
+  configFile?: string;
 }
 
 /* A server command (§4.6): the result object, a promise of one, or undefined for a delayed result. */
@@ -95,10 +104,6 @@ const MODULES: ServerModule[] = [imageModule, notesModule, threadsModule, debugM
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EDWIN = path.join(HERE, '..');
 export const BUILD = process.env.EDWIND_BUILD || 'dev';
-const MIN_NODE = [22, 13];
-/* The JS stack of the server thread in MiB (R4.34): the Scheme cap of 10,000 frames needs about 8 MiB in
-   generator mode; 32 leaves room for deep primitives. EDWIND_STACK_MIB overrides it. */
-const STACK_MB = Math.max(8, Number(process.env.EDWIND_STACK_MIB) || 32);
 
 /* ---------- log (R15.10): one line per event, never buffer text ---------- */
 const LEVELS: Record<string, number> = { error: 0, warn: 1, info: 2, debug: 3 };
@@ -111,23 +116,30 @@ export function makeLog(level: string = 'info'): Log {
 }
 
 /* ---------- config (R15.4): edit.json, unknown fields refused ---------- */
-const FIELDS = new Set(['socket', 'hubSocket', 'webSocket', 'stateDir', 'notesDir', 'configDir', 'writablePaths', 'refusePaths', 'models', 'brain', 'host', 'logLevel']);
+const FIELDS = new Set(['socket', 'hubSocket', 'webSocket', 'stateDir', 'notesDir', 'configDir', 'writablePaths', 'refusePaths', 'models', 'brain', 'agentHub', 'host', 'logLevel']);
 export function loadConfig(file: string): Config {
   let cfg: any; // any: edit.json as parsed, checked field by field below
   try { cfg = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { throw new Error(`cannot read ${file}: ${e.message}`); }
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error(`${file}: not an object`);
   for (const k of Object.keys(cfg)) if (!FIELDS.has(k)) throw new Error(`${file}: unknown field ${JSON.stringify(k)}`);
   const str = <D extends string | undefined>(k: string, req: boolean, dflt?: D): string | D => { const v = cfg[k]; if (v === undefined || v === null) { if (req) throw new Error(`${file}: ${k} is required`); return dflt as D; } if (typeof v !== 'string' || !v) throw new Error(`${file}: ${k} must be a string`); return v; };
-  const abs = <V extends string | undefined>(k: string, v: V): V => { if (v !== undefined && !path.isAbsolute(expandHome(v))) throw new Error(`${file}: ${k} must be an absolute path`); return (v === undefined ? v : expandHome(v)) as V; };
-  const home = process.env.HOME || os.homedir(), runtime = process.env.XDG_RUNTIME_DIR;
+  const abs = <V extends string | undefined>(k: string, v: V): V => {
+    if (v === undefined) return v;
+    if (process.platform === 'win32') {
+      try { return absoluteFilePath(v) as V; } catch (e) { throw new Error(`${file}: ${k}: ${e.message}`); }
+    }
+    const p = expandHome(v);
+    if (!path.isAbsolute(p)) throw new Error(`${file}: ${k} must be an absolute path`);
+    return p as V;
+  };
+  const defaults = daemonDefaults();
   const out: Config = {
-    /* By default the socket `edwin --daemon` listens on, where edwinclient looks after $EDWIN_SOCKET. */
-    socket: abs('socket', str('socket', !runtime, runtime && path.join(runtime, 'edwin/edit.sock'))),
-    hubSocket: abs('hubSocket', str('hubSocket', false, undefined)),
-    webSocket: abs('webSocket', str('webSocket', false, undefined)),
-    stateDir: abs('stateDir', str('stateDir', false, path.join(home, '.local/state/edwin/edwind'))),
-    notesDir: abs('notesDir', str('notesDir', true)),
-    configDir: abs('configDir', str('configDir', false, path.join(home, '.config/edwin'))),
+    socket: resolveLocalEndpoint(file, 'socket', str('socket', !defaults.socket, defaults.socket!)),
+    hubSocket: resolveLocalEndpoint(file, 'hubSocket', str('hubSocket', false, undefined)),
+    webSocket: resolveLocalEndpoint(file, 'webSocket', str('webSocket', false, undefined)),
+    stateDir: abs('stateDir', str('stateDir', false, defaults.stateDir)),
+    notesDir: abs('notesDir', str('notesDir', !defaults.notesDir, defaults.notesDir!)),
+    configDir: abs('configDir', str('configDir', false, defaults.configDir)),
     host: str('host', false, os.hostname()),
     logLevel: str('logLevel', false, 'info'),
     writablePaths: [], refusePaths: [], models: cfg.models || {},
@@ -137,7 +149,7 @@ export function loadConfig(file: string): Config {
     if (!Array.isArray(v) || v.some(x => typeof x !== 'string')) throw new Error(`${file}: ${k} must be a list of paths`);
     out[k] = v.map((x: string) => abs(k, x));
   }
-  for (const k of ['socket', 'hubSocket', 'webSocket'] as const) if (out[k] && Buffer.byteLength(out[k]!) >= 108) throw new Error(`${file}: ${k} is too long for a socket path (108 bytes)`);
+  for (const k of ['socket', 'hubSocket', 'webSocket'] as const) checkLocalEndpointLength(file, k, out[k]);
   /* models (§15.2, R15.4): backends `anthropic` and `openai` ({baseUrl, credential}), `tiers` (tier -> model) and
      `credentials` (name -> {origin}); a plain http URL only to loopback (R14.4). */
   const checkUrl = (k: string, v: string) => { let u; try { u = new URL(v); } catch (e) { throw new Error(`${file}: ${k} is not a URL`); } if (u.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)) throw new Error(`${file}: ${k}: plain http only to loopback`); if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error(`${file}: ${k} must be http or https`); };
@@ -149,27 +161,34 @@ export function loadConfig(file: string): Config {
     if (m.baseUrl !== undefined) { if (typeof m.baseUrl !== 'string') throw new Error(`${file}: models.${name}.baseUrl must be a string`); checkUrl(`models.${name}.baseUrl`, m.baseUrl); }
     if (m.credential !== undefined && (typeof m.credential !== 'string' || !/^[a-z0-9-]{1,32}$/.test(m.credential))) throw new Error(`${file}: models.${name}.credential must be a credential name`);
   }
-  /* brain: {url, credential, readCredential, taskCredential, tags} (server/projector.mts, server/brain.mts). The
+  /* brain: {url, credential, readCredential, taskCredential, notesCredential, tags, noteTags}.
      URL is http or https; where plain http may go is checked when a request is made. The credentials are
      edwind's alone: Scheme can name the ones under models.credentials, so none may be one of those. */
   if (cfg.brain !== undefined) {
     const b = cfg.brain;
     if (!b || typeof b !== 'object' || Array.isArray(b)) throw new Error(`${file}: brain must be an object`);
-    for (const k of Object.keys(b)) if (!['url', 'credential', 'readCredential', 'taskCredential', 'tags'].includes(k)) throw new Error(`${file}: brain: unknown field ${JSON.stringify(k)}`);
+    const credentials = ['credential', 'readCredential', 'taskCredential', 'notesCredential'] as const;
+    for (const k of Object.keys(b)) if (!['url', ...credentials, 'tags', 'noteTags'].includes(k)) throw new Error(`${file}: brain: unknown field ${JSON.stringify(k)}`);
     let u; try { u = new URL(b.url); } catch (e) { throw new Error(`${file}: brain.url is not a URL`); }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error(`${file}: brain.url must be http or https`);
     const models = out.models as Record<string, any>; // any: checked above
-    for (const k of ['credential', 'readCredential', 'taskCredential']) {
+    for (const k of credentials) {
       const c = b[k];
       if (c === undefined) continue;
       if (typeof c !== 'string' || !/^[a-z0-9-]{1,32}$/.test(c)) throw new Error(`${file}: brain.${k} must be a credential name`);
       if (Object.keys(models.credentials || {}).includes(c) || Object.values(models).some(m => m && m.credential === c)) throw new Error(`${file}: brain.${k} ${JSON.stringify(c)} is also a models credential`);
     }
-    if (b.credential === undefined && b.readCredential === undefined && b.taskCredential === undefined) throw new Error(`${file}: brain needs a credential (to project notes), a readCredential (to read) or a taskCredential (to write tasks)`);
-    for (const k of ['readCredential', 'taskCredential']) if (b.credential !== undefined && b.credential === b[k]) throw new Error(`${file}: brain.${k} must not be the projector's: brain takes a projector's token on no other route`);
-    const tags = b.tags === undefined ? [] : b.tags;
-    if (!Array.isArray(tags) || !tags.every(t => typeof t === 'string' && TAG.test(t))) throw new Error(`${file}: brain.tags must be a list of brain tags such as ["roam"]`);
-    out.brain = { url: b.url, tags, ...(b.credential === undefined ? {} : { credential: b.credential }), ...(b.readCredential === undefined ? {} : { readCredential: b.readCredential }), ...(b.taskCredential === undefined ? {} : { taskCredential: b.taskCredential }) };
+    if (credentials.every(k => b[k] === undefined)) throw new Error(`${file}: brain needs a credential (to project notes), a readCredential (to read), a taskCredential (to write tasks) or a notesCredential (to write held notes)`);
+    for (const k of credentials.slice(1)) if (b.credential !== undefined && b.credential === b[k]) throw new Error(`${file}: brain.${k} must not be the projector's: brain takes a projector's token on no other route`);
+    const { url, credential, readCredential, taskCredential, notesCredential, tags = [], noteTags = [] } = b;
+    for (const [name, values] of Object.entries({ tags, noteTags })) {
+      if (!Array.isArray(values) || !values.every(t => typeof t === 'string' && TAG.test(t))) throw new Error(`${file}: brain.${name} must be a list of brain tags such as ["roam"]`);
+    }
+    out.brain = { url, credential, readCredential, taskCredential, notesCredential, tags, noteTags };
+  }
+  if (cfg.agentHub !== undefined) {
+    out.agentHub = agentSessionsModule.validateAgentHub(cfg.agentHub);
+    out.configFile = file; // Preserve the pathname that was opened, including '..' after a symlink.
   }
   return out;
 }
@@ -190,6 +209,7 @@ export class Server {
   declare disconnects: ((client: Client) => void)[];
   declare started: number;
   declare image: ImageLog;
+  private releasePromptWriter?: () => Promise<void>;
   /* Set by start(). */
   declare Ed: Ed;
   declare L: Lisp;
@@ -211,7 +231,8 @@ export class Server {
     /* The credential files are edwind's to read and nobody's to visit: a buffer of one would hand a key to every
        frame, and to a model through pi's tools (R14.6). */
     const credentials = modelsModule.credentialsDirectory();
-    this.auth = new Authority(credentials ? { ...cfg, refusePaths: [...cfg.refusePaths, credentials] } : cfg);
+    const roots = credentials ? { ...cfg, refusePaths: [...cfg.refusePaths, credentials] } : cfg;
+    this.auth = cfg.agentHub ? new AgentAuthority(roots, cfg.agentHub.tokenFile, cfg.configFile) : new Authority(roots);
     /* Extension points for the E2 modules (notes, models, hub, image, threads): server commands by name
        (§4.6; `call{cmd}` reaches them after the E1 switch in command()), handlers for message types the
        session does not know (`sample`, `tool_result`, …), and the installed modules, shut down in reverse. */
@@ -221,42 +242,62 @@ export class Server {
     /* Told each client that disconnected (onDisconnect). */
     this.disconnects = [];
     this.started = Date.now();
+    if (!this.auth.agent) this.initState(cfg);
+  }
+  private initState(cfg: Config) {
     fs.mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(cfg.configDir, { recursive: true, mode: 0o700 });
-    this.image = new ImageLog(path.join(cfg.stateDir, 'image.jsonl'));
+    this.image = new ImageLog(path.join(cfg.stateDir, 'image.jsonl'), this.auth.agent);
     this.image.ensureEpoch(() => randomId(8));
   }
   /* Load Edwin's core headless and boot it (host-node.cts), then replay the image log (R4.19) and the journals. */
-  async start() {
-    const { createHost, loadEdwin } = require(path.join(EDWIN, 'src/host-node.cts'));
-    const storageFile = path.join(this.cfg.stateDir, 'storage.json');
-    /* Safe mode (image.mts): after starts that did not settle, the shipped Scheme only, without init.scm. */
-    const safe = this.image.bootGuard();
-    const host = createHost({ scmDir: path.join(EDWIN, 'scm'), configDir: this.cfg.configDir, storage: fileStorage(storageFile, this.log) });
-    /* load, include, require and init.scm read the disk through the host: through the authority, as a visit does,
-       so no form reads a refused file, a credential among them, and no error quotes one (R14.6). */
-    const read = host.readFile, readChecked = (p: string): string | null => {
-      let real; try { real = this.auth.checkRead(realPath(p).real); } catch (e) { return null; }
-      return read(real);
-    };
-    host.readFile = readChecked;
-    host.userConfig = (name: string) => readChecked(path.join(this.cfg.configDir, name));
-    if (safe) { host.userConfig = () => null; this.log.warn('start', { event: 'safe_mode', reason: safe.reason }); }
-    this.Ed = loadEdwin(host, { mode: 'gen' });
-    this.L = (globalThis as any).L; // any: the core sets globalThis.L
-    this.Ed.boot({ host, deferUserInit: true });
-    await this.Ed.whenIdle();
-    this.buffers = new Buffers({ Ed: this.Ed, auth: this.auth, stateDir: this.cfg.stateDir, log: this.log });
-    this.buffers.reload();
-    for (const m of MODULES) { await m.install(this); this.modules.push(m); }
-    /* init.scm (R4.11) after the modules' Scheme, so a backend it declares (gptel-make-openai, credential) is one
-       edwind's models and agent use, and a setting it makes is not overwritten by a module's file. An error is
-       reported in *Messages* and the log, and edwind starts all the same. */
-    const initErr = this.Ed.loadUserInit();
-    if (initErr) this.log.warn('start', { event: 'init_error', error: initErr });
-    /* The image is replayed last, in the runtime its definitions were made in: a logged define may call a
-       module's primitive (notes, models, processes, sessions) at definition time (R4.19). */
-    this.image.replay(this);
+  async start(mode: 'run' | 'metadata' = 'run') {
+    const agent = this.auth.agent;
+    const guardedStorage = agent && fileStorage(path.join(this.cfg.stateDir, 'storage.json'), this.log, agent);
+    if (agent && mode === 'run') this.releasePromptWriter = await openPromptWriter(agent, this.log);
+    try {
+      if (agent) this.initState(this.cfg);
+      const { createHost, loadEdwin } = require(path.join(EDWIN, 'src/host-node.cts'));
+      const storageFile = path.join(this.cfg.stateDir, 'storage.json');
+      /* Safe mode (image.mts): after starts that did not settle, the shipped Scheme only, without init.scm. */
+      const safe = this.image.bootGuard();
+      const scmDir = path.join(EDWIN, 'scm');
+      const host = createHost({ scmDir, configDir: this.cfg.configDir, storage: guardedStorage ?? fileStorage(storageFile, this.log) });
+      /* Scheme loads, including user init, go through the same refusal list as visits. Keep agent's
+         descriptor check too, which catches hard links to the configured token and daemon config. */
+      const read = host.readFile;
+      const readChecked = (file: string): string | null => {
+        try {
+          const operand = process.platform === 'win32' ? windowsOperand(file, process.cwd()).path : expandHome(file);
+          const real = this.auth.checkRead(canonicalFilePath(operand));
+          return agent ? agent.withRead(real, fd => fs.readFileSync(fd, 'utf8')) : read(real);
+        } catch (e) { if (e instanceof ProtectedFileError) throw e; return null; }
+      };
+      const readConfig = (dir: string, name: string) => { try { return readChecked(path.join(dir, name)); } catch { return null; } };
+      host.readFile = readChecked;
+      host.config = (name: string) => readConfig(scmDir, name);
+      host.userConfig = (name: string) => readConfig(this.cfg.configDir, name);
+      if (safe) { host.userConfig = () => null; this.log.warn('start', { event: 'safe_mode', reason: safe.reason }); }
+      this.Ed = loadEdwin(host, { mode: 'gen' });
+      this.L = (globalThis as any).L; // any: the core sets globalThis.L
+      this.Ed.boot({ host, deferUserInit: true });
+      await this.Ed.whenIdle();
+      this.buffers = new Buffers({ Ed: this.Ed, auth: this.auth, stateDir: this.cfg.stateDir, log: this.log });
+      if (agent && !agent.promptStore) this.buffers.reload(e => isPromptDraft(agent.promptDir, e));
+      else this.buffers.reload();
+      for (const m of MODULES) { await m.install(this); this.modules.push(m); }
+      if (agent) { await agentSessionsModule.install(this, mode === 'metadata'); this.modules.push(agentSessionsModule); }
+      /* Init can use the modules' primitives (including model backends and credential handles) and
+         override their settings. An init error must not stop the daemon. */
+      const initErr = this.Ed.loadUserInit();
+      if (initErr) this.log.warn('start', { event: 'init_error', error: initErr });
+      /* The image is replayed last, in the runtime its definitions were made in: a logged define may call a
+         module's primitive (notes, models, processes, sessions) at definition time (R4.19). */
+      this.image.replay(this);
+    } catch (e) {
+      if (this.releasePromptWriter) await this.releasePromptWriter();
+      throw e;
+    }
   }
   /* A server command: FN(client, args, ctx, buf) returns the result object ({value, msg?, out?} or {error}),
      a promise of one, or undefined for a delayed result. */
@@ -278,28 +319,17 @@ export class Server {
 
   /* ---------- the socket (R14.3) ---------- */
   listen() {
-    const sock = this.cfg.socket, dir = path.dirname(sock);
-    const euid = process.geteuid!();
-    let dst: fs.Stats;
-    try { dst = fs.lstatSync(dir); } catch (e) { throw new Error(`${dir}: ${e.code}`); }
-    if (!dst.isDirectory() || dst.isSymbolicLink()) throw new Error(`${dir} is not a directory`);
-    if (dst.uid !== euid) throw new Error(`${dir} is owned by uid ${dst.uid}, not ${euid}`);
-    if ((dst.mode & 0o777) !== 0o700) throw new Error(`${dir} has mode ${(dst.mode & 0o777).toString(8)}, not 700`);
-    try { const st = fs.lstatSync(sock); if (st.isSymbolicLink() || !st.isSocket()) throw new Error(`${sock} exists and is not a socket`); fs.unlinkSync(sock); }
-    catch (e) { if (e.code !== 'ENOENT') { if (e instanceof Error && !(e as NodeJS.ErrnoException).code) throw e; throw new Error(`${sock}: ${e.code}`); } }
+    const sock = this.cfg.socket, euid = prepareLocalEndpoint(sock);
+    const encode = this.cfg.agentHub && agentEncoder(this.cfg.agentHub);
     const server = net.createServer({ allowHalfOpen: false }, socket => {
-      const c = new Client(this, socket);
+      const c = new Client(this, socket, encode);
       this.clients.add(c);
     });
     return new Promise<net.Server>((resolve, reject) => {
       server.once('error', reject);
       server.listen(sock, () => {
         try {
-          fs.chmodSync(sock, 0o600);
-          const st = fs.lstatSync(sock);
-          if (st.isSymbolicLink() || !st.isSocket()) throw new Error(`${sock} is not the socket edwind created`);
-          if (st.uid !== euid) throw new Error(`${sock} is owned by uid ${st.uid}, not ${euid}`);
-          if ((st.mode & 0o777) !== 0o600) throw new Error(`${sock} has mode ${(st.mode & 0o777).toString(8)}, not 600`);
+          verifyLocalEndpoint(sock, euid);
         } catch (e) { server.close(); reject(e); return; }
         this.net = server;
         this.log.info('listen', { socket: sock, build: this.build, boot: this.boot, lockdown: lockdownState(), safe: this.image.safe ? this.image.safe.reason : undefined });
@@ -312,14 +342,18 @@ export class Server {
   async stop() {
     if (this.stopping) return;
     this.stopping = true;
-    this.log.info('stop', {});
-    const closed = this.net ? new Promise<void>(r => this.net!.close(() => r())) : null;
-    for (const c of [...this.clients]) { c.send({ t: 'error', code: 'shutting_down', msg: 'edwind is stopping' }); c.destroy(); }
-    if (closed) await closed;
-    for (const m of [...this.modules].reverse()) if (m.shutdown) { try { await m.shutdown(this); } catch (e) { this.log.error('shutdown', { module: m.name || '?', error: e.message }); } }
-    await this.buffers.shutdown();
-    try { this.Ed.host.suspend(); } catch (e) { /* storage flush is best effort */ }
-    try { fs.unlinkSync(this.cfg.socket); } catch (e) { /* gone */ }
+    try {
+      this.log.info('stop', {});
+      const closed = this.net ? new Promise<void>(r => this.net!.close(() => r())) : null;
+      for (const c of [...this.clients]) { c.send({ t: 'error', code: 'shutting_down', msg: 'edwind is stopping' }); c.destroy(); }
+      if (closed) await closed;
+      for (const m of [...this.modules].reverse()) if (m.shutdown) { try { await m.shutdown(this); } catch (e) { this.log.error('shutdown', { module: m.name || '?', error: e.message }); } }
+      await this.buffers.shutdown();
+      try { this.Ed.host.suspend(); } catch (e) { /* storage flush is best effort */ }
+      if (!this.auth.agent || this.net) removeLocalEndpoint(this.cfg.socket);
+    } finally {
+      if (this.releasePromptWriter) await this.releasePromptWriter();
+    }
   }
 
   /* Stop cleanly and exit with RESTART_EXIT, after the caller's result has gone out: the service manager
@@ -446,8 +480,16 @@ export class Server {
 }
 
 /* Edwin's key-value store, kept as one JSON file in stateDir (settings and recentf; buffers are not in it). */
-function fileStorage(file: string, log: Log) {
+function fileStorage(file: string, log: Log, agent?: AgentAuthority) {
   let map = new Map<string, string>();
+  if (agent) {
+    // Refuse the startup collision before constructing a store whose flush would overwrite it.
+    try { agent.checkNamed(file); }
+    catch (e) {
+      if (e instanceof ProtectedFileError) throw new Error('storage.json conflicts with a protected file');
+      throw e;
+    }
+  }
   try { map = new Map(Object.entries(JSON.parse(fs.readFileSync(file, 'utf8')))); } catch (e) { if (e.code !== 'ENOENT') log.warn('storage', { error: e.message }); }
   let timer: NodeJS.Timeout | null = null;
   const flush = () => { timer = null; try { fs.writeFileSync(file, JSON.stringify(Object.fromEntries(map)), { mode: 0o600 }); } catch (e) { log.warn('storage', { error: e.message }); } };
@@ -483,11 +525,13 @@ export function check(cfg: Config, out = (s: string): unknown => process.stdout.
 }
 export async function exportAll(cfg: Config, dir: string, log: Log): Promise<number> {
   const server = new Server(cfg, log);
-  await server.start();
+  await server.start('metadata');
   fs.mkdirSync(dir, { recursive: true });
   let n = 0;
   for (const sb of server.buffers.all()) {
-    const name = sb.file ? sb.file.replace(/^\//, '').replace(/\//g, '%2F') : sb.id.replace(/[/:]/g, '%2F');
+    const name = process.platform === 'win32'
+      ? (sb.file ? pathToId(sb.file) : sb.id).replace(/[%<>:"/\\|?*\x00-\x1f]|[. ](?=[. ]*$)/g, c => '%' + c.charCodeAt(0).toString(16).padStart(2, '0').toUpperCase())
+      : sb.file ? sb.file.replace(/^\//, '').replace(/\//g, '%2F') : sb.id.replace(/[/:]/g, '%2F');
     fs.writeFileSync(path.join(dir, name), sb.text, { mode: 0o600 }); n++;
   }
   await server.buffers.shutdown();
@@ -495,21 +539,6 @@ export async function exportAll(cfg: Config, dir: string, log: Log): Promise<num
 }
 
 /* ---------- main ---------- */
-const USAGE = `Usage: edwind --config PATH [--check | --export DIR | --write-roots | --primitives]
-edwind, Edwin's text daemon: the buffers and the Lisp machine every Edwin frame shares, on the socket its config names.
-
-  --config PATH  the config (JSON: socket, notesDir, stateDir, ...); edwind runs and serves until SIGTERM
-  --check        verify every journal and snapshot offline, then exit
-  --export DIR   write every live buffer's text to DIR, then exit
-  --write-roots  print the write roots, one per line
-  --primitives   print the primitive registry as JSON
-  -h, --help     show this text
-
-Your own edwind starts with \`edwin --daemon\`, which writes its config and runs edwind with it; edwinclient
-attaches to it. A system's is the NixOS service services.edwind.
-`;
-/* A usage error: WHY, then the usage, on stderr, and status 2. */
-function usage(why: string) { process.stderr.write(`edwind: ${why}\n${USAGE}`); return 2; }
 /* R4.45, R14.12: edwind never starts processes. Node's permission model would enforce this, but it also
    disables fsync and fdatasync (Node 22 and 24), which the journal and atomic save need (R8.3, R8.7). So the
    backstop is in-process: every function of child_process is replaced before anything else runs, for CJS
@@ -521,67 +550,41 @@ export function guardProcesses() {
   syncBuiltinESMExports();
 }
 
-export async function main(argv: string[]): Promise<number | undefined> {
+export async function run({ config, mode, exportDir }: DaemonOptions): Promise<number | undefined> {
   lockdown();
   guardProcesses();
-  const args = [...argv];
-  let config: string | null | undefined = null, mode = 'run', exportDir: string | null | undefined = null;
-  while (args.length) {
-    const a = args.shift();
-    if (a === '-h' || a === '--help') { process.stdout.write(USAGE); return 0; }
-    if (a === '--config') { config = args.shift(); if (!config) return usage('--config needs a path'); }
-    else if (a === '--check') mode = 'check';
-    else if (a === '--export') { mode = 'export'; exportDir = args.shift(); if (!exportDir) return usage('--export needs a directory'); }
-    else if (a === '--write-roots') mode = 'roots';
-    else if (a === '--primitives') mode = 'primitives';
-    else return usage(a!.startsWith('-') ? `unknown option ${a}` : `no file arguments (${a}); edit files with edwinclient FILE`);
-  }
-  if (!config) return usage('no --config PATH. To start your own edwind, run `edwin --daemon`: it writes the config and starts edwind with it');
-  const [maj, min] = process.versions.node.split('.').map(Number);
-  if (maj < MIN_NODE[0] || (maj === MIN_NODE[0] && min < MIN_NODE[1])) { process.stderr.write(`edwind needs Node ${MIN_NODE.join('.')} or newer (R15.2); this is ${process.versions.node}\n`); return 1; }
   let cfg: Config;
-  try { cfg = loadConfig(config); } catch (e) { process.stderr.write(`edwind: ${e.message}\n`); return 1; }
+  try { cfg = loadConfig(config); } catch (e) { fs.writeSync(2, `edwind: ${e.message}\n`); return 1; }
   const log = makeLog(cfg.logLevel);
-  if (mode === 'roots') { const a = new Authority(cfg); for (const r of [...a.writeRootsForFlags(), path.dirname(cfg.socket)]) process.stdout.write(r + '\n'); return 0; }
+  if (mode === 'roots') {
+    const a = new Authority(cfg), socketDir = localEndpointDirectory(cfg.socket);
+    for (const r of a.writeRootsForFlags()) process.stdout.write(r + '\n');
+    if (socketDir !== undefined) process.stdout.write(socketDir + '\n');
+    return 0;
+  }
   if (mode === 'check') return check(cfg) ? 0 : 1;
   if (mode === 'export') { const n = await exportAll(cfg, exportDir!, log); process.stdout.write(`${n} buffers exported to ${exportDir}\n`); return 0; }
   if (mode === 'primitives') {
     /* The registry (R4.48) needs the image with every module installed; nothing listens. */
     const server = new Server(cfg, makeLog('error'));
-    await server.start();
+    await server.start('metadata');
     process.stdout.write(JSON.stringify(server.debugger.registry(), null, 1) + '\n');
     await server.stop();
     return 0;
   }
-  if (isMainThread && !process.env.EDWIND_NO_THREAD) return runInThread(argv, log);
-  const server = new Server(cfg, log);
-  try { await server.start(); await server.listen(); }
-  catch (e) { process.stderr.write(`edwind: ${e.message}\n`); log.error('start', { error: e.message }); return 1; }
+  let server = cfg.agentHub ? undefined : new Server(cfg, log);
+  try { server ??= new Server(cfg, log); await server.start(); await server.listen(); }
+  catch (e) {
+    process.stderr.write(`edwind: ${e.message}\n`);
+    if (server) log.error('start', { error: e.message });
+    return e instanceof PromptStoreBusy ? e.exitCode : 1;
+  }
   let stopping: Promise<void> | null = null;
-  const stop = (sig: string) => { if (stopping) return; log.info('signal', { sig }); stopping = server.stop().then(() => process.exit(0), e => { log.error('stop', { error: e.message }); process.exit(1); }); };
-  if (isMainThread) { process.on('SIGTERM', () => stop('SIGTERM')); process.on('SIGINT', () => stop('SIGINT')); }
+  const stop = (sig: string) => { if (stopping) return; log.info('signal', { sig }); stopping = server!.stop().then(() => process.exit(0), e => { log.error('stop', { error: e.message }); process.exit(1); }); };
+  if (isMainThread) onProcessStop(stop);
   else parentPort!.on('message', m => { if (m && m.t === 'stop') stop(m.sig); });
   process.on('uncaughtException', e => { log.error('uncaught', { error: e.stack || String(e) }); });
   process.on('unhandledRejection', (e: any) => { log.error('unhandled', { error: (e && e.stack) || String(e) }); }); // any: whatever was rejected
   return new Promise(() => {});
 }
 
-/* The server runs on a worker thread with a stack sized for the Scheme cap (STACK_MB): Node's main thread
-   gets about 1,500 Scheme frames from its default stack and `ulimit -s` belongs to the operator, while a
-   worker's stack is the process's own choice. The main thread only relays SIGTERM and SIGINT to the server
-   and exits with its code. EDWIND_NO_THREAD=1 runs the server on the main thread (debugging, benchmarks). */
-function runInThread(argv: string[], log: Log): Promise<number> {
-  return new Promise(resolve => {
-    const resourceLimits: import('node:worker_threads').ResourceLimits = { stackSizeMb: STACK_MB };
-    if (Number(process.env.EDWIND_MEMORY_MIB) > 0) resourceLimits.maxOldGenerationSizeMb = Number(process.env.EDWIND_MEMORY_MIB);
-    const w = new Worker(fileURLToPath(import.meta.url), { argv, resourceLimits });
-    const stop = (sig: string) => w.postMessage({ t: 'stop', sig });
-    process.on('SIGTERM', () => stop('SIGTERM')); process.on('SIGINT', () => stop('SIGINT'));
-    w.on('error', e => { log.error('thread', { error: e.stack || String(e) }); });
-    w.on('exit', code => resolve(code));
-  });
-}
-
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main(process.argv.slice(2)).then(code => { if (code !== undefined) process.exit(code); });
-}

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { ProtoError, CHUNK } from './proto.mts';
-import { PathError, expandHome, under } from './paths.mts';
+import { PathError, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
 import { readText, saveAtomic, writeAtomic, fsyncDir, sha256, diskState, FileError, BIG } from './files.mts';
 import { Journal, readJournal, healTail, header as journalHeader, Index, randomId, jidPath, SNAP_NEW } from './journal.mts';
 import { Sequencer } from './sequencer.mts';
@@ -25,6 +25,7 @@ import type { Anchor } from './anchors.mts';
 const require = createRequire(import.meta.url);
 const OT = require('../src/ot.ts');
 
+const windows = process.platform === 'win32';
 export const AUTOSAVE_MS = 2000;
 export const MOVED_TTL_MS = 24 * 3600 * 1000;
 export const UNLOAD_AFTER_MS = 7 * 24 * 3600 * 1000;
@@ -47,6 +48,9 @@ export const osMessage = (e: NodeJS.ErrnoException): string => (e && e.code ? St
    with no empty, . or .. segment. Lexical only; nothing is resolved. Throws ProtoError bad_request. */
 export function lexicalPath(auth: Authority, p: unknown): string {
   if (typeof p !== 'string' || !p || p.includes('\0')) throw new ProtoError('bad_request', 'a path must be a non-empty string');
+  if (windows) {
+    try { return windowsOperand(p, auth.notesDir).path; } catch (e) { throw new ProtoError('bad_request', e.message); }
+  }
   if (p === '~' || p.startsWith('~/') || p.startsWith('/')) return path.resolve(expandHome(p));
   if (p.startsWith('name:') || p.split('/').some(x => x === '' || x === '.' || x === '..')) throw new ProtoError('bad_request', `bad path ${JSON.stringify(p)}`);
   return path.join(auth.notesDir, p);
@@ -54,6 +58,9 @@ export function lexicalPath(auth: Authority, p: unknown): string {
 /* The parent resolved by the kernel and the last component left alone: what a rename or a delete acts on (a
    symlink itself, never its target). */
 export function realEntry(p: string): string {
+  if (windows) {
+    try { return windowsEntry(p); } catch (e) { throw new ProtoError(e.code === 'refused_path' ? 'refused_path' : 'bad_request', e.message); }
+  }
   try { return path.join(fs.realpathSync.native(path.dirname(p)), path.basename(p)); } catch (e) { throw new ProtoError('bad_request', osMessage(e)); }
 }
 
@@ -81,6 +88,7 @@ export class SBuf {
   declare clients: Set<Client>; declare journal: Journal | null; declare autosave: NodeJS.Timeout | null; declare lastOpen: number;
   declare special: boolean; declare writers: By[]; declare serverEdit: ServerEdit | null;
   declare anchors: Anchor[]; declare anchorsDirty: boolean;
+  declare replayMeta?: boolean;
   declare hold?: Hold | null; declare heldQueue?: (() => void)[] | null;
   constructor(owner: Buffers, { id, jid, name, file, ed }: SBufInit) {
     this.owner = owner; this.id = id; this.jid = jid; this.name = name; this.file = file; this.ed = ed;
@@ -125,7 +133,7 @@ export interface BufferEvents {
   renamed: [fromReal: string, toReal: string];
 }
 type Listener = (...args: any[]) => void; // any: one map holds the listeners of every event
-export interface BufferHooks { killed: ((sb: SBuf) => void) | null; afterBatch: ((sb: SBuf, entry: HistEntry) => void) | null }
+export interface BufferHooks { beforeKill?: (sb: SBuf) => void; killed: ((sb: SBuf) => void) | null; afterBatch: ((sb: SBuf, entry: HistEntry) => void) | null }
 export interface BuffersInit { Ed: Edwin; auth: Authority; stateDir: string; log: Log }
 export interface CreateInit { id: string; jid: string; name: string; file: string | null; text: string; eol?: Eol; special?: boolean }
 /* buffer-list (§13.1). */
@@ -164,6 +172,7 @@ export class Buffers {
     const wrapped = function killBuffer(args: SchemeValue[]): SchemeValue {
       const b = args.length && args[0] !== false && args[0] !== undefined ? Ed.toBuffer(args[0]) : Ed.E.current;
       const sb = self.ofEd(b);
+      if (sb && self.hooks.beforeKill) self.hooks.beforeKill(sb);
       const r = orig(args);
       if (sb && !Ed.E.buffers.includes(b)) self.forget(sb);
       return r;
@@ -181,32 +190,51 @@ export class Buffers {
   }
   byFile(real: string): SBuf | null { for (const sb of this.byJid.values()) if (sb.file === real) return sb; return null; }
   ofEd(ed: EdBuffer): SBuf | null { for (const sb of this.byJid.values()) if (sb.ed === ed) return sb; return null; }
-  autosaves(sb: SBuf): boolean { return !!sb.file && !sb.special && !sb.big && sb.file.startsWith(this.auth.realNotesDir() + '/'); }
+  autosaves(sb: SBuf): boolean {
+    if (!sb.file || sb.special || sb.big) return false;
+    const root = this.auth.realNotesDir();
+    return windows ? sb.file !== root && under(sb.file, root) : sb.file.startsWith(root + '/');
+  }
 
-  /* ---------- start: reload what the index names (R8.4, R8.6) ---------- */
-  reload(): void {
+  /* ---------- start: reload journals; use the index for metadata (R8.4, R8.6) ---------- */
+  reload(skip?: (e: Pick<IndexEntry, 'id' | 'file'>) => boolean): void {
     for (const e of [...this.index.buffers.values()]) {
-      try { this.reloadOne(e); }
+      if (skip?.(e)) continue;
+      try { this.reloadOne(e.jid, e); }
       catch (err) { this.log.error('reload', { jid: e.jid, id: e.id, error: err.message }); }
     }
+    /* A new journal can already contain acknowledged edits before the first index flush. Load those
+       journals too, without letting an old orphan replace a buffer recovered from the index. */
+    for (const f of fs.readdirSync(path.join(this.stateDir, 'buffers'), { withFileTypes: true })) {
+      if (!f.isFile() || !/^[a-f0-9]{24}\.jsonl$/.test(f.name)) continue;
+      const jid = f.name.slice(0, -6);
+      if (this.index.buffers.has(jid)) continue;
+      try {
+        const sb = this.reloadOne(jid, undefined, skip);
+        if (sb) this.index.set(sb.indexEntry());
+      } catch (err) { this.log.error('reload', { jid, error: err.message }); }
+    }
   }
-  reloadOne(e: IndexEntry): SBuf | undefined {
-    const jfile = jidPath(this.stateDir, e.jid, '.jsonl');
-    if (!fs.existsSync(jfile)) { this.index.delete(e.jid); return; }
+  private reloadOne(jid: string, e?: IndexEntry, skip?: (e: Pick<IndexEntry, 'id' | 'file'>) => boolean): SBuf | undefined {
+    const jfile = jidPath(this.stateDir, jid, '.jsonl');
+    if (e && !fs.existsSync(jfile)) { this.index.delete(jid); return; }
     /* Unload stale saved buffers: a header-only journal and no open for 7 days (R8.6). */
     const read = readJournal(jfile), { header, batches, mv, anchors, torn, count } = read;
+    if (!e && (header.jid !== jid || (!batches.length && !mv.length && !anchors && header.base.ver === 0))) return;
     /* The newest mv line names the current id, file and name (R8.1); compaction folds them into the header. */
     let last: { id: string; file?: string | null; name?: string } | null = mv.length ? mv[mv.length - 1] : null;
     /* A rename whose mv line never became durable (a crash right after it, or a full disk): the index, written
        at the rename, names the moved file. It wins only when the journal's file is gone and the index's is there. */
     const jfileOf = last && last.file !== undefined ? last.file : header.file;
     let mvLost = false;
-    if (jfileOf && e.file && e.file !== jfileOf && typeof e.id === 'string' && !fs.existsSync(jfileOf) && fs.existsSync(e.file)) {
+    if (jfileOf && e?.file && e.file !== jfileOf && typeof e.id === 'string' && !fs.existsSync(jfileOf) && fs.existsSync(e.file)) {
       last = { id: e.id, file: e.file, name: e.name || path.basename(e.file) }; mvLost = true;
     }
     const id = last ? last.id : header.id;
     let base: string | null = null, baseWhy = '';
-    const saved = jidPath(this.stateDir, e.jid, '.saved'), snap = jidPath(this.stateDir, e.jid, '.snap'), next = jidPath(this.stateDir, e.jid, SNAP_NEW);
+    const file = last && last.file !== undefined ? last.file : header.file;
+    if (!e && (skip?.({ id, file }) || this.byId.has(id) || (file && this.byFile(file)))) return;
+    const saved = jidPath(this.stateDir, jid, '.saved'), snap = jidPath(this.stateDir, jid, '.snap'), next = jidPath(this.stateDir, jid, SNAP_NEW);
     /* A compaction killed after its journal was in place left the snapshot of that journal in SNAP_NEW: it
        becomes the snapshot now, before a later compaction writes SNAP_NEW again. */
     for (const f of [snap, next, saved]) {
@@ -215,13 +243,13 @@ export class Buffers {
       if (sha256(t) === header.base.sha256) { base = t; if (f === next) promoteSnap(next, snap, this.log, header.id); break; }
       if (f !== next) baseWhy = `${path.basename(f)} does not match the journal base`;
     }
-    let file: string | null = last && last.file !== undefined ? last.file : header.file, eol: Eol = 'lf', disk: DiskState | null = null, savedText: string | null = null;
+    let eol: Eol = 'lf', disk: DiskState | null = null, savedText: string | null = null;
     if (file) {
       try { const r = readText(file); eol = r.eol; disk = diskState(r.stat); savedText = r.text; if (base === null && sha256(r.text) === header.base.sha256) base = r.text; }
       catch (err) { if (err.code !== 'no_buffer') baseWhy = `${file}: ${err.message}`; }
     }
     if (base === null && header.base.ver === 0 && !batches.length && header.base.sha256 === sha256('')) base = '';
-    const sb = this.create({ id, jid: e.jid, name: (last && last.name) || header.name, file, text: base ?? '', eol });
+    const sb = this.create({ id, jid, name: (last && last.name) || header.name, file, text: base ?? '', eol });
     sb.disk = disk;
     if (fs.existsSync(saved)) { const t = fs.readFileSync(saved, 'utf8'); sb.savedText = t; sb.savedHash = sha256(t); }
     else if (savedText !== null) { sb.savedText = savedText; sb.savedHash = sha256(savedText); }
@@ -245,7 +273,7 @@ export class Buffers {
     sb.journal.lines = count;   // every line on disk, anchors lines too, as appends count them
     if (mvLost) sb.journal.append({ t: 'mv', id: sb.id, file: sb.file, name: sb.name, at: Date.now() }).catch(err => this.log.error('reload', { buf: id, journal: err.code || err.message }));
     if (bad) { sb.setReadOnly(`journal replay failed: ${bad}`); this.log.error('reload', { buf: id, error: bad }); return sb; }
-    sb.lastOpen = e.lastOpen || Date.now();
+    sb.lastOpen = e?.lastOpen || Date.now();
     /* The file may have changed while edwind was down. */
     if (file) { this.watcher.add(sb); this.watcher.check(sb); }
     this.log.info('reload', { buf: id, ver: sb.ver, batches: batches.length });
@@ -291,7 +319,11 @@ export class Buffers {
     if (to && !this.fileExists(id)) return { moved: to };
     /* A new note under a directory that does not exist yet (R6.1 relative ids only): the directories are made
        inside notesDir with the walk notes-append uses; elsewhere a missing directory stays no_buffer. */
-    if (create && typeof id === 'string' && id.includes('/') && !/^(\/|~|name:)/.test(id) && !id.includes('\0') && !id.split('/').some(s => s === '' || s === '.' || s === '..'))
+    if (create && windows && typeof id === 'string' && !id.startsWith('name:')) {
+      let fileId: ReturnType<typeof windowsPathId>;
+      try { fileId = windowsPathId(id); } catch (e) { throw new ProtoError('bad_id', e.message); }
+      if (fileId.kind === 'relative' && fileId.id.includes('/')) ensureNoteDir(fileId.id, this.auth.realNotesDir(), this.auth);
+    } else if (create && typeof id === 'string' && id.includes('/') && !/^(\/|~|name:)/.test(id) && !id.includes('\0') && !id.split('/').some(s => s === '' || s === '.' || s === '..'))
       ensureNoteDir(id, this.auth.realNotesDir(), this.auth);
     let p: ParsedId;
     try { p = this.auth.parseId(id); } catch (e) { if (e instanceof PathError) throw new ProtoError(e.code, e.message); throw e; }
@@ -327,7 +359,7 @@ export class Buffers {
       return nb;
     }
     let r: TextFile;
-    try { r = readText(p.real); } catch (e) { if (e instanceof FileError) throw new ProtoError(e.code, e.message); throw e; }
+    try { r = this.auth.agent ? this.auth.agent.readText(p.real) : readText(p.real); } catch (e) { if (e instanceof FileError || e instanceof PathError) throw new ProtoError(e.code, e.message); throw e; }
     const nb = this.create({ id: canon, jid: randomId(), name: path.basename(p.real), file: p.real, text: r.text, eol: r.eol });
     nb.disk = diskState(r.stat);
     if (r.big) { nb.big = true; nb.readOnly = `file larger than ${BIG >> 20} MiB: read-only`; nb.ed.readOnly = true; }
@@ -339,14 +371,22 @@ export class Buffers {
   }
 
   /* ---------- open / close (§7.3) ---------- */
-  open(client: Client, msg: { buf: string }, { rid, since, create }: OpenOptions): void {
+  async open(client: Client, msg: { buf: string }, { rid, since, create }: OpenOptions): Promise<void> {
     const r = this.resolve(msg.buf, create);
     if ((r as Moved).moved) { client.send({ t: 'moved', buf: msg.buf, to: (r as Moved).moved }); return; }
     const sb = r as SBuf;
+    /* A resume can send a replay ack. Wait for the newest batch before publishing the buffer;
+       on failure the sequencer rolls the group back before this continuation runs. */
+    for (let pending; (pending = sb.hist.at(-1)?.pending);) {
+      try { await pending; } catch { /* rolled back */ }
+      if (client.closed) return;
+      if (!this.byJid.has(sb.jid)) throw new ProtoError('no_buffer', `no buffer ${JSON.stringify(msg.buf)}`);
+    }
     sb.clients.add(client); client.buffers.add(sb);
     sb.lastOpen = Date.now();
     if (since !== undefined && since <= sb.ver && this.seq.inHistory(sb, since)) {
       this.seq.replay(client, sb, since);
+      if (sb.replayMeta) client.send({ t: 'meta', buf: sb.id, ...sb.meta() });
     } else {
       this.snapshot(client, sb, rid);
     }
@@ -385,7 +425,7 @@ export class Buffers {
   async save(sb: SBuf): Promise<{ buf: string; ver: number; saved: true }> {
     if (!sb.file) throw new ProtoError('bad_request', `${sb.id} visits no file`);
     if (sb.big) throw new ProtoError('read_only', sb.readOnly as string);
-    try { this.auth.checkWrite(sb.file); } catch (e) { throw new ProtoError('refused_path', e.message); }
+    try { this.auth.checkWrite(sb.file); this.auth.agent?.checkNamed(sb.file); } catch (e) { throw new ProtoError('refused_path', e.message); }
     const text = sb.text, ver = sb.ver;
     let r: ReturnType<typeof saveAtomic>;
     try { r = saveAtomic(sb.file, text, { eol: sb.eol }); }
@@ -405,7 +445,7 @@ export class Buffers {
   async revert(sb: SBuf): Promise<{ buf: string; ver: number; saved: true }> {
     if (!sb.file) throw new ProtoError('bad_request', `${sb.id} visits no file`);
     let r: TextFile;
-    try { r = readText(sb.file); } catch (e) { throw new ProtoError(e.code === 'no_buffer' ? 'no_buffer' : e.code, e.message); }
+    try { r = this.auth.agent ? this.auth.agent.readText(sb.file) : readText(sb.file); } catch (e) { throw new ProtoError(e.code === 'no_buffer' ? 'no_buffer' : e.code, e.message); }
     sb.disk = diskState(r.stat); sb.eol = r.eol;
     await this.replaceText(sb, r.text, DISK_BY);
     sb.savedText = r.text; sb.savedHash = sha256(r.text); sb.savedVer = sb.ver;
@@ -454,14 +494,15 @@ export class Buffers {
     if (p.kind === 'name') throw new ProtoError('bad_request', `${id} names no file`);
     const loaded = this.byFile(p.real);
     if (loaded) return { buf: loaded.id, readOnly: loaded.readOnly || false };
-    try { this.auth.checkRead(p.real); } catch (e) { throw new ProtoError('refused_path', e.message); }
+    try { this.auth.checkRead(p.real); this.auth.agent?.checkNamed(p.real); } catch (e) { throw new ProtoError('refused_path', e.message); }
     let st: fs.Stats;
     try { st = fs.statSync(p.real); } catch (e) { throw new ProtoError('no_buffer', `no file ${p.real}`); }
     if (!st.isFile()) throw new ProtoError('not_text', `${p.real}: not a regular file`);
     const buf = this.auth.idOf(p.real);
     try { this.auth.checkWrite(p.real); } catch (e) { return { buf, readOnly: 'outside the writable paths' }; }
     if (st.size > BIG) return { buf, readOnly: `file larger than ${BIG >> 20} MiB: read-only` };
-    try { readText(p.real); } catch (e) { if (e instanceof FileError) throw new ProtoError(e.code, e.message); throw e; }
+    try { if (this.auth.agent) this.auth.agent.readText(p.real); else readText(p.real); }
+    catch (e) { if (e instanceof FileError || e instanceof PathError) throw new ProtoError(e.code, e.message); throw e; }
     return { buf, readOnly: false };
   }
 
@@ -479,7 +520,7 @@ export class Buffers {
     const real = realEntry;
     const srcAbs = lexicalPath(auth, src);
     let dstAbs = lexicalPath(auth, dst);
-    if (srcAbs === '/') throw new ProtoError('bad_request', 'cannot move /');
+    if (srcAbs === path.parse(srcAbs).root) throw new ProtoError('bad_request', `cannot move ${srcAbs}`);
     try { if (fs.statSync(dstAbs).isDirectory()) dstAbs = path.join(dstAbs, path.basename(srcAbs)); } catch (e) { /* a new name */ }
     if (auth.refused(dstAbs)) throw new ProtoError('refused_path', REFUSED_DST);
     const dstReal = real(dstAbs);
@@ -492,12 +533,13 @@ export class Buffers {
        both spellings of each are compared, so neither the link nor its target moves. */
     for (const root of [auth.notesDir, auth.stateDir, auth.configDir]) {
       let r = root; try { r = fs.realpathSync.native(root); } catch (e) { /* not made yet */ }
-      if ([root, r].some(x => under(x, srcReal) || under(x, srcAbs))) throw new ProtoError('refused_path', `${srcReal}: holds edwind's directory ${root}`);
+      if ([root, r].some(x => underConfigured(x, srcReal) || underConfigured(x, srcAbs))) throw new ProtoError('refused_path', `${srcReal}: holds edwind's directory ${root}`);
     }
     /* edwind's journals, snapshots and image log are its own: nothing moves out of, into or inside stateDir. */
     if (auth.inState(srcReal) || auth.inState(dstReal)) throw new ProtoError('refused_path', `${auth.inState(srcReal) ? srcReal : dstReal}: inside edwind's state directory`);
     const dir = st.isDirectory();
-    if (this.all().some(sb => sb.file && under(sb.file, dstReal))) throw new ProtoError('bad_request', 'destination exists');
+    if (windows && dir) throw new ProtoError('bad_request', 'Node cannot rename a directory over its reserved destination on Windows');
+    if (this.all().some(sb => sb.file && underConfigured(sb.file, dstReal))) throw new ProtoError('bad_request', 'destination exists');
     /* Node has no renameat2: the destination is claimed first (an exclusive create, or mkdir), so a name that
        appears meanwhile is never replaced, and the rename then replaces only the claim. */
     try { if (dir) fs.mkdirSync(dstReal, 0o700); else fs.closeSync(fs.openSync(dstReal, 'wx', 0o600)); }
@@ -586,7 +628,8 @@ export class Buffers {
   /* ---------- kill (R6.3) ---------- */
   kill(sb: SBuf): void {
     const L = (globalThis as unknown as { L: Lisp }).L;
-    if (this.Ed.E.buffers.includes(sb.ed)) L.call('kill-buffer', [sb.ed]); else this.forget(sb);
+    if (this.Ed.E.buffers.includes(sb.ed)) L.call('kill-buffer', [sb.ed]);
+    else { if (this.hooks.beforeKill) this.hooks.beforeKill(sb); this.forget(sb); }
   }
   /* The Edwin buffer is gone: tell the clients, drop the journal. */
   forget(sb: SBuf): void {

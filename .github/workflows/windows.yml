@@ -1,0 +1,163 @@
+name: Windows
+
+'on':
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  node-suites:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install server dependencies
+        working-directory: server
+        run: npm ci --ignore-scripts
+      - name: Install tools dependencies
+        working-directory: tools
+        run: npm ci --ignore-scripts
+      - name: Prepare the stripped test tree
+        run: |
+          "USERPROFILE=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          node tools/strip.mts --in-place src native/js
+
+      - name: headless
+        run: node --test test/headless.test.mts
+      - name: scheme
+        run: node --test test/scheme.test.mts
+      - name: scheme-editor
+        run: node --test test/scheme-editor.test.mts
+      - name: markdown
+        run: node --test test/markdown.test.mts
+      - name: display
+        run: node --test test/display.test.mts
+      - name: term
+        run: node --test test/term.test.mts
+      - name: agent-transcript
+        run: node --test test/agent-transcript.test.mts
+      - name: ot
+        env:
+          NODE_PATH: ${{ github.workspace }}/tools/node_modules
+        run: node --test test/ot.test.mts
+      - name: conformance
+        run: node --test test/conformance.test.mts
+      - name: disk
+        run: node --test test/disk.test.mts
+
+  native-build:
+    runs-on: windows-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install stable Rust (MSVC)
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - name: Strip JavaScript sources
+        run: node tools/strip.mts --in-place src native/js
+
+      - name: Build Rust desktop (MSVC)
+        id: native
+        working-directory: native
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:EDWIN_NO_SNAPSHOT = $null
+          $failed = $false
+          foreach ($mode in @('terminal', 'gui')) {
+            # No --target: build.rs embeds V8 too and must use the same CRT as edwin.exe.
+            $cargoArgs = @('--locked')
+            if ($mode -eq 'terminal') { $cargoArgs += '--no-default-features' }
+
+            Write-Output "::group::$mode - Rust compilation (cargo check)"
+            cargo check @cargoArgs
+            $checked = $LASTEXITCODE -eq 0
+            Write-Output '::endgroup::'
+            if (-not $checked) {
+              "${mode}_compile=did not finish" >> $env:GITHUB_OUTPUT
+              "${mode}_link=not attempted" >> $env:GITHUB_OUTPUT
+              $failed = $true
+              continue
+            }
+            "${mode}_compile=finished (type-checked)" >> $env:GITHUB_OUTPUT
+
+            Write-Output "::group::$mode - Executable build and link (cargo build)"
+            cargo build @cargoArgs
+            $built = $LASTEXITCODE -eq 0
+            Write-Output '::endgroup::'
+            if ($built) {
+              "${mode}_link=finished" >> $env:GITHUB_OUTPUT
+              Write-Output "::group::$mode - Start Edwin with the V8 snapshot"
+              $version = & ./target/debug/edwin.exe --version
+              $started = $LASTEXITCODE
+              Write-Output $version
+              Write-Output '::endgroup::'
+              if ($started -ne 0 -or $version -isnot [string] -or $version -cne 'edwin DT3') {
+                Write-Output "::error::$mode edwin --version: expected exit 0 and 'edwin DT3', got exit $started"
+                $failed = $true
+              }
+            } else {
+              "${mode}_link=did not finish (see cargo build log)" >> $env:GITHUB_OUTPUT
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Report Rust compilation and linking
+        if: always()
+        env:
+          TERMINAL_COMPILE: ${{ steps.native.outputs.terminal_compile }}
+          TERMINAL_LINK: ${{ steps.native.outputs.terminal_link }}
+          GUI_COMPILE: ${{ steps.native.outputs.gui_compile }}
+          GUI_LINK: ${{ steps.native.outputs.gui_link }}
+        run: |
+          $report = @('### Windows native build')
+          foreach ($mode in @('terminal', 'gui')) {
+            $compile = [Environment]::GetEnvironmentVariable("${mode}_COMPILE".ToUpperInvariant())
+            $link = [Environment]::GetEnvironmentVariable("${mode}_LINK".ToUpperInvariant())
+            if (-not $compile) { $compile = 'not run' }
+            if (-not $link) { $link = 'not run' }
+            $report += "- ${mode}: Rust compilation: $compile; executable linking: $link."
+          }
+          $report
+          $report >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Test Windows console logic and native modules
+        working-directory: native
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'Visual Studio x64 C++ build tools were not found.' }
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+
+          $env:EDWIN_TEST_MODULE_DIR = Join-Path $env:RUNNER_TEMP 'edwin-test-modules'
+          $modules = $env:EDWIN_TEST_MODULE_DIR
+          New-Item -ItemType Directory -Force $modules > $null
+          cl.exe /nologo /std:c11 /LD /Iinclude examples/modules/example-c.c "/Fo$modules/example-c.obj" /link "/OUT:$modules/example-c.dll" "/IMPLIB:$modules/example-c.lib"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --edition=2021 --crate-name example_rust --crate-type cdylib -C panic=unwind examples/modules/example-rust.rs -o (Join-Path $modules 'example-rust.dll')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --no-default-features --bin edwin
+
+      - name: Smoke-test Edwin in ConPTY
+        working-directory: native
+        continue-on-error: true
+        timeout-minutes: 3
+        run: cargo test --locked --no-default-features --test windows_terminal

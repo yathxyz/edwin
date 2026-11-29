@@ -4,9 +4,8 @@
 //!
 //! Each test starts its own Xvfb. Without Xvfb, xdotool or xprop, or without a GPU adapter (lavapipe will do), the
 //! tests say so and pass, unless EDWIN_TEST_REQUIRE_GUI is set (the package's check sets it): then they fail.
-#![cfg(feature = "gui")]
+#![cfg(all(unix, feature = "gui"))]
 
-use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -395,7 +394,9 @@ fn edwinclient_c_is_a_frame_of_edwind_in_a_window() {
 }
 
 /// A process of this test's, killed and reaped when dropped, unless reaped before (0).
+#[cfg(target_os = "linux")]
 struct Pid(i32);
+#[cfg(target_os = "linux")]
 impl Drop for Pid {
     fn drop(&mut self) {
         if self.0 > 0 {
@@ -410,6 +411,7 @@ impl Drop for Pid {
 
 /// The fields of /proc/PID/stat after the command's name: [state, ppid, pgrp, session, tty_nr, ...], or none
 /// when there is no such process.
+#[cfg(target_os = "linux")]
 fn proc_stat(pid: i32) -> Vec<String> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     match s.rfind(") ") {
@@ -419,6 +421,7 @@ fn proc_stat(pid: i32) -> Vec<String> {
 }
 
 /// The processes whose parent is this test's process and whose working directory is DIR.
+#[cfg(target_os = "linux")]
 fn children_in(dir: &Path) -> Vec<i32> {
     let (me, here) = (std::process::id().to_string(), dir.canonicalize().unwrap());
     std::fs::read_dir("/proc")
@@ -439,8 +442,11 @@ fn children_in(dir: &Path) -> Vec<i32> {
 /// frame exits 0 on :wq and is reaped. What can fail before it returns (no edwind answering, a display that does
 /// not answer) is said with status 1, and no frame is left; what fails in the frame after (-f NAME that is no
 /// command) is in its log.
+#[cfg(target_os = "linux")]
 #[test]
 fn edwinclient_n_returns_at_once_and_the_window_stays() {
+    use std::os::fd::RawFd;
+
     if !common::have_node() {
         skipped("no-wait", "no node");
         return;

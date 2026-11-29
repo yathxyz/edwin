@@ -3,7 +3,7 @@
 // The Node host stands in for host-native.ts; the program itself is tested by native/tests.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import vm from 'node:vm';
 import { FILES, createHost, loadEdwin, coreSource } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
@@ -88,7 +88,7 @@ test('a file under a second name (a symbolic link) is the buffer already open', 
 
 test('host-native.ts: foo, ./foo and bar/../foo are one path; ~ is the home directory', () => {
   const src = coreSource('host-native', NATIVE_JS).text;
-  const N = { env: (k: string) => ({ HOME: '/home/u' } as Record<string, string>)[k], cwd: () => '/w', realpath: (p: string) => (p === '/w/l' ? '/w/t' : null) };
+  const N = { windows: () => false, env: (k: string) => ({ HOME: '/home/u' } as Record<string, string>)[k], cwd: () => '/w', realpath: (p: string) => (p === '/w/l' ? '/w/t' : null) };
   const ctx = vm.createContext({ __n: N });
   vm.runInContext(src, ctx);
   const H = ctx.EdNativeHost;
@@ -97,6 +97,78 @@ test('host-native.ts: foo, ./foo and bar/../foo are one path; ~ is the home dire
   assert.equal(H.resolve('/../x'), '/x');
   assert.equal(H.truename('./l'), '/w/t');
   assert.equal(H.truename('new.txt'), '/w/new.txt');
+});
+
+test('host-native.ts: repeated home separators do not select a root-relative module', () => {
+  const loaded: string[] = [];
+  const ctx = vm.createContext({ __n: {
+    windows: () => false, env: (k: string) => k === 'HOME' ? '/home/u' : null, cwd: () => '/w',
+    moduleSuffix: () => '.so', modulePath: (p: string) => p, moduleLoad: (p: string) => loaded.push(p),
+  } });
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  assert.equal(ctx.EdNativeHost.createHost().modules.load('~//plugins/x.so'), true);
+  assert.deepEqual(loaded, ['/home/u/plugins/x.so']);
+});
+
+test('host-native.ts: Windows local files keep their volume and home', () => {
+  const ctx = vm.createContext({
+    __n: { windows: () => true, env: (k: string) => k === 'USERPROFILE' ? 'C:\\Users\\u' : null, cwd: () => 'D:\\work' },
+  });
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const H = ctx.EdNativeHost;
+  assert.equal(H.resolve('.\\draft.txt'), 'D:/work/draft.txt');
+  assert.equal(H.resolve('C:\\a\\..\\draft.txt'), 'C:/draft.txt');
+  assert.equal(H.resolve('~\\draft.txt'), 'C:/Users/u/draft.txt');
+  assert.equal(H.resolve('\\\\host\\share\\..\\draft.txt'), '//host/share/draft.txt');
+});
+
+test('host-native.ts: Windows verbatim drives reach the module loader, but UNC and devices do not', () => {
+  const resolved: string[] = [];
+  const ctx = vm.createContext({ __n: {
+    windows: () => true, env: () => null, cwd: () => 'D:\\work', moduleSuffix: () => '.dll',
+    modulePath: (p: string) => { resolved.push(p); return null; },
+  } });
+  vm.runInContext(coreSource('scheme').text, ctx);
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const modules = ctx.EdNativeHost.createHost().modules;
+  const local = String.raw`\\?\C:\plugins\x.dll`;
+  assert.equal(modules.load(local), false);
+  for (const path of [String.raw`\\host\share\x.dll`, String.raw`\\?\UNC\host\share\x.dll`,
+                      String.raw`\\.\C:\plugins\x.dll`, String.raw`\\?\GLOBALROOT\Device\x.dll`]) {
+    assert.throws(() => modules.load(path), /Not a local module path/);
+  }
+  assert.deepEqual(resolved, [local]);
+});
+
+test('a slow frame open leaves the whole welcome deadline after hello', () => {
+  let now = 0;
+  const sent: string[] = [], errors: string[] = [], exits: number[] = [];
+  const scm = new URL('../scm/', import.meta.url);
+  const ctx = vm.createContext({
+    __scm: Object.fromEntries(readdirSync(scm).map(f => [f, readFileSync(new URL(f, scm), 'utf8')])),
+    __n: {
+      now: () => now, args: () => [], client: () => true, windows: () => false, edwind: () => ['/test.sock', 1],
+      moduleSuffix: () => null, workerCount: () => 1,
+      env: () => null, cwd: () => '/', readFile: () => null, mkdirs() {}, guiSize: () => null,
+      ttyOpen: () => true, ttySize: () => [80, 24], ttyWrite() {}, ttyFlush() {}, ttyClose() {},
+      sockSend: (_id: number, s: string) => sent.push(JSON.parse(s).t),
+      eprint: (s: string) => errors.push(s), exit: (code: number) => exits.push(code),
+      load: (name: string) => load(name),
+    },
+  });
+  function load(name: string) {
+    const s = name.startsWith('native/') ? coreSource(name.slice(7), NATIVE_JS) : coreSource(name);
+    vm.runInContext(s.text, ctx, { filename: s.filename });
+  }
+  for (const name of ['prelude', 'host-native', 'term', 'main']) load('native/' + name);
+  assert.deepEqual(sent, []);
+  now = 40000; ctx.__native.tick(); // the loop gets to onopen only now
+  assert.deepEqual(sent, ['hello']);
+  now += 29999; ctx.__native.tick();
+  assert.deepEqual(exits, [], errors.join(''));
+  now++; ctx.__native.tick();
+  assert.deepEqual(exits, [1]);
+  assert.match(errors.join(''), /no welcome in 30 s/);
 });
 
 test('require-final-newline adds the newline a saved file lacks', async () => {

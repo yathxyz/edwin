@@ -234,6 +234,17 @@ describe(`Edwin Scheme (${MODE})`, () => {
     try { throwsKind('(load "other/x.scm")', 'file-error'); } finally { S.hooks.readFile = saved; }
   });
 
+  test('explicit native loads in a Scheme-only host signal an error without reading the library', () => {
+    const previous = S.hooks.readFile;
+    S.hooks.readFile = () => assert.fail('native module path passed to the source reader');
+    try {
+      for (const form of ['(load-module "example.so")', '(require \'native-test "example.dll")']) {
+        assert.throws(() => run(form), e =>
+          e instanceof S.SchemeError && e.kind === 'module-error' && /not supported in this runtime/.test(e.message));
+      }
+    } finally { S.hooks.readFile = previous; }
+  });
+
   test('R4.31 handlers run before unwinding', () => {
     run('(define hp (make-parameter \'outer))');
     // A parameterize binding and a dynamic-wind after-thunk, seen from inside the handler.

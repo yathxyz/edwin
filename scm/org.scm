@@ -7,6 +7,7 @@
 ;; notes index: ((sequence "TODO(t)" "NEXT(n)" "WAITING(w@/!)" "HOLD(h@/!)" "SOMEDAY(s)" "|" "DONE(d!)"
 ;; "CANCELLED(c@/!)")) from the shipped table. notes-set-task-keywords! changes it for both modes.
 (require 'notes-syntax)
+(require 'brain)
 (define org-todo-keywords (notes-org-todo-keywords))
 (define org-ellipsis " [...]")
 (define org-modern-star "◉○◈◇✳")
@@ -38,7 +39,8 @@
       '(("d" "daily" entry "* %<%H:%M> %?"
          :target (file+head "%<%Y-%m-%d>.org" "#+title: %<%Y-%m-%d>\n"))))
 
-;; A task added with brain-task-add (SPC o) carries these tags: a string of them with spaces between.
+;; A task written with brain-task-capture (SPC o) starts with these tags, and one added with brain-task-add
+;; carries them: a string of them with spaces between.
 (define brain-task-tags "")
 
 ;; Agenda and brain buffers are read only and start in Motion state.
@@ -46,6 +48,7 @@
 (define brain-agenda-mode-map (make-sparse-keymap "brain-agenda-mode-map"))
 (define brain-mode-map (make-sparse-keymap "brain-mode-map"))
 (define markdown-mode-map (make-sparse-keymap "markdown-mode-map"))
+(define brain-capture-mode-map (make-sparse-keymap "brain-capture-mode-map"))
 
 ;; TAB cycles the subtree at point, S-TAB the whole buffer, as outline folding in Emacs.
 ;; t stays evil-find-char-to: evil-org's default key themes leave out `todo'; C-c C-t sets the state.
@@ -102,7 +105,10 @@
   "g l" 'org-next-visible-heading
   "M-RET" 'org-meta-return)
 
-;; Vim's fold keys fold outlines too, as evil-fold-list makes them do in Org and Markdown buffers.
+;; Checked after ordinary keymaps in Normal and Motion state, only in buffers with supplied targets.
+(define owner-fold-map (make-sparse-keymap "owner-fold-map"))
+(define-key owner-fold-map "z a" 'evil-toggle-fold)
+;; Vim's fold keys apply directly to Org and Markdown outlines, even without supplied targets.
 (for-each (lambda (mode)
             (evil-define-key 'normal mode
               "z a" 'evil-toggle-fold
@@ -124,7 +130,8 @@
 ;; C-u is the prefix argument here, not a scroll: C-u s and C-u d clear a date.
 (evil-define-key 'motion 'brain-agenda-mode
   "C-u" 'universal-argument
-  "RET" 'brain-agenda-open
+  "RET" 'brain-task-edit
+  "o" 'brain-agenda-open
   "t" 'brain-task-state
   "x" 'brain-task-done
   "s" 'brain-task-schedule
@@ -132,13 +139,24 @@
   "p" 'brain-task-priority
   "e" 'brain-task-title
   ":" 'brain-task-tag
-  "a" 'brain-task-add
+  "a" 'brain-task-capture
   "r" 'brain-agenda-redo
   "g r" 'brain-agenda-redo
   "q" 'brain-agenda-quit)
 (evil-define-key 'motion 'brain-mode
   "RET" 'brain-follow
   "q" 'quit-window)
+
+;; A task being written or changed (brain-task-capture, brain-task-edit): a Markdown buffer, its fields in
+;; the front matter.  The keys
+;; that set a field are Org's for an entry; a minor mode's map comes before markdown-mode's.
+(define-key brain-capture-mode-map "C-c C-c" 'brain-capture-finalize)
+(define-key brain-capture-mode-map "C-c C-k" 'brain-capture-kill)
+(define-key brain-capture-mode-map "C-c C-t" 'brain-capture-state)
+(define-key brain-capture-mode-map "C-c ," 'brain-capture-priority)
+(define-key brain-capture-mode-map "C-c C-s" 'brain-capture-schedule)
+(define-key brain-capture-mode-map "C-c C-d" 'brain-capture-due)
+(define-key brain-capture-mode-map "C-c C-q" 'brain-capture-tags)
 
 ;; markdown-mode (markdown.scm, R10.1-R10.5) builds on these outline keys: it loads here, after Org and
 ;; before init.scm, so the user's init can change both.

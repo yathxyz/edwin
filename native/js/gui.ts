@@ -22,12 +22,39 @@ function withWidths(m: EdDisplayModel) {
   return m;
 }
 
+const cursorDuration = 'gui-cursor-duration';
+const scrollDuration = 'gui-scroll-duration';
+const selectionDuration = 'gui-selection-duration';
+const focusDuration = 'gui-focus-duration';
+const motionEnabled = 'gui-motion';
+function installSettings() {
+  globalThis.L.defvar(motionEnabled, true, 'Animate the native window unless the desktop requests reduced motion.');
+  globalThis.L.defvar(cursorDuration, 80, 'Native window cursor animation in milliseconds; 0 snaps.');
+  globalThis.L.defvar(scrollDuration, 100, 'Native window scrolling animation in milliseconds; 0 snaps.');
+  globalThis.L.defvar(selectionDuration, 60, 'Native window selection fade in milliseconds; 0 snaps.');
+  globalThis.L.defvar(focusDuration, 100, 'Native window modeline focus fade in milliseconds; 0 snaps.');
+}
+
+function duration(name: string, fallback: number) {
+  const n = globalThis.L.get(name);
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? Math.min(1000, n) : fallback;
+}
+
 function screen(): EdGuiScreen {
   return {
     backend: {
       tty: false, gui: true,
       size: () => { const s = N.guiSize(); return s ? { cols: Math.max(8, s.cols), rows: Math.max(3, s.rows) } : { cols: 80, rows: 24 }; },
-      draw: m => N.guiDraw(JSON.stringify(withWidths(m))),
+      draw: m => N.guiDraw(JSON.stringify({
+        ...withWidths(m),
+        motion: {
+          enabled: globalThis.L.get(motionEnabled) !== false,
+          cursor: duration(cursorDuration, 80),
+          scroll: duration(scrollDuration, 100),
+          selection: duration(selectionDuration, 60),
+          focus: duration(focusDuration, 100),
+        },
+      })),
       bell: () => N.guiAction('bell'),
     },
     theme: () => { const s = N.guiSize(); return s && s.theme ? s.theme : null; },
@@ -60,6 +87,6 @@ function handle(json: string, frame: EdFrame, on: { close(): void; drop(path: st
   }
 }
 
-globalThis.EdGui = { screen, handle, keydown, withWidths };
+globalThis.EdGui = { screen, handle, keydown, withWidths, installSettings };
 if (typeof module !== 'undefined') module.exports = globalThis.EdGui;
 })();

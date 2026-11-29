@@ -84,6 +84,20 @@ in
   # Edwin's editing core in Node with no browser and no page stand-ins (step E0 of the edwind plan).
   edwin-headless = suite "headless" [ "headless.test.mts" ];
 
+  # Native module, worker lifecycle and tree-sitter unit tests need V8, not the GUI or PTY suite.
+  edwin-native-modules = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin.override {
+    withGui = false;
+  };
+
+  # The real standalone page, in a private headless Chromium with no external requests.
+  edwin-standalone = pkgs.runCommand "edwin-standalone" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+    export HOME=$TMPDIR
+    export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
+    export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
+    node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts
+    touch $out
+  '';
+
   # Edwin's Scheme: the language (R4.3-R4.10, R4.31-R4.34), the editor-level forms (hooks, advice,
   # minor modes and their Evil keys, buffer-locals, markers) and the shadow-stack cost bound (R4.34, at most 10%).
   edwin-scheme = suite "scheme" [ "scheme*.test.mts" ];
@@ -130,6 +144,7 @@ in
       }
     } src && chmod -R u+w src && cd src
     mkdir tools && ln -s ${devDeps}/node_modules tools/node_modules
+    cp ${../tools/agent-live.mts} tools/agent-live.mts
     ln -s ${edwindDeps}/node_modules server/node_modules
     for p in . src native/js; do node tools/node_modules/typescript/bin/tsc -p $p; done
     touch $out
@@ -590,11 +605,11 @@ in
   # retries, refusals, the ledger across a restart, and where the token may go.
   edit-projector = suite "projector" [ "projector.test.mts" ];
 
-  # Nodes and tasks from brain (server/brain.mts, src/brain.ts): a served Edwin against a real edwind and a
-  # stand-in for brain. The read token is sent and never logged, nor is what was asked; finding, linking and
-  # opening a node; the backlinks window; id: and title links; a new note and a daily made on disk through
-  # edwind. Tasks are read with the read token and written with the task token, a task's fields only; the
-  # agenda's two views, its keys, what brain replaced and what it refused; a new task from a selection.
+  # Nodes, held notes and tasks from brain (server/brain.mts, src/brain.ts): a served Edwin against a real edwind
+  # and a stand-in for brain. The read token is sent and never logged, nor is what was asked; finding, linking
+  # and opening a node; the backlinks window; id: and title links; a new note and a daily made on disk through
+  # edwind. Held notes are edited with a notes token and a revision check; tests cover creation and stale saves.
+  # Tasks use the read and task tokens; the agenda's views and keys; task capture, edit, clashes and refusals.
   edit-brain = suite "brain" [ "brain.test.mts" ];
 
   # pi agents in chat notes (server/agent.mts, scm/pi.scm): the agent loop, a tool after a yes, a no, the saved
@@ -619,6 +634,9 @@ in
         node --test ${edwin}/edwin/test/daemon.test.mts
         touch $out
       '';
+
+  # Hub HTTP/SSE agent sessions, with no real agents or credentials.
+  edit-agent-sessions = suite "agent-sessions" [ "agent-off-parity.test.mts" "agent-frame.test.mts" "agent-sessions.test.mts" "agent-transcript.test.mts" "agent-transcript-integration.test.mts" "agent-prompts.test.mts" "agent-capabilities.test.mts" ];
 
   # programs.edwin (nix/edwin-module.nix) evaluates into a system: the user unit runs `edwin --fg-daemon` from the
   # package, is ready once `edwin-daemon --wait` returns and is not restarted after status 3, as the unit file
@@ -887,6 +905,45 @@ in
           };
         };
       };
+      withHub =
+        settings:
+        sys.extendModules {
+          modules = [
+            {
+              services.edwind.agentHub = {
+                url = "https://hub.example";
+                tokenFile = "/run/secrets/agent-hub";
+              } // settings;
+            }
+          ];
+        };
+      hubSys = withHub {
+        url = "http://hub.example";
+        steer = true;
+        allowCleartext = true;
+      };
+      notesSys = sys.extendModules {
+        modules = [
+          {
+            services.edwind.brain = {
+              notesTokenFile = "/run/secrets/brain-notes";
+              noteTags = [ "prv" ];
+            };
+          }
+        ];
+      };
+      notesJson = notesSys.config.environment.etc."edwind/edit.json".source;
+      hasToplevel = system: (builtins.tryEval system.config.system.build.toplevel.drvPath).success;
+      wrongRefusal =
+        expected: settings:
+        let
+          system = withHub settings;
+          failures = map (a: a.message) (lib.filter (a: !a.assertion) system.config.assertions);
+        in
+        hasToplevel system || failures != [ expected ];
+      editJson = sys.config.environment.etc."edwind/edit.json".source;
+      hubJson = hubSys.config.environment.etc."edwind/edit.json".source;
+      hubService = hubSys.config.systemd.services.edwind.serviceConfig;
       frontUnit = sys.config.systemd.services.edwin-front;
       frontJson = lib.head frontUnit.restartTriggers;
       unit = sys.config.systemd.services.edwind;
@@ -896,10 +953,37 @@ in
         exec = unit.serviceConfig.ExecStart;
         user = unit.serviceConfig.User;
         creds = unit.serviceConfig.LoadCredential;
+        preventRestart = unit.serviceConfig.RestartPreventExitStatus or null;
+        hubCreds = hubService.LoadCredential;
+        hubPreventRestart = hubService.RestartPreventExitStatus;
+        notesCreds = notesSys.config.systemd.services.edwind.serviceConfig.LoadCredential;
         readOnly = unit.serviceConfig.ReadOnlyPaths;
         frontCreds = frontUnit.serviceConfig.LoadCredential;
         frontAllow = frontUnit.serviceConfig.IPAddressAllow;
         system = builtins.seq sys.config.system.build.toplevel.drvPath true;
+        hubSystem = builtins.seq hubSys.config.system.build.toplevel.drvPath true;
+        tokenRefusalMismatches = lib.filter (wrongRefusal
+          "services.edwind.agentHub.tokenFile must be a runtime path outside the Nix store."
+        ) [
+          { tokenFile = ../flake.nix; } # Harmless path inside the flake source in the store.
+          { tokenFile = lib.strings.addContextFrom edwind "/run/secrets/agent-hub"; }
+        ];
+        urlRefusalMismatches = lib.filter (wrongRefusal
+          "services.edwind.agentHub.url must be an HTTP or HTTPS URL; plain HTTP outside loopback requires allowCleartext."
+        ) [
+          { url = ""; }
+          { url = "ftp://localhost"; }
+          { url = "http://hub.example"; }
+          { url = "http://localhost.example"; }
+          { url = "http://127.0.0.1.example"; }
+          { url = "http://localhost@hub.example"; }
+          { url = "http://127.256.0.1"; }
+        ];
+        rejectedLoopback = lib.filter (host: !hasToplevel (withHub { url = "http://${host}:1234/prefix"; })) [
+          "localhost"
+          "127.23.45.67"
+          "[::1]"
+        ];
       };
       want = show {
         exec = "${edwind}/bin/edwind --config /etc/edwind/edit.json";
@@ -910,6 +994,22 @@ in
           "brain-task-token:/run/secrets/brain-task"
           "search:/run/secrets/search"
         ];
+        preventRestart = null;
+        hubCreds = [
+          "anthropic-api-key:/run/secrets/anthropic"
+          "brain-read-token:/run/secrets/brain-read"
+          "brain-task-token:/run/secrets/brain-task"
+          "agent-hub-token:/run/secrets/agent-hub"
+          "search:/run/secrets/search"
+        ];
+        notesCreds = [
+          "anthropic-api-key:/run/secrets/anthropic"
+          "brain-read-token:/run/secrets/brain-read"
+          "brain-task-token:/run/secrets/brain-task"
+          "brain-notes-token:/run/secrets/brain-notes"
+          "search:/run/secrets/search"
+        ];
+        hubPreventRestart = 73;
         readOnly = [
           "/home/alice/.ssh"
           "/home/alice/.config/systemd"
@@ -918,16 +1018,30 @@ in
         frontCreds = [ "proxy-secret:/run/secrets/front" ];
         frontAllow = [ "10.0.0.1" ];
         system = true;
+        hubSystem = true;
+        tokenRefusalMismatches = [ ];
+        urlRefusalMismatches = [ ];
+        rejectedLoopback = [ ];
       };
     in
     assert lib.assertMsg (got == want) "services.edwind evaluated to ${got}, expected ${want}";
     pkgs.runCommand "edwind-module" { } ''
       export HOME=$TMPDIR
-      ${edwind}/bin/edwind --config ${
-        sys.config.environment.etc."edwind/edit.json".source
-      } --write-roots > roots
+      # Digest of this fixture's edit.json before the agentHub option.
+      echo "3a7e67eb4fe98287ffe6ba186535471917fdb7364b8707b21d9ff40c102b54da  ${editJson}" | sha256sum -c -
+      ${edwind}/bin/edwind --config ${editJson} --write-roots > roots
       grep -qx /home/alice/notes roots
       grep -qx /run/edwind roots
+      # Only the credential path, never the source file or its contents, belongs in edit.json.
+      ${pkgs.jq}/bin/jq -e --slurpfile base ${editJson} '. == ($base[0] + {agentHub: {
+        url: "http://hub.example", tokenFile: "/run/credentials/edwind.service/agent-hub-token",
+        steer: true, allowCleartext: true
+      }})' ${hubJson} > /dev/null
+      ${edwind}/bin/edwind --config ${hubJson} --write-roots > /dev/null
+      ${pkgs.jq}/bin/jq -e --slurpfile base ${editJson} '. == ($base[0] * {brain: {
+        notesCredential: "brain-notes-token", noteTags: ["prv"]
+      }})' ${notesJson} > /dev/null
+      ${edwind}/bin/edwind --config ${notesJson} --write-roots > /dev/null
       # edwin-front accepts the front.json the module writes, with the credential where systemd would put it.
       printf '%048d' 0 > secret
       sed "s|/run/credentials/edwin-front.service/proxy-secret|$PWD/secret|" ${frontJson} > front.json

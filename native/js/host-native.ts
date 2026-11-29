@@ -10,26 +10,30 @@
 (function () {
 'use strict';
 const N = globalThis.__n;
+const windows = N.windows();
 
 const env = (k: string) => { const v = N.env(k); return v === undefined || v === null || v === '' ? null : v; };
 /* The directories are the process's: read by init(), when the program starts (not when the startup snapshot
    was made). */
 let HOME = '/', CWD = '/', CONFIG_DIR = '/', STATE_DIR = '/', TEMP: string[] = [];
-const join = (a: string, b: string) => (b.startsWith('/') ? b : (a.endsWith('/') ? a : a + '/') + b);
+const slashes = (p: string) => windows ? p.replace(/\\/g, '/') : p;
+const VOLUME = /^(?:[a-z]:\/|\/\/[^/]+\/[^/]+\/?)/i;
+const join = (a: string, b: string) => (b.startsWith('/') || (windows && VOLUME.test(b)) ? b : (a.endsWith('/') ? a : a + '/') + b);
 const dirname = (p: string) => { const i = p.lastIndexOf('/'); return i <= 0 ? '/' : p.slice(0, i); };
 /* An absolute path without empty, . and .. segments (as the shell's cd does, not following links). */
 function normalize(p: string) {
+  const root = (windows && VOLUME.exec(p)?.[0]) || '/';
   const out: string[] = [];
-  for (const seg of p.split('/')) {
+  for (const seg of (root === '/' ? p : p.slice(root.length)).split('/')) {
     if (seg === '' || seg === '.') continue;
     if (seg === '..') out.pop(); else out.push(seg);
   }
-  return '/' + out.join('/');
+  return (out.length && !root.endsWith('/') ? root + '/' : root) + out.join('/');
 }
 /* A file name as the user gave it to an absolute path: ~ is the home directory, others are under CWD. So
    foo, ./foo and bar/../foo are one file. */
 function resolve(name: string) {
-  const n = String(name);
+  const n = slashes(String(name));
   if (n === '~') return HOME;
   if (n.startsWith('~/')) return normalize(join(HOME, n.slice(2)));
   return normalize(join(CWD, n));
@@ -37,13 +41,13 @@ function resolve(name: string) {
 /* The file's true name, every symbolic link resolved: two names for one file have the same true name. */
 const truename = (name: string) => { const p = resolve(name); return N.realpath(p) || p; };
 function readDirs() {
-  HOME = env('HOME') || '/';
-  CWD = N.cwd();
-  CONFIG_DIR = join(env('XDG_CONFIG_HOME') || join(HOME, '.config'), 'edwin');
-  STATE_DIR = join(env('XDG_STATE_HOME') || join(HOME, '.local/state'), 'edwin');
-  /* The system's temporary directory as sops and mktemp take it: $TMPDIR, else /tmp; by its true name. */
-  const tmp = env('TMPDIR') || '/tmp';
-  TEMP = [N.realpath(tmp) || normalize(tmp)];
+  HOME = slashes(env('HOME') || (windows && env('USERPROFILE')) || '/');
+  CWD = slashes(N.cwd());
+  CONFIG_DIR = join(slashes(env('XDG_CONFIG_HOME') || join(HOME, '.config')), 'edwin');
+  STATE_DIR = join(slashes(env('XDG_STATE_HOME') || join(HOME, '.local/state')), 'edwin');
+  /* The system's temporary directory, by its true name. Do not track changes to files under it. */
+  const tmp = windows ? env('TMP') || env('TEMP') || env('USERPROFILE') : env('TMPDIR') || '/tmp';
+  TEMP = tmp ? [truename(tmp)] : [];
 }
 readDirs();
 
@@ -106,9 +110,8 @@ function rename(src: string, dst: string) {
 }
 const files: EdHostFiles = {
   read, write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
-  /* inode, modification time to the nanosecond and size: a write in place and a file replaced by a rename both
-     change it */
-  stamp: name => { const s = N.stat(resolve(name)); return s && !s.dir ? `${s.ino}:${s.mtime}:${s.nsec}:${s.size}` : null; },
+  /* An opaque stamp, changed by an edit in place or an atomic replacement. */
+  stamp: name => N.fileStamp(resolve(name)),
   get temp() { return TEMP; },
   tree: {
     entry: p => N.lstat(p), names: dir => N.readDir(dir).map(e => e[0]), rename,
@@ -163,23 +166,169 @@ function deliver(id: number, kind: 'out' | 'err' | 'exit', data: string | EdProc
 const proc: EdHostProc = {
   spawn(argv, opts, on) {
     globalThis.__native.handlers.proc = deliver;
-    const id = N.procSpawn(argv, opts);
+    const id = N.procSpawn!(argv, opts);
     children.set(id, on);
     return id;
   },
-  write: (id, text) => N.procWrite(id, text),
-  closeStdin: id => N.procCloseStdin(id),
-  kill: (id, signal) => N.procKill(id, signal),
+  write: (id, text) => N.procWrite!(id, text),
+  closeStdin: id => N.procCloseStdin!(id),
+  kill: (id, signal) => N.procKill!(id, signal),
 };
 
 /* ---------- tree-sitter: the natives of native/src/syntax.rs, for Ed.syntax (src/syntax.ts) ---------- */
 const syntax: EdHostSyntax = {
-  parse: (grammar, text) => N.synParse(grammar, text),
-  edit: (tree, pos, del, ins) => N.synEdit(tree, pos, del, ins),
-  query: (tree, kind, start, end, matches) => N.synQuery(tree, kind, start, end, matches),
-  nodes: (tree, start, end) => N.synNodes(tree, start, end),
-  free: tree => N.synFree(tree),
+  parse: (grammar, text) => N.synParse!(grammar, text),
+  edit: (tree, pos, del, ins) => N.synEdit!(tree, pos, del, ins),
+  query: (tree, kind, start, end, matches) => N.synQuery!(tree, kind, start, end, matches),
+  nodes: (tree, start, end) => N.synNodes!(tree, start, end),
+  free: tree => N.synFree!(tree),
 };
+
+function makeWorkerSource(source: string): EdPoolThread | null {
+  const thread: EdPoolThread = {
+    closed: false,
+    onmessage: null,
+    onerror: null,
+    postMessage(data, transfer) { if (!thread.closed) N.workerPost(id!, data, transfer); },
+    terminate() {
+      if (thread.closed) return;
+      thread.closed = true;
+      N.workerTerminate(id!);
+    },
+  };
+  const id = N.workerCreate(source, (data, error) => {
+    if (thread.closed) return;
+    try {
+      if (error === undefined) thread.onmessage?.({ data });
+      else {
+        thread.closed = true;
+        thread.onerror?.({ message: error, preventDefault() {} });
+      }
+    } catch (e) { console.error(e); }
+  });
+  return id === null ? null : thread;
+}
+
+/* The Rust worker owns the process and deadline. Poll from the existing desktop event loop so an
+   awaited program does not block timers, redisplay, or input. */
+function runProgram(program: string, args: string[], input: string | null, timeoutMs: number,
+  onOutput?: (stdout: string, stderr: string) => void,
+  onCancel?: (cancel: () => void) => void): Promise<EdProgramResult> {
+  const { promise, resolve } = Promise.withResolvers<EdProgramResult>();
+  let id: number;
+  try { id = N.programStart(program, args, input, timeoutMs); }
+  catch (e) { resolve({ status: 'error', stdout: '', stderr: '', error: String(e) }); return promise; }
+  let stdout = '', stderr = '', stdoutInvalidUtf8 = false;
+  const poll = () => {
+    const update = N.programPoll(id);
+    if (update) {
+      stdout += update.stdout; stderr += update.stderr;
+      stdoutInvalidUtf8 ||= update.stdoutInvalidUtf8 === true;
+      if (onOutput && (update.stdout || update.stderr)) {
+        try { onOutput(update.stdout, update.stderr); } catch (e) { console.error(e); }
+      }
+      if (update.status) {
+        resolve({ ...update, status: update.status, stdout, stderr, stdoutInvalidUtf8 });
+        return;
+      }
+    }
+    setTimeout(poll, 15);
+  };
+  setTimeout(poll, 0);
+  onCancel?.(() => N.programCancel(id));
+  return promise;
+}
+
+/* Per evaluator, not shared with another V8 context or with edwind. The snapshot's map starts empty. */
+function moduleLoader(suffix: string): EdHostModules {
+  const states = new Map<string, 'loading' | 'loaded' | 'failed'>();
+  return { suffix, load(name) {
+    if (name.startsWith('edwin:scm/')) return false;  // the virtual directory of shipped Scheme sources
+    const S = globalThis.Scheme;
+    const error = (message: string) => new S.SchemeError('module-error', message);
+    const p = slashes(name);
+    const verbatimDrive = windows && /^\/\/\?\/[a-z]:\//i.test(p);
+    if (p === '' || p.includes('\0') || /^[a-z][a-z\d+.-]*:\/\//i.test(p) ||
+        (windows && p.startsWith('//') && !verbatimDrive)) {
+      throw error(`Not a local module path: ${name}`);
+    }
+    // Windows verbatim paths need backslashes. Otherwise leave '..' for the OS to resolve after symlinks.
+    const absolute = verbatimDrive ? p.replace(/\//g, '\\') : p.startsWith('~/')
+      ? `${HOME.endsWith('/') ? HOME : HOME + '/'}${p.slice(2).replace(/^\/+/, '')}`
+      : join(CWD, p);
+    let resolved: string | null;
+    try { resolved = N.modulePath(absolute); }
+    catch (e) { throw error(String(e instanceof Error ? e.message : e)); }
+    if (resolved === null) return false;
+    const path = resolved;
+    switch (states.get(path)) {
+      case 'loaded': return true;
+      case 'loading': throw error(`Recursive module initialization: ${path}`);
+      case 'failed': throw error(`Previous module initialization failed: ${path} (restart Edwin to retry)`);
+    }
+    states.set(path, 'loading');
+    const pending: [string, SchemeProcedure][] = [];
+    const pointers = new WeakMap<object, unknown>();
+    const bridge: EdModuleBridge = (...a) => {
+      switch (a[0]) {
+        case 'error': return error(a[1]);
+        case 'intern': return S.intern(a[1]);
+        case 'symbolName': return S.sym(a[1], 'module symbol_name').name;
+        case 'nil': return S.NIL;
+        case 'isNil': return a[1] === S.NIL;
+        case 'cons': return S.cons(a[1], a[2]);
+        case 'car': return S.car(a[1]);
+        case 'cdr': return S.cdr(a[1]);
+        case 'call': {
+          const result = S.callProc(a[1] instanceof S.Sym ? S.gref(a[1].name) : a[1], a[2]);
+          if (result instanceof Promise) throw error('Native modules cannot wait for an asynchronous Scheme call');
+          return result;
+        }
+        case 'define': {
+          const [, fnName, min, max, doc, call] = a;
+          const fn: SchemeProcedure = args => {
+            if (args.length < min || (max !== -1 && args.length > max)) {
+              const expected = max === -1 ? `at least ${min}` : min === max ? min : `${min} to ${max}`;
+              throw new S.SchemeError('wrong-number-of-arguments', `${fnName}: expected ${expected} arguments, got ${args.length}`);
+            }
+            return call(args);
+          };
+          fn.arity = min;
+          fn.optional = max === -1 ? 0 : max - min;
+          fn.rest = max === -1;
+          fn.doc = doc;
+          fn.nativeModule = path;
+          fn.params = max === 0 ? '' : '…';
+          pending.push([fnName, fn]);
+          return;
+        }
+        case 'makeUser': {
+          const object = { __print: () => '#<module-user-pointer>' };
+          pointers.set(object, a[1]);
+          return object;
+        }
+        case 'getUser': {
+          const object = a[1];
+          if (!object || typeof object !== 'object' || !pointers.has(object)) {
+            throw S.typeErr('user pointer from this module', object, 'module get_user_ptr');
+          }
+          return pointers.get(object);
+        }
+      }
+    };
+    try {
+      N.moduleLoad(path, bridge);
+      for (const [fnName, fn] of pending) S.def(fnName, fn);
+      states.set(path, 'loaded');
+      return true;
+    } catch (e) {
+      states.set(path, 'failed');
+      throw e;
+    } finally {
+      pending.length = 0;
+    }
+  } };
+}
 
 function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdHost {
   const attrs = new Map<string, unknown>(), vars = new Map<string, string>(), suspend: (() => void)[] = [];
@@ -187,7 +336,9 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
   const tryRead = (p: string) => { try { return read(p); } catch (e) { return null; } };
   const host: EdHost = {
     kind: 'native', headless: true,
-    storage, files, proc, syntax,
+    storage, files,
+    ...(N.procSpawn ? { proc } : {}),
+    ...(N.synParse ? { syntax } : {}),
     config: name => (Object.prototype.hasOwnProperty.call(globalThis.__scm, name) ? globalThis.__scm[name] : null),
     userConfig: name => tryRead(join(CONFIG_DIR, name)),
     readFile: p => tryRead(p),
@@ -205,19 +356,25 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     /* The clipboard: kept here, and sent to the terminal (OSC 52) by whoever sets onClipboard. */
     clipboard: '', onClipboard: null,
     setClipboard(s) { this.clipboard = String(s); if (this.onClipboard) this.onClipboard(this.clipboard); },
-    openUrl: (target, confirmed) => N.openExternal(target, confirmed),
+    openUrl: (target, confirmed) => N.openExternal ? N.openExternal(target, confirmed) : 'Opening external files and URLs is not supported on this platform',
     onCspViolation() {},
     idle: f => setTimeout(f, 0),
     nextFrame: f => setTimeout(f, 0),
-    workers: false,
+    workers: true, makeWorkerSource,
+    get workerCount() { return N.workerCount(); },
     get dirs() { return { home: HOME, cwd: CWD, config: CONFIG_DIR, state: STATE_DIR }; },
     get loadPath() { return [join(CONFIG_DIR, 'lisp')]; },
     /* The program has started: its directories, its storage file. */
     init() {
       readDirs(); shapes.clear(); listCache = null;
+      globalThis.EdPool.setSize(N.workerCount());
+      // SSH edwind supplies Scheme init and image entries; they must not launch programs on this machine.
+      if (!N.edwind()?.[0].startsWith('ssh://')) this.runProgram = runProgram;
       if (storage.open) storage.open(join(STATE_DIR, 'storage.json'));
     },
   };
+  const suffix = N.moduleSuffix();
+  if (suffix !== null) host.modules = moduleLoader(suffix);
   return host;
 }
 

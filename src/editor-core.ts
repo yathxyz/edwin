@@ -12,10 +12,9 @@ type EcWinConfig = EcWinLeaf | EcWinSplit;
 type EcMoved = [m: EdMarker | EdTempMarker, pos: number, dead: boolean, to: number][];
 type EcLexInfo = { dirty?: boolean };
 type EcIsearchFrame = { pt: number; str: string; failing: boolean; match: [number, number] | null; dir: number; wrapped: boolean };
-type EcFoldPre = { ver: number | undefined; n: number; pre: Int32Array };
-type EcFoldBuffer = { _foldPre?: EcFoldPre | null };
 type EcLineBoth = { html: string; runs: EdRun[] };
 type EcLineVal = string | EdRun[] | EcLineBoth;
+type EcLineCache = Map<string, EcLineVal> & { names?: string[] };
 type EcLine = { o: number; n: number | null; cl: boolean; html: string | undefined; pulse: boolean; runs?: EdRun[]; text?: string };
 type EcRendered = EcLine[] & { seg?: string; cache?: Map<string, EcLineVal> | null };
 type EcLexSeg = { cls: ArrayLike<number>; names: string[] };
@@ -363,7 +362,8 @@ class Frame extends FrameState {
 /* Ed.makeFrame(el, {buffer, kind: 'card' | 'console', fontSize}) builds a frame's parts inside EL: the
    windows, the echo area, the hidden input textarea and the presence layer, with a menubar for a console
    (R9.2, R9.3). The older form makeFrame(root, parts) takes a page that already holds the parts
-   (index.html). The window tree starts with one window on BUFFER (else the current buffer).
+   (index.html); when created before boot, it gets its first window from boot. Otherwise a frame starts
+   with one window on BUFFER (else the current buffer).
    Ed.makeFrame(null, {backend, buffer, kind, theme}) makes a model frame (DT0): no page, no DOM; each redisplay
    lays the frame out on backend.size()'s cell grid and hands the result to backend.draw (display.ts). */
 function makeFrame(root: HTMLElement | null, opts?: EdMakeFrameOpts) {
@@ -373,7 +373,8 @@ function makeFrame(root: HTMLElement | null, opts?: EdMakeFrameOpts) {
   const f = new Frame(root, built ? {} : opts as Record<string, HTMLElement>);
   if (built) buildFrame(f, root, opts);
   const b = (opts.buffer && toBuffer(opts.buffer)) || E.current || E.buffers[0];
-  f.wroot = f.sel = new Window(b); f.sel.pt = b.pt;
+  if (b) f.wroot = f.sel = new Window(b);
+  else if (built || E.booted) signal('error', 'Ed.makeFrame: no buffer for the initial window');
   E.frames.push(f);
   E.headless = false;
   if (!E.frame) selectFrame(f);
@@ -589,6 +590,12 @@ function logEdit(b: EdBuffer, pos: number, del: string, ins: string) {
   const log = b.log;
   log.push({ v: ++b.ver, pos, del, ins, len: b.rope.length, o: E.editOrigin });
   if (log.length > 512 && (log.length & 127) === 0) trimLog(b);
+  // Owner offsets describe exactly one version of the text. Mode folds still follow the edit.
+  if (b._ownerFolds) {
+    b.folds = b.folds === b._ownerFolds ? [] : b.folds?.filter(f => !f.owner);
+    b._ownerFolds = undefined;
+    b._foldVer = (b._foldVer || 0) + 1;
+  }
   if (hooks.edited) hooks.edited(b);
 }
 function trimLog(b: EdBuffer) {
@@ -1761,6 +1768,9 @@ function activeMaps(b?: EdBuffer | null) {
   if (minorModes.size) out.push(...minorMaps(b));
   const mm = KM(b.mode + '-map'); if (mm) out.push(mm);
   const g = KM('global-map'); if (g) out.push(g);
+  if (b._ownerFolds && E.evil && !b.minibuf && (b.evilState === 'normal' || b.evilState === 'motion')) {
+    const f = KM('owner-fold-map'); if (f) out.push(f);
+  }
   return out;
 }
 function lookupWith(maps: EdKeymap[], seq: string) {
@@ -2106,10 +2116,16 @@ async function readChar(prompt?: string) {
 function firstLine(s?: string | null) { return (s || '').split('\n')[0]; }
 function annotateCommand(name: string) {
   const f = L.fnOrNull(intern(name)); if (!f) return '';
+  hooks.loadPrimitiveDocs?.(f);
   const keys = whereIs(intern(name));
   return (keys.length ? keys.slice(0, 2).join(', ') + '  ' : '') + firstLine(f.doc);
 }
-function annotateFunction(name: string) { const f = L.fnOrNull(intern(name)); if (!f) return L.S.macros.has(name) ? 'macro' : ''; return firstLine(f.doc); }
+function annotateFunction(name: string) {
+  const f = L.fnOrNull(intern(name));
+  if (!f) return L.S.macros.has(name) ? 'macro' : '';
+  hooks.loadPrimitiveDocs?.(f);
+  return firstLine(f.doc);
+}
 function annotateVariable(name: string) { let v: SchemeValue; try { v = L.get(name); } catch (e) { return ''; } const s = v === undefined ? '' : pr(v, true); return (s.length > 40 ? s.slice(0, 40) + '…' : s) + (L.S.gdoc.get(name) ? '  ' + firstLine(L.S.gdoc.get(name)) : ''); }
 function annotateBuffer(name: string) { const b = getBuffer(name); if (!b) return ''; return `${b.modified ? '*' : ' '}${b.readOnly ? '%' : ' '} ${String(b.rope.length).padStart(7)}  ${MODE_NAMES[b.mode] || b.mode}${b.file ? '  ' + b.file : ''}`; }
 function annotateFile(name: string) { const v = Store.get(name), f = host.files && host.files.resolve ? host.files.resolve(name) : name; const b = E.buffers.find(x => x.file === f); return (v === null ? 'new' : String(v.length).padStart(7) + ' chars') + (b ? '  (visiting)' : ''); }
@@ -2204,8 +2220,18 @@ function recordUndo(b: EdBuffer, before: EdSnap) {
   b.typeRun = 0; b.undo.push(before); b.redo = [];
   if (b.undo.length > 500) b.undo.shift();
 }
+/* Background results may target a buffer other than the one in the command/undo scope. */
+function applyBackgroundEdit(b: EdBuffer, s: number, e: number, text: string) {
+  checkRO(b);
+  const before = b !== E.current && !E.suppressUndo && !b.shared ? snap(b) : null;
+  editText(b, s, e - s, text);
+  b.modified = true;
+  if (before) { b.typeRun = 20; recordUndo(b, before); }
+}
 /* Bring the text back to its content at snapshot S, then put point at the first changed position. */
 function restoreSnap(b: EdBuffer, s: EdSnap) {
+  // Restoring the text discards owner ranges; a pending command may not redraw for some time.
+  const hadOwnerFolds = !!b._ownerFolds;
   const log = b.log, ops: EdLogEntry[] = [];
   let k = log.length - 1;
   while (k >= 0 && log[k].v > s.ver) ops.push(log[k--]);
@@ -2239,6 +2265,7 @@ function restoreSnap(b: EdBuffer, s: EdSnap) {
   b.modified = s.modified; b.pt = Math.min(i, newLen);
   b.mark = s.mark === null ? null : Math.min(s.mark, newLen);
   for (const m of b.markers) if (m.pos !== null && m.pos > newLen) m.pos = newLen;
+  if (hadOwnerFolds) scheduleRender();
 }
 /* The buffer now matches its file. Every snapshot in its history differs from the file, so undoing or redoing
    to one leaves the buffer modified, and undoing back to this state leaves it unmodified again. */
@@ -2406,23 +2433,47 @@ function lastMatch(str: string, re: RegExp, from: number, len: number, win?: num
   }
   return -1;
 }
+/* Probe around point before materializing a recently edited buffer. A far search still
+   gets the native flat-string scan and subsequent prefixes can reuse the joined text.
+   Overlap by len - 1 so a match starting at the last probed offset is complete. */
+function isearchIndex(b: EdBuffer, re: RegExp | null, needle: string, from: number, dir: number) {
+  const r = b.rope, len = needle.length;
+  // Only integer buffer offsets are chunk coordinates. Otherwise preserve the flat search's coercions.
+  const indexed = Number.isInteger(from) && from >= 0 && from <= r.length;
+  if (!re) {
+    const text = indexed ? r : b.text;
+    return dir > 0 ? text.indexOf(needle, from) : text.lastIndexOf(needle, from);
+  }
+  if (indexed && r.flat === null) {
+    const lo = dir > 0 ? from : Math.max(0, from - 2047);
+    const hi = dir > 0 ? Math.min(r.length, from + 2047) : from;
+    const sub = r.slice(lo, Math.min(r.length, hi + len));
+    const hit = dir > 0 ? re.exec(sub)?.index ?? -1 : lastMatch(sub, re, hi - lo, len);
+    if (hit >= 0) return lo + hit;
+    if (dir > 0 ? hi + len >= r.length : lo === 0) return -1;
+    from = dir > 0 ? hi + 1 : lo - 1;
+  }
+  if (dir < 0) return lastMatch(b.text, re, from, len);
+  re.lastIndex = Math.max(0, from);
+  return re.exec(b.text)?.index ?? -1;
+}
 function isearchFind(next: boolean) {
   const s = E.isearch!, b = E.current;
   if (!s.str) { s.match = null; s.failing = false; return; }
   /* Case folding with a regular expression, not by lowercasing a copy of the whole buffer. */
   const fold = s.str === s.str.toLowerCase();
-  const hay = b.text, needle = s.str;
+  const needle = s.str;
   const re = fold ? new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
   let i: number;
   if (s.dir > 0) {
     const from = s.failing && next ? 0 : next ? b.pt : (s.match ? s.match[0] : s.origin);
     if (s.failing && next) s.wrapped = true;
-    if (re) { re.lastIndex = Math.max(0, from); const m = re.exec(hay); i = m ? m.index : -1; } else i = hay.indexOf(needle, from);
+    i = isearchIndex(b, re, needle, from, 1);
     if (i >= 0) { s.match = [i, i + needle.length]; b.pt = s.match[1]; s.failing = false; } else s.failing = true;
   } else {
-    const from = s.failing && next ? hay.length : next ? (s.match ? s.match[0] - 1 : b.pt - 1) : (s.match ? s.match[0] : s.origin);
+    const from = s.failing && next ? b.rope.length : next ? (s.match ? s.match[0] - 1 : b.pt - 1) : (s.match ? s.match[0] : s.origin);
     if (s.failing && next) s.wrapped = true;
-    i = from < 0 ? -1 : re ? lastMatch(hay, re, from, needle.length) : hay.lastIndexOf(needle, from);
+    i = from < 0 ? -1 : isearchIndex(b, re, needle, from, -1);
     if (i >= 0) { s.match = [i, i + needle.length]; b.pt = i; s.failing = false; } else s.failing = true;
   }
 }
@@ -2533,7 +2584,7 @@ function spanClass(cls: string, f: number) {
   const d = (f >> 5) & 7; if (d) cn += ' d' + (d - 1);
   return cn.trim();
 }
-/* Folds: B.folds is a sorted list of {s, e} ranges that org.ts keeps, S the end of the line that stays
+/* Folds: B.folds is a sorted list of closed {s, e} ranges, S the end of the line that stays
    shown and E the end of the last hidden line. The lines that start after S and at or before E are
    not shown; the line that ends at S shows an ellipsis in their place. */
 function foldAt(folds: EdFold[], ls: number) {
@@ -2547,16 +2598,53 @@ function foldEndingAt(folds: EdFold[], le: number) {
   return null;
 }
 const foldsOf = (b: EdBuffer) => b.folds && b.folds.length ? b.folds : null;
+function clearFoldWindowCaches(b: EdBuffer, f: EdFrame | null) {
+  for (const w of leaves((f || E.implicit).wroot)) if (w.buffer === b) {
+    w._lcache = w._mcache = null;
+    if (f) f._rkey = null;
+  }
+}
+function setBufferFolds(b: EdBuffer, ranges: readonly EdFoldRange[]) {
+  if (!Array.isArray(ranges)) throw new TypeError('Expected an array of fold ranges');
+  // Read caller properties before validating: a getter can resize the input or edit the buffer.
+  const n = ranges.length;
+  if (!Number.isInteger(n) || n < 0) throw new RangeError('Expected a non-negative integer fold array length');
+  if (n === 0 && !b._ownerFolds && !foldsOf(b)) return;
+  const folds = new Array<EdFold>(n);
+  for (let i = 0; i < n; i++) {
+    const { s, e } = ranges[i];
+    folds[i] = { s, e, owner: true };
+  }
+  const r = b.rope;
+  let prev = -1;
+  for (let i = 0; i < n; i++) {
+    const { s, e } = folds[i];
+    if (!Number.isInteger(s) || !Number.isInteger(e) || s <= prev || e <= s || e >= r.length ||
+        r.charCodeAt(s) !== 10 || r.charCodeAt(e) !== 10)
+      throw new RangeError(`Invalid fold at index ${i}: expected ordered, disjoint newline offsets`);
+    prev = e;
+  }
+  b.folds = folds;
+  b._ownerFolds = folds.length ? folds : undefined;
+  b._foldVer = (b._foldVer || 0) + 1;
+  b._cycle = b._gcycle = null;
+  clearFoldWindowCaches(b, null);
+  for (const f of E.frames) clearFoldWindowCaches(b, f);
+  scheduleRender();
+}
+function getBufferFolds(b: EdBuffer): EdFoldRange[] {
+  return b.folds ? b.folds.map(({ s, e }) => ({ s, e })) : [];
+}
 /* Lines hidden by F, counted once: an edit inside a fold removes it and one before it shifts it. */
 function foldLines(b: EdBuffer, f: EdFold) { if (f.n === undefined) f.n = lineNoB(b, f.e) - lineNoB(b, f.s); return f.n; }
-/* Hidden lines before each fold, cumulative, so a shown line number is a binary search away. org.ts keeps
-   the folds sorted and bumps b._foldVer when the list changes; an edit before a fold only shifts it. */
+/* Hidden lines before each fold, cumulative, so a shown line number is a binary search away.
+   Changing the closed list bumps _foldVer; an edit before a mode fold only shifts it. */
 function foldPrefix(b: EdBuffer, F: EdFold[]) {
-  let c = (b as EcFoldBuffer)._foldPre;
+  let c = b._foldPre;
   if (!c || c.ver !== b._foldVer || c.n !== F.length) {
     const pre = new Int32Array(F.length + 1);
     for (let i = 0; i < F.length; i++) pre[i + 1] = pre[i] + foldLines(b, F[i]);
-    c = (b as EcFoldBuffer)._foldPre = { ver: b._foldVer, n: F.length, pre };
+    c = b._foldPre = { ver: b._foldVer, n: F.length, pre };
   }
   return c.pre;
 }
@@ -2578,6 +2666,13 @@ function vLineStart(b: EdBuffer, n: number) {
   return lineStartB(b, n + pre[lo]);
 }
 function vLineCount(b: EdBuffer) { const F = foldsOf(b); if (!F) return lineCountB(b); return lineCountB(b) - foldPrefix(b, F)[F.length]; }
+const BYTE_CLASS_COUNT = 256;
+// Compare by index: array iteration methods such as every() skip sparse slots.
+function sameClassNames(a: string[], b: string[]) {
+  const n = Math.min(BYTE_CLASS_COUNT, Math.max(a.length, b.length));
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 /* Render the lines of B from the line at O.from, at most O.count lines (every line when o.lines is
    false: the minibuffer). Span offsets are relative to the line start, so an edit changes only the
    lines it touches. Returns [{o, n, cl, html}], or one HTML string without lines.
@@ -2628,10 +2723,18 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
   const out: EcRendered = [];
   const wantRuns = !!o.runs, wantHtml = o.html !== false || !wantRuns;
   let R: EdRun[] | null = null;
-  const cache = (lines || wantRuns) && !o.avy ? o.cache || null : null, next = (lines || wantRuns) && !o.avy ? new Map<string, EcLineVal>() : null;
-  /* The cache key also names the class table (a mode's own lexer numbers its classes differently) and
-     the fold ellipsis, which change a line's html without changing its text or keys. */
-  const ckPre = (o.active ? 1 : 0) + '|' + (o.cursorClass || '') + '|' + (ext ? 'x' : '') + '|' + ell + '|' + (wantRuns ? 'R' + (wantHtml ? 'H' : '') + '|' : '');
+  // Absolute HTML offsets and lexer IDs wider than the packed byte are not in the row key.
+  const cacheable = (lines || !wantHtml) && !o.avy && (!ext || ecls instanceof Uint8Array || ecls instanceof Uint8ClampedArray);
+  const next: EcLineCache | null = cacheable ? new Map() : null;
+  let cache: EcLineCache | null = next ? o.cache || null : null;
+  if (next && ext) {
+    const prev = cache?.names;
+    if (prev && sameClassNames(prev, names)) next.names = prev;
+    else { next.names = names.slice(0, BYTE_CLASS_COUNT); cache = null; }
+  }
+  const cursorClass = o.cursorClass || '';
+  const ckPre = next ? `${o.active ? 1 : 0}|${cursorClass.length}:${cursorClass}|${ext ? 'x' : ''}|${ellT.length}:${ellT}|`
+    + (wantRuns ? (wantHtml ? 'RH|' : 'R|') : '') : '';
   let ln = lines ? lineNoB(b, ls) : 1, made = 0, vis = '';
   for (; ls <= n && made < count; ln++, made++) {
     const le = eolS(ls);
@@ -2671,7 +2774,7 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
         const ch = t.charAt(k), atEnd = k === le;
         const kc = atEnd ? '' : cls ? CLS_NAMES[cls[k]] : ecls ? names[ecls[k - from]] || '' : '';
         const fk = flags[k - from] || 0;
-        const ccls = `cur ${o.cursorClass || ''}${o.active ? '' : ' ghost'}${kc ? ' ' + kc : ''}${fk & FLAG.REGION ? ' rg' : ''}${fk & FLAG.PAREN ? ' pm' : ''}`;
+        const ccls = `cur ${cursorClass}${o.active ? '' : ' ghost'}${kc ? ' ' + kc : ''}${fk & FLAG.REGION ? ' rg' : ''}${fk & FLAG.PAREN ? ' pm' : ''}`;
         if (R) R.push({ s: k - ls, e: atEnd ? k - ls : k - ls + 1, cls: ccls, k: 'cur' });
         if (wantHtml) html += `<span class="${ccls}" data-o="${k - rel}" data-len="${atEnd ? 0 : 1}">${atEnd ? ' ' : esc(ch)}</span>`;
         start = atEnd ? k : k + 1;
@@ -2698,8 +2801,23 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
     ls = le >= n ? n + 1 : le + 1;
     if (folds && ls <= n) { const f = foldAt(folds, ls); if (f) { ls = f.e + 1; if (ls > n) ls = n + 1; else ln = lineNoB(b, ls) - 1; } }
   }
+  if (b._ownerFolds && folds) completeOwnerIndicators(out, folds, from, to, pt, o.avy, ell, ellT);
   if (lines || wantRuns) { out.seg = folds ? vis : seg; out.cache = next; return out; }
   return out.map(x => x.html).join('\n');
+}
+/* The native renderer gives the heading newline to point or an Avy label instead of the ellipsis.
+   Only those offsets need an extra indicator. Leave the native cached HTML and runs untouched. */
+function completeOwnerIndicators(out: EcRendered, folds: EdFold[], from: number, to: number, pt: number,
+                                 avy: EcRenderOpts['avy'], html: string, text: string) {
+  function add(p: number) {
+    if (p < from || p >= to || !foldEndingAt(folds, p)?.owner) return;
+    // Closed folds are disjoint: a heading newline in the rendered interval belongs to a visible row.
+    const line = out.findLast(row => row.o <= p)!;
+    if (line.html !== undefined) line.html += html;
+    if (line.runs) line.runs = line.runs.concat({ s: p - line.o, e: p - line.o, cls: 'oe', k: 'ell', t: text });
+  }
+  add(pt);
+  if (avy) for (const p of avy.keys()) if (p !== pt) add(p);
 }
 function syncLines(view: EcView, lines: EcLine[]) {
   const kids = view.children as HTMLCollectionOf<EcLineEl>;
@@ -2869,6 +2987,7 @@ function scrollStart(w: EdWindow, b: EdBuffer, ptLine: number, rows: number, sel
   w.start = bol(b.rope, w.start);
   let startLine = vLineNo(b, w.start);
   const rc = selected ? E.recenter : null;
+  if (hooks.keepWindowStart?.(w, selected)) return startLine;
   if (rc === 'top') startLine = ptLine;
   else if (rc === 'bottom') startLine = Math.max(1, ptLine - rows + 1);
   else if (rc) startLine = Math.max(1, ptLine - Math.floor(rows / 2));
@@ -3023,7 +3142,11 @@ function render() {
 }
 function frameKey(f: EdFrame) {
   let k = (f.mini ? 'm' : '') + f.echo + '|' + f.miniFlash + '|' + E.metricsGen + '|' + E.sizeGen + '|' + (hooks.statusKey ? hooks.statusKey() : '') + (f.backend ? '|' + f.focused + ':' + f.theme + ':' + JSON.stringify(f.backend.size()) : '');
-  for (const w of leaves(f.wroot)) { const b = w.buffer; k += `|${w.id}:${b.id}:${b.ver}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`; }
+  for (const w of leaves(f.wroot)) {
+    const b = w.buffer;
+    k += `|${w.id}:${b.id}:${b.ver}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
+    if (b._ownerFolds) k += ':f' + b._foldVer;
+  }
   return k;
 }
 function renderFrame(f: EdFrame) {
@@ -3125,6 +3248,8 @@ ${parenDepths}`;
 globalThis.Ed = {
   E, hooks, host, Frame, FrameState, makeFrame, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   Marker, shiftMarkers, editText, applyOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
+  setBufferFolds, getBufferFolds,
+  applyBackgroundEdit,
   localized, localize, makeLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   insertText, deleteText, replaceText, spanOf, changedSince, forgetLog, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, stringAt, inStringAt, inCommentAt, escapingAt, upListForward, downList, backwardDownList,

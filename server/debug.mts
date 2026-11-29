@@ -358,6 +358,21 @@ export class Debugger {
     out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     return out;
   }
+  /* Frame stubs need only explicitly server-only JS primitives, not source locations. */
+  private *serverPrimitives(): IterableIterator<[string, SchemeValue]> {
+    for (const [name, box] of this.S.globals) {
+      const f = box.value;
+      if (name !== '%image-server?' && typeof f === 'function' && !f.scope && f.where === 'server' &&
+          (typeof f.params === 'string' || f.defAt)) yield [name, f];
+    }
+  }
+  primitiveStubs(): [string, string][] {
+    return Array.from(this.serverPrimitives(), ([name, f]): [string, string] => [name, typeof f.params === 'string' ? f.params : ''])
+      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  }
+  primitiveDocs(): [string, string][] {
+    return Array.from(this.serverPrimitives(), ([name, f]) => [name, f.doc ? String(f.doc).split('\n')[0] : '']);
+  }
 }
 
 /* ---------- the module ---------- */
@@ -433,6 +448,7 @@ export async function install(server: Server): Promise<void> {
   server.defineCommand('definition-of', (client, args) => { if (typeof args[0] !== 'string') throw new ProtoError('bad_request', 'find-definition needs a name'); const r = dbg.findDefinition(args[0]); return r ? { value: r, msg: r.file ? `${args[0]} is defined at ${r.file}:${r.line}` : `${args[0]} is a ${r.kind} without a recorded location` } : { value: null, msg: `No definition found for ${args[0]}` }; });
   server.defineCommand('room-info', () => { const r = dbg.room(); return { value: r, msg: `Heap ${r.heapUsedMiB} of ${r.heapTotalMiB} MiB, RSS ${r.rssMiB} MiB; ${r.buffers} buffers, ${r.chars} chars; journals ${Math.round(r.journalBytes / 1024)} KiB; ${r.threads} threads, ${r.clients} clients` }; });
   server.defineCommand('primitives', () => ({ value: dbg.registry() }));
+  server.defineCommand('primitive-docs', () => ({ value: dbg.primitiveDocs() }));
   server.defineCommand = define;
   server.statusProviders.push(() => ({ debugger: dbg.sessions.size }));
 

@@ -17,7 +17,6 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -196,20 +195,7 @@ fn launch(program: &str, arg: OsString) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: only async-signal-safe calls (setsid, signal, close_range), as between fork and exec they must be.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // Edwin ignores SIGPIPE, and an ignored signal stays ignored across exec.
-            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-            if libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as i32) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    crate::sys::configure_child_session(&mut cmd, false);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Cannot run {program}: {}", os_msg(&e)))?;

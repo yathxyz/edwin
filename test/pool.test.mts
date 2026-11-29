@@ -8,8 +8,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { startEdwin, createHost } from './headless.mts';
+import { startEdwin, createHost, coreSource, FILES } from './headless.mts';
 import type { Edwin } from './headless.mts';
 import { createRequire } from 'node:module';
 
@@ -43,15 +44,16 @@ test('the thread count is min(6, CPUs - 1), at least 1 (R4.47)', () => {
   assert.equal(ed.eval('thread-pool-size'), workerCount());
 });
 
-test('the host runs the pool from a file: threads boot and run Scheme', async () => {
+test('only demand boots an isolate; its Scheme base is available on the first job', async () => {
   assert.equal(ed.host.workers, true);
   assert.equal(P.ok, true);
-  assert.equal(await P.ready, true);
-  assert.ok(P.alive >= 1);
-  assert.equal(P.stats().scheme, 'yes');
-  assert.equal(P.scheme, true);
+  await sleep(40);
+  assert.equal(P.alive, 0);
+  const first = await ed.eval(`(thread-run (lambda () (list #\\λ (+ 9007199254740992 1) (vector 'name "💡"))))`);
+  assert.equal(ed.L.write(first), '(#\\λ 9007199254740993 #(name "💡"))');
+  assert.equal(P.alive, 1);
   assert.equal(ed.eval('(thread-pool-ok?)'), true);
-  assert.ok(ed.eval('(thread-count)') >= 1);
+  assert.equal(ed.eval('(thread-count)'), 1);
 });
 
 test('the flags in effect: code generation from strings is off when the suite asks for it (R14.11)', () => {
@@ -125,6 +127,39 @@ test('closure conversion ships free variables; (future ...) and thread-eval work
   assert.equal(ed.eval('got'), 10);
 });
 
+test('a self-recursive global procedure ships by value as by name; a closure over local state still ships its copy', async () => {
+  ed.eval('(define (pfib n) (if (< n 2) n (+ (pfib (- n 1)) (pfib (- n 2)))))');
+  assert.equal(await ed.eval('(thread-run pfib 15)'), 610);
+  assert.equal(await ed.eval("(thread-run 'pfib 15)"), 610);
+  assert.equal(ed.L.write(await ed.eval("(parallel-map pfib '(10 11 12) 1)")), '(55 89 144)');
+  assert.equal(await ed.eval('(let ((f pfib)) (thread-run (lambda () (f 12))))'), 144);
+  /* A global bound to a closure over a let: global converts that definition itself (no (define g g)). */
+  ed.eval('(define pcount (let ((n 41)) (lambda () (set! n (+ n 1)) n)))');
+  assert.equal(await ed.eval('(thread-run pcount)'), 42);
+  assert.equal(await ed.eval('(thread-run (lambda () (pcount)))'), 42);
+  assert.equal(ed.eval('(pcount)'), 42, 'the thread changed its copy of n, not the main thread\'s');
+  /* A closure capturing such a global goes again with every job, bound to that job's fresh copy (Codex, PR #5). */
+  ed.eval('(define pwrapped (let ((f pcount)) (lambda () (f))))');
+  const k = await ed.eval('(thread-run (lambda () (thread-id)))');
+  for (let i = 0; i < 3; i++) assert.equal(await ed.eval(`(thread-run pwrapped :worker ${k})`), 43, 'each job sees n as the main thread has it');
+});
+
+test('future-wait on the main thread: the value of a settled future, cannot-block while it runs', async () => {
+  const f = ed.eval('(define fw (thread-run (lambda () (* 6 7)))) fw');
+  await f;
+  assert.equal(ed.eval('(future-wait fw)'), 42);
+  assert.throws(() => ed.eval('(future-wait (thread-run (lambda () (car 1))))'), (e: Condition) => e.kind === 'cannot-block');
+  const g = ed.eval('(define fbad (thread-run (lambda () (car 1)))) fbad');
+  await pr(g).catch(() => {});
+  assert.throws(() => ed.eval('(future-wait fbad)'), (e: Condition) => e.kind !== 'cannot-block');
+});
+
+test('(thread-id) is the pool index in a thread and #f on the main thread', async () => {
+  assert.equal(ed.eval('(thread-id)'), false);
+  const k = await ed.eval('(thread-run (lambda () (thread-id)))');
+  assert.ok(Number.isInteger(k) && k >= 0 && k < P.size);
+});
+
 test('parallel-map over a list, in order, and parallel-filter', async () => {
   assert.equal(ed.L.write(await ed.eval("(parallel-map (lambda (x) (* x x)) '(1 2 3 4 5 6 7 8 9 10) 2)")), '(1 4 9 16 25 36 49 64 81 100)');
   assert.equal(ed.L.write(await ed.eval("(parallel-filter odd? '(1 2 3 4 5 6 7))")), '(1 3 5 7)');
@@ -150,6 +185,81 @@ test('a shared buffer (edwind\'s string id) reports its version under that id', 
   assert.equal(ed.eval('(eq? (car (car (future-versions f3s))) (current-buffer))'), true);
 });
 
+test('workers read the captured UTF-16 revision, while proposals require the live revision', async () => {
+  const text = '🦉\ud800tail\n' + 'text\n'.repeat(14000);
+  const b = await fresh(text);
+  ed.eval('(define old-text (buffer-snapshot))');
+  const old = ed.eval('(thread-run (lambda (s) (list (snapshot-length s) (snapshot-char-code s 3) (snapshot-string s))) old-text)');
+  ed.Ed.insertText(b, '!');
+  const [length, unit, value] = ed.L.S.arr(await old);
+  assert.equal(length, text.length);
+  assert.equal(unit, 0xd800);
+  assert.equal(value, text);
+  assert.equal(ed.eval('(apply-buffer-edit-proposal! old-text 1 2 "wrong")'), false);
+  assert.equal(b.text, '!' + text);
+  const other = await fresh('other');
+  const name = ed.L.write(b.name);
+  assert.equal(ed.eval(`(apply-buffer-edit-proposal! (buffer-snapshot (get-buffer ${name})) 1 2 "?")`), true);
+  assert.equal(b.text, '?' + text);
+  assert.equal(other.text, 'other');
+  ed.Ed.undoStep(b);
+  assert.equal(b.text, '!' + text);
+});
+
+test('an encoded snapshot cannot mutate the captured text without an edit', async () => {
+  const b = await fresh('a'.repeat(65536));
+  const snapshot = ed.eval('(define wire-snapshot (buffer-snapshot)) wire-snapshot');
+  const revision = b.ver;
+  const encoded = P._codec.encode(snapshot);
+  if (ArrayBuffer.isView(encoded.data)) (encoded.data as Uint16Array)[0] = 90;
+  encoded.data = 'X';
+  assert.equal(await ed.eval('(future (snapshot-char-code wire-snapshot 1))'), 97);
+  assert.equal(b.ver, revision);
+});
+
+test('closing a channel notifies all receivers even when an inline listener throws', () => {
+  ed.eval('(define close-ch (make-channel))');
+  const first = ed.eval('(channel-receive close-ch)');
+  const second = ed.eval('(channel-receive close-ch)');
+  first.then(() => { throw new Error('broken listener'); }, assert.fail);
+  let notified = false;
+  first.then(() => { notified = true; }, assert.fail);
+  ed.eval('(channel-close! close-ch)');
+  assert.equal(notified, true);
+  assert.equal(second.settled, true);
+  assert.equal(second.value, ed.L.S.EOF);
+});
+
+test('pending receives are bounded and cancellation frees capacity', () => {
+  ed.eval('(define waiting-ch (make-channel 1)) (define waits (map (lambda (n) (channel-receive waiting-ch)) (iota 64)))');
+  assert.throws(() => ed.eval('(channel-receive waiting-ch)'), (e: Condition) => e.kind === 'channel-full');
+  assert.equal(ed.eval('(future-cancel (car waits))'), true);
+  const last = ed.eval('(channel-receive waiting-ch)');
+  ed.eval('(channel-close! waiting-ch)');
+  assert.equal(last.value, ed.L.S.EOF);
+});
+
+test('redisplay lex labels its result with the revision read after queuing', async () => {
+  const saved = P.size;
+  P.size = 1;
+  const b = await fresh('(define (f) #t)\n');
+  const occupying = ed.eval('(thread-run (lambda () (let spin () (spin))) :worker 0)');
+  const cancelled = assert.rejects(pr(occupying), (e: Condition) => e.kind === 'thread-cancelled');
+  try {
+    await until(() => P.stats().busy.includes(0));
+    assert.equal(P.lexAsync(b), true);
+    ed.Ed.insertText(b, '; comment\n');
+    occupying.job.promise.cancel({ hard: true });
+    await cancelled;
+    await until(() => !b._lexBusy);
+    assert.equal(b._lv, b.ver);
+    assert.deepEqual(b._lc, ed.Ed.markDocstrings(b.text, ed.Ed.lex(b.text)));
+  } finally {
+    occupying.job.promise.cancel({ hard: true });
+    P.size = saved;
+  }
+});
+
 test('define-threaded and thread-broadcast define in every thread; output lands in *Messages*', async () => {
   ed.eval('(define-threaded (sq x) (* x x))');
   assert.equal(await ed.eval('(thread-run (lambda () (sq 7)))'), 49);
@@ -157,6 +267,62 @@ test('define-threaded and thread-broadcast define in every thread; output lands 
   assert.equal(await ed.eval('(thread-run (lambda () (+ bc 1)))'), 12);
   await ed.eval('(thread-run (lambda () (display "from-a-thread") 1))');
   assert.match(ed.Ed.getBuffer('*Messages*').text, /\[thread \d+\] from-a-thread/);
+});
+test('worker threads start once and touch/join re-signal the worker failure', async () => {
+  ed.eval('(define wt (make-worker-thread (lambda () (error "worker boom" 17))))');
+  assert.throws(() => ed.eval('(worker-thread-join! wt)'), (e: Condition) => e.kind === 'control-error');
+  ed.eval('(worker-thread-start! wt)');
+  assert.throws(() => ed.eval('(worker-thread-start! wt)'), (e: Condition) => e.kind === 'control-error');
+  await assert.rejects(pr(ed.eval('(worker-thread-future wt)')), /worker boom/);
+  assert.equal(ed.eval('(guard (e (#t (error-kind e))) (worker-thread-join! wt))').name, 'error');
+  assert.equal(ed.eval('(guard (e (#t (error-kind e))) (touch (worker-thread-future wt)))').name, 'error');
+  assert.equal(ed.eval('(worker-thread-cancel! wt)'), false);
+  assert.equal(ed.L.write(await ed.eval("(pmap (lambda (x) (+ x 1)) '(3 1 2) 1)")), '(4 2 3)');
+});
+
+test('channels copy data, order queued messages, and remove a cancelled receive', async () => {
+  const work = ed.eval(`
+    (define ch (make-channel 2))
+    (define abandoned (channel-receive ch))
+    (future-cancel abandoned)
+    (define first-msg (channel-receive ch))
+    (thread-run (lambda (out)
+      (let ((value (vector 'first)))
+        (channel-send! out value)
+        (vector-set! value 0 'second)
+        (channel-send! out value))) ch)`);
+  await assert.rejects(pr(ed.eval('abandoned')), (e: Condition) => e.kind === 'thread-cancelled');
+  assert.equal(ed.L.write(await ed.eval('first-msg')), '#(first)');
+  await work;
+  ed.eval('(channel-close! ch)');
+  assert.equal(ed.L.write(await ed.eval('(channel-receive ch)')), '#(second)');
+  assert.equal(ed.eval('(eof-object? (touch (channel-receive ch)))'), true);
+  assert.throws(() => ed.eval('(channel-send! ch 1)'), (e: Condition) => e.kind === 'channel-closed');
+});
+
+test('channel overflow wins over an already-posted worker completion', async () => {
+  const work = ed.eval(`
+    (define small-ch (make-channel 1))
+    (thread-run (lambda (out) (channel-send! out 1) (channel-send! out 2) 3) small-ch)`);
+  await assert.rejects(pr(work), (e: Condition) => e.kind === 'channel-full');
+  assert.equal(ed.eval('(touch (channel-receive small-ch))'), 1);
+  assert.equal(await ed.eval('(future 42)'), 42);
+});
+
+test('cancellation after the worker has executed Scheme cannot deliver a result', async () => {
+  const work = ed.eval(`
+    (define started-ch (make-channel))
+    (define observed (channel-receive started-ch))
+    (define wt-run (make-worker-thread (lambda ()
+      (channel-send! started-ch 'started)
+      (let loop () (loop)))))
+    (worker-thread-start! wt-run)
+    (worker-thread-future wt-run)`);
+  assert.equal((await ed.eval('observed')).name, 'started');
+  assert.equal(ed.eval('(worker-thread-cancel! wt-run)'), true);
+  await assert.rejects(pr(work), (e: Condition) => e.kind === 'thread-cancelled');
+  assert.equal(ed.eval('(worker-thread-cancel! wt-run)'), false);
+  assert.equal(await ed.eval('(future 17)'), 17);
 });
 
 test('an error on a thread comes back as the condition, with its kind', async () => {
@@ -178,7 +344,7 @@ test('define: an exported name is accepted, a LOCAL_ONLY name runs on the main t
   await assert.rejects(P.run('no-such-job', {}), /no such job/);
 });
 
-test('a thread that dies is replaced: its job fails with thread-died, the slot comes back and runs again', async () => {
+test('a killed thread fails its job; the next request can start a replacement', async () => {
   await P.ready;
   const s = P._slots.find((s: Edwin) => s && s.ready && !s.busy);
   assert.ok(s, 'a ready slot');
@@ -187,7 +353,7 @@ test('a thread that dies is replaced: its job fails with thread-died, the slot c
   await until(() => P.stats().busy.includes(k));
   s.w.thread.terminate();   /* the thread under the slot, as a crash of the thread would */
   await assert.rejects(pr(f), (e: Condition) => e.kind === 'thread-died');
-  await until(() => P._slots[k] && P._slots[k].ready);
+  assert.equal(P._slots[k].w, null);
   assert.equal(P.stats().crashes, crashes + 1);
   assert.equal(P._slots[k].dead, false);
   assert.equal(await ed.eval(`(thread-run (lambda () (* 6 7)) :worker ${k})`), 42);
@@ -246,4 +412,57 @@ test('createHost: the worker switch, the job table and the thread factory are th
   assert.ok(h.jobs!.fns.has('words'));
   assert.ok(h.jobs!.localOnly.has('subst'));
   assert.equal(h.workerCount, workerCount());
+});
+
+test('idle retirement keeps Scheme state on the slot, but releases a cache-only worker', { timeout: 5000 }, async t => {
+  const size = P.size, stateful = size, cacheOnly = size + 1;
+  P.setSize(size + 2);
+  t.after(() => P.setSize(size));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await ed.eval(`(thread-eval '(define idle-private-value 42) :worker ${stateful})`);
+  const grep = { args: { source: 'test', flags: 'g', max: 10 }, worker: cacheOnly };
+  assert.equal((await P.map('grep', [{ text: 'test' }], grep))[0].hits[0], 0);
+  t.mock.timers.tick(30000);
+  assert.ok(!P._slots[cacheOnly].ready, 'an idle cache-only worker was retired');
+  assert.equal(await ed.eval(`(thread-eval '(+ idle-private-value 0) :worker ${stateful})`), 42);
+
+  ed.eval('(define-thread-local idle-thread-id (thread-id))');
+  await P.map('grep', [{ text: 'test' }], grep);
+  t.mock.timers.tick(30000);
+  assert.ok(P._slots[cacheOnly].ready, 'a new Scheme worker initializes the thread-local even before its first Scheme job');
+  assert.equal(await ed.eval(`(thread-eval '(+ idle-thread-id 0) :worker ${cacheOnly})`), cacheOnly);
+});
+
+test('the warm worker can still run Scheme when a lower slot is JS-only', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const host = createHost(), make = host.makeWorker;
+  host.workerCount = 2;
+  host.makeWorker = data => {
+    const options = data as { k: number; withScheme: boolean };
+    return make(options.k === 0 ? { ...options, withScheme: false } : options);
+  };
+  const ctx = vm.createContext({ console, performance, queueMicrotask, setTimeout, clearTimeout, EdHost: host });
+  for (const file of FILES) {
+    const { text, filename } = coreSource(file);
+    vm.runInContext(text, ctx, { filename });
+  }
+  const { Ed, EdPool: pool, L } = ctx;
+  t.after(() => pool._fail());
+  Ed.boot({ host });
+  for (const worker of [0, 1]) {
+    await pool.map('grep', [{ text: 'test' }], { args: { source: 'test', flags: 'g', max: 10 }, worker });
+  }
+  await assert.rejects(pr(L.evalText('(thread-run (lambda () 0) :worker 0)')), (e: Condition) => e.kind === 'no-worker');
+  assert.equal(pool.alive, 2);
+  t.mock.timers.tick(30000);
+  assert.equal(pool.alive, 1);
+  assert.equal(L.evalText('(thread-pool-ok?)'), true, 'the sole warm worker still supports Scheme');
+  const result = L.evalText(`
+    (define out (make-channel 1))
+    (define reply (channel-receive out))
+    (define worker (make-worker-thread
+      (lambda () (channel-send! out (thread-id)) (+ 40 2))))
+    (worker-thread-start! worker)
+    (futures-all (list reply (worker-thread-future worker)))`);
+  assert.equal(L.write(await result), '(1 42)');
 });

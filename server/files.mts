@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 
+const windows = process.platform === 'win32';
+
 export const BIG = 32 * 1024 * 1024;
 
 /* The codes a FileError carries; each is an error code of the protocol (§7.8). */
@@ -20,9 +22,9 @@ const decoder = new TextDecoder('utf-8', { fatal: true });
 /* Read a text file: {text, eol, big, stat}. text has \n inside (R8.10). Not UTF-8 → FileError not_text.
    Over 32 MiB → big: true, read anyway (the buffer opens read-only, R6.24). Missing → FileError no_buffer. */
 export interface TextFile { text: string; eol: Eol; big: boolean; stat: fs.Stats; bytes: number }
-export function readText(real: string): TextFile {
+export function readText(real: string, fd?: number): TextFile {
   let bytes: Buffer, stat: fs.Stats;
-  try { stat = fs.statSync(real); bytes = fs.readFileSync(real); }
+  try { stat = fd === undefined ? fs.statSync(real) : fs.fstatSync(fd); bytes = fs.readFileSync(fd ?? real); }
   catch (e) { throw new FileError(e.code === 'ENOENT' ? 'no_buffer' : 'refused_path', `${real}: ${e.code}`); }
   let text: string;
   try { text = decoder.decode(bytes); } catch (e) { throw new FileError('not_text', `${real}: not UTF-8 text`); }
@@ -40,9 +42,10 @@ export function encodeText(text: string, eol: Eol, trailingNewline: boolean): st
   return t;
 }
 
-/* Write TEXT to REAL atomically (R8.7): temp file in the same directory, fsync, mode bits of the existing
-   file (new files 0600), rename, fsync of the directory. Returns the bytes written and their hash (of the
-   text as the buffer holds it). Throws the fs error (ENOSPC among them) with nothing half-written. */
+/* Write TEXT to REAL atomically (R8.7): fsync a temp file in the same directory, then rename.
+   Preserve Unix mode bits (new files 0600) and fsync the directory on Unix; on Windows the
+   temp file inherits the directory's ACL. Returns bytes written and a hash of the buffer text.
+   Throws the fs error (ENOSPC among them) with nothing half-written. */
 export interface Saved { bytes: number; stat: fs.Stats; hash: string; trailing: boolean }
 export function saveAtomic(real: string, text: string, { eol = 'lf' }: { eol?: Eol } = {}): Saved {
   const dir = path.dirname(real);
@@ -64,7 +67,7 @@ export function saveAtomic(real: string, text: string, { eol = 'lf' }: { eol?: E
     if (process.env.EDWIND_FAULT === 'enospc-save') { fs.writeSync(fd, buf, 0, buf.length >> 1); throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); }
     while (off < buf.length) off += fs.writeSync(fd, buf, off, buf.length - off);
     fs.fsyncSync(fd);
-    if (existing) fs.fchmodSync(fd, existing.mode & 0o7777);
+    if (existing && !windows) fs.fchmodSync(fd, existing.mode & 0o7777);
   } catch (e) {
     try { fs.closeSync(fd); } catch (x) { /* already closed */ }
     try { fs.unlinkSync(tmp); } catch (x) { /* nothing to remove */ }
@@ -78,13 +81,14 @@ export function saveAtomic(real: string, text: string, { eol = 'lf' }: { eol?: E
 }
 
 export function fsyncDir(dir: string): void {
+  if (windows) return; // Node cannot open a Windows directory for fsync.
   let fd: number;
   try { fd = fs.openSync(dir, 'r'); } catch (e) { return; }
   try { fs.fsyncSync(fd); } catch (e) { /* some filesystems refuse; the rename is still durable enough */ } finally { fs.closeSync(fd); }
 }
 
-/* Write a whole file atomically with mode 0600 (state files: index, snapshots, saved copies). */
-export function writeAtomic(real: string, data: string | Buffer): void {
+/* Write a whole state file atomically (Unix mode 0600; inherited access rules on Windows). */
+export function writeAtomic(real: string, data: string | Buffer, durableDir = false): void {
   const dir = path.dirname(real);
   const tmp = path.join(dir, `.${path.basename(real)}.${process.pid}-${randomBytes(4).toString('hex')}~`);
   const fd = fs.openSync(tmp, 'wx', 0o600);
@@ -95,7 +99,11 @@ export function writeAtomic(real: string, data: string | Buffer): void {
   } catch (e) { try { fs.closeSync(fd); } catch (x) { /* closed */ } try { fs.unlinkSync(tmp); } catch (x) { /* gone */ } throw e; }
   fs.closeSync(fd);
   try { fs.renameSync(tmp, real); } catch (e) { try { fs.unlinkSync(tmp); } catch (x) { /* gone */ } throw e; }
-  fsyncDir(dir);
+  if (!durableDir) fsyncDir(dir);
+  else {
+    const dirFd = fs.openSync(dir, 'r');
+    try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+  }
 }
 
 /* The disk state edwind remembers per file (R8.15, the stat sweep). */

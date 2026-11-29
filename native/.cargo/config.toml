@@ -1,0 +1,4 @@
+# The prebuilt rusty_v8 MSVC archive uses the release static CRT (LIBCMT, /MT).
+# Build natively without --target so the snapshot generator gets these flags too.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

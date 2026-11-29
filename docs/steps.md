@@ -8,7 +8,9 @@ the `crates/`, `web/`, `tests/`, `docs/DESIGN.md`, `nix/module.nix` and `nix/vm.
 The E0 gate of the edwind spec (§17) passes: `edwin-scheme`, `edwin-headless` with no stubs, and the other checks.
 
 - **Host layer and boot (R4.1, R4.11, R9.1).** `index.html` loads `host-browser.js` (stripped from `host-browser.ts`) first and calls
-  `Ed.boot({host, frame})` after all 13 files. Under Node, `require('./src/host-node.cts')` gives `createHost` and
+  `Ed.boot({host, frame})` once the core scripts and Scheme sources have loaded. Boot installs the first window
+  on `*scratch*` in the page's existing frame and keeps its input focused if it already was. Passing a destroyed
+  frame is rejected without consuming the one boot. Under Node, `require('./src/host-node.cts')` gives `createHost` and
   `loadEdwin`; then `Ed.boot({host})`. Boot loads `emacs`, `evil`, `org`, `ai`, `init`, then the user's
   `~/.config/edwin/init.scm` when the host has one. Each shipped file is a feature, so `(require 'org)` does not load it again.
 - **Frames (R9.2, headless part).** Page elements are parts of a frame made by `Ed.makeFrame(root, parts)` and read
@@ -48,27 +50,28 @@ the files on disk. `crates/wb-cli` is `wb buf`, `wb eval`, `wb edit` and `wb rep
 `services.workbench.edit.*` and `workbench-edit.service`; `nix/checks.nix` has `edwin-ot`, `edit-conformance`,
 `edit-crash` (about thirteen minutes: 1,000 kills) and `edit-disk`; `nix/vm.nix` step 10 covers R16.18's E1 part.
 
-Layout of `server/`: `main.mts` (config, start, listen, `--check`, `--export`, evaluation, the E1 server
-commands), `session.mts` (one client: §7 messages), `sequencer.mts` (rebase, apply, journal, ack, replay, undo),
+Layout of `server/`: `launch.mts` (CLI and signal relay), `main.mts` (config, start, listen, `--check`,
+`--export`, evaluation, the E1 server commands), `session.mts` (one client: §7 messages), `sequencer.mts`
+(rebase, apply, journal, ack, replay, undo),
 `buffers.mts` (open, save, revert, disk changes, compaction, index), `journal.mts` (group commit, snapshots, the
 image log), `files.mts` (text files, CRLF, atomic save), `paths.mts` (ids and the file authority of R14.8),
 `watch.mts` (inotify, the line-then-character diff, the three-way merge), `proto.mts` (constants and field
 checks). `src/ot.ts` is the OT library both ends share; `test/edit-client.mts` is the test client.
 
-Running edwind by hand: `edwind --config edit.json` where `edit.json` has at least `notesDir` (see
-`loadConfig` in `main.mts` for the fields of R15.4); the socket's directory must be yours and 0700.
+Running edwind by hand: `edwind --config edit.json` (see `loadConfig` in `main.mts` for the fields of
+R15.4). On Unix, `notesDir` is required and the socket's directory must be yours and 0700.
 
 Choices E1 made where the spec left one open, and where it had to deviate:
 - **No `--permission` (R14.12).** Node 22 and 24 disable `fsync` and `fdatasync` under the permission model, and the
   journal and atomic save need both (R8.3, R8.7). `bin/edwind` runs with `--disallow-code-generation-from-strings`
   and `--max-old-space-size` (the intrinsics lockdown is in-process, next item); `main.mts` replaces every function of
-  `child_process` before anything else runs (`guardProcesses`, R4.45), and the Authority in `paths.mts` is the
+  `child_process` before running the evaluator (`guardProcesses`, R4.45), and the Authority in `paths.mts` is the
   one check on file writes, with the unit's `ProtectSystem=strict` and `ReadWritePaths` behind it. The
   conformance suite checks the flags in effect and the guard (R16.16).
 - **No `--frozen-intrinsics` (R14.11), since 2026-10-16.** The flag made the Scheme evaluator 2.3 times slower
   (gen mode, geometric mean of the server bench: 131 ms against 59): V8 leaves its fast paths for every
   object once any property of `Array.prototype` or `Object.prototype` is read-only. `server/lockdown.mts`
-  does the flag's work with Node's own lists, in every thread of edwind (`main()`, `worker.mts`, the notes
+  does the flag's work with Node's own lists in every evaluator realm (`main.mts`, `worker.mts`, the notes
   thread), except that those two prototypes are sealed, not frozen: they take no new keys and lose none (the
   prototype-pollution case), but an assignment over one of their existing methods is no longer refused. The
   functions they hold are frozen. Iterator and generator prototypes keep read-only data properties instead
@@ -76,13 +79,16 @@ Choices E1 made where the spec left one open, and where it had to deviate:
   `"lockdown":"locked"` on its `listen` line; `test/lockdown.test.mts` is the suite.
 - **Stack size.** The Scheme cap of 10,000 frames (R4.34) needs about 7 MiB of JS stack in direct mode (about
   8.4 MiB in E2's generator mode); Node's default reaches about 1,500. E1 sized `--stack-size` from `ulimit -s`;
-  since E2 `main.mts` runs the server on a worker thread whose stack it sizes itself (`runInThread`, 32 MiB,
+  `launch.mts` runs the server on a worker thread whose stack it sizes itself (32 MiB,
   `EDWIND_STACK_MIB`), so neither `bin/edwind` nor the unit depends on the soft limit. `guard` catches the JS
   stack running out as the `recursion-depth` condition when the stack is smaller than the cap. Browser frames
   keep the browser's depth.
-- **Resend acks wait for the disk.** A batch's `(cid, seq)` is recorded when it is applied, but a resend arriving
-  before its `fdatasync` returns gets the ack only after it (R7.15 with R8.3). Edits for a batch go to the clients
-  attached when it was applied; a client that opens in between gets it from the `open{since}` replay, never twice.
+- **Resend and replay acks wait for the disk.** A batch's `(cid, seq)` is recorded when it is applied, but a
+  resend arriving before its `fdatasync` returns gets the ack only after it (R7.15 with R8.3). An open waits
+  for any pending commit before attaching, then reads the committed state for replay or snapshot.
+- **The journal is recoverable without its index entry.** Startup replays indexed journals first, then
+  replays unindexed journals with recorded changes. The index timer need not run before an edit is
+  acknowledged: the journal and its base are enough to recover its text and version.
 - **Journal `ENOSPC`.** An append that fails rolls the batch back (text, history, version) and refuses the edit
   with `read_only` naming the error; the buffer stays read-only until a save or a restart. A save needs no
   append and clears it. Nothing acked is lost (R16.7). `EDWIND_FAULT=enospc-save|enospc-journal` injects the
@@ -116,6 +122,64 @@ Choices E1 made where the spec left one open, and where it had to deviate:
   `edit-conformance` (start refusal) and the VM (another uid).
 - **`CRASH_ROUNDS`** sets the kill count of the crash suite (default 1,000); `OT_RUNS` the fast-check runs
   (default 10,000); `EDWIND_LOG=1` streams edwind's log in the test harness.
+
+### Windows: who can connect
+
+On Windows, `socket`, `hubSocket` and `webSocket` are named pipes (`\\.\pipe\NAME`). The default edit
+pipe is `\\.\pipe\edwin-USERNAME-edit`; the config, state and notes directories default to
+`%APPDATA%\edwin`, `%LOCALAPPDATA%\edwin` and `%USERPROFILE%\notes`, respectively.
+The daemon uses `USERPROFILE` for `~` on Windows (falling back to `os.homedir()`), not a
+shell's potentially Unix-style `HOME`.
+
+**The pipe is not owner-only.** Node's [`net.Server.listen`](https://nodejs.org/docs/latest-v24.x/api/net.html#ipc-support)
+uses libuv, which [creates the duplex pipe with `NULL` security attributes](https://github.com/nodejs/node/blob/v24.22.2/deps/uv/src/win/pipe.c#L540-L550).
+[Windows' default pipe ACL](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
+gives the creator, Administrators and LocalSystem full access and grants Everyone and anonymous accounts
+read access. Other users can open a read-only connection; that grant does not include the write access
+needed to send edit protocol requests. Administrators and LocalSystem can connect bidirectionally.
+The username in the pipe name is not access control.
+
+### Windows: file-backed buffer IDs (R6.1, §7)
+
+Canonical IDs use `/` on the wire: `sub/file.txt` relative to `notesDir`, `~/sub/file.txt`
+relative to the service home, or `C:/dir/file.txt` for other files. The daemon also accepts
+native `\` and mixed separators on input, and translates to native paths in `server/paths.mts`;
+it emits an uppercase drive letter and keeps the filesystem's spelling of existing components
+rather than lowercasing filenames. On a case-insensitive volume alternate case spellings of an
+existing file name the same buffer; a new file keeps its requested name. Unix IDs are unchanged.
+
+Only drive-rooted absolute paths are accepted on Windows, not drive-relative, root-relative,
+UNC, or device/extended namespace paths (such as `\\?\`). Empty components, `.` and `..`,
+trailing dots or spaces, invalid filename characters (including `:` for alternate streams),
+and DOS device names such as `NUL`, `CON.txt` and `COM1` are refused. Existing files and
+parent directories are resolved by Windows before containment is checked, expanding 8.3 aliases
+when possible; a path that cannot be resolved safely is refused. Write containment uses the
+exact case of resolved components, so distinct case-sensitive paths cannot grant access to
+one another. Refusals also compare configured spellings without case. A different drive is
+outside the notes directory and any write root on the original drive. Explicit absolute IDs
+outside the write roots remain read-only unless a refusal rule blocks them altogether.
+File operations that act on the link itself (such as delete or rename) refuse a final Windows
+symlink when its own spelling cannot be resolved safely. `rename-file` does not move directories
+on Windows: its no-overwrite contract reserves the destination first, and Node cannot rename
+over that reserved directory.
+
+Private files and directories use Unix modes `0600` and `0700` where applicable. On Windows
+the default config and state directories are in the user's profile and new files inherit access
+rules from their containing directory. edwind does not set Windows ACLs; if you override these
+locations, use directories with suitable access rules.
+
+### Windows: atomic save
+
+edwind flushes a temporary file in the target directory, closes it, and renames it over
+the target. [Node's rename contract](https://nodejs.org/docs/latest-v24.x/api/fs.html#fsrenameoldpath-newpath-callback)
+covers replacement of an existing file, not replacement of an open target. On Windows,
+[libuv uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`](https://github.com/nodejs/node/blob/v24.22.2/deps/uv/src/win/fs.c#L2313-L2319);
+an [open target can block replacement](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information#remarks).
+On failure edwind reports the error, removes the temporary file, and leaves the original
+and the unsaved buffer intact; it does not unlink or rewrite the target as a fallback.
+The disk suite exercises both an existing target and a held Node read handle. Windows
+sharing behavior with other applications and crash durability of the directory entry
+are not verified; Node does not provide a Windows directory fsync here.
 
 ## Step E2: the Lisp machine (done)
 
@@ -163,8 +227,9 @@ Choices E2 made where the spec left one open, and where it had to deviate:
 - **Handlers in direct nodes run in place and cannot block.** A primitive error raised from a `.d` node with
   handlers installed runs the handlers synchronously (R4.31 holds), but a handler that blocks there gets
   `cannot-block`; the generator path has no such limit.
-- **The server runs on a worker thread** (`runInThread` in `main.mts`) with `resourceLimits.stackSizeMb` 32, so
-  the 10,000-frame cap holds whatever `ulimit -s` is; the main thread relays SIGTERM and SIGINT. Logs are
+- **The server runs on a worker thread** (`launch.mts`) with `resourceLimits.stackSizeMb` 32, so
+  the 10,000-frame cap holds whatever `ulimit -s` is; the main thread relays SIGTERM and SIGINT without
+  loading the server modules. Logs are
   written synchronously (`fs.writeSync(2, …)`) because a worker's `process.stderr` is an asynchronous relay.
   `--stack-size` left `bin/edwind` and the test flags; `EDWIND_NO_THREAD=1` runs on the main thread.
 - **`timeout` and `thread-cancelled` never enter the debugger**; `quit` and `scheme-interrupt` are passive
@@ -287,6 +352,8 @@ undo on a shared buffer is by group, inverse-transformed through history (`undo:
 Hash checks every 50 versions, `bad_edit`, `stale_base`, `read_only`, `slow_client`, `shutting_down` and a
 reconnect follow §7; a divergence or a stale base puts the local text in `<name>~offline-<time>`; an image
 epoch change hands the unsent batches to the page, which reloads the runtime with them.
+Before the socket's close event, the frame skips writes to a closing or closed WebSocket. Unacknowledged
+edits stay queued for reconnect; requests that could not be sent fail immediately.
 
 Served boot (R4.11–R4.12): `Ed.bootServed({sources, transport, device, cid, pending})` boots from the eight
 Scheme files edwind ships (`/edwin/scm/`), never from browser storage (an in-memory store replaces it),
@@ -385,20 +452,27 @@ edwind when none answers, as `emacsclient -a ''` starts an Emacs daemon. Both ar
 
 - **`--remote HOST:SOCKET`** attaches through ssh:
   `edwinclient -c --remote ex44:/run/workbench-edit/edit.sock journal.md`. The program runs
-  `ssh -o BatchMode=yes -W SOCKET ssh://HOST` with ssh's standard input and output on one end of a socket pair, so
-  the rest of the program sees one more Unix socket and the protocol is unchanged. HOST is anything ssh takes (`user@host`, `host:port`, a `Host` of
-  `~/.ssh/config`). BatchMode: ssh never asks on the terminal the frame holds, so keys come from the agent (or a
-  ControlMaster connection, which also makes each connection cheap). edwind's socket directory is mode 0700, so the
-  ssh user is the one `services.workbench.user` names; OpenSSH forwards Unix sockets by default
+  `ssh -o BatchMode=yes -o ConnectTimeout=10 -W SOCKET -- ssh://HOST`. Unix uses a socket pair; Windows uses
+  pipes and owns its `ssh.exe` in a job that ends it when the connection or editor closes. HOST is anything
+  ssh takes (`user@host`, `host:port`, a `Host` of `~/.ssh/config`). BatchMode: ssh never asks on the terminal
+  the frame holds, so keys come from the agent (or a ControlMaster connection, which also makes each
+  connection cheap). edwind's socket directory is mode 0700, so the ssh user must have access to it.
+  OpenSSH forwards Unix sockets by default
   (`AllowStreamLocalForwarding`). `EDWIN_SOCKET=ssh://ex44/run/workbench-edit/edit.sock` makes the remote
-  edwind the default (since 2026-10-19 the address names the socket); `EDWIN_SSH` names the ssh program.
+  edwind the default. On Windows both forms also work with `edwin.exe`. `EDWIN_SSH` overrides the executable,
+  optional positional launcher words (as in `wsl.exe ssh`), and SSH options. Edwin splits on spaces without
+  shell quoting and places `-o BatchMode=yes` before the override's SSH options.
 - **Names.** A FILE argument that is not a path on this machine (not `/…`, `~…`, `./…` or `../…`) is a note on
   the remote host, named as under its notes directory (`journal.md`, `projects/edwin.md`); `./draft.txt` is a file
   here, and so is a full path, even when this machine has a notes directory at the same path. Inside, a full path under the remote notes directory is a note there; other names are files on this
   machine (DT1).
+  On Windows absolute drive paths, backslash-rooted paths, and `.\` or `..\` prefixes also name local files.
 - **The connection.** The start waits up to 30 s for the remote edwind to answer (a ping before hello, which
   draws an error reply and proves the whole path; since 2026-11-13 a local edwind is asked the same way) and otherwise exits with status 1 and ssh's reason ("Could not
-  resolve hostname", "open failed: connect failed"), before the terminal or a window is taken. After that, a dropped connection is retried while the
+  resolve hostname", "open failed: connect failed"), before the terminal or a window is taken. On Windows
+  the diagnostic is written directly to the attached console unless stderr is redirected. The subsequent
+  hello must receive welcome within another 30 s; a timeout or a connection that closes before welcome ends the
+  client with status 1 and a message naming the edwind, restoring the terminal if taken. After welcome, a dropped connection is retried while the
   editor runs, as the browser's frames retry: the frame keeps its replica, edits wait in its queue, and ssh's
   reason goes in the log (`~/.local/state/edwin/edwin.log`). Remote latency touches only acknowledgements.
 - **`-a`, `--start-daemon`.** When no edwind answers on `$EDWIN_SOCKET` or the user's socket, edwinclient runs
@@ -427,11 +501,12 @@ split is in Edwin itself, on every host, and the terminal stays the default of b
 - **One program, two names.** `edwinclient` is `edwin` run under that name (the last part of `argv[0]`). The
   package installs `bin/edwinclient` as a link to `edwin`; a cargo build gets it with
   `ln -s edwin target/release/edwinclient`. `edwin-daemon` is looked for beside the real file, so a link finds it.
-- **edwin is emacs.** It never attaches: `$EDWIN_SOCKET` and the user's socket are not asked, its init file is
+- **edwin is emacs.** On Unix it never attaches: `$EDWIN_SOCKET` and the user's socket are not asked, its init file is
   `~/.config/edwin/init.scm`, every file is its own (DT1), and its start restores the snapshot. It keeps `-nw`
   (`-t`, `--no-window`), `-g`, `--geometry`, `-R`, `+LINE`, `-`, `--daemon` and `--fg-daemon`. `--standalone`,
   `--socket`, `--remote`, `-a` and `EDWIN_NO_ATTACH` are gone; given one of edwinclient's options, edwin says it is
   edwinclient's. `programs.edwin.defaultEditor` still sets `EDITOR=edwin`, the editor that never waits on a daemon.
+  Windows also accepts `edwin.exe --remote` or a remote `$EDWIN_SOCKET`; otherwise it edits on its own.
 - **edwinclient is emacsclient.** It always attaches: to the edwind `--socket PATH` or `--remote HOST:SOCKET`
   names, else to the first of `$EDWIN_SOCKET` and `$XDG_RUNTIME_DIR/edwin/edit.sock` that answers; a remote
   `$EDWIN_SOCKET` (`ssh://…`) that does not answer ends the search with ssh's reason, as `--remote` would. Its frame
@@ -446,6 +521,10 @@ split is in Edwin itself, on every host, and the terminal stays the default of b
   one. `-a` has nothing to start for an edwind that `--socket`, `--remote` or a remote `$EDWIN_SOCKET` names.
   `-t` (`-nw`, `--tty`) asks for a terminal frame, the default, and `-c` (`--create-frame`) for a window, which
   `--geometry` sizes; `-g` is edwin's.
+  Both a frame and `-e` start the 30 s wait for welcome when they send their first hello. If welcome does not
+  arrive, or the connection closes first, edwinclient names the edwind and the reason and exits with status 1;
+  a terminal frame logs the diagnostic in `edwin.log` and sends it to stderr (before restoring the terminal
+  on Unix, after on Windows). A close after welcome starts the frame's usual reconnect.
 - **`-e`, `--eval`.** The arguments after it are Scheme forms, not files (a FILE before it is one too, as
   emacsclient takes it), and at least one must follow it. edwinclient says hello as a client of kind `cli` (device
   `edwinclient`) and sends the forms as `call`s, one after another; a cli client's failing form answers with its
@@ -461,7 +540,9 @@ split is in Edwin itself, on every host, and the terminal stays the default of b
 - **Checked by** the pseudo-terminal suite: `edwin_never_attaches` (an edwind answers on both sockets; the user's
   init binds a key, the note is written to the disk, and edwind opens nothing for edwin),
   `edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone` (also a socket that closes unanswered,
-  neither variable set, and `-a` without `edwin-daemon`), `dash_a_starts_the_daemon_and_attaches` (also an
+  neither variable set, and `-a` without `edwin-daemon`), `edwinclient_times_out_waiting_for_welcome` and
+  `edwinclient_reports_close_before_welcome` (a stub answers the ping then stalls or closes after hello; both a
+  frame's terminal restoration and `-e`'s error), `dash_a_starts_the_daemon_and_attaches` (also an
   `edwin-daemon` that refuses because an edwind started meanwhile), `eval_prints_values_and_stops_at_an_error` (a
   definition read back by a second edwinclient), `help_version_and_bad_options_need_no_terminal` (also the
   command lines main.rs and main.ts must read alike), and DT1's and DT3's attached tests, which run edwinclient
@@ -8704,10 +8785,11 @@ Emacs's names for this are not kept.
   else brain's first. A candidate is the alias that matched, else the title, annotated with the kind and then the file of
   a note (and `→ Title` after an alias) or the tags of anything else, as Org writes them (`:a:b:`). Two nodes with one name take their kind,
   and the end of their id when the kind is shared too.
-- **Opening a node.** A note is its file (`props.sources[0]`), visited through edwind and waited for, with
-  point on the entry that holds the note's `:ID:`, unfolded. Anything else is a record: `*brain: Title*` in
-  `brain-mode`, read only and in Motion state, written as Org (title, kind · `:tags:` · trust, the plain props,
-  the body, the links under a heading per relation), so `RET` (`brain-follow`) opens a link and `q` leaves.
+- **Opening a node.** A projected note is its file (`props.sources[0]`), visited through edwind and waited for,
+  with point on the entry that holds its `:ID:`, unfolded. A note with no `props.sources` is held in brain;
+  its body opens as editable Markdown (see "Notes held in brain"). Anything else is a record: `*brain: Title*`
+  in `brain-mode`, read only and in Motion state, written as Org (title, kind · `:tags:` · trust, the plain
+  props, the body, the links under a heading per relation), so `RET` (`brain-follow`) opens a link and `q` leaves.
 - **`brain-node-insert` (`SPC n r i`, `C-c n i`).** `[[id:ORG-ID][Title]]` to a note, `[[brain:UUID][Title]]` to
   anything else; `[Title](id:ORG-ID)` and `[Title](brain:UUID)` in Markdown. A Visual selection is what is
   looked for and stays as the description. The description is on one line with `(` `)` for `[` `]`, which
@@ -8745,9 +8827,8 @@ Emacs's names for this are not kept.
   old ones has to be changed.
 
 Not in it: a Markdown `[[wiki link]]` still goes to `wiki-follow-function` (the page's opener), not to brain;
-a random node; completing a link's title while typing it; and a record is read only (a task is changed from
-the agenda, see "Tasks from brain"; a memory where it is made). A new note is in brain once the projector has sent its file, a
-moment after the save, so it is not a candidate before that.
+a random node; or completing a link's title while typing it. A note made from a template is in brain once
+the projector has sent its file, a moment after the save, so it is not a candidate before that.
 
 ## Tasks from brain (done)
 
@@ -8783,12 +8864,13 @@ and the agenda and a new task are brain's (`brain/docs/API.md` §5), through edw
   owner's (an agent made it) says `by` and who, after the tags. It is a task like any other: edwind sets no
   trust. The faces come from what the line was built from, not from reading the text
   back, so a title cannot colour itself as something else.
-- **Keys there**, each on the task at point: `RET` opens its record; `t` sets the state (then `t n w h s d c`);
+- **Keys there**, each on the task at point: `RET` changes it in a buffer (below) and `o` opens its record,
+  read only, with its links and who wrote it; `t` sets the state (then `t n w h s d c`);
   `x` is done; `s` schedules and `d` sets when it is due (the date reader of `org-schedule`: nothing typed is
   today, a typed time is kept; `C-u s` and `C-u d` clear the date, so `C-u` is the prefix argument in this
   buffer and not a scroll); `p` sets the priority (`a b c`, space for none); `e` edits the title; `:` changes its
   tags (it reads `Tags (+a -b): `: `+a` or `a` adds the tag `a`, `-b` removes `b`, and the echo area says the
-  tags the task has then; brain refuses a tag that hides and that the token is not cleared for); `a` adds a task; `r` and `g r` ask again; `q` leaves. Each has a command that takes
+  tags the task has then; brain refuses a tag that hides and that the token is not cleared for); `a` writes a new task (below); `r` and `g r` ask again; `q` leaves. Each has a command that takes
   the value as an argument (`brain-task-state`, `-done`, `-schedule`, `-due`, `-priority`, `-title`, `-tag`), and after it, optionally, the id of a task the agenda shows: a key that reads in the minibuffer
   names the task it was pressed on, so the change is made to that one wherever point is when the answer comes.
   For a date or a priority `#f` is none; a value that is neither that nor text is an error and nothing is
@@ -8801,11 +8883,54 @@ and the agenda and a new task are brain's (`brain/docs/API.md` §5), through edw
   When the change was made and the view could not be asked for again, the echo area says both, and the agenda
   takes no further change until `r` has asked again: its lines are of revisions brain has moved on from, and
   closing a repeating task from one would move it on a second time.
-- **`brain-task-add` (`SPC o`, `a` in the agenda)** reads `Task: ` and adds the task with the tags
-  of `brain-task-tags`, a string of tags with spaces between (`""` by default: no tags, a task every client of
-  brain can read). The echo area says `task:N added` and the tags of the task. A Visual selection is its body.
-  When the note at point has an Org id the body ends with `[[id:ORG-ID]]`: the id alone, since a tag may hide
-  the note's title from those who can read the task. An agenda that a window shows is asked for again.
+- **`brain-task-capture` (`SPC o`, `a` in the agenda)** writes a task in a buffer of its own (asked
+  2026-11-16: the minibuffer took a title and nothing else). The buffer is `*Task*` in `markdown-mode`, in a
+  window below, in Insert state on the title:
+
+      ---
+      title: 
+      state: todo
+      ---
+
+  The front matter has a field a line, named as brain names them, and the text under it is the task's body.
+  It starts with the two a task always has; `priority`, `scheduled`, `due` and `tags` have a line when they
+  have a value, as an Org entry has a `SCHEDULED:` line when it is scheduled (asked 2026-11-16: the empty
+  lines of fields that are not needed were in the way). A key that sets one writes its line, in the order
+  above, and clearing one takes the line away.
+  `tags` starts with those of `brain-task-tags`, when there are any, a string of tags with spaces between (`""` by default: no
+  tags, a task every client of brain can read). A Visual selection is the body, and when the note at point has
+  an Org id the body ends with `[[id:ORG-ID]]`: the id alone, since a tag may hide the note's title from those
+  who can read the task. The minor mode `brain-capture-mode` is on there (`brain-capture-mode-map`, ahead of
+  markdown-mode's keys): `C-c C-c` adds the task (`brain-capture-finalize`) and `C-c C-k` drops it
+  (`brain-capture-kill`); either kills the buffer and puts the windows back as they were. `C-c C-t` sets the
+  state, `C-c ,` the priority, `C-c C-s` and `C-c C-d` when it is scheduled and due, `C-c C-q` the tags, with
+  the agenda's prompts, and each writes its line (`brain-capture-state`, `-priority`, `-schedule`, `-due`,
+  `-tags`, which take the value as an argument; `#f` is no date or no priority, and its line goes).
+- **What is typed there is read as the keys write it.** A state in any case, a priority `a` to `c`, tags with
+  spaces or commas between or as a list (`[a, b]`), and a date as brain takes one (`2026-11-20`,
+  `2026-11-20T17:00`) or as `org-read-date` reads one (`fri 17:00`, `+2d`), sent as the day it names. `recur`
+  and `waiting_on` are taken when a line names them. A field left empty is not sent, so brain's default
+  stands. Nothing is dropped without a word: a line that is no field of a task, a field twice, a value brain
+  could not take (`Line 3: Later is not a state (…)`), no title, or no front matter is a user error, and so is
+  what brain refuses, in brain's words; the buffer stays as it is. The echo area says `task:N added`, the
+  task's tags and its dates, and an agenda that a window shows is asked for again. One task is written at a
+  time: `SPC o` while one is goes back to its buffer. `C-u` is Evil's in this buffer, so a date is cleared by
+  deleting or emptying its line.
+- **`brain-task-edit` (`RET` in the agenda)** changes the task at point in the same buffer (asked 2026-11-16:
+  a task's text could not be changed from Edwin at all). `*Task*` starts as the task is, in Normal state on
+  the title: its title, its state and the other fields it has, a line each, and
+  its text below, from the row the agenda shows (brain sends a task's whole text with it). The keys and the
+  reading of what is typed are those above. `C-c C-c` sends what differs from what the buffer started with
+  and nothing else, against the revision the agenda showed (`base_revision`), so what changed in the task
+  meanwhile is kept, and what this change replaced is said, as for the agenda's keys. A field whose line is emptied or deleted is
+  cleared, and so is the text; a task keeps a title and a state (`No title`, `No state`). Tags go as those
+  added and those removed, so a tag the task was given meanwhile stays. Nothing changed asks brain nothing
+  (`task:N: nothing changed`), and `C-c C-k` leaves the task as it was. It is the one buffer: `RET` or `SPC o`
+  while a task is written or changed goes back to it. An agenda that does not show the last change opens no
+  task until `r` has asked again.
+- **`brain-task-add TITLE [BODY]`** adds a task in one call, for Scheme, with the tags of `brain-task-tags`;
+  as a command it reads `Task: ` in the minibuffer and takes the body from the selection and the note at
+  point, as it did on `SPC o` before the buffer.
 - **The agenda follows brain** (added 2026-11-11). A task changed anywhere (the CLI, a phone, an agent,
   another frame) is in an agenda that a window shows, without `r`. The frame calls `brain-tasks-follow ON`
   with true while `*Agenda*` is in a window and with false when it no longer is (looked at after each
@@ -8841,6 +8966,47 @@ for. No task under a tag the task token is not cleared for.
 Editing a task's body, repeat or `waiting_on`, deleting one, and showing closed tasks. A write
 is not retried and carries no `client_id`, so a task added while the answer was lost may be added twice by
 adding it again.
+
+## Notes held in brain (done)
+
+- **edwind writes for the frame (`server/brain.mts`).** `brain-note-add FIELDS` sends `POST /v1/nodes` with
+  `kind: "note"`, `title`, `body` and `tags`. When not supplied, tags come from `services.edwind.brain.noteTags`
+  (`[]` by default; this leaves the note open to all brain clients). `brain-note-set ID FIELDS` first reads
+  `GET /v1/nodes/ID` to check that the record is a note without `props.sources`, then sends `PATCH /v1/nodes/ID`
+  with any supplied `title`, `body` and `tags`, and a required integer `expect_revision`. No other fields are
+  passed through. A refusal carries brain's words; on a revision conflict edwind reads back the current
+  body if it is still a held note.
+- **Who can write.** These commands use `brain.notesCredential` (`services.edwind.brain.notesTokenFile`,
+  the `brain-notes-token` credential), a token for held notes, not the reader, projector or task token.
+  Any process that can open edwind's socket can call them as that token's actor, under its clearance.
+  Without it they answer `brain-unavailable` and send nothing. Each write says `X-Brain-Session: edwind`
+  and is sent once, without logging the token, title or text. The node finder still uses the reader token.
+- **Editing (`src/brain.ts`).** `M-x brain-new-note` reads a title and opens an empty Markdown buffer;
+  its first `C-x C-s` or `:w` creates the note. Other saves send just the body and the revision last read
+  or saved. A refused save keeps the changes. On a stale revision the current body opens read-only in
+  another window; no automatic merge or overwrite. To reconcile manually, copy your edits aside, close
+  the stale draft and reopen the note before applying them. The buffer visits no file: save-as, tangle
+  and relative file links refuse, and grep treats it as it does other fileless buffers.
+
+## Brain through the local command line
+
+The daemon requests above are the legacy transport. On a standalone or locally attached
+desktop, `scm/brain.scm` builds literal argv for `brain --json`; `src/brain.ts` uses its
+output in the existing finder, record, backlinks, agenda and capture buffers. Note and
+task bodies go on stdin. The CLI owns authentication and the service URL. The desktop's
+native process worker captures both streams off the editor thread and reaps the command
+on timeout. The daemon's process guard and the note projector are unchanged.
+
+An SSH client and a browser cannot start a desktop command with daemon-supplied Scheme;
+they keep using the existing static credentials. A missing default CLI on a locally
+attached desktop, or explicitly setting `brain-program` to `#f`, also uses those credentials.
+Auth failures and timed-out writes never fall back or retry.
+
+The CLI has full-text search and recent records, not the title/alias completion endpoint;
+it has no task offset and no resumable JSON cursor for empty change feeds. The legacy
+finder, paged list and pushed agenda still provide those behaviors. On the CLI transport,
+`r` refreshes the agenda. `brain-login` streams the CLI's browser sign-in output; redirects
+and credentials stay with the CLI. See the README for settings and installation.
 
 ## Dired: directories as buffers (done)
 
@@ -9000,6 +9166,20 @@ in the terminal; with no terminal either it exits with status 1.
   `EDWIN_LINE_HEIGHT`). The font is `EDWIN_FONT` ("Iosevka 12", "Iosevka" or "12"), else the first of JetBrains Mono
   (the page's), its Nerd Font build, DejaVu Sans Mono and Liberation Mono, at 10.5 points; characters the font lacks
   fall back to the system's fonts (CJK, emoji in colour). `--geometry=COLSxROWS` sets the first size (100x36).
+- **Cursor motion.** Within a pane the cursor eases between cells and shapes in 80 ms. Long jumps leave a short
+  trailing stretch; one- or two-cell Insert steps snap. Switching panes, changing the grid, and leaving the
+  editor for the minibuffer snap to the new cursor. Only the native window animates. In `init.scm`,
+  `(define gui-motion #f)` disables all motion and `(define gui-cursor-duration 0)` disables just the cursor
+  (durations are in milliseconds, capped at 1000). The window registers the defaults before loading user init.
+  Windows reads the system preference at launch; GNOME checks `gsettings` in the background and ignores
+  answers that take more than 100 ms.
+  **Scroll** slides pane text and gutters over 100 ms, capped at one pane for a distant jump. Modelines,
+  dividers and the minibuffer stay still. Reflow, edits and completion popups snap the viewport.
+  `(define gui-scroll-duration 0)` disables just scrolling. **Selection** backgrounds fade in and out in
+  60 ms (`gui-selection-duration`), and focus transfers between split modelines in 100 ms
+  (`gui-focus-duration`). Selection fades out only if the buffer and viewport still match.
+  There is no yank highlight. To dump timed frames through the existing offscreen renderer, run from `native/`:
+  `EDWIN_TEST_MOTION_DUMP=/tmp/edwin-frames cargo test --release --bin edwin motion_draws -- --nocapture`.
 - **Events.** Keys arrive as the page's keydown does (key, code, modifiers) and are named by the core's own
   `Ed.keyName`, so a key means in the window what it means on the page. An input method's preedit is drawn at the
   cursor and its commit inserted as typed text. Mouse, wheel, focus and resize are `Ed.display.input` events, as in
@@ -9044,7 +9224,7 @@ otherwise (with `EDWIN_TEST_REQUIRE_GUI` set, as the package's check sets it, a 
 renderer before the snapshot restores, so the first frame is drawn at about 146 ms (40 ms in a terminal).
 
 Not in DT2: ligatures (each cell is shaped alone, as the grid needs), proportional fonts, the pulse animation,
-images, a menubar, smooth scrolling, opening the window while the snapshot restores, and Nix packaging (DT4, above).
+images, a menubar, opening the window while the snapshot restores, and Nix packaging (DT4, above).
 
 ## Step DT1: `edwin` in a terminal (done)
 
@@ -9085,9 +9265,10 @@ Build and run (the prebuilt V8 is downloaded by the `v8` crate's build script, o
   a region, the wheel scrolls three lines. Bracketed paste arrives as one insertion; focus events change the cursor.
   The kitty keyboard protocol's first level is asked for, so ESC, `C-i` and `M-` keys are unambiguous where the
   terminal has it; elsewhere a lone ESC waits 25 ms for the rest of a sequence (`EDWIN_ESC_MS`).
-- **Signals.** `C-z` suspends in Vim's states (Normal, Motion, Visual, Insert) and `C-x C-z` in every state; `fg`
-  resumes and redraws. A resize redraws. On `SIGHUP` (the SSH connection dropped) or `SIGTERM`, changed files are
-  copied into `~/.local/state/edwin/rescue/` before the program exits.
+- **Signals.** `C-z` suspends in Vim's states (Normal, Motion, Visual, Insert) and `C-x C-z` in every state.
+  Edwin writes nothing after returning to the main screen; `fg` re-enters the alternate screen and redraws it
+  in full. A resize redraws. On `SIGHUP` (including terminal hangup) or `SIGTERM`, Edwin rescues changed files to
+  `~/.local/state/edwin/rescue/` and attempts the same terminal restoration as on quit, even if the tty is gone.
 - **Startup.** `build.rs` runs `native/js/boot.ts` (the host, the core, `Ed.boot` with the shipped Scheme, the
   terminal key settings) in a V8 snapshot creator and the binary carries the heap; a start restores it and runs
   `main.ts` for the process (arguments, terminal, directories, storage, then the user's `init.scm`). First draw of a
@@ -9154,3 +9335,502 @@ Not in DT0 (each is a later step or a known gap): the menubar of a console frame
 references drawn as their resolved text (a DOM pass in `markdown.ts`), screen-line motion (`gj`/`gk` in
 visual-line-mode falls back to buffer lines in a model frame), and per-character pixel metrics for proportional
 fonts (DT2 decides).
+
+## Step AS1: agent sessions in Edwin (done)
+
+Issue #7: Edwin is the complete text interface to the hub's agents and to the sessions harnesses report.
+Workbench keeps no second transcript or composer. The HTTP API of Workbench DESIGN §3.8 is the authority;
+Edwin never starts or speaks ACP to an agent itself.
+
+**State of the work.** All four original stages, the phone addition and review hardening (AS1.15–20)
+are complete. All twelve findings have fixes and regression coverage: incarnation-bound actions/drafts;
+bounded incremental replay; serialized/coalesced publication; GET retry/reset/pending reconciliation;
+and view/stream teardown. Acknowledged and possibly-sent draft destinations stay excluded across daemon restarts.
+Feature gate at `73cef87`: agent 67/67, all three TypeScript projects, native 31 passed with one existing ignored test.
+A standalone served frame exercised folds, an external prompt, global permission, off-tail/undo preservation,
+cross-publication token redaction and replacement rejection. Measurements and API limitations are below.
+No real credential, external network or existing service was used. Earlier baseline records remain;
+this review does not claim another full Node run or physical native GUI exercise.
+`tools/agent-live.mts` now provides standalone GET-only live-hub inspection, checked against the stub;
+it is statically typechecked but never run by a suite.
+The owner’s real-hub inspection opened 28,683 events in 493 ms and exposed presentation defects.
+The AS1.21–25 rendering follow-up is complete: messages stay open, bookkeeping lives in control state,
+current plans/tools keep their visible start order, and the list is bounded/aligned with an exited toggle.
+AS-C19/C20 fixtures and a served-frame/CLI smoke cover the real shapes; the directed list suite passes
+24/24 and all three TypeScript projects pass. Evidence and API limitations are recorded below.
+
+### Requirements
+
+| Requirement | Contract |
+|---|---|
+| AS1.1 | edwind owns the HTTP connection and all shared session text. `agentHub: {url, tokenFile}` in edit.json configures it. Require HTTPS except on loopback, or when the operator explicitly sets `allowCleartext: true` **only for an encrypted private network**. Never follow redirects. Reject URL credentials, invalid session IDs, non-integer/unsafe/negative cursors and any destination outside the configured origin and `/v1/` prefix before sending credentials. |
+| AS1.2 | Read the bearer token only from its configured file, protect that file through the path authority, and never expose it in buffers, diagnostics, errors, logs or argv. Redact remote responses as well as transport errors. Mutations are not retried: a lost reply may already have acted. |
+| AS1.3 | `*Agent Sessions*` lists hub and observed sessions, including state, harness, model, host, project/directory, activity and waiting status. Waiting rows sort first. SSE snapshots replace stale registries; reconnect takes a fresh snapshot, and an outage is visible. Open, start (agent/host/directory), cancel and remove are commands. Only explicit start or revive may run anything. |
+| AS1.4 | `*Agent: SID*` is a read-only Markdown-style transcript, shared as `name:*Agent: SID*`. Observed-only records use `*Agent Observed: ID*` and explicitly cannot be steered. All record fields and available tail are inspectable. Closing a frame/buffer never cancels or removes a session. |
+| AS1.5 | Journal replay uses epoch plus seq, skips duplicates, handles reset and pinned pending requests, and follows changed headSeq through `events?since=N`. Structure is editor metadata, not Markdown parsing. Prompts and user/assistant messages start open regardless of length; thoughts, tools, their output and diffs start folded to one line. Only current plans are presented, open. Prompt navigation is unaffected by headings or fences inside a prompt. |
+| AS1.6 | Streaming uses sequenced edits without undo groups; point and window positions away from the changed end stay put. Scrollback retains at most 32,768 events. On overflow it drops the oldest batch, marks the last dropped sequence visibly and in metadata, and rebuilds spans from the retained tail. Eviction checkpoints the latest steering values and keeps unanswered request details separate from scrollback; old pins can arrive again at the same epoch and head. Each transcript allows at most 32,768 pins outside scrollback and 32,768 entries in an authoritative pending snapshot. Exceeding either limit clears the local transcript and reports an error rather than offering a partial or stale pending list. Reopening reconstructs from the hub journal subject to the same bounds. |
+| AS1.7 | Transcript commands unfold, visit a tool's file and line, show its diffs, recall an immutable earlier prompt into a new draft, prompt quickly, cancel, revive, set mode and set a config option (`POST /config {id,value}`). Report 404/405/501 from config as unsupported by this hub. |
+| AS1.8 | Pending permissions and elicitations are announced to frames and reachable globally. The picker and details retain sid/createdAt/req; the answer also retains the displayed request's `requestKey`. Permission details show session, incarnation, request, tool and input before offered outcomes. Form elicitation supports string, number, boolean and string-array values; URLs are shown in full and never auto-opened. Edwin refuses stale/replaced/resolved replies at its pre-send check. |
+| AS1.9 | Compose in an ordinary shared Markdown buffer with a prompt minor mode: `C-c C-c` sends when steering is enabled, `C-c C-k` abandons the view, retaining the draft. Drafts survive buffer kills and daemon restart; their destinations persist as `{sid,epoch:createdAt}`. Persist a new draft's editor-journal index before exposing it, so acknowledged edits remain discoverable after a crash even if its Markdown write fails. Earlier prompts stay read-only. Only unsent and definitively refused destinations remain eligible in a multi-send. |
+| AS1.10 | Attach files as ACP resource links or embedded resources; attach regions and buffers as embedded resources, not pasted text. Preview is the exact JSON blocks and destinations that send uses. Persist attachments with the draft; named prompts can be saved, listed and reused, and one draft can target several sessions. |
+| AS1.11 | Any attached terminal/browser/card may open `name:*Agent: SID*` after `agent-session-open SID`; that command returns its canonical buffer id. Browser `Ed.sync.open(id)` and `Ed.setWindowBuffer(buffer)` show it; terminal `edwinclient -e '(agent-session-open "SID")'` materialises it and a frame visits its returned name (or runs `M-x agent-session-open`). No second page-side API token. |
+| AS1.12 | A host page needs no Ctrl/Meta keys or Edwin minibuffer. Every transcript presentation action and every session mutation is a named command with explicit buffer/session arguments, through `Ed.agentSessions.rpc`. Presentation stays local; journal reads and mutations stay daemon-owned. Host text-field prompts use the direct text endpoint without creating a draft buffer. |
+| AS1.13 | A host can read a session buffer's pending requests, offered outcomes/forms/URLs, incarnation, state, mode and config options, and subscribe to changes. Reply with the req, epoch and requestKey captured when the control was drawn. If Edwin sees a stale incarnation, changed question or no-longer-pending request before sending, it refuses the answer; refresh and review. This check is not atomic with hub acceptance. |
+| AS1.14 | Browser taps use the existing frame input route: a tap places point, tapping the rendered fold marker or double-tapping a foldable transcript line toggles its structural fold. Touch scrolling never places/clamps point or becomes a tap, and retains tail-follow eligibility. No agent-only gesture listeners or second renderer. |
+| AS1.15 | Every action based on displayed hub-session data carries sid and the shown `createdAt` (called `epoch` on Edwin's wire). Detail/answer, tool location/seq, recall, quick text, mode/config/cancel/remove/revive and durable targets reject a mismatch with “session was replaced”. A legacy SID-only draft is unbound and requires explicit retargeting; it never silently binds after restart. |
+| AS1.16 | A response body is at most **32 MiB** and an SSE event, including an unfinished line, at most **1 MiB**, counted as UTF-8 bytes. Abort and visibly report overflow. One rendered journal event contributes at most **1,048,576 UTF-16 code units**, shared by heading, summary, text, JSON and diff; clipping is visibly marked and an incomplete diff is not offered as complete. Preserve surrogate pairs. No disk-backed history store. At most four journal GETs run concurrently, with at most 64 more waiting; excess readers get a queue-limit error. |
+| AS1.17 | Redact assembled text before offsets are materialized, preserving UTF-16 length. Cache immutable event/block presentation; active message updates publish only the new suffix (plus any changed redaction overlap), not their growing old body. Per-buffer text-plus-metadata publications are serialized and list redraws coalesce. |
+| AS1.18 | Before each draft POST, atomically move its `{sid,epoch}` from the sendable list to “possibly sent”; do not POST if this write fails. Replace that marker with an acknowledgement on success. Neither state can be retargeted for this draft, even after restart. A definite client-error refusal (e.g. busy) restores the destination for manual retry. |
+| AS1.19 | Retain a failed open transcript's desired journal head and retry GETs at 250 ms exponential backoff, capped at 5 s. A head decrease also reconciles journal and model facts. Only a same-incarnation, same-head authoritative pending snapshot can retire a request missing a resolution: show “no longer pending; resolution unavailable”, with no invented outcome or actionable stale request. A late matching summary must reconcile too. |
+| AS1.20 | Killing a list/transcript/reported buffer disables view-specific following, releases its replay/presentation state and prevents in-flight publications from recreating it. A view generation invalidates queued work; departed-session facts and announcement identities are pruned. Closing a view never steers its agent. Destroy rejected SSE responses/requests immediately; track and destroy every stream attempt at shutdown. |
+| AS1.21 | Bookkeeping is state, not conversation: initialization/session, usage, session-info, mode/config and available-command updates produce no transcript block. Latest main-session usage/session info are exposed beside mode/config through the buffer and host state. Invisible bookkeeping does not split matching message chunks. A turn ends with one quiet line naming its stop reason; turn errors name their code and message. Unknown event/update kinds get one folded line naming the kind, with their JSON inside. |
+| AS1.22 | Generated headings are human Markdown: tool title first, a short status marker and optional location, no journal sequence numbers. Sequence/request/tool identities remain structural metadata. A tool update whose start was not replayed uses its kind or “tool” and says its start was not replayed, never its opaque call ID as a title. |
+| AS1.23 | Tool commands occupy their own fenced line with output below; distinct tool content blocks cannot join a command to its output. Current tool status and all supplied outputs/diffs remain inspectable. Tools keep their original start position across updates; the current plan occupies its latest update’s position, not a superseded plan’s position. |
+| AS1.24 | A hub-truncated replay starts with one plain line saying earlier history is unavailable from the hub and that the transcript starts at event N. Detailed gap/from/head data stays in metadata. No backward-pagination workaround is invented. |
+| AS1.25 | The sessions list collapses whitespace to one line per cell, caps long cells with an ellipsis, and pads each column to its widest capped value/header. Empty WAIT/model cells retain their columns; absent or literal `unknown` models are blank. Waiting sessions sort first, then other live sessions, then exited sessions; show five exited sessions before a named, keyboard/host-callable expansion toggle. Full identities and values remain metadata, and non-session lines cannot target a session action. |
+
+### Data flow and buffer model
+
+`edit.json / init.scm -> edwind agent client -> authenticated HTTP /v1`.
+`/stream -> one current registry -> coalesced shared sessions list`; a changed headSeq (up or down),
+incarnation or pending identity schedules a single-flight journal read for that open transcript.
+Failed GET catch-up remains dirty and retries; mutations never do. Reconnection replaces registry snapshots
+and catches up open transcripts. The stream contains summaries, not journal events.
+`journal -> typed event fold -> text + spans -> sequencer -> edit.sock -> every frame`.
+
+The hub's journal remains the only session record. Derived transcripts are special buffers, not files and
+not another authoritative journal. Spans carry seq, kind, start/end, fold bounds, tool identity, locations,
+diff ranges and prompt identities; frames receive the structure beside the text with its buffer version.
+Original prompt blocks stay in the daemon's replay object and recall fetches them by seq, avoiding unbounded
+metadata copies. Fold choices are buffer-local within each frame runtime, as Edwin's existing folding is;
+separate attached clients choose independently. Markdown is fontification only, never the
+source of command targets. An event containing fences or headings cannot manufacture a prompt/tool span.
+Whole transcript buffers are read-only, so partial read-only spans are unnecessary. Existing sequenced edits,
+markers, metadata, folds and Markdown fontification are reused; missing seams are added, not a second renderer.
+The bounded in-memory journal retains the latest events. The text is their human presentation, not a JSON
+dump: bookkeeping is projected into controls; superseded plans remain journal events but do not render.
+Tool/message/request spans carry their identities even though headings omit sequence numbers.
+The current plan is anchored at its latest update, while a tool keeps its original start across updates.
+List metadata maps explicit physical line numbers to full session identities rather than parsing padded
+or clipped text; its exited-session group line is not an actionable session.
+Column caps in frame cells are SESSION 18, WAIT 4, STATE 10, HARNESS 12, MODEL 20,
+HOST 16, PROJECT 24 and ACTIVITY 48. Truncation and padding reuse Edwin's display character widths,
+including wide/combining Unicode; display clipping never changes the full structural identity.
+History-only reconnects now include current structural metadata. Large live changes publish bounded
+sequenced chunks, yielding between them rather than overflowing a frame's outbound queue. A pre-kill
+buffer hook can veto teardown when draft persistence fails, preserving the acknowledged journal.
+The client bounds ingress before concatenating/parsing a complete body or SSE event (AS1.16).
+Per-event text is capped visibly during rendering, not silently omitted; the hub journal remains untouched.
+The HTTP request deadline is 45 seconds; the stream has 40 seconds to send its initial `ready` before
+it is closed. Bytes and SSE heartbeats do not extend either deadline. Each registry (hub, observed,
+pending announcements) holds at most 1,024 records; an overflowing stream disconnects with a fixed reason.
+Reconnect starts at 250 ms and doubles with ±25% jitter, never exceeding 5 s; five seconds ready resets
+the delay. Disagreement between the registry epoch and journal epoch gets three immediate reads in
+list facts or transcript replay, followed by 250 ms exponential backoff capped at 5 s.
+Immutable rendered blocks/fragments are reused. Growing assistant/thought/user messages render only new
+fragments and recheck at most token-length-minus-one old characters for cross-chunk redaction, before
+computing the suffix patch. Whole-buffer publication is serialized, including explicit list opens; at most
+one superseding list redraw waits behind an active redraw. View generations reject post-kill work.
+
+Measured before this rendering follow-up (with the old long-message folding policy), in the final full run:
+8,192 events / 25,141,248 content bytes replayed and
+rendered in 18.36 ms in the pure journal fold (5 visible folded lines). A real daemon + frame opened
+1,201 events with 1,200 tool folds in 165.3 ms; after live updates including 3 MiB of raw tool output it held
+1,205 events / 9,998,712 rendered bytes without reconnect. Off-tail point stayed put and no undo group
+was added. These are observed runs, not latency guarantees.
+
+Drafts are ordinary editable daemon buffers backed by private state files, with an adjacent durable record of
+`{sid,epoch}` destinations and content blocks. Preview shows those exact pairs. Sending flushes pending
+edits, takes the preview snapshot and checks each incarnation again immediately before its POST.
+A lost reply or crash during delivery leaves that destination marked “possibly sent” in the recovered
+draft, separately from sendable destinations. Check the session journal before composing a new draft;
+neither another Send nor an explicit retarget can repeat that delivery from the original draft.
+Named prompts are private state records, not edits to old journal events. Resource paths pass the existing file
+authority; a remote-host file is not silently read from edwind's host. Resource links identify the agent-side
+file; embedding reads an explicitly chosen Edwin-side file/buffer/region.
+
+### Commands and keys
+
+`agentHub.steer` is a boolean, default `false`. In this mode lists and transcripts are read-only;
+clients can still compose, save, recall and preview drafts. No hub mutation command or binding is
+installed. With `agentHub.steer: true`, **every client admitted to the daemon can steer**, whether a
+frame, host page or terminal. An admitted client can already edit the user's files through the daemon.
+**Keep steering off until the hub atomically checks the request version and session incarnation at acceptance.**
+Edwin compares a permission or elicitation answer with the request the user saw before sending. The
+hub does not verify the displayed request on acceptance: a replaced question can receive the old answer.
+
+`M-x agent-sessions`, `agent-session-open`, `agent-session-start`, `agent-session-cancel`,
+`agent-session-remove`, `agent-session-revive`, `agent-session-mode`, `agent-session-config`,
+`agent-prompt-compose`, `agent-session-quick-prompt`, `agent-session-answer` (global),
+`agent-prompt-preview`, `agent-prompt-send`, `agent-prompt-abandon`, `agent-prompt-targets`,
+`agent-prompt-attach-file`, `agent-prompt-attach-buffer`, `agent-prompt-attach-region`,
+`agent-prompt-save`, `agent-prompt-load`, `agent-session-recall`.
+
+Sessions list, Motion state: `RET` open, `g r`/`r` refresh, `a` start, `c` cancel, `D` remove (confirm),
+`p` compose, `!` answer pending, `e` toggle extra exited sessions (`TAB` on its group line), `q` quit.
+Host pages call `await Ed.agentSessions.rpc('agent-sessions-toggle-exited')` and receive the canonical
+list buffer id; this changes presentation only, never a hub session. Transcript, Motion state: `TAB` fold, `] ]`/`[ [` next/previous
+prompt, `RET` visit tool location, `d` diff, `p` compose, `P` quick prompt, `R` recall, `c` cancel,
+`!` answer, `m` mode, `o` config option, `v` revive, `g r` refresh, `q` quit. Prompt minor mode takes
+precedence over Markdown: `C-c C-c` send, `C-c C-k` abandon, `C-c C-p` preview. Other prompt-engineering
+commands are available through M-x, with ordinary editing and completion throughout.
+Global `C-c a !` answers pending work and `C-c a p` composes from any buffer (with session completion).
+
+For an already attached page/card, materialise via the shared command, then address a particular frame:
+
+```js
+const id = await Ed.agentSessions.rpc('agent-session-open', ['SID']);
+const buffer = await Ed.sync.open(id); // name:*Agent: SID*
+frame.showBuffer(buffer);             // existing card/frame
+// Or create a new browser frame:
+const newFrame = Ed.makeFrame(rootElement, { buffer });
+```
+
+`Ed.agentSessions.open('SID')` is the selected-frame shortcut. In a terminal, start an ordinary
+`edwinclient -t --socket /path/to/edit.sock` frame and run `M-x agent-session-open RET SID RET`.
+`edwinclient --socket /path/to/edit.sock -e '(agent-session-open "SID")'` materialises and prints the
+canonical name without creating a frame; it does not pretend to be a file argument.
+
+### Host-page commands and touch
+
+Use `await Ed.agentSessions.rpc(command, args)`. Open the canonical transcript as above first for
+presentation commands. `id` is `buffer.id`; `sid` is the hub session id; **`epoch` is the session
+`createdAt` actually shown**, not a fresh lookup after a choice. Positions are zero-based UTF-16 buffer
+offsets. Explicit-buffer presentation commands do not select another frame/window or change an unrelated point.
+For a particular unselected card, pass `frame.point()` as the position and apply the returned point with
+`frame.setPoint(result.point)`; these existing frame methods do not take keyboard focus.
+
+| Command | Arguments | Result |
+|---|---|---|
+| `agent-session-toggle-fold` | `[id, position]` | `{bufferId, point, folds:[{s,e}]}` after toggling the containing structural block. |
+| `agent-session-open-folds` / `agent-session-close-folds` | `[id]` | The same presentation result after opening/closing every current structural fold. Closing a fold containing point puts point on its summary, not in hidden text. |
+| `agent-session-previous-prompt` / `agent-session-next-prompt` | `[id, position]` (position defaults to that buffer's point) | The same result with point at the previous/next structural prompt. No such prompt is a rejected `user-error`. |
+| `agent-session-recall` | `[sid, promptSeq, epoch]` | Canonical id of a new durable prompt draft. Get seq and epoch from the displayed `buffer.meta.locals.agentSession`; no Markdown parsing. |
+| `agent-session-state` | `[sid]` | The state snapshot described below, refreshed from the daemon/hub. |
+| `agent-session-request` | `[sid, req, epoch]` | Current pending request details, including an opaque `requestKey`, tool/input or elicitation form/URL, and offered choices. Reject a replaced incarnation before fetching/using another request. |
+| `agent-session-location` | `[{sid, epoch, seq, location}]` | Canonical file buffer id after validating the structural tool event/location and local host; rejects replacement before filesystem access. |
+| `agent-session-permission` | `[sid, {req, epoch, requestKey, outcome}]` | Hub JSON acknowledgement. `outcome` is `{outcome:'selected', optionId}` from the shown options, or `{outcome:'cancelled'}`. |
+| `agent-session-elicitation` | `[sid, {req, epoch, requestKey, response}]` | Hub JSON acknowledgement. `response` is `{action:'accept', content:{...}}`, `{action:'decline'}` or `{action:'cancel'}`; use the shown form schema. URL requests remain explicit and are never automatically opened. |
+| `agent-session-cancel` / `agent-session-remove` / `agent-session-revive` | `[sid, {epoch}]` | Hub JSON acknowledgement (remove ends the session; cancel only cancels its turn). |
+| `agent-session-mode` | `[sid, {epoch, modeId}]` | Hub JSON acknowledgement; choose from the shown `modes.availableModes`. |
+| `agent-session-config` | `[sid, {epoch, id:optionId, value}]` | Hub JSON acknowledgement; choose from the shown `configOptions`. An old hub's 404/405/501 rejects with an explicit unsupported-config explanation. |
+| `agent-session-prompt` | `[sid, {epoch, text, submissionId}]` | Hub JSON acknowledgement. Sends text without opening a draft buffer. `submissionId` identifies one logical submission; it is not sent to the hub. |
+
+For a direct prompt, generate `submissionId` once when the user chooses Send (for example,
+`crypto.randomUUID()`; 1–64 ASCII letters, digits, `_` or `-`). **Persist the id with the displayed
+sid, epoch and text before calling the RPC.** Keep that tuple across lost replies, page reloads and
+reconnections. A definite refusal such as “busy” permits resubmitting that same tuple. Edwin refuses
+replays of acknowledged or possibly-sent submissions, even after daemon restart. If delivery is
+uncertain, inspect the session before intentionally creating another submission. Never generate a new
+id for a retry. A deliberate new send, even of identical text, needs its own id.
+
+RPC failure rejects with Edwin's `user-error` condition and its redacted report. Permission/elicitation
+answers require the `requestKey` captured with the exact request the user saw. The daemon rereads the
+pending journal event and rejects a changed tool, input, option, URL or form even if a journal reset
+reused the same request id, kind and epoch. Refresh and review the new request; do not retry with a new
+key automatically. The hub receives the normal `req` and `epoch`, not Edwin's key: only the hub can
+arbitrate changes between the final check and the write. Observed records cannot be steered. Mutation acknowledgements are the hub's
+JSON, `{}` in the stub; they do not fabricate a new local mode/state before the journal/summary confirms it.
+The local replacement report is `Agent session was replaced (stale incarnation); refresh and explicitly select it again`;
+resolved requests report `Request is already resolved or no longer pending; refresh the session`.
+Other hub refusals retain their HTTP status/code in the redacted report.
+
+`Ed.agentSessions.state(buffer)` synchronously reads the latest daemon metadata snapshot:
+`{sid, bufferId, epoch, state, steerable, connection, modeId, modes, configOptions, usage, sessionInfo, pending}`.
+`usage` and `sessionInfo` are the latest main-session update payloads without `sessionUpdate`,
+or `null` when unavailable; they are also under `buffer.meta.locals.agentSession`.
+`pending` contains full permission options or elicitation request/schema/URL plus `req`, `kind`,
+`epoch` and `requestKey`, not just the registry's short title. Treat snapshots as read-only. Incarnation changes clear
+obsolete choices; disconnected/removed/observed sessions are not steerable. `connection` is the daemon's
+hub status string, not an invented agent state. A page can additionally listen to `Ed.sync.on('state', ...)`
+for its own connection to edwind.
+
+```js
+const dispose = Ed.agentSessions.onChange(buffer, snapshot => {
+  drawSessionButtons(snapshot); // called once immediately, then when state metadata changes
+});
+// A permission button retains the request it was drawn for:
+const shown = Ed.agentSessions.state(buffer).pending.find(p => p.kind === 'permission');
+await Ed.agentSessions.rpc('agent-session-permission', [
+  shown.sid, { req: shown.req, epoch: shown.epoch, requestKey: shown.requestKey,
+    outcome: { outcome: 'selected', optionId: shown.options[0].optionId } }
+]);
+dispose(); // when the card is unmounted
+```
+
+Notifications use the existing versioned buffer-metadata path, including state-only SSE changes with no
+text edit. Repeated equivalent metadata is not a change; unsubscribe stops callbacks. Fold choices stay
+local to the existing frame runtime. Only an agent-enabled frame installs the agent gesture handlers,
+and only agent buffers use them. There a movement/cancel/multi-touch is not a tap, and touch scroll
+keeps point while the next journal append resumes tail following if point was at the tail.
+
+### Checks
+
+| Check | Observable result |
+|---|---|
+| AS-C1 | Loopback fake API exercises info, hub and observed snapshots, fragmented SSE, duplicate summaries, removals, disconnect/reconnect, unconfigured/refused commands, remote start and all mutation routes. |
+| AS-C2 | Two edit clients/served frames see the same daemon-owned list and transcript; explicit open never spawns; a tool update changes its current state and fold metadata. |
+| AS-C3 | Long replay retains supplied ordinary events/content, opens with bounded visible rows, reports measured replay time, and labels hub-truncated history and oversized rendered events explicitly. |
+| AS-C4 | Events arriving while point/window start are elsewhere do not steal point; tail point follows; stream edits add no undo group. A prompt containing headings and fences does not change structural navigation or command targets. |
+| AS-C5 | A permission announced while another buffer is current can be answered there; req/epoch and offered outcome reach the stub. Elicitation values, cancellation, stale and already-resolved replies remain distinguishable. |
+| AS-C6 | C-c C-c sends exactly previewed blocks; C-c C-k and killing/reopening/restarting retain text/resources. Named reuse, recalled prompts and multiple destinations preserve the immutable journal and avoid resending successful destinations after a partial failure. |
+| AS-C7 | Config route works on a supporting stub and says unsupported on an older hub. Read-only observed records reject steering. File/line and diff actions use structural data. |
+| AS-C8 | A distinctive stub token, including one echoed maliciously in an error/record, appears in no buffer, wire result or daemon log; opening its file (including a symlink) is refused. |
+| AS-C9 | Run affected Node suites/type checks at stage boundaries; exercise an actual model frame's displayed folded surface and keys. At the end run the repository's full available suite once and quote its final lines. No external network or real credentials. |
+| AS-C10 | A host RPC targets an explicit transcript while another buffer is current: toggle/open/close folds, navigate structural prompts despite injected headings/fences, recall exact immutable blocks, send text without a draft, cancel and set mode/config. Invalid offsets and prompt boundaries fail plainly. |
+| AS-C11 | Read/subscription exposes complete offered permission/elicitation and mode/config data; state-only summaries notify without text edits. Replies use the captured req/epoch/requestKey. Changed content fails even after same-epoch request reuse; incarnation reset clears choices, and unsubscribe stops notifications. |
+| AS-C12 | Served-frame input tests dispatch tap, drag, cancel, double-tap and scroll through the registered handlers. Agent text supports point placement and fold toggles; modelines and ordinary buffers retain native input. A physical mouse press immediately after a tap is not suppressed. |
+| AS-C13 | Reuse the same SID/req under a new createdAt while frame pickers are open and across a retained-draft restart. Details, answers, quick sends, mode/config, recall, file jumps and draft sends reject replacement before action. Permission UI shows authoritative tool/input. Explicit retarget alone binds a new incarnation. |
+| AS-C14 | Both Content-Length and chunked responses exceed 32 MiB; an unfinished SSE event exceeds 1 MiB: connections close, refusal is visible and edwind remains usable. Render huge prompts/outputs/plans/diffs/Unicode with the shared per-event budget; incomplete diffs are not complete views. Saturated list facts and transcript opens never exceed four journal GETs. |
+| AS-C15 | Split a token across message chunks and recalled prompt text blocks: no buffer/log contains it, and later prompt, fold, location and diff offsets still target displayed text. Growing messages emit suffix-only patches. |
+| AS-C16 | Fail the write before POST: no mutation reaches the hub. Crash after a successful receipt: explicit retarget remains refused. Fail the receipt write after a positive reply, then kill the daemon without flushing: restart marks that destination “possibly sent”, never reposts it, and preserves later unsent destinations, text and resources. |
+| AS-C17 | Concurrent attached-list replacements keep displayed rows identical to structural command targets. Fail the final journal GET once without another summary: automatic GET retry catches up. A same-incarnation lower head resets transcript/facts. Truncated/later pending snapshots mark lost resolutions unavailable rather than actionable. |
+| AS-C18 | Kill list, observed and transcript views during in-flight reads: later completions/summaries do not recreate them, and reopening explicitly works. Repeated 503 SSE responses with ongoing bytes close immediately; shutdown closes all outstanding attempts. |
+| AS-C19 | A truncated real-shaped fixture begins mid-tool, includes bookkeeping between messages, interleaves tool/plan updates and ends with a long assistant answer. Assert open prompts/messages/current plans; folded thoughts/tools/unknown JSON; no superseded plan/bookkeeping/sequence headings; safe orphan title; separated command/output; start ordering; quiet end/reasons and one-line truncation. Verify usage/session-info controls and structural offsets/patches. |
+| AS-C20 | A real-shaped list fixture has a multi-paragraph activity, unknown/missing models, waiting/live/exited sessions and more than five exited rows. Assert whitespace/ellipsis/column boundaries/empty WAIT, wide/combining Unicode alignment, sort order, default collapse and named/key expansion, and row actions using the correct full identity after redraws. A finished turn, including a reported `done` record without an end marker, is not an exited session. |
+
+### Read-only live-hub inspection
+
+From the checkout, with Node 24 and the checkout's normal dependencies:
+
+```sh
+node tools/agent-live.mts URL TOKEN_FILE
+node tools/agent-live.mts URL TOKEN_FILE SID
+```
+
+The same HTTPS rule applies to this tool. For HTTP across an encrypted private network only, pass
+`--allow-cleartext` before the URL. Plain HTTP loopback stubs need no override.
+
+This is a manual tool, not a suite. It constructs `AgentSessions` and real daemon buffers in-process,
+under a private temporary state directory removed on success or failure. No user init/image, listening
+socket, agent RPC installer or prompt store is loaded. The core modules registering agent start/send/
+answer/cancel/remove/mode/config/revive commands are omitted too; a GET-only override additionally
+refuses every write before HTTP. Only the feature's token reader consumes credential bytes.
+
+With no SID, print the live list buffer after model-fact reads/publication finish. With SID, wait for
+the initial stream snapshot and replay to the latest announced epoch/head, freeze that snapshot,
+then print open milliseconds (excluding boot/connection), retained journal event count, spans and
+default folds. Print first/last 60 **logical display lines**, without viewport wrapping, cursor or faces,
+through the actual frame fold/line/glyph code. Repeat with every fold open, cutting each line to 200
+Unicode characters. Short excerpts intentionally overlap. Print the host-page pending/control snapshot,
+authoritative replay truncation/from/gaps, and displayed per-event bound-marker occurrences (literal
+agent quotations can contain that marker too). Reported/PTY records say journal event count is unavailable.
+
+HTTP/auth failures, including background fact/journal reads or a refused stream, exit nonzero without
+partial normal output or dumped headers/response bodies. Hub I/O has a 120-second deadline. Normal
+inspection performs only GETs; pending permissions and elicitations are printed, never answered.
+
+### Verification record
+
+**Real-shaped rendering follow-up (AS-C19/C20):** the directed list suite
+(`node --test --test-concurrency=1 test/agent-sessions.test.mts`) passes 24/24.
+`tsc -p .`, `tsc -p src` and `tsc -p native/js` each exit 0.
+A disposable driver opened the shared fixtures through a real daemon and served model frame,
+captured the first 40 default-folded transcript lines and the aligned/default-collapsed list,
+expanded exited rows through the host RPC and opened the correct hidden row with RET.
+Both actual `tools/agent-live.mts` paths succeeded against the stub without changes to the tool.
+The driver and its private state were removed. Final output:
+
+```text
+render smoke: 40 default transcript lines; exited toggle + RET opened finished-8; 38 HTTP requests, all GET; both live CLI paths succeeded; no token in output/logs
+```
+
+**Read-only live tool (manual stub check):** `tsc -p .` exits 0, including `tools/*.mts`.
+A disposable driver ran the actual CLI against `test/fake-agent-hub.mts`, outside the suite runner:
+list/model/observed records; replay advancing during its first read; exactly 60 first/last frame lines;
+all-open Unicode clipping/control glyphs; pending permission/elicitation and mode/config state;
+hub/render truncation; reported-only records; 401, 503, partial-list/journal 502, stream refusal and missing SID.
+The transcript retained 148 events / 147 spans / 144 default folds, opening in 31.82 ms in this run.
+The driver and its private credential/state directory were removed afterward. Final output:
+
+```text
+agent-live stub smoke: 9 checks passed; 25 HTTP calls, all GET; token/header output absent
+```
+
+**Reviewer-hardening gate (after the last runtime/test edit):**
+
+- All twelve static claims held. Eight directed regressions (findings 4, 5 and 7–12) were also run
+  against the unchanged pre-review `0cff9a6` tree: all eight failed. The attached-list race produced
+  `the text at 180225 is not the one the op deletes`. The final gate below passes those checks.
+- Node v24.21.0, Nix-store dependencies, no external network:
+  `NO_COLOR=1 NODE_PATH=tools/node_modules node --test --test-reporter=spec --test-concurrency=1 --test-timeout=30000 test/agent*.test.mts`.
+  Final lines, verbatim:
+
+  ```text
+  ℹ tests 67
+  ℹ suites 0
+  ℹ pass 67
+  ℹ fail 0
+  ℹ cancelled 0
+  ℹ skipped 0
+  ℹ todo 0
+  ℹ duration_ms 37032.907439
+  ```
+
+- `tsc -p .`, `tsc -p src`, `tsc -p native/js`: all exit 0 without diagnostics after the last
+  runtime/test edit.
+- `cargo test --offline --locked --jobs 1 -- --test-threads=1`: 31 passed across three suites,
+  one existing ignored test. Private CARGO_HOME/target, exact Cargo.lock vendor catalogue and local
+  V8 archive/ICU from the Nix store; shell utilities on PATH. Initial environment attempts exposed
+  missing utilities and a read-only copied ICU file, corrected only in the private build environment.
+  The final suite's last lines, verbatim:
+
+  ```text
+  test wq_saves_and_exits_zero ... ok
+  test zz_and_c_x_c_c_save_then_leave ... ok
+
+  test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 29.33s
+  ```
+
+- Latest long replay: **8,192 events / 25,141,248 content bytes / 49.24 ms / 5 folded visible lines**.
+  A real daemon and served frame opened **1,201 events in 189.1 ms**; its final **1,205 events /
+  4,755,515 rendered bytes / 1,200 folds** included a visibly bounded 3 MiB live event without reconnect.
+  These shared-machine measurements are observations, not latency guarantees.
+- A disposable standalone program ran an actual edwind, loopback stub, served model frame and host RPCs
+  outside the test runner. It displayed tool folds, answered the shown permission while another buffer
+  was current, sent an external-field prompt, streamed off-point with no undo, split a token across
+  separate publications, and rejected a retained action after replacement. Output, verbatim:
+
+  ```text
+  Agent review live smoke: {"openMs":13.7,"surfaceDraws":11,"folds":6,"pointPreserved":true,"undoGroups":0,"stateNotifications":2,"pending":0,"tokenAbsent":true,"replacementRejected":true}
+  ```
+
+- That live scenario exposed a zero-width redaction overlap caused by using a method's arity instead
+  of the validated 64-character token width; a separate-publication regression now covers it.
+  The affected agent gate also exposed the deferred editor-index window on new durable drafts:
+  creation now writes the existing index synchronously before edits can be acknowledged.
+  No browser-touch implementation changed in this review; its earlier DOM/Chromium record remains below.
+
+**Original four-stage feature gate (before the phone addition):**
+
+- Node v24.21.0; all three `tsc -p` projects (`.`, `src`, `native/js`) passed without diagnostics.
+- `NODE_PATH=tools/node_modules node --test --test-concurrency=2 test/*.test.mts` ran all 36 files with
+  default OT_RUNS=10000 and CRASH_ROUNDS=1000. Final lines:
+
+  ```text
+  ℹ tests 460
+  ℹ suites 1
+  ℹ pass 458
+  ℹ fail 2
+  ℹ cancelled 0
+  ℹ skipped 0
+  ℹ todo 0
+  ℹ duration_ms 1128004.130386
+  ```
+
+  The failures are `debug.test.mts` R4.50/R4.48: `server/debug.mts:343` requires `/edwin/` in a captured
+  absolute source path, but this worktree's path had no such component.
+  `nix/checks.nix:30` documents its check tree's required `edwin` name. Copying the same sources and running
+  only `node --test test/debug.test.mts` in `/tmp/edwin-agent-gate.*/edwin` gave 7 passed, 0 failed.
+  No debugger code/test was changed. An earlier full-run attempt was cancelled before completion when
+  the console/native embedding omissions were found; the numbers above are the completed run after fixes.
+- Offline `cargo test --offline --locked --jobs 1 -- --test-threads=1` on the same sources in a private
+  `/tmp` tree used the exact Cargo.lock vendor catalogue and V8 archive already in the Nix store.
+  Results: 4 unit + 3 GUI-harness + 24 terminal tests passed; the existing GUI latency test is ignored.
+  The GUI harness retains its prerequisite-dependent early returns; no physical native GUI window was
+  exercised. A separate actual `edwinclient -t` smoke displayed/unfolded a journal and edited, previewed
+  and sent a draft into a new immutable prompt heading.
+- `node --stack-size=6900 test/scheme-bench.mts`: shadow overhead 6.3% (limit 10%),
+  generator/direct 1.19x (limit 3x), `ok`.
+- Real Chromium loaded the shipped console scripts, displayed the list and folded transcript, and used
+  RET, TAB, typing, C-c C-p and C-c C-c. The new heading appeared after the send. Model-frame checks also
+  cover file/line, diffs, recall, off-point/tail streaming, reconnect metadata and bounded live publication.
+- All HTTP traffic was loopback stubs; no real credentials or external network. Throwaway scripts and
+  private build/fixture directories were removed. Nix system/module evaluation and deployment were not run.
+
+**Phone addition (AS-C10–12):**
+
+- Final pre-commit daemon/prompt gate: `node --test --test-concurrency=2 test/agent-sessions.test.mts test/agent-prompts.test.mts`,
+  25 passed, 0 failed, duration_ms 8499.879536.
+- `node --test --test-concurrency=2 test/frame.test.mts test/display.test.mts test/console.test.mts`:
+  48 passed, 0 failed, duration_ms 4749.63043. The initial combined run exposed a new test's reliance on
+  the renderer's incidental fold-line-count cache; the corrected assertion checks the visible folded body
+  instead. The browser smoke also caught marker taps not placing point; both point and fold now use the
+  common input path, and the regression checks the summary's point placement.
+- Actual Chromium, 390×844 with touch enabled, loaded the shipped console runtime against a private
+  edwind/fake hub. Trusted touch marker tap opened retained output; double tap closed it. A trusted swipe
+  changed viewport start 2802 → 2721 while point stayed 3389 (tail); the next append moved point to 3439
+  (new tail) and made it visible. External text-field typing and Send/Allow buttons used no Ctrl/Meta
+  events. The captured req/epoch reached the stub unchanged; repeating it rejected with the documented
+  no-longer-pending report. Chromium reported no page runtime errors. No physical phone was exercised.
+- Throwaway browser fixture, daemon state, Chromium profile and listeners were removed/stopped.
+- After implementation commit `c3dacb0`, all three TypeScript projects (`tsc -p .`, `tsc -p src`,
+  `tsc -p native/js`) passed without diagnostics.
+- The first post-commit all-agent run at concurrency 2 finished 40/41: the unchanged legacy
+  `test/agent.test.mts:164` image-agent case hit a 10-second protocol timeout. That case passed in the
+  pre-commit combined run, then the unchanged legacy suite passed 3/3 in isolation (duration_ms
+  1063.37864). The timeout's cause is unproven; no unrelated code or timeout threshold was changed.
+- Final post-commit command: `node --test --test-concurrency=1 test/agent*.test.mts` (all five suites,
+  including the legacy pi agent). Final lines:
+
+  ```text
+  ℹ tests 41
+  ℹ suites 0
+  ℹ pass 41
+  ℹ fail 0
+  ℹ cancelled 0
+  ℹ skipped 0
+  ℹ todo 0
+  ℹ duration_ms 16701.429738
+  ```
+
+  This run also opened the 1,201-event daemon transcript in 152.2 ms and delivered its 3 MiB live output
+  without reconnect; the 8,192-event / 25,141,248-byte pure replay took 17.91 ms with 5 visible folded lines.
+
+### Open decisions and API constraints
+
+- **Connection:** HTTP in edwind, not `server/hub.mts`. The socket protocol is host-local and deliberately
+  process-only; the mesh API provides remote-host reach, observed records and the shared journal authority.
+- **Replay ceiling (DESIGN §3.4.4):** `/events` replays at most 4 MiB and has no backward cursor or
+  before/limit parameter. Edwin retains supplied events in memory and labels `truncated/from`; a first
+  open cannot recover withheld bytes. [Workbench #55](https://github.com/yathxyz/workbench/issues/55)
+  tracks backward paging. When the hub supports it, the plain history-unavailable line is the place to
+  load earlier history; no loader is built before that API exists. Edwin’s 32 MiB HTTP ceiling can also
+  refuse an oversized response; per-event rendered clipping is visible. No disk-backed store is added.
+  Reported sessions expose only their bounded tail, not transcriptPath contents over this API.
+  No filesystem or direct-agent workaround invents a second record.
+  Edwin's own event-count ceiling applies across incremental replies, not just the first read.
+  On overflow it keeps the latest 28,672 events (room for further appends) and marks the dropped
+  prefix; at most 1,024 recent hub gap descriptors are retained. This bounds event count per view,
+  not total daemon memory. Killing the buffer releases its replay/presentation state.
+- **Incarnation precondition:** every mutation of an existing session carries the selected `createdAt`
+  as `epoch` in its JSON body, including draft prompt POSTs and DELETE. Edwin rechecks the session
+  before sending. The hub checks the epoch on permission/elicitation answers, but not the displayed
+  request version. A same-incarnation replacement after Edwin's check can receive the answer. Other
+  routes may ignore even the epoch. These races require atomic preconditions at the hub, not another
+  client-side GET.
+- **Receipt durability:** delivery can be ambiguous, including a crash just after recording intent but
+  before transmitting. Edwin reports “possibly sent” rather than risking a duplicate. Without hub
+  idempotency or reconciliation, it cannot infer a definitive outcome. Receipts are per draft and
+  incarnation; they cannot reconstruct sends made before durable receipts were introduced.
+- **Config in flight:** the supplied `sessions.rs` has no config route. Send the specified new endpoint and
+  explain unsupported responses; never pretend that changing a local model label steered the agent.
+- **Transport:** require HTTPS for non-loopback addresses unless `allowCleartext: true` explicitly
+  authorizes HTTP over an encrypted private network. Refuse redirects and validate the final origin
+  and API path before attaching a bearer token. No automatic terminal attach beyond the named API.
+- **Configuration authority:** only edit.json enables the feature. Without `agentHub`, neither runtime
+  installs its commands or bindings. No prompt store is opened or locked; ordinary indexed journals
+  are recovered and exported as usual, including files under `stateDir/agent-prompts/`. Changing
+  the configuration requires restarting the daemon. A configured writer holds the private directory
+  lock until shutdown. A competing writer exits 73; a supervising unit must not restart it on 73.
+  `--export` and `--primitives` do not take the writer lock. Configured export omits private drafts;
+  it does not open the store or copy drafts into the export directory.
+- **Model availability:** summaries do not contain the model. A lightweight journal facts cursor follows
+  advertised model config options for list rows; observed model data wins when supplied. An absent or
+  literal `unknown` model renders as an empty cell, not a guessed agent default.
+- **Folds:** existing buffer-local folds are reused, including sharing between cards/windows inside one
+  runtime. Separate terminal/browser runtimes have independent choices. No second daemon transcript.
+
+- **Credential and storage boundary:** ordinary editor readers (including directory metadata, note
+  indexing, reloads and binary attachment) authorize the opened Linux descriptor, not a pathname
+  checked before opening. Hard links and proc aliases do not grant access. Retained draft entries
+  must be single-link regular files; writes use atomic rename relative to an opened private directory.
+  This is **not a Scheme or process sandbox**. The server evaluator has host file-loading authority;
+  process primitives delegate to the configured PTY hub, whose processes have that host account's
+  permissions. If either can read the credential, an attached programmer can use that authority.
+  Don't grant untrusted clients evaluator/process access; isolate services and credentials with OS
+  identities and filesystem permissions when a stronger boundary is required.
+- **Tool file authority:** file/line jumps work when the agent's host is this edwind host and its path
+  passes Edwin's read authority. The supplied HTTP API has no remote-file endpoint; a remote-host
+  location says to open it on that host rather than treating the same path on this machine as its file.
+  No implicit SSH connection, mount, credential or host-name mapping is invented.

@@ -1,6 +1,6 @@
 /* edwin, the program: Edwin in a terminal (DT1), as a Vim or Emacs would run, and a usable $EDITOR; or in a
    window of its own (DT2, --gui). Under the name edwinclient it is a frame of an edwind, as emacsclient is of an
-   Emacs daemon; edwin never attaches to one.
+   Emacs daemon. On Windows, edwin also attaches when explicitly pointed at a remote edwind.
 
      edwin [-nw | -g] [--title NAME] [-R] [-f COMMAND] [+LINE[:COL]] [FILE | -]...
      edwinclient [-t | -c [-n]] [--title NAME] [-R] [-a] [--socket PATH | --remote HOST:SOCKET] [-f COMMAND] [+LINE[:COL]] [FILE | -]...
@@ -20,7 +20,7 @@
 (function () {
 'use strict';
 const N = globalThis.__n, H = globalThis.EdNativeHost, T = globalThis.EdTerm;
-const client = N.client(), NAME = client ? 'edwinclient' : 'edwin';
+const client = N.client(), windows = N.windows(), NAME = client ? 'edwinclient' : 'edwin';
 /* The command line, as parseArgs reads it. line: +LINE (Infinity for + alone); col: +LINE:COL's COL, in characters
    from 1; files: with -e, the FORMs (every argument after it, and a FILE before it too, as emacsclient takes them);
    funcall: -f's COMMAND. */
@@ -30,14 +30,14 @@ interface MainOpts { files: string[]; line: number | null; col: number | null; f
 const COMMAND_NAME = /^[A-Za-z0-9!$%&*+\-./:=?@^_~]+$/;
 const VERSION = `${NAME} DT3`;
 const LEAVE = `Leave with :q (or :wq, ZZ, C-x C-c); :cq leaves with exit status 1.
-C-z suspends to the shell.`;
+${windows ? 'Shell suspend is not supported on Windows.' : 'C-z suspends to the shell.'}`;
 const USAGE = client ? `Usage: edwinclient [OPTION]... [+LINE[:COL]] [FILE]...
        edwinclient [OPTION]... -e FORM...
 Edit FILEs in a frame of edwind, Edwin's daemon (edwin --daemon), in this terminal or in a window.
 
   -t, -nw, --tty     a frame in this terminal (the default)
   -c, --create-frame a frame in a window of its own (EDWIN_FONT="Family 11" sets its font)
-  -n, --no-wait      with -c: return at once, leaving the window open (once its display and the edwind answer)
+  -n, --no-wait      ${windows ? 'not supported on Windows' : 'with -c: return at once, leaving the window open (once its display and the edwind answer)'}
   --geometry=COLSxROWS  the window's first size in characters (100x36)
   --title NAME       the window's title, whatever it shows (its app_id and WM_CLASS are edwin)
   -e, --eval         the arguments that follow are Scheme forms: evaluate each in edwind and print its value
@@ -47,18 +47,18 @@ Edit FILEs in a frame of edwind, Edwin's daemon (edwin --daemon), in this termin
   --socket PATH      the edwind listening on PATH
   --remote HOST:SOCKET  the edwind listening on SOCKET on HOST, through ssh; FILEs are then its notes, by
                      their names under its notes directory
-  -a, --start-daemon start your own edwind (edwin --daemon) when none answers
+  -a, --start-daemon ${windows ? 'not supported on Windows' : 'start your own edwind (edwin --daemon) when none answers'}
   +LINE, +           start on line LINE of the first file (+ alone: its last line)
   +LINE:COL          start there on character COL of the line (from 1)
   -                  edit what arrives on standard input
   -h, --help         show this text;  --version  show the version
 
-Without --socket or --remote the edwind is the one on $EDWIN_SOCKET, else on $XDG_RUNTIME_DIR/edwin/edit.sock;
+Without --socket or --remote the edwind is the one on $EDWIN_SOCKET, else on ${windows ? 'the user’s local named pipe' : '$XDG_RUNTIME_DIR/edwin/edit.sock'};
 when none answers edwinclient says so and exits with status 1. Notes under edwind's notes directory are its
 buffers, shared with its other frames; every other file is this frame's own.
 ${LEAVE} edwind's init file is the one that runs.
 ` : `Usage: edwin [OPTION]... [+LINE[:COL]] [FILE]...
-Edit FILEs in Edwin, in this terminal or in a window. edwin never attaches to edwind; edwinclient does.
+Edit FILEs in Edwin, in this terminal or in a window. ${windows ? 'Set $EDWIN_SOCKET to ssh://HOST/SOCKET to attach remotely.' : 'edwin never attaches to edwind; edwinclient does.'}
 
   -nw, -t, --no-window  use this terminal (the default)
   -g, --gui          open a window (EDWIN_FONT="Family 11" sets its font)
@@ -67,8 +67,9 @@ Edit FILEs in Edwin, in this terminal or in a window. edwin never attaches to ed
   -f, --funcall COMMAND  run the command named COMMAND once the files are open (a name that is no command
                      ends edwin with status 1)
   -R, --read-only    visit the files read-only
-  --daemon           start your own edwind in the background (--fg-daemon: in the foreground), for
-                     edwinclient to attach to, as emacsclient does to emacs --daemon
+${windows ? `  --remote HOST:SOCKET  attach to edwind through SSH; FILEs are its notes
+  --daemon           not supported on Windows` : `  --daemon           start your own edwind in the background (--fg-daemon: in the foreground), for
+                     edwinclient to attach to, as emacsclient does to emacs --daemon`}
   +LINE, +           start on line LINE of the first file (+ alone: its last line)
   +LINE:COL          start there on character COL of the line (from 1)
   -                  edit what arrives on standard input
@@ -79,6 +80,7 @@ ${LEAVE} Your init file is ~/.config/edwin/init.scm.
 const ESC_MS = Number(N.env('EDWIN_ESC_MS')) || 25;     // how long a lone ESC waits for the rest of a sequence
 const FENCE_MS = 60;                                     // how long the first draw waits for the terminal's replies
 const DRAIN_MS = 5000;                                   // how long quitting waits for edwind to confirm edits
+const WELCOME_MS = Number(N.env('EDWIN_TEST_WELCOME_MS')) || 30000;
 /* EDWIN_TRACE=1 logs how long each startup step took (in the log file, as console does). */
 const trace = N.env('EDWIN_TRACE') ? ((what: string) => console.log(`startup ${what} ${N.now().toFixed(1)} ms`)) : () => {};
 trace('main');
@@ -128,10 +130,16 @@ function parseArgs(argv: string[]) {
     else if (client && ['-n', '--no-wait'].includes(a)) noWait = true;
     else if (client && ['-a', '--start-daemon'].includes(a)) { /* main.rs started it */ }
     else if (client && (a === '-e' || a === '--eval')) o.eval = true;
-    else if (client && /^--(socket|remote)(=|$)/.test(a)) {
+    else if ((client && /^--socket(=|$)/.test(a)) || ((client || windows) && /^--remote(=|$)/.test(a))) {
       const v = a.includes('=') ? a.slice(a.indexOf('=') + 1) : argv[++i];
       if (!v) throw new Error(`${a.replace(/=.*/, '')} needs ${a.startsWith('--socket') ? 'a path' : 'a host'}`);
       if (++named > 1) throw new Error('--socket and --remote name one edwind; give one of them once');
+    }
+    else if (windows && /^(--daemon|--fg-daemon|-a|--start-daemon)$/.test(a)) {
+      throw new Error(`starting edwind with ${a} is not supported on Windows`);
+    }
+    else if (windows && !client && /^--socket(=|$)/.test(a)) {
+      throw new Error('for a local edwind on Windows, use edwinclient.exe --socket PIPE');
     }
     else if (a.startsWith('-') && a.length > 1) {
       const theirs = !client && /^(-a|-c|-e|-n|--(standalone|socket|remote|start-daemon|create-frame|eval|no-wait)(=.*)?)$/.test(a);
@@ -154,26 +162,43 @@ let opts: MainOpts;
 try { opts = parseArgs(N.args()); } catch (e) { N.eprint(`${NAME}: ${e.message}\n`); N.exit(2); return; }
 if (opts.help) { N.print(USAGE); N.exit(0); return; }
 if (opts.version) { N.print(VERSION + '\n'); N.exit(0); return; }
-/* edwinclient's edwind: main.rs attached to it, or said why not and left. */
-const edwind = client ? N.edwind() : null;
+/* main.rs opened the initial connection before taking the terminal. */
+const edwind = N.edwind();
 if (client && !edwind) { N.eprint('edwinclient: no edwind was attached\n'); N.exit(70); return; }
 if (opts.eval) { evaluate(opts.files, edwind!); return; }
+
+/* Only the first hello is a startup wait; after welcome a frame keeps the usual reconnect policy. */
+function welcomeDeadline(path: string, fail: (why: string) => void) {
+  let pending = true, timer: number | undefined;
+  const received = () => { pending = false; clearTimeout(timer); };
+  const reject = (why: string) => {
+    if (!pending) return;
+    received();
+    fail(`cannot attach to edwind at ${path}: ${why}`);
+  };
+  return {
+    sent() { timer = setTimeout(() => reject(`no welcome in ${WELCOME_MS / 1000} s`), WELCOME_MS); },
+    received,
+    closed(why: string | null) { reject('connection closed before welcome' + (why ? ': ' + why : '')); },
+  };
+}
 
 /* edwinclient -e: each form in turn, as a client of kind cli, whose failing form gives its error at once (a frame's
    would wait in the debugger). Its value goes to stdout as write prints it, and a newline; the first error ends
    the run with status 1. A definitional form enters edwind's image log as one typed in a frame does. */
-function evaluate(forms: string[], [, id]: [string, number]) {
+function evaluate(forms: string[], [path, id]: [string, number]) {
   let n = 0, done = false;
   const send = (m: object) => N.sockSend(id, JSON.stringify(m));
-  const end = (code: number, why?: string) => { if (done) return; done = true; if (why) N.eprint(`edwinclient: ${why}\n`); N.exit(code); };
+  const end = (code: number, why?: string) => { if (done) return; done = true; welcome.received(); if (why) N.eprint(`edwinclient: ${why}\n`); N.exit(code); };
+  const welcome = welcomeDeadline(path, why => end(1, why));
   const next = () => { if (n === forms.length) end(0); else send({ t: 'call', rid: 'e' + n, form: forms[n], ctx: {} }); };
   globalThis.__native.handlers.sock = (sid, line) => {
     if (sid !== id || done) return;
-    if (line === null) { end(1, 'edwind closed the connection' + (N.sockError(id) ? ': ' + N.sockError(id) : '')); return; }
+    if (line === null) { welcome.closed(N.sockError(id)); end(1, 'edwind closed the connection' + (N.sockError(id) ? ': ' + N.sockError(id) : '')); return; }
     let m: { t: string; rid?: string; msg?: string; value?: unknown; error?: { report: string } };
     try { m = JSON.parse(line); } catch (e) { end(1, 'edwind sent a line that is not JSON'); return; }
     if (m.t === 'ping') send({ t: 'pong', rid: m.rid });
-    else if (m.t === 'welcome') next();
+    else if (m.t === 'welcome') { welcome.received(); next(); }
     else if (m.t === 'error') end(1, m.msg || 'edwind refused the request');
     else if (m.t === 'result' && m.rid === 'e' + n) {
       if (m.error) { end(1, m.error.report); return; }
@@ -186,6 +211,7 @@ function evaluate(forms: string[], [, id]: [string, number]) {
     if (code) end(code);
   };
   send({ t: 'hello', proto: 1, cid: crypto.randomUUID().replace(/-/g, ''), kind: 'cli', device: 'edwinclient', caps: {} });
+  welcome.sent();
 }
 
 /* Standard input as a buffer (edwin -), read before the terminal is taken. */
@@ -193,19 +219,23 @@ const stdinText = opts.stdin ? N.readStdin() : null;
 /* The window main.rs opened (edwin -g, edwinclient -c), else the terminal. */
 const gui = N.guiSize() !== null;
 if (gui) N.load('native/gui');
-if (!gui && !N.ttyOpen()) { N.eprint(`${NAME}: no terminal to draw on (/dev/tty)\n`); N.exit(1); return; }
+if (!gui) {
+  try { if (!N.ttyOpen()) throw new Error('no terminal to draw on (/dev/tty)'); }
+  catch (e) { N.eprint(`${NAME}: ${e.message}\n`); N.exit(1); return; }
+}
 const screen = gui ? globalThis.EdGui.screen() : null;
 
 /* ---------- the terminal ---------- */
 const envOf = (k: string) => H.env(k) || '';
 const enc = gui ? null : T.encoder({ color: envOf('EDWIN_COLOR') || T.colorMode({ COLORTERM: envOf('COLORTERM'), TERM: envOf('TERM'), TERM_PROGRAM: envOf('TERM_PROGRAM') }), defaultColors: envOf('EDWIN_DEFAULT_COLORS') === '1' });
 const dec = gui ? null : T.decoder();
-const out = gui ? () => {} : (s: string) => N.ttyWrite(s);
+let terminalActive = !gui;
+const out = (s: string) => { if (terminalActive) N.ttyWrite(s); };
 let size = gui ? null : N.ttySize();
 const backend: EdDisplayBackend = gui ? screen!.backend : {
   tty: true,
   size: () => ({ cols: Math.max(8, size![0]), rows: Math.max(3, size![1]) }),
-  draw: m => out(enc!.draw(m)),
+  draw: m => { if (terminalActive) N.ttyWrite(enc!.draw(m)); },
   bell: () => out(enc!.bell()),
 };
 /* The theme: EDWIN_THEME, else what the terminal reports (the desktop's, in the window), else COLORFGBG, else
@@ -224,15 +254,29 @@ const isRemote = (p: string) => p.startsWith('ssh://');
 let firstId: number | null = edwind ? edwind[1] : null;
 
 /* ---------- the core: in the startup snapshot already (boot.ts, edwin's), or loaded now (edwinclient's) ---------- */
-if (!globalThis.EdBooted) { globalThis.EdBootAttach = client; N.load('native/boot'); trace('core loaded'); }
+if (!globalThis.EdBooted) { globalThis.EdBootAttach = !!edwind; N.load('native/boot'); trace('core loaded'); }
 const host = globalThis.EdHost;
 host.init!();
 globalThis.__native.thaw();
 host.onClipboard = gui ? s => screen!.clipboard(s) : s => { if (s.length <= 100000 && envOf('EDWIN_OSC52') !== '0') out(enc!.clipboard(s)); };
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
+if (gui) globalThis.EdGui.installSettings();
 
-let frame: EdFrame | null = null, quitting = false, escTimer: number | null = null;
-function leaveTerminal() { if (gui) return; out(enc!.leave()); N.ttyFlush(); N.ttyClose(); }
+let frame: EdFrame | null = null, quitting = false, exiting = false, escTimer: number | null = null;
+function leaveTerminal() {
+  if (!terminalActive) return;
+  out(enc!.leave());
+  terminalActive = false;  // The command loop can still redisplay before the native loop returns.
+}
+function finish(code: number, why?: string) {
+  if (exiting) return;
+  exiting = true;
+  if (why) { console.error(why); if (!windows) N.eprint(why + '\n'); }
+  leaveTerminal();
+  if (!gui) N.ttyClose();   // Flush the leave string, then restore termios and close /dev/tty.
+  if (why && windows) N.eprint(why + '\n');
+  N.exit(code);
+}
 /* End the program: storage flushed, the terminal given back, then exit with CODE. */
 async function quit(code: number) {
   if (quitting) return;
@@ -250,23 +294,23 @@ async function quit(code: number) {
      main.rs ends any child still left. */
   try { await Ed.lsp.shutdownAll(); } catch (e) { console.error(e); }
   try { host.suspend!(); } catch (e) { console.error(e); }
-  leaveTerminal();
-  if (attached && attached.unconfirmed) N.eprint(`edwinclient: edwind had not confirmed ${attached.unconfirmed} edit(s) when edwinclient quit\n`);
-  N.exit(code);
+  finish(code, attached?.unconfirmed ? `${NAME}: edwind had not confirmed ${attached.unconfirmed} edit(s) when ${NAME} quit` : undefined);
 }
 Ed.hooks.killEmacs = code => { quit(code); };
 Ed.hooks.suspendFrame = () => {
+  if (exiting) return;
+  if (!gui && windows) { Ed.message('Shell suspend is not supported on Windows'); return; }
   try { host.suspend!(); } catch (e) { console.error(e); }
   if (gui) { screen!.iconify(); return; }
-  out(enc!.leave()); N.ttyFlush();
-  N.suspend();              // returns once the shell has resumed us (SIGCONT)
-  resumed();
+  leaveTerminal();
+  try { N.suspend(); }       // Flushes the leave string, then stops until the shell resumes us (SIGCONT).
+  finally {
+    terminalActive = true;
+    size = N.ttySize();
+    out(enc!.enter()); N.ttyFlush();
+    if (frame) Ed.display.input(frame, { type: 'resize' });
+  }
 };
-function resumed() {
-  size = N.ttySize();
-  enc!.invalidate(); out(enc!.enter()); N.ttyFlush();
-  if (frame) Ed.display.input(frame, { type: 'resize' });
-}
 
 /* Modified files when the terminal hangs up or edwin is killed: copied into the state directory's rescue/,
    since nobody can be asked any more. */
@@ -310,15 +354,14 @@ globalThis.__native.handlers.gui = json => {
   });
 };
 globalThis.__native.handlers.signal = name => {
-  if (gui && (name === 'WINCH' || name === 'TSTP' || name === 'CONT')) return;
-  if (name === 'WINCH') { size = N.ttySize(); if (frame) Ed.display.input(frame, { type: 'resize' }); }
-  else if (name === 'TSTP') Ed.hooks.suspendFrame!();
-  else if (name === 'CONT') resumed();
+  if (exiting) return;
+  if (name === 'WINCH' || name === 'CONT') {
+    if (terminalActive) { size = N.ttySize(); if (frame) Ed.display.input(frame, { type: 'resize' }); }
+  } else if (name === 'TSTP') Ed.hooks.suspendFrame!();
   else if (name === 'HUP' || name === 'TERM' || name === 'INT' || name === 'QUIT') {
     rescue();
     try { host.suspend!(); } catch (e) { /* best effort */ }
-    if (name !== 'HUP') leaveTerminal();
-    N.exit(name === 'HUP' ? 1 : 128 + ({ INT: 2, QUIT: 3, TERM: 15 })[name]);
+    finish(name === 'HUP' ? 1 : 128 + ({ INT: 2, QUIT: 3, TERM: 15 })[name]);
   }
 };
 
@@ -330,21 +373,39 @@ globalThis.__native.handlers.sock = (id, line) => {
   if (!ws) return;
   if (line === null) {
     sockets.delete(id);
+    if (windows && ws.onclose) ws.onclose({ code: 1006 }); // Let startup consume the reason first.
     const why = N.sockError(id);
     if (why) console.error(`edwind connection closed: ${why}`);
-    if (ws.onclose) ws.onclose({ code: 1006 });
+    if (!windows && ws.onclose) ws.onclose({ code: 1006 });
   }
   else if (ws.onmessage) ws.onmessage({ data: line });
 };
-/* A WebSocket-shaped transport over edwind's Unix socket (one JSON message per line), as sync.ts wants. A remote
+/* A WebSocket-shaped transport over edwind's stream (one JSON message per line), as sync.ts wants. A remote
    one reconnects without waiting: ssh connects while the editor runs, and a failure is a close. */
 const transport = (path: string) => (): EdTransport => {
   const ws: EdTransport = { onopen: null, onmessage: null, onclose: null, onerror: null, readyState: 0 };
+  const initial = firstId !== null;
   let id: number;
-  try { if (firstId !== null) { id = firstId; firstId = null; } else id = N.sockOpen(path); } catch (e) { setTimeout(() => { if (ws.onerror) ws.onerror(e); if (ws.onclose) ws.onclose({ code: 1006 }); }, 0); return ws; }
+  try { if (firstId !== null) { id = firstId; firstId = null; } else id = N.sockOpen(path); } catch (e) {
+    if (windows && isRemote(path)) console.error(`edwind connection failed: ${e.message}`);
+    setTimeout(() => { if (ws.onerror) ws.onerror(e); if (ws.onclose) ws.onclose({ code: 1006 }); }, 0);
+    return ws;
+  }
   sockets.set(id, ws);
   ws.send = s => N.sockSend(id, s);
   ws.close = () => { sockets.delete(id); N.sockClose(id); ws.readyState = 3; };
+  if (initial) {
+    const stop = () => { offWelcome(); offState(); };
+    const welcome = welcomeDeadline(path, why => {
+      stop(); finish(1, `${NAME}: ${why}`);
+    });
+    const send = ws.send;
+    ws.send = hello => { ws.send = send; send(hello); welcome.sent(); };
+    const offWelcome = Ed.sync.on('welcome', () => { welcome.received(); stop(); });
+    const offState = Ed.sync.on('state', state => {
+      if (state === 'offline') welcome.closed(N.sockError(id));
+    });
+  }
   setTimeout(() => { ws.readyState = 1; if (ws.onopen) ws.onopen(); }, 0);
   return ws;
 };
@@ -373,7 +434,8 @@ function lineMessage(b: EdBuffer) {
    the notes directory's path. Inside, names resolve against the buffer's directory, as in TRAMP: from a note, the
    remote notes directory. */
 let remote = false, notesRoot = '', visitHere = (name: string) => Ed.visit(name);
-const remoteNote = (name: string) => remote && notesRoot && !/^(\/|~|\.\.?(\/|$))/.test(name);
+const remoteNote = (name: string) => remote && notesRoot && !/^(\/|~|\.\.?(\/|$))/.test(name)
+  && !(windows && /^(?:[a-z]:[/\\]|\\|\.\.?\\)/i.test(name));
 async function start() {
   Ed.reloadPersistent();
   L.set('load-path', L.listOf(host.loadPath));
@@ -404,8 +466,9 @@ async function start() {
   /* -f's name, checked once the init files (edwind's, or the user's own) have defined their commands, and before
      a file is visited: a name that is no command changes nothing. The name is only interned, never read. */
   if (opts.funcall !== null && !Ed.isCommand(L.intern(opts.funcall))) {
-    leaveTerminal(); N.eprint(`${NAME}: ${opts.funcall} is not a command\n`); N.exit(1); return;
+    finish(1, `${NAME}: ${opts.funcall} is not a command`); return;
   }
+  const bootMessage = edwind ? E.echo : '';
   let first: EdBuffer | null = null;
   if (stdinText !== null) {
     const b = Ed.getBufferCreate('*stdin*'); b.text = stdinText; b.pt = 0; b.modified = false; Ed.setWindowBuffer(b); first = b;
@@ -439,6 +502,8 @@ async function start() {
   /* Said once the frame is there: the echo area belongs to a frame. */
   if (failed.length) Ed.message(failed.join('; '));
   else if (first && first.file) Ed.message(fresh.has(first) ? `"${Ed.fileLabel(first.file)}" [New]` : lineMessage(first));
+  // The served boot logged this before the frame had its own echo area.
+  if (bootMessage) frame.echo = bootMessage;
   Ed.render();
   /* As the key <cmd:NAME> (the window's close button's way), after +LINE:COL has placed point. The command loop
      reads it before any typed key: input reaches a frame only once there is one, and nothing since makeFrame above
@@ -446,5 +511,5 @@ async function start() {
   if (opts.funcall !== null) Ed.feedKey(`<cmd:${opts.funcall}>`);
   if (N.env('EDWIN_TRACE')) setTimeout(() => trace('first draw'), 0);
 }
-start().catch(e => { console.error(e); leaveTerminal(); N.eprint(`${NAME}: ` + (e && e.stack || e) + '\n'); N.exit(70); });
+start().catch(e => finish(70, `${NAME}: ` + (e && e.stack || e)));
 })();

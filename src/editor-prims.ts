@@ -228,13 +228,16 @@ let matchOneBased = false;
 D('search-forward', 'STRING &optional BOUND NOERROR COUNT', 'Search forward for STRING; move point to the end of the match.', ([s, bound, noerr, count]) => searchStr(s, bound, noerr, count, 1));
 D('search-backward', 'STRING &optional BOUND NOERROR COUNT', 'Search backward for STRING; move point to the start of the match.', ([s, bound, noerr, count]) => searchStr(s, bound, noerr, count, -1));
 function searchStr(s: SchemeValue, bound: SchemeValue, noerr: SchemeValue, count: SchemeValue, dir: number) {
-  const b = cur(); str(s);
-  const fold = truthy(L.get('case-fold-search')) && s === (s as string).toLowerCase();
-  const hay = fold ? b.text.toLowerCase() : b.text, needle = fold ? (s as string).toLowerCase() : s as string;
+  const b = cur(), needle = str(s);
+  const fold = truthy(L.get('case-fold-search')) && needle === needle.toLowerCase();
+  /* Keep whole-string lowercasing: Unicode can expand, affecting the existing match offsets. */
+  const folded = fold ? b.text.toLowerCase() : null;
   const lim = L.absent(bound) ? null : clampPos(b, num(bound) - 1);
   let p = b.pt, n = optNum(count, 1); if (n < 0) { dir = -dir; n = -n; }
   for (let k = 0; k < n; k++) {
-    const i = dir > 0 ? hay.indexOf(needle, p) : (p - 1 >= 0 ? hay.lastIndexOf(needle, p - needle.length) : -1);
+    const start = dir > 0 ? p : p - needle.length;
+    const hay = folded ?? (Number.isInteger(start) && start >= 0 && start <= b.rope.length ? b.rope : b.text);
+    const i = dir > 0 ? hay.indexOf(needle, start) : (p - 1 >= 0 ? hay.lastIndexOf(needle, start) : -1);
     const ok = i >= 0 && (lim === null || (dir > 0 ? i + needle.length <= lim : i >= lim));
     if (!ok) return failSearch(b, noerr, lim, dir, s);
     matchOneBased = true; setMatchData([needle], i); matchData[0] = [i, i + needle.length];
@@ -764,13 +767,18 @@ function describeFn(sym: SchemeValue) {
   if (L.S.macros.has(name)) return `${name} is a macro.\n\n${L.S.gdoc.get(name) || 'Not documented.'}\n`;
   let f: SchemeProcedure; try { f = L.toFn(sym); } catch (e) { return `${name} is not defined as a procedure.`; }
   const scheme = typeof f.params !== 'string';
-  const kind = scheme ? 'a procedure defined in Scheme' : 'a built-in procedure written in JavaScript';
+  const kind = f.nativeModule ? 'a native module primitive' : scheme ? 'a procedure defined in Scheme' : 'a built-in procedure written in JavaScript';
   const inter = Ed.isCommand(f) ? 'an interactive command, ' + kind : kind;
   const keys = Ed.whereIs(sym);
   let out = `${name} is ${inter}.\n\n`;
   /* Where it runs (R4.48, R4.27): a primitive's or command's where mark; plain Scheme runs in every runtime. */
-  const where = f.where || (scheme ? null : 'both');
+  const where = f.where || (scheme || f.nativeModule ? null : 'both');
   if (where) out += `It runs ${where === 'server' ? 'on the server' : where === 'frame' ? 'in frames' : 'in every runtime'}.\n\n`;
+  if (f.nativeModule) {
+    const min = f.arity!, max = min + f.optional!;
+    out += `It runs in this native editor; loaded from ${f.nativeModule}.\n`;
+    out += `Arity: ${f.rest ? `${min} or more` : min === max ? min : `${min} to ${max}`}.\n\n`;
+  }
   if (keys.length) out += `It is bound to ${keys.join(', ')}.\n\n`;
   out += signature(name, f) + '\n\n' + (f.doc || 'Not documented.') + '\n';
   const ads = Ed.adviceOf(name);
@@ -779,7 +787,13 @@ function describeFn(sym: SchemeValue) {
   if (f.procName && f.procName !== name) out = `${name} is an alias for ‘${f.procName}’.\n\n` + out;
   return out;
 }
-CMD('describe-function', 'aDescribe function: ', 'FUNCTION', 'Show the documentation of FUNCTION.', ([s]) => { helpBuffer(describeFn(s)); return false; });
+function showFunctionHelp(sym: SchemeValue, heading = '') {
+  const f = L.fnOrNull(sym);
+  const pending = f && Ed.hooks.loadPrimitiveDocs?.(f);
+  if (pending) return pending.then(() => { helpBuffer(heading + describeFn(sym)); return false; });
+  helpBuffer(heading + describeFn(sym)); return false;
+}
+CMD('describe-function', 'aDescribe function: ', 'FUNCTION', 'Show the documentation of FUNCTION.', ([s]) => showFunctionHelp(s));
 CMD('describe-variable', 'vDescribe variable: ', 'VARIABLE', 'Show the value and documentation of VARIABLE.', ([s]) => {
   let v: SchemeValue; try { v = L.get((s as SchemeSym).name); } catch (e) { v = undefined; }
   helpBuffer(`${(s as SchemeSym).name}’s value is ${v === undefined ? 'unbound' : pr(v, true)}\n\n${L.S.gdoc.get((s as SchemeSym).name) || 'Not documented as a variable.'}\n`); return false;
@@ -787,8 +801,7 @@ CMD('describe-variable', 'vDescribe variable: ', 'VARIABLE', 'Show the value and
 CMD('describe-key', 'kDescribe key: ', 'KEY', 'Show which command KEY runs, with its documentation.', ([k]) => {
   const d = Ed.lookupKey(k as string, E.win!);
   if (d === undefined || d === Ed.PREFIX) { Ed.message(`${k} is undefined`); return false; }
-  helpBuffer(`${k} runs the command ${L.cmdName(d)} (found in ${keyOwner(k as string)}).\n\n` + describeFn(d));
-  return false;
+  return showFunctionHelp(d, `${k} runs the command ${L.cmdName(d)} (found in ${keyOwner(k as string)}).\n\n`);
 });
 CMD('describe-key-briefly', 'kDescribe key briefly: ', 'KEY', 'Show which command KEY runs in the echo area.', ([k]) => {
   const d = Ed.lookupKey(k as string, E.win!); Ed.message(d === undefined || d === Ed.PREFIX ? `${k} is undefined` : `${k} runs the command ${pr(d)}`); return false;
@@ -933,15 +946,21 @@ function writeTo(b: EdBuffer, given: string) {
   if (Ed.hooks.wrote) Ed.hooks.wrote(b, name);
   Ed.message(ok ? `Wrote ${fileLabel(name)}` : `Wrote ${name} (kept for this session only: browser storage is unavailable)`);
 }
-CMD('save-buffer', async () => (cur().file ? [] : [await Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list())]),
-  '&optional FILENAME', 'Save the current buffer to its file, asking for a name if it has none.', ([n]) => {
+CMD('save-buffer', async () => (cur().file || cur().brainNote ? [] : [await Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list())]),
+  '&optional FILENAME', 'Save the current buffer. A buffer without a save target asks for a file name.', ([n]) => {
     const b = cur();
+    if (b.brainNote) {
+      if (n !== undefined) signal('user-error', 'A brain note cannot be saved as a file');
+      return Brain.saveNote(b);
+    }
     if (b.shared && Ed.hooks.saveShared) return Ed.hooks.saveShared(b);
     if (b.file && !b.modified && n === undefined) { Ed.message('(No changes need to be saved)'); return false; }
     writeTo(b, n === undefined ? b.file! : str(n)); return false;
   });
 CMD('write-file', 'FWrite file: ', 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
-  const b = cur(); writeTo(b, str(n));
+  const b = cur();
+  if (b.brainNote) signal('user-error', 'A brain note cannot be saved as a file');
+  writeTo(b, str(n));
   if (!Ed.getBuffer(n as string) && !b.name.startsWith('*')) b.name = n as string;
   const m = Ed.modeFor(n as string); if (m !== 'fundamental-mode' && m !== b.mode) { b.mode = m; turnOnVisitedMode(b); }
   return false;
@@ -1098,6 +1117,7 @@ for (const [a, b] of [['bob?', 'bobp'], ['eob?', 'eobp'], ['bol?', 'bolp'], ['eo
   ['buffer-modified?', 'buffer-modified-p'], ['buffer?', 'bufferp'], ['keymap?', 'keymapp'], ['file-exists?', 'file-exists-p'], ['looking-at?', 'looking-at'],
   ['looking-back?', 'looking-back'], ['string-match?', 'string-match-p'], ['buffer-file-name', 'buffer-file-name']]) if (a !== b && L.fnOrNull(intern(b))) alias(a, b);
 D('buffer-file-name', '[buffer]', 'Name of the file BUFFER visits, or #f.', ([b]) => Ed.toBuffer(b === undefined ? false : b).file ?? false);
+D('brain-note-buffer?', '', 'Non-nil if the current buffer saves to brain rather than to a file.', () => !!cur().brainNote);
 D('buffer-read-only?', '[buffer]', '#t if BUFFER is read-only.', ([b]) => Ed.toBuffer(b === undefined ? false : b).readOnly);
 D('set-buffer-read-only!', 'flag [buffer]', 'Make the buffer read-only or not.', ([f, b]) => { Ed.toBuffer(b === undefined ? false : b).readOnly = truthy(f); return false; });
 D('major-mode', '[buffer]', 'The major mode of BUFFER as a symbol.', ([b]) => intern(Ed.toBuffer(b === undefined ? false : b).mode));
@@ -1509,6 +1529,7 @@ L.S.hooks.readFile = path => {
   const c = m ? host.config(m[1]) : null;
   return c !== null && c !== undefined ? c : null;
 };
+L.S.hooks.modules = host.modules ?? null;
 L.set('load-path', listOf(host.loadPath.slice()));
 
 /* ---------- buffer ports (R4.4): output inserted at a marker, as edits ---------- */
@@ -1657,6 +1678,7 @@ let booted = false;
 function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
   if (booted) throw new Error('Edwin has already booted');
   if (opts.host && opts.host !== host) throw new Error('Ed.boot: a different host from the one Edwin loaded with');
+  if (opts.frame && !E.frames.includes(opts.frame)) signal('wrong-type-argument', 'not a live frame', opts.frame);
   booted = true; E.booted = true; servedBoot = !!opts.served;
   for (const n of ['global-map', 'minibuffer-local-map', 'scheme-mode-map', 'scheme-interaction-mode-map', 'special-mode-map', 'fundamental-mode-map', 'org-mode-map', 'text-mode-map'])
     L.set(n, new Ed.Keymap(n));
@@ -1702,14 +1724,15 @@ function wire(f: EdFrame) {
   const on = <K extends keyof HTMLElementEventMap>(el: EventTarget, type: K, fn: (e: HTMLElementEventMap[K]) => void, o?: AddEventListenerOptions) => { el.addEventListener(type, fn as EventListener, o); f.listeners.push([el, type, fn, o]); };
   const focus = () => { if (doc.activeElement !== ta) ta.focus({ preventScroll: true }); };
   const focusHook = (name: string) => { try { L.resetOps(); L.runHook(name); } catch (e) { Ed.reportError(e); } };
-  on(ta, 'focus', () => {
+  const onFocus = () => {
     /* Focus follows the textarea: the frame becomes the selected one, and a minibuffer left open in another
        frame is abandoned (one command loop serves every frame). */
     const prev = E.frame;
     if (prev && prev !== f && prev.mini) { prev.mini.done = { quit: true }; Ed.feedKey('<cmd:ignore>'); }
     if (E.frames.includes(f)) Ed.selectFrame(f);
     f.focused = true; focusHook('focus-in-hook'); Ed.frameEvent('focus', f); Ed.render();
-  });
+  };
+  on(ta, 'focus', onFocus);
   on(ta, 'blur', () => { f.focused = false; focusHook('focus-out-hook'); Ed.frameEvent('blur', f); Ed.render(); });
   let composing = false, leaderSaid = false;
   on(ta, 'keydown', e => {
@@ -1782,7 +1805,10 @@ function wire(f: EdFrame) {
       else Ed.feedKey('<cmd:' + btn.dataset.cmd + '>');
     });
   }
-  if (f.legacy) focus();
+  if (f.legacy) {
+    if (doc.activeElement === ta) onFocus(); // Focus arrived before boot installed the listener.
+    else focus();
+  }
 }
 Ed.hooks.wireFrame = wire;
 /* Wheel scrolling of a window, wired once per window element when it is made (every frame). */

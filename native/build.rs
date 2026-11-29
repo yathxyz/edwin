@@ -7,27 +7,38 @@
 #[allow(dead_code)]
 #[path = "src/bridge.rs"]
 mod bridge;
+#[path = "src/modules.rs"]
+mod modules;
 #[allow(dead_code)]
 #[path = "src/natives.rs"]
 mod natives;
+#[cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "src/open.rs"]
 mod open;
+#[cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "src/proc.rs"]
 mod proc;
+#[allow(dead_code)]
+#[path = "src/program.rs"]
+mod program;
 #[allow(dead_code)]
 #[path = "src/snapshot.rs"]
 mod snapshot;
 #[allow(dead_code)]
 #[path = "src/sources.rs"]
 mod sources;
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "src/syntax.rs"]
 mod syntax;
 #[allow(dead_code)]
-#[path = "src/sys.rs"]
+#[path = "src/sys/host.rs"]
 mod sys;
+#[allow(dead_code)]
+#[path = "src/workers.rs"]
+mod workers;
 
 use std::path::PathBuf;
 
@@ -39,7 +50,7 @@ fn icu_data() -> PathBuf {
         .or_else(|| {
             let home = std::env::var_os("CARGO_HOME")
                 .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))?;
+                .or_else(|| std::env::home_dir().map(|h| h.join(".cargo")))?;
             let reg = home.join("registry").join("src");
             std::fs::read_dir(reg)
                 .ok()?

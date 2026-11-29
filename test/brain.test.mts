@@ -6,7 +6,8 @@
 // what only brain knows; a daily is made on disk through edwind. Tasks: edwind reads with the read token and
 // writes with the task token, a task's fields only; the agenda shows the week and every open task; its keys
 // change the task at point against the revision shown, say what brain replaced and what it refused;
-// brain-task-add sends the selection and the note's id.
+// a task is written in a buffer of its own, its fields in the front matter, from a selection and the note's id.
+// Held notes are fileless Markdown, saved against the exact revision read, using a notes-only token.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -24,7 +25,8 @@ const require = createRequire(import.meta.url);
 const { createHost, loadEdwin, memoryStorage } = require('../src/host-node.cts');
 
 const TOKEN = 'brain-read-token-for-the-tests-0123456789', TASK_TOKEN = 'brain-task-token-for-the-tests-9876543210';
-interface Node { id: string; kind: string; title: string; aliases?: string[]; tags: string[]; org_id?: string; path?: string; body?: string; props?: Record<string, unknown>; links?: string[][] }
+const NOTES_TOKEN = 'brain-notes-token-for-the-tests-1204987653';
+interface Node { id: string; kind: string; title: string; aliases?: string[]; tags: string[]; org_id?: string; path?: string; body?: string; props?: Record<string, unknown>; links?: string[][]; revision?: number }
 const id = (n: number, tail = '') => `${String(n).repeat(8)}-0000-4000-8000-${(tail || String(n).repeat(12)).padStart(12, '0')}`;
 const ALPHA: Node = { id: id(1), kind: 'note', title: 'Alpha note', aliases: ['First letter'], tags: ['roam'], org_id: 'a-file', path: 'alpha.org' };
 const SECTION: Node = { id: id(2), kind: 'note', title: 'Section', tags: ['roam'], org_id: 'a-section', path: 'alpha.org' };
@@ -42,7 +44,10 @@ const WIP: Node = { id: id(8, 'b2'), kind: 'reference', title: '[WIP] Roadmap', 
 const FAR: Node = { id: id(8, 'c1'), kind: 'note', title: 'Faraway', tags: ['roam'], org_id: 'far-id', path: 'far/away.org' };
 const VANISHED: Node = { id: id(8, 'c2'), kind: 'note', title: 'Vanished', tags: ['roam'], org_id: 'vanished-id', path: 'vanished.org' };
 const MISLAID: Node = { id: id(8, 'c3'), kind: 'note', title: 'Mislaid', tags: ['roam'], org_id: 'mislaid-id', path: 'nowhere/mislaid.org' };
-const NODES = [ALPHA, SECTION, BETA, DEEP, TASK, MEET_NOTE, MEET_TASK, STAND_1, STAND_2, EXACT, WIP, FAR, VANISHED, MISLAID];
+const HELD: Node = { id: id(9, 'a1'), kind: 'note', title: 'Held note', tags: ['own'], body: '# Markdown\n\nExact text  \n', revision: 4 };
+const STALE: Node = { id: id(9, 'a2'), kind: 'note', title: 'Stale note', tags: [], body: 'Old text', revision: 6 };
+const TOMBSTONE: Node = { id: id(9, 'a3'), kind: 'note', title: 'Tombstone', tags: [], props: { sources: [] } };
+const NODES = [ALPHA, SECTION, BETA, DEEP, TASK, MEET_NOTE, MEET_TASK, STAND_1, STAND_2, EXACT, WIP, FAR, VANISHED, MISLAID, HELD, STALE, TOMBSTONE];
 ALPHA.links = [['linked from', BETA.id], ['linked from', TASK.id], ['links_to', SECTION.id]];
 TASK.links = [['about', ALPHA.id]];
 const byId = (i: string) => NODES.find(n => n.id === i)!;
@@ -60,7 +65,7 @@ function nodeOf(ref: string) {
   const n = NODES.find(x => x.id === ref || (x.org_id && 'org-id:' + x.org_id === ref)), t = TASKS.find(x => x.id === ref);
   if (t) return { ...taskView(t), identifiers: [], links: [] };
   if (!n) return null;
-  return { id: n.id, kind: n.kind, title: n.title, body: n.body ?? null, props: n.kind === 'note' ? { sources: [n.path] } : n.props ?? {}, tags: n.tags, trust: 'owner', updated_at: '2026-11-10T10:00:00Z',
+  return { id: n.id, kind: n.kind, title: n.title, body: n.body ?? null, props: n.path ? { sources: [n.path] } : n.props ?? {}, tags: n.tags, trust: 'owner', revision: n.revision ?? 1, updated_at: '2026-11-10T10:00:00Z',
     identifiers: n.org_id ? [{ scheme: 'org-id', value: n.org_id }] : [],
     links: (n.links || []).map(([rel, to], i) => ({ rel, forward: rel !== 'linked from', edge_id: `e${i}`, id: to, kind: byId(to).kind, title: byId(to).title, tags: byId(to).tags })) };
 }
@@ -153,6 +158,27 @@ function tasksRoute(method: string, u: URL, auth: string | undefined, session: u
   const clashes = change(t, body);
   return send(200, { ...taskView(t), clashes });
 }
+
+function writeNode(method: string, u: URL, auth: string | undefined, session: unknown, body: Record<string, unknown>, send: Send) {
+  written.push({ method, path: u.pathname, auth, session, body });
+  if (auth !== `Bearer ${NOTES_TOKEN}`) return send(403, { error: 'this token does not write notes' });
+  if (Buffer.byteLength(JSON.stringify(body)) > 2 * 1024 * 1024) return send(413, { error: 'body too large' });
+  if (tagList(body.tags).includes('denied')) return send(403, { error: 'outside your clearance: denied' });
+  if (method === 'POST' && u.pathname === '/v1/nodes') {
+    const n: Node = { id: id(9, String(NODES.length)), kind: String(body.kind), title: String(body.title), body: String(body.body), tags: tagList(body.tags), revision: 1 };
+    NODES.push(n);
+    return send(201, nodeOf(n.id));
+  }
+  const n = method === 'PATCH' ? byId(u.pathname.slice('/v1/nodes/'.length)) : null;
+  if (!n) return send(404, { error: 'no such node' });
+  if (n.kind !== 'note' || n.path || Object.hasOwn(n.props ?? {}, 'sources')) return send(403, { error: 'not a held note' });
+  if (body.expect_revision !== n.revision) return send(409, { error: `stale revision: current revision is ${n.revision}` });
+  if (typeof body.title === 'string') n.title = body.title;
+  if (typeof body.body === 'string') n.body = body.body;
+  if (Array.isArray(body.tags)) n.tags = tagList(body.tags);
+  n.revision = n.revision! + 1;
+  return send(200, nodeOf(n.id));
+}
 const asked: { url: string; auth: string | undefined }[] = [];
 /* While set, brain answers no question about tasks: a write is taken and the view after it is not given. */
 let readsFail = false;
@@ -191,6 +217,7 @@ const brain = http.createServer((req, res) => {
     asked.push({ url: req.url!, auth: req.headers.authorization });
     if (readsFail && req.method === 'GET' && (u.pathname === '/v1/agenda' || u.pathname === '/v1/tasks')) return send(503, { error: 'brain is away' });
     if (u.pathname === '/v1/agenda' || u.pathname === '/v1/tasks' || u.pathname.startsWith('/v1/tasks/')) return tasksRoute(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], sent ? JSON.parse(sent) : {}, send);
+    if (req.method !== 'GET' && (u.pathname === '/v1/nodes' || u.pathname.startsWith('/v1/nodes/'))) return writeNode(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], JSON.parse(sent), send);
     if (req.method !== 'GET') return send(404, { error: 'no such route' });
     if (u.pathname === '/v1/titles') return send(200, { results: titles(u.searchParams.get('q') || '', u.searchParams.get('kind')).slice(0, Number(u.searchParams.get('limit'))) }, u.searchParams.get('q') === 'al' ? SLOW_MS : 0);
     const n = u.pathname.startsWith('/v1/nodes/') ? nodeOf(decodeURIComponent(u.pathname.slice('/v1/nodes/'.length))) : null;
@@ -262,11 +289,16 @@ async function visit(p: string) {
 /* Start a command that reads a node and wait for its minibuffer. */
 async function ask(k: string) { await keys(k); await until(() => E.mini, 'the minibuffer'); assert.equal(E.mini.prompt, 'Node: '); }
 const closedPort = () => new Promise<number>(r => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = (s.address() as AddressInfo).port; s.close(() => r(p)); }); });
-const makeCreds = (d: TestDir) => { const c = path.join(d.root, 'creds'); fs.mkdirSync(c, { mode: 0o700 }); for (const n of ['brain-token', 'brain-read-token']) fs.writeFileSync(path.join(c, n), TOKEN + '\n', { mode: 0o400 }); fs.writeFileSync(path.join(c, 'brain-task-token'), TASK_TOKEN + '\n', { mode: 0o400 }); return c; };
+const makeCreds = (d: TestDir) => {
+  const c = path.join(d.root, 'creds'); fs.mkdirSync(c, { mode: 0o700 });
+  for (const [n, token] of Object.entries({ 'brain-token': TOKEN, 'brain-read-token': TOKEN, 'brain-task-token': TASK_TOKEN, 'brain-notes-token': NOTES_TOKEN }))
+    fs.writeFileSync(path.join(c, n), token + '\n', { mode: 0o400 });
+  return c;
+};
 
 before(async () => {
   url = await new Promise<string>(r => brain.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${(brain.address() as AddressInfo).port}`)));
-  dir = makeDir({ brain: { url, readCredential: 'brain-read-token', taskCredential: 'brain-task-token' }, logLevel: 'debug' });
+  dir = makeDir({ brain: { url, readCredential: 'brain-read-token', taskCredential: 'brain-task-token', notesCredential: 'brain-notes-token', noteTags: ['prv'] }, logLevel: 'debug' });
   creds = makeCreds(dir);
   note('alpha.org', ALPHA_ORG);
   note('sub/beta.md', '---\nid: b-file\ntitle: Beta\n---\n\nSee [Alpha](id:a-file).\n');
@@ -644,6 +676,89 @@ const answer = async (key: string, text: string) => { await keys(key); await unt
 const lastWrite = () => written[written.length - 1];
 const classAt = (b: EdwinCore, at: number): string => { const r = Ed.hooks.lexSeg(b, 0, b.text.length, b.text); return r.names[r.cls[at]]; };
 
+test('held notes open as fileless Markdown and successive saves use successive revisions', async () => {
+  await visit('host.org');
+  await L.call('brain-node-find', [HELD.id]);
+  const b = cur(), original = HELD.body!;
+  assert.equal(b.mode, 'markdown-mode'); assert.equal(b.file, null); assert.equal(b.readOnly, false);
+  assert.equal(b.text, original); assert.equal(b.modified, false);
+  await keys('i'); await type('Draft '); await keys('ESC C-x C-s');
+  assert.deepEqual(lastWrite(), { method: 'PATCH', path: `/v1/nodes/${HELD.id}`, auth: `Bearer ${NOTES_TOKEN}`, session: 'edwind',
+    body: { body: `Draft ${original}`, expect_revision: 4 } });
+  assert.equal(HELD.revision, 5); assert.equal(b.modified, false); assert.deepEqual(HELD.tags, ['own']);
+  await keys('i'); await type('X'); await keys('ESC');
+  await saying('Saved brain note: Held note', () => answer(':', 'w'));
+  assert.deepEqual(lastWrite().body, { body: b.text, expect_revision: 5 });
+  assert.equal(HELD.revision, 6); assert.equal(b.modified, false); assert.equal(b.file, null);
+  b.pt = 0; Ed.insertText(b, '[Attachment](file:relative.png)\n'); b.pt = 0;
+  await saying('no directory for relative file links', () => Ed.runCommand(L.intern('org-open-at-point')));
+});
+
+test('a stale save and quit leaves the draft unsaved and shows the current Markdown separately', async () => {
+  await visit('host.org');
+  await L.call('brain-node-find', [STALE.id]);
+  const b = cur();
+  await keys('i'); await type('My edit: '); await keys('ESC');
+  STALE.body = 'New text in brain\n'; STALE.revision = 7;
+  await L.call('brain-node-find', [STALE.id]);
+  assert.equal(cur(), b, 'opening again does not rebase or replace local edits');
+  await saying('brain: stale revision: current revision is 7', () => answer(':', 'wq'));
+  assert.equal(cur(), b); assert.equal(b.modified, true); assert.equal(b.text, 'My edit: Old text');
+  assert.equal(lastWrite().body.expect_revision, 6); assert.equal(STALE.body, 'New text in brain\n');
+  const current = Ed.windowList().find((w: EdwinCore) => w.buffer !== b)?.buffer;
+  assert.equal(current?.text, STALE.body); assert.equal(current?.readOnly, true);
+});
+
+test('brain-new-note accepts a title, creates on first save and patches on the next', async () => {
+  await visit('host.org');
+  const writes = written.length;
+  await keys('M-x'); await type('brain-new-note\n');
+  await until(() => E.mini?.prompt === 'Note title: ', 'title prompt');
+  await type('New held note\n');
+  const b = cur();
+  assert.equal(b.text, ''); assert.equal(b.file, null); assert.equal(b.mode, 'markdown-mode');
+  assert.equal(written.length, writes);
+  await saying('visits no file to tangle relative to', () => Ed.runCommand(L.intern('babel-tangle')));
+  await saying('cannot be saved as a file', () => answer(':', 'sav not-a-file.md'));
+  assert.equal(Ed.Store.get('not-a-file.md'), null);
+  await keys('i'); await type('New Markdown body'); await keys('ESC C-x C-s');
+  assert.deepEqual(lastWrite(), { method: 'POST', path: '/v1/nodes', auth: `Bearer ${NOTES_TOKEN}`, session: 'edwind',
+    body: { kind: 'note', title: 'New held note', body: 'New Markdown body', tags: ['prv'] } });
+  assert.equal(b.modified, false);
+  const made = NODES.find(n => n.title === 'New held note')!;
+  await keys('A'); await type('!'); await keys('ESC');
+  await answer(':', 'wq');
+  await until(() => !E.buffers.includes(b), 'saved note buffer closed');
+  assert.equal(lastWrite().method, 'PATCH'); assert.equal(lastWrite().path, `/v1/nodes/${made.id}`);
+  assert.deepEqual(lastWrite().body, { body: 'New Markdown body!', expect_revision: 1 });
+});
+
+test('note commands pass only note fields, require a revision and reject other records before writing', async () => {
+  const start = written.length;
+  for (const n of [TASK, ALPHA, TOMBSTONE]) {
+    const r = await sync.call({ cmd: 'brain-note-set', args: [n.id, { expect_revision: 1, body: 'no', kind: 'note', props: {} }] });
+    assert.equal(r.error.condition, 'brain-refused'); assert.match(r.error.report, /Only notes held in brain/);
+  }
+  assert.equal(written.length, start);
+  const before = asked.length;
+  for (const revision of [undefined, null, '1', 1.5]) {
+    const r = await sync.call({ cmd: 'brain-note-set', args: [HELD.id, { expect_revision: revision }] });
+    assert.equal(r.error.condition, 'wrong-type-argument');
+  }
+  assert.equal(asked.length, before);
+  const added = await sync.call({ cmd: 'brain-note-add', args: [{ title: 'Quiet note title', body: 'Quiet note body', tags: [], kind: 'task', props: { sources: ['bad'] }, identifiers: [] }] });
+  assert.deepEqual(lastWrite().body, { title: 'Quiet note title', body: 'Quiet note body', tags: [], kind: 'note' });
+  const set = await sync.call({ cmd: 'brain-note-set', args: [added.value.id, { title: 'Renamed', tags: ['new'], expect_revision: 1, base_revision: 2, links: [] }] });
+  assert.deepEqual(lastWrite().body, { title: 'Renamed', tags: ['new'], expect_revision: 1 });
+  assert.equal(set.value.title, 'Renamed');
+  assert.deepEqual(asked[asked.length - 2], { url: `/v1/nodes/${added.value.id}`, auth: `Bearer ${NOTES_TOKEN}` });
+  for (const [fields, reason] of [[{ tags: ['denied'] }, 'outside your clearance: denied'], [{ body: 'x'.repeat(2 * 1024 * 1024) }, 'body too large']] as const) {
+    const r = await sync.call({ cmd: 'brain-note-set', args: [added.value.id, { expect_revision: 2, ...fields }] });
+    assert.equal(r.error.condition, 'brain-refused'); assert.equal(r.error.report, `brain: ${reason}`);
+  }
+  for (const privateText of [NOTES_TOKEN, 'Quiet note title', 'Quiet note body', added.value.id]) assert.ok(!child.logs.includes(privateText));
+});
+
 test('edwind reads tasks with the read token and writes them with the task token: a task’s fields only, and none of it logged', async () => {
   resetTasks();
   const a = await sync.call({ cmd: 'brain-agenda', args: [{ from: '2026-11-10', days: 3, q: 'not-passed-on' }] });
@@ -683,7 +798,7 @@ test('edwind reads tasks with the read token and writes them with the task token
   for (const secret of [TOKEN, TASK_TOKEN, 'Quiet-title-words', 'Quiet-body-words', 'zebra-task-words', 'not-passed-on', taskN(8).id]) assert.ok(!child.logs.includes(secret), `${secret} is not in the log`);
 });
 
-test('an edwind with no task token reads tasks and says it cannot write them; the projector’s token is not a task token', async () => {
+test('an edwind with only a read token refuses both kinds of write; the projector’s token is not a task token', async () => {
   const d = makeDir({ brain: { url, readCredential: 'brain-read-token' } }), c = await startEdwind(d, { env: { CREDENTIALS_DIRECTORY: makeCreds(d) } });
   try {
     resetTasks();
@@ -692,6 +807,12 @@ test('an edwind with no task token reads tasks and says it cannot write them; th
     for (const m of [await cl.call('brain-task-add', [{ title: 'Nowhere' }]), await cl.call('brain-task-set', [taskN(1).id, { state: 'done' }])]) {
       assert.equal(m.error.condition, 'brain-unavailable'); assert.match(m.error.report, /^This edwind cannot write tasks to brain/);
     }
+    const before = asked.length;
+    for (const [cmd, args] of [['brain-note-add', [{ title: 'Nowhere', body: '' }]], ['brain-note-set', [HELD.id, { expect_revision: 1, body: '' }]]] as const) {
+      const m = await cl.call(cmd, [...args]);
+      assert.equal(m.error.condition, 'brain-unavailable'); assert.match(m.error.report, /^This edwind cannot write notes to brain/);
+    }
+    assert.equal(asked.length, before, 'no note token means no preflight read');
     cl.close();
     assert.equal(written.length, 0, 'brain is sent nothing');
   } finally { await stopEdwind(c); fs.rmSync(d.root, { recursive: true, force: true }); }
@@ -772,9 +893,9 @@ test('SPC m a t: every open task by state, in brain’s order, asked for a page 
   await keys('q');
 });
 
-test('RET opens the task’s record; t, x, s, d and p change the task at point against the revision shown', async () => {
+test('o opens the task’s record; t, x, s, d and p change the task at point against the revision shown', async () => {
   await showTasks('a');
-  onTask(1); await keys('RET');
+  onTask(1); await keys('o');
   await until(() => cur().name === '*brain: Pay the invoice*', 'the record');
   assert.match(cur().text, /^#\+title: Pay the invoice\ntask · :prv: · owner\n\nstate: todo\npriority: A\ndue: 2026-11-07\n/);
   await showTasks('a');
@@ -915,7 +1036,7 @@ test('q closes a window made for the agenda, and gives a window the agenda took 
   await showTasks('a');
   assert.equal(Ed.windowList().length, 2);
   // A record opened from the agenda is in the agenda's window, and the agenda asked for from there has it back.
-  onTask(4); await keys('RET'); await until(() => cur().name.startsWith('*brain: '), 'the record');
+  onTask(4); await keys('o'); await until(() => cur().name.startsWith('*brain: '), 'the record');
   await keys('SPC m a'); await until(() => E.prompt, 'the key prompt'); await keys('t');
   await until(() => cur().name === '*Agenda*', 'the agenda');
   assert.equal(Ed.windowList().length, 2);
@@ -935,35 +1056,197 @@ test('q closes a window made for the agenda, and gives a window the agenda took 
   Ed.deleteOtherWindows();
 });
 
-test('SPC o adds a task with the tags of brain-task-tags: the selection is its body, and the note at point is named by its id alone', async () => {
-  resetTasks();
-  await visit('host.org');
-  await saying('task:8 added', () => answer('SPC o', 'Buy milk'));
-  assert.deepEqual(lastWrite(), { method: 'POST', path: '/v1/tasks', auth: `Bearer ${TASK_TOKEN}`, session: 'edwind', body: { title: 'Buy milk' } });
-  const w = written.length;
-  await saying('No title', () => answer('SPC o', '  '));
-  assert.equal(written.length, w);
+/* The buffer a task is written in, shown by KEY. */
+const TASK_BUFFER = '*Task*', BLANK = '---\ntitle: \nstate: todo\n---\n\n';
+const evilState = (b: EdwinCore): string => (globalThis as unknown as { EvilCore: EdwinCore }).EvilCore.stateOf(b);
+async function capture(key = 'SPC o') { await keys(key); await until(() => cur().name === TASK_BUFFER, 'the buffer of the task'); return cur(); }
+const fieldLine = (key: string) => Ed.getBuffer(TASK_BUFFER).text.split('\n').find((l: string) => l.startsWith(key + ':'));
 
-  const b = await visit('alpha.org');
-  b.pt = b.text.indexOf('Under the section.');
-  await keys('V'); await keys('SPC o'); await until(() => E.mini, 'the minibuffer');
-  assert.equal(E.mini.prompt, 'Task: ');
-  L.set('brain-task-tags', 'prv  Home');
-  try { await saying('task:9 added :home:prv:', () => type('Follow this up\n')); } finally { L.set('brain-task-tags', ''); }
-  assert.deepEqual(lastWrite().body, { title: 'Follow this up', tags: ['prv', 'Home'], body: 'Under the section.\n\n[[id:a-section]]' });
-  assert.notEqual((globalThis as unknown as { EvilCore: EdwinCore }).EvilCore.stateOf(b), 'visual', 'the selection is over');
-  b.pt = 0;
-  await saying('task:10 added', () => L.call('brain-task-add', ['From Scheme', 'Its body']));
-  assert.deepEqual(lastWrite().body, { title: 'From Scheme', body: 'Its body' });
-  L.set('brain-task-tags', 'own');
-  try { await assert.rejects(L.call('brain-task-add', ['Private']), /^Error: brain: outside your clearance: own$/); } finally { L.set('brain-task-tags', ''); }
-  assert.equal(TASKS.length, 10);
+test('SPC o writes a task in a buffer of its own: Markdown with its fields in the front matter; C-c C-c adds it, C-c C-k drops it', async () => {
+  resetTasks();
+  const host = await visit('host.org');
+  const b = await capture();
+  assert.equal(b.mode, 'markdown-mode'); assert.equal(L.call('minor-mode-active-p', [L.intern('brain-capture-mode')]), true);
+  assert.equal(b.text, BLANK);
+  assert.equal(evilState(b), 'insert'); assert.equal(b.pt, '---\ntitle: '.length, 'point is where the title goes');
+  assert.equal(Ed.windowList().length, 2, 'the note is still shown');
+  assert.ok(messages().endsWith('C-c C-c adds the task, C-c C-k drops it\n'));
+  await type('Buy milk');
+  await saying('task:8 added', () => keys('C-c C-c'));
+  assert.deepEqual(lastWrite(), { method: 'POST', path: '/v1/tasks', auth: `Bearer ${TASK_TOKEN}`, session: 'edwind', body: { title: 'Buy milk', state: 'todo' } });
+  assert.equal(Ed.getBuffer(TASK_BUFFER), null, 'the buffer is gone');
+  assert.equal(cur(), host); assert.equal(Ed.windowList().length, 1, 'the windows are as they were');
+
+  // No title: nothing is sent and the buffer stays. C-c C-k drops it.
+  const w = written.length;
+  await capture(); await keys('ESC G'); await type('oIts text');
+  await saying('No title', () => keys('C-c C-c'));
+  assert.equal(cur().name, TASK_BUFFER); assert.equal(cur().text, BLANK + 'Its text\n');
+  await saying('The task is dropped', () => keys('C-c C-k'));
+  assert.equal(written.length, w); assert.equal(Ed.getBuffer(TASK_BUFFER), null);
+  assert.equal(cur(), host); assert.equal(Ed.windowList().length, 1);
+  await saying('No task is being written', () => L.call('brain-capture-finalize', []).catch((e: Error) => Ed.message(e.message)));
 });
 
-test('a in the agenda adds a task, and an agenda that is shown follows a task added from another window', async () => {
+test('a task starts with the tags of brain-task-tags, the selection and the id of the note at point; its keys set its fields', async () => {
+  OrgCore().ORG.now = () => new Date(2026, 10, 10, 9, 0);
+  resetTasks();
+  const note = await visit('alpha.org');
+  note.pt = note.text.indexOf('Under the section.');
+  await keys('V');
+  L.set('brain-task-tags', 'prv  Home');
+  let b: EdwinCore;
+  try { b = await capture(); } finally { L.set('brain-task-tags', ''); }
+  assert.equal(b.text, BLANK.replace('---\n\n', 'tags: prv Home\n---\n\n') + 'Under the section.\n\n[[id:a-section]]\n', 'a field has a line when it has a value');
+  assert.notEqual(evilState(note), 'visual', 'the selection is over');
+  await type('Follow this up');
+  await saying('state: next', () => pick('C-c C-t', 'n'));
+  // A key writes the line of a field that has none, where the fields are in their order.
+  await saying('due: 2026-11-13T17:00', () => answer('C-c C-d', 'fri 17:00'));
+  assert.equal(b.text.split('\n').slice(0, 6).join('|'), '---|title: Follow this up|state: next|due: 2026-11-13T17:00|tags: prv Home|---');
+  await saying('scheduled: 2026-11-18', () => answer('C-c C-s', '2026-11-18'));
+  await saying('priority: A', () => pick('C-c ,', 'a'));
+  await keys('C-c C-q'); await until(() => E.mini, 'the minibuffer');
+  assert.equal(E.mini.prompt, 'Tags: '); assert.equal(E.minibuf.text, 'prv Home');
+  await saying('tags: prv Home work', () => type(' work\n'));
+  assert.equal(b.text, '---\ntitle: Follow this up\nstate: next\npriority: A\nscheduled: 2026-11-18\ndue: 2026-11-13T17:00\ntags: prv Home work\n---\n\nUnder the section.\n\n[[id:a-section]]\n');
+  // #f clears a date, space a priority: the line goes. Clearing a field that has no line changes nothing.
+  await saying('No scheduled', () => L.call('brain-capture-schedule', [false]));
+  await saying('No priority', () => pick('C-c ,', 'SPC'));
+  assert.equal(fieldLine('scheduled'), undefined); assert.equal(fieldLine('priority'), undefined);
+  const cleared = b.text;
+  await saying('No priority', () => pick('C-c ,', 'SPC'));
+  assert.equal(b.text, cleared);
+  await saying('scheduled: 2026-11-12T08:30', () => L.call('brain-capture-schedule', ['+2d 8:30']));
+  assert.ok(b.text.includes('state: next\nscheduled: 2026-11-12T08:30\ndue: 2026-11-13T17:00\ntags: prv Home work\n---\n'));
+  await saying('task:8 added :home:prv:work:, scheduled 2026-11-12 08:30, due 2026-11-13 17:00', () => keys('C-c C-c'));
+  assert.deepEqual(lastWrite().body, { title: 'Follow this up', state: 'next', scheduled: '2026-11-12T08:30', due: '2026-11-13T17:00', tags: ['prv', 'Home', 'work'], body: 'Under the section.\n\n[[id:a-section]]' });
+  assert.equal(cur(), note);
+});
+
+test('fields typed by hand are read as the keys write them; a line brain cannot take is said by its number, and the buffer stays', async () => {
+  OrgCore().ORG.now = () => new Date(2026, 10, 10, 9, 0);
+  resetTasks();
+  await visit('host.org');
+  const b = await capture(); await keys('ESC');
+  const refused = async (text: string, said: string) => { b.text = text; await saying(said, () => keys('C-c C-c')); assert.equal(cur(), b); assert.equal(b.text, text); };
+  await refused('---\ntitle: Typed\nstate: Later\n---\n', 'Line 3: Later is not a state (todo, next, waiting, hold, someday, done, cancelled)');
+  await refused('---\ntitle: Typed\n\npriority: D\n---\n', 'Line 4: D is not a priority (A, B or C)');
+  await refused('---\ntitle: Typed\ndue: 2026-11-20 or so\n---\n', 'Line 3: 2026-11-20 or so is not a date');
+  await refused('---\ntitle: Typed\nscheduled: whenever\n---\n', 'Line 3: whenever is not a date');
+  await refused('---\ntitle: Typed\ncolour: red\n---\n', 'Line 3 is not a field of a task (title, state, priority, scheduled, due, tags, recur, waiting_on)');
+  await refused('---\ntitle: Typed\ntitle: Twice\n---\n', 'Line 3: title is there twice');
+  await refused('title: Typed\n', 'The fields of the task are between two lines of ---, the first at the top');
+  await refused('---\ntitle: Typed\n', 'The fields of the task are between two lines of ---, the first at the top');
+  assert.equal(written.length, 0);
+  // What brain refuses is said in its words, and the buffer stays too.
+  await refused('---\ntitle: Private\ntags: own\n---\n', 'brain: outside your clearance: own');
+  assert.equal(written.length, 1); assert.equal(TASKS.length, 7);
+  // SPC o again goes on with the task being written.
+  Ed.selectWindow(Ed.windowList().find((w: EdwinCore) => w.buffer !== b));
+  await saying('A task is being written already: C-c C-c adds the task, C-c C-k drops it', () => keys('SPC o'));
+  assert.equal(cur(), b); assert.equal(b.text, '---\ntitle: Private\ntags: own\n---\n');
+  b.text = '---\ntitle:   Typed by hand  \nstate: WAITING\npriority:b\nscheduled: +2d\ndue: 2026-11-20T17:00\ntags: [x, y]\nrecur: +1w\nwaiting_on: the bank\n---\n\n\nFirst line.\n\n- [ ] a box\n\n';
+  // A second C-c C-c while brain is asked adds nothing.
+  const from = messages().length, first = L.call('brain-capture-finalize', []);
+  await assert.rejects(Promise.resolve(L.call('brain-capture-finalize', [])), /^Error: The task is being added$/);
+  await first;
+  assert.ok(messages().slice(from).includes('task:8 added :x:y:, scheduled 2026-11-12, due 2026-11-20 17:00'));
+  assert.equal(TASKS.length, 8); assert.equal(written.length, 2);
+  assert.deepEqual(lastWrite().body, { title: 'Typed by hand', state: 'waiting', priority: 'B', scheduled: '2026-11-12', due: '2026-11-20T17:00', tags: ['x', 'y'], recur: '+1w', waiting_on: 'the bank', body: 'First line.\n\n- [ ] a box' });
+});
+
+/* RET on task N of the agenda: the buffer it is changed in. */
+async function edit(n: number) { onTask(n); await keys('RET'); await until(() => cur().name === TASK_BUFFER, 'the buffer of the task'); return cur(); }
+test('RET in the agenda changes the task at point in such a buffer: it starts as the task is, and C-c C-c saves what was changed, against the revision shown', async () => {
+  await showTasks('a');
+  change(taskN(2), { body: 'Ask about the boiler.\n\nAnd the tap.\n', waiting_on: 'the landlord' });
+  const last = agenda().agenda; await keys('r'); await until(() => agenda().agenda !== last, 'the agenda again');
+  const AS_IT_IS = '---\ntitle: Call the plumber\nstate: todo\nscheduled: 2026-11-10T14:30\ntags: home phone prv\nwaiting_on: the landlord\n---\n\nAsk about the boiler.\n\nAnd the tap.\n';
+  let b = await edit(2);
+  assert.equal(b.mode, 'markdown-mode'); assert.equal(L.call('minor-mode-active-p', [L.intern('brain-capture-mode')]), true);
+  assert.equal(b.text, AS_IT_IS, 'the fields the task has, and no line for one it has not');
+  assert.equal(evilState(b), 'normal'); assert.equal(b.pt, '---\ntitle: '.length);
+  assert.ok(messages().endsWith('C-c C-c saves task:2, C-c C-k leaves it as it was\n'));
+  // Nothing changed: brain is not asked. C-c C-k leaves the task too.
+  const w = written.length;
+  await saying('task:2: nothing changed', () => keys('C-c C-c'));
+  assert.equal(Ed.getBuffer(TASK_BUFFER), null); assert.equal(cur(), agenda(), 'the agenda is selected again');
+  b = await edit(2); b.text = b.text.replace('Call the plumber', 'Never mind');
+  await saying('task:2 is as it was', () => keys('C-c C-k'));
+  assert.equal(written.length, w); assert.equal(taskN(2).title, 'Call the plumber'); assert.equal(cur(), agenda());
+
+  // Only what was changed is sent: a field by its key, the rest typed. Tags go as those added and removed.
+  b = await edit(2);
+  await pick('C-c C-t', 'n'); await until(() => fieldLine('state') === 'state: next', 'the state');
+  await saying('priority: B', () => pick('C-c ,', 'b'));
+  await saying('No scheduled', () => L.call('brain-capture-schedule', [false]));
+  assert.equal(b.text.split('\n').slice(0, 7).join('|'), '---|title: Call the plumber|state: next|priority: B|tags: home phone prv|waiting_on: the landlord|---');
+  b.text = b.text.replace('home phone prv', 'home urgent prv').replace('\n\nAnd the tap.\n', '\n');
+  await saying('task:2: saved', () => keys('C-c C-c'));
+  assert.deepEqual(lastWrite(), { method: 'PATCH', path: `/v1/tasks/${taskN(2).id}`, auth: `Bearer ${TASK_TOKEN}`, session: 'edwind',
+    body: { state: 'next', priority: 'B', scheduled: null, add_tags: ['urgent'], remove_tags: ['phone'], body: 'Ask about the boiler.', base_revision: 2 } });
+  assert.equal(cur(), agenda()); assert.equal(Ed.getBuffer(TASK_BUFFER), null);
+  assert.ok(body().some(l => /^ {2}task:2 .*NEXT \[#B\] Call the plumber {2}:home:prv:urgent:$/.test(l)), `the agenda shows the task as it is now: ${body().join('|')}`);
+  assert.equal(taskN(2).props.waiting_on, 'the landlord', 'a field that was not changed is not written');
+
+  // Its text emptied is no text; a task has a title and a state; a line brain cannot take is said by its number.
+  b = await edit(2);
+  const refused = async (text: string, said: string) => { const n = written.length; b.text = text; await saying(said, () => keys('C-c C-c')); assert.equal(cur(), b); assert.equal(written.length, n); };
+  const now = b.text;
+  await refused(now.replace('title: Call the plumber', 'title: '), 'No title');
+  await refused(now.replace('state: next', 'state: '), 'No state');
+  await refused(now.replace('state: next', 'state: Later'), 'Line 3: Later is not a state');
+  // RET on another task, or SPC o, goes on with this one.
+  Ed.selectWindow(Ed.windowFor(agenda())); onTask(1);
+  await saying('A task is being written already: C-c C-c saves task:2, C-c C-k leaves it as it was', () => keys('RET'));
+  assert.equal(cur(), b);
+  b.text = now.replace('Ask about the boiler.\n', '').replace('title: Call the plumber', 'title:   Ring the plumber ');
+  // A second C-c C-c while brain is asked saves nothing more.
+  const from = messages().length, n = written.length, first = L.call('brain-capture-finalize', []);
+  await assert.rejects(Promise.resolve(L.call('brain-capture-finalize', [])), /^Error: The task is being saved$/);
+  await first;
+  assert.ok(messages().slice(from).includes('task:2: saved'));
+  assert.equal(written.length, n + 1); assert.deepEqual(lastWrite().body, { title: 'Ring the plumber', body: null, base_revision: 3 });
+  assert.equal(taskN(2).body, null);
+
+  // Elsewhere the task got another title and another priority since the agenda showed it: the title is kept,
+  // and the priority changed here replaces the other, which is said.
+  b = await edit(1);
+  assert.equal(b.text, '---\ntitle: Pay the invoice\nstate: todo\npriority: A\ndue: 2026-11-07\ntags: prv\n---\n\n');
+  change(taskN(1), { title: 'Pay the big invoice', priority: 'C' });
+  b.text = b.text.replace('priority: A', 'priority: B');
+  await saying('task:1: saved; replaced what had changed since: priority was C', () => keys('C-c C-c'));
+  assert.deepEqual(lastWrite().body, { priority: 'B', base_revision: 3 });
+  assert.equal(taskN(1).title, 'Pay the big invoice');
+  // An agenda that does not show the last change opens no task.
+  agenda().agenda.stale = true; onTask(1);
+  await saying('The agenda does not show the last change: r asks brain again', () => keys('RET'));
+  assert.equal(Ed.getBuffer(TASK_BUFFER), null);
+  agenda().agenda.stale = false;
+  await keys('q');
+});
+
+test('brain-task-add adds a task from Scheme with the tags of brain-task-tags, and M-x reads its title', async () => {
+  resetTasks();
+  await visit('host.org');
+  await saying('task:8 added', () => L.call('brain-task-add', ['From Scheme', 'Its body']));
+  assert.deepEqual(lastWrite().body, { title: 'From Scheme', body: 'Its body' });
+  await keys('M-x'); await type('brain-task-add\n'); await until(() => E.mini && E.mini.prompt === 'Task: ', 'the title prompt');
+  L.set('brain-task-tags', 'prv');
+  try { await saying('task:9 added :prv:', () => type('Read in the minibuffer\n')); } finally { L.set('brain-task-tags', ''); }
+  assert.deepEqual(lastWrite().body, { title: 'Read in the minibuffer', tags: ['prv'] });
+  L.set('brain-task-tags', 'own');
+  try { await assert.rejects(L.call('brain-task-add', ['Private']), /^Error: brain: outside your clearance: own$/); } finally { L.set('brain-task-tags', ''); }
+  assert.equal(TASKS.length, 9);
+});
+
+test('a in the agenda writes a task, and an agenda that is shown follows a task added from another window', async () => {
   await showTasks('t');
   onTask(1);
-  await saying('task:8 added', () => answer('a', 'Ring the bank'));
+  await capture('a'); await type('Ring the bank');
+  await saying('task:8 added', () => keys('C-c C-c'));
+  assert.equal(cur(), agenda(), 'the agenda is selected again');
   assert.ok(body().includes('  task:8    TODO Ring the bank'), 'the list shows the new task');
   assert.equal(body()[0], 'Open tasks (7)');
   assert.equal(lineAt(), '  task:1    TODO [#A] Pay the invoice  :prv:  due 2026-11-07', 'point stays on its task');

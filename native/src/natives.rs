@@ -1,12 +1,19 @@
 //! __n: what the JavaScript host gets from Rust. Files throw JS errors with the system's message; reading a
 //! missing file gives null, as host.files.read promises.
 
-use crate::{bridge, open, proc, sources, syntax, sys};
+use crate::modules::{module_load, module_path, module_suffix};
+use crate::workers::{
+    count as worker_count, create as worker_create, post as worker_post, terminate as worker_terminate,
+};
+#[cfg(target_os = "linux")]
+use crate::{open, proc};
+#[cfg(unix)]
+use crate::syntax;
+use crate::{bridge, program, sources, sys};
 use std::cell::{Cell, OnceCell};
-use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::Read;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 thread_local! {
     static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
@@ -23,7 +30,11 @@ pub fn exit_code() -> Option<i32> {
 }
 /// Nothing left that could wake the loop: no terminal, no socket and no child (timers are JS's to report).
 pub fn idle_without_work() -> bool {
-    !sys::tty_is_open() && sys::sock_count() == 0 && proc::count() == 0
+    #[cfg(target_os = "linux")]
+    if proc::count() != 0 {
+        return false;
+    }
+    !sys::tty_is_open() && sys::sock_count() == 0
 }
 
 fn throw(scope: &mut v8::HandleScope, msg: &str) {
@@ -90,7 +101,7 @@ pub fn run_source(scope: &mut v8::HandleScope, name: &str) -> bool {
         }
         None => "terminated".into(),
     };
-    sys::tty_close();
+    let _ = sys::tty_close();
     eprintln!("edwin: {file}: {msg}");
     false
 }
@@ -110,6 +121,9 @@ fn print(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: 
 }
 fn eprint(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let s = arg_str(scope, &args, 0);
+    #[cfg(windows)]
+    sys::write_stderr(&s);
+    #[cfg(not(windows))]
     let _ = std::io::stderr().write_all(s.as_bytes());
 }
 fn env(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
@@ -121,20 +135,13 @@ fn env(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv:
 fn cwd(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let d = std::env::var("PWD")
         .ok()
-        .filter(|p| Path::new(p).is_absolute() && same_dir(p))
+        .filter(|p| Path::new(p).is_absolute() && sys::same_dir(p))
         .or_else(|| {
             std::env::current_dir()
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned())
         });
     ret_str(scope, &mut rv, &d.unwrap_or_else(|| "/".into()));
-}
-/// $PWD keeps the user's spelling of the directory (through symlinks), when it still names where we are.
-fn same_dir(p: &str) -> bool {
-    match (std::fs::metadata(p), std::fs::metadata(".")) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
 }
 fn now(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let ms = CLOCK.with(|c| {
@@ -192,11 +199,7 @@ fn read_regular(p: &str, max: u64) -> Result<Option<Vec<u8>>, String> {
         Ok(m) if !m.is_file() => return Err("not a regular file".into()),
         Ok(_) => {}
     }
-    let mut f = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(p)
-    {
+    let mut f = match sys::open_regular(p) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(sys_msg(&e)),
@@ -211,7 +214,7 @@ fn read_regular(p: &str, max: u64) -> Result<Option<Vec<u8>>, String> {
     }
     let mut bytes = Vec::with_capacity(m.len() as usize);
     (&mut f)
-        .take(max + 1)
+        .take(max.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| sys_msg(&e))?;
     if bytes.len() as u64 > max {
@@ -220,66 +223,6 @@ fn read_regular(p: &str, max: u64) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-/// Write TEXT to PATH. An ordinary file is replaced atomically: a temporary file beside it with the old
-/// file's mode, written and synced, then renamed over it. A symlink, a file with other hard links, or a file
-/// in a directory we may not create files in is written in place, so the link and the inode stay as they are.
-fn write_atomic(p: &str, text: &[u8]) -> std::io::Result<()> {
-    let path = Path::new(p);
-    let meta = std::fs::symlink_metadata(path).ok();
-    let in_place = meta
-        .as_ref()
-        .map(|m| m.file_type().is_symlink() || m.nlink() > 1)
-        .unwrap_or(false);
-    let write_in_place = || -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
-        f.write_all(text)?;
-        f.sync_all()
-    };
-    if in_place {
-        return write_in_place();
-    }
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let base = path
-        .file_name()
-        .map(|b| b.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = dir.join(format!(".{base}.edwin-{}~", std::process::id()));
-    let mode = meta.as_ref().map(|m| m.permissions().mode() & 0o7777);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true)
-        .create_new(true)
-        .mode(mode.unwrap_or(0o666));
-    let mut f = match opts.open(&tmp) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && meta.is_some() => {
-            return write_in_place()
-        }
-        Err(e) => return Err(e),
-    };
-    let done = (|| {
-        f.write_all(text)?;
-        if let Some(m) = mode {
-            f.set_permissions(std::fs::Permissions::from_mode(m))?;
-        }
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if done.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return done;
-    }
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
-    Ok(())
-}
 fn write_file(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -287,7 +230,7 @@ fn write_file(
 ) {
     let p = arg_str(scope, &args, 0);
     let t = arg_str(scope, &args, 1);
-    if let Err(e) = write_atomic(&p, t.as_bytes()) {
+    if let Err(e) = sys::write_file(&p, t.as_bytes()) {
         throw(scope, &sys_msg(&e));
     }
 }
@@ -298,12 +241,7 @@ fn append_file(
 ) {
     let p = arg_str(scope, &args, 0);
     let t = arg_str(scope, &args, 1);
-    let r = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(&p)
-        .and_then(|mut f| f.write_all(t.as_bytes()));
+    let r = sys::append_file(&p, t.as_bytes());
     if let Err(e) = r {
         throw(scope, &io_msg(&p, &e));
     }
@@ -321,23 +259,24 @@ fn stat(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv
             set(scope, o, "dir", dir);
             let size = v8::Number::new(scope, m.len() as f64).into();
             set(scope, o, "size", size);
-            let mtime = v8::Number::new(
-                scope,
-                m.mtime() as f64 * 1000.0 + (m.mtime_nsec() / 1_000_000) as f64,
-            )
-            .into();
+            let mtime = v8::Number::new(scope, sys::mtime_ms(&m)).into();
             set(scope, o, "mtime", mtime);
-            let mode = v8::Integer::new(scope, (m.mode() & 0o7777) as i32).into();
+            let mode = v8::Integer::new(scope, sys::mode(&m)).into();
             set(scope, o, "mode", mode);
-            // auto-revert tells a file's versions apart by these: the inode (a file replaced by a rename has
-            // another) and the modification time's nanoseconds, which mtime's milliseconds round away.
-            let ino = v8::Number::new(scope, m.ino() as f64).into();
-            set(scope, o, "ino", ino);
-            let nsec = v8::Integer::new(scope, m.mtime_nsec() as i32).into();
-            set(scope, o, "nsec", nsec);
             rv.set(o.into());
         }
         Err(_) => rv.set(v8::null(scope).into()),
+    }
+}
+/// An opaque version stamp for a regular file: changes after an edit or replacement.
+fn file_stamp(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    match sys::file_stamp(&arg_str(scope, &args, 0)) {
+        Some(stamp) => ret_str(scope, &mut rv, &stamp),
+        None => rv.set_null(),
     }
 }
 /// The file's true name: the absolute path with every symbolic link resolved. For a file that does not exist
@@ -389,14 +328,13 @@ fn read_dir(
 }
 fn remove(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let p = arg_str(scope, &args, 0);
-    if let Err(e) = std::fs::remove_file(&p) {
+    if let Err(e) = sys::remove_file(&p) {
         if e.kind() != std::io::ErrorKind::NotFound {
             throw(scope, &io_msg(&p, &e));
         }
     }
 }
-/// Make a directory and the parents it lacks: private (0700) unless a second argument gives the mode, which
-/// the umask then narrows.
+/// Make a directory and the parents it lacks. On Unix the default mode is 0700, narrowed by the umask.
 fn mkdirs(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let p = arg_str(scope, &args, 0);
     let mode = if args.length() > 1 {
@@ -404,11 +342,7 @@ fn mkdirs(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv:
     } else {
         0o700
     };
-    if let Err(e) = std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(mode)
-        .create(&p)
-    {
+    if let Err(e) = sys::mkdirs(&p, mode) {
         throw(scope, &io_msg(&p, &e));
     }
 }
@@ -439,13 +373,9 @@ fn lstat(
     set(scope, o, "kind", v);
     let v = v8::Number::new(scope, m.len() as f64).into();
     set(scope, o, "size", v);
-    let v = v8::Number::new(
-        scope,
-        m.mtime() as f64 * 1000.0 + (m.mtime_nsec() / 1_000_000) as f64,
-    )
-    .into();
+    let v = v8::Number::new(scope, sys::mtime_ms(&m)).into();
     set(scope, o, "mtime", v);
-    let v = v8::Integer::new(scope, (m.mode() & 0o7777) as i32).into();
+    let v = v8::Integer::new(scope, sys::mode(&m)).into();
     set(scope, o, "mode", v);
     if t.is_symlink() {
         if let Ok(target) = std::fs::read_link(&p) {
@@ -469,40 +399,13 @@ fn rename(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv:
         throw(scope, &io_msg(&src, &e));
     }
 }
-/// Copy a file, a symbolic link (as a link) or a directory with everything in it. Every name is made new,
-/// so nothing is overwritten; a socket, a device or a pipe is refused.
-fn copy_into(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let m = std::fs::symlink_metadata(src)?;
-    let t = m.file_type();
-    if t.is_symlink() {
-        std::os::unix::fs::symlink(std::fs::read_link(src)?, dst)
-    } else if t.is_dir() {
-        // Writable while it is filled; the source's permissions once it is.
-        std::fs::DirBuilder::new().mode(0o700).create(dst)?;
-        for ent in std::fs::read_dir(src)? {
-            let ent = ent?;
-            copy_into(&ent.path(), &dst.join(ent.file_name()))?;
-        }
-        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(m.mode() & 0o777))
-    } else if t.is_file() {
-        let mut from = std::fs::File::open(src)?;
-        let mut to = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(m.mode() & 0o777)
-            .open(dst)?;
-        std::io::copy(&mut from, &mut to).map(|_| ())
-    } else {
-        Err(std::io::Error::other("Not a file, a link or a directory"))
-    }
-}
 fn copy_tree(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
     let (src, dst) = (arg_str(scope, &args, 0), arg_str(scope, &args, 1));
-    if let Err(e) = copy_into(Path::new(&src), Path::new(&dst)) {
+    if let Err(e) = sys::copy_into(Path::new(&src), Path::new(&dst)) {
         throw(scope, &io_msg(&src, &e));
     }
 }
@@ -538,14 +441,19 @@ fn tty_open(
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    rv.set(v8::Boolean::new(scope, sys::tty_open()).into());
+    match sys::tty_open() {
+        Ok(opened) => rv.set(v8::Boolean::new(scope, opened).into()),
+        Err(e) => throw(scope, e),
+    }
 }
 fn tty_close(
-    _scope: &mut v8::HandleScope,
+    scope: &mut v8::HandleScope,
     _args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    sys::tty_close();
+    if let Err(e) = sys::tty_close() {
+        throw(scope, e);
+    }
 }
 fn tty_write(
     scope: &mut v8::HandleScope,
@@ -553,21 +461,28 @@ fn tty_write(
     _rv: v8::ReturnValue,
 ) {
     let s = arg_str(scope, &args, 0);
-    sys::tty_write(&s);
+    if let Err(e) = sys::tty_write(&s) {
+        throw(scope, e);
+    }
 }
 fn tty_flush(
-    _scope: &mut v8::HandleScope,
+    scope: &mut v8::HandleScope,
     _args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    sys::flush_out();
+    if let Err(e) = sys::tty_flush() {
+        throw(scope, e);
+    }
 }
 fn tty_size(
     scope: &mut v8::HandleScope,
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let (c, r) = sys::tty_size();
+    let (c, r) = match sys::tty_size() {
+        Ok(size) => size,
+        Err(e) => return throw(scope, e),
+    };
     let arr = v8::Array::new(scope, 2);
     let a = v8::Integer::new(scope, c as i32).into();
     arr.set_index(scope, 0, a);
@@ -576,11 +491,13 @@ fn tty_size(
     rv.set(arr.into());
 }
 fn suspend(
-    _scope: &mut v8::HandleScope,
+    scope: &mut v8::HandleScope,
     _args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    sys::suspend();
+    if let Err(e) = sys::suspend() {
+        throw(scope, e);
+    }
 }
 fn exit(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let code = args.get(0).int32_value(scope).unwrap_or(0);
@@ -629,6 +546,7 @@ fn sock_close(
 }
 
 /* ---------- child processes (proc.rs): argv only, never a shell ---------- */
+#[cfg(target_os = "linux")]
 /// procSpawn(argv, {cwd, env, timeout, maxBytes, lossy, merge}): the child's id; throws when it cannot run.
 fn proc_spawn(
     scope: &mut v8::HandleScope,
@@ -640,6 +558,8 @@ fn proc_spawn(
         Err(e) => throw(scope, &e),
     }
 }
+
+#[cfg(target_os = "linux")]
 /// Option K of O, unless it is undefined or null.
 fn opt<'s>(
     scope: &mut v8::HandleScope<'s>,
@@ -650,6 +570,8 @@ fn opt<'s>(
     o.get(scope, key.into())
         .filter(|v| !v.is_null_or_undefined())
 }
+
+#[cfg(target_os = "linux")]
 /// A count of milliseconds or bytes: a number, finite and not negative.
 fn amount(scope: &mut v8::HandleScope, v: v8::Local<v8::Value>, k: &str) -> Result<f64, String> {
     v.number_value(scope)
@@ -658,6 +580,7 @@ fn amount(scope: &mut v8::HandleScope, v: v8::Local<v8::Value>, k: &str) -> Resu
             "procSpawn: {k} is not a number of milliseconds or bytes"
         ))
 }
+#[cfg(target_os = "linux")]
 fn proc_spec<'s>(
     scope: &mut v8::HandleScope<'s>,
     args: &v8::FunctionCallbackArguments,
@@ -707,6 +630,8 @@ fn proc_spec<'s>(
     spec.merge = get(scope, "merge").is_some_and(|v| v.boolean_value(scope));
     Ok(spec)
 }
+
+#[cfg(target_os = "linux")]
 /// procWrite(id, text): queued for the child's standard input; false once that is closed.
 fn proc_write(
     scope: &mut v8::HandleScope,
@@ -720,6 +645,7 @@ fn proc_write(
         Err(e) => throw(scope, &e),
     }
 }
+#[cfg(target_os = "linux")]
 fn proc_close_stdin(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -728,6 +654,8 @@ fn proc_close_stdin(
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     proc::close_stdin(id);
 }
+
+#[cfg(target_os = "linux")]
 /// procKill(id, signal = 'TERM'): to the child and what it started; false when it is not running.
 fn proc_kill(
     scope: &mut v8::HandleScope,
@@ -745,6 +673,8 @@ fn proc_kill(
         None => throw(scope, &format!("procKill: no signal {name}")),
     }
 }
+
+#[cfg(target_os = "linux")]
 /// procList(): [{id, pid, argv}] of the children not yet reported ended.
 fn proc_list(
     scope: &mut v8::HandleScope,
@@ -769,6 +699,7 @@ fn proc_list(
     rv.set(arr.into());
 }
 /* ---------- the desktop's opener (open.rs): xdg-open TARGET, after its checks ---------- */
+#[cfg(target_os = "linux")]
 /// openExternal(target, confirmed = false): null once the opener has started, else why not.
 fn open_external(
     scope: &mut v8::HandleScope,
@@ -787,6 +718,7 @@ fn open_external(
 }
 
 /* ---------- tree-sitter (syntax.rs): the bundle's grammars by name, trees by number ---------- */
+#[cfg(unix)]
 fn str_array<'s>(scope: &mut v8::HandleScope<'s>, items: &[String]) -> v8::Local<'s, v8::Array> {
     let a = v8::Array::new(scope, items.len() as i32);
     for (i, s) in items.iter().enumerate() {
@@ -795,6 +727,8 @@ fn str_array<'s>(scope: &mut v8::HandleScope<'s>, items: &[String]) -> v8::Local
     }
     a
 }
+
+#[cfg(unix)]
 /// synLoad(name): the query kinds of NAME's grammar, which is loaded on first use; throws when it cannot be.
 fn syn_load(
     scope: &mut v8::HandleScope,
@@ -807,6 +741,8 @@ fn syn_load(
         Err(e) => throw(scope, &e),
     }
 }
+
+#[cfg(unix)]
 /// synParse(name, text): TEXT parsed with NAME's grammar; the tree's number, for synQuery and synFree.
 fn syn_parse(
     scope: &mut v8::HandleScope,
@@ -824,6 +760,8 @@ fn syn_parse(
         Err(e) => throw(scope, &e),
     }
 }
+
+#[cfg(unix)]
 /// A string index: a number, finite and not negative (undefined: none); WHO is the native, for the error.
 fn index(
     scope: &mut v8::HandleScope,
@@ -838,6 +776,8 @@ fn index(
         .map(|n| Some(n as usize))
         .ok_or_else(|| format!("{who}: start and end are string indices"))
 }
+
+#[cfg(unix)]
 /// synQuery(tree, kind, start = 0, end = its length, matches = false): the captures of the grammar's KIND query
 /// that overlap [start, end), in the order of the text, as {names, captures}: captures holds four numbers per
 /// capture (its index in names, its start and end as indices of the parsed string, the pattern that matched).
@@ -887,6 +827,8 @@ fn syn_query(
     }
     rv.set(o.into());
 }
+
+#[cfg(unix)]
 /// synNodes(tree, start, end = start): the extents of the tree's named nodes that hold [start, end), innermost
 /// first, out to the root, each once (syntax::nodes), as two numbers each, indices of the parsed string: the
 /// steps expreg grows a selection by.
@@ -914,6 +856,8 @@ fn syn_nodes(
     }
     rv.set(flat.into());
 }
+
+#[cfg(unix)]
 /// synEdit(tree, pos, del, ins): the tree's text changed, DEL code units at POS replaced by INS, and the tree parsed
 /// again from itself (syntax::edit); throws when the edit is not in its text or the reparse fails, which frees it.
 fn syn_edit(
@@ -943,6 +887,8 @@ fn syn_edit(
         throw(scope, &e);
     }
 }
+
+#[cfg(unix)]
 /// synFree(tree): the tree forgotten; false when there was none.
 fn syn_free(
     scope: &mut v8::HandleScope,
@@ -953,6 +899,7 @@ fn syn_free(
     rv.set(v8::Boolean::new(scope, syntax::free(id)).into());
 }
 
+#[cfg(target_os = "linux")]
 /// A child's event as the arguments of __native.proc: (id, 'out' | 'err', text) or (id, 'exit', {code, signal,
 /// timedOut, truncated, error?}).
 pub fn proc_event<'s>(
@@ -990,15 +937,14 @@ pub fn proc_event<'s>(
     [id, kind, data]
 }
 
-/* ---------- edwinclient: main.rs found its edwind before V8 started ---------- */
+/* ---------- main.rs finds edwind before taking the terminal ---------- */
 thread_local! {
     static CLIENT: Cell<bool> = const { Cell::new(false) };
     static EDWIND: std::cell::RefCell<Option<(String, u32)>> = const { std::cell::RefCell::new(None) };
 }
-/// The program runs as edwinclient; EDWIND is the edwind it attached to and the connection it opened (none
-/// when main.ts is to answer first: --help, --version, a usage error).
-pub fn set_client(edwind: Option<(String, u32)>) {
-    CLIENT.with(|c| c.set(true));
+/// The executable name and the initial connection (none for standalone or for a usage answer).
+pub fn set_attachment(client: bool, edwind: Option<(String, u32)>) {
+    CLIENT.with(|c| c.set(client));
     EDWIND.with(|e| *e.borrow_mut() = edwind);
 }
 /// Whether the program runs as edwinclient.
@@ -1008,6 +954,13 @@ fn client(
     mut rv: v8::ReturnValue,
 ) {
     rv.set(v8::Boolean::new(scope, CLIENT.with(|c| c.get())).into());
+}
+fn windows(
+    scope: &mut v8::HandleScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    rv.set(v8::Boolean::new(scope, cfg!(windows)).into());
 }
 /// [address, connection] of edwinclient's edwind, or null.
 fn edwind(
@@ -1096,6 +1049,101 @@ fn args(
     rv.set(argv.into());
 }
 
+/* ---------- standalone argv programs ---------- */
+fn program_start(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let name = arg_str(scope, &args, 0);
+    let Ok(array) = v8::Local::<v8::Array>::try_from(args.get(1)) else {
+        return throw(scope, "program arguments must be an array");
+    };
+    let mut argv = Vec::with_capacity(array.length() as usize);
+    for i in 0..array.length() {
+        let Some(value) = array.get_index(scope, i) else {
+            return; // the array access already threw
+        };
+        if !value.is_string() {
+            return throw(scope, "program arguments must be strings");
+        }
+        argv.push(value.to_rust_string_lossy(scope));
+    }
+    let input = (!args.get(2).is_null()).then(|| arg_str(scope, &args, 2));
+    let Some(ms) = args.get(3).number_value(scope) else {
+        return;
+    };
+    if !ms.is_finite() || ms < 0.0 {
+        return throw(scope, "program timeout must be a finite nonnegative number");
+    }
+    match program::start(name, argv, input, Duration::from_millis(ms.ceil() as u64)) {
+        Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
+        Err(err) => throw(scope, &sys_msg(&err)),
+    }
+}
+
+fn set_text(scope: &mut v8::HandleScope, obj: v8::Local<v8::Object>, key: &str, text: &str) {
+    let value = v8::String::new(scope, text).unwrap();
+    set(scope, obj, key, value.into());
+}
+
+fn program_poll(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    let Some(update) = program::poll(id) else {
+        return rv.set(v8::null(scope).into());
+    };
+    let obj = v8::Object::new(scope);
+    match std::str::from_utf8(&update.stdout) {
+        Ok(text) => set_text(scope, obj, "stdout", text),
+        Err(_) => {
+            set_text(scope, obj, "stdout", &String::from_utf8_lossy(&update.stdout));
+            let invalid = v8::Boolean::new(scope, true).into();
+            set(scope, obj, "stdoutInvalidUtf8", invalid);
+        }
+    }
+    set_text(scope, obj, "stderr", &String::from_utf8_lossy(&update.stderr));
+    if let Some(outcome) = update.status {
+        use program::Status;
+        let status = match outcome {
+            Status::Exited(code) => {
+                if let Some(code) = code {
+                    let value = v8::Integer::new(scope, code).into();
+                    set(scope, obj, "code", value);
+                }
+                "exited"
+            }
+            Status::Missing(err) => {
+                set_text(scope, obj, "error", &sys_msg(&err));
+                "missing"
+            }
+            Status::Timeout => "timeout",
+            Status::Cancelled => "cancelled",
+            Status::Error(err) => {
+                set_text(scope, obj, "error", &sys_msg(&err));
+                "error"
+            }
+        };
+        set_text(scope, obj, "status", status);
+        let truncated = v8::Boolean::new(scope, update.stdout_truncated).into();
+        set(scope, obj, "stdoutTruncated", truncated);
+    }
+    rv.set(obj.into());
+}
+
+fn program_cancel(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    if let Some(id) = args.get(0).uint32_value(scope) {
+        program::cancel(id);
+    }
+}
+
 /// Every native, by its name on __n. The startup snapshot refers to them by their place in this list, so the
 /// binary that made it and the one that restores it must agree: both are built from this file. (A macro, as
 /// V8 wants each callback as its own zero-sized function item, not a function pointer.)
@@ -1103,13 +1151,28 @@ macro_rules! natives {
     ($m:ident) => {
         $m!(
             "load" load, "args" args, "print" print, "eprint" eprint, "env" env, "cwd" cwd, "now" now,
-            "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat, "realpath" realpath, "readDir" read_dir,
+            "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat, "fileStamp" file_stamp,
+            "realpath" realpath, "readDir" read_dir,
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree, "removeDir" remove_dir, "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,
             "guiDraw" gui_draw, "guiAction" gui_action, "guiClipboard" gui_clipboard, "client" client, "edwind" edwind,
-            "procSpawn" proc_spawn, "procWrite" proc_write, "procCloseStdin" proc_close_stdin, "procKill" proc_kill, "procList" proc_list,
-            "openExternal" open_external, "synLoad" syn_load, "synParse" syn_parse, "synQuery" syn_query, "synFree" syn_free, "synEdit" syn_edit, "synNodes" syn_nodes
+            "windows" windows, "workerCount" worker_count, "workerCreate" worker_create,
+            "workerPost" worker_post, "workerTerminate" worker_terminate,
+            "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load,
+            "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel,
+            #[cfg(target_os = "linux")] "procSpawn" proc_spawn,
+            #[cfg(target_os = "linux")] "procWrite" proc_write,
+            #[cfg(target_os = "linux")] "procCloseStdin" proc_close_stdin,
+            #[cfg(target_os = "linux")] "procKill" proc_kill,
+            #[cfg(target_os = "linux")] "procList" proc_list,
+            #[cfg(target_os = "linux")] "openExternal" open_external,
+            #[cfg(unix)] "synLoad" syn_load,
+            #[cfg(unix)] "synParse" syn_parse,
+            #[cfg(unix)] "synQuery" syn_query,
+            #[cfg(unix)] "synFree" syn_free,
+            #[cfg(unix)] "synEdit" syn_edit,
+            #[cfg(unix)] "synNodes" syn_nodes
         )
     };
 }
@@ -1120,7 +1183,9 @@ pub fn external_refs() -> &'static v8::ExternalReferences {
     REFS.get_or_init(|| {
         use v8::MapFnTo;
         macro_rules! refs {
-            ($($name:literal $f:ident),*) => { vec![$(v8::ExternalReference { function: $f.map_fn_to() }),*] };
+            ($( $(#[$attr:meta])* $name:literal $f:ident),*) => {
+                vec![$( $(#[$attr])* v8::ExternalReference { function: $f.map_fn_to() }),*]
+            };
         }
         v8::ExternalReferences::new(&natives!(refs))
     })
@@ -1130,9 +1195,12 @@ pub fn external_refs() -> &'static v8::ExternalReferences {
 pub fn install(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) {
     let n = v8::Object::new(scope);
     macro_rules! put {
-        ($($name:literal $f:ident),*) => {$(
-            let func = v8::Function::new(scope, $f).unwrap();
-            set(scope, n, $name, func.into());
+        ($( $(#[$attr:meta])* $name:literal $f:ident),*) => {$(
+            $(#[$attr])*
+            {
+                let func = v8::Function::new(scope, $f).unwrap();
+                set(scope, n, $name, func.into());
+            }
         )*};
     }
     natives!(put);
@@ -1156,7 +1224,7 @@ mod tests {
     /// thread starts, may read that memory: an isolate made on another test thread faults (SEGV_PKUERR) as it is
     /// made. So every isolate of these tests is made there, one at a time. That thread's thread-locals outlive a
     /// test: syntax::use_dir starts each test's syntax state afresh.
-    fn on_v8<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    pub(super) fn on_v8<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
         type Job = Box<dyn FnOnce() + Send>;
         static V8: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
         let jobs = V8.get_or_init(|| {
@@ -1208,6 +1276,11 @@ mod tests {
         let both = [3, 4].map(|n| std::thread::spawn(move || run(n)));
         assert_eq!(both.map(|t| t.join().unwrap()), [6, 8]);
     }
+}
+
+#[cfg(all(test, unix))]
+mod syntax_tests {
+    use super::tests::on_v8;
 
     /// The tree-sitter natives as JS calls them, on an isolate of its own: the string's indices come back, the
     /// errors are JS errors.

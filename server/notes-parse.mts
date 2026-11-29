@@ -9,6 +9,8 @@ import path from 'node:path';
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 import type { MessagePort } from 'node:worker_threads';
 import { lockdown } from './lockdown.mts';
+import { readProtected, type FileExclusions } from './agent-files.mts';
+import { canonicalFilePath, under } from './paths.mts';
 
 export const MAX_FILE_BYTES = 4 * 1024 * 1024;
 export const NOTE_EXT = /\.(md|org)$/i;
@@ -328,13 +330,14 @@ export type NoteRead =
   | { text: string; mtimeMs: number; size: number; skipped?: undefined }
   | { skipped: 'missing' | 'error' }
   | { skipped: 'big' | 'not_text'; mtimeMs: number; size: number };
-export function readNote(abs: string): NoteRead {
+export function readNote(abs: string, exclusions?: FileExclusions): NoteRead {
   let st;
   try { st = fs.statSync(abs); } catch (e) { return { skipped: 'missing' }; }
   if (!st.isFile()) return { skipped: 'missing' };
   if (st.size > MAX_FILE_BYTES) return { skipped: 'big', mtimeMs: st.mtimeMs, size: st.size };
   let bytes;
-  try { bytes = fs.readFileSync(abs); } catch (e) { return { skipped: e.code === 'ENOENT' ? 'missing' : 'error' }; }
+  try { bytes = exclusions ? readProtected(exclusions, abs, fd => fs.readFileSync(fd)) : fs.readFileSync(abs); }
+  catch (e) { return { skipped: e.code === 'ENOENT' ? 'missing' : 'error' }; }
   let text;
   try { text = decoder.decode(bytes); } catch (e) { return { skipped: 'not_text', mtimeMs: st.mtimeMs, size: st.size }; }
   if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
@@ -364,7 +367,7 @@ export interface ScanEntry { id: string; mtimeMs: number; size: number }
 export function scanTree(root: string, ignorePatterns: readonly unknown[] | null | undefined): ScanEntry[] {
   const ignored = ignoreMatcher(ignorePatterns);
   let realRoot;
-  try { realRoot = fs.realpathSync.native(root); } catch (e) { return []; }
+  try { realRoot = canonicalFilePath(root); } catch (e) { return []; }
   const out: ScanEntry[] = [], seen = new Set([realRoot]), stack = [{ dir: root, rel: '' }];
   while (stack.length) {
     const { dir, rel } = stack.pop()!;
@@ -375,8 +378,8 @@ export function scanTree(root: string, ignorePatterns: readonly unknown[] | null
       let isDir = ent.isDirectory(), isFile = ent.isFile();
       if (ent.isSymbolicLink()) {
         let real;
-        try { real = fs.realpathSync.native(abs); } catch (e) { continue; }
-        if (real !== realRoot && !real.startsWith(realRoot + '/')) continue;
+        try { real = canonicalFilePath(abs); } catch (e) { continue; }
+        if (process.platform === 'win32' ? !under(real, realRoot) : real !== realRoot && !real.startsWith(realRoot + '/')) continue;
         let st; try { st = fs.statSync(real); } catch (e) { continue; }
         isDir = st.isDirectory(); isFile = st.isFile();
         if (isDir) { if (seen.has(real)) continue; seen.add(real); }
@@ -428,14 +431,14 @@ export type ParseOutcome =
   | ParsedFile
   | { id: string; skipped: SkipReason; error?: undefined }
   | { id: string; error: string; skipped?: undefined };
-function parseItem(item: ParseItem, G: Grammar): ParseOutcome {
+function parseItem(item: ParseItem, G: Grammar, exclusions?: FileExclusions): ParseOutcome {
   try {
     if (typeof item.text === 'string') {
       const rec = parseFile(item.id, item.text, G);
       rec.file.mtime = item.mtimeMs ?? null;
       return { id: item.id, mtimeMs: item.mtimeMs ?? -1, size: item.text.length, rec, fromBuffer: true };
     }
-    const r = readNote(item.file!);
+    const r = readNote(item.file!, exclusions);
     if (r.skipped) return { id: item.id, skipped: r.skipped };
     const rec = parseFile(item.id, r.text, G);
     rec.file.mtime = r.mtimeMs;
@@ -461,14 +464,14 @@ export type SyncReply = { jobId: number; hits: GrepHit[]; error?: undefined } | 
 if (!isMainThread && workerData && workerData.notesWorker) {
   lockdown();
   let G = compileGrammar(workerData.grammar);
-  const { syncPort, signal }: { syncPort?: MessagePort; signal: Int32Array } = workerData;
+  const { syncPort, signal, exclusions }: { syncPort?: MessagePort; signal: Int32Array; exclusions?: FileExclusions } = workerData;
   /* A grep job over MSG.files (live text or a file to read): the hits, at most MSG.max. */
   const grepJob = (msg: GrepJob) => {
     const re = new RegExp(msg.source, msg.flags.includes('g') ? msg.flags : msg.flags + 'g');
     const out: GrepHit[] = [];
     for (const f of msg.files) {
       if (out.length >= msg.max) break;
-      const text = typeof f.text === 'string' ? f.text : (() => { const r = readNote(f.file!); return r.skipped ? null : r.text; })();
+      const text = typeof f.text === 'string' ? f.text : (() => { const r = readNote(f.file!, exclusions); return r.skipped ? null : r.text; })();
       if (text === null) continue;
       grepText(f.id, text, re, { excludeLinks: msg.excludeLinks, wiki: G.wiki, ref: G.ref, max: msg.max }, out);
     }
@@ -478,7 +481,7 @@ if (!isMainThread && workerData && workerData.notesWorker) {
     try {
       switch (msg.t) {
         case 'grammar': G = compileGrammar(msg.grammar); parentPort!.postMessage({ t: 'grammar', ok: true }); break;
-        case 'parse': parentPort!.postMessage({ t: 'parsed', jobId: msg.jobId, results: msg.items.map(it => parseItem(it, G)) }); break;
+        case 'parse': parentPort!.postMessage({ t: 'parsed', jobId: msg.jobId, results: msg.items.map(it => parseItem(it, G, exclusions)) }); break;
         case 'scan': parentPort!.postMessage({ t: 'scanned', jobId: msg.jobId, files: scanTree(msg.root, msg.ignore) }); break;
         case 'grep': parentPort!.postMessage({ t: 'grepped', jobId: msg.jobId, hits: grepJob(msg) }); break; // a thread waits (R4.42)
         default: parentPort!.postMessage({ t: 'error', jobId: (msg as { jobId: number }).jobId, error: `unknown job ${(msg as { t: string }).t}` });

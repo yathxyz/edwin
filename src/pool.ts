@@ -1,14 +1,6 @@
-/* Threads: a pool of Web Workers that each run the full Edwin Scheme (scheme.ts, runtime.ts), the
-   rope (text.js) and the Lisp lexer, all built from the module sources into one blob: URL, so no
-   separate file is served. Each worker keeps a mirror of every buffer it has been asked about and
-   follows it through the edit log (deltas), so a job copies the text across once. Jobs are either
-   named pure JS functions (EdPool.define/run/map: the word index, candidate filtering, lex, :s,
-   grep) or Scheme code shipped by closure conversion (thread-run, future, parallel-map). Results
-   come back as promises for JS callers and as futures for Scheme, whose handlers run on the main
-   thread at a safe point of the command loop. When workers are not available every job still runs
-   on the main thread, only without parallelism. In edwind (R4.47, R15.3) the Node host makes each
-   thread from the file server/worker.mts, which loads the same modules from their files and the named
-   jobs from server/jobs.mts; the pool's own code is the same on both hosts. */
+/* Isolate pool: Scheme jobs use the same codec and worker loop on the desktop, edwind and the
+   browser. Each worker also runs named JS jobs and caches read-only buffer mirrors by revision.
+   Node loads the worker from server/worker.mts; native and browser run the core worker script. */
 (function () {
 'use strict';
 /* ---------- types (erased) ---------- */
@@ -19,22 +11,31 @@ interface PoolLimits { SCHEME_TIMEOUT: number; MIRROR_BUDGET: number }
 type PoolEnc = boolean | number | string | bigint | ArrayBuffer | ArrayBufferView | PoolNode;
 interface PoolBufHandle { $: 'b'; id: PoolId; name: string; pt: number; ver: number }
 interface PoolList { $: 'l'; a: PoolEnc[]; t?: PoolEnc }
+interface PoolSnapshot extends SchemeForeign { readonly revision: number }
 type PoolNode =
   | { $: 'nil' } | { $: 'u' } | { $: 'eof' } | { $: 'y'; n: string } | { $: 'c'; c: number } | PoolList
   | { $: 'v'; a: PoolEnc[] } | { $: 'h'; e: [PoolEnc, PoolEnc][] } | { $: 'r'; t: string; f: PoolEnc[] }
   | { $: 'vals'; a: PoolEnc[] } | { $: 'rx'; s: string; f: string } | { $: 'e'; k: string; m: string; i: PoolEnc[] }
-  | PoolBufHandle | { $: 'p'; v: PoolEnc } | { $: 'proc'; f: PoolEnc };
+  | PoolBufHandle | { $: 'p'; v: PoolEnc } | { $: 'proc'; f: PoolEnc } | { $: 'ch'; id: number }
+  | { $: 'snapshot'; revision: number; data: string };
 /* what encode reports: the buffers met, procedures to ship, record types met */
 interface PoolCodecMeta {
   buffers?: Set<EdBuffer>;
   ship?: (p: SchemeProcedure) => PoolEnc;
   record?: (rt: SchemeRecordType) => void;
+  channels?: Map<number, Channel>;
+  channelPayload?: boolean;
 }
 interface PoolCodec {
   encode(x: SchemeValue, meta?: PoolCodecMeta): PoolEnc;
   /* a Scheme value, or a JS job's plain data as it came */
   decode(x: unknown): SchemeValue;
-  hooks: { buffer: ((h: PoolBufHandle) => SchemeValue) | null };
+  snapshot(text: string, revision: number): PoolSnapshot;
+  hooks: {
+    buffer: ((h: PoolBufHandle) => SchemeValue) | null;
+    exportChannel?: (v: SchemeValue, channels: Map<number, Channel>) => number | undefined;
+    importChannel?: (id: number) => SchemeValue;
+  };
 }
 interface PoolCodecRealm { Scheme?: SchemeApi | null; EdCodec?: PoolCodec | null }
 /* a thread's global object: a page worker's self, or server/worker.mts's stand-in */
@@ -85,6 +86,7 @@ type PoolFromWorker =
   | { t: 'done'; req: number; val: unknown; versions: PoolVersions; ms: number; evicted: PoolId[] }
   | { t: 'fail'; req: number; error: PoolWireError; versions: PoolVersions }
   | { t: 'progress'; req: number; x: unknown }
+  | { t: 'send'; req: number; id: number; value: PoolEnc }
   | { t: 'out'; s: string }
   | { t: 'msg'; s: string }
   | { t: 'bdone'; req: number; ok: boolean }
@@ -105,12 +107,15 @@ interface PoolSlot {
   /* the definitions it holds ('g:' globals, 'm:' macros, 'r:' record types) by the value shipped */
   have: Map<string, unknown>;
   names: Set<string> | null; macros: Set<string> | null;
+  ranScheme: boolean;
   lastUse: number; crashes: number[]; dead: boolean; retired: boolean; bootFails: number; withScheme: boolean;
+  retrying?: boolean;
 }
 interface PoolJob {
   req: number; kind: 'run' | 'map' | 'eval'; priority: number; worker: number | undefined; affinity: unknown;
   timeout: number | undefined; tag: string | undefined; transfer: ArrayBufferLike[] | undefined; onProgress: ((v: unknown) => void) | undefined;
   buffers: Set<EdBuffer>; status: 'queued' | 'running' | 'done' | 'failed'; slot: PoolSlot | null; gen: number; timer: number;
+  channels?: Map<number, Channel>;
   versions: PoolVersions | null; future: Future | null; parent: Future | null;
   cbs: { onDone?: (v: unknown, versions: PoolVersions) => void; onFail?: (e: PoolErr) => void } | null;
   added: string[] | null; name: string | null; args: unknown; items: unknown[] | null; form: PoolEnc | null;
@@ -140,14 +145,16 @@ const Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, L: LispApi = globalThis.L, S =
 const { intern, NIL, UNSPEC, listOf, arr, truthy, SchemeError, Sym, Pair } = L;
 const { D, CMD } = L;
 
-/* The Node host (host-node.cts) makes the threads itself, from a file (R4.47, R15.3): makeWorker, workerCount,
-   jobs and the workers switch; the browser host has none of these and the pool builds blob workers. */
 const nodeHost = Ed.host && typeof Ed.host.makeWorker === 'function' ? Ed.host as PoolNodeHost : null;
-const SIZE = nodeHost && nodeHost.workerCount ? Math.max(1, Math.min(16, nodeHost.workerCount)) : Math.min(6, Math.max(1, ((globalThis.navigator && navigator.hardwareConcurrency) || 2) - 1));
+const nativeHost = Ed.host && typeof Ed.host.makeWorkerSource === 'function' ? Ed.host : null;
+/* The native snapshot has no runtime CPU count. Its host sets the limit on restore/boot. */
+const SIZE = nativeHost ? 1 : nodeHost?.workerCount ?? Math.min(6, Math.max(1, ((globalThis.navigator && navigator.hardwareConcurrency) || 2) - 1));
 const DELTA_CAP = 4096;          // a mirror more than this many versions behind is reset, not patched (trimLog's own cutoff)
 const MIRROR_BUDGET = 64 << 20;  // per worker: total mirror characters before LRU eviction
 const SCHEME_TIMEOUT = 30000;    // watchdog limit for Scheme jobs in a worker (the main thread uses 8000)
 const CRASH_LIMIT = 3, CRASH_WINDOW = 60000;
+const WORKER_IDLE_MS = 30000;   // Node pool: retire workers after this long with no pool work
+const NODE_WARM_WORKERS = 1;    // keep one ready for interactive jobs
 const CAP = 50000;               // word index cap
 const UI = 0, BATCH = 1;         // priorities
 const JOB_LIMIT = 30000;         // a shard of :s or grep that runs longer (a regexp that backtracks) is stopped
@@ -158,6 +165,23 @@ function codecModule(g: PoolCodecRealm) {
   if (!S) { g.EdCodec = null; return; }
   const hooks: PoolCodec['hooks'] = { buffer: null };    // set per realm: a buffer handle { id, name, pt, ver } -> the buffer or mirror
   const shipErr = (msg: string) => new S.SchemeError('ship-error', msg, []);
+  const snapshotData = new WeakMap<PoolSnapshot, string>();
+  function snapshot(data: string, revision: number): PoolSnapshot {
+    const handle = Object.freeze({ revision, __print: () => '#<buffer-snapshot ' + revision + '>' });
+    snapshotData.set(handle, data);
+    return handle;
+  }
+  function snapshotArg(x: SchemeValue, who: string) {
+    const data = snapshotData.get(x as PoolSnapshot);
+    if (data === undefined) throw S.typeErr('buffer snapshot', x, who);
+    return data;
+  }
+  S.D('snapshot-length', 'SNAPSHOT', 'Length of SNAPSHOT in UTF-16 code units.', ([x]) => snapshotArg(x, 'snapshot-length').length);
+  S.D('snapshot-char-code', 'SNAPSHOT POS', 'UTF-16 code unit at one-based POS, or #f outside SNAPSHOT.', ([x, at]) => {
+    const data = snapshotArg(x, 'snapshot-char-code'), p = S.int(at, 'snapshot-char-code') - 1;
+    return p < 0 || p >= data.length ? false : data.charCodeAt(p);
+  });
+  S.D('snapshot-string', 'SNAPSHOT', 'The immutable text of SNAPSHOT.', ([x]) => snapshotArg(x, 'snapshot-string'));
   /* META.buffers collects every buffer met; META.ship turns a procedure into an (encoded) form;
      META.record is told the type of every record met (the converter ships it ahead of the data). */
   function encode(x: SchemeValue, meta?: PoolCodecMeta): PoolEnc {
@@ -185,7 +209,19 @@ function codecModule(g: PoolCodecRealm) {
       }
       if (typeof x === 'function') { if (meta && meta.ship) return { $: 'proc', f: meta.ship(x as SchemeProcedure) }; throw shipErr('cannot send ' + S.write(x) + ' to a thread'); }
       if (typeof x !== 'object') throw shipErr('cannot send ' + S.write(x) + ' to a thread');
-      if (ArrayBuffer.isView(x) || x instanceof ArrayBuffer) return x;
+      const data = snapshotData.get(x as PoolSnapshot);
+      if (data !== undefined) {
+        if (meta?.channelPayload) throw shipErr('a channel message cannot carry a buffer snapshot');
+        return { $: 'snapshot', revision: (x as PoolSnapshot).revision, data };
+      }
+      if (ArrayBuffer.isView(x) || x instanceof ArrayBuffer) {
+        if (meta?.channelPayload) throw shipErr('a channel message cannot carry a binary host object');
+        return x;
+      }
+      if (meta?.channels) {
+        const id = hooks.exportChannel?.(x, meta.channels);
+        if (id !== undefined) return { $: 'ch', id };
+      }
       if (active.has(x)) throw shipErr('cannot send a cyclic structure to a thread');
       active.add(x);
       try {
@@ -195,7 +231,7 @@ function codecModule(g: PoolCodecRealm) {
         if (x instanceof S.Values) return { $: 'vals', a: x.vals.map(enc) };
         if (x instanceof RegExp) return { $: 'rx', s: x.source, f: x.flags };
         if (x instanceof S.SchemeError) return { $: 'e', k: x.kind, m: x.message, i: x.irritants.map(enc) };
-        if ((x as SchemeForeign).__type === 'buffer') { if (meta && meta.buffers) meta.buffers.add(x as EdBuffer); return { $: 'b', id: (x as EdBuffer).id, name: (x as EdBuffer).name, pt: (x as EdBuffer).pt, ver: (x as EdBuffer).ver }; }
+        if ((x as SchemeForeign).__type === 'buffer' && !meta?.channelPayload) { if (meta && meta.buffers) meta.buffers.add(x as EdBuffer); return { $: 'b', id: (x as EdBuffer).id, name: (x as EdBuffer).name, pt: (x as EdBuffer).pt, ver: (x as EdBuffer).ver }; }
         if (x instanceof S.Param) return { $: 'p', v: enc(x.value) };
         throw shipErr('cannot send ' + S.write(x) + ' to a thread');
       } finally { active.delete(x); }
@@ -231,12 +267,17 @@ function codecModule(g: PoolCodecRealm) {
         case 'b': return hooks.buffer ? hooks.buffer(x) : false;
         case 'p': return new S.Param(dec(x.v), null);
         case 'proc': return S.evalForm(dec(x.f));
+        case 'ch': if (hooks.importChannel) return hooks.importChannel(x.id); throw shipErr('channel endpoints cannot be returned from a worker');
+        case 'snapshot': {
+          if (typeof x.data !== 'string') throw shipErr('invalid buffer snapshot data');
+          return snapshot(x.data, x.revision);
+        }
       }
       return x;   /* a plain object from a JS job stays as it is */
     };
     return dec(x as PoolEnc | null);
   }
-  g.EdCodec = { encode, decode, hooks };
+  g.EdCodec = { encode, decode, hooks, snapshot };
 }
 
 /* ---------- worker side: the read-only buffer primitives of a thread (1-based, as editor-prims.ts) ---------- */
@@ -312,6 +353,19 @@ function workerPrims(self: PoolRealm) {
   D('%thread-restore!', 'NAME', 'Give the global NAME back the value this thread booted with (a shipped redefinition is undone).', ([n]: SchemeValue[]) => { const v = W!.base && W!.base.get((n as SchemeSym).name); if (v !== undefined) S.gdef((n as SchemeSym).name, v); return S.UNSPEC; });
   D('thread-id', '', 'Index of this thread.', () => W!.k);
   D('thread-report', 'X', 'Send X to the future-progress handlers of this job.', ([x]: SchemeValue[]) => { W!.report(x); return S.UNSPEC; });
+  const endpoints = new WeakMap<object, { id: number; req: number }>();
+  const codec = self.EdCodec!;
+  codec.hooks.importChannel = id => {
+    const endpoint = { __print: () => '#<channel-sender>' };
+    endpoints.set(endpoint, { id, req: W!.req });
+    return endpoint;
+  };
+  D('channel-send!', 'CHANNEL VALUE', 'Send a copied message to CHANNEL on the owner.', ([c, x]: SchemeValue[]) => {
+    const end = endpoints.get(c as object);
+    if (!end || !W!.req || end.req !== W!.req) throw S.typeErr('channel sender for this job', c, 'channel-send!');
+    self.postMessage({ t: 'send', req: end.req, id: end.id, value: codec.encode(x, { channelPayload: true }) });
+    return S.UNSPEC;
+  });
   D('thread-elapsed', '', 'Milliseconds since this job started.', () => performance.now() - W!.t0);
   D('message', 'FORMAT . ARGS', 'Show a message in the echo area of the editor and log it in *Messages*.', ([f, ...a]: SchemeValue[]) => {
     if (f === false) { self.postMessage({ t: 'msg', s: '' }); return false; }
@@ -429,31 +483,57 @@ const codec = mainG.EdCodec!;
 const bufferById = (id: PoolId) => E.buffers.find(b => b.id === id) || Ed.allMinibufs().find(m => m.id === id) || null;
 codec.hooks.buffer = h => bufferById(h.id) || false;
 
-const canWorkers = nodeHost ? nodeHost.workers !== false && !!nodeHost.jobs && !!Ed.LEX_SOURCE
-  : typeof Worker === 'function' && typeof Blob === 'function' && !!globalThis.ropeSource && !!Ed.LEX_SOURCE;
-const hasScheme = nodeHost ? true : !!(globalThis.schemeSource && globalThis.runtimeSource);
+const hasScheme = !!(globalThis.schemeSource && globalThis.runtimeSource);
+const canWorkers = Ed.host.workers !== false && !!Ed.LEX_SOURCE && (nodeHost ? !!nodeHost.jobs
+  : !!globalThis.ropeSource && (!!nativeHost || (typeof Worker === 'function' && typeof Blob === 'function')));
 const registry = new Map<string, PoolJobDef>();         // job name -> { name, fn, src, depsSrc, localOnly }
 /* Every job of server/jobs.mts is known from the start: a server module runs its own without a define call. */
 if (nodeHost && nodeHost.jobs) for (const [name, fn] of nodeHost.jobs.fns) registry.set(name, { name, fn, src: null, depsSrc: null, localOnly: false });
-/* The thread of slot S: the host's (a file) or a blob built from the module sources. */
-function makeWorker(s: PoolSlot): EdPoolThread {
+/* Node loads from files. The other hosts consume the same classic worker script. */
+let nativeSource: string | null = null;
+function makeWorker(s: PoolSlot): EdPoolThread | null {
   if (nodeHost) return nodeHost.makeWorker({ k: s.k, withScheme: s.withScheme, lexSource: Ed.LEX_SOURCE, limits: { SCHEME_TIMEOUT, MIRROR_BUDGET } });
+  if (nativeHost) return nativeHost.makeWorkerSource!(nativeSource ??= workerSource(s.withScheme));
   s.url = buildUrl(s.withScheme);
   return new Worker(s.url) as unknown as EdPoolThread;
 }
 /* edwind's threads hold the process only while work is outstanding (a job, a broadcast, a boot), so a
    process whose main thread is done ends without terminating them; a Web Worker has no ref or unref. */
+type PoolTimer = number & { unref?: () => void };
+let retireTimer: PoolTimer | undefined;
+function hasWork() { return pending.size > 0 || bWaiters.size > 0 || spawning > 0 || ui.length > 0 || batch.length > 0; }
 function updateRefs() {
   if (!nodeHost) return;
-  const live = pending.size > 0 || bWaiters.size > 0 || spawning > 0 || ui.length > 0 || batch.length > 0;
+  const live = hasWork();
   for (const s of slots) if (s && s.w) { if (live) s.w.ref!(); else s.w.unref!(); }
+  if (live) {
+    if (retireTimer !== undefined) { clearTimeout(retireTimer); retireTimer = undefined; }
+  } else if (retireTimer === undefined && aliveCount() > NODE_WARM_WORKERS) {
+    retireTimer = setTimeout(() => {
+      retireTimer = undefined;
+      if (hasWork()) return;
+      // A retained Scheme slot can serve as the warm worker. Otherwise prefer Scheme over JS-only.
+      let warm: PoolSlot | undefined;
+      for (const s of slots) {
+        if (!s?.w) continue;
+        if (s.ranScheme) { warm = s; break; }
+        if (!warm || (s.scheme && !warm.scheme)) warm = s;
+      }
+      for (const s of slots) {
+        if (!s?.w || s === warm) continue;
+        // `define-thread-local` initializes every Scheme worker; arbitrary Scheme jobs can also
+        // leave globals or mutate objects that a subsequent job will see. Neither is a cache.
+        if (!s.ranScheme && !(s.scheme && threadLocal.size)) retire(s);
+      }
+      for (const [key, k] of lastSlotFor) if (!slots[k]?.w) lastSlotFor.delete(key);
+    }, WORKER_IDLE_MS);
+    retireTimer.unref?.();
+  }
 }
 const urls: Record<'true' | 'false', string | null> = { true: null, false: null };
 const jobSource = (j: PoolJobDef) => 'JOBS[' + JSON.stringify(j.name) + '] = (function () { ' + j.depsSrc + '\nreturn (' + j.src + '); })();';
-function buildUrl(withScheme: boolean) {
-  const key = withScheme ? 'true' : 'false';
-  if (urls[key]) return urls[key];
-  const parts = [
+function workerSource(withScheme: boolean) {
+  return [
     'self.window = self;',
     globalThis.ropeSource,
     withScheme ? globalThis.schemeSource : '',
@@ -464,8 +544,11 @@ function buildUrl(withScheme: boolean) {
     ...[...registry.values()].map(jobSource),
     withScheme ? '(' + workerPrims.toString() + ')(self);' : '',
     '(' + workerMain.toString() + ')(self, ' + JSON.stringify({ SCHEME_TIMEOUT, MIRROR_BUDGET }) + ');',
-  ];
-  return urls[key] = URL.createObjectURL(new Blob([parts.join('\n')], { type: 'text/javascript' }));
+  ].join('\n');
+}
+function buildUrl(withScheme: boolean) {
+  const key = withScheme ? 'true' : 'false';
+  return urls[key] ??= URL.createObjectURL(new Blob([workerSource(withScheme)], { type: 'text/javascript' }));
 }
 function invalidateUrls() { for (const k of ['true', 'false'] as const) if (urls[k]) { try { URL.revokeObjectURL(urls[k]!); } catch (e) { /* gone */ } urls[k] = null; } }
 
@@ -474,14 +557,13 @@ const slots: (PoolSlot | undefined)[] = [];
 let size = SIZE, spawning = 0, gaveUp = false;
 let schemeState: 'unknown' | 'yes' | 'no' = 'unknown';        // 'yes' or 'no' once a worker booted
 let baseNames: Set<string> | null = null, baseMacros: Set<string> | null = null;   // the globals and macros of a booted Scheme worker (what a ship can leave out)
-let readyResolve: ((ok: boolean) => void) | null = null;
-const readyPromise = new Promise<boolean>(r => { readyResolve = r; });
+let readyWaiter: PromiseWithResolvers<boolean> | undefined;
 let useTick = 0, reqN = 0;
 const pending = new Map<number, PoolJob>();          // req -> running job
 const ui: PoolJob[] = [], batch: PoolJob[] = [];          // queues
 const broadcastLog: { form: SchemeValue; enc: PoolEnc }[] = [];            // { form, enc }: replayed in every init
 const broadcastNames = new Map<string, SchemeValue>();   // global name -> the main-thread value a broadcast defined
-const bWaiters = new Map<number, { left: number; resolve: () => void }>();         // broadcast req -> { left, resolve }
+const bWaiters = new Map<number, { slots: Set<PoolSlot>; resolve: () => void }>();
 const lastSlotFor = new Map<unknown, number>();      // affinity key -> k
 const threadLocal = new Set<string>();      // names never copied by shipping (define-thread-local)
 const mkErr = (kind: string, msg?: string) => new SchemeError(kind, msg || kind, []);
@@ -490,28 +572,52 @@ const idle = (f: () => void) => Ed.host.idle(f);
 
 function mkSlot(k: number): PoolSlot {
   return { k, w: null, url: null, ready: false, scheme: false, busy: null, gen: 0, mirrors: new Map(), meta: new Map(), have: new Map(), names: null, macros: null,
-    lastUse: 0, crashes: [], dead: false, retired: false, bootFails: 0, withScheme: hasScheme && schemeState !== 'no' };
+    ranScheme: false, lastUse: 0, crashes: [], dead: false, retired: false, bootFails: 0, withScheme: hasScheme };
 }
 const aliveCount = () => slots.reduce((n, s) => n + (s && s.ready ? 1 : 0), 0);
 const isOk = () => canWorkers && !gaveUp;
 function spawn(k: number) {
   let s = slots[k];
   if (!s) s = slots[k] = mkSlot(k);
-  if (s.w || s.dead || gaveUp) return s;
+  if (s.w || s.dead || s.retrying || gaveUp) return s;
   s.retired = false;
-  let w: EdPoolThread;
+  let w: EdPoolThread | null;
   try { w = makeWorker(s); }
   catch (e) { s.dead = true; checkDead(); return s; }
+  if (!w) {
+    // Native cancellation releases the slot only after the OS thread has exited.
+    s.retrying = true;
+    setTimeout(() => {
+      s.retrying = false;
+      if (s.k < size && (readyWaiter || ui.length || batch.length)) schedule();
+    }, 4);
+    return s;
+  }
   spawning++;
   s.w = w; s.ready = false; s.scheme = false; s.mirrors = new Map(); s.have = new Map(); s.busy = null;
+  s.ranScheme = false;
   w.onmessage = ev => { if (s.w === w) onMessage(s, ev.data); };
   w.onerror = ev => { if (ev && ev.preventDefault) ev.preventDefault(); if (s.w === w) onError(s, ev); };
   try { w.postMessage({ t: 'init', k, size, broadcast: broadcastLog.map(x => x.enc) }); } catch (e) { /* reported by onerror */ }
   updateRefs();
   return s;
 }
-function ensure(k: number) { if (!gaveUp && canWorkers && (!slots[k] || !slots[k].w) && !(slots[k] && slots[k].dead)) spawn(k); }
-/* Boot failures go down a ladder: twice with Scheme, twice with the JS-only blob, then the slot is dead. */
+function waitForReady() {
+  if (aliveCount()) return Promise.resolve(true);
+  if (!isOk()) return Promise.resolve(false);
+  const { promise } = readyWaiter ??= Promise.withResolvers<boolean>();
+  if (!spawning) spawnNext();
+  return promise;
+}
+function finishReady(ok: boolean) {
+  readyWaiter?.resolve(ok);
+  readyWaiter = undefined;
+}
+function finishBroadcast(req: number, s: PoolSlot) {
+  const bw = bWaiters.get(req);
+  if (bw && bw.slots.delete(s) && !bw.slots.size) { bWaiters.delete(req); bw.resolve(); }
+}
+/* Fail a slot after two failed boots. No work has executed yet. */
 function onError(s: PoolSlot, ev: { message: string } | null | undefined) {
   const msg = ev && ev.message ? ev.message : 'worker error';
   if (!s.ready) {
@@ -519,14 +625,17 @@ function onError(s: PoolSlot, ev: { message: string } | null | undefined) {
     const w = s.w; s.w = null;
     try { w!.terminate(); } catch (e) { /* gone */ }
     spawning = Math.max(0, spawning - 1);
-    if (s.bootFails >= 2 && s.withScheme) { s.withScheme = false; s.bootFails = 0; if (schemeState === 'unknown') { schemeState = 'no'; schemeUnavailable(); } }
-    else if (s.bootFails >= 2) { s.dead = true; checkDead(); schedule(); return; }
-    setTimeout(() => spawn(s.k), 0);
+    for (const req of bWaiters.keys()) finishBroadcast(req, s);
+    if (s.bootFails >= 2) {
+      s.dead = true; checkDead(); schedule();
+      return;
+    }
+    setTimeout(() => { if (s.k < size && !s.retired) spawn(s.k); }, 0);
     return;
   }
   terminateSlot(s, 'thread-died', 'the thread crashed: ' + msg, true);
 }
-/* Stop the worker of S (a crash, a cancel or a timeout), fail its job, and spawn it again. */
+/* Stop the worker of S and fail its job. A later request may start a replacement. */
 function terminateSlot(s: PoolSlot, kind: string, msg: string, isCrash: boolean) {
   const w = s.w; s.w = null;
   if (w) try { w.terminate(); } catch (e) { /* gone */ }
@@ -534,20 +643,24 @@ function terminateSlot(s: PoolSlot, kind: string, msg: string, isCrash: boolean)
   s.ready = false; s.scheme = false; s.gen++; s.mirrors = new Map(); s.have = new Map();
   const job = s.busy; s.busy = null;
   if (job) { pending.delete(job.req); rejectJob(job, mkErr(kind, msg)); }
-  for (const [req, bw] of bWaiters) if (--bw.left <= 0) { bWaiters.delete(req); bw.resolve(); }
+  for (const req of bWaiters.keys()) finishBroadcast(req, s);
   if (isCrash) {
     const now = performance.now();
     s.crashes = s.crashes.filter(t => now - t < CRASH_WINDOW); s.crashes.push(now);
     if (s.crashes.length >= CRASH_LIMIT) { s.dead = true; checkDead(); schedule(); return; }
   }
-  if (!s.retired && !gaveUp) spawn(s.k);
   schedule();
 }
 function retire(s: PoolSlot) {
   if (s.busy) { s.retired = true; return; }
   const w = s.w; s.w = null; s.retired = true;
-  if (w) { if (!s.ready) spawning = Math.max(0, spawning - 1); try { w.terminate(); } catch (e) { /* gone */ } }
-  s.ready = false; s.scheme = false; s.gen++; s.mirrors = new Map(); s.have = new Map();
+  if (w) {
+    if (!s.ready) spawning = Math.max(0, spawning - 1);
+    try { w.terminate(); } catch (e) { /* gone */ }
+    for (const req of bWaiters.keys()) finishBroadcast(req, s);
+  }
+  s.ready = false; s.scheme = false; s.gen++; s.lastUse = 0;
+  s.mirrors.clear(); s.meta.clear(); s.have.clear(); s.names = null; s.macros = null;
 }
 function checkDead() {
   for (let k = 0; k < size; k++) if (!slots[k] || !slots[k]!.dead) return;
@@ -555,44 +668,42 @@ function checkDead() {
 }
 function giveUp() {
   gaveUp = true;
-  localizeSchemeJobs();
   for (const q of [ui, batch]) for (const job of q.splice(0)) rejectJob(job, mkErr('thread-died', 'no thread is alive'));
   for (const b of E.buffers) if (b._jobs) b._jobs.clear();
-  readyResolve!(false);
-}
-/* The workers cannot run Scheme (or none is left): queued Scheme futures run on the main thread. */
-function schemeUnavailable() { localizeSchemeJobs(); }
-function localizeSchemeJobs() {
-  for (const q of [ui, batch]) for (const job of q.slice()) {
-    if (job.kind !== 'eval') continue;
-    const f = job.parent || job.future;
-    if (!f || !f.localFn) continue;
-    if (job.parent) { if (f.localized) { removeFromQueue(job); rejectJob(job, mkErr('thread-cancelled', 'cancelled')); continue; } f.localized = true; for (const j of f.parts!) if (j.status === 'queued') { removeFromQueue(j); j.status = 'done'; } }
-    else removeFromQueue(job);
-    job.future = null;
-    localFuture(f, f.localFn);
-  }
+  finishReady(false);
+  updateRefs();
 }
 function onMessage(s: PoolSlot, m: PoolFromWorker) {
   switch (m.t) {
     case 'ready': {
       s.ready = true; spawning = Math.max(0, spawning - 1); s.scheme = m.scheme; s.names = new Set(m.names); s.macros = new Set(m.macros);
+      s.bootFails = 0;
       for (const [n, v] of broadcastNames) s.have.set('g:' + n, v);
       if (!baseNames && m.scheme) { baseNames = s.names; baseMacros = s.macros; }
-      if (schemeState === 'unknown') { schemeState = m.scheme ? 'yes' : 'no'; if (!m.scheme) schemeUnavailable(); }
-      readyResolve!(true);
+      if (m.scheme) schemeState = 'yes';
+      else if (schemeState === 'unknown') schemeState = 'no';
       if (s.retired || s.k >= size) { retire(s); break; }
-      schedule(); warm(); break;
+      finishReady(true);
+      schedule(); break;
     }
     case 'done': { const job = pending.get(m.req); if (!job || job.slot !== s) break; for (const id of m.evicted || []) s.mirrors.delete(id); settleDone(s, job, m); break; }
     case 'fail': { const job = pending.get(m.req); if (!job || job.slot !== s) break; settleFail(s, job, m); break; }
-    case 'progress': { const job = pending.get(m.req); if (job) progress(job, m.x); break; }
+    case 'progress': { const job = pending.get(m.req); if (job?.slot === s) progress(job, m.x); break; }
+    case 'send': {
+      const job = pending.get(m.req);
+      if (job?.slot !== s) break;
+      const channel = job.channels?.get(m.id);
+      if (!channel) break;
+      try { channel.send(m.value); }
+      catch (e) { const c = asCondition(e); terminateSlot(s, c.kind!, c.message, false); }
+      break;
+    }
     case 'out': appendMessages(s.k, m.s); break;
     case 'msg': deliver(() => Ed.message(m.s), true); break;
-    case 'bdone': { const bw = bWaiters.get(m.req); if (bw && --bw.left <= 0) { bWaiters.delete(m.req); bw.resolve(); } break; }
+    case 'bdone': finishBroadcast(m.req, s); break;
     case 'defined': lateUrlDone(m.url); break;
     /* The thread could not load a job defined after it booted: it is replaced by one whose blob has the job. */
-    case 'define-failed': lateUrlDone(m.url); retire(s); schedule(); warm(); break;
+    case 'define-failed': lateUrlDone(m.url); retire(s); schedule(); break;
   }
   updateRefs();
 }
@@ -626,6 +737,7 @@ function finishJob(job: PoolJob) {
   pending.delete(job.req);
   if (job.slot && job.slot.busy === job) job.slot.busy = null;
   for (const b of job.buffers) if (b._jobs) b._jobs.delete(job.req);
+  job.channels?.clear();
   updateRefs();
 }
 function resolveJob(job: PoolJob, val: unknown, versions?: PoolVersions) {
@@ -665,8 +777,10 @@ function sweepKilled() {
 }
 function runSchedule() {
   if (!canWorkers || gaveUp) { for (const q of [ui, batch]) for (const job of q.splice(0)) rejectJob(job, mkErr(gaveUp ? 'thread-died' : 'no-worker', gaveUp ? 'no thread is alive' : 'no worker')); return; }
-  if (!ui.length && !batch.length) return;
+  if (readyWaiter && !spawning && !aliveCount()) spawnNext();
+  if (!ui.length && !batch.length) { updateRefs(); return; }
   const live = sweepKilled();
+  let unpinned = 0, pinned = 0;
   for (const q of [ui, batch]) {
     for (let i = 0; i < q.length; ) {
       const job = q[i];
@@ -675,23 +789,39 @@ function runSchedule() {
       if (killed) { q.splice(i, 1); rejectJob(job, mkErr('buffer-killed', 'Buffer ' + killed.name + ' was killed')); continue; }
       const s = pick(job);
       if (s) { q.splice(i, 1); dispatch(s, job); continue; }
+      if (job.kind === 'eval' && job.worker === undefined && !canRunScheme()) { q.splice(i, 1); rejectJob(job, mkErr('no-worker', 'no Scheme worker')); continue; }
       if (job.worker !== undefined) {
         const t = slots[job.worker];
         if (job.worker >= size || (t && t.dead)) { q.splice(i, 1); rejectJob(job, mkErr('thread-died', 'thread ' + job.worker + ' is not available')); continue; }
+        if (job.kind === 'eval' && (!hasScheme || (t?.ready && !t.retired && !t.scheme))) { q.splice(i, 1); rejectJob(job, mkErr('no-worker', 'no Scheme worker')); continue; }
         if (!t || !t.w) spawn(job.worker);
-      } else if (aliveCount() + spawning < size) spawnNext();
+        pinned |= 1 << job.worker;
+      } else unpinned++;
       i++;
     }
   }
+  /* Each boot in progress can take one job, unless that slot has pinned work of its own. */
+  for (const s of slots) if (s && s.k < size && !s.ready && !s.dead && (s.w || s.retrying) && !(pinned & (1 << s.k))) unpinned--;
+  while (unpinned-- > 0 && spawnNext()) { /* grow to demand, up to size */ }
+  updateRefs();
 }
-function spawnNext() { for (let k = 0; k < size; k++) { const s = slots[k]; if (!s || (!s.w && !s.dead)) { spawn(k); return; } } }
-/* Boot the threads one at a time while the page is idle: a parallel job then starts at once
-   instead of waiting a boot (about 30 ms) on its critical path. */
-let warming = false;
-function warm() {
-  if (warming || gaveUp || !canWorkers || aliveCount() + spawning >= size) return;
-  warming = true;
-  idle(() => { warming = false; if (!gaveUp && canWorkers && aliveCount() + spawning < size) spawnNext(); });
+function spawnNext() {
+  for (let k = 0; k < size && !gaveUp; k++) {
+    const s = slots[k];
+    if (!s || (!s.w && !s.dead && !s.retrying)) {
+      const t = spawn(k);
+      if (t.w || t.retrying) return true;
+    }
+  }
+  return false;
+}
+function canRunScheme() {
+  if (!hasScheme) return false;
+  for (let k = 0; k < size; k++) {
+    const s = slots[k];
+    if (!s || (!s.dead && (!s.ready || s.retired || s.scheme))) return true;
+  }
+  return false;
 }
 /* The cost of bringing B up to date on S: 0 (current), the delta bytes (patchable) or the text (a reset). */
 function syncCost(s: PoolSlot, b: EdBuffer) {
@@ -765,6 +895,7 @@ function dispatch(s: PoolSlot, job: PoolJob) {
   if (job.future) job.future.status = 'running';
   try { s.w!.postMessage(msg, job.transfer || []); }
   catch (e) { rejectJob(job, mkErr('job-error', 'cannot send the job to a thread: ' + e.message)); return; }
+  if (job.kind === 'eval') s.ranScheme = true;
   updateRefs();
   const ms = job.timeout ? (job.kind === 'eval' ? job.timeout + 1000 : job.timeout) : 0;
   if (ms) job.timer = setTimeout(() => { if (pending.get(job.req) === job) terminateSlot(s, 'thread-timeout', 'the job ran for more than ' + Math.round(ms / 1000) + ' s', false); }, ms);
@@ -782,7 +913,7 @@ function settleFail(s: PoolSlot, job: PoolJob, m: Extract<PoolFromWorker, { t: '
     /* The thread lacks a job defined after it booted (define-failed): run it on a fresh thread. */
     if (job.timer) { clearTimeout(job.timer); job.timer = 0; }
     pending.delete(job.req); s.busy = null; job.slot = null; job.status = 'queued';
-    retire(s); enqueue(job); warm();
+    retire(s); enqueue(job);
     return;
   }
   if (job.kind === 'eval' && job.added) for (const k of job.added) s.have.delete(k);
@@ -849,9 +980,15 @@ function define(name: string, fn: EdPoolJobFn, deps?: Function[]) {
   const def = { name, fn, src, depsSrc, localOnly: false };
   registry.set(name, def);
   invalidateUrls();
+  nativeSource = null;
   /* Threads already running load the job from its own blob: URL; importScripts needs no eval. */
   const live = slots.filter(s => s && s.w);
   if (!live.length) return;
+  if (nativeHost) {
+    const source = jobSource(def);
+    for (const s of live) { try { s!.w!.postMessage({ t: 'define', name, url: source }); } catch (e) { /* dying */ } }
+    return;
+  }
   let url: string | null = null;
   try { url = URL.createObjectURL(new Blob([jobSource(def)], { type: 'text/javascript' })); lateUrls.set(url, live.length); } catch (e) { /* the threads report define-failed */ }
   for (const s of live) { try { s!.w!.postMessage({ t: 'define', name, url }); } catch (e) { /* dying */ } }
@@ -948,7 +1085,7 @@ function shards(b: EdBuffer, from: number, to: number, n: number) {
 function sync(b: EdBuffer) { for (const s of slots) if (s && s.w && s.ready && s.mirrors.has(b.id)) syncTo(s, b); }
 function release(b: EdBuffer) { for (const s of slots) if (s && s.w && s.mirrors.has(b.id)) { s.mirrors.delete(b.id); try { s.w!.postMessage({ t: 'drop', id: b.id }); } catch (e) { /* dying */ } } }
 function setSize(n: number) {
-  n = Math.max(1, Math.min(16, Math.floor(Number(n) || 1)));
+  n = Math.max(1, Math.min(nativeHost?.workerCount ?? 16, Math.floor(Number(n) || 1)));
   size = n;
   for (const s of slots) if (s && s.k >= n && s.w) retire(s);
   if (ui.length || batch.length) schedule();
@@ -1061,6 +1198,20 @@ function converter(names: Set<string> | null, meta: PoolCodecMeta): PoolConverte
       if (isGlobal && has(p.procName!)) return sy(p.procName!);
       if (p.recordType && p.procName) { recordType(p.recordType); return sy(p.procName); }
       throw err('cannot send ' + L.write(p) + ' to a thread: ' + (isGlobal ? 'it is an editor primitive' : 'it has no source'));
+    }
+    /* A global procedure passed by value ((thread-run fib 10), (parallel-map fib xs)) goes by its name, as
+       (thread-run 'fib 10) does: global reserves the name first, so a recursive one does not convert itself again.
+       Not while global is converting that very definition (its key is reserved then). A definition that copies
+       data goes with every job, so a closure that captures it by this name is marked to go again too, else the
+       thread keeps it bound to the copy an earlier job sent. */
+    if (p.procName && !converting.has(p) && !defs.has('g:' + p.procName)) {
+      const g = S.globals.get(p.procName);
+      if (g && !isMagic(g) && g.value === p) {
+        global(p.procName);
+        const d = defs.get('g:' + p.procName);
+        procData = !!(d && d.data);
+        return sy(p.procName);
+      }
     }
     if (converting.has(p)) throw err('cannot ship a procedure that refers to itself through its environment');
     converting.add(p);
@@ -1195,6 +1346,7 @@ interface Future {
   awaited: boolean; now: boolean; delivered: boolean; job: PoolJob | null; parts: PoolJob[] | null;
   localFn: (() => SchemeValue) | null; localQueued: boolean; localized: boolean; name: string | null;
 }
+interface Future { cancelWait?: () => void }
 class Future {
   constructor() {
     this.id = ++futureN; this.status = 'queued'; this.value = undefined; this.error = null; this.versions = new Map();
@@ -1208,16 +1360,24 @@ class Future {
   then(res: (v: SchemeValue) => void, rej: (e: unknown) => void) {
     this.awaited = true;
     if (!this.settled && this.localQueued) runLocalNow(this);
-    if (this.settled) { if (this.status === 'done') res(this.value); else rej(this.error); }
+    if (this.settled) { if (this.status === 'done') res(this.value); else rej(copyError(this.error!)); }
     else this.js.push([res, rej]);
   }
 }
 const threadError = (e: PoolErr) => { const t = new SchemeError(e.kind!, 'Thread error: ' + e.message, e.irritants); if (e.stack) t.stack = e.stack; return t; };
+function copyError(e: PoolErr) {
+  const c = new SchemeError(e.kind!, e.message, e.irritants?.slice());
+  if (e.stack) c.stack = e.stack;
+  return c;
+}
 function settleFuture(f: Future, status: PoolStatus, value: SchemeValue, error: PoolErr | null, versions?: PoolVersions | null) {
   if (f.settled) return;
   f.status = status; f.value = value; f.error = error || null; f.versions = versions || new Map();
   if (f.handlers.length || status === 'failed') deliverFor(f, () => runHandlers(f)); else f.delivered = true;
-  for (const [res, rej] of f.js.splice(0)) status === 'done' ? res(value) : rej(error);
+  for (const [res, rej] of f.js.splice(0)) {
+    try { if (status === 'done') res(value); else rej(copyError(error!)); }
+    catch (e) { Ed.reportError(e); }
+  }
   for (const w of f.waiters.splice(0)) { try { w(f); } catch (e) { Ed.reportError(e); } }
 }
 /* Where the handlers of F run: at once inside the command awaiting it, at once for :now, else at the next safe point. */
@@ -1249,7 +1409,63 @@ function addHandler(f: Future, h: PoolHandler) {
   return f;
 }
 const onSettle = (f: Future, cb: (f: Future) => void) => { if (f.settled) cb(f); else f.waiters.push(cb); };
+const CHANNEL_WAITERS = 64;
 function doneFuture(v: SchemeValue) { const f = new Future(); f.status = 'done'; f.value = v; f.delivered = true; return f; }
+
+/* Owner-side FIFO. A worker endpoint is valid only during the job it was sent to. */
+let channelN = 0;
+class Channel {
+  readonly id = ++channelN;
+  readonly pending = new Set<Future>();
+  readonly values: PoolEnc[] = [];
+  readonly capacity: number;
+  closed = false;
+  constructor(capacity: number) { this.capacity = capacity; }
+  __print() { return '#<channel ' + this.id + (this.closed ? ' closed>' : '>'); }
+  send(value: PoolEnc) {
+    if (this.closed) throw mkErr('channel-closed', 'Cannot send to a closed channel');
+    const receiver = this.pending.values().next().value;
+    if (receiver) {
+      const decoded = codec.decode(value);
+      this.pending.delete(receiver);
+      receiver.cancelWait = undefined;
+      settleFuture(receiver, 'done', decoded, null);
+    } else {
+      if (this.values.length >= this.capacity) throw mkErr('channel-full', 'Channel capacity exceeded');
+      this.values.push(value);
+    }
+  }
+  receive() {
+    if (this.values.length) return doneFuture(codec.decode(this.values.shift()!));
+    if (this.closed) return doneFuture(S.EOF);
+    if (this.pending.size >= CHANNEL_WAITERS) throw mkErr('channel-full', `Too many pending channel receives (limit ${CHANNEL_WAITERS})`);
+    const f = new Future();
+    this.pending.add(f);
+    f.cancelWait = () => { this.pending.delete(f); };
+    return f;
+  }
+  close() {
+    this.closed = true;
+    for (const f of this.pending) {
+      this.pending.delete(f);
+      f.cancelWait = undefined;
+      settleFuture(f, 'done', S.EOF, null);
+    }
+  }
+}
+codec.hooks.exportChannel = (v, channels) => {
+  if (!(v instanceof Channel)) return undefined;
+  channels.set(v.id, v);
+  return v.id;
+};
+
+class WorkerThread {
+  thunk: SchemeValue;
+  readonly name: SchemeValue;
+  future: Future | null = null;
+  constructor(thunk: SchemeValue, name: SchemeValue) { this.thunk = thunk; this.name = name; }
+  __print() { return '#<worker-thread ' + (this.future?.status ?? 'new') + '>'; }
+}
 /* Scheme work on the main thread (no worker): queued for a safe point, or run at once when a command awaits it. */
 function localFuture(f: Future, fn: () => SchemeValue) {
   f.localFn = fn; f.localQueued = true; f.job = null;
@@ -1294,18 +1510,19 @@ function checkBuffers(o: Record<string, SchemeValue>) {
   for (const b of bufs) if (!(b instanceof Ed.Buffer)) L.signal('wrong-type-argument', intern('bufferp'), b);
   return bufs as EdBuffer[];
 }
-const schemeOff = () => !isOk() || schemeState === 'no';
+const schemeOff = () => !canWorkers || !hasScheme;
 /* A future of WHAT applied to ARGS in a worker (or on the main thread without one). */
 function startFuture(what: SchemeValue, args: SchemeValue[], o: Record<string, SchemeValue>, evalOnly?: boolean) {
   const f = new Future();
-  f.name = typeof o.name === 'string' ? o.name : null; f.now = truthy(o.now);
+  f.name = typeof o.name === 'string' ? o.name : null; f.now = o.now !== undefined && truthy(o.now);
   const bufs = checkBuffers(o);
   const localFn = localThunk(what, args, evalOnly);
   if (schemeOff()) return localFuture(f, localFn);
-  const meta = { buffers: new Set(bufs) };
+  const meta = { buffers: new Set(bufs), channels: new Map<number, Channel>() };
   const job = newJob('eval', jobOpts(o));
   job.promise.catch(() => {});
   job.future = f; f.job = job; f.localFn = localFn; job.buffers = meta.buffers;
+  job.channels = meta.channels;
   job.convert = names => {
     const r = convertCall(what, args, names, meta, evalOnly);
     job.form = r.form; job.defs = r.defs;
@@ -1331,10 +1548,11 @@ function parallel(items: SchemeValue[], chunkSize: number, defsSeed: (cv: PoolCo
   f.parts = jobs;
   const finish = () => { if (unbind) unbind(); };
   chunks.forEach((its, ci) => {
-    const meta = { buffers: new Set<EdBuffer>() };
+    const meta = { buffers: new Set<EdBuffer>(), channels: new Map<number, Channel>() };
     const job = newJob('eval', {});
     job.promise.catch(() => {});
     job.parent = f; job.buffers = meta.buffers;
+    job.channels = meta.channels;
     job.convert = names => { const cv = converter(names, meta); defsSeed(cv); job.form = mkForm(cv, its); job.defs = cv.defs; job.cur = null; };
     job.cbs = {
       onDone: v => {
@@ -1348,10 +1566,10 @@ function parallel(items: SchemeValue[], chunkSize: number, defsSeed: (cv: PoolCo
         }
       },
       onFail: e => {
-        if (f.settled || f.localized) return;
-        for (const j of jobs) if (j !== job) cancelJob(j, false);
+        if (f.settled) return;
         finish();
         settleFuture(f, e.kind === 'thread-cancelled' ? 'cancelled' : 'failed', undefined, e, new Map());
+        for (const j of jobs) if (j !== job) cancelJob(j, false);
       },
     };
     if (baseNames) job.convert(baseNames);
@@ -1380,11 +1598,11 @@ function broadcastForm(form: SchemeValue) {
     if (nm instanceof Sym) { let v: SchemeValue; try { v = L.get(nm.name); } catch (e) { v = undefined; } if (v !== undefined) { broadcastNames.set(nm.name, v); for (const s of slots) if (s && s.ready) s.have.set('g:' + nm.name, v); } }
   }
   const f = new Future();
-  const live = slots.filter(s => s && s.w && (s.scheme || !s.ready));
-  if (!live.length || !hasScheme) { settleFuture(f, 'done', true, null, new Map()); return f; }
+  const live = new Set(slots.filter((s): s is PoolSlot => !!s && !!s.w && (s.scheme || !s.ready)));
+  if (!live.size || !hasScheme) { settleFuture(f, 'done', true, null, new Map()); return f; }
   const req = ++reqN;
-  bWaiters.set(req, { left: live.length, resolve: () => settleFuture(f, 'done', true, null, new Map()) });
-  for (const s of live) { try { s!.w!.postMessage({ t: 'broadcast', form: enc, req }); } catch (e) { /* dying: terminateSlot settles the waiter */ } }
+  bWaiters.set(req, { slots: live, resolve: () => settleFuture(f, 'done', true, null, new Map()) });
+  for (const s of live) { try { s.w!.postMessage({ t: 'broadcast', form: enc, req }); } catch (e) { /* dying: terminateSlot settles the waiter */ } }
   updateRefs();
   return f;
 }
@@ -1501,7 +1719,7 @@ const listKeys = new WeakMap<string[], { key: number; k: number; gen: number }>(
 let listN = 0;
 function pickListSlot() {
   let best: PoolSlot | { k: number; lastUse: number } | null = null;
-  for (let k = 0; k < size; k++) { const s = slots[k]; if (s && (s.dead || s.retired)) continue; if (!s) { if (!best) best = { k, lastUse: -1 }; continue; } if (!best || s.lastUse < best.lastUse) best = s; }
+  for (let k = 0; k < size; k++) { const s = slots[k]; if (s && (s.dead || (s.retired && s.w))) continue; if (!s) { if (!best) best = { k, lastUse: -1 }; continue; } if (!best || s.lastUse < best.lastUse) best = s; }
   return best ? best.k : 0;
 }
 function filterAsync(items: string[], terms: RegExp[]) {
@@ -1533,12 +1751,17 @@ function lexAsync(b: EdBuffer) {
   b._lexBusy = true;
   const ver = b.ver, dialect = Ed.lispDialect(b) || 'scheme';
   jobsOf(b).set(LEX_KEY, ver);   /* keeps the log back to VER until the lex is installed */
-  run('lex', { id: b.id, dialect }, { buffers: [b], affinity: b.id }).then(m => {
-    b._lexBusy = false; jobsOf(b).delete(LEX_KEY);
-    /* Install the result at the version it was made for; lexOf brings it up to date from the log. */
-    if (b._lv! < ver || !b._lc) Ed.installLex(b, ver, m.cls, m.d, dialect);
+  const id = b.id;
+  const job = run('lex', { id, dialect }, { buffers: [b], affinity: id, priority: 'ui' });
+  const clear = () => { b._lexBusy = false; jobsOf(b).delete(LEX_KEY); };
+  job.then(m => {
+    clear();
+    const read = job.versions?.get(id);
+    if (read === undefined || b.id !== id || !E.buffers.includes(b)) return;
+    /* The job may wait for an isolate while keys change the text. Label classes with what it read. */
+    if (!b._lc || b._lv! < read) Ed.installLex(b, read, m.cls, m.d, dialect);
     Ed.render();
-  }, () => { b._lexBusy = false; jobsOf(b).delete(LEX_KEY); });
+  }, clear);
   return true;
 }
 
@@ -1612,15 +1835,62 @@ D('future-catch', 'F ON-ERROR', 'Call ON-ERROR with the condition when F fails. 
 D('future-finally', 'F THUNK', 'Call THUNK when F settles either way. Returns F.', ([f, t]: SchemeValue[]) => addHandler(fut(f), { onFinally: t }));
 D('future-progress', 'F ON-PROGRESS', 'Call ON-PROGRESS with each value the job reports with thread-report, before the value. Returns F.', ([f, h]: SchemeValue[]) => { fut(f).progressH.push(h); return f; });
 D('future-value', 'F [DEFAULT]', 'The value of F when it is done, DEFAULT (#f) while it runs; a failure is signalled again. Never waits.', ([f, d]: SchemeValue[]) => { fut(f); if ((f as Future).status === 'done') return (f as Future).value; if ((f as Future).status === 'failed' || (f as Future).status === 'cancelled') throw (f as Future).error; return d === undefined ? false : d; });
+D('future-wait', 'F [TIMEOUT]', 'The value of F, waiting for it to settle; a failure is signalled here. Only an edwind thread can wait (there TIMEOUT seconds give the timeout condition); elsewhere a future still running signals cannot-block: return it from the command, which the command loop awaits, or use future-then.', ([f]: SchemeValue[]) => {
+  fut(f);
+  if ((f as Future).localQueued) runLocalNow(f as Future);
+  if ((f as Future).status === 'done') return (f as Future).value;
+  if ((f as Future).settled) throw copyError((f as Future).error!);
+  throw new SchemeError('cannot-block', 'future-wait: cannot wait here for ' + (f as Future).__print() + ': return the future from the command, or use future-then', [f]);
+});
 D('future-error', 'F', 'The condition F failed with, or #f.', ([f]: SchemeValue[]) => fut(f).error || false);
 D('future-versions', 'F', 'An alist ((BUFFER . VERSION) ...) of the buffer mirrors the job of F read.', ([f]: SchemeValue[]) => listOf([...fut(f).versions].map(([id, v]) => new Pair(bufferById(id) || id, v))));
-D('future-cancel', 'F', 'Cancel F: #t if it was queued or running (a running job stops when its thread is restarted). F then fails with kind thread-cancelled.', ([f]: SchemeValue[]) => {
-  fut(f);
-  if ((f as Future).localQueued) { (f as Future).localQueued = false; settleFuture(f as Future, 'cancelled', undefined, mkErr('thread-cancelled', 'cancelled'), new Map()); return true; }
-  if ((f as Future).settled) return false;
-  if ((f as Future).parts) { let any = false; for (const j of (f as Future).parts!) any = cancelJob(j, true) || any; if (!(f as Future).settled) settleFuture(f as Future, 'cancelled', undefined, mkErr('thread-cancelled', 'cancelled'), new Map()); return any; }
-  return (f as Future).job ? cancelJob((f as Future).job!, true) : false;
+function cancelFuture(f: Future) {
+  if (f.settled) return false;
+  if (f.localQueued || f.cancelWait) {
+    f.localQueued = false;
+    f.cancelWait?.();
+    f.cancelWait = undefined;
+    settleFuture(f, 'cancelled', undefined, mkErr('thread-cancelled', 'cancelled'));
+    return true;
+  }
+  if (f.parts) { for (const j of f.parts) cancelJob(j, true); return true; }
+  return f.job ? cancelJob(f.job, true) : false;
+}
+D('future-cancel', 'F', 'Cancel a queued or running F. A running worker is stopped; F fails with thread-cancelled.', ([f]: SchemeValue[]) => cancelFuture(fut(f)));
+const workerThread = (t: SchemeValue, who: string) => { if (!(t instanceof WorkerThread)) throw S.typeErr('worker thread', t, who); return t; };
+D('make-worker-thread', 'THUNK [NAME]', 'Make an unstarted worker thread from THUNK.', ([f, name]: SchemeValue[]) => new WorkerThread(S.proc(f, 'make-worker-thread'), name));
+D('worker-thread-start!', 'THREAD', 'Start THREAD once and return its handle.', ([x]: SchemeValue[]) => {
+  const t = workerThread(x, 'worker-thread-start!');
+  if (t.future) throw mkErr('control-error', 'worker-thread-start!: thread was already started or cancelled');
+  t.future = startFuture(t.thunk, [], { name: t.name });
+  t.thunk = undefined;
+  return t;
 });
+D('worker-thread-future', 'THREAD', 'The future of a started or cancelled THREAD.', ([x]: SchemeValue[]) => {
+  const t = workerThread(x, 'worker-thread-future');
+  if (!t.future) throw mkErr('control-error', 'worker thread has not started');
+  return t.future;
+});
+D('worker-thread-cancel!', 'THREAD', 'Cancel THREAD, even if it has not been started.', ([x]: SchemeValue[]) => {
+  const t = workerThread(x, 'worker-thread-cancel!');
+  if (t.future) return cancelFuture(t.future);
+  t.future = new Future();
+  t.thunk = undefined;
+  settleFuture(t.future, 'cancelled', undefined, mkErr('thread-cancelled', 'cancelled'));
+  return true;
+});
+const channelArg = (c: SchemeValue, who: string) => { if (!(c instanceof Channel)) throw S.typeErr('channel', c, who); return c; };
+D('make-channel', '[CAPACITY]', 'Make a FIFO of up to CAPACITY messages (default 64).', ([cap]: SchemeValue[]) => {
+  const n = cap === undefined ? 64 : S.int(cap, 'make-channel');
+  if (n < 1 || n > 65536) throw mkErr('range-error', 'make-channel: capacity must be between 1 and 65536');
+  return new Channel(n);
+});
+D('channel-send!', 'CHANNEL VALUE', 'Send a copied message; a full or closed channel rejects the send.', ([c, x]: SchemeValue[]) => {
+  channelArg(c, 'channel-send!').send(codec.encode(x, { channelPayload: true }));
+  return UNSPEC;
+});
+D('channel-receive', 'CHANNEL', 'A future of the next message or EOF; at most 64 receives can wait.', ([c]: SchemeValue[]) => channelArg(c, 'channel-receive').receive());
+D('channel-close!', 'CHANNEL', 'Close CHANNEL; queued messages can still be read.', ([c]: SchemeValue[]) => { channelArg(c, 'channel-close!').close(); return UNSPEC; });
 D('futures-all', 'LIST', 'A future of the list of the values of the futures in LIST; it fails with the first failure.', ([l]: SchemeValue[]) => {
   const fs = arr(l).map(fut), out = new Future(), vals = new Array(fs.length);
   let left = fs.length;
@@ -1642,10 +1912,31 @@ D('in-thread?', '', '#t in a thread, #f on the main thread.', () => false);
 D('thread-id', '', 'Index of this thread, #f on the main thread.', () => false);
 D('buffer-version', '&optional BUFFER', 'The version number of the text of BUFFER (it grows with every change).', ([b]: SchemeValue[]) => Ed.toBuffer(b).ver);
 D('buffer-changed-since?', 'BUFFER VERSION', '#t when the text of BUFFER differs from what it was at VERSION.', ([b, v]: SchemeValue[]) => Ed.changedSince(Ed.toBuffer(b), Number(v)));
-L.magic('thread-pool-size', () => size, v => { setSize(v as number); }, 'How many threads the pool may run; set! starts or retires threads.');
+const snapshotOwners = new WeakMap<PoolSnapshot, { buffer: EdBuffer; id: PoolId }>();
+D('buffer-snapshot', '[BUFFER]', 'Capture a read-only text snapshot. It can be used by workers after BUFFER changes.', ([arg]: SchemeValue[]) => {
+  const buffer = Ed.toBuffer(arg);
+  const snap = codec.snapshot(buffer.text, buffer.ver);
+  snapshotOwners.set(snap, { buffer, id: buffer.id });
+  return snap;
+});
+D('apply-buffer-edit-proposal!', 'SNAPSHOT START END TEXT', 'Replace the one-based range [START, END) from SNAPSHOT only if its buffer is live and the revision is still exact; return #f if stale.', ([arg, start, end, value]: SchemeValue[]) => {
+  const snapshot = arg as PoolSnapshot, owner = snapshotOwners.get(snapshot);
+  if (!owner) throw S.typeErr('owner buffer snapshot', arg, 'apply-buffer-edit-proposal!');
+  const b = owner.buffer;
+  if (b.id !== owner.id || b.ver !== snapshot.revision || !E.buffers.includes(b)) return false;
+  const a = S.int(start, 'apply-buffer-edit-proposal!') - 1, z = S.int(end, 'apply-buffer-edit-proposal!') - 1;
+  if (a < 0 || z < a || z > b.rope.length) throw mkErr('args-out-of-range', 'Edit proposal lies outside the snapshot');
+  const text = S.str(value, 'apply-buffer-edit-proposal!');
+  if (a !== z || text) Ed.applyBackgroundEdit(b, a, z, text);
+  return true;
+});
+L.magic('thread-pool-size', () => size, v => { setSize(v as number); }, 'Maximum number of pool threads; lowering it retires excess workers.');
 L.evalText(`
 (define-syntax future
   (syntax-rules () ((_ body ...) (thread-run (lambda () body ...)))))
+(define (touch f . timeout) (apply future-wait f timeout))
+(define (worker-thread-join! t . timeout) (apply future-wait (worker-thread-future t) timeout))
+(define pmap parallel-map)
 (define-syntax define-threaded
   (syntax-rules ()
     ((_ (name . args) body ...) (begin (define (name . args) body ...) (%thread-define 'name '(define (name . args) body ...))))
@@ -1698,13 +1989,9 @@ globalThis.EdPool = {
   get scheme() { return schemeState === 'yes' && slots.some(s => s && s.ready && s.scheme); },
   get size() { return size; }, set size(n: number) { setSize(n); },
   get alive() { return aliveCount(); },
-  get ready() { ensure(0); return readyPromise; },
+  get ready() { return waitForReady(); },
   setSize, stats, define, run, map, local, shards, cancel: p => p.cancel!(), cancelAll, sync, release, evalForm, callProc, broadcast, deliver, grep, interruptible, JOB_LIMIT,
   wordIndex, wordsIn, wordsWithPrefix, filterItems, filterAsync, unlist, lexAsync, _fail, _slots: slots, _codec: codec, Future,
 };
-/* The threads boot while the page is idle after load (the old pool started its worker at load), so
-   the first job of a session, often a :s or a lex of a big file, does not wait for a boot. A job
-   that comes first still spawns at once. */
 snapshotLoad();
-if (isOk()) idle(warm);
 })();

@@ -13,13 +13,13 @@
 //! ask on /dev/tty fails instead of fighting the raw terminal Edwin holds) and a signal sent to its process group
 //! reaches what it started too; it inherits no descriptor but its three.
 
+use crate::program::Pipes;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child as StdChild, Command, Stdio};
+use std::io::{PipeReader, PipeWriter, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child as StdChild, Command};
 use std::time::{Duration, Instant};
 
 /// Children running at once (counted until reaped): a spawn past it is refused.
@@ -81,15 +81,16 @@ pub enum Pipe {
 
 #[derive(Default)]
 struct Stream {
-    file: Option<File>,
+    file: Option<PipeReader>,
     /// An unfinished UTF-8 sequence, kept for the next read.
     carry: Vec<u8>,
 }
 
 struct Proc {
     child: StdChild,
+    reaped: bool,
     argv: Vec<String>,
-    stdin: Option<File>,
+    stdin: Option<PipeWriter>,
     inq: Vec<u8>,
     /// Close standard input once the queue is written.
     close_stdin: bool,
@@ -121,25 +122,6 @@ fn os_msg(e: &std::io::Error) -> String {
     m.split(" (os error").next().unwrap_or(&m).to_string()
 }
 
-fn pipe() -> std::io::Result<(File, File)> {
-    let mut fds = [0; 2];
-    // SAFETY: pipe2 fills the array; each descriptor is then owned by one File.
-    unsafe {
-        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok((File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])))
-    }
-}
-
-fn nonblocking(f: &File) {
-    // SAFETY: fcntl on a descriptor we own.
-    unsafe {
-        let fl = libc::fcntl(f.as_raw_fd(), libc::F_GETFL);
-        libc::fcntl(f.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
-    }
-}
-
 /// Start ARGV. Err says why it could not run (no such program, a directory that is not there, too many).
 pub fn spawn(spec: Spec) -> Result<u32, String> {
     let Some(program) = spec.argv.first() else {
@@ -156,8 +138,6 @@ pub fn spawn(spec: Spec) -> Result<u32, String> {
         }
     }
     let err = |e: std::io::Error| format!("cannot run {program}: {}", os_msg(&e));
-    let (in_r, in_w) = pipe().map_err(err)?;
-    let (out_r, out_w) = pipe().map_err(err)?;
     let mut cmd = Command::new(program);
     cmd.args(&spec.argv[1..]);
     if let Some(d) = &spec.cwd {
@@ -169,60 +149,25 @@ pub fn spawn(spec: Spec) -> Result<u32, String> {
             None => cmd.env_remove(k),
         };
     }
-    cmd.stdin(Stdio::from(in_r));
-    let err_r = if spec.merge {
-        cmd.stderr(Stdio::from(out_w.try_clone().map_err(err)?));
-        None
-    } else {
-        let (r, w) = pipe().map_err(err)?;
-        cmd.stderr(Stdio::from(w));
-        Some(r)
-    };
-    cmd.stdout(Stdio::from(out_w));
-    // SAFETY: getpid before the fork; in the child only async-signal-safe calls (setsid, prctl, getppid, signal,
-    // close_range), as between fork and exec they must be.
-    let parent = unsafe { libc::getpid() };
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // Killed when Edwin dies without ending it (a crash, an abort, SIGKILL); gone already: not run.
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            if libc::getppid() != parent {
-                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            // Edwin ignores SIGPIPE, and an ignored signal stays ignored across exec.
-            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-            // Every descriptor past the three is closed at the exec (std's own pipe for a failed exec too, which is
-            // close-on-exec already, so marked rather than closed: it still reports the failure).
-            if libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as i32) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    let Pipes { stdin, output: [out, err_out] } =
+        Pipes::new(&mut cmd, true, spec.merge).map_err(err)?;
+    crate::sys::configure_child_session(&mut cmd, true);
     let child = cmd.spawn().map_err(err)?;
     // The child's ends, which the parent must not hold (or no EOF ever comes), go with the command.
     drop(cmd);
-    for f in [Some(&in_w), Some(&out_r), err_r.as_ref()]
-        .into_iter()
-        .flatten()
-    {
-        nonblocking(f);
-    }
     let p = Proc {
         child,
+        reaped: false,
         argv: spec.argv,
-        stdin: Some(in_w),
+        stdin,
         inq: Vec::new(),
         close_stdin: false,
         out: Stream {
-            file: Some(out_r),
+            file: out,
             carry: Vec::new(),
         },
         err: Stream {
-            file: err_r,
+            file: err_out,
             carry: Vec::new(),
         },
         bytes: 0,
@@ -247,8 +192,7 @@ impl Proc {
     /// SIG to the child's process group (it leads one: setsid), while the child is not reaped, so its pid
     /// cannot have been given to another process.
     fn signal(&self, sig: libc::c_int) -> bool {
-        // SAFETY: kill(2) on the group of a child we have not reaped.
-        unsafe { libc::kill(-(self.child.id() as libc::pid_t), sig) == 0 }
+        !self.reaped && crate::sys::signal_process_group(self.child.id(), sig)
     }
     /// Write what the pipe takes now; a child that closed its input (EPIPE) gets no more.
     fn flush(&mut self) {
@@ -282,6 +226,7 @@ impl Proc {
     }
     /// Read up to READS chunks of one pipe, as events. EOF closes it.
     fn pull(&mut self, id: u32, which: Pipe, reads: usize, ev: &mut Vec<Event>) {
+        let mut b = [0; CHUNK];
         for _ in 0..reads {
             let s = if which == Pipe::Err {
                 &mut self.err
@@ -289,7 +234,6 @@ impl Proc {
                 &mut self.out
             };
             let Some(f) = s.file.as_mut() else { return };
-            let mut b = vec![0u8; CHUNK];
             let k = match f.read(&mut b) {
                 Ok(k) => k,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
@@ -481,26 +425,32 @@ pub fn until_deadline() -> Option<Duration> {
 /// The children's pipes for poll(2), each with what it is: output and error to read, input while bytes wait.
 pub fn add_fds(fds: &mut Vec<libc::pollfd>) -> Vec<(u32, Pipe)> {
     let mut tags = Vec::new();
-    ST.with(|st| {
-        for (&id, p) in st.borrow().procs.iter() {
-            let mut add = |f: Option<&File>, events: i16, which: Pipe| {
-                if let Some(f) = f {
-                    fds.push(libc::pollfd {
-                        fd: f.as_raw_fd(),
-                        events,
-                        revents: 0,
-                    });
-                    tags.push((id, which));
-                }
-            };
-            if !p.inq.is_empty() {
-                add(p.stdin.as_ref(), libc::POLLOUT, Pipe::In);
-            }
-            add(p.out.file.as_ref(), libc::POLLIN, Pipe::Out);
-            add(p.err.file.as_ref(), libc::POLLIN, Pipe::Err);
-        }
+    each_pipe(|fd, events, id, which| {
+        fds.push(libc::pollfd { fd, events, revents: 0 });
+        tags.push((id, which));
     });
     tags
+}
+
+/// The window's wake thread needs the descriptors but not their process ids.
+pub fn poll_fds(mut add: impl FnMut(RawFd, i16)) {
+    each_pipe(|fd, events, _, _| add(fd, events));
+}
+
+fn each_pipe(mut add: impl FnMut(RawFd, i16, u32, Pipe)) {
+    ST.with(|st| {
+        for (&id, p) in &st.borrow().procs {
+            if let Some(f) = p.stdin.as_ref().filter(|_| !p.inq.is_empty()) {
+                add(f.as_raw_fd(), libc::POLLOUT, id, Pipe::In);
+            }
+            if let Some(f) = &p.out.file {
+                add(f.as_raw_fd(), libc::POLLIN, id, Pipe::Out);
+            }
+            if let Some(f) = &p.err.file {
+                add(f.as_raw_fd(), libc::POLLIN, id, Pipe::Err);
+            }
+        }
+    });
 }
 
 /// After poll: read and write what is ready, end the children past their timeout, reap the ones that exited
@@ -541,6 +491,7 @@ pub fn service(fds: &[libc::pollfd], tags: &[(u32, Pipe)], ev: &mut Vec<Event>) 
                 // Reaped by someone else (nothing here does): its status is lost.
                 Err(_) => None,
             };
+            p.reaped = true;
             p.pull(id, Pipe::Out, DRAIN_READS, ev);
             p.pull(id, Pipe::Err, DRAIN_READS, ev);
             for which in [Pipe::Out, Pipe::Err] {
@@ -607,7 +558,7 @@ mod tests {
     pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         static SIGNALS: std::sync::Once = std::sync::Once::new();
-        SIGNALS.call_once(sys::install_signals);
+        SIGNALS.call_once(|| sys::install_signals().unwrap());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 

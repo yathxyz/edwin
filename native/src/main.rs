@@ -13,15 +13,23 @@
 mod bridge;
 #[cfg(feature = "gui")]
 mod gui;
+#[cfg(test)]
+mod module_tests;
+mod modules;
 mod natives;
+#[cfg(target_os = "linux")]
 mod open;
+#[cfg(target_os = "linux")]
 mod proc;
+mod program;
 mod snapshot;
 mod sources;
+#[cfg(unix)]
 mod syntax;
 mod sys;
+mod workers;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 /// ICU's data, for V8's \p{...} classes and Unicode case folding (build.rs finds it).
@@ -45,20 +53,7 @@ fn main() {
         .nth(1)
         .filter(|a| !is_client() && (a == "--daemon" || a == "--fg-daemon"))
     {
-        match daemon_program() {
-            Some(d) => {
-                let mut cmd = std::process::Command::new(d);
-                if a == "--fg-daemon" {
-                    cmd.arg("--fg");
-                }
-                // The rest of the line, which edwin-daemon checks before anything: it refuses a FILE and
-                // an unknown option with status 2, and answers --help.
-                cmd.args(std::env::args().skip(2));
-                let err = std::os::unix::process::CommandExt::exec(&mut cmd);
-                eprintln!("edwin: cannot start edwin-daemon: {err}");
-            }
-            None => eprintln!("edwin: {a} needs edwin-daemon beside edwin (the Nix package installs it with edwind)"),
-        }
+        eprintln!("edwin: {}", sys::run_daemon(&a));
         std::process::exit(1);
     }
     // V8 runs on a thread whose stack holds the Scheme evaluator's depth cap (R4.34; edwind sizes it alike).
@@ -76,7 +71,7 @@ fn main() {
 fn is_client() -> bool {
     std::env::args_os()
         .next()
-        .is_some_and(|a| Path::new(&a).file_name() == Some("edwinclient".as_ref()))
+        .is_some_and(|a| Path::new(&a).file_name() == Some(sys::CLIENT_EXE.as_ref()))
 }
 
 fn name() -> &'static str {
@@ -85,22 +80,6 @@ fn name() -> &'static str {
     } else {
         "edwin"
     }
-}
-
-/// edwin-daemon beside this program (the real file: a link named edwinclient leads here too).
-fn daemon_program() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|e| Some(e.parent()?.join("edwin-daemon")))
-        .filter(|d| d.exists())
-}
-
-/// The socket of the user's own edwind (`edwin --daemon`): $XDG_RUNTIME_DIR/edwin/edit.sock.
-fn user_socket() -> Option<String> {
-    std::env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|d| !d.is_empty())
-        .map(|d| format!("{d}/edwin/edit.sock"))
 }
 
 /// The command line as far as this file acts on it before V8 starts. main.ts reads it again, files and all, and
@@ -112,7 +91,8 @@ struct Args {
     size: (u32, u32),
     /// --title NAME: the window's title, kept whatever the frame shows (compositor rules match it).
     title: Option<String>,
-    /// edwinclient: the edwind --socket or --remote names, as an address sys::sock_open takes; -a.
+    /// The edwind named by --socket (edwinclient) or --remote (also edwin on Windows).
+    /// The address is in the form that sys::sock_open accepts.
     named: Option<String>,
     start: bool,
     /// edwinclient -n: where it stands on the line (its places among the arguments after the program's name), so
@@ -160,7 +140,7 @@ fn args(client: bool) -> Args {
             "-c" | "--create-frame" if client => o.window = true,
             "-t" | "-nw" | "--tty" if client => o.window = false,
             "-a" | "--start-daemon" if client => o.start = true,
-            "--socket" | "--remote" if client => {
+            "--socket" | "--remote" if client || (cfg!(windows) && a == "--remote") => {
                 let v = value(&mut it);
                 naming(&mut o, &a, &v);
             }
@@ -175,7 +155,11 @@ fn args(client: bool) -> Args {
                 break;
             }
             _ => match a.split_once('=') {
-                Some((k @ ("--socket" | "--remote"), v)) if client => naming(&mut o, k, v),
+                Some((k @ ("--socket" | "--remote"), v))
+                    if client || (cfg!(windows) && k == "--remote") =>
+                {
+                    naming(&mut o, k, v);
+                }
                 Some(("--title", v)) => titled(&mut o, v.to_string()),
                 Some(("--funcall", v)) => funcalled(&mut o, &mut funcall, v),
                 // As main.ts checks it.
@@ -253,7 +237,7 @@ fn attach(a: &Args) -> Result<(String, u32), String> {
     }
     let env = std::env::var("EDWIN_SOCKET").ok().filter(|s| !s.is_empty());
     let mut tried: Vec<String> = Vec::new();
-    for p in env.into_iter().chain(user_socket()) {
+    for p in env.into_iter().chain(sys::user_socket()) {
         if tried.contains(&p) {
             continue;
         }
@@ -266,38 +250,9 @@ fn attach(a: &Args) -> Result<(String, u32), String> {
         }
     }
     if !a.start {
-        return Err(if tried.is_empty() {
-            "no edwind to attach to: neither EDWIN_SOCKET nor XDG_RUNTIME_DIR is set; give --socket PATH, or set XDG_RUNTIME_DIR and start one with `edwin --daemon`".into()
-        } else {
-            format!(
-                "no edwind answers at {}; start one with `edwin --daemon`, or give -a",
-                tried.join(" or ")
-            )
-        });
+        return Err(sys::no_daemon(&tried));
     }
-    // -a: the user's own edwind, started as `edwin --daemon` starts it (it outlives the frame).
-    let sock = user_socket().ok_or("-a needs XDG_RUNTIME_DIR for the daemon's socket")?;
-    let daemon = daemon_program()
-        .ok_or("-a needs edwin-daemon beside the edwin program (the Nix package installs it)")?;
-    match std::process::Command::new(daemon)
-        .stdin(std::process::Stdio::null())
-        .status()
-    {
-        Ok(st) if st.success() => {}
-        // It refuses when an edwind already answers there: one another edwinclient -a started meanwhile.
-        Ok(st) => return open(&sock).map_err(|_| format!("edwin-daemon failed ({st})")),
-        Err(e) => return Err(format!("cannot run edwin-daemon: {e}")),
-    }
-    let end = Instant::now() + std::time::Duration::from_secs(10);
-    while Instant::now() < end {
-        if let Ok(c) = open(&sock) {
-            return Ok(c);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    Err(format!(
-        "the edwind -a started did not answer on {sock} (its log: ~/.local/state/edwin/edwind.log)"
-    ))
+    sys::start_daemon(open)
 }
 
 #[cfg(feature = "gui")]
@@ -313,7 +268,7 @@ fn open_window(a: &Args) -> Result<Window, i32> {
     }
     #[cfg(feature = "gui")]
     {
-        let why = match gui::unavailable() {
+        let why = match sys::window::unavailable() {
             Some(why) => why,
             None => match gui::Gui::open(a.size, a.title.clone()) {
                 Ok(g) => return Ok(Some(g)),
@@ -329,15 +284,7 @@ fn open_window(a: &Args) -> Result<Window, i32> {
 }
 
 fn fallback(why: &str) -> Result<Window, i32> {
-    // The terminal program draws on /dev/tty, whatever the standard descriptors are, so that decides.
-    // SAFETY: open and close of a constant path.
-    let tty = unsafe {
-        let fd = libc::open(
-            c"/dev/tty".as_ptr(),
-            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-        );
-        fd >= 0 && libc::close(fd) == 0
-    };
+    let tty = sys::terminal_available();
     eprintln!(
         "{}: cannot open a window: {why}{}",
         name(),
@@ -352,12 +299,13 @@ fn fallback(why: &str) -> Result<Window, i32> {
 
 /// The frame's log, the file prelude.ts's console appends to (keep the two alike): EDWIN_LOG, else edwin.log in
 /// the state directory, its directory made (0700) when missing; opened to append, made 0600.
+#[cfg(target_os = "linux")]
 fn frame_log() -> Result<std::fs::File, String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let env = |k: &str| {
         std::env::var_os(k)
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+            .map(std::path::PathBuf::from)
     };
     let path = env("EDWIN_LOG").unwrap_or_else(|| {
         env("XDG_STATE_HOME")
@@ -392,6 +340,7 @@ fn frame_log() -> Result<std::fs::File, String> {
 /// /dev/null, and its standard error is appended to its log, so what it says once detached (no GPU adapter, a -f
 /// NAME that is no command) is kept; and no other descriptor of the caller's reaches it, so a caller reading this
 /// command's output to its end is not held until the frame closes.
+#[cfg(target_os = "linux")]
 fn detach(a: &Args) -> i32 {
     use std::os::unix::process::CommandExt;
     // Every descriptor the caller left open past 0-2 is marked close-on-exec, before anything is run: the frame,
@@ -467,38 +416,57 @@ fn detach(a: &Args) -> i32 {
     }
 }
 
-/// The program, and then the end of every child it started that still runs, however it returns.
+/// The program, and then the end of every interactive child it started, however it returns.
 fn run() -> i32 {
     let code = run_program();
+    #[cfg(target_os = "linux")]
     proc::kill_all();
     code
 }
 
 fn run_program() -> i32 {
     let client = is_client();
-    let args = args(client);
+    let mut args = args(client);
     if client && !args.no_wait.is_empty() && !args.answer {
+        #[cfg(target_os = "linux")]
         return detach(&args);
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("edwinclient: --no-wait is only supported on Linux");
+            return 2;
+        }
     }
-    if client {
-        let edwind = if args.answer {
-            None
-        } else {
-            match attach(&args) {
-                Ok(c) => Some(c),
-                Err(why) => {
-                    eprintln!("edwinclient: {why}");
-                    return 1;
+    if cfg!(windows) && !client && args.named.is_none() {
+        args.named = std::env::var("EDWIN_SOCKET")
+            .ok()
+            .filter(|s| s.starts_with(sys::SSH_PREFIX));
+    }
+    let edwind = if !args.answer && (client || args.named.is_some()) {
+        match attach(&args) {
+            Ok(c) => Some(c),
+            Err(why) => {
+                #[cfg(windows)]
+                {
+                    // Attach is probed before opening the terminal; if this changes,
+                    // restore the console before writing the final diagnostic.
+                    let _ = sys::tty_close();
+                    sys::write_stderr(&format!("{}: {why}\n", name()));
                 }
+                #[cfg(not(windows))]
+                eprintln!("{}: {why}", name());
+                return 1;
             }
-        };
-        natives::set_client(edwind);
-    }
+        }
+    } else {
+        None
+    };
+    let attached = edwind.is_some();
+    natives::set_attachment(client, edwind);
     snapshot::init_v8(&ICU_DATA.0);
     natives::start_clock(Instant::now());
-    sys::install_signals();
-    // The snapshot holds edwin's own boot; edwinclient's is edwind's (Ed.bootServed), so it starts cold.
-    let restore = std::env::var_os("EDWIN_NO_SNAPSHOT").is_none() && !client;
+    let signals = sys::install_signals();
+    // The snapshot holds edwin's own boot; an attached frame starts cold with Ed.bootServed.
+    let restore = std::env::var_os("EDWIN_NO_SNAPSHOT").is_none() && !client && !attached;
     let mut params = v8::CreateParams::default().external_references(&**natives::external_refs());
     if restore {
         params = params.snapshot_blob(&SNAPSHOT.0[..]);
@@ -508,9 +476,11 @@ fn run_program() -> i32 {
         Err(code) => return code,
     };
     let isolate = &mut v8::Isolate::new(params);
+    let _workers = workers::Runtime::start();
     let scope = &mut v8::HandleScope::new(isolate);
     let context = v8::Context::new(scope, Default::default());
     let scope = &mut v8::ContextScope::new(scope, context);
+    let _programs = program::CancelOnExit;
     let fresh: &[&str] = &[
         "native/prelude",
         "native/host-native",
@@ -525,14 +495,17 @@ fn run_program() -> i32 {
     };
     for name in names {
         if !natives::run_source(scope, name) {
-            sys::tty_close();
+            let _ = sys::tty_close();
             return 70;
         }
         scope.perform_microtask_checkpoint();
         if let Some(code) = natives::exit_code() {
-            sys::tty_close();
+            let _ = sys::tty_close();
             return code;
         }
+    }
+    if let Err(why) = signals {
+        eprintln!("{}: {why}", name());
     }
     #[cfg(feature = "gui")]
     if let Some(gui) = window {
@@ -541,7 +514,7 @@ fn run_program() -> i32 {
     #[cfg(not(feature = "gui"))]
     let _ = window;
     let code = event_loop(scope, context);
-    sys::tty_close();
+    let _ = sys::tty_close();
     code
 }
 
@@ -564,11 +537,10 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
         global_fn(scope, nat, "next"),
         global_fn(scope, nat, "input"),
     );
-    let (signal, sock, child) = (
-        global_fn(scope, nat, "signal"),
-        global_fn(scope, nat, "sock"),
-        global_fn(scope, nat, "proc"),
-    );
+    let signal = global_fn(scope, nat, "signal");
+    let sock = global_fn(scope, nat, "sock");
+    #[cfg(target_os = "linux")]
+    let child = global_fn(scope, nat, "proc");
     let recv: v8::Local<v8::Value> = nat.into();
     let mut next_ms: f64 = 0.0;
     loop {
@@ -576,10 +548,11 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
         if let Some(code) = natives::exit_code() {
             return code;
         }
-        let timeout = if next_ms < 0.0 {
+        let next_wait = workers::limit_wait(next_ms);
+        let timeout = if next_wait < 0.0 {
             -1
         } else {
-            next_ms.ceil().min(i32::MAX as f64) as i32
+            next_wait.ceil().min(i32::MAX as f64) as i32
         };
         let ready = sys::wait(timeout);
         for sig in ready.signals {
@@ -609,12 +582,14 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
             sock.call(tc, recv, &[a0, a1]);
             tc.perform_microtask_checkpoint();
         }
+        #[cfg(target_os = "linux")]
         for ev in ready.procs {
             let a = natives::proc_event(scope, ev);
             let tc = &mut v8::TryCatch::new(scope);
             child.call(tc, recv, &a);
             tc.perform_microtask_checkpoint();
         }
+        workers::pump(scope);
         if natives::exit_code().is_some() {
             continue;
         }
@@ -625,8 +600,8 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
             .call(tc, recv, &[])
             .and_then(|v| v.number_value(tc))
             .unwrap_or(-1.0);
-        if natives::idle_without_work() && next_ms < 0.0 {
-            // No terminal, no socket, no timer: nothing can happen any more.
+        if natives::idle_without_work() && next_ms < 0.0 && !workers::busy() {
+            // No terminal, socket, timer or outstanding worker message.
             return natives::exit_code().unwrap_or(0);
         }
     }
@@ -642,13 +617,14 @@ fn gui_loop(
     let g = context.global(scope);
     let k = v8::String::new(scope, "__native").unwrap();
     let nat = g.get(scope, k.into()).unwrap().to_object(scope).unwrap();
-    let (tick, next, signal, sock, child) = (
+    let (tick, next, signal, sock) = (
         global_fn(scope, nat, "tick"),
         global_fn(scope, nat, "next"),
         global_fn(scope, nat, "signal"),
         global_fn(scope, nat, "sock"),
-        global_fn(scope, nat, "proc"),
     );
+    #[cfg(target_os = "linux")]
+    let child = global_fn(scope, nat, "proc");
     let k = v8::String::new(scope, "gui").unwrap();
     let on_event = nat
         .get(scope, k.into())
@@ -666,14 +642,15 @@ fn gui_loop(
             signal.call(scope, recv, &[s.into()]);
             return natives::exit_code().unwrap_or(1);
         }
-        let timeout =
-            (next_ms >= 0.0).then(|| std::time::Duration::from_micros((next_ms * 1000.0) as u64));
-        // A child's timeout is due then too.
+        let next_wait = workers::limit_wait(next_ms);
+        let timeout = (next_wait >= 0.0)
+            .then(|| std::time::Duration::from_micros((next_wait * 1000.0) as u64));
+        #[cfg(target_os = "linux")]
         let timeout = match (timeout, proc::until_deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        gui.pump(timeout, sys::poll_fds());
+        gui.pump(timeout);
         let ready = sys::wait(0);
         for sig in ready.signals {
             let s = v8::String::new(scope, sig).unwrap();
@@ -691,6 +668,7 @@ fn gui_loop(
             sock.call(tc, recv, &[a0, a1]);
             tc.perform_microtask_checkpoint();
         }
+        #[cfg(target_os = "linux")]
         for ev in ready.procs {
             let a = natives::proc_event(scope, ev);
             let tc = &mut v8::TryCatch::new(scope);
@@ -705,6 +683,7 @@ fn gui_loop(
                 tc.perform_microtask_checkpoint();
             }
         }
+        workers::pump(scope);
         if natives::exit_code().is_some() {
             continue;
         }

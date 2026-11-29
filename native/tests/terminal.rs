@@ -5,8 +5,12 @@
 //! Each test runs the binary on a pty in its own directory, answers the terminal queries as a terminal
 //! would (DA1, background colour), types keys and waits for the exit status.
 
+#![cfg(unix)]
+
 use std::ffi::CString;
-use std::os::fd::RawFd;
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -14,12 +18,16 @@ mod common;
 use common::{client, have_node, EdwindUp};
 
 const BIN: &str = env!("CARGO_BIN_EXE_edwin");
+const ENTER: &[u8] = b"\x1b[?1049h";
+const LEAVE: &[u8] = b"\x1b[?1049l";
+static PTY_SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Pty {
     fd: RawFd,
     pid: libc::pid_t,
     out: Vec<u8>,
     status: Option<i32>,
+    answer_queries: bool,
 }
 
 fn cstr(s: &str) -> CString {
@@ -68,6 +76,7 @@ impl Pty {
             ws_ypixel: 0,
         };
         let mut fd: RawFd = -1;
+        let spawn = PTY_SPAWN.lock().unwrap();
         // SAFETY: the child only calls chdir and execve (async-signal-safe) with data prepared before fork.
         let pid = unsafe { libc::forkpty(&mut fd, std::ptr::null_mut(), std::ptr::null(), &ws) };
         assert!(pid >= 0, "forkpty failed");
@@ -78,11 +87,15 @@ impl Pty {
                 libc::_exit(127);
             }
         }
+        // SAFETY: fd is the new master. Other children must not keep it open on hangup.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }, 0);
+        drop(spawn);
         Pty {
             fd,
             pid,
             out: Vec::new(),
             status: None,
+            answer_queries: true,
         }
     }
     /// Read what the program wrote for MS milliseconds, answering its terminal queries.
@@ -107,11 +120,13 @@ impl Pty {
                     return;
                 }
                 let chunk = &b[..k as usize];
-                if contains(chunk, b"\x1b]11;?") {
-                    self.send_raw(b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\");
-                }
-                if contains(chunk, b"\x1b[c") {
-                    self.send_raw(b"\x1b[?62;22c");
+                if self.status.is_none() && self.answer_queries {
+                    if contains(chunk, b"\x1b]11;?") {
+                        self.send_raw(b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\");
+                    }
+                    if contains(chunk, b"\x1b[c") {
+                        self.send_raw(b"\x1b[?62;22c");
+                    }
                 }
                 self.out.extend_from_slice(chunk);
             }
@@ -122,16 +137,20 @@ impl Pty {
     }
     /// Wait for the first complete draw.
     fn ready(&mut self) -> &mut Self {
+        self.wait_for(0, b"\x1b[?2026l");
+        self
+    }
+    fn wait_for(&mut self, from: usize, needle: &[u8]) {
         let end = Instant::now() + Duration::from_secs(10);
-        while !contains(&self.out, b"\x1b[?2026l") {
+        while !contains(&self.out[from..], needle) {
             assert!(
-                Instant::now() < end,
-                "no first draw; output: {:?}",
-                String::from_utf8_lossy(&self.out)
+                Instant::now() < end && self.status.is_none(),
+                "no {:?}; screen tail: {:?}",
+                String::from_utf8_lossy(needle),
+                tail(&self.out)
             );
             self.pump(20);
         }
-        self
     }
     fn send_raw(&self, s: &[u8]) {
         // SAFETY: writing a local buffer to our pty.
@@ -181,6 +200,21 @@ impl Pty {
         }
         self.status.unwrap()
     }
+    fn assert_final_leave(&mut self, visits: usize) {
+        assert!(self.status.is_some(), "check output after waiting for exit");
+        self.pump(100); // Drain bytes still in the master after waitpid.
+        let count = |seq: &[u8]| self.out.windows(seq.len()).filter(|w| *w == seq).count();
+        assert_eq!(count(ENTER), visits, "alternate screen enters");
+        assert_eq!(count(LEAVE), visits, "alternate screen leaves");
+        let left = self.out.windows(LEAVE.len()).rposition(|w| w == LEAVE).unwrap();
+        let after = &self.out[left + LEAVE.len()..];
+        assert!(
+            after.is_empty(),
+            "{} bytes after leaving the alternate screen: {:?}",
+            after.len(),
+            String::from_utf8_lossy(&after[..after.len().min(80)])
+        );
+    }
     fn signal(&self, sig: libc::c_int) {
         // SAFETY: signalling our own child.
         unsafe { libc::kill(self.pid, sig) };
@@ -199,6 +233,11 @@ impl Pty {
     fn take(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.out)
     }
+    fn hangup(&mut self) {
+        let fd = std::mem::replace(&mut self.fd, -1);
+        // SAFETY: closing our pty master.
+        unsafe { libc::close(fd) };
+    }
 }
 
 impl Drop for Pty {
@@ -207,8 +246,9 @@ impl Drop for Pty {
             self.signal(libc::SIGKILL);
             self.reap(true);
         }
-        // SAFETY: closing our pty master.
-        unsafe { libc::close(self.fd) };
+        if self.fd != -1 {
+            self.hangup();
+        }
     }
 }
 
@@ -230,6 +270,35 @@ fn read(p: impl AsRef<Path>) -> String {
     std::fs::read_to_string(p).unwrap()
 }
 
+fn quit_leaves_terminal(name: &str, keys: &str) {
+    let d = workdir(name);
+    std::fs::write(d.join("a.txt"), "first line\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    t.ready().keys(keys);
+    assert_eq!(t.exit(), 0);
+    t.assert_final_leave(1);
+}
+
+#[test]
+fn c_x_c_c_leaves_terminal_silent() {
+    quit_leaves_terminal("leave-c-x-c-c", "\x18\x03");
+}
+
+#[test]
+fn q_leaves_terminal_silent() {
+    quit_leaves_terminal("leave-q", ":q\r");
+}
+
+#[test]
+fn qa_bang_leaves_terminal_silent() {
+    quit_leaves_terminal("leave-qa", ":qa!\r");
+}
+
+#[test]
+fn zz_leaves_terminal_silent() {
+    quit_leaves_terminal("leave-zz", "ZZ");
+}
+
 #[test]
 fn wq_saves_and_exits_zero() {
     let d = workdir("wq");
@@ -247,10 +316,12 @@ fn cq_exits_nonzero_and_saves_nothing() {
     let mut t = Pty::spawn(&d, &["COMMIT_EDITMSG"], &[]);
     t.ready().keys("dd:cq\r");
     assert_eq!(t.exit(), 1);
+    t.assert_final_leave(1);
     assert_eq!(read(d.join("COMMIT_EDITMSG")), "msg\n");
     let mut t = Pty::spawn(&d, &["COMMIT_EDITMSG"], &[]);
     t.ready().keys(":cq 3\r");
     assert_eq!(t.exit(), 3);
+    t.assert_final_leave(1);
 }
 
 #[test]
@@ -900,14 +971,20 @@ fn no_wait_without_a_display_says_so_and_leaves_the_terminal_alone() {
     assert!(!d.join("a.txt").exists());
 }
 
-#[test]
-fn sigterm_rescues_changes_and_exits_143() {
-    let d = workdir("term");
+fn terminal_loss_rescues_changes(name: &str, sig: Option<libc::c_int>, code: i32) {
+    let d = workdir(name);
     std::fs::write(d.join("r.txt"), "r\n").unwrap();
     let mut t = Pty::spawn(&d, &["r.txt"], &[]);
     t.ready().keys("Arescued").esc();
-    t.signal(libc::SIGTERM);
-    assert_eq!(t.exit(), 143);
+    if let Some(sig) = sig {
+        t.signal(sig);
+        assert_eq!(t.exit(), code);
+        t.assert_final_leave(1);
+    } else {
+        // Once the master closes there is no reader left for the leave string.
+        t.hangup();
+        assert_eq!(t.exit(), code);
+    }
     assert_eq!(read(d.join("r.txt")), "r\n");
     let rescue: Vec<_> = std::fs::read_dir(d.join("state/edwin/rescue"))
         .unwrap()
@@ -918,7 +995,22 @@ fn sigterm_rescues_changes_and_exits_143() {
 }
 
 #[test]
-fn terminal_events_clipboard_mouse_paste_resize_suspend() {
+fn sigterm_rescues_changes_and_exits_143() {
+    terminal_loss_rescues_changes("term", Some(libc::SIGTERM), 143);
+}
+
+#[test]
+fn sighup_rescues_changes_and_exits_1() {
+    terminal_loss_rescues_changes("hup", Some(libc::SIGHUP), 1);
+}
+
+#[test]
+fn terminal_hangup_rescues_changes_and_exits_1() {
+    terminal_loss_rescues_changes("hangup", None, 1);
+}
+
+#[test]
+fn terminal_events_clipboard_mouse_paste_resize() {
     let d = workdir("events");
     std::fs::write(d.join("m.txt"), "alpha beta\ngamma delta\n").unwrap();
     let mut t = Pty::spawn(&d, &["m.txt"], &[("COLORTERM", "truecolor")]);
@@ -944,18 +1036,6 @@ fn terminal_events_clipboard_mouse_paste_resize_suspend() {
     assert!(
         contains(&t.out, b"\x1b[2J") && contains(&t.out, b"\x1b[30;1H"),
         "a resize draws the whole screen again"
-    );
-    t.take();
-    t.keys("\x1a");
-    t.pump(200);
-    let out = t.take();
-    let left = out
-        .windows(8)
-        .position(|w| w == b"\x1b[?1049l")
-        .expect("C-z leaves the alternate screen");
-    assert!(
-        contains(&out[left..], b"\x1b[?1049h"),
-        "and enters it again on resume"
     );
     t.keys(":wq\r");
     assert_eq!(t.exit(), 0);
@@ -1033,6 +1113,55 @@ fn edwin_theme_wins_over_the_terminals_scheme_reports() {
 }
 
 #[test]
+fn suspend_is_silent_until_fg_and_then_redraws() {
+    let d = workdir("suspend");
+    std::fs::write(d.join("a.txt"), "first line\n").unwrap();
+    let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("bash"))
+        .find(|path| path.is_file())
+        .expect("bash for job control");
+    // forkpty starts an orphaned process group, where SIGTSTP does not stop the editor. Run it
+    // under a job-control shell and silence the shell's own job messages.
+    let script = r#"
+        exec 3>&2 2>/dev/null
+        "$1" -nw a.txt 2>&3
+        read -r command
+        [ "$command" = fg ] && fg >/dev/null 2>&1
+    "#;
+    let mut t = Pty::spawn_program(
+        &d,
+        bash.to_str().unwrap(),
+        &["--noprofile", "--norc", "-ic", script, "bash", BIN],
+        &[],
+    );
+    t.ready();
+    t.send_raw(b"\x1a");
+    t.wait_for(0, LEAVE);
+    t.pump(200);
+    let left = t.out.windows(LEAVE.len()).position(|w| w == LEAVE).unwrap() + LEAVE.len();
+    assert_eq!(
+        t.out.len(),
+        left,
+        "bytes after suspend: {:?}",
+        tail(&t.out)
+    );
+
+    t.send_raw(b"fg\n");
+    t.wait_for(left, b"\x1b[?2026l");
+    let after_resume = &t.out[left..];
+    let entered = after_resume
+        .windows(ENTER.len())
+        .position(|w| w == ENTER)
+        .expect("fg re-enters the alternate screen");
+    let frame = &after_resume[entered + ENTER.len()..];
+    assert!(contains(frame, b"\x1b[?2026h\x1b[?25l\x1b[0m\x1b[2J\x1b[1;1H"));
+    assert!(contains(frame, b"first line") && contains(frame, b"\x1b[24;1H"));
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+    t.assert_final_leave(2);
+}
+
+#[test]
 fn the_cold_start_works_as_the_snapshot_does() {
     let d = workdir("cold");
     std::fs::write(d.join("c.txt"), "cold\n").unwrap();
@@ -1040,6 +1169,62 @@ fn the_cold_start_works_as_the_snapshot_does() {
     t.ready().keys("Aer").esc().keys(":wq\r");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(d.join("c.txt")), "colder\n");
+}
+
+#[test]
+fn scheme_workers_start_on_demand_and_return_values_through_the_terminal_host() {
+    let d = workdir("scheme-workers");
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("init.scm"),
+        r#"
+(define-command (worker-smoke)
+  (interactive)
+  (if (not (= (thread-count) 0))
+      (message "Unexpected idle worker")
+      (when (bound? '%brain-spawn)
+        (future-then
+          (future (vector (in-thread?) (+ 9007199254740992 1) "🐝" (bound? '%brain-spawn)))
+          (lambda (v)
+            (when (equal? v #(#t 9007199254740993 "🐝" #f)) (message "Worker result OK"))))))
+  #f)
+(define-key evil-normal-state-map "Q" 'worker-smoke)
+(define spinning #f)
+(define-command (worker-spin)
+  (interactive)
+  (set! spinning (future (message "Worker is running") (let spin () (spin))))
+  #f)
+(define-command (worker-stop)
+  (interactive)
+  (when (future-cancel spinning) (message "Worker stopped"))
+  #f)
+(define-key evil-normal-state-map "W" 'worker-spin)
+(define-key evil-normal-state-map "X" 'worker-stop)
+"#,
+    )
+    .unwrap();
+    std::fs::write(d.join("busy.txt"), "before\n").unwrap();
+    for cold in ["", "1"] {
+        let mut t = Pty::spawn(&d, &["busy.txt"], &[("EDWIN_NO_SNAPSHOT", cold)]);
+        t.ready();
+        let start = t.out.len();
+        t.send_raw(b"Q");
+        t.wait_for(start, b"Worker result OK");
+        let start = t.out.len();
+        t.send_raw(b"W");
+        t.wait_for(start, b"Worker is running");
+        let start = t.out.len();
+        t.send_raw(b"Abusy-marker");
+        t.wait_for(start, b"busy-marker");
+        t.esc();
+        let start = t.out.len();
+        t.send_raw(b"X");
+        t.wait_for(start, b"Worker stopped");
+        t.keys(":wq\r");
+        assert_eq!(t.exit(), 0);
+    }
+    assert!(read(d.join("busy.txt")).contains("busy-marker"));
 }
 
 #[test]
@@ -1122,6 +1307,382 @@ fn a_buffer_follows_its_file_and_a_save_over_a_change_asks() {
     t.keys("ggx:wq\r");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(&a), "ero\none\nwo\n");
+}
+
+/// A local CLI with a space in its name. Keep the argv and stdin as seen by the process, not as displayed by
+/// Edwin. The fixture makes no network requests.
+fn brain_fixture(name: &str, init: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = workdir(name);
+    std::fs::create_dir_all(d.join("config/edwin")).unwrap();
+    std::fs::write(d.join("config/edwin/init.scm"), init).unwrap();
+    let bin = d.join("fixture brain");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > argv
+wait_with_helper() {
+  read -r stat < "/proc/$$/stat"
+  printf '%s\n' "$stat" > direct.stat
+  sleep 30 &
+  helper=$!
+  read -r stat < "/proc/$helper/stat"
+  printf '%s\n' "$stat" > helper.stat
+  printf '%s\n' 'fixture was waiting' >&2
+  wait "$helper"
+}
+case "$1" in
+  "fixed words") [ "$2" = "--fixed" ]; shift 2 ;;
+  signed-out|signed-out-auth) printf '%s\n' 'brain: not signed in; run `brain login`' >&2; exit 1 ;;
+  refused) printf '%s\n' 'brain: fixture scope denied' >&2; exit 1 ;;
+  untranslated) printf '%s\n' 'This is not JSON'; exit 0 ;;
+  truncated)
+    [ "$2" = --json ] && [ "$3" = whoami ] || exit 2
+    json='{"actor_name":"Fixture User","trust":"owner"}'
+    padding=$((4194304 - ${#json}))
+    printf '%s' "$json"
+    printf "%${padding}s" ''
+    printf '%s' 'extra bytes'
+    exit 0 ;;
+  invalid-utf8)
+    [ "$2" = --json ] && [ "$3" = whoami ] || exit 2
+    printf '{"actor_name":"Bad \377","trust":"owner"}\n'
+    exit 0 ;;
+  slow-task)
+    [ "$2" = --json ] && [ "$3" = task ] && [ "$4" = add ] || exit 2
+    wait_with_helper
+    exit 0 ;;
+  slow-login)
+    [ "$2" = login ] || exit 2
+    wait_with_helper
+    exit 0 ;;
+  failed-login)
+    [ "$2" = login ] || exit 2
+    printf '%s\n' 'https://example.invalid/private-brain-sign-in'
+    exit 1 ;;
+esac
+if [ "$1" = --json ]; then shift; fi
+case "$1" in
+  whoami)
+    printf '%s\n' '{"actor_name":"Fixture User","trust":"owner"}' ;;
+  recent)
+    printf '%s\n' '{"results":[]}' ;;
+  search)
+    case "$*" in
+      *' -- old') wait_with_helper ;;
+      *' -- older') printf '%s\n' '{"results":[{"id":"fixture","kind":"note","title":"older fixture result"}]}' ;;
+      *) exit 2 ;;
+    esac ;;
+  task)
+    [ "$2" = add ]
+    cat > body
+    printf '%s\n' '{"id":"fixture-task","revision":1,"number":42,"title":"-title with spaces","tags":[]}' ;;
+  login)
+    printf '%s\n' 'https://example.invalid/brain-sign-in'
+    polls=0
+    while [ ! -f finish-login ]; do
+      [ "$polls" -lt 15 ]
+      polls=$((polls + 1))
+      sleep 1
+    done
+    : > login-finished
+    printf '%s\n' 'Signed in to brain.' >&2 ;;
+  *)
+    printf 'Unexpected command: %s\n' "$*" >&2; exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    d
+}
+
+#[test]
+fn brain_cli_passes_literal_argv_and_utf8_stdin() {
+    let d = brain_fixture(
+        "brain-argv",
+        r#"(set! brain-program "./fixture brain")
+(define-command (test-write-whoami)
+  (with-current-buffer "*brain whoami*" (write-region #f #f "whoami.out")))
+(define-command (test-add-task)
+  (set! brain-program '("./fixture brain" "fixed words" "--fixed"))
+  (brain-task-add "-title with spaces" "\n  café 🦉\nline two\r\n\n"))
+(define-key global-map "C-x B" 'brain-whoami)
+(define-key global-map "C-x W" 'test-write-whoami)
+(define-key global-map "C-x T" 'test-add-task)
+"#,
+    );
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready().keys("\x18B").keys("\x18W");
+    t.wait_for(0, b"Wrote whoami.out");
+    assert_eq!(
+        read(d.join("whoami.out")).trim_end(),
+        "{\n  \"actor_name\": \"Fixture User\",\n  \"trust\": \"owner\"\n}"
+    );
+    assert_eq!(read(d.join("argv")), "--json\nwhoami\n");
+    let from = t.out.len();
+    t.keys("\x18T");
+    t.wait_for(from, b"task:42 added");
+    assert_eq!(
+        read(d.join("argv")),
+        "fixed words\n--fixed\n--json\ntask\nadd\n--body-file=-\n--\n-title with spaces\n"
+    );
+    assert_eq!(
+        std::fs::read(d.join("body")).unwrap().as_slice(),
+        "\n  café 🦉\nline two\r\n\n".as_bytes()
+    );
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn brain_cli_reports_actionable_failures() {
+    let d = brain_fixture(
+        "brain-errors",
+        r#"(define-command (test-brain-error mode)
+  (interactive "sMode: ")
+  (set! brain-program (if (string=? mode "missing")
+                         "./missing brain" (list "./fixture brain" mode)))
+  (if (member mode '("missing" "signed-out" "refused"))
+      (brain-task-add "fixture task")
+      (brain-whoami)))
+(define-key global-map "C-x B" 'test-brain-error)
+"#,
+    );
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready().resize(132, 24);
+    for (mode, expected) in [
+        ("missing", "brain-program"),
+        ("signed-out", "not signed in"),
+        ("signed-out-auth", "Not signed in. Run M-x brain-login."),
+        ("refused", "fixture scope denied"),
+        ("untranslated", "invalid JSON"),
+        ("truncated", "stdout was truncated"),
+        ("invalid-utf8", "stdout is not valid UTF-8"),
+    ] {
+        let from = t.out.len();
+        t.keys("\x18B").keys(&format!("{mode}\r"));
+        t.wait_for(from, expected.as_bytes());
+        if mode == "signed-out" {
+            t.wait_for(from, b"M-x brain-login");
+        } else if mode == "signed-out-auth" {
+            assert!(!contains(&t.out[from..], b"brain: not signed in"));
+        }
+    }
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn brain_cli_login_displays_url_before_the_process_exits() {
+    let d = brain_fixture(
+        "brain-login",
+        "(define-key global-map \"C-x B\" 'brain-login)\n",
+    );
+    std::os::unix::fs::symlink("fixture brain", d.join("brain")).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(d.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+    )
+    .unwrap();
+    let mut t = Pty::spawn(&d, &["-nw"], &[("PATH", path.to_str().unwrap())]);
+    t.ready().keys("\x18B");
+    t.wait_for(0, b"https://example.invalid/brain-sign-in");
+    assert!(!d.join("login-finished").exists());
+    std::fs::write(d.join("finish-login"), "").unwrap();
+    t.wait_for(0, b"Signed in to brain.");
+    assert!(d.join("login-finished").exists());
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn brain_cli_failed_login_keeps_url_out_of_messages_and_echo() {
+    let d = brain_fixture(
+        "brain-login-failed",
+        r#"(set! brain-program '("./fixture brain" "failed-login"))
+(define-command (test-write-login-buffers)
+  (with-current-buffer "*brain login*" (write-region #f #f "login.out"))
+  (with-current-buffer "*Messages*" (write-region #f #f "messages.out")))
+(define-key global-map "C-x B" 'brain-login)
+(define-key global-map "C-x W" 'test-write-login-buffers)
+"#,
+    );
+    let url = "https://example.invalid/private-brain-sign-in";
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready();
+    // One text row hides the URL in the login buffer; the echo row is still visible.
+    let from = t.out.len();
+    t.resize(132, 3);
+    t.wait_for(from, b"\x1b[?2026l");
+    let from = t.out.len();
+    t.keys("\x18B");
+    t.wait_for(from, b"Brain login failed");
+    assert!(!contains(&t.out[from..], url.as_bytes()), "URL echoed");
+    let from = t.out.len();
+    t.keys("\x18W");
+    t.wait_for(from, b"messages.out");
+    assert!(read(d.join("login.out")).contains(url));
+    let messages = read(d.join("messages.out"));
+    assert!(messages.contains("Brain login failed"));
+    assert!(!messages.contains(url), "URL logged in *Messages*");
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+// The fixture records /proc stat before it waits, so polling does not depend on the reader
+// getting scheduled before the timeout. Start time distinguishes the process from a reused PID.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+struct BrainFixturePid {
+    pid: libc::pid_t,
+    start: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl BrainFixturePid {
+    fn parse(stat: &str) -> Option<(Self, u8)> {
+        let (head, fields) = stat.rsplit_once(") ")?;
+        let (pid, _) = head.split_once(" (")?;
+        let mut fields = fields.split_ascii_whitespace();
+        let state = fields.next()?.as_bytes()[0];
+        let start = fields.nth(18)?.parse().ok()?; // /proc stat field 22
+        Some((
+            Self {
+                pid: pid.parse().ok()?,
+                start,
+            },
+            state,
+        ))
+    }
+
+    fn state(&self) -> Option<u8> {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.pid)).ok()?;
+        let (process, state) = Self::parse(&stat)?;
+        (process == *self).then_some(state)
+    }
+
+    fn assert_stopped(&self) {
+        let end = Instant::now() + Duration::from_secs(3);
+        // Orphans may remain as zombies until the system's reaper gets to them.
+        while !matches!(self.state(), None | Some(b'Z')) {
+            assert!(Instant::now() < end, "{self:?} is still running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct BrainFixtureGroup(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl BrainFixtureGroup {
+    fn recorded(&self, name: &str) -> Option<BrainFixturePid> {
+        let stat = std::fs::read_to_string(self.0.join(name)).ok()?;
+        BrainFixturePid::parse(stat.strip_suffix('\n')?).map(|(p, _)| p)
+    }
+
+    fn started(&self, t: &mut Pty) -> [BrainFixturePid; 2] {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let (Some(direct), Some(helper)) =
+                (self.recorded("direct.stat"), self.recorded("helper.stat"))
+            {
+                return [direct, helper];
+            }
+            assert!(
+                Instant::now() < end && t.status.is_none(),
+                "Brain fixture did not start both processes; screen tail: {:?}",
+                tail(&t.out)
+            );
+            t.pump(20);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for BrainFixtureGroup {
+    fn drop(&mut self) {
+        for name in ["direct.stat", "helper.stat"] {
+            if let Some(p) = self.recorded(name) {
+                if !matches!(p.state(), None | Some(b'Z')) {
+                    // SAFETY: the recorded fixture process is still present.
+                    unsafe { libc::kill(p.pid, libc::SIGKILL) };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn brain_cli_timeout_reaps_the_program_and_kills_its_helper() {
+    let d = brain_fixture(
+        "brain-timeout-group",
+        r#"(set! brain-program '("./fixture brain" "slow-task"))
+(set! brain-timeout 2)
+(define-command (test-add-task) (brain-task-add "fixture task"))
+(define-key global-map "C-x B" 'test-add-task)
+"#,
+    );
+    let group = BrainFixtureGroup(d.clone());
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready().resize(132, 24);
+    let from = t.out.len();
+    t.keys("\x18B");
+    let [direct, helper] = group.started(&mut t);
+    t.wait_for(from, b"timed out");
+    assert_eq!(direct.state(), None, "Brain CLI not reaped at timeout");
+    t.wait_for(from, b"fixture was waiting");
+    helper.assert_stopped();
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn brain_cli_editor_exit_kills_login_and_its_helper() {
+    let d = brain_fixture(
+        "brain-exit-group",
+        r#"(set! brain-program '("./fixture brain" "slow-login"))
+(define-key global-map "C-x B" 'brain-login)
+"#,
+    );
+    let group = BrainFixtureGroup(d.clone());
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready().keys("\x18B");
+    let [direct, helper] = group.started(&mut t);
+    // Terminal signals can exit while the login command is still awaiting its result.
+    t.signal(libc::SIGTERM);
+    assert_eq!(t.exit(), 143);
+    direct.assert_stopped();
+    helper.assert_stopped();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn brain_cli_new_search_retires_the_superseded_search() {
+    let d = brain_fixture(
+        "brain-superseded-search",
+        r#"(set! brain-program "./fixture brain")
+(define-key global-map "C-x B" 'brain-node-find)
+"#,
+    );
+    let group = BrainFixtureGroup(d.clone());
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready().keys("\x18B");
+    t.wait_for(0, b"Node:");
+    t.keys("old");
+    let [direct, helper] = group.started(&mut t);
+    let from = t.out.len();
+    t.keys("er");
+    t.wait_for(from, b"fixture result");
+    direct.assert_stopped();
+    helper.assert_stopped();
+    t.signal(libc::SIGTERM);
+    assert_eq!(t.exit(), 143);
 }
 
 /// edwin is the editor on its own, as emacs is: an edwind answering on $EDWIN_SOCKET and on the user's socket is
@@ -1228,6 +1789,182 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
     assert!(!contains(&t.out, b"\x1b[?1049h"), "the terminal was taken");
 }
 
+const TEST_WELCOME_MS: u64 = 500;
+const WELCOME: &[u8] = b"{\"t\":\"welcome\",\"proto\":1,\"build\":\"test\",\"boot\":\"boot\",\"imageEpoch\":\"epoch\",\"gen\":0,\"caps\":{}}\n";
+const FRAME_WELCOME: &[u8] = b"{\"t\":\"welcome\",\"proto\":1,\"build\":\"test\",\"boot\":\"boot\",\"imageEpoch\":\"epoch\",\"gen\":0,\"caps\":{\"bootstrap\":true}}\n";
+
+fn accept_peer(listener: &UnixListener) -> BufReader<UnixStream> {
+    let mut fd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid listener; a missing reconnect must fail the test, not hang it.
+    assert_eq!(unsafe { libc::poll(&mut fd, 1, 5000) }, 1, "no connection");
+    let (stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    BufReader::new(stream)
+}
+
+fn expect_message(peer: &mut BufReader<UnixStream>, field: &str) {
+    let mut line = String::new();
+    peer.read_line(&mut line).unwrap();
+    assert!(line.contains(field), "expected {field}, got {line:?}");
+}
+
+/// A private socket for this client. Return when the stub has seen hello, not when the process starts.
+fn hello(name: &str, eval: bool) -> (Pty, UnixListener, BufReader<UnixStream>) {
+    let d = workdir(name);
+    let socket = d.join("edit.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut args = vec!["--socket", socket.to_str().unwrap()];
+    if eval {
+        args.extend(["-e", "1"]);
+    }
+    let t = Pty::spawn_program(
+        &d,
+        &client(&d),
+        &args,
+        &[("EDWIN_TEST_WELCOME_MS", &TEST_WELCOME_MS.to_string())],
+    );
+    let mut peer = accept_peer(&listener);
+    expect_message(&mut peer, "\"t\":\"ping\"");
+    peer.get_mut()
+        .write_all(b"{\"t\":\"error\",\"code\":\"hello\",\"msg\":\"hello first\"}\n")
+        .unwrap();
+    expect_message(&mut peer, "\"t\":\"hello\"");
+    (t, listener, peer)
+}
+
+/// The ping proves reachability, not that hello will get a welcome. Both a frame and -e must give up, name
+/// the daemon and return the terminal when it stalls or closes after hello.
+fn welcome_failure(closes: bool) {
+    use std::io::Read;
+
+    for eval in [false, true] {
+        let name = if closes { "welcome-close" } else { "welcome-timeout" };
+        let (mut t, listener, mut peer) = hello(name, eval);
+        // No first draw is expected. Late query replies would be echoed by the restored tty.
+        t.answer_queries = false;
+        if closes {
+            drop(peer);
+        } else {
+            let mut rest = Vec::new();
+            peer.read_to_end(&mut rest).expect("no timeout after hello");
+            assert!(rest.is_empty(), "sent requests before welcome: {rest:?}");
+        }
+        assert_eq!(t.exit(), 1, "screen tail: {:?}", tail(&t.out));
+        let why = if closes {
+            "connection closed before welcome"
+        } else {
+            "no welcome in 0.5 s"
+        };
+        let addr = listener.local_addr().unwrap();
+        let socket = addr.as_pathname().unwrap().display();
+        let said = format!("edwinclient: cannot attach to edwind at {socket}: {why}");
+        if eval {
+            t.pump(100);
+            assert_eq!(String::from_utf8_lossy(&t.out), format!("{said}\r\n"));
+        } else {
+            t.assert_final_leave(1);
+            assert!(
+                contains(&t.out, format!("{said}\n").as_bytes()),
+                "{:?}",
+                tail(&t.out)
+            );
+            // SAFETY: tcgetattr writes a termios to our pty master's local buffer.
+            let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
+            assert_eq!(unsafe { libc::tcgetattr(t.fd, term.as_mut_ptr()) }, 0);
+            let term = unsafe { term.assume_init() };
+            let modes = libc::ECHO | libc::ICANON | libc::ISIG;
+            assert_eq!(term.c_lflag & modes, modes, "tty still raw");
+        }
+    }
+}
+
+#[test]
+fn edwinclient_times_out_waiting_for_welcome() {
+    welcome_failure(false);
+}
+
+#[test]
+fn edwinclient_reports_close_before_welcome() {
+    welcome_failure(true);
+}
+
+#[test]
+fn frame_explains_an_unsupported_bootstrap() {
+    let (mut t, _listener, mut peer) = hello("welcome-legacy-frame", false);
+    t.answer_queries = false;
+    peer.get_mut().write_all(WELCOME).unwrap();
+    assert_eq!(t.exit(), 70);
+    t.assert_final_leave(1);
+    assert!(
+        contains(&t.out, b"edwind does not support frame bootstrap"),
+        "{:?}",
+        tail(&t.out)
+    );
+}
+
+#[test]
+fn frame_shows_an_init_read_error_on_first_draw() {
+    let (mut t, _listener, mut peer) = hello("welcome-init-error", false);
+    peer.get_mut().write_all(FRAME_WELCOME).unwrap();
+    peer.get_mut()
+        .write_all(
+            b"{\"t\":\"bootstrap-init\",\"userInit\":null,\"userInitError\":\"Access refused\"}\n\
+              {\"t\":\"bootstrap-ready\",\"stubs\":[],\"candidates\":[]}\n",
+        )
+        .unwrap();
+    t.ready();
+    assert!(
+        contains(&t.out, b"Cannot read ~/.config/edwin/init.scm: Access refused"),
+        "{:?}",
+        tail(&t.out)
+    );
+}
+
+#[test]
+fn frame_answers_ping_after_welcome_deadline() {
+    let (mut t, _listener, mut peer) = hello("welcome-frame", false);
+    peer.get_mut().write_all(FRAME_WELCOME).unwrap();
+    // Leave the streamed bootstrap incomplete past the welcome deadline.
+    peer.get_mut()
+        .write_all(b"{\"t\":\"bootstrap-init\",\"userInit\":null}\n")
+        .unwrap();
+    t.pump(TEST_WELCOME_MS + 100);
+    assert_eq!(t.status, None, "{:?}", tail(&t.out));
+    peer.get_mut()
+        .write_all(b"{\"t\":\"ping\",\"rid\":\"late\"}\n")
+        .unwrap();
+    expect_message(&mut peer, "\"t\":\"pong\",\"rid\":\"late\"");
+}
+
+#[test]
+fn eval_prints_result_after_welcome_deadline() {
+    let (mut t, _listener, mut peer) = hello("welcome-eval", true);
+    peer.get_mut().write_all(WELCOME).unwrap();
+    expect_message(&mut peer, "\"rid\":\"e0\"");
+    t.pump(TEST_WELCOME_MS + 100);
+    assert_eq!(t.status, None, "{:?}", tail(&t.out));
+    peer.get_mut()
+        .write_all(b"{\"t\":\"result\",\"rid\":\"e0\",\"value\":\"1\"}\n")
+        .unwrap();
+    assert_eq!(t.exit(), 0);
+    t.pump(20);
+    assert_eq!(t.out, b"1\r\n");
+}
+
+#[test]
+fn frame_reconnects_when_welcome_is_immediately_followed_by_close() {
+    let (_t, listener, mut peer) = hello("welcome-reconnect", false);
+    peer.get_mut().write_all(FRAME_WELCOME).unwrap();
+    drop(peer);
+    expect_message(&mut accept_peer(&listener), "\"t\":\"hello\"");
+}
+
 /// edwinclient -e: each form evaluated in edwind as a client of kind cli and its value printed, with no terminal;
 /// a definition stays in edwind's image for the next client; the first error ends the run with status 1.
 #[test]
@@ -1301,6 +2038,7 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
     // :wq on the note: edwind's save answers later, and the quit still goes through once it has.
     t.keys(":b a.md\r").keys("Goand quit").esc().keys(":wq\r");
     assert_eq!(t.exit(), 0);
+    t.assert_final_leave(1);
     assert_eq!(read(d.join("local.txt")), "localedited\n");
     // A save edwind refuses keeps the program open, as Vim stays when :wq cannot write; :q! still leaves.
     let b = Path::new(&notes).join("b.md");
@@ -1323,6 +2061,7 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
     );
     t.keys(":q!\r");
     assert_eq!(t.exit(), 0);
+    t.assert_final_leave(1);
     assert_eq!(
         up.finish(),
         r##"{"server":"# Shared page\ntyped in the terminal\nand quit\n","disk":"# Shared page\ntyped in the terminal\nand quit\n","opened":["a.md","b.md"]}"##
@@ -1394,7 +2133,7 @@ fn remote_notes_go_through_ssh() {
     let d = workdir("remote");
     std::fs::write(d.join("local.txt"), "local\n").unwrap();
     let ssh = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-ssh");
-    let ssh = ssh.to_str().unwrap();
+    let ssh = format!("{} -oBatchMode=no", ssh.display());
     let remote = format!("box:{}", up.socket);
     // The same path on both machines here: as an argument, a full path is a file on this machine all the same.
     let here = format!("{}/here.md", up.notes);
@@ -1405,7 +2144,7 @@ fn remote_notes_go_through_ssh() {
         &d,
         &c,
         &["--remote", &remote, "a.md", "./local.txt", &here],
-        &[("EDWIN_SSH", ssh), ("NODE_OPTIONS", &node_options())],
+        &[("EDWIN_SSH", &ssh), ("NODE_OPTIONS", &node_options())],
     );
     t.ready();
     t.pump(500);
@@ -1426,7 +2165,7 @@ fn remote_notes_go_through_ssh() {
         &d,
         &c,
         &["--remote", "unreachable:/run/edwind.sock", "a.md"],
-        &[("EDWIN_SSH", ssh), ("NODE_OPTIONS", &node_options())],
+        &[("EDWIN_SSH", &ssh), ("NODE_OPTIONS", &node_options())],
     );
     assert_eq!(t.exit(), 1);
     t.pump(200);
@@ -1441,7 +2180,7 @@ fn remote_notes_go_through_ssh() {
         &d,
         &c,
         &["--remote", "box", "a.md"],
-        &[("EDWIN_SSH", ssh), ("NODE_OPTIONS", &node_options())],
+        &[("EDWIN_SSH", &ssh), ("NODE_OPTIONS", &node_options())],
     );
     assert_eq!(t.exit(), 1);
     t.pump(200);
@@ -1666,17 +2405,20 @@ setInterval(() => {}, 1000);
         .map(|l| l.split_once(' ').unwrap().1)
         .collect();
     assert_eq!(methods, ["initialize", "initialized", "shutdown", "exit"]);
-    let pid: libc::pid_t = got.split_once(' ').unwrap().0.parse().unwrap();
-    // Ended: gone, or a zombie its new parent has not reaped yet.
-    let running = || {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .map(|s| !s.rsplit_once(") ").is_some_and(|(_, r)| r.starts_with('Z')))
-            .unwrap_or(false)
-    };
-    let end = Instant::now() + Duration::from_secs(2);
-    while running() {
-        assert!(Instant::now() < end, "the server {pid} is still running");
-        std::thread::sleep(Duration::from_millis(20));
+    #[cfg(target_os = "linux")]
+    {
+        let pid: libc::pid_t = got.split_once(' ').unwrap().0.parse().unwrap();
+        // Ended: gone, or a zombie its new parent has not reaped yet.
+        let running = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|s| !s.rsplit_once(") ").is_some_and(|(_, r)| r.starts_with('Z')))
+                .unwrap_or(false)
+        };
+        let end = Instant::now() + Duration::from_secs(2);
+        while running() {
+            assert!(Instant::now() < end, "the server {pid} is still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 

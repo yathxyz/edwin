@@ -53,6 +53,7 @@ interface SchHooks {
   output: ((s: string) => void) | null;
   errorOutput: ((s: string) => void) | null;
   readFile: ((path: string) => string | null | undefined | false) | null;
+  modules: EdHostModules | null;
   restartArgs: ((r: Restart) => SchemeValue[] | null) | null;
   threadSwitch: ((from: SchemeThreadState, to: SchemeThreadState) => void) | null;
   debugG: ((r: SchemeError | Raise, continuable: boolean) => SchemeGen<{ value: SchemeValue } | undefined>) | null;
@@ -255,7 +256,7 @@ function reportWith(r: SchemeValue, c: SchemeValue) { if (typeof r === 'string')
 function conditionIs(e: unknown, kind: string | Sym) { return e instanceof SchemeError && conditionType(e.kind).isa(kind instanceof Sym ? kind.name : kind); }
 const isErrorCondition = (e: unknown) => e instanceof SchemeError && conditionType(e.kind).isa('error');
 defineConditionType('error', null); defineConditionType('quit', null); defineConditionType('scheme-interrupt', null);
-for (const k of ['user-error', 'wrong-type-argument', 'unbound-variable', 'range-error', 'file-error', 'process-error', 'server-only', 'edit-conflict', 'timeout',
+for (const k of ['user-error', 'wrong-type-argument', 'unbound-variable', 'range-error', 'file-error', 'process-error', 'module-error', 'server-only', 'edit-conflict', 'timeout',
   'http-error', 'wrong-number-of-arguments', 'divide-by-zero', 'syntax-error', 'read-error', 'assertion-failed', 'recursion-depth', 'control-error',
   'buffer-read-only', 'search-failed', 'beginning-of-buffer', 'end-of-buffer', 'beginning-of-line', 'end-of-line', 'scan-error', 'void-function',
   'invalid-regexp', 'setting-constant', 'ship-error', 'job-error', 'no-worker', 'thread-died', 'thread-cancelled']) defineConditionType(k, 'error');
@@ -2088,7 +2089,7 @@ const gdoc = new Map();
 /* Host hooks: output(string) for the console port, errorOutput(string) for current-error-port,
    isQuit(condition), readFile(path) -> string or null for load/include/require, and
    restartArgs(restart) -> array for invoke-restart-interactively. */
-const hooks: SchHooks = { isQuit: null, output: null, errorOutput: null, readFile: null, restartArgs: null, threadSwitch: null, debugG: null };
+const hooks: SchHooks = { isQuit: null, output: null, errorOutput: null, readFile: null, modules: null, restartArgs: null, threadSwitch: null, debugG: null };
 
 /* ---------- evaluation entry points ---------- */
 let steps = 0;
@@ -2638,7 +2639,7 @@ D('access-condition', 'condition field', 'Field FIELD of CONDITION: message, irr
   throw new SchemeError('wrong-type-argument', 'access-condition: no field ' + (f as Sym).name, [f]);
 });
 D('condition/backtrace', 'condition', 'The stack when CONDITION was signalled (before unwinding), innermost first, as stack frames.', ([c]) => stackFrames(conditionBacktrace(c)));
-for (const k of ['user-error', 'wrong-type-argument', 'unbound-variable', 'range-error', 'file-error', 'quit', 'server-only', 'edit-conflict', 'timeout',
+for (const k of ['user-error', 'wrong-type-argument', 'unbound-variable', 'range-error', 'file-error', 'module-error', 'quit', 'server-only', 'edit-conflict', 'timeout',
   'http-error', 'scheme-interrupt', 'read-error', 'syntax-error', 'divide-by-zero', 'wrong-number-of-arguments', 'assertion-failed', 'recursion-depth', 'control-error'])
   pred(k + '?', x => conditionIs(x, k), `#t if X is a ${k} condition (or of a type descended from ${k}).`);
 for (const t of ctypes.values()) gdef('condition-type:' + t.name, t);
@@ -2739,27 +2740,52 @@ D('environment-lookup', 'env symbol', 'The value of SYMBOL in ENV.', ([e, s]) =>
 D('environment-assign!', 'env symbol value', 'Set SYMBOL in ENV.', ([e, s, v]) => { sym(s, 'environment-assign!'); const sl = envSlot(e, s); if (sl) sl[0][sl[1]] = v; else gset((s as Sym).name, v); return UNSPEC; });
 D('environment-define', 'env symbol value', 'Bind SYMBOL in ENV itself.', ([e, s, v]) => { sym(s, 'environment-define'); if (!(e instanceof Environment)) throw typeErr('environment', e, 'environment-define'); if (!e.scope) { gdef((s as Sym).name, v); return s; } let k = e.scope.names.get(s); if (k === undefined) k = e.scope.add(s as Sym); e.frame![k] = v; return s; });
 
-/* features, load and require (files are read through hooks.readFile) */
+/* Features and loading. Only a native desktop host installs hooks.modules. */
 const featureList: SchemeValue[] = [];
 D('provide', 'feature', 'Record that FEATURE is present.', ([f]) => { sym(f, 'provide'); if (!featureList.includes(f)) featureList.unshift(f); return f; });
 D('featurep', 'feature', '#t if FEATURE has been provided.', ([f]) => featureList.includes(f));
 D('features', '', 'The features provided, the latest first.', () => listOf(featureList));
 gdef('load-path', NIL);
-gdoc.set('load-path', 'Directories (strings) require searches for FEATURE.scm.');
+gdoc.set('load-path', 'Directories (strings) require searches for FEATURE.scm or a native module.');
 const joinPath = (d: string, f: string) => d === '' || d === '.' ? f : d.endsWith('/') ? d + f : d + '/' + f;
 D('load', 'filename [env]', 'Read FILENAME (through the host) and evaluate its forms in ENV.', ([f, env]) => loadFile(str(f, 'load'), env));
-D('require', 'feature [filename]', 'Load FEATURE unless it is provided: FILENAME, or FEATURE.scm in a directory of load-path. The file must provide FEATURE.', ([f, file]) => {
-  sym(f, 'require');
+function moduleHost() {
+  if (!hooks.modules) throw new SchemeError('module-error', 'Native modules are not supported in this runtime');
+  return hooks.modules;
+}
+D('load-module', 'filename', 'Load the native library FILENAME once; return #t. The library runs with the editor’s full rights.', ([f]) => {
+  const path = str(f, 'load-module');
+  if (!moduleHost().load(path)) throw new SchemeError('module-error', `Cannot find native module: ${path}`, [path]);
+  return true;
+});
+D('require', 'feature [filename]', 'Load FEATURE unless provided. Search load-path for FILENAME, or for FEATURE.scm then a platform module in each directory. A Scheme file must provide FEATURE.', ([f, file]) => {
+  const feature = sym(f, 'require');
   if (featureList.includes(f)) return f;
-  const name = file === undefined || file === false ? (f as Sym).name + '.scm' : str(file, 'require');
-  const dirs = arr(gbox('load-path').value || NIL);
-  const tries = name.startsWith('/') ? [name] : dirs.map(d => joinPath(str(d, 'require'), name));
-  let path = null, text = null;
-  if (hooks.readFile) for (const p of tries) { const t = hooks.readFile(p); if (t !== null && t !== undefined && t !== false) { path = p; text = String(t); break; } }
-  if (text === null) throw new SchemeError('file-error', `Cannot open load file: ${name}` + (hooks.readFile ? '' : ' (no file reader is installed)'), [f]);
-  for (const x of readAll(text, path)) evalForm(x);
-  if (!featureList.includes(f)) throw new SchemeError('error', `Loading file ${path} did not provide feature ${(f as Sym).name}`, [f]);
-  return f;
+  const explicit = file !== undefined && file !== false;
+  const name = explicit ? str(file, 'require') : feature.name + '.scm';
+  const nativeFile = explicit && /\.(?:so|dll|dylib)$/i.test(name);
+  const modules = nativeFile ? moduleHost() : hooks.modules;
+  const absolute = name.startsWith('/') || (nativeFile && /^(?:~[/\\]|[a-z]:[/\\]|\\\\|[a-z][a-z\d+.-]*:\/\/)/i.test(name));
+  const moduleName = modules && !explicit && !/[/\\:\0]/.test(feature.name) ? feature.name + modules.suffix : null;
+  const dirs = absolute ? [''] : arr(gbox('load-path').value || NIL).map(d => str(d, 'require'));
+  for (const dir of dirs) {
+    const path = joinPath(dir, name);
+    if (!nativeFile && hooks.readFile) {
+      const text = hooks.readFile(path);
+      if (text !== null && text !== undefined && text !== false) {
+        for (const x of readAll(String(text), path)) evalForm(x);
+        if (!featureList.includes(f)) throw new SchemeError('error', `Loading file ${path} did not provide feature ${feature.name}`, [f]);
+        return f;
+      }
+    }
+    const candidate = nativeFile ? path : moduleName === null ? null : joinPath(dir, moduleName);
+    if (candidate !== null && modules?.load(candidate)) {
+      if (!featureList.includes(f)) featureList.unshift(f);
+      return f;
+    }
+  }
+  if (nativeFile) throw new SchemeError('module-error', `Cannot find native module on load-path: ${name}`, [f]);
+  throw new SchemeError('file-error', `Cannot open load file: ${name}` + (hooks.readFile ? '' : ' (no file reader is installed)'), [f]);
 });
 D('procedure-name', 'f', 'Name of the procedure, or #f.', ([f]) => (proc(f, 'procedure-name') as SchemeProcedure).procName || false);
 D('procedure-documentation', 'f', 'Docstring of the procedure, or #f.', ([f]) => (proc(f, 'procedure-documentation') as SchemeProcedure).doc || false);

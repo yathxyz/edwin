@@ -4,12 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { windowsPipe } from '../server/platform.mts';
 import type { ChildProcess, ChildProcessByStdio } from 'node:child_process';
 import type { Readable } from 'node:stream';
 import type { EditOp, UndoTag } from './ot-sim.mts';
+import type { PrimitiveEntry } from '../server/debug.mts';
 
 /* A message of the edit protocol (spec §7.1); server/proto.mts has no message types to import. */
 export type Msg = Record<string, any>; // any: wire JSON
@@ -29,7 +31,8 @@ export interface TestDir {
 }
 /* An edwind child: its output so far in logs, ready once the socket accepted. */
 export type EdwindChild = ChildProcessByStdio<null, Readable, Readable> & { logs: string; ready?: boolean };
-export interface StartOptions { nodeArgs?: string[]; env?: Record<string, string | undefined> }
+interface LaunchOptions { nodeArgs?: string[]; main?: string }
+export interface StartOptions extends LaunchOptions { env?: Record<string, string | undefined> }
 export interface ClientOptions { kind?: string; cid?: string; device?: string }
 /* A pending next(): resolved by the first message PRED accepts. */
 export interface Waiter { pred: (m: Msg) => boolean; resolve: (m: Msg) => void; reject: (e: Error) => void }
@@ -41,17 +44,25 @@ export interface OpenResult {
 
 export const EDWIN: string = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const MAIN: string = path.join(EDWIN, 'server/main.mts');
+export const LAUNCH: string = path.join(EDWIN, 'server/launch.mts');
+const windows = process.platform === 'win32';
 
-/* A temp directory with a 0700 socket dir, notes, state, config, and an edit.json. */
+/* A temp directory with notes, state, config and edit.json, plus a 0700 socket dir on Unix. */
 export function makeDir(extra: Record<string, unknown> = {}): TestDir {
-  const root = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'edwind-'));
-  fs.chmodSync(root, 0o700);
+  // Protocol metadata uses native realpaths; TEMP can contain an 8.3 alias on Windows.
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'edwind-')));
+  if (!windows) fs.chmodSync(root, 0o700);
   const dirs = { sock: path.join(root, 'run'), notes: path.join(root, 'notes'), state: path.join(root, 'state'), config: path.join(root, 'config'), home: path.join(root, 'home') };
-  for (const d of Object.values(dirs)) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
-  const cfg: EdwindConfig = { socket: path.join(dirs.sock, 'edit.sock'), stateDir: dirs.state, notesDir: dirs.notes, configDir: dirs.config, writablePaths: [root], refusePaths: [path.join(dirs.home, '.ssh'), path.join(dirs.home, '.config/systemd'), path.join(dirs.home, '.local/share/systemd')], host: 'test', logLevel: 'info', ...extra };
+  for (const d of Object.values(dirs)) if (!windows || d !== dirs.sock) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+  const socket = windows ? windowsPipe(`edwind-test-${process.pid}-${randomBytes(8).toString('hex')}`) : path.join(dirs.sock, 'edit.sock');
+  const cfg: EdwindConfig = { socket, stateDir: dirs.state, notesDir: dirs.notes, configDir: dirs.config, writablePaths: [root], refusePaths: [path.join(dirs.home, '.ssh'), path.join(dirs.home, '.config/systemd'), path.join(dirs.home, '.local/share/systemd')], host: 'test', logLevel: 'info', ...extra };
   const file = path.join(root, 'edit.json');
   fs.writeFileSync(file, JSON.stringify(cfg));
   return { root, dirs, cfg, file };
+}
+
+export function edwindEnv(dir: TestDir, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  return { ...process.env, [windows ? 'USERPROFILE' : 'HOME']: dir.dirs.home, ...extra };
 }
 
 /* Start edwind on DIR; resolves to the child once the socket accepts. */
@@ -65,13 +76,27 @@ export function nodeFlags(): string[] {
   return ['--disallow-code-generation-from-strings', '--no-warnings=ExperimentalWarning'];
 }
 
+/* A regular stdout file matches the packaged registry generator: the CLI exits explicitly and
+   a POSIX pipe's asynchronous final write need not have drained by then. */
+export function readPrimitiveRegistry(dir: TestDir, { nodeArgs = nodeFlags(), main = LAUNCH }: LaunchOptions = {}): PrimitiveEntry[] {
+  const out = path.join(dir.root, 'primitives.json.out'), fd = fs.openSync(out, 'wx', 0o600);
+  try {
+    execFileSync(process.execPath, [...nodeArgs, main, '--config', dir.file, '--primitives'], {
+      stdio: ['ignore', fd, 'pipe'], env: edwindEnv(dir, { CREDENTIALS_DIRECTORY: undefined }),
+    });
+    return JSON.parse(fs.readFileSync(out, 'utf8'));
+  } finally { fs.closeSync(fd); fs.unlinkSync(out); }
+}
+
 /* Every edwind this process started dies with it, whatever the test did. */
 const children = new Set<EdwindChild>();
 process.once('exit', () => { for (const c of children) { try { c.kill('SIGKILL'); } catch (e) { /* gone */ } } });
 
-export function startEdwind(dir: TestDir, { nodeArgs, env = {} }: StartOptions = {}): Promise<EdwindChild> {
-  if (!nodeArgs) nodeArgs = nodeFlags();
-  const child = spawn(process.execPath, [...nodeArgs, MAIN, '--config', dir.file], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, HOME: dir.dirs.home, ...env } }) as EdwindChild;
+export function startEdwind(dir: TestDir, { nodeArgs = nodeFlags(), main = LAUNCH, env = {} }: StartOptions = {}): Promise<EdwindChild> {
+  const child = spawn(process.execPath, [...nodeArgs, main, '--config', dir.file], {
+    stdio: windows ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
+    env: edwindEnv(dir, env),
+  }) as EdwindChild;
   child.logs = '';
   children.add(child); child.once('exit', () => children.delete(child));
   child.stderr.on('data', d => { child.logs += d; if (process.env.EDWIND_LOG) process.stderr.write(d); });
@@ -89,7 +114,13 @@ export function startEdwind(dir: TestDir, { nodeArgs, env = {} }: StartOptions =
   });
 }
 export function stopEdwind(child: ChildProcess, sig: NodeJS.Signals = 'SIGTERM'): Promise<void> {
-  return new Promise(resolve => { if (child.exitCode !== null || child.signalCode) return resolve(); child.once('exit', () => resolve()); child.kill(sig); });
+  return new Promise(resolve => {
+    if (child.exitCode !== null || child.signalCode) return resolve();
+    child.once('exit', () => resolve());
+    if (windows && sig === 'SIGTERM') {
+      if (child.connected) child.disconnect();
+    } else child.kill(sig);
+  });
 }
 
 /* A protocol client: NDJSON over the socket, with awaitable requests and a message queue. */

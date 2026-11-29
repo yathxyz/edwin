@@ -270,8 +270,10 @@ interface SchemeProcedure {
   params?: string;
   /* fixed argument count, and whether more are taken */
   arity?: number;
-  rest?: boolean;
   optional?: number;
+  rest?: boolean;
+  /* The canonical library path for a dynamically loaded primitive. */
+  nativeModule?: string;
   /* the closure's source, compile scope, captured frame and definition site */
   src?: SchemeValue;
   scope?: SchemeScope | null;
@@ -325,6 +327,7 @@ interface SchemeHooks {
   errorOutput?: ((s: string) => void) | null;
   /* load and require read through it (editor-prims.ts, markdown.ts) */
   readFile?: ((path: string) => string | null | undefined | false) | null;
+  modules?: EdHostModules | null;
   /* the arguments of an interactive restart (the debugger asks) */
   restartArgs?: ((r: SchemeRestart) => SchemeValue[] | null) | null;
   /* generator mode: a thread switch, and the debugger's step */
@@ -719,16 +722,37 @@ interface EdTempMarker {
   dead?: boolean;
 }
 
-/* A fold (org.ts, markdown.ts): lines S..E hidden, N lines. */
-interface EdFold {
+/* Zero-based UTF-16 offsets of the heading newline and the last hidden newline. */
+interface EdFoldRange {
   s: number;
   e: number;
+}
+/* Internal fold: outline commands can also use EOF for the end of a subtree. */
+interface EdFold extends EdFoldRange {
+  owner?: true;
   n?: number;
+}
+
+/* Small daemon-owned state for embedded agent controls; treat snapshots as read-only. */
+interface EdAgentSessionState {
+  sid: string;
+  bufferId: string;
+  epoch: number | null;
+  state: string;
+  steerable: boolean;
+  connection: string;
+  modeId: unknown;
+  modes: unknown;
+  configOptions: unknown;
+  usage: unknown;
+  sessionInfo: unknown;
+  pending: Array<Record<string, unknown> & { sid: string; req: number; kind: 'permission' | 'elicitation'; epoch: number; requestKey: string }>;
 }
 
 /* A shared buffer's sync state (sync.ts). */
 interface EdBufferSync {
-  sverText: string;
+  /* A snapshot string until the first batch; the acknowledged text is then edited in chunks. */
+  sverText: EdText;
   seq: number;
   /* the seqs edwind acknowledged (null: an ack of a batch with no seq) */
   acked: Set<number | null>;
@@ -853,10 +877,11 @@ interface EdBuffer extends SchemeForeign {
   saving?: boolean;
   saveError?: string | null;
   _presTick?: number;
-  /* org.ts and markdown.ts: folds and their caches */
+  /* Closed folds, owner-supplied toggle targets, and the shared hidden-line prefix cache. */
   folds?: EdFold[] | null;
+  _ownerFolds?: EdFold[];
   _foldVer?: number;
-  _foldPre?: number[] | null;
+  _foldPre?: { ver: number | undefined; n: number; pre: Int32Array };
   /* the visited file's stamp as the buffer last read or wrote it (host.files.stamp), and one a save over it
      was allowed for, and one auto-revert could not read, and whether a look found the file gone since; absent
      when the file is not looked at (editor-prims.ts) */
@@ -901,8 +926,11 @@ interface EdBuffer extends SchemeForeign {
   _jobs?: Map<number | symbol, number>;
   /* brain.ts: what a brain buffer shows, and the agenda's lines and their classes */
   brain?: unknown;
+  brainNote?: { id: string | null; title: string; revision: number };
   agenda?: unknown;
   _balx?: unknown;
+  /* brain.ts: the task being written in the buffer (brain-task-capture) */
+  capture?: unknown;
   /* ai.ts */
   _avail?: unknown;
   gptel?: unknown;
@@ -1365,6 +1393,11 @@ interface EdState {
 interface EdHooks {
   /* the major mode for a buffer name (org.ts, markdown.ts) */
   modeFor?: ((name: string) => string | null | undefined) | null;
+  /* Versioned non-text special-buffer structure, installed after shared metadata. */
+  bufferMeta?: ((b: EdBuffer, locals: Record<string, unknown>, ver: number) => void) | null;
+  /* Only installed by the served agent UI: pending draft acks and touch-scrolled viewports. */
+  syncBufferState?: (m: { t: string; buf?: string; msg?: string }) => void;
+  keepWindowStart?: (w: EdWindow, selected: boolean) => boolean;
   /* after edits were applied to B (sync.ts sends them) */
   applied?: ((b: EdBuffer, ops: EdAppliedOp[], origin: unknown) => void) | null;
   /* a buffer's text changed (org.ts, markdown.ts drop caches) */
@@ -1433,6 +1466,7 @@ interface EdHooks {
   modeStatus?: ((b: EdBuffer, frame?: EdFrameState) => string) | null;
   statusKey?: (() => string) | null;
   serverCommand?: ((name: string, f?: SchemeProcedure) => unknown) | null;
+  loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
   evalServer?: ((text: string, opts?: { insert?: 'inline' | 'line' | null; buf?: EdBuffer; done?: string }) => boolean) | null;
   visit?: ((name: string) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
   saveShared?: ((b: EdBuffer) => boolean) | null;
@@ -1467,6 +1501,9 @@ interface EdApi {
   rectAt(w: EdWindow, p: number, len: number): { left: number; top: number; width: number; height: number } | null;
   scheduleRender(): void;
   FRAME_CSS: string;
+  /* Replace all closed folds (both offsets must be newlines); read a detached snapshot. */
+  setBufferFolds(b: EdBuffer, ranges: readonly EdFoldRange[]): void;
+  getBufferFolds(b: EdBuffer): EdFoldRange[];
   /* text and edits */
   Marker: EdMarkerConstructor;
   shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry): void;
@@ -1490,6 +1527,19 @@ interface EdApi {
   modeParents: Map<string, string>;
   modeChain(mode: string): string[];
   lighters(b: EdBuffer): string;
+  installAgentSessions(steer: boolean): void;
+  installAgentTranscript(steer: boolean): void;
+  installAgentPrompts(steer: boolean): void;
+  agentSessions: {
+    rpc(cmd: string, args?: unknown[]): Promise<unknown>;
+    show(id: string): Promise<EdBuffer>;
+    open(sid: string, epoch?: number): Promise<EdBuffer>;
+    selected(): string;
+    identity(sid?: string): { sid: string; epoch: number };
+    refresh(): Promise<unknown>;
+    state(buffer: EdBuffer): EdAgentSessionState;
+    onChange(buffer: EdBuffer, fn: (state: EdAgentSessionState) => void): () => void;
+  };
   /* the lexer's source, for the workers */
   LEX_SOURCE: string;
   /* the file store: the host's files, or its storage */
@@ -1514,6 +1564,7 @@ interface EdApi {
   insertText(b: EdBuffer, s: string): void;
   deleteText(b: EdBuffer, s: number, e: number): string;
   replaceText(b: EdBuffer, s: number, e: number, str: string): void;
+  applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;
   spanOf(b: EdBuffer, old: number): { pre: number; suf: number } | null;
   changedSince(b: EdBuffer, ver: number): boolean;
   forgetLog(b: EdBuffer): void;
@@ -1803,7 +1854,7 @@ interface EdTransport {
   onmessage: ((ev: { data: string }) => void) | null;
   onclose: ((ev: { code: number }) => void) | null;
   onerror: ((e: unknown) => void) | null;
-  readyState: number;
+  readyState?: number;
   send?(s: string): void;
   close?(): void;
 }
@@ -1827,7 +1878,7 @@ interface EdSyncApi {
   close(id: string): unknown;
   shutdown(): void;
   call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown }): Promise<EdServerReply>;
-  /* FN is called on EV: 'state' with the new state, 'tasks' when a task changed in brain. The result removes it. */
+  /* FN is called on EV: 'state' with the new state, 'welcome' on receipt, 'tasks' when a task changed in brain. The result removes it. */
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;
   save(b: EdBuffer | string): Promise<EdServerReply>;
   revert(b: EdBuffer | string): Promise<EdServerReply>;
@@ -1953,6 +2004,20 @@ interface EdHostJobs {
   fns: Map<string, EdPoolJobFn>;
   localOnly: Set<string>;
 }
+interface EdProgramResult {
+  status: 'exited' | 'missing' | 'timeout' | 'cancelled' | 'error';
+  stdoutTruncated?: boolean;
+  stdoutInvalidUtf8?: boolean;
+  code?: number;
+  stdout: string;
+  stderr: string;
+  error?: string;
+}
+interface EdHostModules {
+  suffix: string;
+  /* Init once per resolved path. False only when the path does not exist. */
+  load(path: string): boolean;
+}
 interface EdHost {
   kind: 'browser' | 'node' | 'native';
   headless: boolean;
@@ -1964,6 +2029,7 @@ interface EdHost {
   userConfig(name: string): string | null;
   readFile(p: string): string | null;
   loadPath: string[];
+  modules?: EdHostModules;
   page: EdHostPage;
   /* the page was hidden or the program ends: flush what must persist */
   onSuspend(f: () => void): void;
@@ -1987,6 +2053,10 @@ interface EdHost {
   syntax?: EdHostSyntax;
   /* a session that keeps nothing of the text and polls no file (edwin --private: ui-sensitive-session sets it) */
   readonly private?: boolean;
+  /* Literal argv, no shell. Output updates are incremental; the result contains the captured totals. */
+  runProgram?(program: string, args: string[], input: string | null, timeoutMs: number,
+    onOutput?: (stdout: string, stderr: string) => void,
+    onCancel?: (cancel: () => void) => void): Promise<EdProgramResult>;
   readonly dirs?: { home: string; cwd: string; config: string; state: string };
   init?(): void;
   /* node: worker threads for the pool (host-node.cts) */
@@ -1995,6 +2065,8 @@ interface EdHost {
   workerCount?: number;
   jobs?: EdHostJobs | null;
   makeWorker?(data: EdPoolWorkerData): EdPoolThread;
+  /* Native V8: run the pool's trusted classic worker script in a separate isolate. */
+  makeWorkerSource?(source: string): EdPoolThread | null;
 }
 
 /* ---------- OT: EdOT (ot.ts) ----------
@@ -2135,7 +2207,7 @@ interface EdPoolWorkerData {
   lexSource: string;
   limits: { SCHEME_TIMEOUT: number; MIRROR_BUDGET: number };
 }
-/* A worker as the pool drives it: a page Worker, or host-node's thread wrapper. */
+/* A worker as the pool drives it: a Web Worker or a native/Node transport. */
 interface EdPoolThread {
   onmessage: ((ev: { data: any }) => void) | null; // any: messages are checked by their t field
   onerror: ((ev: { message: string; preventDefault(): void }) => void) | null;
@@ -2155,13 +2227,6 @@ interface EdCodecApi {
 interface EdPrimsApi {
   install(w: unknown): void;
   setId(k: number): void;
-}
-/* pool.ts loaded without Ed (a Node worker thread): the parts the thread builds itself from. */
-interface EdPoolWorkerModule {
-  codecModule: (g: TPoolCodecRealm) => void;
-  workerPrims: (self: TPoolRealm) => void;
-  workerMain: (self: TPoolRealm, limits: EdPoolWorkerData['limits']) => void;
-  [field: string]: unknown;
 }
 
 /* ---------- display: model frames (display.ts) ---------- */
@@ -2185,6 +2250,9 @@ interface EdFace {
   underline?: boolean;
   strike?: boolean;
   box?: boolean;
+  /* GUI-only alternate backgrounds for selection and modeline transitions. */
+  selectionBase?: string;
+  focusOther?: string;
 }
 /* A segment of a row: TEXT takes W cells from column X in face F. cw: each character's width (gui.ts). */
 interface EdSegment {
@@ -2196,6 +2264,16 @@ interface EdSegment {
 }
 type EdCursorShape = 'box' | 'bar' | 'hbar' | 'half' | 'hollow';
 /* What display.ts hands the backend each redisplay: plain data, so it can go as JSON. */
+interface EdDisplayScroll {
+  bufferId: string;
+  version: number;
+  folds: number;
+  textX: number;
+  textW: number;
+  horizontal: number;
+  /* Visible text rows as (buffer line start, wrapped row index), in order. */
+  keys: [number, number][];
+}
 interface EdDisplayModel {
   cols: number;
   rows: number;
@@ -2211,7 +2289,8 @@ interface EdDisplayModel {
   ghosts: { x: number; y: number }[];
   /* other writers' cursors */
   presence: { x: number; y: number; label: string; color: string }[];
-  windows: { id: number; x: number; y: number; w: number; h: number; selected: boolean; buffer: string; start: number; lastLine: number }[];
+  windows: { id: number; x: number; y: number; w: number; h: number; selected: boolean; buffer: string; start: number; lastLine: number; scroll?: EdDisplayScroll }[];
+  scrollBlocked?: boolean;
 }
 /* An input event in cell terms, for Ed.display.input. */
 type EdDisplayEvent =
@@ -2339,6 +2418,8 @@ interface OrgApi extends EdModuleExports {
   /* the clock (a test sets it), dates as text, a date and a key read in the minibuffer */
   ORG: { now(): Date };
   strftime(format: string, d: Date): string;
+  /* org-read-date's reading of INPUT, from the day of BASE (now when absent); null for what is no date */
+  parseDate(input: string, base?: Date): { date: Date; time: string | null } | null;
   readDate(prompt: string, def?: string): Promise<{ date: Date; time: string | null }>;
   keyOf(prompt: string, keys: string[]): Promise<string>;
 }
@@ -2347,6 +2428,7 @@ interface OrgApi extends EdModuleExports {
 interface BrainApi {
   open(ref: string): Promise<EdBuffer | false>;
   noteTitled(title: string): Promise<string | null>;
+  saveNote(b: EdBuffer): Promise<false>;
 }
 /* vc.ts: the commit message buffer. Vc.message opens one; the promise gives the cleaned message, or null when
    it is aborted or its buffer killed. */
@@ -2617,7 +2699,20 @@ interface VcJjApi {
 
 /* __n: the natives the Rust shell gives (native/src/natives.rs). File calls throw with the system's
    message; reading a missing file gives null. */
+/* Values and operations crossing the native module bridge; V8 owns the opaque externals. */
+type EdModuleBridge = (...args:
+  | ['error' | 'intern', string]
+  | ['symbolName' | 'isNil' | 'car' | 'cdr' | 'getUser', SchemeValue]
+  | ['nil']
+  | ['cons', SchemeValue, SchemeValue]
+  | ['call', SchemeValue, SchemeValue[]]
+  | ['define', string, number, number, string, (args: SchemeValue[]) => SchemeValue]
+  | ['makeUser', unknown]
+) => unknown;
 interface EdNatives {
+  moduleSuffix(): string | null;
+  modulePath(path: string): string | null;
+  moduleLoad(canonical: string, bridge: EdModuleBridge): void;
   /* run an embedded source (native/js/NAME or a core file) */
   load(name: string): void;
   args(): string[];
@@ -2629,8 +2724,10 @@ interface EdNatives {
   readFile(path: string, max?: number): string | null;
   writeFile(path: string, text: string): void;
   appendFile(path: string, text: string): void;
-  /* mtime in milliseconds; nsec, its nanoseconds within the second, and ino tell versions apart (auto-revert) */
-  stat(path: string): { dir: boolean; size: number; mtime: number; mode: number; ino: number; nsec: number } | null;
+  /* mtime in milliseconds */
+  stat(path: string): { dir: boolean; size: number; mtime: number; mode: number } | null;
+  /* Opaque version of the file at PATH, used by auto-revert. */
+  fileStamp(path: string): string | null;
   realpath(path: string): string | null;
   readDir(path: string): [name: string, dir: boolean][];
   remove(path: string): void;
@@ -2643,6 +2740,9 @@ interface EdNatives {
   copyTree(src: string, dst: string): void;
   removeDir(path: string, recursive: boolean): void;
   readStdin(): string;
+  programStart(program: string, args: string[], input: string | null, timeoutMs: number): number;
+  programPoll(id: number): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status'] }) | null;
+  programCancel(id: number): void;
   ttyOpen(): boolean;
   ttyClose(): void;
   ttyWrite(s: string): void;
@@ -2656,15 +2756,19 @@ interface EdNatives {
   /* why remote socket id closed (ssh's last line), or null */
   sockError(id: number): string | null;
   sockClose(id: number): void;
-  /* edwinclient (the program under that name), and the edwind main.rs attached it to with the connection it
-     opened: null when main.ts is to answer first (--help, --version, a usage error) */
+  /* The executable is named edwinclient; the platform is Windows; an initial edwind connection, if attached. */
   client(): boolean;
+  windows(): boolean;
   edwind(): [address: string, id: number] | null;
   /* the window: its size and theme (null in a terminal), the model as JSON, an action, the clipboard */
   guiSize(): { cols: number; rows: number; theme?: 'light' | 'dark' } | null;
   guiDraw(json: string): void;
   guiAction(name: string, arg?: string): void;
   guiClipboard(): string | null;
+  workerCount(): number;
+  workerCreate(source: string, receive: (data: unknown, error?: string) => void): number | null;
+  workerPost(id: number, data: unknown, transfer?: unknown[]): void;
+  workerTerminate(id: number): void;
   /* child processes (native/src/proc.rs): ARGV run as it is, never through a shell, in a session of its own
      with only its three descriptors; output, error and exit reach __native.handlers.proc. procSpawn throws
      when it cannot run (no such program or directory, 64 already running). env changes the inherited
@@ -2672,14 +2776,14 @@ interface EdNatives {
      error it is killed; output that is not UTF-8 ends it with an error unless lossy; merge sends its error
      into its output. procWrite queues text for its input (false once that is closed); procKill signals its
      process group (false when it is not running) */
-  procSpawn(argv: string[], opts?: EdProcSpawnOptions): number;
-  procWrite(id: number, text: string): boolean;
-  procCloseStdin(id: number): void;
-  procKill(id: number, signal?: EdProcSignal): boolean;
-  procList(): { id: number; pid: number; argv: string[] }[];
+  procSpawn?(argv: string[], opts?: EdProcSpawnOptions): number;
+  procWrite?(id: number, text: string): boolean;
+  procCloseStdin?(id: number): void;
+  procKill?(id: number, signal?: EdProcSignal): boolean;
+  procList?(): { id: number; pid: number; argv: string[] }[];
   /* the desktop's opener (native/src/open.rs): xdg-open TARGET once it passes the checks, not waited for;
      null when it has started, else why not */
-  openExternal(target: string, confirmed?: boolean): string | null;
+  openExternal?(target: string, confirmed?: boolean): string | null;
   /* tree-sitter (native/src/syntax.rs), with the grammars of the package's bundle (nix/grammars.nix), each named
      as there (rust, python, c_sharp, ...), never by a path. synLoad loads NAME's grammar and gives its query
      kinds (highlights, injections, locals, tags); synParse parses TEXT with it and gives the tree's number (at
@@ -2689,15 +2793,15 @@ interface EdNatives {
      named nodes holding START..END, innermost first, two numbers each. Each throws
      why it cannot (no such grammar, a library that does not load, an ABI version tree-sitter does not read, a
      parse or query past 1 s) */
-  synLoad(name: string): string[];
-  synParse(name: string, text: string): number;
-  synQuery(tree: number, kind: string, start?: number, end?: number, matches?: boolean): { names: string[]; captures: number[]; matches?: number[] };
-  synNodes(tree: number, start: number, end?: number): number[];
-  synFree(tree: number): boolean;
+  synLoad?(name: string): string[];
+  synParse?(name: string, text: string): number;
+  synQuery?(tree: number, kind: string, start?: number, end?: number, matches?: boolean): { names: string[]; captures: number[]; matches?: number[] };
+  synNodes?(tree: number, start: number, end?: number): number[];
+  synFree?(tree: number): boolean;
   /* the tree's text changed, DEL code units at POS replaced by INS, and the tree parsed again from itself (an edit
      beside a surrogate pair's half is widened to the whole character); throws when the edit is not in the tree's
      text, or when the reparse fails, which frees the tree */
-  synEdit(tree: number, pos: number, del: number, ins: string): void;
+  synEdit?(tree: number, pos: number, del: number, ins: string): void;
 }
 type EdProcSignal = 'TERM' | 'KILL' | 'INT' | 'HUP' | 'QUIT' | 'STOP' | 'CONT' | 'USR1' | 'USR2';
 interface EdProcSpawnOptions {
@@ -2791,6 +2895,7 @@ interface EdGuiScreen {
 }
 interface EdGuiApi {
   screen(): EdGuiScreen;
+  installSettings(): void;
   handle(json: string, frame: EdFrame, on: { close(): void; drop(path: string): void }): void;
   keydown(ev: { key: unknown; code?: unknown; ctrlKey?: unknown; altKey?: unknown; shiftKey?: unknown; metaKey?: unknown; altGraph?: unknown }): EdKeyEvent;
   withWidths(m: EdDisplayModel): EdDisplayModel;
@@ -2832,7 +2937,7 @@ declare var EdPool: EdPoolApi;
 declare var EdCodec: EdCodecApi | null;
 declare var EdPrims: EdPrimsApi;
 declare var JOBS: Record<string, EdPoolJobFn>;
-declare var EdPoolWorker: EdPoolWorkerModule;
+declare var EdPoolWorker: object;   // server/worker.mts consumes it across the vm boundary
 /* complete.ts, stack.ts */
 declare var Complete: CompleteApi;
 declare var Yas: YasApi;
@@ -2867,124 +2972,3 @@ declare var EdBooted: 'loaded' | 'booted' | undefined;
 declare var EdBootAttach: boolean | undefined;
 declare var EdNativeFiles: string[] | undefined;
 
-/* ---------- types (erased) ---------- */
-type TPoolId = number | string;
-type TPoolVersions = Map<TPoolId, number>;
-interface TPoolLimits { SCHEME_TIMEOUT: number; MIRROR_BUDGET: number }
-/* the codec's trees: plain data, typed arrays, or a node tagged by $ */
-type TPoolEnc = boolean | number | string | bigint | ArrayBuffer | ArrayBufferView | TPoolNode;
-interface TPoolBufHandle { $: 'b'; id: TPoolId; name: string; pt: number; ver: number }
-interface TPoolList { $: 'l'; a: TPoolEnc[]; t?: TPoolEnc }
-type TPoolNode =
-  | { $: 'nil' } | { $: 'u' } | { $: 'eof' } | { $: 'y'; n: string } | { $: 'c'; c: number } | TPoolList
-  | { $: 'v'; a: TPoolEnc[] } | { $: 'h'; e: [TPoolEnc, TPoolEnc][] } | { $: 'r'; t: string; f: TPoolEnc[] }
-  | { $: 'vals'; a: TPoolEnc[] } | { $: 'rx'; s: string; f: string } | { $: 'e'; k: string; m: string; i: TPoolEnc[] }
-  | TPoolBufHandle | { $: 'p'; v: TPoolEnc } | { $: 'proc'; f: TPoolEnc };
-/* what encode reports: the buffers met, procedures to ship, record types met */
-interface TPoolCodecMeta {
-  buffers?: Set<EdBuffer>;
-  ship?: (p: SchemeProcedure) => TPoolEnc;
-  record?: (rt: SchemeRecordType) => void;
-}
-interface TPoolCodec {
-  encode(x: SchemeValue, meta?: TPoolCodecMeta): TPoolEnc;
-  /* a Scheme value, or a JS job's plain data as it came */
-  decode(x: unknown): SchemeValue;
-  hooks: { buffer: ((h: TPoolBufHandle) => SchemeValue) | null };
-}
-interface TPoolCodecRealm { Scheme?: SchemeApi | null; EdCodec?: TPoolCodec | null }
-/* a thread's global object: a page worker's self, or server/worker.mts's stand-in */
-interface TPoolRealm extends TPoolCodecRealm {
-  L?: LispApi | null;
-  EdPrims?: TPoolPrims;
-  JOBS: Record<string, EdPoolJobFn>;
-  Rope: RopeConstructor;
-  postMessage(m: TPoolFromWorker, transfer?: ArrayBufferLike[]): void;
-  importScripts(url: string | null): void;
-  onmessage: ((ev: { data: TPoolToWorker }) => void) | null;
-}
-interface TPoolPrims { install(w: TPoolWorkerState): void; setId(k: number): void }
-/* a thread's copy of a buffer (rope null once dropped) */
-interface TPoolMirror {
-  id: TPoolId; name: string; ver: number; pt: number; rope: Rope | null; lastUse: number; dead?: boolean;
-  __type: 'buffer';
-  __print(): string;
-}
-interface TPoolWorkerState {
-  mirrors: Map<TPoolId, TPoolMirror>;
-  state: Map<string, unknown>;
-  k: number;
-  cur: TPoolMirror | null;
-  req: number;
-  t0: number;
-  chars: number;
-  touch: (r: TPoolMirror) => void;
-  report: (x: SchemeValue) => void;
-  base?: Map<string, SchemeValue>;
-}
-/* an error as it crosses from a thread */
-interface TPoolWireError { kind: string; message: string; irritants?: TPoolEnc[]; obj?: TPoolEnc; stack?: string }
-type TPoolJobMsg =
-  | { t: 'run'; req: number; name: string; args: unknown; timeout: number }
-  | { t: 'map'; req: number; name: string; items: unknown[]; args: unknown; timeout: number }
-  | { t: 'eval'; req: number; prelude: TPoolEnc[]; form: TPoolEnc; cur: TPoolId | null; timeout: number; args?: undefined };
-type TPoolToWorker =
-  | { t: 'init'; k: number; size: number; broadcast: TPoolEnc[] }
-  | { t: 'reset'; id: TPoolId; name: string; ver: number; pt: number; text: string }
-  | { t: 'edits'; id: TPoolId; name?: string; ver: number; pt: number; ops: [pos: number, del: number, ins: string][] }
-  | { t: 'drop'; id: TPoolId }
-  | { t: 'define'; name: string; url: string | null }
-  | { t: 'broadcast'; form: TPoolEnc; req?: number }
-  | TPoolJobMsg;
-type TPoolFromWorker =
-  | { t: 'ready'; k: number; scheme: boolean; names: string[]; macros: string[] }
-  | { t: 'done'; req: number; val: unknown; versions: TPoolVersions; ms: number; evicted: TPoolId[] }
-  | { t: 'fail'; req: number; error: TPoolWireError; versions: TPoolVersions }
-  | { t: 'progress'; req: number; x: unknown }
-  | { t: 'out'; s: string }
-  | { t: 'msg'; s: string }
-  | { t: 'bdone'; req: number; ok: boolean }
-  | { t: 'defined'; name: string; url: string | null }
-  | { t: 'define-failed'; name: string; url: string | null; error: string };
-/* the Node host, when it makes the threads */
-type TPoolNodeHost = EdHost & { makeWorker(data: EdPoolWorkerData): EdPoolThread };
-/* a condition or a JS error a job failed with */
-interface TPoolErr extends Error { kind?: string; irritants?: SchemeValue[] }
-type TPoolStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
-interface TPoolPromise extends EdPoolPromise { versions?: TPoolVersions }
-interface TPoolJobDef { name: string; fn: EdPoolJobFn; src: string | null; depsSrc: string | null; localOnly: boolean }
-interface TPoolDef { value: unknown; enc: TPoolEnc | null; data?: boolean }
-interface TPoolSlot {
-  k: number; w: EdPoolThread | null; url: string | null; ready: boolean; scheme: boolean; busy: TPoolJob | null; gen: number;
-  /* the version of each buffer mirrored there, and the point and name last sent */
-  mirrors: Map<TPoolId, number>; meta: Map<TPoolId, { pt: number; name: string }>;
-  /* the definitions it holds ('g:' globals, 'm:' macros, 'r:' record types) by the value shipped */
-  have: Map<string, unknown>;
-  names: Set<string> | null; macros: Set<string> | null;
-  lastUse: number; crashes: number[]; dead: boolean; retired: boolean; bootFails: number; withScheme: boolean;
-}
-interface TPoolJob {
-  req: number; kind: 'run' | 'map' | 'eval'; priority: number; worker: number | undefined; affinity: unknown;
-  timeout: number | undefined; tag: string | undefined; transfer: ArrayBufferLike[] | undefined; onProgress: ((v: unknown) => void) | undefined;
-  buffers: Set<EdBuffer>; status: 'queued' | 'running' | 'done' | 'failed'; slot: TPoolSlot | null; gen: number; timer: number;
-  versions: TPoolVersions | null; future: unknown | null; parent: unknown | null;
-  cbs: { onDone?: (v: unknown, versions: TPoolVersions) => void; onFail?: (e: TPoolErr) => void } | null;
-  added: string[] | null; name: string | null; args: unknown; items: unknown[] | null; form: TPoolEnc | null;
-  defs: Map<string, TPoolDef> | null; cur: TPoolId | null; convert: ((names: Set<string> | null) => void) | null; localFn: (() => SchemeValue) | null;
-  promise: TPoolPromise; res: (v: unknown) => void; rej: (e: unknown) => void; parts?: TPoolJob[];
-}
-interface TPoolHandler { onValue?: SchemeValue; onError?: SchemeValue; onFinally?: SchemeValue }
-/* compile-time references, as Scheme.scanClosure collects them */
-type TPoolLookup = { macro: SchemeMacro; at: SchemeScope; index?: undefined } | { macro?: undefined; depth: number; index: number; at: SchemeScope };
-interface TPoolScan { scopes: Set<SchemeScope>; refs: [SchemeSym | SchemeAlias, TPoolLookup | null][]; macros: [SchemeValue, TPoolLookup | null][] }
-interface TPoolConverter {
-  defs: Map<string, TPoolDef>;
-  encode: (v: SchemeValue) => TPoolEnc;
-  global: (name: string) => void;
-  proc: (p: SchemeProcedure) => TPoolEnc;
-  walk: (datum: SchemeValue) => void;
-  addDef: (key: string, value: unknown, enc: TPoolEnc, data?: boolean) => void;
-}
-/* the word index of a text */
-interface TPoolWordIndex { n: number; words: string; lower: string; off: Int32Array; loff: Int32Array }
-interface TPoolGrepHit { target: EdBuffer | string | { id: TPoolId; from: number; to: number }; hits: Int32Array; truncated: boolean }

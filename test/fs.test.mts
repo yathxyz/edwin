@@ -140,6 +140,26 @@ test('fs-copy: files, links as links, whole directories; into a directory; never
   assert.equal((await call('fs-copy', { src: '~/cp/a.md', dst: '~/cp/unsaved.md' })).code, 'bad_request');
 });
 
+test('fs-copy: serves a second command before an ordinary recursive copy finishes', async () => {
+  const src = at('many-files'), dst = at('many-copies'), count = 256;
+  fs.mkdirSync(src);
+  for (let i = 0; i < count; i++) fs.writeFileSync(path.join(src, String(i)), String(i));
+
+  // Dispatch in wire order. Sample the destination *inside the daemon*, not after its
+  // promises publish their replies: even a wholly synchronous copy returns a promise.
+  const copy = c.newRid(), probe = c.newRid();
+  c.sock.write([
+    { t: 'call', cmd: 'fs-copy', rid: copy, args: [{ src, dst }] },
+    { t: 'call', cmd: 'fs-list', rid: probe, args: [{ dir: dst }] },
+  ].map(m => JSON.stringify(m) + '\n').join(''));
+  const seen = await c.next(m => m.rid === probe);
+  const done = await c.next(m => m.rid === copy);
+  assert.equal(done.t, 'result', JSON.stringify(done));
+  assert.equal(fs.readdirSync(dst).length, count);
+  if (seen.t === 'error') assert.match(seen.msg, /ENOENT|no such file/i);
+  else assert.ok(seen.value.entries.length < count, 'the daemon could not inspect the destination until every file was copied');
+});
+
 test('fs-copy refuses a source in a refused path, a tree that holds one, and every destination a rename would refuse', async () => {
   for (const s of ['~/.ssh/authorized_keys', '~/sshlink/authorized_keys', '~/.ssh', '~/.config', '~/.local/share']) { await refused('fs-copy', { src: s, dst: '~/cp-taken' }, s); assert.equal(fs.existsSync(at('cp-taken')), false, s); }
   const src = put('cp2/k.md');
