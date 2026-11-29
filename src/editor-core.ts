@@ -265,14 +265,16 @@ function selectWindow(w: EdWindow | null | undefined, keepPoint?: boolean) {
   if (!w || w.previewOnly) return;
   requireWindow(w);
   if (w === E.sel) { E.current = E.mini ? E.minibuf : w.buffer; return; }
-  if (E.sel && E.sel.buffer) { E.sel.pt = E.sel.buffer.pt; }
+  if (E.sel && E.sel.buffer) { E.sel.pt = E.sel.buffer.pt; globalThis.EdCursors?.park(E.sel); }
   E.sel = w;
   if (!keepPoint && w.buffer) w.buffer.pt = Math.min(w.pt, w.buffer.rope.length);
+  globalThis.EdCursors?.activate(w);
   E.current = E.mini ? E.minibuf : w.buffer; E.restoreScroll = true;
 }
 function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
   w = w || E.sel!;
   if (w.buffer && w.buffer !== b) {
+    globalThis.EdCursors?.discard(w);
     w.prev = [w.buffer, ...w.prev.filter(x => x !== w.buffer)].slice(0, 20);
     w.buffer.lastStart = w.start; w.start = b.lastStart || 0;
   }
@@ -280,6 +282,7 @@ function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
   if (i > 0) { E.buffers.splice(i, 1); E.buffers.unshift(b); }
   w.buffer = b; w.pt = b.pt;
   if (w === E.sel) {
+    globalThis.EdCursors?.activate(w);
     E.current = E.mini ? E.minibuf : b; E.restoreScroll = true;
     const history = FS().tab.buffers;
     if (history[0] !== b) {
@@ -318,6 +321,7 @@ function deleteWindow(w: EdWindow | null) {
   requireWindow(w);
   if (windowList().length === 1) signal('user-error', 'Attempt to delete the sole window');
   saveWinConfig();
+  globalThis.EdCursors?.discard(w);
   const p = w.parent!;
   p.children.splice(p.children.indexOf(w), 1);
   if (p.children.length === 1) replaceNode(p, p.children[0]);
@@ -330,7 +334,10 @@ function deleteOtherWindows(w: EdWindow | null) {
   requireWindow(w);
   if (windowList().length === 1) return;
   saveWinConfig();
-  for (const x of windowList()) if (x !== w && x.el && x.el.parentNode) x.el.parentNode.removeChild(x.el);
+  for (const x of windowList()) if (x !== w) {
+    globalThis.EdCursors?.discard(x);
+    if (x.el && x.el.parentNode) x.el.parentNode.removeChild(x.el);
+  }
   w.parent = null; E.root = w; selectWindow(w);
 }
 function winConfig() {
@@ -339,7 +346,10 @@ function winConfig() {
   return snap(E.root!);
 }
 function restoreWinConfig(cfg: EcWinConfig) {
-  for (const x of windowList()) if (x.el && x.el.parentNode) x.el.parentNode.removeChild(x.el);
+  for (const x of windowList()) {
+    globalThis.EdCursors?.discard(x);
+    if (x.el && x.el.parentNode) x.el.parentNode.removeChild(x.el);
+  }
   let sel: EdWindow | null = null;
   const build = (c: EcWinConfig): EdWindowNode => {
     if (c.dir) return new Split(c.dir, c.children.map(build));
@@ -398,7 +408,13 @@ class Frame extends FrameState {
   /* Show B in the frame's selected window. */
   showBuffer<T extends EdBuffer | string>(b: T): T { withFrame(this, () => setWindowBuffer(toBuffer(b)!, this.sel)); if (E.frame === this) E.current = this.mini ? this.minibuf : this.sel!.buffer; scheduleRender(); return b; }
   point(): number { return E.frame === this ? this.sel!.buffer.pt : this.sel!.pt; }
-  setPoint(p: number) { const b = this.sel!.buffer; p = Math.max(0, Math.min(b.rope.length, p)); if (E.frame === this) b.pt = p; this.sel!.pt = p; scheduleRender(); return p; }
+  setPoint(p: number) {
+    const w = this.sel!, b = w.buffer;
+    p = Math.max(0, Math.min(b.rope.length, p));
+    if (E.frame === this) b.pt = p;
+    w.pt = p; globalThis.EdCursors?.pointMoved(w, p);
+    scheduleRender(); return p;
+  }
   /* Pixels from the top of the frame's element to the top of the drawn line holding POS, or null (R9.12). */
   lineTop(pos: number) {
     const w = this.sel; if (!w || !w.view) return null;
@@ -492,16 +508,19 @@ function selectFrame(f: EdFrame) {
   if (!(f instanceof Frame) || !E.frames.includes(f)) signal('wrong-type-argument', 'not a live frame', f);
   if (E.frame === f) return f;
   const old = E.frame || E.implicit;
-  if (old.sel && old.sel.buffer) old.sel.pt = old.sel.buffer.pt;
+  if (old.sel && old.sel.buffer) { old.sel.pt = old.sel.buffer.pt; globalThis.EdCursors?.park(old.sel); }
   E.frame = f;
   Ed.tabs?.frameSelected(old, f);
   wakeUp();
   if (f.sel && f.sel.buffer) { const b = f.sel.buffer; b.pt = Math.min(f.sel.pt, b.rope.length); E.current = f.mini ? f.minibuf : b; }
+  globalThis.EdCursors?.activate(f.sel);
   return f;
 }
 function deleteFrame(f: EdFrame) {
   const i = E.frames.indexOf(f); if (i < 0) return false;
   E.frames.splice(i, 1);
+  for (const tab of f.tabs) for (const w of leaves(tab.wroot)) globalThis.EdCursors?.discard(w);
+  for (const { tab } of f.closedTabs) for (const w of leaves(tab.wroot)) globalThis.EdCursors?.discard(w);
   for (const w of leaves(f.wroot)) if (w.view && sizeWatch) sizeWatch.unobserve(w.view);
   if (f.mini) { f.mini.action = undefined; f.mini.done = { quit: true }; wakeUp(); }
   for (const [el, type, fn, o] of f.listeners) el.removeEventListener(type, fn, o);
@@ -511,7 +530,11 @@ function deleteFrame(f: EdFrame) {
     E.frame = null;
     const next = E.frames[0] || null;
     if (next) selectFrame(next);
-    else { const s = E.implicit.sel; if (s && s.buffer) E.current = E.implicit.mini ? E.implicit.minibuf : s.buffer; }
+    else {
+      const s = E.implicit.sel;
+      if (s && s.buffer) E.current = E.implicit.mini ? E.implicit.minibuf : s.buffer;
+      globalThis.EdCursors?.activate(s);
+    }
   }
   if (!E.frames.length) E.headless = true;
   Ed.tabs?.collectGenerated();
@@ -523,6 +546,8 @@ function deleteFrame(f: EdFrame) {
 const frameListeners: ((ev: EdFrameEvent) => void)[] = [];
 function onFrameEvent(fn: (ev: EdFrameEvent) => void) { frameListeners.push(fn); return () => { const i = frameListeners.indexOf(fn); if (i >= 0) frameListeners.splice(i, 1); }; }
 function frameEvent(type: string, frame: EdFrame | null, buffer?: EdBuffer | null) {
+  if (type === 'point' && frame === E.frame && frame?.sel)
+    globalThis.EdCursors?.pointMoved(frame.sel, frame.sel.buffer.pt);
   if (!frameListeners.length) return;
   const ev = { type, frame, buffer: buffer || (frame && frame.sel ? frame.sel.buffer : null) };
   for (const fn of frameListeners.slice()) { try { fn(ev); } catch (e) { console.error(e); } }
@@ -841,6 +866,7 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
   });
   if (whole !== undefined && b.rope.length === whole.length) b.rope.flat = whole;
   if (out.length) {
+    globalThis.EdCursors?.edited(b, out);
     if (hooks.applied) hooks.applied(b, out, eff);
     for (const f of E.frames) if (f.sel && leaves(f.wroot).some(w => w.buffer === b)) frameEvent('edited', f, b);
     scheduleRender();
@@ -870,6 +896,7 @@ function resetLocalText(b: EdBuffer, rope: Rope) {
   clearEditLog(b); clearUndo(b);
   b.pt = Math.min(b.pt, rope.length);
   for (const m of b.markers) if (m.pos !== null) m.pos = Math.min(m.pos, rope.length);
+  globalThis.EdCursors?.edited(b);
   if (b.folds?.length) { b.folds = []; b._ownerFolds = undefined; b._foldVer = (b._foldVer || 0) + 1; }
   hooks.edited?.(b, null);
   scheduleRender();
@@ -1334,10 +1361,15 @@ const MINI_RESUME = '\u0000minibuffer-ready';
 function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
 function feedKey(k: string) { queue.push({ k, real: true }); wakeUp(); }
 /* Push keys in front of the queue. Replayed keys are not recorded into keyboard macros. */
-function unreadKeys(keys: string[], real = false) { queue.unshift(...keys.map(k => ({ k, real, noRecord: real }))); wakeUp(); }
+function unreadKeys(keys: string[], real = false) {
+  if (globalThis.EdCursors?.secondary()) return;
+  queue.unshift(...keys.map(k => ({ k, real, noRecord: real }))); wakeUp();
+}
 function pushSentinel(keys: string[]) { queue.unshift(...keys.map(k => ({ k, real: false })), { k: SENTINEL, real: false }); wakeUp(); }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
 async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini }) {
+  const replay = globalThis.EdCursors?.read();
+  if (replay !== undefined) return replay;
   const m = opts?.mini;
   for (;;) {
     const sentinel = queue[0]?.k === SENTINEL;
@@ -1348,6 +1380,7 @@ async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini }) {
       if (it.k === SENTINEL && !(opts && opts.sentinel)) { queue.unshift(it); quietQuit(); }
       E.lastKeyReal = it.real;
       if (it.k !== SENTINEL && !it.noRecord && hooks.recordKey) hooks.recordKey(it);
+      if (it.k !== SENTINEL) globalThis.EdCursors?.record(it.k);
       return it.k;
     }
     render();
@@ -1366,6 +1399,9 @@ function whenIdle() { return new Promise<void>(r => { if (E.idle && !queue.lengt
 const miniPrefix = (m: EdMini, text: string) => (m.opts.boundary ? text.slice(0, m.opts.boundary(text)) : '');
 const miniIndex0 = (opts: EdMiniOpts, text: string) => (opts.noIndex || (opts.boundary && opts.boundary(text) >= text.length) ? -1 : 0);
 async function readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts) {
+  const cursors = globalThis.EdCursors, operator = E.current.evilState === 'operator';
+  if (cursors?.secondary()) return operator ? cursors.readPrompt() : quietQuit();
+  if (!operator) cursors?.single();
   opts = opts || {};
   if (E.mini) signal('error', 'Command attempted to use minibuffer while in minibuffer');
   const owner = FS(), mb = owner.minibuf, win = owner.sel;
@@ -1405,6 +1441,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
     if (hooks.miniExit) hooks.miniExit(m);
   }
   if (m.done.quit) L.quit(false);
+  if (operator) cursors?.recordPrompt(m.done.value);
   return m.done.value;
 }
 /* Minibuffer histories, one per completer kind as in Emacs (M-x, buffers, files...); the others share
@@ -1718,7 +1755,10 @@ async function callInteractivelySafe(cmd: SchemeValue) { try { return await call
 
 /* ---------- undo: the log describes edits; the tree describes how to reach retained states ---------- */
 const snap = (b: EdBuffer): EdSnap => ({ ver: b.ver, pt: b.pt, mark: b.mark, modified: b.modified });
-type LocalEdge = { mark: number | null; modified: boolean; ops: EdLogEntry[] | null };
+type LocalEdge = {
+  mark: number | null; modified: boolean; ops: EdLogEntry[] | null;
+  cursors?: { before: EdCursorSnapshot; after: EdCursorSnapshot };
+};
 type LocalHistory = {
   tree: UndoTree<LocalEdge> | null; ver: number; typeRun: number;
   saved: number | null; savedVer: number;
@@ -1732,7 +1772,9 @@ function historyAt(b: Buffer, base: EdSnap) {
   if (!h || h.ver !== base.ver) {
     h = b._history = { tree: null, ver: base.ver, typeRun: 0, saved: null, savedVer: h?.savedVer ?? -1 };
   }
-  h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified, ops: null }, e => { e.ops = null; });
+  h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified, ops: null }, e => {
+    e.ops = null; e.cursors = undefined;
+  });
   return h;
 }
 function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean) {
@@ -1753,7 +1795,9 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean) {
     node.data.mark = before.mark;
     node.data.modified = before.modified;
     ops = [];
-    tree.append({ mark: b.mark, modified: b.modified, ops });
+    const after = before.cursors && globalThis.EdCursors?.snapshot(b, before.cursors.window);
+    tree.append({ mark: b.mark, modified: b.modified, ops,
+      cursors: before.cursors && after ? { before: before.cursors, after } : undefined });
   }
   let units = 0;
   for (let i = last - n; i < last; i++) { const e = b.log[i]; ops.push(e); units += e.del.length + e.ins.length; }
@@ -1835,6 +1879,9 @@ function checkoutLocal(b: EdBuffer, id: number) {
   b.pt = Math.min(point, r.length);
   b.mark = to.data.mark === null ? null : Math.min(to.data.mark, r.length);
   for (const m of b.markers) if (m.pos !== null && m.pos > r.length) m.pos = r.length;
+  const cursors = down.at(-1)?.data.cursors?.after ?? (!down.length ? up.at(-1)?.data.cursors?.before : undefined);
+  if (cursors) globalThis.EdCursors?.restore(b, cursors);
+  globalThis.EdCursors?.edited(b);
   E.noUndo = true;
   if (hadOwnerFolds) scheduleRender();
 }
@@ -1868,7 +1915,7 @@ function finishUndo(b: EdBuffer, before: EdSnap) {
   b.pendingUndo = null;
   if (changedSince(b, base.ver)) {
     const self = intern('self-insert-command');
-    recordUndo(b, base, !inSession && E.thisCommand === self && E.lastCommand === self);
+    recordUndo(b, base, !base.cursors && !inSession && E.thisCommand === self && E.lastCommand === self);
   } else advanceNeutralHistory(b, base);
 }
 globalThis.EdHistory = {
@@ -1892,6 +1939,7 @@ async function runCommand(def: SchemeValue, keys?: string) {
   if (!E.mini && E.depth === 0) E.echo = '';
   E.miniFlash = '';
   const b = E.current, before = snap(b), wasActive = b.markActive, pin = b.pin;
+  before.cursors = globalThis.EdCursors?.snapshot(b);
   if (before.ver < b.pin) b.pin = before.ver;
   E.keepPrefix = false; E.keepMark = false; E.noUndo = false;
   if (E.depth === 0) L.S.resetStack();
@@ -1899,9 +1947,13 @@ async function runCommand(def: SchemeValue, keys?: string) {
   try { L.resetOps(); L.runHook('pre-command-hook'); } catch (e) { reportError(e); }
   const layout = windowLayout();
   let failed = false;
-  try { await callInteractivelySafe(def); }
+  try {
+    const cursors = globalThis.EdCursors, invoke = () => callInteractivelySafe(def);
+    if (cursors) await cursors.run(def, b, invoke); else await invoke();
+  }
   catch (e) { failed = true; reportError(e); flushReplay(); }
   finally {
+    if (b.shared && before.cursors) hooks.finishCursorUndo?.(b, before);
     finishUndo(b, before);
     b.pin = pin;
     if (!E.keepMark && wasActive && !b.visual && changedSince(b, before.ver)) b.markActive = false;
@@ -1952,6 +2004,7 @@ async function dispatch(k: string) {
         if (!E.mini && /^[CM]-|^ESC/.test(seq)) E.echo = seq + '-';
         const k2 = await nextKey();
         if (k2 === 'ESC' || k2 === 'C-g') {
+          if (!E.mini && k2 === 'C-g') globalThis.EdCursors?.cancel();
           E.pendingKeys = ''; E.echo = k2 === 'C-g' ? 'Quit' : '';
           E.prefixArg = null; if (hooks.undefinedKey) hooks.undefinedKey(seq);
           return;

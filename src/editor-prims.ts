@@ -311,7 +311,7 @@ CMD('exchange-point-and-mark', '', '', 'Put the mark where point is and point wh
   const b = cur(); if (b.mark === null) signal('user-error', 'No mark set in this buffer');
   [b.pt, b.mark] = [b.mark!, b.pt]; b.markActive = true; E.keepMark = true; return false;
 });
-function toClipboard(s: string) { host.setClipboard(s); }
+function toClipboard(s: string) { if (!globalThis.EdCursors?.secondary()) host.setClipboard(s); }
 D('kill-new', 'STRING', 'Make STRING the latest kill.', ([s]) => { E.killRing.unshift(str(s)); if (E.killRing.length > 60) E.killRing.pop(); E.killIdx = 0; toClipboard(s as string); return false; });
 D('kill-append', 'STRING BEFORE-P', 'Append STRING to the latest kill (prepend if BEFORE-P).', ([s, before]) => {
   if (!E.killRing.length) E.killRing.unshift('');

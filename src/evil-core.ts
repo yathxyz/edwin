@@ -127,7 +127,7 @@ D('evil-global-set-key', 'STATE KEY DEF', 'Bind KEY to DEF in the global keymap 
 D('evil-state-keymap', 'STATE', 'The global keymap of STATE.', ([s]: SchemeValue[]) => stateTargets(s, false)[0]);
 
 /* ---------- registers ---------- */
-const clip = (s: string) => Ed.host.setClipboard(s);
+const clip = (s: string) => { if (!globalThis.EdCursors?.secondary()) Ed.host.setClipboard(s); };
 function regKey(r: SchemeValue) { return r === null || L.absent(r) ? '"' : (chr(r) ?? String(r)); }
 function regGet(r?: SchemeValue): EdRegister | null {
   const c = regKey(r), b = cur();

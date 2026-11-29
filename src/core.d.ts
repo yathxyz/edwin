@@ -1920,7 +1920,8 @@ interface EdOTApi {
   hash(text: EdText): number;
   splitsPair(text: EdText, pos: number): boolean;
   undoOps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText): { op: EdTextOperation; partial: boolean };
-  undoSteps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText, first: number, sliced?: boolean): Generator<void, { op: EdTextOperation; partial: boolean }>;
+  undoSteps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText, first: number, sliced?: boolean,
+    rebased?: (batches: EdOTBatch[]) => void): Generator<void, { op: EdTextOperation; partial: boolean }>;
   textBefore(text: EdText, batches: EdOTBatch[]): string;
   Op(): EdTextOperation;
   retain(o: EdTextOperation, n: number): EdTextOperation;

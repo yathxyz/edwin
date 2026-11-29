@@ -343,7 +343,8 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
 /* The undo of GROUP ({cid, g}) given HISTORY, the sequential batches [{ver, ops, cid, undo}] from the
    group's first batch to the newest one, and TEXT, the text after them: {op, partial} with op the operation
    on TEXT that undoes the group through everything sequenced after it (R6.17, R6.19). */
-function* undoSteps(group: OTGroup, history: EdOTBatch[], text: EdText, first: number, sliced = true): Generator<void, OTUndo> {
+function* undoSteps(group: OTGroup, history: EdOTBatch[], text: EdText, first: number, sliced = true,
+                    rebased?: (batches: EdOTBatch[]) => void): Generator<void, OTUndo> {
   let before = String(text);
   for (let i = history.length - 1; i >= first; i--) {
     if (sliced) yield;
@@ -351,6 +352,7 @@ function* undoSteps(group: OTGroup, history: EdOTBatch[], text: EdText, first: n
     before = sliced && ops.length > UNDO_OP_CHUNK ? yield* undoApply(before, ops, true) : apply(before, invert(ops));
   }
   const r = yield* reduceSeq(history, before, group, first, sliced);
+  rebased?.(r.out);
   return { op: r.pending, partial: r.partial };
 }
 function undoOps(group: OTGroup, history: EdOTBatch[], text: EdText) {
