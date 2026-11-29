@@ -104,6 +104,25 @@ key-to-edit was 0.82 ms before and 0.71 ms after (max 5.36 / 6.53 ms). Median wa
 time for all four 4.85 M-code-unit buffers was 632 / 642 ms. This is a retention
 check, not evidence of a lexer speedup: main already used a worker for this path.
 
+### Editor workload: native first open and project palette
+
+`python3 tools/native-files-latency.py BEFORE AFTER` used an i5-13500 on Linux, Xvfb and
+lavapipe, comparing `4a349dce8e` to the job branch. The paired fixture has a 16 MiB
+mixed-width UTF-8 file with a BOM and CRLF, and 4,097 project files in 577 directories.
+One sample per case; `EDWIN_GUI_LATENCY_LOG` measures key arrival to first present.
+The harness also times dispatch to first present and confirms the requested file opens.
+
+| Workload | Key arrival to present, before → after | Dispatch to present, before → after |
+| --- | ---: | ---: |
+| First open, 16 MiB | 119.3 → 4.8 ms | 122.4 → 9.9 ms |
+| First project palette | 53.0 → 16.4 ms | 58.5 → 20.1 ms |
+| Repeated project palette | 37.0 → 14.9 ms | 42.2 → 20.4 ms |
+
+The large file became the selected buffer at 125.6 → 147.4 ms: first paint became
+responsive, not full load faster. The palette measurements are time to paint the picker,
+not time until every path has arrived. The same run selected a deep indexed file from
+both palette invocations.
+
 ### Editor workload: fuzzy picker ranking
 
 `node test/fuzzy-bench.mts` uses one Node worker and 100,000 synthetic paths. The first query

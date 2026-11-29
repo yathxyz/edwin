@@ -76,7 +76,11 @@ def run(binary, root, state, display):
                 xdo('key', '--delay', '0', *names)
 
             def title(name):
-                until(lambda: name in xdo('getwindowname', win), check)
+                try:
+                    until(lambda: name in xdo('getwindowname', win), check)
+                except RuntimeError as error:
+                    raise RuntimeError(f'Expected window title {name!r}, got {xdo("getwindowname", win)!r}\n'
+                                       + (state / 'stderr').read_text()) from error
 
             def measure(name, keys):
                 time.sleep(.1)
@@ -89,7 +93,7 @@ def run(binary, root, state, display):
                 return started
 
             xdo('type', ':e big.txt')
-            began = measure('large file, first open', ('Return', 'j'))
+            began = measure('large file, first open', ('Return',))
             title('big.txt')
             print(f'  visiting buffer selected after {(time.monotonic() - began) * 1000:.1f} ms', flush=True)
             for name in ('large tree, first palette', 'large tree, repeated palette'):
