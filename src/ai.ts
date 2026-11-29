@@ -63,7 +63,8 @@ type AIAnthropicEvent = {
 type AIAnthropicAnswer = { type: string; error?: AIErrorBody; stop_reason: string | null; usage?: unknown; content?: { type: string; text?: string; id?: string; name?: string; input?: unknown }[] };
 type AIAnthropicBlock = { type: string; id?: string; name?: string; text?: string; json?: string };
 type AIRegion = { readonly s: number; readonly e: number; set(text: string): void; reset(pos: number): void; release(): void };
-type AIRewrite = { b: EdBuffer; s: number; e: number; text: string; tail: number };
+type AIRewriteTarget = { b: EdBuffer; ver: number; s: number; e: number };
+type AIRewrite = AIRewriteTarget & { text: string; tail: number };
 type AIChatTurn = { role: 'user' | 'assistant'; label?: string; lines: string[] };
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, EC = globalThis.EvilCore;
 const { intern, signal, truthy, listOf, arr, NIL, Sym } = L;
@@ -667,7 +668,7 @@ const labelFor = (b: AIBackend, model: string) => b.kind === 'claude' ? 'Claude'
 /* The registry is the source of truth for one active request per buffer and explicit abort. */
 const runningAnswers = () => Ed.jobs.list().filter(job => job.kind === 'ai' && job.state === 'running');
 type SendOptions = Parameters<typeof send>[1];
-function startAnswer(b: EdBuffer, req: AIRequest, position: (() => number) | null, release: () => void,
+function startAnswer(b: EdBuffer, req: AIRequest, position: (() => number) | null, release: (() => void) | null,
     work: (stream: (opts: Omit<SendOptions, 'signal'>) => Promise<AISendResult>, ctx: EdJobContext) => Promise<AISendResult>) {
   const job = Ed.jobs.start({
     name: 'gptel', owner: b, kind: 'ai', quiet: true, placeholder: position ? { buffer: b, position } : undefined,
@@ -695,7 +696,7 @@ function startAnswer(b: EdBuffer, req: AIRequest, position: (() => number) | nul
       },
     }), ctx);
   });
-  void job.promise.then(release, e => { release(); if (alive(b)) fail(e, job.state === 'cancelled'); });
+  void job.promise.then(release, e => { release?.(); if (alive(b)) fail(e, job.state === 'cancelled'); });
 }
 const alive = (b: EdBuffer) => E.buffers.includes(b);
 /* A growing answer region [s, e) that follows the user's other edits through a temp marker. SET edits
@@ -835,35 +836,40 @@ function sendOneShot(b: EdBuffer) {
   });
 }
 let rewrite: AIRewrite | null = null;
-function sendRewrite(b: EdBuffer, s: number, e: number, instruction: string) {
+function checkRewriteTarget({ b, ver }: AIRewriteTarget) {
+  if (!alive(b) || b.ver !== ver) signal('user-error', 'gptel: rewrite discarded because the buffer changed or was closed');
+}
+function sendRewrite(target: AIRewriteTarget, instruction: string) {
+  checkRewriteTarget(target);
+  const { b, s, e } = target;
   busy(b);
   const text = b.rope.slice(s, e);
   const preset = presetNamed(String(L.get('gptel-preset')));
   const req = buildRequest(preset, [
     { role: 'system', content: 'You rewrite text. Reply with only the rewritten text: no commentary, no quotes, no code fence.' },
     { role: 'user', content: `Instruction: ${instruction}\n\nText:\n${text}` }], { tools: [] });
-  const reg = region(b, s, e); // markers only: the region text stays until confirmed
-  startAnswer(b, req, null, reg.release, async (stream, ctx) => {
+  startAnswer(b, req, null, null, async (stream, ctx) => {
     const res = await stream({ onText() {} });
     ctx.throwIfCancelled();
-    if (alive(b)) {
-      /* The region's own trailing whitespace stays (a linewise selection ends with its newline). */
-      const tail = /\s*$/.exec(text)![0];
-      rewrite = { b, s: reg.s, e: reg.e, text: res.text.replace(/\s+$/, '') + tail, tail: tail.length };
-      Ed.message(describe(res));
-      feedAtTopLevel('gptel-rewrite-apply');
-    }
+    checkRewriteTarget(target);
+    /* The region's own trailing whitespace stays (a linewise selection ends with its newline). */
+    const tail = /\s*$/.exec(text)![0];
+    rewrite = { ...target, text: res.text.replace(/\s+$/, '') + tail, tail: tail.length };
+    Ed.message(describe(res));
+    feedAtTopLevel('gptel-rewrite-apply');
     return res;
   });
 }
 CMD('gptel-rewrite-apply', async () => {
   const r = rewrite; rewrite = null;
-  if (!r || !alive(r.b)) return [false];
+  if (!r) return [false];
+  checkRewriteTarget(r);
   const shown = r.text.trim(), preview = shown.replace(/\s+/g, ' ').slice(0, 50);
   return [(await Ed.readMini(`Replace region with "${preview}${shown.length > 50 ? '...' : ''}"? (y or n) `, '')).trim(), r];
 }, '', 'Apply a finished rewrite after confirmation (used by gptel-rewrite; not for M-x).', ([ans, r]: [SchemeValue, AIRewrite | null | undefined]) => {
   if (!r || !/^y/i.test(String(ans || ''))) { if (r) Ed.message('gptel: rewrite discarded'); return false; }
-  Ed.replaceText(r.b, r.s, r.e, r.text); r.b.pt = r.s + r.text.length - (r.tail || 0); r.b.markActive = false;
+  checkRewriteTarget(r);
+  Ed.replaceText(r.b, r.s, r.e, r.text); r.b.pt = r.s + r.text.length - r.tail; r.b.markActive = false;
   Ed.message('gptel: region rewritten'); return false;
 });
 
@@ -984,13 +990,14 @@ const menuTitle = () => `gptel [${L.get('gptel-preset')} | ${L.get('gptel-backen
 CMD('gptel-preset-menu', async () => [await pickMenu(menuTitle(), PRESET_MENU)], 'COMMAND', 'Chat, preset, backend, model and key picks (SPC g l).', ([c]: SchemeValue[]) => c ? Ed.callInteractively(intern(String(c))) : false);
 CMD('gptel-menu', async () => [await pickMenu(menuTitle(), MAIN_MENU)], 'COMMAND', 'Send, rewrite, abort and settings (SPC g L).', ([c]: SchemeValue[]) => c ? Ed.callInteractively(intern(String(c))) : false);
 CMD('gptel-rewrite', async () => {
-  const b = cur();
+  const b = cur(), ver = b.ver;
   const r = takeRegion(b);
   if (!r) signal('user-error', 'gptel-rewrite needs a region');
-  return [r![0], r![1], await Ed.readMini('Rewrite instruction: ', '')];
-}, 'START END INSTRUCTION', 'Ask the model to rewrite the region per INSTRUCTION; the result replaces it after confirmation.', ([s, e, ins]: [number, number, SchemeValue]) => {
-  const b = cur();
-  sendRewrite(b, s, e, str(ins)); return false;
+  const [s, e] = r!, target: AIRewriteTarget = { b, ver, s, e };
+  return [s, e, await Ed.readMini('Rewrite instruction: ', ''), target];
+}, 'START END INSTRUCTION', 'Ask the model to rewrite the region per INSTRUCTION; the result replaces it after confirmation.', ([s, e, ins, target]: [number, number, SchemeValue, AIRewriteTarget?]) => {
+  if (!target) { const b = cur(); target = { b, ver: b.ver, s, e }; }
+  sendRewrite(target, str(ins)); return false;
 });
 
 /* ---------- the Scheme constructors (see ai.scm for the documentation) ---------- */

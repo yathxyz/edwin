@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { startEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
 
-type Globals = typeof globalThis & { EvilCore: Edwin };
+type Globals = typeof globalThis & { EvilCore: Edwin; EdPool: Edwin; EdAI: Edwin };
 declare const document: unknown, window: unknown;
 
 const ed = await startEdwin();
@@ -171,6 +171,124 @@ test('ex commands: substitute, global and sort', async () => {
   await ed.type(':sort\n'); assert.equal(ed.text(), 'Pear\naPPle\nfig');
   await ed.type(':%s/^/x/\n:sort!\n'); assert.equal(ed.text(), 'xfig\nxaPPle\nxPear');
   await ed.type(':g/fig/d\n'); assert.ok(!ed.text().includes('fig'));
+});
+
+test('threaded ranged substitute commits only on its original revision', async t => {
+  const { EdPool: pool, EvilCore: evil } = globalThis as Globals;
+  assert.equal(pool.ok, true);
+  const original = 'hit header\nhit ' + 'x'.repeat(1 << 20) + '\nhit last\nhit after\n', prefix = 'hit inserted\n';
+  const cases = [
+    ['success', 'shifted'], ['success', 'restored'], ['thread-died', 'shifted'],
+    ['no-worker', 'shifted'], ['success', 'unchanged'], ['no-worker', 'unchanged'],
+  ] as const;
+  for (const [outcome, change] of cases) await t.test(`${outcome}, ${change}`, async st => {
+    await fresh();
+    const b = ed.E.current, entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    b.text = original;
+    const map = pool.map;
+    st.mock.method(pool, 'map', (name: string, items: unknown[], opts: { buffers: Edwin[]; args: unknown }) => {
+      if (name !== 'subst') return map(name, items, opts);
+      const results = outcome === 'success' ? items.map(item => pool.local(name, item, opts.buffers, opts.args)) : undefined;
+      entered.resolve();
+      return release.promise.then(() => {
+        if (outcome !== 'success') throw new ed.L.SchemeError(outcome, outcome, []);
+        return results;
+      });
+    });
+    const command: Promise<void> = evil.exExecute('2,3s/hit/new/');
+    try {
+      await entered.promise;
+      if (change !== 'unchanged') ed.Ed.editText(b, 0, 0, prefix);
+      if (change === 'restored') ed.Ed.editText(b, 0, prefix.length, '');
+      release.resolve();
+      if (change === 'unchanged') {
+        await command;
+        assert.equal(b.text, original.replace('hit x', 'new x').replace('hit last', 'new last'));
+      } else {
+        await assert.rejects(command, /buffer changed/);
+        assert.equal(b.text, change === 'shifted' ? prefix + original : original);
+      }
+    } finally {
+      release.resolve();
+      await command.catch(() => {});
+    }
+  });
+});
+
+test('gptel rewrite keeps the selected buffer and revision through confirmation', async t => {
+  const { EdAI: ai } = globalThis as Globals, name = 'rewrite-fixture', preset = ed.L.get('gptel-preset');
+  ai.presets[name] = { name, backend: name };
+  ed.L.set('gptel-preset', name);
+  try {
+    for (const phase of ['instruction', 'answer', 'approval', 'closed', 'switch']) await t.test(phase, async st => {
+      await fresh();
+      const b = ed.E.current, original = 'old\nrest', prefix = 'inserted ';
+      b.text = original; b.pt = 0; b.mark = 4; b.markActive = true;
+      const reading = Promise.withResolvers<void>(), instruction = Promise.withResolvers<string>();
+      const requested = Promise.withResolvers<string>(), answer = Promise.withResolvers<{ text: string }>();
+      const confirming = Promise.withResolvers<void>(), approval = Promise.withResolvers<string>();
+      ai.backends[name] = {
+        name, kind: 'openai', models: ['fixture'], available: () => true,
+        stream(req: { messages: { content: string }[] }) {
+          requested.resolve(req.messages.at(-1)!.content);
+          return answer.promise;
+        },
+      };
+      const readMini = ed.Ed.readMini;
+      st.mock.method(ed.Ed, 'readMini', (prompt: string, ...args: unknown[]) => {
+        if (prompt === 'Rewrite instruction: ') { reading.resolve(); return instruction.promise; }
+        if (prompt.startsWith('Replace region with ')) { confirming.resolve(); return approval.promise; }
+        return readMini(prompt, ...args);
+      });
+      const command: Promise<unknown> = ed.Ed.callInteractively(ed.L.intern('gptel-rewrite'));
+      const job = () => ed.Ed.jobs.list().find((j: Edwin) => j.owner === b && j.kind === 'ai');
+      try {
+        await reading.promise;
+        if (phase === 'instruction') ed.Ed.editText(b, 0, 0, prefix);
+        const other = phase === 'switch' ? ed.Ed.getBufferCreate('rewrite-decoy.txt') : null;
+        if (other) { other.text = 'decoy'; ed.Ed.setWindowBuffer(other); ed.E.current = other; }
+        instruction.resolve('tidy');
+        if (phase === 'instruction') {
+          await assert.rejects(command, /buffer changed/);
+          assert.equal(job(), undefined, 'do not send a stale region to the model');
+          assert.equal(b.text, prefix + original);
+          return;
+        }
+        await command;
+        assert.equal(await requested.promise, 'Instruction: tidy\n\nText:\nold\n');
+        const work = job();
+        assert.ok(work);
+        if (phase === 'answer') ed.Ed.editText(b, b.rope.length, 0, '!');
+        answer.resolve({ text: 'new' });
+        if (phase === 'answer') {
+          await assert.rejects(work.promise, /buffer changed/);
+          assert.equal(b.text, original + '!');
+          return;
+        }
+        await confirming.promise;
+        if (phase === 'approval') {
+          ed.Ed.editText(b, 0, 0, prefix);
+          ed.Ed.editText(b, 0, prefix.length, ''); // identical text, but a different revision
+        }
+        if (phase === 'closed') ed.L.call('kill-buffer', [b]);
+        approval.resolve('yes');
+        await ed.Ed.whenIdle();
+        assert.equal(b.text, phase === 'switch' ? 'new\nrest' : original);
+        if (other) assert.equal(other.text, 'decoy');
+      } finally {
+        instruction.resolve('tidy');
+        answer.resolve({ text: 'new' });
+        approval.resolve('yes');
+        await command.catch(() => {});
+        await job()?.promise.catch(() => {});
+        await ed.Ed.whenIdle();
+      }
+    });
+  } finally {
+    ed.L.set('gptel-preset', preset);
+    delete ai.presets[name];
+    delete ai.backends[name];
+  }
 });
 
 // A one-line body followed by another heading: both endpoints are newline offsets.
