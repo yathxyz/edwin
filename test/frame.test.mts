@@ -191,8 +191,14 @@ before(async () => {
 });
 after(async () => { if (sync) sync.shutdown(); if (child) await stopEdwind(child); });
 
-test('a frame without an agent hub does not expose agent session or draft commands', () => {
-  assert.deepEqual(L.commandNames().filter((name: string) => /^agent-(?:session|prompt)/.test(name)), []);
+test('feature activation: no agentHub leaves the agent UI and key bindings absent', () => {
+  const agentName = /^agent-(?:session|prompt)/;
+  assert.equal(Ed.agentSessions, undefined);
+  assert.deepEqual(L.commandNames().filter((name: string) => agentName.test(name)), []);
+  assert.deepEqual(L.variableNames().filter((name: string) => agentName.test(name) && name.endsWith('-map')), []);
+  assert.deepEqual([...E.aux.keys()].filter((name: string) => agentName.test(name)), []);
+  assert.equal(L.evalText('(lookup-key global-map "C-c a !")'), false);
+  assert.equal(L.evalText('(lookup-key global-map "C-c a p")'), false);
 });
 
 test('served replica receives encoding metadata and dispatches the file coding commands', async t => {
@@ -463,6 +469,31 @@ test('E3 H3 gap 4: served boot evaluates the shipped Scheme without buffers; the
   for (const f of ['emacs', 'evil', 'org', 'markdown', 'notes-syntax', 'address', 'ai', 'init']) assert.equal(L.truthy(L.evalText(`(featurep '${f})`)), true, `(provide '${f})`);
   assert.ok(L.isCommand(L.intern('markdown-todo-cycle')) && L.isCommand(L.intern('evil-normal-state')) && L.isCommand(L.intern('org-todo')));
   assert.equal(Ed.getBuffer('emacs.scm'), null); assert.equal(Ed.getBuffer('init.scm'), null);
+});
+
+test('R4.11: the guard of scm/models.scm holds in edwind only, and the rest of init.scm runs in the frame', async () => {
+  const guarded = makeDir();
+  /* The owner's init.scm runs in edwind and in each frame, but only edwind passes the models guard. */
+  fs.writeFileSync(path.join(guarded.dirs.config, 'init.scm'),
+    "(when (featurep 'models) (define init-models-side #t))\n(define init-tail #t)\n");
+  const { Ed, L } = freshFrame();
+  const daemon = await startEdwind(guarded);
+  const s = new EditClient(guarded.cfg.socket);
+  try {
+    await s.connect();
+    assert.equal((await s.hello()).t, 'welcome');
+    await Ed.bootServed({ transport: transport(guarded.cfg.socket) });
+    await Ed.whenIdle();
+    assert.equal(L.truthy(L.evalText("(featurep 'models)")), false);
+    assert.equal(L.truthy(L.evalText('init-tail')), true);
+    assert.equal(L.truthy(L.evalText("(bound? 'init-models-side)")), false);
+    assert.doesNotMatch(L.evalText('(with-current-buffer "*Messages*" (buffer-string))'), /init\.scm/);
+    assert.equal((await s.form("(list (featurep 'models) init-models-side init-tail)")).value, '(#t #t #t)');
+  } finally {
+    s.close();
+    Ed.sync.shutdown();
+    await stopEdwind(daemon);
+  }
 });
 
 test('open, snap, typing becomes one edit batch per command, the ack lands and the server has the text', async () => {

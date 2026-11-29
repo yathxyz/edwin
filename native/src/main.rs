@@ -1,12 +1,13 @@
 //! edwin: Edwin's JavaScript core on embedded V8, in a terminal (DT1) or a window (DT2, `--gui`); under the name
 //! edwinclient, a frame of an edwind, as emacsclient is of an Emacs daemon.
 //!
-//! The Rust side is the host's floor: the files, the terminal or the window, signals, edwind's socket and the
-//! event loop. Everything Edwin is runs as JavaScript: native/js/prelude.ts, host-native.ts, term.ts and
+//! The Rust side is the host's floor: the files, the terminal or the window, signals, edwind's socket, child
+//! processes and the event loop. Everything Edwin is runs as JavaScript: native/js/prelude.ts, host-native.ts, term.ts and
 //! main.ts, which loads the unchanged core from src. All of it is compiled into the binary, with the
 //! shipped Scheme.
 //!
-//! The loop: poll the terminal (or pump the window's events), the signal pipe and the sockets; hand what arrived
+//! The loop: poll the terminal (or pump the window's events), the signal pipe, the sockets and the children's
+//! pipes; hand what arrived
 //! to JS; run due timers; run microtasks; write or draw what JS drew; sleep until the next input or timer.
 
 mod bridge;
@@ -20,9 +21,15 @@ mod module_payload;
 mod module_tests;
 mod modules;
 mod natives;
+#[cfg(target_os = "linux")]
+mod open;
+#[cfg(target_os = "linux")]
+mod proc;
 mod program;
 mod snapshot;
 mod sources;
+#[cfg(unix)]
+mod syntax;
 mod sys;
 mod workers;
 
@@ -85,9 +92,15 @@ struct Args {
     /// cells (--geometry=COLSxROWS).
     window: bool,
     size: (u32, u32),
+    /// --title NAME: the window's title, kept whatever the frame shows (compositor rules match it).
+    title: Option<String>,
     /// The edwind named by --socket (edwinclient) or --remote (also edwin on Windows).
+    /// The address is in the form that sys::sock_open accepts.
     named: Option<OsString>,
     start: bool,
+    /// edwinclient -n: where it stands on the line (its places among the arguments after the program's name), so
+    /// the detached frame gets the line without it.
+    no_wait: Vec<usize>,
     /// --help, --version or a usage error: main.ts answers, and no edwind, terminal or window is opened.
     answer: bool,
 }
@@ -96,11 +109,13 @@ fn args(client: bool) -> Args {
     let mut o = Args {
         window: false,
         size: (100, 36),
+        title: None,
         named: None,
         start: false,
+        no_wait: Vec::new(),
         answer: false,
     };
-    let mut named = 0;
+    let (mut named, mut funcall, mut stdin) = (0, false, false);
     let mut naming = |o: &mut Args, k: &str, v: &OsStr| {
         named += 1;
         if v.is_empty() || named > 1 {
@@ -111,25 +126,32 @@ fn args(client: bool) -> Args {
             o.named = Some(v.to_owned());
         }
     };
-    let mut it = std::env::args_os().skip(1);
-    while let Some(a) = it.next() {
+    // Each argument with its place on the line; an option's value is the next one, whatever it is.
+    let mut it = std::env::args_os().skip(1).enumerate();
+    let value = |it: &mut std::iter::Enumerate<std::iter::Skip<std::env::ArgsOs>>| {
+        it.next().map(|(_, v)| v).unwrap_or_default()
+    };
+    while let Some((i, a)) = it.next() {
         match a.to_str().unwrap_or("") {
             "--" => break,
             "-h" | "--help" | "--version" => o.answer = true,
-            "-R" | "--read-only" | "-" => {}
+            "-R" | "--read-only" => {}
+            "-" => stdin = true,
+            "-n" | "--no-wait" if client => o.no_wait.push(i),
             "-g" | "--gui" if !client => o.window = true,
             "-nw" | "--no-window" | "-t" if !client => o.window = false,
             "-c" | "--create-frame" if client => o.window = true,
             "-t" | "-nw" | "--tty" if client => o.window = false,
             "-a" | "--start-daemon" if client => o.start = true,
             k @ ("--socket" | "--remote") if client || (cfg!(windows) && k == "--remote") => {
-                let v = it.next().unwrap_or_default();
-                naming(&mut o, k, &v);
+                naming(&mut o, k, &value(&mut it));
             }
-            // The rest are forms, evaluated with no frame.
+            "--title" => titled(&mut o, &value(&mut it)),
+            "-f" | "--funcall" => funcalled(&mut o, &mut funcall, &value(&mut it)),
+            // The rest are forms, evaluated with no frame, so with no frame for a -f before them either.
             "-e" | "--eval" if client => {
                 o.window = false;
-                if it.next().is_none() {
+                if it.next().is_none() || funcall {
                     o.answer = true;
                 }
                 break;
@@ -143,6 +165,8 @@ fn args(client: bool) -> Args {
                     {
                         naming(&mut o, k, v);
                     }
+                    Some(("--title", v)) => titled(&mut o, v),
+                    Some(("--funcall", v)) => funcalled(&mut o, &mut funcall, v),
                     // As main.ts checks it.
                     Some(("--geometry", g)) => match g.to_str()
                         .and_then(|g| g.split_once('x'))
@@ -156,8 +180,33 @@ fn args(client: bool) -> Args {
             }
         }
     }
+    // -n leaves a window, which nothing but -c opens, and the frame outlives this command's standard input.
+    o.answer |= !o.no_wait.is_empty() && (!o.window || stdin);
     o.window &= !o.answer;
     o
+}
+
+/// --title NAME, as main.ts checks it: a name that is not empty.
+fn titled(o: &mut Args, v: &OsStr) {
+    if v.is_empty() {
+        o.answer = true;
+    } else {
+        o.title = Some(v.to_string_lossy().into_owned());
+    }
+}
+
+/// -f NAME, as main.ts checks it: given once, and a command's name.
+fn funcalled(o: &mut Args, seen: &mut bool, v: &OsStr) {
+    o.answer |= *seen || !v.to_str().is_some_and(command_name);
+    *seen = true;
+}
+
+/// A command's name, never a form: printable ASCII of the kinds a symbol is made of, with nothing that could open
+/// a form, a string or a comment.
+fn command_name(v: &str) -> bool {
+    !v.is_empty()
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!$%&*+-./:=?@^_~".contains(&b))
 }
 
 /// A number of --geometry: digits only (no sign), within a u32.
@@ -231,7 +280,7 @@ fn open_window(a: &Args) -> Result<Window, i32> {
     {
         let why = match sys::window::unavailable() {
             Some(why) => why,
-            None => match gui::Gui::open(a.size) {
+            None => match gui::Gui::open(a.size, a.title.clone()) {
                 Ok(g) => return Ok(Some(g)),
                 Err(e) => e,
             },
@@ -258,9 +307,145 @@ fn fallback(why: &str) -> Result<Window, i32> {
     }
 }
 
+/// The frame's log, the file prelude.ts's console appends to (keep the two alike): EDWIN_LOG, else edwin.log in
+/// the state directory, its directory made (0700) when missing; opened to append, made 0600.
+#[cfg(target_os = "linux")]
+fn frame_log() -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    };
+    let path = env("EDWIN_LOG").unwrap_or_else(|| {
+        env("XDG_STATE_HOME")
+            .unwrap_or_else(|| {
+                env("HOME")
+                    .unwrap_or_else(|| "/tmp".into())
+                    .join(".local/state")
+            })
+            .join("edwin/edwin.log")
+    });
+    let made = match path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(dir) => std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir),
+        None => Ok(()),
+    };
+    made.and_then(|()| {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(&path)
+    })
+    .map_err(|e| format!("cannot open the frame's log {}: {e}", path.display()))
+}
+
+/// edwinclient -n: what can fail is tried here, while the caller still sees what is said and the status: the window's
+/// display (connected to and closed again), an edwind that answers (started first with -a), and the frame's log.
+/// Then the same command line without -n runs detached, as the frame, and this returns at once. The frame has its
+/// own session, so no controlling terminal and none of the terminal's signals; its standard input and output are
+/// /dev/null, and its standard error is appended to its log, so what it says once detached (no GPU adapter, a -f
+/// NAME that is no command) is kept; and no other descriptor of the caller's reaches it, so a caller reading this
+/// command's output to its end is not held until the frame closes.
+#[cfg(target_os = "linux")]
+fn detach(a: &Args) -> i32 {
+    use std::os::unix::process::CommandExt;
+    // Every descriptor the caller left open past 0-2 is marked close-on-exec, before anything is run: the frame,
+    // and with -a edwin-daemon and its edwind, or a remote edwind's ssh, get none of them. (This program opened
+    // none of its own yet, and what it opens from here is close-on-exec already.)
+    // SAFETY: close_range on this process's own descriptors.
+    if unsafe { libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as i32) } < 0 {
+        eprintln!(
+            "edwinclient: cannot keep its descriptors from the frame: {}",
+            std::io::Error::last_os_error()
+        );
+        return 1;
+    }
+    // A display that does not answer (a stale DISPLAY or WAYLAND_DISPLAY) is said here, with status 1. This process
+    // opens no window after the probe, which winit's one event loop per process would refuse.
+    #[cfg(feature = "gui")]
+    let no_window = gui::probe();
+    #[cfg(not(feature = "gui"))]
+    let no_window = Some("this edwin was built without the window (the gui feature)".to_string());
+    if let Some(why) = no_window {
+        eprintln!("edwinclient: cannot open a window: {why}");
+        return 1;
+    }
+    match attach(a) {
+        // The frame opens its own connection; this one (and a remote edwind's ssh) is closed first.
+        Ok((_, id)) => sys::sock_close(id),
+        Err(why) => {
+            eprintln!("edwinclient: {why}");
+            return 1;
+        }
+    }
+    let log = match frame_log() {
+        Ok(f) => f,
+        Err(why) => {
+            eprintln!("edwinclient: {why}");
+            return 1;
+        }
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        eprintln!("edwinclient: cannot find its own program");
+        return 1;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    // The name it was run by, which makes it edwinclient (current_exe is edwin, where the link leads).
+    cmd.arg0(std::env::args_os().next().unwrap_or_default());
+    // Every argument but -n, each in its place: an option's value that reads -n stays.
+    cmd.args(
+        std::env::args_os()
+            .skip(1)
+            .enumerate()
+            .filter(|(i, _)| !a.no_wait.contains(i))
+            .map(|(_, v)| v),
+    );
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(log);
+    // SAFETY: setsid is async-signal-safe, as between fork and exec it must be.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    // Not waited for: once this returns the frame is init's (or a subreaper's) to reap.
+    match cmd.spawn() {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("edwinclient: cannot start the frame: {e}");
+            1
+        }
+    }
+}
+
+/// The program, and then the end of every interactive child it started, however it returns.
 fn run() -> i32 {
+    let code = run_program();
+    #[cfg(target_os = "linux")]
+    proc::kill_all();
+    code
+}
+
+fn run_program() -> i32 {
     let client = is_client();
     let mut args = args(client);
+    if client && !args.no_wait.is_empty() && !args.answer {
+        #[cfg(target_os = "linux")]
+        return detach(&args);
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("edwinclient: --no-wait is only supported on Linux");
+            return 2;
+        }
+    }
     if cfg!(windows) && !client && args.named.is_none() {
         args.named = std::env::var_os("EDWIN_SOCKET").filter(|s| sys::ssh_spec(s).is_some());
     }
@@ -362,10 +547,10 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
         global_fn(scope, nat, "next"),
         global_fn(scope, nat, "input"),
     );
-    let (signal, sock) = (
-        global_fn(scope, nat, "signal"),
-        global_fn(scope, nat, "sock"),
-    );
+    let signal = global_fn(scope, nat, "signal");
+    let sock = global_fn(scope, nat, "sock");
+    #[cfg(target_os = "linux")]
+    let child = global_fn(scope, nat, "proc");
     let recv: v8::Local<v8::Value> = nat.into();
     let mut next_ms: f64 = 0.0;
     loop {
@@ -381,12 +566,14 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
         };
         let ready = sys::wait(timeout);
         for sig in ready.signals {
+            let scope = &mut v8::HandleScope::new(scope);
             let s = v8::String::new(scope, sig).unwrap();
             let tc = &mut v8::TryCatch::new(scope);
             signal.call(tc, recv, &[s.into()]);
             tc.perform_microtask_checkpoint();
         }
         if let Some(text) = ready.input {
+            let scope = &mut v8::HandleScope::new(scope);
             let s = natives::os_string::to_js(scope, &text).unwrap();
             let tc = &mut v8::TryCatch::new(scope);
             input.call(tc, recv, &[s.into()]);
@@ -394,10 +581,12 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
         }
         if ready.tty_gone {
             // The terminal hung up without a SIGHUP reaching us (a closed pty): the same path.
+            let scope = &mut v8::HandleScope::new(scope);
             let s = v8::String::new(scope, "HUP").unwrap();
             signal.call(scope, recv, &[s.into()]);
         }
         for (id, line) in ready.socket_lines {
+            let scope = &mut v8::HandleScope::new(scope);
             let a0 = v8::Integer::new(scope, id as i32).into();
             let a1 = match line {
                 Some(l) => v8::String::new(scope, &l).unwrap().into(),
@@ -407,11 +596,20 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
             sock.call(tc, recv, &[a0, a1]);
             tc.perform_microtask_checkpoint();
         }
+        #[cfg(target_os = "linux")]
+        for ev in ready.procs {
+            let scope = &mut v8::HandleScope::new(scope);
+            let a = natives::proc_event(scope, ev);
+            let tc = &mut v8::TryCatch::new(scope);
+            child.call(tc, recv, &a);
+            tc.perform_microtask_checkpoint();
+        }
         workers::pump(scope);
         natives::pump_file_io(scope);
         if natives::exit_code().is_some() {
             continue;
         }
+        let scope = &mut v8::HandleScope::new(scope);
         let tc = &mut v8::TryCatch::new(scope);
         tick.call(tc, recv, &[]);
         tc.perform_microtask_checkpoint();
@@ -442,6 +640,8 @@ fn gui_loop(
         global_fn(scope, nat, "signal"),
         global_fn(scope, nat, "sock"),
     );
+    #[cfg(target_os = "linux")]
+    let child = global_fn(scope, nat, "proc");
     let k = v8::String::new(scope, "gui").unwrap();
     let on_event = nat
         .get(scope, k.into())
@@ -455,6 +655,7 @@ fn gui_loop(
         }
         if gui.closed() {
             // The system took the window away: as the terminal hanging up.
+            let scope = &mut v8::HandleScope::new(scope);
             let s = v8::String::new(scope, "HUP").unwrap();
             signal.call(scope, recv, &[s.into()]);
             return natives::exit_code().unwrap_or(1);
@@ -462,15 +663,22 @@ fn gui_loop(
         let next_wait = workers::limit_wait(natives::limit_file_io_wait(next_ms));
         let timeout = (next_wait >= 0.0)
             .then(|| std::time::Duration::from_micros((next_wait * 1000.0) as u64));
+        #[cfg(target_os = "linux")]
+        let timeout = match (timeout, proc::until_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         gui.pump(timeout);
         let ready = sys::wait(0);
         for sig in ready.signals {
+            let scope = &mut v8::HandleScope::new(scope);
             let s = v8::String::new(scope, sig).unwrap();
             let tc = &mut v8::TryCatch::new(scope);
             signal.call(tc, recv, &[s.into()]);
             tc.perform_microtask_checkpoint();
         }
         for (id, line) in ready.socket_lines {
+            let scope = &mut v8::HandleScope::new(scope);
             let a0 = v8::Integer::new(scope, id as i32).into();
             let a1 = match line {
                 Some(l) => v8::String::new(scope, &l).unwrap().into(),
@@ -480,8 +688,17 @@ fn gui_loop(
             sock.call(tc, recv, &[a0, a1]);
             tc.perform_microtask_checkpoint();
         }
+        #[cfg(target_os = "linux")]
+        for ev in ready.procs {
+            let scope = &mut v8::HandleScope::new(scope);
+            let a = natives::proc_event(scope, ev);
+            let tc = &mut v8::TryCatch::new(scope);
+            child.call(tc, recv, &a);
+            tc.perform_microtask_checkpoint();
+        }
         if let Some(f) = on_event {
             for ev in gui.take_events() {
+                let scope = &mut v8::HandleScope::new(scope);
                 let s = v8::String::new(scope, &ev).unwrap();
                 let tc = &mut v8::TryCatch::new(scope);
                 f.call(tc, recv, &[s.into()]);
@@ -493,6 +710,7 @@ fn gui_loop(
         if natives::exit_code().is_some() {
             continue;
         }
+        let scope = &mut v8::HandleScope::new(scope);
         let tc = &mut v8::TryCatch::new(scope);
         tick.call(tc, recv, &[]);
         tc.perform_microtask_checkpoint();
@@ -500,5 +718,22 @@ fn gui_loop(
             .call(tc, recv, &[])
             .and_then(|v| v.number_value(tc))
             .unwrap_or(-1.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Restoring the startup snapshot costs time and memory at every start. The 12 MiB budget
+    /// accommodates the booted language and version-control features on Windows too. Measure
+    /// first draw (`tests/terminal.rs`, `the_first_draw_is_within_40_ms`) before raising it again.
+    const SNAPSHOT_MAX: usize = 12 << 20;
+
+    #[test]
+    fn the_snapshot_stays_within_its_size() {
+        let n = super::SNAPSHOT.0.len();
+        assert!(
+            n <= SNAPSHOT_MAX,
+            "the snapshot is {n} bytes, over {SNAPSHOT_MAX}"
+        );
     }
 }

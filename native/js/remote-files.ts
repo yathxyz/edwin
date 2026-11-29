@@ -42,7 +42,7 @@ function parent(name: string) {
   return a.authority + (path.slice(0, path.lastIndexOf('/')) || '/');
 }
 const quote = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'";
-const helper = 'exec python3 -X utf8 -c ' + quote(edwinRemoteHelper) + ' ';
+let helper: string | undefined;
 const connection = (a: Address) => {
   let c = connections.get(a.authority);
   if (!c) connections.set(a.authority, c = { generation: ++generation, tail: Promise.resolve() });
@@ -85,6 +85,10 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
   const run = async () => {
     ctx.throwIfCancelled();
     ctx.progress({ message: input === null ? 'Connecting over SSH' : 'Sending over SSH' });
+    if (helper === undefined) {
+      N.load('native/remote-helper');
+      helper = 'exec python3 -X utf8 -c ' + quote(edwinRemoteHelper) + ' ';
+    }
     for (let attempt = 0;; attempt++) {
       const id = crypto.randomUUID(), cmd = helper + quote(JSON.stringify([id, op, a.path, ...args]));
       let authorize: (() => void) | undefined;
@@ -282,11 +286,8 @@ async function open(name: string, display: boolean, maxBytes?: number, backgroun
     if (background) Ed.runHookSafely('window-configuration-change-hook', []);
   }
   const notice = Ed.fileNotice(b);
-  if (notice) { if (show) Ed.message(notice); }
-  else {
-    const prev = E.current; E.current = b;
-    try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = prev; }
-  }
+  if (show && notice) Ed.message(notice);
+  Ed.runFileVisitHooks(b);
   return { buffer: b, bytes: r.bytes };
 }
 

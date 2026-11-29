@@ -13,9 +13,12 @@ const NATIVE_JS = new URL('../native/js', import.meta.url).pathname;
 /* host.files, as host-native.ts shapes it (the Node host has none of its own). */
 interface HostFiles {
   cwd: string;
-  resolve(n: string): string; label(p: string): string; read(n: string): string | null; write(n: string, t: string): void; remove(n: string): void;
+  resolve(n: string): string; label(p: string): string; read(n: string): string | null; write(n: string, t: string, format?: EdFileFormat): void; remove(n: string): void;
   preview(n: string): Promise<string | null>;
   list(): string[]; exists(n: string): boolean; truename(n: string): string;
+  pathFromBytes?(bytes: Uint8Array): string | null;
+  readDisk?(name: string): EdDecodedFile | null;
+  readRegularDisk?(name: string, max: number): (EdDecodedFile & { bytes: number }) | null;
 }
 
 const host = createHost({ workers: false }) as NodeHost & { files?: HostFiles };
@@ -107,6 +110,7 @@ test('host-native.ts: repeated home separators do not select a root-relative mod
   const loaded: string[] = [];
   const ctx = vm.createContext({ __n: {
     windows: () => false, env: (k: string) => k === 'HOME' ? '/home/u' : null, cwd: () => '/w',
+    realpath: () => null, edwind: () => null,
     moduleSuffix: () => '.so', modulePath: (p: string) => p, moduleLoad: (p: string) => loaded.push(p),
   } });
   vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
@@ -116,7 +120,7 @@ test('host-native.ts: repeated home separators do not select a root-relative mod
 
 test('host-native.ts: Windows local files keep their volume and home', () => {
   const ctx = vm.createContext({
-    __n: { windows: () => true, env: (k: string) => k === 'USERPROFILE' ? 'C:\\Users\\u' : null, cwd: () => 'D:\\work' },
+    __n: { windows: () => true, env: (k: string) => k === 'USERPROFILE' ? 'C:\\Users\\u' : null, cwd: () => 'D:\\work', realpath: () => null },
   });
   vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
   const H = ctx.EdNativeHost;
@@ -129,7 +133,7 @@ test('host-native.ts: Windows local files keep their volume and home', () => {
 test('host-native.ts: Windows verbatim drives reach the module loader, but UNC and devices do not', () => {
   const resolved: string[] = [];
   const ctx = vm.createContext({ __n: {
-    windows: () => true, env: () => null, cwd: () => 'D:\\work', moduleSuffix: () => '.dll',
+    windows: () => true, env: () => null, cwd: () => 'D:\\work', edwind: () => null, moduleSuffix: () => '.dll',
     modulePath: (p: string) => { resolved.push(p); return null; },
   } });
   vm.runInContext(coreSource('scheme').text, ctx);
@@ -152,7 +156,9 @@ test('host-native.ts routes previews through the native response callback withou
       try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return null; }
     },
     windows: () => false, env: () => null, cwd: () => '/work', now: () => 0,
-    moduleSuffix: () => null,
+    moduleSuffix: () => null, realpath: () => null, edwind: () => null,
+    stat: (path: string) => { assert.equal(path, '/work/notes/sample.org'); return { size: 65537 }; },
+    readFile: () => assert.fail('preview must not use the synchronous full-file read'),
     readFileBytes: () => assert.fail('preview must not use the synchronous full-file read'),
     previewFile: (path: string, done: (bytes: Uint8Array | null) => void) => {
       assert.equal(path, '/work/notes/sample.org');
@@ -175,6 +181,11 @@ test('host-native.ts routes previews through the native response callback withou
   const binary = files.preview('notes/sample.org');
   replies[3](new Uint8Array([0x61, 0, 0x62]));
   assert.equal(await binary, null);
+  const capped = files.preview('notes/sample.org');
+  const prefix = new Uint8Array(65536).fill(0x61);
+  prefix[prefix.length - 1] = 0xc3;
+  replies[4](prefix);
+  assert.equal(await capped, 'a'.repeat(prefix.length - 1));
 });
 
 test('the disk codec round-trips BOMs, Latin-1, mixed newlines and binary bytes', () => {
@@ -200,6 +211,29 @@ test('the disk codec round-trips BOMs, Latin-1, mixed newlines and binary bytes'
   assert.throws(() => EdFileCodec.encode('€', EdFileCodec.withCoding(undefined, 'latin-1')), /Latin-1/);
 });
 
+test('host-native.ts preserves native paths, file formats and bounded byte counts', () => {
+  const name = 'notes-\udcff.txt', path = '/work/' + name;
+  const disk = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0d, 0x0a]);
+  const rawName = Buffer.from('notes-\xff.txt', 'latin1');
+  const ctx = vm.createContext({ TextDecoder, __n: {
+    windows: () => false, env: () => null, cwd: () => '/work',
+    moduleSuffix: () => null, realpath: () => null, edwind: () => null,
+    pathFromBytes(bytes: Uint8Array) { assert.equal(bytes, rawName); return name; },
+    readFileBytes(p: string) { assert.equal(p, path); return disk; },
+    readRegularFileBytes(p: string, limit: number) { assert.equal(p, path); assert.equal(limit, disk.length); return disk; },
+    writeFile(p: string, bytes: Uint8Array) { assert.equal(p, path); assert.deepEqual(Buffer.from(bytes), disk); },
+  } });
+  vm.runInContext(coreSource('file-codec').text, ctx);
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const files: HostFiles = ctx.EdNativeHost.createHost().files;
+  assert.equal(files.pathFromBytes!(rawName), name);
+  const decoded = files.readDisk!(name)!;
+  assert.equal(decoded.text, 'café\n');
+  assert.equal(decoded.encoding, 'latin-1');
+  assert.equal(files.readRegularDisk!(name, disk.length)?.bytes, disk.length);
+  files.write(name, decoded.text, decoded);
+});
+
 test('shared encoding cases distinguish structural binary signatures from similar text', () => {
   const cases: { name: string; hex: string; text: string | null }[] =
     JSON.parse(readFileSync(new URL('./fixtures/file-codec.json', import.meta.url), 'utf8'));
@@ -218,12 +252,14 @@ test('a slow frame open leaves the whole welcome deadline after hello', () => {
   let now = 0;
   const sent: string[] = [], errors: string[] = [], exits: number[] = [];
   const scm = new URL('../scm/', import.meta.url);
+  const shipped = new Map(readdirSync(scm).map(f => [f, readFileSync(new URL(f, scm), 'utf8')]));
   const ctx = vm.createContext({
-    __scm: Object.fromEntries(readdirSync(scm).map(f => [f, readFileSync(new URL(f, scm), 'utf8')])),
     __n: {
+      shippedConfig: (name: string) => shipped.get(name) ?? null,
       now: () => now, args: () => [], client: () => true, windows: () => false, edwind: () => ['/test.sock', 1],
       moduleSuffix: () => null, workerCount: () => 1,
-      env: () => null, cwd: () => '/', readFile: () => null, mkdirs() {}, guiSize: () => null,
+      env: () => null, cwd: () => '/', readFile: () => null, readFileBytes: () => null, mkdirs() {}, guiSize: () => null,
+      realpath: () => null,
       ttyOpen: () => true, ttySize: () => [80, 24], ttyWrite() {}, ttyFlush() {}, ttyClose() {},
       sockSend: (_id: number, s: string) => sent.push(JSON.parse(s).t),
       eprint: (s: string) => errors.push(s), exit: (code: number) => exits.push(code),
@@ -417,7 +453,7 @@ test('save-place leaves commit messages at the top, as Vim and Emacs do', async 
 
 test('native state ignores corrupt entries before restoring the window font', () => {
   const ctx = vm.createContext({ EdPool: { setSize() {} }, __n: {
-    windows: () => false, env: () => null, cwd: () => '/work', moduleSuffix: () => null,
+    windows: () => false, env: () => null, cwd: () => '/work', realpath: (p: string) => p, moduleSuffix: () => null,
     workerCount: () => 0, edwind: () => null,
     readFile: () => '{"edwin:gui-font-size":{"toString":null},"retained":"yes","invalid":8}',
     guiSize: () => ({ fontPx: 14 }),

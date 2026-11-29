@@ -69,6 +69,41 @@ fn check_detached_read_and_cancel(t: &mut Pty, pid: libc::pid_t) {
 }
 
 #[test]
+fn ssh_cli_places_point_and_initializes_the_visited_mode() {
+    let f = Fixture::new("ssh-visit-mode");
+    let config = f.0.join("config/edwin");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("init.scm"),
+        "(define seen-ssh-mode #f)\n\
+         (define seen-ssh-visit #f)\n\
+         (add-hook! 'rust-mode-hook (lambda () (set! seen-ssh-mode #t)))\n\
+         (add-hook! 'find-file-hook (lambda () (set! seen-ssh-visit (if seen-ssh-mode 'after-mode 'before-mode))))\n",
+    )
+    .unwrap();
+    let disk = f.file("cursor.rs");
+    fs::write(&disk, "// remote cursor fixture\n// a😀bc\n").unwrap();
+    let mut t = f.start(&["+2:6", &f.name("fake", "cursor.rs")]);
+    t.ready().wait_for(0, b"remote cursor fixture");
+    t.keys("x");
+    ex(&mut t, "(eq? seen-ssh-visit 'after-mode)", "#t");
+    ex(&mut t, "w", "Wrote");
+    assert_eq!(read(&disk), "// remote cursor fixture\n// a😀c\n");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+
+    fs::write(f.file("binary.rs"), b"one\0\xff").unwrap();
+    for (name, visible) in [
+        ("binary.rs", "Binary file opened read-only"),
+        ("", "cursor.rs"),
+    ] {
+        let mut t = f.start(&["+2:6", &f.name("fake", name)]);
+        t.ready().wait_for(0, visible.as_bytes());
+        ex(&mut t, "(not (or seen-ssh-mode seen-ssh-visit))", "#t");
+        assert_eq!(t.keys(":q!\r").exit(), 0);
+    }
+}
+
+#[test]
 fn ssh_file_formats_survive_an_actual_write_without_text_changes() {
     let f = Fixture::new("ssh-file-formats");
     let le: Vec<_> = "\u{feff}one\r\n𝄞\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -516,7 +551,8 @@ fn ssh_large_text_round_trips_without_changing_bom_or_line_endings() {
     t.keys("A edit").wait_for(from, b"-- INSERT --");
     t.wait_for(from, b"first edit");
     let from = t.out.len();
-    t.esc().wait_for(from, b"\x1b[2 q"); // Normal-mode cursor before :w.
+    // CSI-u Escape is complete on arrival, even if the PTY is busy.
+    t.esc().wait_for(from, b"\x1b[2 q");
     let from = t.out.len();
     t.send_raw(b":w\r");
     t.wait_for(from, b"Wrote");

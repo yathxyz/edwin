@@ -1222,6 +1222,11 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
 /* ---------- the image (R4.15-R4.18) ---------- */
 function onImage(msg: SyncImageMsg) {
   const forms = Array.isArray(msg.forms) ? msg.forms : [];
+  Ed.proc.replay(() => replayForms(msg, forms));   // R16.15: no form of the image starts a process
+  if (Number.isInteger(msg.gen)) sync.gen = Math.max(sync.gen, msg.gen);
+  Ed.scheduleRender();
+}
+function replayForms(msg: SyncImageMsg, forms: string[]) {
   for (const text of forms) {
     let read: SchemeValue[];
     try { read = L.readAll(String(text)); } catch (e) { Ed.message(`Image #${msg.gen}: unreadable form: ${Ed.errorText(e)}`); continue; }
@@ -1230,8 +1235,6 @@ function onImage(msg: SyncImageMsg) {
       try { L.resetOps(); L.ev(f); } catch (e) { Ed.message(`Image #${msg.gen}: ${String(text).slice(0, 60)}: ${Ed.errorText(e)}`); }
     }
   }
-  if (Number.isInteger(msg.gen)) sync.gen = Math.max(sync.gen, msg.gen);
-  Ed.scheduleRender();
 }
 
 /* ---------- server commands and evaluation (R4.27, R4.15) ---------- */
@@ -1330,10 +1333,7 @@ function visit(name: string, display = true, background = false): SyncBuffer | n
       if (background) Ed.runHookSafely('window-configuration-change-hook', []);
     }
     if (H.visited) H.visited(b, id, true);
-    if (!b.fileFormat?.binary) {
-      const save = E.current; E.current = b;
-      try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = save; }
-    }
+    Ed.runFileVisitHooks(b);
     if (show) { const notice = Ed.fileNotice(b); if (notice) Ed.message(notice); }
     Ed.scheduleRender();
     return b;
@@ -1461,7 +1461,13 @@ function applyUserInit({ userInit: text, userInitError }: SyncBootstrapInitMsg) 
   initApplied = true;
   if (sync.welcome?.caps.agentHub) Ed.installAgentSessions(sync.welcome.caps.agentHub.steer === true);
   if (userInitError) { Ed.message(`Cannot read ~/.config/edwin/init.scm: ${userInitError}`); return; }
-  if (text?.trim()) { try { for (const f of L.readAll(text)) { L.resetOps(); L.ev(f); } } catch (e) { Ed.message(`Error in ~/.config/edwin/init.scm: ${Ed.errorText(e)}`); } }
+  /* A served init is daemon-supplied like the image: it cannot start a local process (R16.15). */
+  if (text?.trim()) {
+    Ed.proc.replay(() => {
+      try { for (const f of L.readAll(text)) { L.resetOps(); L.ev(f); } }
+      catch (e) { Ed.message(`Error in ~/.config/edwin/init.scm: ${Ed.errorText(e)}`); }
+    });
+  }
 }
 function finishBootstrap(msg: SyncBootstrapReadyMsg) {
   if (!bootstrap) return;
@@ -1472,8 +1478,10 @@ function finishBootstrap(msg: SyncBootstrapReadyMsg) {
   const op = L.get('open-page'); if (typeof op === 'function') L.set('wiki-follow-function', op);
   L.set('resolve-ref-function', L.D('%sync-resolve-ref', 'address', 'The text an ((ADDRESS)) shows, from the server\'s notes index (R10.4): cached; #f while the answer is on its way.', ([a]: SchemeValue[]) => resolveRef(String(a))));
   const { resolve } = bootstrap; bootstrap = undefined;
-  sync.ready = true; sync.emit('ready');
-  resolve();
+  const ready = () => { sync.ready = true; sync.emit('ready'); resolve(); };
+  /* A bundled bootstrap can finish in the same turn as replay. Let its process gate lift before
+     publishing readiness so the frame's first local action does not run under that gate. */
+  if (Ed.proc.replaying()) setTimeout(ready, 0); else ready();
 }
 async function bootServed({ sources, transport, device, cid, pending }: { sources?: Record<string, string>; transport?: () => EdTransport; device?: string; cid?: string; pending?: unknown } = {}) {
   if (sync.booted) throw new Error('Ed.bootServed was already called');

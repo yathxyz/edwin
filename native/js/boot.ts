@@ -5,24 +5,24 @@
    edwinclient, whose boot is edwind's, Ed.bootServed) main.ts loads this file itself.
 
    EdBootAttach set: load the core without booting it. */
+declare var EdNativeLateFiles: string[];
+
 (function () {
 'use strict';
 const N = globalThis.__n;
 /* The core files, in load order: host-node.cts's FILES (a test keeps the two equal). */
-const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core', 'multiple-cursors', 'editor-prims', 'evil-core', 'pool', 'jobs', 'job-activity', 'complete', 'extras', 'project-grep', 'stack', 'ai', 'evil-ex', 'org', 'markdown', 'inline-images', 'dired', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'ot', 'sync', 'scheme-dev', 'scheme-repl', 'history-view', 'window-tabs', 'window-layouts', 'display'];
+const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core', 'multiple-cursors', 'editor-prims', 'evil-core', 'pool', 'jobs', 'job-activity', 'complete', 'extras', 'project-grep', 'stack', 'ai', 'evil-ex', 'org', 'markdown', 'inline-images', 'dired', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'proc', 'vc', 'vc-diff', 'vc-git', 'vc-jj', 'compile', 'lsp-rpc', 'syntax', 'editorconfig', 'format', 'lsp', 'ot', 'sync', 'scheme-dev', 'scheme-repl', 'history-view', 'window-tabs', 'window-layouts', 'display'];
 
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'gen';
-for (const f of FILES) N.load(f);
-N.load('brain-status');
-N.load('native/module-manager');
-const Ed = globalThis.Ed, L = globalThis.L;
-/* A remote edwind supplies Scheme code: don't let it initiate SSH from this machine. */
-if (!N.edwind()?.[0].startsWith('ssh://')) {
-  N.load('native/remote-helper');
-  N.load('native/remote-files');
+/* Keep on-demand views, parsers and the served protocol out of the snapshot. Main loads these
+   before user init. The shipped Scheme needs Brain, the grep/Git maps, and declarations for tools. */
+const LATE = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'vc-jj', 'lsp-rpc', 'syntax', 'editorconfig', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts', 'display'];
+for (const f of FILES) {
+  if (globalThis.EdBootAttach || (!f.startsWith('agent-') && !LATE.includes(f))) N.load(f);
 }
+const Ed = globalThis.Ed, L = globalThis.L;
 
 /* A terminal's settings, after the shipped Scheme and before the user's init.scm, which may change them:
    C-z suspends in Vim's states, as in Vim, and C-x C-z in every state, as in Emacs; a saved file ends in a
@@ -34,4 +34,5 @@ Ed.hooks.beforeUserInit = () => L.evalText(`(begin
 if (!globalThis.EdBootAttach) Ed.boot({ deferUserInit: true });
 globalThis.EdBooted = globalThis.EdBootAttach ? 'loaded' : 'booted';
 globalThis.EdNativeFiles = FILES;
+globalThis.EdNativeLateFiles = LATE;
 })();

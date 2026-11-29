@@ -89,6 +89,17 @@ body.offline #notice { display: block; }
 <script src="src/agent-sessions.js"></script>
 <script src="src/agent-transcript.js"></script>
 <script src="src/agent-prompts.js"></script>
+<script src="src/proc.js"></script>
+<script src="src/vc.js"></script>
+<script src="src/vc-diff.js"></script>
+<script src="src/vc-git.js"></script>
+<script src="src/vc-jj.js"></script>
+<script src="src/compile.js"></script>
+<script src="src/lsp-rpc.js"></script>
+<script src="src/syntax.js"></script>
+<script src="src/editorconfig.js"></script>
+<script src="src/format.js"></script>
+<script src="src/lsp.js"></script>
 <script src="src/ot.js"></script>
 <script src="src/sync.js"></script>
 <script src="src/scheme-dev.js"></script>
@@ -99,7 +110,7 @@ body.offline #notice { display: block; }
 <script src="src/display.js"></script>
 <script>
 (async () => {
-  const SCM = ['emacs', 'evil', 'org', 'ai', 'init', 'notes-syntax', 'address', 'markdown', 'babel', 'brain', 'pi', 'gptel', 'debug'];
+  const SCM = ['emacs', 'evil', 'org', 'ai', 'init', 'notes-syntax', 'address', 'markdown', 'babel', 'brain', 'pi', 'gptel', 'prog', 'next-error', 'lsp', 'lispy', 'debug'];
   const st = document.querySelector('#status .st'), who = document.getElementById('who');
   const state = s => { st.dataset.state = s; st.textContent = s; document.body.classList.toggle('offline', s !== 'online'); };
   const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* in memory only */ } } };

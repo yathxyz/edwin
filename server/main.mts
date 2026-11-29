@@ -5,6 +5,7 @@
 //   edwind --config … --export DIR                    write every live buffer's text to DIR (R15.12)
 //   edwind --config … --write-roots                   print the write roots, one per line (for bin/edwind's flags)
 //   edwind --config … --primitives                    print the primitive registry as JSON (R4.48)
+//   edwind --help                                     the usage; bare edwind says to start one with edwin --daemon
 //
 // The process loads Edwin's core headless (host-node.cts), replays the journals, then listens on a local endpoint.
 import fs from 'node:fs';
@@ -14,7 +15,7 @@ import os from 'node:os';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { isMainThread, parentPort } from 'node:worker_threads';
-import { Authority, absoluteFilePath, expandHome, pathToId } from './paths.mts';
+import { Authority, absoluteFilePath, canonicalFilePath, expandHome, pathToId, windowsOperand } from './paths.mts';
 import { daemonDefaults, resolveLocalEndpoint, checkLocalEndpointLength, localEndpointDirectory, prepareLocalEndpoint, verifyLocalEndpoint, removeLocalEndpoint, onProcessStop } from './platform.mts';
 import { AgentAuthority, ProtectedFileError } from './agent-files.mts';
 import { openPromptWriter, PromptStoreBusy } from './agent-startup.mts';
@@ -264,28 +265,35 @@ export class Server {
       const safe = this.image.bootGuard();
       const scmDir = path.join(EDWIN, 'scm');
       const host = createHost({ scmDir, configDir: this.cfg.configDir, storage: guardedStorage ?? fileStorage(storageFile, this.log) });
-      if (agent) {
-        const read = (file: string) => {
-          const r = agent.readText(file, { followSymlink: true });
-          if (r.disk.format.binary) throw new Error('Cannot load a binary file as Scheme');
-          return r.text;
-        };
-        host.readFile = (file: string) => {
-          try { return read(file); } catch (e) { if (e instanceof ProtectedFileError) throw e; return null; }
-        };
-        host.config = (name: string) => { try { return read(path.join(scmDir, name)); } catch { return null; } };
-        host.userConfig = (name: string) => { try { return read(path.join(this.cfg.configDir, name)); } catch { return null; } };
-      }
+      /* Scheme loads, including user init, go through the same refusal list as visits. Use the
+         regular-file reader so FIFO replacements cannot stall the evaluator and agent exclusions
+         are checked on the descriptor, before reading. */
+      const readChecked = (file: string): string | null => {
+        try {
+          const operand = process.platform === 'win32' ? windowsOperand(file, process.cwd()).path : expandHome(file);
+          const real = this.auth.checkRead(canonicalFilePath(operand));
+          const r = agent ? agent.readText(real) : readText(real);
+          return r.disk.format.binary ? null : r.text;
+        } catch (e) { if (e instanceof ProtectedFileError) throw e; return null; }
+      };
+      const readConfig = (dir: string, name: string) => { try { return readChecked(path.join(dir, name)); } catch { return null; } };
+      host.readFile = readChecked;
+      host.config = (name: string) => readConfig(scmDir, name);
+      host.userConfig = (name: string) => readConfig(this.cfg.configDir, name);
       if (safe) { host.userConfig = () => null; this.log.warn('start', { event: 'safe_mode', reason: safe.reason }); }
       this.Ed = loadEdwin(host, { mode: 'gen' });
       this.L = (globalThis as any).L; // any: the core sets globalThis.L
-      this.Ed.boot({ host });
+      this.Ed.boot({ host, deferUserInit: true });
       await this.Ed.whenIdle();
       this.buffers = new Buffers({ Ed: this.Ed, auth: this.auth, stateDir: this.cfg.stateDir, log: this.log });
       if (agent && !agent.promptStore) await this.buffers.reload(e => isPromptDraft(agent.promptDir, e));
       else await this.buffers.reload();
       for (const m of MODULES) { await m.install(this); this.modules.push(m); }
       if (agent) { await agentSessionsModule.install(this, mode === 'metadata'); this.modules.push(agentSessionsModule); }
+      /* Init can use the modules' primitives (including model backends and credential handles) and
+         override their settings. An init error must not stop the daemon. */
+      const initErr = this.Ed.loadUserInit();
+      if (initErr) this.log.warn('start', { event: 'init_error', error: initErr });
       /* The image is replayed last, in the runtime its definitions were made in: a logged define may call a
          module's primitive (notes, models, processes, sessions) at definition time (R4.19). */
       this.image.replay(this);

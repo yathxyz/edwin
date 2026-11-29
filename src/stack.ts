@@ -345,8 +345,8 @@ globalThis.Yas = { keyAt, expand, snippets };
 
 /* ---------- themes: the two Modus tinted palettes of the CSS, by name ---------- */
 const THEMES: Record<string, string> = { 'modus-operandi-tinted': 'light', 'modus-vivendi-tinted': 'dark' };
-/* data-theme is shared with the host page: the value Edwin did not set itself is the host's, and
-   auto (disable-theme) puts it back instead of removing the attribute. */
+/* data-theme is the one setting every frame shows (Ed.display.themeOf). It is shared with the host page: the
+   value Edwin did not set itself is the host's, and auto (disable-theme) puts it back instead of removing it. */
 let hostTheme = page.getAttr('theme'), ownTheme: unknown;
 function setThemeAttr(v: string | undefined) {
   const now = page.getAttr('theme');
@@ -364,13 +364,13 @@ ownTheme = hostTheme;
 persistent(() => { const saved = Meta.get('theme', null) as string | null; if (saved && THEMES[saved]) setThemeAttr(THEMES[saved]); });
 const currentTheme = () => (L.call('theme-dark?', []) ? 'modus-vivendi-tinted' : 'modus-operandi-tinted');
 const themeCompleter = (extra: string[]) => () => [...Object.keys(THEMES), ...extra];
-const themeAnnotate = (n: string) => (n === 'auto' ? 'follow the page (prefers-color-scheme or data-theme)' : THEMES[n] === 'light' ? 'light, warm background' : 'dark, blue-black background');
+const themeAnnotate = (n: string) => (n === 'auto' ? 'each frame follows its terminal, window or page' : THEMES[n] === 'light' ? 'light, warm background' : 'dark, blue-black background');
 CMD('load-theme', async () => [await Ed.readMini('Load custom theme: ', '', themeCompleter(['auto']), { kind: 'theme', require: true, annotate: themeAnnotate })], 'THEME',
-  'Enable THEME: modus-operandi-tinted (light), modus-vivendi-tinted (dark), or auto to follow the page.', ([t]: SchemeValue[]) => { const n = nameOf(t); applyTheme(n); Ed.message(n === 'auto' ? 'Following the page theme' : `Loaded ${n}`); return false; });
+  'Enable THEME: modus-operandi-tinted (light), modus-vivendi-tinted (dark), or auto for each frame to follow its terminal, window or page.', ([t]: SchemeValue[]) => { const n = nameOf(t); applyTheme(n); Ed.message(n === 'auto' ? 'Each frame follows its own theme' : `Loaded ${n}`); return false; });
 CMD('modus-themes-select', async () => [await Ed.readMini('Select Modus theme: ', '', themeCompleter([]), { kind: 'theme', require: true, annotate: themeAnnotate })], 'THEME',
   'Switch to one of the Modus tinted themes.', ([t]: SchemeValue[]) => { const n = nameOf(t); applyTheme(n); Ed.message(`Loaded ${n}`); return false; });
 CMD('modus-themes-toggle', '', '', 'Switch between modus-operandi-tinted and modus-vivendi-tinted.', () => { const n = currentTheme() === 'modus-vivendi-tinted' ? 'modus-operandi-tinted' : 'modus-vivendi-tinted'; applyTheme(n); Ed.message(`Loaded ${n}`); return false; });
-CMD('disable-theme', '', '', 'Follow the page theme again.', () => { applyTheme('auto'); Ed.message('Following the page theme'); return false; });
+CMD('disable-theme', '', '', 'Let each frame follow its terminal, window or page again.', () => { applyTheme('auto'); Ed.message('Each frame follows its own theme'); return false; });
 D('custom-enabled-themes', '', 'The theme in effect, as a one-element list.', () => listOf([intern(currentTheme())]));
 
 /* ---------- project files ---------- */
@@ -567,7 +567,7 @@ function makeGrepBuffer(name: string, file: GrepFile, temporary = false) {
   const b = Ed.getBufferCreate(Ed.getBuffer(name) ? L.call('generate-new-buffer-name', [name]) as string : name);
   if (!temporary) b.file = name;
   b.mode = Ed.modeFor(name);
-  if (typeof file === 'string') { b.text = file; b.modified = false; Ed.clearUndo(b); }
+  if (typeof file === 'string') { b.text = file; Ed.clearUndo(b); Ed.markSaved(b); }
   else Ed.installDiskFile(b, file);
   return b;
 }
@@ -643,24 +643,33 @@ CMD('project-find-regexp', async () => {
     const picked = await Ed.readMini('Match: ', '', () => labels, { kind: 'grep-match', require: true, keepOrder: true, onSelect: preview });
     x = byLabel.get(picked)!;
   } finally { Ed.withFrame(owner, clear); }
-  let b: EdBuffer;
-  if ('buffer' in x.source) b = grepLiveBuffer(x) ?? grepStale();
-  else {
+  let b: EdBuffer, version: number;
+  if ('buffer' in x.source) {
+    b = grepLiveBuffer(x) ?? grepStale();
+    version = x.source.version;
+  } else {
     const { revision } = x.source;
     if (grepOpenFile(x.name)) return grepStale();
     const load = Ed.jobs.start({ name: `Read match ${x.name}`, owner: dir, foreground: true, quiet: true }, async ctx => {
-      let file: GrepFile | null = null;
-      try { file = await readGrepFile(files, x.name, ctx.onCancel); }
-      catch (e) { ctx.throwIfCancelled(); }
+      let file: GrepFile | null = null, stamp: string | null | undefined;
+      try {
+        if (!files?.readForVisit) stamp = Ed.diskStamp(x.name);
+        file = await readGrepFile(files, x.name, ctx.onCancel);
+      } catch (e) { ctx.throwIfCancelled(); }
       if (file === null || grepRevision(file) !== revision) return grepStale();
-      return file;
+      return { file, stamp };
     });
-    const file = await Ed.jobs.wait(load);
+    const { file, stamp } = await Ed.jobs.wait(load);
     if (grepOpenFile(x.name)) return grepStale();
     b = makeGrepBuffer(x.name, file);
+    version = b.ver; // A visit hook may edit the buffer after the checked snapshot was installed.
+    if (stamp !== undefined) Ed.noteDisk(b, stamp);
+    else if (typeof file !== 'string' && 'rope' in file && file.diskStamp !== undefined && Ed.looksAt(x.name))
+      Ed.noteDisk(b, file.diskStamp);
     H.visited?.(b, b.name, false);
+    Ed.runFileVisitHooks(b);
   }
-  return [x.name, x.line, x.col, orig.b, orig.pt, b, b.ver];
+  return [x.name, x.line, x.col, orig.b, orig.pt, b, version];
 }, 'FILE LINE COL', 'Search the current project directory, or saved and open files. Pick a match and jump to it (SPC p g).', ([name, line, col, ob, opt, target, version]: SchemeValue[]) => {
   const go = (b: EdBuffer | null | false) => {
     if (!b) return false;

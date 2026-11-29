@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
 
@@ -622,6 +623,95 @@ test('themes, set-face-color!, markdown and Org faces resolve to colours', async
   assert.deepEqual(D.glyphsOf({ text: '*b*', runs: [{ s: 0, e: 1, cls: 'oh' }, { s: 1, e: 2, cls: 'obb' }, { s: 2, e: 3, cls: 'oh' }] }).map((g: Edwin) => g.w), [0, 1, 0]);
 });
 
+test('one theme setting reaches every frame: the terminal\'s, the window\'s and the page\'s', async () => {
+  await show('d14.scm', 'scheme-mode', '(define (f x) "doc" ; note\n  (+ x 1))\n', 3);
+  /* native/js/term.ts, the terminal renderer, untyped here as in term.test.mts */
+  const T = createRequire(import.meta.url)('../native/js/term.ts') as { encoder(o: { color: string }): { draw(m: Model): string } };
+  const sgr = (hex: string) => { const n = parseInt(hex.slice(1), 16); return `48;2;${n >> 16};${(n >> 8) & 255};${n & 255}`; };
+  let wm: Model | null = null;
+  const win = Ed.makeFrame(null, { backend: { gui: true, theme: 'light', size: () => size, draw: (m: Model) => { wm = m; } } });
+  const both = () => { win._rkey = null; const m = draw(); return [m, wm!] as const; };
+  const dark = () => L.call('theme-dark?', []) === true;
+  /* the faces a frame that found out dark by itself draws: what the setting must give every frame */
+  D.setTheme(frame, 'dark');
+  const own = both()[0];
+  assert.equal(own.theme, 'dark');
+  assert.ok(own.faces.length > 4, 'the buffer shows several faces');
+  D.setTheme(frame, 'light');   // the terminal said light, the window says light
+  assert.equal(both()[0].theme, 'light');
+  assert.equal(host.page.getAttr('theme'), undefined, 'no setting yet');
+
+  ev("(load-theme 'modus-vivendi-tinted)");
+  let [tm, gm] = both();
+  assert.equal(tm.theme, 'dark'); assert.equal(gm.theme, 'dark');
+  assert.deepEqual(tm.faces, own.faces, 'every face of the terminal frame is the dark one');
+  assert.deepEqual(gm.faces[0], D.resolveFace('default', 'dark'), 'the window frame\'s too');
+  assert.equal(host.page.getAttr('theme'), 'dark', 'the page\'s stylesheet (data-theme) follows the same setting');
+  assert.equal(dark(), true);
+  let out = T.encoder({ color: 'truecolor' }).draw(tm);
+  assert.ok(out.includes(sgr(D.PALETTE.dark.bg)) && !out.includes(sgr(D.PALETTE.light.bg)), 'the terminal draws the dark background');
+
+  ev('(modus-themes-toggle)');
+  [tm, gm] = both();
+  assert.equal(tm.theme, 'light'); assert.equal(gm.theme, 'light');
+  assert.equal(host.page.getAttr('theme'), 'light'); assert.equal(dark(), false);
+  out = T.encoder({ color: 'truecolor' }).draw(tm);
+  assert.ok(out.includes(sgr(D.PALETTE.light.bg)) && !out.includes(sgr(D.PALETTE.dark.bg)), 'the terminal draws the light background');
+  assert.notDeepEqual(tm.faces, own.faces);
+
+  /* auto: each frame shows what it found out again */
+  D.setTheme(frame, 'dark');
+  ev('(disable-theme)');
+  [tm, gm] = both();
+  assert.equal(tm.theme, 'dark'); assert.deepEqual(tm.faces, own.faces);
+  assert.equal(gm.theme, 'light', 'the window\'s backend says light');
+  assert.equal(dark(), true, 'theme-dark? is the selected frame\'s');
+  Ed.selectFrame(win);
+  assert.equal(dark(), false);
+  Ed.selectFrame(frame);
+  Ed.deleteFrame(win);
+  D.setTheme(frame, null);
+});
+
+test('a jump pulses its line in the terminal\'s and the window\'s frames, then the pulse clears', async () => {
+  await show('d15.scm', 'scheme-mode', 'one\ntwo\n(define x "s")\nfour\n', 0);
+  ev('(set! display-line-numbers #t)');
+  let wm: Model | null = null;
+  const win = Ed.makeFrame(null, { backend: { gui: true, theme: 'light', size: () => size, draw: (m: Model) => { wm = m; } } });
+  const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+  try {
+    for (const [f, last] of [[frame, () => model!], [win, () => wm!]] as const) {
+      Ed.selectFrame(f);
+      Ed.deleteOtherWindows();
+      Ed.setWindowBuffer(Ed.getBufferCreate('d15.scm'));
+      E.current.pt = 0;
+      await feed(['3', 'G']);   // evil-goto-line is on post-command-pulse
+      const m = last(), pulse = D.PALETTE[m.theme].pulse;
+      assert.ok(E.pulse, 'the jump set the pulse');
+      assert.equal(row(m, 2).slice(0, 17), ' 3 (define x "s")');
+      /* fontified cells (keyword, name, string) and plain ones (the space after the text); the parens show
+         the show-paren match face, which outranks the pulse, as on the page */
+      for (const x of [5, 11, 14, 20, size.cols - 1]) assert.equal(faceAt(m, x, 2).bg, pulse, `cell ${x} of the jumped-to line has the pulse face`);
+      assert.equal(faceAt(m, 1, 2).bg, D.PALETTE[m.theme].hl, 'the line number keeps its own face, as on the page');
+      assert.equal(faceAt(m, 5, 2).fg, D.PALETTE[m.theme].kw, 'the keyword keeps its own colour');
+      assert.equal(faceAt(m, 14, 2).fg, D.PALETTE[m.theme].st, 'the string keeps its own colour');
+      assert.equal(faceAt(m, 11, 2).fg, D.PALETTE[m.theme].fn, 'the defined name keeps its own colour');
+      assert.notEqual(faceAt(m, 3, 1).bg, pulse, 'the other lines do not pulse');
+      assert.notEqual(faceAt(m, 3, 3).bg, pulse);
+      await sleep(450);   // extras.ts clears it after 350 ms and redraws
+      const after = last();
+      assert.notEqual(after, m, 'the clearing redrew the frame');
+      assert.equal(E.pulse, null);
+      for (const x of [5, 11, 14]) assert.equal(faceAt(after, x, 2).bg, D.PALETTE[after.theme].hl, `cell ${x} is back to the current-line face`);
+      assert.equal(faceAt(after, 5, 2).fg, D.PALETTE[after.theme].kw, 'the keyword keeps its colour');
+    }
+  } finally {
+    Ed.selectFrame(frame);
+    Ed.deleteFrame(win);
+    ev('(set! display-line-numbers #f)');
+  }
+});
+
 test('a wrapped line taller than the window keeps the cursor row in view', async () => {
   const long = 'x'.repeat(1500);
   const b = await show('d13.txt', 'fundamental-mode', long + '\nend', 1490);
@@ -904,18 +994,18 @@ test('PALETTE is index.html\'s palette, light and dark', () => {
   assert.deepEqual(D.PALETTE.dark, tokens(':root:not([data-theme="light"]) {'), 'the dark scheme of prefers-color-scheme');
 });
 
-test('FACES mirror the page\'s stylesheets: index.html, markdown-mode and Org', () => {
+test('FACES mirror the page\'s stylesheets: index.html, markdown-mode, Org, dired, brain, commit messages and git\'s status', () => {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const at = html.indexOf('\n<style>'), style = html.slice(at, html.indexOf('</style>', at));   // the page's own sheet, after the skeleton's
   /* index.html selectors and the face each one is */
   const SEL: Record<string, string> = {
-    '.kw': 'kw', '.fn': 'fn', '.st': 'st', '.dc': 'dc', '.cm': 'cm', '.co': 'co', '.nu': 'nu', '.qu': 'qu', '.pa': 'pa',
+    '.kw': 'kw', '.fn': 'fn', '.st': 'st', '.dc': 'dc', '.cm': 'cm', '.co': 'co', '.nu': 'nu', '.qu': 'qu', '.pa': 'pa', '.ty': 'ty', '.bi': 'bi', '.pr': 'pr',
     '.scheme-result': 'scheme-result', '.scheme-error': 'scheme-error',
     '.pa.d0': 'pa.d0', '.pa.d1': 'pa.d1', '.pa.d2': 'pa.d2', '.pa.d3': 'pa.d3', '.pa.d4': 'pa.d4', '.pa.d5': 'pa.d5',
     '.rg': 'rg', '.lz': 'lz', '.im': 'im', '.pm': 'pm', '.px': 'px', '.avy': 'avy', '#snipe div': 'snipe',
     '#frame .inline-image-note': 'inline-image-note',
     '.cursor-secondary': 'cursor-secondary',
-    '.win.selected .ln.cl': 'cl', '.text.numbers .ln::before': 'ln', '.text.numbers .ln.cl::before': 'ln.cl',
+    '.win.selected .ln.cl': 'cl', '.ln.pulse': 'pulse', '.text.numbers .ln::before': 'ln', '.text.numbers .ln.cl::before': 'ln.cl',
     '.modeline': 'modeline', '.win:not(.selected) .modeline': 'modeline.inactive', '.ml-tag': 'ml-tag',
     '.ml-tag[data-state="insert"]': 'ml-tag.insert', '.ml-tag[data-state="visual"]': 'ml-tag.visual', '.ml-tag[data-state="replace"]': 'ml-tag.replace',
     '.ml-tag[data-state="operator"]': 'ml-tag.operator', '.ml-tag[data-state="motion"]': 'ml-tag.motion', '.ml-tag[data-state="emacs"]': 'ml-tag.emacs',
@@ -927,7 +1017,7 @@ test('FACES mirror the page\'s stylesheets: index.html, markdown-mode and Org', 
   const fromCss: Record<string, Spec> = {};
   const add = (k: string, sp: Spec) => { fromCss[k] = Object.assign(fromCss[k] || {}, sp); };
   for (const [sel, sp] of rules(style)) if (SEL[sel]) add(SEL[sel], sp);
-  for (const id of ['markdown-css', 'org-css', 'dired-css', 'brain-css']) {
+  for (const id of ['markdown-css', 'org-css', 'dired-css', 'brain-css', 'vc-css', 'vc-git-css']) {
     assert.ok(sheets[id], id + ' was registered');
     for (const [sel, sp] of rules(sheets[id])) { const m = /^\.text \.([\w-]+)$/.exec(sel); if (m) add(m[1], sp); }
   }

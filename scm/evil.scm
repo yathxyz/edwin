@@ -257,11 +257,16 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
       (forward-char 1))))
 
 (define (evil--forward-word-end-1 big)
-  (unless (eobp) (forward-char 1))
-  (while (and (not (eobp)) (memv (evil--cls #f big) '(0 3))) (forward-char 1))
-  (let ((c (evil--cls #f big)))
-    (while (and (< (+ (point) 1) (point-max)) (= (evil--cls (+ (point) 1) big) c))
-      (forward-char 1))))
+  "Move to the end of the next word. With no word before the end of the buffer, stay, so e (and cw, ysw)
+never runs past the last word's end onto the final newline."
+  (let ((start (point)))
+    (unless (eobp) (forward-char 1))
+    (while (and (not (eobp)) (memv (evil--cls #f big) '(0 3))) (forward-char 1))
+    (if (eobp)
+        (goto-char start)
+        (let ((c (evil--cls #f big)))
+          (while (and (< (+ (point) 1) (point-max)) (= (evil--cls (+ (point) 1) big) c))
+            (forward-char 1))))))
 
 (define (evil--backward-word-begin-1 big)
   (unless (bobp) (backward-char 1))
@@ -462,15 +467,15 @@ With COUNT, move to COUNT percent of the way through the buffer."
 (evil-define-text-object (evil-a-WORD count) "A WORD and the blanks after it (aW)." (evil--word-object count #t #t))
 (evil-define-text-object (evil-inner-paragraph count) "A paragraph, or a run of blank lines (ip)." (evil--paragraph count #f))
 (evil-define-text-object (evil-a-paragraph count) "A paragraph and the blank lines after it (ap)." (evil--paragraph count #t))
-(evil-define-text-object (evil-inner-paren count) "The text inside ( and ) (i( or ib)." (evil--pair-object #\( #\) count #f))
-(evil-define-text-object (evil-a-paren count) "The text with its ( and ) (a( or ab)." (evil--pair-object #\( #\) count #t))
-(evil-define-text-object (evil-inner-bracket count) "The text inside [ and ] (i[)." (evil--pair-object #\[ #\] count #f))
-(evil-define-text-object (evil-a-bracket count) "The text with its [ and ] (a[)." (evil--pair-object #\[ #\] count #t))
-(evil-define-text-object (evil-inner-curly count) "The text inside { and } (i{ or iB)." (evil--pair-object #\{ #\} count #f))
-(evil-define-text-object (evil-a-curly count) "The text with its { and } (a{ or aB)." (evil--pair-object #\{ #\} count #t))
-(evil-define-text-object (evil-inner-angle count) "The text inside < and > (i<)." (evil--pair-object #\< #\> count #f))
-(evil-define-text-object (evil-an-angle count) "The text with its < and > (a<)." (evil--pair-object #\< #\> count #t))
-(evil-define-text-object (evil-inner-double-quote count) "The text inside double quotes on this line (i\")." (evil--quote-object #\" #f))
+(evil-define-text-object (evil-inner-paren count) "The text inside ( and ) (i( or ib)." (evil--pair-text-object #\( #\) count #f))
+(evil-define-text-object (evil-a-paren count) "The text with its ( and ) (a( or ab)." (evil--pair-text-object #\( #\) count #t))
+(evil-define-text-object (evil-inner-bracket count) "The text inside [ and ] (i[)." (evil--pair-text-object #\[ #\] count #f))
+(evil-define-text-object (evil-a-bracket count) "The text with its [ and ] (a[)." (evil--pair-text-object #\[ #\] count #t))
+(evil-define-text-object (evil-inner-curly count) "The text inside { and } (i{ or iB)." (evil--pair-text-object #\{ #\} count #f))
+(evil-define-text-object (evil-a-curly count) "The text with its { and } (a{ or aB)." (evil--pair-text-object #\{ #\} count #t))
+(evil-define-text-object (evil-inner-angle count) "The text inside < and > (i<)." (evil--pair-text-object #\< #\> count #f))
+(evil-define-text-object (evil-an-angle count) "The text with its < and > (a<)." (evil--pair-text-object #\< #\> count #t))
+(evil-define-text-object (evil-inner-double-quote count) "The text inside double quotes (i\"): in Lisp the string point is in, else the next on this line." (evil--quote-object #\" #f))
 (evil-define-text-object (evil-a-double-quote count) "A double-quoted string and the blanks after it (a\")." (evil--quote-object #\" #t))
 (evil-define-text-object (evil-inner-single-quote count) "The text inside single quotes on this line (i')." (evil--quote-object #\' #f))
 (evil-define-text-object (evil-a-single-quote count) "A single-quoted string and the blanks after it (a')." (evil--quote-object #\' #t))
@@ -556,10 +561,10 @@ On whole lines the first line and its indentation stay."
   (evil--shift beg end count #f))
 
 (evil-define-operator (evil-indent beg end type)
-  "Reindent the lines from BEG to END (=)."
-  (if (lisp-buffer?)
-      (indent-region beg end)
-      (message "No indentation rules for ~a" (major-mode)))
+  "Reindent the lines from BEG to END (=): as Lisp in Scheme buffers, else by the buffer's tree."
+  (cond ((lisp-buffer?) (indent-region beg end))
+        ((syntax-indent-region beg end))
+        (else (message "No indentation rules for ~a" (major-mode))))
   (goto-char beg)
   (evil--first-non-blank))
 
@@ -716,12 +721,35 @@ On whole lines the first line and its indentation stay."
 
 ;;;; Entering Insert state
 
+(define (evil--between-pair?)
+  "#t when point is between an opening bracket and its closing one, with electric-pair-mode on."
+  (and electric-pair-enabled
+       (let ((close (assv (char-before) '((#\( . #\)) (#\[ . #\]) (#\{ . #\})))))
+         (and close (eqv? (char-after) (cdr close))))))
+
 (evil-define-command (evil-newline-and-indent)
-  "Insert a newline, then indent like the line above (RET in Insert state)."
+  "Insert a newline, then indent (RET in Insert state): in Lisp as Lisp, and inside a ; comment go on with it; by
+the buffer's tree where its grammar has indent rules, the blanks before point taken away first, and between two
+brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, and on a line the rules leave alone
+(inside a string or a block comment), like the line above."
   (interactive "*")
-  (let ((indent (evil--line-indentation)))
-    (insert "\n")
-    (if (lisp-buffer?) (lisp-indent-line) (insert indent))))
+  (let ((indent (evil--line-indentation))
+        (prefix (lisp-newline-prefix))
+        (pair (evil--between-pair?)))
+    (cond ((lisp-buffer?) (insert "\n") (insert prefix) (lisp-indent-line))
+          ((syntax-indent-line)
+           (let ((end (point)))
+             (skip-chars-backward " \t")
+             (delete-region (point) end))
+           (insert "\n")
+           (unless (syntax-indent-line #t) (insert indent))
+           (when pair
+             (insert "\n")
+             (syntax-indent-line)
+             (forward-line -1)
+             (end-of-line)
+             (syntax-indent-line)))
+          (else (insert "\n") (insert indent)))))
 
 (evil-define-command (evil-insert count)
   "Insert before point; COUNT repeats the text (i)."
@@ -747,10 +775,14 @@ On whole lines the first line and its indentation stay."
   (evil-insert-state count))
 
 (evil-define-command (evil-open-below count)
-  "Open a new line below this one and insert there (o)."
+  "Open a new line below this one and insert there (o): the new line indented, this one left as it is."
   (interactive "<c>")
   (evil--end-of-line-or-fold)
-  (evil-newline-and-indent)
+  (if (lisp-buffer?)
+      (evil-newline-and-indent)
+      (let ((indent (evil--line-indentation)))
+        (insert "\n")
+        (unless (syntax-indent-line) (insert indent))))
   (evil-insert-state count #t))
 
 (evil-define-command (evil-open-above count)
@@ -760,7 +792,9 @@ On whole lines the first line and its indentation stay."
     (beginning-of-line)
     (insert "\n")
     (backward-char 1)
-    (if (lisp-buffer?) (lisp-indent-line) (insert indent)))
+    (cond ((lisp-buffer?) (lisp-indent-line))
+          ((syntax-indent-line))
+          (else (insert indent))))
   (evil-insert-state count #t))
 
 (evil-define-command (evil-insert-resume count)
@@ -817,24 +851,59 @@ On whole lines the first line and its indentation stay."
   "Characters that name a pair, with the strings that open and close it.
 An opening bracket adds spaces inside; a closing one does not.")
 
-(define (evil--surround-strings char)
-  "The opening and closing strings for CHAR, as a pair.  Unknown characters surround with themselves."
+(define (evil--surround-opener? char)
+  "Whether CHAR is an opening bracket: it pads a pair it adds, and trims the blanks inside one it takes away."
+  (memv char '(#\( #\[ #\{ #\<)))
+
+(define (evil--surround-strings char fname)
+  "The opening and closing strings for CHAR, as a pair.  f is a call of the function FNAME around the text;
+unknown characters surround with themselves."
   (let ((p (assv char evil-surround-pairs)))
-    (cond ((not p) (let ((s (char->string char))) (cons s s)))
-          ((memv char '(#\( #\[ #\{ #\<)) (cons (string-append (cadr p) " ") (string-append " " (caddr p))))
+    (cond ((eqv? char #\f) (cons (string-append (or fname "") "(") ")"))
+          ((not p) (let ((s (char->string char))) (cons s s)))
+          ((evil--surround-opener? char) (cons (string-append (cadr p) " ") (string-append " " (caddr p))))
           (else (cons (cadr p) (caddr p))))))
 
-(evil-define-operator (evil-surround-region beg end type char)
-  "Put the pair named by CHAR around the text from BEG to END (ys and S)."
-  (interactive "<R><C>")
-  (let ((pair (evil--surround-strings char)))
+(define (evil--surround-wrap beg end pair)
+  "Put PAIR around the text from BEG to END.  A pad blank is left out where the text starts or ends a line."
+  (let ((open (car pair)) (close (cdr pair)))
     (save-excursion
       (goto-char end)
-      (when (and (eq? type 'line) (eqv? (char-before end) #\newline)) (backward-char 1))
-      (insert (cdr pair))
+      (insert (if (and (eqv? (char-before end) #\newline) (string-prefix? " " close))
+                  (string-trim-left close)
+                  close))
       (goto-char beg)
-      (insert (car pair)))
-    (goto-char beg)))
+      (insert (if (and (eqv? (char-after beg) #\newline) (string-suffix? " " open))
+                  (string-trim-right open)
+                  open)))))
+
+(define (evil--surround-insert beg end type char fname own-lines)
+  "Put the pair named by CHAR (f: a call of FNAME) around the text from BEG to END of TYPE.  Lines (type line)
+are wrapped from the first line's first non-blank to the last line's last non-blank; more than one line, or
+OWN-LINES, puts the pair on lines of their own at the first line's indentation instead."
+  (let ((pair (evil--surround-strings char fname)))
+    (if (not (eq? type 'line))
+        (begin (evil--surround-wrap beg end pair) (goto-char beg))
+        (let* ((last (if (and (> end beg) (eqv? (char-before end) #\newline)) (- end 1) end))
+               (text-beg (save-excursion (goto-char beg) (skip-chars-forward " \t" last) (point)))
+               (indent (buffer-substring beg text-beg)))
+          (if (or own-lines (save-excursion (goto-char beg) (search-forward "\n" last #t)))
+              (begin
+                (save-excursion
+                  (goto-char last)
+                  (insert "\n" indent (string-trim-left (cdr pair)))
+                  (goto-char beg)
+                  (insert indent (string-trim-right (car pair)) "\n"))
+                (goto-char text-beg))
+              (let ((text-end (save-excursion (goto-char last) (skip-chars-backward " \t" text-beg) (point))))
+                (evil--surround-wrap text-beg text-end pair)
+                (goto-char text-beg)))))))
+
+(evil-define-operator (evil-surround-region beg end type char fname)
+  "Put the pair named by CHAR around the text from BEG to END (S in Visual state; ys calls it as an operator).
+f prompts for a function name and wraps the text in a call of it.  Linewise, the pair goes on lines of its own."
+  (interactive "<R><surround>")
+  (evil--surround-insert beg end type char fname (eq? type 'line)))
 
 (define (evil--surround-bounds char)
   "The pair around point that CHAR names, as (OPEN-START OPEN-END CLOSE-START CLOSE-END), or #f."
@@ -850,33 +919,31 @@ An opening bracket adds spaces inside; a closing one does not.")
              ;; the quote object is the inside; the quotes sit just outside it
              (list (- (car r) 1) (car r) (cadr r) (+ (cadr r) 1))))))
 
-(evil-define-command (evil-surround-delete char)
-  "Delete the pair named by CHAR around point, and any blanks just inside it (ds)."
-  (interactive "<C>")
+(define (evil--surround-take char)
+  "Delete the pair named by CHAR around point; return where what it held now starts and ends, as a pair.  An
+opening bracket also takes the blanks just inside the pair, a closing one leaves them; newlines stay."
   (let ((b (evil--surround-bounds char)))
     (unless b (user-error "No surrounding ~a" char))
-    (let ((o1 (car b)) (o2 (cadr b)) (c1 (caddr b)) (c2 (cadddr b)))
-      (save-excursion
-        (goto-char c1)
-        (skip-chars-backward " \t" o2)
-        (delete-region (point) c2)
-        (goto-char o2)
-        (skip-chars-forward " \t" c1)
-        (delete-region o1 (point)))
-      (goto-char o1))))
+    (let* ((o1 (car b)) (o2 (cadr b)) (c1 (caddr b)) (c2 (cadddr b))
+           (trim (evil--surround-opener? char))
+           (ib (if trim (save-excursion (goto-char o2) (skip-chars-forward " \t" c1) (point)) o2))
+           (ie (if trim (save-excursion (goto-char c1) (skip-chars-backward " \t" ib) (point)) c1)))
+      (delete-region ie c2)
+      (delete-region o1 ib)
+      (cons o1 (- ie (- ib o1))))))
 
-(evil-define-command (evil-surround-change old new)
-  "Replace the pair OLD around point with the pair NEW (cs)."
-  (interactive "<C><C>")
-  (let ((b (evil--surround-bounds old)))
-    (unless b (user-error "No surrounding ~a" old))
-    (let ((inner (buffer-substring (cadr b) (caddr b)))
-          (pair (evil--surround-strings new))
-          (start (car b)))
-      (delete-region (car b) (cadddr b))
-      (goto-char start)
-      (insert (car pair) (string-trim inner) (cdr pair))
-      (goto-char start))))
+(evil-define-command (evil-surround-delete char)
+  "Delete the pair named by CHAR around point (ds).  ds( takes the blanks just inside it too, ds) does not."
+  (interactive "<C>")
+  (goto-char (car (evil--surround-take char))))
+
+(evil-define-command (evil-surround-change old new fname)
+  "Replace the pair OLD around point with the pair NEW (cs); NEW f prompts for a function name.  The blanks inside
+go as ds OLD takes them, and the lines inside stay."
+  (interactive "<C><surround>")
+  (let ((inner (evil--surround-take old)))
+    (evil--surround-wrap (car inner) (cdr inner) (evil--surround-strings new fname))
+    (goto-char (car inner))))
 
 (define-command (evil-surround-edit)
   "After an operator, s means surround: ys{motion}{char} adds a pair, ds{char} removes one, cs{old}{new} replaces one."
@@ -975,65 +1042,58 @@ line-local finds.  With ARG, on when it is positive."
 
 ;;;; Comments: gc is an operator, gcc comments the line
 
-(define (comment-prefix)
-  "The comment marker for the current buffer."
-  (case (major-mode)
-    ((scheme-mode scheme-interaction-mode) ";; ")
-    ((org-mode) "# ")
-    (else "# ")))
-
 (evil-define-operator (evil-comment-operator beg end type)
-  "Comment the lines from BEG to END out, or back in when they all are (gc)."
-  (let* ((prefix (comment-prefix))
-         (marker (string-trim prefix))
-         (lines (count-lines beg end))
-         (all-commented
-          (save-excursion
-            (goto-char beg)
-            (let loop ((i 0))
-              (cond ((= i lines) #t)
-                    ((begin (back-to-indentation) (or (looking-at (string-append (regexp-quote marker))) (eolp)))
-                     (forward-line 1) (loop (+ i 1)))
-                    (else #f))))))
-    (save-excursion
-      (goto-char beg)
-      (dotimes (_ lines)
-        (back-to-indentation)
-        (if all-commented
-            (when (looking-at (string-append (regexp-quote marker) " ?"))
-              (replace-match ""))
-            (unless (eolp) (insert prefix)))
-        (forward-line 1)))
-    (goto-char beg)
-    (evil--first-non-blank)))
+  "Comment the lines from BEG to END out, in the mode's comment syntax, or back in when they all are (gc).
+The rule is comment-toggle-lines's, which M-; uses too."
+  (comment-toggle-lines beg (count-lines beg end))
+  (goto-char beg)
+  (evil--first-non-blank))
 
 
 ;;;; Expand region: SPC v grows the selection, SPC V shrinks it again
 
 (define expreg--stack '() "Selections before each expansion, newest first.")
 
-(define (expreg--candidates)
-  "Candidate regions around point, smallest first, as (BEG . END) pairs."
-  (let ((cands '()))
+(define (expreg--candidates sel)
+  "Candidate regions around point, smallest first, as (BEG . END) pairs. Where the buffer has a syntax tree,
+its nodes holding SEL (the selection, or the character at point when it is #f) take the place of the WORD, the
+line and the paragraph, and the word is kept only where the innermost node holds it: a run of punctuation, such
+as a closing bracket and the semicolon after it, is one word cutting across nodes."
+  (let* ((cands '())
+         (ns (and (not (lisp-buffer?))
+                  (syntax-node-bounds (if sel (car sel) (point)) (if sel (cdr sel) (+ (point) 1)))))
+         (nodes (and (pair? ns) ns))
+         (word (evil--word-object 1 #f #f)))
     (define (add! r) (when (and r (< (car r) (cadr r))) (push! (cons (car r) (cadr r)) cands)))
-    (add! (evil--word-object 1 #f #f))
-    (if (lisp-buffer?) (add! (symbol-bounds-at-point)) (add! (evil--word-object 1 #t #f)))
+    (when (or (not nodes)
+              (and word (<= (car (car nodes)) (car word)) (<= (cadr word) (cadr (car nodes)))))
+      (add! word))
+    (cond ((lisp-buffer?) (add! (symbol-bounds-at-point)))
+          (nodes (for-each add! nodes))
+          (else (add! (evil--word-object 1 #t #f))))
     (when (lisp-buffer?)
+      ;; the string point is in: its text, then the string with its quotes
+      (let ((s (evil--quote-object #\" #f)))
+        (when (and s (<= (- (car s) 1) (point)) (< (point) (+ (cadr s) 1)))
+          (add! s)
+          (add! (list (- (car s) 1) (+ (cadr s) 1)))))
       (let loop ((n 1))
         (when (< n 20)
           (let ((inner (evil--pair-object #\( #\) n #f)) (outer (evil--pair-object #\( #\) n #t)))
             (when inner (add! inner) (add! outer) (loop (+ n 1)))))))
-    (add! (list (line-beginning-position) (min (point-max) (+ 1 (line-end-position)))))
-    (add! (evil--paragraph 1 #f))
+    (unless nodes
+      (add! (list (line-beginning-position) (min (point-max) (+ 1 (line-end-position)))))
+      (add! (evil--paragraph 1 #f)))
     (add! (list (point-min) (point-max)))
     (sort (delete-duplicates cands) (lambda (a b) (< (- (cdr a) (car a)) (- (cdr b) (car b)))))))
 
 (evil-define-command (expreg-expand)
-  "Select the smallest region larger than the current selection: word, sexp, list, line, paragraph, buffer (SPC v)."
+  "Select the smallest region larger than the current selection: word, sexp, list, line, paragraph, buffer, or
+where the buffer has a syntax tree, the nodes of the tree around it (SPC v)."
   #:no-repeat
   (let* ((sel (and (evil-visual-state?) (cons (min (point) (mark)) (+ 1 (max (point) (mark))))))
          (next (find (lambda (c) (or (not sel) (and (<= (car c) (car sel)) (>= (cdr c) (cdr sel)) (not (equal? c sel)))))
-                     (expreg--candidates))))
+                     (expreg--candidates sel))))
     (unless next (user-error "Nothing larger to select"))
     (unless (evil-visual-state?) (set! expreg--stack '()))
     (when sel (push! sel expreg--stack))
@@ -1272,7 +1332,8 @@ SEARCH   /re ?re n N * #     Vim regexps: \\( \\) \\| \\< \\> \\{n,m} \\zs \\ze 
 
 OPERATORS take a motion or text object, or act on a selection:
          d delete  c change  y yank  > < shift  = indent
-         gu gU g~ case  g? rot13   (doubled: dd cc yy >> gUU)
+         gu gU g~ case  g? rot13   ! filter through a shell command
+         (doubled: dd cc yy >> gUU !!)
 TEXT OBJECTS  iw aw iW aW ip ap  i( a( ib  i[ a[  i{ a{ iB  i< a<
          i\" a\" i' a' i` a`         e.g. ciw, da(, yap, >ip, gUiw
 
@@ -1297,6 +1358,8 @@ EX       :w [file]  :q[!]  :wq  :x  :e file  :e!  :sav file  :r file
          :s/re/new/g  :%s//new/g  :&  :g/re/d  :v/re/d  :g/re/normal A;
          :d :y :> :< :j :m 0 :t $ :pu :sort :normal :noh
          :set nu rnu wrap ic scs hls ws sw=4  :reg  :marks  :so
+         :cn :cp :cc N next, previous, Nth error (M-g n, M-g p)
+         :!cmd runs a shell command   :%!sort filters lines through one
          :(+ 1 2) evaluates Scheme.  :h name describes a procedure.
 
 LEADER   SPC f f find file   SPC b b switch buffer   SPC SPC palette
@@ -1389,7 +1452,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
    ("tabm[ove]" . evil-ex-tab-move) ("tabrename" . evil-ex-tab-rename) ("tabundo" . tab-undo)
    ("undotree" . undo-tree-visualize) ("history" . buffer-history)
    ("sp[lit]" . evil-window-split-file) ("vs[plit]" . evil-window-vsplit-file) ("new" . evil-window-new)
-   ("on[ly]" . evil-window-close-others) ("clo[se]" . delete-window) ("q[uit]" . evil-quit)))
+   ("on[ly]" . evil-window-close-others) ("clo[se]" . delete-window) ("q[uit]" . evil-quit)
+   ("!" . evil-ex-shell-command)))
 
 ;;;; Key bindings
 
@@ -1481,6 +1545,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "g ~" 'evil-invert-case   "g u" 'evil-downcase      "g U" 'evil-upcase
   "g ?" 'evil-rot13
   ">" 'evil-shift-right     "<" 'evil-shift-left      "=" 'evil-indent
+  "!" 'evil-shell-command
   "." 'evil-repeat
   "q" 'evil-record-macro    "@" 'evil-execute-macro
   "m" 'evil-set-mark
@@ -1531,7 +1596,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 
 ;; Dired, as evil-collection binds it.  j and k move; the marks choose what
 ;; D, R and C act on, and with none they act on the file at point.
-(set! evil-motion-state-modes (append evil-motion-state-modes '(dired-mode)))
+(set! evil-motion-state-modes (append evil-motion-state-modes '(dired-mode git-status-mode git-log-mode git-revision-mode git-blame-mode
+                                                                jj-log-mode jj-change-mode)))
 (evil-define-key 'motion 'dired-mode
   "RET" 'dired-find-file
   "-" 'dired-up-directory
@@ -1551,6 +1617,231 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "+" 'dired-create-directory
   "Y" 'dired-copy-filename-as-kill)
 
+;; git's status buffer (SPC g g), as evil-collection binds magit's: TAB folds
+;; the section at point, g r reads the repository again, C-j and C-k step
+;; through the sections, g j and g k through those of the same depth.
+(evil-define-key 'motion 'git-status-mode
+  "TAB" 'git-status-toggle
+  "RET" 'git-status-visit
+  "g r" 'git-status-refresh
+  "C-j" 'git-status-next-section
+  "C-k" 'git-status-previous-section
+  "g j" 'git-status-next-sibling
+  "g k" 'git-status-previous-sibling
+  "q" 'quit-window)
+;; s, u and x stage, unstage and discard the file, hunk or part at point, and
+;; in Visual state the lines selected within one hunk: bound in Visual state
+;; too, where evil's own s, u and x would come first.
+(evil-define-key '(motion visual) 'git-status-mode
+  "s" 'git-status-stage
+  "u" 'git-status-unstage
+  "x" 'git-status-discard)
+;; c c, c a, c w and c f commit, amend, reword and fix up, as evil-collection
+;; binds magit's commit transient (c) and its suffixes.
+(evil-define-key 'motion 'git-status-mode
+  "c c" 'git-commit
+  "c a" 'git-commit-amend
+  "c w" 'git-commit-reword
+  "c f" 'git-commit-fixup)
+;; l l shows HEAD's log, as evil-collection binds magit's log transient (l)
+;; and its suffix.
+(evil-define-key 'motion 'git-status-mode
+  "l l" 'git-log)
+;; Branches, checkout, reset, stash and tags, in the status and the log
+;; buffers, as evil-collection binds magit's transients and their suffixes:
+;; b (branch), O (reset: magit's X), z (stash; z is no fold prefix in these
+;; buffers) and t (tag), with x for delete in b and t as for magit's k.  They
+;; act on the commit or the stash at point, or ask.  f (fetch), F (pull) and
+;; p (push: magit's P) with u for the upstream, f a for every remote and p f
+;; for a force push (magit's -f switch: --force-with-lease) act on the
+;; current branch.  m (merge), A (cherry-pick), _ (revert: evil-collection's
+;; key for magit's) and r (rebase) start one, m m, A A, _ _ and r r go on
+;; with the one in progress, s skips its commit and a aborts it; r e rebases
+;; onto a revision, r u onto the upstream, r i interactively from the commit
+;; at point.
+(for-each
+ (lambda (mode)
+   (evil-define-key 'motion mode
+     "b b" 'git-checkout
+     "b c" 'git-branch-create
+     "b n" 'git-branch-new
+     "b x" 'git-branch-delete
+     "b m" 'git-branch-rename
+     "O s" 'git-reset-soft
+     "O m" 'git-reset-mixed
+     "O h" 'git-reset-hard
+     "z z" 'git-stash
+     "z i" 'git-stash-index
+     "z a" 'git-stash-apply
+     "z p" 'git-stash-pop
+     "z k" 'git-stash-drop
+     "t t" 'git-tag-create
+     "t x" 'git-tag-delete
+     "f u" 'git-fetch
+     "f a" 'git-fetch-all
+     "F u" 'git-pull
+     "p u" 'git-push
+     "p f" 'git-push-force
+     "m m" 'git-merge
+     "m a" 'git-merge-abort
+     "A s" 'git-cherry-pick-skip
+     "A a" 'git-cherry-pick-abort
+     "_ s" 'git-revert-skip
+     "_ a" 'git-revert-abort
+     "r e" 'git-rebase
+     "r i" 'git-rebase-interactive
+     "r u" 'git-rebase-upstream
+     "r r" 'git-rebase-continue
+     "r s" 'git-rebase-skip
+     "r a" 'git-rebase-abort)
+   ;; A A and _ _ act on the commits selected too
+   (evil-define-key '(motion visual) mode
+     "A A" 'git-cherry-pick
+     "_ _" 'git-revert))
+ '(git-status-mode git-log-mode))
+;; The log buffer: RET shows the commit at point, + reads the next page
+;; (evil-collection's key for magit's longer log), g r reads it again from
+;; HEAD.
+(evil-define-key 'motion 'git-log-mode
+  "RET" 'git-status-visit
+  "+" 'git-log-more
+  "g r" 'git-status-refresh
+  "q" 'quit-window)
+;; The revision buffer: its files and hunks fold and step as the status
+;; buffer's do; RET on a parent shows it, on a hunk visits the file.
+(evil-define-key 'motion 'git-revision-mode
+  "TAB" 'git-status-toggle
+  "RET" 'git-status-visit
+  "g r" 'git-status-refresh
+  "C-j" 'git-status-next-section
+  "C-k" 'git-status-previous-section
+  "g j" 'git-status-next-sibling
+  "g k" 'git-status-previous-sibling
+  "q" 'quit-window)
+;; The blame buffer (SPC g b): RET on a line shows the commit that last
+;; changed it, g r blames the file again.
+(evil-define-key 'motion 'git-blame-mode
+  "RET" 'git-status-visit
+  "g r" 'git-status-refresh
+  "q" 'quit-window)
+
+;; jj's log (SPC g J, SPC g g in a jj workspace): RET shows the change at
+;; point, + reads more, g r reads it again.  Its change view folds, steps
+;; and visits as git's revision buffer does; RET on a parent shows it.
+;; In both, majutsu's Evil keys act on the change at point (the one the
+;; view shows): o new, c describe, e edit, x abandon, s squash, r rebase
+;; (on the source, then on the change to put it on), u undo and C-r redo.
+(evil-define-key 'motion 'jj-log-mode
+  "RET" 'git-status-visit
+  "+" 'jj-log-more
+  "g r" 'git-status-refresh
+  "q" 'quit-window)
+(for-each (lambda (mode)
+            (evil-define-key 'motion mode
+              "o" 'jj-new
+              "c" 'jj-describe
+              "e" 'jj-edit
+              "x" 'jj-abandon
+              "s" 'jj-squash
+              "r" 'jj-rebase
+              "u" 'jj-undo
+              "C-r" 'jj-redo))
+          '(jj-log-mode jj-change-mode))
+;; Remotes and bookmarks, with the prefixes git's buffers use: f (fetch) f
+;; from jj's remotes and a from all, p (push) p the bookmarks on the change
+;; at point, c the change under a new bookmark, d the deletions; b, majutsu's
+;; bookmark transient's suffixes: c create, s set, r rename, d delete, f
+;; forget, t track, u untrack.
+(for-each (lambda (mode)
+            (evil-define-key 'motion mode
+              "f f" 'jj-git-fetch
+              "f a" 'jj-git-fetch-all
+              "p p" 'jj-git-push
+              "p c" 'jj-git-push-change
+              "p d" 'jj-git-push-deleted
+              "b c" 'jj-bookmark-create
+              "b s" 'jj-bookmark-set
+              "b r" 'jj-bookmark-rename
+              "b d" 'jj-bookmark-delete
+              "b f" 'jj-bookmark-forget
+              "b t" 'jj-bookmark-track
+              "b u" 'jj-bookmark-untrack))
+          '(jj-log-mode jj-change-mode))
+;; S, majutsu's too, splits the file at point off the change the view
+;; shows, and in Visual state the files selected: bound in Visual state too.
+(evil-define-key '(motion visual) 'jj-change-mode
+  "S" 'jj-split)
+(evil-define-key 'motion 'jj-change-mode
+  "TAB" 'git-status-toggle
+  "RET" 'git-status-visit
+  "g r" 'git-status-refresh
+  "C-j" 'git-status-next-section
+  "C-k" 'git-status-previous-section
+  "g j" 'git-status-next-sibling
+  "g k" 'git-status-previous-sibling
+  "q" 'quit-window)
+
+;; *compilation*, as evil-collection binds it; q and SPC come from special-mode.
+(evil-define-key 'motion 'compilation-mode
+  "g r" 'recompile
+  "C-c C-k" 'kill-compilation)
+
+;; *Async Shell Command* (M-&): C-c C-k interrupts its command; q and SPC come from special-mode.
+(evil-define-key 'motion 'async-shell-command-mode "C-c C-k" 'kill-compilation)
+
+;; *grep* can be edited once its grep has ended, as wgrep (C-c C-p) does it: C-c C-c,
+;; C-x C-s or ZZ write the changed rows to their files, C-c C-k or ZQ give the edits up.
+(evil-define-key 'motion 'grep-mode "C-c C-p" 'grep-change-to-grep-edit-mode)
+(evil-define-key '(normal insert visual) 'grep-edit-mode
+  "C-c C-c" 'grep-edit-finish
+  "C-x C-s" 'grep-edit-finish
+  "C-c C-k" 'grep-edit-abort)
+(evil-define-key 'normal 'grep-edit-mode
+  "Z Z" 'grep-edit-finish
+  "Z Q" 'grep-edit-abort)
+
+;; A rebase's todo, as evil-collection binds magit's git-rebase-mode: in Normal
+;; state p, r, e, s, f and d set the action of the commit line at point (in
+;; place of evil's paste, replace, end of word, snipe, find and delete), M-k
+;; and M-j move the step at point, Z Z hands the todo to git and Z Q aborts.
+;; Insert state edits it as text.
+(evil-define-key 'normal 'git-rebase-todo-mode
+  "p" 'git-rebase-todo-pick
+  "r" 'git-rebase-todo-reword
+  "e" 'git-rebase-todo-edit
+  "s" 'git-rebase-todo-squash
+  "f" 'git-rebase-todo-fixup
+  "d" 'git-rebase-todo-drop
+  "M-k" 'git-rebase-todo-move-up
+  "M-j" 'git-rebase-todo-move-down
+  "Z Z" 'git-rebase-todo-finish
+  "Z Q" 'git-rebase-todo-abort)
+
+;; Conflict markers (vc-conflict-mode): ] n and [ n go to the next and the previous conflict; the
+;; C-c ^ keys of scm/emacs.scm hold in Normal and Insert state too.
+(evil-define-key 'normal 'vc-conflict-mode
+  "] n" 'vc-conflict-next
+  "[ n" 'vc-conflict-previous)
+(evil-define-key '(normal insert) 'vc-conflict-mode
+  "C-c ^ n" 'vc-conflict-next
+  "C-c ^ p" 'vc-conflict-previous
+  "C-c ^ u" 'vc-conflict-keep-ours
+  "C-c ^ l" 'vc-conflict-keep-theirs
+  "C-c ^ a" 'vc-conflict-keep-both
+  "C-c ^ d u" 'vc-conflict-diff3-keep-ours
+  "C-c ^ d l" 'vc-conflict-diff3-keep-theirs
+  "C-c ^ d a" 'vc-conflict-diff3-keep-both)
+
+;; The time machine (SPC g t, git-timemachine-mode): p and n show the file's
+;; older and newer revision, as git-timemachine's own keys and over evil's
+;; search; C-k and C-j as evil-collection binds them; q leaves.
+(evil-define-key 'normal 'git-timemachine-mode
+  "p" 'git-timemachine-show-previous-revision
+  "n" 'git-timemachine-show-next-revision
+  "C-k" 'git-timemachine-show-previous-revision
+  "C-j" 'git-timemachine-show-next-revision
+  "q" 'git-timemachine-quit)
+
 ;; Surround, snipe and comments take s, S and gc from the default bindings above.
 (define-key evil-normal-state-map "s" 'evil-snipe-s)
 (define-key evil-normal-state-map "S" 'evil-snipe-S)
@@ -1560,5 +1851,26 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 (define-key evil-visual-state-map "S" 'evil-surround-region)
 (define-key evil-normal-state-map "g c" 'evil-comment-operator)
 (define-key evil-visual-state-map "g c" 'evil-comment-operator)
+;; M-; on a selection comments its lines, as comment-line does on the region Evil makes of it in Emacs: Edwin's
+;; region is the raw point and mark, which in linewise Visual stop short of the last line.
+(define-key evil-visual-state-map "M-;" 'evil-comment-operator)
+
+;; A language server's cross references and hover (src/lsp.ts), as Evil and evil-collection bind them: g d,
+;; g r and K (eldoc, in place of evil-lookup) while eglot-mode is on, C-t back (Evil's pop-tag-mark); M-. M-?
+;; and M-, are global (scm/emacs.scm). In *xref*, RET visits the row at point and o shows it; q and SPC come
+;; from special-mode.
+(evil-define-key 'normal 'eglot-mode
+  "g d" 'xref-find-definitions
+  "g r" 'xref-find-references
+  "K" 'eldoc)
+(define-key evil-normal-state-map "C-t" 'xref-go-back)
+(evil-define-key 'motion 'xref-mode
+  "RET" 'xref-goto-xref
+  "o" 'xref-show-location-at-point)
+;; A diagnostics list (flymake-show-buffer-diagnostics, src/lsp.ts), as *xref*: RET visits the row's place, o
+;; shows it.
+(evil-define-key 'motion 'flymake-diagnostics-buffer-mode
+  "RET" 'flymake-goto-diagnostic
+  "o" 'flymake-show-diagnostic)
 
 ;;; evil.scm ends here

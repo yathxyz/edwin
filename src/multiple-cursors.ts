@@ -602,8 +602,13 @@ const once = new Set([
   'delete-trailing-whitespace', 'recentf-cleanup',
   'gptel', 'gptel-send', 'gptel-abort', 'gptel-resume', 'gptel-edit-memory',
   'gptel-rewrite', 'gptel-rewrite-apply', 'gptel-chat', 'gptel-chat-open', 'brain-backlinks',
+  'compile', 'recompile', 'kill-compilation', 'grep', 'compilation-mode', 'grep-mode',
+  'shell-command', 'shell-command-on-region', 'async-shell-command', 'evil-shell-command', 'evil-ex-shell-command',
+  'format-buffer', 'eglot', 'consult-eglot-symbols', 'consult-imenu', 'next-error', 'previous-error', 'first-error',
+  'vc-status', 'project-trust', 'project-untrust',
 ]);
-const onceFamilies = /^(?:cursor-|tab-|layout-|evil-tab-|describe-|help-|corfu-|module-|scheme-repl-|debugger-)/;
+/* These commands act on a buffer, repository, or one location chosen by the primary cursor. */
+const onceFamilies = /^(?:cursor-|tab-|layout-|evil-tab-|describe-|help-|corfu-|git-|jj-|vc-|grep-edit-|grep-change-|eglot-|xref-|flymake-|module-|scheme-repl-|debugger-)/;
 const replacesSelection = /^(?:self-insert-command|clipboard-yank|system-clipboard-yank|yank)$/;
 async function run(def: SchemeValue, b: EdBuffer, invoke: () => Promise<SchemeValue>) {
   const w = selected(), s = w && get(w);

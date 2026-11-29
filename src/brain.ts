@@ -76,6 +76,7 @@ const useCli = () => !!Ed.host.runProgram && L.get('brain-program') !== false;
 if (Ed.host.kind === 'native') L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT CANCEL',
   'Run PROGRAM directly, capturing stdout and stderr (internal).',
   async ([program, args, input, ms, output, cancel]: SchemeValue[]) => {
+    if (Ed.proc.replaying()) return signal('process-error', 'Cannot start a process while replaying the daemon image.');
     const run = Ed.host.runProgram;
     if (!run) return signal('user-error', 'Run brain on the desktop; this Edwin cannot start a local program.');
     const result = await run(L.S.str(program), L.arr(args).map(x => L.S.str(x)), input === false ? null : L.S.str(input),

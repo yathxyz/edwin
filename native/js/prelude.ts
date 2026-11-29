@@ -1,7 +1,8 @@
 /* What a page or Node gives the core and bare V8 does not (DT1): timers, queueMicrotask, performance.now,
    console, TextEncoder, crypto.randomUUID. Timers are kept here; the shell's event loop calls
    __native.tick() for the due ones and sleeps until the next. console writes to the log file
-   (EDWIN_LOG, else edwin.log in the state directory), never to the terminal Edwin draws on. */
+   (EDWIN_LOG, else edwin.log in the state directory), never to the terminal Edwin draws on. main.rs's frame_log
+   names the same file (keep the two alike): edwinclient -n's frame has it for its standard error. */
 (function () {
 'use strict';
 const N = globalThis.__n;
@@ -27,7 +28,7 @@ globalThis.queueMicrotask = f => { Promise.resolve().then(f); };
 globalThis.performance = { now: () => N.now(), timeOrigin: Date.now() - N.now() };
 
 /* ---------- the event loop's side: due timers, then milliseconds to the next (-1: none) ---------- */
-const handlers: EdNativeLoop['handlers'] = { input: null, signal: null, sock: null };
+const handlers: EdNativeLoop['handlers'] = { input: null, signal: null, sock: null, proc: null };
 let frozenAt: number | null = null;
 function report(e: unknown) { try { console.error(e && (e as Error).stack ? (e as Error).stack : String(e)); } catch (e2) { /* nowhere to say it */ } }
 globalThis.__native = {
@@ -65,6 +66,7 @@ globalThis.__native = {
   input(s) { if (handlers.input) try { handlers.input(s); } catch (e) { report(e); } },
   signal(name) { if (handlers.signal) try { handlers.signal(name); } catch (e) { report(e); } },
   sock(id, line) { if (handlers.sock) try { handlers.sock(id, line); } catch (e) { report(e); } },
+  proc(id, kind, data) { if (handlers.proc) try { handlers.proc(id, kind, data); } catch (e) { report(e); } },
   gui(json) { if (handlers.gui) try { handlers.gui(json); } catch (e) { report(e); } },
 };
 
@@ -72,10 +74,12 @@ globalThis.__native = {
 let logFile: string | null = null;
 function logPath() {
   if (logFile !== null) return logFile;
-  const home = N.env('HOME') || '/tmp';
+  const windows = N.windows();
+  const home = N.env('HOME') || (windows && N.env('USERPROFILE')) || '/tmp';
   const dir = (N.env('XDG_STATE_HOME') || home + '/.local/state') + '/edwin';
   logFile = N.env('EDWIN_LOG') || dir + '/edwin.log';
-  try { N.mkdirs(logFile.slice(0, logFile.lastIndexOf('/')) || '/'); } catch (e) { /* the append reports it */ }
+  const slash = Math.max(logFile.lastIndexOf('/'), windows ? logFile.lastIndexOf('\\') : -1);
+  if (slash >= 0) try { N.mkdirs(logFile.slice(0, slash + 1)); } catch (e) { /* the append reports it */ }
   return logFile;
 }
 const show = (a: unknown) => (typeof a === 'string' ? a : a instanceof Error ? (a.stack || a.message) : (() => { try { return JSON.stringify(a); } catch (e) { return String(a); } })());

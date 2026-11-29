@@ -17,6 +17,8 @@ const { createHost, loadEdwin, memoryStorage } = require('../src/host-node.cts')
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-dired-local-')));
 const HOME = path.join(root, 'home'), CWD = path.join(HOME, 'proj');
+/* The temporary directory, as host.files.temp gives it: its listings never follow it. */
+const TEMP = path.join(HOME, 'tmpdir');
 const at = (p: string) => path.join(HOME, p);
 const put = (p: string, text = 'x\n') => { fs.mkdirSync(path.dirname(at(p)), { recursive: true }); fs.writeFileSync(at(p), text); };
 for (const d of ['proj/sub/deep', 'proj/empty', 'other']) fs.mkdirSync(at(d), { recursive: true });
@@ -24,7 +26,12 @@ put('proj/a.txt', 'ay\n'); put('proj/b.txt', 'bee\n'); put('proj/sub/in.txt', 'i
 fs.symlinkSync('a.txt', at('proj/link')); fs.symlinkSync('sub', at('proj/sublink'));
 
 /* host.files as host-native.ts shapes it, over node:fs. */
-const resolve = (n: string) => (n === '~' ? HOME : n.startsWith('~/') ? path.join(HOME, n.slice(2)) : path.resolve(CWD, n));
+let readdirs = 0;
+let localSshProbes = 0;
+const resolve = (n: string) => {
+  if (n.startsWith('/ssh:')) { localSshProbes++; assert.fail(`local filesystem received SSH path ${n}`); }
+  return n === '~' ? HOME : n.startsWith('~/') ? path.join(HOME, n.slice(2)) : path.resolve(CWD, n);
+};
 const truename = (n: string) => { const p = resolve(n); try { return fs.realpathSync(p); } catch (e) { try { return path.join(fs.realpathSync(path.dirname(p)), path.basename(p)); } catch (e2) { return p; } } };
 const directoryId = (st: fs.BigIntStats) => `${st.dev}:${st.ino}:${st.ctimeNs}`;
 const files = {
@@ -36,6 +43,9 @@ const files = {
   remove(n: string) { fs.rmSync(resolve(n), { force: true }); },
   list: () => [] as string[],
   exists: (n: string) => fs.existsSync(resolve(n)),
+  /* a file's stamp, null for a directory, as host-native.ts: global-auto-revert-mode looks where there is one */
+  stamp(n: string) { try { const s = fs.statSync(resolve(n), { bigint: true }); return s.isDirectory() ? null : `${s.ino}:${s.mtimeNs}:${s.size}`; } catch (e) { return null; } },
+  temp: [TEMP],
   tree: {
     entry(p: string) {
       let st: fs.Stats;
@@ -45,8 +55,11 @@ const files = {
       if (e.kind === 'link') { e.target = fs.readlinkSync(p); try { if (fs.statSync(p).isDirectory()) e.dir = true; } catch (err) { /* dangling */ } }
       return e;
     },
-    names: (d: string) => fs.readdirSync(d),
-    list(d: string) { return { names: fs.readdirSync(d), identity: directoryId(fs.lstatSync(d, { bigint: true })) }; },
+    names: (d: string) => { readdirs++; return fs.readdirSync(d); },
+    list(d: string) {
+      const identity = directoryId(fs.lstatSync(d, { bigint: true }));
+      return { names: this.names(d), identity };
+    },
     rename: (src: string, dst: string) => fs.renameSync(src, dst),
     copy: (src: string, dst: string) => fs.cpSync(src, dst, { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true }),
     removeAt(dir: string, identity: string, name: string, recursive: boolean) {
@@ -71,6 +84,9 @@ const Ed: EdwinCore = loadEdwin(host);
 Ed.boot({ host });
 await Ed.whenIdle();
 const E = Ed.E, L = (globalThis as unknown as { L: EdwinCore }).L;
+const ev = (src: string) => { L.resetOps(); return L.evalText(src); };
+/* The look runs by hand: the timer never fires. */
+ev('(set! auto-revert-interval 3600)');
 const frame = Ed.makeFrame(null, { backend: { tty: true, size: () => ({ cols: 100, rows: 30 }), draw: () => {} } });
 frame.focused = true;
 
@@ -84,7 +100,7 @@ const names = (): string[] => cur().text.split('\n').slice(1, -1).map((l: string
 const goTo = (name: string) => { const b = cur(), i = names().indexOf(name); assert.ok(i >= 0, `${name} is listed: ${names()}`); b.pt = Ed.lineStartB(b, i + 2) + NAME; };
 async function dired(p: string) { E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current); await keys('SPC f d'); assert.ok(E.mini, 'the minibuffer asks for a directory'); await type(`~/${p}/`); await keys('RET'); }
 
-after(() => fs.rmSync(root, { recursive: true, force: true }));
+after(() => { ev('(global-auto-revert-mode 0)'); fs.rmSync(root, { recursive: true, force: true }); });
 
 test('SPC f d starts in the working directory; RET visits a file as a buffer of the program, - goes up', async () => {
   E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current);
@@ -162,7 +178,7 @@ test('Windows native true names and Dired preserve drive and share roots; Unix b
     const ctx = vm.createContext({ __n: {
       windows: () => windows, cwd: () => cwd, env: (k: string) => k === 'USERPROFILE' ? String.raw`C:\Users\test` : null,
       realpath, treeList, lstat: (p: string) => folders.has(p) ? { kind: 'dir', mode: 0o755, size: 0, mtime: 0 } : null,
-      moduleSuffix: () => null,
+      moduleSuffix: () => null, edwind: () => null,
     } });
     vm.runInContext(source, ctx);
     return ctx.EdNativeHost;
@@ -234,6 +250,115 @@ test('a host whose files are not a tree has no directories', async () => {
   } finally { files.tree = tree; }
 });
 
+/* The earlier tests' listings are followed too: gone, the looks count only these. */
+const dropListings = () => { for (const x of [...E.buffers]) if (x.dired) L.call('kill-buffer', [x]); };
+
+test('a listing follows its directory: a name made or gone elsewhere shows at the next look, marks and point kept', async () => {
+  dropListings();
+  for (const n of ['a', 'b', 'c', 'd']) put(`watched/${n}.txt`);
+  await dired('watched');
+  const b = cur();
+  assert.equal(typeof b.autoRevert, 'function', 'the desktop program\'s own directory is followed');
+  goTo('a.txt'); await keys('m');
+  goTo('b.txt'); await keys('d');
+  goTo('d.txt'); await keys('m');
+  goTo('c.txt');
+  const look = (): number => L.call('auto-revert-buffers', []);
+  assert.equal(look(), 0, 'nothing changed');
+  put('watched/aa.txt');
+  fs.rmSync(at('watched/d.txt'));
+  assert.equal(look(), 1);
+  await Ed.whenIdle();
+  assert.deepEqual(names(), ['a.txt', 'aa.txt', 'b.txt', 'c.txt']);
+  const line = (n: string) => cur().text.split('\n')[names().indexOf(n) + 1];
+  assert.equal(line('a.txt')[0], '*'); assert.equal(line('b.txt')[0], 'D'); assert.equal(line('aa.txt')[0], ' ');
+  const at0 = cur().pt, ls = Ed.lineStartB(cur(), names().indexOf('c.txt') + 2);
+  assert.equal(at0, ls + NAME, 'point stays on its entry, which moved down a line');
+  assert.equal(look(), 0, 'nothing changed since');
+  /* The same names again: a file's own change is not the directory's. */
+  fs.writeFileSync(at('watched/a.txt'), 'longer now\n');
+  assert.equal(look(), 0);
+  /* A listing not shown in a window follows too, and one whose directory is gone stays as it was. */
+  E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current);
+  put('watched/e.txt');
+  assert.equal(look(), 1); await Ed.whenIdle();
+  assert.match(b.text, /e\.txt/);
+  fs.rmSync(at('watched'), { recursive: true });
+  assert.equal(look(), 0);
+  assert.match(b.text, /e\.txt/);
+  L.call('kill-buffer', [b]);
+});
+
+test('listings under the temporary directory or of a --private session are not followed; the mode off stops them', async () => {
+  dropListings();
+  fs.mkdirSync(TEMP, { recursive: true });
+  await dired('tmpdir');
+  assert.equal(cur().autoRevert, undefined, 'the temporary directory');
+  L.call('kill-buffer', [cur()]);
+  fs.mkdirSync(at('priv'), { recursive: true });
+  host.private = true;
+  try { await dired('priv'); assert.equal(cur().autoRevert, undefined, 'a --private session'); }
+  finally { host.private = false; }
+  L.call('kill-buffer', [cur()]);
+  await dired('priv');
+  const b = cur();
+  ev('(global-auto-revert-mode 0)');
+  put('priv/new.txt');
+  assert.equal(L.call('auto-revert-buffers', []), 0, 'the mode off');
+  ev('(global-auto-revert-mode 1)');
+  assert.equal(L.call('auto-revert-buffers', []), 1); await Ed.whenIdle();
+  assert.ok(names().includes('new.txt'));
+  L.call('kill-buffer', [b]);
+  fs.rmSync(TEMP, { recursive: true }); fs.rmSync(at('priv'), { recursive: true });
+});
+
+test('a quiet directory costs a look one lstat and no readdir; a name made in the tick of the read is still seen', async () => {
+  dropListings();
+  const dir = at('quiet');
+  put('quiet/a.txt');
+  const old = new Date(Date.now() - 60000); fs.utimesSync(dir, old, old);
+  await dired('quiet');
+  const look = (): number => L.call('auto-revert-buffers', []);
+  assert.equal(look(), 0, 'the first look reads the names, the same');
+  const n = readdirs;
+  assert.equal(look(), 0); assert.equal(look(), 0);
+  assert.equal(readdirs, n, 'the directory\'s time has not moved and is long past: no readdir');
+  put('quiet/b.txt');
+  assert.equal(look(), 1); await Ed.whenIdle();
+  assert.ok(names().includes('b.txt'));
+  /* Its time is now recent: a name made with the time put back as it was (the same tick) is still caught. */
+  const st = fs.statSync(dir);
+  put('quiet/c.txt'); fs.utimesSync(dir, st.atime, st.mtime);
+  assert.equal(look(), 1); await Ed.whenIdle();
+  assert.ok(names().includes('c.txt'));
+  goTo('c.txt'); await keys('D'); await keys('y');
+  assert.equal(fs.existsSync(at('quiet/c.txt')), false, 'auto-revert refreshed the deletion identity too');
+  L.call('kill-buffer', [cur()]);
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('a listing of 10000 names follows its directory; one cut at 10000 is not followed', async (t) => {
+  dropListings();
+  const dir = at('big');
+  fs.mkdirSync(dir);
+  for (let i = 0; i < 9999; i++) fs.writeFileSync(path.join(dir, `f${i}`), '');
+  await dired('big');
+  const b = cur(), look = (): number => L.call('auto-revert-buffers', []);
+  look();
+  fs.writeFileSync(path.join(dir, 'f9999'), '');
+  const t0 = performance.now(), n = look(), ms = performance.now() - t0;
+  t.diagnostic(`a look that reads 10000 names: ${ms.toFixed(1)} ms`);
+  assert.equal(n, 1); await Ed.whenIdle();
+  assert.equal(names().length, 10000);
+  fs.writeFileSync(path.join(dir, 'g'), '');
+  assert.equal(look(), 1, 'the 10001st name is seen'); await Ed.whenIdle();
+  assert.equal((b.dired as { truncated: boolean }).truncated, true);
+  fs.writeFileSync(path.join(dir, 'h'), '');
+  assert.equal(look(), 0, 'a cut listing is not followed');
+  L.call('kill-buffer', [b]);
+  fs.rmSync(dir, { recursive: true });
+});
+
 test('Dired escapes directory headers and visits the raw file on each displayed row', async () => {
   const dir = 'other/display\npath', rows = [
     ['name\n.txt', String.raw`name\n.txt`],
@@ -263,6 +388,7 @@ test('remote grep distinguishes escaped names and delimiter lookalikes and jumps
   const prev = cur(), origin = Ed.getBufferCreate('remote grep origin'), origRemote = Ed.hooks.remoteFiles;
   origin.file = `${dir}/origin`;
   const visits: string[] = [];
+  const results: EdwinCore[] = [];
   Ed.hooks.remoteFiles = {
     isPath: (name: string | null) => name?.startsWith('/ssh:') ?? false,
     parent: (name: string) => name.slice(0, name.lastIndexOf('/')),
@@ -275,6 +401,7 @@ test('remote grep distinguishes escaped names and delimiter lookalikes and jumps
       visits.push(name);
       const b = Ed.getBufferCreate(`remote grep result ${visits.length}`);
       b.file = name; b.text = 'first\n0123needle\n';
+      results.push(b);
       return b;
     },
   };
@@ -293,6 +420,52 @@ test('remote grep distinguishes escaped names and delimiter lookalikes and jumps
     assert.deepEqual(visits, hits.map(hit => hit.name));
   } finally {
     if (E.mini) await keys('C-g');
+    for (const b of [origin, ...results]) L.call('kill-buffer', [b]);
+    Ed.hooks.remoteFiles = origRemote;
+    Ed.setWindowBuffer(prev);
+  }
+});
+
+test('write-file to SSH leaves local file tracking behind and turns on the new mode after saving', async () => {
+  const src = 'other/write-origin.txt', dst = '/ssh:display:/project/main.go';
+  put(src, 'package main\n');
+  const prev = cur(), origRemote = Ed.hooks.remoteFiles, b = L.call('find-file', [at(src)]);
+  assert.ok(b.disk, 'the local visit has a disk stamp');
+  let complete!: () => void;
+  const pending = new Promise<void>(resolve => { complete = resolve; });
+  Ed.hooks.remoteFiles = {
+    isPath: (name: string | null) => name?.startsWith('/ssh:') ?? false,
+    async save(buf: EdwinCore, name: string) {
+      assert.equal(buf, b);
+      assert.equal(name, dst);
+      await pending;
+      buf.file = name;
+      Ed.markSaved(buf);
+      return false;
+    },
+  };
+  try {
+    const saving = L.call('write-file', [dst]);
+    assert.equal(b.file, at(src), 'no change of visit while the save is pending');
+    assert.equal(b.mode, 'fundamental-mode');
+    complete();
+    await saving;
+    assert.equal(b.file, dst);
+    assert.equal(b.mode, 'go-mode');
+    assert.equal(ev('evil-shift-width'), 4, 'the language mode hook ran');
+    assert.equal(b.disk, undefined);
+    assert.equal(Ed.looksAt(dst), false);
+    assert.equal(L.call('buffer-changed-lines', []), false);
+    assert.equal(L.call('location-missing?', [dst]), false, 'a local lookup cannot rule out an SSH path');
+
+    await dired('other');
+    goTo('write-origin.txt'); await keys('R'); await type('write-renamed.txt'); await keys('RET');
+    assert.ok(fs.existsSync(at('other/write-renamed.txt')));
+    assert.equal(b.file, dst, 'a local rename does not include SSH buffers');
+    assert.equal(localSshProbes, 0);
+  } finally {
+    complete();
+    L.call('kill-buffer', [b]);
     Ed.hooks.remoteFiles = origRemote;
     Ed.setWindowBuffer(prev);
   }

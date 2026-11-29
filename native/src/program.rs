@@ -364,8 +364,10 @@ fn run_command(
         }
     };
     let spawn = || {
+        remaining()?;
         let mut command = command.map_err(spawn_error)?;
-        let pipes = Pipes::new(&mut command, !input.chunks.is_empty(), stdin).map_err(Status::Error)?;
+        let pipe_stdin = !input.chunks.is_empty() || !matches!(stdin, Stdin::CloseAfterInput);
+        let pipes = Pipes::new(&mut command, pipe_stdin, false).map_err(Status::Error)?;
         remaining()?;
         let (child, group) = platform::spawn(&mut command).map_err(spawn_error)?;
         // `command` drops here, including its copies of the child's pipe ends.
@@ -376,7 +378,7 @@ fn run_command(
         Err(status) => return remaining().err().unwrap_or(status),
     };
     let mut buf = [0; CHUNK];
-    let outcome = pipes.drive(&mut child, &mut input, remaining, state, &mut buf);
+    let outcome = pipes.drive(&mut child, &mut input, stdin, remaining, state, &mut buf);
     drop(pipes.stdin.take());
     let status = match outcome {
         Ok(status) => Status::Exited(status.code()),
@@ -400,15 +402,16 @@ fn run_command(
     status
 }
 
-struct Pipes {
-    stdin: Option<PipeWriter>,
-    stdin_mode: Stdin,
-    output: [Option<PipeReader>; 2],
+/// Blocking pipes for the child, nonblocking ends for Edwin. The interactive
+/// supervisor polls the same Unix pipe setup as the one-shot worker.
+pub(crate) struct Pipes {
+    pub stdin: Option<PipeWriter>,
+    pub output: [Option<PipeReader>; 2],
 }
 
 impl Pipes {
-    fn new(command: &mut Command, input: bool, stdin_mode: Stdin) -> io::Result<Self> {
-        let stdin = if input || !matches!(stdin_mode, Stdin::CloseAfterInput) {
+    pub(crate) fn new(command: &mut Command, pipe_stdin: bool, merge: bool) -> io::Result<Self> {
+        let stdin = if pipe_stdin {
             let (rx, tx) = io::pipe()?;
             platform::prepare_writer(&tx)?;
             command.stdin(Stdio::from(rx));
@@ -418,11 +421,18 @@ impl Pipes {
             None
         };
         let (stdout, out) = io::pipe()?;
-        let (stderr, err) = io::pipe()?;
+        let stderr = if merge {
+            command.stderr(Stdio::from(out.try_clone()?));
+            None
+        } else {
+            let (stderr, err) = io::pipe()?;
+            platform::prepare_reader(&stderr)?;
+            command.stderr(Stdio::from(err));
+            Some(stderr)
+        };
         platform::prepare_reader(&stdout)?;
-        platform::prepare_reader(&stderr)?;
-        command.stdout(Stdio::from(out)).stderr(Stdio::from(err));
-        Ok(Self { stdin, stdin_mode, output: [Some(stdout), Some(stderr)] })
+        command.stdout(Stdio::from(out));
+        Ok(Self { stdin, output: [Some(stdout), stderr] })
     }
 
     fn drain(&mut self, pending: &Mutex<Pending>, buf: &mut [u8]) -> io::Result<bool> {
@@ -447,6 +457,7 @@ impl Pipes {
         &mut self,
         child: &mut Child,
         input: &mut Upload<'_>,
+        stdin: Stdin,
         remaining: impl Fn() -> Result<Duration, Status>,
         state: &Shared,
         buf: &mut [u8],
@@ -472,7 +483,7 @@ impl Pipes {
                         Ok(n) => {
                             progress |= n != 0;
                             input.advance(n);
-                            if input.chunks.is_empty() && matches!(self.stdin_mode, Stdin::CloseAfterInput) {
+                            if input.chunks.is_empty() && matches!(stdin, Stdin::CloseAfterInput) {
                                 self.stdin = None;
                             }
                         }
@@ -480,7 +491,7 @@ impl Pipes {
                         Err(e) if would_wait(&e) => (),
                         Err(e) => return Err(Status::Error(e)),
                     }
-                } else if matches!(self.stdin_mode, Stdin::SshWrite) {
+                } else if matches!(stdin, Stdin::SshWrite) {
                     // Order cancellation and the single nonblocking write under the same lock.
                     // Once accepted by the SSH child's pipe, the byte may reach the remote helper
                     // even if the channel later fails. Keep waiting for its acknowledgement.
@@ -551,8 +562,7 @@ mod platform {
     }
 
     pub fn terminate(child: &mut Child, _: &()) {
-        // SAFETY: spawn made the still-unreaped child the leader of this process group.
-        if unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) } == -1 {
+        if !crate::sys::signal_process_group(child.id(), libc::SIGKILL) {
             let _ = child.kill();
         }
     }

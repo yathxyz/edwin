@@ -1,5 +1,5 @@
 //! The Unix floor: the terminal (/dev/tty in raw mode), signals through a self-pipe, edwind's sockets (a remote
-//! edwind's through ssh), and one poll(2) over all of them.
+//! edwind's through ssh), and one poll(2) over all of them and the child processes' pipes (proc.rs).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,6 +16,41 @@ use super::{Ready, ssh_spec, utf8_prefix_len};
 
 pub const CLIENT_EXE: &str = "edwinclient";
 
+/// Signal a process group whose leader we have not yet reaped.
+pub(crate) fn signal_process_group(pid: u32, signal: libc::c_int) -> bool {
+    // SAFETY: killpg does not access any caller memory.
+    unsafe { libc::killpg(pid as libc::pid_t, signal) == 0 }
+}
+
+/// Detach from the terminal and pass only standard IO. Interactive editor
+/// children die with Edwin; an external opener has an independent lifetime.
+#[cfg(target_os = "linux")]
+pub(crate) fn configure_child_session(command: &mut std::process::Command, kill_with_parent: bool) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: read the parent pid before forking; the pre-exec hook makes no allocations.
+    let parent = kill_with_parent.then(|| unsafe { libc::getpid() });
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if let Some(parent) = parent {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+            }
+            // SIG_IGN would otherwise persist after exec. Mark, rather than close, the rest of
+            // the descriptors so Rust's own close-on-exec pipe can still report an exec failure.
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            if libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as i32) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 pub fn run_daemon(flag: &str) -> String {
     use std::os::unix::process::CommandExt;
 
@@ -25,6 +60,7 @@ pub fn run_daemon(flag: &str) -> String {
             if flag == "--fg-daemon" {
                 cmd.arg("--fg");
             }
+            // The rest of the line, checked by edwin-daemon before it starts anything.
             cmd.args(std::env::args_os().skip(2));
             let err = cmd.exec();
             format!("cannot start edwin-daemon: {err}")
@@ -110,6 +146,16 @@ pub fn same_dir(p: &Path) -> bool {
     }
 }
 
+/// Watch file contents and identity, not metadata-only changes such as a Dired rename.
+pub fn file_stamp(p: &Path) -> Option<String> {
+    let m = std::fs::metadata(p).ok()?;
+    m.is_file().then(|| stamp(&m))
+}
+
+fn stamp(m: &std::fs::Metadata) -> String {
+    format!("{}:{}:{}:{}:{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+}
+
 pub fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::metadata(a), std::fs::metadata(b)) {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
@@ -118,9 +164,26 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 pub fn file_revision(file: &std::fs::File) -> std::io::Result<String> {
+    Ok(revision(&file.metadata()?))
+}
+
+/// Validate the read and get its stamp from the same snapshot of the opened file.
+pub fn file_stamp_if_revision(file: &std::fs::File, expected: &str) -> std::io::Result<Option<String>> {
     let m = file.metadata()?;
-    Ok(format!("{}:{}:{}:{}:{}:{}:{}", m.dev(), m.ino(), m.len(),
-        m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+    Ok((revision(&m) == expected).then(|| stamp(&m)))
+}
+
+fn revision(m: &std::fs::Metadata) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec()
+    )
 }
 
 pub fn open_for_read(p: &Path, follow_links: bool) -> std::io::Result<std::fs::File> {
@@ -408,6 +471,7 @@ const SIGNALS: &[libc::c_int] = &[
     libc::SIGTERM,
     libc::SIGINT,
     libc::SIGQUIT,
+    libc::SIGCHLD,
 ];
 
 fn handle(sig: libc::c_int, f: libc::sighandler_t) {
@@ -415,7 +479,13 @@ fn handle(sig: libc::c_int, f: libc::sighandler_t) {
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = f;
-        sa.sa_flags = libc::SA_RESTART;
+        // A child's exit wakes the loop (proc.rs reaps it); its stopping does not.
+        sa.sa_flags = libc::SA_RESTART
+            | if sig == libc::SIGCHLD {
+                libc::SA_NOCLDSTOP
+            } else {
+                0
+            };
         libc::sigemptyset(&mut sa.sa_mask);
         libc::sigaction(sig, &sa, std::ptr::null_mut());
     }
@@ -770,6 +840,8 @@ pub fn poll_fds() -> Vec<(RawFd, i16)> {
             (s.stream.as_raw_fd(), libc::POLLIN | out)
         }))
     });
+    #[cfg(target_os = "linux")]
+    crate::proc::poll_fds(|fd, events| fds.push((fd, events)));
     fds
 }
 
@@ -788,9 +860,22 @@ fn decode(carry: &mut Vec<u8>, bytes: &[u8]) -> OsString {
     OsString::from_vec(packet)
 }
 
-/// Wait up to TIMEOUT ms (-1: forever) for input, a signal or socket data, and collect what arrived.
+/// Wait up to TIMEOUT ms (-1: forever), or until a child's timeout is due, for input, a signal, socket data or a
+/// child's output or exit, and collect what arrived.
 pub fn wait(timeout: i32) -> Ready {
     let mut ready = Ready::default();
+    #[cfg(target_os = "linux")]
+    let timeout = match crate::proc::until_deadline() {
+        Some(d) => {
+            let ms = d.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+            if timeout < 0 {
+                ms
+            } else {
+                timeout.min(ms)
+            }
+        }
+        None => timeout,
+    };
     ST.with(|st| {
         let mut st = st.borrow_mut();
         let mut fds: Vec<libc::pollfd> = Vec::new();
@@ -822,16 +907,30 @@ pub fn wait(timeout: i32) -> Ready {
                 revents: 0,
             });
         }
+        #[cfg(target_os = "linux")]
+        let (children, tags) = {
+            let children = fds.len();
+            let tags = crate::proc::add_fds(&mut fds);
+            (children, tags)
+        };
         // SAFETY: fds is a valid array of pollfd for the duration of the call.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if n <= 0 {
-            return;
+            // Nothing is ready, but a child may be past its timeout or have exited.
+            for p in fds.iter_mut() {
+                p.revents = 0;
+            }
         }
         if fds[0].revents & libc::POLLIN != 0 {
             let mut b = [0u8; 64];
             // SAFETY: reading our own non-blocking pipe.
             let k = unsafe { libc::read(sig_fd, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
-            for &x in b.iter().take(k.max(0) as usize) {
+            // SIGCHLD only wakes the loop: the children are reaped below, every turn, not reported to JS.
+            for &x in b
+                .iter()
+                .take(k.max(0) as usize)
+                .filter(|&&x| x as libc::c_int != libc::SIGCHLD)
+            {
                 let name = signal_name(x as libc::c_int);
                 if !ready.signals.contains(&name) {
                     ready.signals.push(name);
@@ -906,6 +1005,8 @@ pub fn wait(timeout: i32) -> Ready {
                 ready.socket_lines.push((id, None));
             }
         }
+        #[cfg(target_os = "linux")]
+        crate::proc::service(&fds[children..], &tags, &mut ready.procs);
     });
     ready
 }

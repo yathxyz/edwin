@@ -1,17 +1,10 @@
-use super::{natives, snapshot, ICU_DATA, SNAPSHOT};
+use super::{natives, snapshot, SNAPSHOT};
 use std::path::{Path, PathBuf};
 
 #[test]
 fn native_modules_from_scheme() {
     let dir = std::env::var_os("EDWIN_TEST_MODULE_DIR").map(PathBuf::from);
-    // Both V8 checks use the same owner thread. Isolates on sibling test threads do not inherit
-    // its V8 protection-key permissions. Match the editor's stack reservation as well.
-    std::thread::Builder::new()
-        .stack_size(96 << 20)
-        .spawn(move || exercise(dir.as_deref()))
-        .unwrap()
-        .join()
-        .unwrap();
+    snapshot::on_v8(move || exercise(dir.as_deref()));
 }
 
 fn scheme_path(path: &Path) -> String {
@@ -61,8 +54,6 @@ fn expect(scope: &mut v8::HandleScope, evaluator: v8::Local<v8::Function>, sourc
 }
 
 fn exercise(dir: Option<&Path>) {
-    snapshot::init_v8(&ICU_DATA.0);
-    natives::start_clock(std::time::Instant::now());
     let params = v8::CreateParams::default()
         .external_references(&**natives::external_refs())
         .snapshot_blob(&SNAPSHOT.0[..]);

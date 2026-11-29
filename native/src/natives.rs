@@ -12,6 +12,10 @@ use crate::modules::{module_load, module_path, module_suffix};
 use crate::workers::{
     count as worker_count, create as worker_create, post as worker_post, terminate as worker_terminate,
 };
+#[cfg(target_os = "linux")]
+use crate::{open, proc};
+#[cfg(unix)]
+use crate::syntax;
 use crate::{bridge, program, sources, sys};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -39,8 +43,12 @@ pub fn start_clock(t: Instant) {
 pub fn exit_code() -> Option<i32> {
     EXIT.with(|e| e.get())
 }
-/// Nothing left that could wake the loop: no terminal and no socket (timers are JS's to report).
+/// Nothing left that could wake the loop: no terminal, no socket and no child (timers are JS's to report).
 pub fn idle_without_work() -> bool {
+    #[cfg(target_os = "linux")]
+    if proc::count() != 0 {
+        return false;
+    }
     !sys::tty_is_open() && sys::sock_count() == 0
 }
 
@@ -181,6 +189,19 @@ fn load(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v
     }
 }
 
+fn shipped_config(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let name = arg_str(scope, &args, 0);
+    if let Some((_, text)) = sources::SCM.iter().find(|(file, _)| *file == name) {
+        ret_str(scope, &mut rv, text);
+    } else {
+        rv.set(v8::null(scope).into());
+    }
+}
+
 fn print(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let s = arg_str(scope, &args, 0);
     let _ = std::io::stdout().write_all(s.as_bytes());
@@ -292,6 +313,23 @@ pub(crate) fn decode_utf8<'s>(
     });
 }
 
+#[cfg(unix)]
+fn path_from_bytes<'s>(
+    scope: &mut v8::HandleScope<'s>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue,
+) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(bytes) = args.get(0).try_cast::<v8::Uint8Array>() else {
+        return throw(scope, "pathFromBytes requires a Uint8Array");
+    };
+    let _ = with_array_bytes(scope, bytes, |scope, bytes| match os_string::to_js(scope, OsStr::from_bytes(bytes)) {
+        Some(path) => rv.set(path.into()),
+        None => rv.set_null(),
+    });
+}
+
 /// The byte limit is checked on the opened file and enforced even if its reported length is stale.
 pub(crate) fn read_regular_bytes(file: &std::fs::File, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     read_regular_with(file, max_bytes, file)
@@ -339,7 +377,15 @@ fn read_regular_file_bytes(
         return throw(scope, "invalid file byte limit");
     }
     let Some(path) = arg_os(scope, &args, 0) else { return };
-    let file = match sys::open_for_read(Path::new(&path), false) {
+    let path = Path::new(&path);
+    #[cfg(unix)]
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return throw(scope, "not a regular file"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return rv.set_null(),
+        Err(e) => return throw(scope, &sys_msg(&e)),
+    }
+    let file = match sys::open_for_read(path, false) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             rv.set(v8::null(scope).into());
@@ -373,6 +419,7 @@ fn read_preview_handle(file: std::fs::File) -> Option<Vec<u8>> {
 struct VisitSnapshot {
     bytes: Vec<u8>,
     revision: String,
+    stamp: String,
 }
 
 struct VisitReader<'a, R> {
@@ -399,10 +446,10 @@ fn read_visit(path: &Path, cancelled: &AtomicBool) -> std::io::Result<Option<Vis
     check_read_cancelled(cancelled)?;
     let bytes = read_regular_with(&file, MAX_FILE_BYTES, VisitReader { reader: &file, cancelled })?;
     check_read_cancelled(cancelled)?;
-    if sys::file_revision(&file)? != revision {
+    let Some(stamp) = sys::file_stamp_if_revision(&file, &revision)? else {
         return Err(std::io::Error::other("file changed while reading"));
-    }
-    Ok(Some(VisitSnapshot { bytes, revision }))
+    };
+    Ok(Some(VisitSnapshot { bytes, revision, stamp }))
 }
 
 const PROJECT_LIMIT: usize = 5_000;
@@ -791,18 +838,21 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
         });
         let Some((receive, reply)) = next else { break };
         let null = v8::null(tc).into();
-        let mut args = [null; 3];
+        let mut args = [null; 4];
         let argc = match reply {
             FileReply::Preview(bytes) => {
                 args[0] = bytes.and_then(|bytes| byte_array(tc, bytes)).map_or(null, Into::into);
                 1
             }
             FileReply::Visit(result) => {
+                let mut argc = 3;
                 match result {
-                    Ok(Some(VisitSnapshot { bytes, revision })) => {
+                    Ok(Some(VisitSnapshot { bytes, revision, stamp })) => {
                         if let Some(bytes) = byte_array(tc, bytes) {
                             args[0] = bytes.into();
                             args[1] = v8::String::new(tc, &revision).unwrap().into();
+                            args[3] = v8::String::new(tc, &stamp).unwrap().into();
+                            argc = 4;
                         } else {
                             args[2] = v8::String::new(tc, "byte array too long for V8").unwrap().into();
                         }
@@ -810,7 +860,7 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                     Ok(None) => {}
                     Err(error) => args[2] = v8::String::new(tc, &error).unwrap().into(),
                 }
-                3
+                argc
             }
             FileReply::Names(batch, count) => {
                 let names = v8::Array::new(tc, batch.len() as i32);
@@ -870,7 +920,7 @@ mod file_io_tests {
     }
 
     #[test]
-    fn offloaded_visit_preserves_raw_bytes_and_exact_disk_revision() {
+    fn offloaded_visit_preserves_raw_bytes_and_exact_disk_versions() {
         let path = std::env::temp_dir().join(format!("edwin-offloaded-visit-{}", std::process::id()));
         let (reply, completion) = mpsc::channel();
         let worker = file_worker("edwin-test-read", reply).unwrap();
@@ -899,6 +949,7 @@ mod file_io_tests {
             assert_eq!(visit.bytes, bytes);
             let file = std::fs::File::open(&path).unwrap();
             assert_eq!(visit.revision, sys::file_revision(&file).unwrap());
+            assert_eq!(Some(visit.stamp), sys::file_stamp(&path));
             visit.revision
         };
         let text = format!("\u{feff}{}", "text 😸\r\n".repeat(256 * 1024));
@@ -1036,6 +1087,19 @@ fn stat(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv
         Err(_) => rv.set(v8::null(scope).into()),
     }
 }
+/// An opaque version stamp for a regular file: changes after an edit or replacement.
+fn file_stamp(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    match sys::file_stamp(Path::new(&path)) {
+        Some(stamp) => ret_str(scope, &mut rv, &stamp),
+        None => rv.set_null(),
+    }
+}
+
 fn same_file(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let Some(a) = arg_os(scope, &args, 0) else { return };
     let Some(b) = arg_os(scope, &args, 1) else { return };
@@ -1372,6 +1436,424 @@ fn sock_close(
     sys::sock_close(id);
 }
 
+/* ---------- child processes (proc.rs): argv only, never a shell ---------- */
+#[cfg(target_os = "linux")]
+/// procSpawn(argv, {cwd, env, clearEnv, timeout, maxBytes, lossy, merge}): the child's id; throws on failure.
+fn proc_spawn(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let spec = {
+        let tc = &mut v8::TryCatch::new(scope);
+        let spec = proc_spec(tc, &args);
+        if tc.has_caught() {
+            tc.rethrow();
+            return;
+        }
+        spec
+    };
+    match spec.and_then(proc::spawn) {
+        Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
+        Err(e) => throw(scope, &e),
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Option K of O, unless it is undefined or null.
+fn opt<'s>(
+    scope: &mut v8::HandleScope<'s>,
+    o: v8::Local<v8::Object>,
+    k: &str,
+) -> Result<Option<v8::Local<'s, v8::Value>>, &'static str> {
+    let key = v8::String::new(scope, k).unwrap();
+    let value = o.get(scope, key.into()).ok_or("procSpawn: cannot read option")?;
+    Ok((!value.is_null_or_undefined()).then_some(value))
+}
+
+#[cfg(target_os = "linux")]
+/// A count of milliseconds or bytes: a number, finite and not negative.
+fn amount(scope: &mut v8::HandleScope, v: v8::Local<v8::Value>, k: &str) -> Result<f64, String> {
+    v.number_value(scope)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .ok_or(format!(
+            "procSpawn: {k} is not a number of milliseconds or bytes"
+        ))
+}
+#[cfg(target_os = "linux")]
+fn proc_spec<'s>(
+    scope: &mut v8::HandleScope<'s>,
+    args: &v8::FunctionCallbackArguments,
+) -> Result<proc::Spec, String> {
+    let argv = v8::Local::<v8::Array>::try_from(args.get(0))
+        .map_err(|_| "procSpawn: argv is not an array")?;
+    let mut spec = proc::Spec::default();
+    for i in 0..argv.length() {
+        let v = argv
+            .get_index(scope, i)
+            .and_then(|v| v.try_cast::<v8::String>().ok())
+            .ok_or("procSpawn: argv holds strings only")?;
+        let arg = os_string::from_js(scope, v).ok_or("procSpawn: invalid argv string")?;
+        spec.argv.push(arg);
+    }
+    let Ok(opts) = v8::Local::<v8::Object>::try_from(args.get(1)) else {
+        return Ok(spec);
+    };
+    let get = |scope: &mut v8::HandleScope<'s>, k: &str| opt(scope, opts, k);
+    if let Some(v) = get(scope, "cwd")? {
+        spec.cwd = Some(proc_arg(scope, v).ok_or("procSpawn: invalid cwd")?);
+    }
+    if let Some(v) = get(scope, "env")? {
+        let env =
+            v8::Local::<v8::Object>::try_from(v).map_err(|_| "procSpawn: env is not an object")?;
+        let names = env
+            .get_own_property_names(scope, Default::default())
+            .ok_or("procSpawn: env has no names")?;
+        for i in 0..names.length() {
+            let k = names.get_index(scope, i).ok_or("procSpawn: cannot read environment name")?;
+            let v = env.get(scope, k).ok_or("procSpawn: cannot read environment value")?;
+            let k = proc_arg(scope, k).ok_or("procSpawn: invalid environment name")?;
+            let v = if v.is_null_or_undefined() {
+                None
+            } else {
+                Some(proc_arg(scope, v).ok_or("procSpawn: invalid environment value")?)
+            };
+            spec.env.push((k, v));
+        }
+    }
+    if let Some(v) = get(scope, "timeout")? {
+        // Too long for a Duration is no timeout at all (the loop would never get there).
+        spec.timeout =
+            std::time::Duration::try_from_secs_f64(amount(scope, v, "timeout")? / 1000.0).ok();
+    }
+    if let Some(v) = get(scope, "maxBytes")? {
+        spec.max_bytes = Some(amount(scope, v, "maxBytes")? as usize);
+    }
+    spec.clear_env = get(scope, "clearEnv")?.is_some_and(|v| v.boolean_value(scope));
+    spec.lossy = get(scope, "lossy")?.is_some_and(|v| v.boolean_value(scope));
+    spec.merge = get(scope, "merge")?.is_some_and(|v| v.boolean_value(scope));
+    Ok(spec)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_arg<'s>(scope: &mut v8::HandleScope<'s>, value: v8::Local<'s, v8::Value>) -> Option<OsString> {
+    let text = value.to_string(scope)?;
+    os_string::from_js(scope, text)
+}
+
+#[cfg(target_os = "linux")]
+/// procWrite(id, text): queued for the child's standard input; false once that is closed.
+fn proc_write(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    let text = arg_str(scope, &args, 1);
+    match proc::write(id, text.as_bytes()) {
+        Ok(b) => rv.set(v8::Boolean::new(scope, b).into()),
+        Err(e) => throw(scope, &e),
+    }
+}
+#[cfg(target_os = "linux")]
+fn proc_close_stdin(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    proc::close_stdin(id);
+}
+
+#[cfg(target_os = "linux")]
+/// procKill(id, signal = 'TERM'): to the child and what it started; false when it is not running.
+fn proc_kill(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    let name = if args.get(1).is_undefined() {
+        "TERM".to_string()
+    } else {
+        arg_str(scope, &args, 1)
+    };
+    match proc::signal_number(&name) {
+        Some(sig) => rv.set(v8::Boolean::new(scope, proc::kill(id, sig)).into()),
+        None => throw(scope, &format!("procKill: no signal {name}")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// procList(): [{id, pid, argv}] of the children not yet reported ended.
+fn proc_list(
+    scope: &mut v8::HandleScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let arr = v8::Array::new(scope, 0);
+    for (i, (id, pid, argv)) in proc::list().into_iter().enumerate() {
+        let o = v8::Object::new(scope);
+        let v = v8::Integer::new_from_unsigned(scope, id).into();
+        set(scope, o, "id", v);
+        let v = v8::Integer::new_from_unsigned(scope, pid).into();
+        set(scope, o, "pid", v);
+        let a = v8::Array::new(scope, argv.len() as i32);
+        for (j, s) in argv.iter().enumerate() {
+            let Some(v) = os_string::to_js(scope, s) else {
+                return throw(scope, "argument too long for V8");
+            };
+            a.set_index(scope, j as u32, v.into());
+        }
+        set(scope, o, "argv", a.into());
+        arr.set_index(scope, i as u32, o.into());
+    }
+    rv.set(arr.into());
+}
+/* ---------- the desktop's opener (open.rs): xdg-open TARGET, after its checks ---------- */
+#[cfg(target_os = "linux")]
+/// openExternal(target, confirmed = false): null once the opener has started, else why not.
+fn open_external(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Ok(target) = args.get(0).try_cast::<v8::String>() else {
+        return ret_str(scope, &mut rv, "Nothing to open");
+    };
+    let Some(target) = os_string::from_js(scope, target) else {
+        return ret_str(scope, &mut rv, "Not opened: invalid path or URL string");
+    };
+    match open::open(&target, args.get(1).boolean_value(scope)) {
+        Ok(()) => rv.set(v8::null(scope).into()),
+        Err(e) => ret_str(scope, &mut rv, &e),
+    }
+}
+
+/* ---------- tree-sitter (syntax.rs): the bundle's grammars by name, trees by number ---------- */
+#[cfg(unix)]
+fn str_array<'s>(scope: &mut v8::HandleScope<'s>, items: &[String]) -> v8::Local<'s, v8::Array> {
+    let a = v8::Array::new(scope, items.len() as i32);
+    for (i, s) in items.iter().enumerate() {
+        let v = v8::String::new(scope, s).unwrap().into();
+        a.set_index(scope, i as u32, v);
+    }
+    a
+}
+
+#[cfg(unix)]
+/// synLoad(name): the query kinds of NAME's grammar, which is loaded on first use; throws when it cannot be.
+fn syn_load(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let name = arg_str(scope, &args, 0);
+    match syntax::grammar(&name) {
+        Ok(g) => rv.set(str_array(scope, g.kinds()).into()),
+        Err(e) => throw(scope, &e),
+    }
+}
+
+#[cfg(unix)]
+/// synParse(name, text): TEXT parsed with NAME's grammar; the tree's number, for synQuery and synFree.
+fn syn_parse(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let name = arg_str(scope, &args, 0);
+    let Ok(s) = v8::Local::<v8::String>::try_from(args.get(1)) else {
+        return throw(scope, "synParse: the text is not a string");
+    };
+    let mut text = vec![0u16; s.length()];
+    s.write(scope, &mut text, 0, v8::WriteOptions::NO_NULL_TERMINATION);
+    match syntax::parse(&name, text) {
+        Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
+        Err(e) => throw(scope, &e),
+    }
+}
+
+#[cfg(unix)]
+/// A string index: a number, finite and not negative (undefined: none); WHO is the native, for the error.
+fn index(
+    scope: &mut v8::HandleScope,
+    v: v8::Local<v8::Value>,
+    who: &str,
+) -> Result<Option<usize>, String> {
+    if v.is_undefined() {
+        return Ok(None);
+    }
+    v.number_value(scope)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| Some(n as usize))
+        .ok_or_else(|| format!("{who}: start and end are string indices"))
+}
+
+#[cfg(unix)]
+/// synQuery(tree, kind, start = 0, end = its length, matches = false): the captures of the grammar's KIND query
+/// that overlap [start, end), in the order of the text, as {names, captures}: captures holds four numbers per
+/// capture (its index in names, its start and end as indices of the parsed string, the pattern that matched).
+/// With MATCHES true there is also matches, a number per capture that the captures of one match share (imenu
+/// pairs a tags query's @name with its @definition by it; highlighting does not ask for it).
+fn syn_query(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    let kind = arg_str(scope, &args, 1);
+    let found = index(scope, args.get(2), "synQuery").and_then(|start| {
+        let end = index(scope, args.get(3), "synQuery")?;
+        syntax::query(id, &kind, start.unwrap_or(0), end)
+    });
+    let (names, caps) = match found {
+        Ok(r) => r,
+        Err(e) => return throw(scope, &e),
+    };
+    let o = v8::Object::new(scope);
+    let v = str_array(scope, &names).into();
+    set(scope, o, "names", v);
+    let flat = v8::Array::new(scope, (caps.len() * 4) as i32);
+    for (i, c) in caps.iter().enumerate() {
+        for (j, n) in [
+            c.capture as f64,
+            c.start as f64,
+            c.end as f64,
+            c.pattern as f64,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let v = v8::Number::new(scope, n).into();
+            flat.set_index(scope, (i * 4 + j) as u32, v);
+        }
+    }
+    set(scope, o, "captures", flat.into());
+    if args.get(4).is_true() {
+        let ids = v8::Array::new(scope, caps.len() as i32);
+        for (i, c) in caps.iter().enumerate() {
+            let v = v8::Integer::new_from_unsigned(scope, c.id).into();
+            ids.set_index(scope, i as u32, v);
+        }
+        set(scope, o, "matches", ids.into());
+    }
+    rv.set(o.into());
+}
+
+#[cfg(unix)]
+/// synNodes(tree, start, end = start): the extents of the tree's named nodes that hold [start, end), innermost
+/// first, out to the root, each once (syntax::nodes), as two numbers each, indices of the parsed string: the
+/// steps expreg grows a selection by.
+fn syn_nodes(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    let found = index(scope, args.get(1), "synNodes").and_then(|start| {
+        let start = start.unwrap_or(0);
+        let end = index(scope, args.get(2), "synNodes")?.unwrap_or(start);
+        syntax::nodes(id, start, end.max(start))
+    });
+    let spans = match found {
+        Ok(r) => r,
+        Err(e) => return throw(scope, &e),
+    };
+    let flat = v8::Array::new(scope, (spans.len() * 2) as i32);
+    for (i, (s, e)) in spans.into_iter().enumerate() {
+        for (j, n) in [s, e].into_iter().enumerate() {
+            let v = v8::Number::new(scope, n as f64).into();
+            flat.set_index(scope, (i * 2 + j) as u32, v);
+        }
+    }
+    rv.set(flat.into());
+}
+
+#[cfg(unix)]
+/// synEdit(tree, pos, del, ins): the tree's text changed, DEL code units at POS replaced by INS, and the tree parsed
+/// again from itself (syntax::edit). Returns false if it timed out and freed the tree; ordinary errors throw.
+fn syn_edit(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    let mut count = |i: i32| {
+        args.get(i)
+            .number_value(scope)
+            .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
+            .map(|n| n as usize)
+    };
+    let (Some(pos), Some(del)) = (count(1), count(2)) else {
+        return throw(
+            scope,
+            "synEdit: the position and the length deleted are string indices",
+        );
+    };
+    let Ok(s) = v8::Local::<v8::String>::try_from(args.get(3)) else {
+        return throw(scope, "synEdit: the text inserted is not a string");
+    };
+    let mut ins = vec![0u16; s.length()];
+    s.write(scope, &mut ins, 0, v8::WriteOptions::NO_NULL_TERMINATION);
+    match syntax::edit(id, pos, del, &ins) {
+        Ok(true) => {}
+        Ok(false) => rv.set(v8::Boolean::new(scope, false).into()),
+        Err(e) => throw(scope, &e),
+    }
+}
+
+#[cfg(unix)]
+/// synFree(tree): the tree forgotten; false when there was none.
+fn syn_free(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    rv.set(v8::Boolean::new(scope, syntax::free(id)).into());
+}
+
+#[cfg(target_os = "linux")]
+/// A child's event as the arguments of __native.proc: (id, 'out' | 'err', text) or (id, 'exit', {code, signal,
+/// timedOut, truncated, stdoutComplete, error?}).
+pub fn proc_event<'s>(
+    scope: &mut v8::HandleScope<'s>,
+    ev: proc::Event,
+) -> [v8::Local<'s, v8::Value>; 3] {
+    let (id, kind, data): (u32, &str, v8::Local<v8::Value>) = match ev {
+        proc::Event::Out(id, t) => (id, "out", v8::String::new(scope, &t).unwrap().into()),
+        proc::Event::Err(id, t) => (id, "err", v8::String::new(scope, &t).unwrap().into()),
+        proc::Event::Exit(id, x) => {
+            let o = v8::Object::new(scope);
+            let v = match x.code {
+                Some(c) => v8::Integer::new(scope, c).into(),
+                None => v8::null(scope).into(),
+            };
+            set(scope, o, "code", v);
+            let v = match &x.signal {
+                Some(s) => v8::String::new(scope, s).unwrap().into(),
+                None => v8::null(scope).into(),
+            };
+            set(scope, o, "signal", v);
+            let v = v8::Boolean::new(scope, x.timed_out).into();
+            set(scope, o, "timedOut", v);
+            let v = v8::Boolean::new(scope, x.truncated).into();
+            set(scope, o, "truncated", v);
+            let v = v8::Boolean::new(scope, x.stdout_complete).into();
+            set(scope, o, "stdoutComplete", v);
+            if let Some(e) = &x.error {
+                let v = v8::String::new(scope, e).unwrap().into();
+                set(scope, o, "error", v);
+            }
+            (id, "exit", o.into())
+        }
+    };
+    let id = v8::Integer::new_from_unsigned(scope, id).into();
+    let kind = v8::String::new(scope, kind).unwrap().into();
+    [id, kind, data]
+}
+
 /* ---------- main.rs finds edwind before taking the terminal ---------- */
 thread_local! {
     static CLIENT: Cell<bool> = const { Cell::new(false) };
@@ -1705,11 +2187,14 @@ fn ssh_commit_authorize(
 macro_rules! natives {
     ($m:ident) => {
         $m!(
-            "load" load, "args" args, "print" print, "eprint" eprint, "env" env, "cwd" cwd, "now" now,
-            "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat, "realpath" realpath, "readDir" read_dir,
+            "load" load, "shippedConfig" shipped_config, "args" args, "print" print,
+            "eprint" eprint, "env" env, "cwd" cwd, "now" now,
+            "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat,
+            "fileStamp" file_stamp, "sameFile" same_file, "realpath" realpath, "readDir" read_dir,
             "previewFile" preview_file, "visitFile" visit_file, "inventoryFiles" inventory_files, "cancelFileIo" cancel_file_io,
-            "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes, "sameFile" same_file,
+            "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
             "decodeUtf8" decode_utf8, "encodeUtf8" encode_utf8,
+            #[cfg(unix)] "pathFromBytes" path_from_bytes,
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree,
             "treeList" tree_list, "treeRemove" tree_remove, "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
@@ -1723,7 +2208,19 @@ macro_rules! natives {
             "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel,
             "sshCommitAuthorize" ssh_commit_authorize,
             "withStorageLock" with_storage_lock,
-            "sshInputCreate" ssh_input_create, "sshInputAppend" ssh_input_append, "sshInputDrop" ssh_input_drop
+            "sshInputCreate" ssh_input_create, "sshInputAppend" ssh_input_append, "sshInputDrop" ssh_input_drop,
+            #[cfg(target_os = "linux")] "procSpawn" proc_spawn,
+            #[cfg(target_os = "linux")] "procWrite" proc_write,
+            #[cfg(target_os = "linux")] "procCloseStdin" proc_close_stdin,
+            #[cfg(target_os = "linux")] "procKill" proc_kill,
+            #[cfg(target_os = "linux")] "procList" proc_list,
+            #[cfg(target_os = "linux")] "openExternal" open_external,
+            #[cfg(unix)] "synLoad" syn_load,
+            #[cfg(unix)] "synParse" syn_parse,
+            #[cfg(unix)] "synQuery" syn_query,
+            #[cfg(unix)] "synFree" syn_free,
+            #[cfg(unix)] "synEdit" syn_edit,
+            #[cfg(unix)] "synNodes" syn_nodes
         )
     };
 }
@@ -1734,30 +2231,1210 @@ pub fn external_refs() -> &'static v8::ExternalReferences {
     REFS.get_or_init(|| {
         use v8::MapFnTo;
         macro_rules! refs {
-            ($($name:literal $f:ident),*) => { vec![$(v8::ExternalReference { function: $f.map_fn_to() }),*] };
+            ($( $(#[$attr:meta])* $name:literal $f:ident),*) => {
+                vec![$( $(#[$attr])* v8::ExternalReference { function: $f.map_fn_to() }),*]
+            };
         }
         v8::ExternalReferences::new(&natives!(refs))
     })
 }
 
-/// Put __n (the natives) and __scm (the shipped Scheme) on the global object.
+/// Put __n on the global object. Shipped Scheme text stays in the binary until it is requested.
 pub fn install(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) {
     let n = v8::Object::new(scope);
     macro_rules! put {
-        ($($name:literal $f:ident),*) => {$(
-            let func = v8::Function::new(scope, $f).unwrap();
-            set(scope, n, $name, func.into());
+        ($( $(#[$attr:meta])* $name:literal $f:ident),*) => {$(
+            $(#[$attr])*
+            {
+                let func = v8::Function::new(scope, $f).unwrap();
+                set(scope, n, $name, func.into());
+            }
         )*};
     }
     natives!(put);
-    let scm = v8::Object::new(scope);
-    for (name, text) in sources::SCM {
-        let v = v8::String::new(scope, text).unwrap();
-        set(scope, scm, name, v.into());
-    }
     let g = context.global(scope);
     set(scope, g, "__n", n.into());
-    set(scope, g, "__scm", scm.into());
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::snapshot::on_v8;
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_paths_round_trip_through_file_natives() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = std::env::temp_dir().join(format!("edwin-raw-natives-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.canonicalize().unwrap();
+        let path = real.join(std::ffi::OsStr::from_bytes(b"raw-\xff.txt"));
+        let target = path.file_name().unwrap();
+        let link = real.join("link.txt");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let result = on_v8(move || {
+            let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+            let scope = &mut v8::HandleScope::new(isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            super::install(scope, context);
+            let dir = super::os_string::to_js(scope, real.as_os_str()).unwrap();
+            let global = context.global(scope);
+            super::set(scope, global, "dir", dir.into());
+            let body = v8::String::new(scope, r#"
+                const assert = (ok, what) => { if (!ok) throw new Error(what); };
+                const leaf = __n.pathFromBytes(Uint8Array.of(114, 97, 119, 45, 255, 46, 116, 120, 116));
+                assert(leaf === 'raw-\udcff.txt', 'surrogateescape');
+                const p = dir + '/' + leaf, link = dir + '/link.txt';
+                assert(__n.realpath(p) === p && __n.fileStamp(p) === null, 'missing path');
+                __n.writeFile(p, Uint8Array.of(0xff, 13, 10));
+                assert(__n.realpath(link) === p, 'symlink target');
+                const old = __n.fileStamp(p);
+                assert(old && old === __n.fileStamp(link), 'stamp through symlink');
+                const [bytes, revision] = __n.readFileBytes(link, true);
+                assert(bytes.join() === '255,13,10' && revision && revision === __n.readFileBytes(p, true)[1], 'snapshot through symlink');
+                assert(__n.sameFile(p, link), 'identity through symlink');
+                assert(__n.readRegularFileBytes(p, 3).join() === '255,13,10', 'exact byte limit');
+                const error = (p, limit) => {
+                    try { __n.readRegularFileBytes(p, limit); } catch (e) { return e.message; }
+                };
+                assert(error(p, 2) === 'file exceeds 2 bytes', 'oversize file');
+                assert(error(link, 3) === 'not a regular file', 'bounded reads do not follow symlinks');
+                __n.writeFile(p, Uint8Array.of(0xff));
+                assert(__n.fileStamp(p) !== old, 'stamp after replacement');
+                assert(__n.readFileBytes(link, true)[1] !== revision, 'revision after replacement');
+                'ok';
+            "#).unwrap();
+            let tc = &mut v8::TryCatch::new(scope);
+            match v8::Script::compile(tc, body, None).and_then(|s| s.run(tc)) {
+                Some(v) => v.to_rust_string_lossy(tc),
+                None => tc.exception().unwrap().to_rust_string_lossy(tc),
+            }
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result, "ok");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_spawn_preserves_throwing_getters_and_starts_nothing() {
+        on_v8(|| {
+            let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+            let scope = &mut v8::HandleScope::new(isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            super::install(scope, context);
+            let body = v8::String::new(scope, r#"
+                const exception = new Error('test getter');
+                const fail = () => { throw exception; };
+                const before = __n.procList().length;
+                [
+                  { get env() { fail(); } },
+                  { env: { get EDWIN_TEST() { fail(); } } },
+                  { env: { EDWIN_TEST: { toString: fail } } },
+                ].every(opts => {
+                  try { __n.procSpawn(['/bin/true'], opts); }
+                  catch (caught) { return caught === exception && __n.procList().length === before; }
+                  return false;
+                });
+            "#).unwrap();
+            let value = v8::Script::compile(scope, body, None).unwrap().run(scope).unwrap();
+            assert!(value.is_true());
+        });
+    }
+
+    /// Isolates asked for from test threads of their own, one after another and two at once, each run on the V8
+    /// thread: none faults for want of the memory protection key V8 set up there.
+    #[test]
+    fn isolates_from_any_test_thread() {
+        let run = |n: i32| {
+            on_v8(move || {
+                let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+                let scope = &mut v8::HandleScope::new(isolate);
+                let context = v8::Context::new(scope, Default::default());
+                let scope = &mut v8::ContextScope::new(scope, context);
+                let code = v8::String::new(scope, &format!("{n} * 2")).unwrap();
+                let v = v8::Script::compile(scope, code, None)
+                    .unwrap()
+                    .run(scope)
+                    .unwrap();
+                v.int32_value(scope).unwrap()
+            })
+        };
+        assert_eq!(std::thread::spawn(move || run(1)).join().unwrap(), 2);
+        assert_eq!(std::thread::spawn(move || run(2)).join().unwrap(), 4);
+        let both = [3, 4].map(|n| std::thread::spawn(move || run(n)));
+        assert_eq!(both.map(|t| t.join().unwrap()), [6, 8]);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod syntax_tests {
+    use crate::snapshot::on_v8;
+
+    /// The tree-sitter natives as JS calls them, on an isolate of its own: the string's indices come back, the
+    /// errors are JS errors.
+    #[test]
+    fn the_syntax_natives_from_javascript() {
+        let dir = crate::syntax::tests::bundle();
+        let result = on_v8(move || {
+            crate::syntax::use_dir(&dir);
+            let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+            let scope = &mut v8::HandleScope::new(isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            super::install(scope, context);
+            let tc = &mut v8::TryCatch::new(scope);
+            let code = v8::String::new(tc, JS).unwrap();
+            match v8::Script::compile(tc, code, None).and_then(|s| s.run(tc)) {
+                Some(v) => v.to_rust_string_lossy(tc),
+                None => tc.exception().unwrap().to_rust_string_lossy(tc),
+            }
+        });
+        assert_eq!(result, "ok");
+    }
+
+    const JS: &str = r#"
+      const eq = (a, b, what) => {
+        if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${what}: ${JSON.stringify(a)}, not ${JSON.stringify(b)}`);
+      };
+      const err = f => { try { f(); return 'no error'; } catch (e) { return e instanceof Error ? e.message : 'not an Error'; } };
+      eq(__n.synLoad('rust'), ['highlights', 'indents', 'injections', 'tags'], 'kinds');
+      const text = 'fn 𝔸() { let é = Foo; }\n';
+      const t = __n.synParse('rust', text);
+      eq(typeof t, 'number', 'tree');
+      const spans = r => {
+        const out = [];
+        for (let i = 0; i < r.captures.length; i += 4) out.push([r.names[r.captures[i]], text.slice(r.captures[i + 1], r.captures[i + 2])]);
+        return out;
+      };
+      const all = spans(__n.synQuery(t, 'highlights'));
+      for (const c of [['keyword', 'fn'], ['function', '𝔸'], ['keyword', 'let'], ['constructor', 'Foo']])
+        if (!all.some(s => s[0] === c[0] && s[1] === c[1])) throw new Error(`no ${c} in ${JSON.stringify(all)}`);
+      const r = __n.synQuery(t, 'highlights', text.indexOf('Foo'), text.indexOf(';'));
+      eq(r.captures.length % 4, 0, 'four numbers a capture');
+      eq(spans(r).filter(s => s[0] === 'constructor'), [['constructor', 'Foo']], 'a range');
+      // Asked for, a match a capture, one match's captures sharing it: 𝔸's @name and @definition.function.
+      const tg = __n.synQuery(t, 'tags', 0, text.length, true);
+      eq(tg.matches.length * 4, tg.captures.length, 'a match a capture');
+      const first = k => { for (let i = 0; i < tg.captures.length; i += 4) if (tg.names[tg.captures[i]] === k) return i / 4; return -1; };
+      eq(text.slice(tg.captures[4 * first('name') + 1], tg.captures[4 * first('name') + 2]), '𝔸', 'the name');
+      eq(tg.matches[first('name')], tg.matches[first('definition.function')], 'one match');
+      eq('matches' in __n.synQuery(t, 'tags'), false, 'not asked for');
+      // The named nodes holding a range, innermost first, as pairs of the string's indices: é, its let, the block.
+      const ns = __n.synNodes(t, text.indexOf('é'), text.indexOf('é') + 1), steps = [];
+      for (let i = 0; i < ns.length; i += 2) steps.push(text.slice(ns[i], ns[i + 1]));
+      eq(steps.slice(0, 3), ['é', 'let é = Foo;', '{ let é = Foo; }'], 'the nodes');
+      eq(__n.synNodes(t, text.indexOf('é')).slice(0, 2), ns.slice(0, 2), 'an empty range: the node it is inside');
+      eq(err(() => __n.synNodes(t, -1, 2)), 'synNodes: start and end are string indices', 'a negative start');
+      eq(err(() => __n.synLoad('../rust')), 'no grammar "../rust": a grammar\'s name is letters, digits and _', 'a path');
+      eq(err(() => __n.synLoad('nosuch')), 'no grammar nosuch', 'a missing grammar');
+      eq(err(() => __n.synParse('rust', 5)), 'synParse: the text is not a string', 'not a string');
+      eq(err(() => __n.synQuery(t, 'highlights', -1)), 'synQuery: start and end are string indices', 'a negative start');
+      eq(err(() => __n.synQuery(t, 'folds')), 'rust has no "folds" query', 'a kind the bundle lacks');
+      // An edit at indices of the JS string: 𝔸 is two of them, and the edit after it moves Foo along.
+      const at = text.indexOf('Foo'), edited = text.slice(0, at) + 'Bar' + text.slice(at + 3);
+      eq(__n.synEdit(t, at, 3, 'Bar'), undefined, 'an edit');
+      const after = __n.synQuery(t, 'highlights'), got = [];
+      for (let i = 0; i < after.captures.length; i += 4) got.push([after.names[after.captures[i]], edited.slice(after.captures[i + 1], after.captures[i + 2])]);
+      if (!got.some(s => s[0] === 'constructor' && s[1] === 'Bar') || got.some(s => s[1] === 'Foo')) throw new Error(`after the edit: ${JSON.stringify(got)}`);
+      eq(err(() => __n.synEdit(t, edited.length, 1, '')), `synEdit: 1 deleted at ${edited.length} goes past syntax tree ${t}'s text of ${edited.length}`, 'past the end');
+      eq(err(() => __n.synEdit(t, -1, 0, '')), 'synEdit: the position and the length deleted are string indices', 'a negative position');
+      eq(err(() => __n.synEdit(t, 0.5, 0, '')), 'synEdit: the position and the length deleted are string indices', 'a fraction');
+      eq(err(() => __n.synEdit(t, 0, 0, 5)), 'synEdit: the text inserted is not a string', 'not a string');
+      eq([__n.synFree(t), __n.synFree(t)], [true, false], 'freed once');
+      eq(err(() => __n.synEdit(t, 0, 0, 'x')), `no syntax tree ${t}`, 'editing a freed tree');
+      eq(err(() => __n.synQuery(t, 'highlights')), `no syntax tree ${t}`, 'a freed tree');
+      eq(err(() => __n.synNodes(t, 0, 1)), `no syntax tree ${t}`, 'the nodes of a freed tree');
+      'ok'
+    "#;
+
+    /// Boot with the native host and shipped Scheme, then load the runtime syntax layer and evaluate CODE.
+    /// Returns its value as a string or what it threw.
+    fn with_core(code: String) -> String {
+        let dir = crate::syntax::tests::bundle();
+        on_v8(move || {
+            crate::syntax::use_dir(&dir);
+            let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+            let scope = &mut v8::HandleScope::new(isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            super::install(scope, context);
+            for name in [
+                "native/prelude",
+                "native/host-native",
+                "native/term",
+                "native/boot",
+                "syntax",
+            ] {
+                assert!(super::run_source(scope, name), "{name} failed");
+                scope.perform_microtask_checkpoint();
+            }
+            let tc = &mut v8::TryCatch::new(scope);
+            let code = v8::String::new(tc, &code).unwrap();
+            match v8::Script::compile(tc, code, None).and_then(|s| s.run(tc)) {
+                Some(v) => v.to_rust_string_lossy(tc),
+                None => tc.exception().unwrap().to_rust_string_lossy(tc),
+            }
+        })
+    }
+
+    /// Faces from the grammars' highlights queries (src/syntax.ts) as a frame draws them, for each mode of the
+    /// bundle: the classes of Ed.renderBuffer's runs for each fixture of test/syntax-faces.txt are its golden
+    /// runs; each line drawn alone (a window whose first line is inside a comment or string begun above it) has
+    /// the classes it has in the whole; and after edits, the classes are those of a fresh buffer of the same text
+    /// (the tree kept in step through the edit log). Every mode scm/prog.scm declares but the Lisp modes has a fixture.
+    #[test]
+    fn the_core_highlights_each_language_as_its_golden_runs() {
+        let golden = include_str!("../../test/syntax-faces.txt");
+        let prog = include_str!("../../scm/prog.scm");
+        let code = format!(
+            "const GOLDEN = {}, PROG = {};\n{}",
+            js_str(golden),
+            js_str(prog),
+            GOLDEN_JS
+        );
+        assert_eq!(with_core(code), "ok");
+    }
+
+    /// The keystroke budget as a frame meets it: in a text of 10,000 lines (syntax.rs's BLOCKS repeated), a
+    /// character typed or taken back in the first, middle or last ten lines, and a window of 60 lines around it
+    /// drawn again with its faces (the edit crossing to the tree, its reparse, the window's highlights query,
+    /// the classes and the runs), within 2 ms, the median of 50 keystrokes, the best of three such runs. Python
+    /// is held to under half of a fresh buffer's first draw instead, as syntax.rs's budget test holds its
+    /// reparse to half a whole parse: its reparse is not within 2 ms on a loaded machine. Ignored as that test
+    /// is, and run on request the same way, with "a_key_in_10000_lines" in place of its name.
+    #[test]
+    #[ignore]
+    fn a_key_in_10000_lines_redraws_its_faces_within_its_budget() {
+        let _alone = crate::syntax::tests::heavy();
+        let blocks: Vec<String> = crate::syntax::tests::BLOCKS
+            .iter()
+            .map(|(name, block, word)| {
+                format!("[{}, {}, {}]", js_str(name), js_str(block), js_str(word))
+            })
+            .collect();
+        let out = with_core(format!(
+            "const BLOCKS = [{}];\n{}",
+            blocks.join(", "),
+            BUDGET_JS
+        ));
+        eprintln!("{out}");
+        assert!(out.ends_with("\nok"), "{out}");
+    }
+
+    const BUDGET_JS: &str = r#"
+      const Ed = globalThis.Ed, report = [];
+      const MODE = { rust: 'rust-mode', c: 'c-mode', javascript: 'js-mode', nix: 'nix-mode', python: 'python-mode' };
+      let n = 0, ok = true;
+      const buffer = (grammar, text) => {
+        const b = Ed.getBufferCreate(`budget-${++n}`);
+        Ed.replaceText(b, 0, b.rope.length, text);
+        Ed.switchMajorMode(b, MODE[grammar]);
+        return b;
+      };
+      const median = v => v.sort((x, y) => x - y)[v.length >> 1];
+      for (const [grammar, block, word] of BLOCKS) {
+        const text = block.repeat(1000);
+        let first = Infinity;
+        for (let i = 0; i < 3; i++) {
+          const b = buffer(grammar, text), t = performance.now();
+          Ed.renderBuffer(b, { from: text.length >> 1, count: 60, runs: true, html: false });
+          first = Math.min(first, performance.now() - t);
+          globalThis.L.call('kill-buffer', [b]);
+        }
+        const b = buffer(grammar, text);
+        for (const [place, no] of [['first', 0], ['middle', 500], ['last', 999]]) {
+          const at = no * block.length + block.indexOf(word) + word.length;
+          const o = { from: Math.max(0, at - 30 * 40), count: 60, runs: true, html: false };
+          if (!Ed.renderBuffer(b, o).some(l => l.runs.some(r => r.cls === 'kw'))) { ok = false; report.push(`${grammar}: no keyword drawn`); }
+          let key = Infinity;
+          for (let r = 0; r < 3; r++) {
+            const times = [];
+            for (let i = 0; i < 50; i++) {
+              const t = performance.now();
+              if (i % 2 === 0) Ed.replaceText(b, at, at, 'z'); else Ed.replaceText(b, at, at + 1, '');
+              Ed.renderBuffer(b, o);
+              times.push(performance.now() - t);
+            }
+            key = Math.min(key, median(times));
+          }
+          report.push(`${grammar}: a keystroke in the ${place} ten lines of 10,000 and a redraw of 60 lines: ${key.toFixed(3)} ms; a fresh buffer's first draw ${first.toFixed(1)} ms`);
+          if (grammar === 'python' ? key * 2 >= first : key > 2) { ok = false; report.push(`${grammar}: over its budget`); }
+        }
+      }
+      report.join('\n') + (ok ? '\nok' : '\nfailed')
+    "#;
+
+    /// TEXT as a JavaScript string literal.
+    fn js_str(text: &str) -> String {
+        let mut out = String::from("\"");
+        for c in text.encode_utf16() {
+            match c {
+                0x22 => out.push_str("\\\""),
+                0x5c => out.push_str("\\\\"),
+                0x20..=0x7e => out.push(c as u8 as char),
+                _ => out.push_str(&format!("\\u{c:04x}")),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    const GOLDEN_JS: &str = r#"
+      const Ed = globalThis.Ed;
+      if (!Ed.host.syntax) throw new Error('the native host has no syntax');
+      /* The fixtures: "=== MODE", its text, "---", then one "CLASS<tab>TEXT" line a run with a face. */
+      const fixtures = [];
+      for (const part of GOLDEN.split(/^=== /m).slice(1)) {
+        const nl = part.indexOf('\n'), mode = part.slice(0, nl).trim(), rest = part.slice(nl + 1);
+        const sep = rest.indexOf('\n---\n');
+        if (sep < 0) throw new Error(`${mode}: no ---`);
+        const want = rest.slice(sep + 5).split('\n').filter(l => l && !l.startsWith('#'));
+        fixtures.push({ mode, text: rest.slice(0, sep + 1), want });
+      }
+      /* The Lisp modes have no grammar: the Lisp lexer reads them (Ed.lispDialect). */
+      const modes = [...PROG.matchAll(/^\(define-language (\S+) /gm)].map(m => m[1]).filter(m => !Ed.lispDialect({ mode: m }));
+      const have = fixtures.map(f => f.mode);
+      if (JSON.stringify([...modes].sort()) !== JSON.stringify([...have].sort()))
+        throw new Error(`modes ${modes} but fixtures for ${have}`);
+      let n = 0;
+      const buffer = (mode, text) => {
+        const b = Ed.getBufferCreate(`golden-${++n}`);
+        Ed.replaceText(b, 0, b.rope.length, text);
+        Ed.switchMajorMode(b, mode);
+        b.pt = b.rope.length;
+        return b;
+      };
+      /* The faced runs of lines FROM (a position) on, COUNT of them: [class, text] each. */
+      const runs = (b, from = 0, count = 100000) => {
+        const out = [];
+        for (const l of Ed.renderBuffer(b, { from, count, runs: true, html: false }))
+          for (const r of l.runs) if (!r.k && r.cls) out.push([r.cls, l.text.slice(r.s, r.e)]);
+        return out;
+      };
+      const lines = b => Ed.renderBuffer(b, { from: 0, count: 100000, runs: true, html: false });
+      const errors = [];
+      for (const f of fixtures) {
+        const b = buffer(f.mode, f.text);
+        if (b.mode !== f.mode) { errors.push(`${f.mode}: the buffer is in ${b.mode}`); continue; }
+        const got = runs(b).map(([c, t]) => `${c}\t${t}`);
+        if (JSON.stringify(got) !== JSON.stringify(f.want))
+          errors.push(`${f.mode}: the runs are\n${got.join('\n')}`);
+        /* Each line drawn as a window's first line. */
+        const whole = lines(b);
+        for (const l of whole) {
+          const alone = Ed.renderBuffer(b, { from: l.o, count: 1, runs: true, html: false })[0];
+          if (JSON.stringify(alone.runs) !== JSON.stringify(l.runs)) errors.push(`${f.mode}: line at ${l.o} drawn alone differs`);
+        }
+        /* Edits: a line typed in the middle a character at a time, a line deleted, an edit undone by hand. */
+        const mid = f.text.indexOf('\n', f.text.length >> 1) + 1;
+        for (const ch of 'x = 1;\n') { Ed.replaceText(b, mid, mid, ch); runs(b, 0, 3); }
+        runs(b);
+        Ed.replaceText(b, mid, mid + 7, '');
+        const first = b.rope.indexOf('\n') + 1;
+        Ed.replaceText(b, 0, first, '');
+        runs(b);
+        Ed.replaceText(b, 0, 0, f.text.slice(0, first));
+        const after = runs(b), fresh = runs(buffer(f.mode, b.rope.toString()));
+        if (b.rope.toString() !== f.text) errors.push(`${f.mode}: the edits did not give the text back`);
+        if (JSON.stringify(after) !== JSON.stringify(fresh)) errors.push(`${f.mode}: after edits the runs differ from a fresh buffer's`);
+      }
+      errors.length ? errors.join('\n\n') : 'ok'
+    "#;
+
+    /// Org's source blocks highlighted with the real grammars (Ed.syntax.blockClasses, org.ts's lexer): a note
+    /// with Python, Nix, Rust, shell and JavaScript blocks (a JavaScript and a Python one under list items, their
+    /// lines indented) draws each block's keywords, strings and comments in their faces over the block's
+    /// background ('osb kw'), the text around them and a Scheme block as before; each line drawn alone has the
+    /// classes it has in the whole; and after a line typed into a block a character at a time and taken back, the
+    /// runs are a fresh buffer's.
+    #[test]
+    fn the_core_highlights_org_source_blocks_with_their_grammars() {
+        assert_eq!(with_core(ORG_BLOCKS_JS.to_string()), "ok");
+    }
+
+    const ORG_BLOCKS_JS: &str = r#"
+      const Ed = globalThis.Ed;
+      const NOTE = [
+        '* Blocks', 'Plain def text.',
+        '#+begin_src python', 'def f(x):', '    """Doc', '    string."""', '    return x  # note', '#+end_src',
+        '#+begin_src nix', '{ pkgs, ... }: let a = "b"; in a', '#+end_src',
+        '#+BEGIN_SRC rust :results silent', 'fn main() { let v = 1; }', '#+END_SRC',
+        '#+begin_src sh', 'if true; then echo "x"; fi', '#+end_src',
+        '- an item', '  #+begin_src js', '  const y = "z";', '  #+end_src',
+        '- another', '  #+begin_src python', '  def h():', '      return "w"', '  #+end_src',
+        '#+begin_src scheme', '(define (g) 1)', '#+end_src', '',
+      ].join('\n');
+      let n = 0;
+      const buffer = text => {
+        const b = Ed.getBufferCreate(`org-blocks-${++n}.org`);
+        Ed.replaceText(b, 0, b.rope.length, text);
+        Ed.switchMajorMode(b, 'org-mode');
+        return b;
+      };
+      const runs = (b, from = 0, count = 100000) => {
+        const out = [];
+        for (const l of Ed.renderBuffer(b, { from, count, runs: true, html: false }))
+          for (const r of l.runs) if (!r.k && r.cls) out.push([r.cls, l.text.slice(r.s, r.e)]);
+        return out;
+      };
+      const errors = [];
+      const b = buffer(NOTE), got = runs(b), has = (cls, text) => got.some(([c, t]) => c === cls && t === text);
+      for (const [cls, text] of [['osb kw', 'def'], ['osb fn', 'f'], ['osb kw', 'return'], ['osb cm', '# note'],
+        ['osb kw', 'let'], ['osb kw', 'in'], ['osb st', '"b"'], ['osb kw', 'fn'], ['osb fn', 'main'],
+        ['osb kw', 'if'], ['osb kw', 'fi'], ['osb kw', 'const'], ['osb st', '"z"']])
+        if (!has(cls, text)) errors.push(`no ${cls} ${text}`);
+      if (!got.some(([c, t]) => c.startsWith('osb ') && t.includes('Doc'))) errors.push('the docstring has no face');
+      if (got.some(([c, t]) => c.startsWith('osb ') && /Plain|define|item/.test(t))) errors.push('a face outside a grammar\'s block');
+      if (!has('osb', '(define (g) 1)')) errors.push('the scheme block is not plain');
+      /* The indented Python block (under a list item): its lines' faces as they come. */
+      const ind = NOTE.indexOf('  def h');
+      const indented = runs(b, ind, 2).filter(([c]) => c.startsWith('osb '));
+      if (JSON.stringify(indented) !== JSON.stringify([['osb kw', 'def'], ['osb fn', 'h'], ['osb kw', 'return'], ['osb st', '"w"']]))
+        errors.push('the indented python block: ' + JSON.stringify(indented));
+      for (const l of Ed.renderBuffer(b, { from: 0, count: 100000, runs: true, html: false })) {
+        const alone = Ed.renderBuffer(b, { from: l.o, count: 1, runs: true, html: false })[0];
+        if (JSON.stringify(alone.runs) !== JSON.stringify(l.runs)) errors.push(`the line at ${l.o} drawn alone differs`);
+      }
+      const at = NOTE.indexOf('    return');
+      for (const ch of '    y = [1, "2"]\n') { Ed.replaceText(b, at, at, ch); runs(b, 0, 12); }
+      if (!runs(b).some(([c, t]) => c === 'osb st' && t === '"2"')) errors.push('the typed string has no face');
+      Ed.replaceText(b, at, at + 17, '');
+      if (b.rope.toString() !== NOTE) errors.push('the edits did not give the text back');
+      if (JSON.stringify(runs(b)) !== JSON.stringify(runs(buffer(NOTE)))) errors.push('after edits the runs differ from a fresh buffer\'s');
+      errors.length ? errors.join('\n') + '\n' + got.map(r => r.join('\t')).join('\n') : 'ok'
+    "#;
+
+    /// The keystroke budget in a note of 200 source blocks (Python, Rust, C, JavaScript and Nix in turn, each
+    /// syntax.rs's BLOCKS text under a headline): a character typed or taken back in a block in the middle and a
+    /// window of 60 lines around it drawn again, within 2 ms, the median of 50, the best of three; and the
+    /// window's first draw, which parses the blocks it shows (not the other 190). Ignored as the other wall-clock
+    /// tests are; run it with "a_key_in_a_note_of_200_blocks" in place of its name.
+    #[test]
+    #[ignore]
+    fn a_key_in_a_note_of_200_blocks_redraws_its_faces_within_its_budget() {
+        let _alone = crate::syntax::tests::heavy();
+        let blocks: Vec<String> = crate::syntax::tests::BLOCKS
+            .iter()
+            .map(|(name, block, _)| format!("[{}, {}]", js_str(name), js_str(block)))
+            .collect();
+        let out = with_core(format!(
+            "const BLOCKS = [{}];\n{}",
+            blocks.join(", "),
+            ORG_BUDGET_JS
+        ));
+        eprintln!("{out}");
+        assert!(out.ends_with("\nok"), "{out}");
+    }
+
+    const ORG_BUDGET_JS: &str = r#"
+      const Ed = globalThis.Ed, report = [];
+      const LANG = { rust: 'rust', c: 'c', javascript: 'js', nix: 'nix', python: 'python' };
+      let note = '';
+      for (let i = 0; i < 200; i++) {
+        const [grammar, block] = BLOCKS[i % BLOCKS.length];
+        note += `** Block ${i}\n#+begin_src ${LANG[grammar]}\n${block}#+end_src\n`;
+      }
+      const buffer = () => {
+        const b = Ed.getBufferCreate(`org-budget-${Math.random()}.org`);
+        Ed.replaceText(b, 0, b.rope.length, note);
+        Ed.switchMajorMode(b, 'org-mode');
+        return b;
+      };
+      const median = v => v.sort((x, y) => x - y)[v.length >> 1];
+      let ok = true;
+      const head = note.indexOf('** Block 100\n'), at = note.indexOf('\n', note.indexOf('#+begin_src', head)) + 2;
+      const o = { from: Math.max(0, head - 20 * 40), count: 60, runs: true, html: false };
+      let first = Infinity;
+      for (let i = 0; i < 3; i++) {
+        const b = buffer(), t = performance.now();
+        Ed.renderBuffer(b, o);
+        first = Math.min(first, performance.now() - t);
+        globalThis.L.call('kill-buffer', [b]);
+      }
+      const b = buffer();
+      if (!Ed.renderBuffer(b, o).some(l => l.runs.some(r => r.cls === 'osb kw'))) { ok = false; report.push('no keyword drawn'); }
+      let key = Infinity;
+      for (let r = 0; r < 3; r++) {
+        const times = [];
+        for (let i = 0; i < 50; i++) {
+          const t = performance.now();
+          if (i % 2 === 0) Ed.replaceText(b, at, at, 'z'); else Ed.replaceText(b, at, at + 1, '');
+          Ed.renderBuffer(b, o);
+          times.push(performance.now() - t);
+        }
+        key = Math.min(key, median(times));
+      }
+      report.push(`a keystroke in a block of a note of 200 and a redraw of 60 lines: ${key.toFixed(3)} ms; the window's first draw ${first.toFixed(1)} ms`);
+      if (key > 2) { ok = false; report.push('over the 2 ms budget'); }
+      report.join('\n') + (ok ? '\nok' : '\nfailed')
+    "#;
+
+    /// Imenu from the grammars' tags queries (Ed.syntax.imenu, src/syntax.ts), for each mode of the bundle
+    /// whose grammar has one: the definitions of each fixture of test/syntax-imenu.txt, as KIND, NAME and line,
+    /// are its golden list. Every such mode has a fixture, and no other mode does.
+    #[test]
+    fn the_core_lists_each_languages_definitions_as_its_golden_imenu() {
+        let golden = include_str!("../../test/syntax-imenu.txt");
+        let prog = include_str!("../../scm/prog.scm");
+        let code = format!(
+            "const GOLDEN = {}, PROG = {};\n{}",
+            js_str(golden),
+            js_str(prog),
+            IMENU_JS
+        );
+        assert_eq!(with_core(code), "ok");
+    }
+
+    const IMENU_JS: &str = r#"
+      const Ed = globalThis.Ed;
+      /* The fixtures: "=== MODE", its text, "---", then one "KIND<tab>NAME<tab>LINE" line a definition. */
+      const fixtures = [];
+      for (const part of GOLDEN.split(/^=== /m).slice(1)) {
+        const nl = part.indexOf('\n'), mode = part.slice(0, nl).trim(), rest = part.slice(nl + 1);
+        const sep = rest.indexOf('\n---\n');
+        if (sep < 0) throw new Error(`${mode}: no ---`);
+        const want = rest.slice(sep + 5).split('\n').filter(l => l && !l.startsWith('#'));
+        fixtures.push({ mode, text: rest.slice(0, sep + 1), want });
+      }
+      /* The Lisp modes have no grammar: the Lisp lexer reads them (Ed.lispDialect). */
+      const modes = [...PROG.matchAll(/^\(define-language (\S+) /gm)].map(m => m[1])
+        .filter(m => !Ed.lispDialect({ mode: m }) && globalThis.__n.synLoad(Ed.syntax.grammarOf(m)).includes('tags'));
+      const have = fixtures.map(f => f.mode);
+      if (JSON.stringify([...modes].sort()) !== JSON.stringify([...have].sort()))
+        throw new Error(`modes with tags ${modes} but fixtures for ${have}`);
+      const errors = [];
+      let n = 0;
+      for (const f of fixtures) {
+        const b = Ed.getBufferCreate(`imenu-${++n}`);
+        Ed.replaceText(b, 0, b.rope.length, f.text);
+        Ed.switchMajorMode(b, f.mode);
+        const items = Ed.syntax.imenu(b);
+        if (!items) { errors.push(`${f.mode}: no items`); continue; }
+        const got = items.map(it => `${it.kind}\t${it.name}\t${Ed.lineNo(b.rope, it.pos)}`);
+        if (JSON.stringify(got) !== JSON.stringify(f.want)) errors.push(`${f.mode}: the definitions are\n${got.join('\n')}`);
+      }
+      errors.length ? errors.join('\n\n') : 'ok'
+    "#;
+
+    /// The fixtures of test/fixtures/syntax-indent, each as its formatter left it (rustfmt, gofmt, clang-format,
+    /// prettier, alejandra, shfmt -i 2, taplo, tofu fmt, google-java-format, CSharpier, meson format, gdformat
+    /// --use-spaces=4), as a JavaScript object of mode to text.
+    fn indent_fixtures() -> String {
+        let files = [
+            ("rust-mode", include_str!("../../test/fixtures/syntax-indent/rust.rs")),
+            ("go-mode", include_str!("../../test/fixtures/syntax-indent/go.go")),
+            ("c-mode", include_str!("../../test/fixtures/syntax-indent/c.c")),
+            ("json-mode", include_str!("../../test/fixtures/syntax-indent/json.json")),
+            ("js-mode", include_str!("../../test/fixtures/syntax-indent/javascript.js")),
+            ("typescript-mode", include_str!("../../test/fixtures/syntax-indent/typescript.ts")),
+            ("tsx-mode", include_str!("../../test/fixtures/syntax-indent/tsx.tsx")),
+            ("nix-mode", include_str!("../../test/fixtures/syntax-indent/nix.nix")),
+            ("c++-mode", include_str!("../../test/fixtures/syntax-indent/cpp.cpp")),
+            ("java-mode", include_str!("../../test/fixtures/syntax-indent/java.java")),
+            ("csharp-mode", include_str!("../../test/fixtures/syntax-indent/csharp.cs")),
+            ("sh-mode", include_str!("../../test/fixtures/syntax-indent/sh.sh")),
+            ("toml-mode", include_str!("../../test/fixtures/syntax-indent/toml.toml")),
+            ("terraform-mode", include_str!("../../test/fixtures/syntax-indent/hcl.tf")),
+            ("meson-mode", include_str!("../../test/fixtures/syntax-indent/meson.build")),
+            ("gdscript-mode", include_str!("../../test/fixtures/syntax-indent/gdscript.gd")),
+        ];
+        let body: Vec<String> = files.iter().map(|(m, t)| format!("{}: {}", js_str(m), js_str(t))).collect();
+        format!("{{{}}}", body.join(", "))
+    }
+
+    /// The indent engine (Ed.syntax.indent, src/syntax.ts) with the real grammars and the bundle's indents
+    /// queries: re-indenting each formatted fixture changes nothing (no edit at all); the fixture with its
+    /// blanks taken away (but in the lines the rules keep: strings and comments begun above; in GDScript only
+    /// the lines inside a bracket) comes back, re-indented as a region and line by line from the top; RET
+    /// (evil-newline-and-indent) after {, ( and a closing brace, with the bracket's pair after point
+    /// (electric-pair-mode) and without, and after each language's block openers and closers, puts the new line at
+    /// the column of the language's formatter; every bundle mode with an indents query has a fixture; and each
+    /// bundle mode without one (YAML, nginx, Typst, NASM, Just, ...) keeps the line above's blanks.
+    #[test]
+    fn the_core_indents_each_language_as_its_formatter() {
+        let code = format!(
+            "const FIXTURES = {}, PROG = {};\n{}",
+            indent_fixtures(),
+            js_str(include_str!("../../scm/prog.scm")),
+            INDENT_JS
+        );
+        assert_eq!(with_core(code), "ok");
+    }
+
+    const INDENT_JS: &str = r#"
+      const Ed = globalThis.Ed, S = globalThis.Scheme;
+      const errors = [];
+      let n = 0;
+      const buffer = (mode, text) => {
+        const b = Ed.getBufferCreate(`indent-${++n}`);
+        Ed.replaceText(b, 0, b.rope.length, text);
+        Ed.switchMajorMode(b, mode);
+        Ed.setWindowBuffer(b);
+        return b;
+      };
+      const firstDiff = (a, b) => {
+        const x = a.split('\n'), y = b.split('\n');
+        const i = x.findIndex((l, k) => l !== y[k]);
+        return `line ${i + 1}: ${JSON.stringify(x[i])}, not ${JSON.stringify(y[i])}`;
+      };
+      /* GDScript's statement lines are placed by the offside rule, as Python's are: their blanks are its blocks. */
+      const OFFSIDE = new Set(['gdscript-mode']);
+      /* Whether each line of TEXT begins inside a bracket, outside strings and # comments. */
+      const bracketed = text => {
+        const inside = [];
+        for (let i = 0, depth = 0, q = null; i < text.length; i++) {
+          if (i === 0 || text[i - 1] === '\n') inside.push(depth > 0 && q === null);
+          const c = text[i];
+          if (q !== null) { if (text.startsWith(q, i)) { i += q.length - 1; q = null; } else if (c === '\\') i++; continue; }
+          if (c === '#') { while (i + 1 < text.length && text[i + 1] !== '\n') i++; continue; }
+          if (c === '"' || c === "'") { q = text.startsWith(c.repeat(3), i) ? c.repeat(3) : c; i += q.length - 1; continue; }
+          if ('([{'.includes(c)) depth++;
+          else if (')]}'.includes(c)) depth--;
+        }
+        return inside;
+      };
+      /* Every mode of the bundle with an indents query has a fixture (Python's is the_core_indents_python_as_black's),
+         and no other mode does. */
+      const modes = [...PROG.matchAll(/^\(define-language (\S+) /gm)].map(m => m[1]);
+      const ruled = modes.filter(m => Ed.syntax.grammarOf(m) && globalThis.__n.synLoad(Ed.syntax.grammarOf(m)).includes('indents'));
+      const have = [...Object.keys(FIXTURES), 'python-mode'];
+      if (JSON.stringify([...ruled].sort()) !== JSON.stringify([...have].sort()))
+        errors.push(`modes with indents ${ruled} but fixtures for ${have}`);
+      /* The modes left without rules keep each line's blanks: no indents, = (syntax-indent-region) says it has none
+         and changes nothing, and RET takes the line above's blanks. */
+      for (const mode of modes.filter(m => Ed.syntax.grammarOf(m) && !ruled.includes(m))) {
+        const text = 'a:\n   b: 1\n', b = buffer(mode, text);
+        if (Ed.syntax.indents(b, 0, text.length) !== null) errors.push(`${mode}: indents without rules`);
+        if (S.evalString('(syntax-indent-region 1 (point-max))') !== false || b.rope.toString() !== text)
+          errors.push(`${mode}: = without rules: ${JSON.stringify(b.rope.toString())}`);
+        b.pt = text.indexOf('1') + 1;
+        S.evalString('(evil-newline-and-indent)');
+        if (b.rope.toString() !== 'a:\n   b: 1\n   \n') errors.push(`${mode}: RET without rules: ${JSON.stringify(b.rope.toString())}`);
+      }
+      for (const [mode, text] of Object.entries(FIXTURES)) {
+        const b = buffer(mode, text), ver = b.ver;
+        b.modified = false;
+        const want = Ed.syntax.indents(b, 0, text.length);
+        if (!want) { errors.push(`${mode}: no indent rules`); continue; }
+        if (Ed.syntax.indent(b, 0, text.length, false) === null) errors.push(`${mode}: no indent rules`);
+        if (b.ver !== ver || b.modified || b.rope.toString() !== text)
+          errors.push(`${mode}: re-indenting the formatted text changed it: ${firstDiff(b.rope.toString(), text)}`);
+        /* Its blanks taken away but where the rules keep them; in an offside language only in the lines that begin
+           inside a bracket. */
+        const lines = text.split('\n'), inside = OFFSIDE.has(mode) ? bracketed(text) : null;
+        const bare = lines.map((l, i) => want.want[i] === null || (inside && !inside[i]) ? l : l.replace(/^[ \t]+/, '')).join('\n');
+        const r = buffer(mode, bare);
+        Ed.syntax.indent(r, 0, bare.length, false);
+        if (r.rope.toString() !== text) errors.push(`${mode}: re-indenting the bare text as a region: ${firstDiff(r.rope.toString(), text)}`);
+        const l = buffer(mode, bare);
+        for (let ls = 0; ls < l.rope.length; ls = Ed.eol(l.rope, ls) + 1) Ed.syntax.indent(l, ls, ls, false);
+        if (l.rope.toString() !== text) errors.push(`${mode}: re-indenting the bare text line by line: ${firstDiff(l.rope.toString(), text)}`);
+      }
+      /* Layouts a formatter also leaves, besides its fixture's, which re-indenting leaves where they are: a comment
+         after a case's statements at their level (gofmt keeps it there or at the case's); the comments before an
+         elif, an else or a fi at the body's level (shfmt keeps them there or at the if's); the command after a
+         here-document piped onward a level in (tree-sitter-bash parses it as a statement of its own); a lambda
+         argument begun on its call's line (google-java-format 2.0 lays it out so, the fixture's 1.37 on a line of
+         its own). */
+      const KEPT = [
+        ['go-mode', 'package main\n\nfunc f(x int) {\n\tswitch x {\n\tcase 1:\n\t\tg()\n\t\t// still one\n\tcase 2:\n\t\th()\n\t// before the default\n\tdefault:\n\t}\n}\n'],
+        ['sh-mode', 'if a; then\n  b\n  # c\nelif d; then\n  e\n  # f\n  # g\nelse\n  h\n  # i\nfi\n'],
+        ['sh-mode', 'f() {\n  cat <<EOF |\nx\nEOF\n    grep x\n  y\n}\n'],
+        ['java-mode', 'class A {\n  void f() {\n    items.forEach(item -> {\n      process(item);\n    });\n  }\n}\n'],
+      ];
+      for (const [mode, text] of KEPT) {
+        const b = buffer(mode, text);
+        Ed.syntax.indent(b, 0, text.length, false);
+        if (b.rope.toString() !== text) errors.push(`${mode}: re-indenting gofmt's comments changed them: ${firstDiff(b.rope.toString(), text)}`);
+      }
+      /* [mode, text with | for point, the blanks of the line point is on after RET, those of the line after it
+         or null] */
+      const CASES = [
+        ['rust-mode', 'fn main() {|', '    ', null],
+        ['rust-mode', 'fn main() {|}', '    ', ''],
+        ['rust-mode', 'fn main() {\n    let x = foo(|', '        ', null],
+        ['rust-mode', 'fn main() {\n    let x = foo(|)\n}\n', '        ', '    '],
+        ['rust-mode', 'fn main() {\n    if a {\n        b\n    }|', '    ', null],
+        ['rust-mode', 'fn main() {\n    if a {\n        b\n    }|\n}\n', '    ', ''],
+        ['rust-mode', 'fn a() {\n}|\nfn b() {}\n', '', ''],
+        ['rust-mode', 'fn main() {\n    match x {|}\n}\n', '        ', '    '],
+        ['rust-mode', 'impl A {\n    fn f(&self) {|\n}\n', '        ', ''],
+        ['rust-mode', 'fn f() {\n    let Some(y) = x else {|\n}\n', '        ', ''],
+        ['rust-mode', 'fn f() {\n    let n = items\n        .iter()\n        .then(async {|});\n}\n', '            ', '        '],
+        ['go-mode', 'func main() {|', '\t', null],
+        ['go-mode', 'func main() {|}', '\t', ''],
+        ['go-mode', 'func main() {\n\tx := foo(|)\n}\n', '\t\t', '\t'],
+        ['go-mode', 'func main() {\n\tswitch x {|}\n}\n', '\t', '\t'],
+        ['go-mode', 'func main() {\n\tswitch x {\n\tcase 1:|\n\t}\n}\n', '\t\t', '\t'],
+        ['go-mode', 'func main() {\n\tif a {\n\t\tb()\n\t}|', '\t', null],
+        ['c-mode', 'int main(void) {|}', '    ', ''],
+        ['c-mode', 'int main(void) {\n    foo(|', '        ', null],
+        ['c-mode', 'int main(void) {\n    if (a) {\n        b();\n    }|', '    ', null],
+        ['c-mode', 'int main(void) {\n    if (a &&\n        (b +\n         c)) {|}\n}\n', '        ', '    '],
+        ['c-mode', 'int main(void) {\n    switch (x) {|}\n}\n', '    ', '    '],
+        ['c-mode', 'int main(void) {\n    switch (x) {\n    case 1:|\n    }\n}\n', '        ', '    '],
+        ['json-mode', '{|}', '  ', ''],
+        ['json-mode', '{\n  "a": [|', '    ', null],
+        ['json-mode', '{\n  "a": [\n    1\n  ]|', '  ', null],
+        ['typescript-mode', 'function f() {|}', '  ', ''],
+        ['typescript-mode', 'function f() {\n  const x = foo(|', '    ', null],
+        ['typescript-mode', 'function f() {\n  if (a) {\n    b();\n  }|', '  ', null],
+        ['typescript-mode', 'class A {|}', '  ', ''],
+        ['typescript-mode', 'function f() {\n  if (a)|\n}\n', '    ', ''],
+        ['typescript-mode', 'function f() {\n  const x = items\n    .map((y) => {|});\n}\n', '      ', '    '],
+        ['js-mode', 'function f() {\n  return [|]\n}\n', '    ', '  '],
+        ['js-mode', 'switch (x) {\n  case 1:|\n}\n', '    ', ''],
+        ['tsx-mode', 'const a = (\n  <div>|', '    ', null],
+        ['tsx-mode', 'const a = (\n  <div>\n    <p>x</p>|\n  </div>\n);\n', '    ', '  '],
+        ['toml-mode', 'a = [|', '  ', null],
+        ['toml-mode', 'a = [|]', '  ', ''],
+        ['toml-mode', 'a = [\n  1,|\n]\n', '  ', ''],
+        ['toml-mode', '[t]\na = 1|', '', null],
+        ['toml-mode', 'a = { b = [|] }', '  ', ''],
+        ['sh-mode', 'f() {|', '  ', null],
+        ['sh-mode', 'f() {|}', '  ', ''],
+        ['sh-mode', 'if true; then|', '  ', null],
+        ['sh-mode', 'if true; then|\nfi\n', '  ', ''],
+        ['sh-mode', 'if true; then\n  a|', '  ', null],
+        ['sh-mode', 'if true; then\n  a\nelse|', '  ', null],
+        ['sh-mode', 'if true; then\n  a\n  else|\nfi\n', '  ', ''],
+        ['sh-mode', 'if true; then\n  a\n  fi|', '', null],
+        ['sh-mode', 'for x in a b; do|', '  ', null],
+        ['sh-mode', 'for x in a b; do|\ndone\n', '  ', ''],
+        ['sh-mode', 'while true; do\n  a\n  done|', '', null],
+        ['sh-mode', 'case $x in\na)|', '  ', null],
+        ['sh-mode', 'case $x in\na)|\nesac\n', '  ', ''],
+        ['sh-mode', 'case $x in\na)\n  b\n  ;;|\nesac\n', '', ''],
+        ['sh-mode', 'case $x in|\nesac\n', '', ''],
+        ['sh-mode', 'f() {\n  cmd --a \\\n    --b|', '  ', null],
+        ['sh-mode', 'x=$(|)', '  ', ''],
+        ['sh-mode', 'arr=(|', '  ', null],
+        ['sh-mode', 'f() {\n  cat <<EOF|\nEOF\n}\n', '  ', ''],
+        ['sh-mode', 'f() {\n  if a; then\n    b\n  fi|\n}\n', '  ', ''],
+        ['sh-mode', 'case $x in\na)\n  b|\nesac\n', '  ', ''],
+        ['sh-mode', 'f() {\n  case $x in\n  a)|\n  esac\n}\n', '    ', '  '],
+        ['sh-mode', 'a &&|', '  ', null],
+        ['terraform-mode', 'resource "a" "b" {|', '  ', null],
+        ['terraform-mode', 'resource "a" "b" {|}', '  ', ''],
+        ['terraform-mode', 'locals {\n  a = {|', '    ', null],
+        ['terraform-mode', 'locals {\n  a = [|]\n}\n', '    ', '  '],
+        ['terraform-mode', 'locals {\n  a = f(|)\n}\n', '    ', '  '],
+        ['terraform-mode', 'locals {\n  a = 1|\n}\n', '  ', ''],
+        ['terraform-mode', 'a {\n  b {\n    c = 1\n  }|\n}\n', '  ', ''],
+        ['terraform-mode', 'locals {\n  a = <<EOT|\nEOT\n}\n', '  ', ''],
+        ['c++-mode', 'namespace a {|}', '', ''],
+        ['c++-mode', 'class A {|};', '    ', ''],
+        ['c++-mode', 'class A {\npublic:|\n};\n', '    ', ''],
+        ['c++-mode', 'void f() {\n    auto g = [](int a) {|};\n}\n', '        ', '    '],
+        ['java-mode', 'class A {|}', '  ', ''],
+        ['java-mode', 'class A {\n  void f() {|\n}\n', '    ', ''],
+        ['java-mode', 'class A {\n  void f() {\n    g(|);\n  }\n}\n', '        ', '    '],
+        ['java-mode', 'class A {\n  void f() {\n    switch (x) {|}\n  }\n}\n', '      ', '    '],
+        ['java-mode', 'class A {\n  void f() {\n    switch (x) {\n      case 1:|\n    }\n  }\n}\n', '        ', '    '],
+        ['java-mode', 'class A {\n  void f() {\n    if (a)|\n  }\n}\n', '      ', '  '],
+        ['java-mode', 'class A {\n  void f() {\n    x.forEach(y -> {|});\n  }\n}\n', '      ', '    '],
+        ['java-mode', 'class A {\n  void f() {\n    int x =\n        1;|\n  }\n}\n', '    ', '  '],
+        ['csharp-mode', 'class A\n{|}', '    ', ''],
+        ['csharp-mode', 'class A\n{\n    void F()\n    {\n        if (a)|\n    }\n}\n', '            ', '    '],
+        ['csharp-mode', 'class A\n{\n    void F()\n    {\n        if (a)\n            {|}\n    }\n}\n', '            ', '        '],
+        ['csharp-mode', 'class A\n{\n    void F()\n    {\n        switch (x)\n        {\n            case 1:|\n        }\n    }\n}\n', '                ', '        '],
+        ['csharp-mode', 'class A\n{\n    void F()\n    {\n        G(|);\n    }\n}\n', '            ', '        '],
+        ['meson-mode', 'if a|', '    ', null],
+        ['meson-mode', 'if a\n    b()|\nendif\n', '    ', ''],
+        ['meson-mode', 'if a\n    b()\n    else|\nendif\n', '    ', ''],
+        ['meson-mode', 'if a\n    b()\n    endif|', '', null],
+        ['meson-mode', 'foreach x : y|', '    ', null],
+        ['meson-mode', 'project(|)', '    ', ''],
+        ['meson-mode', 'a = [|', '    ', null],
+        ['gdscript-mode', 'func f():|', '    ', null],
+        ['gdscript-mode', 'func f():\n    return 1|', '', null],
+        ['gdscript-mode', 'func f():\n    if a:\n        b()\n        else:|', '        ', null],
+        ['gdscript-mode', 'func f():\n    g(|)', '        ', '    '],
+        ['gdscript-mode', 'func f():\n    match x:\n        0:|', '            ', null],
+      ];
+      const blanks = l => l.slice(0, l.length - l.trimStart().length);
+      for (const [mode, src, want, after] of CASES) {
+        const b = buffer(mode, src.replace('|', ''));
+        b.pt = src.indexOf('|');
+        S.evalString('(evil-newline-and-indent)');
+        const t = b.rope, ls = Ed.bol(t, b.pt), le = Ed.eol(t, b.pt);
+        const line = t.slice(ls, le), next = le < t.length ? t.slice(le + 1, Ed.eol(t, le + 1)) : null;
+        const got = [blanks(line), after === null ? null : blanks(next ?? '')];
+        if (b.pt !== ls + got[0].length) errors.push(`${mode} ${JSON.stringify(src)}: point is not after the blanks`);
+        if (got[0] !== want || got[1] !== after) errors.push(`${mode} ${JSON.stringify(src)}: ${JSON.stringify(t.toString())}`);
+      }
+      errors.length ? errors.join('\n') : 'ok'
+    "#;
+
+    /// Ed.syntax.indent over 10,000 lines of Rust (the fixture repeated, its tree parsed first): the whole
+    /// re-indent, with no change to make, within a second; and with an unclosed `fn g() { let x = (` typed at
+    /// the top (the tree's errors reaching to the end), one line in the middle indented within 200 ms and the
+    /// whole re-indent (gg=G in a file with one unclosed bracket) within a second too, so that the cost of an
+    /// ERROR stays about linear in its length (each ERROR's brackets queried once a re-indent, not once a line, and
+    /// no query over one line inside it for the lines asked for).
+    /// The bounds are loose for a loaded build host; a failure names the times.
+    #[test]
+    fn the_core_reindents_ten_thousand_lines_in_a_second() {
+        let code = format!("const FIXTURES = {};\n{}", indent_fixtures(), INDENT_BIG_JS);
+        let got = with_core(code);
+        let ms: Vec<f64> = got.split(' ').map(|m| m.parse().unwrap_or_else(|_| panic!("{got}"))).collect();
+        assert!(ms.len() == 3 && ms[0] < 1000.0 && ms[1] < 200.0 && ms[2] < 1000.0, "{got} ms");
+    }
+
+    const INDENT_BIG_JS: &str = r#"
+      const Ed = globalThis.Ed, one = FIXTURES['rust-mode'];
+      const text = one.repeat(Math.ceil(10000 / one.split('\n').length));
+      const b = Ed.getBufferCreate('indent-big');
+      Ed.replaceText(b, 0, b.rope.length, text);
+      Ed.switchMajorMode(b, 'rust-mode');
+      Ed.syntax.tree(b, 'rust');
+      const ver = b.ver, t0 = Date.now();
+      Ed.syntax.indent(b, 0, text.length, false);
+      const ms = Date.now() - t0, changed = b.ver !== ver;
+      Ed.replaceText(b, 0, 0, 'fn g() {\n    let x = (\n');
+      Ed.syntax.tree(b, 'rust');
+      const mid = Ed.bol(b.rope, Math.floor(b.rope.length / 2)), t1 = Date.now();
+      Ed.syntax.indent(b, mid, mid, true);
+      const line = Date.now() - t1, t2 = Date.now();
+      Ed.syntax.indent(b, 0, b.rope.length, false);
+      const all = Date.now() - t2;
+      changed ? `the re-indent changed the text` : `${ms} ${line} ${all}`
+    "#;
+
+    /// Nix's indentation (nix/indents/nix.scm) with the real grammar, beside the fixture the test above re-indents:
+    /// the content of '' strings is never re-indented (gg=G over text whose other lines lost their blanks gives
+    /// alejandra's layout back with every string as it was, interpolations at odd depths too, and so does a
+    /// re-indent of each line on its own); RET, o and TAB give the new line alejandra's blanks, complete text and
+    /// half-typed; and 10,000 lines of the fixture in a list re-indent within a second, and with an unclosed
+    /// `{ a = (` typed at the top one line within 200 ms and the whole within a second.
+    #[test]
+    fn the_core_indents_nix_as_alejandra() {
+        let code = format!(
+            "const FIXTURE = {};\n{}",
+            js_str(include_str!("../../test/fixtures/syntax-indent/nix.nix")),
+            NIX_JS
+        );
+        assert_eq!(with_core(code), "ok");
+    }
+
+    const NIX_JS: &str = r#"
+      const Ed = globalThis.Ed, S = globalThis.Scheme;
+      const errors = [];
+      let n = 0;
+      const buffer = text => {
+        const b = Ed.getBufferCreate(`nix-${++n}`);
+        Ed.replaceText(b, 0, b.rope.length, text);
+        Ed.switchMajorMode(b, 'nix-mode');
+        Ed.setWindowBuffer(b);
+        return b;
+      };
+      const firstDiff = (a, b) => {
+        const x = a.split('\n'), y = b.split('\n');
+        const i = x.findIndex((l, k) => l !== y[k]);
+        return `line ${i + 1}: ${JSON.stringify(x[i])}, not ${JSON.stringify(y[i])}`;
+      };
+      /* '' strings whose lines the rules would move if they applied: blanks at no level, an interpolation holding
+         an attribute set and another '' string, each at odd depths. BARE is the text with the blanks of the lines
+         outside the strings taken away (named here, not found by the rules). */
+      const STRINGS = [
+        '{',
+        "  a = ''",
+        '      odd',
+        '    ${',
+        '          {b = 1;}.b',
+        '    }',
+        '     x',
+        "  '';",
+        "  b = ps: ''",
+        '  low',
+        "        ${lib.concatMapStrings (p: ''",
+        '    deep ${p}',
+        "  '') ps}",
+        '   end',
+        "  '';",
+        '}',
+        '',
+      ].join('\n');
+      const OUTSIDE = new Set([0, 1, 8, 15]);
+      const bare = STRINGS.split('\n').map((l, i) => OUTSIDE.has(i) ? l.trimStart() : l).join('\n');
+      const s = buffer(bare);
+      Ed.syntax.indent(s, 0, bare.length, false);
+      if (s.rope.toString() !== STRINGS) errors.push(`gg=G around '' strings: ${firstDiff(s.rope.toString(), STRINGS)}`);
+      const each = buffer(STRINGS);
+      for (let ls = 0; ls < each.rope.length; ls = Ed.eol(each.rope, ls) + 1) Ed.syntax.indent(each, ls, ls, false);
+      if (each.rope.toString() !== STRINGS) errors.push(`= on each line around '' strings: ${firstDiff(each.rope.toString(), STRINGS)}`);
+      /* [text with | for point, the text after the keys with | for point] */
+      const RET = [
+        ['{|}', '{\n  |\n}'],
+        ['{\n  a = {|', '{\n  a = {\n    |'],
+        ['{\n  a = 1;|\n}', '{\n  a = 1;\n  |\n}'],
+        ['{\n  a = {\n    b = 1;|\n}', '{\n  a = {\n    b = 1;\n    |\n}'],
+        ['{\n  imports = [\n    ./a.nix\n  ];|\n}', '{\n  imports = [\n    ./a.nix\n  ];\n  |\n}'],
+        ['{\n  a = [|]', '{\n  a = [\n    |\n  ]'],
+        ['{\n  a = [\n    1|\n  ];\n}', '{\n  a = [\n    1\n    |\n  ];\n}'],
+        ['{\n  a =|\n}', '{\n  a =\n    |\n}'],
+        ['{\n  a = x:|\n}', '{\n  a = x:\n    |\n}'],
+        ['{\n  a = f (x: {|});\n}', '{\n  a = f (x: {\n    |\n  });\n}'],
+        ['{\n  a = with pkgs; [|]\n}', '{\n  a = with pkgs; [\n    |\n  ]\n}'],
+        ['{\n  a =\n    if b\n    then c|\n}', '{\n  a =\n    if b\n    then c\n    |\n}'],
+        ["{\n  a = ''\n    foo|\n  '';\n}", "{\n  a = ''\n    foo\n    |\n  '';\n}"],
+        ['{\n  # c|\n  a = 1;\n}', '{\n  # c\n  |\n  a = 1;\n}'],
+        ['{pkgs, ...}:|', '{pkgs, ...}:\n|'],
+        ['{pkgs, ...}: {|}', '{pkgs, ...}: {\n  |\n}'],
+        ['let|', 'let\n  |'],
+        ['let\n  a = 1;|', 'let\n  a = 1;\n  |'],
+        ['let\n  a = 1;\nin|', 'let\n  a = 1;\nin\n  |'],
+        ['let\n  a = 1;\nin {|}', 'let\n  a = 1;\nin {\n  |\n}'],
+        ['{\n  a = let\n    b = 1;\n  in|\n}', '{\n  a = let\n    b = 1;\n  in\n    |\n}'],
+      ];
+      const run = (src, form) => {
+        const c = buffer(src.replace('|', ''));
+        c.pt = src.indexOf('|');
+        S.evalString(form);
+        return c.rope.slice(0, c.pt) + '|' + c.rope.slice(c.pt, c.rope.length);
+      };
+      for (const [src, want] of RET) {
+        const got = run(src, '(evil-newline-and-indent)');
+        if (got !== want) errors.push(`RET in ${JSON.stringify(src)}: ${JSON.stringify(got)}`);
+      }
+      for (const [src, want] of [
+        ['{\n  a = 1;|\n  b = 2;\n}', '{\n  a = 1;\n  |\n  b = 2;\n}'],
+        ['{\n  a = {|\n    b = 1;\n  };\n}', '{\n  a = {\n    |\n    b = 1;\n  };\n}'],
+      ]) {
+        const got = run(src, '(evil-open-below 1)');
+        if (got !== want) errors.push(`o in ${JSON.stringify(src)}: ${JSON.stringify(got)}`);
+      }
+      for (const [src, want] of [
+        ['{\na = 1;|\n}', '{\n  a = 1;|\n}'],
+        ['{\n  a = [\n1|\n  ];\n}', '{\n  a = [\n    1|\n  ];\n}'],
+      ]) {
+        const got = run(src, '(indent-for-tab-command)');
+        if (got !== want) errors.push(`TAB in ${JSON.stringify(src)}: ${JSON.stringify(got)}`);
+      }
+      /* 10,000 lines: the fixture's expression, many times, each the value of an attribute (laid out by a first
+         re-indent). */
+      const body = FIXTURE.slice(FIXTURE.indexOf('\n') + 1).trimEnd(), count = Math.ceil(10000 / body.split('\n').length);
+      const big = buffer('{\n' + Array.from({ length: count }, (_, i) => `a${i} = ${body};\n`).join('') + '}\n');
+      Ed.syntax.indent(big, 0, big.rope.length, false);
+      const ver = big.ver, t0 = Date.now();
+      Ed.syntax.indent(big, 0, big.rope.length, false);
+      const ms = Date.now() - t0, changed = big.ver !== ver;
+      Ed.replaceText(big, 0, 0, '{\n  a = (\n');
+      Ed.syntax.tree(big, 'nix');
+      const mid = Ed.bol(big.rope, Math.floor(big.rope.length / 2)), t1 = Date.now();
+      Ed.syntax.indent(big, mid, mid, true);
+      const line = Date.now() - t1, t2 = Date.now();
+      Ed.syntax.indent(big, 0, big.rope.length, false);
+      const all = Date.now() - t2;
+      if (changed) errors.push('re-indenting 10,000 laid-out lines changed them');
+      if (big.rope.toString().split('\n').length < 10000) errors.push('fewer than 10,000 lines');
+      if (!(ms < 1000 && line < 200 && all < 1000)) errors.push(`10,000 lines: ${ms} ms, one line with an unclosed { ${line} ms, all ${all} ms`);
+      errors.length ? errors.join('\n') : 'ok'
+    "#;
+
+    /// Python's indentation (nix/indents/python.scm and the offside rules of src/syntax.ts) with the real grammar:
+    /// the black-formatted fixture re-indents to itself with no edit; with the blanks of the lines inside brackets
+    /// taken away it comes back (a statement's blanks are what the tree is parsed from, so they are not taken
+    /// away); statement lines at a level Python does not take there go to the likeliest; RET after a `:`, inside
+    /// brackets, after return and pass and on a typed else, except or case, and `o`, give the new line (and the
+    /// line left) black's blanks; TAB after TAB goes a level down and back to the top; and 10,000 lines of the
+    /// fixture re-indent within a second.
+    #[test]
+    fn the_core_indents_python_as_black() {
+        let code = format!(
+            "const FIXTURE = {};\n{}",
+            js_str(include_str!("../../test/fixtures/syntax-indent/python.py")),
+            PYTHON_JS
+        );
+        assert_eq!(with_core(code), "ok");
+    }
+
+    const PYTHON_JS: &str = r#"
+      const Ed = globalThis.Ed, S = globalThis.Scheme;
+      const errors = [];
+      let n = 0;
+      const buffer = text => {
+        const b = Ed.getBufferCreate(`python-${++n}`);
+        Ed.replaceText(b, 0, b.rope.length, text);
+        Ed.switchMajorMode(b, 'python-mode');
+        Ed.setWindowBuffer(b);
+        return b;
+      };
+      const firstDiff = (a, b) => {
+        const x = a.split('\n'), y = b.split('\n');
+        const i = x.findIndex((l, k) => l !== y[k]);
+        return `line ${i + 1}: ${JSON.stringify(x[i])}, not ${JSON.stringify(y[i])}`;
+      };
+      const b = buffer(FIXTURE), ver = b.ver;
+      b.modified = false;
+      if (Ed.syntax.indent(b, 0, FIXTURE.length, false) === null) errors.push('no indent rules');
+      if (b.ver !== ver || b.modified || b.rope.toString() !== FIXTURE)
+        errors.push(`re-indenting black's text changed it: ${firstDiff(b.rope.toString(), FIXTURE)}`);
+      /* The lines that begin inside a bracket, outside strings: a count of open brackets at each line's start. */
+      const inside = [];
+      for (let i = 0, depth = 0, q = null; i < FIXTURE.length; i++) {
+        if (i === 0 || FIXTURE[i - 1] === '\n') inside.push(depth > 0 && q === null);
+        const c = FIXTURE[i];
+        if (q !== null) { if (FIXTURE.startsWith(q, i)) { i += q.length - 1; q = null; } else if (c === '\\') i++; continue; }
+        if (c === '#') { while (i + 1 < FIXTURE.length && FIXTURE[i + 1] !== '\n') i++; continue; }
+        if (c === '"' || c === "'") { q = FIXTURE.startsWith(c.repeat(3), i) ? c.repeat(3) : c; i += q.length - 1; continue; }
+        if ('([{'.includes(c)) depth++;
+        else if (')]}'.includes(c)) depth--;
+      }
+      const bare = FIXTURE.split('\n').map((l, i) => inside[i] ? l.trimStart() : l).join('\n');
+      if (bare === FIXTURE) errors.push('nothing taken away');
+      const r = buffer(bare);
+      Ed.syntax.indent(r, 0, bare.length, false);
+      if (r.rope.toString() !== FIXTURE) errors.push(`re-indenting the bracket lines as a region: ${firstDiff(r.rope.toString(), FIXTURE)}`);
+      const l = buffer(bare);
+      for (let ls = 0; ls < l.rope.length; ls = Ed.eol(l.rope, ls) + 1) Ed.syntax.indent(l, ls, ls, false);
+      if (l.rope.toString() !== FIXTURE) errors.push(`re-indenting the bracket lines line by line: ${firstDiff(l.rope.toString(), FIXTURE)}`);
+      /* [text, the text re-indented]: a statement's blanks that Python does not take there go to the likeliest. */
+      const FIX = [
+        ['def f():\nx = 1\n', 'def f():\n    x = 1\n'],
+        ['def f():\n    x = 1\n      y = 2\n', 'def f():\n    x = 1\n    y = 2\n'],
+        ['if a:\n    b\n  c\n', 'if a:\n    b\n    c\n'],
+        ['if a:\n    b\n    else:\n        c\n', 'if a:\n    b\nelse:\n    c\n'],
+        ['def f():\n    return 1\n        x = 2\n', 'def f():\n    return 1\nx = 2\n'],
+        ['x = 1 + \\\n2\n', 'x = 1 + \\\n    2\n'],
+        ['x = 1 + \\\n        2\n', 'x = 1 + \\\n        2\n'],
+        ['from x import a, \\\n        b\n', 'from x import a, \\\n        b\n'],
+        ['from x import a, \\\nb\n', 'from x import a, \\\n    b\n'],
+        ['with a as b, \\\n     c as d:\n    pass\n', 'with a as b, \\\n     c as d:\n    pass\n'],
+        ['with a as b, \\\nc as d:\npass\n', 'with a as b, \\\n    c as d:\n    pass\n'],
+        ['from __future__ import (\nannotations,\n)\n', 'from __future__ import (\n    annotations,\n)\n'],
+        ['if a:\n  if b:\n    c\n  d\ne\n', 'if a:\n  if b:\n    c\n  d\ne\n'],
+        ['if a:\n\tb\n\tif c:\n\t\td\n\te\n', 'if a:\n\tb\n\tif c:\n\t\td\n\te\n'],
+      ];
+      for (const [text, want] of FIX) {
+        const f = buffer(text);
+        Ed.syntax.indent(f, 0, text.length, false);
+        if (f.rope.toString() !== want) errors.push(`${JSON.stringify(text)}: ${JSON.stringify(f.rope.toString())}`);
+      }
+      /* [text with | for point, the text after RET with | for point] */
+      const CASES = [
+        ['def f():|', 'def f():\n    |'],
+        ['class A:\n    def f(self):|', 'class A:\n    def f(self):\n        |'],
+        ['def f():\n    x = 1|', 'def f():\n    x = 1\n    |'],
+        ['def f():\n    return 1|', 'def f():\n    return 1\n|'],
+        ['def f():\n    if a:\n        return 1|', 'def f():\n    if a:\n        return 1\n    |'],
+        ['for x in y:\n    pass|', 'for x in y:\n    pass\n|'],
+        ['while a:\n    if b:\n        break|', 'while a:\n    if b:\n        break\n    |'],
+        ['def f():\n    raise E(\n        "x"\n    )|', 'def f():\n    raise E(\n        "x"\n    )\n|'],
+        ['x = foo(|)', 'x = foo(\n    |\n)'],
+        ['x = [|]', 'x = [\n    |\n]'],
+        ['def f():\n    x = foo(a,|', 'def f():\n    x = foo(a,\n        |'],
+        ['x = foo(a,|b)', 'x = foo(a,\n        |b)'],
+        ['items = [\n    1,|\n]\n', 'items = [\n    1,\n    |\n]\n'],
+        ['def f(\n    a,\n):|', 'def f(\n    a,\n):\n    |'],
+        ['if a:\n    b\n    else:|', 'if a:\n    b\nelse:\n    |'],
+        ['try:\n    a()\n    except E:|', 'try:\n    a()\nexcept E:\n    |'],
+        ['if a:\n    if b:\n        c\n        else:|', 'if a:\n    if b:\n        c\n    else:\n        |'],
+        ['match x:\n    case 1:\n        a\n        case 2:|', 'match x:\n    case 1:\n        a\n    case 2:\n        |'],
+        ['x = 1 + \\|', 'x = 1 + \\\n    |'],
+        ['def f():\n    """Doc|"""', 'def f():\n    """Doc\n    |"""'],
+        ['def f():\n    x = 1|  # c', 'def f():\n    x = 1\n    |# c'],
+      ];
+      const run = (src, form) => {
+        const c = buffer(src.replace('|', ''));
+        c.pt = src.indexOf('|');
+        S.evalString(form);
+        return c.rope.slice(0, c.pt) + '|' + c.rope.slice(c.pt, c.rope.length);
+      };
+      for (const [src, want] of CASES) {
+        const got = run(src, '(evil-newline-and-indent)');
+        if (got !== want) errors.push(`RET in ${JSON.stringify(src)}: ${JSON.stringify(got)}`);
+      }
+      for (const [src, want] of [
+        ['def f():\n    return 1|', 'def f():\n    return 1\n|'],
+        ['def f():\n    if a:|\n        b', 'def f():\n    if a:\n        |\n        b'],
+      ]) {
+        const got = run(src, '(evil-open-below 1)');
+        if (got !== want) errors.push(`o in ${JSON.stringify(src)}: ${JSON.stringify(got)}`);
+      }
+      /* TAB, then TAB again: the likeliest level, then each level down, then the top again. */
+      const tabs = (src, count) => {
+        const c = buffer(src.replace('|', ''));
+        c.pt = src.indexOf('|');
+        const out = [];
+        for (let i = 0; i < count; i++) {
+          S.evalString('(indent-for-tab-command)');
+          S.evalString("(set! last-command 'indent-for-tab-command)");
+          const ls = Ed.bol(c.rope, c.pt), line = c.rope.slice(ls, Ed.eol(c.rope, ls));
+          out.push(line.slice(0, line.length - line.trimStart().length));
+        }
+        S.evalString("(set! last-command #f)");
+        return JSON.stringify(out);
+      };
+      const TABS = [
+        ['def f():\n    if a:\n        b()\n|', 4, ['        ', '    ', '', '        ']],
+        ['def f():\n    if a:\n        return\n|', 4, ['    ', '', '        ', '    ']],
+        ['if a:\n    if b:\n        c\n        else:|', 3, ['    ', '', '    ']],
+        ['def f():\n    x = 1\n    |y = 2', 3, ['    ', '', '    ']],
+        ['x = foo(\n|', 2, ['    ', '    ']],
+      ];
+      for (const [src, count, want] of TABS) {
+        const got = tabs(src, count);
+        if (got !== JSON.stringify(want)) errors.push(`TAB ${count} times in ${JSON.stringify(src)}: ${got}`);
+      }
+      /* 10,000 lines: the whole re-indent with nothing to change. */
+      const big = FIXTURE.repeat(Math.ceil(10000 / FIXTURE.split('\n').length)), g = buffer(big);
+      Ed.syntax.tree(g, 'python');
+      const gv = g.ver, t0 = Date.now();
+      Ed.syntax.indent(g, 0, big.length, false);
+      const ms = Date.now() - t0;
+      if (g.ver !== gv) errors.push('the 10,000 lines changed');
+      if (ms > 1000) errors.push(`the 10,000 lines took ${ms} ms`);
+      errors.length ? errors.join('\n') : 'ok'
+    "#;
+
+    /// expreg-expand (SPC v, scm/evil.scm) with the real grammars: from a point, the selections it steps through
+    /// are the named nodes around it, then the buffer, each larger than the one before; expreg-contract (SPC V)
+    /// gives them back in turn.
+    #[test]
+    fn expreg_grows_by_the_trees_nodes() {
+        assert_eq!(with_core(EXPREG_JS.into()), "ok");
+    }
+
+    const EXPREG_JS: &str = r#"
+      const Ed = globalThis.Ed, S = globalThis.Scheme, EvilCore = globalThis.EvilCore;
+      /* [mode, text, the text point starts on, the selections, as texts] */
+      const CASES = [
+        ['nix-mode', '{ a = [ 1 2 ]; }\n', '1', ['1', '[ 1 2 ]', 'a = [ 1 2 ];', '{ a = [ 1 2 ]; }', '{ a = [ 1 2 ]; }\n']],
+        ['python-mode', 'x = foo(\n  a, "b c")\ny = 2\n', 'b', ['b', 'b c', '"b c"', '(\n  a, "b c")', 'foo(\n  a, "b c")', 'x = foo(\n  a, "b c")', 'x = foo(\n  a, "b c")\ny = 2\n']],
+        ['rust-mode', 'fn f() {\n    let x = g(1, 2);\n}\n', '2', ['2', '(1, 2)', 'g(1, 2)', 'let x = g(1, 2);', '{\n    let x = g(1, 2);\n}', 'fn f() {\n    let x = g(1, 2);\n}', 'fn f() {\n    let x = g(1, 2);\n}\n']],
+        /* From a closing bracket: the bracket's node, not the word of punctuation ("];", "]);") cutting across nodes. */
+        ['nix-mode', '{ a = [ 1 2 ]; }\n', ']', ['[ 1 2 ]', 'a = [ 1 2 ];', '{ a = [ 1 2 ]; }', '{ a = [ 1 2 ]; }\n']],
+        ['rust-mode', 'fn f() {\n    g(a[i]);\n}\n', ']', ['a[i]', '(a[i])', 'g(a[i])', 'g(a[i]);', '{\n    g(a[i]);\n}', 'fn f() {\n    g(a[i]);\n}', 'fn f() {\n    g(a[i]);\n}\n']],
+      ];
+      const sel = b => b.rope.slice(Math.min(b.mark, b.pt), Math.max(b.mark, b.pt) + 1);
+      const errors = [];
+      let n = 0;
+      for (const [mode, text, from, want] of CASES) {
+        const b = Ed.getBufferCreate(`expreg-${++n}`);
+        Ed.replaceText(b, 0, b.rope.length, text);
+        Ed.switchMajorMode(b, mode);
+        Ed.setWindowBuffer(b);
+        b.pt = text.indexOf(from);
+        const got = [];
+        for (let i = 0; i < want.length + 2; i++) {
+          try { S.evalString('(expreg-expand)'); } catch (e) { const m = S.errorMessage(e); if (!/Nothing larger/.test(m)) got.push(m); break; }
+          const s = sel(b);
+          if (got.length && s === got[got.length - 1]) break;
+          got.push(s);
+        }
+        if (JSON.stringify(got) !== JSON.stringify(want)) { errors.push(`${mode}: the steps are ${JSON.stringify(got)}`); continue; }
+        const back = [];
+        for (let i = 1; i < want.length; i++) { S.evalString('(expreg-contract)'); back.push(sel(b)); }
+        if (JSON.stringify(back) !== JSON.stringify(want.slice(0, -1).reverse())) errors.push(`${mode}: contracting gives ${JSON.stringify(back)}`);
+        S.evalString('(expreg-contract)');
+        if (EvilCore.stateOf(b) !== 'normal') errors.push(`${mode}: contracting past the first step leaves ${EvilCore.stateOf(b)} state`);
+      }
+      errors.length ? errors.join('\n') : 'ok'
+    "#;
 }
 
 #[cfg(test)]

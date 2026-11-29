@@ -71,6 +71,12 @@ test('focus events and the background colour reply', () => {
     { type: 'reply', kind: 'background', value: '#fffff0' }, { type: 'reply', kind: 'background', value: '#000000' }]);
 });
 
+test('the colour-scheme report: 1 dark, 2 light, and any other ?n reply is dropped', () => {
+  const d = T.decoder();
+  assert.deepEqual(d.feed('\x1b[?997;1n\x1b[?997;2n\x1b[?997;3n\x1b[?996n\x1b[?6nx'), [
+    { type: 'reply', kind: 'scheme', value: 'dark' }, { type: 'reply', kind: 'scheme', value: 'light' }, { type: 'key', key: 'x' }]);
+});
+
 test('colour depth from the environment, and the 256 and 16 colour mappings', () => {
   assert.equal(T.colorMode({ COLORTERM: 'truecolor', TERM: 'xterm' }), 'truecolor');
   assert.equal(T.colorMode({ TERM: 'xterm-256color' }), '256');
@@ -136,11 +142,14 @@ test('enter and leave set and undo the terminal modes', () => {
   assert.ok(on.startsWith('\x1b[?1049h'));
   assert.ok(off.endsWith(leave));
   const reset = off.slice(0, -leave.length);
-  for (const m of ['?1000', '?1002', '?1006', '?2004', '?1004']) {
+  for (const m of ['?1000', '?1002', '?1006', '?2004', '?1004', '?2031']) {
     assert.ok(on.includes('\x1b[' + m + 'h'), m);
     assert.ok(reset.includes('\x1b[' + m + 'l'), m);
   }
   for (const m of ['\x1b[?7l', '\x1b[?25l', '\x1b[>1u']) assert.ok(on.includes(m), m);
   for (const m of ['\x1b[<u', '\x1b[0 q', '\x1b]112\x1b\\', '\x1b[0m', '\x1b[?7h', '\x1b[?25h']) assert.ok(reset.includes(m), m);
+  // Ask for the background first, then the colour scheme so its answer wins, then the DA1 fence.
+  const background = on.indexOf('\x1b]11;?'), scheme = on.indexOf('\x1b[?996n'), fence = on.indexOf('\x1b[c');
+  assert.ok(background >= 0 && background < scheme && scheme < fence);
   assert.equal(e.clipboard('hi'), '\x1b]52;c;aGk=\x1b\\');
 });

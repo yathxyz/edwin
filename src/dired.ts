@@ -5,8 +5,8 @@
    rename-file in served mode (server/fs.mts, with its refusals), and the desktop program's own directories
    (host.files.tree). Attached to edwind (edwinclient), the desktop program has both: the notes directory is
    edwind's, every other one its own, and a rename or copy stays within the backend of the listing it starts
-   from. A browser that keeps its files in its own storage has no directories: there find-file offers the
-   recent files as before. */
+   from. SSH listings and file operations go to their own authority (native/js/remote-files.ts). A browser that
+   keeps its files in its own storage has no directories: there find-file offers the recent files as before. */
 (function () {
 'use strict';
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks;
@@ -16,12 +16,17 @@ const { lineNoB, lineStartB } = Ed;
 
 /* One name of a directory, as fs-list gives it: dir is set on a link that leads to a directory. */
 interface DiredEntry extends EdFileEntry { name: string }
-interface DiredListing { dir: string; home: string; entries: DiredEntry[]; identity?: string | null; truncated?: boolean; skippedNames?: number }
-/* Each backend resolves directory operands and visits its own files. remove answers false for a directory
-   that is not empty and was left alone; rename and copy put the source inside DST when DST is a directory. */
+/* identity binds deletion to the listing; version tracks its names for auto-revert. */
+interface DiredListing { dir: string; home: string; entries: DiredEntry[]; identity?: string | null; truncated?: boolean; version?: string; skippedNames?: number }
+/* Each backend resolves directory operands and visits its own files. removeAt reports deleted false for a
+   directory that is not empty and was left alone; rename and copy put the source inside DST when DST is a
+   directory. Only a backend whose listings follow their directories supplies version (the names) and
+   mtime (milliseconds, null if gone). */
 interface DiredPlace { dir: boolean; name: string }
 interface DiredFs {
   list(dir: string | null, background?: boolean, register?: (cancel: () => void) => void): Promise<DiredListing>;
+  version?(dir: string): string;
+  mtime?(dir: string): number | null;
   resolve(path: string): DiredPlace | Promise<DiredPlace>;
   visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | false | null>;
   removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdDiredDeletion>;
@@ -29,10 +34,12 @@ interface DiredFs {
   copy(src: string, dst: string): Promise<unknown>;
   mkdir(path: string): Promise<unknown>;
 }
-/* b.dired: the directory a listing shows, its complete and filtered entries, and the marks by raw name. */
+/* b.dired: the directory a listing shows, its complete and filtered entries, and the marks by raw name
+   ('*' marked, 'D' flagged for deletion). version, mtime and quiet describe the last look (follow). */
 interface Dired {
   fs: DiredFs; dir: string; home: string; all: DiredEntry[]; entries: DiredEntry[]; filter: string;
   identity?: string | null; marks: Map<string, string>; truncated: boolean; skippedNames: number;
+  version?: string; mtime?: number; quiet?: boolean;
 }
 
 const isDirEntry = (e: EdFileEntry) => e.kind === 'dir' || !!e.dir;
@@ -90,14 +97,19 @@ function localFs(f: EdHostFiles, t: EdHostTree): DiredFs {
   };
   /* A path with its directory's links resolved and its last name as written. */
   const real = (p: string) => join(f.truename(parentOf(p)), baseOf(p));
+  /* The names alone: a directory's time moves in the kernel's coarse ticks, so a name made in the tick of the
+     listing would leave it as it was. */
+  const version = (names: string[]) => names.slice().sort().join('\0');
   return {
     async list(dir) {
       const d = f.truename(dir === null ? f.cwd : dir);
       const { names, identity } = io(() => t.list(d)), truncated = names.length > MAX_ENTRIES;
       const entries: DiredEntry[] = [];
       for (const name of truncated ? names.slice(0, MAX_ENTRIES) : names) { const e = t.entry(join(d, name)); if (e) entries.push({ name, ...e }); }
-      return { dir: d, home, entries, identity, truncated };
+      return { dir: d, home, entries, identity, truncated, version: version(names) };
     },
+    version: dir => version(t.names(dir)),
+    mtime: dir => { const e = t.entry(dir); return e ? e.mtime : null; },
     resolve(p) { const e = t.entry(f.resolve(p)); return { dir: !!e && isDirEntry(e), name: p }; },
     visit: (name, display = true, background) => Ed.openLocalFile(name, display, undefined, background),
     async removeAt(dir, identity, name, recursive) { return io(() => t.removeAt(dir, identity, name, recursive)); },
@@ -105,7 +117,8 @@ function localFs(f: EdHostFiles, t: EdHostTree): DiredFs {
       const src = f.resolve(from); need(src);
       const to = landing(src, f.resolve(dst)), at = real(src);
       /* The buffers that visit SRC or a file under it follow it: found by true name before the move. */
-      const open = E.buffers.filter(b => b.file && !b.shared).map(b => [b, f.truename(b.file!)] as const).filter(([, n]) => n === at || n.startsWith(at + '/'));
+      const open = E.buffers.filter(b => b.file && !b.shared && !H.remoteFiles?.isPath(b.file))
+        .map(b => [b, f.truename(b.file!)] as const).filter(([, n]) => n === at || n.startsWith(at + '/'));
       io(() => t.rename(src, to));
       for (const [b, n] of open) {
         const old = b.file!, file = to + n.slice(at.length);
@@ -194,13 +207,22 @@ function filterEntries(d: Dired) {
   const q = d.filter.toLowerCase(), escaped = q.includes('\\');
   d.entries = q ? d.all.filter(e => e.name.toLowerCase().includes(q) || (escaped && shown(e.name).toLowerCase().includes(q))) : d.all;
 }
+/* Keep marks by raw name, and tell file watchers which names came and went, independent of the filter.
+   A truncated listing cannot distinguish an added or deleted name from one moving across the cut. */
 function fill(b: EdBuffer, l: DiredListing) {
   const d = b.dired as Dired;
+  const told = Ed.hooks.filesChanged, was = told && b.autoRevert && !d.truncated && !l.truncated ? new Set(d.all.map(e => e.name)) : null;
   d.dir = l.dir; d.home = l.home; d.all = l.entries.slice().sort(byName);
-  d.identity = l.identity; d.truncated = !!l.truncated; d.skippedNames = l.skippedNames ?? 0;
+  d.identity = l.identity; d.truncated = !!l.truncated; d.skippedNames = l.skippedNames ?? 0; d.version = l.version;
   filterEntries(d);
   const names = new Set(d.all.map(e => e.name));
   for (const n of [...d.marks.keys()]) if (!names.has(n)) d.marks.delete(n);
+  if (was) {
+    const changes: { path: string; type: 1 | 3 }[] = [];
+    for (const n of names) if (!was.has(n)) changes.push({ path: join(d.dir, n), type: 1 });
+    for (const n of was) if (!names.has(n)) changes.push({ path: join(d.dir, n), type: 3 });
+    if (changes.length) told!(changes);
+  }
 }
 /* Show the directory PATH (null: the backend's own, the notes) in the selected window, point on AT. One buffer
    per directory, named by its path. */
@@ -215,11 +237,39 @@ async function show(path: string | null, at: string | null = null, fs = needFs(p
   }
   (b.dired as Dired).filter = '';
   fill(b, l); b.pt = 0; draw(b, at);
+  if (fs.version && l.version !== undefined && Ed.looksAt(l.dir)) { b.autoRevert = follow; Ed.armPoll(); }
   Ed.setWindowBuffer(b); Ed.scheduleRender();
   if (l.skippedNames) Ed.message(skipped(l.skippedNames));
   return b;
 }
-async function refresh(b: EdBuffer, at = entryAt(b)?.name ?? null) { const d = diredOf(b); fill(b, await d.fs.list(d.dir)); draw(b, at); }
+async function refresh(b: EdBuffer, at?: string | null) {
+  const d = diredOf(b), listing = await d.fs.list(d.dir);
+  const here = at === undefined ? entryAt(b)?.name ?? null : at;
+  fill(b, listing); draw(b, here);
+}
+/* global-auto-revert-mode's look at listing B (editor-prims.ts): when the directory's names are no longer the
+   listing's, it is read again; the marks of the names still there stay, and point stays on its entry. Only the
+   desktop program's own directories, and not under a --private session or the temporary directory. A listing cut
+   at MAX_ENTRIES is not followed. The names are read only when the directory's time moved since the last look,
+   or while it is within QUIET_MS of the look that read them: the time moves in the kernel's coarse ticks, so a
+   name made in the tick of that read would leave it as it was. A quiet directory costs one lstat a look. */
+const QUIET_MS = 2000;
+function follow(b: EdBuffer) {
+  const d = b.dired as Dired;
+  if (d.truncated) return false;
+  let now: string, m: number | null;
+  try {
+    m = d.fs.mtime!(d.dir);
+    if (m === null || (m === d.mtime && d.quiet)) return false;
+    const at = Date.now();
+    now = d.fs.version!(d.dir);
+    d.mtime = m; d.quiet = at - m > QUIET_MS;
+  } catch (e) { return false; }
+  if (now === d.version) return false;
+  d.version = now;
+  refresh(b).then(() => Ed.scheduleRender(), () => {});
+  return true;
+}
 /* From listing B to the directory PATH: B goes away unless another window shows it, so walking a tree leaves
    one buffer behind, not one per step. */
 async function enter(b: EdBuffer, path: string, at?: string | null) {
@@ -396,14 +446,7 @@ CMD('dired-toggle-marks', '', '', 'Mark the unmarked files and unmark the marked
 });
 /* What a command acts on: the marked files, else the one at point. */
 function targets(b: EdBuffer) { const d = diredOf(b), marked = d.entries.filter(e => d.marks.get(e.name) === '*'); return marked.length ? marked : [needEntry(b)]; }
-async function yesOrNo(prompt: string) {
-  for (;;) {
-    const ch = L.chr(await Ed.readChar(prompt + ' (y or n) '));
-    if (ch === 'y' || ch === 'Y') return true;
-    if (ch === 'n' || ch === 'N') return false;
-    Ed.ding();
-  }
-}
+const yesOrNo = Ed.yesOrNo;
 /* Delete ES for good, after one question; a directory that is not empty takes a typed yes of its own. */
 async function deleteEntries(b: EdBuffer, es: DiredEntry[]) {
   const { fs, dir, identity } = diredOf(b);

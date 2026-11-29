@@ -13,6 +13,36 @@ pub fn init_v8(icu: &'static [u8]) {
     v8::V8::initialize();
 }
 
+#[cfg(test)]
+pub(crate) fn on_v8<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    // Sibling test threads do not inherit the V8 initializer's protection-key permissions.
+    type Job = Box<dyn FnOnce() + Send>;
+    static JOBS: std::sync::LazyLock<std::sync::mpsc::Sender<Job>> = std::sync::LazyLock::new(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("v8".into())
+            .stack_size(96 << 20)
+            .spawn(move || {
+                init_v8(&crate::ICU_DATA.0);
+                natives::start_clock(std::time::Instant::now());
+                for job in rx {
+                    job();
+                }
+            })
+            .unwrap();
+        tx
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job = move || {
+        let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+    };
+    JOBS.send(Box::new(job)).unwrap();
+    match rx.recv().expect("the V8 thread stopped") {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 #[allow(dead_code)] // build.rs calls it; the binary only restores
 /// Run the snapshot's half of startup in a fresh isolate and serialize it. Err names the source that threw.
 pub fn create() -> Result<Vec<u8>, String> {
@@ -45,7 +75,8 @@ pub fn create() -> Result<Vec<u8>, String> {
         std::mem::forget(iso);
         return Err(e);
     }
-    iso.create_blob(v8::FunctionCodeHandling::Keep)
+    // Keep the booted editor state, but don't serialize V8's build-time function code.
+    iso.create_blob(v8::FunctionCodeHandling::Clear)
         .map(|b| b.to_vec())
         .ok_or_else(|| "V8 made no snapshot".into())
 }
