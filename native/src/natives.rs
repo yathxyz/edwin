@@ -1,6 +1,10 @@
 //! __n: what the JavaScript host gets from Rust. Files throw JS errors with the system's message; reading a
 //! missing file gives null, as host.files.read promises.
 
+use crate::module_jobs::{
+    cancel as module_manage_cancel, installed_dir as module_installed_dir, poll as module_manage_poll,
+    start as module_manage_start,
+};
 use crate::modules::{module_load, module_path, module_suffix};
 use crate::workers::{
     count as worker_count, create as worker_create, post as worker_post, terminate as worker_terminate,
@@ -32,15 +36,15 @@ pub fn idle_without_work() -> bool {
     !sys::tty_is_open() && sys::sock_count() == 0
 }
 
-fn throw(scope: &mut v8::HandleScope, msg: &str) {
+pub(crate) fn throw(scope: &mut v8::HandleScope, msg: &str) {
     let m = v8::String::new(scope, msg).unwrap();
     let e = v8::Exception::error(scope, m);
     scope.throw_exception(e);
 }
-fn arg_str(scope: &mut v8::HandleScope, args: &v8::FunctionCallbackArguments, i: i32) -> String {
+pub(crate) fn arg_str(scope: &mut v8::HandleScope, args: &v8::FunctionCallbackArguments, i: i32) -> String {
     args.get(i).to_rust_string_lossy(scope)
 }
-fn ret_str(scope: &mut v8::HandleScope, rv: &mut v8::ReturnValue, s: &str) {
+pub(crate) fn ret_str(scope: &mut v8::HandleScope, rv: &mut v8::ReturnValue, s: &str) {
     match v8::String::new(scope, s) {
         Some(v) => rv.set(v.into()),
         None => throw(scope, "string too long for V8"),
@@ -774,6 +778,9 @@ pub fn set_attachment(client: bool, edwind: Option<(String, u32)>) {
     CLIENT.with(|c| c.set(client));
     EDWIND.with(|e| *e.borrow_mut() = edwind);
 }
+pub(crate) fn module_management_local() -> bool {
+    !CLIENT.with(Cell::get) && EDWIND.with(|e| e.borrow().is_none())
+}
 /// Whether the program runs as edwinclient.
 fn client(
     scope: &mut v8::HandleScope,
@@ -1048,6 +1055,8 @@ macro_rules! natives {
             "windows" windows, "workerCount" worker_count, "workerCreate" worker_create,
             "workerPost" worker_post, "workerTerminate" worker_terminate,
             "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load,
+            "moduleInstalledDir" module_installed_dir, "moduleManageStart" module_manage_start,
+            "moduleManagePoll" module_manage_poll, "moduleManageCancel" module_manage_cancel,
             "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel,
             "withStorageLock" with_storage_lock,
             "sshInputCreate" ssh_input_create, "sshInputAppend" ssh_input_append, "sshInputDrop" ssh_input_drop,

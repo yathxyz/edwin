@@ -1,0 +1,145 @@
+use super::*;
+use std::cell::RefCell;
+
+const EXAMPLE: &[u8] = include_bytes!("../../modules/example/1.0.0/edwin-example.scm");
+const NAME: &str = "edwin-example";
+const EXTRA_INDEX: &str = "https://modules.example.test/index.json";
+
+fn install_plan(manager: &Manager) -> Plan {
+    manager.plan(NAME.into(), false, &[], &|_, _, _| panic!("built-in lookup fetched"), &Job::default()).unwrap()
+}
+
+#[test]
+fn index_parses_shipped_bytes_and_rejects_ambiguous_or_unsafe_fields() {
+    let shipped = std::str::from_utf8(SHIPPED_INDEX).unwrap();
+    let index = parse_index(SHIPPED_INDEX).unwrap();
+    let entry = &index.0[NAME];
+    assert_eq!(entry.sha256, sha256(EXAMPLE));
+    assert!(entry.source.starts_with("https://raw.githubusercontent.com/yathxyz/edwin/"));
+    let quoted = serde_json::to_string(entry).unwrap();
+    for bad in [
+        "[]".into(),
+        "{\"x\":{}}".into(),
+        format!("{{\"x\":{quoted},\"x\":{quoted}}}"),
+        format!("{{\"x\":{{\"version\":\"1.0\",{}}}", &quoted[1..]),
+        format!("{{\"x\":{{\"extra\":true,{}}}", &quoted[1..]),
+        shipped.replace(NAME, "../outside"),
+        shipped.replace(NAME, "NUL"),
+        shipped.replace(NAME, "nul"),
+        shipped.replace("\"1.0.0\"", "\"../version\""),
+        shipped.replace("\"1.0.0\"", "\"con.txt\""),
+        shipped.replace("\"1.0.0\"", "\"1.0.\""),
+        shipped.replace("https://", "http://"),
+        shipped.replace("https://", "https://u@"),
+        shipped.replace(".scm", ".zip"),
+        shipped.replace(&entry.source, "https://example.scm"),
+        shipped.replace(&entry.sha256, "zz"),
+        shipped.replace(&entry.sha256, &entry.sha256.to_uppercase()),
+        " ".repeat(INDEX_BYTES + 1),
+    ] {
+        assert!(parse_index(bad.as_bytes()).is_err(), "accepted invalid index: {}", &bad[..bad.len().min(100)]);
+    }
+}
+
+#[test]
+fn install_update_remove_the_managed_versions_only() {
+    let tmp = Stage::new(&std::env::temp_dir()).unwrap();
+    let m = Manager::new(tmp.0.join("edwin"));
+    let hand_placed = tmp.0.join("edwin-example.scm");
+    fs::write(&hand_placed, b"hand-placed").unwrap();
+    let network = RefCell::new(Vec::new());
+    let v2 = b"(provide 'edwin-example)\n";
+    let first = install_plan(&m);
+    let url1 = first.entry.source.clone();
+    let mut second = first.entry.clone();
+    second.version = "2.0.0".into();
+    second.source = "https://modules.example.test/v2.scm".into();
+    second.sha256 = sha256(v2);
+    let newer = json_bytes(&BTreeMap::from([(NAME, &second)])).unwrap();
+    let fetch = |url: &str, max, _: &AtomicBool| {
+        network.borrow_mut().push(url.to_owned());
+        match url {
+            INDEX_URL => { assert_eq!(max, INDEX_BYTES); Ok(newer.clone()) }
+            url if url == url1 => { assert_eq!(max, MODULE_BYTES); Ok(EXAMPLE.to_vec()) }
+            url if url == second.source => { assert_eq!(max, MODULE_BYTES); Ok(v2.to_vec()) }
+            _ => panic!("unexpected fetch: {url}"),
+        }
+    };
+
+    assert!(m.list().unwrap()[0].installed.is_none());
+    // This also checks the exact plan representation round-tripped through the desktop approval UI.
+    let approved: Plan = serde_json::from_slice(&json_bytes(&first).unwrap()).unwrap();
+    assert_eq!(m.apply(approved, &fetch, &Job::default()).unwrap(), "1.0.0");
+    let old = m.install_path(NAME).unwrap().unwrap();
+    assert_eq!(fs::read(old.join("edwin-example.scm")).unwrap(), EXAMPLE);
+    assert!(m.plan(NAME.into(), true, &[], &fetch, &Job::default()).unwrap_err().contains("already at"));
+    assert_eq!(m.refresh(&fetch, &Job::default()).unwrap(), 1);
+    let update = m.plan(NAME.into(), true, &[], &fetch, &Job::default()).unwrap();
+    assert_eq!(update.old.as_ref().unwrap().entry.sha256, first.entry.sha256);
+    assert_eq!(update.entry, second);
+    let stale = serde_json::from_slice(&json_bytes(&update).unwrap()).unwrap();
+    assert_eq!(m.apply(update, &fetch, &Job::default()).unwrap(), "2.0.0");
+    assert!(m.apply(stale, &fetch, &Job::default()).unwrap_err().contains("changed"));
+    let current = m.install_path(NAME).unwrap().unwrap();
+    assert_ne!(old, current);
+    assert!(old.is_dir());
+    assert_eq!(fs::read(current.join("edwin-example.scm")).unwrap(), v2);
+    assert_eq!(m.list().unwrap()[0].installed.as_ref().unwrap().entry, second);
+    assert_eq!(&*network.borrow(), &[url1, INDEX_URL.to_owned(), second.source]);
+
+    assert_eq!(m.remove(NAME, &Job::default()).unwrap(), ["1.0.0", "2.0.0"]);
+    assert!(!old.exists() && !current.exists());
+    assert!(m.install_path(NAME).unwrap().is_none());
+    assert!(m.list().unwrap()[0].installed.is_none());
+    assert_eq!(fs::read(hand_placed).unwrap(), b"hand-placed");
+}
+
+#[test]
+fn additional_index_is_used_only_on_lookup_and_pinned_for_update() {
+    let tmp = Stage::new(&std::env::temp_dir()).unwrap();
+    let m = Manager::new(tmp.0.clone());
+    let mut entry = parse_index(SHIPPED_INDEX).unwrap().0.remove(NAME).unwrap();
+    entry.source = "https://modules.example.test/extra.scm".into();
+    let extras = json_bytes(&BTreeMap::from([("extra", &entry), (NAME, &entry)])).unwrap();
+    let fetch = |url: &str, _, _: &AtomicBool| {
+        if url == EXTRA_INDEX { Ok(extras.clone()) }
+        else if url == entry.source { Ok(EXAMPLE.to_vec()) }
+        else { panic!("unexpected fetch: {url}") }
+    };
+    let urls = [EXTRA_INDEX.into()];
+    assert!(m.plan(NAME.into(), false, &urls, &|_, _, _| panic!("queried extra index before built-in"), &Job::default()).unwrap().index.is_none());
+    let extra = m.plan("extra".into(), false, &urls, &fetch, &Job::default()).unwrap();
+    assert_eq!(extra.index.as_deref(), Some(EXTRA_INDEX));
+    m.apply(extra, &fetch, &Job::default()).unwrap();
+    assert!(m.plan("extra".into(), true, &[], &fetch, &Job::default()).unwrap_err().contains("no longer configured"));
+    assert!(m.plan("extra".into(), true, &urls, &fetch, &Job::default()).unwrap_err().contains("already at"));
+    let rows = m.list().unwrap();
+    assert!(rows.iter().any(|r| r.name == "extra" && r.available.is_none() && r.installed.is_some()));
+}
+
+#[test]
+fn failed_or_cancelled_install_leaves_no_stage_or_managed_store() {
+    let tmp = Stage::new(&std::env::temp_dir()).unwrap();
+    let m = Manager::new(tmp.0.clone());
+    let empty = || assert!(fs::read_dir(&tmp.0).unwrap().next().is_none());
+    let first = install_plan(&m);
+    let job = Job::default();
+    let bad = m.apply(first, &|_, _, _| Ok(b"different download".to_vec()), &job).unwrap_err();
+    assert!(bad.contains("SHA-256 mismatch"));
+    empty();
+
+    let mut archive = install_plan(&m);
+    archive.entry.source = "https://modules.example.test/module.tar".into();
+    archive.entry.sha256 = sha256(b"not an archive");
+    assert!(m.apply(archive, &|_, _, _| Ok(b"not an archive".to_vec()), &Job::default()).is_err());
+    empty();
+
+    let job = Job::default();
+    let cancelled = |_: &str, _, _: &AtomicBool| {
+        // Even if the fetcher races with cancel and returns the complete bytes, apply must not publish.
+        assert!(job.cancel());
+        Ok(EXAMPLE.to_vec())
+    };
+    assert_eq!(m.apply(install_plan(&m), &cancelled, &job).unwrap_err(), CANCELLED);
+    empty();
+}

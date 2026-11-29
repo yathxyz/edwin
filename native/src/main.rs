@@ -12,6 +12,9 @@
 mod bridge;
 #[cfg(feature = "gui")]
 mod gui;
+mod module_jobs;
+mod module_manager;
+mod module_payload;
 #[cfg(test)]
 mod module_tests;
 mod modules;
@@ -296,6 +299,7 @@ fn run() -> i32 {
     let scope = &mut v8::ContextScope::new(scope, context);
     let _programs = program::CancelOnExit;
     let _previews = natives::PreviewRuntime;
+    let _module_jobs = module_jobs::ModuleRuntime;
     let fresh: &[&str] = &[
         "native/prelude",
         "native/host-native",

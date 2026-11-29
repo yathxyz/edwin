@@ -7,6 +7,13 @@
 #[allow(dead_code)]
 #[path = "src/bridge.rs"]
 mod bridge;
+#[allow(dead_code)]
+#[path = "src/module_jobs.rs"]
+mod module_jobs;
+#[path = "src/module_manager.rs"]
+mod module_manager;
+#[path = "src/module_payload.rs"]
+mod module_payload;
 #[path = "src/modules.rs"]
 mod modules;
 #[allow(dead_code)]
