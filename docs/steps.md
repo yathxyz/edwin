@@ -998,9 +998,11 @@ in the terminal; with no terminal either it exits with status 1.
   fall back to the system's fonts (CJK, emoji in colour). `--geometry=COLSxROWS` sets the first size (100x36).
   Font size follows the display's scale factor. Use `C-x C-+`, `C-x C--` and `C-x C-0`, or directly `C-=`,
   `C-+`, `C--` and `C-0`; `Ctrl` with the wheel also zooms. Each window reflows its own panes, without changing
-  any shared buffer or another client. Sizes are 6–72 logical pixels. Edwin remembers the selected size in
-  its usual state file; `(set-font-size! 16)` in `init.scm` sets the startup and reset size instead. An explicit
-  size in `EDWIN_FONT` (in points) takes precedence at startup and on reset. The terminal controls its own font.
+  any shared buffer or another client. Sizes are 6–72 logical pixels, capped to keep a text row, modeline and
+  echo row visible in small windows. User key bindings take precedence over the zoom defaults. Edwin remembers
+  the selected size in its usual state file; `(set-font-size! 16)` in `init.scm` sets the startup and reset size
+  instead. An explicit size in `EDWIN_FONT` (in points) takes precedence at startup and on reset. The terminal
+  controls its own font.
 - **Cursor motion.** Within a pane the cursor eases between cells and shapes in 80 ms. Long jumps leave a short
   trailing stretch; one- or two-cell Insert steps snap. Switching panes, changing the grid, and leaving the
   editor for the minibuffer snap to the new cursor. Only the native window animates. In `init.scm`,
@@ -1019,11 +1021,11 @@ in the terminal; with no terminal either it exits with status 1.
   `Ed.keyName`, so a key means in the window what it means on the page. An input method's preedit is drawn at the
   cursor and its commit inserted as typed text. Mouse, wheel, focus and resize are `Ed.display.input` events, as in
   the terminal. Kills and yanks go to the system clipboard. `C-S-v` and `Shift-Insert` paste it directly;
-  `"+p` uses the clipboard and `"*p` uses the primary selection. A mouse selection sets primary and middle click
-  pastes it at the click. `p` and `C-y` pick up outside clipboard text; otherwise `p` uses the unnamed register,
-  Emacs `C-y` uses the kill ring, and Vim Normal `C-y` scrolls. Clipboard reads run off the editor thread.
-  Native Wayland clipboard access uses the compositor's data-control protocol; primary requires selection
-  support there or on X11. The close button runs
+  `"+p` uses the clipboard and `"*p` uses primary where available, otherwise the clipboard. Where primary is
+  supported, a mouse selection sets it and middle click pastes it. `p` and `C-y` pick up outside clipboard
+  text; otherwise `p` uses the unnamed register, Emacs `C-y` uses the kill ring, and Vim Normal `C-y` scrolls.
+  Clipboard reads run off the editor thread and accept up to 4 MiB of UTF-8 text. Native Wayland clipboard access
+  uses the compositor's data-control protocol. The close button runs
   `save-buffers-kill-terminal` (it asks about changed files); a file dropped on the window is visited. The title is
   the buffer's name; the bell asks for attention when the window is not focused; `C-z` iconifies.
 - **One loop.** The window's events, edwind's socket and signals share one thread: winit's loop is pumped with the

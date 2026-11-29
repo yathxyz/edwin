@@ -390,8 +390,11 @@ async function start() {
   if (edwind) {
     const sock = edwind[0];
     remote = isRemote(sock);
+    if (screen) {
+      const beforeUserInit = Ed.hooks.beforeUserInit;
+      Ed.hooks.beforeUserInit = () => { beforeUserInit?.(); screen.bindScaleKeys(); };
+    }
     await Ed.bootServed({ transport: transport(sock), device: gui ? 'window' : 'terminal' });
-    screen?.bindScaleKeys();
     attached = { socket: sock, unconfirmed: 0 };
     const served = Ed.hooks.visit, dir = String(L.get('notes-directory') || '');
     /* Compared by true name, so ./notes/a.md, a link into the notes and a linked notes directory all count. A

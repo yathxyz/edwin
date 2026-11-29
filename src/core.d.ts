@@ -1070,6 +1070,7 @@ interface EdQueuedKey {
   k: string;
   real: boolean;
   noRecord?: boolean;
+  clipboard?: EdQueuedClipboardCommand;
 }
 /* The lexer's character classes (Ed.C). */
 interface EdLexClasses {
@@ -1570,6 +1571,7 @@ interface EdApi {
   QUIET: SchemeSym;
   /* set by pool.ts too (C-g cancels the awaited jobs) */
   feedKey(k: string): void;
+  feedClipboardCommand(command: EdQueuedClipboardCommand): void;
   unreadKeys(keys: string[], real?: boolean): void;
   flushReplay(): void;
   nextKey(opts?: { sentinel?: boolean }): Promise<string>;
@@ -2036,7 +2038,14 @@ interface EdPrimsApi {
 /* ---------- display: model frames (display.ts) ---------- */
 
 type EdClipboardSelection = 'clipboard' | 'primary';
+interface EdQueuedClipboardCommand {
+  name: 'primary-yank' | 'system-clipboard-yank';
+  valid(): boolean;
+  run(): Promise<void>;
+}
 interface EdDisplayClipboard {
+  /* Without a separate primary selection, Evil's * aliases + and mouse does not use primary. */
+  primary?: boolean;
   read(selection: EdClipboardSelection): Promise<string | null>;
   write(selection: EdClipboardSelection, text: string): void;
 }
@@ -2049,7 +2058,7 @@ interface EdDisplayBackend {
   theme?: 'light' | 'dark' | null;
   tty?: boolean;
   gui?: boolean;
-  fontScale?: { readonly current: number; readonly baseline: number; set(px: number): number };
+  fontScale?: { readonly current: number; readonly baseline: number; set(px: number, frame: EdFrame): void };
   clipboard?: EdDisplayClipboard;
 }
 /* A face: colours '#rrggbb'. */
@@ -2141,6 +2150,8 @@ interface EdDisplayApi {
   setTheme(f: EdFrame, theme: string | null): void;
   input(f: EdFrame, ev: EdDisplayEvent): void;
   readClipboard(selection: EdClipboardSelection): Promise<string | null>;
+  readClipboard<T>(selection: EdClipboardSelection, apply: (text: string | null) => T): Promise<T>;
+  cancelClipboard(f: EdFrame): void;
 }
 
 /* ---------- modules: the other files' exports ---------- */
@@ -2297,7 +2308,7 @@ interface EdNatives {
   windows(): boolean;
   edwind(): [address: string, id: number] | null;
   /* the window: its size and theme (null in a terminal), the model as JSON, and actions */
-  guiSize(): { cols: number; rows: number; theme?: 'light' | 'dark'; fontPx: number; fontOverride: boolean } | null;
+  guiSize(): { cols: number; rows: number; grid: number; theme?: 'light' | 'dark'; fontPx: number; fontOverride: boolean; maxFontPx: number; primarySelection: boolean } | null;
   guiDraw(json: string): void;
   guiAction(name: string, arg?: string): void;
   workerCount(): number;

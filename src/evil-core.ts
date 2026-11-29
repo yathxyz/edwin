@@ -129,13 +129,18 @@ D('evil-state-keymap', 'STATE', 'The global keymap of STATE.', ([s]: SchemeValue
 /* ---------- registers ---------- */
 function publishRegister(selection: EdClipboardSelection, entry: EdRegister) {
   const clipboard = E.frame?.backend?.clipboard;
-  if (clipboard) {
-    E.registers[selection === 'primary' ? '*' : '+'] = entry;
-    if (selection === 'primary') { clipboard.write(selection, entry.text); return; }
+  if (selection === 'primary' && clipboard?.primary) {
+    E.registers['*'] = entry;
+    clipboard.write('primary', entry.text);
+    return;
   }
+  if (clipboard) E.registers['+'] = entry;
   Ed.host.setClipboard(entry.text);
 }
 function regKey(r: SchemeValue) { return r === null || L.absent(r) ? '"' : (chr(r) ?? String(r)); }
+function clipboardRegister(c: string) {
+  return c === '*' && !E.frame?.backend?.clipboard?.primary ? '+' : c;
+}
 function regGet(r?: SchemeValue): EdRegister | null {
   const c = regKey(r), b = cur();
   switch (c) {
@@ -144,7 +149,7 @@ function regGet(r?: SchemeValue): EdRegister | null {
     case '/': return E.search.pattern ? { text: E.search.pattern, type: 'char' } : null;
     case ':': return E.lastEx ? { text: E.lastEx, type: 'char' } : null;
     case '%': return { text: (E.win || b).file || (E.win || b).name, type: 'char' };
-    case '*': case '+': return E.frame?.backend?.clipboard ? E.registers[c] || null : E.registers['+'] || E.registers['"'] || null;
+    case '*': case '+': return E.frame?.backend?.clipboard ? E.registers[clipboardRegister(c)] || null : E.registers['+'] || E.registers['"'] || null;
     default: return E.registers[/[A-Z]/.test(c) ? c.toLowerCase() : c] || null;
   }
 }
@@ -162,7 +167,7 @@ function storeYank(text: string, type: EdRegister['type'], r?: SchemeValue, isDe
         entry.type = lineish ? 'line' : old.type;
       }
       E.registers[lc] = entry;
-    } else if (/[a-z0-9\-+*]/.test(c)) E.registers[c === '*' && !E.frame?.backend?.clipboard ? '+' : c] = entry;
+    } else if (/[a-z0-9\-+*]/.test(c)) E.registers[clipboardRegister(c)] = entry;
     else signal('error', `Invalid register: ${c}`);
     if (c === '+' || c === '*') publishRegister(c === '+' ? 'clipboard' : 'primary', entry);
   } else if (isDelete) {
@@ -181,7 +186,7 @@ D('evil-get-register', 'REGISTER &optional NOERROR', 'Text stored in REGISTER (a
 D('evil-register-type', 'REGISTER', 'Type of the text in REGISTER: char, line or block.', ([r]: SchemeValue[]) => { const e = regGet(r); return e ? intern(e.type) : false; });
 D('evil-set-register', 'REGISTER TEXT &optional TYPE', 'Store TEXT in REGISTER.', ([r, t, ty]: SchemeValue[]) => {
   const c = regKey(r); const e = { text: str(t), type: ty instanceof Sym ? ty.name : 'char' };
-  E.registers[/[A-Z]/.test(c) ? c.toLowerCase() : c] = e;
+  E.registers[/[A-Z]/.test(c) ? c.toLowerCase() : clipboardRegister(c)] = e;
   if (c === '"') E.killRing.unshift(e.text);
   else if ((c === '+' || c === '*') && E.frame?.backend?.clipboard) publishRegister(c === '+' ? 'clipboard' : 'primary', e);
   return t;
@@ -208,12 +213,11 @@ function withPutRegister(r: SchemeValue, readDefault: boolean, insert: (e: EdReg
     return insert(entry!);
   };
   const implicit = readDefault && L.absent(r);
-  if (!E.frame?.backend?.clipboard || (!implicit && c !== '+' && c !== '*')) return apply(local);
-  const published = implicit ? E.registers['+'] : local;
-  return Ed.display.readClipboard(c === '*' ? 'primary' : 'clipboard').then(text => {
-    if (!text) return apply(implicit ? local : null);
-    if (local?.text === text) return apply(local);
-    return apply(published?.text === text ? published : { text, type: 'char' });
+  const clipboard = E.frame?.backend?.clipboard;
+  if (!clipboard || (!implicit && c !== '+' && c !== '*')) return apply(local);
+  return Ed.display.readClipboard(c === '*' && clipboard.primary ? 'primary' : 'clipboard', text => {
+    if (!text || (implicit && text === Ed.host.clipboard)) return apply(implicit ? local : null);
+    return apply(local?.text === text ? local : { text, type: 'char' });
   });
 }
 
@@ -1015,7 +1019,7 @@ CMD('evil-scroll-page-up', '<c>', '&optional COUNT', 'Scroll up a screen (C-b).'
 CMD('evil-scroll-line-down', '<c>', '&optional COUNT', 'Scroll the text up COUNT lines, keeping point on screen (C-e).', ([n]: SchemeValue[]) => { scrollBy(optNum(n, 1), false); return false; });
 CMD('evil-scroll-line-up', '<c>', '&optional COUNT', 'Scroll the text down COUNT lines, keeping point on screen (C-y). In a native window, unprefixed C-y yanks newer system clipboard text.', ([n]: SchemeValue[]) => {
   if (E.thisKeys === 'C-y' && L.absent(n) && !cur().readOnly && E.frame?.backend?.clipboard) {
-    return Ed.display.readClipboard('clipboard').then(text => {
+    return Ed.display.readClipboard('clipboard', text => {
       if (text && text !== Ed.host.clipboard) Ed.yankText(text);
       else scrollBy(-1, false);
       return false;

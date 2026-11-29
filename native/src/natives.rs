@@ -755,18 +755,26 @@ fn gui_size(
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let size = bridge::with(|b| b.open.then(|| (b.cols, b.rows, b.theme.clone(), b.font_px, b.font_override)));
+    let size = bridge::with(|b| b.open.then(|| {
+        (b.cols, b.rows, b.grid, b.theme.clone(), b.font_px, b.font_override, b.max_font_px, b.primary_selection)
+    }));
     match size {
-        Some((cols, rows, theme, font_px, font_override)) => {
+        Some((cols, rows, grid, theme, font_px, font_override, max_font_px, primary_selection)) => {
             let o = v8::Object::new(scope);
             let c = v8::Integer::new_from_unsigned(scope, cols).into();
             set(scope, o, "cols", c);
             let r = v8::Integer::new_from_unsigned(scope, rows).into();
             set(scope, o, "rows", r);
+            let revision = v8::Integer::new_from_unsigned(scope, grid).into();
+            set(scope, o, "grid", revision);
             let px = v8::Number::new(scope, f64::from(font_px)).into();
             set(scope, o, "fontPx", px);
             let forced = v8::Boolean::new(scope, font_override).into();
             set(scope, o, "fontOverride", forced);
+            let limit = v8::Number::new(scope, f64::from(max_font_px)).into();
+            set(scope, o, "maxFontPx", limit);
+            let primary = v8::Boolean::new(scope, primary_selection).into();
+            set(scope, o, "primarySelection", primary);
             if let Some(t) = theme {
                 let t = v8::String::new(scope, &t).unwrap().into();
                 set(scope, o, "theme", t);

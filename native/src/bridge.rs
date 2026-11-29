@@ -11,11 +11,15 @@ pub struct Bridge {
     /// The window's size in character cells.
     pub cols: u32,
     pub rows: u32,
+    /// Revision of the grid used to convert native pointer coordinates to cells.
+    pub grid: u32,
     /// The desktop's theme when the window system says it ("dark" or "light").
     pub theme: Option<String>,
     /// Logical font pixels at startup; an explicit EDWIN_FONT size overrides saved state and init.
     pub font_px: f32,
     pub font_override: bool,
+    pub max_font_px: f32,
+    pub primary_selection: bool,
     /// The last model drawn (JSON, as display.ts builds it) that the window has not taken yet.
     pub model: Option<String>,
     /// Window actions in request order, with one argument each.

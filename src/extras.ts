@@ -225,7 +225,7 @@ CMD('bookmark-delete', async () => [await Ed.readMini('Delete bookmark: ', '', (
 D('set-face-color!', 'face color', 'Set the colour of FACE: bg fg dim cursor region kw fn st cm co pa or any CSS token name.', ([f, c]) => { Ed.host.page.setVar(f instanceof L.Sym ? f.name : str(f), str(c)); return false; });
 D('set-font-size!', 'px', 'Set the text size in logical pixels.', ([n]) => {
   const f = E.frame, font = f?.backend?.fontScale;
-  if (font) Ed.message(`Text size: ${+font.set(Number(n)).toFixed(2)} px`);
+  if (f && font) font.set(Number(n), f);
   else if (f?.backend?.tty) Ed.message('Text size is controlled by the terminal');
   else {
     for (const f of E.frames) for (const v of f.root?.querySelectorAll<HTMLElement>('.text') ?? []) v.style.fontSize = n + 'px';

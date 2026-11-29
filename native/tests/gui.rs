@@ -322,7 +322,10 @@ fn edwinclient_c_is_a_frame_of_edwind_in_a_window() {
     let Some(d) = Display::start("client") else {
         return;
     };
-    let up = common::EdwindUp::start();
+    let up = common::EdwindUp::start_with_init(Some(
+        r#"(define-command (client-zoom-override) (insert "custom zoom key "))
+           (global-set-key "C-0" 'client-zoom-override)"#,
+    ));
     let dir = workdir("client");
     let c = common::client(&dir);
     let note = format!("{}/a.md", up.notes);
@@ -332,12 +335,12 @@ fn edwinclient_c_is_a_frame_of_edwind_in_a_window() {
         return;
     };
     e.settle();
-    e.typed("Gotyped in the window").key("Escape");
+    e.typed("Go").key("ctrl+0").typed("typed in the window").key("Escape");
     e.typed(":wq").key("Return");
     assert_eq!(e.exit(), 0, "{}", e.stderr());
     assert_eq!(
         up.finish(),
-        r##"{"server":"# Shared page\ntyped in the window\n","disk":"# Shared page\ntyped in the window\n","opened":["a.md"]}"##
+        r##"{"server":"# Shared page\ncustom zoom key typed in the window\n","disk":"# Shared page\ncustom zoom key typed in the window\n","opened":["a.md"]}"##
     );
 }
 

@@ -365,10 +365,29 @@ test('save-place leaves commit messages at the top, as Vim and Emacs do', async 
   }
 });
 
+test('native state ignores corrupt entries before restoring the window font', () => {
+  const ctx = vm.createContext({ EdPool: { setSize() {} }, __n: {
+    windows: () => false, env: () => null, cwd: () => '/work', moduleSuffix: () => null,
+    workerCount: () => 0, edwind: () => null,
+    readFile: () => '{"edwin:gui-font-size":{"toString":null},"retained":"yes","invalid":8}',
+    guiSize: () => ({ fontPx: 14 }),
+    guiAction: () => assert.fail('malformed storage must not request a font change'),
+  } });
+  for (const name of ['host-native', 'gui']) vm.runInContext(coreSource(name, NATIVE_JS).text, ctx);
+  const h = ctx.EdNativeHost.createHost();
+  h.init();
+  const s = ctx.EdGui.screen();
+  s.restoreFont(h);
+  assert.equal(s.backend.fontScale.current, 14);
+  assert.equal(h.storage.get('edwin:gui-font-size'), null);
+  assert.equal(h.storage.get('invalid'), null);
+  assert.equal(h.storage.get('retained'), 'yes');
+});
+
 test('native font commands clamp, remember the launch size and reset only the selected frame', async () => {
   const calls: [string, string][] = [];
-  const launch = { cols: 60, rows: 16, fontPx: 14, fontOverride: false };
-  const ctx = vm.createContext({ Ed, L, __n: {
+  const launch = { cols: 60, rows: 16, fontPx: 14, fontOverride: false, maxFontPx: 72, grid: 1 };
+  const ctx = vm.createContext({ Ed, L, setTimeout, clearTimeout, __n: {
     guiSize: () => launch, guiDraw() {},
     guiAction: (name: string, arg: string) => { calls.push([name, arg]); },
   } });
@@ -393,6 +412,12 @@ test('native font commands clamp, remember the launch size and reset only the se
     await keys('C-x C-0');
     assert.deepEqual(calls, ['15', '14', '25', '25', '72', '6', '14'].map(n => ['font-size', n]));
     assert.equal(view.echo, 'Text size: 14 px');
+    Object.assign(launch, { cols: 10, rows: 3, maxFontPx: 21, grid: 2 });
+    ev('(set-font-size! 72)');
+    assert.deepEqual(calls.at(-1), ['font-size', '21'], 'a small window limits requested zoom');
+    Ed.renderFrame(view);
+    assert.equal(view.lastModel.windows[0].h, 2, 'text row and modeline leave room for the echo');
+    assert.equal(view.lastModel.rows, 3);
   } finally {
     Ed.selectFrame(frame);
     Ed.deleteFrame(view);
@@ -411,23 +436,68 @@ test('native font commands clamp, remember the launch size and reset only the se
   assert.equal(frame.echo, 'Text size is controlled by the terminal');
 });
 
-test('gui.js: window events reach display.input as the page names them; the backend draws through __n', async () => {
+test('native wheel zoom leaves the command prefix intact', async () => {
+  const ctx = vm.createContext({ Ed, L, setTimeout, clearTimeout, __n: {
+    guiSize: () => ({ cols: 60, rows: 16, fontPx: 14 }), guiDraw() {}, guiAction() {},
+  } });
+  vm.runInContext(coreSource('gui', NATIVE_JS).text, ctx);
+  const s = ctx.EdGui.screen();
+  const view = Ed.makeFrame(null, { backend: s.backend });
+  try {
+    Ed.selectFrame(view);
+    await keys('C-x');
+    ctx.EdGui.handle('{"type":"zoom","steps":2}', view, {});
+    await keys('2');
+    assert.equal(s.backend.fontScale.current, 16);
+    assert.equal(Ed.windowList().length, 2, 'the following key still completes C-x 2');
+  } finally {
+    Ed.selectFrame(frame);
+    Ed.deleteFrame(view);
+  }
+});
+
+test('native mouse input uses the new split layout and discards cells from an older grid', () => {
+  const grid = { cols: 60, rows: 16, grid: 1 };
+  const ctx = vm.createContext({ Ed, L, __n: { guiSize: () => grid, guiDraw() {} } });
+  vm.runInContext(coreSource('gui', NATIVE_JS).text, ctx);
+  const view = Ed.makeFrame(null, { backend: ctx.EdGui.screen().backend });
+  const send = (e: object) => ctx.EdGui.handle(JSON.stringify(e), view, {});
+  try {
+    Ed.selectFrame(view);
+    L.call('split-window-right', []);
+    Ed.renderFrame(view);
+    const [left, right] = Ed.windowList();
+    assert.equal(Ed.display.posAt(view, 20, 0).window, left);
+    Object.assign(grid, { cols: 32, grid: 2 });
+    send({ type: 'resize', grid: 2 });
+    const down = { type: 'mouse', action: 'down', x: 20, y: 0, button: 0 };
+    send({ ...down, grid: 1 });
+    assert.equal(view.sel, left);
+    send({ ...down, grid: 2 });
+    assert.equal(view.sel, right);
+  } finally {
+    Ed.selectFrame(frame);
+    Ed.deleteFrame(view);
+  }
+});
+
+test('gui.js: window events reach display.input as the page names them; the backend draws through __n', async t => {
   /* The natives gui.ts uses (natives.rs), and what it defines. */
   interface GuiNatives {
-    guiSize(): { cols: number; rows: number; theme?: string } | null;
+    guiSize(): { cols: number; rows: number; grid: number; theme?: string; primarySelection: boolean } | null;
     guiDraw(json: string): void;
     guiAction(name: string, arg?: string): void;
   }
   const G0 = globalThis as typeof globalThis & { __n?: GuiNatives; EdGui?: Edwin };
   const calls: [string, unknown][] = [];
   G0.__n = {
-    guiSize: () => ({ cols: 5, rows: 1, theme: 'light' }),
+    guiSize: () => ({ cols: 5, rows: 1, grid: 1, theme: 'light', primarySelection: true }),
     guiDraw: json => { calls.push(['draw', JSON.parse(json).cols]); },
     guiAction: (name, arg) => { calls.push([name, arg]); },
   };
   vm.runInThisContext(coreSource('gui', NATIVE_JS).text);
   const G = G0.EdGui, s = G.screen();
-  assert.deepEqual(s.backend.size(), { cols: 8, rows: 3 }, 'a window is never smaller than 8x3 cells');
+  assert.deepEqual(s.backend.size(), { cols: 5, rows: 1 }, 'do not manufacture cells that cannot be drawn');
   assert.equal(s.backend.tty, false);
   assert.equal(s.theme(), 'light');
   s.backend.draw({ cols: 8 }); s.backend.bell(); s.backend.clipboard.write('clipboard', 'copied'); s.iconify();
@@ -440,6 +510,9 @@ test('gui.js: window events reach display.input as the page names them; the back
     const key = (k: string, code: string, mods = {}) => G.handle(JSON.stringify({ type: 'key', key: k, code, ...mods }), frame, on);
     key('x', 'KeyX');
     key('x', 'KeyX', { ctrlKey: true });
+    key('+', 'BracketRight', { ctrlKey: true });
+    key('-', 'Slash', { ctrlKey: true });
+    key('z', 'KeyY', { ctrlKey: true });
     key('x', 'KeyX', { altKey: true });
     key('Shift', 'ShiftLeft', { shiftKey: true });
     key('Escape', 'Escape');
@@ -448,7 +521,7 @@ test('gui.js: window events reach display.input as the page names them; the back
     key('V', 'KeyV', { ctrlKey: true, shiftKey: true });
     key('Insert', 'Insert', { shiftKey: true });
     G.handle(JSON.stringify({ type: 'text', text: 'é a\n' }), frame, on);
-    G.handle(JSON.stringify({ type: 'mouse', action: 'down', x: 1, y: 1, button: 0 }), frame, on);
+    G.handle(JSON.stringify({ type: 'mouse', action: 'down', x: 1, y: 1, button: 0, grid: 1 }), frame, on);
     G.handle(JSON.stringify({ type: 'close' }), frame, on);
     G.handle(JSON.stringify({ type: 'drop', path: '/w/d.txt' }), frame, on);
     G.handle('not json', frame, on);
@@ -462,14 +535,21 @@ test('gui.js: window events reach display.input as the page names them; the back
     reply(b[1], 'primary');
     reply(a[1], 'clipboard');
     assert.deepEqual(await Promise.all([clipboard, primary]), ['clipboard', 'primary']);
-    assert.equal(await clip.read('clipboard'), null, 'a selection owner that never replies does not hold the input queue forever');
-    const stale = calls.at(-1)![1];
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const expired = clip.read('clipboard'), stale = calls.at(-1)![1];
+    let finished = false;
+    void expired.then(() => { finished = true; });
+    t.mock.timers.tick(300);
+    await Promise.resolve();
+    assert.equal(finished, false, 'JS does not expire a request before its native reader is reaped');
+    reply(stale, null);
+    assert.equal(await expired, null, 'a native timeout completes this exact request');
     const next = clip.read('clipboard');
     reply(stale, 'late');
-    reply(calls.at(-1)![1], null);
-    assert.equal(await next, null, 'a late reply is not delivered to the next read');
+    reply(calls.at(-1)![1], 'healthy paste');
+    assert.equal(await next, 'healthy paste', 'a late reply is not delivered to the next read');
   } finally { D.input = input; delete G0.__n; }
-  assert.deepEqual(seen, ['x', 'C-x', 'M-x', 'ESC', 'RET', '@', '<cmd:system-clipboard-yank>', '<cmd:system-clipboard-yank>', 'é', 'SPC', 'a', 'RET', 'mouse', 'close', 'drop /w/d.txt']);
+  assert.deepEqual(seen, ['x', 'C-x', 'C-+', 'C--', 'C-y', 'M-x', 'ESC', 'RET', '@', '<cmd:system-clipboard-yank>', '<cmd:system-clipboard-yank>', 'é', 'SPC', 'a', 'RET', 'mouse', 'close', 'drop /w/d.txt']);
 
   // Segments past U+02FF carry display.ts's widths, so the window cannot count a character otherwise.
   const m = G.withWidths({ lines: [[{ x: 0, w: 3, text: 'abc', f: 0 }, { x: 3, w: 4, text: 'a漢\u0627\u0670', f: 0 }]] });
@@ -482,6 +562,7 @@ test('native GUI paste chooses the live clipboard, primary selection or explicit
   const text: Record<Selection, string | null> = { clipboard: null, primary: null };
   const reads: Selection[] = [], writes: [Selection, string][] = [];
   const clipboard = {
+    primary: true,
     read(selection: Selection) { reads.push(selection); return Promise.resolve(text[selection]); },
     write(selection: Selection, value: string) { writes.push([selection, value]); text[selection] = value; },
   };
@@ -498,6 +579,14 @@ test('native GUI paste chooses the live clipboard, primary selection or explicit
     const b = buffer('*clipboard choices*', 'alpha\nbeta\n');
     await type('yyp');
     assert.equal(b.text, 'alpha\nalpha\nbeta\n', 'a matching local yank stays linewise');
+
+    const named = buffer('*clipboard own stale copy*', 'published\nnamed\n');
+    await type('yyj"ayy');
+    assert.equal(text.clipboard, 'published\n');
+    await type('p');
+    assert.equal(named.text, 'published\nnamed\nnamed\n', 'plain p uses the latest unnamed yank, not our older desktop copy');
+    await type('"+p');
+    assert.equal(named.text, 'published\nnamed\nnamed\npublished\n', 'explicit + still reads the desktop copy');
 
     const block = buffer('*clipboard block*', 'ab\ncd\n');
     await keys('C-v j y p');
@@ -606,5 +695,159 @@ test('native puts preserve input order and discard replies after the destination
     await Ed.whenIdle();
     assert.equal(src.text, 'aX!bc');
     assert.equal(other.text, 'untouched');
+
+    requested = Promise.withResolvers<void>(); reply = Promise.withResolvers<string>();
+    Ed.setWindowBuffer(src); src.pt = src.mark = 0;
+    Ed.feedKey('p');
+    await requested.promise;
+    Ed.applyOps(src, [[0, 1, '']], 'remote');
+    assert.deepEqual([src.pt, src.mark], [0, 0], 'deleting at point leaves the numeric destination unchanged');
+    reply.resolve('late');
+    await Ed.whenIdle();
+    assert.equal(src.text, 'X!bc', 'a reply must not edit a newer buffer revision');
   } finally { delete frame.backend.clipboard; }
+});
+
+test('middle-click requests keep their own destination while queued and while reading', async () => {
+  type Selection = 'clipboard' | 'primary';
+  const reads: Selection[] = [];
+  let started = Promise.withResolvers<Selection>(), reply = Promise.withResolvers<string>();
+  frame.backend.clipboard = {
+    primary: true,
+    read(selection: Selection) { reads.push(selection); started.resolve(selection); return reply.promise; },
+  };
+  const b = Ed.getBufferCreate('*queued primary paste*');
+  Ed.selectFrame(frame); Ed.setWindowBuffer(b); L.call('evil-normal-state', []);
+  b.text = 'abcd'; b.pt = 0;
+  Ed.frameRender();
+  const click = (x: number, button: number) => Ed.display.input(frame, { type: 'mouse', action: 'down', x, y: 0, button });
+  try {
+    Ed.feedKey('p');
+    assert.equal(await started.promise, 'clipboard');
+    click(1, 1); click(2, 0);
+    reply.resolve('stale');
+    await Ed.whenIdle();
+    assert.deepEqual(reads, ['clipboard'], 'the queued click must not start a read at the new point');
+    assert.equal(b.text, 'abcd');
+
+    const blocked = Promise.withResolvers<void>(), release = Promise.withResolvers<false>();
+    L.CMD('native-clipboard-test-block', '', '', '', () => { blocked.resolve(); return release.promise; });
+    Ed.feedKey('<cmd:native-clipboard-test-block>');
+    await blocked.promise;
+    click(1, 1); click(3, 1);
+    reply = Promise.withResolvers<string>();
+    release.resolve(false);
+    reply.resolve('!');
+    await Ed.whenIdle();
+    assert.deepEqual(reads, ['clipboard', 'primary'], 'the first click cannot consume the second click’s request');
+    assert.equal(b.text, 'abc!d');
+
+    started = Promise.withResolvers<Selection>(); reply = Promise.withResolvers<string>();
+    click(1, 1);
+    assert.equal(await started.promise, 'primary');
+    click(2, 0);
+    reply.resolve('stale');
+    await Ed.whenIdle();
+    assert.equal(b.text, 'abc!d', 'the same clicked destination is checked again when its reply arrives');
+
+    started = Promise.withResolvers<Selection>(); reply = Promise.withResolvers<string>();
+    const sibling = Ed.splitWindow(frame.sel, 'right');
+    Ed.frameRender();
+    click(1, 1);
+    assert.equal(await started.promise, 'primary');
+    Ed.selectWindow(sibling, true);
+    assert.equal(E.current, b);
+    assert.equal(b.pt, 1);
+    reply.resolve('stale');
+    await Ed.whenIdle();
+    assert.equal(b.text, 'abc!d', 'another pane showing the same buffer and point is not the clicked pane');
+    Ed.deleteWindow(sibling);
+  } finally {
+    reply.resolve('');
+    delete frame.backend.clipboard;
+  }
+});
+
+test('a close request cancels in-flight and queued clipboard commands without disabling later paste', async () => {
+  const started = Promise.withResolvers<void>(), reply = Promise.withResolvers<string | null>();
+  const reads: string[] = [];
+  frame.backend.clipboard = {
+    primary: true,
+    read(selection: string) {
+      reads.push(selection); started.resolve();
+      return reads.length === 1 ? reply.promise : Promise.resolve('fresh');
+    },
+  };
+  const b = Ed.getBufferCreate('*closing clipboard frame*');
+  Ed.selectFrame(frame); Ed.setWindowBuffer(b); L.call('evil-normal-state', []);
+  b.text = 'abc'; b.pt = 0;
+  L.call('kill-new', ['old kill']);
+  Ed.frameRender();
+  const shortcut = () => Ed.display.input(frame, { type: 'key', key: '<cmd:system-clipboard-yank>' });
+  try {
+    Ed.feedKey('<cmd:yank>');
+    await started.promise;
+    Ed.display.input(frame, { type: 'mouse', action: 'down', x: 0, y: 0, button: 1 });
+    shortcut();
+    Ed.display.cancelClipboard(frame);
+    const yielded = await Promise.race([Ed.whenIdle().then(() => true), new Promise(r => setImmediate(() => r(false)))]);
+    assert.equal(yielded, true, 'the close command can proceed without waiting for the old owner');
+    assert.deepEqual(reads, ['clipboard'], 'no pre-close request still queued may start a read');
+    assert.equal(b.text, 'abc', 'canceling a native yank does not fall back to the kill ring');
+    reply.resolve('late');
+    await new Promise<void>(r => setImmediate(r));
+    assert.equal(b.text, 'abc', 'a reply arriving after cancellation does not edit');
+
+    shortcut();
+    await Ed.whenIdle();
+    assert.deepEqual(reads, ['clipboard', 'clipboard']);
+    assert.equal(b.text, 'freshabc', 'paste still works if closing was aborted');
+  } finally {
+    reply.resolve(null);
+    delete frame.backend.clipboard;
+  }
+});
+
+test('without primary selection the * register aliases the live clipboard and middle click is ignored', async () => {
+  const b = Ed.getBufferCreate('*clipboard without primary*');
+  Ed.selectFrame(frame); Ed.setWindowBuffer(b); L.call('evil-normal-state', []);
+  const copy = host.setClipboard;
+  try {
+    for (const capability of [{ primary: false }, {}]) {
+      const reads: string[] = [], writes: string[][] = [];
+      let live: string | null = null;
+      frame.backend.clipboard = {
+        ...capability,
+        read(selection: string) { reads.push(selection); return Promise.resolve(live); },
+        write(selection: string, text: string) { writes.push([selection, text]); live = text; },
+      };
+      host.setClipboard = text => { copy.call(host, text); frame.backend.clipboard.write('clipboard', text); };
+      b.text = 'xyz\n'; b.pt = 0;
+      await type('"*yy');
+      assert.deepEqual(writes, [['clipboard', 'xyz\n']]);
+      assert.equal(L.call('evil-get-register', ['+']), 'xyz\n');
+      assert.equal(L.call('evil-get-register', ['*']), 'xyz\n');
+
+      live = 'outside';
+      await type('"*p');
+      assert.equal(b.text, 'xoutsideyz\n');
+      assert.deepEqual(reads, ['clipboard']);
+
+      b.text = 'abcd'; b.pt = 0;
+      Ed.frameRender();
+      const mouse = (action: string, x: number, button = 0) => Ed.display.input(frame, { type: 'mouse', action, x, y: 0, button });
+      mouse('down', 0); mouse('drag', 2); mouse('up', 2);
+      const point = b.pt;
+      mouse('down', 0, 1); mouse('up', 0, 1);
+      await Ed.whenIdle();
+      assert.equal(b.pt, point, 'an unsupported middle click does not move point');
+      assert.equal(b.text, 'abcd');
+      assert.deepEqual(reads, ['clipboard']);
+      assert.deepEqual(writes, [['clipboard', 'xyz\n']], 'dragging must not publish unsupported primary');
+      L.call('evil-normal-state', []);
+    }
+  } finally {
+    host.setClipboard = copy;
+    delete frame.backend.clipboard;
+  }
 });

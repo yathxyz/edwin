@@ -350,7 +350,7 @@ function yankText(text: string) {
   return insertYank(text);
 }
 Ed.yankText = yankText;
-const yankSelection = (selection: EdClipboardSelection) => Ed.display.readClipboard(selection).then(text => text ? yankText(text) : false);
+const yankSelection = (selection: EdClipboardSelection) => Ed.display.readClipboard(selection, text => text ? yankText(text) : false);
 CMD('system-clipboard-yank', '*', '', 'Insert text from the native system clipboard.', () => yankSelection('clipboard'));
 CMD('primary-yank', '*', '', 'Insert text from the native primary selection.', () => yankSelection('primary'));
 
@@ -362,7 +362,7 @@ CMD('yank', '*P', '&optional ARG', 'Insert the system clipboard or the most rece
   };
   if (truthy(a) || !E.frame?.backend?.clipboard) return local();
   E.thisCommand = false; // A canceled read did not yank anything.
-  return Ed.display.readClipboard('clipboard').then(text => text ? yankText(text) : local());
+  return Ed.display.readClipboard('clipboard', text => text ? yankText(text) : local());
 });
 CMD('yank-pop', '*p', '&optional N', 'Replace the text just yanked with an earlier kill.', ([n]) => {
   if (E.lastCommand !== intern('yank')) signal('user-error', 'Previous command was not a yank');
@@ -1351,13 +1351,7 @@ D('line-top', 'frame pos', 'Pixels from the top of FRAME to the top of the drawn
 function textScale(delta: number | null) {
   const f = E.frame, font = f?.backend?.fontScale;
   if (f && font) {
-    const px = font.set(delta === null ? font.baseline : font.current + delta);
-    const notice = `Text size: ${+px.toFixed(2)} px`;
-    Ed.message(notice);
-    const seq = E.cmdSeq;
-    setTimeout(() => {
-      if (E.cmdSeq === seq && f.echo === notice) { f.echo = ''; Ed.scheduleRender(); }
-    }, 1500);
+    font.set(delta === null ? font.baseline : font.current + delta, f);
   } else if (f?.root) {
     const current = f.fontSize || parseFloat(f.root.ownerDocument.defaultView!.getComputedStyle(f.root).getPropertyValue('--text-size')) || 14;
     f.baseFontSize ??= current;

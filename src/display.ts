@@ -688,13 +688,51 @@ function posAt(f: EdFrame, x: number, y: number): EdDisplayHit {
 function redraw(f: EdFrame) { if (f && f.backend) { f._rkey = null; Ed.scheduleRender(); } }
 function setTheme(f: EdFrame, theme: string | null) { f.theme = theme === 'dark' ? 'dark' : theme === 'light' ? 'light' : null; redraw(f); }
 
-/* A command waits for the desktop, not for a later input event to perform its edit. A mouse,
-   frame or server event may still change the destination while that command awaits the reply. */
-async function readClipboard(selection: EdClipboardSelection) {
-  const f = E.frame, w = E.sel, b = E.current, mini = E.mini, pt = b.pt, mark = b.mark;
-  const text = await f?.backend?.clipboard?.read(selection);
-  if (E.frame !== f || E.sel !== w || E.current !== b || E.mini !== mini || b.pt !== pt || b.mark !== mark) Ed.quietQuit();
-  return text ?? null;
+/* The set is also the request cohort's identity; a close invalidates it before the close command
+   can run, so new clipboard requests still work if the user aborts closing. */
+const clipboardRequests = new WeakMap<EdFrame, Set<(text: null) => void>>();
+function clipboardCohort(f: EdFrame) {
+  let pending = clipboardRequests.get(f);
+  if (!pending) clipboardRequests.set(f, pending = new Set());
+  return pending;
+}
+function cancelClipboard(f: EdFrame) {
+  const pending = clipboardRequests.get(f);
+  clipboardRequests.delete(f);
+  if (pending) for (const cancel of pending) cancel(null);
+}
+
+/* Mouse, frame and server events can change the destination while a command awaits the desktop. */
+function clipboardDestination(f: EdFrame, clipboard: EdDisplayClipboard) {
+  const w = f.sel, b = E.current, mini = f.mini, pt = b.pt, mark = b.mark, ver = b.ver;
+  const pending = clipboardCohort(f);
+  const valid = () => clipboardRequests.get(f) === pending && E.frame === f && E.frames.includes(f)
+    && f.backend?.clipboard === clipboard && f.sel === w && f.mini === mini && E.current === b
+    && (mini ? f.minibuf === b : w?.buffer === b && E.buffers.includes(b))
+    && b.ver === ver && b.pt === pt && b.mark === mark;
+  return {
+    valid,
+    async read<T>(selection: EdClipboardSelection, apply: (text: string | null) => T): Promise<T> {
+      if (!valid()) Ed.quietQuit();
+      const { promise, resolve } = Promise.withResolvers<null>();
+      pending.add(resolve);
+      try {
+        const text = await Promise.race([clipboard.read(selection), promise]);
+        if (!valid()) Ed.quietQuit();
+        return apply(text);
+      } finally { pending.delete(resolve); }
+    },
+  };
+}
+function readClipboard(selection: EdClipboardSelection): Promise<string | null>;
+function readClipboard<T>(selection: EdClipboardSelection, apply: (text: string | null) => T): Promise<T>;
+async function readClipboard(selection: EdClipboardSelection, apply: (text: string | null) => unknown = text => text) {
+  const f = E.frame, clipboard = f?.backend?.clipboard;
+  if (!f || !clipboard || (selection === 'primary' && !clipboard.primary)) return apply(null);
+  return clipboardDestination(f, clipboard).read(selection, apply);
+}
+function yankClipboardText(text: string | null) {
+  if (text) { Ed.checkRO(E.current); Ed.yankText(text); }
 }
 
 /* ---------- input: what a backend reports, as the page's frame wiring does it (wire in editor-prims) ----------
@@ -710,7 +748,21 @@ function input(f: EdFrame, ev: EdDisplayEvent) {
   const take = () => { if (E.frames.includes(f) && E.frame !== f) Ed.selectFrame(f); };
   const hook = (name: string) => { try { L.resetOps(); L.runHook(name); } catch (e) { Ed.reportError(e); } };
   switch (ev.type) {
-    case 'key': take(); Ed.feedKey(ev.key); return;
+    case 'key': {
+      take();
+      if (ev.key === '<cmd:system-clipboard-yank>' && f.backend.clipboard) {
+        const pending = clipboardCohort(f);
+        Ed.feedClipboardCommand({
+          name: 'system-clipboard-yank',
+          valid: () => E.frame === f && clipboardRequests.get(f) === pending,
+          run() {
+            Ed.checkRO(E.current);
+            return readClipboard('clipboard', yankClipboardText);
+          },
+        });
+      } else Ed.feedKey(ev.key);
+      return;
+    }
     case 'paste': if (!ev.text) return; take(); E.pasteText = ev.text; Ed.feedKey('<cmd:clipboard-yank>'); return;
     case 'focus': {
       f.focused = !!ev.focused;
@@ -726,7 +778,7 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   const clipboard = f.backend!.clipboard, button = ev.button ?? 0;
   if (ev.action === 'up') {
     if (clipboard && button !== 0) return;
-    if (clipboard && st.dragged && st.win === f.sel && E.frame === f && !E.mini) {
+    if (clipboard?.primary && st.dragged && st.win === f.sel && E.frame === f && !E.mini) {
       const b = st.win!.buffer;
       if (b.markActive && b.mark !== null) {
         const lo = Math.min(b.mark, b.pt), hi = Math.max(b.mark, b.pt);
@@ -752,15 +804,23 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
     st.dragged = true;
     Ed.render(); return;
   }
-  if (ev.action !== 'down' || (button !== 0 && !(button === 1 && clipboard))) return;
+  if (ev.action !== 'down' || (button !== 0 && !(button === 1 && clipboard?.primary))) return;
   take();
   if (E.mini || !at || !at.window) return;
+  if (button === 1 && (at.area !== 'text' || E.frame !== f || !Ed.windowList().includes(at.window))) return;
   if (at.window !== f.sel) Ed.selectWindow(at.window);
   if (at.area !== 'text') { Ed.render(); return; }
   const b = at.window.buffer;
   if (button === 1) {
     b.pt = at.pos;
-    Ed.feedKey('<cmd:primary-yank>');
+    const destination = clipboardDestination(f, clipboard!);
+    Ed.feedClipboardCommand({
+      name: 'primary-yank', valid: destination.valid,
+      run() {
+        Ed.checkRO(b);
+        return destination.read('primary', yankClipboardText);
+      },
+    });
     Ed.render();
     return;
   }
@@ -770,5 +830,5 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   st.from = at.pos; st.win = at.window; st.dragged = false; Ed.frameEvent('point', f, b); Ed.render();
 }
 
-Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, frameModel, posAt, redraw, setTheme, input, readClipboard };
+Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, frameModel, posAt, redraw, setTheme, input, readClipboard, cancelClipboard };
 })();

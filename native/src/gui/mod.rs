@@ -57,6 +57,7 @@ struct App {
     /// The first size in cells (--geometry, else 100x36).
     start: (u32, u32),
     scale: f64,
+    grid: u32,
     pad: f32,
     events: Vec<String>,
     clipboard: Option<Clipboard>,
@@ -92,11 +93,25 @@ impl App {
     }
 
     fn set_size(&mut self, size: PhysicalSize<u32>) {
+        self.pad = (2.0 * self.scale as f32).round();
+        let ratio = self.text.as_ref().unwrap().line_ratio;
+        let limit = font_size::fitting_raster(size.height, self.pad, ratio, self.scale);
+        let max_font_px = if limit == font_size::raster(font_size::MAX, self.scale) {
+            font_size::MAX
+        } else {
+            limit / self.scale as f32
+        };
+        self.fonts(font_size::raster(self.font_px, self.scale).min(limit));
+        // A model for the old grid must not be drawn or used for animation after the change.
+        self.model = None;
+        self.grid = self.grid.wrapping_add(1);
         self.reset_motion();
         let (cols, rows) = self.cells(size);
         bridge::with(|b| {
             b.cols = cols;
             b.rows = rows;
+            b.grid = self.grid;
+            b.max_font_px = max_font_px;
         });
         if let Some(g) = self.gfx.as_mut() {
             let (w, h) = (size.width.max(1), size.height.max(1));
@@ -126,8 +141,7 @@ impl App {
         self.frame_period = Duration::from_secs_f64(1000.0 / f64::from(rate));
     }
 
-    fn fonts(&mut self) {
-        let px = font_size::raster(self.font_px, self.scale);
+    fn fonts(&mut self, px: f32) {
         if let Some(text) = self.text.as_mut() {
             if text.resize(px) {
                 if let Some(g) = self.gfx.as_mut() {
@@ -137,29 +151,25 @@ impl App {
         } else {
             self.text = Some(Text::new(self.family.as_deref(), px));
         }
-        self.pad = (2.0 * self.scale as f32).round();
     }
 
     fn reflow_font(&mut self) {
-        self.fonts();
         if let Some(g) = self.gfx.as_ref() {
             let size = g.window.inner_size();
-            // Don't draw or animate the old model on the new grid.
-            self.model = None;
             self.set_size(size);
             let t = self.text.as_ref().unwrap();
             trace(&format!(
                 "font {}px, cell {}x{}, scale {}, grid {:?}",
                 t.px, t.cell_w, t.cell_h, self.scale, self.cells(size)
             ));
-            self.push(json!({"type": "resize"}));
+            self.push(json!({"type": "resize", "grid": self.grid}));
         }
     }
 
     fn open(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         // The first size from fonts at a scale of 1; the window's own scale is known once it exists.
         self.scale = 1.0;
-        self.fonts();
+        self.fonts(font_size::raster(self.font_px, self.scale));
         let t = self.text.as_ref().unwrap();
         if t.empty {
             return Err("no fonts (fontconfig lists none)".into());
@@ -175,9 +185,6 @@ impl App {
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
         window.set_ime_allowed(true);
         self.scale = window.scale_factor();
-        if (self.scale - 1.0).abs() > f64::EPSILON {
-            self.fonts();
-        }
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
                 Box::new(el.owned_display_handle()),
@@ -218,6 +225,14 @@ impl App {
             view_formats: vec![],
         };
         surface.configure(&device, &config);
+        self.instance = Some(instance);
+        self.gfx = Some(Gfx {
+            window,
+            surface,
+            config,
+            renderer: Renderer::new(device, queue, format),
+        });
+        self.set_size(size);
         trace(&format!(
             "window: {} ({:?}), {format:?}, {present_mode:?}, font {} {}px, cell {}x{}, scale {}",
             adapter.get_info().name,
@@ -228,14 +243,6 @@ impl App {
             self.text.as_ref().unwrap().cell_h,
             self.scale
         ));
-        self.instance = Some(instance);
-        self.gfx = Some(Gfx {
-            window,
-            surface,
-            config,
-            renderer: Renderer::new(device, queue, format),
-        });
-        self.set_size(size);
         self.update_refresh_rate();
         let theme = self.gfx.as_ref().unwrap().window.theme().map(|t| match t {
             Theme::Dark => "dark".to_string(),
@@ -309,6 +316,7 @@ impl App {
         self.push(json!({
             "type": "mouse", "action": action, "x": x, "y": y, "button": button,
             "shift": m.shift_key(), "ctrl": m.control_key(), "meta": m.alt_key(),
+            "grid": self.grid,
         }));
     }
 
@@ -522,8 +530,7 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::Moved(_) => self.update_refresh_rate(),
             WindowEvent::Resized(size) => {
                 self.set_size(size);
-                self.push(json!({"type": "resize"}));
-                self.draw();
+                self.push(json!({"type": "resize", "grid": self.grid}));
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if self.scale != scale_factor {
@@ -602,6 +609,7 @@ impl ApplicationHandler<Wake> for App {
                     let Some((x, y)) = self.mouse.map(|p| self.cell_at(p)) else { break };
                     self.push(
                         json!({"type": "mouse", "action": "wheel", "x": x, "y": y, "button": 0,
+                                     "grid": self.grid,
                                      "dy": if notches > 0 { -1 } else { 1 }}),
                     );
                 }
@@ -747,6 +755,7 @@ impl Gui {
             start: (cols.clamp(8, 1000), rows.clamp(3, 500)),
             scale: 1.0,
             pad: 2.0,
+            grid: 0,
             events: Vec::new(),
             clipboard: None,
             model: None,
@@ -789,6 +798,7 @@ impl Gui {
             Ok(clipboard) => app.clipboard = Some(clipboard),
             Err(e) => trace(&format!("no clipboard worker: {e}")),
         }
+        bridge::with(|b| b.primary_selection = app.clipboard.is_some() && Selection::Primary.supported());
         let waker = Waker::start(event_loop.create_proxy());
         Ok(Gui {
             event_loop,
