@@ -1725,7 +1725,7 @@ function rankAsync(list: FuzzyList, opts: FuzzyQuery) {
     listKeys.set(list, ent);
     run('list', { key: ent.key, list }, { worker: k, priority: 'ui' }).catch(() => {});
   }
-  return run('rank-candidates', { ...opts, key: ent.key }, { worker: ent.k, priority: 'ui' }) as Promise<Int32Array>;
+  return run('rank-candidates', { ...opts, key: ent.key }, { worker: ent.k, priority: 'ui' }) as Promise<FuzzyRanks>;
 }
 function unlist(list: FuzzyList) {
   const ent = listKeys.get(list);

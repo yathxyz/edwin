@@ -1127,6 +1127,7 @@ interface EdMiniOpts {
   [opt: string]: unknown;
 }
 /* E.mini: the minibuffer being read. */
+type EdMiniAction = 'accept' | 'literal' | 'insert' | 'complete';
 interface EdMini {
   prompt: string;
   completer: EdCompleter | null;
@@ -1137,9 +1138,13 @@ interface EdMini {
   index: number;
   cache: string[] | null;
   cacheKey: string | null;
+  held?: { input: string; key: string };
+  action?: { kind: EdMiniAction; input: string };
+  highlights?: FuzzyRanks;
   scroll: number;
   rankList?: FuzzyList;
   rankKeys?: string[] | null;
+  rankLarge?: boolean;
   pending?: Promise<void> | null;
 }
 /* E.isearch: an incremental search in progress. */
@@ -1567,13 +1572,14 @@ interface EdApi {
   nextKey(opts?: { sentinel?: boolean }): Promise<string>;
   /* the minibuffer */
   readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts): Promise<string>;
-  exitMini(inputOnly?: boolean): Promise<void>;
+  exitMini(inputOnly?: boolean): void;
   abortMini(): void;
-  completeMini(): Promise<void>;
+  completeMini(): void;
   historyMove(d: number): void;
   miniCandidates(): string[];
+  refreshMini(): void;
   miniMove(d: number, cycle?: boolean): void;
-  miniInsert(): Promise<void>;
+  miniInsert(): void;
   markUsed(m: EdMini, v: string): void;
   histories: Map<string, string[]>;
   historyFor(kind?: string): string[];
@@ -1953,7 +1959,7 @@ interface EdPoolApi {
   wordIndex(t: string, src: string, cap: number): EdWordIndex;
   wordsIn(b: EdBuffer, src: string, sync?: boolean): EdWordIndex;
   wordsWithPrefix(ix: EdWordIndex, lower: string, fn: (w: string) => void): void;
-  rankAsync(list: FuzzyList, opts: FuzzyQuery): Promise<Int32Array> | null;
+  rankAsync(list: FuzzyList, opts: FuzzyQuery): Promise<FuzzyRanks> | null;
   unlist(list: FuzzyList): void;
   /* lex B in a worker: false when it cannot */
   lexAsync(b: EdBuffer): boolean;

@@ -12,7 +12,7 @@ const { Ed, E, L, keys, type, eval: scheme } = await startEdwin({ workers: false
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 const candidates = () => Ed.miniCandidates() as string[];
 afterEach(async () => { if (E.mini) await keys('C-g'); });
-const other = () => Ed.windowList().find((w: Edwin) => w !== E.sel);
+const other = () => (E.frame || E.implicit).preview ?? undefined;
 function show(name: string, text: string, point = 0) {
   const b = Ed.getBufferCreate(name);
   b.text = text; b.pt = point;
@@ -333,4 +333,41 @@ test('an attached browser lists daemon project files and previews them without v
       assert.equal(E.win, main);
     });
   } finally { Ed.sync = sync; L.set('project-root', root); Ed.visit = visit; }
+});
+
+test('a worker-ranked Brain refresh keeps the highlighted command on RET', { timeout: 5000 }, async () => {
+  show('palette-rank-origin', '');
+  const brain = Promise.withResolvers<BrainRow[]>(), refreshStarted = Promise.withResolvers<void>(), ready = Promise.withResolvers<void>();
+  const pool = Reflect.get(globalThis, 'EdPool') as { rankAsync(list: FuzzyList, opts: FuzzyQuery): Promise<FuzzyRanks> | null };
+  const original = pool.rankAsync, commandNames = Ed.commandNames;
+  const commands = ['review-refresh-alpha', 'review-refresh-beta'];
+  const matches = 'review-refresh';
+  let action = '';
+  for (const command of commands) L.CMD(command, '', '', 'Review fixture', () => { action = command; return false; });
+  Ed.commandNames = () => [...commands, ...Array.from({ length: 5000 }, (_, i) => `dummy-${i}`)];
+  pool.rankAsync = async (list, opts) => {
+    if (opts.query === matches && list.labels.includes('review-refresh new note')) {
+      refreshStarted.resolve();
+      await ready.promise;
+    }
+    return EdFuzzy.rankWithMarks(list, opts);
+  };
+  try {
+    await withBrain({ search: async q => q ? [] : brain.promise, open: async () => { action = 'note'; return false; } }, async () => {
+      await keys('SPC SPC');
+      await type(matches);
+      await flush();
+      assert.deepEqual(candidates(), commands.map(c => `c:${c}`));
+      await keys('C-n');
+      assert.equal(candidates()[E.mini.index], `c:${commands[1]}`);
+      brain.resolve([{ ...note, title: 'review-refresh new note' }]);
+      await refreshStarted.promise;
+      ready.resolve();
+      await flush();
+      assert.equal(candidates()[0][0], 'n', 'the new note displaced both command rows');
+      assert.equal(Ed.miniView().items.find((row: Edwin) => row.sel)?.label, commands[1]);
+      await keys('RET');
+      assert.equal(action, commands[1]);
+    });
+  } finally { ready.resolve(); pool.rankAsync = original; Ed.commandNames = commandNames; }
 });

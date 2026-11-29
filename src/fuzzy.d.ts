@@ -1,5 +1,7 @@
 interface FuzzyList {
   labels: string[];
+  /** If supplied, highlights refer to these strings rather than to the search labels. */
+  display?: string[];
   keys?: string[];
   groups?: Int32Array;
 }
@@ -9,14 +11,22 @@ interface FuzzyQuery {
   def?: string;
   sourceOrder?: boolean;
   exact?: string;
+  /** Include highlight runs for a nonempty query. */
+  highlight?: boolean;
 }
 type FuzzySpan = [number, number];
+interface FuzzyRanks {
+  indices: Int32Array;
+  /** Offsets by rank row into the flat [start, end] UTF-16 pairs, including the terminal offset. */
+  offsets?: Int32Array;
+  spans?: Int32Array;
+}
 interface FuzzyJobCtx { state: Map<string, unknown> }
 declare var EdFuzzy: {
   rank(list: FuzzyList, opts: FuzzyQuery): Int32Array;
-  marks(text: string, query: string): FuzzySpan[];
+  rankWithMarks(list: FuzzyList, opts: FuzzyQuery): FuzzyRanks;
   listJob(args: { key: number; list: FuzzyList }, ctx: FuzzyJobCtx): boolean;
   unlistJob(args: { key: number }, ctx: FuzzyJobCtx): boolean;
-  rankJob(args: FuzzyQuery & { key: number }, ctx: FuzzyJobCtx): Int32Array;
+  rankJob(args: FuzzyQuery & { key: number }, ctx: FuzzyJobCtx): FuzzyRanks;
   deps: Function[];
 };

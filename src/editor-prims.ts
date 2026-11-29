@@ -551,18 +551,18 @@ D('cancel-timer', 'TIMER', 'Stop TIMER.', ([t]) => { const h = E.timers.get(t &&
 /* ---------- incremental search and minibuffer commands ---------- */
 CMD('isearch-forward', '', '', 'Search forward as you type. C-s again for the next match, RET to stop, C-g to go back.', () => Ed.isearch(1));
 CMD('isearch-backward', '', '', 'Search backward as you type.', () => Ed.isearch(-1));
-CMD('exit-minibuffer', '', '', 'Accept the highlighted candidate, or the input when none is highlighted (RET).', async () => { await Ed.exitMini(false); return false; });
-CMD('exit-minibuffer-input', '', '', 'Accept the input exactly as typed, ignoring the candidates (M-RET).', async () => { await Ed.exitMini(true); return false; });
+CMD('exit-minibuffer', '', '', 'Accept the highlighted candidate, or the input when none is highlighted (RET).', () => { Ed.exitMini(false); return false; });
+CMD('exit-minibuffer-input', '', '', 'Accept the input exactly as typed, ignoring the candidates (M-RET).', () => { Ed.exitMini(true); return false; });
 CMD('minibuffer-next', 'p', 'n', 'Highlight the next candidate (C-n, <down>).', ([n]) => { Ed.miniMove(optNum(n, 1)); return false; });
 CMD('minibuffer-previous', 'p', 'n', 'Highlight the previous candidate (C-p, <up>). Above the first comes the input itself.', ([n]) => { Ed.miniMove(-optNum(n, 1)); return false; });
 CMD('minibuffer-first', '', '', 'Highlight the first candidate.', () => { if (E.mini) E.mini.index = 0; return false; });
 CMD('minibuffer-last', '', '', 'Highlight the last candidate.', () => { if (E.mini) E.mini.index = Ed.miniCandidates().length - 1; return false; });
 CMD('minibuffer-scroll-down', '', '', 'Move the highlight a page down.', () => { Ed.miniMove(Math.max(1, (Number(L.get('vertico-count')) || 12) - 1), false); return false; });
 CMD('minibuffer-scroll-up', '', '', 'Move the highlight a page up.', () => { Ed.miniMove(-Math.max(1, (Number(L.get('vertico-count')) || 12) - 1), false); return false; });
-CMD('minibuffer-insert', '', '', 'Put the highlighted candidate in the input (TAB).', async () => { await Ed.miniInsert(); return false; });
+CMD('minibuffer-insert', '', '', 'Put the highlighted candidate in the input (TAB).', () => { Ed.miniInsert(); return false; });
 L.defvar('vertico-count', 12, 'How many candidates the minibuffer lists at once.');
 CMD('abort-minibuffers', '', '', 'Cancel the minibuffer.', () => { Ed.abortMini(); return false; });
-CMD('minibuffer-complete', '', '', 'Put the highlighted candidate in the input, or complete the common prefix.', async () => { await Ed.completeMini(); return false; });
+CMD('minibuffer-complete', '', '', 'Put the highlighted candidate in the input, or complete the common prefix.', () => { Ed.completeMini(); return false; });
 CMD('previous-history-element', '', '', 'Recall the previous minibuffer input.', () => { Ed.historyMove(1); return false; });
 CMD('next-history-element', '', '', 'Recall the next minibuffer input.', () => { Ed.historyMove(-1); return false; });
 

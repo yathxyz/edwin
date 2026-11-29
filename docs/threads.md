@@ -64,25 +64,25 @@ Native terminal check (five paired PTYs, terminal-only release binaries): send `
 
 `node test/fuzzy-bench.mts` uses one Node worker and 100,000 synthetic paths. The first query
 includes worker startup, transfer of the paths and case folding. Warm queries reuse that
-snapshot; the worker matches and sorts, and the editor materializes the returned row indices.
-The run excludes directory enumeration and paint.
+snapshot; the worker ranks matches and returns both indices and packed highlight spans.
+The editor materializes the rows; the run excludes directory enumeration and paint.
 
 Linux x64, i5-13500, Node 24.21.0. Fifteen warm samples per query, after three warmups:
 
 | Query | Matches | Warm p50/p95 (ms) |
 | --- | ---: | ---: |
-| `s` | 100,000 | 36.22 / 37.93 |
-| `src` | 100,000 | 28.71 / 29.75 |
-| `bm` | 29,168 | 12.52 / 14.37 |
-| `wp ts` | 16,664 | 12.50 / 13.13 |
-| `ps cmp` | 100,000 | 65.28 / 80.35 |
-| `fpk` | 16,668 | 10.96 / 17.14 |
-| `ss 42` | 23,677 | 46.05 / 68.04 |
-| `xyzq` | 0 | 6.01 / 10.87 |
+| `s` | 100,000 | 47.79 / 70.84 |
+| `src` | 100,000 | 43.16 / 49.82 |
+| `bm` | 29,168 | 26.61 / 30.34 |
+| `wp ts` | 16,664 | 27.96 / 34.21 |
+| `ps cmp` | 100,000 | 164.45 / 185.74 |
+| `fpk` | 16,668 | 23.60 / 24.78 |
+| `ss 42` | 23,677 | 75.81 / 88.85 |
+| `xyzq` | 0 | 10.61 / 10.98 |
 
-Cold `s`: 153.37 ms to results, 0.25 ms to queue on the editor thread. Warm editor submission
-p95 stayed at or below 0.04 ms. While a job runs, typing continues; intermediate queries are
-coalesced. RET and TAB wait for the current query, never act on an older result.
+Cold `s`: 255.66 ms to results, 0.31 ms to queue on the editor thread. Warm editor submission
+p95 stayed at or below 0.05 ms. Typing continues while a job runs; intermediate queries are
+coalesced. RET and TAB defer the action, not key processing. `C-g` can cancel either.
 
 ## Stages and measurements
 

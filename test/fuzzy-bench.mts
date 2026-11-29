@@ -10,10 +10,10 @@ const names = ['BufferManager', 'DisplayModel', 'FilePicker', 'StartScreen', 'Wo
 const list = { labels: Array.from({ length: 100_000 }, (_, i) => `${dirs[i % 6]}/component-${i >>> 4}/src/${names[(i >>> 2) % 6]}-${i}.ts`) };
 const queries = ['s', 'src', 'bm', 'wp ts', 'ps cmp', 'fpk', 'ss 42', 'xyzq'];
 async function sample(query: string) {
-  const t0 = performance.now(), pending = P.rankAsync(list, { query });
+  const t0 = performance.now(), pending = P.rankAsync(list, { query, highlight: true });
   const submitted = performance.now();
   assert.ok(pending, 'worker pool unavailable');
-  const rank: Int32Array = await pending;
+  const { indices: rank }: FuzzyRanks = await pending;
   // Same result materialization the minibuffer does, before it draws only the visible rows.
   const rows = new Array<string>(rank.length);
   for (let i = 0; i < rank.length; i++) rows[i] = list.labels[rank[i]];

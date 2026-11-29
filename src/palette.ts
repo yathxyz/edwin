@@ -204,10 +204,10 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
   let recentBrain: readonly BrainPickerRow[] = [], foundBrain: readonly BrainPickerRow[] = [];
   let typed = '', searchTimer: number | undefined;
   let searchVersion = 0, selectionVersion = 0;
-  let selected: string | null = null, refreshing = false;
+  let selected: string | null = null;
   const active = () => (!owner || E.frames.includes(owner)) && frame.mini?.opts === opts && !frame.mini.done ? frame.mini : null;
   function onSelect(key: string | null) {
-    if (refreshing || key === selected) return;
+    if (key === selected) return;
     selected = key;
     const version = ++selectionVersion, pick = key === null ? null : picks.get(key);
     const current = () => selectionVersion === version && !!active();
@@ -226,7 +226,6 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
   function publishBrain() {
     const m = active();
     if (!brain || !m) return;
-    const held = m.cacheKey === frame.minibuf.text ? m.cache?.[m.index] : undefined;
     const seen = new Set<string>();
     const fresh: { n: string[]; t: string[] } = { n: [], t: [] };
     for (const rows of [recentBrain, foundBrain]) for (const row of rows) {
@@ -248,19 +247,11 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
       changed = true;
     }
     if (!changed) return;
-    refresh(m, held);
+    refresh();
   }
-  function refresh(m: EdMini, held?: string) {
+  function refresh() {
     all = KINDS.flatMap(kind => groups[kind]);
-    m.cache = null;
-    refreshing = !!held;
-    let sorted: string[];
-    try { sorted = Ed.miniCandidates(); } finally { refreshing = false; }
-    if (held && !m.pending) {
-      m.index = Math.max(0, sorted.indexOf(held));
-      onSelect(sorted[m.index] ?? null);
-    }
-    Ed.scheduleRender();
+    Ed.refreshMini();
   }
   function onChange(input: string) {
     if (!brain) return;
@@ -310,10 +301,9 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     const m = active();
     if (!m || !names.length) return;
     Ed.withFrame(frame, () => {
-      const held = m.cacheKey === frame.minibuf.text ? m.cache?.[m.index] : undefined;
       groups.f = groups.f.slice();
       for (const name of names) add(`f:${name}`, { kind: 'f', label: name, file: name });
-      refresh(m, held);
+      refresh();
     });
   }, () => {});
   const pick = picks.get(await answer)!;

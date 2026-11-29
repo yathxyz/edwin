@@ -413,6 +413,7 @@ function selectFrame(f: EdFrame) {
   const old = E.frame || E.implicit;
   if (old.sel && old.sel.buffer) old.sel.pt = old.sel.buffer.pt;
   E.frame = f;
+  wakeUp();
   if (f.sel && f.sel.buffer) { const b = f.sel.buffer; b.pt = Math.min(f.sel.pt, b.rope.length); E.current = f.mini ? f.minibuf : b; }
   return f;
 }
@@ -420,6 +421,7 @@ function deleteFrame(f: EdFrame) {
   const i = E.frames.indexOf(f); if (i < 0) return false;
   E.frames.splice(i, 1);
   for (const w of leaves(f.wroot)) if (w.view && sizeWatch) sizeWatch.unobserve(w.view);
+  if (f.mini) { f.mini.action = undefined; f.mini.done = { quit: true }; wakeUp(); }
   for (const [el, type, fn, o] of f.listeners) el.removeEventListener(type, fn, o);
   f.listeners = [];
   if (!f.legacy && f.root) { for (const p of Object.values(f.parts)) if (p !== f.root && p.parentNode) p.parentNode.removeChild(p); f.root.classList.remove('edwin-frame', 'unfocused'); delete f.root.dataset.kind; }
@@ -1210,15 +1212,20 @@ function reportError(e: unknown) {
 const SENTINEL = '\u0000end-of-keys';
 const queue: EdQueuedKey[] = [];
 let wake: (() => void) | null = null;
+const MINI_RESUME = '\u0000minibuffer-ready';
 function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
 function feedKey(k: string) { queue.push({ k, real: true }); wakeUp(); }
 /* Push keys in front of the queue. Replayed keys are not recorded into keyboard macros. */
 function unreadKeys(keys: string[], real = false) { queue.unshift(...keys.map(k => ({ k, real, noRecord: real }))); wakeUp(); }
 function pushSentinel(keys: string[]) { queue.unshift(...keys.map(k => ({ k, real: false })), { k: SENTINEL, real: false }); wakeUp(); }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
-async function nextKey(opts?: { sentinel?: boolean }) {
+async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini }) {
+  const m = opts?.mini;
   for (;;) {
-    if (queue.length) {
+    const sentinel = queue[0]?.k === SENTINEL;
+    // Already queued keys (in particular C-g) precede a ready picker action.
+    if (m && (m.done || ((!queue.length || sentinel) && m.action && !m.pending && E.mini === m))) return MINI_RESUME;
+    if (queue.length && !(sentinel && m?.action && m.pending)) {
       const it = queue.shift()!;
       if (it.k === SENTINEL && !(opts && opts.sentinel)) { queue.unshift(it); quietQuit(); }
       E.lastKeyReal = it.real;
@@ -1243,7 +1250,7 @@ const miniIndex0 = (opts: EdMiniOpts, text: string) => (opts.noIndex || (opts.bo
 async function readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts) {
   opts = opts || {};
   if (E.mini) signal('error', 'Command attempted to use minibuffer while in minibuffer');
-  const mb = E.minibuf;
+  const owner = FS(), mb = owner.minibuf, win = owner.sel;
   mb.text = initial || ''; mb.pt = mb.rope.length; mb.mark = null; mb.markActive = false; mb.undo = []; mb.redo = []; mb.pendingUndo = null;
   const saved = { cur: E.current, prefix: E.prefixArg, cmd: E.thisCommand, keys: E.thisKeys, last: E.lastCommand };
   const m: EdMini = E.mini = { prompt, completer: completer || null, opts, histIdx: -1, history: opts.history || historyFor(opts.kind), done: null, index: miniIndex0(opts, mb.text), cache: null, cacheKey: null, scroll: 0 };
@@ -1253,17 +1260,28 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
     if (opts.onChange) opts.onChange(mb.text);
     if (opts.onSelect) miniSelect(m, miniCandidates());
     while (!m.done) {
-      const k = await nextKey();
+      const k = await nextKey({ mini: m });
+      if (m.done) break;
       const before = mb.text;
-      await dispatch(k);
-      if (E.mini === m && mb.text !== before) { m.index = miniIndex0(opts, mb.text); m.scroll = 0; if (opts.onChange) opts.onChange(mb.text); }
+      if (k === MINI_RESUME) {
+        const action = m.action;
+        if (E.mini === m && action?.input === before) requestMiniAction(action.kind);
+      } else await dispatch(k);
+      if (owner.mini === m && mb.text !== before) {
+        m.action = undefined; m.held = undefined;
+        m.index = miniIndex0(opts, mb.text); m.scroll = 0;
+        if (opts.onChange) withFrame(owner, () => opts.onChange!(mb.text));
+      }
       if (E.mini === m && !m.done && opts.onSelect) miniSelect(m, miniCandidates());
     }
   } finally {
     E.depth--;
-    if (E.mini === m) E.mini = null;
-    E.current = E.buffers.includes(saved.cur) ? saved.cur : E.win!;
-    E.prefixArg = saved.prefix; E.thisCommand = saved.cmd; E.thisKeys = saved.keys; E.lastCommand = saved.last; E.miniFlash = '';
+    if (owner.mini === m) owner.mini = null;
+    m.action = undefined;
+    if (owner === FS()) {
+      E.current = owner.sel === win && saved.cur === win?.buffer && E.buffers.includes(saved.cur) ? saved.cur : E.win!;
+    }
+    E.prefixArg = saved.prefix; E.thisCommand = saved.cmd; E.thisKeys = saved.keys; E.lastCommand = saved.last; owner.miniFlash = '';
     if (m.rankList) globalThis.EdPool?.unlist(m.rankList);
     if (opts.onExit) opts.onExit();
     if (hooks.miniExit) hooks.miniExit(m);
@@ -1316,18 +1334,35 @@ function miniUsage(kind: string | undefined) {
 function miniSelect(m: EdMini, candidates: string[]) {
   m.opts.onSelect?.(candidates[m.index] ?? null, E.minibuf.text);
 }
-/* A large picker keeps an immutable candidate snapshot on one worker. While a job is in
-   flight, newer keystrokes coalesce; neither stale scores nor a stale selection can be used. */
+function refreshMini() {
+  const m = E.mini; if (!m) return;
+  // Cache invalidation alone must not turn an old numeric index into a new selection.
+  const input = E.minibuf.text;
+  const key = m.cacheKey === input ? m.cache?.[m.index] : undefined;
+  if (key !== undefined) m.held = { input, key };
+  m.cache = null;
+  miniCandidates();
+  scheduleRender();
+}
+
+/* Large pickers keep the candidate snapshot on one worker and coalesce newer input while it ranks. */
 function miniCandidates(): string[] {
   const m = E.mini; if (!m || !m.completer) return [];
+  const owner = FS();
   const q = E.minibuf.text;
   if (m.cache && m.cacheKey === q) return m.cache;
   if (m.pending) return [];
   const all = m.completer(q), query = miniQuery(m, q);
   const sourceOrder = !!(m.opts.keepOrder || m.opts.listOrder);
   const usage = miniUsage(m.opts.kind);
-  const install = (out: string[]) => {
-    m.cache = out; m.cacheKey = q;
+  const install = (out: string[], highlights?: FuzzyRanks) => {
+    if (m.held?.input === q) {
+      const i = out.indexOf(m.held.key);
+      m.index = i < 0 ? 0 : i;
+      m.scroll = Math.min(m.scroll, m.index);
+    }
+    m.held = undefined;
+    m.cache = out; m.cacheKey = q; m.highlights = highlights;
     if (out.length && m.index >= out.length) m.index = out.length - 1;
     miniSelect(m, out);
     return out;
@@ -1337,48 +1372,58 @@ function miniCandidates(): string[] {
     if (m.rankList) globalThis.EdPool?.unlist(m.rankList);
     const label = m.opts.match || m.opts.label;
     m.rankKeys = all;
-    m.rankList = { labels: label ? all.map(c => label(c)) : all, keys: label ? all : undefined,
+    const labels = label ? all.map(label) : all;
+    m.rankList = { labels, keys: label ? all : undefined,
+      display: m.opts.match && m.opts.label ? all.map(m.opts.label) : undefined,
       groups: m.opts.group ? Int32Array.from(all, m.opts.group) : undefined };
+    let chars = 0;
+    m.rankLarge = all.length >= ASYNC_MIN || labels.some(s => (chars += s.length) >= 128 * 1024);
   }
-  const list = m.rankList!, options = { query, usage, def: m.opts.def, sourceOrder, exact: miniField(m, q) };
-  const labels = (ids: Int32Array) => {
-    const out = new Array<string>(ids.length);
-    for (let i = 0; i < ids.length; i++) out[i] = all[ids[i]];
-    return out;
+  const list = m.rankList!, options = { query, usage, def: m.opts.def, sourceOrder, exact: miniField(m, q), highlight: true };
+  const ranked = (result: FuzzyRanks) => {
+    const { indices } = result, out = new Array<string>(indices.length);
+    for (let i = 0; i < indices.length; i++) out[i] = all[indices[i]];
+    return install(out, result);
   };
-  const p = all.length >= ASYNC_MIN ? globalThis.EdPool?.rankAsync(list, options) : null;
-  if (!p) return install(labels(EdFuzzy.rank(list, options)));
+  const p = m.rankLarge ? globalThis.EdPool?.rankAsync(list, options) : null;
+  if (!p) return ranked(EdFuzzy.rankWithMarks(list, options));
   const waiting: string[] = [];
   m.cache = waiting; m.cacheKey = q;
-  const publish = (ids: Int32Array | null) => {
+  const publish = (result: FuzzyRanks | null) => {
     m.pending = null;
-    if (E.mini !== m || m.done) return;
-    if (E.minibuf.text === q && m.cache === waiting) {
-      if (ids) install(labels(ids));
-      else { m.rankKeys = null; install([]); E.miniFlash = ' [Matching worker failed]'; }
-    } else miniCandidates();
+    if (owner.mini !== m || m.done || (owner instanceof Frame && !E.frames.includes(owner))) return;
+    withFrame(owner, () => {
+      if (owner.minibuf.text === q && m.cache === waiting) {
+        if (result) ranked(result);
+        else { m.rankKeys = null; install([]); owner.miniFlash = ' [Matching worker failed]'; }
+      } else miniCandidates();
+    });
+    if (owner instanceof Frame) owner._rkey = null;
+    wakeUp();
     scheduleRender();
   };
   m.pending = p.then(publish, () => publish(null));
   return waiting;
 }
-async function miniReady(m: EdMini) {
-  let c = miniCandidates();
-  while (E.mini === m && m.pending) { await m.pending; c = miniCandidates(); }
-  return c;
+function requestMiniAction(kind: EdMiniAction) {
+  const m = E.mini; if (!m || m.done) return;
+  const c = kind !== 'literal' && m.completer ? miniCandidates() : [];
+  if (kind !== 'literal' && m.pending) { m.action = { kind, input: E.minibuf.text }; return; }
+  m.action = undefined;
+  if (kind === 'accept' || kind === 'literal') acceptMini(m, c, kind === 'literal');
+  else if (kind === 'insert' && m.index >= 0 && m.index < c.length) insertMiniCandidate(m, c[m.index]);
+  else if (m.completer) completeMiniCandidates(m, c);
 }
 function markUsed(m: EdMini, v: string) {
   if (m.opts.kind) prescientBump(m.opts.kind, v);
 }
 /* RET: take the highlighted candidate; with none highlighted, the input itself. */
-async function exitMini(inputOnly?: boolean) {
-  const m = E.mini; if (!m) return;
+function exitMini(inputOnly?: boolean) { requestMiniAction(inputOnly ? 'literal' : 'accept'); }
+function acceptMini(m: EdMini, c: string[], inputOnly: boolean) {
   let v = E.minibuf.text;
   const has = (x: string) => m.completer!(x).includes(x.slice(miniPrefix(m, x).length));
   let selected = false;
   if (m.completer && !inputOnly) {
-    const c = await miniReady(m);
-    if (E.mini !== m || m.done) return;
     if (m.index >= 0 && m.index < c.length) { v = miniPrefix(m, v) + c[m.index]; selected = true; }
     else if (m.opts.require && !has(v)) {
       if (v === '' && m.opts.def !== undefined) v = m.opts.def;
@@ -1401,22 +1446,17 @@ function miniMove(d: number, cycle = true) {
   if (cycle && truthy(L.get('vertico-cycle')) && max >= min && (i > max || i < min)) { const span = max - min + 1; i = ((i - min) % span + span) % span + min; }
   m.index = Math.max(min, Math.min(max, i));
 }
-async function miniInsert() {
-  const m = E.mini; if (!m || !m.completer) return;
-  const c = await miniReady(m);
-  if (E.mini !== m || m.done) return;
-  if (m.index >= 0 && m.index < c.length) insertMiniCandidate(m, c[m.index]);
-  else await completeMini();
-}
+function miniInsert() { requestMiniAction('insert'); }
 function insertMiniCandidate(m: EdMini, c: string) {
   const t = miniPrefix(m, E.minibuf.text) + c;
   E.minibuf.text = t; E.minibuf.pt = t.length; m.cache = null;
 }
-function abortMini() { if (E.mini) E.mini.done = { quit: true }; }
-async function completeMini() {
-  const m = E.mini; if (!m) return;
-  const c = await miniReady(m), mb = E.minibuf, pre = miniPrefix(m, mb.text), field = mb.text.slice(pre.length);
-  if (E.mini !== m || m.done) return;
+function abortMini() {
+  if (E.mini) { E.mini.action = undefined; E.mini.done = { quit: true }; wakeUp(); }
+}
+function completeMini() { requestMiniAction('complete'); }
+function completeMiniCandidates(m: EdMini, c: string[]) {
+  const mb = E.minibuf, pre = miniPrefix(m, mb.text), field = mb.text.slice(pre.length);
   if (m.index >= 0 && m.index < c.length && c.length > 1 && !c.every(x => x.startsWith(field))) { insertMiniCandidate(m, c[m.index]); return; }
   if (!c.length) { E.miniFlash = ' [No match]'; return; }
   if (c.length === 1) { mb.text = pre + c[0]; mb.pt = mb.rope.length; E.miniFlash = ' [Sole completion]'; return; }
@@ -2433,10 +2473,11 @@ function miniView(): EdMiniView {
   const N = Math.max(3, Math.min(20, Number(L.get('vertico-count')) || 12));
   if (m.index < m.scroll) m.scroll = Math.max(0, m.index);
   if (m.index >= m.scroll + N) m.scroll = m.index - N + 1;
-  const query = miniQuery(m, E.minibuf.text);
+  const { offsets, spans } = m.highlights ?? {};
   const items = cands.slice(m.scroll, m.scroll + N).map((c, i) => {
-    const lab = String(label(c));
-    return { label: lab, ann: annotate ? String(annotate(c) || '') : '', sel: i + m.scroll === m.index, marks: EdFuzzy.marks(lab, query) };
+    const row = i + m.scroll, marks: FuzzySpan[] = [];
+    if (offsets && spans) for (let j = offsets[row]; j < offsets[row + 1]; j += 2) marks.push([spans[j], spans[j + 1]]);
+    return { label: String(label(c)), ann: annotate ? String(annotate(c) || '') : '', sel: row === m.index, marks };
   });
   const pad = items.length && !truthy(L.get('vertico-resize')) ? Math.max(0, N - items.length) : 0;
   return { count: m.completer ? (cands.length ? (m.index + 1) + '/' + cands.length : '0') : null, prompt: m.prompt, flash: E.miniFlash || '', items, pad };
@@ -2572,7 +2613,7 @@ globalThis.Ed = {
   forwardSexp, backwardSexp, upList, matchParen, indentLine, lispIndentFor, isLisp, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   reportError, errorText, quietQuit, QUIET, feedKey, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
-  miniCandidates, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
+  miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, undoStep, redoStep, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   runCallback,

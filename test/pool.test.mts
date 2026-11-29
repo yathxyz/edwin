@@ -102,10 +102,11 @@ test('run(grep) over a buffer, through map: the same hits as the main thread, ty
 test('candidate ranking reuses a worker list and agrees with local scores', async () => {
   const list = { labels: ['apple pie', 'banana split', 'apple tart', 'cherry', 'pineapple'] };
   for (const [query, expected] of [['apl tar', [2]], ['apple', [0, 2, 4]]] as const) {
-    const got = await P.rankAsync(list, { query });
-    assert.ok(got instanceof Int32Array);
-    assert.deepEqual(got, globalThis.EdFuzzy.rank(list, { query }));
-    assert.deepEqual([...got], expected);
+    const opts = { query, highlight: true };
+    const got = await P.rankAsync(list, opts);
+    assert.deepEqual(got, EdFuzzy.rankWithMarks(list, opts));
+    assert.deepEqual([...got.indices], expected);
+    assert.ok(got.offsets && got.spans?.length, 'the worker returns display spans along with the rank');
   }
   P.unlist(list);
 });
