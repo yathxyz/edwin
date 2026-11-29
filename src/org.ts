@@ -322,10 +322,10 @@ function keepingFolds<T>(b: EdBuffer, s: number, e: number, fn: () => T): T {
    after a fold stay outside it, as an Org overlay does not grow at its end (o below a folded headline,
    a heading added under one). A fold whose headline the edit destroyed (x on its star) is removed. */
 const prevEdited = H.edited;
-H.edited = b => {
-  if (prevEdited) prevEdited(b);
+H.edited = (b, ed) => {
+  if (prevEdited) prevEdited(b, ed);
   const F = foldsOf(b); if (!F) return;
-  const ed = b.log[b.log.length - 1], pos = ed.pos, end = pos + ed.del.length, d = ed.ins.length - ed.del.length;
+  const pos = ed.pos, end = pos + ed.del.length, d = ed.ins.length - ed.del.length;
   const r = b.rope, iend = pos + ed.ins.length;
   let changed = false, near = true;
   const out = [];

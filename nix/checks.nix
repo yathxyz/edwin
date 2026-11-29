@@ -88,6 +88,14 @@ in
     "preview-local.test.mts"
     "start-screen.test.mts"
   ];
+  edwin-history = suite "history" [
+    "undo-tree.test.mts"
+    "history-view.test.mts"
+    "journal-history.test.mts"
+    "history-compaction-review.test.mts"
+    "history-diff-review.test.mts"
+    "shared-history-review.test.mts"
+  ];
 
   # Native module and worker regressions plus the focused storage and Brain PTY suites.
   edwin-native-modules = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin.overrideAttrs {
