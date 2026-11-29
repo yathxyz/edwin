@@ -275,14 +275,14 @@ pub(crate) fn decode_utf8<'s>(
 }
 
 /// The byte limit is checked on the opened file and enforced even if its reported length is stale.
-fn read_regular_bytes(file: &std::fs::File, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_regular_bytes(file: &std::fs::File, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind};
 
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(Error::other("not a regular file"));
     }
-    let too_large = || Error::other(format!("file exceeds {max_bytes} bytes"));
+    let too_large = || Error::new(ErrorKind::FileTooLarge, format!("file exceeds {max_bytes} bytes"));
     let size = meta.len();
     if size > max_bytes {
         return Err(too_large());
@@ -1338,7 +1338,24 @@ fn gui_action(
     } else {
         String::new()
     };
-    bridge::with(|b| b.actions.push((name, arg)));
+    bridge::with(|b| b.actions.push(bridge::Action::Text(name, arg)));
+}
+
+/// Image paths, unlike display text, cross into Rust using the platform's lossless path spelling.
+fn gui_load_image(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let Ok(id) = args.get(0).try_cast::<v8::Number>() else {
+        return throw(scope, "invalid image request ID");
+    };
+    let id = id.value();
+    if !(1.0..=9_007_199_254_740_991.0).contains(&id) || id.fract() != 0.0 {
+        return throw(scope, "invalid image request ID");
+    }
+    let Some(path) = arg_os(scope, &args, 1) else { return };
+    bridge::with(|b| b.actions.push(bridge::Action::LoadImage { request: id as u64, path }));
 }
 fn args(
     scope: &mut v8::HandleScope,
@@ -1548,7 +1565,7 @@ macro_rules! natives {
             "treeList" tree_list, "treeRemove" tree_remove, "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,
-            "guiDraw" gui_draw, "guiAction" gui_action, "client" client, "edwind" edwind,
+            "guiDraw" gui_draw, "guiAction" gui_action, "guiLoadImage" gui_load_image, "client" client, "edwind" edwind,
             "windows" windows, "workerCount" worker_count, "workerCreate" worker_create,
             "workerPost" worker_post, "workerTerminate" worker_terminate,
             "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load,

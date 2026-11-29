@@ -32,6 +32,29 @@ with your rights. For fetched metadata, the index over HTTPS is the trust root: 
 authorize different code. The hash checks agreement with the index, not safety. See [modules](docs/modules.md)
 for updates, removal, index configuration and loading hand-placed C, Rust or Scheme modules.
 
+## Graphical display
+
+The native window and browser use the selected font's programming ligatures by default. To disable them,
+use `M-x toggle-ligatures` or put `(set-ligatures! #f)` in your init. The terminal's font and ligatures
+are controlled by the terminal.
+
+- `M-x image-toggle-inline` toggles the Markdown `![alt](path)` or Org `[[file:…]]` image link at point.
+  With a prefix argument it toggles the buffer's image links. `M-x image-display` shows an image link at
+  point or prompts for a path; with a prefix it replaces the source line except while a cursor is on it.
+  Scheme: `(image-display "path.png")`, `(image-display "path.jpg" #t)`, `(image-toggle-inline #t)`.
+- `M-x image-remove` removes previews on the current line, or all of this buffer's previews with a prefix.
+  Previews follow the text, appear in every split showing that buffer, and stay in the requesting frame.
+  They don't modify the buffer or travel through edwind.
+  In a daemon client, run these commands with `M-x`, or evaluate the Scheme forms with
+  `M-x eval-in-frame`; `M-:` evaluates on the daemon, not in the window.
+- Native image paths are local to the client and relative to the document when it has a file name.
+  Windows previews reject network drives, `SUBST` aliases, and paths through junctions or symlinks.
+  In the browser, use `M-x inline-image-grant-file` and refer to that file by its bare name, or use
+  `M-x inline-image-grant-directory` and refer to files by paths relative to the picked directory.
+  Browser grants last until the page closes; the page neither maps absolute paths nor fetches links.
+  PNG and JPEG are limited to 16 MiB and 16 million pixels per image; unavailable or rejected images
+  get a one-line note.
+
 ## Multiple cursors
 
 The same keys work in Emacs and Evil. The solid cursor is the main one; the mode line counts
@@ -445,8 +468,8 @@ See [Buffer history](docs/history.md) for branching undo and the daemon journal 
 | `test/headless.mts` | loads and boots the editor in Node on `host-node.cts` (no page objects exist in the process) and drives it with keys |
 | `test/headless.test.mts` | the headless suite: `node --test test/headless.test.mts`, or `nix build .#checks.x86_64-linux.edwin-headless` |
 | `test/standalone.test.mts`, `test/row-offsets.test.mts` | boot the standalone page, edit `*scratch*`, and hit-test rendered text in private headless Chromium. `nix build .#checks.x86_64-linux.edwin-standalone` supplies DejaVu locally; external fonts are blocked. |
-| `test/scheme.test.mts`, `test/scheme-editor.test.mts` | the Scheme suite: the language, and the editor-level forms. `nix build .#checks.x86_64-linux.edwin-scheme` runs both and the benchmark |
-| `test/scheme-bench.mts` | evaluator benchmarks; fails when the shadow stack costs more than 10% (R4.34) |
+| `test/scheme.test.mts`, `test/scheme-editor.test.mts` | the Scheme language and editor-level forms (`edwin-scheme`) |
+| `test/scheme-bench.mts` | evaluator budgets (`edwin-bench`): geometric means of median paired evaluator-thread CPU-time ratios; at most 10% shadow-stack overhead (R4.34) and 3× direct time in generator mode |
 | `src/ot.ts` | the OT library (ops, transform, rebase, undo, markers, hash) shared by edwind and its clients (E1) |
 | `server/*.mts` | edwind, the text daemon (E1; see "Step E1" below) |
 | `test/ot.test.mts`, `test/ot-sim.mts` | the OT properties with fast-check (`edwin-ot`; needs `NODE_PATH` at `tools/node_modules`) |
