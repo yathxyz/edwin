@@ -324,7 +324,7 @@ function keepingFolds<T>(b: EdBuffer, s: number, e: number, fn: () => T): T {
 const prevEdited = H.edited;
 H.edited = (b, ed) => {
   if (prevEdited) prevEdited(b, ed);
-  const F = foldsOf(b); if (!F) return;
+  const F = foldsOf(b); if (!ed || !F) return;
   const pos = ed.pos, end = pos + ed.del.length, d = ed.ins.length - ed.del.length;
   const r = b.rope, iend = pos + ed.ins.length;
   let changed = false, near = true;

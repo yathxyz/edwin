@@ -782,11 +782,12 @@ function setText(b: EdBuffer, v: string) {
 function resetLocalText(b: EdBuffer, rope: Rope) {
   globalThis.EdPool?.release(b);
   b.rope = rope;
-  b.ver++; b.log = []; b.undo = []; b.redo = []; b.pendingUndo = null;
+  b.ver++;
+  clearEditLog(b); clearUndo(b);
   b.pt = Math.min(b.pt, rope.length);
   for (const m of b.markers) if (m.pos !== null) m.pos = Math.min(m.pos, rope.length);
   if (b.folds?.length) { b.folds = []; b._ownerFolds = undefined; b._foldVer = (b._foldVer || 0) + 1; }
-  hooks.edited?.(b);
+  hooks.edited?.(b, null);
   scheduleRender();
 }
 /* Redisplay in the next frame, once for any number of changes. */

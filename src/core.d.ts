@@ -1355,8 +1355,8 @@ interface EdHooks {
   keepWindowStart?: (w: EdWindow, selected: boolean) => boolean;
   /* after edits were applied to B (sync.ts sends them) */
   applied?: ((b: EdBuffer, ops: EdAppliedOp[], origin: unknown) => void) | null;
-  /* a buffer's text changed (org.ts, markdown.ts drop caches) */
-  edited?: ((b: EdBuffer, entry: EdLogEntry) => void) | null;
+  /* A buffer's text changed; null means a replacement snapshot with no incremental delta. */
+  edited?: ((b: EdBuffer, entry: EdLogEntry | null) => void) | null;
   /* before a key is dispatched: true when the hook consumed it */
   beforeKey?: ((k: string) => Promise<boolean | void> | boolean | void) | null;
   recordKey?: ((it: EdQueuedKey) => void) | null;

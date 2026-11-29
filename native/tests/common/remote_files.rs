@@ -251,3 +251,20 @@ fn ssh_large_text_round_trips_without_changing_bom_or_line_endings() {
     assert!(read(f.file("large.txt~")) == before);
     assert_eq!(t.keys(":q!\r").exit(), 0);
 }
+
+#[test]
+fn ssh_revert_discards_undo_history_for_the_old_snapshot() {
+    let f = Fixture::new("ssh-revert-history");
+    let file = f.file("notes.md");
+    fs::write(&file, "saved text\n").unwrap();
+    let mut t = f.start(&[&f.name("fake", "notes.md")]);
+    t.ready().wait_for(0, b"saved text");
+    t.keys("A local edit").esc();
+    fs::write(&file, "new disk version\n").unwrap();
+    ex(&mut t, "e!", "new disk version");
+    let from = t.out.len();
+    t.keys("u");
+    t.wait_for(from, b"Already at oldest change");
+    ex(&mut t, "(buffer-modified-p)", "#f");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
