@@ -57,7 +57,7 @@ L.defvar('recentf-max-saved-items', 300, 'How many recently visited files are re
 L.defvar('prescient-persist-mode', true, 'Non-#f keeps the prescient frequency table (M-x, buffers, files) across reloads.');
 L.defvar('which-key-idle-delay', 1.0, 'Seconds a prefix key waits before its bindings are listed in the echo area.');
 L.defvar('evil-want-C-u-delete', true, 'Non-#f: C-u in Insert state deletes back to the indentation; #f: C-u is the prefix argument (init.scm binds it).');
-L.defvar('evil-undo-system', intern('undo-redo'), "Edwin's undo is linear with redo, as Emacs's undo-redo: u undoes, C-r redoes.");
+L.defvar('evil-undo-system', intern('undo-redo'), "Edwin's undo tree: u undoes, C-r redoes along the preferred branch.");
 L.defvar('evil-respect-visual-line-mode', true, 'Non-#f: j and k move by screen lines in buffers where visual-line-mode is on (init.scm binds the -visual-line motions).');
 L.defvar('evil-snipe-scope', intern('visible'), 's and S (and f, F, t, T under evil-snipe-override-mode) look in the visible part of the buffer (the only scope Edwin searches).');
 L.defvar('evil-snipe-repeat-scope', intern('whole-visible'), '; and , repeat a snipe over the visible part of the buffer; whole-visible also highlights every visible match.');
@@ -382,7 +382,7 @@ CMD('project-find-regexp', async () => {
   const w = E.sel!, orig = { b: w.buffer, pt: w.buffer.pt, start: w.start }, opened = new Set<EdBuffer>();
   const bufferFor = (name: string) => {
     let b = E.buffers.find(x => x.file === name) || Ed.getBuffer(name);
-    if (!b) { b = Ed.getBufferCreate(name); b.text = Ed.Store.get(name) || ''; b.file = name; b.mode = Ed.modeFor(name); b.modified = false; b.undo = []; opened.add(b); }
+    if (!b) { b = Ed.getBufferCreate(name); b.text = Ed.Store.get(name) || ''; b.file = name; b.mode = Ed.modeFor(name); b.modified = false; Ed.clearUndo(b); opened.add(b); }
     return b;
   };
   const show = (x: StackGrepHit) => { const b = bufferFor(x.name); if (w.buffer !== b) Ed.setWindowBuffer(b, w); b.pt = Math.min(b.rope.length, Ed.lineStartB(b, x.line) + x.col); E.recenter = 'center'; };

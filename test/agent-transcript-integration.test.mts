@@ -269,10 +269,11 @@ test('AS-C3/C4/C9: long tool journal folds, assistant stays open, live OT preser
   assert.ok(b.text.includes('output 1199')); assert.ok(b.text.includes(prompt));
   const structure = b.meta.locals.agentSession;
   assert.equal(structure.spans.filter((x: { kind: string }) => x.kind === 'prompt').length, 1);
-  b.pt = b.text.indexOf('Not a transcript heading'); const point = b.pt, undo = b.undo.length;
+  const history = (globalThis as typeof globalThis & { EdHistory: { nodes(b: unknown): unknown[] } }).EdHistory;
+  b.pt = b.text.indexOf('Not a transcript heading'); const point = b.pt, undo = history.nodes(b);
   hub.append('long', { e: 'update', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\nLive answer arriving elsewhere\n' } } });
   await until(() => b.text.includes('Live answer arriving elsewhere'));
-  assert.equal(b.pt, point); assert.equal(b.undo.length, undo);
+  assert.equal(b.pt, point); assert.deepEqual(history.nodes(b), undo);
   const callsBefore = hub.calls.filter(c => c.path.includes('/events?')).length;
   const again = await c.call('agent-session-open', ['long']); assert.equal(again.value, opened.value);
   assert.ok(hub.calls.filter(c => c.path.includes('/events?')).length > callsBefore);
@@ -308,7 +309,7 @@ test('AS-C3/C4/C9: long tool journal folds, assistant stays open, live OT preser
   hub.append('long', { e: 'update', update: { sessionUpdate: 'tool_call', toolCallId: 'large', title: 'Large live output', status: 'completed', rawOutput: large } });
   await until(() => b.meta.locals.agentSession.head === s.acp.headSeq);
   assert.equal(Ed.sync.state, 'online'); assert.match(b.text, /EVENT CONTENT TRUNCATED/); assert.ok(!b.text.includes('large-output-end'));
-  assert.equal(b.undo.length, undo);
+  assert.deepEqual(history.nodes(b), undo);
   t.diagnostic(`Journal smoke: initial 1201 events opened in ${elapsed.toFixed(1)} ms; final ${events.length} events, ${Buffer.byteLength(b.text)} bytes, ${b.folds.length} folds; 3 MiB live output visibly bounded without reconnect.`);
   const fixture = transcriptFixture();
   hub.truncated = true;

@@ -163,7 +163,7 @@ function draw(b: EdBuffer, at?: string | null) {
   for (const e of d.entries) lines.push(lineOf(d, e));
   if (d.truncated) lines.push(`  (the first ${d.entries.length} names; the directory has more)`);
   b.text = lines.join('\n') + '\n';
-  b.modified = false; b.undo = []; b.redo = [];
+  b.modified = false; Ed.clearUndo(b);
   const i = at === null ? -1 : d.entries.findIndex(e => e.name === at);
   goLine(b, i >= 0 ? i + 2 : line);
 }

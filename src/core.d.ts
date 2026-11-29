@@ -688,7 +688,7 @@ interface EdLogEntry {
   len: number;
   o: unknown;
 }
-/* What the undo list holds: the buffer's state at a version. */
+/* Command boundary used to group edits. */
 interface EdSnap {
   ver: number;
   pt: number;
@@ -752,8 +752,6 @@ interface EdBufferSync {
   /* the seqs edwind acknowledged (null: an ack of a batch with no seq) */
   acked: Set<number | null>;
   gCount: number;
-  undoStack: unknown[];
-  redoStack: unknown[];
   create?: boolean;
   /* the rid of the open on its way */
   opening?: string | null;
@@ -824,10 +822,7 @@ interface EdBuffer extends SchemeForeign {
   file: string | null;
   modified: boolean;
   readOnly: boolean;
-  undo: EdSnap[];
-  redo: EdSnap[];
   pendingUndo: EdSnap | null;
-  typeRun: number;
   scroll: number;
   /* Evil */
   visual: 'char' | 'line' | 'block' | null;
@@ -1425,7 +1420,7 @@ interface EdHooks {
   revertShared?: ((b: EdBuffer) => unknown) | null;
   killShared?: ((b: EdBuffer) => unknown) | null;
   undoShared?: ((b: EdBuffer) => unknown) | null;
-  redoShared?: ((b: EdBuffer) => unknown) | null;
+  redoShared?: ((b: EdBuffer, branch?: number) => unknown) | null;
   /* the host: kill-emacs and suspend-frame (native main.ts) */
   killEmacs?: ((code: number) => void) | null;
   suspendFrame?: (() => void) | null;
@@ -1597,7 +1592,8 @@ interface EdApi {
   callInteractively(cmd: SchemeValue): Promise<SchemeValue>;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
-  redoStep(b: EdBuffer): unknown;
+  clearUndo(b: EdBuffer): void;
+  redoStep(b: EdBuffer, branch?: number): unknown;
   snap(b: EdBuffer): EdSnap;
   runCommand(def: SchemeValue, keys?: string): Promise<void>;
   dispatch(k: string): Promise<void>;

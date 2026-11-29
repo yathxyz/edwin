@@ -49,7 +49,7 @@ const Store = {
 };
 
 /* ---------- buffers ---------- */
-interface Buffer extends EdBuffer { _mark: EdMarker; _marks: Map<string, EdMarker>; _jumps: EdMarker[]; _lv: number }
+interface Buffer extends EdBuffer { _mark: EdMarker; _marks: Map<string, EdMarker>; _jumps: EdMarker[]; _lv: number; _history?: LocalHistory }
 class Buffer {
   declare static count: number | undefined;
   constructor(name: string) {
@@ -63,7 +63,7 @@ class Buffer {
     this._mark = this.marker(null); this._marks = new Map(); this._jumps = []; this.locals = null;
     this.name = name; this.pt = 0; this.markActive = false;
     this.mode = modeFor(name); this.file = null; this.modified = false; this.readOnly = false;
-    this.undo = []; this.redo = []; this.pendingUndo = null; this.typeRun = 0; this.scroll = 0;
+    this.pendingUndo = null; this.scroll = 0;
     this.jumpIdx = 0;
     this.visual = null; this.evilState = undefined; this._lv = -1; this._lc = null;
   }
@@ -559,9 +559,8 @@ const FRAME_CSS = `
 function checkRO(b: EdBuffer) { if (b.readOnly && !E.inhibitRO && !(L.get('inhibit-read-only') && (L.get('inhibit-read-only') as SchemeParam).value)) signal('buffer-read-only', b); }
 /* ---------- the edit log ----------
    Each change appends { v, pos, del, ins, len, o }: at POS, DEL was replaced by INS, leaving a text of
-   LEN characters at version V; O is the edit's origin (E.editOrigin: local, remote, server, agent, disk). Caches remember the version they were built from and ask spanOf for
-   the part that changed since; undo goes back by applying the deltas in reverse. Entries older than
-   every snapshot that may still be restored are dropped. */
+   LEN characters at version V; O is the edit's origin. Caches and the worker mirrors use this log;
+   the undo tree owns its own references to recorded deltas. */
 function logEdit(b: EdBuffer, pos: number, del: string, ins: string) {
   const log = b.log;
   log.push({ v: ++b.ver, pos, del, ins, len: b.rope.length, o: E.editOrigin });
@@ -576,9 +575,7 @@ function logEdit(b: EdBuffer, pos: number, del: string, ins: string) {
 }
 function trimLog(b: EdBuffer) {
   let min = b.ver;
-  for (const s of b.undo) if (s.ver < min) min = s.ver;
-  for (const s of b.redo) if (s.ver < min) min = s.ver;
-  if (b.pendingUndo && b.pendingUndo.ver < min) min = b.pendingUndo.ver;
+  if (b.pendingUndo && b.ver - b.pendingUndo.ver <= 4096 && b.pendingUndo.ver < min) min = b.pendingUndo.ver;
   if (b.pin < min) min = b.pin;
   if (b._lv! >= 0 && b._lv! < min && b.ver - b._lv! < 4096) min = b._lv!;
   if (hooks.logFloor) min = Math.min(min, hooks.logFloor(b));
@@ -598,7 +595,7 @@ function ropeEdit(b: EdBuffer, pos: number, n: number, ins: string) {
    - point and the points of the other windows on the buffer are after markers.
    A marker whose character was deleted is flagged dead (the :g and :normal line markers skip it).
    Markers a deletion moved are remembered by ENTRY, the log entry, so undo puts them back. */
-function shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry | null) {
+function shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry | null, movedMap = markersMoved) {
   const e = pos + del, d = ins - del;
   const after = (p: number) => (p < pos ? p : p > e || (del && p === e) ? p + d : pos + ins);
   b.pt = after(b.pt);
@@ -617,16 +614,17 @@ function shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?
     if (del) { if (p > pos) (moved || (moved = [])).push([m, p, !!m.dead, q]); m.dead = true; }
     m.pos = q;
   }
-  if (moved && entry) markersMoved.set(entry, moved);
+  if (entry) { if (moved) movedMap.set(entry, moved); else movedMap.delete(entry); }
 }
 /* Markers a deletion moved, by log entry: [marker, old position, old dead flag, new position]. */
 const markersMoved = new WeakMap<EdLogEntry, EcMoved>();
-/* Undoing ENTRY: markers follow the inverse change, and those the deletion moved go back where they
-   were, when nothing has moved them since. */
-function unshiftMarkers(b: EdBuffer, entry: EdLogEntry) {
-  const moved = markersMoved.get(entry);
+const inverseMarkersMoved = new WeakMap<EdLogEntry, EcMoved>();
+/* Restore positions moved by the opposite direction when nothing has moved them since. */
+function replayMarkers(b: EdBuffer, entry: EdLogEntry, undo: boolean) {
+  const moved = (undo ? markersMoved : inverseMarkersMoved).get(entry);
   const back = moved ? moved.filter(([m, , , q]) => b.markers.has(m) && m.pos === q) : null;
-  shiftMarkers(b, entry.pos, entry.ins.length, entry.del.length, null);
+  shiftMarkers(b, entry.pos, (undo ? entry.ins : entry.del).length, (undo ? entry.del : entry.ins).length,
+    entry, undo ? inverseMarkersMoved : markersMoved);
   if (back) for (const [m, p, dead] of back) { m.pos = p; m.dead = dead; }
 }
 
@@ -781,6 +779,8 @@ function spanOf(b: EdBuffer, old: number) {
 function changedSince(b: EdBuffer, ver: number) {
   if (ver === b.ver) return false;
   const log = b.log;
+  const latest = log[log.length - 1];
+  if (b.ver === ver + 1 && latest?.v === b.ver) return latest.del !== latest.ins;
   let k = log.length - 1, pre = Infinity, suf = Infinity, n = 0;
   for (; k >= 0 && log[k].v > ver; k--, n++) { const e = log[k]; if (e.pos < pre) pre = e.pos; const s = e.len - e.pos - e.ins.length; if (s < suf) suf = s; }
   if (k < 0 && (!log.length || log[0].v !== ver + 1)) return true;
@@ -1244,7 +1244,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   opts = opts || {};
   if (E.mini) signal('error', 'Command attempted to use minibuffer while in minibuffer');
   const mb = E.minibuf;
-  mb.text = initial || ''; mb.pt = mb.rope.length; mb.mark = null; mb.markActive = false; mb.undo = []; mb.redo = []; mb.pendingUndo = null;
+  mb.text = initial || ''; mb.pt = mb.rope.length; mb.mark = null; mb.markActive = false; clearUndo(mb);
   const saved = { cur: E.current, prefix: E.prefixArg, cmd: E.thisCommand, keys: E.thisKeys, last: E.lastCommand };
   const m: EdMini = E.mini = { prompt, completer: completer || null, opts, histIdx: -1, history: opts.history || historyFor(opts.kind), done: null, index: miniIndex0(opts, mb.text), cache: null, cacheKey: null, scroll: 0 };
   E.current = mb; E.echo = ''; E.miniFlash = '';
@@ -1550,14 +1550,50 @@ async function callInteractively(cmd: SchemeValue) {
 const callInteractively0 = callInteractively;
 async function callInteractivelySafe(cmd: SchemeValue) { try { return await callInteractively0(cmd); } catch (e) { if (E.OpDone && e instanceof E.OpDone) return false; throw e; } }
 
-/* ---------- undo: a linear history with redo; an insert session counts as one change ---------- */
-/* Snapshots hold a version, not a copy of the text: restoring one replays the edit log backwards. */
+/* ---------- undo: the log describes edits; the tree describes how to reach retained states ---------- */
 const snap = (b: EdBuffer): EdSnap => ({ ver: b.ver, pt: b.pt, mark: b.mark, modified: b.modified });
-function recordUndo(b: EdBuffer, before: EdSnap) {
-  const self = intern('self-insert-command');
-  if (E.thisCommand === self && E.lastCommand === self && b.typeRun < 20 && b.undo.length) { b.typeRun++; b.redo = []; return; }
-  b.typeRun = 0; b.undo.push(before); b.redo = [];
-  if (b.undo.length > 500) b.undo.shift();
+type LocalEdge = { mark: number | null; modified: boolean; ops: EdLogEntry[] | null };
+type LocalHistory = {
+  tree: UndoTree<LocalEdge> | null; ver: number; typeRun: number;
+  saved: number | null; savedVer: number;
+};
+function clearUndo(b: EdBuffer) {
+  b.pendingUndo = null;
+  (b as Buffer)._history = { tree: null, ver: b.ver, typeRun: 0, saved: null, savedVer: -1 };
+}
+function historyAt(b: Buffer, base: EdSnap) {
+  let h = b._history;
+  if (!h || h.ver !== base.ver) {
+    h = b._history = { tree: null, ver: base.ver, typeRun: 0, saved: null, savedVer: h?.savedVer ?? -1 };
+  }
+  h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified, ops: null }, e => { e.ops = null; });
+  return h;
+}
+function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean) {
+  const n = b.ver - before.ver, last = b.log.length;
+  const prior = (b as Buffer)._history;
+  if (!n || (prior && prior.ver > before.ver)) return; // a reset/save command already handled this edit
+  if (n > 4096 || n > last || b.log[last - n].v !== before.ver + 1) { clearUndo(b); return; }
+  const h = prior?.tree && prior.ver === before.ver ? prior : historyAt(b as Buffer, before);
+  const tree = h.tree!, node = tree.current;
+  let ops: EdLogEntry[];
+  if (coalesce && h.typeRun < 20 && node.data.ops && !node.children.length && node.id !== h.saved) {
+    h.typeRun++;
+    ops = node.data.ops;
+    node.data.mark = b.mark;
+    node.data.modified = b.modified;
+  } else {
+    h.typeRun = 0;
+    node.data.mark = before.mark;
+    node.data.modified = before.modified;
+    ops = [];
+    tree.append({ mark: b.mark, modified: b.modified, ops });
+  }
+  let units = 0;
+  for (let i = last - n; i < last; i++) { const e = b.log[i]; ops.push(e); units += e.del.length + e.ins.length; }
+  tree.addWeight(n, units);
+  h.ver = b.ver;
+  if (h.savedVer === b.ver) h.saved = tree.current.id;
 }
 /* Background results may target a buffer other than the one in the command/undo scope. */
 function applyBackgroundEdit(b: EdBuffer, s: number, e: number, text: string) {
@@ -1565,80 +1601,112 @@ function applyBackgroundEdit(b: EdBuffer, s: number, e: number, text: string) {
   const before = b !== E.current && !E.suppressUndo && !b.shared ? snap(b) : null;
   editText(b, s, e - s, text);
   b.modified = true;
-  if (before) { b.typeRun = 20; recordUndo(b, before); }
-}
-/* Bring the text back to its content at snapshot S, then put point at the first changed position. */
-function restoreSnap(b: EdBuffer, s: EdSnap) {
-  // Restoring the text discards owner ranges; a pending command may not redraw for some time.
-  const hadOwnerFolds = !!b._ownerFolds;
-  const log = b.log, ops: EdLogEntry[] = [];
-  let k = log.length - 1;
-  while (k >= 0 && log[k].v > s.ver) ops.push(log[k--]);
-  if (k < 0 && ops.length && log[0].v !== s.ver + 1) signal('user-error', 'Undo history is no longer available');
-  const r = b.rope, oldLen = r.length;
-  let pre = Infinity, suf = Infinity;
-  for (const e of ops) { if (e.pos < pre) pre = e.pos; const x = e.len - e.pos - e.ins.length; if (x < suf) suf = x; }
-  const oldMid = ops.length ? r.slice(pre, oldLen - suf) : '';
-  /* Undo the ops on the changed span as a string, newest first, and apply the result as one edit.
-     Replaying them one by one would log every inverse, and the next undo would replay those too,
-     doubling the work at each step. */
-  let mid = oldMid;
-  for (const e of ops) {
-    const q = e.pos - pre; mid = mid.slice(0, q) + e.del + mid.slice(q + e.ins.length);
-    /* Markers follow each inverse edit, and those a deletion moved go back to where they were. */
-    unshiftMarkers(b, e);
-  }
-  if (mid !== oldMid) {
-    const hk = changeHooks();
-    if (hk) runChangeHook(b, 'before-change-functions', [pre + 1, pre + oldMid.length + 1]);
-    ropeEdit(b, pre, oldMid.length, mid);
-    if (hk) runChangeHook(b, 'after-change-functions', [pre + 1, pre + mid.length + 1, oldMid.length]);
-  }
-  const newLen = r.length, m = Math.min(oldLen, newLen);
-  let i = m;
-  if (ops.length) {
-    const oe = oldLen - suf;
-    i = pre;
-    while (i < m) { const c = i < oe ? oldMid.charCodeAt(i - pre) : r.charCodeAt(i - oldLen + newLen); if (c !== r.charCodeAt(i)) break; i++; }
-  }
-  b.modified = s.modified; b.pt = Math.min(i, newLen);
-  b.mark = s.mark === null ? null : Math.min(s.mark, newLen);
-  for (const m of b.markers) if (m.pos !== null && m.pos > newLen) m.pos = newLen;
-  if (hadOwnerFolds) scheduleRender();
-}
-/* The buffer now matches its file. Every snapshot in its history differs from the file, so undoing or redoing
-   to one leaves the buffer modified, and undoing back to this state leaves it unmodified again. */
-function markSaved(b: EdBuffer) {
-  b.modified = false;
-  if (b.pendingUndo) b.pendingUndo.modified = true;
-  for (const s of b.undo) s.modified = true;
-  for (const s of b.redo) s.modified = true;
+  if (before) recordUndo(b, before, false);
 }
 function flushPendingUndo(b: EdBuffer) {
-  if (b.pendingUndo) { if (changedSince(b, b.pendingUndo.ver)) { b.undo.push(b.pendingUndo); b.redo = []; } b.pendingUndo = null; }
+  const p = b.pendingUndo; b.pendingUndo = null;
+  if (p && changedSince(b, p.ver)) recordUndo(b, p, false);
+}
+function localTree(b: EdBuffer) {
+  flushPendingUndo(b);
+  const known = (b as Buffer)._history;
+  const h = known?.tree && known.ver === b.ver ? known : historyAt(b as Buffer, snap(b));
+  return { h, tree: h.tree! };
+}
+type LocalMove = { entry: EdLogEntry; undo: boolean };
+function localPath(tree: UndoTree<LocalEdge>, to: UndoNode<LocalEdge>) {
+  const { up, down } = tree.path(to), ops: LocalMove[] = [];
+  for (const n of up) {
+    const entries = n.data.ops!;
+    for (let i = entries.length - 1; i >= 0; i--) ops.push({ entry: entries[i], undo: true });
+  }
+  for (const n of down) for (const entry of n.data.ops!) ops.push({ entry, undo: false });
+  return { up, down, ops };
+}
+function checkoutLocal(b: EdBuffer, id: number) {
+  const { h, tree } = localTree(b), to = tree.get(id);
+  if (to === tree.current) return;
+  checkRO(b);
+  const { up, down, ops } = localPath(tree, to), r = b.rope, oldLen = r.length;
+  const hadOwnerFolds = !!b._ownerFolds;
+  let pre = Infinity, suf = Infinity;
+  for (const { entry: e } of ops) {
+    pre = Math.min(pre, e.pos);
+    suf = Math.min(suf, e.len - e.pos - e.ins.length);
+  }
+  const oldMid = r.slice(pre, oldLen - suf), mid = new globalThis.Rope(oldMid);
+  // Replay both directions on the changed span: one owner edit and no inverse entries in the tree.
+  for (const { entry: e, undo } of ops) {
+    mid.splice(e.pos - pre, (undo ? e.ins : e.del).length, undo ? e.del : e.ins);
+    replayMarkers(b, e, undo);
+  }
+  const text = mid.toString();
+  let point = pre;
+  if (text !== oldMid) {
+    const hk = changeHooks();
+    if (hk) runChangeHook(b, 'before-change-functions', [pre + 1, pre + oldMid.length + 1]);
+    ropeEdit(b, pre, oldMid.length, text);
+    if (hk) runChangeHook(b, 'after-change-functions', [pre + 1, pre + text.length + 1, oldMid.length]);
+    const len = r.length, end = Math.min(oldLen, len), oe = oldLen - suf;
+    while (point < end) {
+      const c = point < oe ? oldMid.charCodeAt(point - pre) : r.charCodeAt(point - oldLen + len);
+      if (c !== r.charCodeAt(point)) break;
+      point++;
+    }
+  }
+  for (const n of up) tree.move(n.parent!);
+  for (const n of down) tree.move(n);
+  h.ver = b.ver; h.typeRun = 0;
+  b.modified = h.saved === null ? to.data.modified : h.saved !== to.id;
+  b.pt = Math.min(point, r.length);
+  b.mark = to.data.mark === null ? null : Math.min(to.data.mark, r.length);
+  for (const m of b.markers) if (m.pos !== null && m.pos > r.length) m.pos = r.length;
+  E.noUndo = true;
+  if (hadOwnerFolds) scheduleRender();
+}
+function markSaved(b: EdBuffer) {
+  b.modified = false;
+  const h = (b as Buffer)._history;
+  if (!h) return;
+  h.savedVer = b.ver;
+  if (h.ver === b.ver && h.tree) h.saved = h.tree.current.id;
 }
 function undoStep(b: EdBuffer) {
-  /* A replica undoes by groups through everyone else's edits (R6.15–R6.19, sync.ts). */
+  /* A replica retains groups while OT transforms each move through everyone else's edits. */
   if (b.shared && hooks.undoShared) { E.noUndo = true; return hooks.undoShared(b); }
-  flushPendingUndo(b);
-  if (!b.undo.length) signal('user-error', 'Already at oldest change');
-  const cur = snap(b), s = b.undo.pop()!;
-  b.redo.push(cur); restoreSnap(b, s); E.noUndo = true;
+  const node = localTree(b).tree.current.parent;
+  if (!node) return signal('user-error', 'Already at oldest change');
+  return checkoutLocal(b, node.id);
 }
-function redoStep(b: EdBuffer) {
-  if (b.shared && hooks.redoShared) { E.noUndo = true; return hooks.redoShared(b); }
-  if (!b.redo.length) signal('user-error', 'Already at newest change');
-  const cur = snap(b), s = b.redo.pop()!;
-  b.undo.push(cur); restoreSnap(b, s); E.noUndo = true;
+function redoStep(b: EdBuffer, branch?: number) {
+  if (b.shared && hooks.redoShared) { E.noUndo = true; return hooks.redoShared(b, branch); }
+  const current = localTree(b).tree.current;
+  const node = branch === undefined ? current.preferred : current.children[branch - 1];
+  if (!node) return signal('user-error', branch === undefined ? 'Already at newest change' : 'No such redo branch');
+  return checkoutLocal(b, node.id);
 }
 function finishUndo(b: EdBuffer, before: EdSnap) {
-  if (E.suppressUndo) return;
+  if (E.suppressUndo || b.shared) return;
   if (E.noUndo) { b.pendingUndo = null; return; }
+  if (b.ver === before.ver && !b.pendingUndo) return;
   if (hooks.inSession && hooks.inSession(b)) { if (!b.pendingUndo) b.pendingUndo = before; return; }
-  const base = b.pendingUndo || before;
+  const base = b.pendingUndo || before, inSession = b.pendingUndo !== null;
   b.pendingUndo = null;
-  if (changedSince(b, base.ver)) recordUndo(b, base);
+  if (changedSince(b, base.ver)) {
+    const self = intern('self-insert-command');
+    recordUndo(b, base, !inSession && E.thisCommand === self && E.lastCommand === self);
+  }
 }
+globalThis.EdHistory = {
+  nodes: b => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.nodes(b) : localTree(b).tree.nodes()),
+  current: b => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.current(b) : localTree(b).tree.current.id),
+  text: async (b, id) => {
+    if (b.shared && globalThis.EdSharedHistory) return globalThis.EdSharedHistory.text(b, id);
+    const { tree } = localTree(b), { ops } = localPath(tree, tree.get(id));
+    return replayHistory(b.text, ops.map(({ entry: e, undo }) => undo ? [e.pos, e.ins.length, e.del] : [e.pos, e.del.length, e.ins]));
+  },
+  checkout: (b, id) => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.checkout(b, id) : checkoutLocal(b, id)),
+};
 
 /* ---------- the command loop ---------- */
 async function runCommand(def: SchemeValue, keys?: string) {
@@ -2583,7 +2651,7 @@ globalThis.Ed = {
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   reportError, errorText, quietQuit, QUIET, feedKey, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   miniCandidates, miniMove, miniInsert, markUsed, termRegex, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
-  specCodes, callInteractively, undoStep, redoStep, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
+  specCodes, callInteractively, undoStep, redoStep, clearUndo, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, matchSpans, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   runCallback,
 } satisfies Partial<EdApi> as unknown as EdApi;

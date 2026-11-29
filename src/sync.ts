@@ -63,9 +63,12 @@ type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: strin
 type SyncPending = { buf: string; sver: number; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
 type SyncListener = (...args: unknown[]) => unknown;
 /* a replica's protocol state (b.sync) */
+type SharedGroup = { key: string | number; from: number };
+type SharedEdge = { group: SharedGroup | null; inverse: SharedGroup | null };
+const sharedTree = () => new EdUndoTree<SharedEdge>({ group: null, inverse: null }, e => { e.group = e.inverse = null; });
 interface SyncBufState extends EdBufferSync {
-  undoStack: (string | number)[];
-  redoStack: { u: number; of: string | number }[];
+  tree: UndoTree<SharedEdge>;
+  histUnits: number;
   create: boolean;
   waiters: { resolve: (b: SyncBuffer) => void; reject: (e: Error) => void }[];
   anchorsServer: SyncAnchor[];
@@ -164,7 +167,6 @@ function writerLabel(by: SyncBy | null | undefined) {
 }
 function writerColor(key: string) { let h = 0; for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0; return `hsl(${h % 360} 65% 45%)`; }
 const originOf = (by: SyncBy | null | undefined) => (by && by.kind === 'disk' ? 'disk' : by && by.kind === 'server' ? 'server' : by && by.kind === 'agent' ? 'agent' : 'remote');
-const deletes = (o: EdTextOperation) => { let n = 0; for (const x of o.c) if (typeof x === 'number' && x < 0) n -= x; return n; };
 
 /* ---------- the client ---------- */
 const sync: SyncClient = {
@@ -314,7 +316,7 @@ function open(id: string, { create }: { create?: boolean } = {}): Promise<SyncBu
   b.id = id; b.shared = true; b.file = id; b.sver = -1; b.inflight = null; b.queue = []; b.hist = []; b.presence = [];
   b.meta = { file: null, mode: b.mode, modified: false, readOnly: false, saved: 0, diskChanged: null, eol: 'lf', anchors: [], locals: {} };
   b.readOnly = true;   // until the snapshot
-  b.sync = { sverText: '', seq: 0, acked: new Set(), gCount: 0, undoStack: [], redoStack: [], create: !!create, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
+  b.sync = { sverText: '', seq: 0, acked: new Set(), gCount: 0, tree: sharedTree(), histUnits: 0, create: !!create, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
   E.buffers.push(b); sync.buffers.set(id, b);
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   const p = openPromise(b);
@@ -348,10 +350,12 @@ function onChunk(msg: SyncChunkMsg) {
 }
 function finishSnap(b: SyncBuffer) {
   const s = b.sync, snap = s.snap!; s.snap = null;
+  s.tree = sharedTree(); s.histUnits = 0; s.g = undefined;
   if ((b.inflight || b.queue.length) && snap.text.length === s.sverText.length && snap.text === String(s.sverText)) {
     /* The server has no history for us (a restart) but the same text: our pending batches still apply and
        are resent after opened (R7.16). */
     b.sver = snap.ver; b.hist = []; if (b.inflight) b.inflight.base = snap.ver;
+    restorePendingGroups(b);
     s.anchorsServer = []; applyMeta(b, snap.meta || {}, snap.ver);
     statusChanged();
     return;
@@ -419,7 +423,7 @@ function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) 
   if (!b.inflight) { b.inflight = { seq: ++s.seq, base: b.sver, ops: ops.slice(), undo: u }; sendEdit(b); }
   else if (b.queue.length && b.queue[b.queue.length - 1].undo.g === u.g) b.queue[b.queue.length - 1].ops = b.queue[b.queue.length - 1].ops.concat(ops);
   else b.queue.push({ ops: ops.slice(), undo: u });
-  if (u.of === undefined) { if (!u.redo) s.redoStack = []; if (s.undoStack[s.undoStack.length - 1] !== u.g) s.undoStack.push(u.g); }
+  if (u.of === undefined && !u.redo) recordShared(b, u.g);
   for (const f of E.frames) if (f.sel && f.sel.buffer === b) Ed.frameEvent('status', f, b);
 }
 H.applied = (b, ops, origin) => {
@@ -467,9 +471,8 @@ function onEdits(msg: SyncEditsMsg) {
     q.ops = OT.toOps(Qp, base); R = Rp; base = OT.applyOperation(String(base), Qp);
   }
   const own = !!(msg.by && msg.by.cid === sync.cid);
-  b.hist.push({ ver: msg.ver, ops: msg.ops, cid: own ? sync.cid : writerKey(msg.by), undo: own ? { g: 'server-' + msg.ver } : undefined, by: msg.by });
-  trimHist(b);
-  if (own) { s.undoStack.push('server-' + msg.ver); s.redoStack = []; }   // R4.28: a server command's edits are this frame's own
+  pushHist(b, { ver: msg.ver, ops: msg.ops, cid: own ? sync.cid : writerKey(msg.by), undo: own ? { g: 'server-' + msg.ver } : undefined, by: msg.by });
+  if (own) recordShared(b, 'server-' + msg.ver, msg.ver);   // R4.28: a server command's edits are this frame's own
   for (const [pos, del, ins] of msg.ops) for (const a of s.anchorsServer) a.pos = OT.shiftMarker(a.pos, 'after', pos, del.length, ins.length);
   const applied = OT.toOps(R, b.rope);
   sync.applying = b;
@@ -489,8 +492,7 @@ function onAck(msg: SyncAckMsg) {
   s.acked.add(msg.seq);
   const f = b.inflight;
   s.sverText = applyToShadow(s.sverText, f.ops); b.sver = msg.ver;
-  b.hist.push({ ver: msg.ver, ops: f.ops, cid: sync.cid, undo: f.undo });
-  trimHist(b);
+  pushHist(b, { ver: msg.ver, ops: f.ops, cid: sync.cid, undo: f.undo });
   for (const [pos, del, ins] of f.ops) for (const a of s.anchorsServer) a.pos = OT.shiftMarker(a.pos, 'after', pos, del.length, ins.length);
   b.inflight = null;
   if (msg.h !== undefined && OT.hash(s.sverText) !== msg.h) { divergence(b, 'the text hash differs'); return; }
@@ -499,8 +501,19 @@ function onAck(msg: SyncAckMsg) {
   for (const fr of E.frames) if (fr.sel && fr.sel.buffer === b) Ed.frameEvent('status', fr, b);
   Ed.scheduleRender();
 }
-const HIST_MAX = 10000;
-function trimHist(b: SyncBuffer) { if (b.hist.length > HIST_MAX) b.hist.splice(0, b.hist.length - HIST_MAX); }
+const HIST_MAX = 10000, HIST_UNITS = 16 * 1024 * 1024;
+function batchUnits(ops: EdOTOp[]) {
+  let n = 0;
+  for (const [, del, ins] of ops) n += 1 + del.length + ins.length;
+  return n;
+}
+function pushHist(b: SyncBuffer, entry: SyncHist) {
+  const hist = b.hist, s = b.sync;
+  hist.push(entry); s.histUnits += batchUnits(entry.ops);
+  let drop = 0;
+  while (hist.length - drop > HIST_MAX || s.histUnits > HIST_UNITS) s.histUnits -= batchUnits(hist[drop++].ops);
+  if (drop) hist.splice(0, drop);
+}
 /* R7.14, R7.18: the replica is discarded; unsent edits go to an offline buffer; the buffer is reopened fresh. */
 function divergence(b: SyncBuffer, why: string) {
   console.warn('edwin sync: divergence on', b.id, why);
@@ -524,8 +537,18 @@ function reopen(b: SyncBuffer, why: string, opts: { snap?: boolean } = {}) {
 }
 
 /* ---------- undo (R6.15-R6.19) ---------- */
-function historyItems(b: SyncBuffer, from?: number) {
-  const out: SyncHistItem[] = b.hist.slice(from || 0).map(x => ({ ops: x.ops, cid: x.cid, undo: x.undo || { g: 'v' + x.ver }, by: x.by }));
+function recordShared(b: SyncBuffer, key: string | number, from = b.sver + 1) {
+  const tree = b.sync.tree;
+  if (tree.current.data.group?.key === key) return;
+  tree.append({ group: { key, from }, inverse: null });
+  tree.addWeight(0, 0);
+}
+function historyItems(b: SyncBuffer, from: number) {
+  const hist = b.hist, out: SyncHistItem[] = [];
+  for (let i = from; i < hist.length; i++) {
+    const x = hist[i];
+    out.push({ ops: x.ops, cid: x.cid, undo: x.undo || { g: 'v' + x.ver }, by: x.by });
+  }
   if (b.inflight) out.push({ ops: b.inflight.ops, cid: sync.cid, undo: b.inflight.undo });
   for (const q of b.queue) out.push({ ops: q.ops, cid: sync.cid, undo: q.undo });
   return out;
@@ -535,54 +558,100 @@ function applyUndoBatch(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo) {
   try { Ed.applyOps(b, ops, 'local'); } finally { sync.pendingUndo = null; }
   if (ops.length) { b.pt = Math.min(ops[0][0] + (ops[0][2] ? ops[0][2].length : 0), b.rope.length); if (H.clampPoint) H.clampPoint(b); }
 }
-function otherWriter(items: SyncHistItem[]) { for (let i = items.length - 1; i >= 0; i--) if (items[i].cid !== sync.cid) return writerLabel(items[i].by); return 'another writer'; }
+function otherWriter(items: SyncHistItem[], from: number) {
+  for (let i = items.length - 1; i > from; i--) if (items[i].cid !== sync.cid) return writerLabel(items[i].by);
+  return 'another writer';
+}
+type SharedMove = { node: UndoNode<SharedEdge>; undo: boolean };
+function sharedMoves(b: SyncBuffer, to: UndoNode<SharedEdge>): SharedMove[] {
+  const { up, down } = b.sync.tree.path(to);
+  return [...up.map(node => ({ node, undo: true })), ...down.map(node => ({ node, undo: false }))];
+}
+type SharedPlan = { ops: EdOTOp[]; tag: SyncUndo | null; partial: string | null };
+function planShared(b: SyncBuffer, moves: SharedMove[], preview: boolean) {
+  const groups = moves.map(({ node, undo }) => undo ? node.data.group : node.data.inverse);
+  let from = b.sver + 1;
+  for (const g of groups) if (g && g.from < from) from = g.from;
+  const floor = b.hist[0]?.ver ?? b.sver + 1;
+  if (from < floor) signal('user-error', 'Undo branch is older than the retained replica history; use the daemon journal');
+  // Do not copy the prefix before the first relevant group.
+  const items = historyItems(b, from - floor);
+  const cid = sync.cid, next = b.sync.gCount;
+  let text = b.text;
+  return {
+    get text() { return text; },
+    step(i: number): SharedPlan {
+      const group = groups[i];
+      if (!group) return { ops: [], tag: null, partial: null };
+      const first = items.findIndex(x => x.cid === cid && x.undo.g === group.key);
+      if (first < 0) return signal('user-error', 'Undo branch is no longer available');
+      // Redo inverts the undo group. Starting at that inverse excludes the original group, and OT
+      // cancels later complete undo pairs before transforming through the remaining remote edits.
+      const r = OT.undoOps({ cid, g: group.key }, items.slice(first), text);
+      const ops = OT.toOps(r.op, text), partial = r.partial ? otherWriter(items, first) : null;
+      if (!ops.length) return { ops, tag: null, partial };
+      const g = preview ? 'preview-' + i : next + i + 1;
+      const tag = moves[i].undo ? { g, of: group.key } : { g, redo: true };
+      items.push({ ops, undo: tag, cid });
+      text = OT.apply(text, ops);
+      return { ops, tag, partial };
+    },
+  };
+}
+function checkoutShared(b: SyncBuffer, to: UndoNode<SharedEdge>) {
+  const s = b.sync, moves = sharedMoves(b, to);
+  if (!moves.length) return;
+  Ed.checkRO(b);
+  // Plan the entire route first: an unavailable branch must not leave a partial checkout.
+  const plan = planShared(b, moves, false), steps = moves.map((_, i) => plan.step(i));
+  s.g = undefined; s.gCount += steps.length;
+  for (let i = 0; i < moves.length; i++) {
+    const { node, undo } = moves[i], { ops, tag, partial } = steps[i];
+    const group = tag ? { key: tag.g, from: b.sver + 1 } : null;
+    if (undo) { node.data.inverse = group; s.tree.move(node.parent!); }
+    else { node.data.group = group; s.tree.move(node); }
+    if (tag) applyUndoBatch(b, ops, tag);
+    const action = undo ? 'Undo' : 'Redo';
+    Ed.message(partial ? `${action} (partial: changed by ${partial})` : tag ? action : `${action} (nothing left of that change)`);
+  }
+}
 function undoShared(b: SyncBuffer) {
-  const s = b.sync;
-  while (s.undoStack.length) {
-    const g = s.undoStack.pop()!;
-    const items = historyItems(b);
-    const idx = items.findIndex(x => x.cid === sync.cid && x.undo && x.undo.g === g);
-    if (idx < 0) { s.undoStack.length = 0; break; }   // before the retained history: the server undoes (R6.19)
-    const text = b.rope.toString();
-    const r = OT.undoOps({ cid: sync.cid, g }, items.slice(idx), text);
-    const ops = OT.toOps(r.op, text);
-    const ng = ++s.gCount;
-    s.redoStack.push({ u: ng, of: g });
-    if (!ops.length) { Ed.message('Undo (nothing left of that change)'); continue; }
-    applyUndoBatch(b, ops, { g: ng, of: g });
-    Ed.message(r.partial ? `Undo (partial: changed by ${otherWriter(items.slice(idx + 1))})` : 'Undo');
+  const tree = b.sync.tree, from = tree.current.data.group?.from;
+  if (tree.current.parent && (from === undefined || from >= (b.hist[0]?.ver ?? b.sver + 1))) {
+    checkoutShared(b, tree.current.parent);
     return false;
   }
+  Ed.checkRO(b);
   if (sync.state !== 'online') signal('user-error', 'No further undo information');
   spin(call({ cmd: 'undo', buf: b.id })).then(r => { Ed.message(r.error ? r.error.report : r.msg || (r.value ? 'Undo' : 'No further undo information')); Ed.scheduleRender(); });
   return false;
 }
-function redoShared(b: SyncBuffer) {
-  const s = b.sync;
-  const r = s.redoStack.pop();
-  if (!r) signal('user-error', 'Already at newest change');
-  const items = historyItems(b);
-  const idx = items.findIndex(x => x.cid === sync.cid && x.undo && x.undo.g === r!.u);
-  if (idx < 0) signal('user-error', 'Redo history is no longer available');
-  const text = b.rope.toString();
-  const before = OT.textBefore(text, items.slice(idx));
-  let cur = OT.apply(before, items[idx].ops);
-  let op = OT.fromOps(OT.invert(items[idx].ops), cur.length), partial = false;
-  for (const it of items.slice(idx + 1)) {
-    const was = deletes(op);
-    const t = OT.transform(OT.fromOps(it.ops, cur.length), op);
-    op = t[1]; if (deletes(op) < was) partial = true;
-    cur = OT.apply(cur, it.ops);
-  }
-  const ops = OT.toOps(op, text);
-  const ng = ++s.gCount;
-  if (ops.length) applyUndoBatch(b, ops, { g: ng, redo: true });
-  s.undoStack.push(ng);
-  Ed.message(partial ? `Redo (partial: changed by ${otherWriter(items.slice(idx + 1))})` : 'Redo');
+function redoShared(b: SyncBuffer, branch?: number) {
+  const current = b.sync.tree.current;
+  const node = branch === undefined ? current.preferred : current.children[branch - 1];
+  if (!node) return signal('user-error', branch === undefined ? 'Already at newest change' : 'No such redo branch');
+  checkoutShared(b, node);
   return false;
 }
 H.undoShared = undoShared as (b: EdBuffer) => unknown;
-H.redoShared = redoShared as (b: EdBuffer) => unknown;
+H.redoShared = redoShared as (b: EdBuffer, branch?: number) => unknown;
+globalThis.EdSharedHistory = {
+  nodes: b => (b as SyncBuffer).sync.tree.nodes(),
+  current: b => (b as SyncBuffer).sync.tree.current.id,
+  async text(buffer, id) {
+    const b = buffer as SyncBuffer, moves = sharedMoves(b, b.sync.tree.get(id));
+    if (!moves.length) return b.text;
+    const plan = planShared(b, moves, true);
+    for (let i = 0; i < moves.length; i++) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 0);
+      await promise;
+      plan.step(i);
+    }
+    return plan.text;
+  },
+  checkout(buffer, id) { const b = buffer as SyncBuffer; checkoutShared(b, b.sync.tree.get(id)); },
+};
 
 /* ---------- meta, anchors (R9.12), presence (R9.13) ---------- */
 function applyMeta(b: SyncBuffer, m: Partial<SyncMeta>, ver?: number) {
@@ -1058,6 +1127,14 @@ function exportPending() {
   for (const b of sync.buffers.values()) if (b.inflight || b.queue.length) out.push({ buf: b.id, sver: b.sver, sverText: String(b.sync.sverText), seq: b.sync.seq, inflight: b.inflight, queue: b.queue });
   return out;
 }
+function restorePendingGroups(b: SyncBuffer) {
+  const { inflight, queue, sync: s } = b;
+  for (const batch of inflight ? [inflight, ...queue] : queue) {
+    const { g } = batch.undo;
+    if (typeof g === 'number') s.gCount = Math.max(s.gCount, g);
+    recordShared(b, g);
+  }
+}
 function importPending(list: (SyncPending | null)[]) {
   for (const p of list) {
     if (!p || typeof p.buf !== 'string') continue;
@@ -1071,7 +1148,7 @@ function importPending(list: (SyncPending | null)[]) {
     const was = E.inhibitModHooks; E.inhibitModHooks = true;
     try { replaceText(b, text, 'remote'); } finally { E.inhibitModHooks = was; }
     b.readOnly = false;
-    if (b.inflight) s.undoStack.push(b.inflight.undo.g); for (const q of b.queue) s.undoStack.push(q.undo.g);
+    restorePendingGroups(b);
   }
 }
 
