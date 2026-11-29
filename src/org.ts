@@ -1081,7 +1081,7 @@ async function openLink(target: string) {
   }
   /* A title, with roam: before it or bare, is the note brain has under that title or alias. */
   if ((m = /^roam:(.+)$/.exec(target))) { const ref = await Brain.noteTitled(m[1].trim()); if (!ref) signal('user-error', `No note titled "${m[1].trim()}"`); await Brain.open(ref!); return; }
-  if (Ed.Store.get(target) !== null) { L.call('find-file', [target]); return; }
+  if (Ed.Store.get(target) !== null) { await Ed.visit(target); return; }
   const ref = await Brain.noteTitled(target);
   if (ref) { await Brain.open(ref); return; }
   signal('user-error', `No link found: ${target}`);

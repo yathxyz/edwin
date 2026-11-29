@@ -888,13 +888,19 @@ CMD('gptel', '', '', 'Open the *gptel* chat buffer (an Org buffer that is not fi
 const slug = (s: string) => s.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'chat';
 const stamp = () => { const d = new Date(), p = (n: number) => String(n).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`; };
 const orgNow = () => { const d = new Date(), p = (n: number) => String(n).padStart(2, '0'); return `[${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()]} ${p(d.getHours())}:${p(d.getMinutes())}]`; };
-CMD('gptel-chat', async () => [await Ed.readMini('Chat topic: ', '')], 'TOPIC', 'Start a saved assistant chat about TOPIC in roam/chats/.', ([topic]: SchemeValue[]) => {
+async function visitChat(name: string) {
+  const b = await Ed.visit(name);
+  if (b) b.mode = 'org-mode';
+  return b;
+}
+CMD('gptel-chat', async () => [await Ed.readMini('Chat topic: ', '')], 'TOPIC', 'Start a saved assistant chat about TOPIC in roam/chats/.', async ([topic]: SchemeValue[]) => {
   topic = str(topic).trim(); if (!topic) signal('user-error', 'No topic given');
   ensureMemory();
   const name = `${chatDir()}${stamp()}-${slug(topic as string)}.org`;
   Ed.Store.set(name, `:PROPERTIES:\n:ID: ${uuid()}\n:GPTEL_PRESET: assistant\n:END:\n#+title: ${topic}\n#+created: ${orgNow()}\n#+filetags: :chat:\n\n* `);
-  const b = L.call('find-file', [name]) as EdBuffer;
-  b.mode = 'org-mode'; b.pt = b.rope.length;
+  const b = await visitChat(name);
+  if (!b) return false;
+  b.pt = b.rope.length;
   if (E.evil && EC.stateOf(b) && EC.stateOf(b) !== 'insert') EC.enterInsert(b, 1, false);
   return b;
 });
@@ -905,8 +911,8 @@ CMD('gptel-chat-open', async () => {
   const byTitle = new Map(files.map((n): [string, string] => [`${chatTitle(n)}  (${n.slice(chatDir().length)})`, n]));
   const pick = await Ed.readMini('Chat: ', '', () => [...byTitle.keys()], { require: true, kind: 'gptel-chat', keepOrder: true });
   return [byTitle.get(pick) || pick];
-}, 'FILE', 'Open a saved chat by title.', ([n]: SchemeValue[]) => { const b = L.call('find-file', [str(n)]) as EdBuffer; b.mode = 'org-mode'; return b; });
-CMD('gptel-edit-memory', '', '', 'Visit the assistant memory file.', () => { ensureMemory(); const b = L.call('find-file', [memoryFile()]) as EdBuffer; b.mode = 'org-mode'; return b; });
+}, 'FILE', 'Open a saved chat by title.', ([n]: SchemeValue[]) => visitChat(str(n)));
+CMD('gptel-edit-memory', '', '', 'Visit the assistant memory file.', () => { ensureMemory(); return visitChat(memoryFile()); });
 CMD('gptel-set-preset', async () => [await Ed.readMini('Preset: ', '', () => Object.keys(presets), { require: true, kind: 'gptel-preset', annotate: n => presets[n].description || '' })], 'NAME', 'Make NAME the active preset.', ([n]: SchemeValue[]) => {
   presetNamed(str(n)); L.set('gptel-preset', n); Ed.message(`gptel preset: ${n}`); return false;
 });

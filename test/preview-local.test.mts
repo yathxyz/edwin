@@ -23,7 +23,7 @@ const host = Object.assign(createHost({ workers: false }), {
       requested.push(name);
       return pending.get(name)?.shift() ?? Promise.resolve(null);
     },
-    write(path: string) { assert.fail('unexpected write: ' + path); },
+    write(path: string) { if (!path.includes('/async-chat/')) assert.fail('unexpected write: ' + path); },
     remove(path: string) { assert.fail('unexpected remove: ' + path); },
     list: () => [file],
     exists: (path: string) => pending.has(label(path)),
@@ -157,5 +157,30 @@ test('interactive local file reads keep ordinary keys live and cannot replace a 
     assert.equal(cancelled, false);
   } finally {
     delete fs.readForVisit;
+  }
+});
+
+test('a saved assistant chat is configured after its asynchronous native visit', async () => {
+  type Snapshot = { rope: Edwin; keepShape(): void };
+  const files = host.files as typeof host.files & { readForVisit?: (name: string) => Promise<Snapshot> };
+  const opened = Promise.withResolvers<Snapshot>();
+  const reading = Promise.withResolvers<string>();
+  const directoryKey = 'gptel-chat-directory';
+  const directory = L.get(directoryKey);
+  L.set(directoryKey, '/async-chat/');
+  files.readForVisit = name => { reading.resolve(name); return opened.promise; };
+  try {
+    const chat = L.call('gptel-chat', ['async fixture']);
+    const name = await reading.promise;
+    assert.match(name, /async_fixture\.org$/);
+    const text = '* a saved chat\n';
+    opened.resolve({ rope: new Rope(text), keepShape() {} });
+    const b = await chat;
+    assert.equal(E.win, b);
+    assert.equal(b.mode, 'org-mode');
+    assert.equal(b.pt, text.length);
+  } finally {
+    delete files.readForVisit;
+    L.set(directoryKey, directory);
   }
 });
