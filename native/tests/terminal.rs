@@ -919,7 +919,7 @@ fn side_diff_cli_merges_with_each_destination_encoding_and_line_endings() {
     t.wait_for(from, b"Saved 2 buffers");
     assert_eq!(std::fs::read(d.join("latin.txt")).unwrap(), latin1(&merged));
     assert_eq!(std::fs::read(d.join("wide.txt")).unwrap(), wide(&merged));
-    t.keys(":q\r");
+    t.keys(":qa\r");
     assert_eq!(t.exit(), 0);
 }
 
