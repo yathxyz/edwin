@@ -5385,7 +5385,7 @@ see it.
 
 - **The table is in `scm/lsp.scm`**, after `define-language-server`, so every runtime evaluates it as it boots,
   before the user's init.scm: standalone edwin, and each edwinclient frame, which evaluates its own copy of the
-  shipped files (`host.config`, which reads embedded Scheme through `scmSource` on the desktop) in `Ed.boot`, outside the image's replay; edwind's image
+  shipped files (`host.config`, the program's `__scm`) in `Ed.boot`, outside the image's replay; edwind's image
   is not involved, so no declaration is skipped there and the server runs on the frame's machine. edwind and the
   web pages evaluate it too, where no process may start, so it only declares. Each server is found on PATH when it
   starts, by its bare name:
@@ -8294,8 +8294,9 @@ tree-sitter grammars and highlighting included) covers it.
     started from its snapshot in an 80x24 terminal (DT1 measured 200x50), as the package lays it out (a copy of
     the binary beside the bundle `EDWIN_TEST_GRAMMARS` names), the best of five starts each: no file and a plain
     Org note within 40 ms; a note of 40 source blocks in Python, Nix and Rust is printed, not held to it (below).
-  - `the_snapshot_stays_within_its_size` (native/src/main.rs): the startup snapshot at most 8 MiB. It is 7,773,870
-    bytes (DT1's 5.2 MB is from before the later steps).
+  - `the_snapshot_stays_within_its_size` (native/src/main.rs): the startup snapshot is capped at 8 MiB.
+    It was 7,773,870 bytes before the main merge. The merged snapshot keeps the booted editor state but
+    leaves V8 to compile function code on demand, instead of bundling its build-time function code.
 - **Choices where the plan left one open:**
   - Org only, as the package's title says (below).
   - A block's own tree, not tree-sitter injections into a tree of the note: the bundle has no Org grammar.

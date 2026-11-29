@@ -6,7 +6,7 @@
 
    Storage (recentf, savehist, save-place, the core's persistent tables) is one JSON file in the state
    directory, written atomically when a table changes (after a pause), when the program suspends and when it
-   ends. Shipped Scheme is read from the binary on demand; the user's own from ~/.config/edwin/. */
+   ends. Shipped Scheme comes from the binary (__scm); the user's own from ~/.config/edwin/. */
 (function () {
 'use strict';
 const N = globalThis.__n;
@@ -339,7 +339,7 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     storage, files,
     ...(N.procSpawn ? { proc } : {}),
     ...(N.synParse ? { syntax } : {}),
-    config: N.scmSource,
+    config: name => (Object.prototype.hasOwnProperty.call(globalThis.__scm, name) ? globalThis.__scm[name] : null),
     userConfig: name => tryRead(join(CONFIG_DIR, name)),
     readFile: p => tryRead(p),
     page: {

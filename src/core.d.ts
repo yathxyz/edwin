@@ -2715,7 +2715,6 @@ interface EdNatives {
   moduleLoad(canonical: string, bridge: EdModuleBridge): void;
   /* run an embedded source (native/js/NAME or a core file) */
   load(name: string): void;
-  scmSource(name: string): string | null;
   args(): string[];
   print(s: string): void;
   eprint(s: string): void;
@@ -2961,8 +2960,9 @@ declare var EdOT: EdOTApi;
 /* ai.ts reads it (also as window.claude) */
 declare var claude: EdClaudeRuntime;
 
-/* native: the shell's natives (natives.rs), prelude.ts's loop, the modules */
+/* native: the shell's natives and shipped Scheme (natives.rs), prelude.ts's loop, the modules */
 declare var __n: EdNatives;
+declare var __scm: Record<string, string>;
 declare var __native: EdNativeLoop;
 declare var EdNativeHost: EdNativeHostModule;
 declare var EdTerm: EdTermApi;

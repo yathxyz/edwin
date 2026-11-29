@@ -75,7 +75,8 @@ pub fn create() -> Result<Vec<u8>, String> {
         std::mem::forget(iso);
         return Err(e);
     }
-    iso.create_blob(v8::FunctionCodeHandling::Keep)
+    // Keep the booted editor state, but don't serialize V8's build-time function code.
+    iso.create_blob(v8::FunctionCodeHandling::Clear)
         .map(|b| b.to_vec())
         .ok_or_else(|| "V8 made no snapshot".into())
 }
