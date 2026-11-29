@@ -751,7 +751,7 @@ test('native GUI paste chooses the live clipboard, primary selection or explicit
       assert.equal(multi.text, 'aa!bb\ncc!dd\n', 'explicit paste uses the same desktop text at both cursors');
       assert.equal(reads.length, beforePaste + 1);
     } finally {
-      EdCursors.cancel();
+      await keys('C-g');
     }
 
     let answer: unknown;
