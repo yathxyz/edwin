@@ -431,6 +431,7 @@ async function start() {
   trace('fence');
   frame = Ed.makeFrame(null, { backend, kind: 'console', theme, buffer: first || undefined });
   frame.focused = true;
+  if (!edwind && !opts.files.length && !opts.stdin) EdStartScreen.show();
   if (first && opts.line !== null) {
     const n = opts.line === Infinity ? Ed.lineCountB(first) : opts.line;
     first.pt = Ed.lineStartB(first, Math.min(n, Ed.lineCountB(first)));

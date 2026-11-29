@@ -19,6 +19,8 @@
   "src/markdown.js",
   "src/dired.js",
   "src/brain.js",
+  "src/palette.js",
+  "src/start-screen.js",
   "src/agent-sessions.js",
   "src/agent-transcript.js",
   "src/agent-prompts.js",

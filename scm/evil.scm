@@ -1313,7 +1313,7 @@ EX       :w [file]  :q[!]  :wq  :x  :e file  :e!  :sav file  :r file
          :set nu rnu wrap ic scs hls ws sw=4  :reg  :marks  :so
          :(+ 1 2) evaluates Scheme.  :h name describes a procedure.
 
-LEADER   SPC f f find file   SPC b b switch buffer   SPC SPC M-x
+LEADER   SPC f f find file   SPC b b switch buffer   SPC SPC palette
          SPC h k describe key   SPC e b evaluate buffer  (see init.scm)
 
 FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm

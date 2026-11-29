@@ -19,6 +19,8 @@ pub const JS: &[(&str, &str)] = &[
     ("markdown", include_str!("../../src/markdown.js")),
     ("dired", include_str!("../../src/dired.js")),
     ("brain", include_str!("../../src/brain.js")),
+    ("palette", include_str!("../../src/palette.js")),
+    ("start-screen", include_str!("../../src/start-screen.js")),
     ("agent-sessions", include_str!("../../src/agent-sessions.js")),
     (
         "agent-transcript",

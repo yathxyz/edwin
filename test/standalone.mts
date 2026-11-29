@@ -10,13 +10,18 @@ import path from 'node:path';
 import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
 
-export async function inStandalonePage(t: TestContext, script: string, beforeBoot = false): Promise<string> {
+export async function inStandalonePage(t: TestContext, script: string, beforeBoot = false, storage: Record<string, string> = {}): Promise<string> {
   const driver = `<!doctype html><style>body{margin:0}iframe{width:100vw;height:90vh;border:0}</style>
     <output>waiting for the editor</output><script>
+    for (const [key, value] of Object.entries(${JSON.stringify(storage).replaceAll('<', '\\u003c')})) localStorage.setItem(key, value);
     async function drive(frame, bootOptions) {
       const win = frame.contentWindow, doc = frame.contentDocument, out = document.querySelector('output');
       try {
-        if (!bootOptions) while (!doc.querySelector('.ml-name')?.textContent.includes('*scratch*')) await new Promise(r => setTimeout(r, 10));
+        if (!bootOptions) {
+          while (!win.Ed?.E.booted || !doc.querySelector('.ml-name')?.textContent.includes(win.Ed.E.current.name)) {
+            await new Promise(r => setTimeout(r, 10));
+          }
+        }
         const Ed = win.Ed;
         out.textContent = 'running page test';
         out.textContent = 'done:' + encodeURIComponent(await (async () => { ${script} })());
@@ -32,7 +37,7 @@ export async function inStandalonePage(t: TestContext, script: string, beforeBoo
     try {
       const file = new URL('..' + url, import.meta.url);
       // Keep the standalone DOM, loading order, host and frame construction. Only defer the boot call.
-      if (beforeBoot && url === '/index.html') res.end(readFileSync(file, 'utf8').replace('Ed.boot(', 'parent.drive(frameElement, '));
+      if (beforeBoot && url === '/index.html') res.end(readFileSync(file, 'utf8').replace('Ed.boot(', 'return parent.drive(frameElement, '));
       else res.end(readFileSync(file));
     } catch { res.writeHead(404).end(); }
   });

@@ -80,7 +80,7 @@ let
 in
 {
   # Edwin's editing core in Node with no browser and no page stand-ins (step E0 of the edwind plan).
-  edwin-headless = suite "headless" [ "headless.test.mts" ];
+  edwin-headless = suite "headless" [ "headless.test.mts" "fuzzy.test.mts" "palette.test.mts" "start-screen.test.mts" ];
 
   # Native module fixtures and worker lifecycle regressions need V8, not the GUI or PTY suite.
   edwin-native-modules = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin.overrideAttrs {

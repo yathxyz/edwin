@@ -864,7 +864,11 @@ fn brain_fixture(name: &str, init: &str) -> PathBuf {
 
     let d = workdir(name);
     std::fs::create_dir_all(d.join("config/edwin")).unwrap();
-    std::fs::write(d.join("config/edwin/init.scm"), init).unwrap();
+    std::fs::write(
+        d.join("config/edwin/init.scm"),
+        format!("(set! edwin-start-screen #f)\n{init}"),
+    )
+    .unwrap();
     let bin = d.join("fixture brain");
     std::fs::write(
         &bin,
