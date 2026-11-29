@@ -382,6 +382,69 @@ test('served boot binds the palette without enabling Agent Hub commands or keys'
   assert.equal(Ed.lookupKey('C-c a !', E.win), undefined);
 });
 
+test('served palette visits leave typing live and do not replace a subsequent buffer choice', { timeout: 8000 }, async t => {
+  const id = note('detached-palette-visit.txt', 'late replica\n');
+  const { Ed: core, L: l } = freshFrame();
+  await core.bootServed({ transport: transport(dir.cfg.socket) });
+  t.after(() => core.sync.shutdown());
+  const ws: FakeSocket = core.sync.sock, send = ws.send;
+  const held = Promise.withResolvers<string>();
+  ws.send = (text: string) => {
+    const msg = JSON.parse(text);
+    if (msg.t === 'open' && msg.buf === id) held.resolve(text);
+    else send(text);
+  };
+  const origin = core.getBufferCreate('palette visit origin');
+  core.setWindowBuffer(origin);
+  l.evalText('(evil-normal-state)');
+  core.feedKey('<cmd:command-palette>');
+  await until(() => core.E.mini, 'palette prompt');
+  for (const k of [...`f:${id}`]) core.feedKey(k);
+  await until(() => core.miniView().items.some((item: { label: string }) => item.label.includes(id)), 'palette candidate');
+  core.feedKey('RET');
+  const request = await held.promise;
+  for (const k of ['i', 'x', 'ESC']) core.feedKey(k);
+  await until(() => origin.text === 'x', 'edit while the open request is held');
+  const newer = core.getBufferCreate('newer visit selection');
+  core.setWindowBuffer(newer);
+  ws.send = send;
+  send(request);
+  const job = core.jobs.list().find((j: { name: string }) => j.name === `Open ${id}`);
+  assert.ok(job, 'the delayed open is tracked');
+  const opened = await job.promise;
+  assert.equal(opened.text, 'late replica\n');
+  assert.equal(core.E.sel.buffer, newer);
+});
+
+test('served inventory fails on a rejected root and reports skipped descendants', { timeout: 8000 }, async t => {
+  const { Ed: core, L: l } = freshFrame();
+  await core.bootServed({ transport: transport(dir.cfg.socket) });
+  t.after(() => core.sync.shutdown());
+  const call = core.sync.call;
+  core.sync.call = (opts: { cmd: string; args: { dir: string }[] }) => {
+    if (opts.cmd !== 'fs-list') return call(opts);
+    if (opts.args[0].dir === 'readable') return Promise.resolve({ value: { entries: [
+      { name: 'a.txt', kind: 'file' }, { name: 'inaccessible', kind: 'dir' },
+    ] } });
+    return Promise.resolve({ error: { condition: 'refused_path', report: 'Permission denied' } });
+  };
+  l.set('project-root', 'inaccessible');
+  core.feedKey('<cmd:command-palette>');
+  let job: EdwinCore;
+  const inventory = () => core.jobs.list().find((j: { name: string }) => j.name === 'Palette project files');
+  await until(() => (job = inventory())?.state === 'failed', 'failed inventory');
+  assert.match(core.E.miniFlash || core.E.echo, /Cannot list project inaccessible: Permission denied/);
+  core.feedKey('C-g');
+  await core.whenIdle();
+  const failed = job;
+  l.set('project-root', 'readable');
+  core.feedKey('<cmd:command-palette>');
+  await until(() => (job = inventory()) && job !== failed && job.state === 'done', 'partial inventory');
+  assert.match(job.progress.message, /Partial project inventory: skipped 1 unreadable directory/);
+  core.feedKey('C-g');
+  await core.whenIdle();
+});
+
 test('R4.11 served boot: no frame, the shipped Scheme loaded, nothing read from browser stores, candidates set', async () => {
   assert.equal(E.frames.length, 0); assert.equal(E.frame, null);
   assert.equal(sync.state, 'online'); assert.equal(sync.cid.length, 32); assert.equal(sync.ready, true);

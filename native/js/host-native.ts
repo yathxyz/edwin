@@ -279,7 +279,8 @@ let warnedProgramEncoding = false;
    awaited program does not block timers, redisplay, or input. */
 function runProgram(program: string, args: string[], input: string | number | null, timeoutMs: number,
   onOutput?: (stdout: string, stderr: string) => void,
-  onCancel?: (cancel: () => void) => void, sshGeneration?: number, rawStdout = false): Promise<EdProgramResult> {
+  register?: (cancel: () => void, authorizeCommit?: () => void) => void,
+  sshGeneration?: number, rawStdout = false, stagedWrite = false): Promise<EdProgramResult> {
   const { promise, resolve } = Promise.withResolvers<EdProgramResult>();
   let id: number;
   try { id = sshGeneration === undefined ? N.programStart(program, args, input, timeoutMs) : N.programStart(program, args, input, timeoutMs, sshGeneration); }
@@ -311,7 +312,7 @@ function runProgram(program: string, args: string[], input: string | number | nu
     setTimeout(poll, 15);
   };
   setTimeout(poll, 0);
-  onCancel?.(() => N.programCancel(id));
+  register?.(() => N.programCancel(id), stagedWrite ? () => N.sshCommitAuthorize(id) : undefined);
   return promise;
 }
 
@@ -453,7 +454,8 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
 }
 
 globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname,
-  runSsh: (dest, port, command, input, generation, output, cancel, keepInput, rawStdout) =>
-    runProgram(dest, keepInput ? [port, command, 'keep-stdin'] : [port, command], input, 120_000, output, cancel, generation, rawStdout),
+  runSsh: (dest, port, command, input, generation, output, register, keepInput, rawStdout, stagedWrite) =>
+    runProgram(dest, stagedWrite ? [port, command, 'ssh-write'] : keepInput ? [port, command, 'keep-stdin'] : [port, command],
+      input, 120_000, output, register, generation, rawStdout, stagedWrite),
   get HOME() { return HOME; }, get CWD() { return CWD; } };
 })();

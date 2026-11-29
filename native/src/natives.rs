@@ -217,10 +217,28 @@ fn now(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv
 
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
+fn check_read_cancelled(cancelled: &AtomicBool) -> std::io::Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        // Read::read_to_end retries Interrupted, so use a terminal error.
+        return Err(std::io::ErrorKind::ConnectionAborted.into());
+    }
+    Ok(())
+}
+
 fn open_file_for_read(path: &Path) -> std::io::Result<std::fs::File> {
+    open_file_for_read_checked(path, None)
+}
+
+fn open_file_for_read_checked(path: &Path, cancelled: Option<&AtomicBool>) -> std::io::Result<std::fs::File> {
+    if let Some(flag) = cancelled {
+        check_read_cancelled(flag)?;
+    }
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
         return Err(std::io::Error::other(if meta.is_dir() { "is a directory" } else { "not a regular file" }));
+    }
+    if let Some(flag) = cancelled {
+        check_read_cancelled(flag)?;
     }
     sys::open_for_read(path, true)
 }
@@ -276,6 +294,10 @@ pub(crate) fn decode_utf8<'s>(
 
 /// The byte limit is checked on the opened file and enforced even if its reported length is stale.
 pub(crate) fn read_regular_bytes(file: &std::fs::File, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    read_regular_with(file, max_bytes, file)
+}
+
+fn read_regular_with(file: &std::fs::File, max_bytes: u64, reader: impl Read) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind};
 
     let meta = file.metadata()?;
@@ -291,7 +313,7 @@ pub(crate) fn read_regular_bytes(file: &std::fs::File, max_bytes: u64) -> std::i
     bytes
         .try_reserve_exact(usize::try_from(size).map_err(Error::other)?)
         .map_err(Error::other)?;
-    let mut reader = file.take(max_bytes);
+    let mut reader = reader.take(max_bytes);
     reader.read_to_end(&mut bytes)?;
     if reader.limit() == 0 {
         // Read at most one extra byte to distinguish an exact fit from an oversize file.
@@ -353,14 +375,33 @@ struct VisitSnapshot {
     revision: String,
 }
 
-fn read_visit(path: &Path) -> std::io::Result<Option<VisitSnapshot>> {
-    let file = match open_file_for_read(path) {
+struct VisitReader<'a, R> {
+    reader: R,
+    cancelled: &'a AtomicBool,
+}
+
+impl<R: Read> Read for VisitReader<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        check_read_cancelled(self.cancelled)?;
+        let len = bytes.len().min(64 * 1024);
+        self.reader.read(&mut bytes[..len])
+    }
+}
+
+fn read_visit(path: &Path, cancelled: &AtomicBool) -> std::io::Result<Option<VisitSnapshot>> {
+    let file = match open_file_for_read_checked(path, Some(cancelled)) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let bytes = read_regular_bytes(&file, MAX_FILE_BYTES)?;
+    check_read_cancelled(cancelled)?;
     let revision = sys::file_revision(&file)?;
+    check_read_cancelled(cancelled)?;
+    let bytes = read_regular_with(&file, MAX_FILE_BYTES, VisitReader { reader: &file, cancelled })?;
+    check_read_cancelled(cancelled)?;
+    if sys::file_revision(&file)? != revision {
+        return Err(std::io::Error::other("file changed while reading"));
+    }
     Ok(Some(VisitSnapshot { bytes, revision }))
 }
 
@@ -499,13 +540,22 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
     std::thread::Builder::new().name(name.into()).spawn(move || {
         let mut inventory = Inventory::default();
         while let Ok(FileRequest { id, work, cancelled }) = work.recv() {
-            if cancelled.load(Ordering::Relaxed) {
+            if cancelled.load(Ordering::Relaxed) && !matches!(&work, FileWork::Visit(_)) {
                 continue;
             }
             let send = |event| !cancelled.load(Ordering::Relaxed) && reply.send((id, event)).is_ok();
             match work {
                 FileWork::Preview(path) => { send(FileReply::Preview(read_preview(&path))); }
-                FileWork::Visit(path) => { send(FileReply::Visit(read_visit(&path).map_err(|e| sys_msg(&e)))); }
+                // The lane needs completion even after the editor has dropped the callback.
+                FileWork::Visit(path) => {
+                    let result = read_visit(&path, &cancelled);
+                    let result = if cancelled.load(Ordering::Relaxed) {
+                        Ok(None)
+                    } else {
+                        result.map_err(|e| sys_msg(&e))
+                    };
+                    let _ = reply.send((id, FileReply::Visit(result)));
+                }
                 FileWork::Inventory(path, skip_build) => {
                     inventory.scan(path, skip_build, &cancelled, |batch, count| send(FileReply::Names(batch, count)));
                     send(FileReply::InventoryDone);
@@ -514,6 +564,67 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
         }
     })?;
     Ok(requests)
+}
+
+const VISIT_WORKERS: usize = 3;
+
+struct VisitWorker {
+    requests: mpsc::Sender<FileRequest>,
+    active: Option<(u32, Arc<AtomicBool>)>,
+}
+
+#[derive(Default)]
+struct VisitLane {
+    workers: [Option<VisitWorker>; VISIT_WORKERS],
+    queued: VecDeque<FileRequest>,
+}
+
+impl VisitLane {
+    fn active(&self, id: u32) -> bool {
+        self.workers.iter().flatten().any(|w| w.active.as_ref().is_some_and(|(n, _)| *n == id))
+    }
+
+    fn completed(&mut self, id: u32) {
+        for worker in self.workers.iter_mut().flatten() {
+            if worker.active.as_ref().is_some_and(|(n, _)| *n == id) {
+                worker.active = None;
+                break;
+            }
+        }
+    }
+
+    fn dispatch(&mut self, reply: &FileReplies) {
+        // Run one live visit at a time. If its OS call outlives cancellation, leave that worker
+        // occupied, but let a free worker take the next request, up to the fixed lane capacity.
+        if self.workers.iter().flatten().any(|w| {
+            w.active.as_ref().is_some_and(|(_, cancel)| !cancel.load(Ordering::Relaxed))
+        }) {
+            return;
+        }
+        while !self.queued.is_empty() {
+            let Some(slot) = self.workers.iter_mut().find(|w| w.as_ref().is_none_or(|w| w.active.is_none())) else {
+                return;
+            };
+            let request = self.queued.pop_front().unwrap();
+            let (id, cancelled) = (request.id, request.cancelled.clone());
+            if slot.is_none() {
+                match file_worker("edwin-file-read", reply.clone()) {
+                    Ok(requests) => *slot = Some(VisitWorker { requests, active: None }),
+                    Err(e) => {
+                        let _ = reply.send((id, FileReply::Visit(Err(sys_msg(&e)))));
+                        continue;
+                    }
+                }
+            }
+            let worker = slot.as_mut().unwrap();
+            if worker.requests.send(request).is_ok() {
+                worker.active = Some((id, cancelled));
+                return;
+            }
+            *slot = None;
+            let _ = reply.send((id, FileReply::Visit(Err("file I/O worker stopped".into()))));
+        }
+    }
 }
 
 struct PendingFile {
@@ -528,7 +639,9 @@ impl Drop for PendingFile {
 }
 
 struct FileIo {
-    workers: [Option<mpsc::Sender<FileRequest>>; 3],
+    preview: Option<mpsc::Sender<FileRequest>>,
+    inventory: Option<mpsc::Sender<FileRequest>>,
+    visits: VisitLane,
     reply: FileReplies,
     replies: mpsc::Receiver<(u32, FileReply)>,
     pending: HashMap<u32, PendingFile>,
@@ -539,7 +652,9 @@ impl FileIo {
     fn new() -> Self {
         let (reply, replies) = mpsc::channel();
         Self {
-            workers: [None, None, None],
+            preview: None,
+            inventory: None,
+            visits: VisitLane::default(),
             reply,
             replies,
             pending: HashMap::new(),
@@ -548,27 +663,40 @@ impl FileIo {
     }
 
     fn queue(&mut self, work: FileWork, receive: v8::Global<v8::Function>) -> std::io::Result<u32> {
-        // An inventory or slow volume must not starve the bounded preview lane.
-        let (slot, name) = match &work {
-            FileWork::Preview(_) => (0, "edwin-file-preview"),
-            FileWork::Visit(_) => (1, "edwin-file-read"),
-            FileWork::Inventory(..) => (2, "edwin-file-inventory"),
-        };
-        if self.workers[slot].is_none() {
-            self.workers[slot] = Some(file_worker(name, self.reply.clone())?);
-        }
         self.seq = self.seq.wrapping_add(1);
-        while self.pending.contains_key(&self.seq) {
+        while self.pending.contains_key(&self.seq) || self.visits.active(self.seq) {
             self.seq = self.seq.wrapping_add(1);
         }
         let id = self.seq;
         let cancelled = Arc::new(AtomicBool::new(false));
-        if self.workers[slot].as_ref().unwrap().send(FileRequest { id, work, cancelled: cancelled.clone() }).is_err() {
-            self.workers[slot] = None;
+        let request = FileRequest { id, work, cancelled: cancelled.clone() };
+        // An inventory or slow volume must not starve the bounded preview lane.
+        let (slot, name) = match &request.work {
+            FileWork::Visit(_) => {
+                self.visits.queued.push_back(request);
+                self.visits.dispatch(&self.reply);
+                self.pending.insert(id, PendingFile { receive, cancelled });
+                return Ok(id);
+            }
+            FileWork::Preview(_) => (&mut self.preview, "edwin-file-preview"),
+            FileWork::Inventory(..) => (&mut self.inventory, "edwin-file-inventory"),
+        };
+        if slot.is_none() {
+            *slot = Some(file_worker(name, self.reply.clone())?);
+        }
+        if slot.as_ref().unwrap().send(request).is_err() {
+            *slot = None;
             return Err(std::io::Error::other("file I/O worker stopped"));
         }
         self.pending.insert(id, PendingFile { receive, cancelled });
         Ok(id)
+    }
+
+    fn cancel(&mut self, id: u32) {
+        let Some(pending) = self.pending.remove(&id) else { return };
+        drop(pending); // Set the flag before the lane looks for a replacement.
+        self.visits.queued.retain(|request| request.id != id);
+        self.visits.dispatch(&self.reply);
     }
 }
 
@@ -617,7 +745,7 @@ fn cancel_file_io(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgumen
     if let Some(id) = args.get(0).uint32_value(scope) {
         FILE_IO.with(|io| {
             if let Some(io) = io.borrow_mut().as_mut() {
-                io.pending.remove(&id);
+                io.cancel(id);
             }
         });
     }
@@ -648,6 +776,10 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
             let io = io.as_mut()?;
             while Instant::now() < deadline {
                 let (id, reply) = io.replies.try_recv().ok()?;
+                if matches!(&reply, FileReply::Visit(_)) {
+                    io.visits.completed(id);
+                    io.visits.dispatch(&io.reply);
+                }
                 let Some(pending) = io.pending.get(&id) else { continue };
                 let receive = v8::Local::new(tc, &pending.receive);
                 if !matches!(&reply, FileReply::Names(..)) {
@@ -727,7 +859,7 @@ mod file_io_tests {
         let name = CString::new(path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         assert_eq!(read_preview(&path), None);
-        assert_eq!(read_visit(&path).err().as_ref().map(sys_msg).as_deref(), Some("not a regular file"));
+        assert_eq!(read_visit(&path, &AtomicBool::new(false)).err().as_ref().map(sys_msg).as_deref(), Some("not a regular file"));
         let opened = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -747,6 +879,9 @@ mod file_io_tests {
             work: FileWork::Visit(path.clone()),
             cancelled: Arc::new(AtomicBool::new(true)),
         }).unwrap();
+        let (id, event) = completion.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(id, 0);
+        assert!(matches!(event, FileReply::Visit(Ok(None))));
         let read = || {
             worker.send(FileRequest {
                 id: 1,
@@ -1536,6 +1671,10 @@ fn program_poll(
         set_text(scope, obj, "status", status);
         let truncated = v8::Boolean::new(scope, update.stdout_truncated).into();
         set(scope, obj, "stdoutTruncated", truncated);
+        if update.ssh_commit_sent {
+            let sent = v8::Boolean::new(scope, true).into();
+            set(scope, obj, "sshCommitSent", sent);
+        }
     }
     rv.set(obj.into());
 }
@@ -1547,6 +1686,16 @@ fn program_cancel(
 ) {
     if let Some(id) = args.get(0).uint32_value(scope) {
         program::cancel(id);
+    }
+}
+
+fn ssh_commit_authorize(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    if let Some(id) = args.get(0).uint32_value(scope) {
+        program::authorize_ssh_commit(id);
     }
 }
 
@@ -1572,6 +1721,7 @@ macro_rules! natives {
             "moduleInstalledDir" module_installed_dir, "moduleManageStart" module_manage_start,
             "moduleManagePoll" module_manage_poll, "moduleManageCancel" module_manage_cancel,
             "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel,
+            "sshCommitAuthorize" ssh_commit_authorize,
             "withStorageLock" with_storage_lock,
             "sshInputCreate" ssh_input_create, "sshInputAppend" ssh_input_append, "sshInputDrop" ssh_input_drop
         )
@@ -1608,4 +1758,60 @@ pub fn install(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) {
     let g = context.global(scope);
     set(scope, g, "__n", n.into());
     set(scope, g, "__scm", scm.into());
+}
+
+#[cfg(test)]
+mod visit_cancellation_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_visit_releases_the_queue_but_not_the_worker_slot() {
+        // Receiving the work without publishing completion represents a worker stuck in an OS call.
+        let mut visits = VisitLane::default();
+        let lanes = visits.workers.each_mut().map(|slot| {
+            let (requests, work) = mpsc::channel();
+            *slot = Some(VisitWorker { requests, active: None });
+            work
+        });
+        let (reply, _) = mpsc::channel();
+        for id in 1..=VISIT_WORKERS as u32 + 1 {
+            visits.queued.push_back(FileRequest {
+                id,
+                work: FileWork::Visit(PathBuf::new()),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        visits.dispatch(&reply);
+        assert_eq!(visits.queued.len(), VISIT_WORKERS);
+        for (i, lane) in lanes.iter().enumerate() {
+            let active = lane.try_recv().unwrap();
+            assert_eq!(active.id, i as u32 + 1);
+            visits.dispatch(&reply);
+            assert_eq!(visits.queued.len(), VISIT_WORKERS - i);
+            active.cancelled.store(true, Ordering::Relaxed);
+            visits.dispatch(&reply);
+        }
+        assert_eq!(visits.queued.len(), 1, "no fourth thread can be created");
+        visits.completed(1);
+        visits.dispatch(&reply);
+        assert_eq!(lanes[0].try_recv().unwrap().id, VISIT_WORKERS as u32 + 1);
+        assert!(visits.queued.is_empty());
+    }
+
+    #[test]
+    fn visit_reader_checks_cancellation_between_bounded_reads() {
+        struct CancelOnRead<'a>(&'a AtomicBool);
+        impl Read for CancelOnRead<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                assert_eq!(bytes.len(), 64 * 1024);
+                self.0.store(true, Ordering::Relaxed);
+                Ok(bytes.len())
+            }
+        }
+        let cancelled = AtomicBool::new(false);
+        let mut reader = VisitReader { reader: CancelOnRead(&cancelled), cancelled: &cancelled };
+        let mut bytes = vec![0; 128 * 1024];
+        assert_eq!(reader.read(&mut bytes).unwrap(), 64 * 1024);
+        assert_eq!(reader.read(&mut bytes).unwrap_err().kind(), std::io::ErrorKind::ConnectionAborted);
+    }
 }

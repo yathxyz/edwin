@@ -18,6 +18,7 @@ mod remote_ssh;
 
 const SSH_OUTPUT_LIMIT: usize = 64 << 20;
 const SSH_POLL_LIMIT: usize = 64 << 10;
+const SSH_ACK_WAIT: Duration = Duration::from_secs(20);
 const OUTPUT_LIMIT: usize = 4 << 20; // raw bytes per stream, retained from the beginning
 const CHUNK: usize = 8192;
 const RUN_LIMIT: usize = 8;
@@ -73,6 +74,7 @@ pub struct Update {
     pub status: Option<Status>,
     /// Cumulative for this run; stderr overflow does not count.
     pub stdout_truncated: bool,
+    pub ssh_commit_sent: bool,
 }
 
 #[derive(Default)]
@@ -132,6 +134,20 @@ impl Pending {
 struct Shared {
     pending: Mutex<Pending>,
     cancelled: AtomicBool,
+    commit: Mutex<SshCommit>,
+}
+
+#[derive(Default)]
+struct SshCommit {
+    authorized: Option<Instant>,
+    sent: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Stdin {
+    CloseAfterInput,
+    KeepOpen,
+    SshWrite,
 }
 
 struct Run {
@@ -183,7 +199,7 @@ pub fn start(
         let started = Instant::now();
         let shared = Arc::new(Shared {
             pending: Mutex::new(Pending { ssh: ssh.is_some(), ..Pending::default() }),
-            cancelled: AtomicBool::new(false),
+            ..Shared::default()
         });
         let state = Arc::clone(&shared);
         let worker = thread::Builder::new()
@@ -202,11 +218,23 @@ pub fn start(
     })
 }
 
-/// Request cancellation; the terminal update is available only after cleanup.
+/// Request cancellation before commit dispatch; the terminal update arrives after cleanup.
 pub fn cancel(id: u32) {
     PROGRAMS.with(|programs| {
         if let Some(run) = programs.borrow().runs.get(&id) {
-            run.shared.cancelled.store(true, Ordering::Relaxed);
+            let commit = run.shared.commit.lock().unwrap();
+            if !commit.sent {
+                run.shared.cancelled.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+/// Permit one SSH publication marker, after the editor has validated readiness.
+pub fn authorize_ssh_commit(id: u32) {
+    PROGRAMS.with(|programs| {
+        if let Some(run) = programs.borrow().runs.get(&id) {
+            run.shared.commit.lock().unwrap().authorized.get_or_insert_with(Instant::now);
         }
     });
 }
@@ -241,6 +269,7 @@ pub fn poll(id: u32, raw_stdout: bool) -> Option<Update> {
         let done = status.is_some();
         let stdout_truncated = pending.stdout_truncated;
         drop(pending);
+        let ssh_commit_sent = done && run.shared.commit.lock().unwrap().sent;
         if done {
             let _ = programs.runs.remove(&id).unwrap().worker.join();
         }
@@ -252,6 +281,7 @@ pub fn poll(id: u32, raw_stdout: bool) -> Option<Update> {
             stderr,
             status,
             stdout_truncated,
+            ssh_commit_sent,
         })
     })
 }
@@ -279,10 +309,12 @@ fn run(
     let len = input.as_ref().map_or(0, |input| input.len);
     let input = Upload { chunks: input.as_ref().map_or(&[], |input| input.chunks.as_slice()), pos: 0 };
     if let Some(generation) = ssh {
-        let keep_stdin = args.len() == 3 && args[2] == "keep-stdin";
-        if keep_stdin {
-            args.pop();
-        }
+        let stdin = match args.get(2).map(OsString::as_os_str) {
+            Some(mode) if mode == "keep-stdin" => Stdin::KeepOpen,
+            Some(mode) if mode == "ssh-write" => Stdin::SshWrite,
+            _ => Stdin::CloseAfterInput,
+        };
+        if !matches!(stdin, Stdin::CloseAfterInput) { args.remove(2); }
         let [port, script]: [OsString; 2] = match args.try_into() {
             Ok(args) => args,
             Err(_) => return Status::Error(io::Error::new(
@@ -297,7 +329,7 @@ fn run(
         let status = match remaining() {
             Ok(_) => run_command(
                 remote_ssh::command(program, &port, script, len, generation),
-                input, keep_stdin, &remaining, &state.pending,
+                input, stdin, &remaining, state,
             ),
             Err(status) => status,
         };
@@ -313,16 +345,16 @@ fn run(
             command.args(args);
             command
         });
-        run_command(command, input, false, &remaining, &state.pending)
+        run_command(command, input, Stdin::CloseAfterInput, &remaining, state)
     }
 }
 
 fn run_command(
     command: io::Result<Command>,
     mut input: Upload<'_>,
-    keep_stdin: bool,
+    stdin: Stdin,
     remaining: &impl Fn() -> Result<Duration, Status>,
-    pending: &Mutex<Pending>,
+    state: &Shared,
 ) -> Status {
     let spawn_error = |err: io::Error| {
         if err.kind() == io::ErrorKind::NotFound {
@@ -333,7 +365,7 @@ fn run_command(
     };
     let spawn = || {
         let mut command = command.map_err(spawn_error)?;
-        let pipes = Pipes::new(&mut command, !input.chunks.is_empty(), keep_stdin).map_err(Status::Error)?;
+        let pipes = Pipes::new(&mut command, !input.chunks.is_empty(), stdin).map_err(Status::Error)?;
         remaining()?;
         let (child, group) = platform::spawn(&mut command).map_err(spawn_error)?;
         // `command` drops here, including its copies of the child's pipe ends.
@@ -344,7 +376,7 @@ fn run_command(
         Err(status) => return remaining().err().unwrap_or(status),
     };
     let mut buf = [0; CHUNK];
-    let outcome = pipes.drive(&mut child, &mut input, remaining, pending, &mut buf);
+    let outcome = pipes.drive(&mut child, &mut input, remaining, state, &mut buf);
     drop(pipes.stdin.take());
     let status = match outcome {
         Ok(status) => Status::Exited(status.code()),
@@ -359,7 +391,7 @@ fn run_command(
     // Drain queued bytes, never wait for EOF. Bound the final pass in case a
     // descendant is still writing, while letting each pipe empty its kernel buffer.
     for _ in 0..(1 << 20) / CHUNK {
-        match pipes.drain(pending, &mut buf) {
+        match pipes.drain(&state.pending, &mut buf) {
             Ok(true) => (),
             Err(err) if matches!(status, Status::Exited(_)) => return Status::Error(err),
             _ => break,
@@ -370,13 +402,13 @@ fn run_command(
 
 struct Pipes {
     stdin: Option<PipeWriter>,
-    keep_stdin: bool,
+    stdin_mode: Stdin,
     output: [Option<PipeReader>; 2],
 }
 
 impl Pipes {
-    fn new(command: &mut Command, input: bool, keep_stdin: bool) -> io::Result<Self> {
-        let stdin = if input || keep_stdin {
+    fn new(command: &mut Command, input: bool, stdin_mode: Stdin) -> io::Result<Self> {
+        let stdin = if input || !matches!(stdin_mode, Stdin::CloseAfterInput) {
             let (rx, tx) = io::pipe()?;
             platform::prepare_writer(&tx)?;
             command.stdin(Stdio::from(rx));
@@ -390,7 +422,7 @@ impl Pipes {
         platform::prepare_reader(&stdout)?;
         platform::prepare_reader(&stderr)?;
         command.stdout(Stdio::from(out)).stderr(Stdio::from(err));
-        Ok(Self { stdin, keep_stdin, output: [Some(stdout), Some(stderr)] })
+        Ok(Self { stdin, stdin_mode, output: [Some(stdout), Some(stderr)] })
     }
 
     fn drain(&mut self, pending: &Mutex<Pending>, buf: &mut [u8]) -> io::Result<bool> {
@@ -416,30 +448,61 @@ impl Pipes {
         child: &mut Child,
         input: &mut Upload<'_>,
         remaining: impl Fn() -> Result<Duration, Status>,
-        pending: &Mutex<Pending>,
+        state: &Shared,
         buf: &mut [u8],
     ) -> Result<ExitStatus, Status> {
+        let mut ack_deadline: Option<Instant> = None;
         loop {
-            let time = remaining()?;
+            let mut time = remaining()?;
+            if let Some(deadline) = ack_deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(Status::Timeout);
+                }
+                time = time.min(left);
+            }
             if let Some(status) = child.try_wait().map_err(Status::Error)? {
                 return Ok(status);
             }
-            let mut progress = self.drain(pending, buf).map_err(Status::Error)?;
-            // SSH cancellable queries hold stdin open without sending any bytes.
-            if !input.chunks.is_empty() {
-                if let Some(pipe) = self.stdin.as_mut() {
+            let mut progress = self.drain(&state.pending, buf).map_err(Status::Error)?;
+            if let Some(pipe) = self.stdin.as_mut() {
+                if !input.chunks.is_empty() {
                     let bytes = input.current();
                     match pipe.write(&bytes[..bytes.len().min(CHUNK / 2)]) {
                         Ok(n) => {
                             progress |= n != 0;
                             input.advance(n);
-                            if input.chunks.is_empty() && !self.keep_stdin {
-                                self.stdin = None; // end of input
+                            if input.chunks.is_empty() && matches!(self.stdin_mode, Stdin::CloseAfterInput) {
+                                self.stdin = None;
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => self.stdin = None,
                         Err(e) if would_wait(&e) => (),
                         Err(e) => return Err(Status::Error(e)),
+                    }
+                } else if matches!(self.stdin_mode, Stdin::SshWrite) {
+                    // Order cancellation and the single nonblocking write under the same lock.
+                    // Once accepted by the SSH child's pipe, the byte may reach the remote helper
+                    // even if the channel later fails. Keep waiting for its acknowledgement.
+                    let mut commit = state.commit.lock().unwrap();
+                    if let Some(authorized) = commit.authorized {
+                        let deadline = authorized + SSH_ACK_WAIT;
+                        if Instant::now() >= deadline {
+                            return Err(Status::Timeout);
+                        }
+                        remaining()?;
+                        match pipe.write(b"!") {
+                            Ok(1) => {
+                                commit.sent = true;
+                                ack_deadline = Some(deadline);
+                                self.stdin = None;
+                                progress = true;
+                            }
+                            Ok(_) => (),
+                            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => self.stdin = None,
+                            Err(e) if would_wait(&e) => (),
+                            Err(e) => return Err(Status::Error(e)),
+                        }
                     }
                 }
             }
@@ -753,7 +816,7 @@ mod tests {
     #[test]
     fn query_stdin_stays_open_until_cancellation() {
         for keep_stdin in [false, true] {
-            let mut pending = Mutex::new(Pending::default());
+            let mut state = Shared::default();
             let ready = std::cell::Cell::new(None::<Instant>);
             let deadline = Instant::now() + Duration::from_secs(5);
             let remaining = || {
@@ -761,7 +824,7 @@ mod tests {
                 if now >= deadline {
                     return Err(Status::Timeout);
                 }
-                if keep_stdin && pending.lock().unwrap().output[0].starts_with(b"ready") {
+                if keep_stdin && state.pending.lock().unwrap().output[0].starts_with(b"ready") {
                     let ready_at = ready.get().unwrap_or_else(|| {
                         ready.set(Some(now));
                         now
@@ -776,8 +839,9 @@ mod tests {
                 command.args(["-c", "printf ready; read -r line; printf eof"]);
                 command
             });
-            let status = run_command(command, Upload::default(), keep_stdin, &remaining, &pending);
-            let stdout = &pending.get_mut().unwrap().output[0];
+            let mode = if keep_stdin { Stdin::KeepOpen } else { Stdin::CloseAfterInput };
+            let status = run_command(command, Upload::default(), mode, &remaining, &state);
+            let stdout = &state.pending.get_mut().unwrap().output[0];
             if keep_stdin {
                 assert!(matches!(status, Status::Cancelled));
                 assert!(stdout.starts_with(b"ready"));

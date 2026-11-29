@@ -1696,8 +1696,9 @@ interface EdApi {
   setLeaderKey(name: string): string;
   fileLabel(name: string): string;
   visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
-  /* Native local reads don't park interactive commands; other hosts retain their ordinary visit semantics. */
+  /* Open without holding the interactive command loop. */
   visitInBackground(name: string): EdBuffer | null | Promise<EdBuffer | null | false>;
+  beginFileVisit(display: boolean, background: boolean): { origin: EdBuffer | undefined; current(): boolean };
   servedName(id: string): string;
   symProp(sym: SchemeValue, name: string): SchemeValue;
   adviceOf(name: string): { how: string; fn: SchemeValue; name: string | null | undefined }[];
@@ -1740,7 +1741,7 @@ interface EdSyncApi {
   calls: Map<unknown, unknown>;
   start(opts?: { transport?: () => EdTransport; device?: string; cid?: string }): void;
   open(id: string, opts?: { create?: boolean; boundedBytes?: number }): Promise<EdBuffer | null>;
-  visit(id: string, display?: boolean): EdBuffer | Promise<EdBuffer | false>;
+  visit(id: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | false>;
   close(id: string): unknown;
   shutdown(): void;
   call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown }): Promise<EdServerReply>;
@@ -1794,7 +1795,7 @@ interface EdRemoteHit { name: string; line: number; col: number; text: string }
 interface EdRemoteFiles {
   isPath(path: string | null): path is `/ssh:${string}`;
   parent(path: string): string;
-  visit(path: string, display?: boolean): Promise<EdBuffer>;
+  visit(path: string, display?: boolean, background?: boolean): Promise<EdBuffer> | null;
   openForLayout?(path: string, maxBytes: number): Promise<{ buffer: EdBuffer | null; bytes: number }>;
   save(b: EdBuffer, path: string): Promise<boolean>;
   revert(b: EdBuffer, coding?: EdFileCoding): Promise<boolean>;
@@ -1862,6 +1863,7 @@ interface EdProgramResult {
   stderrInvalidUtf8?: boolean;
   stdoutChunks?: string[];
   stdoutBytes?: number;
+  sshCommitSent?: boolean;
   code?: number;
   stdout: string;
   stderr: string;
@@ -2356,6 +2358,7 @@ interface EdNatives {
   programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number): number;
   programPoll(id: number, rawStdout?: boolean): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status']; stdoutBytes: number }) | null;
   programCancel(id: number): void;
+  sshCommitAuthorize(id: number): void;
   sshInputCreate(): number;
   sshInputAppend(id: number, chunk: string | Uint8Array): void;
   sshInputDrop(id: number): void;
@@ -2408,7 +2411,8 @@ interface EdNativeLoop {
 interface EdNativeHostModule {
   createHost(opts?: { storage?: EdHostStorage; dark?: boolean }): EdHost;
   runSsh(dest: string, port: string, command: string, input: number | null, generation: number,
-    onOutput: (stdout: string) => void, onCancel: (cancel: () => void) => void, keepInput: boolean, rawStdout?: boolean): Promise<EdProgramResult>;
+    onOutput: (stdout: string) => void, register: (cancel: () => void, authorizeCommit?: () => void) => void,
+    keepInput: boolean, rawStdout?: boolean, stagedWrite?: boolean): Promise<EdProgramResult>;
   resolve(name: string): string;
   truename(name: string): string;
   label(p: string): string;

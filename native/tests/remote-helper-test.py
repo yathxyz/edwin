@@ -1,10 +1,12 @@
 """Fault-injection regressions for the Python sent over SSH, on a local temporary filesystem."""
 from contextlib import nullcontext
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import select
 import stat
 import struct
 import subprocess
@@ -25,6 +27,8 @@ class RemoteHelper(unittest.TestCase):
         self.helper = dict(__name__='fixture')
         exec(compile(source, 'remote-helper', 'exec'), self.helper)
         self.helper['upload'] = lambda f: f.write(b'new')
+        self.helper['check_write_channel'] = lambda timeout=0: None
+        self.helper['authorize_write'] = lambda: None
         self.path = self.root / 'data'
 
     def version(self):
@@ -32,6 +36,66 @@ class RemoteHelper(unittest.TestCase):
 
     def save(self, expected=None, backup=False, path=None):
         return self.helper['replace'](str(self.path if path is None else path), expected, backup)
+
+    def write_process(self, wait_seconds=4):
+        code = "__name__ = 'test'\n" + source + f"\nWRITE_WAIT_SECONDS = {wait_seconds}\nmain_args()\nmain()\n"
+        args = json.dumps(['test', 'write', str(self.path), self.version(), True])
+        return subprocess.Popen([sys.executable, '-c', code, args, '3'],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_staged_upload_waits_for_commit_and_rejects_extra_bytes(self):
+        backup = self.root / 'data~'
+        for marker in (b'', b'!extra', b'!'):
+            with self.subTest(marker=marker), self.write_process() as proc:
+                proc.stdin.write(b'new')
+                proc.stdin.flush()
+                self.assertTrue(select.select([proc.stdout], [], [], 4)[0])
+                self.assertEqual(json.loads(proc.stdout.readline()), ['test', 'write', {'ready': True}])
+                self.assertFalse(backup.exists())
+                self.assertFalse(self.path.exists())
+                proc.stdin.write(marker)
+                proc.stdin.close()
+                result = proc.wait(timeout=4)
+                if marker == b'!':
+                    self.assertEqual(result, 0, proc.stderr.read())
+                    self.assertEqual(json.loads(proc.stdout.readline()), ['test', 'write', {'token': self.version()}])
+                    self.assertEqual(self.path.read_bytes(), b'new')
+                else:
+                    self.assertNotEqual(result, 0)
+                    self.assertIn(b'closed before commit' if not marker else b'Unexpected data', proc.stderr.read())
+                    self.assertFalse(self.path.exists())
+                self.assertEqual(list(self.root.glob('.edwin-*')), [])
+
+    def test_awaiting_commit_does_not_allow_a_racing_writer_to_be_overwritten(self):
+        self.path.write_bytes(b'old')
+        with self.write_process() as proc:
+            proc.stdin.write(b'new')
+            proc.stdin.flush()
+            self.assertTrue(select.select([proc.stdout], [], [], 4)[0])
+            self.assertEqual(json.loads(proc.stdout.readline())[2], {'ready': True})
+            self.path.write_bytes(b'other writer')
+            proc.stdin.write(b'!')
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=4), 0, proc.stderr.read())
+            self.assertEqual(json.loads(proc.stdout.readline())[2], {'conflict': self.version()})
+        self.assertEqual(self.path.read_bytes(), b'other writer')
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_held_lock_times_out_without_authorizing_publication(self):
+        self.path.write_bytes(b'old')
+        lock = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.write_process(0.1) as proc:
+                proc.stdin.write(b'new')
+                proc.stdin.flush()
+                self.assertNotEqual(proc.wait(timeout=4), 0)
+                self.assertEqual(proc.stdout.read(), b'')
+                self.assertIn(b'SSH write lock timed out', proc.stderr.read())
+        finally:
+            os.close(lock)
+        self.assertEqual(self.path.read_bytes(), b'old')
+        self.assertEqual(list(self.root.iterdir()), [self.path])
 
     def test_1_missing_component_is_not_normalized_away(self):
         self.path.write_bytes(b'old')
@@ -153,6 +217,20 @@ class RemoteHelper(unittest.TestCase):
         with patch.object(os, 'fsync', observe):
             self.save(self.version(), True)
         self.assertEqual(dirsyncs, [(b'old', b'old'), (b'new', b'old')])
+
+    def test_backup_publication_does_not_hide_a_later_revision(self):
+        self.path.write_bytes(b'old')
+        revision = self.version()
+        publish = self.helper['publish_backup']
+
+        def race(staged, target):
+            publish(staged, target)
+            self.path.write_bytes(b'other writer')
+
+        with patch.dict(self.helper, publish_backup=race):
+            self.assertEqual(self.save(revision, True), {'conflict': self.version()})
+        self.assertEqual(self.path.read_bytes(), b'other writer')
+        self.assertEqual((self.root / 'data~').read_bytes(), b'old')
 
     def test_11_search_worker_is_reaped_on_disconnect_and_deadline(self):
         for disconnect in (True, False):

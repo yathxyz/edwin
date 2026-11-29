@@ -247,13 +247,105 @@ fn ssh_save_refuses_conflicts_and_retries_on_fresh_connections() {
 }
 
 #[test]
+fn ssh_detached_save_ack_cannot_retarget_the_buffer() {
+    let f = Fixture::new("ssh-save-retarget");
+    let disk = f.file("remote.txt");
+    let local = f.0.join("local.txt");
+    fs::write(&disk, "original\n").unwrap();
+    let hold_ack = f.0.join(".hold-write-ack");
+    fs::write(&hold_ack, "").unwrap();
+    let remote = f.name("fake", "remote.txt");
+    let mut t = f.start(&[&remote]);
+    t.ready().wait_for(0, b"original");
+    t.keys("A pending").esc();
+    t.keys(":(save-buffer)\r");
+    let pid = ssh_pid(&mut t, &f.0.join(".write-ack-pid"));
+    assert_eq!(read(&disk), "original pending\n");
+    let from = t.out.len();
+    t.keys("\x07");
+    t.wait_for(from, b"Quit");
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "C-g ended the SSH process");
+    ex(&mut t, "(define pending-save (car (background-jobs))) (job-status pending-save)", "running");
+    ex(&mut t, "(job-cancel! pending-save) (if (eq? (job-status pending-save) 'running) \"commit pending\" #f)", "commit pending");
+    t.keys("A newer").esc();
+    t.keys(&format!(":(write-file {:?})\r", local.to_str().unwrap()));
+    t.wait_until("newer revision saved locally", |_| {
+        (fs::read(&local).ok().as_deref() == Some(b"original pending newer\n")).then_some(())
+    });
+    let from = t.out.len();
+    fs::remove_file(hold_ack).unwrap();
+    t.wait_for(from, b"Wrote /ssh:fake:");
+    ex(&mut t, "(job-status pending-save)", "done");
+    ex(&mut t, &format!("(string=? (buffer-file-name) {:?})", local.to_str().unwrap()), "#t");
+    ex(&mut t, "(buffer-modified-p)", "#f");
+    assert_eq!(read(&local), "original pending newer\n");
+    assert_eq!(read(&disk), "original pending\n");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_cancelled_before_commit_leaves_no_write_or_backup() {
+    use std::os::fd::AsRawFd;
+
+    let f = Fixture::new("ssh-save-cancel");
+    let disk = f.file("locked.txt");
+    fs::write(&disk, "original\n").unwrap();
+    fs::write(f.0.join(".observe-write"), "").unwrap();
+    let dir = fs::File::open(f.file("")).unwrap();
+    // SAFETY: dir is the fixture directory, kept open until after cancellation.
+    assert_eq!(unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let mut t = f.start(&[&f.name("fake", "locked.txt")]);
+    t.ready().wait_for(0, b"original");
+    t.keys("A pending").esc();
+    t.keys(":(save-buffer)\r");
+    let pid = ssh_pid(&mut t, &f.0.join(".write-pid"));
+    let stage = t.wait_until("complete staged SSH payload", |_| {
+        fs::read_dir(f.file("")).ok()?.flatten().find_map(|e| {
+            let path = e.path();
+            (e.file_name().to_string_lossy().starts_with(".edwin-") &&
+                fs::read(path.join("data")).ok().as_deref() == Some(b"original pending\n".as_slice())).then_some(path)
+        })
+    });
+    let from = t.out.len();
+    t.keys("\x07");
+    t.wait_for(from, b"Quit");
+    check_detached_read_and_cancel(&mut t, pid);
+    t.wait_until("cancelled SSH staging directory to be removed while the lock is still held", |_| {
+        (!stage.exists()).then_some(())
+    });
+    drop(dir);
+    assert_eq!(read(&disk), "original\n");
+    assert!(!f.file("locked.txt~").exists());
+    ex(&mut t, "(buffer-modified-p)", "#t");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_lost_commit_ack_is_unknown_and_not_retried() {
+    let f = Fixture::new("ssh-save-lost-ack");
+    let disk = f.file("lost.txt");
+    fs::write(&disk, "original\n").unwrap();
+    fs::write(f.0.join(".lose-write-ack"), "").unwrap();
+    let mut t = f.start(&[&f.name("fake", "lost.txt")]);
+    t.ready().wait_for(0, b"original");
+    t.keys("A pending").esc();
+    ex(&mut t, "(save-buffer)", "SSH save outcome unknown");
+    assert_eq!(f.calls("write ").len(), 1);
+    assert_eq!(read(&disk), "original pending\n");
+    assert_eq!(read(f.file("lost.txt~")), "original\n");
+    ex(&mut t, "(buffer-modified-p)", "#t");
+    ex(&mut t, "(verify-visited-file-modtime)", "#f");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
 fn ssh_read_detaches_on_quit_and_idle_edits_leave_private_recovery() {
     let f = Fixture::new("ssh-cancel");
     fs::write(f.file("keep.txt"), "keep me\n").unwrap();
     let mut t = f.start(&[&f.name("fake", "keep.txt")]);
     t.ready().wait_for(0, b"keep me");
     let from = t.out.len();
-    t.keys(&format!(":e {}\r", f.name("fake", "slow.txt")));
+    t.keys(&format!(":(find-file {:?})\r", f.name("fake", "slow.txt")));
     let pid = ssh_pid(&mut t, &f.0.join(".slow-pid"));
     t.wait_for(from, b"Jobs 1");
     let from = t.out.len();
@@ -480,6 +572,27 @@ fn ssh_palette_previews_and_visits_an_unseen_project_file() {
     ex(&mut t, &format!("(string=? (buffer-file-name) {name:?})"), "#t");
     assert_eq!(f.calls("read "), f.calls("read some-user@fake "));
     assert_eq!(f.calls("read ").len(), 1);
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_palette_visit_does_not_hold_keys_or_replace_a_newer_window_choice() {
+    let f = Fixture::new("ssh-palette-detached");
+    fs::write(f.file("gated.txt"), "Remote gated contents\n").unwrap();
+    fs::write(f.0.join("origin.txt"), "Original window\n").unwrap();
+    fs::write(f.0.join("newer.txt"), "Newer selection\n").unwrap();
+    let root = f.name("fake", "");
+    let init = format!("(set! project-root {root:?})");
+    let mut t = f.start_palette("origin.txt", &init);
+    t.ready().keys_until("  f:gated.txt", b"Remote gated contents");
+    t.send_raw(b"\r");
+    ssh_pid(&mut t, &f.0.join(".gated-pid"));
+    ex(&mut t, "(define gated-read (car (background-jobs))) (job-status gated-read)", "running");
+    t.keys_until("A typed\x1b[27u", b"Original window typed");
+    t.keys_until(":e newer.txt\r", b"Newer selection");
+    t.keys(":(job-wait gated-read)\r");
+    fs::write(f.0.join(".gated-release"), "").unwrap();
+    ex(&mut t, r#"(if (and (get-buffer "gated.txt") (string=? (buffer-name) "newer.txt")) (string-append "still-" "newer") #f)"#, "still-newer");
     assert_eq!(t.keys(":q!\r").exit(), 0);
 }
 

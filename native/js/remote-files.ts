@@ -16,7 +16,7 @@ interface State {
   timer?: number; auto?: string; autoToken?: Version; autoJob?: EdJob<void>; saving?: boolean; mark?: string;
 }
 interface RemoteStat { token: Version; dir: boolean; identity?: string | null }
-interface RemoteWrite { token?: Version; conflict?: Version }
+type RemoteWrite = { token: string } | { conflict: Version };
 interface ReadHeader { token: Version; size: number }
 interface PreviewHeader { size: number; capped: boolean; found: boolean }
 function tick() {
@@ -56,6 +56,23 @@ function offline(a: Address) {
   Ed.scheduleRender();
 }
 
+function replyMeta(text: string, id: string, op: string): unknown {
+  if (!/^[\x20-\x7e]*$/.test(text)) return;
+  try {
+    const value = JSON.parse(text);
+    if (Array.isArray(value) && value.length === 3 && value[0] === id && value[1] === op)
+      return value[2];
+  } catch (e) { /* invalid reply */ }
+}
+const writeReady = (meta: unknown): meta is { ready: true } => !!meta && typeof meta === 'object' && 'ready' in meta &&
+  meta.ready === true && Object.keys(meta).length === 1;
+const writeConflict = (meta: unknown): meta is { conflict: Version } => !!meta && typeof meta === 'object' &&
+  'conflict' in meta && validToken(meta.conflict) && Object.keys(meta).length === 1;
+const writeToken = (meta: unknown): meta is { token: string } => !!meta && typeof meta === 'object' &&
+  'token' in meta && typeof meta.token === 'string' && Object.keys(meta).length === 1;
+
+const SSH_HEADER_LIMIT = 64 << 10;
+
 /* Serial per destination: otherwise two simultaneous first uses can both try to become master.
    Keep the queue behind the native child's reap, not behind the possibly abandoned editor wait. */
 function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[] = [], input: number | null = null,
@@ -63,62 +80,100 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
   const a = address(name), c = connection(a);
   const supervised = op === 'grep' || op === 'project-files';
   const raw = op === 'read' || op === 'preview';
+  const stagedWrite = op === 'write' || op === 'auto-save';
   let stop: (() => void) | undefined, lastProgress = -Infinity, received = 0;
   const run = async () => {
     ctx.throwIfCancelled();
     ctx.progress({ message: input === null ? 'Connecting over SSH' : 'Sending over SSH' });
     for (let attempt = 0;; attempt++) {
       const id = crypto.randomUUID(), cmd = helper + quote(JSON.stringify([id, op, a.path, ...args]));
+      let authorize: (() => void) | undefined;
+      let releaseCommit: (() => void) | undefined;
+      let prelude = '', sawPrelude = false, invalidPrelude = false;
       const r = await globalThis.EdNativeHost.runSsh(a.dest, a.port, cmd, input, c.generation, text => {
         if (!text || ctx.cancelled) return;
+        if (stagedWrite) {
+          if (sawPrelude) return;
+          const cut = text.indexOf('\n'), end = cut < 0 ? text.length : cut;
+          if (prelude.length + end <= SSH_HEADER_LIMIT) {
+            prelude += text.slice(0, end);
+            if (cut < 0) return;
+            sawPrelude = true;
+            const meta = replyMeta(prelude, id, op);
+            if (cut === text.length - 1 && writeConflict(meta) && op === 'write') return;
+            if (cut === text.length - 1 && writeReady(meta) && authorize) {
+              try { releaseCommit = ctx.beginCommit(); } catch (e) { if (L.isQuit(e)) return; throw e; }
+              authorize();
+              ctx.progress({ message: 'Committing SSH upload' });
+              return;
+            }
+          }
+          sawPrelude = invalidPrelude = true;
+          stop?.(); // Bad startup output must never authorize or strand a ready helper.
+          return;
+        }
         received += text.length;
         const now = performance.now();
         if (now - lastProgress >= 120) {
           lastProgress = now;
           ctx.progress({ count: received, message: `${Math.ceil(received / 1024)} ${raw ? 'KiB' : 'Ki chars'} received` });
         }
-      }, cancel => { stop = cancel; }, supervised, raw);
+      }, (cancel, commit) => { stop = cancel; authorize = commit; }, supervised, raw, stagedWrite);
       stop = undefined;
-      ctx.throwIfCancelled();
-      if (r.status === 'cancelled') return L.quit();
-      if (r.status === 'exited' && r.code === 255) {
+      if (!r.sshCommitSent) releaseCommit?.();
+      const disconnected = r.status === 'exited' && r.code === 255;
+      if (disconnected || r.status === 'timeout') {
         offline(a);
         c.generation = ++generation;
-        if (retry && attempt === 0 && !/Permission denied|Host key verification failed|Could not resolve/i.test(r.stderr)) continue;
-        return signal('file-error', `SSH ${a.dest} disconnected or could not connect (batch mode; check your SSH agent, keys and host configuration): ${r.stderr.trim() || 'exit 255'}`);
       }
-      if (r.status === 'timeout') {
-        offline(a);
-        c.generation = ++generation;
-        return signal('file-error', `SSH ${a.dest} timed out`);
+      const failed = r.status !== 'exited' || r.code !== 0;
+      const failure = failed ? r.stderr.trim() || r.error || (disconnected ? 'SSH disconnected' : r.status) : '';
+      const invalid = () => {
+        if (!r.sshCommitSent) return signal('file-error', 'Invalid SSH reply (unexpected shell startup output or incomplete transfer)');
+        const msg = `SSH save outcome unknown for ${printable(name)}; verify the file before retrying (${failed ? failure : 'invalid or missing acknowledgement'})`;
+        return signal('file-error', msg);
+      };
+      if (!r.sshCommitSent) {
+        ctx.throwIfCancelled();
+        if (invalidPrelude) return invalid();
+        if (r.status === 'cancelled') return L.quit();
+        if (disconnected) {
+          if (retry && attempt === 0 && !/Permission denied|Host key verification failed|Could not resolve/i.test(r.stderr)) continue;
+          return signal('file-error', `SSH ${a.dest} disconnected or could not connect (batch mode; check your SSH agent, keys and host configuration): ${r.stderr.trim() || 'exit 255'}`);
+        }
+        if (r.status === 'timeout') return signal('file-error', `SSH ${a.dest} timed out`);
+        if (failed) return signal('file-error', `SSH ${op} ${printable(name)}: ${failure}`);
       }
-      if (r.status !== 'exited' || r.code !== 0) return signal('file-error', `SSH ${op} ${printable(name)}: ${r.stderr.trim() || r.error || r.status}`);
-      if (r.stdoutTruncated) return signal('file-error', 'Remote output exceeds 64 MiB');
-      if (r.stdoutInvalidUtf8) return signal('file-error', `SSH ${op} returned non-UTF-8 text`);
+      if (r.stdoutTruncated) return r.sshCommitSent ? invalid() : signal('file-error', 'Remote output exceeds 64 MiB');
+      if (r.stdoutInvalidUtf8) return r.sshCommitSent ? invalid() : signal('file-error', `SSH ${op} returned non-UTF-8 text`);
       const chunks = r.stdoutChunks ?? [];
-      const invalid = () => signal('file-error', 'Invalid SSH reply (unexpected shell startup output or incomplete transfer)');
-      const limit = op === 'list' || supervised ? 64 << 20 : 64 << 10;
-      let header = '', i = 0;
-      while (i < chunks.length) {
-        const chunk = chunks[i], cut = chunk.indexOf('\n');
-        const end = cut < 0 ? chunk.length : cut;
-        if (header.length + end > limit) return invalid();
-        header += chunk.slice(0, end);
-        if (cut < 0) { i++; continue; }
-        chunks[i] = chunk.slice(cut + 1);
-        break;
+      const limit = op === 'list' || supervised ? 64 << 20 : SSH_HEADER_LIMIT;
+      let i = 0, bytes = r.stdoutBytes!;
+      const nextEnvelope = () => {
+        let header = '';
+        while (i < chunks.length) {
+          const chunk = chunks[i], cut = chunk.indexOf('\n');
+          const end = cut < 0 ? chunk.length : cut;
+          if (header.length + end > limit) return;
+          header += chunk.slice(0, end);
+          if (cut < 0) { i++; continue; }
+          chunks[i] = chunk.slice(cut + 1);
+          bytes -= header.length + 1; // Python JSON headers are ASCII
+          return replyMeta(header, id, op);
+        }
+      };
+      let meta = nextEnvelope();
+      if (r.sshCommitSent) {
+        if (!writeReady(meta)) return invalid();
+        meta = nextEnvelope();
       }
-      if (i === chunks.length) return invalid();
-      let envelope: unknown;
-      try { envelope = JSON.parse(header); } catch (e) { return invalid(); }
-      if (!Array.isArray(envelope) || envelope.length !== 3 || envelope[0] !== id || envelope[1] !== op) return invalid();
-      const meta = envelope[2] as T, bytes = r.stdoutBytes! - header.length - 1; // Python JSON header is ASCII
-      if (!/^[\x20-\x7e]*$/.test(header)) return invalid();
+      if (meta === undefined) return invalid();
       if (!raw) {
         if (bytes !== 0) return invalid();
-        return { meta };
+        if (stagedWrite && !(writeConflict(meta) ? op === 'write' : r.sshCommitSent && writeToken(meta))) return invalid();
+        return { meta: meta as T };
       }
-      const h = envelope[2] as ReadHeader | PreviewHeader;
+      const h = meta as ReadHeader | PreviewHeader;
       if (!h || !Number.isSafeInteger(h.size) || h.size < 0 || bytes !== h.size) return invalid();
       if (op === 'read') {
         if (!('token' in h) || !validToken(h.token) || (h.token === null && bytes !== 0)) return invalid();
@@ -137,7 +192,7 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
         chunks[i] = '';
       }
       if (at !== bytes) return invalid();
-      return { meta, data };
+      return { meta: meta as T, data };
     }
   };
   const pending = c.tail.then(run);
@@ -199,27 +254,35 @@ function use(b: EdBuffer, name: string, { token, coding }: { token: Version; cod
   states.set(b, s);
   return s;
 }
-async function open(name: string, display: boolean, maxBytes?: number) {
-  const w = E.sel;
-  const existing = E.buffers.find(b => b.file === name && states.has(b));
-  if (existing) {
-    if (display) { Ed.setWindowBuffer(existing); const notice = Ed.fileNotice(existing); if (notice) Ed.message(notice); }
-    H.visited?.(existing, name, false);
-    return { buffer: existing, bytes: 0 };
-  }
+async function open(name: string, display: boolean, maxBytes?: number, background = false) {
+  const destination = Ed.beginFileVisit(display, background);
+  const existing = () => E.buffers.find(b => b.file === name && states.has(b));
+  const useExisting = (b: EdBuffer) => {
+    if (destination.current()) { Ed.setWindowBuffer(b); const notice = Ed.fileNotice(b); if (notice) Ed.message(notice); }
+    H.visited?.(b, name, false);
+    return { buffer: b, bytes: 0 };
+  };
+  const before = existing();
+  if (before) return useExisting(before);
   if (maxBytes === 0) return signal('file-error', 'layout file read budget exhausted');
-  const job = remoteJob(`Reading ${printable(name)}`, parent(name), true, ctx => read(ctx, name, maxBytes));
-  const r = await Ed.jobs.wait(job);
+  const job = remoteJob(`Reading ${printable(name)}`, parent(name), !background, ctx => read(ctx, name, maxBytes));
+  const r = await (background ? job.promise : Ed.jobs.wait(job));
   if (maxBytes !== undefined && r.token === null) return { buffer: null, bytes: 0 };
+  const opened = existing();
+  if (opened) return useExisting(opened);
+  const show = destination.current();
   const label = printable(address(name).path.split('/').pop() || name);
   const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
   b.pt = 0; b.file = name; b.mode = Ed.modeFor(name); Ed.installDiskFile(b, r.file);
   use(b, name, r);
   H.visited?.(b, name, true);
-  if (display && (!w || Ed.windowList().includes(w))) Ed.setWindowBuffer(b, w);
-  if (display && r.token === null) Ed.message('(New remote file)');
+  if (show) {
+    Ed.setWindowBuffer(b);
+    if (r.token === null) Ed.message('(New remote file)');
+    if (background) Ed.runHookSafely('window-configuration-change-hook', []);
+  }
   const notice = Ed.fileNotice(b);
-  if (notice) { if (display) Ed.message(notice); }
+  if (notice) { if (show) Ed.message(notice); }
   else {
     const prev = E.current; E.current = b;
     try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = prev; }
@@ -249,8 +312,7 @@ function armAutoSave(b: EdBuffer, s: State) {
       let input: number | undefined;
       try {
         input = await prepare(ctx, b, 0, b.rope.length, b.fileFormat);
-        const { meta } = await request<RemoteWrite>(ctx, path, 'auto-save', [s.autoToken ?? null], input);
-        if (typeof meta?.token !== 'string') return signal('file-error', 'Missing SSH recovery confirmation');
+        const { meta } = await request<{ token: string }>(ctx, path, 'auto-save', [s.autoToken ?? null], input);
         s.autoToken = meta.token;
       } finally { if (input !== undefined) N.sshInputDrop(input); }
     });
@@ -294,13 +356,10 @@ async function upload(name: string, b: EdBuffer, from: number, to: number, forma
             input = await prepare(ctx, b, from, to, format);
           }
           const { meta } = await request<RemoteWrite>(ctx, name, 'write', [expected, backup], input, true);
-          if (!meta || typeof meta !== 'object') return signal('file-error', 'Invalid SSH save confirmation');
           if ('conflict' in meta) {
-            if (!validToken(meta.conflict) || 'token' in meta) return signal('file-error', 'Invalid SSH save conflict reply');
             if (same) same.mark = 'SSH file changed';
             return { conflict: meta.conflict };
           }
-          if (typeof meta.token !== 'string') return signal('file-error', 'Missing remote save confirmation; buffer not marked saved');
           await saved(ctx, meta.token);
           return null;
         })();
@@ -325,19 +384,28 @@ async function upload(name: string, b: EdBuffer, from: number, to: number, forma
 }
 async function save(b: EdBuffer, name: string) {
   if (b.fileFormat?.binary) return signal('buffer-read-only', b);
-  const old = states.get(b), same = old?.name === name ? old : undefined;
+  const original = b.file, observed = states.get(b);
+  const old = observed?.name === original ? observed : undefined, same = old?.name === name ? old : undefined;
   if (old?.saving) return signal('file-error', 'This remote buffer is already saving');
   if (old) old.saving = true;
   const ver = b.ver, format = b.fileFormat, backup = L.truthy(L.get('make-backup-files')) && !same?.backedUp;
   return upload(name, b, 0, b.rope.length, format, same?.token ?? null, backup, old, same, async (ctx, token) => {
-    if (!E.buffers.includes(b)) return;
+    // An acknowledgement belongs to the visit that started the save, not whatever
+    // the buffer is visiting now. Text/coding edits alone do not change that visit.
+    if (same) {
+      same.token = token; same.backedUp ||= backup; same.mark = undefined;
+      same.readCoding = undefined;
+    }
+    if (!E.buffers.includes(b) || b.file !== original || states.get(b) !== observed) {
+      Ed.message(`Wrote ${printable(name)}`);
+      return;
+    }
     const s = same || use(b, name, { token });
-    s.token = token; s.backedUp ||= backup; s.mark = undefined; b.file = name;
-    s.readCoding = undefined;
+    s.backedUp ||= backup; b.file = name;
     if (b.ver === ver && b.fileFormat === format) { Ed.markSaved(b); b.fileCodingVersion = undefined; }
     else armAutoSave(b, s);
     H.wrote?.(b, name);
-    if (!b.modified || s !== old) await removeRecovery(ctx, old);
+    if (!ctx.cancelled && (!b.modified || s !== old)) await removeRecovery(ctx, old);
     Ed.message(`Wrote ${printable(name)}`);
   });
 }
@@ -363,7 +431,14 @@ function sameHost(src: string, dst: string) {
 function transfer(op: string, src: string, dst: string) { return describe(src, op, [sameHost(src, dst)]); }
 const fs: EdRemoteFiles = {
   isPath, parent, save, revert,
-  async visit(name, display = true) { return (await open(name, display)).buffer!; },
+  visit(name, display = true, background = false) {
+    const opened = open(name, display, undefined, background);
+    if (!background) return opened.then(r => r.buffer!);
+    void opened.then(Ed.scheduleRender, e => {
+      if (!(e instanceof L.SchemeError && e.kind === 'job-cancelled')) { Ed.reportError(e); Ed.scheduleRender(); }
+    });
+    return null;
+  },
   openForLayout: (name, maxBytes) => open(name, false, maxBytes),
   async list(dir, background, register) {
     if (dir === null) return signal('file-error', 'No SSH directory given');

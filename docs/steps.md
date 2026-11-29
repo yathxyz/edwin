@@ -950,8 +950,9 @@ markdown). `server/babel.mts` reads and writes block text; `scm/babel.scm` is th
   variables; a non-zero status is a failed result ending in `[exit N]`. `babel-define-executor` adds languages
   (the slot H1k's kernels would use).
 - **Tangle** plans its source blocks on a worker, then writes through the shared buffer of each file:
-  the text is replaced as one batch and saved, so the authority's write rules apply and open frames
-  see the new text. `C-g` leaves the job running; explicit cancellation stops before the next file.
+  the text is replaced as one batch. Canonical targets serialize; if a later edit changes
+  the replacement version before save admission, the tangle reports a conflict instead of
+  saving that edit. `C-g` leaves the job running; explicit cancellation stops before the next file.
   `tangle=yes` names the file after the note (`.scm`, `.sh`, …). Noweb `<<name>>` repeats the reference's
   line prefix and joins every block whose id or `noweb-ref` is `name`; a cycle or a missing name is an error.
 - **Agents** run notes with `wb eval '(babel-run "notes/x.md")'` (or `(babel-run FILE ID)` for one block);

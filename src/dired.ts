@@ -68,7 +68,7 @@ async function rpc(cmd: string, a: Record<string, unknown>): Promise<unknown> {
 const SERVED: DiredFs = {
   list: dir => rpc('fs-list', dir === null ? {} : { dir }) as Promise<DiredListing>,
   resolve: p => (rpc('fs-stat', { path: p }) as Promise<{ id: string | null; entry: DiredEntry | null }>).then(r => ({ dir: !!r.entry && isDirEntry(r.entry), name: r.id ?? p })),
-  visit: id => Ed.sync.visit(id),
+  visit: (id, display, background) => Ed.sync.visit(id, display, background),
   removeAt: (dir, identity, name, recursive) => rpc('fs-delete', { dir, identity, name, recursive }) as Promise<EdDiredDeletion>,
   rename: (src, dst) => rpc('rename-file', { src, dst }),
   copy: (src, dst) => rpc('fs-copy', { src, dst }),

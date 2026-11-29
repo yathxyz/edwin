@@ -237,6 +237,11 @@ function leaveTerminal() {
 function finish(code: number, why?: string) {
   if (exiting) return;
   exiting = true;
+  const commits = Ed.jobs.list().filter(job => job.committing);
+  if (commits.length) {
+    const warning = `${NAME}: quit before reporting the outcome of ${commits.map(job => job.name.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ')).join(', ')}; verify before retrying`;
+    why = why ? `${why}\n${warning}` : warning;
+  }
   if (why) { console.error(why); if (!windows) N.eprint(why + '\n'); }
   leaveTerminal();
   if (!gui) N.ttyClose();   // Flush the leave string, then restore termios and close /dev/tty.
@@ -441,7 +446,7 @@ async function start() {
     };
     Ed.hooks.visit = (name, display = true, background = false) => {
       const id = servedFileId(name);
-      return id === null ? Ed.openLocalFile(name, display, undefined, background) : served!(id, display);
+      return id === null ? Ed.openLocalFile(name, display, undefined, background) : served!(id, display, background);
     };
     Ed.hooks.servedFileId = servedFileId;
     /* Dired likewise: the notes directory and what is under it are listed and changed by edwind. */

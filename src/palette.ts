@@ -56,15 +56,19 @@ async function treeProjectFiles(root: string, files: EdHostFiles, ctx: EdJobCont
 
 async function servedProjectFiles(root: string | null, ctx: EdJobContext, publish: (names: string[], count: number) => void) {
   const dirs = [root?.replace(/\/+$/, '') || (root ? '/' : null)];
-  let count = 0, skipped = 0;
+  let count = 0, skippedNames = 0, skippedDirs = 0;
   for (let i = 0; i < dirs.length && count < PROJECT_LIMIT; i++) {
     ctx.throwIfCancelled();
     const dir = dirs[i], prefix = dir?.replace(/\/?$/, '/') ?? '';
     const { error, value } = await Ed.sync.call({ cmd: 'fs-list', args: [dir ? { dir } : {}] });
     ctx.throwIfCancelled();
-    if (error || !value || typeof value !== 'object' || !('entries' in value) || !Array.isArray(value.entries)) continue;
+    if (error || !value || typeof value !== 'object' || !('entries' in value) || !Array.isArray(value.entries)) {
+      if (i === 0) throw new L.SchemeError('file-error', `Cannot list project ${dir ?? 'root'}: ${error?.report || error?.condition || 'invalid directory listing'}`, []);
+      skippedDirs++;
+      continue;
+    }
     const batch: string[] = [];
-    if ('skippedNames' in value && typeof value.skippedNames === 'number') skipped += value.skippedNames;
+    if ('skippedNames' in value && typeof value.skippedNames === 'number') skippedNames += value.skippedNames;
     for (const e of value.entries) {
       if (!e || typeof e.name !== 'string' || e.name.startsWith('.')) continue;
       const name = prefix + e.name;
@@ -76,7 +80,7 @@ async function servedProjectFiles(root: string | null, ctx: EdJobContext, publis
     }
     if (batch.length) publish(batch, count);
   }
-  return skipped;
+  return { skippedNames, skippedDirs };
 }
 
 const live = (buffer: EdBuffer): Preview => ({ buffer, point: buffer.pt, start: buffer.lastStart || 0 });
@@ -321,7 +325,7 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
       refreshTimer = setTimeout(() => { refreshTimer = undefined; flushFiles(); }, 40);
     }
     if (!active()) return;
-    let skipped = 0;
+    let skippedNames = 0, skippedDirs = 0;
     if (remote && remoteRoot) {
       const names = await remote.projectFiles(remoteRoot, ctx.onCancel);
       publish(names, names.length);
@@ -332,14 +336,18 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     } else {
       const saved = Stack.projectFiles(root);
       publish(saved, saved.length);
-      if (!files && Ed.sync?.started) skipped = await servedProjectFiles(root, ctx, publish);
+      if (!files && Ed.sync?.started) ({ skippedNames, skippedDirs } = await servedProjectFiles(root, ctx, publish));
     }
     ctx.throwIfCancelled();
     clearTimeout(refreshTimer);
     refreshTimer = undefined;
     flushFiles();
-    if (skipped && active()) Ed.withFrame(frame, () => {
-      const notice = `Skipped ${skipped} ${skipped === 1 ? 'name' : 'names'} that edwind cannot address as UTF-8`;
+    if ((skippedNames || skippedDirs) && active()) Ed.withFrame(frame, () => {
+      const parts = [];
+      if (skippedNames) parts.push(`${skippedNames} ${skippedNames === 1 ? 'name' : 'names'} that edwind cannot address as UTF-8`);
+      if (skippedDirs) parts.push(`${skippedDirs} unreadable ${skippedDirs === 1 ? 'directory' : 'directories'}`);
+      const notice = `${skippedDirs ? 'Partial project inventory: skipped' : 'Skipped'} ${parts.join(' and ')}`;
+      ctx.progress({ ...projectJob?.progress, message: notice });
       Ed.message(notice); E.miniFlash = ` [${notice}]`; Ed.scheduleRender();
     });
   });

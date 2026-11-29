@@ -823,7 +823,7 @@ function sameFile(file: string) {
 }
 function visit(name: string, display = true, background = false) {
   const remote = Ed.hooks.remoteFiles;
-  if (remote?.isPath(name)) return remote.visit(name, display);
+  if (remote?.isPath(name)) return remote.visit(name, display, background);
   /* In served mode files are edwind's buffers: the protocol client opens the replica (sync.ts). */
   return Ed.hooks.visit ? Ed.hooks.visit(name, display, background) : visitLocal(name, display, undefined, background);
 }
@@ -831,14 +831,22 @@ function findLocalFile(name: string) {
   const file = fileOf(name);
   return E.buffers.find(b => !b.shared && b.file === file) || sameFile(file);
 }
-const localVisits = new WeakMap<EdWindow, object>();
+const visits = new WeakMap<EdWindow, object>();
+Ed.beginFileVisit = (display, background) => {
+  const window = display ? E.sel : null, frame = E.frame, origin = window?.buffer;
+  const token = {};
+  if (window) visits.set(window, token);
+  return {
+    origin,
+    current: () => display && E.frame === frame && E.sel === window && (!background || !E.mini) &&
+      (!window || (window.buffer === origin && visits.get(window) === token)),
+  };
+};
 /* READ is supplied by layout restore: use the bounded host reader and never create missing files. */
 function visitLocal(name: string, display: boolean, read: (file: string) => EdDecodedFile | string | null): EdBuffer | null;
 function visitLocal(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding): EdBuffer | Promise<EdBuffer> | null;
 function visitLocal(name: string, display: boolean, read?: (file: string) => EdDecodedFile | string | null, background = false, coding?: EdFileCoding) {
-  const file = fileOf(name), window = display ? E.sel : null, frame = E.frame, origin = window?.buffer;
-  const visitToken = {};
-  if (window) localVisits.set(window, visitToken);
+  const file = fileOf(name), destination = Ed.beginFileVisit(display, background), { origin } = destination;
   function useExisting(b: EdBuffer, show: boolean) {
     if (show) {
       Ed.setWindowBuffer(b);
@@ -883,8 +891,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
       ctx.throwIfCancelled();
     });
     const openedFile = (display && !background ? Ed.jobs.wait(job) : job.promise).then(() => {
-      const show = display && E.frame === frame && E.sel === window &&
-        (!background || !E.mini) && (!window || (window.buffer === origin && localVisits.get(window) === visitToken));
+      const show = destination.current();
       // Another visit can have opened this file while the worker was busy. Use its live buffer.
       const opened = findLocalFile(file);
       const b = opened ? useExisting(opened, show) : install(snapshot, show);
@@ -925,7 +932,7 @@ const readFileName = (prompt: string) => {
   return Ed.readMini(prompt, '', () => files, { kind: 'file', annotate: Ed.annotateFile, label: Stack.displayPath, listOrder: true });
 };
 CMD('find-file', async () => [await readFileName('Find file: '), true], 'FILENAME &optional BACKGROUND',
-  'Visit FILENAME, or list it when it is a directory (dired). BACKGROUND leaves input available while opening a native local file.', ([n, background]) => {
+  'Visit FILENAME, or list it when it is a directory (dired). BACKGROUND leaves input available while opening the file.', ([n, background]) => {
   const name = str(n), detached = truthy(background);
   if (!name) signal('user-error', 'No file name given');
   const directory = Ed.hooks.findDirectory?.(name, undefined, detached);

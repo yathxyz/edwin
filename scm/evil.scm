@@ -1160,7 +1160,7 @@ Nothing is saved: git and other callers read the status as \"abort\"."
   "Visit FILE (:e).  With no FILE, reload this buffer's file; :e! drops changes."
   #:no-repeat
   (interactive "<f><!>")
-  (cond (file (find-file file #t))
+  (cond (file (find-file file))
         ((not (buffer-file-name)) (user-error "E32: No file name"))
         ((and (buffer-modified?) (not force))
          (user-error "E37: No write since last change (add ! to override)"))

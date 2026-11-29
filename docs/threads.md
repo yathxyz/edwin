@@ -75,14 +75,15 @@ one-cell indicator until text arrives there. The job registry does not move comp
 by itself: the producer runs it on `EdPool` or an asynchronous host API.
 
 Connected frames negotiate `editorJobs` with edwind. The daemon publishes summaries on
-changes, at most every 125 ms; no polling. Fetch output on request. The daemon retains
-authority over its jobs: a frame disconnect clears its views, not the underlying work.
-For shared-buffer placeholders the frame displays the position only at the tagged
-server revision and with no unacknowledged local edits.
+changes, at most every 125 ms; no polling. Fetch output on request while the result is
+retained (up to 32 jobs for at most one minute). A bounded snapshot may omit a job; any
+frame that saw it run still receives its terminal outcome. The daemon retains authority
+over its jobs: a frame disconnect clears its views, not the underlying work. Shared-buffer
+placeholders display only at the tagged server revision with no unacknowledged local edits.
 
 ### Editor workload: whole-buffer Lisp redisplay
 
-The first profile found 290–382 ms for the local lexer on an 8.73 million UTF-16 code-unit Lisp fixture. Native redisplay now uses the existing asynchronous soft lexer, leaves the initial draw plain, and installs data tagged with the actual mirror revision the job read. It retains incremental relexing and the synchronous path for commands that require syntax immediately. Independent buffers can lex at the same time; a single buffer isn't partitioned. Search command UX and its file-I/O pipeline are unchanged.
+The first profile found 290–382 ms for the local lexer on an 8.73 million UTF-16 code-unit Lisp fixture. Native redisplay uses the asynchronous soft lexer, leaves the initial draw plain, and installs data tagged with the actual mirror revision the job read. It retains incremental relexing and the synchronous path for commands that require syntax immediately. Independent buffers can lex at the same time; a single buffer isn't partitioned.
 
 `node test/threads-bench.mts --lex`: four new 4.85 M-code-unit buffers per sample, warmed workers, same `lexOf(buffer, true)` path as redisplay, a real input key queued before lexing begins. Node headless, i5-13500, 1 warm-up and 5 measured samples; medians in ms with slowest input in parentheses.
 
