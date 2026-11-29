@@ -326,7 +326,12 @@ fn ssh_large_text_round_trips_without_changing_bom_or_line_endings() {
     fs::write(&disk, &before).unwrap();
     let mut t = f.start(&[&f.name("fake", "large.txt")]);
     t.ready().wait_for(0, b"first");
-    t.keys("A edit").esc();
+    t.keys("A edit");
+    let before_escape = t.out.len();
+    t.esc();
+    // The long wrapped row can delay input. Wait for the Escape draw so the
+    // terminal cannot decode the following colon as Meta-colon.
+    t.wait_for(before_escape, b" NORMAL ");
     let from = t.out.len();
     t.send_raw(b":w\r");
     t.wait_for(from, b"preparing SSH upload");
