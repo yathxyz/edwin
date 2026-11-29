@@ -47,11 +47,13 @@ are controlled by the terminal.
   They don't modify the buffer or travel through edwind.
   In a daemon client, run these commands with `M-x`, or evaluate the Scheme forms with
   `M-x eval-in-frame`; `M-:` evaluates on the daemon, not in the window.
-- Paths are local to the client, relative to the document when it has a file name. In the browser, first
-  run `M-x inline-image-grant-file` to select a file or `M-x inline-image-grant-directory` to grant the
-  document's directory (where the browser supports a directory picker). Grants last until the page
-  closes. No link triggers a network request. PNG and JPEG are limited to 16 MiB and 16 million pixels
-  per image; unavailable or rejected images get a one-line note.
+- Native image paths are local to the client and relative to the document when it has a file name.
+  Windows previews reject network drives, `SUBST` aliases, and paths through junctions or symlinks.
+  In the browser, use `M-x inline-image-grant-file` and refer to that file by its bare name, or use
+  `M-x inline-image-grant-directory` and refer to files by paths relative to the picked directory.
+  Browser grants last until the page closes; the page neither maps absolute paths nor fetches links.
+  PNG and JPEG are limited to 16 MiB and 16 million pixels per image; unavailable or rejected images
+  get a one-line note.
 
 ## Tabs and saved layouts
 

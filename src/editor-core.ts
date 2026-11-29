@@ -321,7 +321,7 @@ function deleteWindow(w: EdWindow | null) {
   const p = w.parent!;
   p.children.splice(p.children.indexOf(w), 1);
   if (p.children.length === 1) replaceNode(p, p.children[0]);
-  if (w.el && w.el.parentNode) w.el.parentNode.removeChild(w.el);
+  if (w.el?.parentNode) { watchWindowDom(w.el, false); w.el.parentNode.removeChild(w.el); }
   if (E.sel === w) { const ws = windowList(); E.sel = null; selectWindow(ws[0]); }
   return true;
 }
@@ -330,7 +330,7 @@ function deleteOtherWindows(w: EdWindow | null) {
   requireWindow(w);
   if (windowList().length === 1) return;
   saveWinConfig();
-  for (const x of windowList()) if (x !== w && x.el && x.el.parentNode) x.el.parentNode.removeChild(x.el);
+  for (const x of windowList()) if (x !== w && x.el?.parentNode) { watchWindowDom(x.el, false); x.el.parentNode.removeChild(x.el); }
   w.parent = null; E.root = w; selectWindow(w);
 }
 function winConfig() {
@@ -339,7 +339,7 @@ function winConfig() {
   return snap(E.root!);
 }
 function restoreWinConfig(cfg: EcWinConfig) {
-  for (const x of windowList()) if (x.el && x.el.parentNode) x.el.parentNode.removeChild(x.el);
+  for (const x of windowList()) if (x.el?.parentNode) { watchWindowDom(x.el, false); x.el.parentNode.removeChild(x.el); }
   let sel: EdWindow | null = null;
   const build = (c: EcWinConfig): EdWindowNode => {
     if (c.dir) return new Split(c.dir, c.children.map(build));
@@ -502,7 +502,8 @@ function selectFrame(f: EdFrame) {
 function deleteFrame(f: EdFrame) {
   const i = E.frames.indexOf(f); if (i < 0) return false;
   E.frames.splice(i, 1);
-  for (const w of leaves(f.wroot)) if (w.view && sizeWatch) sizeWatch.unobserve(w.view);
+  const windows = f.el('windows');
+  if (windows) watchWindowDom(windows, false);
   if (f.mini) { f.mini.action = undefined; f.mini.done = { quit: true }; wakeUp(); }
   for (const [el, type, fn, o] of f.listeners) el.removeEventListener(type, fn, o);
   f.listeners = [];
@@ -565,7 +566,7 @@ const FRAME_CSS = `
 .edwin-frame .text.nowrap .ln { width: max-content; min-width: 100%; }
 .edwin-frame .ln { min-height: 1.5em; }
 /* The browser shapes each same-face/selection run as a unit, not across its cursor or style
-   boundary. Isolation keeps that boundary without changing the run's width or wrapping. */
+   boundary. The browser uses the font's own advances for each isolated run. */
 .edwin-frame .ln, .edwin-frame .mb { font-variant-ligatures: var(--ligatures, normal); font-kerning: none; }
 .edwin-frame .ln > span, .edwin-frame .mb > span { unicode-bidi: isolate; }
 .edwin-frame .inline-assets img { display: block; }
@@ -2571,11 +2572,21 @@ function fitsRows(seg: string, m: EcMetrics, cols: number, nowrap: boolean) {
   return true;
 }
 function watchWindowDom(el: HTMLElement, visible: boolean) {
-  if (!sizeWatch) return;
-  for (const text of el.querySelectorAll<EcView>('.win > .text')) {
-    if (text._win?.previewOnly) continue;
-    if (visible) sizeWatch.observe(text, { box: 'border-box' });
-    else sizeWatch.unobserve(text);
+  for (const text of el.querySelectorAll<EcView>('.text')) {
+    if (!text._win) continue;
+    if (!visible && text._hasInlineAssets) {
+      // Tabs retain their detached DOM. A loaded image survives URL revocation while its element
+      // is retained, so remove the preview and let syncLines restore the line on reattachment.
+      for (const assets of text.querySelectorAll('.inline-assets')) {
+        const line = assets.parentElement as EcLineEl;
+        line._h = undefined;
+        line.removeChild(assets);
+      }
+      text._hasInlineAssets = false;
+    }
+    if (text._win.previewOnly) continue;
+    if (visible) sizeWatch?.observe(text, { box: 'border-box' });
+    else sizeWatch?.unobserve(text);
   }
 }
 /* Outside redisplay this lays out the real windows for geometry queries. */
@@ -2604,9 +2615,9 @@ function ensureWindowDom(view = E.root!) {
       sizeChanged();
     }
     while (node.el.children.length > kids.length) {
-      const child = node.el.lastElementChild as HTMLElement;
-      if (sizeWatch && root.contains(node.el)) watchWindowDom(child, false);
-      child.remove(); sizeChanged();
+      const child = node.el.children[node.el.children.length - 1] as HTMLElement;
+      watchWindowDom(child, false);
+      node.el.removeChild(child); sizeChanged();
     }
     return node.el;
   };
@@ -2617,7 +2628,11 @@ function ensureWindowDom(view = E.root!) {
     watchWindowDom(top, true);
     sizeChanged();
   }
-  while (root.children.length > 1) { root.removeChild(root.lastChild!); sizeChanged(); }
+  while (root.children.length > 1) {
+    const child = root.children[root.children.length - 1] as HTMLElement;
+    watchWindowDom(child, false);
+    root.removeChild(child); sizeChanged();
+  }
 }
 function windowRows(w: EdWindow) { if (!w.view) return w.rows || 24; const m = metrics(w); return Math.max(1, Math.floor(m.ch0 / m.lh)); }
 /* What window W shows this redisplay, for the page and for display.ts alike: whether it is the selected window
