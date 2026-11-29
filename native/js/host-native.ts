@@ -243,7 +243,7 @@ function runProgram(program: string, args: string[], input: string | number | nu
 /* Per evaluator, not shared with another V8 context or with edwind. The snapshot's map starts empty. */
 function moduleLoader(suffix: string): EdHostModules {
   const states = new Map<string, 'loading' | 'loaded' | 'failed'>();
-  return { suffix, load(name) {
+  return { suffix, installedDir: name => N.moduleInstalledDir(name), load(name) {
     if (name.startsWith('edwin:scm/')) return false;  // the virtual directory of shipped Scheme sources
     const S = globalThis.Scheme;
     const error = (message: string) => new S.SchemeError('module-error', message);

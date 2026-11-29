@@ -1117,6 +1117,8 @@ interface EdMiniOpts {
   onChange?: (text: string) => void;
   onSelect?: (cand: string | null, text: string) => void;
   onExit?: () => void;
+  /* Handle a key within this prompt, returning true to skip normal dispatch. */
+  onKey?: (key: string) => boolean;
   /* the input must be a candidate */
   require?: boolean;
   def?: string;
@@ -1846,6 +1848,7 @@ interface EdHostModules {
   suffix: string;
   /* Init once per resolved path. False only when the path does not exist. */
   load(path: string): boolean;
+  installedDir?(feature: string): string | null;
 }
 interface EdHost {
   kind: 'browser' | 'node' | 'native';
@@ -2275,6 +2278,10 @@ interface EdNatives {
   moduleSuffix(): string | null;
   modulePath(path: string): string | null;
   moduleLoad(canonical: string, bridge: EdModuleBridge): void;
+  moduleInstalledDir(feature: string): string | null;
+  moduleManageStart(request: string): number;
+  moduleManagePoll(id: number): string | null;
+  moduleManageCancel(id: number): boolean;
   /* run an embedded source (native/js/NAME or a core file) */
   load(name: string): void;
   args(): string[];

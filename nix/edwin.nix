@@ -92,6 +92,7 @@ rustPlatform.buildRustPackage {
       ../server
       ../test
       ../native
+      ../modules
     ]) (lib.fileset.unions [ (lib.fileset.maybeMissing ../native/target) (lib.fileset.maybeMissing ../server/node_modules) ]);
   };
   buildAndTestSubdir = "native";
