@@ -1,4 +1,6 @@
 /* Lmacs primitives: the editor as seen from Lisp, plus the built-in commands and startup. */
+interface EdApi { pushKill(text: string): void }
+
 (function () {
 'use strict';
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E;
@@ -140,7 +142,7 @@ CMD('self-insert-command', '*p', 'N', 'Insert the character you typed, N times.'
   if (c === null || c === undefined) return false;
   Ed.insertText(cur(), c.repeat(Math.max(0, optNum(n, 1)))); return false;
 });
-CMD('clipboard-yank', '*', '', 'Insert text pasted from the system clipboard.', () => { const s = E.pasteText; if (s) { const b = cur(); b.mark = b.pt; Ed.insertText(b, s); E.killRing.unshift(s); } return false; });
+CMD('clipboard-yank', '*', '', 'Insert text pasted from the system clipboard.', () => { const s = E.pasteText; if (s) { const b = cur(); b.mark = b.pt; Ed.insertText(b, s); Ed.pushKill(s); } return false; });
 D('skip-chars-forward', 'STRING &optional LIM', 'Move forward over characters in STRING (a set like "a-z" or "^ \\n").', ([s, lim]) => skipChars(s, lim, 1));
 D('skip-chars-backward', 'STRING &optional LIM', 'Move backward over characters in STRING.', ([s, lim]) => skipChars(s, lim, -1));
 function skipChars(set: SchemeValue, lim: SchemeValue, dir: number) {
@@ -311,11 +313,18 @@ CMD('exchange-point-and-mark', '', '', 'Put the mark where point is and point wh
   const b = cur(); if (b.mark === null) signal('user-error', 'No mark set in this buffer');
   [b.pt, b.mark] = [b.mark!, b.pt]; b.markActive = true; E.keepMark = true; return false;
 });
+Ed.pushKill = (text: string) => {
+  const ring = E.killRing, limit = 60;
+  if (ring.length >= limit) ring.length = limit - 1;
+  ring.unshift(text); E.killIdx = 0;
+};
 function toClipboard(s: string) { if (!globalThis.EdCursors?.secondary()) host.setClipboard(s); }
-D('kill-new', 'STRING', 'Make STRING the latest kill.', ([s]) => { E.killRing.unshift(str(s)); if (E.killRing.length > 60) E.killRing.pop(); E.killIdx = 0; toClipboard(s as string); return false; });
+D('kill-new', 'STRING', 'Make STRING the latest kill.', ([s]) => { const text = str(s); Ed.pushKill(text); toClipboard(text); return false; });
 D('kill-append', 'STRING BEFORE-P', 'Append STRING to the latest kill (prepend if BEFORE-P).', ([s, before]) => {
-  if (!E.killRing.length) E.killRing.unshift('');
-  E.killRing[0] = truthy(before) ? str(s) + E.killRing[0] : E.killRing[0] + str(s); toClipboard(E.killRing[0]); return false;
+  const text = str(s);
+  if (!E.killRing.length) Ed.pushKill(text);
+  else E.killRing[0] = truthy(before) ? text + E.killRing[0] : E.killRing[0] + text;
+  toClipboard(E.killRing[0]); return false;
 });
 D('current-kill', 'N', 'The Nth most recent kill.', ([n]) => { if (!E.killRing.length) signal('error', 'Kill ring is empty'); return E.killRing[((num(n) % E.killRing.length) + E.killRing.length) % E.killRing.length]; });
 CMD('kill-region', 'r', 'BEG END', 'Kill the text between BEG and END, saving it in the kill ring. Consecutive kills append.', ([s, e]) => {

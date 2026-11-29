@@ -161,3 +161,126 @@ test('two windows on one buffer have independent cursors whose markers follow sh
     ed.eval('(delete-other-windows)');
   }
 });
+
+test('counted deletions union their original ranges and do not skip adjacent lines', async () => {
+  show('abcdefgh', 3);
+  ed.eval('(add-cursor 2)');
+  await ed.type('3x');
+  assert.equal(ed.text(), 'afgh');
+  assert.deepEqual(points(), [2]);
+  show('aa\nbb\ncc\n');
+  ed.eval('(add-cursor 4)');
+  const boundary = ed.E.current.marker(3);
+  await ed.type('dd');
+  assert.equal(ed.text(), 'cc\n');
+  assert.deepEqual(points(), [1]);
+  await ed.keys('u');
+  assert.equal(boundary.pos, 3, 'undo restores a before marker at the boundary between adjacent deletions');
+});
+
+test('disjoint Visual blocks stay separate and overlapping line regions remain linewise', async () => {
+  show('abcd\nabcd\n');
+  ed.eval('(add-cursor 3)');
+  await ed.keys('C-v j d');
+  assert.equal(ed.text(), 'bd\nbd\n');
+  show('abcd\nabcd\nabcd\n');
+  ed.eval('(add-cursor 7)');
+  await ed.keys('C-v j l d');
+  assert.equal(ed.text(), 'cd\nd\nad\n', 'an L-shaped union must not fill the unselected corners');
+  show('aa\nbb\ncc\ndd\n');
+  ed.eval('(add-cursor 4)');
+  await ed.keys('V j y');
+  assert.equal(ed.eval('(evil-register-type #\\")').name, 'line');
+  assert.equal(ed.eval('(evil-get-register #\\")'), 'aa\nbb\ncc\n');
+});
+
+test('one action larger than the redisplay log preserves the preceding undo edge', async () => {
+  const text = 'xy\n'.repeat(5000);
+  show(text);
+  ed.eval('(evil-emacs-state)');
+  await ed.type('A');
+  ed.eval('(goto-char 1) (set-mark (point-max)) (cursor-add-region-lines)');
+  await ed.type('Z');
+  assert.equal(ed.text(), 'ZAxy\n' + 'Zxy\n'.repeat(4999));
+  await ed.keys('C-/');
+  assert.equal(ed.text(), 'A' + text);
+  assert.equal(points().length, 5000);
+  await ed.keys('C-/');
+  assert.equal(ed.text(), text);
+});
+
+test('a multicursor edit over the undo budget does not change the buffer or discard history', async () => {
+  show('a\nb\n');
+  ed.eval('(evil-emacs-state)');
+  await ed.type('A');
+  ed.eval('(goto-char 1) (add-cursor 4)');
+  await ed.keys('C-u 2 1 0 0 0 0 0 x');
+  assert.equal(ed.text(), 'Aa\nb\n');
+  assert.match(ed.E.echo, /exceeds the undo budget/);
+  await ed.keys('C-/');
+  assert.equal(ed.text(), 'a\nb\n');
+});
+
+test('typing with 20,000 cursors publishes one complete change to observers', async () => {
+  const n = 20000, input = 'ab\n'.repeat(n), expected = 'xab\n'.repeat(n);
+  show(input);
+  ed.eval('(evil-emacs-state)');
+  const b = ed.E.current, f = ed.Ed.makeFrame(null, { buffer: b,
+    backend: { size: () => ({ cols: 80, rows: 24 }), draw: () => {} } });
+  try {
+    ed.eval('(goto-char 1) (set-mark (point-max)) (cursor-add-region-lines)');
+    const samples: number[] = [];
+    const unlisten = ed.Ed.onFrameEvent((event: { type: string; buffer: unknown }) => {
+      if (event.type === 'edited' && event.buffer === b) samples.push(b.rope.length);
+    });
+    try { await ed.type('x'); } finally { unlisten(); }
+    assert.equal(ed.text(), expected);
+    assert.deepEqual(samples, [expected.length]);
+    assert.equal(points().length, n);
+  } finally { ed.Ed.deleteFrame(f); }
+});
+
+test('cursor queries in a thunk do not merge it with itself and a buffer switch stops replay', () => {
+  show('abcdef', 7);
+  const start = ed.E.current;
+  ed.eval('(add-cursor 3) (add-cursor 5) (for-each-cursor (lambda () (cursors)))');
+  assert.deepEqual(points(), [7, 3, 5]);
+  const other = `cursor-target-${++serial}`;
+  ed.eval(`(get-buffer-create "${other}")
+    (for-each-cursor (lambda () (if (= (point) 5) (set-buffer "${other}") (insert "!"))))`);
+  assert.equal(ed.text(), '', 'the remaining thunk must not run in the new current buffer');
+  assert.equal(start.text, 'abcdef!');
+});
+
+test('Vim C-o $ returns every cursor to the end before Insert resumes', async () => {
+  show('abc\ndef\n');
+  ed.eval('(add-cursor 5)');
+  await ed.keys('i C-o $ ! ESC');
+  assert.equal(ed.text(), 'abc!\ndef!\n');
+});
+
+test('an undo-recreated cursor retains its own last register', async () => {
+  show('aa bb\ncc\n');
+  ed.eval('(add-cursor 4)');
+  await ed.type('yiwdd');
+  assert.equal(ed.text(), 'cc\n');
+  await ed.type('uP');
+  // The main cursor has the linewise delete; the recreated cursor still has
+  // its own characterwise yank, not the primary's linewise register.
+  assert.equal(ed.text(), 'aa bb\naa bbbb\ncc\n');
+});
+
+test('removing the last secondary separates ordinary typing from multicursor undo', async () => {
+  show('ab\ncd\n');
+  ed.eval('(evil-emacs-state) (add-cursor 4)');
+  await ed.type('X');
+  ed.eval('(remove-cursor 6)');
+  await ed.type('Y');
+  assert.equal(ed.text(), 'XYab\nXcd\n');
+  await ed.keys('C-/');
+  assert.equal(ed.text(), 'Xab\nXcd\n');
+  assert.equal(points().length, 1);
+  await ed.keys('C-?');
+  assert.equal(ed.text(), 'XYab\nXcd\n');
+  assert.equal(points().length, 1);
+});

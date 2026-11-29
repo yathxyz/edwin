@@ -8,10 +8,32 @@ interface EdCursorPosition {
 }
 interface EdCursorSnapshot {
   window: number;
-  positions: (EdCursorPosition & { id?: number })[];
+  positions: (EdCursorPosition & { id?: number; kill?: CursorKillState })[];
 }
-interface EdSnap { cursors?: EdCursorSnapshot }
-interface EdHooks { finishCursorUndo?: (b: EdBuffer, before: EdSnap) => void }
+interface EdSnap {
+  cursors?: EdCursorSnapshot;
+  cursorEdits?: EdLogEntry[];
+  cursorUnits?: number;
+}
+interface EdHooks {
+  finishCursorUndo?: (b: EdBuffer, before: EdSnap) => void;
+  cursorPostPoint?: (def: SchemeValue, b: EdBuffer) => boolean;
+}
+interface EdApi { applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish: () => void): void }
+interface EdCursorPatch { pos: number; del: number; ins: string; target: number }
+type CursorKillState = Pick<EdState, 'killRing' | 'killIdx' | 'registers'>;
+/* Map an original boundary through sorted disjoint patches. TARGET includes
+   the length changes of all earlier patches. */
+function cursorPatchPoint(edits: EdCursorPatch[], pos: number, after: boolean) {
+  let l = 0, r = edits.length;
+  while (l < r) {
+    const mid = (l + r) >>> 1;
+    if (edits[mid].pos <= pos) l = mid + 1; else r = mid;
+  }
+  if (!l) return pos;
+  const e = edits[l - 1], end = e.pos + e.del;
+  return e.target + (pos < end || (!e.del && pos === end) ? (after ? e.ins.length : 0) : e.ins.length + pos - end);
+}
 interface EdCursorApi {
   overlays(w: EdWindow): EdCursorPosition[];
   primaryRegion(w: EdWindow): EdCursorPosition | null | undefined;
@@ -21,7 +43,8 @@ interface EdCursorApi {
   park(w: EdWindow | null): void;
   activate(w: EdWindow | null): void;
   pointMoved(w: EdWindow, pt: number): void;
-  edited(b: EdBuffer, ops?: EdAppliedOp[]): void;
+  edited(b: EdBuffer): void;
+  preview(b: EdBuffer, ops: EdEditOp[], origin?: string): EdAppliedOp[] | undefined;
   snapshot(b: EdBuffer, window?: number): EdCursorSnapshot | undefined;
   restore(b: EdBuffer, snap: EdCursorSnapshot): void;
   run(def: SchemeValue, b: EdBuffer, invoke: () => Promise<SchemeValue>): Promise<SchemeValue>;
@@ -149,21 +172,62 @@ function remove(s: SetOfCursors, c: Cursor) {
   s.extras.splice(s.extras.indexOf(c), 1); release(c);
   if (s.match?.last === c) s.match.last = null;
 }
+function blockBounds(t: Rope, p: EdCursorPosition) {
+  const a = p.mark!, q = p.pt, c = Ed.column(t, a), d = Ed.column(t, q);
+  return { top: Ed.bol(t, Math.min(a, q)), bottom: Ed.bol(t, Math.max(a, q)), left: Math.min(c, d), right: Math.max(c, d) };
+}
+/* Merge overlapping blocks when their exact union is another rectangle.
+   A nonrectangular union keeps both rectangles; the edit planner unions
+   their individual line edits, never filling the holes between them. */
+function normalizeBlocks(w: EdWindow, s: SetOfCursors, blocks: { c: Cursor | null; p: EdCursorPosition }[], removed: Set<Cursor>) {
+  const t = s.b.rope, regions = blocks.map(x => ({ ...x, box: blockBounds(t, x.p) })).sort((a, b) => a.box.top - b.box.top);
+  for (let i = 0; i < regions.length; i++) {
+    let a = regions[i];
+    if (a.c && removed.has(a.c)) continue;
+    for (let j = i + 1; j < regions.length; j++) {
+      const b = regions[j], A = a.box, B = b.box;
+      if (B.top > A.bottom) break;
+      if (b.c && removed.has(b.c)) continue;
+      const left = Math.max(A.left, B.left), right = Math.min(A.right, B.right);
+      if (left > right) continue;
+      let overlap = false;
+      for (let row = B.top, last = Math.min(A.bottom, B.bottom); row <= last; row = Ed.eol(t, row) + 1) {
+        if (Ed.posAtColumn(t, row, left) < Ed.posAtColumn(t, row, right + 1)) { overlap = true; break; }
+      }
+      if (!overlap && a.p.pt !== b.p.pt) continue;
+      const aContains = A.bottom >= B.bottom && A.left <= B.left && A.right >= B.right;
+      const bContains = A.top === B.top && B.bottom >= A.bottom && B.left <= A.left && B.right >= A.right;
+      if (!(aContains || bContains || A.left === B.left && A.right === B.right || A.top === B.top && A.bottom === B.bottom)) continue;
+      const keep = b.c ? a : b, drop = b.c ?? a.c!;
+      const box = { top: A.top, bottom: Math.max(A.bottom, B.bottom), left: Math.min(A.left, B.left), right: Math.max(A.right, B.right) };
+      const lower = Ed.bol(t, keep.p.pt) >= Ed.bol(t, keep.p.mark!);
+      const rightward = Ed.column(t, keep.p.pt) >= Ed.column(t, keep.p.mark!);
+      const p = { ...keep.p, pt: Ed.posAtColumn(t, lower ? box.bottom : box.top, rightward ? box.right : box.left),
+        mark: Ed.posAtColumn(t, lower ? box.top : box.bottom, rightward ? box.left : box.right) };
+      const actual = blockBounds(t, p);
+      if (actual.top !== box.top || actual.bottom !== box.bottom || actual.left !== box.left || actual.right !== box.right) continue;
+      if (keep.c) store(keep.c, p); else setMain(w, s, p);
+      removed.add(drop); a = regions[i] = { c: keep.c, p, box };
+    }
+  }
+}
 /* Merge intersections, not merely touching exclusive regions. A group containing
    the main cursor keeps it and its selection direction. */
 function normalize(w: EdWindow, s = get(w)) {
   if (!s?.extras.length) return;
-  const points = [null, ...s.extras].map(c => {
-    const p = c ? position(c) : main(w, s), [lo, hi] = bounds(s.b, p);
+  const all = [null, ...s.extras].map(c => ({ c, p: c ? position(c) : main(w, s) }));
+  const removed = new Set<Cursor>();
+  const blocks = all.filter(({ p }) => p.visual === 'block' && p.markActive && p.mark !== null);
+  if (blocks.length > 1) normalizeBlocks(w, s, blocks, removed);
+  const points = all.filter(({ p }) => p.visual !== 'block' || !p.markActive || p.mark === null).map(({ c, p }) => {
+    const [lo, hi] = bounds(s.b, p);
     return { c, p, lo, hi };
   }).sort((a, b) => a.lo - b.lo || b.hi - a.hi);
-  const removed = new Set<Cursor>();
-  let first = points[0], lo = first.lo, hi = first.hi, merged = false;
+  let first = points[0], lo = first?.lo, hi = first?.hi, merged = false;
   const finish = () => {
     if (!merged || lo === hi) return;
     const p = first.p;
-    // A merged block/line selection is represented by its characterwise union.
-    const visual = p.visual ? 'char' : null, end = visual ? Math.max(lo, hi - 1) : hi;
+    const visual = p.visual, end = visual ? Math.max(lo, hi - 1) : hi;
     const backward = p.mark !== null && p.pt < p.mark;
     const next = { pt: backward ? lo : end, mark: backward ? end : lo, markActive: true, visual } satisfies EdCursorPosition;
     if (first.c) store(first.c, next); else setMain(w, s, next);
@@ -185,10 +249,9 @@ function normalize(w: EdWindow, s = get(w)) {
     if (s.match?.last && removed.has(s.match.last)) s.match.last = null;
   }
 }
-function edited(b: EdBuffer, ops?: EdAppliedOp[]) {
+function edited(b: EdBuffer) {
   const ws = owners.get(b);
   if (!ws?.size) return;
-  if (pass?.w.buffer === b && !pass.deleted && ops?.some(op => op[1].length)) pass.deleted = true;
   if (ws.size === 1 && pass && ws.has(pass.w)) return;
   const live = new Set(Ed.allWindows());
   for (const w of ws) {
@@ -199,7 +262,12 @@ function edited(b: EdBuffer, ops?: EdAppliedOp[]) {
 function snapshot(b: EdBuffer, window?: number) {
   const w = selected(), s = w && get(w);
   if (!w || w.buffer !== b || (window === undefined ? !s?.extras.length : w.id !== window)) return undefined;
-  return { window: w.id, positions: [readPosition(b), ...(s?.extras.map(c => ({ ...position(c), id: c.id })) ?? [])] };
+  return { window: w.id, positions: [readPosition(b), ...(s?.extras.map(c => {
+    const d = c.local;
+    const kill = d && (d.killRing.length || Object.keys(d.registers).length)
+      ? { killRing: d.killRing.slice(), killIdx: d.killIdx, registers: { ...d.registers } } : undefined;
+    return { ...position(c), id: c.id, kill };
+  }) ?? [])] };
 }
 function restore(b: EdBuffer, snap: EdCursorSnapshot) {
   const w = Ed.allWindows().find(w => w.id === snap.window && w.buffer === b);
@@ -214,7 +282,14 @@ function restore(b: EdBuffer, snap: EdCursorSnapshot) {
     if (p.visual && !Ed.hooks.inSession?.(b)) b.evilState = 'visual';
     else if (b.evilState === 'visual' && !p.visual) b.evilState = 'normal';
   } else { s.parked = make(b, p); w.pt = p.pt; }
-  s.extras = rest.map(p => { const c = make(b, p, p.id); c.local = locals.get(c.id); return c; });
+  s.extras = rest.map(p => {
+    const c = make(b, p, p.id);
+    c.local = locals.get(c.id) ?? (p.kill && {
+      ...p.kill, killRing: p.kill.killRing.slice(), registers: { ...p.kill.registers },
+      ins: null, goalCol: null, goalX: null, lastVisual: undefined,
+    });
+    return c;
+  });
   normalize(w, s);
   Ed.scheduleRender();
 }
@@ -223,7 +298,10 @@ function restore(b: EdBuffer, snap: EdCursorSnapshot) {
    at each point. Replayed keys never go through recording or the live input queue. */
 interface Pass {
   w: EdWindow; keys: string[]; index: number; secondary: boolean; single: boolean;
-  deleted: boolean;
+  text: CursorDraft;
+  publishing: boolean;
+  cursor: Cursor | null;
+  primary?: EdCursorPosition;
   prompts: string[]; promptIndex: number;
 }
 let pass: Pass | null = null;
@@ -246,46 +324,206 @@ function copyLocal(d: Local): Local {
   return { ...d, killRing: d.killRing.slice(), registers: { ...d.registers }, goalCol: null, goalX: null,
     ins: d.ins && { ...d.ins, block: null, replaced: d.ins.replaced.slice() } };
 }
-function invokeResult(b: EdBuffer, wasActive: boolean, ver: number) {
-  if (!E.keepMark && wasActive && !b.visual && Ed.changedSince(b, ver)) b.markActive = false;
+/* All visits start at the same text revision. Each command can read back its
+   own edits, but those edits are private until the command has visited every
+   cursor. The scratch rope is reused; only changed spans are rolled back. */
+type MarkerLike = EdMarker | EdTempMarker;
+type OwnPatch = { pos: number; del: number; ins: string; group?: EdCursorPatch; offset?: number };
+type PositionAnchor = number | { edit: OwnPatch; offset: number };
+type MarkerAnchor = { marker: MarkerLike; pos: PositionAnchor | null };
+type Visit = { cursor: Cursor | null; p: EdCursorPosition; pt: PositionAnchor; mark: PositionAnchor | null; markers?: MarkerAnchor[]; data?: Local };
+class CursorDraft {
+  private readonly base: Rope;
+  private readonly version: number;
+  private scratch?: Rope;
+  private ops: EdAppliedOp[] = [];
+  private block?: { lines: EdTempMarker[]; start: EdTempMarker };
+  private patches: OwnPatch[] = [];
+  private markers?: Set<MarkerLike>;
+  private existing?: { marker: MarkerLike; pos: number | null; dead: boolean | undefined }[];
+  private modified: boolean;
+  private lexVersion: number;
+  private b: EdBuffer;
+  constructor(b: EdBuffer) {
+    this.b = b; this.base = b.rope; this.version = b.ver;
+    this.modified = b.modified; this.lexVersion = b._lv!;
+  }
+  start() {
+    // Leaving Insert clears E.ins before the first write of a block insert.
+    this.block = E.ins?.block as typeof this.block;
+  }
+  edit(ops: EdEditOp[]) {
+    const b = this.b;
+    if (!this.markers) {
+      if (b.ver !== this.version || b.rope !== this.base) return signal('user-error', 'Buffer changed during multiple-cursor command') as never;
+      b.rope = this.scratch ??= this.base.fork();
+      this.markers = b.markers;
+      b.markers = b.temps = new Set([b._mark!]);
+      const block = this.block;
+      if (block) {
+        this.existing = [...block.lines, block.start].filter(marker => this.markers!.has(marker))
+          .map(marker => ({ marker, pos: marker.pos, dead: marker.dead }));
+        for (const { marker } of this.existing) b.markers.add(marker);
+      }
+    }
+    const out: EdAppliedOp[] = [];
+    for (const [pos, del, ins] of ops) {
+      const removed = b.rope.splice(pos, typeof del === 'number' ? del : del.length, ins);
+      if (!removed && !ins) continue;
+      const entry: EdAppliedOp = [pos, removed, ins];
+      this.ops.push(entry); out.push(entry);
+      b.pt = globalThis.EdOT.shiftMarker(b.pt, 'after', pos, removed.length, ins.length);
+      for (const m of b.markers) if (m.pos !== null) {
+        if (removed && m.pos >= pos && m.pos < pos + removed.length) m.dead = true;
+        m.pos = globalThis.EdOT.shiftMarker(m.pos, (m as EdMarker).type ?? 'before', pos, removed.length, ins.length);
+      }
+    }
+    return out;
+  }
+  save(cursor: Cursor | null, active: boolean, command: boolean, data?: Local): Visit {
+    const b = this.b;
+    if (command) {
+      if (!E.keepMark && active && !b.visual && this.ops.length) b.markActive = false;
+      if (!Ed.hooks.cursorPostPoint?.(E.thisCommand, b)) Ed.hooks.clampPoint?.(b);
+    }
+    const p = readPosition(b);
+    const ops = this.ops;
+    let patches: OwnPatch[] = [];
+    if (ops.length === 1) {
+      const [pos, del, ins] = ops[0];
+      if (del !== ins) patches.push({ pos, del: del.length, ins });
+    } else if (ops.length) {
+      const ot = globalThis.EdOT;
+      let shift = 0;
+      for (const [pos, del, ins] of ot.toOps(ot.fromOps(ops, this.base.length), this.base)) {
+        if (del !== ins) patches.push({ pos: pos - shift, del: del.length, ins });
+        shift += ins.length - del.length;
+      }
+    }
+    const anchor = (pos: number): PositionAnchor => {
+      let shift = 0;
+      for (const e of patches) {
+        const start = e.pos + shift, end = start + e.ins.length;
+        if (pos < start) break;
+        if (pos <= end) return e.ins ? { edit: e, offset: pos - start } : e.pos;
+        shift += e.ins.length - e.del;
+      }
+      return pos - shift;
+    };
+    let markers: MarkerAnchor[] | undefined;
+    if (this.markers) {
+      for (const marker of b.markers) if (marker !== b._mark) {
+        (markers ??= []).push({ marker, pos: marker.pos === null ? null : anchor(marker.pos) });
+      }
+    }
+    const result = { cursor, p, pt: anchor(p.pt), mark: p.mark === null ? null : anchor(p.mark), markers, data };
+    for (const patch of patches) this.patches.push(patch);
+    this.reset();
+    return result;
+  }
+  reset() {
+    const b = this.b, markers = this.markers;
+    if (!markers) return;
+    for (let i = this.ops.length - 1; i >= 0; i--) {
+      const [pos, del, ins] = this.ops[i];
+      this.scratch!.splice(pos, ins.length, del);
+    }
+    for (const { marker, pos, dead } of this.existing ?? []) {
+      if (!b.markers.has(marker)) markers.delete(marker);
+      marker.pos = pos; marker.dead = dead;
+    }
+    this.ops.length = 0; this.markers = this.existing = undefined;
+    b.markers = b.temps = markers; b.rope = this.base; b.modified = this.modified;
+    // A command may have asked for syntax while the draft rope was installed.
+    if (b._lv !== this.lexVersion) b._lv = -1;
+  }
+  commit(visits: Visit[], finish: (visit: Visit, p: EdCursorPosition) => void) {
+    const b = this.b, patches = this.patches;
+    if (patches.length && (b.ver !== this.version || b.rope !== this.base))
+      return signal('user-error', 'Buffer changed during multiple-cursor command');
+    patches.sort((a, z) => a.pos - z.pos || z.del - a.del);
+    const edits: EdCursorPatch[] = [];
+    let group: EdCursorPatch | undefined, shift = 0;
+    let replacement: OwnPatch | undefined;
+    for (const e of patches) {
+      if (!group || (e.pos !== group.pos && e.pos >= group.pos + group.del)) {
+        if (group) shift += group.ins.length - group.del;
+        edits.push(group = { pos: e.pos, del: e.del, ins: '', target: e.pos + shift });
+        replacement = undefined;
+      }
+      e.group = group;
+      e.offset = group.ins.length;
+      group.del = Math.max(group.del, e.pos + e.del - group.pos);
+      if (!e.ins) continue;
+      if (replacement && replacement.pos === e.pos && replacement.del === e.del && replacement.ins === e.ins) {
+        e.offset = replacement.offset;
+      } else if (replacement && replacement.del === replacement.ins.length && e.del === e.ins.length &&
+                 e.pos < replacement.pos + replacement.del) {
+        // Length-preserving edits (case changes, rotations) must not duplicate
+        // the overlapping characters. The earlier replacement owns the overlap.
+        const overlap = replacement.pos + replacement.del - e.pos;
+        e.offset = replacement.offset! + e.pos - replacement.pos;
+        if (overlap < e.ins.length) { group.ins += e.ins.slice(overlap); replacement = e; }
+      } else { group.ins += e.ins; replacement = e; }
+    }
+    const map = (p: PositionAnchor, after: boolean) => typeof p === 'number' ? cursorPatchPoint(edits, p, after)
+      : p.edit.group!.target + p.edit.offset! + p.offset;
+    const save = () => {
+      for (const v of visits) {
+        for (const { marker, pos } of v.markers ?? []) {
+          marker.pos = pos === null ? null : map(pos, (marker as EdMarker).type === 'after');
+          b.markers.add(marker);
+        }
+        finish(v, { ...v.p, pt: map(v.pt, true), mark: v.mark === null ? null : map(v.mark, false) });
+      }
+    };
+    if (edits.length) Ed.applyCursorEdits(b, edits, save); else save();
+  }
+}
+function preview(b: EdBuffer, ops: EdEditOp[], origin?: string) {
+  if (pass && !pass.publishing && b === pass.w.buffer && b === E.current && (origin ?? E.editOrigin) === 'local')
+    return pass.text.edit(ops);
 }
 function each(w: EdWindow, s: SetOfCursors, invoke: () => SchemeValue, command: boolean): SchemeValue {
   normalize(w, s);
-  if (!s.extras.length || pass) return invoke();
-  const b = s.b, batch: Pass = { w, keys: [], index: 0, secondary: false, single: false, deleted: false, prompts: [], promptIndex: 0 };
+  if (!s.extras.length) return invoke();
+  const b = s.b, text = new CursorDraft(b), original = readPosition(b);
+  const batch: Pass = { w, text, cursor: null, keys: [], index: 0, secondary: false, single: false,
+    publishing: false, prompts: [], promptIndex: 0 };
   const startState = b.evilState, startPrefix = E.prefixArg, startCommand = E.thisCommand;
   const startRegister = E.register, startOneShot = E.oneShot, startBlock = E.blockCols;
-  const seed = copyLocal(local(b)), ver = b.ver, active = b.markActive;
+  const old = local(b), seed = copyLocal(old);
   let failure: { error: unknown } | undefined;
+  let committed = false;
+  const valid = () => selected() === w && E.current === b && get(w) === s;
   const clean = () => {
-    pass = null;
-    if (get(w) === s && E.current === b && selected() === w) normalize(w, s);
+    text.reset(); pass = null;
+    if (!committed && valid()) { place(b, original); use(b, old); b.evilState = startState; }
+    if (get(w) === s && w.buffer === b) normalize(w, s);
   };
   const rest = (result: SchemeValue): SchemeValue => {
-    if (command) invokeResult(b, active, ver);
-    if (batch.single || selected() !== w || E.current !== b || get(w) !== s) {
-      if (failure) throw failure.error;
-      return result;
-    }
-    if (command) Ed.hooks.clampPoint?.(b);
-    const primary = make(b, readPosition(b)), data = local(b), state = b.evilState;
+    const primary = text.save(null, original.markActive, command && valid()), data = local(b), state = b.evilState;
+    batch.primary = primary.p;
+    const visits = [primary];
     const echo = E.echo, cmd = E.thisCommand, prefix = E.prefixArg, keepPrefix = E.keepPrefix, keepMark = E.keepMark;
     const reg = E.register, oneShot = E.oneShot, block = E.blockCols, recenter = E.recenter;
     const order = s.extras.slice().sort((a, b) => b.pt.pos! - a.pt.pos!);
-    const done = [primary];
-    batch.secondary = true;
     let i = 0;
     const restoreMain = () => {
-      place(b, position(primary)); release(primary); use(b, data); b.evilState = state;
+      setMain(w, s, original); use(b, data); b.evilState = state;
       E.echo = echo; E.thisCommand = cmd; E.prefixArg = prefix; E.keepPrefix = keepPrefix; E.keepMark = keepMark;
       E.register = reg; E.oneShot = oneShot; E.blockCols = block; E.recenter = recenter;
+      batch.publishing = true;
+      text.commit(visits, (v, p) => {
+        if (!v.cursor && get(w) === s) setMain(w, s, p);
+        else if (v.cursor?.pt.buffer === b) { store(v.cursor, p); v.cursor.local = v.data; }
+      });
+      committed = true;
     };
     const visit = (): SchemeValue => {
-      while (i < order.length) {
+      while (!batch.single && valid() && i < order.length) {
         const c = order[i++];
-        if (!c.pt.buffer) continue;
-        // A deletion can swallow another point. Do not run the command twice there.
-        if (batch.deleted && !c.active && done.some(d => d.pt.pos === c.pt.pos)) { remove(s, c); continue; }
+        batch.secondary = true; batch.cursor = c;
         place(b, position(c));
         b.evilState = startState; E.prefixArg = startPrefix; E.thisCommand = startCommand;
         E.register = startRegister; E.oneShot = startOneShot; E.blockCols = startBlock; E.keepMark = false;
@@ -293,24 +531,19 @@ function each(w: EdWindow, s: SetOfCursors, invoke: () => SchemeValue, command: 
         if (own.ins && seed.ins) own.ins.keys = seed.ins.keys;
         use(b, own);
         batch.index = batch.promptIndex = 0;
-        const at = b.ver, active = b.markActive;
-        const save = () => {
-          if (command) { invokeResult(b, active, at); Ed.hooks.clampPoint?.(b); }
-          store(c, readPosition(b)); c.local = local(b); done.push(c);
-        };
+        text.start();
+        const save = () => visits.push(text.save(c, c.active, command && valid(), local(b)));
         try {
           const value = invoke();
           if (value instanceof Promise) return value.catch(error => { failure ??= { error }; }).then(() => { save(); return visit(); });
         } catch (error) { failure ??= { error }; }
         save();
       }
-      if (failure) throw failure.error;
       return result;
     };
-    let value: SchemeValue;
-    try { value = visit(); } catch (error) { restoreMain(); throw error; }
-    if (value instanceof Promise) return value.finally(restoreMain);
-    restoreMain(); return value;
+    const finish = () => { restoreMain(); if (failure) throw failure.error; return result; };
+    const value = visit();
+    return value instanceof Promise ? value.then(finish) : finish();
   };
   const primaryFailed = (error: unknown) => {
     if (L.isQuit(error)) throw error;
@@ -322,6 +555,7 @@ function each(w: EdWindow, s: SetOfCursors, invoke: () => SchemeValue, command: 
     clean(); return value;
   };
   pass = batch;
+  text.start();
   try {
     let value: SchemeValue;
     try { value = invoke(); } catch (error) { return finish(primaryFailed(error)); }
@@ -329,28 +563,48 @@ function each(w: EdWindow, s: SetOfCursors, invoke: () => SchemeValue, command: 
   } catch (error) { clean(); throw error; }
 }
 
-/* Commands affecting the editor rather than a text position. Other commands are
-   replayable by default. A minibuffer read also marks its enclosing command once. */
-const once = [
+/* Commands with one target per buffer, window, or editor. Keep point-relative
+   motions and edits replayable, even in these areas (e.g. evil-window-top,
+   eval-last-sexp, org-cycle). A minibuffer read can also make a command run once. */
+const once = new Set([
   'undo', 'undo-only', 'undo-redo', 'redo', 'evil-undo', 'evil-redo', 'undo-tree-visualize', 'buffer-history',
   'execute-extended-command', 'command-palette', 'evil-ex', 'isearch-forward', 'isearch-backward',
-  'evil-repeat', 'evil-record-macro', 'evil-execute-macro', 'universal-argument',
-  'save-buffer', 'save-some-buffers', 'save-buffers-kill-terminal', 'write-file', 'revert-buffer', 'kill-buffer',
-  'switch-to-buffer', 'other-window', 'next-buffer', 'previous-buffer', 'evil-next-buffer', 'evil-prev-buffer',
-  'split-window-below', 'split-window-right', 'delete-window', 'delete-other-windows', 'quit-window',
-  'winner-undo', 'winner-redo', 'recenter', 'suspend-frame', 'leave-frame', 'keyboard-escape-quit',
+  'evil-repeat', 'evil-record-macro', 'evil-execute-macro', 'universal-argument', 'keyboard-escape-quit',
+  'save-buffer', 'save-some-buffers', 'save-buffers-kill-terminal', 'write-file', 'revert-buffer',
+  'evil-write', 'evil-write-all', 'evil-save-as', 'evil-edit', 'evil-save-and-quit',
+  'evil-save-modified-and-close', 'evil-save-and-quit-all', 'evil-quit', 'evil-quit-without-saving',
+  'evil-quit-all', 'evil-quit-all-with-error-code', 'kill-emacs', 'suspend-frame', 'leave-frame',
+  'switch-to-buffer', 'next-buffer', 'previous-buffer', 'evil-next-buffer', 'evil-prev-buffer',
+  'kill-buffer', 'kill-current-buffer', 'evil-delete-buffer', 'rename-buffer', 'evil-buffer', 'evil-new-buffer',
+  'find-file', 'dired-jump', 'list-buffers', 'view-messages', 'evil-help',
+  'other-window', 'other-frame', 'split-window-below', 'split-window-right',
+  'delete-window', 'delete-other-windows', 'quit-window', 'winner-undo', 'winner-redo',
+  'windmove-left', 'windmove-right', 'windmove-up', 'windmove-down',
+  'evil-window-prev', 'evil-window-new', 'evil-window-rotate-downwards',
+  'evil-window-split-file', 'evil-window-vsplit-file', 'evil-window-close-others',
+  'recenter', 'evil-scroll-line-to-center', 'evil-scroll-line-to-top', 'evil-scroll-line-to-bottom',
+  'evil-scroll-down', 'evil-scroll-up', 'evil-scroll-page-down', 'evil-scroll-page-up',
+  'evil-scroll-line-down', 'evil-scroll-line-up', 'evil-jump-backward', 'evil-jump-forward',
+  'text-scale-adjust', 'text-scale-increase', 'text-scale-decrease', 'cycle-line-numbers',
+  'load-theme', 'disable-theme', 'modus-themes-select', 'modus-themes-toggle', 'reset-config',
   'evil-mode', 'read-only-mode', 'completion-at-point',
-];
+  'fundamental-mode', 'scheme-mode', 'scheme-interaction-mode', 'special-mode', 'text-mode',
+  'org-mode', 'markdown-mode', 'brain-mode',
+  'org-global-cycle', 'org-overview', 'org-content', 'org-show-all', 'evil-close-folds', 'evil-open-folds',
+  'eval-buffer', 'eval-expression', 'eval-in-frame', 'evil-source',
+  'delete-trailing-whitespace', 'recentf-cleanup',
+  'gptel', 'gptel-send', 'gptel-abort', 'gptel-resume', 'gptel-edit-memory', 'brain-backlinks',
+]);
 const onceFamilies = /^(?:cursor-|tab-|layout-|evil-tab-|describe-|help-|corfu-)/;
 const replacesSelection = /^(?:self-insert-command|clipboard-yank|yank)$/;
 async function run(def: SchemeValue, b: EdBuffer, invoke: () => Promise<SchemeValue>) {
   const w = selected(), s = w && get(w);
   if (!w || s?.b !== b || !s.extras.length || pass) return invoke();
-  const f = L.toFn(def), name = L.cmdName(def);
+  const f = L.toFn(def), name = L.cmdName(def), canonical = f.procName || name;
   if (name === 'evil-force-normal-state' || E.thisKeys === 'C-g' || name === 'keyboard-quit') {
     cancel(); return invoke();
   }
-  if (f.where === 'server' || once.includes(name) || onceFamilies.test(name) || Ed.minorModes.has(name) ||
+  if (f.where === 'server' || once.has(canonical) || onceFamilies.test(canonical) || Ed.minorModes.has(canonical) ||
       f.props?.get(intern('multiple-cursors')) === intern('once')) return invoke();
   if (replacesSelection.test(name)) {
     const call = invoke;
@@ -366,18 +620,23 @@ async function run(def: SchemeValue, b: EdBuffer, invoke: () => Promise<SchemeVa
 }
 function cancel() {
   const w = selected(), s = w && get(w);
+  if (pass) return false;
   if (!w || E.current !== w.buffer || !s?.extras.length) return false;
   for (const c of s.extras) release(c);
   s.extras.length = 0; s.match = undefined;
+  E.lastCommand = false;
   Ed.scheduleRender(); return true;
 }
 
 function add(w: EdWindow, p: EdCursorPosition) { const s = ensure(w), c = make(s.b, p); s.extras.push(c); return c; }
 function caret(pt: number): EdCursorPosition { return { pt, mark: null, markActive: false, visual: null }; }
 function toggle(w: EdWindow, pos: number) {
+  if (pass || !Number.isSafeInteger(pos) || pos < 0 || pos > w.buffer.rope.length) return;
   const s = ensure(w), hit = s.extras.find(c => c.pt.pos === pos);
   if (hit) remove(s, hit);
   else if (pos !== main(w, s).pt) add(w, caret(pos));
+  else return;
+  E.lastCommand = false;
   s.match = undefined; normalize(w, s); Ed.scheduleRender();
 }
 function line(dir: number) {
@@ -449,22 +708,26 @@ function schemePos(x: SchemeValue, b: EdBuffer) {
   return x - 1;
 }
 D('cursors', '', 'Return the window cursors as (POINT MARK ACTIVE MAIN), main first, positions one-based.', () => {
-  const w = currentWindow(), s = get(w);
-  normalize(w, s);
-  const extras = s?.extras.map(position).sort((a, b) => a.pt - b.pt) ?? [];
-  return L.listOf([main(w, s), ...extras].map((p, i) => L.list(p.pt + 1, p.mark === null ? false : p.mark + 1, p.markActive, i === 0)));
+  const w = currentWindow(), s = sets.get(w), batch = pass?.w === w ? pass : null;
+  const primary = batch?.primary ?? main(w, s);
+  const extras = s?.extras.map(c => c === batch?.cursor ? readPosition(w.buffer) : position(c)).sort((a, b) => a.pt - b.pt) ?? [];
+  return L.listOf([primary, ...extras].map((p, i) => L.list(p.pt + 1, p.mark === null ? false : p.mark + 1, p.markActive, i === 0)));
 });
 D('add-cursor', 'POINT &optional MARK', 'Add a cursor at POINT and optionally an active MARK.', ([p, m]: SchemeValue[]) => {
+  if (pass) return signal('user-error', 'Cannot change the cursor set during replay');
   const w = currentWindow(), b = w.buffer, mark = L.absent(m) ? null : schemePos(m, b);
   add(w, { ...caret(schemePos(p, b)), mark, markActive: mark !== null });
+  E.lastCommand = false;
   normalize(w); Ed.scheduleRender(); return false;
 });
 D('remove-cursor', 'POINT', 'Remove a secondary cursor at POINT, leaving the main cursor alone.', ([p]: SchemeValue[]) => {
+  if (pass) return signal('user-error', 'Cannot change the cursor set during replay');
   const w = currentWindow(), s = get(w), pt = schemePos(p, w.buffer), c = s?.extras.find(c => c.pt.pos === pt);
   if (!c || !s) return false;
-  remove(s, c); Ed.scheduleRender(); return true;
+  remove(s, c); E.lastCommand = false; Ed.scheduleRender(); return true;
 });
 D('for-each-cursor', 'THUNK', 'Call THUNK at each cursor of the selected window, main first.', ([f]: SchemeValue[]) => {
+  if (pass) return signal('user-error', 'Cannot nest cursor replay');
   const w = currentWindow(), s = get(w), invoke = () => L.callProc(f, []);
   return s?.extras.length ? each(w, s, invoke, false) : invoke();
 });
@@ -477,14 +740,14 @@ for (const [name, doc, fn] of [
   ['add-region-lines', 'Add one cursor per line of the active region.', regionLines],
   ['skip-match', 'Drop the current occurrence and select the next one instead.', () => matches(1, true)],
 ] as const) {
-  CMD(`cursor-${name}`, '', '', doc, fn);
+  CMD(`cursor-${name}`, '', '', doc, () => pass ? signal('user-error', 'Cannot change the cursor set during replay') : fn());
 }
 globalThis.EdCursors = { overlays: w => get(w)?.extras.map(position) ?? [], count: w => (get(w)?.extras.length ?? 0) + 1,
   primaryRegion(w) {
     const parked = get(w)?.parked;
     return parked ? position(parked) : w !== selected() && owners.get(w.buffer)?.size ? null : undefined;
   },
-  toggle, discard, park, activate, pointMoved, edited, snapshot, restore, run, cancel, secondary, record, read,
+  toggle, discard, park, activate, pointMoved, edited, preview, snapshot, restore, run, cancel, secondary, record, read,
   recordPrompt(value) { if (pass && !pass.single) pass.prompts.push(value); },
   readPrompt() { return pass?.prompts[pass.promptIndex++] ?? Ed.quietQuit(); },
   single: () => { if (pass) pass.single = true; } };

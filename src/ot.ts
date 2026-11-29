@@ -107,6 +107,26 @@ const isInsert = (x: unknown): x is string => typeof x === 'string';
 function single(pos: number, delLen: number, ins: string, len: number) { const o = Op(); retain(o, pos); del(o, delLen); insert(o, ins); retain(o, len - pos - delLen); return o; }
 /* Sequential OPS against a text of length LEN as one operation. */
 function fromOps(ops: EdOTOp[], len: number) {
+  // Cursor batches are emitted right-to-left in the original coordinates.
+  // Compose them directly; applying compose to a growing prefix would rescan
+  // all preceding components once per caret.
+  if (ops.length > 1) {
+    let next = len + 1, valid = true;
+    for (const [pos, removed] of ops) {
+      if (pos < 0 || pos >= next || pos + removed.length > Math.min(len, next)) { valid = false; break; }
+      next = pos;
+    }
+    if (valid) {
+      const out = Op();
+      let pos = 0;
+      for (let i = ops.length - 1; i >= 0; i--) {
+        const [at, removed, ins] = ops[i];
+        retain(out, at - pos); insert(out, ins); del(out, removed.length);
+        pos = at + removed.length;
+      }
+      return retain(out, len - pos);
+    }
+  }
   let o: EdTextOperation | null = null, cur = len;
   for (const [pos, d, ins] of ops) {
     if (pos < 0 || pos + d.length > cur) throw new OTError('bad_edit', `position ${pos} is outside the text (length ${cur})`);

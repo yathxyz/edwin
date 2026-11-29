@@ -647,6 +647,7 @@ interface Rope {
   flat: string | null;
   ci: number;
   reset(s: string): void;
+  fork(): Rope;
   readonly length: number;
   fix(): void;
   /* the chunk holding P */

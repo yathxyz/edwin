@@ -673,6 +673,7 @@ function checkRO(b: EdBuffer) { if (b.readOnly && !E.inhibitRO && !(L.get('inhib
    LEN characters at version V; O is the edit's origin. Caches and the worker mirrors use this log;
    the undo tree owns its own references to recorded deltas. */
 const LOG_UNITS = 4 * 1024 * 1024, LOG_EDITS = 4096;
+const cursorUndoScope = new WeakMap<EdBuffer, EdSnap>();
 function clearEditLog(b: EdBuffer) {
   b.log.length = 0;
   (b as Buffer)._logUnits = 0;
@@ -680,6 +681,11 @@ function clearEditLog(b: EdBuffer) {
 function logEdit(b: Buffer, pos: number, del: string, ins: string) {
   const log = b.log, entry: EdLogEntry = { v: ++b.ver, pos, del, ins, len: b.rope.length, o: E.editOrigin };
   const units = del.length + ins.length;
+  const capture = cursorUndoScope.get(b);
+  if (capture?.cursorEdits) {
+    capture.cursorEdits.push(entry);
+    capture.cursorUnits = (capture.cursorUnits ?? 0) + units + 32;
+  }
   if (units > LOG_UNITS) clearEditLog(b);
   else {
     log.push(entry);
@@ -700,6 +706,7 @@ function logEdit(b: Buffer, pos: number, del: string, ins: string) {
     b._foldVer = (b._foldVer || 0) + 1;
   }
   if (hooks.edited) hooks.edited(b, entry);
+  return entry;
 }
 function trimLog(b: Buffer) {
   let min = b.ver;
@@ -857,6 +864,8 @@ function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: strin
    reverts and undo all come through here; hooks.applied tells the protocol client (sync.ts). Returns
    the ops as applied, with the removed text read from the buffer. */
 function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string) {
+  const preview = globalThis.EdCursors?.preview(b, ops, origin);
+  if (preview) return preview;
   const out: EdAppliedOp[] = [], eff = origin || E.editOrigin;
   withOrigin(eff, () => {
     for (const op of ops) {
@@ -866,13 +875,69 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
     }
   });
   if (whole !== undefined && b.rope.length === whole.length) b.rope.flat = whole;
-  if (out.length) {
-    globalThis.EdCursors?.edited(b, out);
-    if (hooks.applied) hooks.applied(b, out, eff);
-    for (const f of E.frames) if (f.sel && leaves(f.wroot).some(w => w.buffer === b)) frameEvent('edited', f, b);
-    scheduleRender();
-  }
+  publishEdits(b, out, eff);
   return out;
+}
+function publishEdits(b: EdBuffer, out: EdAppliedOp[], origin: string) {
+  if (!out.length) return;
+  globalThis.EdCursors?.edited(b);
+  hooks.applied?.(b, out, origin);
+  for (const f of E.frames) if (f.sel && leaves(f.wroot).some(w => w.buffer === b)) frameEvent('edited', f, b);
+  scheduleRender();
+}
+/* Patches are disjoint in the original revision. Apply right-to-left so their
+   offsets stay valid, then sweep the sorted markers once in that same space. */
+function applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish: () => void) {
+  checkRO(b);
+  const capture = cursorUndoScope.get(b);
+  if (capture?.cursorEdits) {
+    let units = (b.pendingUndo?.cursorUnits ?? 0) + (capture.cursorUnits ?? 0);
+    for (const edit of edits) units += edit.del + edit.ins.length + 32;
+    if (units > LOG_UNITS) signal('user-error', 'Multiple-cursor edit exceeds the undo budget');
+  }
+  const first = edits[0].pos, last = edits.at(-1)!, end = last.pos + last.del;
+  const hk = changeHooks(), ver = b.ver;
+  if (hk) {
+    runChangeHook(b, 'before-change-functions', [first + 1, end + 1]);
+    if (b.ver !== ver) signal('user-error', 'A change hook modified the buffer before the cursor edit');
+  }
+  const out: EdAppliedOp[] = [], entries: EdLogEntry[] = [];
+  for (let i = edits.length - 1; i >= 0; i--) {
+    const { pos, del, ins } = edits[i], removed = b.rope.splice(pos, del, ins);
+    entries[i] = logEdit(b as Buffer, pos, removed, ins);
+    out.push([pos, removed, ins]);
+  }
+  const sw = selWin();
+  b.pt = cursorPatchPoint(edits, b.pt, true);
+  for (const w of allWindows()) if (w.buffer === b && w !== sw) w.pt = cursorPatchPoint(edits, w.pt, true);
+  const sorted = [...b.markers].filter(m => m.pos !== null).sort((a, z) => a.pos! - z.pos!);
+  const remember = (i: number, m: EdMarker | EdTempMarker, p: number, q: number) => {
+    const entry = entries[i];
+    let moved = markersMoved.get(entry);
+    if (!moved) markersMoved.set(entry, moved = []);
+    moved.push([m, p, !!m.dead, q]);
+  };
+  let at = -1;
+  for (const m of sorted) {
+    const p = m.pos!;
+    while (at + 1 < edits.length && edits[at + 1].pos <= p) at++;
+    if (at < 0) continue;
+    const edit = edits[at], edge = edit.pos + edit.del;
+    const inside = p < edge || !edit.del && p === edge;
+    const q = inside ? edit.pos + ((m as EdMarker).type === 'after' ? edit.ins.length : 0) : p + edit.ins.length - edit.del;
+    if (edit.del && p > edit.pos && p <= edge) remember(at, m, p, q);
+    if (edit.del && inside) m.dead = true;
+    // A marker at an adjacent left deletion's end is first visited by the
+    // right patch, then by the left one if it still sits on the boundary.
+    const prev = edits[at - 1];
+    if (prev?.del && q === p && p === edit.pos && prev.pos + prev.del === p)
+      remember(at - 1, m, p, p + prev.ins.length - prev.del);
+    m.pos = q + edit.target - edit.pos;
+  }
+  b.modified = true;
+  finish();
+  publishEdits(b, out, E.editOrigin);
+  if (hk) runChangeHook(b, 'after-change-functions', [first + 1, last.target + last.ins.length + 1, end - first]);
 }
 /* The per-op entry the server and the editing primitives use: one change at POS of N characters into INS;
    the origin is the current one (Ed.withOrigin). Returns the removed text. */
@@ -1782,11 +1847,12 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean) {
   const n = b.ver - before.ver, last = b.log.length;
   const prior = (b as Buffer)._history;
   if (!n || (prior && prior.ver > before.ver)) return; // a reset/save command already handled this edit
-  if (n > 4096 || n > last || b.log[last - n].v !== before.ver + 1) { clearUndo(b); return; }
+  const captured = before.cursorEdits;
+  if (!captured && (n > LOG_EDITS || n > last || b.log[last - n].v !== before.ver + 1)) { clearUndo(b); return; }
   const h = prior?.tree && prior.ver === before.ver ? prior : historyAt(b as Buffer, before);
   const tree = h.tree!, node = tree.current;
   let ops: EdLogEntry[];
-  if (coalesce && h.typeRun < 20 && node.data.ops && !node.children.length && node.id !== h.saved) {
+  if (coalesce && !node.data.cursors && h.typeRun < 20 && node.data.ops && !node.children.length && node.id !== h.saved) {
     h.typeRun++;
     ops = node.data.ops;
     node.data.mark = b.mark;
@@ -1795,14 +1861,17 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean) {
     h.typeRun = 0;
     node.data.mark = before.mark;
     node.data.modified = before.modified;
-    ops = [];
+    ops = captured ?? [];
     const after = before.cursors && globalThis.EdCursors?.snapshot(b, before.cursors.window);
     tree.append({ mark: b.mark, modified: b.modified, ops,
       cursors: before.cursors && after ? { before: before.cursors, after } : undefined });
   }
-  let units = 0;
-  for (let i = last - n; i < last; i++) { const e = b.log[i]; ops.push(e); units += e.del.length + e.ins.length; }
-  tree.addWeight(n, units);
+  if (captured) tree.addWeight(1, before.cursorUnits ?? 0);
+  else {
+    let units = 0;
+    for (let i = last - n; i < last; i++) { const e = b.log[i]; ops.push(e); units += e.del.length + e.ins.length; }
+    tree.addWeight(n, units);
+  }
   h.ver = b.ver;
   if (h.savedVer === b.ver) h.saved = tree.current.id;
 }
@@ -1911,6 +1980,12 @@ function finishUndo(b: EdBuffer, before: EdSnap) {
   if (E.suppressUndo || b.shared) return;
   if (E.noUndo) { b.pendingUndo = null; return; }
   if (b.ver === before.ver && !b.pendingUndo) return;
+  if (b.pendingUndo && before.cursorEdits) {
+    const pending = b.pendingUndo;
+    pending.cursorEdits ??= b.log.filter(e => e.v > pending.ver && e.v <= before.ver);
+    for (const entry of before.cursorEdits) pending.cursorEdits.push(entry);
+    pending.cursorUnits = (pending.cursorUnits ?? 0) + (before.cursorUnits ?? 0);
+  }
   if (hooks.inSession && hooks.inSession(b)) { if (!b.pendingUndo) b.pendingUndo = before; return; }
   const base = b.pendingUndo || before, inSession = b.pendingUndo !== null;
   b.pendingUndo = null;
@@ -1941,6 +2016,11 @@ async function runCommand(def: SchemeValue, keys?: string) {
   E.miniFlash = '';
   const b = E.current, before = snap(b), wasActive = b.markActive, pin = b.pin;
   before.cursors = globalThis.EdCursors?.snapshot(b);
+  const priorCapture = cursorUndoScope.get(b);
+  if (!b.shared && (before.cursors || b.pendingUndo?.cursorEdits)) {
+    before.cursorEdits = [];
+    cursorUndoScope.set(b, before);
+  }
   if (before.ver < b.pin) b.pin = before.ver;
   E.keepPrefix = false; E.keepMark = false; E.noUndo = false;
   if (E.depth === 0) L.S.resetStack();
@@ -1954,6 +2034,9 @@ async function runCommand(def: SchemeValue, keys?: string) {
   }
   catch (e) { failed = true; reportError(e); flushReplay(); }
   finally {
+    if (before.cursorEdits) {
+      if (priorCapture) cursorUndoScope.set(b, priorCapture); else cursorUndoScope.delete(b);
+    }
     if (b.shared && before.cursors) hooks.finishCursorUndo?.(b, before);
     finishUndo(b, before);
     b.pin = pin;
@@ -2933,6 +3016,7 @@ ${parenDepths}`;
 globalThis.Ed = {
   E, hooks, host, Frame, FrameState, makeFrame, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   Marker, shiftMarkers, editText, applyOps, withOrigin, runHookSafely, removeHookEverywhere,
+  applyCursorEdits,
   setBufferFolds, getBufferFolds,
   applyBackgroundEdit,
   resetLocalText,

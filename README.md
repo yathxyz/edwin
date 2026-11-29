@@ -47,6 +47,8 @@ Editing commands run at each cursor. Kills and unnamed Vim register contents are
 cursor, so yanking puts each cursor's own text back. One undo reverts the whole edit and restores
 the cursor set. In Evil, occurrence selections open characterwise Visual state, and insert
 sessions and `.` repeat work across the set.
+Each cursor computes its edit against the same text. Overlapping deletions remove their union;
+nonrectangular unions of Visual blocks keep their individual rectangles so no extra text is selected.
 
 Scheme: `(cursors)` returns `(point mark active main)` entries, main first, with one-based
 positions. Use `(add-cursor point [mark])`, `(remove-cursor point)`, or `(for-each-cursor thunk)`.
