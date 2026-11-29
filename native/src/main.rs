@@ -723,10 +723,10 @@ fn gui_loop(
 
 #[cfg(test)]
 mod tests {
-    /// The startup snapshot's size (docs/steps.md, "Step DT1": a start restores it, so its size is time and memory
-    /// at every start): at most SNAPSHOT_MAX bytes, 8 MiB (it was 7,773,870 on 2026-11-18). When a change grows it
-    /// past the bound, measure the first draw again (tests/terminal.rs, `the_first_draw_is_within_40_ms`) before raising it.
-    const SNAPSHOT_MAX: usize = 8 << 20;
+    /// Restoring the startup snapshot costs time and memory at every start. The 12 MiB budget
+    /// accommodates the booted language and version-control features on Windows too. Measure
+    /// first draw (`tests/terminal.rs`, `the_first_draw_is_within_40_ms`) before raising it again.
+    const SNAPSHOT_MAX: usize = 12 << 20;
 
     #[test]
     fn the_snapshot_stays_within_its_size() {

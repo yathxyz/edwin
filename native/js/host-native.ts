@@ -409,6 +409,7 @@ function moduleLoader(suffix: string): EdHostModules {
 
 function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdHost {
   const attrs = new Map<string, unknown>(), vars = new Map<string, string>(), suspend: (() => void)[] = [];
+  const shipped = new Map<string, string>();
   // SSH edwind supplies Scheme init and image entries; they must not launch programs on this machine.
   const localPrograms = !N.edwind()?.[0].startsWith('ssh://');
   const storage = opts.storage || deferredStorage();
@@ -418,7 +419,13 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     storage, files,
     ...(localPrograms && N.procSpawn ? { proc } : {}),
     ...(N.synParse ? { syntax } : {}),
-    config: N.shippedConfig,
+    config(name) {
+      const cached = shipped.get(name);
+      if (cached !== undefined) return cached;
+      const text = N.shippedConfig(name);
+      if (text !== null) shipped.set(name, text);
+      return text;
+    },
     userConfig: name => tryRead(join(CONFIG_DIR, name)),
     readFile: p => tryRead(p),
     page: {
