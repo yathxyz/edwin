@@ -12,34 +12,48 @@ execute the module. Use `(require 'edwin-example)` and then `(edwin-example-hell
 | Editor command | Scheme form | Shell command |
 | --- | --- | --- |
 | `module-install` | `(module-install "edwin-example")` | `edwin --module-install edwin-example` |
-| `module-update` | `(module-update "edwin-example")` | `edwin --module-update edwin-example` |
+| `module-update` | `(module-update "edwin-example")` | `edwin --module-update edwin-example [VERSION]` |
 | `module-remove` | `(module-remove "edwin-example")` | `edwin --module-remove edwin-example` |
 | `module-list` | `(module-list)` | `edwin --module-list` |
 | `module-index-update` | `(module-index-update)` | `edwin --module-index-update` |
 
 Use Scheme forms from an open editor frame, for example with `M-:`. The CLI reads approval from stdin.
-An installation requires a `yes` after Edwin shows the name, source URL, version and SHA-256. Updating
-also shows the installed version and hash. Cancel a prompt or an in-progress download with `C-g` in the
-editor. These commands are unavailable in edwind, the browser and attached frames.
+An installation requires a `yes` after Edwin shows the name, version, SHA-256, source origin, full URL
+and index provenance. Updating also shows the installed version and hash. Use `PageUp` and `PageDown`
+to review long approval text without closing the prompt, or `C-g` to cancel the prompt or a download.
+Module management is unavailable in edwind, the browser and attached frames.
 
 The [bundled index](../modules/index.json) is embedded in Edwin. `module-index-update` explicitly fetches
 a replacement from [one fixed HTTPS URL](https://raw.githubusercontent.com/yathxyz/edwin/main/modules/index.json)
-and keeps that copy locally. Edwin never checks in the background. `module-list` reads only the local index
-and installed records. If you trust another index, list its URL in your `init.scm`:
+and keeps that copy locally. Approvals distinguish the embedded index from the refreshed copy and show
+the refresh URL and UTC fetch date when known. Edwin never checks in the background. `module-list` reads
+only the local index and installed records. For additional indexes in the editor, set their URLs in `init.scm`:
 
 ```scheme
 (set! module-index-urls '("https://modules.example.org/index.json"))
 ```
 
-For installs, the built-in index (or its refreshed copy) has first claim on a name. Only an explicit
-install lookup for a name absent from that index consults your additional indexes, in order. Updates use
-the original index, which must still be configured. Changing a published version's hash is refused;
-publish new bytes under a new version.
+The management CLI does not run `init.scm`. For CLI install and update, set additional indexes in
+`module-indexes.json` beside `init.scm` (normally `~/.config/edwin/module-indexes.json`), as a JSON array:
 
-Edwin runs `curl` (`curl.exe` on Windows) from `PATH`, without a shell or curl config; download commands
-fail if it is absent. Only HTTPS is accepted, including redirect targets; built-in index refresh does not
-follow redirects. A module's SHA-256 is checked against the exact downloaded bytes before any extraction.
-**The hash proves that the index and the download agree, not that the module is safe.**
+```json
+["https://modules.example.org/index.json"]
+```
+
+Names from the embedded official index and any cached official refresh remain reserved when the
+official index drops them. Additional indexes are consulted in order only for unreserved names.
+Updates look up the original index, which must still be configured and allowed to supply the name.
+An implicit update requires strictly higher SemVer precedence. To select a lower or otherwise unordered
+release, give its exact version explicitly, for example `(module-update "edwin-example" "1.0.0")`.
+The target must be either an already retained local version or the
+version now offered by its index. A retained version is reactivated locally without a download.
+Publish changed bytes under a new version, not a new hash for the same version.
+
+Edwin runs `curl` from `PATH`, without a shell or curl config; download commands fail if it is absent.
+All downloads use HTTPS and refuse redirects. The index over HTTPS is the trust root for fetched
+metadata: a compromised index can supply both a different URL and a new hash. Edwin checks SHA-256
+against the exact downloaded bytes before extraction. **The hash proves that the index and the download
+agree, not that the module is safe.**
 
 The index maps lowercase module names to objects with `description`, `source`, `version` and lowercase
 `sha256` fields. The source URL path ends in `.scm`, `.so`, `.dll` or `.tar`. Single files install as
@@ -54,8 +68,10 @@ Managed versions live under `$XDG_DATA_HOME/edwin/managed-modules` (default
 `~/.local/share/edwin/managed-modules`, or `%LOCALAPPDATA%\edwin\managed-modules` on Windows).
 `require` searches the usual hand-placed `load-path` first, then the active managed version. Updates keep
 previous managed versions on disk; `module-remove` removes all managed versions of that name, not anything
-on `load-path`. Restart Edwin to use a new version if the feature has already been loaded. Windows
-may refuse to remove a loaded DLL until the editor that loaded it exits.
+on `load-path`. Restart Edwin to use a new version if the feature has already been loaded.
+On Unix, Edwin flushes staged files and directories before publication and makes the version durable
+before changing the active pointer. Managed-store changes are unavailable on Windows because Edwin
+cannot guarantee durable directory publication there. Listing and hand-placed loading still work.
 
 ## Build and load native libraries by hand
 

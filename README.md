@@ -28,8 +28,9 @@ See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revis
 
 Standalone desktop Edwin installs modules by name: `M-x module-install RET edwin-example RET` or
 `edwin --module-install edwin-example`. Review the URL, version and SHA-256 before approving. Modules run
-with your rights; the hash checks agreement with the index, not safety. See [modules](docs/modules.md) for
-updates, removal, index configuration and loading hand-placed C, Rust or Scheme modules.
+with your rights. For fetched metadata, the index over HTTPS is the trust root: a compromised index can
+authorize different code. The hash checks agreement with the index, not safety. See [modules](docs/modules.md)
+for updates, removal, index configuration and loading hand-placed C, Rust or Scheme modules.
 
 ## Tabs and saved layouts
 
