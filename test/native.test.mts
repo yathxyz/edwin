@@ -252,9 +252,10 @@ test('a slow frame open leaves the whole welcome deadline after hello', () => {
   let now = 0;
   const sent: string[] = [], errors: string[] = [], exits: number[] = [];
   const scm = new URL('../scm/', import.meta.url);
+  const shipped = new Map(readdirSync(scm).map(f => [f, readFileSync(new URL(f, scm), 'utf8')]));
   const ctx = vm.createContext({
-    __scm: Object.fromEntries(readdirSync(scm).map(f => [f, readFileSync(new URL(f, scm), 'utf8')])),
     __n: {
+      shippedConfig: (name: string) => shipped.get(name) ?? null,
       now: () => now, args: () => [], client: () => true, windows: () => false, edwind: () => ['/test.sock', 1],
       moduleSuffix: () => null, workerCount: () => 1,
       env: () => null, cwd: () => '/', readFile: () => null, readFileBytes: () => null, mkdirs() {}, guiSize: () => null,

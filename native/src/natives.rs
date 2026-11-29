@@ -185,6 +185,19 @@ fn load(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v
     }
 }
 
+fn shipped_config(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let name = arg_str(scope, &args, 0);
+    if let Some((_, text)) = sources::SCM.iter().find(|(file, _)| *file == name) {
+        ret_str(scope, &mut rv, text);
+    } else {
+        rv.set(v8::null(scope).into());
+    }
+}
+
 fn print(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let s = arg_str(scope, &args, 0);
     let _ = std::io::stdout().write_all(s.as_bytes());
@@ -1695,7 +1708,8 @@ fn program_cancel(
 macro_rules! natives {
     ($m:ident) => {
         $m!(
-            "load" load, "args" args, "print" print, "eprint" eprint, "env" env, "cwd" cwd, "now" now,
+            "load" load, "shippedConfig" shipped_config, "args" args, "print" print,
+            "eprint" eprint, "env" env, "cwd" cwd, "now" now,
             "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat,
             "fileStamp" file_stamp, "sameFile" same_file, "realpath" realpath, "readDir" read_dir,
             "previewFile" preview_file, "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
@@ -1744,7 +1758,7 @@ pub fn external_refs() -> &'static v8::ExternalReferences {
     })
 }
 
-/// Put __n (the natives) and __scm (the shipped Scheme) on the global object.
+/// Put __n on the global object. Shipped Scheme text stays in the binary until it is requested.
 pub fn install(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) {
     let n = v8::Object::new(scope);
     macro_rules! put {
@@ -1757,14 +1771,8 @@ pub fn install(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) {
         )*};
     }
     natives!(put);
-    let scm = v8::Object::new(scope);
-    for (name, text) in sources::SCM {
-        let v = v8::String::new(scope, text).unwrap();
-        set(scope, scm, name, v.into());
-    }
     let g = context.global(scope);
     set(scope, g, "__n", n.into());
-    set(scope, g, "__scm", scm.into());
 }
 
 #[cfg(test)]

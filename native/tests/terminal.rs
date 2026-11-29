@@ -1928,6 +1928,20 @@ fn the_cold_start_works_as_the_snapshot_does() {
 }
 
 #[test]
+fn a_shipped_library_can_be_loaded_after_startup() {
+    for env in [&[][..], &[("EDWIN_NO_SNAPSHOT", "1")][..]] {
+        let d = workdir("shipped-library");
+        let mut t = Pty::spawn(&d, &[], env);
+        t.ready().keys_until(
+            ":(begin (require 'debug) (when (bound? 'debugger-show-locals) (message \"Shipped library ~a\" 'loaded)))\r",
+            b"Shipped library loaded",
+        );
+        t.keys(":q!\r");
+        assert_eq!(t.exit(), 0);
+    }
+}
+
+#[test]
 fn scheme_workers_start_on_demand_and_return_values_through_the_terminal_host() {
     let d = workdir("scheme-workers");
     let config = d.join("config/edwin");

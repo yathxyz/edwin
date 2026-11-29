@@ -352,8 +352,9 @@ cargo build --manifest-path native/Cargo.toml --locked --target x86_64-pc-window
 ```
 
 Scoop downloads `edwin-VERSION-windows-x64.zip` from `vVERSION`; its `.sha256` companion contains only the
-lowercase digest. The editor embeds its V8 snapshot, ICU data and shipped sources; the archive includes
-the app-local MSVC runtime. `edwind.cmd` uses the packaged `server/` (with production `node_modules`),
+lowercase digest. The editor embeds its V8 snapshot, ICU data and shipped sources. The native host
+reads shipped Scheme text on demand from the binary rather than preloading it into the snapshot.
+The archive includes the app-local MSVC runtime. `edwind.cmd` uses the packaged `server/` (with production `node_modules`),
 `src/` (with stripped JavaScript) and `scm/`. It needs Node 22.19.0 or newer on `PATH` (Node 24 is used
 in CI), and takes the usual `--config` argument. Node is not included.
 
