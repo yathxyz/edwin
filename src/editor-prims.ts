@@ -405,8 +405,12 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
     if (b.saving) return signal('user-error', `${b.name}: Brain save in progress; not killing buffer`);
     if (b.modified) return signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
   }
-  if (E.buffers.includes(b)) { const save = E.current; E.current = b; try { Ed.runHookSafely('kill-buffer-hook', []); } finally { E.current = save === b ? b : save; } }
-  E.buffers = E.buffers.filter(x => x !== b);
+  if (E.buffers.includes(b)) {
+    const save = E.current; E.current = b;
+    try { Ed.runHookSafely('kill-buffer-hook', []); } finally { E.current = save; }
+    E.buffers = E.buffers.filter(x => x !== b);
+    Ed.hooks.bufferKilled?.(b);
+  }
   if (!E.buffers.length) Ed.getBufferCreate('*scratch*');
   if (b.shared && Ed.hooks.killShared) Ed.hooks.killShared(b);
   const here = Ed.windowList();
@@ -623,57 +627,13 @@ CMD('previous-history-element', '', '', 'Recall the previous minibuffer input.',
 CMD('next-history-element', '', '', 'Recall the next minibuffer input.', () => { Ed.historyMove(-1); return false; });
 
 /* ---------- Lisp evaluation ---------- */
-function bufLex(b: EdBuffer) { return Ed.lexOf(b)!; }
-function sexpEnd(b: EdBuffer) { return Ed.hooks.sexpEnd ? Ed.hooks.sexpEnd(b) : b.pt; }
-function lastSexp(b: EdBuffer) {
-  const end = sexpEnd(b);
-  const start = Ed.backwardSexp(b.text, bufLex(b), end);
-  if (start === null) signal('scan-error', 'Containing expression ends prematurely');
-  return L.read(b.rope.slice(start!, end));
+function evalText(text: string, file?: string) {
+  for (const f of L.S.readAll(text, file)) { L.resetOps(); L.ev(f); }
 }
-function evalForm(f: SchemeValue) { L.resetOps(); return L.ev(f); }
-function showValue(v: SchemeValue) { const s = pr(v, true); Ed.message(typeof v === 'number' && Number.isInteger(v) && v >= 0 ? `${s} (#x${v.toString(16)}, #o${v.toString(8)}${v >= 32 && v < 127 ? ', #\\' + String.fromCharCode(v) : ''})` : s); return v; }
-/* In served mode the interactive evaluations go to the server image (R4.15): hooks.evalServer(text,
-   {insert}) sends call{form} and shows the printed value when the result arrives. */
-const lastSexpText = (b: EdBuffer) => { const end = sexpEnd(b), start = Ed.backwardSexp(b.text, bufLex(b), end); if (start === null) signal('scan-error', 'Containing expression ends prematurely'); return b.rope.slice(start!, end); };
-CMD('eval-last-sexp', 'P', 'INSERT', 'Evaluate the sexp before point and show its value. With C-u, insert the value.', ([ins]) => {
-  const b = cur();
-  if (Ed.hooks.evalServer) return Ed.hooks.evalServer(lastSexpText(b), { insert: truthy(ins) ? 'inline' : null, buf: b });
-  const v = evalForm(lastSexp(b));
-  if (truthy(ins)) { b.pt = sexpEnd(b); Ed.insertText(b, pr(v, true)); } else showValue(v);
-  return v;
-});
-CMD('eval-print-last-sexp', '*', '', 'Evaluate the sexp before point and insert its value on a new line.', () => {
-  const b = cur();
-  if (Ed.hooks.evalServer) return Ed.hooks.evalServer(lastSexpText(b), { insert: 'line', buf: b });
-  const v = evalForm(lastSexp(b));
-  b.pt = sexpEnd(b); Ed.insertText(b, '\n' + pr(v, true) + '\n'); return v;
-});
-CMD('eval-defun', '', '', 'Evaluate the top-level form around or after point.', () => {
-  const b = cur(), t = b.rope, cls = bufLex(b);
-  let s = Ed.bol(t, b.pt);
-  while (s > 0 && !(t.at(s) === '(' && cls[s] === Ed.C.PAR)) s = Ed.bol(t, s - 1);
-  if (!(t.at(s) === '(' && cls[s] === Ed.C.PAR)) { s = t.indexOf('(', b.pt); if (s < 0) signal('user-error', 'No top-level form here'); }
-  const e = Ed.forwardSexp(t, cls, s); if (e === null) signal('scan-error', 'Unbalanced parentheses');
-  if (Ed.hooks.evalServer) return Ed.hooks.evalServer(t.slice(s, e!), { buf: b });
-  return showValue(evalForm(L.read(t.slice(s, e!))));
-});
-function evalText(text: string) { let last: SchemeValue = false; for (const f of L.readAll(text)) last = evalForm(f); return last; }
-CMD('eval-buffer', '', '&optional BUFFER', 'Evaluate every form in the buffer.', ([b]) => {
-  const buf = Ed.toBuffer(b === undefined ? false : b);
-  if (Ed.hooks.evalServer) return Ed.hooks.evalServer(buf.text, { buf, done: `Evaluated ${buf.name}` });
-  evalText(buf.text); Ed.message(`Evaluated ${buf.name}`); return false;
-});
-CMD('eval-region', 'r', 'START END', 'Evaluate every form in the region.', ([s, e]) => {
-  const b = cur(), [a, z] = region(b, s, e); b.markActive = false;
-  if (Ed.hooks.evalServer) return Ed.hooks.evalServer(b.rope.slice(a, z), { buf: b });
-  evalText(b.rope.slice(a, z)); return false;
-});
-CMD('eval-expression', 'xEval: ', 'EXP', 'Evaluate EXP and show its value.', ([x]) => (Ed.hooks.evalServer ? Ed.hooks.evalServer(pr(x, true), {}) : showValue(evalForm(x))));
 CMD('forward-sexp', '^p', '&optional N', 'Move forward over N balanced expressions.', ([n]) => sexpMove(optNum(n, 1)));
 CMD('backward-sexp', '^p', '&optional N', 'Move backward over N balanced expressions.', ([n]) => sexpMove(-optNum(n, 1)));
 function sexpMove(n: number) {
-  const b = cur(), cls = bufLex(b);
+  const b = cur(), cls = Ed.lexOf(b)!;
   for (let k = 0; k < Math.abs(n); k++) {
     const p = n > 0 ? Ed.forwardSexp(b.text, cls, b.pt) : Ed.backwardSexp(b.text, cls, b.pt);
     if (p === null) signal('scan-error', 'Containing expression ends prematurely');
@@ -682,7 +642,7 @@ function sexpMove(n: number) {
   return false;
 }
 CMD('backward-up-list', '^p', '&optional N', 'Move backward out of N levels of parentheses.', ([n]) => {
-  const b = cur(), cls = bufLex(b);
+  const b = cur(), cls = Ed.lexOf(b)!;
   for (let k = 0; k < optNum(n, 1); k++) { const p = Ed.upList(b.text, cls, b.pt); if (p === null) signal('scan-error', 'Unbalanced parentheses'); b.pt = p!; }
   return false;
 });
@@ -1396,6 +1356,7 @@ D('%define-derived-mode', 'child parent name body', 'define-derived-mode: CHILD 
   if (typeof body === 'function') majorBodies.set(child, body); else majorBodies.delete(child);
   let km = L.get(child + '-map'); if (!(km instanceof Ed.Keymap)) { km = new Ed.Keymap(child + '-map'); L.set(child + '-map', km); }
   if (parent) { let pk = L.get(parent + '-map'); if (!(pk instanceof Ed.Keymap)) { pk = new Ed.Keymap(parent + '-map'); L.set(parent + '-map', pk); } if (pk !== km) (km as EdKeymap).parent = pk as EdKeymap; }
+  else (km as EdKeymap).parent = null;
   L.defvar(child + '-hook', NIL, `Procedures called when ${child} is turned on.`);
   CMD(child, '', '', `Switch the current buffer to ${typeof nm === 'string' ? nm : child} mode${parent ? `, derived from ${parent}` : ''}.`, () => switchMajorMode(cur(), child));
   return c;
@@ -1506,7 +1467,6 @@ CMD('text-scale-adjust', 'p', 'INC', 'Make the text of this frame larger (C-x C-
 CMD('text-scale-increase', 'p', 'INC', 'Make the text of this frame INC steps larger.', ([n]) => textScale(scaleSteps(n)));
 CMD('text-scale-decrease', 'p', 'DEC', 'Make the text of this frame DEC steps smaller.', ([n]) => textScale(-scaleSteps(n)));
 CMD('ignore', '', '', 'Do nothing.', () => false);
-CMD('eval-in-frame', 'xEval in frame: ', 'FORM', 'Evaluate FORM in this frame runtime, not in the server image: for debugging the frame itself (section 4.6).', ([x]) => showValue(evalForm(x)));
 /* The keys most browsers keep for themselves (R9.8), with what to press instead. */
 const BROWSER_KEYS = [
   ['C-w', 'closes the tab', 'C-<backspace> or M-DEL deletes a word; in Evil, C-w in Insert state works only in the installed app'],
@@ -1527,7 +1487,7 @@ CMD('describe-browser-keys', '', '', 'List the keys the browser keeps for itself
 /* A lazy config (org.scm) is evaluated at boot without a buffer; :e org.scm then shows the shipped text.
    The host reads the shipped files (R4.1): the page's Scheme blocks in a browser, scm/ under Node. */
 /* markdown.scm is loaded when the host has it (package E of E3); the standalone page may not carry it. */
-const CONFIG = [['emacs.scm'], ['evil.scm'], ['org.scm', 'lazy'], ['markdown.scm', 'lazy'], ['ai.scm', 'lazy'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['evil.scm'], ['org.scm', 'lazy'], ['markdown.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
 const shipped = (name: string) => host.config(name);
 /* In served mode (Ed.bootServed) every shipped file is evaluated lazily: the sources are edwind's files, not
    buffers of this runtime, so the buffer list and the completion word set hold only what the page opened. */
@@ -1542,10 +1502,10 @@ function loadConfig(name: string, lazy?: string | boolean) {
   const text = saved ?? orig;
   if (!lazy) { const b = Ed.getBufferCreate(name); b.text = text; b.file = host.files ? null : name; b.modified = false; b.pt = 0; }
   L.call('provide', [intern(name.replace(/\.scm$/, ''))]);   // (require 'org) does not load the shipped file again
-  try { evalText(text); return null; }
+  try { evalText(text, `edwin:scm/${name}`); return null; }
   catch (e) {
     const why = Ed.errorText(e);
-    if (saved !== null) { try { evalText(orig); } catch (e2) { /* keep going */ } }
+    if (saved !== null) { try { evalText(orig, `edwin:scm/${name}`); } catch (e2) { /* keep going */ } }
     return `Error in ${name}: ${why}${saved !== null ? ' (loaded the shipped version instead; M-x reset-config discards your copies)' : ''}`;
   }
 }
@@ -1553,7 +1513,7 @@ function loadConfig(name: string, lazy?: string | boolean) {
 function loadUserInit() {
   const text = host.userConfig('init.scm');
   if (text === null || text === undefined) return null;
-  try { evalText(text); return null; } catch (e) { return `Error in ~/.config/edwin/init.scm: ${Ed.errorText(e)}`; }
+  try { evalText(text, '~/.config/edwin/init.scm'); return null; } catch (e) { return `Error in ~/.config/edwin/init.scm: ${Ed.errorText(e)}`; }
 }
 CMD('reset-config', '', '', 'Restore the shipped emacs.scm, evil.scm and init.scm, forget saved copies, and evaluate them again.', () => {
   for (const [name] of CONFIG) {

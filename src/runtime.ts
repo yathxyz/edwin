@@ -75,12 +75,21 @@ function hookFns(name: string) {
   return out;
 }
 function runHook(name: string, ...args: SchemeValue[]) { for (const f of hookFns(name)) apply(f, args); }
+/* Global editor callbacks follow a binding; lexical closures keep their identity. */
+function liveCallback(f: SchemeValue): SchemeValue {
+  const name = typeof f === 'function' && (f as SchemeProcedure).procName;
+  return name && get(name) === f ? intern(name) : f;
+}
 function addHook(name: string, f: SchemeValue, append?: boolean) {
+  f = liveCallback(f);
   const cur = arr(get(name) ?? NIL);
   if (cur.some(x => x === f)) return;
   set(name, listOf(append ? [...cur, f] : [f, ...cur]));
 }
-function removeHook(name: string, f: SchemeValue) { set(name, listOf(arr(get(name) ?? NIL).filter(x => x !== f))); }
+function removeHook(name: string, f: SchemeValue) {
+  const ref = liveCallback(f);
+  set(name, listOf(arr(get(name) ?? NIL).filter(x => x !== ref)));
+}
 
 /* Characters: Scheme Char objects; accept numbers and one-character strings from older code. */
 const chr = (c: SchemeValue) => c instanceof Char ? String.fromCodePoint(c.code) : typeof c === 'number' ? String.fromCodePoint(c) : typeof c === 'string' ? c : null;
@@ -103,6 +112,7 @@ function evalText(text: string) { let v: SchemeValue = UNSPEC; for (const f of S
 g.L = {
   S, Sym, Pair, Char, SchemeError, NIL, UNSPEC, intern, listOf, arr, callProc, write, display, pr, signal, quit, isQuit, isQuietQuit, QUIET,
   truthy, absent, get, set, magic, defvar, toFn, fnOrNull, cmdSym, cmdName, isCommand, prop, put, call, apply, resetOps, runHook, hookFns, hooking, addHook, removeHook,
+  liveCallback,
   chr, code, mkchar, commandNames, functionNames, variableNames, D, CMD, alias, evalText, read: S.read, readAll: S.readAll, ev: S.evalForm,
   errorMessage: S.errorMessage, Escape: S.Escape, isList: S.isList, car: S.car, cdr: S.cdr, cons: S.cons, list: S.list, equal: S.equal,
 };
