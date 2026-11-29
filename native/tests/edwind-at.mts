@@ -3,8 +3,6 @@
 import fs from 'node:fs';
 import { makeDir, startEdwind, stopEdwind } from '../../test/edit-client.mts';
 const [socket, notes, pidfile] = process.argv.slice(2);
-// The terminal's hang-up when the frame exits is not the end (Node resets nohup's ignored SIGHUP at start).
-process.on('SIGHUP', () => {});
 const child = await startEdwind(makeDir({ socket, notesDir: notes }));
 function publish(file: string, content: string) {
   fs.writeFileSync(file + '.tmp', content);

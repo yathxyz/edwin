@@ -2545,7 +2545,9 @@ fn dash_a_starts_the_daemon_and_attaches() {
     std::fs::create_dir_all(&notes).unwrap();
     std::fs::write(notes.join("a.md"), "# Mine\n").unwrap();
     let script = format!(
-        "#!/bin/sh\nmkdir -p -m 700 \"$XDG_RUNTIME_DIR/edwin\"\nnohup node {} \"$XDG_RUNTIME_DIR/edwin/edit.sock\" {} {p} </dev/null >/dev/null 2>&1 &\n\
+        "#!/bin/sh\nmkdir -p -m 700 \"$XDG_RUNTIME_DIR/edwin\"\n\
+         EDWIND_LOG=1 python3 -c 'import subprocess, sys; subprocess.Popen(sys.argv[1:], start_new_session=True)' \
+         node {} \"$XDG_RUNTIME_DIR/edwin/edit.sock\" {} {p} </dev/null >>{p}.launcher.log 2>&1 || exit 1\n\
          [ -z \"$BEATEN\" ] && exit 0\nleft=400\nwhile [ ! -s {p} ] && [ \"$left\" -gt 0 ]; do sleep 0.05; left=$((left - 1)); done\n\
          [ -s {p} ] || exit 1\necho 'edwin: an edwind already runs' >&2; exit 1\n",
         helper.display(),
@@ -2585,7 +2587,10 @@ fn dash_a_starts_the_daemon_and_attaches() {
     while !log.exists() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let log = read(log);
+    let log = std::fs::read_to_string(&log).unwrap_or_else(|err| {
+        let launcher = std::fs::read_to_string(pidfile.with_extension("pid.launcher.log")).unwrap_or_default();
+        panic!("daemon did not publish {}: {err}; launcher output: {launcher}", log.display());
+    });
     assert!(
         log.contains(r#""kind":"frame","device":"terminal""#),
         "edwind log: {log}"
