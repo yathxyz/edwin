@@ -28,6 +28,21 @@ See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revis
 
 Native desktop Edwin can load trusted C and Rust modules at runtime. See [native modules](docs/modules.md).
 
+## Background jobs
+
+`M-x list-jobs` lists active and recently finished work, with its owner, elapsed time and progress.
+In `*Jobs*`, `c` cancels the job under point, `RET` shows its output or error, and `q` closes the list.
+`C-g` stops waiting for a job without cancelling it. Use `c` to stop the underlying work.
+Closing a project or killing a buffer cancels its jobs. Failed jobs report once in the echo area.
+An attached frame also lists the daemon's jobs; cancelling a daemon job there stops it on edwind.
+
+The mode line shows activity after 300 ms, with a count in the selected window and an indicator
+on the job's buffer. Work with known progress shows a short bar. Set `(set-animations! #f)` to
+keep indicators static; the browser also respects the system's reduced-motion preference.
+`(set! job-spinner-style 'ascii)` selects the default set (`ascii`, `dots`, or `bar`).
+Use `(set-job-spinner-style! 'network 'dots)` for a kind, or define your own one-cell frames with
+`(define-spinner-frames! 'cycle "1234")`. See [the job API](docs/threads.md#visible-editor-jobs).
+
 ## Tabs and saved layouts
 
 A tab is a set of split windows with its own selected window, buffer history, and window undo/redo.
@@ -61,7 +76,7 @@ it at the current zoom. Saved layouts do not change the window's text size.
 
 Restore asks before opening new paths outside the working directory, unusual daemon IDs, or any
 `/ssh:…` path, including paths in hidden histories. Answering no leaves the current layout in place.
-SSH restores run asynchronously and `C-g` cancels the read. The JSON is limited to 256 KiB, 32 tabs,
+SSH restores run asynchronously, and `C-g` stops the foreground wait. The JSON is limited to 256 KiB, 32 tabs,
 128 windows, and 20 history entries per tab or window. New files must be regular, at most 16 MiB each
 and within a 64 MiB restore budget. A small terminal shows only the selected pane when splits cannot
 fit, and hides the tab strip below four rows.
