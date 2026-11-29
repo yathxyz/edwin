@@ -137,6 +137,7 @@ test("a server only on the project's direnv PATH is found and started there; wit
   assert.equal(call.opts.env!.LSP_FROM_DIRENV, 'PATH_add bin # found');
   await Ed.lsp.ready(s);
   assert.equal(s.state, 'running');
+  await until(() => p.log().length >= 3, 'the server to record the initialized notification');
   assert.deepEqual(p.log().slice(0, 3), ['env PATH_add bin # found', 'initialize', 'initialized'], 'the server has the environment');
 
   /* a project with no .envrc: the same server is on no PATH; the command says so, no session is kept */
