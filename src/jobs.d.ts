@@ -1,0 +1,74 @@
+type EdJobKind = 'work' | 'network' | 'ai' | 'tangle';
+type EdJobState = 'running' | 'done' | 'failed' | 'cancelled';
+type EdJobOwner = EdBuffer | string | null;
+interface EdJobPlaceholder { buffer: EdBuffer; position(): number }
+interface EdJobProgress { fraction?: number; count?: number; total?: number; message?: string }
+interface EdJobWire {
+  id: number;
+  name: string;
+  state: EdJobState;
+  kind: EdJobKind;
+  owner: string | { buffer: string; name: string } | null;
+  foreground: boolean;
+  elapsed: number;
+  progress: EdJobProgress | null;
+  error?: string;
+  placeholder?: { buffer: string; ver: number; pos: number };
+}
+interface EdJobPeer {
+  buffer(id: string): EdBuffer | undefined;
+  request(action: 'cancel' | 'output', id: number): Promise<unknown>;
+}
+interface EdJobOptions {
+  name: string;
+  owner?: EdJobOwner;
+  kind?: EdJobKind;
+  foreground?: boolean;
+  quiet?: boolean;
+  placeholder?: EdJobPlaceholder;
+  // Results tied to a snapshot may only be delivered at this buffer revision.
+  revision?: number;
+}
+interface EdJobContext {
+  readonly cancelled: boolean;
+  throwIfCancelled(): void;
+  onCancel(fn: () => void | PromiseLike<void>): void;
+  progress(value: EdJobProgress): void;
+  setPlaceholder(mark?: EdJobPlaceholder): void;
+  write(text: string): void;
+}
+interface EdJob<T> {
+  readonly id: number;
+  readonly name: string;
+  readonly owner: EdJobOwner;
+  readonly kind: EdJobKind;
+  readonly foreground: boolean;
+  readonly placeholder?: EdJobPlaceholder;
+  readonly startedAt: number;
+  readonly finishedAt: number | null;
+  readonly state: EdJobState;
+  readonly progress: EdJobProgress | null;
+  readonly promise: Promise<T>;
+  readonly output: string;
+  readonly error: unknown;
+  readonly result: T | undefined;
+  cancel(): void;
+}
+interface EdJobs {
+  start<T>(options: EdJobOptions, work: (ctx: EdJobContext) => T | PromiseLike<T>): EdJob<T>;
+  list(): readonly EdJob<unknown>[];
+  subscribe(fn: () => void): () => void;
+  wait<T>(job: EdJob<T>): Promise<T>;
+  reported(error: unknown): boolean;
+  cancelOwner(owner: EdJobOwner): void;
+  shutdown(timeout?: number): Promise<void>;
+  syncPeer(rows: readonly EdJobWire[], peer: EdJobPeer): void;
+}
+interface EdApi {
+  jobs: EdJobs;
+  takeQueuedQuit(): boolean;
+}
+interface EdPoolApi {
+  runSchemeJob(thunk: SchemeProcedure, ctx: EdJobContext): Promise<SchemeValue>;
+  shutdown(): void;
+}

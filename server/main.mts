@@ -33,6 +33,7 @@ import * as modelsModule from './models.mts';
 import * as agentModule from './agent.mts';
 import * as hubModule from './hub.mts';
 import * as processModule from './process.mts';
+import * as editorJobsModule from './editor-jobs.mts';
 import * as anchorsModule from './anchors.mts';
 import * as babelModule from './babel.mts';
 import * as fsModule from './fs.mts';
@@ -100,7 +101,7 @@ export interface ServerModule { install(server: Server): Promise<void>; shutdown
 const require = createRequire(import.meta.url);
 /* The E2 modules, installed in this order after the buffers are loaded; each exports install(server) and
    may export shutdown(server) and name. */
-const MODULES: ServerModule[] = [imageModule, notesModule, threadsModule, debugModule, modelsModule, agentModule, hubModule, processModule, anchorsModule, babelModule, fsModule, projectorModule, brainModule];
+const MODULES: ServerModule[] = [imageModule, notesModule, threadsModule, debugModule, editorJobsModule, modelsModule, agentModule, hubModule, processModule, anchorsModule, babelModule, fsModule, projectorModule, brainModule];
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EDWIN = path.join(HERE, '..');
 export const BUILD = process.env.EDWIND_BUILD || 'dev';
@@ -337,8 +338,10 @@ export class Server {
       const closed = this.net ? new Promise<void>(r => this.net!.close(() => r())) : null;
       for (const c of [...this.clients]) { c.send({ t: 'error', code: 'shutting_down', msg: 'edwind is stopping' }); c.destroy(); }
       if (closed) await closed;
+      await this.Ed.jobs.shutdown();
       for (const m of [...this.modules].reverse()) if (m.shutdown) { try { await m.shutdown(this); } catch (e) { this.log.error('shutdown', { module: m.name || '?', error: e.message }); } }
       await this.buffers.shutdown();
+      ((globalThis as typeof globalThis & { EdPool: { shutdown(): void } }).EdPool).shutdown();
       try { this.Ed.host.suspend(); } catch (e) { /* storage flush is best effort */ }
       if (!this.auth.agent || this.net) removeLocalEndpoint(this.cfg.socket);
     } finally {

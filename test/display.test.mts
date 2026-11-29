@@ -689,6 +689,85 @@ test('a cursor class containing row metadata cannot consume the start of the row
   assert.deepEqual(warm[0], Ed.renderBuffer(b, opts)[0]);
 });
 
+test('job activity reveals slowly, preserves buffer state and stops its clock', async t => {
+  const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+  const waitFor = async (ready: () => boolean) => {
+    const end = performance.now() + 2000;
+    while (!ready() && performance.now() < end) await sleep(15);
+    assert.ok(ready(), 'job redisplay arrived');
+  };
+  const b = await show('job-activity.txt', 'fundamental-mode', 'ab\n', 0);
+  const jobActivity = Ed.jobActivity, at = () => jobActivity.forWindow(frame, frame.sel);
+  const modeline = () => model && row(model, model.windows[0].y + model.windows[0].h - 1);
+  const originalRoot = L.get('project-root');
+  const held = Promise.withResolvers<void>();
+  t.after(() => {
+    held.resolve();
+    L.set('project-root', originalRoot);
+    ev("(set! job-spinner-style 'ascii)");
+    ev('(set-animations! #t)');
+    delete frame.backend.gui;
+    jobActivity.setNativeReduced(false);
+  });
+  const base = draw().cursor!;
+  await sleep(30);
+  const idle = selectedDraws;
+  assert.equal(jobActivity.timerPending, false);
+  assert.equal(await Ed.jobs.start({ name: 'quick', owner: b }, () => 42).promise, 42);
+  assert.equal(jobActivity.timerPending, false);
+  await sleep(340);
+  assert.equal(selectedDraws, idle, 'quick jobs neither flash nor redraw');
+
+  ev("(define-spinner-frames! 'fixture \"xyz\")");
+  ev("(set! job-spinner-style 'fixture)");
+  const before = { text: b.text, ver: b.ver, modified: b.modified, undo: b.pendingUndo, mark: b.mark };
+  let context: { progress(value: { fraction: number }): void };
+  const job = Ed.jobs.start({ name: 'owned work', owner: b, foreground: true, placeholder: { buffer: b, position: () => b.rope.length } },
+    (ctx: typeof context) => { context = ctx; return held.promise; });
+  assert.equal(jobActivity.timerPending, true);
+  assert.equal(at().global, null);
+  assert.doesNotMatch(modeline()!, /Jobs/);
+  await waitFor(() => !!modeline()?.includes('Jobs '));
+  const first = at().global.text;
+  assert.match(first, /^[xyz]$/);
+  const marked = () => row(model!, model!.windows[0].y + 1).charAt(0);
+  assert.match(marked(), /^[xyz]$/, 'a trailing empty line can hold a placeholder off point');
+  assert.equal(at().owner.text, first, 'the owner and the global indicator use the same clock');
+  await waitFor(() => at().global.text !== first);
+  assert.deepEqual(model!.cursor, base, 'the terminal cursor is unchanged');
+
+  L.set('project-root', '/edwin/project/');
+  const project = Ed.jobs.start({ name: 'project work', owner: '/edwin/project', kind: 'network' }, () => held.promise);
+  await waitFor(() => !!modeline()?.match(/Jobs 2 [xyz]/));
+  assert.match(modeline()!, /Jobs 2 [xyz]/);
+  assert.match(at().owner.text, /^[xyz]\+1$/, 'the selected modeline counts matching project ownership');
+  L.set('project-root', '/other/');
+  draw();
+  assert.match(at().owner.text, /^[xyz]$/);
+  assert.equal(at().global.count, 2, 'the unrelated project is still counted globally');
+
+  ev('(set-animations! #f)');
+  context!.progress({ fraction: 0.6 });
+  await waitFor(() => !!modeline()?.includes('Jobs 2 [===--]'));
+  assert.equal(marked(), 'x', 'reduced animation keeps a text placeholder');
+  assert.equal(jobActivity.timerPending, false);
+  frame.backend.gui = true;
+  const enhanced = draw().cursor!;
+  assert.deepEqual([enhanced.x, enhanced.y, enhanced.shape], [base.x, base.y, base.shape]);
+  assert.notEqual(enhanced.color, base.color, 'the native GUI only changes cursor colour');
+  jobActivity.setNativeReduced(true);
+  ev('(set-animations! #t)');
+  assert.equal(jobActivity.timerPending, false, 'the desktop preference takes precedence');
+
+  held.resolve();
+  await Promise.all([job.promise, project.promise]);
+  await waitFor(() => !modeline()?.includes('Jobs '));
+  assert.equal(marked(), ' ');
+  assert.deepEqual(draw().cursor, base, 'settlement restores the native cursor colour');
+  assert.deepEqual({ text: b.text, ver: b.ver, modified: b.modified, undo: b.pendingUndo, mark: b.mark }, before);
+  assert.equal(jobActivity.timerPending, false);
+});
+
 /* ---------- the face tables mirror the stylesheets ---------- */
 /* var(--a, var(--b, #c)) -> ['a', 'b', '#c']; a plain colour -> [it]. */
 function chain(v: string) {
@@ -761,8 +840,8 @@ test('FACES mirror the page\'s stylesheets: index.html, markdown-mode and Org', 
     for (const [sel, sp] of rules(sheets[id])) { const m = /^\.text \.([\w-]+)$/.exec(sel); if (m) add(m[1], sp); }
   }
   /* Faces with no rule of their own on the page: the default and area faces, the popup's background, the bullets
-     (drawn by ::after), the sync field (FRAME_CSS only). */
-  const CELL_ONLY = new Set(['default', 'echo', 'corfu', 'rule', 'ml-sync', 'ob1', 'ob2', 'ob3', 'ob4', 'ob5']);
+     (drawn by ::after), the sync and job activity fields (FRAME_CSS only). */
+  const CELL_ONLY = new Set(['default', 'echo', 'corfu', 'rule', 'ml-sync', 'ml-job', 'ml-job-label', 'job-mark', 'ob1', 'ob2', 'ob3', 'ob4', 'ob5']);
   for (const [k, spec] of Object.entries(D.FACES)) {
     if (CELL_ONLY.has(k)) continue;
     assert.ok(fromCss[k], `FACES.${k} has a rule in the stylesheets`);

@@ -95,4 +95,9 @@ globalThis.EdHost = {
   idle: globalThis.requestIdleCallback as typeof requestIdleCallback | undefined ? f => requestIdleCallback(f, { timeout: 1000 }) : f => setTimeout(f, 50),
   nextFrame: f => requestAnimationFrame(f),
 };
+addEventListener('pagehide', ev => {
+  if (ev.persisted || !globalThis.Ed?.jobs) return;
+  void Ed.jobs.shutdown(0);
+  EdPool.shutdown();
+});
 })();

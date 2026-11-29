@@ -87,8 +87,7 @@ type PoolFromWorker =
   | { t: 'fail'; req: number; error: PoolWireError; versions: PoolVersions }
   | { t: 'progress'; req: number; x: unknown }
   | { t: 'send'; req: number; id: number; value: PoolEnc }
-  | { t: 'out'; s: string }
-  | { t: 'msg'; s: string }
+  | { t: 'out' | 'msg'; s: string; req?: number }
   | { t: 'bdone'; req: number; ok: boolean }
   | { t: 'defined'; name: string; url: string | null }
   | { t: 'define-failed'; name: string; url: string | null; error: string };
@@ -114,6 +113,7 @@ interface PoolSlot {
 interface PoolJob {
   req: number; kind: 'run' | 'map' | 'eval'; priority: number; worker: number | undefined; affinity: unknown;
   timeout: number | undefined; tag: string | undefined; transfer: ArrayBufferLike[] | undefined; onProgress: ((v: unknown) => void) | undefined;
+  onOutput?: (s: string) => void;
   buffers: Set<EdBuffer>; status: 'queued' | 'running' | 'done' | 'failed'; slot: PoolSlot | null; gen: number; timer: number;
   channels?: Map<number, Channel>;
   versions: PoolVersions | null; future: Future | null; parent: Future | null;
@@ -368,8 +368,8 @@ function workerPrims(self: PoolRealm) {
   });
   D('thread-elapsed', '', 'Milliseconds since this job started.', () => performance.now() - W!.t0);
   D('message', 'FORMAT . ARGS', 'Show a message in the echo area of the editor and log it in *Messages*.', ([f, ...a]: SchemeValue[]) => {
-    if (f === false) { self.postMessage({ t: 'msg', s: '' }); return false; }
-    const s = S.fmt(S.str(f, 'message'), a); self.postMessage({ t: 'msg', s }); return s;
+    if (f === false) { self.postMessage({ t: 'msg', s: '', req: W!.req }); return false; }
+    const s = S.fmt(S.str(f, 'message'), a); self.postMessage({ t: 'msg', s, req: W!.req }); return s;
   });
   self.EdPrims = { install(w) { W = w; }, setId(k) { S.gdef('%thread-id', k); } };
 }
@@ -383,7 +383,7 @@ function workerMain(self: PoolRealm, limits: PoolLimits) {
   const mkMirror = (id: PoolId, name: string, ver: number, pt: number, rope: Rope | null): PoolMirror => ({ id, name, ver, pt, rope, lastUse: 0, __type: 'buffer', __print() { return '#<buffer ' + this.name + '>'; } });
   if (S) {
     S.watchdog.limitMs = limits.SCHEME_TIMEOUT;
-    S.hooks.output = s => self.postMessage({ t: 'out', s });
+    S.hooks.output = s => self.postMessage({ t: 'out', s, req: W.req });
     codec!.hooks.buffer = h => mirrors.get(h.id) || Object.assign(mkMirror(h.id, h.name, h.ver, h.pt, null), { dead: true });
     self.EdPrims!.install(W);
   }
@@ -698,8 +698,13 @@ function onMessage(s: PoolSlot, m: PoolFromWorker) {
       catch (e) { const c = asCondition(e); terminateSlot(s, c.kind!, c.message, false); }
       break;
     }
-    case 'out': appendMessages(s.k, m.s); break;
-    case 'msg': deliver(() => Ed.message(m.s), true); break;
+    case 'out': case 'msg': {
+      const job = m.req && pending.get(m.req);
+      if (job && job.slot === s && job.onOutput) job.onOutput(m.t === 'msg' ? m.s + '\n' : m.s);
+      else if (m.t === 'out') appendMessages(s.k, m.s);
+      else deliver(() => Ed.message(m.s), true);
+      break;
+    }
     case 'bdone': finishBroadcast(m.req, s); break;
     case 'defined': lateUrlDone(m.url); break;
     /* The thread could not load a job defined after it booted: it is replaced by one whose blob has the job. */
@@ -1108,6 +1113,15 @@ function _fail() {
   spawning = 0;
   giveUp();
 }
+function shutdown() {
+  _fail();
+  clearTimeout(retireTimer); retireTimer = undefined;
+  for (const w of bWaiters.values()) w.resolve();
+  bWaiters.clear();
+  invalidateUrls();
+  for (const url of lateUrls.keys()) if (url) URL.revokeObjectURL(url);
+  lateUrls.clear();
+}
 
 /* ---------- shipping Scheme code: closure conversion ---------- */
 const QUOTE = intern('quote'), LAMBDA = intern('lambda'), DEFINE = intern('define');
@@ -1512,14 +1526,15 @@ function checkBuffers(o: Record<string, SchemeValue>) {
 }
 const schemeOff = () => !canWorkers || !hasScheme;
 /* A future of WHAT applied to ARGS in a worker (or on the main thread without one). */
-function startFuture(what: SchemeValue, args: SchemeValue[], o: Record<string, SchemeValue>, evalOnly?: boolean) {
+function startFuture(what: SchemeValue, args: SchemeValue[], o: Record<string, SchemeValue>, evalOnly?: boolean, tracking?: Pick<PoolJob, 'onProgress' | 'onOutput'>) {
   const f = new Future();
   f.name = typeof o.name === 'string' ? o.name : null; f.now = o.now !== undefined && truthy(o.now);
   const bufs = checkBuffers(o);
   const localFn = localThunk(what, args, evalOnly);
   if (schemeOff()) return localFuture(f, localFn);
   const meta = { buffers: new Set(bufs), channels: new Map<number, Channel>() };
-  const job = newJob('eval', jobOpts(o));
+  const job = newJob('eval', { ...jobOpts(o), onProgress: tracking?.onProgress });
+  job.onOutput = tracking?.onOutput;
   job.promise.catch(() => {});
   job.future = f; f.job = job; f.localFn = localFn; job.buffers = meta.buffers;
   job.channels = meta.channels;
@@ -1532,6 +1547,23 @@ function startFuture(what: SchemeValue, args: SchemeValue[], o: Record<string, S
   if (baseNames) job.convert(baseNames);   /* an unshippable value signals here, at call time */
   enqueue(job);
   return f;
+}
+function runSchemeJob(thunk: SchemeProcedure, ctx: EdJobContext) {
+  if (!isOk() || schemeOff()) throw mkErr('no-worker', 'Scheme workers are unavailable');
+  const f = startFuture(thunk, [], {}, false, { onOutput: ctx.write, onProgress(x) {
+    const v = safeDecode(x);
+    if (typeof v === 'number') ctx.progress({ fraction: v });
+    else if (typeof v === 'string') ctx.progress({ message: v });
+    else if (Array.isArray(v)) ctx.progress({
+      count: typeof v[0] === 'number' ? v[0] : undefined,
+      total: typeof v[1] === 'number' ? v[1] : undefined,
+      message: typeof v[2] === 'string' ? v[2] : undefined,
+    });
+  } });
+  ctx.onCancel(() => { cancelFuture(f); });
+  const { promise, resolve, reject } = Promise.withResolvers<SchemeValue>();
+  f.then(resolve, reject);
+  return promise;
 }
 /* A future over the chunks of ITEMS: each chunk is one eval job of MKFORM(cv, chunk) with the
    definitions DEFSSEED(cv) adds (F, shipped once per worker); COMBINE joins the chunk results in order. */
@@ -1736,23 +1768,22 @@ function unlist(list: FuzzyList) {
 }
 
 /* ---------- first lex of a big Lisp buffer ---------- */
-const LEX_KEY = Symbol('lex');
+const failedLex = new WeakMap<EdBuffer, number>();
 function lexAsync(b: EdBuffer) {
   if (!isOk() || b._lexBusy) return false;
+  // Leave plain text if the worker fails; a new revision can retry.
+  if (failedLex.get(b) === b.ver) return true;
   b._lexBusy = true;
-  const ver = b.ver;
-  jobsOf(b).set(LEX_KEY, ver);   /* keeps the log back to VER until the lex is installed */
-  const id = b.id;
-  const job = run('lex', { id }, { buffers: [b], affinity: id, priority: 'ui' });
-  const clear = () => { b._lexBusy = false; jobsOf(b).delete(LEX_KEY); };
-  job.then(m => {
-    clear();
-    const read = job.versions?.get(id);
-    if (read === undefined || b.id !== id || !E.buffers.includes(b)) return;
-    /* The job may wait for an isolate while keys change the text. Label classes with what it read. */
-    if (!b._lc || b._lv! < read) Ed.installLex(b, read, m.cls, m.d);
-    Ed.render();
-  }, clear);
+  const ver = b.ver, id = b.id;
+  const job = Ed.jobs.start({ name: `Highlight ${b.name}`, owner: b }, async ctx => {
+    const task = run('lex', { id }, { buffers: [b], affinity: id, priority: 'ui' });
+    ctx.onCancel(() => task.cancel?.({ hard: true }));
+    const m = await task;
+    ctx.throwIfCancelled();
+    if (task.versions?.get(id) === b.ver) Ed.installLex(b, b.ver, m.cls, m.d);
+  });
+  const clear = () => { b._lexBusy = false; Ed.scheduleRender(); };
+  void job.promise.then(clear, () => { failedLex.set(b, ver); clear(); });
   return true;
 }
 
@@ -1763,23 +1794,6 @@ H.logFloor = ((prev: EdHooks['logFloor']) => (b: EdBuffer) => {
   if (b._jobs) for (const v of b._jobs.values() as Iterable<number>) if (v < f) f = v;
   return f;
 })(H.logFloor);
-
-/* ---------- C-g stops a pool job a command awaits ---------- */
-/* The command loop holds every key while a command awaits a promise, C-g included, so a key that
-   only queued could never stop a :s or grep whose regexp backtracks for hours. A promise wrapped
-   here is cancelled (its running threads restarted) when C-g is typed, and rejects with a quit. */
-const awaited = new Set<() => void>();
-function interruptible<T>(p: Promise<T> & { cancel?: (o?: { hard?: boolean }) => void }) {
-  return new Promise<T>((res, rej) => {
-    const ent = () => { awaited.delete(ent); try { if (p.cancel) p.cancel({ hard: true }); } catch (e) { /* settled */ } rej(new SchemeError('quit', 'Quit', [])); };
-    awaited.add(ent);
-    p.then(v => { awaited.delete(ent); res(v); }, e => { awaited.delete(ent); rej(e); });
-  });
-}
-{
-  const prev = Ed.feedKey;
-  Ed.feedKey = function (this: EdApi, k: string) { if (k === 'C-g' && awaited.size) { for (const ent of [...awaited]) ent(); return; } return prev.apply(this, arguments as unknown as [k: string]); };
-}
 
 /* ---------- Scheme API ---------- */
 const sym = (s: SchemeValue) => s instanceof Sym ? s : intern(String(s));
@@ -1951,7 +1965,13 @@ CMD('consult-grep', async () => [await Ed.readMini('Grep: ', '', null, { history
   const re = grepRegex(pat as string);
   const targets = [...E.buffers.filter(b => !b.name.startsWith(' ')), ...Ed.Store.list().filter(f => !E.buffers.some(b => b.file === f))];
   let res: PoolGrepHit[];
-  try { res = isOk() ? await interruptible(grep(re.source, re.flags, targets, 2000)) : grepLocal(re.source, re.flags, targets, 2000); }
+  try {
+    res = isOk() ? await Ed.jobs.wait(Ed.jobs.start({ name: 'Search saved files', foreground: true, quiet: true }, ctx => {
+      const task = grep(re.source, re.flags, targets, 2000);
+      ctx.onCancel(() => task.cancel?.({ hard: true }));
+      return task;
+    })) : grepLocal(re.source, re.flags, targets, 2000);
+  }
   catch (e) { if (e.kind === 'no-worker' || e.kind === 'thread-died') res = grepLocal(re.source, re.flags, targets, 2000); else throw e; }
   const items: string[] = [], locs: { target: PoolGrepHit['target']; pos: number }[] = [];
   for (const r of res) {
@@ -1981,7 +2001,7 @@ globalThis.EdPool = {
   get size() { return size; }, set size(n: number) { setSize(n); },
   get alive() { return aliveCount(); },
   get ready() { return waitForReady(); },
-  setSize, stats, define, run, map, local, shards, cancel: p => p.cancel!(), cancelAll, sync, release, evalForm, callProc, broadcast, deliver, grep, interruptible, JOB_LIMIT,
+  setSize, stats, define, run, map, local, shards, cancel: p => p.cancel!(), cancelAll, sync, release, evalForm, callProc, broadcast, deliver, grep, JOB_LIMIT, runSchemeJob, shutdown,
   wordIndex, wordsIn, wordsWithPrefix, rankAsync, unlist, lexAsync, _fail, _slots: slots, _codec: codec, Future,
 };
 snapshotLoad();

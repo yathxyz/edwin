@@ -1571,7 +1571,7 @@ interface EdApi {
   errorText(e: unknown): string;
   quietQuit(): never;
   QUIET: SchemeSym;
-  /* set by pool.ts too (C-g cancels the awaited jobs) */
+  /* The job registry intercepts C-g while an interactive job wait is pending. */
   feedKey(k: string): void;
   feedClipboardCommand(command: EdQueuedClipboardCommand): void;
   unreadKeys(keys: string[], real?: boolean): void;
@@ -1715,7 +1715,6 @@ interface EdSyncApi {
   device: string | null;
   buffers: Map<string, EdBuffer>;
   calls: Map<unknown, unknown>;
-  spinning: number;
   start(opts?: { transport?: () => EdTransport; device?: string; cid?: string }): void;
   open(id: string, opts?: { create?: boolean; boundedBytes?: number }): Promise<EdBuffer | null>;
   close(id: string): unknown;
@@ -1994,8 +1993,6 @@ interface EdPoolApi {
   broadcast(src: string): Promise<unknown>;
   deliver(fn: () => void, now?: boolean): void;
   grep(source: string, flags: string, targets: (EdBuffer | string | { id: string | number; from: number; to: number })[], max?: number): EdPoolPromise<{ target: unknown; hits: Int32Array; truncated: boolean }[]>;
-  /* P, cancelled by C-g while the command loop waits on it */
-  interruptible<T>(p: Promise<T>): Promise<T>;
   /* the word index of buffers, for completion */
   wordIndex(t: string, src: string, cap: number): EdWordIndex;
   wordsIn(b: EdBuffer, src: string, sync?: boolean): EdWordIndex;

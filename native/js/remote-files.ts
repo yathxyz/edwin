@@ -12,7 +12,7 @@ interface Connection { generation: number; tail: Promise<unknown> }
 interface Address { authority: string; dest: string; port: string; path: string }
 interface State {
   name: string; authority: string; token: Version; bom: boolean; crlf: boolean; backedUp: boolean;
-  timer?: number; auto?: string; autoToken?: Version; autoJob?: Promise<void>; saving?: boolean; mark?: string;
+  timer?: number; auto?: string; autoToken?: Version; autoJob?: EdJob<void>; saving?: boolean; mark?: string;
 }
 interface RemoteStat { token: Version; dir: boolean }
 interface RemoteWrite { token?: Version; conflict?: Version }
@@ -56,28 +56,29 @@ function offline(a: Address) {
 }
 
 /* Serial per destination: otherwise two simultaneous first uses can both try to become master.
-   The queue advances only after the cancelled child is reaped, even though C-g returns at once. */
-function request<T>(name: string, op: string, args: unknown[] = [], input: number | null = null,
-    label?: string, retry = false, register?: (cancel: () => void) => void): Promise<{ meta: T; data?: ReadData }> {
+   Keep the queue behind the native child's reap, not behind the possibly abandoned editor wait. */
+function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[] = [], input: number | null = null,
+    retry = false): Promise<{ meta: T; data?: ReadData }> {
   const a = address(name), c = connection(a);
   const supervised = op === 'grep' || op === 'project-files';
-  let cancelled = false, stop: (() => void) | undefined, lastEcho = '', lastProgress = 0, chars = 0;
-  const progress = (text = '') => {
-    if (!label || cancelled) return;
-    chars += text.length;
-    const now = Date.now();
-    if (lastEcho && now - lastProgress < 120) return;
-    lastProgress = now;
-    E.echo = lastEcho = `${chars ? `${Math.ceil(chars / 1024)} Ki chars · ` : ''}C-g to cancel · ${label}`;
-    Ed.scheduleRender();
-  };
+  let stop: (() => void) | undefined, lastProgress = 0, chars = 0;
   const run = async () => {
-    if (cancelled) return L.quit();
+    ctx.throwIfCancelled();
+    ctx.progress({ message: 'Connecting over SSH' });
     for (let attempt = 0;; attempt++) {
       const id = crypto.randomUUID(), cmd = helper + quote(JSON.stringify([id, op, a.path, ...args]));
-      const r = await globalThis.EdNativeHost.runSsh(a.dest, a.port, cmd, input, c.generation, progress, cancel => { stop = cancel; }, supervised);
+      const r = await globalThis.EdNativeHost.runSsh(a.dest, a.port, cmd, input, c.generation, text => {
+        if (!text || ctx.cancelled) return;
+        chars += text.length;
+        const now = performance.now();
+        if (now - lastProgress >= 120) {
+          lastProgress = now;
+          ctx.progress({ count: chars, message: `${Math.ceil(chars / 1024)} Ki chars received` });
+        }
+      }, cancel => { stop = cancel; }, supervised);
       stop = undefined;
-      if (cancelled || r.status === 'cancelled') return L.quit();
+      ctx.throwIfCancelled();
+      if (r.status === 'cancelled') return L.quit();
       if (r.status === 'exited' && r.code === 255) {
         offline(a);
         c.generation = ++generation;
@@ -120,25 +121,26 @@ function request<T>(name: string, op: string, args: unknown[] = [], input: numbe
       if (!h || !validToken(h.token) || !Number.isSafeInteger(h.size) || h.size < 0 || bytes !== h.size || (h.token === null && bytes !== 0)) return invalid();
       if (typeof args[0] === 'number' && bytes > args[0])
         return signal('file-error', 'Remote file exceeds the layout read limit');
-      const data = await decodeRead(chunks, i, name, () => cancelled);
+      const data = await decodeRead(chunks, i, name, ctx);
       return { meta, data };
     }
   };
-  const job = c.tail.then(run).finally(() => {
-    if (lastEcho && E.echo === lastEcho) { E.echo = ''; Ed.scheduleRender(); }
-  });
-  c.tail = job.catch(() => {});
-  const cancel = () => { cancelled = true; stop?.(); };
-  register?.(cancel);
-  if (!label) return job;
-  progress();
-  return globalThis.EdPool.interruptible(Object.assign(job, { cancel }));
+  const pending = c.tail.then(run);
+  const reaped = c.tail = pending.then(() => {}, () => {});
+  ctx.onCancel(() => { stop?.(); return reaped; });
+  return pending;
 }
-const describe = <T>(name: string, op: string, args: unknown[] = [], background = false, register?: (cancel: () => void) => void) =>
-  request<T>(name, op, args, null, background ? undefined : `SSH ${op} ${printable(name)}`, false, register).then(r => r.meta);
+function remoteJob<T>(name: string, owner: EdJobOptions['owner'], foreground: boolean, work: (ctx: EdJobContext) => T | PromiseLike<T>) {
+  return Ed.jobs.start({ name, owner, kind: 'network', foreground, quiet: !foreground }, work);
+}
+function describe<T>(name: string, op: string, args: unknown[] = [], background = false, register?: (cancel: () => void) => void, owner = parent(name)) {
+  const job = remoteJob(`SSH ${op} ${printable(name)}`, owner, !background, async ctx => (await request<T>(ctx, name, op, args)).meta);
+  register?.(() => job.cancel());
+  return background ? job.promise : Ed.jobs.wait(job);
+}
 const stat = (name: string) => describe<RemoteStat>(name, 'stat');
 
-async function decodeRead(chunks: string[], start: number, name: string, cancelled: () => boolean): Promise<ReadData> {
+async function decodeRead(chunks: string[], start: number, name: string, ctx: EdJobContext): Promise<ReadData> {
   let hasCRLF = false, hasBareLF = false, prevCR = false;
   const bom = chunks[start]?.charCodeAt(0) === 0xfeff || (!chunks[start] && chunks[start + 1]?.charCodeAt(0) === 0xfeff);
   let budget = 0;
@@ -150,7 +152,7 @@ async function decodeRead(chunks: string[], start: number, name: string, cancell
     hasBareLF ||= /(^|[^\r])\n/.test(prevCR && s.startsWith('\n') ? s.slice(1) : s);
     prevCR = s.endsWith('\r');
     budget += s.length;
-    if (budget >= 65536) { budget = 0; await tick(); if (cancelled()) L.quit(); }
+    if (budget >= 65536) { budget = 0; await tick(); ctx.throwIfCancelled(); }
   }
   const crlf = hasCRLF && !hasBareLF, rope = new Rope();
   let carry = '', skipBOM = bom, done = 0;
@@ -167,32 +169,28 @@ async function decodeRead(chunks: string[], start: number, name: string, cancell
     }
     rope.append(s);
     done += s.length;
-    if (done >= 65536) { done = 0; await tick(); if (cancelled()) L.quit(); }
+    if (done >= 65536) { done = 0; await tick(); ctx.throwIfCancelled(); }
   }
   rope.append(carry);
   return { rope, bom, crlf };
 }
-async function read(name: string, maxBytes?: number) {
-  const { meta, data } = await request<ReadHeader>(name, 'read', maxBytes === undefined ? [] : [maxBytes], null, `Reading ${printable(name)}`);
+async function read(ctx: EdJobContext, name: string, maxBytes?: number) {
+  const { meta, data } = await request<ReadHeader>(ctx, name, 'read', maxBytes === undefined ? [] : [maxBytes]);
   return { ...data!, token: meta.token, bytes: meta.size };
 }
 
 /* Capture one revision without flattening its rope. Each native encode call is at most 64K UTF-16
    units; its already validated UTF-8 bytes are held through retries, not converted again. */
-async function prepare(b: EdBuffer, from: number, to: number, s?: State, background = false) {
+async function prepare(ctx: EdJobContext, b: EdBuffer, from: number, to: number, s?: State) {
   const id = N.sshInputCreate(), ver = b.ver, n = b.rope.length;
-  let cancelled = false;
-  let shown = '';
-  const run = async () => {
+  try {
     const offset = (p: number) => p < 0 ? Math.max(0, n + p) : Math.min(p, n);
-    const end = offset(to);
+    const start = offset(from), end = offset(to), total = Math.max(0, end - start);
+    ctx.progress({ count: 0, total, message: 'Preparing SSH upload' });
+    let lastProgress = performance.now();
     if (s?.bom) N.sshInputAppend(id, '\ufeff');
-    for (let pos = offset(from); pos < end;) {
-      if (cancelled) L.quit();
-      if (!background && !shown && end - pos > 16384) {
-        E.echo = shown = 'C-g to cancel · preparing SSH upload';
-        Ed.scheduleRender();
-      }
+    for (let pos = start; pos < end;) {
+      ctx.throwIfCancelled();
       if (b.ver !== ver) return signal('file-error', 'Buffer changed while preparing SSH upload');
       let next = Math.min(end, pos + (s?.crlf ? 8192 : 16384));
       if (next < end) {
@@ -203,15 +201,15 @@ async function prepare(b: EdBuffer, from: number, to: number, s?: State, backgro
       try { N.sshInputAppend(id, s?.crlf ? text.replace(/\n/g, '\r\n') : text); }
       catch (e) { return signal('file-error', String(e)); }
       pos = next;
+      const now = performance.now();
+      if (pos === end || now - lastProgress >= 120) {
+        lastProgress = now;
+        ctx.progress({ count: pos - start, total, message: 'Preparing SSH upload' });
+      }
       if (pos < end) await tick();
     }
     return id;
-  };
-  const job = run();
-  try {
-    return await (background ? job : globalThis.EdPool.interruptible(Object.assign(job, { cancel() { cancelled = true; } })));
   } catch (e) { N.sshInputDrop(id); throw e; }
-  finally { if (shown && E.echo === shown) { E.echo = ''; Ed.scheduleRender(); } }
 }
 function use(b: EdBuffer, name: string, v: { token: Version; bom: boolean; crlf: boolean }) {
   const s: State = { name, authority: address(name).authority, token: v.token, bom: v.bom, crlf: v.crlf, backedUp: false };
@@ -227,7 +225,8 @@ async function open(name: string, display: boolean, maxBytes?: number) {
     return { buffer: existing, bytes: 0 };
   }
   if (maxBytes === 0) return signal('file-error', 'layout file read budget exhausted');
-  const r = await read(name, maxBytes);
+  const job = remoteJob(`Reading ${printable(name)}`, parent(name), true, ctx => read(ctx, name, maxBytes));
+  const r = await Ed.jobs.wait(job);
   if (maxBytes !== undefined && r.token === null) return { buffer: null, bytes: 0 };
   const label = printable(address(name).path.split('/').pop() || name);
   const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
@@ -259,17 +258,17 @@ function armAutoSave(b: EdBuffer, s: State) {
       s.auto = `${parent(s.name).replace(/\/$/, '')}/#${a.path.split('/').pop()}.${suffix}#`;
     }
     const path = s.auto;
-    const job = s.autoJob = (async () => {
+    const job = s.autoJob = remoteJob(`Recovering ${printable(s.name)}`, b, false, async ctx => {
       let input: number | undefined;
       try {
-        input = await prepare(b, 0, b.rope.length, s, true);
-        const { meta } = await request<RemoteWrite>(path, 'auto-save', [s.autoToken ?? null], input);
+        input = await prepare(ctx, b, 0, b.rope.length, s);
+        const { meta } = await request<RemoteWrite>(ctx, path, 'auto-save', [s.autoToken ?? null], input);
         if (typeof meta?.token !== 'string') return signal('file-error', 'Missing SSH recovery confirmation');
         s.autoToken = meta.token;
       } finally { if (input !== undefined) N.sshInputDrop(input); }
-    })();
-    try { await job; }
-    catch (e) { if (s.mark !== 'SSH disconnected') s.mark = 'SSH auto-save failed'; Ed.message(Ed.errorText(e)); Ed.scheduleRender(); }
+    });
+    try { await job.promise; }
+    catch (e) { if (job.state !== 'cancelled') { if (s.mark !== 'SSH disconnected') s.mark = 'SSH auto-save failed'; Ed.message(Ed.errorText(e)); Ed.scheduleRender(); } }
     finally { s.autoJob = undefined; }
   }, delay * 1000);
 }
@@ -281,64 +280,92 @@ H.look = (b, w) => {
   if (mark) look.extra = look.extra ? `${look.extra} [${mark}]` : `[${mark}]`;
   return look;
 };
-async function removeRecovery(s?: State) {
+async function removeRecovery(ctx: EdJobContext, s?: State) {
   if (!s) return;
-  try { await s.autoJob; } catch (e) { /* already reported */ }
+  try { await s.autoJob?.promise; } catch (e) { /* already reported */ }
+  ctx.throwIfCancelled();
   const path = s.auto;
   if (!path || !s.autoToken) return;
-  try { await describe(path, 'remove-recovery', [s.autoToken], true); s.auto = undefined; s.autoToken = undefined; }
-  catch (e) { Ed.message(`Recovery file kept: ${printable(path)} (${Ed.errorText(e)})`); }
+  try {
+    await request(ctx, path, 'remove-recovery', [s.autoToken]);
+    s.auto = undefined; s.autoToken = undefined;
+  } catch (e) { if (!ctx.cancelled) Ed.message(`Recovery file kept: ${printable(path)} (${Ed.errorText(e)})`); }
 }
-async function write(name: string, input: number, expected: Version, backup: boolean, s?: State) {
-  for (;;) {
-    const { meta } = await request<RemoteWrite>(name, 'write', [expected, backup], input, `Saving ${printable(name)}`, true);
-    if (!meta || typeof meta !== 'object') return signal('file-error', 'Invalid SSH save confirmation');
-    if (!('conflict' in meta)) {
-      if (typeof meta.token !== 'string') return signal('file-error', 'Missing remote save confirmation; buffer not marked saved');
-      return meta.token;
-    }
-    if (!validToken(meta.conflict) || 'token' in meta) return signal('file-error', 'Invalid SSH save conflict reply');
-    if (s) s.mark = 'SSH file changed';
+/* Confirm a conflict in the command, never in a job whose C-g waiter may have gone away. Acknowledged
+   writes still update the buffer after C-g. Keep the prepared bytes until the last real attempt settles. */
+async function upload(name: string, b: EdBuffer, from: number, to: number, expected: Version, backup: boolean,
+    old: State | undefined, same: State | undefined, saved: (ctx: EdJobContext, token: string) => void | Promise<void>) {
+  const ver = b.ver;
+  let input: number | undefined;
+  const transfer: { pending?: Promise<unknown> } = {};
+  try {
     for (;;) {
-      const ch = L.chr(await Ed.readChar(`Changed on disk. Overwrite? (y or n) ${printable(name)}`))?.toLowerCase();
-      if (ch === 'n') return signal('user-error', 'Remote file not saved; buffer unchanged');
-      if (ch === 'y') break;
-      Ed.ding();
+      const job = remoteJob<{ conflict: Version } | null>(`Saving ${printable(name)}`, b, true, ctx => {
+        const attempt = (async () => {
+          if (input === undefined) {
+            if (b.ver !== ver) return signal('file-error', 'Buffer changed while preparing SSH upload');
+            input = await prepare(ctx, b, from, to, old);
+          }
+          const { meta } = await request<RemoteWrite>(ctx, name, 'write', [expected, backup], input, true);
+          if (!meta || typeof meta !== 'object') return signal('file-error', 'Invalid SSH save confirmation');
+          if ('conflict' in meta) {
+            if (!validToken(meta.conflict) || 'token' in meta) return signal('file-error', 'Invalid SSH save conflict reply');
+            if (same) same.mark = 'SSH file changed';
+            return { conflict: meta.conflict };
+          }
+          if (typeof meta.token !== 'string') return signal('file-error', 'Missing remote save confirmation; buffer not marked saved');
+          await saved(ctx, meta.token);
+          return null;
+        })();
+        transfer.pending = attempt;
+        return attempt;
+      });
+      const result = await Ed.jobs.wait(job);
+      if (!result) return false;
+      for (;;) {
+        const ch = L.chr(await Ed.readChar(`Changed on disk. Overwrite? (y or n) ${printable(name)}`))?.toLowerCase();
+        if (ch === 'n') return signal('user-error', 'Remote file not saved; buffer unchanged');
+        if (ch === 'y') break;
+        Ed.ding();
+      }
+      expected = result.conflict;
     }
-    expected = meta.conflict ?? null;
+  } finally {
+    const release = () => { if (input !== undefined) N.sshInputDrop(input); if (old) old.saving = false; };
+    if (transfer.pending) void transfer.pending.then(release, release);
+    else release();
   }
 }
 async function save(b: EdBuffer, name: string) {
   const old = states.get(b), same = old?.name === name ? old : undefined;
   if (old?.saving) return signal('file-error', 'This remote buffer is already saving');
   if (old) old.saving = true;
-  const ver = b.ver;
-  let input: number | undefined;
-  const backup = L.truthy(L.get('make-backup-files')) && !same?.backedUp;
-  try {
-    input = await prepare(b, 0, b.rope.length, old);
-    const token = await write(name, input, same?.token ?? null, backup, same);
-    if (!E.buffers.includes(b)) return false;
+  const ver = b.ver, backup = L.truthy(L.get('make-backup-files')) && !same?.backedUp;
+  return upload(name, b, 0, b.rope.length, same?.token ?? null, backup, old, same, async (ctx, token) => {
+    if (!E.buffers.includes(b)) return;
     const s = same || use(b, name, { token, bom: old?.bom ?? false, crlf: old?.crlf ?? false });
     s.token = token; s.backedUp ||= backup; s.mark = undefined; b.file = name;
     if (b.ver === ver) Ed.markSaved(b);
     else armAutoSave(b, s);
     H.wrote?.(b, name);
-    if (b.ver === ver || s !== old) await removeRecovery(old);
+    if (b.ver === ver || s !== old) await removeRecovery(ctx, old);
     Ed.message(`Wrote ${printable(name)}`);
-    return false;
-  } finally { if (input !== undefined) N.sshInputDrop(input); if (old) old.saving = false; }
+  });
 }
 async function revert(b: EdBuffer) {
-  const name = b.file!, ver = b.ver, r = await read(name);
-  if (r.token === null) return signal('file-error', `Remote file no longer exists: ${printable(name)}`);
-  if (b.ver !== ver || b.file !== name || !E.buffers.includes(b)) return signal('user-error', 'Buffer changed while reverting');
-  const old = states.get(b);
-  Ed.resetLocalText(b, r.rope); Ed.markSaved(b); b.marks = {}; b.jumps = [];
-  use(b, name, r);
-  await removeRecovery(old);
-  Ed.message(`Reloaded ${printable(name)}`);
-  return false;
+  const name = b.file!, ver = b.ver;
+  const job = remoteJob(`Reloading ${printable(name)}`, b, true, async ctx => {
+    const r = await read(ctx, name);
+    if (r.token === null) return signal('file-error', `Remote file no longer exists: ${printable(name)}`);
+    if (b.ver !== ver || b.file !== name || !E.buffers.includes(b)) return signal('user-error', 'Buffer changed while reverting');
+    const old = states.get(b);
+    Ed.resetLocalText(b, r.rope); Ed.markSaved(b); b.marks = {}; b.jumps = [];
+    use(b, name, r);
+    await removeRecovery(ctx, old);
+    Ed.message(`Reloaded ${printable(name)}`);
+    return false;
+  });
+  return Ed.jobs.wait(job);
 }
 function sameHost(src: string, dst: string) {
   const a = address(src), b = address(dst);
@@ -353,7 +380,8 @@ const fs: EdRemoteFiles = {
   async list(dir, background, register) {
     if (dir === null) return signal('file-error', 'No SSH directory given');
     const a = address(dir), path = a.path.replace(/\/+$/, '') || '/';
-    return { dir: a.authority + path, home: '', ...await describe<{ entries: EdRemoteEntry[]; truncated: boolean }>(dir, 'list', [], background, register) };
+    const full = a.authority + path;
+    return { dir: full, home: '', ...await describe<{ entries: EdRemoteEntry[]; truncated: boolean }>(dir, 'list', [], background, register, full) };
   },
   async resolve(name) { return { dir: (await stat(name)).dir, name }; },
   remove: (name, recursive) => describe(name, 'remove', [recursive]),
@@ -367,25 +395,24 @@ const fs: EdRemoteFiles = {
     if (s) s.mark = ok ? undefined : 'SSH file changed';
     return ok;
   },
-  async writeRegion(name, b, from, to) {
-    const input = await prepare(b, from, to);
-    try { await write(name, input, null, false); Ed.message(`Wrote ${printable(name)}`); return false; }
-    finally { N.sshInputDrop(input); }
+  writeRegion(name, b, from, to) {
+    return upload(name, b, from, to, null, false, undefined, undefined, () => { Ed.message(`Wrote ${printable(name)}`); });
   },
   async insertFile(b, name) {
-    const r = await read(name);
+    const job = remoteJob(`Reading ${printable(name)}`, b, true, ctx => read(ctx, name));
+    const r = await Ed.jobs.wait(job);
     if (r.token === null) return signal('file-error', `No such remote file: ${printable(name)}`);
     const p = b.pt; Ed.insertText(b, r.rope.toString()); b.pt = p; return r.rope.length;
   },
   async grep(dir, pattern) {
     const a = address(dir);
-    const rows = await describe<EdRemoteHit[]>(dir, 'grep', [pattern]);
+    const rows = await describe<EdRemoteHit[]>(dir, 'grep', [pattern], false, undefined, dir);
     for (const row of rows) row.name = a.authority + row.name;
     return rows;
   },
   async projectFiles(dir, register) {
     const { authority } = address(dir);
-    const names = await describe<string[]>(dir, 'project-files', [], true, register);
+    const names = await describe<string[]>(dir, 'project-files', [], true, register, dir);
     for (let i = 0; i < names.length; i++) names[i] = authority + names[i];
     return names;
   },

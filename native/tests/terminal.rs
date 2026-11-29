@@ -954,6 +954,50 @@ fn scheme_workers_start_on_demand_and_return_values_through_the_terminal_host() 
 }
 
 #[test]
+fn background_jobs_show_progress_and_can_be_cancelled_from_the_jobs_buffer() {
+    let d = workdir("background-jobs");
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("init.scm"),
+        r#"
+(define background-probe #f)
+(define-command (start-background-probe)
+  (interactive)
+  (set! background-probe
+    (start-job "Background probe" (lambda ()
+      (thread-report #(2 5 "indexing-fixture"))
+      (display "Worker output fixture")
+      (let spin () (spin)))))
+  #f)
+(define-command (wait-background-probe) (interactive) (job-wait background-probe))
+(define-key evil-normal-state-map "Q" 'start-background-probe)
+(define-key evil-normal-state-map "W" 'wait-background-probe)
+"#,
+    )
+    .unwrap();
+    std::fs::write(d.join("jobs.txt"), "test file\n").unwrap();
+    let mut t = Pty::spawn(&d, &["jobs.txt"], &[]);
+    t.ready();
+    let from = t.out.len();
+    t.send_raw(b"Q");
+    t.wait_for(from, b"Jobs ");
+    let from = t.out.len();
+    t.keys("W\x03\x1bxlist-jobs\r");
+    t.wait_for(from, b"Background probe");
+    t.wait_for(from, b"running");
+    t.wait_for(from, b"2/5 indexing-fixture");
+    let from = t.out.len();
+    t.keys("c");
+    t.wait_for(from, b"cancelled");
+    let from = t.out.len();
+    t.keys("\r");
+    t.wait_for(from, b"Worker output fixture");
+    t.keys(":q!\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
 fn the_user_init_runs_and_settings_persist() {
     let d = workdir("init");
     std::fs::create_dir_all(d.join("config/edwin")).unwrap();

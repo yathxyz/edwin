@@ -620,9 +620,12 @@ async function substituteAsync(b: EdBuffer, lines: [number, number], re: RegExp,
   for (let k = 0; k < shards.length - 1; k++) shards[k].inner = true;
   const ver = b.ver;
   let res: EvilSubstResult[];
-  /* C-g stops the threads (EdPool.interruptible); a shard that backtracks past the limit fails. */
-  const job = EdPool.map<EvilSubstResult>('subst', shards, { buffers: [b], args: { source: re.source, flags: re.flags, rep, g }, priority: 'ui', chunk: 1, timeout: EdPool.JOB_LIMIT });
-  try { res = await (EdPool.interruptible ? EdPool.interruptible(job) : job); }
+  const job = Ed.jobs.start({ name: `Substitute in ${b.name}`, owner: b, foreground: true, quiet: true }, ctx => {
+    const task = EdPool.map<EvilSubstResult>('subst', shards, { buffers: [b], args: { source: re.source, flags: re.flags, rep, g }, priority: 'ui', chunk: 1, timeout: EdPool.JOB_LIMIT });
+    ctx.onCancel(() => task.cancel?.({ hard: true }));
+    return task;
+  });
+  try { res = await Ed.jobs.wait(job); }
   catch (err) { if (err && (err.kind === 'no-worker' || err.kind === 'thread-died')) return substituteSync(b, lines, re, pattern, rep, flags); throw err; }
   /* The user cannot have typed meanwhile, but a timer may have edited: then the shards are stale. */
   if (Ed.changedSince(b, ver)) return substituteSync(b, lines, re, pattern, rep, flags);

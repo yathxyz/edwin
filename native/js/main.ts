@@ -228,6 +228,8 @@ function finish(code: number, why?: string) {
   leaveTerminal();
   if (!gui) N.ttyClose();   // Flush the leave string, then restore termios and close /dev/tty.
   if (why && windows) N.eprint(why + '\n');
+  void Ed.jobs.shutdown(0);
+  EdPool.shutdown();
   N.exit(code);
 }
 /* End the program: storage flushed, the terminal given back, then exit with CODE. */
@@ -243,6 +245,7 @@ async function quit(code: number) {
     Ed.message(`${refused[0].name}: ${refused[0].saveError}; not quitting`); Ed.scheduleRender();
     return;
   }
+  await Ed.jobs.shutdown();
   try { host.suspend!(); } catch (e) { console.error(e); }
   finish(code, attached?.unconfirmed ? `${NAME}: edwind had not confirmed ${attached.unconfirmed} edit(s) when ${NAME} quit` : undefined);
 }

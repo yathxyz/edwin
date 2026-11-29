@@ -110,7 +110,7 @@ in
     export HOME=$TMPDIR
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
-    node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts ${edwin}/edwin/test/prescient-browser.test.mts
+    node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts ${edwin}/edwin/test/prescient-browser.test.mts ${edwin}/edwin/test/job-activity-browser.test.mts
     touch $out
   '';
 
@@ -127,6 +127,7 @@ in
 
   # The worker pool's Node host (E2): jobs on worker_threads, the main-thread fallback, cancellation.
   edwin-pool = suite "pool" [ "pool.test.mts" ];
+  edwin-jobs = suite "jobs" [ "jobs.test.mts" ];
 
   # The OT properties (R16.1–R16.4): fast-check over random sessions, plus the undo properties and the
   # wire checks (R7.7, R7.8, R7.14, R6.16, R6.17). OT_RUNS raises the run count; the check uses the default.

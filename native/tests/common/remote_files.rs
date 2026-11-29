@@ -61,6 +61,14 @@ fn wait_for_cancelled_ssh(t: &mut Pty, pid: libc::pid_t) {
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "cancelled SSH process {pid} is still running");
 }
 
+fn check_detached_read_and_cancel(t: &mut Pty, marker: &Path) {
+    let pid = read(marker).parse().unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "C-g ended the SSH process");
+    ex(t, "(define pending-ssh (car (background-jobs))) (job-status pending-ssh)", "running");
+    ex(t, "(job-cancel! pending-ssh) (job-status pending-ssh)", "cancelled");
+    wait_for_cancelled_ssh(t, pid);
+}
+
 #[test]
 fn ssh_files_quote_names_list_search_and_check_existence() {
     let f = Fixture::new("ssh-files");
@@ -142,23 +150,18 @@ fn ssh_save_refuses_conflicts_and_retries_on_fresh_connections() {
 }
 
 #[test]
-fn ssh_read_cancels_and_idle_edits_leave_private_recovery() {
+fn ssh_read_detaches_on_quit_and_idle_edits_leave_private_recovery() {
     let f = Fixture::new("ssh-cancel");
     fs::write(f.file("keep.txt"), "keep me\n").unwrap();
     let mut t = f.start(&[&f.name("fake", "keep.txt")]);
     t.ready().wait_for(0, b"keep me");
-    let from = t.out.len();
     t.keys(&format!(":e {}\r", f.name("fake", "slow.txt")));
     wait_path(&mut t, &f.0.join(".slow-pid"));
-    t.wait_for(from, b"Ki chars");
     let from = t.out.len();
     t.keys("\x07");
     t.wait_for(from, b"Quit");
     ex(&mut t, "(buffer-file-name)", "keep.txt");
-    let pid: libc::pid_t = read(f.0.join(".slow-pid")).parse().unwrap();
-    let until = Instant::now() + Duration::from_secs(4);
-    while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < until { t.pump(20); }
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "cancelled SSH is still running");
+    check_detached_read_and_cancel(&mut t, &f.0.join(".slow-pid"));
     t.keys(":(set! remote-auto-save-delay 0.05)\r");
     t.keys("A recover").esc();
     let until = Instant::now() + Duration::from_secs(5);
@@ -237,7 +240,7 @@ fn ssh_layout_asks_before_opening_and_can_cancel_without_replacing_tabs() {
     let from = t.out.len();
     t.keys("\x07");
     t.wait_for(from, b"Quit");
-    wait_for_cancelled_ssh(&mut t, read(marker).parse().unwrap());
+    check_detached_read_and_cancel(&mut t, &marker);
     ex(&mut t, "(buffer-name)", "large.txt [unavailable]");
     assert_eq!(t.keys(":q!\r").exit(), 0);
 }
@@ -329,8 +332,10 @@ fn ssh_large_text_round_trips_without_changing_bom_or_line_endings() {
     t.keys("A edit").esc();
     let from = t.out.len();
     t.send_raw(b":w\r");
-    t.wait_for(from, b"preparing SSH upload");
     t.wait_for(from, b"Wrote");
+    assert!(t.out[from..].windows(7).any(|bar| {
+        bar[0] == b'[' && bar[6] == b']' && bar[1..6].iter().all(|c| matches!(*c, b'=' | b'-'))
+    }), "preparing the large upload displayed no progress meter");
     assert!(read(disk) == format!("\u{feff}first edit\r\n{lines}end\r\n"));
     assert!(read(f.file("large.txt~")) == before);
     assert_eq!(t.keys(":q!\r").exit(), 0);

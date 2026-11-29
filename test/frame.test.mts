@@ -910,3 +910,22 @@ test('E3 H3 gap 5: hooks.mouseDown gets the event as third argument; readFile fa
   /* So (load "<any dir>/address.scm") resolves to the shipped file. */
   assert.equal(L.truthy(L.evalText('(begin (load "/no/such/dir/address.scm") (procedure? address-name))')), true);
 });
+
+test('frames mirror daemon job progress, fetch output and cancel the authoritative job', async () => {
+  const result = await sync.call({ form: `(begin
+    (start-job "Daemon job fixture" (lambda ()
+      (display "job produced output")
+      (thread-report #(3 8 "Waiting"))
+      (let loop () (loop))) #f)
+    #f)` });
+  assert.equal(result.error, undefined);
+  const find = () => Ed.jobs.list().find((j: EdwinCore) => j.name === 'Daemon job fixture');
+  await until(() => find()?.progress?.message === 'Waiting', 'daemon job progress');
+  const job = find();
+  assert.equal(job.state, 'running');
+  assert.equal(job.progress.count, 3);
+  assert.equal(await L.call('job-output', [job]), 'job produced output');
+  job.cancel();
+  await until(() => job.state === 'cancelled', 'daemon job cancellation');
+  assert.equal(find(), job);
+});
