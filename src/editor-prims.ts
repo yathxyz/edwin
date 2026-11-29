@@ -1655,9 +1655,14 @@ function autoRevert() {
     else if (now !== b.disk.stamp && now !== b.disk.seen) tell(b, b.disk.stamp === null ? 1 : 2);
     if (now === b.disk.stamp || now === b.disk.seen) continue;
     /* A version that cannot be read is tried once; the stamp stays, so a save over it still asks. */
-    let disk: EdDecodedFile | null = null, text: string | null = null;
+    let disk: (EdDecodedFile & { revision?: string }) | null = null, text: string | null = null;
     try {
-      if (host.files!.readDisk) { disk = host.files!.readDisk(b.file); text = disk?.text ?? null; }
+      if (host.files!.readDisk) {
+        const known = localReadCoding.get(b);
+        disk = host.files!.readDisk(b.file, undefined, known);
+        text = disk?.text ?? null;
+        if (known && disk && disk.revision !== known.revision) localReadCoding.delete(b);
+      }
       else text = Ed.Store.get(b.file);
     } catch (e) { /* below */ }
     if (text === null || (b.fileFormat?.binary && !disk)) { b.disk.seen = now; continue; }

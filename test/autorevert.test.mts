@@ -300,3 +300,32 @@ test('visiting takes the stamp before reading: a write between the read and the 
   assert.equal(b.text, 'new\n');
   L.call('kill-buffer', [b]);
 });
+
+test('a poll preserves explicit decoding for the observed revision, not its replacement', () => {
+  const file = at('coding-race.txt'), text = 'café\n';
+  let replaceOnRead = false;
+  host.files = {
+    ...files,
+    readDisk(n: string, coding?: EdFileCoding, known?: { coding: EdFileCoding; revision: string }) {
+      const p = resolve(n);
+      if (replaceOnRead) { replaceOnRead = false; replace(p, text); }
+      const revision = files.stamp(n)!;
+      return { ...EdFileCodec.decode(fs.readFileSync(p), coding ?? (known?.revision === revision ? known.coding : undefined)), revision };
+    },
+  };
+  let b: EdwinCore = null;
+  try {
+    b = visit(file, 'original\n');
+    replaceOnRead = true;
+    L.call('revert-buffer-with-coding-system', ['latin-1']);
+    assert.equal(b.text, 'cafÃ©\n');
+    look();
+    assert.equal(b.text, 'cafÃ©\n');
+    replace(file, text);
+    assert.equal(look(), 1);
+    assert.equal(b.text, text);
+  } finally {
+    if (b) L.call('kill-buffer', [b]);
+    host.files = files;
+  }
+});
