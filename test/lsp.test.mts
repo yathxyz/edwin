@@ -439,7 +439,8 @@ async function reconnectThenShutdownAll(name: string, all: (b: unknown) => unkno
   await until(() => f.lines().some(l => l.what.startsWith('answer')), 'the answer to workspace/configuration');
   const spawns = proc.calls.length;
   const pr = run('eglot-reconnect', a);
-  await sleep(0);
+  // Reconnect enters shutdown synchronously. Do not yield to the fake server's reply before starting shutdown-all.
+  assert.equal(s.state, 'stopping');
   await all(a);
   await pr;
   await sleep(50);
