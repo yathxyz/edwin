@@ -1148,8 +1148,8 @@ fn a_dash_edits_standard_input() {
     assert_eq!(read(d.join("out.txt")), "piped text�\n");
 }
 
-// The encoder starts each changed grid row with CUP to column 1. Ignore styling and any
-// same-row repositioning; count both copies within one physical row and synchronized draw.
+// A partial redraw can start at any column. Count both copies within one physical
+// row and synchronized draw, even when unchanged cells before them were skipped.
 fn side_diff_paired_row(out: &[u8], marker: &[u8]) -> Option<usize> {
     let (mut row, mut hits) = (0, 0);
     for part in out.split(|&b| b == b'\x1b') {
@@ -1161,12 +1161,17 @@ fn side_diff_paired_row(out: &[u8], marker: &[u8]) -> Option<usize> {
         };
         let params = &csi[..end];
         match csi[end] {
-            b'H' if params.ends_with(b";1") => {
-                row = std::str::from_utf8(&params[..params.len() - 2])
+            b'H' => {
+                let next = std::str::from_utf8(params)
                     .ok()?
+                    .split_once(';')?
+                    .0
                     .parse()
                     .ok()?;
-                hits = 0;
+                if next != row {
+                    row = next;
+                    hits = 0;
+                }
             }
             b'h' | b'l' if params == b"?2026" => row = 0,
             _ => {}
