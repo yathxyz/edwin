@@ -1,0 +1,159 @@
+use super::{read, workdir, Pty};
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let d = workdir(name);
+        fs::write(d.join("ssh.py"), include_str!("../fake-remote-ssh.py")).unwrap();
+        fs::create_dir(d.join("repo")).unwrap();
+        Self(d)
+    }
+    fn start(&self, args: &[&str]) -> Pty {
+        Pty::spawn(&self.0, args, &[
+            ("EDWIN_SSH", &format!("python3 {}/ssh.py", self.0.display())),
+            ("EDWIN_FAKE_REMOTE", self.0.to_str().unwrap()),
+        ])
+    }
+    fn name(&self, dest: &str, rel: &str) -> String {
+        format!("/ssh:{dest}:{}/repo/{rel}", self.0.display())
+    }
+    fn file(&self, rel: &str) -> PathBuf { self.0.join("repo").join(rel) }
+    fn calls(&self, op: &str) -> Vec<String> {
+        read(self.0.join(".calls")).lines().filter(|l| l.starts_with(op)).map(str::to_owned).collect()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+fn ex(t: &mut Pty, expr: &str, want: &str) {
+    let from = t.out.len();
+    t.keys(&format!(":{expr}\r"));
+    t.wait_for(from, want.as_bytes());
+}
+fn wait_path(t: &mut Pty, p: &Path) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !p.exists() && Instant::now() < until { t.pump(20); }
+    assert!(p.exists(), "missing {}", p.display());
+}
+
+#[test]
+fn ssh_files_quote_names_list_search_and_check_existence() {
+    let f = Fixture::new("ssh-files");
+    let odd = "-literal ' \" $(touch PWNED) `touch PWNED`\nlast  ";
+    let disk = f.file(odd);
+    fs::write(&disk, "Remote origin\n").unwrap();
+    fs::set_permissions(&disk, Permissions::from_mode(0o751)).unwrap();
+    fs::write(f.file("project.txt"), "needle from remote project\n").unwrap();
+    let name = f.name("some-user@fake#2222", odd);
+    let mut t = f.start(&[&name]);
+    t.ready().wait_for(0, b"Remote origin");
+    ex(&mut t, &format!("(file-exists-p {:?})", name), "#t");
+    ex(&mut t, &format!("(file-exists-p {:?})", f.name("some-user@fake#2222", "absent")), "#f");
+    t.keys("A edit").esc();
+    ex(&mut t, "w", "Wrote");
+    assert_eq!(read(&disk), "Remote origin edit\n");
+    assert_eq!(read(f.file(&format!("{odd}~"))), "Remote origin\n");
+    assert_eq!(fs::metadata(&disk).unwrap().permissions().mode() & 0o777, 0o751);
+    assert!(!f.0.join("PWNED").exists());
+    let from = t.out.len();
+    t.keys(" ffproj");
+    t.wait_for(from, b"project.txt");
+    t.keys("\t\r");
+    t.wait_for(from, b"needle from remote project");
+    ex(&mut t, &format!("(find-file {:?})", name), "Remote origin edit");
+    let from = t.out.len();
+    t.keys(" pgneedle\r");
+    t.wait_for(from, b"Match:");
+    t.keys("\r");
+    t.wait_for(from, b"needle from remote project");
+    ex(&mut t, &format!("(dired {:?})", f.name("some-user@fake#2222", "")), "-literal");
+    ex(&mut t, &format!("(find-file {:?})", f.name("-bad", "x")), "must not start with -");
+    let calls = f.calls("");
+    let socket = calls[0].split_whitespace().last().unwrap();
+    assert!(calls.iter().all(|c| c.ends_with(socket)), "{calls:?}");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_save_refuses_conflicts_and_retries_on_fresh_connections() {
+    let f = Fixture::new("ssh-save");
+    let disk = f.file("save.txt");
+    fs::write(&disk, "first\n").unwrap();
+    let mut t = f.start(&[&f.name("fake", "save.txt")]);
+    t.ready().wait_for(0, b"first");
+    t.keys("A my-edit").esc();
+    fs::write(&disk, "other writer\n").unwrap();
+    ex(&mut t, "(verify-visited-file-modtime)", "#f");
+    let from = t.out.len();
+    t.keys(":w\r");
+    t.wait_for(from, b"Overwrite?");
+    t.keys("n");
+    t.wait_for(from, b"buffer unchanged");
+    assert_eq!(read(&disk), "other writer\n");
+    assert!(!f.file("save.txt~").exists());
+    // Refuse once more, then lose both channels after the server reads incomplete stdin.
+    fs::write(f.0.join(".drops"), "2").unwrap();
+    let from = t.out.len();
+    t.keys(":w\r");
+    t.wait_for(from, b"Overwrite?");
+    t.keys("y");
+    t.wait_for(from, b"SSH disconnected");
+    assert_eq!(read(&disk), "other writer\n");
+    assert!(!f.file("save.txt~").exists());
+    assert!(fs::read_dir(f.file("")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".edwin-")));
+    // Confirmation belongs to one attempted save only; the next save still asks.
+    let from = t.out.len();
+    t.keys(":wq\r");
+    t.wait_for(from, b"Overwrite?");
+    t.keys("y");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(&disk), "first my-edit\n");
+    assert_eq!(read(f.file("save.txt~")), "other writer\n");
+    let writes = f.calls("write ");
+    assert_eq!(writes.len(), 6, "{writes:?}");
+    assert_ne!(writes[2], writes[3]);
+    assert_ne!(writes[3], writes[4]);
+    assert_eq!(writes[4], writes[5]);
+}
+
+#[test]
+fn ssh_read_cancels_and_idle_edits_leave_private_recovery() {
+    let f = Fixture::new("ssh-cancel");
+    fs::write(f.file("keep.txt"), "keep me\n").unwrap();
+    let mut t = f.start(&[&f.name("fake", "keep.txt")]);
+    t.ready().wait_for(0, b"keep me");
+    let from = t.out.len();
+    t.keys(&format!(":e {}\r", f.name("fake", "slow.txt")));
+    wait_path(&mut t, &f.0.join(".slow-pid"));
+    t.wait_for(from, b"Ki chars");
+    let from = t.out.len();
+    t.keys("\x07");
+    t.wait_for(from, b"Quit");
+    ex(&mut t, "(buffer-file-name)", "keep.txt");
+    let pid: libc::pid_t = read(f.0.join(".slow-pid")).parse().unwrap();
+    let until = Instant::now() + Duration::from_secs(4);
+    while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < until { t.pump(20); }
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "cancelled SSH is still running");
+    t.keys(":(set! remote-auto-save-delay 0.05)\r");
+    t.keys("A recover").esc();
+    let until = Instant::now() + Duration::from_secs(5);
+    let recovery = loop {
+        if let Some(p) = fs::read_dir(f.file("")).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("#keep.txt.")) { break p.path(); }
+        assert!(Instant::now() < until, "no auto-save");
+        t.pump(20);
+    };
+    assert_eq!(read(&recovery), "keep me recover\n");
+    assert_eq!(fs::metadata(&recovery).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(read(f.file("keep.txt")), "keep me\n");
+    ex(&mut t, "w", "Wrote");
+    assert!(!recovery.exists());
+    let from = t.out.len();
+    t.keys(&format!(":e {}\r", f.name("noagent", "keep.txt")));
+    t.wait_for(from, b"batch mode");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}

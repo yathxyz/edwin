@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod common;
+#[path = "common/remote_files.rs"]
+mod remote_files;
 use common::{client, have_node, EdwindUp};
 
 const BIN: &str = env!("CARGO_BIN_EXE_edwin");

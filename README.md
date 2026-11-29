@@ -28,6 +28,38 @@ See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revis
 
 Native desktop Edwin can load trusted C and Rust modules at runtime. See [native modules](docs/modules.md).
 
+## Editing files over SSH
+
+In desktop Edwin, use `C-x C-f`, `SPC f f` or `:e` with `/ssh:host:/absolute/path` or
+`/ssh:user@host#2222:/absolute/path`. You can also pass the name to `edwin -nw`. This opens a file in
+your local editor; it does not require edwind on the other host. A path ending in `/` opens Dired, and
+`C-x C-f` offers names from the remote directory. To replace a prefilled local directory in that prompt,
+clear it or type a second `/` before `ssh:`. `SPC p g` searches the remote directory tree from a remote
+buffer (saved text, Python regular expressions); `SPC p f` completes remote filenames. Edwin has no
+compile command.
+
+Edwin uses the system OpenSSH client (`ssh.exe` on Windows) and the user's SSH config and agent.
+The remote system needs a POSIX login shell and `python3` (3.8 or later); Edwin sends a helper with each
+operation, so there is nothing to install besides Python. Accept the host key and arrange noninteractive
+authentication before opening files. `BatchMode=yes` prevents password, passphrase and host-key prompts.
+On Unix, SSH reuses a private `ControlMaster` socket per destination and port, with a 60-second idle
+timeout. Windows uses the same `EDWIN_SSH`/`ssh.exe` route without multiplexing because Microsoft
+OpenSSH does not provide it. The file client is not available to browser frames or a client attached to
+a remote edwind.
+
+Reads show progress and `C-g` cancels the wait and stops the local SSH process. File text is UTF-8,
+up to 64 MiB per read. `C-x C-s` or `:w` writes a temporary sibling and then renames it over the original,
+preserving its mode. If the file changed or vanished, Edwin asks before replacing it; `M-x remote-check-file`
+checks without writing. A dropped connection marks the buffer and leaves edits intact. Save tries a
+fresh connection once; if the rename completed but its reply was lost, the retry treats it as a change
+on disk rather than assuming success.
+
+By default the first save in a visit backs up the previous file as `name~`. An idle modified buffer
+auto-saves to a private `#name.SESSION#` sibling without overwriting the original. Visit that sibling to
+recover the edits; a successful save removes the recovery copy. `make-backup-files`, `auto-save-default`
+and `remote-auto-save-delay` control this behaviour. Scheme file operations on SSH paths are asynchronous:
+the command loop waits for a returned Promise, but a Scheme `begin` or `if` does not implicitly await it.
+
 ## TypeScript
 
 edwind (`server/*.mts`) and the suites (`test/*.mts`) are TypeScript that Node 24 runs as it is: Node strips

@@ -1,0 +1,46 @@
+# This fake never opens a socket. It checks the actual SSH argv and runs the remote shell in its fixture.
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+
+root = Path(os.environ['EDWIN_FAKE_REMOTE']).resolve()
+assert Path.cwd() == root
+argv = sys.argv[1:]
+a, dest, cmd = argv[-3:]
+assert a == '--' and dest in ('fake', 'some-user@fake', 'noagent'), argv[:-1]
+assert argv[argv.index('-S') - 2:argv.index('-S')] == ['-o', 'ControlPersist=60']
+assert 'ControlMaster=auto' in argv and 'BatchMode=yes' in argv and '-T' in argv
+if dest == 'some-user@fake':
+    assert argv[argv.index('-p') + 1] == '2222'
+if dest == 'noagent':
+    print('Permission denied (publickey,password).', file=sys.stderr)
+    sys.exit(255)
+words = shlex.split(cmd)
+assert words[:5] == ['exec', 'python3', '-X', 'utf8', '-c'] and len(words) == 8
+op, path, *_ = json.loads(words[-2])
+assert Path(path).resolve().is_relative_to(root) or (op == 'list' and path == '/'), path
+with (root / '.calls').open('a') as log:
+    log.write(f'{op} {dest} {argv[argv.index("-S") + 1]}\n')
+if op == 'read' and Path(path).name == 'slow.txt':
+    (root / '.slow-pid').write_text(str(os.getpid()))
+    os.write(1, b'{"token":"slow","size":2000000}\n' + b'a' * 16384)
+    time.sleep(0.2)
+    os.write(1, b'a' * 16384)
+    time.sleep(60)
+if op == 'write' and (root / '.drops').exists():
+    remaining = int((root / '.drops').read_text())
+    if remaining:
+        data = sys.stdin.buffer.read()
+        r = subprocess.run(['/bin/sh', '-c', cmd], input=data[:len(data)//2], capture_output=True)
+        if r.returncode == 0:
+            sys.stdout.buffer.write(r.stdout)  # conflict detected before reading the upload
+            sys.exit(0)
+        assert b'Incomplete SSH upload' in r.stderr, r.stderr
+        (root / '.drops').write_text(str(remaining - 1))
+        print('Connection reset by peer', file=sys.stderr)
+        sys.exit(255)
+os.execv('/bin/sh', ['/bin/sh', '-c', cmd])
