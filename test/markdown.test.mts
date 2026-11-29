@@ -174,6 +174,58 @@ test('shared Markdown rows render editable source with styled headings, emphasis
   assert.equal(faceOf('not | a table', 4), null);
 });
 
+test('Markdown applies deeply nested emphasis in one sweep', async () => {
+  const count = 100_001, run = '*'.repeat(count);
+  const b = await page(`${run}x${run}\n`);
+  ev('(markdown-reset-stats)');
+  assert.equal(MK.faceAt(b, count), 'markdown-bold-italic');
+  const work = stats();
+  assert.ok(work['emphasis-paint'] > count && work['emphasis-paint'] <= 2 * count + 1, 'one face sweep of the paired region');
+  assert.ok(work['emphasis-lookups'] <= 6 * Math.ceil(count / 2), 'constant opener work for each consumed pair');
+});
+
+test('Markdown skips mismatched and rule-of-three opener buckets without scanning the stack', async () => {
+  const count = 5_000, text = '*p '.repeat(count) + 'q_ '.repeat(count) + 'a**b '.repeat(count) + 'end*';
+  const b = await page(text);
+  ev('(markdown-reset-stats)');
+  assert.equal(MK.faceAt(b, text.indexOf('q_')), 'markdown-italic');
+  const lookups = stats()['emphasis-lookups'];
+  assert.ok(lookups >= 6 * 2 * count && lookups <= 6 * (2 * count + 1), 'constant opener work for each closer');
+  assert.equal(faceOf('*p', 1), null, 'the closer uses the latest of the remaining eligible openers');
+  assert.equal(faceOf('a**b', 3), 'markdown-bold-italic', 'a size-two closer skips size-one dual matches');
+});
+
+test('a new Markdown viewport reuses table context until the buffer changes', async () => {
+  const header = 'left | right', rows = Array.from({ length: 1_250 }, (_, i) => `row ${i} | data ${i}`);
+  const b = await page([header, '--- | ---', ...rows].join('\n'));
+  const tableFace = (i: number) => MK.faceAt(b, posOf(rows[i]));
+  ev('(markdown-reset-stats)');
+  assert.equal(tableFace(1_200), 'markdown-table');
+  assert.ok(stats()['table-rows'] >= 1_200);
+  ev('(markdown-reset-stats)');
+  for (let i = 1_190; i <= 1_210; i++) assert.equal(tableFace(i), 'markdown-table');
+  assert.equal(stats()['table-rows'], 10, 'only newly encountered rows are read');
+  ed.Ed.replaceText(b, 0, header.length, 'left - right');
+  assert.equal(tableFace(1_210), '', 'changing the header invalidates context for the old version');
+});
+
+test('Markdown image faces cover balanced and angle destinations but not literal examples', async () => {
+  const balanced = '![plot](plot(1(nested)).png)', angle = '![angle](<some) file.png> "a (title)")';
+  const escaped = String.raw`\![escaped](escaped.png)`, code = '`![span](code.png)`';
+  const bad = '![broken](unbalanced(1.png)', fenced = '![fenced](block.png)';
+  const recovered = '![recovered](valid.png)', repeated = '![bad]('.repeat(2_000) + recovered;
+  await page([`# ${balanced} ${angle} ###`, `${escaped} ${code} ${bad}`, '````md', '```', fenced, '````', repeated].join('\n'));
+  for (const token of [balanced, angle]) {
+    assert.equal(faceOf(token), 'markdown-image');
+    assert.equal(faceOf(token, token.length - 1), 'markdown-image');
+  }
+  assert.equal(faceOf(escaped, 1), null);
+  assert.equal(faceOf(code, 1), 'markdown-code');
+  assert.equal(faceOf(bad), null);
+  assert.equal(faceOf(fenced), 'markdown-code-block');
+  assert.equal(faceOf(recovered), 'markdown-image', 'unterminated candidates do not swallow a later valid image');
+});
+
 test('Markdown follows only link tokens, leaving punctuation, escaped text and code literal', async () => {
   await page([
     'A [read `this`](notes.md), https://example.test/path.',

@@ -79,3 +79,36 @@ test('replacement always reveals the editable source on the point line and follo
   assert.equal(f.lastModel.images, undefined, 'editing the source link cannot leave a stale preview');
   assert.match(rowText(f), /file:else\.png/);
 });
+
+test('Markdown previews share image token bounds with font-lock for point and toggle-all', async t => {
+  const balanced = 'plot(1(nested)).png', angle = 'space) file.png';
+  const source = [
+    '---', 'example: ![front](front.png)', '---',
+    `# ![plot](${balanced}) ###`,
+    String.raw`![escaped \] in the label](<${angle}> "caption (copy)")`,
+    String.raw`\![escaped](ignored.png)`, '`![inline code](code.png)`', '``x ` ![long span](code2.png)``',
+    String.raw`\[[file:escaped-org.png]]`, '`[[file:org-code.png]]`',
+    '````md', '```', '![fenced](fence.png)', '````',
+    '![unbalanced](bad(1.png)', String.raw`![escaped parens](literal\(1\).png)`,
+    '[[file:ignored.txt]] [[FILE:org.jpeg][description]]',
+  ].join('\n');
+  const b = Ed.getBufferCreate('syntax-links.md');
+  b.file = 'notes/syntax-links.md'; b.text = source;
+  const f = Ed.makeFrame(null, { backend, buffer: b });
+  t.after(() => f.destroy());
+  Ed.selectFrame(f); E.current = b;
+  ev('(markdown-mode)');
+  const before = requests.length;
+  f.setPoint(source.indexOf(balanced) + balanced.length - 1);
+  assert.equal(ev('(image-display #f #f)'), true, 'point past the first close-paren is still in the token');
+  await redraw();
+  assert.deepEqual(requests.slice(before), [`notes/${balanced}`]);
+  assert.equal(ev('(image-remove #t)'), true);
+  f.setPoint(source.indexOf('![inline code]'));
+  assert.throws(() => ev('(image-display #f #f)'), /No image link at point/);
+  const next = requests.length;
+  assert.equal(ev('(image-toggle-inline #t)'), true);
+  await redraw(); await redraw(); await redraw();
+  assert.deepEqual(requests.slice(next), [`notes/${balanced}`, `notes/${angle}`, 'notes/literal(1).png', 'notes/org.jpeg']);
+  assert.equal(b.text, source);
+});

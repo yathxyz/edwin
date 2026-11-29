@@ -85,51 +85,36 @@ const page: EdHostPage = {
 
 /* An image link can only name files from this page's explicit picker grants. No file contents are
    read by the picker itself, and link resolution never calls fetch or uses a URL from the buffer. */
-type ImageDirectory = { name: string; file(parts: string[]): Promise<File | undefined> };
-let imageDirectory: ImageDirectory | undefined;
+let directoryImageFile: ((parts: string[]) => Promise<File | undefined>) | undefined;
 const imageFiles = new Map<string, File>();
 const imageUrls = new Map<number, string>();
 let nextImageId = 0, decodeTail: Promise<unknown> = Promise.resolve();
 const IMAGE_BYTES = 16 * 1024 * 1024, IMAGE_PIXELS = 16_000_000, PREVIEW_SIDE = 1536;
 
-function insideDirectory(parts: readonly string[]) {
+function insideDirectory(path: string) {
   const normalized: string[] = [];
-  for (const part of parts) {
+  for (let part of path.replace(/\\/g, '/').split('/')) {
+    try { part = decodeURIComponent(part); } catch { /* Keep literal percent signs. */ }
+    if (/[\\/\0]/.test(part)) return;
     if (!part || part === '.') continue;
     if (part !== '..') normalized.push(part);
-    else if (!normalized.length) return undefined;
+    else if (!normalized.length) return;
     else normalized.pop();
   }
   return normalized.length ? normalized : undefined;
 }
 async function grantedImageFile(path: string) {
-  if (/^[/\\]{2}|\0/.test(path)) return;
-  const drive = /^[a-z]:[/\\]/i.test(path);
-  if (!drive && /^[a-z][\w+.-]*:/i.test(path)) return;
-  const local = (drive ? path.slice(2) : path).replace(/\\/g, '/'), absolute = local.startsWith('/');
-  const parts = local.split('/').filter(part => part && part !== '.').map(part => {
-    try { return decodeURIComponent(part); } catch { return part; }
-  });
-  if (parts.some(part => /[\\/\0]/.test(part))) return;
-  const normalized = insideDirectory(parts);
-  if (!normalized) return;
-  const directory = imageDirectory;
-  if (directory) {
-    // A browser never learns the absolute path of a selected directory. Match an absolute
-    // buffer path by the selected root's name, then resolve the suffix entirely within the grant.
-    const root = absolute ? parts.indexOf(directory.name) : parts[0] === directory.name ? 0 : -1;
-    const relative = root >= 0 ? insideDirectory(parts.slice(root + 1)) : undefined;
-    if (root >= 0 && !relative) return;
-    if (!absolute) {
-      const file = await directory.file(normalized);
-      if (file) return file;
-    }
-    if (relative) {
-      const file = await directory.file(relative);
+  if (/^[/\\]|^[a-z][\w+.-]*:|\0/i.test(path)) return;
+  if (directoryImageFile) {
+    // The picker cannot establish any relationship between this root and an absolute path.
+    const parts = insideDirectory(path);
+    if (parts) {
+      const file = await directoryImageFile(parts);
       if (file) return file;
     }
   }
-  return imageFiles.get(normalized[normalized.length - 1]);
+  // Single-file grants expose only a name, never a path or a normalized alias.
+  if (!/[/\\]/.test(path)) return imageFiles.get(path);
 }
 function pickImageFiles(directory: boolean) {
   const { promise, resolve } = Promise.withResolvers<File[]>();
@@ -163,7 +148,7 @@ async function grantLocalImageAccess(kind: 'file' | 'directory') {
     let root: FileSystemDirectoryHandle;
     try { root = await picker.call(globalThis); }
     catch (e) { if (e?.name === 'AbortError') return false; throw e; }
-    imageDirectory = { name: root.name, async file(parts) {
+    directoryImageFile = async parts => {
       try {
         let dir = root;
         for (let i = 0; i + 1 < parts.length; i++) dir = await dir.getDirectoryHandle(parts[i]);
@@ -171,13 +156,13 @@ async function grantLocalImageAccess(kind: 'file' | 'directory') {
       } catch (e) {
         if (e?.name !== 'NotFoundError' && e?.name !== 'TypeMismatchError') throw e;
       }
-    } };
+    };
     return true;
   }
   const files = await pickImageFiles(true), name = files[0]?.webkitRelativePath.split('/')[0];
   if (!name) return false;
   const byPath = new Map(files.map(file => [file.webkitRelativePath.slice(name.length + 1), file]));
-  imageDirectory = { name, async file(parts) { return byPath.get(parts.join('/')); } };
+  directoryImageFile = async parts => byPath.get(parts.join('/'));
   return true;
 }
 

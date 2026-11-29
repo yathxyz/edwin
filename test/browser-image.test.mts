@@ -5,15 +5,16 @@ import vm from 'node:vm';
 import { coreSource } from './headless.mts';
 
 interface BrowserImageHost {
-  grantLocalImageAccess(kind: 'file'): Promise<boolean>;
+  grantLocalImageAccess(kind: 'file' | 'directory'): Promise<boolean>;
   loadLocalImage(path: string): Promise<{ error?: string }>;
 }
 
 function browserImageHost() {
-  let selected: File;
+  let selected: File[];
   const decoded: string[] = [];
   class Picker extends EventTarget {
-    files = [selected];
+    files = selected;
+    webkitdirectory = false;
     showPicker() { this.dispatchEvent(new Event('change')); }
     remove() {}
   }
@@ -31,10 +32,14 @@ function browserImageHost() {
   const source = coreSource('host-browser');
   vm.runInContext(source.text, sandbox, { filename: source.filename });
   const host: BrowserImageHost = sandbox.EdHost;
-  return { decoded, async load(file: File) {
-    selected = file;
-    assert.equal(await host.grantLocalImageAccess('file'), true);
-    return (await host.loadLocalImage(file.name)).error;
+  async function grant(kind: 'file' | 'directory', ...files: File[]) {
+    selected = files;
+    assert.equal(await host.grantLocalImageAccess(kind), true);
+  }
+  async function loadPath(path: string) { return (await host.loadLocalImage(path)).error; }
+  return { decoded, grant, loadPath, async load(file: File) {
+    await grant('file', file);
+    return loadPath(file.name);
   } };
 }
 
@@ -72,4 +77,43 @@ test('browser compressed byte limit is checked before reading a header', async (
   Object.defineProperty(file, 'size', { value: 16 * 1024 * 1024 + 1 });
   assert.equal(await host.load(file), 'Image exceeds the 16 MiB file limit');
   assert.deepEqual(host.decoded, []);
+});
+
+const notGranted = 'Image file not found in the browser grants';
+
+test('browser directory grants only resolve paths relative to the selected root', async () => {
+  const host = browserImageHost();
+  const file = new File([png(1, 1)], 'image with space.png');
+  Object.defineProperty(file, 'webkitRelativePath', { value: 'picked/nested/image with space.png' });
+  await host.grant('directory', file);
+
+  for (const path of [
+    '/unrelated/picked/nested/image with space.png',
+    'C:\\unrelated\\picked\\nested\\image with space.png',
+    '\\picked\\nested\\image with space.png',
+    'picked/nested/image with space.png',
+    'nested/../../nested/image with space.png',
+    'nested/%2e%2e/%2e%2e/nested/image with space.png',
+    'nested%2fimage with space.png',
+  ]) assert.equal(await host.loadPath(path), notGranted, path);
+  assert.deepEqual(host.decoded, []);
+  assert.equal(await host.loadPath('nested/image with space.png'), 'Cannot decode image');
+  assert.equal(await host.loadPath('./nested/placeholder/../image%20with%20space.png'), 'Cannot decode image');
+  assert.deepEqual(host.decoded, ['image/png', 'image/png']);
+});
+
+test('browser single-file grants require the exact bare filename', async () => {
+  const host = browserImageHost();
+  await host.grant('file', new File([png(1, 1)], 'my image.png'));
+
+  for (const path of [
+    '/elsewhere/my image.png', 'C:\\elsewhere\\my image.png', 'C:my image.png',
+    'elsewhere/my image.png', 'elsewhere\\my image.png', './my image.png',
+    'elsewhere/../my image.png', 'my%20image.png',
+  ]) assert.equal(await host.loadPath(path), notGranted, path);
+  assert.deepEqual(host.decoded, []);
+  assert.equal(await host.loadPath('my image.png'), 'Cannot decode image');
+  await host.grant('file', new File([png(1, 1)], 'literal%20name.png'));
+  assert.equal(await host.loadPath('literal%20name.png'), 'Cannot decode image');
+  assert.deepEqual(host.decoded, ['image/png', 'image/png']);
 });

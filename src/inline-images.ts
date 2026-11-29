@@ -67,6 +67,7 @@ const pathLike = (p: string) => windowsPaths && /^[a-z]:[\\/]/i.test(p);
 const remote = (p: string) => (windowsPaths ? /^[/\\]{2}/.test(p) : p.startsWith('//')) || (/^[a-z][a-z0-9+.-]*:/i.test(p) && !pathLike(p));
 function imagePath(b: EdBuffer, p: string) {
   if (!p || p.includes('\0') || remote(p)) return '';
+  if (host.kind === 'browser') return p; // Browser buffer filenames are storage keys; the grant supplies the base.
   const independent = p.startsWith('/') || p === '~' || p.startsWith('~/') ||
     (windowsPaths && (p.startsWith('\\') || p.startsWith('~\\'))) || pathLike(p);
   if (!independent && b.file && !remote(b.file)) {
@@ -78,20 +79,24 @@ function imagePath(b: EdBuffer, p: string) {
 }
 
 type Link = { from: number; source: string; path: string };
+type ImageToken = { s: number; e: number; path: string };
+const markdownImages = Markdown.imagesInLine as (b: EdBuffer, line: string, start: number) => ImageToken[];
 function* links(b: EdBuffer, all: boolean): Generator<Link> {
-  const start = all ? 0 : Ed.bol(b.rope, b.pt);
-  const text = b.rope.slice(start, all ? b.rope.length : Ed.eol(b.rope, b.pt));
-  const re = /!\[[^\]\n]*\]\(([^)\n]+)\)|\[\[file:([^\]\n]+)\](?:\[[^\]\n]*\])?\]/gi;
-  for (const m of text.matchAll(re)) {
-    const from = start + m.index!;
-    if (b.mode === 'markdown-mode' && Markdown.inFence(b, Ed.bol(b.rope, from))) continue;
-    if (!all && (b.pt < from || b.pt >= from + m[0].length)) continue;
-    let path = (m[1] ?? m[2]).trim();
-    if (m[1]) {
-      const angle = /^<([^>]+)>(?:\s|$)/.exec(path);
-      path = angle ? angle[1] : path.replace(/\s+["'][^"']*["']$/, '');
-    } else if (all && !/\.(?:png|jpe?g)$/i.test(path)) continue;
-    yield { from, source: m[0], path };
+  const r = b.rope, pt = b.pt;
+  for (let ls = all ? 0 : Ed.bol(r, pt), le = 0; ls < r.length; ls = le + 1) {
+    le = Ed.eol(r, ls);
+    const line = r.slice(ls, le);
+    if (line.includes('![') || /\[\[file:/i.test(line)) {
+      const tokens = markdownImages(b, line, ls);
+      let end = ls;
+      for (const { s, e, path } of tokens) {
+        if (s < end) continue;
+        end = e;
+        if (all ? line[s - ls] === '[' && !/\.(?:png|jpe?g)$/i.test(path) : pt < s || pt >= e) continue;
+        yield { from: s, source: line.slice(s - ls, e - ls), path };
+      }
+    }
+    if (!all) return;
   }
 }
 
