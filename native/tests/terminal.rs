@@ -1020,6 +1020,46 @@ fn side_diff_cli_merges_with_each_destination_encoding_and_line_endings() {
 }
 
 #[test]
+fn side_diff_takes_crlf_from_mixed_input_without_doubling_cr() {
+    let d = workdir("side-diff-mixed");
+    std::fs::write(d.join("uniform.txt"), b"\xef\xbb\xbfold\r\nkeep\r\n").unwrap();
+    std::fs::write(d.join("mixed.txt"), b"new\r\nkeep\n").unwrap();
+    let mut t = Pty::spawn(&d, &["--diff", "uniform.txt", "mixed.txt"], &[]);
+    t.ready();
+    wait_for_side_diff_row(&mut t, 0, b"keep");
+    t.keys("ggdo:w\r").wait_for(0, b"Wrote uniform.txt");
+    assert_eq!(
+        std::fs::read(d.join("uniform.txt")).unwrap(),
+        b"\xef\xbb\xbfnew\r\nkeep\r\n"
+    );
+    t.keys(":qa\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn side_diff_preserves_symlink_target_format_on_save() {
+    let d = workdir("side-diff-link-format");
+    std::fs::write(d.join("target.txt"), b"\xef\xbb\xbfold\r\nkeep\r\n").unwrap();
+    std::os::unix::fs::symlink("target.txt", d.join("alias.txt")).unwrap();
+    std::fs::write(d.join("source.txt"), b"new\nkeep\n").unwrap();
+    let mut t = Pty::spawn(&d, &["--diff", "alias.txt", "source.txt"], &[]);
+    t.ready();
+    wait_for_side_diff_row(&mut t, 0, b"keep");
+    t.keys("ggdo:w\r").wait_for(0, b"Wrote alias.txt");
+    assert_eq!(
+        std::fs::read(d.join("target.txt")).unwrap(),
+        b"\xef\xbb\xbfnew\r\nkeep\r\n"
+    );
+    assert_eq!(
+        std::fs::read_link(d.join("alias.txt")).unwrap(),
+        PathBuf::from("target.txt")
+    );
+    t.keys(":qa\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
 fn side_diff_cli_has_help_and_rejects_invalid_arity() {
     let d = workdir("side-diff-arity");
     let o = std::process::Command::new(BIN)

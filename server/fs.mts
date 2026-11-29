@@ -7,7 +7,7 @@ import path from 'node:path';
 import { MAX_LINE, ProtoError } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, decodePathName, directoryNames, home, pathToId, realPath, under, underConfigured } from './paths.mts';
 import { REFUSED_DST, lexicalPath, osMessage, realEntry } from './buffers.mts';
-import { FileError, fsyncDir, readRegularText } from './files.mts';
+import { FileError, fsyncDir, readText } from './files.mts';
 import { checkProtected } from './agent-files.mts';
 import type { Server } from './main.mts';
 import type { Authority } from './paths.mts';
@@ -164,7 +164,7 @@ export class Fs {
       const file = this.auth.parseId(id);
       if (file.kind !== 'file' || !file.exists) throw new ProtoError('no_buffer', 'File does not exist');
       const real = this.auth.checkRead(file.real), agent = this.auth.agent;
-      const { text, disk } = readRegularText(real, MAX_LINE, agent && (fd => checkProtected(agent.exclusions, real, fd)));
+      const { text, disk } = readText(real, { limit: MAX_LINE, check: agent ? fd => checkProtected(agent.exclusions, real, fd) : undefined });
       if (disk.format.binary) throw new ProtoError('not_text', 'Binary files cannot be compared');
       if (text.length * 6 > MAX_LINE - 1024 && Buffer.byteLength(JSON.stringify(text)) > MAX_LINE - 1024)
         throw new ProtoError('too_large', 'File is too large for a disk comparison reply');
