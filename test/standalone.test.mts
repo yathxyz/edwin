@@ -145,8 +145,8 @@ test('multiple cursors show separately, select occurrences, and toggle on Alt+cl
       !!root.querySelectorAll('.ln')[0].querySelector('.rg'),
       !!root.querySelectorAll('.ln')[1].querySelector('.rg'),
       root.textContent.includes('2 cursors')];
-    const text = root.querySelectorAll('.ln')[2].querySelector('.text'), rect = text.getBoundingClientRect();
-    const toggle = () => text.dispatchEvent(new win.MouseEvent('mousedown', {
+    const line = root.querySelectorAll('.ln')[2], rect = line.firstElementChild.getBoundingClientRect();
+    const toggle = () => line.dispatchEvent(new win.MouseEvent('mousedown', {
       button: 0, altKey: true, clientX: rect.left + 1, clientY: rect.top + 2, bubbles: true, cancelable: true }));
     const pt = b.pt;
     toggle(); const added = count();
