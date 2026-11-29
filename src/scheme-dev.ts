@@ -563,9 +563,23 @@ CMD('scheme-find-definition-at-point', '', '', 'Visit the definition of the Sche
 
 const previousPost = H.postCommand;
 let pendingHint: string | null = null;
+let hintTimer: number | undefined;
+const LIVE_HINT_SYNC_LIMIT = 32 * 1024;  // UTF-16 units; a single form can span the whole buffer.
 H.postCommand = (def, b, failed) => {
   previousPost?.(def, b, failed);
   if (failed || E.mini || E.echo || Ed.lispDialect(b) !== 'scheme' || L.cmdSym(def) !== intern('self-insert-command')) return;
+  if (b.rope.length <= LIVE_HINT_SYNC_LIMIT) { showCallHint(b); return; }
+  clearTimeout(hintTimer);
+  const { ver, pt } = b;
+  // Automatic hints must not re-lex an arbitrarily large form on every keystroke.
+  hintTimer = setTimeout(() => {
+    hintTimer = undefined;
+    if (E.current !== b || b.ver !== ver || b.pt !== pt || E.mini || E.echo || Ed.lispDialect(b) !== 'scheme') return;
+    showCallHint(b);
+    if (E.echo) Ed.scheduleRender();
+  }, 120);
+};
+function showCallHint(b: EdBuffer) {
   const name = callAtPoint(b);
   if (!name) return;
   const f = L.get(name);
@@ -578,5 +592,5 @@ H.postCommand = (def, b, failed) => {
       }
     }).finally(() => { if (pendingHint === name) pendingHint = null; });
   }
-};
+}
 })();
