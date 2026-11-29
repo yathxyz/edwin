@@ -388,7 +388,7 @@ CMD('evil-ex', async () => {
   let init = '';
   if (st === 'visual') { EC.visualRange(b, true); init = "'<,'>"; }
   else if (E.prefixArg !== null) { const c = Ed.prefixNumeric(E.prefixArg); init = c === 1 ? '.' : `.,.+${c - 1}`; }
-  return [await Ed.readMini(':', init, exCompleter, { history: E.exHistory, label: exLabel, kind: 'ex', keepOrder: true, noIndex: true })];
+  return [await Ed.readMini(':', init, exCompleter, { history: E.exHistory, label: exLabel, match: c => c, kind: 'ex', keepOrder: true, noIndex: true })];
 }, 'COMMAND', 'Read an ex command line and run it (:). A line that starts with ( is evaluated as Lisp.', async ([s]: [string]) => {
   if (!s.trim()) return false;
   E.lastEx = s;

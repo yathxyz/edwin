@@ -1251,151 +1251,142 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   E.depth++;
   try {
     if (opts.onChange) opts.onChange(mb.text);
+    if (opts.onSelect) miniSelect(m, miniCandidates());
     while (!m.done) {
       const k = await nextKey();
       const before = mb.text;
       await dispatch(k);
       if (E.mini === m && mb.text !== before) { m.index = miniIndex0(opts, mb.text); m.scroll = 0; if (opts.onChange) opts.onChange(mb.text); }
-      if (E.mini === m && opts.onSelect) { const c = miniCandidates(); opts.onSelect(m.index >= 0 && m.index < c.length ? c[m.index] : null, mb.text); }
+      if (E.mini === m && !m.done && opts.onSelect) miniSelect(m, miniCandidates());
     }
   } finally {
     E.depth--;
     if (E.mini === m) E.mini = null;
     E.current = E.buffers.includes(saved.cur) ? saved.cur : E.win!;
     E.prefixArg = saved.prefix; E.thisCommand = saved.cmd; E.thisKeys = saved.keys; E.lastCommand = saved.last; E.miniFlash = '';
+    if (m.rankList) globalThis.EdPool?.unlist(m.rankList);
     if (opts.onExit) opts.onExit();
     if (hooks.miniExit) hooks.miniExit(m);
   }
   if (m.done.quit) L.quit(false);
   return m.done.value;
 }
-/* Orderless matching: the input is split into terms; each term must match somewhere, in any order.
-   A term is a regexp when it looks like one, else a literal. Matches are case-insensitive unless the term has capitals.
-   Candidates that match at the start sort first, then by recent use, then alphabetically. */
-function termRegex(term: string) {
-  const ci = term === term.toLowerCase() ? 'i' : '';
-  if (/[\\^$.*+?()[\]{}|]/.test(term)) { try { return new RegExp(term, ci); } catch (e) { /* literal */ } }
-  return new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), ci);
-}
-const recentUse = new Map<string, Map<string, number>>(); // completer kind -> Map(candidate -> tick)
-let useTick = 0;
 /* Minibuffer histories, one per completer kind as in Emacs (M-x, buffers, files...); the others share
    E.history. savehist (stack.ts) persists them. */
 const histories = new Map<string, string[]>();
 function historyFor(kind?: string) { if (!kind) return E.history; let h = histories.get(kind); if (!h) { h = []; histories.set(kind, h); } return h; }
-/* Prescient: for these kinds a candidate chosen before sorts first, the most recently chosen first
-   (the last prescient-history-length choices), then by how often it was chosen, then shorter
-   candidates first, as prescient.el does. The table persists (prescient-persist-mode) through
-   stack.ts. The tables have no prototype, so a candidate named __proto__ or constructor is
-   just a key. */
-const PRESCIENT_KINDS = new Set<string | undefined>(['command', 'buffer', 'consult-buffer', 'file']);
+/* Bounded per-kind usage, persisted by stack.ts. Usage boosts fuzzy scores, rather than
+   making weak matches outrank strong ones unconditionally. */
 const prescient: EdApi['prescient'] = { tick: 0, kinds: Object.create(null), save: null, limit: 300 };
-L.defvar('prescient-history-length', 100, 'How many of the last chosen candidates of each kind sort by recency, before the frequency order.');
+L.defvar('prescient-history-length', 100, 'How many of the last chosen candidates of each kind receive a recency bonus.');
 const histLen = () => Math.max(0, Number(L.get('prescient-history-length')) || 0);
-function prescientFor(kind?: string) { return PRESCIENT_KINDS.has(kind) && Object.hasOwn(prescient.kinds, kind!) ? prescient.kinds[kind!] : null; }
 /* Candidate -> rank among the last prescient-history-length choices of table K (0 is the newest). */
 function prescientRecency(k: Record<string, [number, number]>) {
   const keys = Object.keys(k).sort((a, b) => k[b][1] - k[a][1]), out = new Map(), n = Math.min(keys.length, histLen());
   for (let i = 0; i < n; i++) out.set(keys[i], i);
   return out;
 }
-function prescientBump(kind: string | undefined, v: string) {
-  if (!PRESCIENT_KINDS.has(kind)) return;
-  const k = Object.hasOwn(prescient.kinds, kind!) ? prescient.kinds[kind!] : (prescient.kinds[kind!] = Object.create(null));
+function prescientBump(kind: string, v: string) {
+  const k = Object.hasOwn(prescient.kinds, kind) ? prescient.kinds[kind] : (prescient.kinds[kind] = Object.create(null));
   const e = Object.hasOwn(k, v) ? k[v] : (k[v] = [0, 0]);
   e[0]++; e[1] = ++prescient.tick;
   const keys = Object.keys(k);
   if (keys.length > prescient.limit) {
-    /* Past the limit, drop a quarter: never one of the recent choices (the one just made among
-       them), the least used and oldest of the rest first. */
-    const recent = prescientRecency(k), old = keys.filter(x => !recent.has(x) && x !== v);
-    old.sort((a, b) => k[a][0] - k[b][0] || k[a][1] - k[b][1]);
-    for (const x of old.slice(0, keys.length >> 2)) delete k[x];
+    /* Drop the least used and oldest entries outside the recent set first. */
+    const recent = prescientRecency(k);
+    keys.sort((a, b) => Number(recent.has(a)) - Number(recent.has(b)) || k[a][0] - k[b][0] || k[a][1] - k[b][1]);
+    for (const x of keys.slice(0, keys.length >> 2)) if (x !== v) delete k[x];
   }
   if (prescient.save) prescient.save();
 }
 L.defvar('vertico-cycle', true, 'Non-#f lets the minibuffer highlight wrap from the last candidate to the first and back.');
 L.defvar('vertico-resize', true, 'Non-#f shrinks the candidate list to the candidates; #f keeps it vertico-count rows tall.');
-/* Whether every candidate that matches query Q2 also matches Q1, so Q2 can filter Q1's results:
-   each term of Q1 is a literal inside some literal term of Q2 (typing extends the input). */
-const RE_META = /[\\^$.*+?()[\]{}|]/;
-function narrows(q1: string, q2: string) {
-  const t1 = q1.trim().split(/\s+/).filter(Boolean), t2 = q2.trim().split(/\s+/).filter(Boolean);
-  if (!t1.length) return true;
-  return t1.every(a => !RE_META.test(a) && t2.some(c => !RE_META.test(c) && c.includes(a)));
+const ASYNC_MIN = 5000;
+const miniField = (m: EdMini, text: string) => text.slice(miniPrefix(m, text).length);
+const miniQuery = (m: EdMini, text: string) => m.opts.query ? m.opts.query(text) : miniField(m, text);
+function miniUsage(kind: string | undefined) {
+  if (!kind || !Object.hasOwn(prescient.kinds, kind)) return undefined;
+  const table = prescient.kinds[kind], rec = prescientRecency(table), boost: Record<string, number> = Object.create(null);
+  for (const c of Object.keys(table)) {
+    const rank = rec.get(c);
+    boost[c] = Math.min(12, 2.5 * Math.log2(1 + table[c][0])) + (rank === undefined ? 0 : 8 / (1 + rank / 4));
+  }
+  return boost;
 }
-const ASYNC_MIN = 20000;
-/* Candidates for the current input. A longer input filters the previous results instead of the
-   whole list; a big list (consult-line on a big buffer) is filtered by the worker pool, and the
-   previous results stay on screen until the answer comes. SYNC forces an answer now (RET, TAB). */
-function miniCandidates(sync?: boolean) {
+function miniSelect(m: EdMini, candidates: string[]) {
+  m.opts.onSelect?.(candidates[m.index] ?? null, E.minibuf.text);
+}
+/* A large picker keeps an immutable candidate snapshot on one worker. While a job is in
+   flight, newer keystrokes coalesce; neither stale scores nor a stale selection can be used. */
+function miniCandidates(): string[] {
   const m = E.mini; if (!m || !m.completer) return [];
   const q = E.minibuf.text;
   if (m.cache && m.cacheKey === q) return m.cache;
-  const all = m.completer(q);
-  const pre = miniPrefix(m, q), field = q.slice(pre.length);
-  const terms = field.trim().split(/\s+/).filter(Boolean).map(termRegex);
-  const recent = recentUse.get(m.opts.kind || m.prompt) || new Map<string, number>();
-  const pres = prescientFor(m.opts.kind);
-  const finish = (out: string[]) => {
-    if (!m.opts.keepOrder) {
-      const first = terms.length ? terms[0] : null, def = m.opts.def;
-      const score = (c: string) => (c === def && !terms.length ? -1 : first && first.test(c) && c.search(first) === 0 ? 0 : 1);
-      /* listOrder keeps the completer's order (recentf) among equals instead of the alphabet. */
-      const tie = m.opts.listOrder ? () => 0 : (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-      if (pres) {
-        /* Recency, then frequency, then (among the never chosen) the match score and length; the
-           completer's order (recentf) stands in for length with listOrder. */
-        const isDef = (c: string) => (c === def && !terms.length ? -1 : 0), z = [0, 0], rec = prescientRecency(pres);
-        const get = (c: string) => (Object.hasOwn(pres, c) ? pres[c] : z), rank = (c: string) => { const r = rec.get(c); return r === undefined ? Infinity : r; };
-        const len = m.opts.listOrder ? () => 0 : (a: string, b: string) => a.length - b.length;
-        out.sort((a, b) => isDef(a) - isDef(b) || rank(a) - rank(b) || get(b)[0] - get(a)[0] || score(a) - score(b) || len(a, b) || tie(a, b));
-      } else out.sort((a, b) => score(a) - score(b) || (recent.get(b) || 0) - (recent.get(a) || 0) || tie(a, b));
-    }
-    m.cache = out; m.cacheKey = q; m.cacheAll = all;
+  if (m.pending) return [];
+  const all = m.completer(q), query = miniQuery(m, q);
+  const sourceOrder = !!(m.opts.keepOrder || m.opts.listOrder);
+  const usage = miniUsage(m.opts.kind);
+  const install = (out: string[]) => {
+    m.cache = out; m.cacheKey = q;
+    if (out.length && m.index >= out.length) m.index = out.length - 1;
+    miniSelect(m, out);
     return out;
   };
-  /* A completer that matched the input itself is taken at its word: its candidates are shown as they are. */
-  if (m.opts.filtered && m.opts.filtered(q)) { m.matched = all; m.matchedKey = q; return finish(all.slice()); }
-  if (!terms.length) return finish(all.slice());
-  /* The base: the previous matches when this input narrows them (kept in list order), else all. */
-  const base = m.matched && m.cacheAll === all && miniPrefix(m, m.matchedKey!) === pre && narrows(m.matchedKey!.slice(pre.length), field) ? m.matched : all;
-  const filter = (list: string[]) => { const out = []; for (const c of list) { let ok = true; for (const t of terms) if (!t.test(c)) { ok = false; break; } if (ok) out.push(c); } return out; };
-  if (!sync && base.length >= ASYNC_MIN && globalThis.EdPool && EdPool.ok) {
-    if (m.asyncKey !== q) {
-      m.asyncKey = q;
-      const p = EdPool.filterAsync(base, terms);
-      if (p) p.then(idx => {
-        if (E.mini !== m || E.minibuf.text !== q || (m.cache && m.cacheKey === q)) return;
-        const matched = Array.from(idx, i => base[i]);
-        m.matched = matched; m.matchedKey = q;
-        finish(matched.slice());
-        if (m.opts.onSelect) { const c = m.cache!; m.opts.onSelect(m.index >= 0 && m.index < c.length ? c[m.index] : null, q); }
-        render();
-      }, () => { m.asyncKey = null; });
-    }
-    if (m.cache) return m.cache;
+  if (sourceOrder && !query.trim() && !usage && m.opts.def === undefined && !m.opts.group) return install(all);
+  if (m.rankKeys !== all) {
+    if (m.rankList) globalThis.EdPool?.unlist(m.rankList);
+    const label = m.opts.match || m.opts.label;
+    m.rankKeys = all;
+    m.rankList = { labels: label ? all.map(c => label(c)) : all, keys: label ? all : undefined,
+      groups: m.opts.group ? Int32Array.from(all, m.opts.group) : undefined };
   }
-  const matched = filter(base);
-  m.matched = matched; m.matchedKey = q;
-  return finish(matched.slice());
+  const list = m.rankList!, options = { query, usage, def: m.opts.def, sourceOrder, exact: miniField(m, q) };
+  const labels = (ids: Int32Array) => {
+    const out = new Array<string>(ids.length);
+    for (let i = 0; i < ids.length; i++) out[i] = all[ids[i]];
+    return out;
+  };
+  const p = all.length >= ASYNC_MIN ? globalThis.EdPool?.rankAsync(list, options) : null;
+  if (!p) return install(labels(EdFuzzy.rank(list, options)));
+  const waiting: string[] = [];
+  m.cache = waiting; m.cacheKey = q;
+  const publish = (ids: Int32Array | null) => {
+    m.pending = null;
+    if (E.mini !== m || m.done) return;
+    if (E.minibuf.text === q && m.cache === waiting) {
+      if (ids) install(labels(ids));
+      else { m.rankKeys = null; install([]); E.miniFlash = ' [Matching worker failed]'; }
+    } else miniCandidates();
+    scheduleRender();
+  };
+  m.pending = p.then(publish, () => publish(null));
+  return waiting;
 }
-function markUsed(m: EdMini, v: string) { const key = m.opts.kind || m.prompt; let r = recentUse.get(key); if (!r) { r = new Map(); recentUse.set(key, r); } r.set(v, ++useTick); prescientBump(m.opts.kind, v); }
+async function miniReady(m: EdMini) {
+  let c = miniCandidates();
+  while (E.mini === m && m.pending) { await m.pending; c = miniCandidates(); }
+  return c;
+}
+function markUsed(m: EdMini, v: string) {
+  if (m.opts.kind) prescientBump(m.opts.kind, v);
+}
 /* RET: take the highlighted candidate; with none highlighted, the input itself. */
-function exitMini(inputOnly?: boolean) {
+async function exitMini(inputOnly?: boolean) {
   const m = E.mini; if (!m) return;
   let v = E.minibuf.text;
   const has = (x: string) => m.completer!(x).includes(x.slice(miniPrefix(m, x).length));
+  let selected = false;
   if (m.completer && !inputOnly) {
-    const c = miniCandidates(true);
-    if (m.index >= 0 && m.index < c.length) v = miniPrefix(m, v) + c[m.index];
+    const c = await miniReady(m);
+    if (E.mini !== m || m.done) return;
+    if (m.index >= 0 && m.index < c.length) { v = miniPrefix(m, v) + c[m.index]; selected = true; }
     else if (m.opts.require && !has(v)) {
       if (v === '' && m.opts.def !== undefined) v = m.opts.def;
       else { E.miniFlash = c.length ? ' [Incomplete]' : ' [No match]'; return; }
     }
   }
   if (v === '' && m.opts.def !== undefined) v = m.opts.def;
-  if (m.opts.require && m.completer && !has(v) && !(v === '' && m.opts.def !== undefined)) { E.miniFlash = ' [No match]'; return; }
+  if (m.opts.require && m.completer && !selected && !has(v) && !(v === '' && m.opts.def !== undefined)) { E.miniFlash = ' [No match]'; return; }
   if (m.completer && v) markUsed(m, v);
   if (v && m.history[0] !== v) { m.history.unshift(v); if (m.history.length > 100) m.history.length = 100; }
   m.done = { value: v };
@@ -1403,29 +1394,37 @@ function exitMini(inputOnly?: boolean) {
 function miniMove(d: number, cycle = true) {
   const m = E.mini; if (!m || !m.completer) { historyMove(-d); return; }
   const c = miniCandidates(), min = m.opts.require ? 0 : -1, max = c.length - 1;
+  if (m.pending) return;
   let i = m.index + d;
   /* vertico-cycle: past either end, come round to the other. Page moves (CYCLE #f) stop at the
      end, as vertico-scroll-down/up do. */
   if (cycle && truthy(L.get('vertico-cycle')) && max >= min && (i > max || i < min)) { const span = max - min + 1; i = ((i - min) % span + span) % span + min; }
   m.index = Math.max(min, Math.min(max, i));
 }
-function miniInsert() {
+async function miniInsert() {
   const m = E.mini; if (!m || !m.completer) return;
-  const c = miniCandidates(true);
-  if (m.index >= 0 && m.index < c.length) { const t = miniPrefix(m, E.minibuf.text) + c[m.index]; E.minibuf.text = t; E.minibuf.pt = t.length; m.cache = null; }
-  else completeMini();
+  const c = await miniReady(m);
+  if (E.mini !== m || m.done) return;
+  if (m.index >= 0 && m.index < c.length) insertMiniCandidate(m, c[m.index]);
+  else await completeMini();
+}
+function insertMiniCandidate(m: EdMini, c: string) {
+  const t = miniPrefix(m, E.minibuf.text) + c;
+  E.minibuf.text = t; E.minibuf.pt = t.length; m.cache = null;
 }
 function abortMini() { if (E.mini) E.mini.done = { quit: true }; }
-function completeMini() {
-  const m = E.mini!, c = miniCandidates(true), mb = E.minibuf, pre = miniPrefix(m, mb.text), field = mb.text.slice(pre.length);
-  if (m.completer && m.index >= 0 && m.index < c.length && c.length > 1 && !c.every(x => x.startsWith(field))) { miniInsert(); return; }
+async function completeMini() {
+  const m = E.mini; if (!m) return;
+  const c = await miniReady(m), mb = E.minibuf, pre = miniPrefix(m, mb.text), field = mb.text.slice(pre.length);
+  if (E.mini !== m || m.done) return;
+  if (m.index >= 0 && m.index < c.length && c.length > 1 && !c.every(x => x.startsWith(field))) { insertMiniCandidate(m, c[m.index]); return; }
   if (!c.length) { E.miniFlash = ' [No match]'; return; }
   if (c.length === 1) { mb.text = pre + c[0]; mb.pt = mb.rope.length; E.miniFlash = ' [Sole completion]'; return; }
   let p = c[0];
   for (const s of c) while (!s.startsWith(p)) p = p.slice(0, -1);
   if (p.length > field.length) { mb.text = pre + p; mb.pt = mb.rope.length; }
   /* In a path the next TAB takes the highlighted name, so a tree is walked with TAB alone. */
-  else if (m.opts.boundary && m.index >= 0) miniInsert();
+  else if (m.opts.boundary && m.index >= 0) insertMiniCandidate(m, c[m.index]);
   else E.miniFlash = c.includes(field) ? ' [Complete, but not unique]' : '';
 }
 function historyMove(d: number) {
@@ -1519,7 +1518,10 @@ async function specArgs(spec: string) {
       case 'v': out.push(intern(await readMini(prompt, '', variableNames, { require: true, kind: 'variable', annotate: annotateVariable }))); break;
       case 'b': { const d = E.current.name; out.push(await readMini(withDefault(prompt, d), '', bufferNames, { require: true, def: d, kind: 'buffer', annotate: annotateBuffer })); break; }
       case 'B': { const d = otherBuffer().name; out.push(await readMini(withDefault(prompt, d), '', bufferNames, { def: d, kind: 'buffer', annotate: annotateBuffer })); break; }
-      case 'f': case 'F': out.push(await readMini(prompt, '', () => (hooks.recentFiles ? hooks.recentFiles() : Store.list()), { require: code === 'f', kind: 'file', annotate: annotateFile, listOrder: true })); break;
+      case 'f': case 'F': {
+        const files = hooks.recentFiles ? hooks.recentFiles() : Store.list();
+        out.push(await readMini(prompt, '', () => files, { require: code === 'f', kind: 'file', annotate: annotateFile, listOrder: true })); break;
+      }
       case 'k': case 'K': out.push(await readKeySeq(prompt)); break;
       case 'c': out.push(await readChar(prompt)); break;
       default: signal('error', 'Unsupported interactive code: ' + code);
@@ -2431,10 +2433,10 @@ function miniView(): EdMiniView {
   const N = Math.max(3, Math.min(20, Number(L.get('vertico-count')) || 12));
   if (m.index < m.scroll) m.scroll = Math.max(0, m.index);
   if (m.index >= m.scroll + N) m.scroll = m.index - N + 1;
-  const terms = E.minibuf.text.slice(miniPrefix(m, E.minibuf.text).length).trim().split(/\s+/).filter(Boolean).map(termRegex);
+  const query = miniQuery(m, E.minibuf.text);
   const items = cands.slice(m.scroll, m.scroll + N).map((c, i) => {
     const lab = String(label(c));
-    return { label: lab, ann: annotate ? String(annotate(c) || '') : '', sel: i + m.scroll === m.index, marks: matchSpans(lab, terms) };
+    return { label: lab, ann: annotate ? String(annotate(c) || '') : '', sel: i + m.scroll === m.index, marks: EdFuzzy.marks(lab, query) };
   });
   const pad = items.length && !truthy(L.get('vertico-resize')) ? Math.max(0, N - items.length) : 0;
   return { count: m.completer ? (cands.length ? (m.index + 1) + '/' + cands.length : '0') : null, prompt: m.prompt, flash: E.miniFlash || '', items, pad };
@@ -2447,18 +2449,6 @@ function echoView(look: EdLook) {
   if (E.isearch) { const s = E.isearch; text = `${s.failing ? 'Failing ' : ''}${s.wrapped ? 'Wrapped ' : ''}I-search${s.dir < 0 ? ' backward' : ''}: ${s.str}`; }
   else if (prompting) text = E.prompt!;
   return { text: String(text), which: !!look.prefixHelp && !E.isearch && !prompting };
-}
-/* The spans of S that any of the regexps TERMS match, sorted and merged: [[from, to), ...]. */
-function matchSpans(s: string, terms: RegExp[]) {
-  const spans: [number, number][] = [];
-  for (const t of terms) {
-    let re: RegExp; try { re = new RegExp(t.source, t.flags.includes('g') ? t.flags : t.flags + 'g'); } catch (e) { continue; }
-    for (const x of s.matchAll(re)) if (x[0]) spans.push([x.index, x.index + x[0].length]);
-  }
-  spans.sort((a, b) => a[0] - b[0]);
-  const out: [number, number][] = [];
-  for (const sp of spans) { const last = out[out.length - 1]; if (last && sp[0] <= last[1]) last[1] = Math.max(last[1], sp[1]); else out.push(sp); }
-  return out;
 }
 /* Redisplay: every frame with page parts is drawn; a frame that is not selected is drawn only when
    what it shows changed since its last drawing. The selected frame is drawn last: the overlay hooks run
@@ -2582,9 +2572,9 @@ globalThis.Ed = {
   forwardSexp, backwardSexp, upList, matchParen, indentLine, lispIndentFor, isLisp, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   reportError, errorText, quietQuit, QUIET, feedKey, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
-  miniCandidates, miniMove, miniInsert, markUsed, termRegex, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
+  miniCandidates, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, undoStep, redoStep, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
-  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, matchSpans, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
+  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   runCallback,
 } satisfies Partial<EdApi> as unknown as EdApi;
 })();

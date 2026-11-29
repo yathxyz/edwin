@@ -1626,16 +1626,10 @@ function wordIndex(t: string, src: string, cap: number): PoolWordIndex {
   for (let i = 0; i < n; i++) { lower += arr[i][0]; words += arr[i][1]; loff[i + 1] = lower.length; off[i + 1] = words.length; }
   return { n, words, lower, off, loff };
 }
-/* Indices of the items that match every term ([source, flags] pairs). */
-function filterItems(items: string[], terms: [source: string, flags: string][]) {
-  const res = terms.map(([s, f]) => new RegExp(s, f)), out: number[] = [];
-  for (let i = 0; i < items.length; i++) { let ok = true; for (const r of res) if (!r.test(items[i])) { ok = false; break; } if (ok) out.push(i); }
-  return Int32Array.from(out);
-}
 define('words', (a, ctx) => wordIndex(ctx.buffer(a.id), a.src, a.cap), [wordIndex]);
-define('list', (a, ctx) => { ctx.state.set('list:' + a.key, a.items); return true; });
-define('unlist', (a, ctx) => { ctx.state.delete('list:' + a.key); return true; });
-define('filter', (a, ctx) => filterItems((ctx.state.get('list:' + a.key) as string[] | undefined) || [], a.terms), [filterItems]);
+define('list', EdFuzzy.listJob);
+define('unlist', EdFuzzy.unlistJob);
+define('rank-candidates', EdFuzzy.rankJob, EdFuzzy.deps);
 /* The lexer on the main thread, for EdPool.local('lex') (the worker has it from Ed.LEX_SOURCE). */
 const C = Ed.C, lex = Ed.lex, markDocstrings = Ed.markDocstrings;
 function parenDepths(t: string, cls: Uint8Array | number[], from: number, to: number, depth: number, d?: Uint8Array) {
@@ -1713,33 +1707,30 @@ function wordsWithPrefix(ix: PoolWordIndex, lower: string, fn: (w: string) => vo
   }
 }
 
-/* ---------- filtering of big candidate lists (consult-line on a big buffer): the list is sent once
-   to one worker and kept in its ctx.state; every input filters it there. ---------- */
-const listKeys = new WeakMap<string[], { key: number; k: number; gen: number }>();
+/* ---------- ranking big candidate lists: keep the snapshot on one worker across queries ---------- */
+const listKeys = new WeakMap<FuzzyList, { key: number; k: number; gen: number }>();
 let listN = 0;
 function pickListSlot() {
   let best: PoolSlot | { k: number; lastUse: number } | null = null;
   for (let k = 0; k < size; k++) { const s = slots[k]; if (s && (s.dead || (s.retired && s.w))) continue; if (!s) { if (!best) best = { k, lastUse: -1 }; continue; } if (!best || s.lastUse < best.lastUse) best = s; }
   return best ? best.k : 0;
 }
-function filterAsync(items: string[], terms: RegExp[]) {
+function rankAsync(list: FuzzyList, opts: FuzzyQuery) {
   if (!isOk()) return null;
-  let ent = listKeys.get(items);
+  let ent = listKeys.get(list);
   const s = ent && slots[ent.k];
   if (!ent || !s || s.dead || s.retired || s.gen !== ent.gen) {
     const k = pickListSlot();
     ent = { key: ++listN, k, gen: slots[k] ? slots[k]!.gen : 0 };
-    listKeys.set(items, ent);
-    run('list', { key: ent.key, items }, { worker: k, priority: 'ui' }).catch(() => {});
+    listKeys.set(list, ent);
+    run('list', { key: ent.key, list }, { worker: k, priority: 'ui' }).catch(() => {});
   }
-  const tag = 'filter:' + ent.key;
-  cancelAll(tag);
-  return run('filter', { key: ent.key, terms: terms.map(r => [r.source, r.flags]) }, { worker: ent.k, priority: 'ui', tag });
+  return run('rank-candidates', { ...opts, key: ent.key }, { worker: ent.k, priority: 'ui' }) as Promise<Int32Array>;
 }
-function unlist(items: string[]) {
-  const ent = listKeys.get(items);
+function unlist(list: FuzzyList) {
+  const ent = listKeys.get(list);
   if (!ent) return;
-  listKeys.delete(items);
+  listKeys.delete(list);
   const s = slots[ent.k];
   if (isOk() && s && s.w && s.gen === ent.gen) run('unlist', { key: ent.key }, { worker: ent.k, priority: 'ui' }).catch(() => {});
 }
@@ -1991,7 +1982,7 @@ globalThis.EdPool = {
   get alive() { return aliveCount(); },
   get ready() { return waitForReady(); },
   setSize, stats, define, run, map, local, shards, cancel: p => p.cancel!(), cancelAll, sync, release, evalForm, callProc, broadcast, deliver, grep, interruptible, JOB_LIMIT,
-  wordIndex, wordsIn, wordsWithPrefix, filterItems, filterAsync, unlist, lexAsync, _fail, _slots: slots, _codec: codec, Future,
+  wordIndex, wordsIn, wordsWithPrefix, rankAsync, unlist, lexAsync, _fail, _slots: slots, _codec: codec, Future,
 };
 snapshotLoad();
 })();

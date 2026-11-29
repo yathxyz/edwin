@@ -551,18 +551,18 @@ D('cancel-timer', 'TIMER', 'Stop TIMER.', ([t]) => { const h = E.timers.get(t &&
 /* ---------- incremental search and minibuffer commands ---------- */
 CMD('isearch-forward', '', '', 'Search forward as you type. C-s again for the next match, RET to stop, C-g to go back.', () => Ed.isearch(1));
 CMD('isearch-backward', '', '', 'Search backward as you type.', () => Ed.isearch(-1));
-CMD('exit-minibuffer', '', '', 'Accept the highlighted candidate, or the input when none is highlighted (RET).', () => { Ed.exitMini(false); return false; });
-CMD('exit-minibuffer-input', '', '', 'Accept the input exactly as typed, ignoring the candidates (M-RET).', () => { Ed.exitMini(true); return false; });
+CMD('exit-minibuffer', '', '', 'Accept the highlighted candidate, or the input when none is highlighted (RET).', async () => { await Ed.exitMini(false); return false; });
+CMD('exit-minibuffer-input', '', '', 'Accept the input exactly as typed, ignoring the candidates (M-RET).', async () => { await Ed.exitMini(true); return false; });
 CMD('minibuffer-next', 'p', 'n', 'Highlight the next candidate (C-n, <down>).', ([n]) => { Ed.miniMove(optNum(n, 1)); return false; });
 CMD('minibuffer-previous', 'p', 'n', 'Highlight the previous candidate (C-p, <up>). Above the first comes the input itself.', ([n]) => { Ed.miniMove(-optNum(n, 1)); return false; });
 CMD('minibuffer-first', '', '', 'Highlight the first candidate.', () => { if (E.mini) E.mini.index = 0; return false; });
 CMD('minibuffer-last', '', '', 'Highlight the last candidate.', () => { if (E.mini) E.mini.index = Ed.miniCandidates().length - 1; return false; });
 CMD('minibuffer-scroll-down', '', '', 'Move the highlight a page down.', () => { Ed.miniMove(Math.max(1, (Number(L.get('vertico-count')) || 12) - 1), false); return false; });
 CMD('minibuffer-scroll-up', '', '', 'Move the highlight a page up.', () => { Ed.miniMove(-Math.max(1, (Number(L.get('vertico-count')) || 12) - 1), false); return false; });
-CMD('minibuffer-insert', '', '', 'Put the highlighted candidate in the input (TAB).', () => { Ed.miniInsert(); return false; });
+CMD('minibuffer-insert', '', '', 'Put the highlighted candidate in the input (TAB).', async () => { await Ed.miniInsert(); return false; });
 L.defvar('vertico-count', 12, 'How many candidates the minibuffer lists at once.');
 CMD('abort-minibuffers', '', '', 'Cancel the minibuffer.', () => { Ed.abortMini(); return false; });
-CMD('minibuffer-complete', '', '', 'Put the highlighted candidate in the input, or complete the common prefix.', () => { Ed.completeMini(); return false; });
+CMD('minibuffer-complete', '', '', 'Put the highlighted candidate in the input, or complete the common prefix.', async () => { await Ed.completeMini(); return false; });
 CMD('previous-history-element', '', '', 'Recall the previous minibuffer input.', () => { Ed.historyMove(1); return false; });
 CMD('next-history-element', '', '', 'Recall the next minibuffer input.', () => { Ed.historyMove(-1); return false; });
 
@@ -788,7 +788,12 @@ Ed.visit = visit;
 Ed.servedName = id => { const notes = String(L.get('notes-directory') || ''); return host.files && notes && !/^(\/|~\/)/.test(id) ? notes.replace(/\/?$/, '/') + id : id; };
 /* Where there are directories (dired.ts) the name is read as a path, completed from its directory, and a
    directory is shown as a listing; elsewhere the candidates are the recent files. */
-const readFileName = (prompt: string) => (Ed.hooks.readFileName && Ed.hooks.readFileName(prompt)) || Ed.readMini(prompt, '', () => (Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list()), { kind: 'file', annotate: Ed.annotateFile, listOrder: true });
+const readFileName = (prompt: string) => {
+  const path = Ed.hooks.readFileName?.(prompt);
+  if (path) return path;
+  const files = Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list();
+  return Ed.readMini(prompt, '', () => files, { kind: 'file', annotate: Ed.annotateFile, listOrder: true });
+};
 CMD('find-file', async () => [await readFileName('Find file: ')], 'FILENAME', 'Visit FILENAME, or list it when it is a directory (dired).', ([n]) => {
   const name = str(n).trim();
   if (!name) signal('user-error', 'No file name given');
@@ -929,7 +934,10 @@ CMD('consult-imenu', async () => {
   } finally { if (cancelled) { b.pt = start; w.start = startScroll; } }
   return [items[names.indexOf(v)].pos + 1];
 }, 'position', 'Jump to a definition or heading in this buffer, with live preview (SPC s i).', ([p]) => { const b = cur(); EvilCore.pushJump(b, b.pt); b.pt = (p as number) - 1; E.recenter = 'top'; return false; });
-CMD('consult-recent-file', async () => [await Ed.readMini('Recent file: ', '', () => (Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list()), { kind: 'file', require: true, annotate: Ed.annotateFile, keepOrder: true })], 'file', 'Visit a saved file, the last visited first (SPC f r): recentf order, unsorted, as consult does.', ([f]) => visit(f as string));
+CMD('consult-recent-file', async () => {
+  const files = Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list();
+  return [await Ed.readMini('Recent file: ', '', () => files, { kind: 'file', require: true, annotate: Ed.annotateFile, keepOrder: true })];
+}, 'file', 'Visit a saved file, with fuzzy matching and recentf order among ties (SPC f r).', ([f]) => visit(f as string));
 CMD('kill-current-buffer', '', '', 'Kill the current buffer without asking (SPC b k).', () => L.call('kill-buffer', [cur()]));
 
 /* ---------- Scheme-style names for the Emacs predicates ---------- */

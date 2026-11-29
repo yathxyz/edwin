@@ -146,6 +146,15 @@ H.visited = (b, name, fresh) => {
   if (fresh && truthy(L.get('save-place-mode')) && !placeIgnored(name) && own(places, name) && typeof places[name] === 'number') { b.pt = Math.max(0, Math.min(b.rope.length, places[name])); placeOf(name, places[name]); }
 };
 H.wrote = (b, name) => touchRecent(name);
+/* Only saved visits, in MRU order. On a filesystem host do not enumerate the working tree for these. */
+H.recentVisits = () => {
+  const fs = fsys(), saved = fs?.exists ? null : new Set(Ed.Store.list()), names = new Set<string>();
+  for (const f of recent) {
+    const n = label(f);
+    if (!names.has(n) && (fs?.exists?.(f) ?? (Ed.sync?.started || saved?.has(n)))) names.add(n);
+  }
+  return [...names];
+};
 /* Saved files, the most recently visited first and the rest by name. */
 H.recentFiles = () => {
   const all = Ed.Store.list(), left = new Set(all), out: string[] = [];
@@ -322,8 +331,10 @@ D('custom-enabled-themes', '', 'The theme in effect, as a one-element list.', ()
 L.defvar('project-root', false, 'A folder of the saved files (a name prefix ending in /) that SPC p f and SPC p g work in; #f for all of them.');
 const root = () => { const r = L.get('project-root'); return typeof r === 'string' && r ? r : null; };
 function projectFiles() { const r = root(), all = H.recentFiles!(); return r ? all.filter(f => f.startsWith(r)) : all; }
-CMD('project-find-file', async () => { const r = root(); return [await Ed.readMini(`Find file${r ? ' in ' + r : ''}: `, '', projectFiles, { kind: 'file', require: true, annotate: Ed.annotateFile, listOrder: true })]; },
-  'FILE', 'Visit a saved file of the project, matched with orderless (SPC p f).', ([f]: SchemeValue[]) => Ed.visit(str(f)));
+CMD('project-find-file', async () => {
+  const r = root(), files = projectFiles();
+  return [await Ed.readMini(`Find file${r ? ' in ' + r : ''}: `, '', () => files, { kind: 'file', require: true, annotate: Ed.annotateFile, listOrder: true })];
+}, 'FILE', 'Visit a project file with fuzzy matching (SPC p f).', ([f]: SchemeValue[]) => Ed.visit(str(f)));
 function folders() {
   const out = new Set<string>();
   for (const f of Ed.Store.list()) { const k = f.indexOf('/'); if (k > 0) out.add(f.slice(0, k + 1)); }

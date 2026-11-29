@@ -1115,8 +1115,9 @@ interface EdMiniOpts {
   def?: string;
   keepOrder?: boolean;
   listOrder?: boolean;
-  /* whether the completer's candidates are already the matches for INPUT, so the minibuffer does not filter them */
-  filtered?: (input: string) => boolean;
+  query?: (input: string) => string;
+  group?: (cand: string) => number;
+  match?: (cand: string) => string;
   annotate?: ((cand: string) => string) | null;
   label?: (cand: string) => string;
   /* where the completed field starts in the input (a path's last component): the candidates complete what
@@ -1135,11 +1136,10 @@ interface EdMini {
   index: number;
   cache: string[] | null;
   cacheKey: string | null;
-  cacheAll?: string[] | null;
   scroll: number;
-  matched?: string[] | null;
-  matchedKey?: string | null;
-  asyncKey?: string | null;
+  rankList?: FuzzyList;
+  rankKeys?: string[] | null;
+  pending?: Promise<void> | null;
 }
 /* E.isearch: an incremental search in progress. */
 interface EdIsearch {
@@ -1397,6 +1397,7 @@ interface EdHooks {
   servedPath?: ((path: string) => boolean) | null;
   /* the files offered by find-file, and the file visits (stack.ts) */
   recentFiles?: (() => string[]) | null;
+  recentVisits?: (() => string[]) | null;
   visited?: ((b: EdBuffer, name: string, fresh: boolean) => void) | null;
   wrote?: ((b: EdBuffer, name: string) => void) | null;
   /* redisplay: overlays, presence, a model frame's draw (complete.ts, stack.ts, sync.ts, display.ts) */
@@ -1565,15 +1566,14 @@ interface EdApi {
   nextKey(opts?: { sentinel?: boolean }): Promise<string>;
   /* the minibuffer */
   readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts): Promise<string>;
-  exitMini(inputOnly?: boolean): void;
+  exitMini(inputOnly?: boolean): Promise<void>;
   abortMini(): void;
-  completeMini(): void;
+  completeMini(): Promise<void>;
   historyMove(d: number): void;
-  miniCandidates(sync?: boolean): string[];
+  miniCandidates(): string[];
   miniMove(d: number, cycle?: boolean): void;
-  miniInsert(): void;
+  miniInsert(): Promise<void>;
   markUsed(m: EdMini, v: string): void;
-  termRegex(term: string): RegExp;
   histories: Map<string, string[]>;
   historyFor(kind?: string): string[];
   prescient: { tick: number; kinds: Record<string, Record<string, [number, number]>>; save: (() => void) | null; limit: number };
@@ -1619,7 +1619,6 @@ interface EdApi {
   modelineFields(w: EdWindow, st: EdWindowState, ptLine: number): EdModelineFields;
   miniView(): EdMiniView;
   echoView(look: EdLook): { text: string; which: boolean };
-  matchSpans(s: string, terms: RegExp[]): [number, number][];
   percent(w: EdWindow): string;
   foldsOf(b: EdBuffer): EdFold[] | null;
   onScroll(w: EdWindow): void;
@@ -1953,10 +1952,8 @@ interface EdPoolApi {
   wordIndex(t: string, src: string, cap: number): EdWordIndex;
   wordsIn(b: EdBuffer, src: string, sync?: boolean): EdWordIndex;
   wordsWithPrefix(ix: EdWordIndex, lower: string, fn: (w: string) => void): void;
-  filterItems(items: string[], terms: [source: string, flags: string][]): Int32Array;
-  /* the matching indexes of ITEMS, in a worker: null when it would not pay */
-  filterAsync(items: string[], terms: RegExp[]): Promise<ArrayLike<number>> | null;
-  unlist(items: string[]): void;
+  rankAsync(list: FuzzyList, opts: FuzzyQuery): Promise<Int32Array> | null;
+  unlist(list: FuzzyList): void;
   /* lex B in a worker: false when it cannot */
   lexAsync(b: EdBuffer): boolean;
   _fail?: unknown;
@@ -2355,6 +2352,7 @@ declare var ropeSource: string;
 declare var EdHost: EdHost;
 /* editor-core.ts */
 declare var Ed: EdApi;
+declare var EdStartScreen: { show(): EdBuffer | false };
 /* evil-core.ts, evil-ex.ts */
 declare var EvilCore: EvilCoreApi;
 declare var EvilEx: EvilExApi;

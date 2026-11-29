@@ -5,6 +5,7 @@
   "src/scheme.js",
   "src/runtime.js",
   "src/text.js",
+  "src/fuzzy.js",
   "src/editor-core.js",
   "src/editor-prims.js",
   "src/evil-core.js",
