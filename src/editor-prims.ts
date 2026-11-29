@@ -331,17 +331,50 @@ CMD('kill-ring-save', 'r', 'BEG END', 'Save the region in the kill ring without 
   const b = cur(), [a, z] = region(b, s, e); L.call('kill-new', [b.rope.slice(a, z)]); b.markActive = false; return false;
 });
 alias('copy-region-as-kill', 'kill-ring-save');
-CMD('yank', '*P', '&optional ARG', 'Insert the most recent kill; leave the mark at the start.', ([a]) => {
-  if (!E.killRing.length) signal('error', 'Kill ring is empty');
-  const b = cur(); E.killIdx = truthy(a) && typeof a === 'number' ? a - 1 : 0;
-  b.mark = b.pt; Ed.insertText(b, E.killRing[E.killIdx % E.killRing.length]); E.thisCommand = intern('yank'); return false;
+/* Evil may clamp point after a Normal-state yank; keep the actual inserted range for yank-pop. */
+let nativeYank: { buffer: EdBuffer; start: number; end: number; ver: number } | null = null;
+function insertYank(text: string) {
+  const b = cur(), start = b.pt;
+  b.mark = start;
+  Ed.insertText(b, text);
+  if (E.frame?.backend?.clipboard) nativeYank = { buffer: b, start, end: b.pt, ver: b.ver };
+  E.thisCommand = intern('yank');
+  return false;
+}
+function yankText(text: string) {
+  if (E.killRing[0] !== text) {
+    E.killRing.unshift(text);
+    if (E.killRing.length > 60) E.killRing.pop();
+  }
+  E.killIdx = 0;
+  return insertYank(text);
+}
+Ed.yankText = yankText;
+const yankSelection = (selection: EdClipboardSelection) => Ed.display.readClipboard(selection, text => text ? yankText(text) : false);
+CMD('system-clipboard-yank', '*', '', 'Insert text from the native system clipboard.', () => yankSelection('clipboard'));
+CMD('primary-yank', '*', '', 'Insert text from the native primary selection.', () => yankSelection('primary'));
+
+CMD('yank', '*P', '&optional ARG', 'Insert the system clipboard or the most recent kill; leave the mark at the start.', ([a]) => {
+  const local = () => {
+    if (!E.killRing.length) signal('error', 'Kill ring is empty');
+    E.killIdx = truthy(a) && typeof a === 'number' ? a - 1 : 0;
+    return insertYank(E.killRing[E.killIdx % E.killRing.length]);
+  };
+  if (truthy(a) || !E.frame?.backend?.clipboard) return local();
+  E.thisCommand = false; // A canceled read did not yank anything.
+  return Ed.display.readClipboard('clipboard', text => text ? yankText(text) : local());
 });
 CMD('yank-pop', '*p', '&optional N', 'Replace the text just yanked with an earlier kill.', ([n]) => {
   if (E.lastCommand !== intern('yank')) signal('user-error', 'Previous command was not a yank');
-  const b = cur(); const s = Math.min(b.pt, b.mark!), e = Math.max(b.pt, b.mark!);
+  const b = cur(), last = nativeYank;
+  let s, e;
+  if (E.frame?.backend?.clipboard) {
+    if (!last || last.buffer !== b || last.ver !== b.ver) return signal('user-error', 'The last yank is no longer here');
+    s = last.start; e = last.end;
+  } else { s = Math.min(b.pt, b.mark!); e = Math.max(b.pt, b.mark!); }
   Ed.deleteText(b, s, e); b.pt = s; b.mark = s;
   E.killIdx = (E.killIdx + optNum(n, 1)) % E.killRing.length;
-  Ed.insertText(b, E.killRing[E.killIdx]); E.thisCommand = intern('yank'); return false;
+  return insertYank(E.killRing[E.killIdx]);
 });
 
 /* ---------- buffers ---------- */
@@ -1344,16 +1377,28 @@ D('make-frame', 'parent-element . opts', 'Make a frame drawing into PARENT-ELEME
 D('frame-buffer', '[frame]', 'The buffer shown in the selected window of FRAME.', ([f]) => { const fr = toFrame(f); return fr && fr.buffer ? fr.buffer : false; });
 D('frame-kind', '[frame]', "FRAME's kind: card or console.", ([f]) => { const fr = toFrame(f); return fr ? intern(fr.kind) : false; });
 D('line-top', 'frame pos', 'Pixels from the top of FRAME to the top of the drawn line holding POS, or #f when that line is not drawn (R9.12).', ([f, p]) => { const fr = toFrame(f); if (!fr || !fr.root) return false; const r = fr.lineTop(num(p) - 1); return r === null ? false : r; });
+function textScale(delta: number | null) {
+  const f = E.frame, font = f?.backend?.fontScale;
+  if (f && font) {
+    font.set(delta === null ? font.baseline : font.current + delta, f);
+  } else if (f?.root) {
+    const current = f.fontSize || parseFloat(f.root.ownerDocument.defaultView!.getComputedStyle(f.root).getPropertyValue('--text-size')) || 14;
+    f.baseFontSize ??= current;
+    const px = delta === null ? f.baseFontSize : Math.min(72, Math.max(6, current + delta));
+    f.setFontSize(px);
+    Ed.message(`Text size: ${+px.toFixed(2)} px`);
+  } else {
+    Ed.message('Text size is controlled by the terminal');
+  }
+  return false;
+}
+const scaleSteps = (n: SchemeValue) => typeof n === 'number' && !Number.isNaN(n) ? n : 1;
 CMD('text-scale-adjust', 'p', 'INC', 'Make the text of this frame larger (C-x C-+), smaller (C-x C--) or the default size again (C-x C-0).', ([n]) => {
-  const f = E.frame; if (!f || !f.root) return false;
-  const ev = L.get('last-command-event'), ch = ev === false ? null : L.chr(ev);
-  const base = f.fontSize || parseFloat(f.root.ownerDocument.defaultView!.getComputedStyle(f.root).getPropertyValue('--text-size')) || 14;
-  if (ch === '0') { f.setFontSize(f.baseFontSize || base); return false; }
-  if (!f.baseFontSize) f.baseFontSize = base;
-  f.setFontSize(Math.max(6, Math.min(72, base + (ch === '-' ? -1 : 1) * Math.abs(typeof n === 'number' ? n : 1)))); return false;
+  const key = E.thisKeys.split(' ').at(-1);
+  return textScale(key === 'C-0' ? null : key === 'C--' ? -Math.abs(scaleSteps(n)) : scaleSteps(n));
 });
-CMD('text-scale-increase', 'p', 'INC', 'Make the text of this frame INC steps larger.', ([n]) => { const f = E.frame; if (f && f.root) { const b = f.fontSize || 14; if (!f.baseFontSize) f.baseFontSize = b; f.setFontSize(Math.min(72, b + (typeof n === 'number' ? n : 1))); } return false; });
-CMD('text-scale-decrease', 'p', 'DEC', 'Make the text of this frame DEC steps smaller.', ([n]) => { const f = E.frame; if (f && f.root) { const b = f.fontSize || 14; if (!f.baseFontSize) f.baseFontSize = b; f.setFontSize(Math.max(6, b - (typeof n === 'number' ? n : 1))); } return false; });
+CMD('text-scale-increase', 'p', 'INC', 'Make the text of this frame INC steps larger.', ([n]) => textScale(scaleSteps(n)));
+CMD('text-scale-decrease', 'p', 'DEC', 'Make the text of this frame DEC steps smaller.', ([n]) => textScale(-scaleSteps(n)));
 CMD('ignore', '', '', 'Do nothing.', () => false);
 CMD('eval-in-frame', 'xEval in frame: ', 'FORM', 'Evaluate FORM in this frame runtime, not in the server image: for debugging the frame itself (section 4.6).', ([x]) => showValue(evalForm(x)));
 /* The keys most browsers keep for themselves (R9.8), with what to press instead. */

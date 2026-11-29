@@ -56,6 +56,8 @@ before opening a file. Missing or refused files get an empty buffer and a messag
 only reopen on the daemon recorded for that reference; an older daemon without bounded opens cannot
 load a new replica from a layout. Desktop clients restore notes through their attached daemon. Last
 sessions are separate for standalone Edwin and for each daemon endpoint.
+Native window zoom is a separate window preference: switching tabs or restoring a layout reflows
+it at the current zoom. Saved layouts do not change the window's text size.
 
 Restore asks before opening new paths outside the working directory, unusual daemon IDs, or any
 `/ssh:…` path, including paths in hidden histories. Answering no leaves the current layout in place.

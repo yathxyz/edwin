@@ -127,8 +127,20 @@ D('evil-global-set-key', 'STATE KEY DEF', 'Bind KEY to DEF in the global keymap 
 D('evil-state-keymap', 'STATE', 'The global keymap of STATE.', ([s]: SchemeValue[]) => stateTargets(s, false)[0]);
 
 /* ---------- registers ---------- */
-const clip = (s: string) => Ed.host.setClipboard(s);
+function publishRegister(selection: EdClipboardSelection, entry: EdRegister) {
+  const clipboard = E.frame?.backend?.clipboard;
+  if (selection === 'primary' && clipboard?.primary) {
+    E.registers['*'] = entry;
+    clipboard.write('primary', entry.text);
+    return;
+  }
+  if (clipboard) E.registers['+'] = entry;
+  Ed.host.setClipboard(entry.text);
+}
 function regKey(r: SchemeValue) { return r === null || L.absent(r) ? '"' : (chr(r) ?? String(r)); }
+function clipboardRegister(c: string) {
+  return c === '*' && !E.frame?.backend?.clipboard?.primary ? '+' : c;
+}
 function regGet(r?: SchemeValue): EdRegister | null {
   const c = regKey(r), b = cur();
   switch (c) {
@@ -137,7 +149,7 @@ function regGet(r?: SchemeValue): EdRegister | null {
     case '/': return E.search.pattern ? { text: E.search.pattern, type: 'char' } : null;
     case ':': return E.lastEx ? { text: E.lastEx, type: 'char' } : null;
     case '%': return { text: (E.win || b).file || (E.win || b).name, type: 'char' };
-    case '*': case '+': return E.registers['+'] || E.registers['"'] || null;
+    case '*': case '+': return E.frame?.backend?.clipboard ? E.registers[clipboardRegister(c)] || null : E.registers['+'] || E.registers['"'] || null;
     default: return E.registers[/[A-Z]/.test(c) ? c.toLowerCase() : c] || null;
   }
 }
@@ -155,16 +167,16 @@ function storeYank(text: string, type: EdRegister['type'], r?: SchemeValue, isDe
         entry.type = lineish ? 'line' : old.type;
       }
       E.registers[lc] = entry;
-    } else if (/[a-z0-9\-+*]/.test(c)) E.registers[c === '*' ? '+' : c] = entry;
+    } else if (/[a-z0-9\-+*]/.test(c)) E.registers[clipboardRegister(c)] = entry;
     else signal('error', `Invalid register: ${c}`);
-    if (c === '+' || c === '*') clip(entry.text);
+    if (c === '+' || c === '*') publishRegister(c === '+' ? 'clipboard' : 'primary', entry);
   } else if (isDelete) {
     if (type === 'line' || text.includes('\n')) { for (let k = 9; k > 1; k--) if (E.registers[String(k - 1)]) E.registers[String(k)] = E.registers[String(k - 1)]; E.registers['1'] = entry; }
     else E.registers['-'] = entry;
   } else E.registers['0'] = entry;
   E.registers['"'] = entry;
   E.killRing.unshift(entry.text); if (E.killRing.length > 60) E.killRing.pop();
-  if (c === '"') clip(entry.text);
+  if (c === '"') publishRegister('clipboard', entry);
 }
 D('evil-get-register', 'REGISTER &optional NOERROR', 'Text stored in REGISTER (a character).', ([r, noerr]: SchemeValue[]) => {
   const e = regGet(r);
@@ -174,13 +186,39 @@ D('evil-get-register', 'REGISTER &optional NOERROR', 'Text stored in REGISTER (a
 D('evil-register-type', 'REGISTER', 'Type of the text in REGISTER: char, line or block.', ([r]: SchemeValue[]) => { const e = regGet(r); return e ? intern(e.type) : false; });
 D('evil-set-register', 'REGISTER TEXT &optional TYPE', 'Store TEXT in REGISTER.', ([r, t, ty]: SchemeValue[]) => {
   const c = regKey(r); const e = { text: str(t), type: ty instanceof Sym ? ty.name : 'char' };
-  E.registers[/[A-Z]/.test(c) ? c.toLowerCase() : c] = e; if (c === '"') E.killRing.unshift(e.text); return t;
+  E.registers[/[A-Z]/.test(c) ? c.toLowerCase() : clipboardRegister(c)] = e;
+  if (c === '"') E.killRing.unshift(e.text);
+  else if ((c === '+' || c === '*') && E.frame?.backend?.clipboard) publishRegister(c === '+' ? 'clipboard' : 'primary', e);
+  return t;
 });
 /* Emacs kills feed the unnamed register, so p pastes what C-k killed. */
 {
-  const kn = L.toFn(intern('kill-new')), ka = L.toFn(intern('kill-append'));
-  D('kill-new', kn.params!, kn.doc!, ([s]: SchemeValue[]) => { const r = kn([s]); E.registers['"'] = { text: E.killRing[0], type: 'char' }; return r; });
-  D('kill-append', ka.params!, ka.doc!, (a: SchemeValue[]) => { const r = ka(a); E.registers['"'] = { text: E.killRing[0], type: 'char' }; return r; });
+  for (const name of ['kill-new', 'kill-append']) {
+    const kill = L.toFn(intern(name));
+    D(name, kill.params!, kill.doc!, (a: SchemeValue[]) => {
+      const r = kill(a), e = { text: E.killRing[0], type: 'char' };
+      E.registers['"'] = e;
+      if (E.frame?.backend?.clipboard) E.registers['+'] = e;
+      return r;
+    });
+  }
+}
+
+/* A named ordinary register (including an explicit ") never consults the desktop. For a system
+   register, a failed read must not resurrect old text; only a default put falls back locally. */
+function withPutRegister(r: SchemeValue, readDefault: boolean, insert: (e: EdRegister) => SchemeValue) {
+  const c = regKey(r), local = regGet(r);
+  const apply = (entry: EdRegister | null) => {
+    if (!entry) signal('user-error', `Register ${c} is empty`);
+    return insert(entry!);
+  };
+  const implicit = readDefault && L.absent(r);
+  const clipboard = E.frame?.backend?.clipboard;
+  if (!clipboard || (!implicit && c !== '+' && c !== '*')) return apply(local);
+  return Ed.display.readClipboard(c === '*' && clipboard.primary ? 'primary' : 'clipboard', text => {
+    if (!text || (implicit && text === Ed.host.clipboard)) return apply(implicit ? local : null);
+    return apply(local?.text === text ? local : { text, type: 'char' });
+  });
 }
 
 /* ---------- interactive codes used by evil.el ---------- */
@@ -654,10 +692,8 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
     Ed.unreadKeys(all);
     return false;
   });
-CMD('evil-paste-from-register', async () => [await Ed.readChar('"')], 'REGISTER', 'Insert the text of REGISTER (C-r in Insert state).', ([r]: SchemeValue[]) => {
-  const e = regGet(r); if (!e) signal('user-error', `Register ${regKey(r)} is empty`);
-  Ed.insertText(cur(), e!.text); return false;
-});
+CMD('evil-paste-from-register', async () => [await Ed.readChar('"')], 'REGISTER', 'Insert the text of REGISTER (C-r in Insert state).', ([r]: SchemeValue[]) =>
+  withPutRegister(r, false, e => { Ed.insertText(cur(), e.text); return false; }));
 
 /* ---------- undo, marks and jumps ---------- */
 CMD('evil-undo', '<c>', '&optional COUNT', 'Undo COUNT changes.', ([n]: SchemeValue[]) => { const b = cur(); for (let k = 0; k < optNum(n, 1); k++) Ed.undoStep(b); clampNormal(b); return false; });
@@ -896,9 +932,9 @@ D('evil--end-of-line-or-fold', '', 'Move point to the end of the line, or of the
   if (H.foldEnd && b.folds && b.folds.length) e = H.foldEnd(b, e);
   b.pt = e; return false;
 });
-D('evil--paste', 'TEXT TYPE COUNT AFTER', 'Insert TEXT of TYPE (char, line or block) COUNT times, after point if AFTER, and place point as Vim does.', ([text, ty, n, after]: [string, SchemeValue, SchemeValue, SchemeValue]) => {
-  const b = cur(), type = ty instanceof Sym ? ty.name : 'char', count = Math.max(1, optNum(n, 1)), aft = truthy(after);
-  str(text); if (!text) return false;
+function paste(text: string, type: string, n: SchemeValue, aft: boolean) {
+  const b = cur(), count = Math.max(1, optNum(n, 1));
+  if (!text) return false;
   const t = b.rope;
   if (type === 'line') {
     let body = text.endsWith('\n') ? text : text + '\n'; body = body.repeat(count);
@@ -935,7 +971,15 @@ D('evil--paste', 'TEXT TYPE COUNT AFTER', 'Insert TEXT of TYPE (char, line or bl
   b.marks['['] = pos; b.marks[']'] = Math.max(pos, b.pt - 1);
   b.pt = body.includes('\n') ? pos : Math.max(pos, b.pt - 1);
   return false;
-});
+}
+D('evil--paste', 'TEXT TYPE COUNT AFTER', 'Insert TEXT of TYPE (char, line or block) COUNT times, after point if AFTER, and place point as Vim does.', ([text, ty, n, after]: SchemeValue[]) =>
+  paste(str(text), ty instanceof Sym ? ty.name : 'char', n, truthy(after)));
+CMD('evil-paste-after', '<c><x>', 'COUNT REGISTER', 'Paste the text of REGISTER after point, COUNT times (p).', ([n, r]: SchemeValue[]) =>
+  withPutRegister(r, true, e => paste(e.text, e.type, n, true)));
+CMD('evil-paste-before', '<c><x>', 'COUNT REGISTER', 'Paste the text of REGISTER before point, COUNT times (P).', ([n, r]: SchemeValue[]) =>
+  withPutRegister(r, true, e => paste(e.text, e.type, n, false)));
+CMD('evil-visual-paste', '<c><x>', 'COUNT REGISTER', 'Replace the selection with the text of REGISTER (p in Visual state). The replaced text goes to the unnamed register.', ([n, r]: SchemeValue[]) =>
+  withPutRegister(r, true, e => L.call('evil--visual-paste', [e.text, intern(e.type), n])));
 D('evil-first-non-blank-position', '&optional POS', 'Position of the first non-blank character on the line of POS.', ([p]: SchemeValue[]) => { const b = cur(); return firstNonBlank(b.rope, L.absent(p) ? b.pt : num(p) - 1) + 1; });
 D('thing-at-point', 'THING', 'The symbol or word at point, as a string, or nil.', ([th]: SchemeValue[]) => {
   const b = cur(), t = b.rope, re = th === intern('word') ? /[\p{L}\p{N}_]/u : /[\p{L}\p{N}_\-+*/<>=!?:&%$^~.]/u;
@@ -973,7 +1017,16 @@ CMD('evil-scroll-up', '<c>', '&optional COUNT', 'Scroll the window and point up 
 CMD('evil-scroll-page-down', '<c>', '&optional COUNT', 'Scroll down a screen (C-f).', ([n]: SchemeValue[]) => { scrollBy((visibleLines().n - 2) * optNum(n, 1), true); return false; });
 CMD('evil-scroll-page-up', '<c>', '&optional COUNT', 'Scroll up a screen (C-b).', ([n]: SchemeValue[]) => { scrollBy(-(visibleLines().n - 2) * optNum(n, 1), true); return false; });
 CMD('evil-scroll-line-down', '<c>', '&optional COUNT', 'Scroll the text up COUNT lines, keeping point on screen (C-e).', ([n]: SchemeValue[]) => { scrollBy(optNum(n, 1), false); return false; });
-CMD('evil-scroll-line-up', '<c>', '&optional COUNT', 'Scroll the text down COUNT lines, keeping point on screen (C-y).', ([n]: SchemeValue[]) => { scrollBy(-optNum(n, 1), false); return false; });
+CMD('evil-scroll-line-up', '<c>', '&optional COUNT', 'Scroll the text down COUNT lines, keeping point on screen (C-y). In a native window, unprefixed C-y yanks newer system clipboard text.', ([n]: SchemeValue[]) => {
+  if (E.thisKeys === 'C-y' && L.absent(n) && !cur().readOnly && E.frame?.backend?.clipboard) {
+    return Ed.display.readClipboard('clipboard', text => {
+      if (text && text !== Ed.host.clipboard) Ed.yankText(text);
+      else scrollBy(-1, false);
+      return false;
+    });
+  }
+  scrollBy(-optNum(n, 1), false); return false;
+});
 CMD('evil-scroll-line-to-center', '', '', 'Scroll so the line with point is in the middle (zz).', () => { E.recenter = 'center'; return false; });
 CMD('evil-scroll-line-to-top', '', '', 'Scroll so the line with point is at the top (zt).', () => { E.recenter = 'top'; return false; });
 CMD('evil-scroll-line-to-bottom', '', '', 'Scroll so the line with point is at the bottom (zb).', () => { E.recenter = 'bottom'; return false; });
