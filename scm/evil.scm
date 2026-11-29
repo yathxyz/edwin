@@ -1346,6 +1346,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
    ("p[rint]" . evil-ex-print) ("sor[t]" . evil-ex-sort) ("noh[lsearch]" . evil-ex-nohighlight) ("se[t]" . evil-ex-set)
    ("reg[isters]" . evil-ex-registers) ("di[splay]" . evil-ex-registers) ("marks" . evil-ex-marks)
    ("u[ndo]" . evil-undo) ("red[o]" . evil-redo) ("h[elp]" . evil-help)
+   ("undotree" . undo-tree-visualize) ("history" . buffer-history)
    ("sp[lit]" . evil-window-split-file) ("vs[plit]" . evil-window-vsplit-file) ("new" . evil-window-new)
    ("on[ly]" . evil-window-close-others) ("clo[se]" . delete-window) ("q[uit]" . evil-quit)))
 
@@ -1377,6 +1378,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "n" 'evil-search-next         "N" 'evil-search-previous
   "*" 'evil-search-word-forward "#" 'evil-search-word-backward
   ":" 'evil-ex
+  "g z" 'undo-tree-visualize     "g H" 'buffer-history
   "C-o" 'evil-jump-backward     "TAB" 'evil-jump-forward
   "C-d" 'evil-scroll-down       "C-u" 'evil-scroll-up
   "C-f" 'evil-scroll-page-down  "C-b" 'evil-scroll-page-up

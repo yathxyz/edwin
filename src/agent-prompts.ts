@@ -86,7 +86,7 @@ function leave(id: string) {
 function jsonView(name: string, value: unknown) {
   const b = Ed.getBufferCreate(name);
   Ed.withOrigin('server', () => { b.text = JSON.stringify(value, null, 2) + '\n'; });
-  b.readOnly = true; b.modified = false; b.undo = []; b.redo = [];
+  b.readOnly = true; b.modified = false; Ed.clearUndo(b);
   Ed.popToBuffer(b, false); return b;
 }
 const previousMeta = H.bufferMeta;

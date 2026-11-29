@@ -485,7 +485,7 @@ export class AgentSessions implements AgentBackend {
         }
       }
       check();
-      sb.ed.undo = []; sb.ed.redo = []; sb.ed.modified = false;
+      B.Ed.clearUndo(sb.ed); sb.ed.modified = false;
       if (!sb.replayMeta) {
         const oldMeta = sb.meta.bind(sb);
         sb.replayMeta = true;
