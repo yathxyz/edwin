@@ -949,8 +949,7 @@ async function shellRun(command: string, dir: string | null, input: string | nul
   const out: string[] = [], err: string[] = [];
   const p = Ed.proc.spawn(['sh', '-c', input === null ? DEV_NULL + command : command], { cwd: dir || undefined, env: { ...env, TERM: 'dumb' }, merge, lossy, maxBytes: SHELL_MAX_BYTES, onOut: s => { out.push(s); }, onErr: s => { err.push(s); } });
   try { if (input) p.write(input); p.closeStdin(); } catch (e) { p.kill('KILL'); throw e; }
-  const exit = Object.assign(p.exit, { cancel: () => { p.kill('KILL'); } });
-  const x = await (EdPool.interruptible ? EdPool.interruptible(exit) : exit);
+  const x = await Ed.jobs.waitFor(p.exit, () => { p.kill('KILL'); });
   return { ...x, out: out.join(''), err: err.join('') };
 }
 /* What went wrong, or '' when the command exited 0 with all of its output. */

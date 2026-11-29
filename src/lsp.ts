@@ -929,7 +929,7 @@ function places(res: unknown): { xs: Xref[]; foreign: number } {
 }
 
 /* P, which C-g quits (cancelling it when it can be), as the command loop holds every key while a command waits. */
-const quittable = <T>(p: Promise<T>) => (EdPool.interruptible ? EdPool.interruptible(p) : p);
+const quittable = <T>(p: Promise<T> & { cancel?: () => void }) => Ed.jobs.waitFor(p, p.cancel ? () => { p.cancel!(); } : undefined);
 /* B's document and point as its server holds them (once flush has sent the pending change). */
 function docParams(b: EdBuffer) {
   const d = docs.get(b);

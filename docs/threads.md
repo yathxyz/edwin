@@ -74,6 +74,10 @@ state. For anchored output, `placeholder: { buffer, position }` provides a displ
 one-cell indicator until text arrives there. The job registry does not move computation
 by itself: the producer runs it on `EdPool` or an asynchronous host API.
 
+For foreground-only requests that are not registered jobs, `Ed.jobs.waitFor(promise, onQuit)`
+lets `C-g` abandon the wait using the same input path. Supply `onQuit` only when the request
+belongs to that command and should be aborted, not for a shared or background job.
+
 Connected frames negotiate `editorJobs` with edwind. The daemon publishes summaries on
 changes, at most every 125 ms; no polling. Fetch output on request while the result is
 retained (up to 32 jobs for at most one minute). A bounded snapshot may omit a job; any

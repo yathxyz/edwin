@@ -280,9 +280,15 @@ const jobs: EdJobs = {
       if (job.state === 'cancelled') return L.quit(true);
       throw e;
     });
-    if (job.state !== 'running') return value;
+    return job.state === 'running' ? jobs.waitFor(value) : value;
+  },
+  waitFor<T>(value: Promise<T>, onQuit?: () => void) {
     const { promise, resolve, reject } = Promise.withResolvers<T>();
-    const quit = () => { waiters.delete(quit); reject(new L.SchemeError('quit', 'Quit', [])); };
+    const quit = () => {
+      waiters.delete(quit);
+      try { onQuit?.(); } catch (e) { /* The request may have already settled. */ }
+      reject(new L.SchemeError('quit', 'Quit', []));
+    };
     waiters.add(quit);
     if (Ed.takeQueuedQuit()) quit();
     void value.then(v => { waiters.delete(quit); resolve(v); }, e => { waiters.delete(quit); reject(e); });

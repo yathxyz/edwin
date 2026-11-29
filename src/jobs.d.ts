@@ -63,6 +63,8 @@ interface EdJobs {
   list(): readonly EdJob<unknown>[];
   subscribe(fn: () => void): () => void;
   wait<T>(job: EdJob<T>): Promise<T>;
+  /** Interrupt a foreground wait on untracked I/O. Only that caller may opt in to aborting its request. */
+  waitFor<T>(pending: Promise<T>, onQuit?: () => void): Promise<T>;
   reported(error: unknown): boolean;
   cancelOwner(owner: EdJobOwner): void;
   shutdown(timeout?: number): Promise<void>;

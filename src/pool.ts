@@ -1768,6 +1768,7 @@ function unlist(list: FuzzyList) {
 }
 
 /* ---------- first lex of a big Lisp buffer ---------- */
+const LEX_KEY = Symbol('lex');
 const failedLex = new WeakMap<EdBuffer, number>();
 function lexAsync(b: EdBuffer) {
   if (!isOk() || b._lexBusy) return false;
@@ -1781,7 +1782,7 @@ function lexAsync(b: EdBuffer) {
     ctx.onCancel(() => task.cancel?.({ hard: true }));
     const m = await task;
     ctx.throwIfCancelled();
-    if (b.id === id && task.versions?.get(id) === b.ver && Ed.lispDialect(b) === dialect)
+    if (b.id === id && task.versions?.get(id) === b.ver && (Ed.lispDialect(b) || 'scheme') === dialect)
       Ed.installLex(b, b.ver, m.cls, m.d, dialect);
   });
   const clear = () => { b._lexBusy = false; jobsOf(b).delete(LEX_KEY); Ed.scheduleRender(); };
