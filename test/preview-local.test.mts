@@ -6,6 +6,12 @@ import { test } from 'node:test';
 import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
 
+type Snapshot = { rope: Edwin; format: { encoding: 'utf-8' | 'utf-16le' | 'utf-16be' | 'latin-1'; bom: boolean; eol: 'lf' | 'crlf'; binary: boolean }; revision: string };
+type Coding = Snapshot['format']['encoding'] | 'utf-8-bom';
+type ReadCoding = { coding: Coding; revision: string };
+type ReadForVisit = (name: string, register: (cancel: () => void) => void, coding?: Coding, known?: ReadCoding) => Promise<Snapshot | null>;
+const format = { encoding: 'utf-16le', bom: true, eol: 'crlf', binary: false } as const;
+
 const file = 'local-preview.txt', source = 'projected-preview.org';
 const note = { id: '10000000-0000-4000-8000-000000000001', kind: 'note', title: 'Projected note', tags: [], path: source };
 const oldFile = Promise.withResolvers<string>(), oldNote = Promise.withResolvers<string>();
@@ -124,15 +130,14 @@ test('local project results publish incrementally and cancel with the palette', 
 });
 
 test('interactive local file reads keep ordinary keys live and cannot replace a newer selection', async () => {
-  type Snapshot = { rope: Edwin; keepShape(): void };
-  const fs = host.files as typeof host.files & { readForVisit?: (name: string, register: (cancel: () => void) => void) => Promise<Snapshot> };
+  const fs = host.files as typeof host.files & { readForVisit?: ReadForVisit };
   const snapshot = Promise.withResolvers<Snapshot>();
   const origin = Ed.getBufferCreate('offloaded visit origin');
   origin.text = 'origin';
   Ed.setWindowBuffer(origin);
   L.evalText('(evil-normal-state)');
   const file = 'offloaded-visit.txt';
-  let cancelled = false, kept = 0;
+  let cancelled = false;
   fs.readForVisit = (name, register) => {
     assert.equal(name, resolve(file));
     register(() => { cancelled = true; });
@@ -149,20 +154,56 @@ test('interactive local file reads keep ordinary keys live and cannot replace a 
     assert.equal(job.state, 'running', 'C-g does not cancel the asynchronous read');
     const newer = Ed.getBufferCreate('newer window selection');
     Ed.setWindowBuffer(newer);
-    snapshot.resolve({ rope: new Rope('read asynchronously\n'), keepShape() { kept++; } });
+    const rope = new Rope('read asynchronously\n');
+    snapshot.resolve({ rope, format, revision: 'async-visit:1' });
     await job.promise;
-    assert.equal(Ed.findLocalFile(file)?.text, 'read asynchronously\n');
+    const visited = Ed.findLocalFile(file);
+    assert.equal(visited?.text, 'read asynchronously\n');
+    assert.equal(visited.rope, rope, 'the worker snapshot is installed directly');
+    assert.deepEqual(visited.fileFormat, format);
     assert.equal(E.win, newer);
-    assert.equal(kept, 1);
     assert.equal(cancelled, false);
   } finally {
     delete fs.readForVisit;
   }
 });
 
+test('an asynchronous explicit coding applies only to the disk revision that was read', async () => {
+  const fs = host.files as typeof host.files & {
+    readForVisit?: ReadForVisit;
+    readDisk?: (name: string, coding?: Coding, known?: ReadCoding) => (Snapshot['format'] & { text: string; revision: string }) | null;
+  };
+  const name = 'offloaded-coded-visit.txt', revision = 'coded-visit:1';
+  const latin = { ...format, encoding: 'latin-1', bom: false } as const;
+  let seen: ReadCoding | undefined;
+  fs.readForVisit = async (path, _register, coding) => {
+    assert.equal(path, resolve(name));
+    assert.equal(coding, 'latin-1');
+    return { rope: new Rope('café\n'), format: latin, revision };
+  };
+  fs.readDisk = (path, coding, known) => {
+    assert.equal(path, resolve(name));
+    assert.equal(coding, undefined);
+    seen = known;
+    return { ...format, text: 'changed\n', revision: 'coded-visit:2' };
+  };
+  try {
+    const b = await Ed.openLocalFile(name, true, undefined, false, 'latin-1');
+    assert.deepEqual(b.fileFormat, latin);
+    L.call('revert-buffer', []);
+    assert.deepEqual(seen, { coding: 'latin-1', revision });
+    assert.equal(b.text, 'changed\n');
+    assert.deepEqual(b.fileFormat, format);
+    L.call('revert-buffer', []);
+    assert.equal(seen, undefined);
+  } finally {
+    delete fs.readForVisit;
+    delete fs.readDisk;
+  }
+});
+
 test('a saved assistant chat is configured after its asynchronous native visit', async () => {
-  type Snapshot = { rope: Edwin; keepShape(): void };
-  const files = host.files as typeof host.files & { readForVisit?: (name: string) => Promise<Snapshot> };
+  const files = host.files as typeof host.files & { readForVisit?: ReadForVisit };
   const opened = Promise.withResolvers<Snapshot>();
   const reading = Promise.withResolvers<string>();
   const directoryKey = 'gptel-chat-directory';
@@ -174,7 +215,7 @@ test('a saved assistant chat is configured after its asynchronous native visit',
     const name = await reading.promise;
     assert.match(name, /async_fixture\.org$/);
     const text = '* a saved chat\n';
-    opened.resolve({ rope: new Rope(text), keepShape() {} });
+    opened.resolve({ rope: new Rope(text), format, revision: 'async-chat:1' });
     const b = await chat;
     assert.equal(E.win, b);
     assert.equal(b.mode, 'org-mode');

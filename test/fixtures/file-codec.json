@@ -1,0 +1,21 @@
+[
+  {"name": "UTF-8", "hex": "53746172740d0af09f9088636166c3a90d0a", "text": "Start\n🐈café\n"},
+  {"name": "UTF-8 BOM", "hex": "efbbbfefbbbf53746172740d0af09f9088636166c3a90d0a", "text": "\ufeffStart\n🐈café\n"},
+  {"name": "UTF-16LE BOM", "hex": "fffe530074006100720074000d000a003dd808dc630061006600e9000d000a00", "text": "Start\n🐈café\n"},
+  {"name": "UTF-16BE BOM", "hex": "feff00530074006100720074000d000ad83ddc0800630061006600e9000d000a", "text": "Start\n🐈café\n"},
+  {"name": "ISO Latin-1", "hex": "53746172740d0a80636166e90d0a", "text": "Start\n\u0080café\n"},
+  {"name": "Mixed newlines", "hex": "6f6e650d0af09f9088636166c3a90a74687265650d", "text": "one\r\n🐈café\nthree\r"},
+  {"name": "Broken UTF-8 BOM", "hex": "efbbbfff", "text": "ï»¿ÿ"},
+  {"name": "Broken UTF-16 BOM", "hex": "fffed8d8", "text": "ÿþØØ"},
+  {"name": "NUL in UTF-16 text", "hex": "feff00630061006600e90000", "text": null},
+  {"name": "NUL in malformed UTF-16", "hex": "fffe00", "text": null},
+  {"name": "GIF version in prose", "hex": "474946383961206973206120666f726d61742076657273696f6e20e2809420636166c3a9", "text": "GIF89a is a format version — café"},
+  {"name": "GIF version ending in semicolon", "hex": "47494638396120666f726d61743b", "text": "GIF89a format;"},
+  {"name": "GIF trailer after logical screen", "hex": "474946383961010101018001010102030405063b", "text": null},
+  {"name": "GIF image", "hex": "47494638396101000100800000000000ffffff21f90401000000002c000000000100010000020144003b", "text": null},
+  {"name": "PDF header in prose", "hex": "255044462d312e370d0a6973205044462073796e74617820e2809420636166c3a9", "text": "%PDF-1.7\nis PDF syntax — café"},
+  {"name": "PDF header and object", "hex": "255044462d312e370a312030206f626a0a3c3c202f5469746c6520286361666529203e3e0a656e646f626a0a2525454f460a", "text": null},
+  {"name": "Mach-O near prefix", "hex": "feedfa41", "text": "þíúA"},
+  {"name": "Mach-O signature", "hex": "feedfacf", "text": null},
+  {"name": "PNG signature", "hex": "89504e47ff", "text": null}
+]

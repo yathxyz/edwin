@@ -11,6 +11,7 @@ import { writeAtomic, sha256 } from './files.mts';
 import type { By, Op, Undo } from './proto.mts';
 import type { HistoryStamp } from './buffer-history.mts';
 import type { CompactPrefix, StagedPrefix } from './journal-compact-worker.mts';
+import type { FileState } from './files.mts';
 
 export const FORMAT = 1;
 export const GROUP_COMMIT_MS = 2;
@@ -18,17 +19,18 @@ export const COMPACT_BYTES = 4 * 1024 * 1024;
 export const COMPACT_LINES = 20000;
 
 /* ---------- the journal format (R8.1) ---------- */
-export interface JournalHeader { t: 'hdr'; format?: number; jid: string; id: string; name: string; file: string | null; mode: string; base: { ver: number; sha256: string } & Partial<HistoryStamp> }
-/* One sequenced batch. */
-export interface BatchLine { t: 'b'; ver: number; cid: string | null; seq: number | null; by: By; ops: Op[]; undo?: Undo; at: number }
+export interface JournalHeader { t: 'hdr'; format?: number; jid: string; id: string; name: string; file: string | null; mode: string; fileState?: FileState; base: { ver: number; sha256: string } & Partial<HistoryStamp> }
+/* One sequenced batch. Startup records a mixed-EOL migration and its new format in the same durable line. */
+export interface BatchLine { t: 'b'; ver: number; cid: string | null; seq: number | null; by: By; ops: Op[]; undo?: Undo; at: number; mixedEol?: FileState }
 /* A rename of the buffer (R6.1). */
 export interface MvLine { t: 'mv'; id: string; file: string | null; name: string; at: number }
 /* The shared anchors as of version ver (anchors.mts). */
 export interface JournalAnchor { id: string; pos: number; label?: string; quote: string; prefix: string }
 export interface AnchorsLine { t: 'a'; ver: number; anchors: JournalAnchor[] }
-export type JournalLine = BatchLine | MvLine | AnchorsLine;
+export interface FileStateLine { t: 'file-format'; state: FileState }
+export type JournalLine = BatchLine | MvLine | AnchorsLine | FileStateLine;
 /* count: the whole lines read, the header and every kind of line included (Journal.lines, for compaction). */
-export interface JournalContents { header: JournalHeader; batches: BatchLine[]; mv: MvLine[]; anchors: AnchorsLine | null; torn: boolean; count: number; whole: number; unterminated: boolean }
+export interface JournalContents { header: JournalHeader; batches: BatchLine[]; mv: MvLine[]; anchors: AnchorsLine | null; fileState: FileState | undefined; torn: boolean; count: number; whole: number; unterminated: boolean }
 
 export class JournalError extends Error {
   declare line: number;
@@ -217,6 +219,7 @@ export function readJournal(file: string): JournalContents {
   if (header.format !== undefined && header.format > FORMAT) throw new JournalError(`journal format ${header.format} is newer than this edwind (${FORMAT})`, 1);
   const batches: BatchLine[] = [], mv: MvLine[] = [];
   let anchors: AnchorsLine | null = null, count = 1;
+  let fileState: FileState | undefined;
   for (let i = 1; i < lines.length; i++) {
     if (lines[i] === '') continue;
     const o = parse(lines[i], i);
@@ -224,11 +227,13 @@ export function readJournal(file: string): JournalContents {
     if (o.t === 'b') {
       if (!Number.isInteger(o.ver) || !Array.isArray(o.ops)) throw new JournalError(`line ${i + 1}: bad batch`, i + 1);
       batches.push(o);
+      if (o.mixedEol) fileState = o.mixedEol;
     } else if (o.t === 'mv') mv.push(o);
     else if (o.t === 'a') anchors = o;
+    else if (o.t === 'file-format') fileState = o.state;
     /* Unknown line kinds are skipped: a newer edwind may add some (R15.15 covers the format version). */
   }
-  return { header, batches, mv, anchors, torn, count, whole, unterminated };
+  return { header, batches, mv, anchors, fileState, torn, count, whole, unterminated };
 }
 /* Before a read journal is appended to again: cut off a torn last line, and end a whole one that lost only its
    newline. Appended after them, the next line would be glued to that tail and be lost with it at the next read. */
@@ -238,9 +243,9 @@ export function healTail(file: string, { torn, whole, unterminated }: Pick<Journ
 }
 
 /* The header line of R8.1. */
-export interface HeaderFields { jid: string; id: string; name: string; file: string | null; mode: string; baseVer: number; baseText: string; stamp: HistoryStamp }
-export const header = ({ jid, id, name, file, mode, baseVer, baseText, stamp }: HeaderFields): JournalHeader =>
-  ({ t: 'hdr', format: FORMAT, jid, id, name, file, mode, base: { ver: baseVer, sha256: sha256(baseText), at: stamp.at, by: stamp.by } });
+export interface HeaderFields { jid: string; id: string; name: string; file: string | null; mode: string; fileState?: FileState; baseVer: number; baseText: string; stamp: HistoryStamp }
+export const header = ({ jid, id, name, file, mode, fileState, baseVer, baseText, stamp }: HeaderFields): JournalHeader =>
+  ({ t: 'hdr', format: FORMAT, jid, id, name, file, mode, fileState, base: { ver: baseVer, sha256: sha256(baseText), at: stamp.at, by: stamp.by } });
 
 /* ---------- the index (R8.1) ---------- */
 /* The buffers by jid, and the moved records of renames (R6.1, §7: old id → {to, at, dir}). The moved records live

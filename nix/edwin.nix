@@ -81,7 +81,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "edwin";
-  version = "0.1.5";
+  version = "0.1.7";
 
   src = lib.fileset.toSource {
     root = ../.;
@@ -92,6 +92,7 @@ rustPlatform.buildRustPackage {
       ../server
       ../test
       ../native
+      ../modules
     ]) (lib.fileset.unions [ (lib.fileset.maybeMissing ../native/target) (lib.fileset.maybeMissing ../server/node_modules) ]);
   };
   buildAndTestSubdir = "native";

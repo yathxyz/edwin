@@ -70,6 +70,104 @@ fn check_detached_read_and_cancel(t: &mut Pty, marker: &Path) {
 }
 
 #[test]
+fn ssh_file_formats_survive_an_actual_write_without_text_changes() {
+    let f = Fixture::new("ssh-file-formats");
+    let le: Vec<_> = "\u{feff}one\r\n𝄞\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let be: Vec<_> = "\u{feff}one\r\n𝄞\r\n".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    for (name, bytes, visible) in [
+        ("utf8-bom.txt", b"\xef\xbb\xbfone\r\nend".as_slice(), "utf-8-bom"),
+        ("utf16le.txt", &le, "utf-16le"),
+        ("utf16be.txt", &be, "utf-16be"),
+        ("latin1.txt", b"caf\xe9\r\n", "latin-1"),
+        ("invalid.txt", b"one\xc3(\n", "latin-1"),
+        ("crlf.txt", b"first CRLF line\r\ntwo", "first CRLF line"),
+    ] {
+        let disk = f.file(name);
+        fs::write(&disk, bytes).unwrap();
+        let path = f.name("fake", name);
+        let mut t = f.start(&[&path]);
+        t.resize(132, 24);
+        t.ready().wait_for(0, visible.as_bytes());
+        let from = t.out.len();
+        t.keys(&format!(":sav {path}\r"));
+        t.wait_for(from, b"Wrote");
+        assert_eq!(fs::read(&disk).unwrap(), bytes, "{name}");
+        assert_eq!(fs::read(f.file(&format!("{name}~"))).unwrap(), bytes, "backup {name}");
+        assert_eq!(t.keys(":q!\r").exit(), 0);
+    }
+    let disk = f.file("binary.scm");
+    fs::write(&disk, b"one\0\xff").unwrap();
+    let path = f.name("fake", "binary.scm");
+    let mut t = f.start(&[&path]);
+    t.ready().wait_for(0, b"Binary file opened read-only");
+    let from = t.out.len();
+    t.keys(&format!(":sav {path}\r"));
+    t.wait_for(from, b"Buffer is read-only");
+    assert_eq!(fs::read(&disk).unwrap(), b"one\0\xff");
+    assert!(!f.file("binary.scm~").exists());
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_named_write_copies_encoded_bytes_and_saves_a_symlink_alias() {
+    let f = Fixture::new("ssh-named-write");
+    let disk = f.file("original.txt");
+    fs::write(&disk, b"caf\xe9\r\n").unwrap();
+    std::os::unix::fs::symlink("original.txt", f.file("alias.txt")).unwrap();
+    let original = f.name("fake", "original.txt");
+    let mut t = f.start(&[&original]);
+    t.ready().wait_for(0, "café".as_bytes());
+    t.keys("Ax").esc();
+    ex(&mut t, &format!("w {}", f.name("fake", "alias.txt")), "Wrote");
+    assert!(fs::symlink_metadata(f.file("alias.txt")).unwrap().is_symlink());
+    assert_eq!(fs::read(&disk).unwrap(), b"caf\xe9x\r\n");
+    assert_eq!(fs::read(f.file("original.txt~")).unwrap(), b"caf\xe9\r\n");
+    ex(&mut t, &format!("w {}", f.name("fake", "copy.txt")), "Wrote");
+    assert_eq!(fs::read(f.file("copy.txt")).unwrap(), b"caf\xe9x\r\n");
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
+#[test]
+fn ssh_plain_revert_reuses_only_the_unchanged_read_override() {
+    let f = Fixture::new("ssh-read-coding");
+    let disk = f.file("coding.txt");
+    fs::write(&disk, b"A\0B\0").unwrap();
+    let mut t = f.start(&[&f.name("fake", "coding.txt")]);
+    t.resize(132, 24);
+    t.ready().wait_for(0, b"Binary file opened read-only");
+    let from = t.out.len();
+    t.keys("\x1bxrevert-buffer-with-coding-system\r").wait_for(from, b"Coding system:");
+    t.keys("utf-16le\r").wait_for(from, b"Reloaded");
+    ex(&mut t, "(set-buffer-file-coding-system 'latin-1)", "#f");
+    let from = t.out.len();
+    t.keys("\x1bxrevert-buffer\r").wait_for(from, b"Reloaded");
+    ex(&mut t, &format!("w {}", f.name("fake", "copy.txt")), "Wrote");
+    assert_eq!(fs::read(f.file("copy.txt")).unwrap(), b"A\0B\0");
+    fs::write(&disk, b"changed on disk").unwrap();
+    let from = t.out.len();
+    t.keys("\x1bxrevert-buffer\r").wait_for(from, b"changed on disk");
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
+#[test]
+fn ssh_dired_visits_and_saves_a_non_utf8_name() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let f = Fixture::new("ssh-byte-name");
+    let disk = f.file("").join(OsStr::from_bytes(b"odd-\xff.txt"));
+    fs::write(&disk, b"raw path\n").unwrap();
+    let mut t = f.start(&[&f.name("fake", "")]);
+    t.ready().wait_for(0, b"odd-");
+    let from = t.out.len();
+    t.keys("\r").wait_for(from, b"raw path");
+    t.keys("A saved").esc();
+    ex(&mut t, "w", "Wrote");
+    assert_eq!(fs::read(&disk).unwrap(), b"raw path saved\n");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
 fn ssh_files_quote_names_list_search_and_check_existence() {
     let f = Fixture::new("ssh-files");
     let odd = "-literal ' \" $(touch PWNED) `touch PWNED`\nlast  ";
@@ -155,12 +253,15 @@ fn ssh_read_detaches_on_quit_and_idle_edits_leave_private_recovery() {
     fs::write(f.file("keep.txt"), "keep me\n").unwrap();
     let mut t = f.start(&[&f.name("fake", "keep.txt")]);
     t.ready().wait_for(0, b"keep me");
+    let from = t.out.len();
     t.keys(&format!(":e {}\r", f.name("fake", "slow.txt")));
     wait_path(&mut t, &f.0.join(".slow-pid"));
+    t.wait_for(from, b"Jobs 1");
     let from = t.out.len();
     t.keys("\x07");
     t.wait_for(from, b"Quit");
     ex(&mut t, "(buffer-file-name)", "keep.txt");
+    ex(&mut t, "(vector-ref (job-progress (car (background-jobs))) 3)", "KiB received");
     check_detached_read_and_cancel(&mut t, &f.0.join(".slow-pid"));
     t.keys(":(set! remote-auto-save-delay 0.05)\r");
     t.keys("A recover").esc();
@@ -329,11 +430,17 @@ fn ssh_large_text_round_trips_without_changing_bom_or_line_endings() {
     fs::write(&disk, &before).unwrap();
     let mut t = f.start(&[&f.name("fake", "large.txt")]);
     t.ready().wait_for(0, b"first");
-    t.keys("A edit").esc();
+    let from = t.out.len();
+    t.keys("A edit").wait_for(from, b"-- INSERT --");
+    let from = t.out.len();
+    // Wait for Normal mode. If ESC is still buffered, the ':' is M-: (Eval), not Ex.
+    t.esc().wait_for(from, b"\x1b[2 q");
+    let from = t.out.len();
     t.send_raw(b":w\r");
+    t.wait_for(from, b"Wrote");
     ex(&mut t, r#"(if (buffer-modified-p) #f (string-append "upload" "-is-clean"))"#, "upload-is-clean");
-    assert!(read(disk) == format!("\u{feff}first edit\r\n{lines}end\r\n"));
-    assert!(read(f.file("large.txt~")) == before);
+    assert!(fs::read(disk).unwrap().as_slice() == format!("\u{feff}first edit\r\n{lines}end\r\n").as_bytes());
+    assert!(fs::read(f.file("large.txt~")).unwrap().as_slice() == before.as_bytes());
     assert_eq!(t.keys(":q!\r").exit(), 0);
 }
 

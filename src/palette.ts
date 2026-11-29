@@ -24,16 +24,9 @@ type Pick = { label: string; exact?: string[] } & (
   | { kind: 'c' }
 );
 
-function storedProjectFiles(root: string | null, files: EdHostFiles | undefined) {
-  const names = Ed.Store.list();
-  if (!root) return names;
-  const prefix = (files ? files.resolve(root) : root).replace(/\/?$/, '/');
-  return names.filter(name => files ? files.resolve(name).startsWith(prefix) : prefix === '/' || name.startsWith(prefix));
-}
-
 /* Hosts without a file-inventory worker can still honor a project root outside CWD. */
 async function treeProjectFiles(root: string, files: EdHostFiles, ctx: EdJobContext, publish: (names: string[], count: number) => void) {
-  const tree = files.tree!, dirs = [files.resolve(root)];
+  const tree = files.tree!, dirs = [files.truename(root)];
   let count = 0, deadline = performance.now() + 8;
   for (let i = 0; i < dirs.length && count < PROJECT_LIMIT; i++) {
     if (performance.now() >= deadline) {
@@ -43,10 +36,14 @@ async function treeProjectFiles(root: string, files: EdHostFiles, ctx: EdJobCont
       deadline = performance.now() + 8;
     }
     ctx.throwIfCancelled();
-    const parent = dirs[i].replace(/[/\\]?$/, '/'), names = tree.names(dirs[i]).sort(), batch: string[] = [];
+    const parent = dirs[i].replace(/[/\\]?$/, '/'), batch: string[] = [];
+    let names: string[];
+    try { names = tree.names(dirs[i]).sort(); } catch (e) { if (i === 0) throw e; continue; }
     for (const leaf of names) {
       if (leaf.startsWith('.')) continue;
-      const path = parent + leaf, entry = tree.entry(path);
+      const path = parent + leaf;
+      let entry: EdFileEntry | null;
+      try { entry = tree.entry(path); } catch { continue; }
       if (entry?.kind === 'dir' && dirs.length < PROJECT_LIMIT) dirs.push(path);
       else if (entry?.kind === 'file' || (entry?.kind === 'link' && !entry.dir)) {
         batch.push(files.label(path));
@@ -59,7 +56,7 @@ async function treeProjectFiles(root: string, files: EdHostFiles, ctx: EdJobCont
 
 async function servedProjectFiles(root: string | null, ctx: EdJobContext, publish: (names: string[], count: number) => void) {
   const dirs = [root?.replace(/\/+$/, '') || (root ? '/' : null)];
-  let count = 0;
+  let count = 0, skipped = 0;
   for (let i = 0; i < dirs.length && count < PROJECT_LIMIT; i++) {
     ctx.throwIfCancelled();
     const dir = dirs[i], prefix = dir?.replace(/\/?$/, '/') ?? '';
@@ -67,6 +64,7 @@ async function servedProjectFiles(root: string | null, ctx: EdJobContext, publis
     ctx.throwIfCancelled();
     if (error || !value || typeof value !== 'object' || !('entries' in value) || !Array.isArray(value.entries)) continue;
     const batch: string[] = [];
+    if ('skippedNames' in value && typeof value.skippedNames === 'number') skipped += value.skippedNames;
     for (const e of value.entries) {
       if (!e || typeof e.name !== 'string' || e.name.startsWith('.')) continue;
       const name = prefix + e.name;
@@ -78,6 +76,7 @@ async function servedProjectFiles(root: string | null, ctx: EdJobContext, publis
     }
     if (batch.length) publish(batch, count);
   }
+  return skipped;
 }
 
 const live = (buffer: EdBuffer): Preview => ({ buffer, point: buffer.pt, start: buffer.lastStart || 0 });
@@ -111,11 +110,8 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
   const owner = E.frame, frame = owner || E.implicit, origin = frame.sel;
   if (!origin) return false;
   const preview = previewWindow(frame, origin), files = Ed.host.files, brain = globalThis.EdBrainPicker;
-  const remote = Ed.hooks.remoteFiles, configured = L.get('project-root');
-  const root = typeof configured === 'string' && configured ? configured : null;
-  const directory = (origin.buffer.dired as { dir?: string } | undefined)?.dir ?? null;
-  const remoteRoot = remote && (root ? remote.isPath(root) ? root : null
-    : remote.isPath(origin.buffer.file) ? remote.parent(origin.buffer.file) : remote.isPath(directory) ? directory : null);
+  const remote = Ed.hooks.remoteFiles, root = Stack.projectDirectory(origin.buffer);
+  const remoteRoot = remote?.isPath(root) ? root : null;
   let cancelPreview: (() => void) | undefined, projectJob: EdJob<void> | undefined;
   const openFiles = new Map<string, EdBuffer>();
   const picks = new Map<string, Pick>();
@@ -166,11 +162,7 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     } catch { return null; }
   }
   function addFile(kind: 'r' | 'f', file: string) {
-    const label = remote?.isPath(file) ? file.replace(/[\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ch => {
-      const n = ch.charCodeAt(0);
-      return n < 32 || ch === '\\' ? JSON.stringify(ch).slice(1, -1) : '\\u' + n.toString(16).padStart(4, '0');
-    }) : file;
-    add(`${kind}:${file}`, { kind, label, file });
+    add(`${kind}:${file}`, { kind, label: Stack.displayPath(file), file });
   }
   for (const name of Ed.hooks.recentVisits?.() ?? []) addFile('r', name);
   for (const name of Ed.commandNames()) add(`c:${name}`, { kind: 'c', label: name });
@@ -329,6 +321,7 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
       refreshTimer = setTimeout(() => { refreshTimer = undefined; flushFiles(); }, 40);
     }
     if (!active()) return;
+    let skipped = 0;
     if (remote && remoteRoot) {
       const names = await remote.projectFiles(remoteRoot, ctx.onCancel);
       publish(names, names.length);
@@ -337,14 +330,22 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     } else if (root && files?.tree) {
       await treeProjectFiles(root, files, ctx, publish);
     } else {
-      const saved = storedProjectFiles(root, files);
+      const saved = Stack.projectFiles(root);
       publish(saved, saved.length);
-      if (!files && Ed.sync?.started) await servedProjectFiles(root, ctx, publish);
+      if (!files && Ed.sync?.started) skipped = await servedProjectFiles(root, ctx, publish);
     }
     ctx.throwIfCancelled();
     clearTimeout(refreshTimer);
     refreshTimer = undefined;
     flushFiles();
+    if (skipped && active()) Ed.withFrame(frame, () => {
+      const notice = `Skipped ${skipped} ${skipped === 1 ? 'name' : 'names'} that edwind cannot address as UTF-8`;
+      Ed.message(notice); E.miniFlash = ` [${notice}]`; Ed.scheduleRender();
+    });
+  });
+  void projectJob.promise.catch(error => {
+    if (active() && projectJob?.state !== 'cancelled' && !L.isQuit(error))
+      Ed.withFrame(frame, () => { Ed.reportError(error); Ed.scheduleRender(); });
   });
   const pick = picks.get(await answer)!;
   switch (pick.kind) {

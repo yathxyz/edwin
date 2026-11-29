@@ -11,7 +11,7 @@ const N = globalThis.__n;
 /* What the window sends (native/src/gui), as JSON: a keydown, an input method's text, the close button, a
    dropped file, or a display event. */
 type GuiWindowEvent = ({ type: 'key' } & Parameters<EdGuiApi['keydown']>[0]) | { type: 'text'; text?: unknown } | { type: 'close' } | { type: 'drop'; path?: unknown }
-  | { type: 'clipboard'; id: number; text: string | null }
+  | { type: 'clipboard'; id: number; text: string | null; replaced?: boolean }
   | { type: 'zoom'; steps: number }
   | { type: 'reduced-motion'; reduced: boolean }
   | (Extract<EdDisplayEvent, { type: 'mouse' | 'resize' }> & { grid: number })
@@ -102,6 +102,7 @@ function screen(): EdGuiScreen {
         },
       },
       size: () => { const s = N.guiSize(); return s ? { cols: s.cols, rows: s.rows } : { cols: 80, rows: 24 }; },
+      // The renderer consumes UTF-8 JSON; keep surrogateescape in editor state, not in drawn text.
       draw: m => N.guiDraw(JSON.stringify({
         ...withWidths(m),
         motion: {
@@ -111,7 +112,7 @@ function screen(): EdGuiScreen {
           selection: duration(selectionDuration, 60),
           focus: duration(focusDuration, 100),
         },
-      })),
+      }, (_key, value) => typeof value === 'string' ? value.toWellFormed() : value)),
       bell: () => N.guiAction('bell'),
     },
     bindScaleKeys,
@@ -139,6 +140,7 @@ const charKey = (ch: string) => (ch === ' ' ? 'SPC' : ch === '\n' || ch === '\r'
 
 /* One event from the window (JSON) for FRAME. ON holds what the program decides: close (the window's close
    button) and drop (a file dropped on the window). */
+let clipboardWarned = false;
 function handle(json: string, frame: EdFrame, on: { close(): void; drop(path: string): void }) {
   let ev: GuiWindowEvent;
   try { ev = JSON.parse(json); } catch (e) { return; }
@@ -169,9 +171,19 @@ function handle(json: string, frame: EdFrame, on: { close(): void; drop(path: st
     case 'mouse':
       if (ev.grid === N.guiSize()?.grid) D.input(frame, ev);
       return;
-    case 'clipboard': clipboardReads.get(ev.id)?.(typeof ev.text === 'string' ? ev.text : null); return;
+    case 'clipboard': {
+      const finish = clipboardReads.get(ev.id);
+      if (!finish) return;
+      if (ev.replaced && !clipboardWarned) {
+        clipboardWarned = true;
+        Ed.withFrame(frame, () => Ed.message('Clipboard text contained invalid Unicode; replaced malformed input'));
+        Ed.scheduleRender();
+      }
+      finish(typeof ev.text === 'string' ? ev.text : null);
+      return;
+    }
     case 'close': D.cancelClipboard(frame); on.close(); return;
-    case 'drop': on.drop(String(ev.path)); return;
+    case 'drop': on.drop(Array.isArray(ev.path) ? ev.path.map(unit => String.fromCharCode(unit)).join('') : String(ev.path)); return;
     default: D.input(frame, ev);
   }
 }

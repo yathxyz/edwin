@@ -1,8 +1,8 @@
 // Prevent accidental editor reads and writes of the configured token and daemon config.
 import fs from 'node:fs';
 import path from 'node:path';
-import { Authority, PathError, type AuthorityConfig } from './paths.mts';
-import { FileError, readText, writeAtomic, type TextFile } from './files.mts';
+import { Authority, PathError, canonicalFilePath, type AuthorityConfig } from './paths.mts';
+import { readText, withRegularRead, writeAtomic, type TextFile, type TextReadOptions } from './files.mts';
 
 export class ProtectedFileError extends PathError {
   constructor() { super('refused_path', 'Private file: access refused'); }
@@ -12,14 +12,14 @@ export type FileExclusions = readonly string[];
 
 export function checkProtected(files: FileExclusions, file: string, fd?: number): void {
   let real: string | undefined;
-  try { real = fs.realpathSync.native(file); } catch { /* let the caller handle filesystem errors */ }
+  try { real = canonicalFilePath(file); } catch { /* let the caller handle filesystem errors */ }
   let st: fs.BigIntStats | undefined;
   try { st = fd === undefined ? fs.statSync(file, { bigint: true }) : fs.fstatSync(fd, { bigint: true }); }
   catch { /* the resolved path can still match */ }
   if (!real && !st) return;
   for (const name of files) {
     let target: string;
-    try { target = fs.realpathSync.native(name); } catch { continue; }
+    try { target = canonicalFilePath(name); } catch { continue; }
     if (target === real) throw new ProtectedFileError();
     if (!st) continue;
     let current: fs.BigIntStats;
@@ -29,13 +29,12 @@ export function checkProtected(files: FileExclusions, file: string, fd?: number)
 }
 
 export function readProtected<T>(files: FileExclusions, file: string, use: (fd: number) => T): T {
-  const fd = fs.openSync(file, 'r');
-  try { checkProtected(files, file, fd); return use(fd); } finally { fs.closeSync(fd); }
+  return withRegularRead(file, fd => { checkProtected(files, file, fd); return use(fd); }, true);
 }
 
 function protectedFile(file: string | undefined, setting: string): string {
   if (file !== undefined) {
-    try { fs.realpathSync.native(file); return file; } catch { /* report the setting, not the filesystem error */ }
+    try { canonicalFilePath(file); return file; } catch { /* report the setting, not the filesystem error */ }
   }
   throw new Error(`Cannot resolve ${setting}`);
 }
@@ -65,12 +64,8 @@ export class AgentAuthority extends Authority {
   checkNamed(file: string): void { checkProtected(this.exclusions, file); }
   withRead<T>(file: string, use: (fd: number) => T): T { return readProtected(this.exclusions, file, use); }
 
-  readText(file: string): TextFile {
-    try { return this.withRead(file, fd => readText(file, fd)); }
-    catch (e) {
-      if (e instanceof FileError || e instanceof PathError) throw e;
-      throw new FileError(e.code === 'ENOENT' ? 'no_buffer' : 'refused_path', `${file}: ${e.code}`);
-    }
+  readText(file: string, opts?: Omit<TextReadOptions, 'check'>): TextFile {
+    return readText(file, { ...opts, check: fd => checkProtected(this.exclusions, file, fd) });
   }
 }
 

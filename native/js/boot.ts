@@ -9,13 +9,14 @@
 'use strict';
 const N = globalThis.__n;
 /* The core files, in load order: host-node.cts's FILES (a test keeps the two equal). */
-const FILES = ['scheme', 'runtime', 'text', 'fuzzy', 'undo-tree', 'editor-core', 'editor-prims', 'evil-core', 'pool', 'jobs', 'job-activity', 'complete', 'extras', 'project-grep', 'stack', 'ai', 'evil-ex', 'org', 'markdown', 'dired', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts', 'display'];
+const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core', 'multiple-cursors', 'editor-prims', 'evil-core', 'pool', 'jobs', 'job-activity', 'complete', 'extras', 'project-grep', 'stack', 'ai', 'evil-ex', 'org', 'markdown', 'dired', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts', 'display'];
 
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'direct';
 for (const f of FILES) N.load(f);
 N.load('brain-status');
+N.load('native/module-manager');
 const Ed = globalThis.Ed, L = globalThis.L;
 /* A remote edwind supplies Scheme code: don't let it initiate SSH from this machine. */
 if (!N.edwind()?.[0].startsWith('ssh://')) {

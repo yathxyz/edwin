@@ -1,6 +1,6 @@
 /* Dired for Edwin: a directory as a buffer, and find-file reading a path. A listing is a read-only buffer in
-   Motion state, one line per name with its mode, size and time; RET visits a file or enters a directory, - goes
-   up, and the marks (m, d) choose what D, R and C act on. Deletes are permanent and nothing is ever overwritten.
+   Motion state, one line per name with its mode, size and time; RET visits a file or enters a directory, - or ^
+   goes up, f filters the names by typing, and the marks (m, d) choose what D, R and C act on.
    The files are those of a backend: edwind's commands fs-list, fs-stat, fs-delete, fs-copy, fs-mkdir and
    rename-file in served mode (server/fs.mts, with its refusals), and the desktop program's own directories
    (host.files.tree). Attached to edwind (edwinclient), the desktop program has both: the notes directory is
@@ -16,39 +16,48 @@ const { lineNoB, lineStartB } = Ed;
 
 /* One name of a directory, as fs-list gives it: dir is set on a link that leads to a directory. */
 interface DiredEntry extends EdFileEntry { name: string }
-interface DiredListing { dir: string; home: string; entries: DiredEntry[]; truncated?: boolean }
-/* Where the files are. A path is absolute or starts with ~/. resolve says whether PATH is a directory and the
-   name Ed.visit takes for it (Ed.servedName of edwind's id); a backend that need not ask answers at once. remove answers false for a
-   directory that is not empty and was left alone; rename and copy put the source inside DST when DST is a
-   directory. */
+interface DiredListing { dir: string; home: string; entries: DiredEntry[]; identity?: string | null; truncated?: boolean; skippedNames?: number }
+/* Each backend resolves directory operands and visits its own files. remove answers false for a directory
+   that is not empty and was left alone; rename and copy put the source inside DST when DST is a directory. */
 interface DiredPlace { dir: boolean; name: string }
 interface DiredFs {
   list(dir: string | null, background?: boolean, register?: (cancel: () => void) => void): Promise<DiredListing>;
   resolve(path: string): DiredPlace | Promise<DiredPlace>;
-  remove(path: string, recursive: boolean): Promise<boolean>;
+  visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | false | null>;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdDiredDeletion>;
   rename(src: string, dst: string): Promise<unknown>;
   copy(src: string, dst: string): Promise<unknown>;
   mkdir(path: string): Promise<unknown>;
 }
-/* b.dired: the directory a listing shows (its real path), its entries in the order of the lines, and the marks
-   by name ('*' marked, 'D' flagged for deletion). */
-interface Dired { fs: DiredFs; dir: string; home: string; entries: DiredEntry[]; marks: Map<string, string>; truncated: boolean }
+/* b.dired: the directory a listing shows, its complete and filtered entries, and the marks by raw name. */
+interface Dired {
+  fs: DiredFs; dir: string; home: string; all: DiredEntry[]; entries: DiredEntry[]; filter: string;
+  identity?: string | null; marks: Map<string, string>; truncated: boolean; skippedNames: number;
+}
 
 const isDirEntry = (e: EdFileEntry) => e.kind === 'dir' || !!e.dir;
 const join = (dir: string, name: string) => (dir.endsWith('/') ? dir : dir + '/') + name;
+const volumeRoot = (p: string) => /^(?:[a-z]:\/|\/\/[^/]+\/[^/]+(?:\/|$))/i.exec(p)?.[0];
+const absolutePath = (p: string) => p.startsWith('/') || !!volumeRoot(p);
 const parentOf = (p: string) => {
   if (H.remoteFiles?.isPath(p)) return H.remoteFiles.parent(p);
-  const i = p.lastIndexOf('/'); return i <= 0 ? (p.startsWith('/') ? '/' : p) : p.slice(0, i);
+  const volume = volumeRoot(p), i = p.lastIndexOf('/');
+  if (volume && i < volume.length) return join(volume, '');
+  return i <= 0 ? (p.startsWith('/') ? '/' : p) : p.slice(0, i);
 };
 const baseOf = (p: string) => p.slice(p.lastIndexOf('/') + 1);
-const stripSlash = (p: string) => (/^\/ssh:[^/]+:\/+$/.test(p) ? p.replace(/\/+$/, '/') : p.replace(/\/+$/, '') || '/');
-const abbr = (p: string, home: string) => (home && p === home ? '~' : home && p.startsWith(home + '/') ? '~' + p.slice(home.length) : p);
-const expand = (p: string, home: string) => (home && (p === '~' || p.startsWith('~/')) ? home + p.slice(1) : p);
-/* Display paths on one line without confusing a literal backslash with an escape. */
-const shown = (s: string) => s.replace(/[\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ch => {
-  const n = ch.charCodeAt(0);
-  return n < 32 || ch === '\\' ? JSON.stringify(ch).slice(1, -1) : '\\u' + n.toString(16).padStart(4, '0');
-});
+const stripSlash = (p: string) => {
+  const s = p.replace(/\/+$/, '') || '/', volume = volumeRoot(p);
+  return volume && s.length <= volume.length || /^\/ssh:[^/]+:\/+$/.test(p) ? join(s, '') : s;
+};
+const abbr = (p: string, home: string) => {
+  if (!home) return p;
+  if (p === home) return '~';
+  const prefix = join(home, '');
+  return p.startsWith(prefix) ? '~/' + p.slice(prefix.length) : p;
+};
+const expand = (p: string, home: string) => home ? p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p : p;
+const shown = globalThis.Stack.displayPath;
 
 /* ---------- the backends ---------- */
 async function rpc(cmd: string, a: Record<string, unknown>): Promise<unknown> {
@@ -58,8 +67,9 @@ async function rpc(cmd: string, a: Record<string, unknown>): Promise<unknown> {
 }
 const SERVED: DiredFs = {
   list: dir => rpc('fs-list', dir === null ? {} : { dir }) as Promise<DiredListing>,
-  resolve: p => (rpc('fs-stat', { path: p }) as Promise<{ id: string | null; entry: DiredEntry | null }>).then(r => ({ dir: !!r.entry && isDirEntry(r.entry), name: r.id ? Ed.servedName(r.id) : p })),
-  remove: (p, recursive) => (rpc('fs-delete', { path: p, recursive }) as Promise<{ deleted: boolean }>).then(r => r.deleted),
+  resolve: p => (rpc('fs-stat', { path: p }) as Promise<{ id: string | null; entry: DiredEntry | null }>).then(r => ({ dir: !!r.entry && isDirEntry(r.entry), name: r.id ?? p })),
+  visit: id => Ed.sync.visit(id),
+  removeAt: (dir, identity, name, recursive) => rpc('fs-delete', { dir, identity, name, recursive }) as Promise<EdDiredDeletion>,
   rename: (src, dst) => rpc('rename-file', { src, dst }),
   copy: (src, dst) => rpc('fs-copy', { src, dst }),
   mkdir: p => rpc('fs-mkdir', { path: p }),
@@ -82,18 +92,15 @@ function localFs(f: EdHostFiles, t: EdHostTree): DiredFs {
   const real = (p: string) => join(f.truename(parentOf(p)), baseOf(p));
   return {
     async list(dir) {
-      const d = f.truename(dir === null ? f.cwd : dir), names = io(() => t.names(d)), truncated = names.length > MAX_ENTRIES;
+      const d = f.truename(dir === null ? f.cwd : dir);
+      const { names, identity } = io(() => t.list(d)), truncated = names.length > MAX_ENTRIES;
       const entries: DiredEntry[] = [];
       for (const name of truncated ? names.slice(0, MAX_ENTRIES) : names) { const e = t.entry(join(d, name)); if (e) entries.push({ name, ...e }); }
-      return { dir: d, home, entries, truncated };
+      return { dir: d, home, entries, identity, truncated };
     },
     resolve(p) { const e = t.entry(f.resolve(p)); return { dir: !!e && isDirEntry(e), name: p }; },
-    async remove(path, recursive) {
-      const p = f.resolve(path), e = need(p);
-      if (e.kind !== 'dir') { io(() => f.remove(p)); return true; }
-      if (!recursive && io(() => t.names(p)).length) return false;
-      io(() => t.rmdir(p, recursive)); return true;
-    },
+    visit: (name, display = true, background) => Ed.openLocalFile(name, display, undefined, background),
+    async removeAt(dir, identity, name, recursive) { return io(() => t.removeAt(dir, identity, name, recursive)); },
     async rename(from, dst) {
       const src = f.resolve(from); need(src);
       const to = landing(src, f.resolve(dst)), at = real(src);
@@ -130,6 +137,13 @@ function fsFor(path: string | null): DiredFs | null {
   return !here || (path !== null && H.servedPath && H.servedPath(path)) ? SERVED : here;
 }
 const needFs = (path: string | null) => fsFor(path) || signal('user-error', 'No directories here: this Edwin keeps its files in the browser') as never;
+/* A listing owns ordinary paths, even where the same name exists on another machine. An explicitly
+   spelled SSH path always picks SSH; replacing an SSH path with a local one leaves its connection. */
+function pathBackend(path: string, origin?: DiredFs) {
+  if (H.remoteFiles?.isPath(path)) return H.remoteFiles;
+  return origin && origin !== H.remoteFiles ? origin : fsFor(path);
+}
+const beneath = (path: string, dir: string) => path === dir || path.startsWith(join(dir, ''));
 
 /* ---------- the listing ---------- */
 const NAME_COL = 38;
@@ -166,40 +180,50 @@ function goLine(b: EdBuffer, line: number) { const n = (b.dired as Dired).entrie
 function draw(b: EdBuffer, at?: string | null) {
   const d = b.dired as Dired, line = lineNoB(b, b.pt);
   if (at === undefined) { const e = entryAt(b); at = e ? e.name : null; }
-  const lines = ['  ' + shown(abbr(d.dir, d.home)) + ':'];
+  const lines = ['  ' + shown(abbr(d.dir, d.home)) + ':' + (d.filter ? '  (filter: ' + shown(d.filter) + ')' : '')
+    + (d.skippedNames ? '  (' + skipped(d.skippedNames) + ')' : '')];
   for (const e of d.entries) lines.push(lineOf(d, e));
-  if (d.truncated) lines.push(`  (the first ${d.entries.length} names; the directory has more)`);
+  if (d.truncated) lines.push(`  (the first ${d.all.length} names; the directory has more)`);
   b.text = lines.join('\n') + '\n';
   b.modified = false; Ed.clearUndo(b);
   const i = at === null ? -1 : d.entries.findIndex(e => e.name === at);
   goLine(b, i >= 0 ? i + 2 : line);
 }
+const skipped = (n: number) => `Skipped ${n} ${n === 1 ? 'name' : 'names'} that edwind cannot address as UTF-8`;
+function filterEntries(d: Dired) {
+  const q = d.filter.toLowerCase(), escaped = q.includes('\\');
+  d.entries = q ? d.all.filter(e => e.name.toLowerCase().includes(q) || (escaped && shown(e.name).toLowerCase().includes(q))) : d.all;
+}
 function fill(b: EdBuffer, l: DiredListing) {
   const d = b.dired as Dired;
-  d.dir = l.dir; d.home = l.home; d.entries = l.entries.slice().sort(byName); d.truncated = !!l.truncated;
-  const names = new Set(d.entries.map(e => e.name));
+  d.dir = l.dir; d.home = l.home; d.all = l.entries.slice().sort(byName);
+  d.identity = l.identity; d.truncated = !!l.truncated; d.skippedNames = l.skippedNames ?? 0;
+  filterEntries(d);
+  const names = new Set(d.all.map(e => e.name));
   for (const n of [...d.marks.keys()]) if (!names.has(n)) d.marks.delete(n);
 }
 /* Show the directory PATH (null: the backend's own, the notes) in the selected window, point on AT. One buffer
    per directory, named by its path. */
-async function show(path: string | null, at?: string | null): Promise<EdBuffer> {
-  const fs = needFs(path), l = await fs.list(path);
+async function show(path: string | null, at: string | null = null, fs = needFs(path)): Promise<EdBuffer> {
+  const l = await fs.list(path);
   let b = E.buffers.find(x => x.dired && (x.dired as Dired).fs === fs && (x.dired as Dired).dir === l.dir);
   if (!b) {
     const name = shown(abbr(l.dir, l.home)) + (l.dir.endsWith('/') ? '' : '/');
     b = Ed.getBufferCreate(Ed.getBuffer(name) ? L.call('generate-new-buffer-name', [name]) as string : name);
     b.mode = 'dired-mode'; b.readOnly = true; b.evilState = 'motion';
-    b.dired = { fs, dir: l.dir, home: l.home, entries: [], marks: new Map(), truncated: false } as Dired;
+    b.dired = { fs, dir: l.dir, home: l.home, all: [], entries: [], filter: '', marks: new Map(), truncated: false, skippedNames: 0 } as Dired;
   }
-  fill(b, l); draw(b, at);
+  (b.dired as Dired).filter = '';
+  fill(b, l); b.pt = 0; draw(b, at);
   Ed.setWindowBuffer(b); Ed.scheduleRender();
+  if (l.skippedNames) Ed.message(skipped(l.skippedNames));
   return b;
 }
-async function refresh(b: EdBuffer, at?: string | null) { const d = diredOf(b); fill(b, await d.fs.list(d.dir)); draw(b, at); }
+async function refresh(b: EdBuffer, at = entryAt(b)?.name ?? null) { const d = diredOf(b); fill(b, await d.fs.list(d.dir)); draw(b, at); }
 /* From listing B to the directory PATH: B goes away unless another window shows it, so walking a tree leaves
    one buffer behind, not one per step. */
 async function enter(b: EdBuffer, path: string, at?: string | null) {
-  const nb = await show(path, at);
+  const nb = await show(path, at, diredOf(b).fs);
   if (nb !== b && E.buffers.includes(b) && !Ed.windowFor(b)) L.call('kill-buffer', [b]);
 }
 /* The directory of buffer B: of its listing or its file; null when it has none. A served buffer's file is its
@@ -209,33 +233,36 @@ function directoryOf(b: EdBuffer): string | null {
   if (b.dired) return (b.dired as Dired).dir;
   const f = b.file;
   if (!f) return null;
-  if (f.startsWith('/') || f.startsWith('~/')) return parentOf(f);
+  if (absolutePath(f) || f.startsWith('~/')) return parentOf(f);
   const notes = b.shared ? String(L.get('notes-directory') || '') : '';
   return notes ? parentOf(join(notes, f)) : null;
 }
 
 /* ---------- reading a path ---------- */
 /* What the input names, as Emacs reads it: after // the path starts again at /, after /~ at ~. */
-function effective(input: string) {
-  let s = input;
-  if (H.remoteFiles?.isPath(s)) return s;
-  const ssh = s.indexOf('//ssh:'); if (ssh >= 0 && H.remoteFiles) return s.slice(ssh + 1);
-  const i = s.lastIndexOf('//'); if (i >= 0) s = s.slice(i + 1);
-  for (let j = s.lastIndexOf('/~'); j >= 0; j = s.lastIndexOf('/~', j - 1)) if (j + 2 === s.length || s[j + 2] === '/') { s = s.slice(j + 1); break; }
+function effective(input: string, windows: boolean) {
+  if (H.remoteFiles?.isPath(input)) return input;
+  const ssh = input.indexOf('//ssh:'); if (ssh >= 0 && H.remoteFiles) return input.slice(ssh + 1);
+  let s = windows ? input.replace(/\\/g, '/') : input;
+  const i = s.lastIndexOf('//'); if (i > 0 || i === 0 && !windows) s = s.slice(i + 1);
+  if (windows) s = s.replace(/^.*\/(?=[a-z]:\/)/is, '');
+  for (let j = s.lastIndexOf('/~'); j >= 0;) {
+    if (j + 2 === s.length || s[j + 2] === '/') { s = s.slice(j + 1); break; }
+    j = j ? s.lastIndexOf('/~', j - 1) : -1;
+  }
   return s;
 }
 /* Read a path in the minibuffer, starting in the directory BASE (null: the backend's own). The candidates are
    the names of the directory typed so far (directories end in /); TAB takes one, so a tree is walked a name at
    a time, and RET on a directory answers the directory. The answer is absolute; a directory may end in /. */
-async function readPath(prompt: string, base: string | null, fs: DiredFs): Promise<string> {
+async function readPath(prompt: string, base: string | null, fs: DiredFs, origin?: DiredFs, originDir?: string): Promise<string> {
   const fromRemote = fs === H.remoteFiles;
-  let first: DiredListing | undefined;
-  if (!fromRemote) {
-    try { first = await fs.list(base); } catch (e) { if (base === null) throw e; first = await fs.list(null); }
-  }
+  const first = fromRemote ? undefined : await fs.list(base);
+  if (first?.skippedNames) prompt = `[${skipped(first.skippedNames)}] ${prompt}`;
   const home = first?.home ?? '', root = first?.dir ?? base!;
-  const absolute = (s: string) => (s.startsWith('/') ? s : s === '~' || s.startsWith('~/') ? expand(s, home) : join(root, s));
-  const dirOfInput = (input: string) => { const full = absolute(effective(input)); return full.slice(0, full.lastIndexOf('/') + 1); };
+  const windows = !fromRemote && (!!Ed.host.files?.tree?.windows || !!volumeRoot(root));
+  const absolute = (s: string) => absolutePath(s) ? s : s === '~' || s.startsWith('~/') ? expand(s, home) : join(root, s);
+  const dirOfInput = (input: string) => { const full = absolute(effective(input, windows)); return full.slice(0, full.lastIndexOf('/') + 1); };
   type Names = { names: string[]; by: Map<string, DiredEntry> };
   const cache = new Map<string, Names | null>();
   const store = (dir: string, l: DiredListing | null) => {
@@ -255,12 +282,15 @@ async function readPath(prompt: string, base: string | null, fs: DiredFs): Promi
       cache.set(dir, null);
       // While the authority is being typed there may not be a path component yet.
       if (H.remoteFiles?.isPath(dir) && !/^\/ssh:[^/]+:\//.test(dir)) return NONE;
-      const backend = fsFor(dir) || fs;
+      const backend = pathBackend(dir, originDir === undefined || beneath(dir, originDir) ? origin : undefined) || fs;
       const task: { dir: string; cancel?: () => void } = pending = { dir };
       const finish = (l: DiredListing | null) => {
         if (pending !== task) return;
         pending = null; store(dir, l);
-        if (E.mini === m && m) { m.cache = null; Ed.scheduleRender(); }
+        if (E.mini === m && m) {
+          if (l?.skippedNames) E.miniFlash = ` [${skipped(l.skippedNames)}]`;
+          m.cache = null; Ed.scheduleRender();
+        }
       };
       backend.list(stripSlash(dir), true, cancel => { task.cancel = cancel; }).then(finish, () => finish(null));
     }
@@ -270,56 +300,84 @@ async function readPath(prompt: string, base: string | null, fs: DiredFs): Promi
   const annotate = (c: string) => { const e = shownDir && shownDir.by.get(c); return e && !isDirEntry(e) ? human(e.size).padStart(7) + '  ' + stamp(e.mtime) : ''; };
   let text: string;
   try {
-    text = await Ed.readMini(prompt, join(abbr(root, home), ''), completer, { kind: 'path', boundary: s => s.lastIndexOf('/') + 1, listOrder: true, annotate });
+    text = await Ed.readMini(prompt, join(abbr(root, home), ''), completer, {
+      kind: 'path', boundary: s => Math.max(s.lastIndexOf('/'),
+        windows && !H.remoteFiles?.isPath(s) && !(H.remoteFiles && s.includes('//ssh:')) ? s.lastIndexOf('\\') : -1) + 1,
+      listOrder: true, label: shown, annotate,
+    });
   } finally { (pending as { cancel?: () => void } | null)?.cancel?.(); pending = null; }
-  const path = absolute(effective(text));
-  return H.remoteFiles?.isPath(path) ? path : absolute(effective(text.trim()));
+  return absolute(effective(text, windows));
 }
-H.readFileName = prompt => { const base = directoryOf(cur()), fs = fsFor(base); return fs ? readPath(prompt, base, fs) : null; };
-/* find-file on a directory shows it. A name that ends in / is one; any other is asked about unless a buffer
-   already visits it, and a file is visited under the name its backend gives it. */
-const failed = (e: unknown) => { Ed.reportError(e); Ed.scheduleRender(); return false; };
-H.findDirectory = name => {
-  const fs = fsFor(name);
+H.readFileName = (prompt, start) => {
+  const d = cur().dired as Dired | undefined;
+  const base = start ?? directoryOf(cur()), origin = start === undefined ? d?.fs : undefined;
+  const fs = origin || fsFor(base);
+  return fs ? readPath(prompt, base, fs, origin) : null;
+};
+/* Outside Dired a local file falls through to the normal visit hook. From Dired a file, like a
+   directory, is opened by the same backend that supplied its completion candidates. */
+H.findDirectory = (name, localOnly, background) => {
+  const origin = localOnly === undefined ? (cur().dired as Dired | undefined)?.fs : undefined;
+  const fs = localOnly && !H.remoteFiles?.isPath(name) ? local() : pathBackend(name, origin);
   if (!fs) return null;
-  const remote = H.remoteFiles;
-  if (remote && fs === remote) {
-    if (name.endsWith('/')) return show(name);
-    if (E.buffers.some(b => b.file === name)) return null;
-    return remote.resolve(name).then(r => r.dir ? show(name) : Ed.visit(name));
-  }
-  if (name.length > 1 && name.endsWith('/')) return show(stripSlash(name)).catch(failed);
-  if (E.buffers.some(b => b.file === name || b.id === name)) return null;
+  if (name.endsWith('/')) return show(stripSlash(name), null, fs);
+  if (!origin && E.buffers.some(b => b.file === name || b.shared && b.id === name)) return null;
+  const finish = (r: DiredPlace) => {
+    if (r.dir) return show(name, null, fs);
+    if (!origin && fs !== SERVED) return null;
+    // A detached local visit returns null immediately; this path has already been handled.
+    return fs.visit(r.name, true, background) ?? false;
+  };
   const r = fs.resolve(name);
-  /* A backend that answers at once leaves a file to find-file, which gives its callers the buffer. */
-  if (!(r instanceof Promise)) return r.dir ? show(name).catch(failed) : null;
-  return r.then(x => (x.dir ? show(name) : Ed.visit(x.name)), () => Ed.visit(name)).catch(failed);
+  return r instanceof Promise ? r.then(finish) : finish(r);
 };
 
 /* ---------- commands ---------- */
-CMD('dired', async () => { const base = directoryOf(cur()); return [await readPath('Dired (directory): ', base, needFs(base))]; }, 'DIRNAME',
-  'List the directory DIRNAME: RET opens the file at point or enters a directory, - goes up, m and d mark, D R C act on the marked files or the one at point.',
+CMD('dired', async () => {
+  const b = cur(), base = directoryOf(b), d = b.dired as Dired | undefined;
+  return [await readPath('Dired (directory): ', base, d?.fs || needFs(base), d?.fs, d?.dir)];
+}, 'DIRNAME',
+  'List DIRNAME: RET opens the file at point or enters a directory, - and ^ go up, f filters names, m and d mark.',
   async ([n]: SchemeValue[]) => {
-    if (typeof n !== 'string' || !n.trim()) return signal('user-error', 'No directory given');
-    await show(H.remoteFiles?.isPath(n) ? n : stripSlash(n.trim())); return false;
+    if (typeof n !== 'string' || !n) return signal('user-error', 'No directory given');
+    // Starting a new listing by an explicit path can leave the current tree. RET, up and
+    // find-file still act on the listing's backend, including where local and served paths overlap.
+    const p = stripSlash(n), d = cur().dired as Dired | undefined;
+    await show(p, null, pathBackend(p, d && beneath(p, d.dir) ? d.fs : undefined) || needFs(p)); return false;
   });
 CMD('dired-jump', '', '', 'List the directory of the current buffer, with point on its file.', async () => {
   const b = cur();
   if (b.dired) { await up(b); return false; }
-  await show(directoryOf(b), b.file ? baseOf(b.file) : null); return false;
+  const dir = directoryOf(b);
+  const fs = b.shared ? SERVED : dir !== null && !H.remoteFiles?.isPath(dir) ? local() : null;
+  await show(dir, b.file ? baseOf(b.file) : null, fs || needFs(dir)); return false;
 });
 CMD('dired-find-file', '', '', 'Visit the file at point, or enter the directory (RET).', async () => {
   const b = cur(), d = diredOf(b), e = needEntry(b), p = join(d.dir, e.name);
-  if (!isDirEntry(e)) return Ed.visitInBackground((await d.fs.resolve(p)).name);
+  if (!isDirEntry(e)) return d.fs.visit((await d.fs.resolve(p)).name, true, true);
   await enter(b, p); return false;
 });
 async function up(b: EdBuffer) {
   const d = diredOf(b), parent = parentOf(d.dir);
-  if (parent === d.dir) signal('user-error', 'Already at /');
+  if (parent === d.dir) signal('user-error', `Already at ${shown(d.dir)}`);
   await enter(b, parent, baseOf(d.dir));
 }
-CMD('dired-up-directory', '', '', 'List the parent directory, with point on the directory left (-).', async () => { await up(cur()); return false; });
+CMD('dired-up-directory', '', '', 'List the parent directory, with point on the directory left (- or ^).', async () => { await up(cur()); return false; });
 CMD('dired-revert', '', '', 'Read the directory again (g r).', async () => { await refresh(cur()); return false; });
+CMD('dired-filter', '', '', 'Filter file names as you type (f). Empty input clears the filter; C-g restores it.', async () => {
+  const b = cur(), d = diredOf(b), previous = d.filter, at = entryAt(b)?.name ?? null;
+  const apply = (text: string, selected: string | null) => {
+    if (d.filter === text) return;
+    d.filter = text; filterEntries(d); b.pt = 0; draw(b, selected); Ed.scheduleRender();
+  };
+  try {
+    await Ed.readMini('Filter file names: ', previous, null, { kind: 'dired-filter', onChange: text => apply(text, null) });
+  } catch (e) {
+    apply(previous, at);
+    throw e;
+  }
+  return false;
+});
 
 function mark(b: EdBuffer, m: string | null) {
   const d = diredOf(b), e = needEntry(b), line = lineNoB(b, b.pt);
@@ -348,17 +406,23 @@ async function yesOrNo(prompt: string) {
 }
 /* Delete ES for good, after one question; a directory that is not empty takes a typed yes of its own. */
 async function deleteEntries(b: EdBuffer, es: DiredEntry[]) {
-  const d = diredOf(b);
+  const { fs, dir, identity } = diredOf(b);
+  if (!identity) return signal('user-error', 'This listing cannot safely delete files');
   if (!await yesOrNo(es.length === 1 ? `Delete ${shown(es[0].name)}?` : `Delete ${es.length} files?`)) { Ed.message('Nothing deleted'); return false; }
   let done = 0;
+  let stamp = identity;
   try {
     for (const e of es) {
-      const p = join(d.dir, e.name);
-      let gone = await d.fs.remove(p, false);
-      if (!gone && (await Ed.readMini(`${shown(e.name)} is not empty. Delete it and everything in it? (yes or no) `, '')).trim() === 'yes') gone = await d.fs.remove(p, true);
-      if (gone) done++;
+      let result = await fs.removeAt(dir, stamp, e.name, false);
+      if (!result.deleted && (await Ed.readMini(`${shown(e.name)} is not empty. Delete it and everything in it? (yes or no) `, '')).trim() === 'yes')
+        result = await fs.removeAt(dir, stamp, e.name, true);
+      if (result.deleted) { stamp = result.identity; done++; }
     }
-  } finally { await refresh(b); }
+  } catch (e) {
+    if (done) { try { await refresh(b); } catch { /* keep the error from the deletion */ } }
+    throw e;
+  }
+  await refresh(b);
   Ed.message(`Deleted ${done} of ${es.length}`);
   return false;
 }
@@ -372,7 +436,7 @@ CMD('dired-do-flagged-delete', '', '', 'Delete the files flagged with d, for goo
    new name, or goes into the directory named. Nothing is overwritten. */
 async function transfer(b: EdBuffer, verb: string, op: (fs: DiredFs, src: string, dst: string) => Promise<unknown>) {
   const d = diredOf(b), es = targets(b);
-  const dst = stripSlash(await readPath(es.length === 1 ? `${verb} ${shown(es[0].name)} to: ` : `${verb} ${es.length} files to directory: `, d.dir, d.fs));
+  const dst = stripSlash(await readPath(es.length === 1 ? `${verb} ${shown(es[0].name)} to: ` : `${verb} ${es.length} files to directory: `, d.dir, d.fs, d.fs));
   if (!!H.remoteFiles?.isPath(dst) !== !!H.remoteFiles?.isPath(d.dir)) signal('user-error', 'Cannot transfer between local and SSH directories');
   if (es.length > 1 && !(await d.fs.resolve(dst)).dir) signal('user-error', `${abbr(dst, d.home)} is not a directory`);
   try { for (const e of es) await op(d.fs, join(d.dir, e.name), dst); }
@@ -383,7 +447,7 @@ async function transfer(b: EdBuffer, verb: string, op: (fs: DiredFs, src: string
 CMD('dired-do-rename', '', '', 'Rename the file at point, or move the marked files into a directory (R). Buffers visiting them follow.', () => transfer(cur(), 'Rename', (fs, s, t) => fs.rename(s, t)));
 CMD('dired-do-copy', '', '', 'Copy the file at point, or the marked files into a directory (C). A directory is copied whole.', () => transfer(cur(), 'Copy', (fs, s, t) => fs.copy(s, t)));
 CMD('dired-create-directory', '', '', 'Make a directory, with the parents it lacks (+).', async () => {
-  const b = cur(), d = diredOf(b), p = stripSlash(await readPath('Create directory: ', d.dir, d.fs));
+  const b = cur(), d = diredOf(b), p = stripSlash(await readPath('Create directory: ', d.dir, d.fs, d.fs));
   if (!!H.remoteFiles?.isPath(p) !== !!H.remoteFiles?.isPath(d.dir)) signal('user-error', 'Cannot switch between local and SSH directories');
   await d.fs.mkdir(p);
   const under = p.startsWith(join(d.dir, '')) ? p.slice(join(d.dir, '').length).split('/')[0] : undefined;
@@ -397,7 +461,7 @@ CMD('dired-copy-filename-as-kill', '', '', 'Copy the paths of the marked files, 
   return false;
 });
 for (const n of ['dired', 'dired-jump', 'dired-find-file', 'dired-up-directory', 'dired-revert', 'dired-mark', 'dired-flag-file-deletion', 'dired-unmark', 'dired-unmark-all-marks',
-  'dired-toggle-marks', 'dired-do-delete', 'dired-do-flagged-delete', 'dired-do-rename', 'dired-do-copy', 'dired-create-directory', 'dired-copy-filename-as-kill']) L.put(intern(n), 'evil-repeat', intern('abort'));
+  'dired-filter', 'dired-toggle-marks', 'dired-do-delete', 'dired-do-flagged-delete', 'dired-do-rename', 'dired-do-copy', 'dired-create-directory', 'dired-copy-filename-as-kill']) L.put(intern(n), 'evil-repeat', intern('abort'));
 Ed.MODE_NAMES['dired-mode'] = 'Dired';
 
 /* ---------- faces ---------- */

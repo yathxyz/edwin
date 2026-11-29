@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { ProtoError } from './proto.mts';
 import { writeAtomic } from './files.mts';
-import { PathError, pathToId, realPath, relativeFileId, under, windowsPathId } from './paths.mts';
+import { PathError, decodePathName, pathToId, realPath, relativeFileId, under, windowsPathId } from './paths.mts';
 import { parseFile, compileGrammar, NOTE_EXT, ignoreMatcher } from './notes-parse.mts';
 import type { MessagePort } from 'node:worker_threads';
 import type { Authority, ParsedId } from './paths.mts';
@@ -21,7 +21,7 @@ import type { Client } from './session.mts';
 import type { SBuf, Moved } from './buffers.mts';
 import type {
   ParsedFile, RawGrammar, Grammar, ParseResult, ParseOutcome, ParseItem, FileRec, HeadingRec, BlockRec, LinkRec, TaskRec, CardRec,
-  ScanEntry, GrepHit, ParseJob, ScanJob, GrepJob, GrepFile, WorkerReply, ScannedReply, GreppedReply, SyncReply,
+  GrepHit, ParseJob, ScanJob, GrepJob, GrepFile, WorkerReply, ScannedReply, GreppedReply, SyncReply,
 } from './notes-parse.mts';
 
 const windows = process.platform === 'win32';
@@ -110,7 +110,7 @@ export type QueryFilters = Record<string, unknown>;
 export interface RefreshResult { files: number; parsed: number; reused?: number; ms: number }
 export interface Startup { total: number; parsed: number; reused?: number; buffers?: number; ms: number }
 interface PendingJob { resolve(value: unknown): void; reject(e: Error): void }
-type JobResult = { parse: ParseOutcome[]; scan: ScanEntry[]; grep: GreppedReply };
+type JobResult = { parse: ParseOutcome[]; scan: ScannedReply; grep: GreppedReply };
 type CommandFn = (client: Client, p: Params, args: unknown[], ctx: unknown, buf: string | undefined) => CallResult | Promise<CallResult>;
 
 export class Notes {
@@ -147,6 +147,7 @@ export class Notes {
   declare ready: Promise<void>;
   /* Called after every change of the index (changed()). */
   declare onChange: (() => void)[];
+  private skippedNames = 0;
   constructor(server: Server) {
     this.server = server; this.log = server.log; this.L = server.L; this.S = server.L.S;
     this.root = server.cfg.notesDir; this.realRoot = server.auth.realNotesDir();
@@ -227,7 +228,7 @@ export class Notes {
     if (msg.t === 'parsed') { this.apply(msg.results); if (j) { this.jobs.delete(msg.jobId); j.resolve(msg.results); } return; }
     if (!j) return;
     this.jobs.delete(msg.jobId);
-    if (msg.t === 'error') j.reject(new Error(msg.error)); else j.resolve((msg as ScannedReply).files ?? msg);
+    if (msg.t === 'error') j.reject(new Error(msg.error)); else j.resolve(msg);
   }
   job<T extends ParseJob | ScanJob | GrepJob>(msg: T): Promise<JobResult[T['t']]> {
     if (!this.worker) this.startWorker();
@@ -255,13 +256,18 @@ export class Notes {
     let changed = false;
     for (const r of results) {
       const old = this.files.get(r.id);
+      const live = this.bufferFor(r.id);
+      if (live?.ed.fileFormat?.binary) {
+        if (old) { this.files.delete(r.id); changed = true; }
+        continue;
+      }
       if (r.skipped || r.error) {
         if (r.error) this.log.warn('notes', { file: r.id, error: r.error });
         if (old) { this.files.delete(r.id); changed = true; }
         continue;
       }
       /* The live buffer's text wins over a disk parse (R11.4). */
-      if (!(r as ParsedFile).fromBuffer && this.bufferFor(r.id) && old && old.fromBuffer) continue;
+      if (!(r as ParsedFile).fromBuffer && live && old && old.fromBuffer) continue;
       this.files.set(r.id, { id: r.id, mtimeMs: (r as ParsedFile).mtimeMs, size: (r as ParsedFile).size, rec: (r as ParsedFile).rec, fromBuffer: !!(r as ParsedFile).fromBuffer });
       changed = true;
     }
@@ -364,7 +370,7 @@ export class Notes {
   /* ---------- buffers (R11.4) ---------- */
   /* The notesDir-relative id of a buffer that the index covers, else null. */
   noteIdOf(sb: SBuf | null | undefined): string | null {
-    if (!sb || !sb.file || sb.special || sb.big) return null;
+    if (!sb || !sb.file || sb.special) return null;
     const id = relativeFileId(sb.file, this.realRoot);
     if (id === null || !NOTE_EXT.test(id) || id.split('/').some(s => s.startsWith('.') && s.length > 1 && s !== '..')) return null;
     if (ignoreMatcher(this.ignorePatterns())(id, false)) return null;
@@ -374,6 +380,7 @@ export class Notes {
   scheduleBuffer(sb: SBuf) {
     const id = this.noteIdOf(sb);
     if (!id) return;
+    if (sb.ed.fileFormat?.binary) { if (this.files.delete(id)) this.changed(); return; }
     const t = this.bufferTimers.get(sb);
     if (t) clearTimeout(t);
     this.bufferTimers.set(sb, setTimeout(() => { this.bufferTimers.delete(sb); this.indexBuffer(sb).catch(e => this.log.warn('notes', { buf: sb.id, error: e.message })); }, EDIT_DEBOUNCE_MS));
@@ -382,12 +389,14 @@ export class Notes {
   indexBuffer(sb: SBuf): Promise<unknown> {
     const id = this.noteIdOf(sb);
     if (!id || !this.server.buffers.byJid.has(sb.jid)) return Promise.resolve();
+    if (sb.ed.fileFormat?.binary) { if (this.files.delete(id)) this.changed(); return Promise.resolve(); }
     return this.job({ t: 'parse', items: [{ id, text: sb.text, mtimeMs: -1 }] });
   }
   /* Re-parse SB now, in this thread: after an edit the server itself made, so the next read sees it. */
   indexBufferNow(sb: SBuf) {
     const id = this.noteIdOf(sb);
     if (!id) return;
+    if (sb.ed.fileFormat?.binary) { if (this.files.delete(id)) this.changed(); return; }
     const t = this.bufferTimers.get(sb); if (t) { clearTimeout(t); this.bufferTimers.delete(sb); }
     const rec = parseFile(id, sb.text, this.G);
     rec.file.mtime = null;
@@ -404,7 +413,7 @@ export class Notes {
   /* ---------- disk (R11.4, R11.1) ---------- */
   startWatch() {
     try {
-      this.watcher = fs.watch(this.root, { recursive: true, persistent: false }, (ev, fname) => this.onFsEvent(fname));
+      this.watcher = fs.watch(this.root, { recursive: true, persistent: false, encoding: 'buffer' }, (ev, fname) => this.onFsEvent(fname));
       this.watcher.on('error', e => { this.log.warn('notes', { watch: 'error', error: e.message }); this.recursiveWatch = false; try { this.watcher!.close(); } catch (x) { /* closed */ } this.watcher = null; });
       this.recursiveWatch = true;
     } catch (e) { this.log.warn('notes', { watch: 'unavailable', error: e.message }); this.recursiveWatch = false; }
@@ -418,7 +427,9 @@ export class Notes {
   onFsEvent(fname: string | Buffer | null) {
     if (this.stopped) return;
     if (!fname) { this.scheduleSweep(500); return; }
-    const rel = pathToId(String(fname));
+    const name = decodePathName(fname);
+    if (name === null) { this.scheduleSweep(500); return; }
+    const rel = pathToId(name);
     if (this.indexable(rel)) {
       const t = this.fsTimers.get(rel); if (t) clearTimeout(t);
       this.fsTimers.set(rel, setTimeout(() => { this.fsTimers.delete(rel); this.checkFile(rel); }, FS_DEBOUNCE_MS));
@@ -457,14 +468,17 @@ export class Notes {
   /* Scan the tree in the worker and parse what differs from the index (FULL: everything). */
   async refresh(full: boolean): Promise<RefreshResult> {
     const t0 = Date.now();
-    const scanned = await this.job({ t: 'scan', root: this.root, ignore: this.ignorePatterns() });
+    const { files: scanned, skippedNames } = await this.job({ t: 'scan', root: this.root, ignore: this.ignorePatterns() });
     if (this.stopped) return { files: 0, parsed: 0, ms: 0 };
+    if (skippedNames && skippedNames !== this.skippedNames) this.log.warn('notes', { skippedNames, reason: 'non-UTF-8 paths edwind cannot address' });
+    this.skippedNames = skippedNames;
     const seen = new Set<string>(), items: ParseItem[] = [];
     let reused = 0;
     for (const f of scanned) {
       seen.add(f.id);
       const e = this.files.get(f.id);
       const sb = this.bufferFor(f.id);
+      if (sb?.ed.fileFormat?.binary) continue;
       /* An open buffer is the truth for its file: parse its text when the entry is missing or the buffer holds
          unsaved changes (a journal replayed at start). */
       if (sb) { if (!e || sb.modified) items.push({ id: f.id, text: sb.text, mtimeMs: -1 }); else reused++; continue; }
@@ -472,7 +486,10 @@ export class Notes {
       else reused++;
     }
     let dropped = false;
-    for (const id of [...this.files.keys()]) if (!seen.has(id) && !this.bufferFor(id)) { this.files.delete(id); dropped = true; }
+    for (const id of [...this.files.keys()]) {
+      const sb = this.bufferFor(id);
+      if (sb?.ed.fileFormat?.binary || (!seen.has(id) && !sb)) { this.files.delete(id); dropped = true; }
+    }
     if (dropped) this.changed();
     const chunks: ParseItem[][] = [];
     for (let i = 0; i < items.length; i += PARSE_CHUNK) chunks.push(items.slice(i, i + PARSE_CHUNK));
@@ -832,7 +849,10 @@ export class Notes {
   /* The files to grep: every indexed file from disk, open buffers from their live text. */
   grepFiles(): GrepFile[] {
     const out: GrepFile[] = [];
-    for (const id of this.derived().ids) { const sb = this.bufferFor(id); out.push(sb ? { id, text: sb.text } : { id, file: path.join(this.root, id) }); }
+    for (const id of this.derived().ids) {
+      const sb = this.bufferFor(id);
+      if (!sb?.ed.fileFormat?.binary) out.push(sb ? { id, text: sb.text } : { id, file: path.join(this.root, id) });
+    }
     return out;
   }
   /* The grep job for SOURCE: {files, source, flags, excludeLinks, max}; a bad pattern fails here, on this thread. */

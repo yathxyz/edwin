@@ -1,8 +1,10 @@
 """Fault-injection regressions for the Python sent over SSH, on a local temporary filesystem."""
 from contextlib import nullcontext
 import errno
+import json
 import os
 from pathlib import Path
+import re
 import stat
 import struct
 import subprocess
@@ -12,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 source = (Path(__file__).parent.parent / 'js' / 'remote-helper.ts').read_text().split('String.raw`', 1)[1].rsplit('`', 1)[0]
+codec_cases = json.loads((Path(__file__).resolve().parents[2] / 'test/fixtures/file-codec.json').read_text(encoding='utf-8'))
 
 
 class RemoteHelper(unittest.TestCase):
@@ -175,13 +178,13 @@ supervise_search(busy, 0.5)
                     with self.assertRaises(ProcessLookupError):
                         os.kill(pid, 0)
 
-    def test_12_preview_bounds_reads_and_preserves_utf8_prefix(self):
+    def test_12_preview_bounds_raw_reads_and_marks_a_clipped_excerpt(self):
         limit = 64 * 1024
         header = b'\xef\xbb\xbffirst\r\n'
         padding = b'x' * (limit - len(header) - 1)
         self.path.write_bytes(header + padding + '€'.encode() + b'\xff')
         preview = self.helper['preview']
-        expected = 'first\n' + padding.decode()
+        expected = (header + padding + b'\xe2', True)
         self.assertEqual(preview(str(self.path)), expected)
         with self.path.open('rb', buffering=0) as f:
             with patch.object(self.helper['Entry'], 'regular', return_value=nullcontext(f)) as opened:
@@ -189,19 +192,19 @@ supervise_search(busy, 0.5)
             opened.assert_called_once_with(buffering=0)
             self.assertEqual(f.tell(), limit)
 
-    def test_13_preview_rejects_unpreviewable_entries(self):
+    def test_13_preview_skips_nonregular_entries_but_carries_raw_bytes(self):
         preview = self.helper['preview']
-        self.assertIsNone(preview(str(self.path)))
+        self.assertEqual(preview(str(self.path)), (None, False))
         os.mkfifo(self.path)
-        self.assertIsNone(preview(str(self.path)))
-        self.assertIsNone(preview(str(self.root)))
+        self.assertEqual(preview(str(self.path)), (None, False))
+        self.assertEqual(preview(str(self.root)), (None, False))
         self.path.unlink()
         for data in (b'binary\0text', b'invalid\xff', b'incomplete\xe2'):
             with self.subTest(data=data):
                 self.path.write_bytes(data)
-                self.assertIsNone(preview(str(self.path)))
+                self.assertEqual(preview(str(self.path)), (data, False))
         self.path.write_bytes(b'mixed\r\nlines\n')
-        self.assertEqual(preview(str(self.path)), 'mixed\r\nlines\n')
+        self.assertEqual(preview(str(self.path)), (b'mixed\r\nlines\n', False))
 
     def test_14_project_inventory_recurses_only_into_visible_directories(self):
         project = self.root / 'project'
@@ -234,6 +237,65 @@ supervise_search(busy, 0.5)
         with patch.dict(self.helper, PROJECT_LIMIT=3):
             self.assertEqual(len(project_files(str(self.root))), 3)
 
+    def test_search_decoding_matches_shared_disk_codec_cases(self):
+        for case in codec_cases:
+            with self.subTest(case=case['name']):
+                self.assertEqual(self.helper['search_text'](bytes.fromhex(case['hex'])), case['text'])
+
+    def test_grep_uses_decoded_lines_and_utf16_columns_and_skips_binary_files(self):
+        examples = {case['name']: bytes.fromhex(case['hex']) for case in codec_cases}
+        for name in ('UTF-8 BOM', 'UTF-16LE BOM', 'UTF-16BE BOM', 'ISO Latin-1',
+                     'Mixed newlines', 'GIF version in prose', 'PDF header and object',
+                     'NUL in UTF-16 text'):
+            (self.root / name).write_bytes(examples[name])
+        (self.root / 'late NUL').write_bytes(b'caf\xe9\n' + b'x' * 16384 + b'\0')
+        rows = self.helper['grep'](str(self.root), r'café$|\r$|obj$|^\ufeffStart$')
+        self.assertEqual([(Path(r['name']).name, r['line'], r['col'], r['text']) for r in rows], [
+            ('GIF version in prose', 1, 29, 'GIF89a is a format version — café'),
+            ('ISO Latin-1', 2, 1, '\x80café'),
+            ('Mixed newlines', 1, 3, 'one\r'),
+            ('Mixed newlines', 2, 2, '🐈café'),
+            ('Mixed newlines', 3, 5, 'three\r'),
+            ('UTF-16BE BOM', 2, 2, '🐈café'),
+            ('UTF-16LE BOM', 2, 2, '🐈café'),
+            ('UTF-8 BOM', 1, 0, '\ufeffStart'),
+            ('UTF-8 BOM', 2, 2, '🐈café'),
+        ])
+
+    def test_grep_limits_reads_even_when_a_file_grows(self):
+        grep = self.helper['grep']
+        self.path.write_bytes(b'needle!\n')
+        too_big = self.root / 'large'
+        too_big.write_bytes(b'needle!\n' + b'a' * 100)
+        os.mkfifo(self.root / 'pipe')
+        with patch.dict(self.helper, GREP_FILE_BYTES=8):
+            self.assertEqual(grep(str(self.root), 'needle'),
+                             [dict(name=str(self.path), line=1, col=0, text='needle!')])
+            # Expose only a bounded extra byte if the file grows after fstat.
+            too_big.write_bytes(b'needle!\n')
+            real_fstat = os.fstat
+            with too_big.open('rb', buffering=0) as f:
+                def grow_after_stat(fd):
+                    st = real_fstat(fd)
+                    if fd == f.fileno():
+                        with too_big.open('ab') as out:
+                            out.write(b'a' * 100)
+                    return st
+
+                with patch.object(self.helper['Entry'], 'regular', return_value=nullcontext(f)), \
+                        patch.object(os, 'fstat', side_effect=grow_after_stat):
+                    self.assertEqual(list(self.helper['grep_file'](str(too_big), re.compile('needle'))), [])
+                self.assertEqual(f.tell(), 9)
+
+    def test_16_filesystem_without_extended_attributes_still_saves(self):
+        self.path.write_bytes(b'old')
+        with patch.object(os, 'listxattr', side_effect=OSError(errno.ENOTSUP, 'Operation not supported')):
+            self.save(self.version())
+        self.assertEqual(self.path.read_bytes(), b'new')
+        with patch.object(os, 'listxattr', side_effect=OSError(errno.EIO, 'Input/output error')):
+            with self.assertRaises(ValueError):
+                self.save(self.version())
+        self.assertEqual(self.path.read_bytes(), b'new')
 
 if __name__ == '__main__':
     unittest.main()

@@ -26,13 +26,20 @@ before(async () => {
 });
 after(async () => { c.close(); await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); fs.rmSync(outside, { recursive: true, force: true }); });
 
-test('fs-preview reads a bounded UTF-8 excerpt and applies refusal rules to a link target', async () => {
+test('fs-preview decodes bounded file bytes and applies refusal rules to link targets', async () => {
   const p = put('preview/a.md', 'Hello\r\nworld.\r\n');
   assert.deepEqual((await call('fs-preview', { path: p })).value, { text: 'Hello\nworld.\n' });
   const big = put('preview/big.md', 'X'.repeat(65535) + '🐈 and more');
   assert.equal((await call('fs-preview', { path: big })).value.text, 'X'.repeat(65535), 'no partial UTF-8 character');
   await refused('fs-preview', { path: '~/sshlink/authorized_keys' }, 'check the link target');
-  assert.equal((await call('fs-preview', { path: '~/preview' })).code, 'not_text');
+  assert.equal((await call('fs-preview', { path: '~/preview' })).code, 'bad_request');
+  const latin = put('preview/latin.md'), wide = put('preview/wide.md'), bin = put('preview/bin.md');
+  fs.writeFileSync(latin, Buffer.from('café\r\n', 'latin1'));
+  fs.writeFileSync(wide, Buffer.from('\ufeffcafé\r\n', 'utf16le').swap16());
+  fs.writeFileSync(bin, Buffer.from([0, 0xff, 0x41]));
+  assert.deepEqual((await call('fs-preview', { path: latin })).value, { text: 'café\n' });
+  assert.deepEqual((await call('fs-preview', { path: wide })).value, { text: 'café\n' });
+  assert.deepEqual((await call('fs-preview', { path: bin })).value, { text: 'Binary file (read-only)', binary: true });
 });
 
 test('fs-list: every name with its kind, size, mode and time; links with their target; the notes directory by default', async () => {
@@ -58,6 +65,18 @@ test('fs-list: every name with its kind, size, mode and time; links with their t
   assert.deepEqual((await call('fs-list', { dir: 'n.md' })).code, 'bad_request', 'a file does not list');
   assert.equal((await call('fs-list', { dir: '~/ls/none' })).code, 'bad_request');
   assert.equal((await call('fs-list', { dir: '../home' })).code, 'bad_request', 'a relative path may not climb');
+});
+
+test('fs-list skips invalid Unix names without aliasing a real replacement-character name', { skip: process.platform !== 'linux' }, async () => {
+  const visible = put('byte-names/a\uFFFD.md', 'visible\n');
+  const raw = Buffer.concat([Buffer.from(at('byte-names') + '/a'), Buffer.from([0xff]), Buffer.from('.md')]);
+  fs.writeFileSync(raw, 'raw name\n');
+  const listing = (await call('fs-list', { dir: '~/byte-names' })).value;
+  assert.equal(listing.skippedNames, 1);
+  assert.deepEqual(listing.entries.map((e: Msg) => e.name), ['a\uFFFD.md']);
+  assert.equal((await c.open('~/byte-names/a\uDCFF.md', { create: true })).error?.code, 'refused_path');
+  assert.equal((await c.open(visible)).text, 'visible\n');
+  assert.equal(fs.readFileSync(raw, 'utf8'), 'raw name\n');
 });
 
 test('fs-list and fs-stat: a directory above a refused path lists and names it; nothing in or on one is shown', async () => {
@@ -95,6 +114,37 @@ test('fs-delete: files and links go, a link never takes its target, a full direc
   assert.equal(fs.existsSync(at('rm/full')), false);
   assert.equal((await call('fs-delete', { path: '~/rm/none' })).code, 'bad_request');
   assert.deepEqual(fs.readdirSync(at('rm')), ['target.md']);
+});
+
+test('listed deletion verifies the directory identity and never follows a final link', { skip: process.platform !== 'linux' }, async () => {
+  const inbox = at('listed-delete/inbox'), old = at('listed-delete/old');
+  put('listed-delete/inbox/report.txt', 'listed\n');
+  put('listed-delete/inbox/full/nested/item.txt');
+  const listed = (await call('fs-list', { dir: inbox })).value;
+  assert.equal(typeof listed.identity, 'string');
+  fs.renameSync(inbox, old);
+  put('listed-delete/inbox/report.txt', 'replacement\n');
+  const req = { dir: listed.dir, identity: listed.identity, name: 'report.txt' };
+  await refused('fs-delete', req, 'a different directory at the same path');
+  assert.equal(fs.readFileSync(path.join(inbox, 'report.txt'), 'utf8'), 'replacement\n');
+  fs.rmSync(inbox, { recursive: true });
+  fs.symlinkSync(old, inbox);
+  await refused('fs-delete', req, 'even a link to the original directory is not a valid listing');
+  assert.equal(fs.readFileSync(path.join(old, 'report.txt'), 'utf8'), 'listed\n');
+  fs.unlinkSync(inbox);
+  fs.renameSync(old, inbox);
+  fs.symlinkSync('full', path.join(inbox, 'to-full'));
+  req.identity = (await call('fs-list', { dir: inbox })).value.identity;
+  assert.equal((await call('fs-delete', { ...req, name: '../inbox/report.txt' })).code, 'bad_request');
+  const link = (await call('fs-delete', { ...req, name: 'to-full', recursive: true })).value;
+  assert.equal(link.deleted, true);
+  const full = { ...req, identity: link.identity, name: 'full' };
+  assert.equal((await call('fs-delete', full)).value.nonEmpty, true);
+  const removed = (await call('fs-delete', { ...full, recursive: true })).value;
+  assert.equal(removed.deleted, true);
+  assert.equal((await call('fs-delete', { ...req, identity: removed.identity })).value.deleted, true);
+  const protectedListing = (await call('fs-list', { dir: '~' })).value;
+  await refused('fs-delete', { dir: protectedListing.dir, identity: protectedListing.identity, name: '.ssh', recursive: true }, 'listing does not grant write authority');
 });
 
 test('fs-delete: an open buffer of a deleted file stays, marked deleted', async () => {

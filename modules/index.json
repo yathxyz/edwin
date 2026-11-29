@@ -1,0 +1,8 @@
+{
+  "edwin-example": {
+    "description": "A tiny first-party Scheme module that provides edwin-example-hello.",
+    "source": "https://raw.githubusercontent.com/yathxyz/edwin/main/modules/example/1.0.0/edwin-example.scm",
+    "version": "1.0.0",
+    "sha256": "cffb5751e0df83095a71d42c67ffc25093cd901fcd2945f69abda04d891c94a4"
+  }
+}

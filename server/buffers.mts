@@ -7,9 +7,8 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProtoError, CHUNK } from './proto.mts';
-import { PathError, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
-import { readText, readRegularText, saveAtomic, writeAtomic, fsyncDir, sha256, diskState, FileError, BIG } from './files.mts';
-import { checkProtected } from './agent-files.mts';
+import { PathError, canonicalFilePath, checkPathName, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
+import { readText, legacyMixedText, saveAtomic, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, sameFormat, FileError, BIG } from './files.mts';
 import { Journal, readJournal, healTail, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
 import { Sequencer } from './sequencer.mts';
 import { BufferHistory } from './buffer-history.mts';
@@ -21,8 +20,8 @@ import type { Authority, ParsedId } from './paths.mts';
 import type { Client } from './session.mts';
 import type { Hold } from './threads.mts';
 import type { By, Meta, Op, Undo } from './proto.mts';
-import type { DiskState, Eol, TextFile } from './files.mts';
-import type { IndexEntry, MovedRecord } from './journal.mts';
+import type { DiskFormat, DiskState, FileState, TextFile } from './files.mts';
+import type { BatchLine, IndexEntry, MovedRecord } from './journal.mts';
 import type { Anchor } from './anchors.mts';
 
 const require = createRequire(import.meta.url);
@@ -33,6 +32,10 @@ export const AUTOSAVE_MS = 2000;
 export const MOVED_TTL_MS = 24 * 3600 * 1000;
 export const UNLOAD_AFTER_MS = 7 * 24 * 3600 * 1000;
 const DISK_BY: By = { kind: 'disk' };
+const BINARY_READ_ONLY = 'Binary file (read-only)';
+const OUTSIDE_WRITE_ROOTS = 'outside the writable paths';
+const MIXED_MIGRATION = 'legacy mixed line endings: ';
+const MIXED_SAVED = '.saved.mixed';
 /* Test hook (R16.5): EDWIND_FAULT=kill-compact-snap or kill-compact-journal kills edwind between the steps of a compaction. */
 const crashPoint = (name: string): void => { if (process.env.EDWIND_FAULT === name) process.kill(process.pid, 'SIGKILL'); };
 /* The new snapshot of a compaction becomes the snapshot (an atomic rename). A failure is logged: SNAP_NEW still
@@ -40,6 +43,44 @@ const crashPoint = (name: string): void => { if (process.env.EDWIND_FAULT === na
 function promoteSnap(next: string, snap: string, log: Log, buf: string): boolean {
   try { fs.renameSync(next, snap); fsyncDir(path.dirname(snap)); return true; }
   catch (e) { log.error('compact', { buf, snapshot: e.code || e.message }); return false; }
+}
+
+/* Restore the CRs that the old decoder removed, mapped through acknowledged edits rather than
+   replacing them. Refuse when a dirty edit consumed an affected LF or may already supply its CR. */
+function mixedEndingOps(saved: string | undefined, text: string, disk: string, normalized: string, batches: readonly BatchLine[], savedBatch: number): Op[] | null {
+  if (saved === undefined) return null;
+  if (saved === disk) return [];
+  if (saved !== normalized) return text === saved ? diffOps(text, disk) : null;
+  let changes: Op[] = [];
+  if (saved !== text) {
+    if (savedBatch < 0) return null;
+    const first = batches[savedBatch];
+    if (!first) return null;
+    let composed = OT.fromOps(first.ops, saved.length);
+    for (let i = savedBatch + 1; i < batches.length; i++)
+      composed = OT.compose(composed, OT.fromOps(batches[i].ops, composed.targetLen));
+    changes = OT.toOps(composed, saved);
+  }
+  const ops: Op[] = [];
+  let removed = 0, shift = 0, i = 0;
+  if (disk.startsWith('\ufeff')) { ops.push([0, '', '\ufeff']); removed++; }
+  for (let at = disk.indexOf('\r\n'); at !== -1; at = disk.indexOf('\r\n', at + 2)) {
+    const pos = at - removed++;
+    while (i < changes.length && changes[i][0] <= pos + shift) {
+      const [start, del, ins] = changes[i++];
+      if (start + del.length > pos + shift) return null;
+      shift += ins.length - del.length;
+    }
+    const mapped = pos + shift;
+    if (text.charCodeAt(mapped) !== 10 || (text.charCodeAt(mapped - 1) === 13 && saved.charCodeAt(pos - 1) !== 13)) return null;
+    ops.push([mapped + ops.length, '', '\r']);
+  }
+  return ops;
+}
+
+function promoteSaved(staged: string, saved: string): void {
+  fs.renameSync(staged, saved);
+  fsyncDir(path.dirname(saved));
 }
 const SERVER_BY: By = { kind: 'server' };
 /* The refusal of a destination in, on or above a refused path, in words a client can show as they are. */
@@ -51,6 +92,7 @@ export const osMessage = (e: NodeJS.ErrnoException): string => (e && e.code ? St
    with no empty, . or .. segment. Lexical only; nothing is resolved. Throws ProtoError bad_request. */
 export function lexicalPath(auth: Authority, p: unknown): string {
   if (typeof p !== 'string' || !p || p.includes('\0')) throw new ProtoError('bad_request', 'a path must be a non-empty string');
+  try { checkPathName(p); } catch (e) { throw new ProtoError(e.code, e.message); }
   if (windows) {
     try { return windowsOperand(p, auth.notesDir).path; } catch (e) { throw new ProtoError('bad_request', e.message); }
   }
@@ -64,7 +106,7 @@ export function realEntry(p: string): string {
   if (windows) {
     try { return windowsEntry(p); } catch (e) { throw new ProtoError(e.code === 'refused_path' ? 'refused_path' : 'bad_request', e.message); }
   }
-  try { return path.join(fs.realpathSync.native(path.dirname(p)), path.basename(p)); } catch (e) { throw new ProtoError('bad_request', osMessage(e)); }
+  try { return path.join(canonicalFilePath(path.dirname(p)), path.basename(p)); } catch (e) { throw new ProtoError(e instanceof PathError ? e.code : 'bad_request', osMessage(e)); }
 }
 
 /* An undo tag (R6.19): the group, and for an undo batch the group it undoes (of) and that group's writer (ofCid). */
@@ -87,7 +129,9 @@ export class SBuf {
   declare owner: Buffers; declare id: string; declare jid: string; declare name: string; declare file: string | null; declare ed: EdBuffer;
   declare ver: number; declare history: BufferHistory; declare seqIndex: Map<string, Map<number, number>>;
   declare savedText: string; declare savedHash: string | null; declare savedVer: number;
-  declare eol: Eol; declare readOnly: string | false; declare diskChanged: DiskChange; declare disk: DiskState | null; declare big: boolean;
+  declare fileState?: FileState;
+  declare readOnly: string | false; declare diskChanged: DiskChange; declare disk: DiskState | null;
+  private fileOp = Promise.resolve<unknown>(undefined);
   declare clients: Set<Client>; declare journal: Journal | null; declare autosave: NodeJS.Timeout | null; declare lastOpen: number;
   declare special: boolean; declare writers: By[]; declare serverEdit: ServerEdit | null;
   declare anchors: Anchor[]; declare anchorsDirty: boolean;
@@ -97,14 +141,27 @@ export class SBuf {
     this.owner = owner; this.id = id; this.jid = jid; this.name = name; this.file = file; this.ed = ed;
     this.ver = 0; this.history = new BufferHistory(); this.seqIndex = new Map();
     this.savedText = ''; this.savedHash = sha256(''); this.savedVer = 0;
-    this.eol = 'lf'; this.readOnly = false; this.diskChanged = null; this.disk = null; this.big = false;
+    this.readOnly = false; this.diskChanged = null; this.disk = null;
     this.clients = new Set(); this.journal = null; this.autosave = null; this.lastOpen = Date.now();
     this.special = false; this.writers = []; this.serverEdit = null;
     /* Shared anchors (R9.12, anchors.mts): [{id, pos, label?, quote, prefix}], moved by the sequencer. */
     this.anchors = []; this.anchorsDirty = false;
   }
   get text(): string { return this.ed.rope.toString(); }
-  get modified(): boolean { return this.ed.rope.length !== this.savedText.length || this.text !== this.savedText; }
+  get modified(): boolean {
+    return (this.fileState?.writeCoding !== undefined && !sameFormat(this.ed.fileFormat!, this.fileState.disk.format))
+      || this.ed.rope.length !== this.savedText.length || this.text !== this.savedText;
+  }
+  setFileState(state: FileState): void {
+    this.fileState = state;
+    this.ed.fileFormat = state.writeCoding === undefined ? state.disk.format : globalThis.EdFileCodec.withCoding(state.disk.format, state.writeCoding);
+  }
+  runFileOp<T>(fn: () => Promise<T>): Promise<T> {
+    const result = this.fileOp.then(fn);
+    this.fileOp = result.catch(() => { /* A failed operation does not prevent another visit or save. */ });
+    return result;
+  }
+  async drainFileOps(): Promise<void> { await this.fileOp; }
   /* The buffer-list's notion of who is attached. */
   attached(): By[] { return [...this.clients].map(c => c.by()); }
   setReadOnly(reason: string | false): void { this.readOnly = reason; this.ed.readOnly = !!reason; this.owner.sendMeta(this); }
@@ -122,7 +179,8 @@ export class SBuf {
   meta(): Meta {
     return {
       file: this.file, mode: this.ed.mode, modified: this.modified, readOnly: this.readOnly, saved: this.savedVer,
-      diskChanged: this.diskChanged, eol: this.eol, anchors: publicAnchors(this), locals: {}, ver: this.ver,
+      diskChanged: this.diskChanged, eol: this.ed.fileFormat?.eol ?? 'lf', fileFormat: this.ed.fileFormat ?? null,
+      anchors: publicAnchors(this), locals: {}, ver: this.ver,
     };
   }
 }
@@ -138,7 +196,7 @@ export interface BufferEvents {
 type Listener = (...args: any[]) => void; // any: one map holds the listeners of every event
 export interface BufferHooks { beforeKill?: (sb: SBuf) => void; killed: ((sb: SBuf) => void) | null; afterBatch: ((sb: SBuf, entry: HistEntry) => void) | null }
 export interface BuffersInit { Ed: Edwin; auth: Authority; stateDir: string; log: Log }
-export interface CreateInit { id: string; jid: string; name: string; file: string | null; text: string; eol?: Eol; special?: boolean }
+export interface CreateInit { id: string; jid: string; name: string; file: string | null; text: string; fileState?: FileState; special?: boolean }
 /* buffer-list (§13.1). */
 export interface BufferListEntry { id: string; name: string; mode: string; modified: boolean; readOnly: string | false; ver: number; file: string | null; writers: By[] }
 export interface OpenOptions { rid?: string; since?: number; create?: boolean; boundedBytes?: number }
@@ -197,16 +255,16 @@ export class Buffers {
   byFile(real: string): SBuf | null { for (const sb of this.byJid.values()) if (sb.file === real) return sb; return null; }
   ofEd(ed: EdBuffer): SBuf | null { for (const sb of this.byJid.values()) if (sb.ed === ed) return sb; return null; }
   autosaves(sb: SBuf): boolean {
-    if (!sb.file || sb.special || sb.big) return false;
+    if (!sb.file || sb.special) return false;
     const root = this.auth.realNotesDir();
     return windows ? sb.file !== root && under(sb.file, root) : sb.file.startsWith(root + '/');
   }
 
   /* ---------- start: reload journals; use the index for metadata (R8.4, R8.6) ---------- */
-  reload(skip?: (e: Pick<IndexEntry, 'id' | 'file'>) => boolean): void {
+  async reload(skip?: (e: Pick<IndexEntry, 'id' | 'file'>) => boolean): Promise<void> {
     for (const e of [...this.index.buffers.values()]) {
       if (skip?.(e)) continue;
-      try { this.reloadOne(e.jid, e); }
+      try { await this.reloadOne(e.jid, e); }
       catch (err) { this.log.error('reload', { jid: e.jid, id: e.id, error: err.message }); }
     }
     /* A new journal can already contain acknowledged edits before the first index flush. Load those
@@ -216,17 +274,17 @@ export class Buffers {
       const jid = f.name.slice(0, -6);
       if (this.index.buffers.has(jid)) continue;
       try {
-        const sb = this.reloadOne(jid, undefined, skip);
+        const sb = await this.reloadOne(jid, undefined, skip);
         if (sb) this.index.set(sb.indexEntry());
       } catch (err) { this.log.error('reload', { jid, error: err.message }); }
     }
   }
-  private reloadOne(jid: string, e?: IndexEntry, skip?: (e: Pick<IndexEntry, 'id' | 'file'>) => boolean): SBuf | undefined {
+  private async reloadOne(jid: string, e?: IndexEntry, skip?: (e: Pick<IndexEntry, 'id' | 'file'>) => boolean): Promise<SBuf | undefined> {
     const jfile = jidPath(this.stateDir, jid, '.jsonl');
     if (e && !fs.existsSync(jfile)) { this.index.delete(jid); return; }
     /* Unload stale saved buffers: a header-only journal and no open for 7 days (R8.6). */
-    const read = readJournal(jfile), { header, batches, mv, anchors, torn, count } = read;
-    if (!e && (header.jid !== jid || (!batches.length && !mv.length && !anchors && header.base.ver === 0))) return;
+    const read = readJournal(jfile), { header, batches, mv, anchors, fileState, torn, count } = read;
+    if (!e && (header.jid !== jid || (!batches.length && !mv.length && !anchors && !fileState && header.base.ver === 0))) return;
     /* The newest mv line names the current id, file and name (R8.1); compaction folds them into the header. */
     let last: { id: string; file?: string | null; name?: string } | null = mv.length ? mv[mv.length - 1] : null;
     /* A rename whose mv line never became durable (a crash right after it, or a full disk): the index, written
@@ -241,24 +299,43 @@ export class Buffers {
     const file = last && last.file !== undefined ? last.file : header.file;
     if (!e && (skip?.({ id, file }) || this.byId.has(id) || (file && this.byFile(file)))) return;
     const saved = jidPath(this.stateDir, jid, '.saved'), snap = jidPath(this.stateDir, jid, '.snap'), next = jidPath(this.stateDir, jid, SNAP_NEW);
+    const stagedSaved = jidPath(this.stateDir, jid, MIXED_SAVED);
+    let baseSnapshot = false;
     /* A compaction killed after its journal was in place left the snapshot of that journal in SNAP_NEW: it
        becomes the snapshot now, before a later compaction writes SNAP_NEW again. */
-    for (const f of [snap, next, saved]) {
+    for (const f of [snap, next]) {
       if (!fs.existsSync(f)) continue;
       const t = fs.readFileSync(f, 'utf8');
-      if (sha256(t) === header.base.sha256) { base = t; if (f === next) promoteSnap(next, snap, this.log, header.id); break; }
+      if (sha256(t) === header.base.sha256) {
+        base = t; baseSnapshot = true;
+        if (f === next) promoteSnap(next, snap, this.log, header.id);
+        break;
+      }
       if (f !== next) baseWhy = `${path.basename(f)} does not match the journal base`;
     }
-    let eol: Eol = 'lf', disk: DiskState | null = null, savedText: string | null = null;
+    const lastSaved = fs.existsSync(saved) ? fs.readFileSync(saved, 'utf8') : undefined;
+    if (base === null && lastSaved !== undefined) {
+      if (sha256(lastSaved) === header.base.sha256) base = lastSaved;
+      else baseWhy = `${path.basename(saved)} does not match the journal base`;
+    }
+    const state = fileState ?? header.fileState;
+    let disk: TextFile | undefined;
+    let normalized: string | undefined;
     if (file) {
-      try { const r = readText(file); eol = r.eol; disk = diskState(r.stat); savedText = r.text; if (base === null && sha256(r.text) === header.base.sha256) base = r.text; }
-      catch (err) { if (err.code !== 'no_buffer') baseWhy = `${file}: ${err.message}`; }
+      try {
+        disk = this.readVisited(file, undefined, state?.disk);
+        if (!state) normalized = legacyMixedText(disk);
+        if (base === null && sha256(disk.text) === header.base.sha256) base = disk.text;
+        if (base === null && normalized !== undefined && sha256(normalized) === header.base.sha256) base = normalized;
+      } catch (err) { if (err.code !== 'no_buffer') baseWhy = `${file}: ${err.message}`; }
     }
     if (base === null && header.base.ver === 0 && !batches.length && header.base.sha256 === sha256('')) base = '';
-    const sb = this.create({ id, jid, name: (last && last.name) || header.name, file, text: base ?? '', eol });
-    sb.disk = disk;
-    if (fs.existsSync(saved)) { const t = fs.readFileSync(saved, 'utf8'); sb.savedText = t; sb.savedHash = sha256(t); }
-    else if (savedText !== null) { sb.savedText = savedText; sb.savedHash = sha256(savedText); }
+    const loadedState = disk ? { disk: disk.disk, writeCoding: disk.disk.format.binary ? undefined : state?.writeCoding } : state;
+    const sb = this.create({ id, jid, name: (last && last.name) || header.name, file, text: base ?? '', fileState: loadedState });
+    sb.disk = disk?.disk.identity ?? null;
+    const savedText = lastSaved ?? (normalized === undefined ? disk?.text : base === normalized ? base : undefined);
+    const knownLegacyBaseline = normalized !== undefined && normalized === savedText;
+    if (savedText !== undefined) { sb.savedText = savedText; sb.savedHash = sha256(savedText); }
     if (base === null) {
       sb.setReadOnly(`journal base is missing: ${baseWhy || 'no snapshot, saved copy or file matches'}`);
       sb.journal = new Journal(jfile); this.log.warn('reload', { buf: id, readOnly: sb.readOnly });
@@ -267,22 +344,60 @@ export class Buffers {
     sb.ver = header.base.ver;
     sb.history.start(sb.ver, base, { at: Number.isSafeInteger(header.base.at) ? header.base.at! : null, by: header.base.by ?? null });
     let bad: string | null = null, applied = 0;
+    // Compact journals may begin after the last save. If no remaining version matches it,
+    // do not infer which of two otherwise identical LF lines an old edit deleted or moved.
+    let savedBatch = knownLegacyBaseline && base === savedText ? 0 : -1;
     for (const b of batches) {
       if (b.ver !== sb.ver + 1) { bad = `version ${b.ver} after ${sb.ver}`; break; }
       try { this.seq.applyBatch(sb, b.ops, b.by || SERVER_BY, { cid: b.cid ?? null, seq: b.seq ?? null, undo: b.undo || null, replayAt: Number.isSafeInteger(b.at) ? b.at : Date.now() }); }
       catch (err) { bad = `batch ${b.ver}: ${err.message}`; break; }
       applied++;
+      if (knownLegacyBaseline && savedBatch === -1 && sb.ed.rope.length === savedText?.length && sb.text === savedText) savedBatch = applied;
     }
-    restoreAnchors(sb, anchors, batches.slice(0, applied));
     if (torn) this.log.warn('reload', { buf: id, truncated: 'a torn last journal line was dropped' });
     healTail(jfile, read);
     sb.journal = new Journal(jfile).open();
     sb.journal.lines = count;   // every line on disk, anchors lines too, as appends count them
     if (mvLost) sb.journal.append({ t: 'mv', id: sb.id, file: sb.file, name: sb.name, at: Date.now() }).catch(err => this.log.error('reload', { buf: id, journal: err.code || err.message }));
+    let migrationError: string | undefined;
+    if (!bad) {
+      try {
+        if (batches.some(b => b.mixedEol) && fs.existsSync(stagedSaved)) {
+          // A crash after journal sync but before publication left the new saved baseline here.
+          const text = fs.readFileSync(stagedSaved, 'utf8');
+          promoteSaved(stagedSaved, saved);
+          sb.savedText = text; sb.savedHash = sha256(text);
+        } else if (disk && normalized !== undefined) {
+          const ops = mixedEndingOps(savedText, sb.text, disk.text, normalized, batches, savedBatch);
+          if (!ops) {
+            migrationError = 'disk and recovered edits cannot be safely reconciled';
+            sb.setDiskChanged('conflict');
+          } else {
+            // Keep the old offsets and base. A single durable batch commits the new version
+            // and its file format before the saved baseline is published.
+            if (!baseSnapshot) writeAtomic(snap, base);
+            writeAtomic(stagedSaved, disk.text);
+            const batch = { t: 'b', ver: sb.ver + 1, cid: null, seq: null, by: DISK_BY, ops, at: Date.now(), mixedEol: { disk: disk.disk } } as const;
+            await sb.journal.append(batch);
+            this.seq.applyBatch(sb, ops, DISK_BY, { replayAt: batch.at });
+            batches.push(batch); applied++;
+            promoteSaved(stagedSaved, saved);
+            sb.savedText = disk.text; sb.savedHash = sha256(disk.text);
+            if (!sb.modified) sb.savedVer = sb.ver;
+          }
+        }
+      } catch (err) { migrationError = err.code || err.message; }
+    }
+    restoreAnchors(sb, anchors, applied === batches.length ? batches : batches.slice(0, applied));
     sb.lastOpen = e?.lastOpen || Date.now();
     this.index.set(sb.indexEntry());
     if (bad) { sb.setReadOnly(`journal replay failed: ${bad}`); this.log.error('reload', { buf: id, error: bad }); return sb; }
-    if (file) this.markOutsideWriteRoots(sb);
+    if (migrationError) {
+      sb.setReadOnly(MIXED_MIGRATION + migrationError);
+      this.log.warn('reload', { buf: id, readOnly: sb.readOnly });
+      return sb;
+    }
+    if (file) { if (disk) this.setDiskReadOnly(sb, disk); this.markOutsideWriteRoots(sb); }
     /* The file may have changed while edwind was down. */
     if (file) { this.watcher.add(sb); this.watcher.check(sb); }
     this.log.info('reload', { buf: id, ver: sb.ver, batches: batches.length });
@@ -291,18 +406,20 @@ export class Buffers {
 
   /* ---------- creation ---------- */
   /* Make the Edwin buffer and the wrapper; the text is set directly (no batch). */
-  create({ id, jid, name, file, text, eol = 'lf', special = false }: CreateInit): SBuf {
+  create({ id, jid, name, file, text, fileState, special = false }: CreateInit): SBuf {
     const Ed = this.Ed;
     let ed = special ? Ed.getBuffer(name) : null;
     if (!ed) {
       const uniq = Ed.getBuffer(name) ? (globalThis as unknown as { L: Lisp }).L.call('generate-new-buffer-name', [name]) : name;
       ed = Ed.getBufferCreate(uniq);
       ed.file = file; ed.mode = Ed.modeFor(file ? path.basename(file) : name);
+      if (file) ed.fileFormat = (fileState ??= newFileState()).disk.format;
       Ed.withOrigin('disk', () => { ed.text = text; });
       ed.pt = 0; ed.modified = false; Ed.clearUndo(ed);
     }
     const sb = new SBuf(this, { id, jid, name: ed.name, file, ed });
-    sb.eol = eol; sb.special = special;
+    if (file) sb.setFileState(fileState ?? newFileState());
+    sb.special = special;
     if (this.moved.delete(id)) this.index.schedule();
     sb.savedText = text; sb.savedHash = sha256(text);
     this.byId.set(id, sb); this.byJid.set(jid, sb);
@@ -313,7 +430,7 @@ export class Buffers {
   startJournal(sb: SBuf): void {
     const jfile = jidPath(this.stateDir, sb.jid, '.jsonl');
     const text = sb.text, stamp = { at: Date.now(), by: null };
-    sb.journal = Journal.create(jfile, journalHeader({ jid: sb.jid, id: sb.id, name: sb.name, file: sb.file, mode: sb.ed.mode, baseVer: sb.ver, baseText: text, stamp }));
+    sb.journal = Journal.create(jfile, journalHeader({ jid: sb.jid, id: sb.id, name: sb.name, file: sb.file, fileState: sb.fileState, mode: sb.ed.mode, baseVer: sb.ver, baseText: text, stamp }));
     writeAtomic(jidPath(this.stateDir, sb.jid, '.snap'), text);
     sb.history.start(sb.ver, text, stamp);
     this.writeSaved(sb);
@@ -323,6 +440,7 @@ export class Buffers {
 
   /* Find or load the buffer for ID; CREATE makes a missing file buffer. Throws ProtoError. */
   resolve(id: string, create?: boolean, boundedBytes?: number): SBuf | Moved {
+    if (typeof id === 'string' && !id.startsWith('name:')) try { checkPathName(id); } catch (e) { throw new ProtoError(e.code, e.message); }
     const existing = this.byId.get(id);
     if (existing) return existing;
     /* A renamed file's old id names where it went, unless a file is at the old path again. */
@@ -375,23 +493,47 @@ export class Buffers {
     let r: TextFile;
     try {
       const agent = this.auth.agent;
-      r = boundedBytes === undefined ? (agent ? agent.readText(p.real) : readText(p.real))
-        : readRegularText(p.real, boundedBytes, agent && (fd => checkProtected(agent.exclusions, p.real, fd)));
+      r = agent ? agent.readText(p.real, { limit: boundedBytes }) : readText(p.real, { limit: boundedBytes });
     } catch (e) { if (e instanceof FileError || e instanceof PathError) throw new ProtoError(e.code, e.message); throw e; }
-    const nb = this.create({ id: canon, jid: randomId(), name: path.basename(p.real), file: p.real, text: r.text, eol: r.eol });
-    nb.disk = diskState(r.stat);
-    if (r.big) { nb.big = true; nb.readOnly = `file larger than ${BIG >> 20} MiB: read-only`; nb.ed.readOnly = true; }
-    else this.startJournal(nb);
+    const nb = this.create({ id: canon, jid: randomId(), name: path.basename(p.real), file: p.real, text: r.text, fileState: { disk: r.disk } });
+    nb.disk = r.disk.identity;
+    this.setDiskReadOnly(nb, r);
+    if (!nb.readOnly) this.startJournal(nb);
     this.watcher.add(nb);
     this.markOutsideWriteRoots(nb);
-    this.log.info('open', { buf: canon, bytes: r.bytes, eol: r.eol });
+    this.log.info('open', { buf: canon, bytes: r.bytes, eol: r.disk.format.eol, coding: r.disk.format.encoding });
     return nb;
   }
 
   private markOutsideWriteRoots(sb: SBuf): void {
     if (!sb.file || sb.readOnly) return;
     try { this.auth.checkWrite(sb.file); }
-    catch { sb.setReadOnly('outside the writable paths'); }
+    catch { sb.setReadOnly(OUTSIDE_WRITE_ROOTS); }
+  }
+  private setDiskReadOnly(sb: SBuf, r: TextFile): void {
+    const reason = r.disk.format.binary ? BINARY_READ_ONLY : false;
+    if (reason && (!sb.readOnly || sb.readOnly === OUTSIDE_WRITE_ROOTS || sb.readOnly === BINARY_READ_ONLY)) sb.setReadOnly(reason);
+    else if (!reason && sb.readOnly === BINARY_READ_ONLY) {
+      sb.setReadOnly(false);
+      this.markOutsideWriteRoots(sb);
+    }
+  }
+  readVisited(file: string, coding?: EdFileCoding, known?: DiskFormat): TextFile {
+    const p = this.auth.parseId(file);
+    if (p.kind !== 'file') throw new ProtoError('bad_request', `${file}: not a file`);
+    const real = this.auth.checkRead(p.real);
+    return this.auth.agent ? this.auth.agent.readText(real, { coding, known }) : readText(real, { coding, known });
+  }
+
+  private checkSavePath(sb: SBuf): string {
+    if (!sb.file) throw new ProtoError('bad_request', `${sb.id} visits no file`);
+    try {
+      this.auth.checkWrite(sb.file);
+      this.auth.agent?.checkNamed(sb.file);
+      const p = this.auth.parseId(sb.file);
+      if (p.kind !== 'file' || p.real !== sb.file) throw new Error('the file path changed; visit it again before saving');
+      return sb.file;
+    } catch (e) { throw new ProtoError('refused_path', e.message); }
   }
 
   checkHistoryWrite(sb: SBuf): void {
@@ -433,7 +575,7 @@ export class Buffers {
     sb.lastOpen = Date.now();
     if (since !== undefined && this.seq.inHistory(sb, since) && this.mayReplay(sb, since)) {
       this.seq.replay(client, sb, since);
-      if (sb.replayMeta) client.send({ t: 'meta', buf: sb.id, ...sb.meta() });
+      if (sb.file || sb.replayMeta) client.send({ t: 'meta', buf: sb.id, ...sb.meta() });
     } else {
       this.snapshot(client, sb, rid);
     }
@@ -472,69 +614,151 @@ export class Buffers {
   }
 
   /* ---------- save / revert (§8.3) ---------- */
-  async save(sb: SBuf): Promise<{ buf: string; ver: number; saved: true }> {
-    if (!sb.file) throw new ProtoError('bad_request', `${sb.id} visits no file`);
-    if (sb.big) throw new ProtoError('read_only', sb.readOnly as string);
-    try { this.auth.checkWrite(sb.file); this.auth.agent?.checkNamed(sb.file); } catch (e) { throw new ProtoError('refused_path', e.message); }
-    const text = sb.text, ver = sb.ver;
-    let r: ReturnType<typeof saveAtomic>;
-    try { r = saveAtomic(sb.file, text, { eol: sb.eol }); }
-    catch (e) { this.log.error('save', { buf: sb.id, error: e.code || e.message }); throw new ProtoError('refused_path', `save failed: ${e.code || e.message}`); }
-    sb.savedText = text; sb.savedHash = r.hash; sb.savedVer = ver; sb.disk = diskState(r.stat);
-    if (sb.diskChanged) sb.setDiskChanged(null);
-    this.writeSaved(sb);
-    this.log.info('save', { buf: sb.id, bytes: r.bytes, ver });
-    this.sendMeta(sb);
-    this.watcher.add(sb);
-    this.emit('saved', sb);
-    if (sb.journal) await this.compact(sb);
-    return { buf: sb.id, ver, saved: true };
+  private async recordFileState(sb: SBuf, state: FileState): Promise<void> {
+    const old = sb.fileState;
+    if (!sb.journal || (old && old.writeCoding === state.writeCoding && old.disk.coding === state.disk.coding
+      && old.disk.trailing === state.disk.trailing && sameFormat(old.disk.format, state.disk.format)
+      && (!state.disk.coding || sameDisk(old.disk.identity, state.disk.identity)))) return;
+    try { await sb.journal.append({ t: 'file-format', state }); }
+    catch (e) { throw new ProtoError('read_only', `file format journal write failed: ${e.code || e.message}`); }
   }
-  /* Reload the file as one batch by disk (R6.23). */
-  async revert(sb: SBuf): Promise<{ buf: string; ver: number; saved: true }> {
-    if (!sb.file) throw new ProtoError('bad_request', `${sb.id} visits no file`);
-    let r: TextFile;
-    try { r = this.auth.agent ? this.auth.agent.readText(sb.file) : readText(sb.file); } catch (e) { throw new ProtoError(e.code === 'no_buffer' ? 'no_buffer' : e.code, e.message); }
-    sb.disk = diskState(r.stat); sb.eol = r.eol;
-    await this.replaceText(sb, r.text, DISK_BY);
-    sb.savedText = r.text; sb.savedHash = sha256(r.text); sb.savedVer = sb.ver;
-    this.writeSaved(sb);
-    sb.setDiskChanged(null);
+  private updateFileState(sb: SBuf, state: FileState): void {
+    sb.setFileState(state);
+    this.index.set(sb.indexEntry());
     this.sendMeta(sb);
-    return { buf: sb.id, ver: sb.ver, saved: true };
   }
-  /* Make the text NEW as one sequenced batch by BY (a line-then-character diff, R8.12). */
-  async replaceText(sb: SBuf, newText: string, by: By): Promise<HistEntry | null> {
-    const ops = diffOps(sb.text, newText);
-    if (!ops.length) return null;
+  setFileCoding(sb: SBuf, coding: EdFileCoding): Promise<{ buf: string; fileFormat: EdFileFormat }> {
+    return sb.runFileOp(async () => {
+      this.checkSavePath(sb);
+      if (sb.readOnly) throw new ProtoError('read_only', sb.readOnly);
+      const disk = sb.fileState!.disk;
+      const format = globalThis.EdFileCodec.withCoding(disk.format, coding);
+      const state = { disk, writeCoding: sameFormat(disk.format, format) ? undefined : coding };
+      await this.recordFileState(sb, state);
+      this.updateFileState(sb, state);
+      return { buf: sb.id, fileFormat: sb.ed.fileFormat! };
+    });
+  }
+  save(sb: SBuf): Promise<{ buf: string; ver: number; saved: true }> {
+    return sb.runFileOp(async () => {
+      for (let pending; (pending = sb.history.entries.get(sb.ver)?.pending);) {
+        try { await pending; } catch { /* the sequencer rolls uncommitted edits back */ }
+      }
+      const file = this.checkSavePath(sb);
+      if (sb.readOnly && !sb.readOnly.startsWith('journal write failed:')) throw new ProtoError('read_only', sb.readOnly);
+      const text = sb.text, ver = sb.ver, format = sb.ed.fileFormat!;
+      const before = sb.fileState!.disk;
+      let r: ReturnType<typeof saveAtomic>;
+      try { r = saveAtomic(file, text, format, before); }
+      catch (e) { this.log.error('save', { buf: sb.id, error: e.code || e.message }); throw new ProtoError('refused_path', `save failed: ${e.code || e.message}`); }
+      const coding = format.encoding === 'latin-1' || (!format.bom && format.encoding.startsWith('utf-16')) ? format.encoding : undefined;
+      const state = { disk: { format, coding, trailing: r.trailing, identity: diskState(r.stat) } };
+      sb.savedText = text; sb.savedHash = r.hash; sb.savedVer = ver; sb.disk = state.disk.identity;
+      this.writeSaved(sb);
+      sb.setDiskChanged(null);
+      if (sb.journal?.failed) await this.compact(sb); // explicit save is the recovery path for a failed journal
+      await this.recordFileState(sb, state);
+      this.updateFileState(sb, state);
+      this.log.info('save', { buf: sb.id, bytes: r.bytes, ver });
+      this.watcher.add(sb);
+      this.emit('saved', sb);
+      if (sb.journal) await this.compact(sb);
+      return { buf: sb.id, ver, saved: true };
+    });
+  }
+  /* Reload the file as one batch by disk (R6.23). A coding override decodes the bytes again, never
+     transcodes the text in the buffer or writes the original. */
+  revert(sb: SBuf, coding?: EdFileCoding): Promise<{ buf: string; ver: number; saved: true }> {
+    return sb.runFileOp(async () => {
+      if (!sb.file) throw new ProtoError('bad_request', `${sb.id} visits no file`);
+      if (typeof sb.readOnly === 'string' && sb.readOnly.startsWith(MIXED_MIGRATION)) throw new ProtoError('read_only', sb.readOnly);
+      let r: TextFile;
+      try { r = this.readVisited(sb.file, coding, sb.fileState!.disk); }
+      catch (e) { throw new ProtoError(e.code || 'refused_path', e.message); }
+      await this.takeDisk(sb, r, r.text, sha256(r.text), undefined);
+      return { buf: sb.id, ver: sb.ver, saved: true };
+    });
+  }
+  /* Make text NEW as one sequenced batch by BY (a line-then-character diff, R8.12). */
+  async replaceText(sb: SBuf, newText: string, by: By, plain = false): Promise<HistEntry | null> {
+    const old = sb.text;
+    if (old === newText) return null;
+    const ops: Op[] = plain ? [[0, old, newText]] : diffOps(old, newText);
     const entry = this.seq.applyBatch(sb, ops, by);
     await this.seq.commit(sb, entry, null);
     return entry;
   }
 
   /* ---------- disk changes (R8.12–R8.14) ---------- */
-  diskChanged(sb: SBuf, text: string, eol: Eol, hash: string): void {
-    if (sb.readOnly && sb.readOnly !== 'outside the writable paths') return;
-    sb.eol = eol;
-    if (!sb.modified) {
-      this.replaceText(sb, text, DISK_BY).then(() => {
-        sb.savedText = text; sb.savedHash = hash; sb.savedVer = sb.ver; this.writeSaved(sb); sb.setDiskChanged(null); this.sendMeta(sb);
-        this.log.info('disk', { buf: sb.id, change: 'reverted', ver: sb.ver });
-      }).catch(e => this.log.error('disk', { buf: sb.id, error: e.message }));
-      return;
+  private async takeDisk(sb: SBuf, r: TextFile, text: string, hash: string, writeCoding: EdFileCoding | undefined): Promise<void> {
+    const state = { disk: r.disk, writeCoding };
+    const binary = r.disk.format.binary;
+    // On a binary transition, clients and indexing hooks must see the format before the new text.
+    const previous = sb.ed.fileFormat;
+    if (binary && !previous?.binary) { sb.ed.fileFormat = r.disk.format; this.setDiskReadOnly(sb, r); }
+    try {
+      const replace = this.replaceText(sb, text, DISK_BY, binary || previous?.binary);
+      await Promise.all([replace, this.recordFileState(sb, state)]);
+    } catch (e) {
+      if (binary && !previous?.binary) { sb.ed.fileFormat = previous; if (sb.readOnly === BINARY_READ_ONLY) { sb.setReadOnly(false); this.markOutsideWriteRoots(sb); } }
+      throw e;
     }
-    const m = merge3(sb.savedText, sb.text, text);
-    if (m.conflict) { sb.setDiskChanged('conflict'); this.log.info('disk', { buf: sb.id, change: 'conflict' }); return; }
-    this.replaceText(sb, m.text!, DISK_BY).then(() => {
-      sb.savedText = text; sb.savedHash = hash; this.writeSaved(sb); sb.setDiskChanged(null); this.sendMeta(sb);
+    sb.savedText = r.text; sb.savedHash = hash; sb.disk = r.disk.identity;
+    if (text === r.text) sb.savedVer = sb.ver;
+    this.setDiskReadOnly(sb, r);
+    this.updateFileState(sb, state);
+    if (!sb.journal && !sb.readOnly) this.startJournal(sb);
+    else if (sb.journal) this.writeSaved(sb);
+    sb.setDiskChanged(null);
+    this.emit('saved', sb);
+  }
+  diskChanged(sb: SBuf, r: TextFile): void {
+    sb.runFileOp(async () => {
+      if (!this.byJid.has(sb.jid) || !sameDisk(sb.disk, r.disk.identity)) return;
+      if (sb.readOnly && sb.readOnly !== OUTSIDE_WRITE_ROOTS && sb.readOnly !== BINARY_READ_ONLY) return;
+      const hash = sha256(r.text);
+      const pendingCoding = sb.fileState!.writeCoding;
+      if (hash === sb.savedHash && r.disk.format.binary === sb.ed.fileFormat?.binary) {
+        const state = { disk: r.disk, writeCoding: pendingCoding };
+        await this.recordFileState(sb, state);
+        this.setDiskReadOnly(sb, r);
+        this.updateFileState(sb, state);
+        return;
+      }
+      if (!sb.modified) {
+        await this.takeDisk(sb, r, r.text, hash, undefined);
+        this.log.info('disk', { buf: sb.id, change: 'reverted', ver: sb.ver });
+        return;
+      }
+      const m = r.disk.format.binary ? { conflict: true as const } : merge3(sb.savedText, sb.text, r.text);
+      if (m.conflict) { this.setDiskReadOnly(sb, r); sb.setDiskChanged('conflict'); this.log.info('disk', { buf: sb.id, change: 'conflict' }); return; }
+      await this.takeDisk(sb, r, m.text!, hash, pendingCoding);
       this.log.info('disk', { buf: sb.id, change: 'merged', ver: sb.ver });
     }).catch(e => this.log.error('disk', { buf: sb.id, error: e.message }));
+  }
+
+  /* Compare paths on edwind's machine without opening another editor buffer. */
+  fileAlias(name: string, id: string): boolean {
+    const file = this.live(id)?.file;
+    if (!file) return false;
+    try {
+      const p = this.auth.parseId(name);
+      if (p.kind === 'name') return false;
+      this.auth.checkRead(p.real);
+      this.auth.agent?.checkNamed(p.real);
+      if (p.real === file) return true;
+      const a = fs.statSync(p.real, { bigint: true }), b = fs.statSync(file, { bigint: true });
+      return a.isFile() && a.dev === b.dev && a.ino === b.ino;
+    } catch (e) {
+      if (e instanceof PathError || e.code === 'ENOENT' || e.code === 'ENOTDIR') return false;
+      throw e;
+    }
   }
 
   /* ---------- the board's file opener ---------- */
   /* The id a frame would open the file ID (any id form of R6.1) under, and whether edwind would edit it, without
      loading it: {buf, readOnly}, readOnly false or the reason a frame would show. Throws ProtoError as open does
-     (bad_id, refused_path, no_buffer, not_text), so the board keeps the list of what edwind refuses here. */
+     (bad_id, refused_path, no_buffer, bad_request), so the board keeps the list of what edwind refuses here. */
   visitInfo(id: string): VisitInfo {
     const live = this.live(id);
     if (live) return { buf: live.id, readOnly: live.readOnly || false };
@@ -546,13 +770,14 @@ export class Buffers {
     try { this.auth.checkRead(p.real); this.auth.agent?.checkNamed(p.real); } catch (e) { throw new ProtoError('refused_path', e.message); }
     let st: fs.Stats;
     try { st = fs.statSync(p.real); } catch (e) { throw new ProtoError('no_buffer', `no file ${p.real}`); }
-    if (!st.isFile()) throw new ProtoError('not_text', `${p.real}: not a regular file`);
+    if (!st.isFile()) throw new ProtoError('bad_request', `${p.real}: not a regular file`);
+    if (st.size > BIG) throw new ProtoError('refused_path', `${p.real}: file exceeds the ${BIG >> 20} MiB read limit`);
     const buf = this.auth.idOf(p.real);
     try { this.auth.checkWrite(p.real); } catch (e) { return { buf, readOnly: 'outside the writable paths' }; }
-    if (st.size > BIG) return { buf, readOnly: `file larger than ${BIG >> 20} MiB: read-only` };
-    try { if (this.auth.agent) this.auth.agent.readText(p.real); else readText(p.real); }
-    catch (e) { if (e instanceof FileError || e instanceof PathError) throw new ProtoError(e.code, e.message); throw e; }
-    return { buf, readOnly: false };
+    try {
+      const r = this.readVisited(p.real);
+      return { buf, readOnly: r.disk.format.binary ? BINARY_READ_ONLY : false };
+    } catch (e) { if (e instanceof FileError || e instanceof PathError) throw new ProtoError(e.code, e.message); throw e; }
   }
 
   /* ---------- rename (R4.49, R6.1, R8.1, R8.8, §7 moved) ---------- */
@@ -581,7 +806,7 @@ export class Buffers {
     /* A root, or a source, may be a symlink (notesDir linked into a synced folder, configDir linked by home-manager):
        both spellings of each are compared, so neither the link nor its target moves. */
     for (const root of [auth.notesDir, auth.stateDir, auth.configDir]) {
-      let r = root; try { r = fs.realpathSync.native(root); } catch (e) { /* not made yet */ }
+      let r = root; try { r = canonicalFilePath(root); } catch (e) { /* not made yet */ }
       if ([root, r].some(x => underConfigured(x, srcReal) || underConfigured(x, srcAbs))) throw new ProtoError('refused_path', `${srcReal}: holds edwind's directory ${root}`);
     }
     /* edwind's journals, snapshots and image log are its own: nothing moves out of, into or inside stateDir. */
@@ -675,8 +900,8 @@ export class Buffers {
 
   private async compactNow(sb: SBuf, job: CompactionJob): Promise<void> {
     const journal = sb.journal;
-    if (!journal || sb.big || !sb.history.available || (journal.failed && !job.recover)) return;
-    if (typeof sb.readOnly === 'string' && sb.readOnly.startsWith('journal replay failed:')) return;
+    if (!journal || !sb.history.available || (journal.failed && !job.recover)) return;
+    if (typeof sb.readOnly === 'string' && (sb.readOnly.startsWith('journal replay failed:') || sb.readOnly.startsWith(MIXED_MIGRATION))) return;
     const live = () => !this.stoppingCompaction && !journal.closed && sb.journal === journal && this.byJid.get(sb.jid) === sb;
     if (!live()) return;
     // No drain is needed: the retained base is durable and journal.bytes stops at a synced line
@@ -736,7 +961,7 @@ export class Buffers {
     for (const c of sb.clients) { c.send({ t: 'killed', buf: sb.id }); c.buffers.delete(sb); }
     sb.clients.clear();
     if (sb.autosave) clearTimeout(sb.autosave);
-    if (sb.journal) { sb.journal.close(); for (const ext of ['.jsonl', '.snap', SNAP_NEW, '.saved']) { try { fs.unlinkSync(jidPath(this.stateDir, sb.jid, ext)); } catch (e) { /* gone */ } } }
+    if (sb.journal) { sb.journal.close(); for (const ext of ['.jsonl', '.snap', SNAP_NEW, '.saved', MIXED_SAVED]) { try { fs.unlinkSync(jidPath(this.stateDir, sb.jid, ext)); } catch (e) { /* gone */ } } }
     this.byId.delete(sb.id); this.byJid.delete(sb.jid); this.index.delete(sb.jid);
     if (sb.serverEdit) { for (const w of sb.serverEdit.waiters) w(sb.serverEdit.saved ? 0 : 1); sb.serverEdit = null; }
     if (this.hooks.killed) this.hooks.killed(sb);
@@ -777,6 +1002,7 @@ export class Buffers {
     this.watcher.close();
     this.stoppingCompaction = true;
     for (const sb of this.all()) if (sb.autosave) { clearTimeout(sb.autosave); sb.autosave = null; }
+    await Promise.all(this.all().map(sb => sb.drainFileOps()));
     await this.compactionQueue;
     for (const sb of this.all()) if (sb.journal) { await sb.journal.drain(); sb.journal.close(); }
     this.index.write();

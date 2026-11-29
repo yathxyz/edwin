@@ -279,6 +279,7 @@ function schemeJob(x: SchemeValue): Job<SchemeValue> | RemoteJob {
   return x as Job<SchemeValue> | RemoteJob;
 }
 D('start-job', 'NAME THUNK [OWNER KIND]', 'Run THUNK in a Scheme worker. OWNER defaults to the current buffer; pass #f for the editor or a project root string. Report progress with thread-report: a fraction, a string or #(count total message).', ([name, fn, owner = E.current, kind = intern('work')]: SchemeValue[]) => {
+  if (globalThis.EdCursors?.replaying()) return signal('user-error', 'Use a single cursor or a command marked multiple-cursors once to start a job');
   const k = (kind as SchemeSym)?.name ?? String(kind);
   if (k !== 'work' && k !== 'network' && k !== 'ai' && k !== 'tangle') return signal('wrong-type-argument', 'expected a job kind', kind);
   const buffer = owner instanceof Ed.Buffer ? owner as EdBuffer : null;

@@ -85,17 +85,7 @@ globalThis.console = { log: log('info'), info: log('info'), warn: log('warn'), e
 /* ---------- text and randomness ---------- */
 class TextEncoder {
   get encoding() { return 'utf-8'; }
-  encode(s = '') {
-    const out: number[] = [];
-    for (const ch of String(s)) {
-      const c = ch.codePointAt(0)!;
-      if (c < 0x80) out.push(c);
-      else if (c < 0x800) out.push(0xc0 | c >> 6, 0x80 | c & 63);
-      else if (c < 0x10000) out.push(0xe0 | c >> 12, 0x80 | c >> 6 & 63, 0x80 | c & 63);
-      else out.push(0xf0 | c >> 18, 0x80 | c >> 12 & 63, 0x80 | c >> 6 & 63, 0x80 | c & 63);
-    }
-    return new Uint8Array(out);
-  }
+  encode(s = '') { return N.encodeUtf8(String(s)); }
 }
 globalThis.TextEncoder = TextEncoder;
 const hex = (n: number) => Math.floor(Math.random() * 16 ** n).toString(16).padStart(n, '0');

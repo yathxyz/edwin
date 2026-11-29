@@ -537,8 +537,10 @@ defTool('remember', 'Save one durable fact about the user or their preferences t
 
 /* Save a file and keep a visiting buffer in step. */
 function writeFile(name: string, content: string) {
-  Ed.Store.set(name, content);
-  const b = E.buffers.find(x => x.file === name);
+  const b = Ed.findLocalFile(name);
+  const format = b?.fileFormat ?? Ed.host.files?.readDisk?.(name) ?? undefined;
+  if (format?.binary) signal('user-error', 'Cannot replace a binary file with text');
+  Ed.Store.set(name, content, format);
   if (b) { const pt = b.pt; Ed.replaceText(b, 0, b.rope.length, content); b.pt = Math.min(pt, b.rope.length); b.modified = false; }
 }
 const today = () => new Date().toISOString().slice(0, 10);
@@ -789,7 +791,7 @@ CMD('gptel-resume', '', '', 'Continue a chat after its answer (used by gptel-sen
   b.pt = b.rope.length;
   Ed.insertText(b, (tail.endsWith('\n\n') ? '' : tail.endsWith('\n') ? '\n' : '\n\n') + '* ');
   b.pt = b.rope.length;
-  if (b.file) { Ed.Store.set(b.file, b.text); Ed.markSaved(b); }
+  if (b.file) { Ed.Store.set(b.file, b.text, b.fileFormat); Ed.markSaved(b); }
   if (b === cur() && !E.mini && E.evil && EC.stateOf(b) && EC.stateOf(b) !== 'insert') EC.enterInsert(b, 1, false);
   Ed.message(why!);
   return false;

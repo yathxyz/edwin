@@ -5,7 +5,8 @@
 // read. The line-then-character diff and the merge live here too.
 import fs from 'node:fs';
 import path from 'node:path';
-import { readText, sha256, diskState, sameDisk } from './files.mts';
+import { diskState, sameDisk } from './files.mts';
+import { decodePathName } from './paths.mts';
 import type { TextFile } from './files.mts';
 import type { Op } from './proto.mts';
 import type { Buffers, SBuf } from './buffers.mts';
@@ -140,7 +141,10 @@ export class Watcher {
     const dir = path.dirname(sb.file);
     if (this.dirs.has(dir)) return;
     try {
-      const w = fs.watch(dir, { persistent: false }, (ev, name) => { if (name) this.changed(path.join(dir, String(name))); else this.sweepAll(); });
+      const w = fs.watch(dir, { persistent: false, encoding: 'buffer' }, (ev, raw) => {
+        const name = raw && decodePathName(raw);
+        if (name) this.changed(path.join(dir, name)); else if (!raw) this.sweepAll();
+      });
       w.on('error', () => { w.close(); this.dirs.delete(dir); });
       this.dirs.set(dir, w);
     } catch (e) { this.log.warn('watch', { dir, error: e.code || e.message }); }
@@ -166,7 +170,7 @@ export class Watcher {
   sweepAll(): void { for (const sb of this.buffers.all()) if (sb.file) this.check(sb); }
   /* Compare the file with what edwind last saw and act (R8.12–R8.15). */
   check(sb: SBuf): void {
-    if (!sb.file || sb.big) return;
+    if (!sb.file) return;
     let st: fs.Stats | null = null;
     try { st = fs.statSync(sb.file); } catch (e) { if (e.code !== 'ENOENT') return; }
     if (!st) {
@@ -175,11 +179,9 @@ export class Watcher {
     }
     if (sameDisk(diskState(st), sb.disk)) { if (sb.diskChanged === 'deleted') sb.setDiskChanged(null); return; }
     let r: TextFile;
-    try { r = readText(sb.file); } catch (e) { this.log.warn('disk', { buf: sb.id, error: e.code }); return; }
-    sb.disk = diskState(r.stat);
+    try { r = this.buffers.readVisited(sb.file, undefined, sb.fileState?.disk); } catch (e) { this.log.warn('disk', { buf: sb.id, error: e.code }); return; }
+    sb.disk = r.disk.identity;
     if (sb.diskChanged === 'deleted') sb.setDiskChanged(null);
-    const hash = sha256(r.text);
-    if (hash === sb.savedHash) { sb.eol = r.eol; return; } // our own save, or no change in content (R8.15)
-    this.buffers.diskChanged(sb, r.text, r.eol, hash);
+    this.buffers.diskChanged(sb, r);
   }
 }

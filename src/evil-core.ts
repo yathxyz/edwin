@@ -128,14 +128,14 @@ D('evil-state-keymap', 'STATE', 'The global keymap of STATE.', ([s]: SchemeValue
 
 /* ---------- registers ---------- */
 function publishRegister(selection: EdClipboardSelection, entry: EdRegister) {
-  const clipboard = E.frame?.backend?.clipboard;
+  const clipboard = E.frame?.backend?.clipboard, primary = !globalThis.EdCursors?.secondary();
   if (selection === 'primary' && clipboard?.primary) {
     E.registers['*'] = entry;
-    clipboard.write('primary', entry.text);
+    if (primary) clipboard.write('primary', entry.text);
     return;
   }
   if (clipboard) E.registers['+'] = entry;
-  Ed.host.setClipboard(entry.text);
+  if (primary) Ed.host.setClipboard(entry.text);
 }
 function regKey(r: SchemeValue) { return r === null || L.absent(r) ? '"' : (chr(r) ?? String(r)); }
 function clipboardRegister(c: string) {
@@ -175,7 +175,7 @@ function storeYank(text: string, type: EdRegister['type'], r?: SchemeValue, isDe
     else E.registers['-'] = entry;
   } else E.registers['0'] = entry;
   E.registers['"'] = entry;
-  E.killRing.unshift(entry.text); if (E.killRing.length > 60) E.killRing.pop();
+  Ed.pushKill(entry.text);
   if (c === '"') publishRegister('clipboard', entry);
 }
 D('evil-get-register', 'REGISTER &optional NOERROR', 'Text stored in REGISTER (a character).', ([r, noerr]: SchemeValue[]) => {
@@ -187,7 +187,7 @@ D('evil-register-type', 'REGISTER', 'Type of the text in REGISTER: char, line or
 D('evil-set-register', 'REGISTER TEXT &optional TYPE', 'Store TEXT in REGISTER.', ([r, t, ty]: SchemeValue[]) => {
   const c = regKey(r); const e = { text: str(t), type: ty instanceof Sym ? ty.name : 'char' };
   E.registers[/[A-Z]/.test(c) ? c.toLowerCase() : clipboardRegister(c)] = e;
-  if (c === '"') E.killRing.unshift(e.text);
+  if (c === '"') Ed.pushKill(e.text);
   else if ((c === '+' || c === '*') && E.frame?.backend?.clipboard) publishRegister(c === '+' ? 'clipboard' : 'primary', e);
   return t;
 });
@@ -213,6 +213,7 @@ function withPutRegister(r: SchemeValue, readDefault: boolean, insert: (e: EdReg
     return insert(entry!);
   };
   const implicit = readDefault && L.absent(r);
+  if (implicit && globalThis.EdCursors?.replaying()) return apply(local);
   const clipboard = E.frame?.backend?.clipboard;
   if (!clipboard || (!implicit && c !== '+' && c !== '*')) return apply(local);
   return Ed.display.readClipboard(c === '*' && clipboard.primary ? 'primary' : 'clipboard', text => {
@@ -598,6 +599,14 @@ H.nativePaste = () => { if (E.mini) return true; const st = stateOf(E.current); 
 H.clampPoint = b => { const st = stateOf(b); if (st === 'normal' || st === 'motion' || st === 'visual') clampNormal(b); };
 H.canSelfInsert = b => { const st = stateOf(b); return st === null || st === 'insert' || st === 'replace' || st === 'emacs'; };
 H.inSession = b => { const st = stateOf(b); return st === 'insert' || st === 'replace'; };
+/* The Insert C-o return adjusts point at every cursor; state advances once
+   in postCommand, after all positions have been saved. */
+H.cursorPostPoint = (def, b) => {
+  if (E.oneShot !== 2 || stateOf(b) !== 'normal' || !E.ins) return false;
+  const end = eol(b.rope, b.pt);
+  if (def === intern('evil-end-of-line') || (b.pt === end - 1 && def === intern('evil-append'))) b.pt = end;
+  return true;
+};
 H.sexpEnd = b => { const st = stateOf(b); return (st === 'normal' || st === 'visual' || st === 'motion') && b.pt < b.rope.length && b.rope.at(b.pt) !== '\n' ? b.pt + 1 : b.pt; };
 function visualPrefix(v: EvilVisShape | null) {
   if (!v) return [];
@@ -640,11 +649,9 @@ H.postCommand = (def, b, failed) => {
   b._lastVer = b.ver;
   if (E.oneShot === 1) E.oneShot = 2;
   else if (E.oneShot === 2) {
-    E.oneShot = 0; const cb = E.current;
-    if (stateOf(cb) === 'normal' && E.ins) {
-      cb.evilState = 'insert'; E.echo = ECHO.insert;
-      if (def === intern('evil-end-of-line') || (cb.pt === eol(cb.rope, cb.pt) - 1 && def === intern('evil-append'))) cb.pt = eol(cb.rope, cb.pt);
-    }
+    const cb = E.current;
+    if (H.cursorPostPoint!(def, cb)) { cb.evilState = 'insert'; E.echo = ECHO.insert; }
+    E.oneShot = 0;
   }
   const cs = stateOf(E.current);
   if (E.dotCand && cs !== 'insert' && cs !== 'replace' && !E.oneShot) {

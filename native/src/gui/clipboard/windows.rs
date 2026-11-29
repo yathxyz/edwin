@@ -8,7 +8,7 @@ use windows_sys::Win32::System::{
     Memory::{GlobalLock, GlobalSize, GlobalUnlock},
 };
 
-pub(super) fn text() -> Option<Vec<u8>> {
+pub(super) fn text() -> Option<(Vec<u8>, bool)> {
     for attempt in 0..=5 {
         // SAFETY: this thread holds the clipboard only for `opened_text`, with no owner window.
         if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
@@ -21,7 +21,7 @@ pub(super) fn text() -> Option<Vec<u8>> {
     None
 }
 
-fn opened_text() -> Option<Vec<u8>> {
+fn opened_text() -> Option<(Vec<u8>, bool)> {
     const CF_UNICODETEXT: u32 = 13;
     // SAFETY: OpenClipboard succeeded on this thread. The returned memory remains OS-owned.
     let data = unsafe { GetClipboardData(CF_UNICODETEXT) };
@@ -36,11 +36,13 @@ fn opened_text() -> Option<Vec<u8>> {
     result
 }
 
-fn utf8(input: &[u16]) -> Option<Vec<u8>> {
+fn utf8(input: &[u16]) -> Option<(Vec<u8>, bool)> {
     let mut bytes = Vec::new();
+    let mut replaced = false;
     for ch in char::decode_utf16(input.iter().copied()) {
         let mut encoded = [0; 4];
-        append_bounded(&mut bytes, ch.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf8(&mut encoded).as_bytes()).ok()?;
+        let ch = ch.unwrap_or_else(|_| { replaced = true; char::REPLACEMENT_CHARACTER });
+        append_bounded(&mut bytes, ch.encode_utf8(&mut encoded).as_bytes()).ok()?;
     }
-    Some(bytes)
+    Some((bytes, replaced))
 }

@@ -1,7 +1,7 @@
-/* One invocation per operation. Requests are JSON in one shell-quoted argv word; stdin is raw
-   file text, stdout is one JSON header followed by raw text for read. No remote installation. */
+/* One invocation per operation. Requests are JSON in one shell-quoted argv word; file bodies
+   are raw bytes, separate from the ASCII JSON response header. No remote installation. */
 const edwinRemoteHelper = String.raw`
-import ctypes, errno, fcntl, json, os, re, secrets, select, shutil, signal, stat, sys, time
+import codecs, ctypes, errno, fcntl, json, os, re, secrets, select, shutil, signal, stat, sys, time
 from contextlib import contextmanager
 
 DIR = os.O_RDONLY | os.O_DIRECTORY
@@ -9,6 +9,7 @@ REG = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
 PREVIEW_BYTES = 64 * 1024
 PROJECT_LIMIT = 5000
 PROJECT_WORK = 50000
+GREP_FILE_BYTES = 64 << 20  # SSH read transport ceiling; leave larger files unsearched.
 
 def main_args():
     global request_id, op, path, args, length
@@ -82,18 +83,15 @@ def version(path, follow=True):
     with locate(path, follow) as entry:
         return entry.token(entry.info())
 
-def regular(path):
-    with locate(path) as entry:
-        return entry.regular()
-
 def preview(path):
     try:
         with locate(path) as target:
             st = target.info()
             if st is None or not stat.S_ISREG(st.st_mode):
-                return None
+                return None, False
             # Unbuffered reads keep even read-ahead within the excerpt limit.
             with target.regular(buffering=0) as f:
+                capped = os.fstat(f.fileno()).st_size > PREVIEW_BYTES
                 data = memoryview(bytearray(PREVIEW_BYTES))
                 size = 0
                 while size < PREVIEW_BYTES:
@@ -102,31 +100,46 @@ def preview(path):
                         break
                     size += count
     except (OSError, ValueError):
-        return None
-    try:
-        text = str(data[:size], 'utf-8')
-    except UnicodeDecodeError as e:
-        if size != PREVIEW_BYTES or e.reason != 'unexpected end of data':
-            return None
-        # Keep the valid prefix when the byte cap cuts a character short.
-        text = str(data[:e.start], 'utf-8')
-    if '\0' in text:
-        return None
-    if text.startswith('\ufeff'):
-        text = text[1:]
-    if '\r\n' in text and not re.search(r'(?<!\r)\n', text):
-        text = text.replace('\r\n', '\n')
-    return text
+        return None, False
+    return data[:size], capped
 
-def entry(path, name):
-    st = os.lstat(path)
+def listed_entry(ent, fd):
+    st = ent.stat(follow_symlinks=False)
     mode = st.st_mode
-    e = dict(name=name, size=st.st_size, mtime=st.st_mtime * 1000, mode=mode & 0o7777)
+    e = dict(name=ent.name, size=st.st_size, mtime=st.st_mtime * 1000, mode=mode & 0o7777)
     if stat.S_ISLNK(mode):
-        e.update(kind='link', target=os.readlink(path), dir=os.path.isdir(path))
+        e.update(kind='link', target=os.readlink(ent.name, dir_fd=fd), dir=ent.is_dir())
     else:
         e['kind'] = 'dir' if stat.S_ISDIR(mode) else 'file' if stat.S_ISREG(mode) else 'other'
     return e
+
+def directory_identity(fd):
+    st = os.fstat(fd)
+    return f'{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}'
+
+def remove_at(fd, name, recursive):
+    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(name, dir_fd=fd)
+        return True
+    if recursive:
+        child = os.open(name, DIR | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            if inode(os.fstat(child)) != inode(st):
+                raise ValueError('Directory entry changed during deletion')
+            for item in os.listdir(child):
+                remove_at(child, item, True)
+            if inode(os.stat(name, dir_fd=fd, follow_symlinks=False)) != inode(st):
+                raise ValueError('Directory entry changed during deletion')
+        finally:
+            os.close(child)
+    try:
+        os.rmdir(name, dir_fd=fd)
+    except OSError as e:
+        if not recursive and e.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            return False
+        raise
+    return True
 
 def empty_dir(fd):
     for name in os.listdir(fd):
@@ -171,6 +184,9 @@ def access_metadata(fd):
         return {key: os.getxattr(fd, key) for key in os.listxattr(fd)
                 if key.startswith(('system.', 'security.', 'trusted.'))}
     except (AttributeError, OSError) as e:
+        # A filesystem without extended attributes has no ACLs or security attributes to keep.
+        if isinstance(e, OSError) and e.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            return {}
         raise ValueError('Cannot verify SSH file ACLs or security attributes: ' + str(e)) from e
 
 def preserve_access(src, dst, original):
@@ -302,6 +318,78 @@ def copy_private(src, dst):
             preserve_access(original.fileno(), payload.fileno(), os.fstat(original.fileno()))
             os.fsync(payload.fileno())
 
+def binary_magic(data):
+    # Keep in sync with src/file-codec.ts; both use test/fixtures/file-codec.json.
+    if data.startswith((b'\x89PNG', b'\xff\xd8\xff', b'\x7fELF', b'MZ\x90\0',
+                        b'\xfe\xed\xfa\xce', b'\xfe\xed\xfa\xcf', b'\xcf\xfa\xed\xfe',
+                        b'PK\x03\x04', b'\x1f\x8b\x08')):
+        return True
+    if (data.startswith((b'GIF87a', b'GIF89a')) and len(data) >= 14
+            and any(data[6:8]) and any(data[8:10])):
+        block = 13 + (6 << (data[10] & 7) if data[10] & 0x80 else 0)
+        if block < len(data):
+            if block > 13 and data[block] == 0x3b and block == len(data) - 1:
+                return True
+            if data[block] == 0x21 and block + 1 < len(data) and data[block + 1] in (0x01, 0xf9, 0xfe, 0xff):
+                return True
+            if data[block] == 0x2c and block + 10 < len(data):
+                packed = data[block + 9]
+                lzw = block + 10 + (6 << (packed & 7) if packed & 0x80 else 0)
+                if lzw < len(data) and 2 <= data[lzw] <= 8:
+                    return True
+    if not data.startswith(b'%PDF-') or not re.match(rb'%PDF-[0-9]\.[0-9][\r\n]', data):
+        return False
+    return bool(re.search(rb'[\r\n][ \t]*[0-9]+[ \t]+[0-9]+[ \t]+obj\b', data[:1024])
+                or re.search(rb'[\r\n]startxref[\r\n]+[0-9]+[\r\n]+%%EOF[ \t\r\n\f]*$', data[-1024:]))
+
+def search_text(data):
+    # Mirror automatic disk decoding (not an explicit buffer coding override).
+    if binary_magic(data):
+        return None
+    if data.startswith(b'\xff\xfe'):
+        coding, bom = 'utf-16-le', 2
+    elif data.startswith(b'\xfe\xff'):
+        coding, bom = 'utf-16-be', 2
+    else:
+        if b'\0' in data:
+            return None
+        coding, bom = 'utf-8', 3 if data.startswith(b'\xef\xbb\xbf') else 0
+    try:
+        text = codecs.decode(memoryview(data)[bom:], coding)
+    except UnicodeDecodeError:
+        if bom == 2 and b'\0' in data:
+            return None
+        text = data.decode('latin-1')
+    if '\0' in text:
+        return None
+    if '\r\n' in text and not re.search(r'(?<!\r)\n', text):
+        text = text.replace('\r\n', '\n')
+    return text
+
+def grep_file(full, rx):
+    with locate(full) as entry, entry.regular(buffering=0) as f:
+        size = os.fstat(f.fileno()).st_size
+        if size > GREP_FILE_BYTES:
+            return
+        data = f.read(size + 1)
+        if data is None or len(data) != size:  # Skip unstable lengths rather than searching partial content.
+            return
+    text = search_text(data)
+    del data
+    if text is None:
+        return
+    start, line = 0, 1
+    while start < len(text):
+        end = text.find('\n', start)
+        if end < 0:
+            end = len(text)
+        excerpt = text[start:end]
+        m = rx.search(excerpt)
+        if m:
+            col = m.start() if excerpt.isascii() else len(excerpt[:m.start()].encode('utf-16-le')) // 2
+            yield dict(name=full, line=line, col=col, text=excerpt[:200])
+        start, line = end + 1, line + 1
+
 def grep(path, pattern):
     try:
         rx = re.compile(pattern, re.I if pattern == pattern.lower() else 0)
@@ -315,17 +403,10 @@ def grep(path, pattern):
                 continue
             full = os.path.join(root, name)
             try:
-                with regular(full) as f:
-                    if b'\0' in f.peek(8192)[:8192]:
-                        continue
-                    for line, raw in enumerate(f, 1):
-                        text = raw.decode('utf-8', 'replace').rstrip('\r\n')
-                        m = rx.search(text)
-                        if m:
-                            col = len(text[:m.start()].encode('utf-16-le')) // 2
-                            rows.append(dict(name=full, line=line, col=col, text=text[:200]))
-                            if len(rows) == 5000:
-                                return rows
+                for hit in grep_file(full, rx):
+                    rows.append(hit)
+                    if len(rows) == 5000:
+                        return rows
             except (OSError, ValueError):
                 continue
     return rows
@@ -345,7 +426,7 @@ def project_files(path):
                     break
                 entries_left -= 1
                 name = e.name
-                if name.startswith('.') or re.search(r'[\udc80-\udcff]', name):
+                if name.startswith('.'):
                     continue
                 try:
                     if e.is_dir(follow_symlinks=False):
@@ -448,27 +529,36 @@ def main():
                 if version(path) != before:
                     raise ValueError('Remote file changed while being read; try again')
     elif op == 'preview':
-        reply(preview(path))
+        data, capped = preview(path)
+        reply(dict(size=len(data) if data is not None else 0, capped=capped, found=data is not None))
+        if data is not None:
+            sys.stdout.buffer.write(data)
     elif op == 'stat':
         try:
             with locate(path) as target:
                 st = target.info()
-                reply(dict(token=target.token(st), dir=st is not None and stat.S_ISDIR(st.st_mode)))
+                reply(dict(token=target.token(st), dir=st is not None and stat.S_ISDIR(st.st_mode),
+                           identity=json.dumps(inode(st)) if st is not None else None))
         except FileNotFoundError:
             reply(dict(token=None, dir=False))
     elif op == 'list':
-        rows = []
-        truncated = False
-        with os.scandir(path) as listing:
-            for e in listing:
-                if len(rows) == 10000:
-                    truncated = True
-                    break
-                try:
-                    rows.append(entry(e.path, e.name))
-                except FileNotFoundError:
-                    pass
-        reply(dict(entries=rows, truncated=truncated))
+        real = os.path.realpath(path)
+        fd = os.open(real, DIR | os.O_NOFOLLOW)
+        try:
+            rows = []
+            truncated = False
+            with os.scandir(fd) as listing:
+                for e in listing:
+                    if len(rows) == 10000:
+                        truncated = True
+                        break
+                    try:
+                        rows.append(listed_entry(e, fd))
+                    except FileNotFoundError:
+                        pass
+            reply(dict(dir=real, entries=rows, identity=directory_identity(fd), truncated=truncated))
+        finally:
+            os.close(fd)
     elif op == 'write':
         reply(replace(path, *args))
     elif op == 'auto-save':
@@ -486,6 +576,24 @@ def main():
                 os.unlink(target.name, dir_fd=target.fd)
                 os.fsync(target.fd)
         reply(True)
+    elif op == 'remove-at':
+        expected, name, recursive = args
+        if not name or name in ('.', '..') or os.path.basename(name) != name:
+            raise ValueError('Expected one directory entry name')
+        changed = 'Listed directory changed; refresh Dired before deleting'
+        try:
+            fd = os.open(path, DIR | os.O_NOFOLLOW)
+        except OSError as e:
+            if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise ValueError(changed) from e
+            raise
+        try:
+            if directory_identity(fd) != expected:
+                raise ValueError(changed)
+            deleted = remove_at(fd, name, recursive)
+            reply(dict(deleted=deleted, identity=directory_identity(fd) if deleted else expected))
+        finally:
+            os.close(fd)
     elif op == 'remove':
         if os.path.islink(path) or not os.path.isdir(path):
             try:

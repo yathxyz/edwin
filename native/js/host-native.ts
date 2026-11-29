@@ -19,7 +19,11 @@ let HOME = '/', CWD = '/', CONFIG_DIR = '/', STATE_DIR = '/';
 const slashes = (p: string) => windows ? p.replace(/\\/g, '/') : p;
 const VOLUME = /^(?:[a-z]:\/|\/\/[^/]+\/[^/]+\/?)/i;
 const join = (a: string, b: string) => (b.startsWith('/') || (windows && VOLUME.test(b)) ? b : (a.endsWith('/') ? a : a + '/') + b);
-const dirname = (p: string) => { const i = p.lastIndexOf('/'); return i <= 0 ? '/' : p.slice(0, i); };
+const dirname = (p: string) => {
+  const volume = windows ? VOLUME.exec(p)?.[0] : undefined, i = p.lastIndexOf('/');
+  if (volume && i < volume.length) return join(volume, '');
+  return i <= 0 ? '/' : p.slice(0, i);
+};
 /* An absolute path without empty, . and .. segments (as the shell's cd does, not following links). */
 function normalize(p: string) {
   const root = (windows && VOLUME.exec(p)?.[0]) || '/';
@@ -28,7 +32,7 @@ function normalize(p: string) {
     if (seg === '' || seg === '.') continue;
     if (seg === '..') out.pop(); else out.push(seg);
   }
-  return (out.length && !root.endsWith('/') ? root + '/' : root) + out.join('/');
+  return (root.endsWith('/') ? root : root + '/') + out.join('/');
 }
 /* A file name as the user gave it to an absolute path: ~ is the home directory, others are under CWD. So
    foo, ./foo and bar/../foo are one file. */
@@ -39,58 +43,86 @@ function resolve(name: string) {
   return normalize(join(CWD, n));
 }
 /* The file's true name, every symbolic link resolved: two names for one file have the same true name. */
-const truename = (name: string) => { const p = resolve(name); return N.realpath(p) || p; };
+function truename(name: string) {
+  const p = resolve(name), real = N.realpath(p);
+  if (!real) return p;
+  if (!windows) return real;
+  const s = slashes(real).replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\/(?=[a-z]:\/)/i, '');
+  return normalize(s);
+}
 function readDirs() {
   HOME = slashes(env('HOME') || (windows && env('USERPROFILE')) || '/');
   CWD = slashes(N.cwd());
+  if (windows) { HOME = normalize(HOME); CWD = normalize(CWD); }
   CONFIG_DIR = join(slashes(env('XDG_CONFIG_HOME') || join(HOME, '.config')), 'edwin');
   STATE_DIR = join(slashes(env('XDG_STATE_HOME') || join(HOME, '.local/state')), 'edwin');
 }
 readDirs();
 
-/* ---------- files: line ends and the byte order mark are kept per file ---------- */
-const shapes = new Map<string, { crlf: boolean; bom: boolean }>();   // absolute path -> { crlf, bom }
-function normalizeFileText(p: string, t: string | null) {
-  if (t === null) return null;
-  const bom = t.charCodeAt(0) === 0xfeff;
-  if (bom) t = t.slice(1);
-  const crlf = t.includes('\r\n') && !/(^|[^\r])\n/.test(t);
-  if (crlf) t = t.replace(/\r\n/g, '\n');
-  shapes.set(p, { crlf, bom });
-  return t;
+/* Buffer-local file format is set by the editor; other callers read and write plain text. */
+function readDisk(name: string, coding?: EdFileCoding, known?: EdReadCoding) {
+  if (!coding && !known) {
+    const bytes = N.readFileBytes(resolve(name));
+    return bytes === null ? null : EdFileCodec.decode(bytes);
+  }
+  const snapshot = N.readFileBytes(resolve(name), true);
+  if (snapshot === null) return null;
+  const [bytes, revision] = snapshot;
+  return { ...EdFileCodec.decode(bytes, coding ?? (known?.revision === revision ? known.coding : undefined)), revision };
 }
-function read(name: string) {
-  const p = resolve(name);
-  return normalizeFileText(p, N.readFile(p));
+function readRegularDisk(name: string, maxBytes: number) {
+  const bytes = N.readRegularFileBytes(resolve(name), maxBytes);
+  return bytes === null ? null : { ...EdFileCodec.decode(bytes), bytes: bytes.length };
 }
-function readRegular(name: string, maxBytes: number) {
-  const p = resolve(name);
-  return normalizeFileText(p, N.readRegularFile(p, maxBytes));
-}
+const read = (name: string) => readDisk(name)?.text ?? null;
 function fileIo<T>(queue: (resolve: (value: T) => void, reject: (error: Error) => void) => number, register?: EdRegisterCancel) {
   const { promise, resolve, reject } = Promise.withResolvers<T>();
   const id = queue(resolve, reject);
   register?.(() => { N.cancelFileIo(id); reject(new Error('File I/O cancelled')); });
   return promise;
 }
-function readForVisit(name: string, register: EdRegisterCancel) {
-  const path = resolve(name), rope = new globalThis.Rope();
-  return fileIo<EdLocalFileSnapshot | null>((done, fail) => N.visitFile(path, (chunk, shape, error) => {
-    if (error !== null) return fail(new Error(error));
-    if (chunk === null) return done(null);
-    rope.append(chunk);
-    // Only save the on-disk shape when this snapshot actually becomes the visiting buffer.
-    if (shape !== null) done({ rope, keepShape: () => shapes.set(path, { bom: !!(shape & 1), crlf: !!(shape & 2) }) });
-  }), register);
+type VisitInput = { bytes: Uint8Array; coding?: EdFileCoding };
+type DecodedVisit = { chunks: string[]; newlines: number[]; length: number; format: EdFileFormat };
+let visitWorkerInstalled = false;
+function installFileVisitWorker() {
+  if (visitWorkerInstalled) return;
+  const installFileCodec = EdFileCodec.install;
+  EdPool.define('decode-native-file', function ({ bytes, coding }: VisitInput): DecodedVisit {
+    if (!globalThis.EdFileCodec) installFileCodec();
+    const { text, ...format } = globalThis.EdFileCodec.decode(bytes, coding);
+    const rope = new globalThis.Rope(text);
+    return { chunks: rope.ch, newlines: rope.nl, length: rope.len, format };
+  }, [installFileCodec]);
+  visitWorkerInstalled = true;
 }
-function write(name: string, text: string) {
-  const p = resolve(name), sh = shapes.get(p) || { crlf: false, bom: false };
-  let t = String(text);
-  if (sh.crlf) t = t.replace(/\n/g, '\r\n');
-  if (sh.bom) t = '﻿' + t;
-  N.writeFile(p, t);
+async function readForVisit(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | null> {
+  const path = resolve(name);
+  const snapshot = await fileIo<{ bytes: Uint8Array; revision: string } | null>((done, fail) => N.visitFile(path, (bytes, revision, error) => {
+    if (error !== null) return fail(new Error(error));
+    done(bytes === null ? null : { bytes, revision: revision! });
+  }), register);
+  if (!snapshot) return null;
+  const { bytes, revision } = snapshot;
+  const selected = coding ?? (known?.revision === revision ? known?.coding : undefined);
+  if (bytes.length < 256 * 1024 || !EdPool.ok) {
+    const { text, ...format } = EdFileCodec.decode(bytes, selected);
+    return { rope: new globalThis.Rope(text), format, revision };
+  }
+  installFileVisitWorker();
+  const work = EdPool.run<DecodedVisit>('decode-native-file', { bytes, coding: selected }, {
+    priority: 'ui', transfer: [bytes.buffer], timeout: EdPool.JOB_LIMIT,
+  });
+  register(() => work.cancel?.({ hard: true }));
+  const { chunks, newlines, length, format } = await work;
+  const rope = new globalThis.Rope();
+  rope.ch = chunks; rope.nl = newlines; rope.len = length; rope.flat = null;
+  return { rope, format, revision };
+}
+function write(name: string, text: string, format?: EdFileFormat) {
+  N.writeFile(resolve(name), format ? EdFileCodec.encode(text, format) : text);
   listCache = null;
 }
+const relativeLabel = (path: string) => path === '~' || path.startsWith('~/') ? './' + path : path;
 /* The files completion offers: those under CWD, breadth first, without hidden and build directories, at
    most LIST_MAX of them; listed again when asked after LIST_TTL. */
 const LIST_MAX = 5000, LIST_TTL = 3000, SKIP = new Set(['node_modules', 'target', 'result', '__pycache__', 'dist', 'build']);
@@ -107,7 +139,7 @@ function list() {
     for (const [name, dir] of ents) {
       if (name.startsWith('.')) continue;
       const r = rel ? rel + '/' + name : name;
-      if (dir) { if (!SKIP.has(name)) queue.push(r); } else if (out.length < LIST_MAX) out.push(r);
+      if (dir) { if (!SKIP.has(name)) queue.push(r); } else if (out.length < LIST_MAX) out.push(relativeLabel(r));
     }
   }
   listCache = out; listAt = now;
@@ -116,23 +148,22 @@ function list() {
 /* How a path is shown and offered: relative under CWD, ~/... under the home directory, else absolute. */
 function label(p: string) {
   const a = String(p);
-  if (a.startsWith(CWD === '/' ? '/' : CWD + '/')) return a.slice(CWD === '/' ? 1 : CWD.length + 1);
+  if (a.startsWith(CWD === '/' ? '/' : CWD + '/')) return relativeLabel(a.slice(CWD === '/' ? 1 : CWD.length + 1));
   if (HOME !== '/' && a.startsWith(HOME + '/')) return '~/' + a.slice(HOME.length + 1);
   return a;
 }
-/* A renamed file keeps its line ends and byte order mark: the shapes move with the path, also those under a
-   renamed directory. */
 function rename(src: string, dst: string) {
   N.rename(src, dst);
-  for (const [p, sh] of [...shapes]) if (p === src || p.startsWith(src + '/')) { shapes.delete(p); shapes.set(dst + p.slice(src.length), sh); }
   listCache = null;
 }
 const files: EdHostFiles = {
-  read, readRegular, write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
+  read, readDisk, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
+  write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
+  sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),
   readForVisit,
   async preview(name, register) {
-    const text = await fileIo<string | null>(done => N.previewFile(resolve(name), done), register);
-    return text?.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n') ?? null;
+    const p = resolve(name), bytes = await fileIo<Uint8Array | null>(done => N.previewFile(p, done), register);
+    return bytes ? EdFileCodec.preview(bytes, bytes.length === 65536 && (N.stat(p)?.size ?? 0) > bytes.length) : null;
   },
   projectFiles(root, publish, register) {
     return fileIo<void>((done, fail) => N.inventoryFiles(root === null ? CWD : resolve(root), root === null, (names, count) => {
@@ -144,9 +175,13 @@ const files: EdHostFiles = {
     }), register);
   },
   tree: {
-    entry: p => N.lstat(p), names: dir => N.readDir(dir).map(e => e[0]), rename,
+    windows, entry: p => N.lstat(p), names: dir => N.readDir(dir).map(e => e[0]), list: dir => N.treeList(dir), rename,
     copy: (src, dst) => { N.copyTree(src, dst); listCache = null; },
-    rmdir: (p, recursive) => { N.removeDir(p, recursive); listCache = null; },
+    removeAt: (dir, identity, name, recursive) => {
+      const result = N.treeRemove(dir, identity, name, recursive);
+      if (result.deleted) listCache = null;
+      return result;
+    },
     mkdir: p => N.mkdirs(p, 0o777),
   },
 };
@@ -239,11 +274,12 @@ function makeWorkerSource(source: string): EdPoolThread | null {
   return id === null ? null : thread;
 }
 
+let warnedProgramEncoding = false;
 /* The Rust worker owns the process and deadline. Poll from the existing desktop event loop so an
    awaited program does not block timers, redisplay, or input. */
 function runProgram(program: string, args: string[], input: string | number | null, timeoutMs: number,
   onOutput?: (stdout: string, stderr: string) => void,
-  onCancel?: (cancel: () => void) => void, sshGeneration?: number): Promise<EdProgramResult> {
+  onCancel?: (cancel: () => void) => void, sshGeneration?: number, rawStdout = false): Promise<EdProgramResult> {
   const { promise, resolve } = Promise.withResolvers<EdProgramResult>();
   let id: number;
   try { id = sshGeneration === undefined ? N.programStart(program, args, input, timeoutMs) : N.programStart(program, args, input, timeoutMs, sshGeneration); }
@@ -252,7 +288,7 @@ function runProgram(program: string, args: string[], input: string | number | nu
   const stdoutChunks: string[] | undefined = sshGeneration === undefined ? undefined : [];
   let stdoutBytes = 0;
   const poll = () => {
-    const update = N.programPoll(id);
+    const update = N.programPoll(id, rawStdout);
     if (update) {
       if (stdoutChunks) {
         if (update.stdout) stdoutChunks.push(update.stdout);
@@ -260,6 +296,10 @@ function runProgram(program: string, args: string[], input: string | number | nu
       } else stdout += update.stdout;
       stderr += update.stderr;
       stdoutInvalidUtf8 ||= update.stdoutInvalidUtf8 === true;
+      if (!warnedProgramEncoding && ((sshGeneration === undefined && update.stdoutInvalidUtf8) || update.stderrInvalidUtf8)) {
+        warnedProgramEncoding = true;
+        globalThis.Ed.message('Subprocess output contained malformed UTF-8; replaced invalid bytes');
+      }
       if (onOutput && (update.stdout || update.stderr)) {
         try { onOutput(update.stdout, update.stderr); } catch (e) { console.error(e); }
       }
@@ -278,7 +318,7 @@ function runProgram(program: string, args: string[], input: string | number | nu
 /* Per evaluator, not shared with another V8 context or with edwind. The snapshot's map starts empty. */
 function moduleLoader(suffix: string): EdHostModules {
   const states = new Map<string, 'loading' | 'loaded' | 'failed'>();
-  return { suffix, load(name) {
+  return { suffix, installedDir: name => N.moduleInstalledDir(name), load(name) {
     if (name.startsWith('edwin:scm/')) return false;  // the virtual directory of shipped Scheme sources
     const S = globalThis.Scheme;
     const error = (message: string) => new S.SchemeError('module-error', message);
@@ -400,7 +440,7 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     get loadPath() { return [join(CONFIG_DIR, 'lisp')]; },
     /* The program has started: its directories, its storage file. */
     init() {
-      readDirs(); shapes.clear(); listCache = null;
+      readDirs(); listCache = null;
       globalThis.EdPool.setSize(N.workerCount());
       // SSH edwind supplies Scheme init and image entries; they must not launch programs on this machine.
       if (!N.edwind()?.[0].startsWith('ssh://')) this.runProgram = runProgram;
@@ -413,7 +453,7 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
 }
 
 globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname,
-  runSsh: (dest, port, command, input, generation, output, cancel, keepInput) =>
-    runProgram(dest, keepInput ? [port, command, 'keep-stdin'] : [port, command], input, 120_000, output, cancel, generation),
+  runSsh: (dest, port, command, input, generation, output, cancel, keepInput, rawStdout) =>
+    runProgram(dest, keepInput ? [port, command, 'keep-stdin'] : [port, command], input, 120_000, output, cancel, generation, rawStdout),
   get HOME() { return HOME; }, get CWD() { return CWD; } };
 })();
