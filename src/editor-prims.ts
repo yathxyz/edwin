@@ -807,9 +807,13 @@ function writeTo(b: EdBuffer, given: string) {
   if (Ed.hooks.wrote) Ed.hooks.wrote(b, name);
   Ed.message(ok ? `Wrote ${fileLabel(name)}` : `Wrote ${name} (kept for this session only: browser storage is unavailable)`);
 }
-CMD('save-buffer', async () => (cur().file || cur().brainNote ? [] : [await Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list())]),
+CMD('save-buffer', async () => (cur().file || cur().brainNote || cur().brainBodySave ? [] : [await Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list())]),
   '&optional FILENAME', 'Save the current buffer. A buffer without a save target asks for a file name.', ([n]) => {
     const b = cur();
+    if (b.brainBodySave) {
+      if (n !== undefined) signal('user-error', 'A Brain body cannot be saved as a file');
+      return b.brainBodySave();
+    }
     if (b.brainNote) {
       if (n !== undefined) signal('user-error', 'A brain note cannot be saved as a file');
       return Brain.saveNote(b);
@@ -820,6 +824,7 @@ CMD('save-buffer', async () => (cur().file || cur().brainNote ? [] : [await Ed.r
   });
 CMD('write-file', 'FWrite file: ', 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
   const b = cur();
+  if (b.brainBodySave) signal('user-error', 'A Brain body cannot be saved as a file');
   if (b.brainNote) signal('user-error', 'A brain note cannot be saved as a file');
   writeTo(b, str(n));
   if (!Ed.getBuffer(n as string) && !b.name.startsWith('*')) b.name = n as string; b.mode = Ed.modeFor(n as string) === 'fundamental-mode' ? b.mode : Ed.modeFor(n as string); return false;

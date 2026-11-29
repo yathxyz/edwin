@@ -12,13 +12,6 @@
    in a side window that follows point. The agenda is a read-only buffer in brain-agenda-mode, a line a task;
    in legacy mode it follows edwind's task feed. A new task is written
    in a Markdown buffer of its own, its fields in the front matter (brain-task-capture). */
-(function () {
-'use strict';
-const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, EC = globalThis.EvilCore;
-const { intern, signal, CMD } = L;
-const cur = () => E.current;
-const { bol, eol, lineNoB, lineStartB } = Ed;
-
 /* A row of brain-titles: ALIAS is the alias that matched when the title did not, ORG_ID the node's Org id when
    it has one, PATH the file of a note under the notes root. */
 interface BrainRow { id: string; kind: string; title: string; alias: string | null; tags: string[]; org_id: string | null; path: string | null }
@@ -29,6 +22,31 @@ interface BrainNode {
   identifiers: { scheme: string; value: string }[]; links: BrainLink[];
 }
 interface BrainReply { value?: unknown; error?: { condition: string; report: string; currentBody?: string }; legacy?: boolean }
+/* A task as brain answers it: its node with NUMBER (task:N) and who made it. On a row of the agenda WHY says
+   which date put it there, and on an overdue one DAY is that date's day. */
+interface BrainTask {
+  id: string; title: string; tags: string[]; trust: string; revision: number; number: number | null; props: Record<string, unknown>;
+  body?: unknown; created_by_title?: unknown; why?: string; day?: string;
+}
+
+interface BrainStatusApi {
+  enabled(): boolean;
+  request(cmd: string, fields: Record<string, unknown>, ref?: string): Promise<unknown>;
+  identity(): Promise<unknown>;
+  node(ref: string): Promise<BrainNode>;
+  showLinks(name: string, title: string, links: BrainLink[]): EdBuffer;
+  tasksOf(value: unknown): BrainTask[];
+  oneLine(value: string): string;
+  namedTags(): string[];
+  replacedText(value: unknown): string;
+}
+
+(function () {
+'use strict';
+const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, EC = globalThis.EvilCore;
+const { intern, signal, CMD } = L;
+const cur = () => E.current;
+const { bol, eol, lineNoB, lineStartB } = Ed;
 
 /* ---------- asking ---------- */
 const attached = () => !!(Ed.sync && Ed.sync.started);
@@ -84,7 +102,7 @@ if (Ed.host.kind === 'native') L.D('%brain-auth', 'COMMAND', 'Run a Brain authen
   }
   if (login) b.saving = true;
   try {
-    const result = await L.call('%brain-run', [L.listOf(who ? ['--json', name] : [name]), false, output, false]);
+    const result = who ? await whoami() : await L.call('%brain-run', [L.listOf([name]), false, output, false]);
     const r: BrainReply = who ? jsonReply(result, name) : { error: diagnostic(L.S.vec(result), name) };
     if (r.error) {
       if (login) append('\n' + r.error.report + '\n');
@@ -98,6 +116,8 @@ if (Ed.host.kind === 'native') L.D('%brain-auth', 'COMMAND', 'Run a Brain authen
   } finally { if (login) b.saving = false; }
   return false;
 });
+
+const whoami = () => L.call('%brain-run', [L.listOf(['--json', 'whoami']), false, false, false]);
 
 async function cliReply(cmd: string, ref: unknown, fields: unknown, onCancel?: (cancel: () => void) => void): Promise<BrainReply> {
   try {
@@ -173,8 +193,8 @@ function named(rows: BrainRow[], text: string) {
 }
 const titled = async (text: string, kind?: string) => named(await titles(text, kind), text);
 /* The node REF: brain's id of it, or scheme:value (org-id:ID). */
-async function node(ref: string): Promise<BrainNode> {
-  const v = await ask('brain-node', ref);
+async function node(ref: string, fetch = ask): Promise<BrainNode> {
+  const v = await fetch('brain-node', ref);
   if (!isObj(v) || typeof v.id !== 'string' || typeof v.title !== 'string') signal('user-error', 'brain answered with something that is not a node');
   const n = v as unknown as BrainNode;
   return { ...n, identifiers: Array.isArray(n.identifiers) ? n.identifiers.filter(isObj) : [], links: linksOf(n) };
@@ -331,11 +351,13 @@ async function saveNote(b: EdBuffer): Promise<false> {
 }
 
 /* Open REF as its file, a held note, or a read-only record. */
-async function open(ref: string): Promise<EdBuffer | false> {
+async function open(ref: string, active?: () => boolean): Promise<EdBuffer | false> {
   const n = await node(ref), src = n.kind === 'note' && n.props && Array.isArray(n.props.sources) ? n.props.sources[0] : null;
+  if (active && !active()) return false;
   if (typeof src === 'string' && src) {
     /* A visit would recreate a missing projection. Check on the same host that will visit the file. */
     const at = attached() ? await legacyReply('fs-stat', { path: src }) : null;
+    if (active && !active()) return false;
     const exists = at ? isObj(at.value) && !!at.value.entry : Ed.host.files?.exists(src);
     if (!exists) signal('user-error', `brain has the note "${oneLine(n.title)}" in ${src}, and that file is not there${at?.error ? ` (${at.error.report})` : ''}`);
     const b = await Org.visitNote(src);
@@ -452,12 +474,6 @@ CMD('brain-follow', '', '', 'Open the link at point, or the first link of the li
 });
 
 /* ---------- tasks ---------- */
-/* A task as brain answers it: its node with NUMBER (task:N) and who made it. On a row of the agenda WHY says
-   which date put it there, and on an overdue one DAY is that date's day. */
-interface BrainTask {
-  id: string; title: string; tags: string[]; trust: string; revision: number; number: number | null; props: Record<string, unknown>;
-  body?: unknown; created_by_title?: unknown; why?: string; day?: string;
-}
 /* A line of the agenda: its text, the spans of it that have a face (start, end, face) and the task it shows. */
 interface AgendaLine { text: string; spans: [number, number, number][]; task?: BrainTask }
 type AgendaView = 'week' | 'list';
@@ -1012,5 +1028,22 @@ for (const n of ['brain-new-note', 'brain-node-find', 'brain-node-insert', 'brai
   'brain-task-state', 'brain-task-done', 'brain-task-schedule', 'brain-task-due', 'brain-task-priority', 'brain-task-title', 'brain-task-tag', 'brain-task-add',
   'brain-task-capture', 'brain-task-edit', 'brain-capture-finalize', 'brain-capture-kill', 'brain-capture-state', 'brain-capture-priority', 'brain-capture-schedule', 'brain-capture-due', 'brain-capture-tags']) L.put(intern(n), 'evil-repeat', intern('abort'));
 
-globalThis.Brain = { open, noteTitled, saveNote };
+globalThis.Brain = {
+  open, noteTitled, saveNote,
+  status: {
+    enabled: useCli,
+    async request(cmd, fields, ref) {
+      return replyValue(cmd === 'brain-note-set' ? await setCliNote(ref, fields) : await cliReply(cmd, ref, fields));
+    },
+    async identity() { return replyValue(jsonReply(await whoami(), 'whoami')); },
+    node: ref => node(ref, async (cmd, id) => replyValue(await cliReply(cmd, id, null))),
+    showLinks(name, title, links) {
+      const b = Ed.getBufferCreate(name);
+      show(b, [`#+title: ${oneLine(title)}`, '', ...linkLines(links)].join('\n') + '\n', null);
+      b.pt = 0;
+      return b;
+    },
+    tasksOf, oneLine, namedTags, replacedText,
+  },
+};
 })();
