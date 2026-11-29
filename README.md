@@ -26,7 +26,38 @@ nix flake check -L          # the suites below, the type check (edwin-typecheck)
 See [performance measurements](docs/performance.md) for the private text, redisplay, startup and replication benchmarks, baseline distributions and trade-offs.
 See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revisioned edits, and multicore benchmarks.
 
-Native desktop Edwin can load trusted C and Rust modules at runtime. See [native modules](docs/modules.md).
+Standalone desktop Edwin installs modules by name: `M-x module-install RET edwin-example RET` or
+`edwin --module-install edwin-example`. Review the URL, version and SHA-256 before approving. Modules run
+with your rights. For fetched metadata, the index over HTTPS is the trust root: a compromised index can
+authorize different code. The hash checks agreement with the index, not safety. See [modules](docs/modules.md)
+for updates, removal, index configuration and loading hand-placed C, Rust or Scheme modules.
+
+## Multiple cursors
+
+The same keys work in Emacs and Evil. The solid cursor is the main one; the mode line counts
+the cursors in that window. Other windows on the same buffer have separate cursors.
+
+| Key | Action |
+| --- | --- |
+| `C-c m n` / `C-c m p` | Add a cursor on the next / previous line at the same column |
+| `C-c m f` / `C-c m b` | Select the next / previous occurrence of the word or active selection |
+| `C-c m a` | Select every occurrence |
+| `C-c m s` | Skip the current occurrence and select the next |
+| `C-c m l` | Add a cursor on each line of the active region |
+| `Alt`+left-click | Add or remove a secondary cursor at the clicked position |
+| `C-g` or Evil Normal `Esc` | Keep just the main cursor |
+
+Editing commands run at each cursor. Kills and unnamed Vim register contents are kept per
+cursor, so yanking puts each cursor's own text back. One undo reverts the whole edit and restores
+the cursor set. In Evil, occurrence selections open characterwise Visual state, and insert
+sessions and `.` repeat work across the set.
+Each cursor computes its edit against the same text. Overlapping deletions remove their union;
+nonrectangular unions of Visual blocks keep their individual rectangles so no extra text is selected.
+
+Scheme: `(cursors)` returns `(point mark active main)` entries, main first, with one-based
+positions. Use `(add-cursor point [mark])`, `(remove-cursor point)`, or `(for-each-cursor thunk)`.
+A custom command that acts on the editor rather than at point can set its `multiple-cursors`
+procedure property to the symbol `once`.
 
 ## Tabs and saved layouts
 

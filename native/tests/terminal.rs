@@ -828,6 +828,27 @@ fn non_utf8_argv_cwd_symlink_and_dired_paths_round_trip() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn multicursor_save_preserves_encoding_and_filename_bytes() {
+    let d = workdir("mc-coding");
+    let name = OsStr::from_bytes(b"mc-\xff.txt");
+    let similar = d.join("mc-�.txt");
+    std::fs::write(d.join(name), b"caf\xe9\r\nth\xe9\r\n").unwrap();
+    std::fs::write(&similar, "different file\n").unwrap();
+
+    let mut t = Pty::spawn_os(&d, OsStr::new(BIN), [name], &[]);
+    t.ready().take();
+    t.resize(132, 24);
+    t.keys("\x03mn"); // C-c m n
+    let draw = draw_containing(&mut t, b"2 cursors");
+    assert!(draw.contains("latin-1"));
+    t.keys("iX").esc().keys(":wq\r");
+    assert_eq!(t.exit(), 0, "{:?}", tail(&t.out));
+    assert_eq!(std::fs::read(d.join(name)).unwrap(), b"Xcaf\xe9\r\nXth\xe9\r\n");
+    assert_eq!(read(similar), "different file\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn edwinclient_can_attach_through_a_non_utf8_socket_option() {
     let d = workdir("raw-socket");
     let socket = d.join(OsStr::from_bytes(b"edit-\xff.sock"));
@@ -1001,6 +1022,259 @@ fn help_version_and_bad_options_need_no_terminal() {
     }
 }
 
+fn module_update_fixture(dir: &Path, source: &str) -> PathBuf {
+    let data = dir.join("data");
+    let root = data.join("edwin/managed-modules");
+    let module = root.join("sample");
+    let installed = module.join("versions/2.0.0");
+    std::fs::create_dir_all(installed.join("payload")).unwrap();
+    std::fs::write(installed.join("payload/sample.scm"), "(provide 'sample)\n").unwrap();
+    let entry = serde_json::json!({
+        "description": "A module approval fixture",
+        "source": "https://downloads.example.test/previous.scm",
+        "version": "2.0.0",
+        "sha256": "a".repeat(64),
+    });
+    std::fs::write(
+        installed.join("record.json"),
+        serde_json::json!({"entry": entry, "index": null}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(module.join("current"), "2.0.0").unwrap();
+    // This is an old-format refreshed index, with no stored fetch date.
+    std::fs::write(
+        root.join("index.json"),
+        serde_json::json!({
+            "sample": {
+                "description": "A module approval fixture",
+                "source": source,
+                "version": "1.0.0",
+                "sha256": "b".repeat(64),
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    data
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn module_configuration_and_managed_paths_preserve_encoding() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let work = workdir("module-byte-paths");
+    let home = work.join(OsStr::from_bytes(b"home-\xff"));
+    let config = home.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    let indexes = r#"["https://extra.example.test/index.json"]"#;
+    std::fs::write(config.join("module-indexes.json"), utf16_bom(indexes, true)).unwrap();
+    let curl = work.join("curl");
+    std::fs::write(&curl, r#"#!/bin/sh
+case "$*" in
+  *" --url https://extra.example.test/index.json") ;;
+  *) exit 1 ;;
+esac
+printf '%s' '{"sample":{"description":"Extra index fixture","source":"https://downloads.example.test/sample.scm","version":"1.0.0","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}'
+"#).unwrap();
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let o = std::process::Command::new(BIN)
+        .args(["--module-install", "sample"])
+        .current_dir(&home)
+        .env_clear()
+        .env("PATH", &work)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(contains(&o.stderr, b"Index URL: \"https://extra.example.test/index.json\""), "{}", tail(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "Installation cancelled.");
+
+    let data = module_update_fixture(&home, "https://downloads.example.test/sample.scm");
+    let local = home.join(".local");
+    std::fs::create_dir(&local).unwrap();
+    std::fs::rename(data, local.join("share")).unwrap();
+    let payload = local.join("share/edwin/managed-modules/sample/versions/2.0.0/payload/sample.scm");
+    std::fs::write(payload, b"(define (sample-message) \"loaded managed caf\xe9\")\n(provide 'sample)\n").unwrap();
+    std::fs::write(home.join("base.txt"), "initial text\n").unwrap();
+    let mut t = Pty::spawn(&home, &["base.txt"], &[]);
+    t.ready().wait_for(0, b"initial text");
+    let from = t.out.len();
+    t.keys("\x1b:(begin (require 'sample) (sample-message))\r");
+    t.wait_for(from, "loaded managed café".as_bytes());
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn module_cli_reads_data_only_config_without_executing_init() {
+    let d = workdir("module-cli-config");
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    let sentinel = d.join("init-ran");
+    std::fs::write(
+        config.join("init.scm"),
+        format!("(write-region #f #f {sentinel:?})\n(error \"module CLI executed init.scm\")\n"),
+    )
+    .unwrap();
+    let data = module_update_fixture(&d, "https://downloads.example.test/sample.scm");
+    let run = |args: &[&str]| {
+        std::process::Command::new(BIN)
+            .args(args)
+            .current_dir(&d)
+            .env_clear()
+            .env("HOME", &d)
+            .env("XDG_CONFIG_HOME", d.join("config"))
+            .env("XDG_DATA_HOME", &data)
+            .env("TZ", "EST5")
+            .output()
+            .unwrap()
+    };
+
+    let update = ["--module-update", "sample", "1.0.0"];
+    // With no config and stdin closed, get a plan and then decline rather than running init.
+    let out = run(&update);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("New version: \"1.0.0\""), "{err}");
+    assert!(err.contains("Index provenance: refreshed (fetch date unavailable)"), "{err}");
+    assert!(err.contains("Approve?"), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Update cancelled.");
+    assert!(!sentinel.exists(), "module management executed init.scm");
+
+    let indexes = config.join("module-indexes.json");
+    for (text, expected) in [
+        ("[\"https://extra.example.test/index.json\",]".to_owned(), "JSON"),
+        ("{\"urls\":[]}".to_owned(), "at most eight URL strings"),
+        ("[null]".to_owned(), "at most eight URL strings"),
+        ("[\"\", \"\", \"\", \"\", \"\", \"\", \"\", \"\", \"\"]".to_owned(), "at most eight URL strings"),
+        (format!("[{}]", " ".repeat(128 * 1024)), "bytes"),
+    ] {
+        std::fs::write(&indexes, text).unwrap();
+        let out = run(&update);
+        assert_eq!(out.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("module-indexes.json") && err.contains(expected), "{err}");
+        assert!(!err.contains("Approve?"), "{err}");
+    }
+
+    std::fs::write(indexes, "[\"https://extra.example.test/index.json\"]").unwrap();
+    let out = run(&update);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(contains(&out.stderr, b"Approve?"), "{}", tail(&out.stderr));
+
+    let root = data.join("edwin/managed-modules");
+    let index: serde_json::Value = serde_json::from_str(&read(root.join("index.json"))).unwrap();
+    std::fs::write(
+        root.join("official.json"),
+        serde_json::json!({"index": index, "reserved": ["sample"], "fetched_at": 1704067200u64}).to_string(),
+    )
+    .unwrap();
+    let out = run(&update);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(err.contains("Index provenance: refreshed (fetched 2024-01-01 UTC)"), "{err}");
+    assert!(err.contains("Index URL: \"https://raw.githubusercontent.com/"), "{err}");
+    assert!(err.contains("Approve?"), "{err}");
+
+    let out = run(&["--module-update", "sample", "1.0.1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(contains(&out.stderr, b"1.0.1"), "{}", tail(&out.stderr));
+    assert!(!contains(&out.stderr, b"Approve?"), "{}", tail(&out.stderr));
+    assert!(!sentinel.exists(), "module management executed init.scm");
+}
+
+#[test]
+fn module_cli_displays_bad_remote_index_fields_as_literal_text() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = workdir("module-error-escaping");
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("module-indexes.json"), r#"["https://extra.example.test/index.json"]"#)
+        .unwrap();
+    let curl = d.join("curl");
+    std::fs::write(&curl, r#"#!/bin/sh
+case " $* " in
+  *" --max-redirs 0 "*) ;;
+  *) exit 1 ;;
+esac
+printf '%s' '{"sample":{"\u001b[2J\u009b\u202e":true}}'
+"#).unwrap();
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let o = std::process::Command::new(BIN)
+        .args(["--module-install", "sample"])
+        .current_dir(&d)
+        .env_clear()
+        .env("PATH", &d)
+        .env("HOME", &d)
+        .env("XDG_CONFIG_HOME", d.join("config"))
+        .env("XDG_DATA_HOME", d.join("data"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr.contains(r"\u001b[2J\u009b\u202e"), "{stderr:?}");
+    assert!(!stderr.contains(['\u{001b}', '\u{009b}', '\u{202e}']), "{stderr:?}");
+    assert!(!stderr.contains("Approve?"), "{stderr:?}");
+}
+
+#[test]
+fn module_approval_shows_provenance_and_pages_through_a_long_url() {
+    let d = workdir("module-approval");
+    let source = format!(
+        "https://downloads.example.test:8443/{}/approval-tail.scm",
+        "a".repeat(1510)
+    );
+    let data = module_update_fixture(&d, &source);
+    std::fs::write(d.join("base.txt"), "previous buffer\n").unwrap();
+    let mut t = Pty::spawn(
+        &d,
+        &["base.txt"],
+        &[("XDG_DATA_HOME", data.to_str().unwrap())],
+    );
+    t.ready();
+    let from = t.out.len();
+    t.resize(72, 10);
+    t.wait_for(from, b"\x1b[?2026l");
+
+    let from = t.out.len();
+    t.keys("\x1bxmodule-update\r");
+    t.wait_for(from, b"Module to update:");
+    let from = t.out.len();
+    t.keys("sample\r");
+    t.wait_for(from, b"Version (empty for newest):");
+    let from = t.out.len();
+    t.keys("1.0.0\r");
+    t.wait_for(from, b"Approve this operation?");
+    let provenance = b"Index provenance: refreshed (fetch date unavailable)";
+    let authority = b"Source authority: \"downloads.example.test:8443\"";
+    assert!(contains(&t.out[from..], provenance), "{}", tail(&t.out));
+    assert!(contains(&t.out[from..], authority), "{}", tail(&t.out));
+    assert!(contains(&t.out[from..], b"Index authority: \"raw.githubusercontent.com\""));
+    assert!(!contains(&t.out[from..], b"approval-tail.scm"));
+
+    let from = t.out.len();
+    for _ in 0..8 {
+        t.keys("\x1b[6~");
+    }
+    t.wait_for(from, b"approval-tail.scm");
+    t.wait_for(from, b"raw.githubusercontent.com/yathxyz");
+
+    let from = t.out.len();
+    for _ in 0..8 {
+        t.keys("\x1b[5~");
+    }
+    t.wait_for(from, provenance);
+    t.wait_for(from, authority);
+    let from = t.out.len();
+    t.keys("no\r");
+    t.wait_for(from, b"Update cancelled.");
+    t.wait_for(from, b"previous buffer");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+}
+
 fn terminal_loss_rescues_changes(name: &str, sig: Option<libc::c_int>, code: i32) {
     let d = workdir(name);
     std::fs::write(d.join("r.txt"), "r\n").unwrap();
@@ -1074,6 +1348,92 @@ fn terminal_events_clipboard_mouse_paste_resize() {
         text.starts_with("alpha beta\ng") && text.contains("PASTE") && text.ends_with("delta\n"),
         "{text:?}"
     );
+}
+
+// The encoder writes each changed ASCII row as CUP followed by SGR runs. Read the
+// styles of those cells, ignoring the hardware cursor's final CUP.
+fn terminal_row_faces(screen: &str, row: usize) -> Vec<&str> {
+    let marker = format!("\x1b[{row};1H\x1b[0;");
+    let start = screen
+        .rfind(&marker)
+        .unwrap_or_else(|| panic!("row {row} not painted: {:?}", tail(screen.as_bytes())))
+        + marker.len()
+        - "0;".len();
+    screen[start..]
+        .split("\x1b[")
+        .map_while(|run| {
+            let (face, text) = run.split_once('m')?;
+            face.bytes()
+                .all(|c| c.is_ascii_digit() || c == b';')
+                .then_some((face, text))
+        })
+        .flat_map(|(face, text)| text.chars().map(move |_| face))
+        .collect()
+}
+
+fn draw_containing(t: &mut Pty, needle: &[u8]) -> String {
+    t.wait_for(0, needle);
+    let at = t.out.windows(needle.len()).rposition(|b| b == needle).unwrap();
+    t.wait_for(at, b"\x1b[?2026l");
+    String::from_utf8_lossy(&t.take()).into_owned()
+}
+
+#[test]
+fn multiple_cursors_render_and_edit_in_the_terminal() {
+    let d = workdir("multiple-cursors");
+    std::fs::write(d.join("mc.txt"), "alpha beta\ngamma delta\nalpha omega\n").unwrap();
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("init.scm"), "(set! display-line-numbers #f)").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "mc.txt"], &[("COLORTERM", "truecolor")]);
+    let before = String::from_utf8_lossy(&t.ready().take()).into_owned();
+    let main = "\x1b[1;1H\x1b[?25h";
+    assert!(before.contains(main));
+    let row2 = terminal_row_faces(&before, 2);
+    let row3 = terminal_row_faces(&before, 3);
+
+    t.keys("\x03mn"); // C-c m n
+    let added = draw_containing(&mut t, b"2 cursors");
+    assert!(added.contains(main), "the hardware cursor stays on the main point");
+    let added2 = terminal_row_faces(&added, 2);
+    assert_ne!(added2[0], row2[0], "secondary cursor paints its cell");
+    assert_eq!(added2[1], row2[1], "the cell beside it is unchanged");
+
+    let alt_click = "\x1b[<8;3;3M\x1b[<8;3;3m"; // Alt+left button, column 3, row 3
+    t.keys(alt_click);
+    let clicked = draw_containing(&mut t, b"3 cursors");
+    assert!(clicked.contains(main), "Alt+click does not move the main point");
+    let clicked3 = terminal_row_faces(&clicked, 3);
+    assert_ne!(clicked3[2], row3[2], "Alt+click paints the clicked cell");
+    assert_eq!(clicked3[3], row3[3]);
+    t.keys(alt_click);
+    let unclicked = draw_containing(&mut t, b"2 cursors");
+    assert_eq!(terminal_row_faces(&unclicked, 3), row3);
+
+    t.keys("\x07"); // C-g
+    let cleared = draw_containing(&mut t, b"\x1b[2;1H\x1b[0;");
+    assert!(!cleared.contains(" cursors"));
+    assert_eq!(terminal_row_faces(&cleared, 2), row2);
+
+    t.keys("\x03mf"); // C-c m f selects the two occurrences of "alpha"
+    let selected = draw_containing(&mut t, b"2 cursors");
+    assert!(selected.contains("\x1b[1;5H\x1b[?25h"));
+    let selected_main = terminal_row_faces(&selected, 1);
+    let selected_other = terminal_row_faces(&selected, 3);
+    assert_ne!(selected_main[1], terminal_row_faces(&before, 1)[1]);
+    assert_ne!(selected_other[1], row3[1]);
+    assert_eq!(selected_main[1], selected_other[1], "both use the region face");
+    assert_ne!(selected_other[4], selected_other[1], "secondary caret on the region");
+    assert_eq!(selected_other[6], row3[6], "outside the selection");
+
+    t.keys("cX").esc();
+    assert!(draw_containing(&mut t, b"NORMAL").contains("2 cursors"));
+    t.esc(); // Normal-state ESC collapses the cursors.
+    let escaped = draw_containing(&mut t, b"\x1b[3;1H\x1b[0;");
+    assert!(!escaped.contains(" cursors"));
+    t.keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(d.join("mc.txt")), "X beta\ngamma delta\nX omega\n");
 }
 
 #[test]
@@ -1967,12 +2327,14 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
     );
     t.ready();
     t.pump(500);
-    t.keys("Gotyped in the terminal").esc().keys(":w\r");
+    // Use an unambiguous Escape key sequence. With a bare ESC, a descheduled
+    // client can read it together with the colon and interpret them as Meta-:.
+    t.keys("Gotyped in the terminal\x1b[27u:w\r");
     t.pump(500);
-    t.keys(":e local.txt\r").keys("Aedited").esc().keys(":w\r");
+    t.keys(":e local.txt\r").keys("Aedited\x1b[27u:w\r");
     t.pump(300);
     // :wq on the note: edwind's save answers later, and the quit still goes through once it has.
-    t.keys(":b a.md\r").keys("Goand quit").esc().keys(":wq\r");
+    t.keys(":b a.md\r").keys("Goand quit\x1b[27u:wq\r");
     assert_eq!(t.exit(), 0);
     t.assert_final_leave(1);
     assert_eq!(read(d.join("local.txt")), "localedited\n");
@@ -1982,7 +2344,7 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
     let mut t = Pty::spawn_program(&d, &c, &["--socket", &socket, "./notes-link/b.md"], &[]);
     t.ready();
     t.pump(500);
-    t.keys("Gonot written").esc();
+    t.keys("Gonot written\x1b[27u");
     t.pump(300);
     std::fs::remove_file(&b).unwrap();
     std::fs::create_dir(&b).unwrap();
