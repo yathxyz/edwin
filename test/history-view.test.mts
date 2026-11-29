@@ -109,8 +109,8 @@ test('quitting while a preview is loading discards its late reply', async t => {
   assert.equal(p.text, ''); assert.equal(source.text, 'Live');
 });
 
-test('a shared undo-tree checkout is a normal OT edit, not a daemon-journal restore', async () => {
-  const file = path.join(dir.dirs.notes, 'history-shared.txt'); fs.writeFileSync(file, 'remote');
+test('a shared undo-tree checkout is a normal OT edit, not a daemon-journal restore', { timeout: 15000 }, async () => {
+  const file = 'history-shared.txt'; fs.writeFileSync(path.join(dir.dirs.notes, file), 'remote');
   const source = use(await Ed.sync.open(file));
   await type('A-local'); await keys('ESC');
   await until(() => !source.inflight && !source.queue.length, 'shared edit acknowledgement');
@@ -125,8 +125,8 @@ test('a shared undo-tree checkout is a normal OT edit, not a daemon-journal rest
   assert.equal(source.text, 'remote'); assert.equal(E.current, source);
 });
 
-test('journal steps, shows the author and opening diff, accepts relative time, and refuses a racing restore', async t => {
-  const file = path.join(dir.dirs.notes, 'history-journal.txt'); fs.writeFileSync(file, 'zero\n');
+test('journal steps, shows the author and opening diff, accepts relative time, and refuses a racing restore', { timeout: 15000 }, async t => {
+  const file = 'history-journal.txt'; fs.writeFileSync(path.join(dir.dirs.notes, file), 'zero\n');
   const writer = new EditClient(dir.cfg.socket, { device: 'history-other-writer' });
   await writer.connect(); t.after(() => writer.close());
   await writer.hello();
