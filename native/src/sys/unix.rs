@@ -146,9 +146,10 @@ pub fn same_dir(p: &Path) -> bool {
     }
 }
 
+/// Watch file contents and identity, not metadata-only changes such as a Dired rename.
 pub fn file_stamp(p: &Path) -> Option<String> {
     let m = std::fs::metadata(p).ok()?;
-    m.is_file().then(|| revision(&m))
+    m.is_file().then(|| format!("{}:{}:{}:{}:{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
 }
 
 pub fn same_file(a: &Path, b: &Path) -> bool {
