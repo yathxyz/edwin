@@ -107,7 +107,8 @@
 (define-command (inspect-expression value)
   "Evaluate a Scheme expression and inspect its value."
   (interactive (if (and (bound? '%image-server?) (%image-server?))
-                   "XInspect expression: " "xInspect expression: ")) (:where 'server)
+                   "XInspect expression: " "xInspect expression: "))
+  (:where 'server)
   (if (and (bound? '%image-server?) (%image-server?))
       (inspect value)
       (%inspect-eval-local value)))

@@ -650,7 +650,7 @@ CMD('backward-up-list', '^p', '&optional N', 'Move backward out of N levels of p
 /* The list motions, as Emacs's scan-lists moves: each step from where the last one left point, a negative N the
    other way; a step with nowhere to go signals scan-error and leaves point after the steps made. */
 function listMotion(n: number, fwd: (t: EdText, cls: ArrayLike<number>, p: number) => number | null, back: (t: EdText, cls: ArrayLike<number>, p: number) => number | null) {
-  const b = cur(), cls = bufLex(b);
+  const b = cur(), cls = Ed.lexOf(b)!;
   for (let k = 0; k < Math.abs(n); k++) {
     const p = (n > 0 ? fwd : back)(b.rope, cls, b.pt);
     if (p === null) signal('scan-error', 'Containing expression ends prematurely');
@@ -673,7 +673,7 @@ const defunEnd = (t: EdText, cls: ArrayLike<number>, s: number) => {
   return e === null ? null : t.charAt(e) === '\n' ? e + 1 : e;
 };
 CMD('beginning-of-defun', '^p', '&optional N', 'Move back to the start of the top-level form around point, or of the one before when point is at one (C-M-a); N times; a negative N moves forward to the start of the next one, or to the end.', ([n]) => {
-  const b = cur(), cls = bufLex(b), t = b.rope, count = optNum(n, 1);
+  const b = cur(), cls = Ed.lexOf(b)!, t = b.rope, count = optNum(n, 1);
   for (let k = 0; k < Math.abs(count); k++) {
     if (count < 0) { const s = Ed.defunAfter(t, cls, b.pt); if (s < 0) { b.pt = t.length; break; } b.pt = s; continue; }
     if (b.pt === 0) break;
@@ -682,7 +682,7 @@ CMD('beginning-of-defun', '^p', '&optional N', 'Move back to the start of the to
   return false;
 });
 CMD('end-of-defun', '^p', '&optional N', 'Move to the line after the end of the top-level form around or after point (C-M-e); N times; a negative N moves back to the line after the end of the last form that ends before point, or to the start.', ([n]) => {
-  const b = cur(), cls = bufLex(b), t = b.rope, count = optNum(n, 1);
+  const b = cur(), cls = Ed.lexOf(b)!, t = b.rope, count = optNum(n, 1);
   for (let k = 0; k < Math.abs(count); k++) {
     if (count < 0) {
       let e: number | null = null;
@@ -703,7 +703,7 @@ CMD('end-of-defun', '^p', '&optional N', 'Move to the line after the end of the 
 CMD('transpose-sexps', '*p', '&optional N', 'Swap the expressions before and after point, and leave point after both (C-M-t).', ([n]) => {
   const b = cur();
   for (let k = 0; k < optNum(n, 1); k++) {
-    const t = b.rope, cls = bufLex(b);
+    const t = b.rope, cls = Ed.lexOf(b)!;
     const be = Ed.backwardSexp(t, cls, b.pt), ae = Ed.forwardSexp(t, cls, b.pt);
     if (be === null || ae === null) signal('scan-error', "Don't have two things to transpose");
     const aEnd = Ed.forwardSexp(t, cls, be!)!, bStart = Ed.backwardSexp(t, cls, ae!)!;
