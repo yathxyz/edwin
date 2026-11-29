@@ -954,7 +954,7 @@ fn module_configuration_and_managed_paths_preserve_encoding() {
     std::fs::write(config.join("module-indexes.json"), utf16_bom(indexes, true)).unwrap();
     let curl = work.join("curl");
     std::fs::write(&curl, r#"#!/bin/sh
-case " $* " in
+case "$*" in
   *" --url https://extra.example.test/index.json") ;;
   *) exit 1 ;;
 esac
