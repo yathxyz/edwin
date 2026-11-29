@@ -135,6 +135,9 @@ export type CallResult =
   | { error: Condition; value?: never; msg?: string; out?: string };
 /* ctx of call (§7.4): the client's object with the request's rid added. */
 export interface CallCtx { rid?: string; wait?: unknown; [k: string]: unknown }
+/* Source origins for live editor evaluation (one-based line, zero-based UTF-16 column). */
+export interface SchemeLocation { file: string | null; line: number; col?: number; end?: number }
+export interface SchemeEvaluation { source?: SchemeLocation; step?: boolean }
 
 /* A buffer's meta (§7.3), as SBuf.meta() builds it. */
 export interface WireAnchor { id: string; pos: number; label?: string }
@@ -160,7 +163,7 @@ export interface CloseMsg { t: 'close'; buf: string }
 export interface EditMsg { t: 'edit'; buf: string; base: number; seq: number; ops: Op[]; undo?: Undo }
 export interface SelMsg { t: 'sel'; buf: string; ranges: unknown[] }
 export interface SaveMsg { t: 'save' | 'revert'; rid?: string; buf: string }
-export interface CallMsg { t: 'call'; rid: string; cmd?: string; form?: string; args?: unknown[]; ctx?: Record<string, unknown>; buf?: string }
+export interface CallMsg { t: 'call'; rid: string; cmd?: string; form?: string; args?: unknown[]; ctx?: Record<string, unknown>; buf?: string; evaluation?: SchemeEvaluation }
 export interface ImageQueryMsg { t: 'image?'; rid?: string; from: number }
 export type ClientMessage = HelloMsg | PingMsg | PongMsg | OpenMsg | CloseMsg | EditMsg | SelMsg | SaveMsg | CallMsg | ImageQueryMsg;
 
@@ -180,13 +183,16 @@ export interface AckMsg { t: 'ack'; buf: string; seq: number | null; ver: number
 export interface EditsMsg { t: 'edits'; buf: string; ver: number; ops: Op[]; by: By; undo?: Undo & { ofCid?: string | null }; h?: number }
 export interface SelOutMsg { t: 'sel'; buf: string; by: By; ranges: unknown[] }
 export interface EchoMsg { t: 'msg'; text: string; level: string }
-export interface DisplayMsg { t: 'display'; buf: string; how: string }
+export interface DisplayMsg { t: 'display'; buf: string; how: string; point?: number }
 export interface ImageMsg { t: 'image'; gen: number; forms: string[] }
 export interface VarMsg { t: 'var'; name: string; value: unknown }
 export interface NotesMsg { t: 'notes'; gen: number }
 /* A task changed in brain (brain.mts, brain-tasks-follow): that one did, and nothing of which or how. */
 export interface TasksMsg { t: 'tasks' }
 export interface AskMsg { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown }
-export type ServerMessage = WelcomeMsg | BootstrapInitMsg | BootstrapReadyMsg | ErrorMsg | PingMsg | PongMsg | ResultMsg | OpenedMsg | SnapMsg | ChunkMsg | MetaMsg | MovedMsg | KilledMsg | AckMsg | EditsMsg | SelOutMsg | EchoMsg | DisplayMsg | ImageMsg | VarMsg | NotesMsg | TasksMsg | AskMsg;
+export interface SchemeOutputMsg { t: 'scheme-output'; rid: string; text: string }
+export interface SchemeStopMsg { t: 'scheme-stop'; rid: string; loc: SchemeLocation | null }
+export interface SchemeSourceMsg { t: 'scheme-source'; loc: SchemeLocation }
+export type ServerMessage = WelcomeMsg | BootstrapInitMsg | BootstrapReadyMsg | ErrorMsg | PingMsg | PongMsg | ResultMsg | OpenedMsg | SnapMsg | ChunkMsg | MetaMsg | MovedMsg | KilledMsg | AckMsg | EditsMsg | SelOutMsg | EchoMsg | DisplayMsg | ImageMsg | VarMsg | NotesMsg | TasksMsg | AskMsg | SchemeOutputMsg | SchemeStopMsg | SchemeSourceMsg;
 /* What Client.send takes: a §7 message, or a module's own (sample.text, …). */
 export type OutMessage = ServerMessage | WireMessage;

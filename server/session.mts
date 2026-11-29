@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { PROTO, MAX_LINE, LineReader, ProtoError, encode, isObj, str, int, rid as ridOf, ops as opsOf, undo as undoOf, CLIENT_QUEUE_CAP, PING_EVERY_MS, HELLO_TIMEOUT_MS, SEL_PER_SECOND, CHUNK } from './proto.mts';
 import { randomId } from './journal.mts';
 import type net from 'node:net';
-import type { By, CallResult, ClientKind, ErrorMsg, OutMessage, SelOutMsg, WireMessage } from './proto.mts';
+import type { By, CallResult, ClientKind, ErrorMsg, OutMessage, SchemeEvaluation, SelOutMsg, WireMessage } from './proto.mts';
 import type { Server, Log } from './main.mts';
 import type { SBuf } from './buffers.mts';
 
@@ -224,7 +224,23 @@ export class Client {
     const ctx = isObj(msg.ctx) ? { ...msg.ctx, rid } : { rid };
     const args = Array.isArray(msg.args) ? msg.args : [];
     let out: CallResult | undefined;
-    if (typeof msg.form === 'string') out = await this.server.evalForm(this, msg.form, ctx, msg.buf as string | undefined);
+    if (typeof msg.form === 'string') {
+      let evaluation: SchemeEvaluation | undefined;
+      if (msg.evaluation !== undefined) {
+        if (!isObj(msg.evaluation) || !this.server.threads) throw new ProtoError('bad_request', 'expected live Scheme evaluation options');
+        const { source, step } = msg.evaluation;
+        if (step !== undefined && typeof step !== 'boolean') throw new ProtoError('bad_request', 'evaluation.step must be a boolean');
+        evaluation = { step };
+        if (source !== undefined) {
+          if (!isObj(source)) throw new ProtoError('bad_request', 'evaluation.source must be an object');
+          const file = str(source, 'file', true) ?? null;
+          const line = int(source, 'line'), col = int(source, 'col', true);
+          if (!line) throw new ProtoError('bad_request', 'evaluation.source.line starts at one');
+          evaluation.source = { file, line, col };
+        }
+      }
+      out = await this.server.evalForm(this, msg.form, ctx, msg.buf as string | undefined, evaluation);
+    }
     else if (typeof msg.cmd === 'string') out = await this.server.command(this, msg.cmd, args, ctx, msg.buf as string | undefined);
     else throw new ProtoError('bad_request', 'call needs cmd or form');
     if (out === undefined) return; // a delayed result (server-edit --wait, D20)

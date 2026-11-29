@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { ProtoError } from './proto.mts';
 import { Thread, jsonToScheme } from './threads.mts';
 import type { Restart, Resume, SchemeGen, SchemeSymbol } from './threads.mts';
-import type { By } from './proto.mts';
+import type { By, SchemeLocation } from './proto.mts';
 import type { Client } from './session.mts';
 import type { SBuf } from './buffers.mts';
 import type { Ed as Edwin, Lisp, Log, SchemeValue, Server } from './main.mts';
@@ -34,11 +34,21 @@ export interface SchemeProc { procName?: string; scope?: { names: Map<SchemeSymb
 /* One entry of S.conditionBacktrace, innermost first. */
 export interface StackFrame { proc: SchemeProc | null; frame: SchemeValue[] | null; loc: SourceLoc | null }
 /* What a thread yields to stop in the debugger (S.Suspend). */
+type StepMode = 'into' | 'over' | 'out' | 'continue';
+interface StepPause {
+  reason: 'step' | 'break' | 'breakpoint';
+  loc: SchemeLocation | null;
+  proc: SchemeValue;
+  environment: SchemeValue;
+  locals: Map<string, SchemeValue>;
+  frames: StackFrame[];
+  step(mode: StepMode): void;
+}
 export interface Suspension { condition: SchemeValue; continuable: boolean }
 /* An inspected object: a title, free lines and the numbered parts. */
 export interface Description { title: string; lines: string[]; parts: [string, SchemeValue][] }
 export interface AproposItem { name: string; kind: 'command' | 'function' | 'variable' | 'macro'; where: string; doc: string }
-export interface DefinitionLocation { file: string | null; line: number | null; kind: 'procedure' | 'primitive' | 'macro' }
+export interface DefinitionLocation { file: string | null; line: number | null; col?: number; kind: 'procedure' | 'primitive' | 'macro' }
 export type RoomInfo = { heapUsedMiB: number; heapTotalMiB: number; rssMiB: number; externalMiB: number; buffers: number; chars: number; journalBytes: number; threads: number; clients: number; imageEntries: number };
 export interface ClientInfo { cid: string | null; kind: string | null; device: string | null; session: string | null; buffers: string[] }
 export interface PrimitiveEntry { name: string; args: string; doc: string; where: string; command: boolean; blocking: boolean; source: string | null }
@@ -52,18 +62,27 @@ export const BACKTRACE = '*Backtrace*', INSPECTOR = '*Inspector*', THREADS = '*T
 
 /* A read-only special buffer the server renders, shared as name:NAME (image.mts does the same for *image-log*).
    TEXT replaces its contents as one server batch; CLIENT (if any) is told to display it. Returns the SBuf. */
-export async function showSpecial(server: Server, bufName: string, text: string, client: Client | null | undefined, how: string = 'other-window'): Promise<SBuf> {
+export async function showSpecial(server: Server, bufName: string, text: string, client: Client | null | undefined, point?: number): Promise<SBuf> {
   const { Ed, buffers } = server;
   const id = 'name:' + bufName;
+  const mode = bufName === BACKTRACE ? 'backtrace-mode' : bufName === INSPECTOR ? 'inspector-mode' : 'special-mode';
   let sb = buffers.byId.get(id);
   if (!sb) {
-    const ed = Ed.getBufferCreate(bufName); ed.mode = 'special-mode'; ed.readOnly = true;
+    const ed = Ed.getBufferCreate(bufName);
+    ed.mode = mode;
+    ed.readOnly = true;
     sb = buffers.resolve(id, false) as SBuf;
     sb.readOnly = 'server special buffer';
   }
+  // A journal restored from an older daemon can already have created the special buffer.
+  sb.special = true;
+  const modeChanged = sb.ed.mode !== mode;
+  sb.ed.mode = mode;
+  if (!sb.readOnly) sb.setReadOnly('server special buffer');
+  else if (modeChanged) buffers.sendMeta(sb);
   await buffers.replaceText(sb, text, SERVER_BY);
   sb.savedText = sb.text; sb.savedHash = null; // a rendering is never "modified"
-  if (client && !client.closed) client.send({ t: 'display', buf: sb.id, how });
+  if (client && !client.closed) client.send({ t: 'display', buf: sb.id, how: 'other-window', point });
   return sb;
 }
 const pad = (s: unknown, n: number) => String(s).padEnd(n);
@@ -78,37 +97,50 @@ class Session {
   declare continuable: boolean;
   declare frames: StackFrame[];
   declare restarts: Restart[];
-  declare at: number;
-  constructor(dbg: Debugger, thread: Thread, suspend: Suspension) {
+  declare pause: StepPause | null;
+  declare active: boolean;
+  constructor(dbg: Debugger, thread: Thread, condition: SchemeValue, continuable = false, active = true, pause: StepPause | null = null) {
     this.dbg = dbg; this.S = dbg.S;
-    this.thread = thread; this.cond = suspend.condition; this.continuable = suspend.continuable;
-    this.frames = (() => { try { return this.S.conditionBacktrace(this.cond) || []; } catch (e) { return []; } })();
-    this.restarts = []; for (let n = thread.ts.restarts; n; n = n.next) this.restarts.push(n.r);
-    this.at = Date.now();
+    this.thread = thread; this.cond = condition; this.continuable = continuable;
+    this.pause = pause; this.active = active;
+    if (pause) {
+      this.frames = [{ proc: pause.proc, frame: null, loc: pause.loc }, ...pause.frames];
+    } else {
+      this.frames = this.S.conditionBacktrace(condition) || [];
+    }
+    this.restarts = [];
+    if (active && !pause) for (let n = thread.ts.restarts; n; n = n.next) this.restarts.push(n.r);
   }
-  report(): string { return this.dbg.Ed.errorText(this.cond); }
-  conditionName(): string { const c = this.cond; return c instanceof this.S.SchemeError ? c.kind : c instanceof this.S.Raise ? 'raise' : 'error'; }
+  report(): string { return this.pause ? `Stopped at ${this.pause.loc?.file || '<input>'}:${this.pause.loc?.line ?? '?'}` : this.dbg.Ed.errorText(this.cond); }
+  conditionName(): string { const c = this.cond; return this.pause?.reason ?? (c instanceof this.S.SchemeError ? c.kind : c instanceof this.S.Raise ? 'raise' : 'error'); }
   frame(n: number): StackFrame { const f = this.frames[n]; if (!f) this.dbg.fail(`No stack frame ${n}`); return f; }
   /* The locals of frame N: [[name, value], ...] by parameter name (R4.35). */
   locals(n: number): [string, SchemeValue][] {
     const f = this.frame(n), out: [string, SchemeValue][] = [];
+    if (n === 0 && this.pause) return [...this.pause.locals];
     if (!f.proc || !f.proc.scope || !f.frame) return out;
     for (const [sym, k] of f.proc.scope.names) out.push([sym.name, f.frame[k]]);
     return out;
   }
-  environment(n: number): SchemeValue | null { const f = this.frame(n); return f.proc && f.proc.scope && f.frame ? new this.S.Environment(f.proc.scope, f.frame) : null; }
+  environment(n: number): SchemeValue | null {
+    if (n === 0 && this.pause) return this.pause.environment;
+    const f = this.frame(n);
+    return f.proc && f.proc.scope && f.frame ? new this.S.Environment(f.proc.scope, f.frame) : null;
+  }
   render(): string {
     const S = this.S, t = this.thread;
-    const out = [`Debugger entered: ${this.conditionName()}`, this.report(), ''];
-    out.push(`Thread ${t.id} (${t.name}, ${t.kind}${t.client ? ', for ' + t.client.kind + ' ' + t.client.cid!.slice(0, 8) : ''}) is suspended${this.continuable ? '; the condition is continuable (c)' : ''}.`, '');
-    out.push('Restarts:');
-    this.restarts.forEach((r, i) => out.push(`  ${i}: [${r.name ? r.name.name : 'anonymous'}] ${S.restartReport(r)}`));
-    if (!this.restarts.length) out.push('  (none)');
-    out.push('', 'Backtrace (innermost first; RET locals, e eval, v inspect, r restart, c continue, q abort):');
+    const out = [`${this.pause ? 'Debugger stopped' : 'Debugger entered'}: ${this.conditionName()}`, this.report(), ''];
+    out.push(`Thread ${t.id} (${t.name}, ${t.kind}${t.client ? ', for ' + t.client.kind + ' ' + t.client.cid!.slice(0, 8) : ''}) ${this.active ? 'is suspended' : 'has ended'}${this.continuable ? '; the condition is continuable (c)' : ''}.`, '');
+    if (this.restarts.length) {
+      out.push('Restarts:');
+      this.restarts.forEach((r, i) => out.push(`  ${i}: [${r.name ? r.name.name : 'anonymous'}] ${S.restartReport(r)}`));
+      out.push('');
+    }
+    const controls = this.pause ? ', s/n/o step, c continue, q abort' : this.active ? ', r restart, c continue, q abort' : ', q dismiss';
+    out.push(`Backtrace (innermost first; RET locals, e eval, v inspect${controls}):`);
     this.frames.forEach((f, i) => {
       const nm = f.proc && f.proc.procName ? f.proc.procName : 'anonymous';
-      const params = f.proc && f.proc.scope ? [...f.proc.scope.names.keys()].map(s => s.name) : [];
-      const args = params.map(p => { const k = f.proc!.scope!.names.get(S.intern(p)); const v = f.frame ? f.frame[k!] : undefined; return v === undefined ? p : `${p}=${clip(S.write(v), 40)}`; });
+      const args = this.locals(i).map(([k, v]) => v === undefined ? k : `${k}=${S.writePreview(v, 40)}`);
       const loc = f.loc ? ` at ${f.loc.file || ''}:${f.loc.line}${f.loc.col !== undefined ? ':' + f.loc.col : ''}` : '';
       out.push(`  ${pad(i + ':', 4)}(${[nm, ...args].join(' ')})${loc}`);
     });
@@ -125,6 +157,8 @@ export class Debugger {
   declare log: Log;
   declare sessions: Map<number, Session>;
   declare current: Session | null;
+  private readonly values = new WeakMap<Client, Map<string, { value: SchemeValue }>>();
+  private readonly errors = new WeakMap<Client, Map<string, Session>>();
   declare inspector: SchemeValue[];
   declare _sources: Map<string, string> | undefined;
   constructor(server: Server) {
@@ -140,16 +174,42 @@ export class Debugger {
     return last;
   }
   wants(t: Thread | null): boolean { return !!t && t.debugOnError && this.L.truthy(this.L.get('debug-on-error')) && this.frameFor(t) !== null; }
-  async onSuspend(t: Thread, suspend: Suspension): Promise<void> {
-    const s = new Session(this, t, suspend);
+  async onSuspend(t: Thread, stopped: Suspension | StepPause): Promise<void> {
+    const pause = stopped instanceof this.S.StepPause ? stopped as StepPause : null;
+    const error = stopped as Suspension;
+    const s = new Session(this, t, error.condition, error.continuable, true, pause);
     this.sessions.set(t.id, s); this.current = s;
     this.log.info('debugger', { thread: t.id, condition: s.conditionName(), frames: s.frames.length });
+    if (pause && t.rid) t.client?.send({ t: 'scheme-stop', rid: t.rid, loc: pause.loc });
     await this.refresh(this.frameFor(t));
+  }
+  private remember<T>(history: WeakMap<Client, Map<string, T>>, client: Client, rid: string, entry: T): void {
+    let records = history.get(client);
+    if (!records) history.set(client, records = new Map());
+    records.delete(rid);
+    records.set(rid, entry);
+    // Keep an REPL result inspectable even when the frame evaluates elsewhere.
+    if (records.size > 16) records.delete(records.keys().next().value!);
+  }
+  rememberValue(client: Client, rid: string, value: SchemeValue): void { this.remember(this.values, client, rid, { value }); }
+  rememberError(client: Client, rid: string, t: Thread, error: SchemeValue): void {
+    this.remember(this.errors, client, rid, new Session(this, t, error, false, false));
+  }
+  inspectValue(client: Client, rid: unknown): Promise<SBuf> {
+    const saved = typeof rid === 'string' && this.values.get(client)?.get(rid);
+    if (!saved) this.fail('This Scheme evaluation result is no longer retained');
+    return this.inspect(saved.value, client);
+  }
+  showError(client: Client, rid: unknown): Promise<SBuf> {
+    const saved = typeof rid === 'string' && this.errors.get(client)?.get(rid);
+    if (!saved) this.fail('This Scheme evaluation error is no longer retained');
+    this.current = saved;
+    return this.refresh(client);
   }
   async refresh(client: Client | null): Promise<SBuf> {
     const s = this.current;
     const text = s ? s.render() : 'No thread is in the debugger.\n';
-    return showSpecial(this.server, BACKTRACE, text, client);
+    return showSpecial(this.server, BACKTRACE, text, client, text.indexOf('\n  0:  (') + 1);
   }
   fail(msg: string): never { throw new this.S.SchemeError('error', msg, []); }
   session(id?: number | null): Session {
@@ -158,27 +218,39 @@ export class Debugger {
   }
   drop(t: Thread): void {
     const s = this.sessions.get(t.id); if (!s) return;
+    this.clear(s);
+  }
+  clear(s: Session): void {
+    const t = s.thread;
     this.sessions.delete(t.id);
     if (this.current === s) this.current = [...this.sessions.values()].pop() || null;
+    if (s.pause && t.rid) t.client?.send({ t: 'scheme-stop', rid: t.rid, loc: null });
     this.refresh(null).catch(() => {});
   }
   /* The thread leaves the debugger: resumed (continue, a restart) or aborted. */
-  leave(s: Pick<Session, 'thread'>, how: Resume): void {
-    this.sessions.delete(s.thread.id);
-    if (this.current === s) this.current = [...this.sessions.values()].pop() || null;
-    const ok = this.server.threads.resumeThread(s.thread, how);
-    if (!ok) this.fail(`Thread ${s.thread.id} is no longer suspended`);
-    this.refresh(null).catch(() => {});
+  leave(s: Session, how: Resume): void {
+    if (!this.server.threads.resumeThread(s.thread, how)) this.fail(`Thread ${s.thread.id} is no longer suspended`);
+    this.clear(s);
   }
   restart(s: Session, k: number, args?: SchemeValue[]): string {
     const r = s.restarts[k]; if (!r) this.fail(`No restart ${k}`);
     this.leave(s, { throw: new this.S.Unwind(r.tag, r, args || []) });
     return r.name ? r.name.name : 'anonymous';
   }
-  abort(s: Session): string { this.leave(s, { throw: new this.S.Unwind(s.thread.abortTag, s.thread.abortRestart, []) }); return 'abort'; }
+  abort(s: Session): string {
+    if (s.active) this.leave(s, { throw: new this.S.Unwind(s.thread.abortTag, s.thread.abortRestart, []) });
+    else this.clear(s);
+    return 'abort';
+  }
   continue_(s: Session, value: SchemeValue): boolean {
+    if (s.pause) { this.step(s, 'continue'); return true; }
     if (!s.continuable) this.fail('The condition is not continuable; use a restart or abort');
     this.leave(s, { value }); return true;
+  }
+  step(s: Session, mode: StepMode): void {
+    if (!s.pause) this.fail('The debugger is not stopped at a Scheme expression');
+    s.pause.step(mode);
+    this.leave(s, { value: undefined });
   }
   /* Evaluate TEXT in the lexical environment of frame N, on a short-lived command thread for CLIENT. */
   async evalIn(s: Pick<Session, 'environment'>, n: number, text: string, client: Client): Promise<SchemeValue> {
@@ -198,11 +270,15 @@ export class Debugger {
     let title: string;
     if (x === S.NIL) title = 'the empty list';
     else if (x instanceof S.Pair) {
-      const items: SchemeValue[] = []; let p = x; while (p instanceof S.Pair) { items.push(p.car); p = p.cdr; }
-      title = `a list of ${items.length}${p === S.NIL ? '' : ' (improper, tail ' + S.write(p) + ')'}`;
-      items.forEach((v, i) => parts.push([String(i), v]));
+      const seen = new Set<SchemeValue>(); let p = x, i = 0;
+      while (p instanceof S.Pair && !seen.has(p)) {
+        seen.add(p);
+        parts.push([String(i++), p.car]);
+        p = p.cdr;
+      }
+      title = `a list of ${i}${p === S.NIL ? '' : seen.has(p) ? ' (circular)' : ' (improper, tail ' + S.writePreview(p) + ')'}`;
     } else if (Array.isArray(x)) { title = `a vector of ${x.length}`; x.forEach((v: SchemeValue, i: number) => parts.push([String(i), v])); }
-    else if (x instanceof Map) { title = `a hash table of ${x.size}`; for (const [k, v] of x) parts.push([S.write(k), v]); }
+    else if (x instanceof Map) { title = `a hash table of ${x.size}`; for (const [k, v] of x) parts.push([S.writePreview(k), v]); }
     else if (x instanceof S.Record) { title = `a record of type ${x.type.name}`; x.type.fieldNames.forEach((f: SchemeValue, i: number) => parts.push([f instanceof S.Sym ? f.name : String(f), x.fields[i]])); }
     else if (x instanceof S.RecordType) { title = `the record type ${x.name}`; parts.push(['fields', S.listOf(x.fieldNames)]); }
     else if (x instanceof Ed.Buffer) {
@@ -237,20 +313,25 @@ export class Debugger {
     if (!this.inspector.length) return 'Nothing is being inspected.\n';
     const x = this.inspector[this.inspector.length - 1];
     const d = this.describe(x);
-    const out = [`Inspecting ${d.title}`, `Path depth ${this.inspector.length} (RET or a number enters a part, l pops, q quits)`, ''];
+    const out = [`Inspecting ${d.title}`, `Path depth ${this.inspector.length} (RET enters a part, l pops, q quits)`, ''];
     for (const l of d.lines) out.push(l);
-    d.parts.forEach(([k, v], i) => out.push(`  ${pad(i + ':', 4)}${pad(k, 18)} ${clip(S.write(v), 100)}`));
+    d.parts.forEach(([k, v], i) => out.push(`  ${pad(i + ':', 4)}${pad(k, 18)} ${S.writePreview(v, 100)}`));
     return out.join('\n') + '\n';
   }
-  async inspect(x: SchemeValue, client: Client | null): Promise<SBuf> { this.inspector.push(x); return showSpecial(this.server, INSPECTOR, this.renderInspector(), client); }
+  showInspector(client: Client | null): Promise<SBuf> {
+    const text = this.renderInspector();
+    return showSpecial(this.server, INSPECTOR, text, client, text.indexOf('\n  0:  ') + 1);
+  }
+  inspect(x: SchemeValue, client: Client | null): Promise<SBuf> { this.inspector = [x]; return this.showInspector(client); }
   async inspectNth(n: number, client: Client | null): Promise<SBuf> {
     const x = this.inspector[this.inspector.length - 1];
     if (x === undefined) this.fail('Nothing is being inspected');
     const d = this.describe(x); const p = d.parts[n];
     if (!p) this.fail(`No part ${n}`);
-    return this.inspect(p[1], client);
+    this.inspector.push(p[1]);
+    return this.showInspector(client);
   }
-  async inspectPop(client: Client | null): Promise<SBuf> { if (this.inspector.length > 1) this.inspector.pop(); return showSpecial(this.server, INSPECTOR, this.renderInspector(), client); }
+  inspectPop(client: Client | null): Promise<SBuf> { if (this.inspector.length > 1) this.inspector.pop(); return this.showInspector(client); }
 
   /* ---------- introspection ---------- */
   threadsText(): string {
@@ -291,11 +372,24 @@ export class Debugger {
   findDefinition(nm: string): DefinitionLocation | null {
     const { S, L } = this;
     const f = L.fnOrNull(S.intern(nm));
-    if (f && typeof f.params !== 'string') { const l = f.loc; return l && l.line !== undefined ? { file: l.file || null, line: l.line, kind: 'procedure' } : null; }
+    if (f && typeof f.params !== 'string') {
+      const l = f.loc;
+      return l && l.line !== undefined ? { file: l.file || null, line: l.line, col: l.col, kind: 'procedure' } : null;
+    }
     const p = this.registry().find(r => r.name === nm);
     if (p && p.source) { const [file, line] = p.source.split(':'); return { file, line: line === undefined ? null : Number(line), kind: 'primitive' }; }
     if (S.macros.has(nm)) return { file: null, line: null, kind: 'macro' };
     return null;
+  }
+  documentation(nm: string): { args?: string; doc?: string; file?: string | null; line?: number | null; col?: number } | null {
+    const { L, S } = this, sym = S.intern(nm);
+    const f = L.fnOrNull(sym), macro = S.macros.get(nm);
+    if (!f && !macro && L.get(nm) === undefined) return null;
+    const doc = f?.doc ?? S.gdoc.get(nm);
+    const params = f?.params ?? macro?.params;
+    const args = params === undefined ? undefined : typeof params === 'string' ? params : S.writePreview(params);
+    const loc = this.findDefinition(nm);
+    return { args, doc, file: loc?.file, line: loc?.line, col: loc?.col };
   }
   room(): RoomInfo {
     const m = process.memoryUsage();
@@ -393,9 +487,20 @@ export async function install(server: Server): Promise<void> {
     const v = yield new S.Suspend(cond, continuable); // the scheduler parks the thread; the debugger resumes it
     return { value: v };
   };
-  sched.onSuspend = (t: Thread, y: Suspension) => dbg.onSuspend(t, y).catch((e: Error) => { server.log.error('debugger', { error: e.stack || String(e) }); dbg.leave(dbg.sessions.get(t.id) || { thread: t }, { throw: y.condition }); });
+  sched.onSuspend = (t: Thread, y: Suspension | StepPause) => dbg.onSuspend(t, y).catch((e: Error) => {
+    server.log.error('debugger', { error: e.stack || String(e) });
+    const s = dbg.sessions.get(t.id);
+    const failure = y instanceof S.Suspend ? (y as Suspension).condition : e;
+    if (t.state === 'suspended') {
+      if (s) dbg.leave(s, { throw: failure }); else sched.resumeThread(t, { throw: failure });
+    }
+  });
   /* A suspended thread resumed by other means (interrupt, thread-kill) leaves the debugger. */
   sched.onUnsuspend = (t: Thread) => dbg.drop(t);
+  server.onDisconnect(client => {
+    const s = dbg.current;
+    if (s && !s.active && s.thread.client === client) dbg.clear(s);
+  });
   const D = (nm: string, args: string, doc: string, fn: (args: SchemeValue[]) => SchemeValue, gen?: (args: SchemeValue[]) => SchemeGen) => { const f = L.D(nm, args, doc, fn); f.where = 'server'; if (gen) f.gen = gen; return f; };
   const cur = () => sched.current;
   const frameClient = () => { const t = cur(); return t && t.client && t.client.kind === 'frame' ? t.client : dbg.frameFor(t || { client: null }); };
@@ -411,6 +516,12 @@ export async function install(server: Server): Promise<void> {
   D('debugger-condition', '[thread]', 'The condition the thread in the debugger stopped at.', ([th]) => sess(th).cond);
   D('debugger-invoke-restart', 'index [thread . args]', 'Invoke restart INDEX of the thread in the debugger (r in *Backtrace*).', ([k, th, ...args]) => S.intern(dbg.restart(sess(th), num(k, 'debugger-invoke-restart'), args)));
   D('debugger-continue', '[value thread]', 'Continue a continuable condition with VALUE (c in *Backtrace*).', ([v, th]) => dbg.continue_(sess(th), v === undefined ? S.UNSPEC : v));
+  D('debugger-step-mode', 'mode', 'Resume at the next Scheme expression specified by MODE (into, over, or out).', ([m]) => {
+    const mode = m instanceof S.Sym ? m.name : m;
+    if (mode !== 'into' && mode !== 'over' && mode !== 'out') dbg.fail('Expected step mode into, over or out');
+    dbg.step(sess(undefined), mode);
+    return S.UNSPEC;
+  });
   D('debugger-abort', '[thread]', 'Invoke the abort restart of the thread in the debugger (q in *Backtrace*).', ([th]) => S.intern(dbg.abort(sess(th))));
   D('debugger-select', 'thread', 'Show THREAD (an id) in *Backtrace*.', ([th]) => { dbg.current = sess(th); return th; });
   D('%debugger-refresh', '', 'Render *Backtrace* for the calling frame.', () => { throw new S.SchemeError('cannot-block', '%debugger-refresh: cannot wait here', []); }, function* () { yield blockOn(dbg.refresh(frameClient())); return S.UNSPEC; });
@@ -426,7 +537,13 @@ export async function install(server: Server): Promise<void> {
   D('list-clients-internal', '', 'The connected clients.', () => S.listOf([...server.clients]));
   D('apropos-internal', 'pattern', 'Names matching PATTERN (a regexp) as (name kind where doc).', ([p]) => S.listOf(dbg.apropos(S.str(p, 'apropos')).map(it => S.listOf([S.intern(it.name), S.intern(it.kind), S.intern(it.where), it.doc]))));
   D('%apropos-text', 'pattern', 'The *Apropos* listing for PATTERN.', ([p]) => { const pat = S.str(p, 'apropos'); return dbg.aproposText(pat, dbg.apropos(pat)); });
-  D('find-definition-location', 'name', 'Where NAME is defined: (file line kind), or #f.', ([n]) => { const r = dbg.findDefinition(n instanceof S.Sym ? n.name : S.str(n, 'find-definition')); return r ? S.listOf([r.file || false, r.line === null ? false : r.line, S.intern(r.kind)]) : false; });
+  D('find-definition-location', 'name', 'Where NAME is defined: (file line kind column), or #f.', ([n]) => { const r = dbg.findDefinition(n instanceof S.Sym ? n.name : S.str(n, 'find-definition')); return r ? S.listOf([r.file || false, r.line === null ? false : r.line, S.intern(r.kind), r.col ?? 0]) : false; });
+  D('%visit-definition', 'file line col', 'Visit a definition in the calling frame.', ([f, ln, col]) => {
+    const c = frameClient(), file = S.str(f, '%visit-definition');
+    const line = num(ln, '%visit-definition');
+    if (c && line) c.send({ t: 'scheme-source', loc: { file, line, col: num(col, '%visit-definition') } });
+    return S.UNSPEC;
+  });
   D('room-internal', '', 'Heap, buffers and journal sizes as an alist (R4.50).', () => jsonToScheme(S, dbg.room()));
   D('primitive-registry', '', 'Every JS primitive: (name args doc where command? blocking? source) (R4.48).', () => S.listOf(dbg.registry().map(p => S.listOf([S.intern(p.name), p.args, p.doc, S.intern(p.where), p.command, p.blocking, p.source || false]))));
   D('primitive-where', 'name', 'Where the primitive NAME runs: server, frame or both; #f for a compound procedure.', ([n]) => { const f = L.fnOrNull(n); if (!f || f.scope) return false; return S.intern(f.where || 'both'); });
@@ -436,13 +553,19 @@ export async function install(server: Server): Promise<void> {
   const define = server.defineCommand.bind(server);
   server.defineCommand = (nm, fn) => define(nm, async (...a) => { try { return await fn(...a); } catch (e) { if (e instanceof S.SchemeError) throw new ProtoError('bad_request', S.errorMessage(e)); throw e; } });
   server.defineCommand('debugger-state', () => ({ value: { current: dbg.current ? dbg.current.thread.id : null, sessions: [...dbg.sessions.values()].map(s => ({ thread: s.thread.id, condition: s.conditionName(), report: s.report(), continuable: s.continuable, frames: s.frames.length, restarts: s.restarts.map(r => ({ name: r.name ? r.name.name : null, report: S.restartReport(r) })) })) } }));
-  server.defineCommand('debugger-frames', (client, args) => { const s = dbg.session(num0(args, 0, undefined)); return { value: s.frames.map((f, i) => ({ index: i, name: f.proc && f.proc.procName ? f.proc.procName : 'anonymous', locals: Object.fromEntries(s.locals(i).map(([k, v]) => [k, v === undefined ? null : S.write(v)])), loc: f.loc ? `${f.loc.file || ''}:${f.loc.line}` : null })) }; });
-  server.defineCommand('debugger-eval', async (client, args) => { const s = dbg.session(num0(args, 2, undefined)); const n = num0(args, 0, 0); if (typeof args[1] !== 'string') throw new ProtoError('bad_request', 'debugger-eval needs [frame, form]'); const v = await dbg.evalIn(s, n, args[1], client); return { value: S.write(v) }; });
+  server.defineCommand('debugger-frames', (client, args) => { const s = dbg.session(num0(args, 0, undefined)); return { value: s.frames.map((f, i) => ({ index: i, name: f.proc && f.proc.procName ? f.proc.procName : 'anonymous', locals: Object.fromEntries(s.locals(i).map(([k, v]) => [k, v === undefined ? null : S.writePreview(v)])), loc: f.loc ? `${f.loc.file || ''}:${f.loc.line}` : null })) }; });
+  server.defineCommand('debugger-eval', async (client, args) => { const s = dbg.session(num0(args, 2, undefined)); const n = num0(args, 0, 0); if (typeof args[1] !== 'string') throw new ProtoError('bad_request', 'debugger-eval needs [frame, form]'); const v = await dbg.evalIn(s, n, args[1], client); return { value: S.writePreview(v) }; });
   server.defineCommand('debugger-restart', (client, args) => ({ value: dbg.restart(dbg.session(num0(args, 1, undefined)), num0(args, 0, 0), ((args[2] || []) as unknown[]).map(a => jsonToScheme(S, a))) }));
   server.defineCommand('debugger-continue', (client, args) => ({ value: dbg.continue_(dbg.session(num0(args, 1, undefined)), args[0] === undefined ? S.UNSPEC : jsonToScheme(S, args[0])) }));
   server.defineCommand('debugger-abort', (client, args) => ({ value: dbg.abort(dbg.session(num0(args, 0, undefined))) }));
   server.defineCommand('debugger-show', async (client, args) => { if (args[0] !== undefined) dbg.current = dbg.session(num0(args, 0, undefined)); const sb = await dbg.refresh(client); return { value: { buf: sb.id } }; });
   server.defineCommand('inspect', async (client, args) => { if (typeof args[0] !== 'string') throw new ProtoError('bad_request', 'inspect needs a form'); const v = await dbg.evalIn({ environment: () => null }, 0, args[0], client); const sb = await dbg.inspect(v, client); return { value: { buf: sb.id, title: dbg.describe(v).title } }; });
+  server.defineCommand('scheme-inspect-value', async (client, [rid]) => ({ value: { buf: (await dbg.inspectValue(client, rid)).id } }));
+  server.defineCommand('scheme-debug-error', async (client, [rid]) => ({ value: { buf: (await dbg.showError(client, rid)).id } }));
+  server.defineCommand('scheme-documentation', (client, [name]) => {
+    if (typeof name !== 'string') throw new ProtoError('bad_request', 'scheme-documentation needs a name');
+    return { value: dbg.documentation(name) };
+  });
   server.defineCommand('client-list', () => ({ value: [...server.clients].map(c => dbg.clientInfo(c)) }));
   server.defineCommand('apropos-list', (client, args) => { const p = typeof args[0] === 'string' ? args[0] : ''; return { value: dbg.apropos(p) }; });
   server.defineCommand('definition-of', (client, args) => { if (typeof args[0] !== 'string') throw new ProtoError('bad_request', 'find-definition needs a name'); const r = dbg.findDefinition(args[0]); return r ? { value: r, msg: r.file ? `${args[0]} is defined at ${r.file}:${r.line}` : `${args[0]} is a ${r.kind} without a recorded location` } : { value: null, msg: `No definition found for ${args[0]}` }; });
@@ -452,5 +575,5 @@ export async function install(server: Server): Promise<void> {
   server.defineCommand = define;
   server.statusProviders.push(() => ({ debugger: dbg.sessions.size }));
 
-  L.evalText(fs.readFileSync(SCM_FILE, 'utf8'));
+  S.evalString(fs.readFileSync(SCM_FILE, 'utf8'), 'edwin:scm/debug.scm');
 }

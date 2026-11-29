@@ -42,7 +42,7 @@ import * as agentSessionsModule from './agent-sessions.mts';
 import { isPromptDraft } from './agent-prompts.mts';
 import { TAG } from './projector.mts';
 import { lockdown, lockdownState } from './lockdown.mts';
-import type { By, CallCtx, CallResult, Condition, WireMessage } from './proto.mts';
+import type { By, CallCtx, CallResult, Condition, SchemeEvaluation, WireMessage } from './proto.mts';
 import type { HistEntry, Moved, SBuf } from './buffers.mts';
 import type { Scheduler } from './threads.mts';
 import type { Debugger } from './debug.mts';
@@ -358,8 +358,8 @@ export class Server {
   /* ---------- evaluation (§7.4, R14.13, R4.15) ---------- */
   /* The forms of FORM run on a command thread for CLIENT (threads.mts); before the module is installed
      (image replay, tests of the bare server) they run directly. Resolves to the result object of §7.4. */
-  evalForm(client: Client, form: string, ctx: CallCtx = {}, buf?: string): Promise<CallResult> {
-    if (this.threads) return this.threads.evalForms(client, form, { ctx, buf });
+  evalForm(client: Client, form: string, ctx: CallCtx = {}, buf?: string, evaluation?: SchemeEvaluation): Promise<CallResult> {
+    if (this.threads) return this.threads.evalForms(client, form, { ctx, buf, evaluation });
     return Promise.resolve(this.evalFormDirect(client, form));
   }
   evalFormDirect(client: Client, form: string): CallResult {
