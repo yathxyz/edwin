@@ -1,7 +1,9 @@
 //! The GUI's one local image worker. No filesystem access or pixel decoding on the editor thread.
 
 use crate::natives::read_regular_bytes;
-use crate::sys::{self, Wake};
+#[cfg(not(windows))]
+use crate::sys;
+use crate::sys::Wake;
 use png::{ColorType, Transformations};
 use std::ffi::OsString;
 use std::fs;
@@ -12,6 +14,9 @@ use winit::event_loop::EventLoopProxy;
 use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 use zune_jpeg::JpegDecoder;
 
+#[cfg(windows)]
+mod windows;
+
 pub(super) const MAX_TEXTURE_DIMENSION: u32 = 1024;
 
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -19,6 +24,7 @@ const MAX_PIXELS: u64 = 16_000_000;
 const BYTE_LIMIT: &str = "Inline image exceeds 16 MiB";
 const PIXEL_LIMIT: &str = "Inline image exceeds 16 million pixels";
 const NOT_LOCAL: &str = "Inline images require an absolute local file name";
+const NOT_REGULAR: &str = "Inline image is not a regular file";
 const BAD_PNG: &str = "Cannot decode PNG inline image";
 const BAD_JPEG: &str = "Cannot decode JPEG inline image";
 
@@ -65,33 +71,40 @@ impl Worker {
     }
 }
 
+#[cfg(not(windows))]
 fn local_path(path: &Path) -> Result<(), &'static str> {
     let bytes = path.as_os_str().as_encoded_bytes();
     if !path.is_absolute() || bytes.starts_with(b"/ssh:") || bytes.starts_with(b"//") {
         return Err(NOT_LOCAL);
     }
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        // A drive path, not a UNC share, pipe, or device namespace.
-        if !matches!(path.components().next(), Some(Component::Prefix(p))
-            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-        {
-            return Err(NOT_LOCAL);
-        }
-    }
     Ok(())
 }
 
-fn read_image(path: &Path) -> Result<Vec<u8>, String> {
+fn io_error(e: io::Error) -> String {
+    format!("Cannot read inline image: {e}")
+}
+
+#[cfg(not(windows))]
+fn open_image(path: &Path) -> Result<fs::File, String> {
     local_path(path)?;
-    let io_error = |e| format!("Cannot read inline image: {e}");
     // Refuse special names before opening; the shared opener and reader also check the handle.
     if !fs::metadata(path).map_err(io_error)?.is_file() {
-        return Err("Inline image is not a regular file".into());
+        return Err(NOT_REGULAR.into());
     }
-    let file = sys::open_for_read(path, true).map_err(io_error)?;
-    read_regular_bytes(file, MAX_BYTES).map_err(|e| {
+    sys::open_for_read(path, true).map_err(io_error)
+}
+
+#[cfg(windows)]
+fn open_image(path: &Path) -> Result<fs::File, String> {
+    windows::open(path).map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidInput => NOT_LOCAL.into(),
+        io::ErrorKind::IsADirectory => NOT_REGULAR.into(),
+        _ => io_error(e),
+    })
+}
+
+fn read_image(path: &Path) -> Result<Vec<u8>, String> {
+    read_regular_bytes(open_image(path)?, MAX_BYTES).map_err(|e| {
         if e.kind() == io::ErrorKind::FileTooLarge { BYTE_LIMIT.into() } else { io_error(e) }
     })
 }
@@ -236,10 +249,10 @@ mod tests {
         for name in ["https://example.org/p.png", "file:///tmp/p.png", "/ssh:host:/tmp/p.png",
             "//server/share/p.png", r"\\server\share\p.png", "relative.png"]
         {
-            assert_eq!(local_path(Path::new(name)).err(), Some(NOT_LOCAL), "{name}");
+            assert_eq!(read_image(Path::new(name)).unwrap_err(), NOT_LOCAL, "{name}");
         }
         let temp = std::env::temp_dir();
-        assert_eq!(read_image(&temp).unwrap_err(), "Inline image is not a regular file");
+        assert_eq!(read_image(&temp).unwrap_err(), NOT_REGULAR);
         let path = temp.join(format!("edwin-inline-size-{}", std::process::id()));
         let file = fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
         file.set_len(MAX_BYTES + 1).unwrap();
