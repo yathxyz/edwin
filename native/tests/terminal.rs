@@ -1447,9 +1447,12 @@ fn multiple_cursors_render_and_edit_in_the_terminal() {
     assert_ne!(selected_other[4], selected_other[1], "secondary caret on the region");
     assert_eq!(selected_other[6], row3[6], "outside the selection");
 
-    t.keys("cX").esc();
-    assert!(draw_containing(&mut t, b"NORMAL").contains("2 cursors"));
-    t.esc(); // Normal-state ESC collapses the cursors.
+    t.keys("cX\x1b[27u");
+    draw_containing(&mut t, b"NORMAL");
+    // A changed mode tag need not repaint the unchanged cursor count. Resize for a complete row.
+    t.resize(81, 24);
+    assert!(draw_containing(&mut t, b"2 cursors").contains("NORMAL"));
+    t.keys("\x1b[27u"); // Normal-state ESC collapses the cursors.
     let escaped = draw_containing(&mut t, b"\x1b[3;1H\x1b[0;");
     assert!(!escaped.contains(" cursors"));
     t.keys(":wq\r");

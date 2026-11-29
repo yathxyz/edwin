@@ -145,7 +145,7 @@ fn actions_confirm_argv_and_rollback_without_blocking_terminal_input() {
     assert!(row.contains("Renamed task") && row.contains(":focus:") && !row.contains("saving"), "{row}");
 
     action(&mut t, "b", b"Original task body");
-    t.keys("0iChanged: ").esc();
+    t.keys("0iChanged: \x1b[27u");
     action(&mut t, "\x18\x13", saved);
     argv(&dir, r#"["--json","task","set","--base-revision=8","--body-file=-","--","alpha-id"]"#);
     assert_eq!(read(dir.join("alpha-id.stdin")), "Changed: Original task body");
@@ -176,7 +176,7 @@ fn actions_confirm_argv_and_rollback_without_blocking_terminal_input() {
     action(&mut t, "\x18B", b"Recent note");
     go(&mut t, "Recent note");
     action(&mut t, "b", b"Original note body");
-    t.keys("0iEdited: ").esc();
+    t.keys("0iEdited: \x1b[27u");
     action(&mut t, "\x18\x13", saved);
     argv(&dir, r#"["--json","edit","--expect-revision=1","--body-file=-","--","note-id"]"#);
     assert_eq!(read(dir.join("note-id.stdin")), "Edited: Original note body");
