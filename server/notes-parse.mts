@@ -10,7 +10,7 @@ import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 import type { MessagePort } from 'node:worker_threads';
 import { lockdown } from './lockdown.mts';
 import { readProtected, type FileExclusions } from './agent-files.mts';
-import { canonicalFilePath, under } from './paths.mts';
+import { PathError, canonicalFilePath, decodePathName, directoryNames, under } from './paths.mts';
 
 export const MAX_FILE_BYTES = 4 * 1024 * 1024;
 export const NOTE_EXT = /\.(md|org)$/i;
@@ -322,15 +322,14 @@ export function parseFile(id: string, text: string, grammar: RawGrammar): ParseR
 
 /* ---------- files and the tree (used by the worker, and by the module on the main thread) ---------- */
 
-const decoder = new TextDecoder('utf-8', { fatal: true });
-
-/* Read a note: {text, mtimeMs, size} or {skipped: 'big' | 'missing' | 'not_text' | 'error'}. */
-export type SkipReason = 'big' | 'missing' | 'not_text' | 'error';
+/* Read a note or report why it was skipped. Binary files are never parsed as markup or searched. */
+export type SkipReason = 'big' | 'missing' | 'binary' | 'error';
 export type NoteRead =
   | { text: string; mtimeMs: number; size: number; skipped?: undefined }
   | { skipped: 'missing' | 'error' }
-  | { skipped: 'big' | 'not_text'; mtimeMs: number; size: number };
+  | { skipped: 'big' | 'binary'; mtimeMs: number; size: number };
 export function readNote(abs: string, exclusions?: FileExclusions): NoteRead {
+  try { abs = canonicalFilePath(abs); } catch (e) { return { skipped: e.code === 'ENOENT' ? 'missing' : 'error' }; }
   let st;
   try { st = fs.statSync(abs); } catch (e) { return { skipped: 'missing' }; }
   if (!st.isFile()) return { skipped: 'missing' };
@@ -338,10 +337,9 @@ export function readNote(abs: string, exclusions?: FileExclusions): NoteRead {
   let bytes;
   try { bytes = exclusions ? readProtected(exclusions, abs, fd => fs.readFileSync(fd)) : fs.readFileSync(abs); }
   catch (e) { return { skipped: e.code === 'ENOENT' ? 'missing' : 'error' }; }
-  let text;
-  try { text = decoder.decode(bytes); } catch (e) { return { skipped: 'not_text', mtimeMs: st.mtimeMs, size: st.size }; }
-  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
-  if (text.includes('\r\n')) text = text.replace(/\r\n/g, '\n');
+  if (bytes.length > MAX_FILE_BYTES) return { skipped: 'big', mtimeMs: st.mtimeMs, size: bytes.length };
+  const { text, binary } = globalThis.EdFileCodec.decode(bytes);
+  if (binary) return { skipped: 'binary', mtimeMs: st.mtimeMs, size: st.size };
   return { text, mtimeMs: st.mtimeMs, size: st.size };
 }
 
@@ -362,40 +360,43 @@ export function ignoreMatcher(patterns: readonly unknown[] | null | undefined): 
 }
 
 /* Every *.md and *.org under ROOT (R11.1): no dot-directories, no symlinks out of ROOT, no file over 4 MiB,
-   nothing matching IGNORE. Returns [{id, mtimeMs, size}] with notesDir-relative ids. */
+   nothing matching IGNORE. Returns notesDir-relative file ids and a count of names it cannot address. */
 export interface ScanEntry { id: string; mtimeMs: number; size: number }
-export function scanTree(root: string, ignorePatterns: readonly unknown[] | null | undefined): ScanEntry[] {
+export interface ScanResult { files: ScanEntry[]; skippedNames: number }
+export function scanTree(root: string, ignorePatterns: readonly unknown[] | null | undefined): ScanResult {
   const ignored = ignoreMatcher(ignorePatterns);
   let realRoot;
-  try { realRoot = canonicalFilePath(root); } catch (e) { return []; }
+  try { realRoot = canonicalFilePath(root); } catch (e) { return { files: [], skippedNames: e instanceof PathError ? 1 : 0 }; }
   const out: ScanEntry[] = [], seen = new Set([realRoot]), stack = [{ dir: root, rel: '' }];
+  let skippedNames = 0;
   while (stack.length) {
     const { dir, rel } = stack.pop()!;
-    let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { continue; }
-    for (const ent of entries) {
-      const name = ent.name, r = rel ? rel + '/' + name : name, abs = path.join(dir, name);
-      let isDir = ent.isDirectory(), isFile = ent.isFile();
-      if (ent.isSymbolicLink()) {
+    let entries: (string | Buffer)[];
+    try { entries = directoryNames(dir); } catch (e) { continue; }
+    for (const raw of entries) {
+      const name = decodePathName(raw);
+      if (name === null) { skippedNames++; continue; }
+      const r = rel ? rel + '/' + name : name, abs = path.join(dir, name);
+      let st;
+      try { st = fs.lstatSync(abs); } catch (e) { continue; }
+      if (st.isSymbolicLink()) {
         let real;
-        try { real = canonicalFilePath(abs); } catch (e) { continue; }
+        try { real = canonicalFilePath(abs); } catch (e) { if (e instanceof PathError) skippedNames++; continue; }
         if (process.platform === 'win32' ? !under(real, realRoot) : real !== realRoot && !real.startsWith(realRoot + '/')) continue;
-        let st; try { st = fs.statSync(real); } catch (e) { continue; }
-        isDir = st.isDirectory(); isFile = st.isFile();
-        if (isDir) { if (seen.has(real)) continue; seen.add(real); }
+        try { st = fs.statSync(real); } catch (e) { continue; }
+        if (st.isDirectory()) { if (seen.has(real)) continue; seen.add(real); }
       }
-      if (isDir) {
+      if (st.isDirectory()) {
         if (name.startsWith('.') || ignored(r, true)) continue;
         stack.push({ dir: abs, rel: r });
-      } else if (isFile && NOTE_EXT.test(name) && !ignored(r, false)) {
-        let st; try { st = fs.statSync(abs); } catch (e) { continue; }
+      } else if (st.isFile() && NOTE_EXT.test(name) && !ignored(r, false)) {
         if (st.size > MAX_FILE_BYTES) continue;
         out.push({ id: r, mtimeMs: st.mtimeMs, size: st.size });
       }
     }
   }
   out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return out;
+  return { files: out, skippedNames };
 }
 
 /* Grep TEXT of note ID with RE (global): hits as [path, line, column, text]. With EXCLUDELINKS, matches inside
@@ -454,7 +455,7 @@ export interface GrepJob { t: 'grep'; files: GrepFile[]; source: string; flags: 
 export interface GrammarJob { t: 'grammar'; grammar: RawGrammar }
 export type WorkerJob = (ParseJob | ScanJob | GrepJob | GrammarJob) & { jobId: number };
 export interface ParsedReply { t: 'parsed'; jobId: number; results: ParseOutcome[] }
-export interface ScannedReply { t: 'scanned'; jobId: number; files: ScanEntry[] }
+export interface ScannedReply extends ScanResult { t: 'scanned'; jobId: number }
 export interface GreppedReply { t: 'grepped'; jobId: number; hits: GrepHit[] }
 export interface ErrorReply { t: 'error'; jobId: number; error: string }
 export type WorkerReply = ParsedReply | ScannedReply | GreppedReply | ErrorReply;
@@ -482,7 +483,7 @@ if (!isMainThread && workerData && workerData.notesWorker) {
       switch (msg.t) {
         case 'grammar': G = compileGrammar(msg.grammar); parentPort!.postMessage({ t: 'grammar', ok: true }); break;
         case 'parse': parentPort!.postMessage({ t: 'parsed', jobId: msg.jobId, results: msg.items.map(it => parseItem(it, G, exclusions)) }); break;
-        case 'scan': parentPort!.postMessage({ t: 'scanned', jobId: msg.jobId, files: scanTree(msg.root, msg.ignore) }); break;
+        case 'scan': parentPort!.postMessage({ t: 'scanned', jobId: msg.jobId, ...scanTree(msg.root, msg.ignore) }); break;
         case 'grep': parentPort!.postMessage({ t: 'grepped', jobId: msg.jobId, hits: grepJob(msg) }); break; // a thread waits (R4.42)
         default: parentPort!.postMessage({ t: 'error', jobId: (msg as { jobId: number }).jobId, error: `unknown job ${(msg as { t: string }).t}` });
       }

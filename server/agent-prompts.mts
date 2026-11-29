@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { randomId, type IndexEntry } from './journal.mts';
 import { sha256, diskState } from './files.mts';
 import { lexicalPath } from './buffers.mts';
+import { canonicalFilePath } from './paths.mts';
 import type { SBuf } from './buffers.mts';
 import type { Server } from './main.mts';
 import type { AgentBackend } from './agent-sessions.mts';
@@ -277,13 +278,15 @@ export async function installPrompts(server: Server, backend: AgentBackend): Pro
       return attach(d, { type: 'resource_link', uri, name: path.basename(name), mimeType });
     }
     const absolute = lexicalPath(auth, name);
+    const real = canonicalFilePath(absolute);
+    auth.checkRead(absolute); auth.checkRead(real);
     // Reject non-files before opening so an embedded FIFO cannot block the daemon.
-    const entry = fs.statSync(absolute, { throwIfNoEntry: false });
+    const entry = fs.statSync(real, { throwIfNoEntry: false });
     if (entry && !entry.isFile()) fail('Not a regular file');
     // Embedded resources send local bytes to the hub; read only from the checked descriptor.
-    const block = auth.withRead(absolute, fd => {
-      const st = fs.fstatSync(fd), real = fs.realpathSync.native(absolute);
-      auth.checkRead(absolute); auth.checkRead(real);
+    const block = auth.withRead(real, fd => {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) fail('Not a regular file');
       const isText = mimeType.startsWith('text/') || /(?:json|xml|javascript|yaml)/.test(mimeType);
       const limit = isText ? backend.requestBodyLimit : 3 * Math.floor(backend.requestBodyLimit / 4);
       if (st.size > limit) fail('Embedded file exceeds the agent request body limit');
@@ -297,7 +300,9 @@ export async function installPrompts(server: Server, backend: AgentBackend): Pro
       }
       if (bytes !== st.size) fail('Embedded file changed size while reading');
       const uri = pathToFileURL(real).href;
-      return { type: 'resource', resource: { uri, mimeType, ...(isText ? { text: data.toString('utf8', 0, bytes) } : { blob: data.toString('base64', 0, bytes) }) } };
+      const decoded = isText ? globalThis.EdFileCodec.decode(data.subarray(0, bytes)) : null;
+      if (decoded?.binary) fail('Binary attachment needs a non-text MIME type');
+      return { type: 'resource', resource: { uri, mimeType, ...(decoded ? { text: decoded.text } : { blob: data.toString('base64', 0, bytes) }) } };
     });
     return attach(d, block);
   });

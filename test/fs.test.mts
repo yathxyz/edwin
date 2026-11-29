@@ -26,13 +26,20 @@ before(async () => {
 });
 after(async () => { c.close(); await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); fs.rmSync(outside, { recursive: true, force: true }); });
 
-test('fs-preview reads a bounded UTF-8 excerpt and applies refusal rules to a link target', async () => {
+test('fs-preview decodes bounded file bytes and applies refusal rules to link targets', async () => {
   const p = put('preview/a.md', 'Hello\r\nworld.\r\n');
   assert.deepEqual((await call('fs-preview', { path: p })).value, { text: 'Hello\nworld.\n' });
   const big = put('preview/big.md', 'X'.repeat(65535) + '🐈 and more');
   assert.equal((await call('fs-preview', { path: big })).value.text, 'X'.repeat(65535), 'no partial UTF-8 character');
   await refused('fs-preview', { path: '~/sshlink/authorized_keys' }, 'check the link target');
-  assert.equal((await call('fs-preview', { path: '~/preview' })).code, 'not_text');
+  assert.equal((await call('fs-preview', { path: '~/preview' })).code, 'bad_request');
+  const latin = put('preview/latin.md'), wide = put('preview/wide.md'), bin = put('preview/bin.md');
+  fs.writeFileSync(latin, Buffer.from('café\r\n', 'latin1'));
+  fs.writeFileSync(wide, Buffer.from('\ufeffcafé\r\n', 'utf16le').swap16());
+  fs.writeFileSync(bin, Buffer.from([0, 0xff, 0x41]));
+  assert.deepEqual((await call('fs-preview', { path: latin })).value, { text: 'café\n' });
+  assert.deepEqual((await call('fs-preview', { path: wide })).value, { text: 'café\n' });
+  assert.deepEqual((await call('fs-preview', { path: bin })).value, { text: 'Binary file (read-only)', binary: true });
 });
 
 test('fs-list: every name with its kind, size, mode and time; links with their target; the notes directory by default', async () => {
@@ -58,6 +65,18 @@ test('fs-list: every name with its kind, size, mode and time; links with their t
   assert.deepEqual((await call('fs-list', { dir: 'n.md' })).code, 'bad_request', 'a file does not list');
   assert.equal((await call('fs-list', { dir: '~/ls/none' })).code, 'bad_request');
   assert.equal((await call('fs-list', { dir: '../home' })).code, 'bad_request', 'a relative path may not climb');
+});
+
+test('fs-list skips invalid Unix names without aliasing a real replacement-character name', { skip: process.platform !== 'linux' }, async () => {
+  const visible = put('byte-names/a\uFFFD.md', 'visible\n');
+  const raw = Buffer.concat([Buffer.from(at('byte-names') + '/a'), Buffer.from([0xff]), Buffer.from('.md')]);
+  fs.writeFileSync(raw, 'raw name\n');
+  const listing = (await call('fs-list', { dir: '~/byte-names' })).value;
+  assert.equal(listing.skippedNames, 1);
+  assert.deepEqual(listing.entries.map((e: Msg) => e.name), ['a\uFFFD.md']);
+  assert.equal((await c.open('~/byte-names/a\uDCFF.md', { create: true })).error?.code, 'refused_path');
+  assert.equal((await c.open(visible)).text, 'visible\n');
+  assert.equal(fs.readFileSync(raw, 'utf8'), 'raw name\n');
 });
 
 test('fs-list and fs-stat: a directory above a refused path lists and names it; nothing in or on one is shown', async () => {

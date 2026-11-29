@@ -11,12 +11,11 @@ type Version = string | null;
 interface Connection { generation: number; tail: Promise<unknown> }
 interface Address { authority: string; dest: string; port: string; path: string }
 interface State {
-  name: string; authority: string; token: Version; bom: boolean; crlf: boolean; backedUp: boolean;
+  name: string; authority: string; token: Version; backedUp: boolean;
   timer?: number; auto?: string; autoToken?: Version; autoJob?: Promise<void>; saving?: boolean; mark?: string;
 }
 interface RemoteStat { token: Version; dir: boolean }
 interface RemoteWrite { token?: Version; conflict?: Version }
-interface ReadData { rope: Rope; bom: boolean; crlf: boolean }
 interface ReadHeader { token: Version; size: number }
 function tick() {
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -31,7 +30,7 @@ let generation = 0;
 function address(name: string): Address {
   if (/^\/ssh:(?:[^/:#@]+@)?-/.test(name)) return signal('file-error', 'SSH host must not start with -');
   const m = /^\/ssh:(?:([a-zA-Z0-9_.][a-zA-Z0-9_.-]*)@)?([a-zA-Z0-9_.][a-zA-Z0-9_.-]*)(?:#([0-9]+))?:(\/[\s\S]*)$/.exec(name);
-  if (!m || m[4].includes('\0') || !m[4].isWellFormed() || (m[3] && !(+m[3] > 0 && +m[3] <= 65535)))
+  if (!m || m[4].includes('\0') || /[\ud800-\udc7f\udd00-\udfff]/u.test(m[4]) || (m[3] && !(+m[3] > 0 && +m[3] <= 65535)))
     return signal('file-error', 'Invalid SSH file name: use /ssh:[user@]host[#port]:/path');
   const dest = m[1] ? `${m[1]}@${m[2]}` : m[2], port = m[3] ? String(+m[3]) : '';
   return { authority: `${prefix}${dest}${port ? '#' + port : ''}:`, dest, port, path: m[4] };
@@ -58,9 +57,10 @@ function offline(a: Address) {
 /* Serial per destination: otherwise two simultaneous first uses can both try to become master.
    The queue advances only after the cancelled child is reaped, even though C-g returns at once. */
 function request<T>(name: string, op: string, args: unknown[] = [], input: number | null = null,
-    label?: string, retry = false, register?: (cancel: () => void) => void): Promise<{ meta: T; data?: ReadData }> {
+    label?: string, retry = false, register?: (cancel: () => void) => void): Promise<{ meta: T; data?: Uint8Array }> {
   const a = address(name), c = connection(a);
   const supervised = op === 'grep' || op === 'project-files';
+  const raw = op === 'read' || op === 'preview';
   let cancelled = false, stop: (() => void) | undefined, lastEcho = '', lastProgress = 0, chars = 0;
   const progress = (text = '') => {
     if (!label || cancelled) return;
@@ -75,7 +75,7 @@ function request<T>(name: string, op: string, args: unknown[] = [], input: numbe
     if (cancelled) return L.quit();
     for (let attempt = 0;; attempt++) {
       const id = crypto.randomUUID(), cmd = helper + quote(JSON.stringify([id, op, a.path, ...args]));
-      const r = await globalThis.EdNativeHost.runSsh(a.dest, a.port, cmd, input, c.generation, progress, cancel => { stop = cancel; }, supervised);
+      const r = await globalThis.EdNativeHost.runSsh(a.dest, a.port, cmd, input, c.generation, progress, cancel => { stop = cancel; }, supervised, raw);
       stop = undefined;
       if (cancelled || r.status === 'cancelled') return L.quit();
       if (r.status === 'exited' && r.code === 255) {
@@ -94,8 +94,7 @@ function request<T>(name: string, op: string, args: unknown[] = [], input: numbe
       if (r.stdoutInvalidUtf8) return signal('file-error', `SSH ${op} returned non-UTF-8 text`);
       const chunks = r.stdoutChunks ?? [];
       const invalid = () => signal('file-error', 'Invalid SSH reply (unexpected shell startup output or incomplete transfer)');
-      // The preview is a 64 KiB text excerpt, but its ASCII JSON representation can be larger.
-      const limit = op === 'list' || supervised ? 64 << 20 : op === 'preview' ? 512 << 10 : 64 << 10;
+      const limit = op === 'list' || supervised ? 64 << 20 : 64 << 10;
       let header = '', i = 0;
       while (i < chunks.length) {
         const chunk = chunks[i], cut = chunk.indexOf('\n');
@@ -112,15 +111,28 @@ function request<T>(name: string, op: string, args: unknown[] = [], input: numbe
       if (!Array.isArray(envelope) || envelope.length !== 3 || envelope[0] !== id || envelope[1] !== op) return invalid();
       const meta = envelope[2] as T, bytes = r.stdoutBytes! - header.length - 1; // Python JSON header is ASCII
       if (!/^[\x20-\x7e]*$/.test(header)) return invalid();
-      if (op !== 'read') {
+      if (!raw) {
         if (bytes !== 0) return invalid();
         return { meta };
       }
       const h = envelope[2] as ReadHeader;
-      if (!h || !validToken(h.token) || !Number.isSafeInteger(h.size) || h.size < 0 || bytes !== h.size || (h.token === null && bytes !== 0)) return invalid();
-      if (typeof args[0] === 'number' && bytes > args[0])
-        return signal('file-error', 'Remote file exceeds the layout read limit');
-      const data = await decodeRead(chunks, i, name, () => cancelled);
+      if (!h || !Number.isSafeInteger(h.size) || h.size < 0 || bytes !== h.size) return invalid();
+      if (op === 'read') {
+        if (!validToken(h.token) || (h.token === null && bytes !== 0)) return invalid();
+        if (typeof args[0] === 'number' && bytes > args[0]) return signal('file-error', 'Remote file exceeds the layout read limit');
+      } else if (bytes > 65536 || !('capped' in h) || typeof h.capped !== 'boolean' || !('found' in h) || typeof h.found !== 'boolean') return invalid();
+      const data = new Uint8Array(bytes);
+      let at = 0, yieldAt = 1 << 20;
+      for (; i < chunks.length; i++) {
+        const chunk = chunks[i];
+        if (at + chunk.length > bytes) return invalid();
+        for (let j = 0; j < chunk.length; j++) {
+          data[at++] = chunk.charCodeAt(j);
+          if (at === yieldAt && at < bytes) { yieldAt += 1 << 20; await tick(); if (cancelled) L.quit(); }
+        }
+        chunks[i] = '';
+      }
+      if (at !== bytes) return invalid();
       return { meta, data };
     }
   };
@@ -138,55 +150,22 @@ const describe = <T>(name: string, op: string, args: unknown[] = [], background 
   request<T>(name, op, args, null, background ? undefined : `SSH ${op} ${printable(name)}`, false, register).then(r => r.meta);
 const stat = (name: string) => describe<RemoteStat>(name, 'stat');
 
-async function decodeRead(chunks: string[], start: number, name: string, cancelled: () => boolean): Promise<ReadData> {
-  let hasCRLF = false, hasBareLF = false, prevCR = false;
-  const bom = chunks[start]?.charCodeAt(0) === 0xfeff || (!chunks[start] && chunks[start + 1]?.charCodeAt(0) === 0xfeff);
-  let budget = 0;
-  for (let i = start; i < chunks.length; i++) {
-    const s = chunks[i];
-    if (!s) continue;
-    if (s.includes('\0')) return signal('file-error', `${printable(name)} is not a text file`);
-    hasCRLF ||= s.includes('\r\n') || (prevCR && s.startsWith('\n'));
-    hasBareLF ||= /(^|[^\r])\n/.test(prevCR && s.startsWith('\n') ? s.slice(1) : s);
-    prevCR = s.endsWith('\r');
-    budget += s.length;
-    if (budget >= 65536) { budget = 0; await tick(); if (cancelled()) L.quit(); }
-  }
-  const crlf = hasCRLF && !hasBareLF, rope = new Rope();
-  let carry = '', skipBOM = bom, done = 0;
-  for (let i = start; i < chunks.length; i++) {
-    let s = chunks[i];
-    if (!s) continue;
-    chunks[i] = '';
-    if (skipBOM) { s = s.slice(1); skipBOM = false; }
-    if (crlf) {
-      s = carry + s;
-      carry = s.endsWith('\r') ? '\r' : '';
-      if (carry) s = s.slice(0, -1);
-      s = s.replace(/\r\n/g, '\n');
-    }
-    rope.append(s);
-    done += s.length;
-    if (done >= 65536) { done = 0; await tick(); if (cancelled()) L.quit(); }
-  }
-  rope.append(carry);
-  return { rope, bom, crlf };
-}
-async function read(name: string, maxBytes?: number) {
+async function read(name: string, maxBytes?: number, coding?: EdFileCoding) {
   const { meta, data } = await request<ReadHeader>(name, 'read', maxBytes === undefined ? [] : [maxBytes], null, `Reading ${printable(name)}`);
-  return { ...data!, token: meta.token, bytes: meta.size };
+  try { return { file: EdFileCodec.decode(data!, coding), token: meta.token, bytes: meta.size }; }
+  catch (e) { return signal('file-error', `${printable(name)}: ${Ed.errorText(e)}`) as never; }
 }
 
-/* Capture one revision without flattening its rope. Each native encode call is at most 64K UTF-16
-   units; its already validated UTF-8 bytes are held through retries, not converted again. */
-async function prepare(b: EdBuffer, from: number, to: number, s?: State, background = false) {
+/* Capture one revision without flattening its rope. Keep the encoded chunks through retries. */
+async function prepare(b: EdBuffer, from: number, to: number, format?: EdFileFormat, background = false) {
   const id = N.sshInputCreate(), ver = b.ver, n = b.rope.length;
+  const bodyFormat = format?.bom ? { ...format, bom: false } : format;
   let cancelled = false;
   let shown = '';
   const run = async () => {
     const offset = (p: number) => p < 0 ? Math.max(0, n + p) : Math.min(p, n);
     const end = offset(to);
-    if (s?.bom) N.sshInputAppend(id, '\ufeff');
+    if (format?.bom) N.sshInputAppend(id, EdFileCodec.encode('', format));
     for (let pos = offset(from); pos < end;) {
       if (cancelled) L.quit();
       if (!background && !shown && end - pos > 16384) {
@@ -194,13 +173,13 @@ async function prepare(b: EdBuffer, from: number, to: number, s?: State, backgro
         Ed.scheduleRender();
       }
       if (b.ver !== ver) return signal('file-error', 'Buffer changed while preparing SSH upload');
-      let next = Math.min(end, pos + (s?.crlf ? 8192 : 16384));
+      let next = Math.min(end, pos + 8192);
       if (next < end) {
         const ch = b.rope.charCodeAt(next - 1);
         if (ch >= 0xd800 && ch <= 0xdbff) next++;
       }
       const text = b.rope.slice(pos, next);
-      try { N.sshInputAppend(id, s?.crlf ? text.replace(/\n/g, '\r\n') : text); }
+      try { N.sshInputAppend(id, bodyFormat ? EdFileCodec.encode(text, bodyFormat) : text); }
       catch (e) { return signal('file-error', String(e)); }
       pos = next;
       if (pos < end) await tick();
@@ -213,8 +192,8 @@ async function prepare(b: EdBuffer, from: number, to: number, s?: State, backgro
   } catch (e) { N.sshInputDrop(id); throw e; }
   finally { if (shown && E.echo === shown) { E.echo = ''; Ed.scheduleRender(); } }
 }
-function use(b: EdBuffer, name: string, v: { token: Version; bom: boolean; crlf: boolean }) {
-  const s: State = { name, authority: address(name).authority, token: v.token, bom: v.bom, crlf: v.crlf, backedUp: false };
+function use(b: EdBuffer, name: string, { token }: { token: Version }) {
+  const s: State = { name, authority: address(name).authority, token, backedUp: false };
   states.set(b, s);
   return s;
 }
@@ -222,7 +201,7 @@ async function open(name: string, display: boolean, maxBytes?: number) {
   const w = E.sel;
   const existing = E.buffers.find(b => b.file === name && states.has(b));
   if (existing) {
-    if (display) Ed.setWindowBuffer(existing);
+    if (display) { Ed.setWindowBuffer(existing); const notice = Ed.fileNotice(existing); if (notice) Ed.message(notice); }
     H.visited?.(existing, name, false);
     return { buffer: existing, bytes: 0 };
   }
@@ -231,13 +210,17 @@ async function open(name: string, display: boolean, maxBytes?: number) {
   if (maxBytes !== undefined && r.token === null) return { buffer: null, bytes: 0 };
   const label = printable(address(name).path.split('/').pop() || name);
   const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
-  Ed.resetLocalText(b, r.rope); b.pt = 0; b.file = name; b.mode = Ed.modeFor(name); b.modified = false;
+  b.pt = 0; b.file = name; b.mode = Ed.modeFor(name); Ed.installDiskFile(b, r.file);
   use(b, name, r);
   H.visited?.(b, name, true);
   if (display && (!w || Ed.windowList().includes(w))) Ed.setWindowBuffer(b, w);
   if (display && r.token === null) Ed.message('(New remote file)');
-  const prev = E.current; E.current = b;
-  try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = prev; }
+  const notice = Ed.fileNotice(b);
+  if (notice) { if (display) Ed.message(notice); }
+  else {
+    const prev = E.current; E.current = b;
+    try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = prev; }
+  }
   return { buffer: b, bytes: r.bytes };
 }
 
@@ -262,7 +245,7 @@ function armAutoSave(b: EdBuffer, s: State) {
     const job = s.autoJob = (async () => {
       let input: number | undefined;
       try {
-        input = await prepare(b, 0, b.rope.length, s, true);
+        input = await prepare(b, 0, b.rope.length, b.fileFormat, true);
         const { meta } = await request<RemoteWrite>(path, 'auto-save', [s.autoToken ?? null], input);
         if (typeof meta?.token !== 'string') return signal('file-error', 'Missing SSH recovery confirmation');
         s.autoToken = meta.token;
@@ -309,35 +292,36 @@ async function write(name: string, input: number, expected: Version, backup: boo
   }
 }
 async function save(b: EdBuffer, name: string) {
+  if (b.fileFormat?.binary) return signal('buffer-read-only', b);
   const old = states.get(b), same = old?.name === name ? old : undefined;
   if (old?.saving) return signal('file-error', 'This remote buffer is already saving');
   if (old) old.saving = true;
-  const ver = b.ver;
+  const ver = b.ver, format = b.fileFormat;
   let input: number | undefined;
   const backup = L.truthy(L.get('make-backup-files')) && !same?.backedUp;
   try {
-    input = await prepare(b, 0, b.rope.length, old);
+    input = await prepare(b, 0, b.rope.length, format);
     const token = await write(name, input, same?.token ?? null, backup, same);
     if (!E.buffers.includes(b)) return false;
-    const s = same || use(b, name, { token, bom: old?.bom ?? false, crlf: old?.crlf ?? false });
+    const s = same || use(b, name, { token });
     s.token = token; s.backedUp ||= backup; s.mark = undefined; b.file = name;
-    if (b.ver === ver) Ed.markSaved(b);
+    if (b.ver === ver && b.fileFormat === format) { Ed.markSaved(b); b.fileCodingVersion = undefined; }
     else armAutoSave(b, s);
     H.wrote?.(b, name);
-    if (b.ver === ver || s !== old) await removeRecovery(old);
+    if (!b.modified || s !== old) await removeRecovery(old);
     Ed.message(`Wrote ${printable(name)}`);
     return false;
   } finally { if (input !== undefined) N.sshInputDrop(input); if (old) old.saving = false; }
 }
-async function revert(b: EdBuffer) {
-  const name = b.file!, ver = b.ver, r = await read(name);
+async function revert(b: EdBuffer, coding?: EdFileCoding) {
+  const name = b.file!, ver = b.ver, r = await read(name, undefined, coding);
   if (r.token === null) return signal('file-error', `Remote file no longer exists: ${printable(name)}`);
   if (b.ver !== ver || b.file !== name || !E.buffers.includes(b)) return signal('user-error', 'Buffer changed while reverting');
   const old = states.get(b);
-  Ed.resetLocalText(b, r.rope); Ed.markSaved(b); b.marks = {}; b.jumps = [];
+  Ed.installDiskFile(b, r.file); b.fileCodingVersion = undefined; b.marks = {}; b.jumps = [];
   use(b, name, r);
   await removeRecovery(old);
-  Ed.message(`Reloaded ${printable(name)}`);
+  Ed.message(Ed.fileNotice(b) ?? `Reloaded ${printable(name)}`);
   return false;
 }
 function sameHost(src: string, dst: string) {
@@ -352,8 +336,9 @@ const fs: EdRemoteFiles = {
   openForLayout: (name, maxBytes) => open(name, false, maxBytes),
   async list(dir, background, register) {
     if (dir === null) return signal('file-error', 'No SSH directory given');
-    const a = address(dir), path = a.path.replace(/\/+$/, '') || '/';
-    return { dir: a.authority + path, home: '', ...await describe<{ entries: EdRemoteEntry[]; truncated: boolean }>(dir, 'list', [], background, register) };
+    const { authority } = address(dir);
+    const listing = await describe<{ dir: string; entries: EdRemoteEntry[]; truncated: boolean }>(dir, 'list', [], background, register);
+    return { ...listing, dir: authority + listing.dir, home: '' };
   },
   async resolve(name) { return { dir: (await stat(name)).dir, name }; },
   remove: (name, recursive) => describe(name, 'remove', [recursive]),
@@ -375,7 +360,7 @@ const fs: EdRemoteFiles = {
   async insertFile(b, name) {
     const r = await read(name);
     if (r.token === null) return signal('file-error', `No such remote file: ${printable(name)}`);
-    const p = b.pt; Ed.insertText(b, r.rope.toString()); b.pt = p; return r.rope.length;
+    const p = b.pt; Ed.insertText(b, r.file.text); b.pt = p; return r.file.text.length;
   },
   async grep(dir, pattern) {
     const a = address(dir);
@@ -390,7 +375,8 @@ const fs: EdRemoteFiles = {
     return names;
   },
   async preview(name, register) {
-    return describe<string | null>(name, 'preview', [], true, register);
+    const { meta, data } = await request<{ capped: boolean; found: boolean }>(name, 'preview', [], null, undefined, false, register);
+    return meta.found ? EdFileCodec.preview(data!, meta.capped) : null;
   },
 };
 H.remoteFiles = fs;

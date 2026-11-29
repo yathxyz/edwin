@@ -572,6 +572,7 @@ const once = new Set([
   'execute-extended-command', 'command-palette', 'evil-ex', 'isearch-forward', 'isearch-backward',
   'evil-repeat', 'evil-record-macro', 'evil-execute-macro', 'universal-argument', 'keyboard-escape-quit',
   'save-buffer', 'save-some-buffers', 'save-buffers-kill-terminal', 'write-file', 'revert-buffer',
+  'revert-buffer-with-coding-system', 'set-buffer-file-coding-system',
   'evil-write', 'evil-write-all', 'evil-save-as', 'evil-edit', 'evil-save-and-quit',
   'evil-save-modified-and-close', 'evil-save-and-quit-all', 'evil-quit', 'evil-quit-without-saving',
   'evil-quit-all', 'evil-quit-all-with-error-code', 'kill-emacs', 'suspend-frame', 'leave-frame',

@@ -195,6 +195,41 @@ test('a frame without an agent hub does not expose agent session or draft comman
   assert.deepEqual(L.commandNames().filter((name: string) => /^agent-(?:session|prompt)/.test(name)), []);
 });
 
+test('served replica receives encoding metadata and dispatches the file coding commands', async t => {
+  const { Ed: core, L: l } = freshFrame();
+  const replica = await core.bootServed({ transport: transport(dir.cfg.socket) });
+  t.after(() => replica.shutdown());
+  const id = ' frame-coding.txt', p = path.join(dir.dirs.notes, id);
+  fs.writeFileSync(p, Buffer.from('café\n', 'latin1'));
+  const b = await core.visit(id); core.setWindowBuffer(b);
+  assert.equal(b.text, 'café\n');
+  assert.deepEqual({ ...b.fileFormat }, { encoding: 'latin-1', bom: false, eol: 'lf', binary: false });
+  l.call('set-buffer-file-coding-system', ['utf-8-bom']);
+  await until(() => b.fileFormat.encoding === 'utf-8' && b.fileFormat.bom, 'live coding metadata');
+  assert.equal(b.modified, true);
+  assert.equal((await replica.save(b)).error, undefined);
+  assert.deepEqual(fs.readFileSync(p), Buffer.from('\ufeffcafé\n'));
+  l.call('revert-buffer-with-coding-system', ['latin-1']);
+  await until(() => b.fileFormat.encoding === 'latin-1', 'reverted coding metadata');
+  assert.equal(b.text, 'ï»¿cafÃ©\n');
+  assert.deepEqual(fs.readFileSync(p), Buffer.from('\ufeffcafé\n'));
+  const binId = 'frame-binary.ts';
+  fs.writeFileSync(path.join(dir.dirs.notes, binId), Buffer.from([0, 0xff, 0x41]));
+  const binary = await core.visit(binId);
+  assert.equal(binary.readOnly, true);
+  assert.equal(binary.fileFormat.binary, true);
+  assert.equal(binary.text, '\x00ÿA');
+  assert.match(core.getBuffer('*Messages*').text, /binary file opened read-only/i);
+  const foldId = 'frame-to-binary.txt', foldPath = path.join(dir.dirs.notes, foldId);
+  fs.writeFileSync(foldPath, 'a\nb\n');
+  const folded = await core.visit(foldId);
+  core.setBufferFolds(folded, [{ s: 1, e: 3 }]);
+  fs.writeFileSync(foldPath + '~', Buffer.from([0, 0xff, 0x41]));
+  fs.renameSync(foldPath + '~', foldPath);
+  await until(() => folded.fileFormat.binary && folded.text === '\x00ÿA', 'live binary replacement');
+  assert.equal(core.getBufferFolds(folded).length, 0);
+});
+
 test('restoring a shared file opens a fresh replica through edwind', async t => {
   const id = note('layout-shared.md', '# heading\ntext from edwind\n');
   const { Ed: core, L: l } = freshFrame();

@@ -67,20 +67,24 @@ async function* compactLines(job: CompactPrefix, header: JournalHeader, result: 
   const base = header.base.ver;
   let old: JournalHeader | undefined, last = 0;
   let anchors: AnchorsLine | undefined;
-  yield JSON.stringify(header) + '\n'; result.lines++;
+  let fileState: JournalHeader['fileState'];
   for await (const raw of prefix(job)) {
     if (!raw) continue;
     const line = JSON.parse(raw) as JournalHeader | JournalLine;
     if (!old) {
       if (line.t !== 'hdr' || line.jid !== header.jid || line.base.ver > base) throw new Error('journal base changed during compaction');
       old = line; last = line.base.ver;
+      // The initial state belongs in the header. Only later durable changes need a checkpoint line.
+      yield JSON.stringify({ ...header, fileState: old.fileState }) + '\n'; result.lines++;
     } else if (line.t === 'b') {
       if (line.ver !== ++last) throw new Error('non-contiguous journal compaction prefix');
       if (last > base) { yield raw + '\n'; result.lines++; }
     } else if (line.t === 'a') anchors = line;
+    else if (line.t === 'file-format') fileState = line.state;
     // A rename before the captured byte offset is already reflected in the new header.
   }
   if (!old || last < base) throw new Error('journal compaction prefix does not cover the new base');
+  if (fileState) { yield JSON.stringify({ t: 'file-format', state: fileState }) + '\n'; result.lines++; }
   anchors = job.anchors ?? anchors;
   if (anchors?.anchors.length) {
     await advanceAnchors(job, anchors);

@@ -22,6 +22,19 @@ const driveRoot = /^[a-z]:\//i;
 const upperDrive = (p: string): string => /^[a-z]:/i.test(p) ? p[0].toUpperCase() + p.slice(1) : p;
 const deviceName = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]) *(?:\.|$)/i;
 
+/* Unix syscalls accept raw bytes, but edwind's authorization compares canonical string paths.
+   Never let Node's replacement decoding alias an unrepresentable name with a real U+FFFD name. */
+const pathDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+export function decodePathName(bytes: string | Buffer): string | null {
+  if (typeof bytes === 'string') return /[\uD800-\uDFFF]/u.test(bytes) ? null : bytes;
+  try { return pathDecoder.decode(bytes); } catch { return null; }
+}
+export function checkPathName(name: string): void {
+  if (decodePathName(name) === null) throw new PathError('refused_path', `edwind cannot address the non-UTF-8 path ${JSON.stringify(name)}`);
+}
+export const directoryNames = (dir: string): (string | Buffer)[] =>
+  windows ? fs.readdirSync(dir) : fs.readdirSync(dir, { encoding: 'buffer' });
+
 /* Validate before path.join/resolve can erase a component or interpret a namespace. */
 export function windowsPathId(raw: string): { id: string; kind: 'absolute' | 'home' | 'relative' } {
   const id = upperDrive(slashWindows(raw));
@@ -101,13 +114,20 @@ export const windowsEntry = (p: string): string => windowsRealPath(windowsAbsolu
 
 /* Configuration inputs may retain a trailing directory separator, not ambiguous components. */
 export function absoluteFilePath(p: string): string {
+  checkPathName(p);
   if (!windows) return path.resolve(expandHome(p));
   if (p.length > 3 && /[/\\]$/.test(p)) p = p.slice(0, -1);
   if (windowsPathId(p).kind === 'home') return windowsOperand(p, '').path;
   return windowsAbsolute(p);
 }
 
-export const canonicalFilePath = (p: string): string => windows ? windowsReal(windowsAbsolute(p)) : fs.realpathSync.native(p);
+export function canonicalFilePath(p: string): string {
+  checkPathName(p);
+  if (windows) return windowsReal(windowsAbsolute(p));
+  const real = decodePathName(fs.realpathSync.native(p, { encoding: 'buffer' }));
+  if (real === null) throw new PathError('refused_path', `${p}: resolves to a non-UTF-8 path edwind cannot address`);
+  return real;
+}
 
 /* Match a configured path when it cannot yet be resolved, without using this to grant access. */
 export const underConfigured = (p: string, root: string): boolean => windows ? windowsUnder(p, root, true) : under(p, root);
@@ -131,17 +151,18 @@ export function relativeFileId(p: string, root: string): string | null {
 /* A real path: REAL, whether it exists, whether the last component was a symlink, and its lstat when known. */
 export interface RealPath { real: string; exists: boolean; symlink: boolean; stat?: fs.Stats | null }
 export function realPath(p: string): RealPath {
+  checkPathName(p);
   if (windows) return windowsRealPath(absoluteFilePath(p), true);
   const abs = path.resolve(expandHome(p));
   const parent = path.dirname(abs), base = path.basename(abs);
   let realParent: string;
-  try { realParent = fs.realpathSync.native(parent); } catch (e) { throw new PathError(e.code === 'ENOENT' || e.code === 'ENOTDIR' ? 'no_buffer' : 'refused_path', `${parent}: ${e.code}`); }
+  try { realParent = canonicalFilePath(parent); } catch (e) { if (e instanceof PathError) throw e; throw new PathError(e.code === 'ENOENT' || e.code === 'ENOTDIR' ? 'no_buffer' : 'refused_path', `${parent}: ${e.code}`); }
   const full = path.join(realParent, base);
   let st: fs.Stats | null = null;
   try { st = fs.lstatSync(full); } catch (e) { if (e.code !== 'ENOENT') throw new PathError('refused_path', `${full}: ${e.code}`); }
   if (st && st.isSymbolicLink()) {
-    try { return { real: fs.realpathSync.native(full), exists: true, symlink: true }; }
-    catch (e) { return { real: full, exists: false, symlink: true }; }
+    try { return { real: canonicalFilePath(full), exists: true, symlink: true }; }
+    catch (e) { if (e instanceof PathError) throw e; return { real: full, exists: false, symlink: true }; }
   }
   return { real: full, exists: !!st, symlink: false, stat: st };
 }
@@ -208,6 +229,7 @@ export class Authority {
     if (typeof id !== 'string' || !id) throw new PathError('bad_id', 'buffer id must be a non-empty string');
     if (id.startsWith('name:')) { const name = id.slice(5); if (!name) throw new PathError('bad_id', 'empty buffer name'); return { kind: 'name', name }; }
     if (id.includes('\0')) throw new PathError('bad_id', 'buffer id contains NUL');
+    checkPathName(id);
     if (windows) {
       const operand = windowsOperand(id, this.notesDir);
       const r = windowsRealPath(operand.path, true);

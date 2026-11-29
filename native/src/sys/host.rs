@@ -1,5 +1,7 @@
 //! The platform floor shared by the startup snapshot generator and the executable.
 
+use std::ffi::{OsStr, OsString};
+
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod unix;
@@ -15,6 +17,17 @@ pub use windows::*;
 /// A remote edwind: `ssh://DEST/SOCKET`, where DEST is an ssh destination.
 pub const SSH_PREFIX: &str = "ssh://";
 
+/// Split around an ASCII delimiter, dropping `skip` delimiter bytes from the suffix.
+pub fn split_os_ascii<'a>(value: &'a OsStr, delimiter: &str, skip: usize) -> Option<(&'a OsStr, &'a OsStr)> {
+    assert!(!delimiter.is_empty() && delimiter.is_ascii() && skip <= delimiter.len());
+    let bytes = value.as_encoded_bytes();
+    let i = bytes.windows(delimiter.len()).position(|part| part == delimiter.as_bytes())?;
+    // SAFETY: both cuts are at or inside a nonempty ASCII substring of this OsStr.
+    Some(unsafe {
+        (OsStr::from_encoded_bytes_unchecked(&bytes[..i]), OsStr::from_encoded_bytes_unchecked(&bytes[i + skip..]))
+    })
+}
+
 /// EDWIN_SSH may name a launcher such as `wsl.exe ssh` followed by SSH options.
 pub fn ssh_launcher() -> (String, Vec<String>, Vec<String>) {
     let setting = std::env::var("EDWIN_SSH").unwrap_or_default();
@@ -28,13 +41,10 @@ pub fn ssh_launcher() -> (String, Vec<String>, Vec<String>) {
     (program.to_owned(), launcher, words.map(str::to_owned).collect())
 }
 
-fn ssh_command(spec: &str) -> Result<std::process::Command, String> {
-    let Some(i) = spec.find('/') else {
-        return Err(format!(
-            "{SSH_PREFIX}{spec} names no socket: say HOST:/PATH"
-        ));
+fn ssh_command(spec: &OsStr) -> Result<std::process::Command, String> {
+    let Some((dest, socket)) = split_os_ascii(spec, "/", 0) else {
+        return Err(format!("{SSH_PREFIX}{} names no socket: say HOST:/PATH", spec.to_string_lossy()));
     };
-    let (dest, socket) = spec.split_at(i);
     if dest.is_empty() {
         return Err("no host in the ssh:// address".into());
     }
@@ -53,14 +63,38 @@ fn ssh_command(spec: &str) -> Result<std::process::Command, String> {
     cmd.args(launcher)
         .args(["-o", "BatchMode=yes"])
         .args(options)
-        .args(["-o", "ConnectTimeout=10", "-W", socket, "--"])
-        .arg(format!("{SSH_PREFIX}{dest}"));
+        .args(["-o", "ConnectTimeout=10", "-W"])
+        .arg(socket)
+        .arg("--");
+    let mut address = OsString::from(SSH_PREFIX);
+    address.push(dest);
+    cmd.arg(address);
     Ok(cmd)
+}
+
+/// Strip an ASCII protocol prefix without requiring the pathname following it to be Unicode.
+pub fn ssh_spec(path: &OsStr) -> Option<&OsStr> {
+    let suffix = path.as_encoded_bytes().strip_prefix(SSH_PREFIX.as_bytes())?;
+    // SAFETY: this suffix starts immediately after a known nonempty ASCII prefix.
+    Some(unsafe { OsStr::from_encoded_bytes_unchecked(suffix) })
+}
+
+/// The largest UTF-8 prefix that does not end with an unfinished character. Malformed bytes
+/// inside that prefix are not dropped or replaced here.
+pub fn utf8_prefix_len(buf: &[u8]) -> usize {
+    let start = buf.len().saturating_sub(3);
+    if let Some(i) = buf[start..].iter().rposition(|b| b & 0xc0 != 0x80) {
+        let split = start + i;
+        if std::str::from_utf8(&buf[split..]).is_err_and(|err| err.error_len().is_none()) {
+            return split;
+        }
+    }
+    buf.len()
 }
 
 #[derive(Default)]
 pub struct Ready {
-    pub input: Option<String>,
+    pub input: Option<OsString>,
     pub signals: Vec<&'static str>,
     pub socket_lines: Vec<(u32, Option<String>)>,
     pub tty_gone: bool,
