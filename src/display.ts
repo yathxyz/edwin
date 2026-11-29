@@ -861,7 +861,7 @@ function input(f: EdFrame, ev: EdDisplayEvent) {
         Ed.feedClipboardCommand({
           name: 'system-clipboard-yank',
           valid: () => E.frame === f && clipboardRequests.get(f) === pending,
-          run() {
+          async run() {
             Ed.checkRO(E.current);
             if (text !== undefined) return yankClipboardText(text);
             return readClipboard('clipboard', value => yankClipboardText(text = value));

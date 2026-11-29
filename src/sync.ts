@@ -499,7 +499,8 @@ function onEdits(msg: SyncEditsMsg) {
   let i = b.inflight ? 0 : 1, previous: SharedGroup['key'] | undefined;
   let liveCursors: SharedCursors | undefined;
   while (batch) {
-    const next = b.queue[i++], key = batch.undo.g;
+    const next: SyncBatch | undefined = b.queue[i++];
+    const key: SharedGroup['key'] = batch.undo.g;
     const group = s.pendingGroups.get(key), cursors = group?.cursors;
     // R is in the coordinates before this batch; Rp is in the coordinates after it.
     // Only a remote edit that sequences before a snapshot's boundary belongs in the
