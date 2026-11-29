@@ -2,29 +2,30 @@
 
 (function () {
 'use strict';
-interface Parsed { text: string; starts: number[]; id?: string | number; version?: number }
+interface Parsed { text: string; starts: number[]; id?: string | number; version?: number; rope?: WeakRef<object> }
 interface Budget { work: number; segmenter?: Intl.Segmenter }
 interface Tokens { ids: number[]; bounds: number[] }
 interface PoolRealm { EdPool?: { define(name: string, job: typeof sideDiffJob, deps: Function[]): void } }
 
 /* A function rather than a closure constant so the host can ship it with the job's other deps. */
 function sideDiffLimits(): SideDiffLimits {
-  return { chars: 8 * 1024 * 1024, lines: 400_000, rows: 50_000, work: 4_000_000,
+  return { chars: 8 * 1024 * 1024, lines: 400_000, lineChars: 8192, rows: 50_000, work: 4_000_000,
     wordChars: 4096, wordTokens: 512, wordWork: 16_000 };
 }
-function sideDiffScan(text: string, from: number, to: number, starts: number[], limit: number) {
+function sideDiffScan(text: string, from: number, to: number, starts: number[], lines: number, lineChars: number) {
   while (from < to) {
-    if (starts.length === limit) return false;
-    starts.push(from);
+    if (starts.length === lines) return 'size';
     const nl = text.indexOf('\n', from);
     // to is either EOF or a verified line boundary (which its preceding LF closes).
-    from = nl < 0 ? to : nl + 1;
+    const end = nl < 0 ? to : nl + 1;
+    if (end - from > lineChars && sideDiffContentEnd(text, from, end) - from > lineChars) return 'line';
+    starts.push(from);
+    from = end;
   }
-  return true;
 }
 function sideDiffLineStarts(text: string): number[] {
   const starts: number[] = [];
-  sideDiffScan(text, 0, text.length, starts, Infinity);
+  sideDiffScan(text, 0, text.length, starts, Infinity, Infinity);
   starts.push(text.length);
   return starts;
 }
@@ -62,22 +63,28 @@ function sideDiffSuffixLine(src: Parsed, other: string, chars: number) {
   return otherStart > 0 && other.charCodeAt(otherStart - 1) !== 10 ? i + 1 : i;
 }
 function sideDiffRead(source: SideDiffSource, ctx: SideDiffJobCtx | undefined, previous: Parsed | undefined,
-                      limits: SideDiffLimits): Parsed | 'binary' | null {
-  let text: string, id: Parsed['id'], version: Parsed['version'];
+                      limits: SideDiffLimits): Parsed | Exclude<SideDiffResult, SideDiffSuccess> {
+  let text: string, id: Parsed['id'], version: Parsed['version'], rope: Parsed['rope'];
   if (typeof source === 'string') text = source;
   else {
     if (!ctx) throw new Error('Side diff buffer references require a pool context');
     id = source.id; version = ctx.version(id);
-    // A pool mirror's version identifies immutable text for its buffer ID.
-    if (previous && previous.id === id && previous.version === version) return previous;
-    if ((ctx.rope?.(id)?.length ?? 0) > limits.chars) return null;
+    const currentRope = ctx.rope?.(id);
+    if (currentRope && currentRope.length > limits.chars) return { status: 'limit', reason: 'size' };
+    const cachedRope = previous?.rope?.deref();
+    // A reset can replace a mirror with a different rope at the same ID and version.
+    if (previous && currentRope && cachedRope === currentRope && previous.id === id && previous.version === version) return previous;
+    // Do not keep an evicted mirror alive just to identify its prepared text.
+    if (currentRope && typeof WeakRef === 'function') {
+      rope = cachedRope === currentRope ? previous?.rope : new WeakRef(currentRope);
+    }
     text = ctx.buffer(id);
   }
-  if (text.length > limits.chars) return null;
-  if (previous?.text === text) return { text, starts: previous.starts, id, version };
-  if (text.includes('\0')) return 'binary';
+  if (text.length > limits.chars) return { status: 'limit', reason: 'size' };
+  if (previous?.text === text) return { text, starts: previous.starts, id, version, rope };
+  if (text.includes('\0')) return { status: 'binary' };
   // Store only offsets, not substring keys (a sliced key can retain a previous full text).
-  // Shift reused suffix offsets; scan only complete lines intersecting the changed part.
+  // Reused complete lines were already checked; rescan the changed part, including its boundaries.
   let starts: number[];
   if (previous) {
     const [prefixChars, suffixChars] = sideDiffCommon(previous.text, text);
@@ -87,14 +94,16 @@ function sideDiffRead(source: SideDiffSource, ctx: SideDiffJobCtx | undefined, p
     const from = previous.starts[prefix], to = previous.starts[suffix] + delta;
     starts = previous.starts.slice(0, prefix);
     const reused = previous.starts.length - 1 - suffix;
-    if (!sideDiffScan(text, from, to, starts, limits.lines - reused)) return null;
+    const reason = sideDiffScan(text, from, to, starts, limits.lines - reused, limits.lineChars);
+    if (reason) return { status: 'limit', reason };
     for (let i = suffix; i < previous.starts.length - 1; i++) starts.push(previous.starts[i] + delta);
   } else {
     starts = [];
-    if (!sideDiffScan(text, 0, text.length, starts, limits.lines)) return null;
+    const reason = sideDiffScan(text, 0, text.length, starts, limits.lines, limits.lineChars);
+    if (reason) return { status: 'limit', reason };
   }
   starts.push(text.length);
-  return { text, starts, id, version };
+  return { text, starts, id, version, rope };
 }
 function sideDiffContentEnd(text: string, from: number, to: number) {
   if (text.charCodeAt(to - 1) !== 10 || to === from) return to;
@@ -272,9 +281,9 @@ function sideDiffJob(args: SideDiffArgs, ctx?: SideDiffJobCtx): SideDiffResult {
   const limits = sideDiffLimits(), budget: Budget = { work: limits.work };
   const cacheKey = 'side-diff:parsed', cache = ctx?.state.get(cacheKey) as [Parsed, Parsed] | undefined;
   const left = sideDiffRead(args.left, ctx, cache?.[0], limits);
-  const right = left && left !== 'binary' ? sideDiffRead(args.right, ctx, cache?.[1], limits) : left;
-  if (left === 'binary' || right === 'binary') return { status: 'binary' };
-  if (!left || !right) return { status: 'limit', reason: 'size' };
+  if ('status' in left) return left;
+  const right = sideDiffRead(args.right, ctx, cache?.[1], limits);
+  if ('status' in right) return right;
   ctx?.state.set(cacheKey, [left, right]);
   const leftLines = left.starts.length - 1, rightLines = right.starts.length - 1, hunks: SideDiffHunk[] = [];
   const ok: SideDiffSuccess = { status: 'ok', leftLines, rightLines, hunks };

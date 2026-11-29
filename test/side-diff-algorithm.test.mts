@@ -124,21 +124,73 @@ test('worker-local prepared lines follow changed mirror versions and never re-re
   const left = 'a\r\nb\nlast';
   const cases = [left, `${left}\r\n`, 'a\r\nnew\nb\nlast\n', 'b\nlast\n', 'xb\nlast\n', 'last', '', '\n', 'a\n', 'a', 'a\r\nb\nlast'];
   let right = left, version = 0, leftReads = 0, rightReads = 0;
+  const leftRope = { length: left.length }, rightRope = { length: right.length };
   const ctx: SideDiffJobCtx = {
     state: new Map(),
     version: id => id === 0 ? 0 : version,
+    rope: id => id === 0 ? leftRope : rightRope,
     buffer: id => id === 0 ? (++leftReads, left) : (++rightReads, right),
   };
   for (const [i, text] of cases.entries()) {
-    right = text; version = i;
+    right = text; rightRope.length = text.length; version = i;
     const options = { ignoreWhitespace: i % 2 === 0 };
     assert.deepEqual(job({ left: { id: 0 }, right: { id: 'mutable' }, ...options }, ctx), diff(left, right, options));
   }
   assert.equal(leftReads, 1);
   assert.equal(rightReads, cases.length);
-  // Same version, different buffer identity must not reuse the prior parse.
-  right = 'replacement';
+  // A different buffer ID must not reuse the prior parse, even with the same rope and version.
+  right = 'replacement'; rightRope.length = right.length;
   assert.deepEqual(job({ left: { id: 0 }, right: { id: 'different' } }, ctx), diff(left, right));
+});
+
+test('prepared text is refreshed on a same-ID, same-version mirror reset or without rope identity', () => {
+  const left = 'header\nab\ncd\ntail\n', replacement = 'header\nabc\nd\ntail\n';
+  const args = { left, right: { id: 'reset' } };
+  const expected = diff(left, replacement);
+  for (const identity of ['present', 'missing', 'null']) {
+    let right = left, rope = { length: right.length }, reads = 0;
+    const ctx: SideDiffJobCtx = {
+      state: new Map(), version: () => 0, buffer: () => (++reads, right),
+    };
+    if (identity !== 'missing') ctx.rope = () => identity === 'present' ? rope : null;
+    assert.deepEqual(job(args, ctx), diff(left, left), identity);
+    right = replacement; rope = { length: right.length };
+    assert.deepEqual(job(args, ctx), expected, identity);
+    assert.deepEqual(job(args, ctx), expected, identity);
+    assert.equal(reads, identity === 'present' ? 2 : 3, identity);
+  }
+});
+
+test('physical line limit counts UTF-16 content rather than code points or terminators', () => {
+  const atLimit = '😀'.repeat(Math.floor(limits.lineChars / 2)) + 'x'.repeat(limits.lineChars % 2);
+  const overflow = { status: 'limit', reason: 'line' };
+  for (const terminator of ['', '\n', '\r\n']) {
+    const valid = `header\n${atLimit}${terminator}`;
+    const invalid = `header\n${atLimit}x${terminator}`;
+    assert.equal(diff(valid, valid).leftLines, 2);
+    assert.deepEqual(job({ left: '', right: invalid }), overflow);
+  }
+  const bareCR = `${atLimit}\r`;
+  assert.deepEqual(job({ left: bareCR, right: bareCR }), overflow);
+});
+
+test('incremental scans recheck line length on a same-length replacement between reused lines', () => {
+  const atLimit = 'a'.repeat(limits.lineChars);
+  const left = `header\n${atLimit}\r\nfooter\n`;
+  const args = { left, right: { id: 'editable' } };
+  let right = left, version = 0;
+  const rope = { get length() { return right.length; } };
+  const ctx: SideDiffJobCtx = {
+    state: new Map(), version: () => version, rope: () => rope, buffer: () => right,
+  };
+  assert.deepEqual(job(args, ctx), diff(left, left));
+  right = `header\n${atLimit}x\nfooter\n`;
+  version++;
+  assert.equal(right.length, left.length);
+  assert.deepEqual(job(args, ctx), { status: 'limit', reason: 'line' });
+  right = `header\n${atLimit.slice(1)}x\nfooter\n`;
+  version++;
+  assert.deepEqual(job(args, ctx), diff(left, right));
 });
 
 test('size, edit work, output rows, and binary input terminate without partial hunks', () => {
