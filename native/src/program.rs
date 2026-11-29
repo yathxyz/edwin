@@ -10,6 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "remote_ssh.rs"]
+mod remote_ssh;
+
+const SSH_OUTPUT_LIMIT: usize = 64 << 20;
 const OUTPUT_LIMIT: usize = 4 << 20; // raw bytes per stream, retained from the beginning
 const CHUNK: usize = 8192;
 const RUN_LIMIT: usize = 8;
@@ -36,11 +40,13 @@ struct Pending {
     kept: [usize; 2],
     stdout_truncated: bool,
     status: Option<Status>,
+    ssh: bool,
 }
 
 impl Pending {
     fn append(&mut self, stream: usize, bytes: &[u8]) {
-        let n = bytes.len().min(OUTPUT_LIMIT - self.kept[stream]);
+        let limit = if self.ssh && stream == 0 { SSH_OUTPUT_LIMIT } else { OUTPUT_LIMIT };
+        let n = bytes.len().min(limit - self.kept[stream]);
         self.output[stream].extend_from_slice(&bytes[..n]);
         self.kept[stream] += n;
         if stream == 0 && n < bytes.len() {
@@ -83,6 +89,7 @@ impl Drop for CancelOnExit {
         for (_, run) in runs {
             let _ = run.worker.join();
         }
+        remote_ssh::cleanup();
     }
 }
 
@@ -91,6 +98,7 @@ pub fn start(
     args: Vec<String>,
     input: Option<String>,
     timeout: Duration,
+    ssh: Option<u32>,
 ) -> io::Result<u32> {
     PROGRAMS.with(|programs| {
         let mut programs = programs.borrow_mut();
@@ -100,12 +108,15 @@ pub fn start(
             )));
         }
         let started = Instant::now();
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            pending: Mutex::new(Pending { ssh: ssh.is_some(), ..Pending::default() }),
+            cancelled: AtomicBool::new(false),
+        });
         let state = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("edwin-program".into())
             .spawn(move || {
-                let status = run(program, args, input, started, timeout, &state);
+                let status = run(program, args, input, started, timeout, &state, ssh);
                 state.pending.lock().unwrap().status = Some(status);
             })?;
         programs.next = programs.next.wrapping_add(1);
@@ -180,6 +191,7 @@ fn run(
     started: Instant,
     timeout: Duration,
     state: &Shared,
+    ssh: Option<u32>,
 ) -> Status {
     let remaining = || {
         if state.cancelled.load(Ordering::Relaxed) {
@@ -202,8 +214,13 @@ fn run(
     let mut input = input.as_deref().unwrap_or("").as_bytes();
     let spawn = || {
         remaining()?;
-        let mut command = platform::command(&program).map_err(spawn_error)?;
-        command.args(args);
+        let mut command = if let Some(generation) = ssh {
+            remote_ssh::command(&program, args, input.len(), generation).map_err(spawn_error)?
+        } else {
+            let mut command = platform::command(&program).map_err(spawn_error)?;
+            command.args(args);
+            command
+        };
         let pipes = Pipes::new(&mut command, !input.is_empty()).map_err(Status::Error)?;
         remaining()?;
         let (child, group) = platform::spawn(&mut command).map_err(spawn_error)?;

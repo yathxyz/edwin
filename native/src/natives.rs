@@ -618,7 +618,8 @@ fn program_start(
     if !ms.is_finite() || ms < 0.0 {
         return throw(scope, "program timeout must be a finite nonnegative number");
     }
-    match program::start(name, argv, input, Duration::from_millis(ms.ceil() as u64)) {
+    let ssh = if args.get(4).is_undefined() { None } else { args.get(4).uint32_value(scope) };
+    match program::start(name, argv, input, Duration::from_millis(ms.ceil() as u64), ssh) {
         Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
         Err(err) => throw(scope, &sys_msg(&err)),
     }
