@@ -28,6 +28,7 @@ function refusal(): string | null {
   if (host.kind === 'browser') return 'No processes in a web frame: they run in the desktop program (edwin, edwinclient)';
   if (!host.proc) return 'No processes here: only the desktop program (edwin, edwinclient) starts them';
   if (replays > 0) return 'No process starts while the image replays';
+  if (globalThis.EdCursors?.replaying()) return 'No process starts during multiple-cursor replay';
   return null;
 }
 function allowed(): EdHostProc {
@@ -322,6 +323,7 @@ function replay<T>(fn: () => T): T {
 function openUrl(target: string, opts: { confirmed?: boolean } = {}): string | null {
   if (typeof target !== 'string' || !target) return 'Nothing to open';
   if (replays > 0) return 'Nothing opens while the image replays';
+  if (globalThis.EdCursors?.replaying()) return 'Nothing opens during multiple-cursor replay';
   return Ed.host.openUrl(target, opts.confirmed === true);
 }
 

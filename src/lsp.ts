@@ -1659,6 +1659,7 @@ function heldBy(s: Session): Held {
 /* Preflight without visiting anything or firing hooks. Revalidate the paths and regular-file stamps just
    before core commits the batches. Only the held buffers are modified, not the filesystem. */
 function applyEdit(s: Session, edit: unknown, own: EdBuffer, held: Held | null) {
+  if (globalThis.EdCursors?.replaying()) return refuse('a workspace edit cannot run during multiple-cursor replay');
   const f = Ed.host.files, root = s.root;
   const nm = (p: string) => cut(clean(under(p, root) ?? abbr(p)).replace(/\n/g, ' '), 200);
   const fes = fileEdits(edit, nm);
@@ -2213,6 +2214,7 @@ const refuseItem = (why: string): never => signal('user-error', `The completion 
    range is not on point's line around where it was asked (LSP's rule: a server may not replace text elsewhere
    through it), and when an other edit runs past the end, ends before it starts, overlaps another or the item's. */
 function insertItem(a: CompletionAnswer, it: CompletionItem, b: EdBuffer) {
+  if (globalThis.EdCursors?.replaying()) refuseItem('its edit cannot run during multiple-cursor replay');
   Ed.checkRO(b);
   const typed = b.pt - a.req;
   if (b.pt < a.req || b.rope.slice(0, a.req) !== a.text.slice(0, a.req) || b.rope.slice(b.pt) !== a.text.slice(a.req))

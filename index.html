@@ -14,6 +14,7 @@
   --page: #efe9dd; --bg: #fbf7f0; --fg: #000000; --dim: #595959; --rule: #c4b8ab; --gutter: #7f7f7f;
   --menu-bg: #efe9dd; --menu-fg: #3a3a3a; --ml-bg: #cab9b2; --ml-fg: #000000; --ml-dim: #3a3a3a; --ml-inactive: #dfd9cf;
   --cursor: #000000; --cursor-fg: #fbf7f0; --region: #c2bcb5; --match: #79a8ff; --lazy: #c0efff;
+  --cursor-secondary: #d5c0e4;
   --paren: #7fdfcf; --mismatch: #ffa0a0; --bell: #a60000; --hl: #f1d5d0; --pulse: #ffdfa0;
   --kw: #531ab6; --fn: #721045; --st: #3548cf; --dc: #2a5045; --cm: #7f0000; --co: #0000b0; --pa: #7f7f7f;
   --ty: #005f5f; --bi: #8f0075; --pr: #005e8b;
@@ -32,6 +33,7 @@
     --page: #0d0e1c; --bg: #0d0e1c; --fg: #ffffff; --dim: #989898; --rule: #3d3f5a; --gutter: #7e7e7e;
     --menu-bg: #1d2235; --menu-fg: #b8b8b8; --ml-bg: #484d67; --ml-fg: #ffffff; --ml-dim: #cfcfcf; --ml-inactive: #292d48;
     --cursor: #ff66ff; --cursor-fg: #0d0e1c; --region: #555a66; --match: #2f7f9f; --lazy: #1f3f4f;
+    --cursor-secondary: #644b74;
     --paren: #2f7f9f; --mismatch: #7f1f1f; --bell: #ff5f59; --hl: #303a6f; --pulse: #5f4f2f;
     --kw: #b6a0ff; --fn: #feacd0; --st: #79a8ff; --dc: #9ac8e0; --cm: #ff9f80; --co: #00bcff; --pa: #7e7e7e;
     --ty: #6ae4b9; --bi: #f78fe7; --pr: #00d3d0;
@@ -48,6 +50,7 @@
   --page: #0d0e1c; --bg: #0d0e1c; --fg: #ffffff; --dim: #989898; --rule: #3d3f5a; --gutter: #7e7e7e;
   --menu-bg: #1d2235; --menu-fg: #b8b8b8; --ml-bg: #484d67; --ml-fg: #ffffff; --ml-dim: #cfcfcf; --ml-inactive: #292d48;
   --cursor: #ff66ff; --cursor-fg: #0d0e1c; --region: #555a66; --match: #2f7f9f; --lazy: #1f3f4f;
+  --cursor-secondary: #644b74;
   --paren: #2f7f9f; --mismatch: #7f1f1f; --bell: #ff5f59; --hl: #303a6f; --pulse: #5f4f2f;
   --kw: #b6a0ff; --fn: #feacd0; --st: #79a8ff; --dc: #9ac8e0; --cm: #ff9f80; --co: #00bcff; --pa: #7e7e7e;
   --ty: #6ae4b9; --bi: #f78fe7; --pr: #00d3d0;
@@ -115,6 +118,8 @@ body {
 .im { background: var(--match); }
 .pm { background: var(--paren); }
 .px { background: var(--mismatch); }
+.cursor-secondary { background: var(--cursor-secondary); box-shadow: inset 0 0 0 1px currentColor; }
+.text .cursor-secondary[data-len] { display: inline; }
 .cur { background: var(--cursor); color: var(--cursor-fg) !important; border-radius: 1px; }
 .cur.bar { background: transparent; color: inherit !important; box-shadow: inset 2px 0 0 var(--cursor); border-radius: 0; }
 .cur.hbar { background: transparent; color: inherit !important; box-shadow: inset 0 -3px 0 var(--cursor); border-radius: 0; }
@@ -252,6 +257,7 @@ const scmLoaded = (async () => {
 <script src="src/fuzzy.js"></script>
 <script src="src/undo-tree.js"></script>
 <script src="src/editor-core.js"></script>
+<script src="src/multiple-cursors.js"></script>
 <script src="src/editor-prims.js"></script>
 <script src="src/evil-core.js"></script>
 <script src="src/pool.js"></script>

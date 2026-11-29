@@ -648,6 +648,7 @@ interface Rope {
   flat: string | null;
   ci: number;
   reset(s: string): void;
+  fork(): Rope;
   readonly length: number;
   fix(): void;
   /* the chunk holding P */
@@ -855,10 +856,11 @@ interface EdBuffer extends SchemeForeign {
   /* the Lisp dialect _lc was lexed in */
   _ldia?: string;
   _lexBusy?: boolean;
-  /* codeLexOf's cache: the version and the language it was made for, and its classes */
-  _cxv?: number;
-  _cxk?: string;
-  _cxc?: Uint8Array;
+  /* codeLexOf's cached version, syntax, classes and outer-code checkpoint offsets */
+  _codeLex?: {
+    ver: number; mode: string | undefined; line: string | null; open: string | null; close: string | null;
+    cls: Uint8Array; clean: number[];
+  };
   /* a frame's minibuffer */
   minibuf?: boolean;
   /* the window start it was last shown at (setWindowBuffer) */
@@ -1154,6 +1156,8 @@ interface EdMiniOpts {
   onChange?: (text: string) => void;
   onSelect?: (cand: string | null, text: string) => void;
   onExit?: () => void;
+  /* Handle a key within this prompt, returning true to skip normal dispatch. */
+  onKey?: (key: string) => boolean;
   /* the input must be a candidate */
   require?: boolean;
   def?: string;
@@ -1228,6 +1232,8 @@ interface EdRun {
   k?: string;
   t?: string;
 }
+/* A secondary cursor's point and selection, scoped to the window being rendered. */
+type EdRenderCursor = Pick<EdBuffer, 'pt' | 'mark' | 'markActive' | 'visual'>;
 interface EdRenderOpts {
   runs?: boolean;
   html?: boolean;
@@ -1235,6 +1241,9 @@ interface EdRenderOpts {
   pt?: number;
   from?: number;
   count?: number;
+  cursors?: readonly EdRenderCursor[];
+  /* A parked window's own selection. Undefined uses the buffer's; null suppresses it. */
+  primaryRegion?: EdRenderCursor | null;
   [opt: string]: unknown;
 }
 /* What hooks.look gives a window: the cursor, highlights and the echo/modeline parts the modes add. */
@@ -1261,7 +1270,7 @@ interface EdWindowState {
   nowrap: boolean;
   active: boolean;
   pt: number;
-  opts: Record<string, unknown>;
+  opts: EdRenderOpts;
 }
 interface EdModelineFields {
   tag: string;
@@ -1481,7 +1490,7 @@ interface EdHooks {
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
   evalServer?: ((text: string, opts?: { insert?: 'inline' | 'line' | null; buf?: EdBuffer; done?: string }) => boolean) | null;
   visit?: ((name: string, display?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
-  saveShared?: ((b: EdBuffer) => boolean) | null;
+  saveShared?: ((b: EdBuffer) => boolean | Promise<boolean>) | null;
   revertShared?: ((b: EdBuffer, coding?: EdFileCoding) => unknown) | null;
   setSharedFileCoding?: ((b: EdBuffer, coding: EdFileCoding) => unknown) | null;
   killShared?: ((b: EdBuffer) => unknown) | null;
@@ -1709,7 +1718,7 @@ interface EdApi {
   /* the lines, or their HTML joined when neither lines nor runs are wanted */
   renderBuffer(b: EdBuffer, o: EdRenderOpts & { runs: true }): EdRenderedLines;
   renderBuffer(b: EdBuffer, o: EdRenderOpts): EdRenderedLines | string;
-  posFromPoint(x: number, y: number, w: EdWindow): number | null;
+  posFromPoint(x: number, y: number, w: EdWindow, pointGlyph?: boolean): number | null;
   windowAt(x: number, y: number): EdWindow | null;
   lineHeight(): number;
   whenIdle(): Promise<void>;
@@ -2082,6 +2091,7 @@ interface EdHostModules {
   suffix: string;
   /* Init once per resolved path. False only when the path does not exist. */
   load(path: string): boolean;
+  installedDir?(feature: string): string | null;
 }
 interface EdHost {
   kind: 'browser' | 'node' | 'native';
@@ -2176,7 +2186,8 @@ interface EdOTApi {
   hash(text: EdText): number;
   splitsPair(text: EdText, pos: number): boolean;
   undoOps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText): { op: EdTextOperation; partial: boolean };
-  undoSteps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText, first: number, sliced?: boolean): Generator<void, { op: EdTextOperation; partial: boolean }>;
+  undoSteps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText, first: number, sliced?: boolean,
+    rebased?: (batches: EdOTBatch[]) => void): Generator<void, { op: EdTextOperation; partial: boolean }>;
   textBefore(text: EdText, batches: EdOTBatch[]): string;
   Op(): EdTextOperation;
   retain(o: EdTextOperation, n: number): EdTextOperation;
@@ -2804,6 +2815,10 @@ interface EdNatives {
   moduleSuffix(): string | null;
   modulePath(path: string): string | null;
   moduleLoad(canonical: string, bridge: EdModuleBridge): void;
+  moduleInstalledDir(feature: string): string | null;
+  moduleManageStart(request: string): number;
+  moduleManagePoll(id: number): string | null;
+  moduleManageCancel(id: number): boolean;
   /* run an embedded source (native/js/NAME or a core file) */
   load(name: string): void;
   args(): string[];

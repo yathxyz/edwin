@@ -86,6 +86,7 @@ in
     "headless.test.mts"
     "fuzzy.test.mts"
     "minibuffer-review.test.mts"
+    "multiple-cursors.test.mts"
     "palette.test.mts"
     "preview-local.test.mts"
     "start-screen.test.mts"

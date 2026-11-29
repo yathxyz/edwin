@@ -763,6 +763,7 @@ function editAbort(b: EdBuffer) {
    (a row's prefix changed, or a line was given two texts). */
 interface FileEdit { rows: EdGrepRow[]; to: Map<number, string>; bad: string | null }
 function editFinish(b: EdBuffer) {
+  if (globalThis.EdCursors?.replaying()) return signal('user-error', 'Grep writeback cannot run during multiple-cursor replay');
   const e = b.grepEdit!;
   if (!e) signal('user-error', 'Not editing *grep*: C-c C-p there begins');
   if (e.writing) signal('user-error', WRITING);

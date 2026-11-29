@@ -1122,6 +1122,28 @@ test('B11: the classes follow the buffer\'s mode and comment syntax, and are mad
   } finally { ed.eval('(set-comment-syntax! \'nix-mode "#" "/*" "*/")'); }
 });
 
+test('B11: relexing across a multiline interpolation does not reuse code in a different lexical state', async () => {
+  const head = 'f("head");\n'.repeat(300), body = 'f(x); // } )\n'.repeat(300);
+  const resume = '}\n) tail // `\n', text = head + body + resume + 'f("tail");\n'.repeat(300);
+  const b = await buffer('ts', text);
+  const classes = () => Ed.codeLexOf(b, '//', '/*', '*/');
+  const before = classes(), end = head.length + body.length, backtick = resume.indexOf('`');
+  assert.equal(before[end], Ed.C.PLAIN);
+  assert.equal(before[end + backtick], Ed.C.CMT, 'the backtick starts out in a line comment');
+
+  const opener = '`outer ${\n';
+  Ed.replaceText(b, head.length, head.length, opener);
+  const after = classes(), shifted = end + opener.length;
+  assert.equal(after[head.length + opener.length + 1], Ed.C.PLAIN, 'the call inside the interpolation is code');
+  assert.equal(after[shifted], Ed.C.STR, 'the interpolation closes after many old outer-code checkpoints');
+  assert.equal(after[shifted + 2], Ed.C.STR, 'template text resumes');
+  assert.equal(after[shifted + backtick], Ed.C.STR, 'the backtick now closes the template');
+  assert.deepEqual(after.subarray(shifted + resume.length), before.subarray(end + resume.length), 'outer code resumes after the template');
+
+  Ed.replaceText(b, head.length, head.length + opener.length, '');
+  assert.deepEqual(classes(), before);
+});
+
 test('B11: % after a keystroke in a 10,000-line Python, TypeScript or Nix buffer within 2 ms (median of 50)', async () => {
   const BLOCKS: [string, (i: number) => string][] = [
     ['py', i => `def f${i}(x):\n    """Doc (${i}."""\n    s = "]" + '['  # )\n    return [x, {${i}: (s)}]\n\n`],

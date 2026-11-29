@@ -783,3 +783,27 @@ test('compile and grep preserve colliding buffers and only reuse their own unmod
     assert.equal(unrelated.text, 'unrelated text\n');
   }
 });
+
+test('recompile starts once with several cursors; an explicitly replayed tool starts nothing', async () => {
+  const b = Ed.getBufferCreate('*compile-cursors*');
+  Ed.deleteOtherWindows();
+  Ed.setWindowBuffer(b);
+  b.text = 'first\nsecond\n'; b.pt = 0;
+  const setup = await Ed.compile.start('printf cursor-build', root);
+  await setup.exit;
+  L.evalText('(add-cursor 7)');
+  const n = proc.calls.length;
+  try {
+    await keys('M-x'); await type('recompile\n');
+    await until(() => proc.calls.length > n && !Ed.compile.running(), 'recompile to finish');
+    assert.equal(proc.calls.length, n + 1);
+    assert.match(setup.buffer.text, /cursor-build/);
+    await assert.rejects(async () => L.evalText('(for-each-cursor (lambda () (compile "printf unexpected")))'),
+      (e: unknown) => /No process starts during multiple-cursor replay/.test(Ed.errorText(e)));
+    assert.equal(proc.calls.length, n + 1);
+    assert.equal(L.arr(L.call('cursors', [])).length, 2);
+  } finally {
+    await keys('C-g');
+    L.call('kill-buffer', [b]);
+  }
+});

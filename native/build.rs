@@ -7,6 +7,15 @@
 #[allow(dead_code)]
 #[path = "src/bridge.rs"]
 mod bridge;
+#[path = "src/module_durability.rs"]
+mod module_durability;
+#[allow(dead_code)]
+#[path = "src/module_jobs.rs"]
+mod module_jobs;
+#[path = "src/module_manager.rs"]
+mod module_manager;
+#[path = "src/module_payload.rs"]
+mod module_payload;
 #[path = "src/modules.rs"]
 mod modules;
 #[allow(dead_code)]
@@ -89,7 +98,7 @@ fn check_stripped() {
 }
 
 fn main() {
-    for dir in ["src", "js", "../src", "../scm"] {
+    for dir in ["src", "js", "../src", "../scm", "../modules"] {
         println!("cargo:rerun-if-changed={dir}");
     }
     check_stripped();

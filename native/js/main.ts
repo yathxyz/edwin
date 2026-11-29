@@ -58,6 +58,8 @@ when none answers edwinclient says so and exits with status 1. Notes under edwin
 buffers, shared with its other frames; every other file is this frame's own.
 ${LEAVE} edwind's init file is the one that runs.
 ` : `Usage: edwin [OPTION]... [+LINE[:COL]] [FILE | DIR]...
+       edwin --module-install NAME | --module-update NAME [VERSION] | --module-remove NAME
+       edwin --module-list | --module-index-update
 Edit FILEs or browse DIRs in Edwin, in this terminal or in a window. ${windows ? 'Set $EDWIN_SOCKET to ssh://HOST/SOCKET to attach remotely.' : 'edwin never attaches to edwind; edwinclient does.'}
 
   -nw, -t, --no-window  use this terminal (the default)
@@ -74,6 +76,11 @@ ${windows ? `  --remote HOST:SOCKET  attach to edwind through SSH; FILEs are its
   +LINE:COL          start there on character COL of the line (from 1)
   -                  edit what arrives on standard input
   -h, --help         show this text;  --version  show the version
+  --module-install NAME  approve and install a module from the index
+  --module-update NAME [VERSION]  approve an update (default: the indexed version)
+  --module-remove NAME   remove the module's managed versions
+  --module-list         list installed modules and local index entries
+  --module-index-update refresh the built-in index from the Edwin repository
 
 ${LEAVE} Your init file is ~/.config/edwin/init.scm.
 `;
@@ -158,8 +165,15 @@ function parseArgs(argv: string[]) {
   return o;
 }
 
+const argv = N.args();
+if (!client && argv[0]?.startsWith('--module-')) {
+  if (!globalThis.EdBooted) N.load('native/boot');
+  N.load('native/module-manager');
+  globalThis.EdNativeModules.cli(argv);
+  return;
+}
 let opts: MainOpts;
-try { opts = parseArgs(N.args()); } catch (e) { N.eprint(`${NAME}: ${e.message}\n`); N.exit(2); return; }
+try { opts = parseArgs(argv); } catch (e) { N.eprint(`${NAME}: ${e.message}\n`); N.exit(2); return; }
 if (opts.help) { N.print(USAGE); N.exit(0); return; }
 if (opts.version) { N.print(VERSION + '\n'); N.exit(0); return; }
 /* main.rs opened the initial connection before taking the terminal. */
@@ -258,8 +272,12 @@ if (!globalThis.EdBooted) { globalThis.EdBootAttach = !!edwind; N.load('native/b
 /* Load the renderer, views and SSH backend after snapshot restore but before user init. */
 if (!edwind) for (const f of globalThis.EdNativeLateFiles) N.load(f);
 N.load('brain-status');
+N.load('native/module-manager');
 /* A remote edwind supplies Scheme code: don't let it initiate SSH from this machine. */
-if (!edwind || !isRemote(edwind[0])) N.load('native/remote-files');
+if (!edwind || !isRemote(edwind[0])) {
+  N.load('native/remote-helper');
+  N.load('native/remote-files');
+}
 const host = globalThis.EdHost;
 host.init!();
 globalThis.__native.thaw();

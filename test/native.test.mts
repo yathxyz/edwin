@@ -816,6 +816,24 @@ test('native GUI paste chooses the live clipboard, primary selection or explicit
     await keys('i C-y ESC');
     assert.equal(b.text, 'insert yank');
 
+    const multi = buffer('*clipboard with cursors*', 'ab\ncd\n');
+    L.call('add-cursor', [4]);
+    try {
+      const beforePut = reads.length;
+      await type('yiwp');
+      assert.equal(multi.text, 'aabb\nccdd\n', 'default put uses the cursor’s own yank');
+      assert.equal(reads.length, beforePut);
+
+      const beforePaste = reads.length;
+      text.clipboard = '!';
+      Ed.display.input(frame, { type: 'key', key: '<cmd:system-clipboard-yank>' });
+      await Ed.whenIdle();
+      assert.equal(multi.text, 'aa!bb\ncc!dd\n', 'explicit paste uses the same desktop text at both cursors');
+      assert.equal(reads.length, beforePaste + 1);
+    } finally {
+      await keys('C-g');
+    }
+
     let answer: unknown;
     L.CMD('native-clipboard-test-prompt', async () => [await Ed.readMini('Test: ')], 'TEXT', '', ([value]: unknown[]) => { answer = value; });
     text.clipboard = 'minibuffer clipboard';
