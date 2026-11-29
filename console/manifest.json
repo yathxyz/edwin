@@ -18,6 +18,7 @@
   "src/evil-ex.js",
   "src/org.js",
   "src/markdown.js",
+  "src/inline-images.js",
   "src/dired.js",
   "src/brain.js",
   "src/palette.js",

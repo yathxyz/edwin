@@ -1447,6 +1447,10 @@ interface EdApi {
   E: EdState;
   hooks: EdHooks;
   host: EdHost;
+  inlineImages: {
+    active(frame: EdFrame, buffer: EdBuffer): boolean;
+    at(frame: EdFrame, buffer: EdBuffer, line: number): readonly EdInlineImageView[] | undefined;
+  };
   /* frames */
   Frame: EdFrameConstructor;
   FrameState: EdFrameStateConstructor;
@@ -1845,6 +1849,9 @@ interface EdHost {
   config(name: string): string | null;
   userConfig(name: string): string | null;
   readFile(p: string): string | null;
+  loadLocalImage?(path: string): Promise<EdInlineImageLoadResult>;
+  releaseLocalImage?(id: number): void;
+  grantLocalImageAccess?(kind: 'file' | 'directory'): Promise<boolean>;
   loadPath: string[];
   modules?: EdHostModules;
   page: EdHostPage;
@@ -2054,6 +2061,13 @@ interface EdDisplayClipboard {
   write(selection: EdClipboardSelection, text: string): void;
 }
 
+type EdInlineImageLoadResult =
+  | { id: number; width: number; height: number; src?: string }
+  | { error: string };
+type EdInlineImageView = (Extract<EdInlineImageLoadResult, { id: number }> & { replace: boolean; note?: never })
+  | { replace: boolean; note: string; id?: never; width?: never; height?: never; src?: never };
+interface EdInlineImagePlacement { id: number; x: number; y: number; w: number; h: number }
+
 /* A model frame's backend: a terminal (native main.ts), a window (native gui.ts), a test. */
 interface EdDisplayBackend {
   size(): { cols: number; rows: number } | null;
@@ -2064,6 +2078,8 @@ interface EdDisplayBackend {
   gui?: boolean;
   fontScale?: { readonly current: number; readonly baseline: number; set(px: number, frame: EdFrame): void };
   clipboard?: EdDisplayClipboard;
+  loadImage?(path: string): Promise<EdInlineImageLoadResult>;
+  releaseImage?(id: number): void;
 }
 /* A face: colours '#rrggbb'. */
 interface EdFace {
@@ -2109,6 +2125,8 @@ interface EdDisplayModel {
   faces: EdFace[];
   /* one list of segments per row */
   lines: EdSegment[][];
+  ligatures?: boolean;
+  images?: EdInlineImagePlacement[];
   cursor: { x: number; y: number; shape: EdCursorShape; color?: string; fg?: string } | null;
   /* the cursors of the windows without the keyboard */
   ghosts: { x: number; y: number }[];

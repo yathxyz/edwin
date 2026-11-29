@@ -99,6 +99,10 @@ body {
 .text.nowrap { white-space: pre; overflow-x: auto; overflow-wrap: normal; }
 .text.nowrap .ln { width: max-content; min-width: 100%; }
 .ln { min-height: 1.5em; }
+#frame .ln, #echo .mb { font-variant-ligatures: var(--ligatures, normal); font-kerning: none; }
+#frame .ln > span, #echo .mb > span { unicode-bidi: isolate; }
+#frame .inline-assets img { display: block; }
+#frame .inline-image-note { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .win.selected .ln.cl { background: var(--hl); }
 .text.numbers .ln.cl::before { background: var(--hl); }
 .text.numbers .ln { position: relative; padding-left: calc(var(--gw, 2) * 1ch + 2ch); }
@@ -255,6 +259,7 @@ const scmLoaded = (async () => {
 <script src="src/evil-ex.js"></script>
 <script src="src/org.js"></script>
 <script src="src/markdown.js"></script>
+<script src="src/inline-images.js"></script>
 <script src="src/dired.js"></script>
 <script src="src/brain.js"></script>
 <script src="src/palette.js"></script>

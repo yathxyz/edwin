@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { startEdwin } from './headless.mts';
+
+const { Ed, E, eval: ev } = await startEdwin({ workers: false });
+const requests: string[] = [], released: number[] = [];
+const backend = {
+  gui: true,
+  size: () => ({ cols: 100, rows: 25 }),
+  draw() {},
+  async loadImage(path: string) {
+    requests.push(path);
+    if (path.endsWith('broken.png')) return { error: 'Broken image\nextra' };
+    return { id: requests.length, width: 200, height: 80 };
+  },
+  releaseImage(id: number) { released.push(id); },
+};
+const redraw = async () => { Ed.render(); await setImmediate(); Ed.render(); };
+const rowText = (f: { lastModel: { lines: { text: string }[][] } }) => f.lastModel.lines.map(row => row.map(s => s.text).join('')).join('\n');
+
+test('links are opt-in, reserve rows in each split, and never request a URL or leak to a second frame', async t => {
+  const source = '# Source\n![first](local.png) ![second](broken.png)\n![web](https://example.invalid/web.png)\n~~~md\n![example](sample.png)\n~~~\nend';
+  const b = Ed.getBufferCreate('inline-links.md');
+  b.file = 'notes/inline-links.md'; b.text = source;
+  const a = Ed.makeFrame(null, { backend, buffer: b });
+  const other = Ed.makeFrame(null, { backend, buffer: b });
+  t.after(() => { a.destroy(); other.destroy(); });
+  Ed.selectFrame(a); E.current = b;
+  ev('(markdown-mode)');
+  await redraw();
+  assert.deepEqual(requests, []);
+  assert.equal(a.lastModel.images, undefined);
+  assert.equal(ev('(image-toggle-inline #t)'), true);
+  await redraw(); await redraw();
+  assert.deepEqual(requests, ['notes/local.png', 'notes/broken.png']);
+  assert.equal(other.lastModel.images, undefined);
+  assert.match(rowText(a), /Broken image extra/);
+  assert.match(rowText(a), /Only local image files are allowed/);
+  assert.doesNotMatch(rowText(other), /Only local image files are allowed/);
+  assert.equal(a.lastModel.images?.length, 1);
+  ev('(split-window-right)');
+  Ed.render();
+  const pics = a.lastModel.images;
+  assert.equal(pics.length, 2);
+  assert.equal(pics[0].id, pics[1].id, 'one decode for both splits');
+  assert.ok(pics[1].x >= pics[0].x + pics[0].w);
+  assert.ok(pics[0].h > 1, 'image reserves more than one physical row');
+  assert.equal(Ed.display.posAt(a, pics[0].x, pics[0].y).pos, source.indexOf('!['));
+  assert.equal(b.text, source);
+  ev('(image-remove #t)');
+  Ed.render();
+  assert.equal(a.lastModel.images, undefined);
+  assert.deepEqual(released, [1]);
+});
+
+test('replacement always reveals the editable source on the point line and follows edits', async t => {
+  const b = Ed.getBufferCreate('inline-replace.org');
+  b.text = 'start\n[[file:local.png]]\nend';
+  const f = Ed.makeFrame(null, { backend, buffer: b });
+  t.after(() => f.destroy());
+  Ed.selectFrame(f); E.current = b;
+  f.setPoint(8);
+  assert.equal(ev('(image-display #f #t)'), true);
+  await redraw();
+  assert.match(rowText(f), /file:local\.png/);
+  const below = f.lastModel.images[0].y;
+  f.setPoint(0);
+  Ed.render();
+  assert.doesNotMatch(rowText(f), /file:local\.png/);
+  assert.equal(f.lastModel.images[0].y, below - 1);
+  Ed.insertText(b, 0, 'new\n');
+  f.setPoint(0);
+  Ed.render();
+  const moved = f.lastModel.images[0];
+  assert.equal(Ed.display.posAt(f, moved.x, moved.y).pos, b.text.indexOf('[[file:'));
+  Ed.replaceText(b, b.text.indexOf('local.png'), b.text.indexOf('local.png') + 9, 'else.png');
+  Ed.render();
+  assert.equal(f.lastModel.images, undefined, 'editing the source link cannot leave a stale preview');
+  assert.match(rowText(f), /file:else\.png/);
+});

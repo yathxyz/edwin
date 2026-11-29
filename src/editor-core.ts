@@ -25,7 +25,7 @@ interface EcRenderOpts extends EdRenderOpts {
 }
 interface EcWindowState extends EdWindowState { opts: EcRenderOpts }
 interface EcMetrics extends EdMetrics { sgen: number; ch: number; mono: boolean; padT: number; padX: number; nowrap: boolean; cw0: number; oh0: number; ow0: number; cw: number; top: number; oh: number }
-type EcView = HTMLElement & { _win?: EdWindow; _buf?: EdBuffer; _lines?: EcRendered };
+type EcView = HTMLElement & { _win?: EdWindow; _buf?: EdBuffer; _lines?: EcRendered; _hasInlineAssets?: boolean };
 type EcLineEl = HTMLElement & { _o?: number; _h?: string; _cn?: string; _n?: number | null };
 type EcTextEl = HTMLElement & { _t?: string; _st?: string; _hid?: boolean };
 type EcEcho = HTMLElement & { _e?: string; _eh?: boolean; _dirty?: boolean; _h?: number };
@@ -564,6 +564,12 @@ const FRAME_CSS = `
 .edwin-frame .text.nowrap { white-space: pre; overflow-x: auto; overflow-wrap: normal; }
 .edwin-frame .text.nowrap .ln { width: max-content; min-width: 100%; }
 .edwin-frame .ln { min-height: 1.5em; }
+/* The browser shapes each same-face/selection run as a unit, not across its cursor or style
+   boundary. Isolation keeps that boundary without changing the run's width or wrapping. */
+.edwin-frame .ln, .edwin-frame .mb { font-variant-ligatures: var(--ligatures, normal); font-kerning: none; }
+.edwin-frame .ln > span, .edwin-frame .mb > span { unicode-bidi: isolate; }
+.edwin-frame .inline-assets img { display: block; }
+.edwin-frame .inline-image-note { color: var(--ed-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .edwin-frame .win.selected .ln.cl { background: var(--ed-hl); }
 .edwin-frame .text.numbers .ln { position: relative; padding-left: calc(var(--gw, 2) * 1ch + 2ch); }
 .edwin-frame .text.numbers .ln::before { content: attr(data-n); position: absolute; left: 0; width: calc(var(--gw, 2) * 1ch); text-align: right; color: var(--ed-dim); font-variant-numeric: tabular-nums; }
@@ -2615,7 +2621,41 @@ function modelineFields(w: EdWindow, st: EdWindowState, ptLine: number): EdModel
     extra: look.extra || '', sync: hooks.modeStatus ? hooks.modeStatus(b, FS()) : '', cmd: selected ? look.showcmd || '' : '',
   };
 }
-function renderWindow(w: EdWindow) {
+/* Inline assets share their source line's buffer position. Reserve a whole number of grid rows
+   for each one; the actual text wrapping and preview heights are then measured together. */
+function addInlineAssets(f: EdFrame, b: EdBuffer, lines: EcRendered, width: number, rows: number, lh: number) {
+  let found = false, used = 0;
+  for (const line of lines) {
+    // Leave one line of overscan. Lines after that still render as text for cursor positioning,
+    // but need not start fetching images until they approach the visible part of the window.
+    if (used++ > rows) break;
+    const assets = Ed.inlineImages?.at(f, b, line.o);
+    if (!assets?.length) continue;
+    const cap = Math.max(1, Math.floor((rows - 1) / assets.length));
+    let html = '', extra = 0;
+    for (const asset of assets) {
+      if (asset.src?.startsWith('blob:') && asset.width && asset.height) {
+        const scale = Math.min(1, width / asset.width, cap * lh / asset.height);
+        const w = Math.max(1, Math.floor(asset.width * scale)), h = Math.max(1, Math.floor(asset.height * scale));
+        const reserved = Math.ceil(h / lh);
+        extra += reserved;
+        html += `<div style="height:${reserved * lh}px"><img alt="Inline image" src="${esc(asset.src)}" width="${w}" height="${h}" draggable="false"></div>`;
+      } else if (asset.note) {
+        extra++;
+        html += `<div class="inline-image-note">${esc(asset.note)}</div>`;
+      }
+    }
+    if (!html) continue;
+    const replace = !line.cl && !line.html?.includes('class="avy"') && assets.some(asset => asset.replace);
+    // A line with no source spans still owns one empty row when the assets are appended.
+    const blank = !replace && !line.html ? `;padding-top:${lh}px` : '';
+    line.html = (replace ? '' : line.html) + `<div class="inline-assets" style="width:${width}px${blank}">${html}</div>`;
+    used += extra - Number(replace);
+    found = true;
+  }
+  return found;
+}
+function renderWindow(f: EdFrame, w: EdWindow) {
   const st = windowState(w), { b, selected, look, numbers, centered, nowrap, pt, opts } = st, view = w.view as EcView;
   const total = lineCountB(b);
   /* Style and class writes only when they change: each one dirties style and layout. */
@@ -2628,19 +2668,23 @@ function renderWindow(w: EdWindow) {
   const m = metrics(w), rows = Math.max(1, Math.floor(m.ch0 / m.lh));
   /* Line numbers here count shown lines (folds hide some); w.lastLine stays a real line number. */
   const ptLine = vLineNo(b, pt);
+  const inline = Ed.inlineImages?.active(f, b), recenter = inline && selected ? E.recenter : null;
   let startLine = scrollStart(w, b, ptLine, rows, selected);
+  const center = recenter && !E.recenter && recenter !== 'top' && recenter !== 'bottom';
   let lines!: EcRendered, fits = false;
-  let cols = Math.floor((m.cw - (numbers ? (Math.max(2, String(total).length) + 2) * m.ch : 0)) / m.ch);
-  /* centered-view-mode caps each line's text at --center-cols (index.html, set by extras.ts). */
-  if (centered) cols = Math.min(cols, Number(host.page.getVar('center-cols')) || 100);
+  const gutter = numbers ? (Number(gw) + 2) * m.ch : 0;
+  const centerCols = centered ? Number(host.page.getVar('center-cols')) || 100 : Infinity;
+  const cols = Math.min(Math.floor((m.cw - gutter) / m.ch), centerCols);
+  const imageWidth = Math.max(1, Math.floor(Math.min(m.cw - gutter, centered ? centerCols * m.ch : Infinity)));
   // Wrapped lines take more than one row: render, measure, and move the start down until point fits.
   // When no shown line can wrap, every line is one row of m.lh and the geometry is known without layout.
   for (let tries = 0; tries < 4; tries++) {
     w.start = vLineStart(b, startLine);
     lines = renderBuffer(b, { ...opts, from: w.start, count: rows + 1, cache: w._lcache as Map<string, EcLineVal> | undefined }) as EcRendered;
     w._lcache = lines.cache;
+    view._hasInlineAssets = !!inline && addInlineAssets(f, b, lines, imageWidth, rows, m.lh);
     syncLines(view, lines);
-    fits = fitsRows(lines.seg!, m, cols, nowrap);
+    fits = !view._hasInlineAssets && fitsRows(lines.seg!, m, cols, nowrap);
     if (fits) {
       if (ptLine <= startLine || ptLine >= startLine + lines.length) break;
       const over = m.top + (ptLine - startLine + 1) * m.lh - (m.oh + 1);
@@ -2651,8 +2695,18 @@ function renderWindow(w: EdWindow) {
     const cur = view.querySelector('.cur');
     if (!cur) break;
     const vr = view.getBoundingClientRect(), cr = cur.getBoundingClientRect();
-    if (cr.bottom <= vr.bottom + 1 || ptLine <= startLine) break;
-    startLine += Math.max(1, Math.ceil((cr.bottom - vr.bottom) / (cr.height || 21)));
+    const centerY = center && view._hasInlineAssets ? vr.top + (m.top + (Math.floor(rows / 2) + 1) * m.lh) * viewScale(view) : Infinity;
+    const over = cr.bottom - Math.min(vr.bottom, centerY);
+    if (over <= 1 || ptLine <= startLine) break;
+    if (view._hasInlineAssets) {
+      // One tall preview can be taller than several source lines. Don't scroll past point
+      // or discard more preceding lines than needed to bring the cursor into view.
+      const top = view.firstElementChild!.getBoundingClientRect().top;
+      for (const el of view.children) {
+        if (startLine >= ptLine || el.getBoundingClientRect().top >= top + over) break;
+        startLine++;
+      }
+    } else startLine += Math.max(1, Math.ceil(over / (cr.height || 21)));
   }
   let lastLine = startLine - 1;
   if (fits) {
@@ -2761,7 +2815,7 @@ function renderOne(f: EdFrame) {
   const echo = $('echo') as EcEcho;
   echoMoved(echo);
   let look: EdLook = {};
-  for (const w of leaves(view)) { const l = renderWindow(w); if (w === E.sel) look = l; }
+  for (const w of leaves(view)) { const l = renderWindow(f, w); if (w === E.sel) look = l; }
   if (E.mini) {
     const v = miniView();
     const hl = (it: EdMiniView['items'][number]) => { let out = '', k = 0; for (const [a, z] of it.marks) { out += esc(it.label.slice(k, a)) + '<b>' + esc(it.label.slice(a, z)) + '</b>'; k = z; } return out + esc(it.label.slice(k)); };
@@ -2790,9 +2844,11 @@ function rectAt(w: EdWindow, p: number, len: number) {
   const t = w.buffer.rope, ls = bol(t, p);
   const ln = view.querySelector(`.ln[data-o="${ls}"]`);
   if (!ln) return null;
+  const end = ln.lastElementChild, assets = end?.classList.contains('inline-assets') ? end : null;
   let off = p - ls, startNode: Node | null = null, startOff = 0;
   const doc = ln.ownerDocument, walker = doc.createTreeWalker(ln, 4 /* NodeFilter.SHOW_TEXT */);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (assets?.contains(node)) break;
     const n = node.nodeValue!.length;
     if (!startNode) { if (off < n || (off === n && len === 0)) { startNode = node; startOff = off; off += len; } else { off -= n; continue; } }
     if (startNode && off <= n) { const r = doc.createRange(); r.setStart(startNode, startOff); r.setEnd(node, off); const rs = r.getClientRects(); return rs.length ? rs[0] : r.getBoundingClientRect(); }
@@ -2813,10 +2869,16 @@ function posFromPoint(x: number, y: number, w?: EdWindow | null) {
   if (!w || !w.view) return null;
   let node: Node, off: number;
   const doc = (FS() as EdFrame).root!.ownerDocument;
+  const view = w.view as EcView;
+  if (view._hasInlineAssets) {
+    const asset = doc.elementFromPoint(x, y)?.closest('.inline-assets');
+    const line = asset?.parentElement;
+    if (line?.parentElement === view) return Number(line.dataset.o);
+  }
   if (doc.caretPositionFromPoint) { const r = doc.caretPositionFromPoint(x, y); if (!r) return null; node = r.offsetNode; off = r.offset; }
   else if (doc.caretRangeFromPoint) { const r = doc.caretRangeFromPoint(x, y); if (!r) return null; node = r.startContainer; off = r.startOffset; }
   else return null;
-  const view = w.view, t = w.buffer.text;
+  const t = w.buffer.text;
   if (node === view) {
     for (const ln of view.querySelectorAll<HTMLElement>('.ln')) { const r = ln.getBoundingClientRect(); if (y >= r.top && y < r.bottom) return eol(t, +ln.dataset.o!); }
     return t.length;

@@ -18,6 +18,7 @@ pub const JS: &[(&str, &str)] = &[
     ("evil-ex", include_str!("../../src/evil-ex.js")),
     ("org", include_str!("../../src/org.js")),
     ("markdown", include_str!("../../src/markdown.js")),
+    ("inline-images", include_str!("../../src/inline-images.js")),
     ("dired", include_str!("../../src/dired.js")),
     ("brain", include_str!("../../src/brain.js")),
     ("brain-status", include_str!("../../src/brain-status.js")),
