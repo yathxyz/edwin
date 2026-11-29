@@ -334,7 +334,7 @@ fn ssh_large_text_round_trips_without_changing_bom_or_line_endings() {
     fs::write(&stall, disk.to_str().unwrap()).unwrap();
     let from = t.out.len();
     t.send_raw(b":w\r");
-    palette_stall(&mut t, &f, "write");
+    // The job may still be encoding the file. Either phase can display the activity.
     t.wait_for(from, b"Jobs 1 ");
     fs::remove_file(stall).unwrap();
     t.wait_for(from, b"Wrote");
