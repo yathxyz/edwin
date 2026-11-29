@@ -47,7 +47,10 @@ interface DispRect {
 }
 interface DispDivider { x: number; y: number; h: number }
 interface DispImage { value: EdInlineImageView; w: number; h: number }
-interface DispLaid { line: EdRenderedLine; gl: DispGlyph[]; rows: DispGlyph[][]; images?: DispImage[]; height: number }
+interface DispLaid {
+  line: EdRenderedLine; gl: DispGlyph[]; rows: DispGlyph[][]; images?: DispImage[]; height: number;
+  tone?: SideDiffTone; gap?: boolean; message?: string;
+}
 type DispPainter = (g: Grid, y: number) => void;
 interface DispEcho { rows: DispPainter[]; cursor: { x: number; row: number } | null }
 /* f._layout: what posAt reads. */
@@ -97,6 +100,9 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
 const TAG_BG = 'rgb(127 127 127 / 0.12)', BLOCK_BG = 'rgb(127 127 127 / 0.08)';
 const FACES: Record<string, DispFaceSpec> = {
   default: { fg: 'fg', bg: 'bg', p: 0 }, cl: { bg: 'hl', p: 0 }, pulse: { bg: 'pulse', p: 0.5 },
+  'diff-add': { bg: 'rgb(72 149 81 / 0.25)', p: 0.5 }, 'diff-remove': { bg: 'rgb(201 81 85 / 0.25)', p: 0.5 },
+  'diff-change': { bg: 'rgb(166 123 35 / 0.25)', p: 0.5 }, 'diff-gap': { fg: ['dim', '#888888'], bg: 'rgb(136 136 136 / 0.18)', p: 0.5 },
+  'diff-word': { bg: 'rgb(181 128 25 / 0.5)', p: 2 },
   kw: { fg: 'kw', w: 500 }, fn: { fg: 'fn', w: 500 }, st: { fg: 'st' }, dc: { fg: 'dc', i: 1 }, cm: { fg: 'cm', i: 1 },
   co: { fg: 'co' }, nu: { fg: 'co' }, qu: { fg: 'co' }, pa: { fg: 'pa' },
   /* the tree-sitter highlighting's own (syntax.ts): types, builtins, properties */
@@ -474,16 +480,30 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   const gw = gutter < r.w ? gutter : 0;
   let x0 = r.x + gw, cols = r.w - gw;
   if (centered) { const cap = Math.max(1, Math.floor(Number(host.page.getVar('center-cols')) || 100)); if (cols > cap) { x0 += Math.floor((cols - cap) / 2); cols = cap; } }
-  const ptLine = Ed.vLineNo(b, pt);
-  const hasImages = gui && Ed.inlineImages.active(f, b);
+  const ptLine = Ed.vLineNo(b, pt), diff = globalThis.EdSideDiff?.viewport(w, textRows);
+  // Images consume variable-height rows; comparisons show the source instead.
+  const hasImages = !diff && gui && Ed.inlineImages.active(f, b);
   const ptStart = hasImages ? Ed.bol(b.rope, pt) : -1;
   // Reserve against the default grid ratio; the GPU fits the bitmap to the actual pixel bounds.
   const cellAspect = 2.5;
   const linePx = hasImages ? (f.backend!.fontScale?.current ?? 14) * 1.5 : 1;
-  let startLine = Ed.scrollStart(w, b, ptLine, Math.max(1, textRows), selected);
+  let startLine = diff ? Ed.lineNoB(b, diff.from) : Ed.scrollStart(w, b, ptLine, Math.max(1, textRows), selected);
   let lines!: EdRenderedLines, laid!: DispLaid[], curRow = -1;
   const showJobEnd = jobs?.placeholders.some(mark => mark.pos === b.rope.length);
-  for (let tries = 0; tries < 4; tries++) {
+  if (diff) {
+    w.start = diff.from;
+    lines = diff.count ? Ed.renderBuffer(b, { ...opts, runs: true, html: false, unfolded: true, phantom: true,
+      diffWords: diff.words, from: diff.from, count: diff.count, cache: w._mcache }) : [];
+    w._mcache = lines.cache;
+    let i = 0;
+    laid = diff.entries.map(({ gap, pos, tone, message }) => {
+      const line = gap ? null : lines[i++];
+      if (!line) return { line: { o: pos, n: null, cl: false, html: undefined, pulse: false, text: '' }, gl: [], rows: [[]], height: 1, tone, gap: true, message };
+      const gl = glyphsOf(line);
+      // An inline result is part of this line, not another row of the comparison.
+      return { line, gl, rows: [gl], height: 1, tone };
+    });
+  } else for (let tries = 0; tries < 4; tries++) {
     w.start = Ed.vLineStart(b, startLine);
     lines = Ed.renderBuffer(b, { ...opts, showJobEnd, runs: true, html: false, from: w.start, count: Math.max(1, textRows) + 1, cache: w._mcache });
     w._mcache = lines.cache;
@@ -524,13 +544,14 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   let skip = textRows > 0 && curRow >= textRows ? curRow - textRows + 1 : 0;
   r.start = w.start; r.horizontal = w._hs;
   const keys: EdDisplayScroll['keys'] | null = gui ? [] : null;
-  if (keys) r.scroll = { bufferId: String(b.id), version: r.version, folds: r.folds ?? 0, textX: x0, textW: cols, horizontal: hs, keys };
+  if (keys && !diff) r.scroll = { bufferId: String(b.id), version: r.version, folds: r.folds ?? 0, textX: x0, textW: cols, horizontal: hs, keys };
   const imageHit = hasImages ? new Int32Array(r.w).fill(-1) : null;
   let y = r.y, shownLines = 0, cursor: { x: number; y: number } | null = null;
   for (const x of laid) {
     if (y >= r.y + textRows) break;
-    const l = x.line, cl = l.cl && selected, pl = l.pulse ? ' pulse' : '', rowBase = (cl ? 'default cl' : 'default') + pl;
-    shownLines++;
+    const l = x.line, cl = l.cl && selected, pl = l.pulse ? ' pulse' : '';
+    const rowBase = (x.tone ? 'default ' + x.tone : cl ? 'default cl' : 'default') + pl;
+    if (!x.gap) shownLines++;
     x.rows.forEach((rw, i) => {
       if (skip > 0) { skip--; return; }
       if (y >= r.y + textRows) return;
@@ -538,13 +559,14 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
       g.fill(r.x, y, r.w, 'default');
       if (gw && i === 0 && l.n !== null && l.n !== undefined) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), cl ? 'default ln cl' : 'default ln', r.x + gw);
       g.fill(x0, y, Math.min(cols, r.x + r.w - x0), rowBase);
+      if (x.message || x.gap && x.tone === 'diff-gap') g.text(x0, y, x.message ?? '·', rowBase, x0 + cols);
       const pos = new Int32Array(r.w).fill(-1);
       let cx = -hs, lastP = l.o;
       for (const gl of rw) {
         const sx = x0 + cx;
         if (gl.w && cx >= 0 && cx + gl.w <= cols) {
-          /* a glyph caches its classes on the two plain row bases; the pulsed line (one at most) is not cached */
-          const k = !gl.k ? rowBase : pl ? rowBase + ' ' + gl.k : cl ? gl.kc || (gl.kc = 'default cl ' + gl.k) : gl.kd || (gl.kd = 'default ' + gl.k);
+          /* Cache classes on the two plain row bases, not on diff tones or a transient pulse. */
+          const k = !gl.k ? rowBase : x.tone || pl ? rowBase + ' ' + gl.k : cl ? gl.kc || (gl.kc = 'default cl ' + gl.k) : gl.kd || (gl.kd = 'default ' + gl.k);
           g.put(sx, y, gl.t, gl.w, k, x0 + cols);
           for (let j = 0; j < gl.w; j++) pos[sx - r.x + j] = l.o + gl.p;
         } else if (gl.w && cx < cols && cx + gl.w > 0) g.put(sx, y, ' ', 1, rowBase, x0 + cols);
@@ -747,6 +769,8 @@ function frameModel(f: EdFrame): EdDisplayModel {
   let cursor: EdDisplayModel['cursor'] = null;
   const ghosts: EdDisplayModel['ghosts'] = [];
   const images: EdInlineImagePlacement[] = [];
+  const selectedRect = rects.find(r => r.win === sel);
+  if (selectedRect) globalThis.EdSideDiff?.prepare(sel, selectedState.pt, Math.max(1, selectedRect.h - 1));
   for (const r of rects) {
     const st = r.win === sel ? selectedState : Ed.windowState(r.win), jobs = Ed.jobActivity?.forWindow(f, r.win);
     const c = drawWindow(g, r, st, gui, f, images, jobs);
@@ -986,6 +1010,7 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   const at = posAt(f, ev.x, ev.y);
   if (ev.action === 'wheel') {
     const w = at && at.window; if (!w || !ev.dy) return;
+    if (globalThis.EdSideDiff?.scroll(w, ev.dy * WHEEL_LINES)) { Ed.frameRender(); return; }
     Ed.scrollWindow(w, ev.dy * WHEEL_LINES);
     const sel = f.sel === w, b = w.buffer, l = Ed.lineNoB(b, sel ? b.pt : w.pt), l1 = Ed.lineNoB(b, w.start), l2 = l1 + (w.rows || 20) - 1;
     if (sel && !E.mini && (l < l1 || l > l2)) { b.pt = Ed.lineStartB(b, l < l1 ? l1 : l2); if (H.clampPoint) H.clampPoint(b); }

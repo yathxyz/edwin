@@ -259,7 +259,9 @@ function replaceFoldRange(b: EdBuffer, s: number, e: number, insert?: EdFold) {
 function foldHiding(b: EdBuffer, p: number) { const F = foldsOf(b); return F ? Ed.foldAt(F, bol(b.rope, p)) : null; }
 const isHidden = (b: EdBuffer, p: number) => !!foldHiding(b, p);
 /* The end of the fold that starts at the line end E, or E itself: line-wise operators take the hidden part too. */
+const inComparison = (b: EdBuffer) => E.sel?.buffer === b && globalThis.EdSideDiff?.active(E.sel);
 H.foldEnd = (b, e) => {
+  if (inComparison(b)) return e;
   const F = foldsOf(b); if (!F) return e;
   let lo = 0, hi = F.length - 1;
   while (lo <= hi) { const mid = (lo + hi) >> 1; if (F[mid].s === e) return F[mid].e; if (F[mid].s < e) lo = mid + 1; else hi = mid - 1; }
@@ -330,6 +332,7 @@ H.edited = (b, ed) => {
 /* Line motions step over folded lines (evil-core asks when the buffer has folds). */
 H.lineTarget = (b, line, c) => {
   const r = b.rope, last = lineNoB(b, Ed.lastLineStart(r));
+  if (inComparison(b)) return Math.max(1, Math.min(last, line + Number(c)));
   let ln = line;
   if ((c as number) > 0) for (let i = 0; i < (c as number); i++) {
     let nx = ln + 1; if (nx > last) break;
@@ -356,6 +359,7 @@ H.postCommand = (def, b, failed) => {
   if (prevPost) prevPost(def, b, failed);
   if (E.depth > 0 || E.mini) return;
   const w = E.win, pre = ORG.pre; ORG.pre = null;
+  if (w && inComparison(w)) return;
   if (w?._ownerFolds) return postOwnerFoldMotion(w, pre);
   if (!w || !foldsOf(w)) return;
   const f = foldHiding(w, w.pt); if (!f) return;

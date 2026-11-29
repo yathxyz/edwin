@@ -59,6 +59,17 @@ test('undo tree previews another branch without touching the source, then explic
   await keys(']'); await until(() => p.text === 'Base-Right', 'preferred redo preview');
   await keys('v'); await type(String(left)); await keys('RET');
   await until(() => p.text === 'Base-Left', 'alternative branch preview');
+  const originalWindows = Ed.windowList();
+  await keys('D');
+  const comparison = Ed.windowList().map((w: Edwin) => w.buffer);
+  assert.equal(comparison.length, 2);
+  assert.equal(comparison[0].text, 'Base-Left');
+  assert.ok(comparison[0].readOnly);
+  assert.equal(comparison[1], source);
+  await keys('C-c C-q');
+  assert.deepEqual(Ed.windowList(), originalWindows);
+  assert.equal(E.current, side);
+  assert.equal(preview(), p);
   await keys('d');
   assert.match(p.text, /-Base-Right\n[\s\S]*\+Base-Left/);
   assert.equal(source.text, 'Base-Right'); assert.equal(source.ver, ver);
@@ -123,6 +134,26 @@ test('a shared undo-tree checkout is a normal OT edit, not a daemon-journal rest
   await keys('R');
   await until(() => source.sver > ver && !source.inflight, 'shared checkout acknowledgement');
   assert.equal(source.text, 'remote'); assert.equal(E.current, source);
+});
+
+test('a served comparison saves a mixed-ending destination without changing untouched endings', async () => {
+  const file = 'comparison-mixed.txt', disk = path.join(dir.dirs.notes, file);
+  fs.writeFileSync(disk, 'old\r\nkeep\nend\r\n');
+  const destination = use(await Ed.sync.open(file));
+  await L.call('diff-buffer-with-file', [destination]);
+  assert.equal(Ed.windowList()[0].buffer.text, 'old\r\nkeep\nend\r\n');
+  await keys('C-c C-q');
+  const source = Ed.getBufferCreate('comparison-mixed-source');
+  source.text = 'new\nkeep\nend\n';
+  await L.call('diff-start', [destination, source]);
+  await keys('C-c C-o');
+  assert.equal(destination.text, 'new\r\nkeep\nend\r\n');
+  await until(() => !destination.inflight && !destination.queue.length, 'comparison edit acknowledgement');
+  await keys('C-x C-s');
+  await until(() => !destination.saving, 'comparison save acknowledgement');
+  assert.equal(destination.saveError, null);
+  assert.deepEqual(fs.readFileSync(disk), Buffer.from('new\r\nkeep\nend\r\n'));
+  await keys('C-c C-q');
 });
 
 test('the palette opens both history views and cancelling its preview leaves the history layout intact', async () => {

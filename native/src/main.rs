@@ -116,6 +116,7 @@ fn args(client: bool) -> Args {
         answer: false,
     };
     let (mut named, mut funcall, mut stdin) = (0, false, false);
+    let (mut diff, mut files, mut line) = (false, 0, false);
     let mut naming = |o: &mut Args, k: &str, v: &OsStr| {
         named += 1;
         if v.is_empty() || named > 1 {
@@ -132,11 +133,21 @@ fn args(client: bool) -> Args {
         it.next().map(|(_, v)| v).unwrap_or_default()
     };
     while let Some((i, a)) = it.next() {
-        match a.to_str().unwrap_or("") {
-            "--" => break,
+        let text = a.to_str().unwrap_or("");
+        match text {
+            "--" => {
+                if diff {
+                    files += it.count();
+                }
+                break;
+            }
             "-h" | "--help" | "--version" => o.answer = true,
             "-R" | "--read-only" => {}
             "-" => stdin = true,
+            "--diff" if !client => {
+                o.answer |= diff;
+                diff = true;
+            }
             "-n" | "--no-wait" if client => o.no_wait.push(i),
             "-g" | "--gui" if !client => o.window = true,
             "-nw" | "--no-window" | "-t" if !client => o.window = false,
@@ -175,15 +186,30 @@ fn args(client: bool) -> Args {
                         Some(size) => o.size = size,
                         None => o.answer = true,
                     },
-                    _ => o.answer |= bytes.starts_with(b"-") && bytes.len() > 1,
+                    _ if bytes.starts_with(b"-") && bytes.len() > 1 => o.answer = true,
+                    _ if is_line_arg(text) => line = true,
+                    _ => files += 1,
                 }
             }
         }
     }
+    o.answer |= diff && (files != 2 || stdin || line);
     // -n leaves a window, which nothing but -c opens, and the frame outlives this command's standard input.
     o.answer |= !o.no_wait.is_empty() && (!o.window || stdin);
     o.window &= !o.answer;
     o
+}
+
+/// +, +LINE and +LINE:COL, as main.ts reads them. Other names starting with '+' are files.
+fn is_line_arg(a: &str) -> bool {
+    let Some(n) = a.strip_prefix('+') else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match n.split_once(':') {
+        Some((line, col)) => digits(line) && digits(col),
+        None => n.is_empty() || digits(n),
+    }
 }
 
 /// --title NAME, as main.ts checks it: a name that is not empty.

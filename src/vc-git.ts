@@ -107,8 +107,8 @@ interface GitSection { id: string; start: number; end: number; body: boolean; pa
    [from, to, face] from the line's start, the file and line (from 1) RET visits, the commit it names (what c f fixes
    up: one in HEAD's history), the revision RET shows (any commit line, a stash's too), and, MORE, that RET there
    reads the log's next page; on a stash's line, the stash (what z a, z p and z k act on). */
-interface GitRow { id: string; sec: GitSection; spans: [number, number, number][]; visit?: { path: string; line: number }; at?: GitAt; commit?: string; show?: string; more?: boolean; stash?: GitStash }
-type GitExtra = Pick<GitRow, 'visit' | 'at' | 'commit' | 'show' | 'more' | 'stash'>;
+interface GitRow { id: string; sec: GitSection; spans: [number, number, number][]; visit?: { path: string; line: number }; at?: GitAt; revisionFile?: VcDiffFile; commit?: string; show?: string; more?: boolean; stash?: GitStash }
+type GitExtra = Pick<GitRow, 'visit' | 'at' | 'revisionFile' | 'commit' | 'show' | 'more' | 'stash'>;
 /* What s, u and x act on at a line: a part of the status (its heading: FILE null), a file of it, one of the file's
    hunks (by its index in FILE.diff.hunks), or a line of that hunk (by its index in hunk.lines). */
 type GitPart = 'untracked' | 'unmerged' | 'unstaged' | 'staged';
@@ -764,7 +764,8 @@ function drawShow(v: GitShowView, d: Drawer) {
     const lab = LABEL[f.status] + (f.binary ? ' (binary)' : f.oldMode && f.newMode && f.oldMode !== f.newMode ? ` (${f.oldMode} -> ${f.newMode})` : '');
     const { text, spans } = fileHeading(lab, path, orig);
     const lossy = f.notUtf8 || path.includes('�');
-    d.section(lossy ? `lossy:${f.header[0]}` : 'f:' + path, text, spans, f.hunks.length > 0, () => hunks(d, lossy ? '' : path, f.hunks), { visit: lossy ? undefined : { path, line: 1 } });
+    d.section(lossy ? `lossy:${f.header[0]}` : 'f:' + path, text, spans, f.hunks.length > 0, () => hunks(d, lossy ? '' : path, f.hunks),
+      { visit: lossy ? undefined : { path, line: 1 }, revisionFile: f });
   }
 }
 
@@ -918,6 +919,50 @@ CMD('git-status-visit', '', '', 'Show or visit what is at point (RET): a commit,
   if (p.endsWith('/')) return L.call('dired', [p.slice(0, -1)]);
   return L.call('visit-location', [p, r!.visit!.line]);
 });
+
+function comparisonPath(path: string | null): string {
+  if (!path || /[\0�]/.test(path) || path.split('/').some(p => !p || p === '.' || p === '..' || /^\.git$/i.test(p)))
+    return signal('user-error', 'Invalid repository file path for comparison') as never;
+  return path;
+}
+
+function compareRow(source: 'default' | 'index' | 'conflict'): Promise<false> {
+  const b = cur(), v = viewOf(b), row = here(b).row;
+  if (v.kind === 'status') {
+    const at = row?.at, file = at?.file;
+    if (!at || !file) return signal('user-error', 'No file on this line') as never;
+    if (file.gitlink || file.path.endsWith('/')) return signal('user-error', `${shown(file.path)} is not a regular file`) as never;
+    const path = comparisonPath(file.path);
+    if (source === 'conflict' || (source === 'default' && at.part === 'unmerged'))
+      return EdSideDiffVc.conflict(v.repo, path);
+    /* An unstaged rename's index entry is under the old name. A staged rename's index entry is already under
+       the new name, even when point is on an unstaged modification of that file. */
+    const indexPath = at.part === 'unstaged' ? file.orig ?? path : path;
+    if (source === 'index') {
+      if (at.part === 'unmerged') return signal('user-error', 'This file has an unmerged index; open the side-by-side conflict instead') as never;
+      return EdSideDiffVc.compare(v.repo, path, { kind: 'index' }, comparisonPath(indexPath));
+    }
+    const rev = v.model.oid;
+    if (rev === null) return EdSideDiffVc.compare(v.repo, path, { kind: 'missing', label: 'unborn HEAD' });
+    const headPath = at.part === 'staged' ? file.orig ?? path
+      : at.part === 'unstaged' ? v.model.staged.find(f => f.path === indexPath)?.orig ?? indexPath : path;
+    return EdSideDiffVc.compare(v.repo, path, { kind: 'revision', rev, label: 'HEAD' }, comparisonPath(headPath));
+  }
+  if (v.kind === 'show' && source === 'default') {
+    /* Revision hunks and their lines sit in a section directly below the file heading. */
+    const parent = row?.sec.parent, file = row?.revisionFile ?? (parent && v.rows[parent.start]?.revisionFile);
+    if (!file) return signal('user-error', 'No file on this line') as never;
+    if (file.notUtf8) return signal('user-error', 'Invalid repository file path for comparison') as never;
+    const path = comparisonPath(file.newPath ?? file.oldPath);
+    if (file.oldMode === '160000' || file.newMode === '160000') return signal('user-error', `${shown(path)} is not a regular file`) as never;
+    return EdSideDiffVc.compare(v.repo, path, { kind: 'revision', rev: v.show.oid, label: v.show.oid.slice(0, 12) });
+  }
+  return signal('user-error', source === 'default' ? 'Not a Git status or revision buffer' : 'Not a git status buffer') as never;
+}
+
+CMD('git-compare-side-by-side', '', '', 'Compare the file at point with the displayed HEAD or revision, or open its three-pane conflict.', () => compareRow('default'));
+CMD('git-compare-side-by-side-index', '', '', 'Compare the Git status file at point with its index entry.', () => compareRow('index'));
+CMD('git-compare-side-by-side-conflict', '', '', 'Open the Git status file at point as a three-pane text conflict.', () => compareRow('conflict'));
 
 /* ---------- the log and the revision buffer ---------- */
 /* Read B's log: with RESET from HEAD again, as many commits as it shows (a page at least), else the next page
@@ -2637,6 +2682,7 @@ CMD('git-rebase-abort', '', '', 'Abort the rebase in progress (r a), after askin
 
 for (const n of ['vc-status', 'git-status', 'git-status-refresh', 'git-status-toggle', 'git-status-next-section', 'git-status-previous-section',
   'git-status-next-sibling', 'git-status-previous-sibling', 'git-status-visit', 'git-status-stage', 'git-status-unstage', 'git-status-discard',
+  'git-compare-side-by-side', 'git-compare-side-by-side-index', 'git-compare-side-by-side-conflict',
   'git-commit', 'git-commit-amend', 'git-commit-reword', 'git-commit-fixup', 'git-log', 'git-log-more',
   'git-checkout', 'git-branch-create', 'git-branch-new', 'git-branch-delete', 'git-branch-rename', 'git-reset-soft', 'git-reset-mixed',
   'git-reset-hard', 'git-stash', 'git-stash-index', 'git-stash-apply', 'git-stash-pop', 'git-stash-drop', 'git-tag-create', 'git-tag-delete',

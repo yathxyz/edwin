@@ -115,8 +115,16 @@ function lineMove(n: number) {
 CMD('next-line', '^p', '&optional N', 'Move down N lines, keeping the goal column.', ([n]) => lineMove(optNum(n, 1)));
 CMD('previous-line', '^p', '&optional N', 'Move up N lines, keeping the goal column.', ([n]) => lineMove(-optNum(n, 1)));
 function visibleLines() { return Math.max(1, (E.sel!.rows || Ed.windowRows(E.sel!)) - 2); }
-CMD('scroll-up-command', '^P', '&optional ARG', 'Scroll the text up nearly a full screen.', ([a]) => { const b = cur(); if (b.pt === b.rope.length) signal('end-of-buffer'); forwardLine(b, L.absent(a) ? visibleLines() : Ed.prefixNumeric(a)); E.recenter = 'center'; return false; });
-CMD('scroll-down-command', '^P', '&optional ARG', 'Scroll the text down nearly a full screen.', ([a]) => { const b = cur(); if (b.pt === 0) signal('beginning-of-buffer'); forwardLine(b, -(L.absent(a) ? visibleLines() : Ed.prefixNumeric(a))); E.recenter = 'center'; return false; });
+CMD('scroll-up-command', '^P', '&optional ARG', 'Scroll the text up nearly a full screen.', ([a]) => {
+  const n = L.absent(a) ? visibleLines() : Ed.prefixNumeric(a);
+  if (E.sel && globalThis.EdSideDiff?.scroll(E.sel, n, true)) return false;
+  const b = cur(); if (b.pt === b.rope.length) signal('end-of-buffer'); forwardLine(b, n); E.recenter = 'center'; return false;
+});
+CMD('scroll-down-command', '^P', '&optional ARG', 'Scroll the text down nearly a full screen.', ([a]) => {
+  const n = L.absent(a) ? visibleLines() : Ed.prefixNumeric(a);
+  if (E.sel && globalThis.EdSideDiff?.scroll(E.sel, -n, true)) return false;
+  const b = cur(); if (b.pt === 0) signal('beginning-of-buffer'); forwardLine(b, -n); E.recenter = 'center'; return false;
+});
 CMD('recenter', 'P', '&optional ARG', 'Scroll so that the line with point is in the middle of the window.', () => { E.recenter = 'center'; return false; });
 alias('recenter-top-bottom', 'recenter');
 
@@ -2123,6 +2131,7 @@ Ed.hooks.wireWindow = w => {
     acc += e.deltaMode === 1 ? e.deltaY * 20 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
     if (!queued) { queued = true; host.nextFrame(() => {
       queued = false; const lh = Ed.metrics(w).lh; const lines = Math.trunc(acc / lh); if (!lines) return; acc -= lines * lh;
+      if (globalThis.EdSideDiff?.scroll(w, lines)) { Ed.frameRender(); return; }
       Ed.scrollWindow(w, lines);
       const sel = E.frame && E.frame.sel === w;
       const b = w.buffer, l = Ed.lineNoB(b, sel ? b.pt : w.pt), l1 = Ed.lineNoB(b, w.start), l2 = l1 + (w.rows || 20) - 1;

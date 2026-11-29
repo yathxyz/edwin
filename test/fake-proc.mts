@@ -10,7 +10,7 @@ import path from 'node:path';
 
 export type ProcExit = { code: number | null; signal: string | null; timedOut: boolean; truncated: boolean; stdoutComplete?: boolean; error?: string };
 export type ProcHandler = (kind: 'out' | 'err' | 'exit', data: string | ProcExit) => void;
-export interface SpawnOptions { cwd?: string; env?: Record<string, string | null>; clearEnv?: boolean; timeout?: number; maxBytes?: number; lossy?: boolean; merge?: boolean }
+export interface SpawnOptions { cwd?: string; env?: Record<string, string | null>; clearEnv?: boolean; timeout?: number; maxBytes?: number; lossy?: boolean; rawStdout?: boolean; merge?: boolean }
 export interface FakeProc {
   environment(key: string): string | undefined;
   executable(file: string): string | null;
@@ -58,7 +58,8 @@ export function fakeProc(): FakeProc {
         if (opts.maxBytes !== undefined && bytes + chunk.length > opts.maxBytes) { chunk = chunk.subarray(0, opts.maxBytes - bytes); truncated = true; }
         bytes += chunk.length;
         let text: string;
-        try { text = decoders[kind].decode(chunk, { stream: !truncated }); } catch { error = 'its output is not UTF-8 text'; group(child, 'KILL'); return; }
+        try { text = kind === 'out' && opts.rawStdout ? chunk.toString('latin1') : decoders[kind].decode(chunk, { stream: !truncated }); }
+        catch { error = 'its output is not UTF-8 text'; group(child, 'KILL'); return; }
         if (text) on(opts.merge ? 'out' : kind, text);
         if (truncated) group(child, 'KILL');
       };

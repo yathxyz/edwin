@@ -36,6 +36,10 @@ const { projectGrepJob } = globalThis.EdProjectGrep;
 export { projectGrepJob as 'project-grep' };
 export { babelTanglePlan as 'babel-tangle-plan' } from './babel.mts';
 
+import '../src/side-diff-algorithm.ts';
+const { job: sideDiffJob } = globalThis.EdSideDiffAlgorithm;
+export { sideDiffJob as 'side-diff' };
+
 /* What a job gets besides its arguments (see above); A is the type of the shared args of a map. */
 export interface JobCtx<A = unknown> {
   buffer(id: string): string;
