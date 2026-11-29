@@ -62,7 +62,7 @@ D('%release-buffer-images', '', 'Release inline display attachments when the buf
 L.addHook('kill-buffer-hook', L.intern('%release-buffer-images'));
 
 /* Preserve raw paths on the page: only the browser host can interpret them relative to its grants. */
-const windowsPaths = host.kind !== 'native' || globalThis.__n.windows();
+const windowsPaths = host.kind !== 'native' || globalThis.__n?.windows() === true;
 const pathLike = (p: string) => windowsPaths && /^[a-z]:[\\/]/i.test(p);
 const remote = (p: string) => (windowsPaths ? /^[/\\]{2}/.test(p) : p.startsWith('//')) || (/^[a-z][a-z0-9+.-]*:/i.test(p) && !pathLike(p));
 function imagePath(b: EdBuffer, p: string) {
