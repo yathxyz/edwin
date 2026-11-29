@@ -1,0 +1,186 @@
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHost, loadEdwin, memoryStorage, type Edwin } from './headless.mts';
+import { EditClient, makeDir, startEdwind, stopEdwind, transport, type EdwindChild, type TestDir } from './edit-client.mts';
+
+let dir: TestDir, daemon: EdwindChild, Ed: Edwin, E: Edwin, L: Edwin;
+const globals = globalThis as unknown as { EdHistory: Edwin; L: Edwin };
+const core = () => globals.EdHistory;
+async function until(pred: () => unknown, why: string) {
+  const end = Date.now() + 5000;
+  while (!pred()) {
+    if (Date.now() >= end) assert.fail(`Timed out waiting for ${why}`);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+async function feed(list: string[]) { for (const k of list) Ed.feedKey(k); await Ed.whenIdle(); }
+const keys = (s: string) => feed(Ed.kbd(s).split(' '));
+const type = (s: string) => feed([...s].map(ch => ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch));
+const use = (b: Edwin) => { Ed.setWindowBuffer(b); return b; };
+const preview = () => Ed.windowList().find((w: Edwin) => w.buffer.mode === 'history-preview-mode')?.buffer;
+
+before(async () => {
+  dir = makeDir(); daemon = await startEdwind(dir);
+  Ed = loadEdwin(createHost({ storage: memoryStorage(), workers: false })); E = Ed.E;
+  L = globals.L;
+  await Ed.bootServed({ transport: transport(dir.cfg.socket), device: 'history-view-frame' });
+  await Ed.whenIdle();
+});
+after(async () => {
+  Ed?.sync.shutdown();
+  if (daemon) await stopEdwind(daemon);
+  if (dir) fs.rmSync(dir.root, { recursive: true, force: true });
+});
+
+test('undo tree previews another branch without touching the source, then explicitly checks it out', async () => {
+  const source = use(Ed.getBufferCreate('history-local.txt'));
+  await type('iBase'); await keys('ESC');
+  const fork = core().current(source);
+  await type('A-Left'); await keys('ESC');
+  const left = core().current(source);
+  await keys('u'); assert.equal(source.text, 'Base');
+  await type('A-Right'); await keys('ESC');
+  const right = core().current(source), ver = source.ver;
+  const m = source.marker(2, 'after'); source.pt = 1;
+  assert.notEqual(right, left);
+
+  await keys('g z');
+  const side = E.current, p = preview();
+  assert.match(side.text, /^Undo Tree: history-local.txt/m);
+  assert.match(side.text, new RegExp(`#${fork}.*→ #${right}`));
+  assert.match(side.text, new RegExp(`^\\*\\s+#${right}`, 'm'));
+  assert.ok(side.readOnly && p.readOnly);
+  assert.notEqual(p, source);
+  assert.equal(p.text, 'Base-Right');
+
+  await keys('['); await until(() => p.text === 'Base', 'parent preview');
+  await keys(']'); await until(() => p.text === 'Base-Right', 'preferred redo preview');
+  await keys('v'); await type(String(left)); await keys('RET');
+  await until(() => p.text === 'Base-Left', 'alternative branch preview');
+  await keys('d');
+  assert.match(p.text, /-Base-Right\n[\s\S]*\+Base-Left/);
+  assert.equal(source.text, 'Base-Right'); assert.equal(source.ver, ver);
+  assert.equal(source.pt, 1); assert.equal(m.pos, 2); assert.equal(core().current(source), right);
+  await keys('R');
+  assert.equal(E.current, source); assert.equal(source.text, 'Base-Left');
+  assert.equal(core().current(source), left); assert.equal(Ed.windowList().length, 1);
+  assert.ok(!E.buffers.includes(side) && !E.buffers.includes(p));
+});
+
+test('counted Emacs navigation crosses a page boundary in the retained tree', async t => {
+  const source = use(Ed.getBufferCreate('history-long.txt'));
+  const add = L.intern('history-view-test-insert');
+  L.CMD(add.name, '', '', '', () => { Ed.insertText(source, 'x'); return false; });
+  for (let i = 0; i < 500; i++) await Ed.runCommand(add);
+
+  // Plain Emacs binding and command-prefix input use the same side view.
+  L.call('evil-mode', []);
+  t.after(() => { if (!E.evil) L.call('evil-mode', []); });
+  await keys('C-x U');
+  const side = E.current, p = preview();
+  assert.match(side.text, /of 501/);
+  await keys('C-u 3 2 0 p');
+  await until(() => p.text === 'x'.repeat(180), 'counted navigation across a page boundary');
+  assert.ok(side.text.split('\n').length <= 165);
+  assert.ok(side.text.split('\n').slice(4).every((s: string) => s.length < 64));
+  // Closing the side by an ordinary window command also releases the preview.
+  await keys('C-x 0');
+  assert.equal(E.current, source); assert.equal(source.text, 'x'.repeat(500));
+  assert.ok(!E.buffers.includes(side) && !E.buffers.includes(p));
+});
+
+test('quitting while a preview is loading discards its late reply', async t => {
+  const source = use(Ed.getBufferCreate('history-closed.txt'));
+  await type('iLive'); await keys('ESC');
+  const pending = Promise.withResolvers<string>();
+  const read = t.mock.method(core(), 'text', () => pending.promise);
+  await keys('g z');
+  const side = E.current, p = preview();
+  await keys('[');
+  assert.equal(read.mock.callCount(), 1);
+  assert.match(side.text, /Loading node/);
+  await keys('q');
+  assert.equal(E.current, source);
+  pending.resolve('late preview'); await pending.promise;
+  assert.equal(preview(), undefined);
+  assert.ok(!E.buffers.includes(side) && !E.buffers.includes(p));
+  assert.equal(p.text, ''); assert.equal(source.text, 'Live');
+});
+
+test('a shared undo-tree checkout is a normal OT edit, not a daemon-journal restore', { timeout: 15000 }, async () => {
+  const file = 'history-shared.txt'; fs.writeFileSync(path.join(dir.dirs.notes, file), 'remote');
+  const source = use(await Ed.sync.open(file));
+  await type('A-local'); await keys('ESC');
+  await until(() => !source.inflight && !source.queue.length, 'shared edit acknowledgement');
+  const ver = source.sver;
+  await type(':undotree\n');
+  assert.match(E.current.text, /^Undo Tree:/);
+  const p = preview();
+  await keys('['); await until(() => p.text === 'remote', 'shared undo preview');
+  assert.equal(source.text, 'remote-local'); assert.equal(source.sver, ver);
+  await keys('R');
+  await until(() => source.sver > ver && !source.inflight, 'shared checkout acknowledgement');
+  assert.equal(source.text, 'remote'); assert.equal(E.current, source);
+});
+
+test('journal steps, shows the author and opening diff, accepts relative time, and refuses a racing restore', { timeout: 15000 }, async t => {
+  const file = 'history-journal.txt'; fs.writeFileSync(path.join(dir.dirs.notes, file), 'zero\n');
+  const writer = new EditClient(dir.cfg.socket, { device: 'history-other-writer' });
+  await writer.connect(); t.after(() => writer.close());
+  await writer.hello();
+  const opened = await writer.open(file);
+  const first = await writer.edit(file, opened.ver!, [[0, 'zero', 'one']]); assert.equal(first.t, 'ack');
+  const stamp = await writer.call('buffer-history', [{ action: 'inspect', version: first.ver }], {}, file);
+  assert.equal(stamp.error, undefined);
+  await until(() => Date.now() > stamp.value.at, 'next timestamp');
+  const second = await writer.edit(file, first.ver, [[0, 'one', 'two']]); assert.equal(second.t, 'ack');
+  const source = use(await Ed.sync.open(file));
+  assert.equal(source.text, 'two\n'); assert.equal(source.sver, second.ver);
+
+  const releaseInspect = Promise.withResolvers<void>(), releaseRestore = Promise.withResolvers<void>();
+  const real = Ed.sync.call.bind(Ed.sync);
+  let queries = 0, restores = 0;
+  t.mock.method(Ed.sync, 'call', (opts: Edwin) => {
+    if (opts.cmd !== 'buffer-history') return real(opts);
+    if (opts.args[0].action === 'inspect' && ++queries === 1) return real(opts).then(async (reply: unknown) => { await releaseInspect.promise; return reply; });
+    if (opts.args[0].action === 'restore' && ++restores === 1) return releaseRestore.promise.then(() => real(opts));
+    return real(opts);
+  });
+  await keys('g H');
+  const side = E.current, p = preview();
+  assert.match(side.text, /^Daemon Journal:/);
+  assert.match(p.text, /Loading journal/);
+  await keys('2 n');
+  assert.equal(queries, 1, 'opening does not block the command loop or flood requests');
+  releaseInspect.resolve();
+  await until(() => p.text === 'zero\n', 'counted journal step overtaking opening response');
+  assert.equal(queries, 2);
+  await keys('d'); assert.match(p.text, /-two\n\+zero\n/);
+  await keys('d');
+  await keys('v'); await type(String(second.ver)); await keys('RET');
+  await until(() => p.text === 'two\n', 'absolute version');
+  assert.match(side.text, /history-other-writer/);
+
+  const now = t.mock.method(Date, 'now', () => stamp.value.at + 5 * 60_000);
+  try { await keys('t'); await type('5 minutes ago'); await keys('RET'); }
+  finally { now.mock.restore(); }
+  await until(() => p.text === 'one\n', 'relative-time preview');
+  assert.match(side.text, new RegExp(`Version ${first.ver} ·`));
+  assert.match(side.text, /history-other-writer/);
+  assert.equal(source.text, 'two\n'); assert.equal(source.sver, second.ver);
+
+  await keys('R'); assert.match(side.text, /Restoring/);
+  const third = await writer.edit(file, second.ver, [[0, 'two', 'three']]); assert.equal(third.t, 'ack');
+  await until(() => source.sver === third.ver, 'concurrent journal edit');
+  releaseRestore.resolve();
+  await until(() => /changed since.*preview/i.test(side.text), 'optimistic restore refusal');
+  assert.equal(source.text, 'three\n'); assert.equal(p.text, 'one\n');
+  await keys('RET');
+  await until(() => side.text.includes(`–${third.ver} retained`), 're-inspection at the new journal head');
+  await keys('R');
+  await until(() => E.current === source && source.sver > third.ver, 'explicit journal restore as a new version');
+  assert.equal(source.text, 'one\n');
+  assert.ok(!E.buffers.includes(side) && !E.buffers.includes(p));
+});

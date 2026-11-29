@@ -362,6 +362,10 @@ CMD('switch-to-buffer', 'BSwitch to buffer: ', 'BUFFER-OR-NAME', 'Display BUFFER
 CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffer.', ([n]) => {
   const b = Ed.toBuffer(n === undefined ? false : n);
   if (b.minibuf) return false;
+  if (b.brainBody || b.brainNote) {
+    if (b.saving) return signal('user-error', `${b.name}: Brain save in progress; not killing buffer`);
+    if (b.modified) return signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
+  }
   if (E.buffers.includes(b)) { const save = E.current; E.current = b; try { Ed.runHookSafely('kill-buffer-hook', []); } finally { E.current = save === b ? b : save; } }
   E.buffers = E.buffers.filter(x => x !== b);
   if (!E.buffers.length) Ed.getBufferCreate('*scratch*');
@@ -538,7 +542,9 @@ CMD('universal-argument', '', '', 'Begin a numeric argument for the next command
 });
 CMD('keyboard-quit', '', '', 'Cancel the current operation and deactivate the mark.', () => { cur().markActive = false; E.pendingKeys = ''; signal('quit'); });
 CMD('undo', '', '', 'Undo the last change.', () => { Ed.undoStep(cur()); Ed.message('Undo'); return false; });
-CMD('undo-redo', '', '', 'Redo the last change that was undone.', () => { Ed.redoStep(cur()); Ed.message('Redo'); return false; });
+CMD('undo-redo', 'P', '&optional BRANCH', 'Redo along the preferred branch. With a numeric argument, choose that child (1 = oldest).', ([branch]) => {
+  Ed.redoStep(cur(), branch === undefined || branch === false ? undefined : Ed.prefixNumeric(branch)); Ed.message('Redo'); return false;
+});
 CMD('ding', '', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
 D('message', 'FORMAT . ARGS', 'Show a formatted message in the echo area and log it in *Messages* (~a ~s or %s %d).', ([f, ...a]) => { if (f === false) { E.echo = ''; return false; } const s = L.S.fmt(str(f), a); Ed.message(s); return s; });
 D('beep', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
@@ -675,7 +681,7 @@ CMD('indent-region', '*r', 'START END', 'Indent each line in the region.', ([s, 
 /* ---------- help ---------- */
 function helpBuffer(text: string) {
   const h = Ed.getBufferCreate('*Help*'); h.mode = 'special-mode'; h.readOnly = true;
-  h.text = text; h.pt = 0; h.mark = null; h.modified = false; h.undo = [];
+  h.text = text; h.pt = 0; h.mark = null; h.modified = false; Ed.clearUndo(h);
   Ed.popToBuffer(h, true);
   Ed.message('Type q to close');
 }
@@ -796,7 +802,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => str
   if (read && content === null) return null;
   const label = read ? fileLabel(file) : name;
   const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
-  b.text = content ?? ''; b.pt = 0; b.file = file; b.mode = Ed.modeFor(name); b.modified = false; b.undo = [];
+  b.text = content ?? ''; b.pt = 0; b.file = file; b.mode = Ed.modeFor(name); b.modified = false; Ed.clearUndo(b);
   if (Ed.hooks.visited) Ed.hooks.visited(b, file, true);
   if (display) {
     Ed.setWindowBuffer(b);
@@ -833,9 +839,13 @@ function writeTo(b: EdBuffer, given: string) {
   if (Ed.hooks.wrote) Ed.hooks.wrote(b, name);
   Ed.message(ok ? `Wrote ${fileLabel(name)}` : `Wrote ${name} (kept for this session only: browser storage is unavailable)`);
 }
-CMD('save-buffer', async () => (cur().file || cur().brainNote ? [] : [await Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list())]),
+CMD('save-buffer', async () => (cur().file || cur().brainNote || cur().brainBody ? [] : [await Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list())]),
   '&optional FILENAME', 'Save the current buffer. A buffer without a save target asks for a file name.', ([n]) => {
     const b = cur();
+    if (b.brainBody) {
+      if (n !== undefined) signal('user-error', 'A Brain body cannot be saved as a file');
+      return b.brainBody.save();
+    }
     if (b.brainNote) {
       if (n !== undefined) signal('user-error', 'A brain note cannot be saved as a file');
       return Brain.saveNote(b);
@@ -846,6 +856,7 @@ CMD('save-buffer', async () => (cur().file || cur().brainNote ? [] : [await Ed.r
   });
 CMD('write-file', 'FWrite file: ', 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
   const b = cur();
+  if (b.brainBody) signal('user-error', 'A Brain body cannot be saved as a file');
   if (b.brainNote) signal('user-error', 'A brain note cannot be saved as a file');
   writeTo(b, str(n));
   if (!Ed.getBuffer(n as string) && !b.name.startsWith('*')) b.name = n as string; b.mode = Ed.modeFor(n as string) === 'fundamental-mode' ? b.mode : Ed.modeFor(n as string); return false;
@@ -862,12 +873,17 @@ const LEAVE_PAGE = 'Edwin runs inside this page; close the tab to quit. Unsaved 
 const exitCode = (a: SchemeValue) => (a === undefined || a === false || a === NIL ? 0 : a === true ? 1 : num(a) & 255);
 const modifiedFiles = () => E.buffers.filter(b => b.file && b.modified);
 const modifiedBuffers = () => E.buffers.filter(b => b.modified);
+function guardBrainDraftsOnExit() {
+  const b = E.buffers.find(b => (b.brainBody || b.brainNote) && (b.saving || b.modified));
+  if (b) signal('user-error', `${b.name}: ${b.saving ? 'Brain save in progress' : 'unsaved Brain draft'}; not exiting`);
+}
 D('can-kill-emacs?', '', 'True when this host runs Edwin as a program that kill-emacs can end (the desktop shell); #f in a page.', () => bool(Ed.hooks.killEmacs));
 D('display-graphic-p', '&optional FRAME', 'True unless the selected frame is drawn on a character terminal.', () => bool(!(E.frame && E.frame.backend && E.frame.backend.tty)));
 D('modified-file-buffers', '', 'The buffers that visit a file and have unsaved changes.', () => listOf(modifiedFiles()));
 D('modified-buffers', '', 'All live buffers with unsaved changes, including fileless buffers.', () => listOf(modifiedBuffers()));
 CMD('kill-emacs', '', '&optional ARG', 'End the program with exit status ARG (0 when absent, 1 for #t), dropping unsaved changes.', ([a]) => {
   if (!Ed.hooks.killEmacs) { Ed.message(LEAVE_PAGE); return false; }
+  guardBrainDraftsOnExit();
   Ed.hooks.killEmacs(exitCode(a)); return false;
 });
 CMD('suspend-frame', '', '', 'Stop the program until the shell resumes it (C-z in a terminal, then fg).', () => {
@@ -878,6 +894,7 @@ CMD('suspend-frame', '', '', 'Stop the program until the shell resumes it (C-z i
    With a prefix argument every changed file is saved without asking. */
 CMD('save-buffers-kill-terminal', async () => {
   if (!Ed.hooks.killEmacs) return [false];
+  guardBrainDraftsOnExit();
   const all = E.prefixArg !== null && E.prefixArg !== undefined;
   for (const b of modifiedFiles()) {
     let save = all;
@@ -898,7 +915,7 @@ CMD('save-buffers-kill-terminal', async () => {
   return [true];
 }, '&optional GO', 'Offer to save each changed file, then end the program (C-x C-c). In a page it says how to leave.', ([go]) => {
   if (!Ed.hooks.killEmacs) { Ed.message(LEAVE_PAGE); return false; }
-  if (truthy(go)) Ed.hooks.killEmacs(0);
+  if (truthy(go)) { guardBrainDraftsOnExit(); Ed.hooks.killEmacs(0); }
   return false;
 });
 /* ---------- consult-style commands: pick from a live list with preview ---------- */
@@ -1356,7 +1373,7 @@ CMD('reset-config', '', '', 'Restore the shipped emacs.scm, evil.scm and init.sc
     if (orig === null) continue;
     if (!host.files) Ed.Store.del(name);
     const b = Ed.getBuffer(name);
-    if (b) { b.text = orig; b.pt = 0; b.modified = false; b.undo = []; b.redo = []; }
+    if (b) { b.text = orig; b.pt = 0; b.modified = false; Ed.clearUndo(b); }
     evalText(orig);
   }
   Ed.message('Restored the shipped configuration'); return false;

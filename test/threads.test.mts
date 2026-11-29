@@ -127,6 +127,22 @@ test('R4.41, R4.28 edits by a command thread are sequenced as one batch with the
   f.close(); w.close();
 });
 
+test('an edit larger than the editor cache log is still durable when made by a daemon command', async t => {
+  const id = note('oversized-hold.txt', 'start');
+  const opener = await client();
+  assert.equal((await opener.open(id)).text, 'start');
+  opener.close(); // The large test batch need not be sent to an attached replica.
+  const caller = await client(); t.after(() => caller.close());
+  const length = 4 * 1024 * 1024 + 1;
+  const r = await caller.request({ t: 'call', form: `(goto-char (point-max)) (insert (make-string ${length} #\\x)) (buffer-size)`, ctx: {}, buf: id });
+  assert.equal(r.error, undefined, JSON.stringify(r.error));
+  const next = await caller.open(id);
+  assert.equal(next.ver, 1);
+  assert.equal(next.text, 'start' + 'x'.repeat(length));
+  const snap = await caller.call('buffer-history', [{ action: 'inspect', version: 0 }], {}, id);
+  assert.equal(snap.value?.text, 'start', 'the held edit was captured independently of the log and can be reversed');
+});
+
 test('R4.29 read-string, completing-read and y-or-n-p ask the calling frame; quit and a cli caller', async () => {
   const f = await client({ kind: 'frame' }), c = await client();
   const rid = f.newRid();

@@ -1406,6 +1406,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
    ("tabn[ext]" . evil-ex-tab-next) ("tabp[revious]" . evil-ex-tab-previous) ("tabN[ext]" . evil-ex-tab-previous)
    ("tabfir[st]" . tab-first) ("tabr[ewind]" . tab-first) ("tabl[ast]" . tab-last)
    ("tabm[ove]" . evil-ex-tab-move) ("tabrename" . evil-ex-tab-rename) ("tabundo" . tab-undo)
+   ("undotree" . undo-tree-visualize) ("history" . buffer-history)
    ("sp[lit]" . evil-window-split-file) ("vs[plit]" . evil-window-vsplit-file) ("new" . evil-window-new)
    ("on[ly]" . evil-window-close-others) ("clo[se]" . delete-window) ("q[uit]" . evil-quit)))
 
@@ -1437,6 +1438,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "n" 'evil-search-next         "N" 'evil-search-previous
   "*" 'evil-search-word-forward "#" 'evil-search-word-backward
   ":" 'evil-ex
+  "g z" 'undo-tree-visualize     "g H" 'buffer-history
   "C-o" 'evil-jump-backward     "TAB" 'evil-jump-forward
   "C-d" 'evil-scroll-down       "C-u" 'evil-scroll-up
   "C-f" 'evil-scroll-page-down  "C-b" 'evil-scroll-page-up

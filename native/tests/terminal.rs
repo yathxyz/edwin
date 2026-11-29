@@ -14,6 +14,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[path = "brain_status/mod.rs"]
+mod brain_status;
+
 mod common;
 use common::{client, have_node, EdwindUp};
 

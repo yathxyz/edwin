@@ -829,7 +829,7 @@ CMD('evil-ex-set', '<a>', 'OPTIONS', 'Set options (:set nu, :set nornu, :set sw=
 put('evil-ex-set', 'evil-ex-complete', intern('option'));
 function showList(name: string, text: string) {
   const h = Ed.getBufferCreate(name); h.mode = 'special-mode'; h.readOnly = true; h.evilState = undefined;
-  h.text = text; h.pt = 0; h.modified = false; h.undo = []; h.redo = [];
+  h.text = text; h.pt = 0; h.modified = false; Ed.clearUndo(h);
   Ed.popToBuffer(h, true);
 }
 CMD('evil-ex-registers', '', '', 'List the registers and their contents (:reg).', () => {

@@ -5,6 +5,7 @@
   "src/scheme.js",
   "src/runtime.js",
   "src/text.js",
+  "src/undo-tree.js",
   "src/editor-core.js",
   "src/editor-prims.js",
   "src/evil-core.js",
@@ -23,6 +24,7 @@
   "src/agent-prompts.js",
   "src/ot.js",
   "src/sync.js",
+  "src/history-view.js",
   "src/window-tabs.js",
   "src/window-layouts.js",
   "src/display.js"

@@ -10,7 +10,7 @@ import { clientSurface } from './agent-client-surface.mts';
 
 test('unconfigured served clients: loading the three scripts adds only dormant Ed installers', async t => {
   // Ordinary scripts and Scheme are shared by control and subject, without filtering the list under test.
-  const main = 'scheme runtime text editor-core editor-prims evil-core pool complete extras stack ai evil-ex org markdown dired brain ot sync window-tabs window-layouts display'.split(' ');
+  const main = 'scheme runtime text undo-tree editor-core editor-prims evil-core pool complete extras stack ai evil-ex org markdown dired brain ot sync history-view window-tabs window-layouts display'.split(' ');
   const installers = ['installAgentSessions', 'installAgentTranscript', 'installAgentPrompts'];
   // Native boot's FILES is checked against host-node's in native.test.mts. Check the pages' load order too.
   for (const page of ['index.html', 'console/index.html']) {
