@@ -287,6 +287,15 @@ supervise_search(busy, 0.5)
                     self.assertEqual(list(self.helper['grep_file'](str(too_big), re.compile('needle'))), [])
                 self.assertEqual(f.tell(), 9)
 
+    def test_16_filesystem_without_extended_attributes_still_saves(self):
+        self.path.write_bytes(b'old')
+        with patch.object(os, 'listxattr', side_effect=OSError(errno.ENOTSUP, 'Operation not supported')):
+            self.save(self.version())
+        self.assertEqual(self.path.read_bytes(), b'new')
+        with patch.object(os, 'listxattr', side_effect=OSError(errno.EIO, 'Input/output error')):
+            with self.assertRaises(ValueError):
+                self.save(self.version())
+        self.assertEqual(self.path.read_bytes(), b'new')
 
 if __name__ == '__main__':
     unittest.main()
