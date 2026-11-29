@@ -648,6 +648,7 @@ interface Rope {
   flat: string | null;
   ci: number;
   reset(s: string): void;
+  fork(): Rope;
   readonly length: number;
   fix(): void;
   /* the chunk holding P */
@@ -1193,6 +1194,8 @@ interface EdRun {
   k?: string;
   t?: string;
 }
+/* A secondary cursor's point and selection, scoped to the window being rendered. */
+type EdRenderCursor = Pick<EdBuffer, 'pt' | 'mark' | 'markActive' | 'visual'>;
 interface EdRenderOpts {
   runs?: boolean;
   html?: boolean;
@@ -1200,6 +1203,9 @@ interface EdRenderOpts {
   pt?: number;
   from?: number;
   count?: number;
+  cursors?: readonly EdRenderCursor[];
+  /* A parked window's own selection. Undefined uses the buffer's; null suppresses it. */
+  primaryRegion?: EdRenderCursor | null;
   [opt: string]: unknown;
 }
 /* What hooks.look gives a window: the cursor, highlights and the echo/modeline parts the modes add. */
@@ -1226,7 +1232,7 @@ interface EdWindowState {
   nowrap: boolean;
   active: boolean;
   pt: number;
-  opts: Record<string, unknown>;
+  opts: EdRenderOpts;
 }
 interface EdModelineFields {
   tag: string;
@@ -1634,7 +1640,7 @@ interface EdApi {
   /* the lines, or their HTML joined when neither lines nor runs are wanted */
   renderBuffer(b: EdBuffer, o: EdRenderOpts & { runs: true }): EdRenderedLines;
   renderBuffer(b: EdBuffer, o: EdRenderOpts): EdRenderedLines | string;
-  posFromPoint(x: number, y: number, w: EdWindow): number | null;
+  posFromPoint(x: number, y: number, w: EdWindow, pointGlyph?: boolean): number | null;
   windowAt(x: number, y: number): EdWindow | null;
   lineHeight(): number;
   whenIdle(): Promise<void>;
@@ -1937,7 +1943,8 @@ interface EdOTApi {
   hash(text: EdText): number;
   splitsPair(text: EdText, pos: number): boolean;
   undoOps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText): { op: EdTextOperation; partial: boolean };
-  undoSteps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText, first: number, sliced?: boolean): Generator<void, { op: EdTextOperation; partial: boolean }>;
+  undoSteps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText, first: number, sliced?: boolean,
+    rebased?: (batches: EdOTBatch[]) => void): Generator<void, { op: EdTextOperation; partial: boolean }>;
   textBefore(text: EdText, batches: EdOTBatch[]): string;
   Op(): EdTextOperation;
   retain(o: EdTextOperation, n: number): EdTextOperation;

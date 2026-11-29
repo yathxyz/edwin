@@ -265,14 +265,16 @@ function selectWindow(w: EdWindow | null | undefined, keepPoint?: boolean) {
   if (!w || w.previewOnly) return;
   requireWindow(w);
   if (w === E.sel) { E.current = E.mini ? E.minibuf : w.buffer; return; }
-  if (E.sel && E.sel.buffer) { E.sel.pt = E.sel.buffer.pt; }
+  if (E.sel && E.sel.buffer) { E.sel.pt = E.sel.buffer.pt; globalThis.EdCursors?.park(E.sel); }
   E.sel = w;
   if (!keepPoint && w.buffer) w.buffer.pt = Math.min(w.pt, w.buffer.rope.length);
+  globalThis.EdCursors?.activate(w);
   E.current = E.mini ? E.minibuf : w.buffer; E.restoreScroll = true;
 }
 function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
   w = w || E.sel!;
   if (w.buffer && w.buffer !== b) {
+    globalThis.EdCursors?.discard(w);
     w.prev = [w.buffer, ...w.prev.filter(x => x !== w.buffer)].slice(0, 20);
     w.buffer.lastStart = w.start; w.start = b.lastStart || 0;
   }
@@ -280,6 +282,7 @@ function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
   if (i > 0) { E.buffers.splice(i, 1); E.buffers.unshift(b); }
   w.buffer = b; w.pt = b.pt;
   if (w === E.sel) {
+    globalThis.EdCursors?.activate(w);
     E.current = E.mini ? E.minibuf : b; E.restoreScroll = true;
     const history = FS().tab.buffers;
     if (history[0] !== b) {
@@ -318,6 +321,7 @@ function deleteWindow(w: EdWindow | null) {
   requireWindow(w);
   if (windowList().length === 1) signal('user-error', 'Attempt to delete the sole window');
   saveWinConfig();
+  globalThis.EdCursors?.discard(w);
   const p = w.parent!;
   p.children.splice(p.children.indexOf(w), 1);
   if (p.children.length === 1) replaceNode(p, p.children[0]);
@@ -330,7 +334,10 @@ function deleteOtherWindows(w: EdWindow | null) {
   requireWindow(w);
   if (windowList().length === 1) return;
   saveWinConfig();
-  for (const x of windowList()) if (x !== w && x.el && x.el.parentNode) x.el.parentNode.removeChild(x.el);
+  for (const x of windowList()) if (x !== w) {
+    globalThis.EdCursors?.discard(x);
+    if (x.el && x.el.parentNode) x.el.parentNode.removeChild(x.el);
+  }
   w.parent = null; E.root = w; selectWindow(w);
 }
 function winConfig() {
@@ -339,7 +346,10 @@ function winConfig() {
   return snap(E.root!);
 }
 function restoreWinConfig(cfg: EcWinConfig) {
-  for (const x of windowList()) if (x.el && x.el.parentNode) x.el.parentNode.removeChild(x.el);
+  for (const x of windowList()) {
+    globalThis.EdCursors?.discard(x);
+    if (x.el && x.el.parentNode) x.el.parentNode.removeChild(x.el);
+  }
   let sel: EdWindow | null = null;
   const build = (c: EcWinConfig): EdWindowNode => {
     if (c.dir) return new Split(c.dir, c.children.map(build));
@@ -398,7 +408,13 @@ class Frame extends FrameState {
   /* Show B in the frame's selected window. */
   showBuffer<T extends EdBuffer | string>(b: T): T { withFrame(this, () => setWindowBuffer(toBuffer(b)!, this.sel)); if (E.frame === this) E.current = this.mini ? this.minibuf : this.sel!.buffer; scheduleRender(); return b; }
   point(): number { return E.frame === this ? this.sel!.buffer.pt : this.sel!.pt; }
-  setPoint(p: number) { const b = this.sel!.buffer; p = Math.max(0, Math.min(b.rope.length, p)); if (E.frame === this) b.pt = p; this.sel!.pt = p; scheduleRender(); return p; }
+  setPoint(p: number) {
+    const w = this.sel!, b = w.buffer;
+    p = Math.max(0, Math.min(b.rope.length, p));
+    if (E.frame === this) b.pt = p;
+    w.pt = p; globalThis.EdCursors?.pointMoved(w, p);
+    scheduleRender(); return p;
+  }
   /* Pixels from the top of the frame's element to the top of the drawn line holding POS, or null (R9.12). */
   lineTop(pos: number) {
     const w = this.sel; if (!w || !w.view) return null;
@@ -492,16 +508,19 @@ function selectFrame(f: EdFrame) {
   if (!(f instanceof Frame) || !E.frames.includes(f)) signal('wrong-type-argument', 'not a live frame', f);
   if (E.frame === f) return f;
   const old = E.frame || E.implicit;
-  if (old.sel && old.sel.buffer) old.sel.pt = old.sel.buffer.pt;
+  if (old.sel && old.sel.buffer) { old.sel.pt = old.sel.buffer.pt; globalThis.EdCursors?.park(old.sel); }
   E.frame = f;
   Ed.tabs?.frameSelected(old, f);
   wakeUp();
   if (f.sel && f.sel.buffer) { const b = f.sel.buffer; b.pt = Math.min(f.sel.pt, b.rope.length); E.current = f.mini ? f.minibuf : b; }
+  globalThis.EdCursors?.activate(f.sel);
   return f;
 }
 function deleteFrame(f: EdFrame) {
   const i = E.frames.indexOf(f); if (i < 0) return false;
   E.frames.splice(i, 1);
+  for (const tab of f.tabs) for (const w of leaves(tab.wroot)) globalThis.EdCursors?.discard(w);
+  for (const { tab } of f.closedTabs) for (const w of leaves(tab.wroot)) globalThis.EdCursors?.discard(w);
   for (const w of leaves(f.wroot)) if (w.view && sizeWatch) sizeWatch.unobserve(w.view);
   if (f.mini) { f.mini.action = undefined; f.mini.done = { quit: true }; wakeUp(); }
   for (const [el, type, fn, o] of f.listeners) el.removeEventListener(type, fn, o);
@@ -511,7 +530,11 @@ function deleteFrame(f: EdFrame) {
     E.frame = null;
     const next = E.frames[0] || null;
     if (next) selectFrame(next);
-    else { const s = E.implicit.sel; if (s && s.buffer) E.current = E.implicit.mini ? E.implicit.minibuf : s.buffer; }
+    else {
+      const s = E.implicit.sel;
+      if (s && s.buffer) E.current = E.implicit.mini ? E.implicit.minibuf : s.buffer;
+      globalThis.EdCursors?.activate(s);
+    }
   }
   if (!E.frames.length) E.headless = true;
   Ed.tabs?.collectGenerated();
@@ -523,6 +546,8 @@ function deleteFrame(f: EdFrame) {
 const frameListeners: ((ev: EdFrameEvent) => void)[] = [];
 function onFrameEvent(fn: (ev: EdFrameEvent) => void) { frameListeners.push(fn); return () => { const i = frameListeners.indexOf(fn); if (i >= 0) frameListeners.splice(i, 1); }; }
 function frameEvent(type: string, frame: EdFrame | null, buffer?: EdBuffer | null) {
+  if (type === 'point' && frame === E.frame && frame?.sel)
+    globalThis.EdCursors?.pointMoved(frame.sel, frame.sel.buffer.pt);
   if (!frameListeners.length) return;
   const ev = { type, frame, buffer: buffer || (frame && frame.sel ? frame.sel.buffer : null) };
   for (const fn of frameListeners.slice()) { try { fn(ev); } catch (e) { console.error(e); } }
@@ -573,6 +598,7 @@ const FRAME_CSS = `
 .edwin-frame .im { background: var(--ed-match); }
 .edwin-frame .pm { background: var(--ed-paren); }
 .edwin-frame .px { background: var(--ed-mismatch); }
+.edwin-frame .text .cursor-secondary { display: inline; background: var(--cursor-secondary, var(--accent-soft, #d5c0e4)); box-shadow: inset 0 0 0 1px currentColor; }
 .edwin-frame .cur { background: var(--ed-cursor); color: var(--ed-cursor-fg) !important; border-radius: 1px; }
 .edwin-frame .cur.bar { background: transparent; color: inherit !important; box-shadow: inset 2px 0 0 var(--ed-cursor); border-radius: 0; }
 .edwin-frame .cur.hbar { background: transparent; color: inherit !important; box-shadow: inset 0 -3px 0 var(--ed-cursor); border-radius: 0; }
@@ -650,6 +676,7 @@ function checkRO(b: EdBuffer) {
    LEN characters at version V; O is the edit's origin. Caches and the worker mirrors use this log;
    the undo tree owns its own references to recorded deltas. */
 const LOG_UNITS = 4 * 1024 * 1024, LOG_EDITS = 4096;
+const cursorUndoScope = new WeakMap<EdBuffer, EdSnap>();
 function clearEditLog(b: EdBuffer) {
   b.log.length = 0;
   (b as Buffer)._logUnits = 0;
@@ -657,6 +684,11 @@ function clearEditLog(b: EdBuffer) {
 function logEdit(b: Buffer, pos: number, del: string, ins: string) {
   const log = b.log, entry: EdLogEntry = { v: ++b.ver, pos, del, ins, len: b.rope.length, o: E.editOrigin };
   const units = del.length + ins.length;
+  const capture = cursorUndoScope.get(b);
+  if (capture?.cursorEdits) {
+    capture.cursorEdits.push(entry);
+    capture.cursorUnits = (capture.cursorUnits ?? 0) + units + 32;
+  }
   if (units > LOG_UNITS) clearEditLog(b);
   else {
     log.push(entry);
@@ -677,6 +709,7 @@ function logEdit(b: Buffer, pos: number, del: string, ins: string) {
     b._foldVer = (b._foldVer || 0) + 1;
   }
   if (hooks.edited) hooks.edited(b, entry);
+  return entry;
 }
 function trimLog(b: Buffer) {
   let min = b.ver;
@@ -834,6 +867,8 @@ function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: strin
    reverts and undo all come through here; hooks.applied tells the protocol client (sync.ts). Returns
    the ops as applied, with the removed text read from the buffer. */
 function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string) {
+  const preview = globalThis.EdCursors?.preview(b, ops, origin);
+  if (preview) return preview;
   const out: EdAppliedOp[] = [], eff = origin || E.editOrigin;
   withOrigin(eff, () => {
     for (const op of ops) {
@@ -843,12 +878,69 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
     }
   });
   if (whole !== undefined && b.rope.length === whole.length) b.rope.flat = whole;
-  if (out.length) {
-    if (hooks.applied) hooks.applied(b, out, eff);
-    for (const f of E.frames) if (f.sel && leaves(f.wroot).some(w => w.buffer === b)) frameEvent('edited', f, b);
-    scheduleRender();
-  }
+  publishEdits(b, out, eff);
   return out;
+}
+function publishEdits(b: EdBuffer, out: EdAppliedOp[], origin: string) {
+  if (!out.length) return;
+  globalThis.EdCursors?.edited(b);
+  hooks.applied?.(b, out, origin);
+  for (const f of E.frames) if (f.sel && leaves(f.wroot).some(w => w.buffer === b)) frameEvent('edited', f, b);
+  scheduleRender();
+}
+/* Patches are disjoint in the original revision. Apply right-to-left so their
+   offsets stay valid, then sweep the sorted markers once in that same space. */
+function applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish: () => void) {
+  checkRO(b);
+  const capture = cursorUndoScope.get(b);
+  if (capture?.cursorEdits) {
+    let units = (b.pendingUndo?.cursorUnits ?? 0) + (capture.cursorUnits ?? 0);
+    for (const edit of edits) units += edit.del + edit.ins.length + 32;
+    if (units > LOG_UNITS) signal('user-error', 'Multiple-cursor edit exceeds the undo budget');
+  }
+  const first = edits[0].pos, last = edits.at(-1)!, end = last.pos + last.del;
+  const hk = changeHooks(), ver = b.ver;
+  if (hk) {
+    runChangeHook(b, 'before-change-functions', [first + 1, end + 1]);
+    if (b.ver !== ver) signal('user-error', 'A change hook modified the buffer before the cursor edit');
+  }
+  const out: EdAppliedOp[] = [], entries: EdLogEntry[] = [];
+  for (let i = edits.length - 1; i >= 0; i--) {
+    const { pos, del, ins } = edits[i], removed = b.rope.splice(pos, del, ins);
+    entries[i] = logEdit(b as Buffer, pos, removed, ins);
+    out.push([pos, removed, ins]);
+  }
+  const sw = selWin();
+  b.pt = cursorPatchPoint(edits, b.pt, true);
+  for (const w of allWindows()) if (w.buffer === b && w !== sw) w.pt = cursorPatchPoint(edits, w.pt, true);
+  const sorted = [...b.markers].filter(m => m.pos !== null).sort((a, z) => a.pos! - z.pos!);
+  const remember = (i: number, m: EdMarker | EdTempMarker, p: number, q: number) => {
+    const entry = entries[i];
+    let moved = markersMoved.get(entry);
+    if (!moved) markersMoved.set(entry, moved = []);
+    moved.push([m, p, !!m.dead, q]);
+  };
+  let at = -1;
+  for (const m of sorted) {
+    const p = m.pos!;
+    while (at + 1 < edits.length && edits[at + 1].pos <= p) at++;
+    if (at < 0) continue;
+    const edit = edits[at], edge = edit.pos + edit.del;
+    const inside = p < edge || !edit.del && p === edge;
+    const q = inside ? edit.pos + ((m as EdMarker).type === 'after' ? edit.ins.length : 0) : p + edit.ins.length - edit.del;
+    if (edit.del && p > edit.pos && p <= edge) remember(at, m, p, q);
+    if (edit.del && inside) m.dead = true;
+    // A marker at an adjacent left deletion's end is first visited by the
+    // right patch, then by the left one if it still sits on the boundary.
+    const prev = edits[at - 1];
+    if (prev?.del && q === p && p === edit.pos && prev.pos + prev.del === p)
+      remember(at - 1, m, p, p + prev.ins.length - prev.del);
+    m.pos = q + edit.target - edit.pos;
+  }
+  b.modified = true;
+  finish();
+  publishEdits(b, out, E.editOrigin);
+  if (hk) runChangeHook(b, 'after-change-functions', [first + 1, last.target + last.ins.length + 1, end - first]);
 }
 /* The per-op entry the server and the editing primitives use: one change at POS of N characters into INS;
    the origin is the current one (Ed.withOrigin). Returns the removed text. */
@@ -873,6 +965,7 @@ function resetLocalText(b: EdBuffer, rope: Rope) {
   clearEditLog(b); clearUndo(b);
   b.pt = Math.min(b.pt, rope.length);
   for (const m of b.markers) if (m.pos !== null) m.pos = Math.min(m.pos, rope.length);
+  globalThis.EdCursors?.edited(b);
   if (b.folds?.length) { b.folds = []; b._ownerFolds = undefined; b._foldVer = (b._foldVer || 0) + 1; }
   hooks.edited?.(b, null);
   scheduleRender();
@@ -1349,12 +1442,17 @@ function feedClipboardCommand(command: EdQueuedClipboardCommand) {
   queue.push({ k: `<cmd:${command.name}>`, real: true, clipboard: command }); wakeUp();
 }
 /* Push keys in front of the queue. Replayed keys are not recorded into keyboard macros. */
-function unreadKeys(keys: string[], real = false) { queue.unshift(...keys.map(k => ({ k, real, noRecord: real }))); wakeUp(); }
+function unreadKeys(keys: string[], real = false) {
+  if (globalThis.EdCursors?.secondary()) return;
+  queue.unshift(...keys.map(k => ({ k, real, noRecord: real }))); wakeUp();
+}
 function pushSentinel(keys: string[]) { queue.unshift(...keys.map(k => ({ k, real: false })), { k: SENTINEL, real: false }); wakeUp(); }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
 function nextKey(opts: { sentinel?: boolean; mini?: EdMini; commands: true }): Promise<string | EdQueuedClipboardCommand>;
 function nextKey(opts?: { sentinel?: boolean; mini?: EdMini }): Promise<string>;
 async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; commands?: boolean }) {
+  const replay = globalThis.EdCursors?.read();
+  if (replay !== undefined) return replay;
   const m = opts?.mini;
   for (;;) {
     const sentinel = queue[0]?.k === SENTINEL;
@@ -1366,6 +1464,7 @@ async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; commands?: bo
       if (it.clipboard && (!it.clipboard.valid() || (!opts?.commands && it.clipboard.name === 'primary-yank'))) continue;
       E.lastKeyReal = it.real;
       if (it.k !== SENTINEL && !it.noRecord && it.clipboard?.name !== 'primary-yank' && hooks.recordKey) hooks.recordKey(it);
+      if (it.k !== SENTINEL && !it.clipboard) globalThis.EdCursors?.record(it.k);
       return opts?.commands && it.clipboard ? it.clipboard : it.k;
     }
     render();
@@ -1384,6 +1483,9 @@ function whenIdle() { return new Promise<void>(r => { if (E.idle && !queue.lengt
 const miniPrefix = (m: EdMini, text: string) => (m.opts.boundary ? text.slice(0, m.opts.boundary(text)) : '');
 const miniIndex0 = (opts: EdMiniOpts, text: string) => (opts.noIndex || (opts.boundary && opts.boundary(text) >= text.length) ? -1 : 0);
 async function readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts) {
+  const cursors = globalThis.EdCursors, operator = E.current.evilState === 'operator';
+  if (cursors?.secondary()) return operator ? cursors.readPrompt() : quietQuit();
+  if (!operator) cursors?.single();
   opts = opts || {};
   if (E.mini) signal('error', 'Command attempted to use minibuffer while in minibuffer');
   const owner = FS(), mb = owner.minibuf, win = owner.sel;
@@ -1423,6 +1525,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
     if (hooks.miniExit) hooks.miniExit(m);
   }
   if (m.done.quit) L.quit(false);
+  if (operator) cursors?.recordPrompt(m.done.value);
   return m.done.value;
 }
 /* Minibuffer histories, one per completer kind as in Emacs (M-x, buffers, files...); the others share
@@ -1736,7 +1839,10 @@ async function callInteractivelySafe(cmd: SchemeValue) { try { return await call
 
 /* ---------- undo: the log describes edits; the tree describes how to reach retained states ---------- */
 const snap = (b: EdBuffer): EdSnap => ({ ver: b.ver, pt: b.pt, mark: b.mark, modified: b.modified });
-type LocalEdge = { mark: number | null; modified: boolean; ops: EdLogEntry[] | null };
+type LocalEdge = {
+  mark: number | null; modified: boolean; ops: EdLogEntry[] | null;
+  cursors?: { before: EdCursorSnapshot; after: EdCursorSnapshot };
+};
 type LocalHistory = {
   tree: UndoTree<LocalEdge> | null; ver: number; typeRun: number;
   saved: number | null; savedVer: number;
@@ -1750,18 +1856,21 @@ function historyAt(b: Buffer, base: EdSnap) {
   if (!h || h.ver !== base.ver) {
     h = b._history = { tree: null, ver: base.ver, typeRun: 0, saved: null, savedVer: h?.savedVer ?? -1 };
   }
-  h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified, ops: null }, e => { e.ops = null; });
+  h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified, ops: null }, e => {
+    e.ops = null; e.cursors = undefined;
+  });
   return h;
 }
 function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean) {
   const n = b.ver - before.ver, last = b.log.length;
   const prior = (b as Buffer)._history;
   if (!n || (prior && prior.ver > before.ver)) return; // a reset/save command already handled this edit
-  if (n > 4096 || n > last || b.log[last - n].v !== before.ver + 1) { clearUndo(b); return; }
+  const captured = before.cursorEdits;
+  if (!captured && (n > LOG_EDITS || n > last || b.log[last - n].v !== before.ver + 1)) { clearUndo(b); return; }
   const h = prior?.tree && prior.ver === before.ver ? prior : historyAt(b as Buffer, before);
   const tree = h.tree!, node = tree.current;
   let ops: EdLogEntry[];
-  if (coalesce && h.typeRun < 20 && node.data.ops && !node.children.length && node.id !== h.saved) {
+  if (coalesce && !node.data.cursors && h.typeRun < 20 && node.data.ops && !node.children.length && node.id !== h.saved) {
     h.typeRun++;
     ops = node.data.ops;
     node.data.mark = b.mark;
@@ -1770,12 +1879,17 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean) {
     h.typeRun = 0;
     node.data.mark = before.mark;
     node.data.modified = before.modified;
-    ops = [];
-    tree.append({ mark: b.mark, modified: b.modified, ops });
+    ops = captured ?? [];
+    const after = before.cursors && globalThis.EdCursors?.snapshot(b, before.cursors.window);
+    tree.append({ mark: b.mark, modified: b.modified, ops,
+      cursors: before.cursors && after ? { before: before.cursors, after } : undefined });
   }
-  let units = 0;
-  for (let i = last - n; i < last; i++) { const e = b.log[i]; ops.push(e); units += e.del.length + e.ins.length; }
-  tree.addWeight(n, units);
+  if (captured) tree.addWeight(1, before.cursorUnits ?? 0);
+  else {
+    let units = 0;
+    for (let i = last - n; i < last; i++) { const e = b.log[i]; ops.push(e); units += e.del.length + e.ins.length; }
+    tree.addWeight(n, units);
+  }
   h.ver = b.ver;
   if (h.savedVer === b.ver) h.saved = tree.current.id;
 }
@@ -1853,6 +1967,9 @@ function checkoutLocal(b: EdBuffer, id: number) {
   b.pt = Math.min(point, r.length);
   b.mark = to.data.mark === null ? null : Math.min(to.data.mark, r.length);
   for (const m of b.markers) if (m.pos !== null && m.pos > r.length) m.pos = r.length;
+  const cursors = down.at(-1)?.data.cursors?.after ?? (!down.length ? up.at(-1)?.data.cursors?.before : undefined);
+  if (cursors) globalThis.EdCursors?.restore(b, cursors);
+  globalThis.EdCursors?.edited(b);
   E.noUndo = true;
   if (hadOwnerFolds) scheduleRender();
 }
@@ -1881,12 +1998,18 @@ function finishUndo(b: EdBuffer, before: EdSnap) {
   if (E.suppressUndo || b.shared) return;
   if (E.noUndo) { b.pendingUndo = null; return; }
   if (b.ver === before.ver && !b.pendingUndo) return;
+  if (b.pendingUndo && before.cursorEdits) {
+    const pending = b.pendingUndo;
+    pending.cursorEdits ??= b.log.filter(e => e.v > pending.ver && e.v <= before.ver);
+    for (const entry of before.cursorEdits) pending.cursorEdits.push(entry);
+    pending.cursorUnits = (pending.cursorUnits ?? 0) + (before.cursorUnits ?? 0);
+  }
   if (hooks.inSession && hooks.inSession(b)) { if (!b.pendingUndo) b.pendingUndo = before; return; }
   const base = b.pendingUndo || before, inSession = b.pendingUndo !== null;
   b.pendingUndo = null;
   if (changedSince(b, base.ver)) {
     const self = intern('self-insert-command');
-    recordUndo(b, base, !inSession && E.thisCommand === self && E.lastCommand === self);
+    recordUndo(b, base, !base.cursors && !inSession && E.thisCommand === self && E.lastCommand === self);
   } else advanceNeutralHistory(b, base);
 }
 globalThis.EdHistory = {
@@ -1910,6 +2033,12 @@ async function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedC
   if (!E.mini && E.depth === 0) E.echo = '';
   E.miniFlash = '';
   const b = E.current, before = snap(b), wasActive = b.markActive, pin = b.pin;
+  before.cursors = globalThis.EdCursors?.snapshot(b);
+  const priorCapture = cursorUndoScope.get(b);
+  if (!b.shared && (before.cursors || b.pendingUndo?.cursorEdits)) {
+    before.cursorEdits = [];
+    cursorUndoScope.set(b, before);
+  }
   if (before.ver < b.pin) b.pin = before.ver;
   E.keepPrefix = false; E.keepMark = false; E.noUndo = false;
   if (E.depth === 0) L.S.resetStack();
@@ -1918,13 +2047,21 @@ async function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedC
   const layout = windowLayout();
   let failed = false;
   try {
-    if (clipboard) {
-      if (!clipboard.valid()) quietQuit();
+    const cursors = globalThis.EdCursors;
+    if (clipboard && !clipboard.valid()) quietQuit();
+    const invoke = async () => {
+      if (!clipboard) return callInteractivelySafe(def);
       L.resetOps(); await clipboard.run();
-    } else await callInteractivelySafe(def);
+      return false;
+    };
+    if (cursors) await cursors.run(def, b, invoke); else await invoke();
   }
   catch (e) { failed = true; reportError(e); flushReplay(); }
   finally {
+    if (before.cursorEdits) {
+      if (priorCapture) cursorUndoScope.set(b, priorCapture); else cursorUndoScope.delete(b);
+    }
+    if (b.shared && before.cursors) hooks.finishCursorUndo?.(b, before);
     finishUndo(b, before);
     b.pin = pin;
     if (!E.keepMark && wasActive && !b.visual && changedSince(b, before.ver)) b.markActive = false;
@@ -1979,6 +2116,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand) {
         if (!E.mini && /^[CM]-|^ESC/.test(seq)) E.echo = seq + '-';
         const k2 = await nextKey();
         if (k2 === 'ESC' || k2 === 'C-g') {
+          if (!E.mini && k2 === 'C-g') globalThis.EdCursors?.cancel();
           E.pendingKeys = ''; E.echo = k2 === 'C-g' ? 'Quit' : '';
           E.prefixArg = null; if (hooks.undefinedKey) hooks.undefinedKey(seq);
           return;
@@ -2138,23 +2276,29 @@ function markMatches(t: string, flags: Uint8Array, re: RegExp, limit: number) {
     for (let j = m.index; j < m.index + m[0].length; j++) flags[j] |= FLAG.LAZY;
   }
 }
+function markRegion(t: EdBuffer['rope'], { pt, mark: anchor, markActive, visual }: EdRenderCursor,
+                    from: number, to: number, mark: (a: number, z: number, f: number) => void) {
+  if (anchor === null || (!visual && !markActive)) return;
+  const s = Math.min(pt, anchor), e = Math.max(pt, anchor), n = t.length;
+  if (visual === 'char') mark(s, Math.min(e + 1, n), FLAG.REGION);
+  else if (visual === 'line') mark(bol(t, s), Math.min(n, eol(t, e) + 1), FLAG.REGION);
+  else if (visual === 'block') {
+    if (e < from || s >= to) return;
+    const pc = column(t, pt), mc = column(t, anchor), c1 = Math.min(pc, mc), c2 = Math.max(pc, mc);
+    for (let ls = bol(t, Math.max(s, from)); ls <= e && ls < to; ) {
+      const le = eol(t, ls); let c = 0;
+      for (let k = ls; k < le; k++) { const w = t.charCodeAt(k) === 9 ? ((c + 8) & ~7) - c : 1; if (c + w - 1 >= c1 && c <= c2) mark(k, k + 1, FLAG.REGION); c += w; }
+      if (le >= n) break; ls = le + 1;
+    }
+  } else mark(s, e, FLAG.REGION);
+}
 /* Display flags for the text from FROM to TO only; the array is indexed from FROM. */
 function computeFlags(b: EdBuffer, opts: EcRenderOpts, from: number, to: number, slice?: string) {
-  const t = b.rope, n = t.length, flags = new Uint8Array(to - from + 1);
+  const t = b.rope, flags = new Uint8Array(to - from + 1);
   const mark = (a: number, z: number, f: number) => { a = Math.max(a, from); z = Math.min(z, to); for (let k = a; k < z; k++) flags[k - from] |= f; };
-  if (b.visual && b.mark !== null) {
-    const s = Math.min(b.pt, b.mark), e = Math.max(b.pt, b.mark);
-    if (b.visual === 'char') mark(s, Math.min(e + 1, n), FLAG.REGION);
-    else if (b.visual === 'line') mark(bol(t, s), Math.min(n, eol(t, e) + 1), FLAG.REGION);
-    else if (b.visual === 'block') {
-      const c1 = Math.min(column(t, b.pt), column(t, b.mark)), c2 = Math.max(column(t, b.pt), column(t, b.mark));
-      for (let ls = bol(t, Math.max(s, from)); ls <= e && ls < to; ) {
-        const le = eol(t, ls); let c = 0;
-        for (let k = ls; k < le; k++) { const w = t.charCodeAt(k) === 9 ? ((c + 8) & ~7) - c : 1; if (c + w - 1 >= c1 && c <= c2) mark(k, k + 1, FLAG.REGION); c += w; }
-        if (le >= n) break; ls = le + 1;
-      }
-    }
-  } else if (b.markActive && b.mark !== null) mark(Math.min(b.pt, b.mark), Math.max(b.pt, b.mark), FLAG.REGION);
+  const primary = opts.primaryRegion === undefined ? b : opts.primaryRegion;
+  if (primary) markRegion(t, primary, from, to, mark);
+  if (opts.cursors) for (const cursor of opts.cursors) markRegion(t, cursor, from, to, mark);
   if (slice === undefined) slice = t.slice(from, to);
   if (opts.hl) { const r = new RegExp(opts.hl.source, opts.hl.flags.includes('g') ? opts.hl.flags : opts.hl.flags + 'g'); let m: RegExpExecArray | null, count = 0; while ((m = r.exec(slice)) && count++ < 3000) { if (m[0] === '') { r.lastIndex++; continue; } mark(from + m.index, from + m.index + m[0].length, FLAG.LAZY); } }
   if (opts.isearch && opts.isearch.str) {
@@ -2279,7 +2423,7 @@ function sameClassNames(a: string[], b: string[]) {
    built again from spans; the Map of the lines just rendered is returned as .cache.
    With o.runs (DT0, the display seam), each line instead carries .text (its text, no newline) and .runs,
    the same spans as data for a backend that is not a page (display.ts): {s, e, cls} with offsets from the
-   line start and the class string of the span, plus k: 'cur' (the cursor; e === s at the end of a line),
+   line start and the class string of the span, plus k: 'cur' or 'secondary' (e === s at the end of a line),
    'avy' and 'ell' (t: the label or the fold ellipsis shown instead), 'eol' (the region past the end).
    The two never share a cache; o.html === false skips the html. */
 /* Binary is still a byte-for-byte buffer, but never lex it or walk an entire long line on redraw. */
@@ -2347,7 +2491,10 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
   const depths = cls && b._ld && truthy(L.get('rainbow-delimiters-enabled')) ? b._ld as Uint8Array : null;
   const key = (k: number) => ((cls && k < n ? cls[k] : ecls ? ecls[k - from] || 0 : 0) << 8) | flags[k - from] | (depths && cls![k] === C.PAR ? (depths[k] + 1) << 5 : 0);
   const last = lastLineStart(r);
-  const showPhantom = pt === n || n === 0;
+  let secondaryPoints: number[] | undefined;
+  if (o.cursors) for (const c of o.cursors) if (c.pt !== pt && c.pt >= from && c.pt <= to) (secondaryPoints ??= []).push(c.pt);
+  secondaryPoints?.sort((a, z) => a - z);
+  const showPhantom = pt === n || n === 0 || secondaryPoints?.at(-1) === n;
   const out: EcRendered = [];
   const wantRuns = !!o.runs, wantHtml = o.html !== false || !wantRuns;
   let R: EdRun[] | null = null;
@@ -2364,9 +2511,17 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
   const ckPre = next ? `${o.active ? 1 : 0}|${cursorClass.length}:${cursorClass}|${ext ? 'x' : ''}|${ellT.length}:${ellT}|`
     + (wantRuns ? (wantHtml ? 'RH|' : 'R|') : '') : '';
   let ln = lines ? lineNoB(b, ls) : 1, made = 0, vis = '';
+  let cursorEnd = 0;
   for (; ls <= n && made < count; ln++, made++) {
     const le = eolS(ls);
     if (lines && ls === n && ls > 0 && !showPhantom && ls > last) break;
+    // Skip points hidden by folds and take just this line's cursor offsets for the row cache.
+    let cursorIndex = cursorEnd;
+    if (secondaryPoints) {
+      while (secondaryPoints[cursorIndex] < ls) cursorIndex++;
+      cursorEnd = cursorIndex;
+      while (secondaryPoints[cursorEnd] <= le) cursorEnd++;
+    }
     /* VIS is what fitsRows measures: a folded line also shows the ellipsis after its text. */
     if (folds) vis += seg.slice(ls - from, le - from) + (foldEndingAt(folds, le) ? ellT : '') + seg.slice(le - from, le - from + 1);
     let html = '', start = ls;
@@ -2378,7 +2533,9 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
     for (let k = ls; k <= le; k++) kb[k - ls] = key(k);
     let ck: string | null = null;
     if (next && len <= 8192) {
-      ck = ckPre + (pt >= ls && pt <= le ? pt - ls : -1) + '|' + (le < n ? 1 : 0) + (folds && foldEndingAt(folds, le) ? 'E' : '') + '|' + seg.slice(ls - from, le - from) + '\u0000' + String.fromCharCode.apply(null, kb.subarray(0, len) as unknown as number[]);
+      let secondaryKey = '';
+      for (let i = cursorIndex; i < cursorEnd; i++) secondaryKey += ',' + (secondaryPoints![i] - ls);
+      ck = ckPre + (pt >= ls && pt <= le ? pt - ls : -1) + secondaryKey + '|' + (le < n ? 1 : 0) + (folds && foldEndingAt(folds, le) ? 'E' : '') + '|' + seg.slice(ls - from, le - from) + '\u0000' + String.fromCharCode.apply(null, kb.subarray(0, len) as unknown as number[]);
       const hit = cache ? cache.get(ck) : undefined;
       if (hit !== undefined) { next.set(ck, hit); pushLine(hit, le); continue; }
     }
@@ -2389,28 +2546,43 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
       if (R) R.push({ s: start - ls, e: end - ls, cls: spanClass(names[kk >> 8], kk & 255) });
       if (wantHtml) html += `<span class="${spanClass(names[kk >> 8], kk & 255)}" data-o="${start - rel}">${esc(t.slice(start, end))}</span>`;
     };
+    let secondaryAt = cursorIndex < cursorEnd ? secondaryPoints![cursorIndex] : Infinity;
     for (let k = ls; k <= le; k++) {
       if (o.avy && o.avy.has(k)) {
         flush(k);
         const lab = o.avy.get(k)!, w = Math.min(lab.length, Math.max(1, le - k));
         if (R) R.push({ s: k - ls, e: k - ls + w, cls: 'avy', k: 'avy', t: lab.slice(0, w) });
         if (wantHtml) html += `<span class="avy" data-o="${k - rel}">${esc(lab.slice(0, w))}</span>`;
+        while (secondaryAt < k + w) secondaryAt = ++cursorIndex < cursorEnd ? secondaryPoints![cursorIndex] : Infinity;
         start = k + w; k += w - 1; continue;
       }
-      if (k === pt) {
+      const secondary = k === secondaryAt;
+      if (k === pt || secondary) {
+        if (secondary) {
+          do { secondaryAt = ++cursorIndex < cursorEnd ? secondaryPoints![cursorIndex] : Infinity; } while (secondaryAt === k);
+        }
         flush(k);
-        const ch = t.charAt(k), atEnd = k === le;
-        const kc = atEnd ? '' : cls ? CLS_NAMES[cls[k]] : ecls ? names[ecls[k - from]] || '' : '';
-        const fk = flags[k - from] || 0;
-        const ccls = `cur ${cursorClass}${o.active ? '' : ' ghost'}${kc ? ' ' + kc : ''}${fk & FLAG.REGION ? ' rg' : ''}${fk & FLAG.PAREN ? ' pm' : ''}`;
-        if (R) R.push({ s: k - ls, e: atEnd ? k - ls : k - ls + 1, cls: ccls, k: 'cur' });
-        if (wantHtml) html += `<span class="${ccls}" data-o="${k - rel}" data-len="${atEnd ? 0 : 1}">${atEnd ? ' ' : esc(ch)}</span>`;
-        start = atEnd ? k : k + 1;
-        continue;
+        const atEnd = k === le, kk = kb[k - ls];
+        let ccls: string;
+        if (secondary) {
+          const base = spanClass(names[kk >> 8], kk & 255);
+          ccls = base ? `${base} cursor-secondary` : 'cursor-secondary';
+        } else {
+          const kc = atEnd ? '' : cls ? CLS_NAMES[cls[k]] : ecls ? names[ecls[k - from]] || '' : '';
+          const fk = flags[k - from] || 0;
+          ccls = `cur ${cursorClass}${o.active ? '' : ' ghost'}${kc ? ' ' + kc : ''}${fk & FLAG.REGION ? ' rg' : ''}${fk & FLAG.PAREN ? ' pm' : ''}`;
+        }
+        const width = atEnd ? 0 : secondary && k + 1 !== pt && k + 1 !== secondaryAt && !o.avy?.has(k + 1) &&
+          seg.codePointAt(k - from)! > 0xffff ? 2 : 1;
+        if (R) R.push({ s: k - ls, e: k - ls + width, cls: ccls, k: secondary ? 'secondary' : 'cur' });
+        if (wantHtml) html += `<span class="${ccls}" data-o="${k - rel}" data-len="${width}">${atEnd ? ' ' : esc(width === 1 ? t.charAt(k) : t.slice(k, k + width))}</span>`;
+        start = k + width;
+        if (!atEnd) { k += width - 1; continue; }
+        if (!secondary) continue;
       }
       if (k === le) {
         flush(k);
-        if (le < n && (flags[le - from] & FLAG.REGION)) { if (R) R.push({ s: le - ls, e: le - ls, cls: 'rg eolsel', k: 'eol', t: ' ' }); if (wantHtml) html += `<span class="rg eolsel" data-o="${le - rel}"> </span>`; }
+        if (!secondary && le < n && (flags[le - from] & FLAG.REGION)) { if (R) R.push({ s: le - ls, e: le - ls, cls: 'rg eolsel', k: 'eol', t: ' ' }); if (wantHtml) html += `<span class="rg eolsel" data-o="${le - rel}"> </span>`; }
         if (folds && foldEndingAt(folds, le)) { if (R) R.push({ s: le - ls, e: le - ls, cls: 'oe', k: 'ell', t: ellT }); if (wantHtml) html += ell; }
         break;
       }
@@ -2625,8 +2797,9 @@ function windowState(w: EdWindow): EcWindowState {
   const centered = truthy(localValue(b, 'centered-view-enabled'));
   const nowrap = !!b.fileFormat?.binary || truthy(L.get('truncate-lines')) && !truthy(localValue(b, 'visual-line-enabled'));
   const active = selected && !E.mini && E.focused;
-  const pt = selected ? b.pt : Math.min(w.pt, b.rope.length);
-  const opts: EcRenderOpts = { active, numbers, cursorClass: look.cursor || '', onChar: look.onChar, hl: look.hl as RegExp | null | undefined, current: selected ? look.current as [number, number] | null : null, isearch: selected ? E.isearch : null, pt, avy: E.avy && E.avy.win === w ? E.avy.labels as Map<number, string> : null, pulse: selected && E.pulse && (E.pulse as EcPulse).b === b ? (E.pulse as EcPulse).ls : -1 };
+  const cursors = globalThis.EdCursors, primaryRegion = cursors?.primaryRegion(w);
+  const pt = selected ? b.pt : Math.min(primaryRegion?.pt ?? w.pt, b.rope.length);
+  const opts: EcRenderOpts = { active, numbers, cursorClass: look.cursor || '', onChar: look.onChar, hl: look.hl as RegExp | null | undefined, current: selected ? look.current as [number, number] | null : null, isearch: selected ? E.isearch : null, pt, avy: E.avy && E.avy.win === w ? E.avy.labels as Map<number, string> : null, pulse: selected && E.pulse && (E.pulse as EcPulse).b === b ? (E.pulse as EcPulse).ls : -1, cursors: cursors?.overlays(w), primaryRegion };
   return { b, selected, look, numbers, centered, nowrap, active, pt, opts };
 }
 /* The first shown line (shown-line numbers: folds hide some) of a window ROWS rows tall with point on shown
@@ -2650,12 +2823,13 @@ function scrollStart(w: EdWindow, b: EdBuffer, ptLine: number, rows: number, sel
    macro note, the sync status and the pending command. */
 function modelineFields(w: EdWindow, st: EdWindowState, ptLine: number): EdModelineFields {
   const { b, look, pt, selected } = st;
+  const cursorCount = (st.opts.cursors?.length ?? 0) + 1;
   const format = b.fileFormat, coding = format && (format.encoding !== 'utf-8' || format.bom)
     ? ` ${format.encoding}${format.encoding === 'utf-8' && format.bom ? '-bom' : ''}` : '';
   return {
     tag: look.tag || '', state: look.state || '', mark: b.readOnly ? '%%' : b.modified ? '**' : '--', name: b.name,
     pos: `L${foldsOf(b) ? lineNoB(b, pt) : ptLine} C${format?.binary ? pt - b.rope.lineStart(ptLine) : column(b.rope, pt)}  ${percent(w)}`,
-    mode: `(${MODE_NAMES[b.mode] || b.mode}${coding}${lighters(b)}${selected && E.isearch ? ' Isearch' : ''})`,
+    mode: `(${MODE_NAMES[b.mode] || b.mode}${coding}${lighters(b)}${selected && E.isearch ? ' Isearch' : ''})${cursorCount > 1 ? `  ${cursorCount} cursors` : ''}`,
     extra: look.extra || '', sync: hooks.modeStatus ? hooks.modeStatus(b, FS()) : '', cmd: selected ? look.showcmd || '' : '',
   };
 }
@@ -2785,10 +2959,15 @@ function frameKey(f: EdFrame) {
   k += JSON.stringify(Ed.tabs.items(f).map(({ label, selected, modified }) => [label, selected, modified]));
   const windows = leaves(f.wroot);
   if (f.preview) windows.push(f.preview);
+  const cursorApi = globalThis.EdCursors;
   for (const w of windows) {
     const b = w.buffer;
     k += `|${w.id}:${b.id}:${b.ver}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
     if (b._ownerFolds) k += ':f' + b._foldVer;
+    const primary = cursorApi?.primaryRegion(w), cursors = cursorApi?.overlays(w);
+    if (primary === null) k += ':p';
+    else if (primary) k += `:p${primary.pt},${primary.mark},${primary.markActive},${primary.visual}`;
+    if (cursors) for (const c of cursors) k += `:c${c.pt},${c.mark},${c.markActive},${c.visual}`;
   }
   return k;
 }
@@ -2852,15 +3031,19 @@ function windowAt(x: number, y: number) {
   const we = el && el.closest ? el.closest('.win') : null;
   return we ? windowList().find(w => w.el === we) || null : null;
 }
-function posFromPoint(x: number, y: number, w?: EdWindow | null) {
+function posFromPoint(x: number, y: number, w?: EdWindow | null, pointGlyph?: boolean) {
   w = w || windowAt(x, y) || E.sel;
   if (!w || !w.view) return null;
   let node: Node, off: number;
   const doc = (FS() as EdFrame).root!.ownerDocument;
+  if (pointGlyph) {
+    const cursor = doc.elementFromPoint(x, y)?.closest<HTMLElement>('.cur, .cursor-secondary');
+    if (cursor && w.view.contains(cursor)) return posOfEl(cursor, 0, w.buffer.rope);
+  }
   if (doc.caretPositionFromPoint) { const r = doc.caretPositionFromPoint(x, y); if (!r) return null; node = r.offsetNode; off = r.offset; }
   else if (doc.caretRangeFromPoint) { const r = doc.caretRangeFromPoint(x, y); if (!r) return null; node = r.startContainer; off = r.startOffset; }
   else return null;
-  const view = w.view, t = w.buffer.text;
+  const view = w.view, t = w.buffer.rope;
   if (node === view) {
     for (const ln of view.querySelectorAll<HTMLElement>('.ln')) { const r = ln.getBoundingClientRect(); if (y >= r.top && y < r.bottom) return eol(t, +ln.dataset.o!); }
     return t.length;
@@ -2874,11 +3057,11 @@ function posFromPoint(x: number, y: number, w?: EdWindow | null) {
   }
   return posOfEl(el.closest<HTMLElement>('[data-o]'), node.nodeType === 3 ? off : 0, t);
 }
-function posOfEl(el: HTMLElement | null, off: number, t: string) {
+function posOfEl(el: HTMLElement | null, off: number, t: EdText) {
   if (!el || !el.dataset) return null;
   if (el.classList.contains('ln')) return off ? eol(t, +el.dataset.o!) : +el.dataset.o!;
   const line = el.closest<HTMLElement>('.ln'), base = (line ? +line.dataset.o! : 0) + (+el.dataset.o!);
-  if (el.classList.contains('cur')) return base + Math.min(off, +el.dataset.len!);
+  if (el.dataset.len !== undefined) return base + Math.min(off, +el.dataset.len);
   if (el.classList.contains('eolsel')) return base;
   return Math.min(base + off, t.length);
 }
@@ -2893,6 +3076,7 @@ ${parenDepths}`;
 globalThis.Ed = {
   E, hooks, host, Frame, FrameState, makeFrame, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   Marker, shiftMarkers, editText, applyOps, withOrigin, runHookSafely, removeHookEverywhere,
+  applyCursorEdits,
   setBufferFolds, getBufferFolds,
   applyBackgroundEdit,
   resetLocalText, installDiskFile, fileNotice,

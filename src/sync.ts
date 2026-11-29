@@ -63,13 +63,17 @@ type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: strin
 type SyncPending = { buf: string; sver: number; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
 type SyncListener = (...args: unknown[]) => unknown;
 /* a replica's protocol state (b.sync) */
-/* A pending group's first sequenced version is unknown until its first ack. */
-type SharedGroup = { key: string | number; from: number | null };
+type SharedCursors = { before: EdCursorSnapshot; after: EdCursorSnapshot; ver: number };
+/* A group's first sequenced version is unknown until its first ack. */
+type SharedGroup = { key: string | number; from: number | null; cursors?: SharedCursors };
 type SharedEdge = { group: SharedGroup | null; inverse: SharedGroup | null };
-const sharedTree = () => new EdUndoTree<SharedEdge>({ group: null, inverse: null }, e => { e.group = e.inverse = null; });
+const sharedTree = () => new EdUndoTree<SharedEdge>({ group: null, inverse: null }, e => {
+  e.group = e.inverse = null;
+});
 interface SyncBufState extends EdBufferSync {
   tree: UndoTree<SharedEdge>;
   histUnits: number;
+  /* Includes groups with an acknowledged start but a pending continuation. */
   pendingGroups: Map<SharedGroup['key'], SharedGroup>;
   pendingUndo?: SyncUndo | null;
   /* Acks only move a batch from pending to sequenced; these changes can invalidate a checkout. */
@@ -77,6 +81,7 @@ interface SyncBufState extends EdBufferSync {
   create: boolean;
   boundedBytes?: number;
   waiters: { resolve: (b: SyncBuffer) => void; reject: (e: Error) => void }[];
+  queuedEditsSent?: PromiseWithResolvers<boolean | 'timeout'> & { timer: SyncTimer };
   anchorsServer: SyncAnchor[];
   anchorsVer?: number;
   lastSel: string | null;
@@ -89,6 +94,7 @@ interface SyncBufState extends EdBufferSync {
   gRun?: number;
   gSession?: boolean;
   gWasSelf?: boolean;
+  gWindow?: number;
 }
 /* a buffer edwind shares */
 interface SyncBuffer extends EdBuffer {
@@ -225,6 +231,7 @@ function onClose(s: EdTransport) {
   setState('offline');
   for (const [rid, c] of sync.calls) { sync.calls.delete(rid); spinnerOff(c); c.resolve({ error: { condition: 'disconnected', report: 'the connection to edwind closed' } }); }
   for (const b of sync.buffers.values()) {
+    finishQueuedEdits(b, false);
     if (b.sync.boundedBytes !== undefined) failOpen(b, new Error('edwind disconnected during layout restore'));
     else b.sync.opening = null;
   }
@@ -342,6 +349,7 @@ function openPromise(b: SyncBuffer) { return new Promise<SyncBuffer>((resolve, r
 function settleOpen(b: SyncBuffer, err?: Error) { const ws = b.sync.waiters.splice(0); for (const w of ws) (err ? w.reject(err) : w.resolve(b)); }
 function failOpen(b: SyncBuffer, error: Error) {
   b.sync.opening = null;
+  finishQueuedEdits(b, false);
   sync.buffers.delete(b.id);
   b.shared = false;
   E.buffers = E.buffers.filter(x => x !== b);
@@ -353,6 +361,7 @@ function failOpen(b: SyncBuffer, error: Error) {
 function closeBuffer(id: string | SyncBuffer) {
   const b = typeof id === 'string' ? sync.buffers.get(id) : id;
   if (!b) return;
+  finishQueuedEdits(b, false);
   send({ t: 'close', buf: b.id });
   sync.buffers.delete(b.id); b.shared = false;
   if (b.sync && b.sync.opening) { b.sync.opening = null; settleOpen(b, Object.assign(new Error(`${b.id}: closed`), { code: 'closed' })); }
@@ -431,10 +440,11 @@ function groupFor(b: SyncBuffer) {
   const s = b.sync, self = intern('self-insert-command');
   if (s.gCmd === E.cmdSeq && s.g !== undefined) return s.g;
   const inSession = !!(H.inSession && H.inSession(b));
-  const selfRun = E.thisCommand === self && E.lastCommand === self && s.gWasSelf && s.gRun! < 20;
-  const cont = s.g !== undefined && ((inSession && s.gSession) || selfRun);
+  const w = E.sel, window = w?.buffer === b && (globalThis.EdCursors?.count(w) ?? 1) > 1 ? w.id : undefined;
+  const selfRun = window === undefined && E.thisCommand === self && E.lastCommand === self && s.gWasSelf && s.gRun! < 20;
+  const cont = s.g !== undefined && s.gWindow === window && ((inSession && s.gSession) || selfRun);
   if (!cont) { s.g = ++s.gCount; s.gRun = 0; } else s.gRun!++;
-  s.gCmd = E.cmdSeq; s.gSession = inSession; s.gWasSelf = E.thisCommand === self;
+  s.gCmd = E.cmdSeq; s.gSession = inSession; s.gWasSelf = E.thisCommand === self; s.gWindow = window;
   return s.g!;
 }
 const wireUndo = (u: SyncUndo) => (u.of !== undefined ? { g: u.g, of: u.of } : { g: u.g });
@@ -442,6 +452,13 @@ function sendEdit(b: SyncBuffer) {
   const f = b.inflight; if (!f) return;
   if (sync.state !== 'online' || b.sync.opening) return;
   send({ t: 'edit', buf: b.id, base: f.base, seq: f.seq, ops: f.ops, undo: wireUndo(f.undo) });
+}
+function finishQueuedEdits(b: SyncBuffer, sent: boolean | 'timeout') {
+  const waiting = b.sync.queuedEditsSent;
+  if (!waiting) return;
+  b.sync.queuedEditsSent = undefined;
+  clearTimeout(waiting.timer);
+  waiting.resolve(sent);
 }
 function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) {
   const s = b.sync;
@@ -490,13 +507,25 @@ function onEdits(msg: SyncEditsMsg) {
   let base = applyToShadow(s.sverText, msg.ops);
   s.sverText = base; b.sver = msg.ver;
   s.historyEpoch++;
-  if (b.inflight) {
-    const [Rp, Ip] = OT.transform(R, OT.fromOps(b.inflight.ops, sverLen));
-    b.inflight.ops = OT.toOps(Ip, base); b.inflight.base = b.sver; R = Rp; base = OT.applyOperation(String(base), Ip);
-  }
-  for (const q of b.queue) {
-    const [Rp, Qp] = OT.transform(R, OT.fromOps(q.ops, R.baseLen));
-    q.ops = OT.toOps(Qp, base); R = Rp; base = OT.applyOperation(String(base), Qp);
+  if (b.inflight) b.inflight.base = b.sver;
+  let batch: SyncBatch | undefined = b.inflight ?? b.queue[0];
+  let i = b.inflight ? 0 : 1, previous: SharedGroup['key'] | undefined;
+  let liveCursors: SharedCursors | undefined;
+  while (batch) {
+    const next: SyncBatch | undefined = b.queue[i++];
+    const key: SharedGroup['key'] = batch.undo.g;
+    const group = s.pendingGroups.get(key), cursors = group?.cursors;
+    // R is in the coordinates before this batch; Rp is in the coordinates after it.
+    // Only a remote edit that sequences before a snapshot's boundary belongs in the
+    // snapshot itself. Later edits will be applied to it by the undo history walk.
+    if (cursors && group?.from === null && previous !== key) shiftPendingCursors(cursors.before, R);
+    const [Rp, Qp] = OT.transform(R, OT.fromOps(batch.ops, R.baseLen));
+    batch.ops = OT.toOps(Qp, base); R = Rp; base = OT.applyOperation(String(base), Qp);
+    if (cursors && next?.undo.g !== key) {
+      shiftPendingCursors(cursors.after, R);
+      if (!next && cursors.ver === b.ver) liveCursors = cursors;
+    }
+    previous = key; batch = next;
   }
   const own = !!(msg.by && msg.by.cid === sync.cid);
   const undo = msg.undo ?? (own ? { g: 'server-' + msg.ver } : undefined);
@@ -506,6 +535,7 @@ function onEdits(msg: SyncEditsMsg) {
   const applied = OT.toOps(R, b.rope);
   sync.applying = b;
   try { Ed.applyOps(b, applied, originOf(msg.by)); } finally { sync.applying = null; }
+  if (liveCursors) liveCursors.ver = b.ver;
   if (b.rope.length !== base.length) { divergence(b, 'the replica text does not match'); return; }
   if (msg.h !== undefined && OT.hash(s.sverText) !== msg.h) { divergence(b, 'the text hash differs'); return; }
   touchPresence(b, msg.by);
@@ -523,14 +553,15 @@ function onAck(msg: SyncAckMsg) {
   s.sverText = applyToShadow(s.sverText, f.ops); b.sver = msg.ver;
   const group = s.pendingGroups.get(f.undo.g);
   if (group) {
-    group.from = msg.ver;
-    s.pendingGroups.delete(group.key);
+    group.from ??= msg.ver;
+    if (b.queue[0]?.undo.g !== group.key) s.pendingGroups.delete(group.key);
   }
   pushHist(b, { ver: msg.ver, ops: f.ops, cid: sync.cid, undo: f.undo });
   for (const [pos, del, ins] of f.ops) for (const a of s.anchorsServer) a.pos = OT.shiftMarker(a.pos, 'after', pos, del.length, ins.length);
   b.inflight = null;
   if (msg.h !== undefined && OT.hash(s.sverText) !== msg.h) { divergence(b, 'the text hash differs'); return; }
   if (b.queue.length) { const q = b.queue.shift()!; b.inflight = { seq: ++s.seq, base: b.sver, ops: q.ops, undo: q.undo }; sendEdit(b); }
+  if (!b.inflight) finishQueuedEdits(b, true);
   anchorsChanged(b);
   for (const fr of E.frames) if (fr.sel && fr.sel.buffer === b) Ed.frameEvent('status', fr, b);
   Ed.scheduleRender();
@@ -558,6 +589,7 @@ function divergence(b: SyncBuffer, why: string) {
 }
 function discardPending(b: SyncBuffer) {
   b.inflight = null; b.queue = []; b.sync.pendingGroups.clear();
+  finishQueuedEdits(b, false);
 }
 function offlineCopy(b: SyncBuffer, why: string) {
   if (!b.inflight && !b.queue.length) return null;
@@ -581,11 +613,27 @@ function pendingShared(b: SyncBuffer, key: SharedGroup['key']): SharedGroup {
 }
 function recordShared(b: SyncBuffer, key: SharedGroup['key'], from?: number) {
   const s = b.sync, tree = s.tree;
-  if (tree.current.data.group?.key === key) return;
+  const current = tree.current.data.group;
+  if (current?.key === key) {
+    if (from === undefined) s.pendingGroups.set(key, current);
+    return;
+  }
   if (from !== undefined) s.g = undefined;
   tree.append({ group: from === undefined ? pendingShared(b, key) : { key, from }, inverse: null });
   tree.addWeight(0, 0);
 }
+H.finishCursorUndo = (buffer, command) => {
+  const b = buffer as SyncBuffer, s = b.sync, before = command.cursors!;
+  if (!s || E.noUndo || s.gWindow !== before.window) return;
+  const group = s.tree.current.data.group;
+  if (!group || group.key !== s.g) return;
+  const changed = s.gCmd === E.cmdSeq;
+  // Leaving Insert moves the cursors without editing. Update only if the stored
+  // positions still describe the revision containing the group's last edit.
+  if (!changed && !(s.gSession && group.cursors?.ver === b.ver && !H.inSession?.(b))) return;
+  const after = globalThis.EdCursors?.snapshot(b, before.window);
+  if (after) group.cursors = { before: group.cursors?.before ?? before, after, ver: b.ver };
+};
 const historyFloor = (b: SyncBuffer) => b.hist[0]?.ver ?? b.sver + 1;
 function groupAvailable(b: SyncBuffer, group: SharedGroup | null) {
   return !group || (group.from === null ? b.sync.pendingGroups.get(group.key) === group : group.from >= historyFloor(b));
@@ -601,7 +649,37 @@ function sharedMoves(tree: UndoTree<SharedEdge>, id: number): SharedMove[] {
   const { up, down } = tree.path(tree.get(id));
   return [...up.map(node => ({ node, undo: true })), ...down.map(node => ({ node, undo: false }))];
 }
-type SharedStep = { ops: EdOTOp[]; tag: SyncUndo | null; partial: string | null };
+type SharedStep = {
+  ops: EdOTOp[]; tag: SyncUndo | null; partial: string | null;
+  cursors?: Omit<SharedCursors, 'ver'>;
+};
+function shiftCursors(positions: EdCursorSnapshot['positions'], pos: number, del: number, ins: number) {
+  for (const p of positions) {
+    p.pt = OT.shiftMarker(p.pt, 'after', pos, del, ins);
+    if (p.mark !== null) p.mark = OT.shiftMarker(p.mark, 'before', pos, del, ins);
+  }
+}
+function shiftPendingCursors(snapshot: EdCursorSnapshot, op: EdTextOperation) {
+  // Like OT.toOps, treat a neighboring insert and delete as a replacement. Cursor
+  // rebasing only needs lengths; the intermediate pending text need not be rebuilt.
+  let pos = 0;
+  for (let i = 0; i < op.c.length; i++) {
+    const part = op.c[i];
+    if (typeof part === 'number' && part > 0) { pos += part; continue; }
+    const ins = typeof part === 'string' ? part.length : 0;
+    let del = typeof part === 'number' ? -part : 0;
+    const next = op.c[i + 1];
+    if (ins && typeof next === 'number' && next < 0) { del = -next; i++; }
+    shiftCursors(snapshot.positions, pos, del, ins);
+    pos += ins;
+  }
+}
+function rebaseCursors(snapshot: EdCursorSnapshot, batches: { ops: EdOTOp[] }[], from = 0) {
+  const positions = snapshot.positions.map(p => ({ ...p }));
+  for (let i = from; i < batches.length; i++) for (const [pos, del, ins] of batches[i].ops)
+    shiftCursors(positions, pos, del.length, ins.length);
+  return { window: snapshot.window, positions };
+}
 type SharedPlan = { readonly text: string; step(i: number, sliced: boolean): Generator<void, SharedStep> };
 function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
   const groups = moves.map(({ node, undo }) => undo ? node.data.group : node.data.inverse);
@@ -641,7 +719,10 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
       if (!group) return { ops: [], tag: null, partial: null };
       // Redo inverts the undo group. Starting at that inverse excludes the original group, and OT
       // cancels later complete undo pairs before transforming through the remaining remote edits.
-      const r = yield* OT.undoSteps({ cid, g: group.key }, items, text, first, sliced);
+      const saved = group.cursors;
+      let target: EdCursorSnapshot | undefined;
+      const r = yield* OT.undoSteps({ cid, g: group.key }, items, text, first, sliced,
+        saved && (batches => { target = rebaseCursors(saved.before, batches); }));
       const ops = OT.toOps(r.op, text), partial = r.partial ? (foreign > first ? writerLabel(items[foreign].by) : 'another writer') : null;
       if (!ops.length) return { ops, tag: null, partial };
       let after = text;
@@ -653,19 +734,33 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
       if (after === text) return { ops: [], tag: null, partial };
       const g = next + i + 1;
       const tag = moves[i].undo ? { g, of: group.key } : { g };
+      let cursors: SharedStep['cursors'];
+      if (saved && target) {
+        let last = items.length - 1;
+        while (last > first && (items[last].cid !== cid || items[last].undo?.g !== group.key)) last--;
+        // The inverse becomes the next undoable group, with rebased snapshots
+        // of the cursors on its two sides.
+        cursors = { before: rebaseCursors(saved.after, items, last + 1), after: target };
+      }
       items.push({ ops, undo: tag, cid });
       text = after;
-      return { ops, tag, partial };
+      return { ops, tag, partial, cursors };
     },
   };
 }
-function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, partial }: SharedStep) {
+function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, partial, cursors }: SharedStep) {
   const s = b.sync;
   s.g = undefined;
   const group = tag ? pendingShared(b, tag.g) : null;
+  const previous = undo ? node.data.group : node.data.inverse;
+  if (previous) previous.cursors = undefined;
   if (undo) { node.data.inverse = group; s.tree.move(node.parent!); }
   else { node.data.group = group; s.tree.move(node); }
   if (tag) applyUndoBatch(b, ops, tag);
+  if (group && cursors) {
+    group.cursors = { ...cursors, ver: b.ver };
+    globalThis.EdCursors?.restore(b, cursors.after);
+  }
   const action = undo ? 'Undo' : 'Redo';
   Ed.message(partial ? `${action} (partial: changed by ${partial})` : tag ? action : `${action} (nothing left of that change)`);
 }
@@ -886,6 +981,7 @@ function onMoved(msg: SyncMovedMsg) {
      would detach the replica that stays. Its opens settle with the one that stays. */
   const have = sync.buffers.get(msg.to);
   if (have && have !== b) {
+    finishQueuedEdits(b, false);
     b.shared = false; b.sync.opening = null;
     const ws = b.sync.waiters.splice(0);
     if (have.sync.opening || have.sver < 0) have.sync.waiters.push(...ws); else for (const w of ws) w.resolve(have);
@@ -902,6 +998,7 @@ function onMoved(msg: SyncMovedMsg) {
 }
 function onKilled(msg: SyncKilledMsg) {
   const b = bufOf(msg); if (!b) return;
+  finishQueuedEdits(b, false);
   sync.buffers.delete(b.id); b.shared = false;
   if (E.buffers.includes(b)) { try { L.call('kill-buffer', [b]); } catch (e) { Ed.reportError(e); } }
   Ed.message(`${b.name} was killed on the server`);
@@ -1097,31 +1194,22 @@ function fileOperation(t: 'save' | 'revert' | 'set-file-coding', b: EdBuffer | s
 function save(b: EdBuffer | string | undefined) { return fileOperation('save', b); }
 function revert(b: EdBuffer | string | undefined, coding?: EdFileCoding) { return fileOperation('revert', b, coding); }
 function setFileCoding(b: EdBuffer | string | undefined, coding: EdFileCoding) { return fileOperation('set-file-coding', b, coding); }
-/* A save can follow an in-flight edit on the same connection, but it must not overtake batches
-   still in the local queue. Wait only on that slow path; a disconnected or replaced replica must
-   not turn the wait into a save of the older server copy. */
-function waitForSaveEdits(b: SyncBuffer): Promise<void> {
-  const { id, queue } = b, socket = sync.sock, deadline = performance.now() + 30_000;
-  const { promise, resolve, reject } = Promise.withResolvers<void>();
-  const check = () => {
-    if (sync.state !== 'online' || sync.sock !== socket || sync.buffers.get(id) !== b || b.sync.opening || b.queue !== queue) {
-      reject(new Error(`${b.name}: edwind did not confirm edits; not saving`));
-    } else if (!b.inflight && !queue.length) {
-      resolve();
-    } else if (performance.now() >= deadline) {
-      reject(new Error(`${b.name}: timed out waiting for edwind to confirm edits; not saving`));
-    } else {
-      setTimeout(check, 10);
-    }
-  };
-  check();
-  return promise;
-}
-/* Once the entire buffer is covered, it counts as saved at once so :wq can go on to quit. A
-   quitting frame waits for the answer while b.saving, and stays on a refusal. */
+/* In-flight edits are already ahead of a save on the wire. If more edits are
+   still queued locally, drain the queue before marking saved or continuing :wq. */
 function saveShared(b: SyncBuffer): boolean | Promise<boolean> {
   if (b.fileFormat?.binary) { Ed.message(Ed.fileNotice(b) || 'Binary file (read-only)'); return false; }
-  if (b.queue.length) return waitForSaveEdits(b).then(() => saveShared(b));
+  if (b.queue.length) {
+    const interrupted = () => signal('user-error', `${b.name}: queued edits could not be sent; not saved`);
+    if (sync.state !== 'online') return interrupted();
+    const waiting = b.sync.queuedEditsSent ??= {
+      ...Promise.withResolvers<boolean | 'timeout'>(),
+      timer: setTimeout(() => finishQueuedEdits(b, 'timeout'), 30_000),
+    };
+    return waiting.promise.then(sent => {
+      if (sent === 'timeout') return signal('user-error', `${b.name}: timed out waiting for edwind to confirm edits; not saving`);
+      return sent ? saveShared(b) : interrupted();
+    });
+  }
   b.modified = false;
   b.saving = true; b.saveError = null;
   spin(save(b)).then(r => {

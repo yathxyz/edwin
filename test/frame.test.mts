@@ -230,6 +230,49 @@ test('served replica receives encoding metadata and dispatches the file coding c
   assert.equal(core.getBufferFolds(folded).length, 0);
 });
 
+test('write-and-quit saves every queued edit before closing the attached frame', { timeout: 8000 }, async t => {
+  const id = note('queued-write-quit.txt', 'base\n');
+  const b = await sync.open(id); show(b);
+  const sock: FakeSocket = sync.sock, receive = sock.onmessage!, send = sock.send;
+  const firstAck = Promise.withResolvers<Parameters<typeof receive>[0]>();
+  let holding = true, saved = false;
+  sock.onmessage = event => {
+    const msg = JSON.parse(event.data);
+    if (holding && msg.buf === id && msg.t === 'ack') firstAck.resolve(event);
+    else receive(event);
+  };
+  sock.send = text => {
+    const msg = JSON.parse(text);
+    if (msg.buf === id && msg.t === 'save') saved = true;
+    send(text);
+  };
+  const hooks = Ed.hooks, saveShared = hooks.saveShared, killEmacs = hooks.killEmacs;
+  const saveStarted = Promise.withResolvers<boolean>(), exits: number[] = [];
+  hooks.saveShared = (buf: EdwinCore) => {
+    const result = saveShared(buf);
+    saveStarted.resolve(saved);
+    return result;
+  };
+  hooks.killEmacs = (code: number) => exits.push(code);
+  t.after(() => {
+    sock.onmessage = receive; sock.send = send;
+    hooks.saveShared = saveShared; hooks.killEmacs = killEmacs;
+    sync.close(id);
+  });
+
+  await type('iXY'); await keys('ESC');
+  assert.ok(b.inflight && b.queue.length);
+  const ack = await firstAck.promise;
+  const command = type(':wq\n');
+  const savedEarly = await saveStarted.promise;
+  holding = false; receive(ack);
+  await command;
+  assert.equal(savedEarly, false, 'save must not overtake queued edits');
+  assert.deepEqual(exits, [0]);
+  await until(() => !b.saving, 'save response');
+  assert.equal(fs.readFileSync(path.join(dir.dirs.notes, id), 'utf8'), 'XYbase\n');
+});
+
 test('restoring a shared file opens a fresh replica through edwind', async t => {
   const id = note('layout-shared.md', '# heading\ntext from edwind\n');
   const { Ed: core, L: l } = freshFrame();
@@ -523,6 +566,80 @@ test('R6.15-R6.18 undo by group: u takes a whole group back, C-r redoes, a parti
   await keys('u'); await sleep(200);
   assert.ok(b.text === 'abc\n' || b.text === 'PQabc\n');
   w.close();
+});
+
+test('shared multicursor undo and redo restore points through another writer’s edit', async t => {
+  const id = note('undo-cursors.txt', 'aa\nbb\n');
+  const b = await sync.open(id); show(b);
+  const points = () => L.arr(L.call('cursors', [])).map((c: unknown) => L.arr(c)[0]);
+  await keys('C-c m n'); assert.deepEqual(points(), [1, 4]);
+  await type('iX'); await keys('ESC'); await settled(b);
+  assert.equal(b.text, 'Xaa\nXbb\n');
+  const w = await client(); t.after(() => w.close()); await w.open(id);
+  assert.equal((await w.edit(id, b.sver, [[0, '', '!']])).t, 'ack');
+  await until(() => b.text === '!Xaa\nXbb\n');
+  assert.deepEqual(points(), [2, 6]);
+  await keys('u'); await settled(b);
+  assert.equal(b.text, '!aa\nbb\n'); assert.deepEqual(points(), [2, 5]);
+  await keys('C-r'); await settled(b);
+  assert.equal(await serverText(id), '!Xaa\nXbb\n'); assert.deepEqual(points(), [2, 6]);
+});
+
+test('shared multicursor snapshots rebase at pending group boundaries before and after the first ack', async t => {
+  const id = note('pending-undo-cursors.txt', 'aa\nbb\n');
+  const b = await sync.open(id); show(b);
+  const w = await client(); t.after(() => w.close()); await w.open(id);
+  const points = () => L.arr(L.call('cursors', [])).map((c: unknown) => L.arr(c)[0]);
+  await keys('C-c m n'); assert.deepEqual(points(), [1, 4]);
+  L.call('evil-set-register', [L.mkchar('"'), 'Z']);
+
+  const inbox: Msg[] = [], sock: FakeSocket = sync.sock, receive = sock.onmessage!;
+  sock.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.buf === id && (m.t === 'edits' || m.t === 'ack')) inbox.push(m); else receive(e);
+  };
+  t.after(() => { sock.onmessage = receive; });
+  async function deliver(kind: 'edits' | 'ack', ver: number) {
+    await until(() => inbox.length, `${kind} v${ver}`);
+    const m = inbox.shift()!; assert.equal(m.t, kind); assert.equal(m.ver, ver);
+    receive({ data: JSON.stringify(m) });
+    assert.equal(b.sver, ver);
+  }
+
+  // The # insert is at the original secondary cursor, but later in the pending
+  // text. The ? insert is past both cursors despite its earlier server offset.
+  const first = await w.edit(id, b.sver, [[0, '', '!'], [4, '', '#'], [6, '', '?']]);
+  assert.equal(first.t, 'ack');
+  await type('iXY'); await keys('ESC p');
+  assert.equal(b.text, 'XYZaa\nXYZbb\n'); assert.deepEqual(points(), [3, 9]);
+  assert.equal(b.queue.length, 2);
+  assert.equal(b.queue[0].undo.g, b.inflight.undo.g, 'Y continues the group begun by X');
+  assert.notEqual(b.queue[1].undo.g, b.inflight.undo.g, 'paste starts another group');
+  await deliver('edits', first.ver);
+
+  // Sequence a second remote edit after X, but before we release X's ack and send
+  // Y. This edit belongs in the first group's end snapshot, not in its start.
+  await until(() => inbox.length, 'first local ack');
+  assert.equal(inbox[0].t, 'ack');
+  const xVer = inbox[0].ver;
+  const second = await w.edit(id, xVer, [[1, '', '>']]); assert.equal(second.t, 'ack');
+  await deliver('ack', xVer);
+  await deliver('edits', second.ver);
+  await deliver('ack', second.ver + 1);
+  await deliver('ack', second.ver + 2);
+  sock.onmessage = receive;
+  assert.equal(b.text, '!>XYZaa\n#XYZb?b\n'); assert.deepEqual(points(), [5, 12]);
+
+  for (const [key, text, want] of [
+    ['u', '!>XYaa\n#XYb?b\n', [4, 10]],
+    ['C-r', '!>XYZaa\n#XYZb?b\n', [5, 12]],
+    ['u', '!>XYaa\n#XYb?b\n', [4, 10]],
+    ['u', '!>aa\n#b?b\n', [3, 7]],
+    ['C-r', '!>XYaa\n#XYb?b\n', [4, 10]],
+  ] as const) {
+    await keys(key); await settled(b);
+    assert.equal(b.text, text); assert.deepEqual(points(), want);
+  }
 });
 
 test('replica undo keeps both redo branches and transforms either through other writers', async t => {

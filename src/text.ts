@@ -53,6 +53,13 @@ class Rope {
     this.reset(s || '');
   }
   static from(s: string) { return new Rope(s); }
+  /* Copy the index, not the immutable text chunks. */
+  fork() {
+    const fork = new Rope();
+    fork.ch = this.ch.slice(); fork.nl = this.nl.slice();
+    fork.len = this.len; fork.flat = this.flat;
+    return fork;
+  }
   /* Replace the whole text. */
   reset(s: string) {
     this.ch = []; this.nl = [];
@@ -245,11 +252,17 @@ class Rope {
       if (b + 1 < ch.length && ch[b + 1].length + mid.length <= MAX) { b++; mid += ch[b]; }
       else if (a > 0 && ch[a - 1].length + mid.length <= MAX) { a--; mid = ch[a] + mid; }
     }
-    const pieces: string[] = [], pnl: number[] = [];
-    if (mid.length <= MAX) { if (mid.length) { pieces.push(mid); pnl.push(countNL(mid)); } }
-    else chunkify(mid, pieces, pnl);
-    ch.splice(a, b - a + 1, ...pieces);
-    nl.splice(a, b - a + 1, ...pnl);
+    if (mid.length && mid.length <= MAX) {
+      let lines = countNL(ins) - countNL(removed);
+      for (let k = a; k <= b; k++) lines += nl[k];
+      if (a === b) { ch[a] = mid; nl[a] = lines; }
+      else { ch.splice(a, b - a + 1, mid); nl.splice(a, b - a + 1, lines); }
+    } else {
+      const pieces: string[] = [], pnl: number[] = [];
+      chunkify(mid, pieces, pnl);
+      ch.splice(a, b - a + 1, ...pieces);
+      nl.splice(a, b - a + 1, ...pnl);
+    }
     this.len = n - del + ins.length;
     this.dirty = this.dirty < 0 ? a : Math.min(this.dirty, a);
     this.ci = Math.min(a, Math.max(0, ch.length - 1));
