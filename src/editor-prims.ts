@@ -814,43 +814,87 @@ function sameFile(file: string) {
   const t = host.files.truename(file);
   return E.buffers.find(b => b.file && !b.shared && !Ed.hooks.remoteFiles?.isPath(b.file) && host.files!.truename(b.file) === t) || null;
 }
-function visit(name: string, display = true) {
+function visit(name: string, display = true, background = false) {
   const remote = Ed.hooks.remoteFiles;
   if (remote?.isPath(name)) return remote.visit(name, display);
   /* In served mode files are edwind's buffers: the protocol client opens the replica (sync.ts). */
-  return Ed.hooks.visit ? Ed.hooks.visit(name, display) : visitLocal(name, display);
+  return Ed.hooks.visit ? Ed.hooks.visit(name, display, background) : visitLocal(name, display, undefined, background);
 }
 function findLocalFile(name: string) {
   const file = fileOf(name);
   return E.buffers.find(b => !b.shared && b.file === file) || sameFile(file);
 }
+const localVisits = new WeakMap<EdWindow, object>();
 /* READ is supplied by layout restore: use the bounded host reader and never create missing files. */
-function visitLocal(name: string, display: boolean, read?: (file: string) => string | null) {
-  const file = fileOf(name);
+function visitLocal(name: string, display: boolean, read: (file: string) => string | null): EdBuffer | null;
+function visitLocal(name: string, display: boolean, read?: undefined, background?: boolean): EdBuffer | Promise<EdBuffer> | null;
+function visitLocal(name: string, display: boolean, read?: (file: string) => string | null, background = false) {
+  const file = fileOf(name), window = display ? E.sel : null, frame = E.frame, origin = window?.buffer;
+  const visitToken = {};
+  if (window) localVisits.set(window, visitToken);
+  function useExisting(b: EdBuffer, show: boolean) {
+    if (show) Ed.setWindowBuffer(b);
+    Ed.hooks.visited?.(b, file, false);
+    return b;
+  }
+  function install(content: string | EdLocalFileSnapshot | null, show: boolean) {
+    const label = read ? fileLabel(file) : name;
+    const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
+    if (content !== null && typeof content !== 'string') {
+      content.keepShape();
+      Ed.resetLocalText(b, content.rope);
+    } else {
+      b.text = content ?? '';
+      Ed.clearUndo(b);
+    }
+    b.pt = 0; b.file = file; b.mode = Ed.modeFor(name); b.modified = false;
+    Ed.hooks.visited?.(b, file, true);
+    if (show) {
+      Ed.setWindowBuffer(b);
+      if (content === null) Ed.message('(New file)');
+    }
+    const save = E.current; E.current = b;
+    try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = save; }
+    return b;
+  }
   const existing = findLocalFile(file);
-  if (existing) {
-    if (display) Ed.setWindowBuffer(existing);
-    if (Ed.hooks.visited) Ed.hooks.visited(existing, file, false);
-    return existing;
+  if (existing) return useExisting(existing, display);
+  const cannotRead = (e: unknown): never => signal('file-error', `Cannot read ${name}: ${e instanceof Error ? e.message : e}`);
+  const files = host.files;
+  if (!read && files?.readForVisit) {
+    let snapshot: EdLocalFileSnapshot | null = null;
+    const job = Ed.jobs.start({ name: `Read ${fileLabel(file)}`, owner: origin, foreground: display && !background, quiet: true }, async ctx => {
+      try { snapshot = await files.readForVisit!(file, ctx.onCancel); }
+      catch (e) { ctx.throwIfCancelled(); cannotRead(e); }
+      ctx.throwIfCancelled();
+    });
+    const openedFile = (display && !background ? Ed.jobs.wait(job) : job.promise).then(() => {
+      const show = display && E.frame === frame && E.sel === window &&
+        (!background || !E.mini) && (!window || (window.buffer === origin && localVisits.get(window) === visitToken));
+      // Another visit can have opened this file while the worker was busy. Use its live buffer.
+      const opened = findLocalFile(file);
+      const b = opened ? useExisting(opened, show) : install(snapshot, show);
+      if (show && background && b !== origin) {
+        try { L.resetOps(); L.runHook('window-configuration-change-hook'); } catch (e) { Ed.reportError(e); }
+      }
+      Ed.scheduleRender();
+      return b;
+    });
+    if (!background) return openedFile;
+    void openedFile.catch(e => {
+      if (job.state !== 'cancelled') { Ed.reportError(e); Ed.scheduleRender(); }
+    });
+    return null;
   }
-  let content;
-  try { content = read ? read(file) : Ed.Store.get(file) ?? (host.files ? null : shippedConfig(name)); }
-  catch (e) { signal('file-error', `Cannot read ${name}: ${e && e.message ? e.message : e}`); }
-  if (read && content === null) return null;
-  const label = read ? fileLabel(file) : name;
-  const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
-  b.text = content ?? ''; b.pt = 0; b.file = file; b.mode = Ed.modeFor(name); b.modified = false; Ed.clearUndo(b);
-  if (Ed.hooks.visited) Ed.hooks.visited(b, file, true);
-  if (display) {
-    Ed.setWindowBuffer(b);
-    if (content === null) Ed.message('(New file)');
-  }
-  { const save = E.current; E.current = b; try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = save; } }
-  return b;
+  let content: string | null;
+  try { content = read ? read(file) : Ed.Store.get(file) ?? (files ? null : shippedConfig(name)); }
+  catch (e) { return cannotRead(e); }
+  return read && content === null ? null : install(content, display);
 }
 Ed.openLocalFile = visitLocal;
 Ed.findLocalFile = findLocalFile;
 Ed.visit = visit;
+Ed.visitInBackground = name => Ed.visit(name, true, true);
 /* The name visit takes for edwind's buffer ID. In a frame it is the id. The desktop program's visit sends a
    path under the notes directory to edwind and opens every other one itself (native/js/main.ts), so there a
    note goes by its path. */
@@ -863,10 +907,11 @@ const readFileName = (prompt: string) => {
   const files = Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list();
   return Ed.readMini(prompt, '', () => files, { kind: 'file', annotate: Ed.annotateFile, listOrder: true });
 };
-CMD('find-file', async () => [await readFileName('Find file: ')], 'FILENAME', 'Visit FILENAME, or list it when it is a directory (dired).', ([n]) => {
+CMD('find-file', async () => [await readFileName('Find file: '), true], 'FILENAME &optional BACKGROUND',
+  'Visit FILENAME, or list it when it is a directory (dired). BACKGROUND leaves input available while opening a native local file.', ([n, background]) => {
   const given = str(n), name = Ed.hooks.remoteFiles?.isPath(given) ? given : given.trim();
   if (!name) signal('user-error', 'No file name given');
-  return (Ed.hooks.findDirectory && Ed.hooks.findDirectory(name)) || visit(name);
+  return (Ed.hooks.findDirectory && Ed.hooks.findDirectory(name)) || visit(name, true, truthy(background));
 });
 L.defvar('require-final-newline', false, 'When true, saving a file adds a newline at its end if it has none (the terminal program sets it, as Vim does).');
 function writeTo(b: EdBuffer, given: string) {
@@ -995,7 +1040,7 @@ CMD('consult-buffer', async () => {
     annotate: c => (c[0] === 'b' ? 'Buffer  ' + Ed.annotateBuffer(c.slice(2)) : 'File    ' + Ed.annotateFile(c.slice(2))) });
   return [v];
 }, 'choice', 'Switch to a buffer or a saved file, chosen from one list (SPC b b).', ([v]) => {
-  if ((v as string).startsWith('f ')) return visit((v as string).slice(2));
+  if ((v as string).startsWith('f ')) return Ed.visitInBackground((v as string).slice(2));
   const name = (v as string).startsWith('b ') ? (v as string).slice(2) : v as string;
   Ed.setWindowBuffer(Ed.getBufferCreate(name)); return false;
 });
@@ -1045,7 +1090,7 @@ CMD('consult-imenu', async () => {
 CMD('consult-recent-file', async () => {
   const files = Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list();
   return [await Ed.readMini('Recent file: ', '', () => files, { kind: 'file', require: true, annotate: Ed.annotateFile, keepOrder: true })];
-}, 'file', 'Visit a saved file, with fuzzy matching and recentf order among ties (SPC f r).', ([f]) => visit(f as string));
+}, 'file', 'Visit a saved file, with fuzzy matching and recentf order among ties (SPC f r).', ([f]) => Ed.visitInBackground(f as string));
 CMD('kill-current-buffer', '', '', 'Kill the current buffer without asking (SPC b k).', () => L.call('kill-buffer', [cur()]));
 
 /* ---------- Scheme-style names for the Emacs predicates ---------- */

@@ -298,7 +298,7 @@ fn run() -> i32 {
     let context = v8::Context::new(scope, Default::default());
     let scope = &mut v8::ContextScope::new(scope, context);
     let _programs = program::CancelOnExit;
-    let _previews = natives::PreviewRuntime;
+    let _file_io = natives::FileIoRuntime;
     let fresh: &[&str] = &[
         "native/prelude",
         "native/host-native",
@@ -366,7 +366,7 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
         if let Some(code) = natives::exit_code() {
             return code;
         }
-        let next_wait = workers::limit_wait(natives::limit_preview_wait(next_ms));
+        let next_wait = workers::limit_wait(natives::limit_file_io_wait(next_ms));
         let timeout = if next_wait < 0.0 {
             -1
         } else {
@@ -401,7 +401,7 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
             tc.perform_microtask_checkpoint();
         }
         workers::pump(scope);
-        natives::pump_previews(scope);
+        natives::pump_file_io(scope);
         if natives::exit_code().is_some() {
             continue;
         }
@@ -412,7 +412,7 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
             .call(tc, recv, &[])
             .and_then(|v| v.number_value(tc))
             .unwrap_or(-1.0);
-        if natives::idle_without_work() && next_ms < 0.0 && !workers::busy() && !natives::preview_busy() {
+        if natives::idle_without_work() && next_ms < 0.0 && !workers::busy() && !natives::file_io_busy() {
             // No terminal, socket, timer or outstanding background work.
             return natives::exit_code().unwrap_or(0);
         }
@@ -452,7 +452,7 @@ fn gui_loop(
             signal.call(scope, recv, &[s.into()]);
             return natives::exit_code().unwrap_or(1);
         }
-        let next_wait = workers::limit_wait(natives::limit_preview_wait(next_ms));
+        let next_wait = workers::limit_wait(natives::limit_file_io_wait(next_ms));
         let timeout = (next_wait >= 0.0)
             .then(|| std::time::Duration::from_micros((next_wait * 1000.0) as u64));
         gui.pump(timeout);
@@ -482,7 +482,7 @@ fn gui_loop(
             }
         }
         workers::pump(scope);
-        natives::pump_previews(scope);
+        natives::pump_file_io(scope);
         if natives::exit_code().is_some() {
             continue;
         }

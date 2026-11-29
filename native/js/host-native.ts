@@ -67,6 +67,22 @@ function readRegular(name: string, maxBytes: number) {
   const p = resolve(name);
   return normalizeFileText(p, N.readRegularFile(p, maxBytes));
 }
+function fileIo<T>(queue: (resolve: (value: T) => void, reject: (error: Error) => void) => number, register?: EdRegisterCancel) {
+  const { promise, resolve, reject } = Promise.withResolvers<T>();
+  const id = queue(resolve, reject);
+  register?.(() => { N.cancelFileIo(id); reject(new Error('File I/O cancelled')); });
+  return promise;
+}
+function readForVisit(name: string, register: EdRegisterCancel) {
+  const path = resolve(name), rope = new globalThis.Rope();
+  return fileIo<EdLocalFileSnapshot | null>((done, fail) => N.visitFile(path, (chunk, shape, error) => {
+    if (error !== null) return fail(new Error(error));
+    if (chunk === null) return done(null);
+    rope.append(chunk);
+    // Only save the on-disk shape when this snapshot actually becomes the visiting buffer.
+    if (shape !== null) done({ rope, keepShape: () => shapes.set(path, { bom: !!(shape & 1), crlf: !!(shape & 2) }) });
+  }), register);
+}
 function write(name: string, text: string) {
   const p = resolve(name), sh = shapes.get(p) || { crlf: false, bom: false };
   let t = String(text);
@@ -113,7 +129,20 @@ function rename(src: string, dst: string) {
 }
 const files: EdHostFiles = {
   read, readRegular, write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
-  async preview(name) { return (await globalThis.__native.previewFile(resolve(name)))?.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n') ?? null; },
+  readForVisit,
+  async preview(name, register) {
+    const text = await fileIo<string | null>(done => N.previewFile(resolve(name), done), register);
+    return text?.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n') ?? null;
+  },
+  projectFiles(root, publish, register) {
+    return fileIo<void>((done, fail) => N.inventoryFiles(root === null ? CWD : resolve(root), root === null, (names, count) => {
+      if (names === null) return done();
+      try {
+        for (let i = 0; i < names.length; i++) names[i] = label(slashes(names[i]));
+        publish(names, count!);
+      } catch (e) { fail(e); }
+    }), register);
+  },
   tree: {
     entry: p => N.lstat(p), names: dir => N.readDir(dir).map(e => e[0]), rename,
     copy: (src, dst) => { N.copyTree(src, dst); listCache = null; },

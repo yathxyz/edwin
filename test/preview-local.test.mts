@@ -87,3 +87,75 @@ test('local palette and Brain note previews use excerpts and discard stale resul
     if (E.mini) await keys('C-g');
   }
 });
+
+test('local project results publish incrementally and cancel with the palette', async () => {
+  type Publish = (names: string[], count: number) => void;
+  type Register = (cancel: () => void) => void;
+  const fs = host.files as typeof host.files & { projectFiles?: (root: string | null, publish: Publish, register: Register) => Promise<void> };
+  const pendingInventory = Promise.withResolvers<void>();
+  let publish!: Publish, cancels = 0;
+  fs.projectFiles = (root, push, register) => {
+    assert.equal(root, null);
+    publish = push;
+    register(() => { cancels++; pendingInventory.resolve(); });
+    return pendingInventory.promise;
+  };
+  try {
+    await keys('SPC SPC');
+    await feed(['f', ':']);
+    const job = Ed.jobs.list().find((j: Edwin) => j.name === 'Palette project files' && j.state === 'running');
+    assert.equal(job?.owner, '/work');
+    publish(['first-inventory-result.txt'], 1);
+    assert.deepEqual(Ed.miniCandidates(), ['f:first-inventory-result.txt']);
+    publish(['throttled-inventory-result.txt'], 2);
+    assert.deepEqual(job.progress.count, 2);
+    await keys('C-g');
+    assert.equal(cancels, 1);
+    assert.equal(job.state, 'cancelled');
+    publish(['late-inventory-result.txt'], 3);
+    await setImmediate();
+    assert.equal(E.mini, null);
+    assert.equal(preview(), null);
+  } finally {
+    if (E.mini) await keys('C-g');
+    delete fs.projectFiles;
+  }
+});
+
+test('interactive local file reads keep ordinary keys live and cannot replace a newer selection', async () => {
+  type Snapshot = { rope: Edwin; keepShape(): void };
+  const fs = host.files as typeof host.files & { readForVisit?: (name: string, register: (cancel: () => void) => void) => Promise<Snapshot> };
+  const { Rope } = globalThis as typeof globalThis & { Rope: new (s: string) => Edwin };
+  const snapshot = Promise.withResolvers<Snapshot>();
+  const origin = Ed.getBufferCreate('offloaded visit origin');
+  origin.text = 'origin';
+  Ed.setWindowBuffer(origin);
+  L.evalText('(evil-normal-state)');
+  const file = 'offloaded-visit.txt';
+  let cancelled = false, kept = 0;
+  fs.readForVisit = (name, register) => {
+    assert.equal(name, resolve(file));
+    register(() => { cancelled = true; });
+    return snapshot.promise;
+  };
+  try {
+    await feed(['<cmd:find-file>']);
+    await feed([...file, 'RET']);
+    const job = Ed.jobs.list().find((j: Edwin) => j.name === `Read ${file}` && j.state === 'running');
+    assert.equal(job?.owner, origin);
+    await keys('A x ESC');
+    assert.equal(origin.text, 'originx');
+    await keys('C-g');
+    assert.equal(job.state, 'running', 'C-g does not cancel the asynchronous read');
+    const newer = Ed.getBufferCreate('newer window selection');
+    Ed.setWindowBuffer(newer);
+    snapshot.resolve({ rope: new Rope('read asynchronously\n'), keepShape() { kept++; } });
+    await job.promise;
+    assert.equal(Ed.findLocalFile(file)?.text, 'read asynchronously\n');
+    assert.equal(E.win, newer);
+    assert.equal(kept, 1);
+    assert.equal(cancelled, false);
+  } finally {
+    delete fs.readForVisit;
+  }
+});

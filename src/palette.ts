@@ -24,57 +24,34 @@ type Pick = { label: string; exact?: string[] } & (
   | { kind: 'c' }
 );
 
-function projectFiles(saved: string[], files: EdHostFiles | undefined) {
-  const root = L.get('project-root');
-  if (typeof root !== 'string' || !root) return files ? Ed.Store.list() : saved;
-  if (!files) {
-    const prefix = root.replace(/\/?$/, '/');
-    return prefix === '/' ? saved : saved.filter(name => name.startsWith(prefix));
-  }
-  const dir = files.resolve(root), prefix = dir.replace(/\/?$/, '/'), tree = files.tree;
-  if (!tree) return Ed.Store.list().filter(name => files.resolve(name).startsWith(prefix));
-  // A configured root need not lie within the native host's normal CWD inventory.
-  // Stay bounded as that inventory does, and don't descend through directory symlinks.
-  const found: string[] = [], dirs = [dir];
-  for (let i = 0; i < dirs.length && found.length < PROJECT_LIMIT; i++) {
-    const parent = dirs[i].replace(/\/?$/, '/');
-    let names: string[];
-    try { names = tree.names(dirs[i]).sort(); } catch { continue; }
-    for (const name of names) {
-      if (name.startsWith('.')) continue;
-      const path = parent + name;
-      let entry: EdFileEntry | null;
-      try { entry = tree.entry(path); } catch { continue; }
-      if (entry?.kind === 'dir') { if (dirs.length < PROJECT_LIMIT) dirs.push(path); }
-      else if (entry?.kind === 'file' || (entry?.kind === 'link' && !entry.dir)) {
-        found.push(files.label(path));
-        if (found.length === PROJECT_LIMIT) break;
-      }
-    }
-  }
-  return found;
+function storedProjectFiles(root: string | null, files: EdHostFiles | undefined) {
+  const names = Ed.Store.list();
+  if (!root) return names;
+  const prefix = (files ? files.resolve(root) : root).replace(/\/?$/, '/');
+  return names.filter(name => files ? files.resolve(name).startsWith(prefix) : prefix === '/' || name.startsWith(prefix));
 }
 
-async function servedProjectFiles(current: () => boolean) {
-  const root = L.get('project-root');
-  const start = typeof root === 'string' && root ? root.replace(/\/+$/, '') || '/' : null;
-  const dirs = [start], found: string[] = [];
-  for (let i = 0; i < dirs.length && found.length < PROJECT_LIMIT && current(); i++) {
-    const prefix = dirs[i] ? dirs[i]!.replace(/\/?$/, '/') : '';
-    const { error, value } = await Ed.sync.call({ cmd: 'fs-list', args: [dirs[i] ? { dir: dirs[i] } : {}] });
+async function servedProjectFiles(root: string | null, ctx: EdJobContext, publish: (names: string[], count: number) => void) {
+  const dirs = [root?.replace(/\/+$/, '') || (root ? '/' : null)];
+  let count = 0;
+  for (let i = 0; i < dirs.length && count < PROJECT_LIMIT; i++) {
+    ctx.throwIfCancelled();
+    const dir = dirs[i], prefix = dir?.replace(/\/?$/, '/') ?? '';
+    const { error, value } = await Ed.sync.call({ cmd: 'fs-list', args: [dir ? { dir } : {}] });
+    ctx.throwIfCancelled();
     if (error || !value || typeof value !== 'object' || !('entries' in value) || !Array.isArray(value.entries)) continue;
+    const batch: string[] = [];
     for (const e of value.entries) {
-      if (!e || typeof e.name !== 'string') continue;
-      if (e.name.startsWith('.')) continue;
+      if (!e || typeof e.name !== 'string' || e.name.startsWith('.')) continue;
       const name = prefix + e.name;
       if (e.kind === 'dir' && dirs.length < PROJECT_LIMIT) dirs.push(name);
       else if (e.kind === 'file' || (e.kind === 'link' && !e.dir)) {
-        found.push(name);
-        if (found.length === PROJECT_LIMIT) break;
+        batch.push(name);
+        if (++count === PROJECT_LIMIT) break;
       }
     }
+    if (batch.length) publish(batch, count);
   }
-  return found;
 }
 
 const live = (buffer: EdBuffer): Preview => ({ buffer, point: buffer.pt, start: buffer.lastStart || 0 });
@@ -113,8 +90,7 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
   const directory = (origin.buffer.dired as { dir?: string } | undefined)?.dir ?? null;
   const remoteRoot = remote && (root ? remote.isPath(root) ? root : null
     : remote.isPath(origin.buffer.file) ? remote.parent(origin.buffer.file) : remote.isPath(directory) ? directory : null);
-  let cancelPreview: (() => void) | undefined, cancelProject: (() => void) | undefined;
-  const savedFiles = files ? [] : Ed.Store.list();
+  let cancelPreview: (() => void) | undefined, projectJob: EdJob<void> | undefined;
   const openFiles = new Map<string, EdBuffer>();
   const picks = new Map<string, Pick>();
   const groups: Record<Kind, string[]> = { b: [], r: [], f: [], n: [], t: [], c: [] };
@@ -150,7 +126,8 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
         }
         const open = canonical.get(real);
         if (open) return live(open);
-        return files.preview(name).then(text => current() && text !== null ? textPreview(label, text) : null);
+        return files.preview(name, cancel => { if (current()) cancelPreview = cancel; else cancel(); })
+          .then(text => current() && text !== null ? textPreview(label, text) : null);
       }
       const text = Ed.Store.get(name);
       if (text === null && Ed.sync?.started) {
@@ -170,7 +147,6 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     add(`${kind}:${file}`, { kind, label, file });
   }
   for (const name of Ed.hooks.recentVisits?.() ?? []) addFile('r', name);
-  if (!remoteRoot) for (const name of projectFiles(savedFiles, files)) addFile('f', name);
   for (const name of Ed.commandNames()) add(`c:${name}`, { kind: 'c', label: name });
   let all = KINDS.flatMap(kind => groups[kind]);
   const complete = (input: string) => {
@@ -247,6 +223,22 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     all = KINDS.flatMap(kind => groups[kind]);
     Ed.refreshMini();
   }
+  let refreshTimer: number | undefined;
+  const pendingFiles: string[] = [];
+  function flushFiles() {
+    if (!active() || !pendingFiles.length) return;
+    const previous = groups.f;
+    groups.f = previous.slice();
+    for (const name of pendingFiles) addFile('f', name);
+    pendingFiles.length = 0;
+    if (groups.f.length === previous.length) groups.f = previous;
+    else Ed.withFrame(frame, refresh);
+  }
+  function discardFiles() {
+    clearTimeout(refreshTimer);
+    refreshTimer = undefined;
+    pendingFiles.length = 0;
+  }
   function onChange(input: string) {
     if (!brain) return;
     if (picks.has(input)) { ++searchVersion; clearTimeout(searchTimer); return; }
@@ -286,7 +278,8 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     onChange, onSelect,
     onExit: () => {
       clearTimeout(searchTimer);
-      cancelPreview?.(); cancelProject?.();
+      discardFiles();
+      cancelPreview?.(); projectJob?.cancel();
       Ed.withFrame(frame, preview.clear);
     },
   };
@@ -296,22 +289,39 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     recentBrain = rows;
     Ed.withFrame(frame, publishBrain);
   }, () => {});
-  const project = remote && remoteRoot ? Promise.resolve().then(() => active()
-    ? remote.projectFiles(remoteRoot, cancel => { if (active()) cancelProject = cancel; else cancel(); }) : [])
-    : !files && Ed.sync?.started ? servedProjectFiles(() => !!active()) : null;
-  if (project) void project.then(names => {
-    const m = active();
-    if (!m || !names.length) return;
-    Ed.withFrame(frame, () => {
-      groups.f = groups.f.slice();
-      for (const name of names) addFile('f', name);
-      refresh();
-    });
-  }, () => {});
+  projectJob = Ed.jobs.start({
+    name: 'Palette project files', owner: remoteRoot ?? (files ? files.resolve(root ?? files.cwd) : root),
+    kind: remoteRoot || (!files && Ed.sync?.started) ? 'network' : 'work', quiet: true,
+  }, async ctx => {
+    ctx.onCancel(discardFiles);
+    function publish(names: string[], count: number) {
+      if (!active() || ctx.cancelled) return;
+      ctx.progress({ count, message: 'Files indexed' });
+      for (const name of names) pendingFiles.push(name);
+      if (refreshTimer !== undefined) return;
+      flushFiles();
+      refreshTimer = setTimeout(() => { refreshTimer = undefined; flushFiles(); }, 40);
+    }
+    if (!active()) return;
+    if (remote && remoteRoot) {
+      const names = await remote.projectFiles(remoteRoot, ctx.onCancel);
+      publish(names, names.length);
+    } else if (files?.projectFiles) {
+      await files.projectFiles(root, publish, ctx.onCancel);
+    } else {
+      const saved = storedProjectFiles(root, files);
+      publish(saved, saved.length);
+      if (!files && Ed.sync?.started) await servedProjectFiles(root, ctx, publish);
+    }
+    ctx.throwIfCancelled();
+    clearTimeout(refreshTimer);
+    refreshTimer = undefined;
+    flushFiles();
+  });
   const pick = picks.get(await answer)!;
   switch (pick.kind) {
     case 'b': Ed.setWindowBuffer(pick.buffer); break;
-    case 'r': case 'f': await Ed.visit(pick.file); break;
+    case 'r': case 'f': await Ed.visitInBackground(pick.file); break;
     case 'n': case 't': {
       const b = await brain!.open(pick.row.id);
       if (b && b !== E.win) Ed.setWindowBuffer(b);

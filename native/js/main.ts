@@ -409,9 +409,9 @@ async function start() {
       return root && abs.startsWith(root + '/') ? abs.slice(root.length + 1) : null;
     };
     visitHere = name => Ed.openLocalFile(name, true);
-    Ed.hooks.visit = (name, display = true) => {
+    Ed.hooks.visit = (name, display = true, background = false) => {
       const id = servedFileId(name);
-      return id === null ? Ed.openLocalFile(name, display) : served!(id, display);
+      return id === null ? Ed.openLocalFile(name, display, undefined, background) : served!(id, display);
     };
     Ed.hooks.servedFileId = servedFileId;
     /* Dired likewise: the notes directory and what is under it are listed and changed by edwind. */

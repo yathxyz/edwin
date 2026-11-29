@@ -1431,7 +1431,7 @@ interface EdHooks {
   serverCommand?: ((name: string, f?: SchemeProcedure) => unknown) | null;
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
   evalServer?: ((text: string, opts?: { insert?: 'inline' | 'line' | null; buf?: EdBuffer; done?: string }) => boolean) | null;
-  visit?: ((name: string, display?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
+  visit?: ((name: string, display?: boolean, background?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
   saveShared?: ((b: EdBuffer) => boolean) | null;
   revertShared?: ((b: EdBuffer) => unknown) | null;
   killShared?: ((b: EdBuffer) => unknown) | null;
@@ -1674,7 +1674,9 @@ interface EdApi {
   loadUserInit(): string | null;
   setLeaderKey(name: string): string;
   fileLabel(name: string): string;
-  visit(name: string, display?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
+  visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
+  /* Native local reads don't park interactive commands; other hosts retain their ordinary visit semantics. */
+  visitInBackground(name: string): EdBuffer | null | Promise<EdBuffer | null | false>;
   servedName(id: string): string;
   symProp(sym: SchemeValue, name: string): SchemeValue;
   adviceOf(name: string): { how: string; fn: SchemeValue; name: string | null | undefined }[];
@@ -1798,14 +1800,18 @@ interface EdHostTree {
   rmdir(path: string, recursive: boolean): void;
   mkdir(path: string): void;
 }
+type EdRegisterCancel = (cancel: () => void) => void;
+type EdLocalFileSnapshot = { rope: Rope; keepShape(): void };
 interface EdHostFiles {
   read(name: string): string | null;
+  readForVisit?(name: string, register: EdRegisterCancel): Promise<EdLocalFileSnapshot | null>;
   /* Read at most maxBytes of UTF-8 from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
-  preview(name: string): Promise<string | null>;
+  preview(name: string, register?: EdRegisterCancel): Promise<string | null>;
   write(name: string, text: string): void;
   remove(name: string): void;
   list(): string[];
+  projectFiles?(root: string | null, publish: (names: string[], count: number) => void, register: EdRegisterCancel): Promise<void>;
   resolve(name: string): string;
   label(path: string): string;
   truename(name: string): string;
@@ -2271,7 +2277,10 @@ interface EdNatives {
   now(): number;
   readFile(path: string): string | null;
   readRegularFile(path: string, maxBytes: number): string | null;
-  previewFile(path: string, receive: (text: string | null) => void): void;
+  previewFile(path: string, receive: (text: string | null) => void): number;
+  visitFile(path: string, receive: (chunk: string | null, shape: number | null, error: string | null) => void): number;
+  inventoryFiles(path: string, skipBuild: boolean, receive: (names: string[] | null, count: number | null) => void): number;
+  cancelFileIo(id: number): void;
   withStorageLock(path: string, update: () => void): void;
   writeFile(path: string, text: string): void;
   appendFile(path: string, text: string): void;
@@ -2333,7 +2342,6 @@ interface EdNativeLoop {
   freeze(): void;
   thaw(): void;
   next(): number;
-  previewFile(path: string): Promise<string | null>;
   input(s: string): void;
   signal(name: string): void;
   sock(id: number, line: string | null): void;

@@ -310,7 +310,7 @@ CMD('dired-jump', '', '', 'List the directory of the current buffer, with point 
 });
 CMD('dired-find-file', '', '', 'Visit the file at point, or enter the directory (RET).', async () => {
   const b = cur(), d = diredOf(b), e = needEntry(b), p = join(d.dir, e.name);
-  if (!isDirEntry(e)) return Ed.visit((await d.fs.resolve(p)).name);
+  if (!isDirEntry(e)) return Ed.visitInBackground((await d.fs.resolve(p)).name);
   await enter(b, p); return false;
 });
 async function up(b: EdBuffer) {

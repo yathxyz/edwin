@@ -7,16 +7,20 @@ use crate::workers::{
 };
 use crate::{bridge, program, sources, sys};
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::path::Path;
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 
 thread_local! {
     static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
     static CLOCK: OnceCell<Instant> = const { OnceCell::new() };
-    static PREVIEW_READS: RefCell<Option<PreviewReads>> = const { RefCell::new(None) };
+    static FILE_IO: RefCell<Option<FileIo>> = const { RefCell::new(None) };
 }
 
 pub fn start_clock(t: Instant) {
@@ -230,11 +234,15 @@ fn read_regular_file(
 
 const PREVIEW_BYTES: usize = 64 * 1024;
 
-fn read_preview(path: &Path) -> Option<String> {
-    // Avoid opening special names in the first place, then validate the handle we actually opened:
-    // the directory entry could have changed. Nonblocking open keeps even a substituted FIFO safe.
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
+fn open_followed_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    // Avoid opening special names in the first place. The readers also validate their opened
+    // handle: nonblocking open protects them against a FIFO substituted after the metadata call.
+    let metadata = std::fs::metadata(path)?;
+    if metadata.is_dir() {
+        return Err(std::io::Error::other("is a directory"));
+    }
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -243,21 +251,26 @@ fn read_preview(path: &Path) -> Option<String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    read_preview_handle(options.open(path).ok()?)
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK};
+        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+    }
+    Ok(file)
+}
+
+fn read_preview(path: &Path) -> Option<String> {
+    read_preview_handle(open_followed_regular(path).ok()?)
 }
 
 fn read_preview_handle(file: std::fs::File) -> Option<String> {
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK};
-        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
-            return None;
-        }
     }
     let limit = PREVIEW_BYTES as u64;
     let mut bytes = Vec::with_capacity(metadata.len().min(limit) as usize);
@@ -277,91 +290,323 @@ fn read_preview_handle(file: std::fs::File) -> Option<String> {
     }
 }
 
-struct PreviewReads {
-    requests: mpsc::Sender<String>,
-    replies: mpsc::Receiver<Option<String>>,
-    pending: VecDeque<v8::Global<v8::Function>>,
+struct VisitText {
+    text: String,
+    bom: bool,
+    crlf: bool,
 }
 
-impl PreviewReads {
-    fn start() -> std::io::Result<Self> {
-        let (requests, work) = mpsc::channel::<String>();
-        let (reply, replies) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("edwin-file-preview".into())
-            .spawn(move || {
-                while let Ok(path) = work.recv() {
-                    if reply.send(read_preview(Path::new(&path))).is_err() {
+fn read_visit(path: &Path) -> std::io::Result<Option<VisitText>> {
+    let file = match open_followed_regular(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let text = read_regular_text(file, i32::MAX as u64)?;
+    let mut bytes = text.into_bytes();
+    let bom = bytes.starts_with(b"\xef\xbb\xbf");
+    let start = if bom { 3 } else { 0 };
+    let mut crlf = false;
+    for (i, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' {
+            if i == 0 || bytes[i - 1] != b'\r' {
+                crlf = false;
+                break;
+            }
+            crlf = true;
+        }
+    }
+    if crlf || bom {
+        let mut end = 0;
+        for i in start..bytes.len() {
+            let byte = bytes[i];
+            if !crlf || byte != b'\r' || bytes.get(i + 1) != Some(&b'\n') {
+                bytes[end] = byte;
+                end += 1;
+            }
+        }
+        bytes.truncate(end);
+    }
+    // The input was valid UTF-8 and only entire characters (BOM and ASCII CR) were removed.
+    let text = unsafe { String::from_utf8_unchecked(bytes) };
+    Ok(Some(VisitText { text, bom, crlf }))
+}
+
+const PROJECT_LIMIT: usize = 5_000;
+const INVENTORY_BATCH: usize = 128;
+const CACHE_ENTRIES: usize = 4 * PROJECT_LIMIT;
+const CACHE_TTL: Duration = Duration::from_secs(3);
+
+struct Directory {
+    modified: Option<std::time::SystemTime>,
+    checked: Instant,
+    entries: Vec<(String, bool)>,
+}
+
+#[derive(Default)]
+struct Inventory {
+    dirs: HashMap<PathBuf, Directory>,
+    entries: usize,
+}
+
+impl Inventory {
+    fn directory(&mut self, path: &Path, cancelled: &AtomicBool) -> Option<&[(String, bool)]> {
+        let modified = std::fs::metadata(path).ok()?.modified().ok();
+        if !self.dirs.get(path).is_some_and(|d| {
+            modified.is_some() && d.modified == modified && d.checked.elapsed() < CACHE_TTL
+        }) {
+            let mut entries = Vec::new();
+            for entry in std::fs::read_dir(path).ok()?.flatten() {
+                if cancelled.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let raw = entry.file_name();
+                let name = raw.to_string_lossy();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if let Ok(kind) = entry.file_type() {
+                    if kind.is_dir()
+                        || kind.is_file()
+                        || (kind.is_symlink() && !entry.path().is_dir())
+                    {
+                        entries.push((name.into_owned(), kind.is_dir()));
+                    }
+                }
+            }
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            if let Some(old) = self.dirs.remove(path) {
+                self.entries -= old.entries.len();
+            }
+            if self.dirs.len() >= 2 * PROJECT_LIMIT || self.entries + entries.len() > CACHE_ENTRIES {
+                self.dirs.clear();
+                self.entries = 0;
+            }
+            self.entries += entries.len();
+            self.dirs.insert(path.to_owned(), Directory { modified, checked: Instant::now(), entries });
+        }
+        Some(&self.dirs.get(path)?.entries)
+    }
+
+    fn scan(
+        &mut self,
+        root: PathBuf,
+        skip_build: bool,
+        cancelled: &AtomicBool,
+        mut publish: impl FnMut(Vec<String>, usize) -> bool,
+    ) {
+        let mut dirs = VecDeque::from([root]);
+        let mut batch = Vec::new();
+        let (mut count, mut visited) = (0, 0);
+        while let Some(path) = dirs.pop_front() {
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            visited += 1;
+            if let Some(entries) = self.directory(&path, cancelled) {
+                // JS already has the absolute path to the root. Keep a slash between names;
+                // the host normalizes the native separators on Windows.
+                let parent = path.to_string_lossy();
+                let sep = if parent.ends_with('/') || (cfg!(windows) && parent.ends_with('\\')) {
+                    ""
+                } else {
+                    "/"
+                };
+                for (name, dir) in entries {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if *dir {
+                        if visited + dirs.len() < PROJECT_LIMIT
+                            && !(skip_build && matches!(name.as_str(), "node_modules" | "target" | "result" | "__pycache__" | "dist" | "build"))
+                        {
+                            dirs.push_back(path.join(name));
+                        }
+                        continue;
+                    }
+                    if batch.is_empty() {
+                        batch.reserve_exact(INVENTORY_BATCH);
+                    }
+                    batch.push(format!("{parent}{sep}{name}"));
+                    count += 1;
+                    if batch.len() == INVENTORY_BATCH && !publish(std::mem::take(&mut batch), count) {
+                        return;
+                    }
+                    if count == PROJECT_LIMIT {
                         break;
                     }
                 }
-            })?;
-        Ok(Self {
-            requests,
-            replies,
-            pending: VecDeque::new(),
-        })
-    }
-
-    fn next(&mut self) -> Option<(v8::Global<v8::Function>, Option<String>)> {
-        if self.pending.is_empty() {
-            return None;
+            }
+            if count == PROJECT_LIMIT {
+                break;
+            }
         }
-        let text = match self.replies.try_recv() {
-            Ok(text) => text,
-            Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => None,
-        };
-        Some((self.pending.pop_front()?, text))
+        if !batch.is_empty() && !cancelled.load(Ordering::Relaxed) {
+            publish(batch, count);
+        }
     }
 }
 
-/// Drop V8 callbacks before the editor isolate is disposed, without joining a blocked filesystem read.
-pub struct PreviewRuntime;
+enum FileWork {
+    Preview(PathBuf),
+    Visit(PathBuf),
+    Inventory(PathBuf, bool),
+}
 
-impl Drop for PreviewRuntime {
+enum FileReply {
+    Preview(Option<String>),
+    Visit(Result<Option<VisitText>, String>),
+    Names(Vec<String>, usize),
+    InventoryDone,
+}
+
+struct FileRequest {
+    id: u32,
+    work: FileWork,
+    cancelled: Arc<AtomicBool>,
+}
+
+type FileReplies = mpsc::Sender<(u32, FileReply)>;
+
+fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<FileRequest>> {
+    let (requests, work) = mpsc::channel::<FileRequest>();
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        let mut inventory = Inventory::default();
+        while let Ok(FileRequest { id, work, cancelled }) = work.recv() {
+            if cancelled.load(Ordering::Relaxed) {
+                continue;
+            }
+            let send = |event| !cancelled.load(Ordering::Relaxed) && reply.send((id, event)).is_ok();
+            match work {
+                FileWork::Preview(path) => { send(FileReply::Preview(read_preview(&path))); }
+                FileWork::Visit(path) => { send(FileReply::Visit(read_visit(&path).map_err(|e| sys_msg(&e)))); }
+                FileWork::Inventory(path, skip_build) => {
+                    inventory.scan(path, skip_build, &cancelled, |batch, count| send(FileReply::Names(batch, count)));
+                    send(FileReply::InventoryDone);
+                }
+            }
+        }
+    })?;
+    Ok(requests)
+}
+
+struct PendingFile {
+    receive: v8::Global<v8::Function>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for PendingFile {
     fn drop(&mut self) {
-        PREVIEW_READS.with(|reads| drop(reads.borrow_mut().take()));
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 }
 
-fn preview_file<'s>(
-    scope: &mut v8::HandleScope<'s>,
-    args: v8::FunctionCallbackArguments<'s>,
-    _: v8::ReturnValue,
-) {
-    let path = arg_str(scope, &args, 0);
-    let Ok(receive) = v8::Local::<v8::Function>::try_from(args.get(1)) else {
-        return throw(scope, "previewFile requires a callback");
-    };
-    let queued = PREVIEW_READS.with(|reads| {
-        let mut reads = reads.borrow_mut();
-        if reads.is_none() {
-            *reads = PreviewReads::start().ok();
+struct FileIo {
+    workers: [Option<mpsc::Sender<FileRequest>>; 3],
+    reply: FileReplies,
+    replies: mpsc::Receiver<(u32, FileReply)>,
+    pending: HashMap<u32, PendingFile>,
+    text: VecDeque<(u32, VisitText, usize)>,
+    seq: u32,
+}
+
+impl FileIo {
+    fn new() -> Self {
+        let (reply, replies) = mpsc::channel();
+        Self {
+            workers: [None, None, None],
+            reply,
+            replies,
+            pending: HashMap::new(),
+            text: VecDeque::new(),
+            seq: 0,
         }
-        let Some(reads) = reads.as_mut() else {
-            return false;
+    }
+
+    fn queue(&mut self, work: FileWork, receive: v8::Global<v8::Function>) -> std::io::Result<u32> {
+        // An inventory or slow volume must not starve the bounded preview lane.
+        let (slot, name) = match &work {
+            FileWork::Preview(_) => (0, "edwin-file-preview"),
+            FileWork::Visit(_) => (1, "edwin-file-read"),
+            FileWork::Inventory(..) => (2, "edwin-file-inventory"),
         };
-        if reads.requests.send(path).is_err() {
-            return false;
+        if self.workers[slot].is_none() {
+            self.workers[slot] = Some(file_worker(name, self.reply.clone())?);
         }
-        reads.pending.push_back(v8::Global::new(scope, receive));
-        true
-    });
-    if !queued {
-        let recv = v8::undefined(scope).into();
-        let value = v8::null(scope).into();
-        receive.call(scope, recv, &[value]);
+        self.seq = self.seq.wrapping_add(1);
+        while self.pending.contains_key(&self.seq) {
+            self.seq = self.seq.wrapping_add(1);
+        }
+        let id = self.seq;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if self.workers[slot].as_ref().unwrap().send(FileRequest { id, work, cancelled: cancelled.clone() }).is_err() {
+            self.workers[slot] = None;
+            return Err(std::io::Error::other("file I/O worker stopped"));
+        }
+        self.pending.insert(id, PendingFile { receive, cancelled });
+        Ok(id)
     }
 }
 
-pub fn preview_busy() -> bool {
-    PREVIEW_READS.with(|reads| reads.borrow().as_ref().is_some_and(|r| !r.pending.is_empty()))
+/// Drop V8 callbacks before disposing the editor isolate, without joining a blocked filesystem call.
+pub struct FileIoRuntime;
+
+impl Drop for FileIoRuntime {
+    fn drop(&mut self) {
+        FILE_IO.with(|io| drop(io.borrow_mut().take()));
+    }
 }
 
-pub fn limit_preview_wait(ms: f64) -> f64 {
+fn queue_file(
+    scope: &mut v8::HandleScope,
+    receive: v8::Local<v8::Value>,
+    mut rv: v8::ReturnValue,
+    work: FileWork,
+) {
+    let Ok(receive) = v8::Local::<v8::Function>::try_from(receive) else {
+        return throw(scope, "file I/O requires a callback");
+    };
+    let receive = v8::Global::new(scope, receive);
+    match FILE_IO.with(|io| io.borrow_mut().get_or_insert_with(FileIo::new).queue(work, receive)) {
+        Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
+        Err(e) => throw(scope, &sys_msg(&e)),
+    }
+}
+
+fn preview_file(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue) {
+    let path = PathBuf::from(arg_str(scope, &args, 0));
+    queue_file(scope, args.get(1), rv, FileWork::Preview(path));
+}
+
+fn visit_file(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue) {
+    let path = PathBuf::from(arg_str(scope, &args, 0));
+    queue_file(scope, args.get(1), rv, FileWork::Visit(path));
+}
+
+fn inventory_files(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue) {
+    let path = PathBuf::from(arg_str(scope, &args, 0));
+    let skip_build = args.get(1).boolean_value(scope);
+    queue_file(scope, args.get(2), rv, FileWork::Inventory(path, skip_build));
+}
+
+fn cancel_file_io(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
+    if let Some(id) = args.get(0).uint32_value(scope) {
+        FILE_IO.with(|io| {
+            if let Some(io) = io.borrow_mut().as_mut() {
+                io.pending.remove(&id);
+                io.text.retain(|(text_id, ..)| *text_id != id);
+            }
+        });
+    }
+}
+
+pub fn file_io_busy() -> bool {
+    FILE_IO.with(|io| io.borrow().as_ref().is_some_and(|io| !io.pending.is_empty()))
+}
+
+pub fn limit_file_io_wait(ms: f64) -> f64 {
     const POLL_MS: f64 = 4.0;
-    if !preview_busy() {
+    if !file_io_busy() {
         ms
     } else if ms < 0.0 {
         POLL_MS
@@ -370,25 +615,75 @@ pub fn limit_preview_wait(ms: f64) -> f64 {
     }
 }
 
-pub fn pump_previews(scope: &mut v8::HandleScope) {
-    for _ in 0..64 {
-        let reply = PREVIEW_READS.with(|reads| reads.borrow_mut().as_mut()?.next());
-        let Some((receive, text)) = reply else { break };
+pub fn pump_file_io(scope: &mut v8::HandleScope) {
+    const CHUNK_BYTES: usize = 128 * 1024;
+    let deadline = Instant::now() + Duration::from_millis(3);
+    while Instant::now() < deadline {
         let scope = &mut v8::HandleScope::new(scope);
         let tc = &mut v8::TryCatch::new(scope);
-        let receive = v8::Local::new(tc, &receive);
+        let next = FILE_IO.with(|io| {
+            let mut io = io.borrow_mut();
+            let io = io.as_mut()?;
+            loop {
+                if let Ok((id, reply)) = io.replies.try_recv() {
+                    let Some(pending) = io.pending.get(&id) else { continue };
+                    let receive = v8::Local::new(tc, &pending.receive);
+                    let null = v8::null(tc).into();
+                    let mut args = [null; 3];
+                    match reply {
+                        FileReply::Preview(text) => {
+                            args[0] = text.as_deref().and_then(|text| v8::String::new(tc, text)).map_or(null, Into::into);
+                            io.pending.remove(&id);
+                        }
+                        FileReply::Visit(Ok(Some(text))) => {
+                            io.text.push_back((id, text, 0));
+                            continue;
+                        }
+                        FileReply::Visit(Ok(None)) | FileReply::InventoryDone => { io.pending.remove(&id); }
+                        FileReply::Visit(Err(error)) => {
+                            args[2] = v8::String::new(tc, &error).unwrap().into();
+                            io.pending.remove(&id);
+                        }
+                        FileReply::Names(batch, count) => {
+                            let names = v8::Array::new(tc, batch.len() as i32);
+                            for (i, name) in batch.iter().enumerate() {
+                                let value = v8::String::new(tc, name).unwrap().into();
+                                names.set_index(tc, i as u32, value);
+                            }
+                            args[0] = names.into();
+                            args[1] = v8::Integer::new_from_unsigned(tc, count as u32).into();
+                        }
+                    }
+                    return Some((receive, args));
+                }
+                let (id, text, cursor) = io.text.front_mut()?;
+                let receive = v8::Local::new(tc, &io.pending.get(id)?.receive);
+                let mut end = (*cursor + CHUNK_BYTES).min(text.text.len());
+                while !text.text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let chunk = v8::String::new(tc, &text.text[*cursor..end]).unwrap().into();
+                *cursor = end;
+                let (null, shape) = (v8::null(tc).into(), text.bom as i32 | ((text.crlf as i32) << 1));
+                let flags = if end == text.text.len() {
+                    io.pending.remove(id);
+                    io.text.pop_front();
+                    v8::Integer::new(tc, shape).into()
+                } else {
+                    null
+                };
+                return Some((receive, [chunk, flags, null]));
+            }
+        });
+        let Some((receive, args)) = next else { break };
         let recv = v8::undefined(tc).into();
-        let value = match text.as_deref().and_then(|text| v8::String::new(tc, text)) {
-            Some(text) => text.into(),
-            None => v8::null(tc).into(),
-        };
-        receive.call(tc, recv, &[value]);
+        receive.call(tc, recv, &args);
         tc.perform_microtask_checkpoint();
     }
 }
 
 #[cfg(test)]
-mod preview_tests {
+mod file_io_tests {
     use super::*;
 
     #[test]
@@ -425,6 +720,76 @@ mod preview_tests {
             .unwrap();
         assert_eq!(read_preview_handle(opened), None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn offloaded_visit_preserves_file_shape_and_complete_utf8() {
+        let path = std::env::temp_dir().join(format!("edwin-offloaded-visit-{}", std::process::id()));
+        let (reply, completion) = mpsc::channel();
+        let worker = file_worker("edwin-test-read", reply).unwrap();
+        let read = || {
+            worker.send(FileRequest {
+                id: 1,
+                work: FileWork::Visit(path.clone()),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }).unwrap();
+            let (id, event) = completion.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(id, 1);
+            let FileReply::Visit(result) = event else { panic!("expected a visit result") };
+            result
+        };
+        let text = "text 😸\r\n".repeat(256 * 1024);
+        std::fs::write(&path, format!("\u{feff}{text}")).unwrap();
+        let visit = read().unwrap().unwrap();
+        assert!(visit.bom && visit.crlf);
+        assert_eq!(visit.text, text.replace("\r\n", "\n"));
+        std::fs::write(&path, "\u{feff}mixed\r\nnewlines\nlast\r").unwrap();
+        let visit = read().unwrap().unwrap();
+        assert!(visit.bom && !visit.crlf);
+        assert_eq!(visit.text, "mixed\r\nnewlines\nlast\r");
+        std::fs::write(&path, b"\xff").unwrap();
+        assert_eq!(read().err().as_deref(), Some("not UTF-8 text"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(read().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inventory_reuses_unchanged_directories_and_refreshes_one_changed_directory() {
+        use std::fs::{File, create_dir_all, remove_dir_all, write};
+        use std::os::unix::fs::symlink;
+        use std::time::SystemTime;
+
+        let root = std::env::temp_dir().join(format!("edwin-incremental-inventory-{}", std::process::id()));
+        let changed = root.join("a");
+        let stable = root.join("b");
+        create_dir_all(&changed).unwrap();
+        create_dir_all(&stable).unwrap();
+        write(changed.join("first.txt"), "").unwrap();
+        write(stable.join("stable.txt"), "").unwrap();
+        write(stable.join(".hide"), "").unwrap();
+        symlink(&stable, root.join("same-directory")).unwrap();
+        symlink(stable.join("stable.txt"), root.join("file-link")).unwrap();
+        let mut inventory = Inventory::default();
+        let cancelled = AtomicBool::new(false);
+        let prefix = format!("{}/", root.display());
+        let scan = |inventory: &mut Inventory| {
+            let mut files = Vec::new();
+            inventory.scan(root.clone(), false, &cancelled, |batch, count| {
+                files.extend(batch.into_iter().map(|path| path.strip_prefix(prefix.as_str()).unwrap().to_owned()));
+                assert_eq!(files.len(), count);
+                true
+            });
+            files
+        };
+        assert_eq!(scan(&mut inventory), ["file-link", "a/first.txt", "b/stable.txt"]);
+        let stable_checked = inventory.dirs[&stable].checked;
+        write(changed.join("new.txt"), "").unwrap();
+        // Force a different stamp even on mounts whose mtime resolution is coarse.
+        File::open(&changed).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(scan(&mut inventory), ["file-link", "a/first.txt", "a/new.txt", "b/stable.txt"]);
+        assert_eq!(inventory.dirs[&stable].checked, stable_checked);
+        remove_dir_all(root).unwrap();
     }
 }
 
@@ -1041,7 +1406,7 @@ macro_rules! natives {
         $m!(
             "load" load, "args" args, "print" print, "eprint" eprint, "env" env, "cwd" cwd, "now" now,
             "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat, "realpath" realpath, "readDir" read_dir,
-            "previewFile" preview_file,
+            "previewFile" preview_file, "visitFile" visit_file, "inventoryFiles" inventory_files, "cancelFileIo" cancel_file_io,
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree, "removeDir" remove_dir, "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,

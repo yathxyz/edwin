@@ -66,11 +66,6 @@ globalThis.__native = {
   signal(name) { if (handlers.signal) try { handlers.signal(name); } catch (e) { report(e); } },
   sock(id, line) { if (handlers.sock) try { handlers.sock(id, line); } catch (e) { report(e); } },
   gui(json) { if (handlers.gui) try { handlers.gui(json); } catch (e) { report(e); } },
-  previewFile(path) {
-    const { promise, resolve } = Promise.withResolvers<string | null>();
-    N.previewFile(path, resolve);
-    return promise;
-  },
 };
 
 /* ---------- console: a log file ---------- */
