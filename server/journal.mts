@@ -8,6 +8,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { writeAtomic, sha256 } from './files.mts';
 import type { By, Op, Undo } from './proto.mts';
+import type { HistoryStamp } from './buffer-history.mts';
 
 export const FORMAT = 1;
 export const GROUP_COMMIT_MS = 2;
@@ -15,7 +16,7 @@ export const COMPACT_BYTES = 4 * 1024 * 1024;
 export const COMPACT_LINES = 20000;
 
 /* ---------- the journal format (R8.1) ---------- */
-export interface JournalHeader { t: 'hdr'; format?: number; jid: string; id: string; name: string; file: string | null; mode: string; base: { ver: number; sha256: string } }
+export interface JournalHeader { t: 'hdr'; format?: number; jid: string; id: string; name: string; file: string | null; mode: string; base: { ver: number; sha256: string } & Partial<HistoryStamp> }
 /* One sequenced batch. */
 export interface BatchLine { t: 'b'; ver: number; cid: string | null; seq: number | null; by: By; ops: Op[]; undo?: Undo; at: number }
 /* A rename of the buffer (R6.1). */
@@ -44,6 +45,8 @@ export class Journal {
   declare syncing: Promise<void> | null;
   declare closed: boolean;
   declare failed: Error | undefined;
+  private compactBytes = COMPACT_BYTES;
+  private compactLines = COMPACT_LINES;
   constructor(file: string) { this.file = file; this.fd = null; this.pending = []; this.timer = null; this.lines = 0; this.bytes = 0; this.syncing = null; this.closed = false; }
   open(): this {
     if (this.fd === null) {
@@ -58,6 +61,9 @@ export class Journal {
     writeAtomic(file, lines);
     const j = new Journal(file).open();
     j.lines = 1 + batches.length;
+    // The retained edit window alone can exceed the trigger. Leave room for growth after each rewrite.
+    if (j.bytes >= COMPACT_BYTES) j.compactBytes += j.bytes;
+    if (j.lines >= COMPACT_LINES) j.compactLines += j.lines;
     return j;
   }
   /* Append OBJ as a line; resolves once it is on disk (fdatasync). Rejects on a write error (ENOSPC), in
@@ -105,7 +111,7 @@ export class Journal {
   /* Flush now and wait (shutdown). */
   async drain(): Promise<void> { if (this.timer) { clearTimeout(this.timer); this.timer = null; } await this.flush(); }
   close(): void { if (this.fd !== null) { try { fs.closeSync(this.fd); } catch (e) { /* closed */ } this.fd = null; } this.closed = true; }
-  needsCompaction(): boolean { return this.bytes > COMPACT_BYTES || this.lines > COMPACT_LINES; }
+  needsCompaction(): boolean { return this.bytes > this.compactBytes || this.lines > this.compactLines; }
 }
 
 /* Read a journal: {header, batches, mv, anchors, torn, count, whole, unterminated}. `anchors` is the last anchors line ({t: 'a', ver, anchors},
@@ -149,8 +155,9 @@ export function healTail(file: string, { torn, whole, unterminated }: Pick<Journ
 }
 
 /* The header line of R8.1. */
-export interface HeaderFields { jid: string; id: string; name: string; file: string | null; mode: string; baseVer: number; baseText: string }
-export const header = ({ jid, id, name, file, mode, baseVer, baseText }: HeaderFields): JournalHeader => ({ t: 'hdr', format: FORMAT, jid, id, name, file, mode, base: { ver: baseVer, sha256: sha256(baseText) } });
+export interface HeaderFields { jid: string; id: string; name: string; file: string | null; mode: string; baseVer: number; baseText: string; stamp: HistoryStamp }
+export const header = ({ jid, id, name, file, mode, baseVer, baseText, stamp }: HeaderFields): JournalHeader =>
+  ({ t: 'hdr', format: FORMAT, jid, id, name, file, mode, base: { ver: baseVer, sha256: sha256(baseText), at: stamp.at, by: stamp.by } });
 
 /* ---------- the index (R8.1) ---------- */
 /* The buffers by jid, and the moved records of renames (R6.1, §7: old id → {to, at, dir}). The moved records live

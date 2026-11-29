@@ -10,6 +10,7 @@ import { PathError, expandHome, under, underConfigured, windowsEntry, windowsOpe
 import { readText, saveAtomic, writeAtomic, fsyncDir, sha256, diskState, FileError, BIG } from './files.mts';
 import { Journal, readJournal, healTail, header as journalHeader, Index, randomId, jidPath, SNAP_NEW } from './journal.mts';
 import { Sequencer } from './sequencer.mts';
+import { BufferHistory } from './buffer-history.mts';
 import { Watcher, diffOps, merge3 } from './watch.mts';
 import { restore as restoreAnchors, record as anchorsRecord, publicAnchors } from './anchors.mts';
 import { ensureNoteDir } from './notes.mts';
@@ -19,7 +20,7 @@ import type { Client } from './session.mts';
 import type { Hold } from './threads.mts';
 import type { By, Meta, Op, Undo } from './proto.mts';
 import type { DiskState, Eol, TextFile } from './files.mts';
-import type { IndexEntry, MovedRecord } from './journal.mts';
+import type { IndexEntry, JournalLine, MovedRecord } from './journal.mts';
 import type { Anchor } from './anchors.mts';
 
 const require = createRequire(import.meta.url);
@@ -66,7 +67,7 @@ export function realEntry(p: string): string {
 
 /* An undo tag (R6.19): the group, and for an undo batch the group it undoes (of) and that group's writer (ofCid). */
 export interface UndoTag extends Undo { ofCid?: string | null }
-/* One sequenced batch in sb.hist (sequencer.mts); anchorsBefore, recipients and pending live until it is committed. */
+/* One sequenced batch in sb.history (sequencer.mts); anchorsBefore, recipients and pending live until it is committed. */
 export interface HistEntry {
   ver: number; cid: string | null; seq: number | null; by: By; ops: Op[]; undo?: UndoTag; at: number; len: number; bytes: number;
   anchorsBefore?: Anchor[]; recipients?: Client[]; pending?: Promise<void>;
@@ -82,7 +83,7 @@ export interface SBufInit { id: string; jid: string; name: string; file: string 
 /* One shared buffer as edwind keeps it (§6.2). */
 export class SBuf {
   declare owner: Buffers; declare id: string; declare jid: string; declare name: string; declare file: string | null; declare ed: EdBuffer;
-  declare ver: number; declare hist: HistEntry[]; declare histBytes: number; declare seqIndex: Map<string, Map<number, number>>;
+  declare ver: number; declare history: BufferHistory; declare seqIndex: Map<string, Map<number, number>>;
   declare savedText: string; declare savedHash: string | null; declare savedVer: number;
   declare eol: Eol; declare readOnly: string | false; declare diskChanged: DiskChange; declare disk: DiskState | null; declare big: boolean;
   declare clients: Set<Client>; declare journal: Journal | null; declare autosave: NodeJS.Timeout | null; declare lastOpen: number;
@@ -92,7 +93,7 @@ export class SBuf {
   declare hold?: Hold | null; declare heldQueue?: (() => void)[] | null;
   constructor(owner: Buffers, { id, jid, name, file, ed }: SBufInit) {
     this.owner = owner; this.id = id; this.jid = jid; this.name = name; this.file = file; this.ed = ed;
-    this.ver = 0; this.hist = []; this.histBytes = 0; this.seqIndex = new Map();
+    this.ver = 0; this.history = new BufferHistory(); this.seqIndex = new Map();
     this.savedText = ''; this.savedHash = sha256(''); this.savedVer = 0;
     this.eol = 'lf'; this.readOnly = false; this.diskChanged = null; this.disk = null; this.big = false;
     this.clients = new Set(); this.journal = null; this.autosave = null; this.lastOpen = Date.now();
@@ -259,12 +260,13 @@ export class Buffers {
       return sb;
     }
     sb.ver = header.base.ver;
+    sb.history.start(sb.ver, base, { at: Number.isSafeInteger(header.base.at) ? header.base.at! : null, by: header.base.by ?? null });
     let bad: string | null = null, applied = 0;
     for (const b of batches) {
       if (b.ver !== sb.ver + 1) { bad = `version ${b.ver} after ${sb.ver}`; break; }
-      try { this.seq.applyBatch(sb, b.ops, b.by || SERVER_BY, { cid: b.cid ?? null, seq: b.seq ?? null, undo: b.undo || null }); }
+      try { this.seq.applyBatch(sb, b.ops, b.by || SERVER_BY, { cid: b.cid ?? null, seq: b.seq ?? null, undo: b.undo || null, replayAt: Number.isSafeInteger(b.at) ? b.at : Date.now() }); }
       catch (err) { bad = `batch ${b.ver}: ${err.message}`; break; }
-      sb.hist[sb.hist.length - 1].at = b.at || Date.now(); applied++;
+      applied++;
     }
     restoreAnchors(sb, anchors, batches.slice(0, applied));
     if (torn) this.log.warn('reload', { buf: id, truncated: 'a torn last journal line was dropped' });
@@ -272,8 +274,9 @@ export class Buffers {
     sb.journal = new Journal(jfile).open();
     sb.journal.lines = count;   // every line on disk, anchors lines too, as appends count them
     if (mvLost) sb.journal.append({ t: 'mv', id: sb.id, file: sb.file, name: sb.name, at: Date.now() }).catch(err => this.log.error('reload', { buf: id, journal: err.code || err.message }));
-    if (bad) { sb.setReadOnly(`journal replay failed: ${bad}`); this.log.error('reload', { buf: id, error: bad }); return sb; }
     sb.lastOpen = e?.lastOpen || Date.now();
+    this.index.set(sb.indexEntry());
+    if (bad) { sb.setReadOnly(`journal replay failed: ${bad}`); this.log.error('reload', { buf: id, error: bad }); return sb; }
     /* The file may have changed while edwind was down. */
     if (file) { this.watcher.add(sb); this.watcher.check(sb); }
     this.log.info('reload', { buf: id, ver: sb.ver, batches: batches.length });
@@ -290,7 +293,7 @@ export class Buffers {
       ed = Ed.getBufferCreate(uniq);
       ed.file = file; ed.mode = Ed.modeFor(file ? path.basename(file) : name);
       Ed.withOrigin('disk', () => { ed.text = text; });
-      ed.pt = 0; ed.modified = false; ed.undo = []; ed.redo = [];
+      ed.pt = 0; ed.modified = false; Ed.clearUndo(ed);
     }
     const sb = new SBuf(this, { id, jid, name: ed.name, file, ed });
     sb.eol = eol; sb.special = special;
@@ -303,8 +306,10 @@ export class Buffers {
   /* A fresh journal for SB, based on its current text at its current version. */
   startJournal(sb: SBuf): void {
     const jfile = jidPath(this.stateDir, sb.jid, '.jsonl');
-    sb.journal = Journal.create(jfile, journalHeader({ jid: sb.jid, id: sb.id, name: sb.name, file: sb.file, mode: sb.ed.mode, baseVer: sb.ver, baseText: sb.text }), []);
-    writeAtomic(jidPath(this.stateDir, sb.jid, '.snap'), sb.text);
+    const text = sb.text, stamp = { at: Date.now(), by: null };
+    sb.journal = Journal.create(jfile, journalHeader({ jid: sb.jid, id: sb.id, name: sb.name, file: sb.file, mode: sb.ed.mode, baseVer: sb.ver, baseText: text, stamp }), []);
+    writeAtomic(jidPath(this.stateDir, sb.jid, '.snap'), text);
+    sb.history.start(sb.ver, text, stamp);
     this.writeSaved(sb);
     this.index.set(sb.indexEntry());
   }
@@ -377,7 +382,7 @@ export class Buffers {
     const sb = r as SBuf;
     /* A resume can send a replay ack. Wait for the newest batch before publishing the buffer;
        on failure the sequencer rolls the group back before this continuation runs. */
-    for (let pending; (pending = sb.hist.at(-1)?.pending);) {
+    for (let pending; (pending = sb.history.entries.get(sb.ver)?.pending);) {
       try { await pending; } catch { /* rolled back */ }
       if (client.closed) return;
       if (!this.byJid.has(sb.jid)) throw new ProtoError('no_buffer', `no buffer ${JSON.stringify(msg.buf)}`);
@@ -606,20 +611,24 @@ export class Buffers {
 
   /* ---------- journal compaction (R8.5) ---------- */
   async compact(sb: SBuf): Promise<void> {
-    if (!sb.journal || sb.big) return;
-    await sb.journal.drain();
-    const text = sb.text;
-    /* Snapshot at the version where the retained history begins, so dedup and undo survive a restart. */
-    const baseVer = sb.hist.length ? sb.hist[0].ver - 1 : sb.ver;
-    const baseText = sb.hist.length ? OT.textBefore(text, sb.hist) : text;
+    const journal = sb.journal;
+    if (!journal || sb.big || !sb.history.available) return;
+    do {
+      await journal.drain();
+      if (sb.journal !== journal || this.byJid.get(sb.jid) !== sb) return;
+    } while (sb.history.entries.get(sb.ver)?.pending);
+    /* The oldest retained version advances as durable batches age out; no reverse replay here. */
+    const base = sb.history.oldest, baseText = sb.history.baseText()!;
     /* The new snapshot goes beside the old one (SNAP_NEW) until the new journal is in place, so a kill at any step
        leaves a journal whose base one of the two matches; reloadOne and --check try both. */
     const snap = jidPath(this.stateDir, sb.jid, '.snap'), next = jidPath(this.stateDir, sb.jid, SNAP_NEW);
     writeAtomic(next, baseText);
     crashPoint('kill-compact-snap');
-    sb.journal.close();
-    sb.journal = Journal.create(sb.journal.file, journalHeader({ jid: sb.jid, id: sb.id, name: sb.name, file: sb.file, mode: sb.ed.mode, baseVer, baseText }),
-      [...sb.hist.map(b => ({ t: 'b' as const, ver: b.ver, cid: b.cid, seq: b.seq, by: b.by, ops: b.ops, undo: b.undo, at: b.at })), ...(sb.anchors.length ? [anchorsRecord(sb)] : [])]);
+    journal.close();
+    const lines: JournalLine[] = Array.from(sb.history.entries.values(), b =>
+      ({ t: 'b' as const, ver: b.ver, cid: b.cid, seq: b.seq, by: b.by, ops: b.ops, undo: b.undo, at: b.at }));
+    if (sb.anchors.length) lines.push(anchorsRecord(sb));
+    sb.journal = Journal.create(journal.file, journalHeader({ jid: sb.jid, id: sb.id, name: sb.name, file: sb.file, mode: sb.ed.mode, baseVer: base.ver, baseText, stamp: base }), lines);
     crashPoint('kill-compact-journal');
     promoteSnap(next, snap, this.log, sb.id);
     this.index.set(sb.indexEntry());
@@ -652,10 +661,15 @@ export class Buffers {
   /* ---------- undo (R6.19–R6.21) ---------- */
   /* Undo the newest group of SB matching PICK(batch); returns {ver, partial} or null. */
   async undoWhere(sb: SBuf, pick: (b: HistEntry) => unknown, by: By, { cid = null, seq = null }: { cid?: string | null; seq?: number | null } = {}): Promise<UndoResult | null> {
-    const undone = new Set(sb.hist.filter(b => b.undo && b.undo.of !== undefined).map(b => `${b.undo!.ofCid || b.cid}:${b.undo!.of}`));
-    const groups = sb.hist.filter(b => b.undo && b.undo.of === undefined && pick(b) && !undone.has(`${b.cid}:${b.undo.g}`));
-    if (!groups.length) return null;
-    const g = groups[groups.length - 1];
+    const entries = sb.history.entries;
+    const undone = new Set<string>();
+    for (const b of entries.values()) if (b.undo?.of !== undefined) undone.add(`${b.undo.ofCid || b.cid}:${b.undo.of}`);
+    let g: HistEntry | undefined;
+    for (let ver = sb.ver; ver > sb.history.oldest.ver; ver--) {
+      const b = entries.get(ver)!;
+      if (b.undo && b.undo.of === undefined && pick(b) && !undone.has(`${b.cid}:${b.undo.g}`)) { g = b; break; }
+    }
+    if (!g) return null;
     const r = this.seq.undoOps(sb, { cid: g.cid, g: g.undo!.g });
     if (!r) return null;
     /* The undo batch names the group and its writer (undo.ofCid), so the pair cancels in later undo

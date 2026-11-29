@@ -18,6 +18,7 @@ const OT = require('../src/ot.ts');
 
 /* History retention (R7.17). */
 export const HIST_MIN_BATCHES = 10000;
+export const HIST_MAX_BATCHES = 100000;
 export const HIST_MIN_MS = 24 * 3600 * 1000;
 export const HIST_MAX_BYTES = 32 * 1024 * 1024;
 /* Every HASH_EVERY versions ack and edits carry the text hash (R7.14). */
@@ -30,7 +31,7 @@ export const hashDue = (ver: number, len: number): boolean => ver % (HASH_EVERY 
 
 /* An edit as the session checked it (R7.11). */
 export interface EditRequest { base: number; seq: number; ops: Op[]; undo: Undo | undefined }
-export interface BatchOpts { cid?: string | null; seq?: number | null; undo?: UndoTag | null }
+export interface BatchOpts { cid?: string | null; seq?: number | null; undo?: UndoTag | null; replayAt?: number }
 /* An undo group (R6.19). */
 export interface UndoGroup { cid: string | null; g: string | number }
 
@@ -44,26 +45,21 @@ export class Sequencer {
   declare flushHold: ((sb: SBuf) => void) | undefined;
   constructor(Ed: Ed, log: Log) { this.Ed = Ed; this.log = log; }
 
-  /* The length of the text at version VER of SB, from its history. */
-  lenAt(sb: SBuf, ver: number): number {
-    const b = sb.hist.find(x => x.ver === ver + 1);
-    return b ? b.len : sb.ed.rope.length;
-  }
-  /* Is BASE still inside the retained history? */
-  inHistory(sb: SBuf, base: number): boolean { return base === sb.ver || (sb.hist.length > 0 && base >= sb.hist[0].ver - 1); }
+  inHistory(sb: SBuf, base: number): boolean { return base >= sb.history.oldest.ver && base <= sb.ver; }
 
   /* Rebase OPS made against version BASE to the current text and check them: the ops as they apply now.
      Throws ProtoError stale_base or bad_edit. */
   rebase(sb: SBuf, ops: Op[], base: number): Op[] {
     if (base > sb.ver) throw new ProtoError('bad_request', `base ${base} is ahead of the buffer (version ${sb.ver})`);
     if (!this.inHistory(sb, base)) throw new ProtoError('stale_base', `base ${base} is older than the retained history`);
-    const later = sb.hist.filter(b => b.ver > base);
+    const later: HistEntry[] = [];
+    for (let v = base + 1; v <= sb.ver; v++) later.push(sb.history.entries.get(v)!);
     let applied: Op[];
     try {
       /* The ops are checked against the text the client saw (R7.7, R7.8); a rebase alone would silently
          take the deleted text from the current buffer. */
       OT.check(later.length ? OT.textBefore(sb.ed.rope.toString(), later) : sb.ed.rope, ops);
-      const op = later.length ? OT.rebase(ops, this.lenAt(sb, base), later) : OT.fromOps(ops, sb.ed.rope.length);
+      const op = later.length ? OT.rebase(ops, later[0].len, later) : OT.fromOps(ops, sb.ed.rope.length);
       applied = OT.toOps(op, sb.ed.rope);
     } catch (e) { throw new ProtoError('bad_edit', e.message); }
     return applied;
@@ -72,7 +68,7 @@ export class Sequencer {
   /* Check and apply OPS (already against the current text) to SB as one sequenced batch by BY.
      Returns the history entry. Throws ProtoError bad_edit with nothing applied (every op is checked
      against the text before the rope changes). */
-  applyBatch(sb: SBuf, ops: Op[], by: By, { cid = null, seq = null, undo = null }: BatchOpts = {}): HistEntry {
+  applyBatch(sb: SBuf, ops: Op[], by: By, { cid = null, seq = null, undo = null, replayAt }: BatchOpts = {}): HistEntry {
     const Ed = this.Ed;
     /* A thread holding SB (R4.41) has its pending edits sequenced first, so the history stays in rope order. */
     if (sb.hold && this.flushHold) this.flushHold(sb);
@@ -87,16 +83,16 @@ export class Sequencer {
       finally { Ed.E.inhibitRO = save; }
     });
     sb.ver++;
-    const entry: HistEntry = { ver: sb.ver, cid, seq, by, ops, undo: undo || undefined, at: Date.now(), len, bytes: JSON.stringify(ops).length };
+    const entry: HistEntry = { ver: sb.ver, cid, seq, by, ops, undo: undo || undefined, at: replayAt ?? Date.now(), len, bytes: JSON.stringify(ops).length };
     /* The shared anchors follow the batch (R9.12); the copy lets a failed journal line roll them back. */
     if (anchorsBefore) { entry.anchorsBefore = anchorsBefore; anchorsAfterOps(sb, ops, by); }
     /* The clients attached now get this batch as edits once it is journaled; one that opens in between gets
        it from the replay instead (open{since} reads the history), so nobody sees it twice. */
-    entry.recipients = [...sb.clients];
-    sb.hist.push(entry); sb.histBytes += entry.bytes;
+    if (replayAt === undefined) entry.recipients = [...sb.clients];
+    sb.history.push(entry, sb.ed.rope);
     if (cid !== null && seq !== null) { let m = sb.seqIndex.get(cid); if (!m) { m = new Map(); sb.seqIndex.set(cid, m); } m.set(seq, sb.ver); }
-    this.trim(sb);
-    sb.touched();
+    if (replayAt === undefined) sb.touched();
+    else this.trim(sb);
     return entry;
   }
 
@@ -115,8 +111,7 @@ export class Sequencer {
     const entry: HistEntry = { ver: sb.ver, cid: by.cid || null, seq: null, by, ops, undo: { g: 'thread-' + sb.ver + '-' + randomId(4) }, at: Date.now(), len, bytes: JSON.stringify(ops).length };
     if (anchorsBefore) { entry.anchorsBefore = anchorsBefore; anchorsAfterOps(sb, ops, by); }
     entry.recipients = [...sb.clients];
-    sb.hist.push(entry); sb.histBytes += entry.bytes;
-    this.trim(sb);
+    sb.history.push(entry, sb.ed.rope);
     sb.touched();
     return entry;
   }
@@ -124,12 +119,17 @@ export class Sequencer {
   async waitHeld(sb: SBuf): Promise<void> { while (sb.hold) await new Promise<void>(r => { (sb.heldQueue || (sb.heldQueue = [])).push(r); }); }
   drainHeld(sb: SBuf): void { const q = sb.heldQueue; if (!q) return; sb.heldQueue = null; for (const r of q) r(); }
 
-  /* Drop history past the retention rule (R7.17). */
+  /* Drop only durable batches, preserving a version and its text at the retained base (R7.17). */
   trim(sb: SBuf): void {
-    const now = Date.now();
-    while (sb.hist.length && (sb.histBytes > HIST_MAX_BYTES || (sb.hist.length > HIST_MIN_BATCHES && now - sb.hist[0].at > HIST_MIN_MS))) {
-      const b = sb.hist.shift()!; sb.histBytes -= b.bytes;
-      if (b.cid !== null) { const m = sb.seqIndex.get(b.cid); if (m) { m.delete(b.seq as number); if (!m.size) sb.seqIndex.delete(b.cid); } }
+    const now = Date.now(), h = sb.history;
+    for (let b; (b = h.entries.get(h.oldest.ver + 1));) {
+      if (h.entries.size <= HIST_MAX_BATCHES && h.bytes <= HIST_MAX_BYTES &&
+          (h.entries.size <= HIST_MIN_BATCHES || now - b.at <= HIST_MIN_MS)) break;
+      h.drop(b);
+      if (b.cid !== null && b.seq !== null) {
+        const m = sb.seqIndex.get(b.cid);
+        if (m) { m.delete(b.seq); if (!m.size) sb.seqIndex.delete(b.cid); }
+      }
     }
   }
 
@@ -141,7 +141,7 @@ export class Sequencer {
     const known = sb.seqIndex.get(client.cid!);
     if (known && known.has(seq)) { // a resend: the original ack, once the batch is on disk (R7.15, R8.3)
       const ver = known.get(seq)!;
-      const entry = sb.hist.find(b => b.ver === ver);
+      const entry = sb.history.entries.get(ver);
       if (entry && entry.pending) { try { await entry.pending; } catch (e) { /* reported below */ } }
       if (!sb.seqIndex.get(client.cid!) || !sb.seqIndex.get(client.cid!)!.has(seq)) throw new ProtoError('read_only', typeof sb.readOnly === 'string' ? sb.readOnly : 'the batch was not journaled', { buf: sb.id, seq });
       client.send({ t: 'ack', buf: sb.id, seq, ver });
@@ -158,13 +158,13 @@ export class Sequencer {
      its (cid, seq) forgotten, the version stepped back. Nothing has been sent about it yet. */
   rollback(sb: SBuf, entry: HistEntry): void {
     const Ed = this.Ed;
-    if (sb.hist[sb.hist.length - 1] !== entry) throw new Error('rollback of a batch that is not the newest');
+    if (sb.history.entries.get(sb.ver) !== entry) throw new Error('rollback of a batch that is not the newest');
     Ed.withOrigin('server', () => {
       const save = Ed.E.inhibitRO; Ed.E.inhibitRO = true;
       try { for (const [pos, del, ins] of OT.invert(entry.ops)) Ed.editText(sb.ed, pos, del.length, ins); }
       finally { Ed.E.inhibitRO = save; }
     });
-    sb.hist.pop(); sb.histBytes -= entry.bytes; sb.ver--;
+    sb.history.rollback(entry); sb.ver--;
     if (entry.cid !== null && entry.seq !== null) { const m = sb.seqIndex.get(entry.cid); if (m) { m.delete(entry.seq); if (!m.size) sb.seqIndex.delete(entry.cid); } }
     if (entry.anchorsBefore) { sb.anchors = entry.anchorsBefore; sb.anchorsDirty = false; delete entry.anchorsBefore; }
     sb.touched();
@@ -174,8 +174,10 @@ export class Sequencer {
      in order, so the first continuation undoes the whole group and the later ones find theirs gone (false).
      Any batch newer than a failed one is unjournaled too: the journal refuses appends after a failure. */
   rollbackThrough(sb: SBuf, entry: HistEntry): boolean {
-    if (!sb.hist.includes(entry)) return false;
-    for (;;) { const last = sb.hist[sb.hist.length - 1]!; this.rollback(sb, last); if (last === entry) return true; }
+    const entries = sb.history.entries;
+    if (entries.get(entry.ver) !== entry) return false;
+    while (sb.ver >= entry.ver) this.rollback(sb, entries.get(sb.ver)!);
+    return true;
   }
 
   /* Journal ENTRY, wait for the sync, then ack SENDER (if any) and send edits to the others. */
@@ -194,8 +196,9 @@ export class Sequencer {
         sb.setReadOnly(`journal write failed: ${e.code || e.message}`);
         throw new ProtoError('read_only', `journal write failed: ${e.code || e.message}`, { buf: sb.id, seq: entry.seq });
       }
+      if (entry.ver === sb.ver) this.trim(sb);
       if (sb.journal.needsCompaction()) sb.owner.compactSoon(sb);
-    }
+    } else if (entry.ver === sb.ver) this.trim(sb);
     delete entry.anchorsBefore;
     if (sender) sender.send(h === undefined ? { t: 'ack', buf: sb.id, seq: entry.seq, ver: entry.ver } : { t: 'ack', buf: sb.id, seq: entry.seq, ver: entry.ver, h });
     const edits: EditsMsg = { t: 'edits', buf: sb.id, ver: entry.ver, ops: entry.ops, by: entry.by };
@@ -206,8 +209,8 @@ export class Sequencer {
 
   /* Replay for open{since}: own batches as ack, others as edits (R7.16). */
   replay(client: Client, sb: SBuf, since: number): void {
-    for (const b of sb.hist) {
-      if (b.ver <= since) continue;
+    for (let ver = since + 1; ver <= sb.ver; ver++) {
+      const b = sb.history.entries.get(ver)!;
       const h = b.ver === sb.ver && hashDue(b.ver, sb.ed.rope.length) ? OT.hash(sb.ed.rope) : undefined;
       if (b.cid === client.cid) client.send(h === undefined ? { t: 'ack', buf: sb.id, seq: b.seq, ver: b.ver } : { t: 'ack', buf: sb.id, seq: b.seq, ver: b.ver, h });
       else client.sendBulkish(h === undefined ? { t: 'edits', buf: sb.id, ver: b.ver, ops: b.ops, by: b.by } : { t: 'edits', buf: sb.id, ver: b.ver, ops: b.ops, by: b.by, h });
@@ -217,9 +220,16 @@ export class Sequencer {
   /* The ops that undo GROUP ({cid, g}) of SB through its retained history (R6.19): {ops, partial}, or
      null when the group is not in the retained history. */
   undoOps(sb: SBuf, group: UndoGroup): { ops: Op[]; partial: boolean } | null {
-    const first = sb.hist.findIndex(b => b.cid === group.cid && b.undo && b.undo.g === group.g);
-    if (first < 0) return null;
-    const history = sb.hist.slice(first).map(b => ({ ver: b.ver, ops: b.ops, cid: b.cid, undo: b.undo || { g: 'v' + b.ver } }));
+    let first: number | undefined;
+    for (const b of sb.history.entries.values()) {
+      if (b.cid === group.cid && b.undo?.g === group.g) { first = b.ver; break; }
+    }
+    if (first === undefined) return null;
+    const history = [];
+    for (let ver = first; ver <= sb.ver; ver++) {
+      const b = sb.history.entries.get(ver)!;
+      history.push({ ver, ops: b.ops, cid: b.cid, undo: b.undo || { g: 'v' + ver } });
+    }
     const r = OT.undoOps(group, history, sb.ed.rope.toString());
     return { ops: OT.toOps(r.op, sb.ed.rope), partial: r.partial };
   }
