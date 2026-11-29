@@ -418,6 +418,9 @@ signal.signal(signal.SIGTERM, interrupted)
 
 def main():
     if op == 'read':
+        limit = args[0] if args else None
+        if args and (len(args) != 1 or type(limit) is not int or not 0 < limit <= 16 * 1024 * 1024):
+            raise ValueError('Invalid layout read limit')
         with locate(path) as target:
             try:
                 f = target.regular()
@@ -426,9 +429,22 @@ def main():
                 return
             with f:
                 st = os.fstat(f.fileno())
+                if limit is not None and st.st_size > limit:
+                    raise ValueError('Remote file exceeds the layout read limit')
                 before = target.token(st)
                 reply(dict(token=before, size=st.st_size))
-                shutil.copyfileobj(f, sys.stdout.buffer, 65536)
+                if limit is None:
+                    shutil.copyfileobj(f, sys.stdout.buffer, 65536)
+                else:
+                    remaining = st.st_size
+                    while remaining:
+                        chunk = f.read(min(remaining, 65536))
+                        if not chunk:
+                            raise ValueError('Remote file changed while being read; try again')
+                        sys.stdout.buffer.write(chunk)
+                        remaining -= len(chunk)
+                    if f.read(1):
+                        raise ValueError('Remote file changed while being read; try again')
                 if version(path) != before:
                     raise ValueError('Remote file changed while being read; try again')
     elif op == 'preview':

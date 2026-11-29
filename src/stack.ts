@@ -392,8 +392,8 @@ CMD('project-switch-project', async () => {
   const fs = folders();
   if (!fs.length) signal('user-error', 'No folders among the saved files: name a file folder/name to make one');
   return [await Ed.readMini('Switch to project: ', '', () => ['/', ...fs], { kind: 'project', require: true, annotate: d => (d === '/' ? 'every saved file' : `${Ed.Store.list().filter(f => f.startsWith(d)).length} files`) })];
-}, 'DIR', 'Make a top-level folder of the saved files the project (/ for all of them), then find a file in it (SPC p p).', async ([d]: SchemeValue[]) => {
-  L.set('project-root', d === '/' ? false : str(d));
+}, 'DIR', 'Switch to a project (/ for all files), opening a file picker unless its project tab already exists (SPC p p).', async ([d]: SchemeValue[]) => {
+  if (Ed.tabs.switchProject(d === '/' ? null : str(d))) return false;
   await Ed.callInteractively(intern('project-find-file'));
   return false;
 });

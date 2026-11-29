@@ -108,6 +108,15 @@ pub fn same_dir(p: &str) -> bool {
     }
 }
 
+pub fn open_for_regular_read(p: &str) -> std::io::Result<std::fs::File> {
+    // Even a path checked by the caller can become a FIFO before open. Never wait for its writer.
+    // The caller checks the opened descriptor before reading it.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+        .open(p)
+}
+
 pub fn append_file(p: &str, text: &[u8]) -> std::io::Result<()> {
     std::fs::OpenOptions::new()
         .append(true)

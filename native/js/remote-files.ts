@@ -118,6 +118,8 @@ function request<T>(name: string, op: string, args: unknown[] = [], input: numbe
       }
       const h = envelope[2] as ReadHeader;
       if (!h || !validToken(h.token) || !Number.isSafeInteger(h.size) || h.size < 0 || bytes !== h.size || (h.token === null && bytes !== 0)) return invalid();
+      if (typeof args[0] === 'number' && bytes > args[0])
+        return signal('file-error', 'Remote file exceeds the layout read limit');
       const data = await decodeRead(chunks, i, name, () => cancelled);
       return { meta, data };
     }
@@ -170,9 +172,9 @@ async function decodeRead(chunks: string[], start: number, name: string, cancell
   rope.append(carry);
   return { rope, bom, crlf };
 }
-async function read(name: string) {
-  const { meta, data } = await request<ReadHeader>(name, 'read', [], null, `Reading ${printable(name)}`);
-  return { ...data!, token: meta.token };
+async function read(name: string, maxBytes?: number) {
+  const { meta, data } = await request<ReadHeader>(name, 'read', maxBytes === undefined ? [] : [maxBytes], null, `Reading ${printable(name)}`);
+  return { ...data!, token: meta.token, bytes: meta.size };
 }
 
 /* Capture one revision without flattening its rope. Each native encode call is at most 64K UTF-16
@@ -216,20 +218,27 @@ function use(b: EdBuffer, name: string, v: { token: Version; bom: boolean; crlf:
   states.set(b, s);
   return s;
 }
-async function visit(name: string): Promise<EdBuffer> {
+async function open(name: string, display: boolean, maxBytes?: number) {
   const w = E.sel;
   const existing = E.buffers.find(b => b.file === name && states.has(b));
-  if (existing) { Ed.setWindowBuffer(existing); H.visited?.(existing, name, false); return existing; }
-  const r = await read(name), label = printable(address(name).path.split('/').pop() || name);
+  if (existing) {
+    if (display) Ed.setWindowBuffer(existing);
+    H.visited?.(existing, name, false);
+    return { buffer: existing, bytes: 0 };
+  }
+  if (maxBytes === 0) return signal('file-error', 'layout file read budget exhausted');
+  const r = await read(name, maxBytes);
+  if (maxBytes !== undefined && r.token === null) return { buffer: null, bytes: 0 };
+  const label = printable(address(name).path.split('/').pop() || name);
   const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
   Ed.resetLocalText(b, r.rope); b.pt = 0; b.file = name; b.mode = Ed.modeFor(name); b.modified = false;
   use(b, name, r);
   H.visited?.(b, name, true);
-  if (!w || Ed.windowList().includes(w)) Ed.setWindowBuffer(b, w);
-  if (r.token === null) Ed.message('(New remote file)');
+  if (display && (!w || Ed.windowList().includes(w))) Ed.setWindowBuffer(b, w);
+  if (display && r.token === null) Ed.message('(New remote file)');
   const prev = E.current; E.current = b;
   try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = prev; }
-  return b;
+  return { buffer: b, bytes: r.bytes };
 }
 
 L.defvar('make-backup-files', true, 'Make a ~ backup on the first save of an existing SSH file in a visit.');
@@ -338,7 +347,9 @@ function sameHost(src: string, dst: string) {
 }
 function transfer(op: string, src: string, dst: string) { return describe(src, op, [sameHost(src, dst)]); }
 const fs: EdRemoteFiles = {
-  isPath, parent, visit, save, revert,
+  isPath, parent, save, revert,
+  async visit(name, display = true) { return (await open(name, display)).buffer!; },
+  openForLayout: (name, maxBytes) => open(name, false, maxBytes),
   async list(dir, background, register) {
     if (dir === null) return signal('file-error', 'No SSH directory given');
     const a = address(dir), path = a.path.replace(/\/+$/, '') || '/';

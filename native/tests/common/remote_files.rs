@@ -179,6 +179,70 @@ fn ssh_read_cancels_and_idle_edits_leave_private_recovery() {
 }
 
 #[test]
+fn ssh_layout_asks_before_opening_and_can_cancel_without_replacing_tabs() {
+    let f = Fixture::new("ssh-layout");
+    fs::write(f.file("keep.txt"), "keep this tab\n").unwrap();
+    let name = f.name("fake", "layout.txt");
+    fs::write(f.file("layout.txt"), "remote layout content\n").unwrap();
+    let mut t = f.start(&["repo/keep.txt"]);
+    t.ready().wait_for(0, b"keep this tab");
+    ex(&mut t, &format!("tabnew {name}"), "remote layout content");
+    t.keys(":(layout-save \"remote\")\r");
+    let layouts = f.0.join("state/edwin/layouts");
+    let saved = read(layouts.join("layout-remote.json"));
+    assert!(saved.contains(&name), "{saved}");
+    t.keys(":tabclose\r");
+    ex(&mut t, "(buffer-file-name)", "keep.txt");
+
+    let restore = |t: &mut Pty, name: &str| {
+        t.keys("\x1bxlayout-restore\r");
+        let from = t.out.len();
+        t.keys(&format!("{name}\r"));
+        t.wait_for(from, b"Layout requests");
+    };
+    restore(&mut t, "remote");
+    assert_eq!(f.calls("read ").len(), 1, "preflight must not access SSH");
+    let from = t.out.len();
+    t.keys("no\r");
+    t.wait_for(from, b"Layout not restored");
+    ex(&mut t, "(buffer-file-name)", "keep.txt");
+
+    // Discard the live copy so affirmative restore has to reopen the SSH file.
+    ex(&mut t, "(kill-buffer \"layout.txt\")", "#t");
+    restore(&mut t, "remote");
+    assert_eq!(f.calls("read ").len(), 1, "SSH read started before approval");
+    let from = t.out.len();
+    t.keys("yes\r");
+    t.wait_for(from, b"remote layout content");
+    assert_eq!(f.calls("read ").len(), 2);
+    ex(&mut t, "(buffer-file-name)", "layout.txt");
+
+    let write_variant = |variant: &str, file: &str| {
+        fs::write(layouts.join(format!("layout-{variant}.json")), saved.replace(&name, &f.name("fake", file))).unwrap();
+    };
+    write_variant("large", "large.txt");
+    fs::File::create(f.file("large.txt")).unwrap().set_len(16 * 1024 * 1024 + 1).unwrap();
+    restore(&mut t, "large");
+    let from = t.out.len();
+    t.keys("yes\r");
+    t.wait_for(from, b"large.txt:");
+    ex(&mut t, "(buffer-name)", "large.txt [unavailable]");
+
+    write_variant("slow", "slow.txt");
+    restore(&mut t, "slow");
+    assert!(!f.0.join(".slow-pid").exists());
+    t.keys("yes\r");
+    let marker = f.0.join(".slow-pid");
+    wait_path(&mut t, &marker);
+    let from = t.out.len();
+    t.keys("\x07");
+    t.wait_for(from, b"Quit");
+    wait_for_cancelled_ssh(&mut t, read(marker).parse().unwrap());
+    ex(&mut t, "(buffer-name)", "large.txt [unavailable]");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
 fn ssh_helper_fault_injections() {
     let test = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/remote-helper-test.py");
     let out = std::process::Command::new("python3").arg(test).output().unwrap();

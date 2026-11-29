@@ -1074,8 +1074,8 @@ line-local finds.  With ARG, on when it is positive."
 
 (define (evil--quit-program force code)
   "End the program with exit status CODE, as Vim does on its last window.
-Unless FORCE, refuse while a buffer visiting a file has unsaved changes."
-  (let ((changed (modified-file-buffers)))
+Unless FORCE, refuse while any buffer has unsaved changes."
+  (let ((changed (modified-buffers)))
     (cond ((or force (null? changed)) (kill-emacs code))
           ((memq (current-buffer) changed)
            (user-error "E37: No write since last change (add ! to override)"))
@@ -1089,7 +1089,7 @@ It refuses to drop unsaved changes unless FORCE (:q!)."
   (interactive "<!>")
   (cond ((pair? (cdr (window-list))) (delete-window))
         ((can-kill-emacs?) (evil--quit-program force 0))
-        ((and (or (buffer-file-name) (brain-note-buffer?)) (buffer-modified?) (not force))
+        ((and (buffer-modified?) (not force))
          (user-error "E37: No write since last change (add ! to override)"))
         ((equal? (buffer-name) "*scratch*")
          (message "Edwin lives in this page; close the tab to leave"))
@@ -1148,7 +1148,7 @@ It refuses to drop unsaved changes unless FORCE (:q!)."
                           (lambda () (loop (cdr files) (+ n 1)))))))
 
 (evil-define-command (evil-quit-all force)
-  "End the program (:qa), refusing while files have unsaved changes unless
+  "End the program (:qa), refusing while buffers have unsaved changes unless
 FORCE (:qa!).  In a page, explain that Edwin cannot close it."
   #:no-repeat
   (interactive "<!>")
@@ -1301,6 +1301,11 @@ VISUAL   o swaps ends   I A insert on every line of a block
 INSERT   C-w delete word   C-u delete to indentation   C-r a paste
          C-t C-d shift line   C-o one Normal command
 
+TABS     gt/gT switch tabs; {count}gt selects a tab by number.
+         :tabnew [file]  :tabclose [number]  :tabnext [number]
+         :tabprevious [count]  :tabfirst  :tablast  :tabmove [number]
+         :tabrename [name]  :tabundo
+
 EX       :w [file]  :q[!]  :wq  :x  :e file  :e!  :sav file  :r file
          :b name  :bn  :bp  :bd  :ls  :enew  :wa
          :s/re/new/g  :%s//new/g  :&  :g/re/d  :v/re/d  :g/re/normal A;
@@ -1327,6 +1332,52 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
         (else (user-error "E149: Sorry, no help for ~a" topic))))
 (set-procedure-property! evil-help 'evil-ex-complete 'function)
 
+;;;; Tab pages
+
+(evil-define-command (evil-ex-tab-new file)
+  "Open a tab, optionally visiting FILE (:tabnew, :tabedit)."
+  #:no-repeat
+  (interactive "<f>")
+  (tab-new file))
+(set-procedure-property! evil-ex-tab-new 'evil-ex-complete 'file)
+
+(evil-define-command (evil-ex-tab-close number)
+  "Close tab NUMBER, or the current tab (:tabclose)."
+  #:no-repeat
+  (interactive "<a>")
+  (tab-close number))
+
+(evil-define-command (evil-ex-tab-next number)
+  "Switch to tab NUMBER, or the next tab (:tabnext)."
+  #:no-repeat
+  (interactive "<a>")
+  (evil-tab-next number))
+
+(evil-define-command (evil-ex-tab-previous count)
+  "Switch COUNT tabs backward, defaulting to one (:tabprevious)."
+  #:no-repeat
+  (interactive "<a>")
+  (tab-previous count))
+
+(evil-define-command (evil-ex-tab-move number)
+  "Move the current tab after tab NUMBER, or to the end (:tabmove)."
+  #:no-repeat
+  (interactive "<a>")
+  (evil-tab-move number))
+
+(evil-define-command (evil-ex-tab-rename name)
+  "Rename the current tab; omit NAME to restore its default (:tabrename)."
+  #:no-repeat
+  (interactive "<a>")
+  (tab-rename (or name "")))
+
+(for-each
+ (lambda (command) (set-procedure-property! command 'evil-ex-address 'tab))
+ (list evil-ex-tab-close evil-ex-tab-next evil-ex-tab-move))
+(for-each
+ (lambda (command) (set-procedure-property! command 'evil-ex-address 'none))
+ (list evil-ex-tab-new evil-ex-tab-previous evil-ex-tab-rename))
+
 ;;;; Ex commands
 
 (for-each
@@ -1346,6 +1397,10 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
    ("p[rint]" . evil-ex-print) ("sor[t]" . evil-ex-sort) ("noh[lsearch]" . evil-ex-nohighlight) ("se[t]" . evil-ex-set)
    ("reg[isters]" . evil-ex-registers) ("di[splay]" . evil-ex-registers) ("marks" . evil-ex-marks)
    ("u[ndo]" . evil-undo) ("red[o]" . evil-redo) ("h[elp]" . evil-help)
+   ("tabnew" . evil-ex-tab-new) ("tabe[dit]" . evil-ex-tab-new) ("tabc[lose]" . evil-ex-tab-close)
+   ("tabn[ext]" . evil-ex-tab-next) ("tabp[revious]" . evil-ex-tab-previous) ("tabN[ext]" . evil-ex-tab-previous)
+   ("tabfir[st]" . tab-first) ("tabr[ewind]" . tab-first) ("tabl[ast]" . tab-last)
+   ("tabm[ove]" . evil-ex-tab-move) ("tabrename" . evil-ex-tab-rename) ("tabundo" . tab-undo)
    ("undotree" . undo-tree-visualize) ("history" . buffer-history)
    ("sp[lit]" . evil-window-split-file) ("vs[plit]" . evil-window-vsplit-file) ("new" . evil-window-new)
    ("on[ly]" . evil-window-close-others) ("clo[se]" . delete-window) ("q[uit]" . evil-quit)))
@@ -1427,6 +1482,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "I" 'evil-insert-line     "A" 'evil-append-line
   "o" 'evil-open-below      "O" 'evil-open-above
   "g i" 'evil-insert-resume "R" 'evil-enter-replace-state
+  "g t" 'evil-tab-next      "g T" 'tab-previous
   "d" 'evil-delete          "c" 'evil-change          "y" 'evil-yank
   "x" 'evil-delete-char     "<deletechar>" 'evil-delete-char
   "X" 'evil-delete-backward-char

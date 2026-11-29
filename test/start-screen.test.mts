@@ -133,3 +133,21 @@ test('startup respects user init opt-out and never replaces an already selected 
   await setImmediate();
   assert.equal(calls.length, from, 'a skipped start screen does not query Brain');
 });
+
+test('recent projects open their own tabs and reuse a project tab without reopening the picker', async () => {
+  L.set('project-switch-use-tabs', true);
+  const screen = show(['/w/alpha/deep/first.txt', '/w/beta/last.txt']);
+  const start = E.sel;
+  await key('4');
+  assert.notEqual(E.sel, start);
+  assert.equal(E.mini.prompt, 'Find file in beta/: ');
+  await key('RET');
+  assert.equal(E.current.file, '/w/beta/last.txt');
+  const project = E.sel;
+  L.call('tab-first', []);
+  assert.equal(E.current, screen);
+  await key('4');
+  assert.equal(E.sel, project);
+  assert.equal(E.current.file, '/w/beta/last.txt');
+  assert.equal(E.mini, null);
+});

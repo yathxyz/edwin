@@ -28,6 +28,50 @@ See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revis
 
 Native desktop Edwin can load trusted C and Rust modules at runtime. See [native modules](docs/modules.md).
 
+## Tabs and saved layouts
+
+A tab is a set of split windows with its own selected window, buffer history, and window undo/redo.
+Buffers are shared: closing a tab does not close its buffers or discard edits. The bar at the top
+shows each tab's number and name (the project or selected buffer by default); `*` marks unsaved
+changes. Left click selects a tab, and middle click closes it when the front end reports that button.
+
+| Action | Evil | Emacs |
+| --- | --- | --- |
+| New tab | `:tabnew [file]` | `C-x t 2` |
+| Close | `:tabclose [number]` | `C-x t 0` |
+| Next / previous | `gt` / `gT` | `C-x t o` / `C-x t O` or `C-x t p` |
+| Select by number | `{number}gt` or `:tabnext {number}` | `C-x t RET` |
+| Move | `:tabmove [number]` | `C-x t m` |
+| Rename | `:tabrename name` | `C-x t r` |
+| Reopen last closed | `:tabundo` | `C-x t u` |
+
+Tab numbers start at 1. In Evil, `:tabmove N` moves after the original tab N (`0` first, no
+argument last); the Emacs command takes the final position. An empty name restores the default.
+
+`M-x layout-save` saves the tabs, splits, and each file window's point and scroll position under a
+name. `M-x layout-restore` picks a name and replaces the frame's tabs. Desktop layouts are readable
+JSON under `$XDG_STATE_HOME/edwin/layouts/` (default `~/.local/state/edwin/layouts/`); the web page
+uses browser storage. Layouts do not back up unsaved text, but restore reuses a matching live buffer
+before opening a file. Missing or refused files get an empty buffer and a message. A shared buffer can
+only reopen on the daemon recorded for that reference; an older daemon without bounded opens cannot
+load a new replica from a layout. Desktop clients restore notes through their attached daemon. Last
+sessions are separate for standalone Edwin and for each daemon endpoint.
+
+Restore asks before opening new paths outside the working directory, unusual daemon IDs, or any
+`/ssh:…` path, including paths in hidden histories. Answering no leaves the current layout in place.
+SSH restores run asynchronously and `C-g` cancels the read. The JSON is limited to 256 KiB, 32 tabs,
+128 windows, and 20 history entries per tab or window. New files must be regular, at most 16 MiB each
+and within a 64 MiB restore budget. A small terminal shows only the selected pane when splits cannot
+fit, and hides the tab strip below four rows.
+
+All three settings default to `#f`. Enable any of them in `init.scm`:
+
+```scheme
+(set! tab-bar-show-always #t)           ; show the bar even with one tab
+(set! project-switch-use-tabs #t)       ; project-switch-project (SPC p p) reuses a tab per project
+(set! layout-restore-last-session #t)  ; save on exit and restore on startup without file/stdin args
+```
+
 ## Pickers and startup
 
 Open the command palette with **`SPC SPC`** in Evil normal or visual state (also on the
@@ -44,7 +88,7 @@ show just one group:
 | `t:` | Brain tasks |
 
 Use `C-n`/`C-p` (or the arrow keys) to move, `RET` to open or run, and `C-g` to cancel.
-The other window previews the selected item; the palette restores it when closed.
+The other pane previews the selected item without changing the tab's window tree or history.
 Brain results arrive separately and are omitted when Brain is unavailable.
 SSH recent files keep their full `/ssh:…` names. The project source lists SSH files in the
 background when `project-root` is remote or the current buffer visits a remote file or
@@ -63,6 +107,8 @@ Starting standalone Edwin without a file or piped input opens `*Edwin*`, with re
 projects and, when available, today's Brain agenda. `RET` opens the current item, `1`–`9` open
 numbered items, and `q` goes to `*scratch*`. Put `(set! edwin-start-screen #f)` in `init.scm`
 to start in scratch instead.
+A restored session takes precedence over the start screen. Recent projects use the same per-project
+tab setting as `SPC p p`.
 
 ## Editing files over SSH
 
