@@ -1426,6 +1426,9 @@ let wake: (() => void) | null = null;
 const MINI_RESUME = '\u0000minibuffer-ready';
 function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
 function feedKey(k: string) { queue.push({ k, real: true }); wakeUp(); }
+function feedClipboardCommand(command: EdQueuedClipboardCommand) {
+  queue.push({ k: `<cmd:${command.name}>`, real: true, clipboard: command }); wakeUp();
+}
 /* Push keys in front of the queue. Replayed keys are not recorded into keyboard macros. */
 function unreadKeys(keys: string[], real = false) {
   if (globalThis.EdCursors?.secondary()) return;
@@ -1433,7 +1436,9 @@ function unreadKeys(keys: string[], real = false) {
 }
 function pushSentinel(keys: string[]) { queue.unshift(...keys.map(k => ({ k, real: false })), { k: SENTINEL, real: false }); wakeUp(); }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
-async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini }) {
+function nextKey(opts: { sentinel?: boolean; mini?: EdMini; commands: true }): Promise<string | EdQueuedClipboardCommand>;
+function nextKey(opts?: { sentinel?: boolean; mini?: EdMini }): Promise<string>;
+async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; commands?: boolean }) {
   const replay = globalThis.EdCursors?.read();
   if (replay !== undefined) return replay;
   const m = opts?.mini;
@@ -1444,10 +1449,11 @@ async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini }) {
     if (queue.length && !(sentinel && m?.action && m.pending)) {
       const it = queue.shift()!;
       if (it.k === SENTINEL && !(opts && opts.sentinel)) { queue.unshift(it); quietQuit(); }
+      if (it.clipboard && (!it.clipboard.valid() || (!opts?.commands && it.clipboard.name === 'primary-yank'))) continue;
       E.lastKeyReal = it.real;
-      if (it.k !== SENTINEL && !it.noRecord && hooks.recordKey) hooks.recordKey(it);
-      if (it.k !== SENTINEL) globalThis.EdCursors?.record(it.k);
-      return it.k;
+      if (it.k !== SENTINEL && !it.noRecord && it.clipboard?.name !== 'primary-yank' && hooks.recordKey) hooks.recordKey(it);
+      if (it.k !== SENTINEL && !it.clipboard) globalThis.EdCursors?.record(it.k);
+      return opts?.commands && it.clipboard ? it.clipboard : it.k;
     }
     render();
     E.idle = true;
@@ -1480,7 +1486,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
     if (opts.onChange) opts.onChange(mb.text);
     if (opts.onSelect) miniSelect(m, miniCandidates());
     while (!m.done) {
-      const k = await nextKey({ mini: m });
+      const k = await nextKey({ mini: m, commands: true });
       if (m.done) break;
       const before = mb.text;
       if (k === MINI_RESUME) {
@@ -2006,7 +2012,7 @@ globalThis.EdHistory = {
 };
 
 /* ---------- the command loop ---------- */
-async function runCommand(def: SchemeValue, keys?: string) {
+async function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand) {
   const ch = keys ? keyChar(keys) : null;
   L.set('last-command-event', ch ? L.mkchar(ch) : (keys ? intern(keys) : false));
   E.thisCommand = L.cmdSym(def);
@@ -2029,7 +2035,13 @@ async function runCommand(def: SchemeValue, keys?: string) {
   const layout = windowLayout();
   let failed = false;
   try {
-    const cursors = globalThis.EdCursors, invoke = () => callInteractivelySafe(def);
+    const cursors = globalThis.EdCursors;
+    if (clipboard && !clipboard.valid()) quietQuit();
+    const invoke = async () => {
+      if (!clipboard) return callInteractivelySafe(def);
+      L.resetOps(); await clipboard.run();
+      return false;
+    };
     if (cursors) await cursors.run(def, b, invoke); else await invoke();
   }
   catch (e) { failed = true; reportError(e); flushReplay(); }
@@ -2065,7 +2077,11 @@ function runCallback<T>(fn: () => T) {
   catch (e) { reportError(e); return undefined; }
   finally { finishUndo(b, before); b.pin = pin; render(); }
 }
-async function dispatch(k: string) {
+async function dispatch(k: string | EdQueuedClipboardCommand) {
+  if (typeof k !== 'string') {
+    if (k.valid()) await runCommand(intern(k.name), '', k);
+    return;
+  }
   if (k.startsWith('<cmd:')) { await runCommand(intern(k.slice(5, -1)), ''); return; }
   if (hooks.beforeKey && await hooks.beforeKey(k)) return;
   if (E.uArg && /^(-|[0-9])$/.test(k)) {
@@ -2110,7 +2126,7 @@ async function dispatch(k: string) {
 }
 async function commandLoop() {
   for (;;) {
-    try { const k = await nextKey({ sentinel: true }); if (k !== SENTINEL) await dispatch(k); }
+    try { const k = await nextKey({ sentinel: true, commands: true }); if (k !== SENTINEL) await dispatch(k); }
     catch (e) { reportError(e); flushReplay(); }
   }
 }
@@ -2120,7 +2136,7 @@ async function executeKeys(keys: string[]) {
   E.depth++;
   try {
     for (;;) {
-      const k = await nextKey({ sentinel: true });
+      const k = await nextKey({ sentinel: true, commands: true });
       if (k === SENTINEL) break;
       try { await dispatch(k); }
       catch (e) {
@@ -3024,7 +3040,7 @@ globalThis.Ed = {
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, indentLine, lispIndentFor, isLisp, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
-  reportError, errorText, quietQuit, QUIET, feedKey, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
+  reportError, errorText, quietQuit, QUIET, feedKey, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, undoStep, redoStep, clearUndo, clearEditLog, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },

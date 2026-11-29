@@ -55,6 +55,7 @@ interface EdCursorApi {
   record(key: string): void;
   read(): string | undefined;
   secondary(): boolean;
+  replaying(): boolean;
 }
 declare var EdCursors: EdCursorApi | undefined;
 (function () {
@@ -582,6 +583,7 @@ const once = new Set([
   'windmove-left', 'windmove-right', 'windmove-up', 'windmove-down',
   'evil-window-prev', 'evil-window-new', 'evil-window-rotate-downwards',
   'evil-window-split-file', 'evil-window-vsplit-file', 'evil-window-close-others',
+  'primary-yank',
   'recenter', 'evil-scroll-line-to-center', 'evil-scroll-line-to-top', 'evil-scroll-line-to-bottom',
   'evil-scroll-down', 'evil-scroll-up', 'evil-scroll-page-down', 'evil-scroll-page-up',
   'evil-scroll-line-down', 'evil-scroll-line-up', 'evil-jump-backward', 'evil-jump-forward',
@@ -596,7 +598,7 @@ const once = new Set([
   'gptel', 'gptel-send', 'gptel-abort', 'gptel-resume', 'gptel-edit-memory', 'brain-backlinks',
 ]);
 const onceFamilies = /^(?:cursor-|tab-|layout-|evil-tab-|describe-|help-|corfu-)/;
-const replacesSelection = /^(?:self-insert-command|clipboard-yank|yank)$/;
+const replacesSelection = /^(?:self-insert-command|clipboard-yank|system-clipboard-yank|yank)$/;
 async function run(def: SchemeValue, b: EdBuffer, invoke: () => Promise<SchemeValue>) {
   const w = selected(), s = w && get(w);
   if (!w || s?.b !== b || !s.extras.length || pass) return invoke();
@@ -748,6 +750,7 @@ globalThis.EdCursors = { overlays: w => get(w)?.extras.map(position) ?? [], coun
     return parked ? position(parked) : w !== selected() && owners.get(w.buffer)?.size ? null : undefined;
   },
   toggle, discard, park, activate, pointMoved, edited, preview, snapshot, restore, run, cancel, secondary, record, read,
+  replaying: () => !!pass && !pass.publishing,
   recordPrompt(value) { if (pass && !pass.single) pass.prompts.push(value); },
   readPrompt() { return pass?.prompts[pass.promptIndex++] ?? Ed.quietQuit(); },
   single: () => { if (pass) pass.single = true; } };
