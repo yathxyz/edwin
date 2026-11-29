@@ -18,7 +18,7 @@ type SyncBy = {
 };
 type SyncCondition = { condition: string; report: string; restarts?: unknown[]; backtrace?: string[]; currentBody?: string };
 type SyncAnchor = { id: string; pos: number; label?: string };
-type SyncMeta = { file: string | null; mode: string; modified: boolean; readOnly: string | boolean; saved: number; diskChanged: string | null; eol: 'lf' | 'crlf'; anchors: SyncAnchor[]; locals: Record<string, unknown>; ver: number };
+type SyncMeta = { file: string | null; mode: string; modified: boolean; readOnly: string | boolean; saved: number; diskChanged: string | null; eol: 'lf' | 'crlf'; fileFormat?: EdFileFormat | null; anchors: SyncAnchor[]; locals: Record<string, unknown>; ver: number };
 type SyncWelcomeMsg = { t: 'welcome'; proto: number; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> & { agentHub?: { steer: boolean } } };
 type SyncBootstrapInitMsg = { t: 'bootstrap-init'; userInit: string | null; userInitError?: string };
 type SyncBootstrapReadyMsg = { t: 'bootstrap-ready'; stubs: [string, string][]; candidates: string[]; notesRoot: string | null };
@@ -321,6 +321,7 @@ function bufOf(msg: { buf: string }) { return sync.buffers.get(msg.buf) || null;
 /* ---------- open, snap, opened ---------- */
 function open(id: string, { create, boundedBytes }: { create?: boolean; boundedBytes?: number } = {}): Promise<SyncBuffer> {
   if (typeof id !== 'string' || !id) return Promise.reject(new Error('Ed.sync.open needs a buffer id'));
+  if (!id.startsWith('name:') && /[\uD800-\uDFFF]/u.test(id)) return Promise.reject(new Error('edwind cannot address this non-UTF-8 path'));
   let b = sync.buffers.get(id);
   if (b) return b.sync.opening || b.sver < 0 ? openPromise(b) : Promise.resolve(b);
   if (boundedBytes !== undefined && sync.welcome?.caps.boundedOpen !== true) return Promise.reject(new Error('edwind does not support bounded layout opens'));
@@ -387,6 +388,7 @@ function finishSnap(b: SyncBuffer) {
   discardPending(b); b.hist = [];
   const first = b.sver < 0;
   const was = E.inhibitModHooks; E.inhibitModHooks = first || was;   // the first text is not a change
+  installFileFormat(b, snap.meta?.fileFormat);
   try { replaceText(b, snap.text, 'remote'); } finally { E.inhibitModHooks = was; }
   b.pt = first ? 0 : Math.min(b.pt, b.rope.length);
   if (first) for (const w of Ed.allWindows()) if (w.buffer === b) { w.pt = 0; w.start = 0; }
@@ -764,10 +766,14 @@ globalThis.EdSharedHistory = {
 };
 
 /* ---------- meta, anchors (R9.12), presence (R9.13) ---------- */
+function installFileFormat(b: SyncBuffer, format: EdFileFormat | null | undefined) {
+  if (format?.binary && !b.fileFormat?.binary) Ed.setBufferFolds(b, []);
+  b.fileFormat = format ?? undefined;
+}
 function applyMeta(b: SyncBuffer, m: Partial<SyncMeta>, ver?: number) {
   const s = b.sync;
   const meta: EdBufferMeta = b.meta || {};
-  for (const k of ['file', 'mode', 'modified', 'readOnly', 'saved', 'diskChanged', 'eol', 'locals'] as const) if (m[k] !== undefined) (meta as Record<string, unknown>)[k] = m[k];
+  for (const k of ['file', 'mode', 'modified', 'readOnly', 'saved', 'diskChanged', 'eol', 'fileFormat', 'locals'] as const) if (m[k] !== undefined) (meta as Record<string, unknown>)[k] = m[k];
   b.meta = meta;
   if (Array.isArray(m.anchors)) {
     const at = (Number.isInteger(ver) ? ver : Number.isInteger(m.ver) ? m.ver : b.sver) as number;
@@ -778,6 +784,7 @@ function applyMeta(b: SyncBuffer, m: Partial<SyncMeta>, ver?: number) {
   }
   if (m.mode && m.mode !== b.mode) { b.mode = m.mode; b.evilState = undefined; }
   if (m.file) b.file = m.file;
+  if (m.fileFormat !== undefined) installFileFormat(b, m.fileFormat);
   if (m.modified !== undefined) b.modified = !!m.modified;
   if (m.readOnly !== undefined && b.sver >= 0) b.readOnly = !!m.readOnly;
   anchorsChanged(b);
@@ -955,9 +962,9 @@ function onError(msg: SyncErrorMsg) {
   if (msg.rid && sync.calls.has(msg.rid)) { const c = sync.calls.get(msg.rid)!; sync.calls.delete(msg.rid); c.resolve({ error: { condition: code, report: msg.msg || code } }); return; }
   const b = msg.buf ? sync.buffers.get(msg.buf) : null;
   if (b && msg.rid && b.sync.opening === msg.rid) {
-    /* The open failed (no_buffer, bad_id, not_text, refused_path): the buffer goes away. */
+    /* The open failed: the buffer goes away. */
     failOpen(b, Object.assign(new Error(msg.msg || code), { code }));
-    Ed.message(code === 'not_text' ? `${b.name}: not UTF-8 text` : `${b.name}: ${msg.msg || code}`);
+    Ed.message(`${b.name}: ${msg.msg || code}`);
     Ed.scheduleRender(); return;
   }
   switch (code) {
@@ -1056,40 +1063,45 @@ function evalServer(text: string, { insert, buf, done }: { insert?: 'inline' | '
 
 /* ---------- files in served mode: visit, save, revert, kill ---------- */
 function visit(name: string, display = true): SyncBuffer | Promise<SyncBuffer | false> {
-  const id = String(name).trim();
+  const id = String(name);
   const existing = (sync.buffers.get(id) || E.buffers.find(b => b.shared && (b.id === id || b.file === id))) as SyncBuffer | undefined;
-  if (existing && existing.sver >= 0) { if (display) Ed.setWindowBuffer(existing); if (H.visited) H.visited(existing, id, false); return existing; }
+  if (existing && existing.sver >= 0) {
+    if (display) Ed.setWindowBuffer(existing);
+    H.visited?.(existing, id, false);
+    const notice = Ed.fileNotice(existing); if (notice) Ed.message(notice);
+    return existing;
+  }
   return open(id, { create: true }).then(b => {
     if (display) Ed.setWindowBuffer(b);
     if (H.visited) H.visited(b, id, true);
-    const save = E.current; E.current = b;
-    try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = save; }
+    if (!b.fileFormat?.binary) {
+      const save = E.current; E.current = b;
+      try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = save; }
+    }
+    const notice = Ed.fileNotice(b); if (notice) Ed.message(notice);
     Ed.scheduleRender();
     return b;
   }, e => { Ed.message(e && e.message ? e.message : String(e)); Ed.scheduleRender(); return false; });
 }
-function save(b: EdBuffer | string | undefined) {
+function fileOperation(t: 'save' | 'revert' | 'set-file-coding', b: EdBuffer | string | undefined, coding?: EdFileCoding) {
   b = typeof b === 'string' ? sync.buffers.get(b) : b;
-  if (!b) return Promise.resolve({ error: { condition: 'error', report: 'no such buffer' } });
+  if (!b) return Promise.resolve<SyncReply>({ error: { condition: 'error', report: 'no such buffer' } });
+  if (coding !== undefined && sync.welcome?.caps.fileCoding !== true)
+    return Promise.resolve<SyncReply>({ error: { condition: 'error', report: 'edwind does not support choosing a file coding system' } });
   const rid = newRid(), buf = b.id;
-  return new Promise<SyncReply>(resolve => {
-    sync.calls.set(rid, { resolve, frame: E.frame, at: Date.now(), rid });
-    if (!send({ t: 'save', rid, buf })) onError({ t: 'error', rid, code: 'disconnected', msg: 'could not send to edwind' });
-  });
+  const { promise, resolve } = Promise.withResolvers<SyncReply>();
+  sync.calls.set(rid, { resolve, frame: E.frame, at: Date.now(), rid });
+  if (!send({ t, rid, buf, coding })) onError({ t: 'error', rid, code: 'disconnected', msg: 'could not send to edwind' });
+  return promise;
 }
-function revert(b: EdBuffer | string | undefined) {
-  b = typeof b === 'string' ? sync.buffers.get(b) : b;
-  if (!b) return Promise.resolve({ error: { condition: 'error', report: 'no such buffer' } });
-  const rid = newRid(), buf = b.id;
-  return new Promise<SyncReply>(resolve => {
-    sync.calls.set(rid, { resolve, frame: E.frame, at: Date.now(), rid });
-    if (!send({ t: 'revert', rid, buf })) onError({ t: 'error', rid, code: 'disconnected', msg: 'could not send to edwind' });
-  });
-}
+function save(b: EdBuffer | string | undefined) { return fileOperation('save', b); }
+function revert(b: EdBuffer | string | undefined, coding?: EdFileCoding) { return fileOperation('revert', b, coding); }
+function setFileCoding(b: EdBuffer | string | undefined, coding: EdFileCoding) { return fileOperation('set-file-coding', b, coding); }
 /* The save goes out behind every edit already sent, so with none queued it covers the whole buffer: the buffer
    counts as saved at once, which lets :wq go on to quit. A quitting frame waits for the answer while b.saving,
    and stays when it is a refusal, which marks the buffer modified again and keeps the reason in b.saveError. */
 function saveShared(b: SyncBuffer) {
+  if (b.fileFormat?.binary) { Ed.message(Ed.fileNotice(b) || 'Binary file (read-only)'); return false; }
   if (!b.queue.length) b.modified = false;
   b.saving = true; b.saveError = null;
   spin(save(b)).then(r => {
@@ -1099,7 +1111,14 @@ function saveShared(b: SyncBuffer) {
   });
   return false;
 }
-function revertShared(b: SyncBuffer) { spin(revert(b)).then(r => { Ed.message(r.error ? `${b.name}: ${r.error.report}` : `${b.file || b.id} reloaded`); Ed.scheduleRender(); }); return false; }
+function revertShared(b: EdBuffer, coding?: EdFileCoding) {
+  spin(revert(b, coding)).then(r => { Ed.message(r.error ? `${b.name}: ${r.error.report}` : Ed.fileNotice(b) || `${b.file || b.id} reloaded`); Ed.scheduleRender(); });
+  return false;
+}
+function setSharedFileCoding(b: EdBuffer, coding: EdFileCoding) {
+  spin(setFileCoding(b, coding)).then(r => { Ed.message(r.error ? `${b.name}: ${r.error.report}` : `Save ${b.name} as ${coding}`); Ed.scheduleRender(); });
+  return false;
+}
 function anchorAdd(buf: SyncBuffer | string, pos: number, label?: string | null, id?: string | null) {
   const bid = typeof buf === 'string' ? buf : buf.id;
   const args: unknown[] = [bid, pos]; if (label !== undefined && label !== null) args.push(label); if (id !== undefined && id !== null) { if (args.length < 3) args.push(null); args.push(id); }
@@ -1199,7 +1218,8 @@ async function bootServed({ sources, transport, device, cid, pending }: { source
   Ed.hooks.evalServer = evalServer;
   Ed.hooks.visit = visit;
   Ed.hooks.saveShared = saveShared as (b: EdBuffer) => boolean;
-  Ed.hooks.revertShared = revertShared as (b: EdBuffer) => unknown;
+  Ed.hooks.revertShared = revertShared;
+  Ed.hooks.setSharedFileCoding = setSharedFileCoding;
   Ed.hooks.killShared = b => closeBuffer(b as SyncBuffer);
   if (pending) importPending(pending as (SyncPending | null)[]);
   const { promise } = bootstrap = Promise.withResolvers<void>();
@@ -1260,6 +1280,6 @@ function importPending(list: (SyncPending | null)[]) {
   }
 }
 
-Ed.sync = Object.assign(sync, { start, open, close: closeBuffer, shutdown: close, call, save, revert, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
+Ed.sync = Object.assign(sync, { start, open, close: closeBuffer, shutdown: close, call, save, revert, setFileCoding, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
 Ed.bootServed = bootServed;
 })();

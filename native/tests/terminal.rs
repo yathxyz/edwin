@@ -7,9 +7,10 @@
 
 #![cfg(unix)]
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr, OsString};
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -20,6 +21,8 @@ mod brain_status;
 mod common;
 #[path = "common/remote_files.rs"]
 mod remote_files;
+#[path = "common/directories.rs"]
+mod directories;
 use common::{client, have_node, EdwindUp};
 
 const BIN: &str = env!("CARGO_BIN_EXE_edwin");
@@ -44,36 +47,38 @@ impl Pty {
         Pty::spawn_program(dir, BIN, args, extra_env)
     }
     fn spawn_program(dir: &Path, program: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Pty {
-        let mut env: Vec<(String, String)> = vec![
-            ("HOME".into(), dir.display().to_string()),
-            (
-                "XDG_STATE_HOME".into(),
-                dir.join("state").display().to_string(),
-            ),
-            (
-                "XDG_CONFIG_HOME".into(),
-                dir.join("config").display().to_string(),
-            ),
+        Self::spawn_os(dir, OsStr::new(program), args.iter().map(OsStr::new), extra_env)
+    }
+    fn spawn_os<'a>(
+        dir: &Path, program: &'a OsStr, args: impl IntoIterator<Item = &'a OsStr>,
+        extra_env: &[(&str, &str)],
+    ) -> Pty {
+        let mut env: Vec<(String, OsString)> = vec![
+            ("HOME".into(), dir.as_os_str().to_owned()),
+            ("XDG_STATE_HOME".into(), dir.join("state").into_os_string()),
+            ("XDG_CONFIG_HOME".into(), dir.join("config").into_os_string()),
             ("TERM".into(), "xterm-256color".into()),
-            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+            ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
         ];
         for (k, v) in extra_env {
             env.retain(|(a, _)| a != k);
             if !v.is_empty() {
-                env.push((k.to_string(), v.to_string()));
+                env.push((k.to_string(), (*v).into()));
             }
         }
-        let envp: Vec<CString> = env.iter().map(|(k, v)| cstr(&format!("{k}={v}"))).collect();
+        let envp: Vec<CString> = env.iter().map(|(k, v)| {
+            CString::new([k.as_bytes(), b"=", v.as_bytes()].concat()).unwrap()
+        }).collect();
         let mut envp_ptrs: Vec<*const libc::c_char> = envp.iter().map(|c| c.as_ptr()).collect();
         envp_ptrs.push(std::ptr::null());
         let argv: Vec<CString> = std::iter::once(program)
-            .chain(args.iter().copied())
-            .map(cstr)
+            .chain(args)
+            .map(|arg| CString::new(arg.as_bytes()).unwrap())
             .collect();
         let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|c| c.as_ptr()).collect();
         argv_ptrs.push(std::ptr::null());
-        let bin = cstr(program);
-        let cwd = cstr(&dir.display().to_string());
+        let bin = &argv[0];
+        let cwd = CString::new(dir.as_os_str().as_bytes()).unwrap();
         let ws = libc::winsize {
             ws_row: 24,
             ws_col: 80,
@@ -448,6 +453,70 @@ fn files_keep_their_line_ends_mode_and_links() {
     );
 }
 
+fn utf16_bom(text: &str, little_endian: bool) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity((text.len() + 1) * 2);
+    for cp in "\u{feff}".encode_utf16().chain(text.encode_utf16()) {
+        bytes.extend(if little_endian { cp.to_le_bytes() } else { cp.to_be_bytes() });
+    }
+    bytes
+}
+
+#[test]
+fn write_file_forces_byte_exact_round_trips_without_text_edits() {
+    let d = workdir("coding-roundtrip");
+    let cases = [
+        ("with-bom.txt", "\u{feff}utf8-bom-é\n".as_bytes().to_vec()),
+        ("little.txt", utf16_bom("little-endian 🦉\r\n", true)),
+        ("big.txt", utf16_bom("big-endian 🦉\n", false)),
+        ("latin.txt", b"latin caf\xe9\n".to_vec()),
+        ("malformed.txt", b"malformed \xc3(\xff\r\n".to_vec()),
+        ("dos.txt", b"crlf text\r\nsecond line\r\n".to_vec()),
+    ];
+    for (name, bytes) in &cases {
+        std::fs::write(d.join(name), bytes).unwrap();
+    }
+    let mut t = Pty::spawn(&d, &[cases[0].0], &[]);
+    t.ready();
+    for (i, (name, bytes)) in cases.iter().enumerate() {
+        if i > 0 {
+            t.keys(&format!(":e {name}\r"));
+        }
+        let copy = format!("{name}.copy");
+        let from = t.out.len();
+        // :saveas invokes write-file, which writes even though the buffer is not modified.
+        t.keys(&format!(":sav {copy}\r"));
+        t.wait_for(from, format!("Wrote {copy}").as_bytes());
+        assert_eq!(&std::fs::read(d.join(copy)).unwrap(), bytes, "{name}");
+    }
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn explicit_revert_and_save_coding_override_auto_detection() {
+    let d = workdir("coding-commands");
+    let p = d.join("coding.txt");
+    std::fs::write(&p, "café\r\n").unwrap();
+    let mut t = Pty::spawn(&d, &["coding.txt"], &[]);
+    t.ready().wait_for(0, "café".as_bytes());
+    let from = t.out.len();
+    t.keys("\x1bxrevert-buffer-with-coding-system\r");
+    t.wait_for(from, b"Coding system:");
+    t.keys("latin-1\r");
+    t.wait_for(from, "cafÃ©".as_bytes());
+    let from = t.out.len();
+    t.keys("\x1bxrevert-buffer-with-coding-system\r");
+    t.wait_for(from, b"Coding system:");
+    t.keys("utf-8\r");
+    t.wait_for(from, "café".as_bytes());
+    let from = t.out.len();
+    t.keys("\x1bxset-buffer-file-coding-system\r");
+    t.wait_for(from, b"Coding system:");
+    t.keys("utf-16be\r").keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(std::fs::read(p).unwrap(), utf16_bom("café\r\n", false));
+}
+
 #[test]
 fn session_restore_reads_only_bounded_regular_files() {
     let d = workdir("layout-regular");
@@ -489,14 +558,20 @@ fn session_restore_reads_only_bounded_regular_files() {
     let fifo = cstr(d.join("waiting.pipe").to_str().unwrap());
     // SAFETY: fifo is a NUL-terminated name in this test's own directory.
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    std::fs::write(d.join("invalid.txt"), b"\xff").unwrap();
+    std::fs::write(d.join("invalid.txt"), b"restored legacy text: \xff\r\n").unwrap();
+    std::fs::write(&session, layout("invalid.txt")).unwrap();
+    let mut t = Pty::spawn(&d, &[], &[]);
+    t.ready().wait_for(0, b"restored legacy text");
+    t.keys("Ax").esc().keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(std::fs::read(d.join("invalid.txt")).unwrap(), b"restored legacy text: \xffx\r\n");
+
     std::fs::File::create(d.join("large.txt"))
         .unwrap()
         .set_len(16 * 1024 * 1024 + 1)
         .unwrap();
     for (name, warning) in [
         ("waiting.pipe", "not a regular file"),
-        ("invalid.txt", "not UTF-8 text"),
         ("missing.txt", "file does not exist"),
         ("large.txt", "file exceeds 16777216 bytes"),
     ] {
@@ -507,6 +582,12 @@ fn session_restore_reads_only_bounded_regular_files() {
         t.keys(":q\r");
         assert_eq!(t.exit(), 0);
     }
+
+    // A normal visit must not wait for a writer either.
+    let mut t = Pty::spawn(&d, &["waiting.pipe"], &[]);
+    t.ready().wait_for(0, b"not a regular file");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
 
     // The state file itself is untrusted too.
     std::fs::remove_file(&session).unwrap();
@@ -601,18 +682,77 @@ fn one_file_under_two_names_is_one_buffer() {
 }
 
 #[test]
-fn a_file_that_is_not_text_is_refused() {
+fn binary_files_open_read_only_and_refuse_writes() {
     let d = workdir("binary");
-    std::fs::write(d.join("x.bin"), [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+    std::fs::write(d.join("x.bin"), b"binary marker\n\0\xff\x80").unwrap();
     let mut t = Pty::spawn(&d, &["x.bin"], &[]);
-    t.ready();
-    assert!(contains(&t.out, b"not UTF-8 text"), "{:?}", tail(&t.out));
-    t.keys(":q\r");
+    t.ready().wait_for(0, b"Binary file opened read-only (byte view)");
+    t.wait_for(0, b"binary marker");
+    t.keys("x").keys(":sav copy.bin\r").keys(":q\r");
     assert_eq!(t.exit(), 0);
-    assert_eq!(
-        std::fs::read(d.join("x.bin")).unwrap(),
-        [0xffu8, 0xfe, 0x00, 0x80]
-    );
+    assert_eq!(std::fs::read(d.join("x.bin")).unwrap(), b"binary marker\n\0\xff\x80");
+    assert!(!d.join("copy.bin").exists());
+}
+
+// The Unix V8 bridge supports arbitrary filename bytes. Darwin filesystems may reject
+// ill-formed UTF-8 names at creation instead of passing the bytes through.
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_argv_cwd_symlink_and_dired_paths_round_trip() {
+    let root = workdir("surrogate-paths");
+    let d = root.join(OsStr::from_bytes(b"cwd-\x80"));
+    std::fs::create_dir(&d).unwrap();
+    let name = OsStr::from_bytes(b"file-\xff-\xef\xbf\xbd.txt");
+    let alias = OsStr::from_bytes(b"alias-\xc3.txt");
+    let similar = d.join("file-�-�.txt");
+    std::fs::write(&similar, "different file\n").unwrap();
+    std::fs::write(d.join(name), "original file\n").unwrap();
+    std::os::unix::fs::symlink(name, d.join(alias)).unwrap();
+
+    let mut t = Pty::spawn_os(&d, OsStr::new(BIN), [name, alias], &[]);
+    t.ready().wait_for(0, b"original file");
+    t.keys("Ax").esc().keys(":wq\r");
+    assert_eq!(t.exit(), 0, "{:?}", tail(&t.out));
+    assert_eq!(read(d.join(name)), "original filex\n");
+    assert_eq!(read(similar), "different file\n");
+    assert_eq!(std::fs::read_link(d.join(alias)).unwrap().as_os_str(), name);
+
+    let victim = OsStr::from_bytes(b"listed-\x81.txt");
+    let names = d.join("names");
+    std::fs::create_dir(&names).unwrap();
+    std::fs::write(names.join(victim), "listed byte name\n").unwrap();
+    let mut t = Pty::spawn(&d, &["names"], &[]);
+    t.ready().wait_for(0, b"listed-");
+    let from = t.out.len();
+    t.keys("\r").wait_for(from, b"listed byte name");
+    t.keys("A saved").esc().keys(":wq\r");
+    assert_eq!(t.exit(), 0, "{:?}", tail(&t.out));
+    assert_eq!(read(names.join(victim)), "listed byte name saved\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn edwinclient_can_attach_through_a_non_utf8_socket_option() {
+    let d = workdir("raw-socket");
+    let socket = d.join(OsStr::from_bytes(b"edit-\xff.sock"));
+    let listener = UnixListener::bind(&socket).unwrap();
+    let c = client(&d);
+    let mut inline = OsString::from("--socket=");
+    inline.push(socket.as_os_str());
+    for args in [
+        &[OsStr::new("--socket"), socket.as_os_str(), OsStr::new("-e"), OsStr::new("1")][..],
+        &[inline.as_os_str(), OsStr::new("-e"), OsStr::new("1")][..],
+    ] {
+        let mut t = Pty::spawn_os(&d, OsStr::new(&c), args.iter().copied(), &[]);
+        let mut peer = accept_peer(&listener);
+        expect_message(&mut peer, "\"t\":\"ping\"");
+        peer.get_mut()
+            .write_all(b"{\"t\":\"error\",\"code\":\"hello\",\"msg\":\"hello first\"}\n")
+            .unwrap();
+        expect_message(&mut peer, "\"t\":\"hello\"");
+        drop(peer);
+        assert_eq!(t.exit(), 1);
+    }
 }
 
 #[test]
@@ -631,12 +771,13 @@ fn a_dash_edits_standard_input() {
     let mut t = Pty::spawn_program(
         &d,
         "/bin/sh",
-        &["-c", &format!("printf 'piped text\\n' | {BIN} -")],
+        &["-c", &format!("printf 'piped text\\377\\n' | {BIN} -")],
         &[],
     );
-    t.ready().keys(":w out.txt\r:q\r");
+    t.ready().wait_for(0, b"Standard input contained invalid UTF-8");
+    t.keys(":w out.txt\r:q\r");
     assert_eq!(t.exit(), 0);
-    assert_eq!(read(d.join("out.txt")), "piped text\n");
+    assert_eq!(read(d.join("out.txt")), "piped text�\n");
 }
 
 #[cfg(feature = "gui")]
@@ -708,13 +849,14 @@ fn help_version_and_bad_options_need_no_terminal() {
         .unwrap();
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("--geometry wants COLSxROWS"));
-    // An argument that is not UTF-8 is a usage error, not a crash.
+    // A non-option path with non-UTF-8 bytes must not stop help from answering.
     let o = std::process::Command::new(BIN)
-        .arg(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff"))
+        .arg("--help")
+        .arg(OsStr::from_bytes(b"\xff"))
         .output()
         .unwrap();
-    assert_eq!(o.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&o.stderr).contains("edwin: not UTF-8"));
+    assert!(o.status.success());
+    assert!(o.stdout.starts_with(b"Usage: edwin"));
     // edwinclient answers these with no edwind to attach to; -g is edwin's.
     let d = workdir("client-help");
     let c = client(&d);
@@ -836,6 +978,28 @@ fn terminal_events_clipboard_mouse_paste_resize() {
         text.starts_with("alpha beta\ng") && text.contains("PASTE") && text.ends_with("delta\n"),
         "{text:?}"
     );
+}
+
+#[test]
+fn terminal_paste_replaces_malformed_bytes_and_notices_only_once() {
+    let d = workdir("paste-encoding");
+    std::fs::write(d.join("paste.txt"), "").unwrap();
+    let mut t = Pty::spawn(&d, &["paste.txt"], &[]);
+    let warning = b"Clipboard text contained invalid UTF-8";
+    t.ready().keys("i").keys("\x1b[200~\u{fffd}\x1b[201~");
+    assert!(!contains(&t.out, warning), "valid UTF-8 was diagnosed");
+    let from = t.out.len();
+    t.send_raw(b"\x1b[200~\xc3");
+    t.pump(60);
+    t.send_raw(b"x\xff\x1b[201~");
+    t.wait_for(from, warning);
+    t.take();
+    t.send_raw(b"\x1b[200~\xfe\n\x1b[201~");
+    t.pump(150);
+    assert!(!contains(&t.out, warning), "second malformed paste warned again");
+    t.esc().keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(d.join("paste.txt")), "\u{fffd}\u{fffd}x\u{fffd}\u{fffd}\n");
 }
 
 #[test]
@@ -1128,7 +1292,6 @@ fn brain_cli_reports_actionable_failures() {
         ("refused", "fixture scope denied"),
         ("untranslated", "invalid JSON"),
         ("truncated", "stdout was truncated"),
-        ("invalid-utf8", "stdout is not valid UTF-8"),
     ] {
         let from = t.out.len();
         t.keys("\x18B").keys(&format!("{mode}\r"));
@@ -1139,8 +1302,17 @@ fn brain_cli_reports_actionable_failures() {
             assert!(!contains(&t.out[from..], b"brain: not signed in"));
         }
     }
+    let from = t.out.len();
+    t.keys("\x18B").keys("invalid-utf8\r");
+    t.wait_for(from, "Bad �".as_bytes());
+    t.keys("\x18B").keys("invalid-utf8\r");
+    t.keys(":(with-current-buffer \"*Messages*\" (write-region #f #f \"messages.out\"))\r");
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
+    assert_eq!(
+        read(d.join("messages.out")).matches("Subprocess output contained malformed UTF-8").count(),
+        1
+    );
 }
 
 #[test]

@@ -4,6 +4,10 @@
 
 use std::cell::RefCell;
 
+/// Clipboard text declared by its owner but rejected by the platform text decoder.
+#[derive(Debug)]
+pub struct ClipboardEncodingError;
+
 #[derive(Default)]
 pub struct Bridge {
     /// A window is open (the program was started with --gui and the display answered).
@@ -18,7 +22,7 @@ pub struct Bridge {
     /// Actions in the order asked: ("bell", ""), ("clipboard", text), ("iconify", ""), ("raise", "").
     pub actions: Vec<(String, String)>,
     /// Reads the system clipboard (set by the window, which owns the clipboard connection).
-    pub clipboard: Option<Box<dyn FnMut() -> Option<String>>>,
+    pub clipboard: Option<Box<dyn FnMut() -> Result<Option<String>, ClipboardEncodingError>>>,
 }
 
 thread_local! {
@@ -30,8 +34,8 @@ pub fn with<R>(f: impl FnOnce(&mut Bridge) -> R) -> R {
 }
 
 /// The system clipboard's text, read without holding the bridge (the reader may take a while).
-pub fn clipboard_text() -> Option<String> {
-    let mut reader = with(|b| b.clipboard.take())?;
+pub fn clipboard_text() -> Result<Option<String>, ClipboardEncodingError> {
+    let Some(mut reader) = with(|b| b.clipboard.take()) else { return Ok(None) };
     let text = reader();
     with(|b| b.clipboard = Some(reader));
     text

@@ -791,27 +791,36 @@ function findLocalFile(name: string) {
   return E.buffers.find(b => !b.shared && b.file === file) || sameFile(file);
 }
 /* READ is supplied by layout restore: use the bounded host reader and never create missing files. */
-function visitLocal(name: string, display: boolean, read?: (file: string) => string | null) {
+function visitLocal(name: string, display: boolean, read?: (file: string) => EdDecodedFile | string | null) {
   const file = fileOf(name);
   const existing = findLocalFile(file);
   if (existing) {
-    if (display) Ed.setWindowBuffer(existing);
+    if (display) { Ed.setWindowBuffer(existing); const notice = Ed.fileNotice(existing); if (notice) Ed.message(notice); }
     if (Ed.hooks.visited) Ed.hooks.visited(existing, file, false);
     return existing;
   }
-  let content;
-  try { content = read ? read(file) : Ed.Store.get(file) ?? (host.files ? null : shippedConfig(name)); }
-  catch (e) { signal('file-error', `Cannot read ${name}: ${e && e.message ? e.message : e}`); }
+  let content: EdDecodedFile | string | null = null;
+  try {
+    content = read ? read(file) : host.files?.readDisk ? host.files.readDisk(file)
+      : Ed.Store.get(file) ?? (host.files ? null : shippedConfig(name));
+  } catch (e) { signal('file-error', `Cannot read ${name}: ${e && e.message ? e.message : e}`); }
   if (read && content === null) return null;
   const label = read ? fileLabel(file) : name;
   const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
-  b.text = content ?? ''; b.pt = 0; b.file = file; b.mode = Ed.modeFor(name); b.modified = false; Ed.clearUndo(b);
+  b.file = file; b.mode = Ed.modeFor(name);
+  if (typeof content === 'string' || content === null) { b.text = content ?? ''; b.modified = false; Ed.clearUndo(b); }
+  else Ed.installDiskFile(b, content);
+  b.pt = 0;
   if (Ed.hooks.visited) Ed.hooks.visited(b, file, true);
   if (display) {
     Ed.setWindowBuffer(b);
     if (content === null) Ed.message('(New file)');
+    const notice = Ed.fileNotice(b); if (notice) Ed.message(notice);
   }
-  { const save = E.current; E.current = b; try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = save; } }
+  if (!b.fileFormat?.binary) {
+    const save = E.current; E.current = b;
+    try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = save; }
+  }
   return b;
 }
 Ed.openLocalFile = visitLocal;
@@ -827,25 +836,73 @@ const readFileName = (prompt: string) => {
   const path = Ed.hooks.readFileName?.(prompt);
   if (path) return path;
   const files = Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list();
-  return Ed.readMini(prompt, '', () => files, { kind: 'file', annotate: Ed.annotateFile, listOrder: true });
+  return Ed.readMini(prompt, '', () => files, { kind: 'file', annotate: Ed.annotateFile, label: Stack.displayPath, listOrder: true });
 };
 CMD('find-file', async () => [await readFileName('Find file: ')], 'FILENAME', 'Visit FILENAME, or list it when it is a directory (dired).', ([n]) => {
-  const given = str(n), name = Ed.hooks.remoteFiles?.isPath(given) ? given : given.trim();
+  const name = str(n);
   if (!name) signal('user-error', 'No file name given');
-  return (Ed.hooks.findDirectory && Ed.hooks.findDirectory(name)) || visit(name);
+  const directory = Ed.hooks.findDirectory?.(name);
+  return directory instanceof Promise ? directory.then(b => b === null ? visit(name) : b) : directory || visit(name);
+});
+const fileCodings: EdFileCoding[] = ['utf-8', 'utf-8-bom', 'utf-16le', 'utf-16be', 'latin-1'];
+const readCoding = () => Ed.readMini('Coding system: ', '', () => fileCodings);
+function fileCoding(value: SchemeValue): EdFileCoding {
+  const name = value instanceof Sym ? value.name : str(value);
+  const coding = fileCodings.find(c => c === name.toLowerCase());
+  if (!coding) return signal('user-error', `Unknown file coding system: ${name}`);
+  return coding;
+}
+function revertFile(b: EdBuffer, coding?: EdFileCoding) {
+  if (b.shared && Ed.hooks.revertShared) return Ed.hooks.revertShared(b, coding) as SchemeValue | Promise<unknown>;
+  const name = b.file;
+  if (!name) return signal('user-error', 'E32: No file name');
+  if (Ed.hooks.remoteFiles?.isPath(name)) return Ed.hooks.remoteFiles.revert(b, coding);
+  try {
+    if (host.files?.readDisk) {
+      const disk = host.files.readDisk(name, coding);
+      if (!disk) return signal('file-error', `No such file: ${name}`);
+      Ed.installDiskFile(b, disk);
+    } else {
+      if (coding && coding !== 'utf-8') return signal('user-error', 'This host stores files as Unicode text, not disk bytes');
+      Ed.resetLocalText(b, new globalThis.Rope(Ed.Store.get(name) ?? '')); Ed.markSaved(b);
+    }
+  } catch (e) {
+    if (e instanceof L.SchemeError) throw e;
+    return signal('file-error', `Cannot read ${name}: ${e && e.message ? e.message : e}`);
+  }
+  b.fileCodingVersion = undefined; b.marks = {}; b.jumps = [];
+  Ed.message(Ed.fileNotice(b) ?? `"${name}" reloaded`); return false;
+}
+CMD('revert-buffer', '', '', 'Reload the current buffer from disk, dropping changes.', () => revertFile(cur()));
+CMD('revert-buffer-with-coding-system', async () => [await readCoding()], 'CODING', 'Reload the current file using CODING, dropping changes.', ([c]) => revertFile(cur(), fileCoding(c)));
+CMD('set-buffer-file-coding-system', async () => [await readCoding()], 'CODING', 'Set the encoding used on the next save.', ([c]) => {
+  const b = cur(), coding = fileCoding(c);
+  if (!b.file) return signal('user-error', 'Not visiting a file');
+  if (b.fileFormat?.binary) return signal('buffer-read-only', b);
+  if (b.shared && Ed.hooks.setSharedFileCoding) return Ed.hooks.setSharedFileCoding(b, coding) as SchemeValue | Promise<unknown>;
+  if (!host.files?.readDisk && !Ed.hooks.remoteFiles?.isPath(b.file) && coding !== 'utf-8')
+    return signal('user-error', 'This host stores files as Unicode text, not disk bytes');
+  const format = EdFileCodec.withCoding(b.fileFormat, coding);
+  if (b.fileFormat?.encoding !== format.encoding || b.fileFormat?.bom !== format.bom) {
+    if (!b.modified) b.fileCodingVersion = b.ver;
+    b.fileFormat = format; b.modified = true; Ed.scheduleRender();
+  }
+  return false;
 });
 L.defvar('require-final-newline', false, 'When true, saving a file adds a newline at its end if it has none (the terminal program sets it, as Vim does).');
 function writeTo(b: EdBuffer, given: string) {
-  if (truthy(L.get('require-final-newline')) && b.rope.length && b.rope.charCodeAt(b.rope.length - 1) !== 10) {
+  if (b.fileFormat?.binary) return signal('buffer-read-only', b);
+  if (b.modified && b.fileCodingVersion !== b.ver && truthy(L.get('require-final-newline')) && b.rope.length && b.rope.charCodeAt(b.rope.length - 1) !== 10) {
     const pt = b.pt; b.pt = b.rope.length; Ed.insertText(b, '\n'); b.pt = Math.min(pt, b.rope.length);
   }
   const remote = Ed.hooks.remoteFiles;
   if (remote?.isPath(given)) return remote.save(b, given);
   const name = fileOf(given);
   let ok: boolean;
-  try { ok = Ed.Store.set(name, b.text); }
+  try { ok = Ed.Store.set(name, b.text, b.fileFormat); }
   catch (e) { return signal('file-error', `Cannot write ${name}: ${e && e.message ? e.message : e}`); }
   b.file = name; Ed.markSaved(b);
+  b.fileCodingVersion = undefined;
   if (Ed.hooks.wrote) Ed.hooks.wrote(b, name);
   Ed.message(ok ? `Wrote ${fileLabel(name)}` : `Wrote ${name} (kept for this session only: browser storage is unavailable)`);
 }
@@ -1010,7 +1067,7 @@ CMD('consult-imenu', async () => {
 }, 'position', 'Jump to a definition or heading in this buffer, with live preview (SPC s i).', ([p]) => { const b = cur(); EvilCore.pushJump(b, b.pt); b.pt = (p as number) - 1; E.recenter = 'top'; return false; });
 CMD('consult-recent-file', async () => {
   const files = Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list();
-  return [await Ed.readMini('Recent file: ', '', () => files, { kind: 'file', require: true, annotate: Ed.annotateFile, keepOrder: true })];
+  return [await Ed.readMini('Recent file: ', '', () => files, { kind: 'file', require: true, annotate: Ed.annotateFile, label: Stack.displayPath, keepOrder: true })];
 }, 'file', 'Visit a saved file, with fuzzy matching and recentf order among ties (SPC f r).', ([f]) => visit(f as string));
 CMD('kill-current-buffer', '', '', 'Kill the current buffer without asking (SPC b k).', () => L.call('kill-buffer', [cur()]));
 
@@ -1527,6 +1584,7 @@ function wire(f: EdFrame) {
     if (e.inputType === 'deleteContentBackward') { e.preventDefault(); Ed.feedKey('DEL'); }
     else if (e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph') { e.preventDefault(); Ed.feedKey('RET'); }
   });
+  let warnedClipboardEncoding = false;
   const feedText = (v: string) => { for (const ch of v) Ed.feedKey(ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch === '\t' ? 'TAB' : ch); };
   /* IME composition (Q5): the intermediate values stay in the textarea; the composed text is fed once at
      compositionend. */
@@ -1541,7 +1599,12 @@ function wire(f: EdFrame) {
     e.preventDefault();
     const s = e.clipboardData && e.clipboardData.getData('text/plain');
     if (!s) return;
-    E.pasteText = s; Ed.feedKey('<cmd:clipboard-yank>');
+    E.pasteText = s.toWellFormed();
+    if (!warnedClipboardEncoding && E.pasteText !== s) {
+      warnedClipboardEncoding = true;
+      Ed.message('Clipboard text contained malformed Unicode; replaced invalid characters');
+    }
+    Ed.feedKey('<cmd:clipboard-yank>');
   });
   let dragFrom: number | null = null, dragWin: EdWindow | null = null;
   on(root, 'mousedown', e => {

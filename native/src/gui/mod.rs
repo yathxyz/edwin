@@ -260,8 +260,10 @@ impl App {
         };
         if m.control_key() && m.shift_key() && code == "KeyV" {
             // Paste from the system clipboard, as a page does on C-S-v.
-            if let Some(text) = bridge::clipboard_text() {
-                self.push(json!({"type": "paste", "text": text}));
+            match bridge::clipboard_text() {
+                Ok(Some(text)) => self.push(json!({"type": "paste", "text": text})),
+                Err(_) => self.push(json!({"type": "clipboard-invalid"})),
+                Ok(None) => (),
             }
             return;
         }
@@ -557,7 +559,12 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             WindowEvent::DroppedFile(path) => {
-                self.push(json!({"type": "drop", "path": path.to_string_lossy()}));
+                let path = match path.to_str() {
+                    Some(text) => json!(text),
+                    // serde's strings are UTF-8; leave surrogateescape units in an array.
+                    None => json!(crate::natives::os_string::to_utf16(path.as_os_str())),
+                };
+                self.push(json!({"type": "drop", "path": path}));
             }
             WindowEvent::RedrawRequested => self.draw(),
             _ => {}
@@ -738,7 +745,11 @@ impl Gui {
                 let reader = cb.clone();
                 CLIPBOARD.with(|c| *c.borrow_mut() = Some(cb));
                 bridge::with(|b| {
-                    b.clipboard = Some(Box::new(move || reader.borrow_mut().get_text().ok()))
+                    b.clipboard = Some(Box::new(move || match reader.borrow_mut().get_text() {
+                        Ok(text) => Ok(Some(text)),
+                        Err(arboard::Error::ConversionFailure) => Err(bridge::ClipboardEncodingError),
+                        Err(_) => Ok(None),
+                    }))
                 });
             }
             Err(e) => trace(&format!("no clipboard: {e}")),

@@ -11,6 +11,7 @@ const N = globalThis.__n;
 /* What the window sends (native/src/gui), as JSON: a keydown, an input method's text, the close button, a
    dropped file, or a display event. */
 type GuiWindowEvent = ({ type: 'key' } & Parameters<EdGuiApi['keydown']>[0]) | { type: 'text'; text?: unknown } | { type: 'close' } | { type: 'drop'; path?: unknown }
+  | { type: 'clipboard-invalid' }
   | Exclude<EdDisplayEvent, { type: 'key' }>;
 
 /* Each segment's character widths as display.ts counts them (charWidth), so the window lays characters out as the
@@ -45,6 +46,7 @@ function screen(): EdGuiScreen {
     backend: {
       tty: false, gui: true,
       size: () => { const s = N.guiSize(); return s ? { cols: Math.max(8, s.cols), rows: Math.max(3, s.rows) } : { cols: 80, rows: 24 }; },
+      // The renderer consumes UTF-8 JSON; keep surrogateescape in editor state, not in drawn text.
       draw: m => N.guiDraw(JSON.stringify({
         ...withWidths(m),
         motion: {
@@ -54,7 +56,7 @@ function screen(): EdGuiScreen {
           selection: duration(selectionDuration, 60),
           focus: duration(focusDuration, 100),
         },
-      })),
+      }, (_key, value) => typeof value === 'string' ? value.toWellFormed() : value)),
       bell: () => N.guiAction('bell'),
     },
     theme: () => { const s = N.guiSize(); return s && s.theme ? s.theme : null; },
@@ -74,6 +76,7 @@ const charKey = (ch: string) => (ch === ' ' ? 'SPC' : ch === '\n' || ch === '\r'
 
 /* One event from the window (JSON) for FRAME. ON holds what the program decides: close (the window's close
    button) and drop (a file dropped on the window). */
+let clipboardWarned = false;
 function handle(json: string, frame: EdFrame, on: { close(): void; drop(path: string): void }) {
   let ev: GuiWindowEvent;
   try { ev = JSON.parse(json); } catch (e) { return; }
@@ -82,7 +85,13 @@ function handle(json: string, frame: EdFrame, on: { close(): void; drop(path: st
     case 'key': { const k = Ed.keyName(keydown(ev)); if (k) D.input(frame, { type: 'key', key: k }); return; }
     case 'text': for (const ch of String(ev.text || '')) D.input(frame, { type: 'key', key: charKey(ch) }); return;
     case 'close': on.close(); return;
-    case 'drop': on.drop(String(ev.path)); return;
+    case 'drop': on.drop(Array.isArray(ev.path) ? ev.path.map(unit => String.fromCharCode(unit)).join('') : String(ev.path)); return;
+    case 'clipboard-invalid':
+      if (!clipboardWarned) {
+        clipboardWarned = true;
+        Ed.message('Clipboard text could not be decoded; nothing pasted');
+      }
+      return;
     default: D.input(frame, ev);
   }
 }
