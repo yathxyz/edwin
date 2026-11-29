@@ -7,6 +7,7 @@
 //! The loop is main.rs's: winit's events are pumped (EventLoopExtPumpEvents) between turns of JS, and a helper
 //! thread waits on the signal pipe and edwind's sockets so that either wakes the pump.
 
+mod clipboard;
 mod fades;
 mod font_size;
 mod model;
@@ -17,14 +18,14 @@ mod text;
 
 use crate::bridge;
 use crate::sys::{self, window::Waker, Wake};
+pub(crate) use clipboard::run_helper as run_clipboard_helper;
+use clipboard::{Clipboard, Selection};
 use fades::Fades;
 use model::Model;
 use motion::{CursorMotion, Shape};
 use render::{Projection, Renderer};
 use scroll::Scroll;
 use serde_json::json;
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::mpsc;
@@ -58,6 +59,7 @@ struct App {
     scale: f64,
     pad: f32,
     events: Vec<String>,
+    clipboard: Option<Clipboard>,
     model: Option<Model>,
     cursor: Option<CursorMotion>,
     scroll: Scroll,
@@ -283,13 +285,6 @@ impl App {
             PhysicalKey::Code(c) => format!("{c:?}"),
             PhysicalKey::Unidentified(_) => String::new(),
         };
-        if m.control_key() && m.shift_key() && code == "KeyV" {
-            // Paste from the system clipboard, as a page does on C-S-v.
-            if let Some(text) = bridge::clipboard_text() {
-                self.push(json!({"type": "paste", "text": text}));
-            }
-            return;
-        }
         // AltGr on Windows-style layouts reports Control and Alt with the character they make (AltGr+Q is @ on a
         // German layout): a character other than the key's own is typed, as the page's AltGraph does. With Shift
         // held the key's own character cannot be told from the shifted one, so it stays a C-M- key.
@@ -356,7 +351,7 @@ impl App {
             }
         }
         for (name, arg) in actions {
-            self.action(&name, &arg);
+            self.action(&name, arg);
         }
         if fresh || self.next_frame.is_some_and(|next| now >= next) {
             self.draw();
@@ -400,7 +395,7 @@ impl App {
         cursor.update(pos, shape, now, duration);
     }
 
-    fn action(&mut self, name: &str, arg: &str) {
+    fn action(&mut self, name: &str, arg: String) {
         let Some(g) = self.gfx.as_ref() else { return };
         match name {
             "bell" => {
@@ -420,11 +415,19 @@ impl App {
                     }
                 }
             }
-            "clipboard" => CLIPBOARD.with(|c| {
-                if let Some(cb) = c.borrow().as_ref() {
-                    let _ = cb.borrow_mut().set_text(arg.to_string());
+            "clipboard" | "primary" => {
+                if let Some(cb) = &self.clipboard {
+                    let selection = if name == "primary" { Selection::Primary } else { Selection::Clipboard };
+                    cb.write(selection, arg);
                 }
-            }),
+            }
+            "clipboard-read" | "primary-read" => {
+                let Ok(id) = arg.parse() else { return };
+                let selection = if name == "primary-read" { Selection::Primary } else { Selection::Clipboard };
+                if !self.clipboard.as_mut().is_some_and(|cb| cb.read(selection, id)) {
+                    self.push(json!({"type": "clipboard", "id": id, "text": null}));
+                }
+            }
             _ => trace(&format!("unknown window action {name}")),
         }
     }
@@ -506,7 +509,11 @@ impl ApplicationHandler<Wake> for App {
         }
     }
 
-    fn user_event(&mut self, _el: &ActiveEventLoop, _ev: Wake) {}
+    fn user_event(&mut self, _el: &ActiveEventLoop, _ev: Wake) {
+        while let Some((id, text)) = self.clipboard.as_mut().and_then(Clipboard::try_reply) {
+            self.push(json!({"type": "clipboard", "id": id, "text": text}));
+        }
+    }
 
     fn window_event(&mut self, _el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
         match ev {
@@ -606,10 +613,6 @@ impl ApplicationHandler<Wake> for App {
             _ => {}
         }
     }
-}
-
-thread_local! {
-    static CLIPBOARD: RefCell<Option<Rc<RefCell<arboard::Clipboard>>>> = const { RefCell::new(None) };
 }
 
 /// EDWIN_TRACE's log line (stderr is the terminal's no longer; the trace goes to the log file JS keeps).
@@ -745,6 +748,7 @@ impl Gui {
             scale: 1.0,
             pad: 2.0,
             events: Vec::new(),
+            clipboard: None,
             model: None,
             title: String::new(),
             theme: String::new(),
@@ -777,20 +781,13 @@ impl Gui {
         if app.gfx.is_none() {
             return Err("the window did not open".into());
         }
-        match arboard::Clipboard::new() {
-            Ok(cb) => {
-                let cb = Rc::new(RefCell::new(cb));
-                let reader = cb.clone();
-                CLIPBOARD.with(|c| *c.borrow_mut() = Some(cb));
-                bridge::with(|b| {
-                    b.clipboard = Some(Box::new(move || reader.borrow_mut().get_text().ok()))
-                });
-            }
-            Err(e) => trace(&format!("no clipboard: {e}")),
         bridge::with(|b| {
             b.font_px = app.font_px;
             b.font_override = font_override.is_some();
         });
+        match Clipboard::start(event_loop.create_proxy()) {
+            Ok(clipboard) => app.clipboard = Some(clipboard),
+            Err(e) => trace(&format!("no clipboard worker: {e}")),
         }
         let waker = Waker::start(event_loop.create_proxy());
         Ok(Gui {

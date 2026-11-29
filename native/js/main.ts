@@ -211,7 +211,7 @@ if (!globalThis.EdBooted) { globalThis.EdBootAttach = !!edwind; N.load('native/b
 const host = globalThis.EdHost;
 host.init!();
 globalThis.__native.thaw();
-host.onClipboard = gui ? s => screen!.clipboard(s) : s => { if (s.length <= 100000 && envOf('EDWIN_OSC52') !== '0') out(enc!.clipboard(s)); };
+host.onClipboard = gui ? s => screen!.backend.clipboard.write('clipboard', s) : s => { if (s.length <= 100000 && envOf('EDWIN_OSC52') !== '0') out(enc!.clipboard(s)); };
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
 if (gui) globalThis.EdGui.installSettings();
 

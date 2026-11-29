@@ -18,10 +18,8 @@ pub struct Bridge {
     pub font_override: bool,
     /// The last model drawn (JSON, as display.ts builds it) that the window has not taken yet.
     pub model: Option<String>,
-    /// Actions in the order asked: ("bell", ""), ("clipboard", text), ("iconify", ""), ("raise", "").
+    /// Window actions in request order, with one argument each.
     pub actions: Vec<(String, String)>,
-    /// Reads the system clipboard (set by the window, which owns the clipboard connection).
-    pub clipboard: Option<Box<dyn FnMut() -> Option<String>>>,
 }
 
 thread_local! {
@@ -30,12 +28,4 @@ thread_local! {
 
 pub fn with<R>(f: impl FnOnce(&mut Bridge) -> R) -> R {
     BRIDGE.with(|b| f(&mut b.borrow_mut()))
-}
-
-/// The system clipboard's text, read without holding the bridge (the reader may take a while).
-pub fn clipboard_text() -> Option<String> {
-    let mut reader = with(|b| b.clipboard.take())?;
-    let text = reader();
-    with(|b| b.clipboard = Some(reader));
-    text
 }

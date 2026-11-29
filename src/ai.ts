@@ -932,6 +932,10 @@ async function readSecret(prompt: string) {
       if (k === 'C-g' || k === 'ESC') Ed.quietQuit();
       if (k === 'RET') return s;
       if (k === 'DEL' || k === 'C-h') { s = s.slice(0, -1); continue; }
+      if (k === '<cmd:system-clipboard-yank>' || (k === 'C-y' && E.frame?.backend?.clipboard)) {
+        s += await Ed.display.readClipboard('clipboard') ?? '';
+        continue;
+      }
       if (k === '<cmd:clipboard-yank>' || k === 'C-y') { s += E.pasteText || ''; continue; }
       const ch = Ed.keyChar(k);
       if (ch && ch !== '\n' && ch !== '\t') s += ch;

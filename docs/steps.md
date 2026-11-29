@@ -1018,7 +1018,12 @@ in the terminal; with no terminal either it exits with status 1.
 - **Events.** Keys arrive as the page's keydown does (key, code, modifiers) and are named by the core's own
   `Ed.keyName`, so a key means in the window what it means on the page. An input method's preedit is drawn at the
   cursor and its commit inserted as typed text. Mouse, wheel, focus and resize are `Ed.display.input` events, as in
-  the terminal. Kills and yanks go to the system clipboard; `C-S-v` pastes from it. The close button runs
+  the terminal. Kills and yanks go to the system clipboard. `C-S-v` and `Shift-Insert` paste it directly;
+  `"+p` uses the clipboard and `"*p` uses the primary selection. A mouse selection sets primary and middle click
+  pastes it at the click. `p` and `C-y` pick up outside clipboard text; otherwise `p` uses the unnamed register,
+  Emacs `C-y` uses the kill ring, and Vim Normal `C-y` scrolls. Clipboard reads run off the editor thread.
+  Native Wayland clipboard access uses the compositor's data-control protocol; primary requires selection
+  support there or on X11. The close button runs
   `save-buffers-kill-terminal` (it asks about changed files); a file dropped on the window is visited. The title is
   the buffer's name; the bell asks for attention when the window is not focused; `C-z` iconifies.
 - **One loop.** The window's events, edwind's socket and signals share one thread: winit's loop is pumped with the
@@ -1098,6 +1103,9 @@ Build and run (the prebuilt V8 is downloaded by the `v8` crate's build script, o
   default face in the terminal's own colours. Kills and yanks go to the system clipboard by OSC 52, which reaches it
   over SSH too (`EDWIN_OSC52=0` stops it). Mouse (SGR 1006): a click sets point and selects a window, a drag marks
   a region, the wheel scrolls three lines. Bracketed paste arrives as one insertion; focus events change the cursor.
+  Terminal `p`, `"+p`, `"*p` and `C-y` use Edwin's registers or kill ring (Vim Normal `C-y` scrolls);
+  Edwin does not query OSC 52. If the terminal emulator handles `Shift-Insert`, `C-S-v` or middle click as a
+  paste shortcut, it sends the pasted text to Edwin; otherwise the forwarded event does not read the clipboard.
   The kitty keyboard protocol's first level is asked for, so ESC, `C-i` and `M-` keys are unambiguous where the
   terminal has it; elsewhere a lone ESC waits 25 ms for the rest of a sequence (`EDWIN_ESC_MS`).
 - **Signals.** `C-z` suspends in Vim's states (Normal, Motion, Visual, Insert) and `C-x C-z` in every state.

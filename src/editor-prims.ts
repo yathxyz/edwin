@@ -331,17 +331,50 @@ CMD('kill-ring-save', 'r', 'BEG END', 'Save the region in the kill ring without 
   const b = cur(), [a, z] = region(b, s, e); L.call('kill-new', [b.rope.slice(a, z)]); b.markActive = false; return false;
 });
 alias('copy-region-as-kill', 'kill-ring-save');
-CMD('yank', '*P', '&optional ARG', 'Insert the most recent kill; leave the mark at the start.', ([a]) => {
-  if (!E.killRing.length) signal('error', 'Kill ring is empty');
-  const b = cur(); E.killIdx = truthy(a) && typeof a === 'number' ? a - 1 : 0;
-  b.mark = b.pt; Ed.insertText(b, E.killRing[E.killIdx % E.killRing.length]); E.thisCommand = intern('yank'); return false;
+/* Evil may clamp point after a Normal-state yank; keep the actual inserted range for yank-pop. */
+let nativeYank: { buffer: EdBuffer; start: number; end: number; ver: number } | null = null;
+function insertYank(text: string) {
+  const b = cur(), start = b.pt;
+  b.mark = start;
+  Ed.insertText(b, text);
+  if (E.frame?.backend?.clipboard) nativeYank = { buffer: b, start, end: b.pt, ver: b.ver };
+  E.thisCommand = intern('yank');
+  return false;
+}
+function yankText(text: string) {
+  if (E.killRing[0] !== text) {
+    E.killRing.unshift(text);
+    if (E.killRing.length > 60) E.killRing.pop();
+  }
+  E.killIdx = 0;
+  return insertYank(text);
+}
+Ed.yankText = yankText;
+const yankSelection = (selection: EdClipboardSelection) => Ed.display.readClipboard(selection).then(text => text ? yankText(text) : false);
+CMD('system-clipboard-yank', '*', '', 'Insert text from the native system clipboard.', () => yankSelection('clipboard'));
+CMD('primary-yank', '*', '', 'Insert text from the native primary selection.', () => yankSelection('primary'));
+
+CMD('yank', '*P', '&optional ARG', 'Insert the system clipboard or the most recent kill; leave the mark at the start.', ([a]) => {
+  const local = () => {
+    if (!E.killRing.length) signal('error', 'Kill ring is empty');
+    E.killIdx = truthy(a) && typeof a === 'number' ? a - 1 : 0;
+    return insertYank(E.killRing[E.killIdx % E.killRing.length]);
+  };
+  if (truthy(a) || !E.frame?.backend?.clipboard) return local();
+  E.thisCommand = false; // A canceled read did not yank anything.
+  return Ed.display.readClipboard('clipboard').then(text => text ? yankText(text) : local());
 });
 CMD('yank-pop', '*p', '&optional N', 'Replace the text just yanked with an earlier kill.', ([n]) => {
   if (E.lastCommand !== intern('yank')) signal('user-error', 'Previous command was not a yank');
-  const b = cur(); const s = Math.min(b.pt, b.mark!), e = Math.max(b.pt, b.mark!);
+  const b = cur(), last = nativeYank;
+  let s, e;
+  if (E.frame?.backend?.clipboard) {
+    if (!last || last.buffer !== b || last.ver !== b.ver) return signal('user-error', 'The last yank is no longer here');
+    s = last.start; e = last.end;
+  } else { s = Math.min(b.pt, b.mark!); e = Math.max(b.pt, b.mark!); }
   Ed.deleteText(b, s, e); b.pt = s; b.mark = s;
   E.killIdx = (E.killIdx + optNum(n, 1)) % E.killRing.length;
-  Ed.insertText(b, E.killRing[E.killIdx]); E.thisCommand = intern('yank'); return false;
+  return insertYank(E.killRing[E.killIdx]);
 });
 
 /* ---------- buffers ---------- */

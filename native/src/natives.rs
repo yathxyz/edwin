@@ -557,7 +557,7 @@ fn gui_draw(
     let json = arg_str(scope, &args, 0);
     bridge::with(|b| b.model = Some(json));
 }
-/// An action for the window: bell, clipboard TEXT, iconify, raise.
+/// Queues a window action for the end of this JS turn.
 fn gui_action(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -570,17 +570,6 @@ fn gui_action(
         String::new()
     };
     bridge::with(|b| b.actions.push((name, arg)));
-}
-/// The system clipboard's text, or null.
-fn gui_clipboard(
-    scope: &mut v8::HandleScope,
-    _args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue,
-) {
-    match bridge::clipboard_text() {
-        Some(t) => ret_str(scope, &mut rv, &t),
-        None => rv.set(v8::null(scope).into()),
-    }
 }
 fn args(
     scope: &mut v8::HandleScope,
@@ -762,7 +751,7 @@ macro_rules! natives {
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree, "removeDir" remove_dir, "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,
-            "guiDraw" gui_draw, "guiAction" gui_action, "guiClipboard" gui_clipboard, "client" client, "edwind" edwind,
+            "guiDraw" gui_draw, "guiAction" gui_action, "client" client, "edwind" edwind,
             "windows" windows, "workerCount" worker_count, "workerCreate" worker_create,
             "workerPost" worker_post, "workerTerminate" worker_terminate,
             "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load,

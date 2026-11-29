@@ -406,7 +406,7 @@ test('gui.js: window events reach display.input as the page names them; the back
   assert.deepEqual(s.backend.size(), { cols: 8, rows: 3 }, 'a window is never smaller than 8x3 cells');
   assert.equal(s.backend.tty, false);
   assert.equal(s.theme(), 'light');
-  s.backend.draw({ cols: 8 }); s.backend.bell(); s.clipboard('copied'); s.iconify();
+  s.backend.draw({ cols: 8 }); s.backend.bell(); s.backend.clipboard.write('clipboard', 'copied'); s.iconify();
   assert.deepEqual(calls, [['draw', 8], ['bell', undefined], ['clipboard', 'copied'], ['iconify', undefined]]);
 
   const seen: string[] = [], on = { close: () => { seen.push('close'); }, drop: (p: string) => { seen.push('drop ' + p); } };
@@ -421,16 +421,166 @@ test('gui.js: window events reach display.input as the page names them; the back
     key('Escape', 'Escape');
     key('Enter', 'Enter');
     key('@', 'KeyQ', { ctrlKey: true, altKey: true, altGraph: true });
+    key('V', 'KeyV', { ctrlKey: true, shiftKey: true });
+    key('Insert', 'Insert', { shiftKey: true });
     G.handle(JSON.stringify({ type: 'text', text: 'é a\n' }), frame, on);
     G.handle(JSON.stringify({ type: 'mouse', action: 'down', x: 1, y: 1, button: 0 }), frame, on);
     G.handle(JSON.stringify({ type: 'close' }), frame, on);
     G.handle(JSON.stringify({ type: 'drop', path: '/w/d.txt' }), frame, on);
     G.handle('not json', frame, on);
+
+    const clip = s.backend.clipboard;
+    const clipboard = clip.read('clipboard'), primary = clip.read('primary');
+    const [a, b] = calls.slice(-2);
+    assert.deepEqual([a[0], b[0]], ['clipboard-read', 'primary-read']);
+    assert.notEqual(a[1], b[1]);
+    const reply = (id: unknown, text: string | null) => G.handle(JSON.stringify({ type: 'clipboard', id: Number(id), text }), frame, on);
+    reply(b[1], 'primary');
+    reply(a[1], 'clipboard');
+    assert.deepEqual(await Promise.all([clipboard, primary]), ['clipboard', 'primary']);
+    assert.equal(await clip.read('clipboard'), null, 'a selection owner that never replies does not hold the input queue forever');
+    const stale = calls.at(-1)![1];
+    const next = clip.read('clipboard');
+    reply(stale, 'late');
+    reply(calls.at(-1)![1], null);
+    assert.equal(await next, null, 'a late reply is not delivered to the next read');
   } finally { D.input = input; delete G0.__n; }
-  assert.deepEqual(seen, ['x', 'C-x', 'M-x', 'ESC', 'RET', '@', 'é', 'SPC', 'a', 'RET', 'mouse', 'close', 'drop /w/d.txt']);
+  assert.deepEqual(seen, ['x', 'C-x', 'M-x', 'ESC', 'RET', '@', '<cmd:system-clipboard-yank>', '<cmd:system-clipboard-yank>', 'é', 'SPC', 'a', 'RET', 'mouse', 'close', 'drop /w/d.txt']);
 
   // Segments past U+02FF carry display.ts's widths, so the window cannot count a character otherwise.
   const m = G.withWidths({ lines: [[{ x: 0, w: 3, text: 'abc', f: 0 }, { x: 3, w: 4, text: 'a漢\u0627\u0670', f: 0 }]] });
   assert.equal(m.lines[0][0].cw, undefined);
   assert.deepEqual(m.lines[0][1].cw, [1, 2, 1, 0]);
+});
+
+test('native GUI paste chooses the live clipboard, primary selection or explicitly named register', async () => {
+  type Selection = 'clipboard' | 'primary';
+  const text: Record<Selection, string | null> = { clipboard: null, primary: null };
+  const reads: Selection[] = [], writes: [Selection, string][] = [];
+  const clipboard = {
+    read(selection: Selection) { reads.push(selection); return Promise.resolve(text[selection]); },
+    write(selection: Selection, value: string) { writes.push([selection, value]); text[selection] = value; },
+  };
+  const copy = host.setClipboard;
+  frame.backend.clipboard = clipboard;
+  host.setClipboard = value => { copy.call(host, value); clipboard.write('clipboard', value); };
+  const buffer = (name: string, value: string) => {
+    const b = Ed.getBufferCreate(name);
+    Ed.selectFrame(frame); Ed.setWindowBuffer(b); L.call('evil-normal-state', []);
+    b.text = value; b.pt = 0;
+    return b;
+  };
+  try {
+    const b = buffer('*clipboard choices*', 'alpha\nbeta\n');
+    await type('yyp');
+    assert.equal(b.text, 'alpha\nalpha\nbeta\n', 'a matching local yank stays linewise');
+
+    const block = buffer('*clipboard block*', 'ab\ncd\n');
+    await keys('C-v j y p');
+    assert.equal(block.text, 'aab\nccd\n', 'a matching local yank stays blockwise');
+
+    Ed.setWindowBuffer(b);
+    text.clipboard = 'outside\ntext';
+    b.text = 'abc\n'; b.pt = 0;
+    await type('p');
+    assert.equal(b.text, 'aoutside\ntextbc\n', 'a different desktop value wins as literal text');
+
+    L.call('evil-set-register', ['a', 'named']);
+    b.text = 'abc'; b.pt = 0;
+    const beforeNamed = reads.length;
+    await type('"ap');
+    assert.equal(b.text, 'anamedbc');
+    assert.equal(reads.length, beforeNamed);
+    b.text = 'abc\n'; b.pt = 0;
+    await type('""p');
+    assert.equal(reads.length, beforeNamed, 'explicit unnamed register bypasses the clipboard too');
+
+    b.text = 'abc'; b.pt = 0;
+    await type('"+p');
+    assert.equal(b.text, 'aoutside\ntextbc');
+    assert.equal(reads.at(-1), 'clipboard');
+    text.clipboard = null;
+    b.text = 'abc'; b.pt = 0;
+    await type('"+p');
+    assert.equal(b.text, 'abc', 'an unavailable explicit clipboard does not paste its stale register');
+    await type('p');
+    assert.notEqual(b.text, 'abc', 'the implicit put can fall back to its local register');
+
+    b.text = 'xyz\n'; b.pt = 0;
+    text.clipboard = 'not primary';
+    await type('"*yy');
+    assert.deepEqual(writes.at(-1), ['primary', 'xyz\n']);
+    assert.equal(text.clipboard, 'not primary');
+    await type('"*p');
+    assert.equal(b.text, 'xyz\nxyz\n');
+    assert.equal(reads.at(-1), 'primary');
+    text.primary = null;
+    await type('"*p');
+    assert.equal(b.text, 'xyz\nxyz\n', 'an unavailable primary does not paste its stale register');
+
+    b.text = 'abcd\n'; b.pt = 0;
+    Ed.frameRender();
+    const mouse = (action: string, x: number, button = 0) => Ed.display.input(frame, { type: 'mouse', action, x, y: 0, button });
+    mouse('down', 0); mouse('drag', 2); mouse('up', 2);
+    assert.deepEqual(writes.at(-1), ['primary', 'abc'], 'finished mouse drag owns only the primary selection');
+    assert.equal(text.clipboard, 'not primary');
+    L.call('evil-normal-state', []);
+    text.primary = 'selection';
+    mouse('down', 1, 1);
+    await Ed.whenIdle();
+    assert.equal(b.text, 'aselectionbcd\n');
+    assert.equal(reads.at(-1), 'primary');
+
+    L.call('kill-new', ['previous']);
+    b.text = ''; b.pt = 0;
+    await keys('C-y');
+    assert.equal(b.text, '', 'owned clipboard does not replace the Evil scroll action');
+    const beforeYank = writes.length;
+    text.clipboard = 'desktop';
+    await keys('C-y');
+    assert.equal(b.text, 'desktop');
+    await keys('M-y');
+    assert.equal(b.text, 'previous', 'yank-pop replaces the entire external yank even after Evil clamps point');
+    assert.equal(writes.length, beforeYank, 'yanking or cycling external text does not republish it');
+    assert.equal(text.clipboard, 'desktop');
+
+    b.text = ''; b.pt = 0;
+    text.clipboard = 'insert yank';
+    await keys('i C-y ESC');
+    assert.equal(b.text, 'insert yank');
+
+    let answer: unknown;
+    L.CMD('native-clipboard-test-prompt', async () => [await Ed.readMini('Test: ')], 'TEXT', '', ([value]: unknown[]) => { answer = value; });
+    text.clipboard = 'minibuffer clipboard';
+    await feed(['<cmd:native-clipboard-test-prompt>', '<cmd:system-clipboard-yank>', 'RET']);
+    assert.equal(answer, 'minibuffer clipboard');
+  } finally {
+    delete frame.backend.clipboard;
+    host.setClipboard = copy;
+  }
+});
+
+test('native puts preserve input order and discard replies after the destination changes', async () => {
+  let requested = Promise.withResolvers<void>(), reply = Promise.withResolvers<string>();
+  frame.backend.clipboard = { read() { requested.resolve(); return reply.promise; } };
+  const src = Ed.getBufferCreate('*clipboard order*'), other = Ed.getBufferCreate('*clipboard other*');
+  Ed.selectFrame(frame); Ed.setWindowBuffer(src); L.call('evil-normal-state', []);
+  src.text = 'abc'; src.pt = 0; other.text = 'untouched';
+  try {
+    Ed.feedKey('p'); Ed.feedKey('a'); Ed.feedKey('!'); Ed.feedKey('ESC');
+    await requested.promise;
+    assert.equal(src.text, 'abc', 'later keys wait for the put command');
+    reply.resolve('X');
+    await Ed.whenIdle();
+    assert.equal(src.text, 'aX!bc');
+
+    requested = Promise.withResolvers<void>(); reply = Promise.withResolvers<string>();
+    Ed.feedKey('p');
+    await requested.promise;
+    Ed.setWindowBuffer(other);
+    reply.resolve('late');
+    await Ed.whenIdle();
+    assert.equal(src.text, 'aX!bc');
+    assert.equal(other.text, 'untouched');
+  } finally { delete frame.backend.clipboard; }
 });
