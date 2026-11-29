@@ -274,10 +274,7 @@ if (!edwind) for (const f of globalThis.EdNativeLateFiles) N.load(f);
 N.load('brain-status');
 N.load('native/module-manager');
 /* A remote edwind supplies Scheme code: don't let it initiate SSH from this machine. */
-if (!edwind || !isRemote(edwind[0])) {
-  N.load('native/remote-helper');
-  N.load('native/remote-files');
-}
+if (!edwind || !isRemote(edwind[0])) N.load('native/remote-files');
 const host = globalThis.EdHost;
 host.init!();
 globalThis.__native.thaw();
