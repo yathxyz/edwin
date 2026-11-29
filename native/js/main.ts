@@ -2,8 +2,8 @@
    window of its own (DT2, --gui). Under the name edwinclient it is a frame of an edwind, as emacsclient is of an
    Emacs daemon. On Windows, edwin also attaches when explicitly pointed at a remote edwind.
 
-     edwin [-nw | -g] [-R] [+LINE] [FILE | DIR | -]...
-     edwinclient [-t | -c] [-R] [-a] [--socket PATH | --remote HOST:SOCKET] [+LINE] [FILE | DIR | -]...
+     edwin [-nw | -g] [--title NAME] [-R] [-f COMMAND] [+LINE[:COL]] [FILE | DIR | -]...
+     edwinclient [-t | -c [-n]] [--title NAME] [-R] [-a] [--socket PATH | --remote HOST:SOCKET] [-f COMMAND] [+LINE[:COL]] [FILE | DIR | -]...
      edwinclient [-a] [--socket PATH | --remote HOST:SOCKET] -e FORM...
 
    The core runs as a model frame (display.ts) drawn by term.ts, or by the window (gui.ts and the Rust side's
@@ -11,33 +11,45 @@
    (host-native.ts). edwinclient's edwind is the one main.rs attached to before anything was drawn (N.edwind()); the
    notes under its notes directory are opened through it, shared with the browser's frames. Through --remote
    HOST:SOCKET it is the edwind on another machine, reached through ssh (DT3); its notes are then named as they are
-   under its notes directory. -e evaluates each FORM in edwind and prints its value, with no frame. The process
+   under its notes directory. -e evaluates each FORM in edwind and prints its value, with no frame; -f runs
+   COMMAND in the new frame, once the files are visited, as the key <cmd:COMMAND> would. -n (with -c) returns at
+   once: main.rs checks the display and the edwind, then runs the same line without -n detached, its standard
+   error appended to the log (prelude.ts). The process
    ends with the status the user asked for: :q, :wq, ZZ and C-x C-c give 0, :cq gives 1 (or its argument), so git
    commit and sudoedit can tell an abort. C-z suspends to the shell; fg resumes (in the window, C-z iconifies it). */
 (function () {
 'use strict';
 const N = globalThis.__n, H = globalThis.EdNativeHost, T = globalThis.EdTerm;
 const client = N.client(), windows = N.windows(), NAME = client ? 'edwinclient' : 'edwin';
-/* The command line, as parseArgs reads it. line: +LINE (Infinity for + alone); files: with -e, the FORMs (every
-   argument after it, and a FILE before it too, as emacsclient takes them). */
-interface MainOpts { files: string[]; line: number | null; readOnly: boolean; eval: boolean; stdin: boolean; help: boolean; version: boolean }
+/* The command line, as parseArgs reads it. line: +LINE (Infinity for + alone); col: +LINE:COL's COL, in characters
+   from 1; files: with -e, the FORMs (every argument after it, and a FILE before it too, as emacsclient takes them);
+   funcall: -f's COMMAND. */
+interface MainOpts { files: string[]; line: number | null; col: number | null; funcall: string | null; readOnly: boolean; eval: boolean; stdin: boolean; help: boolean; version: boolean }
+/* -f's COMMAND, as main.rs checks it: a command's name, never a form. Printable ASCII of the kinds a symbol is made
+   of, with nothing that could open a form, a string or a comment. */
+const COMMAND_NAME = /^[A-Za-z0-9!$%&*+\-./:=?@^_~]+$/;
 const VERSION = `${NAME} DT3`;
 const LEAVE = `Leave with :q (or :wq, ZZ, C-x C-c); :cq leaves with exit status 1.
 ${windows ? 'Shell suspend is not supported on Windows.' : 'C-z suspends to the shell.'}`;
-const USAGE = client ? `Usage: edwinclient [OPTION]... [+LINE] [FILE | DIR]...
+const USAGE = client ? `Usage: edwinclient [OPTION]... [+LINE[:COL]] [FILE | DIR]...
        edwinclient [OPTION]... -e FORM...
 Edit FILEs or browse DIRs in a frame of edwind, Edwin's daemon (edwin --daemon), in this terminal or in a window.
 
   -t, -nw, --tty     a frame in this terminal (the default)
   -c, --create-frame a frame in a window of its own (EDWIN_FONT="Family 11" sets its font)
+  -n, --no-wait      ${windows ? 'not supported on Windows' : 'with -c: return at once, leaving the window open (once its display and the edwind answer)'}
   --geometry=COLSxROWS  the window's first size in characters (100x36)
+  --title NAME       the window's title, whatever it shows (its app_id and WM_CLASS are edwin)
   -e, --eval         the arguments that follow are Scheme forms: evaluate each in edwind and print its value
+  -f, --funcall COMMAND  run the command named COMMAND in the frame once the files are open (a name that
+                     is no command ends edwinclient with status 1)
   -R, --read-only    visit the files read-only
   --socket PATH      the edwind listening on PATH
   --remote HOST:SOCKET  the edwind listening on SOCKET on HOST, through ssh; FILEs are then its notes, by
                      their names under its notes directory
   -a, --start-daemon ${windows ? 'not supported on Windows' : 'start your own edwind (edwin --daemon) when none answers'}
   +LINE, +           start on line LINE of the first file (+ alone: its last line)
+  +LINE:COL          start there on character COL of the line (from 1)
   -                  edit what arrives on standard input
   -h, --help         show this text;  --version  show the version
 
@@ -45,7 +57,7 @@ Without --socket or --remote the edwind is the one on $EDWIN_SOCKET, else on ${w
 when none answers edwinclient says so and exits with status 1. Notes under edwind's notes directory are its
 buffers, shared with its other frames; every other file is this frame's own.
 ${LEAVE} edwind's init file is the one that runs.
-` : `Usage: edwin [OPTION]... [+LINE] [FILE | DIR]...
+` : `Usage: edwin [OPTION]... [+LINE[:COL]] [FILE | DIR]...
        edwin --module-install NAME | --module-update NAME [VERSION] | --module-remove NAME
        edwin --module-list | --module-index-update
 Edit FILEs or browse DIRs in Edwin, in this terminal or in a window. ${windows ? 'Set $EDWIN_SOCKET to ssh://HOST/SOCKET to attach remotely.' : 'edwin never attaches to edwind; edwinclient does.'}
@@ -53,11 +65,15 @@ Edit FILEs or browse DIRs in Edwin, in this terminal or in a window. ${windows ?
   -nw, -t, --no-window  use this terminal (the default)
   -g, --gui          open a window (EDWIN_FONT="Family 11" sets its font)
   --geometry=COLSxROWS  the window's first size in characters (100x36)
+  --title NAME       the window's title, whatever it shows (its app_id and WM_CLASS are edwin)
+  -f, --funcall COMMAND  run the command named COMMAND once the files are open (a name that is no command
+                     ends edwin with status 1)
   -R, --read-only    visit the files read-only
 ${windows ? `  --remote HOST:SOCKET  attach to edwind through SSH; FILEs are its notes
   --daemon           not supported on Windows` : `  --daemon           start your own edwind in the background (--fg-daemon: in the foreground), for
                      edwinclient to attach to, as emacsclient does to emacs --daemon`}
   +LINE, +           start on line LINE of the first file (+ alone: its last line)
+  +LINE:COL          start there on character COL of the line (from 1)
   -                  edit what arrives on standard input
   -h, --help         show this text;  --version  show the version
   --module-install NAME  approve and install a module from the index
@@ -78,8 +94,8 @@ trace('main');
 
 /* main.rs read the same command line before V8 started, and acted on it only when this finds nothing wrong. */
 function parseArgs(argv: string[]) {
-  const o: MainOpts = { files: [], line: null, readOnly: false, eval: false, stdin: false, help: false, version: false };
-  let opts = true, named = 0, forms = 0;
+  const o: MainOpts = { files: [], line: null, col: null, funcall: null, readOnly: false, eval: false, stdin: false, help: false, version: false };
+  let opts = true, named = 0, forms = 0, noWait = false, window = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (o.eval) { o.files.push(a); forms++; continue; }
@@ -92,11 +108,34 @@ function parseArgs(argv: string[]) {
       const g = /^(\d+)x(\d+)$/.exec(a.slice(11));
       if (!g || Number(g[1]) > 0xffffffff || Number(g[2]) > 0xffffffff) throw new Error(`--geometry wants COLSxROWS, not ${a.slice(11)}`);
     }
+    /* main.rs titled the window: the next argument, whatever it is, or what follows =. */
+    else if (/^--title(=|$)/.test(a)) {
+      if (!(a.includes('=') ? a.slice(8) : argv[++i])) throw new Error('--title needs a name');
+    }
+    /* -f COMMAND: the next argument whatever it is, as main.rs takes it, or what follows =. Once: a second command
+       fed behind the first would be read by the first's prompt, if it has one, as its answer. */
+    else if (/^(-f|--funcall(=.*)?)$/.test(a)) {
+      const flag = a.replace(/=.*/, ''), v = a.includes('=') ? a.slice(10) : argv[++i];
+      if (o.funcall !== null) throw new Error('-f runs one command; give it once');
+      if (!v) throw new Error(`${flag} needs a command's name`);
+      if (!COMMAND_NAME.test(v)) throw new Error(`${flag} takes a command's name, not ${v}`);
+      o.funcall = v;
+    }
     else if (a === '-R' || a === '--read-only') o.readOnly = true;
     else if (a === '-') o.stdin = true;
-    else if (/^\+\d*$/.test(a)) o.line = a === '+' ? Infinity : Number(a.slice(1));
+    /* +, +LINE and +LINE:COL; any other +... is a file name, as Emacs takes it, so main.rs (which leaves it to this)
+       and this agree. */
+    else if (/^\+(\d+(:\d+)?)?$/.test(a)) {
+      const [l, c] = a.slice(1).split(':');
+      o.line = a === '+' ? Infinity : Number(l);
+      o.col = c === undefined ? null : Number(c);
+    }
     else if (!client && ['-nw', '--no-window', '-t', '-g', '--gui'].includes(a)) { /* main.rs chose */ }
-    else if (client && ['-t', '-nw', '--tty', '-c', '--create-frame', '-a', '--start-daemon'].includes(a)) { /* main.rs chose, or started it */ }
+    /* main.rs chose (the last of these wins), started edwind, or detached */
+    else if (client && ['-c', '--create-frame'].includes(a)) window = true;
+    else if (client && ['-t', '-nw', '--tty'].includes(a)) window = false;
+    else if (client && ['-n', '--no-wait'].includes(a)) noWait = true;
+    else if (client && ['-a', '--start-daemon'].includes(a)) { /* main.rs started it */ }
     else if (client && (a === '-e' || a === '--eval')) o.eval = true;
     else if ((client && /^--socket(=|$)/.test(a)) || ((client || windows) && /^--remote(=|$)/.test(a))) {
       const v = a.includes('=') ? a.slice(a.indexOf('=') + 1) : argv[++i];
@@ -110,18 +149,26 @@ function parseArgs(argv: string[]) {
       throw new Error('for a local edwind on Windows, use edwinclient.exe --socket PIPE');
     }
     else if (a.startsWith('-') && a.length > 1) {
-      const theirs = !client && /^(-a|-c|-e|--(standalone|socket|remote|start-daemon|create-frame|eval)(=.*)?)$/.test(a);
+      const theirs = !client && /^(-a|-c|-e|-n|--(standalone|socket|remote|start-daemon|create-frame|eval|no-wait)(=.*)?)$/.test(a);
       throw new Error(`unknown option ${a} (${theirs ? 'edwin never attaches to edwind; edwinclient does' : NAME + ' --help lists them'})`);
     }
     else o.files.push(a);
   }
   if (o.eval && !forms && !o.help && !o.version) throw new Error('-e needs a form');
+  if (o.eval && o.funcall !== null) throw new Error('-f runs a command in a frame, and -e opens none');
+  /* As main.rs refuses them, before it detaches: the frame left behind is a window, and outlives standard input. */
+  if (noWait && !o.help && !o.version) {
+    if (o.eval) throw new Error('-n leaves a frame open, and -e opens none');
+    if (!window) throw new Error('-n leaves the frame in a window of its own: give -c');
+    if (o.stdin) throw new Error('-n reads no standard input (-): the frame outlives this command');
+  }
   return o;
 }
 
 const argv = N.args();
 if (!client && argv[0]?.startsWith('--module-')) {
   if (!globalThis.EdBooted) N.load('native/boot');
+  N.load('native/module-manager');
   globalThis.EdNativeModules.cli(argv);
   return;
 }
@@ -205,8 +252,9 @@ const backend: EdDisplayBackend = gui ? screen!.backend : {
   draw: m => { if (terminalActive) N.ttyWrite(enc!.draw(m)); },
   bell: () => out(enc!.bell()),
 };
-/* The theme: EDWIN_THEME, else the background colour the terminal reports (the desktop's, in the window), else
-   COLORFGBG, else dark. */
+/* The theme: EDWIN_THEME, else what the terminal reports (the desktop's, in the window), else COLORFGBG, else
+   dark. A terminal reports its background colour and its colour scheme (asked after the background, and sent
+   again whenever it changes, so the frame follows the terminal); the later report wins. */
 const forced = /^(dark|light)$/.test(envOf('EDWIN_THEME')) ? envOf('EDWIN_THEME') as 'dark' | 'light' : null;
 const fgbg = /;(\d+)$/.exec(envOf('COLORFGBG'));
 let theme = forced || (gui && screen!.theme()) || (fgbg ? (Number(fgbg[1]) === 7 || Number(fgbg[1]) >= 9 ? 'light' : 'dark') : 'dark');
@@ -221,6 +269,12 @@ let firstId: number | null = edwind ? edwind[1] : null;
 
 /* ---------- the core: in the startup snapshot already (boot.ts, edwin's), or loaded now (edwinclient's) ---------- */
 if (!globalThis.EdBooted) { globalThis.EdBootAttach = !!edwind; N.load('native/boot'); trace('core loaded'); }
+/* Load the renderer, views and SSH backend after snapshot restore but before user init. */
+if (!edwind) for (const f of globalThis.EdNativeLateFiles) N.load(f);
+N.load('brain-status');
+N.load('native/module-manager');
+/* A remote edwind supplies Scheme code: don't let it initiate SSH from this machine. */
+if (!edwind || !isRemote(edwind[0])) N.load('native/remote-files');
 const host = globalThis.EdHost;
 host.init!();
 globalThis.__native.thaw();
@@ -256,6 +310,9 @@ async function quit(code: number) {
     Ed.message(`${refused[0].name}: ${refused[0].saveError}; not quitting`); Ed.scheduleRender();
     return;
   }
+  /* The language servers are told to shut down and exit, each KILLed past its bounds (under 2 s together);
+     main.rs ends any child still left. */
+  try { await Ed.lsp.shutdownAll(); } catch (e) { console.error(e); }
   try { host.suspend!(); } catch (e) { console.error(e); }
   finish(code, attached?.unconfirmed ? `${NAME}: edwind had not confirmed ${attached.unconfirmed} edit(s) when ${NAME} quit` : undefined);
 }
@@ -296,6 +353,8 @@ function dispatch(evs: EdTermEvent[]) {
         const [r, g, b] = [1, 3, 5].map(i => parseInt(ev.value.slice(i, i + 2), 16));
         const t = 0.2126 * r + 0.7152 * g + 0.0722 * b < 128 ? 'dark' : 'light';
         if (t !== theme) { theme = t; if (frame) Ed.display.setTheme(frame, theme); }
+      } else if (ev.kind === 'scheme' && !forced) {
+        if (ev.value !== theme) { theme = ev.value; if (frame) Ed.display.setTheme(frame, theme); }
       } else if (ev.kind === 'da1') fenceDone!();
       continue;
     }
@@ -449,6 +508,11 @@ async function start() {
   }
   screen?.restoreFont(host);
   trace('booted');
+  /* -f's name, checked once the init files (edwind's, or the user's own) have defined their commands, and before
+     a file is visited: a name that is no command changes nothing. The name is only interned, never read. */
+  if (opts.funcall !== null && !Ed.isCommand(L.intern(opts.funcall))) {
+    finish(1, `${NAME}: ${opts.funcall} is not a command`); return;
+  }
   const bootMessage = edwind ? E.echo : '';
   let first: EdBuffer | null = null;
   if (stdin) {
@@ -490,8 +554,14 @@ async function start() {
   trace('visited');
   const view = frame || await makeFrame();
   if (first && !first.dired && opts.line !== null) {
-    const n = opts.line === Infinity ? Ed.lineCountB(first) : opts.line;
-    first.pt = Ed.lineStartB(first, Math.min(n, Ed.lineCountB(first)));
+    const n = opts.line === Infinity ? Ed.lineCountB(first) : opts.line, t = first.rope;
+    let p = Ed.lineStartB(first, Math.min(n, Ed.lineCountB(first)));
+    /* COL counts characters, not UTF-16 units or display cells; past the line's end it stops there, and in
+       normal state the cursor then sits on the last one, as Vim puts it. */
+    const end = Ed.eol(t, p);
+    for (let c = 1; c < (opts.col ?? 1) && p < end; c++) p += t.codePointAt(p)! > 0xffff ? 2 : 1;
+    first.pt = p;
+    if (Ed.hooks.clampPoint) Ed.hooks.clampPoint(first);
     view.sel!.pt = first.pt;
   }
   /* Said once the frame is there: the echo area belongs to a frame. */
@@ -504,6 +574,8 @@ async function start() {
   const restored = await Ed.layouts.start(attached?.socket, noFiles);
   if (!restored && !edwind && noFiles) EdStartScreen.show();
   Ed.render();
+  /* As the key <cmd:NAME> (the window's close button's way), after +LINE:COL has placed point. */
+  if (opts.funcall !== null) Ed.feedKey(`<cmd:${opts.funcall}>`);
   if (N.env('EDWIN_TRACE')) setTimeout(() => trace('first draw'), 0);
 }
 start().catch(e => finish(70, `${NAME}: ` + (e && e.stack || e)));

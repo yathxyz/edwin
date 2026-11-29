@@ -70,6 +70,40 @@ test('a deletion that collides with the main point leaves only one cursor there'
   assert.equal(ed.text(), 'ab!fghi!jkl');
 });
 
+test('workspace edit observers see every buffer committed and the selected cursors reconciled', async () => {
+  show('abcd');
+  const other = ed.E.current;
+  show('abcdefghijkl', 3);
+  const own = ed.E.current;
+  ed.eval('(add-cursor 6) (add-cursor 10)');
+  const before = cursors();
+  const { Ed, L } = ed, command = 'cursor-test-workspace-edit';
+  L.CMD(command, '', '', '', () => {
+    Ed.applyWorkspaceOps([{ b: other, ops: [[0, 1, 'XX']] }, { b: own, ops: [[2, 3, '']] }], own);
+    return false;
+  });
+  const observe = Ed.hooks.edited, seen: unknown[] = [];
+  Ed.hooks.edited = (b: unknown, entry: unknown) => {
+    if (b === other || b === own) seen.push([b === other, entry, other.text, own.text, points()]);
+    observe?.(b, entry);
+  };
+  try { await Ed.runCommand(L.intern(command)); } finally { Ed.hooks.edited = observe; }
+  assert.deepEqual(seen, [
+    [true, null, 'XXbcd', 'abfghijkl', [3, 7]],
+    [false, null, 'XXbcd', 'abfghijkl', [3, 7]],
+  ]);
+  const after = cursors();
+  await ed.keys('u');
+  assert.equal(own.text, 'abcdefghijkl');
+  assert.deepEqual(cursors(), before);
+  await ed.keys('C-r');
+  assert.equal(own.text, 'abfghijkl');
+  assert.deepEqual(cursors(), after);
+  Ed.setWindowBuffer(other);
+  await ed.keys('u');
+  assert.equal(other.text, 'abcd');
+});
+
 test('overlapping active selections are edited as a union, not twice', async () => {
   show('0123456789', 2);
   ed.eval('(evil-emacs-state) (set-mark 5) (add-cursor 4 7) (add-cursor 8 10)');

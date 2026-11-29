@@ -4,27 +4,44 @@ import { Worker, isMainThread, workerData } from 'node:worker_threads';
 import { onProcessStop } from './platform.mts';
 
 export type DaemonOptions = { config: string; mode: 'run' | 'check' | 'export' | 'roots' | 'primitives'; exportDir?: string };
-function options(argv: string[]): DaemonOptions | null {
+const USAGE = `Usage: edwind --config PATH [--check | --export DIR | --write-roots | --primitives]
+edwind, Edwin's text daemon: the buffers and the Lisp machine every Edwin frame shares, on the endpoint its config names.
+
+  --config PATH  the config (JSON: socket, notesDir, stateDir, ...); edwind runs and serves until stopped
+  --check        verify every journal and snapshot offline, then exit
+  --export DIR   write every live buffer's text to DIR, then exit
+  --write-roots  print the write roots, one per line
+  --primitives   print the primitive registry as JSON
+  -h, --help     show this text
+
+Your own edwind starts with \`edwin --daemon\`, which writes its config and runs edwind with it; edwinclient
+attaches to it. A system's is the NixOS service services.edwind.
+`;
+
+function usage(why: string): never {
+  writeSync(2, `edwind: ${why}\n${USAGE}`);
+  process.exit(2);
+}
+function options(argv: string[]): DaemonOptions {
   let config: string | undefined, exportDir: string | undefined, mode: DaemonOptions['mode'] = 'run';
   for (let i = 0; i < argv.length; i++) {
-    switch (argv[i]) {
-      case '--config': config = argv[++i]; break;
+    const arg = argv[i];
+    switch (arg) {
+      case '-h': case '--help': writeSync(1, USAGE); process.exit(0);
+      case '--config': config = argv[++i]; if (!config) usage('--config needs a path'); break;
       case '--check': mode = 'check'; break;
-      case '--export': mode = 'export'; exportDir = argv[++i]; break;
+      case '--export': mode = 'export'; exportDir = argv[++i]; if (!exportDir) usage('--export needs a directory'); break;
       case '--write-roots': mode = 'roots'; break;
       case '--primitives': mode = 'primitives'; break;
-      default: return null;
+      default: usage(arg.startsWith('-') ? `unknown option ${arg}` : `no file arguments (${arg}); edit files with edwinclient FILE`);
     }
   }
-  return config && (mode !== 'export' || exportDir) ? { config, mode, exportDir } : null;
+  if (!config) usage('no --config PATH. To start your own edwind, run `edwin --daemon`: it writes the config and starts edwind with it');
+  return { config, mode, exportDir };
 }
 
 const argv = process.argv.slice(2);
 const opts = isMainThread ? options(argv) : workerData as DaemonOptions;
-if (!opts) {
-  process.stderr.write('usage: edwind --config PATH [--check | --export DIR | --write-roots | --primitives]\n');
-  process.exit(2);
-}
 const MIN_NODE = [22, 13];
 const [major, minor] = process.versions.node.split('.').map(Number);
 if (major < MIN_NODE[0] || (major === MIN_NODE[0] && minor < MIN_NODE[1])) {

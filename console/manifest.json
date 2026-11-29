@@ -28,6 +28,17 @@
   "src/agent-sessions.js",
   "src/agent-transcript.js",
   "src/agent-prompts.js",
+  "src/proc.js",
+  "src/vc.js",
+  "src/vc-diff.js",
+  "src/vc-git.js",
+  "src/vc-jj.js",
+  "src/compile.js",
+  "src/lsp-rpc.js",
+  "src/syntax.js",
+  "src/editorconfig.js",
+  "src/format.js",
+  "src/lsp.js",
   "src/ot.js",
   "src/sync.js",
   "src/scheme-dev.js",
@@ -50,6 +61,10 @@
   "scm/brain.scm",
   "scm/pi.scm",
   "scm/gptel.scm",
+  "scm/prog.scm",
+  "scm/next-error.scm",
+  "scm/lsp.scm",
+  "scm/lispy.scm",
   "scm/debug.scm"
  ]
 }

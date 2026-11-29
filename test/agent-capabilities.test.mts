@@ -10,7 +10,8 @@ import { clientSurface } from './agent-client-surface.mts';
 
 test('unconfigured served clients: loading the three scripts adds only dormant Ed installers', async t => {
   // Explicit control inventory, not an agent-name filter applied to the subject under test.
-  const main = 'scheme runtime text file-codec fuzzy undo-tree editor-core multiple-cursors editor-prims evil-core pool complete extras stack ai evil-ex org markdown inline-images dired brain palette start-screen ot sync scheme-dev scheme-repl history-view window-tabs window-layouts display'.split(' ');
+  // Both clients boot the same ordinary runtime; only the subject loads the three optional installers.
+  const ordinary = 'scheme runtime text file-codec fuzzy undo-tree editor-core multiple-cursors editor-prims evil-core pool complete extras stack ai evil-ex org markdown inline-images dired brain palette start-screen proc vc vc-diff vc-git vc-jj compile lsp-rpc syntax editorconfig format lsp ot sync scheme-dev scheme-repl history-view window-tabs window-layouts display'.split(' ');
   const installers = ['installAgentSessions', 'installAgentTranscript', 'installAgentPrompts'];
   // Native boot's FILES is checked against host-node's in native.test.mts. Check the pages' load order too.
   for (const page of ['index.html', 'console/index.html']) {
@@ -21,7 +22,7 @@ test('unconfigured served clients: loading the three scripts adds only dormant E
   const daemon = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: undefined } });
   try {
     for (const host of ['browser', 'node'] as const) await t.test(host, async () => {
-      const control = await clientSurface(dir.cfg.socket, main, host);
+      const control = await clientSurface(dir.cfg.socket, ordinary, host);
       const loaded = await clientSurface(dir.cfg.socket, FILES, host);
       for (const name of installers) {
         assert.ok(!Object.hasOwn(control.ed, name), name);

@@ -47,6 +47,9 @@ Markup stays editable; headings fold as in Org. Also supports [[wiki links]], ((
 ^anchors, key:: fields and [#A] priorities."
   #f)
 
+;; Markdown has no line comment: gc and M-; wrap each line in an HTML comment, as markdown-mode does.
+(set-comment-syntax! 'markdown-mode #f "<!--" "-->")
+
 ;;;; Editing commands (the text work is in markdown.ts)
 
 (define-command (markdown-outline-enter)

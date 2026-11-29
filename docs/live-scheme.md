@@ -22,8 +22,9 @@ for region evaluation). REPL commands also run once; ordinary editing still uses
 | Full documentation and definition | `C-c C-d` | `SPC m e h` |
 | Jump to definition only | `M-.` | `SPC m e j` |
 
-While you type a call, its argument list appears in the echo area. `M-x find-definition`
-prompts for a name; it visits the recorded source if available, otherwise reports the location.
+While you type a call, its argument list appears in the echo area; in large buffers it waits
+until you pause typing. `M-x find-definition` prompts for a name; it visits the recorded source
+if available, otherwise reports the location.
 `M-x apropos` lists bound names matching a regexp, and `M-x inspect-expression` opens the
 inspector on an expression's value. Bundled Scheme source is available; embedded JavaScript
 and native primitive implementations may not be available to visit.

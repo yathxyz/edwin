@@ -263,18 +263,18 @@ test('preflights even hidden history and asks about canonical targets outside th
     return path === '/work/link.txt' ? '/outside/secret.txt' : path;
   };
   Ed.host.files = { cwd: '/work', resolve: pathOf, truename, label: pathOf,
-    readRegular: (path: string) => { reads.push(path); return 'fixture contents'; } };
+    readRegular: (path: string) => { reads.push(path); return path.endsWith('/.editorconfig') ? null : 'fixture contents'; } };
   t.after(() => { delete Ed.host.files; frame.destroy(); });
   saved('hidden-path', [tab(leaf('/work/file.txt')), tab(leaf('/work/other.txt'), [fileRef('link.txt')])]);
   const start = async () => { await keys('M-x'); await type('layout-restore'); await keys('RET'); await type('hidden-path'); await keys('RET'); };
   await start();
   assert.equal(E.mini.prompt, 'Layout requests "/outside/secret.txt". Open it? (yes or no) ');
-  assert.deepEqual(reads, [], 'all confirmations precede even the first tab’s read');
+  assert.equal(reads.length, 0, 'all confirmations precede even the first tab’s read');
   await type('no'); await keys('RET');
   assert.equal(E.sel, original);
-  assert.deepEqual(reads, []);
+  assert.equal(reads.length, 0);
   await start(); await type('yes'); await keys('RET');
-  assert.deepEqual(reads, ['/work/file.txt', '/work/other.txt', '/outside/secret.txt']);
+  assert.deepEqual(reads.filter(path => !path.endsWith('/.editorconfig')), ['/work/file.txt', '/work/other.txt', '/outside/secret.txt']);
   assert.equal(E.win.text, 'fixture contents');
 });
 

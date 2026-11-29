@@ -1,12 +1,12 @@
 /* The native host (DT1): the same names as host-browser.ts and host-node.cts (R4.1), for Edwin's core inside
    the desktop shell (native, a Rust program with V8 in it). The shell gives it __n, its natives:
-   files, the terminal, sockets, the environment, exit. Unlike the page and edwind, this host has a file
+   files, the terminal, sockets, child processes (host.proc), the environment, exit. Unlike the page and edwind, this host has a file
    system the user edits directly: host.files, which the core's Store reads and writes (a file name is a
    path, relative to the directory edwin started in).
 
    Storage (recentf, savehist, save-place, the core's persistent tables) is one JSON file in the state
    directory, written atomically when a table changes (after a pause), when the program suspends and when it
-   ends. Shipped Scheme comes from the binary (__scm); the user's own from ~/.config/edwin/. */
+   ends. Shipped Scheme comes from the binary on demand; the user's own from ~/.config/edwin/. */
 (function () {
 'use strict';
 const N = globalThis.__n;
@@ -15,7 +15,7 @@ const windows = N.windows();
 const env = (k: string) => { const v = N.env(k); return v === undefined || v === null || v === '' ? null : v; };
 /* The directories are the process's: read by init(), when the program starts (not when the startup snapshot
    was made). */
-let HOME = '/', CWD = '/', CONFIG_DIR = '/', STATE_DIR = '/';
+let HOME = '/', CWD = '/', CONFIG_DIR = '/', STATE_DIR = '/', TEMP: string[] = [];
 const slashes = (p: string) => windows ? p.replace(/\\/g, '/') : p;
 const VOLUME = /^(?:[a-z]:\/|\/\/[^/]+\/[^/]+\/?)/i;
 const join = (a: string, b: string) => (b.startsWith('/') || (windows && VOLUME.test(b)) ? b : (a.endsWith('/') ? a : a + '/') + b);
@@ -56,6 +56,9 @@ function readDirs() {
   if (windows) { HOME = normalize(HOME); CWD = normalize(CWD); }
   CONFIG_DIR = join(slashes(env('XDG_CONFIG_HOME') || join(HOME, '.config')), 'edwin');
   STATE_DIR = join(slashes(env('XDG_STATE_HOME') || join(HOME, '.local/state')), 'edwin');
+  /* The system's temporary directory, by its true name. Do not track changes to files under it. */
+  const tmp = windows ? env('TMP') || env('TEMP') || env('USERPROFILE') : env('TMPDIR') || '/tmp';
+  TEMP = tmp ? [truename(tmp)] : [];
 }
 readDirs();
 
@@ -70,8 +73,9 @@ function readDisk(name: string, coding?: EdFileCoding, known?: EdReadCoding) {
   const [bytes, revision] = snapshot;
   return { ...EdFileCodec.decode(bytes, coding ?? (known?.revision === revision ? known.coding : undefined)), revision };
 }
+const readRegularBytes = (name: string, maxBytes: number) => N.readRegularFileBytes(resolve(name), maxBytes);
 function readRegularDisk(name: string, maxBytes: number) {
-  const bytes = N.readRegularFileBytes(resolve(name), maxBytes);
+  const bytes = readRegularBytes(name, maxBytes);
   return bytes === null ? null : { ...EdFileCodec.decode(bytes), bytes: bytes.length };
 }
 const read = (name: string) => readDisk(name)?.text ?? null;
@@ -114,8 +118,12 @@ function rename(src: string, dst: string) {
   listCache = null;
 }
 const files: EdHostFiles = {
-  read, readDisk, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
+  /* An opaque stamp, changed by an edit in place or an atomic replacement. */
+  stamp: name => N.fileStamp(resolve(name)),
+  get temp() { return TEMP; },
+  read, readDisk, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
   write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
+  ...(N.pathFromBytes ? { pathFromBytes: (bytes: Uint8Array) => N.pathFromBytes!(bytes) } : {}),
   sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),
   async preview(name) {
     const p = resolve(name), bytes = await globalThis.__native.previewFile(p);
@@ -134,7 +142,7 @@ const files: EdHostFiles = {
 };
 
 /* ---------- storage ---------- */
-type NativeJsonStorage = EdHostStorage & { update: NonNullable<EdHostStorage['update']>; flush(): void };
+type NativeJsonStorage = EdHostStorage & { getFresh(key: string): string | null; update: NonNullable<EdHostStorage['update']>; flush(): void };
 function jsonStorage(file: string): NativeJsonStorage {
   const read = (): Map<string, string> => {
     const text = N.readFile(file);
@@ -172,6 +180,12 @@ function jsonStorage(file: string): NativeJsonStorage {
   const later = () => { if (timer === null) timer = setTimeout(flush, 2000); };
   return {
     get: k => map.get(k) ?? null,
+    getFresh(k) {
+      try {
+        const value = read().get(k);
+        return typeof value === 'string' ? value : null;
+      } catch { return null; }
+    },
     set(k, v) { const text = String(v); map.set(k, text); dirty.set(k, text); later(); return true; },
     remove(k) { if (map.delete(k)) { dirty.set(k, null); later(); } },
     keys: () => [...map.keys()],
@@ -187,6 +201,7 @@ function deferredStorage(): EdHostStorage & { flush(): void; open(file: string):
   const use = () => inner;
   return {
     get: k => (use() ? inner!.get(k) : (mem.has(k) ? mem.get(k)! : null)),
+    getFresh: k => inner?.getFresh(k) ?? null,
     set: (k, v) => { if (use()) return inner!.set(k, v); mem.set(k, String(v)); return true; },
     remove: k => { if (use()) inner!.remove(k); else mem.delete(k); },
     keys: () => (use() ? inner!.keys() : [...mem.keys()]),
@@ -195,6 +210,45 @@ function deferredStorage(): EdHostStorage & { flush(): void; open(file: string):
     open(file) { inner = jsonStorage(file); },
   };
 }
+
+/* ---------- child processes: the natives of native/src/proc.rs, for Ed.proc (src/proc.ts) ----------
+   Each child's events go to the function its spawn was given, the exit last. */
+const children = new Map<number, EdHostProcHandler>();
+function deliver(id: number, kind: 'out' | 'err' | 'exit', data: string | EdProcExit) {
+  const on = children.get(id);
+  if (!on) return;
+  if (kind === 'exit') children.delete(id);
+  on(kind, data);
+}
+const proc: EdHostProc = {
+  environment: env,
+  executable(path) {
+    if (!path.startsWith('/')) return null;
+    try {
+      const real = N.realpath(path);
+      const entry = real && N.lstat(real);
+      return real && entry && entry.kind === 'file' && (entry.mode & 0o111) ? real : null;
+    } catch { return null; }
+  },
+  spawn(argv, opts, on) {
+    globalThis.__native.handlers.proc = deliver;
+    const id = N.procSpawn!(argv, opts);
+    children.set(id, on);
+    return id;
+  },
+  write: (id, text) => N.procWrite!(id, text),
+  closeStdin: id => N.procCloseStdin!(id),
+  kill: (id, signal) => N.procKill!(id, signal),
+};
+
+/* ---------- tree-sitter: the natives of native/src/syntax.rs, for Ed.syntax (src/syntax.ts) ---------- */
+const syntax: EdHostSyntax = {
+  parse: (grammar, text) => N.synParse!(grammar, text),
+  edit: (tree, pos, del, ins) => N.synEdit!(tree, pos, del, ins),
+  query: (tree, kind, start, end, matches) => N.synQuery!(tree, kind, start, end, matches),
+  nodes: (tree, start, end) => N.synNodes!(tree, start, end),
+  free: tree => N.synFree!(tree),
+};
 
 function makeWorkerSource(source: string): EdPoolThread | null {
   const thread: EdPoolThread = {
@@ -355,12 +409,23 @@ function moduleLoader(suffix: string): EdHostModules {
 
 function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdHost {
   const attrs = new Map<string, unknown>(), vars = new Map<string, string>(), suspend: (() => void)[] = [];
+  const shipped = new Map<string, string>();
+  // SSH edwind supplies Scheme init and image entries; they must not launch programs on this machine.
+  const localPrograms = !N.edwind()?.[0].startsWith('ssh://');
   const storage = opts.storage || deferredStorage();
   const tryRead = (p: string) => { try { return read(p); } catch (e) { return null; } };
   const host: EdHost = {
     kind: 'native', headless: true,
     storage, files,
-    config: name => (Object.prototype.hasOwnProperty.call(globalThis.__scm, name) ? globalThis.__scm[name] : null),
+    ...(localPrograms && N.procSpawn ? { proc } : {}),
+    ...(N.synParse ? { syntax } : {}),
+    config(name) {
+      const cached = shipped.get(name);
+      if (cached !== undefined) return cached;
+      const text = N.shippedConfig(name);
+      if (text !== null) shipped.set(name, text);
+      return text;
+    },
     userConfig: name => tryRead(join(CONFIG_DIR, name)),
     readFile: p => tryRead(p),
     page: {
@@ -377,7 +442,7 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     /* The clipboard: kept here, and sent to the terminal (OSC 52) by whoever sets onClipboard. */
     clipboard: '', onClipboard: null,
     setClipboard(s) { this.clipboard = String(s); if (this.onClipboard) this.onClipboard(this.clipboard); },
-    openUrl: () => false,
+    openUrl: (target, confirmed) => N.openExternal ? N.openExternal(target, confirmed) : 'Opening external files and URLs is not supported on this platform',
     onCspViolation() {},
     idle: f => setTimeout(f, 0),
     nextFrame: f => setTimeout(f, 0),
@@ -389,8 +454,7 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     init() {
       readDirs(); listCache = null;
       globalThis.EdPool.setSize(N.workerCount());
-      // SSH edwind supplies Scheme init and image entries; they must not launch programs on this machine.
-      if (!N.edwind()?.[0].startsWith('ssh://')) this.runProgram = runProgram;
+      if (localPrograms) this.runProgram = runProgram;
       if (storage.open) storage.open(join(STATE_DIR, 'storage.json'));
     },
   };

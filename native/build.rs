@@ -21,6 +21,14 @@ mod modules;
 #[allow(dead_code)]
 #[path = "src/natives.rs"]
 mod natives;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "src/open.rs"]
+mod open;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "src/proc.rs"]
+mod proc;
 #[allow(dead_code)]
 #[path = "src/program.rs"]
 mod program;
@@ -30,6 +38,10 @@ mod snapshot;
 #[allow(dead_code)]
 #[path = "src/sources.rs"]
 mod sources;
+#[cfg(unix)]
+#[allow(dead_code)]
+#[path = "src/syntax.rs"]
+mod syntax;
 #[allow(dead_code)]
 #[path = "src/sys/host.rs"]
 mod sys;

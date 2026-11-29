@@ -19,7 +19,7 @@ const ROOT = path.join(SRC, '..');
 const WORKER_FILE = path.join(ROOT, 'server', 'worker.mts');
 const JOBS_FILE = path.join(ROOT, 'server', 'jobs.mts');
 /* The core, in load order: the order of the script tags in index.html. */
-const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core', 'multiple-cursors', 'editor-prims', 'evil-core', 'pool', 'complete', 'extras', 'stack', 'ai', 'evil-ex', 'org', 'markdown', 'inline-images', 'dired', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'ot', 'sync', 'scheme-dev', 'scheme-repl', 'history-view', 'window-tabs', 'window-layouts', 'display'];
+const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core', 'multiple-cursors', 'editor-prims', 'evil-core', 'pool', 'complete', 'extras', 'stack', 'ai', 'evil-ex', 'org', 'markdown', 'inline-images', 'dired', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'proc', 'vc', 'vc-diff', 'vc-git', 'vc-jj', 'compile', 'lsp-rpc', 'syntax', 'editorconfig', 'format', 'lsp', 'ot', 'sync', 'scheme-dev', 'scheme-repl', 'history-view', 'window-tabs', 'window-layouts', 'display'];
 
 /* The host's shape, as src/core.d.ts has it (EdHost and its parts) for the Node host; core.d.ts is not part of
    this program, so the names here are this file's own. */
@@ -38,7 +38,7 @@ interface NodeHost {
   config(name: string): string | null; userConfig(name: string): string | null; readFile(p: string): string | null;
   loadPath: string[]; page: NodeHostPage;
   onSuspend(f: () => void): void; suspend(): void; whenLoaded(f: () => void): void;
-  clipboard: string; setClipboard(s: string): void; openUrl(url?: string): boolean; onCspViolation(f?: unknown): void;
+  clipboard: string; setClipboard(s: string): void; openUrl(target: string, confirmed: boolean): string | null; onCspViolation(f?: unknown): void;
   idle(f: () => void): unknown; nextFrame(f: () => void): unknown;
   workers: boolean; workersUnavailable: string | null; workerCount: number; jobs: NodeHostJobs | null;
   makeWorker(data: NodeHostWorkerData): PoolThread;
@@ -144,7 +144,7 @@ function createHost(opts: NodeHostOpts = {}): NodeHost {
     whenLoaded(f) { f(); },
     clipboard: '',
     setClipboard(s) { this.clipboard = s; },
-    openUrl: () => false,
+    openUrl: () => 'Nothing opens here: the desktop program (edwin, edwinclient) opens files and URLs',
     onCspViolation() {},
     idle: f => setTimeout(f, 0),
     nextFrame: f => setTimeout(f, 0),

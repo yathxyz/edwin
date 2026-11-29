@@ -409,6 +409,7 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
     const save = E.current; E.current = b;
     try { Ed.runHookSafely('kill-buffer-hook', []); } finally { E.current = save; }
     E.buffers = E.buffers.filter(x => x !== b);
+    Ed.syntax?.retire(b);
     Ed.hooks.bufferKilled?.(b);
   }
   if (!E.buffers.length) Ed.getBufferCreate('*scratch*');
@@ -646,34 +647,122 @@ CMD('backward-up-list', '^p', '&optional N', 'Move backward out of N levels of p
   for (let k = 0; k < optNum(n, 1); k++) { const p = Ed.upList(b.text, cls, b.pt); if (p === null) signal('scan-error', 'Unbalanced parentheses'); b.pt = p!; }
   return false;
 });
+/* The list motions, as Emacs's scan-lists moves: each step from where the last one left point, a negative N the
+   other way; a step with nowhere to go signals scan-error and leaves point after the steps made. */
+function listMotion(n: number, fwd: (t: EdText, cls: ArrayLike<number>, p: number) => number | null, back: (t: EdText, cls: ArrayLike<number>, p: number) => number | null) {
+  const b = cur(), cls = Ed.lexOf(b)!;
+  for (let k = 0; k < Math.abs(n); k++) {
+    const p = (n > 0 ? fwd : back)(b.rope, cls, b.pt);
+    if (p === null) signal('scan-error', 'Containing expression ends prematurely');
+    b.pt = p!;
+  }
+  return false;
+}
+CMD('up-list', '^p', '&optional N', 'Move forward out of N levels of brackets; a negative N moves backward out.', ([n]) =>
+  listMotion(optNum(n, 1), Ed.upListForward, Ed.upList));
+CMD('down-list', '^p', '&optional N', 'Move forward down into N levels of brackets (C-M-d); a negative N moves backward down.', ([n]) =>
+  listMotion(optNum(n, 1), Ed.downList, Ed.backwardDownList));
+CMD('forward-list', '^p', '&optional N', 'Move forward over N lists, past the atoms between (C-M-n).', ([n]) =>
+  listMotion(optNum(n, 1), (t, cls, p) => { const s = Ed.nextListStart(t, cls, p); return s === null ? null : Ed.forwardSexp(t, cls, s); },
+    (t, cls, p) => { const e = Ed.prevListEnd(t, cls, p); return e === null ? null : Ed.backwardSexp(t, cls, e); }));
+CMD('backward-list', '^p', '&optional N', 'Move backward over N lists, past the atoms between (C-M-p).', ([n]) => L.call('forward-list', [-optNum(n, 1)]));
+/* A top-level form starts with a bracket in column 0; its end, for these motions, is the start of the line after
+   its closing bracket (or the closing bracket at the text's end). */
+const defunEnd = (t: EdText, cls: ArrayLike<number>, s: number) => {
+  const e = Ed.forwardSexp(t, cls, s);
+  return e === null ? null : t.charAt(e) === '\n' ? e + 1 : e;
+};
+CMD('beginning-of-defun', '^p', '&optional N', 'Move back to the start of the top-level form around point, or of the one before when point is at one (C-M-a); N times; a negative N moves forward to the start of the next one, or to the end.', ([n]) => {
+  const b = cur(), cls = Ed.lexOf(b)!, t = b.rope, count = optNum(n, 1);
+  for (let k = 0; k < Math.abs(count); k++) {
+    if (count < 0) { const s = Ed.defunAfter(t, cls, b.pt); if (s < 0) { b.pt = t.length; break; } b.pt = s; continue; }
+    if (b.pt === 0) break;
+    const s = Ed.defunBefore(t, cls, b.pt - 1); b.pt = s < 0 ? 0 : s;
+  }
+  return false;
+});
+CMD('end-of-defun', '^p', '&optional N', 'Move to the line after the end of the top-level form around or after point (C-M-e); N times; a negative N moves back to the line after the end of the last form that ends before point, or to the start.', ([n]) => {
+  const b = cur(), cls = Ed.lexOf(b)!, t = b.rope, count = optNum(n, 1);
+  for (let k = 0; k < Math.abs(count); k++) {
+    if (count < 0) {
+      let e: number | null = null;
+      for (let s = Ed.defunBefore(t, cls, b.pt); s >= 0; s = s === 0 ? -1 : Ed.defunBefore(t, cls, s - 1)) { e = defunEnd(t, cls, s); if (e !== null && e < b.pt) break; e = null; }
+      if (e === null) { b.pt = 0; break; }
+      b.pt = e;
+      continue;
+    }
+    let s = Ed.defunBefore(t, cls, b.pt);
+    let e = s < 0 ? null : defunEnd(t, cls, s);
+    /* Point at or after the end of the form it is in (on the line past it): the next form's end. */
+    if (e === null || e <= b.pt) { s = Ed.defunAfter(t, cls, b.pt); e = s < 0 ? null : defunEnd(t, cls, s); }
+    if (e === null) { b.pt = t.length; break; }
+    b.pt = e;
+  }
+  return false;
+});
+CMD('transpose-sexps', '*p', '&optional N', 'Swap the expressions before and after point, and leave point after both (C-M-t).', ([n]) => {
+  const b = cur();
+  for (let k = 0; k < optNum(n, 1); k++) {
+    const t = b.rope, cls = Ed.lexOf(b)!;
+    const be = Ed.backwardSexp(t, cls, b.pt), ae = Ed.forwardSexp(t, cls, b.pt);
+    if (be === null || ae === null) signal('scan-error', "Don't have two things to transpose");
+    const aEnd = Ed.forwardSexp(t, cls, be!)!, bStart = Ed.backwardSexp(t, cls, ae!)!;
+    if (aEnd > bStart) signal('scan-error', "Don't have two things to transpose");
+    const first = t.slice(be!, aEnd), mid = t.slice(aEnd, bStart), second = t.slice(bStart, ae!);
+    Ed.replaceText(b, be!, ae!, second + mid + first);
+    b.pt = ae!;
+  }
+  return false;
+});
 CMD('lisp-indent-line', '*', '', 'Indent the current line as Lisp code.', () => { Ed.indentLine(cur()); return false; });
 L.defvar('tab-always-indent', intern('complete'), "TAB indents; 'complete also completes the word at point once the line is indented, as corfu does on the desktop.");
 L.defvar('indent-tabs-mode', true, 'Non-#f: TAB in a text buffer inserts a tab character; #f: spaces up to the next tab-width stop.');
 L.defvar('tab-width', 8, 'Columns between tab stops for the spaces TAB inserts when indent-tabs-mode is #f.');
-CMD('indent-for-tab-command', '*', '', 'Expand a snippet key before point; else indent the line in Scheme buffers; when it is already indented, or elsewhere after a word, complete the word (TAB).', () => {
+CMD('indent-for-tab-command', '*', '', 'Expand a snippet key before point; else indent the line in Scheme buffers and in buffers whose grammar has indent rules; when it is already indented, or elsewhere after a word, complete the word (TAB).', () => {
   const b = cur();
   if (b.minibuf) return L.call('minibuffer-complete', []);
   const complete = L.get('tab-always-indent') === intern('complete');
   /* yasnippet binds TAB itself, whatever tab-always-indent says. */
   if (globalThis.Yas && globalThis.Yas.keyAt(b)) return globalThis.Yas.expand(b);
   const ver = b.ver, pt = b.pt;
+  /* A TAB right after a TAB that indented this line and opened no completion, with no edit between: a Python
+     statement's line goes a level down (Ed.syntax.indent's 'cycle'). */
+  const again = E.lastCommand === intern('indent-for-tab-command') && b._tab?.ver === ver && b._tab.ls === Ed.bol(b.rope, pt);
+  b._tab = undefined;
+  /* A line the tree's rules indent is like a Lisp one: TAB indents it, then completes, and inserts no tab. */
+  const rules = Ed.isLisp(b) || (Ed.syntax?.indent(b, b.pt, b.pt, true, again ? 'cycle' : undefined) ?? 0) > 0;
   if (Ed.isLisp(b)) Ed.indentLine(b);
-  if (!Ed.changedSince(b, ver) && b.pt === pt) {
-    if (complete && globalThis.Complete && globalThis.Complete.prefixAt(b) && globalThis.Complete.open(b, false)) { if (E.corfu!.cands.length === 1) globalThis.Complete.accept(); return false; }
-    if (!Ed.isLisp(b)) {
-      /* tab-to-tab-stop: a tab, or with indent-tabs-mode #f spaces to the next tab-width column. */
-      const tw = Math.max(1, Math.floor(Number(L.get('tab-width'))) || 8);
-      if (truthy(L.get('indent-tabs-mode'))) Ed.insertText(b, '\t');
-      else { const col = Ed.column(b.rope, b.pt); Ed.insertText(b, ' '.repeat(tw - (col % tw))); }
-    }
-  }
-  return false;
+  else if (rules) b._tab = { ver: b.ver, ls: Ed.bol(b.rope, b.pt) };
+  if (Ed.changedSince(b, ver) || b.pt !== pt) return false;
+  /* tab-to-tab-stop: a tab, or with indent-tabs-mode #f spaces to the next tab-width column. */
+  const tab = () => {
+    if (rules) return false;
+    const tw = Math.max(1, Math.floor(Number(L.get('tab-width'))) || 8);
+    if (truthy(L.get('indent-tabs-mode'))) Ed.insertText(b, '\t');
+    else { const col = Ed.column(b.rope, b.pt); Ed.insertText(b, ' '.repeat(tw - (col % tw))); }
+    return false;
+  };
+  /* a promise while a language server is asked: TAB waits for it, as C-SPC does, and when neither it nor the
+     words had anything, and nothing changed meanwhile, goes on as with no completion */
+  const done = complete && globalThis.Complete ? globalThis.Complete.atPoint(b) : false;
+  if (done === true) { b._tab = undefined; return false; }
+  if (!done) return tab();
+  const tabbed = b._tab;
+  b._tab = undefined;
+  return done.then(shown => {
+    if (shown || cur() !== b || Ed.changedSince(b, ver) || b.pt !== pt) return false;
+    b._tab = tabbed;
+    return tab();
+  });
 });
-CMD('indent-region', '*r', 'START END', 'Indent each line in the region.', ([s, e]) => {
+CMD('indent-region', '*r', 'START END', 'Indent each line in the region: as Lisp in Scheme buffers, else by the buffer\'s tree where its grammar has indent rules.', ([s, e]) => {
   const b = cur(), [a, z0] = region(b, s, e); let z = z0;
+  if (!Ed.isLisp(b) && (Ed.syntax?.indent(b, a, Math.max(a, z0 - 1), false) ?? null) !== null) { b.markActive = false; return false; }
   const save = b.pt; b.pt = a;
   for (;;) {
-    const len = b.rope.length; Ed.indentLine(b); z += b.rope.length - len;
+    /* An empty line stays empty, as in Emacs. */
+    const ls = Ed.bol(b.rope, b.pt);
+    if (Ed.eol(b.rope, ls) > ls) { const len = b.rope.length; Ed.indentLine(b); z += b.rope.length - len; }
     const nx = b.rope.indexOf('\n', b.pt); if (nx < 0 || nx + 1 >= z) break; b.pt = nx + 1;
   }
   b.pt = Math.min(save, b.rope.length); b.markActive = false; return false;
@@ -799,8 +888,9 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     if (Ed.hooks.visited) Ed.hooks.visited(existing, file, false);
     return existing;
   }
-  let content: EdDecodedFile | string | null = null;
+  let content: EdDecodedFile | string | null = null, stamp: string | null | undefined;
   try {
+    stamp = diskStamp(file);
     content = read ? read(file) : host.files?.readDisk ? host.files.readDisk(file)
       : Ed.Store.get(file) ?? (host.files ? null : shippedConfig(name));
   } catch (e) { signal('file-error', `Cannot read ${name}: ${e && e.message ? e.message : e}`); }
@@ -808,23 +898,30 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
   const label = read ? fileLabel(file) : name;
   const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
   b.file = file; b.mode = Ed.modeFor(name);
-  if (typeof content === 'string' || content === null) { b.text = content ?? ''; b.modified = false; Ed.clearUndo(b); }
+  if (typeof content === 'string' || content === null) { b.text = content ?? ''; Ed.clearUndo(b); Ed.markSaved(b); }
   else Ed.installDiskFile(b, content);
   b.pt = 0;
+  noteDisk(b, stamp);
   if (Ed.hooks.visited) Ed.hooks.visited(b, file, true);
   if (display) {
     Ed.setWindowBuffer(b);
     if (content === null) Ed.message('(New file)');
     const notice = Ed.fileNotice(b); if (notice) Ed.message(notice);
   }
-  if (!b.fileFormat?.binary) {
-    const save = E.current; E.current = b;
-    try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = save; }
-  }
+  runFileVisitHooks(b);
   return b;
 }
 Ed.openLocalFile = visitLocal;
 Ed.findLocalFile = findLocalFile;
+function runFileVisitHooks(b: EdBuffer) {
+  if (b.dired || b.fileFormat?.binary) return;
+  const save = E.current; E.current = b;
+  try {
+    try { L.resetOps(); turnOnVisitedMode(b); } catch (e) { Ed.reportError(e); }
+    try { L.resetOps(); L.runHook('find-file-hook'); } catch (e) { Ed.reportError(e); }
+  } finally { E.current = save; }
+}
+Ed.runFileVisitHooks = runFileVisitHooks;
 Ed.visit = visit;
 /* The name visit takes for edwind's buffer ID. In a frame it is the id. The desktop program's visit sends a
    path under the notes directory to edwind and opens every other one itself (native/js/main.ts), so there a
@@ -859,7 +956,9 @@ function revertFile(b: EdBuffer, coding?: EdFileCoding) {
   const name = b.file;
   if (!name) return signal('user-error', 'E32: No file name');
   if (Ed.hooks.remoteFiles?.isPath(name)) return Ed.hooks.remoteFiles.revert(b, coding);
+  let stamp: string | null | undefined;
   try {
+    stamp = diskStamp(name);
     if (host.files?.readDisk) {
       const known = localReadCoding.get(b);
       const disk = host.files.readDisk(name, coding, known);
@@ -876,6 +975,7 @@ function revertFile(b: EdBuffer, coding?: EdFileCoding) {
     if (e instanceof L.SchemeError) throw e;
     return signal('file-error', `Cannot read ${name}: ${e && e.message ? e.message : e}`);
   }
+  noteDisk(b, stamp);
   b.fileCodingVersion = undefined; b.marks = {}; b.jumps = [];
   Ed.message(Ed.fileNotice(b) ?? `"${name}" reloaded`); return false;
 }
@@ -895,19 +995,71 @@ CMD('set-buffer-file-coding-system', async () => [await readCoding()], 'CODING',
   }
   return false;
 });
+/* A served frame's visit of a note answers with a promise (sync.ts), which frame Scheme cannot wait on: point is
+   placed here, once the buffer is there, and the command that called this waits on the promise it returns.
+   A line or column too big for a number (a bignum) is clamped like any other past the end. */
+const whole = (x: SchemeValue) => (typeof x === 'bigint' ? Number(x) : num(x));
+D('visit-location', 'FILENAME LINE &optional COLUMN UNIT', 'Visit FILENAME and put point on LINE at COLUMN (both from 1, the line start when COLUMN is absent), each clamped to the text. COLUMN counts characters, or with UNIT screen display columns (a tab to the next multiple of 8, a wide character 2, as gcc counts), with UNIT utf-16 UTF-16 units (as tsc counts), with UNIT byte UTF-8 bytes (as nix counts). Gives the buffer, or #f when the visit failed.', ([n, l, c, u]) => {
+  const line = whole(l), col = L.absent(c) || c === false ? 1 : whole(c);
+  const unit = L.absent(u) || u === false ? null : symName(u, 'visit-location');
+  if (unit !== null && unit !== 'screen' && unit !== 'utf-16' && unit !== 'byte') signal('wrong-type-argument', 'visit-location: the unit is not screen, utf-16 or byte:', u);
+  const place = (b: unknown) => {
+    if (!(b instanceof Ed.Buffer)) return false;
+    /* The empty line after a final newline is no line of the file. */
+    const t = b.rope, ls = Ed.lastLineStart(t), last = Ed.lineNo(t, ls) - (ls > 0 && ls === t.length ? 1 : 0);
+    const s = Ed.lineStartOf(t, Math.min(Math.max(1, line), last)), e = Ed.eol(t, s);
+    const pair = (p: number) => (t.charCodeAt(p) & 0xfc00) === 0xd800 && p + 1 < e && (t.charCodeAt(p + 1) & 0xfc00) === 0xdc00;
+    let p = s;
+    if (unit === 'utf-16') {
+      p = Math.min(e, s + col - 1);
+      if (p > s && pair(p - 1)) p--;
+    } else if (unit === 'screen' || unit === 'byte') {
+      /* Past each character whose cells (or bytes) end at or before COLUMN - 1 (from 0), so a zero-width one
+         too; a byte column inside a multi-byte character is that character. */
+      const cells = (cp: number, c: number) => (cp === 9 ? ((c + 8) & ~7) - c : Ed.display ? Ed.display.charWidth(cp) : 1);
+      const bytes = (cp: number) => (cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4);
+      for (let c = 0; p < e;) {
+        const two = pair(p), cp = two ? (t.charCodeAt(p) - 0xd800) * 0x400 + t.charCodeAt(p + 1) - 0xdc00 + 0x10000 : t.charCodeAt(p);
+        const w = unit === 'byte' ? bytes(cp) : cells(cp, c);
+        if (c + w > col - 1) break;
+        c += w; p += two ? 2 : 1;
+      }
+    } else {
+      /* Characters, not UTF-16 units: a surrogate pair is one step. */
+      for (let k = 1; k < col && p < e; k++) p += pair(p) ? 2 : 1;
+    }
+    b.pt = p;
+    return b;
+  };
+  const r = L.call('find-file', [str(n)]) as SchemeValue;
+  return r && typeof (r as Promise<SchemeValue>).then === 'function' ? (r as Promise<SchemeValue>).then(place) : place(r);
+});
+/* Whether a location's file is gone, asked before it is visited so that a step to it is refused with no buffer
+   made. A file edwind or SSH opens is not asked: its existence is not known synchronously on this machine.
+   Elsewhere the desktop program asks its file system, a page its store. */
+D('location-missing?', 'FILENAME', 'True when FILENAME is known to be absent; #f for files opened by edwind or SSH.', ([n]) => {
+  const name = str(n);
+  if (Ed.hooks.remoteFiles?.isPath(name)) return false;
+  if (Ed.hooks.visit && (!host.files || (Ed.hooks.servedPath && Ed.hooks.servedPath(name)))) return false;
+  return bool(host.files ? !host.files.exists(name) : Ed.Store.get(name) === null);
+});
 L.defvar('require-final-newline', false, 'When true, saving a file adds a newline at its end if it has none (the terminal program sets it, as Vim does).');
 function writeTo(b: EdBuffer, given: string) {
   if (b.fileFormat?.binary) return signal('buffer-read-only', b);
+  const remote = Ed.hooks.remoteFiles, ssh = remote?.isPath(given) ? remote : null;
+  const name = ssh ? given : fileOf(given);
+  if (!ssh && name === b.file && superseded(b)) askSupersession(b);
   if (b.modified && b.fileCodingVersion !== b.ver && truthy(L.get('require-final-newline')) && b.rope.length && b.rope.charCodeAt(b.rope.length - 1) !== 10) {
     const pt = b.pt; b.pt = b.rope.length; Ed.insertText(b, '\n'); b.pt = Math.min(pt, b.rope.length);
   }
-  const remote = Ed.hooks.remoteFiles;
-  if (remote?.isPath(given)) return remote.save(b, given);
-  const name = fileOf(given);
+  if (ssh) return ssh.save(b, name).then(saved => {
+    if (b.file === name) b.disk = undefined;
+    return saved;
+  });
   let ok: boolean;
   try { ok = Ed.Store.set(name, b.text, b.fileFormat); }
   catch (e) { return signal('file-error', `Cannot write ${name}: ${e && e.message ? e.message : e}`); }
-  b.file = name; Ed.markSaved(b);
+  b.file = name; Ed.markSaved(b); noteDisk(b);
   b.fileCodingVersion = undefined;
   if (Ed.hooks.wrote) Ed.hooks.wrote(b, name);
   Ed.message(ok ? `Wrote ${fileLabel(name)}` : `Wrote ${name} (kept for this session only: browser storage is unavailable)`);
@@ -936,11 +1088,49 @@ CMD('write-file', async () => [await readFileName('Write file: ')], 'FILENAME', 
   const name = str(n);
   const finish = () => {
     if (!Ed.getBuffer(name) && !b.name.startsWith('*')) b.name = name;
-    const mode = Ed.modeFor(name); if (mode !== 'fundamental-mode') b.mode = mode;
+    const mode = Ed.modeFor(name);
+    if (mode !== 'fundamental-mode' && mode !== b.mode) { b.mode = mode; turnOnVisitedMode(b); }
     return false;
   };
   const r = writeTo(b, name);
-  return r instanceof Promise ? r.then(finish) : finish();
+  return r instanceof Promise ? r.then(() => E.buffers.includes(b) && b.file === name ? finish() : false) : finish();
+});
+
+/* The lines a save would change in the visited file (Rope.changedLines of the file's text and the buffer's),
+   which ws-butler trims (scm/prog.scm). Read from the store, so the file as it is now, not as it was visited. */
+D('buffer-changed-lines', '', 'The lines of the current buffer that differ from its visited file, as a list of (FIRST . LAST) line numbers, ascending; every line when the file does not exist yet; #f for a buffer with no file, one on another machine, or a file that cannot be read.', () => {
+  const b = cur();
+  if (!b.file || b.shared || b.fileFormat?.binary || Ed.hooks.remoteFiles?.isPath(b.file)) return false;
+  let old: string | null;
+  try {
+    if (host.files?.readDisk) {
+      const disk = host.files.readDisk(b.file);
+      if (disk?.binary) return false;
+      old = disk?.text ?? null;
+    } else old = Ed.Store.get(b.file);
+  } catch (e) { return false; }
+  if (old === null && host.files?.exists(b.file)) return false;
+  return listOf(globalThis.Rope.changedLines(old ?? '', b.text).map(([f, e]) => L.cons(f + 1, e)));
+});
+/* One batch of deletions (applyOps, in sequential coordinates), not one command each: a save that trims every line
+   of a large file stays well inside a frame's budget. */
+D('delete-trailing-blanks', 'RANGES', 'Delete the spaces and tabs at the end of the lines in RANGES, a list of (FIRST . LAST) line numbers in ascending order, in one change. Point and the markers move as for any deletion.', ([rs]) => {
+  const b = cur(), t = b.text, ops: EdEditOp[] = [];
+  Ed.checkRO(b);
+  let done = 0, p = 0, line = 1;
+  for (const r of arr(rs)) {
+    const first = num((r as SchemePair).car), last = num((r as SchemePair).cdr);
+    for (; line < first && p < t.length; line++) { const k = t.indexOf('\n', p); p = k < 0 ? t.length : k + 1; }
+    for (; line <= last && p <= t.length; line++) {
+      const k = t.indexOf('\n', p), e = k < 0 ? t.length : k;
+      let s = e; while (s > p && (t.charCodeAt(s - 1) === 32 || t.charCodeAt(s - 1) === 9)) s--;
+      if (s < e) { ops.push([s - done, e - s, '']); done += e - s; }
+      if (k < 0) { p = t.length + 1; break; }
+      p = k + 1;
+    }
+  }
+  if (ops.length) { Ed.applyOps(b, ops); b.modified = true; }
+  return false;
 });
 
 D('write-region', 'START END FILENAME', 'Write the text from START to END to FILENAME. With both bounds #f, write the whole buffer.', ([s, e, f]) => {
@@ -979,7 +1169,7 @@ D('write-region', 'START END FILENAME', 'Write the text from START to END to FIL
 });
 D('file-exists-p', 'FILENAME', 'Non-nil if FILENAME exists. An SSH path returns an asynchronous result.', ([n]) => {
   const name = str(n), remote = Ed.hooks.remoteFiles;
-  return remote?.isPath(name) ? remote.exists(name).then(bool) : bool(Ed.Store.get(name) !== null);
+  return remote?.isPath(name) ? remote.exists(name).then(bool) : bool(host.files ? host.files.exists(name) : Ed.Store.get(name) !== null);
 });
 D('delete-file', 'FILENAME', 'Remove FILENAME.', ([n]) => {
   const name = str(n), remote = Ed.hooks.remoteFiles;
@@ -1080,11 +1270,18 @@ CMD('consult-line', async () => {
 }, 'line', 'Jump to a line chosen by searching its text, with live preview (SPC s s).', ([n]) => {
   const b = cur(); EvilCore.pushJump(b, b.pt); b.pt = Ed.lineStartOf(b.rope, n as number); b.pt = EvilCore.firstNonBlank(b.rope, b.pt); E.recenter = 'center'; return false;
 });
+/* The definitions of B for consult-imenu: its grammar's, from the tree (syntax.ts), else what these patterns find.
+   A Lisp buffer's items are its definitions: the column-0 forms whose head is one of its dialect's defining words
+   (Ed.lispDefiners), each by the name after it, past a ' (defalias 'f), a Clojure metadata ^:private and the ( of a
+   curried define or a defstruct with options. */
 function imenuItems(b: EdBuffer) {
-  const t = b.text, out: { name: string; kind: string; pos: number }[] = [];
-  if (Ed.isLisp(b)) {
-    const re = /^\((?:define(?:-command|-syntax|-macro|-record-type)?|evil-define-(?:motion|operator|text-object|command))\s+\(?([^\s()]+)/gm; let m: RegExpExecArray | null;
-    while ((m = re.exec(t))) out.push({ name: m[1], kind: m[0].slice(1).split(/\s/)[0], pos: m.index });
+  const tagged = Ed.syntax ? Ed.syntax.imenu(b) : null;
+  if (tagged) return tagged;
+  const t = b.text, out: { name: string; kind: string; pos: number }[] = [], dialect = Ed.lispDialect(b);
+  if (dialect) {
+    const heads = Ed.lispDefiners[dialect].map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+    const re = new RegExp(`^\\((${heads})\\s+(?:'|\\^[^\\s()[\\]{}"]+\\s+)*\\(?([^\\s()[\\]{}"']+)`, 'gm'); let m: RegExpExecArray | null;
+    while ((m = re.exec(t))) out.push({ name: m[2], kind: m[1], pos: m.index });
   } else if (b.mode === 'org-mode') {
     const re = /^(\*+)\s+(.*)$/gm; let m: RegExpExecArray | null;
     while ((m = re.exec(t))) out.push({ name: '  '.repeat(m[1].length - 1) + m[2], kind: 'heading', pos: m.index });
@@ -1333,6 +1530,154 @@ D('%define-minor-mode', 'name doc plist body', 'define-minor-mode: NAME is the m
 });
 D('minor-mode-list', '', 'Names of the defined minor modes.', () => listOf([...Ed.minorModes.keys()].map(intern)));
 D('minor-mode-active-p', 'mode [buffer]', '#t if minor MODE is on in BUFFER.', ([m, b]) => { const mm = Ed.minorModes.get(symName(m, 'minor-mode-active-p')); return !!mm && Ed.minorOn(bufArg(b), mm); });
+
+/* ---------- the visited file on disk: auto-revert and save supersession ----------
+   A buffer visiting a file keeps the file's stamp (host.files.stamp: inode, modification time to the nanosecond,
+   size) as it last read or wrote it, in b.disk. global-auto-revert-mode looks every auto-revert-interval seconds:
+   an unmodified buffer whose file has another stamp reads it again, including its format. Text changes use the
+   line diff (Ed.applyLineDiff, by origin disk), so point, other windows' points and marks stay on their lines;
+   the revert is one undo step. Changes involving binary data instead install a fresh read-only byte view or a
+   fresh text buffer, without retaining the old contents in undo. A modified buffer is left as it is; saving it
+   over a file that changed since asks first. Never looked at:
+   SSH files, edwind's buffers (b.shared: edwind follows their files itself, server/watch.mts), any buffer of a
+   --private session (host.private), and files under the system's temporary directory (host.files.temp: sops's
+   decrypted copies). The first buffer to follow arms the poll, not boot: the startup snapshot holds the boot. */
+async function yesOrNo(prompt: string) {
+  for (;;) {
+    const ch = L.chr(await Ed.readChar(prompt + ' (y or n) '));
+    if (ch === 'y' || ch === 'Y') return true;
+    if (ch === 'n' || ch === 'N') return false;
+    Ed.ding();
+  }
+}
+Ed.yesOrNo = yesOrNo;
+function underTemp(file: string) {
+  const t = host.files!.truename(file);
+  return (host.files!.temp || []).some(d => t === d || t.startsWith(d.replace(/\/$/, '') + '/'));
+}
+/* Auto-revert looks at PATH, a file or a directory: the desktop program's, outside a --private session and the
+   temporary directory. */
+function looksAt(path: string) {
+  return !!host.files?.stamp && !host.private && !Ed.hooks.remoteFiles?.isPath(path) && !underTemp(path);
+}
+Ed.looksAt = looksAt;
+function diskStamp(file: string) { return looksAt(file) ? host.files!.stamp!(file) : undefined; }
+Ed.diskStamp = diskStamp;
+/* A reader takes the stamp before it reads (STAMP): a write in between then leaves the buffer an older stamp
+   than its text, and the next look reads the file again, rather than a newer stamp on older text. */
+function noteDisk(b: EdBuffer, stamp?: string | null) {
+  const s = !b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file) ? undefined : stamp !== undefined ? stamp : diskStamp(b.file);
+  if (s === undefined) { b.disk = undefined; return; }
+  b.disk = { stamp: s };
+  armPoll();
+}
+Ed.noteDisk = noteDisk;
+/* The file changed on disk since B read or wrote it, and no save over this version was allowed. A file gone
+   since is no change: saving makes it again. */
+function superseded(b: EdBuffer) {
+  if (!b.disk || !b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) return false;
+  const now = host.files!.stamp!(b.file);
+  return now !== null && now !== b.disk.stamp && now !== b.disk.ok;
+}
+L.defvar('auto-revert-interval', 5, 'Seconds between global-auto-revert-mode\'s looks at the visited files; read when the look is armed (the mode turned on, or the first file visited).');
+let poll: ReturnType<typeof setInterval> | null = null;
+function armPoll() {
+  if (poll !== null || !truthy(L.get('global-auto-revert-enabled'))) return;
+  const s = L.get('auto-revert-interval');
+  poll = setInterval(autoRevert, Math.max(1, typeof s === 'number' ? s : 5) * 1000);
+}
+Ed.armPoll = armPoll;
+function disarmPoll() { if (poll !== null) { clearInterval(poll); poll = null; } }
+/* One look at every buffer with a stamp; the number of buffers read again. The revert is an undo step of its
+   own, so the look is skipped while one is still open: while a command runs (an operator waiting for its
+   motion, a command waiting in the minibuffer) and, for its buffer, while an insert session is open. Taken
+   into that step, the revert would be undone with it, the buffer left with the file's new stamp and older
+   text, and a save would write over the other program's version without asking. While a language server watches
+   files (hooks.filesChanged) the look tells what it found: a file changed, made since it was visited, gone (once,
+   b.disk.gone), or back. A modified buffer's file is not looked at, so its change is told only by its save. */
+function autoRevert() {
+  if (!truthy(L.get('global-auto-revert-enabled'))) { disarmPoll(); return 0; }
+  if (E.running || E.mini) return 0;
+  let looked = false, n = 0;
+  const told = Ed.hooks.filesChanged, changes: { path: string; type: 1 | 2 | 3 }[] = [];
+  const tell = (b: EdBuffer, type: 1 | 2 | 3) => { if (told) changes.push({ path: host.files!.resolve(b.file!), type }); };
+  for (const b of E.buffers) {
+    /* A buffer that is not a file's and follows by a look of its own (a dired listing): true when it is read
+       again. */
+    if (b.autoRevert) { looked = true; if (b.autoRevert(b)) n++; continue; }
+    if (!b.disk || !b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) continue;
+    looked = true;
+    if (b.modified || b.pendingUndo || (Ed.hooks.inSession && Ed.hooks.inSession(b))) continue;
+    let now: string | null;
+    try { now = host.files!.stamp!(b.file!); } catch (e) { continue; }
+    if (now === null) { if (b.disk.stamp !== null && !b.disk.gone) { b.disk.gone = true; tell(b, 3); } continue; }
+    if (b.disk.gone) { delete b.disk.gone; tell(b, 1); }
+    else if (now !== b.disk.stamp && now !== b.disk.seen) tell(b, b.disk.stamp === null ? 1 : 2);
+    if (now === b.disk.stamp || now === b.disk.seen) continue;
+    /* A version that cannot be read is tried once; the stamp stays, so a save over it still asks. */
+    let disk: (EdDecodedFile & { revision?: string }) | null = null, text: string | null = null;
+    try {
+      if (host.files!.readDisk) {
+        const known = localReadCoding.get(b);
+        disk = host.files!.readDisk(b.file, undefined, known);
+        text = disk?.text ?? null;
+        if (known && disk && disk.revision !== known.revision) localReadCoding.delete(b);
+      }
+      else text = Ed.Store.get(b.file);
+    } catch (e) { /* below */ }
+    if (text === null || (b.fileFormat?.binary && !disk)) { b.disk.seen = now; continue; }
+    const prev = b.fileFormat, differentText = text !== b.text;
+    const differentFormat = disk && (!prev || disk.encoding !== prev.encoding || disk.bom !== prev.bom ||
+      disk.eol !== prev.eol || disk.binary !== prev.binary);
+    if (differentText || differentFormat) {
+      if (disk && (disk.binary || prev?.binary)) Ed.installDiskFile(b, disk);
+      else {
+        if (differentFormat && disk) {
+          const { encoding, bom, eol, binary } = disk;
+          b.fileFormat = { encoding, bom, eol, binary };
+        }
+        if (differentText) {
+          const before = Ed.snap(b), pin = b.pin;
+          b.pin = Math.min(pin, before.ver);
+          try {
+            Ed.applyLineDiff(b, text, 'disk');
+            Ed.recordUndo(b, before, false);
+          } finally { b.pin = pin; }
+          Ed.markSaved(b);
+        }
+      }
+      b.fileCodingVersion = undefined;
+      Ed.message(`Reverted ${fileLabel(b.file)}${b.fileFormat?.binary ? ' (binary, read-only)' : ''}`);
+      n++;
+    }
+    b.disk = { stamp: now };
+  }
+  if (changes.length) told!(changes);
+  if (!looked) disarmPoll();
+  if (n) Ed.scheduleRender();
+  return n;
+}
+defineMinorMode({ name: 'global-auto-revert-mode', global: true, pretty: 'Global Auto-Revert mode',
+  doc: 'Toggle global-auto-revert-mode: unmodified buffers follow their files when something else changes them.',
+  body: (on: boolean) => { if (!on) disarmPoll(); else if (E.buffers.some(b => b.disk || b.autoRevert)) armPoll(); } });
+D('auto-revert-buffers', '', 'Look at the visited files and the listed directories once now, as global-auto-revert-mode does every auto-revert-interval seconds. Return the number of buffers read again (0 while a command runs, M-: included).', () => autoRevert());
+/* Saving over a superseded file: writeTo refuses and queues the question, which runs as a command of its own
+   (the minibuffer is a recursive edit there): y saves this buffer over that version of the file. */
+const supersessions: EdBuffer[] = [];
+function askSupersession(b: EdBuffer) {
+  if (!supersessions.includes(b)) { supersessions.push(b); Ed.feedKey('<cmd:ask-user-about-supersession-threat>'); }
+  signal('user-error', `${fileLabel(b.file!)} changed on disk since it was read`);
+}
+CMD('ask-user-about-supersession-threat', async () => {
+  const b = supersessions.shift();
+  if (!b || !b.disk || !E.buffers.includes(b) || !superseded(b)) return [false];
+  if (!await yesOrNo(`${fileLabel(b.file!)} changed on disk; save anyway?`)) { Ed.message(`${fileLabel(b.file!)} not saved`); return [false]; }
+  b.disk.ok = host.files!.stamp!(b.file!) ?? undefined;
+  return [b];
+}, 'buffer', 'Ask whether to save a buffer over its file that changed on disk (used by save-buffer; not for M-x).', ([b]) => {
+  if (b instanceof Ed.Buffer) { const was = E.current; E.current = b; try { L.call('save-buffer', []); } finally { E.current = was; } }
+  return false;
+});
 /* Major modes: switching runs the mode's hooks, parents first, then after-change-major-mode-hook. */
 L.defvar('after-change-major-mode-hook', NIL, 'Procedures called after a major mode command switches the current buffer’s mode.');
 const majorBodies = new Map<string, SchemeValue>();
@@ -1349,6 +1694,11 @@ function switchMajorMode(b: EdBuffer, mode: string) {
   return false;
 }
 Ed.switchMajorMode = switchMajorMode;
+/* A visited file's mode is set from its name (modeFor) without running the mode; a programming mode (one
+   derived from prog-mode, scm/prog.scm) is then turned on, so its indent width and hooks apply, as Emacs's
+   set-auto-mode does before find-file-hook. Other modes are left as they were. */
+function turnOnVisitedMode(b: EdBuffer) { if (Ed.modeChain(b.mode).includes('prog-mode')) switchMajorMode(b, b.mode); }
+Ed.turnOnVisitedMode = turnOnVisitedMode;
 D('%define-derived-mode', 'child parent name body', 'define-derived-mode: CHILD is a major mode built on PARENT (#f for none), shown as NAME; BODY is a thunk run when it is turned on.', ([c, p, nm, body]) => {
   const child = symName(c, 'define-derived-mode'), parent = p instanceof Sym && p.name !== 'nil' ? p.name : null;
   if (parent) Ed.modeParents.set(child, parent); else Ed.modeParents.delete(child);
@@ -1361,6 +1711,8 @@ D('%define-derived-mode', 'child parent name body', 'define-derived-mode: CHILD 
   CMD(child, '', '', `Switch the current buffer to ${typeof nm === 'string' ? nm : child} mode${parent ? `, derived from ${parent}` : ''}.`, () => switchMajorMode(cur(), child));
   return c;
 });
+D('derived-mode-all-parents', 'mode', 'MODE and the modes it derives from, nearest first.', ([m]) => listOf(Ed.modeChain(symName(m, 'derived-mode-all-parents')).map(n => intern(n))));
+D('lisp-dialect', '[buffer]', 'The Lisp dialect BUFFER\'s major mode reads its text in: scheme, elisp, cl or clojure, or #f for none.', ([bb]) => { const d = Ed.lispDialect(Ed.toBuffer(bb === undefined ? false : bb)); return d ? intern(d) : false; });
 D('derived-mode-p', '. modes', 'The first of MODES the current major mode is or derives from, or #f.', ms => { const chain = Ed.modeChain(cur().mode); for (const m of ms) if (m instanceof Sym && chain.includes(m.name)) return m; return false; });
 
 /* The Scheme side of the forms above. */
@@ -1487,7 +1839,7 @@ CMD('describe-browser-keys', '', '', 'List the keys the browser keeps for itself
 /* A lazy config (org.scm) is evaluated at boot without a buffer; :e org.scm then shows the shipped text.
    The host reads the shipped files (R4.1): the page's Scheme blocks in a browser, scm/ under Node. */
 /* markdown.scm is loaded when the host has it (package E of E3); the standalone page may not carry it. */
-const CONFIG = [['emacs.scm'], ['evil.scm'], ['org.scm', 'lazy'], ['markdown.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['evil.scm'], ['org.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
 const shipped = (name: string) => host.config(name);
 /* In served mode (Ed.bootServed) every shipped file is evaluated lazily: the sources are edwind's files, not
    buffers of this runtime, so the buffer list and the completion word set hold only what the page opened. */
