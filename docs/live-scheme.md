@@ -1,9 +1,9 @@
 # Live Scheme development
 
 Evaluate source without leaving the buffer. An annotation at the evaluated form's last line is
-not buffer text: it is not saved, copied or added to undo. Editing that line removes it; edits on
-other lines leave it in place. The echo area also reports the value or error. Region and buffer
-evaluation return the last value. An Emacs prefix (`C-u`) inserts the printed result instead,
+not buffer text: it is not saved, copied or added to undo. Editing the evaluated text or the
+line showing the annotation removes it. The echo area also reports the value or error. Region
+and buffer evaluation return the last value. An Emacs prefix (`C-u`) inserts the printed result instead,
 including the bounded representation for long or circular values.
 With multiple cursors, live Scheme commands run once at the primary cursor (using its region
 for region evaluation). REPL commands also run once; ordinary editing still uses all cursors.
@@ -33,14 +33,16 @@ and native primitive implementations may not be available to visit.
 `RET` submits complete input and inserts a newline when the Scheme reader needs more input.
 `C-j` inserts a newline unconditionally. `M-p` and `M-n` browse input history, retained across
 sessions; `TAB` completes a bound name and shows documentation beside the candidates.
-`C-c C-i` opens the inspector on the last successful result. `RET` in the inspector enters
-the part on the current line and `l` goes back. The transcript and prompts are read-only.
+`C-c C-i` opens the inspector on the last successful REPL result, even after later source
+evaluations. `RET` enters the part on the current line and `l` goes back. In an attached
+inspector, `n` and `p` page through large objects. The transcript and prompts are read-only.
 
 The REPL and source evaluation use the same global environment: the local image in standalone
 Edwin, or the daemon image in `edwinclient`. `M-x eval-in-frame` and Evil `:(…)` deliberately
 address the frame itself. A form sent from a source buffer retains its source location and leaves
 any draft REPL input intact. Output from the current output port is added during evaluation, before
-the result. `C-c C-c` in the REPL or `C-g` interrupts the running evaluation.
+the result. Attached output has a per-evaluation limit; the transcript marks truncation.
+`C-c C-c` in the REPL or `C-g` interrupts the running evaluation.
 
 ## Redefinitions
 
@@ -65,16 +67,19 @@ In `*Backtrace*`, use `s` to step into, `n` to step over, `o` to step out, `c` t
 `q` to abort. `RET` displays locals for the frame at point; `e` evaluates in that frame, and `v`
 inspects a local. The source pane highlights the current expression when its buffer is available.
 A backtrace saved after an evaluation error is a snapshot; there is no running frame to continue.
+Each attached frame has its own live backtrace. Killing that buffer aborts the stopped evaluation;
+a saved error backtrace can be killed without affecting a live job.
 
 Put `(break)` in a procedure body to stop at that expression. Set or clear a procedure breakpoint
 with `M-x scheme-breakpoint` / `M-x scheme-clear-breakpoint`, or `(breakpoint 'name)` /
 `(clear-breakpoint 'name)`. `(trace 'name)` and `(untrace 'name)` enable or disable logging calls
 and returns during Scheme evaluation, with indentation by call depth. `M-x scheme-trace` and
 `M-x scheme-untrace` prompt for a name. Named breakpoints and traces follow redefinitions.
-Tail calls replace their caller's stack frame, so stepping out follows the actual stack.
+Tail calls replace their caller's stack frame, so stepping out follows the actual stack. The trace
+logs a tail transfer (`↪`) immediately rather than retaining a pending return for a dead frame.
 
 The Scheme scheduler runs evaluation in bounded generator slices. It yields at evaluator safe
 points to let the editor process input, then unwinds the evaluator on `C-g`; the editor and any
 changes already made stay in place. In daemon mode the frame sends an interrupt for the pending
-request. This is cooperative Scheme interruption, not forced preemption of a synchronous host or
-native primitive.
+request. Cleanup continues cooperatively without stopping at breakpoints. Interrupting Scheme
+is not forced preemption of a synchronous host or native primitive.

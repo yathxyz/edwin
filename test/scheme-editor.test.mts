@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { startEdwin } from './headless.mts';
+import { startEdwin, type Edwin } from './headless.mts';
 import type { SchemeValue } from './scheme-load.mts';
 
 // A user config directory: init.scm runs after the shipped files (R4.11).
@@ -371,4 +371,271 @@ test('a buffer output port inserts at its marker as edits (R4.4)', async () => {
   ev(`(display "one " p) (write 'two p) (write-string "\\n" p)`);
   assert.equal(ed.text(), '[one two\n]');
   assert.equal(ev('(marker-position m)'), 10);
+});
+
+const liveDev = (globalThis as typeof globalThis & { EdSchemeDev: Edwin }).EdSchemeDev;
+function evaluateLive(text: string, buf?: Edwin) {
+  const result = Promise.withResolvers<Edwin>();
+  assert.equal(liveDev.evaluate({ text, buf, onResult: result.resolve }), true);
+  return result.promise;
+}
+function liveBlock(name: string, pending: Promise<unknown>, entered?: () => void) {
+  ed.L.D(name, '', '', () => false).gen = function* (): Generator<unknown, unknown, unknown> {
+    entered?.();
+    return yield new ed.L.S.Block(pending, name);
+  };
+}
+function openRepl() {
+  ed.L.call('scheme-repl');
+  return ed.E.current;
+}
+function submitRepl(b: Edwin, text: string) {
+  b.pt = b.rope.length;
+  ed.Ed.insertText(b, text);
+  ed.L.call('scheme-repl-submit');
+}
+
+test('live evaluation keeps its Lisp buffer across a block but restores the selected buffer', { timeout: 2000 }, async () => {
+  await fresh();
+  const source = ed.E.current, other = ed.Ed.getBufferCreate('*Lisp context*'), next = ed.Ed.getBufferCreate('*New selection*');
+  const block = Promise.withResolvers<void>();
+  liveBlock('test-buffer-block', block.promise);
+  const result = evaluateLive(`
+    (with-current-buffer (get-buffer "${other.name}")
+      (test-buffer-block)
+      (buffer-name (current-buffer)))`, source);
+  assert.equal(ed.E.current, source, 'the Lisp buffer did not become the UI current buffer');
+  ed.Ed.setWindowBuffer(next);
+  block.resolve();
+  assert.equal((await result).value, other.name);
+  assert.equal(ed.E.current, next, 'a selection made while blocked remains current');
+  assert.equal(ed.E.sel.buffer, next);
+
+  await evaluateLive(`(switch-to-buffer (get-buffer "${other.name}"))`, source);
+  assert.equal(ed.E.current, other, 'a deliberate window change from Scheme remains current');
+  assert.equal(ed.E.sel.buffer, other);
+});
+
+test('continuing a paused evaluation keeps the Lisp buffer without stealing the selected window', { timeout: 2000 }, async () => {
+  await fresh();
+  const source = ed.E.current, other = ed.Ed.getBufferCreate('*Paused Lisp context*'), next = ed.Ed.getBufferCreate('*Selected while paused*');
+  const result = evaluateLive(`
+    (with-current-buffer (get-buffer "${other.name}")
+      (break)
+      (insert "x")
+      (buffer-name (current-buffer)))`, source);
+  assert.equal(ed.E.current.name, '*Backtrace*');
+  ed.L.call('quit-window');
+  ed.Ed.setWindowBuffer(next);
+  ed.L.call('debugger-continue');
+  assert.equal((await result).value, other.name);
+  assert.equal(other.text, 'x');
+  assert.equal(source.text, '');
+  assert.equal(ed.E.current, next);
+});
+
+test('local cancellation is injected once and cleanup can yield, block, and skip a breakpoint', { timeout: 2000 }, async () => {
+  await fresh();
+  const original = ed.E.current;
+  const body = Promise.withResolvers<void>(), first = Promise.withResolvers<void>(), second = Promise.withResolvers<void>();
+  const bodyStarted = Promise.withResolvers<void>(), firstStarted = Promise.withResolvers<void>(), secondStarted = Promise.withResolvers<void>();
+  liveBlock('test-unwind-body', body.promise, bodyStarted.resolve);
+  liveBlock('test-unwind-first', first.promise, firstStarted.resolve);
+  liveBlock('test-unwind-second', second.promise, secondStarted.resolve);
+  ed.L.D('test-unwind-slice', '', '', () => false).gen = function* () { yield ed.L.S.PREEMPT; return false; };
+  const result = evaluateLive(`
+    (define test-unwind-count 0)
+    (unwind-protect (test-unwind-body)
+      (set! test-unwind-count (+ test-unwind-count 1))
+      (test-unwind-first)
+      (test-unwind-slice)
+      (break)
+      (test-unwind-second)
+      (set! test-unwind-count (+ test-unwind-count 1)))`);
+  await bodyStarted.promise;
+  assert.equal(liveDev.interrupt(), true);
+  await firstStarted.promise;
+  assert.equal(ev('test-unwind-count'), 1);
+  body.resolve();
+  assert.equal(liveDev.interrupt(), true);
+  await Promise.resolve();
+  assert.equal(ev('test-unwind-count'), 1);
+  first.resolve();
+  await secondStarted.promise;
+  assert.equal(ed.E.current, original, 'break did not make unwinding pause');
+  second.resolve();
+  assert.deepEqual(await result, { quit: true });
+  assert.equal(ev('test-unwind-count'), 2);
+});
+
+test('local REPL settles a cyclic raised value and accepts the next form', () => {
+  const b = openRepl();
+  try {
+    submitRepl(b, `(let ((cycle (list 'test))) (set-car! cycle cycle) (raise cycle))`);
+    assert.match(b.text, /\nError: Uncaught exception: .*#<cycle>.*\nscheme> $/);
+    submitRepl(b, '(+ 31900 14)');
+    assert.match(b.text, /\n31914\nscheme> $/);
+  } finally { ed.L.call('kill-buffer', [b]); }
+});
+
+test('local REPL settles a failed value preview and accepts the next form', () => {
+  const b = openRepl();
+  const value = Object.defineProperty(new Error(), 'message', { get() { throw new Error('broken preview'); } });
+  ed.L.D('test-broken-preview', '', '', () => value);
+  try {
+    submitRepl(b, '(test-broken-preview)');
+    assert.match(b.text, /\nError: broken preview\nscheme> $/);
+    submitRepl(b, '(+ 31900 27)');
+    assert.match(b.text, /\n31927\nscheme> $/);
+  } finally { ed.L.call('kill-buffer', [b]); }
+});
+
+test('C-g interrupts live Scheme without swallowing a pending prefix', { timeout: 2000 }, async () => {
+  await fresh();
+  const block = Promise.withResolvers<void>();
+  liveBlock('test-quit-prefix', block.promise);
+  const result = evaluateLive('(test-quit-prefix)');
+  await ed.keys('C-x');
+  assert.equal(ed.E.pendingKeys, 'C-x');
+  await ed.keys('C-g');
+  assert.equal(ed.E.pendingKeys, '');
+  assert.deepEqual(await result, { quit: true });
+  block.resolve();
+});
+
+test('C-g interrupts live Scheme and still aborts an unrelated minibuffer', { timeout: 2000 }, async () => {
+  await fresh();
+  const b = ed.E.current, block = Promise.withResolvers<void>();
+  liveBlock('test-quit-minibuffer', block.promise);
+  const result = evaluateLive('(test-quit-minibuffer)');
+  await ed.keys('M-x');
+  assert.ok(ed.E.mini);
+  await ed.keys('C-g');
+  assert.equal(ed.E.mini, null);
+  assert.equal(ed.E.current, b);
+  block.resolve();
+  assert.deepEqual(await result, { quit: true });
+});
+
+test('quitting a local debugger window is not killing its backtrace buffer', { timeout: 2000 }, async () => {
+  await fresh();
+  const saved = await evaluateLive('(error "saved local failure")');
+  const result = evaluateLive('(begin (break) 6043)');
+  const b = ed.E.current;
+  assert.equal(b.name, '*Backtrace*');
+  assert.throws(() => saved.debug(), /A Scheme evaluation is paused/);
+  assert.match(b.text, /^Stopped: break/);
+  ed.L.call('quit-window');
+  assert.notEqual(ed.E.current, b);
+  ed.L.call('kill-buffer', [ed.Ed.getBufferCreate('*Unrelated to the pause*')]);
+  assert.equal(liveDev.evaluate({ text: '42', onResult: () => assert.fail('pause vanished') }), false);
+  const hook = ed.L.get('kill-buffer-hook');
+  ed.L.set('kill-buffer-hook', ed.L.NIL);
+  try { ed.L.call('kill-buffer', [b]); }
+  finally { ed.L.set('kill-buffer-hook', hook); }
+  assert.ok(!ed.E.buffers.includes(b));
+  assert.deepEqual(await result, { quit: true });
+  assert.equal((await evaluateLive('6045')).value, 6045);
+});
+
+test('local debugger evaluates a paused caller’s innermost lexical scope and dynamic parameters', { timeout: 2000 }, async () => {
+  await fresh();
+  const result = evaluateLive(`
+    (define test-debug-param (make-parameter 4))
+    (define (test-debug-leaf x) (break) x)
+    (define (test-debug-caller x)
+      (let ((lexical 17))
+        (list (test-debug-leaf x) lexical)))
+    (parameterize ((test-debug-param 23)) (test-debug-caller 5))`);
+  const b = ed.E.current;
+  const frame = /^\s*(\d+):\s+\(test-debug-caller\b/m.exec(b.text);
+  try {
+    assert.ok(frame);
+    assert.match(ed.L.write(ev(`(debugger-locals ${frame[1]})`)), /\(lexical \. 17\)/);
+    assert.equal(ev(`(debugger-eval ${frame[1]} '(+ lexical x (test-debug-param)))`), 45);
+    ev(`(%debugger-eval-local ${frame[1]} '(+ lexical x (test-debug-param)))`);
+    assert.equal(ed.E.echo, '45');
+    assert.equal(ev('(test-debug-param)'), 4, 'debugger dynamic bindings did not leak');
+  } finally { ed.L.call('debugger-continue'); }
+  assert.equal((await result).printed, '(5 17)');
+});
+
+test('source overlays rebase their display anchor and invalidate on edits anywhere in a multiline form', async () => {
+  await fresh('; header\n\n(+ 41\n   1) ; suffix\n');
+  const b = ed.E.current;
+  b.pt = b.text.indexOf('(+');
+  ev('(eval-defun)');
+  let anchor = b.text.indexOf('1)');
+  assert.match(ed.Ed.hooks.lineAdornments(b).get(ed.Ed.eol(b.rope, anchor)).text, /⇒ 42/);
+  ed.Ed.editText(b, 0, 0, '; inserted\n');
+  anchor = b.text.indexOf('1)');
+  assert.match(ed.Ed.hooks.lineAdornments(b).get(ed.Ed.eol(b.rope, anchor)).text, /⇒ 42/);
+  ed.Ed.editText(b, b.text.indexOf('41'), 2, '58');
+  assert.equal(ed.Ed.hooks.lineAdornments(b), undefined);
+  ev('(eval-defun)');
+  assert.match(ed.Ed.hooks.lineAdornments(b).get(ed.Ed.eol(b.rope, anchor)).text, /⇒ 59/);
+  ed.Ed.editText(b, b.text.indexOf('; suffix'), 0, '! ');
+  assert.equal(ed.Ed.hooks.lineAdornments(b), undefined, 'editing the display line also removes the result');
+});
+
+test('source sends retain the REPL result but inline source evaluation does not', async () => {
+  await fresh('(+ 1 2)\n');
+  const original = liveDev.remoteEvaluate, accepted: Edwin[] = [], released: string[] = [];
+  liveDev.remoteEvaluate = (req: Edwin) => { accepted.push(req); return true; };
+  let b: Edwin = null;
+  try {
+    ev('(eval-defun)');
+    assert.notEqual(accepted[0].retainResult, true);
+    accepted[0].onResult({ printed: '3' });
+    ev('(scheme-send-form)');
+    assert.equal(accepted[1].retainResult, true);
+    accepted[1].onResult({ printed: '3', release: () => released.push('sent') });
+    b = openRepl();
+    submitRepl(b, '(/ 1 0)');
+    accepted[2].onResult({ error: 'division by zero' });
+    assert.equal(released.length, 0);
+    submitRepl(b, '(+ 4 5)');
+    assert.equal(accepted[3].retainResult, true);
+    accepted[3].onResult({ printed: '9', release: () => released.push('last') });
+    assert.deepEqual(released, ['sent']);
+  } finally {
+    liveDev.remoteEvaluate = original;
+    if (b) ed.L.call('kill-buffer', [b]);
+  }
+  assert.deepEqual(released, ['sent', 'last']);
+});
+
+test('REPL history atomically merges against the latest storage value, not the local cache', () => {
+  const key = 'edwin:scheme-repl-history', store = ed.Ed.host.storage;
+  const saved = store.get(key), update = store.update;
+  const writes: string[] = [];
+  store.update = (k: string, fn: (current: string | null) => string) => {
+    writes.push(k);
+    store.set(k, fn(store.get(k)));
+  };
+  const b = openRepl();
+  try {
+    submitRepl(b, '(+ 133 19)');
+    const previous = JSON.parse(store.get(key));
+    store.set(key, JSON.stringify(['from another session', ...previous]));
+    submitRepl(b, '(+ 733 29)');
+    assert.deepEqual(writes, [key, key]);
+    assert.deepEqual(JSON.parse(store.get(key)).slice(0, 3), ['(+ 733 29)', 'from another session', '(+ 133 19)']);
+  } finally {
+    if (update) store.update = update; else delete store.update;
+    if (saved === null) store.remove(key); else store.set(key, saved);
+    ed.L.call('kill-buffer', [b]);
+  }
+});
+
+test('jump to definition visits a source-defined macro at its original offset', async () => {
+  const source = ed.Ed.getBufferCreate('review-macro-definition.scm');
+  source.text = ';; definition\n  (define-syntax review-macro (syntax-rules () ((_ x) (+ x 1))))\n';
+  await evaluateLive(source.text, source);
+  const caller = ed.Ed.getBufferCreate('review-macro-call.scm');
+  caller.text = '(review-macro 9)\n'; caller.pt = 1;
+  ed.Ed.setWindowBuffer(caller);
+  await ed.L.call('scheme-find-definition-at-point');
+  assert.equal(ed.E.current, source);
+  assert.equal(ed.point(), source.text.indexOf('('));
 });

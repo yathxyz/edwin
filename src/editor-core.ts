@@ -1425,7 +1425,7 @@ function message(s: string) {
 function ding() { if (E.frame && E.frame.backend) { if (E.frame.backend.bell) E.frame.backend.bell(); return; } const f = E.frame && E.frame.root; if (!f) return; f.classList.remove('bell'); void f.offsetWidth; f.classList.add('bell'); }
 function errorText(e: unknown) {
   if (e instanceof SchemeError) return L.errorMessage(e);
-  if (e instanceof L.S.Raise) return L.errorMessage(e);
+  if (e instanceof L.S.Raise) return L.S.liveErrorMessage(e);
   if (e instanceof L.Escape) return 'Escape procedure called outside its extent';
   if (e instanceof RangeError) return 'Recursion too deep (stack overflow)';
   console.error(e);
@@ -1445,8 +1445,8 @@ let wake: (() => void) | null = null;
 const MINI_RESUME = '\u0000minibuffer-ready';
 function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
 function feedKey(k: string) {
-  if (k === 'C-g' && hooks.interruptEvaluation?.()) return;
   queue.push({ k, real: true }); wakeUp();
+  if (k === 'C-g') hooks.interruptEvaluation?.();
 }
 function feedClipboardCommand(command: EdQueuedClipboardCommand) {
   queue.push({ k: `<cmd:${command.name}>`, real: true, clipboard: command }); wakeUp();
@@ -1458,13 +1458,15 @@ function unreadKeys(keys: string[], real = false) {
 }
 function pushSentinel(keys: string[]) { queue.unshift(...keys.map(k => ({ k, real: false })), { k: SENTINEL, real: false }); wakeUp(); }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
-function nextKey(opts: { sentinel?: boolean; mini?: EdMini; commands: true }): Promise<string | EdQueuedClipboardCommand>;
-function nextKey(opts?: { sentinel?: boolean; mini?: EdMini }): Promise<string>;
-async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; commands?: boolean }) {
+function nextKey(opts: { sentinel?: boolean; mini?: EdMini; cancel?: EdPromptCancel; commands: true }): Promise<string | EdQueuedClipboardCommand>;
+function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; cancel?: EdPromptCancel }): Promise<string>;
+async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; cancel?: EdPromptCancel; commands?: boolean }) {
+  if (opts?.cancel?.cancelled) quietQuit();
   const replay = globalThis.EdCursors?.read();
   if (replay !== undefined) return replay;
   const m = opts?.mini;
   for (;;) {
+    if (opts?.cancel?.cancelled) quietQuit();
     const sentinel = queue[0]?.k === SENTINEL;
     // Already queued keys (in particular C-g) precede a ready picker action.
     if (m && (m.done || ((!queue.length || sentinel) && m.action && !m.pending && E.mini === m))) return MINI_RESUME;
@@ -1497,6 +1499,8 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   if (cursors?.secondary()) return operator ? cursors.readPrompt() : quietQuit();
   if (!operator) cursors?.single();
   opts = opts || {};
+  const cancel = opts.cancel;
+  if (cancel?.cancelled) quietQuit();
   if (E.mini) signal('error', 'Command attempted to use minibuffer while in minibuffer');
   const owner = FS(), mb = owner.minibuf, win = owner.sel;
   mb.text = initial || ''; mb.pt = mb.rope.length; mb.mark = null; mb.markActive = false; clearUndo(mb);
@@ -1504,6 +1508,9 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   const m: EdMini = E.mini = { prompt, completer: completer || null, opts, histIdx: -1, history: opts.history || historyFor(opts.kind), done: null, index: miniIndex0(opts, mb.text), cache: null, cacheKey: null, scroll: 0 };
   E.current = mb; E.echo = ''; E.miniFlash = '';
   E.depth++;
+  if (cancel) cancel.onCancel = () => {
+    if (!m.done) { m.action = undefined; m.done = { quit: true }; wakeUp(); }
+  };
   try {
     if (opts.onChange) opts.onChange(mb.text);
     if (opts.onSelect) miniSelect(m, miniCandidates());
@@ -1514,7 +1521,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
       if (k === MINI_RESUME) {
         const action = m.action;
         if (E.mini === m && action?.input === before) requestMiniAction(action.kind);
-      } else if (typeof k !== 'string' || !opts.onKey?.(k)) await dispatch(k);
+      } else if (typeof k !== 'string' || !opts.onKey?.(k)) await dispatch(k, cancel);
       if (owner.mini === m && mb.text !== before) {
         m.action = undefined; m.held = undefined;
         m.index = miniIndex0(opts, mb.text); m.scroll = 0;
@@ -1523,6 +1530,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
       if (E.mini === m && !m.done && opts.onSelect) miniSelect(m, miniCandidates());
     }
   } finally {
+    if (cancel) cancel.onCancel = null;
     E.depth--;
     if (owner.mini === m) owner.mini = null;
     m.action = undefined;
@@ -1737,15 +1745,20 @@ async function readKeySeq(prompt: string) {
     }
   } finally { E.prompt = null; }
 }
-async function readChar(prompt?: string) {
+async function readChar(prompt?: string, cancel?: EdPromptCancel) {
+  if (cancel?.cancelled) quietQuit();
   E.prompt = prompt || '';
+  if (cancel) cancel.onCancel = wakeUp;
   try {
-    const k = await nextKey();
+    const k = await nextKey(cancel ? { cancel } : undefined);
     if (k === 'C-g' || k === 'ESC') quietQuit();
     const ch = keyChar(k);
     if (ch === null) signal('error', 'Non-character input event: ' + k);
     return L.mkchar(ch!);
-  } finally { E.prompt = null; }
+  } finally {
+    if (cancel) cancel.onCancel = null;
+    E.prompt = null;
+  }
 }
 
 /* ---------- annotations shown beside candidates, as marginalia does ---------- */
@@ -2099,7 +2112,7 @@ function runCallback<T>(fn: () => T) {
   catch (e) { reportError(e); return undefined; }
   finally { finishUndo(b, before); b.pin = pin; render(); }
 }
-async function dispatch(k: string | EdQueuedClipboardCommand) {
+async function dispatch(k: string | EdQueuedClipboardCommand, cancel?: EdPromptCancel) {
   if (typeof k !== 'string') {
     if (k.valid()) await runCommand(intern(k.name), '', k);
     return;
@@ -2117,14 +2130,14 @@ async function dispatch(k: string | EdQueuedClipboardCommand) {
       const def = lookupKey(seq);
       if (def === undefined && seq === 'ESC') {
         E.pendingKeys = 'ESC'; if (!E.mini) E.echo = 'ESC-';
-        const k2 = await nextKey();
+        const k2 = await nextKey(cancel ? { cancel } : undefined);
         seq = normKey(k2.startsWith('M-') ? k2 : 'M-' + k2);
         continue;
       }
       if (def === PREFIX) {
         E.pendingKeys = seq;
         if (!E.mini && /^[CM]-|^ESC/.test(seq)) E.echo = seq + '-';
-        const k2 = await nextKey();
+        const k2 = await nextKey(cancel ? { cancel } : undefined);
         if (k2 === 'ESC' || k2 === 'C-g') {
           if (!E.mini && k2 === 'C-g') globalThis.EdCursors?.cancel();
           E.pendingKeys = ''; E.echo = k2 === 'C-g' ? 'Quit' : '';

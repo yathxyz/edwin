@@ -39,7 +39,8 @@ export class Client {
   declare writing: boolean;
   declare bulk: string[];
   declare selTimes: number[];
-  declare calls: Set<unknown>;
+  private readonly calls = new Set<string>();
+  private liveRid: string | null = null;
   declare reader: LineReader;
   declare helloTimer: NodeJS.Timeout;
   declare pinger: NodeJS.Timeout;
@@ -50,7 +51,6 @@ export class Client {
     this.buffers = new Set(); this.closed = false; this.hello = false;
     this.queue = []; this.queued = 0; this.writing = false; this.bulk = [];
     this.selTimes = [];
-    this.calls = new Set();
     this.reader = new LineReader(line => this.onLine(line),
       () => this.send({ t: 'error', code: 'too_large', msg: `line longer than ${MAX_LINE} bytes` }),
       () => this.send({ t: 'error', code: 'not_text', msg: 'Protocol frame is not valid UTF-8' }));
@@ -185,6 +185,7 @@ export class Client {
   }
   onOpen(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg), buf = str(msg, 'buf'), since = int(msg, 'since', true);
+    this.server.debugger?.checkViewAccess(this, buf);
     const boundedBytes = int(msg, 'boundedBytes', true);
     if (boundedBytes !== undefined && (boundedBytes < 1 || boundedBytes > 16 * 1024 * 1024 || msg.create === true))
       throw new ProtoError('bad_request', 'Invalid bounded open');
@@ -230,29 +231,40 @@ export class Client {
   async onCall(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg);
     if (rid === undefined) throw new ProtoError('bad_request', 'call needs a rid');
+    if (this.calls.has(rid)) throw new ProtoError('bad_request', 'call rid is already in use');
     const ctx = isObj(msg.ctx) ? { ...msg.ctx, rid } : { rid };
     const args = Array.isArray(msg.args) ? msg.args : [];
-    let out: CallResult | undefined;
-    if (typeof msg.form === 'string') {
-      let evaluation: SchemeEvaluation | undefined;
-      if (msg.evaluation !== undefined) {
-        if (!isObj(msg.evaluation) || !this.server.threads) throw new ProtoError('bad_request', 'expected live Scheme evaluation options');
-        const { source, step } = msg.evaluation;
-        if (step !== undefined && typeof step !== 'boolean') throw new ProtoError('bad_request', 'evaluation.step must be a boolean');
-        evaluation = { step };
-        if (source !== undefined) {
-          if (!isObj(source)) throw new ProtoError('bad_request', 'evaluation.source must be an object');
-          const file = str(source, 'file', true) ?? null;
-          const line = int(source, 'line'), col = int(source, 'col', true);
-          if (!line) throw new ProtoError('bad_request', 'evaluation.source.line starts at one');
-          evaluation.source = { file, line, col };
-        }
+    const buf = str(msg, 'buf', true);
+    if (buf) this.server.debugger?.checkViewAccess(this, buf);
+    let evaluation: SchemeEvaluation | undefined;
+    if (typeof msg.form === 'string' && msg.evaluation !== undefined) {
+      if (!isObj(msg.evaluation) || !this.server.threads) throw new ProtoError('bad_request', 'expected live Scheme evaluation options');
+      const { source, step, repl } = msg.evaluation;
+      if (step !== undefined && typeof step !== 'boolean') throw new ProtoError('bad_request', 'evaluation.step must be a boolean');
+      if (repl !== undefined && typeof repl !== 'boolean') throw new ProtoError('bad_request', 'evaluation.repl must be a boolean');
+      evaluation = { step, repl };
+      if (source !== undefined) {
+        if (!isObj(source)) throw new ProtoError('bad_request', 'evaluation.source must be an object');
+        const file = str(source, 'file', true) ?? null;
+        const line = int(source, 'line'), col = int(source, 'col', true);
+        if (!line) throw new ProtoError('bad_request', 'evaluation.source.line starts at one');
+        evaluation.source = { file, line, col };
       }
-      out = await this.server.evalForm(this, msg.form, ctx, msg.buf as string | undefined, evaluation);
+      if (this.liveRid !== null) throw new ProtoError('bad_request', 'A live Scheme evaluation is already active for this client');
+      this.liveRid = rid;
     }
-    else if (typeof msg.cmd === 'string') out = await this.server.command(this, msg.cmd, args, ctx, msg.buf as string | undefined);
-    else throw new ProtoError('bad_request', 'call needs cmd or form');
-    if (out === undefined) return; // a delayed result (server-edit --wait, D20)
-    this.send({ t: 'result', rid, ...out });
+    this.calls.add(rid);
+    try {
+      let out: CallResult | undefined;
+      if (typeof msg.form === 'string') out = await this.server.evalForm(this, msg.form, ctx, buf, evaluation);
+      else if (typeof msg.cmd === 'string') {
+        if (typeof args[0] === 'string' && ['kill-buffer', 'server-edit'].includes(msg.cmd)) this.server.debugger?.checkViewAccess(this, args[0]);
+        out = await this.server.command(this, msg.cmd, args, ctx, buf);
+      } else throw new ProtoError('bad_request', 'call needs cmd or form');
+      if (out !== undefined) this.send({ t: 'result', rid, ...out });
+    } finally {
+      this.calls.delete(rid);
+      if (evaluation) this.liveRid = null;
+    }
   }
 }

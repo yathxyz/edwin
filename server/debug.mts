@@ -2,10 +2,10 @@
 // R4.48, R4.50).
 //
 // A condition no handler takes suspends its thread at the signal point when debug-on-error is true
-// (commands run for a frame; false for cli calls, R13.10, and background threads, which log). The
-// *Backtrace* buffer, a server special buffer, shows the newest session: the report, the numbered
-// restarts and the stack with one line per frame; it is displayed in the calling frame, or the most
-// recent frame when a thread has none. The keys of backtrace-mode (debug.scm) run server commands that
+// (commands run for a frame; false for CLI calls, R13.10, and background threads, which log).
+// A stopped command owns a private backtrace view, displayed in the calling frame.
+// Saved errors have separate views and never replace a live stop. The keys of backtrace-mode
+// (debug.scm) run server commands that
 // read the frame number from the line at point: RET locals, e eval in the frame's environment, v inspect
 // a local, r invoke a restart, c continue a continuable condition, q abort. Everything else goes on
 // meanwhile: the thread is parked, its buffers released, other threads and clients served.
@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ProtoError } from './proto.mts';
+import { randomId } from './journal.mts';
 import { Thread, jsonToScheme } from './threads.mts';
 import type { Restart, Resume, SchemeGen, SchemeSymbol } from './threads.mts';
 import type { By, SchemeLocation } from './proto.mts';
@@ -30,9 +31,10 @@ import type { Ed as Edwin, Lisp, Log, SchemeValue, Server } from './main.mts';
 type Scheme = Lisp['S'];
 export interface SourceLoc { file?: string | null; line: number; col?: number }
 /* The parts of a procedure the debugger reads: compound procedures have a scope (parameter name -> frame slot). */
-export interface SchemeProc { procName?: string; scope?: { names: Map<SchemeSymbol, number> } }
+interface FrameScope { parent: FrameScope | null; names: Map<SchemeSymbol, number> }
+export interface SchemeProc { procName?: string; scope?: FrameScope }
 /* One entry of S.conditionBacktrace, innermost first. */
-export interface StackFrame { proc: SchemeProc | null; frame: SchemeValue[] | null; loc: SourceLoc | null }
+export interface StackFrame { proc: SchemeProc | null; scope?: FrameScope | null; frame: SchemeValue[] | null; loc: SourceLoc | null }
 /* What a thread yields to stop in the debugger (S.Suspend). */
 type StepMode = 'into' | 'over' | 'out' | 'continue';
 interface StepPause {
@@ -45,8 +47,42 @@ interface StepPause {
   step(mode: StepMode): void;
 }
 export interface Suspension { condition: SchemeValue; continuable: boolean }
-/* An inspected object: a title, free lines and the numbered parts. */
-export interface Description { title: string; lines: string[]; parts: [string, SchemeValue][] }
+type Part = [string, SchemeValue];
+const INSPECT_PAGE_SIZE = 64;
+
+/* Pull one page and a lookahead entry; Prev and popping a child keep their visited pages. */
+class Inspection {
+  private readonly iterator: Iterator<Part>;
+  private readonly pages: Part[][] = [];
+  private pending: IteratorResult<Part>;
+  private page = 0;
+  readonly object: SchemeValue;
+  readonly title: () => string;
+  readonly line: string;
+  constructor(object: SchemeValue, title: () => string, parts: Iterable<Part>, line = '') {
+    this.object = object; this.title = title; this.line = line;
+    this.iterator = parts[Symbol.iterator]();
+    this.pending = this.iterator.next();
+    this.pullPage();
+  }
+  get index(): number { return this.page; }
+  get offset(): number { return this.page * INSPECT_PAGE_SIZE; }
+  get parts(): Part[] { return this.pages[this.page]; }
+  get more(): boolean { return this.page + 1 < this.pages.length || !this.pending.done; }
+  private pullPage(): void {
+    const parts: Part[] = [];
+    while (parts.length < INSPECT_PAGE_SIZE && !this.pending.done) {
+      parts.push(this.pending.value);
+      this.pending = this.iterator.next();
+    }
+    this.pages.push(parts);
+  }
+  turn(direction: 1 | -1): void {
+    if (direction === -1) { if (this.page > 0) this.page--; }
+    else if (this.more && ++this.page === this.pages.length) this.pullPage();
+  }
+}
+interface Inspector { name: string; path: Inspection[] }
 export interface AproposItem { name: string; kind: 'command' | 'function' | 'variable' | 'macro'; where: string; doc: string }
 export interface DefinitionLocation { file: string | null; line: number | null; col?: number; kind: 'procedure' | 'primitive' | 'macro' }
 export type RoomInfo = { heapUsedMiB: number; heapTotalMiB: number; rssMiB: number; externalMiB: number; buffers: number; chars: number; journalBytes: number; threads: number; clients: number; imageEntries: number };
@@ -87,6 +123,24 @@ export async function showSpecial(server: Server, bufName: string, text: string,
 }
 const pad = (s: unknown, n: number) => String(s).padEnd(n);
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+const inline = (s: string, n: number) => clip(s, n).replace(/[\r\n]/g, ' ');
+const viewId = (name: string) => 'name:' + name;
+const privateView = /^name:\*(?:Backtrace (?:error )?|Inspector )\d+\*$/;
+
+/* Debugger views are transient, not part of the daemon's saved image or buffer journals. */
+function createView(server: Server, name: string, mode: string): SBuf {
+  const ed = server.Ed.getBufferCreate(name);
+  ed.mode = mode;
+  ed.readOnly = true;
+  const sb = server.buffers.create({ id: viewId(name), jid: randomId(), name, file: null, text: '', special: true });
+  sb.readOnly = 'server special buffer';
+  sb.history.start(0, sb.text, { at: Date.now(), by: null });
+  return sb;
+}
+
+function displayView(sb: SBuf, client: Client | null, point?: number): void {
+  client?.send({ t: 'display', buf: sb.id, how: 'other-window', point });
+}
 
 /* ---------- the debugger ---------- */
 class Session {
@@ -99,10 +153,14 @@ class Session {
   declare restarts: Restart[];
   declare pause: StepPause | null;
   declare active: boolean;
+  readonly owner: Client | null;
+  readonly viewName: string;
   constructor(dbg: Debugger, thread: Thread, condition: SchemeValue, continuable = false, active = true, pause: StepPause | null = null) {
     this.dbg = dbg; this.S = dbg.S;
     this.thread = thread; this.cond = condition; this.continuable = continuable;
     this.pause = pause; this.active = active;
+    this.owner = thread.client ?? dbg.frameFor(thread);
+    this.viewName = `*Backtrace ${active ? '' : 'error '}${thread.id}*`;
     if (pause) {
       this.frames = [{ proc: pause.proc, frame: null, loc: pause.loc }, ...pause.frames];
     } else {
@@ -111,37 +169,49 @@ class Session {
     this.restarts = [];
     if (active && !pause) for (let n = thread.ts.restarts; n; n = n.next) this.restarts.push(n.r);
   }
-  report(): string { return this.pause ? `Stopped at ${this.pause.loc?.file || '<input>'}:${this.pause.loc?.line ?? '?'}` : this.dbg.Ed.errorText(this.cond); }
+  report(): string {
+    if (this.pause) return `Stopped at ${clip(this.pause.loc?.file || '<input>', 512)}:${this.pause.loc?.line ?? '?'}`;
+    if (this.thread.evaluation) return this.S.liveErrorMessage(this.cond);
+    return this.dbg.Ed.errorText(this.cond);
+  }
   conditionName(): string { const c = this.cond; return this.pause?.reason ?? (c instanceof this.S.SchemeError ? c.kind : c instanceof this.S.Raise ? 'raise' : 'error'); }
   frame(n: number): StackFrame { const f = this.frames[n]; if (!f) this.dbg.fail(`No stack frame ${n}`); return f; }
   /* The locals of frame N: [[name, value], ...] by parameter name (R4.35). */
   locals(n: number): [string, SchemeValue][] {
     const f = this.frame(n), out: [string, SchemeValue][] = [];
     if (n === 0 && this.pause) return [...this.pause.locals];
-    if (!f.proc || !f.proc.scope || !f.frame) return out;
-    for (const [sym, k] of f.proc.scope.names) out.push([sym.name, f.frame[k]]);
+    const scope = f.scope ?? f.proc?.scope;
+    let values = f.frame;
+    const seen = new Set<string>();
+    for (let s: FrameScope | null | undefined = scope; s && values; s = s.parent, values = values[0]) {
+      for (const [sym, k] of s.names) if (typeof sym.name === 'string' && Object.hasOwn(values, k) && !seen.has(sym.name)) {
+        seen.add(sym.name);
+        out.push([sym.name, values[k]]);
+      }
+    }
     return out;
   }
   environment(n: number): SchemeValue | null {
     if (n === 0 && this.pause) return this.pause.environment;
     const f = this.frame(n);
-    return f.proc && f.proc.scope && f.frame ? new this.S.Environment(f.proc.scope, f.frame) : null;
+    const scope = f.scope ?? f.proc?.scope;
+    return scope && f.frame ? new this.S.Environment(scope, f.frame) : null;
   }
   render(): string {
     const S = this.S, t = this.thread;
-    const out = [`${this.pause ? 'Debugger stopped' : 'Debugger entered'}: ${this.conditionName()}`, this.report(), ''];
-    out.push(`Thread ${t.id} (${t.name}, ${t.kind}${t.client ? ', for ' + t.client.kind + ' ' + t.client.cid!.slice(0, 8) : ''}) ${this.active ? 'is suspended' : 'has ended'}${this.continuable ? '; the condition is continuable (c)' : ''}.`, '');
+    const out = [`${this.pause ? 'Debugger stopped' : 'Debugger entered'}: ${inline(this.conditionName(), 128)}`, clip(this.report(), 4096), ''];
+    out.push(`Thread ${t.id} (${inline(t.name, 128)}, ${t.kind}${t.client ? ', for ' + t.client.kind + ' ' + t.client.cid!.slice(0, 8) : ''}) ${this.active ? 'is suspended' : 'has ended'}${this.continuable ? '; the condition is continuable (c)' : ''}.`, '');
     if (this.restarts.length) {
       out.push('Restarts:');
-      this.restarts.forEach((r, i) => out.push(`  ${i}: [${r.name ? r.name.name : 'anonymous'}] ${S.restartReport(r)}`));
+      this.restarts.forEach((r, i) => out.push(`  ${i}: [${inline(r.name ? r.name.name : 'anonymous', 80)}] ${inline(S.restartReport(r), 512)}`));
       out.push('');
     }
     const controls = this.pause ? ', s/n/o step, c continue, q abort' : this.active ? ', r restart, c continue, q abort' : ', q dismiss';
     out.push(`Backtrace (innermost first; RET locals, e eval, v inspect${controls}):`);
     this.frames.forEach((f, i) => {
-      const nm = f.proc && f.proc.procName ? f.proc.procName : 'anonymous';
-      const args = this.locals(i).map(([k, v]) => v === undefined ? k : `${k}=${S.writePreview(v, 40)}`);
-      const loc = f.loc ? ` at ${f.loc.file || ''}:${f.loc.line}${f.loc.col !== undefined ? ':' + f.loc.col : ''}` : '';
+      const nm = inline(f.proc?.procName || 'anonymous', 80);
+      const args = this.locals(i).map(([k, v]) => v === undefined ? inline(k, 64) : `${inline(k, 64)}=${inline(S.writePreview(v, 40), 40)}`);
+      const loc = f.loc ? ` at ${inline(f.loc.file || '', 256)}:${f.loc.line}${f.loc.col !== undefined ? ':' + f.loc.col : ''}` : '';
       out.push(`  ${pad(i + ':', 4)}(${[nm, ...args].join(' ')})${loc}`);
     });
     if (!this.frames.length) out.push('  (no Scheme frames)');
@@ -156,90 +226,196 @@ export class Debugger {
   declare Ed: Edwin;
   declare log: Log;
   declare sessions: Map<number, Session>;
-  declare current: Session | null;
+  private readonly selected = new WeakMap<Client, number>();
+  private readonly savedViews = new WeakMap<Client, Session>();
+  private readonly viewOwners = new Map<string, Client>();
+  private readonly liveViews = new Set<number>();
   private readonly values = new WeakMap<Client, Map<string, { value: SchemeValue }>>();
+  private readonly replValues = new WeakMap<Client, { rid: string; value: SchemeValue }>();
   private readonly errors = new WeakMap<Client, Map<string, Session>>();
-  declare inspector: SchemeValue[];
+  private readonly inspectors = new WeakMap<Client, Inspector>();
+  private readonly defaultInspector: Inspector = { name: INSPECTOR, path: [] };
+  private nextInspectorId = 1;
   declare _sources: Map<string, string> | undefined;
   constructor(server: Server) {
     this.server = server; this.S = server.L.S; this.L = server.L; this.Ed = server.Ed; this.log = server.log;
     this.sessions = new Map(); // thread id -> Session
-    this.current = null;
-    this.inspector = [];       // the inspector's path: objects, outermost first
+    this.server.buffers.on('killed', sb => this.onKilled(sb));
   }
   /* A frame to show the debugger in: the thread's own client when it is a frame, else the newest frame. */
   frameFor(t: Pick<Thread, 'client'>): Client | null {
-    if (t.client && t.client.kind === 'frame' && !t.client.closed) return t.client;
+    if (t.client) return t.client.kind === 'frame' && !t.client.closed ? t.client : null;
     let last = null; for (const c of this.server.clients) if (c.kind === 'frame' && !c.closed) last = c;
     return last;
   }
-  wants(t: Thread | null): boolean { return !!t && t.debugOnError && this.L.truthy(this.L.get('debug-on-error')) && this.frameFor(t) !== null; }
+  wants(t: Thread | null): boolean { return !!t && !t.ts.unwinding && t.debugOnError && this.L.truthy(this.L.get('debug-on-error')) && this.frameFor(t) !== null; }
   async onSuspend(t: Thread, stopped: Suspension | StepPause): Promise<void> {
     const pause = stopped instanceof this.S.StepPause ? stopped as StepPause : null;
     const error = stopped as Suspension;
     const s = new Session(this, t, error.condition, error.continuable, true, pause);
-    this.sessions.set(t.id, s); this.current = s;
+    this.sessions.set(t.id, s);
+    if (!this.liveViews.has(t.id)) {
+      this.liveViews.add(t.id);
+      const { viewName } = s;
+      const close = () => {
+        this.liveViews.delete(t.id);
+        this.retire(viewName);
+      };
+      void t.done.then(close, close).catch(e => this.log.error('debugger', { error: e.message }));
+    }
     this.log.info('debugger', { thread: t.id, condition: s.conditionName(), frames: s.frames.length });
-    if (pause && t.rid) t.client?.send({ t: 'scheme-stop', rid: t.rid, loc: pause.loc });
-    await this.refresh(this.frameFor(t));
+    const { sb, point } = await this.renderSession(s);
+    if (this.sessions.get(t.id) !== s || t.state !== 'suspended') return;
+    if (pause && t.rid) s.owner?.send({ t: 'scheme-stop', rid: t.rid, loc: pause.loc, buf: sb.id, stopped: true });
+    displayView(sb, this.frameFor(t) || s.owner, point);
   }
   private remember<T>(history: WeakMap<Client, Map<string, T>>, client: Client, rid: string, entry: T): void {
     let records = history.get(client);
     if (!records) history.set(client, records = new Map());
     records.delete(rid);
     records.set(rid, entry);
-    // Keep an REPL result inspectable even when the frame evaluates elsewhere.
+    // Source evaluations and saved errors have their own bounded history.
     if (records.size > 16) records.delete(records.keys().next().value!);
   }
-  rememberValue(client: Client, rid: string, value: SchemeValue): void { this.remember(this.values, client, rid, { value }); }
+  rememberValue(client: Client, rid: string, value: SchemeValue, repl: boolean): void {
+    if (repl) this.replValues.set(client, { rid, value });
+    else this.remember(this.values, client, rid, { value });
+  }
+  releaseValue(client: Client, rid: unknown): boolean {
+    return this.replValues.get(client)?.rid === rid && this.replValues.delete(client);
+  }
   rememberError(client: Client, rid: string, t: Thread, error: SchemeValue): void {
     this.remember(this.errors, client, rid, new Session(this, t, error, false, false));
   }
   inspectValue(client: Client, rid: unknown): Promise<SBuf> {
-    const saved = typeof rid === 'string' && this.values.get(client)?.get(rid);
+    const repl = this.replValues.get(client);
+    const saved = typeof rid === 'string' && (repl?.rid === rid ? repl : this.values.get(client)?.get(rid));
     if (!saved) this.fail('This Scheme evaluation result is no longer retained');
     return this.inspect(saved.value, client);
   }
   showError(client: Client, rid: unknown): Promise<SBuf> {
     const saved = typeof rid === 'string' && this.errors.get(client)?.get(rid);
     if (!saved) this.fail('This Scheme evaluation error is no longer retained');
-    this.current = saved;
-    return this.refresh(client);
+    const previous = this.savedViews.get(client);
+    if (previous && previous !== saved) this.retire(previous.viewName);
+    this.savedViews.set(client, saved);
+    return this.showSession(saved, client);
   }
-  async refresh(client: Client | null): Promise<SBuf> {
-    const s = this.current;
-    const text = s ? s.render() : 'No thread is in the debugger.\n';
-    return showSpecial(this.server, BACKTRACE, text, client, text.indexOf('\n  0:  (') + 1);
+  private async renderSession(s: Session): Promise<{ sb: SBuf; point: number }> {
+    const id = viewId(s.viewName);
+    if (s.owner) this.viewOwners.set(id, s.owner);
+    const B = this.server.buffers;
+    const sb = B.byId.get(id) ?? createView(this.server, s.viewName, 'backtrace-mode');
+    const text = s.render();
+    await B.replaceText(sb, text, SERVER_BY, true);
+    sb.savedText = text; sb.savedHash = null;
+    return { sb, point: text.indexOf('\n  0:  (') + 1 };
+  }
+  async showSession(s: Session, client: Client | null): Promise<SBuf> {
+    const { sb, point } = await this.renderSession(s);
+    if (this.server.buffers.byId.get(sb.id) === sb) displayView(sb, client, point);
+    return sb;
+  }
+  canAccessView(client: Client, id: string): boolean {
+    if (id === viewId(INSPECTOR)) return client.kind === 'cli';
+    return !privateView.test(id) || this.viewOwners.get(id) === client ||
+      (client.kind === 'cli' && /^name:\*Backtrace \d+\*$/.test(id) && this.viewOwners.has(id));
+  }
+  checkViewAccess(client: Client, id: string): void {
+    if (!this.canAccessView(client, id)) throw new ProtoError('no_buffer', `no buffer ${JSON.stringify(id)}`);
+  }
+  private retire(name: string): void {
+    const id = viewId(name), B = this.server.buffers, sb = B.byId.get(id);
+    if (sb) B.kill(sb);
+    this.viewOwners.delete(id);
+  }
+  private onKilled(sb: SBuf): void {
+    const owner = this.viewOwners.get(sb.id);
+    if (!owner) return;
+    this.viewOwners.delete(sb.id);
+    for (const s of this.sessions.values()) if (viewId(s.viewName) === sb.id) { s.thread.kill(); break; }
+    const saved = this.savedViews.get(owner);
+    if (saved && viewId(saved.viewName) === sb.id) this.savedViews.delete(owner);
+    const inspector = this.inspectors.get(owner);
+    if (inspector && viewId(inspector.name) === sb.id) this.inspectors.delete(owner);
+  }
+  disconnect(client: Client): void {
+    for (const s of this.sessions.values()) if (s.owner === client) s.thread.kill();
+    const saved = this.savedViews.get(client);
+    if (saved) this.retire(saved.viewName);
+    this.savedViews.delete(client);
+    const inspector = this.inspectors.get(client);
+    if (inspector) this.retire(inspector.name);
+    this.inspectors.delete(client);
   }
   fail(msg: string): never { throw new this.S.SchemeError('error', msg, []); }
-  session(id?: number | null): Session {
-    if (id === undefined || id === null) { if (!this.current) this.fail('No thread is in the debugger'); return this.current; }
-    const s = this.sessions.get(Number(id)); if (!s) this.fail(`Thread ${id} is not in the debugger`); return s;
+  visible(client: Client | null): Session[] {
+    return [...this.sessions.values()].filter(s => client?.kind === 'cli' || s.owner === client);
+  }
+  current(client: Client | null): Session | null {
+    const selected = client && this.selected.get(client);
+    if (typeof selected === 'number') {
+      const s = this.sessions.get(selected);
+      if (s) return s;
+    }
+    return this.visible(client).at(-1) ?? (client && this.savedViews.get(client)) ?? null;
+  }
+  private sessionByView(client: Client | null, buf: string): Session | undefined {
+    const saved = client ? this.savedViews.get(client) : undefined;
+    if (saved && viewId(saved.viewName) === buf) return saved;
+    for (const s of this.sessions.values()) {
+      if ((s.owner === client || client?.kind === 'cli') && viewId(s.viewName) === buf) return s;
+    }
+  }
+  session(client: Client | null, id?: number | null, buf?: string): Session {
+    if (buf?.startsWith('name:*Backtrace ') && privateView.test(buf)) {
+      const s = this.sessionByView(client, buf);
+      if (!s || (id != null && s.thread.id !== id)) this.fail('This backtrace is no longer active');
+      return s;
+    }
+    if (id == null) { const s = this.current(client); if (!s) this.fail('No thread is in the debugger'); return s; }
+    const s = this.sessions.get(id);
+    if (!s || (client?.kind !== 'cli' && s.owner !== client)) this.fail(`Thread ${id} is not in the debugger`);
+    return s;
+  }
+  select(client: Client | null, id: number): Session {
+    const s = this.session(client, id);
+    if (client) this.selected.set(client, id);
+    return s;
+  }
+  async refresh(client: Client | null, buf?: string): Promise<SBuf | undefined> {
+    const s = buf?.startsWith('name:*Backtrace ') && privateView.test(buf) ? this.sessionByView(client, buf) : this.current(client);
+    return s ? this.showSession(s, client) : undefined;
+  }
+  abortStop(client: Client, rid: unknown, buf: unknown): boolean {
+    for (const s of this.sessions.values()) {
+      if (s.owner === client && s.pause && s.thread.rid === rid && viewId(s.viewName) === buf) return s.thread.kill();
+    }
+    return false;
   }
   drop(t: Thread): void {
     const s = this.sessions.get(t.id); if (!s) return;
-    this.clear(s);
-  }
-  clear(s: Session): void {
-    const t = s.thread;
     this.sessions.delete(t.id);
-    if (this.current === s) this.current = [...this.sessions.values()].pop() || null;
-    if (s.pause && t.rid) t.client?.send({ t: 'scheme-stop', rid: t.rid, loc: null });
-    this.refresh(null).catch(() => {});
+    if (s.pause && t.rid) s.owner?.send({ t: 'scheme-stop', rid: t.rid, loc: null, buf: viewId(s.viewName), stopped: false });
   }
   /* The thread leaves the debugger: resumed (continue, a restart) or aborted. */
   leave(s: Session, how: Resume): void {
-    if (!this.server.threads.resumeThread(s.thread, how)) this.fail(`Thread ${s.thread.id} is no longer suspended`);
-    this.clear(s);
+    if (this.sessions.get(s.thread.id) !== s || !this.server.threads.resumeThread(s.thread, how)) this.fail(`Thread ${s.thread.id} is no longer suspended`);
+    this.drop(s.thread);
   }
   restart(s: Session, k: number, args?: SchemeValue[]): string {
     const r = s.restarts[k]; if (!r) this.fail(`No restart ${k}`);
+    if (r === s.thread.abortRestart) return this.abort(s);
     this.leave(s, { throw: new this.S.Unwind(r.tag, r, args || []) });
     return r.name ? r.name.name : 'anonymous';
   }
   abort(s: Session): string {
-    if (s.active) this.leave(s, { throw: new this.S.Unwind(s.thread.abortTag, s.thread.abortRestart, []) });
-    else this.clear(s);
+    if (s.active) {
+      if (this.sessions.get(s.thread.id) !== s || !s.thread.kill()) this.fail(`Thread ${s.thread.id} is no longer suspended`);
+    } else if (s.owner && this.savedViews.get(s.owner) === s) {
+      this.savedViews.delete(s.owner);
+      this.retire(s.viewName);
+    }
     return 'abort';
   }
   continue_(s: Session, value: SchemeValue): boolean {
@@ -252,86 +428,150 @@ export class Debugger {
     s.pause.step(mode);
     this.leave(s, { value: undefined });
   }
+  /* A debugger command uses the paused bindings, but not its output sink, handlers or restarts. */
+  *inDynamics(s: Session, thunk: () => SchemeGen): SchemeGen {
+    if (!s.active) return yield* thunk();
+    const S = this.S, output = S.currentOutputPort.value;
+    return yield* S.withThreadDynamics(s.thread.ts, function* () {
+      const undo = S.bindDyn(S.currentOutputPort, output);
+      try { return yield* thunk(); } finally { undo(); }
+    });
+  }
   /* Evaluate TEXT in the lexical environment of frame N, on a short-lived command thread for CLIENT. */
-  async evalIn(s: Pick<Session, 'environment'>, n: number, text: string, client: Client): Promise<SchemeValue> {
+  async evalIn(s: Session | null, n: number, text: string, client: Client, rid?: string): Promise<SchemeValue> {
     const { S, L } = this;
-    const env = s.environment(n) || S.globalEnvironment;
+    const env = s?.environment(n) || S.globalEnvironment;
     const forms = L.readAll(text);
-    const t = this.server.threads.spawn(function* () { let v = S.UNSPEC; for (const f of forms) v = yield* S.evalInG(f, env); return v; },
-      { kind: 'command', client, name: 'debugger-eval', by: this.server.threads.byFor(client), deadlineMs: this.server.threads.deadlineFor(client), debugOnError: false });
+    function* evaluate(): SchemeGen { let v = S.UNSPEC; for (const f of forms) v = yield* S.evalInG(f, env); return v; }
+    const dbg = this;
+    const t = this.server.threads.spawn(function* () { return s ? yield* dbg.inDynamics(s, evaluate) : yield* evaluate(); },
+      { kind: 'command', client, rid, name: 'debugger-eval', by: this.server.threads.byFor(client), deadlineMs: this.server.threads.deadlineFor(client), debugOnError: false });
     return t.done;
   }
 
   /* ---------- the inspector ---------- */
-  /* The parts of OBJECT: {title, lines: [string], parts: [[label, value]]}. */
-  describe(x: SchemeValue): Description {
+  describe(x: SchemeValue): Inspection {
     const { S, Ed } = this, server = this.server;
-    const parts: [string, SchemeValue][] = [], lines: string[] = [];
-    let title: string;
-    if (x === S.NIL) title = 'the empty list';
-    else if (x instanceof S.Pair) {
-      const seen = new Set<SchemeValue>(); let p = x, i = 0;
-      while (p instanceof S.Pair && !seen.has(p)) {
-        seen.add(p);
-        parts.push([String(i++), p.car]);
-        p = p.cdr;
+    const make = (title: string, parts: Iterable<Part> = [], line = '') => new Inspection(x, () => inline(title, 256), parts, line);
+    if (x === S.NIL) return make('the empty list');
+    if (x instanceof S.Pair) {
+      let count = 0, title = 'a list';
+      function* parts(): Generator<Part> {
+        const seen = new Set<SchemeValue>();
+        let p = x;
+        while (p instanceof S.Pair && !seen.has(p)) {
+          seen.add(p);
+          yield [String(count++), p.car];
+          p = p.cdr;
+        }
+        title = `a list of ${count}${p === S.NIL ? '' : seen.has(p) ? ' (circular)' : ' (improper, tail ' + inline(S.writePreview(p), 120) + ')'}`;
       }
-      title = `a list of ${i}${p === S.NIL ? '' : seen.has(p) ? ' (circular)' : ' (improper, tail ' + S.writePreview(p) + ')'}`;
-    } else if (Array.isArray(x)) { title = `a vector of ${x.length}`; x.forEach((v: SchemeValue, i: number) => parts.push([String(i), v])); }
-    else if (x instanceof Map) { title = `a hash table of ${x.size}`; for (const [k, v] of x) parts.push([S.writePreview(k), v]); }
-    else if (x instanceof S.Record) { title = `a record of type ${x.type.name}`; x.type.fieldNames.forEach((f: SchemeValue, i: number) => parts.push([f instanceof S.Sym ? f.name : String(f), x.fields[i]])); }
-    else if (x instanceof S.RecordType) { title = `the record type ${x.name}`; parts.push(['fields', S.listOf(x.fieldNames)]); }
-    else if (x instanceof Ed.Buffer) {
-      title = `the buffer ${x.name}`;
+      return new Inspection(x, () => title, parts());
+    }
+    if (Array.isArray(x)) {
+      return make(`a vector of ${x.length}`, (function* (): Generator<Part> { for (let i = 0; i < x.length; i++) yield [String(i), x[i]]; })());
+    }
+    if (x instanceof Map) {
+      return make(`a hash table of ${x.size}`, (function* (): Generator<Part> { for (const [k, v] of x) yield [S.writePreview(k), v]; })());
+    }
+    if (x instanceof S.Record) {
+      return make(`a record of type ${x.type.name}`, (function* (): Generator<Part> {
+        for (const [i, f] of x.type.fieldNames.entries()) yield [typeof f === 'string' ? f : f instanceof S.Sym ? f.name : S.writePreview(f), x.fields[i]];
+      })());
+    }
+    if (x instanceof S.RecordType) return make(`the record type ${x.name}`, [['fields', x.fieldNames]]);
+    if (x instanceof Ed.Buffer) {
       const sb = server.buffers.ofEd(x);
-      parts.push(['size', x.rope.length], ['point', x.pt + 1], ['mark', x.mark === null ? false : x.mark + 1], ['mode', S.intern(x.mode || 'fundamental-mode')], ['read-only', !!x.readOnly], ['modified', !!x.modified]);
+      const parts: Part[] = [['size', x.rope.length], ['point', x.pt + 1], ['mark', x.mark === null ? false : x.mark + 1], ['mode', S.intern(x.mode || 'fundamental-mode')], ['read-only', !!x.readOnly], ['modified', !!x.modified]];
       if (x.file) parts.push(['file', x.file]);
       if (sb) parts.push(['shared-id', sb.id], ['version', sb.ver], ['clients', S.listOf([...sb.clients])]);
-      if (x.locals && x.locals.size) parts.push(['locals', x.locals]);
-    } else if (x instanceof Thread) { title = `the thread ${x.id} (${x.name})`; for (const [k, v] of Object.entries(x.info())) parts.push([k, jsonToScheme(S, v)]); }
-    else if (x && x.constructor && x.constructor.name === 'Client' && x.cid) { title = `the client ${x.cid.slice(0, 8)} (${x.kind})`; parts.push(['cid', x.cid], ['kind', S.intern(x.kind)], ['device', x.device], ['session', x.session || false], ['buffers', S.listOf([...x.buffers].map((sb: SBuf) => sb.id))], ['closed', !!x.closed]); }
-    else if (typeof x === 'function') {
-      title = x.procName ? `the procedure ${x.procName}` : 'an anonymous procedure';
-      parts.push(['kind', S.intern(typeof x.params === 'string' ? 'primitive' : 'compound')]);
-      if (x.params !== undefined) parts.push(['parameters', typeof x.params === 'string' ? x.params : S.write(x.params)]);
+      if (x.locals?.size) parts.push(['locals', x.locals]);
+      return make(`the buffer ${x.name}`, parts);
+    }
+    if (x instanceof Thread) return make(`the thread ${x.id} (${x.name})`, Object.entries(x.info()).map(([k, v]) => [k, jsonToScheme(S, v)]));
+    if (x && x.constructor?.name === 'Client' && x.cid) {
+      return make(`the client ${x.cid.slice(0, 8)} (${x.kind})`, [['cid', x.cid], ['kind', S.intern(x.kind)], ['device', x.device], ['session', x.session || false], ['buffers', S.listOf([...x.buffers].map((sb: SBuf) => sb.id))], ['closed', !!x.closed]]);
+    }
+    if (typeof x === 'function') {
+      const parts: Part[] = [['kind', S.intern(typeof x.params === 'string' ? 'primitive' : 'compound')]];
+      if (x.params !== undefined) parts.push(['parameters', x.params]);
       if (x.doc) parts.push(['documentation', x.doc]);
       parts.push(['where', S.intern(x.where || 'both')]);
       if (x.interactive !== undefined) parts.push(['interactive', x.interactive === '' ? true : x.interactive]);
       if (x.loc) parts.push(['source', `${x.loc.file || ''}:${x.loc.line}`]);
       if (x.src) parts.push(['definition', x.src]);
-    } else if (x instanceof S.Sym) { title = `the symbol ${x.name}`; const v = this.L.get(x.name); if (v !== undefined) parts.push(['value', v]); if (S.gdoc.get(x.name)) parts.push(['documentation', S.gdoc.get(x.name)]); const f = this.L.fnOrNull(x); if (f) parts.push(['procedure', f]); }
-    else if (x instanceof S.SchemeError) { title = `the condition ${x.kind}`; parts.push(['report', Ed.errorText(x)], ['irritants', S.listOf(x.irritants || [])]); }
-    else if (typeof x === 'string') { title = `a string of ${x.length}`; lines.push(S.write(x)); }
-    else if (typeof x === 'number' || typeof x === 'bigint' || typeof x === 'boolean' || x instanceof S.Char) { title = `the ${typeof x === 'boolean' ? 'boolean' : x instanceof S.Char ? 'character' : 'number'} ${S.write(x)}`; }
-    else if (x && typeof x.__inspect === 'function') { const d = x.__inspect(); title = d.title || S.write(x); for (const [k, v] of d.parts || []) parts.push([k, v]); for (const l of d.lines || []) lines.push(l); }
-    else if (x && typeof x === 'object') { title = S.write(x); for (const k of Object.keys(x)) if (typeof x[k] !== 'function') parts.push([k, x[k]]); }
-    else title = S.write(x);
-    return { title, lines, parts };
+      return make(x.procName ? `the procedure ${x.procName}` : 'an anonymous procedure', parts);
+    }
+    if (x instanceof S.Sym) {
+      const parts: Part[] = [], v = this.L.get(x.name), doc = S.gdoc.get(x.name), f = this.L.fnOrNull(x);
+      if (v !== undefined) parts.push(['value', v]);
+      if (doc) parts.push(['documentation', doc]);
+      if (f) parts.push(['procedure', f]);
+      return make(`the symbol ${x.name}`, parts);
+    }
+    if (x instanceof S.SchemeError) return make(`the condition ${x.kind}`, [['report', S.liveErrorMessage(x)], ['irritants', x.irritants]]);
+    if (typeof x === 'string') return make(`a string of ${x.length}`, [], S.writePreview(x, 512));
+    if (typeof x === 'number' || typeof x === 'bigint' || typeof x === 'boolean' || x instanceof S.Char)
+      return make(`the ${typeof x === 'boolean' ? 'boolean' : x instanceof S.Char ? 'character' : 'number'} ${S.writePreview(x, 200)}`);
+    if (x && typeof x.__inspect === 'function') {
+      const d = x.__inspect();
+      return make(d.title || S.writePreview(x), d.parts || [], d.lines?.[0] ?? '');
+    }
+    if (x && typeof x === 'object') return make(S.writePreview(x), (function* (): Generator<Part> {
+      for (const k in x) if (Object.hasOwn(x, k) && typeof x[k] !== 'function') yield [k, x[k]];
+    })());
+    return make(S.writePreview(x));
   }
-  renderInspector(): string {
-    const { S } = this;
-    if (!this.inspector.length) return 'Nothing is being inspected.\n';
-    const x = this.inspector[this.inspector.length - 1];
-    const d = this.describe(x);
-    const out = [`Inspecting ${d.title}`, `Path depth ${this.inspector.length} (RET enters a part, l pops, q quits)`, ''];
-    for (const l of d.lines) out.push(l);
-    d.parts.forEach(([k, v], i) => out.push(`  ${pad(i + ':', 4)}${pad(k, 18)} ${S.writePreview(v, 100)}`));
-    return out.join('\n') + '\n';
+  private inspectorFor(client: Client | null): Inspector {
+    if (!client || client.kind === 'cli') return this.defaultInspector;
+    let view = this.inspectors.get(client);
+    if (!view) this.inspectors.set(client, view = { name: `*Inspector ${this.nextInspectorId++}*`, path: [] });
+    return view;
   }
-  showInspector(client: Client | null): Promise<SBuf> {
-    const text = this.renderInspector();
-    return showSpecial(this.server, INSPECTOR, text, client, text.indexOf('\n  0:  ') + 1);
+  private async showInspector(view: Inspector, client: Client | null): Promise<SBuf> {
+    const page = view.path.at(-1);
+    const rows = page ? [`Inspecting ${page.title()}`, `Path depth ${view.path.length} (RET enters a part, l pops, q quits)`,
+      `Page ${page.index + 1}${page.index || page.more ? ` (${[page.index ? 'p previous' : '', page.more ? 'n next' : ''].filter(Boolean).join(', ')})` : ''}`, ''] : ['Nothing is being inspected.'];
+    if (page?.line) rows.push(inline(page.line, 512));
+    const point = page?.parts.length ? rows.join('\n').length + 1 : 0;
+    page?.parts.forEach(([label, value], i) => rows.push(`  ${pad(page.offset + i + ':', 4)}${pad(inline(label, 80), 18)} ${inline(this.S.writePreview(value, 100), 100)}`));
+    const text = rows.join('\n') + '\n';
+    if (view === this.defaultInspector) return showSpecial(this.server, INSPECTOR, text, client, point);
+    const id = viewId(view.name), B = this.server.buffers;
+    this.viewOwners.set(id, client!);
+    const sb = B.byId.get(id) ?? createView(this.server, view.name, 'inspector-mode');
+    await B.replaceText(sb, text, SERVER_BY, true);
+    sb.savedText = text; sb.savedHash = null;
+    if (B.byId.get(id) === sb) displayView(sb, client, point);
+    return sb;
   }
-  inspect(x: SchemeValue, client: Client | null): Promise<SBuf> { this.inspector = [x]; return this.showInspector(client); }
-  async inspectNth(n: number, client: Client | null): Promise<SBuf> {
-    const x = this.inspector[this.inspector.length - 1];
-    if (x === undefined) this.fail('Nothing is being inspected');
-    const d = this.describe(x); const p = d.parts[n];
-    if (!p) this.fail(`No part ${n}`);
-    this.inspector.push(p[1]);
-    return this.showInspector(client);
+  inspect(x: SchemeValue, client: Client | null, root = this.describe(x)): Promise<SBuf> {
+    const view = this.inspectorFor(client);
+    view.path = [root];
+    return this.showInspector(view, client);
   }
-  inspectPop(client: Client | null): Promise<SBuf> { if (this.inspector.length > 1) this.inspector.pop(); return this.showInspector(client); }
+  inspectNth(n: number, client: Client | null): Promise<SBuf> {
+    const view = this.inspectorFor(client), page = view.path.at(-1);
+    if (!page) this.fail('Nothing is being inspected');
+    const part = page.parts[n - page.offset];
+    if (!part) this.fail(`No part ${n} on this page`);
+    view.path.push(this.describe(part[1]));
+    return this.showInspector(view, client);
+  }
+  inspectPop(client: Client | null): Promise<SBuf> {
+    const view = this.inspectorFor(client);
+    if (view.path.length > 1) view.path.pop();
+    return this.showInspector(view, client);
+  }
+  inspectPage(client: Client | null, direction: 1 | -1): Promise<SBuf> {
+    const view = this.inspectorFor(client);
+    view.path.at(-1)?.turn(direction);
+    return this.showInspector(view, client);
+  }
+  inspectorObject(client: Client | null): SchemeValue {
+    const page = this.inspectorFor(client).path.at(-1);
+    return page ? page.object : false;
+  }
 
   /* ---------- introspection ---------- */
   threadsText(): string {
@@ -378,7 +618,8 @@ export class Debugger {
     }
     const p = this.registry().find(r => r.name === nm);
     if (p && p.source) { const [file, line] = p.source.split(':'); return { file, line: line === undefined ? null : Number(line), kind: 'primitive' }; }
-    if (S.macros.has(nm)) return { file: null, line: null, kind: 'macro' };
+    const macro = S.macros.get(nm);
+    if (macro) return { file: macro.loc?.file ?? null, line: macro.loc?.line ?? null, col: macro.loc?.col, kind: 'macro' };
     return null;
   }
   documentation(nm: string): { args?: string; doc?: string; file?: string | null; line?: number | null; col?: number } | null {
@@ -497,19 +738,33 @@ export async function install(server: Server): Promise<void> {
   });
   /* A suspended thread resumed by other means (interrupt, thread-kill) leaves the debugger. */
   sched.onUnsuspend = (t: Thread) => dbg.drop(t);
-  server.onDisconnect(client => {
-    const s = dbg.current;
-    if (s && !s.active && s.thread.client === client) dbg.clear(s);
-  });
+  server.onDisconnect(client => dbg.disconnect(client));
   const D = (nm: string, args: string, doc: string, fn: (args: SchemeValue[]) => SchemeValue, gen?: (args: SchemeValue[]) => SchemeGen) => { const f = L.D(nm, args, doc, fn); f.where = 'server'; if (gen) f.gen = gen; return f; };
   const cur = () => sched.current;
-  const frameClient = () => { const t = cur(); return t && t.client && t.client.kind === 'frame' ? t.client : dbg.frameFor(t || { client: null }); };
+  const caller = () => cur()?.client ?? null;
+  const frameClient = () => dbg.frameFor(cur() ?? { client: null });
+  const inspectorClient = () => caller() ?? frameClient();
   const blockOn = (p: Promise<unknown>) => new S.Block(p, 'the display');
-  const sess = (x: SchemeValue) => dbg.session(x === undefined || x === false ? undefined : S.num(x, 'debugger'));
+  const sess = (x: SchemeValue) => dbg.session(caller(), x === undefined || x === false ? undefined : S.num(x, 'debugger'), cur()?.requestBuffer);
   const num = (x: SchemeValue, who: string): number => { const n = S.num(x, who); if (!Number.isInteger(n) || n < 0) throw new S.SchemeError('range-error', `${who}: expected a non-negative integer`, [x]); return n; };
 
+  // Raw Scheme buffer operations must not bypass the same view ownership checks as the wire.
+  const visibleBuffer = (name: string) => { const c = caller(); return !c || dbg.canAccessView(c, viewId(name)); };
+  const { getBuffer, getBufferCreate, toBuffer } = Ed;
+  Ed.getBuffer = (name: string) => visibleBuffer(name) ? getBuffer(name) : null;
+  Ed.getBufferCreate = (name: string) => {
+    if (!visibleBuffer(name)) dbg.fail(`No such buffer ${name}`);
+    return getBufferCreate(name);
+  };
+  Ed.toBuffer = (value: SchemeValue) => {
+    const b = toBuffer(value);
+    if (!visibleBuffer(b.name)) dbg.fail(`No such buffer ${b.name}`);
+    return b;
+  };
+  L.D('buffer-list', '', 'List the live buffers visible to the caller.', () => S.listOf(Ed.E.buffers.filter((b: { name: string }) => visibleBuffer(b.name))));
+
   /* Primitives behind the backtrace-mode commands of debug.scm (and usable from wb eval). */
-  D('debugger-sessions', '', 'The ids of the threads suspended in the debugger.', () => S.listOf([...dbg.sessions.keys()]));
+  D('debugger-sessions', '', 'The ids of the threads suspended in the debugger for the caller.', () => S.listOf(dbg.visible(caller()).map(s => s.thread.id)));
   D('debugger-frames', '[thread]', 'The stack of the thread in the debugger as a list of (index name args location).', ([th]) => { const s = sess(th); return S.listOf(s.frames.map((f, i) => S.listOf([i, S.intern(f.proc && f.proc.procName ? f.proc.procName : 'anonymous'), S.listOf(s.locals(i).map(([k, v]) => S.cons(S.intern(k), v === undefined ? false : v))), f.loc ? `${f.loc.file || ''}:${f.loc.line}` : false]))); });
   D('debugger-locals', 'frame [thread]', 'The locals of stack FRAME as an alist (RET in *Backtrace*).', ([n, th]) => S.listOf(sess(th).locals(num(n, 'debugger-locals')).map(([k, v]) => S.cons(S.intern(k), v === undefined ? false : v))));
   D('debugger-restarts', '[thread]', 'The restarts of the thread in the debugger: (index name report).', ([th]) => S.listOf(sess(th).restarts.map((r, i) => S.listOf([i, r.name || false, S.restartReport(r)]))));
@@ -523,15 +778,26 @@ export async function install(server: Server): Promise<void> {
     return S.UNSPEC;
   });
   D('debugger-abort', '[thread]', 'Invoke the abort restart of the thread in the debugger (q in *Backtrace*).', ([th]) => S.intern(dbg.abort(sess(th))));
-  D('debugger-select', 'thread', 'Show THREAD (an id) in *Backtrace*.', ([th]) => { dbg.current = sess(th); return th; });
-  D('%debugger-refresh', '', 'Render *Backtrace* for the calling frame.', () => { throw new S.SchemeError('cannot-block', '%debugger-refresh: cannot wait here', []); }, function* () { yield blockOn(dbg.refresh(frameClient())); return S.UNSPEC; });
+  D('debugger-select', 'thread', 'Select THREAD (an id) in the debugger.', ([th]) => dbg.select(caller(), num(th, 'debugger-select')).thread.id);
+  D('%debugger-refresh', '', 'Render the backtrace for the calling frame.', () => { throw new S.SchemeError('cannot-block', '%debugger-refresh: cannot wait here', []); }, function* () { yield blockOn(dbg.refresh(caller(), cur()?.requestBuffer)); return S.UNSPEC; });
   D('debugger-eval', 'frame form [thread]', 'Evaluate FORM in the lexical environment of stack FRAME (e in *Backtrace*).', () => { throw new S.SchemeError('cannot-block', 'debugger-eval: cannot wait here', []); },
-    function* ([n, form, th]) { const s = sess(th); const env = s.environment(num(n, 'debugger-eval')) || S.globalEnvironment; return yield* S.evalInG(form, env); });
-  D('inspect', 'object', 'Open *Inspector* on OBJECT (R4.50).', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* ([x]) { yield blockOn(dbg.inspect(x, frameClient())); return S.UNSPEC; });
-  D('%inspect-nth', 'n', 'Enter part N of the inspected object.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* ([n]) { yield blockOn(dbg.inspectNth(num(n, 'inspect'), frameClient())); return S.UNSPEC; });
-  D('%inspect-pop', '', 'Back to the enclosing inspected object.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* () { yield blockOn(dbg.inspectPop(frameClient())); return S.UNSPEC; });
-  D('inspector-object', '', 'The object the inspector shows, or #f.', () => (dbg.inspector.length ? dbg.inspector[dbg.inspector.length - 1] : false));
-  D('%show-special', 'name text', 'Render TEXT in the server special buffer NAME and display it in the calling frame.', () => { throw new S.SchemeError('cannot-block', '%show-special: cannot wait here', []); }, function* ([nm, text]) { const sb = yield blockOn(showSpecial(server, S.str(nm, '%show-special'), S.str(text, '%show-special'), frameClient())); return sb.id; });
+    function* ([n, form, th]) {
+      const s = sess(th), env = s.environment(num(n, 'debugger-eval')) || S.globalEnvironment;
+      return yield* dbg.inDynamics(s, () => S.evalInG(form, env));
+    });
+  D('inspect', 'object', 'Open the inspector on OBJECT (R4.50).', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* ([x]) { yield blockOn(dbg.inspect(x, inspectorClient())); return S.UNSPEC; });
+  D('%inspect-nth', 'n', 'Enter part N of the inspected object.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* ([n]) { yield blockOn(dbg.inspectNth(num(n, 'inspect'), inspectorClient())); return S.UNSPEC; });
+  D('%inspect-pop', '', 'Back to the enclosing inspected object.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* () { yield blockOn(dbg.inspectPop(inspectorClient())); return S.UNSPEC; });
+  D('%inspect-next', '', 'Show the next inspector page.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* () { yield blockOn(dbg.inspectPage(inspectorClient(), 1)); return S.UNSPEC; });
+  D('%inspect-prev', '', 'Show the previous inspector page.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* () { yield blockOn(dbg.inspectPage(inspectorClient(), -1)); return S.UNSPEC; });
+  D('inspector-object', '', 'The object the inspector shows, or #f.', () => dbg.inspectorObject(inspectorClient()));
+  D('%show-special', 'name text', 'Render TEXT in the server special buffer NAME and display it in the calling frame.', () => { throw new S.SchemeError('cannot-block', '%show-special: cannot wait here', []); },
+    function* ([nm, text]) {
+      const name = S.str(nm, '%show-special');
+      if (privateView.test(viewId(name))) dbg.fail('Reserved debugger view name');
+      const sb = yield blockOn(showSpecial(server, name, S.str(text, '%show-special'), frameClient()));
+      return sb.id;
+    });
   D('%threads-text', '', 'The *Threads* listing.', () => dbg.threadsText());
   D('%clients-text', '', 'The *Clients* listing.', () => dbg.clientsText());
   D('list-clients-internal', '', 'The connected clients.', () => S.listOf([...server.clients]));
@@ -551,17 +817,46 @@ export async function install(server: Server): Promise<void> {
   /* Server commands reached by call{cmd} (wb, and frames in E3); a Scheme condition becomes bad_request. */
   const num0 = <D extends number | undefined>(a: unknown[], i: number, dflt: D): number | D => (Array.isArray(a) && a[i] !== undefined && a[i] !== null ? Number(a[i]) : dflt);
   const define = server.defineCommand.bind(server);
-  server.defineCommand = (nm, fn) => define(nm, async (...a) => { try { return await fn(...a); } catch (e) { if (e instanceof S.SchemeError) throw new ProtoError('bad_request', S.errorMessage(e)); throw e; } });
-  server.defineCommand('debugger-state', () => ({ value: { current: dbg.current ? dbg.current.thread.id : null, sessions: [...dbg.sessions.values()].map(s => ({ thread: s.thread.id, condition: s.conditionName(), report: s.report(), continuable: s.continuable, frames: s.frames.length, restarts: s.restarts.map(r => ({ name: r.name ? r.name.name : null, report: S.restartReport(r) })) })) } }));
-  server.defineCommand('debugger-frames', (client, args) => { const s = dbg.session(num0(args, 0, undefined)); return { value: s.frames.map((f, i) => ({ index: i, name: f.proc && f.proc.procName ? f.proc.procName : 'anonymous', locals: Object.fromEntries(s.locals(i).map(([k, v]) => [k, v === undefined ? null : S.writePreview(v)])), loc: f.loc ? `${f.loc.file || ''}:${f.loc.line}` : null })) }; });
-  server.defineCommand('debugger-eval', async (client, args) => { const s = dbg.session(num0(args, 2, undefined)); const n = num0(args, 0, 0); if (typeof args[1] !== 'string') throw new ProtoError('bad_request', 'debugger-eval needs [frame, form]'); const v = await dbg.evalIn(s, n, args[1], client); return { value: S.writePreview(v) }; });
-  server.defineCommand('debugger-restart', (client, args) => ({ value: dbg.restart(dbg.session(num0(args, 1, undefined)), num0(args, 0, 0), ((args[2] || []) as unknown[]).map(a => jsonToScheme(S, a))) }));
-  server.defineCommand('debugger-continue', (client, args) => ({ value: dbg.continue_(dbg.session(num0(args, 1, undefined)), args[0] === undefined ? S.UNSPEC : jsonToScheme(S, args[0])) }));
-  server.defineCommand('debugger-abort', (client, args) => ({ value: dbg.abort(dbg.session(num0(args, 0, undefined))) }));
-  server.defineCommand('debugger-show', async (client, args) => { if (args[0] !== undefined) dbg.current = dbg.session(num0(args, 0, undefined)); const sb = await dbg.refresh(client); return { value: { buf: sb.id } }; });
-  server.defineCommand('inspect', async (client, args) => { if (typeof args[0] !== 'string') throw new ProtoError('bad_request', 'inspect needs a form'); const v = await dbg.evalIn({ environment: () => null }, 0, args[0], client); const sb = await dbg.inspect(v, client); return { value: { buf: sb.id, title: dbg.describe(v).title } }; });
+  server.defineCommand = (nm, fn) => define(nm, async (...a) => {
+    try { return await fn(...a); }
+    catch (e) { if (e instanceof S.SchemeError || e instanceof S.Raise || e instanceof S.Interrupt) throw new ProtoError('bad_request', S.liveErrorMessage(e)); throw e; }
+  });
+  server.defineCommand('debugger-state', client => {
+    const current = dbg.current(client);
+    return { value: { current: current?.active ? current.thread.id : null, sessions: dbg.visible(client).map(s => ({
+      thread: s.thread.id, condition: s.conditionName(), report: s.report(), continuable: s.continuable, frames: s.frames.length,
+      restarts: s.restarts.map(r => ({ name: r.name ? r.name.name : null, report: S.restartReport(r) })),
+    })) } };
+  });
+  server.defineCommand('debugger-frames', (client, args, _ctx, buf) => {
+    const s = dbg.session(client, num0(args, 0, undefined), buf);
+    return { value: s.frames.map((f, i) => ({ index: i, name: f.proc?.procName || 'anonymous',
+      locals: Object.fromEntries(s.locals(i).map(([k, v]) => [k, v === undefined ? null : S.writePreview(v)])),
+      loc: f.loc ? `${f.loc.file || ''}:${f.loc.line}` : null })) };
+  });
+  server.defineCommand('debugger-eval', async (client, args, ctx, buf) => {
+    const s = dbg.session(client, num0(args, 2, undefined), buf);
+    if (typeof args[1] !== 'string') throw new ProtoError('bad_request', 'debugger-eval needs [frame, form]');
+    return { value: S.writePreview(await dbg.evalIn(s, num0(args, 0, 0), args[1], client, ctx.rid)) };
+  });
+  server.defineCommand('debugger-restart', (client, args, _ctx, buf) => ({ value: dbg.restart(dbg.session(client, num0(args, 1, undefined), buf), num0(args, 0, 0), ((args[2] || []) as unknown[]).map(a => jsonToScheme(S, a))) }));
+  server.defineCommand('debugger-continue', (client, args, _ctx, buf) => ({ value: dbg.continue_(dbg.session(client, num0(args, 1, undefined), buf), args[0] === undefined ? S.UNSPEC : jsonToScheme(S, args[0])) }));
+  server.defineCommand('debugger-abort', (client, args, _ctx, buf) => ({ value: dbg.abort(dbg.session(client, num0(args, 0, undefined), buf)) }));
+  server.defineCommand('debugger-show', async (client, args, _ctx, buf) => {
+    const id = num0(args, 0, undefined);
+    if (id !== undefined) dbg.select(client, id);
+    const sb = await dbg.refresh(client, buf);
+    return { value: { buf: sb?.id ?? null } };
+  });
+  server.defineCommand('inspect', async (client, [form], ctx) => {
+    if (typeof form !== 'string') throw new ProtoError('bad_request', 'inspect needs a form');
+    const v = await dbg.evalIn(null, 0, form, client, ctx.rid), root = dbg.describe(v);
+    return { value: { buf: (await dbg.inspect(v, client, root)).id, title: root.title() } };
+  });
   server.defineCommand('scheme-inspect-value', async (client, [rid]) => ({ value: { buf: (await dbg.inspectValue(client, rid)).id } }));
+  server.defineCommand('scheme-release-value', (client, [rid]) => ({ value: dbg.releaseValue(client, rid) }));
   server.defineCommand('scheme-debug-error', async (client, [rid]) => ({ value: { buf: (await dbg.showError(client, rid)).id } }));
+  server.defineCommand('scheme-abort-stop', (client, [rid, buf]) => ({ value: dbg.abortStop(client, rid, buf) }));
   server.defineCommand('scheme-documentation', (client, [name]) => {
     if (typeof name !== 'string') throw new ProtoError('bad_request', 'scheme-documentation needs a name');
     return { value: dbg.documentation(name) };

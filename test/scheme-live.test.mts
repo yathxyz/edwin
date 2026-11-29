@@ -15,13 +15,16 @@ interface Stop {
   step(mode: StepMode): void;
 }
 interface Stepper { mode: StepMode; stop: Stop | null }
-interface Thread { stepper?: Stepper; canSuspend: boolean; liveEvaluation?: boolean; sliceEnd: number; interrupted?: boolean }
+interface Thread { stepper?: Stepper; canSuspend: boolean; liveEvaluation?: boolean; sliceEnd: number; interrupted?: boolean; unwinding: boolean }
 interface LiveScheme extends Omit<Scheme, 'readAll'> {
   readAll(text: string, origin?: string | { file?: string; line?: number; col?: number }): SchemeValue[];
   evalFormG(form: SchemeValue): Generator<unknown, SchemeValue, unknown>;
   evalIn(form: SchemeValue, env: SchemeValue): SchemeValue;
   createStepper(mode?: StepMode): Stepper;
-  needsStepper(text?: string): boolean;
+  Environment: new (scope: SchemeValue, frame: SchemeValue) => SchemeValue;
+  withThreadDynamics<T>(source: Thread, run: () => Generator<unknown, T, unknown>): Generator<unknown, T, unknown>;
+  liveErrorMessage(error: unknown): string;
+  macros: Map<string, { loc?: SourceLoc }>;
   StepPause: new (...args: never[]) => Stop;
   Interrupt: new () => Error;
   ThreadState: new (name?: string) => Thread;
@@ -32,10 +35,10 @@ interface LiveScheme extends Omit<Scheme, 'readAll'> {
 }
 const setup = (mode: SchemeMode = 'gen') => loadScheme(mode) as LiveScheme;
 
-function session(S: LiveScheme, text: string, mode: StepMode | 'auto' = 'continue') {
+function session(S: LiveScheme, text: string, mode?: StepMode) {
   const ts = new S.ThreadState('live test');
   ts.canSuspend = true; ts.liveEvaluation = true;
-  if (mode !== 'auto' || S.needsStepper(text)) ts.stepper = S.createStepper(mode === 'auto' ? 'continue' : mode);
+  if (mode) ts.stepper = S.createStepper(mode);
   const [form] = S.readAll(text, { file: 'interaction.scm', line: 60, col: 4 });
   const run = S.evalFormG(form);
   function onThread<T>(fn: () => T) { const old = S.switchTo(ts); try { return fn(); } finally { S.switchTo(old); } }
@@ -44,7 +47,7 @@ function session(S: LiveScheme, text: string, mode: StepMode | 'auto' = 'continu
     ts, next, onThread,
     stop: () => { const r = next(); assert.equal(r.done, false); assert.ok(r.value instanceof S.StepPause); return r.value; },
     end: (value: SchemeValue) => assert.deepEqual(next(), { done: true, value }),
-    cancel: () => onThread(() => run.throw(new S.Interrupt())),
+    cancel: () => onThread(() => { ts.unwinding = true; return run.throw(new S.Interrupt()); }),
   };
 }
 
@@ -116,25 +119,32 @@ test('ordinary live evaluation honors procedure and lexical breakpoints', () => 
   again.end(9);
 });
 
-test('ordinary evaluations arm source stepping only for actual or configured sites', () => {
+test('unrelated live code does not arm an installed source breakpoint', () => {
   const S = setup();
-  assert.equal(S.needsStepper('(+ 1 2) ; (break)'), false);
-  assert.equal(S.needsStepper('"(trace)"'), false);
-  assert.equal(S.needsStepper("'(break)"), false);
-  assert.equal(S.needsStepper('(+ 1 2) ( #| comment |# |break| )'), true);
-  const fast = session(S, '(+ 1 2)', 'auto');
-  fast.end(3);
-  assert.equal(fast.ts.stepper, undefined);
-  S.evalString('(define-syntax stop-here (syntax-rules () ((_ ) (break))))');
-  assert.equal(S.needsStepper('(stop-here)'), false);
-  const expanded = session(S, '(begin (stop-here) 7)', 'auto');
-  assert.equal(expanded.stop().reason, 'break');
-  expanded.end(7);
   S.evalString('(define (armed) (break) 9)');
-  assert.equal(S.needsStepper('(armed)'), true);
-  const compiled = session(S, '(armed)', 'auto');
+  const unrelated = session(S, '(let loop ((n 100)) (if (= n 0) 3 (loop (- n 1))))');
+  unrelated.end(3);
+  assert.equal(unrelated.ts.stepper, undefined);
+  const compiled = session(S, '(armed)');
   assert.equal(compiled.stop().reason, 'break');
   compiled.end(9);
+
+  S.evalString('(define-syntax stop-here (syntax-rules () ((_ ) (break))))');
+  const expanded = session(S, '(begin (stop-here) 7)');
+  assert.equal(expanded.stop().reason, 'break');
+  expanded.end(7);
+});
+
+test('step out of a lexical breakpoint stops in a plain caller before its return', () => {
+  const S = setup();
+  S.evalString('(define (pause-here) (break))\n(define (return-answer)\n  (pause-here)\n  42)', 'caller.scm');
+  const live = session(S, '(return-answer)');
+  live.stop().step('out');
+  const caller = live.stop();
+  assert.equal(caller.proc, S.gref('return-answer'));
+  assert.deepEqual(caller.loc, { file: 'caller.scm', line: 3, col: 2 });
+  caller.step('continue');
+  live.end(42);
 });
 
 test('dispatch sees a rebound global even at a call site originally compiled for a primitive', () => {
@@ -161,16 +171,70 @@ test('lazy instrumentation reuses the original macro expansion and quoted identi
   assert.equal(S.evalString('expanded'), 1);
 });
 
+test('an environment escaping a stepped closure retains its local macro bindings', () => {
+  for (const mode of ['direct', 'gen'] as const) {
+    const S = setup(mode);
+    S.evalString(`(define (make-env n)
+      (define-syntax local (syntax-rules () ((_) n)))
+      (the-environment))`);
+    assert.equal(S.evalString("(eval '(local) (make-env 40))"), 40);
+    const live = session(S, "(eval '(local) (make-env 42))", 'into');
+    assert.equal(live.stop().reason, 'step');
+    for (let stop = live.stop(); ; stop = live.stop()) if (stop.proc === S.gref('make-env')) {
+      stop.step('continue');
+      break;
+    }
+    live.end(42);
+  }
+});
+
+test('defined macros retain the location of the original, unstripped source form', () => {
+  for (const mode of ['direct', 'gen'] as const) {
+    const S = setup(mode);
+    S.evalString(`; header
+  (define-syntax inc (syntax-rules () ((_ x) (+ x 1))))
+(define-macro (forty) 40)`, 'macros.scm');
+    assert.deepEqual(S.macros.get('inc')?.loc, { file: 'macros.scm', line: 2, col: 2 });
+    assert.deepEqual(S.macros.get('forty')?.loc, { file: 'macros.scm', line: 3, col: 0 });
+  }
+});
+
 test('trace logs bounded arguments, returns and nesting, then untrace removes it', () => {
   const S = setup();
   const lines: string[] = [];
   const port = S.makeOutputPort(line => lines.push(line));
   S.evalString(`${source}\n(trace caller leaf)`);
   S.withOutputTo(port, () => S.evalString('(caller 2)'));
-  assert.deepEqual(lines, ['1 → caller #(2)\n', '  2 → leaf #(2)\n', '  2 ← leaf 3\n', '1 ← caller 13\n']);
+  assert.deepEqual(lines, ['1 → caller #(2)\n', '  2 → leaf #(2)\n', '  2 ↪ leaf #<procedure +>\n', '1 ↪ caller #<procedure +>\n']);
   S.evalString('(untrace caller leaf)');
   S.withOutputTo(port, () => S.evalString('(caller 2)'));
   assert.equal(lines.length, 4);
+});
+
+test('tracing a tail-recursive procedure emits transfers instead of deferred returns', () => {
+  const S = setup();
+  S.evalString("(define (countdown n) (if (= n 0) 'done (countdown (- n 1)))) (trace countdown)");
+  let calls = 0, transfers = 0, returns = 0;
+  const port = S.makeOutputPort(line => {
+    assert.match(line, /^1 [→↪←] countdown /);
+    if (line.startsWith('1 →')) calls++;
+    else if (line.startsWith('1 ↪')) transfers++;
+    else returns++;
+    assert.ok(returns <= 1);
+  });
+  S.withOutputTo(port, () => assert.equal(S.evalString('(countdown 20000)'), S.intern('done')));
+  assert.deepEqual([calls, transfers, returns], [20001, 20000, 1]);
+});
+
+test('ordinary standalone calls to startup direct closures can yield and be interrupted', () => {
+  const S = setup('direct');
+  S.evalString('(define (spin) (let loop () (loop)))', 'init.scm');
+  const live = session(S, '(spin)');
+  live.ts.sliceEnd = 0;
+  assert.deepEqual(live.next(), { done: false, value: S.PREEMPT });
+  assert.equal(live.ts.stepper, undefined);
+  live.ts.interrupted = true;
+  assert.throws(live.next, S.Interrupt);
 });
 
 test('interrupting a preempted old direct procedure unwinds guard and dynamic bindings', () => {
@@ -200,6 +264,49 @@ test('a host throw aborts a paused break without invoking Scheme handlers', () =
   assert.equal(live.stop().reason, 'break');
   assert.throws(live.cancel, S.Interrupt);
   assert.equal(S.evalString('caught'), false);
+});
+
+test('an interrupt unwinds once through breaks and time slices in dynamic-wind cleanup', () => {
+  const S = setup();
+  S.evalString('(define cleaned #f)');
+  const live = session(S, `(dynamic-wind (lambda () #f) (lambda () (break))
+    (lambda () (break) (do ((n 0 (+ n 1))) ((= n 12000))) (set! cleaned #t)))`);
+  assert.equal(live.stop().reason, 'break');
+  live.ts.sliceEnd = 0;
+  assert.deepEqual(live.cancel(), { done: false, value: S.PREEMPT });
+  assert.equal(S.evalString('cleaned'), false);
+  live.ts.sliceEnd = Infinity;
+  assert.throws(live.next, S.Interrupt);
+  assert.equal(S.evalString('cleaned'), true);
+});
+
+test('a stopped caller frame retains shadowed locals and a debugger child can read current parameters', () => {
+  const S = setup();
+  S.evalString(`(define p (make-parameter 0))
+    (define (inner) (break) 0)
+    (define (outer x) (let ((x 42)) (+ (inner) x)))`);
+  const live = session(S, '(parameterize ((p 5)) (parameterize ((p 7)) (outer 7)))');
+  const stop = live.stop(), outer = stop.frames[1];
+  const environment = new S.Environment(outer.scope, outer.frame);
+  assert.equal(S.evalIn(S.read('x'), environment), 42);
+  assert.equal(S.evalIn(S.read('(set! x 99)'), environment), S.UNSPEC);
+  const debuggerThread = new S.ThreadState('debugger');
+  const old = S.switchTo(debuggerThread);
+  try {
+    const inspect = S.withThreadDynamics(live.ts, () => S.evalFormG(S.read('(p)')));
+    assert.deepEqual(inspect.next(), { done: true, value: 7 });
+    assert.equal(S.evalString('(p)'), 0);
+  } finally { S.switchTo(old); }
+  live.end(99);
+});
+
+test('live reporting shortens cyclic conditions without calling a reporter', () => {
+  const S = setup();
+  const v: SchemeValue[] = [];
+  v.push(v);
+  assert.equal(S.liveErrorMessage(new S.Raise(v, false)), 'Uncaught exception: #(#<cycle>)');
+  assert.equal(S.liveErrorMessage(new S.SchemeError('error', 'Problem:', [v])), 'Problem: #(#<cycle>)');
+  assert.ok(S.liveErrorMessage(new S.SchemeError('error', 'x'.repeat(2000), [v])).length <= 512);
 });
 
 test('reader status distinguishes empty, incomplete, invalid, and completed text', () => {

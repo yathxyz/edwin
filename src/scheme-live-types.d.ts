@@ -22,6 +22,7 @@ interface SchemeThreadState {
   liveEvaluation?: boolean;
   sliceEnd: number;
   interrupted?: boolean;
+  unwinding: boolean;
 }
 interface SchemeApi {
   readAll(src: string, opts: SchemeSourceOrigin): SchemeValue[];
@@ -29,7 +30,8 @@ interface SchemeApi {
   readInput(src: string): SchemeInputStatus;
   writePreview(value: SchemeValue, limit?: number): string;
   createStepper(mode?: SchemeStepMode): SchemeStepper;
-  needsStepper(text?: string): boolean;
+  liveErrorMessage(error: unknown): string;
+  withThreadDynamics<T>(source: SchemeThreadState, run: () => SchemeGen<T>): SchemeGen<T>;
   StepPause: SchemeClass<SchemeStepPause>;
   Interrupt: SchemeClass<Error, []>;
   setBreakpoint(name: string, enabled?: boolean): boolean;

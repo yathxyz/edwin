@@ -2,7 +2,7 @@
 (function () {
 'use strict';
 const Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, L = globalThis.L, Dev = globalThis.EdSchemeDev;
-const { CMD, D, intern, signal } = L, S = L.S;
+const { CMD, intern, signal } = L, S = L.S;
 const NAME = '*Scheme REPL*', MODE = 'scheme-repl-mode', PROMPT = 'scheme> ';
 const HISTORY_KEY = 'edwin:scheme-repl-history', HISTORY_LIMIT = 100;
 type Submission = Pick<EdSchemeRequest, 'text' | 'buf' | 'start'>;
@@ -13,25 +13,39 @@ interface Repl {
   job: { draft: string } | null;
   historyIndex: number;
   draft: string;
-  inspect?: () => void;
+  result?: EdSchemeResult;
 }
 let repl: Repl | null = null, history: string[] | undefined;
 
-function entries() {
-  if (history) return history;
+function decodeHistory(text: string | null) {
   try {
-    const saved: unknown = JSON.parse((Ed.host.pageStorage ?? Ed.host.storage).get(HISTORY_KEY) ?? 'null');
-    if (Array.isArray(saved)) return history = saved.filter((s): s is string => typeof s === 'string').slice(0, HISTORY_LIMIT);
-  } catch { /* Storage may be unavailable. This session still has history. */ }
-  return history = [];
+    const saved: unknown = JSON.parse(text ?? 'null');
+    if (Array.isArray(saved)) return saved.filter((s): s is string => typeof s === 'string').slice(0, HISTORY_LIMIT);
+  } catch { /* Unreadable history starts empty. */ }
+  return [];
+}
+function entries() {
+  if (!history) {
+    try { history = decodeHistory((Ed.host.pageStorage ?? Ed.host.storage).get(HISTORY_KEY)); }
+    catch { history = []; }
+  }
+  return history;
 }
 function remember(text: string) {
-  const list = entries();
-  if (list[0] === text) return;
-  list.unshift(text);
-  if (list.length > HISTORY_LIMIT) list.length = HISTORY_LIMIT;
-  try { (Ed.host.pageStorage ?? Ed.host.storage).set(HISTORY_KEY, JSON.stringify(list)); }
-  catch { /* Keep the in-memory history. */ }
+  const prepend = (list: string[]) => {
+    if (list[0] !== text) list.unshift(text);
+    if (list.length > HISTORY_LIMIT) list.length = HISTORY_LIMIT;
+    return list;
+  };
+  prepend(entries());
+  const storage = Ed.host.pageStorage ?? Ed.host.storage;
+  const update = (saved: string | null) => JSON.stringify(prepend(decodeHistory(saved)));
+  try {
+    if (storage.update) {
+      const committed = storage.update(HISTORY_KEY, update);
+      if (committed) void committed.catch(() => { /* Keep the in-memory history. */ });
+    } else storage.set(HISTORY_KEY, update(storage.get(HISTORY_KEY)));
+  } catch { /* Keep the in-memory history. */ }
 }
 
 const priorCheckEdit = H.checkEdit;
@@ -93,16 +107,27 @@ H.clampPoint = b => { priorClamp?.(b); clampPrompt(b); };
 H.postCommand = (def, b, failed) => { priorPost?.(def, b, failed); clampPrompt(E.current); };
 
 function finish(r: Repl, job: NonNullable<Repl['job']>, result: EdSchemeResult) {
-  if (repl !== r || r.job !== job) return;
-  let text: string;
-  if (result.quit) text = 'Interrupted';
-  else if (result.error !== undefined) text = `Error: ${result.error}`;
-  else {
-    r.inspect = result.inspect;
-    text = result.printed ?? (result.value === undefined ? '' : S.writePreview(result.value));
+  let kept = false;
+  try {
+    let text: string;
+    try {
+      if (result.quit) text = 'Interrupted';
+      else if (result.error !== undefined) text = `Error: ${result.error}`;
+      else text = result.printed ?? (result.value === undefined ? '' : S.writePreview(result.value));
+    } catch (error) {
+      writePrompt(r, `Error: ${S.liveErrorMessage(error)}`, job.draft);
+      return;
+    }
+    writePrompt(r, text, job.draft);
+    if (!result.quit && result.error === undefined) {
+      const previous = r.result;
+      r.result = result; kept = true;
+      previous?.release?.();
+    }
+  } finally {
+    r.job = null;
+    if (!kept) result.release?.();
   }
-  writePrompt(r, text, job.draft);
-  r.job = null;
 }
 function begin(r: Repl, req: Submission, source: boolean) {
   if (!ready(r)) return false;
@@ -136,18 +161,25 @@ function begin(r: Repl, req: Submission, source: boolean) {
   };
   let accepted: boolean;
   try {
-    accepted = Dev.evaluate({ ...req,
+    accepted = Dev.evaluate({ ...req, retainResult: true,
       output: text => {
         if (!text || repl !== r || r.job !== job) return;
         if (!pendingOutput) queueMicrotask(flushOutput);
         pendingOutput += text;
       },
       onResult: result => {
-        if (repl === r && r.job === job) { start(); flushOutput(); finish(r, job, result); }
+        if (repl !== r || r.job !== job) { result.release?.(); return; }
+        try { start(); flushOutput(); }
+        catch (error) {
+          try { result.release?.(); }
+          finally { finish(r, job, { error: S.liveErrorMessage(error) }); }
+          return;
+        }
+        finish(r, job, result);
       },
     });
   } catch (e) {
-    if (started) finish(r, job, { error: Ed.errorText(e) });
+    if (started && r.job === job) finish(r, job, { error: S.liveErrorMessage(e) });
     else r.job = null;
     throw e;
   }
@@ -190,7 +222,7 @@ CMD('scheme-repl-interrupt', '', '', 'Interrupt the active Scheme evaluation.', 
 CMD('scheme-repl-inspect-last-result', '', '', 'Inspect the last successful Scheme REPL result.', () => {
   const r = currentRepl();
   if (r && ready(r)) {
-    if (r.inspect) r.inspect();
+    if (r.result?.inspect) r.result.inspect();
     else Ed.message('No Scheme REPL result to inspect');
   }
   return false;
@@ -276,11 +308,15 @@ for (const state of ['normal', 'motion']) E.aux.set(`${MODE}:${state}`, map);
 for (const state of ['insert', 'emacs']) E.aux.set(`${MODE}:${state}`, arrows);
 globalThis.EvilCore.put('scheme-repl-submit', 'evil-repeat', intern('abort'));
 
-L.addHook('kill-buffer-hook', D('%scheme-repl-kill', '', 'Release the REPL buffer and interrupt any evaluation it owns.', () => {
+const priorBufferKilled = H.bufferKilled;
+H.bufferKilled = b => {
+  priorBufferKilled?.(b);
   const r = repl;
-  if (r?.buf === E.current) { repl = null; if (r.job) Dev.interrupt(); }
-  return false;
-}));
+  if (r?.buf !== b) return;
+  repl = null;
+  try { if (r.job) Dev.interrupt(); }
+  finally { r.result?.release?.(); }
+};
 Dev.send = req => {
   const r = ensureRepl();
   if (begin(r, req, true) && repl === r) Ed.popToBuffer(r.buf, false).pt = r.buf.rope.length;

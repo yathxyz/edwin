@@ -232,6 +232,7 @@ interface SchemeFrame {
   proc: SchemeValue;
   frame: SchemeValue[] | null;
   loc: SchemePlainLoc | null;
+  scope?: SchemeScope | null;
 }
 /* The shadow stack as captured on a condition: raw holds [proc, loc, frame] triples. */
 interface SchemeStackSnapshot {
@@ -252,9 +253,9 @@ interface SchemeScope {
 }
 /* A macro: syntax-rules (literals, rules) or a procedural transformer. */
 type SchemeMacro =
-  | { kind: 'rules'; literals: Set<SchemeValue>; rules: [pattern: SchemeValue, template: SchemeValue][]; scope: SchemeScope | null; lazy?: undefined; src?: SchemeValue }
+  | { kind: 'rules'; literals: Set<SchemeValue>; rules: [pattern: SchemeValue, template: SchemeValue][]; scope: SchemeScope | null; lazy?: undefined; src?: SchemeValue; loc?: SchemePlainLoc }
   /* LAZY: the compiled transformer expression, evaluated into PROC on first use */
-  | { kind: 'proc'; proc: SchemeValue; lazy?: (env: SchemeValue[] | null) => SchemeValue; src?: SchemeValue };
+  | { kind: 'proc'; proc: SchemeValue; lazy?: (env: SchemeValue[] | null) => SchemeValue; src?: SchemeValue; loc?: SchemePlainLoc };
 /* An object the editor gives Scheme: prints itself, names its type for the predicates. */
 interface SchemeForeign {
   __print(): string;
@@ -1110,7 +1111,9 @@ interface EdLocalized {
 
 /* A completion table: the candidates for the input. */
 type EdCompleter = (input: string) => string[];
+interface EdPromptCancel { cancelled: boolean; onCancel: (() => void) | null }
 interface EdMiniOpts {
+  cancel?: EdPromptCancel;
   /* the history list, or the kind whose history to use */
   history?: string[];
   kind?: string;
@@ -1382,9 +1385,10 @@ interface EdHooks {
   applied?: ((b: EdBuffer, ops: EdAppliedOp[], origin: unknown) => void) | null;
   /* A buffer's text changed; null means a replacement snapshot with no incremental delta. */
   edited?: ((b: EdBuffer, entry: EdLogEntry | null) => void) | null;
+  bufferKilled?: (b: EdBuffer) => void;
   /* Reject an edit before it changes the rope, e.g. a REPL's protected transcript. */
   checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
-  interruptEvaluation?: () => boolean;
+  interruptEvaluation?: () => void;
   /* before a key is dispatched: true when the hook consumed it */
   beforeKey?: ((k: string) => Promise<boolean | void> | boolean | void) | null;
   recordKey?: ((it: EdQueuedKey) => void) | null;
@@ -1617,7 +1621,7 @@ interface EdApi {
   annotateBuffer(name: string): string;
   annotateFile(name: string): string;
   readKeySeq(prompt: string): Promise<string>;
-  readChar(prompt: string): Promise<SchemeChar>;
+  readChar(prompt?: string, cancel?: EdPromptCancel): Promise<SchemeChar>;
   commandNames(): string[];
   functionNames(): string[];
   variableNames(): string[];
@@ -1714,6 +1718,7 @@ interface EdSchemeRequest {
   buf?: EdBuffer;
   start?: number;
   step?: boolean;
+  retainResult?: boolean;
   output?: (text: string) => void;
   onResult: (result: EdSchemeResult) => void;
 }
@@ -1723,6 +1728,7 @@ interface EdSchemeResult {
   error?: string;
   quit?: boolean;
   inspect?: () => void;
+  release?: () => void;
   debug?: () => void;
 }
 interface EdSchemeLocation { file: string | null; line: number; col?: number; end?: number }

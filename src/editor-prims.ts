@@ -405,8 +405,12 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
     if (b.saving) return signal('user-error', `${b.name}: Brain save in progress; not killing buffer`);
     if (b.modified) return signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
   }
-  if (E.buffers.includes(b)) { const save = E.current; E.current = b; try { Ed.runHookSafely('kill-buffer-hook', []); } finally { E.current = save === b ? b : save; } }
-  E.buffers = E.buffers.filter(x => x !== b);
+  if (E.buffers.includes(b)) {
+    const save = E.current; E.current = b;
+    try { Ed.runHookSafely('kill-buffer-hook', []); } finally { E.current = save; }
+    E.buffers = E.buffers.filter(x => x !== b);
+    Ed.hooks.bufferKilled?.(b);
+  }
   if (!E.buffers.length) Ed.getBufferCreate('*scratch*');
   if (b.shared && Ed.hooks.killShared) Ed.hooks.killShared(b);
   const here = Ed.windowList();

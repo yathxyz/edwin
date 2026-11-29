@@ -29,8 +29,8 @@ interface SchDNode { (env: SchFrame | null): SchemeValue; d: true; gbox?: Box; b
 interface SchYNode { (env: SchFrame | null): SchemeGen; d?: undefined; box?: Box; vname?: string; gbox?: undefined }
 type SchGNode = SchDNode | SchYNode;
 type SchId = Sym | Alias;
-interface SchRulesMacro { kind: 'rules'; literals: Set<SchemeValue>; rules: [SchemeValue, SchemeValue][]; scope: Scope | null; lazy?: undefined; src?: SchemeValue }
-interface SchProcMacro { kind: 'proc'; proc: SchemeValue; lazy?: SchNode; src?: SchemeValue }
+interface SchRulesMacro { kind: 'rules'; literals: Set<SchemeValue>; rules: [SchemeValue, SchemeValue][]; scope: Scope | null; lazy?: undefined; src?: SchemeValue; loc?: SchemePlainLoc }
+interface SchProcMacro { kind: 'proc'; proc: SchemeValue; lazy?: SchNode; src?: SchemeValue; loc?: SchemePlainLoc }
 type SchMacro = SchRulesMacro | SchProcMacro;
 type SchLookup = { macro: SchMacro; at: Scope } | { macro?: undefined; depth: number; index: number; at: Scope };
 type SchJsHandler = (c: SchemeValue, continuable: boolean) => SchemeValue;
@@ -41,7 +41,7 @@ interface SchScan { scopes: Set<Scope>; refs: [SchemeValue, SchLookup | null][];
 interface SchEllipsis { ellipsis: SchemeValue[] }
 type SchBindings = Map<SchemeValue, SchemeValue | SchEllipsis>;
 /* An entry of a backtrace. */
-interface SchFrameInfo { proc: SchemeValue; frame: SchFrame | null; loc: SchemePlainLoc | null }
+interface SchFrameInfo { proc: SchemeValue; frame: SchFrame | null; loc: SchemePlainLoc | null; scope?: Scope | null }
 /* A compound procedure (makeLambda); gbody in generator mode. */
 interface SchClosure {
   (args: SchemeValue[]): SchemeValue;
@@ -86,6 +86,18 @@ class Box { constructor(name: string, value: SchemeValue) { this.name = name; th
 /* LOC: where the tail call is (by default the call site in progress), for the shadow stack. */
 interface TailCall { f: SchemeValue; args: SchemeValue[]; loc: SrcLoc | null }
 class TailCall { constructor(f: SchemeValue, args: SchemeValue[], loc?: SrcLoc | null) { this.f = f; this.args = args; this.loc = loc === undefined ? site : loc; } }
+/* Plain cooperative code can gain a stepper while a nested call is stopped. Preserve the
+   tail site's lexical environment on the transfer, without keeping the frame after it. */
+class LiveTailCall {
+  declare f: SchemeValue;
+  declare args: SchemeValue[];
+  declare loc: SrcLoc;
+  declare scope: Scope | null;
+  declare frame: SchFrame | null;
+  constructor(f: SchemeValue, args: SchemeValue[], loc: SrcLoc, scope: Scope | null, frame: SchFrame | null) {
+    this.f = f; this.args = args; this.loc = loc; this.scope = scope; this.frame = frame;
+  }
+}
 /* A first-class environment: a compile-time scope and the runtime frame that matches it.
    The global environment has neither. */
 interface Environment { scope: Scope | null; frame: SchFrame | null }
@@ -221,7 +233,8 @@ interface Raise extends Omit<SchemeRaise, 'shadow'> { shadow?: SchSnapshot; debu
 class Raise extends Error { constructor(obj: SchemeValue, continuable: boolean) { super('raised'); this.obj = obj; this.continuable = continuable; } }
 interface Escape extends SchemeEscape {}
 class Escape { constructor(tag: object, vals: SchemeValue[]) { this.tag = tag; this.vals = vals; } }
-function typeErr(expected: string, got: SchemeValue, who?: string) { return new SchemeError('wrong-type-argument', `${who ? who + ': ' : ''}expected ${expected}, got ${write(got)}`, [got]); }
+const writeIrritant = (value: SchemeValue) => TS.liveEvaluation ? writePreview(value) : write(value);
+function typeErr(expected: string, got: SchemeValue, who?: string) { return new SchemeError('wrong-type-argument', `${who ? who + ': ' : ''}expected ${expected}, got ${writeIrritant(got)}`, [got]); }
 function err(msg: string, ...irritants: SchemeValue[]) { return new SchemeError('error', msg, irritants); }
 function errorMessage(e: unknown) {
   if (e instanceof SchemeError) {
@@ -232,6 +245,25 @@ function errorMessage(e: unknown) {
   if (e instanceof Raise) return 'Uncaught exception: ' + write(e.obj);
   if (e instanceof RangeError) return 'Stack overflow';
   return e && (e as Error).message ? (e as Error).message : String(e);
+}
+/* Live jobs must settle even if a condition contains cycles or arbitrary host objects.
+   Report without running a user printer or a condition reporter on the input/transport loop. */
+function liveErrorMessage(error: unknown): string {
+  const limit = 512;
+  const clip = (s: string) => s.length <= limit ? s : s.slice(0, limit - 1) + '…';
+  try {
+    if (error instanceof Raise) return 'Uncaught exception: ' + writePreview(error.obj, limit - 20);
+    if (error instanceof SchemeError) {
+      let message = clip(error.message);
+      if (error.kind === 'error') for (let i = 0; i < error.irritants.length && message.length < limit; i++)
+        message += ' ' + writePreview(error.irritants[i], limit - message.length - 1);
+      return message;
+    }
+    if (error instanceof Escape) return 'Escape procedure called outside its extent';
+    if (error instanceof RangeError) return 'Recursion too deep (stack overflow)';
+    if (error instanceof Error && typeof error.message === 'string') return clip(error.message);
+  } catch { /* Foreign values can have accessors that throw. */ }
+  return 'Unable to report the Scheme condition';
 }
 
 /* ---------- condition types ---------- */
@@ -737,13 +769,13 @@ function resetStack() { sp = 1; depthLimit = MAX_DEPTH; site = null; siteProc = 
 interface ThreadState extends SchemeThreadState {
   name: string | null; ST: unknown[]; sp: number; site: SrcLoc | null; siteProc: SchemeValue; depthLimit: number;
   handlers: SchHandler | null; restarts: SchRestartLink | null; dyn: SchemeValue[]; sliceEnd: number; deadlineAt: number; canSuspend: boolean; data: unknown;
-  stepper?: SchemeStepper; activation: LiveActivation | null; level: number;
+  liveStack: unknown[]; callSerial: number; level: number;
 }
 class ThreadState {
   constructor(name?: string | null) {
     this.name = name || null; this.ST = [null, null, null]; this.sp = 1; this.site = null; this.siteProc = null; this.depthLimit = MAX_DEPTH;
     this.handlers = null; this.restarts = null; this.dyn = []; this.sliceEnd = Infinity; this.deadlineAt = Infinity; this.canSuspend = false; this.data = null;
-    this.activation = null; this.level = 0;
+    this.liveStack = []; this.callSerial = 0; this.level = 0; this.unwinding = false;
   }
 }
 let TS = new ThreadState('main'); TS.ST = ST;
@@ -796,7 +828,7 @@ function callProc(f: SchemeValue, args: SchemeValue[]): SchemeValue {
   if (typeof f !== 'function') {
     if (f instanceof Param) { if (args.length) { f.value = f.converter ? callProc(f.converter, [args[0]]) : args[0]; return UNSPEC; } return f.value; }
     if (f instanceof Sym && isBound(f.name) && typeof gref(f.name) === 'function') return callProc(gref(f.name), args);
-    throw new SchemeError('wrong-type-argument', `Not a procedure: ${write(f)}`, [f]);
+    throw new SchemeError('wrong-type-argument', `Not a procedure: ${writeIrritant(f)}`, [f]);
   }
   const s = sp, l = s === 1 ? null : site, lp = siteProc;   // from the top level, no call site
   try {
@@ -998,10 +1030,14 @@ interface LiveRecipe {
   literals?: WeakMap<Pair, SchemeValue>;
   types?: WeakMap<Pair, RecordType>;
   included?: WeakMap<Pair, SchemeValue>;
-  sawBreak?: boolean;
+  localMacros?: WeakMap<Pair, SchMacro>;
 }
-interface LivePass { recipe: LiveRecipe; replay: boolean; instrument: boolean; owner?: Scope }
-interface LiveBody { forms: SchemeValue; params: SchemeValue[]; recipe: LiveRecipe; run?: SchGNode; scope?: Scope }
+interface LivePass { recipe: LiveRecipe; replay: boolean; cooperative: boolean; instrument: boolean; sawBreak?: boolean }
+interface LiveBody {
+  forms: SchemeValue; params: SchemeValue[]; recipe: LiveRecipe; sawBreak?: boolean;
+  plain?: LiveCode; stepped?: LiveCode;
+}
+interface LiveCode { run: SchGNode; scope: Scope }
 const liveBodies = new WeakMap<Scope, LiveBody>();
 let livePass: LivePass | null = null;
 function withLivePass<T>(pass: LivePass, run: () => T): T {
@@ -1041,6 +1077,23 @@ function compiledInclude(x: Pair, paths: SchemeValue[]) {
   const body = listOf(forms);
   if (recipe) (recipe.included ??= new WeakMap()).set(x, body);
   return body;
+}
+function installMacro(x: Pair, scope: Scope | null, id: SchemeValue, m: SchMacro) {
+  if (!isId(id)) throw new SchemeError('syntax-error', 'Expected a macro name');
+  if (scope) {
+    (scope.macros ??= new Map()).set(id, m);
+    if (livePass) (livePass.recipe.localMacros ??= new WeakMap()).set(x, m);
+  } else {
+    m.loc = sourceLocation(x) ?? undefined;
+    m.src = strip(x);
+    macros.set(baseName(id).name, m);
+  }
+}
+function replayMacro(x: Pair, scope: Scope | null, id: SchemeValue): boolean {
+  if (!livePass?.replay) return false;
+  const m = scope && livePass.recipe.localMacros?.get(x);
+  if (m) (scope!.macros ??= new Map()).set(id, m.kind === 'rules' ? { ...m, scope } : m);
+  return true;
 }
 
 const K = (v: SchemeValue): SchNode => () => v;
@@ -1096,11 +1149,13 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
   const slotRest = nReq + nOpt + 1;
   const lambdaLoc = loc || null;
   const recipe: LiveRecipe = livePass?.recipe ?? {};
-  liveBodies.set(inner, { forms: bodyForms, params: all, recipe });
-  /* A new procedure always has an ordinary fast body. Its live body is made on first live call. */
-  const pass = { recipe, replay: livePass?.replay ?? false, instrument: false, owner: inner };
+  const reusable: LiveBody = { forms: bodyForms, params: all, recipe };
+  liveBodies.set(inner, reusable);
+  // Keep a fast entry for synchronous consumers, even for a procedure defined by a live job.
+  const pass: LivePass = { recipe, replay: livePass?.replay ?? false, cooperative: false, instrument: false };
   if (generator) {
     const run = withLivePass(pass, () => bodyG(bodyForms, inner, true));
+    reusable.sawBreak = pass.sawBreak;
     return env => {
       const f = function (args: SchemeValue[]) { const t = sp; const frame = enterFrame(f, args); const r: SchemeValue = run.d ? run(frame) : driveSync(run(frame)); sp = t; return r; };
       f.procName = name || null; f.doc = doc; f.arity = nReq; f.rest = hasRest; f.optional = nOpt; f.params = params;
@@ -1109,6 +1164,7 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
     };
   }
   const run = withLivePass(pass, () => body(bodyForms, inner, true));
+  reusable.sawBreak = pass.sawBreak;
   return env => {
     const f = function (args: SchemeValue[]): SchemeValue {
       const n = args.length;
@@ -1358,8 +1414,8 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
         let m: SchMacro;
         if (spec instanceof Pair && isId(spec.car) && baseName(spec.car) === S['syntax-rules']) m = parseRules(spec, scope);
         else { const pc = comp(spec, scope, false); m = { kind: 'proc', proc: null, lazy: pc }; }
-        if (scope) { if (!scope.macros) scope.macros = new Map(); if (m.lazy) { m.proc = m.lazy(null); } scope.macros.set(id, m); }
-        else { if (m.lazy) m.proc = m.lazy(null); m.src = strip(x); macros.set(baseName(id as SchId).name, m); }
+        if (m.lazy) m.proc = m.lazy(null);
+        installMacro(x, scope, id, m);
         return K(baseName(id));
       }
       const inner = new Scope(scope, []); inner.macros = new Map();
@@ -1374,7 +1430,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       const lam = target instanceof Pair ? makeLambda(target.cdr, (x.cdr as Pair).cdr, scope, baseName(nameId as SchId).name, locs.get(x)) : comp(a[1], scope, false);
       const proc = lam(null);
       const m: SchProcMacro = { kind: 'proc', proc };
-      if (scope) { if (!scope.macros) scope.macros = new Map(); scope.macros.set(nameId, m); } else { m.src = strip(x); macros.set(baseName(nameId as SchId).name, m); }
+      installMacro(x, scope, nameId, m);
       return K(baseName(nameId));
     }
     case 'parameterize': {
@@ -1537,12 +1593,15 @@ let syncDepth = 0;
 /* An editor cancellation is a host unwind, not a Scheme condition. */
 class Interrupt extends Error { constructor() { super('Evaluation interrupted'); this.name = 'SchemeInterrupt'; } }
 function checkInterrupt() {
-  if (TS.interrupted) { TS.interrupted = false; throw new Interrupt(); }
+  if (TS.interrupted) {
+    TS.interrupted = false;
+    if (!TS.unwinding) { TS.unwinding = true; throw new Interrupt(); }
+  }
 }
 
-interface LiveActivation {
-  proc: SchemeValue; frame: SchFrame | null; callSite: SrcLoc | null; parent: LiveActivation | null; depth: number;
-}
+/* Flat live call stack: one slot group per active Scheme frame, reused by tail calls.
+   A call records the lexical environment of its caller only while that caller is suspended. */
+const LIVE_STRIDE = 5, LIVE_PROC = 0, LIVE_LOC = 1, LIVE_SCOPE = 2, LIVE_FRAME = 3, LIVE_SERIAL = 4;
 class StepPause implements SchemeStepPause {
   private readonly owner: Stepper;
   readonly reason: SchemeStopReason;
@@ -1552,12 +1611,13 @@ class StepPause implements SchemeStepPause {
   readonly loc: SchemePlainLoc | null;
   readonly locals = new Map<string, SchemeValue>();
   readonly frames: SchemeFrame[] = [];
-  readonly activation = TS.activation;
+  readonly serial = TS.liveStack.at(-1) as number | undefined;
   readonly level = TS.level;
   constructor(owner: Stepper, reason: SchemeStopReason, loc: SrcLoc | null, scope: Scope | null, frame: SchFrame | null) {
     this.owner = owner; this.reason = reason;
-    this.proc = this.activation?.proc ?? null;
-    this.depth = this.activation?.depth ?? 0;
+    const stack = TS.liveStack, top = stack.length - LIVE_STRIDE;
+    this.proc = (stack[top + LIVE_PROC] as SchemeValue) ?? null;
+    this.depth = stack.length / LIVE_STRIDE;
     this.loc = loc?.plain() ?? null;
     this.environment = scope ? new Environment(scope, frame) : GLOBAL_ENV;
     for (let s = scope, e = frame; s && e; s = s.parent, e = e[0] as SchFrame | null) {
@@ -1567,9 +1627,20 @@ class StepPause implements SchemeStepPause {
         if (!this.locals.has(name)) this.locals.set(name, e[k]);
       }
     }
-    for (let at = this.activation; at; at = at.parent) this.frames.push({ proc: at.proc, frame: at.frame, loc: at.callSite?.plain() ?? null });
+    for (let at = top; at >= 0; at -= LIVE_STRIDE) {
+      this.frames.push({
+        proc: stack[at + LIVE_PROC] as SchemeValue,
+        frame: stack[at + LIVE_FRAME] as SchFrame | null,
+        scope: stack[at + LIVE_SCOPE] as Scope | null,
+        loc: (stack[at + LIVE_LOC] as SrcLoc | null)?.plain() ?? null,
+      });
+    }
   }
-  step(mode: SchemeStepMode) { if (this.owner.stop === this) this.owner.mode = mode; }
+  step(mode: SchemeStepMode) {
+    if (this.owner.stop !== this) return;
+    this.owner.mode = mode;
+    if (mode === 'continue') this.owner.stop = null;
+  }
 }
 class Stepper implements SchemeStepper {
   stop: StepPause | null = null;
@@ -1582,15 +1653,19 @@ class Stepper implements SchemeStepper {
     if (this.mode === 'continue') return false;
     const last = this.stop;
     if (!last) return this.mode === 'into' || this.mode === 'over';
-    const depth = TS.activation?.depth ?? 0;
+    const depth = TS.liveStack.length / LIVE_STRIDE;
     if (this.mode === 'out') return depth < last.depth;
-    const sameCall = TS.activation === last.activation;
+    const sameCall = TS.liveStack.at(-1) === last.serial;
     if (this.mode === 'over' && (depth > last.depth || (depth === last.depth && (!sameCall || TS.level > last.level)))) return false;
     return !sameCall || !loc || !last.loc || last.loc.file !== loc.file || last.loc.line !== loc.line || last.loc.col !== loc.col;
   }
 }
 function createStepper(mode: SchemeStepMode = 'into') { return new Stepper(mode); }
-const activeStepper = () => syncDepth === 0 && TS.canSuspend && TS.stepper instanceof Stepper ? TS.stepper : null;
+const activeStepper = () => syncDepth === 0 && !TS.unwinding && TS.canSuspend && TS.stepper instanceof Stepper ? TS.stepper : null;
+function breakpointStepper() {
+  if (syncDepth || TS.unwinding || !TS.liveEvaluation || !TS.canSuspend) return null;
+  return activeStepper() ?? (TS.stepper = createStepper('continue'));
+}
 function* pauseLive(stepper: Stepper, reason: SchemeStopReason, loc: SrcLoc | null, scope: Scope | null, frame: SchFrame | null) {
   try { yield stepper.pause(reason, loc, scope, frame); }
   finally { stepT0 = performance.now(); }
@@ -1621,39 +1696,9 @@ function stepNode(run: SchGNode, loc: SrcLoc, scope: Scope | null): SchYNode {
   };
 }
 const breakpointNames = new Set<string>(), tracedNames = new Set<string>();
-const breakScopes = new WeakSet<Scope>(), breakOwners = new Set<WeakRef<Scope>>();
-let breaksWithoutWeakRefs = false;
 function noteBreak(args: SchemeValue[]) {
   if (args.length) throw new SchemeError('syntax-error', 'break: expected no arguments');
-  if (!livePass || livePass.replay) return;
-  livePass.recipe.sawBreak = true;
-  const scope = livePass.owner;
-  if (!scope || breakScopes.has(scope)) return;
-  breakScopes.add(scope);
-  if (canWeak) breakOwners.add(new WeakRef(scope)); else breaksWithoutWeakRefs = true;
-}
-/* Ordinary scheduler runs keep the fast compiler when they cannot hit a source breakpoint. */
-function needsStepper(text = '') {
-  if (breakpointNames.size || tracedNames.size || breaksWithoutWeakRefs) return true;
-  let installed = false;
-  for (const owner of breakOwners) {
-    if (owner.deref()) installed = true; else breakOwners.delete(owner);
-  }
-  if (installed) return true;
-  if (!text.includes('break') && !text.includes('trace')) return false;
-  let forms: SchemeValue[];
-  try { forms = readAll(text); } catch { return false; } // the evaluation reports the reader error
-  while (forms.length) {
-    const form = forms.pop();
-    if (!(form instanceof Pair)) continue;
-    if (isId(form.car)) {
-      const head = baseName(form.car).name;
-      if (head === 'break' || head === 'breakpoint' || head === 'trace') return true;
-      if (head === 'quote') continue;
-    }
-    for (let cell: SchemeValue = form; cell instanceof Pair; cell = cell.cdr) forms.push(cell.car);
-  }
-  return false;
+  if (livePass) livePass.sawBreak = true;
 }
 function toggleName(names: Set<string>, name: string, enabled: boolean) {
   if (enabled) names.add(name); else names.delete(name);
@@ -1676,59 +1721,79 @@ function traceLine(depth: number, phase: string, name: string, value: SchemeValu
   const port = curOut.value;
   if (port instanceof Port && port.output && port.open) port.put(`${'  '.repeat(depth - 1)}${depth} ${phase} ${name} ${writePreview(value)}\n`);
 }
-function liveBody(f: SchClosure, body: LiveBody) {
-  if (body.run) return body.run;
+function liveBody(f: SchClosure, body: LiveBody, instrument: boolean): LiveCode {
+  const compiled = instrument ? body.stepped : body.plain;
+  if (compiled) return compiled;
   const scope = new Scope(f.scope.parent, body.params);
-  const run = withLivePass({ recipe: body.recipe, replay: true, instrument: true }, () => bodyG(body.forms, scope, true));
-  body.scope = scope;
-  return (body.run = run);
+  const run = withLivePass({ recipe: body.recipe, replay: true, cooperative: true, instrument }, () => bodyG(body.forms, scope, true));
+  const code = { run, scope };
+  if (instrument) body.stepped = code; else body.plain = code;
+  return code;
 }
-/* The optional evaluator does not put a check in ordinary direct nodes. Route live calls here
-   instead; the application trampoline still reuses the caller's depth on a tail transfer. */
-function* applyLiveG(f: SchemeValue, args: SchemeValue[], loc: SrcLoc | null): SchemeGen {
-  const s = sp, parent = TS.activation, level = TS.level, depth = (parent?.depth ?? 0) + 1;
-  let traced: string[] | undefined;
+/* Live dispatch is cooperative independently of debugging. Plain live bodies contain no step
+   nodes; select a stepped body only for an explicit step or a procedure with a breakpoint. */
+function* applyLiveG(f: SchemeValue, args: SchemeValue[], loc: SrcLoc | null,
+                     callerScope?: Scope | null, callerFrame?: SchFrame | null): SchemeGen {
+  const s = sp, stack = TS.liveStack, top = stack.length, caller = top - LIVE_STRIDE, level = TS.level;
+  const capture = caller >= 0 && callerScope !== undefined;
+  const oldScope = capture ? stack[caller + LIVE_SCOPE] : null, oldFrame = capture ? stack[caller + LIVE_FRAME] : null;
+  if (capture) { stack[caller + LIVE_SCOPE] = callerScope; stack[caller + LIVE_FRAME] = callerFrame; }
+  const depth = top / LIVE_STRIDE + 1;
   try {
     for (;;) {
       if (liveTick()) { yield PREEMPT; checkInterrupt(); }
-      TS.activation = parent; TS.level = 0;
-      let r: SchemeValue;
+      stack.length = top; TS.level = 0;
+      let r: SchemeValue, tracedName: string | null = null;
       if (f instanceof Sym) { const target = globals.get(f.name)?.value; if (typeof target === 'function') f = target; }
       if (typeof f === 'function') {
         const p = f as SchemeProcedure, name = p.procName;
         if (SHADOW) { site = loc; siteProc = f; }
         const body = p.scope ? liveBodies.get(p.scope as Scope) : undefined;
-        const stepper = activeStepper();
-        const breakpoint = name && stepper && breakpointNames.has(name);
-        const tracedName = name && tracedNames.has(name) ? name : null;
-        if (tracedName) { (traced ??= []).push(tracedName); traceLine(depth, '→', tracedName, args); }
-        const run = body ? liveBody(f as SchClosure, body) : p.gbody as SchGNode | undefined;
+        const namedBreak = name && breakpointNames.has(name) ? breakpointStepper() : null;
+        const stepper = namedBreak ?? activeStepper();
+        tracedName = !TS.unwinding && name && tracedNames.has(name) ? name : null;
+        if (tracedName) traceLine(depth, '→', tracedName, args);
+        const code = body && liveBody(f as SchClosure, body, !TS.unwinding && !!(namedBreak || body.sawBreak || stepper && stepper.mode !== 'continue'));
+        const run = code ? code.run : p.gbody as SchGNode | undefined;
         if (run) {
           if (SHADOW && sp > depthLimit) yield* depthExceededG();
           const frame = enterFrame(f as SchClosure, args), source = p.loc as SrcLoc | null | undefined;
-          TS.activation = { proc: f, frame, callSite: loc, parent, depth };
-          if (stepper && (breakpoint || source && stepper.wants(source))) {
-            yield* pauseLive(stepper, breakpoint ? 'breakpoint' : 'step', source ?? loc, body?.scope ?? p.scope as Scope, frame);
-          }
+          const scope = code ? code.scope : p.scope as Scope;
+          stack.push(f, loc, scope, frame, ++TS.callSerial);
+          if (stepper && (namedBreak || source && stepper.wants(source)))
+            yield* pauseLive(stepper, namedBreak ? 'breakpoint' : 'step', source ?? loc, scope, frame);
           r = run.d ? run(frame) : yield* run(frame);
           sp = s;
         } else {
-          if (tracedName || breakpoint) TS.activation = { proc: f, frame: null, callSite: loc, parent, depth };
-          if (breakpoint && stepper) yield* pauseLive(stepper, 'breakpoint', loc, null, null);
+          if (namedBreak) {
+            stack.push(f, loc, null, null, ++TS.callSerial);
+            yield* pauseLive(namedBreak, 'breakpoint', loc, null, null);
+            stack.length = top;
+          }
           r = p.gen ? yield* p.gen(args) : p(args) as SchemeValue;
         }
+      } else if (f instanceof Param && args.length && f.converter) {
+        f.value = yield* applyLiveG(f.converter, [args[0]], loc); r = UNSPEC;
       } else r = callProc(f, args);
-      if (!(r instanceof TailCall)) {
-        if (traced) for (let i = traced.length - 1; i >= 0; i--) traceLine(depth, '←', traced[i], r);
+      if (!(r instanceof TailCall || r instanceof LiveTailCall)) {
+        if (tracedName) traceLine(depth, '←', tracedName, r);
         return r;
       }
+      if (r instanceof LiveTailCall) {
+        const stepper = activeStepper();
+        if (stepper && stepper.wants(r.loc)) yield* pauseLive(stepper, 'step', r.loc, r.scope, r.frame);
+      }
+      if (tracedName) traceLine(depth, '↪', tracedName, r.f);
       f = r.f; args = r.args; if (r.loc) loc = r.loc;
     }
   } catch (e) { yield* unwoundG(e, s); }
-  finally { TS.activation = parent; TS.level = level; sp = s; }
+  finally {
+    stack.length = top; TS.level = level; sp = s;
+    if (capture) { stack[caller + LIVE_SCOPE] = oldScope; stack[caller + LIVE_FRAME] = oldFrame; }
+  }
 }
 
-const isPrimitive = (v: SchemeValue) => typeof v === 'function' && (v as SchemeProcedure).gbody === undefined && (v as SchemeProcedure).gen === undefined;
+const isPrimitive = (v: SchemeValue) => typeof v === 'function' && (v as SchemeProcedure).scope === undefined && (v as SchemeProcedure).gbody === undefined && (v as SchemeProcedure).gen === undefined;
 const cannotBlock = (what: string | null) => new SchemeError('cannot-block', `Cannot wait here${what ? ' for ' + what : ''}: this code runs where its thread cannot be suspended`, []);
 /* Run the generator IT to completion here: slices are ignored, a wait is refused. */
 function driveSync<T>(it: Generator<unknown, T, unknown>): T {
@@ -1751,6 +1816,21 @@ function bindDyn(p: Param, v: SchemeValue) {
   return () => { for (let i = dyn.length - 3; i >= base; i -= 3) (dyn[i] as Param).value = dyn[i + 1]; dyn.length = base; };
 }
 function* withDynG(p: Param, v: SchemeValue, run: () => SchemeGen): SchemeGen { const undo = bindDyn(p, v); try { return yield* run(); } finally { undo(); } }
+/* Copy active values, not handlers or restarts. Rebind in order so nested bindings of the
+   same parameter are restored correctly, including when the debugger itself yields. */
+function* withThreadDynamics<T>(source: ThreadState, run: () => SchemeGen<T>): SchemeGen<T> {
+  if (source === TS) return yield* run();
+  const from = source.dyn, into = TS.dyn, base = into.length;
+  for (let i = 0; i < from.length; i += 3) {
+    const p = from[i] as Param, v = from[i + 2];
+    into.push(p, p.value, v); p.value = v;
+  }
+  try { return yield* run(); }
+  finally {
+    for (let i = into.length - 3; i >= base; i -= 3) (into[i] as Param).value = into[i + 1];
+    into.length = base;
+  }
+}
 
 /* The frame of an application of the compound procedure F to ARGS, pushed on the shadow stack. */
 function enterFrame(f: SchClosure, args: SchemeValue[]) {
@@ -1791,9 +1871,10 @@ function runD(f: SchClosure, args: SchemeValue[], l: SrcLoc | null) {
   }
 }
 /* Apply F to ARGS in generator mode, running tail calls; LOC is the call site. */
-function* applyG(f: SchemeValue, args: SchemeValue[], loc?: SrcLoc | null): SchemeGen {
+function* applyG(f: SchemeValue, args: SchemeValue[], loc?: SrcLoc | null,
+                 callerScope?: Scope | null, callerFrame?: SchFrame | null): SchemeGen {
   const s = sp; let l = loc === undefined ? (s === 1 ? null : site) : loc;
-  if (TS.stepper || tracedNames.size) return yield* applyLiveG(f, args, l);
+  if (TS.liveEvaluation || tracedNames.size) return yield* applyLiveG(f, args, l, callerScope, callerFrame);
   try {
     for (;;) {
       let r: SchemeValue;
@@ -1823,7 +1904,7 @@ function* applyG(f: SchemeValue, args: SchemeValue[], loc?: SrcLoc | null): Sche
    thread the scheduler can hold; it returns {value} to continue a continuable condition, undefined
    to let the condition propagate, or throws (an Unwind to a restart). */
 function* debugG(r: SchemeError | Raise, continuable: boolean): SchemeGen<{ value: SchemeValue } | undefined> {
-  if (r.debugged || syncDepth !== 0 || !TS.canSuspend || !hooks.debugG) return undefined;
+  if (r.debugged || syncDepth !== 0 || TS.unwinding || !TS.canSuspend || !hooks.debugG) return undefined;
   if (isPassive(r instanceof Raise ? r.obj : r)) return undefined;
   r.debugged = true;
   return yield* hooks.debugG(r, continuable);
@@ -1943,16 +2024,26 @@ function compCallG(form: Pair, scope: Scope | null, tail: boolean): SchGNode {
   const argcs = arr(form.cdr).map(a => compG(a, scope, false));
   const n = argcs.length, loc = locs.get(form) || null;
   const argsD = argcs.every(c => c.d);
+  const cooperative = livePass?.cooperative, instrumented = livePass?.instrument;
+  const lexical = cooperative ? stepScope(scope) : undefined;
+  const liveTail = cooperative && !instrumented && loc !== null;
   if (fc.d && argsD) {
     if (tail) {
       const [a0, a1, a2] = argcs;
+      if (liveTail) {
+        if (n === 0) return D1(env => new LiveTailCall(fc(env), [], loc, lexical ?? null, env));
+        if (n === 1) return D1(env => new LiveTailCall(fc(env), [a0(env)], loc, lexical ?? null, env));
+        if (n === 2) return D1(env => new LiveTailCall(fc(env), [a0(env), a1(env)], loc, lexical ?? null, env));
+        if (n === 3) return D1(env => new LiveTailCall(fc(env), [a0(env), a1(env), a2(env)], loc, lexical ?? null, env));
+        return D1(env => { const f = fc(env), args = []; for (const c of argcs) args.push(c(env)); return new LiveTailCall(f, args, loc, lexical ?? null, env); });
+      }
       if (n === 0) return D1(env => new TailCall(fc(env), [], loc));
       if (n === 1) return D1(env => new TailCall(fc(env), [a0(env)], loc));
       if (n === 2) return D1(env => new TailCall(fc(env), [a0(env), a1(env)], loc));
       if (n === 3) return D1(env => new TailCall(fc(env), [a0(env), a1(env), a2(env)], loc));
       return D1(env => { const f = fc(env), args = []; for (let i = 0; i < n; i++) args.push(argcs[i](env)); return new TailCall(f, args, loc); });
     }
-    const box = livePass?.instrument ? undefined : fc.gbox;
+    const box = livePass?.cooperative ? undefined : fc.gbox;
     if (box !== undefined && isPrimitive(box.value)) {
       /* A call to a primitive runs in place; if the global is rebound to a compound procedure later,
          the call still works but cannot hold the thread. */
@@ -1986,8 +2077,20 @@ function compCallG(form: Pair, scope: Scope | null, tail: boolean): SchGNode {
     else if (n === 2) args = [c0.d ? c0(env) : yield* c0(env), c1.d ? c1(env) : yield* c1(env)];
     else if (n === 3) args = [c0.d ? c0(env) : yield* c0(env), c1.d ? c1(env) : yield* c1(env), c2.d ? c2(env) : yield* c2(env)];
     else { args = []; for (let i = 0; i < n; i++) { const c = argcs[i]; args.push(c.d ? c(env) : yield* c(env)); } }
+    if (cooperative) {
+      // A plain caller can acquire a stepper while a callee is stopped. Its next call site
+      // is a safe source boundary without wrapping all the ordinary caller's nodes.
+      const stepper = !tail && !instrumented && loc ? activeStepper() : null;
+      if (stepper && loc && stepper.wants(loc)) yield* pauseLive(stepper, 'step', loc, lexical ?? null, env);
+      if (tail) return liveTail ? new LiveTailCall(f, args, loc, lexical ?? null, env) : new TailCall(f, args, loc);
+      const value = yield* applyLiveG(f, args, loc, lexical, env);
+      // When stepping out, stop on return even if the plain caller only has a literal left.
+      const resumed = !instrumented && loc ? activeStepper() : null;
+      if (resumed?.mode === 'out' && loc && resumed.wants(loc))
+        yield* pauseLive(resumed, 'step', loc, lexical ?? null, env);
+      return value;
+    }
     if (tail) return new TailCall(f, args, loc);
-    if (TS.stepper || tracedNames.size) return yield* applyLiveG(f, args, loc);
     /* applyG, inlined: one generator per call instead of two. */
     const s = sp; let l = loc;
     try {
@@ -2059,9 +2162,9 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
     case 'quote': need(1); return D1(K(compiledQuote(x, a[0])));
     case 'break': {
       noteBreak(a);
-      const loc = locs.get(x) ?? null, lexical = livePass?.instrument ? stepScope(scope) : scope;
+      const loc = locs.get(x) ?? null, lexical = stepScope(scope);
       return function* (env) {
-        const stepper = activeStepper();
+        const stepper = breakpointStepper();
         if (stepper) yield* pauseLive(stepper, 'break', loc, lexical, env);
         return UNSPEC;
       };
@@ -2104,12 +2207,13 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         const lam = makeLambda(listOf(bindings.map(b => b[0])), ((x.cdr as Pair).cdr as Pair).cdr, loopScope, baseName(nm).name, locs.get(x), true);
         const inits = bindings.map(b => compG(b[1] === UNSPEC ? false : b[1], scope, false));
         const n = inits.length;
+        const lexical = livePass?.cooperative ? stepScope(scope) : undefined;
         if (tail && inits.every(c => c.d)) return D1(env => { const frame: SchFrame = [env, null]; const f = lam(frame); frame[1] = f; const args = []; for (let i = 0; i < n; i++) args.push(inits[i](env)); return new TailCall(f, args); });
         return function* (env) {
           const frame: SchFrame = [env, null]; const f = lam(frame); frame[1] = f;
           const args = [];
           for (let i = 0; i < n; i++) { const c = inits[i]; args.push(c.d ? c(env) : yield* c(env)); }
-          return tail ? new TailCall(f, args) : yield* applyG(f, args);
+          return tail ? new TailCall(f, args) : yield* applyG(f, args, undefined, lexical, env);
         };
       }
       const bindings = bindingsOf(a[0]);
@@ -2161,12 +2265,13 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       });
       const allD = clauses.every(cl => (!cl.els || cl.els.d) && (!cl.test || cl.test.d) && (!cl.run || cl.run.d) && !cl.arrow);
       if (allD) return D1(env => { for (const cl of clauses) { if (cl.els) return cl.els(env); const v = cl.test(env); if (v !== false) return cl.run ? cl.run(env) : v; } return UNSPEC; });
+      const lexical = livePass?.cooperative ? stepScope(scope) : undefined;
       return function* (env) {
         for (const cl of clauses) {
           if (cl.els) return cl.els.d ? cl.els(env) : yield* cl.els(env);
           const v = cl.test.d ? cl.test(env) : yield* cl.test(env);
           if (v !== false) {
-            if (cl.arrow) { const f = cl.arrow.d ? cl.arrow(env) : yield* cl.arrow(env); return tail ? new TailCall(f, [v]) : yield* applyG(f, [v]); }
+            if (cl.arrow) { const f = cl.arrow.d ? cl.arrow(env) : yield* cl.arrow(env); return tail ? new TailCall(f, [v]) : yield* applyG(f, [v], undefined, lexical, env); }
             return cl.run ? (cl.run.d ? cl.run(env) : yield* cl.run(env)) : v;
           }
         }
@@ -2185,11 +2290,12 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       });
       const hit = (cl: (typeof clauses)[number], k: SchemeValue) => cl.els || cl.data!.some(d => eqv(d, k));
       if (keyc.d && clauses.every(cl => !cl.arrow && cl.run.d)) return D1(env => { const k = keyc(env); for (const cl of clauses) if (hit(cl, k)) return cl.run!(env); return UNSPEC; });
+      const lexical = livePass?.cooperative ? stepScope(scope) : undefined;
       return function* (env) {
         const k = keyc.d ? keyc(env) : yield* keyc(env);
         for (const cl of clauses) {
           if (hit(cl, k)) {
-            if (cl.arrow) { const f = cl.arrow.d ? cl.arrow(env) : yield* cl.arrow(env); return tail ? new TailCall(f, [k]) : yield* applyG(f, [k]); }
+            if (cl.arrow) { const f = cl.arrow.d ? cl.arrow(env) : yield* cl.arrow(env); return tail ? new TailCall(f, [k]) : yield* applyG(f, [k], undefined, lexical, env); }
             return cl.run.d ? cl.run(env) : yield* cl.run(env);
           }
         }
@@ -2216,7 +2322,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
     }
     case 'do': {
       need(2);
-      const checkpoint = livePass?.instrument ? liveTick : tick;
+      const checkpoint = livePass?.cooperative ? liveTick : tick;
       const specs = arr(a[0]).map(s => { const ss = arr(s); return { id: ss[0], init: ss[1], step: ss.length > 2 ? ss[2] : null }; });
       const inner = new Scope(scope, specs.map(s => s.id));
       const inits = specs.map(s => compG(s.init, scope, false));
@@ -2261,12 +2367,12 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       if (name === 'define-syntax') {
         need(2);
         const id = a[0], spec = a[1];
-        if (livePass?.replay) return D1(K(baseName(id)));
+        if (replayMacro(x, scope, id)) return D1(K(baseName(id)));
         let m: SchMacro;
         if (spec instanceof Pair && isId(spec.car) && baseName(spec.car) === S['syntax-rules']) m = parseRules(spec, scope);
         else { const pc = compG(spec, scope, false); m = { kind: 'proc', proc: null, lazy: env => syncNode(pc, env) }; }
-        if (scope) { if (!scope.macros) scope.macros = new Map(); if (m.lazy) { m.proc = m.lazy(null); } scope.macros.set(id, m); }
-        else { if (m.lazy) m.proc = m.lazy(null); m.src = strip(x); macros.set(baseName(id as SchId).name, m); }
+        if (m.lazy) m.proc = m.lazy(null);
+        installMacro(x, scope, id, m);
         return D1(K(baseName(id)));
       }
       const inner = new Scope(scope, []); inner.macros = new Map();
@@ -2279,10 +2385,10 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       need(2);
       const target = a[0];
       const nameId = target instanceof Pair ? target.car : target;
-      if (livePass?.replay) return D1(K(baseName(nameId)));
+      if (replayMacro(x, scope, nameId)) return D1(K(baseName(nameId)));
       const proc = target instanceof Pair ? makeLambda(target.cdr, (x.cdr as Pair).cdr, scope, baseName(nameId as SchId).name, locs.get(x), true)(null) : syncNode(compG(a[1], scope, false), null);
       const m: SchProcMacro = { kind: 'proc', proc };
-      if (scope) { if (!scope.macros) scope.macros = new Map(); scope.macros.set(nameId, m); } else { m.src = strip(x); macros.set(baseName(nameId as SchId).name, m); }
+      installMacro(x, scope, nameId, m);
       return D1(K(baseName(nameId)));
     }
     case 'parameterize': {
@@ -2481,16 +2587,14 @@ function evalIn(form: SchemeValue, env?: SchemeValue): SchemeValue {
 }
 /* The same as generators, for a thread (generator mode). */
 function compileEvalG(form: SchemeValue, env?: Environment) {
-  const instrument = !!(TS.stepper || tracedNames.size);
-  const detect = TS.liveEvaluation && TS.canSuspend && !syncDepth;
-  if (!instrument && !detect) return env ? bodyG(new Pair(form, NIL), env.scope, false) : compG(form, null, false);
+  const stepper = activeStepper(), cooperative = !!TS.liveEvaluation || tracedNames.size > 0;
+  const instrument = !!stepper && stepper.mode !== 'continue';
   const build = () => env ? bodyG(new Pair(form, NIL), env.scope, false) : compG(form, null, false);
-  const recipe: LiveRecipe = {};
-  const run = withLivePass({ recipe, replay: false, instrument }, build);
-  if (!detect || instrument || !recipe.sawBreak) return run;
-  /* An installed macro can introduce a breakpoint not visible in the original input. */
-  TS.stepper = createStepper('continue');
-  return withLivePass({ recipe, replay: true, instrument: true }, build);
+  if (!cooperative) return build();
+  const pass: LivePass = { recipe: {}, replay: false, cooperative, instrument };
+  const run = withLivePass(pass, build);
+  if (instrument || !pass.sawBreak || TS.unwinding) return run;
+  return withLivePass({ recipe: pass.recipe, replay: true, cooperative, instrument: true }, build);
 }
 function* evalFormG(form: SchemeValue): SchemeGen {
   const s = sp;
@@ -3366,7 +3470,7 @@ G('call/ec', function* ([f]) {
 G('dynamic-wind', function* ([b, t, a]) { yield* applyG(b, []); try { return yield* applyG(t, []); } finally { yield* applyG(a, []); } });
 G('force', function* ([p]) { if (typeof p === 'function' && (p as SchemeProcedure).isPromise) return (p as SchemeProcedure).gen ? yield* ((p as SchemeProcedure).gen as () => SchemeGen)() : (p as () => SchemeValue)(); return p; });
 G('with-exception-handler', function* ([h, t]) { proc(h, 'with-exception-handler'); const saved = handlers; handlers = { h, js: false, next: saved }; try { return yield* applyG(t, []); } finally { handlers = saved; } });
-G('error', function* ([m, ...irr]) { return yield* signalG(m instanceof SchemeError ? m : new SchemeError('error', typeof m === 'string' ? m : write(m), irr), false); });
+G('error', function* ([m, ...irr]) { return yield* signalG(m instanceof SchemeError ? m : new SchemeError('error', typeof m === 'string' ? m : TS.liveEvaluation ? writePreview(m) : write(m), irr), false); });
 G('user-error', function* ([m, ...a]) { return yield* signalG(new SchemeError('user-error', fmt(str(m, 'user-error'), a), []), false); });
 G('raise', function* ([o]) { return yield* signalG(o, false); });
 G('raise-continuable', function* ([o]) { return yield* signalG(o, true); });
@@ -3490,8 +3594,8 @@ const Scheme = {
   backtrace: () => backtrace(), conditionBacktrace, resetStack, stackDepth: () => sp - 1, setMaxDepth, get maxDepth() { return MAX_DEPTH; }, shadowStack: SHADOW,
   // generator mode and threads (R4.38-R4.40)
   setMode, get mode() { return GEN ? 'gen' : 'direct'; }, Block, Suspend, PREEMPT, applyG, evalFormG, evalInG, loadFileG, signalG, establishG, withRestartsG, unwoundG,
-  driveSync, ThreadState, switchTo, get threadState() { return TS; }, bindDyn, withDynG, isPrimitive, tick,
-  createStepper, StepPause, Interrupt, needsStepper, setBreakpoint, setTrace,
+  driveSync, ThreadState, switchTo, get threadState() { return TS; }, bindDyn, withDynG, withThreadDynamics, isPrimitive, tick,
+  createStepper, StepPause, Interrupt, liveErrorMessage, setBreakpoint, setTrace,
 };
 g.Scheme = Scheme;
 if (typeof module !== 'undefined') module.exports = Scheme;

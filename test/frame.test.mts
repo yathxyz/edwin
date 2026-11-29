@@ -1,7 +1,7 @@
 // The frame runtime against a real edwind (E3 H1, spec 6.3, 7, 9.5): Edwin's core on the Node host with
 // src/sync.ts as the protocol client, over a net.Socket wrapped to look like a WebSocket (one JSON text
 // per send, newline framed on the wire). A second writer is an EditClient with an ot-sim style replica.
-import { test, before, after } from 'node:test';
+import { test, before, after, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -826,6 +826,182 @@ test('R4.29 ask reaches the minibuffer of the frame and the answer goes back; C-
   await until(() => !E.mini, 'the minibuffer closed');
   await until(() => /Quit/.test(E.echo) || /Quit/.test(messages()), 'quit reported');
   c.close();
+});
+
+async function attachScheme(t: TestContext) {
+  const { Ed: ed, L: l, EdSchemeDev: dev } = freshFrame();
+  const sent: Msg[] = [], received: Msg[] = [];
+  const dial = transport(dir.cfg.socket);
+  const replica = await ed.bootServed({ transport: () => {
+    const ws = dial(), send = ws.send;
+    ws.send = (text: string) => { sent.push(JSON.parse(text)); send(text); };
+    return ws;
+  } });
+  t.after(() => replica.shutdown());
+  const prev = ed.hooks.syncBufferState;
+  ed.hooks.syncBufferState = (msg: Msg) => { prev?.(msg); received.push(msg); };
+  await ed.whenIdle();
+  return {
+    ed, l, dev, replica, sent, state: ed.E,
+    async feed(...input: string[]) { for (const k of input) ed.feedKey(k); await ed.whenIdle(); },
+    async recv(pred: (m: Msg) => boolean, what: string) {
+      let match: Msg | undefined;
+      await until(() => (match = received.find(pred)), what);
+      return match!;
+    },
+    evaluate(text: string, opts?: { buf?: EdwinCore; step?: boolean }) {
+      const { promise: result, resolve } = Promise.withResolvers<EdwinCore>();
+      assert.equal(dev.evaluate({ ...opts, text, onResult: resolve }), true);
+      const m = sent.at(-1)!;
+      assert.equal(m.t, 'call');
+      assert.equal(m.form, text);
+      return { rid: m.rid as string, result };
+    },
+    interrupt(rid: string) { replica.sock.send(JSON.stringify({ t: 'interrupt', rid })); },
+  };
+}
+
+test('an attached live eval rejects overlap and accepts a new request after settlement', { timeout: 5000 }, async t => {
+  const a = await attachScheme(t);
+  const first = a.evaluate('(read-string "Hold the first eval: ")');
+  await until(() => a.state.mini?.prompt === 'Hold the first eval: ', 'first live prompt');
+  const count = a.sent.filter(m => m.evaluation).length;
+  assert.equal(a.dev.evaluate({ text: '(+ 40 2)', onResult: () => assert.fail('overlapping evaluation ran') }), false);
+  assert.equal(a.sent.filter(m => m.evaluation).length, count, 'the declined evaluation was not sent');
+  await a.feed('A', 'RET');
+  assert.equal((await first.result).printed, '"A"');
+  assert.equal((await a.evaluate('42').result).printed, '42');
+});
+
+test('C-g reaches the attached live minibuffer and cancels its evaluation', { timeout: 5000 }, async t => {
+  const a = await attachScheme(t);
+  const live = a.evaluate('(read-string "Cancel this eval: ")');
+  await until(() => a.state.mini?.prompt === 'Cancel this eval: ', 'live prompt');
+  await a.feed('C-g');
+  assert.equal((await live.result).quit, true);
+  assert.equal(a.state.mini, null);
+  assert.ok(a.sent.some(m => m.t === 'interrupt' && m.rid === live.rid));
+});
+
+test('settling an attached evaluation dismisses its active ask without sending an answer', { timeout: 5000 }, async t => {
+  const a = await attachScheme(t);
+  const live = a.evaluate('(read-string "Server retires this prompt: ")');
+  await until(() => a.state.mini?.prompt === 'Server retires this prompt: ', 'active remote ask');
+  a.interrupt(live.rid);
+  assert.equal((await live.result).quit, true);
+  await until(() => !a.state.mini, 'remote ask closed without input');
+  assert.equal(a.sent.some(m => m.t === 'answer' && m.rid === live.rid), false);
+});
+
+test('settling an attached evaluation discards its queued ask and leaves an unrelated minibuffer open', { timeout: 5000 }, async t => {
+  const a = await attachScheme(t);
+  await a.feed('M-x');
+  const mini = a.state.mini;
+  assert.ok(mini, 'the unrelated command picker is open');
+  const stale = a.evaluate('(read-string "Retired ask: ")');
+  await a.recv(m => m.t === 'ask' && m.rid === stale.rid, 'queued daemon ask');
+  a.interrupt(stale.rid);
+  assert.equal((await stale.result).quit, true);
+  assert.equal(a.state.mini, mini, 'settlement preserved the unrelated picker');
+  await a.feed('C-g');
+  const live = a.evaluate('(read-string "Current ask: ")');
+  await until(() => a.state.mini, 'next remote ask');
+  assert.equal(a.state.mini.prompt, 'Current ask: ', 'the settled ask did not open after the picker');
+  await a.feed('B', 'RET');
+  assert.equal((await live.result).printed, '"B"');
+});
+
+test('disconnecting an attached frame dismisses an owned character prompt', { timeout: 5000 }, async t => {
+  const a = await attachScheme(t);
+  const live = a.evaluate('(read-char "Waiting for a character: ")');
+  await until(() => a.state.prompt === 'Waiting for a character: ', 'attached char prompt');
+  a.replica.shutdown();
+  assert.match((await live.result).error, /connection to edwind closed/);
+  await until(() => a.state.prompt === null, 'character prompt closed without a key');
+});
+
+async function stopAttachedScheme(t: TestContext) {
+  const a = await attachScheme(t);
+  const doc = makeDocument(), el = doc.createElement('div');
+  doc.body.appendChild(el);
+  const src = a.ed.getBufferCreate('attached-step.scm');
+  src.text = '(+ 1 2)';
+  const frame = a.ed.makeFrame(el, { buffer: src, kind: 'card' });
+  t.after(() => frame.destroy());
+  const live = a.evaluate(src.text, { buf: src, step: true });
+  const stop = await a.recv(m => m.t === 'scheme-stop' && m.rid === live.rid && m.stopped, 'attached stop');
+  await until(() => frame.sel.buffer.id === stop.buf, 'attached debugger view displayed');
+  return { a, live, view: frame.sel.buffer, stop };
+}
+
+async function stopPeerScheme(t: TestContext) {
+  const other = await client({ kind: 'frame' }), otherRid = other.newRid();
+  t.after(() => other.close());
+  other.send({ t: 'call', rid: otherRid, form: '(+ 3 4)', evaluation: { step: true } });
+  const stop = await other.next(m => m.t === 'scheme-stop' && m.rid === otherRid && m.stopped);
+  return { other, otherRid, stop };
+}
+
+test('attached backtrace controls target their own stop after another frame stops', { timeout: 5000 }, async t => {
+  const { a, live, stop } = await stopAttachedScheme(t);
+  const peer = await stopPeerScheme(t);
+  assert.notEqual(peer.stop.buf, stop.buf);
+  await a.feed('c');
+  const command = a.sent.find(m => m.cmd === 'debugger-continue-command');
+  assert.equal(command?.buf, stop.buf);
+  assert.equal((await live.result).printed, '3');
+  const resumed = await peer.other.request({ t: 'call', cmd: 'debugger-continue-command', buf: peer.stop.buf });
+  assert.equal(resumed.t, 'result');
+  assert.equal(resumed.error, undefined);
+  assert.equal((await peer.other.next(m => m.t === 'result' && m.rid === peer.otherRid)).value, '7');
+});
+
+test('killing an attached stopped debugger view aborts only the evaluation it owns', { timeout: 5000 }, async t => {
+  const { a, live, view, stop } = await stopAttachedScheme(t);
+  const { other, otherRid, stop: otherStop } = await stopPeerScheme(t);
+  assert.notEqual(otherStop.buf, stop.buf);
+
+  a.l.call('kill-buffer', [view]);
+  assert.equal((await live.result).quit, true);
+  const abort = a.sent.find(m => m.cmd === 'scheme-abort-stop');
+  assert.deepEqual(abort?.args, [live.rid, stop.buf]);
+  assert.equal(a.state.buffers.includes(view), false);
+
+  const resumed = await other.request({ t: 'call', cmd: 'debugger-continue-command', buf: otherStop.buf });
+  assert.equal(resumed.t, 'result');
+  assert.equal(resumed.error, undefined);
+  assert.equal((await other.next(m => m.t === 'result' && m.rid === otherRid)).value, '7', 'the other stop remained live');
+});
+
+test('an attached REPL keeps its last value across source evaluations and releases it on close', { timeout: 10000 }, async t => {
+  const a = await attachScheme(t);
+  const src = a.ed.getBufferCreate('attached-result.scm');
+  src.text = '(vector 42)';
+  a.dev.send({ text: src.text, buf: src, start: 0 });
+  const retained = a.sent.find(m => m.form === src.text);
+  assert.equal(retained?.evaluation.repl, true);
+  const repl = a.state.buffers.find((b: EdwinCore) => b.mode === 'scheme-repl-mode');
+  assert.ok(repl, 'source send opened the REPL');
+  await until(() => repl.text.includes('#(42)'), 'REPL got its retained result');
+  for (let i = 0; i < 17; i++) {
+    const ordinary = a.evaluate(String(i), { buf: src });
+    assert.equal((await ordinary.result).printed, String(i));
+    assert.equal(a.sent.find(m => m.rid === ordinary.rid)?.evaluation.repl, undefined);
+  }
+  a.ed.setWindowBuffer(repl);
+  a.l.call('scheme-repl-inspect-last-result');
+  const inspect = a.sent.find(m => m.cmd === 'scheme-inspect-value');
+  assert.deepEqual(inspect?.args, [retained!.rid]);
+  const inspected = await a.recv(m => m.rid === inspect!.rid && (m.t === 'result' || m.t === 'error'), 'retained result inspected');
+  assert.equal(inspected.t, 'result');
+  assert.equal(typeof inspected.value?.buf, 'string');
+  const inspector = await a.replica.open(inspected.value.buf);
+  assert.match(inspector.text, /Inspecting a vector of 1[\s\S]*0: +0 +42\n/);
+
+  a.l.call('kill-buffer', [repl]);
+  assert.deepEqual(a.sent.find(m => m.cmd === 'scheme-release-value')?.args, [retained!.rid]);
+  const afterClose = await a.replica.call({ cmd: 'scheme-inspect-value', args: [retained!.rid] });
+  assert.match(afterClose.error?.report, /no longer retained/);
 });
 
 test('R7.14, R7.17 bad_edit and stale_base recover: the buffer reopens and matches the server', async () => {

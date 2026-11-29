@@ -141,7 +141,7 @@ export type CallResult =
 export interface CallCtx { rid?: string; wait?: unknown; [k: string]: unknown }
 /* Source origins for live editor evaluation (one-based line, zero-based UTF-16 column). */
 export interface SchemeLocation { file: string | null; line: number; col?: number; end?: number }
-export interface SchemeEvaluation { source?: SchemeLocation; step?: boolean }
+export interface SchemeEvaluation { source?: SchemeLocation; step?: boolean; repl?: boolean }
 
 /* A buffer's meta (§7.3), as SBuf.meta() builds it. */
 export interface WireAnchor { id: string; pos: number; label?: string }
@@ -196,7 +196,7 @@ export interface NotesMsg { t: 'notes'; gen: number }
 export interface TasksMsg { t: 'tasks' }
 export interface AskMsg { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown }
 export interface SchemeOutputMsg { t: 'scheme-output'; rid: string; text: string }
-export interface SchemeStopMsg { t: 'scheme-stop'; rid: string; loc: SchemeLocation | null }
+export interface SchemeStopMsg { t: 'scheme-stop'; rid: string; stopped: boolean; loc: SchemeLocation | null; buf: string }
 export interface SchemeSourceMsg { t: 'scheme-source'; loc: SchemeLocation }
 export type ServerMessage = WelcomeMsg | BootstrapInitMsg | BootstrapReadyMsg | ErrorMsg | PingMsg | PongMsg | ResultMsg | OpenedMsg | SnapMsg | ChunkMsg | MetaMsg | MovedMsg | KilledMsg | AckMsg | EditsMsg | SelOutMsg | EchoMsg | DisplayMsg | ImageMsg | VarMsg | NotesMsg | TasksMsg | AskMsg | SchemeOutputMsg | SchemeStopMsg | SchemeSourceMsg;
 /* What Client.send takes: a §7 message, or a module's own (sample.text, …). */

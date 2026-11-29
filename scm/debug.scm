@@ -96,10 +96,13 @@
 (define-key inspector-mode-map (kbd "RET") 'inspector-enter)
 (define-key inspector-mode-map (kbd "l") 'inspector-pop)
 (define-key inspector-mode-map (kbd "q") 'quit-window)
+(define-key inspector-mode-map (kbd "n") 'inspector-next-page)
+(define-key inspector-mode-map (kbd "p") 'inspector-previous-page)
 (unless (memq 'inspector-mode evil-motion-state-modes)
   (set! evil-motion-state-modes (cons 'inspector-mode evil-motion-state-modes)))
 (evil-define-key 'motion 'inspector-mode
-  "RET" 'inspector-enter "l" 'inspector-pop "q" 'quit-window)
+  "RET" 'inspector-enter "l" 'inspector-pop "q" 'quit-window
+  "n" 'inspector-next-page "p" 'inspector-previous-page)
 
 (define-command (inspect-expression value)
   "Evaluate a Scheme expression and inspect its value."
@@ -119,6 +122,16 @@
   "Back to the enclosing object in the inspector."
   (interactive) (:where 'server)
   (%inspect-pop))
+
+(define-command (inspector-next-page)
+  "Show the next page of the server inspector."
+  (interactive) (:where 'server)
+  (if (bound? '%inspect-next) (%inspect-next) (user-error "No next page")))
+
+(define-command (inspector-previous-page)
+  "Show the previous page of the server inspector."
+  (interactive) (:where 'server)
+  (if (bound? '%inspect-prev) (%inspect-prev) (user-error "No previous page")))
 
 (define-command (list-threads)
   "Show every thread of the server image in *Threads* (R4.37)."
