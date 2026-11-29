@@ -436,63 +436,118 @@ CMD('project-switch-project', async () => {
 });
 const { grepLines, projectGrepJob } = globalThis.EdProjectGrep;
 EdPool.define('project-grep', projectGrepJob, [grepLines]);
-const MAX_PROJECT_HITS = 5000;
-async function grepAll(r: string | null, pat: string, ctx: EdJobContext): Promise<EdProjectGrepHit[]> {
+const MAX_PROJECT_HITS = 5000, GREP_IN_FLIGHT = 4;
+type GrepFile = string | EdLocalFileSnapshot | (EdDecodedFile & { revision?: string });
+type GrepSource = { buffer: EdBuffer; version: number } | { revision: number | string };
+type GrepMatch = EdProjectGrepHit & { source: GrepSource };
+
+/* Only live reads and scans retain cancellation hooks (readForVisit may register both I/O and decoding). */
+class GrepCancel {
+  private actions: (() => void)[] = [];
+  cancelled = false;
+  register: EdRegisterCancel = action => { if (this.cancelled) action(); else this.actions.push(action); };
+  cancel() {
+    this.cancelled = true;
+    const actions = this.actions;
+    this.actions = [];
+    for (let i = actions.length - 1; i >= 0; i--) {
+      try { actions[i](); } catch (error) { console.error(error); }
+    }
+  }
+}
+
+async function readGrepFile(files: EdHostFiles | undefined, name: string, register: EdRegisterCancel): Promise<GrepFile | null> {
+  const file = files?.readForVisit ? await files.readForVisit(name, register)
+    : files?.readDisk ? files.readDisk(name) : Ed.Store.get(name);
+  if (file !== null && typeof file !== 'string' && ('rope' in file ? file.format.binary : file.binary)) return null;
+  return file;
+}
+const grepText = (file: GrepFile) => typeof file === 'string' ? file : 'rope' in file ? file.rope.toString() : file.text;
+const grepRevision = (file: GrepFile) => typeof file === 'string' ? EdOT.hash(file) : file.revision ?? EdOT.hash(grepText(file));
+
+async function grepAll(r: string | null, pat: string, ctx: EdJobContext): Promise<GrepMatch[]> {
   const { src, flags } = patternOf(pat), max = 2000, files = host.files;
-  const prefix = r && (files ? files.truename(r) : r).replace(/\/?$/, '/');
+  // On the native host even a realpath could block on the same slow volume as the inventory.
+  const path = (name: string) => !files ? name : files.projectFiles ? files.resolve(name) : files.truename(name);
+  const prefix = r && path(r).replace(/\/?$/, '/');
   const bufs = E.buffers.filter(b => !b.name.startsWith(' ') && b.mode !== 'special-mode' && !b.dired && !b.fileFormat?.binary
-    && !H.remoteFiles?.isPath(b.file) && (!prefix || b.file && (files ? files.truename(b.file) : b.file).startsWith(prefix)));
-  const byId = new Map(bufs.map(b => [b.id, b]));
-  const items: EdProjectGrepItem[] = bufs.map(b => ({ name: b.file || b.name, id: b.id, src, flags, max }));
+    && !H.remoteFiles?.isPath(b.file) && (!prefix || b.file && path(b.file).startsWith(prefix)));
   const open = new Set(bufs.flatMap(b => b.file ? [files ? files.resolve(b.file) : b.file] : []));
-  for (const f of projectFiles(r)) {
-    const name = files ? files.resolve(f) : f;
-    if (open.has(name)) continue;
-    try {
-      const read = files?.readDisk ? files.readDisk(name) : { text: Ed.Store.get(name), binary: false };
-      if (read && read.text !== null && !read.binary) items.push({ name, text: read.text, src, flags, max });
-    } catch (e) { if (!files) throw e; } // A descendant may be unreadable or may have vanished.
-  }
-  const total = items.length;
-  let count = 0;
+  const targets: (EdBuffer | string)[] = [...bufs];
+  const addNames = (names: string[]) => {
+    if (ctx.cancelled) return;
+    for (const f of names) {
+      const name = files ? files.resolve(f) : f;
+      if (!open.has(name)) targets.push(name);
+    }
+  };
+  if (files?.projectFiles) {
+    ctx.progress({ message: 'Indexing project files' });
+    await files.projectFiles(r, addNames, ctx.onCancel);
+  } else addNames(projectFiles(r));
+  ctx.throwIfCancelled();
+
+  const total = targets.length, hits: GrepMatch[] = [], running = new Set<GrepCancel>();
+  let count = 0, useWorkers = EdPool.ok, deadline = performance.now() + 8;
   const progress = () => ctx.progress({ count, total, message: `${count}/${total} files` });
+  // Remove queued native reads before cancelling the active visit, so it cannot hand off to one of ours.
+  const cancelReads = () => { for (const task of [...running].reverse()) task.cancel(); };
+  ctx.onCancel(cancelReads);
   progress();
-  if (EdPool.ok) {
-    const pending = EdPool.map<EdProjectGrepHit[]>('project-grep', items, {
-      buffersFor(it: EdProjectGrepItem) { const b = it.id === undefined ? undefined : byId.get(it.id); return b ? [b] : []; },
-      onProgress(n) { if (n === 1) { count++; progress(); } },
-    });
-    ctx.onCancel(() => pending.cancel?.({ hard: true }));
-    try {
-      const hits: EdProjectGrepHit[] = [];
-      for (const shard of await pending) {
-        for (const hit of shard) { hits.push(hit); if (hits.length === MAX_PROJECT_HITS) return hits; }
-      }
-      return hits;
-    } catch (e) {
-      ctx.throwIfCancelled();
-      count = 0;
-      progress();
-    }
-  }
-  const hits: EdProjectGrepHit[] = [];
-  let deadline = performance.now() + 8;
-  for (const it of items) {
-    if (performance.now() >= deadline) {
-      const turn = Promise.withResolvers<void>();
-      setTimeout(turn.resolve, 0);
-      await turn.promise;
-      deadline = performance.now() + 8;
-      progress();
-    }
+  const scan = async (target: EdBuffer | string): Promise<GrepMatch[]> => {
     ctx.throwIfCancelled();
-    const matched = grepLines(it.name, it.text ?? byId.get(it.id!)?.text ?? '', it.src, it.flags, Math.min(it.max, MAX_PROJECT_HITS - hits.length));
-    for (const hit of matched) hits.push(hit);
-    count++;
-    if (hits.length === MAX_PROJECT_HITS) break;
-  }
-  progress();
-  return hits;
+    const task = new GrepCancel();
+    running.add(task);
+    try {
+      const b = typeof target === 'string' ? null : target;
+      const name = typeof target === 'string' ? target : target.file || target.name;
+      let file: GrepFile | null = null;
+      if (!b) {
+        try { file = await readGrepFile(files, name, task.register); }
+        catch (e) { if (!files) throw e; } // Unreadable or vanished descendant.
+        ctx.throwIfCancelled();
+        if (file === null) return [];
+      }
+      if (b && !E.buffers.includes(b)) return [];
+      const text = file === null ? null : grepText(file);
+      let result: EdProjectGrepBatch | undefined;
+      if (useWorkers) {
+        const item: EdProjectGrepItem = b ? { name, id: b.id, src, flags, max } : { name, text: text!, src, flags, max };
+        const work = EdPool.run<EdProjectGrepBatch>('project-grep', item, { buffers: b ? [b] : undefined });
+        task.register(() => work.cancel?.({ hard: true }));
+        try { result = await work; }
+        catch (e) { ctx.throwIfCancelled(); useWorkers = false; }
+      }
+      ctx.throwIfCancelled();
+      if (!result) result = { version: b?.ver, hits: grepLines(name, text ?? b!.text, src, flags, max) };
+      if (!result.hits.length) return [];
+      const source: GrepSource = b ? { buffer: b, version: result.version! } : { revision: grepRevision(file!) };
+      return result.hits.map(hit => ({ ...hit, source }));
+    } finally {
+      running.delete(task);
+      count++; progress();
+    }
+  };
+  try {
+    // Queue only a few snapshots at once, retaining file order for the match picker.
+    for (let i = 0; i < total; i += GREP_IN_FLIGHT) {
+      if (performance.now() >= deadline) {
+        const turn = Promise.withResolvers<void>();
+        setTimeout(turn.resolve, 0);
+        await turn.promise;
+        deadline = performance.now() + 8;
+      }
+      const batch = await Promise.all(targets.slice(i, i + GREP_IN_FLIGHT).map(scan));
+      ctx.throwIfCancelled();
+      for (const matched of batch) {
+        for (const hit of matched) {
+          hits.push(hit);
+          if (hits.length === MAX_PROJECT_HITS) return hits;
+        }
+      }
+    }
+    return hits;
+  } finally { cancelReads(); }
 }
 /* A pattern is a JS regexp, case-insensitive unless it has a capital; one that does not parse is literal. */
 function patternOf(pat: string) {
@@ -501,6 +556,27 @@ function patternOf(pat: string) {
 }
 /* Quote paths so a colon in a file name cannot be mistaken for the line or text delimiter. */
 const quoteGrepField = (s: string) => JSON.stringify(s).replace(/[\u007f-\u009f\u2028\u2029]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
+function grepLiveBuffer(x: GrepMatch) {
+  if (!('buffer' in x.source)) return null;
+  const { buffer: b, version } = x.source;
+  return E.buffers.includes(b) && b.ver === version && (b.file || b.name) === x.name ? b : null;
+}
+const grepOpenFile = (name: string) => E.buffers.some(b => b.file === name);
+const grepStale = () => signal('user-error', 'Project match is stale; run project search again');
+function makeGrepBuffer(name: string, file: GrepFile, temporary = false) {
+  const b = Ed.getBufferCreate(Ed.getBuffer(name) ? L.call('generate-new-buffer-name', [name]) as string : name);
+  if (!temporary) b.file = name;
+  b.mode = Ed.modeFor(name);
+  if (typeof file === 'string') { b.text = file; b.modified = false; Ed.clearUndo(b); }
+  else Ed.installDiskFile(b, file);
+  return b;
+}
+function showGrepHit(b: EdBuffer, x: { line: number; col: number }, w = E.sel!) {
+  if (w.buffer !== b) Ed.setWindowBuffer(b, w);
+  b.pt = Math.min(b.rope.length, Ed.lineStartB(b, x.line) + x.col);
+  E.recenter = 'center';
+}
+
 CMD('project-find-regexp', async () => {
   const dir = projectDirectory(cur()), remote = H.remoteFiles;
   const at = dir && quoteGrepField(dir);
@@ -520,43 +596,81 @@ CMD('project-find-regexp', async () => {
   const job = Ed.jobs.start({ name: 'Project search', owner: dir, foreground: true }, ctx => grepAll(dir, pat, ctx));
   const results = await Ed.jobs.wait(job);
   if (!results.length) signal('user-error', `No matches for ${pat}`);
-  const byLabel = new Map<string, EdProjectGrepHit>();
+  const byLabel = new Map<string, GrepMatch>();
   for (const x of results) { const l = `${quoteGrepField(x.name)}:${x.line}: ${quoteGrepField(x.text).slice(1, -1)}`; byLabel.set(l, x); }
-  const labels = [...byLabel.keys()], files = host.files;
-  /* Live preview in the selected window; buffers opened for it are closed again unless chosen. */
-  const w = E.sel!, orig = { b: w.buffer, pt: w.buffer.pt, start: w.start }, opened = new Set<EdBuffer>();
-  const bufferFor = (name: string) => {
-    let b = E.buffers.find(x => x.file === name) || Ed.getBuffer(name);
-    if (!b) {
-      const disk = files?.readDisk?.(name);
-      b = Ed.getBufferCreate(name); b.text = disk?.text ?? Ed.Store.get(name) ?? ''; b.file = name; b.mode = Ed.modeFor(name);
-      if (disk) { const { encoding, bom, eol, binary } = disk; b.fileFormat = { encoding, bom, eol, binary }; b.readOnly = binary; }
-      b.modified = false; Ed.clearUndo(b); opened.add(b);
+  const labels = [...byLabel.keys()], files = host.files, frame = E.frame, owner = frame || E.implicit;
+  /* Only the currently selected preview may change this window. It never counts as a file visit. */
+  const w = E.sel!, orig = { b: w.buffer, pt: w.buffer.pt, start: w.start };
+  let temporary: EdBuffer | null = null, displayed = false, selected: GrepMatch | null = null, read: GrepCancel | null = null;
+  const currentWindow = () => owner.sel === w && (!frame || E.frames.includes(frame));
+  const clear = () => {
+    read?.cancel();
+    read = null;
+    if (displayed && currentWindow() && E.buffers.includes(orig.b)) {
+      Ed.setWindowBuffer(orig.b, w); orig.b.pt = orig.pt; w.start = orig.start;
     }
-    return b;
+    displayed = false;
+    if (temporary && E.buffers.includes(temporary)) L.call('kill-buffer', [temporary]);
+    temporary = null;
   };
-  const show = (x: EdProjectGrepHit) => { const b = bufferFor(x.name); if (w.buffer !== b) Ed.setWindowBuffer(b, w); b.pt = Math.min(b.rope.length, Ed.lineStartB(b, x.line) + x.col); E.recenter = 'center'; };
-  let picked: string | null = null;
+  const show = (b: EdBuffer, x: GrepMatch) => {
+    showGrepHit(b, x, w);
+    displayed = true;
+    Ed.scheduleRender();
+  };
+  const preview = (c: string | null) => {
+    const x = c ? byLabel.get(c) ?? null : null;
+    if (selected === x && (!x || !('buffer' in x.source) || grepLiveBuffer(x))) return;
+    clear();
+    selected = x;
+    if (!x || !currentWindow()) return;
+    if ('buffer' in x.source) {
+      const b = grepLiveBuffer(x);
+      if (b) show(b, x);
+      return;
+    }
+    if (grepOpenFile(x.name)) return;
+    const revision = x.source.revision, request = read = new GrepCancel();
+    void readGrepFile(files, x.name, request.register).then(file => {
+      if (read !== request) return;
+      read = null;
+      if (!owner.mini || !currentWindow() || file === null || grepRevision(file) !== revision || grepOpenFile(x.name)) return;
+      Ed.withFrame(owner, () => show(temporary = makeGrepBuffer(x.name, file, true), x));
+    }, () => { if (read === request) read = null; }).catch(error => Ed.withFrame(owner, () => Ed.reportError(error)));
+  };
+  let x: GrepMatch;
   try {
-    picked = await Ed.readMini('Match: ', '', () => labels, { kind: 'grep-match', require: true, keepOrder: true, onSelect: c => { const x = c && byLabel.get(c); if (x) show(x); } });
-  } finally {
-    const keep = picked ? bufferFor(byLabel.get(picked)!.name) : null;
-    if (!picked) { if (E.buffers.includes(orig.b)) { Ed.setWindowBuffer(orig.b, w); orig.b.pt = orig.pt; w.start = orig.start; } }
-    for (const b of opened) if (b !== keep) L.call('kill-buffer', [b]);
-    if (keep && opened.has(keep)) H.visited!(keep, keep.name, false);
+    const picked = await Ed.readMini('Match: ', '', () => labels, { kind: 'grep-match', require: true, keepOrder: true, onSelect: preview });
+    x = byLabel.get(picked)!;
+  } finally { Ed.withFrame(owner, clear); }
+  let b: EdBuffer;
+  if ('buffer' in x.source) b = grepLiveBuffer(x) ?? grepStale();
+  else {
+    const { revision } = x.source;
+    if (grepOpenFile(x.name)) return grepStale();
+    const load = Ed.jobs.start({ name: `Read match ${x.name}`, owner: dir, foreground: true, quiet: true }, async ctx => {
+      let file: GrepFile | null = null;
+      try { file = await readGrepFile(files, x.name, ctx.onCancel); }
+      catch (e) { ctx.throwIfCancelled(); }
+      if (file === null || grepRevision(file) !== revision) return grepStale();
+      return file;
+    });
+    const file = await Ed.jobs.wait(load);
+    if (grepOpenFile(x.name)) return grepStale();
+    b = makeGrepBuffer(x.name, file);
+    H.visited?.(b, b.name, false);
   }
-  const x = byLabel.get(picked)!;
-  return [x.name, x.line, x.col, orig.b, orig.pt];
-}, 'FILE LINE COL', 'Search the current project directory, or saved and open files. Pick a match and jump to it (SPC p g).', ([name, line, col, ob, opt]: SchemeValue[]) => {
+  return [x.name, x.line, x.col, orig.b, orig.pt, b, b.ver];
+}, 'FILE LINE COL', 'Search the current project directory, or saved and open files. Pick a match and jump to it (SPC p g).', ([name, line, col, ob, opt, target, version]: SchemeValue[]) => {
   const go = (b: EdBuffer | null | false) => {
     if (!b) return false;
-    Ed.setWindowBuffer(b);
-    b.pt = Math.min(b.rope.length, Ed.lineStartB(b, line as number) + (col as number)); E.recenter = 'center';
+    if (target && (!E.buffers.includes(b) || b.ver !== version || (b.file || b.name) !== name)) return grepStale();
+    if (ob instanceof Ed.Buffer && E.buffers.includes(ob)) EC.pushJump(ob, opt as number);
+    showGrepHit(b, { line: line as number, col: col as number });
     return false;
   };
-  if (ob instanceof Ed.Buffer && E.buffers.includes(ob)) EC.pushJump(ob, opt as number);
-  /* In served mode a file no buffer holds opens as a replica: Ed.visit gives a promise of it. */
-  const b = E.buffers.find(x => x.file === name) || Ed.getBuffer(name as string) || Ed.visit(name as string);
+  /* In served mode a direct call may need to open an unopened file as a replica. */
+  const b = target instanceof Ed.Buffer ? target : E.buffers.find(x => x.file === name) || Ed.getBuffer(name as string) || Ed.visit(name as string);
   return b instanceof Promise ? b.then(go) : go(b);
 });
 L.put(intern('project-find-regexp'), 'evil-jump', true);

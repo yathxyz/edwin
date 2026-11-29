@@ -9,6 +9,9 @@ type BrainRow = { id: string; kind: string; title: string; annotation: string };
 type Brain = { search(query?: string): Promise<readonly BrainRow[]>; preview(id: string): Promise<string>; open(id: string): Promise<Edwin>; today(): Promise<[]> };
 const globals = globalThis as typeof globalThis & { EdBrainPicker?: Brain };
 const { Ed, E, L, host, keys, type, eval: scheme } = await startEdwin({ workers: false });
+const { Rope } = globalThis as typeof globalThis & { Rope: new (text: string) => { toString(): string } };
+type GrepSnapshot = { rope: InstanceType<typeof Rope>; format: EdFileFormat; revision: string };
+type RegisterCancel = (cancel: () => void) => void;
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 const candidates = () => Ed.miniCandidates() as string[];
 afterEach(async () => { if (E.mini) await keys('C-g'); });
@@ -513,5 +516,118 @@ test('SSH candidates keep their paths, bypass local files, and drop a superseded
   } finally {
     listing.resolve([]); late.resolve('');
     Ed.host.files = files; Ed.hooks.remoteFiles = remote; L.set('project-root', root);
+  }
+});
+
+test('native project grep takes async inventory batches and cancels only its bounded read queue', { timeout: 5000 }, async () => {
+  const origin = show('async grep origin', 'unchanged'), { files } = Ed.host, root = L.get('project-root');
+  const dir = '/outside/async-grep', names = Array.from({ length: 12 }, (_, i) => `${dir}/file-${i}.txt`);
+  const inventoryStarted = Promise.withResolvers<string | null>(), inventoryDone = Promise.withResolvers<void>();
+  const firstRead = Promise.withResolvers<void>(), cancelled: string[] = [];
+  const reads = new Map<string, ReturnType<typeof Promise.withResolvers<GrepSnapshot | null>>>();
+  const unexpected = () => assert.fail('grep must not use synchronous native traversal or reads');
+  let job: EdJob<unknown> | undefined;
+  Ed.host.files = {
+    resolve: (name: string) => name,
+    list: unexpected, read: unexpected, readDisk: unexpected, truename: unexpected, tree: { names: unexpected },
+    async projectFiles(path: string | null, publish: (batch: string[], count: number) => void) {
+      inventoryStarted.resolve(path);
+      await inventoryDone.promise;
+      publish(names.slice(0, 5), 5); publish(names.slice(5), names.length);
+    },
+    readForVisit(name: string, register: RegisterCancel) {
+      const pending = Promise.withResolvers<GrepSnapshot | null>();
+      reads.set(name, pending);
+      register(() => { cancelled.push(name); pending.resolve(null); });
+      firstRead.resolve();
+      return pending.promise;
+    },
+  };
+  L.set('project-root', dir);
+  try {
+    await keys('SPC p g'); await type('async grep term'); Ed.feedKey('RET');
+    assert.equal(await inventoryStarted.promise, dir);
+    job = Ed.jobs.list().find((j: EdJob<unknown>) => j.name === 'Project search' && j.state === 'running');
+    assert.ok(job);
+    assert.equal(reads.size, 0);
+    inventoryDone.resolve();
+    await firstRead.promise; await flush();
+    assert.ok(reads.size <= 4);
+    assert.deepEqual([...reads.keys()], names.slice(0, reads.size));
+    await keys('C-g');
+    assert.equal(job.state, 'running', 'C-g detaches only the command wait');
+    assert.deepEqual(cancelled, []);
+    assert.equal(E.win, origin);
+    job.cancel();
+    await assert.rejects(job.promise, { kind: 'job-cancelled' });
+    await flush();
+    assert.deepEqual(cancelled, [...reads.keys()].reverse(), 'queued reads cancel before the active lane');
+    assert.ok(reads.size <= 4, 'no reads started after cancellation');
+    assert.equal(E.mini, null, 'detached work never opens a result picker');
+  } finally {
+    inventoryDone.resolve(); job?.cancel();
+    for (const p of reads.values()) p.resolve(null);
+    Ed.host.files = files; L.set('project-root', root);
+  }
+});
+
+test('native project grep previews decoded snapshots, drops old previews, and rejects a changed disk hit', { timeout: 5000 }, async () => {
+  const origin = show('async grep preview origin', 'origin text', 3), { files } = Ed.host, root = L.get('project-root');
+  const dir = '/outside/async-preview', first = `${dir}/first.txt`, second = `${dir}/second.txt`;
+  const slow = Promise.withResolvers<GrepSnapshot | null>(), slowStarted = Promise.withResolvers<void>();
+  const counts = new Map<string, number>(), visits: string[] = [];
+  const format = { encoding: 'utf-16le', bom: true, eol: 'crlf', binary: false } as const;
+  const snapshot = (name: string, revision = 'old'): GrepSnapshot => ({
+    rope: new Rope(`${name === first ? 'First' : 'Second'}\n${revision === 'old' ? '' : 'Inserted line\n'}café grep sample\n`), format, revision,
+  });
+  const visited = Ed.hooks.visited;
+  let cancelled = false;
+  const unexpected = () => assert.fail('native grep preview must not synchronously read or visit');
+  Ed.hooks.visited = (_b: Edwin, name: string) => { visits.push(name); };
+  Ed.host.files = {
+    resolve: (name: string) => name, list: unexpected, read: unexpected, readDisk: unexpected, truename: unexpected,
+    async projectFiles(_path: string | null, publish: (batch: string[], count: number) => void) { publish([first, second], 2); },
+    async readForVisit(name: string, register: RegisterCancel) {
+      const count = (counts.get(name) ?? 0) + 1; counts.set(name, count);
+      if (name === first && count === 2) {
+        register(() => { cancelled = true; });
+        slowStarted.resolve();
+        return slow.promise;
+      }
+      return snapshot(name, count > 2 ? 'new' : 'old');
+    },
+  };
+  L.set('project-root', dir);
+  try {
+    await keys('SPC p g'); await type('café grep'); await keys('RET'); await slowStarted.promise;
+    assert.match(E.mini.prompt, /^Match:/);
+    assert.deepEqual(candidates().map(c => c.split(':')[0]), [JSON.stringify(first), JSON.stringify(second)]);
+    assert.equal(E.win, origin, 'the pending async preview does not block the picker');
+    await keys('C-n'); await flush();
+    assert.equal(E.win.name, second);
+    assert.equal(E.win.pt, 'Second\n'.length);
+    assert.deepEqual(E.win.fileFormat, format);
+    assert.equal(cancelled, true);
+    slow.resolve(snapshot(first)); await flush();
+    assert.equal(E.win.name, second, 'a superseded read cannot install its preview');
+    await keys('RET');
+    assert.match(E.echo, /Project match is stale/);
+    assert.equal(E.win, origin);
+    assert.equal(origin.pt, 3);
+    assert.equal(Ed.getBuffer(first), null);
+    assert.equal(Ed.getBuffer(second), null);
+    assert.deepEqual(visits, []);
+    await keys('SPC p g'); await type('café grep'); await keys('RET');
+    await type('second.txt'); await keys('RET');
+    assert.equal(E.win.file, second, 'a new search can visit the new revision');
+    assert.equal(E.win.pt, 'Second\nInserted line\n'.length);
+    assert.deepEqual(E.win.fileFormat, format);
+    assert.deepEqual(visits, [second]);
+  } finally {
+    slow.resolve(null);
+    if (E.mini) await keys('C-g');
+    const b = Ed.getBuffer(second);
+    if (b) L.call('kill-buffer', [b]);
+    Ed.hooks.visited = visited; Ed.host.files = files; L.set('project-root', root);
   }
 });

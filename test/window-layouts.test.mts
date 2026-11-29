@@ -1,3 +1,4 @@
+/// <reference path="../src/project-grep.d.ts" />
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { startEdwin } from './headless.mts';
@@ -230,6 +231,68 @@ test('a file or grep minibuffer cannot switch tabs or replace its window tree', 
   assert.equal(E.current.name, 'prompt-grep-target.txt');
   await call('tab-next');
   assert.equal(E.current, b);
+});
+
+test('grep preview and jump use the actual buffer mirror version scanned by the worker', { timeout: 5000 }, async t => {
+  const { frame } = modelFrame();
+  const origin = Ed.getBufferCreate('grep mirror origin'), fresh = Ed.getBufferCreate('grep-fresh.txt'), stale = Ed.getBufferCreate('grep-stale.txt');
+  const project = '/grep-mirror-fixture', root = L.get('project-root');
+  fresh.file = `${project}/${fresh.name}`; stale.file = `${project}/${stale.name}`;
+  fresh.text = stale.text = 'Text before the worker takes its mirror\n';
+  origin.text = 'original point'; origin.pt = 4;
+  Ed.setWindowBuffer(origin);
+  ev('(evil-normal-state)');
+  L.set('project-root', project);
+
+  const pool = Reflect.get(globalThis, 'EdPool') as { run(name: string, item?: unknown, opts?: { buffers?: Edwin[] }): Promise<unknown> };
+  const originalRun = pool.run;
+  const ok = Object.getOwnPropertyDescriptor(pool, 'ok')!;
+  const bothQueued = Promise.withResolvers<void>();
+  const scans = new Map<string | number, {
+    item: EdProjectGrepItem; result: ReturnType<typeof Promise.withResolvers<EdProjectGrepBatch>>;
+  }>();
+  Object.defineProperty(pool, 'ok', { configurable: true, get: () => true });
+  pool.run = (name, item, opts) => {
+    if (name !== 'project-grep') return originalRun(name, item, opts);
+    const args = item as EdProjectGrepItem;
+    assert.equal(args.id, opts?.buffers?.[0].id);
+    const result = Promise.withResolvers<EdProjectGrepBatch>();
+    scans.set(args.id!, { item: args, result });
+    if (scans.size === 2) bothQueued.resolve();
+    return result.promise;
+  };
+  t.after(async () => {
+    for (const { result } of scans.values()) result.resolve({ hits: [] });
+    if (E.mini) await keys('C-g');
+    pool.run = originalRun; Object.defineProperty(pool, 'ok', ok);
+    L.set('project-root', root);
+    frame.destroy();
+    for (const b of [origin, fresh, stale]) call('kill-buffer', b);
+  });
+
+  await keys('SPC p g'); await type('mirror needle'); Ed.feedKey('RET');
+  await bothQueued.promise;
+  fresh.text = stale.text = 'line one\n  mirror needle\n';
+  for (const b of [fresh, stale]) {
+    const { item, result } = scans.get(b.id)!;
+    const text = b.text, version = b.ver;
+    const matches = EdProjectGrep.projectGrepJob(item, { buffer: () => text, version: () => version });
+    if (b === stale) b.text = 'shifted after the worker scan\n' + text;
+    result.resolve(matches);
+  }
+  await Ed.whenIdle();
+  assert.match(E.mini.prompt, /^Match:/);
+  await type('grep-stale');
+  assert.equal(E.win, origin, 'a result from an older mirror cannot preview');
+  await keys('C-u'); await type('grep-fresh');
+  assert.equal(E.win, fresh, 'the mirror may be newer than the buffer was at dispatch');
+  assert.equal(fresh.pt, 'line one\n  '.length);
+  fresh.text = 'shifted while the match picker was open\n' + fresh.text;
+  await keys('RET');
+  assert.match(E.echo, /Project match is stale/);
+  assert.equal(E.win, origin, 'accepting a stale result cannot jump');
+  assert.equal(origin.pt, 4);
+  assert.equal(origin.jumps.length, 0);
 });
 
 test('a layout prefers the dirty live local file after it was removed from disk', async t => {

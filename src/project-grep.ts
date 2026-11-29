@@ -15,10 +15,11 @@ function grepLines(name: string, text: string, src: string, flags: string, max: 
   }
   return out;
 }
-function projectGrepJob(args: EdProjectGrepItem, ctx: { buffer(id: string | number): unknown; progress(n: number): void }) {
-  const hits = grepLines(args.name, args.text ?? ctx.buffer(args.id!) as string, args.src, args.flags, args.max);
-  ctx.progress(1);
-  return hits;
+function projectGrepJob(args: EdProjectGrepItem, ctx: EdProjectGrepCtx): EdProjectGrepBatch {
+  const id = args.id;
+  const text = id === undefined ? args.text! : ctx.buffer(id);
+  const hits = grepLines(args.name, text, args.src, args.flags, args.max);
+  return { hits, version: id === undefined ? undefined : ctx.version(id) };
 }
 globalThis.EdProjectGrep = { grepLines, projectGrepJob };
 })();
