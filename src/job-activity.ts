@@ -3,6 +3,19 @@
 (function () {
 'use strict';
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
+// The standalone page owns its frame CSS; the console and embedded frames use FRAME_CSS.
+// Install activity styles once for both, with palette variable fallbacks for the standalone page.
+Ed.host.page.addStyle('edwin-job-activity-style', `
+:where(.edwin-frame, #frame) .win[data-job-cursor="busy"] { --ed-job-cursor-color: var(--ed-fn, var(--fn)); }
+:where(.edwin-frame, #frame) .win[data-job-cursor="writing"] { --ed-job-cursor-color: var(--ed-st, var(--st)); }
+:where(.edwin-frame, #frame):not(.unfocused) .win.selected[data-job-cursor] .text .cur:not(.ghost) {
+  --ed-cursor-paint: color-mix(in srgb, var(--ed-cursor, var(--cursor)), var(--ed-job-cursor-color) var(--ed-job-cursor-mix));
+}
+:where(.edwin-frame, #frame) .job-marks { position: absolute; overflow: hidden; pointer-events: none; }
+:where(.edwin-frame, #frame) .job-mark { position: absolute; color: var(--ed-fn, var(--fn)); background: var(--ed-bg, var(--bg)); line-height: 1.5; white-space: pre; }
+:where(.edwin-frame, #frame) .job-mark.at-cursor { font-size: 0.68em; transform: translateX(0.75em); border-radius: 2px; }
+:where(.edwin-frame, #frame) :is(.ml-job-owner, .ml-job-global) { color: var(--ed-fn, var(--fn)); font-weight: 600; }
+`);
 const REVEAL = 300, STEP = 125;
 const sets = new Map<string, readonly string[]>([
   ['ascii', ['|', '/', '-', '\\']],
@@ -117,14 +130,14 @@ function style(value: SchemeValue) {
 L.magic('job-spinner-style', () => L.intern(defaultStyle), value => {
   defaultStyle = style(value); refresh(false, true);
 }, 'Default named spinner frame set. Use set-job-spinner-style! for a particular job kind.');
-L.D('set-job-spinner-style!', 'kind style', 'Set the spinner frame set STYLE for KIND (work, network, ai or tangle); #f uses job-spinner-style.', ([k, s]) => {
+L.D('set-job-spinner-style!', 'kind style', 'Set the spinner frame set STYLE for KIND (work, network, ai or tangle); #f uses job-spinner-style.', ([k, s]: SchemeValue[]) => {
   const kind = name(k);
   if (!Object.hasOwn(kinds, kind)) L.signal('wrong-type-argument', 'Unknown job kind', k);
   if (s === false) kindStyle.delete(kind as EdJobKind); else kindStyle.set(kind as EdJobKind, style(s));
   refresh(false, true);
   return s;
 });
-L.D('define-spinner-frames!', 'name frames', 'Define a spinner frame set NAME. FRAMES is a string, list or vector of visible one-cell characters.', ([key, frames]) => {
+L.D('define-spinner-frames!', 'name frames', 'Define a spinner frame set NAME. FRAMES is a string, list or vector of visible one-cell characters.', ([key, frames]: SchemeValue[]) => {
   const n = name(key);
   const xs = typeof frames === 'string' ? [...frames] : Array.isArray(frames) ? frames : L.arr(frames);
   const glyphs = xs.map(x => typeof x === 'string' ? x : x instanceof L.Char ? L.chr(x) : null);
@@ -135,7 +148,7 @@ L.D('define-spinner-frames!', 'name frames', 'Define a spinner frame set NAME. F
   refresh(false, true);
   return L.intern(n);
 });
-L.D('set-animations!', 'enabled', 'Enable or disable job animation in every display. Reduced-motion preferences always take precedence.', ([value]) => {
+L.D('set-animations!', 'enabled', 'Enable or disable job animation in every display. Reduced-motion preferences always take precedence.', ([value]: SchemeValue[]) => {
   enabled = L.truthy(value); refresh(false, true); return enabled;
 });
 Ed.jobActivity = {

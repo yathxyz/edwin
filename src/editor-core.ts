@@ -582,12 +582,6 @@ const FRAME_CSS = `
 :root[data-evil-state="emacs"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--accent, #005e8b); --ed-cursor-fg: #ffffff; }
 :root[data-evil-state="visual"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--syn-variable, #884900); background: transparent; color: inherit !important; box-shadow: inset 0 0 0 1.5px var(--ed-cursor-paint); }
 :root[data-evil-state="replace"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--syn-comment, #a60000); }
-.edwin-frame .win[data-job-cursor="busy"] { --ed-job-cursor-color: var(--ed-fn); }
-.edwin-frame .win[data-job-cursor="writing"] { --ed-job-cursor-color: var(--ed-st); }
-.edwin-frame:not(.unfocused) .win.selected[data-job-cursor] .text .cur:not(.ghost) { --ed-cursor-paint: color-mix(in srgb, var(--ed-cursor), var(--ed-job-cursor-color) var(--ed-job-cursor-mix)); }
-.edwin-frame .job-marks { position: absolute; overflow: hidden; pointer-events: none; }
-.edwin-frame .job-mark { position: absolute; color: var(--ed-fn); background: var(--ed-bg); line-height: 1.5; white-space: pre; }
-.edwin-frame .job-mark.at-cursor { font-size: 0.68em; transform: translateX(0.75em); border-radius: 2px; }
 .edwin-frame .kw { color: var(--ed-kw); font-weight: 500; }
 .edwin-frame .fn { color: var(--ed-fn); font-weight: 500; }
 .edwin-frame .st { color: var(--ed-st); }
@@ -613,7 +607,6 @@ const FRAME_CSS = `
 .edwin-frame .ml-pos, .edwin-frame .ml-mode { color: var(--ed-dim); }
 .edwin-frame .ml-extra { color: var(--syn-comment, #a60000); font-weight: 500; }
 .edwin-frame .ml-sync { color: var(--syn-comment, #a60000); font-weight: 600; }
-.edwin-frame .ml-job-owner, .edwin-frame .ml-job-global { color: var(--ed-fn); font-weight: 600; }
 .edwin-frame .ml-cmd { margin-left: auto; color: var(--ed-fg); font-weight: 500; min-width: 6ch; text-align: right; }
 .edwin-frame .win:not(.selected) .modeline { background: var(--ed-ml-inactive); color: var(--ed-dim); }
 .edwin-frame .win:not(.selected) .ml-tag { opacity: 0.55; }

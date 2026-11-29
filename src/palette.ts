@@ -31,6 +31,32 @@ function storedProjectFiles(root: string | null, files: EdHostFiles | undefined)
   return names.filter(name => files ? files.resolve(name).startsWith(prefix) : prefix === '/' || name.startsWith(prefix));
 }
 
+/* Hosts without a file-inventory worker can still honor a project root outside CWD. */
+async function treeProjectFiles(root: string, files: EdHostFiles, ctx: EdJobContext, publish: (names: string[], count: number) => void) {
+  const tree = files.tree!, dirs = [files.resolve(root)];
+  let count = 0, deadline = performance.now() + 8;
+  for (let i = 0; i < dirs.length && count < PROJECT_LIMIT; i++) {
+    if (performance.now() >= deadline) {
+      const turn = Promise.withResolvers<void>();
+      setTimeout(turn.resolve, 0);
+      await turn.promise;
+      deadline = performance.now() + 8;
+    }
+    ctx.throwIfCancelled();
+    const parent = dirs[i].replace(/[/\\]?$/, '/'), names = tree.names(dirs[i]).sort(), batch: string[] = [];
+    for (const leaf of names) {
+      if (leaf.startsWith('.')) continue;
+      const path = parent + leaf, entry = tree.entry(path);
+      if (entry?.kind === 'dir' && dirs.length < PROJECT_LIMIT) dirs.push(path);
+      else if (entry?.kind === 'file' || (entry?.kind === 'link' && !entry.dir)) {
+        batch.push(files.label(path));
+        if (++count === PROJECT_LIMIT) break;
+      }
+    }
+    if (batch.length) publish(batch, count);
+  }
+}
+
 async function servedProjectFiles(root: string | null, ctx: EdJobContext, publish: (names: string[], count: number) => void) {
   const dirs = [root?.replace(/\/+$/, '') || (root ? '/' : null)];
   let count = 0;
@@ -308,6 +334,8 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
       publish(names, names.length);
     } else if (files?.projectFiles) {
       await files.projectFiles(root, publish, ctx.onCancel);
+    } else if (root && files?.tree) {
+      await treeProjectFiles(root, files, ctx, publish);
     } else {
       const saved = storedProjectFiles(root, files);
       publish(saved, saved.length);

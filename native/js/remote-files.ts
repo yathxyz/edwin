@@ -64,7 +64,7 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
   let stop: (() => void) | undefined, lastProgress = 0, chars = 0;
   const run = async () => {
     ctx.throwIfCancelled();
-    ctx.progress({ message: 'Connecting over SSH' });
+    ctx.progress({ message: input === null ? 'Connecting over SSH' : 'Sending over SSH' });
     for (let attempt = 0;; attempt++) {
       const id = crypto.randomUUID(), cmd = helper + quote(JSON.stringify([id, op, a.path, ...args]));
       const r = await globalThis.EdNativeHost.runSsh(a.dest, a.port, cmd, input, c.generation, text => {

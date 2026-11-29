@@ -4,7 +4,7 @@
 const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L;
 const { D, CMD, intern, signal } = L;
 const HISTORY_MS = 60_000, HISTORY_LIMIT = 32, OUTPUT_LIMIT = 64 << 10;
-const running = new Map<number, Job<unknown>>(), finished: Job<unknown>[] = [];
+const running = new Map<number, EdJob<unknown> & { workFinished?: Promise<void> }>(), finished: EdJob<unknown>[] = [];
 const listeners = new Set<() => void>(), cleaning = new Set<Promise<void>>();
 const mirrored = new Map<number, RemoteJob>();
 const announced = new WeakSet<object>();
@@ -236,13 +236,13 @@ const jobs: EdJobs = {
   },
   list() { prune(performance.now()); return [...running.values(), ...mirrored.values(), ...finished.slice().reverse()]; },
   subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-  wait(job) {
+  wait<T>(job: EdJob<T>) {
     const value = job.promise.catch(e => {
       if (job.state === 'cancelled') return L.quit(true);
       throw e;
     });
     if (job.state !== 'running') return value;
-    const { promise, resolve, reject } = Promise.withResolvers<Awaited<typeof value>>();
+    const { promise, resolve, reject } = Promise.withResolvers<T>();
     const quit = () => { waiters.delete(quit); reject(new L.SchemeError('quit', 'Quit', [])); };
     waiters.add(quit);
     if (Ed.takeQueuedQuit()) quit();
@@ -278,23 +278,24 @@ function schemeJob(x: SchemeValue): Job<SchemeValue> | RemoteJob {
   if (!(x instanceof Job) && !(x instanceof RemoteJob)) return signal('wrong-type-argument', 'expected a job', x);
   return x as Job<SchemeValue> | RemoteJob;
 }
-D('start-job', 'NAME THUNK [OWNER KIND]', 'Run THUNK in a Scheme worker. OWNER defaults to the current buffer; pass #f for the editor or a project root string. Report progress with thread-report: a fraction, a string or #(count total message).', ([name, fn, owner = E.current, kind = intern('work')]) => {
+D('start-job', 'NAME THUNK [OWNER KIND]', 'Run THUNK in a Scheme worker. OWNER defaults to the current buffer; pass #f for the editor or a project root string. Report progress with thread-report: a fraction, a string or #(count total message).', ([name, fn, owner = E.current, kind = intern('work')]: SchemeValue[]) => {
   const k = (kind as SchemeSym)?.name ?? String(kind);
   if (k !== 'work' && k !== 'network' && k !== 'ai' && k !== 'tangle') return signal('wrong-type-argument', 'expected a job kind', kind);
-  if (owner !== false && typeof owner !== 'string' && !(owner instanceof Ed.Buffer)) return signal('wrong-type-argument', 'expected a job owner', owner);
+  const buffer = owner instanceof Ed.Buffer ? owner as EdBuffer : null;
+  if (owner !== false && typeof owner !== 'string' && !buffer) return signal('wrong-type-argument', 'expected a job owner', owner);
   const thunk = L.S.proc(fn, 'start-job');
-  return jobs.start({ name: L.S.str(name), owner: owner === false ? null : owner, kind: k,
-    revision: owner instanceof Ed.Buffer ? owner.ver : undefined }, ctx => EdPool.runSchemeJob(thunk, ctx));
+  return jobs.start({ name: L.S.str(name), owner: typeof owner === 'string' ? owner : buffer, kind: k,
+    revision: buffer?.ver }, ctx => EdPool.runSchemeJob(thunk, ctx));
 });
-D('job?', 'OBJECT', 'Whether OBJECT is a background job.', ([x]) => x instanceof Job || x instanceof RemoteJob);
-D('job-id', 'JOB', 'JOB’s numeric identifier.', ([x]) => schemeJob(x).id);
-D('job-status', 'JOB', 'Running, done, failed or cancelled.', ([x]) => intern(schemeJob(x).state));
-D('job-cancel!', 'JOB', 'Cancel JOB, without waiting for its cleanup.', ([x]) => { schemeJob(x).cancel(); return L.UNSPEC; });
-D('job-wait', 'JOB', 'Wait for JOB’s result. C-g interrupts only this wait, not JOB.', ([x]) => jobs.wait(schemeJob(x)));
-D('job-result', 'JOB [DEFAULT]', 'JOB’s result if it finished, otherwise DEFAULT (#f). Never waits.', ([x, fallback = false]) => { const job = schemeJob(x); return job.state === 'done' ? job.result : fallback; });
-D('job-error', 'JOB', 'JOB’s error message or #f.', ([x]) => { const job = schemeJob(x); return job.state === 'failed' ? errorText(job.error) : false; });
-D('job-progress', 'JOB', 'JOB’s progress as #(fraction count total message), or #f; unknown fields are #f.', ([x]) => { const p = schemeJob(x).progress; return p ? [p.fraction ?? false, p.count ?? false, p.total ?? false, p.message ?? false] : false; });
-D('job-output', 'JOB', 'JOB’s captured output. On a connected frame this may fetch it from edwind.', ([x]) => {
+D('job?', 'OBJECT', 'Whether OBJECT is a background job.', ([x]: SchemeValue[]) => x instanceof Job || x instanceof RemoteJob);
+D('job-id', 'JOB', 'JOB’s numeric identifier.', ([x]: SchemeValue[]) => schemeJob(x).id);
+D('job-status', 'JOB', 'Running, done, failed or cancelled.', ([x]: SchemeValue[]) => intern(schemeJob(x).state));
+D('job-cancel!', 'JOB', 'Cancel JOB, without waiting for its cleanup.', ([x]: SchemeValue[]) => { schemeJob(x).cancel(); return L.UNSPEC; });
+D('job-wait', 'JOB', 'Wait for JOB’s result. C-g interrupts only this wait, not JOB.', ([x]: SchemeValue[]) => jobs.wait(schemeJob(x)));
+D('job-result', 'JOB [DEFAULT]', 'JOB’s result if it finished, otherwise DEFAULT (#f). Never waits.', ([x, fallback = false]: SchemeValue[]) => { const job = schemeJob(x); return job.state === 'done' ? job.result : fallback; });
+D('job-error', 'JOB', 'JOB’s error message or #f.', ([x]: SchemeValue[]) => { const job = schemeJob(x); return job.state === 'failed' ? errorText(job.error) : false; });
+D('job-progress', 'JOB', 'JOB’s progress as #(fraction count total message), or #f; unknown fields are #f.', ([x]: SchemeValue[]) => { const p = schemeJob(x).progress; return p ? [p.fraction ?? false, p.count ?? false, p.total ?? false, p.message ?? false] : false; });
+D('job-output', 'JOB', 'JOB’s captured output. On a connected frame this may fetch it from edwind.', ([x]: SchemeValue[]) => {
   const job = schemeJob(x); return job instanceof RemoteJob ? job.readOutput() : job.output;
 });
 D('background-jobs', '', 'List the active and recently finished editor jobs.', () => L.listOf([...jobs.list()]));

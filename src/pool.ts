@@ -1548,7 +1548,7 @@ function startFuture(what: SchemeValue, args: SchemeValue[], o: Record<string, S
   enqueue(job);
   return f;
 }
-function runSchemeJob(thunk: SchemeProcedure, ctx: EdJobContext) {
+function runSchemeJob(thunk: SchemeProcedure | SchemeParam, ctx: EdJobContext) {
   if (!isOk() || schemeOff()) throw mkErr('no-worker', 'Scheme workers are unavailable');
   const f = startFuture(thunk, [], {}, false, { onOutput: ctx.write, onProgress(x) {
     const v = safeDecode(x);

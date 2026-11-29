@@ -69,6 +69,6 @@ interface EdApi {
   takeQueuedQuit(): boolean;
 }
 interface EdPoolApi {
-  runSchemeJob(thunk: SchemeProcedure, ctx: EdJobContext): Promise<SchemeValue>;
+  runSchemeJob(thunk: SchemeProcedure | SchemeParam, ctx: EdJobContext): Promise<SchemeValue>;
   shutdown(): void;
 }

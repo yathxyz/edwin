@@ -983,7 +983,7 @@ fn background_jobs_show_progress_and_can_be_cancelled_from_the_jobs_buffer() {
     t.send_raw(b"Q");
     t.wait_for(from, b"Jobs ");
     let from = t.out.len();
-    t.keys("W\x03\x1bxlist-jobs\r");
+    t.keys("W\x07\x1bxlist-jobs\r");
     t.wait_for(from, b"Background probe");
     t.wait_for(from, b"running");
     t.wait_for(from, b"2/5 indexing-fixture");
