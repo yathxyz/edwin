@@ -220,10 +220,10 @@ background when `project-root` is remote or the current buffer visits a remote f
 directory. Highlighting an unopened SSH file reads up to 64 KiB; `RET` visits it normally.
 
 The individual pickers still work: `M-x` for commands, `SPC b b` for buffers, `SPC f r` for
-recent files, `SPC p f` for project files, `SPC p g` for project regexp hits with preview, and
-`SPC n r f` for Brain nodes. In candidate lists, type part of a name (`ff` can match
-`find-file`). Space-separated terms can appear in any order; matching characters are
-highlighted, and past picks get a recency and frequency boost. `SPC p g` still reads a
+recent files, `SPC p f` for background project-file search with live preview, `SPC p g` for
+project regexp hits with preview, and `SPC n r f` for Brain nodes. In candidate lists, type
+part of a name (`ff` can match `find-file`). Space-separated terms can appear in any order;
+matching characters are highlighted, and past picks get a recency and frequency boost. `SPC p g` still reads a
 regexp for searching file contents before offering the fuzzy hit picker.
 With `prescient-persist-mode` on, saved picks are merged across tabs sharing browser storage
 or desktop processes sharing a state directory, so one editor cannot erase another's counts.
@@ -303,7 +303,7 @@ or without a trailing slash. `C-x C-f` offers names from the remote directory. T
 local directory in that prompt, clear it or type a second `/` before `ssh:`. `SPC p g` searches the
 remote directory tree using Python regular expressions and the same automatic decoding as an SSH
 file visit. It searches saved text, skipping binary files and files larger than 64 MiB.
-`SPC p f` completes remote filenames.
+`SPC p f` fuzzy-finds files under the remote project root and previews the selection.
 Compile, shell commands, formatters, local version control and language servers do not run against SSH paths.
 
 Edwin uses the system OpenSSH client (`ssh.exe` on Windows) and the user's SSH config and agent.

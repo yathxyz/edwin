@@ -410,7 +410,8 @@ fn read_preview_handle(file: std::fs::File) -> Option<Vec<u8>> {
     if !metadata.is_file() {
         return None;
     }
-    let limit = PREVIEW_BYTES as u64;
+    // One byte of lookahead tells the caller whether the excerpt ends at EOF.
+    let limit = PREVIEW_BYTES as u64 + 1;
     let mut bytes = Vec::with_capacity(metadata.len().min(limit) as usize);
     file.take(limit).read_to_end(&mut bytes).ok()?;
     Some(bytes)
@@ -892,7 +893,9 @@ mod file_io_tests {
         bytes.push(0xff);
         std::fs::write(&path, &bytes).unwrap();
         let excerpt = read_preview(&path).unwrap();
-        assert_eq!(excerpt, &bytes[..PREVIEW_BYTES]);
+        assert_eq!(excerpt, &bytes[..=PREVIEW_BYTES]);
+        std::fs::write(&path, &bytes[..PREVIEW_BYTES]).unwrap();
+        assert_eq!(read_preview(&path).as_deref(), Some(&bytes[..PREVIEW_BYTES]));
         std::fs::write(&path, b"text\xff\xe2").unwrap();
         assert_eq!(read_preview(&path).as_deref(), Some(&b"text\xff\xe2"[..]));
         std::fs::write(&path, b"").unwrap();

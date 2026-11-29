@@ -411,14 +411,6 @@ function projectFiles(dir: string | null) {
   }
   return found;
 }
-CMD('project-find-file', async () => {
-  const r = projectDirectory(cur());
-  if (H.remoteFiles?.isPath(r)) return [await H.readFileName!('Find remote project file: ', r)];
-  const names = r ? projectFiles(r) : H.recentFiles!();
-  return [await Ed.readMini(`Find file${r ? ' in ' + displayPath(r) : ''}: `, '', () => names, {
-    kind: 'file', require: true, label: displayPath, annotate: Ed.annotateFile, listOrder: true,
-  })];
-}, 'FILE', 'Visit a local or SSH project file (SPC p f).', ([f]: SchemeValue[]) => L.call('find-file', [str(f), true]));
 function folders() {
   const out = new Set<string>();
   for (const f of Ed.Store.list()) { const k = f.indexOf('/'); if (k > 0) out.add(f.slice(0, k + 1)); }
