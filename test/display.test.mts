@@ -736,7 +736,7 @@ test('PALETTE is index.html\'s palette, light and dark', () => {
   assert.deepEqual(D.PALETTE.dark, tokens(':root:not([data-theme="light"]) {'), 'the dark scheme of prefers-color-scheme');
 });
 
-test('FACES mirror the page\'s stylesheets: index.html, markdown-mode and Org', () => {
+test('FACES mirror the page and mode stylesheets, including side-by-side diff', () => {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const at = html.indexOf('\n<style>'), style = html.slice(at, html.indexOf('</style>', at));   // the page's own sheet, after the skeleton's
   /* index.html selectors and the face each one is */
@@ -759,6 +759,11 @@ test('FACES mirror the page\'s stylesheets: index.html, markdown-mode and Org', 
   for (const id of ['markdown-css', 'org-css', 'dired-css', 'brain-css']) {
     assert.ok(sheets[id], id + ' was registered');
     for (const [sel, sp] of rules(sheets[id])) { const m = /^\.text \.([\w-]+)$/.exec(sel); if (m) add(m[1], sp); }
+  }
+  assert.ok(sheets['edwin-side-diff'], 'diff stylesheet was registered');
+  for (const [sel, sp] of rules(sheets['edwin-side-diff'])) {
+    const m = /\.text\.diff-pane .*?\.(diff-[\w-]+)/.exec(sel);
+    if (m) add(m[1], sp);
   }
   /* Faces with no rule of their own on the page: the default and area faces, the popup's background, the bullets
      (drawn by ::after), the sync field (FRAME_CSS only). */

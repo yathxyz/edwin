@@ -475,11 +475,11 @@ for (const [key, suffix] of [['] c', 'next-change'], ['[ c', 'previous-change']]
 Ed.host.page.addStyle('edwin-side-diff', `
 .edwin-frame .text.diff-pane { overflow-wrap: normal; }
 .edwin-frame .text.diff-pane .ln { min-height: 1.5em; }
-.edwin-frame .win .text.diff-pane .ln.diff-add { background: color-mix(in srgb, #489551 25%, var(--ed-bg)); }
-.edwin-frame .win .text.diff-pane .ln.diff-remove { background: color-mix(in srgb, #c95155 25%, var(--ed-bg)); }
-.edwin-frame .win .text.diff-pane .ln.diff-change { background: color-mix(in srgb, #a67b23 25%, var(--ed-bg)); }
-.edwin-frame .win .text.diff-pane .ln.diff-gap { background: color-mix(in srgb, #888888 18%, var(--ed-bg)); color: var(--ed-dim); }
-.edwin-frame .text.diff-pane .diff-word:not(.rg):not(.cur) { background: color-mix(in srgb, #b58019 50%, var(--ed-bg)); }
+.edwin-frame .win .text.diff-pane .ln.diff-add { background: rgb(72 149 81 / 0.25); }
+.edwin-frame .win .text.diff-pane .ln.diff-remove { background: rgb(201 81 85 / 0.25); }
+.edwin-frame .win .text.diff-pane .ln.diff-change { background: rgb(166 123 35 / 0.25); }
+.edwin-frame .win .text.diff-pane .ln.diff-gap { background: rgb(136 136 136 / 0.18); color: var(--dim, #888888); }
+.edwin-frame .text.diff-pane .diff-word:not(.rg):not(.cur) { background: rgb(181 128 25 / 0.5); }
 .edwin-frame .win:has(.diff-pane) .modeline { flex-wrap: nowrap; overflow: hidden; }
 `);
 globalThis.EdSideDiff = { open, openFiles, prepare, viewport, scroll, active: w => !!pane(w),

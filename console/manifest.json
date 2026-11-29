@@ -30,7 +30,11 @@
   "src/history-view.js",
   "src/window-tabs.js",
   "src/window-layouts.js",
-  "src/display.js"
+  "src/display.js",
+  "src/side-diff-algorithm.js",
+  "src/side-diff-alignment.js",
+  "src/side-diff.js",
+  "src/side-diff-vc.js"
  ],
  "scm": [
   "scm/emacs.scm",

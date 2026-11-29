@@ -87,9 +87,9 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
 const TAG_BG = 'rgb(127 127 127 / 0.12)', BLOCK_BG = 'rgb(127 127 127 / 0.08)';
 const FACES: Record<string, DispFaceSpec> = {
   default: { fg: 'fg', bg: 'bg', p: 0 }, cl: { bg: 'hl', p: 0 },
-  'diff-add': { bg: '#489551', a: 0.25, p: 0.5 }, 'diff-remove': { bg: '#c95155', a: 0.25, p: 0.5 },
-  'diff-change': { bg: '#a67b23', a: 0.25, p: 0.5 }, 'diff-gap': { fg: 'dim', bg: '#888888', a: 0.18, p: 0.5 },
-  'diff-word': { bg: '#b58019', a: 0.5, p: 2 },
+  'diff-add': { bg: 'rgb(72 149 81 / 0.25)', p: 0.5 }, 'diff-remove': { bg: 'rgb(201 81 85 / 0.25)', p: 0.5 },
+  'diff-change': { bg: 'rgb(166 123 35 / 0.25)', p: 0.5 }, 'diff-gap': { fg: ['dim', '#888888'], bg: 'rgb(136 136 136 / 0.18)', p: 0.5 },
+  'diff-word': { bg: 'rgb(181 128 25 / 0.5)', p: 2 },
   kw: { fg: 'kw', w: 500 }, fn: { fg: 'fn', w: 500 }, st: { fg: 'st' }, dc: { fg: 'dc', i: 1 }, cm: { fg: 'cm', i: 1 },
   co: { fg: 'co' }, nu: { fg: 'co' }, qu: { fg: 'co' }, pa: { fg: 'pa' },
   'pa.d0': { fg: 'rb0', p: 2 }, 'pa.d1': { fg: 'rb1', p: 2 }, 'pa.d2': { fg: 'rb2', p: 2 }, 'pa.d3': { fg: 'rb3', p: 2 }, 'pa.d4': { fg: 'rb4', p: 2 }, 'pa.d5': { fg: 'rb5', p: 2 },
