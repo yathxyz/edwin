@@ -3,23 +3,22 @@
 // Runs each benchmark on src/scheme.ts with the shadow stack compiled in and compiled out
 // (globalThis.SCHEME_SHADOW_STACK = false at load), in generator mode (globalThis.SCHEME_MODE = 'gen',
 // edwind's evaluator, R4.38), and, for information, on the evaluator before the shadow stack (the
-// newest commit whose scheme.js has none). Every evaluator is loaded into its own contexts; the runs
-// are interleaved and the best is kept. Prints a table and exits 1 when the shadow stack costs more
-// than 10% or generator mode more than 3x direct mode (geometric means over the benchmarks).
+// newest commit whose scheme.js has none). Every evaluator is loaded into its own contexts.
+// Prints a table and exits 1 when the shadow stack costs more than 10% or generator mode
+// more than 3x direct mode (geometric means of median paired CPU-time ratios).
 import { stripTypeScriptTypes } from 'node:module';
 import { execFileSync } from 'node:child_process';
-import { performance } from 'node:perf_hooks';
 import v8 from 'node:v8';
 import vm from 'node:vm';
 import { ROOT, SCHEME_SOURCE, loadSchemeIn } from './scheme-load.mts';
 import type { Scheme, SchemeValue } from './scheme-load.mts';
 
 /* An evaluator to time: how to load it, and its loaded instances. */
-interface Variant { name: string; load: () => Scheme; instances?: Scheme[] }
-interface Run { vi: number; thunk: () => SchemeValue }
-interface Row { name: string; best: number[]; info: boolean }
+interface Variant { name: string; load: () => Scheme }
+interface Row { name: string; times: number[]; shadow: number; gen: number; original?: number; info: boolean }
 
-const REPS = Number(process.argv[2]) || 7;
+const REPS = Number(process.argv[2] ?? 9);
+if (!Number.isSafeInteger(REPS) || REPS < 1) throw new Error('repetitions must be a positive integer');
 const LIMIT = 0.10;
 const GEN_LIMIT = 3.0;
 
@@ -63,9 +62,9 @@ function baselineSource(): { src: string; commit: string } | null {
   return null;
 }
 
-// Each variant is loaded INSTANCES times (identical code in two contexts can differ by a few percent
-// once compiled), and a variant's time is the best over its instances and the repetitions; a full
-// collection runs before every timed run.
+// Identical code in two contexts can differ by a few percent once compiled.
+// Collect before each timed evaluation, and measure just the evaluator thread: build-host
+// descheduling and CPU used by other Node threads are not overhead of the evaluator.
 v8.setFlagsFromString('--expose-gc');
 const gc = vm.runInNewContext('gc') as () => void;
 const INSTANCES = 2;
@@ -77,44 +76,69 @@ const variants: Variant[] = [
   { name: 'generator mode', load: () => loadSchemeIn(current, { SCHEME_MODE: 'gen' }) },
 ];
 if (base) variants.push({ name: `original ${base.commit}`, load: () => loadSchemeIn(base.src) });
-for (const v of variants) v.instances = Array.from({ length: INSTANCES }, v.load);
-if (variants[0].instances![0].shadowStack !== true || variants[1].instances![0].shadowStack !== false) throw new Error('could not load the evaluator with the shadow stack in and out');
-if (variants[2].instances![0].mode !== 'gen') throw new Error('could not load the evaluator in generator mode');
+const instances = variants.map(v => Array.from({ length: INSTANCES }, v.load));
+if (instances[0][0].shadowStack !== true || instances[1][0].shadowStack !== false) throw new Error('could not load the evaluator with the shadow stack in and out');
+if (instances[2][0].mode !== 'gen') throw new Error('could not load the evaluator in generator mode');
+
+function median(xs: number[]): number {
+  xs.sort((a, b) => a - b);
+  return (xs[Math.floor((xs.length - 1) / 2)] + xs[Math.floor(xs.length / 2)]) / 2;
+}
 
 const rows: Row[] = [];
 for (const [name, setup, expr] of [...BENCHES, ['fib 25 inside guard', '', '(guard (e (#t #f)) (fib 25))'] as const]) {
-  const runs: Run[] = [];
-  for (const [vi, v] of variants.entries()) for (const S of v.instances!) {
+  const groups = Array.from({ length: INSTANCES }, (_, i) => instances.map(ss => {
+    const S = ss[i];
     if (setup) S.evalString(setup);
     const form = S.readAll(expr)[0];
-    runs.push({ vi, thunk: () => { S.watchdog.reset(); return S.evalForm(form); } });
-  }
-  const results = runs.map(r => v2s(r.thunk()));
+    return () => { S.watchdog.reset(); return S.evalForm(form); };
+  }));
+  const runs = groups.flat();
+  const results = runs.map(run => v2s(run()));
   if (new Set(results).size !== 1) throw new Error(`${name}: the evaluators disagree: ${results.join(' / ')}`);
-  for (const r of runs) { r.thunk(); r.thunk(); }
-  const best = variants.map(() => Infinity);
+  for (const run of runs) { run(); run(); }
+  const samples = variants.map(() => [] as number[]);
+  const shadow: number[] = [], gen: number[] = [], original: number[] = [];
   for (let rep = 0; rep < REPS; rep++) {
-    for (const r of runs) { gc(); const t0 = performance.now(); r.thunk(); best[r.vi] = Math.min(best[r.vi], performance.now() - t0); }
+    for (const [i, group] of groups.entries()) {
+      const times: number[] = [];
+      // Take one paired sample before moving on to another context. Rotate the leading
+      // variant so a change in CPU speed or cache state does not always favor the same one.
+      for (let j = 0; j < group.length; j++) {
+        const vi = (rep * INSTANCES + i + j) % group.length;
+        gc();
+        const start = process.threadCpuUsage();
+        group[vi]();
+        const cpu = process.threadCpuUsage(start);
+        times[vi] = cpu.user + cpu.system;
+        samples[vi].push(times[vi]);
+      }
+      shadow.push(times[0] / times[1]);
+      gen.push(times[2] / times[0]);
+      if (base) original.push(times[0] / times[3]);
+    }
   }
-  rows.push({ name, best, info: name.includes('guard') });
+  rows.push({
+    name, times: samples.map(xs => median(xs) / 1_000), shadow: median(shadow), gen: median(gen),
+    original: base ? median(original) : undefined, info: name.includes('guard'),
+  });
 }
 function v2s(x: SchemeValue): string { return typeof x === 'bigint' ? x.toString() : String(x); }
 
-const pct = (a: number, b: number): string => ((a / b - 1) * 100).toFixed(1).padStart(6) + '%';
+const pct = (ratio: number): string => ((ratio - 1) * 100).toFixed(1).padStart(6) + '%';
 const head = ['benchmark'.padEnd(22), ...variants.map(v => v.name.padStart(18)), 'shadow cost'.padStart(12), 'gen / direct'.padStart(12), base ? 'vs original'.padStart(12) : ''];
 /* The stack the run had (nix/checks.nix runs the bench with --stack-size, as the deep recursions need it). */
 const stack = [...process.execArgv, ...(process.env.NODE_OPTIONS || '').split(/\s+/)].filter(f => /^--stack[-_]size\b/.test(f)).pop();
-console.log(`node ${process.version}, ${stack || 'the default --stack-size'}, best of ${REPS} runs`);
+console.log(`node ${process.version}, ${stack || 'the default --stack-size'}, median of ${REPS * INSTANCES} paired evaluator CPU-time samples`);
 console.log(head.join(' '));
 const ratios: number[] = [], genRatios: number[] = [];
 for (const r of rows) {
-  const cost = r.best[0] / r.best[1], genCost = r.best[2] / r.best[0];
-  if (!r.info) { ratios.push(cost); genRatios.push(genCost); }
-  console.log([r.name.padEnd(22), ...r.best.map(t => (t.toFixed(2) + ' ms').padStart(18)), pct(r.best[0], r.best[1]).padStart(12), (genCost.toFixed(2) + 'x').padStart(12), base ? pct(r.best[0], r.best[3]).padStart(12) : ''].join(' ') + (r.info ? '   (handler installed: informational)' : ''));
+  if (!r.info) { ratios.push(r.shadow); genRatios.push(r.gen); }
+  console.log([r.name.padEnd(22), ...r.times.map(t => (t.toFixed(2) + ' ms').padStart(18)), pct(r.shadow).padStart(12), (r.gen.toFixed(2) + 'x').padStart(12), r.original === undefined ? '' : pct(r.original).padStart(12)].join(' ') + (r.info ? '   (handler installed: informational)' : ''));
 }
 const geomean = (xs: number[]): number => Math.exp(xs.reduce((s, x) => s + Math.log(x), 0) / xs.length);
 const geo = geomean(ratios), geoGen = geomean(genRatios);
-console.log(`\nshadow stack overhead (geometric mean of ${ratios.length} benchmarks, best of ${REPS} runs x ${INSTANCES} instances): ${((geo - 1) * 100).toFixed(1)}%  (limit ${LIMIT * 100}%)`);
+console.log(`\nshadow stack overhead (geometric mean of ${ratios.length} benchmarks): ${((geo - 1) * 100).toFixed(1)}%  (limit ${LIMIT * 100}%)`);
 console.log(`generator mode / direct mode (geometric mean): ${geoGen.toFixed(2)}x  (limit ${GEN_LIMIT}x)`);
 let failed = false;
 if (geo - 1 > LIMIT) { console.log('FAIL: the shadow stack costs more than the limit'); failed = true; }
