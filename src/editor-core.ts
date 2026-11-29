@@ -614,7 +614,7 @@ const FRAME_CSS = `
 .edwin-frame .split.h { flex-direction: row; }
 .edwin-frame .split > * { flex: 1; min-height: 0; min-width: 0; }
 .edwin-frame .split.h > * + * { border-left: 1px solid var(--ed-rule); }
-.edwin-frame .win { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.edwin-frame .win { display: flex; flex-direction: column; min-height: 0; min-width: 0; position: relative; }
 .edwin-frame .text { flex: 1; min-height: 0; overflow: hidden; position: relative; margin: 0; padding: 6px 10px 6px 12px; font-size: var(--text-size, 14px); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 8; cursor: text; user-select: none; -webkit-user-select: none; }
 .edwin-frame .text.nowrap { white-space: pre; overflow-x: auto; overflow-wrap: normal; }
 .edwin-frame .text.nowrap .ln { width: max-content; min-width: 100%; }
@@ -635,14 +635,14 @@ const FRAME_CSS = `
 .edwin-frame .pm { background: var(--ed-paren); }
 .edwin-frame .px { background: var(--ed-mismatch); }
 .edwin-frame .text .cursor-secondary { display: inline; background: var(--cursor-secondary, var(--accent-soft, #d5c0e4)); box-shadow: inset 0 0 0 1px currentColor; }
-.edwin-frame .cur { background: var(--ed-cursor); color: var(--ed-cursor-fg) !important; border-radius: 1px; }
-.edwin-frame .cur.bar { background: transparent; color: inherit !important; box-shadow: inset 2px 0 0 var(--ed-cursor); border-radius: 0; }
-.edwin-frame .cur.hbar { background: transparent; color: inherit !important; box-shadow: inset 0 -3px 0 var(--ed-cursor); border-radius: 0; }
-.edwin-frame .cur.half { background: linear-gradient(transparent 55%, var(--ed-cursor) 55%); color: inherit !important; }
-.edwin-frame .cur.ghost, .edwin-frame.unfocused .text .cur { background: transparent; color: inherit !important; box-shadow: inset 0 0 0 1.5px var(--ed-cursor); }
+.edwin-frame .cur { --ed-cursor-paint: var(--ed-cursor); background: var(--ed-cursor-paint); color: var(--ed-cursor-fg) !important; border-radius: 1px; }
+.edwin-frame .cur.bar { background: transparent; color: inherit !important; box-shadow: inset 2px 0 0 var(--ed-cursor-paint); border-radius: 0; }
+.edwin-frame .cur.hbar { background: transparent; color: inherit !important; box-shadow: inset 0 -3px 0 var(--ed-cursor-paint); border-radius: 0; }
+.edwin-frame .cur.half { background: linear-gradient(transparent 55%, var(--ed-cursor-paint) 55%); color: inherit !important; }
+.edwin-frame .cur.ghost, .edwin-frame.unfocused .text .cur { background: transparent; color: inherit !important; box-shadow: inset 0 0 0 1.5px var(--ed-cursor-paint); }
 :root[data-evil-state="insert"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--syn-type, #006800); }
 :root[data-evil-state="emacs"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--accent, #005e8b); --ed-cursor-fg: #ffffff; }
-:root[data-evil-state="visual"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--syn-variable, #884900); background: transparent; color: inherit !important; box-shadow: inset 0 0 0 1.5px var(--ed-cursor); }
+:root[data-evil-state="visual"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--syn-variable, #884900); background: transparent; color: inherit !important; box-shadow: inset 0 0 0 1.5px var(--ed-cursor-paint); }
 :root[data-evil-state="replace"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--syn-comment, #a60000); }
 .edwin-frame .kw { color: var(--ed-kw); font-weight: 500; }
 .edwin-frame .fn { color: var(--ed-fn); font-weight: 500; }
@@ -1081,22 +1081,27 @@ function resetLocalText(b: EdBuffer, rope: Rope) {
   hooks.edited?.(b, null);
   scheduleRender();
 }
-function installDiskFile(b: EdBuffer, { text, encoding, bom, eol, binary }: EdDecodedFile) {
-  const format = { encoding, bom, eol, binary };
+function installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot) {
+  const format = 'rope' in file ? file.format : { encoding: file.encoding, bom: file.bom, eol: file.eol, binary: file.binary };
   b.readOnly = format.binary || (b.readOnly && !b.fileFormat?.binary);
   if (format.binary) b.mode = 'fundamental-mode';
   else if (b.fileFormat?.binary && b.file) b.mode = modeFor(b.file);
   b.fileFormat = format;
-  resetLocalText(b, new globalThis.Rope(text));
+  resetLocalText(b, 'rope' in file ? file.rope : new globalThis.Rope(file.text));
   markSaved(b);
 }
 const fileNotice = (b: EdBuffer) => b.fileFormat?.binary ? 'Binary file opened read-only (byte view)' : null;
 /* Redisplay in the next frame, once for any number of changes. */
-let renderQueued = false;
-function scheduleRender() {
+let renderQueued = false, renderEverything = false;
+function scheduleRender() { renderEverything = true; scheduleJobRender(); }
+function scheduleJobRender() {
   if (renderQueued || !E.frames.length) return;
   renderQueued = true;
-  host.nextFrame(() => { renderQueued = false; frameRender(); });
+  host.nextFrame(() => {
+    renderQueued = false;
+    const full = renderEverything; renderEverything = false;
+    if (full) frameRender(); else renderJobFrames();
+  });
 }
 /* The span changed since version OLD: { pre, suf } lengths of the untouched prefix and suffix, or null
    when the log no longer reaches back that far. */
@@ -2207,6 +2212,7 @@ const QUIET = L.QUIET;
 function quietQuit(): never { L.quit(true); }
 function reportError(e: unknown) {
   if (L.isQuit(e)) { if (!L.isQuietQuit(e)) { E.echo = 'Quit'; ding(); } return; }
+  if (globalThis.Ed.jobs?.reported(e)) return;
   message(errorText(e)); ding();
 }
 
@@ -2222,6 +2228,12 @@ function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
 function feedKey(k: string) {
   queue.push({ k, real: true }); wakeUp();
   if (k === 'C-g') hooks.interruptEvaluation?.();
+}
+function takeQueuedQuit() {
+  const at = queue.findIndex(key => key.real && key.k === 'C-g');
+  if (at < 0) return false;
+  queue.splice(at, 1);
+  return true;
 }
 function feedClipboardCommand(command: EdQueuedClipboardCommand) {
   queue.push({ k: `<cmd:${command.name}>`, real: true, clipboard: command }); wakeUp();
@@ -3332,7 +3344,7 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
   let secondaryPoints: number[] | undefined;
   if (o.cursors) for (const c of o.cursors) if (c.pt !== pt && c.pt >= from && c.pt <= to) (secondaryPoints ??= []).push(c.pt);
   secondaryPoints?.sort((a, z) => a - z);
-  const showPhantom = o.phantom || pt === n || n === 0 || secondaryPoints?.at(-1) === n;
+  const showPhantom = o.phantom || pt === n || n === 0 || secondaryPoints?.at(-1) === n || o.showJobEnd;
   const out: EcRendered = [];
   const wantRuns = !!o.runs, wantHtml = o.html !== false || !wantRuns;
   let R: EdRun[] | null = null;
@@ -3609,7 +3621,7 @@ function ensureWindowDom(view = E.root!) {
         node.el = doc.createElement('div'); node.el.className = 'win'; node.el.dataset.wid = node.id as unknown as string;
         node.view = doc.createElement('div'); node.view.className = 'text'; node.view.setAttribute('role', 'textbox'); node.view.setAttribute('aria-multiline', 'true');
         node.ml = doc.createElement('div'); node.ml.className = 'modeline';
-        node.ml.innerHTML = '<span class="ml-tag" hidden></span><span class="ml-state"></span><span class="ml-name"></span><span class="ml-pos"></span><span class="ml-mode"></span><span class="ml-extra"></span><span class="ml-sync"></span><span class="ml-cmd"></span>';
+        node.ml.innerHTML = '<span class="ml-tag" hidden></span><span class="ml-state"></span><span class="ml-name"></span><span class="ml-pos"></span><span class="ml-mode"></span><span class="ml-extra"></span><span class="ml-sync"></span><span class="ml-job-owner" hidden></span><span class="ml-job-global" hidden></span><span class="ml-cmd"></span>';
         node.el.appendChild(node.view); node.el.appendChild(node.ml);
         (node.view as EcView)._win = node;
         if (!node.previewOnly) hooks.wireWindow?.(node);
@@ -3819,7 +3831,7 @@ function renderWindow(f: EdFrame, w: EdWindow) {
   view._lines = lines;
   /* The modeline fields are set only when they change: a DOM write dirties the layout even when
      the text is the same. */
-  const ml = modelineFields(w, st, ptLine), mq = (w._mq || (w._mq = {})) as Record<string, EcTextEl>, q = (c: string) => mq[c] || (mq[c] = w.ml!.querySelector<EcTextEl>('.' + c)!);
+  const ml = modelineFields(w, st, ptLine), q = (c: string) => modelineElement(w, c);
   const tag = q('ml-tag');
   if (ml.tag) { putText(tag, ml.tag); if (tag._st !== ml.state) { tag.dataset.state = ml.state; tag._st = ml.state; } }
   if (tag._hid !== !ml.tag) { tag.hidden = !ml.tag; tag._hid = !ml.tag; }
@@ -3829,10 +3841,81 @@ function renderWindow(f: EdFrame, w: EdWindow) {
   putText(q('ml-mode'), ml.mode);
   putText(q('ml-extra'), ml.extra);
   putText(q('ml-sync'), ml.sync);
+  renderJobActivity(w);
   putText(q('ml-cmd'), ml.cmd);
   return look;
 }
+function modelineElement(w: EdWindow, c: string) {
+  const mq = (w._mq || (w._mq = {})) as Record<string, EcTextEl>;
+  return mq[c] || (mq[c] = w.ml!.querySelector<EcTextEl>('.' + c)!);
+}
 function putText(el: EcTextEl, s: string) { if (el._t !== s) { el.textContent = s; el._t = s; } }
+const jobMarks = new WeakMap<EdWindow, { layer: HTMLElement; marks: EcTextEl[] }>();
+const paintedJobActivity = new WeakSet<EdWindow>();
+function renderJobActivity(w: EdWindow) {
+  const visuals = Ed.jobActivity;
+  if (!visuals?.visible && !paintedJobActivity.has(w)) return;
+  const f = FS() as EdFrame, activity = visuals?.visible ? visuals.forWindow(f, w) : undefined;
+  if (activity && (activity.owner || activity.global || activity.cursor || activity.placeholders.length)) paintedJobActivity.add(w);
+  else if (!paintedJobActivity.delete(w)) return;
+  const owner = modelineElement(w, 'ml-job-owner'), global = modelineElement(w, 'ml-job-global');
+  for (const [el, field, prefix] of [[owner, activity?.owner, ''], [global, activity?.global, `Jobs ${activity?.global?.count} `]] as const) {
+    if (el.hidden !== !field) el.hidden = !field;
+    if (field) { putText(el, prefix + field.text); if (el.title !== field.title) el.title = field.title; }
+  }
+  const pane = w.el!, view = w.view!, cursor = activity?.cursor;
+  if (pane.dataset.jobCursor !== cursor?.kind) {
+    if (cursor) pane.dataset.jobCursor = cursor.kind; else delete pane.dataset.jobCursor;
+  }
+  if (cursor) putStyle(pane, '--ed-job-cursor-mix', `${cursor.mix * 100}%`);
+
+  let overlay = jobMarks.get(w);
+  if (!activity?.placeholders.length) { if (overlay && !overlay.layer.hidden) overlay.layer.hidden = true; return; }
+  const doc = view.ownerDocument;
+  if (!overlay) {
+    const layer = doc.createElement('div');
+    layer.className = 'job-marks';
+    layer.setAttribute('aria-hidden', 'true');
+    pane.appendChild(layer);
+    jobMarks.set(w, overlay = { layer, marks: [] });
+  }
+  const { layer, marks } = overlay, vr = view.getBoundingClientRect(), pr = pane.getBoundingClientRect(), scale = frameScale(f);
+  const active = f === E.frame && w === f.sel && f.focused && !f.mini, b = w.buffer;
+  if (layer.hidden) layer.hidden = false;
+  putStyle(layer, 'left', `${(vr.left - pr.left) / scale}px`); putStyle(layer, 'top', `${(vr.top - pr.top) / scale}px`);
+  putStyle(layer, 'width', `${view.clientWidth}px`); putStyle(layer, 'height', `${view.clientHeight}px`);
+  putStyle(layer, 'font-size', doc.defaultView!.getComputedStyle(view).fontSize);
+  let n = 0;
+  for (const { pos, glyph } of activity.placeholders) {
+    let rect = rectAt(w, pos, 1) || rectAt(w, pos, 0), left = rect?.left;
+    if (!rect && bol(b.rope, pos) === pos) { // an empty line has no text range
+      const line = view.querySelector<HTMLElement>(`.ln[data-o="${pos}"]`);
+      const previous = !line && pos > 0 && pos === b.rope.length ? view.querySelector<HTMLElement>(`.ln[data-o="${bol(b.rope, pos - 1)}"]`) : null;
+      const anchor = line || previous;
+      if (anchor) {
+        const box = anchor.getBoundingClientRect();
+        rect = previous ? new DOMRect(box.x, box.bottom, box.width, metrics(w).lh * scale) : box;
+        left = rect.left + scale * (parseFloat(doc.defaultView!.getComputedStyle(anchor).paddingLeft) || 0);
+      }
+    }
+    if (!rect || left === undefined || left < vr.left || left >= vr.right || rect.top >= vr.bottom || rect.bottom <= vr.top) continue;
+    let mark = marks[n];
+    if (!mark) {
+      marks[n] = mark = doc.createElement('span');
+      mark.className = 'job-mark';
+      layer.appendChild(mark);
+    }
+    n++;
+    if (mark.hidden) mark.hidden = false;
+    mark.classList.toggle('at-cursor', active && pos === b.pt);
+    putText(mark, glyph);
+    putStyle(mark, 'left', `${(left - vr.left) / scale}px`); putStyle(mark, 'top', `${(rect.top - vr.top) / scale}px`);
+  }
+  for (; n < marks.length; n++) if (!marks[n].hidden) marks[n].hidden = true;
+}
+function putStyle(el: HTMLElement, key: string, value: string) {
+  if (el.style.getPropertyValue(key) !== value) el.style.setProperty(key, value);
+}
 /* The echo area is written only when its content changes, and a change can change its height,
    and with it the windows above. Its height is read at the start of the next render, before that
    render writes anything, and the windows' sizes are read again only when it moved: most changes
@@ -3882,9 +3965,20 @@ function echoView(look: EdLook) {
    for every frame drawn (with that frame current), and the ones that place the popups (corfu, snipe) on
    E.frame then leave them placed for the selected frame. */
 function render() {
+  Ed.jobActivity?.refresh(true);
   const sel = E.frame, drawable = (f: EdFrame) => (f.root || f.backend) && f.wroot && f.sel;
   for (const f of E.frames) if (f !== sel && drawable(f)) renderFrame(f);
   if (sel && drawable(sel)) renderFrame(sel);
+}
+/* A cosmetic tick does not run browser line layout (including its overscan rows). The model
+   backends use their usual differential drawing to repaint the changed segments. */
+function renderJobFrames() {
+  Ed.jobActivity?.refresh(true);
+  for (const f of E.frames) {
+    if (!f.wroot || !f.sel) continue;
+    if (f.backend) renderFrame(f);
+    else if (f.root) withFrame(f, () => { for (const w of leaves(displayRoot(f))) if (w.ml) renderJobActivity(w); });
+  }
 }
 function frameKey(f: EdFrame) {
   let k = (f.mini ? 'm' : '') + f.echo + '|' + f.miniFlash + '|' + E.metricsGen + '|' + E.sizeGen + '|' + (hooks.statusKey ? hooks.statusKey() : '') + (f.backend ? '|' + f.focused + ':' + f.theme + ':' + JSON.stringify(f.backend.size()) : '');
@@ -3901,10 +3995,12 @@ function frameKey(f: EdFrame) {
     else if (primary) k += `:p${primary.pt},${primary.mark},${primary.markActive},${primary.visual}`;
     if (cursors) for (const c of cursors) k += `:c${c.pt},${c.mark},${c.markActive},${c.visual}`;
   }
+  k += '|j' + (Ed.jobActivity?.revision ?? 0);
   return k;
 }
 function renderFrame(f: EdFrame) {
   if (f !== E.frame) { const k = frameKey(f); if (k === f._rkey) return; f._rkey = k; }
+  else f._rkey = null; // A frame drawn while selected must redraw once when it loses selection.
   /* A model frame (no page) is laid out and drawn by display.ts, which sets hooks.renderModel. */
   if (f.backend) { if (hooks.renderModel) withFrame(f, () => hooks.renderModel!(f)); return; }
   withFrame(f, () => renderOne(f));
@@ -4022,6 +4118,7 @@ ${forwardSexp}
 ${parenDepths}`;
 globalThis.Ed = {
   E, hooks, host, Frame, FrameState, makeFrame, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
+  scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
   applyCursorEdits,
   setBufferFolds, getBufferFolds,
@@ -4037,5 +4134,6 @@ globalThis.Ed = {
   specCodes, callInteractively, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand,
+  takeQueuedQuit,
 } satisfies Partial<EdApi> as unknown as EdApi;
 })();

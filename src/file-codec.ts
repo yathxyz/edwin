@@ -1,6 +1,6 @@
 /// <reference path="./file-codec.d.ts" />
 /* Disk bytes, never a transport string. Latin-1 here is ISO-8859-1, not Windows-1252. */
-(function () {
+function installFileCodec() {
 'use strict';
 const UTF8 = [0xef, 0xbb, 0xbf], LE = [0xff, 0xfe], BE = [0xfe, 0xff];
 const GIF8 = [0x47, 0x49, 0x46, 0x38], PDF = [0x25, 0x50, 0x44, 0x46, 0x2d];
@@ -130,5 +130,6 @@ function withCoding(format: EdFileFormat | undefined, coding: EdFileCoding): EdF
     eol: format?.eol ?? 'lf', binary: false,
   };
 }
-globalThis.EdFileCodec = { decode, encode, preview, withCoding };
-})();
+globalThis.EdFileCodec = { decode, encode, preview, withCoding, install: installFileCodec };
+}
+installFileCodec();

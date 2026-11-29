@@ -7,4 +7,5 @@ declare var EdFileCodec: {
   encode(text: string, format: EdFileFormat): Uint8Array;
   preview(bytes: Uint8Array, capped: boolean): string | null;
   withCoding(format: EdFileFormat | undefined, coding: EdFileCoding): EdFileFormat;
+  install(): void; // self-contained codec initializer, also used by native worker tasks
 };

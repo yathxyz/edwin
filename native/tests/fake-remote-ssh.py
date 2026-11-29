@@ -58,6 +58,13 @@ if op == 'read' and Path(path).name == 'short.txt':
     print(json.dumps([request, op, {'token': 'fake', 'size': 3}]), flush=True)
     os.write(1, b'\xc3\xa9')
     sys.exit(0)
+if op == 'read' and Path(path).name == 'gated.txt':
+    publish_pid('.gated-pid')
+    deadline = time.monotonic() + 15
+    while not (root / '.gated-release').exists():
+        if time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.02)
 if op == 'read' and Path(path).name == 'slow.txt':
     publish_pid('.slow-pid')
     print(json.dumps([request, op, {'token': 'slow', 'size': 2000000}]), flush=True)
@@ -71,7 +78,7 @@ if op == 'read' and Path(path).name == 'slow.txt':
 if op == 'write' and (root / '.drops').exists():
     remaining = int((root / '.drops').read_text())
     if remaining:
-        data = sys.stdin.buffer.read()
+        data = sys.stdin.buffer.read(int(words[-1]))
         r = subprocess.run(['/bin/sh', '-c', cmd], input=data[:len(data)//2], capture_output=True)
         if r.returncode == 0:
             sys.stdout.buffer.write(r.stdout)  # conflict detected before reading the upload
@@ -80,4 +87,34 @@ if op == 'write' and (root / '.drops').exists():
         (root / '.drops').write_text(str(remaining - 1))
         print('Connection reset by peer', file=sys.stderr)
         sys.exit(255)
+if op == 'write':
+    hold_ack = root / '.hold-write-ack'
+    lose_ack = (root / '.lose-write-ack').exists()
+    if hold_ack.exists() or lose_ack or (root / '.observe-write').exists():
+        # A remote helper is in a different process group. Local SSH death closes
+        # its channel rather than killing it before it can clean up staged data.
+        with subprocess.Popen(['/bin/sh', '-c', cmd], stdout=subprocess.PIPE,
+                              start_new_session=True) as child:
+            publish_pid('.write-pid')
+            first = child.stdout.readline()
+            if first:
+                sys.stdout.buffer.write(first)
+                sys.stdout.buffer.flush()
+            ack, _ = child.communicate()
+            if child.returncode:
+                sys.exit(child.returncode)
+            if first and json.loads(first)[2] == {'ready': True}:
+                assert isinstance(json.loads(ack)[2]['token'], str), ack
+                if lose_ack:
+                    print('Connection reset after commit', file=sys.stderr)
+                    sys.exit(255)
+                publish_pid('.write-ack-pid')
+                deadline = time.monotonic() + 15
+                while hold_ack.exists():
+                    if time.monotonic() >= deadline:
+                        sys.exit(1)
+                    time.sleep(0.02)
+            sys.stdout.buffer.write(ack)
+            sys.exit(0)
+
 os.execv('/bin/sh', ['/bin/sh', '-c', cmd])

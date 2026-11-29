@@ -95,7 +95,7 @@ body {
 .split.h { flex-direction: row; }
 .split > * { flex: 1; min-height: 0; min-width: 0; }
 .split.h > * + * { border-left: 1px solid var(--rule); }
-.win { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.win { display: flex; flex-direction: column; min-height: 0; min-width: 0; position: relative; }
 .text {
   flex: 1; min-height: 0; overflow: hidden; position: relative;
   margin: 0; padding: 6px 10px 6px 12px;
@@ -124,25 +124,25 @@ body {
 .px { background: var(--mismatch); }
 .cursor-secondary { background: var(--cursor-secondary); box-shadow: inset 0 0 0 1px currentColor; }
 .text .cursor-secondary[data-len] { display: inline; }
-.cur { background: var(--cursor); color: var(--cursor-fg) !important; border-radius: 1px; }
-.cur.bar { background: transparent; color: inherit !important; box-shadow: inset 2px 0 0 var(--cursor); border-radius: 0; }
-.cur.hbar { background: transparent; color: inherit !important; box-shadow: inset 0 -3px 0 var(--cursor); border-radius: 0; }
-.cur.half { background: linear-gradient(transparent 55%, var(--cursor) 55%); color: inherit !important; }
-.cur.ghost, .unfocused .text .cur { background: transparent; color: inherit !important; box-shadow: inset 0 0 0 1.5px var(--cursor); }
+.cur { --ed-cursor-paint: var(--cursor); background: var(--ed-cursor-paint); color: var(--cursor-fg) !important; border-radius: 1px; }
+.cur.bar { background: transparent; color: inherit !important; box-shadow: inset 2px 0 0 var(--ed-cursor-paint); border-radius: 0; }
+.cur.hbar { background: transparent; color: inherit !important; box-shadow: inset 0 -3px 0 var(--ed-cursor-paint); border-radius: 0; }
+.cur.half { background: linear-gradient(transparent 55%, var(--ed-cursor-paint) 55%); color: inherit !important; }
+.cur.ghost, .unfocused .text .cur { background: transparent; color: inherit !important; box-shadow: inset 0 0 0 1.5px var(--ed-cursor-paint); }
 /* Evil state cursors, as evil-*-state-cursor set them: a red box in Normal, a green bar in Insert, cyan in
    Emacs state, hollow in Visual, an underline in Replace. stack.js keeps data-evil-state on the root. */
 :root[data-evil-state="normal"] .win.selected .cur, :root[data-evil-state="motion"] .win.selected .cur, :root[data-evil-state="operator"] .win.selected .cur { --cursor: var(--cursor-normal); --cursor-fg: #ffffff; }
 :root[data-evil-state="insert"] .win.selected .cur { --cursor: var(--cursor-insert); }
 :root[data-evil-state="emacs"] .win.selected .cur { --cursor: var(--cursor-emacs); --cursor-fg: #ffffff; }
 :root[data-evil-state="replace"] .win.selected .cur { --cursor: var(--cursor-replace); }
-:root[data-evil-state="visual"] .win.selected .cur { --cursor: var(--cursor-visual); background: transparent; color: inherit !important; box-shadow: inset 0 0 0 1.5px var(--cursor); }
+:root[data-evil-state="visual"] .win.selected .cur { --cursor: var(--cursor-visual); background: transparent; color: inherit !important; box-shadow: inset 0 0 0 1.5px var(--ed-cursor-paint); }
 /* Snipe matches (evil-snipe-scope whole-visible) are boxes drawn over the text. */
 #snipe { position: absolute; inset: 0; pointer-events: none; z-index: 4; }
 #snipe div { position: absolute; background: var(--snipe); opacity: 0.45; border-radius: 2px; }
 @media (prefers-reduced-motion: no-preference) {
   #frame:not(.unfocused) .cur:not(.ghost):not(.bar):not(.hbar):not(.half) { animation: blink 1.06s steps(1) 0.5s infinite; }
   #frame:not(.unfocused) .cur.bar:not(.ghost), #frame:not(.unfocused) .cur.hbar:not(.ghost) { animation: blinkline 1.06s steps(1) 0.5s infinite; }
-  @keyframes blink { 50% { background: transparent; color: inherit; box-shadow: inset 0 0 0 1.5px var(--cursor); } }
+  @keyframes blink { 50% { background: transparent; color: inherit; box-shadow: inset 0 0 0 1.5px var(--ed-cursor-paint); } }
   @keyframes blinkline { 50% { box-shadow: none; } }
 }
 .kw { color: var(--kw); font-weight: 500; }
@@ -268,8 +268,11 @@ const scmLoaded = (async () => {
 <script src="src/editor-prims.js"></script>
 <script src="src/evil-core.js"></script>
 <script src="src/pool.js"></script>
+<script src="src/jobs.js"></script>
+<script src="src/job-activity.js"></script>
 <script src="src/complete.js"></script>
 <script src="src/extras.js"></script>
+<script src="src/project-grep.js"></script>
 <script src="src/stack.js"></script>
 <script src="src/ai.js"></script>
 <script src="src/evil-ex.js"></script>

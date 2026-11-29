@@ -121,6 +121,7 @@ const FACES: Record<string, DispFaceSpec> = {
   'ml-tag.operator': { bg: 's-operator', p: 2 }, 'ml-tag.motion': { bg: 's-motion', p: 2 }, 'ml-tag.emacs': { bg: 's-emacs', p: 2 },
   'ml-state': { fg: 'ml-dim' }, 'ml-name': { w: 600 }, 'ml-name.inactive': { w: 500, p: 2 }, 'ml-pos': { fg: 'ml-dim' }, 'ml-mode': { fg: 'ml-dim' },
   'ml-extra': { fg: 's-replace', w: 500 }, 'ml-sync': { fg: 's-replace', w: 600 }, 'ml-cmd': { fg: 'ml-fg', w: 500 },
+  'ml-job': { fg: 'fn', w: 600 }, 'ml-job-label': { fg: 'ml-dim' }, 'job-mark': { fg: 'fn', w: 600 },
   echo: { fg: 'fg', bg: 'bg', p: 0 }, prompt: { fg: 'fn', w: 500 }, cc: { fg: 'dim' }, flash: { fg: 'co' },
   'cand.sel': { bg: 'region', p: 2 }, 'cand-m': { fg: 'co', w: 600 }, ca: { fg: 'dim' }, 'ca.sel': { fg: 'fg', p: 2 },
   wkp: { fg: 'dim' }, 'wk-key': { fg: 'kw', w: 600 },
@@ -463,15 +464,16 @@ function layout(node: EdWindowNode, x: number, y: number, w: number, h: number,
   return true;
 }
 const SHAPES: Record<string, EdCursorShape> = { '': 'box', bar: 'bar', hbar: 'hbar', half: 'half' };
-function cursorColor(state: string | null, theme: DispTheme) {
+function cursorColor(state: string | null, theme: DispTheme, job?: EdJobCursorLook | null) {
   const tok = state === 'normal' || state === 'motion' || state === 'operator' ? 'cursor-normal' : state ? 'cursor-' + state : 'cursor';
   const c = chainColor([tok, 'cursor'], theme), fg = state && state !== 'insert' && state !== 'replace' && state !== 'visual' ? '#ffffff' : null;
-  return { color: toHex(c as DispRGBA), fg: fg || toHex(chainColor('cursor-fg', theme) as DispRGBA) };
+  const tone = job && chainColor(job.kind === 'writing' ? 'st' : 'fn', theme);
+  return { color: tone && tone !== 'transparent' ? over(tone, job!.mix, c as DispRGBA) : toHex(c as DispRGBA), fg: fg || toHex(chainColor('cursor-fg', theme) as DispRGBA) };
 }
 
 /* Draw window R (a rectangle from layout) into G; ST is its windowState. Fills R.map (each text row's buffer
    positions, for posAt) and returns where its cursor went. */
-function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: EdFrame, images: EdInlineImagePlacement[]): { x: number; y: number } | null {
+function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: EdFrame, images: EdInlineImagePlacement[], jobs?: EdJobWindowActivity): { x: number; y: number } | null {
   const w = r.win, { b, selected, numbers, nowrap, centered, pt, opts } = st;
   const textRows = Math.max(0, r.h - 1);
   const gutter = numbers ? Math.max(2, String(Ed.lineCountB(b)).length) + 1 : 0;
@@ -487,6 +489,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   const linePx = hasImages ? (f.backend!.fontScale?.current ?? 14) * 1.5 : 1;
   let startLine = diff ? Ed.lineNoB(b, diff.from) : Ed.scrollStart(w, b, ptLine, Math.max(1, textRows), selected);
   let lines!: EdRenderedLines, laid!: DispLaid[], curRow = -1;
+  const showJobEnd = jobs?.placeholders.some(mark => mark.pos === b.rope.length);
   if (diff) {
     w.start = diff.from;
     lines = diff.count ? Ed.renderBuffer(b, { ...opts, runs: true, html: false, unfolded: true, phantom: true,
@@ -502,7 +505,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
     });
   } else for (let tries = 0; tries < 4; tries++) {
     w.start = Ed.vLineStart(b, startLine);
-    lines = Ed.renderBuffer(b, { ...opts, runs: true, html: false, from: w.start, count: Math.max(1, textRows) + 1, cache: w._mcache });
+    lines = Ed.renderBuffer(b, { ...opts, showJobEnd, runs: true, html: false, from: w.start, count: Math.max(1, textRows) + 1, cache: w._mcache });
     w._mcache = lines.cache;
     laid = lines.map(l => {
       const gl = glyphsOf(l), previews = hasImages ? Ed.inlineImages.at(f, b, l.o) : undefined;
@@ -572,6 +575,11 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
         cx += gl.w;
       }
       const last = i === x.rows.length - 1;
+      if (jobs?.placeholders.length) for (const mark of jobs.placeholders) {
+        let i = pos.indexOf(mark.pos);
+        if (i < 0 && last && mark.pos === l.o + l.text!.length && cx >= 0 && cx < cols) i = x0 - r.x + cx;
+        if (i >= 0) g.put(r.x + i, y, mark.glyph, 1, rowBase + ' job-mark', x0 + cols);
+      }
       r.map.push({ y, pos, end: last ? l.o + l.text!.length : lastP, endX: Math.max(0, Math.min(r.w - 1, x0 - r.x + cx)) });
       y++;
     });
@@ -595,16 +603,29 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   w.lastLine = shown > 0 ? Ed.lineNoB(b, lines[shown - 1].o) : startLine - 1; w.rows = Math.max(1, textRows);
   for (; y < r.y + textRows; y++) g.fill(r.x, y, r.w, 'default');
   /* The modeline */
-  if (r.h >= 1) drawModeline(g, r, Ed.modelineFields(w, st, ptLine), selected);
+  if (r.h >= 1) drawModeline(g, r, Ed.modelineFields(w, st, ptLine), selected, jobs);
   return cursor;
 }
-function drawModeline(g: Grid, r: DispRect, ml: EdModelineFields, selected: boolean) {
+function drawModeline(g: Grid, r: DispRect, ml: EdModelineFields, selected: boolean, jobs?: EdJobWindowActivity) {
   const y = r.y + r.h - 1, base = selected ? 'modeline' : 'modeline inactive', lim = r.x + r.w;
   g.fill(r.x, y, r.w, base);
   let x = r.x;
   if (ml.tag) x = g.text(x, y, ' ' + ml.tag + ' ', `${base} ml-tag ${ml.state}`, lim) + 1;
   const fields = [[ml.mark, 'ml-state'], [ml.name, 'ml-name'], [ml.pos, 'ml-pos'], [ml.mode, 'ml-mode'], [ml.extra, 'ml-extra'], [ml.sync, 'ml-sync']];
-  const cmdW = ml.cmd ? Math.max(6, strWidth(ml.cmd)) : 0, end = lim - 1 - (cmdW ? cmdW + 2 : 0);
+  const cmdW = ml.cmd ? Math.max(6, strWidth(ml.cmd)) : 0;
+  let end = lim - 1 - (cmdW ? cmdW + 2 : 0);
+  const status = jobs?.global;
+  if (status) {
+    const label = `Jobs ${status.count} `, width = strWidth(status.text), left = Math.max(r.x, end - width - label.length);
+    if (end - left >= label.length + width) g.text(g.text(left, y, label, `${base} ml-job-label`, end), y, status.text, `${base} ml-job`, end);
+    else g.text(left, y, `${status.count} ${status.text}`, `${base} ml-job`, end);
+    end = left - 2;
+  }
+  const owned = jobs?.owner?.text;
+  if (owned) {
+    const left = end - strWidth(owned);
+    if (left >= r.x) { g.text(left, y, owned, `${base} ml-job`, end); end = left - 2; }
+  }
   let first = true;
   for (const [s, c] of fields) { if (!s) continue; if (!first) x += 2; first = false; x = g.text(x, y, s, `${base} ${c}${selected ? '' : ' inactive'}`, Math.max(r.x, end)); }
   if (cmdW) g.text(Math.max(r.x, lim - 1 - strWidth(ml.cmd)), y, ml.cmd, `${base} ml-cmd`, lim);
@@ -751,12 +772,13 @@ function frameModel(f: EdFrame): EdDisplayModel {
   const selectedRect = rects.find(r => r.win === sel);
   if (selectedRect) globalThis.EdSideDiff?.prepare(sel, selectedState.pt, Math.max(1, selectedRect.h - 1));
   for (const r of rects) {
-    const st = r.win === sel ? selectedState : Ed.windowState(r.win), c = drawWindow(g, r, st, gui, f, images);
+    const st = r.win === sel ? selectedState : Ed.windowState(r.win), jobs = Ed.jobActivity?.forWindow(f, r.win);
+    const c = drawWindow(g, r, st, gui, f, images, jobs);
     if (!c) continue;
     if (st.selected && !E.mini) {   // the frame's own cursor, hollow while the frame does not have the keyboard
       const state = st.look.state || null;
       const shape = !f.focused || state === 'visual' ? 'hollow' : SHAPES[st.look.cursor || ''] || 'box';
-      cursor = { x: c.x, y: c.y, shape, ...cursorColor(state, theme) };
+      cursor = { x: c.x, y: c.y, shape, ...cursorColor(state, theme, gui ? jobs?.cursor : null) };
     } else ghosts.push({ x: c.x, y: c.y });
   }
   for (const d of divs) for (let y = d.y; y < d.y + d.h; y++) g.put(d.x, y, '│', 1, 'default rule');

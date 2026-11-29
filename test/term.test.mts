@@ -107,6 +107,18 @@ test('the encoder draws only the rows that changed, then the cursor with its sha
   assert.ok(e.draw(model([[[0, 'hello', 0], [5, '     ', 1]], [[0, 'x         ', 0]]], null)).includes('\x1b[1;1H'));
 });
 
+test('a spinner sends only changed segments and leaves terminal cursor settings alone', () => {
+  const e = T.encoder();
+  const c = { x: 1, y: 0, shape: 'bar' as const, color: '#123456' };
+  e.draw(model([[[0, '|', 1], [1, ' Jobs ', 0], [7, '|', 1], [8, '  ', 0]]], c));
+  const next = model([[[0, '/', 1], [1, ' Jobs ', 0], [7, '/', 1], [8, '  ', 0]]], c);
+  const delta = e.draw(next);
+  assert.match(delta, /\x1b\[1;1H[^\x1b]*\x1b\[[\d;]+m\//);
+  assert.match(delta, /\x1b\[1;8H[^\x1b]*\x1b\[[\d;]+m\//);
+  assert.doesNotMatch(delta, /Jobs|\x1b\]12;|\x1b\[\d q/);
+  assert.equal(e.draw(next), '');
+});
+
 test('the encoder places text after wide characters explicitly, and masks control characters', () => {
   const e = T.encoder({ color: '256' });
   const out = e.draw(model([[[0, '日本', 0], [4, 'ab\x07', 0]]], null));

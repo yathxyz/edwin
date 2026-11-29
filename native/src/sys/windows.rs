@@ -173,6 +173,12 @@ pub fn file_revision(file: &File) -> io::Result<String> {
     Ok(revision(&file_info(file)?))
 }
 
+/// Windows uses the same token for revisions and stamps.
+pub fn file_stamp_if_revision(file: &File, expected: &str) -> io::Result<Option<String>> {
+    let stamp = file_revision(file)?;
+    Ok((stamp == expected).then_some(stamp))
+}
+
 fn revision(info: &BY_HANDLE_FILE_INFORMATION) -> String {
     let wide = |hi, lo| (u64::from(hi) << 32) | u64::from(lo);
     format!(

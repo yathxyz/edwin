@@ -584,6 +584,11 @@ fn run_worker(exit: &ReportExit, source: Packet, inbox: mpsc::Receiver<Packet>) 
     let now = v8::Function::new(scope, now).unwrap();
     set(scope, performance, "now", now.into());
     set(scope, global, "performance", performance.into());
+    // The same strict UTF-8 decoder used by the editor's file codec; no native I/O is exposed.
+    let native = v8::Object::new(scope);
+    let decode = v8::Function::new(scope, crate::natives::decode_utf8).unwrap();
+    set(scope, native, "decodeUtf8", decode.into());
+    set(scope, global, "__n", native.into());
     let onmessage = v8::String::new(scope, "onmessage").unwrap();
 
     turn(scope, move |scope| {

@@ -18,17 +18,21 @@ use crate::{open, proc};
 use crate::syntax;
 use crate::{bridge, program, sources, sys};
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 
 thread_local! {
     static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
     static CLOCK: OnceCell<Instant> = const { OnceCell::new() };
-    static PREVIEW_READS: RefCell<Option<PreviewReads>> = const { RefCell::new(None) };
+    static FILE_IO: RefCell<Option<FileIo>> = const { RefCell::new(None) };
 }
 
 pub fn start_clock(t: Instant) {
@@ -234,10 +238,28 @@ fn now(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv
 
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
+fn check_read_cancelled(cancelled: &AtomicBool) -> std::io::Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        // Read::read_to_end retries Interrupted, so use a terminal error.
+        return Err(std::io::ErrorKind::ConnectionAborted.into());
+    }
+    Ok(())
+}
+
 fn open_file_for_read(path: &Path) -> std::io::Result<std::fs::File> {
+    open_file_for_read_checked(path, None)
+}
+
+fn open_file_for_read_checked(path: &Path, cancelled: Option<&AtomicBool>) -> std::io::Result<std::fs::File> {
+    if let Some(flag) = cancelled {
+        check_read_cancelled(flag)?;
+    }
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
         return Err(std::io::Error::other(if meta.is_dir() { "is a directory" } else { "not a regular file" }));
+    }
+    if let Some(flag) = cancelled {
+        check_read_cancelled(flag)?;
     }
     sys::open_for_read(path, true)
 }
@@ -277,7 +299,7 @@ fn encode_utf8(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments,
     ret_bytes(scope, &mut rv, bytes);
 }
 
-fn decode_utf8<'s>(
+pub(crate) fn decode_utf8<'s>(
     scope: &mut v8::HandleScope<'s>,
     args: v8::FunctionCallbackArguments<'s>,
     mut rv: v8::ReturnValue,
@@ -310,6 +332,10 @@ fn path_from_bytes<'s>(
 
 /// The byte limit is checked on the opened file and enforced even if its reported length is stale.
 pub(crate) fn read_regular_bytes(file: &std::fs::File, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    read_regular_with(file, max_bytes, file)
+}
+
+fn read_regular_with(file: &std::fs::File, max_bytes: u64, reader: impl Read) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind};
 
     let meta = file.metadata()?;
@@ -325,7 +351,7 @@ pub(crate) fn read_regular_bytes(file: &std::fs::File, max_bytes: u64) -> std::i
     bytes
         .try_reserve_exact(usize::try_from(size).map_err(Error::other)?)
         .map_err(Error::other)?;
-    let mut reader = file.take(max_bytes);
+    let mut reader = reader.take(max_bytes);
     reader.read_to_end(&mut bytes)?;
     if reader.limit() == 0 {
         // Read at most one extra byte to distinguish an exact fit from an oversize file.
@@ -376,12 +402,7 @@ fn read_regular_file_bytes(
 const PREVIEW_BYTES: usize = 64 * 1024;
 
 fn read_preview(path: &Path) -> Option<Vec<u8>> {
-    // Avoid opening special names, then validate the handle. Nonblocking open is safe even
-    // if the directory entry changed into a FIFO before the open.
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    read_preview_handle(sys::open_for_read(path, true).ok()?)
+    read_preview_handle(open_file_for_read(path).ok()?)
 }
 
 fn read_preview_handle(file: std::fs::File) -> Option<Vec<u8>> {
@@ -395,91 +416,395 @@ fn read_preview_handle(file: std::fs::File) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-struct PreviewReads {
-    requests: mpsc::Sender<OsString>,
-    replies: mpsc::Receiver<Option<Vec<u8>>>,
-    pending: VecDeque<v8::Global<v8::Function>>,
+struct VisitSnapshot {
+    bytes: Vec<u8>,
+    revision: String,
+    stamp: String,
 }
 
-impl PreviewReads {
-    fn start() -> std::io::Result<Self> {
-        let (requests, work) = mpsc::channel::<OsString>();
-        let (reply, replies) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("edwin-file-preview".into())
-            .spawn(move || {
-                while let Ok(path) = work.recv() {
-                    if reply.send(read_preview(Path::new(&path))).is_err() {
+struct VisitReader<'a, R> {
+    reader: R,
+    cancelled: &'a AtomicBool,
+}
+
+impl<R: Read> Read for VisitReader<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        check_read_cancelled(self.cancelled)?;
+        let len = bytes.len().min(64 * 1024);
+        self.reader.read(&mut bytes[..len])
+    }
+}
+
+fn read_visit(path: &Path, cancelled: &AtomicBool) -> std::io::Result<Option<VisitSnapshot>> {
+    let file = match open_file_for_read_checked(path, Some(cancelled)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    check_read_cancelled(cancelled)?;
+    let revision = sys::file_revision(&file)?;
+    check_read_cancelled(cancelled)?;
+    let bytes = read_regular_with(&file, MAX_FILE_BYTES, VisitReader { reader: &file, cancelled })?;
+    check_read_cancelled(cancelled)?;
+    let Some(stamp) = sys::file_stamp_if_revision(&file, &revision)? else {
+        return Err(std::io::Error::other("file changed while reading"));
+    };
+    Ok(Some(VisitSnapshot { bytes, revision, stamp }))
+}
+
+const PROJECT_LIMIT: usize = 5_000;
+const INVENTORY_BATCH: usize = 128;
+const CACHE_ENTRIES: usize = 4 * PROJECT_LIMIT;
+const CACHE_TTL: Duration = Duration::from_secs(3);
+
+struct Directory {
+    modified: Option<std::time::SystemTime>,
+    checked: Instant,
+    entries: Vec<(OsString, bool)>,
+}
+
+#[derive(Default)]
+struct Inventory {
+    dirs: HashMap<PathBuf, Directory>,
+    entries: usize,
+}
+
+impl Inventory {
+    fn directory(&mut self, path: &Path, cancelled: &AtomicBool) -> Option<&[(OsString, bool)]> {
+        let modified = std::fs::metadata(path).ok()?.modified().ok();
+        if !self.dirs.get(path).is_some_and(|d| {
+            modified.is_some() && d.modified == modified && d.checked.elapsed() < CACHE_TTL
+        }) {
+            let mut entries = Vec::new();
+            for entry in std::fs::read_dir(path).ok()?.flatten() {
+                if cancelled.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let name = entry.file_name();
+                if name.as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                if let Ok(kind) = entry.file_type() {
+                    if kind.is_dir()
+                        || kind.is_file()
+                        || (kind.is_symlink() && !entry.path().is_dir())
+                    {
+                        entries.push((name, kind.is_dir()));
+                    }
+                }
+            }
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            if let Some(old) = self.dirs.remove(path) {
+                self.entries -= old.entries.len();
+            }
+            if self.dirs.len() >= 2 * PROJECT_LIMIT || self.entries + entries.len() > CACHE_ENTRIES {
+                self.dirs.clear();
+                self.entries = 0;
+            }
+            self.entries += entries.len();
+            self.dirs.insert(path.to_owned(), Directory { modified, checked: Instant::now(), entries });
+        }
+        Some(&self.dirs.get(path)?.entries)
+    }
+
+    fn scan(
+        &mut self,
+        root: PathBuf,
+        skip_build: bool,
+        cancelled: &AtomicBool,
+        mut publish: impl FnMut(Vec<PathBuf>, usize) -> bool,
+    ) {
+        let mut dirs = VecDeque::from([root]);
+        let mut batch = Vec::new();
+        let (mut count, mut visited) = (0, 0);
+        while let Some(path) = dirs.pop_front() {
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            visited += 1;
+            if let Some(entries) = self.directory(&path, cancelled) {
+                for (name, dir) in entries {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if *dir {
+                        if visited + dirs.len() < PROJECT_LIMIT
+                            && !(skip_build && matches!(
+                                name.to_str(),
+                                Some("node_modules" | "target" | "result" | "__pycache__" | "dist" | "build")
+                            ))
+                        {
+                            dirs.push_back(path.join(name));
+                        }
+                        continue;
+                    }
+                    if batch.is_empty() {
+                        batch.reserve_exact(INVENTORY_BATCH);
+                    }
+                    batch.push(path.join(name));
+                    count += 1;
+                    if batch.len() == INVENTORY_BATCH && !publish(std::mem::take(&mut batch), count) {
+                        return;
+                    }
+                    if count == PROJECT_LIMIT {
                         break;
                     }
                 }
-            })?;
-        Ok(Self {
-            requests,
-            replies,
-            pending: VecDeque::new(),
-        })
-    }
-
-    fn next(&mut self) -> Option<(v8::Global<v8::Function>, Option<Vec<u8>>)> {
-        if self.pending.is_empty() {
-            return None;
+            }
+            if count == PROJECT_LIMIT {
+                break;
+            }
         }
-        let bytes = match self.replies.try_recv() {
-            Ok(bytes) => bytes,
-            Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => None,
-        };
-        Some((self.pending.pop_front()?, bytes))
+        if !batch.is_empty() && !cancelled.load(Ordering::Relaxed) {
+            publish(batch, count);
+        }
     }
 }
 
-/// Drop V8 callbacks before the editor isolate is disposed, without joining a blocked filesystem read.
-pub struct PreviewRuntime;
+enum FileWork {
+    Preview(PathBuf),
+    Visit(PathBuf),
+    Inventory(PathBuf, bool),
+}
 
-impl Drop for PreviewRuntime {
+enum FileReply {
+    Preview(Option<Vec<u8>>),
+    Visit(Result<Option<VisitSnapshot>, String>),
+    Names(Vec<PathBuf>, usize),
+    InventoryDone,
+}
+
+struct FileRequest {
+    id: u32,
+    work: FileWork,
+    cancelled: Arc<AtomicBool>,
+}
+
+type FileReplies = mpsc::Sender<(u32, FileReply)>;
+
+fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<FileRequest>> {
+    let (requests, work) = mpsc::channel::<FileRequest>();
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        let mut inventory = Inventory::default();
+        while let Ok(FileRequest { id, work, cancelled }) = work.recv() {
+            if cancelled.load(Ordering::Relaxed) && !matches!(&work, FileWork::Visit(_)) {
+                continue;
+            }
+            let send = |event| !cancelled.load(Ordering::Relaxed) && reply.send((id, event)).is_ok();
+            match work {
+                FileWork::Preview(path) => { send(FileReply::Preview(read_preview(&path))); }
+                // The lane needs completion even after the editor has dropped the callback.
+                FileWork::Visit(path) => {
+                    let result = read_visit(&path, &cancelled);
+                    let result = if cancelled.load(Ordering::Relaxed) {
+                        Ok(None)
+                    } else {
+                        result.map_err(|e| sys_msg(&e))
+                    };
+                    let _ = reply.send((id, FileReply::Visit(result)));
+                }
+                FileWork::Inventory(path, skip_build) => {
+                    inventory.scan(path, skip_build, &cancelled, |batch, count| send(FileReply::Names(batch, count)));
+                    send(FileReply::InventoryDone);
+                }
+            }
+        }
+    })?;
+    Ok(requests)
+}
+
+const VISIT_WORKERS: usize = 3;
+
+struct VisitWorker {
+    requests: mpsc::Sender<FileRequest>,
+    active: Option<(u32, Arc<AtomicBool>)>,
+}
+
+#[derive(Default)]
+struct VisitLane {
+    workers: [Option<VisitWorker>; VISIT_WORKERS],
+    queued: VecDeque<FileRequest>,
+}
+
+impl VisitLane {
+    fn active(&self, id: u32) -> bool {
+        self.workers.iter().flatten().any(|w| w.active.as_ref().is_some_and(|(n, _)| *n == id))
+    }
+
+    fn completed(&mut self, id: u32) {
+        for worker in self.workers.iter_mut().flatten() {
+            if worker.active.as_ref().is_some_and(|(n, _)| *n == id) {
+                worker.active = None;
+                break;
+            }
+        }
+    }
+
+    fn dispatch(&mut self, reply: &FileReplies) {
+        // Run one live visit at a time. If its OS call outlives cancellation, leave that worker
+        // occupied, but let a free worker take the next request, up to the fixed lane capacity.
+        if self.workers.iter().flatten().any(|w| {
+            w.active.as_ref().is_some_and(|(_, cancel)| !cancel.load(Ordering::Relaxed))
+        }) {
+            return;
+        }
+        while !self.queued.is_empty() {
+            let Some(slot) = self.workers.iter_mut().find(|w| w.as_ref().is_none_or(|w| w.active.is_none())) else {
+                return;
+            };
+            let request = self.queued.pop_front().unwrap();
+            let (id, cancelled) = (request.id, request.cancelled.clone());
+            if slot.is_none() {
+                match file_worker("edwin-file-read", reply.clone()) {
+                    Ok(requests) => *slot = Some(VisitWorker { requests, active: None }),
+                    Err(e) => {
+                        let _ = reply.send((id, FileReply::Visit(Err(sys_msg(&e)))));
+                        continue;
+                    }
+                }
+            }
+            let worker = slot.as_mut().unwrap();
+            if worker.requests.send(request).is_ok() {
+                worker.active = Some((id, cancelled));
+                return;
+            }
+            *slot = None;
+            let _ = reply.send((id, FileReply::Visit(Err("file I/O worker stopped".into()))));
+        }
+    }
+}
+
+struct PendingFile {
+    receive: v8::Global<v8::Function>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for PendingFile {
     fn drop(&mut self) {
-        PREVIEW_READS.with(|reads| drop(reads.borrow_mut().take()));
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 }
 
-fn preview_file<'s>(
-    scope: &mut v8::HandleScope<'s>,
-    args: v8::FunctionCallbackArguments<'s>,
-    _: v8::ReturnValue,
-) {
-    let Some(path) = arg_os(scope, &args, 0) else { return };
-    let Ok(receive) = v8::Local::<v8::Function>::try_from(args.get(1)) else {
-        return throw(scope, "previewFile requires a callback");
-    };
-    let queued = PREVIEW_READS.with(|reads| {
-        let mut reads = reads.borrow_mut();
-        if reads.is_none() {
-            *reads = PreviewReads::start().ok();
+struct FileIo {
+    preview: Option<mpsc::Sender<FileRequest>>,
+    inventory: Option<mpsc::Sender<FileRequest>>,
+    visits: VisitLane,
+    reply: FileReplies,
+    replies: mpsc::Receiver<(u32, FileReply)>,
+    pending: HashMap<u32, PendingFile>,
+    seq: u32,
+}
+
+impl FileIo {
+    fn new() -> Self {
+        let (reply, replies) = mpsc::channel();
+        Self {
+            preview: None,
+            inventory: None,
+            visits: VisitLane::default(),
+            reply,
+            replies,
+            pending: HashMap::new(),
+            seq: 0,
         }
-        let Some(reads) = reads.as_mut() else {
-            return false;
+    }
+
+    fn queue(&mut self, work: FileWork, receive: v8::Global<v8::Function>) -> std::io::Result<u32> {
+        self.seq = self.seq.wrapping_add(1);
+        while self.pending.contains_key(&self.seq) || self.visits.active(self.seq) {
+            self.seq = self.seq.wrapping_add(1);
+        }
+        let id = self.seq;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let request = FileRequest { id, work, cancelled: cancelled.clone() };
+        // An inventory or slow volume must not starve the bounded preview lane.
+        let (slot, name) = match &request.work {
+            FileWork::Visit(_) => {
+                self.visits.queued.push_back(request);
+                self.visits.dispatch(&self.reply);
+                self.pending.insert(id, PendingFile { receive, cancelled });
+                return Ok(id);
+            }
+            FileWork::Preview(_) => (&mut self.preview, "edwin-file-preview"),
+            FileWork::Inventory(..) => (&mut self.inventory, "edwin-file-inventory"),
         };
-        if reads.requests.send(path).is_err() {
-            return false;
+        if slot.is_none() {
+            *slot = Some(file_worker(name, self.reply.clone())?);
         }
-        reads.pending.push_back(v8::Global::new(scope, receive));
-        true
-    });
-    if !queued {
-        let recv = v8::undefined(scope).into();
-        let value = v8::null(scope).into();
-        receive.call(scope, recv, &[value]);
+        if slot.as_ref().unwrap().send(request).is_err() {
+            *slot = None;
+            return Err(std::io::Error::other("file I/O worker stopped"));
+        }
+        self.pending.insert(id, PendingFile { receive, cancelled });
+        Ok(id)
+    }
+
+    fn cancel(&mut self, id: u32) {
+        let Some(pending) = self.pending.remove(&id) else { return };
+        drop(pending); // Set the flag before the lane looks for a replacement.
+        self.visits.queued.retain(|request| request.id != id);
+        self.visits.dispatch(&self.reply);
     }
 }
 
-pub fn preview_busy() -> bool {
-    PREVIEW_READS.with(|reads| reads.borrow().as_ref().is_some_and(|r| !r.pending.is_empty()))
+/// Drop V8 callbacks before disposing the editor isolate, without joining a blocked filesystem call.
+pub struct FileIoRuntime;
+
+impl Drop for FileIoRuntime {
+    fn drop(&mut self) {
+        FILE_IO.with(|io| drop(io.borrow_mut().take()));
+    }
 }
 
-pub fn limit_preview_wait(ms: f64) -> f64 {
+fn queue_file(
+    scope: &mut v8::HandleScope,
+    receive: v8::Local<v8::Value>,
+    mut rv: v8::ReturnValue,
+    work: FileWork,
+) {
+    let Ok(receive) = v8::Local::<v8::Function>::try_from(receive) else {
+        return throw(scope, "file I/O requires a callback");
+    };
+    let receive = v8::Global::new(scope, receive);
+    match FILE_IO.with(|io| io.borrow_mut().get_or_insert_with(FileIo::new).queue(work, receive)) {
+        Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
+        Err(e) => throw(scope, &sys_msg(&e)),
+    }
+}
+
+fn preview_file(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    queue_file(scope, args.get(1), rv, FileWork::Preview(path.into()));
+}
+
+fn visit_file(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    queue_file(scope, args.get(1), rv, FileWork::Visit(path.into()));
+}
+
+fn inventory_files(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    let skip_build = args.get(1).boolean_value(scope);
+    queue_file(scope, args.get(2), rv, FileWork::Inventory(path.into(), skip_build));
+}
+
+fn cancel_file_io(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
+    if let Some(id) = args.get(0).uint32_value(scope) {
+        FILE_IO.with(|io| {
+            if let Some(io) = io.borrow_mut().as_mut() {
+                io.cancel(id);
+            }
+        });
+    }
+}
+
+pub fn file_io_busy() -> bool {
+    FILE_IO.with(|io| io.borrow().as_ref().is_some_and(|io| !io.pending.is_empty()))
+}
+
+pub fn limit_file_io_wait(ms: f64) -> f64 {
     const POLL_MS: f64 = 4.0;
-    if !preview_busy() {
+    if !file_io_busy() {
         ms
     } else if ms < 0.0 {
         POLL_MS
@@ -488,25 +813,75 @@ pub fn limit_preview_wait(ms: f64) -> f64 {
     }
 }
 
-pub fn pump_previews(scope: &mut v8::HandleScope) {
-    for _ in 0..64 {
-        let reply = PREVIEW_READS.with(|reads| reads.borrow_mut().as_mut()?.next());
-        let Some((receive, bytes)) = reply else { break };
+pub fn pump_file_io(scope: &mut v8::HandleScope) {
+    let deadline = Instant::now() + Duration::from_millis(3);
+    while Instant::now() < deadline {
         let scope = &mut v8::HandleScope::new(scope);
         let tc = &mut v8::TryCatch::new(scope);
-        let receive = v8::Local::new(tc, &receive);
-        let recv = v8::undefined(tc).into();
-        let value = match bytes.and_then(|bytes| byte_array(tc, bytes)) {
-            Some(bytes) => bytes.into(),
-            None => v8::null(tc).into(),
+        let next = FILE_IO.with(|io| {
+            let mut io = io.borrow_mut();
+            let io = io.as_mut()?;
+            while Instant::now() < deadline {
+                let (id, reply) = io.replies.try_recv().ok()?;
+                if matches!(&reply, FileReply::Visit(_)) {
+                    io.visits.completed(id);
+                    io.visits.dispatch(&io.reply);
+                }
+                let Some(pending) = io.pending.get(&id) else { continue };
+                let receive = v8::Local::new(tc, &pending.receive);
+                if !matches!(&reply, FileReply::Names(..)) {
+                    io.pending.remove(&id);
+                }
+                return Some((receive, reply));
+            }
+            None
+        });
+        let Some((receive, reply)) = next else { break };
+        let null = v8::null(tc).into();
+        let mut args = [null; 4];
+        let argc = match reply {
+            FileReply::Preview(bytes) => {
+                args[0] = bytes.and_then(|bytes| byte_array(tc, bytes)).map_or(null, Into::into);
+                1
+            }
+            FileReply::Visit(result) => {
+                let mut argc = 3;
+                match result {
+                    Ok(Some(VisitSnapshot { bytes, revision, stamp })) => {
+                        if let Some(bytes) = byte_array(tc, bytes) {
+                            args[0] = bytes.into();
+                            args[1] = v8::String::new(tc, &revision).unwrap().into();
+                            args[3] = v8::String::new(tc, &stamp).unwrap().into();
+                            argc = 4;
+                        } else {
+                            args[2] = v8::String::new(tc, "byte array too long for V8").unwrap().into();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => args[2] = v8::String::new(tc, &error).unwrap().into(),
+                }
+                argc
+            }
+            FileReply::Names(batch, count) => {
+                let names = v8::Array::new(tc, batch.len() as i32);
+                for (i, name) in batch.iter().enumerate() {
+                    let value = os_string::to_js(tc, name.as_os_str()).unwrap().into();
+                    names.set_index(tc, i as u32, value);
+                }
+                args[0] = names.into();
+                args[1] = v8::Integer::new_from_unsigned(tc, count as u32).into();
+                2
+            }
+            FileReply::InventoryDone => 2,
         };
-        receive.call(tc, recv, &[value]);
+        let recv = v8::undefined(tc).into();
+        receive.call(tc, recv, &args[..argc]);
         tc.perform_microtask_checkpoint();
     }
 }
 
 #[cfg(test)]
-mod preview_tests {
+mod file_io_tests {
     use super::*;
 
     #[test]
@@ -534,6 +909,7 @@ mod preview_tests {
         let name = CString::new(path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         assert_eq!(read_preview(&path), None);
+        assert_eq!(read_visit(&path, &AtomicBool::new(false)).err().as_ref().map(sys_msg).as_deref(), Some("not a regular file"));
         let opened = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -541,6 +917,95 @@ mod preview_tests {
             .unwrap();
         assert_eq!(read_preview_handle(opened), None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn offloaded_visit_preserves_raw_bytes_and_exact_disk_versions() {
+        let path = std::env::temp_dir().join(format!("edwin-offloaded-visit-{}", std::process::id()));
+        let (reply, completion) = mpsc::channel();
+        let worker = file_worker("edwin-test-read", reply).unwrap();
+        worker.send(FileRequest {
+            id: 0,
+            work: FileWork::Visit(path.clone()),
+            cancelled: Arc::new(AtomicBool::new(true)),
+        }).unwrap();
+        let (id, event) = completion.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(id, 0);
+        assert!(matches!(event, FileReply::Visit(Ok(None))));
+        let read = || {
+            worker.send(FileRequest {
+                id: 1,
+                work: FileWork::Visit(path.clone()),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }).unwrap();
+            let (id, event) = completion.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(id, 1);
+            let FileReply::Visit(result) = event else { panic!("expected a visit result") };
+            result
+        };
+        let check = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let visit = read().unwrap().unwrap();
+            assert_eq!(visit.bytes, bytes);
+            let file = std::fs::File::open(&path).unwrap();
+            assert_eq!(visit.revision, sys::file_revision(&file).unwrap());
+            assert_eq!(Some(visit.stamp), sys::file_stamp(&path));
+            visit.revision
+        };
+        let text = format!("\u{feff}{}", "text 😸\r\n".repeat(256 * 1024));
+        let revision = check(text.as_bytes());
+        assert_ne!(check("\u{feff}mixed\r\nnewlines\nlast\r".as_bytes()), revision);
+        check(b"\xff");
+        check(b"");
+        std::fs::File::create(&path).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
+        assert_eq!(read().err(), Some(format!("file exceeds {MAX_FILE_BYTES} bytes")));
+        std::fs::remove_file(&path).unwrap();
+        assert!(read().unwrap().is_none());
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(read().err().as_deref(), Some("is a directory"));
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inventory_reuses_unchanged_directories_and_refreshes_one_changed_directory() {
+        use std::fs::{File, create_dir_all, remove_dir_all, write};
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        use std::time::SystemTime;
+
+        let root = std::env::temp_dir().join(format!("edwin-incremental-inventory-{}", std::process::id()));
+        let changed = root.join("a");
+        let stable_name = Path::new(OsStr::from_bytes(b"b\xff"));
+        let stable = root.join(stable_name);
+        let stable_file = stable_name.join("stable.txt");
+        create_dir_all(&changed).unwrap();
+        create_dir_all(&stable).unwrap();
+        write(changed.join("first.txt"), "").unwrap();
+        write(stable.join("stable.txt"), "").unwrap();
+        write(stable.join(".hide"), "").unwrap();
+        symlink(&stable, root.join("same-directory")).unwrap();
+        symlink(stable.join("stable.txt"), root.join("file-link")).unwrap();
+        let mut inventory = Inventory::default();
+        let cancelled = AtomicBool::new(false);
+        let scan = |inventory: &mut Inventory| {
+            let mut files = Vec::new();
+            inventory.scan(root.clone(), false, &cancelled, |batch, count| {
+                files.extend(batch.into_iter().map(|path| path.strip_prefix(&root).unwrap().to_owned()));
+                assert_eq!(files.len(), count);
+                true
+            });
+            files
+        };
+        assert_eq!(scan(&mut inventory), [PathBuf::from("file-link"), PathBuf::from("a/first.txt"), stable_file.clone()]);
+        let stable_checked = inventory.dirs[&stable].checked;
+        write(changed.join("new.txt"), "").unwrap();
+        // Force a different stamp even on mounts whose mtime resolution is coarse.
+        File::open(&changed).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(scan(&mut inventory), [
+            PathBuf::from("file-link"), PathBuf::from("a/first.txt"), PathBuf::from("a/new.txt"), stable_file,
+        ]);
+        assert_eq!(inventory.dirs[&stable].checked, stable_checked);
+        remove_dir_all(root).unwrap();
     }
 }
 
@@ -1689,6 +2154,10 @@ fn program_poll(
         set_text(scope, obj, "status", status);
         let truncated = v8::Boolean::new(scope, update.stdout_truncated).into();
         set(scope, obj, "stdoutTruncated", truncated);
+        if update.ssh_commit_sent {
+            let sent = v8::Boolean::new(scope, true).into();
+            set(scope, obj, "sshCommitSent", sent);
+        }
     }
     rv.set(obj.into());
 }
@@ -1703,6 +2172,16 @@ fn program_cancel(
     }
 }
 
+fn ssh_commit_authorize(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    if let Some(id) = args.get(0).uint32_value(scope) {
+        program::authorize_ssh_commit(id);
+    }
+}
+
 /// Every native, by its name on __n. The startup snapshot refers to them by their place in this list, so the
 /// binary that made it and the one that restores it must agree: both are built from this file. (A macro, as
 /// V8 wants each callback as its own zero-sized function item, not a function pointer.)
@@ -1713,7 +2192,8 @@ macro_rules! natives {
             "eprint" eprint, "env" env, "cwd" cwd, "now" now,
             "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat,
             "fileStamp" file_stamp, "sameFile" same_file, "realpath" realpath, "readDir" read_dir,
-            "previewFile" preview_file, "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
+            "previewFile" preview_file, "visitFile" visit_file, "inventoryFiles" inventory_files, "cancelFileIo" cancel_file_io,
+            "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
             "decodeUtf8" decode_utf8, "encodeUtf8" encode_utf8,
             #[cfg(unix)] "pathFromBytes" path_from_bytes,
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree,
@@ -1727,6 +2207,7 @@ macro_rules! natives {
             "moduleInstalledDir" module_installed_dir, "moduleManageStart" module_manage_start,
             "moduleManagePoll" module_manage_poll, "moduleManageCancel" module_manage_cancel,
             "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel,
+            "sshCommitAuthorize" ssh_commit_authorize,
             "withStorageLock" with_storage_lock,
             "sshInputCreate" ssh_input_create, "sshInputAppend" ssh_input_append, "sshInputDrop" ssh_input_drop,
             #[cfg(target_os = "linux")] "procSpawn" proc_spawn,
@@ -2955,4 +3436,60 @@ mod syntax_tests {
       }
       errors.length ? errors.join('\n') : 'ok'
     "#;
+}
+
+#[cfg(test)]
+mod visit_cancellation_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_visit_releases_the_queue_but_not_the_worker_slot() {
+        // Receiving the work without publishing completion represents a worker stuck in an OS call.
+        let mut visits = VisitLane::default();
+        let lanes = visits.workers.each_mut().map(|slot| {
+            let (requests, work) = mpsc::channel();
+            *slot = Some(VisitWorker { requests, active: None });
+            work
+        });
+        let (reply, _) = mpsc::channel();
+        for id in 1..=VISIT_WORKERS as u32 + 1 {
+            visits.queued.push_back(FileRequest {
+                id,
+                work: FileWork::Visit(PathBuf::new()),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        visits.dispatch(&reply);
+        assert_eq!(visits.queued.len(), VISIT_WORKERS);
+        for (i, lane) in lanes.iter().enumerate() {
+            let active = lane.try_recv().unwrap();
+            assert_eq!(active.id, i as u32 + 1);
+            visits.dispatch(&reply);
+            assert_eq!(visits.queued.len(), VISIT_WORKERS - i);
+            active.cancelled.store(true, Ordering::Relaxed);
+            visits.dispatch(&reply);
+        }
+        assert_eq!(visits.queued.len(), 1, "no fourth thread can be created");
+        visits.completed(1);
+        visits.dispatch(&reply);
+        assert_eq!(lanes[0].try_recv().unwrap().id, VISIT_WORKERS as u32 + 1);
+        assert!(visits.queued.is_empty());
+    }
+
+    #[test]
+    fn visit_reader_checks_cancellation_between_bounded_reads() {
+        struct CancelOnRead<'a>(&'a AtomicBool);
+        impl Read for CancelOnRead<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                assert_eq!(bytes.len(), 64 * 1024);
+                self.0.store(true, Ordering::Relaxed);
+                Ok(bytes.len())
+            }
+        }
+        let cancelled = AtomicBool::new(false);
+        let mut reader = VisitReader { reader: CancelOnRead(&cancelled), cancelled: &cancelled };
+        let mut bytes = vec![0; 128 * 1024];
+        assert_eq!(reader.read(&mut bytes).unwrap(), 64 * 1024);
+        assert_eq!(reader.read(&mut bytes).unwrap_err().kind(), std::io::ErrorKind::ConnectionAborted);
+    }
 }

@@ -41,7 +41,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { fileURLToPath } from 'node:url';
 import { ProtoError } from './proto.mts';
-import { jsonToScheme } from './threads.mts';
+import { Aborted, jsonToScheme } from './threads.mts';
 import type { IncomingHttpHeaders } from 'node:http';
 import type { Server, Log, Lisp, SchemeValue, ModelsConfig, ModelBackendConfig } from './main.mts';
 import type { Client } from './session.mts';
@@ -95,9 +95,9 @@ export interface UsageSummary {
 /* A sample being streamed to a web client (§12.2). */
 export interface ToolAnswer { error?: string; result?: unknown }
 export interface SampleStream {
-  sid: string; client: Client; tab: string | null; text: string;
+  text: string;
   pending: Map<string, { resolve: (a: ToolAnswer) => void; reject: (e: unknown) => void }>;
-  ended: boolean; thread: Thread | null;
+  ended: boolean; job: EdJob<ModelResult> | null;
 }
 type SampleError = { t: 'sample.error'; sid: string; code: string; message: string; text?: string };
 
@@ -399,7 +399,7 @@ export class Models {
   declare credentials: Map<string, string | null>;
   declare backends: Map<string, Backend>;
   declare gate: Gate; declare http: Http; declare usageFile: string;
-  declare streams: Map<string, SampleStream>;
+  declare streams: Map<Client, Map<string, SampleStream>>;
   declare requests: Map<number, RequestRecord>;
   declare stopped: boolean;
   constructor(server: Server) {
@@ -410,7 +410,7 @@ export class Models {
     this.gate = new Gate(MAX_CONCURRENT);
     this.http = new Http(this.S, this.log);
     this.usageFile = path.join(server.cfg.stateDir, 'usage.jsonl');
-    this.streams = new Map();                           // `${cid}/${sid}` -> a sample stream
+    this.streams = new Map();                           // connection -> sid -> sample stream
     this.requests = new Map();                          // thread id -> {backend, model, tier, caller, startedAt}
     this.stopped = false;
   }
@@ -756,49 +756,97 @@ export class Models {
     const { model, tier } = b.resolve(msg.modelTier, msg.model);
     return { model, tier, messages, tools: Array.isArray(tools) ? tools.filter(t => t && typeof t.name === 'string') : [], effort: typeof effort === 'string' && effort ? effort : null, caller: caller || 'web' };
   }
-  streamKey(client: Client, sid: string): string { return `${client.cid}/${sid}`; }
   onSample(client: Client, msg: WireMessage) {
     const S = this.S;
+    if (client.closed) return;
     const sid = msg.sid;
     if (typeof sid !== 'string' || !sid) throw new ProtoError('bad_request', 'sample needs a sid');
     const fail = (code: string, message: string, text?: string) => { const m: SampleError = { t: 'sample.error', sid, code, message }; if (text) m.text = text; client.send(m); };
     /* §7.9: streams are routed only for web clients, which deliver them to a page's tab. */
     if (client.kind !== 'web') { fail('bad_request', 'sample streams are routed for web clients only'); return; }
-    if (this.streams.has(this.streamKey(client, sid))) { fail('bad_request', `stream ${sid} is already running`); return; }
+    const existing = this.streams.get(client);
+    if (existing?.has(sid)) { fail('bad_request', `stream ${sid} is already running`); return; }
     const b = this.currentBackend();
     if (!this.usable(b)) { fail('sampling_disabled', b && b.credential ? `no language model: ${b.credential.__print()} is not loaded` : 'no language model is configured'); return; }
     if (Buffer.byteLength(JSON.stringify(msg.input ?? '')) + Buffer.byteLength(JSON.stringify(msg.images ?? [])) > MAX_PROMPT_BYTES) { fail('too_large', `the prompt is over ${MAX_PROMPT_BYTES >> 20} MiB`); return; }
     let req: ModelRequest;
     try { req = this.sampleRequest(b!, msg); } catch (e) { fail('bad_request', e.message); return; }
-    const stream: SampleStream = { sid, client, tab: typeof msg.tab === 'string' ? msg.tab : null, text: '', pending: new Map(), ended: false, thread: null };
-    const key = this.streamKey(client, sid);
-    this.streams.set(key, stream);
+    const tab = typeof msg.tab === 'string' ? msg.tab : null;
+    const stream: SampleStream = { text: '', pending: new Map(), ended: false, job: null };
+    const streams = existing ?? new Map<string, SampleStream>();
+    if (!existing) this.streams.set(client, streams);
+    streams.set(sid, stream);
+    const finish = () => {
+      stream.ended = true;
+      streams.delete(sid);
+      if (!streams.size) this.streams.delete(client);
+    };
     const self = this;
     const send = (m: WireMessage) => { if (!stream.ended && !client.closed) client.send(m); };
     const cancelled = () => new S.SchemeError('cancelled', 'the sample was cancelled', []);
-    stream.thread = this.server.threads.spawn(function* () {
+    let context: EdJobContext | undefined, failure: { error: unknown } | null = null;
+    const thread = this.server.threads.spawn(function* () {
       try {
         const r = yield* self.completeG(b!, req, {
-          onText: full => { if (client.closed) throw cancelled(); if (full !== stream.text) { stream.text = full; send({ t: 'sample.text', sid, text: full }); } },
+          onText: full => {
+            if (client.closed) { stream.job?.cancel(); throw cancelled(); }
+            if (full !== stream.text) {
+              context?.write(full.slice(stream.text.length));
+              context?.progress({ message: 'Writing' });
+              stream.text = full;
+              send({ t: 'sample.text', sid, text: full });
+            }
+          },
           /* R12.5: the tool runs in the tab that asked; the thread waits for its tool_result or tool_error. */
           *toolG(call: ToolCallRequest) {
-            if (client.closed) throw cancelled();
-            const p = new Promise<ToolAnswer>((resolve, reject) => { stream.pending.set(call.callId, { resolve, reject }); });
-            send({ t: 'sample.tool', sid, callId: call.callId, name: call.name, input: call.input });
-            const a: ToolAnswer = yield new S.Block(p, `tool ${call.name} in the tab`);
-            return a.error !== undefined ? `Error: ${a.error}` : (typeof a.result === 'string' ? a.result : JSON.stringify(a.result ?? ''));
+            if (client.closed) { stream.job?.cancel(); throw cancelled(); }
+            const p = Promise.withResolvers<ToolAnswer>();
+            stream.pending.set(call.callId, p);
+            context?.progress({ message: `Waiting for ${call.name}` });
+            try {
+              send({ t: 'sample.tool', sid, callId: call.callId, name: call.name, input: call.input });
+              const a: ToolAnswer = yield new S.Block(p.promise, `tool ${call.name} in the tab`);
+              context?.progress({ message: 'Thinking' });
+              return a.error !== undefined ? `Error: ${a.error}` : (typeof a.result === 'string' ? a.result : JSON.stringify(a.result ?? ''));
+            } finally { stream.pending.delete(call.callId); }
           },
         });
         send({ t: 'sample.done', sid, text: r.text, truncated: r.truncated, modelTierApplied: r.tier, modelApplied: r.model });
+        return r;
       } catch (e) {
+        failure = { error: e };
         const m: SampleError = { t: 'sample.error', sid, code: self.codeOf(e), message: self.messageOf(e) };
         if (stream.text) m.text = stream.text;
         send(m);
-      } finally { stream.ended = true; self.streams.delete(key); }
-    }, { kind: 'background', name: `sample ${sid}`, by: { kind: 'web', cid: client.cid, device: client.device, tab: stream.tab }, debugOnError: false });
+      } finally { finish(); }
+    }, { kind: 'background', name: `sample ${sid}`, by: { kind: 'web', cid: client.cid, device: client.device, tab }, debugOnError: false });
+    const stop = () => {
+      const error = cancelled();
+      for (const waiter of stream.pending.values()) waiter.reject(error);
+      stream.pending.clear();
+      thread.interrupt(error);
+      return thread.done.then(() => {}, () => {
+        // Interrupting a never-entered generator cannot run its catch/finally.
+        if (!stream.ended) {
+          send({ t: 'sample.error', sid, code: 'cancelled', message: 'the sample was cancelled' });
+          finish();
+        }
+      });
+    };
+    const jobs: EdJobs = this.server.Ed.jobs;
+    const job = stream.job = jobs.start<ModelResult>({ name: `Sample ${b!.name}`, kind: 'ai', quiet: true }, ctx => {
+      context = ctx;
+      ctx.progress({ message: 'Thinking' });
+      ctx.onCancel(stop);
+      return thread.done.then(value => {
+        if (failure) throw failure.error;
+        return value;
+      });
+    });
+    void job.promise.catch(() => { if (job.state === 'cancelled' && !context) void stop(); });
   }
   onToolAnswer(client: Client, msg: WireMessage) {
-    const s = this.streams.get(this.streamKey(client, typeof msg.sid === 'string' ? msg.sid : ''));
+    const s = this.streams.get(client)?.get(typeof msg.sid === 'string' ? msg.sid : '');
     if (!s || typeof msg.callId !== 'string') return;
     const p = s.pending.get(msg.callId); if (!p) return;
     s.pending.delete(msg.callId);
@@ -807,9 +855,12 @@ export class Models {
   }
   /* R12.8: cancel aborts the HTTP request (the thread is interrupted at its wait and tears it down). */
   onCancel(client: Client, msg: WireMessage) {
-    const s = this.streams.get(this.streamKey(client, typeof msg.sid === 'string' ? msg.sid : ''));
-    if (!s || !s.thread) return;
-    s.thread.interrupt(new this.S.SchemeError('cancelled', 'the sample was cancelled', []));
+    const s = this.streams.get(client)?.get(typeof msg.sid === 'string' ? msg.sid : '');
+    s?.job?.cancel();
+  }
+  onDisconnect(client: Client) {
+    const streams = this.streams.get(client);
+    if (streams) for (const stream of streams.values()) stream.job?.cancel();
   }
   limits() { const b = this.currentBackend(); return { maxPromptBytes: MAX_PROMPT_BYTES, images: !!(b && b.images), tools: true }; }
 
@@ -852,6 +903,7 @@ export class Models {
     server.onMessage('tool_result', (client, msg) => this.onToolAnswer(client, msg));
     server.onMessage('tool_error', (client, msg) => this.onToolAnswer(client, msg));
     server.onMessage('cancel', (client, msg) => this.onCancel(client, msg));
+    server.onDisconnect(client => this.onDisconnect(client));
     /* `call{cmd: "sample-limits"}` (§12.2): what a sample may carry. */
     server.defineCommand('sample-limits', () => ({ value: this.limits() }));
     server.defineCommand('model-usage', (client, args) => { const d = Array.isArray(args) && Number.isInteger(args[0]) && (args[0] as number) > 0 ? args[0] as number : USAGE_DAYS; return { value: this.usage(d) }; });
@@ -946,32 +998,76 @@ export class Models {
     D('%backend-usable?', 'name-or-backend', '#t when the backend can be used now (R12.4).', ([x]) => this.usable(this.backendNamed(x)));
     D('%current-backend', '', 'The backend gptel-backend names, or the default.', () => this.currentBackend() || false);
 
-    /* One request on the calling thread (blocking): the Scheme callback runs between chunks, at a blocking point. */
+    const jobs: EdJobs = server.Ed.jobs;
+    const runningGptel = (owner: unknown) => jobs.list().find(j => j.kind === 'ai' && j.name.startsWith('gptel ') && j.state === 'running' && j.owner === owner);
+    D('%gptel-running?', 'buffer', '#t while a gptel request is running in BUFFER.', ([b]) => !!runningGptel(b));
+    D('%gptel-abort', 'buffer', 'Cancel the gptel request running in BUFFER, if any.', ([b]) => {
+      const job = runningGptel(b);
+      if (!job) return false;
+      job.cancel(); return true;
+    });
+
+    function gptelThread(b: Backend, req: ModelRequest, owner: EdJobOwner, marker: SchemeValue,
+        cb: SchemeValue, done: SchemeValue, fail: SchemeValue, foreground = false) {
+      const label = `gptel ${b.name}`;
+      let context: EdJobContext, failure: { error: unknown } | null = null;
+      const thread = server.threads.spawn(function* () {
+        let size = 0;
+        try {
+          const r = yield* self.completeG(b, req, {
+            onText(full) { context.write(full.slice(size)); size = full.length; context.progress({ message: 'Writing' }); },
+            onTextG: cb ? function* (text) { yield* S.applyG(cb, [text]); } : null,
+          });
+          const result = self.resultAlist(r);
+          if (done) yield* S.applyG(done, [result]);
+          return foreground ? result : r.text;
+        } catch (e) {
+          if (e instanceof S.Unwind) throw e;
+          const error = e instanceof S.SchemeError ? e : new S.SchemeError('error', self.messageOf(e), []);
+          failure = { error };
+          if (fail) yield* S.applyG(fail, [error]);
+          return false;
+        }
+      }, { kind: 'background', name: label, buffer: typeof owner === 'string' ? null : owner, by: { kind: 'agent', agent: `gptel:${b.name}` }, debugOnError: false });
+      const job = jobs.start({
+        name: label, owner, foreground, kind: 'ai', quiet: !foreground && !!fail,
+        placeholder: marker ? { buffer: marker.buffer, position: () => marker.pos ?? 0 } : undefined,
+      }, ctx => {
+        context = ctx;
+        ctx.progress({ message: 'Thinking' });
+        ctx.onCancel(() => { thread.kill(); return thread.done.then(() => {}, () => {}); });
+        return thread.done.then(value => {
+          if (failure) throw failure.error;
+          return value;
+        }, e => {
+          if (e instanceof Aborted) job.cancel();
+          throw e;
+        });
+      });
+      // The Scheme API still returns its thread. A job cancelled before launch must stop it too.
+      void job.promise.catch(() => { if (job.state === 'cancelled') thread.kill(); });
+      if (marker) void thread.done.then(() => marker.release(), () => marker.release());
+      return { thread, job };
+    }
+
+    /* A synchronous Scheme caller waits on a tracked request; its own interruption leaves the request. */
     blocking('%model-request', 'backend request [on-text]', 'Run REQUEST (an alist: prompt or messages, system, model, tier, max-tokens, effort, temperature, caller) on BACKEND, waiting for the answer; ON-TEXT gets the cumulative text as it streams. Returns an alist (text truncated model tier input-tokens output-tokens rounds).',
       function* ([bx, alist, onText]: SchemeValue[]) {
         const b = self.requireUsable(self.backendNamed(bx, 'gptel'), 'gptel');
         const req = self.requestOf(b, alist, 'gptel');
         const cb = onText === undefined || onText === false ? null : S.proc(onText, '%model-request');
-        const r = yield* self.completeG(b, req, { onTextG: cb ? function* (t) { yield* S.applyG(cb, [t]); } : null });
-        return self.resultAlist(r);
+        const { job } = gptelThread(b, req, server.Ed.E.current, null, cb, null, null, true);
+        return yield new S.Block(job.promise, 'a model answer');
       });
     /* The same on a new background thread attributed to the agent gptel:<backend> (R12.9); returns the thread. */
-    D('%model-stream', 'backend request on-text on-done on-error', 'Start REQUEST on BACKEND on a background thread whose edits are attributed to the agent "gptel:<backend>". ON-TEXT gets the cumulative text as it streams, ON-DONE the result alist, ON-ERROR the condition. Returns the thread.', ([bx, alist, onText, onDone, onError]: SchemeValue[]) => {
+    D('%model-stream', 'backend request on-text on-done on-error [marker]', 'Start a tracked REQUEST on a background thread attributed to "gptel:<backend>". Optional MARKER follows the insert point. Return the producer thread.', ([bx, alist, onText, onDone, onError, marker]: SchemeValue[]) => {
       const b = self.requireUsable(self.backendNamed(bx, 'gptel'), 'gptel');
       const req = self.requestOf(b, alist, 'gptel');
       const cb = onText === undefined || onText === false ? null : S.proc(onText, '%model-stream');
       const done = onDone === undefined || onDone === false ? null : S.proc(onDone, '%model-stream');
       const fail = onError === undefined || onError === false ? null : S.proc(onError, '%model-stream');
-      return server.threads.spawn(function* () {
-        try {
-          const r = yield* self.completeG(b, req, { onTextG: cb ? function* (t) { yield* S.applyG(cb, [t]); } : null });
-          if (done) yield* S.applyG(done, [self.resultAlist(r)]);
-          return r.text;
-        } catch (e) {
-          if (fail && !(e instanceof S.Unwind)) { yield* S.applyG(fail, [e instanceof S.SchemeError ? e : new S.SchemeError('error', self.messageOf(e), [])]); return false; }
-          throw e;
-        }
-      }, { kind: 'background', name: `gptel ${b.name}`, by: { kind: 'agent', agent: `gptel:${b.name}` }, debugOnError: false });
+      if (marker && !(marker instanceof server.Ed.Marker)) throw S.typeErr('marker', marker, '%model-stream');
+      return gptelThread(b, req, marker?.buffer || null, marker, cb, done, fail).thread;
     });
     /* The usage summary with Scheme-style keys: ((days . 30) (requests . n) (input-tokens . n) (by-model . ((name . ((requests . n) ...)))) ...). */
     const kebab = (k: string) => k.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
@@ -981,7 +1077,10 @@ export class Models {
   }
   shutdown() {
     this.stopped = true;
-    for (const s of this.streams.values()) { s.ended = true; if (s.thread) s.thread.interrupt(new this.S.SchemeError('cancelled', 'edwind is stopping', [])); }
+    for (const streams of this.streams.values()) for (const stream of streams.values()) {
+      stream.ended = true;
+      stream.job?.cancel();
+    }
     this.streams.clear();
   }
 }

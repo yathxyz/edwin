@@ -311,6 +311,37 @@ test('§12.2 sample: the stream of a web client in the shape edit_client.rs rout
   cli.close(); web.close();
 });
 
+test('a sample waiting for a tool is cancelled when its exact connection closes', async () => {
+  const web = await client({ kind: 'web' });
+  const peer = await client({ kind: 'web', cid: web.cid });
+  try {
+    const sid = 'waiting-tool', tools = [{ name: 'read_node', description: 'd', inputSchema: { type: 'object' } }];
+    const start = async (c: EditClient, input: string) => {
+      c.send({ t: 'sample', sid, tab: 'tab', input, tools });
+      const m = await c.next(m => m.sid === sid && (m.t === 'sample.tool' || m.t === 'sample.error'));
+      assert.equal(m.t, 'sample.tool', JSON.stringify(m));
+      return m.callId;
+    };
+    await start(web, 'closing connection');
+    const callId = await start(peer, 'surviving connection');
+    assert.equal((await peer.call('status')).value.modelRequests, 2);
+
+    web.close();
+    const deadline = Date.now() + 5000;
+    let active: number;
+    for (;;) {
+      active = (await peer.call('status')).value.modelRequests;
+      if (active !== 2 || Date.now() >= deadline) break;
+      await sleep(20);
+    }
+    assert.equal(active, 1, 'disconnect released just the model slot blocked on the closed connection');
+    peer.send({ t: 'tool_result', sid, callId, result: 'survived' });
+    const done = await peer.next(m => m.sid === sid && (m.t === 'sample.done' || m.t === 'sample.error'));
+    assert.equal(done.t, 'sample.done', JSON.stringify(done));
+    assert.equal(done.text, 'Tool said: survived');
+  } finally { web.close(); peer.close(); }
+});
+
 test('R12.8, R12.13: cancel aborts the HTTP request; rate limits are retried; four requests run at once and the rest queue', async () => {
   const web = await client({ kind: 'web' });
   web.send({ t: 'sample', sid: 'slow1', tab: 't', input: 'slow please', caller: 'board' });
@@ -381,7 +412,7 @@ test('R12.9, R12.14: gptel-send streams into the buffer as the agent gptel:<back
   assert.ok(writers.some((b: Msg) => b.kind === 'agent' && b.agent === 'gptel:anthropic'), JSON.stringify(writers));
   /* Nothing to send; a request per buffer. */
   assert.equal((await w.request({ t: 'call', form: '(with-current-buffer (get-buffer-create "*empty*") (gptel-send))', ctx: {} })).error.condition, 'user-error');
-  for (let i = 0; i < 50 && await value(w, '(null? gptel--running)') !== '#t'; i++) await sleep(20);
+  for (let i = 0; i < 50 && (await w.request({ t: 'call', form: '(%gptel-running? (current-buffer))', ctx: {}, buf: id })).value !== '#f'; i++) await sleep(20);
   assert.equal((await w.request({ t: 'call', form: '(gptel-abort)', ctx: {}, buf: id })).msg, 'gptel: no request is running here');
   /* Accounting: one line per request, never the prompt or the key; model-usage sums them. */
   await sleep(50);

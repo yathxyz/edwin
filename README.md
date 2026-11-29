@@ -89,6 +89,25 @@ procedure property to the symbol `once`.
 
 See [live Scheme development](docs/live-scheme.md) for inline evaluation, the REPL, debugger and source navigation.
 
+## Background jobs
+
+`M-x list-jobs` lists active work and up to 32 recent results, retained for at most one minute.
+In `*Jobs*`, `c` cancels the job under point, `RET` shows its output or error, and `q` closes the list.
+`C-g` stops waiting for a job without cancelling it. Use `c` to stop the underlying work.
+Closing a project or killing a buffer cancels its jobs. Failed jobs report once in the echo area.
+An attached frame also lists the daemon's jobs; cancelling a daemon job there stops it on edwind.
+The jobs list, project actions, tangling, and AI requests run once at the main cursor.
+Commands that call `start-job` must not be replayed per cursor; mark them `multiple-cursors` `once`.
+Palette file picks leave typing live for local, SSH, and edwind files. A late open does not
+replace a newer window selection.
+
+The mode line shows activity after 300 ms, with a count in the selected window and an indicator
+on the job's buffer. Work with known progress shows a short bar. Set `(set-animations! #f)` to
+keep indicators static; the browser also respects the system's reduced-motion preference.
+`(set! job-spinner-style 'ascii)` selects the default set (`ascii`, `dots`, or `bar`).
+Use `(set-job-spinner-style! 'network 'dots)` for a kind, or define your own one-cell frames with
+`(define-spinner-frames! 'cycle "1234")`. See [the job API](docs/threads.md#visible-editor-jobs).
+
 ## Tabs and saved layouts
 
 A tab is a set of split windows with its own selected window, buffer history, and window undo/redo.
@@ -122,7 +141,7 @@ it at the current zoom. Saved layouts do not change the window's text size.
 
 Restore asks before opening new paths outside the working directory, unusual daemon IDs, or any
 `/ssh:…` path, including paths in hidden histories. Answering no leaves the current layout in place.
-SSH restores run asynchronously and `C-g` cancels the read. The JSON is limited to 256 KiB, 32 tabs,
+SSH restores run asynchronously, and `C-g` stops the foreground wait. The JSON is limited to 256 KiB, 32 tabs,
 128 windows, and 20 history entries per tab or window. New files must be regular, at most 16 MiB each
 and within a 64 MiB restore budget. A small terminal shows only the selected pane when splits cannot
 fit, and hides the tab strip below four rows.
@@ -299,17 +318,19 @@ timeout. Edwin asks masters to exit when it retires their connections or shuts d
 the same `EDWIN_SSH`/`ssh.exe` route without multiplexing because Microsoft OpenSSH does not
 provide it. The file client is not available to browser frames or a client attached to a remote edwind.
 
-Reads show progress and `C-g` cancels the wait and stops the local SSH process. Remote project
-search stops on channel close and has a 30-second server-side deadline. A read is limited to
-64 MiB of SSH output. `C-x C-s` or `:w` stages writes privately, preserves the target's owner,
-group, mode and access metadata or refuses the save, and syncs the replacement before reporting it
-saved. If the file changed or vanished, Edwin asks before replacing it; `M-x remote-check-file`
-checks without writing. Edwin saves to the same directory serialize. New files never overwrite a
-racing creation. For an existing file, an external writer that ignores the lock can still win the
-window between Edwin's final version check and rename; POSIX has no conditional replacement.
+Reads show progress. `C-g` abandons a foreground wait; cancel the transfer in `*Jobs*` to
+stop it. Remote project search stops on channel close and has a 30-second server-side
+deadline. A read is limited to 64 MiB of SSH output. `C-x C-s` or `:w` stages writes privately,
+preserves the target's owner, group, mode and access metadata or refuses the save, and syncs the
+replacement before reporting it saved. If the file changed or vanished, Edwin asks before
+replacing it; `M-x remote-check-file` checks without writing. Edwin saves to the same directory
+serialize. New files never overwrite a racing creation. For an existing file, an external writer
+that ignores the lock can still win the window between Edwin's final version check and rename;
+POSIX has no conditional replacement.
 
-A dropped connection leaves edits intact and marks the buffer. Save tries a fresh connection once;
-if the rename completed but its reply was lost, the retry asks before writing again.
+Before commit authorization, cancelling the upload cannot publish it. After authorization the
+job waits for acknowledgement; a lost acknowledgement or forced exit reports an unknown outcome.
+Edwin will not silently retry an authorized commit. Check the remote file before retrying.
 
 By default the first save in a visit creates a private backup beside the target (`name~`, or a
 versioned name if occupied). Each idle modified buffer auto-saves to its own private `#name.ID#`

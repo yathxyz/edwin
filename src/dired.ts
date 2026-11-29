@@ -28,7 +28,7 @@ interface DiredFs {
   version?(dir: string): string;
   mtime?(dir: string): number | null;
   resolve(path: string): DiredPlace | Promise<DiredPlace>;
-  visit(name: string): EdBuffer | null | Promise<EdBuffer | false | null>;
+  visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | false | null>;
   removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdDiredDeletion>;
   rename(src: string, dst: string): Promise<unknown>;
   copy(src: string, dst: string): Promise<unknown>;
@@ -75,7 +75,7 @@ async function rpc(cmd: string, a: Record<string, unknown>): Promise<unknown> {
 const SERVED: DiredFs = {
   list: dir => rpc('fs-list', dir === null ? {} : { dir }) as Promise<DiredListing>,
   resolve: p => (rpc('fs-stat', { path: p }) as Promise<{ id: string | null; entry: DiredEntry | null }>).then(r => ({ dir: !!r.entry && isDirEntry(r.entry), name: r.id ?? p })),
-  visit: id => Ed.sync.visit(id),
+  visit: (id, display, background) => Ed.sync.visit(id, display, background),
   removeAt: (dir, identity, name, recursive) => rpc('fs-delete', { dir, identity, name, recursive }) as Promise<EdDiredDeletion>,
   rename: (src, dst) => rpc('rename-file', { src, dst }),
   copy: (src, dst) => rpc('fs-copy', { src, dst }),
@@ -111,7 +111,7 @@ function localFs(f: EdHostFiles, t: EdHostTree): DiredFs {
     version: dir => version(t.names(dir)),
     mtime: dir => { const e = t.entry(dir); return e ? e.mtime : null; },
     resolve(p) { const e = t.entry(f.resolve(p)); return { dir: !!e && isDirEntry(e), name: p }; },
-    visit: name => Ed.openLocalFile(name, true),
+    visit: (name, display = true, background) => Ed.openLocalFile(name, display, undefined, background),
     async removeAt(dir, identity, name, recursive) { return io(() => t.removeAt(dir, identity, name, recursive)); },
     async rename(from, dst) {
       const src = f.resolve(from); need(src);
@@ -366,13 +366,18 @@ H.readFileName = (prompt, start) => {
 };
 /* Outside Dired a local file falls through to the normal visit hook. From Dired a file, like a
    directory, is opened by the same backend that supplied its completion candidates. */
-H.findDirectory = (name, localOnly) => {
+H.findDirectory = (name, localOnly, background) => {
   const origin = localOnly === undefined ? (cur().dired as Dired | undefined)?.fs : undefined;
   const fs = localOnly && !H.remoteFiles?.isPath(name) ? local() : pathBackend(name, origin);
   if (!fs) return null;
   if (name.endsWith('/')) return show(stripSlash(name), null, fs);
   if (!origin && E.buffers.some(b => b.file === name || b.shared && b.id === name)) return null;
-  const finish = (r: DiredPlace) => r.dir ? show(name, null, fs) : (origin || fs === SERVED) ? fs.visit(r.name) : null;
+  const finish = (r: DiredPlace) => {
+    if (r.dir) return show(name, null, fs);
+    if (!origin && fs !== SERVED) return null;
+    // A detached local visit returns null immediately; this path has already been handled.
+    return fs.visit(r.name, true, background) ?? false;
+  };
   const r = fs.resolve(name);
   return r instanceof Promise ? r.then(finish) : finish(r);
 };
@@ -399,7 +404,7 @@ CMD('dired-jump', '', '', 'List the directory of the current buffer, with point 
 });
 CMD('dired-find-file', '', '', 'Visit the file at point, or enter the directory (RET).', async () => {
   const b = cur(), d = diredOf(b), e = needEntry(b), p = join(d.dir, e.name);
-  if (!isDirEntry(e)) return d.fs.visit((await d.fs.resolve(p)).name);
+  if (!isDirEntry(e)) return d.fs.visit((await d.fs.resolve(p)).name, true, true);
   await enter(b, p); return false;
 });
 async function up(b: EdBuffer) {

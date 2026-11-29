@@ -144,8 +144,7 @@ async function runFormatter(b: EdBuffer): Promise<FormatResult> {
   const p = Ed.proc.spawn(launch.argv, { cwd: dir || undefined, env: launch.env, clearEnv: launch.clearEnv,
     timeout: FORMAT_TIMEOUT, maxBytes: FORMAT_MAX_BYTES, lossy: false, onOut: s => { out.push(s); }, onErr: s => { err.push(s); } });
   try { if (text) p.write(text); p.closeStdin(); } catch (e) { p.kill('KILL'); throw e; }
-  const exit = Object.assign(p.exit, { cancel: () => { p.kill('KILL'); } });
-  const x = await (EdPool.interruptible ? EdPool.interruptible(exit) : exit);
+  const x = await Ed.jobs.waitFor(p.exit, () => { p.kill('KILL'); });
   const result = out.join('');
   const left = (msg: string): FormatResult => ({ changed: false, failed: true, msg });
   const failed = (msg: string) => { const line = keepError(err.join('')); return left(line ? `${msg}: ${line}` : msg); };

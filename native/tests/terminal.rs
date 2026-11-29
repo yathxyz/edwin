@@ -527,6 +527,27 @@ fn write_file_forces_byte_exact_round_trips_without_text_edits() {
 }
 
 #[test]
+fn large_interactive_visit_preserves_utf16_bom_and_crlf_when_saved() {
+    let d = workdir("large-visit-coding");
+    std::fs::write(d.join("origin.txt"), "original buffer\n").unwrap();
+    let body = "More text with é and 𝄞.\r\n".repeat(8192);
+    let file = d.join("large.txt");
+    std::fs::write(&file, utf16_bom(&format!("café header\r\n{body}"), false)).unwrap();
+    let mut t = Pty::spawn(&d, &["origin.txt"], &[]);
+    t.ready();
+    let from = t.out.len();
+    t.keys(":e large.txt\r");
+    t.wait_for(from, "café header".as_bytes());
+    let from = t.out.len();
+    t.keys("A!").wait_for(from, b"-- INSERT --");
+    let from = t.out.len();
+    t.esc().wait_for(from, b"\x1b[2 q");
+    t.keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(std::fs::read(file).unwrap(), utf16_bom(&format!("café header!\r\n{body}"), false));
+}
+
+#[test]
 fn explicit_revert_and_save_coding_override_auto_detection() {
     let d = workdir("coding-commands");
     let p = d.join("coding.txt");
@@ -1127,8 +1148,8 @@ fn a_dash_edits_standard_input() {
     assert_eq!(read(d.join("out.txt")), "piped text�\n");
 }
 
-// The encoder starts each changed grid row with CUP to column 1. Ignore styling and any
-// same-row repositioning; count both copies within one physical row and synchronized draw.
+// A partial redraw can start at any column. Count both copies within one physical
+// row and synchronized draw, even when unchanged cells before them were skipped.
 fn side_diff_paired_row(out: &[u8], marker: &[u8]) -> Option<usize> {
     let (mut row, mut hits) = (0, 0);
     for part in out.split(|&b| b == b'\x1b') {
@@ -1140,12 +1161,17 @@ fn side_diff_paired_row(out: &[u8], marker: &[u8]) -> Option<usize> {
         };
         let params = &csi[..end];
         match csi[end] {
-            b'H' if params.ends_with(b";1") => {
-                row = std::str::from_utf8(&params[..params.len() - 2])
+            b'H' => {
+                let next = std::str::from_utf8(params)
                     .ok()?
+                    .split_once(';')?
+                    .0
                     .parse()
                     .ok()?;
-                hits = 0;
+                if next != row {
+                    row = next;
+                    hits = 0;
+                }
             }
             b'h' | b'l' if params == b"?2026" => row = 0,
             _ => {}
@@ -1784,6 +1810,10 @@ fn module_approval_shows_provenance_and_pages_through_a_long_url() {
     let from = t.out.len();
     for _ in 0..8 {
         t.keys_until("\x1b[6~", DRAWN);
+        if contains(&t.out[from..], b"approval-tail.scm")
+            && contains(&t.out[from..], b"raw.githubusercontent.com/yathxyz") {
+            break;
+        }
     }
     t.wait_for(from, b"approval-tail.scm");
     t.wait_for(from, b"raw.githubusercontent.com/yathxyz");
@@ -1791,6 +1821,9 @@ fn module_approval_shows_provenance_and_pages_through_a_long_url() {
     let from = t.out.len();
     for _ in 0..8 {
         t.keys_until("\x1b[5~", DRAWN);
+        if contains(&t.out[from..], provenance) && contains(&t.out[from..], authority) {
+            break;
+        }
     }
     t.wait_for(from, provenance);
     t.wait_for(from, authority);
@@ -2016,9 +2049,12 @@ fn multiple_cursors_render_and_edit_in_the_terminal() {
     assert_ne!(selected_other[4], selected_other[1], "secondary caret on the region");
     assert_eq!(selected_other[6], row3[6], "outside the selection");
 
-    t.keys("cX").esc();
-    assert!(draw_containing(&mut t, b"NORMAL").contains("2 cursors"));
-    t.esc(); // Normal-state ESC collapses the cursors.
+    t.keys("cX\x1b[27u");
+    draw_containing(&mut t, b"NORMAL");
+    // A changed mode tag need not repaint the unchanged cursor count. Resize for a complete row.
+    t.resize(81, 24);
+    assert!(draw_containing(&mut t, b"2 cursors").contains("NORMAL"));
+    t.keys("\x1b[27u"); // Normal-state ESC collapses the cursors.
     let escaped = draw_containing(&mut t, b"\x1b[3;1H\x1b[0;");
     assert!(!escaped.contains(" cursors"));
     t.keys(":wq\r");
@@ -2179,6 +2215,50 @@ fn scheme_workers_start_on_demand_and_return_values_through_the_terminal_host() 
         assert_eq!(t.exit(), 0);
     }
     assert!(read(d.join("busy.txt")).contains("busy-marker"));
+}
+
+#[test]
+fn background_jobs_show_progress_and_can_be_cancelled_from_the_jobs_buffer() {
+    let d = workdir("background-jobs");
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("init.scm"),
+        r#"
+(define background-probe #f)
+(define-command (start-background-probe)
+  (interactive)
+  (set! background-probe
+    (start-job "Background probe" (lambda ()
+      (thread-report #(2 5 "indexing-fixture"))
+      (display "Worker output fixture")
+      (let spin () (spin)))))
+  #f)
+(define-command (wait-background-probe) (interactive) (job-wait background-probe))
+(define-key evil-normal-state-map "Q" 'start-background-probe)
+(define-key evil-normal-state-map "W" 'wait-background-probe)
+"#,
+    )
+    .unwrap();
+    std::fs::write(d.join("jobs.txt"), "test file\n").unwrap();
+    let mut t = Pty::spawn(&d, &["jobs.txt"], &[]);
+    t.ready();
+    let from = t.out.len();
+    t.send_raw(b"Q");
+    t.wait_for(from, b"Jobs ");
+    let from = t.out.len();
+    t.keys("W\x07\x1bxlist-jobs\r");
+    t.wait_for(from, b"Background probe");
+    t.wait_for(from, b"running");
+    t.wait_for(from, b"2/5 indexing-fixture");
+    let from = t.out.len();
+    t.keys("c");
+    t.wait_for(from, b"cancelled");
+    let from = t.out.len();
+    t.keys("\r");
+    t.wait_for(from, b"Worker output fixture");
+    t.keys(":q!\r");
+    assert_eq!(t.exit(), 0);
 }
 
 #[test]

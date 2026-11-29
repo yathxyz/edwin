@@ -62,12 +62,6 @@
 (define-condition-type credential-origin error)
 (define-condition-type cancelled error)
 
-;; The requests running now, as an alist of buffer -> thread, for gptel-abort.
-(define gptel--running '())
-
-(define (gptel--forget! thread)
-  (set! gptel--running (filter (lambda (p) (not (eq? (cdr p) thread))) gptel--running)))
-
 (define (gptel-request prompt . keys)
   "Send PROMPT (a string, or a list of ((role . \"user\") (content . \"...\")) alists) to the current backend.
 Keys: :backend NAME, :model, :tier, :system, :max-tokens, :effort, :temperature, :caller,
@@ -86,8 +80,7 @@ answer and returns the result alist. Otherwise it returns the background thread.
         (let* ((buf (and buffer (if (bufferp buffer) buffer (get-buffer-create buffer))))
                (marker (and buf (with-current-buffer buf
                                   (copy-marker (if position (if (number? position) position (marker-position position)) (point)) #t))))
-               (inserted 0)
-               (thread #f))
+               (inserted 0))
           (define (on-text text)
             (when on-stream (on-stream text))
             (when marker
@@ -97,14 +90,11 @@ answer and returns the result alist. Otherwise it returns the background thread.
                   (insert (substring text inserted (string-length text)))
                   (set! inserted (string-length text))))))
           (define (finish result condition)
-            (gptel--forget! thread)
-            (when marker (set-marker marker #f))
             (when callback (callback result condition)))
-          (set! thread (%model-stream backend request on-text
-                                      (lambda (result) (finish result #f))
-                                      (lambda (condition) (finish #f condition))))
-          (when buf (set! gptel--running (cons (cons buf thread) gptel--running)))
-          thread))))
+          (%model-stream backend request on-text
+                         (lambda (result) (finish result #f))
+                         (lambda (condition) (finish #f condition))
+                         marker)))))
 
 (define (model-usage-summary . days)
   "The usage of the last DAYS days (default 30) as an alist (R12.14)."

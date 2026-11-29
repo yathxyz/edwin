@@ -79,6 +79,49 @@ function readRegularDisk(name: string, maxBytes: number) {
   return bytes === null ? null : { ...EdFileCodec.decode(bytes), bytes: bytes.length };
 }
 const read = (name: string) => readDisk(name)?.text ?? null;
+function fileIo<T>(queue: (resolve: (value: T) => void, reject: (error: Error) => void) => number, register?: EdRegisterCancel) {
+  const { promise, resolve, reject } = Promise.withResolvers<T>();
+  const id = queue(resolve, reject);
+  register?.(() => { N.cancelFileIo(id); reject(new Error('File I/O cancelled')); });
+  return promise;
+}
+type VisitInput = { bytes: Uint8Array; coding?: EdFileCoding };
+type DecodedVisit = { chunks: string[]; newlines: number[]; length: number; format: EdFileFormat };
+let visitWorkerInstalled = false;
+function installFileVisitWorker() {
+  if (visitWorkerInstalled) return;
+  const installFileCodec = EdFileCodec.install;
+  EdPool.define('decode-native-file', function ({ bytes, coding }: VisitInput): DecodedVisit {
+    if (!globalThis.EdFileCodec) installFileCodec();
+    const { text, ...format } = globalThis.EdFileCodec.decode(bytes, coding);
+    const rope = new globalThis.Rope(text);
+    return { chunks: rope.ch, newlines: rope.nl, length: rope.len, format };
+  }, [installFileCodec]);
+  visitWorkerInstalled = true;
+}
+async function readForVisit(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | null> {
+  const path = resolve(name);
+  const snapshot = await fileIo<{ bytes: Uint8Array; revision: string; diskStamp?: string } | null>((done, fail) => N.visitFile(path, (bytes, revision, error, diskStamp) => {
+    if (error !== null) return fail(new Error(error));
+    done(bytes === null ? null : { bytes, revision: revision!, diskStamp });
+  }), register);
+  if (!snapshot) return null;
+  const { bytes, revision, diskStamp } = snapshot;
+  const selected = coding ?? (known?.revision === revision ? known?.coding : undefined);
+  if (bytes.length < 256 * 1024 || !EdPool.ok) {
+    const { text, ...format } = EdFileCodec.decode(bytes, selected);
+    return { rope: new globalThis.Rope(text), format, revision, diskStamp };
+  }
+  installFileVisitWorker();
+  const work = EdPool.run<DecodedVisit>('decode-native-file', { bytes, coding: selected }, {
+    priority: 'ui', transfer: [bytes.buffer], timeout: EdPool.JOB_LIMIT,
+  });
+  register(() => work.cancel?.({ hard: true }));
+  const { chunks, newlines, length, format } = await work;
+  const rope = new globalThis.Rope();
+  rope.ch = chunks; rope.nl = newlines; rope.len = length; rope.flat = null;
+  return { rope, format, revision, diskStamp };
+}
 function write(name: string, text: string, format?: EdFileFormat) {
   N.writeFile(resolve(name), format ? EdFileCodec.encode(text, format) : text);
   listCache = null;
@@ -125,9 +168,19 @@ const files: EdHostFiles = {
   write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
   ...(N.pathFromBytes ? { pathFromBytes: (bytes: Uint8Array) => N.pathFromBytes!(bytes) } : {}),
   sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),
-  async preview(name) {
-    const p = resolve(name), bytes = await globalThis.__native.previewFile(p);
+  readForVisit,
+  async preview(name, register) {
+    const p = resolve(name), bytes = await fileIo<Uint8Array | null>(done => N.previewFile(p, done), register);
     return bytes ? EdFileCodec.preview(bytes, bytes.length === 65536 && (N.stat(p)?.size ?? 0) > bytes.length) : null;
+  },
+  projectFiles(root, publish, register) {
+    return fileIo<void>((done, fail) => N.inventoryFiles(root === null ? CWD : resolve(root), root === null, (names, count) => {
+      if (names === null) return done();
+      try {
+        for (let i = 0; i < names.length; i++) names[i] = label(slashes(names[i]));
+        publish(names, count!);
+      } catch (e) { fail(e); }
+    }), register);
   },
   tree: {
     windows, entry: p => N.lstat(p), names: dir => N.readDir(dir).map(e => e[0]), list: dir => N.treeList(dir), rename,
@@ -280,7 +333,8 @@ let warnedProgramEncoding = false;
    awaited program does not block timers, redisplay, or input. */
 function runProgram(program: string, args: string[], input: string | number | null, timeoutMs: number,
   onOutput?: (stdout: string, stderr: string) => void,
-  onCancel?: (cancel: () => void) => void, sshGeneration?: number, rawStdout = false): Promise<EdProgramResult> {
+  register?: (cancel: () => void, authorizeCommit?: () => void) => void,
+  sshGeneration?: number, rawStdout = false, stagedWrite = false): Promise<EdProgramResult> {
   const { promise, resolve } = Promise.withResolvers<EdProgramResult>();
   let id: number;
   try { id = sshGeneration === undefined ? N.programStart(program, args, input, timeoutMs) : N.programStart(program, args, input, timeoutMs, sshGeneration); }
@@ -312,7 +366,7 @@ function runProgram(program: string, args: string[], input: string | number | nu
     setTimeout(poll, 15);
   };
   setTimeout(poll, 0);
-  onCancel?.(() => N.programCancel(id));
+  register?.(() => N.programCancel(id), stagedWrite ? () => N.sshCommitAuthorize(id) : undefined);
   return promise;
 }
 
@@ -464,7 +518,8 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
 }
 
 globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname,
-  runSsh: (dest, port, command, input, generation, output, cancel, keepInput, rawStdout) =>
-    runProgram(dest, keepInput ? [port, command, 'keep-stdin'] : [port, command], input, 120_000, output, cancel, generation, rawStdout),
+  runSsh: (dest, port, command, input, generation, output, register, keepInput, rawStdout, stagedWrite) =>
+    runProgram(dest, stagedWrite ? [port, command, 'ssh-write'] : keepInput ? [port, command, 'keep-stdin'] : [port, command],
+      input, 120_000, output, register, generation, rawStdout, stagedWrite),
   get HOME() { return HOME; }, get CWD() { return CWD; } };
 })();

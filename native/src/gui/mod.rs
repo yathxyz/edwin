@@ -344,6 +344,9 @@ impl App {
                 Ok(reduced) => {
                     self.reduced_motion_probe = None;
                     self.reduced_motion = reduced;
+                    if reduced {
+                        self.push(json!({"type": "reduced-motion", "reduced": true}));
+                    }
                     if reduced && self.next_frame.is_some() {
                         self.reset_motion();
                         fresh = true;
@@ -855,6 +858,9 @@ impl Gui {
             b.font_px = app.font_px;
             b.font_override = font_override.is_some();
         });
+        if app.reduced_motion {
+            app.push(json!({"type": "reduced-motion", "reduced": true}));
+        }
         match Clipboard::start(event_loop.create_proxy()) {
             Ok(clipboard) => app.clipboard = Some(clipboard),
             Err(e) => trace(&format!("no clipboard worker: {e}")),

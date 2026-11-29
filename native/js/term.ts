@@ -80,7 +80,8 @@ const SAFE_TEXT = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f]/g, '?');
 
 function encoder(opts: { color?: EdColorMode; defaultColors?: boolean } = {}): EdTermEncoder {
   const mode = opts.color || 'truecolor';
-  let screen: string[] = [], size: [cols: number, rows: number] | null = null, cursorShape: number | null = null, cursorColor: string | null = null, defaultColors = !!opts.defaultColors;
+  let screen: EdSegment[][] = [], previousSgr: string[] = [], size: [cols: number, rows: number] | null = null;
+  let cursorShape: number | null = null, cursorColor: string | null = null, cursor: EdDisplayModel['cursor'] = null, defaultColors = !!opts.defaultColors;
   function faceSgr(fc: EdFace, base: EdFace) {
     let s = '0';
     if (fc.bold || fc.weight! >= 600) s += ';1';
@@ -100,31 +101,38 @@ function encoder(opts: { color?: EdColorMode; defaultColors?: boolean } = {}): E
         CSI + '>1u' + CSI + '?25l' + CSI + '2J' + OSC + '11;?' + ST + CSI + '?u' + CSI + '?996n' + CSI + 'c';
     },
     leave() {
-      screen = []; size = null; cursorShape = null;
+      screen = []; size = null; cursorShape = null; cursor = null;
       const color = cursorColor !== null ? OSC + '112' + ST : '';
       cursorColor = null;
       return CSI + '<u' + CSI + '?2031l' + CSI + '?1004l' + CSI + '?2004l' + CSI + '?1006l' + CSI + '?1002l' + CSI + '?1000l' + CSI + '0 q' + color +
         CSI + '0m' + CSI + '?7h' + CSI + '?25h' + CSI + '?1049l';
     },
-    invalidate() { screen = []; size = null; cursorShape = null; cursorColor = null; },
+    invalidate() { screen = []; size = null; cursorShape = null; cursorColor = null; cursor = null; },
     draw(m) {
-      let out = CSI + '?2026h' + CSI + '?25l';
-      if (!size || size[0] !== m.cols || size[1] !== m.rows) { out += CSI + '0m' + CSI + '2J'; screen = []; size = [m.cols, m.rows]; }
+      let out = '';
+      if (!size || size[0] !== m.cols || size[1] !== m.rows) { out = CSI + '0m' + CSI + '2J'; screen = []; size = [m.cols, m.rows]; }
       const base = m.faces[0], sgr = m.faces.map(fc => faceSgr(fc, base));
+      const same = (a: EdSegment, b: EdSegment) => a.x === b.x && a.w === b.w && a.text === b.text && sgr[a.f] === previousSgr[b.f];
       for (let y = 0; y < m.rows; y++) {
-        const segs = m.lines[y] || [];
-        let row = '', risky = false;
+        const segs = m.lines[y] || [], prev = screen[y];
+        // A spinner changes a segment, not its row. Keep matching cells on either side untouched.
+        let old = 0, x = -1;
         for (const s of segs) {
-          if (risky) row += CSI + (y + 1) + ';' + (s.x + 1) + 'H';
-          row += sgr[s.f] + SAFE_TEXT(s.text);
-          risky = RISKY.test(s.text);
+          if (prev) {
+            while (old < prev.length && prev[old].x < s.x) old++;
+            if (old < prev.length && same(s, prev[old])) continue;
+          }
+          if (s.x !== x) out += CSI + (y + 1) + ';' + (s.x + 1) + 'H';
+          out += sgr[s.f] + SAFE_TEXT(s.text);
+          x = RISKY.test(s.text) ? -1 : s.x + s.w;
         }
-        if (screen[y] === row) continue;
-        screen[y] = row;
-        out += CSI + (y + 1) + ';1H' + row;
       }
-      out += CSI + '0m';
+      screen = m.lines;
+      previousSgr = sgr;
       const c = m.cursor;
+      if (!out && (c === cursor || (c && cursor && c.x === cursor.x && c.y === cursor.y && c.shape === cursor.shape && c.color === cursor.color))) return '';
+      cursor = c;
+      out = CSI + '?2026h' + CSI + '?25l' + out + CSI + '0m';
       if (c) {
         const shape = SHAPE[c.shape] || 2;
         if (shape !== cursorShape) { out += CSI + shape + ' q'; cursorShape = shape; }

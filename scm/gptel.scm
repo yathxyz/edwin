@@ -17,7 +17,7 @@
          (end (if (region-active-p) (region-end) (point)))
          (prompt (buffer-substring start end)))
     (when (string-null? (string-trim prompt)) (signal 'user-error "gptel: nothing to send"))
-    (when (assq buf gptel--running) (signal 'user-error "gptel: a request is already running in this buffer (gptel-abort stops it)"))
+    (when (%gptel-running? buf) (signal 'user-error "gptel: a request is already running in this buffer (gptel-abort stops it)"))
     (goto-char end)
     (insert "\n\n")
     (let ((backend (%current-backend)))
@@ -32,10 +32,9 @@
 (define-command (gptel-abort)
   "Stop the gptel request running in this buffer."
   (interactive) (:where 'server)
-  (let ((p (assq (current-buffer) gptel--running)))
-    (if (not p)
-        (message "gptel: no request is running here")
-        (begin (thread-kill (cdr p)) (gptel--forget! (cdr p)) (message "gptel: aborted")))))
+  (if (%gptel-abort (current-buffer))
+      (message "gptel: aborted")
+      (message "gptel: no request is running here")))
 
 (define-command (model-usage)
   "Show the model usage of the last 30 days (requests, tokens, by model and caller)."

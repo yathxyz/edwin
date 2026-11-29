@@ -1,5 +1,7 @@
 /// <reference path="./window-state.d.ts" />
 /// <reference path="./fuzzy.d.ts" />
+/// <reference path="./jobs.d.ts" />
+/// <reference path="./job-activity.d.ts" />
 /// <reference path="./file-codec.d.ts" />
 /// <reference path="./side-diff.d.ts" />
 
@@ -1460,10 +1462,11 @@ interface EdHooks {
   mouseDown?: ((b: EdBuffer, pos: number, ev?: { button?: number; shiftKey?: boolean; ctrlKey?: boolean; altKey?: boolean; detail?: number }) => void) | null;
   mouseDrag?: ((b: EdBuffer, from: number, p: number) => void) | null;
   miniExit?: ((m: EdMini) => void) | null;
-  /* directories (dired.ts): read a path with the names of its directory as candidates (null: this Edwin has
-     no directories), and show NAME when it is a directory (null: it is not one, visit it) */
+  /* directories (dired.ts): read a path with the names of its directory as candidates (null: this Edwin has no
+     directories), and open NAME as a directory or through its owning backend (null: fall through to normal visit,
+     false: handled without a buffer). */
   readFileName?: ((prompt: string, base?: string) => Promise<string> | null) | null;
-  findDirectory?: ((name: string, localOnly?: boolean) => EdBuffer | Promise<EdBuffer | false | null> | null) | null;
+  findDirectory?: ((name: string, localOnly?: boolean, background?: boolean) => EdBuffer | false | Promise<EdBuffer | false | null> | null) | null;
   remoteFiles?: EdRemoteFiles;
   /* edwinclient, the desktop program attached to edwind (native/js/main.ts): PATH is the notes directory or
      under it, so its files are edwind's and not the program's own */
@@ -1498,7 +1501,7 @@ interface EdHooks {
   statusKey?: (() => string) | null;
   serverCommand?: ((name: string, f?: SchemeProcedure) => unknown) | null;
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
-  visit?: ((name: string, display?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
+  visit?: ((name: string, display?: boolean, background?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
   saveShared?: ((b: EdBuffer) => boolean | Promise<boolean>) | null;
   revertShared?: ((b: EdBuffer, coding?: EdFileCoding) => unknown) | null;
   setSharedFileCoding?: ((b: EdBuffer, coding: EdFileCoding) => unknown) | null;
@@ -1602,7 +1605,7 @@ interface EdApi {
   deleteText(b: EdBuffer, s: number, e: number): string;
   replaceText(b: EdBuffer, s: number, e: number, str: string): void;
   resetLocalText(b: EdBuffer, rope: Rope): void;
-  installDiskFile(b: EdBuffer, file: EdDecodedFile): void;
+  installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot): void;
   fileNotice(b: EdBuffer): string | null;
   applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;
   applyBackgroundEdits(b: EdBuffer, ops: EdEditOp[]): void;
@@ -1676,7 +1679,7 @@ interface EdApi {
   errorText(e: unknown): string;
   quietQuit(): never;
   QUIET: SchemeSym;
-  /* set by pool.ts too (C-g cancels the awaited jobs) */
+  /* The job registry intercepts C-g while an interactive job wait is pending. */
   feedKey(k: string): void;
   feedClipboardCommand(command: EdQueuedClipboardCommand): void;
   unreadKeys(keys: string[], real?: boolean): void;
@@ -1782,7 +1785,10 @@ interface EdApi {
   loadUserInit(): string | null;
   setLeaderKey(name: string): string;
   fileLabel(name: string): string;
-  visit(name: string, display?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
+  visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
+  /* Open without holding the interactive command loop. */
+  visitInBackground(name: string): EdBuffer | null | Promise<EdBuffer | null | false>;
+  beginFileVisit(display: boolean, background: boolean): { origin: EdBuffer | undefined; current(): boolean };
   /* B now holds its file as it is on disk: its stamp is taken again, or is STAMP taken before the read. */
   noteDisk(b: EdBuffer, stamp?: string | null): void;
   diskStamp(file: string): string | null | undefined;
@@ -1950,10 +1956,9 @@ interface EdSyncApi {
   device: string | null;
   buffers: Map<string, EdBuffer>;
   calls: Map<unknown, unknown>;
-  spinning: number;
   start(opts?: { transport?: () => EdTransport; device?: string; cid?: string }): void;
   open(id: string, opts?: { create?: boolean; boundedBytes?: number }): Promise<EdBuffer | null>;
-  visit(id: string, display?: boolean): EdBuffer | Promise<EdBuffer | false>;
+  visit(id: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | false>;
   close(id: string): unknown;
   shutdown(): void;
   call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown }): Promise<EdServerReply>;
@@ -2008,7 +2013,7 @@ interface EdRemoteHit { name: string; line: number; col: number; text: string }
 interface EdRemoteFiles {
   isPath(path: string | null): path is `/ssh:${string}`;
   parent(path: string): string;
-  visit(path: string, display?: boolean): Promise<EdBuffer>;
+  visit(path: string, display?: boolean, background?: boolean): Promise<EdBuffer> | null;
   openForLayout?(path: string, maxBytes: number): Promise<{ buffer: EdBuffer | null; bytes: number }>;
   save(b: EdBuffer, path: string): Promise<boolean>;
   revert(b: EdBuffer, coding?: EdFileCoding): Promise<boolean>;
@@ -2040,6 +2045,7 @@ interface EdHostTree {
   removeAt(dir: string, identity: string, name: string, recursive: boolean): EdDiredDeletion;
   mkdir(path: string): void;
 }
+type EdRegisterCancel = (cancel: () => void) => void;
 /* A child's events as its host delivers them: output and error text as they come, then its exit, once. */
 type EdHostProcHandler = (kind: 'out' | 'err' | 'exit', data: string | EdProcExit) => void;
 /* native: child processes (host-native.ts, over the natives of native/src/proc.rs). The core reaches them
@@ -2093,19 +2099,22 @@ interface EdSyntaxApi {
    next level down. */
 type IndentHow = 'new' | 'cycle';
 interface EdReadCoding { coding: EdFileCoding; revision: string }
+type EdLocalFileSnapshot = { rope: Rope; format: EdFileFormat; revision: string; diskStamp?: string };
 interface EdHostFiles {
   read(name: string): string | null;
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
+  readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | null>;
   /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
   readRegularDisk?(name: string, maxBytes: number): (EdDecodedFile & { bytes: number }) | null;
+  preview(name: string, register?: EdRegisterCancel): Promise<string | null>;
   readRegularBytes?(name: string, maxBytes: number): Uint8Array | null;
-  preview(name: string): Promise<string | null>;
   write(name: string, text: string, format?: EdFileFormat): void;
   /* Translate raw OS path bytes, such as a search tool's base64-encoded path. */
   pathFromBytes?(bytes: Uint8Array): string | null;
   remove(name: string): void;
   list(): string[];
+  projectFiles?(root: string | null, publish: (names: string[], count: number) => void, register: EdRegisterCancel): Promise<void>;
   resolve(name: string): string;
   label(path: string): string;
   truename(name: string): string;
@@ -2132,6 +2141,7 @@ interface EdProgramResult {
   stderrInvalidUtf8?: boolean;
   stdoutChunks?: string[];
   stdoutBytes?: number;
+  sshCommitSent?: boolean;
   code?: number;
   stdout: string;
   stderr: string;
@@ -2311,8 +2321,6 @@ interface EdPoolApi {
   broadcast(src: string): Promise<unknown>;
   deliver(fn: () => void, now?: boolean): void;
   grep(source: string, flags: string, targets: (EdBuffer | string | { id: string | number; from: number; to: number })[], max?: number): EdPoolPromise<{ target: unknown; hits: Int32Array; truncated: boolean }[]>;
-  /* P, cancelled by C-g while the command loop waits on it */
-  interruptible<T>(p: Promise<T>): Promise<T>;
   /* the word index of buffers, for completion */
   wordIndex(t: string, src: string, cap: number): EdWordIndex;
   wordsIn(b: EdBuffer, src: string, sync?: boolean): EdWordIndex;
@@ -2897,7 +2905,10 @@ interface EdNatives {
   readFileBytes(path: string, revision: true): [Uint8Array, string] | null;
   pathFromBytes?(bytes: Uint8Array): string | null;
   readRegularFileBytes(path: string, maxBytes: number): Uint8Array | null;
-  previewFile(path: string, receive: (bytes: Uint8Array | null) => void): void;
+  previewFile(path: string, receive: (bytes: Uint8Array | null) => void): number;
+  visitFile(path: string, receive: (bytes: Uint8Array | null, revision: string | null, error: string | null, stamp?: string) => void): number;
+  inventoryFiles(path: string, skipBuild: boolean, receive: (names: string[] | null, count: number | null) => void): number;
+  cancelFileIo(id: number): void;
   decodeUtf8(bytes: Uint8Array): string | null;
   encodeUtf8(text: string): Uint8Array;
   withStorageLock(path: string, update: () => void): void;
@@ -2923,6 +2934,7 @@ interface EdNatives {
   programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number): number;
   programPoll(id: number, rawStdout?: boolean): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status']; stdoutBytes: number }) | null;
   programCancel(id: number): void;
+  sshCommitAuthorize(id: number): void;
   sshInputCreate(): number;
   sshInputAppend(id: number, chunk: string | Uint8Array): void;
   sshInputDrop(id: number): void;
@@ -3021,7 +3033,6 @@ interface EdNativeLoop {
   freeze(): void;
   thaw(): void;
   next(): number;
-  previewFile(path: string): Promise<Uint8Array | null>;
   input(s: string): void;
   signal(name: string): void;
   sock(id: number, line: string | null): void;
@@ -3034,7 +3045,8 @@ type EdNativeProcHandler = (id: number, kind: 'out' | 'err' | 'exit', data: stri
 interface EdNativeHostModule {
   createHost(opts?: { storage?: EdHostStorage; dark?: boolean }): EdHost;
   runSsh(dest: string, port: string, command: string, input: number | null, generation: number,
-    onOutput: (stdout: string) => void, onCancel: (cancel: () => void) => void, keepInput: boolean, rawStdout?: boolean): Promise<EdProgramResult>;
+    onOutput: (stdout: string) => void, register: (cancel: () => void, authorizeCommit?: () => void) => void,
+    keepInput: boolean, rawStdout?: boolean, stagedWrite?: boolean): Promise<EdProgramResult>;
   resolve(name: string): string;
   truename(name: string): string;
   label(p: string): string;

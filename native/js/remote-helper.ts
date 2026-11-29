@@ -10,6 +10,7 @@ PREVIEW_BYTES = 64 * 1024
 PROJECT_LIMIT = 5000
 PROJECT_WORK = 50000
 GREP_FILE_BYTES = 64 << 20  # SSH read transport ceiling; leave larger files unsearched.
+WRITE_WAIT_SECONDS = 30
 
 def main_args():
     global request_id, op, path, args, length
@@ -222,13 +223,56 @@ def publish_backup(staged, target):
 def upload(f):
     left = length
     while left:
-        part = sys.stdin.buffer.read(min(left, 65536))
+        part = os.read(sys.stdin.fileno(), min(left, 65536))
         if not part:
             raise ValueError('Incomplete SSH upload; file not replaced')
         f.write(part)
         left -= len(part)
-    if sys.stdin.buffer.read(1):
+
+def check_write_channel(timeout=0):
+    fd = sys.stdin.fileno()
+    if select.select([fd], [], [], timeout)[0]:
+        if os.read(fd, 1):
+            raise ValueError('Unexpected data after SSH upload')
+        raise ValueError('SSH write channel closed before commit; file not replaced')
+
+def lock_write(fd):
+    deadline = time.monotonic() + WRITE_WAIT_SECONDS
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise ValueError('SSH write lock timed out; file not replaced')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            check_write_channel(min(0.05, left))
+
+def authorize_write():
+    check_write_channel()
+    reply(dict(ready=True))
+    fd = sys.stdin.fileno()
+    deadline = time.monotonic() + WRITE_WAIT_SECONDS
+
+    def read_byte():
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            raise ValueError('SSH write commit timed out; file not replaced')
+        return os.read(fd, 1)
+
+    marker = read_byte()
+    if not marker:
+        raise ValueError('SSH write channel closed before commit; file not replaced')
+    if marker != b'!' or read_byte():
         raise ValueError('Unexpected data after SSH upload')
+
+def recheck_write(path, target, current, auto):
+    with locate(path, not auto) as latest:
+        rev = latest.token(latest.info())
+        if rev != current:
+            return dict(conflict=rev)
+        if latest.key != target.key:
+            raise ValueError('SSH save target changed during upload; file not replaced')
 
 def replace(path, expected, backup, auto=False):
     with locate(path, not auto) as target:
@@ -241,9 +285,9 @@ def replace(path, expected, backup, auto=False):
         with staging(target) as staged, staging_file(staged, 'data') as payload:
             upload(payload)
             payload.flush()
-            # Serialize cooperating Edwin saves, not unrelated writers. Hold the lock only
-            # after receiving the upload, then validate again just before publication.
-            fcntl.flock(target.fd, fcntl.LOCK_EX)
+            # Cooperating saves serialize from validation through commit, never during upload.
+            check_write_channel()
+            lock_write(target.fd)
             latest = version(path, not auto)
             if latest != current:
                 return dict(conflict=latest)
@@ -257,18 +301,19 @@ def replace(path, expected, backup, auto=False):
                             shutil.copyfileobj(original, saved, 65536)
                             saved.flush()
                             os.fsync(saved.fileno())
-                        publish_backup(staged, target)
             elif not auto:
                 mask = os.umask(0o077)
                 os.umask(mask)
                 os.fchmod(payload.fileno(), 0o666 & ~mask)
             os.fsync(payload.fileno())
-            with locate(path, not auto) as latest:
-                rev = latest.token(latest.info())
-                if rev != current:
-                    return dict(conflict=rev)
-                if latest.key != target.key:
-                    raise ValueError('SSH save target changed during upload; file not replaced')
+            conflict = recheck_write(path, target, current, auto)
+            if conflict is not None:
+                return conflict
+            authorize_write()
+            # Other writers do not honor flock. Recheck after the authorization round trip.
+            conflict = recheck_write(path, target, current, auto)
+            if conflict is not None:
+                return conflict
             if before is None:
                 try:
                     os.link('data', target.name, src_dir_fd=staged, dst_dir_fd=target.fd, follow_symlinks=False)
@@ -276,6 +321,11 @@ def replace(path, expected, backup, auto=False):
                     return dict(conflict=version(path, not auto))
                 os.unlink('data', dir_fd=staged)
             else:
+                if backup and not auto:
+                    publish_backup(staged, target)
+                    conflict = recheck_write(path, target, current, auto)
+                    if conflict is not None:
+                        return conflict
                 os.replace('data', target.name, src_dir_fd=staged, dst_dir_fd=target.fd)
             os.fsync(target.fd)
             return dict(token=target.token(os.fstat(payload.fileno())))

@@ -565,12 +565,11 @@ function substitute(b: EdBuffer, lines: [number, number], pattern: string | null
   const t = b.rope, [l1, l2] = lines, [s, e] = linesSpan(t, l1, l2);
   /* A big range goes to the thread pool in line-aligned shards; the command then returns a promise
      that the command loop awaits, so keys wait while the page stays live. */
-  if (e - s > (1 << 20) && globalThis.EdPool && EdPool.ok) return substituteAsync(b, lines, re, pattern!, rep, flags);
-  return substituteSync(b, lines, re, pattern!, rep, flags);
+  if (e - s > (1 << 20) && globalThis.EdPool && EdPool.ok) return substituteAsync(b, s, e, re, pattern!, rep, flags);
+  return substituteSync(b, s, e, re, pattern!, rep, flags);
 }
-function substituteSync(b: EdBuffer, lines: [number, number], re: RegExp, pattern: string, rep: string, flags: string): undefined {
-  const t = b.rope, [l1, l2] = lines, [s, e] = linesSpan(t, l1, l2);
-  const seg = t.slice(s, e);
+function substituteSync(b: EdBuffer, s: number, e: number, re: RegExp, pattern: string, rep: string, flags: string): undefined {
+  const seg = b.rope.slice(s, e);
   const { out, count, nl, lastEnd } = substituteText(seg, re.source, re.flags, rep, flags.includes('g'));
   if (!substituteReport(count, nl, pattern, flags)) return;
   if (out !== seg) replaceSubstituted(b, s, e, out, seg);
@@ -630,8 +629,8 @@ function substituteFinish(b: EdBuffer, s: number, lastEnd: number, count: number
   if (count > 1 || nl > 1) Ed.message(`${count} substitution${count === 1 ? '' : 's'} on ${nl} line${nl === 1 ? '' : 's'}`);
   if (flags.includes('c')) Ed.message(`${E.echo}  (the c flag is not supported; every match was replaced)`);
 }
-async function substituteAsync(b: EdBuffer, lines: [number, number], re: RegExp, pattern: string, rep: string, flags: string) {
-  const t = b.rope, [l1, l2] = lines, [s, e] = linesSpan(t, l1, l2), g = flags.includes('g');
+async function substituteAsync(b: EdBuffer, s: number, e: number, re: RegExp, pattern: string, rep: string, flags: string) {
+  const t = b.rope, ver = b.ver, g = flags.includes('g');
   /* A pattern that can see past a line end runs on the whole segment in one job. */
   const shardable = lineLocal(re) || !/\\n|\[\\s\\S\]/.test(re.source);
   /* Three shards per thread: the work still balances when a thread is busy with another job, and
@@ -639,14 +638,17 @@ async function substituteAsync(b: EdBuffer, lines: [number, number], re: RegExp,
   const shards: EvilShard[] = shardable ? EdPool.shards(b, s, e, 3 * EdPool.size) : [{ id: b.id, from: s, to: e }];
   /* Every shard but the last ends at a line start that the next shard matches from. */
   for (let k = 0; k < shards.length - 1; k++) shards[k].inner = true;
-  const ver = b.ver;
-  let res: EvilSubstResult[];
-  /* C-g stops the threads (EdPool.interruptible); a shard that backtracks past the limit fails. */
-  const job = EdPool.map<EvilSubstResult>('subst', shards, { buffers: [b], args: { source: re.source, flags: re.flags, rep, g }, priority: 'ui', chunk: 1, timeout: EdPool.JOB_LIMIT });
-  try { res = await (EdPool.interruptible ? EdPool.interruptible(job) : job); }
-  catch (err) { if (err && (err.kind === 'no-worker' || err.kind === 'thread-died')) return substituteSync(b, lines, re, pattern, rep, flags); throw err; }
-  /* The user cannot have typed meanwhile, but a timer may have edited: then the shards are stale. */
-  if (Ed.changedSince(b, ver)) return substituteSync(b, lines, re, pattern, rep, flags);
+  let res: EvilSubstResult[] | undefined;
+  const job = Ed.jobs.start({ name: `Substitute in ${b.name}`, owner: b, foreground: true, quiet: true }, ctx => {
+    const task = EdPool.map<EvilSubstResult>('subst', shards, { buffers: [b], args: { source: re.source, flags: re.flags, rep, g }, priority: 'ui', chunk: 1, timeout: EdPool.JOB_LIMIT });
+    ctx.onCancel(() => task.cancel?.({ hard: true }));
+    return task;
+  });
+  try { res = await Ed.jobs.wait(job); }
+  catch (err) { if (err?.kind !== 'no-worker' && err?.kind !== 'thread-died') throw err; }
+  /* After a wait, neither the worker result nor a fallback can use a range from another revision. */
+  if (!E.buffers.includes(b) || b.ver !== ver) signal('user-error', 'Substitute discarded because the buffer changed or was closed');
+  if (!res) return substituteSync(b, s, e, re, pattern, rep, flags);
   let count = 0, nl = 0;
   for (const r of res) { count += r.count; nl += r.nl; }
   if (!substituteReport(count, nl, pattern, flags)) return;

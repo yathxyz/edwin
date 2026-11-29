@@ -158,6 +158,27 @@ test('M-x prompts once and runs the selected edit at each cursor', async () => {
   assert.equal(ed.text(), 'abc\ndef\n');
 });
 
+test('jobs can be inspected with multiple cursors, but cursor replay cannot launch duplicate jobs', async () => {
+  show('abc\ndef\n', 2);
+  const source = ed.E.current;
+  ed.eval(`
+    (add-cursor 6)
+    (define-command (replay-job-probe)
+      (interactive)
+      (start-job "cursor replay job probe" (lambda () #t)))`);
+  ed.Ed.feedKey('<cmd:replay-job-probe>');
+  await ed.Ed.whenIdle();
+  assert.match(ed.E.echo, /single cursor/);
+  assert.equal(ed.Ed.jobs.list().some((j: { name: string }) => j.name === 'cursor replay job probe'), false);
+  assert.deepEqual(points(), [2, 6]);
+  ed.Ed.feedKey('<cmd:list-jobs>');
+  await ed.Ed.whenIdle();
+  assert.equal(ed.E.current.name, '*Jobs*');
+  await ed.keys('q');
+  assert.equal(ed.E.current, source);
+  assert.equal(ed.point(), 1);
+});
+
 test('Vim operators use each cursor’s local motion and text object; dot repeats once at each', async () => {
   show('red green blue\ncyan white black\n');
   ed.eval('(add-cursor 16)');

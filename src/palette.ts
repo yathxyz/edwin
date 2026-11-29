@@ -24,27 +24,63 @@ type Pick = { label: string; exact?: string[] } & (
   | { kind: 'c' }
 );
 
-async function servedProjectFiles(root: string | null, current: () => boolean) {
-  const start = root ? root.replace(/\/+$/, '') || '/' : null;
-  const dirs = [start], found: string[] = [];
-  let skipped = 0;
-  for (let i = 0; i < dirs.length && found.length < PROJECT_LIMIT && current(); i++) {
-    const prefix = dirs[i] ? dirs[i]!.replace(/\/?$/, '/') : '';
-    const { error, value } = await Ed.sync.call({ cmd: 'fs-list', args: [dirs[i] ? { dir: dirs[i] } : {}] });
-    if (error || !value || typeof value !== 'object' || !('entries' in value) || !Array.isArray(value.entries)) continue;
-    if ('skippedNames' in value && typeof value.skippedNames === 'number') skipped += value.skippedNames;
+/* Hosts without a file-inventory worker can still honor a project root outside CWD. */
+async function treeProjectFiles(root: string, files: EdHostFiles, ctx: EdJobContext, publish: (names: string[], count: number) => void) {
+  const tree = files.tree!, dirs = [files.truename(root)];
+  let count = 0, deadline = performance.now() + 8;
+  for (let i = 0; i < dirs.length && count < PROJECT_LIMIT; i++) {
+    if (performance.now() >= deadline) {
+      const turn = Promise.withResolvers<void>();
+      setTimeout(turn.resolve, 0);
+      await turn.promise;
+      deadline = performance.now() + 8;
+    }
+    ctx.throwIfCancelled();
+    const parent = dirs[i].replace(/[/\\]?$/, '/'), batch: string[] = [];
+    let names: string[];
+    try { names = tree.names(dirs[i]).sort(); } catch (e) { if (i === 0) throw e; continue; }
+    for (const leaf of names) {
+      if (leaf.startsWith('.')) continue;
+      const path = parent + leaf;
+      let entry: EdFileEntry | null;
+      try { entry = tree.entry(path); } catch { continue; }
+      if (entry?.kind === 'dir' && dirs.length < PROJECT_LIMIT) dirs.push(path);
+      else if (entry?.kind === 'file' || (entry?.kind === 'link' && !entry.dir)) {
+        batch.push(files.label(path));
+        if (++count === PROJECT_LIMIT) break;
+      }
+    }
+    if (batch.length) publish(batch, count);
+  }
+}
+
+async function servedProjectFiles(root: string | null, ctx: EdJobContext, publish: (names: string[], count: number) => void) {
+  const dirs = [root?.replace(/\/+$/, '') || (root ? '/' : null)];
+  let count = 0, skippedNames = 0, skippedDirs = 0;
+  for (let i = 0; i < dirs.length && count < PROJECT_LIMIT; i++) {
+    ctx.throwIfCancelled();
+    const dir = dirs[i], prefix = dir?.replace(/\/?$/, '/') ?? '';
+    const { error, value } = await Ed.sync.call({ cmd: 'fs-list', args: [dir ? { dir } : {}] });
+    ctx.throwIfCancelled();
+    if (error || !value || typeof value !== 'object' || !('entries' in value) || !Array.isArray(value.entries)) {
+      if (i === 0) throw new L.SchemeError('file-error', `Cannot list project ${dir ?? 'root'}: ${error?.report || error?.condition || 'invalid directory listing'}`, []);
+      skippedDirs++;
+      continue;
+    }
+    const batch: string[] = [];
+    if ('skippedNames' in value && typeof value.skippedNames === 'number') skippedNames += value.skippedNames;
     for (const e of value.entries) {
-      if (!e || typeof e.name !== 'string') continue;
-      if (e.name.startsWith('.')) continue;
+      if (!e || typeof e.name !== 'string' || e.name.startsWith('.')) continue;
       const name = prefix + e.name;
       if (e.kind === 'dir' && dirs.length < PROJECT_LIMIT) dirs.push(name);
       else if (e.kind === 'file' || (e.kind === 'link' && !e.dir)) {
-        found.push(name);
-        if (found.length === PROJECT_LIMIT) break;
+        batch.push(name);
+        if (++count === PROJECT_LIMIT) break;
       }
     }
+    if (batch.length) publish(batch, count);
   }
-  return { names: found, skipped };
+  return { skippedNames, skippedDirs };
 }
 
 const live = (buffer: EdBuffer): Preview => ({ buffer, point: buffer.pt, start: buffer.lastStart || 0 });
@@ -80,7 +116,7 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
   const preview = previewWindow(frame, origin), files = Ed.host.files, brain = globalThis.EdBrainPicker;
   const remote = Ed.hooks.remoteFiles, root = Stack.projectDirectory(origin.buffer);
   const remoteRoot = remote?.isPath(root) ? root : null;
-  let cancelPreview: (() => void) | undefined, cancelProject: (() => void) | undefined;
+  let cancelPreview: (() => void) | undefined, projectJob: EdJob<void> | undefined;
   const openFiles = new Map<string, EdBuffer>();
   const picks = new Map<string, Pick>();
   const groups: Record<Kind, string[]> = { b: [], r: [], f: [], n: [], t: [], c: [] };
@@ -116,7 +152,8 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
         }
         const open = canonical.get(real);
         if (open) return live(open);
-        return files.preview(name).then(text => current() && text !== null ? textPreview(label, text) : null);
+        return files.preview(name, cancel => { if (current()) cancelPreview = cancel; else cancel(); })
+          .then(text => current() && text !== null ? textPreview(label, text) : null);
       }
       const text = Ed.Store.get(name);
       if (text === null && Ed.sync?.started) {
@@ -132,7 +169,6 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     add(`${kind}:${file}`, { kind, label: Stack.displayPath(file), file });
   }
   for (const name of Ed.hooks.recentVisits?.() ?? []) addFile('r', name);
-  if (!remoteRoot) for (const name of Stack.projectFiles(root)) addFile('f', name);
   for (const name of Ed.commandNames()) add(`c:${name}`, { kind: 'c', label: name });
   let all = KINDS.flatMap(kind => groups[kind]);
   const complete = (input: string) => {
@@ -209,6 +245,22 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     all = KINDS.flatMap(kind => groups[kind]);
     Ed.refreshMini();
   }
+  let refreshTimer: number | undefined;
+  const pendingFiles: string[] = [];
+  function flushFiles() {
+    if (!active() || !pendingFiles.length) return;
+    const previous = groups.f;
+    groups.f = previous.slice();
+    for (const name of pendingFiles) addFile('f', name);
+    pendingFiles.length = 0;
+    if (groups.f.length === previous.length) groups.f = previous;
+    else Ed.withFrame(frame, refresh);
+  }
+  function discardFiles() {
+    clearTimeout(refreshTimer);
+    refreshTimer = undefined;
+    pendingFiles.length = 0;
+  }
   function onChange(input: string) {
     if (!brain) return;
     if (picks.has(input)) { ++searchVersion; clearTimeout(searchTimer); return; }
@@ -248,7 +300,8 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     onChange, onSelect,
     onExit: () => {
       clearTimeout(searchTimer);
-      cancelPreview?.(); cancelProject?.();
+      discardFiles();
+      cancelPreview?.(); projectJob?.cancel();
       Ed.withFrame(frame, preview.clear);
     },
   };
@@ -258,29 +311,54 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
     recentBrain = rows;
     Ed.withFrame(frame, publishBrain);
   }, () => {});
-  const project = remote && remoteRoot ? Promise.resolve().then(async () => ({
-    names: active() ? await remote.projectFiles(remoteRoot, cancel => { if (active()) cancelProject = cancel; else cancel(); }) : [], skipped: 0,
-  })) : !files && Ed.sync?.started ? servedProjectFiles(root, () => !!active()) : null;
-  if (project) void project.then(({ names, skipped }) => {
-    const m = active();
-    if (!m) return;
-    Ed.withFrame(frame, () => {
-      if (skipped) {
-        const notice = `Skipped ${skipped} ${skipped === 1 ? 'name' : 'names'} that edwind cannot address as UTF-8`;
-        Ed.message(notice); E.miniFlash = ` [${notice}]`; Ed.scheduleRender();
-      }
-      if (!names.length) return;
-      groups.f = groups.f.slice();
-      for (const name of names) addFile('f', name);
-      refresh();
+  projectJob = Ed.jobs.start({
+    name: 'Palette project files', owner: remoteRoot ?? (files ? files.resolve(root ?? files.cwd) : root),
+    kind: remoteRoot || (!files && Ed.sync?.started) ? 'network' : 'work', quiet: true,
+  }, async ctx => {
+    ctx.onCancel(discardFiles);
+    function publish(names: string[], count: number) {
+      if (!active() || ctx.cancelled) return;
+      ctx.progress({ count, message: 'Files indexed' });
+      for (const name of names) pendingFiles.push(name);
+      if (refreshTimer !== undefined) return;
+      flushFiles();
+      refreshTimer = setTimeout(() => { refreshTimer = undefined; flushFiles(); }, 40);
+    }
+    if (!active()) return;
+    let skippedNames = 0, skippedDirs = 0;
+    if (remote && remoteRoot) {
+      const names = await remote.projectFiles(remoteRoot, ctx.onCancel);
+      publish(names, names.length);
+    } else if (files?.projectFiles) {
+      await files.projectFiles(root, publish, ctx.onCancel);
+    } else if (root && files?.tree) {
+      await treeProjectFiles(root, files, ctx, publish);
+    } else {
+      const saved = Stack.projectFiles(root);
+      publish(saved, saved.length);
+      if (!files && Ed.sync?.started) ({ skippedNames, skippedDirs } = await servedProjectFiles(root, ctx, publish));
+    }
+    ctx.throwIfCancelled();
+    clearTimeout(refreshTimer);
+    refreshTimer = undefined;
+    flushFiles();
+    if ((skippedNames || skippedDirs) && active()) Ed.withFrame(frame, () => {
+      const parts = [];
+      if (skippedNames) parts.push(`${skippedNames} ${skippedNames === 1 ? 'name' : 'names'} that edwind cannot address as UTF-8`);
+      if (skippedDirs) parts.push(`${skippedDirs} unreadable ${skippedDirs === 1 ? 'directory' : 'directories'}`);
+      const notice = `${skippedDirs ? 'Partial project inventory: skipped' : 'Skipped'} ${parts.join(' and ')}`;
+      ctx.progress({ ...projectJob?.progress, message: notice });
+      Ed.message(notice); E.miniFlash = ` [${notice}]`; Ed.scheduleRender();
     });
-  }, error => {
-    if (active() && !L.isQuit(error)) Ed.withFrame(frame, () => { Ed.reportError(error); Ed.scheduleRender(); });
+  });
+  void projectJob.promise.catch(error => {
+    if (active() && projectJob?.state !== 'cancelled' && !L.isQuit(error))
+      Ed.withFrame(frame, () => { Ed.reportError(error); Ed.scheduleRender(); });
   });
   const pick = picks.get(await answer)!;
   switch (pick.kind) {
     case 'b': Ed.setWindowBuffer(pick.buffer); break;
-    case 'r': case 'f': await Ed.visit(pick.file); break;
+    case 'r': case 'f': await Ed.visitInBackground(pick.file); break;
     case 'n': case 't': {
       const b = await brain!.open(pick.row.id);
       if (b && b !== E.win) Ed.setWindowBuffer(b);

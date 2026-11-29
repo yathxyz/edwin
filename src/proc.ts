@@ -144,7 +144,7 @@ function askDirenv(dir: string, file: string | null): { result: Promise<Env | nu
 /* The environment changes a child started in DIR gets: what direnv exports for the .envrc above DIR; none where
    there is none, direnv is not on PATH or the .envrc is blocked. Refused at once where a child is (the image's
    replay above all). A command awaiting it holds every key (pool.ts),
-   so the wait is EdPool.interruptible: C-g kills direnv and quits, rather than the frame waiting up to the timeout
+   so the wait is interruptible: C-g kills direnv and quits, rather than the frame waiting up to the timeout
    for a slow nix-direnv. With QUIT false (a wait outside any command, which holds no key: a language server a
    visit starts) C-g neither stops direnv nor is taken from the command loop. */
 async function envFor(dir: string, opts: { quit?: boolean } = {}): Promise<Env> {
@@ -167,8 +167,8 @@ async function envFor(dir: string, opts: { quit?: boolean } = {}): Promise<Env> 
     };
     direnvAsked.set(key, ask = made);
   }
-  const wait = Object.assign(ask.result.then(env => ({ ...env })), { cancel: ask.stop });
-  return opts.quit !== false && EdPool.interruptible ? EdPool.interruptible(wait) : wait;
+  const wait = ask.result.then(env => ({ ...env }));
+  return opts.quit !== false ? Ed.jobs.waitFor(wait, ask.stop) : wait;
 }
 
 /* Persist one decision per canonical local project root in the desktop's state (not in the project,

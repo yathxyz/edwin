@@ -491,7 +491,10 @@ test('prompt send rechecks the captured incarnation after capability validation 
   hub.handle = async (req, res) => {
     if (req.method === 'GET' && req.url === `/v1/sessions/${sid}` && ++reads === 1) {
       await original(req, res);
-      const replacement = hub.add(sid); replacement.createdAt = Math.max(replacement.createdAt, old.createdAt + 1); hub.emit('session', replacement); return;
+      // Exercise the second GET, not the independent SSE replacement detector.
+      const replacement = hub.add(sid);
+      replacement.createdAt = Math.max(replacement.createdAt, old.createdAt + 1);
+      return;
     }
     await original(req, res);
   };

@@ -43,9 +43,51 @@ For example, an interactive command can compute an edit without holding point, c
 
 `(apply-buffer-edit-proposal! snapshot start end text)` accepts one replacement at one-based offsets `[start, end)`. It returns `#f` on a stale or killed buffer. Even an intervening edit followed by undo invalidates a proposal. Hooks, read-only checks, markers and undo stay on the owner.
 
+### Visible editor jobs
+
+Use `(start-job NAME THUNK [OWNER KIND])` for Scheme work that should appear in `list-jobs`.
+`OWNER` defaults to the current buffer; pass a project root string or `#f` for editor-wide
+work. `KIND` is `work`, `network`, `ai` or `tangle`. The thunk runs in the existing Scheme
+worker pool and cannot edit editor state. Send `thread-report` a fraction, a short string or
+a vector `#(count total message)`:
+
+```scheme
+(define calculation
+  (start-job "Rebuild summary"
+    (lambda ()
+      (thread-report #(1 3 "Reading inputs"))
+      (vector 'total (* 6 7)))
+    #f))
+```
+
+Use `job-status`, `job-progress`, `job-result`, `job-output`, `job-error`, and `job-cancel!`
+on the returned handle. `job-wait` is an explicit foreground wait: `C-g` abandons it without
+cancelling the work. To accept keys during work, return immediately instead. A buffer-owned
+Scheme job discards a result after its owner's revision changes.
+
+TypeScript uses `Ed.jobs.start({ name, owner, kind }, ctx => …)`, then `job.promise` or, for
+an interactive wait, `Ed.jobs.wait(job)`. Register the worker's termination or I/O's abort
+with `ctx.onCancel`, call `ctx.progress` and `ctx.write` to supply feedback, and pass
+`revision: buffer.ver` for snapshot-dependent results. A producer that mutates the owner
+as it streams should use a marker and call `ctx.throwIfCancelled()` before touching editor
+state. For anchored output, `placeholder: { buffer, position }` provides a display-only
+one-cell indicator until text arrives there. The job registry does not move computation
+by itself: the producer runs it on `EdPool` or an asynchronous host API.
+
+For foreground-only requests that are not registered jobs, `Ed.jobs.waitFor(promise, onQuit)`
+lets `C-g` abandon the wait using the same input path. Supply `onQuit` only when the request
+belongs to that command and should be aborted, not for a shared or background job.
+
+Connected frames negotiate `editorJobs` with edwind. The daemon publishes summaries on
+changes, at most every 125 ms; no polling. Fetch output on request while the result is
+retained (up to 32 jobs for at most one minute). A bounded snapshot may omit a job; any
+frame that saw it run still receives its terminal outcome. The daemon retains authority
+over its jobs: a frame disconnect clears its views, not the underlying work. Shared-buffer
+placeholders display only at the tagged server revision with no unacknowledged local edits.
+
 ### Editor workload: whole-buffer Lisp redisplay
 
-The first profile found 290–382 ms for the local lexer on an 8.73 million UTF-16 code-unit Lisp fixture. Native redisplay now uses the existing asynchronous soft lexer, leaves the initial draw plain, and installs data tagged with the actual mirror revision the job read. It retains incremental relexing and the synchronous path for commands that require syntax immediately. Independent buffers can lex at the same time; a single buffer isn't partitioned. Search command UX and its file-I/O pipeline are unchanged.
+The first profile found 290–382 ms for the local lexer on an 8.73 million UTF-16 code-unit Lisp fixture. Native redisplay uses the asynchronous soft lexer, leaves the initial draw plain, and installs data tagged with the actual mirror revision the job read. It retains incremental relexing and the synchronous path for commands that require syntax immediately. Independent buffers can lex at the same time; a single buffer isn't partitioned.
 
 `node test/threads-bench.mts --lex`: four new 4.85 M-code-unit buffers per sample, warmed workers, same `lexOf(buffer, true)` path as redisplay, a real input key queued before lexing begins. Node headless, i5-13500, 1 warm-up and 5 measured samples; medians in ms with slowest input in parentheses.
 
@@ -59,6 +101,32 @@ The first profile found 290–382 ms for the local lexer on an 8.73 million UTF-
 Four workers cut elapsed time by 46% versus synchronous lexing. One worker improves input latency, not throughput; transfers, initial rope construction, GC and scheduling still cost time. These measurements exclude terminal output and GUI paint.
 
 Native terminal check (five paired PTYs, terminal-only release binaries): send `:e large.scm` and an insert in the same input batch, then wait for the inserted text in the terminal output. Median fell from 591 ms in `a3323bd1f3` to 83 ms with workers. This includes synchronous file open and drawing; the headless numbers above measure the lex workload separately.
+
+The job-registry cutover keeps the lexer off the editor thread. In a paired
+`test/threads-bench.mts --lex-child CHECKOUT 1` comparison against `4a349dce8e` on the
+same i5-13500 (Node 24.21, one warmup and five measured samples per checkout), median
+key-to-edit was 0.82 ms before and 0.71 ms after (max 5.36 / 6.53 ms). Median wall
+time for all four 4.85 M-code-unit buffers was 632 / 642 ms. This is a retention
+check, not evidence of a lexer speedup: main already used a worker for this path.
+
+### Editor workload: native first open and project palette
+
+`python3 tools/native-files-latency.py BEFORE AFTER` used an i5-13500 on Linux, Xvfb and
+lavapipe, comparing `4a349dce8e` to the job branch. The paired fixture has a 16 MiB
+mixed-width UTF-8 file with a BOM and CRLF, and 4,097 project files in 577 directories.
+One sample per case; `EDWIN_GUI_LATENCY_LOG` measures key arrival to first present.
+The harness also times dispatch to first present and confirms the requested file opens.
+
+| Workload | Key arrival to present, before → after | Dispatch to present, before → after |
+| --- | ---: | ---: |
+| First open, 16 MiB | 119.3 → 4.8 ms | 122.4 → 9.9 ms |
+| First project palette | 53.0 → 16.4 ms | 58.5 → 20.1 ms |
+| Repeated project palette | 37.0 → 14.9 ms | 42.2 → 20.4 ms |
+
+The large file became the selected buffer at 125.6 → 147.4 ms: first paint became
+responsive, not full load faster. The palette measurements are time to paint the picker,
+not time until every path has arrived. The same run selected a deep indexed file from
+both palette invocations.
 
 ### Editor workload: fuzzy picker ranking
 

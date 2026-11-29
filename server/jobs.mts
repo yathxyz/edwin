@@ -31,6 +31,11 @@ import '../src/fuzzy.ts';
 const { listJob, unlistJob, rankJob } = globalThis.EdFuzzy;
 export { listJob as list, unlistJob as unlist, rankJob as 'rank-candidates' };
 
+import '../src/project-grep.ts';
+const { projectGrepJob } = globalThis.EdProjectGrep;
+export { projectGrepJob as 'project-grep' };
+export { babelTanglePlan as 'babel-tangle-plan' } from './babel.mts';
+
 import '../src/side-diff-algorithm.ts';
 const { job: sideDiffJob } = globalThis.EdSideDiffAlgorithm;
 export { sideDiffJob as 'side-diff' };
@@ -106,11 +111,10 @@ export function grep(it: { text?: string; id?: string; from?: number; to?: numbe
   return { hits: Int32Array.from(hits), truncated: n >= ctx.args.max };
 }
 
-/* Jobs the core's browser files define by source (evil-ex.ts subst, org.ts org-parse, stack.ts
-   project-grep, ai.ts gptel-grep) and no file here provides: in edwind they run on the main thread, as
-   when the pool is off. To move one to the threads, write it in a server file, export it above and take
-   its name off this list. */
-export const LOCAL_ONLY = ['subst', 'org-parse', 'project-grep', 'gptel-grep'];
+/* Jobs the core's browser files define by source (evil-ex.ts subst, org.ts org-parse, ai.ts gptel-grep)
+   and no file here provides: in edwind they run on the main thread, as when the pool is off. To move
+   one to the threads, export a worker implementation and take its name off this list. */
+export const LOCAL_ONLY = ['subst', 'org-parse', 'gptel-grep'];
 
 /* Jobs of other server modules, one line each, added by their owners:
    export * from './notes-job.mts'; */

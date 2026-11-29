@@ -149,7 +149,11 @@ pub fn same_dir(p: &Path) -> bool {
 /// Watch file contents and identity, not metadata-only changes such as a Dired rename.
 pub fn file_stamp(p: &Path) -> Option<String> {
     let m = std::fs::metadata(p).ok()?;
-    m.is_file().then(|| format!("{}:{}:{}:{}:{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+    m.is_file().then(|| stamp(&m))
+}
+
+fn stamp(m: &std::fs::Metadata) -> String {
+    format!("{}:{}:{}:{}:{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
 }
 
 pub fn same_file(a: &Path, b: &Path) -> bool {
@@ -161,6 +165,12 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 
 pub fn file_revision(file: &std::fs::File) -> std::io::Result<String> {
     Ok(revision(&file.metadata()?))
+}
+
+/// Validate the read and get its stamp from the same snapshot of the opened file.
+pub fn file_stamp_if_revision(file: &std::fs::File, expected: &str) -> std::io::Result<Option<String>> {
+    let m = file.metadata()?;
+    Ok((revision(&m) == expected).then(|| stamp(&m)))
 }
 
 fn revision(m: &std::fs::Metadata) -> String {

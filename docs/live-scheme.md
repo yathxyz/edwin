@@ -44,6 +44,9 @@ address the frame itself. A form sent from a source buffer retains its source lo
 any draft REPL input intact. Output from the current output port is added during evaluation, before
 the result. Attached output has a per-evaluation limit; the transcript marks truncation.
 `C-c C-c` in the REPL or `C-g` interrupts the running evaluation.
+An attached evaluation also appears in `M-x list-jobs`: `RET` shows its captured output or
+error and `c` interrupts that evaluation. If another command is waiting on a background job,
+`C-g` abandons that wait first, without interrupting the evaluation or cancelling the job.
 
 ## Redefinitions
 

@@ -77,6 +77,10 @@ function openTransient(windows: EdWindow[], selected: number, name: string, disp
 function requireIdle(f: EdFrameState) {
   if (f.mini) signal('user-error', 'Finish or cancel the minibuffer before changing tabs or layouts');
 }
+function cancelClosedProject(project: string | null | undefined) {
+  if (project && ![E.implicit, ...E.frames].some(f => f.tabs.some(tab => tab.project === project))) Ed.jobs.cancelOwner(project);
+}
+
 
 function label(tab: EdTab, project?: string | null) {
   const root = tab.project === undefined ? project : tab.project;
@@ -124,7 +128,14 @@ function replace(f: EdFrameState, tabs: EdTab[], selected: number) {
   f.tabs = tabs;
   f.closedTabs = [];
   activate(f, selected);
-  for (const tab of old) if (!tabs.includes(tab)) transient.get(tab)?.dispose();
+  for (const tab of old) {
+    if (!tabs.includes(tab)) {
+      const temporary = transient.get(tab);
+      transient.delete(tab);
+      temporary?.dispose();
+    }
+    cancelClosedProject(tab.project);
+  }
   collectGenerated();
 }
 function makeTab(project?: string | null, buffer?: EdBuffer) {
@@ -138,8 +149,10 @@ function switchProject(root: string | null) {
   const f = frame();
   requireIdle(f);
   if (!useProjects()) {
+    const previous = projectRoot();
     f.tab.project = root;
     L.set('project-root', root || false);
+    if (previous !== root) cancelClosedProject(previous);
     return false;
   }
   rememberProject(f.tab);
@@ -182,6 +195,7 @@ function close(index: number) {
   else { f.tabIndex = f.tabs.indexOf(active); Ed.scheduleRender(); }
   temporary?.dispose();
   if (temporary || evicted) collectGenerated();
+  cancelClosedProject(tab.project);
 }
 function reopen() {
   const f = frame();

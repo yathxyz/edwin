@@ -59,15 +59,25 @@ async function poll<T>(id: number): Promise<T> {
 
 async function request<T>(op: Operation, args: Request): Promise<T> {
   if (op.cancelled) L.quit();
-  const id = N.moduleManageStart(JSON.stringify(args));
-  op.job = { id, action: args.action };
-  const pending = poll<T>(id);
+  let pending: Promise<T> | undefined;
+  const job = Ed.jobs.start({
+    name: `Modules: ${args.action}`,
+    kind: args.action === 'plan' || args.action === 'apply' || args.action === 'index-update' ? 'network' : 'work',
+    foreground: !!Ed.E.frames.length, quiet: true,
+  }, ctx => {
+    const id = N.moduleManageStart(JSON.stringify(args));
+    op.job = { id, action: args.action };
+    const operation = pending = poll<T>(id);
+    ctx.onCancel(() => { cancel(); return operation.then(() => {}, () => {}); });
+    return operation.then(value => { if (op.cancelled) L.quit(); return value; });
+  });
   try {
-    // Only wrap native work: C-g in a confirmation prompt belongs to the minibuffer.
-    return await globalThis.EdPool.interruptible(Object.assign(pending, { cancel }));
+    return await Ed.jobs.wait(job);
   } catch (e) {
     if (!L.isQuit(e)) throw e;
-    // The pool rejects immediately on C-g, but a cancelled job must still finish cleaning up.
+    if (!pending) { job.cancel(); throw e; }
+    // Keep the module manager's explicit C-g abort; an atomic commit already in progress must finish.
+    cancel();
     return await pending;
   } finally {
     op.job = undefined;

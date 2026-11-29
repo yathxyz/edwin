@@ -301,10 +301,17 @@ function leaveTerminal() {
 function finish(code: number, why?: string) {
   if (exiting) return;
   exiting = true;
+  const commits = Ed.jobs.list().filter(job => job.committing);
+  if (commits.length) {
+    const warning = `${NAME}: quit before reporting the outcome of ${commits.map(job => job.name.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ')).join(', ')}; verify before retrying`;
+    why = why ? `${why}\n${warning}` : warning;
+  }
   if (why) { console.error(why); if (!windows) N.eprint(why + '\n'); }
   leaveTerminal();
   if (!gui) N.ttyClose();   // Flush the leave string, then restore termios and close /dev/tty.
   if (why && windows) N.eprint(why + '\n');
+  void Ed.jobs.shutdown(0);
+  EdPool.shutdown();
   N.exit(code);
 }
 /* End the program: storage flushed, the terminal given back, then exit with CODE. */
@@ -320,9 +327,11 @@ async function quit(code: number) {
     Ed.message(`${refused[0].name}: ${refused[0].saveError}; not quitting`); Ed.scheduleRender();
     return;
   }
+  const jobsStopped = Ed.jobs.shutdown();
   /* The language servers are told to shut down and exit, each KILLed past its bounds (under 2 s together);
      main.rs ends any child still left. */
   try { await Ed.lsp.shutdownAll(); } catch (e) { console.error(e); }
+  await jobsStopped;
   try { host.suspend!(); } catch (e) { console.error(e); }
   finish(code, attached?.unconfirmed ? `${NAME}: edwind had not confirmed ${attached.unconfirmed} edit(s) when ${NAME} quit` : undefined);
 }
@@ -505,9 +514,9 @@ async function start() {
       const abs = servedPath(name);
       return abs && abs !== root ? abs.slice(prefix.length) : null;
     };
-    Ed.hooks.visit = (name, display = true) => {
+    Ed.hooks.visit = (name, display = true, background = false) => {
       const id = servedFileId(name);
-      return id === null ? Ed.openLocalFile(name, display) : served!(id, display);
+      return id === null ? Ed.openLocalFile(name, display, undefined, background) : served!(id, display, background);
     };
     Ed.hooks.servedFileId = servedFileId;
     /* Dired likewise: the notes directory and what is under it are listed and changed by edwind. */

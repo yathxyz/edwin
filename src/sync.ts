@@ -46,7 +46,8 @@ type SyncSchemeSourceMsg = { t: 'scheme-source'; loc: EdSchemeLocation };
 type SyncTasksMsg = { t: 'tasks' };
 type SyncServerMsg = SyncWelcomeMsg | SyncBootstrapInitMsg | SyncBootstrapReadyMsg | SyncPingMsg | SyncErrorMsg | SyncResultMsg | SyncOpenedMsg | SyncSnapMsg | SyncChunkMsg | SyncMetaMsg | SyncMovedMsg
   | SyncKilledMsg | SyncAckMsg | SyncEditsMsg | SyncSelMsg | SyncEchoMsg | SyncDisplayMsg | SyncImageMsg | SyncVarMsg | SyncAskMsg | SyncTasksMsg
-  | SyncSchemeOutputMsg | SyncSchemeStopMsg | SyncSchemeSourceMsg;
+  | SyncSchemeOutputMsg | SyncSchemeStopMsg | SyncSchemeSourceMsg
+  | { t: 'editor-jobs'; rows: EdJobWire[]; retired?: EdJobWire[] };
 /* a message to edwind */
 type SyncOut = { t: string; [k: string]: unknown };
 /* the answer to a call, save or revert: the result frame without t and rid */
@@ -75,6 +76,7 @@ type SharedEdge = { group: SharedGroup | null; inverse: SharedGroup | null };
 const sharedTree = () => new EdUndoTree<SharedEdge>({ group: null, inverse: null }, e => {
   e.group = e.inverse = null;
 });
+type OpenWaiter = PromiseWithResolvers<SyncBuffer> & { buffer: SyncBuffer };
 interface SyncBufState extends EdBufferSync {
   tree: UndoTree<SharedEdge>;
   histUnits: number;
@@ -85,7 +87,8 @@ interface SyncBufState extends EdBufferSync {
   historyEpoch: number;
   create: boolean;
   boundedBytes?: number;
-  waiters: { resolve: (b: SyncBuffer) => void; reject: (e: Error) => void }[];
+  waiters: OpenWaiter[];
+  abandonedOpen?: boolean;
   queuedEditsSent?: PromiseWithResolvers<boolean | 'timeout'> & { timer: SyncTimer };
   anchorsServer: SyncAnchor[];
   anchorsVer?: number;
@@ -136,7 +139,6 @@ type SyncClient = {
   backoff: number;
   reconnectTimer: SyncTimer | null;
   closing: boolean;
-  spinning: number;
   asks: SyncAsk[];
   activeAsk: { rid: string; cancel: EdPromptCancel } | null;
   askPending: boolean;
@@ -154,7 +156,6 @@ const host = Ed.host;
 
 const HASH_EVERY = 50;        // R7.14: ack and edits carry h at these versions
 const SEL_MS = 50;            // sel at most 20 a second
-const SPINNER_MS = 150;       // R4.27
 const BACKOFF_MIN = 250, BACKOFF_MAX = 8000;   // R7.19 shutting_down
 const AGENT_FADE_MS = 5000;   // R9.13
 
@@ -191,7 +192,7 @@ const sync: SyncClient = {
   state: 'offline', started: false, ready: false, cid: null, device: null, transport: null, sock: null,
   epoch: null, boot: null, gen: 0, welcome: null, epochChanged: false,
   buffers: new Map(), calls: new Map(), liveRid: null, stopped: null, listeners: new Map(),
-  ridN: 0, backoff: BACKOFF_MIN, reconnectTimer: null, closing: false, spinning: 0, asks: [], activeAsk: null, askPending: false,
+  ridN: 0, backoff: BACKOFF_MIN, reconnectTimer: null, closing: false, asks: [], activeAsk: null, askPending: false,
   on(ev, fn) { let l = this.listeners.get(ev); if (!l) this.listeners.set(ev, l = []); l.push(fn); return () => { const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); }; },
   emit(ev, ...args) { const l = this.listeners.get(ev); let handled = false; if (l) for (const fn of l.slice()) { try { if (fn(...args) === true) handled = true; } catch (e) { console.error(e); } } return handled; },
 };
@@ -207,6 +208,14 @@ function send(obj: SyncOut) {
   if (state !== undefined && state !== 1) return false;
   try { s.send!(JSON.stringify(obj)); return true; } catch (e) { return false; }
 }
+const jobPeer: EdJobPeer = {
+  buffer: id => sync.buffers.get(id),
+  async request(action, id) {
+    const r = await call({ cmd: `editor-job-${action}`, args: [id] });
+    if (r.error) return L.signal('user-error', r.error.report);
+    return r.value;
+  },
+};
 
 function start({ transport, device, cid }: { transport?: () => EdTransport; device?: string; cid?: string } = {}) {
   if (sync.started) return sync.startP;
@@ -227,7 +236,7 @@ function connect() {
   s.onopen = () => {
     if (sync.sock !== s) return;
     sync.sockOpen = true;
-    send({ t: 'hello', proto: 1, cid: sync.cid, kind: 'frame', device: sync.device, caps: { boundedOpen: true, ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
+    send({ t: 'hello', proto: 1, cid: sync.cid, kind: 'frame', device: sync.device, caps: { boundedOpen: true, editorJobs: true, ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
   };
   s.onmessage = ev => { if (sync.sock === s) onLine(typeof ev === 'string' ? ev : ev.data); };
   s.onclose = () => onClose(s);
@@ -237,10 +246,12 @@ function onClose(s: EdTransport) {
   if (sync.sock !== s) return;
   sync.sock = null; sync.sockOpen = false;
   setState('offline');
+  Ed.jobs.disconnectPeer(jobPeer);
   for (const c of sync.calls.values()) settleCall(c, { error: { condition: 'disconnected', report: 'the connection to edwind closed' } });
   for (const b of sync.buffers.values()) {
     finishQueuedEdits(b, false);
-    if (b.sync.boundedBytes !== undefined) failOpen(b, new Error('edwind disconnected during layout restore'));
+    if (b.sync.abandonedOpen) closeBuffer(b);
+    else if (b.sync.boundedBytes !== undefined) failOpen(b, new Error('edwind disconnected during layout restore'));
     else b.sync.opening = null;
   }
   scheduleReconnect();
@@ -295,6 +306,10 @@ function dispatch(msg: SyncServerMsg) {
     case 'image': return onImage(msg);
     case 'display': return onDisplay(msg);
     case 'tasks': sync.emit('tasks'); return;
+    case 'editor-jobs':
+      if (sync.welcome?.caps.editorJobs && Array.isArray(msg.rows))
+        Ed.jobs.syncPeer(msg.rows, jobPeer, Array.isArray(msg.retired) ? msg.retired : undefined);
+      return;
     default: return;   // R7.4
   }
 }
@@ -316,6 +331,7 @@ function onWelcome(msg: SyncWelcomeMsg) {
   sync.epoch = msg.imageEpoch; sync.boot = msg.boot; sync.backoff = BACKOFF_MIN;
   setState('online');
   for (const b of sync.buffers.values()) sendOpen(b);
+  if (msg.caps.editorJobs === true) send({ t: 'editor-jobs-subscribe' });
   if (!first && !bootstrap) imageQuery(sync.gen).catch(() => {});
   if (sync.firstWelcome) { const r = sync.firstWelcome; sync.firstWelcome = null; r(msg); }
 }
@@ -337,11 +353,11 @@ function sendOpen(b: SyncBuffer, opts: { snap?: boolean } = {}) {
 function bufOf(msg: { buf: string }) { return sync.buffers.get(msg.buf) || null; }
 
 /* ---------- open, snap, opened ---------- */
-function open(id: string, { create, boundedBytes }: { create?: boolean; boundedBytes?: number } = {}): Promise<SyncBuffer> {
+function open(id: string, { create, boundedBytes, register }: { create?: boolean; boundedBytes?: number; register?: EdRegisterCancel } = {}): Promise<SyncBuffer> {
   if (typeof id !== 'string' || !id) return Promise.reject(new Error('Ed.sync.open needs a buffer id'));
   if (!id.startsWith('name:') && /[\uD800-\uDFFF]/u.test(id)) return Promise.reject(new Error('edwind cannot address this non-UTF-8 path'));
   let b = sync.buffers.get(id);
-  if (b) return b.sync.opening || b.sver < 0 ? openPromise(b) : Promise.resolve(b);
+  if (b) return b.sync.opening || b.sver < 0 ? openPromise(b, register) : Promise.resolve(b);
   if (boundedBytes !== undefined && sync.welcome?.caps.boundedOpen !== true) return Promise.reject(new Error('edwind does not support bounded layout opens'));
   let name = basename(id);
   if (Ed.getBuffer(name)) name = L.call('generate-new-buffer-name', [name]) as string;
@@ -352,11 +368,26 @@ function open(id: string, { create, boundedBytes }: { create?: boolean; boundedB
   b.sync = { sverText: '', seq: 0, acked: new Set(), gCount: 0, tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), historyEpoch: 0, create: !!create, boundedBytes, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
   E.buffers.push(b); sync.buffers.set(id, b);
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
-  const p = openPromise(b);
+  const p = openPromise(b, register);
   if (sync.state === 'online') sendOpen(b);
   return p;
 }
-function openPromise(b: SyncBuffer) { return new Promise<SyncBuffer>((resolve, reject) => b.sync.waiters.push({ resolve, reject })); }
+function openPromise(b: SyncBuffer, register?: EdRegisterCancel) {
+  const waiter = { ...Promise.withResolvers<SyncBuffer>(), buffer: b };
+  b.sync.abandonedOpen = false;
+  b.sync.waiters.push(waiter);
+  register?.(() => {
+    const replica = waiter.buffer, s = replica.sync, at = s.waiters.indexOf(waiter);
+    if (at < 0) return;
+    s.waiters.splice(at, 1);
+    waiter.reject(new Error('Open cancelled'));
+    if (s.waiters.length) return;
+    // Edwind may still be finishing this open. Close after its reply, not before it subscribes.
+    if (s.opening) s.abandonedOpen = true;
+    else if (replica.sver < 0) closeBuffer(replica);
+  });
+  return waiter.promise;
+}
 function settleOpen(b: SyncBuffer, err?: Error) { const ws = b.sync.waiters.splice(0); for (const w of ws) (err ? w.reject(err) : w.resolve(b)); }
 function failOpen(b: SyncBuffer, error: Error) {
   b.sync.opening = null;
@@ -439,6 +470,7 @@ function onOpened(msg: SyncOpenedMsg) {
   const b = bufOf(msg); if (!b) return;
   const s = b.sync;
   if (s.opening !== msg.rid && s.opening !== null) return;
+  if (s.abandonedOpen) { closeBuffer(b); return; }
   s.opening = null;
   // Once safely opened, the replica reconnects like any other live buffer.
   s.boundedBytes = undefined;
@@ -850,7 +882,7 @@ function undoShared(b: SyncBuffer) {
     if (shortSharedMove(b, { node: tree.current, undo: true })) return false;
   }
   if (sync.state !== 'online') signal('user-error', 'No further undo information');
-  spin(call({ cmd: 'undo', buf: b.id })).then(r => { Ed.message(r.error ? r.error.report : r.msg || (r.value ? 'Undo' : 'No further undo information')); Ed.scheduleRender(); });
+  call({ cmd: 'undo', buf: b.id }).then(r => { Ed.message(r.error ? r.error.report : r.msg || (r.value ? 'Undo' : 'No further undo information')); Ed.scheduleRender(); });
   return false;
 }
 function redoShared(b: SyncBuffer, branch?: number) {
@@ -1000,7 +1032,10 @@ function onMoved(msg: SyncMovedMsg) {
     finishQueuedEdits(b, false);
     b.shared = false; b.sync.opening = null;
     const ws = b.sync.waiters.splice(0);
-    if (have.sync.opening || have.sver < 0) have.sync.waiters.push(...ws); else for (const w of ws) w.resolve(have);
+    if (have.sync.opening || have.sver < 0) {
+      if (ws.length) have.sync.abandonedOpen = false;
+      for (const w of ws) { w.buffer = have; have.sync.waiters.push(w); }
+    } else for (const w of ws) w.resolve(have);
     if (E.buffers.includes(b)) { try { L.call('kill-buffer', [b]); } catch (e) { Ed.reportError(e); } Ed.scheduleRender(); }
     sync.emit('moved', { buf: msg.buf, to: msg.to });
     return;
@@ -1066,15 +1101,6 @@ function settleCall(c: SyncCall, r: SyncReply) {
   discardAsks(c.rid);
   c.resolve(r);
 }
-function spin<T>(p: Promise<T>, c?: unknown) {
-  // A browser's (and the native prelude's) timer handle is a number, so the flag lives here, not on it.
-  let fired = false;
-  const t: SyncTimer = setTimeout(() => { sync.spinning++; statusChanged(); fired = true; }, SPINNER_MS);
-  if (t && t.unref) t.unref();
-  const done = () => { clearTimeout(t); if (fired) { sync.spinning = Math.max(0, sync.spinning - 1); statusChanged(); } };
-  p.then(done, done);
-  return p;
-}
 function imageQuery(from: number) {
   const rid = newRid();
   return new Promise<SyncReply>(resolve => {
@@ -1093,6 +1119,7 @@ function onError(msg: SyncErrorMsg) {
   if (b && msg.rid && b.sync.opening === msg.rid) {
     /* The open failed: the buffer goes away. */
     failOpen(b, Object.assign(new Error(msg.msg || code), { code }));
+    if (b.sync.abandonedOpen) return;
     Ed.message(`${b.name}: ${msg.msg || code}`);
     Ed.scheduleRender(); return;
   }
@@ -1214,7 +1241,7 @@ function replayForms(msg: SyncImageMsg, forms: string[]) {
 function serverCommand(name: string) {
   const b = E.current;
   if (name === 'babel-tangle' && b.brainNote) L.signal('user-error', 'This brain note visits no file to tangle relative to');
-  const p = spin(call({ cmd: name, args: [], buf: b, ctx: ctxNow(b) }));
+  const p = call({ cmd: name, args: [], buf: b, ctx: ctxNow(b) });
   p.then(r => {
     if (r.error) Ed.message(r.error.condition === 'quit' ? 'Quit' : `${name}: ${r.error.report || r.error.condition}`);
     else if (r.msg) Ed.message(r.msg);
@@ -1235,7 +1262,7 @@ function onSchemeStop({ rid, loc, buf, stopped }: SyncSchemeStopMsg) {
   globalThis.EdSchemeDev?.highlight(loc);
 }
 function showLiveResult(cmd: string, rid: string) {
-  spin(call({ cmd, args: [rid], buf: null, ctx: {} })).then(r => {
+  call({ cmd, args: [rid], buf: null, ctx: {} }).then(r => {
     if (r.error) { Ed.message(r.error.report); Ed.scheduleRender(); }
   });
 }
@@ -1249,16 +1276,34 @@ function remoteEvaluate(req: EdSchemeRequest) {
     source = { file: buf.file || `buffer:${buf.name}`, line, col: offset - buf.rope.lineStart(line) };
   }
   const evaluation: SyncLiveEval['evaluation'] = { source, step: req.step, repl: req.retainResult ? true : undefined };
-  spin(call({ form: req.text, buf, ctx: ctxNow(buf) }, { rid, evaluation, output: req.output })).then(r => {
-    if (r.error) {
-      if (r.error.condition === 'quit' || r.error.condition === 'aborted') req.onResult({ quit: true });
-      else req.onResult({ error: r.error.report, debug: typeof r.error.thread === 'number' ? () => showLiveResult('scheme-debug-error', rid) : undefined });
+  let activity: EdJobContext | undefined, failure: SyncCondition | undefined;
+  const pending = call({ form: req.text, buf, ctx: ctxNow(buf) }, {
+    rid, evaluation,
+    output(text) {
+      if (activity?.cancelled) return;
+      activity?.write(text);
+      req.output?.(text);
+    },
+  });
+  const job = Ed.jobs.start({ name: 'Evaluate Scheme', owner: buf, kind: 'network', foreground: true, quiet: true }, async ctx => {
+    activity = ctx;
+    const reply = await pending;
+    failure = reply.error;
+    if (failure?.condition === 'quit' || failure?.condition === 'aborted') return L.quit(true);
+    if (failure) throw new Error(failure.report);
+    return reply;
+  });
+  void job.promise.then(reply => req.onResult({
+    printed: String(reply.value ?? ''),
+    inspect: () => showLiveResult('scheme-inspect-value', rid),
+    release: evaluation.repl ? () => { void call({ cmd: 'scheme-release-value', args: [rid], buf: null, ctx: {} }); } : undefined,
+  }), error => {
+    if (job.state === 'cancelled') {
+      if (sync.liveRid === rid) remoteInterrupt();
+      req.onResult({ quit: true });
     } else {
-      req.onResult({
-        printed: String(r.value ?? ''),
-        inspect: () => showLiveResult('scheme-inspect-value', rid),
-        release: evaluation.repl ? () => { void call({ cmd: 'scheme-release-value', args: [rid], buf: null, ctx: {} }); } : undefined,
-      });
+      req.onResult({ error: failure?.report ?? Ed.errorText(error),
+        debug: typeof failure?.thread === 'number' ? () => showLiveResult('scheme-debug-error', rid) : undefined });
     }
   });
   return true;
@@ -1270,23 +1315,35 @@ function remoteInterrupt() {
 }
 
 /* ---------- files in served mode: visit, save, revert, kill ---------- */
-function visit(name: string, display = true): SyncBuffer | Promise<SyncBuffer | false> {
-  const id = String(name);
+function visit(name: string, display = true, background = false): SyncBuffer | null | Promise<SyncBuffer | false> {
+  const id = String(name), destination = Ed.beginFileVisit(display, background);
   const existing = (sync.buffers.get(id) || E.buffers.find(b => b.shared && (b.id === id || b.file === id))) as SyncBuffer | undefined;
   if (existing && existing.sver >= 0) {
     if (display) Ed.setWindowBuffer(existing);
     H.visited?.(existing, id, false);
-    const notice = Ed.fileNotice(existing); if (notice) Ed.message(notice);
+    if (display) { const notice = Ed.fileNotice(existing); if (notice) Ed.message(notice); }
     return existing;
   }
-  return open(id, { create: true }).then(b => {
-    if (display) Ed.setWindowBuffer(b);
+  const job = Ed.jobs.start({ name: `Open ${Ed.fileLabel(id)}`, owner: destination.origin, kind: 'network', foreground: display && !background },
+    ctx => open(id, { create: true, register: ctx.onCancel }));
+  const opened = (background || !display ? job.promise : Ed.jobs.wait(job)).then(b => {
+    const show = destination.current();
+    if (show) {
+      Ed.setWindowBuffer(b);
+      if (background) Ed.runHookSafely('window-configuration-change-hook', []);
+    }
     if (H.visited) H.visited(b, id, true);
     Ed.runFileVisitHooks(b);
-    const notice = Ed.fileNotice(b); if (notice) Ed.message(notice);
+    if (show) { const notice = Ed.fileNotice(b); if (notice) Ed.message(notice); }
     Ed.scheduleRender();
     return b;
-  }, e => { Ed.message(e && e.message ? e.message : String(e)); Ed.scheduleRender(); return false; });
+  });
+  if (!background) return opened.catch(e => {
+    if (L.isQuit(e)) throw e;
+    Ed.reportError(e); Ed.scheduleRender(); return false as const;
+  });
+  void opened.catch(e => { if (job.state !== 'cancelled') { Ed.reportError(e); Ed.scheduleRender(); } });
+  return null;
 }
 function fileOperation(t: 'save' | 'revert' | 'set-file-coding', b: EdBuffer | string | undefined, coding?: EdFileCoding) {
   b = typeof b === 'string' ? sync.buffers.get(b) : b;
@@ -1320,7 +1377,7 @@ function saveShared(b: SyncBuffer): boolean | Promise<boolean> {
   }
   b.modified = false;
   b.saving = true; b.saveError = null;
-  spin(save(b)).then(r => {
+  save(b).then(r => {
     b.saving = false;
     if (r.error) { b.modified = true; b.saveError = r.error.report; }
     Ed.message(r.error ? `${b.name}: ${r.error.report}` : `Wrote ${b.file || b.id}`); Ed.scheduleRender();
@@ -1328,11 +1385,11 @@ function saveShared(b: SyncBuffer): boolean | Promise<boolean> {
   return false;
 }
 function revertShared(b: EdBuffer, coding?: EdFileCoding) {
-  spin(revert(b, coding)).then(r => { Ed.message(r.error ? `${b.name}: ${r.error.report}` : Ed.fileNotice(b) || `${b.file || b.id} reloaded`); Ed.scheduleRender(); });
+  revert(b, coding).then(r => { Ed.message(r.error ? `${b.name}: ${r.error.report}` : Ed.fileNotice(b) || `${b.file || b.id} reloaded`); Ed.scheduleRender(); });
   return false;
 }
 function setSharedFileCoding(b: EdBuffer, coding: EdFileCoding) {
-  spin(setFileCoding(b, coding)).then(r => { Ed.message(r.error ? `${b.name}: ${r.error.report}` : `Save ${b.name} as ${coding}`); Ed.scheduleRender(); });
+  setFileCoding(b, coding).then(r => { Ed.message(r.error ? `${b.name}: ${r.error.report}` : `Save ${b.name} as ${coding}`); Ed.scheduleRender(); });
   return false;
 }
 function anchorAdd(buf: SyncBuffer | string, pos: number, label?: string | null, id?: string | null) {
@@ -1351,10 +1408,9 @@ H.modeStatus = b => {
     if (sync.state !== 'online') out.push('⚠ offline');
     if (b.meta && b.meta.diskChanged) out.push('⚠ disk');
   }
-  if (sync.spinning) out.push('⟳');
   return out.join(' ');
 };
-H.statusKey = () => (sync.started ? sync.state + '|' + sync.spinning : '');
+H.statusKey = () => (sync.started ? sync.state : '');
 {
   const prev = H.postCommand;
   H.postCommand = (def, b, failed) => {
