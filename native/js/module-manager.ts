@@ -1,4 +1,6 @@
 /* Desktop commands and CLI share the same plan, approval and application flow. */
+declare var EdNativeModules: { cli(argv: string[]): void };
+
 (function () {
 'use strict';
 const N = globalThis.__n;
