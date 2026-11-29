@@ -28,6 +28,8 @@ See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revis
 
 Native desktop Edwin can load trusted C and Rust modules at runtime. See [native modules](docs/modules.md).
 
+See [live Scheme development](docs/live-scheme.md) for inline evaluation, the REPL, debugger and source navigation.
+
 ## Tabs and saved layouts
 
 A tab is a set of split windows with its own selected window, buffer history, and window undo/redo.

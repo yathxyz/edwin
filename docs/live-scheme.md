@@ -1,0 +1,75 @@
+# Live Scheme development
+
+Evaluate source without leaving the buffer. An annotation at the evaluated form's last line is
+not buffer text: it is not saved, copied or added to undo. Editing that line removes it; edits on
+other lines leave it in place. The echo area also reports the value or error. Region and buffer
+evaluation return the last value. An Emacs prefix (`C-u`) inserts the printed result instead,
+including the bounded representation for long or circular values.
+
+| Action | Emacs keys | Evil normal/visual keys |
+| --- | --- | --- |
+| Evaluate preceding expression | `C-x C-e` | `SPC m e e` |
+| Evaluate top-level form | `C-M-x` | `SPC m e d` |
+| Evaluate region | `C-c C-r` | `SPC m e r` |
+| Evaluate buffer | `C-c C-b` | `SPC m e b` |
+| Backtrace for last evaluation error | `C-c C-e` | `SPC m e x` |
+| Open REPL (`M-x scheme-repl`) | `C-c C-z` | `SPC m e z` |
+| Send top-level form to REPL | `C-c C-s` | `SPC m e s` |
+| Step through top-level form | `C-c C-t` | `SPC m e t` |
+| Break on named procedure | `M-x scheme-breakpoint` | `SPC m e p` |
+| Full documentation and definition | `C-c C-d` | `SPC m e h` |
+| Jump to definition only | `M-.` | `SPC m e j` |
+
+While you type a call, its argument list appears in the echo area. `M-x find-definition`
+prompts for a name; it visits the recorded source if available, otherwise reports the location.
+`M-x apropos` lists bound names matching a regexp, and `M-x inspect-expression` opens the
+inspector on an expression's value. Bundled Scheme source is available; embedded JavaScript
+and native primitive implementations may not be available to visit.
+
+## REPL
+
+`RET` submits complete input and inserts a newline when the Scheme reader needs more input.
+`C-j` inserts a newline unconditionally. `M-p` and `M-n` browse input history, retained across
+sessions; `TAB` completes a bound name and shows documentation beside the candidates.
+`C-c C-i` opens the inspector on the last successful result. `RET` in the inspector enters
+the part on the current line and `l` goes back. The transcript and prompts are read-only.
+
+The REPL and source evaluation use the same global environment: the local image in standalone
+Edwin, or the daemon image in `edwinclient`. `M-x eval-in-frame` and Evil `:(…)` deliberately
+address the frame itself. A form sent from a source buffer retains its source location and leaves
+any draft REPL input intact. Output from the current output port is added during evaluation, before
+the result. `C-c C-c` in the REPL or `C-g` interrupts the running evaluation.
+
+## Redefinitions
+
+Evaluate `define`, `define-command`, `define-key` or a hook setup again to change the running
+editor. Global references use binding cells. Keymaps and `add-hook!` retain the name of a named
+callback, so the next dispatch in an already active mode sees the new procedure. Hook changes
+apply on the next firing; redefining a mode does not re-run its initializer on existing buffers.
+Re-enter the mode to apply new buffer-local setup.
+
+Redefinition does not rewrite an active stack frame, a captured lexical binding, a saved procedure
+object, a procedure copied into another binding, or a macro expansion in code already compiled.
+Re-evaluate callers after modifying a macro, and re-register anonymous callbacks when replacing
+them. `defvar` and `defcustom` keep existing values; use `set!` to change one. Existing record
+instances keep their original type. Host primitives and native modules are not hot-replaced by
+editing their implementation source.
+
+## Stepping and interruption
+
+In `*Backtrace*`, use `s` to step into, `n` to step over, `o` to step out, `c` to continue, and
+`q` to abort. `RET` displays locals for the frame at point; `e` evaluates in that frame, and `v`
+inspects a local. The source pane highlights the current expression when its buffer is available.
+A backtrace saved after an evaluation error is a snapshot; there is no running frame to continue.
+
+Put `(break)` in a procedure body to stop at that expression. Set or clear a procedure breakpoint
+with `M-x scheme-breakpoint` / `M-x scheme-clear-breakpoint`, or `(breakpoint 'name)` /
+`(clear-breakpoint 'name)`. `(trace 'name)` and `(untrace 'name)` enable or disable logging calls
+with arguments and returns with their values; `M-x scheme-trace` and `M-x scheme-untrace` prompt
+for a name. Breakpoints and traces on names also apply to subsequent definitions of those names.
+
+The Scheme scheduler runs evaluation in bounded generator slices. It yields at evaluator safe
+points to let the editor process input, then unwinds the evaluator on `C-g`; the editor and any
+changes already made stay in place. In daemon mode the frame sends an interrupt for the pending
+request. This is cooperative Scheme interruption, not forced preemption of a synchronous host or
+native primitive.
