@@ -126,7 +126,11 @@ function modeFor(name: string): string {
   return 'fundamental-mode';
 }
 const MODE_NAMES: Record<string, string> = { 'scheme-interaction-mode': 'Scheme Interaction', 'scheme-mode': 'Scheme', 'fundamental-mode': 'Fundamental', 'special-mode': 'Special', 'minibuffer-mode': 'Minibuffer', 'org-mode': 'Org', 'text-mode': 'Text' };
-const isLisp = (b: EdBuffer) => b.mode === 'scheme-mode' || b.mode === 'scheme-interaction-mode' || b.mode === 'minibuffer-mode';
+function isLisp(b: EdBuffer) {
+  for (let m: string | undefined = b.mode, n = 0; m && n < 32; m = modeParents.get(m), n++)
+    if (m === 'scheme-mode' || m === 'scheme-interaction-mode' || m === 'minibuffer-mode') return true;
+  return false;
+}
 
 /* E.headless: no page to draw on (edwind, tests), as the host says. Redisplay and the browser wiring are
    then skipped, and everything else runs as in the page. */
@@ -570,6 +574,8 @@ const FRAME_CSS = `
   --ed-rb0: var(--syn-keyword, #0000b0); --ed-rb1: var(--syn-comment, #a60000); --ed-rb2: var(--syn-type, #006800); --ed-rb3: var(--syn-variable, #884900); --ed-rb4: var(--syn-builtin, #721045); --ed-rb5: var(--syn-string, #005e8b);
   --ed-font: var(--mono, var(--font-mono, "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace)); --ed-font-ui: var(--sans, var(--font-ui, system-ui, sans-serif));
   display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; background: var(--ed-bg); color: var(--ed-fg); font-family: var(--ed-font); box-sizing: border-box; }
+.edwin-frame .scheme-result { color: var(--ed-dc); }
+.edwin-frame .scheme-error { color: var(--ed-rb1); font-weight: 600; }
 .edwin-frame[data-kind="console"] { height: 100%; border: 1px solid var(--ed-rule); border-radius: 6px; overflow: hidden; }
 .edwin-frame[data-kind="card"] { background: transparent; }
 .edwin-frame { --md-heading: var(--syn-keyword, var(--ed-kw)); --md-code: var(--syn-string, var(--ed-st)); --md-link: var(--syn-fnname, var(--ed-fn)); --md-ref: var(--syn-constant, var(--ed-co)); --md-field: var(--syn-variable, var(--ed-rb3)); --md-table: var(--syn-type, var(--ed-rb2));
@@ -859,6 +865,7 @@ function withOrigin<T>(origin: string, f: () => T): T { const save = E.editOrigi
 /* One change: hooks, the rope, the log, the markers. WHOLE is the whole new text when the caller has it
    (assigning b.text), so a large replacement resets the rope instead of splicing it. */
 function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: string) {
+  hooks.checkEdit?.(b, pos, n, ins);
   const hk = changeHooks();
   if (hk) runChangeHook(b, 'before-change-functions', [pos + 1, pos + n + 1]);
   let removed: string;
@@ -1307,7 +1314,7 @@ function defineKey(km: EdKeymap, keys: string, def: EdBinding) {
     m = sub as EdKeymap;
   }
   const last = parts[parts.length - 1];
-  if (def === false) m.map.delete(last); else m.map.set(last, def);
+  if (def === false) m.map.delete(last); else m.map.set(last, typeof def === 'function' ? L.liveCallback(def) : def);
   return def;
 }
 function lookupIn(km: EdKeymap, parts: string[]) {
@@ -1431,7 +1438,7 @@ function message(s: string) {
 function ding() { if (E.frame && E.frame.backend) { if (E.frame.backend.bell) E.frame.backend.bell(); return; } const f = E.frame && E.frame.root; if (!f) return; f.classList.remove('bell'); void f.offsetWidth; f.classList.add('bell'); }
 function errorText(e: unknown) {
   if (e instanceof SchemeError) return L.errorMessage(e);
-  if (e instanceof L.S.Raise) return L.errorMessage(e);
+  if (e instanceof L.S.Raise) return L.S.liveErrorMessage(e);
   if (e instanceof L.Escape) return 'Escape procedure called outside its extent';
   if (e instanceof RangeError) return 'Recursion too deep (stack overflow)';
   console.error(e);
@@ -1450,7 +1457,10 @@ const queue: EdQueuedKey[] = [];
 let wake: (() => void) | null = null;
 const MINI_RESUME = '\u0000minibuffer-ready';
 function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
-function feedKey(k: string) { queue.push({ k, real: true }); wakeUp(); }
+function feedKey(k: string) {
+  queue.push({ k, real: true }); wakeUp();
+  if (k === 'C-g') hooks.interruptEvaluation?.();
+}
 function feedClipboardCommand(command: EdQueuedClipboardCommand) {
   queue.push({ k: `<cmd:${command.name}>`, real: true, clipboard: command }); wakeUp();
 }
@@ -1461,13 +1471,15 @@ function unreadKeys(keys: string[], real = false) {
 }
 function pushSentinel(keys: string[]) { queue.unshift(...keys.map(k => ({ k, real: false })), { k: SENTINEL, real: false }); wakeUp(); }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
-function nextKey(opts: { sentinel?: boolean; mini?: EdMini; commands: true }): Promise<string | EdQueuedClipboardCommand>;
-function nextKey(opts?: { sentinel?: boolean; mini?: EdMini }): Promise<string>;
-async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; commands?: boolean }) {
+function nextKey(opts: { sentinel?: boolean; mini?: EdMini; cancel?: EdPromptCancel; commands: true }): Promise<string | EdQueuedClipboardCommand>;
+function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; cancel?: EdPromptCancel }): Promise<string>;
+async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; cancel?: EdPromptCancel; commands?: boolean }) {
+  if (opts?.cancel?.cancelled) quietQuit();
   const replay = globalThis.EdCursors?.read();
   if (replay !== undefined) return replay;
   const m = opts?.mini;
   for (;;) {
+    if (opts?.cancel?.cancelled) quietQuit();
     const sentinel = queue[0]?.k === SENTINEL;
     // Already queued keys (in particular C-g) precede a ready picker action.
     if (m && (m.done || ((!queue.length || sentinel) && m.action && !m.pending && E.mini === m))) return MINI_RESUME;
@@ -1500,6 +1512,8 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   if (cursors?.secondary()) return operator ? cursors.readPrompt() : quietQuit();
   if (!operator) cursors?.single();
   opts = opts || {};
+  const cancel = opts.cancel;
+  if (cancel?.cancelled) quietQuit();
   if (E.mini) signal('error', 'Command attempted to use minibuffer while in minibuffer');
   const owner = FS(), mb = owner.minibuf, win = owner.sel;
   mb.text = initial || ''; mb.pt = mb.rope.length; mb.mark = null; mb.markActive = false; clearUndo(mb);
@@ -1507,6 +1521,9 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   const m: EdMini = E.mini = { prompt, completer: completer || null, opts, histIdx: -1, history: opts.history || historyFor(opts.kind), done: null, index: miniIndex0(opts, mb.text), cache: null, cacheKey: null, scroll: 0 };
   E.current = mb; E.echo = ''; E.miniFlash = '';
   E.depth++;
+  if (cancel) cancel.onCancel = () => {
+    if (!m.done) { m.action = undefined; m.done = { quit: true }; wakeUp(); }
+  };
   try {
     if (opts.onChange) opts.onChange(mb.text);
     if (opts.onSelect) miniSelect(m, miniCandidates());
@@ -1517,7 +1534,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
       if (k === MINI_RESUME) {
         const action = m.action;
         if (E.mini === m && action?.input === before) requestMiniAction(action.kind);
-      } else if (typeof k !== 'string' || !opts.onKey?.(k)) await dispatch(k);
+      } else if (typeof k !== 'string' || !opts.onKey?.(k)) await dispatch(k, cancel);
       if (owner.mini === m && mb.text !== before) {
         m.action = undefined; m.held = undefined;
         m.index = miniIndex0(opts, mb.text); m.scroll = 0;
@@ -1526,6 +1543,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
       if (E.mini === m && !m.done && opts.onSelect) miniSelect(m, miniCandidates());
     }
   } finally {
+    if (cancel) cancel.onCancel = null;
     E.depth--;
     if (owner.mini === m) owner.mini = null;
     m.action = undefined;
@@ -1740,15 +1758,20 @@ async function readKeySeq(prompt: string) {
     }
   } finally { E.prompt = null; }
 }
-async function readChar(prompt?: string) {
+async function readChar(prompt?: string, cancel?: EdPromptCancel) {
+  if (cancel?.cancelled) quietQuit();
   E.prompt = prompt || '';
+  if (cancel) cancel.onCancel = wakeUp;
   try {
-    const k = await nextKey();
+    const k = await nextKey(cancel ? { cancel } : undefined);
     if (k === 'C-g' || k === 'ESC') quietQuit();
     const ch = keyChar(k);
     if (ch === null) signal('error', 'Non-character input event: ' + k);
     return L.mkchar(ch!);
-  } finally { E.prompt = null; }
+  } finally {
+    if (cancel) cancel.onCancel = null;
+    E.prompt = null;
+  }
 }
 
 /* ---------- annotations shown beside candidates, as marginalia does ---------- */
@@ -2118,7 +2141,7 @@ function runCallback<T>(fn: () => T) {
   catch (e) { reportError(e); return undefined; }
   finally { finishUndo(b, before); b.pin = pin; render(); }
 }
-async function dispatch(k: string | EdQueuedClipboardCommand) {
+async function dispatch(k: string | EdQueuedClipboardCommand, cancel?: EdPromptCancel) {
   if (typeof k !== 'string') {
     if (k.valid()) await runCommand(intern(k.name), '', k);
     return;
@@ -2136,14 +2159,14 @@ async function dispatch(k: string | EdQueuedClipboardCommand) {
       const def = lookupKey(seq);
       if (def === undefined && seq === 'ESC') {
         E.pendingKeys = 'ESC'; if (!E.mini) E.echo = 'ESC-';
-        const k2 = await nextKey();
+        const k2 = await nextKey(cancel ? { cancel } : undefined);
         seq = normKey(k2.startsWith('M-') ? k2 : 'M-' + k2);
         continue;
       }
       if (def === PREFIX) {
         E.pendingKeys = seq;
         if (!E.mini && /^[CM]-|^ESC/.test(seq)) E.echo = seq + '-';
-        const k2 = await nextKey();
+        const k2 = await nextKey(cancel ? { cancel } : undefined);
         if (k2 === 'ESC' || k2 === 'C-g') {
           if (!E.mini && k2 === 'C-g') globalThis.EdCursors?.cancel();
           E.pendingKeys = ''; E.echo = k2 === 'C-g' ? 'Quit' : '';
@@ -2514,6 +2537,7 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
   const ext = !cls && lines && hooks.lexSeg ? hooks.lexSeg(b, from, to, seg) as EcLexSeg : null;
   const ecls = ext ? ext.cls : null, names = ext ? ext.names : CLS_NAMES;
   const ellT = folds ? String(hooks.ellipsis ? hooks.ellipsis(b) : '...') : '';
+  const adornments = lines ? hooks.lineAdornments?.(b) : undefined;
   const ell = folds ? `<span class="oe">${esc(ellT)}</span>` : '';
   const flags = computeFlags(b, o, from, to, seg);
   if (cls && o.active) parenFlags(b, cls, flags, o.onChar, from, to);
@@ -2551,8 +2575,6 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
       cursorEnd = cursorIndex;
       while (secondaryPoints[cursorEnd] <= le) cursorEnd++;
     }
-    /* VIS is what fitsRows measures: a folded line also shows the ellipsis after its text. */
-    if (folds) vis += seg.slice(ls - from, le - from) + (foldEndingAt(folds, le) ? ellT : '') + seg.slice(le - from, le - from + 1);
     let html = '', start = ls;
     const rel = lines ? ls : 0;
     const words = o.diffWords?.get(ls);
@@ -2627,16 +2649,21 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
     pushLine(val, le);
   }
   function pushLine(val: EcLineVal, le: number) {
+    const adornment = adornments?.get(le);
+    if (folds || adornments) vis += seg.slice(ls - from, le - from) + (folds && foldEndingAt(folds, le) ? ellT : '') + (adornment?.text || '') + seg.slice(le - from, le - from + 1);
+    const extra = adornment ? { s: le - ls, e: le - ls, cls: adornment.error ? 'scheme-error' : 'scheme-result', k: 'virtual', t: adornment.text } : null;
+    const suffix = extra && wantHtml ? `<span class="${extra.cls}" data-o="${extra.s}" data-len="0">${esc(extra.t)}</span>` : '';
     const num = o.numbers ? (o.numbers === 'relative' && ln !== curLine ? Math.abs(ln - curLine) : ln) : null;
     if (wantRuns) {
-      const x = { o: ls, n: num, cl: ln === curLine, html: wantHtml ? (val as EcLineBoth).html : undefined, pulse: o.pulse === ls, runs: wantHtml ? (val as EcLineBoth).runs : val as EdRun[], text: seg.slice(ls - from, le - from) };
+      const runs = wantHtml ? (val as EcLineBoth).runs : val as EdRun[];
+      const x = { o: ls, n: num, cl: ln === curLine, html: wantHtml ? (val as EcLineBoth).html + suffix : undefined, pulse: o.pulse === ls, runs: extra ? runs.concat(extra) : runs, text: seg.slice(ls - from, le - from) };
       out.push(x);
-    } else out.push({ o: ls, n: num, cl: ln === curLine, html: val as string, pulse: o.pulse === ls });
+    } else out.push({ o: ls, n: num, cl: ln === curLine, html: (val as string) + suffix, pulse: o.pulse === ls });
     ls = le >= n ? n + 1 : le + 1;
     if (folds && ls <= n) { const f = foldAt(folds, ls); if (f) { ls = f.e + 1; if (ls > n) ls = n + 1; else ln = lineNoB(b, ls) - 1; } }
   }
   if (b._ownerFolds && folds) completeOwnerIndicators(out, folds, from, to, pt, o.avy, ell, ellT);
-  if (lines || wantRuns) { out.seg = folds ? vis : seg; out.cache = next; return out; }
+  if (lines || wantRuns) { out.seg = folds || adornments ? vis : seg; out.cache = next; return out; }
   return out.map(x => x.html).join('\n');
 }
 /* The native renderer gives the heading newline to point or an Avy label instead of the ellipsis.
@@ -2848,7 +2875,7 @@ function windowState(w: EdWindow): EcWindowState {
   const active = selected && !E.mini && E.focused;
   const cursors = globalThis.EdCursors, primaryRegion = cursors?.primaryRegion(w);
   const pt = selected ? b.pt : Math.min(primaryRegion?.pt ?? w.pt, b.rope.length);
-  const opts: EcRenderOpts = { active, numbers, cursorClass: look.cursor || '', onChar: look.onChar, hl: look.hl as RegExp | null | undefined, current: selected ? look.current as [number, number] | null : null, isearch: selected ? E.isearch : null, pt, avy: E.avy && E.avy.win === w ? E.avy.labels as Map<number, string> : null, pulse: selected && E.pulse && (E.pulse as EcPulse).b === b ? (E.pulse as EcPulse).ls : -1, cursors: cursors?.overlays(w), primaryRegion };
+  const opts: EcRenderOpts = { active, numbers, cursorClass: look.cursor || '', onChar: look.onChar, hl: look.hl as RegExp | null | undefined, current: hooks.schemeHighlight?.(b) ?? (selected ? look.current as [number, number] | null : null), isearch: selected ? E.isearch : null, pt, avy: E.avy && E.avy.win === w ? E.avy.labels as Map<number, string> : null, pulse: selected && E.pulse && (E.pulse as EcPulse).b === b ? (E.pulse as EcPulse).ls : -1, cursors: cursors?.overlays(w), primaryRegion };
   return { b, selected, look, numbers, centered, nowrap, active, pt, opts };
 }
 /* The first shown line (shown-line numbers: folds hide some) of a window ROWS rows tall with point on shown

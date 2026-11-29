@@ -389,6 +389,13 @@ of a line, swap the two characters before point."
 ;; Scheme buffers
 (define-key scheme-mode-map "C-M-x" 'eval-defun)
 (define-key scheme-mode-map "C-c C-b" 'eval-buffer)
+(define-key scheme-mode-map "C-c C-r" 'eval-region)
+(define-key scheme-mode-map "C-c C-z" 'scheme-repl)
+(define-key scheme-mode-map "C-c C-s" 'scheme-send-form)
+(define-key scheme-mode-map "C-c C-t" 'scheme-step-form)
+(define-key scheme-mode-map "C-c C-d" 'scheme-help-at-point)
+(define-key scheme-mode-map "M-." 'scheme-find-definition-at-point)
+(global-set-key "C-c C-e" 'scheme-debug-last-error)
 (define-key scheme-interaction-mode-map "C-j" 'eval-print-last-sexp)
 
 ;; Help, buffer list and other read-only buffers

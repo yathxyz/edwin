@@ -20,9 +20,9 @@ import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ProtoError } from './proto.mts';
+import { CLIENT_QUEUE_CAP, ProtoError } from './proto.mts';
 import { DEADLINE_FRAME_MS, DEADLINE_CLI_MS } from './session.mts';
-import type { AskMsg, By, CallCtx, CallResult, Condition, Op, WireMessage } from './proto.mts';
+import type { AskMsg, By, CallCtx, CallResult, Condition, Op, SchemeEvaluation, WireMessage } from './proto.mts';
 import type { Client } from './session.mts';
 import type { SBuf } from './buffers.mts';
 import type { Ed as Edwin, EdBuffer, Lisp, Log, SchemeValue, Server } from './main.mts';
@@ -46,6 +46,9 @@ export interface ThreadState {
   sliceEnd: number;
   deadlineAt: number;
   canSuspend: boolean;
+  stepper?: SchemeValue;
+  liveEvaluation?: boolean;
+  unwinding: boolean;
   restarts: { r: Restart; next: ThreadState['restarts'] } | null;
 }
 /* How a thread goes on at its next step: a value for its yield, or something thrown there. */
@@ -57,8 +60,10 @@ export interface ThreadOptions {
   rid?: string | null;
   by?: By;
   buffer?: EdBuffer | null;
+  requestBuffer?: string;
   deadlineMs?: number | null;
   debugOnError?: boolean;
+  evaluation?: boolean;
 }
 export interface PendingAsk { resolve: (v: unknown) => void; reject: (e: unknown) => void; kind: string }
 /* A wait queue entry of a mutex or mailbox (install's awaitTurn). */
@@ -70,7 +75,7 @@ export interface ThreadInfo { id: number; name: string; kind: ThreadKind; state:
 export interface Timer { id: symbol; fn: SchemeValue; args: SchemeValue[]; repeat: number | boolean | null | undefined; idle: boolean; handle: NodeJS.Timeout | null; fired: boolean; label: string; secs?: number; __print(): string }
 export interface TimerObject { __print(): string; id: symbol; timer: Timer }
 export interface TimerOptions { at: number; repeat: number | boolean | null; idle?: boolean; label?: string }
-export interface EvalOptions { buf?: string; ctx?: CallCtx; deadlineMs?: number | null; name?: string }
+export interface EvalOptions { buf?: string; ctx?: CallCtx; deadlineMs?: number | null; name?: string; evaluation?: SchemeEvaluation }
 export type SchedulerStatus = { loopLagP95Ms: number | null; ackP95Ms: number | null; threads: number; threadsSuspended: number };
 
 export const name = 'threads';
@@ -79,6 +84,13 @@ export const COMMAND_BREAK_MS = 20;
 export const HOLD_MS = 250;
 export const CMD_TIMEOUT_DEFAULT_MS = 60000;
 export const ASK_KINDS = ['string', 'completing', 'y-or-n', 'yes-or-no', 'number', 'char'];
+// Budget both the text (up to six escaped JSON bytes per UTF-16 code unit)
+// and a frame envelope (including the escaped 64-byte rid) per write.
+const LIVE_OUTPUT_BYTES = CLIENT_QUEUE_CAP / 2;
+const LIVE_OUTPUT_ENVELOPE = 480;
+const LIVE_OUTPUT_CHUNK = 16 * 1024;
+const LIVE_OUTPUT_TRUNCATED = '\n[Scheme output truncated]\n';
+const clip = (s: string, limit: number) => s.length > limit ? s.slice(0, limit - 1) + '…' : s;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCM_FILE = path.join(HERE, '..', 'scm', 'threads.scm');
 const ABORTED = { toString() { return '#<aborted>'; } };
@@ -94,6 +106,7 @@ export class Thread {
   declare kind: ThreadKind;
   declare client: Client | null;
   declare rid: string | null;
+  readonly requestBuffer: string | undefined;
   declare by: By;
   declare ts: ThreadState;
   declare state: ThreadStateName;
@@ -111,6 +124,7 @@ export class Thread {
   declare result: SchemeValue;
   declare error: unknown;
   declare debugOnError: boolean;
+  declare evaluation: boolean;
   declare done: Promise<SchemeValue>;
   declare resolveDone: (v: SchemeValue) => void;
   declare rejectDone: (e: unknown) => void;
@@ -132,6 +146,7 @@ export class Thread {
     this.by = opts.by || { kind: 'server', thread: this.name };
     this.ts = new sched.S.ThreadState(this.name);
     this.ts.data = { current: opts.buffer || null, echo: '', inhibitRO: false };
+    this.requestBuffer = opts.requestBuffer;
     this.state = 'new';                                 // new | runnable | running | blocked | suspended | done
     this.waiting = null;                                // what a blocked thread waits for (a string)
     this.gen = null; this.resume = null; this.waitToken = 0;
@@ -141,6 +156,7 @@ export class Thread {
     this.suspend = null;                                // the Suspend yielded, while suspended
     /* debug-on-error (R4.35, R13.10): commands run for a frame may suspend in the debugger; cli calls and background threads report. */
     this.result = undefined; this.error = null; this.debugOnError = opts.debugOnError !== undefined ? opts.debugOnError : this.kind === 'command' && !!this.client && this.client.kind === 'frame';
+    this.evaluation = opts.evaluation === true;
     this.done = new Promise((resolve, reject) => { this.resolveDone = resolve; this.rejectDone = reject; });
     this.done.catch(() => {});                          // joiners see the error through thread-join
     this.ask = null;                                    // the pending ask {resolve, reject}, if any
@@ -151,9 +167,13 @@ export class Thread {
   /* Deliver condition C to the thread at its next step (quit, timeout, thread-cancelled). */
   interrupt(c: SchemeValue): boolean {
     if (!this.alive) return false;
+    if (this.ts.unwinding) return false;
+    const S = this.sched.S;
+    if (c instanceof S.Interrupt || (c instanceof S.Unwind && c.tag === this.abortTag) ||
+        (c instanceof S.SchemeError && (c.kind === 'quit' || c.kind === 'thread-cancelled'))) this.ts.unwinding = true;
     if (this.state === 'blocked' || this.state === 'suspended') {
       if (this.state === 'suspended' && this.sched.onUnsuspend) this.sched.onUnsuspend(this);
-      this.waitToken++; this.resume = { throw: c }; this.ask = null; this.suspend = null; this.sched.ready(this);
+      this.waitToken++; this.resume = { throw: c }; this.ask = null; this.suspend = null; this.waiting = null; this.sched.ready(this);
     } else this.pendingThrow = c;
     return true;
   }
@@ -241,8 +261,8 @@ export class Scheduler {
     t.ts.sliceEnd = now + slice;
     let budget = t.remainingMs;
     if (t.held.size) budget = Math.min(budget, Math.max(0, HOLD_MS - (t.runnableMs - t.holdSince)));
-    t.ts.deadlineAt = budget === Infinity ? Infinity : now + budget;
-    t.ts.canSuspend = true;
+    t.ts.deadlineAt = t.ts.unwinding || budget === Infinity ? Infinity : now + budget;
+    t.ts.canSuspend = !t.ts.unwinding;
     t.state = 'running'; this.current = t;
     let r: IteratorResult<SchemeValue, SchemeValue> | undefined, threw: unknown = null;
     let how = t.resume; t.resume = null;
@@ -269,10 +289,10 @@ export class Scheduler {
         (e: unknown) => { if (t.waitToken === token && t.state === 'blocked') { t.resume = { throw: e }; t.waiting = null; this.ready(t); } });
       return;
     }
-    if (y instanceof S.Suspend) {
+    if (y instanceof S.Suspend || (t.evaluation && y instanceof S.StepPause)) {
       t.state = 'suspended'; t.waiting = 'the debugger'; t.suspend = y;
       this.release(t);
-      if (this.onSuspend) { try { this.onSuspend(t, y); } catch (e) { this.log.error('debugger', { error: e.stack || String(e) }); this.resumeThread(t, { throw: y.condition }); } }
+      if (this.onSuspend) { try { this.onSuspend(t, y); } catch (e) { this.log.error('debugger', { error: e.stack || String(e) }); this.resumeThread(t, { throw: y instanceof S.Suspend ? y.condition : e }); } }
       else this.resumeThread(t, { value: undefined });
       return;
     }
@@ -355,29 +375,66 @@ export class Scheduler {
     return null;
   }
   /* Evaluate the forms of TEXT in the image for CLIENT: a command thread; the result object of §7.4. */
-  evalForms(client: Client, text: string, { buf, ctx = {}, deadlineMs, name: nm }: EvalOptions = {}): Promise<CallResult> {
-    const { L, S, Ed } = this;
-    let forms;
-    try { forms = L.readAll(text); } catch (e) { return Promise.resolve(this.errorResult(e, null, [], '', client)); }
-    const outParts: string[] = [];
-    const port = S.makeOutputPort((s: string) => outParts.push(s), 'call');
-    const self = this;
+  evalForms(client: Client, text: string, { buf, ctx = {}, deadlineMs, name: nm, evaluation }: EvalOptions = {}): Promise<CallResult> {
+    const { L, S } = this;
+    let forms: SchemeValue[] | undefined;
+    if (!evaluation) {
+      try { forms = L.readAll(text); } catch (e) { return Promise.resolve(this.errorResult(e, null, null, '', client)); }
+    }
+    const rid = ctx.rid;
+    const outParts: string[] | null = evaluation ? null : [];
+    let outputLeft = LIVE_OUTPUT_BYTES, outputTruncated = false;
+    const port = S.makeOutputPort((s: string) => {
+      if (outParts) outParts.push(s);
+      else if (rid && !outputTruncated) {
+        for (let i = 0; i < s.length && outputLeft > LIVE_OUTPUT_ENVELOPE && !client.closed;) {
+          let end = Math.min(i + LIVE_OUTPUT_CHUNK, i + Math.floor((outputLeft - LIVE_OUTPUT_ENVELOPE) / 6), s.length);
+          if (end < s.length && s.charCodeAt(end - 1) >= 0xd800 && s.charCodeAt(end - 1) <= 0xdbff &&
+              s.charCodeAt(end) >= 0xdc00 && s.charCodeAt(end) <= 0xdfff) end--;
+          if (end === i) break;
+          client.sendBulkish({ t: 'scheme-output', rid, text: s.slice(i, end) });
+          outputLeft -= LIVE_OUTPUT_ENVELOPE + 6 * (end - i);
+          i = end;
+          if (i === s.length) return;
+        }
+        if (s.length && !client.closed) {
+          outputTruncated = true;
+          client.sendBulkish({ t: 'scheme-output', rid, text: LIVE_OUTPUT_TRUNCATED });
+        }
+      }
+    }, 'call');
     const t = this.spawn(function* (thread) {
       const undo = S.bindDyn(S.currentOutputPort, port);
-      try { let v = S.UNSPEC; for (const f of forms) v = yield* S.evalFormG(f); return v; }
-      finally { undo(); }
-    }, { kind: 'command', client, rid: ctx.rid, name: nm || 'call', by: this.byFor(client), deadlineMs: deadlineMs === undefined ? this.deadlineFor(client) : deadlineMs, buffer: this.bufferFor(buf) });
+      try {
+        if (evaluation) {
+          thread.ts.liveEvaluation = true;
+          if (evaluation.step) thread.ts.stepper = S.createStepper('into');
+        }
+        let v = S.UNSPEC;
+        for (const f of (forms ??= S.readAll(text, evaluation?.source))) v = yield* S.evalFormG(f);
+        return v;
+      } finally { undo(); }
+    }, { kind: 'command', client, rid, name: nm || 'call', by: this.byFor(client),
+      deadlineMs: deadlineMs === undefined ? this.deadlineFor(client) : deadlineMs, buffer: this.bufferFor(buf),
+      requestBuffer: buf, evaluation: !!evaluation, debugOnError: evaluation ? false : undefined });
     this.applyCtx(t, ctx);
     this.holdCurrent(t);
     return t.done.then(v => {
       const msg = t.ts.data!.echo;
-      const note = this.server.image.record(client.by(), forms);
-      const r: CallResult = { value: S.write(v) };
-      const out = outParts.join('');
+      const note = this.server.image.record(client.by(), forms!);
+      if (evaluation && rid && !client.closed) this.server.debugger.rememberValue(client, rid, v, evaluation.repl === true);
+      const r: CallResult = { value: evaluation ? S.writePreview(v) : S.write(v) };
+      const out = outParts?.join('');
       if (out) r.out = out;
-      const m = [msg, note].filter(Boolean).join('\n'); if (m) r.msg = m;
+      const m = [msg, note].filter(Boolean).join('\n'); if (m) r.msg = evaluation ? clip(m, 4096) : m;
       return r;
-    }, e => this.errorResult(e, t, outParts, t.ts.data!.echo, client));
+    }, e => {
+      const res = this.errorResult(e, t, outParts, t.ts.data!.echo, client);
+      if (evaluation && rid && !client.closed && res.error?.condition !== 'quit' && res.error?.condition !== 'aborted') {
+        this.server.debugger.rememberError(client, rid, t, e);
+      }
+      return res;
+    });
   }
   isServerCommand(cmd: string): boolean { const f = this.L.fnOrNull(this.S.intern(cmd)); return !!f && f.interactive !== undefined && (f.where === 'server' || f.where === 'both'); }
   /* Run the server command named CMD (a Scheme command declared :where 'server) for CLIENT. */
@@ -385,6 +442,7 @@ export class Scheduler {
     const { L, S } = this;
     const f = L.fnOrNull(S.intern(cmd));
     if (!f || !this.isServerCommand(cmd)) throw new ProtoError('bad_request', `unknown command ${cmd}`);
+    const debugUI = cmd.startsWith('debugger-') || cmd.startsWith('inspector-');
     const self = this;
     const outParts: string[] = [];
     const port = S.makeOutputPort((s: string) => outParts.push(s), 'call');
@@ -395,11 +453,12 @@ export class Scheduler {
         if (!sargs.length && f.interactive !== undefined && f.interactive !== '') return yield* self.callInteractivelyG(f);
         return yield* S.applyG(f, sargs);
       } finally { undo(); }
-    }, { kind: 'command', client, rid: ctx.rid, name: cmd, by: this.byFor(client), deadlineMs: this.deadlineFor(client), buffer: this.bufferFor(buf) });
+    }, { kind: 'command', client, rid: ctx.rid, name: cmd, by: this.byFor(client), deadlineMs: this.deadlineFor(client), buffer: this.bufferFor(buf),
+      requestBuffer: buf, debugOnError: debugUI ? false : undefined });
     this.applyCtx(t, ctx);
     this.holdCurrent(t);
     return t.done.then(v => {
-      const r: CallResult = { value: S.write(v) };
+      const r: CallResult = { value: debugUI ? S.writePreview(v) : S.write(v) };
       const out = outParts.join(''); if (out) r.out = out;
       const msg = t.ts.data!.echo; if (msg) r.msg = msg;
       return r;
@@ -420,14 +479,35 @@ export class Scheduler {
     if (Number.isInteger(ctx.mark)) { b.mark = Math.max(0, Math.min(b.rope.length, (ctx.mark as number) - 1)); b.markActive = true; }
     if (ctx.prefix !== undefined && ctx.prefix !== null) t.prefix = ctx.prefix;
   }
-  errorResult(e: unknown, t: Thread | null, outParts: string[], msg: string, client: Client | null): CallResult {
+  errorResult(e: unknown, t: Thread | null, outParts: string[] | null, msg: string, client: Client | null): CallResult {
     const { S } = this;
-    const error: Condition & { thread?: number } = this.server.conditionOf(e);
-    if (e instanceof Aborted || (t && e instanceof S.Unwind)) { error.condition = 'aborted'; error.report = 'Aborted'; error.backtrace = []; }
+    let error: Condition & { thread?: number };
+    if (t?.evaluation) {
+      const kind = e instanceof S.SchemeError && e instanceof Error && 'kind' in e && typeof e.kind === 'string' ? e.kind : null;
+      const condition = e instanceof Aborted || e instanceof S.Unwind ? 'aborted' : e instanceof S.Interrupt ? 'quit'
+        : kind ?? (e instanceof S.Raise ? 'raise' : e instanceof RangeError ? 'recursion-depth' : 'error');
+      let report = condition === 'aborted' ? 'Aborted' : condition === 'quit' ? 'Quit' : condition;
+      if (condition !== 'aborted' && condition !== 'quit') {
+        try { report = clip(S.liveErrorMessage(e), 4096); }
+        catch { if (e instanceof Error && typeof e.message === 'string') report = clip(e.message, 4096); }
+      }
+      const backtrace: string[] = [];
+      try {
+        if (condition !== 'aborted' && condition !== 'quit') {
+          for (const f of (S.conditionBacktrace(e) ?? []).slice(0, 40)) {
+            backtrace.push(clip(`${f.proc?.procName || 'anonymous'}${f.loc ? ` (${f.loc.file || ''}:${f.loc.line})` : ''}`, 512));
+          }
+        }
+      } catch { /* the condition and its report still reach the caller */ }
+      error = { condition, report, restarts: [], backtrace };
+    } else {
+      error = this.server.conditionOf(e);
+      if (e instanceof Aborted || (t && e instanceof S.Unwind)) { error.condition = 'aborted'; error.report = 'Aborted'; error.backtrace = []; }
+    }
     if (t) error.thread = t.id;
     const r: CallResult = { error };
-    const out = outParts.join(''); if (out) r.out = out;
-    if (msg) r.msg = msg;
+    const out = outParts?.join(''); if (out) r.out = out;
+    if (msg) r.msg = t?.evaluation ? clip(msg, 4096) : msg;
     this.log.info('call', { kind: client ? client.kind : 'server', condition: error.condition });
     return r;
   }
@@ -437,7 +517,8 @@ export class Scheduler {
   *askG(t: Thread | null, kind: string, prompt: string, init?: unknown, table?: string[] | null): SchemeGen {
     const S = this.S;
     if (!t) throw new S.SchemeError('user-error', `Cannot read input here: ${prompt}`, []);
-    if (!t.client || t.client.kind !== 'frame') throw new S.SchemeError('user-error', `No frame to ask: ${prompt}`, []);
+    if (t.ts.unwinding && t.client?.closed) return false;
+    if (!t.client || t.client.closed || t.client.kind !== 'frame') throw new S.SchemeError('user-error', `No frame to ask: ${prompt}`, []);
     if (t.rid === null) throw new S.SchemeError('user-error', `No call to ask through: ${prompt}`, []);
     if (t.ask) throw new S.SchemeError('error', 'Command attempted to use minibuffer while in minibuffer', []);
     const msg: AskMsg = { t: 'ask', rid: t.rid, kind, prompt };
@@ -452,15 +533,16 @@ export class Scheduler {
     const S = this.S;
     const t = this.threadOfCall(client, msg.rid);
     if (!t || !t.ask) return;
+    if (msg.quit === true && t.evaluation && t.interrupt(new S.Interrupt())) return;
     const a = t.ask; t.ask = null;
-    if (msg.quit === true) { a.reject(new S.SchemeError('quit', 'Quit', [])); return; }
-    a.resolve(msg.value === undefined ? false : msg.value);
+    if (msg.quit === true && !t.ts.unwinding) a.reject(new S.SchemeError('quit', 'Quit', []));
+    else a.resolve(msg.quit === true || msg.value === undefined ? false : msg.value);
   }
   onInterrupt(client: Client, msg: WireMessage): void {
     const S = this.S;
-    const quit = () => new S.SchemeError('quit', 'Quit', []);
-    if (typeof msg.rid === 'string') { const t = this.threadOfCall(client, msg.rid); if (t) t.interrupt(quit()); return; }
-    for (const t of this.threads.values()) if (t.client === client && t.kind === 'command') t.interrupt(quit());
+    const quit = (t: Thread) => t.evaluation ? new S.Interrupt() : new S.SchemeError('quit', 'Quit', []);
+    if (typeof msg.rid === 'string') { const t = this.threadOfCall(client, msg.rid); if (t) t.interrupt(quit(t)); return; }
+    for (const t of this.threads.values()) if (t.client === client && t.kind === 'command') t.interrupt(quit(t));
   }
   threadOfCall(client: Client, rid: unknown): Thread | null { for (const t of this.threads.values()) if (t.client === client && t.rid === rid) return t; return null; }
   /* call-interactively for a server command: the interactive spec's readers go through ask. */
@@ -499,6 +581,7 @@ export class Scheduler {
         case 'X': out.push(yield* S.evalFormG(L.read(String(yield* str('string', prompt, ''))))); break;
         case 'C': out.push(S.intern(String(yield* str('completing', prompt, '', names(Ed.commandNames))))); break;
         case 'a': out.push(S.intern(String(yield* str('completing', prompt, '', names(Ed.functionNames))))); break;
+        case 'S': out.push(S.intern(String(yield* str('string', prompt, '')))); break;
         case 'v': out.push(S.intern(String(yield* str('completing', prompt, '', names(Ed.variableNames))))); break;
         case 'b': case 'B': out.push(String(yield* str('completing', prompt, '', names(Ed.bufferNames)))); break;
         case 'f': case 'F': out.push(String(yield* str('string', prompt, ''))); break;
@@ -631,6 +714,11 @@ export async function install(server: Server): Promise<void> {
   server.statusProviders.push(() => sched.status());
   server.onMessage('answer', (client, msg) => sched.onAnswer(client, msg));
   server.onMessage('interrupt', (client, msg) => sched.onInterrupt(client, msg));
+  server.onDisconnect(client => {
+    for (const t of sched.threads.values()) {
+      if (t.client === client && (t.evaluation || t.ask) && !t.interrupt(new S.Interrupt())) t.ask?.resolve(false);
+    }
+  });
   server.onInput = () => sched.noteInput();
 
   /* ---------- primitives (all server-only, R4.49) ---------- */
@@ -649,8 +737,15 @@ export async function install(server: Server): Promise<void> {
   D('thread-state', 'thread', 'One of runnable, running, blocked, suspended, done.', ([t]) => S.intern(thr(t, 'thread-state').state));
   D('thread-alive?', 'thread', '#t while THREAD has not finished.', ([t]) => thr(t, 'thread-alive?').alive);
   D('all-threads', '', 'Every live thread.', () => S.listOf([...sched.threads.values()]));
-  D('thread-kill', 'thread', 'Invoke the abort restart of THREAD (R4.37).', ([t]) => thr(t, 'thread-kill').kill());
-  D('thread-interrupt', 'thread condition', 'Signal CONDITION in THREAD at its next step.', ([t, c]) => thr(t, 'thread-interrupt').interrupt(c instanceof S.SchemeError ? c : new S.SchemeError('quit', 'Quit', [])));
+  const canControl = (t: Thread, client: Client | null): boolean =>
+    !client || client.kind === 'cli' || !t.client || t.client === client || !(t.evaluation || t.state === 'suspended');
+  const controlled = (x: SchemeValue, who: string): Thread => {
+    const t = thr(x, who);
+    if (!canControl(t, cur()?.client ?? null)) throw new S.SchemeError('user-error', 'That Scheme evaluation belongs to another client', []);
+    return t;
+  };
+  D('thread-kill', 'thread', 'Invoke the abort restart of THREAD (R4.37).', ([t]) => controlled(t, 'thread-kill').kill());
+  D('thread-interrupt', 'thread condition', 'Signal CONDITION in THREAD at its next step.', ([t, c]) => controlled(t, 'thread-interrupt').interrupt(c instanceof S.SchemeError ? c : new S.SchemeError('quit', 'Quit', [])));
   D('make-thread', 'thunk [name]', 'Run THUNK on a new background thread (preempted every 5 ms, R4.40).', ([f, nm]) => {
     S.proc(f, 'make-thread');
     const parent = cur();
@@ -792,9 +887,9 @@ export async function install(server: Server): Promise<void> {
 
   /* Introspection of the scheduler for list-threads and the inspector. */
   D('%thread-info', 'thread', 'An alist describing THREAD.', ([t]) => jsonToScheme(S, thr(t, '%thread-info').info()));
-  D('%thread-suspended-condition', 'thread', 'The condition a suspended THREAD stopped at, or #f.', ([t]) => (thr(t, '%thread-suspended-condition').suspend ? t.suspend.condition : false));
+  D('%thread-suspended-condition', 'thread', 'The condition a suspended THREAD stopped at, or #f.', ([t]) => controlled(t, '%thread-suspended-condition').suspend?.condition ?? false);
   server.defineCommand('thread-list', () => ({ value: [...sched.threads.values()].map(t => t.info()) }));
-  server.defineCommand('thread-kill', (client, args) => { const id = Number(Array.isArray(args) ? args[0] : NaN); const t = sched.threads.get(id); if (!t) throw new ProtoError('bad_request', `no thread ${args && args[0]}`); return { value: t.kill() }; });
+  server.defineCommand('thread-kill', (client, args) => { const id = Number(args[0]); const t = sched.threads.get(id); if (!t || !canControl(t, client)) throw new ProtoError('bad_request', `no thread ${args[0]}`); return { value: t.kill() }; });
 
   L.evalText(fs.readFileSync(SCM_FILE, 'utf8'));
 }
