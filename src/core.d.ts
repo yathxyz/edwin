@@ -886,7 +886,8 @@ interface EdBuffer extends SchemeForeign {
   _jobs?: Map<number | symbol, number>;
   /* brain.ts: what a brain buffer shows, and the agenda's lines and their classes */
   brain?: unknown;
-  brainNote?: { id: string | null; title: string; revision: number };
+  brainNote?: { id: string | null; title: string; revision: number; body: string };
+  brainBody?: { id: string; save: () => false };
   agenda?: unknown;
   _balx?: unknown;
   /* brain.ts: the task being written in the buffer (brain-task-capture) */
@@ -2176,9 +2177,10 @@ interface OrgApi extends EdModuleExports {
 /* brain.ts, as org.ts follows links with it: open a node of brain by its reference, and the reference of the
    note with a title or alias (null with none, and where there is no edwind to ask). */
 interface BrainApi {
-  open(ref: string): Promise<EdBuffer | false>;
+  open(ref: string, active?: () => boolean): Promise<EdBuffer | false>;
   noteTitled(title: string): Promise<string | null>;
   saveNote(b: EdBuffer): Promise<false>;
+  status: BrainStatusApi;
 }
 
 /* ---------- native: desktop Edwin (native/js) ---------- */
