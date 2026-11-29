@@ -84,7 +84,7 @@ fn check_stripped() {
 }
 
 fn main() {
-    for dir in ["src", "js", "../src", "../scm"] {
+    for dir in ["src", "js", "../src", "../scm", "../modules"] {
         println!("cargo:rerun-if-changed={dir}");
     }
     check_stripped();

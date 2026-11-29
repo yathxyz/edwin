@@ -120,7 +120,7 @@ fn additional_index_is_used_only_on_lookup_and_pinned_for_update() {
 #[test]
 fn failed_or_cancelled_install_leaves_no_stage_or_managed_store() {
     let tmp = Stage::new(&std::env::temp_dir()).unwrap();
-    let m = Manager::new(tmp.0.clone());
+    let m = Manager::new(tmp.0.join("not-created").join("edwin"));
     let empty = || assert!(fs::read_dir(&tmp.0).unwrap().next().is_none());
     let first = install_plan(&m);
     let job = Job::default();

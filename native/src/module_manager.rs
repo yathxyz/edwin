@@ -217,17 +217,23 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 fn mkdir(path: &Path) -> Result<()> { fs::create_dir(path).map_err(|e| io_at(path, e)) }
 fn rename(from: &Path, to: &Path) -> Result<()> { fs::rename(from, to).map_err(|e| io_at(to, e)) }
 
+fn private_dir() -> DirBuilder {
+    let builder = DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
+    builder
+}
+
 struct Stage(PathBuf);
 impl Stage {
     fn new(parent: &Path) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(parent).map_err(|e| io_at(parent, e))?;
-        let mut builder = DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+        let builder = private_dir();
         loop {
             let path = parent.join(format!(".edwin-module-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed)));
             match builder.create(&path) {
@@ -248,6 +254,19 @@ struct Manager {
 }
 impl Manager {
     fn new(data: PathBuf) -> Self { Self { root: data.join(STORE), data } }
+
+    fn stage(&self) -> Result<Stage> {
+        // Stage on the data filesystem without creating the data or managed directories on failure.
+        for parent in self.data.ancestors() {
+            match fs::metadata(parent) {
+                Ok(m) if m.is_dir() => return Stage::new(parent),
+                Ok(_) => return Err(format!("Not a module data directory: {}", parent.display())),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(io_at(parent, e)),
+            }
+        }
+        Err("Cannot find a parent for the module data directory".into())
+    }
 
     fn official(&self) -> Result<Index> {
         if directory(&self.root)? {
@@ -374,7 +393,7 @@ impl Manager {
             return Err(format!("SHA-256 mismatch for {name}: expected {}, got {actual}", entry.sha256));
         }
         job.check()?;
-        let stage = Stage::new(&self.data)?;
+        let stage = self.stage()?;
         let staged_module = stage.0.join("module");
         let staged_versions = staged_module.join("versions");
         let staged_version = staged_versions.join(&entry.version);
@@ -420,8 +439,8 @@ impl Manager {
     fn remove(&self, name: &str, job: &Job) -> Result<Vec<String>> {
         name_ok(name)?;
         if self.current(name)?.is_none() { return Err(format!("Module {name} is not installed")); }
-        let stage = Stage::new(&self.data)?;
-        let _lock = self.lock()?;
+        let stage = self.stage()?;
+        let lock = self.lock()?;
         if self.current(name)?.is_none() { return Err(format!("Module {name} is not installed")); }
         let module = self.root.join(name);
         let versions = module.join("versions");
@@ -433,7 +452,10 @@ impl Manager {
         job.commit()?;
         let deleted = stage.0.join("removed");
         rename(&module, &deleted)?;
-        fs::remove_dir_all(&deleted).map_err(|e| format!("Module {name} is no longer active, but could not delete its files: {e}"))?;
+        drop(lock);
+        fs::remove_dir_all(&deleted).map_err(|e| format!(
+            "Module {name} is no longer active, but could not delete {}: {e}", deleted.display()
+        ))?;
         Ok(removed)
     }
 
@@ -442,7 +464,7 @@ impl Manager {
         let bytes = fetch(INDEX_URL, INDEX_BYTES, &job.cancelled)?;
         let index = parse_index(&bytes)?;
         job.check()?;
-        let stage = Stage::new(&self.data)?;
+        let stage = self.stage()?;
         let staged_index = stage.0.join("index.json");
         write(&staged_index, &bytes)?;
         job.commit()?;
@@ -455,7 +477,8 @@ impl Manager {
     // pointer during an update is safe because a previously published version is retained until removal.
     fn lock(&self) -> Result<File> {
         if !directory(&self.root)? {
-            match fs::create_dir(&self.root) {
+            fs::create_dir_all(&self.data).map_err(|e| io_at(&self.data, e))?;
+            match private_dir().create(&self.root) {
                 Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists && directory(&self.root)? => (),
                 Err(e) => return Err(io_at(&self.root, e)),
