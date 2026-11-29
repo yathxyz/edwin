@@ -132,8 +132,10 @@ interface StackFrame { proc: SchemeValue; frame: SchFrame | null; loc: SchemePla
 class StackFrame { constructor(proc: SchemeValue, frame: SchFrame | null, loc: SchemePlainLoc | null) { this.proc = proc; this.frame = frame; this.loc = loc; } }
 /* Where a pair was read: the text it came from and an offset; line (from 1) and column (from 0)
    are computed when first asked for. */
-interface SrcInfo extends SchemeSrcInfo {}
-class SrcInfo { constructor(file: string | null, text: string) { this.file = file; this.text = text; this.starts = null; } }
+interface SrcInfo extends SchemeSrcInfo { line: number; col: number }
+class SrcInfo {
+  constructor(file: string | null, text: string, line = 1, col = 0) { this.file = file; this.text = text; this.starts = null; this.line = line; this.col = col; }
+}
 interface SrcLoc { info: SrcInfo; off: number; lc: [number, number] | null }
 class SrcLoc {
   constructor(info: SrcInfo, off: number) { this.info = info; this.off = off; this.lc = null; }
@@ -146,7 +148,7 @@ class SrcLoc {
     if (!info.starts) { const st = [0], t = info.text; for (let i = 0; i < t.length; i++) if (t.charCodeAt(i) === 10) st.push(i + 1); info.starts = st; }
     const st = info.starts; let lo = 0, hi = st.length - 1;
     while (lo < hi) { const m = (lo + hi + 1) >> 1; if (st[m] <= this.off) lo = m; else hi = m - 1; }
-    return (this.lc = [lo + 1, this.off - st[lo]]);
+    return (this.lc = [lo + info.line, this.off - st[lo] + (lo === 0 ? info.col : 0)]);
   }
   plain() { return { file: this.file, line: this.line, col: this.col }; }
 }
@@ -374,18 +376,25 @@ function unboundSet(box: Box, name: string, v: SchemeValue) {
 /* ---------- reader ---------- */
 const DELIM = /[\s()\[\]"';`,]/;
 const NAMED_CHARS: { [name: string]: number } = { space: 32, newline: 10, tab: 9, nul: 0, null: 0, return: 13, escape: 27, esc: 27, delete: 127, del: 127, backspace: 8, alarm: 7, linefeed: 10, altmode: 27, rubout: 127 };
-/* OPTS: { file } or a file name; every pair read gets a source location (locs). */
-function reader(src: string, opts?: string | { file?: string | null } | null) {
+/* Every pair gets a location relative to the selected text's origin. */
+function reader(src: string, opts?: string | SchemeSourceOrigin | null) {
   let i = 0;
-  const file = typeof opts === 'string' ? opts : opts && opts.file !== undefined ? opts.file : null;
-  const info = new SrcInfo(file, src);
+  const info = typeof opts === 'string' ? new SrcInfo(opts, src) : new SrcInfo(opts?.file ?? null, src, opts?.line, opts?.col);
   const mark = <P extends object>(p: P, off: number) => { locs.set(p, new SrcLoc(info, off)); return p; };
-  const peek = () => src[i];
   function skip() {
     for (;;) {
       while (i < src.length && /\s/.test(src[i])) i++;
       if (src[i] === ';') { while (i < src.length && src[i] !== '\n') i++; continue; }
-      if (src[i] === '#' && src[i + 1] === '|') { let d = 1; i += 2; while (i < src.length && d) { if (src[i] === '|' && src[i + 1] === '#') { d--; i += 2; } else if (src[i] === '#' && src[i + 1] === '|') { d++; i += 2; } else i++; } continue; }
+      if (src[i] === '#' && src[i + 1] === '|') {
+        let d = 1; i += 2;
+        while (i < src.length && d) {
+          if (src[i] === '|' && src[i + 1] === '#') { d--; i += 2; }
+          else if (src[i] === '#' && src[i + 1] === '|') { d++; i += 2; }
+          else i++;
+        }
+        if (d) eof();
+        continue;
+      }
       if (src[i] === '#' && src[i + 1] === ';') { i += 2; form(); continue; }
       return;
     }
@@ -396,9 +405,18 @@ function reader(src: string, opts?: string | { file?: string | null } | null) {
     while (i < src.length && src[i] !== '"') {
       if (src[i] === '\\') {
         i++; const e = src[i++];
+        if (e === undefined) eof();
         if (e === 'n') s += '\n'; else if (e === 't') s += '\t'; else if (e === 'r') s += '\r'; else if (e === 'e') s += '\x1b'; else if (e === 'a') s += '\x07';
         else if (e === '0') s += '\0';
-        else if (e === 'x') { let j = i; while (j < src.length && src[j] !== ';' && /[0-9a-fA-F]/.test(src[j])) j++; s += String.fromCodePoint(parseInt(src.slice(i, j), 16)); i = src[j] === ';' ? j + 1 : j; }
+        else if (e === 'x') {
+          let j = i;
+          while (j < src.length && /[0-9a-fA-F]/.test(src[j])) j++;
+          if (j === src.length) eof();
+          const code = parseInt(src.slice(i, j), 16);
+          if (!Number.isInteger(code) || code > 0x10ffff) throw new SchemeError('read-error', 'Bad hexadecimal string escape');
+          s += String.fromCodePoint(code);
+          i = src[j] === ';' ? j + 1 : j;
+        }
         else if (e === '\n') { while (i < src.length && (src[i] === ' ' || src[i] === '\t')) i++; }
         else s += e;
       } else s += src[i++];
@@ -408,6 +426,7 @@ function reader(src: string, opts?: string | { file?: string | null } | null) {
   }
   function readChar() {
     i += 2;
+    if (i === src.length) eof();
     let j = i; while (j < src.length && !DELIM.test(src[j])) j++;
     if (j === i) { const cp = src.codePointAt(i)!; i += cp > 0xffff ? 2 : 1; return mkchar(cp); }
     const tok = src.slice(i, j);
@@ -433,6 +452,7 @@ function reader(src: string, opts?: string | { file?: string | null } | null) {
       if (src[i] === ')' || src[i] === ']') throw new SchemeError('read-error', `Unexpected ${src[i]}`);
       if (src[i] === '.' && (i + 1 >= src.length || DELIM.test(src[i + 1])) && items.length) {
         i++; const tail = form(); skip();
+        if (i >= src.length) eof();
         if (src[i] !== close) throw new SchemeError('read-error', 'Bad dotted list');
         i++; return located(items, offs, start, tail);
       }
@@ -454,6 +474,7 @@ function reader(src: string, opts?: string | { file?: string | null } | null) {
     if (c === '"') return readString();
     if (c === '#') {
       const d = src[i + 1];
+      if (d === undefined) eof();
       if (d === '(') { i++; return arr(readList(')')); }
       if (d === '\\') return readChar();
       if (d === 't' || d === 'f') { let j = i + 1; while (j < src.length && !DELIM.test(src[j])) j++; const tok = src.slice(i + 1, j); i = j; if (tok === 't' || tok === 'true') return true; if (tok === 'f' || tok === 'false') return false; throw new SchemeError('read-error', 'Bad # syntax: #' + tok); }
@@ -482,7 +503,18 @@ function reader(src: string, opts?: string | { file?: string | null } | null) {
   return { form, get done() { skip(); return i >= src.length; }, get pos() { return i; }, set pos(v: number) { i = v; } };
 }
 function read(src: string) { return reader(src).form(); }
-function readAll(src: string, file?: string | null) { const r = reader(src, file), out: SchemeValue[] = []; while (!r.done) out.push(r.form()); return out; }
+function readAll(src: string, opts?: string | SchemeSourceOrigin | null) { const r = reader(src, opts), out: SchemeValue[] = []; while (!r.done) out.push(r.form()); return out; }
+function readInput(src: string): SchemeInputStatus {
+  const r = reader(src);
+  try {
+    if (r.done) return { complete: true, empty: true };
+    do { r.form(); } while (!r.done);
+    return { complete: true };
+  } catch (e) {
+    if (e instanceof SchemeError && e.kind === 'end-of-file') return { complete: false };
+    return { complete: true, error: e };
+  }
+}
 /* The source location of a pair read or a procedure's lambda form: { file, line, col } or null. */
 function sourceLocation(x: SchemeValue | SrcLoc) {
   const l = typeof x === 'function' ? (x as SchemeProcedure).loc as SrcLoc | null | undefined : x instanceof SrcLoc ? x : x && typeof x === 'object' ? locs.get(x) : null;
@@ -552,6 +584,84 @@ const hashes = new WeakMap<object, number>(); let hashN = 0;
 function objectHash(x: unknown) { if (!isObjKey(x)) return false; let h = hashes.get(x); if (!h) { h = ++hashN; hashes.set(x, h); } return h; }
 const display = (x: SchemeValue) => write(x, true);
 
+/* A bounded, side-effect-free summary for inspectors and traces. Do not call user printers,
+   stringify big integers of arbitrary size, or walk an entire list/vector to count its items. */
+function writePreview(x: SchemeValue, limit = 240): string {
+  limit = Number.isFinite(limit) ? Math.floor(limit) : 240;
+  if (limit <= 0) return '';
+  let out = '', truncated = false;
+  const active = new Set<object>();
+  const add = (s: string) => {
+    const room = limit - out.length;
+    if (s.length > room) truncated = true;
+    out += s.slice(0, room);
+  };
+  const label = (kind: string, name?: string | null) => { add('#<' + kind); if (name) { add(' '); add(name); } add('>'); };
+  const quoted = (s: string) => {
+    add('"');
+    const room = limit - out.length;
+    if (room <= 0) { truncated = true; return; }
+    const clipped = s.length >= room;
+    add(writeString(clipped ? s.slice(0, Math.max(0, room - 2)) + '…' : s).slice(1));
+  };
+  function visit(v: SchemeValue, depth: number) {
+    if (out.length >= limit) return;
+    if (v instanceof Pair || Array.isArray(v) || v instanceof Values) {
+      if (active.has(v)) { add('#<cycle>'); return; }
+      if (depth >= 8) { add('…'); return; }
+      active.add(v);
+      if (v instanceof Pair) {
+        add('(');
+        const spine = [v];
+        let at = v;
+        for (;;) {
+          visit(at.car, depth + 1);
+          if (out.length >= limit || at.cdr === NIL) break;
+          if (!(at.cdr instanceof Pair) || active.has(at.cdr)) { add(' . '); visit(at.cdr, depth + 1); break; }
+          add(' '); at = at.cdr; active.add(at); spine.push(at);
+        }
+        add(')');
+        for (const p of spine) active.delete(p);
+      } else {
+        const vs = v instanceof Values ? v.vals : v;
+        add(v instanceof Values ? '#<values' : '#(');
+        for (let i = 0; i < vs.length && out.length < limit; i++) {
+          if (i || v instanceof Values) add(' ');
+          visit(vs[i], depth + 1);
+        }
+        add(v instanceof Values ? '>' : ')');
+        active.delete(v);
+      }
+      return;
+    }
+    if (typeof v === 'string') { quoted(v); return; }
+    if (v instanceof Sym || v instanceof Alias) {
+      const s = v.name.slice(0, limit - out.length + 1);
+      if (!s) add('||');
+      else if (v instanceof Sym && /[\s()"';|]/.test(s)) { add('|'); add(s); add('|'); }
+      else add(s);
+      return;
+    }
+    if (typeof v === 'bigint' && (v > PREVIEW_BIGINT_LIMIT || v < -PREVIEW_BIGINT_LIMIT)) { add(v < 0n ? '-#<large integer>' : '#<large integer>'); return; }
+    if (typeof v === 'function') { label('procedure', (v as SchemeProcedure).procName); return; }
+    if (v instanceof Record) { label('record', v.type.name); return; }
+    if (v instanceof RecordType) { label('record-type', v.name); return; }
+    if (v instanceof Param) { label('parameter', v.name); return; }
+    if (v instanceof Port) { label('port', v.name); return; }
+    if (v instanceof ConditionType) { label('condition-type', v.name); return; }
+    if (v instanceof Restart) { label('restart', v.name ? v.name.name : null); return; }
+    if (v instanceof Error) { add('#<error '); if (typeof v.message === 'string') quoted(v.message); add('>'); return; }
+    if (v instanceof Environment) { label('environment'); return; }
+    if (v instanceof WeakTable || v instanceof Map) { label(v instanceof Map ? 'hash-table' : 'weak-hash-table', String(v.size)); return; }
+    if (v instanceof Char && (!Number.isInteger(v.code) || v.code < 0 || v.code > 0x10ffff)) { label('character'); return; }
+    if (v === null || typeof v !== 'object' || v instanceof Char || v === NIL || v === UNSPEC || v === EOF) add(write(v));
+    else label('object');
+  }
+  visit(x, 0);
+  return truncated ? out.slice(0, limit - 1) + '…' : out;
+}
+const PREVIEW_BIGINT_LIMIT = 10n ** 128n;
+
 /* ---------- equality ---------- */
 function eqv(a: SchemeValue, b: SchemeValue) { return a === b || (a instanceof Char && b instanceof Char && a.code === b.code) || (typeof a === 'number' && typeof b === 'number' && (a === b || (a !== a && b !== b))); }
 function equal(a: SchemeValue, b: SchemeValue): boolean {
@@ -587,9 +697,14 @@ const watchdog = { limitMs: 8000, reset() { tickN = 0; stepT0 = 0; } };
    condition, and one second more to unwind before it is signalled again. */
 function tick() {
   if ((++tickN & TICK_MASK) !== 0) return false;
+  return pollEvaluator();
+}
+function liveTick() { return (++tickN & 0xFFF) === 0 && pollEvaluator(); }
+function pollEvaluator() {
+  checkInterrupt();
   const now = performance.now();
   if (now >= TS.deadlineAt) { TS.deadlineAt = now + 1000; throw new SchemeError('timeout', 'Timed out: the command passed its deadline', []); }
-  if (!stepT0) { stepT0 = now; return false; }
+  if (!stepT0) stepT0 = now;
   if (now - stepT0 > watchdog.limitMs) { stepT0 = 0; throw new SchemeError('scheme-interrupt', `Interrupted: evaluation ran for more than ${Math.round(watchdog.limitMs / 1000)} s`, []); }
   return now >= TS.sliceEnd;
 }
@@ -619,14 +734,16 @@ function resetStack() { sp = 1; depthLimit = MAX_DEPTH; site = null; siteProc = 
    slice and its deadline (absolute, performance.now() terms; the scheduler sets both), whether the
    debugger may hold it, and a slot for the scheduler's own data. The main state owns the
    preallocated stack; a thread's grows as it recurses. */
-interface ThreadState {
+interface ThreadState extends SchemeThreadState {
   name: string | null; ST: unknown[]; sp: number; site: SrcLoc | null; siteProc: SchemeValue; depthLimit: number;
   handlers: SchHandler | null; restarts: SchRestartLink | null; dyn: SchemeValue[]; sliceEnd: number; deadlineAt: number; canSuspend: boolean; data: unknown;
+  stepper?: SchemeStepper; activation: LiveActivation | null; level: number;
 }
 class ThreadState {
   constructor(name?: string | null) {
     this.name = name || null; this.ST = [null, null, null]; this.sp = 1; this.site = null; this.siteProc = null; this.depthLimit = MAX_DEPTH;
     this.handlers = null; this.restarts = null; this.dyn = []; this.sliceEnd = Infinity; this.deadlineAt = Infinity; this.canSuspend = false; this.data = null;
+    this.activation = null; this.level = 0;
   }
 }
 let TS = new ThreadState('main'); TS.ST = ST;
@@ -871,7 +988,60 @@ function parseRules(spec: SchemeValue, scope: Scope | null): SchRulesMacro {
 
 const SPECIAL = new Set([S.quote, S.quasiquote, S.lambda, S.define, S['set!'], S.if, S.begin, S.let, S['let*'], S.letrec, S['letrec*'], S.cond, S.case,
   S.and, S.or, S.when, S.unless, S.do, S['define-syntax'], S['define-macro'], S.parameterize, S.guard, S['define-record-type'], S['let-values'],
-  S.receive, S.assert, S.delay, S['case-lambda'], S['named-lambda'], S['define-values'], S['let-syntax'], S['letrec-syntax'], S['the-environment'], S.include]);
+  S.receive, S.assert, S.delay, S['case-lambda'], S['named-lambda'], S['define-values'], S['let-syntax'], S['letrec-syntax'], S['the-environment'], S.include, intern('break')]);
+
+/* Lazy debug compilation reuses the original compile-time decisions. In particular, stepping an
+   installed procedure cannot rerun a procedural macro or expand it under a new macro binding.
+   The recipe is shared by instances of the same lambda template, not allocated at invocation. */
+interface LiveRecipe {
+  expanded?: WeakMap<Pair, { form: SchemeValue }>;
+  literals?: WeakMap<Pair, SchemeValue>;
+  types?: WeakMap<Pair, RecordType>;
+  included?: WeakMap<Pair, SchemeValue>;
+  sawBreak?: boolean;
+}
+interface LivePass { recipe: LiveRecipe; replay: boolean; instrument: boolean; owner?: Scope }
+interface LiveBody { forms: SchemeValue; params: SchemeValue[]; recipe: LiveRecipe; run?: SchGNode; scope?: Scope }
+const liveBodies = new WeakMap<Scope, LiveBody>();
+let livePass: LivePass | null = null;
+function withLivePass<T>(pass: LivePass, run: () => T): T {
+  const prev = livePass; livePass = pass;
+  try { return run(); } finally { livePass = prev; }
+}
+function compiledExpansion(x: Pair, scope: Scope | null): { form: SchemeValue } | undefined {
+  if (livePass?.replay) return livePass.recipe.expanded?.get(x);
+  const m = macroFor(scope, x.car);
+  if (!m) return undefined;
+  if (scan) scan.macros.push([x.car, lookup(scope, x.car)]);
+  const exp = expandMacro(m, x, scope);
+  if (exp instanceof Pair && !locs.has(exp)) { const l = locs.get(x); if (l) locs.set(exp, l); }
+  const entry = { form: exp };
+  if (livePass) (livePass.recipe.expanded ??= new WeakMap()).set(x, entry);
+  return entry;
+}
+function compiledQuote(x: Pair, form: SchemeValue) {
+  const recipe = livePass?.recipe;
+  if (livePass?.replay && recipe?.literals?.has(x)) return recipe.literals.get(x);
+  const value = strip(form);
+  if (recipe && isObjKey(value)) (recipe.literals ??= new WeakMap()).set(x, value);
+  return value;
+}
+function compiledRecord(x: Pair, name: string, fields: string[]) {
+  const recipe = livePass?.recipe, prev = livePass?.replay ? recipe?.types?.get(x) : undefined;
+  if (prev) return prev;
+  const type = new RecordType(name, fields); type.src = strip(x);
+  if (recipe) (recipe.types ??= new WeakMap()).set(x, type);
+  return type;
+}
+function compiledInclude(x: Pair, paths: SchemeValue[]) {
+  const recipe = livePass?.recipe;
+  if (livePass?.replay && recipe?.included?.has(x)) return recipe.included.get(x);
+  const forms = [];
+  for (const f of paths) { const file = str(strip(f), 'include'); forms.push(...readAll(readFileText(file), file)); }
+  const body = listOf(forms);
+  if (recipe) (recipe.included ??= new WeakMap()).set(x, body);
+  return body;
+}
 
 const K = (v: SchemeValue): SchNode => () => v;
 function body(forms: SchemeValue, scope: Scope | null, tail: boolean): SchNode {
@@ -914,7 +1084,7 @@ function parseParams(params: SchemeValue) {
   if (p !== NIL) rest = p;
   return { names, optional, rest };
 }
-function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | null, name: string | null, loc?: SrcLoc | null): (env: SchFrame | null) => SchClosure {
+function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | null, name: string | null, loc?: SrcLoc | null, generator = GEN): (env: SchFrame | null) => SchClosure {
   const { names, optional, rest } = parseParams(params);
   const all = [...names, ...optional]; if (rest) all.push(rest);
   const inner = new Scope(scope, all);
@@ -925,10 +1095,12 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
   const nReq = names.length, nOpt = optional.length, hasRest = !!rest;
   const slotRest = nReq + nOpt + 1;
   const lambdaLoc = loc || null;
-  if (GEN) {
-    /* Generator mode: the body is a generator node (gbody, run by applyG); the plain entry drives it
-       to completion for callers that cannot yield. */
-    const run = bodyG(bodyForms, inner, true);
+  const recipe: LiveRecipe = livePass?.recipe ?? {};
+  liveBodies.set(inner, { forms: bodyForms, params: all, recipe });
+  /* A new procedure always has an ordinary fast body. Its live body is made on first live call. */
+  const pass = { recipe, replay: livePass?.replay ?? false, instrument: false, owner: inner };
+  if (generator) {
+    const run = withLivePass(pass, () => bodyG(bodyForms, inner, true));
     return env => {
       const f = function (args: SchemeValue[]) { const t = sp; const frame = enterFrame(f, args); const r: SchemeValue = run.d ? run(frame) : driveSync(run(frame)); sp = t; return r; };
       f.procName = name || null; f.doc = doc; f.arity = nReq; f.rest = hasRest; f.optional = nOpt; f.params = params;
@@ -936,7 +1108,7 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
       return f;
     };
   }
-  const run = body(bodyForms, inner, true);
+  const run = withLivePass(pass, () => body(bodyForms, inner, true));
   return env => {
     const f = function (args: SchemeValue[]): SchemeValue {
       const n = args.length;
@@ -1037,15 +1209,9 @@ function qq(x: SchemeValue, scope: Scope | null, depth: number): SchNode {
 function comp(x: SchemeValue, scope: Scope | null, tail: boolean): SchNode {
   if (isId(x)) { if (isKeyword(baseName(x))) return K(baseName(x)); return compRef(x, scope); }
   if (!(x instanceof Pair)) { if (x === NIL) throw new SchemeError('syntax-error', 'Empty combination ()'); return K(x); }
-  const head = x.car;
-  const m = macroFor(scope, head);
-  if (m && scan) scan.macros.push([head, lookup(scope, head)]);
-  if (m) {
-    const exp = expandMacro(m, x, scope);
-    if (exp instanceof Pair && !locs.has(exp)) { const l = locs.get(x); if (l) locs.set(exp, l); }
-    return comp(exp, scope, tail);
-  }
-  const sf = special(scope, head);
+  const exp = compiledExpansion(x, scope);
+  if (exp) return comp(exp.form, scope, tail);
+  const sf = special(scope, x.car);
   if (sf) return compSpecial(sf, x, scope, tail);
   return compCall(x, scope, tail);
 }
@@ -1053,7 +1219,8 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
   const a = arr(x.cdr);
   const need = (n: number, msg?: string) => { if (a.length < n) throw new SchemeError('syntax-error', `${name}: ${msg || 'too few forms'} in ${write(strip(x))}`); };
   switch (name) {
-    case 'quote': need(1); return K(strip(a[0]));
+    case 'quote': need(1); return K(compiledQuote(x, a[0]));
+    case 'break': noteBreak(a); return K(UNSPEC);
     case 'quasiquote': need(1); return qq(a[0], scope, 1);
     case 'if': {
       need(2);
@@ -1103,7 +1270,6 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
     case 'let*': {
       need(1);
       const bindings = arr(a[0]).map(b => b instanceof Pair ? [b.car, b.cdr === NIL ? false : (b.cdr as Pair).car] : [b, false]);
-      if (!bindings.length) return body((x.cdr as Pair).cdr, new Scope(scope, []), tail);
       const inner = new Scope(scope, []);
       const steps = bindings.map(([id, init]): [number, SchNode] => { const ic = comp(init, inner, false); const slot = inner.add(id); return [slot, ic]; });
       const run = body((x.cdr as Pair).cdr, inner, tail);
@@ -1251,7 +1417,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
         try { return run(env); }
         catch (e) {
           if (e instanceof Unwind && e.tag === tag) { obj = e.a; c = e.b; }
-          else if (e instanceof Escape || e instanceof Unwind || ((e instanceof SchemeError || e instanceof Raise) && e.signalled)) throw e;
+          else if (e instanceof Interrupt || e instanceof Escape || e instanceof Unwind || ((e instanceof SchemeError || e instanceof Raise) && e.signalled)) throw e;
           else if (e instanceof RangeError) {
             /* The JavaScript stack ran out before the shadow stack's cap (R4.34): the stack is unwound
                already, so the clauses see a recursion-depth condition here, after unwinding. */
@@ -1284,9 +1450,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       if (a[0] instanceof Pair) { const o = arr(a[0].cdr); for (let i = 0; i + 1 < o.length; i += 2) if (isId(o[i]) && baseName(o[i] as SchId).name === ':printer') printerc = comp(o[i + 1], scope, false); }
       const ctorSpec = a[1], predName = a[2], fields = a.slice(3).map(f => arr(f));
       const fieldNames = fields.map(f => baseName(f[0] as SchId));
-      const rt = new RecordType(baseName(typeName as SchId).name, fieldNames.map(s => s.name));
-      /* The source form and a tag on each generated procedure, so a thread can be given the type (pool.ts). */
-      rt.src = strip(x);
+      const rt = compiledRecord(x, baseName(typeName as SchId).name, fieldNames.map(s => s.name));
       const tag = <F extends SchemeProcedure>(f: F) => { f.recordType = rt; return f; };
       const defs: [SchemeValue, SchNode][] = [];
       defs.push([typeName, K(rt)]);
@@ -1334,15 +1498,19 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
     case 'delay': { need(1); const c = comp(a[0], scope, false); return env => { let done = false, v: SchemeValue; const p = () => { if (!done) { v = c(env); done = true; } return v; }; p.isPromise = true; return p; }; }
     case 'case-lambda': {
       const clauses = a.map(cl => makeLambda((cl as Pair).car, (cl as Pair).cdr, scope, null, locs.get(cl as Pair) || locs.get(x)));
-      return env => { const fs = clauses.map(c => c(env)); const f = (args: SchemeValue[]) => { for (const g of fs) if (args.length === g.arity || (g.rest && args.length >= g.arity) || (args.length >= g.arity && args.length <= g.arity + (g.optional || 0))) return g(args); throw new SchemeError('wrong-number-of-arguments', 'case-lambda: no clause for ' + args.length + ' arguments'); }; return f; };
+      return env => {
+        const fs = clauses.map(c => c(env));
+        const pick = (args: SchemeValue[]) => {
+          for (const f of fs) if (args.length >= f.arity && (f.rest || args.length <= f.arity + f.optional)) return f;
+          throw new SchemeError('wrong-number-of-arguments', 'case-lambda: no clause for ' + args.length + ' arguments');
+        };
+        const f = (args: SchemeValue[]) => pick(args)(args);
+        f.gen = function* (args: SchemeValue[]) { return yield* applyG(pick(args), args); };
+        return f;
+      };
     }
     case 'the-environment': return scope ? env => new Environment(scope, env) : K(GLOBAL_ENV);
-    case 'include': {
-      /* (include file...): the files' forms, read through hooks.readFile at compile time, as a body. */
-      const forms = [];
-      for (const f of a) { const file = str(strip(f), 'include'); forms.push(...readAll(readFileText(file), file)); }
-      return body(listOf(forms), scope, tail);
-    }
+    case 'include': return body(compiledInclude(x, a), scope, tail);
   }
   throw new SchemeError('syntax-error', 'Unknown special form ' + name);
 }
@@ -1366,6 +1534,200 @@ class Suspend { constructor(condition: SchemeValue, continuable: boolean) { this
 const PREEMPT = { toString() { return '#<preempt>'; } };
 const D1 = (f: SchNode): SchDNode => { (f as SchDNode).d = true; return f as SchDNode; };
 let syncDepth = 0;
+/* An editor cancellation is a host unwind, not a Scheme condition. */
+class Interrupt extends Error { constructor() { super('Evaluation interrupted'); this.name = 'SchemeInterrupt'; } }
+function checkInterrupt() {
+  if (TS.interrupted) { TS.interrupted = false; throw new Interrupt(); }
+}
+
+interface LiveActivation {
+  proc: SchemeValue; frame: SchFrame | null; callSite: SrcLoc | null; parent: LiveActivation | null; depth: number;
+}
+class StepPause implements SchemeStepPause {
+  private readonly owner: Stepper;
+  readonly reason: SchemeStopReason;
+  readonly proc: SchemeValue;
+  readonly depth: number;
+  readonly environment: Environment;
+  readonly loc: SchemePlainLoc | null;
+  readonly locals = new Map<string, SchemeValue>();
+  readonly frames: SchemeFrame[] = [];
+  readonly activation = TS.activation;
+  readonly level = TS.level;
+  constructor(owner: Stepper, reason: SchemeStopReason, loc: SrcLoc | null, scope: Scope | null, frame: SchFrame | null) {
+    this.owner = owner; this.reason = reason;
+    this.proc = this.activation?.proc ?? null;
+    this.depth = this.activation?.depth ?? 0;
+    this.loc = loc?.plain() ?? null;
+    this.environment = scope ? new Environment(scope, frame) : GLOBAL_ENV;
+    for (let s = scope, e = frame; s && e; s = s.parent, e = e[0] as SchFrame | null) {
+      for (const [id, k] of s.names) {
+        if (!isId(id) || !Object.hasOwn(e, k)) continue;
+        const name = baseName(id).name;
+        if (!this.locals.has(name)) this.locals.set(name, e[k]);
+      }
+    }
+    for (let at = this.activation; at; at = at.parent) this.frames.push({ proc: at.proc, frame: at.frame, loc: at.callSite?.plain() ?? null });
+  }
+  step(mode: SchemeStepMode) { if (this.owner.stop === this) this.owner.mode = mode; }
+}
+class Stepper implements SchemeStepper {
+  stop: StepPause | null = null;
+  mode: SchemeStepMode;
+  constructor(mode: SchemeStepMode) { this.mode = mode; }
+  pause(reason: SchemeStopReason, loc: SrcLoc | null, scope: Scope | null, frame: SchFrame | null) {
+    return (this.stop = new StepPause(this, reason, loc, scope, frame));
+  }
+  wants(loc: SrcLoc | null) {
+    if (this.mode === 'continue') return false;
+    const last = this.stop;
+    if (!last) return this.mode === 'into' || this.mode === 'over';
+    const depth = TS.activation?.depth ?? 0;
+    if (this.mode === 'out') return depth < last.depth;
+    const sameCall = TS.activation === last.activation;
+    if (this.mode === 'over' && (depth > last.depth || (depth === last.depth && (!sameCall || TS.level > last.level)))) return false;
+    return !sameCall || !loc || !last.loc || last.loc.file !== loc.file || last.loc.line !== loc.line || last.loc.col !== loc.col;
+  }
+}
+function createStepper(mode: SchemeStepMode = 'into') { return new Stepper(mode); }
+const activeStepper = () => syncDepth === 0 && TS.canSuspend && TS.stepper instanceof Stepper ? TS.stepper : null;
+function* pauseLive(stepper: Stepper, reason: SchemeStopReason, loc: SrcLoc | null, scope: Scope | null, frame: SchFrame | null) {
+  try { yield stepper.pause(reason, loc, scope, frame); }
+  finally { stepT0 = performance.now(); }
+  checkInterrupt();
+}
+/* Subsequent let* initializers extend the same compile-time scope after this source site. */
+const stepScopes = new WeakMap<Scope, Scope>();
+function stepScope(scope: Scope | null): Scope | null {
+  if (!scope) return null;
+  const parent = stepScope(scope.parent), old = stepScopes.get(scope);
+  if (old && old.size === scope.size && old.parent === parent && old.macros === scope.macros) return old;
+  const at = new Scope(parent, []);
+  at.names = new Map(scope.names); at.size = scope.size; at.macros = scope.macros;
+  stepScopes.set(scope, at);
+  return at;
+}
+function stepNode(run: SchGNode, loc: SrcLoc, scope: Scope | null): SchYNode {
+  const lexical = stepScope(scope);
+  return function* (frame) {
+    const stepper = activeStepper();
+    if (!stepper) return run.d ? run(frame) : yield* run(frame);
+    const level = TS.level;
+    try {
+      if (stepper.wants(loc)) yield* pauseLive(stepper, 'step', loc, lexical, frame);
+      TS.level = level + 1;
+      return run.d ? run(frame) : yield* run(frame);
+    } finally { TS.level = level; }
+  };
+}
+const breakpointNames = new Set<string>(), tracedNames = new Set<string>();
+const breakScopes = new WeakSet<Scope>(), breakOwners = new Set<WeakRef<Scope>>();
+let breaksWithoutWeakRefs = false;
+function noteBreak(args: SchemeValue[]) {
+  if (args.length) throw new SchemeError('syntax-error', 'break: expected no arguments');
+  if (!livePass || livePass.replay) return;
+  livePass.recipe.sawBreak = true;
+  const scope = livePass.owner;
+  if (!scope || breakScopes.has(scope)) return;
+  breakScopes.add(scope);
+  if (canWeak) breakOwners.add(new WeakRef(scope)); else breaksWithoutWeakRefs = true;
+}
+/* Ordinary scheduler runs keep the fast compiler when they cannot hit a source breakpoint. */
+function needsStepper(text = '') {
+  if (breakpointNames.size || tracedNames.size || breaksWithoutWeakRefs) return true;
+  let installed = false;
+  for (const owner of breakOwners) {
+    if (owner.deref()) installed = true; else breakOwners.delete(owner);
+  }
+  if (installed) return true;
+  if (!text.includes('break') && !text.includes('trace')) return false;
+  let forms: SchemeValue[];
+  try { forms = readAll(text); } catch { return false; } // the evaluation reports the reader error
+  while (forms.length) {
+    const form = forms.pop();
+    if (!(form instanceof Pair)) continue;
+    if (isId(form.car)) {
+      const head = baseName(form.car).name;
+      if (head === 'break' || head === 'breakpoint' || head === 'trace') return true;
+      if (head === 'quote') continue;
+    }
+    for (let cell: SchemeValue = form; cell instanceof Pair; cell = cell.cdr) forms.push(cell.car);
+  }
+  return false;
+}
+function toggleName(names: Set<string>, name: string, enabled: boolean) {
+  if (enabled) names.add(name); else names.delete(name);
+  return enabled;
+}
+function setBreakpoint(name: string, enabled = true) { return toggleName(breakpointNames, name, enabled); }
+function setTrace(name: string, enabled = true) { return toggleName(tracedNames, name, enabled); }
+function configureNames(who: string, args: SchemeValue[], names: Set<string>, enabled: boolean) {
+  const keys = args.map(value => {
+    if (isId(value)) return baseName(value).name;
+    if (typeof value === 'string') return value;
+    if (typeof value === 'function' && (value as SchemeProcedure).procName) return (value as SchemeProcedure).procName!;
+    throw typeErr('procedure with a name, symbol or string', value, who);
+  });
+  if (!enabled && !keys.length) names.clear();
+  for (const name of keys) toggleName(names, name, enabled);
+  return listOf([...names].sort().map(intern));
+}
+function traceLine(depth: number, phase: string, name: string, value: SchemeValue) {
+  const port = curOut.value;
+  if (port instanceof Port && port.output && port.open) port.put(`${'  '.repeat(depth - 1)}${depth} ${phase} ${name} ${writePreview(value)}\n`);
+}
+function liveBody(f: SchClosure, body: LiveBody) {
+  if (body.run) return body.run;
+  const scope = new Scope(f.scope.parent, body.params);
+  const run = withLivePass({ recipe: body.recipe, replay: true, instrument: true }, () => bodyG(body.forms, scope, true));
+  body.scope = scope;
+  return (body.run = run);
+}
+/* The optional evaluator does not put a check in ordinary direct nodes. Route live calls here
+   instead; the application trampoline still reuses the caller's depth on a tail transfer. */
+function* applyLiveG(f: SchemeValue, args: SchemeValue[], loc: SrcLoc | null): SchemeGen {
+  const s = sp, parent = TS.activation, level = TS.level, depth = (parent?.depth ?? 0) + 1;
+  let traced: string[] | undefined;
+  try {
+    for (;;) {
+      if (liveTick()) { yield PREEMPT; checkInterrupt(); }
+      TS.activation = parent; TS.level = 0;
+      let r: SchemeValue;
+      if (f instanceof Sym) { const target = globals.get(f.name)?.value; if (typeof target === 'function') f = target; }
+      if (typeof f === 'function') {
+        const p = f as SchemeProcedure, name = p.procName;
+        if (SHADOW) { site = loc; siteProc = f; }
+        const body = p.scope ? liveBodies.get(p.scope as Scope) : undefined;
+        const stepper = activeStepper();
+        const breakpoint = name && stepper && breakpointNames.has(name);
+        const tracedName = name && tracedNames.has(name) ? name : null;
+        if (tracedName) { (traced ??= []).push(tracedName); traceLine(depth, '→', tracedName, args); }
+        const run = body ? liveBody(f as SchClosure, body) : p.gbody as SchGNode | undefined;
+        if (run) {
+          if (SHADOW && sp > depthLimit) yield* depthExceededG();
+          const frame = enterFrame(f as SchClosure, args), source = p.loc as SrcLoc | null | undefined;
+          TS.activation = { proc: f, frame, callSite: loc, parent, depth };
+          if (stepper && (breakpoint || source && stepper.wants(source))) {
+            yield* pauseLive(stepper, breakpoint ? 'breakpoint' : 'step', source ?? loc, body?.scope ?? p.scope as Scope, frame);
+          }
+          r = run.d ? run(frame) : yield* run(frame);
+          sp = s;
+        } else {
+          if (tracedName || breakpoint) TS.activation = { proc: f, frame: null, callSite: loc, parent, depth };
+          if (breakpoint && stepper) yield* pauseLive(stepper, 'breakpoint', loc, null, null);
+          r = p.gen ? yield* p.gen(args) : p(args) as SchemeValue;
+        }
+      } else r = callProc(f, args);
+      if (!(r instanceof TailCall)) {
+        if (traced) for (let i = traced.length - 1; i >= 0; i--) traceLine(depth, '←', traced[i], r);
+        return r;
+      }
+      f = r.f; args = r.args; if (r.loc) loc = r.loc;
+    }
+  } catch (e) { yield* unwoundG(e, s); }
+  finally { TS.activation = parent; TS.level = level; sp = s; }
+}
+
 const isPrimitive = (v: SchemeValue) => typeof v === 'function' && (v as SchemeProcedure).gbody === undefined && (v as SchemeProcedure).gen === undefined;
 const cannotBlock = (what: string | null) => new SchemeError('cannot-block', `Cannot wait here${what ? ' for ' + what : ''}: this code runs where its thread cannot be suspended`, []);
 /* Run the generator IT to completion here: slices are ignored, a wait is refused. */
@@ -1431,6 +1793,7 @@ function runD(f: SchClosure, args: SchemeValue[], l: SrcLoc | null) {
 /* Apply F to ARGS in generator mode, running tail calls; LOC is the call site. */
 function* applyG(f: SchemeValue, args: SchemeValue[], loc?: SrcLoc | null): SchemeGen {
   const s = sp; let l = loc === undefined ? (s === 1 ? null : site) : loc;
+  if (TS.stepper || tracedNames.size) return yield* applyLiveG(f, args, l);
   try {
     for (;;) {
       let r: SchemeValue;
@@ -1531,17 +1894,11 @@ function* unboundRefG(box: Box, name: string): SchemeGen {
 function compG(x: SchemeValue, scope: Scope | null, tail: boolean): SchGNode {
   if (isId(x)) { if (isKeyword(baseName(x))) return D1(K(baseName(x))); return compRefG(x, scope); }
   if (!(x instanceof Pair)) { if (x === NIL) throw new SchemeError('syntax-error', 'Empty combination ()'); return D1(K(x)); }
-  const head = x.car;
-  const m = macroFor(scope, head);
-  if (m && scan) scan.macros.push([head, lookup(scope, head)]);
-  if (m) {
-    const exp = expandMacro(m, x, scope);
-    if (exp instanceof Pair && !locs.has(exp)) { const l = locs.get(x); if (l) locs.set(exp, l); }
-    return compG(exp, scope, tail);
-  }
-  const sf = special(scope, head);
-  if (sf) return compSpecialG(sf, x, scope, tail);
-  return compCallG(x, scope, tail);
+  const loc = livePass?.instrument ? locs.get(x) : undefined;
+  const exp = compiledExpansion(x, scope);
+  const sf = exp ? null : special(scope, x.car);
+  const c = exp ? compG(exp.form, scope, tail) : sf ? compSpecialG(sf, x, scope, tail) : compCallG(x, scope, tail);
+  return loc && sf !== 'break' ? stepNode(c, loc, scope) : c;
 }
 function compRefG(id: SchemeValue, scope: Scope | null): SchGNode {
   const d = compRef(id, scope);
@@ -1565,7 +1922,14 @@ function bodyG(forms: SchemeValue, scope: Scope | null, tail: boolean): SchGNode
   if (!list.length) return D1(K(UNSPEC));
   scanDefines(list, scope);
   const compiled: SchGNode[] = [];
-  for (let i = 0; i < list.length; i++) compiled.push(compG(list[i], scope, tail && i === list.length - 1));
+  if (livePass?.instrument) {
+    let cells = forms;
+    for (let i = 0; i < list.length; i++, cells = (cells as Pair).cdr) {
+      const form = list[i], c = compG(form, scope, tail && i === list.length - 1);
+      const loc = !(form instanceof Pair) && cells instanceof Pair ? locs.get(cells) : undefined;
+      compiled.push(loc ? stepNode(c, loc, scope) : c);
+    }
+  } else for (let i = 0; i < list.length; i++) compiled.push(compG(list[i], scope, tail && i === list.length - 1));
   if (compiled.length === 1) return compiled[0];
   const n = compiled.length - 1;
   if (compiled.every(c => c.d)) return D1(env => { for (let i = 0; i < n; i++) compiled[i](env); return compiled[n](env); });
@@ -1588,7 +1952,7 @@ function compCallG(form: Pair, scope: Scope | null, tail: boolean): SchGNode {
       if (n === 3) return D1(env => new TailCall(fc(env), [a0(env), a1(env), a2(env)], loc));
       return D1(env => { const f = fc(env), args = []; for (let i = 0; i < n; i++) args.push(argcs[i](env)); return new TailCall(f, args, loc); });
     }
-    const box = fc.gbox;
+    const box = livePass?.instrument ? undefined : fc.gbox;
     if (box !== undefined && isPrimitive(box.value)) {
       /* A call to a primitive runs in place; if the global is rebound to a compound procedure later,
          the call still works but cannot hold the thread. */
@@ -1623,6 +1987,7 @@ function compCallG(form: Pair, scope: Scope | null, tail: boolean): SchGNode {
     else if (n === 3) args = [c0.d ? c0(env) : yield* c0(env), c1.d ? c1(env) : yield* c1(env), c2.d ? c2(env) : yield* c2(env)];
     else { args = []; for (let i = 0; i < n; i++) { const c = argcs[i]; args.push(c.d ? c(env) : yield* c(env)); } }
     if (tail) return new TailCall(f, args, loc);
+    if (TS.stepper || tracedNames.size) return yield* applyLiveG(f, args, loc);
     /* applyG, inlined: one generator per call instead of two. */
     const s = sp; let l = loc;
     try {
@@ -1691,7 +2056,16 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
   const a = arr(x.cdr);
   const need = (n: number, msg?: string) => { if (a.length < n) throw new SchemeError('syntax-error', `${name}: ${msg || 'too few forms'} in ${write(strip(x))}`); };
   switch (name) {
-    case 'quote': need(1); return D1(K(strip(a[0])));
+    case 'quote': need(1); return D1(K(compiledQuote(x, a[0])));
+    case 'break': {
+      noteBreak(a);
+      const loc = locs.get(x) ?? null, lexical = livePass?.instrument ? stepScope(scope) : scope;
+      return function* (env) {
+        const stepper = activeStepper();
+        if (stepper) yield* pauseLive(stepper, 'break', loc, lexical, env);
+        return UNSPEC;
+      };
+    }
     case 'quasiquote': need(1); return qqG(a[0], scope, 1);
     case 'if': {
       need(2);
@@ -1705,7 +2079,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       if (target instanceof Pair) {
         let nameSpec = target.car, params = target.cdr, bodyForms = (x.cdr as Pair).cdr;
         while (nameSpec instanceof Pair) { bodyForms = list(new Pair(S.lambda, new Pair(params, bodyForms))); params = nameSpec.cdr; nameSpec = nameSpec.car; }
-        const lam = makeLambda(params, bodyForms, scope, baseName(nameSpec as SchId).name, locs.get(x));
+        const lam = makeLambda(params, bodyForms, scope, baseName(nameSpec as SchId).name, locs.get(x), true);
         return D1(compSet(nameSpec, lam, scope, true));
       }
       if (!isId(target)) throw new SchemeError('syntax-error', 'define: bad target ' + write(strip(target)));
@@ -1719,15 +2093,15 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       return function* (env) { return withDoc(env, yield* setter(env)); };
     }
     case 'set!': need(2); return compSetG(a[0], compG(a[1], scope, false), scope, false);
-    case 'lambda': need(1); return D1(makeLambda(a[0], (x.cdr as Pair).cdr, scope, null, locs.get(x)));
-    case 'named-lambda': { need(1); const spec = a[0] as Pair; return D1(makeLambda(spec.cdr, (x.cdr as Pair).cdr, scope, baseName(spec.car as SchId).name, locs.get(x))); }
+    case 'lambda': need(1); return D1(makeLambda(a[0], (x.cdr as Pair).cdr, scope, null, locs.get(x), true));
+    case 'named-lambda': { need(1); const spec = a[0] as Pair; return D1(makeLambda(spec.cdr, (x.cdr as Pair).cdr, scope, baseName(spec.car as SchId).name, locs.get(x), true)); }
     case 'begin': return bodyG(x.cdr, scope, tail);
     case 'let': {
       need(1);
       if (isId(a[0])) {
         const nm = a[0], bindings = arr(a[1]).map(b => b instanceof Pair ? [b.car, b.cdr === NIL ? UNSPEC : (b.cdr as Pair).car] : [b, UNSPEC]);
         const loopScope = new Scope(scope, [nm]);
-        const lam = makeLambda(listOf(bindings.map(b => b[0])), ((x.cdr as Pair).cdr as Pair).cdr, loopScope, baseName(nm).name, locs.get(x));
+        const lam = makeLambda(listOf(bindings.map(b => b[0])), ((x.cdr as Pair).cdr as Pair).cdr, loopScope, baseName(nm).name, locs.get(x), true);
         const inits = bindings.map(b => compG(b[1] === UNSPEC ? false : b[1], scope, false));
         const n = inits.length;
         if (tail && inits.every(c => c.d)) return D1(env => { const frame: SchFrame = [env, null]; const f = lam(frame); frame[1] = f; const args = []; for (let i = 0; i < n; i++) args.push(inits[i](env)); return new TailCall(f, args); });
@@ -1753,7 +2127,6 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
     case 'let*': {
       need(1);
       const bindings = bindingsOf(a[0]);
-      if (!bindings.length) return bodyG((x.cdr as Pair).cdr, new Scope(scope, []), tail);
       const inner = new Scope(scope, []);
       const steps = bindings.map(([id, init]): [number, SchGNode] => { const ic = compG(init, inner, false); const slot = inner.add(id); return [slot, ic]; });
       const run = bodyG((x.cdr as Pair).cdr, inner, tail);
@@ -1843,6 +2216,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
     }
     case 'do': {
       need(2);
+      const checkpoint = livePass?.instrument ? liveTick : tick;
       const specs = arr(a[0]).map(s => { const ss = arr(s); return { id: ss[0], init: ss[1], step: ss.length > 2 ? ss[2] : null }; });
       const inner = new Scope(scope, specs.map(s => s.id));
       const inits = specs.map(s => compG(s.init, scope, false));
@@ -1855,7 +2229,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         const loop = (frame: SchFrame, env: SchFrame | null, out: SchemeValue[]): SchFrame | null => {
           for (;;) {
             if (test(frame) !== false) { out[0] = result(frame); return null; }
-            if (tick()) return frame;
+            if (checkpoint()) return frame;
             cmds(frame);
             const next = new Array(inner.size); next[0] = env;
             for (let i = 0; i < steps.length; i++) next[i + 1] = steps[i] ? steps[i]!(frame) : frame[i + 1];
@@ -1866,7 +2240,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
           let frame: SchFrame | null = new Array(inner.size); frame[0] = env;
           for (let i = 0; i < inits.length; i++) { const c = inits[i]; frame[i + 1] = c.d ? c(env) : yield* c(env); }
           const out: SchemeValue[] = [UNSPEC];
-          while ((frame = loop(frame, env, out)) !== null) yield PREEMPT;
+          while ((frame = loop(frame, env, out)) !== null) { yield PREEMPT; checkInterrupt(); }
           return out[0];
         };
       }
@@ -1875,7 +2249,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         for (let i = 0; i < inits.length; i++) { const c = inits[i]; frame[i + 1] = c.d ? c(env) : yield* c(env); }
         for (;;) {
           if ((test.d ? test(frame) : yield* test(frame)) !== false) return result.d ? result(frame) : yield* result(frame);
-          if (tick()) yield PREEMPT;
+          if (checkpoint()) { yield PREEMPT; checkInterrupt(); }
           if (cmds.d) cmds(frame); else yield* cmds(frame);
           const next = new Array(inner.size); next[0] = env;
           for (let i = 0; i < steps.length; i++) { const c = steps[i]; next[i + 1] = c === null ? frame[i + 1] : c.d ? c(frame) : yield* c(frame); }
@@ -1887,6 +2261,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       if (name === 'define-syntax') {
         need(2);
         const id = a[0], spec = a[1];
+        if (livePass?.replay) return D1(K(baseName(id)));
         let m: SchMacro;
         if (spec instanceof Pair && isId(spec.car) && baseName(spec.car) === S['syntax-rules']) m = parseRules(spec, scope);
         else { const pc = compG(spec, scope, false); m = { kind: 'proc', proc: null, lazy: env => syncNode(pc, env) }; }
@@ -1904,7 +2279,8 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       need(2);
       const target = a[0];
       const nameId = target instanceof Pair ? target.car : target;
-      const proc = target instanceof Pair ? makeLambda(target.cdr, (x.cdr as Pair).cdr, scope, baseName(nameId as SchId).name, locs.get(x))(null) : syncNode(compG(a[1], scope, false), null);
+      if (livePass?.replay) return D1(K(baseName(nameId)));
+      const proc = target instanceof Pair ? makeLambda(target.cdr, (x.cdr as Pair).cdr, scope, baseName(nameId as SchId).name, locs.get(x), true)(null) : syncNode(compG(a[1], scope, false), null);
       const m: SchProcMacro = { kind: 'proc', proc };
       if (scope) { if (!scope.macros) scope.macros = new Map(); scope.macros.set(nameId, m); } else { m.src = strip(x); macros.set(baseName(nameId as SchId).name, m); }
       return D1(K(baseName(nameId)));
@@ -1921,8 +2297,10 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
           ps.push([p, vc.d ? vc(env) : yield* vc(env)]);
         }
         const dyn = TS.dyn, base = dyn.length;
-        for (const [p, v] of ps) { const nv = p.converter ? yield* applyG(p.converter, [v]) : v; dyn.push(p, p.value, nv); p.value = nv; }
-        try { return run.d ? run(env) : yield* run(env); }
+        try {
+          for (const [p, v] of ps) { const nv = p.converter ? yield* applyG(p.converter, [v]) : v; dyn.push(p, p.value, nv); p.value = nv; }
+          return run.d ? run(env) : yield* run(env);
+        }
         finally { for (let i = dyn.length - 3; i >= base; i -= 3) (dyn[i] as Param).value = dyn[i + 1]; dyn.length = base; }
       };
     }
@@ -1952,7 +2330,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         try { return run.d ? run(env) : yield* run(env); }
         catch (e) {
           if (e instanceof Unwind && e.tag === tag) { obj = e.a; c = e.b; }
-          else if (e instanceof Escape || e instanceof Unwind || ((e instanceof SchemeError || e instanceof Raise) && e.signalled)) throw e;
+          else if (e instanceof Interrupt || e instanceof Escape || e instanceof Unwind || ((e instanceof SchemeError || e instanceof Raise) && e.signalled)) throw e;
           else if (e instanceof RangeError) {
             handlers = saved;
             obj = new SchemeError('recursion-depth', `Recursion too deep: the JavaScript stack ran out at depth ${Math.max(0, sp - 1)}`, []);
@@ -1981,8 +2359,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       if (a[0] instanceof Pair) { const o = arr(a[0].cdr); for (let i = 0; i + 1 < o.length; i += 2) if (isId(o[i]) && baseName(o[i] as SchId).name === ':printer') printerc = compG(o[i + 1], scope, false); }
       const ctorSpec = a[1], predName = a[2], fields = a.slice(3).map(f => arr(f));
       const fieldNames = fields.map(f => baseName(f[0] as SchId));
-      const rt = new RecordType(baseName(typeName as SchId).name, fieldNames.map(s => s.name));
-      rt.src = strip(x);
+      const rt = compiledRecord(x, baseName(typeName as SchId).name, fieldNames.map(s => s.name));
       const tag = <F extends SchemeProcedure>(f: F) => { f.recordType = rt; return f; };
       const defs: [SchemeValue, SchNode][] = [];
       defs.push([typeName, K(rt)]);
@@ -2061,7 +2438,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       });
     }
     case 'case-lambda': {
-      const clauses = a.map(cl => makeLambda((cl as Pair).car, (cl as Pair).cdr, scope, null, locs.get(cl as Pair) || locs.get(x)));
+      const clauses = a.map(cl => makeLambda((cl as Pair).car, (cl as Pair).cdr, scope, null, locs.get(cl as Pair) || locs.get(x), true));
       return D1(env => {
         const fs = clauses.map(c => c(env));
         const pick = (args: SchemeValue[]) => { for (const g of fs) if (args.length === g.arity || (g.rest && args.length >= g.arity) || (args.length >= g.arity && args.length <= g.arity + (g.optional || 0))) return g; throw new SchemeError('wrong-number-of-arguments', 'case-lambda: no clause for ' + args.length + ' arguments'); };
@@ -2071,11 +2448,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       });
     }
     case 'the-environment': return D1(scope ? env => new Environment(scope, env) : K(GLOBAL_ENV));
-    case 'include': {
-      const forms = [];
-      for (const f of a) { const file = str(strip(f), 'include'); forms.push(...readAll(readFileText(file), file)); }
-      return bodyG(listOf(forms), scope, tail);
-    }
+    case 'include': return bodyG(compiledInclude(x, a), scope, tail);
   }
   throw new SchemeError('syntax-error', 'Unknown special form ' + name);
 }
@@ -2094,36 +2467,48 @@ const hooks: SchHooks = { isQuit: null, output: null, errorOutput: null, readFil
 /* ---------- evaluation entry points ---------- */
 let steps = 0;
 function evalForm(form: SchemeValue): SchemeValue {
-  if (GEN) return driveSync(evalFormG(form));
+  if (GEN || tracedNames.size) return driveSync(evalFormG(form));
   const s = sp;
   try { const c = comp(form, null, false); return c(null); } catch (e) { return unwound(e, s); }
 }
 /* Evaluate FORM in ENV (an Environment): definitions bind in ENV's own frame. */
 function evalIn(form: SchemeValue, env?: SchemeValue): SchemeValue {
-  if (GEN) return driveSync(evalInG(form, env));
+  if (GEN || tracedNames.size) return driveSync(evalInG(form, env));
   if (env === undefined || env === null || env === GLOBAL_ENV) return evalForm(form);
   if (!(env instanceof Environment)) throw typeErr('environment', env, 'eval');
   const s = sp;
   try { const c = body(new Pair(form, NIL), env.scope, false); return c(env.frame); } catch (e) { return unwound(e, s); }
 }
 /* The same as generators, for a thread (generator mode). */
+function compileEvalG(form: SchemeValue, env?: Environment) {
+  const instrument = !!(TS.stepper || tracedNames.size);
+  const detect = TS.liveEvaluation && TS.canSuspend && !syncDepth;
+  if (!instrument && !detect) return env ? bodyG(new Pair(form, NIL), env.scope, false) : compG(form, null, false);
+  const build = () => env ? bodyG(new Pair(form, NIL), env.scope, false) : compG(form, null, false);
+  const recipe: LiveRecipe = {};
+  const run = withLivePass({ recipe, replay: false, instrument }, build);
+  if (!detect || instrument || !recipe.sawBreak) return run;
+  /* An installed macro can introduce a breakpoint not visible in the original input. */
+  TS.stepper = createStepper('continue');
+  return withLivePass({ recipe, replay: true, instrument: true }, build);
+}
 function* evalFormG(form: SchemeValue): SchemeGen {
   const s = sp;
-  try { const c = compG(form, null, false); return c.d ? c(null) : yield* c(null); } catch (e) { yield* unwoundG(e, s); }
+  try { checkInterrupt(); const c = compileEvalG(form); return c.d ? c(null) : yield* c(null); } catch (e) { yield* unwoundG(e, s); }
 }
 function* evalInG(form: SchemeValue, env?: SchemeValue): SchemeGen {
   if (env === undefined || env === null || env === GLOBAL_ENV) return yield* evalFormG(form);
   if (!(env instanceof Environment)) throw typeErr('environment', env, 'eval');
   const s = sp;
-  try { const c = bodyG(new Pair(form, NIL), env.scope, false); return c.d ? c(env.frame) : yield* c(env.frame); } catch (e) { yield* unwoundG(e, s); }
+  try { checkInterrupt(); const c = compileEvalG(form, env); return c.d ? c(env.frame) : yield* c(env.frame); } catch (e) { yield* unwoundG(e, s); }
 }
 function* loadFileG(path: string, env?: SchemeValue): SchemeGen {
   for (const f of readAll(readFileText(path), path)) yield* evalInG(f, env);
   return true;
 }
 /* Switch the compiler between 'direct' (frames) and 'gen' (edwind); the prelude is recompiled so its
-   procedures are of the new kind. Code compiled before keeps working: a direct-mode procedure called
-   from a thread runs in place and cannot hold it. */
+   procedures are of the new kind. Direct-mode source procedures also keep working in live
+   evaluation: their cooperative bodies are compiled lazily from their original forms. */
 function setMode(mode: string) {
   if (mode !== 'gen' && mode !== 'direct') throw new Error('Scheme.setMode: unknown mode ' + mode);
   const was = GEN;
@@ -2817,6 +3202,10 @@ D('global-names', '', 'Names of every bound global, sorted.', () => listOf([...g
 D('macro?', 'symbol', '#t if the symbol names a macro.', ([s]) => macros.has(sym(s).name));
 D('macroexpand-1', 'form', 'Expand the outermost macro of FORM once.', ([f]) => { if (f instanceof Pair) { const m = macroFor(null, f.car); if (m) return strip(expandMacro(m, f, null)); } return f; });
 D('macroexpand', 'form', 'Expand macros at the head of FORM until none apply.', ([f]) => { for (let n = 0; n < 1000; n++) { if (!(f instanceof Pair)) return f; const m = macroFor(null, f.car); if (!m) return strip(f); f = expandMacro(m, f, null); } return strip(f); });
+D('breakpoint', '[procedure-or-name ...]', 'Stop on entry to each named procedure during live evaluation. Return the active breakpoint names.', args => configureNames('breakpoint', args, breakpointNames, true));
+D('clear-breakpoint', '[procedure-or-name ...]', 'Remove procedure breakpoints. With no arguments remove all of them.', args => configureNames('clear-breakpoint', args, breakpointNames, false));
+D('trace', '[procedure-or-name ...]', 'Log each named procedure’s arguments and return values to the current output port. Return the active trace names.', args => configureNames('trace', args, tracedNames, true));
+D('untrace', '[procedure-or-name ...]', 'Stop tracing the named procedures. With no arguments stop all tracing.', args => configureNames('untrace', args, tracedNames, false));
 
 /* input and output: textual ports (R7RS), strings and the message area */
 /* The console ports write through hooks.output (and hooks.errorOutput), read when written to. */
@@ -2906,6 +3295,7 @@ D('format', 'destination format . args', 'Format ARGS: ~a ~s ~% or %s %S %d %c %
 D('string-format', 'format . args', 'Format ARGS into the string.', ([f, ...a]) => fmt(str(f), a));
 D('display', 'obj [port]', 'Print OBJ for people.', ([x, p]) => { outPort(p, 'display').put(display(x)); return UNSPEC; });
 D('write', 'obj [port]', 'Print OBJ so it can be read back.', ([x, p]) => { outPort(p, 'write').put(write(x)); return UNSPEC; });
+D('write-preview', 'value [limit]', 'Return a bounded string without executing user printers; LIMIT defaults to 240 characters.', ([v, n]) => writePreview(v, n === undefined ? undefined : int(n, 'write-preview')));
 D('write-shared', 'obj [port]', 'Print OBJ so it can be read back.', ([x, p]) => { outPort(p, 'write-shared').put(write(x)); return UNSPEC; });
 D('write-simple', 'obj [port]', 'Print OBJ so it can be read back.', ([x, p]) => { outPort(p, 'write-simple').put(write(x)); return UNSPEC; });
 D('newline', '[port]', 'Print a newline.', ([p]) => { outPort(p, 'newline').put('\n'); return UNSPEC; });
@@ -3077,7 +3467,7 @@ evalString(PRELUDE);
 const Scheme = {
   Sym, Alias, Pair, Char, Nil, Param, Record, RecordType, Values, Box, SchemeError, Raise, Escape, TailCall, Unspecified,
   NIL, UNSPEC, EOF, intern, gensym, mkchar, isKeyword, cons, list, listOf, arr, isList, car, cdr, truthy,
-  read, readAll, reader, write, display, writeString, eqv, equal, globals, macros, gbox, gref, gset, gdef, isBound, gdoc,
+  read, readAll, reader, readInput, write, writePreview, display, writeString, eqv, equal, globals, macros, gbox, gref, gset, gdef, isBound, gdoc,
   callProc, def, D, named, arity, comp, evalForm, evalString, errorMessage, fmt, hooks, strip, typeErr, err,
   num, int, str, sym, chr, vec, proc, opt, watchdog, lookup, Scope, baseName, scanClosure,
   // numbers (R4.3)
@@ -3098,6 +3488,7 @@ const Scheme = {
   // generator mode and threads (R4.38-R4.40)
   setMode, get mode() { return GEN ? 'gen' : 'direct'; }, Block, Suspend, PREEMPT, applyG, evalFormG, evalInG, loadFileG, signalG, establishG, withRestartsG, unwoundG,
   driveSync, ThreadState, switchTo, get threadState() { return TS; }, bindDyn, withDynG, isPrimitive, tick,
+  createStepper, StepPause, Interrupt, needsStepper, setBreakpoint, setTrace,
 };
 g.Scheme = Scheme;
 if (typeof module !== 'undefined') module.exports = Scheme;

@@ -1,0 +1,37 @@
+/* Optional source debugging, cooperative evaluation, and safe display. */
+interface SchemeSourceOrigin { file?: string | null; line?: number; col?: number }
+interface SchemeInputStatus { complete: boolean; empty?: boolean; error?: unknown }
+type SchemeStepMode = 'into' | 'over' | 'out' | 'continue';
+type SchemeStopReason = 'step' | 'breakpoint' | 'break';
+interface SchemeStepPause {
+  readonly reason: SchemeStopReason;
+  readonly loc: SchemePlainLoc | null;
+  readonly proc: SchemeValue;
+  readonly depth: number;
+  readonly environment: SchemeEnvironment;
+  readonly locals: Map<string, SchemeValue>;
+  readonly frames: SchemeFrame[];
+  step(mode: SchemeStepMode): void;
+}
+interface SchemeStepper {
+  mode: SchemeStepMode;
+  readonly stop: SchemeStepPause | null;
+}
+interface SchemeThreadState {
+  stepper?: SchemeStepper;
+  liveEvaluation?: boolean;
+  sliceEnd: number;
+  interrupted?: boolean;
+}
+interface SchemeApi {
+  readAll(src: string, opts: SchemeSourceOrigin): SchemeValue[];
+  reader(src: string, opts: SchemeSourceOrigin): SchemeReader;
+  readInput(src: string): SchemeInputStatus;
+  writePreview(value: SchemeValue, limit?: number): string;
+  createStepper(mode?: SchemeStepMode): SchemeStepper;
+  needsStepper(text?: string): boolean;
+  StepPause: SchemeClass<SchemeStepPause>;
+  Interrupt: SchemeClass<Error, []>;
+  setBreakpoint(name: string, enabled?: boolean): boolean;
+  setTrace(name: string, enabled?: boolean): boolean;
+}
