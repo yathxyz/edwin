@@ -26,10 +26,10 @@
 
 (define (%brain-options fields names)
   (apply append
-    (map (lambda (name)
-           (let ((entry (assoc name fields)))
-             (if entry (list (%brain-option name (cdr entry))) '())))
-         names)))
+         (map (lambda (name)
+                (let ((entry (assoc name fields)))
+                  (if entry (list (%brain-option name (cdr entry))) '())))
+              names)))
 
 (define (%brain-tags flag tags)
   (map (lambda (tag) (%brain-option flag tag)) tags))
