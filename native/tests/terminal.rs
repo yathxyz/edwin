@@ -1299,6 +1299,10 @@ fn module_approval_shows_provenance_and_pages_through_a_long_url() {
     let from = t.out.len();
     for _ in 0..8 {
         t.keys_until("\x1b[6~", DRAWN);
+        if contains(&t.out[from..], b"approval-tail.scm")
+            && contains(&t.out[from..], b"raw.githubusercontent.com/yathxyz") {
+            break;
+        }
     }
     t.wait_for(from, b"approval-tail.scm");
     t.wait_for(from, b"raw.githubusercontent.com/yathxyz");
@@ -1306,6 +1310,9 @@ fn module_approval_shows_provenance_and_pages_through_a_long_url() {
     let from = t.out.len();
     for _ in 0..8 {
         t.keys_until("\x1b[5~", DRAWN);
+        if contains(&t.out[from..], provenance) && contains(&t.out[from..], authority) {
+            break;
+        }
     }
     t.wait_for(from, provenance);
     t.wait_for(from, authority);

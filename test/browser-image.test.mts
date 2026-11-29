@@ -18,7 +18,9 @@ function browserImageHost() {
     showPicker() { this.dispatchEvent(new Event('change')); }
     remove() {}
   }
+  const windowEvents = new EventTarget();
   const sandbox = vm.createContext({
+    addEventListener: windowEvents.addEventListener.bind(windowEvents),
     document: {
       documentElement: {}, body: { appendChild() {} },
       createElement(tag: string) { assert.equal(tag, 'input'); return new Picker(); },
