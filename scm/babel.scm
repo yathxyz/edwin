@@ -362,18 +362,14 @@ the first that fails (C-c C-v b)."
     (if (and j (> j 1)) (substring f 0 (- j 1)) f)))
 
 (define-command (babel-tangle)
-  "Write the blocks that have tangle= (:tangle) out to their files, relative to the note (C-c C-v t). The
-files' paths."
+  "Write the blocks that have tangle= (:tangle) to files relative to the note (C-c C-v t). Return their paths."
   (interactive) (:where 'server)
   (babel--check)
   (let* ((file (or (buffer-file-name) (user-error "This buffer visits no file to tangle relative to")))
          (dir (babel--directory-of file))
-         (files (%babel-tangle-files (buffer-string) (babel-syntax) (babel--base-name file))))
-    (when (null? files) (user-error "No block of this note has tangle="))
-    (thread-yield)
-    (let ((ids (map (lambda (f) (%babel-write-file (babel--expand-path (car f) dir) (cdr f) file)) files)))
-      (message "Tangled ~a" (string-join ids ", "))
-      ids)))
+         (ids (%babel-tangle (buffer-string) (babel-syntax) (babel--base-name file) dir file)))
+    (message "Tangled ~a" (string-join ids ", "))
+    ids))
 
 (define (babel-run file . id)
   "Run the note FILE (a notes-relative, ~/ or absolute path) for wb eval or an agent: every block, or only

@@ -381,7 +381,7 @@ test('R12.9, R12.14: gptel-send streams into the buffer as the agent gptel:<back
   assert.ok(writers.some((b: Msg) => b.kind === 'agent' && b.agent === 'gptel:anthropic'), JSON.stringify(writers));
   /* Nothing to send; a request per buffer. */
   assert.equal((await w.request({ t: 'call', form: '(with-current-buffer (get-buffer-create "*empty*") (gptel-send))', ctx: {} })).error.condition, 'user-error');
-  for (let i = 0; i < 50 && await value(w, '(null? gptel--running)') !== '#t'; i++) await sleep(20);
+  for (let i = 0; i < 50 && (await w.request({ t: 'call', form: '(%gptel-running? (current-buffer))', ctx: {}, buf: id })).value !== '#f'; i++) await sleep(20);
   assert.equal((await w.request({ t: 'call', form: '(gptel-abort)', ctx: {}, buf: id })).msg, 'gptel: no request is running here');
   /* Accounting: one line per request, never the prompt or the key; model-usage sums them. */
   await sleep(50);

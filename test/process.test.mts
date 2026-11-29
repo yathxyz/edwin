@@ -114,6 +114,25 @@ test('R4.44 call-process: the TERM prefix for POSIX shells, ANSI stripped, exit 
   c.close();
 });
 
+test('interrupting a call-process wait leaves the hub PTY alive until the job is explicitly cancelled', async () => {
+  const f = await client({ kind: 'frame' });
+  await hubUp(f);
+  const rid = f.newRid();
+  const gate = Promise.withResolvers<void>();
+  hub.programs.set('held-for-job-test', async () => { await gate.promise; return 0; });
+  f.send({ t: 'call', rid, form: '(call-process "held-for-job-test")', ctx: {} });
+  const [spawn] = await hub.waitFor(r => r.t === 'pty.open' && r.spawn?.argv[2]?.endsWith('held-for-job-test'));
+  f.send({ t: 'interrupt', rid });
+  assert.equal((await f.next(m => m.rid === rid && m.t === 'result')).error.condition, 'quit');
+  assert.equal(hub.sessions.get(spawn.sid)?.summary.alive, true);
+  assert.equal(await value(f, "(define waited-process (car (filter (lambda (j) (eq? (job-status j) 'running)) (background-jobs)))) (job-status waited-process)"), 'running');
+  assert.equal(await value(f, '(job-cancel! waited-process) (job-status waited-process)'), 'cancelled');
+  await hub.waitFor(r => r.t === 'pty.kill' && r.sid === spawn.sid && r.forget);
+  await until(() => !hub.sessions.has(spawn.sid), 'the cancelled run to be forgotten');
+  gate.resolve();
+  f.close();
+});
+
 test('R4.43 a refused spawn is process-error with the hub\'s message; make-process checks its arguments', async () => {
   const c = await client(); await hubUp(c);
   const r = await c.form('(make-process :name "x" :command "true" :shell "fish")');

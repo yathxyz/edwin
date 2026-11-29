@@ -8,9 +8,6 @@
 /* a token of a calc expression */
 type StackCalcTok = { n?: number; id?: string; op?: string };
 type StackSnippet = { template: string; doc: string };
-/* a file to grep (a buffer by id, or a stored file's text), and a match */
-type StackGrepItem = { name: string; id?: string | number; text?: string; src: string; flags: string; max: number };
-type StackGrepHit = { name: string; line: number; col: number; text: string };
 type StackSavehist = { kinds?: Record<string, unknown>; mini?: unknown; ex?: unknown; search?: unknown; kills?: unknown };
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, EC = globalThis.EvilCore;
 const { intern, signal, truthy, listOf, arr, NIL, Sym } = L;
@@ -381,7 +378,7 @@ CMD('project-find-file', async () => {
   if (remoteProject()) return [await H.readFileName!('Find remote project file: ')];
   const r = root(), files = projectFiles();
   return [await Ed.readMini(`Find file${r ? ' in ' + r : ''}: `, '', () => files, { kind: 'file', require: true, annotate: Ed.annotateFile, listOrder: true })];
-}, 'FILE', 'Visit a local or SSH project file (SPC p f).', ([f]: SchemeValue[]) => L.call('find-file', [str(f)]));
+}, 'FILE', 'Visit a local or SSH project file (SPC p f).', ([f]: SchemeValue[]) => L.call('find-file', [str(f), true]));
 function folders() {
   const out = new Set<string>();
   for (const f of Ed.Store.list()) { const k = f.indexOf('/'); if (k > 0) out.add(f.slice(0, k + 1)); }
@@ -397,28 +394,55 @@ CMD('project-switch-project', async () => {
   await Ed.callInteractively(intern('project-find-file'));
   return false;
 });
-/* The matches of a regexp in TEXT, one per line: { name, line, col, text }. Pure, so the worker pool
-   can run it (EdPool.define); otherwise it runs here. */
-function grepLines(name: string, text: string, src: string, flags: string, max: number) {
-  const re = new RegExp(src, flags.includes('g') ? flags : flags + 'g'), out: StackGrepHit[] = [];
-  let m: RegExpExecArray | null, ln = 1, ls = 0;
-  while (out.length < max && (m = re.exec(text))) {
-    for (let k = text.indexOf('\n', ls); k >= 0 && k < m.index; k = text.indexOf('\n', k + 1)) { ln++; ls = k + 1; }
-    const le = text.indexOf('\n', m.index), end = le < 0 ? text.length : le;
-    out.push({ name, line: ln, col: m.index - ls, text: text.slice(ls, Math.min(end, ls + 200)) });
-    if (end >= text.length) break;
-    re.lastIndex = end + 1; ls = end + 1; ln++;
+const { grepLines, projectGrepJob } = globalThis.EdProjectGrep;
+EdPool.define('project-grep', projectGrepJob, [grepLines]);
+const MAX_PROJECT_HITS = 5000;
+async function grepAll(r: string | null, pat: string, ctx: EdJobContext): Promise<EdProjectGrepHit[]> {
+  const { src, flags } = patternOf(pat), max = 2000;
+  const bufs = E.buffers.filter(b => !b.name.startsWith(' ') && b.mode !== 'special-mode' && !H.remoteFiles?.isPath(b.file) && (r ? b.file && b.file.startsWith(r) : true));
+  const byId = new Map(bufs.map(b => [b.id, b])), visited = new Set(bufs.map(b => b.file));
+  const items: EdProjectGrepItem[] = bufs.map(b => ({ name: b.file || b.name, id: b.id, src, flags, max }));
+  for (const f of Ed.Store.list()) if (!(r && !f.startsWith(r)) && !visited.has(f)) items.push({ name: f, text: Ed.Store.get(f) || '', src, flags, max });
+  const total = items.length;
+  let count = 0;
+  const progress = () => ctx.progress({ count, total, message: `${count}/${total} files` });
+  progress();
+  if (EdPool.ok) {
+    const pending = EdPool.map<EdProjectGrepHit[]>('project-grep', items, {
+      buffersFor(it: EdProjectGrepItem) { const b = it.id === undefined ? undefined : byId.get(it.id); return b ? [b] : []; },
+      onProgress(n) { if (n === 1) { count++; progress(); } },
+    });
+    ctx.onCancel(() => pending.cancel?.({ hard: true }));
+    try {
+      const hits: EdProjectGrepHit[] = [];
+      for (const shard of await pending) {
+        for (const hit of shard) { hits.push(hit); if (hits.length === MAX_PROJECT_HITS) return hits; }
+      }
+      return hits;
+    } catch (e) {
+      ctx.throwIfCancelled();
+      count = 0;
+      progress();
+    }
   }
-  return out;
-}
-function projectGrepJob(args: StackGrepItem, ctx: EdPoolCtx) { return grepLines(args.name, args.text != null ? args.text : ctx.buffer(args.id!) as string, args.src, args.flags, args.max); }
-const pooled = () => globalThis.EdPool && typeof EdPool.define === 'function' && typeof EdPool.run === 'function' && typeof EdPool.map === 'function';
-if (pooled()) { try { EdPool.define('project-grep', projectGrepJob, [grepLines]); } catch (e) { console.error(e); } }
-async function grepAll(items: StackGrepItem[], buffers: EdBuffer[]): Promise<StackGrepHit[][]> {
-  if (pooled() && EdPool.ok) {
-    try { return await EdPool.map<StackGrepHit[]>('project-grep', items, { buffers }); } catch (e) { /* fall back */ }
+  const hits: EdProjectGrepHit[] = [];
+  let deadline = performance.now() + 8;
+  for (const it of items) {
+    if (performance.now() >= deadline) {
+      const turn = Promise.withResolvers<void>();
+      setTimeout(turn.resolve, 0);
+      await turn.promise;
+      deadline = performance.now() + 8;
+      progress();
+    }
+    ctx.throwIfCancelled();
+    const matched = grepLines(it.name, it.text ?? byId.get(it.id!)?.text ?? '', it.src, it.flags, Math.min(it.max, MAX_PROJECT_HITS - hits.length));
+    for (const hit of matched) hits.push(hit);
+    count++;
+    if (hits.length === MAX_PROJECT_HITS) break;
   }
-  return items.map(it => grepLines(it.name, it.text != null ? it.text : (E.buffers.find(b => b.id === it.id) || { text: '' }).text, it.src, it.flags, it.max));
+  progress();
+  return hits;
 }
 /* A pattern is a JS regexp, case-insensitive unless it has a capital; one that does not parse is literal. */
 function patternOf(pat: string) {
@@ -436,20 +460,17 @@ CMD('project-find-regexp', async () => {
     const origin = cur(), pt = origin.pt;
     const results = await project.remote.grep(project.dir, pat);
     if (!results.length) signal('user-error', `No matches for ${pat}`);
-    const hits = new Map<string, StackGrepHit>();
+    const hits = new Map<string, EdProjectGrepHit>();
     for (const x of results) hits.set(`${quoteGrepField(x.name)}:${x.line}: ${quoteGrepField(x.text).slice(1, -1)}`, x);
     const labels = [...hits.keys()];
     const picked = await Ed.readMini('Match: ', '', () => labels, { kind: 'grep-match', require: true, keepOrder: true });
     const x = hits.get(picked)!;
     return [x.name, x.line, x.col, origin, pt];
   }
-  const { src, flags } = patternOf(pat), r = root(), max = 2000;
-  const bufs = E.buffers.filter(b => !b.name.startsWith(' ') && b.mode !== 'special-mode' && !H.remoteFiles?.isPath(b.file) && (r ? b.file && b.file.startsWith(r) : true));
-  const items: StackGrepItem[] = bufs.map(b => ({ name: b.file || b.name, id: b.id, src, flags, max }));
-  for (const f of Ed.Store.list()) if (!(r && !f.startsWith(r)) && !bufs.some(b => b.file === f)) items.push({ name: f, text: Ed.Store.get(f) || '', src, flags, max });
-  const results = (await grepAll(items, bufs)).flat().slice(0, 5000);
+  const job = Ed.jobs.start({ name: 'Project search', owner: dir, foreground: true }, ctx => grepAll(dir, pat, ctx));
+  const results = await Ed.jobs.wait(job);
   if (!results.length) signal('user-error', `No matches for ${pat}`);
-  const byLabel = new Map<string, StackGrepHit>(), labels: string[] = [];
+  const byLabel = new Map<string, EdProjectGrepHit>(), labels: string[] = [];
   for (const x of results) { const l = `${x.name}:${x.line}: ${x.text}`; if (!byLabel.has(l)) { byLabel.set(l, x); labels.push(l); } }
   /* Live preview in the selected window; buffers opened for it are closed again unless chosen. */
   const w = E.sel!, orig = { b: w.buffer, pt: w.buffer.pt, start: w.start }, opened = new Set<EdBuffer>();
@@ -458,7 +479,7 @@ CMD('project-find-regexp', async () => {
     if (!b) { b = Ed.getBufferCreate(name); b.text = Ed.Store.get(name) || ''; b.file = name; b.mode = Ed.modeFor(name); b.modified = false; Ed.clearUndo(b); opened.add(b); }
     return b;
   };
-  const show = (x: StackGrepHit) => { const b = bufferFor(x.name); if (w.buffer !== b) Ed.setWindowBuffer(b, w); b.pt = Math.min(b.rope.length, Ed.lineStartB(b, x.line) + x.col); E.recenter = 'center'; };
+  const show = (x: EdProjectGrepHit) => { const b = bufferFor(x.name); if (w.buffer !== b) Ed.setWindowBuffer(b, w); b.pt = Math.min(b.rope.length, Ed.lineStartB(b, x.line) + x.col); E.recenter = 'center'; };
   let picked: string | null = null;
   try {
     picked = await Ed.readMini('Match: ', '', () => labels, { kind: 'grep-match', require: true, keepOrder: true, onSelect: c => { const x = c && byLabel.get(c); if (x) show(x); } });

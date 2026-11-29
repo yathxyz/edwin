@@ -62,11 +62,10 @@ type AIAnthropicEvent = {
 };
 type AIAnthropicAnswer = { type: string; error?: AIErrorBody; stop_reason: string | null; usage?: unknown; content?: { type: string; text?: string; id?: string; name?: string; input?: unknown }[] };
 type AIAnthropicBlock = { type: string; id?: string; name?: string; text?: string; json?: string };
-type AIActive = { ctl: AbortController; backend: string; phase: string };
 type AIRegion = { readonly s: number; readonly e: number; set(text: string): void; reset(pos: number): void; release(): void };
 type AIRewrite = { b: EdBuffer; s: number; e: number; text: string; tail: number };
 type AIChatTurn = { role: 'user' | 'assistant'; label?: string; lines: string[] };
-const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, EC = globalThis.EvilCore;
+const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, EC = globalThis.EvilCore;
 const { intern, signal, truthy, listOf, arr, NIL, Sym } = L;
 const { D, CMD } = L;
 const cur = () => E.current;
@@ -576,10 +575,12 @@ async function send(req: AIRequest, { onText, signal, onStart }: { onText: (t: s
   const names = [primary, ...arr(L.get('gptel-fallback-backends')).map(x => x instanceof Sym ? x.name : String(x))].filter((n, i, a) => a.indexOf(n) === i);
   const tried: string[] = [];
   for (const name of names) {
+    if (signal?.aborted) throw cancelled();
     const b = backends[name];
     if (!b) { tried.push(`${name}: no such backend`); continue; }
     let ok: unknown;
     try { ok = await b.available(); } catch (e) { ok = e && e.message || String(e); }
+    if (signal?.aborted) throw cancelled();
     if (ok !== true) { tried.push(`${name}: ${ok}`); continue; }
     const r = { ...req, model: modelFor(b, req) };
     if (onStart) onStart(b, r.model);
@@ -661,26 +662,38 @@ function presetOfBuffer(b: EdBuffer) {
 }
 const labelFor = (b: AIBackend, model: string) => b.kind === 'claude' ? 'Claude' : `${b.name} ${model}`;
 
-/* One request per buffer; the modeline shows "<backend>: thinking|writing" while it runs. */
-const active = new Map<EdBuffer, AIActive>();
-/* ai.ts loads before evil-ex.ts (boot evaluates ai.scm), which sets H.look: wrap it at the first request. */
-let looked = false;
-function ensureLook() {
-  if (looked) return;
-  looked = true;
-  const prevLook = H.look;
-  H.look = (b, w) => {
-    const o: EdLook = prevLook ? prevLook(b, w) : {};
-    const a = active.get(b);
-    if (a && a.phase) o.extra = (o.extra ? o.extra + ' ' : '') + `${a.backend}: ${a.phase}`;
-    return o;
-  };
-}
-let renderPending = false;
-function scheduleRender() {
-  if (renderPending) return;
-  renderPending = true;
-  setTimeout(() => { renderPending = false; try { Ed.render(); } catch (e) { console.error(e); } }, 40);
+/* The registry is the source of truth for one active request per buffer and explicit abort. */
+const runningAnswers = () => Ed.jobs.list().filter(job => job.kind === 'ai' && job.state === 'running');
+type SendOptions = Parameters<typeof send>[1];
+function startAnswer(b: EdBuffer, req: AIRequest, position: (() => number) | null, release: () => void,
+    work: (stream: (opts: Omit<SendOptions, 'signal'>) => Promise<AISendResult>, ctx: EdJobContext) => Promise<AISendResult>) {
+  const job = Ed.jobs.start({
+    name: 'gptel', owner: b, kind: 'ai', quiet: true, placeholder: position ? { buffer: b, position } : undefined,
+  }, ctx => {
+    const ctl = new AbortController();
+    ctx.onCancel(() => ctl.abort());
+    let backend = req.backend || String(L.get('gptel-backend')), size = 0;
+    ctx.progress({ message: `${backend}: thinking` });
+    return work(opts => send(req, {
+      signal: ctl.signal,
+      onStart(be, model) {
+        ctx.throwIfCancelled();
+        backend = be.name; size = 0;
+        ctx.progress({ message: `${backend}: thinking` });
+        opts.onStart?.(be, model);
+      },
+      onText(text) {
+        if (ctx.cancelled || !alive(b)) return;
+        const delta = text.slice(size);
+        size = text.length;
+        if (delta) ctx.write(delta);
+        ctx.progress({ message: `${backend}: writing` });
+        opts.onText(text);
+        Ed.scheduleRender();
+      },
+    }), ctx);
+  });
+  void job.promise.then(release, e => { release(); if (alive(b)) fail(e, job.state === 'cancelled'); });
 }
 const alive = (b: EdBuffer) => E.buffers.includes(b);
 /* A growing answer region [s, e) that follows the user's other edits through a temp marker. SET edits
@@ -709,8 +722,9 @@ function region(b: EdBuffer, s: number, e?: number) {
     release() { b.temps.delete(start); b.temps.delete(end); },
   };
 }
-function fail(e: unknown, b?: EdBuffer) {
-  if (e instanceof AIError) { if (e.code === 'cancelled') Ed.message('gptel: aborted'); else Ed.message('gptel: ' + e.message); }
+function fail(e: unknown, wasCancelled: boolean) {
+  if (wasCancelled || e instanceof AIError && e.code === 'cancelled') Ed.message('gptel: aborted');
+  else if (e instanceof AIError) Ed.message('gptel: ' + e.message);
   else Ed.reportError(e);
 }
 function describe(res: AISendResult) {
@@ -720,7 +734,7 @@ function describe(res: AISendResult) {
   return `gptel: ${name} answered${note}`;
 }
 /* Every send edits B: a read-only buffer is refused before the request goes out, as Emacs refuses the edit. */
-const busy = (b: EdBuffer) => { ensureLook(); if (active.has(b)) signal('user-error', 'gptel: a request is already running in this buffer (C-c C-k aborts it)'); Ed.checkRO(b); };
+const busy = (b: EdBuffer) => { if (runningAnswers().some(job => job.owner === b)) signal('user-error', 'gptel: a request is already running in this buffer (C-c C-k aborts it)'); Ed.checkRO(b); };
 function sendChat(b: EdBuffer) {
   busy(b);
   const upto = eol(b.rope, b.pt);
@@ -730,17 +744,15 @@ function sendChat(b: EdBuffer) {
   const sys = systemFor(preset);
   const messages: AIMessage[] = sys ? [{ role: 'system', content: sys }, ...turns] : turns;
   const req = buildRequest(preset, messages);
-  const ctl = new AbortController();
-  const st = { ctl, backend: req.backend || String(L.get('gptel-backend')), phase: 'thinking' };
-  active.set(b, st);
   let reg: AIRegion | null = null, last = '';
-  const run = async () => {
+  startAnswer(b, req, () => reg?.e ?? b.rope.length, () => reg?.release(), async (stream, ctx) => {
+    const keepPartial = (text: string) => { if (alive(b) && reg && text) reg.set(orgSafe(text, true)); };
+    ctx.onCancel(() => keepPartial(last));
     try {
-      const res = await send(req, {
-        signal: ctl.signal,
+      const res = await stream({
         onStart(be, model) {
-          st.backend = be.name; st.phase = 'thinking'; last = '';
-          if (!alive(b)) { ctl.abort(); return; }
+          last = '';
+          if (!alive(b)) return;
           const heading = `** ${labelFor(be, model)}\n`;
           if (!reg) {
             const len = b.rope.length, tail = len ? b.rope.slice(Math.max(0, len - 2)) : '\n\n';
@@ -750,22 +762,23 @@ function sendChat(b: EdBuffer) {
             const pt = b.pt; b.pt = len; Ed.insertText(b, pad + heading); b.pt = pt;
             reg = region(b, b.rope.length);
           } else { const ls = bol(b.rope, Math.max(0, reg.s - 1)); Ed.replaceText(b, ls, reg.e, heading); reg.reset(ls + heading.length); }
-          scheduleRender();
+          Ed.scheduleRender();
         },
         onText(text) {
-          if (!alive(b)) { ctl.abort(); return; }
-          st.phase = 'writing'; last = text; reg!.set(orgSafe(text)); scheduleRender();
+          last = text; reg!.set(orgSafe(text));
         },
       });
-      if (!alive(b)) return;
-      reg!.set(orgSafe(res.text, true) || (res.rounds ? `[no answer: stopped after ${res.rounds} tool rounds]` : ''));
-      resume.set(b, describe(res)); feedAtTopLevel('gptel-resume');
+      ctx.throwIfCancelled();
+      if (alive(b)) {
+        reg!.set(orgSafe(res.text, true) || (res.rounds ? `[no answer: stopped after ${res.rounds} tool rounds]` : ''));
+        resume.set(b, describe(res)); feedAtTopLevel('gptel-resume');
+      }
+      return res;
     } catch (e) {
-      if (alive(b) && reg && e instanceof AIError && (e.text ? reg.e === reg.s : last)) reg.set(orgSafe(e.text || last, true));
-      fail(e, b);
-    } finally { active.delete(b); if (reg) reg.release(); scheduleRender(); }
-  };
-  run();
+      if (!ctx.cancelled && e instanceof AIError) keepPartial(e.text && reg?.e === reg?.s ? e.text : last);
+      throw e;
+    }
+  });
 }
 /* After an answer: a fresh "* " heading at the end, point there in insert state, the file saved. */
 const resume = new Map<EdBuffer, string>();
@@ -806,21 +819,18 @@ function sendOneShot(b: EdBuffer) {
   const preset = presetNamed(String(L.get('gptel-preset')));
   const sys = preset.system || '';
   const req = buildRequest(preset, sys ? [{ role: 'system', content: sys }, { role: 'user', content: prompt }] : [{ role: 'user', content: prompt }], { tools: [] });
-  const ctl = new AbortController();
-  const st = { ctl, backend: req.backend || String(L.get('gptel-backend')), phase: 'thinking' };
-  active.set(b, st);
   const reg = region(b, at);
   const prefix = at > 0 && b.rope.at(at - 1) !== '\n' ? '\n' : '';
   const suffix = at < b.rope.length && b.rope.at(at) !== '\n' ? '\n' : ''; // the rest of the line goes below the answer
-  (async () => {
-    try {
-      const res = await send(req, { signal: ctl.signal, onStart(be) { st.backend = be.name; st.phase = 'thinking'; if (alive(b)) reg.set(''); }, onText(text) { if (!alive(b)) { ctl.abort(); return; } st.phase = 'writing'; reg.set(prefix + text + suffix); scheduleRender(); } });
-      if (!alive(b)) return;
+  startAnswer(b, req, () => reg.e - Math.min(suffix.length, reg.e - reg.s), reg.release, async (stream, ctx) => {
+    const res = await stream({ onStart() { if (alive(b)) reg.set(''); }, onText(text) { reg.set(prefix + text + suffix); } });
+    ctx.throwIfCancelled();
+    if (alive(b)) {
       reg.set(prefix + res.text + suffix); b.pt = reg.e - suffix.length;
       Ed.message(describe(res));
-    } catch (e) { fail(e, b); }
-    finally { active.delete(b); reg.release(); scheduleRender(); }
-  })();
+    }
+    return res;
+  });
 }
 let rewrite: AIRewrite | null = null;
 function sendRewrite(b: EdBuffer, s: number, e: number, instruction: string) {
@@ -830,22 +840,19 @@ function sendRewrite(b: EdBuffer, s: number, e: number, instruction: string) {
   const req = buildRequest(preset, [
     { role: 'system', content: 'You rewrite text. Reply with only the rewritten text: no commentary, no quotes, no code fence.' },
     { role: 'user', content: `Instruction: ${instruction}\n\nText:\n${text}` }], { tools: [] });
-  const ctl = new AbortController();
-  const st = { ctl, backend: req.backend || String(L.get('gptel-backend')), phase: 'thinking' };
-  active.set(b, st);
   const reg = region(b, s, e); // markers only: the region text stays until confirmed
-  (async () => {
-    try {
-      const res = await send(req, { signal: ctl.signal, onStart(be) { st.backend = be.name; }, onText() { st.phase = 'writing'; scheduleRender(); } });
-      if (!alive(b)) return;
+  startAnswer(b, req, null, reg.release, async (stream, ctx) => {
+    const res = await stream({ onText() {} });
+    ctx.throwIfCancelled();
+    if (alive(b)) {
       /* The region's own trailing whitespace stays (a linewise selection ends with its newline). */
       const tail = /\s*$/.exec(text)![0];
       rewrite = { b, s: reg.s, e: reg.e, text: res.text.replace(/\s+$/, '') + tail, tail: tail.length };
       Ed.message(describe(res));
       feedAtTopLevel('gptel-rewrite-apply');
-    } catch (e) { fail(e, b); }
-    finally { active.delete(b); reg.release(); scheduleRender(); }
-  })();
+    }
+    return res;
+  });
 }
 CMD('gptel-rewrite-apply', async () => {
   const r = rewrite; rewrite = null;
@@ -866,9 +873,9 @@ CMD('gptel-send', '', '', 'Send the chat up to point (in a gptel buffer) or the 
   return false;
 });
 CMD('gptel-abort', '', '', 'Abort the gptel request running in this buffer (or any running request).', () => {
-  const st = active.get(cur()) || [...active.values()][0];
-  if (!st) { Ed.message('gptel: nothing to abort'); return false; }
-  st.ctl.abort(); return false;
+  const jobs = runningAnswers(), job = jobs.find(x => x.owner === cur()) || jobs[0];
+  if (!job) { Ed.message('gptel: nothing to abort'); return false; }
+  job.cancel(); return false;
 });
 CMD('gptel', '', '', 'Open the *gptel* chat buffer (an Org buffer that is not file-backed).', () => {
   const b = Ed.getBufferCreate('*gptel*');
@@ -907,7 +914,7 @@ const describeBackend = (n: string) => { const b = backends[n]; return b ? `${b.
 CMD('gptel-backend-select', async () => [await Ed.readMini('Backend: ', '', () => Object.keys(backends), { require: true, kind: 'gptel-backend', annotate: describeBackend })], 'NAME', 'Use backend NAME for gptel requests.', ([n]: SchemeValue[]) => {
   if (!backends[str(n)]) signal('user-error', `No gptel backend named ${n}`);
   L.set('gptel-backend', n); L.set('gptel-model', false);
-  Promise.resolve(backends[n as string].available()).then(ok => Ed.message(ok === true ? `gptel backend: ${n}` : `gptel backend: ${n} (${ok})`)).then(scheduleRender);
+  Promise.resolve(backends[n as string].available()).then(ok => Ed.message(ok === true ? `gptel backend: ${n}` : `gptel backend: ${n} (${ok})`)).then(Ed.scheduleRender);
   return false;
 });
 CMD('gptel-model-select', async () => {
@@ -1014,5 +1021,5 @@ D('gptel-backends', '', 'Names of the defined backends.', () => listOf(Object.ke
 D('gptel-presets', '', 'Names of the defined presets.', () => listOf(Object.keys(presets)));
 D('gptel-chat-buffer?', '&optional BUFFER', '#t when BUFFER is a gptel chat buffer.', ([b]: SchemeValue[]) => isChat(b === undefined ? cur() : Ed.toBuffer(b)));
 
-globalThis.EdAI = { backends, presets, tools: TOOLS, AIError, send, buildRequest, parseChat, isChat, mcpManifest, getKey, setKey, keyOf, migrateKeys, grepFiles, memoryText, remember, active, makeClaude, makeOpenAI, makeAnthropic, makeMcp, SANDBOX };
+globalThis.EdAI = { backends, presets, tools: TOOLS, AIError, send, buildRequest, parseChat, isChat, mcpManifest, getKey, setKey, keyOf, migrateKeys, grepFiles, memoryText, remember, makeClaude, makeOpenAI, makeAnthropic, makeMcp, SANDBOX };
 })();

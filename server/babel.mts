@@ -1,3 +1,4 @@
+/// <reference path="../src/jobs.d.ts" />
 // Babel: the block engine of notes (hypernotes H1, docs/HYPERNOTES.md; spec R10.8, R14.15, the R4.15
 // amendment). One engine reads two syntaxes: Org's `#+begin_src lang :k v` with `#+name:` and `#+RESULTS:`,
 // and markdown fences ```` ```lang {#id k=v} ```` with ```` ```result {of=id} ````. This module is the reader
@@ -5,8 +6,8 @@
 // header arguments into each block, expands noweb references, formats results and tangles. scm/babel.scm is
 // the engine proper: which executor runs a block, the note environments, where a result goes, the commands.
 //
-// Primitives (server only, R4.49): %babel-blocks, %babel-data, %babel-result-text, %babel-tangle-files,
-// %babel-write-file (blocking), %babel-note-buffer, %babel-expand-home. Nothing here evaluates anything: a block
+// Primitives (server only, R4.49): %babel-blocks, %babel-data, %babel-result-text, %babel-tangle
+// (blocking), %babel-note-buffer, %babel-expand-home. Nothing here evaluates anything: a block
 // runs only when a command of babel.scm runs it (R14.15).
 import path from 'node:path';
 import { ProtoError } from './proto.mts';
@@ -370,6 +371,13 @@ export function tangleFiles(parsed: Parsed, base: string): [string, string][] {
   return [...files].map(([p, parts]) => [p, parts.join('\n\n').replace(/\n*$/, '\n')]);
 }
 
+interface TangleArgs { text: string; syntax: Syntax; base: string }
+type TanglePlan = { files: [string, string][] } | { error: string };
+export function babelTanglePlan({ text, syntax, base }: TangleArgs): TanglePlan {
+  try { return { files: tangleFiles(parse(text, syntax), base) }; }
+  catch (e) { if (e instanceof BabelError) return { error: e.message }; throw e; }
+}
+
 /* ---------- Scheme ---------- */
 function blockToScheme(S: Scheme, parsed: Parsed, b: Block): SchemeValue {
   const pair = (k: string, v: SchemeValue) => S.cons(S.intern(k), v);
@@ -392,7 +400,7 @@ export async function install(srv: Server): Promise<void> {
   const { L } = srv, S = L.S;
   const D = (nm: string, args: string, doc: string, fn: (args: SchemeValue[]) => SchemeValue, gen?: (args: SchemeValue[]) => SchemeGen) => { const f = L.D(nm, args, doc, fn); f.where = 'server'; if (gen) f.gen = gen; return f; };
   const syntaxArg = (x: SchemeValue, who: string): Syntax => { const s = x instanceof S.Sym ? x.name : x; if (s !== 'org' && s !== 'markdown') throw new S.SchemeError('wrong-type-argument', `${who}: syntax must be org or markdown`, [x]); return s; };
-  const wrap = <T,>(who: string, f: () => T): T => { try { return f(); } catch (e) { if (e instanceof BabelError) throw new S.SchemeError('user-error', `${who}: ${e.message}`, []); throw e; } };
+  const jobs: EdJobs = srv.Ed.jobs;
 
   D('%babel-blocks', 'text syntax', 'The source, data and table blocks of TEXT, a note in SYNTAX (org or markdown), as alists with their results (babel.scm).', ([text, syn]) => {
     const parsed = parse(S.str(text, '%babel-blocks'), syntaxArg(syn, '%babel-blocks'));
@@ -404,26 +412,57 @@ export async function install(srv: Server): Promise<void> {
     const p = typeof payload === 'string' ? payload : S.arr(payload).map((r: SchemeValue) => S.arr(r).map((c: SchemeValue) => (typeof c === 'string' ? c : S.display(c))));
     return resultText(syntaxArg(syn, '%babel-result-text'), id === false || id === undefined ? null : S.str(id, '%babel-result-text'), p, S.truthy(error));
   });
-  D('%babel-tangle-files', 'text syntax base', 'The files the blocks of TEXT tangle to, as (path . text) with paths as the blocks write them; BASE names :tangle yes.', ([text, syn, base]) => wrap('babel-tangle', () => {
-    const parsed = parse(S.str(text, '%babel-tangle-files'), syntaxArg(syn, '%babel-tangle-files'));
-    return S.listOf(tangleFiles(parsed, S.str(base, '%babel-tangle-files')).map(([p, t]) => S.cons(p, t)));
-  }));
   D('%babel-expand-home', 'path', 'PATH with a leading ~/ (or a lone ~) made the home directory of the user edwind runs as.', ([p]) => expandHome(S.str(p, '%babel-expand-home')));
   /* The shared buffer of a note (an id as wb and the board name it: notes-relative, ~/… or absolute), for
      babel-run; the file is opened when no buffer has it. */
   D('%babel-note-buffer', 'file', 'The shared buffer of FILE (a notes-relative, ~/ or absolute path), opened when needed.', ([file]) => sbufOf(S.str(file, '%babel-note-buffer'), false).ed);
-  D('%babel-write-file', 'file text [note]', 'Make FILE (absolute) hold TEXT through its shared buffer, then save it (babel-tangle): the authority\'s write rules apply. FILE may not be NOTE, the note that tangles.', () => {
-    throw new S.SchemeError('cannot-block', '%babel-write-file: cannot wait here', []);
-  }, function* ([file, text, note]) {
-    const f = S.str(file, '%babel-write-file'), t = S.str(text, '%babel-write-file');
-    if (!path.isAbsolute(f)) throw new S.SchemeError('error', `%babel-write-file: ${f} is not an absolute path`, []);
-    const self = typeof note === 'string' ? (() => { try { return sbufOf(note, false); } catch (e) { return null; } })() : null;
-    const sb = sbufOf(f, true);
-    if (sb === self) throw new S.SchemeError('file-error', `${f}: a note cannot tangle onto itself`, []);
-    const cur = srv.threads && srv.threads.current;
-    const by: By = cur ? cur.by : { kind: 'server', thread: 'babel-tangle' };
-    yield new S.Block((async () => { await srv.buffers.replaceText(sb, t, by); if (sb.modified) await srv.buffers.save(sb); })(), `tangling ${sb.id}`);
-    return sb.id;
+  D('%babel-tangle', 'text syntax base directory note', 'Tangle TEXT relative to NOTE through the shared buffers, as one tracked job. Return the files written.', () => {
+    throw new S.SchemeError('cannot-block', '%babel-tangle: cannot wait here', []);
+  }, function* ([text, syn, base, dir, note]) {
+    const args: TangleArgs = { text: S.str(text, '%babel-tangle'), syntax: syntaxArg(syn, '%babel-tangle'), base: S.str(base, '%babel-tangle') };
+    const directory = dir === false ? null : S.str(dir, '%babel-tangle'), source = S.str(note, '%babel-tangle');
+    const cur = srv.threads?.current, by: By = cur ? cur.by : { kind: 'server', thread: 'babel-tangle' };
+    const owner = srv.Ed.E.current;
+    const job = jobs.start({ name: 'Babel tangle', owner, revision: owner?.ver, kind: 'tangle', foreground: true }, async ctx => {
+      ctx.progress({ message: 'Reading source blocks' });
+      const { EdPool } = globalThis as typeof globalThis & {
+        EdPool: { run<T>(name: string, args: unknown, opts: { fallback: 'local' }): Promise<T> & { cancel(o: { hard: boolean }): void } };
+      };
+      const plan = EdPool.run<TanglePlan>('babel-tangle-plan', args, { fallback: 'local' });
+      let writing: Promise<void> | undefined;
+      ctx.onCancel(() => { plan.cancel({ hard: true }); return writing; });
+      const result = await plan;
+      ctx.throwIfCancelled();
+      if ('error' in result) throw new S.SchemeError('user-error', `babel-tangle: ${result.error}`, []);
+      const { files } = result;
+      if (!files.length) throw new S.SchemeError('user-error', 'No block of this note has tangle=', []);
+      const self = (() => { try { return sbufOf(source, false); } catch (e) { return null; } })();
+      const ids: string[] = [];
+      for (const [p, t] of files) {
+        ctx.throwIfCancelled();
+        let f: string;
+        if (path.isAbsolute(p)) f = p;
+        else if (p === '~' || p.startsWith('~/')) f = expandHome(p);
+        else if (directory) f = `${directory}/${p}`;
+        else throw new S.SchemeError('user-error', `${p} is relative, and this buffer visits no file`, []);
+        if (!path.isAbsolute(f)) throw new S.SchemeError('error', `%babel-tangle: ${f} is not an absolute path`, []);
+        const sb = sbufOf(f, true);
+        if (sb === self) throw new S.SchemeError('file-error', `${f}: a note cannot tangle onto itself`, []);
+        ctx.setPlaceholder({ buffer: sb.ed, position: () => 0 });
+        ctx.progress({ count: ids.length, total: files.length, message: `Writing ${sb.id}` });
+        // Once a file is replaced, finish saving it; cancellation stops before opening the next file.
+        writing = (async () => { await srv.buffers.replaceText(sb, t, by); if (sb.modified) await srv.buffers.save(sb); })();
+        await writing;
+        ctx.setPlaceholder();
+        writing = undefined;
+        ids.push(sb.id);
+        ctx.write(`${sb.id}\n`);
+      }
+      ctx.progress({ count: ids.length, total: files.length });
+      return ids;
+    });
+    const ids: string[] = yield new S.Block(job.promise, 'tangling source blocks');
+    return S.listOf(ids);
   });
 
   /* An id for FILE as the buffers know it; an absolute path inside notesDir becomes notes-relative, so a new

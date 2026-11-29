@@ -16,8 +16,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { jsonToScheme } from './threads.mts';
-import type { Server, Lisp, SchemeValue } from './main.mts';
+import { Aborted, jsonToScheme } from './threads.mts';
+import type { Server, Lisp, EdBuffer, SchemeValue } from './main.mts';
 import type { Backend, Models, PiAssistant } from './models.mts';
 import type { SchemeGen, Thread } from './threads.mts';
 
@@ -65,6 +65,7 @@ export const SESSION_DIR = 'pi';
 export class Session {
   declare name: string; declare backend: Backend; declare model: string | null; declare tier: string;
   declare system: string; declare agent: PiAgent | null; declare thread: Thread | null; declare queue: Queue<Job> | null;
+  job: EdJob<SchemeValue> | null = null;
   declare messages: unknown[];
   constructor(name: string, backend: Backend, tier: string, model: string | null, system: string, messages: unknown[]) {
     this.name = name; this.backend = backend; this.tier = tier; this.model = model; this.system = system;
@@ -120,23 +121,29 @@ export class Agents {
   }
   /* Run PROMPT in session S: the agent loop on pi-agent-core, its effects on a new Scheme thread that calls
      ON-EVENT (kind alist) for text, tool-start, tool-end, confirm (answers #t or #f), done and error. */
-  run(s: Session, prompt: string, onEvent: SchemeValue): Thread {
+  run(s: Session, prompt: string, onEvent: SchemeValue, owner: EdBuffer | null): Thread {
     const S = this.S, self = this;
     if (s.running) throw new S.SchemeError('user-error', `pi: session ${s.name} is running (pi-steer adds to it, pi-abort stops it)`, []);
     const b = this.models.requireUsable(s.backend, 'pi');
     const { model, tier } = b.resolve(s.tier, s.model);
     const q = new Queue<Job>();
+    const handler = S.proc(onEvent, 'pi');
+    const sym = (n: string) => S.intern(n);
+    const cancelled = () => new S.SchemeError('cancelled', 'pi: aborted', []);
+    let job: EdJob<SchemeValue>, context: EdJobContext | undefined, failure: { error: unknown } | null = null;
     s.queue = q;
     const tools = [...this.tools.values()];
     const ev = (name: string, data: Record<string, unknown>) => q.push({ kind: 'event', name, data });
     const piModel = this.models.modelOf(b, { model, tier, messages: [], tools: [], caller: 'pi' });
     const start = loadAgent().then(Agent => {
+      if (job.state === 'cancelled' || !thread.alive) return null;
       const agent = new Agent({
         initialState: { systemPrompt: s.system, model: piModel, tools: tools.map(t => this.agentTool(t, q)), messages: s.messages },
         streamFn: this.models.agentStream(b, 'pi'),
         beforeToolCall: async (ctx: { toolCall: { id: string; name: string; arguments?: Record<string, unknown> } }) => {
           const t = this.tools.get(ctx.toolCall.name);
           if (!t || !t.confirm) return undefined;
+          if (job.state === 'cancelled' || !thread.alive) return { block: true, reason: 'The run stopped.' };
           const ok = await new Promise<boolean>(resolve => q.push({ kind: 'confirm', tool: t, id: ctx.toolCall.id, args: ctx.toolCall.arguments || {}, resolve }));
           return ok ? undefined : { block: true, reason: 'The user declined this tool call.' };
         },
@@ -149,43 +156,84 @@ export class Agents {
       });
       return agent.prompt(prompt).then(() => agent);
     });
-    start.then(agent => {
+    const modelDone = start.then(agent => {
+      if (!agent || !thread.alive) return;
       s.messages = agent.state.messages;
       const last = s.messages[s.messages.length - 1] as PiAssistant | undefined;
-      q.push({ kind: 'end', error: last && last.role === 'assistant' && last.stopReason === 'error' ? new S.SchemeError('http-error', last.errorMessage || 'the model call failed', []) : last && last.role === 'assistant' && last.stopReason === 'aborted' ? new S.SchemeError('cancelled', 'pi: aborted', []) : null });
+      q.push({ kind: 'end', error: last && last.role === 'assistant' && last.stopReason === 'error' ? new S.SchemeError('http-error', last.errorMessage || 'the model call failed', []) : last && last.role === 'assistant' && last.stopReason === 'aborted' ? cancelled() : null });
     }, e => q.push({ kind: 'end', error: e }));
-    const handler = S.proc(onEvent, 'pi');
-    const sym = (n: string) => S.intern(n);
-    s.thread = this.server.threads.spawn(function* () {
+    const thread = s.thread = this.server.threads.spawn(function* () {
       try {
         for (;;) {
           const job: Job = yield new S.Block(q.next(), `pi ${s.name}`);
           if (job.kind === 'end') {
             try { self.save(s); } catch (e) { self.server.log.warn('pi', { session: s.name, save: (e as Error).message }); }
             const usage = s.messages.filter(m => (m as PiAssistant).role === 'assistant').slice(-1)[0] as PiAssistant | undefined;
-            if (job.error) { yield* S.applyG(handler, [sym('error'), job.error instanceof S.SchemeError ? job.error : new S.SchemeError('error', self.models.messageOf(job.error), [])]); return false; }
+            if (job.error) {
+              const error = job.error instanceof S.SchemeError ? job.error : new S.SchemeError('error', self.models.messageOf(job.error), []);
+              failure = { error }; yield* S.applyG(handler, [sym('error'), error]); return false;
+            }
             yield* S.applyG(handler, [sym('done'), jsonToScheme(S, { model, tier, 'input-tokens': usage?.usage.input || 0, 'output-tokens': usage?.usage.output || 0, messages: s.messages.length })]);
             return true;
           }
-          if (job.kind === 'event') { yield* S.applyG(handler, [sym(job.name), jsonToScheme(S, job.data)]); continue; }
+          if (job.kind === 'event') {
+            if (job.name === 'text') { context?.write(job.data.delta as string); context?.progress({ message: 'Writing' }); }
+            else if (job.name === 'tool-start') context?.progress({ message: `Running ${job.data.name}` });
+            else if (job.name === 'tool-end') context?.progress({ message: 'Thinking' });
+            yield* S.applyG(handler, [sym(job.name), jsonToScheme(S, job.data)]); continue;
+          }
           const args = jsonToScheme(S, job.args);
           if (job.kind === 'confirm') {
             let ok = false;
+            context?.progress({ message: `Waiting for confirmation: ${job.tool.name}` });
             try { ok = (yield* S.applyG(handler, [sym('confirm'), jsonToScheme(S, { name: job.tool.name, id: job.id, args: job.args })])) !== false; }
             finally { job.resolve(ok); }
             continue;
           }
           try { const r = yield* S.applyG(job.tool.proc, [args]); job.resolve({ text: typeof r === 'string' ? r : S.write(r), error: false }); }
-          catch (e) { if (e instanceof S.Unwind) { job.resolve({ text: 'The tool was interrupted.', error: true }); throw e; } job.resolve({ text: `Error: ${self.models.messageOf(e)}`, error: true }); }
+          catch (e) {
+            if (context?.cancelled || e instanceof S.Unwind) { job.resolve({ text: 'The tool was interrupted.', error: true }); throw e; }
+            job.resolve({ text: `Error: ${self.models.messageOf(e)}`, error: true });
+          }
         }
+      } catch (e) {
+        if (!context?.cancelled) throw e;
+        if (owner && self.server.Ed.E.buffers.includes(owner)) yield* S.applyG(handler, [sym('error'), e]);
+        return false;
       } finally {
         if (s.agent) s.agent.abort();
         /* Answer what the agent still waits for, so its loop can end. */
         for (const j of q.items) { if (j.kind === 'tool') j.resolve({ text: 'The session stopped.', error: true }); else if (j.kind === 'confirm') j.resolve(false); }
         s.agent = null; s.queue = null;
       }
-    }, { kind: 'background', name: `pi ${s.name}`, by: { kind: 'agent', agent: `pi:${s.name}` }, debugOnError: false });
-    return s.thread;
+    }, { kind: 'background', name: `pi ${s.name}`, buffer: owner, by: { kind: 'agent', agent: `pi:${s.name}` }, debugOnError: false });
+    const stop = () => {
+      s.agent?.abort();
+      thread.interrupt(cancelled());
+      return Promise.allSettled([thread.done, modelDone]).then(() => {});
+    };
+    const jobs: EdJobs = this.server.Ed.jobs;
+    job = s.job = jobs.start({
+      name: `pi ${s.name}`, owner, kind: 'ai',
+      placeholder: owner ? { buffer: owner, position: () => owner.rope.length } : undefined,
+    }, ctx => {
+      context = ctx;
+      ctx.progress({ message: 'Thinking' });
+      ctx.onCancel(stop);
+      return thread.done.then(value => {
+        if (failure) throw failure.error;
+        return value;
+      }, e => {
+        if (e instanceof Aborted) job.cancel();
+        throw e;
+      });
+    });
+    const release = () => { if (s.job === job) s.job = null; };
+    void job.promise.then(release, () => {
+      if (job.state === 'cancelled' && !context) void stop();
+      release();
+    });
+    return thread;
   }
   install() {
     const { L, S } = this, self = this;
@@ -211,20 +259,24 @@ export class Agents {
       return self.session(str(n, 'pi'), b, opt(t) || 'default', opt(m), typeof sys === 'string' ? sys : '');
     });
     D('pi-session?', 'x', '#t if X is a pi session.', ([x]) => x instanceof Session);
-    D('%pi-run', 'session prompt on-event', 'Run PROMPT in SESSION on a new background thread attributed to the agent pi:<name>; ON-EVENT gets (kind alist) for text, tool-start, tool-end, confirm (its value allows or denies), done and error. Returns the thread.', ([x, p, f]) => self.run(sess(x, '%pi-run'), str(p, '%pi-run'), f));
+    D('%pi-run', 'session prompt on-event', 'Run PROMPT on a tracked background thread attributed to pi:<name>. ON-EVENT gets (kind alist) for text, tools, confirm, done and error. Returns the thread.', ([x, p, f]) => self.run(sess(x, '%pi-run'), str(p, '%pi-run'), f, self.server.Ed.E.current));
     D('%pi-steer', 'session text', 'Give the running SESSION TEXT as a steering message (delivered after its current tool calls), or as a follow-up when it is idle.', ([x, t]) => {
       const s = sess(x, '%pi-steer'), m = { role: 'user', content: str(t, '%pi-steer'), timestamp: Date.now() };
       if (!s.agent) throw new S.SchemeError('user-error', `pi: session ${s.name} is not running`, []);
       s.agent.steer(m); return true;
     });
-    D('%pi-abort', 'session', 'Stop the run of SESSION, if any.', ([x]) => { const s = sess(x, '%pi-abort'); if (s.agent) s.agent.abort(); return !!s.agent; });
+    D('%pi-abort', 'session', 'Stop the run of SESSION, if any.', ([x]) => {
+      const job = sess(x, '%pi-abort').job;
+      if (!job || job.state !== 'running') return false;
+      job.cancel(); return true;
+    });
     D('%pi-running?', 'session', '#t while SESSION runs.', ([x]) => sess(x, '%pi-running?').running);
     D('%pi-set-model', 'session backend [tier model]', 'Switch SESSION to BACKEND (and TIER or MODEL) for its next run; the conversation carries over.', ([x, bx, t, m]) => {
       const s = sess(x, '%pi-set-model'); if (s.running) throw new S.SchemeError('user-error', `pi: session ${s.name} is running`, []);
       s.backend = self.models.backendNamed(bx, 'pi'); s.tier = opt(t) || 'default'; s.model = opt(m); return true;
     });
     D('%pi-session-info', 'session', 'An alist: name backend tier model messages running.', ([x]) => { const s = sess(x, '%pi-session-info'); return jsonToScheme(S, { name: s.name, backend: s.backend.name, tier: s.tier, model: s.model || false, messages: s.messages.length, running: s.running }); });
-    D('%pi-forget', 'session', 'Drop SESSION and its saved conversation.', ([x]) => { const s = sess(x, '%pi-forget'); if (s.running && s.agent) s.agent.abort(); self.sessions.delete(s.name); try { fs.rmSync(self.file(s.name)); } catch (e) { /* none */ } return true; });
+    D('%pi-forget', 'session', 'Drop SESSION and its saved conversation.', ([x]) => { const s = sess(x, '%pi-forget'); s.job?.cancel(); self.sessions.delete(s.name); try { fs.rmSync(self.file(s.name)); } catch (e) { /* none */ } return true; });
     D('%pi-sessions', '', 'The names of the live and saved sessions.', () => {
       const names = new Set(self.sessions.keys());
       try { for (const f of fs.readdirSync(self.dir)) if (f.endsWith('.json')) names.add(f.slice(0, -5)); } catch (e) { /* none yet */ }
@@ -236,7 +288,7 @@ export class Agents {
     L.evalText(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scm', 'pi-tools.scm'), 'utf8'));
     L.evalText('(pi--define-pending-tools!)');
   }
-  shutdown() { for (const s of this.sessions.values()) if (s.agent) s.agent.abort(); }
+  shutdown() { for (const s of this.sessions.values()) s.job?.cancel(); }
 }
 
 export const name = 'agents';

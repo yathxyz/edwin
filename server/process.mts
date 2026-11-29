@@ -17,7 +17,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { sha256 } from './files.mts';
-import { HubError, PTY_INPUT_FRAME, KILL_TIMEOUT_MS, REPLY_TIMEOUT_MS } from './hub.mts';
+import { HubError, PTY_INPUT_FRAME, KILL_TIMEOUT_MS } from './hub.mts';
 import { jsonToScheme } from './threads.mts';
 import type { Server, Log, Lisp, Ed as Edwin, EdBuffer, SchemeValue } from './main.mts';
 import type { Hub, HubMessage, HubRequest, PtyOpenReply, Summary } from './hub.mts';
@@ -35,6 +35,7 @@ export type ProcessStatus = 'starting' | 'run' | 'exit' | 'signal' | 'failed' | 
 export interface SpawnOptions {
   name: string; command: string | null; shell?: string | null; cwd?: string | null; env?: Record<string, string> | null;
   cols: number; rows: number; buffer?: EdBuffer | null; filter?: SchemeValue | null; sentinel?: SchemeValue | null;
+  owner?: EdBuffer | null;
   noquery?: boolean; collect?: boolean; who: string;
 }
 export interface ProcessInit extends Omit<SpawnOptions, 'shell'> { sid: string; argv: string[]; shell: string }
@@ -95,6 +96,10 @@ export class Process {
   declare collect: string | null; declare unseen: number;
   declare queue: QueueItem[]; declare busy: boolean; declare deleted: boolean;
   declare exitPromise: Promise<number | null>; declare resolveExit: (v: number | null) => void;
+  job!: EdJob<number>;
+  jobContext: EdJobContext | null = null;
+  opening: Promise<Process> | null = null;
+  killing: Promise<void> | null = null;
   constructor(o: ProcessInit) {
     this.name = o.name; this.sid = o.sid; this.command = o.command; this.argv = o.argv; this.shell = o.shell; this.cwd = o.cwd || null; this.env = o.env || null;
     this.cols = o.cols; this.rows = o.rows; this.buffer = null; this.mark = null;
@@ -123,8 +128,10 @@ export class Processes {
   declare server: Server; declare log: Log; declare L: Lisp; declare S: Scheme; declare Ed: Edwin; declare E: SchemeValue; // E: Edwin's editor state (src)
   declare byId: Map<string, Process>; declare outWaiters: OutWaiter[];
   declare listTimer: NodeJS.Timeout | null;
+  declare jobs: EdJobs;
   constructor(server: Server) {
     this.server = server; this.log = server.log; this.L = server.L; this.S = server.L.S; this.Ed = server.Ed; this.E = server.Ed.E;
+    this.jobs = this.Ed.jobs;
     this.byId = new Map();                                 // sid -> Process
     this.outWaiters = [];                                  // accept-process-output: {procs, resolve}
     this.listTimer = null;
@@ -137,34 +144,88 @@ export class Processes {
   hubErr(e: unknown, who: string): SchemeValue { return this.hub.toCondition(e, who); }
 
   /* ---------- spawning (R4.43) ---------- */
-  /* Open a hub PTY for O = {name, command (null for an interactive shell), shell, cwd, env, cols, rows,
-     buffer, filter, sentinel, collect, who}; a generator: waits for the hub's reply. */
-  *spawnG(o: SpawnOptions): SchemeGen {
+  /* The spawn acknowledgement and the process lifetime are distinct. Interrupting a Scheme waiter
+     abandons only its wait, including before the hub replies. */
+  start(o: SpawnOptions, timeout: number | null = null) {
     const S = this.S, hub = this.hub;
     if (!hub.up) throw new S.SchemeError('hub-error', `${o.who}: ${hub.unreachable().message}`, []);
     const shell = o.shell || hub.defaultShell();
-    const argv = o.command === null || o.command === undefined ? [shell] : [shell, '-c', o.command];
-    const sid = newSid();
-    const p = new Process({ ...o, sid, argv, shell });
+    const argv = o.command === null ? [shell] : [shell, '-c', o.command];
+    const sid = newSid(), p = new Process({ ...o, sid, argv, shell, buffer: null });
     const spawn: SpawnPty = { argv, shell };
     if (o.cwd) spawn.cwd = o.cwd;
     if (o.env) spawn.env = o.env;
-    this.byId.set(sid, p);                                 // registered first, so an event arriving with the reply finds it
-    this.log.info('process', { event: 'spawn', sid, shell });
-    let reply: PtyOpenReply;
-    try { reply = yield new S.Block(hub.request({ t: 'pty.open', sid, cols: p.cols, rows: p.rows, spawn }), 'the hub'); }
-    catch (e) {
-      this.byId.delete(sid); p.status = 'failed'; p.exited = true; p.resolveExit(null);
-      this.log.info('process', { event: 'refused', sid, code: e.code || null });
-      if (e instanceof HubError && e.code !== 'unavailable' && e.code !== 'timeout') throw new S.SchemeError('process-error', `${o.who}: ${e.message}`, [e.code]);
-      throw this.hubErr(e, o.who);
-    }
-    p.pid = reply.pid === undefined ? null : reply.pid; p.epoch = reply.epoch; p.stream = reply.stream; p.out = reply.out || 0;
-    p.status = 'run'; p.alive = true;
-    if (reply.cwd && !p.cwd) p.cwd = reply.cwd;
-    if (reply.exit) this.finish(p, reply.exit);           // a spawn that died before the reply
-    this.scheduleList();
-    return p;
+    const ready = Promise.withResolvers<Process>();
+    void ready.promise.catch(() => {});
+    p.job = this.jobs.start({ name: `Process ${p.name}`, owner: o.owner ?? o.buffer ?? null, foreground: !!o.collect }, async ctx => {
+      if (o.buffer) p.setBuffer(o.buffer);
+      this.byId.set(sid, p);
+      p.jobContext = ctx;
+      ctx.progress({ message: 'Starting process' });
+      this.log.info('process', { event: 'spawn', sid, shell });
+      p.opening = hub.request({ t: 'pty.open', sid, cols: p.cols, rows: p.rows, spawn }).then(reply => {
+        p.pid = reply.pid === undefined ? null : reply.pid; p.epoch = reply.epoch; p.stream = reply.stream; p.out = reply.out || 0;
+        if (!p.exited) { p.status = 'run'; p.alive = true; }
+        if (reply.cwd && !p.cwd) p.cwd = reply.cwd;
+        if (reply.exit) this.finish(p, reply.exit);
+        this.scheduleList();
+        return p;
+      }, e => {
+        this.byId.delete(sid); p.status = 'failed'; p.exited = true; p.resolveExit(null);
+        p.setBuffer(null);
+        this.log.info('process', { event: 'refused', sid, code: e.code || null });
+        if (e instanceof HubError && e.code !== 'unavailable' && e.code !== 'timeout') throw new S.SchemeError('process-error', `${o.who}: ${e.message}`, [e.code]);
+        throw this.hubErr(e, o.who);
+      });
+      ctx.onCancel(() => this.kill(p).catch(e => { this.log.warn('process', { event: 'cancel', sid, code: e.code || null }); }));
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await p.opening;
+        ctx.throwIfCancelled();
+        ready.resolve(p);
+        ctx.progress({ message: 'Running' });
+        if (timeout !== null) {
+          const expired = Promise.withResolvers<never>();
+          timer = setTimeout(() => expired.reject(new S.SchemeError('timeout', `${o.who}: the command did not finish in ${timeout} s`, [p])), timeout * 1000);
+          timer.unref();
+          await Promise.race([p.exitPromise, expired.promise]);
+        } else await p.exitPromise;
+        ctx.throwIfCancelled();
+        const status = this.exitStatusOf(p);
+        if (!o.collect && (status !== 0 || p.exitReason !== 'exited')) {
+          throw new S.SchemeError('process-error', exitEvent(p.exitCode, p.exitSignal, p.exitReason).trim(), [p]);
+        }
+        return status;
+      } finally {
+        clearTimeout(timer);
+        p.jobContext = null;
+        if (o.collect) {
+          try { await this.kill(p); }
+          catch (e) { this.byId.delete(sid); p.deleted = true; }
+        }
+      }
+    });
+    void p.job.promise.catch(ready.reject);
+    return { p, ready: ready.promise };
+  }
+
+  *spawnG(o: SpawnOptions): SchemeGen {
+    return yield new this.S.Block(this.start(o).ready, 'the hub');
+  }
+
+  kill(p: Process): Promise<void> {
+    if (p.killing) return p.killing;
+    p.killing = (async () => {
+      try { await p.opening; } catch (e) { return; }
+      if (p.deleted) return;
+      try { await this.hub.request({ t: 'pty.kill', sid: p.sid, forget: true }, KILL_TIMEOUT_MS); }
+      catch (e) { if (!(e instanceof HubError && e.code === 'not_found')) throw e; }
+      this.byId.delete(p.sid); p.deleted = true;
+      if (!p.exited) this.finish(p, { code: null, signal: null, reason: 'killed' });
+      p.status = 'deleted'; this.scheduleList();
+    })();
+    void p.killing.catch(() => { p.killing = null; });
+    return p.killing;
   }
 
   /* ---------- hub events ---------- */
@@ -176,6 +237,7 @@ export class Processes {
   deliver(p: Process, d: string | undefined): void {
     if (typeof d !== 'string' || !d) return;
     if (p.collect !== null) p.collect += d;
+    p.jobContext?.write(stripAnsi(d));
     if (p.filter) this.enqueue(p, 'out', function* (self: Processes): SchemeGen { yield* self.S.applyG(p.filter, [p, d]); });
     else if (p.buffer) this.enqueue(p, 'out', function* (self: Processes): SchemeGen { self.insertAtMark(p, d); });
     else this.wakeOut(p);
@@ -198,8 +260,11 @@ export class Processes {
   }
   /* The hub came back: re-attach to every live process, resuming its stream where we left it. */
   onUp(): void {
-    const S = this.S;
     for (const p of this.byId.values()) {
+      if (p.job.state === 'cancelled') {
+        void this.kill(p).catch(e => { this.log.warn('process', { event: 'cancel', sid: p.sid, code: e.code || null }); });
+        continue;
+      }
       if (!p.alive || p.exited) continue;
       const req: HubRequest & { t: 'pty.open'; resume?: { stream: number; out: number } } = { t: 'pty.open', sid: p.sid, cols: p.cols, rows: p.rows };
       if (p.stream !== null) req.resume = { stream: p.stream, out: p.out };
@@ -401,21 +466,10 @@ export async function install(server: Server): Promise<void> {
     requireHub(who);
     const shell = so.shell || hub.defaultShell();
     const cmd = POSIX_SHELLS.includes(shell) ? TERM_PREFIX + command : command;
-    const p: Process = yield* P.spawnG({ ...so, shell, name: 'call-process', command: cmd, buffer: null, filter: null, sentinel: null, collect: true });
     const timeout = absent(o.timeout) ? null : secs(o.timeout, who);
-    let r: Promise<{ ok?: boolean; v?: number | null; timeout?: boolean }> = p.exitPromise.then(v => ({ ok: true, v }));
-    if (timeout !== null) r = Promise.race([r, sleep(timeout * 1000).then(() => ({ timeout: true }))]);
-    const got = yield new S.Block(r, `process ${p.sid}`);
-    if (got.timeout) {
-      P.byId.delete(p.sid); p.deleted = true;
-      hub.request({ t: 'pty.kill', sid: p.sid, forget: true }, KILL_TIMEOUT_MS).catch(() => {});
-      throw new S.SchemeError('timeout', `${who}: the command did not finish in ${timeout} s`, [p]);
-    }
-    const out = stripAnsi(p.collect || '');
-    /* The session is a corpse now: forget it so call-process leaves nothing in the hub's list. */
-    P.byId.delete(p.sid); p.deleted = true;
-    if (hub.up) hub.request({ t: 'pty.kill', sid: p.sid, forget: true }, KILL_TIMEOUT_MS).catch(() => {});
-    return S.cons(P.exitStatusOf(p), out);
+    const { p } = P.start({ ...so, shell, name: 'call-process', command: cmd, owner: E.current, collect: true }, timeout);
+    const status = yield new S.Block(p.job.promise, `process ${p.sid}`);
+    return S.cons(status, stripAnsi(p.collect || ''));
   });
   D('process?', 'x', '#t if X is a process.', ([x]) => x instanceof Process);
   L.alias('processp', 'process?');
@@ -456,9 +510,9 @@ export async function install(server: Server): Promise<void> {
   const killG = (who: string) => function* ([p]: SchemeValue[]): SchemeGen {
     const q = proc(p, who);
     if (q.deleted) return q;
-    try { yield new S.Block(hub.request({ t: 'pty.kill', sid: q.sid, forget: true }, KILL_TIMEOUT_MS), `pty.kill ${q.sid}`); }
-    catch (e) { if (!(e instanceof HubError && e.code === 'not_found')) throw P.hubErr(e, who); }
-    P.byId.delete(q.sid); q.deleted = true; if (!q.exited) P.finish(q, { code: null, signal: null, reason: 'killed' }); q.status = 'deleted'; P.scheduleList();
+    q.job.cancel();
+    try { yield new S.Block(P.kill(q), `pty.kill ${q.sid}`); }
+    catch (e) { if (e instanceof HubError) throw P.hubErr(e, who); throw e; }
     return q;
   };
   blocking('kill-process', 'process', 'End PROCESS with pty.kill; the hub forgets its session (R4.43).', killG('kill-process'));
