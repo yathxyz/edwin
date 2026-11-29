@@ -445,6 +445,24 @@ for (const action of ['toggle', 'undo']) {
   });
 }
 
+test('a paused Scheme call shows each frame’s own locals', async () => {
+  const b = await show('debug-frames.scm', 'scheme-mode', [
+    '(define (debug-leaf y) (break) (+ y 1))',
+    '(define (debug-parent x) (+ 10 (debug-leaf (* x 2))))',
+    '(debug-parent 5)',
+  ].join('\n'));
+  await keys('SPC m e d');
+  b.pt = Ed.lineStartB(b, 2); await keys('SPC m e d');
+  b.pt = Ed.lineStartB(b, 3); await keys('SPC m e d');
+  try {
+    assert.match(E.current.text, /1:  \(debug-leaf y=10\).*\n  2:  \(debug-parent x=5\)/);
+    await keys('j RET'); assert.equal(E.echo, 'y = 10');
+    await keys('j RET'); assert.equal(E.echo, 'x = 5');
+  } finally {
+    await keys('q'); await nextDraw();
+  }
+});
+
 test('appending and reinstalling owner folds in one task draws only the folded result', async () => {
   const b = await show('*streaming transcript*', 'fundamental-mode', 'call\nout\n');
   const first = { s: 4, e: 8 }, both = [first, { s: 13, e: 17 }];

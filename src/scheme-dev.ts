@@ -93,8 +93,9 @@ interface DebugView { error?: string; frames: SchemeFrame[]; pause?: SchemeStepP
 function isProcedure(value: SchemeValue): value is SchemeProcedure { return typeof value === 'function'; }
 let debugView: DebugView | null = null;
 function frameEnv(index: number) {
-  if (index === 0 && debugView?.pause) return debugView.pause.environment;
-  const f = debugView?.frames[index], p = f?.proc;
+  const d = debugView;
+  if (index === 0 && d?.pause) return d.pause.environment;
+  const f = d?.frames[index - (d.pause ? 1 : 0)], p = f?.proc;
   return f?.frame && isProcedure(p) && p.scope ? new S.Environment(p.scope, f.frame) : null;
 }
 function locals(env: SchemeEnvironment | null) {
@@ -456,15 +457,16 @@ D('%apropos-text', 'PATTERN', 'List names and documentation matching PATTERN.', 
 });
 
 const symChar = /[^\s()[\]{}";'`,]/;
-function callAtPoint(b: EdBuffer) {
+function callAtPoint(b: EdBuffer, includeOpening = false) {
   const r = b.rope, cls = Ed.lexOf(b)!;
-  const open = Ed.upList(r, cls, b.pt);
+  const onOpening = includeOpening && cls[b.pt] === Ed.C.PAR && r.charCodeAt(b.pt) === 40;
+  const open = onOpening ? b.pt : Ed.upList(r, cls, b.pt);
   if (open === null) return null;
   let start = open + 1;
   while (/\s/.test(r.charAt(start))) ++start;
   let end = start;
   while (r.charAt(end) && symChar.test(r.charAt(end))) ++end;
-  return start < end && end <= b.pt ? r.slice(start, end) : null;
+  return start < end && (onOpening || end <= b.pt) ? r.slice(start, end) : null;
 }
 function nameAtPoint(b: EdBuffer) {
   const r = b.rope;
@@ -472,7 +474,7 @@ function nameAtPoint(b: EdBuffer) {
   while (start > 0 && symChar.test(r.charAt(start - 1))) --start;
   while (r.charAt(end) && symChar.test(r.charAt(end))) ++end;
   const name = r.slice(start, end);
-  return typeof L.get(name) === 'function' || S.macros.has(name) ? name : callAtPoint(b) || name;
+  return typeof L.get(name) === 'function' || S.macros.has(name) ? name : callAtPoint(b, true) || name;
 }
 interface Documentation { args?: string; doc?: string; file?: string | null; line?: number | null; col?: number | null }
 async function remoteDoc(name: string) {
