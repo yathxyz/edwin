@@ -41,6 +41,8 @@ are controlled by the terminal.
 - `M-x image-remove` removes previews on the current line, or all of this buffer's previews with a prefix.
   Previews follow the text, appear in every split showing that buffer, and stay in the requesting frame.
   They don't modify the buffer or travel through edwind.
+  In a daemon client, run these commands with `M-x`, or evaluate the Scheme forms with
+  `M-x eval-in-frame`; `M-:` evaluates on the daemon, not in the window.
 - Paths are local to the client, relative to the document when it has a file name. In the browser, first
   run `M-x inline-image-grant-file` to select a file or `M-x inline-image-grant-directory` to grant the
   document's directory (where the browser supports a directory picker). Grants last until the page
