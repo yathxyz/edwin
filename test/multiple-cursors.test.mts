@@ -105,6 +105,15 @@ test('Emacs kills and yanks each cursor’s own text, and undo restores active m
   assert.deepEqual(cursors(), selections);
 });
 
+test('M-x prompts once and runs the selected edit at each cursor', async () => {
+  show('abc\ndef\n', 2);
+  ed.eval('(evil-emacs-state) (add-cursor 6)');
+  await ed.keys('M-x d e l e t e - c h a r RET');
+  assert.equal(ed.text(), 'ac\ndf\n');
+  await ed.keys('C-/');
+  assert.equal(ed.text(), 'abc\ndef\n');
+});
+
 test('Vim operators use each cursor’s local motion and text object; dot repeats once at each', async () => {
   show('red green blue\ncyan white black\n');
   ed.eval('(add-cursor 16)');

@@ -529,7 +529,8 @@ CMD('execute-extended-command', async () => {
   E.keepPrefix = true;
   E.thisCommand = s; E.thisKeys = '';
   E.echo = '';
-  await Ed.callInteractively(s);
+  const invoke = () => Ed.callInteractively(s);
+  await (globalThis.EdCursors?.run(s, cur(), invoke) ?? invoke());
   const keys = Ed.whereIs(s);
   if (keys.length && !E.echo) Ed.message(`You can run the command ‘${name}’ with ${keys[0]}`);
   E.keepPrefix = false;
