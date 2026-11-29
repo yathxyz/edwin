@@ -1421,13 +1421,13 @@ for (const name of ['save-buffer', 'write-file']) {
   const f = L.toFn(intern(name));
   const g: SchemeProcedure = CMD(name, f.interactive as string, f.params as string, f.doc as string, (args: SchemeValue[]) => {
     const b = cur(), r = f(args);
-    const finish = (value: SchemeValue) => {
+    const finish = () => {
       const prev = E.current; E.current = b;
       try { L.runHook('after-save-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = prev; }
       if (isOutline(b) || /\.(org|md)$/i.test(b.file || '')) scheduleRefresh();
-      return value;
     };
-    return r instanceof Promise ? r.then(finish) : finish(r);
+    if (r instanceof Promise) return r.then(value => { finish(); return value; });
+    finish(); return r;
   });
   if (f.props) g.props = new Map(f.props);
 }

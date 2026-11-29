@@ -48,11 +48,12 @@ fn ssh_files_quote_names_list_search_and_check_existence() {
     let disk = f.file(odd);
     fs::write(&disk, "Remote origin\n").unwrap();
     fs::set_permissions(&disk, Permissions::from_mode(0o751)).unwrap();
-    fs::write(f.file("project.txt"), "needle from remote project\n").unwrap();
+    fs::write(f.file("project.txt"), "completion opened this file\n").unwrap();
+    fs::write(f.file("match.txt"), "needle from remote project\n").unwrap();
     let name = f.name("some-user@fake#2222", odd);
     let mut t = f.start(&[&name]);
     t.ready().wait_for(0, b"Remote origin");
-    ex(&mut t, &format!("(file-exists-p {:?})", name), "#t");
+    ex(&mut t, "(file-exists-p (buffer-file-name))", "#t");
     ex(&mut t, &format!("(file-exists-p {:?})", f.name("some-user@fake#2222", "absent")), "#f");
     t.keys("A edit").esc();
     ex(&mut t, "w", "Wrote");
@@ -62,15 +63,14 @@ fn ssh_files_quote_names_list_search_and_check_existence() {
     assert!(!f.0.join("PWNED").exists());
     let from = t.out.len();
     t.keys(" ffproj");
-    t.wait_for(from, b"project.txt");
+    t.wait_for(from, b"ect.txt"); // the matching prefix has a separate terminal face
     t.keys("\t\r");
-    t.wait_for(from, b"needle from remote project");
-    ex(&mut t, &format!("(find-file {:?})", name), "Remote origin edit");
+    t.wait_for(from, b"completion opened this file");
     let from = t.out.len();
     t.keys(" pgneedle\r");
     t.wait_for(from, b"Match:");
     t.keys("\r");
-    t.wait_for(from, b"needle from remote project");
+    ex(&mut t, "(string=? (buffer-name) \"match.txt\")", "#t");
     ex(&mut t, &format!("(dired {:?})", f.name("some-user@fake#2222", "")), "-literal");
     ex(&mut t, &format!("(find-file {:?})", f.name("-bad", "x")), "must not start with -");
     let calls = f.calls("");

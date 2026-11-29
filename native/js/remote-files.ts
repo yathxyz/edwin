@@ -20,9 +20,10 @@ const connections = new Map<string, Connection>();
 let generation = 0;
 
 function address(name: string): Address {
+  if (/^\/ssh:(?:[^/:#@]+@)?-/.test(name)) return signal('file-error', 'SSH host must not start with -');
   const m = /^\/ssh:(?:([a-zA-Z0-9_.][a-zA-Z0-9_.-]*)@)?([a-zA-Z0-9_.][a-zA-Z0-9_.-]*)(?:#([0-9]+))?:(\/[\s\S]*)$/.exec(name);
   if (!m || m[4].includes('\0') || (m[3] && !(+m[3] > 0 && +m[3] <= 65535)))
-    return signal('file-error', 'Invalid SSH file name: use /ssh:[user@]host[#port]:/path (host must not start with -)');
+    return signal('file-error', 'Invalid SSH file name: use /ssh:[user@]host[#port]:/path');
   const dest = m[1] ? `${m[1]}@${m[2]}` : m[2], port = m[3] ? String(+m[3]) : '';
   return { authority: `${prefix}${dest}${port ? '#' + port : ''}:`, dest, port, path: m[4] };
 }
@@ -164,8 +165,9 @@ H.look = (b, w) => {
 };
 async function removeRecovery(s?: State) {
   if (!s?.auto) return;
-  try { await describe(s.auto, 'remove', [null], true); s.auto = undefined; }
-  catch (e) { Ed.message(`Recovery file kept: ${printable(s.auto)} (${Ed.errorText(e)})`); }
+  const path = s.auto;
+  try { await describe(path, 'remove', [null], true); s.auto = undefined; }
+  catch (e) { Ed.message(`Recovery file kept: ${printable(path)} (${Ed.errorText(e)})`); }
 }
 async function write(name: string, text: string, expected: Version, backup: boolean, s?: State) {
   for (;;) {
@@ -176,7 +178,7 @@ async function write(name: string, text: string, expected: Version, backup: bool
     }
     if (s) s.mark = 'SSH file changed';
     for (;;) {
-      const ch = L.chr(await Ed.readChar(`Changed on disk. Overwrite? (y or n) ${printable(name)}`)).toLowerCase();
+      const ch = L.chr(await Ed.readChar(`Changed on disk. Overwrite? (y or n) ${printable(name)}`))?.toLowerCase();
       if (ch === 'n') return signal('user-error', 'Remote file not saved; buffer unchanged');
       if (ch === 'y') break;
       Ed.ding();
@@ -253,9 +255,9 @@ const fs: EdRemoteFiles = {
   },
 };
 H.remoteFiles = fs;
-D('verify-visited-file-modtime', '&optional BUFFER', 'Check whether BUFFER still visits the same revision on SSH; #t for local buffers.', ([b]) => {
+D('verify-visited-file-modtime', '&optional BUFFER', 'Check whether BUFFER still visits the same revision on SSH; #t for local buffers.', ([b]: SchemeValue[]) => {
   const buf = L.absent(b) ? E.current : Ed.toBuffer(b);
-  return isPath(buf.file) ? fs.verify(buf).then(L.bool) : true;
+  return isPath(buf.file) ? fs.verify(buf) : true;
 });
 CMD('remote-check-file', '', '', 'Check whether the current SSH file changed on the remote host.', async () => {
   const b = E.current;
