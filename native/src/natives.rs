@@ -1864,9 +1864,8 @@ mod syntax_tests {
       'ok'
     "#;
 
-    /// The core booted as the startup snapshot holds it (native/js/boot.ts with the native host and the shipped
-    /// Scheme), with the grammar bundle under test, on an isolate of its own; then CODE, its value as a string
-    /// or what it threw.
+    /// Boot with the native host and shipped Scheme, then load the runtime syntax layer and evaluate CODE.
+    /// Returns its value as a string or what it threw.
     fn with_core(code: String) -> String {
         let dir = crate::syntax::tests::bundle();
         on_v8(move || {
@@ -1881,6 +1880,7 @@ mod syntax_tests {
                 "native/host-native",
                 "native/term",
                 "native/boot",
+                "syntax",
             ] {
                 assert!(super::run_source(scope, name), "{name} failed");
                 scope.perform_microtask_checkpoint();
