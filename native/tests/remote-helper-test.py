@@ -1,0 +1,179 @@
+"""Fault-injection regressions for the Python sent over SSH, on a local temporary filesystem."""
+import errno
+import os
+from pathlib import Path
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+source = (Path(__file__).parent.parent / 'js' / 'remote-helper.ts').read_text().split('String.raw`', 1)[1].rsplit('`', 1)[0]
+
+
+class RemoteHelper(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.helper = dict(__name__='fixture')
+        exec(compile(source, 'remote-helper', 'exec'), self.helper)
+        self.helper['upload'] = lambda f: f.write(b'new')
+        self.path = self.root / 'data'
+
+    def version(self):
+        return self.helper['version'](str(self.path))
+
+    def save(self, expected=None, backup=False, path=None):
+        return self.helper['replace'](str(self.path if path is None else path), expected, backup)
+
+    def test_1_missing_component_is_not_normalized_away(self):
+        self.path.write_bytes(b'old')
+        with self.assertRaises(NotADirectoryError):
+            self.save(path=str(self.path) + '/')
+        with self.assertRaises(FileNotFoundError):
+            self.save(path=self.root / 'missing' / '..' / 'data')
+        self.assertEqual(self.path.read_bytes(), b'old')
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_2_renamed_staging_directory_cannot_redirect_publication(self):
+        self.path.write_bytes(b'old')
+        decoy = self.root / 'decoy'
+        decoy.mkdir()
+        (decoy / 'data').symlink_to(self.path)
+
+        def upload(f):
+            stage, = self.root.glob('.edwin-*')
+            self.assertEqual(stat.S_IMODE(stage.stat().st_mode) & 0o777, 0o700)
+            stage.rename(self.root / 'moved-stage')
+            stage.symlink_to(decoy, target_is_directory=True)
+            f.write(b'new')
+
+        self.helper['upload'] = upload
+        self.save(self.version())
+        self.assertFalse(self.path.is_symlink())
+        self.assertEqual(self.path.read_bytes(), b'new')
+        self.assertTrue((decoy / 'data').is_symlink())
+        self.assertEqual(list((self.root / 'moved-stage').iterdir()), [])
+
+    def test_3_new_file_and_dired_rename_never_clobber(self):
+        real_link = os.link
+
+        def racing_link(*args, **kwargs):
+            self.path.write_bytes(b'other writer')
+            return real_link(*args, **kwargs)
+
+        with patch.object(os, 'link', racing_link):
+            self.assertIn('conflict', self.save())
+        self.assertEqual(self.path.read_bytes(), b'other writer')
+        other = self.root / 'directory'
+        other.mkdir()
+        locate = self.helper['locate']
+        with locate(str(other), False) as src, locate(str(self.root / 'landing'), False) as dst:
+            (self.root / 'landing').mkdir()
+            with self.assertRaises(FileExistsError):
+                self.helper['no_replace'](src, dst)
+        self.assertTrue(other.is_dir())
+
+    def test_3_existing_version_rechecked_after_upload(self):
+        self.path.write_bytes(b'old')
+        token = self.version()
+
+        def change(f):
+            self.path.write_bytes(b'concurrent edit')
+            f.write(b'new')
+
+        self.helper['upload'] = change
+        self.assertEqual(self.save(token), dict(conflict=self.version()))
+        self.assertEqual(self.path.read_bytes(), b'concurrent edit')
+
+    def test_4_refuses_to_drop_acl_and_publishes_no_bytes(self):
+        self.path.write_bytes(b'old')
+        acl = struct.pack('<I', 2) + b''.join(struct.pack('<HHI', *e) for e in (
+            (1, 6, 0xffffffff), (2, 4, os.geteuid() + 1), (4, 0, 0xffffffff),
+            (16, 4, 0xffffffff), (32, 0, 0xffffffff)))
+        try:
+            os.setxattr(self.path, 'system.posix_acl_access', acl)
+        except OSError as e:
+            if e.errno != errno.EOPNOTSUPP:
+                raise
+            self.skipTest('test filesystem does not support POSIX ACLs')
+        with self.assertRaisesRegex(ValueError, 'Cannot preserve SSH file ACLs'):
+            self.save(self.version(), True)
+        self.assertEqual(self.path.read_bytes(), b'old')
+        self.assertEqual(os.getxattr(self.path, 'system.posix_acl_access'), acl)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_4_copy_is_private_until_publication(self):
+        self.path.write_bytes(b'private')
+        self.path.chmod(0o600)
+        dst = self.root / 'copy'
+        real_preserve = self.helper['preserve_access']
+
+        def check(src, staged, original):
+            self.assertFalse(dst.exists())
+            self.assertEqual(stat.S_IMODE(os.fstat(staged).st_mode), 0o600)
+            return real_preserve(src, staged, original)
+
+        self.helper.update(op='copy', path=str(self.path), args=[str(dst)], preserve_access=check, reply=lambda _: None)
+        self.helper['main']()
+        self.assertEqual(dst.read_bytes(), b'private')
+        self.assertEqual(stat.S_IMODE(dst.stat().st_mode), 0o600)
+
+    def test_7_existing_backup_survives_failed_rename(self):
+        self.path.write_bytes(b'old')
+        occupied = self.root / 'data~'
+        occupied.write_bytes(b'do not overwrite')
+        revision = self.version()
+        with patch.object(os, 'replace', side_effect=PermissionError(errno.EACCES, 'test failure')):
+            with self.assertRaises(PermissionError):
+                self.save(revision, True)
+        self.assertEqual(self.path.read_bytes(), b'old')
+        self.assertEqual(occupied.read_bytes(), b'do not overwrite')
+        backup = self.root / 'data.~1~'
+        self.assertEqual(backup.read_bytes(), b'old')
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+
+    def test_9_backup_and_target_directory_entries_are_synced(self):
+        self.path.write_bytes(b'old')
+        dirsyncs = []
+        real_fsync = os.fsync
+
+        def observe(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                dirsyncs.append((self.path.read_bytes(), (self.root / 'data~').read_bytes()))
+            return real_fsync(fd)
+
+        with patch.object(os, 'fsync', observe):
+            self.save(self.version(), True)
+        self.assertEqual(dirsyncs, [(b'old', b'old'), (b'new', b'old')])
+
+    def test_11_search_worker_is_reaped_on_disconnect_and_deadline(self):
+        for disconnect in (True, False):
+            with self.subTest(disconnect=disconnect):
+                code = source + '\n' + '''
+def busy():
+    print(os.getpid(), flush=True)
+    while True:
+        pass
+
+supervise_search(busy, 0.5)
+'''
+                # Suppress the command-line helper entry point; call the supervisor directly.
+                proc = subprocess.Popen([sys.executable, '-c', "__name__ = 'test'\n" + code],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                with proc:
+                    pid = int(proc.stdout.readline())
+                    if disconnect:
+                        proc.stdin.close()
+                    self.assertNotEqual(proc.wait(timeout=4), 0)
+                    err = proc.stderr.read()
+                    self.assertIn(b'channel closed' if disconnect else b'remote deadline', err)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -142,7 +142,7 @@ const prevEdited = H.edited;
 H.edited = (b, ed) => {
   if (prevEdited) prevEdited(b, ed);
   MD.gen++;
-  if (!isMd(b)) return;
+  if (!ed || !isMd(b)) return;
   const c = b._mdf as MdFences | undefined;
   if (!c || ed.v !== b.ver) return;
   /* The touched lines in the new text run from LS to LE; in the old text the same lines ended at LE - D.

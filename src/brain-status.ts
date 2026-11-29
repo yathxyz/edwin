@@ -332,7 +332,7 @@ function bodyConflict(b: EdBuffer, text: string) {
   const current = Ed.getBufferCreate(`*brain current: ${b.name}*`);
   Ed.switchMajorMode(current, 'markdown-mode');
   current.text = text; current.pt = 0; current.readOnly = true;
-  current.modified = false; current.undo = []; current.redo = [];
+  current.modified = false; Ed.clearUndo(current);
   if (E.sel?.buffer === b && !E.mini) Ed.popToBuffer(current, false);
   return current.name;
 }

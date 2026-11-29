@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 mod brain_status;
 
 mod common;
+#[path = "common/remote_files.rs"]
+mod remote_files;
 use common::{client, have_node, EdwindUp};
 
 const BIN: &str = env!("CARGO_BIN_EXE_edwin");
@@ -527,6 +529,7 @@ fn a_dash_edits_standard_input() {
     assert_eq!(read(d.join("out.txt")), "piped text\n");
 }
 
+#[cfg(feature = "gui")]
 #[test]
 fn a_window_without_a_display_is_the_terminal() {
     let d = workdir("nodisplay");

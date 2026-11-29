@@ -665,6 +665,7 @@ interface Rope {
   lineStart(n: number): number;
   /* replace DEL units at POS by INS; gives back the removed text */
   splice(pos: number, del: number, ins: string): string;
+  append(s: string): void;
 }
 interface RopeConstructor {
   new(s?: string): Rope;
@@ -1354,8 +1355,8 @@ interface EdHooks {
   keepWindowStart?: (w: EdWindow, selected: boolean) => boolean;
   /* after edits were applied to B (sync.ts sends them) */
   applied?: ((b: EdBuffer, ops: EdAppliedOp[], origin: unknown) => void) | null;
-  /* a buffer's text changed (org.ts, markdown.ts drop caches) */
-  edited?: ((b: EdBuffer, entry: EdLogEntry) => void) | null;
+  /* A buffer's text changed; null means a replacement snapshot with no incremental delta. */
+  edited?: ((b: EdBuffer, entry: EdLogEntry | null) => void) | null;
   /* before a key is dispatched: true when the hook consumed it */
   beforeKey?: ((k: string) => Promise<boolean | void> | boolean | void) | null;
   recordKey?: ((it: EdQueuedKey) => void) | null;
@@ -1388,6 +1389,7 @@ interface EdHooks {
      no directories), and show NAME when it is a directory (null: it is not one, visit it) */
   readFileName?: ((prompt: string) => Promise<string> | null) | null;
   findDirectory?: ((name: string) => unknown) | null;
+  remoteFiles?: EdRemoteFiles;
   /* edwinclient, the desktop program attached to edwind (native/js/main.ts): PATH is the notes directory or
      under it, so its files are edwind's and not the program's own */
   servedPath?: ((path: string) => boolean) | null;
@@ -1509,6 +1511,7 @@ interface EdApi {
   insertText(b: EdBuffer, s: string): void;
   deleteText(b: EdBuffer, s: number, e: number): string;
   replaceText(b: EdBuffer, s: number, e: number, str: string): void;
+  resetLocalText(b: EdBuffer, rope: Rope): void;
   applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;
   spanOf(b: EdBuffer, old: number): { pre: number; suf: number } | null;
   changedSince(b: EdBuffer, ver: number): boolean;
@@ -1744,6 +1747,26 @@ interface EdHostPage {
 /* What a name in a directory is, a final symbolic link not followed: target is a link's as written, and dir is
    set on a link that leads to a directory. mtime is in milliseconds, mode the permission bits. */
 interface EdFileEntry { kind: 'dir' | 'file' | 'link' | 'other'; size: number; mtime: number; mode: number; target?: string; dir?: boolean }
+interface EdRemoteEntry extends EdFileEntry { name: string }
+interface EdRemoteHit { name: string; line: number; col: number; text: string }
+interface EdRemoteFiles {
+  isPath(path: string | null): path is `/ssh:${string}`;
+  parent(path: string): string;
+  visit(path: string): Promise<EdBuffer>;
+  save(b: EdBuffer, path: string): Promise<boolean>;
+  revert(b: EdBuffer): Promise<boolean>;
+  exists(path: string): Promise<boolean>;
+  verify(b: EdBuffer): Promise<boolean>;
+  insertFile(b: EdBuffer, path: string): Promise<number>;
+  writeRegion(path: string, b: EdBuffer, from: number, to: number): Promise<boolean>;
+  list(dir: string | null, background?: boolean, register?: (cancel: () => void) => void): Promise<{ dir: string; home: string; entries: EdRemoteEntry[]; truncated: boolean }>;
+  resolve(path: string): Promise<{ dir: boolean; name: string }>;
+  remove(path: string, recursive: boolean): Promise<boolean>;
+  rename(src: string, dst: string): Promise<unknown>;
+  copy(src: string, dst: string): Promise<unknown>;
+  mkdir(path: string): Promise<unknown>;
+  grep(dir: string, pattern: string): Promise<EdRemoteHit[]>;
+}
 /* A host's directories, on absolute paths: what a name is (null: nothing there), the names in a directory, and
    the changes, which throw the system's message. rename replaces a destination that exists; copy takes a
    directory with everything in it, keeps links as links and overwrites nothing; rmdir takes an empty directory
@@ -1778,6 +1801,8 @@ interface EdProgramResult {
   status: 'exited' | 'missing' | 'timeout' | 'cancelled' | 'error';
   stdoutTruncated?: boolean;
   stdoutInvalidUtf8?: boolean;
+  stdoutChunks?: string[];
+  stdoutBytes?: number;
   code?: number;
   stdout: string;
   stderr: string;
@@ -2223,9 +2248,12 @@ interface EdNatives {
   copyTree(src: string, dst: string): void;
   removeDir(path: string, recursive: boolean): void;
   readStdin(): string;
-  programStart(program: string, args: string[], input: string | null, timeoutMs: number): number;
-  programPoll(id: number): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status'] }) | null;
+  programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number): number;
+  programPoll(id: number): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status']; stdoutBytes: number }) | null;
   programCancel(id: number): void;
+  sshInputCreate(): number;
+  sshInputAppend(id: number, chunk: string): void;
+  sshInputDrop(id: number): void;
   ttyOpen(): boolean;
   ttyClose(): void;
   ttyWrite(s: string): void;
@@ -2274,6 +2302,8 @@ interface EdNativeLoop {
 /* host-native.ts's module: the host, and the path helpers main.ts uses. */
 interface EdNativeHostModule {
   createHost(opts?: { storage?: EdHostStorage; dark?: boolean }): EdHost;
+  runSsh(dest: string, port: string, command: string, input: number | null, generation: number,
+    onOutput: (stdout: string) => void, onCancel: (cancel: () => void) => void, keepInput: boolean): Promise<EdProgramResult>;
   resolve(name: string): string;
   truename(name: string): string;
   label(p: string): string;

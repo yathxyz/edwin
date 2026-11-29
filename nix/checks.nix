@@ -90,11 +90,11 @@ in
     "shared-history-review.test.mts"
   ];
 
-  # Native module fixtures and worker lifecycle regressions need V8, not the GUI or PTY suite.
+  # Native module fixtures and real terminal tests (including fake SSH), without the GUI.
   edwin-native-modules = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin.overrideAttrs {
     cargoBuildNoDefaultFeatures = true;
     cargoCheckNoDefaultFeatures = true;
-    cargoTestFlags = [ "--bin" "edwin" ];
+    cargoTestFlags = [ "--bin" "edwin" "--test" "terminal" ];
     postFixup = "";
   };
 
