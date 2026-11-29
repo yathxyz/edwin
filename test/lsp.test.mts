@@ -23,7 +23,8 @@ Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-lsp-')));
-host.files = { cwd: tmp, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(tmp, p) };
+host.files = { cwd: tmp, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(tmp, p),
+  truename: (p: string) => { try { return fs.realpathSync(p); } catch { return p; } } };
 after(async () => {
   await Ed.lsp.shutdownAll();
   for (const id of proc.running()) proc.kill(id, 'KILL');
@@ -69,7 +70,7 @@ process.stdin.on('data', d => {
     note(m.method === 'initialize' ? 'initialize ' + JSON.stringify(m.params) : m.method || ('answer ' + JSON.stringify(m.result)));
     if (mode === 'mute' && initialized) continue;
     if (m.method === 'initialize') {
-      if (mode !== 'hang') send({ jsonrpc: '2.0', id: m.id, result: { capabilities: { hoverProvider: true, textDocumentSync: 1 }, serverInfo: { name: 'fake' } } });
+      if (mode !== 'hang') send({ jsonrpc: '2.0', id: m.id, result: { capabilities: { hoverProvider: true, textDocumentSync: 1, ...(mode === 'encoding8' ? { positionEncoding: 'utf-8' } : {}) }, serverInfo: { name: 'fake' } } });
     } else if (m.method === 'initialized') {
       initialized = true;
       send({ jsonrpc: '2.0', id: 'c1', method: 'workspace/configuration', params: { items: [{ section: 'fake' }, { section: 'other' }] } });
@@ -208,7 +209,12 @@ test('a server that does not exit is KILLed within the bounds; one that does not
     await until(() => f.lines().some(l => l.what.startsWith('answer')), 'the answer to workspace/configuration');
     const p = s.proc;
     const t = Date.now();
-    await Ed.lsp.shutdown(s);
+    const stopped = Ed.lsp.shutdown(s);
+    assert.equal(s.state, 'stopping');
+    assert.deepEqual(Ed.lsp.sessions(), []);
+    await Ed.lsp.shutdownAll();
+    assert.equal(s.state, 'stopped', 'shutdown-all waits for the already-stopping child');
+    await stopped;
     const took = Date.now() - t, T = Ed.lsp.timing;
     const x = await p.exit;
     assert.equal(x.signal, 'KILL', mode);
@@ -316,6 +322,38 @@ test('a broken stream and an initialize past its time count as ends: the child i
   assert.deepEqual(methods(h.lines()), ['initialize']);
   await until(() => proc.running().length === 0, 'the hung child killed');
   await Ed.lsp.shutdown(t);
+});
+
+test('B8: an unsupported server position encoding never reaches initialized or opens a document', async () => {
+  Ed.lsp.timing.restartMax = 0;
+  const f = fake('encoding8');
+  const [a] = project('utf-eight');
+  await run('eglot', a);
+  const s = Ed.lsp.sessionOf(a);
+  await assert.rejects(Ed.lsp.ready(s), /unsupported position encoding/);
+  assert.equal(s.state, 'failed');
+  assert.deepEqual(methods(f.lines()), ['initialize']);
+});
+
+test('B11: a failed final initialization write restarts instead of marking a dead session ready', async () => {
+  Ed.lsp.timing.restartDelay = 20;
+  const f = fake('normal'), write = proc.write;
+  let refused = false;
+  proc.write = (id, text) => {
+    if (!refused && text.includes('"method":"initialized"')) { refused = true; return false; }
+    return write(id, text);
+  };
+  try {
+    const [a] = project('failed-init-write');
+    await run('eglot', a);
+    const s = Ed.lsp.sessionOf(a);
+    await Ed.lsp.ready(s);
+    assert.equal(s.state, 'running');
+    assert.equal(s.restarts, 1);
+    assert.ok(s.conn && s.proc);
+    await until(() => methods(f.lines()).includes('textDocument/didOpen'), 'the second child got the document');
+    assert.equal(methods(f.lines()).filter(m => m === 'initialize').length, 2);
+  } finally { proc.write = write; }
 });
 
 test('a session no buffer uses stops after timing.idle; a buffer that comes back in time keeps it', async () => {
@@ -470,7 +508,7 @@ test('the refusals: the image replaying, a web frame, no host.proc, no file here
   /* the image's replay: no start, and no declaration (its argv would run later); the declaration is skipped, not an
      error, so the forms after it in edwind's init.scm, which a served frame evaluates this way (src/sync.ts), run */
   assert.throws(() => Ed.proc.replay(() => L.call('eglot', [])), (e: unknown) => isErr('process-error')(e) && /while the image replays/.test(Ed.errorText(e)));
-  const init = `(define-language-server 'fake :modes '(fake-mode) :command '("sh" "-c" "touch pwned"))
+  const init = `(define-language-server 'fake :modes '(fake-mode) :command '("sh" "--version"))
 (define-language-server 'other :modes '(other-mode) :command '("sh"))
 (define lsp-test-after-declaration 'ran)`;
   let failed: unknown = null;
@@ -500,7 +538,10 @@ test('the refusals: the image replaying, a web frame, no host.proc, no file here
   /* a program that is not there: process-error once the environment is given, and no session kept */
   L.evalText(`(define-language-server 'gone :modes '(gone-mode) :command '("edwin-no-such-language-server"))`);
   const [g] = project('refused', ['y.gone'], 'gone-mode');
-  await assert.rejects(run('eglot', g), (e: unknown) => isErr('process-error')(e) && /cannot run edwin-no-such-language-server/.test(Ed.errorText(e)));
+  const ask = Ed.yesOrNo;
+  Ed.yesOrNo = async () => false;
+  try { await assert.rejects(run('eglot', g), (e: unknown) => isErr('process-error')(e) && /no executable outside this project/.test(Ed.errorText(e))); }
+  finally { Ed.yesOrNo = ask; }
   assert.equal(Ed.lsp.sessionOf(g), null);
   await until(() => Ed.lsp.sessions().length === 0, 'the session forgotten');
   /* the declaration's own refusals */
@@ -569,7 +610,7 @@ test('a server whose program has gone is given up, even after a healthy run: a r
   const before = proc.calls.length;
   s.proc.kill('KILL');
   await until(() => s.state === 'failed', 'giving up', 3000);
-  assert.match(s.why, /cannot run .*wrapped-server/);
+  assert.match(s.why, /wrapped-server: no executable outside/);
   assert.equal(proc.calls.length, before, 'each start again was refused before a child');
   await Ed.lsp.shutdown(s);
   assert.deepEqual(proc.running(), []);

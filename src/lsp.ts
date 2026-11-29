@@ -13,12 +13,9 @@
    file (edwind's init.scm, which a served frame evaluates as the image) still run. A session copies its server's argv when it is made, so a later
    declaration never changes what a running session starts again.
 
-   Only the desktop program has processes (Ed.proc): in a web frame and on edwind's Node host every start is
-   refused, and a buffer whose file is edwind's (a note, a shared buffer) gets no server, its file not being on
-   this machine. A server starts in its root's direnv environment (docs/steps.md, "Servers in the project's direnv
-   environment"), its program looked up on that PATH: the session is kept at once and its child spawned once
-   direnv has answered, which a visit does not wait for. Nothing here waits on the server while a key is held:
-   M-x eglot returns once the child runs (C-g quits its wait for direnv), and the session says when it is ready.
+   Only the desktop program starts servers. Shared, SSH and remote notes buffers get no local server. An
+   untrusted project starts only an outside-project tool in the clean environment; approved projects may
+   use their direnv environment. Visits never prompt or wait; a requested start may ask for project trust.
 
    Documents (docs/steps.md, "Document sync and eglot-mode"): a buffer attached to a session is a document its
    server is told of, as the server's textDocumentSync asks: didOpen once it is initialized (again after each
@@ -43,11 +40,10 @@
    flymake-show-project-diagnostics list them (RET visits one), the list becoming the error list (M-g n), kept up
    to date as the server publishes again.
 
-   Workspace edits and rename (docs/steps.md, "Workspace edits and rename"): eglot-rename asks the buffer's server
-   to rename the identifier at point and applies the workspace edit it answers to every file it names or to none:
-   each file is checked (in the project, on this machine, writable, the text and version the server made the edit
-   against, ranges that neither overlap nor run past the end) before any is changed. Each buffer's part is one
-   batch and one undo step; a file not open is visited for it without being shown, and nothing is saved.
+   Workspace edits and rename (docs/steps.md, "Workspace edits and rename"): every target must already be
+   synced to this server, writable and unchanged since the request, with the same local file identity.
+   All ranges are checked before changing any buffer. Each buffer's part is one batch and undo step;
+   no file is visited or saved by the edit.
 
    Completion (docs/steps.md, "Completion"): the server's items in complete.ts's popup, before the words and file
    names. While typing, once a word has corfu-auto-prefix characters, the server is asked after timing.completion
@@ -59,9 +55,8 @@
    Code actions (docs/steps.md, "Code actions"): eglot-code-actions asks the buffer's server for the actions at point
    or of the region, with the diagnostics there, and carries out the one chosen; eglot-code-action-quickfix asks for
    quick fixes alone and carries out a single one at once. An action's workspace edit is applied as a rename's is.
-   Its command is run by the server (workspace/executeCommand) only when the server names it among its own and the
-   user says yes; while it runs, and only then, the server's own edits (workspace/applyEdit) are applied, as any
-   workspace edit. Nothing a server names is run here.
+   Its command is run by the server (workspace/executeCommand) only when the server lists it and the user says
+   yes. Independent workspace/applyEdit requests are always refused. Nothing a server names is run here.
 
    Symbols (docs/steps.md, "Symbols"): consult-imenu in a buffer whose server gives document symbols lists the
    server's (textDocument/documentSymbol), else the buffer's own definitions as before; consult-eglot-symbols (SPC p
@@ -93,9 +88,12 @@ const STDERR_MAX = 64 * 1024;
 const servers = new Map<string, LspServer>();
 /* By server name and root. */
 const sessions = new Map<string, Session>();
+const stopping = new Set<Promise<void>>();
 const ofBuffer = new WeakMap<EdBuffer, Session>();
 /* The documents the servers were told of, by buffer. */
 const docs = new WeakMap<EdBuffer, Doc>();
+const navigationOnly = new WeakSet<EdBuffer>();
+let navigating = false;
 /* eglot-mode's variable: on while the buffer is attached to a session. */
 const MODE_VAR = 'eglot-enabled';
 /* Counts the shutdowns of every server, so a reconnect waiting across one starts nothing. */
@@ -123,9 +121,11 @@ interface Session extends LspSession {
   err: string;
   done: Promise<void> | null;
   /* what the server last published, by absolute path */
-  diags: Map<string, Diag[]>;
+  diags: Map<string, { items: Diag[]; units: number }>;
+  diagUnits: number;
   /* the files its server watches (workspace/didChangeWatchedFiles), by registration id */
   watched: Map<string, Watcher[]>;
+  watchCount: number;
   /* the last start (launch): settles once its child runs, or rejects with why none did */
   launching: Promise<void> | null;
 }
@@ -133,12 +133,11 @@ interface Session extends LspSession {
 /* How a server wants documents synced (its textDocumentSync): whether opening and closing are told, changes as
    none (0), the whole text (1) or a range (2), and whether a save is told and with the text. */
 interface Sync { openClose: boolean; change: number; save: { includeText: boolean } | null }
-/* A buffer's document as its server holds it: the session and connection (the session's gen) it was opened on,
-   the file, mode, URI and language it was opened with, the buffer's version and text the server last got, the
-   version it was last told of (didOpen or a didChange sent; an edit undone before it was sent tells nothing), the
-   pending change's timer. */
+/* A document's identity and exact last-sent version and text; CHECKED is the buffer version last considered by
+   flush, which can advance without SENT when nothing went on the wire. */
 interface Doc {
-  s: Session; gen: number; file: string; mode: string; uri: string; lang: string; ver: number; sent: number; text: string; sync: Sync;
+  s: Session; gen: number; file: string; mode: string; uri: string; path: string; canonical: string | null;
+  checked: number; sent: number; text: string; sync: Sync;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -183,7 +182,10 @@ function rootOf(b: EdBuffer): string | null {
   const f = Ed.host.files;
   if (!f || !b.file || b.shared || H.remoteFiles?.isPath(b.file)) return null;
   if (Ed.sync && Ed.sync.started && H.servedPath && H.servedPath(b.file)) return null;
-  const d = parentOf(f.resolve(b.file));
+  return projectOf(f, f.resolve(b.file));
+}
+function projectOf(f: EdHostFiles, file: string) {
+  const d = parentOf(file);
   for (let p = d; ; p = parentOf(p)) {
     if (f.exists(join(p, '.git')) || f.exists(join(p, '.jj'))) return p;
     if (p === '/') return d;
@@ -218,16 +220,16 @@ function section(settings: unknown, item: unknown): unknown {
   return v;
 }
 /* What the server asks of the client. */
-function serverRequests(s: Session): Record<string, (params: unknown) => unknown> {
+function serverRequests(s: Session, gen: number): Record<string, (params: unknown) => unknown> {
   return {
     'workspace/configuration': (p: unknown) => {
       const items = p && typeof p === 'object' && Array.isArray((p as { items?: unknown }).items) ? (p as { items: unknown[] }).items : [];
       return items.map(item => section(s.settings, item));
     },
     'workspace/workspaceFolders': () => [{ uri: uri(s.root), name: s.root.split('/').pop() || s.root }],
-    'workspace/applyEdit': (p: unknown) => serverEdit(s, p),
-    'client/registerCapability': (p: unknown) => { register(s, p); return null; },
-    'client/unregisterCapability': (p: unknown) => { unregister(s, p); return null; },
+    'workspace/applyEdit': () => ({ applied: false, failureReason: 'Edwin only applies edits attached to a requested action or rename' }),
+    'client/registerCapability': (p: unknown) => { if (s.gen === gen && (s.state === 'starting' || s.state === 'running')) register(s, p); return null; },
+    'client/unregisterCapability': (p: unknown) => { if (s.gen === gen && (s.state === 'starting' || s.state === 'running')) unregister(s, p); return null; },
     'window/workDoneProgress/create': () => null,
     'window/showMessageRequest': () => null,
   };
@@ -256,7 +258,7 @@ function initializeParams(s: Session) {
     capabilities: {
       general: { positionEncodings: ['utf-16'] },
       workspace: {
-        configuration: true, workspaceFolders: true, workspaceEdit: { documentChanges: true }, applyEdit: true, executeCommand: {}, symbol: { symbolKind },
+        configuration: true, workspaceFolders: true, workspaceEdit: { documentChanges: true }, applyEdit: false, executeCommand: {}, symbol: { symbolKind },
         didChangeWatchedFiles: { dynamicRegistration: true, relativePatternSupport: true },
       },
       textDocument: {
@@ -275,36 +277,30 @@ function initializeParams(s: Session) {
   };
 }
 
-/* Start S's server in its root's direnv environment (Ed.proc.envFor, asked in this turn, so a refusal is too):
-   the child once the environment is given, unless S was shut down meanwhile (a session only starts again from
-   lost or failed, which need a child, so no second start is ever pending); initialize once it answers. The
-   program is looked up on that environment's PATH. Resolves once the child runs (or once S is shut down); a
-   missing program, or no environment, calls FAILED with why (S still starting) and rejects. Nothing waits on a
-   key: C-g stops neither direnv nor the start, only a command's wait on it (but a C-g quitting a command that
-   shares this direnv run, compile in the root, stops the run and so fails this start). The environment is never
-   kept on S: an .envrc often exports tokens. */
-function launch(s: Session, failed: (why: string) => void): Promise<void> {
+/* Resolve the executable and environment afresh on each start. Only an explicit start can ask for project
+   trust; automatic starts and retries never prompt. Do not keep the environment on S (it can hold secrets). */
+function launch(s: Session, failed: (why: string) => void, interactive = false): Promise<void> {
   const gen = s.gen + 1;
   s.gen = gen; s.state = 'starting'; s.capabilities = null;
-  const started = Ed.proc.envFor(s.root, { quit: false }).then(env => {
-    if (s.state === 'starting') spawnServer(s, gen, env);
+  const current = () => s.state === 'starting' && s.gen === gen;
+  const started = Ed.proc.toolFor(s.argv, s.root, { interactive, quit: false }).then(({ argv, env, clearEnv }) => {
+    if (current()) spawnServer(s, gen, argv, env, clearEnv);
   });
-  started.catch(e => { if (s.state === 'starting') failed(Ed.errorText(e)); });
+  started.catch(e => { if (current()) failed(Ed.errorText(e)); });
   s.launching = started;
   return started;
 }
-/* S's child for start GEN, with ENV's changes; a missing program throws. */
-function spawnServer(s: Session, gen: number, env: Record<string, string | null>) {
+function spawnServer(s: Session, gen: number, argv: string[], env: Record<string, string | null>, clearEnv: boolean) {
   let p: EdProc | null = null;
   const conn = LspRpc.connect({
     write: t => (p ? p.write(t) : false),
-    requests: serverRequests(s),
-    onNotification: (m, params) => { if (s.gen === gen) notified(s, m, params); },
+    requests: serverRequests(s, gen),
+    onNotification: (m, params) => { if (s.gen === gen && s.state === 'running') notified(s, m, params); },
     /* not before the child runs: a spawn that throws closes it, and the start's own failure takes that */
     onClose: why => { if (s.gen === gen && p) lost(s, gen, why); },
   });
   try {
-    p = Ed.proc.spawn(s.argv, { cwd: s.root, env, onOut: c => conn.receive(c), onErr: t => { if (s.gen === gen) stderr(s, t); } });
+    p = Ed.proc.spawn(argv, { cwd: s.root, env, clearEnv, onOut: c => conn.receive(c), onErr: t => { if (s.gen === gen) stderr(s, t); } });
   } catch (e) { conn.close('not started'); throw e; }
   s.proc = p; s.conn = conn; s.started = Date.now();
   p.exit.then(x => {
@@ -312,16 +308,21 @@ function spawnServer(s: Session, gen: number, env: Record<string, string | null>
     lost(s, gen, x.error ? x.error : x.signal ? `killed by ${x.signal}` : `exited with code ${x.code}`);
   });
   conn.request('initialize', initializeParams(s), { timeout: timing.connect }).then(res => {
-    if (s.gen !== gen) return;
+    const starting = () => s.gen === gen && s.conn === conn && s.state === 'starting' && conn.closed() === null;
+    if (!starting()) return;
     const caps = res && typeof res === 'object' ? (res as { capabilities?: unknown }).capabilities : null;
     s.capabilities = caps && typeof caps === 'object' ? caps as Record<string, unknown> : {};
+    const encoding = s.capabilities.positionEncoding;
+    if (encoding !== undefined && encoding !== 'utf-16') { lost(s, gen, 'the server selected an unsupported position encoding (expected utf-16)'); return; }
     try {
       conn.notify('initialized', {});
       if (s.settings !== null) conn.notify('workspace/didChangeConfiguration', { settings: s.settings });
-    } catch (e) { return; }   // closed: lost has run
+    } catch (e) { lost(s, gen, Ed.errorText(e)); return; }
+    if (!starting()) return;
     s.state = 'running'; s.why = null;
-    Ed.message(`${label(s)}: ready`);
     for (const b of s.buffers) openDoc(s, b);
+    if (s.gen !== gen || s.conn !== conn || conn.closed() !== null) return;
+    Ed.message(`${label(s)}: ready`);
     settleWaiters(s);
   }, e => { if (s.gen === gen) lost(s, gen, Ed.errorText(e)); });
 }
@@ -334,6 +335,7 @@ function lost(s: Session, gen: number, why: string) {
   s.gen++;
   const { proc, conn } = s;
   s.proc = null; s.conn = null; s.capabilities = null; unwatch(s);
+  for (const b of s.buffers) { forgetDoc(b); forgetEldoc(b); forgetCompletion(b); }
   if (conn) conn.close(why);
   if (proc) proc.kill('KILL');
   dropDiags(s);
@@ -384,11 +386,15 @@ function shutdown(s: Session): Promise<void> {
     s.proc = null; s.conn = null; s.capabilities = null;
     s.state = 'stopped';
   })();
+  const done = s.done;
+  stopping.add(done);
+  void done.then(() => stopping.delete(done), () => stopping.delete(done));
   return s.done;
 }
 function shutdownAll(): Promise<void> {
   allDown++;
-  return Promise.all([...sessions.values()].map(shutdown)).then(() => {});
+  for (const s of sessions.values()) void shutdown(s);
+  return Promise.all(stopping).then(() => {});
 }
 
 /* ---- buffers ---- */
@@ -472,9 +478,11 @@ function openDoc(s: Session, b: EdBuffer) {
   place(s, b);
   const sync = syncOf(s.capabilities);
   if (!sync.openClose || !s.conn || !b.file) return;
-  const text = b.text, d: Doc = { s, gen: s.gen, file: b.file, mode: b.mode, uri: fileUri(b), lang: languageId(b.mode), ver: b.ver, sent: b.ver, text, sync, timer: null };
+  const text = b.text, f = Ed.host.files!, path = f.resolve(b.file);
+  const d: Doc = { s, gen: s.gen, file: b.file, mode: b.mode, uri: uri(path), path, canonical: f.truename?.(path) ?? null,
+    checked: b.ver, sent: b.ver, text, sync, timer: null };
   docs.set(b, d);
-  try { s.conn.notify('textDocument/didOpen', { textDocument: { uri: d.uri, languageId: d.lang, version: d.ver, text } }); }
+  try { s.conn.notify('textDocument/didOpen', { textDocument: { uri: d.uri, languageId: languageId(b.mode), version: d.sent, text } }); }
   catch (e) { docs.delete(b); }
 }
 function forgetDoc(b: EdBuffer) {
@@ -499,13 +507,12 @@ function flush(b: EdBuffer) {
   if (d.timer) { clearTimeout(d.timer); d.timer = null; }
   if (!live(d)) return;
   if (d.file !== b.file || d.mode !== b.mode) { ensure(b, false); return; }
-  if (d.ver === b.ver) return;
-  const text = b.text;
-  d.ver = b.ver;
-  if (text === d.text || !d.sync.change) { d.text = text; return; }
+  if (d.checked === b.ver) return;
+  const text = b.text, ver = b.ver;
+  d.checked = ver;
+  if (text === d.text || !d.sync.change) return;
   const changes = d.sync.change === 2 ? [change(d.text, text)] : [{ text }];
-  d.text = text;
-  try { d.s.conn!.notify('textDocument/didChange', { textDocument: { uri: d.uri, version: d.ver }, contentChanges: changes }); d.sent = d.ver; }
+  try { d.s.conn!.notify('textDocument/didChange', { textDocument: { uri: d.uri, version: ver }, contentChanges: changes }); d.text = text; d.sent = ver; }
   catch (e) { /* lost: it is opened again on the next start */ }
 }
 const prevEdited = H.edited;
@@ -526,7 +533,7 @@ H.wrote = (b, name) => {
   flush(b);
   if (!d.sync.save || docs.get(b) !== d || !live(d)) return;
   const params: Record<string, unknown> = { textDocument: { uri: d.uri } };
-  if (d.sync.save.includeText) params.text = d.text;
+  if (d.sync.save.includeText) params.text = b.text;
   try { d.s.conn!.notify('textDocument/didSave', params); } catch (e) { /* lost */ }
 };
 
@@ -541,7 +548,7 @@ H.wrote = (b, name) => {
    or a shutdown drops them, and a new child registers its own. The patterns are the server's text, so they are
    bounded (PATTERN_MAX characters, ALTERNATIVES_MAX alternatives of its braces, WATCHED_MAX alternatives in all
    per session) and matched without backtracking. */
-const PATTERN_MAX = 1024, ALTERNATIVES_MAX = 64, WATCHED_MAX = 256;
+const PATTERN_MAX = 1024, ALTERNATIVES_MAX = 64, WATCHED_MAX = 256, WATCH_ID_MAX = 200;
 type GlobPart = { t: 'char'; c: string } | { t: '?' } | { t: '*' } | { t: '**' } | { t: '**/' } | { t: 'set'; not: boolean; ranges: [string, string][] };
 /* One alternative of a pattern: its parts, and whether it names absolute paths. */
 interface GlobAlt { abs: boolean; parts: GlobPart[] }
@@ -665,20 +672,20 @@ function register(s: Session, params: unknown) {
   for (const r of regs) {
     if (!r || typeof r !== 'object') continue;
     const { id, method, registerOptions: o } = r as { id?: unknown; method?: unknown; registerOptions?: unknown };
-    if (method !== WATCH_METHOD || typeof id !== 'string') continue;
-    s.watched.delete(id);
+    if (method !== WATCH_METHOD || typeof id !== 'string' || id.length > WATCH_ID_MAX) continue;
+    removeWatch(s, id);
+    if (s.watchCount === WATCHED_MAX || s.watched.size === WATCHED_MAX) continue;
     const ws = o && typeof o === 'object' ? (o as { watchers?: unknown }).watchers : undefined;
     if (!Array.isArray(ws)) continue;
-    let count = 0;
-    for (const v of s.watched.values()) for (const w of v) count += w.alts.length;
     const kept: Watcher[] = [];
     for (const x of ws) {
+      if (s.watchCount === WATCHED_MAX) break;
       const w = watcherOf(x);
-      if (!w || count + w.alts.length > WATCHED_MAX) continue;
-      count += w.alts.length;
+      if (!w || s.watchCount + w.alts.length > WATCHED_MAX) continue;
+      s.watchCount += w.alts.length;
       kept.push(w);
     }
-    s.watched.set(id, kept);
+    if (kept.length) s.watched.set(ownText(id), kept);
   }
   rewatch();
 }
@@ -686,10 +693,19 @@ function register(s: Session, params: unknown) {
 function unregister(s: Session, params: unknown) {
   const us = params && typeof params === 'object' ? (params as { unregisterations?: unknown }).unregisterations : undefined;
   if (!Array.isArray(us)) return;
-  for (const u of us) if (u && typeof u === 'object' && (u as { method?: unknown }).method === WATCH_METHOD) s.watched.delete((u as { id?: unknown }).id as string);
+  for (const u of us) if (u && typeof u === 'object') {
+    const { method, id } = u as { method?: unknown; id?: unknown };
+    if (method === WATCH_METHOD && typeof id === 'string' && id.length <= WATCH_ID_MAX) removeWatch(s, id);
+  }
   rewatch();
 }
-function unwatch(s: Session) { if (s.watched.size) { s.watched.clear(); rewatch(); } }
+function removeWatch(s: Session, id: string) {
+  const ws = s.watched.get(id);
+  if (!ws) return;
+  for (const w of ws) s.watchCount -= w.alts.length;
+  s.watched.delete(id);
+}
+function unwatch(s: Session) { if (s.watched.size) { s.watched.clear(); s.watchCount = 0; rewatch(); } }
 /* Whether S's watchers want a change of TYPE (1 created, 2 changed, 3 deleted) to the absolute path P. Only a path
    under S's root is ever told, whatever the pattern: a server registering an absolute pattern or a base elsewhere
    (`/**`) does not hear of the other files Edwin writes on this machine. */
@@ -730,7 +746,7 @@ function rewatch() {
    with MAYSTART false only a session already kept there is used, none started. Visiting a file and changing a
    major mode call this: eglot-mode turns on per language, once a server is declared for its mode. */
 function ensure(b: EdBuffer, mayStart = true) {
-  if (Ed.proc.refusal()) return;
+  if (navigating || navigationOnly.has(b) || Ed.proc.refusal()) return;
   const s = ofBuffer.get(b), server = serverFor(b), root = server ? rootOf(b) : null;
   if (s && server && root && s.name === server.name && s.root === root) {
     const d = docs.get(b);
@@ -750,23 +766,25 @@ function idleWhenUnused(s: Session) {
 
 /* The session of B's server and root, started (or started again, when it had given up) and B attached to it.
    Throws lsp-error when B has no server or no root here, and process-error when no child can start. */
-function start(b: EdBuffer): Session {
+function start(b: EdBuffer, interactive = false): Session {
+  if (navigating) signal('user-error', 'Language servers are not started by a location visit hook');
   const why = Ed.proc.refusal();
   if (why) signal('process-error', why);
   const server = serverFor(b);
   if (!server) signal('lsp-error', `No language server is declared for ${b.mode}`);
   const root = rootOf(b);
   if (!root) signal('lsp-error', b.file ? `${b.name} is not a file on this machine: no language server for it` : `${b.name} visits no file: no language server for it`);
-  const s = sessionAt(server!, root!);
+  navigationOnly.delete(b);
+  const s = sessionAt(server!, root!, interactive);
   attach(s, b);
   return s;
 }
 /* The session of SERVER in ROOT: the one kept there (started again when it had given up), else a new one. Every
    session is made here, so one root and server never has two processes. */
-function sessionAt(server: LspServer, root: string): Session {
+function sessionAt(server: LspServer, root: string, interactive = false): Session {
   const s = sessions.get(`${server.name}\0${root}`);
-  if (!s) return open(server, root);
-  if (s.state === 'failed') { s.restarts = 0; void launch(s, abandon(s)); Ed.message(`${label(s)}: starting`); }
+  if (!s) return open(server, root, interactive);
+  if (s.state === 'failed') { s.restarts = 0; void launch(s, abandon(s), interactive); Ed.message(`${label(s)}: starting`); }
   return s;
 }
 /* A start of S the user asked for (eglot, a visit) failed with WHY: said, and S shut down, so no session is kept
@@ -777,15 +795,15 @@ const abandon = (s: Session) => (why: string) => {
 };
 /* A new session of SERVER in ROOT, kept at once (a second start in ROOT while direnv runs uses it), its child
    started once its environment is given (settings that fail throw before the session is kept). */
-function open(server: LspServer, root: string): Session {
+function open(server: LspServer, root: string, interactive: boolean): Session {
   const settings = settingsIn(server, root);
   const s: Session = {
     key: `${server.name}\0${root}`, name: server.name, root, argv: server.argv.slice(), settings, state: 'starting', proc: null,
     conn: null, capabilities: null, buffers: new Set(), restarts: 0, started: 0, why: null, gen: 0, timer: null,
-    idle: null, waiters: [], err: '', done: null, diags: new Map(), watched: new Map(), launching: null,
+    idle: null, waiters: [], err: '', done: null, diags: new Map(), diagUnits: 0, watched: new Map(), watchCount: 0, launching: null,
   };
   sessions.set(s.key, s);
-  void launch(s, abandon(s));
+  void launch(s, abandon(s), interactive);
   Ed.message(`${label(s)}: starting`);
   return s;
 }
@@ -800,13 +818,13 @@ function ready(s: Session): Promise<void> {
    is the one used: no second process. A buffer killed while S shut down (detached by then, so its kill-buffer-hook
    found no session) is not attached; with none left the new session gets its idle stop like any other. Null, with
    a message, when every server was shut down while S shut down (eglot-shutdown-all, quitting): nothing starts. */
-async function reconnect(s: Session): Promise<Session | null> {
+async function reconnect(s: Session, interactive = false): Promise<Session | null> {
   const why = Ed.proc.refusal();
   if (why) signal('process-error', why);
   const bs = [...s.buffers], down = allDown;
   await shutdown(s);
   if (allDown !== down) { Ed.message(`${label(s)}: not started again: every language server was shut down`); return null; }
-  const fresh = sessionAt(servers.get(s.name)!, s.root);   // a declared name is only ever replaced, never removed
+  const fresh = sessionAt(servers.get(s.name)!, s.root, interactive);   // a declared name is only ever replaced, never removed
   for (const b of bs) if (E.buffers.includes(b)) attach(fresh, b);
   idleWhenUnused(fresh);
   return fresh;
@@ -814,11 +832,8 @@ async function reconnect(s: Session): Promise<Session | null> {
 
 /* ---- cross references ---- */
 
-/* At most XREF_MAX places of an answer are kept. A file *xref* shows lines of, when no buffer visits it, is read only
-   when it is a regular file of at most PREVIEW_MAX bytes, and while the files read for one list stay within
-   PREVIEW_TOTAL (else its rows have no text); a row's text is cut at ROW_MAX characters. xref-go-back keeps the last
-   BACK_MAX places. */
-const XREF_MAX = 5000, PREVIEW_MAX = 4 * 1024 * 1024, PREVIEW_TOTAL = 16 * 1024 * 1024, ROW_MAX = 200, BACK_MAX = 50;
+/* Listings preview only already open in-project buffers; selected local files are opened with a read bound. */
+const XREF_MAX = 5000, NAV_FILE_MAX = 16 * 1024 * 1024, PREVIEW_TOTAL = 16 * 1024 * 1024, ROW_MAX = 200, BACK_MAX = 50;
 /* A place an answer names: an absolute path, and the LSP position there (from 0, UTF-16 units). */
 interface Xref { path: string; line: number; character: number }
 /* Each request: its method, the capability its server must give, the word for its places, and whether they are
@@ -832,7 +847,7 @@ const XREF_KINDS: Record<string, XrefKind> = {
   declaration: { method: 'textDocument/declaration', cap: 'declarationProvider', what: 'declarations', list: false },
 };
 /* The places of *xref*'s rows, by line (from 1). */
-const xrefRows = new WeakMap<EdBuffer, Map<number, Xref>>();
+const xrefRows = new WeakMap<EdBuffer, { root: string; rows: Map<number, Xref> }>();
 /* Where point was before each visit, the newest last (xref-go-back). */
 const back: EdMarker[] = [];
 
@@ -843,7 +858,7 @@ function pathOf(u: string): string | null {
   if (!m) return null;
   let p: string;
   try { p = decodeURIComponent(m[1]); } catch (e) { return null; }
-  return p.includes('\0') || H.remoteFiles?.isPath(p) ? null : p;
+  return p.length > 4096 || p.includes('\0') || /\/\/|(?:^|\/)\.\.?(?:\/|$)/.test(p) || H.remoteFiles?.isPath(p) ? null : p;
 }
 /* The offset in T of the LSP position POS, lines ending at \n, \r\n or a lone \r as position counts them: a line
    past the last is T's end, a character past its line's end that end, one between the halves of a surrogate pair
@@ -924,7 +939,7 @@ async function askAt(b: EdBuffer, method: string, cap: string, what: string, par
   const s = await readyFor(b, cap, what);
   flush(b);
   const conn = s.conn;
-  if (!conn || conn.closed() !== null || s.state !== 'running') return signal('lsp-error', `${label(s)}: not running`);
+  if (ofBuffer.get(b) !== s || !conn || conn.closed() !== null || s.state !== 'running') return signal('lsp-error', `${label(s)}: not running`);
   if (sending) sending(s);
   return quittable(conn.request(method, { ...docParams(b), ...params }, { timeout: timing.request }));
 }
@@ -936,57 +951,85 @@ async function ask(b: EdBuffer, kind: XrefKind): Promise<Xref[]> {
 }
 
 /* Record where point is in B, for xref-go-back. */
-function pushBack(b: EdBuffer) {
-  back.push(b.marker(b.pt));
+function pushBack(b: EdBuffer, pt: number) {
+  back.push(b.marker(pt));
   while (back.length > BACK_MAX) back.shift()!.release();
 }
-/* X's file is there, else a user-error says it is not. */
-function need(x: Xref) {
-  const f = Ed.host.files;
-  if (!f || !f.exists(x.path)) signal('user-error', `${abbr(x.path)}: no such file`);
+/* Both paths must stay in the originating project (not a nested project). */
+function inProject(f: EdHostFiles, path: string, root: string): boolean {
+  if (!f.truename || under(path, root) === null || (Ed.sync?.started && H.servedPath?.(path))) return false;
+  const t = f.truename(path), rt = f.truename(root);
+  return under(t, rt) !== null && projectOf(f, path) === root && projectOf(f, t) === rt;
 }
-/* Visit X in the selected window: its file, point at its position (a promise when edwind opens the file). */
-function visitXref(x: Xref): EdBuffer | Promise<EdBuffer> {
-  need(x);
-  const place = (v: unknown) => {
-    if (!(v instanceof Ed.Buffer)) return signal('user-error', `${abbr(x.path)} was not visited`);
-    v.pt = offsetOf(v.text, x);
-    return v;
-  };
-  const r = L.call('find-file', [x.path]) as unknown;
-  return r && typeof (r as Promise<unknown>).then === 'function' ? (r as Promise<unknown>).then(place) : place(r);
+
+function visitXref(x: Xref, root: string, chosen: boolean) {
+  const f = Ed.host.files!, where = oneLine(abbr(x.path), 200);
+  if (!f.truename || !f.readRegular || (Ed.sync?.started && H.servedPath?.(x.path)))
+    return signal('user-error', `${where}: no verified local file to visit`);
+  const inside = inProject(f, x.path, root);
+  if (!inside && !chosen) return signal('user-error', `${where}: choose this external target from the list to visit it`);
+  const canonical = f.truename(x.path), saved = navigating;
+  let b: EdBuffer | null;
+  navigating = true;
+  try {
+    b = Ed.openLocalFile(x.path, true, file => {
+      if (f.truename(file) !== canonical || (!chosen && !inProject(f, file, root)))
+        return signal('user-error', `${where}: the target changed, choose it again`);
+      const text = f.readRegular(canonical, NAV_FILE_MAX);
+      if (f.truename(file) !== canonical || (!chosen && !inProject(f, file, root)))
+        return signal('user-error', `${where}: the target changed, choose it again`);
+      return text;
+    });
+  } finally { navigating = saved; }
+  if (!b) return signal('user-error', `${where}: no such file`);
+  if (inside && b.file && f.truename(b.file) === canonical && inProject(f, x.path, root) && inProject(f, b.file, root))
+    ensure(b, false);
+  else if (!ofBuffer.has(b))
+    navigationOnly.add(b);
+  b.pt = offsetOf(b.text, x);
+  return b;
+}
+/* M-g n must never silently open a retargeted or external path. */
+function nextVisitor(root: string): SchemeProcedure {
+  return ([file, line, column]) => visitXref({ path: file as string, line: Number(line) - 1, character: Number(column) - 1 }, root, false);
+}
+function errorList(items: SchemeValue[]) {
+  let r: SchemeValue = L.S.NIL;
+  for (let i = items.length - 1; i >= 0; i--) r = L.cons(items[i], r);
+  return r;
 }
 
 /* *xref*, listing XS, shown and selected in another window: for each file (in the answer's order, its name
    relative to ROOT when under it) a heading, then a row for each place, `LINE: TEXT`, by line. The rows are also the
    error list (M-g n). Point is on the first row. */
 function list(xs: Xref[], root: string, what: string) {
-  const f = Ed.host.files!, files = new Map<string, Xref[]>(), top = root.replace(/\/+$/, '') + '/';
+  const f = Ed.host.files!, files = new Map<string, Xref[]>();
   for (const x of xs) { const g = files.get(x.path); if (g) g.push(x); else files.set(x.path, [x]); }
   const rows = new Map<number, Xref>(), out: string[] = [], errors: SchemeValue[] = [];
   let budget = PREVIEW_TOTAL;
+  const open = new Map<string, EdBuffer>();
+  for (const b of E.buffers) if (b.file && !b.shared && !H.remoteFiles?.isPath(b.file)) open.set(f.resolve(b.file), b);
   for (const [path, g] of files) {
     g.sort((a, c) => a.line - c.line || a.character - c.character);
-    const open = E.buffers.find(o => o.file && !o.shared && !H.remoteFiles?.isPath(o.file) && f.resolve(o.file) === path);
-    let text: string | null = open ? open.text : null;
-    if (!open && budget > 0) try { text = f.read(path, Math.min(PREVIEW_MAX, budget)); } catch (e) { text = null; }
-    if (!open && text !== null) budget -= text.length;
+    const inside = inProject(f, path, root), b = inside ? open.get(path) : undefined;
+    const text = b && b.rope.length <= budget ? b.text : null;
+    if (text !== null) budget -= text.length;
     const texts = text === null ? null : linesOf(text, g.map(x => x.line));
-    out.push(path.startsWith(top) ? path.slice(top.length) : abbr(path));
+    out.push(oneLine((inside ? under(path, root)! : abbr(path) + ' [outside project]'), 300));
     const w = String(g[g.length - 1].line + 1).length;
     for (const [k, x] of g.entries()) {
       let line = texts === null ? '' : texts[k].trim();
       if (line.length > ROW_MAX) line = line.slice(0, ROW_MAX) + '…';
       out.push(`${String(x.line + 1).padStart(w + 2)}: ${line}`);
       rows.set(out.length, x);
-      errors.push(L.list(path, x.line + 1, x.character + 1, line || `${abbr(path)}:${x.line + 1}`, intern('utf-16')));
+      if (inside) errors.push(L.list(path, x.line + 1, x.character + 1, line || `${oneLine(abbr(path), 200)}:${x.line + 1}`, intern('utf-16')));
     }
   }
   const b = Ed.getBufferCreate('*xref*');
   b.readOnly = false; b.text = out.join('\n') + '\n'; b.readOnly = true; b.modified = false;
   b.mode = 'xref-mode'; b.evilState = 'motion'; Ed.clearUndo(b); Ed.clearEditLog(b);
-  xrefRows.set(b, rows);
-  try { L.call('next-error-set-list!', [L.list(...errors), 'xref']); } catch (e) { Ed.reportError(e); }
+  xrefRows.set(b, { root, rows });
+  try { L.call('next-error-set-list!', [errorList(errors), 'xref', nextVisitor(root)]); } catch (e) { Ed.reportError(e); }
   const w = Ed.popToBuffer(b, true);
   b.pt = Ed.lineStartB(b, 2); w.start = 0;
   Ed.message(`${xs.length} ${what}`);
@@ -996,25 +1039,27 @@ function list(xs: Xref[], root: string, what: string) {
 /* KIND about point in the current buffer: a single place of a definition's kind visited, else the places listed;
    point's place recorded first either way (xref-go-back, and C-o in the buffer). */
 async function find(name: string) {
-  const kind = XREF_KINDS[name], b = cur();
-  const xs = await ask(b, kind), s = ofBuffer.get(b);
-  if (!E.buffers.includes(b) || cur() !== b) return false;
-  const one = xs.length === 1 && !kind.list;
-  if (one) need(xs[0]);
-  pushBack(b);
-  EvilCore.pushJump(b, b.pt);
-  if (one) await visitXref(xs[0]);
-  else list(xs, s ? s.root : '/', kind.what);
+  const kind = XREF_KINDS[name], b = cur(), s = ofBuffer.get(b);
+  const xs = await ask(b, kind);
+  if (!s || ofBuffer.get(b) !== s || !E.buffers.includes(b) || cur() !== b) return false;
+  const f = Ed.host.files!, one = xs.length === 1 && !kind.list && inProject(f, xs[0].path, s.root);
+  if (one && !f.exists(xs[0].path)) return signal('user-error', `${oneLine(abbr(xs[0].path), 200)}: no such file`);
+  const pt = b.pt;
+  if (one) visitXref(xs[0], s.root, false);
+  pushBack(b, pt);
+  EvilCore.pushJump(b, pt);
+  if (!one) list(xs, s.root, kind.what);
   return false;
 }
 /* The row at point of *xref* or a diagnostics list, the window to visit it in (another, not showing the list,
    split from it when there is none) and the list's own. */
 function rowHere() {
-  const b = cur(), xr = xrefRows.get(b), rows = xr || diagRows.get(b), x = rows && rows.get(Ed.lineNoB(b, b.pt));
-  if (!x) return signal('user-error', xr ? 'No reference here' : 'No diagnostic here');
+  const b = cur(), xr = xrefRows.get(b), rows = xr?.rows || diagRows.get(b), x = rows?.get(Ed.lineNoB(b, b.pt));
+  const root = xr?.root ?? diagLists.get(b)?.s.root;
+  if (!x || !root) return signal('user-error', xr ? 'No reference here' : 'No diagnostic here');
   const here = E.sel!, others = Ed.windowList().filter(w => w !== here && w.buffer !== b);
   const there = others.find(w => !w.popup) || others[0] || Ed.splitWindow(here, 'above');
-  return { x, here, there };
+  return { x, root, here, there };
 }
 const XREF_DOC = "Asks this buffer's language server; point's place is recorded first, for xref-go-back (M-,). Several places are listed in *xref*.";
 CMD('xref-find-definitions', '', '', `Go to the definition of the identifier at point (g d, M-.). ${XREF_DOC}`, () => find('definition'));
@@ -1023,10 +1068,10 @@ CMD('eglot-find-implementation', '', '', `Go to the implementation of the identi
 CMD('eglot-find-typeDefinition', '', '', `Go to the definition of the type of the identifier at point. ${XREF_DOC}`, () => find('typeDefinition'));
 CMD('eglot-find-declaration', '', '', `Go to the declaration of the identifier at point. ${XREF_DOC}`, () => find('declaration'));
 /* Visit the place of the row at point in another window, selecting it; with STAY the list's window stays selected. */
-async function visitRow(stay: boolean) {
-  const { x, here, there } = rowHere();
+function visitRow(stay: boolean) {
+  const { x, root, here, there } = rowHere();
   Ed.selectWindow(there);
-  try { await visitXref(x); } finally { if (stay && Ed.windowList().includes(here)) Ed.selectWindow(here); }
+  try { visitXref(x, root, true); } finally { if (stay && Ed.windowList().includes(here)) Ed.selectWindow(here); }
   return false;
 }
 CMD('xref-goto-xref', '', '', 'Visit the place of the *xref* row at point in another window and select it (RET); xref-go-back (M-,) returns to where the list was asked for.', () => visitRow(false));
@@ -1181,16 +1226,13 @@ CMD('eldoc', '', '', "Show the documentation of the identifier at point in the e
 
 /* ---- diagnostics ---- */
 
-/* A file keeps at most DIAG_FILE_MAX diagnostics of a publish and a session at most DIAG_FILES_MAX files with
-   some (a publish for one more is dropped); a message is cut at DIAG_MESSAGE_MAX characters, a source and code at
-   DIAG_SOURCE_MAX, a list row's message at DIAG_ROW_MAX, and the echo area's text at HOVER_MAX. */
+/* Bound retained strings and JSON structure across publishes, not just each frame. */
 const DIAG_FILE_MAX = 1000, DIAG_FILES_MAX = 2000, DIAG_MESSAGE_MAX = 2000, DIAG_SOURCE_MAX = 100, DIAG_ROW_MAX = 500;
+const DIAG_SESSION_UNITS = 2 * 1024 * 1024, DIAG_DATA_UNITS = 2048, DIAG_ROWS_MAX = 1000;
 /* LSP's severities 1 to 4 as flymake names them: an information and a hint are both notes. */
 const SEVERITY = ['', 'error', 'warning', 'note', 'note'];
-/* A diagnostic as published: its range (from 0, UTF-16 units), severity (1 to 4, an absent one an error), message
-   and where it comes from (its source and code, '' for none); RAW is the diagnostic as published, given back to the
-   server in a code action request's context (its code and data are the server's own). */
-interface Diag { line: number; character: number; endLine: number; endCharacter: number; severity: number; message: string; source: string; raw: Record<string, unknown> }
+/* RAW is the bounded diagnostic sent back in a code action context. */
+interface Diag { line: number; character: number; endLine: number; endCharacter: number; severity: number; message: string; source: string; raw: Record<string, unknown>; units: number }
 /* A buffer's diagnostics placed in its text: positions in buffer.temps that follow its edits until the next
    publish, and the counts of errors, warnings and notes. */
 interface Placed { s: Session; path: string; items: { d: Diag; start: EdTempMarker; end: EdTempMarker }[]; counts: [number, number, number] }
@@ -1204,19 +1246,58 @@ const diagRows = new WeakMap<EdBuffer, Map<number, Xref>>();
 /* The diagnostics at point in the echo area (and the buffer they are of). */
 let diagShown: { b: EdBuffer; text: string } | null = null;
 
+/* Own the string rather than retaining a slice of the incoming frame. */
+const ownText = (text: string) => text.length < 13 ? text : Array.from(text).join('');
+function diagnosticData(value: unknown) {
+  let used = 0;
+  const copy = (v: unknown, depth: number): unknown => {
+    if (depth > 16 || (used += 16) > DIAG_DATA_UNITS) { used = DIAG_DATA_UNITS + 1; return; }
+    if (typeof v === 'string') { used += v.length; return used <= DIAG_DATA_UNITS ? ownText(v) : undefined; }
+    if (v === null || typeof v === 'boolean' || typeof v === 'number') return v;
+    if (Array.isArray(v)) {
+      const out = [];
+      for (const x of v) {
+        out.push(copy(x, depth + 1));
+        if (used > DIAG_DATA_UNITS) return;
+      }
+      return out;
+    }
+    if (v && typeof v === 'object') {
+      const obj = v as Record<string, unknown>, out: Record<string, unknown> = Object.create(null);
+      for (const k in obj) if (Object.hasOwn(obj, k)) {
+        if ((used += k.length) > DIAG_DATA_UNITS) return;
+        out[k] = copy(obj[k], depth + 1);
+        if (used > DIAG_DATA_UNITS) return;
+      }
+      return out;
+    }
+  };
+  const data = copy(value, 0);
+  return used <= DIAG_DATA_UNITS ? { data, units: used } : null;
+}
 /* One published diagnostic, or null when it is not one (no range, no message). */
 function diagOf(it: unknown): Diag | null {
   if (!it || typeof it !== 'object') return null;
-  const o = it as { range?: { start?: { line?: unknown; character?: unknown }; end?: { line?: unknown; character?: unknown } }; severity?: unknown; message?: unknown; source?: unknown; code?: unknown };
+  const o = it as { range?: { start?: { line?: unknown; character?: unknown }; end?: { line?: unknown; character?: unknown } }; severity?: unknown; message?: unknown; source?: unknown; code?: unknown; data?: unknown; tags?: unknown };
   const r = o.range, st = r && typeof r === 'object' ? r.start : undefined, en = r && typeof r === 'object' ? r.end : undefined;
   if (!st || !en || !isCount(st.line) || !isCount(st.character) || !isCount(en.line) || !isCount(en.character) || typeof o.message !== 'string') return null;
   const severity = o.severity === 1 || o.severity === 2 || o.severity === 3 || o.severity === 4 ? o.severity : 1;
-  const code = typeof o.code === 'string' || (typeof o.code === 'number' && Number.isFinite(o.code)) ? String(o.code) : '';
-  const source = cut(clean([typeof o.source === 'string' ? o.source : '', code].filter(Boolean).join(' ')).replace(/\s+/g, ' ').trim(), DIAG_SOURCE_MAX);
+  const message = ownText(cut(o.message, DIAG_MESSAGE_MAX));
+  const code = typeof o.code === 'string' ? ownText(cut(o.code, DIAG_SOURCE_MAX)) : typeof o.code === 'number' && Number.isFinite(o.code) ? o.code : undefined;
+  const rawSource = typeof o.source === 'string' ? ownText(cut(o.source, DIAG_SOURCE_MAX)) : undefined;
+  const source = oneLine([rawSource, code].filter(x => x !== undefined).join(' '), DIAG_SOURCE_MAX);
+  const raw: Record<string, unknown> = { message };
+  if (o.severity === severity) raw.severity = severity;
+  if (code !== undefined) raw.code = code;
+  if (rawSource !== undefined) raw.source = rawSource;
+  if (Array.isArray(o.tags) && o.tags.length <= 2 && o.tags.every(k => k === 1 || k === 2)) raw.tags = o.tags.slice();
+  const data = o.data === undefined ? null : diagnosticData(o.data);
+  if (data) raw.data = data.data;
   const backwards = en.line < st.line || (en.line === st.line && en.character < st.character);
   return {
     line: st.line, character: st.character, endLine: backwards ? st.line : en.line, endCharacter: backwards ? st.character : en.character,
-    severity, message: cut(clean(o.message).trim(), DIAG_MESSAGE_MAX), source, raw: o as Record<string, unknown>,
+    severity, message: clean(message).trim(), source, raw,
+    units: 192 + message.length * 2 + source.length + (rawSource?.length ?? 0) + (typeof code === 'string' ? code.length : 0) + (data?.units ?? 0),
   };
 }
 const byPlace = (a: { line: number; character: number }, c: { line: number; character: number }) => a.line - c.line || a.character - c.character;
@@ -1238,12 +1319,22 @@ function published(s: Session, params: unknown) {
   if (!path || !Array.isArray(diagnostics)) return;
   const b = bufferAt(s, path), d = b ? docs.get(b) : undefined;
   if (d && isCount(version) && version < d.sent) return;
-  const list: Diag[] = [];
-  for (const it of diagnostics) { if (list.length >= DIAG_FILE_MAX) break; const x = diagOf(it); if (x) list.push(x); }
-  list.sort((a, c) => byPlace(a, c) || a.severity - c.severity);
-  if (!list.length) s.diags.delete(path);
-  else if (s.diags.has(path) || s.diags.size < DIAG_FILES_MAX) s.diags.set(path, list);
-  else return;
+  const previous = s.diags.get(path);
+  if (!previous && s.diags.size >= DIAG_FILES_MAX) return;
+  const base = s.diagUnits - (previous?.units ?? 0), list: Diag[] = [];
+  let units = path.length + 64;
+  for (let i = 0; i < DIAG_FILE_MAX && i < diagnostics.length; i++) {
+    const x = diagOf(diagnostics[i]);
+    if (!x) continue;
+    if (base + units + x.units > DIAG_SESSION_UNITS) break;
+    units += x.units;
+    list.push(x);
+  }
+  if (list.length) {
+    list.sort((a, c) => byPlace(a, c) || a.severity - c.severity);
+    s.diags.set(ownText(path), { items: list, units });
+  } else s.diags.delete(path);
+  s.diagUnits = base + (list.length ? units : 0);
   if (b) place(s, b);
   diagsChanged(s);
 }
@@ -1254,15 +1345,16 @@ function offsetsIn(t: string) {
     const c = t.charCodeAt(i);
     if (c === 10 || (c === 13 && t.charCodeAt(i + 1) !== 10)) starts.push(i + 1);
   }
-  return (line: number, character: number) => {
-    if (line >= starts.length) return t.length;
+  const at = (line: number, character: number, strict = false) => {
+    if (line >= starts.length) return strict ? -1 : t.length;
     const i = starts[line];
     let end = line + 1 < starts.length ? starts[line + 1] - 1 : t.length;
     if (end > i && t.charCodeAt(end) === 10 && t.charCodeAt(end - 1) === 13) end--;
-    let p = Math.min(end, i + character);
-    if (p > i && isHigh(t.charCodeAt(p - 1)) && isLow(t.charCodeAt(p))) p--;
-    return p;
+    if (strict && character > end - i) return -1;
+    const p = Math.min(end, i + character);
+    return p > i && isHigh(t.charCodeAt(p - 1)) && isLow(t.charCodeAt(p)) ? (strict ? -1 : p - 1) : p;
   };
+  return { at, lines: starts.length };
 }
 /* B's diagnostics from S placed in its text. They are of the text the server holds (its document's, else the
    buffer's own): an edit not yet sent (one change, from the common prefix and suffix) moves those after it. */
@@ -1270,10 +1362,10 @@ function place(s: Session, b: EdBuffer) {
   unplace(b);
   const f = Ed.host.files;
   if (!f || !b.file || H.remoteFiles?.isPath(b.file)) return;
-  const path = f.resolve(b.file), list = s.diags.get(path);
+  const path = f.resolve(b.file), list = s.diags.get(path)?.items;
   if (!list) return;
   const d = docs.get(b), base = d && d.s === s && live(d) ? d.text : b.text, now = b.text;
-  const at = offsetsIn(base);
+  const { at } = offsetsIn(base);
   let pre = 0, suf = 0;
   if (now !== base) {
     const n = Math.min(base.length, now.length);
@@ -1308,6 +1400,7 @@ function unplace(b: EdBuffer) {
 /* S's server ended or was shut down: what it published is forgotten (a server started again publishes afresh). */
 function dropDiags(s: Session) {
   s.diags.clear();
+  s.diagUnits = 0;
   for (const b of s.buffers) if (placed.get(b)?.s === s) unplace(b);
   diagsChanged(s);
 }
@@ -1368,36 +1461,38 @@ function rowsOf(s: Session, path: string) {
       const pos = Math.min(it.start.pos, b.rope.length), n = Ed.lineNoB(b, pos);
       out.push({ x: { path, line: n - 1, character: pos - Ed.lineStartB(b, n) }, d: it.d });
     }
-  } else for (const d of s.diags.get(path) || []) out.push({ x: { path, line: d.line, character: d.character }, d });
+  } else for (const d of s.diags.get(path)?.items ?? []) out.push({ x: { path, line: d.line, character: d.character }, d });
   return out.sort((a, c) => byPlace(a.x, c.x) || a.d.severity - c.d.severity);
 }
 /* Draw the list LB of DL: for each file (by name, relative to the session's root when under it) a heading, then
    a row for each diagnostic, `LINE:COL  SEVERITY  MESSAGE  (SOURCE)`, the message on one line; point stays on its
    line. The error list's entries for them, and how many. */
 function drawDiags(lb: EdBuffer, dl: DiagList) {
-  const s = dl.s, top = s.root.replace(/\/+$/, '') + '/';
+  const s = dl.s, f = Ed.host.files!;
   const paths = dl.path ? [dl.path] : [...s.diags.keys()].sort();
   const out: string[] = [], rows = new Map<number, Xref>(), errors: SchemeValue[] = [];
-  for (const path of paths) {
+  all: for (const path of paths) {
     const rs = rowsOf(s, path);
     if (!rs.length) continue;
-    out.push(path.startsWith(top) ? path.slice(top.length) : abbr(path));
+    const inside = inProject(f, path, s.root);
+    out.push(oneLine(inside ? under(path, s.root)! : abbr(path) + ' [outside project]', 300));
     const w = Math.max(...rs.map(r => `${r.x.line + 1}:${r.x.character + 1}`.length));
     for (const { x, d } of rs) {
+      if (rows.size >= DIAG_ROWS_MAX) { out.push(`Additional diagnostics not shown (limit ${DIAG_ROWS_MAX})`); break all; }
       const msg = cut(d.message.replace(/\s*\n\s*/g, ' '), DIAG_ROW_MAX), sev = SEVERITY[d.severity];
       out.push(`  ${`${x.line + 1}:${x.character + 1}`.padEnd(w)}  ${sev.padEnd(7)}  ${msg}${d.source ? `  (${d.source})` : ''}`);
       rows.set(out.length, x);
-      errors.push(L.list(path, x.line + 1, x.character + 1, `${sev}: ${msg}`, intern('utf-16')));
+      if (inside) errors.push(L.list(path, x.line + 1, x.character + 1, `${sev}: ${msg}`, intern('utf-16')));
     }
   }
-  if (!errors.length) out.push(s.state === 'stopping' || s.state === 'stopped' ? `No diagnostics: ${label(s)} was shut down` : 'No diagnostics');
+  if (!rows.size) out.push(s.state === 'stopping' || s.state === 'stopped' ? `No diagnostics: ${label(s)} was shut down` : 'No diagnostics');
   const line = Ed.lineNoB(lb, lb.pt);
   lb.readOnly = false; lb.text = out.join('\n') + '\n'; lb.readOnly = true; lb.modified = false;
   lb.mode = 'flymake-diagnostics-buffer-mode'; lb.evilState = 'motion'; Ed.clearUndo(lb); Ed.clearEditLog(lb);
   lb.pt = Ed.lineStartB(lb, Math.min(line, Ed.lineCountB(lb)));
   for (const w of Ed.windowList()) if (w.buffer === lb && w !== E.sel) w.pt = lb.pt;
   diagRows.set(lb, rows);
-  return errors;
+  return { errors: errorList(errors), count: rows.size };
 }
 /* The sessions whose diagnostics changed since the lists were last drawn, and the timer that draws them. */
 const diagDirty = new Set<Session>();
@@ -1417,7 +1512,7 @@ function diagsChanged(s: Session) {
       if (!E.buffers.includes(lb) || lb.mode !== 'flymake-diagnostics-buffer-mode') { diagLists.delete(lb); continue; }
       if (!dirty.has(dl.s)) continue;
       const errors = drawDiags(lb, dl);
-      try { L.call('next-error-replace-list!', [dl.owner, L.list(...errors)]); } catch (e) { Ed.reportError(e); }
+      try { L.call('next-error-replace-list!', [dl.owner, errors.errors]); } catch (e) { Ed.reportError(e); }
     }
     Ed.scheduleRender();
   }, timing.diagnostics);
@@ -1432,11 +1527,11 @@ function showDiags(project: boolean) {
   const lb = Ed.getBufferCreate(name), dl: DiagList = { s, path, owner: name };
   diagLists.set(lb, dl);
   lb.pt = 0;
-  const errors = drawDiags(lb, dl);
-  L.call('next-error-set-list!', [L.list(...errors), dl.owner]);
+  const { errors, count } = drawDiags(lb, dl);
+  L.call('next-error-set-list!', [errors, dl.owner, nextVisitor(s.root)]);
   const w = Ed.popToBuffer(lb, true);
-  lb.pt = errors.length ? Ed.lineStartB(lb, 2) : 0; w.start = 0;
-  Ed.message(`${errors.length} diagnostic${errors.length === 1 ? '' : 's'}`);
+  lb.pt = count ? Ed.lineStartB(lb, 2) : 0; w.start = 0;
+  Ed.message(`${count} diagnostic${count === 1 ? '' : 's'}`);
   return false;
 }
 CMD('flymake-show-buffer-diagnostics', '', '', "List this buffer's diagnostics from its language server in *Flymake diagnostics for NAME*, kept up to date as the server publishes: RET visits one, o shows it, M-g n and M-g p step through them.", () => showDiags(false));
@@ -1501,42 +1596,17 @@ function fileEdits(edit: unknown, nm: (p: string) => string): FileEdit[] {
   return out;
 }
 
-/* Who visits a path (by name or true name): the open buffers' names and true names worked out once per edit,
-   not once a file and buffer. */
-function visitors(): (path: string) => EdBuffer | null {
-  const f = Ed.host.files!, by = new Map<string, EdBuffer>();
-  for (const o of E.buffers) {
-    if (!o.file || H.remoteFiles?.isPath(o.file)) continue;
-    const p = f.resolve(o.file);
-    if (!by.has(p)) by.set(p, o);
-    const t = f.truename ? f.truename(p) : p;
-    if (!by.has(t)) by.set(t, o);
-  }
-  return path => by.get(path) || (f.truename ? by.get(f.truename(path)) : undefined) || null;
-}
-/* PATH visited in a buffer of its own without showing it: the selected window keeps its buffer, point and
-   history. Null when it could not be visited. */
-function visitQuietly(path: string): EdBuffer | null {
-  const w = E.sel, keep = w ? { buffer: w.buffer, pt: w.pt, start: w.start, prev: w.prev.slice() } : null;
-  let v: unknown = null;
-  try { v = Ed.visit(path); } catch (e) { v = null; }
-  finally { if (w && keep) { Ed.setWindowBuffer(keep.buffer, w); w.pt = keep.pt; w.start = keep.start; w.prev = keep.prev; } }
-  return v instanceof Ed.Buffer ? v : null;
-}
-/* The ops (descending, for one applyOps batch) that make FE's edits in T, or why not: a place past T's end (the
-   start of the line after its last is its end, as a whole-document edit names it), a range ending before it starts, two that overlap. Inserts at one place keep the server's order. Each edit is cut
-   to what it changes (the text it keeps at both ends left alone, never splitting a surrogate pair or a \r\n), so
-   point and marks in an unchanged part stay. */
-const pastEnd = (p: { line: number; character: number }, lines: number) => p.line > lines || (p.line === lines && p.character > 0);
+/* Validate against real line ends, rejecting out-of-bounds and surrogate-interior positions rather than
+   translating them to a different edit. Trim only unchanged, whole characters and keep insertion order. */
 function opsOf(t: string, fe: FileEdit, nm: (p: string) => string): EdEditOp[] | string {
-  const at = offsetsIn(t);
-  let lines = 1;
-  for (let i = 0; i < t.length; i++) { const c = t.charCodeAt(i); if (c === 10 || (c === 13 && t.charCodeAt(i + 1) !== 10)) lines++; }
+  const { at, lines } = offsetsIn(t);
   const es: { s: number; e: number; text: string; i: number }[] = [];
   for (const [i, x] of fe.edits.entries()) {
-    if (pastEnd(x.start, lines) || pastEnd(x.end, lines)) return `an edit of ${nm(fe.path)} is past its last line, ${lines}`;
+    if (x.start.line >= lines || x.end.line >= lines) return `an edit of ${nm(fe.path)} is past its last line, ${lines}`;
     if (byPlace(x.end, x.start) < 0) return `an edit of ${nm(fe.path)} ends before it starts`;
-    es.push({ s: at(x.start.line, x.start.character), e: at(x.end.line, x.end.character), text: x.text, i });
+    const s = at(x.start.line, x.start.character, true), e = at(x.end.line, x.end.character, true);
+    if (s < 0 || e < 0) return `an edit of ${nm(fe.path)} has an invalid UTF-16 position`;
+    es.push({ s, e, text: x.text, i });
   }
   /* by place; at one place an insertion first, then the server's order */
   es.sort((a, c) => a.s - c.s || (a.e === a.s ? 0 : 1) - (c.e === c.s ? 0 : 1) || a.i - c.i);
@@ -1555,111 +1625,67 @@ function opsOf(t: string, fe: FileEdit, nm: (p: string) => string): EdEditOp[] |
   return ops;
 }
 
-/* Apply S's server's workspace EDIT, all of it or none: every file is checked before any is changed, and a
-   refusal (a user-error saying why) changes nothing and leaves no buffer it opened. A file must be in S's root and
-   on this machine; an open one must be writable and hold the text the server made the edit against: a version
-   given must be the one it was last told of, and the buffer must have no edit it was not told of (no version:
-   the same, or for a buffer that is not its document, no unsaved change). A file not open is visited (its mode
-   on, so its server is told of it) without being shown. Each buffer's edits are one batch and one undo step;
-   OWN's step is the command's (the command loop records it). The buffers are left unsaved. Gives how many edits
-   were made in how many files, and how many files were visited for it. HELD, for an edit answering a request, is
-   the text the server held of each of its documents when the request was sent, by path (heldBy): a document whose
-   text changed since (a didChange sent while the server worked), opened since, or closed since (its buffer killed,
-   so the file would be visited afresh from the disk) is refused too, a version named or not. */
-function applyEdit(s: Session, edit: unknown, own: EdBuffer | null, held: Map<string, string> | null): { edits: number; files: number; opened: number; changed: EdBuffer[] } {
-  /* Visiting a file asks every open buffer's true name (Ed.visit's same-file check), so a thousand files visited
-     would ask a million: each path's true name is asked of the disk once while the edit is checked and applied,
-     all of it in one turn of the loop. */
-  const f = Ed.host.files, real = f && f.truename;
-  if (!f || !real) return applyEditNow(s, edit, own, held);
-  const known = new Map<string, string>();
-  f.truename = (p: string) => { let t = known.get(p); if (t === undefined) known.set(p, t = real.call(f, p)); return t; };
-  try { return applyEditNow(s, edit, own, held); } finally { f.truename = real; }
-}
-/* The text S's server holds of each of its documents, now, by the document's path and true name: by path, not by
-   buffer, so a document closed before the answer comes is still known to have been the server's. */
-function heldBy(s: Session): Map<string, string> {
-  const m = new Map<string, string>(), f = Ed.host.files!;
-  for (const b of E.buffers) {
+interface HeldDoc { b: EdBuffer; d: Doc; sent: number; text: string; stamp: string | null }
+interface Held { s: Session; root: string | null; gen: number; paths: Map<string, HeldDoc> }
+
+/* A reopened buffer is not a document the server held at request time, even with identical text. */
+function heldBy(s: Session): Held {
+  const f = Ed.host.files!, paths = new Map<string, HeldDoc>();
+  for (const b of s.buffers) {
     const d = docs.get(b);
     if (!d || d.s !== s || !live(d)) continue;
-    const p = f.resolve(d.file);
-    m.set(p, d.text);
-    if (f.truename) m.set(f.truename(p), d.text);
+    paths.set(d.path, { b, d, sent: d.sent, text: d.text, stamp: b.disk?.stamp ?? null });
   }
-  return m;
+  return { s, root: f.truename?.(s.root) ?? null, gen: s.gen, paths };
 }
-function applyEditNow(s: Session, edit: unknown, own: EdBuffer | null, held: Map<string, string> | null): { edits: number; files: number; opened: number; changed: EdBuffer[] } {
-  const f = Ed.host.files;
-  if (!f) return refuse('there are no files here');
-  const root = s.root.replace(/\/+$/, '') || '/', rootTrue = f.truename ? f.truename(root) : root;
-  const inRoot = (p: string) => root === '/' || p === root || p.startsWith(root + '/');
-  /* a file as the messages name it: from the root when under it */
-  const nm = (p: string) => cut(clean(root !== '/' && p.startsWith(root + '/') ? p.slice(root.length + 1) : abbr(p)).replace(/\n/g, ' '), 200);
-  const visiting = visitors();
-  const fes = fileEdits(edit, nm).filter(fe => fe.edits.length);
-  const plan: { fe: FileEdit; b: EdBuffer | null }[] = [];
-  for (const fe of fes) {
-    const shown = nm(fe.path);
-    const t = f.truename ? f.truename(fe.path) : fe.path;
-    if (!inRoot(fe.path) || !(rootTrue === '/' || t === rootTrue || t.startsWith(rootTrue + '/'))) refuse(`${shown} is not in ${nm(root)}`);
-    if (Ed.sync && Ed.sync.started && H.servedPath && H.servedPath(fe.path)) refuse(`${shown} is edwind's: edit it there`);
-    /* the text the server held of this file when the request was sent; undefined when it was not its document then */
-    const was = held ? (held.has(fe.path) ? held.get(fe.path) : held.get(t)) : undefined;
-    const b = visiting(fe.path);
-    if (!b) {
-      if (was !== undefined) refuse(`${shown} was closed while the server worked`);
-      if (!f.exists(fe.path)) refuse(`${shown}: no such file`);
-      if (fe.version !== null) refuse(`${shown} is not open, but the edit is of its version ${fe.version}`);
-      plan.push({ fe, b: null });
-      continue;
-    }
-    if (b.shared) refuse(`${nm(fe.path)} is edwind's: edit it there`);
-    if (b.readOnly) refuse(`${nm(fe.path)} is read-only`);
-    const d = docs.get(b), ours = !!d && d.s === s && live(d);
-    /* held: the file must hold the text the server held of it, and a document of the server not held then was opened since */
-    if (held && (was !== undefined ? was !== b.text : ours)) refuse(`${nm(fe.path)} has changed since the server made the edit`);
-    if (ours && b.text !== d!.text) refuse(`${nm(fe.path)} has changed since the server made the edit`);
-    if (fe.version !== null && (!ours || fe.version !== d!.sent)) refuse(`${nm(fe.path)} is not the version the edit is of (${fe.version}${ours ? `; the server was told of ${d!.sent}` : ''})`);
-    if (!ours && b.modified) refuse(`${nm(fe.path)} has changes its server was not told of`);
-    plan.push({ fe, b });
-  }
-  const opened: EdBuffer[] = [];
-  const give = (why: string): never => {
-    for (const b of opened) if (E.buffers.includes(b)) { b.modified = false; L.call('kill-buffer', [b]); }
-    return refuse(why);
-  };
-  for (const p of plan) {
-    if (p.b) continue;
-    const b = visitQuietly(p.fe.path);
-    if (!b) give(`${nm(p.fe.path)} could not be visited`);
-    if (!opened.includes(b!)) opened.push(b!);
-    if (b!.readOnly) give(`${nm(p.fe.path)} is read-only`);
-    p.b = b;
-  }
-  const batches: { b: EdBuffer; ops: EdEditOp[] }[] = [];
-  for (const p of plan) {
-    if (batches.some(x => x.b === p.b)) give(`it names ${nm(p.fe.path)} twice`);
-    const ops = opsOf(p.b!.text, p.fe, nm);
-    if (typeof ops === 'string') give(ops);
-    batches.push({ b: p.b!, ops: ops as EdEditOp[] });
-  }
+
+/* Preflight without visiting anything or firing hooks. Revalidate the paths and regular-file stamps just
+   before core commits the batches. Only the held buffers are modified, not the filesystem. */
+function applyEdit(s: Session, edit: unknown, own: EdBuffer, held: Held | null) {
+  const f = Ed.host.files, root = s.root;
+  const nm = (p: string) => cut(clean(under(p, root) ?? abbr(p)).replace(/\n/g, ' '), 200);
+  const fes = fileEdits(edit, nm);
+  if (!f?.truename || !f.stamp || !held?.root || held.s !== s || held.gen !== s.gen)
+    return refuse('the server or the project file identities are no longer available');
+  const canonicalRoot = held.root;
+  const batches: { b: EdBuffer; ops: EdEditOp[]; h: HeldDoc }[] = [];
+  const targets = new Set<string>();
   let edits = 0;
-  const changed: EdBuffer[] = [];
-  for (const { b, ops } of batches) {
-    if (!ops.length) continue;
-    if (b !== own) Ed.flushPendingUndo(b);
-    const before = b === own ? null : Ed.snap(b), pin = b.pin;
-    /* Keep the off-current batch's deltas through periodic log trimming until its edge is recorded. */
-    if (before) b.pin = Math.min(pin, before.ver);
-    try {
-      Ed.applyOps(b, ops);
-      b.modified = true;
-      if (before) Ed.recordUndo(b, before, false);
-    } finally { if (before) b.pin = pin; }
-    edits += ops.length; changed.push(b);
+  for (const fe of fes) {
+    if (!fe.edits.length) continue;
+    const name = nm(fe.path);
+    if (under(fe.path, root) === null || under(f.truename(fe.path), canonicalRoot) === null)
+      return refuse(`${name} is not in ${nm(root)}`);
+    const h = held.paths.get(fe.path);
+    if (!h) return refuse(`${name} was not synced to this server when it was asked`);
+    const { b, d, sent, text } = h;
+    if (docs.get(b) !== d || !live(d) || ofBuffer.get(b) !== s || !E.buffers.includes(b))
+      return refuse(`${name} was closed or reopened while the server worked`);
+    if (b.readOnly) return refuse(`${name} is read-only`);
+    if (b.shared || b.file !== d.file || b.mode !== d.mode || (Ed.sync?.started && H.servedPath?.(d.path)))
+      return refuse(`${name} is no longer the same local buffer`);
+    if (sent !== d.sent || text !== d.text || text !== b.text)
+      return refuse(`${name} has changed since the server made the edit`);
+    if (fe.version !== null && fe.version !== sent)
+      return refuse(`${name} is not the version the edit is of (${fe.version}; the server was told of ${sent})`);
+    if (!d.canonical || !h.stamp) return refuse(`${name} has no verified local file identity`);
+    if (targets.has(d.canonical) || targets.has(h.stamp)) return refuse(`it names ${name} twice`);
+    targets.add(d.canonical); targets.add(h.stamp);
+    const ops = opsOf(text, fe, nm);
+    if (typeof ops === 'string') return refuse(ops);
+    batches.push({ b, ops, h });
+    edits += ops.length;
   }
-  return { edits, files: changed.length, opened: opened.length, changed };
+  if (f.truename(root) !== canonicalRoot) return refuse('the project directory has changed');
+  for (const { h: { b, d, stamp } } of batches) {
+    const t = f.truename(d.path);
+    if (t !== d.canonical || under(t, canonicalRoot) === null || b.disk?.stamp !== stamp || f.stamp(t) !== stamp ||
+        f.stamp(d.path) !== stamp || f.truename(d.path) !== t)
+      return refuse(`${nm(d.path)} has changed on disk or no longer names the same project file`);
+  }
+  const changed = batches.filter(x => x.ops.length);
+  if (changed.length) Ed.applyWorkspaceOps(changed, own);
+  return { edits, files: changed.length, changed: changed.map(x => x.b) };
 }
 
 /* The identifier at point in B, offered as the new name's start: letters, digits, _ and $. */
@@ -1673,10 +1699,10 @@ function identifierAt(b: EdBuffer) {
 CMD('eglot-rename', async () => {
   const b = cur(), old = identifierAt(b);
   return [await Ed.readMini(old ? `Rename ${old} to: ` : 'Rename to: ', old)];
-}, 'NEWNAME', "Rename the identifier at point to NEWNAME everywhere this buffer's language server finds it: its edit is applied to every file it names or to none, each buffer's part one undo step; files not open are visited for it, and nothing is saved.", async ([n]: SchemeValue[]) => {
+}, 'NEWNAME', "Rename the identifier at point to NEWNAME. All files in the server's edit must already be synced and unchanged, or none is edited. Each buffer's part is one undo step; nothing is saved.", async ([n]: SchemeValue[]) => {
   const b = cur(), name = (typeof n === 'string' ? n : '').trim();
   if (!name) return signal('user-error', 'No new name given');
-  let held: Map<string, string> | null = null;
+  let held: Held | null = null;
   const res = await askAt(b, 'textDocument/rename', 'renameProvider', 'renames', { newName: name }, s => { held = heldBy(s); });
   const s = ofBuffer.get(b);
   if (!E.buffers.includes(b)) return false;
@@ -1687,8 +1713,8 @@ CMD('eglot-rename', async () => {
   Ed.message(`Renamed to ${cut(clean(name), 200)}: ${editCount(r)}, not saved`);
   return false;
 });
-const editCount = (r: { edits: number; files: number; opened: number }) =>
-  `${r.edits} edit${r.edits === 1 ? '' : 's'} in ${r.files} file${r.files === 1 ? '' : 's'}${r.opened ? ` (${r.opened} visited for it)` : ''}`;
+const editCount = (r: { edits: number; files: number }) =>
+  `${r.edits} edit${r.edits === 1 ? '' : 's'} in ${r.files} file${r.files === 1 ? '' : 's'}`;
 
 /* ---- code actions ---- */
 
@@ -1700,10 +1726,6 @@ const ACTION_MAX = 500;
    (null: none) and its command (null: none): the name the server knows it by and its arguments, given back as they
    came. A bare Command is an action with a command alone. */
 interface CodeAction { title: string; kind: string; preferred: boolean; edit: object | null; command: { name: string; args: unknown[] | undefined } | null }
-/* The command a server runs for a code action while it runs: the session, the buffer it was chosen in and what the
-   server's own edits (workspace/applyEdit) did meanwhile: their edits, the buffers they changed (one edited twice
-   counted once) and the files visited for them. One at a time: the command loop holds the keys while it waits. */
-let executing: { s: Session; b: EdBuffer; edits: number; changed: Set<EdBuffer>; opened: number; refused: string | null } | null = null;
 
 /* A Command ({title, command, arguments}) as code action requests give it, or null when it is malformed. */
 function commandOf(c: unknown): CodeAction['command'] {
@@ -1756,7 +1778,7 @@ async function askActions(b: EdBuffer, only: string[] | null) {
   /* kept as positions that follow edits while the server is waited for */
   const lo = { pos: lo0 }, hi = { pos: hi0 };
   b.temps.add(lo); b.temps.add(hi);
-  let held: Map<string, string> | null = null;
+  let held: Held | null = null;
   const params: Record<string, unknown> = { position: undefined };
   let res: unknown;
   try {
@@ -1773,7 +1795,7 @@ async function askActions(b: EdBuffer, only: string[] | null) {
   /* the kinds asked for alone, as LSP has the client filter them (a bare Command has no kind) */
   const wanted = (a: CodeAction) => !only || only.some(k => a.kind === k || a.kind.startsWith(k + '.'));
   for (const it of Array.isArray(res) ? res : []) { if (actions.length >= ACTION_MAX) break; const a = actionOf(it); if (a && wanted(a)) actions.push(a); }
-  return { s, actions, held: held as Map<string, string> | null };
+  return { s, actions, held: held as Held | null };
 }
 
 /* Choose one of ACTIONS in the minibuffer, the server's preferred ones first (the first selected), each shown by its
@@ -1790,16 +1812,12 @@ async function pickAction(actions: CodeAction[]): Promise<CodeAction> {
   return by.get(name)!;   // require: one of them
 }
 
-/* Carry out A, chosen in B from S's answer (HELD: the text the server held of each document when it was asked): a
-   command the server does not name among its own (executeCommandProvider) is refused, and one it does is run only
-   once the user says yes. Then the edit, all or none (applyEdit, one undo step a buffer, the current buffer's the
-   command's), and then the command (workspace/executeCommand), during which the server's own edits are applied as
-   any workspace edit is (serverEdit). A refused edit runs no command. */
-async function runAction(s: Session, b: EdBuffer, a: CodeAction, held: Map<string, string> | null) {
+/* A named command runs only with approval and only if its attached edit passed preflight. */
+async function runAction(s: Session, b: EdBuffer, a: CodeAction, held: Held | null) {
   const cmd = a.command, shown = cmd ? cut(clean(cmd.name), 200) : '';
   /* after each wait for the user: B still current and on S, which runs */
   const still = () => {
-    if (!E.buffers.includes(b) || cur() !== b || ofBuffer.get(b) !== s || s.state !== 'running')
+    if (!E.buffers.includes(b) || cur() !== b || ofBuffer.get(b) !== s || s.state !== 'running' || held?.s !== s || held.gen !== s.gen)
       signal('user-error', `${a.title}: dropped, as ${cut(clean(b.name), 200)} is no longer current or its server no longer runs`);
   };
   still();
@@ -1821,41 +1839,15 @@ async function runAction(s: Session, b: EdBuffer, a: CodeAction, held: Map<strin
   if (cmd) {
     /* the command runs on the text as it now is: this buffer and every buffer the edit changed sent first */
     for (const c of new Set([b, ...touched])) flush(c);
-    /* S runs: nothing has waited since still() */
-    const conn = s.conn!;
-    const x = executing = { s, b, edits: 0, changed: new Set<EdBuffer>(), opened: 0, refused: null as string | null };
-    try { await quittable(conn.request('workspace/executeCommand', { command: cmd.name, ...(cmd.args ? { arguments: cmd.args } : {}) }, { timeout: timing.request })); }
-    finally { if (executing === x) executing = null; }
-    const files = x.changed.size;
-    done.push(`${shown} run${files ? `, its edits ${editCount({ edits: x.edits, files, opened: x.opened })}` : ''}${x.refused ? `; an edit of it refused: ${x.refused}` : ''}`);
-    changed = changed || files > 0;
+    const conn = s.conn;
+    if (!conn) return signal('lsp-error', `${label(s)}: not running`);
+    await quittable(conn.request('workspace/executeCommand', { command: cmd.name, ...(cmd.args ? { arguments: cmd.args } : {}) }, { timeout: timing.request }));
+    done.push(`${shown} run`);
   }
   Ed.message(`${a.title}: ${done.join('; ')}${changed ? ', not saved' : ''}`);
   return false;
 }
 
-/* workspace/applyEdit, a server asking for an edit: applied, all or none, only while a command the user let the
-   server run is running; any other edit is refused, the server told why. Each buffer's part is one undo step: the
-   command's own buffer's is the command's while it is still current. */
-function serverEdit(s: Session, params: unknown) {
-  const x = executing;
-  if (!x || x.s !== s) return { applied: false, failureReason: 'Edwin applies a server\'s edit only while it runs a command the user chose' };
-  const edit = params && typeof params === 'object' ? (params as { edit?: unknown }).edit : undefined;
-  try {
-    const r = applyEdit(s, edit, cur() === x.b ? x.b : null, null);
-    x.edits += r.edits; x.opened += r.opened;
-    for (const c of r.changed) x.changed.add(c);
-    /* sent before the answer, so the server's next edit is of the text it now holds */
-    for (const c of r.changed) flush(c);
-    Ed.scheduleRender();
-    return { applied: true };
-  } catch (e) {
-    const why = Ed.errorText(e);
-    x.refused = why;
-    Ed.message(why);
-    return { applied: false, failureReason: why };
-  }
-}
 
 /* The code actions at point or of the region, ONLY those kinds when given: one chosen and carried out; with SOLE,
    a single action is carried out without being chosen. */
@@ -2021,6 +2013,7 @@ async function workspaceSymbols() {
       const r = req = s.conn!.request('workspace/symbol', { query: text }, { timeout: timing.request });
       /* a request is cancelled whenever the input changes: an answer is for the input shown */
       r.then(res => {
+        if (req !== r || E.mini !== m) return;
         req = null;
         take(m, text, symbolsOf(res, null));
       }, e => {
@@ -2031,13 +2024,13 @@ async function workspaceSymbols() {
     }, timing.symbols);
   };
   let label: string;
-  try { label = await Ed.readMini('Workspace symbol: ', '', () => shown.labels, { kind: 'eglot-symbol', require: true, keepOrder: true, filtered: t => t === answered, annotate, onChange }); }
+  try { label = await Ed.readMini('Workspace symbol: ', '', () => shown.labels, { kind: 'eglot-symbol', require: true, keepOrder: true, query: text => text === answered ? '' : text, annotate, onChange }); }
   finally { stop(); }
   const y = shown.by.get(label)!;   // require: one of them
-  need(y.x);
-  pushBack(b);
-  EvilCore.pushJump(b, b.pt);
-  await visitXref(y.x);
+  const pt = b.pt;
+  visitXref(y.x, s.root, true);
+  pushBack(b, pt);
+  EvilCore.pushJump(b, pt);
   return false;
 }
 CMD('consult-eglot-symbols', '', '', "Visit a symbol of the workspace, chosen from those this buffer's language server finds for what is typed (SPC p s), asked again as it changes; point's place is recorded first, for xref-go-back (M-,).", () => workspaceSymbols());
@@ -2207,24 +2200,24 @@ function insertItem(a: CompletionAnswer, it: CompletionItem, b: EdBuffer) {
   const typed = b.pt - a.req;
   if (b.pt < a.req || b.rope.slice(0, a.req) !== a.text.slice(0, a.req) || b.rope.slice(b.pt) !== a.text.slice(a.req))
     refuseItem('the buffer has changed since its server answered');
-  const at = offsetsIn(a.text), here = position(a.text, a.req);
-  let lines = 1;
-  for (let i = 0; i < a.text.length; i++) { const c = a.text.charCodeAt(i); if (c === 10 || (c === 13 && a.text.charCodeAt(i + 1) !== 10)) lines++; }
+  const { at, lines } = offsetsIn(a.text), here = position(a.text, a.req);
   let ms = a.start, me = a.req;
   if (it.range) {
     const r = it.range;
     if (r.start.line !== here.line || r.end.line !== here.line || byPlace(r.start, here) > 0 || byPlace(r.end, here) < 0)
       refuseItem('its edit is not on the line of point, around where it was asked');
-    ms = at(r.start.line, r.start.character); me = at(r.end.line, r.end.character);
+    ms = at(r.start.line, r.start.character, true); me = at(r.end.line, r.end.character, true);
+    if (ms < 0 || me < 0) refuseItem('its edit has an invalid UTF-16 position');
   }
   /* in the text as it is now: before the item's range as the server had it, after it moved on by what was typed */
   /* RANK: 0 an other edit before the item's text, 1 the item's, 2 one after it; I the server's order */
   const main = { s: ms, e: me + typed, text: it.text, rank: 1, i: 0 };
   const all = [main];
   for (const [i, x] of it.extra.entries()) {
-    if (pastEnd(x.start, lines) || pastEnd(x.end, lines)) refuseItem(`one of its other edits is past the last line, ${lines}`);
+    if (x.start.line >= lines || x.end.line >= lines) refuseItem(`one of its other edits is past the last line, ${lines}`);
     if (byPlace(x.end, x.start) < 0) refuseItem('one of its other edits ends before it starts');
-    const s = at(x.start.line, x.start.character), e = at(x.end.line, x.end.character);
+    const s = at(x.start.line, x.start.character, true), e = at(x.end.line, x.end.character, true);
+    if (s < 0 || e < 0) refuseItem('one of its other edits has an invalid UTF-16 position');
     if (e <= ms) all.push({ s, e, text: x.text, rank: 0, i });
     else if (s >= me) all.push({ s: s + typed, e: e + typed, text: x.text, rank: 2, i });
     else refuseItem('one of its other edits overlaps its text');
@@ -2421,7 +2414,7 @@ Ed.defineMinorMode({ name: 'eglot-mode', variable: MODE_VAR, pretty: 'Eglot',
   doc: "Toggle this buffer's use of the language server declared for its mode (define-language-server): on, the server for its project is started when none runs there and is told of the buffer's text and each change, save and close; off, it is told the buffer closed. Visiting a file turns it on when a server is declared for the file's mode. The state is eglot-enabled.",
   body: (on: boolean, b: EdBuffer) => {
     if (!on) { detach(b); return; }
-    try { start(b); } catch (e) { setFlag(b, false); throw e; }
+    try { start(b, true); } catch (e) { setFlag(b, false); throw e; }
   } });
 
 const sessionHere = () => {
@@ -2429,10 +2422,10 @@ const sessionHere = () => {
   if (!s) signal('user-error', 'No language server for this buffer (M-x eglot starts one)');
   return s!;
 };
-CMD('eglot', '', '', "Start the language server for this buffer's mode in its project (the nearest directory up with a .git or a .jj, else the file's), in the project's direnv environment, or use the one already running there, and turn eglot-mode on: the server is told of the buffer. A start returns once the server runs (C-g quits the wait for direnv; the start goes on).", () => {
+CMD('eglot', '', '', "Start the language server for this buffer's mode in its project, or use the one already running there. A project tool may require trust; C-g quits the wait for startup.", () => {
   const had = new Map([...sessions.values()].map(s => [s, s.state]));
   /* what is refused at once (no server, the image's replay) throws here, before any wait */
-  const s = start(cur());
+  const s = start(cur(), true);
   const was = had.get(s);
   if (!was || was === 'failed') return quittable(s.launching!).then(() => false);
   Ed.message(`${label(s)}: ${s.state === 'running' ? 'already running' : s.state}`);
@@ -2440,8 +2433,8 @@ CMD('eglot', '', '', "Start the language server for this buffer's mode in its pr
 });
 CMD('eglot-shutdown', '', '', "Shut down this buffer's language server.", () => { void shutdown(sessionHere()); return false; });
 CMD('eglot-shutdown-all', '', '', 'Shut down every language server.', () => { void shutdownAll(); return false; });
-CMD('eglot-reconnect', '', '', "Shut down this buffer's language server and start it again, in the project's direnv environment as it is now; returns once the server runs.", async () => {
-  const s = await reconnect(sessionHere());
+CMD('eglot-reconnect', '', '', "Shut down this buffer's language server and start it again, resolving the project tool and environment afresh.", async () => {
+  const s = await reconnect(sessionHere(), true);
   if (s) await quittable(s.launching!);
   return false;
 });

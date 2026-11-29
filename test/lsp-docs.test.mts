@@ -465,12 +465,12 @@ test('eglot-mode turns on by itself only where a server can start: no server for
   try { assert.equal(on(visit(project('refuse', 'e.fake', 'x'))), false); }
   finally { host.proc = proc; }
   assert.equal(proc.calls.length, before);
-  /* a program missing: the visit goes on, eglot-mode on until the start (after direnv) fails, then off and said */
+  /* A program missing: the visit goes on, eglot-mode detaches after background resolution fails. */
   L.evalText(`(define-language-server 'gone :modes '(fake-mode) :command '("edwin-no-such-server"))`);
   const d = visit(project('refuse', 'd.fake', 'x'));
   assert.equal(d.text, 'x');
   await until(() => !on(d), 'eglot-mode off once the start failed');
-  assert.match(E.echo, /^eglot: process-error: cannot run edwin-no-such-server/);
+  assert.match(E.echo, /^eglot: process-error: edwin-no-such-server: no executable outside/);
   assert.equal(Ed.lsp.sessionOf(d), null);
 });
 

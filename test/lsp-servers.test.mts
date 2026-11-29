@@ -27,6 +27,12 @@ const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-lsp-ser
 host.files = {
   cwd: tmp, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(tmp, p),
   read: (p: string) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null),
+  readRegular: (p: string, max: number) => {
+    if (!fs.existsSync(p)) return null;
+    const st = fs.lstatSync(p);
+    if (!st.isFile() || st.size > max) throw new Error('not a bounded regular file');
+    return fs.readFileSync(p, 'utf8');
+  },
   write: (p: string, v: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, v); },
   remove: (p: string) => { fs.rmSync(p, { force: true }); },
   list: () => [] as string[], truename: (p: string) => p, label: (p: string) => p, temp: [] as string[],

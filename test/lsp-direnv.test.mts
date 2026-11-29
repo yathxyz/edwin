@@ -1,8 +1,5 @@
-// Language servers in the project's direnv environment (src/lsp.ts's launch over Ed.proc.envFor) in the headless
-// runtime, children through Ed.proc (fake-proc.mts), over a real directory with host.files giving stamps as
-// host-native.ts does. A stand-in direnv first on PATH for the whole suite (this file runs in a process of its
-// own) and a stand-in server that is only in a project's bin/, which only that project's .envrc puts on PATH.
-// The real direnv is never run, and nothing here ever runs `direnv allow`.
+// LSP launches use the shared project trust and executable/environment resolution. These stand-ins only log
+// their argv/environment and speak LSP; the real direnv is never run and nothing runs direnv allow.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -91,6 +88,15 @@ beforeEach(async () => {
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);
 });
 
+async function withTrustAnswer<T>(answer: boolean, action: () => Promise<T>): Promise<T> {
+  const ask = Ed.yesOrNo;
+  Ed.yesOrNo = async (prompt: string) => { assert.match(prompt, /^Trust this project to run its own tools\?/); return answer; };
+  try { return await action(); } finally { Ed.yesOrNo = ask; }
+}
+async function approve(root: string) {
+  assert.equal(await withTrustAnswer(true, () => Ed.proc.requestProjectTrust(root)), true);
+}
+
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await sleep(10); } };
 const isErr = (kind: string) => (e: unknown) => L.S.conditionIs(e, kind);
@@ -121,10 +127,17 @@ function run(command: string, b: unknown) {
   return L.call(command, []);
 }
 
-test("a server only on the project's direnv PATH is found and started there; with no .envrc it is not", async () => {
+test("B1: auto-start never invokes the project-only tool or direnv; explicit trust allows both", async () => {
   const p = project('found', 'PATH_add bin # found');
   const n = direnvCalls().length, m = serverCalls().length;
-  await run('eglot', p.b);
+  Ed.setWindowBuffer(p.b);
+  L.call('lsp--ensure', []);
+  await until(() => !Ed.lsp.sessionOf(p.b), 'the automatic launch is refused');
+  assert.equal(E.prompt, null, 'auto-start does not prompt');
+  assert.equal(direnvCalls().length, n);
+  assert.equal(serverCalls().length, m);
+  assert.equal(p.log().length, 0);
+  await withTrustAnswer(true, () => run('eglot', p.b));
   const s = Ed.lsp.sessionOf(p.b);
   assert.equal(serverCalls().length, m + 1, 'the command returns once the server runs');
   const direnv = direnvCalls().slice(n);
@@ -143,7 +156,7 @@ test("a server only on the project's direnv PATH is found and started there; wit
   /* a project with no .envrc: the same server is on no PATH; the command says so, no session is kept */
   const q = project('plain', null);
   const k = direnvCalls().length;
-  await assert.rejects(run('eglot', q.b), (e: unknown) => isErr('process-error')(e) && new RegExp(`cannot run ${SERVER_NAME}`).test(Ed.errorText(e)));
+  await assert.rejects(withTrustAnswer(false, () => run('eglot', q.b)), (e: unknown) => isErr('process-error')(e) && /no executable outside/.test(Ed.errorText(e)));
   assert.equal(direnvCalls().length, k, 'no .envrc above it: direnv is not asked');
   assert.equal(Ed.lsp.sessionOf(q.b), null);
   assert.equal(on(q.b), false);
@@ -152,30 +165,58 @@ test("a server only on the project's direnv PATH is found and started there; wit
   assert.ok(direnvCalls().every(c => c.argv.join(' ') === 'direnv export json'));
 });
 
+test('B1: a clean automatic launch uses an absolute outside executable and ignores project PATH and inherited tool variables', async () => {
+  const p = project('outside-tool', 'project');
+  const argv = [process.execPath, serverScript];
+  Ed.lsp.define('direnv-ls', ['fake-mode'], argv);
+  const inheritedPath = process.env.PATH, inheritedValue = process.env.LSP_FROM_DIRENV;
+  process.env.PATH = `${p.root}/bin:${inheritedPath}`;
+  process.env.LSP_FROM_DIRENV = 'inherited';
+  const calls = proc.calls.length;
+  try {
+    Ed.setWindowBuffer(p.b);
+    L.call('lsp--ensure', []);
+    const s = Ed.lsp.sessionOf(p.b);
+    await Ed.lsp.ready(s);
+    await until(() => p.log().includes('env -'), 'the inherited tool variable is not used');
+    assert.equal(proc.calls.length, calls + 1, 'no direnv ran');
+    const call = proc.calls.at(-1)!;
+    assert.deepEqual(call.argv, [fs.realpathSync(process.execPath), serverScript]);
+    assert.equal(call.opts.clearEnv, true);
+    assert.ok(!call.opts.env!.PATH!.split(':').includes(p.root + '/bin'));
+  } finally {
+    process.env.PATH = inheritedPath;
+    if (inheritedValue === undefined) delete process.env.LSP_FROM_DIRENV;
+    else process.env.LSP_FROM_DIRENV = inheritedValue;
+    Ed.lsp.define('direnv-ls', ['fake-mode'], [SERVER_NAME]);
+  }
+});
+
 test('each start asks again: a start again after a crash and eglot-reconnect after the .envrc changed get its new environment', async () => {
   Object.assign(Ed.lsp.timing, { restartDelay: 20 });
   const p = project('again', 'one');
+  await approve(p.root);
   await run('eglot', p.b);
   const s = Ed.lsp.sessionOf(p.b);
   await Ed.lsp.ready(s);
   const n = direnvCalls().length;
-  /* a crash: started again from the environment kept for the unchanged .envrc, direnv not run again */
+  /* Even unchanged, an earlier direnv result is not trusted for the next launch. */
   s.proc.kill('KILL');
   await until(() => s.state === 'running' && s.restarts === 1, 'started again');
-  assert.equal(direnvCalls().length, n, 'the .envrc unchanged: its environment kept');
+  assert.equal(direnvCalls().length, n + 1, 'direnv revalidated even with an unchanged envrc');
   assert.equal(serverCalls().at(-1)!.opts.env!.LSP_FROM_DIRENV, 'one');
   /* the .envrc changed: the next crash's start asks direnv again */
   fs.writeFileSync(p.envrc, 'two, longer\n');
   s.proc.kill('KILL');
   await until(() => s.state === 'running' && s.restarts === 2, 'started again');
-  assert.equal(direnvCalls().length, n + 1);
+  assert.equal(direnvCalls().length, n + 2);
   assert.equal(serverCalls().at(-1)!.opts.env!.LSP_FROM_DIRENV, 'two, longer');
   /* eglot-reconnect: a new session in the environment as it is now */
   fs.writeFileSync(p.envrc, 'three, longer still\n');
   await run('eglot-reconnect', p.b);
   const fresh = Ed.lsp.sessionOf(p.b);
   assert.notEqual(fresh, s);
-  assert.equal(direnvCalls().length, n + 2);
+  assert.equal(direnvCalls().length, n + 3);
   assert.equal(serverCalls().at(-1)!.opts.env!.LSP_FROM_DIRENV, 'three, longer still');
   await Ed.lsp.ready(fresh);
   assert.ok(p.log().includes('env three, longer still'));
@@ -183,6 +224,7 @@ test('each start asks again: a start again after a crash and eglot-reconnect aft
 
 test('a visit does not wait for a slow direnv: eglot-mode on at once, one session for the root, the server once direnv answers; C-g stops neither', async () => {
   const p = project('slow', 'slow');
+  await approve(p.root);
   fs.writeFileSync(p.envrc + '.slow', '600');
   const m = serverCalls().length, n = direnvCalls().length;
   Ed.setWindowBuffer(p.b);
@@ -213,6 +255,7 @@ test('a visit does not wait for a slow direnv: eglot-mode on at once, one sessio
 
 test('M-x eglot waits for direnv, and C-g quits that wait while the start goes on', async () => {
   const p = project('quit', 'quit');
+  await approve(p.root);
   fs.writeFileSync(p.envrc + '.slow', '600');
   const m = serverCalls().length;
   Ed.setWindowBuffer(p.b);
@@ -229,6 +272,7 @@ test('M-x eglot waits for direnv, and C-g quits that wait while the start goes o
 
 test('shut down, or reconnected, while direnv runs: no server from that start', async () => {
   const p = project('down', 'down');
+  await approve(p.root);
   fs.writeFileSync(p.envrc + '.slow', '300');
   const m = serverCalls().length;
   Ed.setWindowBuffer(p.b);
@@ -254,10 +298,10 @@ test('shut down, or reconnected, while direnv runs: no server from that start', 
   assert.equal(proc.running().filter(id => serverCalls().some(c => c.id === id)).length, 1);
 });
 
-test('no environment (envFor refused or failing): the start fails, said, eglot-mode off, no session kept', async () => {
+test('tool resolution failure leaves eglot-mode off and no session kept', async () => {
   const p = project('noenv', 'noenv');
-  const envFor = Ed.proc.envFor;
-  Ed.proc.envFor = () => Promise.reject(new L.S.SchemeError('process-error', 'direnv was stopped', []));
+  const toolFor = Ed.proc.toolFor;
+  Ed.proc.toolFor = () => Promise.reject(new L.S.SchemeError('process-error', 'direnv was stopped', []));
   try {
     await assert.rejects(run('eglot', p.b), (e: unknown) => isErr('process-error')(e) && /direnv was stopped/.test(Ed.errorText(e)));
     Ed.setWindowBuffer(p.b);
@@ -265,7 +309,7 @@ test('no environment (envFor refused or failing): the start fails, said, eglot-m
     assert.equal(on(p.b), true);
     await until(() => !on(p.b), 'eglot-mode off once the start failed');
     assert.match(E.echo, /^eglot: .*direnv was stopped/);
-  } finally { Ed.proc.envFor = envFor; }
+  } finally { Ed.proc.toolFor = toolFor; }
   assert.equal(Ed.lsp.sessionOf(p.b), null);
   await until(() => Ed.lsp.sessions().length === 0, 'no session kept');
 });

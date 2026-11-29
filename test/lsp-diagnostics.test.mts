@@ -26,6 +26,12 @@ const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-lsp-dia
 host.files = {
   cwd: tmp, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(tmp, p),
   read: (p: string) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null),
+  readRegular: (p: string, max: number) => {
+    if (!fs.existsSync(p)) return null;
+    const st = fs.lstatSync(p);
+    if (!st.isFile() || st.size > max) throw new Error('not a bounded regular file');
+    return fs.readFileSync(p, 'utf8');
+  },
   write: (p: string, v: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, v); },
   remove: (p: string) => { fs.rmSync(p, { force: true }); },
   list: () => [] as string[], truename: (p: string) => p, label: (p: string) => p, temp: [] as string[],
@@ -357,6 +363,34 @@ test('cleared when the server is shut down, ends or the buffer stops using it; b
   await republish(b, () => Ed.lsp.diagnostics(b).length === 1000, 'the big publish');
   assert.ok(Ed.lsp.diagnostics(b).some((d: { message: string }) => d.message === 'm'.repeat(2000) + '…'));
   assert.equal(extra(), 'W1000');
+});
+
+test('B9: diagnostic retention is bounded across publishes and the project list caps its rows', async () => {
+  const f = fake();
+  const pr = project('diag-budget', { 'a.fake': 'x\n' });
+  const b = await open(pr['a.fake']), s = Ed.lsp.sessionOf(b);
+  const publish = async (ps: unknown[]) => {
+    f.publish(ps);
+    s.conn.notify('test/publish', {});
+    await s.conn.request('test/barrier');
+  };
+  const payload = 'd'.repeat(1800);
+  await publish(Array.from({ length: 6 }, (_, i) => ({
+    uri: Ed.lsp.uri(path.join(pr.dir, `large-${i}.fake`)),
+    diagnostics: Array.from({ length: 500 }, () => diag(0, 0, 0, 1, 'text', 2, { data: payload })),
+  })));
+  assert.ok(s.diagUnits > 0 && s.diagUnits <= 2 * 1024 * 1024);
+  assert.ok(s.diags.size > 0 && s.diags.size < 6, 'later files do not exceed the shared budget');
+  const clears = Array.from({ length: 6 }, (_, i) => ({ uri: Ed.lsp.uri(path.join(pr.dir, `large-${i}.fake`)), diagnostics: [] }));
+  await publish(clears);
+  assert.equal(s.diagUnits, 0);
+  await publish(Array.from({ length: 2 }, (_, i) => ({
+    uri: Ed.lsp.uri(path.join(pr.dir, `many-${i}.fake`)),
+    diagnostics: Array.from({ length: 600 }, (_, k) => diag(0, 0, 0, 1, `entry ${k}`, 2)),
+  })));
+  await mx('flymake-show-project-diagnostics');
+  assert.match(listText(), /Additional diagnostics not shown \(limit 1000\)/);
+  assert.equal((listText().match(/warning +entry/g) ?? []).length, 1000);
 });
 
 test('nil: an undefined name is an error at its place', { skip: !process.env.EDWIN_LSP_REAL && 'EDWIN_LSP_REAL names no nil' }, async () => {

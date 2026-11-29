@@ -17,6 +17,8 @@ UNIT the unit COLUMN counts in (visit-location's), #f for characters.")
   "The index in next-error--errors of the error last visited, #f before the first.")
 (define next-error--owner #f
   "The OWNER next-error-set-list! was given with the list, #f for none.")
+(define next-error--visitor #f
+  "The optional producer-specific visitor taking FILE LINE COLUMN, or #f for ordinary file visits.")
 
 (define (next-error--entry e)
   "E, one of next-error-set-list!'s entries, as (FILE LINE COLUMN MESSAGE UNIT); an error naming E when it is not one."
@@ -44,14 +46,18 @@ UNIT the unit COLUMN counts in (visit-location's), #f for characters.")
 characters, or in UNIT: screen (display columns, as gcc counts), utf-16 (as tsc counts) or byte (UTF-8 bytes, as
 nix counts). FILE is opened as find-file opens it, so a relative name is taken from the current directory: a
 producer whose names are relative to somewhere else expands them first. The next M-g n goes to the first entry.
-OWNER, when given and not #f, lets that producer add to the list later (next-error-add-to-list!). All of ENTRIES
-is checked before the list is replaced, so a refused list leaves the old one."
+OWNER, when given and not #f, lets that producer add to the list later (next-error-add-to-list!). A procedure
+after OWNER replaces the ordinary visit for this list; it receives FILE LINE COLUMN. All of ENTRIES is checked
+before the list is replaced, so a refused list leaves the old one."
+  (when (and (pair? owner) (pair? (cdr owner)) (not (procedure? (cadr owner))))
+    (error "next-error-set-list!: the visitor is not a procedure" (cadr owner)))
   (unless (list? entries)
     (error "next-error-set-list!: not a list:" entries))
   (let ((v (list->vector (map next-error--entry entries))))
     (set! next-error--errors v)
     (set! next-error--index #f)
     (set! next-error--owner (and (pair? owner) (car owner)))
+    (set! next-error--visitor (and (pair? owner) (pair? (cdr owner)) (cadr owner)))
     (vector-length v)))
 
 (define (next-error-add-to-list! owner entries)
@@ -105,14 +111,14 @@ in that buffer). It becomes the current error even when its file is gone, so the
          (file (car e)) (line (cadr e)) (col (caddr e)) (msg (cadddr e)) (unit (list-ref e 4)))
     (set! next-error--index i)
     ;; A note edwind opens is not asked (location-missing? gives #f): a gone one opens empty, as find-file opens it.
-    (when (location-missing? file)
+    (when (and (not next-error--visitor) (location-missing? file))
       (user-error "(~a of ~a) ~a: no such file" (+ i 1) (vector-length next-error--errors) file))
     ;; Recorded here, not by the evil-jump property: an ex command runs inside evil-ex, which has none.
     (evil-set-jump)
     (message "(~a of ~a) ~a" (+ i 1) (vector-length next-error--errors)
              (or msg (string-append file ":" (number->string line))))
     ;; A promise when the visit waits for edwind; the command loop waits on it.
-    (visit-location file line col unit)))
+    (if next-error--visitor (next-error--visitor file line col) (visit-location file line col unit))))
 
 (define (next-error--move n)
   "Go N errors on from the current one (back when N is negative); refuse to go past either end of the list."

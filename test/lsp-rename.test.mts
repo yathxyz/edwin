@@ -27,9 +27,11 @@ host.files = {
   read: (p: string) => { if (!fs.existsSync(p)) return null; if (fs.statSync(p).isDirectory()) throw new Error('is a directory'); return fs.readFileSync(p, 'utf8'); },
   write: (p: string, v: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, v); },
   remove: (p: string) => { fs.rmSync(p, { force: true }); },
+  stamp: (p: string) => { try { const s = fs.statSync(p, { bigint: true }); return s.isFile() ? `${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}` : null; } catch { return null; } },
   list: () => [] as string[], truename: (p: string) => { try { return fs.realpathSync(p); } catch { return p; } }, label: (p: string) => p, temp: [] as string[],
 };
 L.evalText(`(define-language fake-mode "Fake" :files '("\\\\.fake$"))`);
+L.evalText('(global-auto-revert-mode 0)'); // keep disk stamps without a live poll after the suite
 after(async () => {
   await Ed.lsp.shutdownAll();
   for (const id of proc.running()) proc.kill(id, 'KILL');
@@ -152,13 +154,14 @@ test('initialize says workspace edits with documentChanges, and rename', async (
   assert.deepEqual(c.textDocument.rename, {});
 });
 
-test('a rename across open and unopened files: each file changed, UTF-16 positions over \\r\\n and a lone \\r, the file not open visited unshown and told, nothing saved, one undo step a buffer', async () => {
+test('rename across already-synced files: atomically committed, UTF-16 positions over CRLF and CR, unsaved, one undo step per buffer', async () => {
   const f = fake();
   const pr = project('across', {
     'a.fake': 'let thing = 1\nthing + thing\n',
     'b.fake': 'use thing\n',
     'lib/c.fake': '😀 thing\r\nx\rthing 𝄞 thing\n',
   });
+  const c = await open(pr['lib/c.fake']);
   const b = await open(pr['b.fake']);
   const a = await open(pr['a.fake']);
   assert.equal(E.current, a);
@@ -174,7 +177,13 @@ test('a rename across open and unopened files: each file changed, UTF-16 positio
     { textDocument: { uri: uri(pr['lib/c.fake']), version: null }, edits: [edit(0, 3, 0, 8, 'thingTwo'), edit(2, 0, 2, 5, 'thingTwo'), edit(2, 9, 2, 14, 'thingTwo')] },
     { textDocument: { uri: uri(pr['b.fake']), version: '@' }, edits: [edit(0, 4, 0, 9, 'thingTwo')] },
   ] } } });
-  const asked = await rename('Two');
+  const prevEdited = Ed.hooks.edited, observed: string[][] = [];
+  Ed.hooks.edited = (changed: Buf, entry: unknown) => {
+    if (changed === a || changed === b || changed === c) observed.push([a.text, b.text, c.text]);
+    prevEdited?.(changed, entry);
+  };
+  let asked;
+  try { asked = await rename('Two'); } finally { Ed.hooks.edited = prevEdited; }
   assert.deepEqual(asked, { prompt: 'Rename thing to: ', initial: 'thing' });
   const req = f.of('textDocument/rename')[0];
   assert.equal(req.newName, 'thingTwo');
@@ -183,10 +192,10 @@ test('a rename across open and unopened files: each file changed, UTF-16 positio
   assert.equal(opens[0].contentChanges[0].text, 'let thing = 1\nthing + thing\nz\n', 'the pending edit sent before the rename');
   assert.equal(a.text, 'let thingTwo = 1\nthingTwo + thingTwo\nz\n');
   assert.equal(b.text, 'use thingTwo\n');
-  const c = E.buffers.find((x: Buf) => x.file === pr['lib/c.fake']) as Buf;
-  assert.ok(c, 'c.fake is visited');
   assert.equal(c.text, '😀 thingTwo\r\nx\rthingTwo 𝄞 thingTwo\n');
-  assert.equal(E.echo, 'Renamed to thingTwo: 7 edits in 3 files (1 visited for it), not saved');
+  assert.ok(observed.length > 0);
+  assert.deepEqual(observed[0], [a.text, b.text, c.text], 'the first edit hook sees all files committed');
+  assert.equal(E.echo, 'Renamed to thingTwo: 7 edits in 3 files, not saved');
   assert.equal(E.current, a);
   assert.equal(a.pt, pt, 'point inside the renamed identifier stays');
   assert.deepEqual(shownBuffers(), [pr['a.fake']], 'c.fake is not shown');
@@ -215,9 +224,10 @@ test('a rename across open and unopened files: each file changed, UTF-16 positio
   assert.match(E.echo, /Already at oldest change/, 'c had no step before the rename');
 });
 
-test('refused, nothing changed and no buffer left open: a stale version, an edit the server was not told of, changes it does not know of, a file past the end after another was visited', async () => {
+test('stale version, unsent edits, unsynced targets and bad late ranges leave every buffer unchanged and fire no visit hooks', async () => {
   const f = fake();
   const pr = project('stale', { 'a.fake': 'one\n', 'b.fake': 'two\n', 'c.fake': 'three\n', 'd.fake': 'four\n' });
+  const c = await open(pr['c.fake']), d = await open(pr['d.fake']);
   const b = await open(pr['b.fake']);
   const a = await open(pr['a.fake']);
   const before = fileBuffers();
@@ -230,7 +240,7 @@ test('refused, nothing changed and no buffer left open: a stale version, an edit
   const unchanged = (why: RegExp) => {
     assert.match(E.echo, why);
     assert.equal(a.text, 'one\n'); assert.equal(b.text, 'two\n');
-    assert.equal(a.modified, false); assert.equal(b.modified, false);
+    assert.equal(a.modified, false); assert.equal(b.modified, false); assert.equal(c.modified, false); assert.equal(d.modified, false);
     assert.deepEqual(fileBuffers(), before, 'no buffer left open');
     assert.equal(E.current, a);
   };
@@ -256,20 +266,22 @@ test('refused, nothing changed and no buffer left open: a stale version, an edit
   a.pt = 0; Ed.insertText(a, 'z');
   f.answer({ 'textDocument/rename': { result: { changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 3, 'ONE')], [uri(pr['b.fake'])]: [edit(0, 0, 0, 3, 'TWO')] } } } });
   await rename('X', true);
-  assert.match(E.echo, /a\.fake has changes its server was not told of/);
+  assert.match(E.echo, /a\.fake was not synced to this server when it was asked/);
   assert.equal(a.text, 'zone\n'); assert.equal(b.text, 'two\n');
   Ed.deleteText(a, 0, 1); a.modified = false;
   Ed.setWindowBuffer(a); L.call('eglot-mode', [1]); await Ed.lsp.ready(Ed.lsp.sessionOf(a));
-  /* d past its end, after c was visited: c is killed again */
+  await until(() => f.of('textDocument/didOpen').length === 5 && f.of('textDocument/didClose').length === 1, 'the explicit detach and reattach reached the server');
+  /* d past its end, after earlier valid batches: no visits, edits or undo entries */
+  const opened = f.of('textDocument/didOpen').length, closed = f.of('textDocument/didClose').length;
   f.answer(ed('@', [edit(3, 0, 3, 0, 'x')]));
   await rename('X', true);
   unchanged(/an edit of .*d\.fake is past its last line, 2/);
-  assert.equal(f.of('textDocument/didOpen').filter((x: { textDocument: { uri: string } }) => x.textDocument.uri === uri(pr['c.fake'])).length, 1, 'c was visited, told, then closed');
-  await until(() => f.of('textDocument/didClose').some((x: { textDocument: { uri: string } }) => x.textDocument.uri === uri(pr['c.fake'])), 'c closed');
+  assert.equal(f.of('textDocument/didOpen').length, opened, 'no extra didOpen');
+  assert.equal(f.of('textDocument/didClose').length, closed, 'no extra didClose');
   /* then all of it, with the version right */
   f.answer(ed('@'));
   await rename('X', true);
-  assert.equal(E.echo, 'Renamed to X: 4 edits in 4 files (2 visited for it), not saved');
+  assert.equal(E.echo, 'Renamed to X: 4 edits in 4 files, not saved');
   assert.equal(a.text, 'ONE\n'); assert.equal(b.text, 'TWO\n');
 });
 
@@ -299,7 +311,7 @@ test('a buffer whose change was sent while the server worked is refused with no 
   assert.equal(a.text, 'thingTwo\n'); assert.equal(b.text, 'thingTwo\n');
 });
 
-test('a document closed while the server worked is refused rather than visited afresh from the disk; killed and visited again with the text the server held, the edit applies', async () => {
+test('a document closed while the server worked is refused even if reopened with the same text', async () => {
   const f = fake();
   const pr = project('closed', { 'a.fake': 'thing\n', 'b.fake': 'thing\n' });
   const b = await open(pr['b.fake']);
@@ -313,11 +325,11 @@ test('a document closed while the server worked is refused rather than visited a
   await until(() => f.of('textDocument/rename').length === 1, 'the request');
   b.modified = false; L.call('kill-buffer', [b]);
   await done;
-  assert.equal(E.echo, "The server's edit is not applied: b.fake was closed while the server worked");
+  assert.equal(E.echo, "The server's edit is not applied: b.fake was closed or reopened while the server worked");
   assert.equal(a.text, 'thing\n'); assert.equal(a.modified, false);
   assert.deepEqual(fileBuffers(), before.filter((p: string) => p !== pr['b.fake']), 'b.fake was not visited for the edit');
   assert.equal(fs.readFileSync(pr['b.fake'], 'utf8'), 'thing\n');
-  /* killed and visited again while the server worked, holding the text it held: the edit is of that text */
+  /* Reopening with the old text still does not identify the document the server held at request time. */
   const b2 = await open(pr['b.fake']);
   b2.pt = 0; Ed.insertText(b2, 'XX'); Ed.lsp.flush(b2);
   Ed.setWindowBuffer(a);
@@ -330,26 +342,84 @@ test('a document closed while the server worked is refused rather than visited a
   Ed.setWindowBuffer(a);
   assert.ok(E.running > 0, 'the rename still waits for its answer');
   await done;
-  assert.equal(E.echo, 'Renamed to thingTwo: 2 edits in 2 files, not saved');
-  assert.equal(a.text, 'thingTwo\n'); assert.equal(b3.text, 'XXthingTwo\n');
+  assert.match(E.echo, /b\.fake was closed or reopened while the server worked/);
+  assert.equal(a.text, 'thing\n'); assert.equal(b3.text, 'XXthing\n');
 });
 
-test('a file not open when the rename was asked, opened and edited while the server worked, is refused', async () => {
+test('B6: unopened targets are never visited by an edit, and opening one after the request does not create a baseline', async () => {
   const f = fake();
   const pr = project('opened', { 'a.fake': 'thing\n', 'c.fake': 'thing\n' });
   const a = await open(pr['a.fake']);
-  f.answer({ 'textDocument/rename': { delay: 1500, result: { changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 5, 'thingTwo')], [uri(pr['c.fake'])]: [edit(0, 0, 0, 5, 'thingTwo')] } } } });
+  const result = { changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 5, 'thingTwo')], [uri(pr['c.fake'])]: [edit(0, 0, 0, 5, 'thingTwo')] } };
+  f.answer({ 'textDocument/rename': { result } });
+  await rename('Two', true);
+  assert.match(E.echo, /c\.fake was not synced/);
+  assert.equal(a.text, 'thing\n');
+  assert.deepEqual(fileBuffers(), [pr['a.fake']]);
+  assert.equal(f.of('textDocument/didOpen').length, 1, 'the refused edit sent no didOpen');
+  f.answer({ 'textDocument/rename': { delay: 1500, result } });
   const done = rename('Two');
-  await until(() => f.of('textDocument/rename').length === 1, 'the request');
+  await until(() => f.of('textDocument/rename').length === 2, 'the request');
   const c = L.call('find-file', [pr['c.fake']]) as Buf;  /* while the command waits: not open(), which waits for it */
   c.pt = 0; Ed.insertText(c, 'XX'); Ed.lsp.flush(c);
   Ed.setWindowBuffer(a);
   assert.ok(E.running > 0, 'the rename still waits for its answer');
   await done;
-  assert.equal(E.echo, "The server's edit is not applied: c.fake has changed since the server made the edit");
+  assert.equal(E.echo, "The server's edit is not applied: c.fake was not synced to this server when it was asked");
   assert.equal(a.text, 'thing\n'); assert.equal(a.modified, false);
   assert.equal(c.text, 'XXthing\n');
   assert.equal(fs.readFileSync(pr['c.fake'], 'utf8'), 'thing\n');
+});
+
+test('B3: a same-content replacement is not the already-synced on-disk file', async () => {
+  const f = fake();
+  const pr = project('identity', { 'a.fake': 'one\n', 'b.fake': 'two\n' });
+  const b = await open(pr['b.fake']), a = await open(pr['a.fake']);
+  f.answer({ 'textDocument/rename': { delay: 500, result: { changes: {
+    [uri(pr['a.fake'])]: [edit(0, 0, 0, 3, 'ONE')], [uri(pr['b.fake'])]: [edit(0, 0, 0, 3, 'TWO')],
+  } } } });
+  const done = rename('X', true);
+  await until(() => f.of('textDocument/rename').length === 1, 'the request');
+  const replacement = pr['b.fake'] + '.new';
+  fs.writeFileSync(replacement, 'two\n');
+  fs.renameSync(replacement, pr['b.fake']);
+  await done;
+  assert.match(E.echo, /b\.fake has changed on disk or no longer names the same project file/);
+  assert.equal(a.text, 'one\n');
+  assert.equal(b.text, 'two\n');
+  assert.equal(a.modified, false);
+  assert.equal(b.modified, false);
+  assert.equal(fs.readFileSync(pr['b.fake'], 'utf8'), 'two\n');
+});
+
+test('B5: didOpen without didChange keeps its original edit baseline', async () => {
+  const f = fake({ renameProvider: true, textDocumentSync: { openClose: true } });
+  const pr = project('no-didchange', { 'a.fake': 'thing\n' });
+  const a = await open(pr['a.fake']);
+  f.answer({ 'textDocument/rename': { result: { documentChanges: [
+    { textDocument: { uri: uri(pr['a.fake']), version: '@' }, edits: [edit(0, 0, 0, 5, 'other')] },
+  ] } } });
+  a.pt = 0; Ed.insertText(a, 'XX'); Ed.lsp.flush(a);
+  await rename('X', true);
+  assert.match(E.echo, /has changed since the server made the edit/);
+  assert.equal(a.text, 'XXthing\n');
+  assert.deepEqual(f.of('textDocument/didChange'), []);
+  Ed.deleteText(a, 0, 2); Ed.lsp.flush(a);
+  await rename('X', true);
+  assert.equal(a.text, 'other\n', 'the unchanged original version is still a valid baseline');
+});
+
+test('B8: split-surrogate and overlong UTF-16 positions refuse a workspace edit', async () => {
+  const f = fake();
+  const pr = project('utf16-edit', { 'a.fake': '😀 word\n' });
+  const a = await open(pr['a.fake']);
+  for (const rangeEdit of [edit(0, 1, 0, 2, 'x'), edit(0, 0, 0, 20, 'x')]) {
+    f.answer({ 'textDocument/rename': { result: { changes: { [uri(pr['a.fake'])]: [rangeEdit] } } } });
+    await rename('X', true);
+    assert.match(E.echo, /invalid UTF-16 position/);
+    assert.equal(a.text, '😀 word\n');
+    assert.equal(a.modified, false);
+  }
 });
 
 test('the answer to a rename asked from a buffer no longer current is dropped with a message, and nothing changes', async () => {
@@ -381,18 +451,18 @@ test('refusals of the edit itself: a resource operation, another scheme, a file 
     [{ changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 1, 'A')], 'untitled:x': [edit(0, 0, 0, 0, 'y')] } }, /untitled:x is not a file/],
     [{ changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 1, 'A')], [uri(outside)]: [edit(0, 0, 0, 1, 'O')] } }, /outside\.fake is not in .*bad/],
     [{ changes: { [uri(path.join(pr.dir, 'link', 'outside.fake'))]: [edit(0, 0, 0, 1, 'O')] } }, /link\/outside\.fake is not in .*bad/],
-    [{ changes: { [uri(path.join(pr.dir, 'gone.fake'))]: [edit(0, 0, 0, 1, 'O')] } }, /gone\.fake: no such file/],
-    [{ changes: { [uri(path.join(pr.dir, 'sub'))]: [edit(0, 0, 0, 1, 'O')] } }, /sub could not be visited/],
+    [{ changes: { [uri(path.join(pr.dir, 'gone.fake'))]: [edit(0, 0, 0, 1, 'O')] } }, /gone\.fake was not synced/],
+    [{ changes: { [uri(path.join(pr.dir, 'sub'))]: [edit(0, 0, 0, 1, 'O')] } }, /sub was not synced/],
     [{ changes: { [uri(pr['a.fake'])]: [edit(1, 2, 0, 1, 'A')] } }, /an edit of a\.fake ends before it starts/],
     [{ changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 2, 'A'), edit(0, 1, 0, 3, 'B')] } }, /two edits of a\.fake overlap/],
     [{ changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 1, 'A')] }, documentChanges: [ok, { textDocument: { uri: uri(pr['a.fake']), version: '@' }, edits: [] }] }, /it names .*a\.fake twice/],
     [{ changes: { [uri(pr['a.fake'])]: [{ range: range(0, 0, 0, 1) }] } }, /an edit of .*a\.fake is malformed/],
     [{ changes: { [uri(pr['a.fake'])]: [edit(0, -1, 0, 1, 'A')] } }, /is malformed/],
     [{ changes: { [uri(pr['a.fake'])]: 'x' } }, /its edits of .*a\.fake are not a list/],
-    [{ documentChanges: [{ textDocument: { uri: uri(pr['b.fake']), version: 3 }, edits: [edit(0, 0, 0, 1, 'B')] }] }, /b\.fake is not open, but the edit is of its version 3/],
+    [{ documentChanges: [{ textDocument: { uri: uri(pr['b.fake']), version: 3 }, edits: [edit(0, 0, 0, 1, 'B')] }] }, /b\.fake was not synced/],
     ['nope', /it is not a workspace edit/],
     /* names from the server shown cleaned: a terminal frame draws the echo area */
-    [{ changes: { [`file://${pr.dir}/%1B%5D0;x%07.fake`]: [edit(0, 0, 0, 1, 'O')] } }, /  \]0;x \.fake: no such file/],
+    [{ changes: { [`file://${pr.dir}/%1B%5D0;x%07.fake`]: [edit(0, 0, 0, 1, 'O')] } }, /\]0;x \.fake was not synced/],
     [{ documentChanges: [{ kind: '\x1b[2J\nx' }] }, /it would  \[2J x a file/],
   ];
   for (const [result, why] of cases) {
@@ -426,8 +496,8 @@ test('the order of edits: inserts at one place in the server\'s order, before a 
   assert.equal(E.echo, 'Renamed to barbaz: 6 edits in 1 file, not saved');
   await keys('u');
   assert.equal(a.text, 'foo(foo, foo)\nend\n', 'one undo step');
-  /* the start of the line after the last (a whole-document edit's end) is the end of the text; past it is refused */
-  f.answer({ 'textDocument/rename': { result: { changes: { [uri(pr['a.fake'])]: [edit(0, 0, 3, 0, 'whole\n')] } } } });
+  /* The actual empty line after the final newline is EOF; a nonexistent line is refused. */
+  f.answer({ 'textDocument/rename': { result: { changes: { [uri(pr['a.fake'])]: [edit(0, 0, 2, 0, 'whole\n')] } } } });
   await rename('x', true);
   assert.equal(a.text, 'whole\n');
   await keys('u');
@@ -474,12 +544,21 @@ test('nil: a binding renamed at both uses', { skip: !process.env.EDWIN_LSP_REAL 
   await until(() => proc.running().length === 0, 'nil ended');
 });
 
-test('at the bound: an edit of 1000 files, 999 not open, applied without holding the loop past the frame budget', async () => {
+test('at the bound: an edit of 1000 already-synced files applies within the frame budget', async () => {
   const f = fake();
   const n = 1000, files: Record<string, string> = {};
   for (let i = 0; i < n; i++) files[`m/f${i}.fake`] = `use thing ${i}\n`;
   const pr = project('big', files);
   const a = await open(pr['m/f0.fake']);
+  const s = Ed.lsp.sessionOf(a);
+  // Make real stamped buffers without the ordinary visitor's alias scan, which is not part of this benchmark.
+  for (let i = 1; i < n; i++) {
+    const name = `m/f${i}.fake`, b = Ed.getBufferCreate(name);
+    b.file = pr[name]; b.mode = 'fake-mode'; b.text = files[name];
+    Ed.noteDisk(b); Ed.markSaved(b);
+    assert.equal(Ed.lsp.start(b), s);
+  }
+  await until(() => f.of('textDocument/didOpen').length === n, 'every document was synced');
   const changes: Record<string, unknown> = {};
   for (let i = 0; i < n; i++) changes[uri(pr[`m/f${i}.fake`])] = [edit(0, 4, 0, 9, 'other')];
   f.answer({ 'textDocument/rename': { result: { changes } } });
@@ -487,12 +566,11 @@ test('at the bound: an edit of 1000 files, 999 not open, applied without holding
   hf.truename = (p: string) => { asked++; return real(p); };
   let last = performance.now(), gap = 0;
   const tick = setInterval(() => { const t = performance.now(); gap = Math.max(gap, t - last); last = t; }, 5);
-  await rename('other', true);
-  clearInterval(tick); hf.truename = real;
-  assert.equal(E.echo, `Renamed to other: ${n} edits in ${n} files (${n - 1} visited for it), not saved`);
+  try { await rename('other', true); } finally { clearInterval(tick); hf.truename = real; }
+  assert.equal(E.echo, `Renamed to other: ${n} edits in ${n} files, not saved`);
   assert.equal(a.text, 'use other 0\n');
   assert.equal(fileBuffers().length, n);
   console.log(`# the longest the loop was held: ${Math.round(gap)} ms; true names asked: ${asked}`);
-  assert.ok(asked <= 3 * n, `${asked} true names asked`);
+  assert.ok(asked <= 3 * n + 2, `${asked} true names asked (three per target plus the root checks)`);
   assert.ok(gap < 2000, `the loop held ${Math.round(gap)} ms`);
 });

@@ -513,16 +513,19 @@ test('an edit by no command (a process, auto-revert) while the keys rest or the 
 
 test('refused, nothing changed: an edit off point\'s line or not around point, another edit over the item\'s, two that overlap, past the end, backwards, the buffer changed since the answer, read-only', async () => {
   const f = fake();
-  const a = await open(project('refuse', { 'a.fake': 'zero\none\n\ntail\n' })['a.fake']);
-  const base = 'zero\none\n\ntail\n', at = base.indexOf('\n\n') + 1, typed = base.slice(0, at) + 'twe' + base.slice(at);
+  const base = '😀zero\none\n\ntail\n', at = base.indexOf('\n\n') + 1, typed = base.slice(0, at) + 'twe' + base.slice(at);
+  const a = await open(project('refuse', { 'a.fake': base })['a.fake']);
   const cases: [Record<string, unknown>, RegExp][] = [
     [{ textEdit: { range: range(0, 0, 0, 4), newText: 'X' } }, /not on the line of point/],
     [{ textEdit: { range: range(1, 0, 2, 3), newText: 'X' } }, /not on the line of point/],
     [{ textEdit: { range: range(2, 0, 3, 0), newText: 'X' } }, /not on the line of point/],
     [{ textEdit: { range: range(2, 4, 2, 4), newText: 'X' } }, /not on the line of point, around where it was asked/],
+    [{ textEdit: { range: range(2, 0, 2, 4), newText: 'X' } }, /invalid UTF-16 position/],
     [{ textEdit: { insert: range(2, 0, 2, 2), replace: range(2, 0, 2, 3), newText: 'X' } }, /not on the line of point, around where it was asked/],
     [{ additionalTextEdits: [{ range: range(2, 1, 2, 2), newText: 'X' }] }, /overlaps its text/],
     [{ additionalTextEdits: [{ range: range(0, 0, 0, 3), newText: 'X' }, { range: range(0, 2, 0, 4), newText: 'Y' }] }, /two of its other edits overlap/],
+    [{ additionalTextEdits: [{ range: range(0, 1, 0, 2), newText: 'X' }] }, /invalid UTF-16 position/],
+    [{ additionalTextEdits: [{ range: range(0, 0, 0, 20), newText: 'X' }] }, /invalid UTF-16 position/],
     [{ additionalTextEdits: [{ range: range(9, 0, 1, 0), newText: 'X' }] }, /past the last line, 5/],
     [{ additionalTextEdits: [{ range: range(1, 0, 9, 0), newText: 'X' }] }, /past the last line, 5/],
     [{ additionalTextEdits: [{ range: range(1, 2, 1, 0), newText: 'X' }] }, /ends before it starts/],
@@ -546,7 +549,7 @@ test('refused, nothing changed: an edit off point\'s line or not around point, a
   await until(() => popup(), 'the popup');
   /* an edit elsewhere (a process, auto-revert) while the popup is open: one that adds text, one that changes a
      character before point and one after it */
-  const edits: [number, string][] = [[0, 'Q'], [0, 'h'], [typed.indexOf('tail'), 'T']];
+  const edits: [number, string][] = [[0, 'Q'], [2, 'h'], [typed.indexOf('tail'), 'T']];
   for (const [k, [p, ch]] of edits.entries()) {
     if (k) {
       a.text = base; a.pt = at;
@@ -591,7 +594,7 @@ test('refused, nothing changed: an edit off point\'s line or not around point, a
   /* the same shapes right go in: an import after the item's line, an insertion where the word starts, the
      InsertReplaceEdit's insert range */
   a.text = base; a.pt = at;
-  f.answer(items([{ label: 'twelve', textEdit: { insert: range(2, 0, 2, 3), replace: range(2, 0, 2, 3), newText: 'twelve' }, additionalTextEdits: [{ range: range(3, 0, 3, 0), newText: 'end ' }, { range: range(2, 0, 2, 0), newText: '>' }, { range: range(0, 0, 0, 4), newText: 'ZERO' }] }]));
+  f.answer(items([{ label: 'twelve', textEdit: { insert: range(2, 0, 2, 3), replace: range(2, 0, 2, 3), newText: 'twelve' }, additionalTextEdits: [{ range: range(3, 0, 3, 0), newText: 'end ' }, { range: range(2, 0, 2, 0), newText: '>' }, { range: range(0, 0, 0, 6), newText: 'ZERO' }] }]));
   await keys('i');
   await type('twe');
   await until(() => popup(), 'the popup');

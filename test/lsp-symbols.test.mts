@@ -25,6 +25,12 @@ const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-lsp-sym
 host.files = {
   cwd: tmp, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(tmp, p),
   read: (p: string) => { if (!fs.existsSync(p)) return null; if (fs.statSync(p).isDirectory()) throw new Error('is a directory'); return fs.readFileSync(p, 'utf8'); },
+  readRegular: (p: string, max: number) => {
+    if (!fs.existsSync(p)) return null;
+    const st = fs.lstatSync(p);
+    if (!st.isFile() || st.size > max) throw new Error('not a bounded regular file');
+    return fs.readFileSync(p, 'utf8');
+  },
   write: (p: string, v: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, v); },
   remove: (p: string) => { fs.rmSync(p, { force: true }); },
   list: () => [] as string[], truename: (p: string) => { try { return fs.realpathSync(p); } catch { return p; } }, label: (p: string) => p, temp: [] as string[],
@@ -362,7 +368,7 @@ test("consult-eglot-symbols asks for what is typed once the keys stop, lists the
   /* asked once, for the input as the keys stopped */
   assert.deepEqual(f.of('workspace/symbol'), [{ query: 'thi' }]);
   const { cands, anns } = await picker('Workspace symbol: ');
-  assert.deepEqual(cands, ['things', 'thing', 'workspace symbol', 'thing (2)'], 'the server\'s order, as it matched them');
+  assert.deepEqual(cands, ['things', 'thing', 'workspace symbol', 'thing (2)'], 'the server\'s order, including a result the palette would filter out');
   assert.deepEqual(anns, ['variable  lib/b.fake:2', 'function  in Mod  lib/b.fake:1', 'struct  lib/b.fake:2', 'method  /elsewhere/c.fake:10']);
   /* the highlight moved while the next input is asked for: the new answer's first highlighted */
   Ed.lsp.timing.symbols = 300;

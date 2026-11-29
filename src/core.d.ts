@@ -2583,6 +2583,7 @@ interface LspRpcDecoder {
   push(chunk: string): void;
 }
 interface LspRpcOptions {
+  frameTimeout?: number;
   /* framed text for the server's input; false or a throw closes the connection */
   write(text: string): boolean | void;
   /* what to answer the server's requests with, by method (a value or a promise of one); the rest are answered

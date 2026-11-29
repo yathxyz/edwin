@@ -127,7 +127,7 @@ const told = () => lines().filter(m => m.method === 'workspace/didChangeWatchedF
   return [p.startsWith(DIR + '/') ? p.slice(DIR.length + 1) : p, c.type] as [string, number];
 }));
 
-type Session = { conn: { notify(m: string, p: unknown): void }; state: string; proc: { id?: number } | null };
+type Session = { conn: { notify(m: string, p: unknown): void }; state: string; proc: { id?: number } | null; watched: Map<string, unknown>; watchCount: number };
 const SENTINEL = at('sent/sentinel');
 /* A fresh log, the stand-in declared for fake-mode, a .fake file of DIR visited and its server ready, the sentinel
    watched (a registration of its own, id sentinel). */
@@ -409,6 +409,23 @@ test('the bounds: malformed and oversized watchers dropped, the rest of the regi
   /* the sentinel and kept.fake hold 2 of 256: f0 to f253 fit, f254 on do not */
   await watch(s, Array.from({ length: 300 }, (_, i) => ({ globPattern: `**/f${i}.fake` })));
   assert.deepEqual(await changes(() => { Ed.Store.set(at('f253.fake'), 'x'); Ed.Store.set(at('f254.fake'), 'x'); }), [['f253.fake', 1]]);
+});
+
+test('B10: exhausted and empty watcher registrations consume no slots and removing one frees its alternatives', async () => {
+  const s = await serve();
+  const watchers = Array.from({ length: 255 }, () => ({ globPattern: '*.txt' }));
+  await watch(s, watchers, 'full');
+  assert.equal(s.watchCount, 256);
+  await ask(s, 'client/registerCapability', { registrations: Array.from({ length: 300 }, (_, i) => ({
+    id: `extra-${i}`, method: WATCH, registerOptions: { watchers: [{ globPattern: '*.fake' }] },
+  })) });
+  assert.equal(s.watched.size, 2, 'only the useful registrations are retained');
+  await unwatch(s, 'full');
+  assert.equal(s.watchCount, 1);
+  await watch(s, [], 'empty');
+  await watch(s, [{ globPattern: '*.fake' }], 'valid');
+  assert.deepEqual([...s.watched.keys()], ['sentinel', 'valid']);
+  assert.equal(s.watchCount, 2);
 });
 
 test('globs: *, **, ?, braces and sets, matched without backtracking', () => {

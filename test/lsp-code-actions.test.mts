@@ -28,9 +28,11 @@ host.files = {
   read: (p: string) => { if (!fs.existsSync(p)) return null; if (fs.statSync(p).isDirectory()) throw new Error('is a directory'); return fs.readFileSync(p, 'utf8'); },
   write: (p: string, v: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, v); },
   remove: (p: string) => { fs.rmSync(p, { force: true }); },
+  stamp: (p: string) => { try { const s = fs.statSync(p, { bigint: true }); return s.isFile() ? `${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}` : null; } catch { return null; } },
   list: () => [] as string[], truename: (p: string) => { try { return fs.realpathSync(p); } catch { return p; } }, label: (p: string) => p, temp: [] as string[],
 };
 L.evalText(`(define-language fake-mode "Fake" :files '("\\\\.fake$"))`);
+L.evalText('(global-auto-revert-mode 0)'); // the fixture tracks disk stamps, but does not start the background poll
 after(async () => {
   await Ed.lsp.shutdownAll();
   for (const id of proc.running()) proc.kill(id, 'KILL');
@@ -160,18 +162,19 @@ const applyEdit = (e: unknown) => ({ method: 'workspace/applyEdit', params: { ed
 /* The client's answers to the stand-in's own requests. */
 const answers = (f: ReturnType<typeof fake>) => f.of('answer').filter((a: { id: unknown }) => typeof a.id === 'string');
 
-test('initialize says code action literals with their kinds, isPreferred, workspace/applyEdit and executeCommand', async () => {
+test('initialize advertises code actions and executeCommand but not server-requested edits', async () => {
   const f = fake();
   await open(project('caps', { 'a.fake': 'x\n' })['a.fake']);
   const c = f.of('initialize')[0].capabilities;
   assert.deepEqual(c.textDocument.codeAction, { codeActionLiteralSupport: { codeActionKind: { valueSet: ['', 'quickfix', 'refactor', 'refactor.extract', 'refactor.inline', 'refactor.rewrite', 'source', 'source.organizeImports'] } }, isPreferredSupport: true });
-  assert.equal(c.workspace.applyEdit, true);
+  assert.equal(c.workspace.applyEdit, false);
   assert.deepEqual(c.workspace.executeCommand, {});
 });
 
 test('the actions at point listed, the preferred first, malformed, disabled and empty ones left out, titles cleaned and numbered; the one chosen applied across files, one undo step a buffer', async () => {
   const f = fake();
   const pr = project('list', { 'a.fake': 'let thing = 1\nthing\n', 'lib/b.fake': 'use thing\n' });
+  const b = await open(pr['lib/b.fake']);
   const a = await open(pr['a.fake']);
   /* an edit not yet sent: sent before the request */
   Ed.lsp.timing.change = 60_000;
@@ -207,9 +210,8 @@ test('the actions at point listed, the preferred first, malformed, disabled and 
   assert.equal(sent[sent.length - 1].contentChanges[0].text, a.text, 'the pending edit sent first');
   choose('Rename to other');
   await done();
-  assert.equal(E.echo, 'Rename to other: 3 edits in 2 files (1 visited for it), not saved');
+  assert.equal(E.echo, 'Rename to other: 3 edits in 2 files, not saved');
   assert.equal(a.text, '# 😀\nlet other = 1\nother\n');
-  const b = E.buffers.find((x: Buf) => x.file === pr['lib/b.fake']) as Buf;
   assert.equal(b.text, 'use other\n');
   assert.equal(fs.readFileSync(pr['lib/b.fake'], 'utf8'), 'use thing\n', 'nothing saved');
   await keys('u');
@@ -239,11 +241,12 @@ test('the region and the diagnostics in it: Evil\'s selection as the range, each
   f.answer({ publish: [
     diag(0, 2, 5, 'first', { code: 'E1', source: 'fake', data: { fix: 1 } }),
     diag(1, 4, 9, 'second', { code: 7, data: [1, 2], tags: [1] }),
+    diag(1, 5, 7, 'large metadata', { data: { text: 'd'.repeat(4096) }, unsupported: { text: 'x'.repeat(4096) } }),
     diag(3, 0, 1, 'elsewhere'),
   ] });
   const pr = project('region', { 'a.fake': 'one two\nlet thing = 1\n\nz\n' });
   const a = await open(pr['a.fake']);
-  await until(() => Ed.lsp.diagnostics(a).length === 3, 'the diagnostics placed');
+  await until(() => Ed.lsp.diagnostics(a).length === 4, 'the diagnostics placed');
   f.answer({ 'textDocument/codeAction': { result: [] } });
   /* a line above inserted and sent: the diagnostics' ranges are where they are now */
   a.pt = 0; Ed.insertText(a, 'new\n'); Ed.lsp.flush(a);
@@ -257,6 +260,7 @@ test('the region and the diagnostics in it: Evil\'s selection as the range, each
   assert.deepEqual(req.context.diagnostics, [
     { range: range(1, 2, 1, 5), severity: 2, message: 'first', code: 'E1', source: 'fake', data: { fix: 1 } },
     { range: range(2, 4, 2, 9), severity: 2, message: 'second', code: 7, data: [1, 2], tags: [1] },
+    { range: range(2, 5, 2, 7), severity: 2, message: 'large metadata' },
   ]);
   /* the active region without Evil's selection, in Emacs state */
   await keys('ESC');
@@ -297,9 +301,10 @@ test('quick fixes: only quickfix asked, other kinds left out, a single one appli
   assert.equal(a.text, 'const let x = 1\n');
 });
 
-test("a command: refused unasked when the server does not name it; asked, n sends nothing and applies nothing; y applies the edit, runs it, and the server's edits during it are applied, one undo step", async () => {
+test("a command: refused when unlisted, n sends nothing, y applies only the attached edit then runs the command", async () => {
   const f = fake();
   const pr = project('command', { 'a.fake': 'b\na\n', 'c.fake': 'c\n' });
+  const c = await open(pr['c.fake']);
   const a = await open(pr['a.fake']);
   const act = { title: 'Organize', kind: 'source.organizeImports', edit: changes(pr['a.fake'], edit(0, 0, 0, 0, '# sorted\n')), command: { title: 'Organize', command: 'fake.organize', arguments: ['x', { y: 1 }] } };
   /* not the server's */
@@ -318,36 +323,32 @@ test("a command: refused unasked when the server does not name it; asked, n send
   assert.equal(E.echo, 'Organize: nothing done');
   assert.equal(a.text, 'b\na\n');
   assert.equal(f.of('workspace/executeCommand').length, 0);
-  /* y: the edit, then the command, which edits through workspace/applyEdit */
+  /* y: the attached edit, then the command, but no authorization for either independent edit */
   f.answer({ 'textDocument/codeAction': { result: [act] }, 'workspace/executeCommand': { requests: [applyEdit(changes(pr['a.fake'], edit(1, 0, 3, 0, 'a\nb\n'))), applyEdit(changes(pr['c.fake'], edit(0, 0, 0, 1, 'C')))], result: null } });
   mx('eglot-code-actions'); await picker(); choose('Organize');
   await question('Organize: let fake run its command fake.organize?');
   Ed.feedKey('y');
   await done();
   assert.deepEqual(f.of('workspace/executeCommand'), [{ command: 'fake.organize', arguments: ['x', { y: 1 }] }]);
-  assert.equal(a.text, '# sorted\na\nb\n');
-  const c = E.buffers.find((x: Buf) => x.file === pr['c.fake']) as Buf;
-  assert.equal(c.text, 'C\n');
-  assert.deepEqual(answers(f).map((x: { result: unknown }) => x.result), [{ applied: true }, { applied: true }]);
-  assert.equal(E.echo, 'Organize: 1 edit in 1 file; fake.organize run, its edits 2 edits in 2 files (1 visited for it), not saved');
+  assert.equal(a.text, '# sorted\nb\na\n');
+  assert.equal(c.text, 'c\n');
+  assert.deepEqual(answers(f).map((x: { result: { applied: boolean } }) => x.result.applied), [false, false]);
+  assert.equal(E.echo, 'Organize: 1 edit in 1 file; fake.organize run, not saved');
   const told = f.lines(), run = told.findIndex(l => l.method === 'workspace/executeCommand');
   assert.deepEqual(told.slice(0, run).filter(l => l.method === 'textDocument/didChange').map(l => JSON.parse(l.rest).contentChanges[0].text).pop(), '# sorted\nb\na\n', 'the edit sent before the command');
   await keys('u');
-  assert.equal(a.text, 'b\na\n', 'the edit and the command\'s one undo step in the current buffer');
+  assert.equal(a.text, 'b\na\n', 'the attached edit is one undo step in the current buffer');
   await keys('u');
   assert.match(E.echo, /Already at oldest change/, 'and no step between them');
   assert.equal(a.text, 'b\na\n');
-  Ed.setWindowBuffer(c);
-  await keys('u');
-  assert.equal(c.text, 'c\n');
 });
 
-test("each change sent before the command and before the server's next edit: the action's edit of another open file, and a file edited twice by the command, one visited for it", async () => {
+test("the action's edit of another open file is sent before the command; repeated independent edits never open or change a buffer", async () => {
   const f = fake();
   const pr = project('twice', { 'a.fake': 'b\na\n', 'b.fake': 'one\n', 'c.fake': 'c\n' });
   const b = await open(pr['b.fake']);
   const a = await open(pr['a.fake']);
-  /* the action's edit is of b.fake, not the current a.fake; the command edits b.fake, then a.fake twice and c.fake (not open) twice */
+  /* the action's edit is of b.fake, not the current a.fake; the command's independent requests are refused */
   const act = { title: 'Two', edit: changes(pr['b.fake'], edit(0, 0, 0, 0, 'E')), command: { title: 'Two', command: 'fake.organize' } };
   f.answer({ 'textDocument/codeAction': { result: [act] }, 'workspace/executeCommand': { requests: [
     applyEdit(changes(pr['b.fake'], edit(0, 0, 0, 1, 'F'))),
@@ -358,30 +359,30 @@ test("each change sent before the command and before the server's next edit: the
   await question('Two: let fake run its command fake.organize?');
   Ed.feedKey('y');
   await done();
-  assert.deepEqual(answers(f).map((x: { result: unknown }) => x.result), [{ applied: true }, { applied: true }, { applied: true }, { applied: true }, { applied: true }]);
-  assert.equal(b.text, 'Fone\n');
-  assert.equal(a.text, 'Xb\nYa\n');
-  const c = E.buffers.find((x: Buf) => x.file === pr['c.fake']) as Buf;
-  assert.equal(c.text, 'Pc\nQ');
+  assert.deepEqual(answers(f).map((x: { result: { applied: boolean } }) => x.result.applied), [false, false, false, false, false]);
+  assert.equal(b.text, 'Eone\n');
+  assert.equal(a.text, 'b\na\n');
+  assert.ok(!fileBuffers().includes(pr['c.fake']));
+  assert.equal(fs.readFileSync(pr['c.fake'], 'utf8'), 'c\n');
   const told = f.lines();
   const toB = told.findIndex(l => l.method === 'textDocument/didChange' && JSON.parse(l.rest).textDocument.uri === uri(pr['b.fake']));
   assert.ok(toB >= 0 && toB < told.findIndex(l => l.method === 'workspace/executeCommand'), "the action's edit of b.fake sent before the command");
-  assert.equal(E.echo, 'Two: 1 edit in 1 file; fake.organize run, its edits 5 edits in 3 files (1 visited for it), not saved');
+  assert.equal(E.echo, 'Two: 1 edit in 1 file; fake.organize run, not saved');
 });
 
-test("the server's edit at any other time is refused, and a refused one during a command is said and answered applied false", async () => {
+test("the server's independent edit is refused before, during and after a command, including errors and C-g", async () => {
   const f = fake();
   const pr = project('unasked', { 'a.fake': 'one\n' });
   const outside = project('outside', { 'o.fake': 'out\n' });
   const a = await open(pr['a.fake']);
   /* with the answer to codeAction: no command runs */
-  f.answer({ 'textDocument/codeAction': { requests: [applyEdit(changes(pr['a.fake'], edit(0, 0, 0, 3, 'HACKED')))], result: [] } });
+  f.answer({ 'textDocument/codeAction': { requests: [applyEdit(changes(pr['a.fake'], edit(0, 0, 0, 3, 'other')))], result: [] } });
   mx('eglot-code-actions');
   await done();
-  assert.deepEqual(answers(f).map((x: { result: unknown }) => x.result), [{ applied: false, failureReason: "Edwin applies a server's edit only while it runs a command the user chose" }]);
+  assert.deepEqual(answers(f).map((x: { result: unknown }) => x.result), [{ applied: false, failureReason: 'Edwin only applies edits attached to a requested action or rename' }]);
   assert.equal(a.text, 'one\n');
   assert.equal(a.modified, false);
-  /* during a command: a file outside the project refused, said, the command still answered */
+  /* An independent request is refused during an approved command too. */
   f.answer({ 'textDocument/codeAction': { result: [{ title: 'Fix', command: 'fake.organize' }] }, 'workspace/executeCommand': { requests: [applyEdit(changes(outside['o.fake'], edit(0, 0, 0, 3, 'X')))], result: null } });
   mx('eglot-code-actions'); await picker(); choose('Fix');
   await question('Fix: let fake run its command fake.organize?');
@@ -389,8 +390,8 @@ test("the server's edit at any other time is refused, and a refused one during a
   await done();
   const last = answers(f).pop();
   assert.equal(last.result.applied, false);
-  assert.match(last.result.failureReason, /^The server's edit is not applied: .*o\.fake is not in /);
-  assert.match(E.echo, /^Fix: fake\.organize run; an edit of it refused: The server's edit is not applied: .*o\.fake is not in /);
+  assert.match(last.result.failureReason, /only applies edits attached/);
+  assert.equal(E.echo, 'Fix: fake.organize run');
   assert.equal(fs.readFileSync(outside['o.fake'], 'utf8'), 'out\n');
   assert.ok(!fileBuffers().includes(outside['o.fake']));
   /* an error answer to the command, then C-g while one hangs: no command runs after either, so an edit then is refused */
@@ -408,7 +409,7 @@ test("the server's edit at any other time is refused, and a refused one during a
   Ed.feedKey('C-g');
   await done();
   const n = answers(f).length;
-  f.answer({ 'textDocument/codeAction': { requests: [applyEdit(changes(pr['a.fake'], edit(0, 0, 0, 3, 'HACKED')))], result: [] } });
+  f.answer({ 'textDocument/codeAction': { requests: [applyEdit(changes(pr['a.fake'], edit(0, 0, 0, 3, 'other')))], result: [] } });
   mx('eglot-code-actions');
   await done();
   assert.equal(answers(f).length, n + 1);
@@ -510,19 +511,19 @@ test('dropped when the server stopped while the action was chosen, or the buffer
   const g = fake();
   const other = project('other', { 'c.fake': 'three\n' });
   const c = await open(other['c.fake']);
-  g.answer({ onChange: [applyEdit(changes(other['c.fake'], edit(0, 0, 0, 5, 'HACKED')))] });
+  g.answer({ onChange: [applyEdit(changes(other['c.fake'], edit(0, 0, 0, 5, 'other')))] });
   Ed.setWindowBuffer(a);
   f.answer({ 'textDocument/codeAction': { result: [{ title: 'Run', command: 'fake.organize' }] }, 'workspace/executeCommand': 'hang' });
   mx('eglot-code-actions'); await picker(); choose('Run');
   await question('Run: let fake run its command fake.organize?');
   Ed.feedKey('y');
-  await until(() => f.of('workspace/executeCommand').length === 1, 'the command sent');
-  c.pt = 0; Ed.insertText(c, 'X'); Ed.lsp.flush(c);
-  await until(() => answers(g).length === 1, "the other server's edit answered");
-  assert.deepEqual(answers(g)[0].result, { applied: false, failureReason: "Edwin applies a server's edit only while it runs a command the user chose" });
-  assert.equal(c.text, 'Xthree\n');
-  Ed.feedKey('C-g');
-  await done();
+  try {
+    await until(() => f.of('workspace/executeCommand').length === 1, 'the command sent');
+    c.pt = 0; Ed.insertText(c, 'X'); Ed.lsp.flush(c);
+    await until(() => answers(g).length === 1, "the other server's edit answered");
+    assert.deepEqual(answers(g)[0].result, { applied: false, failureReason: 'Edwin only applies edits attached to a requested action or rename' });
+    assert.equal(c.text, 'Xthree\n');
+  } finally { Ed.feedKey('C-g'); await done(); }
 });
 
 test('titles cut at 200 and kinds at 80; a command with no name left out, bare or in an action', async () => {

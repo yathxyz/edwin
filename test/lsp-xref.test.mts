@@ -22,20 +22,21 @@ await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
 L.evalText('(set! corfu-auto #f)');
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-lsp-xref-')));
-/* The files as the desktop program reads them: with a bound, only a regular file no larger than it (else a throw).
-   Every bound asked is kept. */
-const bounds: (number | undefined)[] = [];
+/* Only a selected, bounded regular-file read is recorded here. */
+const bounds: number[] = [];
 host.files = {
   cwd: tmp, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(tmp, p),
-  read: (p: string, max?: number) => {
+  read: (p: string) => fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null,
+  readRegular: (p: string, max: number) => {
     bounds.push(max);
     if (!fs.existsSync(p)) return null;
-    if (max !== undefined) { const st = fs.statSync(p); if (!st.isFile()) throw new Error('not a regular file'); if (st.size > max) throw new Error(`larger than ${max} bytes`); }
+    const st = fs.lstatSync(p);
+    if (!st.isFile() || st.size > max) throw new Error('not a bounded regular file');
     return fs.readFileSync(p, 'utf8');
   },
   write: (p: string, v: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, v); },
   remove: (p: string) => { fs.rmSync(p, { force: true }); },
-  list: () => [] as string[], truename: (p: string) => p, label: (p: string) => p, temp: [] as string[],
+  list: () => [] as string[], truename: (p: string) => { try { return fs.realpathSync(p); } catch { return p; } }, label: (p: string) => p, temp: [] as string[],
 };
 L.evalText(`(define-language fake-mode "Fake" :files '("\\\\.fake$"))`);
 after(async () => {
@@ -235,12 +236,12 @@ test('g r lists the references by file in *xref*, the declaration asked for; RET
   assert.equal(x.readOnly, true);
   assert.equal(x.text, [
     'src/a.fake', '  1: let n = 1', '  2: n + n', '  2: n + n',
-    'z.fake', '  10: n',
-    'src/b.fake', '  2: call(n)',
-    shown(outside), '  1: n', ''].join('\n'));
+    'z.fake', '  10: ',
+    'src/b.fake', '  2: ',
+    shown(outside) + ' [outside project]', '  1: ', ''].join('\n'));
   assert.equal(E.echo, '6 references');
   assert.equal(Ed.windowList().length, 2);
-  assert.deepEqual(bounds, [4 * 1024 * 1024, 4 * 1024 * 1024, 4 * 1024 * 1024], 'the files not open read once each, with the bound');
+  assert.deepEqual(bounds, [], 'rendering server locations reads no files');
   /* point on the first row; j to the third (a.fake line 2, character 4) */
   assert.equal(x.text.slice(x.pt).split('\n')[0], '  1: let n = 1');
   await keys('j j RET');
@@ -297,6 +298,50 @@ test('one reference is listed; several definitions are listed and RET visits one
   await keys('RET');
   assert.equal((E.current as Buf).file, pr['big.fake']);
   assert.equal(E.current.pt, 3);
+  assert.deepEqual(bounds.slice(-1), [16 * 1024 * 1024], 'a selected file is read as a bounded regular file');
+});
+
+test('B4: a single external definition requires selecting its row and never auto-attaches LSP', async () => {
+  const f = fake();
+  const a = project('from', { 'a.fake': 'source\n' });
+  const b = project('elsewhere', { 'b.fake': 'outside\n' });
+  await open(a['a.fake']);
+  const launches = proc.calls.length;
+  bounds.length = 0;
+  f.answer({ 'textDocument/definition': { result: loc(b['b.fake'], 0, 2) } });
+  await keys('g d');
+  assert.equal(E.current.name, '*xref*');
+  assert.match(E.current.text, /\[outside project\]/);
+  assert.deepEqual(bounds, []);
+  assert.ok(!E.buffers.some((x: Buf) => x.file === b['b.fake']));
+  await keys('M-g n');
+  assert.deepEqual(bounds, [], 'generic stepping does not visit external results');
+  await keys('RET');
+  assert.equal(E.current.file, b['b.fake']);
+  assert.equal(E.current.pt, 2);
+  assert.equal(bounds.length, 1);
+  assert.equal(Ed.lsp.sessionOf(E.current), null);
+  assert.equal(proc.calls.length, launches);
+  L.call('lsp--ensure', []);
+  assert.equal(Ed.lsp.sessionOf(E.current), null, 'a later automatic hook cannot attach it either');
+  assert.ok(f.of('textDocument/didOpen').every((x: { textDocument: { uri: string } }) => x.textDocument.uri !== uri(b['b.fake'])));
+});
+
+test('B4: next-error rechecks a listed path if its destination changes', async () => {
+  const f = fake();
+  const a = project('from-list', { 'a.fake': 'source\n', 'b.fake': 'before\n' });
+  const b = project('other-list', { 'b.fake': 'outside\n' });
+  await open(a['a.fake']);
+  bounds.length = 0;
+  f.answer({ 'textDocument/references': { result: [loc(a['b.fake'], 0, 0)] } });
+  await keys('g r');
+  assert.match(E.current.text, /^b\.fake\n/);
+  fs.renameSync(a['b.fake'], a['b.fake'] + '.previous');
+  fs.symlinkSync(b['b.fake'], a['b.fake']);
+  await keys('M-g n');
+  assert.match(E.echo, /choose this external target/);
+  assert.deepEqual(bounds, []);
+  assert.ok(!E.buffers.some((x: Buf) => x.file === a['b.fake'] || x.file === b['b.fake']));
 });
 
 test('nothing found, places in no file, an error answer, no capability and no server each say so and move nothing', async () => {

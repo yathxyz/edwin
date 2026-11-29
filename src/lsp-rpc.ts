@@ -29,6 +29,7 @@ S.defineConditionType('lsp-error', 'error');
    workspace's symbols stay well under it). */
 const HEADER_MAX = 4096;
 const BODY_MAX = 64 * 1024 * 1024;
+const FRAME_TIMEOUT = 10_000;
 /* A request's time when its caller names none; 0 or Infinity is none. A time past the longest setTimeout takes
    (2^31 - 1 ms, about 24.8 days) is none too: the hosts would fire it at once. */
 const DEFAULT_TIMEOUT = 10_000;
@@ -75,7 +76,7 @@ function lengthOf(head: string): number | string {
 /* Bodies from the stream, in order, to ON. push throws lsp-error at the first fault in the framing, after giving
    ON every body before it; then and after, push refuses. The same stream gives the same bodies and the same fault
    however it is cut into chunks. */
-function decoder(on: (body: string) => void): LspRpcDecoder {
+function decoder(on: (body: string) => void) {
   let head = '';                     // the header block so far (bounded: never past HEADER_MAX + 3)
   let need: number | null = null;    // the body's bytes, once its header is read
   let body: string[] = [], have = 0; // the body so far, joined once it is whole, and its bytes
@@ -112,16 +113,18 @@ function decoder(on: (body: string) => void): LspRpcDecoder {
       on(text);
     }
   }
-  return { push };
+  return { push, incomplete: () => !!head || need !== null, discard: () => { head = ''; body = []; } };
 }
 
 /* A connection over a transport: WRITE sends framed text to the server (false or a throw: its input is closed). */
 function connect(opts: LspRpcOptions): LspRpcConnection {
-  const { write, requests = {}, onNotification, onClose } = opts;
+  const { write, requests = {}, onNotification, onClose, frameTimeout = FRAME_TIMEOUT } = opts;
   type Pending = { method: string; resolve: (v: unknown) => void; reject: (e: unknown) => void; timer?: number };
   const pending = new Map<number, Pending>();
   let nextId = 1;
   let closed: string | null = null;
+  let frameTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearFrameTimer = () => { if (frameTimer !== null) clearTimeout(frameTimer); frameTimer = null; };
 
   const settle = (id: number) => {
     const p = pending.get(id);
@@ -142,6 +145,8 @@ function connect(opts: LspRpcOptions): LspRpcConnection {
   function close(why?: string) {
     if (closed !== null) return;
     closed = why || 'The language server connection is closed';
+    clearFrameTimer();
+    dec.discard();
     for (const id of [...pending.keys()]) {
       const p = settle(id)!;
       p.reject(lspError(`${p.method}: ${closed}`));
@@ -156,6 +161,7 @@ function connect(opts: LspRpcOptions): LspRpcConnection {
 
   /* A body the decoder gives after the connection closed (the rest of the chunk it closed in) is dropped. */
   function dispatch(body: string) {
+    clearFrameTimer();
     if (closed !== null) return;
     let msg: unknown;
     try { msg = JSON.parse(body); } catch (e) { return; }
@@ -193,6 +199,10 @@ function connect(opts: LspRpcOptions): LspRpcConnection {
   function receive(chunk: string) {
     if (closed !== null) return;
     try { dec.push(chunk); } catch (e) { close((e as Error).message); }
+    if (closed !== null) { dec.discard(); return; }
+    // Give each frame one deadline; more bytes of the same frame do not extend it.
+    if (dec.incomplete() && frameTimer === null)
+      frameTimer = setTimeout(() => close("The language server's output did not finish a frame before its deadline"), frameTimeout);
   }
 
   function request(method: string, params?: unknown, ropts: { timeout?: number } = {}): LspRpcRequest {
@@ -219,6 +229,7 @@ function connect(opts: LspRpcOptions): LspRpcConnection {
     const text = frame(params == null ? { jsonrpc: '2.0', method } : { jsonrpc: '2.0', method, params });
     if (text === null) throw lspError(`${method}: params that are not JSON`);
     send(text);
+    if (closed !== null) throw lspError(`${method}: ${closed}`);
   }
 
   return { receive, request, notify, close, closed: () => closed, pending: () => pending.size };

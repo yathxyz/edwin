@@ -297,6 +297,37 @@ test('close, a broken stream and closed input reject every waiting request, once
   assert.deepEqual(log, ['close']);
 });
 
+test('B11: notify throws on its own failed transport write and closes only once', () => {
+  const { c, closes } = pair({ write: () => false });
+  assert.throws(() => c.notify('initialized', {}), /initialized: The language server's input is closed/);
+  assert.equal(closes.length, 1);
+});
+
+test('B12: both partial headers and bodies expire; progress does not renew a partial frame deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const [part, more] of [['Content-Len', 'g'], ['Content-Length: 20\r\n\r\n{"', 'p']]) {
+    const { c, closes } = pair({ frameTimeout: 40 });
+    const waiting = c.request('waiting');
+    const failed = assert.rejects(waiting, /did not finish a frame before its deadline/);
+    c.receive(part);
+    t.mock.timers.tick(30);
+    assert.equal(c.closed(), null);
+    c.receive(more);
+    t.mock.timers.tick(10);
+    await failed;
+    assert.equal(closes.length, 1);
+  }
+  const { c } = pair({ frameTimeout: 40 });
+  c.receive('Content-Length: 2\r\n\r\n{');
+  t.mock.timers.tick(30);
+  c.receive('}Content-Length: 2\r\n\r\n{');
+  t.mock.timers.tick(15);
+  assert.equal(c.closed(), null, 'a new frame has its own deadline');
+  c.receive('}');
+  t.mock.timers.tick(50);
+  assert.equal(c.closed(), null, 'completed frame leaves no timeout behind');
+});
+
 /* A stand-in language server: its own framing over bytes (Buffer), independent of lsp-rpc.ts. It answers echo
    with its params, asks the client workspace/configuration and reports the answer in a notification, and ends on
    exit. Each of its writes is a few bytes, so characters are cut across the client's chunks. */
