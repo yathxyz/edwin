@@ -79,13 +79,13 @@ pub(crate) fn validate_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn curl_command(program: impl AsRef<OsStr>, url: &str, max: usize, redirects: bool) -> Command {
+fn curl_command(program: impl AsRef<OsStr>, url: &str, max: usize) -> Command {
     let mut command = Command::new(program);
     command
         .args([
             "--disable", // must be first: do not load the user's curl configuration
-            "--proto", "=https", "--proto-redir", "=https", "--location", "--max-redirs",
-            if redirects { "5" } else { "0" },
+            // With a zero hop limit curl reports a redirect as an error rather than returning its body.
+            "--proto", "=https", "--proto-redir", "=https", "--location", "--max-redirs", "0",
             "--globoff", "--fail", "--silent", "--show-error", "--connect-timeout", "10",
         ])
         .arg("--max-time")
@@ -104,18 +104,10 @@ fn curl_missing() -> String {
 }
 
 pub(crate) fn fetch_https(url: &str, max: usize, cancelled: &AtomicBool) -> Result<Vec<u8>, String> {
-    fetch(url, max, cancelled, true)
-}
-
-pub(crate) fn fetch_https_fixed(url: &str, max: usize, cancelled: &AtomicBool) -> Result<Vec<u8>, String> {
-    fetch(url, max, cancelled, false)
-}
-
-fn fetch(url: &str, max: usize, cancelled: &AtomicBool, redirects: bool) -> Result<Vec<u8>, String> {
     check_cancelled(cancelled)?;
     validate_url(url)?;
     #[cfg(not(windows))]
-    let mut command = curl_command(CURL, url, max, redirects);
+    let mut command = curl_command(CURL, url, max);
     #[cfg(windows)]
     let mut command = {
         use std::os::windows::process::CommandExt;
@@ -126,7 +118,7 @@ fn fetch(url: &str, max: usize, cancelled: &AtomicBool, redirects: bool) -> Resu
             .filter_map(|dir| std::path::absolute(dir.join(CURL)).ok())
             .find(|candidate| candidate.is_file())
             .ok_or_else(curl_missing)?;
-        let mut command = curl_command(exe, url, max, redirects);
+        let mut command = curl_command(exe, url, max);
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
         command
@@ -776,18 +768,15 @@ mod tests {
         ] {
             assert!(validate_url(bad).is_err(), "accepted {bad:?}");
         }
-        let command = curl_command(CURL, url, 1234, true);
+        let command = curl_command(CURL, url, 1234);
         assert_eq!(command.get_program(), OsStr::new(CURL));
         let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
         assert_eq!(args, [
             "--disable", "--proto", "=https", "--proto-redir", "=https", "--location",
-            "--max-redirs", "5", "--globoff", "--fail", "--silent", "--show-error",
+            "--max-redirs", "0", "--globoff", "--fail", "--silent", "--show-error",
             "--connect-timeout", "10", "--max-time", "120", "--max-filesize", "1234",
             "--url", url,
         ]);
-        let fixed = curl_command(CURL, url, 1234, false);
-        let mut args = fixed.get_args();
-        assert_eq!(args.find(|arg| *arg == "--max-redirs").and_then(|_| args.next()), Some(OsStr::new("0")));
         assert!(fetch_https(url, 1234, &AtomicBool::new(true)).unwrap_err().contains("cancelled"));
     }
 

@@ -1,15 +1,18 @@
 //! Indexes and transactions for the desktop's managed module store. No downloaded code is evaluated here.
-use crate::module_payload::{fetch_https, fetch_https_fixed, unpack_tar, validate_url};
+use crate::module_durability::{ensure_dir, publish, publish_current, require_supported, sync_dir, sync_tree};
+use crate::module_payload::{fetch_https, unpack_tar, validate_url};
+use semver::Version;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const INDEX_URL: &str = "https://raw.githubusercontent.com/yathxyz/edwin/main/modules/index.json";
 const SHIPPED_INDEX: &[u8] = include_bytes!("../../modules/index.json");
@@ -17,6 +20,9 @@ const INDEX_BYTES: usize = 256 * 1024;
 const MODULE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INDEXES: usize = 8;
 const MAX_ENTRIES: usize = 1024;
+const OFFICIAL_STATE: &str = "official.json";
+const OFFICIAL_BYTES: usize = 1024 * 1024;
+const MAX_RESERVED: usize = 8192;
 const STORE: &str = "managed-modules";
 const CANCELLED: &str = "Module operation cancelled";
 type Result<T, E = String> = std::result::Result<T, E>;
@@ -38,11 +44,22 @@ pub(crate) struct Installed {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+enum Provenance {
+    Embedded,
+    Refreshed { url: String, fetched_at: Option<u64> },
+    Additional { url: String },
+    Retained,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan {
     name: String,
     entry: Entry,
     index: Option<String>,
+    provenance: Provenance,
+    requested_version: Option<String>,
     old: Option<Installed>,
 }
 
@@ -59,7 +76,7 @@ struct Listed {
 #[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
 enum Request {
     List,
-    Plan { name: String, update: bool, indexes: Vec<String> },
+    Plan { name: String, update: bool, version: Option<String>, indexes: Vec<String> },
     Apply { plan: Plan },
     Remove { name: String },
     IndexUpdate,
@@ -121,6 +138,8 @@ impl Installed {
     }
 }
 
+#[derive(Serialize)]
+#[serde(transparent)]
 struct Index(BTreeMap<String, Entry>);
 impl<'de> Deserialize<'de> for Index {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
@@ -146,6 +165,35 @@ impl<'de> Deserialize<'de> for Index {
 fn parse_index(bytes: &[u8]) -> Result<Index> {
     if bytes.len() > INDEX_BYTES { return Err("Module index is too large".into()); }
     serde_json::from_slice(bytes).map_err(|e| format!("Invalid module index: {e}"))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OfficialState {
+    index: Index,
+    reserved: BTreeSet<String>,
+    fetched_at: Option<u64>,
+}
+
+fn update_policy(name: &str, old: &Installed, entry: &Entry, requested: Option<&str>) -> Result<()> {
+    let prior = &old.entry;
+    if prior.version == entry.version {
+        return Err(if prior.sha256 == entry.sha256 {
+            format!("Module {name} is already at version {}", entry.version)
+        } else {
+            format!("Module {name} version {} changed its hash; publish a new version", entry.version)
+        });
+    }
+    if let Some(wanted) = requested {
+        return if wanted == entry.version { Ok(()) } else {
+            Err(format!("The requested version {wanted} is not retained or offered (index offers {})", entry.version))
+        };
+    }
+    if let (Ok(current), Ok(candidate)) = (Version::parse(&prior.version), Version::parse(&entry.version)) {
+        if candidate.cmp_precedence(&current).is_gt() { return Ok(()); }
+    }
+    Err(format!("Refusing to replace {} with {} implicitly; specify the exact version to use",
+        prior.version, entry.version))
 }
 
 // Cancellation and the publication boundary are serialized. Once committing, report the outcome,
@@ -199,14 +247,14 @@ fn directory(path: &Path) -> Result<bool> {
         _ => Err(format!("Not a module directory: {}", path.display())),
     }
 }
-fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>> {
+fn read_bounded(path: &Path, max: usize) -> Result<Option<Vec<u8>>> {
     let Some(meta) = metadata(path)? else { return Ok(None); };
-    if !meta.is_file() || meta.len() > INDEX_BYTES as u64 {
+    if !meta.is_file() || meta.len() > max as u64 {
         return Err(format!("Not a small regular file: {}", path.display()));
     }
     let mut buf = Vec::with_capacity(meta.len() as usize);
-    File::open(path).and_then(|f| f.take(INDEX_BYTES as u64 + 1).read_to_end(&mut buf)).map_err(|e| io_at(path, e))?;
-    if buf.len() > INDEX_BYTES { return Err(format!("Module metadata is too large: {}", path.display())); }
+    File::open(path).and_then(|f| f.take(max as u64 + 1).read_to_end(&mut buf)).map_err(|e| io_at(path, e))?;
+    if buf.len() > max { return Err(format!("Module metadata is too large: {}", path.display())); }
     Ok(Some(buf))
 }
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -215,7 +263,6 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
         .and_then(|mut f| f.write_all(bytes)).map_err(|e| io_at(path, e))
 }
 fn mkdir(path: &Path) -> Result<()> { fs::create_dir(path).map_err(|e| io_at(path, e)) }
-fn rename(from: &Path, to: &Path) -> Result<()> { fs::rename(from, to).map_err(|e| io_at(to, e)) }
 
 fn private_dir() -> DirBuilder {
     let builder = DirBuilder::new();
@@ -229,7 +276,7 @@ fn private_dir() -> DirBuilder {
     builder
 }
 
-struct Stage(PathBuf);
+struct Stage(PathBuf, bool);
 impl Stage {
     fn new(parent: &Path) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -237,15 +284,19 @@ impl Stage {
         loop {
             let path = parent.join(format!(".edwin-module-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed)));
             match builder.create(&path) {
-                Ok(()) => return Ok(Self(path)),
+                Ok(()) => return Ok(Self(path, true)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(io_at(&path, e)),
             }
         }
     }
+
+    fn keep(mut self) { self.1 = false; }
 }
 impl Drop for Stage {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) {
+        if self.1 { let _ = fs::remove_dir_all(&self.0); }
+    }
 }
 
 struct Manager {
@@ -268,11 +319,34 @@ impl Manager {
         Err("Cannot find a parent for the module data directory".into())
     }
 
-    fn official(&self) -> Result<Index> {
+    fn official(&self) -> Result<(OfficialState, Provenance)> {
+        let embedded = parse_index(SHIPPED_INDEX)?;
+        let mut reserved: BTreeSet<_> = embedded.0.keys().cloned().collect();
         if directory(&self.root)? {
-            if let Some(bytes) = read_bounded(&self.root.join("index.json"))? { return parse_index(&bytes); }
+            if let Some(bytes) = read_bounded(&self.root.join(OFFICIAL_STATE), OFFICIAL_BYTES)? {
+                let mut state: OfficialState = serde_json::from_slice(&bytes).map_err(|e| format!("Invalid refreshed module index: {e}"))?;
+                if !matches!(state.fetched_at, Some(0..=8_640_000_000_000)) {
+                    return Err("Invalid refreshed module index fetch date".into());
+                }
+                reserved.extend(state.index.0.keys().cloned());
+                state.reserved.append(&mut reserved);
+                if state.reserved.len() > MAX_RESERVED || !state.reserved.iter().all(|name| token(name, false)) {
+                    return Err("Invalid official module name history".into());
+                }
+                let provenance = Provenance::Refreshed { url: INDEX_URL.into(), fetched_at: state.fetched_at };
+                return Ok((state, provenance));
+            }
+            // A cache written by older Edwin records no fetch date; do not invent one.
+            if let Some(bytes) = read_bounded(&self.root.join("index.json"), INDEX_BYTES)? {
+                let index = parse_index(&bytes)?;
+                reserved.extend(index.0.keys().cloned());
+                return Ok((
+                    OfficialState { index, reserved, fetched_at: None },
+                    Provenance::Refreshed { url: INDEX_URL.into(), fetched_at: None },
+                ));
+            }
         }
-        parse_index(SHIPPED_INDEX)
+        Ok((OfficialState { index: embedded, reserved, fetched_at: None }, Provenance::Embedded))
     }
 
     fn install_path(&self, name: &str) -> Result<Option<PathBuf>> {
@@ -284,7 +358,7 @@ impl Manager {
     fn record(path: &Path) -> Result<Installed> {
         if !directory(path)? { return Err(format!("Missing managed module version: {}", path.display())); }
         let record = path.join("record.json");
-        let bytes = read_bounded(&record)?.ok_or_else(|| format!("Not a managed module: {}", path.display()))?;
+        let bytes = read_bounded(&record, INDEX_BYTES)?.ok_or_else(|| format!("Not a managed module: {}", path.display()))?;
         let installed: Installed = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", record.display()))?;
         installed.validate()?;
         if path.file_name().and_then(|n| n.to_str()) != Some(&installed.entry.version) {
@@ -297,7 +371,7 @@ impl Manager {
         let p = self.root.join(name);
         if !directory(&self.root)? || !directory(&p)? { return Ok(None); }
         let current = p.join("current");
-        let bytes = read_bounded(&current)?.ok_or_else(|| format!("Not a managed module: {}", p.display()))?;
+        let bytes = read_bounded(&current, 64)?.ok_or_else(|| format!("Not a managed module: {}", p.display()))?;
         let version = std::str::from_utf8(&bytes).ok().filter(|v| token(v, true))
             .ok_or_else(|| format!("Invalid active module version: {}", current.display()))?;
         let versions = p.join("versions");
@@ -311,7 +385,7 @@ impl Manager {
     }
 
     fn list(&self) -> Result<Vec<Listed>> {
-        let mut all: BTreeMap<_, _> = self.official()?.0.into_iter().map(|(name, available)| (name, (Some(available), None))).collect();
+        let mut all: BTreeMap<_, _> = self.official()?.0.index.0.into_iter().map(|(name, available)| (name, (Some(available), None))).collect();
         if directory(&self.root)? {
             for dir in fs::read_dir(&self.root).map_err(|e| io_at(&self.root, e))? {
                 let dir = dir.map_err(|e| io_at(&self.root, e))?;
@@ -323,120 +397,154 @@ impl Manager {
         Ok(all.into_iter().map(|(name, (available, installed))| Listed { name, available, installed }).collect())
     }
 
-    fn plan(&self, name: String, update: bool, indexes: &[String], fetch: &Fetcher<'_>, job: &Job) -> Result<Plan> {
+    fn plan(&self, name: String, update: bool, requested_version: Option<String>, indexes: &[String], fetch: &Fetcher<'_>, job: &Job) -> Result<Plan> {
         name_ok(&name)?;
+        if requested_version.as_deref().is_some_and(|v| !update || !token(v, true)) {
+            return Err("Invalid requested module update version".into());
+        }
         if indexes.len() > MAX_INDEXES { return Err("At most eight additional module indexes may be configured".into()); }
         let old = self.current(&name)?;
         if update && old.is_none() { return Err(format!("Module {name} is not installed")); }
         if !update && old.is_some() { return Err(format!("Module {name} is already installed; use module-update")); }
-        let official = || self.official().map(|mut i| i.0.remove(&name));
+        if let (Some(old_record), Some(wanted)) = (&old, requested_version.as_deref()) {
+            let path = self.root.join(&name).join("versions").join(wanted);
+            if directory(&path)? {
+                let Installed { entry, index } = Self::record(&path)?;
+                update_policy(&name, old_record, &entry, Some(wanted))?;
+                if index != old_record.index { return Err("Retained version came from another index".into()); }
+                return Ok(Plan { name, entry, index, provenance: Provenance::Retained, requested_version, old });
+            }
+        }
+        let (mut official, provenance) = self.official()?;
         let remote = |url: &str| -> Result<Option<Entry>> {
             validate_url(url)?;
             job.check()?;
             let bytes = fetch(url, INDEX_BYTES, &job.cancelled).map_err(|e| format!("Index {url}: {e}"))?;
             Ok(parse_index(&bytes)?.0.remove(&name))
         };
-        let (index, entry) = match &old {
-            Some(old) if old.index.is_some() => {
-                let url = old.index.as_ref().unwrap();
+        let offered = match &old {
+            Some(Installed { index: Some(url), .. }) if !official.reserved.contains(&name) => {
                 if !indexes.contains(url) { return Err(format!("Module {name} came from an index no longer configured: {url}")); }
-                (Some(url.clone()), remote(url)?)
+                remote(url)?.map(|entry| (entry, Provenance::Additional { url: url.clone() }))
             }
-            Some(_) => (None, official()?),
-            None => {
-                let mut found = (None, official()?);
-                if found.1.is_none() {
+            Some(Installed { index: Some(_), .. }) => return Err(format!("Module {name} is reserved by the official index; no additional index may supply it")),
+            _ => match official.index.0.remove(&name) {
+                Some(entry) => Some((entry, provenance)),
+                None if old.is_some() || official.reserved.contains(&name) => {
+                    return Err(format!("Module {name} is no longer offered by the official index"));
+                }
+                None => {
+                    let mut found = None;
                     for url in indexes {
                         if let Some(entry) = remote(url)? {
-                            found = (Some(url.clone()), Some(entry));
+                            found = Some((entry, Provenance::Additional { url: url.clone() }));
                             break;
                         }
                     }
+                    found
                 }
-                found
-            }
+            },
         };
-        let entry = entry.ok_or_else(|| format!("Module {name} was not found in its module index(es)"))?;
-        if let Some(old) = &old {
-            if old.entry.version == entry.version {
-                return Err(if old.entry.sha256 == entry.sha256 {
-                    format!("Module {name} is already at version {}", entry.version)
-                } else {
-                    format!("Module {name} version {} changed its hash; publish a new version", entry.version)
-                });
-            }
+        let (entry, provenance) = offered.ok_or_else(|| format!("Module {name} was not found in its module index(es)"))?;
+        if let Some(old) = &old { update_policy(&name, old, &entry, requested_version.as_deref())?; }
+        let index = match &provenance { Provenance::Additional { url } => Some(url.clone()), _ => None };
+        Ok(Plan { name, entry, index, provenance, requested_version, old })
+    }
+
+    fn check_transition(&self, name: &str, new: &Installed, old: Option<&Installed>, requested: Option<&str>, retained: bool) -> Result<()> {
+        let current = self.current(name)?;
+        if current.as_ref() != old { return Err("Installed module changed; request a new plan".into()); }
+        if let Some(current) = current.as_ref() {
+            if current.index != new.index { return Err("Module update cannot change indexes".into()); }
+            update_policy(name, current, &new.entry, requested)?;
+        } else if requested.is_some() {
+            return Err("An explicit version requires an installed module".into());
         }
-        Ok(Plan { name, entry, index, old })
+        if retained && requested != Some(new.entry.version.as_str()) {
+            return Err("A retained version must be requested explicitly".into());
+        }
+        if !retained && new.index.is_some() && self.official()?.0.reserved.contains(name) {
+            return Err(format!("Module {name} is reserved by the official index; no additional index may supply it"));
+        }
+        Ok(())
     }
 
     fn apply(&self, plan: Plan, fetch: &Fetcher<'_>, job: &Job) -> Result<String> {
-        let Plan { name, entry, index, old } = plan;
+        require_supported()?;
+        let Plan { name, entry, index, provenance, requested_version, old } = plan;
+        let requested = requested_version.as_deref();
+        let approved_retained = matches!(provenance, Provenance::Retained);
         let new = Installed { entry, index };
         name_ok(&name)?;
         new.validate()?;
-        if let Some(old) = &old {
-            old.validate()?;
-            if old.index != new.index || old.entry.version == new.entry.version { return Err("Invalid module update plan".into()); }
-        }
-        if self.current(&name)? != old { return Err("Installed module changed; request a new plan".into()); }
+        self.check_transition(&name, &new, old.as_ref(), requested, approved_retained)?;
         let entry = &new.entry;
-        let ext = format_of(&entry.source)?;
-        if ext != ".scm" && ext != ".tar" && Some(ext) != native_suffix() {
-            return Err(format!("Module {name} is not available for this operating system ({ext})"));
-        }
         job.check()?;
-        let bytes = fetch(&entry.source, MODULE_BYTES, &job.cancelled)?;
-        if bytes.len() > MODULE_BYTES { return Err("Module download is too large".into()); }
-        job.check()?;
-        let actual = sha256(&bytes);
-        if actual != entry.sha256 {
-            return Err(format!("SHA-256 mismatch for {name}: expected {}, got {actual}", entry.sha256));
-        }
+        let bytes = if approved_retained {
+            None
+        } else {
+            let ext = format_of(&entry.source)?;
+            if ext != ".scm" && ext != ".tar" && Some(ext) != native_suffix() {
+                return Err(format!("Module {name} is not available for this operating system ({ext})"));
+            }
+            let bytes = fetch(&entry.source, MODULE_BYTES, &job.cancelled)?;
+            if bytes.len() > MODULE_BYTES { return Err("Module download is too large".into()); }
+            job.check()?;
+            let actual = sha256(&bytes);
+            if actual != entry.sha256 {
+                return Err(format!("SHA-256 mismatch for {name}: expected {}, got {actual}", entry.sha256));
+            }
+            Some((ext, bytes))
+        };
         job.check()?;
         let stage = self.stage()?;
         let staged_module = stage.0.join("module");
         let staged_versions = staged_module.join("versions");
         let staged_version = staged_versions.join(&entry.version);
-        let payload = staged_version.join("payload");
-        for d in [&staged_module, &staged_versions, &staged_version, &payload] { mkdir(d)?; }
-        if ext == ".tar" {
-            unpack_tar(&bytes, &payload, &job.cancelled)?;
-        } else {
-            write(&payload.join(format!("{name}{ext}")), &bytes)?;
+        mkdir(&staged_module)?;
+        if let Some((ext, bytes)) = bytes {
+            let payload = staged_version.join("payload");
+            for d in [&staged_versions, &staged_version, &payload] { mkdir(d)?; }
+            if ext == ".tar" {
+                unpack_tar(&bytes, &payload, &job.cancelled)?;
+            } else {
+                write(&payload.join(format!("{name}{ext}")), &bytes)?;
+            }
+            check_payload(&name, &payload)?;
+            write(&staged_version.join("record.json"), &json_bytes(&new)?)?;
         }
-        let entry_file = |ext| payload.join(format!("{name}{ext}")).is_file();
-        if !entry_file(".scm") && !native_suffix().is_some_and(entry_file) {
-            return Err(format!("Module {name} has no top-level {name}.scm or platform library"));
-        }
-        write(&staged_version.join("record.json"), &json_bytes(&new)?)?;
         let staged_current = staged_module.join("current");
         write(&staged_current, entry.version.as_bytes())?;
-        // No managed paths have been published so far. Do not leave a store on a failed verification/extraction.
-        job.commit()?;
+        sync_tree(&stage.0, &|| job.check())?;
         let _lock = self.lock()?;
-        if self.current(&name)? != old { return Err("Installed module changed; request a new plan".into()); }
+        self.check_transition(&name, &new, old.as_ref(), requested, approved_retained)?;
         let module = self.root.join(&name);
         if old.is_none() {
-            rename(&staged_module, &module)?;
+            job.commit()?;
+            publish(&staged_module, &module)?;
         } else {
-            let version = module.join("versions").join(&entry.version);
+            let versions = module.join("versions");
+            let version = versions.join(&entry.version);
             let retained = directory(&version)?;
             if retained {
                 if Self::record(&version)? != new {
                     return Err(format!("Module {name} already has different contents recorded for {}", entry.version));
                 }
-            } else {
-                rename(&staged_version, &version)?;
+                check_payload(&name, &version.join("payload"))?;
+                sync_tree(&version, &|| job.check())?;
+            } else if approved_retained {
+                return Err("Retained version disappeared; request a new plan".into());
             }
-            if let Err(e) = rename(&staged_current, &module.join("current")) {
-                if !retained { let _ = fs::remove_dir_all(&version); }
-                return Err(e);
-            }
+            job.commit()?;
+            publish_current(&staged_current, &module.join("current"), || {
+                if retained { sync_dir(&versions) } else { publish(&staged_version, &version) }
+            })?;
         }
         Ok(new.entry.version)
     }
 
     fn remove(&self, name: &str, job: &Job) -> Result<Vec<String>> {
+        require_supported()?;
         name_ok(name)?;
         if self.current(name)?.is_none() { return Err(format!("Module {name} is not installed")); }
         let stage = self.stage()?;
@@ -451,7 +559,13 @@ impl Manager {
         removed.sort_unstable();
         job.commit()?;
         let deleted = stage.0.join("removed");
-        rename(&module, &deleted)?;
+        if let Err(e) = publish(&module, &deleted) {
+            // An uncertain after-rename error must not delete the quarantined tree.
+            if !matches!(fs::symlink_metadata(&deleted), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                stage.keep();
+            }
+            return Err(e);
+        }
         drop(lock);
         fs::remove_dir_all(&deleted).map_err(|e| format!(
             "Module {name} is no longer active, but could not delete {}: {e}", deleted.display()
@@ -460,30 +574,35 @@ impl Manager {
     }
 
     fn refresh(&self, fetch: &Fetcher<'_>, job: &Job) -> Result<usize> {
+        require_supported()?;
         job.check()?;
         let bytes = fetch(INDEX_URL, INDEX_BYTES, &job.cancelled)?;
         let index = parse_index(&bytes)?;
+        let fetched_at = SystemTime::now().duration_since(UNIX_EPOCH)
+            .map_err(|_| "Cannot date the refreshed index: clock is before 1970")?.as_secs();
         job.check()?;
         let stage = self.stage()?;
-        let staged_index = stage.0.join("index.json");
-        write(&staged_index, &bytes)?;
-        job.commit()?;
+        let staged_index = stage.0.join(OFFICIAL_STATE);
+        let count = index.0.len();
         let _lock = self.lock()?;
-        rename(&staged_index, &self.root.join("index.json"))?;
-        Ok(index.0.len())
+        let (previous, _) = self.official()?;
+        let mut reserved = previous.reserved;
+        reserved.extend(index.0.keys().cloned());
+        if reserved.len() > MAX_RESERVED { return Err("Official module name history is full".into()); }
+        let state = json_bytes(&OfficialState { index, reserved, fetched_at: Some(fetched_at) })?;
+        if state.len() > OFFICIAL_BYTES { return Err("Refreshed module index state is too large".into()); }
+        write(&staged_index, &state)?;
+        sync_tree(&stage.0, &|| job.check())?;
+        job.commit()?;
+        publish(&staged_index, &self.root.join(OFFICIAL_STATE))?;
+        Ok(count)
     }
 
     // All writers cooperate across Edwin processes. Readers see only complete versions; reading the old
     // pointer during an update is safe because a previously published version is retained until removal.
     fn lock(&self) -> Result<File> {
-        if !directory(&self.root)? {
-            fs::create_dir_all(&self.data).map_err(|e| io_at(&self.data, e))?;
-            match private_dir().create(&self.root) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && directory(&self.root)? => (),
-                Err(e) => return Err(io_at(&self.root, e)),
-            }
-        }
+        directory(&self.root)?;
+        ensure_dir(&self.root)?;
         let path = self.root.join(".lock");
         if metadata(&path)?.is_some_and(|m| !m.is_file()) { return Err(format!("Not a lock file: {}", path.display())); }
         let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| io_at(&path, e))?;
@@ -491,6 +610,18 @@ impl Manager {
         f.try_lock().map_err(|e| format!("{}: cannot lock the module store: {e}", path.display()))?;
         Ok(f)
     }
+}
+
+fn check_payload(name: &str, payload: &Path) -> Result<()> {
+    if directory(payload)? {
+        let entry_file = |ext| -> Result<bool> {
+            Ok(metadata(&payload.join(format!("{name}{ext}")))?.is_some_and(|m| m.is_file()))
+        };
+        if entry_file(".scm")? || native_suffix().map(entry_file).transpose()?.unwrap_or(false) {
+            return Ok(());
+        }
+    }
+    Err(format!("Module {name} has no top-level {name}.scm or platform library"))
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -528,10 +659,13 @@ pub(crate) fn run(request: &str, job: &Job) -> Result<String> {
     job.check()?;
     match request {
         Request::List => json(&m.list()?),
-        Request::Plan { name, update, indexes } => json(&m.plan(name, update, &indexes, &fetch_https, job)?),
+        Request::Plan { name, update, version, indexes } => {
+            require_supported()?;
+            json(&m.plan(name, update, version, &indexes, &fetch_https, job)?)
+        }
         Request::Apply { plan } => json(&m.apply(plan, &fetch_https, job)?),
         Request::Remove { name } => json(&m.remove(&name, job)?),
-        Request::IndexUpdate => json(&m.refresh(&fetch_https_fixed, job)?),
+        Request::IndexUpdate => json(&m.refresh(&fetch_https, job)?),
     }
 }
 

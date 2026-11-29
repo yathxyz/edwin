@@ -45,6 +45,21 @@ fn approve_on_stdin() -> Reply {
     Ok(yes.to_string())
 }
 
+// JSON schemas and IO errors can interpolate attacker-controlled names. Preserve readable
+// diagnostics, but never return terminal controls, line breaks, or directional overrides.
+pub(crate) fn diagnostic(text: &str) -> String {
+    use std::fmt::Write;
+    let mut safe = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            write!(safe, "\\u{:04x}", c as u32).unwrap();
+        } else {
+            safe.push(c);
+        }
+    }
+    safe
+}
+
 pub(crate) fn start(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     if !module_management_local() {
         return throw(scope, "Module management is only available in standalone desktop Edwin");
@@ -70,7 +85,7 @@ pub(crate) fn start(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgum
     });
     match result {
         Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
-        Err(error) => throw(scope, &error),
+        Err(error) => throw(scope, &diagnostic(&error)),
     }
 }
 
@@ -90,7 +105,7 @@ pub(crate) fn poll(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgume
     match result {
         Ok(Some(text)) => ret_str(scope, &mut rv, &text),
         Ok(None) => rv.set_null(),
-        Err(error) => throw(scope, &error),
+        Err(error) => throw(scope, &diagnostic(&error)),
     }
 }
 
@@ -110,6 +125,6 @@ pub(crate) fn installed_dir(scope: &mut v8::HandleScope, args: v8::FunctionCallb
             None => throw(scope, "The user module directory is not UTF-8"),
         },
         Ok(None) => rv.set_null(),
-        Err(error) => throw(scope, &error),
+        Err(error) => throw(scope, &diagnostic(&error)),
     }
 }

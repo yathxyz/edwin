@@ -1113,6 +1113,8 @@ interface EdMiniOpts {
   onChange?: (text: string) => void;
   onSelect?: (cand: string | null, text: string) => void;
   onExit?: () => void;
+  /* Handle a key within this prompt, returning true to skip normal dispatch. */
+  onKey?: (key: string) => boolean;
   /* the input must be a candidate */
   require?: boolean;
   def?: string;

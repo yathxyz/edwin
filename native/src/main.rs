@@ -12,6 +12,7 @@
 mod bridge;
 #[cfg(feature = "gui")]
 mod gui;
+mod module_durability;
 mod module_jobs;
 mod module_manager;
 mod module_payload;

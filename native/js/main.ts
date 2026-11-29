@@ -46,7 +46,7 @@ when none answers edwinclient says so and exits with status 1. Notes under edwin
 buffers, shared with its other frames; every other file is this frame's own.
 ${LEAVE} edwind's init file is the one that runs.
 ` : `Usage: edwin [OPTION]... [+LINE] [FILE]...
-       edwin --module-install NAME | --module-update NAME | --module-remove NAME
+       edwin --module-install NAME | --module-update NAME [VERSION] | --module-remove NAME
        edwin --module-list | --module-index-update
 Edit FILEs in Edwin, in this terminal or in a window. ${windows ? 'Set $EDWIN_SOCKET to ssh://HOST/SOCKET to attach remotely.' : 'edwin never attaches to edwind; edwinclient does.'}
 
@@ -61,7 +61,7 @@ ${windows ? `  --remote HOST:SOCKET  attach to edwind through SSH; FILEs are its
   -                  edit what arrives on standard input
   -h, --help         show this text;  --version  show the version
   --module-install NAME  approve and install a module from the index
-  --module-update NAME   approve and install the indexed version of an installed module
+  --module-update NAME [VERSION]  approve an update (default: the indexed version)
   --module-remove NAME   remove the module's managed versions
   --module-list         list installed modules and local index entries
   --module-index-update refresh the built-in index from the Edwin repository

@@ -763,6 +763,211 @@ fn help_version_and_bad_options_need_no_terminal() {
     }
 }
 
+fn module_update_fixture(dir: &Path, source: &str) -> PathBuf {
+    let data = dir.join("data");
+    let root = data.join("edwin/managed-modules");
+    let module = root.join("sample");
+    let installed = module.join("versions/2.0.0");
+    std::fs::create_dir_all(installed.join("payload")).unwrap();
+    std::fs::write(installed.join("payload/sample.scm"), "(provide 'sample)\n").unwrap();
+    let entry = serde_json::json!({
+        "description": "A module approval fixture",
+        "source": "https://downloads.example.test/previous.scm",
+        "version": "2.0.0",
+        "sha256": "a".repeat(64),
+    });
+    std::fs::write(
+        installed.join("record.json"),
+        serde_json::json!({"entry": entry, "index": null}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(module.join("current"), "2.0.0").unwrap();
+    // This is an old-format refreshed index, with no stored fetch date.
+    std::fs::write(
+        root.join("index.json"),
+        serde_json::json!({
+            "sample": {
+                "description": "A module approval fixture",
+                "source": source,
+                "version": "1.0.0",
+                "sha256": "b".repeat(64),
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    data
+}
+
+#[test]
+fn module_cli_reads_data_only_config_without_executing_init() {
+    let d = workdir("module-cli-config");
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    let sentinel = d.join("init-ran");
+    std::fs::write(
+        config.join("init.scm"),
+        format!("(write-region #f #f {sentinel:?})\n(error \"module CLI executed init.scm\")\n"),
+    )
+    .unwrap();
+    let data = module_update_fixture(&d, "https://downloads.example.test/sample.scm");
+    let run = |args: &[&str]| {
+        std::process::Command::new(BIN)
+            .args(args)
+            .current_dir(&d)
+            .env_clear()
+            .env("HOME", &d)
+            .env("XDG_CONFIG_HOME", d.join("config"))
+            .env("XDG_DATA_HOME", &data)
+            .env("TZ", "EST5")
+            .output()
+            .unwrap()
+    };
+
+    let update = ["--module-update", "sample", "1.0.0"];
+    // With no config and stdin closed, get a plan and then decline rather than running init.
+    let out = run(&update);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("New version: \"1.0.0\""), "{err}");
+    assert!(err.contains("Index provenance: refreshed (fetch date unavailable)"), "{err}");
+    assert!(err.contains("Approve?"), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Update cancelled.");
+    assert!(!sentinel.exists(), "module management executed init.scm");
+
+    let indexes = config.join("module-indexes.json");
+    for (text, expected) in [
+        ("[\"https://extra.example.test/index.json\",]".to_owned(), "JSON"),
+        ("{\"urls\":[]}".to_owned(), "at most eight URL strings"),
+        ("[null]".to_owned(), "at most eight URL strings"),
+        ("[\"\", \"\", \"\", \"\", \"\", \"\", \"\", \"\", \"\"]".to_owned(), "at most eight URL strings"),
+        (format!("[{}]", " ".repeat(128 * 1024)), "bytes"),
+    ] {
+        std::fs::write(&indexes, text).unwrap();
+        let out = run(&update);
+        assert_eq!(out.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("module-indexes.json") && err.contains(expected), "{err}");
+        assert!(!err.contains("Approve?"), "{err}");
+    }
+
+    std::fs::write(indexes, "[\"https://extra.example.test/index.json\"]").unwrap();
+    let out = run(&update);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(contains(&out.stderr, b"Approve?"), "{}", tail(&out.stderr));
+
+    let root = data.join("edwin/managed-modules");
+    let index: serde_json::Value = serde_json::from_str(&read(root.join("index.json"))).unwrap();
+    std::fs::write(
+        root.join("official.json"),
+        serde_json::json!({"index": index, "reserved": ["sample"], "fetched_at": 1704067200u64}).to_string(),
+    )
+    .unwrap();
+    let out = run(&update);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(err.contains("Index provenance: refreshed (fetched 2024-01-01 UTC)"), "{err}");
+    assert!(err.contains("Index URL: \"https://raw.githubusercontent.com/"), "{err}");
+    assert!(err.contains("Approve?"), "{err}");
+
+    let out = run(&["--module-update", "sample", "1.0.1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(contains(&out.stderr, b"1.0.1"), "{}", tail(&out.stderr));
+    assert!(!contains(&out.stderr, b"Approve?"), "{}", tail(&out.stderr));
+    assert!(!sentinel.exists(), "module management executed init.scm");
+}
+
+#[test]
+fn module_cli_displays_bad_remote_index_fields_as_literal_text() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = workdir("module-error-escaping");
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("module-indexes.json"), r#"["https://extra.example.test/index.json"]"#)
+        .unwrap();
+    let curl = d.join("curl");
+    std::fs::write(&curl, r#"#!/bin/sh
+case " $* " in
+  *" --max-redirs 0 "*) ;;
+  *) exit 1 ;;
+esac
+printf '%s' '{"sample":{"\u001b[2J\u009b\u202e":true}}'
+"#).unwrap();
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let o = std::process::Command::new(BIN)
+        .args(["--module-install", "sample"])
+        .current_dir(&d)
+        .env_clear()
+        .env("PATH", &d)
+        .env("HOME", &d)
+        .env("XDG_CONFIG_HOME", d.join("config"))
+        .env("XDG_DATA_HOME", d.join("data"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr.contains(r"\u001b[2J\u009b\u202e"), "{stderr:?}");
+    assert!(!stderr.contains(['\u{001b}', '\u{009b}', '\u{202e}']), "{stderr:?}");
+    assert!(!stderr.contains("Approve?"), "{stderr:?}");
+}
+
+#[test]
+fn module_approval_shows_provenance_and_pages_through_a_long_url() {
+    let d = workdir("module-approval");
+    let source = format!(
+        "https://downloads.example.test:8443/{}/approval-tail.scm",
+        "a".repeat(1510)
+    );
+    let data = module_update_fixture(&d, &source);
+    std::fs::write(d.join("base.txt"), "previous buffer\n").unwrap();
+    let mut t = Pty::spawn(
+        &d,
+        &["base.txt"],
+        &[("XDG_DATA_HOME", data.to_str().unwrap())],
+    );
+    t.ready();
+    let from = t.out.len();
+    t.resize(72, 10);
+    t.wait_for(from, b"\x1b[?2026l");
+
+    let from = t.out.len();
+    t.keys("\x1bxmodule-update\r");
+    t.wait_for(from, b"Module to update:");
+    let from = t.out.len();
+    t.keys("sample\r");
+    t.wait_for(from, b"Version (empty for newest):");
+    let from = t.out.len();
+    t.keys("1.0.0\r");
+    t.wait_for(from, b"Approve this operation?");
+    let provenance = b"Index provenance: refreshed (fetch date unavailable)";
+    let authority = b"Source authority: \"downloads.example.test:8443\"";
+    assert!(contains(&t.out[from..], provenance), "{}", tail(&t.out));
+    assert!(contains(&t.out[from..], authority), "{}", tail(&t.out));
+    assert!(contains(&t.out[from..], b"Index authority: \"raw.githubusercontent.com\""));
+    assert!(!contains(&t.out[from..], b"approval-tail.scm"));
+
+    let from = t.out.len();
+    for _ in 0..8 {
+        t.keys("\x1b[6~");
+    }
+    t.wait_for(from, b"approval-tail.scm");
+    t.wait_for(from, b"raw.githubusercontent.com/yathxyz");
+
+    let from = t.out.len();
+    for _ in 0..8 {
+        t.keys("\x1b[5~");
+    }
+    t.wait_for(from, provenance);
+    t.wait_for(from, authority);
+    let from = t.out.len();
+    t.keys("no\r");
+    t.wait_for(from, b"Update cancelled.");
+    t.wait_for(from, b"previous buffer");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+}
+
 fn terminal_loss_rescues_changes(name: &str, sig: Option<libc::c_int>, code: i32) {
     let d = workdir(name);
     std::fs::write(d.join("r.txt"), "r\n").unwrap();
