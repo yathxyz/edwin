@@ -110,6 +110,19 @@ pub fn same_dir(p: &Path) -> bool {
     }
 }
 
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+pub fn file_revision(file: &std::fs::File) -> std::io::Result<String> {
+    let m = file.metadata()?;
+    Ok(format!("{}:{}:{}:{}:{}:{}:{}", m.dev(), m.ino(), m.len(),
+        m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+}
+
 pub fn open_for_read(p: &Path, follow_links: bool) -> std::io::Result<std::fs::File> {
     // Even a path checked by the caller can become a FIFO before open. Never wait for its writer.
     // The caller checks the opened descriptor before reading it.
@@ -129,27 +142,32 @@ pub fn append_file(p: &Path, text: &[u8]) -> std::io::Result<()> {
         .and_then(|mut f| f.write_all(text))
 }
 
-/// Write TEXT to PATH. An ordinary file is replaced atomically: a temporary file beside it with the old
-/// file's mode, written and synced, then renamed over it. A symlink, a file with other hard links, or a file
-/// in a directory we may not create files in is written in place, so the link and the inode stay as they are.
+/// Stage an ordinary write in the same directory. Links keep their inode and take already encoded bytes.
 pub fn write_file(path: &Path, text: &[u8]) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(path).ok();
-    let in_place = meta
-        .as_ref()
-        .map(|m| m.file_type().is_symlink() || m.nlink() > 1)
-        .unwrap_or(false);
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let in_place = meta.as_ref().is_some_and(|m| m.file_type().is_symlink() || m.nlink() > 1);
     let write_in_place = || -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create(meta.as_ref().is_some_and(|m| m.file_type().is_symlink()))
             .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(path)?;
+        if !f.metadata()?.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
         f.write_all(text)?;
+        f.set_len(text.len() as u64)?;
         f.sync_all()
     };
     if in_place {
         return write_in_place();
+    }
+    if meta.as_ref().is_some_and(|m| !m.is_file()) {
+        return Err(std::io::Error::other("not a regular file"));
     }
     let dir = path
         .parent()
@@ -164,13 +182,7 @@ pub fn write_file(path: &Path, text: &[u8]) -> std::io::Result<()> {
     opts.write(true)
         .create_new(true)
         .mode(mode.unwrap_or(0o666));
-    let mut f = match opts.open(&tmp) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && meta.is_some() => {
-            return write_in_place()
-        }
-        Err(e) => return Err(e),
-    };
+    let mut f = opts.open(&tmp)?;
     let done = (|| {
         f.write_all(text)?;
         if let Some(m) = mode {
@@ -234,6 +246,56 @@ pub fn copy_into(src: &Path, dst: &Path) -> std::io::Result<()> {
     } else {
         Err(std::io::Error::other("Not a file, a link or a directory"))
     }
+}
+
+// Linux exposes a pinned directory as a path, so Rust's no-follow recursive removal can use
+// it as the parent without resolving any of the directory's original ancestors again.
+#[cfg(target_os = "linux")]
+fn dired_stamp(st: &std::fs::Metadata) -> String {
+    // Include the directory change time so a newly created directory with a recycled inode
+    // cannot validate an old listing. A successful unlink returns the new stamp to Dired.
+    format!("{}:{}:{}.{}", st.dev(), st.ino(), st.ctime(), st.ctime_nsec())
+}
+
+#[cfg(target_os = "linux")]
+pub fn dired_directory(path: &Path) -> std::io::Result<(std::fs::File, PathBuf, String)> {
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let st = handle.metadata()?;
+    let anchored = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+    Ok((handle, anchored, dired_stamp(&st)))
+}
+
+#[cfg(target_os = "linux")]
+pub fn dired_remove(
+    dir: &Path,
+    identity: &str,
+    name: &Path,
+    recursive: bool,
+) -> std::io::Result<(bool, String)> {
+    let changed = || std::io::Error::other("Listed directory changed; refresh Dired before deleting");
+    let (handle, anchor, actual) = dired_directory(dir).map_err(|e| match e.raw_os_error() {
+        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => changed(),
+        _ => e,
+    })?;
+    if actual != identity {
+        return Err(changed());
+    }
+    let path = anchor.join(name);
+    if !std::fs::symlink_metadata(&path)?.is_dir() {
+        std::fs::remove_file(path)?;
+    } else if recursive {
+        // std uses the Unix *at syscalls and never follows symlinks on recursive removal.
+        std::fs::remove_dir_all(path)?;
+    } else if let Err(e) = std::fs::remove_dir(path) {
+        return match e.raw_os_error() {
+            Some(libc::ENOTEMPTY | libc::EEXIST) => Ok((false, actual)),
+            _ => Err(e),
+        };
+    }
+    Ok((true, dired_stamp(&handle.metadata()?)))
 }
 
 struct Tty {

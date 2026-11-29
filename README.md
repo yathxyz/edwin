@@ -149,7 +149,9 @@ tab setting as `SPC p p`.
 `edwin -g DIR`, and in a daemon client with `edwinclient DIR` or `edwinclient -c DIR`.
 `RET` opens the entry at point, `-` or `^` goes up, and `f` prompts for a filter (enter an
 empty filter to clear it). `+` creates a directory; `d` marks entries for deletion and `x`
-asks before deleting them. `find-file` starts in the listed directory. The palette's file
+asks before deleting them; Edwin refuses a stale listing if the directory was replaced.
+On hosts without safe directory-relative deletion, Dired refuses the operation.
+`find-file` starts in the listed directory and uses the same file backend. The palette's file
 source and project search also start there unless a project root is configured.
 
 ## File encodings
@@ -158,10 +160,15 @@ Edwin recognizes UTF-8 and UTF-8/UTF-16 byte-order marks. Otherwise it opens mal
 UTF-8 as Latin-1, one character per byte. It writes back the buffer's encoding, BOM, and
 line endings; mixed LF/CRLF endings are kept verbatim. Non-default encodings appear in the
 mode line. NUL-containing data and recognized binary formats open read-only in a byte view.
-`M-x revert-buffer-with-coding-system` rereads the file with a chosen encoding;
+`M-x revert-buffer-with-coding-system` rereads the file with a chosen encoding. Plain
+`revert-buffer` keeps that override as long as the on-disk revision has not changed.
 `M-x set-buffer-file-coding-system` changes the next save. Choices are `utf-8`, `utf-8-bom`,
 `utf-16le`, `utf-16be`, and `latin-1`. The UTF-16 save choices write a BOM. Saving as Latin-1
 refuses characters outside that encoding instead of replacing them.
+Named `:w` copies preserve the format; a name for the visited file uses the normal save path.
+Local saves stage regular single-link files beside the original before replacing it. A symlink
+or hard link is written in place, only after encoding succeeds. Desktop and daemon file visits
+refuse non-regular files and files larger than 32 MiB.
 
 On Linux the desktop editor and the SSH file backend preserve non-UTF-8 path bytes. The Node
 daemon skips names its filesystem authorization cannot represent and notes the omission in listings.
@@ -174,7 +181,9 @@ In desktop Edwin, use `C-x C-f`, `SPC f f` or `:e` with `/ssh:host:/absolute/pat
 your local editor; it does not require edwind on the other host. A directory opens Dired with
 or without a trailing slash. `C-x C-f` offers names from the remote directory. To replace a prefilled
 local directory in that prompt, clear it or type a second `/` before `ssh:`. `SPC p g` searches the
-remote directory tree (saved text, Python regular expressions); `SPC p f` completes remote filenames.
+remote directory tree using Python regular expressions and the same automatic decoding as an SSH
+file visit. It searches saved text, skipping binary files and files larger than 64 MiB.
+`SPC p f` completes remote filenames.
 
 Edwin uses the system OpenSSH client (`ssh.exe` on Windows) and the user's SSH config and agent.
 The remote system needs a POSIX login shell and `python3` (3.8 or later). Edwin sends a helper with
@@ -421,8 +430,8 @@ See [Buffer history](docs/history.md) for branching undo and the daemon journal 
 | `test/headless.mts` | loads and boots the editor in Node on `host-node.cts` (no page objects exist in the process) and drives it with keys |
 | `test/headless.test.mts` | the headless suite: `node --test test/headless.test.mts`, or `nix build .#checks.x86_64-linux.edwin-headless` |
 | `test/standalone.test.mts`, `test/row-offsets.test.mts` | boot the standalone page, edit `*scratch*`, and hit-test rendered text in private headless Chromium. `nix build .#checks.x86_64-linux.edwin-standalone` supplies DejaVu locally; external fonts are blocked. |
-| `test/scheme.test.mts`, `test/scheme-editor.test.mts` | the Scheme suite: the language, and the editor-level forms. `nix build .#checks.x86_64-linux.edwin-scheme` runs both and the benchmark |
-| `test/scheme-bench.mts` | evaluator benchmarks; fails when the shadow stack costs more than 10% (R4.34) |
+| `test/scheme.test.mts`, `test/scheme-editor.test.mts` | the Scheme language and editor-level forms (`edwin-scheme`) |
+| `test/scheme-bench.mts` | evaluator budgets (`edwin-bench`): geometric means of median paired evaluator-thread CPU-time ratios; at most 10% shadow-stack overhead (R4.34) and 3× direct time in generator mode |
 | `src/ot.ts` | the OT library (ops, transform, rebase, undo, markers, hash) shared by edwind and its clients (E1) |
 | `server/*.mts` | edwind, the text daemon (E1; see "Step E1" below) |
 | `test/ot.test.mts`, `test/ot-sim.mts` | the OT properties with fast-check (`edwin-ot`; needs `NODE_PATH` at `tools/node_modules`) |

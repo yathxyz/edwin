@@ -149,10 +149,9 @@ export class Anchors {
     this.pendingMeta.add(sb);
     setImmediate(() => { this.pendingMeta.delete(sb); if (this.buffers.byJid.get(sb.jid) === sb) this.buffers.sendMeta(sb); });
   }
-  /* Journal SB's anchor list; resolves when the line is on disk. A buffer without a journal (a big file) keeps
-     its anchors in memory only. A failed append (ENOSPC) rejects with read_only; the caller takes its change back. */
+  /* Journal SB's anchor list; without a journal it stays in memory. An append failure rolls back the change. */
   journal(sb: SBuf): Promise<void> {
-    if (!sb.journal || sb.big) return Promise.resolve();
+    if (!sb.journal) return Promise.resolve();
     return sb.journal.append(record(sb)).catch((e: NodeJS.ErrnoException) => { throw new ProtoError('read_only', `journal write failed: ${e.code || e.message}`, { buf: sb.id }); });
   }
   /* The buffer named by ID (any spelling), else no_buffer. */

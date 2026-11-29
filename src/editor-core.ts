@@ -977,7 +977,8 @@ function resetLocalText(b: EdBuffer, rope: Rope) {
   hooks.edited?.(b, null);
   scheduleRender();
 }
-function installDiskFile(b: EdBuffer, { text, ...format }: EdDecodedFile) {
+function installDiskFile(b: EdBuffer, { text, encoding, bom, eol, binary }: EdDecodedFile) {
+  const format = { encoding, bom, eol, binary };
   b.readOnly = format.binary || (b.readOnly && !b.fileFormat?.binary);
   if (format.binary) b.mode = 'fundamental-mode';
   else if (b.fileFormat?.binary && b.file) b.mode = modeFor(b.file);

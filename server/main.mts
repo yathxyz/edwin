@@ -24,7 +24,7 @@ import { bufferHistory } from './buffer-history.mts';
 import { Client } from './session.mts';
 import { ImageLog, randomId, readJournal, jidPath, SNAP_NEW } from './journal.mts';
 import { ProtoError } from './proto.mts';
-import { readText, sha256 } from './files.mts';
+import { legacyMixedText, readText, sha256 } from './files.mts';
 import * as imageModule from './image.mts';
 import * as notesModule from './notes.mts';
 import * as threadsModule from './threads.mts';
@@ -265,7 +265,7 @@ export class Server {
       const host = createHost({ scmDir, configDir: this.cfg.configDir, storage: guardedStorage ?? fileStorage(storageFile, this.log) });
       if (agent) {
         const read = (file: string) => {
-          const r = agent.readText(file);
+          const r = agent.readText(file, { followSymlink: true });
           if (r.disk.format.binary) throw new Error('Cannot load a binary file as Scheme');
           return r.text;
         };
@@ -281,8 +281,8 @@ export class Server {
       this.Ed.boot({ host });
       await this.Ed.whenIdle();
       this.buffers = new Buffers({ Ed: this.Ed, auth: this.auth, stateDir: this.cfg.stateDir, log: this.log });
-      if (agent && !agent.promptStore) this.buffers.reload(e => isPromptDraft(agent.promptDir, e));
-      else this.buffers.reload();
+      if (agent && !agent.promptStore) await this.buffers.reload(e => isPromptDraft(agent.promptDir, e));
+      else await this.buffers.reload();
       for (const m of MODULES) { await m.install(this); this.modules.push(m); }
       if (agent) { await agentSessionsModule.install(this, mode === 'metadata'); this.modules.push(agentSessionsModule); }
       /* The image is replayed last, in the runtime its definitions were made in: a logged define may call a
@@ -463,6 +463,7 @@ export class Server {
       /* The board's file opener asks before it makes a page card (buffers.mts visitInfo). */
       case 'visit-id': {
         if (typeof args[0] !== 'string') throw new ProtoError('bad_request', 'visit-id needs a path');
+        if (typeof args[1] === 'string') return { value: B.fileAlias(args[0], args[1]) };
         return { value: B.visitInfo(args[0]) };
       }
       /* rename-file (R4.49): [{src, dst}] as POST /api/mv sends it, or [src, dst]. */
@@ -514,8 +515,11 @@ export function check(cfg: Config, out = (s: string): unknown => process.stdout.
       for (const ext of ['.snap', SNAP_NEW, '.saved']) { const p = jidPath(cfg.stateDir, jid, ext); if (fs.existsSync(p)) { const t = fs.readFileSync(p, 'utf8'); if (sha256(t) === header.base.sha256) { base = t; break; } } }
       const disk = mv.length ? mv[mv.length - 1].file : header.file;
       if (base === null && disk && fs.existsSync(disk)) {
-        const t = readText(disk, undefined, undefined, (fileState ?? header.fileState)?.disk).text;
-        if (sha256(t) === header.base.sha256) base = t;
+        const state = fileState ?? header.fileState;
+        const r = readText(disk, { known: state?.disk, followSymlink: true });
+        const legacy = state ? undefined : legacyMixedText(r);
+        if (sha256(r.text) === header.base.sha256) base = r.text;
+        else if (legacy !== undefined && sha256(legacy) === header.base.sha256) base = legacy;
       }
       if (base === null && header.base.sha256 === sha256('')) base = '';
       if (base === null) { out(`${jid} ${header.id}: no snapshot, saved copy or file matches the journal base`); bad++; continue; }

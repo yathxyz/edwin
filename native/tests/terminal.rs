@@ -28,6 +28,8 @@ use common::{client, have_node, EdwindUp};
 const BIN: &str = env!("CARGO_BIN_EXE_edwin");
 const ENTER: &[u8] = b"\x1b[?1049h";
 const LEAVE: &[u8] = b"\x1b[?1049l";
+const DRAWN: &[u8] = b"\x1b[?2026l";
+const WAIT_LIMIT: Duration = Duration::from_secs(20);
 static PTY_SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Pty {
@@ -35,6 +37,7 @@ struct Pty {
     pid: libc::pid_t,
     out: Vec<u8>,
     status: Option<i32>,
+    output_closed: bool,
     answer_queries: bool,
 }
 
@@ -105,78 +108,116 @@ impl Pty {
             pid,
             out: Vec::new(),
             status: None,
+            output_closed: false,
             answer_queries: true,
         }
     }
-    /// Read what the program wrote for MS milliseconds, answering its terminal queries.
-    fn pump(&mut self, ms: u64) {
-        let end = Instant::now() + Duration::from_millis(ms);
-        loop {
-            let left = end.saturating_duration_since(Instant::now());
-            let mut p = libc::pollfd {
-                fd: self.fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one valid pollfd.
-            let n = unsafe { libc::poll(&mut p, 1, left.as_millis() as i32) };
-            if n > 0 {
-                let mut b = [0u8; 65536];
-                // SAFETY: reading into a local buffer.
-                let k =
-                    unsafe { libc::read(self.fd, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
-                if k <= 0 {
-                    self.reap(true);
-                    return;
-                }
-                let chunk = &b[..k as usize];
-                if self.status.is_none() && self.answer_queries {
-                    if contains(chunk, b"\x1b]11;?") {
-                        self.send_raw(b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\");
-                    }
-                    if contains(chunk, b"\x1b[c") {
-                        self.send_raw(b"\x1b[?62;22c");
-                    }
-                }
-                self.out.extend_from_slice(chunk);
+    /// Read one available chunk, answering terminal queries even if a read split one in two.
+    fn read_output(&mut self, timeout: Duration) -> bool {
+        let mut p = libc::pollfd {
+            fd: if self.output_closed { -1 } else { self.fd },
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd; a negative fd makes poll wait without reading.
+        let n = unsafe { libc::poll(&mut p, 1, timeout.as_millis() as i32) };
+        if n <= 0 {
+            assert!(n == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted);
+            return false;
+        }
+        let mut b = [0u8; 65536];
+        // SAFETY: reading into a local buffer.
+        let k = unsafe { libc::read(self.fd, b.as_mut_ptr().cast(), b.len()) };
+        if k <= 0 {
+            if k < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted { return false; }
+                assert_eq!(err.raw_os_error(), Some(libc::EIO), "reading PTY: {err}");
             }
-            if Instant::now() >= end {
-                return;
+            self.output_closed = true;
+            return false;
+        }
+        let before = self.out.len();
+        self.out.extend_from_slice(&b[..k as usize]);
+        if self.status.is_none() && self.answer_queries {
+            for (query, reply) in [
+                (b"\x1b]11;?".as_slice(), b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\".as_slice()),
+                (b"\x1b[c".as_slice(), b"\x1b[?62;22c".as_slice()),
+            ] {
+                if contains(&self.out[before.saturating_sub(query.len() - 1)..], query) {
+                    self.send_raw(reply);
+                }
             }
         }
+        true
+    }
+    /// Spend time past an intentionally tested deadline, servicing the terminal meanwhile.
+    fn pump(&mut self, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            self.read_output(left);
+        }
+    }
+    fn drain_output(&mut self) {
+        assert!(self.status.is_some(), "drain output after waiting for exit");
+        while self.read_output(Duration::ZERO) {}
     }
     /// Wait for the first complete draw.
     fn ready(&mut self) -> &mut Self {
-        self.wait_for(0, b"\x1b[?2026l");
+        self.wait_for(0, DRAWN);
         self
     }
-    fn wait_for(&mut self, from: usize, needle: &[u8]) {
-        let end = Instant::now() + Duration::from_secs(10);
-        while !contains(&self.out[from..], needle) {
+    #[track_caller]
+    fn wait_until<T>(&mut self, what: &str, mut condition: impl FnMut(&Self) -> Option<T>) -> T {
+        let end = Instant::now() + WAIT_LIMIT;
+        loop {
+            if let Some(value) = condition(self) { return value; }
+            self.reap(false);
+            if self.status.is_some() {
+                self.drain_output();
+                if let Some(value) = condition(self) { return value; }
+            }
             assert!(
                 Instant::now() < end && self.status.is_none(),
-                "no {:?}; screen tail: {:?}",
-                String::from_utf8_lossy(needle),
+                "waiting for {what}; status: {:?}; screen tail: {:?}",
+                self.status,
                 tail(&self.out)
             );
-            self.pump(20);
+            self.read_output(Duration::from_millis(20));
         }
     }
-    fn send_raw(&self, s: &[u8]) {
-        // SAFETY: writing a local buffer to our pty.
-        unsafe { libc::write(self.fd, s.as_ptr() as *const libc::c_void, s.len()) };
+    #[track_caller]
+    fn wait_for(&mut self, from: usize, needle: &[u8]) {
+        self.wait_until(&format!("{:?}", String::from_utf8_lossy(needle)), |t| {
+            contains(&t.out[from..], needle).then_some(())
+        });
     }
-    /// Type S, then let the program take it in.
+    #[track_caller]
+    fn keys_until(&mut self, keys: &str, needle: &[u8]) {
+        let from = self.out.len();
+        self.keys(keys);
+        self.wait_for(from, needle);
+    }
+    fn send_raw(&self, mut s: &[u8]) {
+        while !s.is_empty() {
+            // SAFETY: writing a local buffer to our pty.
+            let n = unsafe { libc::write(self.fd, s.as_ptr().cast(), s.len()) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted { continue; }
+                panic!("writing keys to PTY: {err}");
+            }
+            assert!(n > 0, "PTY write made no progress");
+            s = &s[n as usize..];
+        }
+    }
     fn keys(&mut self, s: &str) -> &mut Self {
         self.send_raw(s.as_bytes());
-        self.pump(60);
         self
     }
-    /// ESC on its own: a lone ESC is told from a sequence by the pause after it.
+    /// Kitty's unambiguous Escape key, not a timed guess that a raw ESC was consumed.
     fn esc(&mut self) -> &mut Self {
-        self.send_raw(b"\x1b");
-        self.pump(120);
-        self
+        self.keys("\x1b[27u")
     }
     fn reap(&mut self, block: bool) {
         if self.status.is_some() {
@@ -193,9 +234,9 @@ impl Pty {
             });
         }
     }
-    /// The exit status, waiting up to five seconds.
+    /// The exit status, waiting for the child while servicing the terminal.
     fn exit(&mut self) -> i32 {
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + WAIT_LIMIT;
         while self.status.is_none() {
             self.reap(false);
             if self.status.is_some() {
@@ -206,13 +247,12 @@ impl Pty {
                 "edwin did not exit; screen tail: {:?}",
                 tail(&self.out)
             );
-            self.pump(20);
+            self.read_output(Duration::from_millis(20));
         }
         self.status.unwrap()
     }
     fn assert_final_leave(&mut self, visits: usize) {
-        assert!(self.status.is_some(), "check output after waiting for exit");
-        self.pump(100); // Drain bytes still in the master after waitpid.
+        self.drain_output();
         let count = |seq: &[u8]| self.out.windows(seq.len()).filter(|w| *w == seq).count();
         assert_eq!(count(ENTER), visits, "alternate screen enters");
         assert_eq!(count(LEAVE), visits, "alternate screen leaves");
@@ -239,9 +279,6 @@ impl Pty {
         // SAFETY: TIOCSWINSZ on our pty master.
         unsafe { libc::ioctl(self.fd, libc::TIOCSWINSZ, &ws) };
         self.signal(libc::SIGWINCH);
-    }
-    fn take(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.out)
     }
     fn hangup(&mut self) {
         let fd = std::mem::replace(&mut self.fd, -1);
@@ -378,10 +415,8 @@ fn q_refuses_changes_until_bang() {
     let d = workdir("q");
     std::fs::write(d.join("b.txt"), "one\n").unwrap();
     let mut t = Pty::spawn(&d, &["b.txt"], &[]);
-    t.ready().keys("x:q\r");
-    t.pump(150);
+    t.ready().keys_until("x:q\r", b"E37");
     assert!(t.status.is_none(), ":q left with changes");
-    assert!(contains(&t.out, b"E37"), "no E37 in {:?}", tail(&t.out));
     t.keys(":q!\r");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(d.join("b.txt")), "one\n");
@@ -396,8 +431,7 @@ fn zz_and_c_x_c_c_save_then_leave() {
     assert_eq!(t.exit(), 0);
     assert_eq!(read(d.join("z.txt")), "ztwo\n");
     let mut t = Pty::spawn(&d, &["z.txt"], &[]);
-    t.ready().keys("x\x18\x03");
-    t.pump(100);
+    t.ready().keys_until("x\x18\x03", b"Save file ");
     t.keys("y");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(d.join("z.txt")).len(), 4);
@@ -518,6 +552,102 @@ fn explicit_revert_and_save_coding_override_auto_detection() {
 }
 
 #[test]
+fn named_evil_writes_keep_the_format_and_save_the_visited_alias() {
+    let d = workdir("named-write");
+    let original = d.join("original.txt");
+    std::fs::write(&original, utf16_bom("one\r\n", true)).unwrap();
+    std::fs::hard_link(&original, d.join("alias.txt")).unwrap();
+    std::fs::write(d.join("binary.dat"), b"a\0\xff").unwrap();
+    let mut t = Pty::spawn(&d, &["original.txt"], &[]);
+    t.ready().keys("Ax").esc().keys(":w alias.txt\r");
+    t.wait_for(0, b"Wrote original.txt");
+    assert_eq!(std::fs::read(&original).unwrap(), utf16_bom("onex\r\n", true));
+    let from = t.out.len();
+    t.keys(":w copy.txt\r").wait_for(from, b"Wrote copy.txt");
+    assert_eq!(std::fs::read(d.join("copy.txt")).unwrap(), utf16_bom("onex\r\n", true));
+    let from = t.out.len();
+    t.keys(":e binary.dat\r").wait_for(from, b"Binary file opened read-only");
+    let from = t.out.len();
+    t.keys(":w ./binary.dat\r").wait_for(from, b"Buffer is read-only");
+    assert_eq!(std::fs::read(d.join("binary.dat")).unwrap(), b"a\0\xff");
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
+#[test]
+fn local_encoding_failure_does_not_touch_a_linked_target() {
+    use std::os::unix::fs::{symlink, MetadataExt};
+    let d = workdir("linked-encode-failure");
+    let target = d.join("target.txt");
+    let original = b"caf\xe9\r\n";
+    std::fs::write(&target, original).unwrap();
+    std::fs::hard_link(&target, d.join("hard.txt")).unwrap();
+    symlink("target.txt", d.join("soft.txt")).unwrap();
+    let inode = std::fs::metadata(&target).unwrap().ino();
+    for path in ["hard.txt", "soft.txt"] {
+        let mut t = Pty::spawn(&d, &[path], &[]);
+        t.resize(160, 24);
+        t.ready().keys("A€").esc().keys(":w\r");
+        t.wait_for(0, b"cannot be saved as Latin-1");
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+        assert_eq!(std::fs::metadata(d.join(path)).unwrap().ino(), inode);
+        assert_eq!(t.keys(":q!\r").exit(), 0);
+    }
+}
+
+#[test]
+fn ordinary_save_never_falls_back_to_an_in_place_write() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 { return; } // Root can create staging files in a 0555 directory.
+    let d = workdir("save-no-staging-permission");
+    let folder = d.join("locked");
+    let file = folder.join("note.txt");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&file, b"original\n").unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut t = Pty::spawn(&d, &["locked/note.txt"], &[]);
+    t.resize(160, 24);
+    t.ready().keys("Ax").esc().keys(":w\r");
+    t.wait_for(0, b"Permission denied");
+    assert_eq!(std::fs::read(&file).unwrap(), b"original\n");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn local_plain_revert_reuses_only_the_unchanged_read_override() {
+    let d = workdir("local-read-coding");
+    let p = d.join("coding.txt");
+    let bytes = b"A\0B\0";
+    std::fs::write(&p, bytes).unwrap();
+    let mut t = Pty::spawn(&d, &["coding.txt"], &[]);
+    t.resize(160, 24);
+    t.ready().wait_for(0, b"Binary file opened read-only");
+    let from = t.out.len();
+    t.keys("\x1bxrevert-buffer-with-coding-system\r");
+    t.wait_for(from, b"Coding system:");
+    t.keys("utf-16le\r");
+    t.wait_for(from, b"reloaded");
+    let from = t.out.len();
+    t.keys(":(set-buffer-file-coding-system 'latin-1)\r");
+    t.keys("\x1bxrevert-buffer\r:w copy.txt\r").wait_for(from, b"Wrote copy.txt");
+    assert_eq!(std::fs::read(d.join("copy.txt")).unwrap(), bytes);
+    std::fs::write(&p, b"changed on disk").unwrap();
+    let from = t.out.len();
+    t.keys("\x1bxrevert-buffer\r").wait_for(from, b"changed on disk");
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
+#[test]
+fn ordinary_local_open_refuses_a_sparse_file_over_the_byte_limit() {
+    let d = workdir("native-size-cap");
+    let huge = std::fs::File::create(d.join("huge.txt")).unwrap();
+    huge.set_len(1024 * 1024 * 1024).unwrap();
+    let mut t = Pty::spawn(&d, &["huge.txt"], &[]);
+    t.ready().wait_for(0, b"file exceeds 33554432 bytes");
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
+#[test]
 fn session_restore_reads_only_bounded_regular_files() {
     let d = workdir("layout-regular");
     std::fs::create_dir_all(d.join("config/edwin")).unwrap();
@@ -612,39 +742,25 @@ fn dired_lists_and_changes_the_programs_own_directories() {
     let mut t = Pty::spawn(&d, &["b.txt"], &[]);
     t.ready();
     // SPC f d offers the working directory; the listing shows a name with its mode and size.
-    t.keys(" fd");
-    t.pump(200);
+    t.keys_until(" fd", b"Dired (directory):");
+    let from = t.out.len();
     t.keys("\r");
-    t.pump(300);
-    assert!(
-        contains(&t.out, b"drwx") && contains(&t.out, b"-rw-"),
-        "no listing in {:?}",
-        tail(&t.out)
-    );
+    t.wait_for(from, b"drwx");
+    t.wait_for(from, b"-rw-");
     // Rename the open file: its buffer follows, and keeps its line ends.
-    t.keys("/b.txt\r").keys("R");
-    t.pump(200);
-    t.keys("c.txt\r");
-    t.pump(300);
+    t.keys_until("/b.txt\rR", b"Rename b.txt to:");
+    t.keys_until("c.txt\r", b"Renamed b.txt");
     // Copy a directory with a link in it, make directories, delete a file and a directory with contents.
-    t.keys("/sub\r").keys("C");
-    t.pump(200);
-    t.keys("copy\r");
-    t.pump(300);
-    t.keys("+");
-    t.pump(200);
+    t.keys_until("/sub\rC", b"Copy sub to:");
+    t.keys_until("copy\r", b"Copied sub");
+    t.keys_until("+", b"Create directory:");
     t.keys("made/deeper\r");
-    t.pump(300);
-    t.keys("/a.txt\r").keys("D");
-    t.pump(200);
-    t.keys("y");
-    t.pump(300);
-    t.keys("/sub\r").keys("D");
-    t.pump(200);
-    t.keys("y");
-    t.pump(200);
-    t.keys("yes\r");
-    t.pump(300);
+    t.wait_until("created made/deeper", |_| d.join("made/deeper").is_dir().then_some(()));
+    t.keys_until("/a.txt\rD", b"Delete a.txt?");
+    t.keys_until("y", b"Deleted 1 of 1");
+    t.keys_until("/sub\rD", b"Delete sub?");
+    t.keys_until("y", b"is not empty.");
+    t.keys_until("yes\r", b"Deleted 1 of 1");
     t.keys(":b c.txt\r").keys("Gothree").esc().keys(":wq\r");
     assert_eq!(t.exit(), 0);
     assert!(!d.join("b.txt").exists());
@@ -740,8 +856,9 @@ fn multicursor_save_preserves_encoding_and_filename_bytes() {
     std::fs::write(&similar, "different file\n").unwrap();
 
     let mut t = Pty::spawn_os(&d, OsStr::new(BIN), [name], &[]);
-    t.ready().take();
+    draw_containing(&mut t, DRAWN);
     t.resize(132, 24);
+    draw_containing(&mut t, b"\x1b[2J"); // Wait for the 132-column frame before adding a cursor.
     t.keys("\x03mn"); // C-c m n
     let draw = draw_containing(&mut t, b"2 cursors");
     assert!(draw.contains("latin-1"));
@@ -1160,14 +1277,14 @@ fn module_approval_shows_provenance_and_pages_through_a_long_url() {
 
     let from = t.out.len();
     for _ in 0..8 {
-        t.keys("\x1b[6~");
+        t.keys_until("\x1b[6~", DRAWN);
     }
     t.wait_for(from, b"approval-tail.scm");
     t.wait_for(from, b"raw.githubusercontent.com/yathxyz");
 
     let from = t.out.len();
     for _ in 0..8 {
-        t.keys("\x1b[5~");
+        t.keys_until("\x1b[5~", DRAWN);
     }
     t.wait_for(from, provenance);
     t.wait_for(from, authority);
@@ -1183,7 +1300,7 @@ fn terminal_loss_rescues_changes(name: &str, sig: Option<libc::c_int>, code: i32
     let d = workdir(name);
     std::fs::write(d.join("r.txt"), "r\n").unwrap();
     let mut t = Pty::spawn(&d, &["r.txt"], &[]);
-    t.ready().keys("Arescued").esc();
+    t.ready().keys_until("Arescued", b"rrescued");
     if let Some(sig) = sig {
         t.signal(sig);
         assert_eq!(t.exit(), code);
@@ -1229,22 +1346,14 @@ fn terminal_events_clipboard_mouse_paste_resize() {
             && contains(&t.out, b"\x1b[?1006h")
     );
     assert!(contains(&t.out, b"48;2;"), "truecolor backgrounds");
-    t.take();
-    t.keys("yy");
-    assert!(
-        contains(&t.out, b"\x1b]52;c;YWxwaGEgYmV0YQo="),
-        "yy copies through OSC 52"
-    );
+    t.keys_until("yy", b"\x1b]52;c;YWxwaGEgYmV0YQo=");
     // Line numbers take the first cells: column 6 of row 2 is a few characters into "gamma delta".
     t.keys("\x1b[<0;9;2M\x1b[<0;9;2m");
-    t.keys("\x1b[200~PASTE\x1b[201~");
-    t.take();
+    t.keys_until("\x1b[200~PASTE\x1b[201~", b"PASTE");
+    let from = t.out.len();
     t.resize(100, 30);
-    t.pump(200);
-    assert!(
-        contains(&t.out, b"\x1b[2J") && contains(&t.out, b"\x1b[30;1H"),
-        "a resize draws the whole screen again"
-    );
+    t.wait_for(from, b"\x1b[2J");
+    t.wait_for(from, b"\x1b[30;1H");
     t.keys(":wq\r");
     assert_eq!(t.exit(), 0);
     let text = read(d.join("m.txt"));
@@ -1275,11 +1384,20 @@ fn terminal_row_faces(screen: &str, row: usize) -> Vec<&str> {
         .collect()
 }
 
+#[track_caller]
 fn draw_containing(t: &mut Pty, needle: &[u8]) -> String {
-    t.wait_for(0, needle);
-    let at = t.out.windows(needle.len()).rposition(|b| b == needle).unwrap();
-    t.wait_for(at, b"\x1b[?2026l");
-    String::from_utf8_lossy(&t.take()).into_owned()
+    let (start, end) = t.wait_until(&format!("draw containing {:?}", String::from_utf8_lossy(needle)), |t| {
+        let mut start = 0;
+        for (at, _) in t.out.windows(DRAWN.len()).enumerate().filter(|(_, b)| *b == DRAWN) {
+            let end = at + DRAWN.len();
+            if contains(&t.out[start..end], needle) { return Some((start, end)); }
+            start = end;
+        }
+        None
+    });
+    let draw = String::from_utf8_lossy(&t.out[start..end]).into_owned();
+    t.out.drain(..end);
+    draw
 }
 
 #[test]
@@ -1290,7 +1408,7 @@ fn multiple_cursors_render_and_edit_in_the_terminal() {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(config.join("init.scm"), "(set! display-line-numbers #f)").unwrap();
     let mut t = Pty::spawn(&d, &["-nw", "mc.txt"], &[("COLORTERM", "truecolor")]);
-    let before = String::from_utf8_lossy(&t.ready().take()).into_owned();
+    let before = draw_containing(&mut t, DRAWN);
     let main = "\x1b[1;1H\x1b[?25h";
     assert!(before.contains(main));
     let row2 = terminal_row_faces(&before, 2);
@@ -1346,19 +1464,21 @@ fn terminal_paste_replaces_malformed_bytes_and_notices_only_once() {
     std::fs::write(d.join("paste.txt"), "").unwrap();
     let mut t = Pty::spawn(&d, &["paste.txt"], &[]);
     let warning = b"Clipboard text contained invalid UTF-8";
-    t.ready().keys("i").keys("\x1b[200~\u{fffd}\x1b[201~");
+    t.ready().keys_until("i\x1b[200~\u{fffd}\x1b[201~", "\u{fffd}".as_bytes());
     assert!(!contains(&t.out, warning), "valid UTF-8 was diagnosed");
     let from = t.out.len();
     t.send_raw(b"\x1b[200~\xc3");
-    t.pump(60);
     t.send_raw(b"x\xff\x1b[201~");
     t.wait_for(from, warning);
-    t.take();
+    let from = t.out.len();
     t.send_raw(b"\x1b[200~\xfe\n\x1b[201~");
-    t.pump(150);
-    assert!(!contains(&t.out, warning), "second malformed paste warned again");
-    t.esc().keys(":wq\r");
+    t.wait_for(from, "\u{fffd}".as_bytes());
+    // Exercise the legacy lone ESC too: wait for the normal-mode block cursor before typing ':'.
+    t.keys_until("\x1b", b"\x1b[2 q");
+    t.keys(":wq\r");
     assert_eq!(t.exit(), 0);
+    t.drain_output();
+    assert!(!contains(&t.out[from..], warning), "second malformed paste warned again");
     assert_eq!(read(d.join("paste.txt")), "\u{fffd}\u{fffd}x\u{fffd}\u{fffd}\n");
 }
 
@@ -1375,6 +1495,7 @@ fn suspend_is_silent_until_fg_and_then_redraws() {
     let script = r#"
         exec 3>&2 2>/dev/null
         "$1" -nw a.txt 2>&3
+        : > suspended
         read -r command
         [ "$command" = fg ] && fg >/dev/null 2>&1
     "#;
@@ -1387,7 +1508,8 @@ fn suspend_is_silent_until_fg_and_then_redraws() {
     t.ready();
     t.send_raw(b"\x1a");
     t.wait_for(0, LEAVE);
-    t.pump(200);
+    t.wait_until("shell to regain the foreground", |_| d.join("suspended").exists().then_some(()));
+    while t.read_output(Duration::ZERO) {}
     let left = t.out.windows(LEAVE.len()).position(|w| w == LEAVE).unwrap() + LEAVE.len();
     assert_eq!(
         t.out.len(),
@@ -1628,9 +1750,10 @@ case "$1" in
     printf "%${padding}s" ''
     printf '%s' 'extra bytes'
     exit 0 ;;
-  invalid-utf8)
+  invalid-utf8|invalid-utf8-repeat)
     [ "$2" = --json ] && [ "$3" = whoami ] || exit 2
-    printf '{"actor_name":"Bad \377","trust":"owner"}\n'
+    if [ "$1" = invalid-utf8 ]; then name=Bad; else name=Again; fi
+    printf '{"actor_name":"%s \377","trust":"owner"}\n' "$name"
     exit 0 ;;
   slow-task)
     [ "$2" = --json ] && [ "$3" = task ] && [ "$4" = add ] || exit 2
@@ -1697,7 +1820,8 @@ fn brain_cli_passes_literal_argv_and_utf8_stdin() {
 "#,
     );
     let mut t = Pty::spawn(&d, &["-nw"], &[]);
-    t.ready().keys("\x18B").keys("\x18W");
+    t.ready().keys_until("\x18B", b"Fixture User");
+    t.keys("\x18W");
     t.wait_for(0, b"Wrote whoami.out");
     assert_eq!(
         read(d.join("whoami.out")).trim_end(),
@@ -1755,7 +1879,8 @@ fn brain_cli_reports_actionable_failures() {
     let from = t.out.len();
     t.keys("\x18B").keys("invalid-utf8\r");
     t.wait_for(from, "Bad �".as_bytes());
-    t.keys("\x18B").keys("invalid-utf8\r");
+    t.keys_until("\x18B", b"Mode:");
+    t.keys_until("invalid-utf8-repeat\r", "Again �".as_bytes());
     t.keys(":(with-current-buffer \"*Messages*\" (write-region #f #f \"messages.out\"))\r");
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
@@ -2025,7 +2150,7 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
     ];
     let mut t = Pty::spawn_program(&d, &c, &["a.txt"], &env);
     assert_eq!(t.exit(), 1);
-    t.pump(200);
+    t.drain_output();
     let said = format!(
         "edwinclient: no edwind answers at {} or {}/edwin/edit.sock; start one with `edwin --daemon`, or give -a",
         missing.display(),
@@ -2045,7 +2170,7 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
     ] {
         let mut t = Pty::spawn_program(&d, &c, args, &env);
         assert_eq!(t.exit(), 1, "{args:?}");
-        t.pump(200);
+        t.drain_output();
         let said = format!(
             "edwinclient: cannot attach to edwind at {mute}: it closed the connection without answering"
         );
@@ -2067,7 +2192,7 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
     );
     let mut t = Pty::spawn_program(&d, &c, &["-a", "-c", "a.txt"], &env);
     assert_eq!(t.exit(), 1);
-    t.pump(200);
+    t.drain_output();
     assert!(
         contains(
             &t.out,
@@ -2155,7 +2280,7 @@ fn welcome_failure(closes: bool) {
         let socket = addr.as_pathname().unwrap().display();
         let said = format!("edwinclient: cannot attach to edwind at {socket}: {why}");
         if eval {
-            t.pump(100);
+            t.drain_output();
             assert_eq!(String::from_utf8_lossy(&t.out), format!("{said}\r\n"));
         } else {
             t.assert_final_leave(1);
@@ -2243,7 +2368,7 @@ fn eval_prints_result_after_welcome_deadline() {
         .write_all(b"{\"t\":\"result\",\"rid\":\"e0\",\"value\":\"1\"}\n")
         .unwrap();
     assert_eq!(t.exit(), 0);
-    t.pump(20);
+    t.drain_output();
     assert_eq!(t.out, b"1\r\n");
 }
 
@@ -2309,7 +2434,7 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
     let up = EdwindUp::start();
     let (socket, notes) = (up.socket.clone(), up.notes.clone());
     let d = workdir("attach");
-    std::fs::write(d.join("local.txt"), "local\n").unwrap();
+    std::fs::write(d.join("local.txt"), "local-only\n").unwrap();
     // The note named through a link to the notes directory and a dot segment: still edwind's note.
     std::os::unix::fs::symlink(&notes, d.join("notes-link")).unwrap();
     let c = client(&d);
@@ -2319,38 +2444,27 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
         &["--socket", &socket, "./notes-link/./a.md", "local.txt"],
         &[],
     );
-    t.ready();
-    t.pump(500);
-    // Use an unambiguous Escape key sequence. With a bare ESC, a descheduled
-    // client can read it together with the colon and interpret them as Meta-:.
-    t.keys("Gotyped in the terminal\x1b[27u:w\r");
-    t.pump(500);
-    t.keys(":e local.txt\r").keys("Aedited\x1b[27u:w\r");
-    t.pump(300);
-    // :wq on the note: edwind's save answers later, and the quit still goes through once it has.
-    t.keys(":b a.md\r").keys("Goand quit\x1b[27u:wq\r");
+    t.ready().wait_for(0, b"a.md\" 1L,");
+    t.keys("Gotyped in the terminal").esc().keys_until(":w\r", b"Wrote ");
+    t.keys_until(":e local.txt\r", b"local-only");
+    t.keys("Aedited").esc().keys_until(":w\r", b"Wrote ");
+    // One burst can leave edits queued behind an unacknowledged batch when :wq runs.
+    t.keys(":b a.md\rGoand quit\x1b[27u:wq\r");
     assert_eq!(t.exit(), 0);
     t.assert_final_leave(1);
-    assert_eq!(read(d.join("local.txt")), "localedited\n");
+    assert_eq!(read(d.join("local.txt")), "local-onlyedited\n");
     // A save edwind refuses keeps the program open, as Vim stays when :wq cannot write; :q! still leaves.
     let b = Path::new(&notes).join("b.md");
     std::fs::write(&b, "b\n").unwrap();
     let mut t = Pty::spawn_program(&d, &c, &["--socket", &socket, "./notes-link/b.md"], &[]);
-    t.ready();
-    t.pump(500);
-    t.keys("Gonot written\x1b[27u");
-    t.pump(300);
+    t.ready().wait_for(0, b"b.md\" 1L,");
+    t.keys_until("Gonot written", b"not written");
+    t.esc();
     std::fs::remove_file(&b).unwrap();
     std::fs::create_dir(&b).unwrap();
-    t.keys(":wq\r");
-    t.pump(1500);
+    t.keys_until(":wq\r", b"not quitting");
     t.reap(false);
     assert!(t.status.is_none(), "edwinclient quit after a refused save");
-    assert!(
-        contains(&t.out, b"not quitting"),
-        "screen tail: {:?}",
-        tail(&t.out)
-    );
     t.keys(":q!\r");
     assert_eq!(t.exit(), 0);
     t.assert_final_leave(1);
@@ -2401,30 +2515,20 @@ fn edwinclient_dired_asks_edwind_about_the_notes_only() {
     std::fs::write(d.join("local.txt"), "local\n").unwrap();
     let c = client(&d);
     let mut t = Pty::spawn_program(&d, &c, &["--socket", &socket, "local.txt"], &[]);
-    t.ready();
-    t.pump(500);
+    t.ready().wait_for(0, b"\"local.txt\"");
     // The program's own directory: the rename is done here.
-    t.keys(" fd");
-    t.pump(200);
-    t.keys("\r");
-    t.pump(300);
-    t.keys("/local.txt\r").keys("R");
-    t.pump(200);
-    t.keys("moved.txt\r");
-    t.pump(300);
+    t.keys_until(" fd", b"Dired (directory):");
+    t.keys_until("\r", b"-rw-");
+    t.keys_until("/local.txt\rR", b"Rename local.txt to:");
+    t.keys_until("moved.txt\r", b"Renamed local.txt");
     // The notes directory, typed after the offered one (a path starts again at //): edwind's commands.
-    t.keys(" fd");
-    t.pump(200);
-    t.keys(&format!("{notes}/\r"));
-    t.pump(500);
-    t.keys("+");
-    t.pump(200);
+    t.keys_until(" fd", b"Dired (directory):");
+    t.keys_until(&format!("{notes}/\r"), b"-rw-");
+    t.keys_until("+", b"Create directory:");
     t.keys("made\r");
-    t.pump(500);
-    t.keys("/a.md\r").keys("C");
-    t.pump(200);
-    t.keys("copy.md\r");
-    t.pump(500);
+    t.wait_until("created notes/made", |_| Path::new(&notes).join("made").is_dir().then_some(()));
+    t.keys_until("/a.md\rC", b"Copy a.md to:");
+    t.keys_until("copy.md\r", b"Copied a.md");
     t.keys(":q!\r");
     assert_eq!(t.exit(), 0);
     assert!(!d.join("local.txt").exists());
@@ -2452,7 +2556,7 @@ fn remote_notes_go_through_ssh() {
     }
     let up = EdwindUp::start();
     let d = workdir("remote");
-    std::fs::write(d.join("local.txt"), "local\n").unwrap();
+    std::fs::write(d.join("local.txt"), "local-only\n").unwrap();
     let ssh = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-ssh");
     let ssh = format!("{} -oBatchMode=no", ssh.display());
     let remote = format!("box:{}", up.socket);
@@ -2467,19 +2571,15 @@ fn remote_notes_go_through_ssh() {
         &["--remote", &remote, "a.md", "./local.txt", &here],
         &[("EDWIN_SSH", &ssh), ("NODE_OPTIONS", &node_options())],
     );
-    t.ready();
-    t.pump(500);
-    t.keys("Gotyped over ssh").esc().keys(":w\r");
-    t.pump(500);
-    t.keys(":e ./local.txt\r")
-        .keys("Aedited")
-        .esc()
-        .keys(":w\r");
-    t.pump(300);
+    t.ready().wait_for(0, b"a.md\" 1L,");
+    t.keys("Gotyped over ssh").esc().keys_until(":w\r", b"Wrote ");
+    t.keys_until(":e ./local.txt\r", b"local-only");
+    t.keys("Aedited").esc().keys_until(":w\r", b"Wrote ");
     // Back to the note by its full path on the remote host.
-    t.keys(&format!(":e {}/a.md\r", up.notes)).keys(":wq\r");
+    t.keys_until(&format!(":e {}/a.md\r", up.notes), b"typed over ssh");
+    t.keys(":wq\r");
     assert_eq!(t.exit(), 0);
-    assert_eq!(read(d.join("local.txt")), "localedited\n");
+    assert_eq!(read(d.join("local.txt")), "local-onlyedited\n");
     assert!(!d.join("a.md").exists(), "the note was written here");
     // ssh's reason when it cannot connect, and exit status 1, before the terminal is taken.
     let mut t = Pty::spawn_program(
@@ -2489,7 +2589,7 @@ fn remote_notes_go_through_ssh() {
         &[("EDWIN_SSH", &ssh), ("NODE_OPTIONS", &node_options())],
     );
     assert_eq!(t.exit(), 1);
-    t.pump(200);
+    t.drain_output();
     assert!(!contains(&t.out, b"\x1b[?1049h"), "the terminal was taken");
     assert!(
         contains(&t.out, b"Could not resolve hostname unreachable"),
@@ -2504,7 +2604,7 @@ fn remote_notes_go_through_ssh() {
         &[("EDWIN_SSH", &ssh), ("NODE_OPTIONS", &node_options())],
     );
     assert_eq!(t.exit(), 1);
-    t.pump(200);
+    t.drain_output();
     assert!(
         contains(&t.out, b"names no socket"),
         "screen tail: {:?}",
@@ -2535,8 +2635,11 @@ fn dash_a_starts_the_daemon_and_attaches() {
     std::fs::create_dir_all(&notes).unwrap();
     std::fs::write(notes.join("a.md"), "# Mine\n").unwrap();
     let script = format!(
-        "#!/bin/sh\nmkdir -p -m 700 \"$XDG_RUNTIME_DIR/edwin\"\nnohup node {} \"$XDG_RUNTIME_DIR/edwin/edit.sock\" {} {p} </dev/null >/dev/null 2>&1 &\n\
-         [ -z \"$BEATEN\" ] && exit 0\nwhile [ ! -s {p} ]; do sleep 0.05; done\necho 'edwin: an edwind already runs' >&2; exit 1\n",
+        "#!/bin/sh\nmkdir -p -m 700 \"$XDG_RUNTIME_DIR/edwin\"\n\
+         EDWIND_LOG=1 python3 -c 'import subprocess, sys; subprocess.Popen(sys.argv[1:], start_new_session=True)' \
+         node {} \"$XDG_RUNTIME_DIR/edwin/edit.sock\" {} {p} </dev/null >>{p}.launcher.log 2>&1 || exit 1\n\
+         [ -z \"$BEATEN\" ] && exit 0\nleft=400\nwhile [ ! -s {p} ] && [ \"$left\" -gt 0 ]; do sleep 0.05; left=$((left - 1)); done\n\
+         [ -s {p} ] || exit 1\necho 'edwin: an edwind already runs' >&2; exit 1\n",
         helper.display(),
         notes.display(),
         p = pidfile.display()
@@ -2557,25 +2660,16 @@ fn dash_a_starts_the_daemon_and_attaches() {
             ("NODE_OPTIONS", &node_options()),
         ],
     );
-    t.ready();
-    t.pump(500);
-    t.keys("Gothrough the daemon").esc().keys(":wq\r");
+    t.ready().wait_for(0, b"notes/a.md\" 1L,");
+    let pid: libc::pid_t = t.wait_until("daemon pid", |_| {
+        std::fs::read_to_string(&pidfile).ok()?.trim().parse().ok()
+    });
+    t.keys("Gothrough the daemon\x1b[27u:wq\r");
     let code = t.exit();
-    let pid: i32 = std::fs::read_to_string(&pidfile)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
     // The daemon outlives the frame, as Emacs's does; the test stops it.
-    if pid > 0 {
-        // SAFETY: a signal to the helper this test started.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-    }
+    // SAFETY: a signal to the helper this test started.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     assert_eq!(code, 0);
-    assert!(
-        pid > 0,
-        "no daemon started; screen tail: {:?}",
-        tail(&t.out)
-    );
     assert_eq!(read(notes.join("a.md")), "# Mine\nthrough the daemon\n");
     // The note went through it: the terminal attached as a frame.
     let log = d.join("edwind.pid.log");
@@ -2583,7 +2677,10 @@ fn dash_a_starts_the_daemon_and_attaches() {
     while !log.exists() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let log = read(log);
+    let log = std::fs::read_to_string(&log).unwrap_or_else(|err| {
+        let launcher = std::fs::read_to_string(pidfile.with_extension("pid.launcher.log")).unwrap_or_default();
+        panic!("daemon did not publish {}: {err}; launcher output: {launcher}", log.display());
+    });
     assert!(
         log.contains(r#""kind":"frame","device":"terminal""#),
         "edwind log: {log}"
