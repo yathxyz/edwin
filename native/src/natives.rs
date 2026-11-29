@@ -11,7 +11,7 @@ use crate::{open, proc};
 use crate::syntax;
 use crate::{bridge, program, sources, sys};
 use std::cell::{Cell, OnceCell};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
