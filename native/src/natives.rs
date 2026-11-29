@@ -973,7 +973,7 @@ fn sock_close(
 
 /* ---------- child processes (proc.rs): argv only, never a shell ---------- */
 #[cfg(target_os = "linux")]
-/// procSpawn(argv, {cwd, env, clearEnv, timeout, maxBytes, lossy, merge}): the child's id; throws on failure.
+/// procSpawn(argv, {cwd, env, clearEnv, timeout, maxBytes, lossy, rawStdout, merge}): the child's id; throws on failure.
 fn proc_spawn(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -1066,6 +1066,7 @@ fn proc_spec<'s>(
     }
     spec.clear_env = get(scope, "clearEnv")?.is_some_and(|v| v.boolean_value(scope));
     spec.lossy = get(scope, "lossy")?.is_some_and(|v| v.boolean_value(scope));
+    spec.raw_stdout = get(scope, "rawStdout")?.is_some_and(|v| v.boolean_value(scope));
     spec.merge = get(scope, "merge")?.is_some_and(|v| v.boolean_value(scope));
     Ok(spec)
 }

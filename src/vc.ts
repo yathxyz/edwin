@@ -698,7 +698,7 @@ function editing(start: (opts: VcRunOptions) => EdProc, opts: VcRunOptions): EdP
    Ed.proc.spawn gives it, its argv and environment fixed here. A jj repository that brings settings of its own
    is refused. */
 async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Promise<EdProc> {
-  const { keepMessage, beforeWrite, ...opts } = allOpts;
+  const { keepMessage, beforeWrite, literalPaths, ...opts } = allOpts;
   // A detached Git operation must let the command loop own the trust question.
   const command = E.running ? E.cmdSeq : -1;
   checkStart(r, args);
@@ -722,6 +722,7 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Pro
        with `!`, so the repository's alias under the subcommand's name is emptied (git then refuses the name:
        `expansion of alias failed`) */
     const sub = args[0], pre = [...GIT_BASE, '-c', `alias.${sub}=`];
+    if (literalPaths) pre.push('--literal-pathspecs');
     const write = gitWrite(args);
     if (!write) {
       pre.push('-c', 'core.hooksPath=/dev/null');

@@ -3,6 +3,7 @@
    Emacs daemon. On Windows, edwin also attaches when explicitly pointed at a remote edwind.
 
      edwin [-nw | -g] [--title NAME] [-R] [-f COMMAND] [+LINE[:COL]] [FILE | DIR | -]...
+     edwin [-nw | -g] [--title NAME] [-R] [-f COMMAND] --diff LEFT RIGHT
      edwinclient [-t | -c [-n]] [--title NAME] [-R] [-a] [--socket PATH | --remote HOST:SOCKET] [-f COMMAND] [+LINE[:COL]] [FILE | DIR | -]...
      edwinclient [-a] [--socket PATH | --remote HOST:SOCKET] -e FORM...
 
@@ -24,7 +25,7 @@ const client = N.client(), windows = N.windows(), NAME = client ? 'edwinclient' 
 /* The command line, as parseArgs reads it. line: +LINE (Infinity for + alone); col: +LINE:COL's COL, in characters
    from 1; files: with -e, the FORMs (every argument after it, and a FILE before it too, as emacsclient takes them);
    funcall: -f's COMMAND. */
-interface MainOpts { files: string[]; line: number | null; col: number | null; funcall: string | null; readOnly: boolean; eval: boolean; stdin: boolean; help: boolean; version: boolean }
+interface MainOpts { files: string[]; line: number | null; col: number | null; funcall: string | null; readOnly: boolean; eval: boolean; stdin: boolean; diff: boolean; help: boolean; version: boolean }
 /* -f's COMMAND, as main.rs checks it: a command's name, never a form. Printable ASCII of the kinds a symbol is made
    of, with nothing that could open a form, a string or a comment. */
 const COMMAND_NAME = /^[A-Za-z0-9!$%&*+\-./:=?@^_~]+$/;
@@ -58,6 +59,7 @@ when none answers edwinclient says so and exits with status 1. Notes under edwin
 buffers, shared with its other frames; every other file is this frame's own.
 ${LEAVE} edwind's init file is the one that runs.
 ` : `Usage: edwin [OPTION]... [+LINE[:COL]] [FILE | DIR]...
+       edwin [OPTION]... --diff LEFT RIGHT
        edwin --module-install NAME | --module-update NAME [VERSION] | --module-remove NAME
        edwin --module-list | --module-index-update
 Edit FILEs or browse DIRs in Edwin, in this terminal or in a window. ${windows ? 'Set $EDWIN_SOCKET to ssh://HOST/SOCKET to attach remotely.' : 'edwin never attaches to edwind; edwinclient does.'}
@@ -69,6 +71,7 @@ Edit FILEs or browse DIRs in Edwin, in this terminal or in a window. ${windows ?
   -f, --funcall COMMAND  run the command named COMMAND once the files are open (a name that is no command
                      ends edwin with status 1)
   -R, --read-only    visit the files read-only
+  --diff LEFT RIGHT  compare two files side by side in an editor tab
 ${windows ? `  --remote HOST:SOCKET  attach to edwind through SSH; FILEs are its notes
   --daemon           not supported on Windows` : `  --daemon           start your own edwind in the background (--fg-daemon: in the foreground), for
                      edwinclient to attach to, as emacsclient does to emacs --daemon`}
@@ -94,7 +97,7 @@ trace('main');
 
 /* main.rs read the same command line before V8 started, and acted on it only when this finds nothing wrong. */
 function parseArgs(argv: string[]) {
-  const o: MainOpts = { files: [], line: null, col: null, funcall: null, readOnly: false, eval: false, stdin: false, help: false, version: false };
+  const o: MainOpts = { files: [], line: null, col: null, funcall: null, readOnly: false, eval: false, stdin: false, diff: false, help: false, version: false };
   let opts = true, named = 0, forms = 0, noWait = false, window = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -122,6 +125,10 @@ function parseArgs(argv: string[]) {
       o.funcall = v;
     }
     else if (a === '-R' || a === '--read-only') o.readOnly = true;
+    else if (!client && a === '--diff') {
+      if (o.diff) throw new Error('--diff can be given only once');
+      o.diff = true;
+    }
     else if (a === '-') o.stdin = true;
     /* +, +LINE and +LINE:COL; any other +... is a file name, as Emacs takes it, so main.rs (which leaves it to this)
        and this agree. */
@@ -155,6 +162,9 @@ function parseArgs(argv: string[]) {
     else o.files.push(a);
   }
   if (o.eval && !forms && !o.help && !o.version) throw new Error('-e needs a form');
+  if (o.diff && (o.files.length !== 2 || o.stdin || o.line !== null)) {
+    throw new Error('--diff needs exactly two file names (no +LINE[:COL] or standard input)');
+  }
   if (o.eval && o.funcall !== null) throw new Error('-f runs a command in a frame, and -e opens none');
   /* As main.rs refuses them, before it detaches: the frame left behind is a window, and outlives standard input. */
   if (noWait && !o.help && !o.version) {
@@ -528,8 +538,10 @@ async function start() {
     frame = view;
     return view;
   };
-  if (opts.files.some(f => remoteFiles?.isPath(f))) { await makeFrame(); Ed.render(); }
-  for (const f of opts.files.slice().reverse()) {
+  const initialCount = opts.diff ? 0 : opts.files.length;
+  if (initialCount && opts.files.some(f => remoteFiles?.isPath(f))) { await makeFrame(); Ed.render(); }
+  for (let i = initialCount - 1; i >= 0; i--) {
+    const f = opts.files[i];
     try {
       if (!f) { failed.push('No file name given'); continue; }
       const ssh = !!remoteFiles?.isPath(f), note = !ssh && !!remoteNote(f);
@@ -572,7 +584,10 @@ async function start() {
   else if (bootMessage && !view.echo) view.echo = bootMessage;
   const noFiles = !opts.files.length && !opts.stdin;
   const restored = await Ed.layouts.start(attached?.socket, noFiles);
-  if (!restored && !edwind && noFiles) EdStartScreen.show();
+  if (opts.diff) {
+    try { await EdSideDiff.openFiles(opts.files[0], opts.files[1], opts.readOnly); }
+    catch (e) { finish(1, `${NAME}: ${Ed.errorText(e)}`); return; }
+  } else if (!restored && !edwind && noFiles) EdStartScreen.show();
   Ed.render();
   /* As the key <cmd:NAME> (the window's close button's way), after +LINE:COL has placed point. */
   if (opts.funcall !== null) Ed.feedKey(`<cmd:${opts.funcall}>`);

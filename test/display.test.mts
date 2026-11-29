@@ -222,6 +222,32 @@ test('line numbers take a gutter; the current number is set apart', async () => 
   void b;
 });
 
+test('a long Scheme annotation stays on its projected diff row', async () => {
+  const form = '(make-string 80 #\\x)';
+  const left = await show('projection-left.scm', 'scheme-mode', `${form}\n; shared\n; tail\n`);
+  const right = Ed.getBufferCreate('projection-right.scm');
+  right.text = `${form.replace('#\\x', '#\\y')}\n; shared\n; extra\n; tail\n`;
+  ev('(eval-defun)');
+  await Ed.whenIdle();
+  const oldTab = frame.tab;
+  ev('(set! display-line-numbers #t)');
+  try {
+    await L.call('diff-start', [left, right]);
+    const m = draw(), [a, b] = m.windows, y = a.y, resultX = a.x + 3 + form.length + 2;
+    assert.ok(row(m, y).startsWith(` 1 ${form}  ⇒`));
+    assert.deepEqual(faceAt(m, resultX, y), D.resolveFace('default diff-change scheme-result', m.theme));
+    assert.equal(D.posAt(frame, resultX, y).pos, form.length);
+    assert.equal(faceAt(m, a.x + 1, y).bg, D.PALETTE[m.theme].hl, 'the selected line number keeps its own face');
+    assert.equal(row(m, y + 2).slice(a.x, a.x + a.w).trimEnd(), '   ·');
+    assert.equal(row(m, y + 2).slice(b.x, b.x + b.w).trimEnd(), ' 3 ; extra');
+    assert.equal(row(m, y + 3).slice(a.x, a.x + a.w).trimEnd(), ' 3 ; tail');
+    assert.equal(row(m, y + 3).slice(b.x, b.x + b.w).trimEnd(), ' 4 ; tail');
+  } finally {
+    if (frame.tab !== oldTab) ev('(diff-close)');
+    ev('(set! display-line-numbers #f)');
+  }
+});
+
 test('a window taller than its buffer view scrolls to keep point; lastLine and rows follow', async () => {
   const text = Array.from({ length: 100 }, (_, i) => 'line ' + (i + 1)).join('\n');
   const b = await show('d5.txt', 'text-mode', text, 0);
@@ -915,7 +941,7 @@ test('PALETTE is index.html\'s palette, light and dark', () => {
   assert.deepEqual(D.PALETTE.dark, tokens(':root:not([data-theme="light"]) {'), 'the dark scheme of prefers-color-scheme');
 });
 
-test('FACES mirror the page\'s stylesheets: index.html, markdown-mode, Org, dired, brain, commit messages and git\'s status', () => {
+test('FACES mirror the page and mode stylesheets, including unified and side-by-side diffs', () => {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const at = html.indexOf('\n<style>'), style = html.slice(at, html.indexOf('</style>', at));   // the page's own sheet, after the skeleton's
   /* index.html selectors and the face each one is */
@@ -941,6 +967,11 @@ test('FACES mirror the page\'s stylesheets: index.html, markdown-mode, Org, dire
   for (const id of ['markdown-css', 'org-css', 'dired-css', 'brain-css', 'vc-css', 'vc-git-css']) {
     assert.ok(sheets[id], id + ' was registered');
     for (const [sel, sp] of rules(sheets[id])) { const m = /^\.text \.([\w-]+)$/.exec(sel); if (m) add(m[1], sp); }
+  }
+  assert.ok(sheets['edwin-side-diff'], 'diff stylesheet was registered');
+  for (const [sel, sp] of rules(sheets['edwin-side-diff'])) {
+    const m = /\.text\.diff-pane .*?\.(diff-[\w-]+)/.exec(sel);
+    if (m) add(m[1], sp);
   }
   /* Faces with no rule of their own on the page: the default and area faces, the popup's background, the bullets
      (drawn by ::after), the sync field (FRAME_CSS only). */

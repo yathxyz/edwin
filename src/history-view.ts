@@ -40,6 +40,7 @@ interface Tree {
 }
 interface View {
   frame: EdFrameState;
+  tab: EdTab;
   source: EdBuffer;
   sourceWin: EdWindow;
   sourceStart: number;
@@ -66,7 +67,8 @@ const errorMessage = (e: unknown) => e instanceof Error ? e.message : Ed.errorTe
 
 function alive(v: View) {
   if (!views.has(v) || !liveFrame(v.frame) || !E.buffers.includes(v.source)) return false;
-  const ws = Ed.leaves(v.frame.wroot);
+  if (!v.frame.tabs.includes(v.tab)) return false;
+  const ws = Ed.leaves(v.tab.wroot);
   return ws.includes(v.sideWin) && v.sideWin.buffer === v.side && ws.includes(v.sourceWin) && v.sourceWin.buffer === v.preview;
 }
 
@@ -80,7 +82,7 @@ function close(v: View, focus = false) {
     v.state.rows.length = 0; v.state.indices.clear();
   }
   else { v.state.wanted = null; v.state.shown = null; }
-  if (liveFrame(v.frame)) {
+  if (liveFrame(v.frame) && v.frame.tab === v.tab) {
     const current = E.current, active = v.frame === frame();
     try {
       Ed.withFrame(v.frame, () => {
@@ -550,7 +552,8 @@ function open(kind: 'tree' | 'journal') {
   const opening = b.text, sourceStart = w.start;
   const side = temp(' *History*', SIDE_MODE), preview = temp(' *History Preview*', PREVIEW_MODE);
   const sideWin = Ed.splitWindow(w, 'right'); sideWin.popup = true;
-  const v: View = { frame: frame(), source: b, sourceWin: w, sourceStart, side, sideWin, preview, opening, selected: null,
+  const f = frame();
+  const v: View = { frame: f, tab: f.tab, source: b, sourceWin: w, sourceStart, side, sideWin, preview, opening, selected: null,
     diff: false, diffReady: false, status: '', state };
   Ed.setWindowBuffer(side, sideWin); Ed.selectWindow(sideWin); Ed.setWindowBuffer(preview, w);
   views.add(v); ofBuffer.set(side, v); ofBuffer.set(preview, v);
@@ -627,6 +630,20 @@ CMD('history-view-diff', '', '', 'Toggle the diff from the text as it was when t
   refreshPreview(v, true);
   return false;
 });
+CMD('history-view-compare', '', '', 'Compare the selected historical version with the live buffer side by side.', async () => {
+  const v = currentView(), s = v.state;
+  let text: string, label: string;
+  if (s.kind === 'tree') {
+    const node = s.rows[selectedRow(v, s)];
+    text = await EdHistory.text(v.source, node.id); label = `undo #${node.id}`;
+  } else {
+    if (!s.shown || s.wanted) return fail('Wait for a journal preview before comparing');
+    text = s.shown.text; label = `version ${s.shown.version}`;
+  }
+  if (!alive(v) || frame() !== v.frame || E.sel !== v.sideWin) return fail('History view changed while reading');
+  await EdSideDiff.open([{ name: `${v.source.name} ${label}`, text }, { buffer: v.source }], { focus: 1 });
+  return false;
+});
 CMD('history-view-restore', '', '', 'Explicitly check out the previewed undo node or restore the previewed journal version.', () => {
   const v = currentView(), s = v.state, b = v.source;
   Ed.checkRO(b);
@@ -656,10 +673,10 @@ for (const [mode, label] of [[SIDE_MODE, 'History'], [PREVIEW_MODE, 'History Pre
     ['n', 'next'], ['j', 'next'], ['<down>', 'next'], ['C-n', 'next'],
     ['p', 'previous'], ['k', 'previous'], ['<up>', 'previous'], ['C-p', 'previous'],
     ['[', 'parent'], [']', 'preferred'], ['RET', 'preview'], ['v', 'goto'],
-    ['t', 'time'], ['G', 'latest'], ['d', 'diff'], ['R', 'restore'],
+    ['t', 'time'], ['G', 'latest'], ['d', 'diff'], ['D', 'compare'], ['R', 'restore'],
   ]) Ed.defineKey(map, key, intern(`history-view-${command}`));
   if (mode === SIDE_MODE) Ed.defineKey(map, 'H', intern('buffer-history'));
 }
-for (const command of ['undo-tree-visualize', 'buffer-history', 'history-view-next', 'history-view-previous', 'history-view-parent', 'history-view-preferred', 'history-view-preview', 'history-view-goto', 'history-view-time', 'history-view-latest', 'history-view-diff', 'history-view-restore', 'history-view-quit'])
+for (const command of ['undo-tree-visualize', 'buffer-history', 'history-view-next', 'history-view-previous', 'history-view-parent', 'history-view-preferred', 'history-view-preview', 'history-view-goto', 'history-view-time', 'history-view-latest', 'history-view-diff', 'history-view-compare', 'history-view-restore', 'history-view-quit'])
   L.put(intern(command), 'evil-repeat', intern('abort'));
 })();

@@ -53,6 +53,8 @@ pub struct Spec {
     /// Bytes that are not UTF-8 become U+FFFD (git's output: file names and contents in any encoding). Without
     /// it, such output ends the child with an error, so nothing is ever written back changed.
     pub lossy: bool,
+    /// Preserve standard output bytes as code units for file content; error output still decodes as text.
+    pub raw_stdout: bool,
     /// Standard error into the output pipe, interleaved as written (compile).
     pub merge: bool,
 }
@@ -106,6 +108,7 @@ struct Proc {
     bytes: usize,
     max_bytes: Option<usize>,
     lossy: bool,
+    raw_stdout: bool,
     /// The timeout; after it has sent TERM, when KILL follows.
     deadline: Option<Instant>,
     /// Present after observing the leader exit with WNOWAIT; the PID is still owned.
@@ -185,6 +188,7 @@ pub fn spawn(spec: Spec) -> Result<u32, String> {
         bytes: 0,
         max_bytes: spec.max_bytes,
         lossy: spec.lossy,
+        raw_stdout: spec.raw_stdout,
         deadline: spec.timeout.and_then(|t| Instant::now().checked_add(t)),
         drain_deadline: None,
         terminating: false,
@@ -297,7 +301,9 @@ impl Proc {
             } else {
                 &mut self.out
             };
-            let (text, bad) = if self.lossy {
+            let (text, bad) = if self.raw_stdout && which == Pipe::Out {
+                (b[..k].iter().copied().map(char::from).collect(), false)
+            } else if self.lossy {
                 (decode_lossy(&mut s.carry, &b[..k]), false)
             } else {
                 decode_strict(&mut s.carry, &b[..k])
@@ -673,6 +679,19 @@ mod tests {
             }
         }
         panic!("process {id} did not end in {limit:?}: out {out:?} err {err:?}");
+    }
+
+    #[test]
+    fn raw_stdout_preserves_blob_bytes_and_decodes_stderr_as_text() {
+        let _g = serial();
+        let id = run(
+            &["sh", "-c", r#"printf '\000\377\303\251\r\n'; printf '\303\251\n' >&2"#],
+            |s| s.raw_stdout = true,
+        );
+        let (out, err, x) = finish(id, Duration::from_secs(10));
+        assert_eq!(x.code, Some(0));
+        assert_eq!(out, "\0\u{ff}\u{c3}\u{a9}\r\n");
+        assert_eq!(err, "é\n");
     }
 
     const LONG: Duration = Duration::from_secs(10);

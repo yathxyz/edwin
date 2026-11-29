@@ -1,0 +1,29 @@
+interface SideDiffConflict { start: number; end: number; ours: string; theirs: string }
+type SideDiffInput = { buffer: EdBuffer } | { name: string; text: string };
+type SideDiffTone = '' | 'diff-add' | 'diff-remove' | 'diff-change' | 'diff-gap';
+interface SideDiffRowView { pos: number; gap: boolean; tone: SideDiffTone; message?: string }
+interface SideDiffViewport {
+  entries: SideDiffRowView[];
+  from: number;
+  count: number;
+  words?: Map<number, readonly number[]>;
+}
+interface SideDiffApi {
+  open(inputs: SideDiffInput[], options?: { focus?: number }): Promise<EdBuffer[]>;
+  openConflict(buffer: EdBuffer, label: string): Promise<EdBuffer[]>;
+  openFiles(left: string, right: string, readOnly?: boolean): Promise<EdBuffer[]>;
+  readLocal(path: string, maxBytes: number, followLinks?: boolean): EdDecodedFile | string | null;
+  prepare(selected: EdWindow, point: number, rows: number): void;
+  viewport(window: EdWindow, rows: number): SideDiffViewport | null;
+  windowRebound(window: EdWindow): void;
+  active(window: EdWindow): boolean;
+  scroll(window: EdWindow, by: number, movePoint?: boolean): boolean;
+  keys(buffer: EdBuffer): EdKeymap | null;
+}
+declare var EdSideDiff: SideDiffApi;
+
+type SideDiffRevisionSource = { kind: 'index' } | { kind: 'revision'; rev: string; label?: string } | { kind: 'missing'; label: string };
+declare var EdSideDiffVc: {
+  compare(repo: VcRepo, path: string, source: SideDiffRevisionSource, originalPath?: string): Promise<false>;
+  conflict(repo: VcRepo, path: string): Promise<false>;
+};

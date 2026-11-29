@@ -42,6 +42,7 @@ host.files = {
   write() { throw new Error('not here'); }, remove() { throw new Error('not here'); }, list: () => [] as string[], cwd: root,
   tree: {
     names: (d: string) => fs.readdirSync(d),
+    list(d: string) { return { names: this.names(d), identity: null }; },
     entry(p: string) {
       let st: fs.Stats;
       try { st = fs.lstatSync(p); } catch (e) { return null; }

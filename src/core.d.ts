@@ -1,6 +1,7 @@
 /// <reference path="./window-state.d.ts" />
 /// <reference path="./fuzzy.d.ts" />
 /// <reference path="./file-codec.d.ts" />
+/// <reference path="./side-diff.d.ts" />
 
 /* Edwin's shared types: the model the core files (src/*.ts) and desktop Edwin (native/js/*.ts)
    hand each other, and the globals one file sets and the next reads.
@@ -1604,6 +1605,7 @@ interface EdApi {
   installDiskFile(b: EdBuffer, file: EdDecodedFile): void;
   fileNotice(b: EdBuffer): string | null;
   applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;
+  applyBackgroundEdits(b: EdBuffer, ops: EdEditOp[]): void;
   spanOf(b: EdBuffer, old: number): { pre: number; suf: number } | null;
   changedSince(b: EdBuffer, ver: number): boolean;
   installLex(b: EdBuffer, ver: number, cls: Uint8Array | number[], d: unknown, dialect: string): void;
@@ -2621,7 +2623,7 @@ interface VcRepo {
    it back as it is then, false aborts it, and null leaves it unanswered (not a file it asked for); the timeout
    counts only while no file is being edited, and the child's input stays open */
 type VcRunOptions = Omit<EdProcOptions, 'cwd' | 'env' | 'clearEnv'> & {
-  progress?: boolean; keepMessage?: boolean; edit?: (file: string) => Promise<boolean | null>;
+  progress?: boolean; keepMessage?: boolean; literalPaths?: boolean; edit?: (file: string) => Promise<boolean | null>;
   beforeWrite?: () => Promise<void>;
 };
 interface VcApi {
@@ -2992,6 +2994,7 @@ interface EdProcSpawnOptions {
   timeout?: number;
   maxBytes?: number;
   lossy?: boolean;
+  rawStdout?: boolean;   // one code unit per output byte; stderr is still text
   merge?: boolean;
 }
 /* How a child ended: after all of its output. code is null when a signal ended it; error says why Edwin

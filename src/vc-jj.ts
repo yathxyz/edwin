@@ -62,6 +62,7 @@ interface JjShow {
   description: string;
   current: boolean; root: boolean; empty: boolean; conflict: boolean; immutable: boolean; divergent: boolean;
   files: VcDiffFile[]; note: string | null;
+  conflicts?: Set<string>;
 }
 /* The log: its changes, how many it asks for, whether there are more. */
 interface JjLog { changes: JjChange[]; limit: number; more: boolean }
@@ -143,7 +144,21 @@ async function readShow(r: VcRepo, rev: string): Promise<JjShow> {
     try { s.files = VcDiff.parse(dx.out); }
     catch (e) { s.note = e instanceof RangeError ? e.message : 'the diff is not shown: Edwin cannot read what jj printed (see *vc-process*)'; }
   }
+  /* An unresolved merge may have no diff against its merged parents. Read its live conflict paths separately. */
+  if (s.current && s.conflict) s.conflicts = await readConflicts(r, commit);
   return s;
+}
+
+async function readConflicts(r: VcRepo, commit: string): Promise<Set<string>> {
+  const x = await Vc.run(r, ['file', 'list', '--ignore-working-copy', '-r', `commit_id(${commit})`, '-T', `if(conflict, ${record(['path'])})`], READ);
+  if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, 'jj file list');
+  const paths = new Set<string>();
+  for (const line of x.out.split('\n')) if (line) {
+    const f = fieldsOf(line, 's');
+    if (!f || !f[0]) return unreadable('jj file list');
+    paths.add(f[0] as string);
+  }
+  return paths;
 }
 
 /* ---------- drawing ---------- */
@@ -207,12 +222,17 @@ function drawShow(m: JjChangeModel, _r: VcRepo, d: VcDrawer) {
     d.line('end:message', '');
   }
   if (s.note) d.line('note', `(${s.note})`, [[0, s.note.length + 2, F.DIM]]);
+  const conflicts = s.conflicts && new Set(s.conflicts);
   for (const f of s.files) {
     const path = (f.newPath ?? f.oldPath)!, orig = f.status === 'renamed' || f.status === 'copied' ? f.oldPath : null;
-    const lb = LABEL[f.status] + (f.binary ? ' (binary)' : f.oldMode && f.newMode && f.oldMode !== f.newMode ? ` (${f.oldMode} -> ${f.newMode})` : '');
+    const lb = LABEL[conflicts?.delete(path) ? 'unmerged' : f.status] + (f.binary ? ' (binary)' : f.oldMode && f.newMode && f.oldMode !== f.newMode ? ` (${f.oldMode} -> ${f.newMode})` : '');
     const { text, spans } = VcView.fileHeading(lb, path, orig);
     const lossy = f.notUtf8 || path.includes('�');
     d.section(lossy ? `lossy:${f.header[0]}` : 'f:' + path, text, spans, f.hunks.length > 0, () => VcView.hunks(d, lossy ? '' : path, f.hunks), { visit: lossy ? undefined : { path, line: 1 } });
+  }
+  if (conflicts) for (const path of conflicts) {
+    const { text, spans } = VcView.fileHeading(LABEL.unmerged, path, null);
+    d.section('f:' + path, text, spans, false, () => {}, { visit: path.includes('\ufffd') ? undefined : { path, line: 1 } });
   }
 }
 
@@ -267,6 +287,36 @@ async function logMore(b: EdBuffer): Promise<false> {
   g.limit += PAGE;
   try { await VcView.refresh(b); } catch (e) { g.limit -= PAGE; throw e; }
   return false;
+}
+
+/* The visit on a file heading or hunk gives its path, independent of how the name is displayed. */
+async function jjCompare(conflictOnly: boolean): Promise<false> {
+  refused();
+  const b = cur(), { show: s } = VcView.model(b, CHANGE_VIEW) as JjChangeModel;
+  const path = VcView.at(b, CHANGE_VIEW)?.visit?.path;
+  if (!path) return signal('user-error', 'No file with a readable name at point');
+  let file: VcDiffFile | undefined;
+  for (const f of s.files) if ((f.newPath ?? f.oldPath) === path) {
+    if (file) return signal('user-error', `Ambiguous file at point: ${shown(path)}`);
+    file = f;
+  }
+  const conflicted = s.current && (s.conflicts?.has(path) || file?.status === 'unmerged');
+  if (!file && !conflicted) return signal('user-error', 'No file at point');
+  /* The Git patch parser treats a trailing tab in a side header as a separator, not part of the name. */
+  if (path.includes('\ufffd') || file?.notUtf8 || file?.oldPath?.includes('\ufffd')
+    || file?.header.some(l => (l.startsWith('--- ') || l.startsWith('+++ ')) && l.endsWith('\t')))
+    return signal('user-error', `Cannot compare a file with a lossy name: ${shown(path)}`);
+  if (file?.newMode && !/^100[0-7]{3}$/.test(file.newMode))
+    return signal('user-error', `${shown(path)} is not a regular file in this change`);
+  // VcView.model checked that this buffer has a JJ change view.
+  const view = b.gitView as { repo: VcRepo }, r = view.repo;
+  if (conflicted) return EdSideDiffVc.conflict(r, path);
+  if (conflictOnly) return signal('user-error', 'No working-copy conflict at point');
+  if (!s.current) return EdSideDiffVc.compare(r, path, { kind: 'revision', rev: `commit_id(${s.commit})`, label: s.commit.slice(0, 12) });
+  const parent = s.parents[0];
+  if (!parent) return signal('user-error', 'This change has no first parent to compare');
+  const original = file?.status === 'renamed' || file?.status === 'copied' ? file.oldPath ?? undefined : undefined;
+  return EdSideDiffVc.compare(r, path, { kind: 'revision', rev: `commit_id(${parent})`, label: 'first parent' }, original);
 }
 
 /* The jj workspace around the current buffer: a view's repository, else the buffer's directory's. */
@@ -799,10 +849,13 @@ CMD('jj-squash', '', '', 'Squash the change at point into its parent (s): jj squ
 
 CMD('jj-log', '', '','Show the log of the jj workspace the current buffer is in (SPC g J; SPC g g there): a change per line, from an explicit template; RET on one shows it with its diff, + reads more, g r reads it again.', () => log(workspace()));
 CMD('jj-log-more', '', '', 'Read the next changes of the jj log (+).', () => logMore(cur()));
+CMD('jj-compare-side-by-side', '', '', 'Compare the jj change file at point with its live buffer: use the first parent of the working-copy change, or the shown historical revision. Open conflict panes for a working-copy conflict.', () => jjCompare(false));
+CMD('jj-compare-side-by-side-conflict', '', '', 'Open conflict panes for the jj working-copy file at point.', () => jjCompare(true));
 
 for (const n of ['jj-log', 'jj-log-more', 'jj-new', 'jj-describe', 'jj-edit', 'jj-abandon', 'jj-squash', 'jj-rebase', 'jj-split', 'jj-undo', 'jj-redo',
   'jj-git-fetch', 'jj-git-fetch-all', 'jj-git-push', 'jj-git-push-change', 'jj-git-push-deleted', 'jj-bookmark-create', 'jj-bookmark-set',
-  'jj-bookmark-rename', 'jj-bookmark-delete', 'jj-bookmark-forget', 'jj-bookmark-track', 'jj-bookmark-untrack']) L.put(intern(n), 'evil-repeat', intern('abort'));
+  'jj-bookmark-rename', 'jj-bookmark-delete', 'jj-bookmark-forget', 'jj-bookmark-track', 'jj-bookmark-untrack', 'jj-compare-side-by-side',
+  'jj-compare-side-by-side-conflict']) L.put(intern(n), 'evil-repeat', intern('abort'));
 Ed.MODE_NAMES['jj-log-mode'] = 'jj Log';
 Ed.MODE_NAMES['jj-change-mode'] = 'jj Change';
 

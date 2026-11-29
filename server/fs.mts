@@ -4,10 +4,11 @@
 // directories, a write root itself or anything inside stateDir. Deletes are permanent; nothing is overwritten.
 import fs from 'node:fs';
 import path from 'node:path';
-import { ProtoError } from './proto.mts';
+import { MAX_LINE, ProtoError } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, decodePathName, directoryNames, home, pathToId, realPath, under, underConfigured } from './paths.mts';
 import { REFUSED_DST, lexicalPath, osMessage, realEntry } from './buffers.mts';
-import { fsyncDir } from './files.mts';
+import { FileError, fsyncDir, readText } from './files.mts';
+import { checkProtected } from './agent-files.mts';
 import type { Server } from './main.mts';
 import type { Authority } from './paths.mts';
 
@@ -157,6 +158,23 @@ export class Fs {
     } catch (e) { throw bad(e); }
   }
 
+  /* A complete, bounded snapshot for comparison, not a visit or a replacement of the live buffer. */
+  diffText(id: unknown): string {
+    try {
+      const file = this.auth.parseId(id);
+      if (file.kind !== 'file' || !file.exists) throw new ProtoError('no_buffer', 'File does not exist');
+      const real = this.auth.checkRead(file.real), agent = this.auth.agent;
+      const { text, disk } = readText(real, { limit: MAX_LINE, check: agent ? fd => checkProtected(agent.exclusions, real, fd) : undefined });
+      if (disk.format.binary) throw new ProtoError('not_text', 'Binary files cannot be compared');
+      if (text.length * 6 > MAX_LINE - 1024 && Buffer.byteLength(JSON.stringify(text)) > MAX_LINE - 1024)
+        throw new ProtoError('too_large', 'File is too large for a disk comparison reply');
+      return text;
+    } catch (e) {
+      if (e instanceof FileError) throw new ProtoError(e.code, e.message);
+      throw bad(e);
+    }
+  }
+
   /* fs-delete [{path, recursive}]: remove a file, a symlink (never its target) or a directory, for good. A
      directory that is not empty goes only with recursive; without it the answer is {deleted: false, nonEmpty:
      true} and nothing is touched, so a client can ask first. */
@@ -256,6 +274,7 @@ export class Fs {
     D('fs-list', a => this.list(a.dir));
     D('fs-stat', a => this.stat(a.path));
     D('fs-preview', a => this.preview(a.path));
+    D('fs-diff-text', a => this.diffText(a.path));
     D('fs-delete', a => a.dir !== undefined || a.identity !== undefined || a.name !== undefined
       ? this.deleteListed(a.dir, a.identity, a.name, a.recursive === true)
       : this.delete(a.path, a.recursive === true));

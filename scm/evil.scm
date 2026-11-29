@@ -1451,6 +1451,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
    ("tabfir[st]" . tab-first) ("tabr[ewind]" . tab-first) ("tabl[ast]" . tab-last)
    ("tabm[ove]" . evil-ex-tab-move) ("tabrename" . evil-ex-tab-rename) ("tabundo" . tab-undo)
    ("undotree" . undo-tree-visualize) ("history" . buffer-history)
+   ("diffsplit" . evil-diffsplit)
    ("sp[lit]" . evil-window-split-file) ("vs[plit]" . evil-window-vsplit-file) ("new" . evil-window-new)
    ("on[ly]" . evil-window-close-others) ("clo[se]" . delete-window) ("q[uit]" . evil-quit)
    ("!" . evil-ex-shell-command)))
@@ -1623,6 +1624,9 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 (evil-define-key 'motion 'git-status-mode
   "TAB" 'git-status-toggle
   "RET" 'git-status-visit
+  "D" 'git-compare-side-by-side
+  "C-c i" 'git-compare-side-by-side-index
+  "C-c c" 'git-compare-side-by-side-conflict
   "g r" 'git-status-refresh
   "C-j" 'git-status-next-section
   "C-k" 'git-status-previous-section
@@ -1712,6 +1716,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 (evil-define-key 'motion 'git-revision-mode
   "TAB" 'git-status-toggle
   "RET" 'git-status-visit
+  "D" 'git-compare-side-by-side
   "g r" 'git-status-refresh
   "C-j" 'git-status-next-section
   "C-k" 'git-status-previous-section
@@ -1774,6 +1779,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 (evil-define-key 'motion 'jj-change-mode
   "TAB" 'git-status-toggle
   "RET" 'git-status-visit
+  "D" 'jj-compare-side-by-side
+  "C-c c" 'jj-compare-side-by-side-conflict
   "g r" 'git-status-refresh
   "C-j" 'git-status-next-section
   "C-k" 'git-status-previous-section

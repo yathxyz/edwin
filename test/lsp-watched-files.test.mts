@@ -29,6 +29,11 @@ const VAR = path.join(DIR, 'var');
 fs.mkdirSync(VAR);
 let varNames: string[] = [];
 const replace = (p: string, text: string) => { fs.writeFileSync(p + '.new', text); fs.renameSync(p + '.new', p); };
+const directoryId = (d: string) => {
+  const st = fs.lstatSync(d, { bigint: true });
+  if (!st.isDirectory()) throw new Error('Not a directory');
+  return `${st.dev}:${st.ino}:${st.ctimeNs}`;
+};
 
 let exists = 0;
 const resolve = (n: string) => (n.startsWith('/') ? path.normalize(n) : path.resolve(DIR, n));
@@ -52,9 +57,14 @@ host.files = {
     /* BIG holds 10001 names that are not there, each read turning them by one: a listing cut at 10000 keeps
        another set of them every time */
     names: (d: string) => (d === BIG ? (big.push(big.shift()!), big.slice()) : d === VAR ? varNames.slice() : fs.readdirSync(d)),
+    list(d: string) { return { names: this.names(d), identity: directoryId(d) }; },
     rename: (src: string, dst: string) => fs.renameSync(src, dst),
     copy: (src: string, dst: string) => fs.cpSync(src, dst, { recursive: true, force: false, errorOnExist: true }),
-    rmdir: (p: string, recursive: boolean) => (recursive ? fs.rmSync(p, { recursive: true }) : fs.rmdirSync(p)),
+    removeAt(dir: string, identity: string, name: string) {
+      if (directoryId(dir) !== identity) throw new Error('Listed directory changed');
+      fs.unlinkSync(path.join(dir, name));
+      return { deleted: true, identity: directoryId(dir) };
+    },
     mkdir: (p: string) => { fs.mkdirSync(p, { recursive: true }); },
   },
 };

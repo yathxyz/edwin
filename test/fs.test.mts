@@ -42,6 +42,17 @@ test('fs-preview decodes bounded file bytes and applies refusal rules to link ta
   assert.deepEqual((await call('fs-preview', { path: bin })).value, { text: 'Binary file (read-only)', binary: true });
 });
 
+test('fs-diff-text reads the complete disk text, not the live buffer or an excerpt', async () => {
+  const text = 'first\r\n' + 'é'.repeat(65_536) + '\r\nlast';
+  const p = put('diff/full.md', text);
+  assert.equal((await call('fs-diff-text', { path: p })).value, text.replace(/\r\n/g, '\n'));
+  const wide = put('diff/wide.txt');
+  fs.writeFileSync(wide, Buffer.from('\ufeffcafé\r\nlast', 'utf16le').swap16());
+  assert.equal((await call('fs-diff-text', { path: wide })).value, 'café\nlast');
+  assert.equal((await call('fs-diff-text', { path: put('diff/binary', 'a\0b') })).code, 'not_text');
+  await refused('fs-diff-text', { path: '~/sshlink/authorized_keys' }, 'check the real target before reading');
+});
+
 test('fs-list: every name with its kind, size, mode and time; links with their target; the notes directory by default', async () => {
   put('ls/a.md', 'hello\n'); put('ls/.dot'); put('ls/sub/in.md');
   fs.chmodSync(at('ls/a.md'), 0o640);

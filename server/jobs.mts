@@ -31,6 +31,10 @@ import '../src/fuzzy.ts';
 const { listJob, unlistJob, rankJob } = globalThis.EdFuzzy;
 export { listJob as list, unlistJob as unlist, rankJob as 'rank-candidates' };
 
+import '../src/side-diff-algorithm.ts';
+const { job: sideDiffJob } = globalThis.EdSideDiffAlgorithm;
+export { sideDiffJob as 'side-diff' };
+
 /* What a job gets besides its arguments (see above); A is the type of the shared args of a map. */
 export interface JobCtx<A = unknown> {
   buffer(id: string): string;

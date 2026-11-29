@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { startEdwin } from './headless.mts';
 
-const { Ed, E, eval: ev } = await startEdwin({ workers: false });
+const { Ed, E, L, eval: ev } = await startEdwin({ workers: false });
 const requests: string[] = [], released: number[] = [];
 const backend = {
   gui: true,
@@ -116,4 +116,26 @@ test('Markdown previews share image token bounds with font-lock for point and to
   await redraw(); await redraw(); await redraw();
   assert.deepEqual(requests.slice(next), [`notes/${balanced}`, `notes/${angle}`, 'notes/literal(1).png', 'notes/org.jpeg']);
   assert.equal(b.text, source);
+});
+
+test('a native comparison suppresses inline image rows but leaves the preview enabled', async t => {
+  const left = Ed.getBufferCreate('image-diff-left.md'), right = Ed.getBufferCreate('image-diff-right.md');
+  left.text = 'start\n![sample](sample.png)\nanchor\n';
+  right.text = 'start\nreplacement\nanchor\n';
+  const f = Ed.makeFrame(null, { backend, buffer: left });
+  t.after(() => f.destroy());
+  Ed.selectFrame(f);
+  f.setPoint(8);
+  assert.equal(ev('(image-display #f #t)'), true);
+  f.setPoint(0);
+  await redraw();
+  assert.ok(f.lastModel.images?.[0].h > 1);
+  await L.call('diff-start', [left, right]);
+  Ed.render();
+  assert.equal(f.lastModel.images, undefined);
+  assert.match(rowText(f), /sample\.png/);
+  assert.match(rowText(f), /anchor.*│.*anchor/);
+  ev('(diff-close)');
+  await redraw();
+  assert.ok(f.lastModel.images?.[0].h > 1);
 });
