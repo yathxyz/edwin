@@ -4,11 +4,10 @@
    it defines (the regexp sources and the task keyword table shared with Org), so the mode, the notes index
    and Org agree on what a link, a task or a field is.
 
-   Font-lock is incremental (R10.5): hooks.lexSeg classifies the shown segment only, as org.ts does, and
-   the one piece of context a line needs from before the segment, whether it sits inside a ``` fence, comes
-   from a per-buffer index of fence lines that an edit updates from the changed lines alone (hooks.edited),
-   never by a pass over the whole text. Faces are CSS classes named markdown-*; the frame runtime maps them
-   to the board's --syn-* tokens (R9.10) through the --md-* variables the style below reads first.
+   Font-lock classifies only the displayed segment. Fence context comes from a sparse per-buffer index
+   updated from edited lines (hooks.edited); starting inside a table looks back through contiguous rows.
+   Both frame renderers use the same face classes. Browser CSS maps them to the board's --syn-* tokens
+   (R9.10) through the --md-* variables below.
 
    A reference is drawn as its resolved text by a pass over the rendered lines (hooks.renderOverlay): the
    renderer emits spans of classes and text only, so the span of a reference that is not on the point's
@@ -87,7 +86,7 @@ function keywordAt(line: string, k: number, kw: MdKeywords) {
 /* ---------- faces: a class per character of the shown segment ---------- */
 const DEFAULT_KWS = ['todo', 'next', 'waiting', 'hold', 'someday', 'done', 'cancelled', 'doing', 'now', 'later'];
 const FACES = ['', 'markdown-heading-1', 'markdown-heading-2', 'markdown-heading-3', 'markdown-heading-4', 'markdown-heading-5', 'markdown-heading-6',
-  'markdown-markup', 'markdown-bold', 'markdown-italic', 'markdown-strike', 'markdown-code', 'markdown-code-block', 'markdown-fence',
+  'markdown-markup', 'markdown-bold', 'markdown-italic', 'markdown-bold-italic', 'markdown-strike', 'markdown-code', 'markdown-code-block', 'markdown-fence',
   'markdown-link', 'markdown-url', 'markdown-image', 'markdown-wiki-link', 'markdown-block-ref', 'markdown-block-ref-display',
   'markdown-anchor', 'markdown-tag', 'markdown-list', 'markdown-checkbox', 'markdown-checkbox-done',
   ...DEFAULT_KWS.map(k => 'markdown-task-' + k), 'markdown-task-other', 'markdown-task-other-done', 'markdown-task-done-text',
@@ -98,36 +97,72 @@ const taskFace = (w: string, kw: MdKeywords) => { const i = FACES.indexOf('markd
 const TS_RE = /[<[]\d{4}-\d{2}-\d{2}(?: [^\s>\]]{1,3}\.?)?(?: \d{1,2}:\d{2}(?:-\d{1,2}:\d{2})?)?(?: [+.]+\d+[hdwmy])?(?: -\d+[hdwmy])?[>\]]/g;
 const HR_RE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const TABLE_DELIM_RE = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
-const PRE = /[\s\-('"{>]/, POST = /[\s\-.,:!?;'")}\\[>]/;
-const EM1: Record<string, string> = { '*': 'italic', '_': 'italic' }, EM2: Record<string, string> = { '*': 'bold', '_': 'bold', '~': 'strike' };
-
-/* ---------- the fence index: the line starts of every ``` or ~~~ line, kept up to date from the changed
-   lines of each edit (R10.5), so a line's "inside a fence" context costs a binary search ---------- */
-function scanFences(r: Rope, from: number, to: number, out: number[]) {
-  const re = rx('notes-fence-regexp');
-  for (let ls = from; ls <= to && ls <= r.length; ) {
-    const le = eol(r, ls);
-    if (le - ls >= 3 && re.test(r.slice(ls, Math.min(le, ls + 80)))) out.push(ls);
-    if (le >= r.length) break;
-    ls = le + 1;
-  }
-  return out;
+const PUNCT = /[\p{P}\p{S}]/u, SPACE = /\s/;
+const CLOSE_HEADING = /[ \t]+(#+)[ \t\r]*$/;
+const CHECKBOX = /^\[([ xX-])\](?:[ \t]+|$)/;
+function escaped(s: string, i: number) {
+  let n = i; while (n > 0 && s[n - 1] === '\\') n--;
+  return !!((i - n) & 1);
 }
-function fenceIndex(b: EdBuffer) {
+function tablePipe(line: string, from = 0) {
+  for (let i = line.indexOf('|', from); i >= 0; i = line.indexOf('|', i + 1)) if (!escaped(line, i)) return i;
+  return -1;
+}
+
+/* Index candidate lines separately from the effective delimiters. A candidate inside code may be
+   literal: closing requires the opener's character, at least its length, and no info string. */
+function fenceCandidate(line: string, pos: number, re: RegExp): MdFence | undefined {
+  const m = re.exec(line);
+  if (!m) return;
+  const run = /(`{3,}|~{3,})/.exec(m[0]);
+  if (!run) return;
+  const start = m.index + run.index, ch = run[0][0];
+  let end = start + run[0].length;
+  while (line[end] === ch) end++;
+  const tail = line.slice(end);
+  return { pos, ch, len: end - start, close: !/\S/.test(tail), open: ch === '~' || !tail.includes('`') };
+}
+function delimiters(candidates: MdFence[], fm: number) {
+  const list: number[] = [];
+  let open: MdFence | undefined;
+  for (const f of candidates) {
+    if (f.pos <= fm) continue;
+    if (!open) {
+      if (f.open) { open = f; list.push(f.pos); }
+    } else if (f.close && f.ch === open.ch && f.len >= open.len) {
+      open = undefined; list.push(f.pos);
+    }
+  }
+  return list;
+}
+function fenceIndex(b: MdFenceBuffer) {
   let c = b._mdf as MdFences | undefined;
   if (c && c.ver === b.ver) return c.list;
   MD.stats.fenceScans++;
-  const r = b.rope, list: number[] = [];
-  /* A native search for the markers finds the candidate lines; only those lines are tested. */
-  for (const needle of ['```', '~~~']) for (let k = r.indexOf(needle); k >= 0; k = r.indexOf(needle, eol(r, k) + 1)) { const ls = bol(r, k); if (/^\s*$/.test(r.slice(ls, k))) list.push(ls); }
-  list.sort((x, y) => x - y);
-  b._mdf = { ver: b.ver, list };
+  const r = b.rope, candidates: MdFence[] = [], re = rx('notes-fence-regexp');
+  /* Rope searches find the candidate lines; do not slice or scan the whole buffer. */
+  for (const needle of ['```', '~~~']) for (let k = r.indexOf(needle); k >= 0; ) {
+    const ls = bol(r, k), le = eol(r, k);
+    if (/^[ \t]*$/.test(r.slice(ls, k))) {
+      const f = fenceCandidate(r.slice(ls, le), ls, re);
+      if (f) candidates.push(f);
+    }
+    k = r.indexOf(needle, le + 1);
+  }
+  candidates.sort((a, z) => a.pos - z.pos);
+  const list = delimiters(candidates, frontMatterEnd(b));
+  b._mdf = { ver: b.ver, list, candidates };
   return list;
 }
 /* Fence lines strictly before LS, counted: odd means LS is inside a fence. */
 function fencesBefore(list: number[], ls: number) { let lo = 0, hi = list.length; while (lo < hi) { const m = (lo + hi) >> 1; if (list[m] < ls) lo = m + 1; else hi = m; } return lo; }
+/* A 0-based line start is in a fenced body, not on either delimiter. */
+function inFence(b: MdFenceBuffer, ls: number) {
+  const list = fenceIndex(b), i = fencesBefore(list, ls);
+  return !!(i & 1) && list[i] !== ls;
+}
 /* Front matter: a --- line at the top closed by the next --- line (within 200 lines); its end offset or -1. */
-function frontMatterEnd(b: EdBuffer) {
+function frontMatterEnd(b: MdFenceBuffer) {
   const c = b._mdfm as MdFrontMatter | undefined; if (c && c.ver === b.ver) return c.end;
   const r = b.rope; let end = -1;
   if (/^---[ \t]*(\r?\n|$)/.test(r.slice(0, 8))) {
@@ -143,21 +178,34 @@ H.edited = (b, ed) => {
   if (prevEdited) prevEdited(b, ed);
   MD.gen++;
   if (!ed || !isMd(b)) return;
-  const c = b._mdf as MdFences | undefined;
-  if (!c || ed.v !== b.ver) return;
-  /* The touched lines in the new text run from LS to LE; in the old text the same lines ended at LE - D.
-     Fence lines before them stay, those after move by D, and the touched lines are scanned again. */
+  const c = b._mdf as MdFences | undefined, fm = b._mdfm as MdFrontMatter | undefined;
+  if (fm && fm.end >= 0 && ed.pos > fm.end) fm.ver = b.ver;
+  if (!c || c.ver !== b.ver - 1 || ed.v !== b.ver) return;
+  /* Only the edited lines need their text read. Replay the sparse candidate list because changing
+     one opener can change which subsequent candidates are literal. */
   const r = b.rope, d = ed.ins.length - ed.del.length, ls = bol(r, ed.pos), le = eol(r, ed.pos + ed.ins.length), oldLe = le - d;
-  const list: number[] = [];
-  for (const f of c.list) { if (f < ls) list.push(f); else if (f > oldLe) list.push(f + d); }
-  const found = scanFences(r, ls, le, []);
-  if (found.length) { list.push(...found); list.sort((x, y) => x - y); }
-  c.list = list; c.ver = b.ver; MD.stats.fenceUpdates++;
-  const fm = b._mdfm as MdFrontMatter | undefined; if (fm && fm.end >= 0 && ed.pos > fm.end) fm.ver = b.ver;
+  const candidates: MdFence[] = [], re = rx('notes-fence-regexp');
+  let i = 0;
+  while (i < c.candidates.length && c.candidates[i].pos < ls) candidates.push(c.candidates[i++]);
+  for (let p = ls; p <= le; ) {
+    const end = eol(r, p);
+    let k = p, ch = r.charAt(k);
+    while (ch === ' ' || ch === '\t') ch = r.charAt(++k);
+    if (end - k >= 3 && (ch === '`' || ch === '~') && r.charAt(k + 1) === ch && r.charAt(k + 2) === ch) {
+      const f = fenceCandidate(r.slice(p, end), p, re);
+      if (f) candidates.push(f);
+    }
+    p = end + 1;
+  }
+  for (; i < c.candidates.length; i++) {
+    const f = c.candidates[i];
+    if (f.pos > oldLe) { f.pos += d; candidates.push(f); }
+  }
+  c.list = delimiters(candidates, frontMatterEnd(b)); c.candidates = candidates; c.ver = b.ver; MD.stats.fenceUpdates++;
 };
 
 /* ---------- the lexer ---------- */
-function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: number) {
+function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: number, query?: MdLinkQuery) {
   const n = seg.length, cls = new Uint8Array(n), r = b.rope, kw = taskKeywords(), folds = b.folds && b.folds.length ? b.folds : null;
   const fences = fenceIndex(b), fm = frontMatterEnd(b), refs: MdRef[] = [];
   const WIKI = rx('notes-wiki-link-regexp', 'g'), REF = rx('notes-block-ref-regexp', 'g'), INLINE = rx('notes-inline-link-regexp', 'g');
@@ -165,6 +213,9 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
   const HEAD = rx('notes-md-heading-regexp'), SETEXT = rx('notes-md-setext-regexp'), ITEM = rx('notes-list-item-regexp'), TAG = rx('notes-inline-tag-regexp', 'g'), FENCE = rx('notes-fence-regexp');
   MD.stats.lexed += n; MD.stats.lexCalls++;
   const fill = (a: number, z: number, c: number) => { for (let k = a; k < z; k++) cls[k] = c; };
+  const link = query && ((kind: MdLink['kind'], target: string, s: number, e: number) => {
+    if (s <= query.pos && query.pos < e) query.hit = { kind, target, s, e };
+  });
   /* Inline markup over the segment range A..Z of LINE (which starts at LS), on top of BASE. */
   const inline = (line: string, ls: number, a: number, z: number, base: number) => {
     if (z <= a) return;
@@ -175,40 +226,60 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
     /* Code spans first: nothing inside them is markup. */
     const code = /`+/g;
     while ((m = code.exec(s))) {
-      const open = m[0], j = s.indexOf(open, m.index + open.length);
-      if (j < 0 || !free(m.index, j + open.length)) continue;
-      fill(off + m.index, off + m.index + open.length, F.markup); fill(off + m.index + open.length, off + j, F.code); fill(off + j, off + j + open.length, F.markup);
-      code.lastIndex = j + open.length;
+      const i = m.index + (escaped(s, m.index) ? 1 : 0), end = code.lastIndex;
+      if (i >= end) continue;
+      const open = i === m.index ? m[0] : m[0].slice(1);
+      for (let j = s.indexOf(open, end); j >= 0; j = s.indexOf(open, j + open.length)) {
+        if (s[j - 1] === '`' || s[j + open.length] === '`') continue;
+        fill(off + i, off + end, F.markup); fill(off + end, off + j, F.code); fill(off + j, off + j + open.length, F.markup);
+        code.lastIndex = j + open.length;
+        break;
+      }
     }
     const img = /!\[([^\]\n]*)\]\(([^)\n]+)\)/g;
-    while ((m = img.exec(s))) if (free(m.index, m.index + m[0].length)) fill(off + m.index, off + m.index + m[0].length, F.image);
+    while ((m = img.exec(s))) if (!escaped(s, m.index) && free(m.index, m.index + m[0].length)) fill(off + m.index, off + m.index + m[0].length, F.image);
     WIKI.lastIndex = 0;
     while ((m = WIKI.exec(s))) {
-      const i = m.index, e = i + m[0].length; if (!free(i, e)) continue;
+      const i = m.index, e = i + m[0].length; if (escaped(s, i) || !free(i, e)) continue;
       fill(off + i, off + i + 2, F.markup);
       const t = m[1].length; fill(off + i + 2, off + i + 2 + t, F['wiki-link']);
       let k = i + 2 + t;
       if (m[2] !== undefined) { cls[off + k] = F.markup; fill(off + k + 1, off + k + 1 + m[2].length, F['wiki-link']); k += 1 + m[2].length; }
       else if (m[3] !== undefined) { fill(off + k, off + k + 2, F.markup); fill(off + k + 2, off + k + 2 + m[3].length, F['wiki-link']); k += 2 + m[3].length; }
       fill(off + k, off + e, F.markup);
+      link?.('wiki', m[1].trim(), bp + i, bp + e);
     }
     INLINE.lastIndex = 0;
     while ((m = INLINE.exec(s))) {
-      const i = m.index, e = i + m[0].length; if (!free(i, e)) continue;
-      cls[off + i] = F.markup; fill(off + i + 1, off + i + 1 + m[1].length, F.link);
-      const u = i + 1 + m[1].length; fill(off + u, off + u + 2, F.markup); fill(off + u + 2, off + e - 1, F.url); cls[off + e - 1] = F.markup;
+      const i = m.index, e = i + m[0].length, u = i + 1 + m[1].length;
+      if (escaped(s, i) || !free(i, i + 1) || !free(u, e)) continue;
+      cls[off + i] = F.markup;
+      for (let k = i + 1; k < u; k++) if (cls[off + k] === base) cls[off + k] = F.link;
+      fill(off + u, off + u + 2, F.markup); fill(off + u + 2, off + e - 1, F.url); cls[off + e - 1] = F.markup;
+      link?.('inline', m[2], bp + i, bp + e);
     }
     REF.lastIndex = 0;
     while ((m = REF.exec(s))) {
-      const i = m.index, e = i + m[0].length; if (!free(i, e)) continue;
+      const i = m.index, e = i + m[0].length; if (escaped(s, i) || !free(i, e)) continue;
       const raw = ls + from === ptLine;
       fill(off + i, off + e, raw ? F['block-ref'] : F['block-ref-display']);
       if (!raw) refs.push({ s: bp + i, e: bp + e, addr: m[1].trim() });
+      link?.('ref', m[1].trim(), bp + i, bp + e);
     }
     const ang = /<((?:https?|mailto|ftp):[^>\s]+)>/g;
-    while ((m = ang.exec(s))) if (free(m.index, m.index + m[0].length)) fill(off + m.index, off + m.index + m[0].length, F.url);
-    const url = /\bhttps?:\/\/[^\s<>\]()]+/g;
-    while ((m = url.exec(s))) if (free(m.index, m.index + m[0].length)) fill(off + m.index, off + m.index + m[0].length, F.url);
+    while ((m = ang.exec(s))) {
+      const i = m.index, e = i + m[0].length;
+      if (escaped(s, i) || !free(i, e)) continue;
+      fill(off + i, off + e, F.url);
+      link?.('url', m[1], bp + i, bp + e);
+    }
+    const url = /\bhttps?:\/\/[^\s<>\[\]()|]+/g;
+    while ((m = url.exec(s))) {
+      const i = m.index, target = m[0].replace(/[.,:;!?]+$/, ''), e = i + target.length;
+      if (target.endsWith('://') || !free(i, e)) continue;
+      fill(off + i, off + e, F.url);
+      link?.('url', target, bp + i, bp + e);
+    }
     TS_RE.lastIndex = 0;
     while ((m = TS_RE.exec(s))) if (free(m.index, m.index + m[0].length)) fill(off + m.index, off + m.index + m[0].length, F.date);
     PRIO.lastIndex = 0;
@@ -217,35 +288,64 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
     if (an) { const i = an.index + an[0].indexOf('^'); if (free(i, i + 1 + an[1].length)) fill(off + i, off + i + 1 + an[1].length, F.anchor); }
     TAG.lastIndex = 0;
     while ((m = TAG.exec(s))) { const i = m.index + m[0].indexOf('#'); if (free(i, i + 1 + m[1].length)) fill(off + i, off + i + 1 + m[1].length, F.tag); }
-    /* Emphasis: **bold** __bold__ *italic* _italic_ ~~strike~~, markers kept visible as markup. */
-    for (let i = 0; i < s.length; i++) {
-      const ch = s[i];
-      let style = EM1[ch], w = 1;
-      if (EM2[ch] && s[i + 1] === ch) { style = EM2[ch]; w = 2; }
-      if (!style || cls[off + i] !== base) continue;
-      if (i > 0 && !PRE.test(s[i - 1])) continue;
-      if (i + w >= s.length || /\s/.test(s[i + w]) || s[i + w] === ch) continue;
-      let j = i + w, ok = false;
-      for (; j < s.length; j++) {
-        if (s[j] !== ch || (w === 2 && s[j + 1] !== ch) || (w === 1 && s[j + 1] === ch && s[j - 1] !== ch)) continue;
-        if (j > i + w && !/\s/.test(s[j - 1]) && (j + w >= s.length || POST.test(s[j + w]))) { ok = free(i, j + w); break; }
+    /* Pair flanking delimiter runs from the inside out. Paint only unclaimed text, so e.g. inline
+       code and links remain distinct inside emphasis. Track the overlapping bold/italic case. */
+    const markers = /(\*+|_+|~{2,})/g;
+    let open: MdEmphasis[] | undefined;
+    while ((m = markers.exec(s))) {
+      const i = m.index + (escaped(s, m.index) ? 1 : 0), end = markers.lastIndex, ch = m[0][0];
+      if (i >= end || (ch === '~' && end - i !== 2) || !free(i, end)) continue;
+      const before = s[i - 1], after = s[end], bw = !before || SPACE.test(before), aw = !after || SPACE.test(after);
+      const beforePunct = PUNCT.test(before || ''), afterPunct = PUNCT.test(after || '');
+      const left = !aw && (!afterPunct || bw || beforePunct), right = !bw && (!beforePunct || aw || afterPunct);
+      const canOpen = left && (ch !== '_' || !right || beforePunct), canClose = right && (ch !== '_' || !left || afterPunct);
+      let start = i;
+      if (canClose && open) {
+        for (let j = open.length - 1; j >= 0 && start < end; j--) {
+          const f = open[j], len = f.end - f.start, rest = end - start;
+          if (f.ch !== ch || (ch === '~' && rest !== 2)) continue;
+          if (ch !== '~' && (f.canClose || canOpen) && (f.size + end - i) % 3 === 0 && (f.size % 3 !== 0 || (end - i) % 3 !== 0)) continue;
+          const w = rest >= 2 && len >= 2 ? 2 : 1;
+          const style = ch === '~' ? F.strike : w === 2 ? F.bold : F.italic;
+          const opposite = style === F.bold ? F.italic : style === F.italic ? F.bold : 0;
+          fill(off + f.end - w, off + f.end, F.markup);
+          for (let k = off + f.end; k < off + start; k++) {
+            if (cls[k] === base) cls[k] = style;
+            else if (opposite && cls[k] === opposite) cls[k] = F['bold-italic'];
+          }
+          fill(off + start, off + start + w, F.markup);
+          start += w; f.end -= w;
+          open.length = f.end > f.start ? j + 1 : j;
+          if (f.end > f.start) j++;
+        }
       }
-      if (!ok) continue;
-      const c = F[style];
-      fill(off + i, off + i + w, F.markup); fill(off + i + w, off + j, c); fill(off + j, off + j + w, F.markup);
-      i = j + w - 1;
+      if (canOpen && start < end) (open ??= []).push({ ch, start, end, size: end - i, canClose });
     }
   };
   /* The text of the line after LE (a segment offset), from the rope: Setext underlines sit on it. */
   const nextLine = (le: number) => { const p = from + le + 1; if (p >= r.length) return null; return r.slice(p, eol(r, p)); };
   const prevLine = (ls: number) => { const p = from + ls; if (p === 0) return null; const q = bol(r, p - 1); return r.slice(q, p - 1); };
   const setextOf = (line: string, under: string | null) => !!under && SETEXT.test(under) && /\S/.test(line) && !ITEM.test(line) && !/^\s*[>|#]/.test(line) && !HR_RE.test(line) && !FENCE.test(line) && !SETEXT.test(line);
+  const pipeRow = (line: string) => tablePipe(line) >= 0 && !HEAD.test(line) && !ITEM.test(line) && !/^\s*>/.test(line) && !FENCE.test(line);
+  /* Recover a table whose delimiter is above the viewport or hidden by a fold. */
+  const tableBefore = (pos: number) => {
+    for (let p = pos; p > 0; ) {
+      const end = p - 1; p = bol(r, end);
+      const line = r.slice(p, end);
+      if (!pipeRow(line)) return false;
+      if (TABLE_DELIM_RE.test(line)) return p > 0 && pipeRow(r.slice(bol(r, p - 1), p - 1));
+    }
+    return false;
+  };
+  let inTable: 'header' | 'body' | false | undefined;
   const lexLine = (line: string, ls: number, le: number) => {
     const bp = from + ls;
+    const previousTable = inTable;
+    inTable = false;
     if (fm >= 0 && bp <= fm) { fill(ls, le, F['front-matter']); return; }
-    const fenceLine = line.length >= 3 && FENCE.test(line);
-    if (fenceLine) { fill(ls, le, F.fence); return; }
-    if (fencesBefore(fences, bp) & 1) { fill(ls, le, F['code-block']); return; }
+    const fence = fencesBefore(fences, bp);
+    if (fences[fence] === bp) { fill(ls, le, F.fence); return; }
+    if (fence & 1) { fill(ls, le, F['code-block']); return; }
     let m;
     if ((m = HEAD.exec(line))) {
       const level = m[1].length, base = F['heading-' + level];
@@ -254,18 +354,36 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
       let b0 = base;
       const w = keywordAt(line, k, kw);
       if (w) { fill(ls + k, ls + k + w.length, taskFace(w, kw)); k += w.length; while (line[k] === ' ') k++; if (kw.done.includes(w)) b0 = F['task-done-text']; }
-      inline(line, ls, ls + k, le, b0); return;
+      const close = CLOSE_HEADING.exec(line);
+      inline(line, ls, ls + k, close ? ls + close.index : le, b0);
+      if (close) fill(ls + close.index + close[0].indexOf('#'), le, F.markup);
+      return;
     }
-    if (setextOf(line, nextLine(le))) { inline(line, ls, ls, le, nextLine(le)![0] === '=' ? F['heading-1'] : F['heading-2']); return; }
+    const following = nextLine(le);
+    if (setextOf(line, following)) { inline(line, ls, ls, le, following![0] === '=' ? F['heading-1'] : F['heading-2']); return; }
     if (SETEXT.test(line) && line.length) { const pl = prevLine(ls); if (pl !== null && setextOf(pl, line)) { fill(ls, le, F.markup); return; } }
     if (HR_RE.test(line)) { fill(ls, le, F.hr); return; }
     if (/^\s*>/.test(line)) { const k = line.indexOf('>') + 1; fill(ls, ls + k, F.markup); inline(line, ls, ls + k, le, F.quote); return; }
-    if (/^\s*\|/.test(line)) { fill(ls, le, TABLE_DELIM_RE.test(line) ? F['table-delimiter'] : F.table); if (!TABLE_DELIM_RE.test(line)) for (let i = 0; i < line.length; i++) if (line[i] === '|') cls[ls + i] = F.markup; return; }
+    if (pipeRow(line)) {
+      const delimiter = TABLE_DELIM_RE.test(line);
+      const header = !delimiter && following !== null && tablePipe(following) >= 0 && TABLE_DELIM_RE.test(following);
+      const startsBody = delimiter && (previousTable === 'header' || (previousTable === undefined && pipeRow(prevLine(ls) || '')));
+      const body = startsBody || previousTable === 'body' || (previousTable === undefined && tableBefore(bp));
+      inTable = body ? 'body' : header ? 'header' : false;
+      if (inTable || /^\s*\|/.test(line)) {
+        if (startsBody || (delimiter && !body)) fill(ls, le, F['table-delimiter']);
+        else {
+          inline(line, ls, ls, le, F.table);
+          for (let i = tablePipe(line); i >= 0; i = tablePipe(line, i + 1)) if (cls[ls + i] === F.table) cls[ls + i] = F.markup;
+        }
+        return;
+      }
+    }
     if ((m = ITEM.exec(line))) {
       const bs = ls + m[1].length, be = bs + m[2].length;
       fill(ls, bs, 0); fill(bs, be, F.list);
       let k = m[0].length - m[3].length;
-      const cb = /^\[([ xX-])\]\s?/.exec(line.slice(k));
+      const cb = CHECKBOX.exec(line.slice(k));
       if (cb) { fill(ls + k, ls + k + 3, cb[1] === ' ' ? F.checkbox : F['checkbox-done']); k += cb[0].length; }
       let base = 0;
       const w = keywordAt(line, k, kw);
@@ -284,7 +402,7 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
   };
   let ls = 0;
   while (ls < n) {
-    if (folds) { const f = Ed.foldAt(folds, from + ls); if (f) { ls = f.e + 1 - from; continue; } }
+    if (folds) { const f = Ed.foldAt(folds, from + ls); if (f) { ls = f.e + 1 - from; inTable = undefined; continue; } }
     let le = seg.indexOf('\n', ls); if (le < 0) le = n;
     lexLine(seg.slice(ls, le), ls, le);
     ls = le + 1;
@@ -377,14 +495,11 @@ function resolveRef(addr: string) {
   return text;
 }
 const displayText = (addr: string) => { const t = resolveRef(addr); return t === null ? addr + ' · not found' : t; };
-/* The link at P in B: {kind: wiki|ref|inline|url, target, s, e} or null. */
+/* Use the displayed token's bounds and target, rather than following a second grammar in examples/in code. */
 function linkAt(b: EdBuffer, p: number) {
-  const r = b.rope, ls = bol(r, p), le = eol(r, p), line = r.slice(ls, le);
-  const WIKI = rx('notes-wiki-link-regexp', 'g'), REF = rx('notes-block-ref-regexp', 'g'), INLINE = rx('notes-inline-link-regexp', 'g');
-  const res: [RegExp, (m: RegExpExecArray) => { kind: string; target: string }][] = [[WIKI, m => ({ kind: 'wiki', target: m[1].trim() })], [REF, m => ({ kind: 'ref', target: m[1].trim() })], [INLINE, m => ({ kind: 'inline', target: m[2] })],
-    [/<((?:https?|mailto|ftp):[^>\s]+)>/g, m => ({ kind: 'url', target: m[1] })], [/\bhttps?:\/\/[^\s<>\]()]+/g, m => ({ kind: 'url', target: m[0] })]];
-  for (const [re, mk] of res) { let m; re.lastIndex = 0; while ((m = re.exec(line))) { const s = ls + m.index, e = s + m[0].length; if (p >= s && p < e) return { s, e, ...mk(m) }; } }
-  return null;
+  const r = b.rope, ls = bol(r, p), le = eol(r, p), query: MdLinkQuery = { pos: p };
+  if (p < le) lexMdSeg(b, ls, le, r.slice(ls, le), ls, query);
+  return query.hit || null;
 }
 /* The references whose display text replaces their source in the window: those not on the point's line. */
 function refsIn(b: EdBuffer, from: number, to: number) {
@@ -397,15 +512,15 @@ D('%markdown-outline-enter', '', 'RET in a list item, as outlineEnter of the pag
   const b = cur();
   if (b.markActive && b.mark !== null && b.mark !== b.pt) return false;
   const r = b.rope, ls = bol(r, b.pt), le = eol(r, b.pt), line = r.slice(ls, le);
-  const m = /^(\s*)([-*+]|\d+\.)\s(.*)$/.exec(line);
-  if (!m) return false;
-  const box = /^\[([ xX-])\]\s?/.exec(m[3]), body = box ? m[3].slice(box[0].length) : m[3];
+  const m = rx('notes-list-item-regexp').exec(line);
+  if (!m || inFence(b, ls)) return false;
+  const box = CHECKBOX.exec(m[3]), body = box ? m[3].slice(box[0].length) : m[3];
   if (!body.trim() && b.pt === le) {
     if (m[1].length >= 2) Ed.deleteText(b, ls, ls + 2); else Ed.replaceText(b, ls, le, '');
     b.pt = Math.min(b.pt, eol(b.rope, ls));
     return true;
   }
-  const bullet = /\d+\./.test(m[2]) ? (parseInt(m[2], 10) + 1) + '.' : m[2], ins = '\n' + m[1] + bullet + ' ' + (box ? '[ ] ' : '');
+  const bullet = /^\d/.test(m[2]) ? (parseInt(m[2], 10) + 1) + m[2].slice(-1) : m[2], ins = '\n' + m[1] + bullet + ' ' + (box ? '[ ] ' : '');
   const p = b.pt;
   Ed.replaceText(b, p, p, ins); b.pt = p + ins.length;
   return true;
@@ -460,6 +575,9 @@ D('markdown-link-at', '[pos]', 'The link at POS (default point): #(kind target s
   const b = cur(), lk = linkAt(b, L.absent(p) ? b.pt : num(p) - 1);
   return lk ? [intern(lk.kind), lk.target, lk.s + 1, lk.e + 1] : false;
 });
+D('%markdown-open-link', 'target', 'Open an inline Markdown link or URL at its already parsed target.', async ([target]: SchemeValue[]) => {
+  await Org.openLink(str(target)); return false;
+});
 D('markdown-page-name', '[buffer]', 'The page name of BUFFER: its buffer-local page-name, else its file name without directory and extension.', ([bb]: SchemeValue[]) => pageName(Ed.toBuffer(bb === undefined ? false : bb)));
 D('markdown-find-page', 'name', 'The open Markdown buffer whose page name is NAME (ignoring case), or #f.', ([n]: SchemeValue[]) => findPage(str(n)) || false);
 D('markdown-block-ref-at-point', '', 'A ((reference)) to the block at point: the address of block-address, formatted.', () => {
@@ -480,9 +598,13 @@ D('journal-day-string', '[date]', 'Today (or DATE, milliseconds since the epoch)
 
 /* ---------- imenu: the headings ---------- */
 function imenuItems(b: EdBuffer) {
-  const out: MdImenuItem[] = [], re = /^(#{1,6})[ \t]+(.*?)[ \t]*$/gm, t = b.text, fences = fenceIndex(b);
+  const out: MdImenuItem[] = [], re = rx('notes-md-heading-regexp', 'gm'), t = b.text, fm = frontMatterEnd(b);
   let m;
-  while ((m = re.exec(t))) { if (fencesBefore(fences, m.index) & 1) continue; out.push({ name: '  '.repeat(m[1].length - 1) + m[2], kind: 'heading', pos: m.index }); }
+  while ((m = re.exec(t))) {
+    if (m.index <= fm || inFence(b, m.index)) continue;
+    const close = CLOSE_HEADING.exec(m[0]), title = close ? m[0].slice(m[1].length, close.index).trim() : m[2];
+    out.push({ name: '  '.repeat(m[1].length - 1) + title, kind: 'heading', pos: m.index });
+  }
   return out;
 }
 D('markdown-imenu-items', '[buffer]', 'The imenu items of BUFFER: its headings as (name kind . position), position 1-based.', ([bb]: SchemeValue[]) => listOf(imenuItems(Ed.toBuffer(bb === undefined ? false : bb)).map(it => new L.Pair(it.name, new L.Pair(intern(it.kind), it.pos + 1)))));
@@ -597,6 +719,7 @@ const CSS = `
 .text .markdown-markup { color: var(--md-markup, var(--dim)); }
 .text .markdown-bold { font-weight: 700; }
 .text .markdown-italic { font-style: italic; }
+.text .markdown-bold-italic { font-weight: 700; font-style: italic; }
 .text .markdown-strike { text-decoration: line-through; color: var(--md-markup, var(--dim)); }
 .text .markdown-code, .text .markdown-code-block { color: var(--md-code, var(--st)); background: var(--md-code-bg, var(--org-code-bg, rgb(127 127 127 / 0.12))); border-radius: 3px; }
 .text .markdown-fence { color: var(--md-markup, var(--dim)); background: var(--md-code-bg, var(--org-code-bg, rgb(127 127 127 / 0.12))); }
@@ -627,13 +750,19 @@ const CSS = `
 `;
 Ed.host.page.addStyle('markdown-css', CSS);
 
-globalThis.Markdown = { MD, FACES, lexSeg: H.lexSeg, faceAt, linkAt, resolveRef, resolveLocal, pageName, findPage, imenuItems, fenceIndex, refsIn, displayText, taskKeywords,
+globalThis.Markdown = { MD, FACES, lexSeg: H.lexSeg, faceAt, linkAt, resolveRef, resolveLocal, pageName, findPage, imenuItems, inFence, fenceIndex, refsIn, displayText, taskKeywords,
   /* The face names of the characters FROM..TO of B, for tests. */
   facesOf(b: EdBuffer, from: number, to: number) { const seg = b.rope.slice(from, to); const r = H.lexSeg!(b, from, to, seg) as MdLex | null; return r ? Array.from(r.cls, c => FACES[c]) : null; } };
 interface MdKeywords { src: SchemeValue; dsrc: SchemeValue; all: string[]; done: string[] }
-interface MdFences { ver: number; list: number[] }
-interface MdFrontMatter { ver: number; end: number }
-/* a ((reference)) shown as its resolved text: S..E in the buffer */
+interface MdEmphasis { ch: string; start: number; end: number; size: number; canClose: boolean }
+interface MdFenceBuffer { rope: Rope; ver?: number; _mdf?: unknown; _mdfm?: unknown }
+interface MdFence { pos: number; ch: string; len: number; close: boolean; open: boolean }
+interface MdFences { ver?: number; list: number[]; candidates: MdFence[] }
+interface MdFrontMatter { ver?: number; end: number }
+/* A link reports the same bounds and target used by the lexer. */
+interface MdLink { kind: 'wiki' | 'ref' | 'inline' | 'url'; target: string; s: number; e: number }
+interface MdLinkQuery { pos: number; hit?: MdLink }
+/* A ((reference)) shown as its resolved text: S..E in the buffer. */
 interface MdRef { s: number; e: number; addr: string }
 /* what hooks.lexSeg gives back, cached as b._mlx */
 interface MdLex { ver: number; from: number; to: number; fv: number; ptl: number; kw: SchemeValue; cls: Uint8Array; names: string[]; refs: MdRef[] }

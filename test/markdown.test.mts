@@ -128,6 +128,64 @@ test('R10.1 faces: headings (ATX and Setext), lists, tasks, emphasis, code, link
   assert.ok(faces.every((f: string) => f.startsWith('markdown-')));
 });
 
+test('shared Markdown rows render editable source with styled headings, emphasis, links, lists and tables', async () => {
+  const text = [
+    '# Sample ###', 'Subtitle', '========', '',
+    String.raw`***both*** **outer and *inner*** *near \* escaped* foo_bar_baz`,
+    'Use ``a ` b`` and [read `literal`](https://example.test).',
+    '1) ordered', '- [x] checked', '- [x]ordinary', '',
+    'Name | Value', ':--- | ---:', String.raw`plain | **bold cell**`, String.raw`escaped \| pipe | [cell](https://example.test)`,
+    '| `x | y` | ~~strike~~ |', '', 'not | a table',
+  ].join('\n') + '\n';
+  const b = await page(text);
+  const rows = ed.Ed.renderBuffer(b, { active: false, runs: true });
+  const styled = (line: string, word: string, name: string, shown = rows) => {
+    const row = shown.find((r: Edwin) => r.text === line);
+    assert.ok(row, line);
+    const cls = `markdown-${name}`;
+    assert.ok(row.runs.some((r: Edwin) => r.cls === cls && row.text.slice(r.s, r.e).includes(word)), `${word}: ${cls}`);
+    assert.ok(row.html.includes(`class="${cls}"`), `${word}: ${cls} in HTML`);
+  };
+  styled('# Sample ###', 'Sample', 'heading-1');
+  styled('# Sample ###', '###', 'markup');
+  styled('Subtitle', 'Subtitle', 'heading-1');
+  styled(rows[4].text, 'both', 'bold-italic');
+  const modelFace = ed.Ed.display.resolveFace('default markdown-bold-italic', 'light');
+  assert.equal(modelFace.weight, 700);
+  assert.equal(modelFace.italic, true);
+  styled(rows[4].text, 'outer', 'bold');
+  styled(rows[4].text, 'inner', 'bold-italic');
+  styled(rows[4].text, 'near \\* escaped', 'italic');
+  assert.equal(faceOf('foo_bar_baz', 4), null);
+  styled(rows[5].text, 'a ` b', 'code');
+  styled(rows[5].text, 'read', 'link');
+  styled(rows[5].text, 'literal', 'code');
+  styled('1) ordered', '1)', 'list');
+  styled('- [x] checked', '[x]', 'checkbox-done');
+  assert.equal(faceOf('[x]ordinary'), null);
+  styled('Name | Value', 'Value', 'table');
+  styled(':--- | ---:', ':--- | ---:', 'table-delimiter');
+  styled('plain | **bold cell**', 'bold cell', 'bold');
+  const body = String.raw`escaped \| pipe | [cell](https://example.test)`;
+  styled(body, 'escaped \\| pipe', 'table');
+  styled(body, 'cell', 'link', ed.Ed.renderBuffer(b, { from: posOf(body), active: false, runs: true }));
+  styled('| `x | y` | ~~strike~~ |', 'x | y', 'code');
+  styled('| `x | y` | ~~strike~~ |', 'strike', 'strike');
+  assert.equal(faceOf('not | a table', 4), null);
+});
+
+test('Markdown follows only link tokens, leaving punctuation, escaped text and code literal', async () => {
+  await page([
+    'A [read `this`](notes.md), https://example.test/path.',
+    String.raw`\[escaped](notes.md) and \[[wiki]] and \((ref))`,
+    '`[inline code](notes.md)`', '~~~', '[code block](notes.md)', '~~~', '',
+  ].join('\n'));
+  const at = (s: string, off = 0) => ev(`(markdown-link-at ${posOf(s, off) + 1})`);
+  assert.deepEqual(at('this').slice(0, 2).map(String), ['inline', 'notes.md']);
+  assert.deepEqual(at('https://').slice(0, 2).map(String), ['url', 'https://example.test/path']);
+  for (const s of ['.\n', 'escaped', 'wiki', 'ref', 'inline code', 'code block']) assert.equal(at(s), false, s);
+});
+
 test('R10.2 wiki links and block references: faces, raw on the point\'s line, display text elsewhere', async () => {
   await page('# Other\n\n## Plan\n\nfirst para of the plan\n- item one ^blk1\n- item two\n', 'Other');
   const other = ed.E.current;
@@ -224,6 +282,9 @@ test('markdown-outline-enter: RET in Insert state makes a sibling bullet, counts
   await page('- alpha beta\n');
   ev('(goto-char 9)'); await ed.type('i\n'); await ed.keys('ESC');
   assert.equal(ed.text(), '- alpha \n- beta\n');   // the first half keeps its trailing space, as app.js leaves it
+  await page('7) parenthesized');
+  await ed.type('A\n'); await ed.keys('ESC');
+  assert.equal(ed.text(), '7) parenthesized\n8) ');
   // Emacs state has the same RET.
   await page('- x\n');
   await ed.keys('C-z'); assert.equal(EC.stateOf(ed.E.current), 'emacs');
@@ -635,6 +696,33 @@ test('the shipped Markdown renderer keeps visible faces across a folded opener',
   }
 });
 
+test('matching fences agree with imenu and outline motion after scrolling and edits', async () => {
+  const b = await page([
+    '---', 'summary: |', '  ```', '---',
+    '# First', '````js', '```', '# literal short', '~~~~', '# literal tilde', '````text', '# literal suffix',
+    '`````', '## Second ###', '~~~sh', '```', '# literal tick', '~~~', '# Third', '',
+  ].join('\n'));
+  for (const s of ['# literal short', '# literal tilde', '````text', '# literal suffix', '# literal tick'])
+    assert.equal(faceOf(s), 'markdown-code-block', s);
+  assert.equal(faceOf('`````'), 'markdown-fence');
+  assert.equal(faceOf('## Second', 3), 'markdown-heading-2');
+  assert.equal(faceOf('# Third', 2), 'markdown-heading-1');
+  const items = () => MK.imenuItems(b).map((x: Edwin) => x.name);
+  assert.deepEqual(items(), ['First', '  Second', 'Third']);
+  ev(`(goto-char ${posOf('# First') + 1})`);
+  await ed.type(']]'); assert.equal(line(), '## Second ###');
+  await ed.type(']]'); assert.equal(line(), '# Third');
+  const start = posOf('# literal short'), shown = () => ed.Ed.renderBuffer(b, { from: start, active: false, runs: true })[0];
+  assert.equal(shown().runs[0].cls, 'markdown-code-block');
+  ev('(markdown-reset-stats)');
+  const opener = posOf('````js');
+  ed.Ed.replaceText(b, opener, opener + 1, '');
+  assert.equal(faceOf('# literal short', 2), 'markdown-heading-1');
+  assert.equal(faceOf('# Third'), 'markdown-code-block', 'the formerly literal long tilde line now opens a fence');
+  assert.deepEqual(items(), ['First', 'literal short']);
+  assert.equal(stats()['fence-scans'], 0);
+});
+
 test('R10.5 font-lock is incremental: a keystroke in a 10,000-line page re-fontifies in 2 ms (median of 50) and lexes only the shown lines', async () => {
   const lines = [];
   for (let i = 0; i < 10000; i++) {
@@ -645,7 +733,7 @@ test('R10.5 font-lock is incremental: a keystroke in a 10,000-line page re-fonti
   }
   const b = await page(lines.join('\n') + '\n', 'big');
   assert.ok(b.rope.length > 500000);
-  // Fences open at lines 1, 98, 195... and close five lines later, so line 150 (Section 3) is outside one.
+  // The first fences close before Section 3. Farther down, headings sometimes replace an opener or closer.
   const r0 = b.rope, mid = r0.indexOf('item 5001'); assert.ok(mid > 0);
   const from = Ed_bol(b, mid - 2000), to = Ed_eol(b, mid + 2000) + 1;
   ev(`(goto-char ${mid + 1})`);
@@ -674,9 +762,15 @@ test('R10.5 font-lock is incremental: a keystroke in a 10,000-line page re-fonti
   assert.ok(st.lexed <= 50 * (to - from + 60), 'only the shown segment is lexed per keystroke, not the buffer');
   assert.ok(st.lexed < b.rope.length, 'fifty keystrokes lexed less than one pass over the buffer');
   await ed.keys('ESC');
-  // The fence index stays right after incremental updates: a heading after the edited fence lines is still a heading.
-  const full = MK.fenceIndex(b), fresh: number[] = []; for (let k = b.rope.indexOf('```'); k >= 0; k = b.rope.indexOf('```', k + 1)) { const ls = Ed_bol(b, k); if (/^\s*$/.test(b.rope.slice(ls, k)) && !fresh.includes(ls)) fresh.push(ls); }
-  assert.deepEqual(full, fresh.sort((x, y) => x - y));
+  // Check the incrementally updated index against a straight scan of this fixture's two delimiter
+  // forms. If a heading replaced the closer, the next ```js line is literal, not a new delimiter.
+  const fresh: number[] = [];
+  let start = 0, inside = false;
+  for (const text of b.text.split('\n')) {
+    if (text === '```' || (!inside && text === '```js')) { fresh.push(start); inside = !inside; }
+    start += text.length + 1;
+  }
+  assert.deepEqual(MK.fenceIndex(b), fresh);
   // An edit that opens a fence changes the context of the lines after it, from the changed line on.
   ev(`(goto-char ${b.rope.indexOf('# Section 3') + 1})`);
   await ed.type('O```'); await ed.keys('ESC');

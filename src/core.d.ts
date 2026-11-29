@@ -875,7 +875,6 @@ interface EdBuffer extends SchemeForeign {
   _cycle?: unknown;
   _gcycle?: unknown;
   _olx?: unknown;
-  _fences?: unknown;
   _mlx?: unknown;
   _dlx?: unknown;
   _mdf?: unknown;
@@ -2446,7 +2445,9 @@ declare var Stack: EdModuleExports;
 /* ai.ts, org.ts, markdown.ts, brain.ts */
 declare var EdAI: EdModuleExports;
 declare var Org: OrgApi;
-declare var Markdown: EdModuleExports;
+declare var Markdown: EdModuleExports & {
+  inFence(b: { rope: Rope; ver?: number; _mdf?: unknown; _mdfm?: unknown }, lineStart: number): boolean;
+};
 declare var Brain: BrainApi;
 /* ot.ts */
 declare var EdOT: EdOTApi;

@@ -110,6 +110,7 @@ const FACES: Record<string, DispFaceSpec> = {
   'markdown-heading-3': { fg: ['md-heading', 'org-l3', 'st'], w: 600 }, 'markdown-heading-4': { fg: ['md-heading', 'org-l4', 'dc'], w: 600 },
   'markdown-heading-5': { fg: ['md-heading', 'org-l4', 'dc'], w: 600 }, 'markdown-heading-6': { fg: ['md-heading', 'org-l4', 'dc'], w: 600 },
   'markdown-markup': { fg: ['md-markup', 'dim'] }, 'markdown-bold': { w: 700 }, 'markdown-italic': { i: 1 },
+  'markdown-bold-italic': { w: 700, i: 1 },
   'markdown-strike': { s: 1, fg: ['md-markup', 'dim'] },
   'markdown-code': { fg: ['md-code', 'st'], bg: ['md-code-bg', 'org-code-bg', TAG_BG] }, 'markdown-code-block': { fg: ['md-code', 'st'], bg: ['md-code-bg', 'org-code-bg', TAG_BG] },
   'markdown-fence': { fg: ['md-markup', 'dim'], bg: ['md-code-bg', 'org-code-bg', TAG_BG] },
