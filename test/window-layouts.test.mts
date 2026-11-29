@@ -35,8 +35,7 @@ test('the Evil and Emacs key families act on whole tabs, including reopen and or
   assert.equal(Ed.windowList().length, 2);
   await keys('g t');
   assert.equal(E.current, file);
-  await call('winner-undo');
-  assert.equal(Ed.windowList().length, 1, 'winner history belongs to the tab');
+  assert.throws(() => call('winner-undo'), /No earlier window configuration/, 'winner history belongs to the tab');
   await ex('tabmove 0');
   await keys('2 g t');
   assert.equal(E.sel, split, 'counted gt selects an absolute tab');

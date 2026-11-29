@@ -156,7 +156,7 @@ async function install(layout: Layout) {
   if (warnings.length) Ed.withFrame(frame, () => Ed.message(warnings.join('; ')));
 }
 
-CMD('layout-save', 'sSave layout as: ', 'NAME', 'Save the frame’s tabs, splits and file positions as NAME.', ([name]) => {
+CMD('layout-save', 'sSave layout as: ', 'NAME', 'Save the frame’s tabs, splits and file positions as NAME.', ([name]: SchemeValue[]) => {
   put(nameKey(name), capture());
   Ed.message(`Saved layout ${String(name).trim()}`);
   return false;
@@ -165,7 +165,7 @@ CMD('layout-restore', async () => {
   const choices = names();
   if (!choices.length) signal('user-error', 'No saved layouts');
   return [await Ed.readMini('Restore layout: ', '', () => choices, { kind: 'layout', require: true })];
-}, 'NAME', 'Restore a saved layout by name, replacing this frame’s tabs.', async ([name]) => {
+}, 'NAME', 'Restore a saved layout by name, replacing this frame’s tabs.', async ([name]: SchemeValue[]) => {
   const text = get(nameKey(name));
   if (text === null) return signal('user-error', `No layout named ${name}`);
   await install(decode(text));

@@ -117,23 +117,23 @@ function number(x: SchemeValue, what: string, min: number, max: number) {
 const absent = (x: SchemeValue) => L.absent(x) || x === '';
 const tabNumber = (x: SchemeValue) => number(x, 'Tab number', 1, frame().tabs.length) - 1;
 const count = (x: SchemeValue) => absent(x) ? 1 : number(x, 'Count', -Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
-CMD('tab-new', '', '&optional FILE', 'Open an empty tab, or visit FILE in a new tab.', ([file]) => {
+CMD('tab-new', '', '&optional FILE', 'Open an empty tab, or visit FILE in a new tab.', ([file]: SchemeValue[]) => {
   makeTab(useProjects() ? null : undefined);
   return absent(file) ? false : Ed.visit(String(file));
 });
-CMD('tab-close', '', '&optional NUMBER', 'Close tab NUMBER (default: current), keeping its buffers open.', ([n]) => { close(absent(n) ? frame().tabIndex : tabNumber(n)); return false; });
-CMD('tab-next', 'p', '&optional COUNT', 'Switch to the next tab, wrapping at the end.', ([n]) => { step(count(n)); return false; });
-CMD('tab-previous', '<c>', '&optional COUNT', 'Switch to the previous tab, wrapping at the start.', ([n]) => { step(-count(n)); return false; });
-CMD('evil-tab-next', '<c>', '&optional NUMBER', 'Switch to the next tab, or to tab NUMBER (gt).', ([n]) => { if (absent(n)) step(1); else select(tabNumber(n)); return false; });
+CMD('tab-close', '', '&optional NUMBER', 'Close tab NUMBER (default: current), keeping its buffers open.', ([n]: SchemeValue[]) => { close(absent(n) ? frame().tabIndex : tabNumber(n)); return false; });
+CMD('tab-next', 'p', '&optional COUNT', 'Switch to the next tab, wrapping at the end.', ([n]: SchemeValue[]) => { step(count(n)); return false; });
+CMD('tab-previous', '<c>', '&optional COUNT', 'Switch to the previous tab, wrapping at the start.', ([n]: SchemeValue[]) => { step(-count(n)); return false; });
+CMD('evil-tab-next', '<c>', '&optional NUMBER', 'Switch to the next tab, or to tab NUMBER (gt).', ([n]: SchemeValue[]) => { if (absent(n)) step(1); else select(tabNumber(n)); return false; });
 CMD('tab-first', '', '', 'Switch to the first tab.', () => { select(0); return false; });
 CMD('tab-last', '', '', 'Switch to the last tab.', () => { select(frame().tabs.length - 1); return false; });
-CMD('tab-select', 'nSelect tab number: ', 'NUMBER', 'Switch to tab NUMBER, starting at 1.', ([n]) => { select(tabNumber(n)); return false; });
-CMD('tab-move', 'nMove tab to position: ', 'NUMBER', 'Move the current tab to position NUMBER, starting at 1.', ([n]) => { move(tabNumber(n)); return false; });
-CMD('evil-tab-move', '', '&optional NUMBER', 'Move this tab after tab NUMBER (0: first; default: last).', ([n]) => {
+CMD('tab-select', 'nSelect tab number: ', 'NUMBER', 'Switch to tab NUMBER, starting at 1.', ([n]: SchemeValue[]) => { select(tabNumber(n)); return false; });
+CMD('tab-move', 'nMove tab to position: ', 'NUMBER', 'Move the current tab to position NUMBER, starting at 1.', ([n]: SchemeValue[]) => { move(tabNumber(n)); return false; });
+CMD('evil-tab-move', '', '&optional NUMBER', 'Move this tab after tab NUMBER (0: first; default: last).', ([n]: SchemeValue[]) => {
   const f = frame(), z = absent(n) ? f.tabs.length : number(n, 'Tab number', 0, f.tabs.length);
   move(z > f.tabIndex ? z - 1 : z); return false;
 });
-CMD('tab-rename', 'sRename tab (empty for default): ', 'NAME', 'Name the current tab NAME; empty restores its default name.', ([n]) => { frame().tab.name = String(n).trim() || undefined; Ed.scheduleRender(); return false; });
+CMD('tab-rename', 'sRename tab (empty for default): ', 'NAME', 'Name the current tab NAME; empty restores its default name.', ([n]: SchemeValue[]) => { frame().tab.name = String(n).trim() || undefined; Ed.scheduleRender(); return false; });
 CMD('tab-undo', '', '', 'Reopen the most recently closed tab.', () => { reopen(); return false; });
 
 function click(tab: EdTab, button: number) {
