@@ -7,6 +7,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { EDWIN, LAUNCH, EditClient, edwindEnv, makeDir, nodeFlags, readPrimitiveRegistry, startEdwind, stopEdwind, transport } from './edit-client.mts';
+import { BIG } from '../server/files.mts';
 import type { EdwindChild, Msg, TestDir } from './edit-client.mts';
 import { createHost, loadEdwin, memoryStorage } from './headless.mts';
 import { assertOrdinaryFrameInput } from './frame-input.mts';
@@ -43,7 +44,7 @@ function checkRegistrySources(registry: ReturnType<typeof readPrimitiveRegistry>
 }
 
 // An observer in the fixture daemon, not a replacement filesystem: all observed calls go to Node unchanged.
-// This distinguishes a stat from an open even as root, and lets the FIFO writer wait for the reader.
+// This distinguishes a stat from an open even as root.
 function observe(dir: TestDir, files: string[]) {
   const preload = path.join(dir.root, 'observe.cjs'), trace = path.join(dir.root, 'access.jsonl');
   fs.writeFileSync(trace, '');
@@ -145,9 +146,13 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     }
   });
 
-  await t.test('/dev/null opens empty; directory reads retain their path and errno; symlink loops are visible', async () => {
-    const dev = await client.open('/dev/null');
-    assert.equal(dev.text, ''); assert.equal(dev.meta?.readOnly, 'outside the writable paths');
+  await t.test('device opens are refused; directory reads retain their path and errno; symlink loops are visible', async () => {
+    if (process.platform !== 'win32') {
+      const dev = await client.open('/dev/null');
+      assert.equal(dev.text, null);
+      assert.equal(dev.error?.code, 'refused_path');
+      assert.match(dev.error?.msg, /not a regular file/);
+    }
     const directory = await client.open(config);
     assert.equal(directory.error?.code, 'refused_path'); assert.equal(directory.error?.msg, `${config}: EISDIR`);
     const loop = path.join(config, 'self-link'); fs.symlinkSync('self-link', loop);
@@ -168,7 +173,7 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     assert.ok(probe.ops(metadata).includes('statSync'));
     assert.ok(probe.ops(metadata).every(op => op === 'statSync'));
     fs.writeFileSync(watched, 'unchanged'); assert.equal((await client.open(watched)).text, 'unchanged');
-    assert.ok(probe.ops(watched).includes('readFileSync'), 'observer saw the initial content read');
+    assert.ok(probe.ops(watched).includes('openSync'), 'observer saw the initial content open');
     probe.clear();
     fs.chmodSync(watched, 0);  // queues an fs.watch check, without changing ino, size or mtime
     await probe.until(watched, 'statSync');
@@ -202,15 +207,30 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     } finally { sync.shutdown(); }
   });
 
-  await t.test('FIFO open waits for a writer and reads its bytes as text', async () => {
+  await t.test('FIFO open is refused without opening or waiting for a writer', { skip: process.platform === 'win32' }, async () => {
     execFileSync('mkfifo', [fifo]);
-    // Do not open the writer in this test thread: a refused read must fail, not wedge the suite.
-    const [opened] = await Promise.all([client.open(fifo), (async () => {
-      await probe.until(fifo, 'readFileSync');
-      await runNode(['-e', "require('node:fs').writeFileSync(process.argv[1], 'from FIFO\\n')", fifo]);
-    })()]);
-    assert.equal(opened.error, null); assert.equal(opened.text, 'from FIFO\n');
-    assert.equal((await client.call('kill-buffer', [fifo])).value, true);
+    const opened = await client.open(fifo);
+    assert.equal(opened.text, null);
+    assert.equal(opened.error?.code, 'refused_path');
+    assert.match(opened.error?.msg, /not a regular file/);
+    assert.ok(!probe.ops(fifo).includes('openSync'));
+    assert.equal((await client.call('status')).t, 'result');
+  });
+
+  await t.test('ordinary open and revert both refuse a file over the read cap', async () => {
+    const oversized = path.join(config, 'oversized'), backed = path.join(config, 'grew');
+    fs.writeFileSync(oversized, ''); fs.truncateSync(oversized, BIG + 1);
+    const opened = await client.open(oversized);
+    assert.equal(opened.text, null);
+    assert.equal(opened.error?.code, 'refused_path');
+    assert.match(opened.error?.msg, /32 MiB read limit/);
+    fs.writeFileSync(backed, 'original');
+    assert.equal((await client.open(backed)).text, 'original');
+    fs.truncateSync(backed, BIG + 1);
+    const reverted = await client.request({ t: 'revert', buf: backed });
+    assert.equal(reverted.code, 'refused_path');
+    assert.match(reverted.msg, /32 MiB read limit/);
+    assert.equal((await client.open(backed)).text, 'original');
   });
 
   await t.test('live primitives and --primitives agree on the shipped registry and its source locations', async () => {

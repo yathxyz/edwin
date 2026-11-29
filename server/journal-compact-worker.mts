@@ -79,6 +79,7 @@ async function* compactLines(job: CompactPrefix, header: JournalHeader, result: 
     } else if (line.t === 'b') {
       if (line.ver !== ++last) throw new Error('non-contiguous journal compaction prefix');
       if (last > base) { yield raw + '\n'; result.lines++; }
+      if (line.mixedEol) fileState = line.mixedEol;
     } else if (line.t === 'a') anchors = line;
     else if (line.t === 'file-format') fileState = line.state;
     // A rename before the captured byte offset is already reflected in the new header.

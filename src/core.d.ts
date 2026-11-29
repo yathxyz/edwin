@@ -1735,6 +1735,7 @@ interface EdSyncApi {
   spinning: number;
   start(opts?: { transport?: () => EdTransport; device?: string; cid?: string }): void;
   open(id: string, opts?: { create?: boolean; boundedBytes?: number }): Promise<EdBuffer | null>;
+  visit(id: string, display?: boolean): EdBuffer | Promise<EdBuffer | false>;
   close(id: string): unknown;
   shutdown(): void;
   call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown }): Promise<EdServerReply>;
@@ -1783,6 +1784,7 @@ interface EdHostPage {
    set on a link that leads to a directory. mtime is in milliseconds, mode the permission bits. */
 interface EdFileEntry { kind: 'dir' | 'file' | 'link' | 'other'; size: number; mtime: number; mode: number; target?: string; dir?: boolean }
 interface EdRemoteEntry extends EdFileEntry { name: string }
+interface EdDiredDeletion { deleted: boolean; identity: string }
 interface EdRemoteHit { name: string; line: number; col: number; text: string }
 interface EdRemoteFiles {
   isPath(path: string | null): path is `/ssh:${string}`;
@@ -1791,35 +1793,38 @@ interface EdRemoteFiles {
   openForLayout?(path: string, maxBytes: number): Promise<{ buffer: EdBuffer | null; bytes: number }>;
   save(b: EdBuffer, path: string): Promise<boolean>;
   revert(b: EdBuffer, coding?: EdFileCoding): Promise<boolean>;
+  sameFile(a: string, b: string): Promise<boolean>;
   exists(path: string): Promise<boolean>;
   verify(b: EdBuffer): Promise<boolean>;
   insertFile(b: EdBuffer, path: string): Promise<number>;
   writeRegion(path: string, b: EdBuffer, from: number, to: number): Promise<boolean>;
-  list(dir: string | null, background?: boolean, register?: (cancel: () => void) => void): Promise<{ dir: string; home: string; entries: EdRemoteEntry[]; truncated: boolean }>;
+  list(dir: string | null, background?: boolean, register?: (cancel: () => void) => void): Promise<{ dir: string; home: string; entries: EdRemoteEntry[]; truncated: boolean; identity: string }>;
   projectFiles(dir: string, register?: (cancel: () => void) => void): Promise<string[]>;
   preview(path: string, register?: (cancel: () => void) => void): Promise<string | null>;
   resolve(path: string): Promise<{ dir: boolean; name: string }>;
   remove(path: string, recursive: boolean): Promise<boolean>;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdDiredDeletion>;
   rename(src: string, dst: string): Promise<unknown>;
   copy(src: string, dst: string): Promise<unknown>;
   mkdir(path: string): Promise<unknown>;
   grep(dir: string, pattern: string): Promise<EdRemoteHit[]>;
 }
-/* A host's directories, on absolute paths: what a name is (null: nothing there), the names in a directory, and
-   the changes, which throw the system's message. rename replaces a destination that exists; copy takes a
-   directory with everything in it, keeps links as links and overwrites nothing; rmdir takes an empty directory
-   unless RECURSIVE. */
+/* A host's directories, on absolute paths. list supplies the directory's identity and revision; removeAt
+   refuses a stale listing and returns the resulting identity, with deleted false for a nonempty directory. */
 interface EdHostTree {
+  windows?: boolean;
   entry(path: string): EdFileEntry | null;
   names(dir: string): string[];
+  list(dir: string): { names: string[]; identity: string | null };
   rename(src: string, dst: string): void;
   copy(src: string, dst: string): void;
-  rmdir(path: string, recursive: boolean): void;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean): EdDiredDeletion;
   mkdir(path: string): void;
 }
+interface EdReadCoding { coding: EdFileCoding; revision: string }
 interface EdHostFiles {
   read(name: string): string | null;
-  readDisk?(name: string, coding?: EdFileCoding): EdDecodedFile | null;
+  readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
   /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
   readRegularDisk?(name: string, maxBytes: number): (EdDecodedFile & { bytes: number }) | null;
@@ -1830,6 +1835,7 @@ interface EdHostFiles {
   resolve(name: string): string;
   label(path: string): string;
   truename(name: string): string;
+  sameFile?(a: string, b: string): boolean;
   exists(name: string): boolean;
   readonly cwd: string;
   /* directories, for dired (src/dired.ts); absent where the files are not a tree */
@@ -2303,6 +2309,7 @@ interface EdNatives {
   now(): number;
   readFile(path: string): string | null;
   readFileBytes(path: string): Uint8Array | null;
+  readFileBytes(path: string, revision: true): [Uint8Array, string] | null;
   readRegularFileBytes(path: string, maxBytes: number): Uint8Array | null;
   previewFile(path: string, receive: (bytes: Uint8Array | null) => void): void;
   decodeUtf8(bytes: Uint8Array): string | null;
@@ -2311,17 +2318,18 @@ interface EdNatives {
   writeFile(path: string, text: string | Uint8Array): void;
   appendFile(path: string, text: string): void;
   stat(path: string): { dir: boolean; size: number; mtime: number; mode: number } | null;
+  sameFile(a: string, b: string): boolean;
   realpath(path: string): string | null;
   readDir(path: string): [name: string, dir: boolean][];
   remove(path: string): void;
   /* private (0700) unless MODE is given, which the umask narrows */
   mkdirs(path: string, mode?: number): void;
-  /* dired: a name with a final link not followed (null: nothing there); rename replaces a destination that
-     exists, copyTree makes every name new, removeDir takes an empty directory unless RECURSIVE */
+  /* Dired: a name with a final link not followed (null: nothing there), and descriptor-relative deletion. */
   lstat(path: string): EdFileEntry | null;
   rename(src: string, dst: string): void;
   copyTree(src: string, dst: string): void;
-  removeDir(path: string, recursive: boolean): void;
+  treeList(dir: string): { names: string[]; identity: string | null };
+  treeRemove(dir: string, identity: string, name: string, recursive: boolean): EdDiredDeletion;
   readStdin(): { text: string; invalidUtf8: boolean };
   programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number): number;
   programPoll(id: number, rawStdout?: boolean): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status']; stdoutBytes: number }) | null;

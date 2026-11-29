@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { MAX_LINE, ProtoError } from './proto.mts';
-import { PathError, canonicalFilePath, decodePathName, directoryNames, home, realPath, under, underConfigured } from './paths.mts';
+import { PathError, canonicalFilePath, checkPathName, decodePathName, directoryNames, home, pathToId, realPath, under, underConfigured } from './paths.mts';
 import { REFUSED_DST, lexicalPath, osMessage, realEntry } from './buffers.mts';
 import { FileError, fsyncDir, readRegularText } from './files.mts';
 import { checkProtected } from './agent-files.mts';
@@ -15,6 +15,39 @@ import type { Authority } from './paths.mts';
 /* The most entries one fs-list returns; a longer directory comes back cut, with truncated set. */
 export const MAX_ENTRIES = 10000;
 const PREVIEW_BYTES = 64 * 1024;
+// The daemon's Node filesystem API has no openat; Linux exposes open directory handles as paths.
+const anchoredDirectories = process.platform === 'linux' && fs.existsSync('/proc/self/fd');
+const directoryFlags = fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+const anchorOf = (fd: number) => `/proc/self/fd/${fd}`;
+const directoryId = (st: fs.BigIntStats) => `${st.dev}:${st.ino}`;
+const directoryStamp = (fd: number) => {
+  const st = fs.fstatSync(fd, { bigint: true });
+  return `${directoryId(st)}:${st.ctimeNs}`;
+};
+const staleListing = () => new ProtoError('refused_path', 'Listed directory changed; refresh Dired before deleting');
+
+/* Descend only through verified directory handles. Raw descendant names must remain raw: a recursive
+   delete can contain names a client could not address individually. */
+async function removeAt(target: string | Buffer, st: fs.BigIntStats, recursive: boolean): Promise<boolean> {
+  if (!st.isDirectory()) { await fs.promises.unlink(target); return true; }
+  if (recursive) {
+    const fd = fs.openSync(target, directoryFlags);
+    try {
+      if (directoryId(fs.fstatSync(fd, { bigint: true })) !== directoryId(st)) throw staleListing();
+      const child = anchorOf(fd);
+      for (const item of await fs.promises.readdir(child, { encoding: 'buffer' })) {
+        const p = Buffer.concat([Buffer.from(child + '/'), item]);
+        await removeAt(p, await fs.promises.lstat(p, { bigint: true }), true);
+      }
+      if (directoryId(await fs.promises.lstat(target, { bigint: true })) !== directoryId(st)) throw staleListing();
+      await fs.promises.rmdir(target);
+    } finally { fs.closeSync(fd); }
+  } else {
+    try { await fs.promises.rmdir(target); }
+    catch (e) { if (e.code === 'ENOTEMPTY' || e.code === 'EEXIST') return false; throw e; }
+  }
+  return true;
+}
 
 /* One name of a directory. kind is the entry's own (a symlink is 'link', with its target as written and dir set
    when it leads to a directory); mode is the permission bits; mtime is in milliseconds. */
@@ -56,24 +89,34 @@ export class Fs {
 
   /* fs-list [{dir}]: the entries of DIR (the notes directory when absent), unsorted. DIR is resolved, so a
      symlink to a directory lists what it leads to and dir names where that is. */
-  list(dir: unknown): { dir: string; home: string; entries: FsEntry[]; truncated?: true; skippedNames?: number } {
+  list(dir: unknown): { dir: string; home: string; entries: FsEntry[]; identity?: string; truncated?: true; skippedNames?: number } {
     const auth = this.auth;
     let real: string;
     try { real = canonicalFilePath(dir === undefined || dir === null ? auth.notesDir : lexicalPath(auth, dir)); } catch (e) { throw bad(e); }
     if (auth.inRefused(real)) throw new ProtoError('refused_path', `${real}: refused`);
-    let names: (Buffer | string)[];
-    try { names = directoryNames(real); } catch (e) { throw bad(e); }
-    const r: ReturnType<Fs['list']> = { dir: real, home: home(), entries: [] };
-    if (names.length > MAX_ENTRIES) { names.length = MAX_ENTRIES; r.truncated = true; }
-    let skippedNames = 0;
-    for (const raw of names) {
-      const name = decodePathName(raw);
-      if (name === null) { skippedNames++; continue; }
-      try { const e = entryOf(path.join(real, name), name); if (e) r.entries.push(e); }
-      catch (e) { if (!(e instanceof PathError)) throw e; skippedNames++; }
-    }
-    if (skippedNames) r.skippedNames = skippedNames;
-    return r;
+    const r: ReturnType<Fs['list']> = { dir: pathToId(real), home: pathToId(home()), entries: [] };
+    let fd: number | undefined;
+    try {
+      let source = real;
+      if (anchoredDirectories) {
+        fd = fs.openSync(real, directoryFlags);
+        source = anchorOf(fd);
+        if (canonicalFilePath(source) !== real) throw staleListing();
+        r.identity = directoryStamp(fd);
+      }
+      const names = directoryNames(source);
+      if (names.length > MAX_ENTRIES) { names.length = MAX_ENTRIES; r.truncated = true; }
+      let skippedNames = 0;
+      for (const raw of names) {
+        const name = decodePathName(raw);
+        if (name === null) { skippedNames++; continue; }
+        try { const e = entryOf(path.join(source, name), name); if (e) r.entries.push(e); }
+        catch (e) { if (!(e instanceof PathError)) throw e; skippedNames++; }
+      }
+      if (skippedNames) r.skippedNames = skippedNames;
+      return r;
+    } catch (e) { throw bad(e); }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
   }
 
   /* fs-stat [{path}]: what PATH names. path is its real place, the last component left as written; entry is
@@ -152,6 +195,32 @@ export class Fs {
     return { deleted: true, path: real };
   }
 
+  /* Dired gives the spelling and the identity its listing showed, and a single name in that directory.
+     Never reopen the operand by its original path after verifying the directory and its authority. */
+  async deleteListed(d: unknown, identity: unknown, name: unknown, recursive: boolean): Promise<{ deleted: boolean; path: string; identity: string; nonEmpty?: true }> {
+    if (!anchoredDirectories) throw new ProtoError('refused_path', 'This filesystem backend cannot safely delete from a listing');
+    if (typeof identity !== 'string' || !identity || typeof name !== 'string' || !name || name === '.' || name === '..' ||
+        name.includes('\0') || path.basename(name) !== name) throw new ProtoError('bad_request', 'Expected a listed directory identity and one entry name');
+    const dir = lexicalPath(this.auth, d);
+    let fd: number;
+    try { fd = fs.openSync(dir, directoryFlags); }
+    catch (e) { throw e.code === 'ENOENT' || e.code === 'ENOTDIR' || e.code === 'ELOOP' ? staleListing() : bad(e); }
+    try {
+      const anchor = anchorOf(fd);
+      const realDir = canonicalFilePath(anchor);
+      if (realDir !== dir || directoryStamp(fd) !== identity) throw staleListing();
+      checkPathName(name);
+      const real = path.join(realDir, name);
+      checkOperand(this.auth, real);
+      const entry = path.join(anchor, name), st = fs.lstatSync(entry, { bigint: true });
+      if (!await removeAt(entry, st, recursive)) return { deleted: false, path: real, identity, nonEmpty: true };
+      try { fs.fsyncSync(fd); } catch { /* some filesystems cannot sync directories */ }
+      this.server.log.info('fs-delete', { path: real, dir: st.isDirectory(), recursive: st.isDirectory() && recursive });
+      return { deleted: true, path: real, identity: directoryStamp(fd) };
+    } catch (e) { throw bad(e); }
+    finally { fs.closeSync(fd); }
+  }
+
   /* fs-copy [{src, dst}]: copy a file, a symlink (as a link) or a whole directory. A DST that is a directory
      takes the copy under the source's name; a DST that exists is never overwritten. */
   async copy(src: unknown, dst: unknown): Promise<{ ok: true; src: string; dst: string; dir: boolean }> {
@@ -206,7 +275,9 @@ export class Fs {
     D('fs-stat', a => this.stat(a.path));
     D('fs-preview', a => this.preview(a.path));
     D('fs-diff-text', a => this.diffText(a.path));
-    D('fs-delete', a => this.delete(a.path, a.recursive === true));
+    D('fs-delete', a => a.dir !== undefined || a.identity !== undefined || a.name !== undefined
+      ? this.deleteListed(a.dir, a.identity, a.name, a.recursive === true)
+      : this.delete(a.path, a.recursive === true));
     D('fs-copy', a => this.copy(a.src, a.dst));
     D('fs-mkdir', a => this.mkdir(a.path));
   }

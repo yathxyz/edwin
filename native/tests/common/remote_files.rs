@@ -101,6 +101,47 @@ fn ssh_file_formats_survive_an_actual_write_without_text_changes() {
 }
 
 #[test]
+fn ssh_named_write_copies_encoded_bytes_and_saves_a_symlink_alias() {
+    let f = Fixture::new("ssh-named-write");
+    let disk = f.file("original.txt");
+    fs::write(&disk, b"caf\xe9\r\n").unwrap();
+    std::os::unix::fs::symlink("original.txt", f.file("alias.txt")).unwrap();
+    let original = f.name("fake", "original.txt");
+    let mut t = f.start(&[&original]);
+    t.ready().wait_for(0, "café".as_bytes());
+    t.keys("Ax").esc();
+    ex(&mut t, &format!("w {}", f.name("fake", "alias.txt")), "Wrote");
+    assert!(fs::symlink_metadata(f.file("alias.txt")).unwrap().is_symlink());
+    assert_eq!(fs::read(&disk).unwrap(), b"caf\xe9x\r\n");
+    assert_eq!(fs::read(f.file("original.txt~")).unwrap(), b"caf\xe9\r\n");
+    ex(&mut t, &format!("w {}", f.name("fake", "copy.txt")), "Wrote");
+    assert_eq!(fs::read(f.file("copy.txt")).unwrap(), b"caf\xe9x\r\n");
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
+#[test]
+fn ssh_plain_revert_reuses_only_the_unchanged_read_override() {
+    let f = Fixture::new("ssh-read-coding");
+    let disk = f.file("coding.txt");
+    fs::write(&disk, b"A\0B\0").unwrap();
+    let mut t = f.start(&[&f.name("fake", "coding.txt")]);
+    t.resize(132, 24);
+    t.ready().wait_for(0, b"Binary file opened read-only");
+    let from = t.out.len();
+    t.keys("\x1bxrevert-buffer-with-coding-system\r").wait_for(from, b"Coding system:");
+    t.keys("utf-16le\r").wait_for(from, b"Reloaded");
+    ex(&mut t, "(set-buffer-file-coding-system 'latin-1)", "#f");
+    let from = t.out.len();
+    t.keys("\x1bxrevert-buffer\r").wait_for(from, b"Reloaded");
+    ex(&mut t, &format!("w {}", f.name("fake", "copy.txt")), "Wrote");
+    assert_eq!(fs::read(f.file("copy.txt")).unwrap(), b"A\0B\0");
+    fs::write(&disk, b"changed on disk").unwrap();
+    let from = t.out.len();
+    t.keys("\x1bxrevert-buffer\r").wait_for(from, b"changed on disk");
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
+#[test]
 fn ssh_dired_visits_and_saves_a_non_utf8_name() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
@@ -383,7 +424,11 @@ fn ssh_large_text_round_trips_without_changing_bom_or_line_endings() {
     fs::write(&disk, &before).unwrap();
     let mut t = f.start(&[&f.name("fake", "large.txt")]);
     t.ready().wait_for(0, b"first");
-    t.keys("A edit").esc();
+    let from = t.out.len();
+    t.keys("A edit").wait_for(from, b"-- INSERT --");
+    let from = t.out.len();
+    // Wait for Normal mode. If ESC is still buffered, the ':' is M-: (Eval), not Ex.
+    t.esc().wait_for(from, b"\x1b[2 q");
     let from = t.out.len();
     t.send_raw(b":w\r");
     t.wait_for(from, b"preparing SSH upload");

@@ -100,8 +100,8 @@ Choices E1 made where the spec left one open, and where it had to deviate:
   saving if modified; exit 1) until frames exist (E3); a kill of the buffer also ends it with 1.
 - **`name:` ids** attach to Edwin's own buffers; the server's special ones (`*Messages*`, `*scratch*` and the
   like) open read-only with the reason `server special buffer`. Files outside the writable paths open
-  read-only with the reason `outside the writable paths` (R14.9); files over 32 MiB and binary files open
-  read-only and unjournaled. Files decode UTF-8 or UTF-16 with BOM, then unmarked UTF-8 or Latin-1. `snap`
+  read-only with the reason `outside the writable paths` (R14.9); binary files open read-only and unjournaled.
+  Non-regular files and files over 32 MiB are refused. Files decode UTF-8 or UTF-16 with BOM, then unmarked UTF-8 or Latin-1. `snap`
   and `meta` carry `fileFormat: {encoding, bom, eol, binary}`. A `revert` can take `coding` to reinterpret
   the original bytes; `set-file-coding` takes `coding` and changes the next save without writing. The
   welcome advertises `fileCoding`; `not_text` is reserved for malformed UTF-8 protocol frames. The Node
@@ -416,8 +416,8 @@ Choices E3 made where the spec left one open, and where it had to deviate:
 - **Notes and files open as pages (decided 2026-10-15, reversing the spec's NG5/D6 as the default opener).** With
   frames on, `noteOpen` (the navigator, tasks, the journal, note ghosts) and `ghostOpen` (file ghosts of this host)
   open an Edwin page card on the file. edwind decides through the server command `visit-id`: the id it would visit
-  the file under, or a refusal (the refusal list, missing, not a regular file), or read-only (outside the
-  writable paths, over 32 MiB, binary). A refusal, a read-only answer, a ghost of another host and an edwind that is down keep the Emacs
+  the file under, or a refusal (the refusal list, missing, not regular, over 32 MiB), or read-only (outside the
+  writable paths, binary). A refusal, a read-only answer, a ghost of another host and an edwind that is down keep the Emacs
   card; `open_in_emacs` and the Emacs button still make Emacs cards. A page with a file has an `fsIdent`, so the
   fs perspective shows it under its directory and a drag moves its file.
 - **`rename-file` (R4.49, R6.1, R8.1, §7 moved)** is a server command, `[{src, dst}]` as POST /api/mv sends it;
