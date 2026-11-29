@@ -88,44 +88,18 @@ function textPreview(name: string, text: string, mode?: string): Preview {
 }
 
 function previewWindow(frame: EdFrameState, origin: EdWindow) {
-  const windows = Ed.windowList();
-  const other = windows.find(w => w !== origin && !w.dedicated);
-  const viewport = (w: EdWindow) => ({ start: w.start, _hs: w._hs });
-  const originalViews = windows.map(w => [w, viewport(w)] as const);
-  let target: EdWindow | null = null;
-  let saved: { buffer: EdBuffer; pt: number; start: number; _hs: number | undefined } | null = null;
-  // Use the ordinary window machinery but don't put an ephemeral split in winner history.
-  function transient<T>(change: () => T): T {
-    const { winHistory, winFuture } = frame;
-    frame.winHistory = [];
-    try { return change(); } finally { frame.winHistory = winHistory; frame.winFuture = winFuture; }
-  }
+  const originalViews = Ed.windowList().map(w => [w, { start: w.start, _hs: w._hs }] as const);
+  const view = new Ed.Window(origin.buffer);
   function clear() {
-    if (!target) return;
-    if (Ed.windowList().includes(target)) {
-      if (saved) Object.assign(target, saved);
-      else transient(() => Ed.deleteWindow(target!));
-    }
-    target = null;
-    saved = null;
+    if (frame.preview !== view) return;
+    Ed.setWindowPreview(null);
+    for (const [w, saved] of originalViews) Object.assign(w, saved);
   }
   return {
     clear,
     show({ buffer, point, start }: Preview) {
-      if (!target) {
-        target = other && Ed.windowList().includes(other) ? other : transient(() => Ed.splitWindow(origin, 'right'));
-        if (target === other) saved = { buffer: target.buffer, pt: target.pt, ...viewport(target) };
-      }
-      // setWindowBuffer would touch MRU order, previous buffers and the old buffer's lastStart.
-      // Point in this unselected window is independent of the displayed buffer's point.
-      target.buffer = buffer;
-      target.pt = point;
-      target.start = start;
-      target._hs = 0;
-    },
-    close() {
-      clear();
-      for (const [w, view] of originalViews) Object.assign(w, view);
+      view.buffer = buffer; view.pt = point; view.start = start; view._hs = 0;
+      Ed.setWindowPreview(view);
     },
   };
 }
@@ -163,11 +137,10 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
         }
         const open = canonical.get(real);
         if (open) return live(open);
-        // Don't try to read a named pipe or special device just because it was highlighted.
-        if (files.tree && files.tree.entry(real)?.kind !== 'file') return null;
+        return files.preview(name).then(text => current() && text !== null ? textPreview(label, text) : null);
       }
       const text = Ed.Store.get(name);
-      if (text === null && !files && Ed.sync?.started) {
+      if (text === null && Ed.sync?.started) {
         return Ed.sync.call({ cmd: 'fs-preview', args: [{ path: name }] }).then(({ value }) => {
           const body = value && typeof value === 'object' && 'text' in value ? value.text : null;
           return current() && typeof body === 'string' ? textPreview(label, body) : null;
@@ -289,7 +262,7 @@ L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), projec
       return KIND_LABEL[pick.kind] + (why ? '  ' + why : '');
     },
     onChange, onSelect,
-    onExit: () => { clearTimeout(searchTimer); Ed.withFrame(frame, preview.close); },
+    onExit: () => { clearTimeout(searchTimer); Ed.withFrame(frame, preview.clear); },
   };
   const answer = Ed.readMini('Palette (b:/r:/f:/c:/n:/t:) ', '', complete, opts);
   if (brain && active()) void brain.search().then(rows => {

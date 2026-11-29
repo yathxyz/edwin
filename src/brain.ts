@@ -1045,9 +1045,14 @@ globalThis.EdBrainPicker = {
     if (typeof src === 'string') {
       const open = E.buffers.find(b => b.file === src || b.id === src);
       if (open) return open.text;
-      const result = attached() ? (await legacyReply('fs-preview', { path: src })).value : null;
-      const text = attached() ? (isObj(result) && typeof result.text === 'string' ? result.text : null) : Ed.Store.get(src);
-      if (text !== null) return text;
+      if (attached()) {
+        const result = (await legacyReply('fs-preview', { path: src })).value;
+        if (isObj(result) && typeof result.text === 'string') return result.text;
+      } else {
+        const files = Ed.host.files;
+        const text = files ? await files.preview(src) : Ed.Store.get(src);
+        if (text !== null) return text;
+      }
     }
     return n.body ?? oneLine(n.title);
   },

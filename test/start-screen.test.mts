@@ -26,6 +26,7 @@ Object.assign(host, {
   files: {
     cwd: '/w', resolve: absolute, label, truename: absolute,
     read: (name: string) => disk.get(absolute(name)) ?? null,
+    preview: async (name: string) => disk.get(absolute(name)) ?? null,
     write: (name: string, text: string) => disk.set(absolute(name), text),
     remove: (name: string) => disk.delete(absolute(name)),
     list: () => { ++scans; return [...disk.keys()].map(label).sort(); },

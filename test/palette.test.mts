@@ -96,9 +96,9 @@ test('buffer preview reuses another window without moving point, MRU, or window 
   await type('b:unsaved');
   assert.equal(E.sel, original);
   assert.equal(E.root, root);
-  assert.equal(w.buffer, live);
-  assert.match(w.buffer.text, /^live unsaved content/);
-  assert.equal(w.pt, 5);
+  assert.equal(w.buffer, oldBuffer, 'preview does not repurpose the real window object');
+  assert.equal(other().buffer, live);
+  assert.equal(other().pt, 5);
   assert.deepEqual(E.buffers, order);
   await keys('C-g');
   assert.equal(E.root, root);
@@ -192,6 +192,16 @@ test('a model frame draws the detached preview beside the selected window', asyn
     Ed.render();
     assert.match(screen, /origin side text.*rendered preview body/);
     assert.match(screen, /Project file/);
+    const real = frame.sel, before = E.winHistory.slice();
+    const previewRect = frame.lastModel.windows.find((w: Edwin) => !w.selected);
+    assert.ok(previewRect, 'the preview is drawn despite not being a real window');
+    assert.equal(Ed.display.posAt(frame, previewRect.x, previewRect.y), null);
+    await keys('C-x o');
+    assert.equal(frame.sel, real, 'other-window cannot select the preview');
+    await keys('C-x 0');
+    assert.match(Ed.getBuffer('*Messages*').text, /Attempt to delete the sole window/);
+    assert.deepEqual(Ed.windowList(), [real]);
+    assert.deepEqual(E.winHistory, before, 'the preview never enters layout history');
     await keys('C-g');
     Ed.render();
     assert.doesNotMatch(screen, /rendered preview body/);
@@ -208,6 +218,7 @@ test('a configured native project can be outside the host working directory', as
     cwd: '/cwd', resolve, truename: resolve, exists: (p: string) => resolve(p) === path,
     label: (p: string) => p.startsWith('/cwd/') ? p.slice(5) : p,
     list: () => ['outside.txt'], read: (p: string) => resolve(p) === path ? 'native contents' : null,
+    preview: async (p: string) => resolve(p) === path ? 'native contents' : null,
     tree: {
       names: (p: string) => [...(table.get(p) ?? [])],
       entry: (p: string) => table.has(p) ? { kind: 'dir' } : p === path ? { kind: 'file' } : null,

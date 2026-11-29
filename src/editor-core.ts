@@ -191,6 +191,33 @@ for (const [k, f] of [['root', 'wroot'], ['sel', 'sel'], ['winHistory', 'winHist
 Object.defineProperty(E, 'win', { get() { return E.sel ? E.sel.buffer : null; }, set(b) { if (E.sel) E.sel.buffer = b; } });
 function leaves(node: EdWindowNode | null, out?: EdWindow[]): EdWindow[] { out = out || []; if (!node) return out; if (node instanceof Window) out.push(node); else for (const c of (node as EdSplit).children) leaves(c, out); return out; }
 function windowList() { return leaves(E.root); }
+/* The preview is a renderer-only leaf. Selection, commands and winner history use the real tree. */
+const previewTrees = new WeakMap<EdWindow, { side: EdSplit; copies: WeakMap<EdSplit, EdSplit> }>();
+function displayRoot(f = FS()): EdWindowNode | null {
+  const root = f.wroot, preview = f.preview;
+  if (!root || !preview) return root;
+  let tree = previewTrees.get(preview);
+  if (!tree) previewTrees.set(preview, tree = { side: new Split('h', []), copies: new WeakMap() });
+  const other = leaves(root).find(w => w !== f.sel && !w.dedicated);
+  if (!other) { tree.side.children = [root, preview]; return tree.side; }
+  let node: EdWindowNode = other, view: EdWindowNode = preview;
+  while (node.parent) {
+    const p: EdSplit = node.parent;
+    let copy = tree.copies.get(p);
+    if (!copy) tree.copies.set(p, copy = new Split(p.dir, []));
+    copy.children.length = p.children.length;
+    for (let i = 0; i < p.children.length; i++) copy.children[i] = p.children[i] === node ? view : p.children[i];
+    view = copy; node = p;
+  }
+  return view;
+}
+function setWindowPreview(w: EdWindow | null) {
+  const f = FS();
+  if (w) w.previewOnly = true;
+  f.preview = w;
+  if (f instanceof Frame) f._rkey = null;
+  scheduleRender();
+}
 /* Every window of every frame, the implicit tree included. */
 function allWindows() { const out = leaves(E.implicit.wroot); for (const f of E.frames) leaves(f.wroot, out); return out; }
 /* The selected window of the selected frame, whatever frame is being drawn. */
@@ -200,6 +227,7 @@ function allMinibufs() { return [E.implicit.minibuf, ...E.frames.map(f => f.mini
 /* Run FN with frame F as the one the accessors read (redisplay of a frame that is not selected). */
 function withFrame<T>(f: EdFrameState | null, fn: () => T): T { const save = rendering; rendering = f; try { return fn(); } finally { rendering = save; } }
 function selectWindow(w: EdWindow | null | undefined, keepPoint?: boolean) {
+  if (w?.previewOnly) return;
   if (!w || w === E.sel) { if (w) E.current = E.mini ? E.minibuf : w.buffer; return; }
   if (E.sel && E.sel.buffer) { E.sel.pt = E.sel.buffer.pt; }
   E.sel = w;
@@ -2308,7 +2336,7 @@ function fitsRows(seg: string, m: EcMetrics, cols: number, nowrap: boolean) {
   return true;
 }
 /* Build or update the DOM for the window tree, then draw each window. */
-function ensureWindowDom() {
+function ensureWindowDom(view = displayRoot()) {
   const root = $('windows')!, doc = root.ownerDocument;
   const build = (node: EdWindowNode): HTMLElement => {
     if (node instanceof Window) {
@@ -2318,8 +2346,11 @@ function ensureWindowDom() {
         node.ml = doc.createElement('div'); node.ml.className = 'modeline';
         node.ml.innerHTML = '<span class="ml-tag" hidden></span><span class="ml-state"></span><span class="ml-name"></span><span class="ml-pos"></span><span class="ml-mode"></span><span class="ml-extra"></span><span class="ml-sync"></span><span class="ml-cmd"></span>';
         node.el.appendChild(node.view); node.el.appendChild(node.ml);
-        (node.view as EcView)._win = node; if (sizeWatch) sizeWatch.observe(node.view, { box: 'border-box' });
-        if (hooks.wireWindow) hooks.wireWindow(node);
+        (node.view as EcView)._win = node;
+        if (!node.previewOnly) {
+          if (sizeWatch) sizeWatch.observe(node.view, { box: 'border-box' });
+          if (hooks.wireWindow) hooks.wireWindow(node);
+        }
       }
       return node.el;
     }
@@ -2331,7 +2362,7 @@ function ensureWindowDom() {
     while (node.el.children.length > kids.length) { node.el.removeChild(node.el.lastChild!); sizeChanged(); }
     return node.el;
   };
-  const top = build(E.root!);
+  const top = build(view!);
   if (root.firstChild !== top) { root.textContent = ''; root.appendChild(top); sizeChanged(); }
   while (root.children.length > 1) { root.removeChild(root.lastChild!); sizeChanged(); }
 }
@@ -2502,7 +2533,7 @@ function render() {
 }
 function frameKey(f: EdFrame) {
   let k = (f.mini ? 'm' : '') + f.echo + '|' + f.miniFlash + '|' + E.metricsGen + '|' + E.sizeGen + '|' + (hooks.statusKey ? hooks.statusKey() : '') + (f.backend ? '|' + f.focused + ':' + f.theme + ':' + JSON.stringify(f.backend.size()) : '');
-  for (const w of leaves(f.wroot)) {
+  for (const w of leaves(displayRoot(f))) {
     const b = w.buffer;
     k += `|${w.id}:${b.id}:${b.ver}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
     if (b._ownerFolds) k += ':f' + b._foldVer;
@@ -2516,11 +2547,12 @@ function renderFrame(f: EdFrame) {
   withFrame(f, () => renderOne(f));
 }
 function renderOne(f: EdFrame) {
-  ensureWindowDom();
+  const view = displayRoot();
+  ensureWindowDom(view);
   const echo = $('echo') as EcEcho;
   echoMoved(echo);
   let look: EdLook = {};
-  for (const w of windowList()) { const l = renderWindow(w); if (w === E.sel) look = l; }
+  for (const w of leaves(view)) { const l = renderWindow(w); if (w === E.sel) look = l; }
   if (E.mini) {
     const v = miniView();
     const hl = (it: EdMiniView['items'][number]) => { let out = '', k = 0; for (const [a, z] of it.marks) { out += esc(it.label.slice(k, a)) + '<b>' + esc(it.label.slice(a, z)) + '</b>'; k = z; } return out + esc(it.label.slice(k)); };
@@ -2616,6 +2648,7 @@ globalThis.Ed = {
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, undoStep, redoStep, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
+  setWindowPreview, displayRoot,
   runCallback,
 } satisfies Partial<EdApi> as unknown as EdApi;
 })();

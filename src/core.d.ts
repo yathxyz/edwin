@@ -922,6 +922,7 @@ interface EdWindow extends SchemeForeign {
   /* made by popToBuffer */
   popup: boolean;
   dedicated: boolean;
+  previewOnly?: boolean;
   parent: EdSplit | null;
   el: HTMLElement | null;
   view: HTMLElement | null;
@@ -965,6 +966,7 @@ interface EdMetrics {
 interface EdFrameState {
   wroot: EdWindowNode | null;
   sel: EdWindow | null;
+  preview?: EdWindow | null;
   winHistory: EdWinConfig[];
   winFuture: EdWinConfig[];
   minibuf: EdBuffer;
@@ -1645,6 +1647,8 @@ interface EdApi {
   Window: EdWindowConstructor;
   Split: EdSplitConstructor;
   windowList(): EdWindow[];
+  displayRoot(frame?: EdFrameState): EdWindowNode | null;
+  setWindowPreview(window: EdWindow | null): void;
   selectWindow(w: EdWindow, keepPoint?: boolean): void;
   splitWindow(w: EdWindow | null, dir: string, size?: number): EdWindow;
   deleteWindow(w: EdWindow): void;
@@ -1766,6 +1770,7 @@ interface EdHostTree {
 }
 interface EdHostFiles {
   read(name: string): string | null;
+  preview(name: string): Promise<string | null>;
   write(name: string, text: string): void;
   remove(name: string): void;
   list(): string[];
@@ -2212,6 +2217,8 @@ interface EdNatives {
   cwd(): string;
   now(): number;
   readFile(path: string): string | null;
+  previewFile(path: string, receive: (text: string | null) => void): void;
+  withStorageLock(path: string, update: () => void): void;
   writeFile(path: string, text: string): void;
   appendFile(path: string, text: string): void;
   stat(path: string): { dir: boolean; size: number; mtime: number; mode: number } | null;
@@ -2270,6 +2277,7 @@ interface EdNativeLoop {
   freeze(): void;
   thaw(): void;
   next(): number;
+  previewFile(path: string): Promise<string | null>;
   input(s: string): void;
   signal(name: string): void;
   sock(id: number, line: string | null): void;
