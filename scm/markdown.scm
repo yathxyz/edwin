@@ -10,8 +10,7 @@
 ;; Files open in the mode: (REGEXP . MODE) pairs, regexps in the JavaScript dialect, tried in order on the
 ;; file name before the built-in rules.
 (define auto-mode-alist '(("\\.(md|markdown|mdown)$" . markdown-mode)))
-;; The notes directory of the server (notesDir, R11.1): journal-today opens journal/YYYY-MM-DD.md under it.
-;; Empty: file names are relative to the store, as in the browser-only Edwin.
+;; The notes directory of the current editor owner. Empty: paths are relative to the store.
 (define notes-directory "")
 ;; What wiki-follow calls with the link target: the frame runtime binds Ed.hooks.openPage here. #f: the
 ;; default, which switches to an open page of that name or says that no page opener is installed.
@@ -86,7 +85,7 @@ empty item outdent it or end the list; elsewhere a plain newline."
 ;;;; Links and references
 
 (define (markdown-default-wiki-follow target)
-  "Switch to an open page named TARGET, or resolve the title or alias through brain."
+  "Switch to an open page named TARGET, or resolve the title or alias in local notes or Brain."
   (let ((b (markdown-find-page target)))
     (if b (switch-to-buffer b) (%markdown-open-note-title target))))
 
@@ -110,9 +109,9 @@ a URL or [label](target) as a Markdown link."
   (let ((lk (markdown-link-at)))
     (unless (and lk (eq? (vector-ref lk 0) 'ref)) (user-error "No block reference at point"))
     (let ((hit (markdown-resolve-ref-position (vector-ref lk 1))))
-      (unless hit (user-error "((~a)) is not found" (vector-ref lk 1)))
-      (switch-to-buffer (car hit))
-      (goto-char (cdr hit)))))
+      (if hit
+          (begin (switch-to-buffer (car hit)) (goto-char (cdr hit)))
+          (%markdown-follow-index-ref (vector-ref lk 1))))))
 
 (define-command (markdown-ret)
   "RET in Normal state: follow the link at point, else move to the next line as RET does in Vim."
@@ -145,13 +144,13 @@ a URL or [label](target) as a Markdown link."
   (interactive)
   (find-file (journal-file-name (journal-day-string))))
 
-;;;; The index: unlinked mentions (server side, R11.10)
+;;;; The index: unlinked mentions (R11.10)
 
 (define-command (markdown-unlinked-mentions)
   "List the mentions of this page's title in other notes that are not links, from the notes index."
   (interactive) (:where 'server)
   (unless (bound? 'unlinked-mentions)
-    (edwind-required "markdown-unlinked-mentions" "finding mentions requires edwind's notes index"))
+    (user-error "No notes index in this editor"))
   (let* ((file (or (buffer-file-name) (user-error "This buffer visits no file")))
          (hits (unlinked-mentions file))
          (buf (get-buffer-create "*Unlinked Mentions*")))

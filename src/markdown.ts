@@ -691,14 +691,18 @@ function indexRecord(name: string) {
   const o: Record<string, SchemeValue> = {}; for (const p of arr(v)) if (p instanceof L.Pair) o[p.car instanceof Sym ? p.car.name : String(p.car)] = p.cdr;
   return o;
 }
-/* The text shown for ((ADDR)): from the open pages, else resolve-ref-function, else the server's index; null when nothing names it. */
-function resolveRef(addr: string) {
+/* The text shown for ((ADDR)): open pages, a local corpus, the frame callback, or the server's index. */
+function resolveRef(addr: string, fresh = false) {
   addr = String(addr).trim();
   const key = addr, gen = MD.gen + ':' + String(L.get('notes-generation') ?? ''), c = MD.rcache.get(key);
-  if (c && c.gen === gen) return c.text;
+  if (!fresh && c && c.gen === gen) return c.text;
   let text: string | null = null;
   const hit = resolveLocal(addr);
   if (hit) text = blockText(hit.b, hit.pos);
+  if (text === null && L.fnOrNull(intern('%local-notes-reference'))) {
+    const hit = L.call('%local-notes-reference', [addr, fresh]);
+    if (Array.isArray(hit) && typeof hit[2] === 'string') text = hit[2];
+  }
   if (text === null) {
     const fn = L.get('resolve-ref-function');
     if (typeof fn === 'function') { try { const v = L.apply(fn, [addr]); if (typeof v === 'string') text = v; } catch (e) { Ed.reportError(e); } }
@@ -945,8 +949,17 @@ CMD('markdown-insert-link', async () => {
   Ed.replaceText(b, s, e, out); b.pt = s + out.length; b.markActive = false;
   return false;
 });
-D('%markdown-open-note-title', 'title', 'Open the note with TITLE or alias through brain.', async ([title]: SchemeValue[]) => {
-  const ref = await Brain.noteTitled(str(title));
+D('%markdown-open-note-title', 'title', 'Open the note with TITLE or alias from the local corpus, then Brain.', async ([title]: SchemeValue[]) => {
+  const [name, anchor] = str(title).split('#', 2);
+  if (L.fnOrNull(intern('%local-notes-path'))) {
+    const path = L.call('%local-notes-path', [name]);
+    if (typeof path === 'string') {
+      const b = await L.call('find-file', [path]);
+      if (anchor && b instanceof Ed.Buffer) gotoHeading(b, anchor);
+      return false;
+    }
+  }
+  const ref = await Brain.noteTitled(name);
   if (ref) await Brain.open(ref);
   else Ed.message('No page opener for [[' + title + ']] (set wiki-follow-function)');
   return false;
@@ -960,8 +973,44 @@ D('markdown-block-ref-at-point', '', 'A ((reference)) to the block at point: the
   const b = cur(), a = L.call('block-address', [pageName(b), b.text, b.pt]);
   return '((' + L.call('format-address', [a]) + '))';
 });
-D('markdown-resolve-ref', 'address', 'The text an ((ADDRESS)) shows: from the open pages, resolve-ref-function, or the notes index on the server; #f when nothing names it.', ([a]: SchemeValue[]) => { const t = resolveRef(str(a)); return t === null ? false : t; });
+D('markdown-resolve-ref', 'address', 'The text an ((ADDRESS)) shows, or #f when nothing names it.', ([a]: SchemeValue[]) => resolveRef(str(a), true) ?? false);
 D('markdown-resolve-ref-position', 'address', 'The open buffer and 1-based position an ((ADDRESS)) names, as (buffer . pos), or #f.', ([a]: SchemeValue[]) => { const h = resolveLocal(str(a).trim()); return h ? new L.Pair(h.b, h.pos + 1) : false; });
+D('%markdown-follow-index-ref', 'address', 'Visit the local indexed note and line an ADDRESS names.', async ([a]: SchemeValue[]) => {
+  const hit = L.fnOrNull(intern('%local-notes-reference')) && L.call('%local-notes-reference', [a, true]);
+  if (!Array.isArray(hit) || typeof hit[0] !== 'string' || typeof hit[1] !== 'number')
+    return signal('user-error', `((${str(a)})) is not found`);
+  const b = await L.call('find-file', [hit[0]]);
+  if (b instanceof Ed.Buffer) { b.pt = lineStartB(b, hit[1]); Ed.revealFold(b, b.pt); }
+  return false;
+});
+
+D('%install-local-note-commands', '', 'Make local notes queries available interactively.', () => {
+  const interactive = L.S.gensym('notes-interactive');
+  const field = (row: SchemeValue, key: string) => arr(row).find(p => p instanceof L.Pair && p.car === intern(key)) as SchemePair | undefined;
+  const show = (name: string, rows: string[]) => {
+    const b = Ed.getBufferCreate(name);
+    b.text = rows.length ? rows.join('\n') + '\n' : 'No matches\n';
+    b.pt = 0; b.modified = false;
+    Ed.popToBuffer(b, true);
+  };
+  const bind = (name: string, spec: () => SchemeValue[] | Promise<SchemeValue[]>, output: (value: SchemeValue) => void) => {
+    const proc = L.toFn(intern(name));
+    CMD(name, async () => [interactive, ...await spec()], proc.params as string, proc.doc as string, (args: SchemeValue[]) => {
+      if (args[0] !== interactive) return L.callProc(proc, args);
+      const value = L.callProc(proc, args.slice(1));
+      output(value);
+      return value;
+    });
+  };
+  bind('notes-backlinks', async () => [cur().file || await Ed.readMini('Backlinks for note: ', '', () => arr(L.call('notes-find')).map(String))],
+    value => show('*Note Backlinks*', arr(value).map(row => `${field(row, 'srcFile')?.cdr}:${field(row, 'line')?.cdr}: ${field(row, 'dst')?.cdr}`)));
+  bind('notes-grep', async () => [await Ed.readMini('Notes grep regexp: ')],
+    value => show('*Notes Grep*', arr(value).map(row => { const [path, line, , text] = row as SchemeValue[]; return `${path}:${line}: ${text}`; })));
+  bind('notes-tasks', () => [], value => show('*Notes Tasks*',
+    arr(value).map(row => `${field(row, 'path')?.cdr}:${field(row, 'line')?.cdr}: ${field(row, 'kw')?.cdr} ${field(row, 'title')?.cdr}`)));
+  bind('notes-rebuild', () => [], () => Ed.message('Notes index rebuilt'));
+  return false;
+});
 D('markdown-ref-overlays', '[from to]', 'The ((references)) between FROM and TO (1-based, default the whole buffer) that are shown as their resolved text: a list of #(start end text), the point\'s line excluded.', ([f, t]: SchemeValue[]) => {
   const b = cur(), from = L.absent(f) ? 0 : num(f) - 1, to = L.absent(t) ? b.rope.length : num(t) - 1;
   return listOf(refsIn(b, from, to).map(x => [x.s + 1, x.e + 1, displayText(x.addr)]));
@@ -1009,10 +1058,11 @@ function wikiPrefix(b: EdBuffer) {
   const r = b.rope, ls = bol(r, b.pt), before = r.slice(ls, b.pt), m = /\[\[([^\[\]\n]*)$/.exec(before);
   return m ? { start: b.pt - m[1].length, text: m[1] } : null;
 }
-function wikiCandidates(b: EdBuffer, prefix: string) {
+function wikiCandidates(b: EdBuffer, prefix: string, fresh: boolean) {
   const names: { n: string; ann: string }[] = [], seen = new Set<string>();
   const add = (n: SchemeValue, ann: string) => { if (typeof n === 'string' && n && !seen.has(n)) { seen.add(n); names.push({ n, ann }); } };
   for (const x of arr(L.get('wiki-candidates') ?? NIL)) add(x, '');
+  if (L.fnOrNull(intern('%local-notes-candidates'))) for (const x of arr(L.call('%local-notes-candidates', [fresh]))) add(x, 'note');
   for (const pb of mdBuffers()) add(pageName(pb), 'page');
   if (H.linkNames) for (const x of H.linkNames()) add(x.name, x.ann);
   const lower = prefix.toLowerCase(), closes = b.rope.slice(b.pt, b.pt + 2) === ']]';
@@ -1022,7 +1072,7 @@ function wikiCandidates(b: EdBuffer, prefix: string) {
 }
 function openWiki(b: EdBuffer, auto: boolean) {
   const p = wikiPrefix(b); if (!p) return false;
-  const cands = wikiCandidates(b, p.text);
+  const cands = wikiCandidates(b, p.text, !auto);
   if (!cands.length) { if (E.corfu && E.corfu.wiki) E.corfu = null; return false; }
   E.corfu = { start: p.start, prefix: p.text, cands, index: 0, scroll: 0, auto, wiki: true };
   return true;

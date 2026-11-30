@@ -176,6 +176,11 @@ async function findId(id: string, local = false): Promise<NotesLocation | null> 
     return hit && typeof hit === 'object' && 'path' in hit && 'line' in hit && typeof hit.path === 'string' && typeof hit.line === 'number'
       ? { path: hit.path, line: hit.line } : null;
   }
+  if (L.fnOrNull(intern('%local-note-id-location'))) {
+    const hit = L.call('%local-note-id-location', [id]);
+    return Array.isArray(hit) && typeof hit[0] === 'string' && typeof hit[1] === 'number'
+      ? { path: hit[0], line: hit[1] } : null;
+  }
   for (const path of Ed.Store.list()) {
     if (!markdownFile(path) || open.has(path)) continue;
     const text = Ed.Store.get(path);

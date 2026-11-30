@@ -567,6 +567,81 @@ fn export_shared_html_uses_the_live_buffer_without_saving_it() {
 }
 
 #[test]
+fn standalone_notes_backlinks_use_disk_and_unsaved_markdown() {
+    let d = workdir("standalone-notes-backlinks");
+    let notes = d.join("corpus");
+    std::fs::create_dir(&notes).unwrap();
+    let source = "# Source\n\nSaved source [[Target]]\n";
+    for (file, text) in [
+        ("target.md", "# Target\n\nOnly in target.\n"),
+        ("alt.md", "---\nid: offline-note-id\n---\n# Alternate\n\nUnopened alternate note. ^alt-anchor\n- TODO Corpus task\n"),
+        ("source.md", source),
+        ("external.md", "# External\n\nTarget occurs here without a link.\n"),
+        ("ignored.txt", "# Ignored\n\n[[Target]]\n"),
+    ] {
+        std::fs::write(notes.join(file), text).unwrap();
+    }
+    let mut t = Pty::spawn(
+        &d,
+        &["corpus/target.md"],
+        &[("EDWIN_NOTES_DIR", notes.to_str().unwrap())],
+    );
+    let backlinks = "\x1bxnotes-backlinks\r";
+    t.ready().wait_for(0, b"Only in target.");
+    t.keys_until(backlinks, b"source.md:3:");
+    t.keys_until("\x18o\x1bxmarkdown-unlinked-mentions\r", b"Target occurs here without a link.");
+    t.keys_until("\x1bxnotes-tasks\r", b"TODO Corpus task");
+    t.keys_until("\x1bxnotes-grep\r", b"Notes grep regexp:");
+    t.keys_until("Unopened alternate note\r", b"alt.md:6:");
+    t.keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
+    t.keys_until(
+        concat!(
+            r#"(let ((text (markdown-resolve-ref "Alternate#alt-anchor"))) (if (equal? text "Unopened alternate note.") (string-append "Unopened reference" " resolved") (error "Unexpected preview" text)))"#,
+            "\r",
+        ),
+        b"Unopened reference resolved",
+    );
+
+    // The dirty Markdown source replaces its saved link; the .txt link is not indexed.
+    t.keys_until(":e corpus/source.md\r", b"Saved source");
+    t.keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
+    t.keys_until(
+        concat!(
+            r##"(begin (erase-buffer) (insert "# Source\n\n[[Alternate]]\n") (goto-char 14) "##,
+            r#"(let ((old (notes-backlinks "Target")) (new (notes-backlinks "Alternate"))) "#,
+            r#"(if (and (null? old) (equal? (map (lambda (link) (cdr (assq 'srcFile link))) new) '("source.md"))) "#,
+            r#"(string-append "Unsaved overlay" " indexed") (error "Unexpected backlinks" old new))))"#,
+            "\r",
+        ),
+        b"Unsaved overlay indexed",
+    );
+    t.keys_until("\x1bxwiki-follow\r", b"Unopened alternate note.");
+    assert_eq!(read(notes.join("source.md")), source);
+
+    // Replace an unvisited note from outside the editor, after the first queries built the index.
+    let replacement = notes.join("pending.tmp");
+    let external = notes.join("external.md");
+    std::fs::write(&replacement, "# External\n\nChanged on disk.\n[[Target]]\n").unwrap();
+    std::fs::rename(&replacement, &external).unwrap();
+    t.keys_until(":e corpus/target.md\r", b"Only in target.");
+    t.keys_until(backlinks, b"external.md:4:");
+
+    std::fs::remove_file(external).unwrap();
+    t.keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
+    t.keys_until(
+        concat!(
+            r#"(let ((links (notes-backlinks "Target"))) (if (null? links) "#,
+            r#"(string-append "Deleted backlink" " gone") (error "Unexpected backlinks" links)))"#,
+            "\r",
+        ),
+        b"Deleted backlink gone",
+    );
+    t.keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(notes.join("source.md")), source);
+}
+
+#[test]
 fn large_interactive_visit_preserves_utf16_bom_and_crlf_when_saved() {
     let d = workdir("large-visit-coding");
     std::fs::write(d.join("origin.txt"), "original buffer\n").unwrap();
@@ -1058,9 +1133,6 @@ fn plus_line_col_counts_characters_and_stops_at_the_line_end() {
 
 #[test]
 fn attached_frame_has_no_edwind_only_editor_commands() {
-    if !have_node() {
-        return;
-    }
     fn catalog(t: &mut Pty, dir: &Path) -> std::collections::BTreeSet<String> {
         t.ready().keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
         t.keys("(with-current-buffer (get-buffer-create \" *command-catalog*\") (insert (%apropos-text \"^\")) (write-region #f #f \"commands.out\"))\r");
@@ -1078,9 +1150,19 @@ fn attached_frame_has_no_edwind_only_editor_commands() {
     }
     // Allow only controls about the attachment itself, not features with a missing local backend.
     const ATTACHMENT_ONLY: &[&str] = &["list-clients", "image-restart"];
+    const STANDALONE_NOTES: &[&str] = &["notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild"];
     let d = workdir("commands-standalone");
     let standalone = catalog(&mut Pty::spawn(&d, &[], &[]), &d);
     assert!(standalone.contains("find-file") && standalone.contains("ai-agent"));
+    for name in ["markdown-unlinked-mentions", "wiki-capf", "wiki-follow"]
+        .into_iter()
+        .chain(STANDALONE_NOTES.iter().copied())
+    {
+        assert!(standalone.contains(name), "standalone command missing: {name}");
+    }
+    if !have_node() {
+        return;
+    }
     for hub_enabled in [false, true] {
         let up = if hub_enabled { EdwindUp::start_with_agent_hub() } else { EdwindUp::start() };
         let d = workdir("commands-attached");

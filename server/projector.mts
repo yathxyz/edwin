@@ -25,9 +25,9 @@ import { writeAtomic } from './files.mts';
 import { Credential } from './models.mts';
 import { brainRequest } from './brain.mts';
 import type { Server, Log } from './main.mts';
-import type { Notes, IndexEntry } from './notes.mts';
-import { NOTE_EXT } from './notes-parse.mts';
-import type { ParseResult } from './notes-parse.mts';
+import type { Notes } from './notes.mts';
+import type { IndexEntry } from '../src/notes-index.mts';
+import { NOTE_EXT, type ParseResult } from '../src/notes-parse.mts';
 
 export const name = 'projector';
 /* How long after a change the index is compared with the ledger: a burst of changes is one pass. */
