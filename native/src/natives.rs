@@ -1122,6 +1122,144 @@ fn with_storage_lock(
     update.call(scope, recv, &[]);
     drop(lock);
 }
+
+// Dropping the isolate closes outstanding leases; process exit also closes the OS handles.
+#[derive(Default)]
+struct StateLocks {
+    next: u32,
+    files: HashMap<u32, std::fs::File>,
+}
+
+fn lock_state_file(path: &Path, create: bool) -> std::io::Result<Option<std::fs::File>> {
+    use std::fs::{OpenOptions, TryLockError};
+    use std::io::{Error, ErrorKind};
+    #[cfg(windows)]
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileType, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_TYPE_DISK,
+    };
+
+    let invalid_path = || Error::other("invalid state lock path");
+    // Require an actual final filename: a trailing slash or `/.` would move it out of
+    // the scope of the final-component no-follow flag.
+    if !path.file_name().is_some_and(|name| {
+        path.as_os_str().as_encoded_bytes().ends_with(name.as_encoded_bytes())
+    }) {
+        return Err(invalid_path());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(create).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    #[cfg(windows)]
+    let path = {
+        use std::os::windows::{ffi::{OsStrExt, OsStringExt}, fs::OpenOptionsExt};
+        use std::path::{Component, Prefix};
+
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let path = if path.as_os_str().as_encoded_bytes().starts_with(b"//?/") {
+            // The JS host spells canonical Windows paths with forward slashes.
+            let wide: Vec<_> = path.as_os_str().encode_wide()
+                .map(|c| if c == u16::from(b'/') { u16::from(b'\\') } else { c })
+                .collect();
+            PathBuf::from(OsString::from_wide(&wide))
+        } else {
+            // Resolve DOS device aliases before restricting the namespace.
+            std::path::absolute(path)?
+        };
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => {
+                    let share = share.to_str().unwrap_or("").trim_end_matches([' ', '.']);
+                    if share.eq_ignore_ascii_case("pipe") || share.eq_ignore_ascii_case("mailslot") {
+                        return Err(invalid_path());
+                    }
+                }
+                _ => return Err(invalid_path()),
+            },
+            _ => return Err(invalid_path()),
+        }
+        // Do not lock an alternate data stream instead of the file.
+        if !path.file_name().is_some_and(|name| !name.as_encoded_bytes().contains(&b':')) {
+            return Err(invalid_path());
+        }
+        path
+    };
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let nonregular = || Error::other("not a regular file");
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: the File owns the open handle.
+        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+            return Err(nonregular());
+        }
+    }
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(nonregular());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(nonregular());
+        }
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+fn try_state_lock(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    let file = match lock_state_file(Path::new(&path), args.get(1).is_true()) {
+        Ok(Some(file)) => file,
+        Ok(None) => return rv.set_null(),
+        Err(e) => return throw(scope, &io_msg(&path, &e)),
+    };
+    if scope.get_slot::<StateLocks>().is_none() {
+        scope.set_slot(StateLocks::default());
+    }
+    let locks = scope.get_slot_mut::<StateLocks>().unwrap();
+    let Some(token) = locks.next.checked_add(1) else {
+        return throw(scope, "state lock token space exhausted");
+    };
+    locks.next = token;
+    locks.files.insert(token, file);
+    rv.set(v8::Integer::new_from_unsigned(scope, token).into());
+}
+
+fn release_state_lock(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let value = args.get(0);
+    if !value.is_uint32() {
+        return;
+    }
+    let Some(token) = value.uint32_value(scope) else { return };
+    if let Some(locks) = scope.get_slot_mut::<StateLocks>() {
+        locks.files.remove(&token);
+    }
+}
+
 fn set(scope: &mut v8::HandleScope, o: v8::Local<v8::Object>, k: &str, v: v8::Local<v8::Value>) {
     let key = v8::String::new(scope, k).unwrap();
     o.set(scope, key.into(), v);
@@ -1623,6 +1761,19 @@ fn proc_spec<'s>(
     if let Some(v) = get(scope, "maxBytes")? {
         spec.max_bytes = Some(amount(scope, v, "maxBytes")? as usize);
     }
+    if let Some(v) = get(scope, "pty")? {
+        let error = "procSpawn: pty must be [columns, rows], each an integer in 1..65535";
+        let size = v.try_cast::<v8::Array>().ok().filter(|a| a.length() == 2).ok_or(error)?;
+        let dimension = |scope: &mut v8::HandleScope<'s>, i| {
+            size.get_index(scope, i)
+                .and_then(|v| v.try_cast::<v8::Number>().ok())
+                .map(|v| v.value())
+                .filter(|v| (1.0..=f64::from(u16::MAX)).contains(v) && v.fract() == 0.0)
+                .map(|v| v as u16)
+                .ok_or(error)
+        };
+        spec.pty = Some([dimension(scope, 0)?, dimension(scope, 1)?]);
+    }
     spec.clear_env = get(scope, "clearEnv")?.is_some_and(|v| v.boolean_value(scope));
     spec.lossy = get(scope, "lossy")?.is_some_and(|v| v.boolean_value(scope));
     spec.raw_stdout = get(scope, "rawStdout")?.is_some_and(|v| v.boolean_value(scope));
@@ -1677,6 +1828,20 @@ fn proc_kill(
         Some(sig) => rv.set(v8::Boolean::new(scope, proc::kill(id, sig)).into()),
         None => throw(scope, &format!("procKill: no signal {name}")),
     }
+}
+
+#[cfg(target_os = "linux")]
+/// procPid(id): the OS child PID, or null once the process no longer exists.
+fn proc_pid(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    rv.set(match proc::pid(id) {
+        Some(pid) => v8::Integer::new_from_unsigned(scope, pid).into(),
+        None => v8::null(scope).into(),
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -1911,7 +2076,7 @@ fn syn_free(
 
 #[cfg(target_os = "linux")]
 /// A child's event as the arguments of __native.proc: (id, 'out' | 'err', text) or (id, 'exit', {code, signal,
-/// timedOut, truncated, stdoutComplete, error?}).
+/// signalNumber?, timedOut, truncated, stdoutComplete, error?}).
 pub fn proc_event<'s>(
     scope: &mut v8::HandleScope<'s>,
     ev: proc::Event,
@@ -1931,6 +2096,10 @@ pub fn proc_event<'s>(
                 None => v8::null(scope).into(),
             };
             set(scope, o, "signal", v);
+            if let Some(n) = x.signal_number {
+                let v = v8::Integer::new(scope, n).into();
+                set(scope, o, "signalNumber", v);
+            }
             let v = v8::Boolean::new(scope, x.timed_out).into();
             set(scope, o, "timedOut", v);
             let v = v8::Boolean::new(scope, x.truncated).into();
@@ -2307,12 +2476,14 @@ macro_rules! natives {
             "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel,
             "sshCommitAuthorize" ssh_commit_authorize,
             "withStorageLock" with_storage_lock,
+            "tryStateLock" try_state_lock, "releaseStateLock" release_state_lock,
             "sshInputCreate" ssh_input_create, "sshInputAppend" ssh_input_append, "sshInputDrop" ssh_input_drop,
             #[cfg(target_os = "linux")] "procSpawn" proc_spawn,
             #[cfg(target_os = "linux")] "procWrite" proc_write,
             #[cfg(target_os = "linux")] "procCloseStdin" proc_close_stdin,
             #[cfg(target_os = "linux")] "procKill" proc_kill,
             #[cfg(target_os = "linux")] "procList" proc_list,
+            #[cfg(target_os = "linux")] "procPid" proc_pid,
             #[cfg(target_os = "linux")] "openExternal" open_external,
             #[cfg(unix)] "synLoad" syn_load,
             #[cfg(unix)] "synParse" syn_parse,

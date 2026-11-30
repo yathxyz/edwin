@@ -12,7 +12,10 @@ import { randomBytes } from 'node:crypto';
 import { ProtoError } from './proto.mts';
 import { writeAtomic } from './files.mts';
 import { PathError, decodePathName, pathToId, realPath, relativeFileId, under, windowsPathId } from './paths.mts';
-import { parseFile, compileGrammar, NOTE_EXT, MARKDOWN_REF, ignoreMatcher } from './notes-parse.mts';
+import { parseFile, compileGrammar, NOTE_EXT, ignoreMatcher } from '../src/notes-parse.mts';
+import type { RawGrammar, Grammar, GrepFile, GrepHit, GrepJob } from '../src/notes-parse.mts';
+import { NotesIndex, installNotesPrimitives, loadNotesGrammar, publicTask } from '../src/notes-index.mts';
+import type { PublicTask } from '../src/notes-index.mts';
 import type { MessagePort } from 'node:worker_threads';
 import type { Authority, ParsedId } from './paths.mts';
 import type { By, CallResult } from './proto.mts';
@@ -20,8 +23,7 @@ import type { Server, Log, Lisp, SchemeValue } from './main.mts';
 import type { Client } from './session.mts';
 import type { SBuf, Moved } from './buffers.mts';
 import type {
-  ParsedFile, RawGrammar, Grammar, ParseResult, ParseOutcome, ParseItem, FileRec, HeadingRec, BlockRec, LinkRec, TaskRec, CardRec,
-  GrepHit, ParseJob, ScanJob, GrepJob, GrepFile, WorkerReply, ScannedReply, GreppedReply, SyncReply,
+  ParsedFile, ParseOutcome, ParseItem, ParseJob, ScanJob, WorkerReply, ScannedReply, GreppedReply, SyncReply,
 } from './notes-parse.mts';
 
 const windows = process.platform === 'win32';
@@ -31,7 +33,6 @@ export const FS_DEBOUNCE_MS = 200;
 export const SWEEP_MS = 10000;
 export const SNAPSHOT_MS = 60000;
 export const PARSE_CHUNK = 64;
-export const GREP_MAX = 5000;
 const SYNC_TIMEOUT_MS = 30000;
 const SNAPSHOT_VERSION = 2;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -52,7 +53,6 @@ export function freeAnchor(taken: Set<string>, mint: () => string = mintAnchor, 
 type Params = Record<string, any>; // any: a server command's object argument (wire JSON), read field by field
 const param = (args: unknown): Params => (Array.isArray(args) && args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {});
 const bad = (msg: string) => new ProtoError('bad_request', msg);
-const byPath = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 /* The directory of a new note ID (notesDir-relative, its segments already checked): a new note may sit in a
    directory that does not exist yet, so walk the existing components as the kernel sees them (a symlink on
@@ -77,56 +77,19 @@ export function ensureNoteDir(id: string, realRoot: string, auth: Authority): st
   if (i < dirs.length) { try { fs.mkdirSync(path.dirname(cand), { recursive: true, mode: 0o700 }); } catch (e) { throw bad(`${id}: ${e.code || e.message}`); } }
   return cand;
 }
-/* The shorter path wins an ambiguity (R11.3), then the lexicographically smaller. */
-const shortest = (ids: Iterable<string>) => [...ids].sort((a, b) => a.length - b.length || byPath(a, b))[0];
-const stripExt = (p: string) => p.replace(/\.[^./]+$/, '');
-const publicTask = (t: TaskRec): PublicTask => { const { endLine, ...rest } = t; return rest; };
-const publicFile = (f: FileRec): PublicFile => { const { noteId, ...rest } = f; return rest; };
-const publicHeading = (h: HeadingRec): PublicHeading => { const { noteId, ...rest } = h; return rest; };
-
-/* The records as the index serves them (§11.3): without the parser's internal fields. */
-export type PublicTask = Omit<TaskRec, 'endLine'>;
-export type PublicFile = Omit<FileRec, 'noteId'>;
-export type PublicHeading = Omit<HeadingRec, 'noteId'>;
-export type NodeRow = PublicFile | PublicHeading | BlockRec;
-/* One file of the index (and of the snapshot): the parse and the disk state it was made from. */
-export interface IndexEntry { id: string; mtimeMs: number; size: number; rec: ParseResult; fromBuffer: boolean }
-export interface AmbiguousLink { src: string; srcFile: string; dst: string; line: number; candidates: string[]; chosen: string }
-/* The derived views of the index (derived()). */
-interface NoteLocation { path: string; line: number }
-export interface Derived {
-  ids: string[];
-  files: Record<string, { title: string | null; path: string }>;
-  nodes: NodeRow[]; tasks: PublicTask[]; cards: CardRec[]; links: LinkRec[];
-  backlinks: Record<string, number>; outlinks: Record<string, number>;
-  ambiguous: AmbiguousLink[];
-  resolveName: (name: string) => string | null;
-  byAnchor: Map<string, Set<string>>;
-  byNoteId: Map<string, NoteLocation>;
-}
-/* The fields of a row that notes-query filters on: every kind of row has some of them. */
-export interface QueryRow {
-  kind?: string; tags?: string[]; title?: string | null; body?: string; prompt?: string; front?: string; back?: string; text?: string;
-  dst?: string; path?: string; srcFile?: string; kw?: string; deadline?: string | null; scheduled?: string | null;
-}
-export type QueryFilters = Record<string, unknown>;
 export interface RefreshResult { files: number; parsed: number; reused?: number; ms: number }
 export interface Startup { total: number; parsed: number; reused?: number; buffers?: number; ms: number }
 interface PendingJob { resolve(value: unknown): void; reject(e: Error): void }
 type JobResult = { parse: ParseOutcome[]; scan: ScannedReply; grep: GreppedReply };
 type CommandFn = (client: Client, p: Params, args: unknown[], ctx: unknown, buf: string | undefined) => CallResult | Promise<CallResult>;
 
-export class Notes {
+export class Notes extends NotesIndex {
   declare server: Server;
   declare log: Log;
   declare L: Lisp;
-  declare S: Lisp['S'];
   declare root: string;
   declare realRoot: string;
   declare stateFile: string;
-  declare files: Map<string, IndexEntry>;
-  declare gen: number;
-  declare cache: Derived | null;
   declare dirty: boolean;
   declare jobs: Map<number, PendingJob>;
   declare jobSeq: number;
@@ -152,11 +115,21 @@ export class Notes {
   declare onChange: (() => void)[];
   private skippedNames = 0;
   constructor(server: Server) {
-    this.server = server; this.log = server.log; this.L = server.L; this.S = server.L.S;
-    this.root = server.cfg.notesDir; this.realRoot = server.auth.realNotesDir();
+    const root = server.cfg.notesDir, realRoot = server.auth.realNotesDir();
+    super(
+      target => {
+        const native = windows ? path.normalize(target) : target;
+        return path.isAbsolute(native) ? relativeFileId(native, realRoot) ?? relativeFileId(native, root) : null;
+      },
+      (source, target) => {
+        const rel = pathToId(target);
+        return [path.posix.normalize(path.posix.join(path.posix.dirname(source), rel)), path.posix.normalize(rel)];
+      },
+    );
+    this.server = server; this.log = server.log; this.L = server.L;
+    this.root = root; this.realRoot = realRoot;
     this.stateFile = path.join(server.cfg.stateDir, 'notes-index', 'index.json');
-    this.files = new Map();          // id -> {id, mtimeMs, size, rec, fromBuffer}
-    this.gen = 0; this.cache = null; this.dirty = false;
+    this.dirty = false;
     this.jobs = new Map(); this.jobSeq = 0; this.worker = null; this.workerStarts = 0;
     this.bufferTimers = new Map(); this.fsTimers = new Map();
     this.sweeping = null; this.sweepTimer = null; this.broadcastTimer = null;
@@ -168,41 +141,11 @@ export class Notes {
   /* ---------- grammar and Scheme ---------- */
   loadGrammar() {
     this.L.evalText(fs.readFileSync(SCM_FILE, 'utf8'));
-    const alist = this.L.call('notes-grammar', []);
-    const g: RawGrammar = {};
-    for (const p of this.S.arr(alist)) {
-      if (!(p instanceof this.S.Pair) || !(p.car instanceof this.S.Sym)) throw new Error('notes-grammar: not an alist');
-      g[p.car.name] = p.cdr instanceof this.S.Pair || p.cdr === this.S.NIL ? this.S.arr(p.cdr) : p.cdr;
-    }
-    this.grammar = g; this.G = compileGrammar(g);
+    this.grammar = loadNotesGrammar(this.L);
+    this.G = compileGrammar(this.grammar);
   }
   ignorePatterns(): string[] {
-    try { const v = this.L.get('notes-index-ignore'); return v === undefined || v === false ? [] : this.S.arr(v).filter((x: SchemeValue) => typeof x === 'string'); } catch (e) { return []; }
-  }
-  /* A JS value as Scheme data: objects become alists with symbol keys, arrays lists, null #f. */
-  toScm(v: unknown): SchemeValue {
-    const S = this.S;
-    if (v === null || v === undefined) return false;
-    if (Array.isArray(v)) return S.listOf(v.map(x => this.toScm(x)));
-    if (typeof v === 'object') return S.listOf(Object.entries(v).map(([k, x]) => new S.Pair(S.intern(k), this.toScm(x))));
-    return v;
-  }
-  fromScm(v: SchemeValue): unknown {
-    const S = this.S;
-    if (v === false || v === undefined) return null;
-    if (v instanceof S.Sym) return v.name;
-    if (v instanceof S.Pair || v === S.NIL) return S.arr(v).map((x: SchemeValue) => this.fromScm(x));
-    return v;
-  }
-  /* Keyword arguments (:kind "task" :tag "x") as an object. */
-  filtersOf(args: SchemeValue[]): QueryFilters {
-    const S = this.S, out: QueryFilters = {};
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i];
-      if (a instanceof S.Sym && a.name.length > 1 && a.name[0] === ':') { out[a.name.slice(1)] = this.fromScm(args[++i]); }
-      else throw new S.SchemeError('wrong-type-argument', `notes-query: expected a keyword, got ${S.write(a)}`, [a]);
-    }
-    return out;
+    try { const v = this.L.get('notes-index-ignore'); return v === undefined || v === false ? [] : this.L.arr(v).filter((x: SchemeValue) => typeof x === 'string'); } catch (e) { return []; }
   }
 
   /* ---------- the worker (R11.5) ---------- */
@@ -277,7 +220,7 @@ export class Notes {
     if (changed) this.changed();
   }
   changed() {
-    this.gen++; this.cache = null; this.dirty = true;
+    super.changed(); this.dirty = true;
     try { this.L.set('notes-generation', this.gen); } catch (e) { /* the variable is defined by notes-syntax.scm */ }
     for (const f of this.onChange) f();
     if (!this.broadcastTimer) this.broadcastTimer = setTimeout(() => {
@@ -285,100 +228,6 @@ export class Notes {
       const msg = { t: 'notes', gen: this.gen };
       for (const c of this.server.clients) if (c.hello && !c.closed) c.send(msg);
     }, 20);
-  }
-  /* The derived views: link resolution (R11.3), backlinks, the row lists of §11.3. */
-  derived() {
-    if (this.cache) return this.cache;
-    const ids = [...this.files.keys()].sort(byPath);
-    const byTitle = new Map<string, Set<string>>(), byAlias = new Map<string, Set<string>>(), byPathNoExt = new Map<string, string>(), byAnchor = new Map<string, Set<string>>(), byNoteId = new Map<string, NoteLocation>();
-    const add = (m: Map<string, Set<string>>, k: string | null, v: string) => { if (!k) return; k = k.toLowerCase(); let s = m.get(k); if (!s) { s = new Set(); m.set(k, s); } s.add(v); };
-    const addNote = (noteId: string | null, path: string, line: number) => {
-      if (!noteId) return;
-      const old = byNoteId.get(noteId);
-      if (!old || path.length < old.path.length) byNoteId.set(noteId, { path, line });
-    };
-    for (const id of ids) {
-      const { rec } = this.files.get(id)!, f = rec.file;
-      add(byTitle, f.title, id);
-      for (const a of f.aliases) add(byAlias, a, id);
-      byPathNoExt.set(stripExt(id).toLowerCase(), id);
-      addNote(f.noteId, id, 1);
-      for (const h of rec.headings) addNote(h.noteId, id, h.line);
-      for (const b of rec.blocks) { const an = b.id.slice(b.id.lastIndexOf('#^') + 2); add(byAnchor, an, id); }
-    }
-    const ambiguous: AmbiguousLink[] = [];
-    const pick = (set: Set<string> | undefined, link: LinkRec | null): string | null => {
-      if (!set || !set.size) return null;
-      if (set.size === 1) return [...set][0];
-      const chosen = shortest(set);
-      if (link) ambiguous.push({ src: link.src, srcFile: link.srcFile, dst: link.dst, line: link.line, candidates: [...set].sort(byPath), chosen });
-      return chosen;
-    };
-    /* R11.3: a title, an alias, or the path without its extension, case-insensitively. */
-    const resolveName = (name: string, link: LinkRec | null) => {
-      const k = name.toLowerCase().replace(/^\.\//, '');
-      const set = new Set<string>();
-      for (const m of [byTitle, byAlias]) for (const id of m.get(k) || []) set.add(id);
-      const p = byPathNoExt.get(k); if (p) set.add(p);
-      return pick(set, link);
-    };
-    const resolveLink = (l: LinkRec): string | null => {
-      const t = l.dst;
-      switch (l.kind) {
-        case 'url': return null;
-        case 'brain': {
-          const ref = MARKDOWN_REF.exec(t);
-          return ref ? byNoteId.get(ref[1])?.path ?? null : null;
-        }
-        case 'file': {
-          let rel = t.split('#', 1)[0];
-          if (!rel) return l.srcFile;
-          try { rel = decodeURIComponent(rel); } catch (e) { return null; }
-          rel = pathToId(rel);
-          if (rel.startsWith('/') || (windows && path.win32.isAbsolute(rel))) {
-            const native = windows ? path.normalize(rel) : rel;
-            const id = relativeFileId(native, this.realRoot) ?? relativeFileId(native, this.root);
-            if (id === null) return null;
-            rel = id;
-          }
-          const fromSrc = path.posix.normalize(path.posix.join(path.posix.dirname(l.srcFile), rel));
-          for (const c of [fromSrc, path.posix.normalize(rel)]) { if (this.files.has(c)) return c; const p = byPathNoExt.get(stripExt(c).toLowerCase()); if (p) return p; }
-          return resolveName(stripExt(rel), l);
-        }
-        case 'ref': {
-          if (t.startsWith('^')) return pick(byAnchor.get(t.slice(1).toLowerCase()), l);
-          const name = t.split(' › ')[0].split('#')[0].trim();
-          return name ? resolveName(name, l) : l.srcFile;
-        }
-        default: {
-          const name = t.split('#')[0].split('|')[0].trim();
-          return name ? resolveName(name, l) : l.srcFile;
-        }
-      }
-    };
-    const links: LinkRec[] = [], backlinks: Record<string, number> = {}, outlinks: Record<string, number> = {}, files: Derived['files'] = {}, nodes: NodeRow[] = [], tasks: PublicTask[] = [], cards: CardRec[] = [];
-    for (const id of ids) {
-      const { rec } = this.files.get(id)!;
-      files[id] = { title: rec.file.title, path: id };
-      nodes.push(publicFile(rec.file));
-      for (const r of [...rec.headings.map(publicHeading), ...rec.blocks].sort((a, b) => a.line - b.line || (a.kind === 'heading' ? -1 : 1))) nodes.push(r);
-      for (const t of rec.tasks) tasks.push(publicTask(t));
-      for (const c of rec.cards) cards.push(c);
-      for (const l0 of rec.links) {
-        const l = { ...l0, dstFile: resolveLink(l0) };
-        links.push(l);
-        if (l.dstFile && l.dstFile !== l.srcFile) { backlinks[l.dstFile] = (backlinks[l.dstFile] || 0) + 1; outlinks[l.srcFile] = (outlinks[l.srcFile] || 0) + 1; }
-      }
-    }
-    this.cache = { ids, files, nodes, tasks, cards, links, backlinks, outlinks, ambiguous, resolveName: (n: string) => resolveName(n, null), byAnchor, byNoteId };
-    return this.cache;
-  }
-  /* The file id named by X: an id, a path without extension, a title or an alias. */
-  fileIdOf(x: unknown): string | null {
-    if (typeof x !== 'string' || !x) return null;
-    const id = x.replace(/^\.\//, '');
-    if (this.files.has(id)) return id;
-    return this.derived().resolveName(id);
   }
 
   /* ---------- buffers (R11.4) ---------- */
@@ -671,7 +520,7 @@ export class Notes {
     const sb = this.noteBuffer(id, true);
     let text: SchemeValue;
     const tpl = this.L.get('journal-template');
-    if (typeof tpl === 'function') text = this.S.callProc(tpl, [day]);
+    if (typeof tpl === 'function') text = this.L.S.callProc(tpl, [day]);
     else if (typeof tpl === 'string') text = tpl.replace(/<day>/g, day);
     else text = `# ${day}\n\n`;
     if (typeof text !== 'string') throw bad('journal-template did not give a string');
@@ -827,38 +676,6 @@ export class Notes {
     def('notes-grammar', () => ({ value: this.grammar }));
   }
 
-  /* ---------- from Lisp (§11.4) ---------- */
-  query(f: QueryFilters): QueryRow[] {
-    const d = this.derived();
-    let rows: QueryRow[];
-    const kind = f.kind;
-    if (kind === 'task' || f['task-kw'] !== undefined || f['due-before'] !== undefined) rows = d.tasks;
-    else if (kind === 'card') rows = d.cards;
-    else if (kind === 'link') rows = d.links;
-    else rows = kind ? d.nodes.filter(r => r.kind === kind) : d.nodes;
-    if (f.tag) { const tag = String(f.tag).replace(/^#/, '').toLowerCase(); rows = rows.filter(r => (r.tags || []).some(t => t.toLowerCase() === tag)); }
-    if (f.text) { const q = String(f.text).toLowerCase(); rows = rows.filter(r => [r.title, r.body, r.prompt, r.front, r.back, r.text, r.dst].some(s => typeof s === 'string' && s.toLowerCase().includes(q))); }
-    if (f.path) { const p = String(f.path).replace(/\/$/, ''); rows = rows.filter(r => { const rp = r.path || r.srcFile || ''; return !p || rp === p || rp.startsWith(p + '/'); }); }
-    if (f['linked-from']) { const src = this.fileIdOf(f['linked-from']); const set = new Set(d.links.filter(l => l.srcFile === src && l.dstFile).map(l => l.dstFile)); rows = rows.filter(r => set.has((r.path || r.srcFile)!)); }
-    if (f['linked-to']) { const dst = this.fileIdOf(f['linked-to']); const set = new Set(d.links.filter(l => l.dstFile === dst && l.srcFile !== dst).map(l => l.srcFile)); rows = rows.filter(r => set.has((r.path || r.srcFile)!)); }
-    if (f['task-kw']) { const kws = Array.isArray(f['task-kw']) ? f['task-kw'] : [f['task-kw']]; rows = rows.filter(r => kws.includes(r.kw)); }
-    if (f['due-before']) { const day = String(f['due-before']); rows = rows.filter(r => (r.deadline && r.deadline < day) || (r.scheduled && r.scheduled < day)); }
-    return rows;
-  }
-  backlinks(x: unknown): LinkRec[] {
-    const id = this.fileIdOf(x);
-    if (!id) return [];
-    return this.derived().links.filter(l => l.dstFile === id && l.srcFile !== id);
-  }
-  /* Titles and aliases (completion candidates), optionally those containing PREFIX. */
-  find(prefix: unknown): string[] {
-    const out: string[] = [];
-    for (const id of this.derived().ids) { const f = this.files.get(id)!.rec.file; out.push(f.title!); for (const a of f.aliases) out.push(a); }
-    const uniq = [...new Set(out)].sort((a, b) => a.localeCompare(b));
-    if (!prefix) return uniq;
-    const q = String(prefix).toLowerCase();
-    return uniq.filter(t => t.toLowerCase().includes(q));
-  }
   /* The files to grep: every indexed file from disk, open buffers from their live text. */
   grepFiles(): GrepFile[] {
     const out: GrepFile[] = [];
@@ -868,48 +685,20 @@ export class Notes {
     }
     return out;
   }
-  /* The grep job for SOURCE: {files, source, flags, excludeLinks, max}; a bad pattern fails here, on this thread. */
-  grepJob(source: unknown, flags: string | null | undefined, { excludeLinks = false, max = GREP_MAX, exclude = null }: { excludeLinks?: boolean; max?: number; exclude?: string | null } = {}): GrepJob {
-    if (typeof source !== 'string') throw new Error('notes-grep: a regexp source string is required');
-    if (flags === undefined || flags === null) flags = /[A-Z]/.test(source.replace(/\\./g, '')) ? '' : 'i';
-    new RegExp(source, flags.replace('g', ''));
-    const files = this.grepFiles().filter(f => f.id !== exclude);
-    return { t: 'grep', files, source, flags, excludeLinks, max };
-  }
   /* Synchronous (outside a thread: the sync channel) and blocking (on a thread: the worker answers while the
      thread waits, R4.42) forms of the grep. */
-  grep(source: string, flags: string | null, opts?: Parameters<Notes['grepJob']>[2]): GrepHit[] { return this.syncJob(this.grepJob(source, flags, opts)).hits; }
-  grepAsync(source: string, flags: string | null, opts?: Parameters<Notes['grepJob']>[2]): Promise<GrepHit[]> { return this.job(this.grepJob(source, flags, opts)).then(r => r.hits); }
-  mentionsJob(x: unknown): GrepJob | null {
-    const id = this.fileIdOf(x);
-    if (!id) return null;
-    const f = this.files.get(id)!.rec.file;
-    const names = [f.title, ...f.aliases].filter(Boolean).map(s => s!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    if (!names.length) return null;
-    const source = `(?<![\\p{L}\\p{N}_])(?:${names.join('|')})(?![\\p{L}\\p{N}_])`;
-    return this.grepJob(source, 'iu', { excludeLinks: true, exclude: id });
-  }
+  grep(source: string, flags: string | null): GrepHit[] { return this.syncJob(this.grepJob(source, flags)).hits; }
+  grepAsync(source: string, flags: string | null): Promise<GrepHit[]> { return this.job(this.grepJob(source, flags)).then(r => r.hits); }
   unlinkedMentions(x: unknown): GrepHit[] { const j = this.mentionsJob(x); return j ? this.syncJob(j).hits : []; }
   unlinkedMentionsAsync(x: unknown): Promise<GrepHit[]> { const j = this.mentionsJob(x); return j ? this.job(j).then(r => r.hits) : Promise.resolve([]); }
   definePrimitives() {
-    const { L, S } = this;
-    const def = (name: string, args: string, doc: string, fn: (args: SchemeValue[]) => SchemeValue) => { const f = L.D(name, args, doc, fn); f.where = 'server'; return f; };
-    const list = (rows: object[]) => S.listOf(rows.map(r => this.toScm(r)));
-    def('notes-query', '. filters', 'Rows of the notes index matching the keyword FILTERS :kind :tag :text :path :linked-from :linked-to :task-kw :due-before, as alists.', (args) => list(this.query(this.filtersOf(args))));
-    def('notes-backlinks', 'file', 'The links into FILE (an id, a path without extension, a title or an alias), as alists.', ([x]) => list(this.backlinks(x)));
-    def('notes-file', 'id', 'The file record of ID (an id, a title or an alias), or #f.', ([x]) => { const id = this.fileIdOf(x); return id ? this.toScm(publicFile(this.files.get(id)!.rec.file)) : false; });
-    def('notes-tasks', '. filters', 'The tasks of the index, with the keyword FILTERS of notes-query.', (args) => list(this.query({ ...this.filtersOf(args), kind: 'task' })));
-    def('notes-cards', '[deck]', 'The flashcards of DECK, or all of them.', ([deck]) => list(this.derived().cards.filter(c => !deck || deck === false || c.deck === deck)));
-    def('notes-rebuild', '', 'Start a full rebuild of the notes index; notes-generation changes when it is done.', () => { this.rebuild().catch(e => this.log.warn('notes', { rebuild: e.message })); return true; });
-    def('notes-find', '[text]', 'Titles and aliases of the notes, those containing TEXT when given: the candidates of a completing read.', ([q]) => S.listOf(this.find(q === undefined || q === false ? '' : String(q))));
-    /* On a thread these block while the worker searches (S.Block); the plain forms wait on the sync channel. */
-    const self = this;
-    def('unlinked-mentions', 'file', 'Mentions of FILE\'s title or aliases in other notes that are not links, as #(path line column text).', ([x]) => S.listOf(this.unlinkedMentions(x)))
-      .gen = function* ([x]: SchemeValue[]): Generator<SchemeValue, SchemeValue, SchemeValue> { return S.listOf(yield new S.Block(self.unlinkedMentionsAsync(x), 'the notes worker')); };
-    const flagsOf = (flags: SchemeValue) => (flags === undefined || flags === false ? null : String(flags));
-    def('notes-grep', 'regexp [flags]', 'Search every note for REGEXP (a source string; FLAGS as for JavaScript, smart case when absent) in the index worker: a list of #(path line column text).', ([re, flags]) => S.listOf(this.grep(String(re), flagsOf(flags))))
-      .gen = function* ([re, flags]: SchemeValue[]): Generator<SchemeValue, SchemeValue, SchemeValue> { return S.listOf(yield new S.Block(self.grepAsync(String(re), flagsOf(flags)), 'the notes worker')); };
-    def('notes-ambiguous-links', '', 'Links whose target names several files, each with its candidates and the chosen (shortest) path.', () => list(this.derived().ambiguous));
+    installNotesPrimitives(this.L, this, {
+      rebuild: () => { this.rebuild().catch(e => this.log.warn('notes', { rebuild: e.message })); },
+      grep: (re, flags) => this.grep(re, flags),
+      grepAsync: (re, flags) => this.grepAsync(re, flags),
+      unlinkedMentions: file => this.unlinkedMentions(file),
+      unlinkedMentionsAsync: file => this.unlinkedMentionsAsync(file),
+    });
   }
 }
 

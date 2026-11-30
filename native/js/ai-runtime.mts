@@ -8,6 +8,8 @@ import type { Backend, RoundDelta, RoundResult } from '../../server/models.mts';
 import { Aborted, jsonToScheme } from '../../server/scheme-values.mts';
 import type { WireMessage } from '../../server/proto.mts';
 import type { SchemeGen } from '../../server/threads.mts';
+import { installStandaloneNotes } from './notes-runtime.mts';
+import { installStandaloneProcesses } from './process-runtime.mts';
 
 type NativeUrl = { url: string; protocol: string; hostname: string; port: string; origin: string; pathname: string; search: string };
 type HttpEvent = { status?: number; headers?: Record<string, string>; chunk?: Uint8Array; done?: boolean; error?: boolean };
@@ -96,6 +98,7 @@ function openHttp(S: typeof L.S): ModelsPlatform['open'] {
 
 function install() {
   const { Ed, L, EdNativeHost: H } = globalThis, { E } = Ed, { S } = L;
+  installStandaloneNotes();
   const log = { error: console.error, warn: console.warn, info: console.info, debug: console.debug };
   const conditionOf: AiOwner['conditionOf'] = e => ({ condition: e instanceof S.SchemeError ? e.kind : 'error',
     report: e instanceof S.SchemeError ? S.errorMessage(e) : 'AI operation failed', restarts: [], backtrace: [] });
@@ -279,6 +282,11 @@ function install() {
     })();
     return thread;
   }
+
+  installStandaloneProcesses({
+    get current() { return current; },
+    spawn: (body, opts) => spawn(body, opts),
+  });
 
   const owner: AiOwner = {
     Ed, L, log, sha256: N.aiSha256, randomUUID: () => crypto.randomUUID(),

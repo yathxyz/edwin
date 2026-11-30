@@ -10,7 +10,8 @@ import type { TestDir, EdwindChild, ClientOptions } from './edit-client.mts';
 import { FakeHub } from './fake-hub.mts';
 import type { PtySession } from './fake-hub.mts';
 import { Hub, inputFrames, PTY_INPUT_FRAME } from '../server/hub.mts';
-import { COLLECT_MAX_BYTES, stripAnsi, newSid, exitEvent } from '../server/process.mts';
+import { COLLECT_MAX_BYTES, newSid } from '../server/process.mts';
+import { stripAnsi, exitEvent } from '../src/process-registry.mts';
 
 let dir: TestDir, child: EdwindChild, hub: FakeHub, hubPath: string;
 before(async () => {

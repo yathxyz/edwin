@@ -30,7 +30,7 @@
 
 (define (babel--check)
   (unless (or (bound? '%babel-localize) (and (bound? '%image-server?) (%image-server?)))
-    (user-error "Blocks run in edwind; this Edwin has no server. Use standalone desktop Edwin, or start edwind with edwin --daemon and attach with edwinclient.")))
+    (user-error "This frame cannot run Babel blocks. Open the note in standalone desktop Edwin to run them.")))
 
 (define (babel--check-document)
   (babel--check)

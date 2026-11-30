@@ -47,8 +47,8 @@ function stripNativeAi(nativeDir: string): void {
     for (const specifier of module.dependencySpecifiers) {
       const target = path.posix.join(path.posix.dirname(file), specifier);
       if (!/^\.\.?\/(?:[\w.-]+\/)*[\w.-]+\.mts$/.test(specifier) ||
-          !(target.startsWith('server/') || target.startsWith('native/js/'))) {
-        throw new Error(`${file}: cannot embed import ${JSON.stringify(specifier)}; expected a relative .mts in server/ or native/js/`);
+          !(target.startsWith('server/') || target.startsWith('native/js/') || target.startsWith('src/'))) {
+        throw new Error(`${file}: cannot embed import ${JSON.stringify(specifier)}; expected a relative .mts in server/, native/js/, or src/`);
       }
       maxImportLength = Math.max(maxImportLength, specifier.length);
       record.imports.push([specifier, visit(target)]);

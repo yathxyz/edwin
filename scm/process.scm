@@ -1,7 +1,6 @@
-;;; process.scm --- one-shot shell calls and the shared hub process registry  -*- scheme -*-
+;;; process.scm --- shell calls and persistent PTY processes  -*- scheme -*-
 ;;
-;; edwind uses a card-less hub PTY (R4.44) for one-shot calls. Standalone desktop Edwin uses native
-;; pipes instead. The shared process registry and its process objects belong to edwind (R4.43).
+;; The native editor owns its PTYs. An attached frame works with edwind's hub sessions.
 
 (define (%process-opt opts key . default)
   "The value after keyword KEY in the keyword list OPTS, or DEFAULT (#f)."
@@ -26,8 +25,8 @@
 (define (call-process command . opts)
   "Run COMMAND (a shell string) to completion and return its exit status. Options: :shell :cwd :env :timeout
 and :buffer (a buffer, name or #t for the current buffer) to insert output at point. stdout and stderr are
-merged, with ANSI sequences stripped. In edwind the child sees a hub PTY and also accepts :size; standalone
-desktop Edwin uses local pipes."
+merged, with ANSI sequences stripped. :size (COLS . ROWS) selects a sized PTY. Standalone
+Edwin otherwise uses local pipes; edwind uses a hub PTY."
   (let* ((r (%call-process-on-host command opts))
          (buf (%process-opt opts ':buffer)))
     (cond ((eq? buf #t) (insert (cdr r)))
@@ -59,13 +58,13 @@ desktop Edwin uses local pipes."
                      "'")))
 
 (define (start-process name buffer program . args)
-  "Start PROGRAM with ARGS, quoted for the shell, as a hub process named NAME writing to BUFFER (R4.43)."
+  "Start PROGRAM with ARGS, quoted for the shell, as a PTY process named NAME writing to BUFFER."
   (make-process ':name name ':buffer buffer
                 ':command (let loop ((a args) (acc (%shell-quote-argument program)))
                             (if (null? a) acc (loop (cdr a) (string-append acc " " (%shell-quote-argument (car a))))))))
 
 (define (start-process-shell-command name buffer command)
-  "Start COMMAND (a shell command line) as a hub process named NAME writing to BUFFER."
+  "Start COMMAND (a shell command line) as a PTY process named NAME writing to BUFFER."
   (make-process ':name name ':buffer buffer ':command command))
 
 (define (process-send-region process start end)

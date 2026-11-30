@@ -567,6 +567,81 @@ fn export_shared_html_uses_the_live_buffer_without_saving_it() {
 }
 
 #[test]
+fn standalone_notes_backlinks_use_disk_and_unsaved_markdown() {
+    let d = workdir("standalone-notes-backlinks");
+    let notes = d.join("corpus");
+    std::fs::create_dir(&notes).unwrap();
+    let source = "# Source\n\nSaved source [[Target]]\n";
+    for (file, text) in [
+        ("target.md", "# Target\n\nOnly in target.\n"),
+        ("alt.md", "---\nid: offline-note-id\n---\n# Alternate\n\nUnopened alternate note. ^alt-anchor\n- TODO Corpus task\n"),
+        ("source.md", source),
+        ("external.md", "# External\n\nTarget occurs here without a link.\n"),
+        ("ignored.txt", "# Ignored\n\n[[Target]]\n"),
+    ] {
+        std::fs::write(notes.join(file), text).unwrap();
+    }
+    let mut t = Pty::spawn(
+        &d,
+        &["corpus/target.md"],
+        &[("EDWIN_NOTES_DIR", notes.to_str().unwrap())],
+    );
+    let backlinks = "\x1bxnotes-backlinks\r";
+    t.ready().wait_for(0, b"Only in target.");
+    t.keys_until(backlinks, b"source.md:3:");
+    t.keys_until("\x18o\x1bxmarkdown-unlinked-mentions\r", b"Target occurs here without a link.");
+    t.keys_until("\x1bxnotes-tasks\r", b"TODO Corpus task");
+    t.keys_until("\x1bxnotes-grep\r", b"Notes grep regexp:");
+    t.keys_until("Unopened alternate note\r", b"alt.md:6:");
+    t.keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
+    t.keys_until(
+        concat!(
+            r#"(let ((text (markdown-resolve-ref "Alternate#alt-anchor"))) (if (equal? text "Unopened alternate note.") (string-append "Unopened reference" " resolved") (error "Unexpected preview" text)))"#,
+            "\r",
+        ),
+        b"Unopened reference resolved",
+    );
+
+    // The dirty Markdown source replaces its saved link; the .txt link is not indexed.
+    t.keys_until(":e corpus/source.md\r", b"Saved source");
+    t.keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
+    t.keys_until(
+        concat!(
+            r##"(begin (erase-buffer) (insert "# Source\n\n[[Alternate]]\n") (goto-char 14) "##,
+            r#"(let ((old (notes-backlinks "Target")) (new (notes-backlinks "Alternate"))) "#,
+            r#"(if (and (null? old) (equal? (map (lambda (link) (cdr (assq 'srcFile link))) new) '("source.md"))) "#,
+            r#"(string-append "Unsaved overlay" " indexed") (error "Unexpected backlinks" old new))))"#,
+            "\r",
+        ),
+        b"Unsaved overlay indexed",
+    );
+    t.keys_until("\x1bxwiki-follow\r", b"Unopened alternate note.");
+    assert_eq!(read(notes.join("source.md")), source);
+
+    // Replace an unvisited note from outside the editor, after the first queries built the index.
+    let replacement = notes.join("pending.tmp");
+    let external = notes.join("external.md");
+    std::fs::write(&replacement, "# External\n\nChanged on disk.\n[[Target]]\n").unwrap();
+    std::fs::rename(&replacement, &external).unwrap();
+    t.keys_until(":e corpus/target.md\r", b"Only in target.");
+    t.keys_until(backlinks, b"external.md:4:");
+
+    std::fs::remove_file(external).unwrap();
+    t.keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
+    t.keys_until(
+        concat!(
+            r#"(let ((links (notes-backlinks "Target"))) (if (null? links) "#,
+            r#"(string-append "Deleted backlink" " gone") (error "Unexpected backlinks" links)))"#,
+            "\r",
+        ),
+        b"Deleted backlink gone",
+    );
+    t.keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(notes.join("source.md")), source);
+}
+
+#[test]
 fn large_interactive_visit_preserves_utf16_bom_and_crlf_when_saved() {
     let d = workdir("large-visit-coding");
     std::fs::write(d.join("origin.txt"), "original buffer\n").unwrap();
@@ -1058,9 +1133,6 @@ fn plus_line_col_counts_characters_and_stops_at_the_line_end() {
 
 #[test]
 fn attached_frame_has_no_edwind_only_editor_commands() {
-    if !have_node() {
-        return;
-    }
     fn catalog(t: &mut Pty, dir: &Path) -> std::collections::BTreeSet<String> {
         t.ready().keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
         t.keys("(with-current-buffer (get-buffer-create \" *command-catalog*\") (insert (%apropos-text \"^\")) (write-region #f #f \"commands.out\"))\r");
@@ -1078,9 +1150,19 @@ fn attached_frame_has_no_edwind_only_editor_commands() {
     }
     // Allow only controls about the attachment itself, not features with a missing local backend.
     const ATTACHMENT_ONLY: &[&str] = &["list-clients", "image-restart"];
+    const STANDALONE_NOTES: &[&str] = &["notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild"];
     let d = workdir("commands-standalone");
     let standalone = catalog(&mut Pty::spawn(&d, &[], &[]), &d);
     assert!(standalone.contains("find-file") && standalone.contains("ai-agent"));
+    for name in ["markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes", "recover-unsaved-edits"]
+        .into_iter()
+        .chain(STANDALONE_NOTES.iter().copied())
+    {
+        assert!(standalone.contains(name), "standalone command missing: {name}");
+    }
+    if !have_node() {
+        return;
+    }
     for hub_enabled in [false, true] {
         let up = if hub_enabled { EdwindUp::start_with_agent_hub() } else { EdwindUp::start() };
         let d = workdir("commands-attached");
@@ -1094,6 +1176,101 @@ fn attached_frame_has_no_edwind_only_editor_commands() {
             .collect();
         assert!(missing.is_empty(), "hub enabled {hub_enabled}: attached-only editor commands: {missing:?}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_processes_use_native_ptys_and_report_their_lifecycle() {
+    #[track_caller]
+    fn eval(t: &mut Pty, form: &str, result: &[u8]) {
+        t.keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
+        t.keys(&form.replace('\n', " "));
+        t.keys_until("\r", result);
+    }
+
+    let d = workdir("standalone-processes");
+    let mut t = Pty::spawn(&d, &[], &[]);
+    t.ready();
+    eval(
+        &mut t,
+        r#"(begin
+          (define fixture-output "")
+          (define fixture-event #f)
+          (define fixture-process
+            (make-process :name "pty-fixture" :shell "sh" :buffer "*pty-fixture*"
+              :command "stty -echo && trap 'printf final; trap - INT; kill -s INT \"$$\"' INT && printf first && IFS= read -r line && printf '%s' \"$line\" && IFS= read -r line"
+              :filter (lambda (p text) (set! fixture-output (string-append fixture-output text)))
+              :sentinel (lambda (p event)
+                (set! fixture-event event)
+                (set! fixture-output (string-append fixture-output "|sentinel")))))
+          (define (await-fixture-output expected)
+            (let loop ()
+              (unless (equal? fixture-output expected)
+                (unless (accept-process-output fixture-process 5)
+                  (error "Unexpected PTY output" fixture-output))
+                (loop))))
+          (await-fixture-output "first")
+          (list (process? fixture-process) (process-live-p fixture-process)
+                (eq? fixture-process (get-process "pty-fixture"))
+                (eq? fixture-process (get-buffer-process "*pty-fixture*"))))"#,
+        b"(#t #t #t #t)",
+    );
+
+    t.keys_until("\x1bxlist-processes\r", b"pty-fixture");
+    eval(
+        &mut t,
+        r#"(let* ((text (with-current-buffer "*Process List*" (buffer-string)))
+                  (row (cadr (string-split text #\newline)))
+                  (fields (filter (lambda (s) (not (string-null? s))) (string-split row #\space)))
+                  (pid (string->number (cadr fields))))
+             (list (equal? (car fields) (process-name fixture-process))
+                   (and (integer? pid) (> pid 0) (= pid (process-id fixture-process)))
+                   (caddr fields) (cadddr fields)))"#,
+        br#"(#t #t "run" "*pty-fixture*")"#,
+    );
+
+    // Wait for the input-driven output before Ctrl-C flushes input. The trap
+    // writes one last chunk before dying with SIGINT; the sentinel must follow it.
+    eval(
+        &mut t,
+        r#"(begin
+          (process-send-string fixture-process "second\n")
+          (await-fixture-output "firstsecond")
+          (interrupt-process fixture-process)
+          (list (process-wait fixture-process 5) (process-status fixture-process)
+                (process-exit-status fixture-process) (process-live-p fixture-process)
+                fixture-output fixture-event))"#,
+        br#"(2 signal 2 #f "firstsecondfinal|sentinel" "interrupt\n")"#,
+    );
+
+    eval(
+        &mut t,
+        r#"(let* ((p (start-process "argv-fixture" "*argv*" "sh"
+                         "-c" "printf '%s' \"$1\"; exit 7" "sh" "space 'quoted'"))
+                  (status (process-wait p 5)))
+             (list status (process-status p)
+                   (with-current-buffer "*argv*" (car (string-split (buffer-string) #\newline)))))"#,
+        br#"(7 exit "space 'quoted'")"#,
+    );
+    eval(
+        &mut t,
+        r#"(let* ((p (start-process-shell-command "kill-fixture" "*kill*" "printf ready; exec cat"))
+                  (output (accept-process-output p 5))
+                  (live (process-live-p p)))
+             (kill-process p)
+             (list output live (process-wait p 5) (process-status p)
+                   (get-process "kill-fixture") (memq p (process-list))))"#,
+        b"(#t #t 9 deleted #f #f)",
+    );
+    eval(
+        &mut t,
+        r#"(let ((status (call-process "test -t 0 && test -t 1 && stty size"
+                            :shell "sh" :size '(77 . 23) :timeout 5 :buffer "*size-fixture*")))
+             (list status (with-current-buffer "*size-fixture*" (buffer-string))))"#,
+        br#"(0 "23 77\n")"#,
+    );
+    t.keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
 }
 
 #[test]
@@ -1938,6 +2115,55 @@ fn module_approval_shows_provenance_and_pages_through_a_long_url() {
     assert_eq!(t.exit(), 0);
 }
 
+fn recovery_records(d: &Path) -> Vec<PathBuf> {
+    let entries = match std::fs::read_dir(d.join("state/edwin/recovery")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => panic!("reading recovery journal: {e}"),
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension() == Some(OsStr::new("json")))
+        .collect()
+}
+
+#[test]
+fn sigkill_recovers_unsaved_edits_on_standalone_startup() {
+    const BEFORE: &str = "original\n";
+    const AFTER: &str = "original recovered\n";
+    let d = workdir("standalone-recovery");
+    let file = d.join("note.txt");
+    std::fs::write(&file, BEFORE).unwrap();
+    let file = file.canonicalize().unwrap();
+
+    let mut t = Pty::spawn(&d, &["note.txt"], &[]);
+    t.ready().keys("A recovered");
+    let record = t.wait_until("published recovery record with the complete edit", |_| {
+        let records = recovery_records(&d);
+        let [path] = records.as_slice() else { return None; };
+        let record: serde_json::Value = serde_json::from_str(&read(path)).unwrap();
+        (record["text"].as_str() == Some(AFTER)).then_some(record)
+    });
+    assert_eq!(record["file"].as_str(), file.to_str());
+    assert!(record.get("stamp").is_some(), "missing stamp in {record}");
+    t.signal(libc::SIGKILL);
+    assert_eq!(t.exit(), 128 + libc::SIGKILL);
+    assert_eq!(std::fs::read(&file).unwrap(), BEFORE.as_bytes());
+
+    // Reuse HOME without asking startup to visit the affected file.
+    let mut t = Pty::spawn(&d, &[], &[]);
+    t.wait_for(0, b"Recover unsaved edits for");
+    let from = t.out.len();
+    t.keys_until("y", b"Recovered unsaved edits for note.txt");
+    t.wait_for(from, AFTER.strip_suffix('\n').unwrap().as_bytes());
+    t.keys_until(":w\r", b"Wrote note.txt");
+    assert_eq!(std::fs::read(&file).unwrap(), AFTER.as_bytes());
+    t.wait_until("no recovery records after saving", |_| {
+        recovery_records(&d).is_empty().then_some(())
+    });
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
 fn terminal_loss_rescues_changes(name: &str, sig: Option<libc::c_int>, code: i32) {
     let d = workdir(name);
     std::fs::write(d.join("r.txt"), "r\n").unwrap();
@@ -1953,12 +2179,10 @@ fn terminal_loss_rescues_changes(name: &str, sig: Option<libc::c_int>, code: i32
         assert_eq!(t.exit(), code);
     }
     assert_eq!(read(d.join("r.txt")), "r\n");
-    let rescue: Vec<_> = std::fs::read_dir(d.join("state/edwin/rescue"))
-        .unwrap()
-        .flatten()
-        .collect();
-    assert_eq!(rescue.len(), 1);
-    assert_eq!(read(rescue[0].path()), "rrescued\n");
+    let records = recovery_records(&d);
+    assert_eq!(records.len(), 1, "recovery records: {records:?}");
+    let record: serde_json::Value = serde_json::from_str(&read(&records[0])).unwrap();
+    assert_eq!(record["text"].as_str(), Some("rrescued\n"));
 }
 
 #[test]

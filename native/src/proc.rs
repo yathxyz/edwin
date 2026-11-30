@@ -1,16 +1,16 @@
 //! Child processes, for the frame's TypeScript (and through it compile, grep, shell commands, git, jj, formatters
 //! and language servers): one implementation for every area.
 //!
-//! A child is an argv run as it is, never through a shell. Its standard input, output and error are pipes (output
-//! and error one pipe when merged) that sys::wait polls with everything else, so a child never blocks the loop:
-//! what it writes reaches JS as text as it comes, what JS writes to it is queued and written as the pipe takes it.
+//! A child is an argv run as it is, never through a shell. Its standard IO uses pipes (output and error
+//! one pipe when merged) or a PTY. sys::wait polls them with everything else so a child never blocks the loop:
+//! what it writes reaches JS as text as it comes, what JS writes is queued and sent as the descriptor takes it.
 //! SIGCHLD wakes the loop. Each child's exit is observed without reaping its PID until its process group
 //! has been cleaned up. Exit is delivered after a bounded output drain, with stdout marked complete only
 //! on EOF. At most MAX_CHILDREN run at once; at editor exit TERM then KILL ends their process groups.
 //!
-//! The child starts in a session of its own (setsid), so it has no controlling terminal (a git or ssh that would
-//! ask on /dev/tty fails instead of fighting the raw terminal Edwin holds) and a signal sent to its process group
-//! reaches what it started too; it inherits no descriptor but its three.
+//! The child starts in a session of its own (setsid), with no controlling terminal unless given a PTY.
+//! A pipe child asking for /dev/tty fails instead of fighting Edwin's terminal. A signal sent to the child's
+//! process group reaches descendants in that group too; the child inherits no descriptor but its three.
 
 use crate::program::Pipes;
 use std::borrow::Cow;
@@ -18,11 +18,11 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Child as StdChild, Command};
+use std::process::{Child as StdChild, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Children running at once (counted until reaped): a spawn past it is refused.
@@ -38,6 +38,8 @@ const DRAIN_GRACE: Duration = Duration::from_millis(100);
 const DRAIN_READS: usize = 32;
 /// At most one CHUNK of stdin and this many writes per service turn, even with a very fast reader.
 const WRITE_CALLS: usize = 16;
+/// The default canonical terminal's EOF key (Ctrl-D).
+const PTY_EOF: &[u8] = b"\x04";
 
 /// What to run and how.
 #[derive(Default)]
@@ -61,6 +63,8 @@ pub struct Spec {
     pub raw_stdout: bool,
     /// Standard error into the output pipe, interleaved as written (compile).
     pub merge: bool,
+    /// Attach all three standard streams to a new controlling terminal with [columns, rows].
+    pub pty: Option<[u16; 2]>,
 }
 
 pub struct PathStamps {
@@ -74,6 +78,7 @@ pub struct Exit {
     /// Its exit status, or None when a signal ended it.
     pub code: Option<i32>,
     pub signal: Option<String>,
+    pub signal_number: Option<libc::c_int>,
     pub timed_out: bool,
     pub truncated: bool,
     /// The actual end of stdout was read, rather than dropping the pipe or encountering an error.
@@ -110,8 +115,9 @@ struct Proc {
     argv: Vec<OsString>,
     stdin: Option<PipeWriter>,
     inq: VecDeque<u8>,
-    /// Close standard input once the queue is written.
+    /// Close standard input once the queue is written (sending Ctrl-D for a PTY).
     close_stdin: bool,
+    pty: bool,
     out: Stream,
     err: Stream,
     bytes: usize,
@@ -252,6 +258,43 @@ pub fn spawn(spec: Spec) -> Result<u32, String> {
     spawn_opened(spec, pinned)
 }
 
+fn pty_stdio(cmd: &mut Command, [cols, rows]: [u16; 2]) -> io::Result<Pipes> {
+    let own_fd = |fd| {
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: the two calls below return new descriptors on success.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    };
+    // Set flags at open time so even a concurrent fork cannot leak these descriptors across exec.
+    // SAFETY: posix_openpt and grantpt/unlockpt use only these flags and the live master descriptor.
+    let master = own_fd(unsafe {
+        libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NONBLOCK)
+    })?;
+    let fd = master.as_raw_fd();
+    if unsafe { libc::grantpt(fd) } < 0 || unsafe { libc::unlockpt(fd) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: TIOCGPTPEER takes open flags and returns the blocking slave in the master's devpts instance.
+    let slave = own_fd(unsafe {
+        libc::ioctl(fd, libc::TIOCGPTPEER, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC)
+    })?;
+    let size = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: TIOCSWINSZ reads the live winsize through this pointer.
+    if unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &size) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    cmd.stdin(Stdio::from(slave.try_clone()?))
+        .stdout(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::from(slave));
+    // Separate handles let the existing read and write paths close independently.
+    Ok(Pipes {
+        stdin: Some(PipeWriter::from(master.try_clone()?)),
+        output: [Some(PipeReader::from(master)), None],
+    })
+}
+
 fn spawn_opened(spec: Spec, pinned: Option<PinnedPaths>) -> Result<u32, String> {
     let program = &spec.argv[0];
     let err = |e: io::Error| format!("cannot run {}: {}", program.to_string_lossy(), os_msg(&e));
@@ -273,9 +316,23 @@ fn spawn_opened(spec: Spec, pinned: Option<PinnedPaths>) -> Result<u32, String> 
             };
         }
     }
-    let Pipes { stdin, output: [out, err_out] } =
-        Pipes::new(&mut cmd, true, spec.merge).map_err(err)?;
+    let Pipes { stdin, output: [out, err_out] } = match spec.pty {
+        Some(size) => pty_stdio(&mut cmd, size),
+        None => Pipes::new(&mut cmd, true, spec.merge),
+    }.map_err(err)?;
     crate::sys::configure_child_session(&mut cmd, true);
+    if spec.pty.is_some() {
+        // SAFETY: Rust has installed stdio and the session hook has called setsid. Only an ioctl
+        // on the slave is needed; this hook must precede any pinned exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     if let Some(paths) = pinned {
         paths.configure(&mut cmd, &spec).map_err(err)?;
     }
@@ -296,6 +353,7 @@ fn spawn_opened(spec: Spec, pinned: Option<PinnedPaths>) -> Result<u32, String> 
         stdin,
         inq: VecDeque::new(),
         close_stdin: false,
+        pty: spec.pty.is_some(),
         out: Stream {
             file: out,
             ..Stream::default()
@@ -330,7 +388,7 @@ impl Proc {
     fn signal(&self, sig: libc::c_int) -> bool {
         crate::sys::signal_process_group(self.child.id(), sig)
     }
-    /// Write what the pipe takes now; a child that closed its input (EPIPE) gets no more.
+    /// Write what the descriptor takes now; a child that closed its input gets no more.
     fn flush(&mut self) {
         let Some(f) = self.stdin.as_mut() else {
             self.inq.clear();
@@ -339,12 +397,18 @@ impl Proc {
         let mut remaining = CHUNK;
         for _ in 0..WRITE_CALLS {
             let bytes = self.inq.as_slices().0;
+            let pending_eof = bytes.is_empty() && self.pty && self.close_stdin;
+            let bytes = if pending_eof { PTY_EOF } else { bytes };
             let n = bytes.len().min(remaining);
             if n == 0 {
                 break;
             }
             match f.write(&bytes[..n]) {
                 Ok(k) if k != 0 => {
+                    if pending_eof {
+                        self.stdin = None;
+                        return;
+                    }
                     self.inq.drain(..k);
                     remaining -= k;
                 }
@@ -357,7 +421,7 @@ impl Proc {
                 }
             }
         }
-        if self.inq.is_empty() && self.close_stdin {
+        if self.inq.is_empty() && self.close_stdin && !self.pty {
             self.stdin = None;
         }
     }
@@ -385,6 +449,8 @@ impl Proc {
                 Ok(k) => k,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
                 Err(e) if was_interrupted(&e) => continue,
+                // The Linux PTY master reports EIO when its last slave descriptor closes.
+                Err(e) if self.pty && e.raw_os_error() == Some(libc::EIO) => 0,
                 Err(e) => {
                     s.file = None;
                     s.carry.clear();
@@ -395,6 +461,10 @@ impl Proc {
             if k == 0 {
                 s.eof = true;
                 s.file = None;
+                if self.pty {
+                    self.stdin = None;
+                    self.inq.clear();
+                }
                 let rest = std::mem::take(&mut s.carry);
                 if !rest.is_empty() {
                     // It ended inside a UTF-8 sequence.
@@ -530,12 +600,12 @@ pub fn write(id: u32, bytes: &[u8]) -> Result<bool, String> {
     })
 }
 
-/// Close the child's standard input once what was written reaches it.
+/// Close the child's standard input once what was written reaches it, or send Ctrl-D to a PTY.
 pub fn close_stdin(id: u32) {
     ST.with(|st| {
         if let Some(p) = st.borrow_mut().procs.get_mut(&id) {
             p.close_stdin = true;
-            if p.inq.is_empty() {
+            if p.inq.is_empty() && !p.pty {
                 p.stdin = None;
             }
         }
@@ -583,6 +653,11 @@ fn signal_name(sig: libc::c_int) -> String {
 /// SIG to the child ID and what it started. false: no such child running.
 pub fn kill(id: u32, sig: libc::c_int) -> bool {
     ST.with(|st| st.borrow().procs.get(&id).is_some_and(|p| p.signal(sig)))
+}
+
+/// The OS PID of a child that has not been reaped; no allocation or argv copy.
+pub fn pid(id: u32) -> Option<u32> {
+    ST.with(|st| st.borrow().procs.get(&id).map(|p| p.child.id()))
 }
 
 /// The children not yet reported ended: id, pid, argv.
@@ -635,7 +710,7 @@ pub fn poll_fds(mut add: impl FnMut(RawFd, i16)) {
 fn each_pipe(mut add: impl FnMut(RawFd, i16, u32, Pipe)) {
     ST.with(|st| {
         for (&id, p) in &st.borrow().procs {
-            if let Some(f) = p.stdin.as_ref().filter(|_| !p.inq.is_empty()) {
+            if let Some(f) = p.stdin.as_ref().filter(|_| !p.inq.is_empty() || (p.pty && p.close_stdin)) {
                 add(f.as_raw_fd(), libc::POLLOUT, id, Pipe::In);
             }
             if let Some(f) = &p.out.file {
@@ -719,9 +794,11 @@ pub fn service(fds: &[libc::pollfd], tags: &[(u32, Pipe)], ev: &mut Vec<Event>) 
                 p.signal(libc::SIGKILL);
             }
             let status = p.child.wait();
+            let signal_number = status.as_ref().ok().and_then(|s| s.signal());
             let exit = Exit {
                 code: status.as_ref().ok().and_then(|s| s.code()),
-                signal: status.as_ref().ok().and_then(|s| s.signal()).map(signal_name),
+                signal: signal_number.map(signal_name),
+                signal_number,
                 timed_out: p.timed_out,
                 truncated: p.truncated,
                 stdout_complete: p.out.eof,
@@ -850,6 +927,57 @@ mod tests {
             }
         }
         panic!("no pid from process {id}");
+    }
+
+    #[test]
+    fn reviewed_pty_has_a_sized_controlling_terminal_and_drains_through_eof() {
+        let _g = serial();
+        let shell = test_shell();
+        let cwd = std::env::current_dir().unwrap();
+        let pin = PathStamps {
+            executable: sys::file_stamp(&shell).unwrap(),
+            cwd: sys::directory_stamp(&cwd).unwrap(),
+        };
+        let id = spawn(Spec {
+            argv: vec![
+                shell.into_os_string(),
+                "-ec".into(),
+                r#"test -t 0 && test -t 1 && test -t 2 || exit 2
+                   stty -echo
+                   printf '%s\n' "$$"
+                   IFS= read -r line
+                   if IFS= read -r extra; then exit 3; fi
+                   stty size </dev/tty
+                   printf 'input: %s\n' "$line"
+                   printf 'stderr\n' >&2"#.into(),
+            ],
+            cwd: Some(cwd.into_os_string()),
+            pin: Some(pin),
+            pty: Some([123, 45]),
+            timeout: Some(LONG),
+            ..Spec::default()
+        }).unwrap();
+        ST.with(|st| {
+            let st = st.borrow();
+            let p = &st.procs[&id];
+            for fd in [p.stdin.as_ref().unwrap().as_raw_fd(), p.out.file.as_ref().unwrap().as_raw_fd()] {
+                // SAFETY: both fcntl queries only read flags of the still-owned descriptors.
+                let status = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                assert!(status >= 0 && status & libc::O_NONBLOCK != 0);
+                assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+            }
+        });
+        assert_eq!(pid(id), Some(read_pid(id)));
+        assert!(write(id, b"one line\n").unwrap());
+        close_stdin(id);
+        close_stdin(id);
+        assert!(!write(id, b"late").unwrap());
+        let (out, err, exit) = finish(id, LONG);
+        assert_eq!(out, "45 123\r\ninput: one line\r\nstderr\r\n");
+        assert_eq!(err, "");
+        assert_eq!(exit, Exit { code: Some(0), stdout_complete: true, ..Exit::default() });
+        assert_eq!(pid(id), None);
     }
 
     #[test]
@@ -1115,19 +1243,22 @@ mod tests {
     #[test]
     fn kill_ends_the_child_and_what_it_started() {
         let _g = serial();
-        // sh is the child here only to start a grandchild; the argv is still one program and its arguments.
-        let id = run(&["sh", "-c", "sleep 30 & echo $!; wait"], |_| {});
-        let gpid = read_pid(id);
-        let pid = list()[0].1;
-        assert_eq!(list()[0].2, ["sh", "-c", "sleep 30 & echo $!; wait"].map(OsString::from));
-        assert!(kill(id, signal_number("TERM").unwrap()));
-        let (_, _, x) = finish(id, LONG);
-        assert_eq!(x.code, None);
-        assert_eq!(x.signal.as_deref(), Some("TERM"));
-        assert!(reaped(pid));
-        assert_stopped(gpid);
-        // Reaped: no signal reaches the pid again.
-        assert!(!kill(id, libc::SIGKILL));
+        for pty in [None, Some([80, 24])] {
+            // sh is the child here only to start a grandchild; the argv is still one program and its arguments.
+            let id = run(&["sh", "-c", "sleep 30 & echo $!; wait"], |s| s.pty = pty);
+            let gpid = read_pid(id);
+            let pid = list()[0].1;
+            assert_eq!(list()[0].2, ["sh", "-c", "sleep 30 & echo $!; wait"].map(OsString::from));
+            assert!(kill(id, signal_number("TERM").unwrap()));
+            let (_, _, x) = finish(id, LONG);
+            assert_eq!(x.code, None);
+            assert_eq!(x.signal.as_deref(), Some("TERM"));
+            assert_eq!(x.signal_number, Some(libc::SIGTERM));
+            assert!(reaped(pid));
+            assert_stopped(gpid);
+            // Reaped: no signal reaches the pid again.
+            assert!(!kill(id, libc::SIGKILL));
+        }
     }
 
     #[test]
@@ -1211,12 +1342,17 @@ mod tests {
     #[test]
     fn max_bytes_cuts_the_output_and_ends_the_child() {
         let _g = serial();
-        let id = run(&["yes"], |s| s.max_bytes = Some(10_000));
-        let (out, _, x) = finish(id, LONG);
-        assert_eq!(out.len(), 10_000);
-        assert!(x.truncated);
-        assert!(!x.stdout_complete);
-        assert_eq!(x.signal.as_deref(), Some("KILL"));
+        for pty in [None, Some([80, 24])] {
+            let id = run(&["yes"], |s| {
+                s.max_bytes = Some(10_000);
+                s.pty = pty;
+            });
+            let (out, _, x) = finish(id, LONG);
+            assert_eq!(out.len(), 10_000);
+            assert!(x.truncated);
+            assert!(!x.stdout_complete);
+            assert_eq!(x.signal.as_deref(), Some("KILL"));
+        }
     }
 
     #[test]

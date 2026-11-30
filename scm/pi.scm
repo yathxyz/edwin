@@ -61,7 +61,7 @@ model. Custom tools always require an exact live review. :confirm #t requests re
 
 (define (pi--require-edwind)
   (unless (bound? '%pi-session)
-    (user-error "pi agent turns need edwind for the saved session, model backend and tool approval. Start edwind with `edwin --daemon`, then connect with `edwinclient`.")))
+    (user-error "Legacy pi sessions are not available in this editor. For local Markdown chat, use gptel-send in desktop Edwin.")))
 
 (define (pi--session buf)
   (pi--require-edwind)

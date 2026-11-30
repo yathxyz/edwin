@@ -333,6 +333,7 @@ async function quit(code: number) {
      main.rs ends any child still left. */
   try { await Ed.lsp.shutdownAll(); } catch (e) { console.error(e); }
   await jobsStopped;
+  globalThis.EdNativeRecovery?.close();
   try { host.suspend!(); } catch (e) { console.error(e); }
   finish(code, attached?.unconfirmed ? `${NAME}: edwind had not confirmed ${attached.unconfirmed} edit(s) when ${NAME} quit` : undefined);
 }
@@ -352,14 +353,16 @@ Ed.hooks.suspendFrame = () => {
   }
 };
 
-/* Modified files when the terminal hangs up or edwin is killed: copied into the state directory's rescue/,
-   since nobody can be asked any more. */
+/* Legacy rescue for SSH buffers and attached frames' local files. Standalone local files
+   use the journal, which also covers uncatchable termination. */
 function rescue() {
   const dir = H.join(host.dirs!.state, 'rescue'), stamp = new Date().toISOString().replace(/[:.]/g, '-');
   try { N.mkdirs(dir); } catch (e) { return; }
   for (const b of E.buffers) {
     if (!b.file || !b.modified || b.shared) continue;
-    const name = Ed.hooks.remoteFiles?.isPath(b.file) ? 'ssh-' + crypto.randomUUID() : H.resolve(b.file).replace(/\//g, '%');
+    const remote = Ed.hooks.remoteFiles?.isPath(b.file);
+    if (globalThis.EdNativeRecovery && !remote) continue;
+    const name = remote ? 'ssh-' + crypto.randomUUID() : H.resolve(b.file).replace(/\//g, '%');
     try { N.writeFile(H.join(dir, `${name}.${stamp}`), b.text); } catch (e) { console.error('rescue: ' + e.message); }
   }
 }
@@ -410,6 +413,7 @@ globalThis.__native.handlers.signal = name => {
     if (terminalActive) { size = N.ttySize(); if (frame) Ed.display.input(frame, { type: 'resize' }); }
   } else if (name === 'TSTP') Ed.hooks.suspendFrame!();
   else if (name === 'HUP' || name === 'TERM' || name === 'INT' || name === 'QUIT') {
+    globalThis.EdNativeRecovery?.flush();
     rescue();
     try { host.suspend!(); } catch (e) { /* best effort */ }
     finish(name === 'HUP' ? 1 : 128 + ({ INT: 2, QUIT: 3, TERM: 15 })[name]);
@@ -526,6 +530,7 @@ async function start() {
     screen?.bindScaleKeys();
     (N as typeof N & { loadAi(): void }).loadAi();
     (globalThis as typeof globalThis & { EdNativeAi: { install(): void } }).EdNativeAi.install();
+    N.load('native/recovery');
     Ed.loadUserInit();
   }
   screen?.restoreFont(host);
@@ -601,8 +606,13 @@ async function start() {
     catch (e) { finish(1, `${NAME}: ${Ed.errorText(e)}`); return; }
   } else if (!restored && !edwind && noFiles) EdStartScreen.show();
   Ed.render();
-  /* As the key <cmd:NAME> (the window's close button's way), after +LINE:COL has placed point. */
-  if (opts.funcall !== null) Ed.feedKey(`<cmd:${opts.funcall}>`);
+  const recovery = globalThis.EdNativeRecovery;
+  // A recovery prompt must read keys inside the command loop, not race its top-level waiter.
+  if (recovery) Ed.deferCommand(async () => {
+    await recovery.offer(true);
+    if (opts.funcall !== null) Ed.feedKey(`<cmd:${opts.funcall}>`);
+  });
+  else if (opts.funcall !== null) Ed.feedKey(`<cmd:${opts.funcall}>`);
   if (N.env('EDWIN_TRACE')) setTimeout(() => trace('first draw'), 0);
 }
 start().catch(e => finish(70, `${NAME}: ` + (e && e.stack || e)));
