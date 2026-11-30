@@ -9,6 +9,8 @@
 - Standalone desktop Edwin runs Markdown Babel blocks locally after
   confirmation and can tangle them to reviewed files. Shared notes still use
   edwind's Babel and process hub.
+- [Inline widgets](widgets.md) edit their source literals, and Scheme blocks can
+  display pictures and animate while visible.
 - Standalone `edwin` and `edwin -g` run [AI chat, scoped agent turns](ai-sessions.md)
   and [inline completion](ai-completion.md) in process. Attached frames keep
   using edwind. Both use the same [model settings and credentials](ai-backends.md)
