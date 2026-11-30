@@ -98,6 +98,6 @@ pub struct Ready {
     pub signals: Vec<&'static str>,
     pub socket_lines: Vec<(u32, Option<String>)>,
     pub tty_gone: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub procs: Vec<crate::proc::Event>,
 }

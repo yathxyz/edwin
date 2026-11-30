@@ -15,7 +15,9 @@ use crate::workers::{
     count as worker_count, create as worker_create, post as worker_post, terminate as worker_terminate,
 };
 #[cfg(target_os = "linux")]
-use crate::{open, proc};
+use crate::open;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::proc;
 #[cfg(unix)]
 use crate::syntax;
 use crate::{bridge, program, sources, sys};
@@ -47,7 +49,7 @@ pub fn exit_code() -> Option<i32> {
 }
 /// Nothing left that could wake the loop: no terminal, no socket and no child (timers are JS's to report).
 pub fn idle_without_work() -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if proc::count() != 0 {
         return false;
     }
@@ -2127,7 +2129,7 @@ fn sock_close(
 }
 
 /* ---------- child processes (proc.rs): argv only, never a shell ---------- */
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// procSpawn(argv, options): the child's id; throws on failure.
 fn proc_spawn(
     scope: &mut v8::HandleScope,
@@ -2149,7 +2151,7 @@ fn proc_spawn(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// Option K of O, unless it is undefined or null.
 fn opt<'s>(
     scope: &mut v8::HandleScope<'s>,
@@ -2161,7 +2163,7 @@ fn opt<'s>(
     Ok((!value.is_null_or_undefined()).then_some(value))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// A count of milliseconds or bytes: a number, finite and not negative.
 fn amount(scope: &mut v8::HandleScope, v: v8::Local<v8::Value>, k: &str) -> Result<f64, String> {
     v.number_value(scope)
@@ -2170,7 +2172,7 @@ fn amount(scope: &mut v8::HandleScope, v: v8::Local<v8::Value>, k: &str) -> Resu
             "procSpawn: {k} is not a number of milliseconds or bytes"
         ))
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn proc_spec<'s>(
     scope: &mut v8::HandleScope<'s>,
     args: &v8::FunctionCallbackArguments,
@@ -2193,6 +2195,7 @@ fn proc_spec<'s>(
     if let Some(v) = get(scope, "cwd")? {
         spec.cwd = Some(proc_arg(scope, v).ok_or("procSpawn: invalid cwd")?);
     }
+    #[cfg(target_os = "linux")]
     if let Some(v) = get(scope, "pin")? {
         let pin = v.try_cast::<v8::Object>().map_err(|_| "procSpawn: invalid pin")?;
         let stamp = |scope: &mut v8::HandleScope<'s>, key: &str| -> Result<String, String> {
@@ -2205,6 +2208,11 @@ fn proc_spec<'s>(
             executable: stamp(scope, "executable")?,
             cwd: stamp(scope, "cwd")?,
         });
+    }
+    // Darwin cannot execute the approved executable by descriptor. Never run its pathname instead.
+    #[cfg(target_os = "macos")]
+    if get(scope, "pin")?.is_some() {
+        return Err("procSpawn: reviewed process pinning is not supported on macOS".into());
     }
     if let Some(v) = get(scope, "env")? {
         let env =
@@ -2252,13 +2260,13 @@ fn proc_spec<'s>(
     Ok(spec)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn proc_arg<'s>(scope: &mut v8::HandleScope<'s>, value: v8::Local<'s, v8::Value>) -> Option<OsString> {
     let text = value.to_string(scope)?;
     os_string::from_js(scope, text)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// procWrite(id, text): queued for the child's standard input; false once that is closed.
 fn proc_write(
     scope: &mut v8::HandleScope,
@@ -2272,7 +2280,7 @@ fn proc_write(
         Err(e) => throw(scope, &e),
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn proc_close_stdin(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -2282,7 +2290,7 @@ fn proc_close_stdin(
     proc::close_stdin(id);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// procKill(id, signal = 'TERM'): to the child and what it started; false when it is not running.
 fn proc_kill(
     scope: &mut v8::HandleScope,
@@ -2301,7 +2309,7 @@ fn proc_kill(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// procPid(id): the OS child PID, or null once the process no longer exists.
 fn proc_pid(
     scope: &mut v8::HandleScope,
@@ -2315,7 +2323,7 @@ fn proc_pid(
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// procList(): [{id, pid, argv}] of the children not yet reported ended.
 fn proc_list(
     scope: &mut v8::HandleScope,
@@ -2545,7 +2553,7 @@ fn syn_free(
     rv.set(v8::Boolean::new(scope, syntax::free(id)).into());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// A child's event as the arguments of __native.proc: (id, 'out' | 'err', text) or (id, 'exit', {code, signal,
 /// signalNumber?, timedOut, truncated, stdoutComplete, error?}).
 pub fn proc_event<'s>(
@@ -2951,12 +2959,12 @@ macro_rules! natives {
             "withStorageLock" with_storage_lock,
             "tryStateLock" try_state_lock, "releaseStateLock" release_state_lock,
             "sshInputCreate" ssh_input_create, "sshInputAppend" ssh_input_append, "sshInputDrop" ssh_input_drop,
-            #[cfg(target_os = "linux")] "procSpawn" proc_spawn,
-            #[cfg(target_os = "linux")] "procWrite" proc_write,
-            #[cfg(target_os = "linux")] "procCloseStdin" proc_close_stdin,
-            #[cfg(target_os = "linux")] "procKill" proc_kill,
-            #[cfg(target_os = "linux")] "procList" proc_list,
-            #[cfg(target_os = "linux")] "procPid" proc_pid,
+            #[cfg(any(target_os = "linux", target_os = "macos"))] "procSpawn" proc_spawn,
+            #[cfg(any(target_os = "linux", target_os = "macos"))] "procWrite" proc_write,
+            #[cfg(any(target_os = "linux", target_os = "macos"))] "procCloseStdin" proc_close_stdin,
+            #[cfg(any(target_os = "linux", target_os = "macos"))] "procKill" proc_kill,
+            #[cfg(any(target_os = "linux", target_os = "macos"))] "procList" proc_list,
+            #[cfg(any(target_os = "linux", target_os = "macos"))] "procPid" proc_pid,
             #[cfg(target_os = "linux")] "openExternal" open_external,
             #[cfg(unix)] "synLoad" syn_load,
             #[cfg(unix)] "synParse" syn_parse,
@@ -3083,6 +3091,28 @@ mod tests {
                   catch (caught) { return caught === exception && __n.procList().length === before; }
                   return false;
                 });
+            "#).unwrap();
+            let value = v8::Script::compile(scope, body, None).unwrap().run(scope).unwrap();
+            assert!(value.is_true());
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn proc_spawn_refuses_reviewed_pins_without_launching() {
+        on_v8(|| {
+            let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+            let scope = &mut v8::HandleScope::new(isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            super::install(scope, context);
+            let body = v8::String::new(scope, r#"
+                const before = __n.procList().length;
+                let error;
+                try { __n.procSpawn(['/bin/true'], { cwd: '/', pin: { executable: 'stamp', cwd: 'stamp' } }); }
+                catch (caught) { error = caught.message; }
+                error === 'procSpawn: reviewed process pinning is not supported on macOS' &&
+                  __n.procList().length === before;
             "#).unwrap();
             let value = v8::Script::compile(scope, body, None).unwrap().run(scope).unwrap();
             assert!(value.is_true());

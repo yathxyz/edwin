@@ -24,7 +24,7 @@ mod modules;
 mod natives;
 #[cfg(target_os = "linux")]
 mod open;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod proc;
 mod program;
 mod snapshot;
@@ -501,7 +501,7 @@ fn detach(a: &Args) -> i32 {
 /// The program, and then the end of every interactive child it started, however it returns.
 fn run() -> i32 {
     let code = run_program();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     proc::kill_all();
     code
 }
@@ -621,7 +621,7 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
     );
     let signal = global_fn(scope, nat, "signal");
     let sock = global_fn(scope, nat, "sock");
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let child = global_fn(scope, nat, "proc");
     let recv: v8::Local<v8::Value> = nat.into();
     let mut next_ms: f64 = 0.0;
@@ -668,7 +668,7 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
             sock.call(tc, recv, &[a0, a1]);
             tc.perform_microtask_checkpoint();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         for ev in ready.procs {
             let scope = &mut v8::HandleScope::new(scope);
             let a = natives::proc_event(scope, ev);
@@ -712,7 +712,7 @@ fn gui_loop(
         global_fn(scope, nat, "signal"),
         global_fn(scope, nat, "sock"),
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let child = global_fn(scope, nat, "proc");
     let k = v8::String::new(scope, "gui").unwrap();
     let on_event = nat
@@ -735,7 +735,7 @@ fn gui_loop(
         let next_wait = workers::limit_wait(natives::limit_file_io_wait(next_ms));
         let timeout = (next_wait >= 0.0)
             .then(|| std::time::Duration::from_micros((next_wait * 1000.0) as u64));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let timeout = match (timeout, proc::until_deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -760,7 +760,7 @@ fn gui_loop(
             sock.call(tc, recv, &[a0, a1]);
             tc.perform_microtask_checkpoint();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         for ev in ready.procs {
             let scope = &mut v8::HandleScope::new(scope);
             let a = natives::proc_event(scope, ev);

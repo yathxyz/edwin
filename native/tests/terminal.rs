@@ -113,7 +113,7 @@ impl Pty {
         argv_ptrs.push(std::ptr::null());
         let bin = &argv[0];
         let cwd = CString::new(dir.as_os_str().as_bytes()).unwrap();
-        let ws = libc::winsize {
+        let mut ws = libc::winsize {
             ws_row: 24,
             ws_col: 80,
             ws_xpixel: 0,
@@ -122,7 +122,7 @@ impl Pty {
         let mut fd: RawFd = -1;
         let spawn = PTY_SPAWN.lock().unwrap();
         // SAFETY: the child only calls chdir and execve (async-signal-safe) with data prepared before fork.
-        let pid = unsafe { libc::forkpty(&mut fd, std::ptr::null_mut(), std::ptr::null(), &ws) };
+        let pid = unsafe { libc::forkpty(&mut fd, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) };
         assert!(pid >= 0, "forkpty failed");
         if pid == 0 {
             unsafe {
@@ -1218,7 +1218,7 @@ fn attached_frame_has_no_edwind_only_editor_commands() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn standalone_processes_use_native_ptys_and_report_their_lifecycle() {
     #[track_caller]
