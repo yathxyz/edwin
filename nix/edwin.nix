@@ -10,6 +10,8 @@
   writeShellScript,
   nodejs,
   python3,
+  curl,
+  cacert,
   makeFontsConf,
   dejavu_fonts,
   edwind,
@@ -213,6 +215,7 @@ rustPlatform.buildRustPackage {
     ]) (
       lib.fileset.unions [
         (lib.fileset.maybeMissing ../native/target)
+        (lib.fileset.maybeMissing ../native/js/ai-modules.rs)
         (lib.fileset.maybeMissing ../server/node_modules)
         (lib.fileset.fileFilter (f: f.hasExt "js") ../src)
         (lib.fileset.fileFilter (f: f.hasExt "js") ../native/js)
@@ -231,10 +234,13 @@ rustPlatform.buildRustPackage {
   ];
 
   env.RUSTY_V8_ARCHIVE = rustyV8;
+  env.EDWIN_CA_BUNDLE = "${cacert}/etc/ssl/certs/ca-bundle.crt";
   # build.rs embeds the ICU data the v8 crate carries; here the crate is in the vendored sources.
-  # sources.rs embeds the core and native/js as JavaScript: each .ts stripped to the .js beside it.
+  # sources.rs embeds the stripped classic scripts and the standalone AI ES modules.
   nativeBuildInputs = [ nodejs ];
   preBuild = ''
+    # The Rust bridge declares a narrow C ABI; it needs the library, not curl's headers or binaries.
+    export NIX_LDFLAGS="$NIX_LDFLAGS -L${lib.getLib curl}/lib -rpath ${lib.getLib curl}/lib"
     node ${../tools/strip.mts} --in-place src native/js
     export EDWIN_ICU_DATA=$(find -L "$NIX_BUILD_TOP/cargo-vendor-dir" -path '*/v8-130.0.1/third_party/icu/flutter_desktop/icudtl.dat' | head -n1)
     test -f "$EDWIN_ICU_DATA"

@@ -1,16 +1,13 @@
 // A plain chat is a view of a session log plus one transient stream. It is never a prompt buffer.
-import { randomUUID } from 'node:crypto';
-import { readPiChat } from './ai-import.mts';
+import type { AiOwner } from './ai-owner.mts';
 import type { LegacyChat } from './ai-import.mts';
 import type { installAiSessions } from './ai-session.mts';
-import type { SBuf } from './buffers.mts';
-import type { EdBuffer, SchemeValue, Server } from './main.mts';
+import type { EdBuffer, SchemeValue } from './main.mts';
 import type { SchemeGen } from './threads.mts';
 
-type View = { id: string; name: string; label: string; session: SchemeValue; buffer: SBuf | null; pending: string[] | null };
-const BATCH_CHARS = 64 * 1024;
+type View = { id: string; name: string; label: string; session: SchemeValue; buffer: EdBuffer | null; pending: string[] | null };
 
-export function installAiChat(server: Server, sessions: ReturnType<typeof installAiSessions>) {
+export function installAiChat(server: AiOwner, sessions: ReturnType<typeof installAiSessions>) {
   const { Ed, L, threads, buffers } = server, { S } = L;
   const views = new Map<SchemeValue, View>(), byId = new Map<string, View>();
   const error = (text: string) => new S.SchemeError('user-error', text, []);
@@ -36,35 +33,19 @@ export function installAiChat(server: Server, sessions: ReturnType<typeof instal
     }
     return parts.join('\n\n') + '\n';
   }
-  function edit(sb: SBuf, start: number, remove: number, text: string) {
-    for (let at = 0; at < remove;) {
-      const count = Math.min(remove - at, BATCH_CHARS);
-      const entry = buffers.seq.applyBatch(sb, [[start, sb.ed.rope.slice(start, start + count), '']], { kind: 'server', thread: 'AI chat' });
-      void buffers.seq.commit(sb, entry, null).catch(report);
-      at += count;
-    }
-    for (let at = 0; at < text.length;) {
-      let end = Math.min(text.length, at + BATCH_CHARS);
-      if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
-      const entry = buffers.seq.applyBatch(sb, [[start + at, '', text.slice(at, end)]], { kind: 'server', thread: 'AI chat' });
-      void buffers.seq.commit(sb, entry, null).catch(report);
-      at = end;
-    }
-    sb.ed.modified = false;
-  }
   function report() { server.log.warn('ai', { event: 'chat view could not be refreshed' }); }
   function refresh(view: View) {
-    const sb = view.buffer;
-    if (!sb) return;
-    const old = sb.text, text = display(view);
+    const buffer = view.buffer;
+    if (!buffer) return;
+    const old = buffer.text, text = display(view);
     let at = 0;
     while (at < old.length && at < text.length && old.charCodeAt(at) === text.charCodeAt(at)) at++;
-    if (at < old.length || at < text.length) edit(sb, at, old.length - at, text.slice(at));
+    if (at < old.length || at < text.length) buffers.editChat(buffer, at, old.length - at, text.slice(at));
   }
   function viewFor(session: SchemeValue, explicit?: EdBuffer): View {
     if (!sessions.isSession(session)) throw error('Expected an AI session');
     let view = views.get(session);
-    if (view && explicit && view.buffer?.ed !== explicit && (view.buffer || view.name !== explicit.name))
+    if (view && explicit && view.buffer !== explicit && (view.buffer || view.name !== explicit.name))
       throw error('Use the existing view of this AI session');
     if (!view) {
       const label = cleanLabel(sessions.label(session));
@@ -78,13 +59,8 @@ export function installAiChat(server: Server, sessions: ReturnType<typeof instal
     }
     if (!view.buffer) {
       if (!explicit && Ed.getBuffer(view.name)) throw error('The AI chat view name is already in use');
-      const sb = buffers.create({ id: view.id, jid: randomUUID(), name: view.name, file: null, text: display(view), special: true });
-      sb.ed.mode = 'special-mode';
-      const meta = sb.meta.bind(sb);
-      sb.meta = () => ({ ...meta(), modified: false });
-      sb.setReadOnly('AI chat is a view of the session log');
-      view.buffer = sb;
-      // For an existing, formerly unshared buffer, create leaves its text alone.
+      view.buffer = buffers.createChat(view.id, view.name, display(view));
+      // An existing, formerly ordinary buffer may have retained its old text.
       refresh(view);
     }
     return view;
@@ -96,7 +72,7 @@ export function installAiChat(server: Server, sessions: ReturnType<typeof instal
     return {
       write(text: string) {
         pending.push(text);
-        if (view.buffer) edit(view.buffer, view.buffer.ed.rope.length, 0, text);
+        if (view.buffer) buffers.editChat(view.buffer, view.buffer.rope.length, 0, text);
       },
       close() { view.pending = null; try { refresh(view); } catch { report(); } },
     };
@@ -105,9 +81,9 @@ export function installAiChat(server: Server, sessions: ReturnType<typeof instal
     const view = views.get(session);
     if (view) try { refresh(view); } catch { report(); }
   });
-  buffers.on('killed', sb => {
-    const view = byId.get(sb.id);
-    if (view?.buffer === sb) view.buffer = null;
+  buffers.onKilled(buffer => {
+    const view = byId.get(`name:${buffer.name}`);
+    if (view && view.buffer === buffer) view.buffer = null;
   });
   function* imported(data: LegacyChat): SchemeGen {
     if (!data.messages.length) throw error('No conversation text was found in that chat');
@@ -129,15 +105,18 @@ export function installAiChat(server: Server, sessions: ReturnType<typeof instal
   });
   server.defineCommand('ai-chat-export-markdown', (client, [id]) => {
     const view = typeof id === 'string' && byId.get(id);
-    if (!view || !view.buffer || !client.buffers.has(view.buffer)) throw error('Open an AI chat view before exporting it');
+    if (!view || !view.buffer || !buffers.mayExport(client, view.buffer)) throw error('Open an AI chat view before exporting it');
     return { value: exportMarkdown(view) };
   });
-  server.defineCommand('ai-chat-import-pi-view', async (_, [name]) => {
-    const parsed = readPiChat(server, S.str(name, 'ai-chat-import-pi'));
-    return { value: await inThread('Import pi log', () => imported(parsed)) };
-  });
+  if (server.readPiChat) {
+    const readPiChat = server.readPiChat;
+    server.defineCommand('ai-chat-import-pi-view', async (_, [name]) => {
+      const parsed = readPiChat(S.str(name, 'ai-chat-import-pi'));
+      return { value: await inThread('Import pi log', () => imported(parsed)) };
+    });
+  }
   return { viewFor, begin, sessionAt(buffer: EdBuffer) {
     const view = byId.get(`name:${buffer.name}`);
-    return view && view.buffer?.ed === buffer ? view.session : false;
+    return view && view.buffer === buffer ? view.session : false;
   } };
 }

@@ -1441,6 +1441,14 @@ interface EdHooks {
   undefinedKey?: ((seq: string) => void) | null;
   preCommand?: ((def: SchemeValue, b: EdBuffer) => void) | null;
   postCommand?: ((def: SchemeValue, b: EdBuffer, failed: boolean) => void) | null;
+  localAi?: {
+    call(cmd: string, args: unknown[], buffer?: EdBuffer): Promise<{ value?: unknown; error?: { report: string } }>;
+    buffer(id: string): EdBuffer | null;
+    cancel(ticket: string, frame: EdFrame): void;
+    fileBuffer(buffer: EdBuffer): boolean;
+    run(command: SchemeProcedure, args: SchemeValue[], typed: string | null): Promise<SchemeValue>;
+  };
+  aiReview?: (kind: string, prompt: string, preview: string, cancel: EdPromptCancel) => Promise<{ review: true; approved: boolean }>;
   /* before the command NAME runs from the command loop with ARGS: when it saves buffers in format-on-save-mode,
      their formatting, giving what to say once the command is done (format.ts); else null */
   formatOnSave?: ((name: string, args: SchemeValue[]) => Promise<() => void> | null) | null;
@@ -2575,8 +2583,11 @@ interface CompleteSource {
    instead of the text (a language server's item and its other edits). */
 interface EdCompletion { text: string; score: number; ann: string; apply?: (b: EdBuffer) => void }
 
-/* Display-only suggestion from the attached command controller. Empty means no item at this window's point. */
-declare var EdInline: { ghost(w: EdWindow): string } | undefined;
+/* Display-only suggestion from the editor owner's command controller. */
+declare var EdInline: {
+  ghost(w: EdWindow): string;
+  localMessage(message: unknown, frame: EdFrame): void;
+} | undefined;
 /* stack.ts: snippets. */
 interface YasApi {
   keyAt(b: EdBuffer): { start: number; snippet: { template: string; [k: string]: unknown }; [k: string]: unknown } | null;
@@ -2915,6 +2926,8 @@ interface EdNatives extends EdNativeFileDecoder {
   stat(path: string): { dir: boolean; size: number; mtime: number; mode: number } | null;
   /* Opaque version of the file at PATH, used by auto-revert. */
   fileStamp(path: string, directory?: boolean): string | null;
+  aiFileIdentity(path: string, directory: boolean): string | null;
+  aiSha256(text: string): string;
   sameFile(a: string, b: string): boolean;
   realpath(path: string): string | null;
   readDir(path: string): [name: string, dir: boolean][];
@@ -3052,6 +3065,8 @@ interface EdNativeHostModule {
   join(a: string, b: string): string;
   dirname(p: string): string;
   readonly HOME: string;
+  readonly CONFIG_DIR: string;
+  readonly STATE_DIR: string;
   readonly CWD: string;
 }
 /* term.ts: the terminal's encoder (model to escape sequences) and decoder (bytes to display events). */

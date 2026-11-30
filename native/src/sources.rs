@@ -74,9 +74,87 @@ pub const JS: &[(&str, &str)] = &[
     ("native/main", include_str!("../js/main.js")),
 ];
 
+pub(crate) struct AiModule {
+    pub(crate) path: &'static str,
+    source: &'static str,
+    imports: &'static [(&'static str, usize)],
+}
+
+include!("../js/ai-modules.rs");
+
+struct AiLink([Option<(i32, v8::Global<v8::Module>)>; AI_MODULES.len()]);
+
+fn resolve_ai<'s>(
+    context: v8::Local<'s, v8::Context>,
+    specifier: v8::Local<'s, v8::String>,
+    attributes: v8::Local<'s, v8::FixedArray>,
+    referrer: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    // SAFETY: V8 calls this directly while instantiating the graph in this context.
+    let scope = &mut unsafe { v8::CallbackScope::new(context) };
+    let target = (|| {
+        let AiLink(modules) = context.get_slot::<AiLink>()?;
+        let id = referrer.script_id()?;
+        let index = modules.iter().position(|m| m.as_ref().is_some_and(|(key, _)| *key == id))?;
+        if attributes.length() != 0 || specifier.length() > AI_IMPORT_MAX_LEN {
+            return None;
+        }
+        // The stripper only accepts ASCII module paths.
+        let mut name = [0; AI_IMPORT_MAX_LEN];
+        let n = specifier.write_one_byte(scope, &mut name, 0, v8::WriteOptions::NO_NULL_TERMINATION);
+        let (_, target) = AI_MODULES[index].imports.iter()
+            .find(|(key, _)| key.as_bytes() == &name[..n])?;
+        let (_, module) = modules[*target].as_ref()?;
+        Some(v8::Local::new(scope, module))
+    })();
+    if target.is_none() {
+        let name = specifier.to_rust_string_lossy(scope);
+        crate::natives::throw(scope, &format!("cannot import {name:?} in standalone AI"));
+    }
+    target
+}
+
+/// Link and evaluate the build-time graph in the editor's current V8 context, without a filesystem loader.
+pub(crate) fn load_ai(
+    scope: &mut v8::HandleScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let mut modules = [const { None }; AI_MODULES.len()];
+    for (source, slot) in AI_MODULES.iter().zip(&mut modules) {
+        let code = v8::String::new(scope, source.source).unwrap();
+        let path = v8::String::new(scope, source.path).unwrap();
+        let origin = v8::ScriptOrigin::new(
+            scope, path.into(), 0, 0, false, 0, None, false, false, true, None,
+        );
+        let mut source = v8::script_compiler::Source::new(code, Some(&origin));
+        let Some(module) = v8::script_compiler::compile_module(scope, &mut source) else {
+            return; // V8 propagates the syntax error.
+        };
+        *slot = Some((module.script_id().unwrap(), v8::Global::new(scope, module)));
+    }
+    let context = scope.get_current_context();
+    let entry = v8::Local::new(scope, &modules[0].as_ref().unwrap().1);
+    context.set_slot(AiLink(modules));
+    let linked = entry.instantiate_module(scope, resolve_ai);
+    drop(context.remove_slot::<AiLink>());
+    if linked != Some(true) {
+        return; // V8 propagates the linking error.
+    }
+    if entry.is_graph_async() {
+        crate::natives::throw(scope, "standalone AI modules cannot use top-level await");
+        return;
+    }
+    // Synchronous module evaluation still returns a Promise. Rethrow a module error synchronously.
+    if entry.evaluate(scope).is_some() && entry.get_status() == v8::ModuleStatus::Errored {
+        scope.throw_exception(entry.get_exception());
+    }
+}
+
 /// The shipped Scheme and release highlights, by file name (host.config).
 pub const SCM: &[(&str, &str)] = &[
     ("address.scm", include_str!("../../scm/address.scm")),
+    ("ai-agent.scm", include_str!("../../scm/ai-agent.scm")),
     ("ai.scm", include_str!("../../scm/ai.scm")),
     ("babel.scm", include_str!("../../scm/babel.scm")),
     ("brain.scm", include_str!("../../scm/brain.scm")),
@@ -103,4 +181,27 @@ pub const SCM: &[(&str, &str)] = &[
 
 pub fn js(name: &str) -> Option<&'static str> {
     JS.iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_ai_loads_in_the_restored_context() {
+    crate::snapshot::on_v8(|| {
+        let params = v8::CreateParams::default()
+            .external_references(&**crate::natives::external_refs())
+            .snapshot_blob(&crate::SNAPSHOT.0[..]);
+        let isolate = &mut v8::Isolate::new(params);
+        let scope = &mut v8::HandleScope::new(isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let tc = &mut v8::TryCatch::new(scope);
+        let script = v8::String::new(tc, "__n.loadAi(); typeof EdNativeAi !== 'undefined'").unwrap();
+        let result = v8::Script::compile(tc, script, None).and_then(|script| script.run(tc));
+        if let Some(result) = result {
+            assert!(result.is_true(), "the AI entry did not install EdNativeAi");
+        } else {
+            let error = tc.stack_trace().or_else(|| tc.exception()).unwrap();
+            panic!("cannot load standalone AI: {}", error.to_rust_string_lossy(tc));
+        }
+    });
 }

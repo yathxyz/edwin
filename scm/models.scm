@@ -1,11 +1,8 @@
-;;; models.scm --- gptel in the server image: backends, requests and streaming (spec §12.3)  -*- scheme -*-
+;;; models.scm --- gptel on the editor owner: backends, requests and streaming  -*- scheme -*-
 ;;
-;; Loaded by server/models.mts into the server image only. The primitives it wraps are server-only
-;; (R4.49): credential, http-request, %model-request, %model-stream, %model-usage.
-;;
-;; Backends are objects (R12.1). The module defines `anthropic` from edit.json `models` (R12.3); edwind loads
-;; init.scm after this file (it provides the feature `models`), so init.scm may add more and change gptel-backend.
-;; Frames and the desktop program read the same init.scm without this file, so keep these forms under the guard:
+;; Native standalone Edwin and edwind load these wrappers after installing their model primitives.
+;; Both import edit.json model settings before loading init.scm. Use the feature guard in an init
+;; also read by attached frames, which do not own provider calls:
 ;;
 ;;   (when (featurep 'models)
 ;;     (gptel-make-openai "local" :host "localhost:11434" :protocol "http"
@@ -18,9 +15,8 @@
 ;; LoadCredential name that edit.json binds to an origin (models.credentials.NAME.origin, or a backend's
 ;; credential); no form binds one, so Scheme sends a key nowhere the configuration did not name.
 ;;
-;; gptel-request sends a prompt and streams the answer into a buffer or to a callback on a background thread
-;; attributed to the agent gptel:<backend> (R12.9), so every frame sees it stream and undo-writer undoes it.
-;; The commands on top of it (gptel-send, gptel-abort, model-usage) are in gptel.scm, which frames load too.
+;; gptel-request streams into a buffer or to a callback as an owner-side job.
+;; gptel-send, gptel-abort and model-usage are in gptel.scm.
 
 (define (gptel-backend-info . backend)
   "An alist describing BACKEND (default the current one): name kind url origin credential models tiers usable."
@@ -60,7 +56,7 @@ Keys: :backend NAME, :model, :tier, :system, :max-tokens, :effort, :temperature,
 with the first nonempty answer text), :stream (lambda (text) ...)
 (the cumulative text as it arrives), :callback (lambda (result) ...) (the result alist when done, or #f on
 error, with the condition as the second argument). Without :buffer, :stream or :callback it waits for the
-answer and returns the result alist. Otherwise it returns the background thread."
+answer and returns the result alist. Otherwise it returns the owner-side producer."
   (gptel--request prompt keys #f))
 
 (define (gptel--request prompt keys finish-in-buffer)

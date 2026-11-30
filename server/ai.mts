@@ -1,6 +1,4 @@
-// Scheme-facing single rounds on edwind's cooperative scheduler and editor job registry.
-import fs from 'node:fs';
-import path from 'node:path';
+// Scheme-facing single rounds on the owning editor's scheduler and job registry.
 import { installAiChat } from './ai-chat.mts';
 import { installAiContext } from './ai-context.mts';
 import { installAiSessions } from './ai-session.mts';
@@ -11,17 +9,15 @@ import { installAiProcedures } from './ai-procedures.mts';
 import { installAiEditorTools } from './ai-editor-tools.mts';
 import { installAiInline } from './ai-inline.mts';
 import type { InlineGhost } from './ai-inline.mts';
-import { installAiExternal } from './ai-external.mts';
-import type { ExternalReview } from './ai-external.mts';
+import type { ExternalJob, ExternalReview } from './ai-external.mts';
 import type { CapturedBuffer } from './ai-editor-tools.mts';
-import { planAiMemory } from './brain.mts';
-import { canonicalFilePath } from './paths.mts';
-import { MAX_PROMPT_BYTES, RoundDelta, isLoopback } from './models.mts';
-import type { Backend, ChatMessage, InfillRequest, ModelRequest, Models, RoundResult, ToolSpec, Usage } from './models.mts';
-import { Aborted, jsonToScheme } from './threads.mts';
-import type { SchemeGen, Thread } from './threads.mts';
-import type { Client, EditorFrame } from './session.mts';
-import type { EdBuffer, SchemeValue, Server } from './main.mts';
+import { MAX_PROMPT_BYTES, RoundDelta } from './ai-models.mts';
+import type { Backend, ChatMessage, InfillRequest, ModelRequest, RoundResult, ToolSpec, Usage } from './models.mts';
+import { byteLength } from './ai-owner.mts';
+import type { AiClient, AiFrame, AiModels, AiOwner, AiThread, FileIdentity } from './ai-owner.mts';
+import { Aborted, jsonToScheme } from './scheme-values.mts';
+import type { SchemeGen } from './threads.mts';
+import type { EdBuffer, SchemeValue } from './main.mts';
 
 type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
 type DestinationMarker = { buffer: EdBuffer | null; pos: number | null; release(): void };
@@ -31,17 +27,17 @@ type LegacySendOptions = LegacyReviewOptions & { project?: SchemeValue; historic
 type Envelope = { requestId: number; messageCount: number; toolCount: number; sourceIds: string[] };
 type PreparedLegacy = { messages: ChatMessage[]; sourceIds: string[]; recheck(): void; scope: SchemeValue; envelope: Envelope };
 export interface AiBoundary {
-  prepareLegacy(owner: Thread | null, backend: Backend, messages: readonly LegacyInput[], options?: LegacySendOptions): Gen<PreparedLegacy>;
-  reviewLegacy(owner: Thread | null, kind: 'ai-tool' | 'ai-disclosure', preview: string, options?: LegacyReviewOptions): Gen<boolean>;
-  dispatchLegacyCode(owner: Thread | null, scope: SchemeValue, name: string, code: string, proc: SchemeValue,
+  prepareLegacy(owner: AiThread | null, backend: Backend, messages: readonly LegacyInput[], options?: LegacySendOptions): Gen<PreparedLegacy>;
+  reviewLegacy(owner: AiThread | null, kind: 'ai-tool' | 'ai-disclosure', preview: string, options?: LegacyReviewOptions): Gen<boolean>;
+  dispatchLegacyCode(owner: AiThread | null, scope: SchemeValue, name: string, code: string, proc: SchemeValue,
     options?: LegacyReviewOptions & { id?: string }): Gen<{ text: string; error: boolean }>;
   finishLegacy(prepared: PreparedLegacy, reason: string, check?: () => void): Gen<void>;
   checkLocalToolFile(scope: SchemeValue, file: string): string;
-  hasLegacyReview(owner: Thread | null, key: object): boolean;
-  denyLegacy(owner: Thread | null, key: object): boolean;
+  hasLegacyReview(owner: AiThread | null, key: object): boolean;
+  denyLegacy(owner: AiThread | null, key: object): boolean;
 }
 type Snapshot = { buffer: EdBuffer; start: number; end: number; revision: number; text: string; file: string | null;
-  canonical: string | null; identity: { dev: bigint; ino: bigint } | null };
+  identity: FileIdentity | null };
 type Destination = { kind: 'value' } | { kind: 'chat'; buffer: EdBuffer } | { kind: 'session-chat'; view: ChatView }
   | { kind: 'region'; snapshot: Snapshot } | { kind: 'ghost'; ghost: InlineGhost };
 type ChatView = ReturnType<ReturnType<typeof installAiChat>['viewFor']>;
@@ -50,11 +46,11 @@ type Event = { kind: 'start' } | { kind: 'text'; delta: string } | Item | { kind
   | { kind: 'usage'; usage: Usage } | { kind: 'stop'; reason: RoundResult['reason'] | 'cancelled' | 'error'; toolBlocks?: RoundResult['toolBlocks']; condition?: SchemeValue };
 type Stop = Extract<Event, { kind: 'stop' }>;
 type Ticket = PromiseWithResolvers<void>;
-type JobState = { token: object; client: Client | null; job: EdJob<SchemeValue>; ctx: EdJobContext; stream: Stream | null; session: unknown;
-  round: Stream | null; frame: EditorFrame | null; reviewed: boolean; author: string | false };
+type JobState = { token: object; client: AiClient | null; job: EdJob<SchemeValue>; ctx: EdJobContext; stream: Stream | null; session: unknown;
+  round: Stream | null; frame: AiFrame | null; reviewed: boolean; author: string | false };
 type IssuedCall = { stream: Stream; id: string; name: string; args: JsonObject; spent: boolean };
-type Approval = { decision: PromiseWithResolvers<boolean>; reviewer: Thread | null };
-type Review = Approval & { frame: EditorFrame; patch: string; snapshot: Snapshot };
+type Approval = { decision: PromiseWithResolvers<boolean>; reviewer: AiThread | null };
+type Review = Approval & { frame: AiFrame; patch: string; snapshot: Snapshot };
 type RequestReview = Approval & ExternalReview & { key?: object };
 class Stream {
   readonly id: number;
@@ -90,15 +86,15 @@ const MAX_JOBS = 32, MAX_SESSION_JOBS = 8, REVIEW_LIMIT = 16 * 1024;
 const TOOLS_LIMIT = 64, SCHEMA_LIMIT = 128 * 1024;
 const REQUEST_CANCEL = Object.freeze({ __print: () => '#<ai-cancel>' });
 
-export function installAi(server: Server, models: Models) {
-  const { Ed, L, threads } = server, { S } = L;
-  const current = new WeakMap<Thread, JobState>();
+export function installAi(server: AiOwner, models: AiModels): AiBoundary {
+  const { Ed, L, threads, files, isLoopback } = server, { S } = L;
+  const current = new WeakMap<AiThread, JobState>();
   const lanes = new Map<unknown, Ticket[]>();
   const snapshots = new WeakMap<object, Snapshot>();
   const destinations = new WeakMap<object, Destination>();
   const chatWriters = new WeakSet<EdBuffer>();
   const reviews = new Map<EdBuffer, Review>();
-  const approvals = new Map<EditorFrame, RequestReview>();
+  const approvals = new Map<AiFrame, RequestReview>();
   const issued = new WeakMap<object, IssuedCall>();
   const resourceScopes = new WeakMap<object, Map<string, CapturedBuffer>>();
   let pending = 0, requestId = 0;
@@ -123,23 +119,6 @@ export function installAi(server: Server, models: Models) {
   const context = installAiContext(server, D);
   const sessions = installAiSessions(server, D);
   const chat = installAiChat(server, sessions);
-  D('%gptel-note-buffer?', 'buffer', '#t if BUFFER is a GPTel chat under the configured notes root.', ([buf]) =>
-    L.call('gptel-chat-buffer?', [buf, server.auth.realNotesDir()]));
-  server.defineCommand('gptel-note-files', () => {
-    const root = server.auth.realNotesDir();
-    const base = path.relative(root, path.resolve(root, String(L.get('gptel-chat-directory')))).split(path.sep).join('/');
-    const memory = path.relative(root, path.resolve(root, String(L.get('gptel-memory-file')))).split(path.sep).join('/');
-    const rows = server.notes?.query({ kind: 'file', path: base }) ?? [];
-    const files = new Map<string, string>();
-    for (const row of rows) if (row.path && row.path !== memory) files.set(row.path, row.title || row.path);
-    // A newly created chat may still be waiting to enter the index.
-    const prefix = base ? base + '/' : '';
-    for (const sb of server.buffers.byId.values()) {
-      if (!sb.file || !sb.id.startsWith(prefix) || sb.id === memory || !/\.(?:md|markdown|mdown)$/i.test(sb.id)) continue;
-      files.set(sb.id, /^# (.+)$/m.exec(sb.ed.rope.slice(0, 2000))?.[1].trim() || sb.id);
-    }
-    return { value: [...files].sort(([a], [b]) => b.localeCompare(a)) };
-  });
   const checkTarget = (snap: Snapshot) => {
     if (!alive(snap.buffer) || snap.buffer.ver !== snap.revision || (snap.buffer.file || null) !== snap.file)
       throw error('AI rewrite discarded: the buffer changed or was closed');
@@ -190,28 +169,31 @@ export function installAi(server: Server, models: Models) {
     log: (session, _kind, data) => sessions.append(session, 'tool-approval', data),
   });
   const editorTools = installAiEditorTools(server, tools, scope => resourceScopes.get(scope), context.checkSourceFile, context.checkLocalToolFile);
-  const memoryTool = (operation: 'search' | 'add', names: string[]) => {
-    const keys = names.map(intern), schema = S.listOf(keys.map(k => S.cons(k, intern('string'))));
-    const run = Object.assign(() => { throw error('Brain I/O needs a Scheme job'); }, {
-      gen: function* ([args, , cancel]: SchemeValue[]): SchemeGen {
-        const state = jobState('Brain AI tool');
-        toolJob(state.session, cancel);
-        const plan = planAiMemory(operation, Object.fromEntries(readFields(args, 'Brain AI tool')));
-        const ctl = new AbortController();
-        state.ctx.onCancel(() => ctl.abort());
-        try {
-          const text = yield new S.Block(plan.run(ctl.signal), 'approved Brain access');
-          return operation === 'search' ? L.call('ai-tool-result', [text, intern('ai-brain-memory-source')]) : text;
-        } finally { ctl.abort(); }
-      },
-    });
-    return tools.make(`brain-${operation}`, operation === 'search' ? 'Search up to five titles from the configured Brain.'
-      : 'Create a held memory note in the configured Brain.', schema, intern(operation === 'search' ? 'execute' : 'write'), run,
-    (args) => planAiMemory(operation, args), 'edwin-brain-v1');
-  };
-  const brainSearch = memoryTool('search', ['query']), brainAdd = memoryTool('add', ['title', 'body']);
-  D('ai-brain-tools', '', 'Return the two opt-in Brain tools; each network operation needs live approval.', () =>
-    S.listOf([brainSearch, brainAdd]));
+  const planAiMemory = server.brainMemory;
+  if (planAiMemory) {
+    const memoryTool = (operation: 'search' | 'add', names: string[]) => {
+      const keys = names.map(intern), schema = S.listOf(keys.map(k => S.cons(k, intern('string'))));
+      const run = Object.assign(() => { throw error('Brain I/O needs a Scheme job'); }, {
+        gen: function* ([args, , cancel]: SchemeValue[]): SchemeGen {
+          const state = jobState('Brain AI tool');
+          toolJob(state.session, cancel);
+          const plan = planAiMemory(operation, Object.fromEntries(readFields(args, 'Brain AI tool')));
+          const ctl = new AbortController();
+          state.ctx.onCancel(() => ctl.abort());
+          try {
+            const text = yield new S.Block(plan.run(ctl.signal), 'approved Brain access');
+            return operation === 'search' ? L.call('ai-tool-result', [text, intern('ai-brain-memory-source')]) : text;
+          } finally { ctl.abort(); }
+        },
+      });
+      return tools.make(`brain-${operation}`, operation === 'search' ? 'Search up to five titles from the configured Brain.'
+        : 'Create a held memory note in the configured Brain.', schema, intern(operation === 'search' ? 'execute' : 'write'), run,
+        args => planAiMemory(operation, args), 'edwin-brain-v1');
+    };
+    const brainSearch = memoryTool('search', ['query']), brainAdd = memoryTool('add', ['title', 'body']);
+    D('ai-brain-tools', '', 'Return the two opt-in Brain tools; each network operation needs live approval.', () =>
+      S.listOf([brainSearch, brainAdd]));
+  }
   installAiProcedures(server, D, {
     entries: sessions.entries, append: sessions.append, assertOpen: sessions.assertOpen, onChange: sessions.onChange,
     author() {
@@ -438,7 +420,7 @@ export function installAi(server: Server, models: Models) {
       if (wire) {
         if (specsForRound.length >= TOOLS_LIMIT || specsForRound.some(t => t.name === wire.name))
           throw error('Invalid or duplicate AI tool spec name');
-        schemaBytes += Buffer.byteLength(JSON.stringify(wire.inputSchema)) + Buffer.byteLength(wire.description ?? '');
+        schemaBytes += byteLength(JSON.stringify(wire.inputSchema)) + byteLength(wire.description ?? '');
         if (schemaBytes > SCHEMA_LIMIT) throw error('AI request exceeded its tool spec budget');
         specsForRound.push(wire); versions.set(wire.name, tools.specVersion(spec)!);
         continue;
@@ -448,7 +430,7 @@ export function installAi(server: Server, models: Models) {
       const description = f.has('description') ? S.str(f.get('description'), 'AI tool description') : '';
       const schema = f.has('schema') ? encode(f.get('schema')) : { type: 'object', properties: {} };
       if (!schema || typeof schema !== 'object' || Array.isArray(schema) || !('type' in schema) || schema.type !== 'object') throw error('AI tool spec: expected a JSON object schema');
-      schemaBytes += Buffer.byteLength(JSON.stringify(schema)) + Buffer.byteLength(description);
+      schemaBytes += byteLength(JSON.stringify(schema)) + byteLength(description);
       if (schemaBytes > SCHEMA_LIMIT) throw error('AI request exceeded its tool spec budget');
       specsForRound.push({ name, description, inputSchema: schema });
     }
@@ -491,7 +473,7 @@ export function installAi(server: Server, models: Models) {
     const source = fields.get('source') ?? false;
     if (source !== false && !snapshots.has(source)) throw error('ai-complete: source must be an ai-region snapshot or #f');
     const p = S.str(prefix, 'ai-complete'), s = S.str(suffix, 'ai-complete');
-    if (Buffer.byteLength(p) + Buffer.byteLength(s) > MAX_PROMPT_BYTES) throw error('ai-complete: exceeded prompt byte budget');
+    if (byteLength(p) + byteLength(s) > MAX_PROMPT_BYTES) throw error('ai-complete: exceeded prompt byte budget');
     const choice = fields.get('tier'), selected = fields.get('model');
     const { model, tier } = models.resolve(b, choice instanceof S.Sym ? choice.name : choice, selected instanceof S.Sym ? selected.name : selected);
     const req: InfillRequest = { model, tier, prefix: p, suffix: s, context: [], caller: 'ai-complete' };
@@ -520,10 +502,8 @@ export function installAi(server: Server, models: Models) {
     if (!snap) return null;
     let valid = alive(snap.buffer) && (snap.buffer.file || null) === snap.file && (historical || snap.buffer.ver === snap.revision);
     if (valid && snap.file && snap.identity) {
-      try {
-        const real = canonicalFilePath(snap.file), now = fs.statSync(real, { bigint: true });
-        valid = real === snap.canonical && now.dev === snap.identity.dev && now.ino === snap.identity.ino;
-      } catch { valid = false; }
+      const now = files.identity(snap.file, false);
+      valid = now?.file === snap.identity.file && now.key === snap.identity.key;
     }
     return { file: snap.file, valid };
   }
@@ -536,7 +516,7 @@ export function installAi(server: Server, models: Models) {
     if (yes) state.reviewed = true;
     return yes;
   }
-  function* reviewFor(frame: EditorFrame | null, request: ExternalReview, progress?: (message: string) => void,
+  function* reviewFor(frame: AiFrame | null, request: ExternalReview, progress?: (message: string) => void,
       timeout?: number, key?: object): Gen<boolean> {
     const { kind, preview } = request;
     const disclosure = kind === 'ai-disclosure';
@@ -544,7 +524,7 @@ export function installAi(server: Server, models: Models) {
       if (disclosure) throw error('AI disclosure needs the live initiating frame without another pending review');
       return false;
     }
-    if (Buffer.byteLength(preview) > (disclosure ? 128 * 1024 : REVIEW_LIMIT)) return false;
+    if (byteLength(preview) > (disclosure ? 128 * 1024 : REVIEW_LIMIT)) return false;
     const decision = Promise.withResolvers<boolean>();
     const proposal: RequestReview = { ...request, decision, reviewer: null, key };
     const cmd = disclosure ? 'ai-review-disclosure' : 'ai-review-tool';
@@ -562,8 +542,8 @@ export function installAi(server: Server, models: Models) {
     }
   }
 
-  function* acceptReview(thread: Thread, kind: string, prompt: string, preview: string, launch?: { id: string }): Gen<boolean> {
-    const answer: unknown = yield* threads.askG(thread, kind, prompt, launch, undefined, preview);
+  function* acceptReview(thread: AiThread, kind: string, prompt: string, preview: string, launch?: Extract<ExternalReview, { kind: 'ai-launch' }>['launch']): Gen<boolean> {
+    const answer: unknown = yield* threads.askReview(thread, kind, prompt, preview, launch);
     return !!answer && typeof answer === 'object' && 'review' in answer && answer.review === true
       && 'approved' in answer && answer.approved === true && (!launch || ('id' in answer && answer.id === launch.id));
   }
@@ -592,7 +572,7 @@ export function installAi(server: Server, models: Models) {
       const committed = state.ctx.beginCommit();
       try {
         Ed.applyBackgroundEdit(b, snapshot.start, snapshot.end, replacement);
-        const shared = server.buffers.ofEd(b), flush = shared && threads.flush(shared);
+        const flush = server.buffers.flush(b);
         if (flush) {
           const failure = yield new S.Block(flush, 'AI rewrite journal commit');
           if (failure) throw failure;
@@ -709,13 +689,14 @@ export function installAi(server: Server, models: Models) {
     const start = from - 1, end = to - 1;
     if (!alive(buffer) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > buffer.rope.length) throw error('ai-region: invalid live buffer range');
     const file: string | null = buffer.file || null, canonical = context.checkSourceFile(file);
-    const identity = canonical ? fs.statSync(canonical, { bigint: true }) : null;
+    const identity = canonical ? files.identity(canonical, false) : null;
+    if (canonical && !identity) throw error('AI source changed during capture');
     const text = buffer.rope.slice(start, end), revision = buffer.ver;
     const snapshot = alist([['text', text], ['buffer', buffer], ['start', from], ['end', to], ['revision', revision], ['source', file || buffer.name]]);
-    snapshots.set(snapshot, { buffer, start, end, revision, text, file, canonical, identity });
+    snapshots.set(snapshot, { buffer, start, end, revision, text, file, identity });
     return snapshot;
   }
-  server.aiBoundary = {
+  const boundary: AiBoundary = {
     checkLocalToolFile: context.checkLocalToolFile,
     *prepareLegacy(owner, backend, messages, options = {}) {
       let project = options.project ?? false;
@@ -727,15 +708,15 @@ export function installAi(server: Server, models: Models) {
         const snap = source ? snapshots.get(source) : undefined;
         if (snap) {
           if (snap.text !== content) throw error('AI prompt differs from its buffer snapshot');
-          if (project === false && options.project === undefined && snap.canonical && !isLoopback(backend.endpoint))
-            project = context.legacyProject(backend, snap.canonical);
+          if (project === false && options.project === undefined && snap.identity && !isLoopback(backend.endpoint))
+            project = context.legacyProject(backend, snap.identity.file);
         }
         return message(intern(role), content, source === undefined && role !== 'user' ? intern('ai-history-source') : source);
       });
       const scope = context.scope(backend, project, false);
       const prepared = yield* context.prepare(S.listOf(inputs), S.NIL, scope, backend,
         (source, historical) => snapshotSource(source, historical || options.historical === true), check,
-        (recipient, files) => server.aiBoundary.reviewLegacy(owner, 'ai-disclosure', fileDisclosurePreview(recipient, files), options));
+        (recipient, files) => boundary.reviewLegacy(owner, 'ai-disclosure', fileDisclosurePreview(recipient, files), options));
       const envelope = { requestId: ++requestId, messageCount: prepared.messages.length,
         toolCount: options.toolCount ?? 0, sourceIds: prepared.sourceIds };
       yield* context.transportBefore(scope, 'send', envelope, check);
@@ -768,7 +749,7 @@ export function installAi(server: Server, models: Models) {
       const resolver = () => S.listOf([intern('ask'), 'Run model-supplied Scheme only if you trust all the displayed code']);
       const answer = yield* tools.dispatch(false, S.listOf([tool]), false, resolver, false, {
         id: options.id ?? 'pi-code', name, args: { code }, version: tool, scope, check,
-        approve: preview => server.aiBoundary.reviewLegacy(owner, 'ai-tool', preview, options),
+        approve: preview => boundary.reviewLegacy(owner, 'ai-tool', preview, options),
         *recordApproval(decision) {
           const fields = readFields(decision, 'AI tool decision');
           server.log.info('ai', { event: 'legacy Scheme tool review', name, allowed: fields.get('decision') === intern('allow') });
@@ -819,7 +800,7 @@ export function installAi(server: Server, models: Models) {
     else throw error('ai-destination: expected value, chat, region or ghost with its corresponding target');
     return handle;
   });
-  D('ai-chat-view', 'session', 'Return the shared, read-only chat buffer for SESSION.', ([session]) => chat.viewFor(session).buffer!.ed);
+  D('ai-chat-view', 'session', 'Return the read-only chat buffer for SESSION.', ([session]) => chat.viewFor(session).buffer!);
   D('ai-chat-session', '[buffer]', 'Return the session of a chat buffer (default current), or #f.', ([buffer]) =>
     chat.sessionAt(buffer === undefined ? Ed.E.current : Ed.toBuffer(buffer)));
   D('ai-editor-tools', '', 'Return the scoped editor tools. Requests must explicitly name the allowed file buffers.', () =>
@@ -833,19 +814,19 @@ export function installAi(server: Server, models: Models) {
   });
   D('%ai-loopback-backend?', 'backend', 'Whether BACKEND is a loopback tool-capable recipient.', ([backend]) =>
     isLoopback(models.backendNamed(backend, 'ai-agent').endpoint));
-  D('%ai-agent-preset', 'name', 'Resolve the preset in the shared gptel catalog for the attached Scheme driver.', ([value]) => {
+  D('%ai-agent-preset', 'name', 'Resolve the preset in the editor owner’s shared gptel catalog.', ([value]) => {
     const name = textName(value, 'AI agent preset');
     const { presets: all } = (globalThis as unknown as { EdAI: { presets: Record<string, {
       backend: string | null; model: string | null; modelTier: string; temperature?: number; maxTokens?: number; tools: string[]; system: string;
     }> } }).EdAI;
     if (!Object.hasOwn(all, name)) throw error('No such gptel preset');
     const preset = all[name], backend = models.backendNamed(preset.backend ?? L.call('%current-backend', []), 'ai-agent');
-    if (!isLoopback(backend.endpoint)) throw error('The Scheme AI agent needs an edwind loopback model for scoped tool turns; configure a local backend or use M-x ai-chat for a remote prompt');
+    if (!isLoopback(backend.endpoint)) throw error('The Scheme AI agent needs a loopback model for scoped tool turns; configure a local backend or use M-x ai-chat for a remote prompt');
     // The legacy assistant includes global file/grep/memory access. Here only explicit local capabilities travel.
     const names = name === 'assistant' ? ['list_buffers', 'read_buffer', 'edit_buffer', 'insert_text'] : preset.tools;
     const chosen = names.map(n => {
       const tool = editorTools.local.get(n);
-      if (!tool) throw error(`Preset includes ${n}, which has no scoped daemon tool`);
+      if (!tool) throw error(`Preset includes ${n}, which has no scoped editor tool`);
       return tool;
     });
     const model = L.get('gptel-model') || preset.model || false;
@@ -856,13 +837,13 @@ export function installAi(server: Server, models: Models) {
       ['options', alist([['tier', preset.modelTier], ['model', model], ['temperature', preset.temperature ?? false],
         ['max-tokens', preset.maxTokens ?? false]])]]);
   });
-  const external = installAiExternal(server, {
+  const external = server.installExternal?.({
     D, start, context, sessions, requestId: () => ++requestId,
     job(cancel) {
       const state = jobState('External AI');
       if (state.token !== cancel || state.stream) throw error('External AI requires the active job’s cancel value and no active request stream');
       return {
-        frame: state.frame, job: state.job, session: state.session, check: () => checkJob(state),
+        frame: state.frame as ExternalJob['frame'], job: state.job, session: state.session, check: () => checkJob(state),
         *output(delta, id, scope) {
           state.ctx.write(delta); state.ctx.progress({ message: 'Writing' });
           yield* notifyChunk(state, id, delta, scope);
@@ -870,7 +851,7 @@ export function installAi(server: Server, models: Models) {
         review: request => reviewRequest(state, request, 60_000),
       };
     },
-    chatDestination: session => L.call('ai-destination', [intern('chat'), S.cons(session, chat.viewFor(session).buffer!.ed)]),
+    chatDestination: session => L.call('ai-destination', [intern('chat'), S.cons(session, chat.viewFor(session).buffer!)]),
     destination(value, session) {
       const dest = destinations.get(value);
       if (dest?.kind === 'value') return () => null;
@@ -885,7 +866,7 @@ export function installAi(server: Server, models: Models) {
     if (!text.trim()) throw error('Enter a chat message first');
     const view = chat.viewFor(session), input = message(intern('user'), text);
     if (typed) sessions.markTyped(input, text);
-    const cut = external.cut(session);
+    const cut = external?.cut(session) ?? 0;
     const job = start('AI chat', function* (cancel) {
       yield* sessions.append(session, 'message', input);
       // A remote chat sends only the freshly entered prompt, not a replay of the visible transcript.
@@ -896,7 +877,7 @@ export function installAi(server: Server, models: Models) {
       else throw result.get('condition') || error(`AI chat ended without a final reply (${textName(result.get('reason'), 'AI reply')})`);
       return reply;
     }, session);
-    external.bindLocal(session, job);
+    external?.bindLocal(session, job);
     return job;
   }
   D('ai-chat-submit', 'session text backend [options]', 'Append a prompt and submit a plain chat turn as an editor job.', ([session, text, backend, opts]) =>
@@ -909,13 +890,13 @@ export function installAi(server: Server, models: Models) {
   D('%ai-chat-send-ready', '', 'Check the chat and its external process capability before reading a prompt.', () => {
     const session = selectedChat();
     sessions.assertOpen(session);
-    external.checkSubmit(session);
+    external?.checkSubmit(session);
     return S.UNSPEC;
   });
   D('%ai-chat-send', 'text', 'Submit a turn from the selected view to its driver.', ([text]) => {
     const session = selectedChat();
     const input = S.str(text, 'AI message'), typed = threads.current?.takePromptedText(input) === true;
-    if (!external.submit(session, input, typed)) submit(session, input, L.call('%current-backend', []), S.NIL, typed);
+    if (!external?.submit(session, input, typed)) submit(session, input, L.call('%current-backend', []), S.NIL, typed);
     return S.UNSPEC;
   });
   L.defvar('ai-allow-model-scheme', false, 'DANGEROUS: advertise model-supplied Scheme tools and allow them only after live full-code review.');
@@ -925,11 +906,12 @@ export function installAi(server: Server, models: Models) {
   });
   L.defvar('ai-chat-external-driver', false, 'The user-configured driver selected by M-x ai-chat-use-external.');
   D('%ai-chat-driver', 'driver', 'Select an external driver or #f for local in the current chat.', ([driver]) => {
-    external.switchTo(selectedChat(), driver);
+    if (driver && !external) throw error('External ACP agents use an attached desktop’s process relay');
+    external?.switchTo(selectedChat(), driver);
     return S.UNSPEC;
   });
   D('%ai-chat-export-to-agent', '', 'Queue a separate, reviewed export of original typed messages to the selected external driver.', () => {
-    if (!external.submit(selectedChat(), false)) throw error('Select an external driver first with M-x ai-chat-use-external');
+    if (!external?.submit(selectedChat(), false)) throw error('Select an external driver first with M-x ai-chat-use-external');
     return S.UNSPEC;
   });
   blocking('%ai-chat-close-session', '', 'Close the session of the current chat view without deleting its history.', function* () {
@@ -970,4 +952,5 @@ export function installAi(server: Server, models: Models) {
     } finally { proposal.decision.resolve(approved); }
     return approved;
   });
+  return boundary;
 }

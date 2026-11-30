@@ -2606,7 +2606,7 @@ function prefixNumeric(p: SchemeValue) {
 }
 function withDefault(prompt: string, def?: string) { return def ? prompt.replace(/:\s*$/, '') + ` (default ${def}): ` : prompt; }
 const specCodes: Record<string, () => Promise<SchemeValue[]>> = {};
-async function specArgs(spec: string) {
+async function specArgs(spec: string, typed?: (text: string) => void) {
   const out: SchemeValue[] = [];
   let s = spec;
   while (s && '*^@'.includes(s[0])) { if (s[0] === '*') checkRO(E.current); s = s.slice(1); }
@@ -2628,7 +2628,7 @@ async function specArgs(spec: string) {
       case 'd': out.push(E.current.pt + 1); break;
       case 'm': if (E.current.mark === null) signal('error', 'The mark is not set now'); out.push(E.current.mark! + 1); break;
       case 'i': out.push(false); break;
-      case 's': case 'M': out.push(await readMini(prompt, '')); break;
+      case 's': case 'M': { const text = await readMini(prompt, ''); typed?.(text); out.push(text); break; }
       case 'n': { const v = await readMini(prompt, ''); const n = Number(v); if (v.trim() === '' || isNaN(n)) signal('error', 'Please enter a number.'); out.push(n); break; }
       case 'N': if (E.prefixArg !== null) out.push(prefixNumeric(E.prefixArg)); else { const v = await readMini(prompt, ''); out.push(Number(v) || 0); } break;
       case 'x': out.push(L.read(await readMini(prompt, ''))); break;
@@ -2679,11 +2679,13 @@ async function callInteractively(cmd: SchemeValue) {
   /* A command declared (:where 'server) runs in edwind (R4.27): the protocol client sends call{cmd, ctx}
      and the command loop goes on without waiting. */
   if (f.where === 'server' && hooks.serverCommand) return hooks.serverCommand(L.cmdName(cmd), f) as SchemeValue;
+  const localAi = f.where === 'server' ? hooks.localAi : undefined;
+  let typed: string | null = null;
   let args: SchemeValue[];
   if (typeof spec === 'function' && (spec as SchemeProcedure).jsSpec) args = await (spec as () => Promise<SchemeValue[]>)();
   else {
     if (typeof spec === 'function') { spec = L.callProc(spec, []); if (spec && typeof (spec as Promise<SchemeValue>).then === 'function') spec = await spec; }
-    if (typeof spec === 'string') args = await specArgs(spec);
+    if (typeof spec === 'string') args = await specArgs(spec, localAi && (text => { typed = text; }));
     else if (spec === false || spec === undefined || spec === L.UNSPEC) args = [];
     else args = arr(spec);
   }
@@ -2692,7 +2694,7 @@ async function callInteractively(cmd: SchemeValue) {
   const fos = hooks.formatOnSave ? hooks.formatOnSave(L.cmdName(cmd), args) : null;
   const said = fos ? await fos : null;
   L.resetOps();
-  const r = L.prop(f, 'cooperative-command') ? runCooperativeCommand(f, args) : L.callProc(f, args);
+  const r = localAi ? localAi.run(f, args, typed) : L.prop(f, 'cooperative-command') ? runCooperativeCommand(f, args) : L.callProc(f, args);
   const v = r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;
   if (said) said();
   return v;

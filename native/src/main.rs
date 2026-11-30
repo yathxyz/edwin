@@ -10,6 +10,7 @@
 //! pipes; hand what arrived
 //! to JS; run due timers; run microtasks; write or draw what JS drew; sleep until the next input or timer.
 
+mod ai_http;
 mod bridge;
 #[cfg(feature = "gui")]
 mod gui;

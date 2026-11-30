@@ -540,5 +540,6 @@ globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dir
   runSsh: (dest, port, command, input, generation, output, register, keepInput, rawStdout, stagedWrite) =>
     runProgram(dest, stagedWrite ? [port, command, 'ssh-write'] : keepInput ? [port, command, 'keep-stdin'] : [port, command],
       input, 120_000, output, register, generation, rawStdout, stagedWrite),
-  get HOME() { return HOME; }, get CWD() { return CWD; } };
+  get HOME() { return HOME; }, get CWD() { return CWD; },
+  get CONFIG_DIR() { return CONFIG_DIR; }, get STATE_DIR() { return STATE_DIR; } };
 })();

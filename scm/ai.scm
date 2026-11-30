@@ -2,14 +2,14 @@
 ;;
 ;; Chat notes are Markdown: write your prompt under "## You"; answers go under
 ;; "## Assistant — <backend model>". C-c RET, C-c i in insert state and SPC g j
-;; send the prompt. Standalone gptel sends the turns up to point; attached gptel
-;; sends only the current draft. In other buffers gptel-send answers the region
+;; send the prompt. Browser-only gptel sends the turns up to point; native and
+;; attached gptel send only the current draft. In other buffers gptel-send answers the region
 ;; or the text before point. C-c C-k aborts.
 ;; M-x gptel opens a *gptel* chat that is not saved; gptel-preset-menu (SPC g l) starts and opens
 ;; saved chats (roam/chats/), edits memory.md, picks the preset, backend, model and API key;
 ;; gptel-menu (SPC g L) sends, rewrites the region, aborts.
 ;;
-;; Backends.  One is built in: (gptel-make-claude), the artifact's Claude.  The others:
+;; Browser backends. The built-in Claude backend belongs to the published artifact.
 ;;
 ;;   ;; Any OpenAI-compatible server: OpenRouter, xAI, Groq, Mistral, Ollama, llama.cpp ...
 ;;   (gptel-make-openai "OpenRouter"
@@ -32,10 +32,10 @@
 ;;   ;; (EdAI.mcpManifest() in the browser console prints that list for your config).
 ;;   (gptel-make-mcp "yath.xyz" :server "yath.xyz" :tool "chat" :models '("default"))
 ;;
-;; In standalone Edwin :key is 'store (the default) or #f. M-x gptel-set-api-key
-;; reads the key with masked input and stores it for this backend and exact origin.
-;; Never put keys in Scheme or URLs. :models are listed cheapest first: the
-;; quick-lookup and default presets use the first, complex the last.
+;; For browser-only backends :key is 'store (the default) or #f. Native Edwin
+;; and edwind use origin-bound `(credential NAME)` handles or #f (see
+;; docs/ai-backends.md). Never put credential values in Scheme or URLs.
+;; Browser presets use the first listed model for quick/default and the last for complex.
 ;;
 ;; In the published artifact the page may only fetch from the CDN allowlist, so the openai and
 ;; anthropic backends report "blocked by the artifact sandbox"; run Edwin from your own host, or

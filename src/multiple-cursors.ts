@@ -608,7 +608,7 @@ const once = new Set([
   'vc-status', 'project-trust', 'project-untrust',
 ]);
 /* These commands act on a buffer, repository, or one location chosen by the primary cursor. */
-const onceFamilies = /^(?:cursor-|tab-|layout-|evil-tab-|describe-|help-|corfu-|git-|jj-|vc-|grep-edit-|grep-change-|eglot-|xref-|flymake-|module-|scheme-repl-|debugger-)/;
+const onceFamilies = /^(?:ai-|cursor-|tab-|layout-|evil-tab-|describe-|help-|corfu-|git-|jj-|vc-|grep-edit-|grep-change-|eglot-|xref-|flymake-|module-|scheme-repl-|debugger-)/;
 const replacesSelection = /^(?:self-insert-command|clipboard-yank|system-clipboard-yank|yank)$/;
 async function run(def: SchemeValue, b: EdBuffer, invoke: () => Promise<SchemeValue>) {
   const w = selected(), s = w && get(w);

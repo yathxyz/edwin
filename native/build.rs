@@ -4,6 +4,8 @@
 //! Scheme, made here with the same natives and V8 flags the binary uses (the files below are its own).
 //! ICU's data comes from EDWIN_ICU_DATA, else from the copy inside the v8 crate's sources.
 
+#[path = "src/ai_http.rs"]
+mod ai_http;
 #[allow(dead_code)]
 #[path = "src/bridge.rs"]
 mod bridge;
@@ -75,8 +77,18 @@ fn icu_data() -> PathBuf {
     })
 }
 
-/// The JavaScript sources.rs embeds is each .ts of the core and of js/ stripped beside it (the .js are
-/// gitignored): a .js missing or older than its .ts would build the old program, so the build stops.
+/// A stale stripped source would build the old program, so the build stops.
+fn check_stripped_pair(ts: &std::path::Path, generated: &std::path::Path) {
+    let age = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if !matches!((age(ts), age(generated)), (Some(t), Some(g)) if g >= t) {
+        panic!(
+            "{} is missing or not current for {}: run `node tools/strip.mts --in-place src native/js` in the repository",
+            generated.display(),
+            ts.display()
+        );
+    }
+}
+
 fn check_stripped() {
     for dir in ["js", "../src"] {
         for e in std::fs::read_dir(dir).expect("read the sources").flatten() {
@@ -84,16 +96,14 @@ fn check_stripped() {
             if ts.extension().is_none_or(|x| x != "ts") || ts.to_string_lossy().ends_with(".d.ts") {
                 continue;
             }
-            let js = ts.with_extension("js");
-            let age = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-            if age(&js).is_none_or(|j| Some(j) < age(&ts)) {
-                panic!(
-                    "{} is missing or older than {}: run `node tools/strip.mts --in-place src native/js` in the repository",
-                    js.display(),
-                    ts.display()
-                );
-            }
+            check_stripped_pair(&ts, &ts.with_extension("js"));
         }
+    }
+    let graph = std::path::Path::new("js/ai-modules.rs");
+    for module in sources::AI_MODULES {
+        let ts = std::path::Path::new("..").join(module.path);
+        println!("cargo:rerun-if-changed={}", ts.display());
+        check_stripped_pair(&ts, graph);
     }
 }
 

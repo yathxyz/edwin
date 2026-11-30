@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 mod babel;
 #[path = "brain_status/mod.rs"]
 mod brain_status;
+#[path = "standalone_ai/mod.rs"]
+mod standalone_ai;
 
 mod common;
 #[path = "common/remote_files.rs"]
@@ -2501,7 +2503,7 @@ fn scheme_repl_reads_multiline_forms_streams_and_recalls_history() {
 }
 
 #[test]
-fn standalone_backend_registration_keeps_the_artifact_default() {
+fn standalone_backend_registration_selects_a_local_model() {
     let d = workdir("ai-backends");
     let mut t = Pty::spawn(&d, &["-f", "scheme-repl"], &[]);
     t.wait_for(0, b"scheme>");
@@ -2509,7 +2511,9 @@ fn standalone_backend_registration_keeps_the_artifact_default() {
     t.keys(concat!(
         "(begin (ai-register-backend! (ai-backend \"Fixture\" 'openai-chat ",
         "\"http://127.0.0.1:8080/v1/chat/completions\" \"m\" #f '())) ",
-        "(and (equal? (gptel-backends) '(\"Claude\" \"Fixture\")) (+ 1234 4567)))\r"
+        "(set! gptel-backend \"Fixture\") ",
+        "(let ((info (gptel-backend-info))) ",
+        "  (and (assq-ref info 'usable) (equal? (assq-ref info 'models) '(\"m\")) (+ 1234 4567))))\r"
     ));
     // An evaluated number is a single syntax-colored segment, unlike a printed list.
     t.wait_for(from, b"5801");

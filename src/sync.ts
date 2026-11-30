@@ -1486,6 +1486,15 @@ function pumpAsks() {
   if (!Ed.queueLength && !askBlocked(a)) Ed.feedKey('<cmd:%sync-ask>');
   else setTimeout(() => { sync.askPending = false; pumpAsks(); }, 100);
 }
+H.aiReview = async (kind, prompt, text, cancel) => {
+  if (!text) return { review: true, approved: false };
+  const title = kind === 'ai-disclosure' ? '*AI Disclosure Review*' : kind === 'ai-tool' ? '*AI Tool Review*' : undefined;
+  const preview = Ed.aiRewritePreview(text, title, kind !== 'ai-rewrite');
+  try {
+    const answer = await Ed.readMini(prompt, '', null, { cancel, onKey: preview.key });
+    return { review: true, approved: !cancel.cancelled && answer.trim().toLowerCase() === 'yes' };
+  } finally { preview.close(); }
+};
 L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame\'s minibuffer (internal).', async () => {
   sync.askPending = false;
   const a = sync.asks[0];
@@ -1508,16 +1517,7 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
       case 'ai-launch': value = a.launch ? await reviewAiLaunch(a.launch, cancel) : false; break;
       case 'ai-tool':
       case 'ai-disclosure':
-      case 'ai-rewrite': {
-        if (!a.preview) { value = false; break; }
-        const title = a.kind === 'ai-disclosure' ? '*AI Disclosure Review*' : a.kind === 'ai-tool' ? '*AI Tool Review*' : undefined;
-        const preview = Ed.aiRewritePreview(a.preview, title, a.kind !== 'ai-rewrite');
-        try {
-          const answer = await Ed.readMini(a.prompt, '', null, { cancel, onKey: preview.key });
-          value = { review: true, approved: answer.trim().toLowerCase() === 'yes' };
-        } finally { preview.close(); }
-        break;
-      }
+      case 'ai-rewrite': value = await H.aiReview!(a.kind, a.prompt, a.preview ?? '', cancel); break;
       case 'completing': value = await Ed.readMini(a.prompt, a.init as string || '', () => a.table || [], { kind: 'ask', cancel }); break;
       case 'y-or-n': {
         for (;;) { const ch = L.chr(await Ed.readChar(a.prompt + '(y or n) ', cancel)); if (ch === 'y' || ch === 'Y') { value = true; break; } if (ch === 'n' || ch === 'N') { value = false; break; } Ed.ding(); }
@@ -1749,7 +1749,7 @@ H.statusKey = () => (sync.started ? sync.state : '');
   const prev = H.postCommand;
   H.postCommand = (def, b, failed) => {
     if (prev) prev(def, b, failed);
-    if (!sync.started) return;
+    if (!sync.started) { if (H.localAi) afterInlineCommand(def, b, failed); return; }
     /* An insert session that ended closes its undo group: the next change in that buffer starts a new one. */
     for (const sb of sync.buffers.values()) if (sb.sync.gSession && !(H.inSession && H.inSession(sb))) sb.sync.gSession = false;
     const f = E.frame, fb = f && f.sel ? f.sel.buffer : E.current;
@@ -1762,41 +1762,51 @@ H.statusKey = () => (sync.started ? sync.state : '');
 /* Inline fills are separate from CAPF. The frame owns the only visible item and never moves it
    across intervening revisions except for an exact matching insertion at its anchor. */
 type InlinePart = 'all' | 'line' | 'word';
-type InlinePending = { frame: EdFrame; window: EdWindow; buffer: SyncBuffer; ticket: string; point: number;
+type InlinePending = { frame: EdFrame; window: EdWindow; buffer: EdBuffer; ticket: string; point: number;
   revision: number; offset: number; manual: boolean; sent: boolean; opened: boolean;
   item?: { id: string; text: string; final: boolean }; accepting?: InlinePart; withdrawn?: boolean };
-let inline: InlinePending | null = null, inlineInsertion: SyncBuffer | null = null;
+let inline: InlinePending | null = null, inlineInsertion: EdBuffer | null = null;
 let inlineEpoch = 0, inlineTicket = 0, lastInlineSend = -Infinity;
 let inlineTimer: ReturnType<typeof setTimeout> | undefined;
 const INLINE_DEBOUNCE = 350, INLINE_INTERVAL = 1000;
-L.defvar('ai-inline-automatic', false, 'Schedule an attached fill after typing. For local opt-in set this buffer-locally.');
+L.defvar('ai-inline-automatic', false, 'Schedule an inline fill after typing. For local opt-in set this buffer-locally.');
+const localAi = () => sync.started ? undefined : H.localAi;
+const inlineFile = (b: EdBuffer) => localAi()?.fileBuffer(b) ?? (sync.state === 'online' && b.shared && !!b.file);
+const inlineVersion = (b: EdBuffer) => localAi() ? b.ver : (b as SyncBuffer).sver;
+const inlineCall = (cmd: string, b: EdBuffer, args: unknown[]) =>
+  localAi()?.call(cmd, args, b) ?? call({ cmd, buf: b, ctx: {}, args });
+function cancelInline(ticket: string, frame: EdFrame) {
+  const local = localAi();
+  if (local) local.cancel(ticket, frame);
+  else if (sync.state === 'online') send({ t: 'ai-inline-cancel', ticket });
+}
 const inlinePlace = (p: InlinePending) => p.frame === E.frame && p.frame.sel === p.window && p.window.buffer === p.buffer
-  && sync.state === 'online' && p.buffer.shared && !p.buffer.readOnly && !p.buffer.fileFormat?.binary
+  && inlineFile(p.buffer) && !p.buffer.readOnly && !p.buffer.fileFormat?.binary
   && p.buffer.ver === p.revision && p.buffer.pt === p.point + p.offset;
 const inlineVisible = (p: InlinePending) => inlinePlace(p) && !E.mini && !E.corfu && !E.isearch
   && !p.buffer.markActive && !p.buffer.visual && (globalThis.EdCursors?.count(p.window) ?? 1) === 1;
 globalThis.EdInline = { ghost(w) {
   const p = inline;
   return p && p.window === w && p.item && inlineVisible(p) ? p.item.text.slice(p.offset) : '';
-} };
+}, localMessage(message, frame) { onInline(message as SyncInlineMsg, frame); } };
 function clearInlineTimer() { if (inlineTimer !== undefined) { clearTimeout(inlineTimer); inlineTimer = undefined; } }
 function dropInline(notify = true) {
   const p = inline;
   if (!p) return;
   inline = null;
-  if (notify && p.sent && sync.state === 'online') send({ t: 'ai-inline-cancel', ticket: p.ticket });
+  if (notify && p.sent) cancelInline(p.ticket, p.frame);
   Ed.scheduleRender();
 }
-function newInline(frame: EdFrame, buffer: SyncBuffer, ticket: string, manual: boolean): InlinePending {
+function newInline(frame: EdFrame, buffer: EdBuffer, ticket: string, manual: boolean): InlinePending {
   return { frame, window: frame.sel!, buffer, ticket, point: buffer.pt, revision: buffer.ver, offset: 0, manual, sent: false, opened: false };
 }
 function triggerInline(manual: boolean) {
-  const f = E.frame, b = f?.sel?.buffer as SyncBuffer | undefined;
-  if (!sync.started || sync.state !== 'online' || !f || !b?.shared || !b.file) {
+  const f = E.frame, b = f?.sel?.buffer;
+  if (!f || !b || !inlineFile(b)) {
     if (manual) {
-      if (!sync.started) signal('user-error', 'Inline AI completion needs edwind for the configured model controller and source disclosure policy. Start edwind with `edwin --daemon`, then connect with `edwinclient`.');
-      if (sync.state !== 'online') signal('user-error', 'Inline AI completion needs the edwind connection; reconnect to continue.');
-      signal('user-error', 'Inline completion needs a writable file buffer attached to edwind');
+      if (sync.started && sync.state !== 'online') signal('user-error', 'The attached editor is disconnected; reconnect to request AI completion.');
+      if (!sync.started && !localAi()) signal('user-error', 'Inline AI completion is unavailable in this view.');
+      signal('user-error', 'Inline completion needs a writable file buffer owned by this editor');
     }
     return;
   }
@@ -1813,26 +1823,28 @@ function driveInline() {
   const p = inline;
   if (!p) return;
   if (!inlinePlace(p)) { dropInline(); return; }
-  if (p.buffer.inflight || p.buffer.queue.length || p.buffer.sync.opening) return;
+  if (p.buffer.shared && (p.buffer.inflight || (p.buffer as SyncBuffer).queue.length || (p.buffer as SyncBuffer).sync.opening)) return;
   if (p.accepting && p.item) { sendInlineAccept(p); return; }
   if (p.sent) return;
   if (!inlineVisible(p)) { dropInline(); return; }
   const b = p.buffer;
   p.sent = true; lastInlineSend = performance.now();
-  void call({ cmd: 'ai-inline-start', buf: b, ctx: {}, args: [p.ticket, b.sver, p.point, p.manual ? 'manual' : 'automatic'] }).then(r => {
+  void inlineCall('ai-inline-start', b, [p.ticket, inlineVersion(b), p.point, p.manual ? 'manual' : 'automatic']).then(r => {
     if (r.error && p.manual && (inline === p || !inline && p.withdrawn && inlinePlace(p))) Ed.message(r.error.report);
     if (inline === p && (r.error || !r.value)) dropInline();
   });
 }
-function onInline(msg: SyncInlineMsg) {
+function onInline(msg: SyncInlineMsg, localFrame?: EdFrame) {
   if (msg.phase === 'open') {
-    const frame = msg.rid ? sync.calls.get(msg.rid) : undefined, p = inline;
-    const b = sync.buffers.get(msg.buf), f = frame?.frame;
-    const same = p?.ticket === msg.ticket && inlinePlace(p) && p.buffer === b && p.point === msg.point && b.sver === msg.ver;
+    const call = msg.rid ? sync.calls.get(msg.rid) : undefined, p = inline;
+    const b = localFrame ? localAi()?.buffer(msg.buf) : sync.buffers.get(msg.buf), f = localFrame ?? call?.frame;
+    const replica = localFrame ? undefined : b as SyncBuffer | undefined;
+    const same = p?.ticket === msg.ticket && inlinePlace(p) && p.buffer === b && p.point === msg.point && inlineVersion(b!) === msg.ver;
     if (!same) {
-      if (!b || !f || f !== E.frame || f.sel?.buffer !== b || b.pt !== msg.point || b.sver !== msg.ver
-        || b.inflight || b.queue.length || frame?.inlineEpoch !== inlineEpoch || !msg.ticket.startsWith('s')) {
-        send({ t: 'ai-inline-cancel', ticket: msg.ticket });
+      if (!b || !f || f !== E.frame || f.sel?.buffer !== b || b.pt !== msg.point || inlineVersion(b) !== msg.ver
+        || replica && (replica.inflight || replica.queue.length || call?.inlineEpoch !== inlineEpoch) || !msg.ticket.startsWith('s')) {
+        if (f) cancelInline(msg.ticket, f);
+        else if (!localFrame && sync.state === 'online') send({ t: 'ai-inline-cancel', ticket: msg.ticket });
         return;
       }
       dropInline();
@@ -1864,8 +1876,8 @@ function inlineEdited(b: EdBuffer, ops: EdAppliedOp[], origin: unknown) {
 function afterInlineCommand(def: SchemeValue, b: EdBuffer, failed: boolean) {
   clearInlineTimer();
   if (inline && !inlinePlace(inline)) dropInline();
-  if (inline || failed || E.depth > 0 || E.mini || E.corfu || E.isearch || b !== E.current || !b.shared || !b.file || b.readOnly
-    || sync.state !== 'online' || L.cmdSym(def) !== intern('self-insert-command') || !truthy(L.get('ai-inline-automatic'))) return;
+  if (inline || failed || E.depth > 0 || E.mini || E.corfu || E.isearch || b !== E.current || !inlineFile(b) || b.readOnly
+    || L.cmdSym(def) !== intern('self-insert-command') || !truthy(L.get('ai-inline-automatic'))) return;
   const f = E.frame, pt = b.pt, ver = b.ver;
   inlineTimer = setTimeout(() => {
     inlineTimer = undefined;
@@ -1905,7 +1917,7 @@ function sendInlineAccept(p: InlinePending) {
   if (!inlineVisible(p)) return;
   const slice = inlineSlice(item.text.slice(offset), part);
   if (!slice) return;
-  void call({ cmd: 'ai-inline-accept', buf: b, ctx: {}, args: [p.ticket, item.id, offset, slice, part, b.sver] }).then(r => {
+  void inlineCall('ai-inline-accept', b, [p.ticket, item.id, offset, slice, part, inlineVersion(b)]).then(r => {
     if (inline !== p || !inlineVisible(p) || p.offset !== offset || p.revision !== revision || !p.item?.text.startsWith(slice, offset)) return;
     if (r.error || typeof r.value === 'string') { Ed.message(r.error?.report ?? String(r.value)); return; }
     if (r.value !== true) return;
@@ -1916,7 +1928,7 @@ function sendInlineAccept(p: InlinePending) {
     });
   }).catch(Ed.reportError);
 }
-L.CMD('ai-inline-complete', '', '', 'Request an inline completion from the default edwind controller.', () => { triggerInline(true); return false; });
+L.CMD('ai-inline-complete', '', '', 'Request an inline completion from the editor owner’s default controller.', () => { triggerInline(true); return false; });
 L.CMD('ai-inline-dismiss', '', '', 'Dismiss the inline preview and cancel its request.', () => { clearInlineTimer(); dropInline(); return false; });
 L.D('ai-inline-accept!', 'part', 'Accept all, line or word of the current frame’s inline item, after its hook allows it.', ([part]: SchemeValue[]) => acceptInline(part));
 for (const part of ['all', 'line', 'word'] as const)

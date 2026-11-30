@@ -1,4 +1,4 @@
-;;; ai-agent.scm --- plain Scheme driver over single model rounds (edwind only)
+;;; ai-agent.scm --- plain Scheme driver over single model rounds on the editor owner
 
 (defvar ai-agent-preset 'assistant
   "Shared gptel preset used by M-x ai-agent. Only its scoped tool capabilities are available.")

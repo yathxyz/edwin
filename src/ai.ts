@@ -73,12 +73,9 @@ const str = (x: SchemeValue): string => { if (typeof x !== 'string') signal('wro
 const OLD_KEY_FILE_PFX = 'gptel/keys/';
 const SECRET_PFX = 'lmacs:secret:gptel-origin/'; // not Ed.Store, and never read old name-only keys
 const SANDBOX = 'blocked by the artifact sandbox: run Edwin from your own host, or use an mcp backend';
-const START_EDWIND = 'Start edwind with `edwin --daemon`, then connect with `edwinclient`.';
 function modelTransportUnavailable() {
-  const reason = Ed.host.kind === 'native' ? 'Native Edwin has no browser model transport.' : 'This view has no browser model transport.';
-  return Ed.sync?.started
-    ? `${reason} Use edwind’s model requests instead (see docs/ai-requests.md).`
-    : `${reason} Configure a model backend in edwind. ${START_EDWIND}`;
+  if (Ed.hooks.localAi) return 'This command configures browser backends. Configure native model credentials in edit.json and CREDENTIALS_DIRECTORY (see docs/ai-backends.md).';
+  return 'This view has no browser model transport. Use native Edwin or an attached desktop with a configured model backend.';
 }
 
 function requirePageAi() {
@@ -113,19 +110,22 @@ function httpEndpoint(endpoint: string, allowQuery = false): Pick<URL, 'protocol
   if (!/^(?:[a-z\d._~!$&'()*+,;=:@/-]|%[a-f\d]{2})+$/i.test(pathname) ||
       pathname.split('/').some(part => /^(\.|%2e){1,2}$/i.test(part))) return fail();
   const hostname = match[2].toLowerCase();
+  const secretQueryKey = (name: string) => /^(?:key|apikey|xapikey|token|accesstoken|refreshtoken|bearertoken|secret|clientsecret|credentials?|auth|authorization|password|passwd|sig|signature|xamz.+|xgoog.+)$/.test(name.toLowerCase().replace(/[^a-z]/g, ''));
   if (typeof URL === 'function') {
     let url: URL;
     try { url = new URL(endpoint); } catch { return fail(); }
     if (url.username || url.password || url.hostname !== hostname || url.pathname !== pathname) return fail();
-    for (const name of url.searchParams.keys()) {
-      const key = name.toLowerCase().replace(/[^a-z]/g, '');
-      if (/^(?:key|apikey|xapikey|token|accesstoken|refreshtoken|bearertoken|secret|clientsecret|credentials?|auth|authorization|password|passwd|sig|signature|xamz.+|xgoog.+)$/.test(key))
-        return fail();
-    }
+    for (const name of url.searchParams.keys()) if (secretQueryKey(name)) return fail();
     return url;
   }
   // The native V8 host has no Web URL or fetch API. Validate the canonical ASCII endpoint
   // syntax for registration and compute its origin without depending on browser globals.
+  if (query !== -1) {
+    try {
+      for (const part of endpoint.slice(query + 1).split('&'))
+        if (secretQueryKey(decodeURIComponent(part.split('=', 1)[0]))) return fail();
+    } catch { return fail(); }
+  }
   if (hostname.startsWith('[')) {
     const halves = hostname.slice(1, -1).split('::');
     const groups = halves.flatMap(part => part ? part.split(':') : []);
@@ -160,7 +160,8 @@ class Backend<A extends string, C> implements EdAIBackend<A, C> {
   constructor(name: string, adapter: A, endpoint: string, model: string | false, credential: C,
       fileRules: unknown, models?: readonly string[], tiers: Record<string, string> = {}) {
     if (!name || !adapter || !endpoint) signal('user-error', 'ai-backend needs a name, adapter and endpoint');
-    if (adapter === 'openai-chat' || adapter === 'anthropic' || adapter === 'llama-infill') httpEndpoint(endpoint, daemonImage);
+    if (adapter === 'openai-chat' || adapter === 'anthropic' || adapter === 'llama-infill')
+      httpEndpoint(endpoint, daemonImage || Ed.host.kind === 'native');
     this.name = name; this.adapter = adapter; this.endpoint = endpoint;
     this.model = model; this.credential = credential; this.fileRules = fileRules;
     this.models = Object.freeze(models ? [...models] : model === false ? [] : [model]);
@@ -1317,34 +1318,35 @@ CMD('gptel-chat-open', async () => {
   return [byTitle.get(pick) || pick];
 }, 'FILE', 'Open a saved Markdown chat by title.', ([n]: SchemeValue[]) => Ed.visit(str(n)));
 
-/* The attached plain chat is backed by the daemon log, not a draft file. */
-function requireChatConnection() {
-  if (!Ed.sync?.started)
-    return signal('user-error', `Plain AI chat needs edwind to keep its session log and enforce model disclosure policy. ${START_EDWIND}`);
-  if (Ed.sync.state !== 'online')
-    return signal('user-error', 'Plain AI chat needs the edwind connection; reconnect to continue.');
+/* The owning editor keeps the session log, independently of draft files. */
+function requireChatOwner() {
+  if (!Ed.sync?.started && !Ed.hooks.localAi)
+    return signal('user-error', 'Plain AI chat is unavailable in this view. Open it in Edwin or an attached frame.');
+  if (Ed.sync?.started && Ed.sync.state !== 'online')
+    return signal('user-error', 'The attached editor is disconnected; reconnect to continue this chat.');
 }
 function chatInput(prompt: string) {
-  return async () => { requireChatConnection(); return [await Ed.readMini(prompt, '')]; };
+  return async () => { requireChatOwner(); return [await Ed.readMini(prompt, '')]; };
 }
 async function chatRpc(cmd: string, args: unknown[] = []): Promise<unknown> {
-  requireChatConnection();
-  const result = await Ed.sync.call({ cmd, args });
+  requireChatOwner();
+  const local = !Ed.sync?.started && Ed.hooks.localAi;
+  const result = await (local ? local.call(cmd, args) : Ed.sync.call({ cmd, args }));
   if (result.error) return signal('user-error', result.error.report);
   return result.value;
 }
 async function openChatView(cmd: string, ...args: unknown[]) {
   const id = await chatRpc(cmd, args) as string;
-  const b = await Ed.sync.open(id);
+  const b = !Ed.sync?.started && Ed.hooks.localAi ? Ed.hooks.localAi.buffer(id) : await Ed.sync.open(id);
   if (!b) return signal('user-error', 'Could not open the AI chat view');
   Ed.setWindowBuffer(b); E.current = b; Ed.scheduleRender();
   return false;
 }
 CMD('ai-chat', chatInput('AI chat topic: '), 'TOPIC',
-  'Start a plain, log-backed chat in attached Edwin.', ([topic]: SchemeValue[]) => openChatView('ai-chat-new-view', str(topic)));
+  'Start a plain, log-backed chat.', ([topic]: SchemeValue[]) => openChatView('ai-chat-new-view', str(topic)));
 CMD('ai-chat-export', '', '', 'Open an editable Markdown copy of the finalized AI chat; use write-file to save it.', async () => {
   const source = cur();
-  const text = await chatRpc('ai-chat-export-markdown', [source.id]) as string;
+  const text = await chatRpc('ai-chat-export-markdown', [source.shared ? source.id : `name:${source.name}`]) as string;
   const draft = Ed.getBufferCreate(L.call('generate-new-buffer-name', [`${source.name.slice(1, -1)}.md`]) as string);
   draft.mode = 'markdown-mode';
   draft.text = text;
@@ -1359,8 +1361,9 @@ CMD('ai-chat-open', async () => {
   return [names.get(name)];
 }, 'NAME', 'Reopen a plain chat without changing its history.', ([id]: SchemeValue[]) => openChatView('ai-chat-reopen-view', str(id)));
 CMD('ai-chat-import-pi', chatInput('Saved pi session name: '), 'NAME',
-  'Read a saved edwind pi log into a new local session; it remains available to pi.', ([name]: SchemeValue[]) =>
-    openChatView('ai-chat-import-pi-view', str(name)));
+  'Read a saved edwind pi log into a new AI session; it remains available to pi.', ([name]: SchemeValue[]) =>
+    Ed.sync?.started ? openChatView('ai-chat-import-pi-view', str(name))
+      : signal('user-error', 'Saved pi log import is available in the attached image that owns the log.'));
 CMD('gptel-edit-memory', '', '', 'Visit the assistant memory file.', () => visitGptelNote(memoryFile(), MEMORY_HEADING));
 CMD('gptel-set-preset', async () => [await Ed.readMini('Preset: ', '', () => Object.keys(presets), { require: true, kind: 'gptel-preset', annotate: n => presets[n].description || '' })], 'NAME', 'Make NAME the active preset.', ([n]: SchemeValue[]) => {
   presetNamed(str(n)); L.set('gptel-preset', n); Ed.message(`gptel preset: ${n}`); return false;
@@ -1517,7 +1520,7 @@ function legacyHttp(adapter: EdAIHttpAdapter, name: SchemeValue, args: SchemeVal
     // edwind historically resolved an absolute path to the origin; the page appended it to :host.
     const appended = endpointFor(adapter, base, path);
     httpEndpoint(appended);
-    endpoint = page ? appended : new URL(path, base.replace(/\/+$/, '') + '/').href;
+    endpoint = page ? appended : path.startsWith('/') ? httpEndpoint(base).origin + path : appended;
   }
   const models = page && adapter === 'anthropic' ? ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'] : [];
   return legacyBackend(strOf(name) ?? str(name), adapter, endpoint, o, models);
@@ -1534,7 +1537,7 @@ D('gptel-make-mcp', 'NAME &rest PLIST', 'Register an artifact connector backend:
   if (!server) return signal('user-error', 'gptel-make-mcp needs :server');
   return legacyBackend(str(n), 'artifact-mcp', `${server}/${strOf(o.tool) || 'chat'}`, o);
 });
-if (!daemonImage) legacyClaude([]);
+if (!daemonImage && Ed.host.kind !== 'native') legacyClaude([]);
 function plist(args: SchemeValue[], who: string) {
   const o: Record<string, SchemeValue> = {};
   for (const [k, value] of Object.entries(keywordArgs(args, who))) {
@@ -1557,29 +1560,20 @@ D('gptel-presets', '', 'Names of the defined presets.', () => listOf(Object.keys
 D('gptel-chat-buffer?', '&optional BUFFER NOTES-ROOT', '#t when BUFFER is a GPTel chat buffer.', ([b, root]: SchemeValue[]) =>
   isChat(b === undefined ? cur() : Ed.toBuffer(b), typeof root === 'string' ? root : undefined));
 
-/* Native standalone boot calls this for entry points otherwise installed only by edwind.
-   Do not advertise agent hub or steering capabilities to attached frames that lack them. */
+/* Native standalone boot registers local note preparation and explains the separate hub commands. */
 function installStandaloneCommands() {
   D('%pi-prepare-local-note', 'FILE', 'Create the local pi note’s parent directory if it is missing.', ([file]: SchemeValue[]) => {
     ensureLocalNoteParent(str(file));
     return false;
   });
   const unavailable = (names: string[], need: string, reason: string) => {
-    const message = `${need} needs edwind ${reason}. ${START_EDWIND}`;
+    const message = `${need} ${reason}. Open them through edwinclient.`;
     for (const name of names) CMD(name, '', '&rest ARGS', message, () => signal('user-error', message));
   };
-  unavailable(['ai-chat-send', 'ai-chat-use-local', 'ai-chat-close-session'],
-    'Plain AI chat', 'to keep its session log and enforce model disclosure policy');
-  unavailable(['ai-chat-use-external', 'ai-chat-export-to-agent'],
-    'External AI', 'to keep the chat log and broker reviewed ACP launches; use a locally attached desktop');
-  unavailable(['ai-agent'], 'The Scheme AI agent', 'for the session log, scoped tools and approval policy');
-  unavailable(['ai-review-rewrite', 'ai-review-disclosure', 'ai-review-tool'],
-    'AI review', 'to present a pending daemon request on the initiating frame');
-  unavailable(['model-usage'], 'Model usage', 'to read its model request log');
   unavailable(['agent-sessions', 'agent-session-open', 'agent-session-start'],
-    'Agent sessions', 'with `agentHub` configured in `edit.json` to own the hub connection and session registry');
+    'Agent hub sessions', 'use edwind’s configured agentHub connection and session registry');
   unavailable(['agent-prompt-compose', 'agent-prompt-open', 'agent-prompt-send'],
-    'Agent prompts', 'with `agentHub` configured in `edit.json` to own shared drafts and hub delivery');
+    'Agent hub prompts', 'use edwind’s shared drafts and agentHub delivery');
 }
 
 globalThis.EdAI = { presets, get tools() {

@@ -524,6 +524,8 @@ async function start() {
     Ed.hooks.servedPath = p => servedPath(p) !== null;
   } else {
     screen?.bindScaleKeys();
+    (N as typeof N & { loadAi(): void }).loadAi();
+    (globalThis as typeof globalThis & { EdNativeAi: { install(): void } }).EdNativeAi.install();
     Ed.loadUserInit();
   }
   screen?.restoreFont(host);
