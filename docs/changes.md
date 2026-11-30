@@ -16,12 +16,24 @@
   take precedence over the saved files.
 - Frames without a notes index point to standalone desktop Edwin for unlinked
   mentions rather than asking the user to start a daemon.
-- On Linux, standalone Edwin runs persistent processes in native PTYs and shows
-  them in `list-processes`. `call-process :size` selects a sized PTY.
+- On Linux and in the terminal-only macOS build, standalone Edwin runs
+  persistent processes in native PTYs and shows them in `list-processes`.
+  `call-process :size` selects a sized PTY.
 - Standalone Edwin offers to recover unsaved local file edits on restart after
   a crash. Saving the recovered buffer removes its journal.
+- Standalone `buffer-history` retains local file edits by version, time and writer.
+  Non-overlapping disk changes merge into dirty text buffers as undoable disk edits.
+- Persistent anchors follow edits and external file changes in standalone Edwin.
+- Standalone notes support the board's node, link, card, review, task and
+  journal endpoints, plus note append and fill.
+- Standalone Scheme supports origin-pinned `http-request` and credential
+  inspection. Model usage persists across launches, and running requests are inspectable.
+- Standalone Scheme definitions are journaled and replayed; image commands can
+  checkpoint, roll back, relaunch Edwin or save the local image to `init.scm`.
 - `SPC o` and `M-x brain-task-add` use the local `brain` CLI in standalone
   Edwin. No daemon is needed for capture, agenda, open tasks or Brain search.
+- A visible standalone Brain agenda follows external changes. Open tasks page
+  directly through Brain, and reviewed AI memory and saved-note projection can run locally.
 - Standalone desktop Edwin runs Markdown Babel blocks locally after
   confirmation and can tangle them to reviewed files. Shared notes still use
   edwind's Babel and process hub.
@@ -39,21 +51,21 @@
 - Opt in to [Strudel](strudel.md) to play Markdown music fences in the browser,
   including live slider edits. Edwin does not distribute the Strudel library.
 
-- Native GPTel and attached GPTel and pi check file disclosure through the same
+- Standalone and attached GPTel and pi check file disclosure through the same
   policy as AI chat. Approvals belong to the initiating frame. Model-supplied
   Scheme is hidden by default; enabling it requires full-code review per call.
 - ACP launches bind the reviewed executable and directory. Explicit exports
   omit Scheme-generated prompts, and approved rewrites wait for the journal.
 
-- Plain AI chat keeps a local session log on the editor owner. Attached frames
-  can import a saved edwind pi log without changing the original.
+- Plain AI chat keeps a local session log on the editor owner. Both owners
+  can import finished text from their saved pi sessions without changing the original.
 - `M-x ai-agent` runs scoped local tools in Scheme. Review edits and opt-in
   Brain operations with `M-x ai-review-tool`. See [the worked examples](ai-tools.md).
 - Edwin can [preview local inline fills](ai-completion.md) before
   existing text. Accept a word, a line, or the rest; automatic suggestions are
   opt-in and Corfu keeps its keys.
-- In attached desktop Edwin, [use a reviewed ACP agent in the same AI chat](ai-external.md).
-  Switching drivers keeps the transcript without replaying it.
+- Standalone and attached Linux desktop Edwin can [use a reviewed ACP agent in the same AI chat](ai-external.md).
+  Standalone talks directly to the peer. Switching drivers keeps the transcript without replaying it.
 
 ## 0.1.8
 

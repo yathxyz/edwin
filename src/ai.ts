@@ -1361,9 +1361,8 @@ CMD('ai-chat-open', async () => {
   return [names.get(name)];
 }, 'NAME', 'Reopen a plain chat without changing its history.', ([id]: SchemeValue[]) => openChatView('ai-chat-reopen-view', str(id)));
 CMD('ai-chat-import-pi', chatInput('Saved pi session name: '), 'NAME',
-  'Read a saved edwind pi log into a new AI session; it remains available to pi.', ([name]: SchemeValue[]) =>
-    Ed.sync?.started ? openChatView('ai-chat-import-pi-view', str(name))
-      : signal('user-error', 'Saved pi log import is available in the attached image that owns the log.'));
+  'Read a saved pi log into a new AI session; it remains available to pi.', ([name]: SchemeValue[]) =>
+    openChatView('ai-chat-import-pi-view', str(name)));
 CMD('gptel-edit-memory', '', '', 'Visit the assistant memory file.', () => visitGptelNote(memoryFile(), MEMORY_HEADING));
 CMD('gptel-set-preset', async () => [await Ed.readMini('Preset: ', '', () => Object.keys(presets), { require: true, kind: 'gptel-preset', annotate: n => presets[n].description || '' })], 'NAME', 'Make NAME the active preset.', ([n]: SchemeValue[]) => {
   presetNamed(str(n)); L.set('gptel-preset', n); Ed.message(`gptel preset: ${n}`); return false;

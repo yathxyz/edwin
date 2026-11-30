@@ -6,6 +6,7 @@ import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from time import monotonic, sleep
+from urllib.parse import parse_qs, urlsplit
 
 
 def sse(value):
@@ -26,10 +27,28 @@ def reply(body, call_id, gate):
         )
 
     last = body["messages"][-1]
-    if last["role"] == "tool":
+    names = {tool["function"]["name"] for tool in (body.get("tools") or [])}
+    has_pi_fixture = "pi_fixture" in names
+    if last["role"] == "tool" or (has_pi_fixture and last["content"] != "\nRun the legacy Pi fixture"):
         yield event({"role": "assistant", "content": "Tool round completed."})
     elif body.get("tools"):
         yield event({"role": "assistant"})
+        if "brain-search" in names:
+            prompt = last["content"]
+            if prompt == "Store in reviewed Brain":
+                name = "brain-add"
+                args = {"title": "--force fixture note", "body": "first fixture line\nsecond $literal\n"}
+            else:
+                name = "brain-search"
+                args = {"query": {
+                    "Cancel reviewed Brain": "wait-fixture",
+                    "Redirect reviewed Brain": "redirect-fixture",
+                }.get(prompt, "--literal fixture search")}
+        elif has_pi_fixture:
+            name, args = "pi_fixture", {"literal": "reviewed Pi argument"}
+        else:
+            name = "edit_buffer"
+            args = {"name": "tool.txt", "old": "before-fixture", "new": "after-fixture"}
         yield event(
             {
                 "tool_calls": [
@@ -37,16 +56,7 @@ def reply(body, call_id, gate):
                         "index": 0,
                         "id": call_id,
                         "type": "function",
-                        "function": {
-                            "name": "edit_buffer",
-                            "arguments": json.dumps(
-                                {
-                                    "name": "tool.txt",
-                                    "old": "before-fixture",
-                                    "new": "after-fixture",
-                                }
-                            ),
-                        },
+                        "function": {"name": name, "arguments": json.dumps(args)},
                     }
                 ]
             }
@@ -83,13 +93,63 @@ def main():
     gate = home / "chat-continue" if opts.gate_chat else None
     trace = home / "requests.jsonl"
     credential = "synthetic-edwin-fixture"
+    brain_credential = "synthetic-brain-fixture"
+    brain_trace = home / "brain-requests.jsonl"
     count = 0
 
     class Provider(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def brain(self, path, body=None, query=None):
+            if self.headers.get("Authorization") != "Bearer " + brain_credential:
+                self.send_error(401, "Missing Brain fixture authorization")
+                return
+            with brain_trace.open("a", encoding="utf-8") as log:
+                log.write(json.dumps({"path": path, "body": body, "query": query}) + "\n")
+            if path == "/v1/whoami":
+                actor = (home / "brain-actor").read_text(encoding="ascii").strip()
+                answer = {"actor": actor, "actor_name": "Brain fixture actor", "trust": "agent",
+                          "token": "fixture label", "clearance": ["fixture-private"], "hiding": {},
+                          "extra": "unsent-whoami-field"}
+            elif path == "/v1/search":
+                if query.get("q") == ["wait-fixture"]:
+                    self.connection.settimeout(10)
+                    self.close_connection = True
+                    try:
+                        if self.connection.recv(1) == b"":
+                            (home / "brain-cancelled").touch()
+                    except ConnectionResetError:
+                        (home / "brain-cancelled").touch()
+                    except TimeoutError:
+                        pass
+                    return
+                if query.get("q") == ["redirect-fixture"]:
+                    self.send_response(307)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/v1/search?q=unapproved")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                titles = ["Brain fixture title", "x" * 201, "Third", "Fourth", "Fifth", "unsent-sixth-title"]
+                answer = {"results": [{"id": "unsent-id", "title": title, "snippet": "unsent-snippet"} for title in titles]}
+            else:
+                answer = {"id": "unsent-created-id", **body}
+            result = json.dumps(answer).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(result)))
+            self.end_headers()
+            self.wfile.write(result)
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            if url.path in ("/v1/whoami", "/v1/search"):
+                return self.brain(url.path, query=parse_qs(url.query))
+            self.send_error(404)
+
         def do_POST(self):
             nonlocal count
+            if self.path == "/v1/nodes":
+                return self.brain(self.path, body=json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             if self.path not in ("/v1/chat/completions", "/infill"):
                 self.send_error(404)
                 return
@@ -156,6 +216,9 @@ def main():
         with (home / "tool.txt").open("x", encoding="utf-8") as tool_file:
             tool_file.write("before-fixture\n")
         trace.touch(exist_ok=False)
+        brain_trace.touch(exist_ok=False)
+        (home / "brain-token").write_text(brain_credential + "\n", encoding="ascii")
+        (home / "brain-actor").write_text("fixture-actor-original\n", encoding="ascii")
         print(origin, flush=True)
         server.serve_forever()
 

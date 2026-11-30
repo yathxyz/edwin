@@ -283,6 +283,7 @@ function deliver(id: number, kind: 'out' | 'err' | 'exit', data: string | EdProc
   on(kind, data);
 }
 const proc: EdHostProc = {
+  pinnedLaunches: N.procPinsAvailable?.() === true,
   environment: env,
   executable(path) {
     if (!path.startsWith('/')) return null;

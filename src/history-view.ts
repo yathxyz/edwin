@@ -5,24 +5,16 @@
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
 const { CMD, D, intern, signal } = L;
 const SIDE_MODE = 'history-view-mode', PREVIEW_MODE = 'history-preview-mode';
+const LOCAL_SIDE_MODE = 'history-local-view-mode';
 const PAGE = 160;
 
-type Inspect = { action: 'inspect'; version?: number; offset?: number; time?: number };
-type Restore = { action: 'restore'; version: number; latest: number; incarnation: string };
-interface JournalRecord {
-  version: number;
-  latest: number;
-  oldest: number;
-  at: number | null;
-  by: unknown;
-  text: string;
-  incarnation: string;
-}
-interface Target { anchor: { version?: number; time?: number }; offset: number }
+interface Target { anchor: Omit<EdHistoryInspect, 'offset'>; offset: number }
 interface Journal {
   kind: 'journal';
+  owner: EdHistoryOwner;
   wanted: Target | null;
-  shown: JournalRecord | null;
+  shown: EdRetainedVersion | null;
+  writer?: string;
   running: boolean;
   restoring: boolean;
 }
@@ -157,11 +149,12 @@ function treeLine(t: Tree, i: number) {
 }
 
 function drawSide(v: View) {
-  const t = v.state, title = t.kind === 'tree' ? 'Undo Tree' : 'Daemon Journal';
-  const swap = v.source.shared ? ' · H journal' : '';
+  const t = v.state, title = t.kind === 'tree' ? 'Undo Tree' : t.owner.title;
+  const swap = t.kind === 'tree' && (v.source.shared || Ed.hooks.retainedHistory?.(v.source)) ? ' · H journal' : '';
   const help = t.kind === 'tree' ? `n/p rows · [/] parent/redo · v node · d diff · R checkout · q quit${swap}`
     : 'n/p older/newer · v version · t time · G latest · d diff · R restore · q quit';
   const out = [`${title}: ${line(v.source.name)}\n${help}\n${v.status}\n`];
+  if (t.kind === 'journal' && t.owner.writers) out.push('w filter by writer · U undo newest edit by selected writer\n');
   if (t.kind === 'tree') {
     t.page = Math.floor(t.index / PAGE) * PAGE;
     const end = Math.min(t.rows.length, t.page + PAGE);
@@ -449,8 +442,23 @@ function selectedRow(v: View, t: Tree) {
   return row >= 0 && row < PAGE && t.page + row < t.rows.length ? t.page + row : t.index;
 }
 
-function rpc(v: View, request: Inspect | Restore) {
-  return Ed.sync.call({ cmd: 'buffer-history', buf: v.source.id as string, args: [request] });
+function journalOwner(b: EdBuffer): EdHistoryOwner | null {
+  if (!b.shared) return Ed.hooks.retainedHistory?.(b) ?? null;
+  const rpc = async (request: unknown) => {
+    const reply = await Ed.sync.call({ cmd: 'buffer-history', buf: b.id as string, args: [request] });
+    if (reply.error) throw new Error(reply.error.report);
+    return reply.value;
+  };
+  return {
+    title: 'Daemon Journal',
+    writerLabel: by => Ed.sync.writerLabel(by),
+    async inspect(request) { return await rpc({ action: 'inspect', ...request }) as EdRetainedVersion; },
+    async restore({ version, latest, incarnation }) {
+      if (b.inflight || b.queue?.length) fail('Wait for the source buffer’s edits to reach edwind');
+      if (b.sver !== latest) fail('The journal has advanced; re-inspect before restoring');
+      await rpc({ action: 'restore', version, latest, incarnation });
+    },
+  };
 }
 
 async function pumpJournal(v: View, j: Journal) {
@@ -458,21 +466,19 @@ async function pumpJournal(v: View, j: Journal) {
   try {
     while (alive(v) && j.wanted) {
       const target = j.wanted, { anchor, offset } = target;
-      const request: Inspect = anchor.time !== undefined ? { action: 'inspect', time: anchor.time }
-        : { action: 'inspect', ...(anchor.version === undefined ? {} : { version: anchor.version }), ...(offset ? { offset } : {}) };
+      const request: EdHistoryInspect = anchor.time !== undefined ? { time: anchor.time }
+        : { ...anchor, ...(offset ? { offset } : {}) };
       try {
-        const reply = await rpc(v, request);
+        const hit = await j.owner.inspect(request);
         if (!alive(v)) { close(v); return; }
-        if (reply.error) throw new Error(reply.error.report);
-        const hit = reply.value as JournalRecord;
         const want = j.wanted;
         if (want && want.anchor === anchor && (anchor.time !== undefined ? want.offset !== 0 : anchor.version === undefined && want !== target)) {
           // A counted step after an unresolved time/latest starts from the response's anchor.
-          j.wanted = { anchor: { version: anchor.time === undefined ? hit.latest : hit.version }, offset: want.offset };
+          j.wanted = { anchor: { ...anchor, time: undefined, version: anchor.time === undefined ? hit.latest : hit.version }, offset: want.offset };
           continue;
         }
         if (want !== target) continue;
-        status(v, `Version ${hit.version} · ${hit.oldest}–${hit.latest} retained · ${clock(hit.at)} · ${hit.by ? Ed.sync.writerLabel(hit.by) : 'unknown writer'}`);
+        status(v, `Version ${hit.version} · ${hit.oldest}–${hit.latest} retained · ${clock(hit.at)} · ${hit.by === null ? 'unknown writer' : j.owner.writerLabel(hit.by)}`);
         present(v, hit.text);
         j.shown = hit; j.wanted = null;
       } catch (e) {
@@ -489,6 +495,7 @@ function ask(v: View, j: Journal, target: Target) {
   if (j.restoring) fail('A journal restore is already in progress');
   cancelDiff(v);
   j.wanted = target;
+  j.writer = target.anchor.writer;
   status(v, 'Loading journal…');
   if (!j.running) void pumpJournal(v, j);
 }
@@ -498,7 +505,7 @@ function step(v: View, delta: number) {
   const s = v.state;
   if (s.kind === 'tree') chooseTree(v, s, selectedRow(v, s) + delta);
   else {
-    const base = s.wanted || { anchor: { version: s.shown?.version }, offset: 0 };
+    const base = s.wanted || { anchor: { version: s.shown?.version, writer: s.writer }, offset: 0 };
     const offset = Math.max(-Number.MAX_SAFE_INTEGER, Math.min(Number.MAX_SAFE_INTEGER, base.offset - delta));
     ask(v, s, { anchor: base.anchor, offset });
   }
@@ -518,13 +525,12 @@ async function checkoutTree(v: View, t: Tree, node: UndoNodeInfo) {
   } finally { t.checkout = undefined; }
 }
 
-async function restoreJournal(v: View, j: Journal, hit: JournalRecord) {
+async function restoreJournal(v: View, j: Journal, hit: EdRetainedVersion) {
   j.restoring = true;
   status(v, `Restoring journal version ${hit.version}…`);
   try {
-    const r = await rpc(v, { action: 'restore', version: hit.version, latest: hit.latest, incarnation: hit.incarnation });
+    await j.owner.restore(hit);
     if (!alive(v)) { close(v); return; }
-    if (r.error) throw new Error(r.error.report);
     close(v, v.frame.sel === v.sideWin || v.frame.sel === v.sourceWin);
     if (v.frame === frame()) Ed.message(`Restored journal version ${hit.version}`);
   } catch (e) {
@@ -541,15 +547,16 @@ function currentView() {
 function open(kind: 'tree' | 'journal') {
   let b = E.current, w = E.sel!;
   const candidate = ofBuffer.get(b), old = candidate && alive(candidate) ? candidate : undefined;
-  if (kind === 'journal' && !(old?.source ?? b).shared) kind = 'tree';
+  const owner = kind === 'journal' ? journalOwner(old?.source ?? b) : null;
+  if (!owner) kind = 'tree';
   if (old) {
     if (old.state.kind === kind) { Ed.selectWindow(old.sideWin); return false; }
     close(old, true); b = E.current; w = E.sel!;
   }
   if (!w || w.buffer !== b || b.minibuf) return fail('Open history from a window showing the source buffer');
-  const state = kind === 'tree' ? makeTree(b) : { kind, wanted: null, shown: null, running: false, restoring: false };
+  const state: Tree | Journal = owner ? { kind: 'journal', owner, wanted: null, shown: null, running: false, restoring: false } : makeTree(b);
   const opening = b.text, sourceStart = w.start;
-  const side = temp(' *History*', SIDE_MODE), preview = temp(' *History Preview*', PREVIEW_MODE);
+  const side = temp(' *History*', owner?.writers ? LOCAL_SIDE_MODE : SIDE_MODE), preview = temp(' *History Preview*', PREVIEW_MODE);
   const sideWin = Ed.splitWindow(w, 'right'); sideWin.popup = true;
   const f = frame();
   const v: View = { frame: f, tab: f.tab, source: b, sourceWin: w, sourceStart, side, sideWin, preview, opening, selected: null,
@@ -569,7 +576,7 @@ function open(kind: 'tree' | 'journal') {
 }
 
 CMD('undo-tree-visualize', '', '', 'Open a read-only side window for the buffer’s branching undo history.', () => open('tree'));
-CMD('buffer-history', '', '', 'Browse the daemon’s retained journal for a shared buffer, or this session’s branching undo history for a local buffer, without changing it.', () => open('journal'));
+CMD('buffer-history', '', '', 'Browse the retained journal when the buffer’s owner keeps one, or this session’s branching undo history otherwise, without changing the buffer.', () => open('journal'));
 
 for (const [name, direction] of [['next', 1], ['previous', -1]] as const) {
   CMD(`history-view-${name}`, 'p', '&optional COUNT', 'Preview COUNT rows away in the tree, or COUNT batches away in the journal.', ([n]: SchemeValue[]) => {
@@ -593,7 +600,7 @@ for (const [name, edge] of [['parent', 'parent'], ['preferred', 'preferred']] as
 CMD('history-view-preview', '', '', 'Preview the tree row at point or re-inspect the current journal version.', () => {
   const v = currentView(), s = v.state;
   if (s.kind === 'tree') chooseTree(v, s, selectedRow(v, s));
-  else if (!s.wanted) ask(v, s, { anchor: { version: s.shown?.version }, offset: 0 });
+  else if (!s.wanted) ask(v, s, { anchor: { version: s.shown?.version, writer: s.writer }, offset: 0 });
   return false;
 });
 CMD('history-view-goto', 'sNode or version number: ', 'NUMBER', 'Preview a tree node or journal version by number.', ([arg]: SchemeValue[]) => {
@@ -609,17 +616,41 @@ CMD('history-view-goto', 'sNode or version number: ', 'NUMBER', 'Preview a tree 
 const agoUnits: Record<string, number> = { second: 1000, minute: 60_000, hour: 3_600_000, day: 86_400_000 };
 CMD('history-view-time', 'sJournal time (ISO, epoch ms, or e.g. 5 minutes ago): ', 'TIME', 'Preview the version at TIME (ISO 8601, epoch milliseconds, or a relative duration such as 5 minutes ago).', ([arg]: SchemeValue[]) => {
   const v = currentView(), s = v.state, raw = String(arg).trim();
-  if (s.kind !== 'journal') return fail('This is not a daemon journal');
+  if (s.kind !== 'journal') return fail('This is not a retained journal');
   const relative = /^(\d+)\s+(second|minute|hour|day)s?\s+ago$/i.exec(raw);
   const time = relative ? Date.now() - Number(relative[1]) * agoUnits[relative[2].toLowerCase()]
     : /^-?\d+$/.test(raw) ? Number(raw) : Date.parse(raw);
   if (!Number.isSafeInteger(time)) return fail('Enter an ISO 8601 time, epoch milliseconds, or a duration such as 5 minutes ago');
   ask(v, s, { anchor: { time }, offset: 0 }); return false;
 });
-CMD('history-view-latest', '', '', 'Preview the latest daemon journal version.', () => {
+CMD('history-view-latest', '', '', 'Preview the latest retained journal version.', () => {
   const v = currentView(), s = v.state;
-  if (s.kind !== 'journal') return fail('This is not a daemon journal');
+  if (s.kind !== 'journal') return fail('This is not a retained journal');
   ask(v, s, { anchor: {}, offset: 0 }); return false;
+});
+CMD('history-view-writer', async () => {
+  const { state: s } = currentView();
+  if (s.kind !== 'journal' || !s.owner.writers) return fail('This history does not support filtering by writer');
+  return [await Ed.readMini('History writer (empty for all): ', '', () => s.owner.writers!())];
+}, 'WRITER', 'Preview the newest retained local version by WRITER and step between that writer’s versions. An empty writer clears the filter.', ([arg]: SchemeValue[]) => {
+  const v = currentView(), s = v.state, writer = String(arg);
+  if (s.kind !== 'journal' || !s.owner.writers) return fail('This history does not support filtering by writer');
+  if (writer && !s.owner.writers().includes(writer)) return fail('Choose a recorded writer');
+  ask(v, s, { anchor: { writer: writer || undefined }, offset: 0 });
+  return false;
+});
+CMD('history-view-undo-writer', '', '', 'Undo the newest retained local edit group by the writer of the selected version.', () => {
+  const v = currentView(), s = v.state;
+  if (s.kind !== 'journal' || !s.owner.undoWriter) return fail('This history does not support undo by writer');
+  if (s.restoring || s.wanted || !s.shown) return fail('Wait for a journal preview before undoing');
+  const writer = s.shown.by;
+  if (typeof writer !== 'string') return fail('The selected version has no recorded writer');
+  const result = s.owner.undoWriter(writer);
+  if (result) {
+    close(v, true);
+    Ed.message(`Undo ${s.owner.writerLabel(writer)}${result.partial ? ' (partial)' : ''}`);
+  } else status(v, 'No further undo information for that writer');
+  return false;
 });
 CMD('history-view-diff', '', '', 'Toggle the diff from the text as it was when this view opened.', () => {
   const v = currentView();
@@ -655,27 +686,29 @@ CMD('history-view-restore', '', '', 'Explicitly check out the previewed undo nod
     if (s.restoring) return fail('A journal restore is already in progress');
     const hit = s.shown;
     if (s.wanted || !hit) return fail('Wait for a journal preview before restoring');
-    if (b.inflight || b.queue?.length) return fail('Wait for the source buffer’s edits to reach edwind');
-    if (b.sver !== hit.latest) return fail('The journal has advanced; re-inspect before restoring');
     void restoreJournal(v, s, hit);
   }
   return false;
 });
 CMD('history-view-quit', '', '', 'Close the history view and return to the live source buffer.', () => { close(currentView(), true); return false; });
 
-for (const [mode, label] of [[SIDE_MODE, 'History'], [PREVIEW_MODE, 'History Preview']]) {
+for (const [mode, label] of [[SIDE_MODE, 'History'], [LOCAL_SIDE_MODE, 'History'], [PREVIEW_MODE, 'History Preview']]) {
   Ed.modeParents.set(mode, 'special-mode'); Ed.MODE_NAMES[mode] = label;
   const map = new Ed.Keymap(mode + '-map');
   L.set(mode + '-map', map); E.aux.set(mode + ':motion', map); E.aux.set(mode + ':normal', map);
   Ed.defineKey(map, 'q', intern('history-view-quit'));
-  if (mode === SIDE_MODE) for (const [key, command] of [
+  if (mode !== PREVIEW_MODE) for (const [key, command] of [
     ['n', 'next'], ['j', 'next'], ['<down>', 'next'], ['C-n', 'next'],
     ['p', 'previous'], ['k', 'previous'], ['<up>', 'previous'], ['C-p', 'previous'],
     ['[', 'parent'], [']', 'preferred'], ['RET', 'preview'], ['v', 'goto'],
     ['t', 'time'], ['G', 'latest'], ['d', 'diff'], ['D', 'compare'], ['R', 'restore'],
   ]) Ed.defineKey(map, key, intern(`history-view-${command}`));
-  if (mode === SIDE_MODE) Ed.defineKey(map, 'H', intern('buffer-history'));
+  if (mode !== PREVIEW_MODE) Ed.defineKey(map, 'H', intern('buffer-history'));
+  if (mode === LOCAL_SIDE_MODE) {
+    Ed.defineKey(map, 'w', intern('history-view-writer'));
+    Ed.defineKey(map, 'U', intern('history-view-undo-writer'));
+  }
 }
-for (const command of ['undo-tree-visualize', 'buffer-history', 'history-view-next', 'history-view-previous', 'history-view-parent', 'history-view-preferred', 'history-view-preview', 'history-view-goto', 'history-view-time', 'history-view-latest', 'history-view-diff', 'history-view-compare', 'history-view-restore', 'history-view-quit'])
+for (const command of ['undo-tree-visualize', 'buffer-history', 'history-view-next', 'history-view-previous', 'history-view-parent', 'history-view-preferred', 'history-view-preview', 'history-view-goto', 'history-view-time', 'history-view-latest', 'history-view-writer', 'history-view-undo-writer', 'history-view-diff', 'history-view-compare', 'history-view-restore', 'history-view-quit'])
   L.put(intern(command), 'evil-repeat', intern('abort'));
 })();

@@ -37,70 +37,26 @@ import type { SBuf, Buffers } from './buffers.mts';
 import type { By, Op, WireAnchor } from './proto.mts';
 import type { AnchorsLine, JournalAnchor } from './journal.mts';
 import type { SchemeGen } from './threads.mts';
+import { AnchorInputError, captureAnchor, placeAnchor, refreshAnchors, shiftAnchors, validateAnchorInput, visibleAnchors } from '../src/anchors-core.mts';
+import type { Anchor } from '../src/anchors-core.mts';
 
 const require = createRequire(import.meta.url);
 const OT = require('../src/ot.ts');
 
 export const name = 'anchors';
-export const QUOTE = 24;
-export const PREFIX = 16;
-export const ID_MAX = 64;
-export const LABEL_MAX = 256;
-
-/* A shared anchor as edwind holds it in sb.anchors; stale marks one whose context window a batch touched. */
-export interface Anchor { id: string; pos: number; label?: string; quote: string; prefix: string; stale?: boolean }
 /* An `a` line as read back from a journal: unchecked JSON. */
 export interface AnchorsLineIn { ver?: unknown; anchors?: unknown }
 interface AnchorIn { id?: unknown; pos?: unknown; quote?: unknown; prefix?: unknown; label?: unknown }
-/* A string, or a rope (src) with slice. */
-export interface TextLike { slice(start: number, end: number): string }
-
-/* ---------- the marker rules, used by the sequencer ---------- */
-
-/* Shift the anchors of SB through OPS (one batch, in the order the ops were applied) as `after` markers,
-   marking the ones whose context window the batch touched. */
-function shift(anchors: Anchor[], ops: Op[]): void {
-  for (const [pos, del, ins] of ops) {
-    const span = Math.max(del.length, ins.length);
-    for (const a of anchors) {
-      a.pos = OT.shiftMarker(a.pos, 'after', pos, del.length, ins.length);
-      if (pos <= a.pos + QUOTE && pos + span >= a.pos - PREFIX) a.stale = true;
-    }
-  }
-}
-/* Refresh A's quote and prefix from TEXT (a string or a rope with slice). */
-export function capture(text: TextLike, a: Anchor): void {
-  a.quote = text.slice(a.pos, a.pos + QUOTE);
-  a.prefix = text.slice(Math.max(0, a.pos - PREFIX), a.pos);
-  delete a.stale;
-}
-/* Where A belongs in TEXT (a string) after a wholesale change: the occurrence of prefix+quote, else of quote,
-   nearest to its shifted position; without a quote or a match, the shifted position clamped (web/app.ts). */
-export function relocate(text: string, a: Anchor): number {
-  if (a.quote) {
-    for (const [needle, off] of [[(a.prefix || '') + a.quote, (a.prefix || '').length], [a.quote, 0]] as [string, number][]) {
-      let best = -1, bd = Infinity, i = text.indexOf(needle);
-      while (i >= 0) { const p = i + off, d = Math.abs(p - (a.pos || 0)); if (d < bd) { bd = d; best = p; } i = text.indexOf(needle, i + 1); }
-      if (best >= 0) return best;
-    }
-  }
-  return Math.max(0, Math.min(a.pos || 0, text.length));
-}
 /* The sequencer calls this once OPS by BY have been applied to SB's rope (applyBatch, recordApplied).
    Sets sb.anchorsDirty when the result is not what the shift rule alone gives (a disk relocation), so the
    module journals the list and sends meta after the batch is committed. */
 export function afterOps(sb: SBuf, ops: Op[], by?: By | null): void {
   const anchors = sb.anchors;
   if (!anchors || !anchors.length) return;
-  shift(anchors, ops);
-  if (by && by.kind === 'disk') {
-    const text = sb.ed.rope.toString();
-    for (const a of anchors) { a.pos = relocate(text, a); capture(text, a); }
-    sb.anchorsDirty = true;
-    return;
-  }
-  const rope = sb.ed.rope;
-  for (const a of anchors) if (a.stale) capture(rope, a);
+  const disk = by?.kind === 'disk';
+  shiftAnchors(anchors, ops, OT);
+  refreshAnchors(anchors, sb.ed.rope, disk);
+  if (disk) sb.anchorsDirty = true;
 }
 /* A copy of SB's anchors, for the rollback of a batch whose journal line failed (sequencer.rollback). */
 export function snapshot(sb: SBuf): Anchor[] | null { return sb.anchors && sb.anchors.length ? sb.anchors.map(a => ({ ...a })) : null; }
@@ -124,14 +80,14 @@ export function restore(sb: SBuf, rec: AnchorsLineIn | null, batches: { ver: num
     anchors.push(o);
   }
   const from = Number.isInteger(rec.ver) ? rec.ver as number : -1;
-  for (const b of batches) if (b.ver > from) shift(anchors, b.ops);
+  for (const b of batches) if (b.ver > from) shiftAnchors(anchors, b.ops, OT);
   const rope = sb.ed.rope;
-  for (const a of anchors) { a.pos = Math.max(0, Math.min(a.pos, rope.length)); capture(rope, a); }
+  for (const a of anchors) { a.pos = Math.max(0, Math.min(a.pos, rope.length)); captureAnchor(rope, a); }
   sb.anchors = anchors;
 }
 /* The anchors as meta and the `anchors` command carry them (§7.3). */
 export function publicAnchors(sb: SBuf): WireAnchor[] {
-  return (sb.anchors || []).map(a => (a.label ? { id: a.id, pos: a.pos, label: a.label } : { id: a.id, pos: a.pos }));
+  return sb.anchors ? visibleAnchors(sb.anchors) : [];
 }
 
 /* ---------- the module ---------- */
@@ -166,22 +122,16 @@ export class Anchors {
   /* Add an anchor to SB at POS with LABEL and ID (client-chosen when given and unused, else random). The
      position is clamped to the text. Returns {id, pos}. */
   async add(sb: SBuf, pos: number, label?: string | null, id?: string | null): Promise<{ id: string; pos: number }> {
-    if (!Number.isInteger(pos) || pos < 0) throw new ProtoError('bad_request', 'pos must be a non-negative integer');
-    if (label !== undefined && label !== null && (typeof label !== 'string' || Buffer.byteLength(label) > LABEL_MAX)) throw new ProtoError('bad_request', `label must be a string of at most ${LABEL_MAX} bytes`);
-    if (id !== undefined && id !== null && (typeof id !== 'string' || !id || Buffer.byteLength(id) > ID_MAX)) throw new ProtoError('bad_request', `id must be a string of at most ${ID_MAX} bytes`);
+    try { validateAnchorInput(pos, label, id, Buffer.byteLength); }
+    catch (e) { if (e instanceof AnchorInputError) throw new ProtoError('bad_request', e.message); throw e; }
     this.settle(sb);
     const rope = sb.ed.rope;
-    pos = Math.min(pos, rope.length);
-    if (OT.splitsPair(rope, pos)) pos--;
-    if (!id || sb.anchors.some(a => a.id === id)) { do id = randomId(8); while (sb.anchors.some(a => a.id === id)); }
-    const a: Anchor = { id, pos, quote: '', prefix: '' };
-    if (label) a.label = label;
-    capture(rope, a);
+    const a = placeAnchor(sb.anchors, rope, pos, label, id, OT.splitsPair, () => randomId(8));
     sb.anchors.push(a);
     try { await this.journal(sb); } catch (e) { const i = sb.anchors.indexOf(a); if (i >= 0) sb.anchors.splice(i, 1); throw e; }
     this.scheduleMeta(sb);
     this.log.info('anchor', { buf: sb.id, op: 'add', anchors: sb.anchors.length });
-    return { id, pos };
+    return { id: a.id, pos: a.pos };
   }
   async remove(sb: SBuf, id: unknown): Promise<boolean> {
     if (typeof id !== 'string') throw new ProtoError('bad_request', 'id must be a string');

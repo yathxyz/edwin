@@ -13,14 +13,18 @@
 //! process group reaches descendants in that group too; the child inherits no descriptor but its three.
 
 use crate::program::Pipes;
+#[cfg(target_os = "linux")]
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use std::ffi::{CString, OsStr, OsString};
+#[cfg(target_os = "linux")]
+use std::ffi::CString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::process::{Child as StdChild, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -47,6 +51,7 @@ pub struct Spec {
     pub argv: Vec<OsString>,
     pub cwd: Option<OsString>,
     /// Both are required for a reviewed launch; argv[0] and cwd are the paths to open and check.
+    #[cfg(target_os = "linux")]
     pub pin: Option<PathStamps>,
     /// Changes to the inherited environment: a value set, None removed.
     pub env: Vec<(OsString, Option<OsString>)>,
@@ -67,6 +72,7 @@ pub struct Spec {
     pub pty: Option<[u16; 2]>,
 }
 
+#[cfg(target_os = "linux")]
 pub struct PathStamps {
     pub executable: String,
     pub cwd: String,
@@ -149,11 +155,13 @@ fn os_msg(e: &std::io::Error) -> String {
     m.split(" (os error").next().unwrap_or(&m).to_string()
 }
 
+#[cfg(target_os = "linux")]
 struct PinnedPaths {
     executable: std::fs::File,
     cwd: std::fs::File,
 }
 
+#[cfg(target_os = "linux")]
 impl PinnedPaths {
     fn open(program: &OsStr, cwd: Option<&OsStr>, stamps: &PathStamps) -> Result<Self, String> {
         let cwd = cwd.ok_or("a reviewed process requires a working directory")?;
@@ -213,11 +221,13 @@ impl PinnedPaths {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct ExecStrings {
     _strings: Vec<CString>,
     pointers: Vec<*const libc::c_char>,
 }
 
+#[cfg(target_os = "linux")]
 impl ExecStrings {
     fn new(strings: Vec<CString>) -> Self {
         let mut pointers = Vec::with_capacity(strings.len() + 1);
@@ -233,12 +243,14 @@ impl ExecStrings {
 
 // SAFETY: each pointer refers to immutable bytes owned by this struct; moving a CString does
 // not move its allocation, and the pointer array is neither modified nor exposed to safe code.
+#[cfg(target_os = "linux")]
 unsafe impl Send for ExecStrings {}
+#[cfg(target_os = "linux")]
 unsafe impl Sync for ExecStrings {}
 
 /// Start ARGV. Err says why it could not run (no such program, a directory that is not there, too many).
 pub fn spawn(spec: Spec) -> Result<u32, String> {
-    let Some(program) = spec.argv.first() else {
+    let Some(_) = spec.argv.first() else {
         return Err("no program to run".into());
     };
     if count() >= MAX_CHILDREN {
@@ -252,34 +264,54 @@ pub fn spawn(spec: Spec) -> Result<u32, String> {
             return Err(format!("not an environment variable's name: {k:?}"));
         }
     }
-    let pinned = spec.pin.as_ref()
-        .map(|stamps| PinnedPaths::open(program, spec.cwd.as_deref(), stamps))
-        .transpose()?;
-    spawn_opened(spec, pinned)
+    #[cfg(target_os = "linux")]
+    {
+        let pinned = spec.pin.as_ref()
+            .map(|stamps| PinnedPaths::open(&spec.argv[0], spec.cwd.as_deref(), stamps))
+            .transpose()?;
+        spawn_opened(spec, pinned)
+    }
+    #[cfg(target_os = "macos")]
+    spawn_opened(spec)
 }
 
 fn pty_stdio(cmd: &mut Command, [cols, rows]: [u16; 2]) -> io::Result<Pipes> {
-    let own_fd = |fd| {
+    fn own_fd(fd: RawFd) -> io::Result<OwnedFd> {
         if fd < 0 {
             Err(io::Error::last_os_error())
         } else {
-            // SAFETY: the two calls below return new descriptors on success.
+            // SAFETY: the call returning this descriptor transfers ownership on success.
             Ok(unsafe { OwnedFd::from_raw_fd(fd) })
         }
-    };
-    // Set flags at open time so even a concurrent fork cannot leak these descriptors across exec.
-    // SAFETY: posix_openpt and grantpt/unlockpt use only these flags and the live master descriptor.
-    let master = own_fd(unsafe {
-        libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NONBLOCK)
-    })?;
+    }
+    // Both ends are CLOEXEC at open, so a concurrent spawn cannot inherit them across exec.
+    // Only the master is nonblocking; children see normal blocking terminal operations.
+    let master_flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    let slave_flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let master = own_fd(unsafe { libc::posix_openpt(master_flags) })?;
+    #[cfg(target_os = "macos")]
+    let master = own_fd(unsafe { libc::open(c"/dev/ptmx".as_ptr(), master_flags) })?;
     let fd = master.as_raw_fd();
     if unsafe { libc::grantpt(fd) } < 0 || unsafe { libc::unlockpt(fd) } < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: TIOCGPTPEER takes open flags and returns the blocking slave in the master's devpts instance.
+    #[cfg(target_os = "linux")]
     let slave = own_fd(unsafe {
-        libc::ioctl(fd, libc::TIOCGPTPEER, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC)
+        libc::ioctl(fd, libc::TIOCGPTPEER, slave_flags)
     })?;
+    #[cfg(target_os = "macos")]
+    let slave = {
+        // Darwin uses the slave pathname of this live master. Use the same ioctl as ptsname(3)
+        // with our own 128-byte buffer instead of libc's shared static buffer.
+        let mut path = [0 as libc::c_char; 128];
+        // SAFETY: TIOCPTYGNAME writes the NUL-terminated slave path into this sized buffer.
+        if unsafe { libc::ioctl(fd, libc::TIOCPTYGNAME.into(), path.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        own_fd(unsafe { libc::open(path.as_ptr(), slave_flags) })?
+    };
     let size = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
     // SAFETY: TIOCSWINSZ reads the live winsize through this pointer.
     if unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &size) } < 0 {
@@ -295,12 +327,18 @@ fn pty_stdio(cmd: &mut Command, [cols, rows]: [u16; 2]) -> io::Result<Pipes> {
     })
 }
 
-fn spawn_opened(spec: Spec, pinned: Option<PinnedPaths>) -> Result<u32, String> {
+fn spawn_opened(
+    spec: Spec,
+    #[cfg(target_os = "linux")] pinned: Option<PinnedPaths>,
+) -> Result<u32, String> {
     let program = &spec.argv[0];
     let err = |e: io::Error| format!("cannot run {}: {}", program.to_string_lossy(), os_msg(&e));
-    // The hook will always exec by descriptor or report an error, never invoke a dummy program.
-    let mut cmd = Command::new(if pinned.is_some() { OsStr::new("/") } else { program });
+    #[cfg(target_os = "linux")]
     let reviewed = pinned.is_some();
+    #[cfg(target_os = "macos")]
+    let reviewed = false;
+    // A reviewed hook always execs by descriptor or reports an error, never invokes the dummy program.
+    let mut cmd = Command::new(if reviewed { OsStr::new("/") } else { program });
     if !reviewed {
         cmd.args(&spec.argv[1..]);
         if let Some(d) = &spec.cwd {
@@ -320,19 +358,23 @@ fn spawn_opened(spec: Spec, pinned: Option<PinnedPaths>) -> Result<u32, String> 
         Some(size) => pty_stdio(&mut cmd, size),
         None => Pipes::new(&mut cmd, true, spec.merge),
     }.map_err(err)?;
+    #[cfg(target_os = "linux")]
     crate::sys::configure_child_session(&mut cmd, true);
+    #[cfg(target_os = "macos")]
+    crate::sys::configure_child_session(&mut cmd).map_err(err)?;
     if spec.pty.is_some() {
         // SAFETY: Rust has installed stdio and the session hook has called setsid. Only an ioctl
         // on the slave is needed; this hook must precede any pinned exec.
         unsafe {
             cmd.pre_exec(|| {
-                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0 {
+                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, std::ptr::null::<libc::c_void>()) < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
             });
         }
     }
+    #[cfg(target_os = "linux")]
     if let Some(paths) = pinned {
         paths.configure(&mut cmd, &spec).map_err(err)?;
     }
@@ -449,7 +491,7 @@ impl Proc {
                 Ok(k) => k,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
                 Err(e) if was_interrupted(&e) => continue,
-                // The Linux PTY master reports EIO when its last slave descriptor closes.
+                // A PTY master may report EIO instead of a zero-length read when its last slave closes.
                 Err(e) if self.pty && e.raw_os_error() == Some(libc::EIO) => 0,
                 Err(e) => {
                     s.file = None;
@@ -842,6 +884,7 @@ pub fn kill_all() {
 mod tests {
     use super::*;
     use crate::sys;
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::PermissionsExt;
 
     /// The tests share the signal pipe (one per process): one at a time, so none takes another's wake-up.
@@ -893,16 +936,41 @@ mod tests {
 
     const LONG: Duration = Duration::from_secs(10);
 
+    #[cfg(target_os = "linux")]
     fn reaped(pid: u32) -> bool {
         // A zombie is still in /proc (state Z): only a reaped child is gone.
         !std::path::Path::new(&format!("/proc/{pid}")).exists()
     }
 
+    #[cfg(target_os = "macos")]
+    fn reaped(pid: u32) -> bool {
+        darwin_process_status(pid).is_none()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn darwin_process_status(pid: u32) -> Option<u32> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: proc_pidinfo fills a writable proc_bsdinfo for a process that still exists.
+        let n = unsafe {
+            libc::proc_pidinfo(pid as _, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size)
+        };
+        (n == size).then_some(info.pbi_status)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn running(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn running(pid: u32) -> bool {
+        darwin_process_status(pid).is_some_and(|s| s != libc::SZOMB)
+    }
+
     fn assert_stopped(pid: u32) {
         let end = Instant::now() + Duration::from_secs(2);
-        while std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .is_ok_and(|s| !s.contains(") Z "))
-        {
+        while running(pid) {
             assert!(Instant::now() < end, "the group member {pid} still runs");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -930,10 +998,11 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_pty_has_a_sized_controlling_terminal_and_drains_through_eof() {
+    fn pty_has_a_sized_controlling_terminal_and_drains_through_eof() {
         let _g = serial();
         let shell = test_shell();
         let cwd = std::env::current_dir().unwrap();
+        #[cfg(target_os = "linux")]
         let pin = PathStamps {
             executable: sys::file_stamp(&shell).unwrap(),
             cwd: sys::directory_stamp(&cwd).unwrap(),
@@ -952,6 +1021,7 @@ mod tests {
                    printf 'stderr\n' >&2"#.into(),
             ],
             cwd: Some(cwd.into_os_string()),
+            #[cfg(target_os = "linux")]
             pin: Some(pin),
             pty: Some([123, 45]),
             timeout: Some(LONG),
@@ -1023,8 +1093,10 @@ mod tests {
         assert_eq!(finish(id, LONG).0, "$HOME; touch x `id`\n");
     }
 
+    #[cfg(target_os = "linux")]
     struct PinTestDir(std::path::PathBuf);
 
+    #[cfg(target_os = "linux")]
     impl PinTestDir {
         fn new() -> Self {
             let path = std::env::temp_dir().join("edwin-proc-pin.XXXXXXXX");
@@ -1037,6 +1109,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl Drop for PinTestDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -1052,6 +1125,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn reviewed_launch_uses_the_opened_executable_and_cwd_after_replace() {
         let _g = serial();
@@ -1105,6 +1179,7 @@ mod tests {
         assert_eq!(out, format!("{}\nliteral value\n", exe.display()));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn reviewed_launch_refuses_shebang_instead_of_leaking_descriptors() {
         let _g = serial();
@@ -1135,7 +1210,10 @@ mod tests {
         let (out, err, x) = finish(id, LONG);
         assert_eq!(out, "");
         assert!(err.contains("/no/such/dir"), "{err}");
+        #[cfg(target_os = "linux")]
         assert_eq!(x.code, Some(2));
+        #[cfg(target_os = "macos")]
+        assert_eq!(x.code, Some(1));
         let id = run(&["pwd"], |s| s.cwd = Some("/".into()));
         assert_eq!(finish(id, LONG).0, "/\n");
         std::env::set_var("EDWIN_PROC_TEST_GONE", "1");
@@ -1156,15 +1234,16 @@ mod tests {
             s.env = vec![("EDWIN_PROC_TEST".into(), Some("only this".into()))];
         });
         assert_eq!(finish(id, LONG).0, "EDWIN_PROC_TEST=only this\n");
-        let id = run(&["ls", "/", "/no/such/dir"], |s| s.merge = true);
+        let id = run(&["ls", "/dev", "/no/such/dir"], |s| s.merge = true);
         let (out, err, _) = finish(id, LONG);
         assert!(
-            out.contains("/no/such/dir") && out.contains("proc"),
+            out.contains("/no/such/dir") && out.lines().any(|line| line == "null"),
             "{out}"
         );
         assert_eq!(err, "");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn spawn_preserves_os_bytes_in_program_cwd_argv_and_env() {
         use std::os::unix::ffi::OsStringExt;
@@ -1383,6 +1462,7 @@ mod tests {
         assert_eq!(x.error, None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_child_inherits_only_its_three_descriptors_and_no_terminal() {
         let _g = serial();
@@ -1421,6 +1501,25 @@ mod tests {
             0,
             "SigIgn {ign}"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_child_inherits_neither_an_unmarked_descriptor_nor_a_terminal() {
+        let _g = serial();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: duplicate a live descriptor without CLOEXEC. Own the returned descriptor on success.
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 32) };
+        assert!(fd >= 32, "{}", io::Error::last_os_error());
+        let inherited = unsafe { OwnedFd::from_raw_fd(fd) };
+        let id = run(&["/bin/ls", "/dev/fd"], |_| {});
+        let (out, err, exit) = finish(id, LONG);
+        assert_eq!(exit.code, Some(0), "{exit:?}; stderr: {err:?}");
+        assert!(!out.lines().any(|line| line.parse::<RawFd>().ok() == Some(inherited.as_raw_fd())), "{out}");
+
+        let id = run(&["sh", "-c", "if ( : </dev/tty ) 2>/dev/null; then exit 2; fi"], |_| {});
+        let (_, err, exit) = finish(id, LONG);
+        assert_eq!(exit.code, Some(0), "{exit:?}; stderr: {err:?}");
     }
 
     #[test]

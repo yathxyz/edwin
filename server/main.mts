@@ -42,7 +42,7 @@ import * as projectorModule from './projector.mts';
 import * as brainModule from './brain.mts';
 import * as agentSessionsModule from './agent-sessions.mts';
 import { isPromptDraft } from './agent-prompts.mts';
-import { TAG } from './projector.mts';
+import { TAG } from '../src/note-projector.mts';
 import { lockdown, lockdownState } from './lockdown.mts';
 import type { By, CallCtx, CallResult, Condition, SchemeEvaluation, WireMessage } from './proto.mts';
 import type { HistEntry, Moved, SBuf } from './buffers.mts';
@@ -86,8 +86,8 @@ export interface Config {
   models: ModelsConfig;
   /* brain: `credential` is what the note projector writes with (server/projector.mts), `readCredential` what the
      brain-* commands read with, and `taskCredential` and `notesCredential` what they write with
-     (server/brain.mts); without one, that part is off. */
-  brain?: { url: string; credential?: string; readCredential?: string; taskCredential?: string; notesCredential?: string; tags: string[]; noteTags: string[] };
+     (server/brain.mts); without one, that part is off. `projector` selects which host may publish. */
+  brain?: { url: string; credential?: string; readCredential?: string; taskCredential?: string; notesCredential?: string; tags: string[]; noteTags: string[]; projector?: 'daemon' | 'standalone' };
   agentHub?: agentSessionsModule.AgentHubConfig;
   configFile?: string;
 }
@@ -166,12 +166,13 @@ export function loadConfig(file: string): Config {
   }
   /* brain: {url, credential, readCredential, taskCredential, notesCredential, tags, noteTags}.
      URL is http or https; where plain http may go is checked when a request is made. The credentials are
-     edwind's alone: Scheme can name the ones under models.credentials, so none may be one of those. */
+     edwind's alone: Scheme can name the ones under models.credentials, so none may be one of those.
+     The projector belongs to edwind unless explicitly assigned to standalone Edwin. */
   if (cfg.brain !== undefined) {
     const b = cfg.brain;
     if (!b || typeof b !== 'object' || Array.isArray(b)) throw new Error(`${file}: brain must be an object`);
     const credentials = ['credential', 'readCredential', 'taskCredential', 'notesCredential'] as const;
-    for (const k of Object.keys(b)) if (!['url', ...credentials, 'tags', 'noteTags'].includes(k)) throw new Error(`${file}: brain: unknown field ${JSON.stringify(k)}`);
+    for (const k of Object.keys(b)) if (!['url', ...credentials, 'tags', 'noteTags', 'projector'].includes(k)) throw new Error(`${file}: brain: unknown field ${JSON.stringify(k)}`);
     let u; try { u = new URL(b.url); } catch (e) { throw new Error(`${file}: brain.url is not a URL`); }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error(`${file}: brain.url must be http or https`);
     const models = out.models as Record<string, any>; // any: checked above
@@ -183,11 +184,13 @@ export function loadConfig(file: string): Config {
     }
     if (credentials.every(k => b[k] === undefined)) throw new Error(`${file}: brain needs a credential (to project notes), a readCredential (to read), a taskCredential (to write tasks) or a notesCredential (to write held notes)`);
     for (const k of credentials.slice(1)) if (b.credential !== undefined && b.credential === b[k]) throw new Error(`${file}: brain.${k} must not be the projector's: brain takes a projector's token on no other route`);
-    const { url, credential, readCredential, taskCredential, notesCredential, tags = [], noteTags = [] } = b;
+    if (b.projector !== undefined && b.projector !== 'daemon' && b.projector !== 'standalone') throw new Error(`${file}: brain.projector must be "daemon" or "standalone"`);
+    if (b.projector === 'standalone' && !b.credential) throw new Error(`${file}: brain.projector needs brain.credential`);
+    const { url, credential, readCredential, taskCredential, notesCredential, tags = [], noteTags = [], projector } = b;
     for (const [name, values] of Object.entries({ tags, noteTags })) {
       if (!Array.isArray(values) || !values.every(t => typeof t === 'string' && TAG.test(t))) throw new Error(`${file}: brain.${name} must be a list of brain tags such as ["roam"]`);
     }
-    out.brain = { url, credential, readCredential, taskCredential, notesCredential, tags, noteTags };
+    out.brain = { url, credential, readCredential, taskCredential, notesCredential, tags, noteTags, projector };
   }
   if (cfg.agentHub !== undefined) {
     out.agentHub = agentSessionsModule.validateAgentHub(cfg.agentHub);

@@ -5,6 +5,7 @@ import type { SchemeGen, ThreadOptions } from './threads.mts';
 import type { Models } from './models.mts';
 import type { ExternalReview, installAiExternal } from './ai-external.mts';
 import type { LegacyChat } from './ai-import.mts';
+import type { BrainMemoryAdapter } from './ai-brain-memory.mts';
 
 export type AiModels = Pick<Models, 'backendNamed' | 'infillBackend' | 'resolve' | 'singleRoundG' | 'infillG'>;
 export type AiBuffer = { id: string; ed: EdBuffer; file: string | null; ver: number; readOnly: unknown };
@@ -72,7 +73,7 @@ export interface AiOwner {
   onDisconnect(fn: (client: AiClient) => void): void;
   conditionOf(error: unknown): NonNullable<CallResult['error']>;
   readPiChat?(name: string): LegacyChat;
-  brainMemory?(op: 'search' | 'add', args: Record<string, unknown>): { preview: string; check(): void; run(signal: AbortSignal): Promise<string> };
+  brainMemory?: BrainMemoryAdapter;
   installExternal?(api: Parameters<typeof installAiExternal>[1]): ReturnType<typeof installAiExternal>;
 }
 

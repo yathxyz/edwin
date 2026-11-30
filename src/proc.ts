@@ -66,6 +66,76 @@ function spawn(argv: string[], opts: EdProcOptions = {}): EdProc {
   };
 }
 
+function reviewedAiLaunchAvailable() {
+  return Ed.host.kind === 'native' && Ed.host.proc?.pinnedLaunches !== false && refusal() === null;
+}
+
+/* Pin the executable and directory before showing them. A yes authorizes one
+   spawn attempt, including the native fd-level pin check after path lookup. */
+function reviewedAiLaunch(launch: EdAiLaunch, stdin: string | null, alive: () => boolean, relay: boolean): EdReviewedAiLaunch {
+  const { cwd, mode, recipient } = launch;
+  const argv = [...launch.argv];
+  const available = () => alive() && reviewedAiLaunchAvailable();
+  const absolute = (name: string) => name.startsWith('/') && !name.includes('//') &&
+    !/(?:^|\/)\.{1,2}(?:\/|$)/.test(name) && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(name);
+  const pin = (name: string, dir: boolean) => {
+    const files = Ed.host.files;
+    if (!files?.stamp || !absolute(name) || files.truename(name) !== name) return null;
+    if (files.tree) {
+      const info = files.tree.entry(name);
+      if (!info || info.kind !== (dir ? 'dir' : 'file') || (!dir && !(info.mode & 0o111))) return null;
+    }
+    const stamp = files.stamp(name, dir);
+    return stamp && files.truename(name) === name ? stamp : null;
+  };
+  const field = (label: string, text: string) => {
+    const escaped = JSON.stringify(text).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, c => {
+      const n = c.codePointAt(0)!;
+      return n > 0xffff ? `\\u{${n.toString(16)}}` : `\\u${n.toString(16).padStart(4, '0')}`;
+    });
+    return `${label}\n  ${escaped.match(/.{1,66}/gu)!.join('\n  ')}`;
+  };
+  let executable: string | null, directory: string | null, reviewed = false, expires = 0;
+  const unchanged = () => !!executable && !!directory && pin(argv[0], false) === executable && pin(cwd, true) === directory;
+  return {
+    async approve(cancel) {
+      if (reviewed || cancel.cancelled || !available()) return false;
+      reviewed = true;
+      try { executable = pin(argv[0], false); directory = pin(cwd, true); } catch { return false; }
+      if (!executable || !directory) return false;
+      const details = [
+        'Start a local process once. This is NOT a sandbox: the program runs with your OS permissions.',
+        `The process inherits no environment. Its stdin and stdout ${relay ? 'are relayed through edwind' : 'stay with this editor'}.`,
+        'Quoted values below are literal; indented continuation lines only wrap the display.',
+        `Mode: ${mode}`,
+        field('Recipient:', recipient),
+        field('Working directory:', cwd),
+        field('Executable (argv[0]):', argv[0]),
+        ...argv.slice(1).map((arg, i) => field(`argv[${i + 1}]:`, arg)),
+      ];
+      if (mode === 'program') details.push(stdin === null ? 'Stdin: none' : field('Stdin (literal):', stdin));
+      const view = Ed.aiRewritePreview(details.join('\n'), '*AI Launch Review*', true);
+      try {
+        const answer = await Ed.readMini('Type yes to start this local process once: ', '', null, { cancel, onKey: view.key });
+        if (cancel.cancelled || answer.trim().toLowerCase() !== 'yes' || !available()) return false;
+        try { if (!unchanged()) return false; } catch { return false; }
+        expires = Date.now() + 10_000;
+        return true;
+      } finally { view.close(); }
+    },
+    start(output) {
+      const consent = expires;
+      expires = 0;
+      if (consent <= Date.now() || !available()) return 'not-approved';
+      try { if (!unchanged()) return 'launch-changed'; } catch { return 'launch-changed'; }
+      try {
+        return Ed.proc.spawn(argv, { cwd, env: {}, clearEnv: true, pin: { executable: executable!, cwd: directory! },
+          timeout: mode === 'acp' ? 30 * 60_000 : 30_000, maxBytes: 1 << 20, ...output });
+      } catch { return 'launch-failed'; }
+    },
+  };
+}
+
 /* The child's whole output and error, with its exit, once it has ended. INPUT is written to its standard input,
    which is then closed (at once without one). */
 async function run(argv: string[], opts: EdProcSpawnOptions & { input?: string } = {}): Promise<EdProcResult> {
@@ -328,6 +398,6 @@ function openUrl(target: string, opts: { confirmed?: boolean } = {}): string | n
 }
 
 Ed.proc = { available: () => refusal() === null, refusal, replaying: () => replays > 0, spawn, run, envFor,
-  projectTrusted, requestProjectTrust, toolFor, replay };
+  projectTrusted, requestProjectTrust, toolFor, replay, reviewedAiLaunchAvailable, reviewedAiLaunch };
 Ed.openUrl = openUrl;
 })();

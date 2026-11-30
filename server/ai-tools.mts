@@ -32,7 +32,10 @@ type Host = {
   log(session: SchemeValue, kind: string, data: SchemeValue): Gen<SchemeValue>;
 };
 export type ToolEffectPlan = { preview?: string; check(): void | boolean };
-type Prepare = ((args: JsonObject, scope: SchemeValue, cancel: SchemeValue) => ToolEffectPlan | false | undefined) | { scheme: SchemeValue };
+type BoundEffectPlan = { preview?: string; check(): Gen<void>; run?(): SchemeGen };
+type Prepare = ((args: JsonObject, scope: SchemeValue, cancel: SchemeValue) => ToolEffectPlan | false | undefined)
+  | { scheme: SchemeValue }
+  | { bound(args: JsonObject, cancel: SchemeValue): Gen<BoundEffectPlan> };
 type Tool = ReturnType<typeof compileToolSchema> & {
   handle: object; name: string; description: string; tier: ToolTier; run: SchemeValue;
   prepare?: Prepare; wire: ToolSpec; key: string;
@@ -123,7 +126,7 @@ export function installAiTools(server: AiOwner, D: Define, host: Host) {
     try {
       const shape = compileToolSchema(readSchema(schema));
       const proc = S.proc(run, 'ai-tool run');
-      if (prepare && typeof prepare !== 'function') prepare = { scheme: S.proc(prepare.scheme, 'ai-tool prepare') };
+      if (prepare && typeof prepare !== 'function' && 'scheme' in prepare) prepare = { scheme: S.proc(prepare.scheme, 'ai-tool prepare') };
       const handle = Object.freeze({ __print: () => `#<ai-tool ${name}>` });
       const wire = Object.freeze({ name, description, inputSchema: shape.schema });
       // Only trusted builtins can claim a cross-process code version. A Scheme
@@ -223,7 +226,7 @@ export function installAiTools(server: AiOwner, D: Define, host: Host) {
     if (!isJsonObject(args) || !tool.valid(args)) throw new Denied('Tool arguments did not match the advertised schema');
     return args;
   }
-  function* preparePlan(tool: Tool, args: JsonObject, scope: SchemeValue, cancel: SchemeValue, check: () => void): Gen<ToolEffectPlan | undefined> {
+  function* preparePlan(tool: Tool, args: JsonObject, scope: SchemeValue, cancel: SchemeValue, check: () => void): Gen<BoundEffectPlan | undefined> {
     if (!tool.prepare) return undefined;
     check();
     if (typeof tool.prepare === 'function') {
@@ -232,11 +235,12 @@ export function installAiTools(server: AiOwner, D: Define, host: Host) {
       if (!plan) return undefined;
       if (typeof plan.check !== 'function' || plan.preview !== undefined && typeof plan.preview !== 'string') throw new ToolDataError('invalid effect plan');
       const recheck = plan.check.bind(plan);
-      return { preview: plan.preview, check() {
+      return { preview: plan.preview, *check() {
         const valid = recheck();
         if (valid !== undefined && valid !== true) throw new Denied('Tool target changed before execution');
       } };
     }
+    if ('bound' in tool.prepare) return yield* checked(tool.prepare.bound(args, cancel), check);
     const value = yield* checked(apply(tool.prepare.scheme, [toolJsonScheme(S, args, true), scope, cancel]), check);
     if (value === false) return undefined;
     let preview: string | undefined, recheck: SchemeValue = value;
@@ -247,9 +251,9 @@ export function installAiTools(server: AiOwner, D: Define, host: Host) {
         throw new ToolDataError('invalid effect plan');
     }
     const proc = S.proc(recheck, 'ai-tool effect recheck');
-    return { preview, check() { if (L.apply(proc, []) !== true) throw new Denied('Tool target changed before execution'); } };
+    return { preview, *check() { if (L.apply(proc, []) !== true) throw new Denied('Tool target changed before execution'); } };
   }
-  function preview(tool: Tool, args: JsonObject, note: string | false, plan?: ToolEffectPlan) {
+  function preview(tool: Tool, args: JsonObject, note: string | false, plan?: BoundEffectPlan) {
     if (plan?.preview !== undefined && plan.preview.length > MAX_PREVIEW) throw new Denied('Tool review exceeded its size limit');
     const shown = safeDisplay(`Tool: ${tool.name} [${tool.tier}]\nDescription: ${JSON.stringify(tool.description)}\n`
       + (note ? `Policy: ${JSON.stringify(note)}\n` : '')
@@ -287,7 +291,7 @@ export function installAiTools(server: AiOwner, D: Define, host: Host) {
       }
       const callId = context.id ?? callFields?.get('id'), callName = context.name ?? callFields?.get('name');
       const id = typeof callId === 'string' ? callId : '', name = typeof callName === 'string' ? callName : '';
-      let tool: Tool | undefined, args: JsonObject | undefined, plan: ToolEffectPlan | undefined;
+      let tool: Tool | undefined, args: JsonObject | undefined, plan: BoundEffectPlan | undefined;
       let denial: string | undefined, mode: 'policy' | 'live' = 'policy';
       let problem = 'Tool was not advertised at this version';
       try {
@@ -339,12 +343,12 @@ export function installAiTools(server: AiOwner, D: Define, host: Host) {
       }
       if (!result && denial !== undefined) result = failed('denied', denial);
       if (!result) {
-        try { check(); plan?.check(); check(); }
+        try { if (plan) yield* checked(plan.check(), check); else check(); }
         catch (e) { if (control(e)) throw e; result = failed('denied', 'Tool target changed before execution'); }
       }
       if (!result) {
         try {
-          const value = yield* checked(apply(tool!.run, [toolJsonScheme(S, args!, true), scope, cancel]), check);
+          const value = yield* checked(plan?.run ? plan.run() : apply(tool!.run, [toolJsonScheme(S, args!, true), scope, cancel]), check);
           const payload = results.get(value) ?? { value: toolSchemeJson(S, value), sources: false };
           result = { ...payload, outcome: 'ok', reason: false };
         } catch (e) {

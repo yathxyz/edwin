@@ -20,208 +20,58 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type http from 'node:http';
-import crypto from 'node:crypto';
-import { writeAtomic } from './files.mts';
+import { sha256, writeAtomic } from './files.mts';
 import { Credential } from './models.mts';
 import { brainRequest } from './brain.mts';
-import type { Server, Log } from './main.mts';
+import type { Server } from './main.mts';
 import type { Notes } from './notes.mts';
-import type { IndexEntry } from '../src/notes-index.mts';
-import { NOTE_EXT, type ParseResult } from '../src/notes-parse.mts';
+import { acceptedStatus, ANSWER_BYTES, NoteProjector, REQUEST_TIMEOUT_MS, RETRY_MIN_MS, SETTLE_MS } from '../src/note-projector.mts';
 
 export const name = 'projector';
-/* How long after a change the index is compared with the ledger: a burst of changes is one pass. */
-export const SETTLE_MS = Number(process.env.EDWIND_PROJECTOR_SETTLE_MS) || 2000;
-export const RETRY_MIN_MS = Number(process.env.EDWIND_PROJECTOR_RETRY_MS) || 1000;
-export const RETRY_MAX_MS = 5 * 60 * 1000;
-const REQUEST_TIMEOUT_MS = 60 * 1000;
-/* How much of brain's answer is read: enough for its error object. */
-const ANSWER_BYTES = 64 * 1024;
-/* brain's limits (brain_server.py): longer values are cut or left out here so one of them does not refuse the file. */
-const MAX_ID = 200, MAX_TITLE = 1000, MAX_NAME = 1000, MAX_LINK = 2048;
-/* A tag as brain takes one: up to 64 characters, none of them white space or one of " ( ) , : and the first not + - or a dot. */
-export const TAG = /^[^\s"(),:+.\-][^\s"(),:]{0,63}$/u;
-/* Syncthing's copies of a conflicting edit carry the ids of the file they copy. */
-const CONFLICT = /\.sync-conflict-/;
-const REFUSED = new Set([400, 409, 413]);
-/* brain's own word that it will not take a record, as against an error page from anything else that answers. */
-function refusal(text: string): boolean {
-  try { const o = JSON.parse(text); return !!o && typeof o.error === 'string'; } catch (e) { return false; }
-}
-/* The first N UTF-16 units of S, without half a surrogate pair at the end. */
-const cut = (s: string, n: number): string => s.length <= n ? s : s.slice(0, /[\uD800-\uDBFF]/.test(s[n - 1]) ? n - 1 : n);
-
-export interface ProjectedNote { id: string; title: string; aliases?: string[]; tags?: string[]; parent?: string; links?: string[] }
-export interface ProjectedFile { path: string; tags: string[]; notes: ProjectedNote[] }
-
-/* What the file ID holds for brain: REC is its parse, null when the file is gone. TAGS are the tags brain puts
-   on every note of the file, beside the note's own. */
-export function recordOf(id: string, rec: ParseResult | null, tags: string[]): ProjectedFile {
-  const out: ProjectedFile = { path: id, tags, notes: [] };
-  if (!rec) return out;
-  const byId = new Map<string, ProjectedNote>();
-  const strings = (xs: string[]) => xs.filter(x => x.length <= MAX_NAME);
-  const note = (noteId: string | null, title: string, tags: string[], aliases: string[], parent: string | null): string | null => {
-    if (!noteId || noteId.length > MAX_ID) return null;
-    if (byId.has(noteId)) return noteId;   // a copied heading: the first entry with the id is the note
-    const n: ProjectedNote = { id: noteId, title: cut(title, MAX_TITLE) };
-    if (aliases.length) n.aliases = strings(aliases);
-    if (tags.length) n.tags = strings(tags);
-    if (parent && parent !== noteId) n.parent = parent;
-    byId.set(noteId, n); out.notes.push(n);
-    return noteId;
-  };
-  const fileId = note(rec.file.noteId, rec.file.title ?? id, rec.file.tags, rec.file.aliases, null);
-  /* owners[i] is the note the text under heading i belongs to: its own id, else that of the nearest heading
-     above that has one, else the file's. */
-  const stack: { level: number; owner: string | null }[] = [], owners: { line: number; owner: string | null }[] = [];
-  for (const h of rec.headings) {
-    while (stack.length && stack[stack.length - 1].level >= h.level) stack.pop();
-    const above = stack.length ? stack[stack.length - 1].owner : fileId;
-    const owner = note(h.noteId, h.title, h.tags, [], above) ?? above;
-    stack.push({ level: h.level, owner }); owners.push({ line: h.line, owner });
-  }
-  let at = -1;
-  for (const l of rec.links) {
-    if (l.kind !== 'brain' || l.dst.length > MAX_LINK) continue;
-    if (at >= 0 && owners[at].line > l.line) at = -1;
-    while (at + 1 < owners.length && owners[at + 1].line <= l.line) at++;
-    const owner = at >= 0 ? owners[at].owner : fileId;
-    if (!owner) continue;
-    const n = byId.get(owner)!;
-    if (!n.links) n.links = [];
-    if (!n.links.includes(l.dst)) n.links.push(l.dst);
-  }
-  return out;
-}
-const hashOf = (record: ProjectedFile): string => crypto.createHash('sha256').update(JSON.stringify(record)).digest('hex');
-export class Projector {
-  declare server: Server; declare log: Log; declare notes: Notes;
-  declare url: URL; declare credential: Credential; declare tags: string[];
-  declare ledgerFile: string;
-  /* path -> the hash of the record brain last took for it; `!hash` for one brain refused. */
-  declare ledger: Map<string, string>;
-  declare hashes: WeakMap<ParseResult, string>;
-  declare timer: NodeJS.Timeout | null;
-  /* started: the index has finished its first scan, so what it lacks is gone. dirty: the ledger changed since it was written. */
-  declare started: boolean; declare running: boolean; declare stopped: boolean; declare dirty: boolean; declare retryMs: number;
-  declare request: http.ClientRequest | null;
-  /* The file whose request failed last: it goes after the others, so one brain cannot take does not hold them up. */
-  declare failed: string | null;
+export class Projector extends NoteProjector {
+  readonly notes: Notes;
   constructor(server: Server, notes: Notes) {
-    const cfg = server.cfg.brain!;
-    this.server = server; this.log = server.log; this.notes = notes;
-    this.url = new URL('v1/projection', cfg.url.endsWith('/') ? cfg.url : cfg.url + '/');
-    this.credential = new Credential(cfg.credential!, this.url.origin); this.tags = cfg.tags;
-    this.ledgerFile = path.join(server.cfg.stateDir, 'projector.json');
-    this.ledger = new Map(); this.hashes = new WeakMap();
-    this.timer = null; this.started = false; this.running = false; this.stopped = false; this.dirty = false; this.retryMs = 0; this.request = null; this.failed = null;
+    const cfg = server.cfg.brain!, log = server.log;
+    const url = new URL('v1/projection', cfg.url.endsWith('/') ? cfg.url : cfg.url + '/');
+    const credential = new Credential(cfg.credential!, url.origin);
+    const ledgerFile = path.join(server.cfg.stateDir, 'projector.json');
+    let request: http.ClientRequest | null = null;
+    super({
+      files: notes.files,
+      saved(id, e) {
+        const sb = notes.bufferFor(id);
+        return sb ? !sb.modified && !notes.bufferTimers.has(sb) : !e.fromBuffer;
+      },
+      absent(id) {
+        if (!notes.exists()) return false;
+        try { fs.lstatSync(path.join(notes.root, id)); return false; }
+        catch (e) { return e.code === 'ENOENT' || e.code === 'ENOTDIR'; }
+      },
+      sha256,
+      readLedger() {
+        try { return fs.readFileSync(ledgerFile, 'utf8'); }
+        catch (e) { if (e.code !== 'ENOENT') throw e; return null; }
+      },
+      writeLedger(text) { writeAtomic(ledgerFile, text); },
+      async send(body) {
+        const a = await brainRequest(url, credential, { method: 'POST', body: Buffer.from(body), timeoutMs: REQUEST_TIMEOUT_MS,
+          maxBytes: ANSWER_BYTES, track: r => { request = r; } });
+        return acceptedStatus(a.status, a.text);
+      },
+      cancel() { request?.destroy(); },
+      timer(fn, ms) { const t = setTimeout(fn, ms); t.unref(); return () => clearTimeout(t); },
+      log(level, fields) { log[level]('projector', fields); },
+    }, cfg.tags, url.origin, Number(process.env.EDWIND_PROJECTOR_SETTLE_MS) || SETTLE_MS,
+    Number(process.env.EDWIND_PROJECTOR_RETRY_MS) || RETRY_MIN_MS);
+    this.notes = notes;
     this.load();
-  }
-  load() {
-    let saved: any; // any: the ledger file, checked below
-    try { saved = JSON.parse(fs.readFileSync(this.ledgerFile, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') this.log.warn('projector', { ledger: 'unreadable', error: e.message }); return; }
-    /* A ledger kept for another brain says nothing about this one. */
-    if (!saved || saved.v !== 1 || saved.to !== this.url.origin || !saved.files || typeof saved.files !== 'object') return;
-    for (const [id, h] of Object.entries(saved.files)) if (NOTE_EXT.test(id) && typeof h === 'string') this.ledger.set(id, h);
-  }
-  save() {
-    if (!this.dirty) return;
-    this.dirty = false;
-    try { writeAtomic(this.ledgerFile, JSON.stringify({ v: 1, to: this.url.origin, files: Object.fromEntries(this.ledger) })); }
-    catch (e) { this.log.warn('projector', { ledger: 'not written', error: e.message }); }
-  }
-  /* Whether the index entry E of the file ID is its saved text: an open buffer with unsaved changes, or one
-     edited since its last parse, is not yet. */
-  saved(id: string, e: IndexEntry): boolean {
-    const sb = this.notes.bufferFor(id);
-    return sb ? !sb.modified && !this.notes.bufferTimers.has(sb) : !e.fromBuffer;
-  }
-  hash(id: string, rec: ParseResult): string {
-    let h = this.hashes.get(rec);
-    if (!h) { h = hashOf(recordOf(id, rec, this.tags)); this.hashes.set(rec, h); }
-    return h;
-  }
-  /* Whether the note file ID is gone: neither in the index nor on disk. A file the index leaves out (too
-     large, unreadable) or has not reached holds what it held, and a notes directory that is missing or empty
-     (a mount that failed) is not a thousand deleted notes. The index says when to look: a file it left out
-     that is then deleted is seen at the next pass. */
-  gone(id: string): boolean {
-    if (this.notes.files.has(id) || !this.notes.files.size || !this.notes.exists()) return false;
-    try { fs.lstatSync(path.join(this.notes.root, id)); return false; } catch (e) { return e.code === 'ENOENT' || e.code === 'ENOTDIR'; }
-  }
-  /* The files whose record brain does not hold: changed or new ones, then those that are gone. */
-  owed(): string[] {
-    const out: string[] = [];
-    for (const [id, e] of this.notes.files) {
-      if (CONFLICT.test(id) || !this.saved(id, e)) continue;
-      const have = this.ledger.get(id), h = this.hash(id, e.rec);
-      if (have !== h && have !== '!' + h) out.push(id);
-    }
-    for (const id of this.ledger.keys()) if (this.gone(id)) out.push(id);
-    const i = this.failed === null ? -1 : out.indexOf(this.failed);
-    if (i >= 0) out.push(out.splice(i, 1)[0]);
-    return out;
-  }
-  schedule(ms: number = SETTLE_MS) {
-    if (!this.started || this.stopped || this.running || this.timer) return;
-    this.timer = setTimeout(() => { this.timer = null; this.run().catch(e => this.log.error('projector', { error: e.message })); }, ms);
-    this.timer.unref();
-  }
-  async run() {
-    if (this.running || this.stopped) return;
-    this.running = true;
-    let sent = 0, refused = 0, at: string | null = null;
-    const t0 = Date.now();
-    try {
-      for (let list = this.owed(); list.length && !this.stopped; list = this.owed()) {
-        for (const id of list) {
-          if (this.stopped) return;
-          /* The index may have moved on while the last request was out. */
-          const e = this.notes.files.get(id);
-          if (e ? !this.saved(id, e) : !this.gone(id)) continue;
-          const record = recordOf(id, e ? e.rec : null, this.tags);
-          at = id;
-          const status = await this.send(record);
-          this.retryMs = 0;
-          if (this.failed === id) this.failed = null;
-          if (REFUSED.has(status)) { refused++; this.log.warn('projector', { file: id, refused: status }); }
-          else sent++;
-          if (e) this.ledger.set(id, (REFUSED.has(status) ? '!' : '') + hashOf(record));
-          else this.ledger.delete(id);
-          this.dirty = true;
-        }
-      }
-    } catch (e) {
-      if (this.stopped) return;
-      this.failed = at;
-      this.retryMs = Math.min(RETRY_MAX_MS, Math.max(RETRY_MIN_MS, this.retryMs * 2));
-      this.log.warn('projector', { error: e.message, retryMs: this.retryMs });
-    } finally {
-      this.running = false;
-      this.save();
-      if (sent || refused) this.log.info('projector', { sent, refused, ms: Date.now() - t0 });
-      if (this.retryMs) this.schedule(this.retryMs);
-    }
-  }
-  /* POST RECORD; resolves to the status when brain took it (2xx) or refused it for good, rejects otherwise. */
-  async send(record: ProjectedFile): Promise<number> {
-    const a = await brainRequest(this.url, this.credential, { method: 'POST', body: Buffer.from(JSON.stringify(record)), timeoutMs: REQUEST_TIMEOUT_MS, maxBytes: ANSWER_BYTES, track: r => { this.request = r; } });
-    if ((a.status >= 200 && a.status < 300) || (REFUSED.has(a.status) && refusal(a.text))) return a.status;
-    throw new Error(`brain answered ${a.status}`);
-  }
-  stop() {
-    this.stopped = true;
-    if (this.timer) clearTimeout(this.timer);
-    if (this.request) this.request.destroy();
-    this.save();
   }
 }
 
 let projector: Projector | null = null;
 export async function install(server: Server): Promise<void> {
   const notes = server.notes;
-  if (!server.cfg.brain || !server.cfg.brain.credential || !notes) return;
+  if (!server.cfg.brain?.credential || server.cfg.brain.projector === 'standalone' || !notes) return;
   const p = projector = new Projector(server, notes);
   notes.onChange.push(() => p.schedule());
   /* A save changes no parse, only whether the buffer's text is the file's. */

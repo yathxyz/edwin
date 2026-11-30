@@ -92,7 +92,7 @@
   "Select the configured external agent for this chat without sending its history."
   (interactive) (:where 'server)
   (unless ai-chat-external-driver
-    (user-error "External ACP needs a configured driver and the attached desktop process relay (see docs/ai-external.md)"))
+    (user-error "External ACP needs a configured ai-agent-client driver and a native frame that supports reviewed launches (see docs/ai-external.md)"))
   (%ai-chat-driver ai-chat-external-driver)
   (message "External AI selected; the next message starts a fresh agent session"))
 

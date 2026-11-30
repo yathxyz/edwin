@@ -898,9 +898,9 @@ interface EdBuffer extends SchemeForeign {
   _foldVer?: number;
   _foldPre?: { ver: number | undefined; n: number; pre: Int32Array };
   /* the visited file's stamp as the buffer last read or wrote it (host.files.stamp), and one a save over it
-     was allowed for, and one auto-revert could not read, and whether a look found the file gone since; absent
-     when the file is not looked at (editor-prims.ts) */
-  disk?: { stamp: string | null; ok?: string; seen?: string; gone?: boolean };
+     was allowed for, a version auto-revert could not read or merge, and whether a look found the file gone
+     since; absent when the file is not looked at (editor-prims.ts) */
+  disk?: { stamp: string | null; ok?: string; seen?: string; conflict?: string; gone?: boolean };
   /* a directory listing (dired.ts) */
   dired?: unknown;
   /* the visited file's EditorConfig properties, as last read (editorconfig.ts) */
@@ -1422,6 +1422,25 @@ interface EdState {
   [field: string]: unknown;
 }
 
+interface EdHistoryInspect { version?: number; offset?: number; time?: number; writer?: string }
+interface EdRetainedVersion {
+  version: number;
+  latest: number;
+  oldest: number;
+  at: number | null;
+  by: unknown;
+  text: string;
+  incarnation: string;
+}
+interface EdHistoryOwner {
+  title: string;
+  inspect(request: EdHistoryInspect): Promise<EdRetainedVersion>;
+  restore(version: EdRetainedVersion): Promise<void>;
+  writerLabel(by: unknown): string;
+  writers?(): string[];
+  undoWriter?(writer: string): { version: number; partial: boolean } | null;
+}
+
 /* ---------- editor: hooks (Ed.hooks) ----------
    The seams other files plug into; editor-core calls each when set. Several files chain the previous one. */
 interface EdHooks {
@@ -1429,6 +1448,7 @@ interface EdHooks {
   modeFor?: ((name: string) => string | null | undefined) | null;
   /* Versioned non-text special-buffer structure, installed after shared metadata. */
   bufferMeta?: ((b: EdBuffer, locals: Record<string, unknown>, ver: number) => void) | null;
+  localAnchors?: (b: EdBuffer) => readonly { id: string; pos: number; label?: string }[];
   /* Only installed by the served agent UI: pending draft acks and touch-scrolled viewports. */
   syncBufferState?: (m: { t: string; buf?: string; msg?: string }) => void;
   keepWindowStart?: (w: EdWindow, selected: boolean) => boolean;
@@ -1436,6 +1456,8 @@ interface EdHooks {
   applied?: ((b: EdBuffer, ops: EdAppliedOp[], origin: unknown) => void) | null;
   /* A buffer's text changed; null means a replacement snapshot with no incremental delta. */
   edited?: ((b: EdBuffer, entry: EdLogEntry | null) => void) | null;
+  /* The owner of a locally retained file journal (native standalone only). */
+  retainedHistory?: (b: EdBuffer) => EdHistoryOwner | null;
   bufferKilled?: (b: EdBuffer) => void;
   /* Reject an edit before it changes the rope, e.g. a REPL's protected transcript. */
   checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
@@ -1446,6 +1468,9 @@ interface EdHooks {
   undefinedKey?: ((seq: string) => void) | null;
   preCommand?: ((def: SchemeValue, b: EdBuffer) => void) | null;
   postCommand?: ((def: SchemeValue, b: EdBuffer, failed: boolean) => void) | null;
+  /* If the standard Brain CLI identity is configured, pin it for one paginated task read. */
+  brainTaskPages?: (program: SchemeValue[]) => ((limit: number, offset: number) => Promise<unknown>) | undefined;
+  localBoard?: (command: string, args: unknown[]) => Promise<EdServerReply> | undefined;
   localAi?: {
     call(cmd: string, args: unknown[], buffer?: EdBuffer): Promise<{ value?: unknown; error?: { report: string } }>;
     buffer(id: string): EdBuffer | null;
@@ -1498,6 +1523,8 @@ interface EdHooks {
   /* files made (1), changed (2) or deleted (3), by absolute path, as Ed.Store's writes, global-auto-revert-mode's
      looks and dired's listings see them; set only while a language server watches files (lsp.ts) */
   filesChanged?: ((changes: { path: string; type: 1 | 2 | 3 }[]) => void) | null;
+  /* standalone's shared three-way merge of saved, local, and incoming texts */
+  mergeDisk?: ((base: string, ours: string, theirs: string) => { text: string; conflict: false } | { text: null; conflict: true }) | null;
   /* redisplay: overlays, presence, a model frame's draw (complete.ts, stack.ts, sync.ts, display.ts) */
   renderOverlay?: ((f?: EdFrame) => void) | null;
   renderPresence?: ((f: EdFrame) => void) | null;
@@ -1744,6 +1771,7 @@ interface EdApi {
   callInteractively(cmd: SchemeValue): Promise<SchemeValue>;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
+  invalidateSaved(b: EdBuffer): void;
   clearUndo(b: EdBuffer): void;
   clearEditLog(b: EdBuffer): void;
   recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean): void;
@@ -1816,6 +1844,7 @@ interface EdApi {
   visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
   openLocalFile(name: string, display: boolean, read: (file: string) => EdDecodedFile | string | null): EdBuffer | null;
   openLocalFile(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | null | Promise<EdBuffer | null>;
+  saveLocalFile(b: EdBuffer, ensureFinalNewline?: boolean): void | Promise<unknown>;
   /* Open without holding the interactive command loop. */
   visitInBackground(name: string): EdBuffer | null | Promise<EdBuffer | null | false>;
   beginFileVisit(display: boolean, background: boolean): { origin: EdBuffer | undefined; current(): boolean };
@@ -1909,6 +1938,10 @@ interface EdProcResult extends EdProcExit {
   out: string;
   err: string;
 }
+interface EdReviewedAiLaunch {
+  approve(cancel: EdPromptCancel): Promise<boolean>;
+  start(output: { onOut(text: string): void; onErr(text: string): void }): EdProc | 'not-approved' | 'launch-changed' | 'launch-failed';
+}
 interface EdProcApi {
   /* true where a child can start now: in the desktop program, and not while the image replays */
   available(): boolean;
@@ -1916,6 +1949,8 @@ interface EdProcApi {
   refusal(): string | null;
   spawn(argv: string[], opts?: EdProcOptions): EdProc;
   run(argv: string[], opts?: EdProcSpawnOptions & { input?: string }): Promise<EdProcResult>;
+  reviewedAiLaunchAvailable(): boolean;
+  reviewedAiLaunch(launch: EdAiLaunch, stdin: string | null, alive: () => boolean, relay: boolean): EdReviewedAiLaunch;
   /* the environment changes a child run in DIR gets: what direnv exports for an allowed .envrc above it; C-g
      stops the wait and direnv, unless QUIT is false */
   envFor(dir: string, opts?: { quit?: boolean }): Promise<Record<string, string | null>>;
@@ -1956,6 +1991,7 @@ interface EdSchemeDevelopment {
   send?: (req: Pick<EdSchemeRequest, 'text' | 'buf' | 'start'>) => void;
   remoteEvaluate?: (req: EdSchemeRequest) => boolean;
   remoteInterrupt?: () => boolean;
+  recordDefinitions?: (forms: SchemeValue[]) => void;
   highlight(loc: EdSchemeLocation | null): void;
   visitDefinition(loc: EdSchemeLocation): Promise<boolean>;
 }
@@ -2087,6 +2123,7 @@ type EdHostProcHandler = (kind: 'out' | 'err' | 'exit', data: string | EdProcExi
 /* native: child processes (host-native.ts, over the natives of native/src/proc.rs). The core reaches them
    through Ed.proc only (proc.ts), which refuses what this does not. spawn throws when the child cannot run. */
 interface EdHostProc {
+  pinnedLaunches?: boolean;
   environment?(key: string): string | null | undefined;
   executable?(path: string): string | null;
   spawn(argv: string[], opts: EdProcSpawnOptions, on: EdHostProcHandler): number;
@@ -2944,6 +2981,7 @@ interface EdNatives extends EdNativeFileDecoder {
   /* run an embedded source (native/js/NAME or a core file) */
   load(name: string): void;
   shippedConfig(name: string): string | null;
+  shippedSource(name: string): string | null;
   args(): string[];
   print(s: string): void;
   eprint(s: string): void;
@@ -2954,7 +2992,8 @@ interface EdNatives extends EdNativeFileDecoder {
   readFileBytes(path: string): Uint8Array | null;
   readFileBytes(path: string, revision: true): [Uint8Array, string] | null;
   pathFromBytes?(bytes: Uint8Array): string | null;
-  readRegularFileBytes(path: string, maxBytes: number): Uint8Array | null;
+  /* With SINGLELINK, also refuse any hard link on the opened file. */
+  readRegularFileBytes(path: string, maxBytes: number, singleLink?: boolean, stamp?: string): Uint8Array | null;
   previewFile(path: string, receive: (bytes: Uint8Array | null) => void): number;
   visitFile(path: string, receive: (bytes: Uint8Array | null, revision: string | null, error: string | null, stamp?: string) => void): number;
   inventoryFiles(path: string, home: string, discover: boolean, receive: (names: string[] | null, count: number | null, status?: EdProjectInventory | null, error?: string | null) => void): number;
@@ -2964,7 +3003,8 @@ interface EdNatives extends EdNativeFileDecoder {
   tryStateLock(path: string, create: boolean): number | null;
   releaseStateLock(token: number): void;
   writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;
-  appendFile(path: string, text: string): void;
+  /* With SINGLELINK, append only to an unaliased regular file without following a final link. */
+  appendFile(path: string, text: string, singleLink?: boolean): void;
   /* mtime in milliseconds */
   stat(path: string): { dir: boolean; size: number; mtime: number; mode: number } | null;
   /* Opaque version of the file at PATH, used by auto-revert. */
@@ -2979,6 +3019,8 @@ interface EdNatives extends EdNativeFileDecoder {
   mkdirs(path: string, mode?: number): void;
   /* Dired: a name with a final link not followed (null: nothing there), and descriptor-relative deletion. */
   lstat(path: string): EdFileEntry | null;
+  /* True only on a definite not-found/not-a-directory error, without following a final link. */
+  pathAbsent(path: string): boolean;
   rename(src: string, dst: string): void;
   copyTree(src: string, dst: string): void;
   treeList(dir: string): { names: string[]; identity: string | null };
@@ -2998,7 +3040,7 @@ interface EdNatives extends EdNativeFileDecoder {
   ttySize(): [cols: number, rows: number];
   /* stop until SIGCONT */
   suspend(): void;
-  exit(code: number): void;
+  exit(code: number, restart?: boolean): void;
   sockOpen(path: string): number;
   sockSend(id: number, s: string): void;
   /* why remote socket id closed (ssh's last line), or null */
@@ -3025,6 +3067,7 @@ interface EdNatives extends EdNativeFileDecoder {
      into its output. procWrite queues text for its input (false once that is closed); procKill signals its
      process group (false when it is not running) */
   procSpawn?(argv: string[], opts?: EdProcSpawnOptions): number;
+  procPinsAvailable?(): boolean;
   procPid?(id: number): number | null;
   procWrite?(id: number, text: string): boolean;
   procCloseStdin?(id: number): void;
@@ -3233,6 +3276,7 @@ declare var Stack: EdModuleExports & {
 declare var EdAI: EdModuleExports;
 declare var Notes: NotesApi;
 declare var Markdown: EdModuleExports & {
+  MD: { gen: number };
   linkAt(b: EdBuffer, p: number): { kind: string; s: number; e: number; target: string } | null;
   openLink(target: string): Promise<void>;
   isMarkdown(b: EdBuffer | null | undefined): boolean;

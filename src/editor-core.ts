@@ -2695,11 +2695,15 @@ async function callInteractively(cmd: SchemeValue) {
      and the command loop goes on without waiting. */
   if (f.where === 'server' && hooks.serverCommand) return hooks.serverCommand(L.cmdName(cmd), f) as SchemeValue;
   const localAi = f.where === 'server' ? hooks.localAi : undefined;
+  const initiatingFrame = localAi && E.frame;
   let typed: string | null = null;
   let args: SchemeValue[];
   if (typeof spec === 'function' && (spec as SchemeProcedure).jsSpec) args = await (spec as () => Promise<SchemeValue[]>)();
   else {
-    if (typeof spec === 'function') { spec = L.callProc(spec, []); if (spec && typeof (spec as Promise<SchemeValue>).then === 'function') spec = await spec; }
+    if (typeof spec === 'function') {
+      spec = localAi ? localAi.run(spec as SchemeProcedure, [], null) : L.callProc(spec, []);
+      if (spec && typeof (spec as Promise<SchemeValue>).then === 'function') spec = await spec;
+    }
     if (typeof spec === 'string') args = await specArgs(spec, localAi && (text => { typed = text; }));
     else if (spec === false || spec === undefined || spec === L.UNSPEC) args = [];
     else args = arr(spec);
@@ -2708,6 +2712,8 @@ async function callInteractively(cmd: SchemeValue) {
      came to is said after it. Null, at once, for every other command. */
   const fos = hooks.formatOnSave ? hooks.formatOnSave(L.cmdName(cmd), args) : null;
   const said = fos ? await fos : null;
+  if (localAi && (E.frame !== initiatingFrame || !initiatingFrame || !E.frames.includes(initiatingFrame)))
+    signal('quit', 'The calling editor frame closed or changed');
   L.resetOps();
   const r = localAi ? localAi.run(f, args, typed) : L.prop(f, 'cooperative-command') ? runCooperativeCommand(f, args) : L.callProc(f, args);
   const v = r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;
@@ -2751,7 +2757,8 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean) {
   const h = prior?.tree && prior.ver === before.ver ? prior : historyAt(b as Buffer, before);
   const tree = h.tree!, node = tree.current;
   let ops: EdLogEntry[];
-  if (coalesce && !node.data.cursors && h.typeRun < 20 && node.data.ops && !node.children.length && node.id !== h.saved) {
+  if (coalesce && !node.data.cursors && h.typeRun < 20 && node.data.ops && node.data.ops[0]?.o !== 'disk' &&
+      !node.children.length && node.id !== h.saved) {
     h.typeRun++;
     ops = node.data.ops;
     node.data.mark = b.mark;
@@ -2876,6 +2883,11 @@ function markSaved(b: EdBuffer) {
   if (!h) return;
   h.savedVer = b.ver;
   if (h.ver === b.ver && h.tree) h.saved = h.tree.current.id;
+}
+/* The saved revision moved on disk while the buffer stayed dirty. No existing undo node is its save point. */
+function invalidateSaved(b: EdBuffer) {
+  const h = (b as Buffer)._history;
+  if (h) { h.saved = -1; h.savedVer = -1; }
 }
 function undoStep(b: EdBuffer) {
   /* A replica retains groups while OT transforms each move through everyone else's edits. */
@@ -4315,7 +4327,7 @@ globalThis.Ed = {
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   reportError, errorText, quietQuit, QUIET, feedKey, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
-  specCodes, callInteractively, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
+  specCodes, callInteractively, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand,
   takeQueuedQuit,

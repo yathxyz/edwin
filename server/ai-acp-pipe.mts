@@ -1,20 +1,9 @@
 // The daemon relays text to and from an attached native frame, but never starts the process.
 import { randomBytes } from 'node:crypto';
+import type { ExternalTransport, Pipe, PipeExit } from './ai-external.mts';
 import type { Server } from './main.mts';
 import type { WireMessage } from './proto.mts';
-import type { Client } from './session.mts';
-
-export interface AcpLaunch { argv: string[]; cwd: string; recipient: string; mode: 'acp' | 'program' }
-export interface PipeExit { code: number | null; signal: string | null; reason: string | null }
-export interface Pipe {
-  readonly review: AcpLaunch & { id: string };
-  readonly exit: Promise<PipeExit>;
-  start(): Promise<void>;
-  write(text: string): void;
-  closeStdin(): void;
-  close(): void;
-  next(): Promise<string | null>;
-}
+import type { Client, EditorFrame } from './session.mts';
 
 const MAX_PIPES = 8;
 const REVIEW_MS = 120_000, OPEN_MS = 5_000, ACK_MS = 5_000;
@@ -46,7 +35,7 @@ class Relay implements Pipe {
   private eof = false;
   private sentEof = false;
 
-  constructor(client: Client, launch: AcpLaunch, forget: () => void) {
+  constructor(client: Client, launch: EdAiLaunch, forget: () => void) {
     this.client = client;
     this.forget = forget;
     const argv = [...launch.argv];
@@ -188,7 +177,7 @@ class Relay implements Pipe {
   close() { this.abort('closed'); }
 }
 
-export function installAcpPipe(server: Server) {
+export function installAcpPipe(server: Server): ExternalTransport {
   const active = new Map<Client, Map<string, Relay>>();
   server.onMessage('ai.proc', (client, msg) => {
     if (typeof msg.id === 'string') active.get(client)?.get(msg.id)?.receive(msg);
@@ -197,7 +186,17 @@ export function installAcpPipe(server: Server) {
     for (const relay of active.get(client)?.values() ?? []) relay.abort('disconnected', false);
   });
   return {
-    prepare(client: Client, launch: AcpLaunch): Pipe {
+    available(frame) { return (frame as EditorFrame).client.caps.aiProcess === true; },
+    unavailable: 'External AI requires a live attached desktop frame with local process support for reviewed ACP launches. Connect locally with `edwinclient`; browser and SSH frames cannot launch these processes.',
+    recipient(input) {
+      try {
+        const url = new URL(input);
+        if (url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash) return url.href;
+      } catch { /* malformed URL */ }
+      return null;
+    },
+    prepare(frame, launch) {
+      const client = (frame as EditorFrame).client;
       if (client.closed || client.kind !== 'frame' || client.caps.aiProcess !== true)
         throw new Error('Local AI processes require an attached native frame with process support');
       let pipes = active.get(client);

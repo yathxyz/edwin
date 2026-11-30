@@ -27,7 +27,7 @@ mod natives;
 #[allow(dead_code)]
 #[path = "src/open.rs"]
 mod open;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(dead_code)]
 #[path = "src/proc.rs"]
 mod proc;

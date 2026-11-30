@@ -15,7 +15,8 @@ attached to edwind instead uses the daemon as its editor owner.
 | `server/ai-models.mts`, `server/ai-provider-chat.mts` | Same catalog, origin-bound credentials, and HTTP provider rounds on both owners. |
 | `server/ai-daemon.mts`, `native/js/ai-runtime.mts` | Owner-specific frame I/O, cooperative evaluation, and file identity. Native V8 loads the shared modules in process and uses native HTTP(S); edwind uses its journal and frame protocol. |
 | `src/ai.ts`, `src/sync.ts` | Shared editor commands, review windows and ghosts. The browser-only GPTel adapter and published artifact continue to have their own capabilities and key storage. |
-| `server/models.mts`, `server/agent.mts`, `server/ai-external.mts` | Daemon-specific `sample`, saved legacy pi, and the attached ACP process relay. `agent-sessions` is a separate hub transcript and steering surface. |
+| `server/ai-external.mts`, `server/ai-acp-protocol.mts` | Shared external ACP driver, protocol, and review flow. The native owner connects directly to the pinned child; attached desktops relay its stdio. |
+| `native/js/pi-runtime.mts`, `server/agent.mts` | The standalone and daemon Markdown pi runtimes, respectively. `agent-sessions` is a separate hub transcript and steering surface. |
 
 ## 2. Building blocks
 
@@ -210,11 +211,13 @@ See [the worked completion example](ai-completion.md).
 `(ai-program argv input cancel [directory]) -> stdout or condition`
 
 The Agent Client Protocol uses JSON-RPC over the child's input/output pipes.
-edwind owns the driver, session log, policy and job; the initiating attached
-desktop owns the pipes and requires a live, one-time launch review. edwind
-still never starts a process (R4.45). The driver sends fresh typed text, streams
-agent text, and mediates once-only permissions. It resumes only when supported
-by the same peer, and rejects peer requests for editor file or terminal access.
+The editor owner runs the driver, session log, policy and job. The initiating
+desktop owns the pipes and requires a live, one-time launch review. In
+standalone both run in the same process; in attached Edwin the desktop relays
+the child's stdio and edwind never starts it. The driver sends fresh text,
+streams agent text, and mediates once-only permissions. It resumes only when
+the same peer supports it, and rejects peer requests for editor file or
+terminal access.
 `ai-program` is for trusted tools: approved literal arguments and separate
 stdin, bounded stdout and time, nonzero status as an error, no shell.
 See [the external agent walkthrough](ai-external.md).

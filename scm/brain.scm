@@ -2,7 +2,7 @@
 ;;; existing record, agenda and capture buffers consume the service JSON.
 
 (defvar brain-program "brain"
-  "Brain executable on PATH or an absolute path. A list adds fixed arguments, e.g. (\"python.exe\" \"C:/Brain/brain.py\"). #f selects the legacy edwind transport for data commands.")
+  "Brain executable on PATH or an absolute path. A list adds fixed arguments, e.g. (\"python.exe\" \"C:/Brain/brain.py\"). #f selects the attached frame's legacy identity, or the default CLI when standalone.")
 (defvar brain-timeout 15
   "Seconds to wait for a Brain command. Browser-based login gets at least five minutes.")
 (defvar brain-note-tags '()
@@ -96,7 +96,9 @@
                    (append '("search") opts (list "--" q)))))
             ((brain-node) (list "show" "--" ref))
             ((brain-agenda) (cons "agenda" (%brain-options fields '("from" "days"))))
-            ((brain-tasks) (cons "tasks" (%brain-options fields '("state" "limit"))))
+            ((brain-tasks)
+             (append '("tasks") (%brain-options fields '("state" "limit"))
+                     (if (> (or (assoc-ref fields "offset") 0) 0) (%brain-options fields '("offset")) '())))
             ((brain-task-add)
              (append '("task" "add") (%brain-task-options fields) body-args
                      (list "--" (assoc-ref fields "title"))))

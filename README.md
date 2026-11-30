@@ -390,6 +390,10 @@ so edwind and the suites need no step. `src/host-node.cts` is checked with the s
 The strip step also prepares the shared AI modules for native V8. Direct Cargo
 builds on Unix need the libcurl linker library; Windows uses system WinHTTP.
 
+On macOS, use `cargo build --locked --no-default-features` from `native/` for
+the terminal editor. This build supports local pipes and PTYs; the Unix GUI
+host uses Linux window-system interfaces.
+
 ## Rust desktop on Windows
 
 The snapshot builder and the desktop binary share the platform host in `native/src/sys/`.
@@ -402,9 +406,10 @@ CRT for the snapshot builder as well as the executable.
 Run `edwind` separately. `edwinclient.exe` can target a running local daemon at
 `\\.\pipe\edwin-USERNAME-edit`, or at a named pipe selected with `EDWIN_SOCKET` or `--socket`.
 
-The branch's streaming child-process backend is Linux-only. LSP, Git/Jujutsu buffers, compile, grep,
-shell commands, and formatters require that backend; the interactive Git editor bridge also uses POSIX
-shell and file-descriptor conventions. Tree-sitter's grammar bundle currently uses Unix `.so` libraries,
+The streaming child-process backend is available on Linux and in the terminal-only macOS build.
+LSP, Git/Jujutsu buffers, compile, grep, shell commands, and formatters require that backend;
+the interactive Git editor bridge also uses POSIX shell and file-descriptor conventions.
+Tree-sitter's grammar bundle currently uses Unix `.so` libraries,
 and the external opener requires `xdg-open`. Those paths are disabled on Windows; Brain still uses the
 cross-platform argv runner.
 
@@ -451,10 +456,10 @@ in CI), and takes the usual `--config` argument. Node is not included.
 
 ## Brain: notes and tasks
 
-Edwin's Brain features require the **`brain` command-line client**. Install it on the desktop's
-`PATH`; the pinned nixpkgs does not package it, and the Windows archive does not include it.
-The standalone editor and desktop clients of a local daemon launch it on the desktop, not in
-edwind. Plain `edwin.exe` works without starting Node or edwind. Windows needs a real `.exe`
+Desktop Edwin uses the **`brain` command-line client** for Brain commands. Install it on the
+desktop's `PATH`; the pinned nixpkgs does not package it, and the Windows archive does not
+include it. Both standalone and attached desktop frames launch it on the desktop.
+Plain `edwin.exe` works without starting Node or edwind. Windows needs a real `.exe`
 (not a `.cmd` or `.bat` file); a Python installation can use `python.exe` as the executable:
 
 ```scheme
@@ -471,11 +476,15 @@ edwind. Plain `edwin.exe` works without starting Node or edwind. Windows needs a
 Open the URL in a browser if Brain doesn't open it. If your client requires
 typed terminal input, run `brain login` in an external terminal. Use `M-x brain-whoami` to see
 the active identity and clearance and `M-x brain-logout` to sign out. These commands require a
-Brain client that supports the respective subcommand. Edwin does not configure a service URL,
-store tokens or issue Brain HTTP requests on this path.
+Brain client that supports the respective subcommand. Edwin does not store a copy of the token.
 
 Edwin cancels a CLI search when its input is superseded. JSON replies with truncated or invalid
 UTF-8 stdout are refused. A non-authentication timeout includes a short stderr excerpt, if any.
+
+The visible agenda refreshes automatically. With the standard CLI, standalone open tasks
+use Brain's paginated HTTP API directly, with `BRAIN_URL` (HTTPS or loopback HTTP) and
+`BRAIN_TOKEN_FILE`, or `BRAIN_OWNER_TOKEN_FILE` with `--owner`. Custom CLI adapters can expose
+`tasks --offset` instead. See [standalone Brain configuration](docs/standalone.md#brain).
 
 `SPC n r f` finds and opens nodes, `SPC n r i` inserts links, and `SPC n r b` shows backlinks.
 `M-x brain-new-note` opens a fileless Markdown draft; saving creates or updates the held note.

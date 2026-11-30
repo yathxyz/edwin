@@ -22,8 +22,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION,
-    FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+    FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_EXISTING,
+    SECURITY_IDENTIFICATION,
 };
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::JobObjects::{
@@ -69,10 +70,10 @@ pub fn user_socket() -> Option<OsString> {
 
 pub fn no_daemon(tried: &[OsString]) -> String {
     if tried.is_empty() {
-        "no edwind to attach to: start edwind separately and give --socket PIPE or set EDWIN_SOCKET. Use `edwin` to edit without a daemon".into()
+        "no edwind to attach to: check --socket PIPE or EDWIN_SOCKET. Use `edwin` standalone".into()
     } else {
         format!(
-            "no edwind answers at {}; start edwind separately. Use `edwin` to edit without a daemon",
+            "no edwind answers at {}; check --socket PIPE or EDWIN_SOCKET. Use `edwin` standalone",
             tried.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join(" or ")
         )
     }
@@ -244,12 +245,25 @@ pub fn write_file(path: &Path, text: &[u8]) -> io::Result<()> {
     result
 }
 
-pub fn append_file(p: &Path, text: &[u8]) -> io::Result<()> {
-    OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(p)?
-        .write_all(text)
+pub fn require_single_link_file(file: &File) -> io::Result<()> {
+    let info = file_info(file)?;
+    if info.nNumberOfLinks != 1
+        || info.dwFileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err(io::Error::other("expected an unaliased regular file"));
+    }
+    Ok(())
+}
+
+pub fn append_file(p: &Path, text: &[u8], single_link: bool) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.append(true).create(true);
+    if !single_link {
+        return opts.open(p)?.write_all(text);
+    }
+    let mut file = open_disk_file(p, opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT))?;
+    require_single_link_file(&file)?;
+    file.write_all(text)
 }
 
 pub fn mtime_ms(m: &Metadata) -> f64 {
