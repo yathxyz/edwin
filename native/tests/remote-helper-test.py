@@ -1,7 +1,8 @@
 """Fault-injection regressions for the Python sent over SSH, on a local temporary filesystem."""
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 import errno
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 source = (Path(__file__).parent.parent / 'js' / 'remote-helper.ts').read_text().split('String.raw`', 1)[1].rsplit('`', 1)[0]
@@ -42,6 +44,19 @@ class RemoteHelper(unittest.TestCase):
         args = json.dumps(['test', 'write', str(self.path), self.version(), True])
         return subprocess.Popen([sys.executable, '-c', code, args, '3'],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def project_inventory(self, path):
+        self.helper.update(request_id='test', op='project-files')
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.helper['write_search'](str(path))
+        lines = output.getvalue().splitlines(keepends=True)
+        self.assertTrue(all(len(line) <= self.helper['SEARCH_FRAME'] for line in lines))
+        frames = [json.loads(line) for line in lines]
+        self.assertTrue(all(frame[:2] == ['test', 'project-files'] for frame in frames))
+        status = frames.pop()[2]
+        self.assertTrue(all(0 < len(frame[2]) <= self.helper['SEARCH_BATCH'] for frame in frames))
+        return [name for frame in frames for name in frame[2]], status
 
     def test_staged_upload_waits_for_commit_and_rejects_extra_bytes(self):
         backup = self.root / 'data~'
@@ -291,29 +306,80 @@ supervise_search(busy, 0.5)
         outside = self.root / 'outside'
         outside.mkdir()
         top, nested = project / 'top.txt', project / 'sub' / 'é file.txt'
+        odd = os.fsdecode(os.fsencode(project) + b"/a'\\\n\xff ")
+        with open(odd, 'wb'):
+            pass
+        (project / 'node_modules').mkdir()
+        (project / 'build').mkdir()
         for file in (top, nested, project / '.hidden', project / 'sub' / '.dot',
-                     project / '.hidden-dir' / 'hidden.txt', outside / 'outside.txt'):
+                     project / '.hidden-dir' / 'hidden.txt', outside / 'outside.txt',
+                     project / 'node_modules' / 'dependency', project / 'build' / 'output'):
             file.touch()
         (project / 'dir-link').symlink_to(outside, target_is_directory=True)
         (project / 'file-link').symlink_to(top)
         os.mkfifo(project / 'fifo')
-        self.assertEqual(self.helper['project_files'](str(project) + '/'),
-                         sorted([str(top), str(nested)]))
+        names, status = self.project_inventory(str(project) + '/')
+        self.assertCountEqual(names, [str(top), str(nested), odd])
+        self.assertEqual(status, dict(truncated=False, skippedNames=0, skippedDirs=0))
 
     def test_15_project_inventory_caps_directory_and_entry_work(self):
-        project_files = self.helper['project_files']
         for name in ('one', 'two', 'three', 'four'):
             subdir = self.root / name
             subdir.mkdir()
             (subdir / 'visible').touch()
+        with patch.dict(self.helper, PROJECT_DIRS=3):
+            names, status = self.project_inventory(self.root)
+            self.assertEqual(len(names), 2)
+            self.assertTrue(status['truncated'])
+        with patch.dict(self.helper, PROJECT_LIMIT=4, PROJECT_WORK=8):
+            names, status = self.project_inventory(self.root)
+            self.assertEqual(len(names), 4)
+            self.assertFalse(status['truncated'])
         with patch.dict(self.helper, PROJECT_LIMIT=3):
-            self.assertEqual(len(project_files(str(self.root))), 2)
-        with patch.dict(self.helper, PROJECT_WORK=1):
-            self.assertEqual(project_files(str(self.root)), [])
-        for name in ('first', 'second', 'third', 'fourth'):
-            (self.root / name).touch()
-        with patch.dict(self.helper, PROJECT_LIMIT=3):
-            self.assertEqual(len(project_files(str(self.root))), 3)
+            names, status = self.project_inventory(self.root)
+            self.assertEqual(len(names), 3)
+            self.assertTrue(status['truncated'])
+
+        calls = 0
+
+        def huge_directory():
+            nonlocal calls
+            for i in range(200_000):
+                calls += 1
+                yield SimpleNamespace(name=f'.hidden-{i}')
+
+        with patch.object(os, 'scandir', return_value=nullcontext(huge_directory())):
+            names, status = self.project_inventory(self.root)
+        self.assertEqual(names, [])
+        self.assertTrue(status['truncated'])
+        self.assertEqual(calls, self.helper['PROJECT_WORK'] + 1)
+
+    def test_project_inventory_honors_git_ignores_from_a_subdirectory(self):
+        subprocess.run(['git', 'init', '-q', str(self.root)], check=True)
+        (self.root / '.gitignore').write_text('*.tmp\n!keep.tmp\nignored-dir/\n')
+        (self.root / '.git/info/exclude').write_text('local-output\n')
+        nested = self.root / 'nested'
+        nested.mkdir()
+        (nested / '.gitignore').write_text('nested-output\n')
+        ignored_dir = nested / 'ignored-dir'
+        ignored_dir.mkdir()
+        for p in (nested / 'keep.tmp', nested / 'skip.tmp', nested / ':(glob)*.tmp', nested / 'local-output',
+                  nested / 'nested-output', ignored_dir / 'hidden'):
+            p.touch()
+        names, status = self.project_inventory(nested)
+        self.assertEqual(names, [str(nested / 'keep.tmp')])
+        self.assertFalse(status['truncated'])
+
+    def test_project_frames_batch_and_report_a_wire_cap(self):
+        for i in range(300):
+            (self.root / f'entry-{i}').touch()
+        names, status = self.project_inventory(self.root)
+        self.assertEqual(len(names), 300)
+        self.assertFalse(status['truncated'])
+        with patch.dict(self.helper, SEARCH_WIRE=500):
+            names, status = self.project_inventory(self.root)
+        self.assertTrue(0 < len(names) < 300)
+        self.assertTrue(status['truncated'])
 
     def test_search_decoding_matches_shared_disk_codec_cases(self):
         for case in codec_cases:
@@ -327,8 +393,9 @@ supervise_search(busy, 0.5)
                      'NUL in UTF-16 text'):
             (self.root / name).write_bytes(examples[name])
         (self.root / 'late NUL').write_bytes(b'caf\xe9\n' + b'x' * 16384 + b'\0')
-        rows = self.helper['grep'](str(self.root), r'café$|\r$|obj$|^\ufeffStart$')
-        self.assertEqual([(Path(r['name']).name, r['line'], r['col'], r['text']) for r in rows], [
+        status = dict(truncated=False, skippedDirs=0)
+        rows = self.helper['grep'](str(self.root), r'café$|\r$|obj$|^\ufeffStart$', status)
+        self.assertEqual(sorted((Path(r['name']).name, r['line'], r['col'], r['text']) for r in rows), [
             ('GIF version in prose', 1, 29, 'GIF89a is a format version — café'),
             ('ISO Latin-1', 2, 1, '\x80café'),
             ('Mixed newlines', 1, 3, 'one\r'),
@@ -341,13 +408,14 @@ supervise_search(busy, 0.5)
         ])
 
     def test_grep_limits_reads_even_when_a_file_grows(self):
+        status = dict(truncated=False, skippedDirs=0)
         grep = self.helper['grep']
         self.path.write_bytes(b'needle!\n')
         too_big = self.root / 'large'
         too_big.write_bytes(b'needle!\n' + b'a' * 100)
         os.mkfifo(self.root / 'pipe')
         with patch.dict(self.helper, GREP_FILE_BYTES=8):
-            self.assertEqual(grep(str(self.root), 'needle'),
+            self.assertEqual(list(grep(str(self.root), 'needle', status)),
                              [dict(name=str(self.path), line=1, col=0, text='needle!')])
             # Expose only a bounded extra byte if the file grows after fstat.
             too_big.write_bytes(b'needle!\n')
@@ -360,9 +428,10 @@ supervise_search(busy, 0.5)
                             out.write(b'a' * 100)
                     return st
 
-                with patch.object(self.helper['Entry'], 'regular', return_value=nullcontext(f)), \
+                entry = SimpleNamespace(regular=lambda **_: nullcontext(f))
+                with patch.dict(self.helper, Entry=lambda *_: entry), \
                         patch.object(os, 'fstat', side_effect=grow_after_stat):
-                    self.assertEqual(list(self.helper['grep_file'](str(too_big), re.compile('needle'))), [])
+                    self.assertEqual(list(self.helper['grep_file'](None, too_big.name, str(too_big), re.compile('needle'))), [])
                 self.assertEqual(f.tell(), 9)
 
     def test_16_filesystem_without_extended_attributes_still_saves(self):

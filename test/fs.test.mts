@@ -6,8 +6,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { AgentAuthority } from '../server/agent-files.mts';
+import { Fs } from '../server/fs.mts';
+import { pathToId } from '../server/paths.mts';
+import { makeDir, nodeFlags, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild } from './edit-client.mts';
+import type { Server } from '../server/main.mts';
 
 let dir: TestDir, child: EdwindChild, c: EditClient, outside: string;
 const at = (p: string) => path.join(dir.dirs.home, p);
@@ -40,6 +45,15 @@ test('fs-preview decodes bounded file bytes and applies refusal rules to link ta
   assert.deepEqual((await call('fs-preview', { path: latin })).value, { text: 'café\n' });
   assert.deepEqual((await call('fs-preview', { path: wide })).value, { text: 'café\n' });
   assert.deepEqual((await call('fs-preview', { path: bin })).value, { text: 'Binary file (read-only)', binary: true });
+});
+
+test('fs-preview refuses the agent credential and config by name, symlink, and hard link', async () => {
+  const secret = put('preview-private/token'), link = at('preview-private/link'), alias = at('preview-private/alias');
+  fs.symlinkSync(secret, link);
+  fs.linkSync(secret, alias);
+  const auth = new AgentAuthority(dir.cfg, secret, dir.file);
+  const reader = new Fs({ buffers: { auth } } as unknown as Server);
+  for (const p of [secret, link, alias, dir.file]) await assert.rejects(reader.preview(p), { code: 'refused_path' });
 });
 
 test('fs-diff-text reads the complete disk text, not the live buffer or an excerpt', async () => {
@@ -264,4 +278,174 @@ test('the fs commands take one object and refuse anything that is not a path', a
   }
   assert.equal((await c.call('fs-delete', ['~/ls/a.md'])).code, 'bad_request', 'a bare string is not the argument');
   assert.ok(fs.existsSync(at('ls/a.md')));
+});
+
+function preload(source: string): string[] {
+  return [...nodeFlags(), '--import', 'data:text/javascript,' + encodeURIComponent(source)];
+}
+
+async function project(a: Msg = {}, client = c) {
+  const names: string[] = [];
+  let pages = 0;
+  for (;;) {
+    const r = await client.call('fs-project-files', [a]);
+    assert.equal(r.t, 'result', JSON.stringify(r));
+    const { names: batch, cursor, ...status } = r.value;
+    assert.ok(Array.isArray(batch) && batch.length <= 128);
+    names.push(...batch);
+    assert.ok(++pages < 100);
+    if (cursor === undefined) return { names, pages, status };
+    a = { cursor };
+  }
+}
+
+test('fs-project-files yields visit IDs and prunes ignore rules, dependencies, links, and refused paths', async () => {
+  const notes = dir.dirs.notes;
+  const write = (p: string, text = 'sample\n') => {
+    const f = path.join(notes, p);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, text);
+  };
+  write('.gitignore', '*.tmp\n!keep.tmp\n/skipped/\nroot/**/asset.dat\n');
+  write('root/.ignore', 'private.txt\n');
+  for (const p of ['root/visible.md', 'root/private.txt', 'root/deep/asset.dat', 'keep.tmp', 'other.tmp',
+    'skipped/a', 'node_modules/a', 'dist/a', 'vendor/a', '.git/a', '.jj/a', '.hidden/a']) write(p);
+  fs.symlinkSync(outside, path.join(notes, 'link-out'), 'dir');
+  fs.symlinkSync(notes, path.join(notes, 'root', 'cycle'), 'dir');
+  fs.symlinkSync(path.join(notes, 'root', 'visible.md'), path.join(notes, 'alias.md'), 'file');
+  const { names, status } = await project();
+  assert.deepEqual(names.sort(), ['alias.md', 'keep.tmp', 'n.md', 'root/visible.md']);
+  assert.deepEqual(status, {});
+  assert.equal((await call('fs-preview', { path: 'alias.md' })).value.text, 'sample\n');
+  assert.equal((await c.open('root/visible.md')).text, 'sample\n');
+  assert.deepEqual((await project({ dir: outside })).names, [pathToId(path.join(fs.realpathSync.native(outside), 'o.md'))]);
+  const denied = await call('fs-project-files', { dir: '~/sshlink' });
+  assert.equal(denied.t, 'result');
+  await refused('fs-project-files', { cursor: denied.value.cursor }, 'check real project root');
+});
+
+test('fs-project-files pages a directory and reports the 5,000-file cap', async () => {
+  const large = at('large-project');
+  fs.mkdirSync(large);
+  for (let i = 0; i < 5000; i++) fs.closeSync(fs.openSync(path.join(large, `${i}.txt`), 'w'));
+  const exact = await project({ dir: large });
+  assert.equal(exact.names.length, 5000);
+  assert.ok(exact.pages > 2);
+  assert.deepEqual(exact.status, {}, 'exactly 5,000 files is complete');
+  fs.closeSync(fs.openSync(path.join(large, 'one-more.txt'), 'w'));
+  const capped = await project({ dir: large });
+  assert.equal(capped.names.length, 5000);
+  assert.equal(new Set(capped.names).size, 5000);
+  assert.deepEqual(capped.status, { truncated: true });
+});
+
+test('fs-project-files counts invalid Unix names without aliasing a real UTF-8 name', { skip: process.platform === 'win32' }, async () => {
+  const visible = put('project-bytes/a\uFFFD.md');
+  const raw = Buffer.concat([Buffer.from(at('project-bytes') + '/a'), Buffer.from([0xff]), Buffer.from('.md')]);
+  fs.writeFileSync(raw, 'raw\n');
+  const { names, status } = await project({ dir: at('project-bytes') });
+  assert.deepEqual(names, [visible]);
+  assert.deepEqual(status, { skippedNames: 1 });
+});
+
+test('fs-project-files bounds cursors, scopes them to the owning connection, and releases them on disconnect', async t => {
+  const other = new EditClient(dir.cfg.socket);
+  t.after(() => other.close());
+  await other.connect(); assert.equal((await other.hello()).t, 'welcome');
+  const cursors = [];
+  for (let i = 0; i < 3; i++) {
+    const start = await other.call('fs-project-files', [{}]);
+    assert.deepEqual(start.value.names, []);
+    assert.equal(typeof start.value.cursor, 'string');
+    cursors.push(start.value.cursor);
+  }
+  const cursor = cursors[0];
+  assert.equal((await call('fs-project-files', {})).code, 'bad_request');
+  assert.equal((await call('fs-project-files', { cursor })).code, 'bad_request');
+  assert.deepEqual((await call('fs-project-files-cancel', { cursor })).value, { canceled: false });
+  assert.deepEqual((await other.call('fs-project-files-cancel', [{ cursor }])).value, { canceled: true });
+  assert.equal((await other.call('fs-project-files', [{ cursor }])).code, 'bad_request');
+  other.close();
+  const recovered: string[] = [];
+  try {
+    for (let i = 0; recovered.length < 3; i++) {
+      assert.ok(i < 100, 'disconnected cursors still occupy slots');
+      const start = await call('fs-project-files', {});
+      if (start.t === 'result') recovered.push(start.value.cursor);
+      else { assert.equal(start.code, 'bad_request'); await sleep(20); }
+    }
+  } finally {
+    for (const cursor of recovered) await call('fs-project-files-cancel', { cursor });
+  }
+});
+
+test('fs-project-files falls back to the daemon workspace, never to the notes home or filesystem root', async t => {
+  const local = makeDir();
+  let server: EdwindChild | undefined, client: EditClient | undefined;
+  t.after(async () => { client?.close(); if (server) await stopEdwind(server); fs.rmSync(local.root, { recursive: true, force: true }); });
+  const workspace = path.join(local.root, 'workspace');
+  fs.mkdirSync(workspace);
+  const visible = path.join(workspace, 'visible.txt');
+  fs.writeFileSync(visible, 'work\n');
+  fs.writeFileSync(path.join(local.dirs.home, 'not-in-project.txt'), 'home\n');
+  fs.symlinkSync(local.dirs.home, local.dirs.notes + '-alias', 'dir');
+  local.cfg.notesDir = local.dirs.notes + '-alias';
+  fs.writeFileSync(local.file, JSON.stringify(local.cfg));
+  server = await startEdwind(local, { nodeArgs: preload(`
+    import { isMainThread } from 'node:worker_threads';
+    if (isMainThread) process.chdir(${JSON.stringify(workspace)});
+  `) });
+  client = new EditClient(local.cfg.socket);
+  await client.connect(); assert.equal((await client.hello()).t, 'welcome');
+  assert.deepEqual((await project({}, client)).names, [pathToId(visible)]);
+  assert.deepEqual((await project({ dir: local.dirs.home }, client)).names, []);
+  assert.deepEqual((await project({ dir: path.parse(local.root).root }, client)).names, []);
+});
+
+test('fs-project-files bounds a synthetic 200k-entry ignored directory and cancels an in-flight stalled pull', async t => {
+  const local = makeDir();
+  let server: EdwindChild | undefined, client: EditClient | undefined;
+  t.after(async () => { client?.close(); if (server) await stopEdwind(server); fs.rmSync(local.root, { recursive: true, force: true }); });
+  const huge = path.join(local.root, 'huge'), slow = path.join(local.root, 'slow');
+  const count = path.join(local.root, 'read-count'), entered = path.join(local.root, 'entered');
+  fs.mkdirSync(huge); fs.mkdirSync(slow);
+  server = await startEdwind(local, { nodeArgs: preload(`
+    import fs from 'node:fs';
+    import { workerData } from 'node:worker_threads';
+    const dir = workerData?.projectInventory?.dir;
+    if (dir === ${JSON.stringify(huge)}) {
+      fs.promises.opendir = async () => {
+        let count = 0;
+        const entry = { name: '.hidden', isDirectory: () => false };
+        return {
+          read: async () => ++count <= 200_000 ? entry : null,
+          close: async () => fs.writeFileSync(${JSON.stringify(count)}, String(count)),
+        };
+      };
+    } else if (dir === ${JSON.stringify(slow)}) {
+      fs.promises.opendir = async () => {
+        fs.writeFileSync(${JSON.stringify(entered)}, '');
+        await new Promise(() => {});
+      };
+    }
+  `) });
+  client = new EditClient(local.cfg.socket);
+  await client.connect(); assert.equal((await client.hello()).t, 'welcome');
+  const result = await project({ dir: huge }, client);
+  assert.deepEqual(result.names, []);
+  assert.deepEqual(result.status, { truncated: true });
+  assert.ok(result.pages > 2, 'empty pulls still yield between bounded batches');
+  assert.ok(Number(fs.readFileSync(count, 'utf8')) < 200_000);
+
+  const { cursor } = (await client.call('fs-project-files', [{ dir: slow }])).value;
+  const pulling = client.call('fs-project-files', [{ cursor }]);
+  for (let i = 0; !fs.existsSync(entered); i++) {
+    assert.ok(i < 100, 'worker never reached the stalled syscall');
+    await sleep(20);
+  }
+  assert.equal((await client.call('fs-project-files', [{ cursor }])).code, 'bad_request', 'no concurrent pull');
+  assert.equal((await client.call('status')).t, 'result', 'daemon dispatches while project I/O is stalled');
+  assert.deepEqual((await client.call('fs-project-files-cancel', [{ cursor }])).value, { canceled: true });
+  assert.equal((await pulling).code, 'bad_request', 'cancel does not wait for I/O');
+  assert.equal((await client.call('fs-project-files', [{ cursor }])).code, 'bad_request', 'cancelled cursor cannot be reused');
 });

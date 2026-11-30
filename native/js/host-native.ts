@@ -175,14 +175,21 @@ const files: EdHostFiles = {
     const capped = bytes.length > 65536;
     return EdFileCodec.preview(capped ? bytes.subarray(0, 65536) : bytes, capped);
   },
-  projectFiles(root, publish, register) {
-    return fileIo<void>((done, fail) => N.inventoryFiles(root === null ? CWD : resolve(root), root === null, (names, count) => {
-      if (names === null) return done();
-      try {
-        for (let i = 0; i < names.length; i++) names[i] = label(slashes(names[i]));
-        publish(names, count!);
-      } catch (e) { fail(e); }
-    }), register);
+  projectFiles(root, publish, register, discover = false) {
+    const start = root === null ? CWD : resolve(root);
+    // Implicit CWD must not turn a switch-project inventory into a home/volume scan either.
+    if (root === null && !discover && (start === normalize(HOME) || dirname(start) === start)) return Promise.resolve();
+    return fileIo<EdProjectInventory>((done, fail) => {
+      const id = N.inventoryFiles(start, HOME, discover, (names, count, status, error) => {
+        if (error) return fail(new Error(error));
+        if (names === null) return done(status!);
+        try {
+          for (let i = 0; i < names.length; i++) names[i] = label(slashes(names[i]));
+          publish(names, count!);
+        } catch (e) { N.cancelFileIo(id); fail(e); }
+      });
+      return id;
+    }, register);
   },
   tree: {
     windows, entry: p => N.lstat(p), names: dir => N.readDir(dir).map(e => e[0]), list: dir => N.treeList(dir), rename,
@@ -337,13 +344,13 @@ let warnedProgramEncoding = false;
 function runProgram(program: string, args: string[], input: string | number | null, timeoutMs: number,
   onOutput?: (stdout: string, stderr: string) => void,
   register?: (cancel: () => void, authorizeCommit?: () => void) => void,
-  sshGeneration?: number, rawStdout = false, stagedWrite = false): Promise<EdProgramResult> {
+  sshGeneration?: number, rawStdout = false, stagedWrite = false, streamStdout = false): Promise<EdProgramResult> {
   const { promise, resolve } = Promise.withResolvers<EdProgramResult>();
   let id: number;
   try { id = sshGeneration === undefined ? N.programStart(program, args, input, timeoutMs) : N.programStart(program, args, input, timeoutMs, sshGeneration); }
   catch (e) { resolve({ status: 'error', stdout: '', stderr: '', error: String(e) }); return promise; }
   let stdout = '', stderr = '', stdoutInvalidUtf8 = false;
-  const stdoutChunks: string[] | undefined = sshGeneration === undefined ? undefined : [];
+  const stdoutChunks: string[] | undefined = sshGeneration === undefined || streamStdout ? undefined : [];
   let stdoutBytes = 0;
   const poll = () => {
     const update = N.programPoll(id, rawStdout);
@@ -351,7 +358,7 @@ function runProgram(program: string, args: string[], input: string | number | nu
       if (stdoutChunks) {
         if (update.stdout) stdoutChunks.push(update.stdout);
         stdoutBytes += update.stdoutBytes;
-      } else stdout += update.stdout;
+      } else if (!streamStdout) stdout += update.stdout;
       stderr += update.stderr;
       stdoutInvalidUtf8 ||= update.stdoutInvalidUtf8 === true;
       if (!warnedProgramEncoding && ((sshGeneration === undefined && update.stdoutInvalidUtf8) || update.stderrInvalidUtf8)) {
@@ -537,9 +544,9 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
 }
 
 globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname,
-  runSsh: (dest, port, command, input, generation, output, register, keepInput, rawStdout, stagedWrite) =>
+  runSsh: (dest, port, command, input, generation, output, register, keepInput, rawStdout, stagedWrite, streamStdout) =>
     runProgram(dest, stagedWrite ? [port, command, 'ssh-write'] : keepInput ? [port, command, 'keep-stdin'] : [port, command],
-      input, 120_000, output, register, generation, rawStdout, stagedWrite),
+      input, 120_000, output, register, generation, rawStdout, stagedWrite, streamStdout),
   get HOME() { return HOME; }, get CWD() { return CWD; },
   get CONFIG_DIR() { return CONFIG_DIR; }, get STATE_DIR() { return STATE_DIR; } };
 })();

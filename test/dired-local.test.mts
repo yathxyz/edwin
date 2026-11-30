@@ -28,6 +28,7 @@ fs.symlinkSync('a.txt', at('proj/link')); fs.symlinkSync('sub', at('proj/sublink
 /* host.files as host-native.ts shapes it, over node:fs. */
 let readdirs = 0, lstats = 0;
 let localSshProbes = 0;
+let projectListed: (() => void) | undefined;
 const resolve = (n: string) => {
   if (n.startsWith('/ssh:')) { localSshProbes++; assert.fail(`local filesystem received SSH path ${n}`); }
   return n === '~' ? HOME : n.startsWith('~/') ? path.join(HOME, n.slice(2)) : path.resolve(CWD, n);
@@ -42,6 +43,14 @@ const files = {
   write(n: string, t: string) { fs.writeFileSync(resolve(n), t); },
   remove(n: string) { fs.rmSync(resolve(n), { force: true }); },
   list: () => [] as string[],
+  async projectFiles(dir: string | null, publish: (names: string[], count: number) => void) {
+    const root = resolve(dir ?? CWD);
+    let count = 0;
+    for await (const entry of await fs.promises.opendir(root, { recursive: true })) {
+      if (entry.isFile()) publish([files.label(path.join(entry.parentPath, entry.name))], ++count);
+    }
+    projectListed?.();
+  },
   exists: (n: string) => fs.existsSync(resolve(n)),
   /* a file's stamp, null for a directory, as host-native.ts: global-auto-revert-mode looks where there is one */
   stamp(n: string) { try { const s = fs.statSync(resolve(n), { bigint: true }); return s.isDirectory() ? null : `${s.ino}:${s.mtimeNs}:${s.size}`; } catch (e) { return null; } },
@@ -509,8 +518,12 @@ test('the palette and project grep use the selected Dired directory, not the wor
   const dir = 'other/scope';
   const file = at(`${dir}/nested/inside-scope.txt`);
   put(`${dir}/nested/inside-scope.txt`, 'needle-project-scope\n');
+  const listed = Promise.withResolvers<void>();
+  projectListed = listed.resolve;
   await L.call('find-file', [at(dir)]);
   await keys('SPC SPC'); await type('f:');
+  await listed.promise;
+  projectListed = undefined;
   assert.deepEqual(Ed.miniCandidates(), [`f:~/other/scope/nested/inside-scope.txt`]);
   await keys('C-g');
   await keys('SPC p g'); await type('needle-project-scope'); await keys('RET');

@@ -1,16 +1,21 @@
-// The directory commands behind dired and find-file's path reading: fs-list, fs-stat, fs-delete, fs-copy and
-// fs-mkdir (a rename is rename-file, buffers.mts). Every path goes through the authority (paths.mts) on its real
+// The directory and project inventory commands behind dired, find-file and the project picker.
+// A rename is rename-file (buffers.mts). Every path goes through the authority (paths.mts) on its real
 // form. A read is anything not in or on a refused path; a write is checkWrite, and never edwind's own
 // directories, a write root itself or anything inside stateDir. Deletes are permanent; nothing is overwritten.
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { Worker, parentPort, workerData } from 'node:worker_threads';
 import { MAX_LINE, ProtoError } from './proto.mts';
-import { PathError, canonicalFilePath, checkPathName, decodePathName, directoryNames, home, pathToId, realPath, under, underConfigured } from './paths.mts';
+import { PathError, absoluteFilePath, canonicalFilePath, checkPathName, decodePathName, directoryNames, expandHome, home, pathToId, realPath, relativeFileId, under, underConfigured, windowsOperand, windowsPathId } from './paths.mts';
 import { REFUSED_DST, lexicalPath, osMessage, realEntry } from './buffers.mts';
 import { FileError, fsyncDir, readText } from './files.mts';
-import { checkProtected } from './agent-files.mts';
+import { ProtectedFileError, checkProtected } from './agent-files.mts';
+import { lockdown } from './lockdown.mts';
 import type { Server } from './main.mts';
 import type { Authority } from './paths.mts';
+import type { Client, EditorFrame } from './session.mts';
+import type { FileHandle } from 'node:fs/promises';
 
 /* The most entries one fs-list returns; a longer directory comes back cut, with truncated set. */
 export const MAX_ENTRIES = 10000;
@@ -20,6 +25,9 @@ const anchoredDirectories = process.platform === 'linux' && fs.existsSync('/proc
 const directoryFlags = fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
 const anchorOf = (fd: number) => `/proc/self/fd/${fd}`;
 const directoryId = (st: fs.BigIntStats) => `${st.dev}:${st.ino}`;
+const fsp = fs.promises;
+const windows = process.platform === 'win32';
+const regularFlags = fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW;
 const directoryStamp = (fd: number) => {
   const st = fs.fstatSync(fd, { bigint: true });
   return `${directoryId(st)}:${st.ctimeNs}`;
@@ -82,10 +90,411 @@ function checkOperand(auth: Authority, real: string): void {
   if (auth.inState(real)) throw new ProtoError('refused_path', `${real}: inside edwind's state directory`);
 }
 
+/* Use the native async realpath, preserving Unix filename bytes and Windows long-name spelling. */
+async function asyncRealpath(p: string): Promise<string> {
+  if (windows) {
+    const real = await new Promise<string>((resolve, reject) => fs.realpath.native(p, (e, r) => e ? reject(e) : resolve(r)));
+    try { return absoluteFilePath(real); } catch { throw new PathError('refused_path', `${p}: unsupported resolved Windows path`); }
+  }
+  const raw = await new Promise<Buffer>((resolve, reject) => fs.realpath.native(p, { encoding: 'buffer' }, (e, r) => e ? reject(e) : resolve(r)));
+  const real = decodePathName(raw);
+  if (real === null) throw new PathError('refused_path', `${p}: resolves to a non-UTF-8 path edwind cannot address`);
+  return real;
+}
+
+async function asyncRealOrOriginal(p: string): Promise<string> {
+  try { return await asyncRealpath(p); }
+  catch (e) {
+    const parent = path.dirname(p);
+    if (!windows || !(e.code === 'ENOENT' || e.code === 'ENOTDIR') || parent === p) return p;
+    return path.join(await asyncRealOrOriginal(parent), path.basename(p));
+  }
+}
+
+type Refusals = Pick<Authority, 'refuse' | 'realRefuse'>;
+async function refusalPaths({ refuse, realRefuse }: Refusals): Promise<string[]> {
+  const paths = new Set([...refuse, ...realRefuse]);
+  // Authority retains both original spellings and the startup resolution as well as today's target.
+  for (const p of refuse) paths.add(await asyncRealOrOriginal(p));
+  return [...paths];
+}
+const refusedBy = (paths: string[], real: string, above = false) =>
+  paths.some(p => underConfigured(real, p) || (above && underConfigured(p, real)));
+const refusedPath = (real: string) => new ProtoError('refused_path', `${real}: refused`);
+
+async function protectedTargets(exclusions: readonly string[]): Promise<{ real: string; stat?: fs.BigIntStats }[]> {
+  const targets: { real: string; stat?: fs.BigIntStats }[] = [];
+  for (const file of exclusions) {
+    let real: string;
+    try { real = await asyncRealpath(file); } catch { continue; }
+    let stat: fs.BigIntStats | undefined;
+    try { stat = await fsp.stat(real, { bigint: true }); } catch { /* still compare the resolved name */ }
+    targets.push({ real, stat });
+  }
+  return targets;
+}
+type ProtectedTargets = Awaited<ReturnType<typeof protectedTargets>>;
+const sameFile = (a: fs.BigIntStats, b: fs.BigIntStats) => a.dev === b.dev && a.ino === b.ino;
+const isProtected = (targets: ProtectedTargets, real: string, stat: fs.BigIntStats) =>
+  targets.some(p => p.real === real || (p.stat !== undefined && sameFile(p.stat, stat)));
+
+/* Reads only a bounded amount from a verified regular file. Never open devices or block on a FIFO
+   swapped into its place, and re-check the opened file's identity before reading. */
+async function openRegular(real: string, source = real): Promise<{ fd: FileHandle; stat: fs.BigIntStats }> {
+  const expected = await fsp.lstat(source, { bigint: true });
+  if (!expected.isFile()) throw new ProtoError('bad_request', 'Not a regular file');
+  const fd = await fsp.open(source, regularFlags);
+  try {
+    const stat = await fd.stat({ bigint: true });
+    if (!stat.isFile() || !sameFile(stat, expected) || await asyncRealpath(anchoredDirectories ? anchorOf(fd.fd) : source) !== real)
+      throw refusedPath(real);
+    return { fd, stat };
+  } catch (e) { await fd.close(); throw e; }
+}
+
+async function previewPath(id: unknown, notesDir: string): Promise<string> {
+  if (typeof id !== 'string' || !id || id.includes('\0')) throw new PathError('bad_id', 'buffer id must be a non-empty path');
+  if (id.startsWith('name:')) {
+    if (id === 'name:') throw new PathError('bad_id', 'empty buffer name');
+    throw new ProtoError('no_buffer', 'No file to preview');
+  }
+  checkPathName(id);
+  let abs: string, relative: boolean;
+  if (windows) ({ path: abs, relative } = windowsOperand(id, notesDir));
+  else {
+    relative = !id.startsWith('/') && id !== '~' && !id.startsWith('~/');
+    const segs = id.split('/');
+    if (segs.some(s => s === '.' || s === '..' || (relative && s === ''))) throw new PathError('bad_id', `bad id ${JSON.stringify(id)}`);
+    abs = relative ? path.join(notesDir, id) : path.resolve(expandHome(id));
+  }
+  let real: string;
+  try { real = await asyncRealpath(abs); }
+  catch (e) {
+    if (e instanceof PathError) throw e;
+    throw new PathError(e.code === 'ENOENT' || e.code === 'ENOTDIR' ? 'no_buffer' : 'refused_path', `${abs}: ${e.code}`);
+  }
+  if (relative && !under(real, await asyncRealOrOriginal(notesDir)))
+    throw new PathError('bad_id', `${JSON.stringify(id)} escapes the notes directory`);
+  return real;
+}
+
+interface ProjectPage { names: string[]; cursor?: string; truncated?: boolean; skippedNames?: number; skippedDirs?: number }
+interface ProjectOptions extends Refusals { dir?: string; notesDir: string; exclusions: readonly string[] }
+type ProjectReply = { page: ProjectPage; more: boolean } | { code: ProtoError['code']; msg: string };
+const PROJECT_BATCH = 128, PROJECT_LIMIT = 5000, PROJECT_PULL_WORK = 512, PROJECT_WORK_LIMIT = 20000;
+const PROJECT_DEPTH = 32, PROJECT_SCANS = 3, PROJECT_EXPIRY = 30_000;
+const PROJECT_SKIP = new Set(['node_modules', 'target', 'result', '__pycache__', 'dist', 'build', 'vendor', 'venv']);
+const IGNORE_BYTES = 16 * 1024, IGNORE_RULES = 256;
+type IgnoreRule = { pattern: string; directories: boolean; path: boolean; allow: boolean };
+type ProjectDir = { real: string; relative: string; dir: fs.Dir; fd?: FileHandle; rules: IgnoreRule[] };
+
+function ignoreRule(line: string): IgnoreRule | null {
+  line = line.trimEnd();
+  if (!line || line.startsWith('#') || line.length > 256) return null;
+  const allow = line.startsWith('!');
+  if (allow) line = line.slice(1);
+  const directories = line.endsWith('/');
+  if (directories) line = line.slice(0, -1);
+  const scoped = line.includes('/');
+  if (line.startsWith('/')) line = line.slice(1);
+  if (!line) return null;
+  // Match the common gitignore grammar; braces and extglobs belong to shell globs, not gitignore.
+  const pattern = line.replace(/[{}()]|\\([^/])/g, (s, escaped: string | undefined) => `[${escaped ?? s}]`);
+  return { pattern, directories, path: scoped, allow };
+}
+
+class ProjectWalk {
+  private readonly options: ProjectOptions;
+  private readonly stack: ProjectDir[] = [];
+  private refused: string[] = [];
+  private excluded: ProtectedTargets = [];
+  private notes: string | null = null;
+  private count = 0;
+  private work = 0;
+  private rules = 0;
+  private truncated = false;
+  private skippedNames = 0;
+  private skippedDirs = 0;
+  constructor(options: ProjectOptions) { this.options = options; }
+
+  private async root(): Promise<string | null> {
+    const notesDir = this.options.notesDir;
+    try { this.notes = await asyncRealpath(notesDir); }
+    catch (e) {
+      if (this.options.dir === undefined && e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e;
+    }
+    const realHome = await asyncRealOrOriginal(home());
+    const safe = (p: string) => path.dirname(p) !== p &&
+      !(underConfigured(p, realHome) && underConfigured(realHome, p));
+    if (this.options.dir !== undefined) {
+      const real = await asyncRealpath(this.options.dir);
+      return safe(real) ? real : null;
+    }
+    if (this.notes !== null && safe(this.notes)) return this.notes;
+    const cwd = await asyncRealpath(process.cwd());
+    return safe(cwd) ? cwd : null;
+  }
+
+  /* The walk deliberately handles project-local ignore files, not user Git configuration.
+     Apply parent rules first, then the closer directory's rules in file order. */
+  private async ignoreFiles(real: string, source: string): Promise<IgnoreRule[]> {
+    const rules: IgnoreRule[] = [];
+    for (const name of ['.gitignore', '.ignore', '.rgignore']) {
+      const file = path.join(real, name);
+      if (refusedBy(this.refused, file, true)) continue;
+      try {
+        const { fd, stat } = await openRegular(file, path.join(source, name));
+        try {
+          if (isProtected(this.excluded, file, stat)) continue;
+          const bytes = Buffer.allocUnsafe(IGNORE_BYTES + 1);
+          let end = 0;
+          while (end < bytes.length) {
+            const { bytesRead } = await fd.read(bytes, end, bytes.length - end, end);
+            if (!bytesRead) break;
+            end += bytesRead;
+          }
+          const lines = bytes.toString('utf8', 0, end).split(/\r?\n/);
+          if (end > IGNORE_BYTES) { this.truncated = true; lines.pop(); }
+          for (const line of lines) {
+            const rule = ignoreRule(line);
+            if (rule === null) continue;
+            if (this.rules === IGNORE_RULES) { this.truncated = true; break; }
+            this.rules++;
+            rules.push(rule);
+          }
+        } finally { await fd.close(); }
+      } catch (e) { /* absent, inaccessible or not a regular ignore file */ }
+    }
+    return rules;
+  }
+
+  private ignored(relative: string, name: string, directory: boolean): boolean {
+    let ignored = false;
+    for (const parent of this.stack) {
+      for (const rule of parent.rules) {
+        if (rule.directories && !directory) continue;
+        const subject = rule.path ? relative.slice(parent.relative.length + (parent.relative ? 1 : 0)) : name;
+        if (path.posix.matchesGlob(subject, rule.pattern)) ignored = !rule.allow;
+      }
+    }
+    return ignored;
+  }
+
+  private async openDir(real: string, relative: string, source: string): Promise<void> {
+    if (refusedBy(this.refused, real)) throw refusedPath(real);
+    let fd: FileHandle | undefined, dir: fs.Dir | undefined;
+    try {
+      if (anchoredDirectories) {
+        // Pin both the parent and child. O_NOFOLLOW also rejects links replacing directory entries mid-scan.
+        fd = await fsp.open(source, directoryFlags);
+        source = anchorOf(fd.fd);
+      } else if (!(await fsp.lstat(source)).isDirectory()) throw refusedPath(real);
+      if (await asyncRealpath(source) !== real) throw refusedPath(real);
+      // Node accepts the special 'buffer' encoding here, but its OpenDirOptions type omits it.
+      dir = await fsp.opendir(source, { encoding: (windows ? 'utf8' : 'buffer') as BufferEncoding, bufferSize: 32 });
+      if (await asyncRealpath(source) !== real) throw refusedPath(real);
+      const rules = await this.ignoreFiles(real, source);
+      this.stack.push({ real, relative, fd, dir, rules });
+    } catch (e) {
+      try { await dir?.close(); } finally { await fd?.close(); }
+      throw e;
+    }
+  }
+
+  private async closeDir() {
+    const { fd, dir } = this.stack.pop()!;
+    try { await dir.close(); } finally { await fd?.close(); }
+  }
+
+  private async visit(root: string, parent: ProjectDir, entry: fs.Dirent<string | Buffer>): Promise<string | null> {
+    const name = decodePathName(entry.name);
+    if (name === null) { this.skippedNames++; return null; }
+    if (name.startsWith('.')) return null;
+    const directory = entry.isDirectory();
+    if (directory && PROJECT_SKIP.has(name.toLowerCase())) return null;
+    if (windows) {
+      try { windowsPathId(name); } catch { this.skippedNames++; return null; }
+    }
+    const relative = parent.relative ? `${parent.relative}/${name}` : name;
+    if (this.ignored(relative, name, directory)) return null;
+    const real = path.join(parent.real, name);
+    if (refusedBy(this.refused, real, !directory)) return null;
+    const source = parent.fd ? path.join(anchorOf(parent.fd.fd), name) : real;
+    if (directory) {
+      if (this.stack.length === PROJECT_DEPTH) this.truncated = true;
+      else try { await this.openDir(real, relative, source); } catch { this.skippedDirs++; }
+      return null;
+    }
+    if (!entry.isFile() && !entry.isSymbolicLink()) return null;
+    let target = real;
+    try {
+      if (entry.isSymbolicLink()) {
+        target = await asyncRealpath(source);
+        if (!under(target, root) || refusedBy(this.refused, target, true)) return null;
+        const st = await fsp.stat(target, { bigint: true });
+        if (!st.isFile() || isProtected(this.excluded, target, st)) return null;
+      } else if (this.excluded.length) {
+        const st = await fsp.lstat(source, { bigint: true });
+        if (!st.isFile() || isProtected(this.excluded, real, st)) return null;
+      }
+    } catch (e) {
+      if (e instanceof PathError) this.skippedNames++;
+      return null;
+    }
+    const note = this.notes && path.dirname(this.notes) !== this.notes ? relativeFileId(real, this.notes) : null;
+    return note && this.notes && under(target, this.notes) && !note.startsWith('name:') && !(note === '~' || note.startsWith('~/'))
+      ? note : pathToId(real);
+  }
+
+  async pull(): Promise<{ page: ProjectPage; more: boolean }> {
+    this.refused = await refusalPaths(this.options);
+    this.excluded = await protectedTargets(this.options.exclusions);
+    if (!this.stack.length) {
+      const root = await this.root();
+      if (root !== null) await this.openDir(root, '', root);
+    } else {
+      // Do not keep reading an open directory that moved, or that became refused between pulls.
+      for (let i = 0; i < this.stack.length; i++) {
+        const { fd, real } = this.stack[i];
+        if (!refusedBy(this.refused, real) && await asyncRealpath(fd ? anchorOf(fd.fd) : real).catch(() => null) === real) continue;
+        if (i === 0) throw refusedPath(real);
+        while (this.stack.length > i) await this.closeDir();
+        this.skippedDirs++;
+        break;
+      }
+    }
+    const names: string[] = [];
+    const root = this.stack[0]?.real;
+    for (let steps = 0; root && this.stack.length && steps < PROJECT_PULL_WORK && names.length < PROJECT_BATCH; steps++) {
+      const dir = this.stack[this.stack.length - 1];
+      let entry: fs.Dirent<string | Buffer> | null;
+      try { entry = await dir.dir.read(); }
+      catch (e) {
+        if (this.stack.length === 1) throw e;
+        this.skippedDirs++;
+        entry = null;
+      }
+      if (entry === null) { await this.closeDir(); continue; }
+      if (++this.work > PROJECT_WORK_LIMIT) { this.truncated = true; break; }
+      const id = await this.visit(root, dir, entry);
+      if (id === null) continue;
+      if (++this.count > PROJECT_LIMIT) { this.truncated = true; break; }
+      names.push(id);
+    }
+    const more = this.stack.length > 0 && this.work <= PROJECT_WORK_LIMIT && this.count <= PROJECT_LIMIT;
+    if (more) return { page: { names }, more };
+    const page: ProjectPage = { names };
+    if (this.truncated) page.truncated = true;
+    if (this.skippedNames) page.skippedNames = this.skippedNames;
+    if (this.skippedDirs) page.skippedDirs = this.skippedDirs;
+    return { page, more };
+  }
+
+  async close() { while (this.stack.length) await this.closeDir(); }
+}
+
+/* Node's async Dir.read can itself lstat a DT_UNKNOWN entry synchronously. An isolated worker per
+   active cursor keeps even that fallback off the daemon loop and can be retired without touching
+   the FS on the daemon thread. No child processes are involved. */
+function runProjectWorker(options: ProjectOptions) {
+  lockdown();
+  const port = parentPort!, walk = new ProjectWalk(options);
+  port.on('message', async () => {
+    let reply: ProjectReply;
+    try { reply = await walk.pull(); }
+    catch (e) { const error = bad(e); reply = { code: error.code, msg: error.message }; }
+    const done = !('more' in reply) || !reply.more;
+    if (done) await walk.close().catch(() => { /* Worker shutdown also closes its handles. */ });
+    port.postMessage(reply);
+    if (done) port.close();
+  });
+}
+if (parentPort && workerData?.projectInventory) runProjectWorker(workerData.projectInventory as ProjectOptions);
+
+interface ProjectCursor {
+  client: Client; frame: EditorFrame | null; options: ProjectOptions; cursor: string;
+  worker?: Worker; timer?: NodeJS.Timeout; detach?: () => void; stopped?: boolean;
+  pending?: { resolve: (page: ProjectPage) => void; reject: (error: ProtoError) => void };
+}
+const projectExpired = () => new ProtoError('bad_request', 'Project inventory cursor is unavailable');
+
 export class Fs {
   declare server: Server;
   declare auth: Authority;
+  private readonly projects = new Map<string, ProjectCursor>();
   constructor(server: Server) { this.server = server; this.auth = server.buffers.auth; }
+
+  private expireProject(scan: ProjectCursor, error = projectExpired(), terminate = true): void {
+    if (scan.stopped) return;
+    scan.stopped = true;
+    clearTimeout(scan.timer);
+    scan.detach?.();
+    scan.pending?.reject(error);
+    scan.pending = undefined;
+    // Keep an occupied slot until exit, including when a stuck filesystem delays termination.
+    if (!scan.worker) this.projects.delete(scan.cursor);
+    else if (terminate) void scan.worker.terminate().catch(() => {});
+  }
+
+  private armProject(scan: ProjectCursor): void {
+    clearTimeout(scan.timer);
+    scan.timer = setTimeout(() => this.expireProject(scan), PROJECT_EXPIRY).unref();
+  }
+
+  private projectScan(client: Client, frame: EditorFrame | null, cursor: unknown): ProjectCursor | undefined {
+    const scan = typeof cursor === 'string' ? this.projects.get(cursor) : undefined;
+    return scan && !scan.stopped && scan.client === client && scan.frame === frame ? scan : undefined;
+  }
+
+  private projectFiles(client: Client, frame: EditorFrame | null, dir: unknown, cursor: unknown): ProjectPage | Promise<ProjectPage> {
+    if (cursor === undefined) {
+      if (this.projects.size >= PROJECT_SCANS) throw new ProtoError('bad_request', 'Too many active project inventories');
+      const { notesDir, refuse, realRefuse, agent } = this.auth;
+      const options = { dir: dir === undefined ? undefined : lexicalPath(this.auth, dir), notesDir, refuse, realRefuse, exclusions: agent?.exclusions ?? [] };
+      const scan: ProjectCursor = { client, frame, options, cursor: randomUUID() };
+      this.projects.set(scan.cursor, scan);
+      this.armProject(scan);
+      scan.detach = frame?.onClose(() => this.expireProject(scan));
+      // Hand out the cancellation token before touching the filesystem, even if the first pull stalls.
+      return { names: [], cursor: scan.cursor };
+    }
+    if (dir !== undefined) throw new ProtoError('bad_request', 'Expected a dir or a project inventory cursor, not both');
+    const scan = this.projectScan(client, frame, cursor);
+    if (!scan) throw projectExpired();
+    if (scan.pending) throw new ProtoError('bad_request', 'Project inventory pull already in progress');
+    try {
+      if (!scan.worker) {
+        const worker = new Worker(new URL(import.meta.url), { workerData: { projectInventory: scan.options } });
+        scan.worker = worker;
+        worker.on('message', (reply: ProjectReply) => {
+          const pending = scan.pending;
+          if (!pending) return;
+          scan.pending = undefined;
+          if (!('page' in reply)) {
+            pending.reject(new ProtoError(reply.code, reply.msg));
+            this.expireProject(scan, undefined, false);
+          } else {
+            if (reply.more) this.armProject(scan);
+            else this.expireProject(scan, undefined, false);
+            pending.resolve(reply.more ? { ...reply.page, cursor: scan.cursor } : reply.page);
+          }
+        });
+        worker.once('error', e => this.expireProject(scan, bad(e)));
+        worker.once('exit', () => { this.expireProject(scan, undefined, false); this.projects.delete(scan.cursor); });
+      }
+      this.armProject(scan);
+      return new Promise((resolve, reject) => {
+        scan.pending = { resolve, reject };
+        try { scan.worker!.postMessage(null); } catch (e) { this.expireProject(scan, bad(e)); }
+      });
+    } catch (e) { this.expireProject(scan); throw bad(e); }
+  }
+
+  private cancelProject(client: Client, frame: EditorFrame | null, cursor: unknown): { canceled: boolean } {
+    const scan = this.projectScan(client, frame, cursor);
+    if (scan) this.expireProject(scan);
+    return { canceled: !!scan };
+  }
 
   /* fs-list [{dir}]: the entries of DIR (the notes directory when absent), unsorted. DIR is resolved, so a
      symlink to a directory lists what it leads to and dir names where that is. */
@@ -133,28 +542,24 @@ export class Fs {
   }
 
   /* A preview reads an excerpt, without creating a daemon buffer or subscribing the client. */
-  preview(id: unknown): { text: string; binary?: true } {
+  async preview(id: unknown): Promise<{ text: string; binary?: true }> {
     try {
-      const file = this.auth.parseId(id);
-      if (file.kind !== 'file' || !file.exists) throw new ProtoError('no_buffer', 'No file to preview');
-      const real = this.auth.checkRead(file.real);
-      if (!fs.statSync(real).isFile()) throw new ProtoError('bad_request', 'Not a regular file');
-      const read = (fd: number) => {
-        const stat = fs.fstatSync(fd);
-        if (!stat.isFile()) throw new ProtoError('bad_request', 'Not a regular file');
+      const real = await previewPath(id, this.auth.notesDir);
+      if (refusedBy(await refusalPaths(this.auth), real, true)) throw refusedPath(real);
+      const { fd, stat } = await openRegular(real);
+      try {
+        const agent = this.auth.agent;
+        if (agent && isProtected(await protectedTargets(agent.exclusions), real, stat)) throw new ProtectedFileError();
         const bytes = Buffer.allocUnsafe(PREVIEW_BYTES);
         let end = 0;
         while (end < bytes.length) {
-          const n = fs.readSync(fd, bytes, end, bytes.length - end, null);
-          if (!n) break;
-          end += n;
+          const { bytesRead } = await fd.read(bytes, end, bytes.length - end, end);
+          if (!bytesRead) break;
+          end += bytesRead;
         }
         const text = globalThis.EdFileCodec.preview(bytes.subarray(0, end), end === bytes.length && stat.size > end);
-        return text === null ? { text: 'Binary file (read-only)', binary: true as const } : { text };
-      };
-      if (this.auth.agent) return this.auth.agent.withRead(real, read);
-      const fd = fs.openSync(real, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
-      try { return read(fd); } finally { fs.closeSync(fd); }
+        return text === null ? { text: 'Binary file (read-only)', binary: true } : { text };
+      } finally { await fd.close(); }
     } catch (e) { throw bad(e); }
   }
 
@@ -272,6 +677,16 @@ export class Fs {
   install(): void {
     const D = (name: string, fn: (a: Record<string, unknown>) => unknown) => this.server.defineCommand(name, async (_client, args) => ({ value: await fn(arg(args)) }));
     D('fs-list', a => this.list(a.dir));
+    // Cursors belong to their logical frame (when present) and are never reusable by another connection.
+    this.server.defineCommand('fs-project-files', async (client, args, ctx) => {
+      const { dir, cursor } = arg(args);
+      return { value: await this.projectFiles(client, ctx.editorFrame ?? null, dir, cursor) };
+    });
+    this.server.defineCommand('fs-project-files-cancel', (client, args, ctx) =>
+      ({ value: this.cancelProject(client, ctx.editorFrame ?? null, arg(args).cursor) }));
+    this.server.onDisconnect(client => {
+      for (const scan of this.projects.values()) if (scan.client === client) this.expireProject(scan);
+    });
     D('fs-stat', a => this.stat(a.path));
     D('fs-preview', a => this.preview(a.path));
     D('fs-diff-text', a => this.diffText(a.path));

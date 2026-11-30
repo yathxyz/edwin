@@ -236,6 +236,15 @@ project regexp hits with preview, and `SPC n r f` for Brain nodes. In candidate 
 part of a name (`ff` can match `find-file`). Space-separated terms can appear in any order;
 matching characters are highlighted, and past picks get a recency and frequency boost. `SPC p g` still reads a
 regexp for searching file contents before offering the fuzzy hit picker.
+
+`SPC p f` streams at most 5,000 files, with a separate traversal limit for sparse or
+mostly ignored trees. The picker reports when the inventory was cut short. It skips
+hidden and common dependency/build directories and does not descend into directory
+symlinks. `C-g` stops the listing and discards late results. On desktop, `project-root`
+overrides discovery of an enclosing Git or Jujutsu workspace; otherwise Edwin starts
+from the current file's directory (or its working directory) and stays there if no
+workspace is found. It does not recurse into the home directory or a volume root as a
+fallback. Browser frames use their saved files or the attached daemon's workspace.
 With `prescient-persist-mode` on, saved picks are merged across tabs sharing browser storage
 or desktop processes sharing a state directory, so one editor cannot erase another's counts.
 
@@ -314,6 +323,9 @@ local directory in that prompt, clear it or type a second `/` before `ssh:`. `SP
 remote directory tree using Python regular expressions and the same automatic decoding as an SSH
 file visit. It searches saved text, skipping binary files and files larger than 64 MiB.
 `SPC p f` fuzzy-finds files under the remote project root and previews the selection.
+Both commands bound traversal, skip hidden and common dependency/build directories,
+and honor Git exclusions when Git is available on the remote host. `C-g` cancels a
+project-file listing and stops its SSH request.
 Compile, shell commands, formatters, local version control and language servers do not run against SSH paths.
 
 Edwin uses the system OpenSSH client (`ssh.exe` on Windows) and the user's SSH config and agent.

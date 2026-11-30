@@ -32,6 +32,9 @@ const host = Object.assign(createHost({ workers: false }), {
     write(path: string) { if (!path.includes('/async-chat/')) assert.fail('unexpected write: ' + path); },
     remove(path: string) { assert.fail('unexpected remove: ' + path); },
     list: () => [file],
+    async projectFiles(_dir: string | null, publish: (names: string[], count: number) => void, _register: (cancel: () => void) => void) {
+      publish([file], 1);
+    },
     exists: (path: string) => pending.has(label(path)),
   },
   async runProgram(program: string, argv: string[]) {
@@ -96,11 +99,9 @@ test('local palette and Brain note previews use excerpts and discard stale resul
 });
 
 test('local project results publish incrementally and cancel with the palette', async () => {
-  type Publish = (names: string[], count: number) => void;
-  type Register = (cancel: () => void) => void;
-  const fs = host.files as typeof host.files & { projectFiles?: (root: string | null, publish: Publish, register: Register) => Promise<void> };
-  const pendingInventory = Promise.withResolvers<void>();
-  let publish!: Publish, cancels = 0;
+  const fs = host.files;
+  const original = fs.projectFiles, pendingInventory = Promise.withResolvers<void>();
+  let publish!: (names: string[], count: number) => void, cancels = 0;
   fs.projectFiles = (root, push, register) => {
     assert.equal(root, null);
     publish = push;
@@ -125,25 +126,26 @@ test('local project results publish incrementally and cancel with the palette', 
     assert.equal(preview(), null);
   } finally {
     if (E.mini) await keys('C-g');
-    delete fs.projectFiles;
+    fs.projectFiles = original;
   }
 });
 
 for (const root of [false, '/work/configured'] as const) {
   test(`SPC p f streams, previews and cancels with ${root ? 'a configured root' : 'the default root'}`, async () => {
     type Publish = (names: string[], count: number) => void;
-    type Register = (cancel: () => void) => void;
-    const fs = host.files as typeof host.files & { projectFiles?: (dir: string | null, publish: Publish, register: Register) => Promise<void> };
+    const fs = host.files;
     const original = { ...fs }, oldRoot = L.get('project-root');
     const inventory = Promise.withResolvers<void>();
     const started = Promise.withResolvers<Publish>();
     const origin = Ed.getBufferCreate('project picker origin');
+    if (!root) origin.mode = 'edwin-start-screen-mode';
     Ed.setWindowBuffer(origin);
     L.evalText('(evil-normal-state)');
     L.set('project-root', root);
     let cancelled = false;
     const forbidden = () => assert.fail('project finder must not synchronously list, read or stat files');
     fs.list = fs.read = fs.truename = forbidden;
+    Object.assign(fs, { tree: { entry: forbidden } });
     fs.projectFiles = (dir, publish, register) => {
       assert.equal(dir, root || null);
       register(() => { cancelled = true; inventory.resolve(); });
@@ -178,7 +180,7 @@ for (const root of [false, '/work/configured'] as const) {
     } finally {
       if (E.mini) await keys('C-g');
       inventory.resolve();
-      delete fs.projectFiles;
+      Reflect.deleteProperty(fs, 'tree');
       Object.assign(fs, original);
       L.set('project-root', oldRoot);
     }
