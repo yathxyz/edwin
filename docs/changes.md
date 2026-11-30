@@ -9,6 +9,8 @@
   edwind's Babel and process hub.
 - Saved gptel and pi notes work in a fresh standalone workspace. AI requests
   that use edwind's session and disclosure policy explain how to connect.
+- [Share a buffer as an offline HTML file](embed.md) or mount Edwin in a page.
+  Shared Markdown includes opt-in Scheme runs and can be edited and downloaded.
 
 - Attached gptel and pi check file disclosure through the same policy as AI
   chat. Approvals belong to the initiating editor frame. Model-supplied

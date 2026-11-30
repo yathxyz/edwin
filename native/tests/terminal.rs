@@ -529,6 +529,31 @@ fn write_file_forces_byte_exact_round_trips_without_text_edits() {
 }
 
 #[test]
+fn export_shared_html_uses_the_live_buffer_without_saving_it() {
+    let d = workdir("shared-html");
+    std::fs::write(d.join("note.md"), "# Note\n").unwrap();
+    let mut t = Pty::spawn(&d, &["note.md"], &[]);
+    t.ready().keys("A </script><b>literal</b>").esc();
+    t.keys_until("\x1bxexport-shared-html\r", b"Export shared HTML to:");
+    t.keys_until("copy.html\r", b"Wrote copy.html");
+    let html = read(d.join("copy.html"));
+    let data = html
+        .split_once("id=\"edwin-data\">")
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(data).unwrap(),
+        serde_json::json!({"text": "# Note </script><b>literal</b>\n", "mode": "markdown", "keys": "plain"})
+    );
+    t.keys(":q!\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(d.join("note.md")), "# Note\n");
+}
+
+#[test]
 fn large_interactive_visit_preserves_utf16_bom_and_crlf_when_saved() {
     let d = workdir("large-visit-coding");
     std::fs::write(d.join("origin.txt"), "original buffer\n").unwrap();
