@@ -46,11 +46,12 @@ impl Display {
             return None;
         }
         // Let Xvfb choose an unused display and publish its number only when ready.
+        // A synthetic key release may be descheduled; do not turn one test press into repeated input.
         let dir = workdir(&format!("{test}-xvfb"));
         let selected = dir.join("display");
         let log = dir.join("stderr");
         let xvfb = Command::new("Xvfb")
-            .args(["-displayfd", "1", "-screen", "0", "1920x1200x24", "-nolisten", "tcp", "-noreset"])
+            .args(["-displayfd", "1", "-screen", "0", "1920x1200x24", "-nolisten", "tcp", "-noreset", "-r"])
             .stdout(std::fs::File::create(&selected).unwrap())
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn();
@@ -222,7 +223,19 @@ impl<'a> Edwin<'a> {
     }
 
     fn typed(&self, s: &str) -> &Self {
-        self.d.xdo(&["type", "--delay", "20", s]);
+        // Send key chords for ASCII input. `xdotool type` can change keyboard mappings
+        // that a delayed client has not consumed yet; the US Xvfb keymap is already enough.
+        let keys = s.chars().map(|ch| match ch {
+            'A'..='Z' => format!("shift+{}", ch.to_ascii_lowercase()),
+            ' ' => "space".to_string(),
+            ':' => "shift+semicolon".to_string(),
+            '>' => "shift+period".to_string(),
+            '!' => "shift+1".to_string(),
+            _ => ch.to_string(),
+        }).collect::<Vec<_>>();
+        let mut args = vec!["key"];
+        args.extend(keys.iter().map(String::as_str));
+        self.d.xdo(&args);
         self
     }
 
@@ -410,11 +423,19 @@ fn edwinclient_c_is_a_frame_of_edwind_in_a_window() {
     let Some(d) = Display::start("client") else {
         return;
     };
-    let up = common::EdwindUp::start_with_init(Some(
-        r#"(define-command (client-zoom-override) (insert "custom zoom key "))
-           (global-set-key "C-0" 'client-zoom-override)"#,
-    ));
     let dir = workdir("client");
+    let ready = dir.join("client-insert-ready");
+    let init = format!(
+        r#"(define-command (client-zoom-override)
+             (goto-char (point-max))
+             (insert "custom zoom key \n")
+             (backward-char 1)
+             (evil-insert-state)
+             (write-region #f #f {ready:?}))
+           (global-set-key "C-0" 'client-zoom-override)
+           (global-set-key "<f10>" 'save-buffer)"#,
+    );
+    let up = common::EdwindUp::start_with_init(Some(&init));
     let c = common::client(&dir);
     let note = format!("{}/a.md", up.notes);
     let args = ["--title", "notes-scratch", "--socket", &up.socket, &note];
@@ -422,16 +443,18 @@ fn edwinclient_c_is_a_frame_of_edwind_in_a_window() {
         return;
     };
     assert_eq!(d.prop(&e.win, "WM_CLASS"), WM_CLASS);
-    e.typed("Go").key("ctrl+0").typed("typed in the window").key("Escape");
-    e.typed(":w").key("Return");
+    e.key("ctrl+0");
+    wait_for("the attached frame to enter Insert through its custom binding", || ready.is_file());
+    e.typed("typed in the window").key("Escape").key("F10");
     wait_for("the saved shared note", || {
-        std::fs::read_to_string(&note).is_ok_and(|s| s.contains("custom zoom key typed in the window"))
+        std::fs::read_to_string(&note)
+            .is_ok_and(|s| s == "# Shared page\ncustom zoom key typed in the window\n")
     });
     assert_eq!(
         d.prop(&e.win, "_NET_WM_NAME"),
         r#"_NET_WM_NAME(UTF8_STRING) = "notes-scratch""#
     );
-    e.typed(":q").key("Return");
+    e.close_button();
     assert_eq!(e.exit(), 0, "{}", e.stderr());
     assert_eq!(
         up.finish(),
@@ -767,14 +790,21 @@ fn the_window_is_edwin_and_title_names_it_for_good() {
         d.prop(&e.win, "_NET_WM_NAME"),
         r#"_NET_WM_NAME(UTF8_STRING) = "a.txt - Edwin""#
     );
-    e.typed(":q").key("Return");
+    e.close_button();
     assert_eq!(e.exit(), 0, "{}", e.stderr());
     let init = dir.join("config/edwin");
     std::fs::create_dir_all(&init).unwrap();
     std::fs::write(init.join("init.scm"), r#"
       (define-command (title-checkpoint)
+        (goto-char (point-min))
+        (end-of-line)
+        (insert "two")
         (write-region (point-min) (point-max) "title-checkpoint"))
+      (define-command (title-save-and-quit)
+        (save-buffer)
+        (kill-emacs))
       (global-set-key "<f8>" 'title-checkpoint)
+      (global-set-key "<f10>" 'title-save-and-quit)
     "#).unwrap();
     let checkpoint = dir.join("title-checkpoint");
     let presents = dir.join("title-presents");
@@ -792,7 +822,7 @@ fn the_window_is_edwin_and_title_names_it_for_good() {
         };
         assert_eq!(d.prop(&e.win, "WM_CLASS"), WM_CLASS, "{flag:?}");
         // The frame draws, which without --title names the window after the buffer, and the title stays.
-        e.typed("ggAtwo").key("Escape").key("F8");
+        e.key("F8");
         wait_for("the editor checkpoint", || checkpoint.is_file());
         assert_eq!(read(&checkpoint), format!("one{}\n", "two".repeat(i + 1)), "{}", e.stderr());
         let presented = || std::fs::read_to_string(&presents).unwrap_or_default().lines().count();
@@ -808,7 +838,7 @@ fn the_window_is_edwin_and_title_names_it_for_good() {
         ] {
             assert_eq!(d.prop(&e.win, prop), value, "{flag:?}");
         }
-        e.typed(":wq").key("Return");
+        e.key("F10");
         assert_eq!(e.exit(), 0, "{}", e.stderr());
     }
     assert_eq!(read(dir.join("a.txt")), "onetwotwo\n");
