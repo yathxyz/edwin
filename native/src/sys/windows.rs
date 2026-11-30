@@ -69,10 +69,10 @@ pub fn user_socket() -> Option<OsString> {
 
 pub fn no_daemon(tried: &[OsString]) -> String {
     if tried.is_empty() {
-        "no edwind to attach to: give --socket PIPE or set EDWIN_SOCKET".into()
+        "no edwind to attach to: start edwind separately and give --socket PIPE or set EDWIN_SOCKET. Use `edwin` to edit without a daemon".into()
     } else {
         format!(
-            "no edwind answers at {}; start edwind separately",
+            "no edwind answers at {}; start edwind separately. Use `edwin` to edit without a daemon",
             tried.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join(" or ")
         )
     }

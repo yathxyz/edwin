@@ -1,0 +1,135 @@
+use super::{Pty, read, workdir};
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_babel_runs_explicit_local_blocks_and_tangles() {
+    let d = workdir("standalone-babel");
+    let sub = d.join("sub");
+    std::fs::create_dir_all(sub.join("work")).unwrap();
+    let note = sub.join("blocks.md");
+    let text = r#"# Local blocks
+
+```scheme {#seed}
+(define fixture-number 40)
+```
+
+```scheme {#answer in=n=2 tangle=out/answer.scm}
+(+ fixture-number n)
+```
+
+```sh {#demo dir=work in=n=7}
+[ "${PWD##*/}" = work ] || exit 9
+printf 'local-%s\n' "$n"
+printf 'fixture-stderr\n' >&2
+printf ran > launched
+```
+
+```sh {#disabled eval=no}
+printf bad > disallowed
+```
+
+```sh {#failed}
+printf 'fixture failure\n'
+exit 2
+```
+
+```scheme {#after-failure}
+99
+```
+"#;
+    std::fs::write(&note, text).unwrap();
+    let mut t = Pty::spawn(&d, &["sub/blocks.md"], &[]);
+    t.ready();
+    assert_eq!(read(&note), text);
+    assert!(!sub.join("work/launched").exists(), "opening never runs a block");
+
+    t.keys_until("\x1bxbabel-execute-buffer\r", b"Run all runnable source blocks");
+    t.keys_until("n", b"Babel execution cancelled");
+    assert!(!sub.join("work/launched").exists(), "declining never runs a block");
+
+    t.keys_until("\x1bxbabel-execute-buffer\r", b"Run all runnable source blocks");
+    t.keys_until("y", b"Stopped at failed");
+    assert_eq!(read(sub.join("work/launched")), "ran");
+    assert!(!sub.join("disallowed").exists());
+
+    t.keys_until("\x1bxbabel-tangle\r", b"Tangle into");
+    t.keys_until("n", b"Babel tangle cancelled");
+    assert!(!sub.join("out").exists());
+    t.keys_until("\x1bxbabel-tangle\r", b"Tangle into");
+    t.keys_until("y", b"Tangled");
+    assert_eq!(read(sub.join("out/answer.scm")), "(+ fixture-number n)\n");
+
+    t.keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    let saved = read(&note);
+    assert!(saved.contains("```result {of=answer}\n42\n```"), "{saved}");
+    assert!(saved.contains("```result {of=demo}\nlocal-7\nfixture-stderr\n```"), "{saved}");
+    assert!(saved.contains("```result {of=failed error}\nfixture failure\n[exit 2]\n```"), "{saved}");
+    assert!(!saved.contains("of=disabled"), "{saved}");
+    assert!(!saved.contains("of=after-failure"), "{saved}");
+}
+
+#[test]
+fn standalone_babel_org_keys_remove_results_and_reset_note_environment() {
+    let d = workdir("standalone-babel-org");
+    let note = d.join("fixture.org");
+    let text = "#+name: example\n#+begin_src scheme\n(list 1 2 3)\n#+end_src\n";
+    std::fs::write(&note, text).unwrap();
+    let mut t = Pty::spawn(&d, &["+3", "fixture.org"], &[]);
+    t.ready();
+    t.keys_until("\x03\x03", b"Run example");
+    t.keys_until("y", b"example: (1 2 3)");
+    t.keys(":w\r");
+    t.wait_until("a saved Org result", |_| {
+        read(&note).contains("#+RESULTS: example\n: (1 2 3)\n").then_some(())
+    });
+    t.keys_until("\x1bxbabel-reset-environment\r", b"is empty now");
+    t.keys("\x1bxbabel-remove-result\r:wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(&note), text);
+}
+
+#[test]
+fn standalone_daemon_process_and_image_commands_explain_their_gate() {
+    let d = workdir("standalone-daemon-gates");
+    let mut t = Pty::spawn(&d, &[], &[]);
+    t.ready().resize(128, 28);
+    t.keys_until("\x1bxlist-processes\r", b"shared process registry belongs to edwind");
+    t.keys_until("\x1bximage-restart\r", b"daemon lifecycle belong to edwind");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_babel_run_cancels_a_waiting_shell_block_without_storing_a_result() {
+    let d = workdir("standalone-babel-quit");
+    let note = d.join("fixture.md");
+    let text = "```sh {#sleeper}\nprintf started > started\nsleep 30\nprintf reached > after-sleep\n```\n";
+    std::fs::write(&note, text).unwrap();
+    let mut t = Pty::spawn(&d, &["fixture.md"], &[]);
+    t.ready();
+    t.keys_until("\x1b:(babel-run \"fixture.md\" \"sleeper\")\r", b"Run sleeper");
+    t.keys("y");
+    t.wait_until("local child startup", |_| d.join("started").exists().then_some(()));
+    t.keys_until("\x07", b"Quit");
+    t.keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(&note), text);
+    assert!(!d.join("after-sleep").exists());
+}
+
+#[test]
+fn standalone_babel_tangle_refuses_an_alias_of_its_input() {
+    let d = workdir("standalone-babel-self");
+    let note = d.join("fixture.md");
+    let text = "```scheme {tangle=alias.md}\n42\n```\n";
+    std::fs::write(&note, text).unwrap();
+    std::os::unix::fs::symlink("fixture.md", d.join("alias.md")).unwrap();
+    let mut t = Pty::spawn(&d, &["fixture.md"], &[]);
+    t.ready().resize(128, 28);
+    t.keys_until("\x1bxbabel-tangle\r", b"a note cannot tangle onto itself");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(&note), text);
+}

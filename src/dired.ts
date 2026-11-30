@@ -69,7 +69,9 @@ const shown = globalThis.Stack.displayPath;
 /* ---------- the backends ---------- */
 async function rpc(cmd: string, a: Record<string, unknown>): Promise<unknown> {
   const r = await Ed.sync.call({ cmd, args: [a] });
-  if (r.error) signal('user-error', r.error.condition === 'offline' ? 'Not connected to edwind' : r.error.report || r.error.condition);
+  if (r.error) signal('user-error', r.error.condition === 'offline'
+    ? 'This directory is served by edwind. Start it with `edwin --daemon` if needed, then reconnect.'
+    : r.error.report || r.error.condition);
   return r.value;
 }
 const SERVED: DiredFs = {

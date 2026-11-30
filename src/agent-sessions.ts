@@ -24,11 +24,23 @@ function onChange(b: EdBuffer, fn: (value: EdAgentSessionState) => void): () => 
   try { fn(current); } catch (e) { list.delete(fn); throw e; }
   return () => { list!.delete(fn); };
 }
+function requireConnection() {
+  if (!Ed.sync?.started)
+    return signal('user-error', 'Agent sessions need edwind to own the configured hub connection and session registry. Start edwind with `edwin --daemon`, then connect with `edwinclient`.');
+  if (Ed.sync.state !== 'online') return signal('user-error', 'Agent sessions need the edwind connection; reconnect to continue.');
+}
 async function rpc(cmd: string, args: unknown[] = []): Promise<unknown> {
   if (Object.hasOwn(presentationCommands, cmd)) return L.call(cmd, args as SchemeValue[]);
-  if (!Ed.sync?.started) return signal('user-error', 'No agent hub here: this Edwin is not attached to edwind');
+  requireConnection();
   const r = await Ed.sync.call({ cmd, args });
-  if (r.error) return signal('user-error', r.error.report || r.error.condition);
+  if (r.error) {
+    if (!steer && cmd === 'agent-prompt-send' && r.error.condition === 'bad_request')
+      return signal('user-error', 'This edwind’s agent hub is read-only; prompt delivery needs steering enabled by the daemon administrator.');
+    if ((cmd.startsWith('agent-prompt-') || cmd === 'agent-session-recall')
+      && r.error.condition === 'bad_request' && r.error.report?.startsWith('unknown server command'))
+      return signal('user-error', 'This edwind does not expose that prompt operation. Check its version and whether the agent draft store opened at startup.');
+    return signal('user-error', r.error.report || r.error.condition);
+  }
   return r.value;
 }
 async function show(id: string): Promise<EdBuffer> {
@@ -61,7 +73,10 @@ async function refresh() {
 }
 Ed.agentSessions = { rpc, show, open, selected, identity, refresh, state, onChange };
 CMD('agent-sessions', '', '', 'List hub-run and reported agent sessions, waiting first.', async () => { await show(await rpc('agent-sessions') as string); return false; });
-CMD('agent-session-open', async () => [await Ed.readMini('Session: ', '', null)], 'SID', 'Show the session journal in its stable shared buffer.', async ([sid]: SchemeValue[]) => {
+CMD('agent-session-open', async () => {
+  requireConnection();
+  return [await Ed.readMini('Session: ', '', null)];
+}, 'SID', 'Show the session journal in its stable shared buffer.', async ([sid]: SchemeValue[]) => {
   const r = row(); await open(typeof sid === 'string' && sid ? sid : r?.sid || r?.observedId || selected()); return false;
 });
 CMD('agent-session-open-row', '', '', 'Open the session incarnation on this list row.', async () => { const r = row(); if (!r) signal('user-error', 'No session on this line'); await open((r!.sid || r!.observedId)!, r!.epoch); return false; });
@@ -78,9 +93,11 @@ CMD('agent-sessions-toggle-exited-row', '', '', 'Toggle exited sessions on the l
 if (steer) {
 CMD('agent-session-start', '', '', 'Start an agent on a configured host, in a directory.', async () => {
   const info = await rpc('agent-session-info') as { host: string; agents: { name: string }[]; hosts: { name: string; agents: { name: string }[] }[] };
-  const hosts = [info.host, ...(info.hosts || []).map(h => h.name)];
-  const host = await Ed.readMini('Host: ', info.host, () => hosts, { require: true });
-  const agents = host === info.host ? info.agents : info.hosts.find(h => h.name === host)?.agents || [];
+  const offered = [{ name: info.host, agents: info.agents }, ...(info.hosts || [])].filter(h => h.agents?.length);
+  if (!offered.length) return signal('user-error', 'The configured agent hub offers no agents on any host');
+  const hosts = offered.map(h => h.name);
+  const host = await Ed.readMini('Host: ', hosts[0], () => hosts, { require: true });
+  const agents = offered.find(h => h.name === host)!.agents;
   const agent = await Ed.readMini('Agent: ', '', () => agents.map(a => a.name), { require: true });
   const cwd = await Ed.readMini('Agent directory (on ' + host + '): ', '', null);
   await show(await rpc('agent-session-start', [{ agent, host, cwd }]) as string); return false;

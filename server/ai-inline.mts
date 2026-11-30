@@ -84,7 +84,7 @@ export function installAiInline(server: Server, { D, start, complete, collect, r
       if (active.get(anchor.client) !== ghost) return false;
       if (!controller) {
         if (reason === 'automatic') { clear(ghost); return false; }
-        throw error('Set ai-inline-controller in edwind (see docs/ai-completion.md)');
+        throw error('Inline completion has no model controller. Set `ai-inline-controller` in edwind’s init.scm with a registered llama-infill backend (see docs/ai-completion.md).');
       }
       if (!L.absent(instruction)) throw error('llama-infill does not accept a one-off instruction');
       for (const hook of L.hookFns(SUPPRESS)) {

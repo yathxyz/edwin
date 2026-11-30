@@ -490,6 +490,8 @@ export class Server {
         if (fn) return fn(client, args, ctx, buf);
         /* A Scheme command declared (:where 'server) runs on a command thread (R4.27). */
         if (this.threads && this.threads.isServerCommand(cmd)) return this.threads.runCommand(client, cmd, args, ctx, buf);
+        if (this.L.isCommand(this.L.intern(cmd)))
+          throw new ProtoError('bad_request', `${JSON.stringify(cmd)} is a frame command; run it from M-x in Edwin, not as a server command`);
         throw new ProtoError('bad_request', `unknown server command ${JSON.stringify(cmd)}`);
       }
     }

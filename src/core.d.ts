@@ -1926,6 +1926,7 @@ interface EdSchemeResult {
 interface EdSchemeLocation { file: string | null; line: number; col?: number; end?: number }
 interface EdSchemeDevelopment {
   evaluate(req: EdSchemeRequest): boolean;
+  callLocally(proc: SchemeProcedure, args: SchemeValue[]): Promise<SchemeValue>;
   interrupt(): boolean;
   send?: (req: Pick<EdSchemeRequest, 'text' | 'buf' | 'start'>) => void;
   remoteEvaluate?: (req: EdSchemeRequest) => boolean;

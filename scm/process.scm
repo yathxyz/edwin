@@ -1,8 +1,7 @@
-;;; process.scm --- Scheme side of processes through the hub (spec §4.8: R4.43, R4.44)  -*- scheme -*-
+;;; process.scm --- one-shot shell calls and the shared hub process registry  -*- scheme -*-
 ;;
-;; Loaded by server/process.mts into the server image only. The primitives (make-process,
-;; process-send-string, kill-process, %call-process, ...) are server-only (R4.49); this file adds the
-;; Emacs-shaped conveniences over them and the list-processes command.
+;; edwind uses a card-less hub PTY (R4.44) for one-shot calls. Standalone desktop Edwin uses native
+;; pipes instead. The shared process registry and its process objects belong to edwind (R4.43).
 
 (define (%process-opt opts key . default)
   "The value after keyword KEY in the keyword list OPTS, or DEFAULT (#f)."
@@ -18,12 +17,18 @@
           ((memq (car o) keys) (loop (cddr o) acc))
           (else (loop (cddr o) (cons (cadr o) (cons (car o) acc)))))))
 
+(define (%call-process-on-host command opts)
+  (let ((args (%process-opts-without opts ':buffer ':display)))
+    (if (bound? '%local-call-process)
+        (apply %local-call-process command args)
+        (apply %call-process command args))))
+
 (define (call-process command . opts)
-  "Run COMMAND (a string in the shell's syntax) to completion in a card-less hub PTY and return its exit
-status (R4.44). Options: :shell :cwd :env :size :timeout, and :buffer (a buffer, a name or #t for the
-current buffer) to insert the output, with ANSI sequences stripped, at point. stdout and stderr are merged:
-the child sees a terminal."
-  (let* ((r (apply %call-process command (%process-opts-without opts ':buffer ':display)))
+  "Run COMMAND (a shell string) to completion and return its exit status. Options: :shell :cwd :env :timeout
+and :buffer (a buffer, name or #t for the current buffer) to insert output at point. stdout and stderr are
+merged, with ANSI sequences stripped. In edwind the child sees a hub PTY and also accepts :size; standalone
+desktop Edwin uses local pipes."
+  (let* ((r (%call-process-on-host command opts))
          (buf (%process-opt opts ':buffer)))
     (cond ((eq? buf #t) (insert (cdr r)))
           ((bufferp buf) (with-current-buffer buf (insert (cdr r))))
@@ -32,12 +37,12 @@ the child sees a terminal."
 
 (define (call-process-to-string command . opts)
   "Run COMMAND as call-process does; two values: the exit status and the output."
-  (let ((r (apply %call-process command (%process-opts-without opts ':buffer ':display))))
+  (let ((r (%call-process-on-host command opts)))
     (values (car r) (cdr r))))
 
 (define (shell-command-to-string command . opts)
-  "The output of COMMAND run to completion through the hub, ANSI sequences stripped (R4.44)."
-  (cdr (apply %call-process command (%process-opts-without opts ':buffer ':display))))
+  "The output of COMMAND run to completion as in call-process."
+  (cdr (%call-process-on-host command opts)))
 
 (define (%shell-quote-argument s)
   "S quoted for a POSIX shell."

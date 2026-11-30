@@ -87,6 +87,10 @@ else if (command === 'agenda') {
 }
 else if (command === 'task' && sub === 'add') {
   const n = task(`created-task-${nodes.length}`, nodes.length + 1, positional[0], { state: option('state') || 'todo' });
+  if (option('body-file') === '-') {
+    n.body = readFileSync(0, 'utf8');
+    writeFileSync(`${n.id}.stdin`, n.body);
+  }
   n.tags = many('tag'); nodes.push(n); save(n, n.title === 'Unconfirmed task');
 } else if (command === 'task' && sub === 'set') {
   const n = byId(positional[0]);

@@ -268,8 +268,17 @@ fn attach(a: &Args) -> Result<(OsString, u32), String> {
             .map(|id| (p.to_owned(), id))
             .map_err(|e| format!("cannot attach to edwind at {}: {e}", p.to_string_lossy()))
     };
+    let named_failure = |p: &OsStr, reason: String| {
+        if sys::ssh_spec(p).is_some() {
+            format!("{reason}; start edwind on the remote host and check its socket path")
+        } else if cfg!(windows) {
+            format!("{reason}; start edwind separately and check --socket or EDWIN_SOCKET")
+        } else {
+            format!("{reason}; start edwind with `edwin --daemon` and check --socket or EDWIN_SOCKET")
+        }
+    };
     if let Some(p) = &a.named {
-        return open(p);
+        return open(p).map_err(|e| named_failure(p, e));
     }
     let env = std::env::var_os("EDWIN_SOCKET").filter(|s| !s.is_empty());
     let mut tried: Vec<OsString> = Vec::new();
@@ -281,7 +290,7 @@ fn attach(a: &Args) -> Result<(OsString, u32), String> {
             Ok(c) => return Ok(c),
             // A remote edwind in $EDWIN_SOCKET is the one asked for: why it did not answer (ssh's reason) is the
             // answer, rather than a frame of another edwind, or one -a starts here.
-            Err(e) if sys::ssh_spec(&p).is_some() => return Err(e),
+            Err(e) if sys::ssh_spec(&p).is_some() => return Err(named_failure(&p, e)),
             Err(_) => tried.push(p),
         }
     }

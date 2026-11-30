@@ -1,19 +1,17 @@
 ;;; babel.scm --- the block engine of notes (hypernotes H1, docs/HYPERNOTES.md; spec R10.8, R14.15)  -*- scheme -*-
 ;;
 ;; One engine for both syntaxes of a note: Org's #+begin_src LANG :k v with #+name: and #+RESULTS:, and
-;; markdown's ```LANG {#id k=v} with ```result {of=id}. The reader and the result writer are primitives of
-;; server/babel.mts (%babel-*); this file holds the engine: the executors, the note environments, where
-;; a result goes, the commands and their keys. markdown.scm requires it, so it loads in every runtime: frames
-;; need the commands to know that they run in edwind.
+;; markdown's ```LANG {#id k=v} with ```result {of=id}. src/babel-core.ts supplies the reader and result
+;; writer; this file holds the executors, note environments, commands and keys.
 ;;
-;; A block runs only on an explicit command (C-c C-c, babel-execute-buffer, or babel-run from wb eval or an
-;; agent), never on open, save or export (R14.15). The commands are declared (:where 'server),
-;; so a frame sends them to edwind (§4.6), and shell blocks run in a card-less hub PTY (R4.44).
+;; A block runs only on an explicit command or Scheme call, never on open, save or export (R14.15).
+;; Attached frames keep sending commands to edwind, where shell blocks run in a card-less hub PTY.
+;; Standalone desktop Edwin confirms before running note code locally and uses native pipes for shell blocks.
 ;;
 ;; Note environments (decision 4 of HYPERNOTES.md, the R4.15 amendment): the forms of a scheme block are
 ;; evaluated with eval in the note's environment, a child of the global one. They are not the top-level forms
-;; of a call, so they never enter the image log and never reach frames. An environment lasts until edwind
-;; restarts; babel-execute-buffer runs the note from fresh environments.
+;; of a call, so they never enter the image log or reach frames. An environment lasts until its Edwin
+;; process exits; babel-execute-buffer runs the note from fresh environments.
 
 ;;;; Blocks
 
@@ -36,8 +34,8 @@
     (if (or (derived-mode-p 'org-mode) (and f (string-suffix? ".org" f))) 'org 'markdown)))
 
 (define (babel--check)
-  (unless (and (bound? '%babel-blocks) (bound? '%image-server?) (%image-server?))
-    (user-error "Blocks run in edwind; this Edwin has no server")))
+  (unless (or (bound? '%babel-localize) (and (bound? '%image-server?) (%image-server?)))
+    (user-error "Blocks run in edwind; this Edwin has no server. Use standalone desktop Edwin, or start edwind with edwin --daemon and attach with edwinclient.")))
 
 (define (babel-blocks)
   "The blocks of the current buffer, in order, as alists: kind (src, data or table), lang, id, begin, end,
@@ -188,13 +186,15 @@ results=output."
 
 (define (babel-block-directory blk)
   "The directory a shell block runs in: its dir= (:dir) relative to the note, else the note's directory."
-  (let ((dir (and (buffer-file-name) (babel--directory-of (buffer-file-name))))
-        (d (babel-block-attr blk "dir")))
-    (if (string? d) (babel--expand-path d dir) dir)))
+  (let ((d (babel-block-attr blk "dir")))
+    (if (bound? '%babel-local-directory)
+        (%babel-local-directory (and (string? d) d))
+        (let ((dir (and (buffer-file-name) (babel--directory-of (buffer-file-name)))))
+          (if (string? d) (babel--expand-path d dir) dir)))))
 
 (define (babel-execute-shell code blk bindings env)
-  "Run CODE to completion in a card-less hub PTY, in the note's directory, with BINDINGS as shell variables:
-its output (stdout and stderr merged); a status other than 0 makes it a failed result."
+  "Run CODE in the note's directory with BINDINGS as shell variables. Return its merged stdout and stderr
+as a result; a status other than 0 makes it a failed result."
   (let* ((lang (babel--get blk 'lang))
          (vars (apply string-append
                       (map (lambda (b)
@@ -204,7 +204,7 @@ its output (stdout and stderr merged); a status other than 0 makes it a failed r
                            bindings)))
          (dir (babel-block-directory blk))
          (opts (append (if (member lang '("bash" "zsh")) (list ':shell lang) '())
-                       (if (and dir (string-prefix? "/" dir)) (list ':cwd dir) '()))))
+                       (if (and dir (or (bound? '%babel-local-directory) (string-prefix? "/" dir))) (list ':cwd dir) '()))))
     (call-with-values (lambda () (apply call-process-to-string (string-append vars code) opts))
       (lambda (status out)
         (if (eqv? status 0)
@@ -272,9 +272,17 @@ its output (stdout and stderr merged); a status other than 0 makes it a failed r
 
 ;;;; Running
 
+(define (babel--approve scope)
+  (or (not (bound? '%babel-local-confirm))
+      (%babel-local-confirm scope)
+      (begin (message "Babel execution cancelled") #f)))
+
 (define (babel-execute-block blk)
   "Run BLK, a block of the current buffer as babel-blocks returns it, and store its result under it. #t
 when it ran without a condition, #f when its result is a failure."
+  (babel--execute-block blk #t))
+
+(define (babel--execute-block blk ask?)
   (babel--check)
   (let ((exec (babel--executor blk)))
     (unless (eq? (babel--get blk 'kind) 'src)
@@ -284,35 +292,35 @@ when it ran without a condition, #f when its result is a failure."
     (when (member (babel-block-attr blk "eval") '("no" "never"))
       (user-error "~a says eval=no" (babel--name blk)))
     (when (babel--get blk 'code-error) (user-error "~a" (babel--get blk 'code-error)))
-    (let* ((marker (copy-marker (babel--get blk 'begin) #t))
-           (silent (member "silent" (babel--attr-words blk "results")))
-           (outcome (guard (c ((and (condition? c) (eq? (error-kind c) 'cannot-block))
-                               ;; Called where it cannot wait (a plain call on the server, not a command): an
-                               ;; error for the caller, not a result for the note.
-                               (set-marker marker #f)
-                               (raise c))
-                              (#t (cons 'error (babel--condition-text c))))
-                      (let ((bindings (babel--bindings blk (babel-blocks)))
-                            (env (babel-environment (babel-environment-name blk))))
-                        ;; The block may take a while: let the edits that wait for this buffer in (R4.41).
-                        ;; The marker and the block's id find it again afterwards.
-                        (thread-yield)
-                        (exec (babel--get blk 'code) blk bindings env))))
-           (error? (eq? (car outcome) 'error))
-           (payload (babel--payload outcome)))
-      (unless silent
-        (let ((now (babel--block-at (babel-blocks) (marker-position marker) blk)))
-          (set-marker marker #f)
-          (unless now (user-error "~a was removed while it ran" (babel--name blk)))
-          (babel--store now payload error?)))
-      (set-marker marker #f)
-      (message (if error? "~a failed: ~a" "~a: ~a") (babel--name blk)
-               (let ((s (if (string? payload) payload (if payload "a table" "no result"))))
-                 (car (string-split s #\newline))))
-      (not error?))))
+    (and (or (not ask?) (babel--approve (babel--name blk)))
+         (let ((silent (member "silent" (babel--attr-words blk "results"))))
+           (when (bound? '%babel-local-prepare) (%babel-local-prepare (and silent #t)))
+           (let ((marker (copy-marker (babel--get blk 'begin) #t)))
+             (dynamic-wind
+                 (lambda () #f)
+                 (lambda ()
+                   (let* ((outcome
+                           (guard (c ((and (condition? c) (eq? (error-kind c) 'cannot-block)) (raise c))
+                                     (#t (cons 'error (babel--condition-text c))))
+                             (let ((bindings (babel--bindings blk (babel-blocks)))
+                                   (env (babel-environment (babel-environment-name blk))))
+                               ;; On edwind, let waiting edits in (R4.41); the marker and id find the block after.
+                               (unless (bound? '%babel-localize) (thread-yield))
+                               (exec (babel--get blk 'code) blk bindings env))))
+                          (error? (eq? (car outcome) 'error))
+                          (payload (babel--payload outcome)))
+                     (unless silent
+                       (let ((now (babel--block-at (babel-blocks) (marker-position marker) blk)))
+                         (unless now (user-error "~a was removed while it ran" (babel--name blk)))
+                         (babel--store now payload error?)))
+                     (message (if error? "~a failed: ~a" "~a: ~a") (babel--name blk)
+                              (let ((s (if (string? payload) payload (if payload "a table" "no result"))))
+                                (car (string-split s #\newline))))
+                     (not error?)))
+                 (lambda () (set-marker marker #f))))))))
 
 (define-command (babel-execute-src-block)
-  "Run the source block at point in edwind and store its result under it (C-c C-c)."
+  "Run the source block at point and store its result under it (C-c C-c)."
   (interactive) (:where 'server)
   (let ((blk (babel-block-at-point)))
     (unless blk (user-error "No source block at point"))
@@ -322,19 +330,23 @@ when it ran without a condition, #f when its result is a failure."
   "Run every source block of the note in order from fresh note environments, storing each result; stop at
 the first that fails (C-c C-v b)."
   (interactive) (:where 'server)
-  (let* ((runnable (filter babel--runnable? (babel-blocks)))
-         (marks (map (lambda (b) (cons (copy-marker (babel--get b 'begin) #t) b)) runnable)))
-    (for-each (lambda (b) (babel-forget-environment (babel-environment-name b))) runnable)
-    (let loop ((ms marks) (n 0))
-      (if (null? ms)
-          (begin (message "Ran ~a block~a" n (if (= n 1) "" "s")) n)
-          (let ((b (babel--block-at (babel-blocks) (marker-position (caar ms)) (cdar ms))))
-            (set-marker (caar ms) #f)
-            (cond ((not b) (loop (cdr ms) n))
-                  ((babel-execute-block b) (loop (cdr ms) (+ n 1)))
-                  (else (for-each (lambda (m) (set-marker (car m) #f)) (cdr ms))
-                        (message "Stopped at ~a: it failed (~a ran before it)" (babel--name b) n)
-                        n)))))))
+  (let ((runnable (filter babel--runnable? (babel-blocks))))
+    (if (and (pair? runnable) (not (babel--approve "all runnable source blocks")))
+        0
+        (let ((marks (map (lambda (b) (cons (copy-marker (babel--get b 'begin) #t) b)) runnable)))
+          (dynamic-wind
+              (lambda () #f)
+              (lambda ()
+                (for-each (lambda (b) (babel-forget-environment (babel-environment-name b))) runnable)
+                (let loop ((ms marks) (n 0))
+                  (if (null? ms)
+                      (begin (message "Ran ~a block~a" n (if (= n 1) "" "s")) n)
+                      (let ((b (babel--block-at (babel-blocks) (marker-position (caar ms)) (cdar ms))))
+                        (cond ((not b) (loop (cdr ms) n))
+                              ((babel--execute-block b #f) (loop (cdr ms) (+ n 1)))
+                              (else (message "Stopped at ~a: it failed (~a ran before it)" (babel--name b) n)
+                                    n))))))
+              (lambda () (for-each (lambda (m) (set-marker (car m) #f)) marks)))))))
 
 (define-command (babel-remove-result)
   "Remove the stored result of the block at point (C-c C-v k)."
@@ -368,12 +380,12 @@ the first that fails (C-c C-v b)."
   (let* ((file (or (buffer-file-name) (user-error "This buffer visits no file to tangle relative to")))
          (dir (babel--directory-of file))
          (ids (%babel-tangle (buffer-string) (babel-syntax) (babel--base-name file) dir file)))
-    (message "Tangled ~a" (string-join ids ", "))
+    (if ids (message "Tangled ~a" (string-join ids ", ")) (message "Babel tangle cancelled"))
     ids))
 
 (define (babel-run file . id)
-  "Run the note FILE (a notes-relative, ~/ or absolute path) for wb eval or an agent: every block, or only
-the block named ID. The results land in the note as C-c C-c leaves them."
+  "Run the note FILE (a local path in standalone Edwin, or a daemon note path in edwind): every block, or
+only the block named ID. The results land in the note as C-c C-c leaves them."
   (babel--check)
   (with-current-buffer (%babel-note-buffer file)
     (if (and (pair? id) (car id))
@@ -381,6 +393,11 @@ the block named ID. The results land in the note as C-c C-c leaves them."
           (unless b (user-error "~a has no block named ~a" file (car id)))
           (babel-execute-block b))
         (babel-execute-buffer))))
+
+(when (bound? '%babel-localize)
+  (require 'process)
+  (for-each %babel-localize '(babel-execute-src-block babel-execute-buffer babel-tangle babel-run))
+  (for-each (lambda (c) (set-command-where! c 'frame)) '(babel-remove-result babel-reset-environment)))
 
 ;;;; Keys
 

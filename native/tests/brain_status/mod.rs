@@ -1,5 +1,6 @@
 use super::{read, workdir, Pty};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 fn setup(name: &str) -> PathBuf {
@@ -89,11 +90,26 @@ fn argv(dir: &Path, expected: &str) {
     assert!(calls.lines().any(|line| line == expected), "missing {expected} in\n{calls}");
 }
 
+// Use the default program name here, not the explicit argv in the dashboard fixture.
+fn brain_path(dir: &Path) -> std::ffi::OsString {
+    let init = dir.join("config/edwin/init.scm");
+    fs::write(&init, read(&init) + "\n(set! brain-program \"brain\")\n").unwrap();
+    let program = dir.join("brain");
+    fs::write(&program, "#!/bin/sh\nexec node ./brain.mjs \"$@\"\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::join_paths(
+        std::iter::once(dir.to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+    )
+    .unwrap()
+}
+
 #[test]
 fn palette_and_start_screen_share_brain_with_the_dashboard() {
     let dir = setup("brain-surfaces");
     fs::write(dir.join("seed-today"), "").unwrap();
-    let mut t = Pty::spawn(&dir, &["-nw"], &[]);
+    let path = brain_path(&dir);
+    let mut t = Pty::spawn(&dir, &["-nw"], &[("PATH", path.to_str().unwrap())]);
     t.ready().resize(118, 32);
     t.wait_for(0, b"Today's Brain agenda");
     t.wait_for(0, b"A task for today");
@@ -104,6 +120,35 @@ fn palette_and_start_screen_share_brain_with_the_dashboard() {
     action(&mut t, "\x07", b"Quit");
     action(&mut t, "  c:brain-status\r", b"Fixture User");
     t.wait_for(0, b"Overdue agenda task");
+}
+
+#[test]
+fn standalone_capture_and_minibuffer_add_use_brain_on_path() {
+    let dir = setup("brain-capture");
+    let path = brain_path(&dir);
+    fs::write(dir.join("input.md"), "Selected capture body").unwrap();
+    let mut t = Pty::spawn(&dir, &["-nw", "input.md"], &[("PATH", path.to_str().unwrap())]);
+    t.ready().resize(118, 32);
+    action(&mut t, "v$ o", b"C-c C-c adds the task");
+    action(&mut t, "Captured from standalone\x03\x03", b"task:10 added");
+    assert_eq!(read(dir.join("created-task-9.stdin")), "Selected capture body");
+    argv(&dir, r#"["--json","task","add","--state=todo","--tag=default-tag","--body-file=-","--","Captured from standalone"]"#);
+
+    action(&mut t, "\x1bxbrain-task-add\r", b"Task: ");
+    action(&mut t, "Added from standalone\r", b"task:11 added");
+    argv(&dir, r#"["--json","task","add","--tag=default-tag","--","Added from standalone"]"#);
+
+    action(&mut t, " ma", b"Agenda: [a] agenda");
+    action(&mut t, "t", b"Captured from standalone");
+    t.wait_for(0, b"Added from standalone");
+    argv(&dir, r#"["--json","tasks","--state=open","--limit=200"]"#);
+    action(&mut t, " maa", b"Overdue agenda task");
+    assert!(read(dir.join("calls")).lines().any(|line| {
+        line.starts_with(r#"["--json","agenda","--from="#) && line.ends_with(r#""--days=7"]"#)
+    }));
+    action(&mut t, " nrf", b"Node: ");
+    action(&mut t, "recent note\r", b"Original note body");
+    argv(&dir, r#"["--json","search","--limit=50","--","recent note"]"#);
 }
 
 #[test]

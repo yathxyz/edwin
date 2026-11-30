@@ -111,7 +111,7 @@ export function installAiExternal(server: Server, api: ExternalApi) {
   function switchTo(session: SchemeValue, driver: SchemeValue) {
     sessions.assertOpen(session);
     const next = driver === false ? null : configs.get(driver);
-    if (next === undefined) throw error('Configure an ai-agent-client driver first');
+    if (next === undefined) throw error('Configure an `ai-agent-client` driver in edwind’s init.scm (see docs/ai-external.md)');
     const s = lane(session);
     if (s.selected !== next || s.remote) {
       for (const job of localJobs.get(session) ?? []) job.cancel();
@@ -137,11 +137,14 @@ export function installAiExternal(server: Server, api: ExternalApi) {
     try { return (yield new S.Block(Promise.race([promise, timesOut.promise]), why)) as T; }
     finally { clearTimeout(timer); }
   }
+  function requireProcessFrame(frame: EditorFrame | null | undefined): EditorFrame {
+    if (!frame || frame.closed || frame.client.caps.aiProcess !== true)
+      throw error('External AI requires a live attached desktop frame with local process support for reviewed ACP launches. Connect locally with `edwinclient`; browser and SSH frames cannot launch these processes.');
+    return frame;
+  }
   function assertOwner(job: ExternalJob): EditorFrame {
     job.check();
-    const owner = job.frame;
-    if (!owner || owner.closed || owner.client.caps.aiProcess !== true) throw error('External AI requires a live attached desktop frame');
-    return owner;
+    return requireProcessFrame(job.frame);
   }
   function* launch(job: ExternalJob, pipe: Pipe, preview = ''): Gen<void> {
     assertOwner(job);
@@ -367,11 +370,13 @@ export function installAiExternal(server: Server, api: ExternalApi) {
       };
       void job.promise.then(retire, retire);
     },
+    checkSubmit(session: SchemeValue) {
+      if (lanes.get(session)?.selected) requireProcessFrame(server.threads.current?.frame);
+    },
     submit(session: SchemeValue, text: string | false, typed = false) {
       const s = lanes.get(session), config = s?.selected;
       if (!config) return false;
-      const caller = server.threads.current?.frame;
-      if (!caller || caller.closed || caller.client.caps.aiProcess !== true) throw error('External AI requires a live attached desktop frame');
+      requireProcessFrame(server.threads.current?.frame);
       const exportData = text === false ? sessions.typedExport(session) : undefined;
       const message = api.message(exportData?.text ?? String(text), typed && !exportData), dest = api.chatDestination(session);
       const generation = s.generation;

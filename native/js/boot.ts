@@ -30,6 +30,11 @@ Ed.hooks.beforeUserInit = () => L.evalText(`(begin
   (global-set-key "C-x C-z" 'suspend-frame)
   (set! require-final-newline #t))`);
 if (!globalThis.EdBootAttach) {
+  N.load('babel-core');
+  N.load('native/babel');
+  // ai.ts is loaded above; its test-facing export object does not type individual members.
+  const installAiCommands = globalThis.EdAI.installStandaloneCommands as () => void;
+  installAiCommands();
   Ed.boot({ deferUserInit: true });
   for (const f of LATE) N.load(f);
 }

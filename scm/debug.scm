@@ -137,11 +137,15 @@
 (define-command (list-threads)
   "Show every thread of the server image in *Threads* (R4.37)."
   (interactive) (:where 'server)
+  (unless (bound? '%threads-text)
+    (edwind-required "list-threads" "the shared evaluator thread list belongs to edwind"))
   (%show-special "*Threads*" (%threads-text)))
 
 (define-command (list-clients)
   "Show every connected client in *Clients* (R4.50)."
   (interactive) (:where 'server)
+  (unless (bound? '%clients-text)
+    (edwind-required "list-clients" "the connected-client list belongs to edwind"))
   (%show-special "*Clients*" (%clients-text)))
 
 (define-command (apropos pattern)
