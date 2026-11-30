@@ -1,3 +1,5 @@
+/// <reference path="./display-decorations.d.ts" />
+/// <reference path="./widgets.d.ts" />
 /* Edwin's display seam (DT0): frames that are not page elements.
 
    A page frame (Ed.makeFrame(el, ...)) is drawn by editor-core.ts into the DOM, and the browser does the layout:
@@ -12,6 +14,7 @@
      lines    one entry per row, each a list of segments {x, w, text, f} that cover the row from column 0: text
               takes w cells from column x (a wide character takes two), f indexes faces
      images   optional native image placements {id, x, y, w, h} in cells, over reserved text rows
+     drawings optional Scheme picture placements {picture, x, y, w, h} in cells, over reserved text rows
      cursor   {x, y, shape: 'box' | 'bar' | 'hbar' | 'half' | 'hollow', color, fg} or null; the cursor is not
               painted into the cells, so a terminal can use its own cursor (and its shape) there
      ghosts   [{x, y}], the cursors of the windows that do not have the keyboard
@@ -34,29 +37,40 @@ type DispRGBA = [number, number, number, number];
 /* A face spec in palette tokens (the comment above FACES). */
 type DispFaceSpec = { fg?: string | string[]; bg?: string | string[]; a?: number; w?: number; i?: number; u?: number; s?: number; box?: number; hide?: number; glyph?: string; p?: number };
 /* A glyph with the cell classes drawWindow caches on it (with the row's base classes). */
-type DispGlyph = EdGlyph & { kd?: string; kc?: string };
+type DispGlyph = EdGlyph & { kd?: string; kc?: string; widget?: EdWidgetView; track?: number };
 /* The minibuffer's glyphs: a line break between its lines has no cur. */
 type DispEchoGlyph = Omit<EdGlyph, 'cur'> & { cur?: boolean };
-/* A text row: each cell's buffer position (-1: none, -p-2: preview at p) and the end of its text. */
-interface DispRow { y: number; pos: Int32Array; end: number; endX: number }
+/* A text row: each cell's buffer position (-1: none, -p-2: preview at p) and the end of its text.
+   Controls have a separate hit map; they are not text and cannot be selected or copied. */
+interface DispRow { y: number; pos: Int32Array; end: number; endX: number; widgets?: DispWidgetHit[] }
+interface DispWidgetHit { widget: EdWidgetView; from: number; to: number; track?: { x: number; i: number; w: number } }
 /* A window's rectangle and the buffer/view state its cell-to-position map was drawn from. */
 interface DispRect {
   win: EdWindow; x: number; y: number; w: number; h: number;
   b: EdBuffer; version: number; folds?: number; start: number; horizontal?: number;
+  restrictionStart?: number; restrictionEnd?: number;
   map: DispRow[]; scroll?: EdDisplayScroll;
 }
 interface DispDivider { x: number; y: number; h: number }
 interface DispImage { value: EdInlineImageView; w: number; h: number }
+interface DispPicture { picture: EdDrawingPicture; w: number; h: number }
 interface DispLaid {
   line: EdRenderedLine; gl: DispGlyph[]; rows: DispGlyph[][]; images?: DispImage[]; height: number;
+  drawing?: DispPicture;
   tone?: SideDiffTone; gap?: boolean; message?: string;
 }
 type DispPainter = (g: Grid, y: number) => void;
 interface DispEcho { rows: DispPainter[]; cursor: { x: number; row: number } | null }
 /* f._layout: what posAt reads. */
 interface DispTabHit { from: number; to: number; tab: EdTab }
-interface DispLayout { tab: EdTab; root: EdWindowNode; rects: DispRect[]; tabs: DispTabHit[]; echoY: number; cols: number; rows: number }
-type DispMouseEvent = Extract<EdDisplayEvent, { type: 'mouse' }>;
+interface DispLayout { tab: EdTab; root: EdWindowNode; rects: DispRect[]; tabs: DispTabHit[]; echoY: number; cols: number; rows: number; popup?: { x: number; y: number; w: number; h: number } }
+type DispMouseEvent = Extract<EdDisplayEvent, { type: 'mouse' }> & { cellX?: number; cancel?: boolean };
+type DispHit = EdDisplayHit | { area: 'widget'; window: EdWindow; rect: DispRect; control: DispWidgetHit };
+interface DispGesture {
+  rect: DispRect; tab: EdTab; root: EdWindowNode; widget: EdWidgetView; line: number;
+  x: number; y: number; cols: number; rows: number; ratio?: number;
+}
+const gestures = new WeakMap<EdFrame, DispGesture>();
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, host = Ed.host;
 const { truthy } = L;
 
@@ -164,6 +178,12 @@ const FACES: Record<string, DispFaceSpec> = {
   'git-section': { fg: 'fn', w: 700 }, 'git-dim': { fg: 'dim' }, 'git-branch': { fg: 'st', w: 600 }, 'git-remote': { fg: 'rb2', w: 600 },
   'git-hash': { fg: 'dim' }, 'git-hunk': { fg: 'dc', w: 600 }, 'git-added': { fg: 'rb2' }, 'git-removed': { fg: 'rb1' },
 };
+/* These faces belong only to the cell representation, not the page's stylesheets. */
+const CONTROL_FACES: Record<string, DispFaceSpec> = {
+  'inline-widget': { fg: 'fg', bg: 'ml-inactive', w: 600 },
+  'inline-widget-active': { fg: 'fg', bg: 'match', w: 600 },
+  'picture-note': { fg: 'dim', i: 1 },
+};
 const NAMED: Record<string, string> = { black: '#000000', white: '#ffffff', red: '#ff0000', green: '#008000', blue: '#0000ff', yellow: '#ffff00', cyan: '#00ffff', magenta: '#ff00ff',
   gray: '#808080', grey: '#808080', orange: '#ffa500', purple: '#800080', pink: '#ffc0cb', brown: '#a52a2a' };
 const hex2 = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
@@ -207,7 +227,7 @@ const toHex = (c: DispRGBA) => '#' + hex2(c[0]) + hex2(c[1]) + hex2(c[2]);
 function resolveFace(key: string, theme: DispTheme): EdFace {
   const cls = key.split(' ').filter(Boolean), layers: DispFaceSpec[] = [];
   for (const c of cls) {
-    const e = FACES[c];
+    const e = FACES[c] ?? CONTROL_FACES[c];
     if (e) layers.push(e);
     else if (c.startsWith('bg=')) layers.push({ bg: c.slice(3), p: 5 });
     else if (c.startsWith('tint=')) layers.push({ bg: c.slice(5), a: 0.3, p: 5 });
@@ -324,12 +344,22 @@ function glyphsOf(line: EdRenderedLine) {
   glyphCache.set(line.runs!, out);
   return out;
 }
-function glyphsOf1(line: EdRenderedLine, preview?: { text: string; lines: DispGlyph[][] }) {
+function glyphsOf1(line: EdRenderedLine, preview?: { text: string; lines: DispGlyph[][] },
+                   controls?: readonly EdWidgetView[], f?: EdFrame, drag?: DispGesture) {
   const text = line.text!;
   let out: DispGlyph[] = [];
   let col = 0, pos = 0;
   const push = (t: string, w: number, p: number, k: string, cur: boolean) => { out.push({ t, w, p, k, cur }); col += w; };
+  let wi = 0, widget = controls?.[0];
+  const widgetsThrough = controls?.length ? (p: number) => {
+    while (widget && widget.end <= p) {
+      // Tabs in the real suffix use its new visual column, including the inlay.
+      col += appendWidget(out, widget, widget.end - line.o, f, drag);
+      widget = controls?.[++wi];
+    }
+  } : undefined;
   for (const r of line.runs!) {
+    if (widget && widget.end <= line.o + r.s) widgetsThrough!(line.o + r.s);
     const isCur = r.k === 'cur';
     const isPoint = isCur || r.k === 'secondary';
     const k = isCur ? r.cls.split(' ').filter(c => c && !CURSOR_CLS.has(c)).join(' ') : r.cls;
@@ -359,18 +389,43 @@ function glyphsOf1(line: EdRenderedLine, preview?: { text: string; lines: DispGl
     if (r.k === 'avy') { let p = r.s; for (const ch of r.t!) { push(ch, charWidth(ch.codePointAt(0)!), p, k, false); p += ch.length; } pos = Math.max(pos, r.e); continue; }
     const sp = special(k);
     for (let i = Math.max(r.s, pos); i < r.e;) {
+      if (widget && widget.end <= line.o + i) widgetsThrough!(line.o + i);
       const cp = text.codePointAt(i)!, n = cp > 0xffff ? 2 : 1;
       let t: string, w: number;
       if (cp === 9) { w = 8 - (col % 8); t = ' '.repeat(w); }
       else if (cp < 0x20 || cp === 0x7f) { t = '^' + String.fromCharCode(cp ^ 0x40); w = 2; }
       else { t = String.fromCodePoint(cp); w = charWidth(cp); }
       if (sp && !isCur) { if (sp.hide && !isPoint) { t = ''; w = 0; } else if (sp.glyph) { t = sp.glyph; w = charWidth(sp.glyph.codePointAt(0)!); } }
-      if (w === 0 && t && out.length && !isCur) out[out.length - 1].t += t;
+      const previous = w === 0 && t ? out[out.length - 1] : undefined;
+      if (previous?.widget) push('◌' + t, 1, i, k, isCur && !preview);
+      else if (previous && !isCur) previous.t += t;
       else push(t || '', w, i, k, isCur && !preview);
       i += n; pos = i;
     }
   }
+  if (widget) widgetsThrough!(line.o + text.length);
   return out;
+}
+const SLIDER_CELLS = 10;
+function appendWidget(out: DispGlyph[], widget: EdWidgetView, p: number, f?: EdFrame, drag?: DispGesture) {
+  const selected = drag?.widget === widget || (f && globalThis.EdWidgets.selected(f, widget));
+  const k = selected ? 'inline-widget-active' : 'inline-widget';
+  let width = 0;
+  const add = (t: string, w: number, track?: number) => { out.push({ t, w, p, k, cur: false, widget, track }); width += w; };
+  add('[', 1);
+  if (widget.kind === 'slider') {
+    const ratio = (drag?.widget === widget ? drag.ratio : undefined) ?? widget.ratio ?? 0;
+    const thumb = Math.round(ratio * (SLIDER_CELLS - 1));
+    for (let i = 0; i < SLIDER_CELLS; i++) add(i === thumb ? '●' : i < thumb ? '━' : '─', 1, i);
+    add(' ', 1);
+  }
+  for (const ch of widget.text) {
+    const cp = ch.codePointAt(0)!, w = charWidth(cp);
+    if (!w) out[out.length - 1].t += ch;
+    else add(cp < 32 || cp >= 127 && cp <= 159 ? ' ' : ch, w);
+  }
+  add(']', 1);
+  return width;
 }
 const CURSOR_CLS = new Set(['cur', 'bar', 'hbar', 'half', 'ghost']);
 /* Break glyphs G into rows of COLS cells, as the page wraps a line (white-space: pre-wrap with overflow-wrap:
@@ -395,9 +450,10 @@ function wrap<G extends EdGlyph>(g: G[], cols: number, nowrap?: boolean) {
 
 /* Rebuild only the point line, bypassing the glyph cache. Hard preview breaks make additional
    visual rows of that line; the real suffix and its tab stops continue on the last one. */
-function previewRows(line: EdRenderedLine, text: string, cols: number, nowrap: boolean): DispGlyph[][] {
+function previewRows(line: EdRenderedLine, text: string, cols: number, nowrap: boolean,
+                     controls?: readonly EdWidgetView[], f?: EdFrame, drag?: DispGesture): DispGlyph[][] {
   const lines: DispGlyph[][] = [];
-  const tail = glyphsOf1(line, { text, lines });
+  const tail = glyphsOf1(line, { text, lines }, controls, f, drag);
   lines.push(tail);
   return nowrap ? lines : lines.flatMap(gl => wrap(gl, cols));
 }
@@ -455,7 +511,8 @@ function drawTabStrip(g: Grid, items: EdTabItem[]) {
 function windowRect(win: EdWindow, x: number, y: number, w: number, h: number): DispRect {
   win.previewLayout?.(w);
   const b = win.buffer;
-  return { win, x, y, w, h, b, version: b.ver, folds: b._foldVer, start: win.start, horizontal: win._hs, map: [] };
+  return { win, x, y, w, h, b, version: b.ver, folds: b._foldVer, start: win.start, horizontal: win._hs,
+    restrictionStart: b.restriction?.s, restrictionEnd: b.restriction?.e, map: [] };
 }
 /* Siblings share the room equally; side-by-side windows have a one-cell divider. If a split would leave a
    pane without either text or a modeline, the caller discards this layout and draws just the selected pane. */
@@ -495,7 +552,8 @@ function cursorColor(state: string | null, theme: DispTheme, job?: EdJobCursorLo
 
 /* Draw window R (a rectangle from layout) into G; ST is its windowState. Fills R.map (each text row's buffer
    positions, for posAt) and returns where its cursor went. */
-function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: EdFrame, images: EdInlineImagePlacement[], jobs?: EdJobWindowActivity): { x: number; y: number } | null {
+function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: EdFrame, images: EdInlineImagePlacement[],
+                    drawings: EdDrawingPlacement[], jobs?: EdJobWindowActivity): { x: number; y: number } | null {
   const w = r.win, { b, selected, numbers, nowrap, centered, pt, opts } = st;
   const textRows = Math.max(0, r.h - 1);
   const gutter = numbers ? Math.max(2, String(Ed.lineCountB(b)).length) + 1 : 0;
@@ -506,10 +564,17 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   const ghost = st.active && !diff && !b.fileFormat?.binary && globalThis.EdInline?.ghost(w);
   // Images consume variable-height rows; comparisons show the source instead.
   const hasImages = !diff && gui && Ed.inlineImages.active(f, b);
+  const pictures = globalThis.EdDrawing;
+  const drawing = !diff && !b.fileFormat?.binary && pictures?.active(b) ? pictures : undefined;
+  const widgets = !diff && !w.previewOnly && !b.fileFormat?.binary && !opts.avy ? globalThis.EdWidgets : undefined;
+  const gesture = widgets && gestures.get(f);
+  const drag = gesture?.rect.win === w && gesture.tab === f.tab && gesture.root === f.wroot &&
+    gesture.rect.b === b && gesture.rect.version === b.ver && gesture.rect.folds === b._foldVer ? gesture : undefined;
+  const controlFrame = selected ? f : undefined;
   const ptStart = hasImages ? Ed.bol(b.rope, pt) : -1;
   // Reserve against the default grid ratio; the GPU fits the bitmap to the actual pixel bounds.
   const cellAspect = 2.5;
-  const linePx = hasImages ? (f.backend!.fontScale?.current ?? 14) * 1.5 : 1;
+  const linePx = hasImages || (drawing && gui) ? (f.backend!.fontScale?.current ?? 14) * 1.5 : 1;
   let startLine = diff ? Ed.lineNoB(b, diff.from) : Ed.scrollStart(w, b, ptLine, Math.max(1, textRows), selected);
   let lines!: EdRenderedLines, laid!: DispLaid[], curRow = -1;
   const showJobEnd = jobs?.placeholders.some(mark => mark.pos === b.rope.length);
@@ -531,9 +596,20 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
     lines = Ed.renderBuffer(b, { ...opts, showJobEnd, runs: true, html: false, from: w.start, count: Math.max(1, textRows) + 1, cache: w._mcache });
     w._mcache = lines.cache;
     laid = lines.map(l => {
-      const gl = glyphsOf(l), previews = hasImages ? Ed.inlineImages.at(f, b, l.o) : undefined;
+      // Leave the payload editable when a cursor is on the actual result body row.
+      const picture = drawing && !l.cl && !l.runs?.some(run => run.k === 'secondary') ? drawing.at(b, l.o, f) : undefined;
+      if (picture) {
+        const aspect = picture.width / picture.height * cellAspect;
+        const h = gui ? Math.max(1, Math.min(12, textRows, Math.ceil(picture.height / linePx), Math.floor(cols / aspect))) : 1;
+        const w = Math.min(cols, Math.max(1, Math.ceil(aspect * h)));
+        return { line: l, gl: [], rows: [], drawing: { picture, w, h }, height: h };
+      }
+      const controls = widgets?.at(b, l.o);
+      const gl = controls?.length ? glyphsOf1(l, undefined, controls, controlFrame, drag) : glyphsOf(l);
+      const previews = hasImages ? Ed.inlineImages.at(f, b, l.o) : undefined;
       const replace = previews && l.o !== ptStart && previews.some(im => im.replace) && !l.runs?.some(run => run.k === 'secondary');
-      const rows = replace ? [] : ghost && l.cl && gl.some(glyph => glyph.cur) ? previewRows(l, ghost, cols, nowrap) : wrap(gl, cols, nowrap);
+      const rows = replace ? [] : ghost && l.cl && gl.some(glyph => glyph.cur)
+        ? previewRows(l, ghost, cols, nowrap, controls, controlFrame, drag) : wrap(gl, cols, nowrap);
       let height = rows.length;
       let pics: DispImage[] | undefined;
       if (previews?.length) {
@@ -569,7 +645,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   // Preview rows do not have stable scroll keys across updates.
   const keys: EdDisplayScroll['keys'] | null = gui && !ghost ? [] : null;
   if (keys && !diff) r.scroll = { bufferId: String(b.id), version: r.version, folds: r.folds ?? 0, textX: x0, textW: cols, horizontal: hs, keys };
-  const imageHit = hasImages ? new Int32Array(r.w).fill(-1) : null;
+  let imageHit = hasImages ? new Int32Array(r.w).fill(-1) : null;
   let y = r.y, shownLines = 0, cursor: { x: number; y: number } | null = null;
   for (const x of laid) {
     if (y >= r.y + textRows) break;
@@ -586,6 +662,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
       g.fill(x0, y, Math.min(cols, r.x + r.w - x0), rowBase);
       if (x.message || x.gap && x.tone === 'diff-gap') g.text(x0, y, x.message ?? '·', rowBase, x0 + cols);
       const pos = new Int32Array(r.w).fill(-1);
+      let hits: DispWidgetHit[] | undefined;
       let cx = -hs, lastP = preview ? pt : l.o;
       for (const gl of rw) {
         const sx = x0 + cx;
@@ -594,8 +671,19 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
           /* Cache classes on the two plain row bases, not on diff tones or a transient pulse. */
           const k = !gl.k ? rowBase : x.tone || pl ? rowBase + ' ' + gl.k : cl ? gl.kc || (gl.kc = 'default cl ' + gl.k) : gl.kd || (gl.kd = 'default ' + gl.k);
           g.put(sx, y, gl.t, gl.w, k, x0 + cols);
-          const hit = preview && gl.k === 'inline-ghost' ? -p - 2 : p;
-          for (let j = 0; j < gl.w; j++) pos[sx - r.x + j] = hit;
+          if (gl.widget) {
+            hits ??= [];
+            let hit = hits[hits.length - 1];
+            if (hit?.widget === gl.widget && hit.to === sx) hit.to += gl.w;
+            else { hit = { widget: gl.widget, from: sx, to: sx + gl.w }; hits.push(hit); }
+            if (gl.track !== undefined) {
+              if (hit.track) hit.track.w += gl.w;
+              else hit.track = { x: sx, i: gl.track, w: gl.w };
+            }
+          } else {
+            const hit = preview && gl.k === 'inline-ghost' ? -p - 2 : p;
+            for (let j = 0; j < gl.w; j++) pos[sx - r.x + j] = hit;
+          }
         } else if (gl.w && cx < cols && cx + gl.w > 0) g.put(Math.max(x0, sx), y, ' ', 1, rowBase, x0 + cols);
         if (gl.cur && cx >= 0 && cx < cols) cursor = { x: sx, y };
         lastP = p;
@@ -609,8 +697,23 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
       }
       const endX = !last && preview && (!rw.length || rw[rw.length - 1].k === 'inline-ghost')
         ? -1 : Math.max(0, Math.min(r.w - 1, x0 - r.x + cx));
-      r.map.push({ y, pos, end: last ? l.o + l.text!.length : lastP, endX });
+      r.map.push({ y, pos, end: last ? l.o + l.text!.length : lastP, endX, widgets: hits });
       y++;
+    }
+    if (x.drawing) {
+      const { picture, w, h } = x.drawing;
+      if (skip > 0) { skip = Math.max(0, skip - h); continue; }
+      const visibleRows = Math.min(h, r.y + textRows - y);
+      if (visibleRows <= 0) break;
+      if (gui) drawings.push({ picture, x: x0, y, w, h: visibleRows });
+      else g.text(x0, y, `[Picture ${picture.width}×${picture.height}]`, 'default picture-note', x0 + cols);
+      if (gw && l.n != null) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), 'default ln', r.x + gw);
+      imageHit ??= new Int32Array(r.w).fill(-1);
+      for (let j = 0; j < visibleRows; j++, y++) {
+        keys?.push([l.o, 2 ** 33 + j]);
+        r.map.push({ y, pos: imageHit, end: l.o, endX: x0 - r.x });
+      }
+      drawing!.visible(f, b, l.o);
     }
     if (x.images) {
       // Distinct from the wrapped text indices; stable when a replacement reveals its source line.
@@ -747,6 +850,7 @@ function drawCorfu(g: Grid, cur: { x: number; y: number } | null, topY: number, 
     cx = g.text(cx, y + i, it.text.slice(c.prefix.length), k, lim - 1);
     if (it.ann) { const aw = Math.min(strWidth(it.ann), Math.max(0, lim - 1 - cx - 2)); g.text(lim - 1 - aw, y + i, it.ann, k + ' ca', lim - 1); }
   });
+  return { x, y, w, h };
 }
 
 /* Cells of window R that show buffer positions in the set (or predicate) HIT get class CLS. */
@@ -798,11 +902,12 @@ function frameModel(f: EdFrame): EdDisplayModel {
   let cursor: EdDisplayModel['cursor'] = null;
   const ghosts: EdDisplayModel['ghosts'] = [];
   const images: EdInlineImagePlacement[] = [];
+  const drawings: EdDrawingPlacement[] = [];
   const selectedRect = rects.find(r => r.win === sel);
   if (selectedRect) globalThis.EdSideDiff?.prepare(sel, selectedState.pt, Math.max(1, selectedRect.h - 1));
   for (const r of rects) {
     const st = r.win === sel ? selectedState : Ed.windowState(r.win), jobs = Ed.jobActivity?.forWindow(f, r.win);
-    const c = drawWindow(g, r, st, gui, f, images, jobs);
+    const c = drawWindow(g, r, st, gui, f, images, drawings, jobs);
     if (!c) continue;
     if (st.selected && !E.mini) {   // the frame's own cursor, hollow while the frame does not have the keyboard
       const state = st.look.state || null;
@@ -828,7 +933,7 @@ function frameModel(f: EdFrame): EdDisplayModel {
   const presence: EdDisplayModel['presence'] = [];
   const fadeDue = presenceOf(g, rects, presence);
   if (fadeDue) { clearTimeout(f._fadeTimer); f._fadeTimer = setTimeout(() => { for (const r of rects) r.win.buffer._presTick = (r.win.buffer._presTick || 0) + 1; Ed.scheduleRender(); }, fadeDue + 20); }
-  drawCorfu(g, E.mini ? null : cursor, winY, echoY);
+  const popup = drawCorfu(g, E.mini ? null : cursor, winY, echoY);
   /* Faces: each distinct set of classes resolves once; equal faces share an index. */
   const faces: EdFace[] = [], byJson = new Map<string, number>(), byKey = new Map<string, number>();
   const face = (k: string) => {
@@ -856,7 +961,7 @@ function frameModel(f: EdFrame): EdDisplayModel {
   // GUI segments stop at pane edges so Rust can move a pane without touching its neighbours.
   const cuts = gui ? new Set(rects.flatMap(r => [r.x, r.x + r.w])) : undefined;
   for (let y = 0; y < rows; y++) lines.push(g.segments(y, face, cuts));
-  f._layout = { tab: f.tab, root, rects, tabs, echoY, cols, rows };
+  f._layout = { tab: f.tab, root, rects, tabs, echoY, cols, rows, popup };
   const sb = E.sel && E.sel.buffer;
   const model: EdDisplayModel = {
     cols, rows, theme, focused: !!f.focused, title: sb ? sb.name : '',
@@ -869,8 +974,9 @@ function frameModel(f: EdFrame): EdDisplayModel {
   };
   if (gui) model.ligatures = host.page.getVar('ligatures') !== 'none';
   if (images.length) model.images = images;
-  // Completion is painted over the text grid and must remain anchored to the current model.
-  if (gui && E.corfu && !E.mini && cursor) model.scrollBlocked = true;
+  if (drawings.length) model.drawings = drawings;
+  // Keep interactive cells and picture surfaces aligned with their logical grid coordinates.
+  if (gui && (popup || drawings.length || rects.some(r => r.map.some(row => row.widgets)))) model.scrollBlocked = true;
   return model;
 }
 H.renderModel = f => {
@@ -893,8 +999,12 @@ function sameWindowGeometry(f: EdFrame, lay: DispLayout, r: DispRect): boolean {
 
 /* What is at cell X, Y of model frame F as last drawn: {area: 'text', window, pos} (pos the buffer position
    under the cell, or the end of the row past its text), {area: 'modeline', window}, {area: 'tab', tab},
-   {area: 'tab-bar'}, {area: 'divider'}, {area: 'echo'}, or null outside the frame. */
+   {area: 'tab-bar'}, {area: 'divider'}, {area: 'echo'}, or null outside the frame or on a synthetic control. */
 function posAt(f: EdFrame, x: number, y: number): EdDisplayHit {
+  const hit = hitAt(f, x, y);
+  return hit?.area === 'widget' ? null : hit;
+}
+function hitAt(f: EdFrame, x: number, y: number): DispHit {
   const lay = f && f._layout as DispLayout | undefined;
   // A command can switch tabs or replace the tree before the next model draw.
   if (!lay || lay.tab !== f.tab || lay.root !== f.wroot || x < 0 || y < 0 || x >= lay.cols || y >= lay.rows) return null;
@@ -908,11 +1018,18 @@ function posAt(f: EdFrame, x: number, y: number): EdDisplayHit {
     const w = r.win, modeline = y === r.y + r.h - 1;
     if (w.previewOnly) return null;
     // A cell in the old model must not address a different buffer, revision or viewport.
-    if (!modeline && (w.buffer !== r.b || r.b.ver !== r.version || r.b._foldVer !== r.folds || w.start !== r.start || w._hs !== r.horizontal)) return null;
+    if (!modeline && (w.buffer !== r.b || r.b.ver !== r.version || r.b._foldVer !== r.folds || w.start !== r.start ||
+      w._hs !== r.horizontal || r.b.restriction?.s !== r.restrictionStart || r.b.restriction?.e !== r.restrictionEnd)) return null;
     if (!sameWindowGeometry(f, lay, r)) return null;
     if (modeline) return { area: 'modeline', window: w };
     const row = r.map.find(m => m.y === y);
     if (!row) return { area: 'text', window: w, pos: r.b.rope.length };
+    const control = row.widgets?.find(hit => x >= hit.from && x < hit.to);
+    if (control) {
+      const p = lay.popup;
+      if (p && x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h) return null;
+      return { area: 'widget', window: w, rect: r, control };
+    }
     const i = x - r.x, p = row.pos[i];
     if (p !== -1) return { area: 'text', window: w, pos: p < -1 ? -p - 2 : p };
     const before = i > 0 && row.pos.slice(0, i).some(q => q !== -1);
@@ -988,6 +1105,7 @@ function yankClipboardText(text: string | null) {
      {type: 'paste', text}                  pasted text (bracketed paste), yanked as one insertion
      {type: 'focus', focused}               the window system's focus came or went
      {type: 'mouse', action, x, y, button}  action down, drag, up or wheel (dy: +1 down, -1 up), button 0 = left
+                                            native devices also send cellX (fractional column) and cancel on capture loss
      {type: 'resize'}                       backend.size() changed */
 const WHEEL_LINES = 3;
 function input(f: EdFrame, ev: EdDisplayEvent) {
@@ -1016,18 +1134,66 @@ function input(f: EdFrame, ev: EdDisplayEvent) {
     case 'focus': {
       f.focused = !!ev.focused;
       if (f.focused) take();
+      else { gestures.delete(f); f._mouse = undefined; }
       hook(f.focused ? 'focus-in-hook' : 'focus-out-hook'); Ed.frameEvent(f.focused ? 'focus' : 'blur', f); redraw(f); return;
     }
-    case 'resize': f._layout = undefined; redraw(f); return;
+    case 'resize': gestures.delete(f); f._mouse = undefined; f._layout = undefined; redraw(f); return;
     case 'mouse': mouse(f, ev, take); return;
+  }
+}
+
+/* A slider may wrap. Project onto the closest visible fragment, with its offset in the full track. */
+function sliderRatio(r: DispRect, widget: EdWidgetView, ev: DispMouseEvent) {
+  let track: DispWidgetHit['track'], distance = Infinity;
+  for (const row of r.map) {
+    const dy = Math.abs(row.y - ev.y);
+    if (dy >= distance) continue;
+    const hit = row.widgets?.find(h => h.widget === widget && h.track);
+    if (!hit) continue;
+    track = hit.track; distance = dy;
+    if (!dy) break;
+  }
+  if (!track) return undefined;
+  const x = ev.cellX !== undefined && Number.isFinite(ev.cellX) ? ev.cellX : ev.x + 0.5;
+  return Math.max(0, Math.min(1, (track.i + x - track.x - 0.5) / (SLIDER_CELLS - 1)));
+}
+function moveGesture(f: EdFrame, drag: DispGesture, ev: DispMouseEvent) {
+  const at = ev.cancel ? null : hitAt(f, drag.x, drag.y), lay = f._layout as DispLayout | undefined;
+  const old = drag.rect;
+  if (at?.area !== 'widget' || !lay || E.frame !== f || E.mini || f.mini || f.tab !== drag.tab || f.wroot !== drag.root ||
+      lay.cols !== drag.cols || lay.rows !== drag.rows || at.control.widget !== drag.widget) {
+    gestures.delete(f); redraw(f); return;
+  }
+  const r = at.rect;
+  if (r.win !== old.win || r.b !== old.b || r.version !== old.version || r.folds !== old.folds || r.start !== old.start ||
+      r.horizontal !== old.horizontal || r.x !== old.x || r.y !== old.y || r.w !== old.w || r.h !== old.h ||
+      !globalThis.EdWidgets.at(r.b, drag.line)?.includes(drag.widget)) {
+    gestures.delete(f); redraw(f); return;
+  }
+  const moving = drag.ratio !== undefined || ev.x !== drag.x || ev.y !== drag.y;
+  const ratio = drag.widget.kind === 'slider' && moving ? sliderRatio(r, drag.widget, ev) : undefined;
+  if (ev.action === 'drag') {
+    if (ratio === undefined) return;
+    const oldRatio = drag.ratio ?? drag.widget.ratio ?? 0;
+    drag.ratio = ratio;
+    if (Math.round(ratio * (SLIDER_CELLS - 1)) !== Math.round(oldRatio * (SLIDER_CELLS - 1))) redraw(f);
+    return;
+  }
+  gestures.delete(f); redraw(f);
+  if (ratio !== undefined) { globalThis.EdWidgets.use(f, r.win, drag.widget, ratio); return; }
+  const up = hitAt(f, ev.x, ev.y);
+  if (up?.area === 'widget' && up.rect === r && up.control.widget === drag.widget) {
+    globalThis.EdWidgets.use(f, r.win, drag.widget, 'activate');
   }
 }
 function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   const st = f._mouse || (f._mouse = { from: null, win: null, dragged: false });
   const clipboard = f.backend!.clipboard, button = ev.button ?? 0;
+  const drag = gestures.get(f);
+  if (drag && button === 0 && (ev.action === 'drag' || ev.action === 'up')) { moveGesture(f, drag, ev); return; }
   if (ev.action === 'up') {
     if (clipboard && button !== 0) return;
-    if (clipboard?.primary && st.dragged && st.win === f.sel && E.frame === f && !E.mini) {
+    if (!ev.cancel && clipboard?.primary && st.dragged && st.win === f.sel && E.frame === f && !E.mini) {
       const b = st.win!.buffer;
       if (b.markActive && b.mark !== null) {
         const lo = Math.min(b.mark, b.pt), hi = Math.max(b.mark, b.pt);
@@ -1037,7 +1203,7 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
     }
     st.from = null; st.win = null; st.dragged = false; return;
   }
-  const at = posAt(f, ev.x, ev.y);
+  const at = hitAt(f, ev.x, ev.y);
   if (ev.action === 'wheel') {
     const w = at && at.window; if (!w || !ev.dy) return;
     if (globalThis.EdSideDiff?.scroll(w, ev.dy * WHEEL_LINES)) { Ed.frameRender(); return; }
@@ -1065,6 +1231,16 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   if (button !== 0 && !(button === 1 && clipboard?.primary)) return;
   take();
   if (E.mini || !at || !at.window) return;
+  if (at.area === 'widget') {
+    st.from = null; st.win = null; st.dragged = false;
+    if (button !== 0 || !f.backend!.gui || f.mini || E.frame !== f) return;
+    const lay = f._layout as DispLayout, { control, rect } = at;
+    const { widget, track } = control, line = Ed.bol(rect.b.rope, widget.end - 1);
+    if (!globalThis.EdWidgets.at(rect.b, line)?.includes(widget)) return;
+    const captured: DispGesture = { rect, tab: lay.tab, root: lay.root, widget, line, x: ev.x, y: ev.y, cols: lay.cols, rows: lay.rows };
+    if (track && ev.x >= track.x && ev.x < track.x + track.w) captured.ratio = sliderRatio(rect, widget, ev);
+    gestures.set(f, captured); redraw(f); return;
+  }
   if (button === 1 && (at.area !== 'text' || E.frame !== f || !Ed.windowList().includes(at.window))) return;
   if (at.window !== f.sel) Ed.selectWindow(at.window);
   if (at.area !== 'text') { Ed.render(); return; }

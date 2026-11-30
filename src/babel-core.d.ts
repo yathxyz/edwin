@@ -1,6 +1,10 @@
 /* Shared between the classic-script desktop core and edwind's modules. Do not import the editor globals here. */
 type BabelAttr = string | true;
-interface BabelResult { begin: number; end: number; text: string; error: boolean; of: string | null }
+interface BabelResult {
+  begin: number; end: number; text: string; error: boolean; of: string | null;
+  image?: true;
+  bodyStart?: number;        // UTF-16 offset of the image payload row
+}
 interface BabelSourceBlock {
   kind: 'src' | 'data';
   lang: string;
@@ -35,7 +39,7 @@ interface BabelLisp<V> {
 }
 interface BabelCoreApi {
   parse(text: string): BabelParsed;
-  resultText(id: string | null, payload: string, error: boolean): string;
+  resultText(id: string | null, payload: string, error: boolean, image?: boolean): string;
   expand(parsed: BabelParsed, b: BabelSourceBlock): string;
   tangleFiles(parsed: BabelParsed, base: string): [string, string][];
   delimited(text: string, sep: string): string[][];

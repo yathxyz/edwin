@@ -1,5 +1,6 @@
 /// <reference path="../src/jobs.d.ts" />
 /// <reference path="../src/babel-core.d.ts" />
+/// <reference path="../src/drawing.d.ts" />
 // edwind's Babel adapters: shared note buffers, file authority and tracked tangle jobs. src/babel-core.ts
 // supplies the reader, result writer and tangle planner; scm/babel.scm runs the blocks.
 import path from 'node:path';
@@ -23,6 +24,11 @@ export async function install(srv: Server): Promise<void> {
   const targetWrites = new Map<string, Promise<void>>();
 
   installReader(L, 'server');
+  const drawing = globalThis.EdDrawing;
+  drawing.daemon(() => srv.threads?.current?.frame ?? null);
+  const drawFrame = L.CMD('%drawing-frame', '', 'line id', 'Read one visible drawing frame for this editor session.',
+    ([line, id]: SchemeValue[]) => drawing.daemonFrame(S.int(line, '%drawing-frame'), S.str(id, '%drawing-frame')));
+  drawFrame.where = 'server';
   D('%babel-expand-home', 'path', 'PATH with a leading ~/ (or a lone ~) made the home directory of the user edwind runs as.', ([p]) => expandHome(S.str(p, '%babel-expand-home')));
   /* The shared buffer of a note (an id as wb and the board name it: notes-relative, ~/… or absolute), for
      babel-run; the file is opened when no buffer has it. */

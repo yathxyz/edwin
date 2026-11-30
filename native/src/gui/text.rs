@@ -250,7 +250,7 @@ impl Text {
         super::font_size::line_height(self.px, self.line_ratio)
     }
 
-    fn buffer(&mut self, s: &str, style: u8) -> Buffer {
+    pub(super) fn buffer(&mut self, s: &str, style: u8) -> Buffer {
         let lh = self.line_height();
         let mut buf = Buffer::new_empty(Metrics::new(self.px, lh));
         let family = match &self.family {
