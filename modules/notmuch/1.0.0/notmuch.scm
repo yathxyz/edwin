@@ -36,7 +36,7 @@
   (notmuch--process (cons notmuch-program args) #f #f))
 
 (define (notmuch--json . args)
-  (json-parse (apply notmuch--run args)))
+  (parse-json (apply notmuch--run args)))
 
 (define (notmuch--query-term field value)
   (string-append field ":\"" (regexp-replace (regexp "\"") value "\"\"") "\""))

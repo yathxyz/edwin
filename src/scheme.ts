@@ -3409,10 +3409,10 @@ D('newline', '[port]', 'Print a newline.', ([p]) => { outPort(p, 'newline').put(
 D('write-line', 'obj [port]', 'Print OBJ and a newline.', ([x, p]) => { outPort(p, 'write-line').put(write(x) + '\n'); return UNSPEC; });
 D('pp', 'obj [port]', 'Print OBJ.', ([x, p]) => { outPort(p, 'pp').put(write(x) + '\n'); return UNSPEC; });
 D('read-from-string', 'string [start]', 'Read one datum from STRING; return it and the end index as two values.', ([s, st]) => { const r = reader(str(s)); r.pos = opt(st, 0) as number; const v = r.form(); return new Values([v, r.pos]); });
-D('json-parse', 'string', 'Parse JSON as Scheme data. Objects are alists with string keys, arrays are lists, and null and false are #f.', ([s]) => {
-  const text = str(s, 'json-parse');
+D('parse-json', 'string', 'Parse JSON as Scheme data. Objects are alists with string keys, arrays are lists, and null and false are #f.', ([s]) => {
+  const text = str(s, 'parse-json');
   let data: unknown;
-  try { data = JSON.parse(text); } catch { throw err('json-parse: invalid JSON'); }
+  try { data = JSON.parse(text); } catch { throw err('parse-json: invalid JSON'); }
   const convert = (v: unknown): SchemeValue => {
     if (v === null) return false;
     if (Array.isArray(v)) return listOf(v.map(convert));

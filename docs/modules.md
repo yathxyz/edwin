@@ -84,7 +84,7 @@ without recording input history, or `(local-process-run argv [input [output-file
 without blocking redisplay. `argv` is a list of literal strings; no shell is involved.
 The result vector contains status, exit code (or `#f`), UTF-8 stdout, stderr and an error
 string. With an output filename, a successful command saves raw stdout to a new file
-instead. `(json-parse text)` decodes JSON objects to string-keyed alists and arrays to lists.
+instead. `(parse-json text)` decodes JSON objects to string-keyed alists and arrays to lists.
 
 ## Build and load native libraries by hand
 
