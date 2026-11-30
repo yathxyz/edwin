@@ -10,8 +10,16 @@ permissions:
   contents: read
 
 jobs:
-  node-suites:
+  windows-suites:
+    name: Windows suites (${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [node, native]
     runs-on: windows-latest
+    env:
+      CARGO_BUILD_JOBS: '4'
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -22,42 +30,78 @@ jobs:
           package-manager-cache: false
 
       - name: Install server dependencies
+        if: matrix.suite == 'node'
         working-directory: server
         run: npm ci --ignore-scripts
       - name: Install tools dependencies
+        if: matrix.suite == 'node'
         working-directory: tools
         run: npm ci --ignore-scripts
-      - name: Prepare the stripped test tree
-        run: |
-          "USERPROFILE=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-          node tools/strip.mts --in-place src native/js
+      - name: Strip JavaScript sources and embed standalone AI modules
+        run: node tools/strip.mts --in-place src native/js
 
-      - name: headless
-        run: node --test test/headless.test.mts
-      - name: scheme
-        run: node --test test/scheme.test.mts
-      - name: scheme-editor
-        run: node --test test/scheme-editor.test.mts
-      - name: markdown
-        run: node --test test/markdown.test.mts
-      - name: display
-        run: node --test test/display.test.mts
-      - name: term
-        run: node --test test/term.test.mts
-      - name: agent-transcript
-        run: node --test test/agent-transcript.test.mts
-      - name: ot
+      - name: Enable short names for the NTFS 8.3 alias test
+        if: matrix.suite == 'node'
+        run: fsutil.exe 8dot3name set 0
+
+      - name: Run Node suites
+        if: matrix.suite == 'node'
         env:
           NODE_PATH: ${{ github.workspace }}/tools/node_modules
-        run: node --test test/ot.test.mts
-      - name: conformance
-        run: node --test test/conformance.test.mts
-      - name: disk
-        run: node --test test/disk.test.mts
+          USERPROFILE: ${{ runner.temp }}
+        run: >-
+          node --test --test-concurrency=1
+          test/headless.test.mts
+          test/scheme.test.mts
+          test/scheme-editor.test.mts
+          test/markdown.test.mts
+          test/display.test.mts
+          test/term.test.mts
+          test/agent-transcript.test.mts
+          test/ot.test.mts
+          test/conformance.test.mts
+          test/disk.test.mts
+
+      - name: Install stable Rust (MSVC)
+        if: matrix.suite == 'native'
+        id: rust
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+
+      - name: Test Windows console logic, embedded sources and native modules
+        if: matrix.suite == 'native'
+        working-directory: native
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'Visual Studio x64 C++ build tools were not found.' }
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+
+          $env:EDWIN_TEST_MODULE_DIR = Join-Path $env:RUNNER_TEMP 'edwin-test-modules'
+          $modules = $env:EDWIN_TEST_MODULE_DIR
+          New-Item -ItemType Directory -Force $modules > $null
+          cl.exe /nologo /std:c11 /LD /Iinclude examples/modules/example-c.c "/Fo$modules/example-c.obj" /link "/OUT:$modules/example-c.dll" "/IMPLIB:$modules/example-c.lib"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --edition=2021 --crate-name example_rust --crate-type cdylib -C panic=unwind examples/modules/example-rust.rs -o (Join-Path $modules 'example-rust.dll')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --no-default-features --bin edwin
+
+      - name: Test Edwin in ConPTY and with redirected stderr
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        working-directory: native
+        timeout-minutes: 10
+        # terminal.rs is Unix-only. Also run the as-yet unverified ConPTY diagnostic test.
+        run: cargo test --locked --no-default-features --test windows_terminal -- --include-ignored
+
+      - name: Test Windows local inline image paths
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        working-directory: native
+        run: cargo test --locked --bin edwin gui::images::windows::tests
 
   native-build:
     runs-on: windows-latest
     env:
+      CARGO_BUILD_JOBS: '4'
       RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -137,31 +181,3 @@ jobs:
           }
           $report
           $report >> $env:GITHUB_STEP_SUMMARY
-
-      - name: Test Windows console logic, embedded sources and native modules
-        working-directory: native
-        run: |
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'Visual Studio x64 C++ build tools were not found.' }
-          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
-          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
-
-          $env:EDWIN_TEST_MODULE_DIR = Join-Path $env:RUNNER_TEMP 'edwin-test-modules'
-          $modules = $env:EDWIN_TEST_MODULE_DIR
-          New-Item -ItemType Directory -Force $modules > $null
-          cl.exe /nologo /std:c11 /LD /Iinclude examples/modules/example-c.c "/Fo$modules/example-c.obj" /link "/OUT:$modules/example-c.dll" "/IMPLIB:$modules/example-c.lib"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          rustc --edition=2021 --crate-name example_rust --crate-type cdylib -C panic=unwind examples/modules/example-rust.rs -o (Join-Path $modules 'example-rust.dll')
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --no-default-features --bin edwin
-
-      - name: Test Windows local inline image paths
-        working-directory: native
-        run: cargo test --locked --bin edwin gui::images::windows::tests
-
-      - name: Smoke-test Edwin in ConPTY
-        working-directory: native
-        continue-on-error: true
-        timeout-minutes: 3
-        run: cargo test --locked --no-default-features --test windows_terminal
