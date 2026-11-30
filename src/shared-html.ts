@@ -1,0 +1,70 @@
+/* The same classic script builds exports in the CLI, native Edwin and the shared page. */
+(function () {
+'use strict';
+
+// JSON is in a raw-text element: even an HTML end tag or comment opener is just data.
+const json = (value: unknown) => JSON.stringify(value).replaceAll('<', '\\u003c');
+
+function makeBundle(js: (name: string) => string, scm: (name: string) => string) {
+  const files = (names: string[]) => names.map(js).join('\n;\n');
+  const sources = Object.fromEntries(['emacs', 'evil', 'notes-syntax', 'address', 'markdown'].map(name => {
+    const file = name + '.scm';
+    return [file, scm(file)];
+  }));
+  // The shipped classic scripts communicate through globalThis. A private object per editor or
+  // evaluation gives them their own globals without iframes, dynamic JS evaluation or page state.
+  return `;(function () {
+'use strict';
+const shared = {};
+(function (globalThis) {
+${js('shared-html')}
+})(shared);
+const { EdSharedHtml } = shared;
+const embedSources = ${json(sources)};
+function createEmbedScheme(mode) {
+  const globalThis = { SCHEME_MODE: mode }, module = undefined;
+${js('scheme')}
+  return globalThis;
+}
+function loadEmbedCore(globalThis, modal) {
+  const document = undefined; // Do not install Markdown's page-wide pointer handler.
+${files(['runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core'])}
+  // A few older core call sites use bare names rather than globalThis properties.
+  const { Ed, EdFileCodec, EdFuzzy, EdUndoTree } = globalThis;
+  if (modal) {
+${files(['editor-prims', 'evil-core', 'evil-ex', 'markdown', 'window-tabs'])}
+  }
+  var EvilCore = globalThis.EvilCore;
+}
+${js('embed-browser')}
+})();\n`;
+}
+
+function serialize(bundle: string, options: EdwinEmbedOptions) {
+  // A newly added trusted source must not alter the HTML tokenizer's script state either.
+  if (/<(?:!--|\/script\b)/i.test(bundle)) throw new Error('Unsafe delimiter in the Edwin embed bundle');
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edwin shared buffer</title>
+<style>
+  body { margin: 2rem auto; padding-inline: 1rem; max-width: 64rem; background: #f8f7f3; color: #202426; font: 16px system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; margin-bottom: 1rem; }
+  h1 { font-size: 1.25rem; margin: 0; }
+  button { font: inherit; cursor: pointer; }
+</style>
+</head>
+<body>
+<header><h1>Edwin shared buffer</h1><button type="button" id="edwin-download">Download HTML</button></header>
+<main id="edwin-document"></main>
+<script type="application/json" id="edwin-data">${json(options)}\x3c/script>
+<script data-edwin-shared>${bundle}\x3c/script>
+</body>
+</html>\n`;
+}
+
+globalThis.EdSharedHtml = { makeBundle, serialize };
+})();

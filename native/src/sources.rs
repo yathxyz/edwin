@@ -58,6 +58,8 @@ pub const JS: &[(&str, &str)] = &[
     ("side-diff-alignment", include_str!("../../src/side-diff-alignment.js")),
     ("side-diff", include_str!("../../src/side-diff.js")),
     ("side-diff-vc", include_str!("../../src/side-diff-vc.js")),
+    ("shared-html", include_str!("../../src/shared-html.js")),
+    ("embed-browser", include_str!("../../src/embed-browser.js")),
     ("native/prelude", include_str!("../js/prelude.js")),
     ("native/host-native", include_str!("../js/host-native.js")),
     ("native/remote-helper", include_str!("../js/remote-helper.js")),

@@ -18,6 +18,7 @@
       };
       # The frame runtime a web page serves (nix/web.nix): Workbench serves it at /edwin/.
       edwin-web = pkgs.callPackage ./nix/web.nix { };
+      edwin-embed = pkgs.callPackage ./nix/embed.nix { };
     in
     {
       packages.${system} = {
@@ -26,6 +27,7 @@
           edwin
           edwind
           edwin-web
+          edwin-embed
           edwin-grammars
           ;
       };
@@ -39,6 +41,10 @@
         edwind = {
           type = "app";
           program = "${edwind}/bin/edwind";
+        };
+        edwin-embed = {
+          type = "app";
+          program = "${edwin-embed}/bin/export-shared-html";
         };
       };
 

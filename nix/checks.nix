@@ -124,6 +124,15 @@ in
     touch $out
   '';
 
+  edwin-embed = pkgs.runCommand "edwin-embed-test" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+    export HOME=$TMPDIR
+    export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
+    export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
+    export EDWIN_EXPORT_SHARED_HTML=${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-embed}/bin/export-shared-html
+    node --test ${edwin}/edwin/test/embed.test.mts
+    touch $out
+  '';
+
   # Edwin's Scheme: the language (R4.3-R4.10, R4.31-R4.34), the editor-level forms (hooks, advice,
   # minor modes and their Evil keys, buffer-locals, markers) and the shadow-stack cost bound (R4.34, at most 10%).
   edwin-scheme = suite "scheme" [ "scheme*.test.mts" ];

@@ -520,13 +520,13 @@ function buildFrame(f: Frame, root: HTMLElement, opts: EdMakeFrameOpts) {
   if (opts.fontSize) { f.fontSize = opts.fontSize; root.style.setProperty('--text-size', opts.fontSize + 'px'); }
 }
 /* A change of data-theme on <html> redraws every frame (R9.10); the colours themselves are CSS variables. */
-let themeWatched = false;
+let themeWatch: MutationObserver | undefined;
 function watchTheme(root: HTMLElement) {
-  if (themeWatched) return;
+  if (themeWatch) return;
   const doc = root.ownerDocument, win = doc.defaultView;
   if (!win || typeof win.MutationObserver !== 'function') return;
-  themeWatched = true;
-  new win.MutationObserver(() => { E.metricsGen++; frameRender(); }).observe(doc.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  themeWatch = new win.MutationObserver(() => { E.metricsGen++; frameRender(); });
+  themeWatch.observe(doc.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 }
 /* The CSS scale an ancestor's transform applies to frame F (1 without one): layout pixels are divided by it
    to place overlays, and measured rectangles are divided by it to get layout pixels (R9.9). */
@@ -565,6 +565,10 @@ function deleteFrame(f: EdFrame) {
     }
   }
   if (!E.frames.length) E.headless = true;
+  if (themeWatch && !E.frames.some(frame => frame.root && !frame.legacy)) {
+    themeWatch.disconnect();
+    themeWatch = undefined;
+  }
   Ed.tabs?.collectGenerated();
   frameEvent('blur', f);
   return true;
