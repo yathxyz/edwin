@@ -33,7 +33,9 @@ fn setup(name: &str) -> PathBuf {
   (evil-emacs-state)
   (evil-exit-emacs-state))
 (define-command (fixture-mark) (set-mark (point)))
-(define-command (fixture-back) (switch-to-buffer "*Brain Status*"))
+(define-command (fixture-back)
+  (switch-to-buffer "*Brain Status*")
+  (message "Back at Brain status"))
 (define-command (fixture-buffer-info)
   (let ((names (map buffer-name (buffer-list))) (dirty (buffer-modified-p)))
     (with-current-buffer (get-buffer-create " *fixture info*")
@@ -450,13 +452,16 @@ fn overlapping_body_opens_and_both_note_paths_reuse_the_live_draft() {
     wait_file(&mut t, &dir, "held-show-alpha-id");
     remote(&dir, r#"{"alpha-id":{"revision":2,"body":"Newer task body"}}"#);
     action(&mut t, "b", b"Newer task body");
-    t.keys("0iLocal: ").esc().keys("\x18R");
+    t.keys("0iLocal: ").esc();
+    // Drain the draft's edit redraw before we release the old request: it must see the
+    // dashboard selected, and only the subsequent reopen can redraw the edited body.
+    action(&mut t, "\x18R", b"Back at Brain status");
     let from = t.out.len();
     mark(&dir, "release-show-alpha-id");
     t.wait_for(from, b"Local: Newer task body");
     action(&mut t, "\x18I", b"Wrote info.out");
     let info = read(dir.join("info.out"));
-    assert!(info.starts_with("dirty\n"));
+    assert!(info.starts_with("dirty\n"), "{info}");
     assert_eq!(info.lines().filter(|l| l.contains("Brain body: Alpha next task")).count(), 1);
 
     t.keys("\x18R");
@@ -467,7 +472,7 @@ fn overlapping_body_opens_and_both_note_paths_reuse_the_live_draft() {
     action(&mut t, "b", b"Note draft: Original note body");
     action(&mut t, "\x18I", b"Wrote info.out");
     let info = read(dir.join("info.out"));
-    assert!(info.starts_with("dirty\n"));
+    assert!(info.starts_with("dirty\n"), "{info}");
     assert_eq!(info.lines().filter(|l| l.contains("note: Recent note")).count(), 1);
 }
 
