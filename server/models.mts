@@ -148,6 +148,12 @@ class RoundFlow {
   closed = false;
   bytes = 0;
   wake: (() => void) | undefined;
+  declare readonly checkSend: () => void;
+  beginReceive: (() => Gen<void>) | null;
+  received = false;
+  constructor(checkSend: () => void, beginReceive: () => Gen<void>) {
+    this.checkSend = checkSend; this.beginReceive = beginReceive;
+  }
 
   next(it: AsyncIterator<PiEvent>): Promise<IteratorResult<PiEvent>> {
     this.open = true;
@@ -522,10 +528,10 @@ export class Models {
     });
   }
 
-  *singleRoundG(b: Backend, req: ModelRequest): Gen<RoundResult> {
+  *singleRoundG(b: Backend, req: ModelRequest, checkSend: () => void, beginReceive: () => Gen<void>): Gen<RoundResult> {
     this.requireUsable(b, 'ai-request');
     return yield* this.trackG(b, req, function* (self, abort, deadline, usage) {
-      const flow = new RoundFlow();
+      const flow = new RoundFlow(checkSend, beginReceive);
       const close = () => flow.close();
       abort.signal.addEventListener('abort', close, { once: true });
       try {
@@ -600,7 +606,14 @@ export class Models {
       for (;;) {
         if (flow) abort.signal.throwIfAborted();
         const r: IteratorResult<PiEvent> = yield new S.Block(flow ? flow.next(it) : it.next(), `gptel ${b.name} ${hostOf(b.endpoint)}`);
-        if (flow) abort.signal.throwIfAborted();
+        if (flow) {
+          abort.signal.throwIfAborted();
+          if (flow.received && flow.beginReceive) {
+            const notify = flow.beginReceive; flow.beginReceive = null;
+            yield* notify();
+            abort.signal.throwIfAborted();
+          }
+        }
         if (r.done) break;
         if (r.value.type !== 'text_delta' || !r.value.delta) continue;
         if (flow) yield new RoundDelta(r.value.delta);
@@ -641,6 +654,7 @@ export class Models {
       for (let attempt = 0; ; attempt++) {
         let method = (init.method || 'POST').toUpperCase(), body = init.body;
         for (let hop = 0; ; hop++) {
+          try { flow?.checkSend(); } catch (e) { return fail(e); }
           const headers = new Headers(base);
           for (const [k, v] of [...headers]) {
             if (!v.includes(KEY_PLACEHOLDER)) continue;
@@ -657,12 +671,16 @@ export class Models {
             let next: URL;
             try { next = new URL(res.headers.get('location')!, u); } catch (e) { return fail(this.http.err('http-error', `${who}: a redirect from ${u.host} named no valid location`)); }
             if (cred && next.origin !== u.origin) fail(this.http.err('credential-origin', `${who}: ${u.host} redirected to another origin (${next.host}) while ${cred.__print()} was attached; the request was not followed`, [cred]));
-            if (flow && next.origin !== u.origin) return fail(this.http.err('user-error', 'AI request refused a redirect to another recipient'));
+            if (flow && next.href !== u.href) return fail(this.http.err('user-error', 'AI request refused a redirect to another recipient'));
             u = this.http.checkUrl(next.href, who);
             if ((res.status === 301 || res.status === 302 || res.status === 303) && method !== 'GET' && method !== 'HEAD') { method = 'GET'; body = undefined; }
             continue;
           }
-          if (res.ok) return flow ? flow.wrap(res, () => fail(this.http.err('http-error', 'AI round exceeded its response size limit'))) : res;
+          if (res.ok) {
+            if (!flow) return res;
+            flow.received = true;
+            return flow.wrap(res, () => fail(this.http.err('http-error', 'AI round exceeded its response size limit')));
+          }
           let text = '';
           if (flow) await res.body?.cancel();
           else text = await res.text();

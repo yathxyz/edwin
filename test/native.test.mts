@@ -152,8 +152,12 @@ test('host-native.ts routes previews through the native response callback withou
   const replies: ((bytes: Uint8Array | null) => void)[] = [];
   const ctx = vm.createContext({ __n: {
     encodeUtf8: (text: string) => new TextEncoder().encode(text),
-    decodeUtf8: (bytes: Uint8Array) => {
-      try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return null; }
+    decodeUtf8: (bytes: Uint8Array, normalizeCRLF?: true) => {
+      try {
+        const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+        return normalizeCRLF && text.includes('\r\n') && !/(^|[^\r])\n/.test(text)
+          ? [text.replace(/\r\n/g, '\n')] : text;
+      } catch { return null; }
     },
     windows: () => false, env: () => null, cwd: () => '/work', now: () => 0,
     moduleSuffix: () => null, realpath: () => null, edwind: () => null,

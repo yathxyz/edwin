@@ -1,6 +1,10 @@
 // Scheme-facing single rounds on edwind's cooperative scheduler and editor job registry.
-import { MAX_PROMPT_BYTES, RoundDelta, isLoopback } from './models.mts';
-import type { Backend, ChatMessage, ModelRequest, Models, RoundResult, ToolSpec, Usage } from './models.mts';
+import { installAiChat } from './ai-chat.mts';
+import { installAiContext } from './ai-context.mts';
+import { installAiSessions } from './ai-session.mts';
+import { canonicalFilePath } from './paths.mts';
+import { RoundDelta, isLoopback } from './models.mts';
+import type { Backend, ModelRequest, Models, RoundResult, ToolSpec, Usage } from './models.mts';
 import { Aborted, jsonToScheme } from './threads.mts';
 import type { SchemeGen, Thread } from './threads.mts';
 import type { Client } from './session.mts';
@@ -8,14 +12,17 @@ import type { EdBuffer, SchemeValue, Server } from './main.mts';
 
 type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
 type DestinationMarker = { buffer: EdBuffer | null; pos: number | null; release(): void };
-type Snapshot = { buffer: EdBuffer; start: number; end: number; revision: number; text: string };
-type Destination = { kind: 'value' } | { kind: 'chat'; buffer: EdBuffer } | { kind: 'region'; snapshot: Snapshot };
+type Snapshot = { buffer: EdBuffer; start: number; end: number; revision: number; text: string; file: string | null; canonical: string | null };
+type Destination = { kind: 'value' } | { kind: 'chat'; buffer: EdBuffer } | { kind: 'session-chat'; view: ChatView } | { kind: 'region'; snapshot: Snapshot };
+type ChatView = ReturnType<ReturnType<typeof installAiChat>['viewFor']>;
 type Event = { kind: 'start' } | { kind: 'text'; delta: string } | { kind: 'tool-call'; id: string; name: string; args: unknown }
   | { kind: 'usage'; usage: Usage } | { kind: 'stop'; reason: RoundResult['reason'] | 'cancelled' | 'error'; condition?: SchemeValue };
 type Stop = Extract<Event, { kind: 'stop' }>;
 type Ticket = PromiseWithResolvers<void>;
-type JobState = { token: object; client: Client | null; ctx: EdJobContext; stream: Stream | null };
-type Review = { client: Client; patch: string; snapshot: Snapshot; decision: PromiseWithResolvers<boolean>; reviewer: Thread | null };
+type JobState = { token: object; client: Client | null; ctx: EdJobContext; stream: Stream | null; session: unknown };
+type Approval = { decision: PromiseWithResolvers<boolean>; reviewer: Thread | null };
+type Review = Approval & { client: Client; patch: string; snapshot: Snapshot };
+type Disclosure = Approval & { recipient: string; files: string[] };
 class Stream {
   readonly id: number;
   readonly state: JobState;
@@ -51,6 +58,7 @@ export function installAi(server: Server, models: Models) {
   const destinations = new WeakMap<object, Destination>();
   const chatWriters = new WeakSet<EdBuffer>();
   const reviews = new Map<EdBuffer, Review>();
+  const disclosures = new Map<Client, Disclosure>();
   let pending = 0, requestId = 0;
   const intern = (s: string): SchemeValue => S.intern(s);
   const alist = (rows: [string, SchemeValue][]): SchemeValue => S.listOf(rows.map(([k, v]) => S.cons(intern(k), v)));
@@ -70,6 +78,9 @@ export function installAi(server: Server, models: Models) {
     if (gen) proc.gen = gen;
   };
   const blocking = (name: string, args: string, doc: string, gen: (argv: SchemeValue[]) => SchemeGen) => D(name, args, doc, () => { throw error(`${name}: cannot wait here`); }, gen);
+  const context = installAiContext(server, D);
+  const sessions = installAiSessions(server, D);
+  const chat = installAiChat(server, sessions, () => [...models.backends.keys()], context.checkSourceFile);
   const checkTarget = (snap: Snapshot) => {
     if (!alive(snap.buffer) || snap.buffer.ver !== snap.revision) throw error('AI rewrite discarded: the buffer changed or was closed');
     Ed.checkRO(snap.buffer);
@@ -108,6 +119,8 @@ export function installAi(server: Server, models: Models) {
 
   function start(name: string, fn: (token: object) => SchemeGen, key: unknown) {
     const parent = threads.current, client = parent?.client?.kind === 'frame' ? parent.client : null;
+    const logged = sessions.isSession(key);
+    if (logged) sessions.assertOpen(key);
     const buffer = Ed.E.current;
     const lane = key === false ? undefined : lanes.get(key) ?? [];
     if (pending >= MAX_JOBS || (lane && lane.length >= MAX_SESSION_JOBS)) throw error('AI job queue is full');
@@ -140,9 +153,10 @@ export function installAi(server: Server, models: Models) {
           }
           ctx.throwIfCancelled();
           ctx.progress({ message: 'Running' });
-          const state: JobState = { token: cancelToken(), ctx, client, stream: null };
+          const state: JobState = { token: cancelToken(), ctx, client, stream: null, session: key };
           const thread = threads.spawn(function* (t) {
             current.set(t, state);
+            if (logged) sessions.bindRunningJob(key, job);
             try { return yield* fn(state.token); }
             finally {
               state.stream?.close(); state.stream = null;
@@ -155,6 +169,7 @@ export function installAi(server: Server, models: Models) {
         } finally { release(); }
       });
     } catch (e) { release(); throw e; }
+    if (logged) sessions.bindJob(key, job);
     void job.promise.then(undefined, () => { if (!started) release(); });
     return job;
   }
@@ -220,17 +235,7 @@ export function installAi(server: Server, models: Models) {
     const b = models.backendNamed(backend, 'ai-request');
     const fields = readFields(options, 'ai-request options');
     const remote = !isLoopback(b.endpoint);
-    const msg: ChatMessage[] = [], tools: ToolSpec[] = [];
-    let bytes = 0;
-    for (const m of S.arr(messages)) {
-      const f = readFields(m, 'ai-message'), role = textName(f.get('role'), 'ai-message'), content = S.str(f.get('text'), 'ai-message');
-      if (role !== 'system' && role !== 'user' && role !== 'assistant') throw error('ai-message: role must be system, user or assistant');
-      if (remote && (role !== 'user' || f.get('source') !== false)) throw error('AI request refused: remote recipients only receive unsourced user prompts');
-      bytes += Buffer.byteLength(content);
-      if (bytes > MAX_PROMPT_BYTES || msg.length >= 1024) throw error('AI request exceeded its message budget');
-      msg.push({ role, content });
-    }
-    if (!msg.length) throw error('ai-request: no messages');
+    const tools: ToolSpec[] = [];
     let schemaBytes = 0, schemaNodes = 0;
     const encode = (v: SchemeValue, depth = 0): unknown => {
       if (depth > 32 || ++schemaNodes > 8192) throw error('AI tool schema is too complex');
@@ -260,15 +265,76 @@ export function installAi(server: Server, models: Models) {
     }
     const choice = fields.get('tier'), selectedModel = fields.get('model');
     const { model, tier } = models.resolve(b, choice instanceof S.Sym ? choice.name : choice, selectedModel instanceof S.Sym ? selectedModel.name : selectedModel);
-    const req: ModelRequest = { model, tier, messages: msg, tools, caller: 'ai' };
+    const req: ModelRequest = { model, tier, messages: [], tools, caller: 'ai' };
     const tokens = fields.get('max-tokens'), temperature = fields.get('temperature');
     if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0) req.maxTokens = tokens;
     if (typeof temperature === 'number' && Number.isFinite(temperature)) req.temperature = temperature;
-    const endpoint = b.endpoint, session = fields.get('session') ?? false;
-    const stream = new Stream(++requestId, state, b, model ?? false, () => alist([['recipient', endpoint], ['session', session]]), models.singleRoundG(b, req));
+    const session = fields.get('session') ?? state.session;
+    if (sessions.isSession(session) && session !== state.session) throw error('ai-request: run this session on its own ai-start queue');
+    const scope = context.scope(b, fields.get('project') ?? false, session), id = ++requestId;
+    const input = context.capture(messages);
+    const check = () => state.ctx.throwIfCancelled();
+    const producer = function* (): Gen<RoundResult> {
+      const prepared = yield* context.prepare(input, fields.get('transforms') ?? S.NIL, scope, b, snapshotSource, check,
+        (recipient, files) => disclose(state, recipient, files));
+      req.messages = prepared.messages;
+      const envelope = { requestId: id, messageCount: req.messages.length, toolCount: tools.length, sourceIds: prepared.sourceIds };
+      yield* context.transportBefore(scope, 'send', envelope, check);
+      let received = false;
+      let result: RoundResult;
+      try {
+        result = yield* models.singleRoundG(b, req, () => { check(); prepared.recheck(); }, function* () {
+          received = true;
+          yield* context.transportAfter(scope, 'send', envelope, 'sent', check);
+          yield* context.transportBefore(scope, 'receive', envelope, check);
+        });
+      } catch (e) {
+        if (!state.ctx.cancelled && !(e instanceof S.Unwind) && !(e instanceof S.Interrupt)) {
+          if (!received) yield* context.transportAfter(scope, 'send', envelope, 'error', check);
+          else yield* context.transportAfter(scope, 'receive', envelope, 'error', check);
+        }
+        throw e;
+      }
+      yield* context.transportAfter(scope, 'receive', envelope, result.reason, check);
+      return result;
+    };
+    const stream = new Stream(id, state, b, model ?? false, () => alist([...readFields(scope, 'AI scope')]), producer());
     state.stream = stream;
     state.ctx.progress({ message: 'Thinking' });
     return stream;
+  }
+
+  function snapshotSource(source: SchemeValue) {
+    const snap = snapshots.get(source);
+    if (!snap) return null;
+    let valid = alive(snap.buffer) && (snap.buffer.file || null) === snap.file && snap.buffer.ver === snap.revision;
+    if (valid && snap.file) {
+      try { valid = canonicalFilePath(snap.file) === snap.canonical; } catch { valid = false; }
+    }
+    return { file: snap.file, valid };
+  }
+
+  function* disclose(state: JobState, recipient: string, files: string[]): Gen<boolean> {
+    const client = state.client;
+    if (!client || client.closed) throw error('AI disclosure needs the live initiating frame');
+    if (disclosures.has(client)) throw error('This frame already has an AI disclosure awaiting review');
+    const decision = Promise.withResolvers<boolean>();
+    const proposal: Disclosure = { recipient, files, decision, reviewer: null };
+    disclosures.set(client, proposal);
+    state.ctx.progress({ message: 'Awaiting M-x ai-review-disclosure' });
+    client.send({ t: 'msg', level: 'info', text: 'AI disclosure ready: M-x ai-review-disclosure' });
+    try {
+      return (yield new S.Block(decision.promise, 'AI disclosure approval')) === true;
+    } finally {
+      disclosures.delete(client);
+      if (proposal.reviewer?.ask) proposal.reviewer.interrupt(new S.SchemeError('quit', 'AI disclosure withdrawn', []));
+    }
+  }
+
+  function* acceptReview(thread: Thread, kind: string, prompt: string, preview: string): Gen<boolean> {
+    const answer: unknown = yield* threads.askG(thread, kind, prompt, undefined, undefined, preview);
+    return !!answer && typeof answer === 'object' && 'review' in answer && answer.review === true
+      && 'approved' in answer && answer.approved === true;
   }
 
   function* review(state: JobState, snapshot: Snapshot, replacement: string): Gen<boolean> {
@@ -302,11 +368,14 @@ export function installAi(server: Server, models: Models) {
     if (dest.kind === 'region') checkTarget(dest.snapshot);
     const fragments: string[] = [], calls: SchemeValue[] = [];
     let usage: SchemeValue = false, stop: Stop | undefined, applied = false;
-    const state = stream.state, chat = dest.kind === 'chat' ? dest.buffer : null;
+    const state = stream.state, legacyChat = dest.kind === 'chat' ? dest.buffer : null;
     let marker: DestinationMarker | null = null;
-    if (chat) {
-      if (!alive(chat) || chatWriters.has(chat)) throw error('AI chat buffer is closed or already streaming');
-      Ed.checkRO(chat); chatWriters.add(chat);
+    const sessionView = dest.kind === 'session-chat' ? dest.view : null;
+    if (sessionView && sessionView.session !== state.session) throw error('ai-collect: run this chat destination on its ai-start session queue');
+    let pendingText: ReturnType<typeof chat.begin> | null = null;
+    if (legacyChat) {
+      if (!alive(legacyChat) || chatWriters.has(legacyChat)) throw error('AI chat buffer is closed or already streaming');
+      Ed.checkRO(legacyChat); chatWriters.add(legacyChat);
     }
     try {
       for (;;) {
@@ -314,15 +383,17 @@ export function installAi(server: Server, models: Models) {
         if (!event) break;
         switch (event.kind) {
           case 'start':
-            if (chat) {
-              const at = chat.rope.length;
-              marker = new Ed.Marker(chat, at, 'after').set(chat, at);
+            if (legacyChat) {
+              const at = legacyChat.rope.length;
+              marker = new Ed.Marker(legacyChat, at, 'after').set(legacyChat, at);
               appendAt(marker!, `${at ? '\n\n' : ''}Assistant (${stream.backend.name}):\n`);
             }
+            if (sessionView) pendingText = chat.begin(sessionView, stream.backend.name);
             break;
           case 'text': {
             fragments.push(event.delta);
             if (marker) appendAt(marker, event.delta);
+            pendingText?.write(event.delta);
             break;
           }
           case 'tool-call': calls.push(eventValue(stream, event)); break;
@@ -336,14 +407,16 @@ export function installAi(server: Server, models: Models) {
       return alist([['text', text], ['calls', S.listOf(stop.reason === 'tools' ? calls : [])], ['usage', usage],
         ['reason', intern(stop.reason)], ['condition', stop.condition ?? false], ['applied', applied]]);
     } finally {
-      if (chat) { marker?.release(); chatWriters.delete(chat); }
+      pendingText?.close();
+      if (legacyChat) { marker?.release(); chatWriters.delete(legacyChat); }
       if (state.stream === stream) { stream.close(); state.stream = null; }
     }
   }
 
   L.defvar('ai-chunk-hook', S.NIL, 'Observe (request-id delta scope) before an AI text delta is delivered. Return values are ignored.');
-  D('ai-message', 'role text [source]', 'Make an AI message. SOURCE is local provenance, never sent to the model.', ([role, value, source = false]) =>
-    alist([['role', intern(textName(role, 'ai-message'))], ['text', S.str(value, 'ai-message')], ['source', source]]));
+  const message = (role: SchemeValue, value: SchemeValue, source: SchemeValue = false) =>
+    alist([['role', intern(textName(role, 'ai-message'))], ['text', S.str(value, 'ai-message')], ['source', source]]);
+  D('ai-message', 'role text [source]', 'Make an AI message. SOURCE is local provenance, never sent to the model.', ([role, value, source]) => message(role, value, source));
   D('ai-start', 'label procedure [session]', 'Run PROCEDURE with a cancel value in an owner-side editor job. Non-false SESSION is a FIFO identity.', ([label, proc, session = false]) => {
     const fn = S.proc(proc, 'ai-start');
     return start(S.str(label, 'ai-start'), token => S.applyG(fn, [token]), session);
@@ -378,18 +451,66 @@ export function installAi(server: Server, models: Models) {
   D('ai-region', 'buffer start end', 'Snapshot a live BUFFER at one-based offsets [START, END).', ([buf, from, to]) => {
     const buffer = Ed.toBuffer(buf), start = S.num(from, 'ai-region') - 1, end = S.num(to, 'ai-region') - 1;
     if (!alive(buffer) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > buffer.rope.length) throw error('ai-region: invalid live buffer range');
+    const file: string | null = buffer.file || null, canonical = context.checkSourceFile(file);
     const text = buffer.rope.slice(start, end), revision = buffer.ver;
-    const snapshot = alist([['text', text], ['buffer', buffer], ['start', from], ['end', to], ['revision', revision], ['source', buffer.file || buffer.name]]);
-    snapshots.set(snapshot, { buffer, start, end, revision, text });
+    const snapshot = alist([['text', text], ['buffer', buffer], ['start', from], ['end', to], ['revision', revision], ['source', file || buffer.name]]);
+    snapshots.set(snapshot, { buffer, start, end, revision, text, file, canonical });
     return snapshot;
   });
-  D('ai-destination', 'kind target', 'Make a value (#f), chat (buffer) or region (ai-region snapshot) destination.', ([kind, target]) => {
+  D('ai-destination', 'kind target', 'Make a value (#f), chat ((session . buffer) or legacy buffer), or region (ai-region snapshot) destination.', ([kind, target]) => {
     const handle = Object.freeze({ __print: () => '#<ai-destination>' });
     if (kind === intern('value') && target === false) destinations.set(handle, { kind: 'value' });
+    else if (kind === intern('chat') && target instanceof S.Pair && sessions.isSession(target.car)) {
+      destinations.set(handle, { kind: 'session-chat', view: chat.viewFor(target.car, Ed.toBuffer(target.cdr)) });
+    }
     else if (kind === intern('chat')) destinations.set(handle, { kind: 'chat', buffer: Ed.toBuffer(target) });
     else if (kind === intern('region') && snapshots.has(target)) destinations.set(handle, { kind: 'region', snapshot: snapshots.get(target)! });
     else throw error('ai-destination: expected value, chat or region with its corresponding target');
     return handle;
+  });
+  D('ai-chat-view', 'session', 'Return the shared, read-only chat buffer for SESSION.', ([session]) => chat.viewFor(session).buffer!.ed);
+  D('ai-chat-session', '[buffer]', 'Return the session of a chat buffer (default current), or #f.', ([buffer]) =>
+    chat.sessionAt(buffer === undefined ? Ed.E.current : Ed.toBuffer(buffer)));
+  function submit(session: SchemeValue, value: SchemeValue, backend: SchemeValue, opts = S.NIL) {
+    sessions.assertOpen(session);
+    const text = S.str(value, 'ai-chat-submit'), recipient = models.backendNamed(backend, 'ai-chat-submit');
+    if (!text.trim()) throw error('Enter a chat message first');
+    const view = chat.viewFor(session), input = message(intern('user'), text);
+    return start('AI chat', function* (cancel) {
+      yield* sessions.append(session, 'message', input);
+      // A remote chat sends only the freshly entered prompt, not a replay of the visible transcript.
+      const prompt = isLoopback(recipient.endpoint) ? sessions.history(session) : S.listOf([input]);
+      const reply = yield* collect(request(prompt, S.NIL, recipient, opts, cancel), { kind: 'session-chat', view });
+      const result = readFields(reply, 'AI reply');
+      if (result.get('reason') === intern('done')) yield* sessions.append(session, 'reply', reply);
+      else throw result.get('condition') || error(`AI chat ended without a final reply (${textName(result.get('reason'), 'AI reply')})`);
+      return reply;
+    }, session);
+  }
+  D('ai-chat-submit', 'session text backend [options]', 'Append a prompt and submit a plain chat turn as an editor job.', ([session, text, backend, opts]) =>
+    submit(session, text, backend, opts));
+  D('%ai-chat-send', 'text backend', 'Submit a plain chat turn from the selected session view.', ([text, backend]) => {
+    const session = chat.sessionAt(Ed.E.current);
+    if (session === false) throw error('Open a session first with M-x ai-chat');
+    submit(session, text, backend);
+    return S.UNSPEC;
+  });
+  blocking('%ai-chat-close-session', '', 'Close the session of the current chat view without deleting its history.', function* () {
+    const session = chat.sessionAt(Ed.E.current);
+    if (session === false) throw error('Open a session first with M-x ai-chat');
+    return yield* S.applyG(L.toFn(intern('ai-session-close!')), [session]);
+  });
+  blocking('%ai-review-disclosure', '', 'Review the calling frame’s pending model disclosure.', function* () {
+    const thread = threads.current, client = thread?.client, proposal = client && disclosures.get(client);
+    if (!client || !proposal || proposal.reviewer) throw error('No pending AI disclosure for this frame');
+    proposal.reviewer = thread;
+    let approved = false;
+    try {
+      const preview = `Recipient: ${JSON.stringify(proposal.recipient)}\n\nFile sources:\n${proposal.files.map(p => `- ${JSON.stringify(p)}`).join('\n')}\n`;
+      const yes = yield* acceptReview(thread!, 'ai-disclosure', 'Send these sources to the recipient? (yes or no; C-v/M-v scroll) ', preview);
+      approved = yes && disclosures.get(client) === proposal;
+    } finally { proposal.decision.resolve(approved); }
+    return approved;
   });
   blocking('%ai-review-rewrite', '', 'Review a pending AI rewrite from this frame in its target buffer.', function* () {
     const thread = threads.current, b = Ed.E.current, proposal = reviews.get(b);
@@ -398,13 +519,13 @@ export function installAi(server: Server, models: Models) {
     let approved = false;
     try {
       checkTarget(proposal.snapshot);
-      const answer: unknown = yield* threads.askG(thread, 'ai-rewrite', 'Apply this AI rewrite? (yes or no; C-v/M-v scroll) ', undefined, undefined, proposal.patch);
-      approved = reviews.get(b) === proposal && !!answer && typeof answer === 'object'
-        && 'review' in answer && answer.review === true && 'approved' in answer && answer.approved === true;
+      const yes = yield* acceptReview(thread, 'ai-rewrite', 'Apply this AI rewrite? (yes or no; C-v/M-v scroll) ', proposal.patch);
+      approved = yes && reviews.get(b) === proposal;
     } finally { proposal.decision.resolve(approved); }
     return approved;
   });
   server.onDisconnect(client => {
+    disclosures.get(client)?.decision.resolve(false);
     for (const proposal of reviews.values()) if (proposal.client === client) proposal.decision.resolve(false);
   });
 }

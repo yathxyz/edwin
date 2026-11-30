@@ -1,0 +1,432 @@
+// Owner-side message provenance and disclosure policy. Nothing here reads file contents.
+import fs from 'node:fs';
+import path from 'node:path';
+import type { SchemeValue, Server } from './main.mts';
+import { isLoopback, MAX_PROMPT_BYTES } from './models.mts';
+import type { Backend, ChatMessage } from './models.mts';
+import { canonicalFilePath, pathToId, under } from './paths.mts';
+import { Aborted } from './threads.mts';
+import type { SchemeGen } from './threads.mts';
+
+type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
+type Define = (name: string, args: string, doc: string, fn: (argv: SchemeValue[]) => SchemeValue,
+  gen?: (argv: SchemeValue[]) => SchemeGen) => void;
+type Check = () => void;
+type SnapshotSource = (source: SchemeValue) => { file: string | null; valid: boolean } | null;
+type Approve = (recipient: string, files: string[]) => Gen<boolean>;
+type Direction = 'send' | 'receive';
+type Message = { role: 'user' | 'assistant' | 'system'; content: string; source: SchemeValue; direct: boolean };
+type Identity = { file: string; dev: bigint; ino: bigint };
+type Project = Identity & { input: string };
+type Scope = { backend: Backend; endpoint: string; recipient: string | null; project: Project | false | null };
+type Rule = { input: string; canonical: string | null; allow: string[][]; deny: string[][] };
+
+const MAX_MESSAGES = 1024, MAX_HOOKS = 256, MAX_SOURCES = 1024, MAX_RULES = 256;
+const SECRET_NAME = /^(?:\.env(?:\..*)?|\.ssh|\.gnupg|\.git|\.aws|\.azure|\.kube|\.docker|\.codex|\.npmrc|\.netrc|_netrc|\.pypirc|\.git-credentials|\.vault-token|\.authinfo(?:\.gpg)?|(?:[._-])?(?:credentials?|secrets?)(?:[._-].*)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:[._-].*)?)$/i;
+const SECRET_SUFFIX = /(?:\.(?:pem|key|p12|pfx|pkcs12|keystore|jks|tfstate)|[_-]credentials\.json)$/i;
+const SOURCE_ID = /^source-[1-9]\d*$/;
+const BEFORE_REQUEST = 'ai-before-request-hook', BEFORE_TRANSPORT = 'ai-transport-before-hook', AFTER_TRANSPORT = 'ai-transport-after-hook';
+
+function recipientOf(endpoint: string): string | null {
+  try {
+    const url = new URL(endpoint);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    url.username = url.password = url.search = url.hash = '';
+    return url.href;
+  } catch { return null; }
+}
+
+function identity(input: string, directory: boolean): Identity | null {
+  if (!path.isAbsolute(input)) return null;
+  try {
+    const file = canonicalFilePath(input), st = fs.statSync(file, { bigint: true });
+    if (directory ? !st.isDirectory() : !st.isFile()) return null;
+    return { file, dev: st.dev, ino: st.ino };
+  } catch { return null; }
+}
+
+const sameIdentity = (a: Identity | null, b: Identity) => a !== null && a.file === b.file && a.dev === b.dev && a.ino === b.ino;
+const relative = (file: string, root: string) => under(file, root) ? pathToId(path.relative(root, file)) || null : null;
+
+// Project-relative globs: * and ? match within a component; a ** component spans
+// zero or more components. The same grammar matches dotfiles for allows and denies.
+function matchComponent(pattern: string, value: string): boolean {
+  let p = 0, v = 0, star = -1, retry = 0;
+  while (v < value.length) {
+    if (pattern[p] === '*') { star = p++; retry = v; }
+    else if (pattern[p] === '?' || pattern[p] === value[v]) { p++; v++; }
+    else if (star >= 0) { p = star + 1; v = ++retry; }
+    else return false;
+  }
+  while (pattern[p] === '*') p++;
+  return p === pattern.length;
+}
+
+function matchPath(pattern: string[], value: string[]): boolean {
+  let p = 0, v = 0, star = -1, retry = 0;
+  while (v < value.length) {
+    if (pattern[p] === '**') { star = p++; retry = v; }
+    else if (p < pattern.length && matchComponent(pattern[p], value[v])) { p++; v++; }
+    else if (star >= 0) { p = star + 1; v = ++retry; }
+    else return false;
+  }
+  while (pattern[p] === '**') p++;
+  return p === pattern.length;
+}
+
+export function installAiContext(server: Server, D: Define) {
+  const { L } = server, { S } = L;
+  const intern = (name: string) => S.intern(name);
+  const alist = (rows: [string, SchemeValue][]) => S.listOf(rows.map(([key, value]) => S.cons(intern(key), value)));
+  const error = (message: string) => new S.SchemeError('user-error', message, []);
+  const refused = (reason: string) => error(`AI request refused: ${reason}`);
+  const scopes = new WeakMap<object, Scope>();
+  const groups = new WeakMap<object, SchemeValue[]>();
+  const derived = new WeakSet<object>();
+  const ids = new WeakMap<object, string>();
+  const captures = new WeakMap<object, Message[]>();
+  const unavailable = intern('ai-unavailable-source');
+  const localHistory = intern('ai-history-source');
+  let sourceId = 0;
+
+  const audit = (decision: 'allow' | 'deny', sourceIds: string[]) =>
+    server.log.info('ai', { event: 'disclosure', decision, sourceIds });
+  function idOf(source: SchemeValue): string {
+    if (!source || typeof source !== 'object') return 'unknown';
+    let id = ids.get(source);
+    if (id === undefined) { id = `source-${++sourceId}`; ids.set(source, id); }
+    return id;
+  }
+
+  // S.arr does not bound/cycle-check arbitrarily mutated Scheme lists.
+  function list(value: SchemeValue, who: string, limit: number, visit: (item: SchemeValue) => void): void {
+    let length = 0;
+    while (value instanceof S.Pair) {
+      if (++length > limit) throw error(`${who}: exceeded list budget`);
+      visit(value.car); value = value.cdr;
+    }
+    if (value !== S.NIL) throw error(`${who}: expected a proper list`);
+  }
+
+  function hookFns(name: string): SchemeValue[] {
+    const value = L.get(name);
+    if (value instanceof S.Pair) {
+      let splice = false;
+      list(value, name, MAX_HOOKS, x => { if (x === true) splice = true; });
+      if (splice) {
+        const defaults = L.hooking.defaultValue(name);
+        if (defaults !== value && defaults instanceof S.Pair) list(defaults, name, MAX_HOOKS, () => {});
+      }
+    }
+    const hooks = L.hookFns(name);
+    if (hooks.length > MAX_HOOKS) throw error(`${name}: exceeded hook budget`);
+    return hooks;
+  }
+
+  function readMessages(value: SchemeValue, who: string, previous?: Map<object, Message>): Message[] {
+    const messages: Message[] = [];
+    let bytes = 0;
+    list(value, who, MAX_MESSAGES, item => {
+      let role: SchemeValue, content: SchemeValue, source: SchemeValue;
+      let seen = 0;
+      list(item, who, 3, p => {
+        if (!(p instanceof S.Pair)) throw error(`${who}: expected an ai-message alist`);
+        switch (p.car) {
+          case intern('role'): role = p.cdr instanceof S.Sym ? p.cdr.name : p.cdr; seen |= 1; break;
+          case intern('text'): content = p.cdr; seen |= 2; break;
+          case intern('source'): source = p.cdr; seen |= 4; break;
+          default: throw error(`${who}: expected role, text and source fields`);
+        }
+      });
+      if (seen !== 7 || (role !== 'user' && role !== 'system' && role !== 'assistant') || typeof content !== 'string')
+        throw error(`${who}: expected an ai-message with a valid role and text`);
+      bytes += Buffer.byteLength(content);
+      if (bytes > MAX_PROMPT_BYTES) throw error(`${who}: exceeded message byte budget`);
+      const old = previous?.get(item);
+      const direct = source === false && (previous ? !!old && old.role === role && old.content === content : !derived.has(item));
+      messages.push({ role, content, source, direct });
+    });
+    return messages;
+  }
+
+  // Only the exact unchanged messages offered to a stage retain direct origin.
+  // Copies also keep mutations inside callbacks from changing the request inputs or log.
+  function expose(messages: Message[], direct?: Map<object, Message>): SchemeValue {
+    return S.listOf(messages.map(message => {
+      const { role, content, source } = message;
+      const provenance = !direct && !message.direct && source === false ? unavailable : source;
+      const value = alist([['role', intern(role)], ['text', content], ['source', provenance]]);
+      if (message.direct) direct?.set(value, message);
+      else derived.add(value);
+      return value;
+    }));
+  }
+
+  function control(e: unknown): boolean {
+    return e instanceof Aborted || e instanceof S.Unwind || e instanceof S.Interrupt;
+  }
+
+  function* stage(proc: SchemeValue, messages: Message[], scope: SchemeValue, who: string, check: Check, hook: boolean): Gen<Message[]> {
+    check();
+    const direct = new Map<object, Message>(), input = expose(messages, direct);
+    let result: SchemeValue;
+    try { result = yield* S.applyG(L.toFn(proc), [input, scope]); }
+    catch (e) {
+      check();
+      if (control(e)) throw e;
+      throw error(`${who}: procedure failed`);
+    }
+    check();
+    return hook && result === false ? messages : readMessages(result, who, direct);
+  }
+
+  function capture(messages: SchemeValue): SchemeValue {
+    const handle = {};
+    try { captures.set(handle, readMessages(messages, 'ai-request')); }
+    catch (e) { audit('deny', []); throw e; }
+    return handle;
+  }
+
+  function* transform(messages: SchemeValue, transforms: SchemeValue, scope: SchemeValue, check: Check): Gen<Message[]> {
+    check();
+    let current = captures.get(messages) ?? readMessages(messages, 'ai-context');
+    const procs: SchemeValue[] = [];
+    if (transforms !== false && transforms !== undefined) list(transforms, 'ai-context transforms', MAX_HOOKS, x => procs.push(x));
+    for (const proc of procs) current = yield* stage(proc, current, scope, 'ai-context', check, false);
+    return current;
+  }
+
+  function scope(backend: Backend, project: SchemeValue, session: SchemeValue): SchemeValue {
+    const endpoint = backend.endpoint, recipient = recipientOf(endpoint);
+    const root = typeof project === 'string' ? identity(project, true) : null;
+    const value = alist([['backend', backend.name], ['project', root?.file ?? false], ['recipient', recipient ?? false], ['session', session]]);
+    scopes.set(value, { backend, endpoint, recipient, project: root ? { ...root, input: project } : L.absent(project) ? false : null });
+    // The scope fields are facts, not a mechanism for rewriting the recipient or grant.
+    for (let p = value; p instanceof S.Pair; p = p.cdr) { Object.freeze(p.car); Object.freeze(p); }
+    return value;
+  }
+
+  const configIdentity = () => server.cfg.configFile ? identity(server.cfg.configFile, false) : null;
+  function identifySourceFile(file: string, config: Identity | null): Identity {
+    const protectedPath = (p: string) => /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(p)
+      || p.split(/[/\\]/).some(part => SECRET_NAME.test(part) || SECRET_SUFFIX.test(part))
+      || server.auth.inRefused(p) || server.auth.inState(p);
+    if (!path.isAbsolute(file)) throw refused('context source is not an absolute local file');
+    const absolute = path.resolve(file);
+    if (protectedPath(file) || absolute !== file && protectedPath(absolute)) throw refused('context source is a protected file');
+    const target = identity(file, false);
+    if (!target) throw refused('context source is not an existing local file');
+    if (target.file !== absolute && target.file !== file && protectedPath(target.file))
+      throw refused('context source is a protected file');
+    try { server.auth.agent?.checkNamed(target.file); }
+    catch { throw refused('context source is a protected file'); }
+    if (config && (config.file === target.file || config.dev === target.dev && config.ino === target.ino))
+      throw refused('context source is a protected file');
+    return target;
+  }
+
+  function checkSourceFile(file: string | null): string | null {
+    if (file === null) return null;
+    try { return identifySourceFile(file, configIdentity()).file; }
+    catch (e) { audit('deny', []); throw e; }
+  }
+
+  function fileRules(value: SchemeValue): Rule[] {
+    const rules: Rule[] = [];
+    if (L.absent(value)) return rules;
+    const bad = () => refused('invalid backend file rules');
+    let patternCount = 0;
+    list(value, 'AI file rules', MAX_RULES, item => {
+      let root: string | undefined, a: string[][] | undefined, d: string[][] | undefined;
+      const patterns = (input: SchemeValue): string[][] => {
+        const out: string[][] = [];
+        list(input, 'AI file rule patterns', MAX_RULES, glob => {
+          if (++patternCount > MAX_RULES || typeof glob !== 'string' || glob.length > 512 || /[\\:[\]{}()!\x00-\x1f\x7f]/.test(glob)) throw bad();
+          const parts = glob.split('/');
+          if (parts.some(p => !p || p === '.' || p === '..' || p !== '**' && p.includes('**'))) throw bad();
+          out.push(parts);
+        });
+        return out;
+      };
+      list(item, 'AI file rule', 3, field => {
+        if (!(field instanceof S.Pair)) throw bad();
+        if (field.car === intern('project') && root === undefined && typeof field.cdr === 'string' && path.isAbsolute(field.cdr)) root = field.cdr;
+        else if (field.car === intern('allow') && a === undefined) a = patterns(field.cdr);
+        else if (field.car === intern('deny') && d === undefined) d = patterns(field.cdr);
+        else throw bad();
+      });
+      if (root === undefined) throw bad();
+      if (a?.length || d?.length) {
+        const input = path.resolve(root), canonical = identity(root, true)?.file ?? null;
+        // A rule's alias can only restrict grants, not move them.
+        rules.push({ input, canonical, allow: input === canonical ? a ?? [] : [], deny: d ?? [] });
+      }
+    });
+    return rules;
+  }
+
+  function* prepare(messages: SchemeValue, transforms: SchemeValue, value: SchemeValue, backend: Backend,
+      snapshotSource: SnapshotSource, check: Check, approve?: Approve): Gen<{ messages: ChatMessage[]; sourceIds: string[]; recheck(): void }> {
+    let sourceIds: string[] = [];
+    try {
+      let current = yield* transform(messages, transforms, value, check);
+      for (const hook of hookFns(BEFORE_REQUEST)) current = yield* stage(hook, current, value, BEFORE_REQUEST, check, true);
+      if (!current.length) throw refused('no messages');
+      const s = scopes.get(value), remote = !isLoopback(backend.endpoint);
+      const sources = new Map<SchemeValue, boolean>();
+      const usedGroups = new Set<object>();
+      for (const message of current) {
+        if (message.source === false) continue;
+        const set = groups.get(message.source);
+        if (set) {
+          if (usedGroups.has(message.source)) continue;
+          usedGroups.add(message.source);
+          for (const member of set) sources.set(member, true);
+        } else if (!sources.has(message.source)) sources.set(message.source, false);
+        if (sources.size > MAX_SOURCES) throw refused('exceeded source budget');
+      }
+      sourceIds = [...new Set(Array.from(sources.keys(), idOf))];
+      for (const message of current) {
+        if (message.source === false && (!message.direct || remote && message.role !== 'user'))
+          throw refused(remote ? 'remote recipients only receive unchanged unsourced user prompts or approved file context' : 'derived context needs explicit sources');
+      }
+      if (!s || s.backend !== backend || s.recipient === null || s.project === null) throw refused('invalid disclosure scope');
+      const { project, recipient } = s;
+      const validated = new Map<SchemeValue, Identity | null>();
+      const verify = (recheck: boolean) => {
+        check();
+        if (s.endpoint !== backend.endpoint || (project && !sameIdentity(identity(project.input, true), project)))
+          throw refused('recipient or project changed');
+        if (!sources.size) return;
+        const rules = fileRules(backend.fileRules);
+        const config = configIdentity();
+        const matches = (globs: string[][], file: string | null) => {
+          if (!file || !globs.length) return false;
+          const parts = file.split('/');
+          return globs.some(glob => matchPath(glob, parts));
+        };
+        for (const [source, mustBeSnapshot] of sources) {
+          const snap = snapshotSource(source);
+          let target: Identity | null = null;
+          if (!snap) {
+            if (mustBeSnapshot || remote || (project && source !== localHistory) || !(source instanceof S.Sym) || source === unavailable)
+              throw refused('unknown context source');
+          } else {
+            if (!snap.valid) throw refused('snapshot source changed or was closed');
+            if (snap.file !== null) target = identifySourceFile(snap.file, config);
+            if (project && (!target || !relative(target.file, project.file))) throw refused('context file is outside the project');
+            if (remote && !project) throw refused('remote file context needs an explicit project');
+            if (target) {
+              let granted = !remote;
+              const input = path.resolve(snap.file!);
+              for (const rule of rules) {
+                const real = rule.canonical && relative(target.file, rule.canonical);
+                const scoped = project && project.file === rule.canonical;
+                // Denies apply to any matching path even when no project was supplied;
+                // grants use only the actual file under the explicitly selected project.
+                if (rule.deny.length && (matches(rule.deny, real) || matches(rule.deny, relative(input, rule.input))
+                    || (rule.canonical && matches(rule.deny, relative(input, rule.canonical)))
+                    || (project && scoped && matches(rule.deny, relative(input, path.resolve(project.input))))))
+                  throw refused('context file denied by backend rules');
+                if (!granted && scoped && matches(rule.allow, real)) granted = true;
+              }
+              if (!granted) throw refused('context file is not granted to this recipient');
+            }
+          }
+          if (recheck) {
+            const prior = validated.get(source)!;
+            if (prior === null ? target !== null : !sameIdentity(target, prior)) throw refused('context file changed during approval');
+          } else validated.set(source, target);
+        }
+      };
+      verify(false);
+      if (remote && validated.size) {
+        const files = [...new Set(Array.from(validated.values(), target => target!.file))].sort();
+        if (!approve) throw refused('file disclosure needs approval in the calling frame');
+        const approved = yield* approve(recipient, files);
+        check();
+        if (approved !== true) throw refused('file disclosure was not approved in the calling frame');
+        verify(true);
+      }
+      audit('allow', sourceIds);
+      return { messages: current.map(({ role, content }) => ({ role, content })), sourceIds, recheck() {
+        try { verify(true); }
+        catch (e) { audit('deny', sourceIds); throw e; }
+      } };
+    } catch (e) { audit('deny', sourceIds); throw e; }
+  }
+
+  function redactedEnvelope(envelope: Readonly<Record<string, unknown>>): SchemeValue {
+    const fields: [string, SchemeValue][] = [];
+    for (const [key, js] of [['request-id', 'requestId'], ['message-count', 'messageCount'], ['tool-count', 'toolCount']] as const) {
+      const value = envelope[key] ?? envelope[js];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) fields.push([key, value]);
+    }
+    const sources = envelope['source-ids'] ?? envelope.sourceIds;
+    if (Array.isArray(sources)) fields.push(['source-ids', S.listOf(sources.slice(0, MAX_SOURCES)
+      .filter(id => typeof id === 'string' && (SOURCE_ID.test(id) || id === 'unknown')))]);
+    return alist(fields);
+  }
+
+  function* transport(value: SchemeValue, direction: Direction, envelope: Readonly<Record<string, unknown>>,
+      outcome: string | null, check: Check): Gen<void> {
+    const name = outcome === null ? BEFORE_TRANSPORT : AFTER_TRANSPORT;
+    const guard = outcome === null && direction === 'send';
+    const recipient = scopes.get(value)?.recipient;
+    const observerFailed = () => {
+      server.log.warn('ai', { event: 'transport hook failed', hook: name, direction });
+      const client = server.threads.current?.client;
+      if (client?.kind === 'frame' && !client.closed) client.send({ t: 'msg', level: 'warn', text: `${name} failed; transport was not changed` });
+    };
+    const status = outcome === null ? null : intern(/^[a-z][a-z0-9-]{0,31}$/.test(outcome) ? outcome : 'unknown');
+    check();
+    if (!recipient && guard) throw refused('invalid transport scope');
+    let hooks: SchemeValue[];
+    try { hooks = hookFns(name); }
+    catch (e) {
+      if (control(e)) throw e;
+      if (guard) throw refused(`${name} is invalid`);
+      observerFailed(); return;
+    }
+    for (const hook of hooks) {
+      let result: SchemeValue;
+      try {
+        const args = [recipient ?? false, intern(direction), redactedEnvelope(envelope)];
+        if (status !== null) args.push(status);
+        result = yield* S.applyG(L.toFn(hook), args);
+      } catch (e) {
+        check();
+        if (control(e)) throw e;
+        if (guard) throw refused(`${name} failed`);
+        observerFailed(); continue;
+      }
+      check();
+      if (guard && result instanceof S.Pair && result.car === intern('deny')) throw refused(`${name} denied the send`);
+    }
+  }
+
+  D('ai-context', 'messages transforms scope', 'Apply TRANSFORMS left to right as (transform messages scope), without sending. Keep unchanged message objects to preserve direct input. Mark new or modified context with every source ai-region snapshot (use ai-sources to combine). Results without required provenance are marked unavailable and cannot be sent.',
+    () => { throw error('ai-context: cannot run here'); }, function* ([messages, transforms, value]) {
+      return expose(yield* transform(messages, transforms, value, () => {}));
+    });
+  D('ai-sources', 'first &rest rest', 'Combine ai-region snapshots as opaque provenance for derived text. Include every contributing snapshot; disclosure requires all of them to be live and allowed.',
+    sources => {
+      if (!sources.length || sources.length > MAX_SOURCES) throw error('ai-sources: invalid source count');
+      const handle = Object.freeze({ __print: () => '#<ai-sources>' });
+      groups.set(handle, sources);
+      return handle;
+    });
+  L.defvar(BEFORE_REQUEST, S.NIL, 'Guard (messages scope) after transforms. Return replacement ai-message alists or #f. Preserve unchanged messages and attach every contributing ai-region snapshot to derived context; an error refuses the request.');
+  L.defvar(BEFORE_TRANSPORT, S.NIL, 'Observe (recipient direction redacted-envelope) before transport. Return (deny reason) to veto a send; errors fail a send closed. Receive returns are ignored.');
+  L.defvar(AFTER_TRANSPORT, S.NIL, 'Observe (recipient direction redacted-envelope outcome) after transport. Returns are ignored and observer errors are reported without changing the outcome.');
+
+  return {
+    scope, capture, prepare, checkSourceFile,
+    *transportBefore(value: SchemeValue, direction: Direction, envelope: Readonly<Record<string, unknown>>, check: Check): Gen<void> {
+      yield* transport(value, direction, envelope, null, check);
+    },
+    *transportAfter(value: SchemeValue, direction: Direction, envelope: Readonly<Record<string, unknown>>, outcome: string, check: Check): Gen<void> {
+      yield* transport(value, direction, envelope, outcome, check);
+    },
+  };
+}

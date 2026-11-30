@@ -741,9 +741,9 @@ function systemFor(preset: AIPreset) {
 const isChat = (b: EdBuffer | null | undefined) => !!b && (b.gptel === true || b.name === '*gptel*' || (!!b.file && b.file.startsWith(chatDir()) && b.file !== memoryFile()));
 /* An answer heading is one sendChat writes: "** Claude" or "** <backend> <model>". Any other "** "
    line is an ordinary subheading and belongs to the turn it is in. */
-function isAnswerLabel(label: string) {
+function isAnswerLabel(label: string, names: Iterable<string>) {
   if (label === 'Claude') return true;
-  for (const n of backends.keys()) if (label === n || label.startsWith(n + ' ')) return true;
+  for (const n of names) if (label === n || label.startsWith(n + ' ')) return true;
   return false;
 }
 /* The closing line of the block LINE opens (#+begin_x or a markdown fence), or null. */
@@ -766,13 +766,15 @@ function orgSafe(text: string, final?: boolean) {
   }).join('\n');
   return final && end ? out + (out.endsWith('\n') ? '' : '\n') + close : out;
 }
-function parseChat(text: string) {
+function parseChat(text: string, names: Iterable<string> = backends.keys()) {
+  // Materialize iterators: each answer line is checked against the complete catalog.
+  const labels = [...names];
   const turns: AIChatTurn[] = [];
   let t: AIChatTurn | null = null, drawer = false, block: RegExp | null = null;
   for (const line of text.split('\n')) {
     if (block) { if (block.test(line)) block = null; if (t) t.lines.push(line.replace(/^,(?=\*|#\+)/, '')); continue; }
     if (line.startsWith('* ') || line === '*') { t = { role: 'user', lines: [line.slice(2)] }; turns.push(t); drawer = false; }
-    else if ((line.startsWith('** ') || line === '**') && isAnswerLabel(line.slice(3).trim())) { t = { role: 'assistant', label: line.slice(3), lines: [] }; turns.push(t); drawer = false; }
+    else if ((line.startsWith('** ') || line === '**') && isAnswerLabel(line.slice(3).trim(), labels)) { t = { role: 'assistant', label: line.slice(3), lines: [] }; turns.push(t); drawer = false; }
     else if (!t) continue;
     else if (/^:PROPERTIES:\s*$/.test(line)) drawer = true;
     else if (drawer) { if (/^:END:\s*$/.test(line)) drawer = false; }
@@ -780,6 +782,7 @@ function parseChat(text: string) {
   }
   return turns.map(x => ({ role: x.role, content: x.lines.join('\n').trim() })).filter(x => x.content);
 }
+Ed.parseGptelOrgChat = parseChat;
 function presetOfBuffer(b: EdBuffer) {
   const head = b.rope.slice(0, Math.min(b.rope.length, 2000));
   const m = /^:GPTEL_PRESET:\s*(\S+)/m.exec(head);
@@ -1002,10 +1005,10 @@ Ed.aiRewriteDiff = (name, old, proposed, offset) => {
     + (text.endsWith('\n') ? '' : '\n\\ No newline at end of selection\n') : '';
   return `--- Original: ${visible(name).replace(/\n/g, '\\n')}\n+++ Proposed\n@@ offset ${offset + 1} @@\n${lines('- ', old)}${lines('+ ', proposed)}`;
 };
-Ed.aiRewritePreview = patch => {
-  const buffer = new Ed.Buffer('*AI Rewrite Preview*');
+Ed.aiRewritePreview = (patch, name) => {
+  const buffer = new Ed.Buffer(name ?? '*AI Rewrite Preview*');
   buffer.rope = new globalThis.Rope(patch);
-  buffer.readOnly = true; buffer.mode = 'diff-mode';
+  buffer.readOnly = true; buffer.mode = name ? 'special-mode' : 'diff-mode';
   const view = new Ed.Window(buffer), frame = E.frame ?? E.implicit, previous = frame.preview ?? null;
   const positions = Ed.windowList().map(w => [w, w.buffer, w.start, w._hs] as const);
   Ed.setWindowPreview(view);
@@ -1126,6 +1129,36 @@ CMD('gptel-chat-open', async () => {
   const pick = await Ed.readMini('Chat: ', '', () => [...byTitle.keys()], { require: true, kind: 'gptel-chat', keepOrder: true });
   return [byTitle.get(pick) || pick];
 }, 'FILE', 'Open a saved chat by title.', ([n]: SchemeValue[]) => visitChat(str(n)));
+
+/* The attached plain chat is backed by the daemon log; legacy gptel Org chats still open as files. */
+async function chatRpc(cmd: string, args: unknown[] = []): Promise<unknown> {
+  if (!Ed.sync?.started) return signal('user-error', 'Plain AI chat requires attached Edwin');
+  const result = await Ed.sync.call({ cmd, args });
+  if (result.error) return signal('user-error', result.error.report);
+  return result.value;
+}
+async function openChatView(cmd: string, ...args: unknown[]) {
+  const id = await chatRpc(cmd, args) as string;
+  const b = await Ed.sync.open(id);
+  if (!b) return signal('user-error', 'Could not open the AI chat view');
+  Ed.setWindowBuffer(b); E.current = b; Ed.scheduleRender();
+  return false;
+}
+CMD('ai-chat', async () => [await Ed.readMini('AI chat topic: ', '')], 'TOPIC',
+  'Start a plain, log-backed chat in attached Edwin.', ([topic]: SchemeValue[]) => openChatView('ai-chat-new-view', str(topic)));
+CMD('ai-chat-open', async () => {
+  const ids = await chatRpc('ai-chat-view-list') as string[];
+  if (!ids.length) signal('user-error', 'No AI chats; use M-x ai-chat or import one');
+  const names = new Map(ids.map(id => [id.slice(5), id]));
+  const name = await Ed.readMini('AI chat: ', '', () => [...names.keys()], { require: true, kind: 'ai-chat', keepOrder: true });
+  return [names.get(name)];
+}, 'NAME', 'Reopen a plain chat without changing its history.', ([id]: SchemeValue[]) => openChatView('ai-chat-reopen-view', str(id)));
+CMD('ai-chat-import-org', async () => [await Ed.readMini('Extra Org answer label (optional): ', '')], 'LABEL',
+  'Read the current Org chat into a new local session without altering the Org file.', ([label]: SchemeValue[]) =>
+    openChatView('ai-chat-import-org-view', E.current.id, str(label)));
+CMD('ai-chat-import-pi', async () => [await Ed.readMini('Saved pi session name: ', '')], 'NAME',
+  'Read a saved edwind pi log into a new local session; it remains available to pi.', ([name]: SchemeValue[]) =>
+    openChatView('ai-chat-import-pi-view', str(name)));
 CMD('gptel-edit-memory', '', '', 'Visit the assistant memory file.', () => { ensureMemory(); return visitChat(memoryFile()); });
 CMD('gptel-set-preset', async () => [await Ed.readMini('Preset: ', '', () => Object.keys(presets), { require: true, kind: 'gptel-preset', annotate: n => presets[n].description || '' })], 'NAME', 'Make NAME the active preset.', ([n]: SchemeValue[]) => {
   presetNamed(str(n)); L.set('gptel-preset', n); Ed.message(`gptel preset: ${n}`); return false;

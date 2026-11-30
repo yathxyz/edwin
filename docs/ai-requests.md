@@ -26,10 +26,9 @@ shows output, `c` cancels. From Scheme, use `(job-cancel! demo-job)`. Give
 order. No session log is created by this argument.
 
 `ai-message` takes `'system`, `'user`, or `'assistant`, a string, and optional
-source data. The source stays local. This step's new path accepts sourced text,
-non-user turns and advertised tool schemas only on loopback. Remote recipients
-get only unsourced user prompts; don't remove source labels to bypass this.
-File rules and context transforms do not run yet.
+source data. The source stays local. Remote recipients get only typed prompts
+by default; [context and file rules](ai-sessions.md) cover explicit disclosure.
+Tool schemas in this API still go only to loopback.
 
 Instead of `ai-collect`, call `ai-next` repeatedly inside the same job. It returns
 alists with `kind` and `request-id`. `start` has `backend` and `model`; `text` has
@@ -73,6 +72,6 @@ the target invalidates the proposal. Declining, cancelling, or a truncated answe
 leaves the region alone. Standalone `M-x gptel-rewrite` opens the same diff
 preview automatically after the answer.
 
-For streaming display instead, pass `(ai-destination 'chat buffer)` to collect.
-It appends the answer at a marker without reading the buffer as conversation
-input. The session-backed chat destination arrives with the log in step 3.
+To render a session log, pass `(ai-destination 'chat (cons session buffer))`
+and run the job on that session's queue. The output-only `(ai-destination 'chat
+buffer)` still appends deltas at a marker without ever reading the buffer as input.

@@ -41,6 +41,23 @@
   (interactive) (:where 'server)
   (%ai-review-rewrite))
 
+(define-command (ai-review-disclosure)
+  "Review the model recipient and file sources awaiting approval on this frame."
+  (interactive) (:where 'server)
+  (%ai-review-disclosure))
+
+(define-command (ai-chat-send text)
+  "Submit TEXT to the current backend from this plain chat view."
+  (interactive "sAI message: ") (:where 'server)
+  (%ai-chat-send text (%current-backend))
+  #f)
+
+(define-command (ai-chat-close-session)
+  "Cancel work and close this plain chat session, retaining its log for inspection."
+  (interactive) (:where 'server)
+  (%ai-chat-close-session)
+  #f)
+
 (define-command (model-usage)
   "Show the model usage of the last 30 days (requests, tokens, by model and caller)."
   (interactive) (:where 'server)

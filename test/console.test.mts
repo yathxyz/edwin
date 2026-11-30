@@ -22,8 +22,11 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 let requests = 0;
 let lastRequest: { path: string; model: string } | undefined;
 const stalled = Promise.withResolvers<void>(), streamClosed = Promise.withResolvers<void>();
+const chatStalled = Promise.withResolvers<void>(), chatStreamClosed = Promise.withResolvers<void>();
 let openAIProviderCalls = 0;
 let openAIInput: unknown, cutInput: unknown;
+let contextInput: unknown;
+const chatInputs: unknown[] = [];
 const sse = (x: unknown) => `data: ${JSON.stringify(x)}\n\n`;
 const provider = http.createServer((req, res) => {
   let body = ''; req.setEncoding('utf8'); req.on('data', d => { body += d; });
@@ -31,6 +34,9 @@ const provider = http.createServer((req, res) => {
     requests++;
     const input = JSON.parse(body), model: string = input.model;
     lastRequest = { path: req.url!, model };
+    if (req.url === '/ai-fixture-context') contextInput = input;
+    if (req.url === '/ai-fixture-chat') chatInputs.push(input);
+    if (req.url === '/ai-fixture-redirect') { res.writeHead(307, { location: '/ai-fixture-context' }); res.end(); return; }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     if (req.url === '/ai-fixture-openai' || req.url === '/ai-fixture-bad-tool') {
       openAIProviderCalls++;
@@ -52,8 +58,10 @@ const provider = http.createServer((req, res) => {
     ev('message_start', { message: { id: 'm', type: 'message', role: 'assistant', model, content: [], stop_reason: null, usage: { input_tokens: 9, output_tokens: 0 } } });
     ev('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
     ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'Hello' } });
-    if (req.url === '/ai-fixture-stall') {
-      res.on('close', () => streamClosed.resolve()); stalled.resolve();
+    if (req.url === '/ai-fixture-stall' || req.url === '/ai-fixture-chat-stall') {
+      const chat = req.url === '/ai-fixture-chat-stall';
+      res.on('close', () => (chat ? chatStreamClosed : streamClosed).resolve());
+      (chat ? chatStalled : stalled).resolve();
       return;
     }
     if (req.url === '/ai-fixture-cut') { cutInput = input; res.end(); return; }
@@ -316,5 +324,269 @@ test('chat destinations append deltas without reading chat text as input; missin
     assert.equal(result.value, '("Hello" error #f "Do not send this transcript.\\n\\nAssistant (Local fixture):\\nHello")');
     assert.match(JSON.stringify(cutInput), /Only this prompt/);
     assert.doesNotMatch(JSON.stringify(cutInput), /Do not send/);
+  } finally { c.close(); }
+});
+
+test('context transforms precede guards; transport hooks see a redacted envelope and can veto sends', async () => {
+  const c = new EditClient(dir.cfg.socket);
+  await c.connect(); await c.hello();
+  try {
+    const result = await c.form(`(begin
+      (define ai-order '())
+      (define (ctx-extend word)
+        (lambda (ms scope)
+          (list (ai-message 'user (string-append (assq-ref (car ms) 'text) word) 'fixture-instruction))))
+      (define (ai-fixture-before ms scope) ((ctx-extend " hook") ms scope))
+      (define (ai-fixture-tx recipient direction envelope)
+        (set! ai-order (cons (list 'before direction (assq-ref envelope 'message-count)) ai-order))
+        (if (eq? direction 'receive) '(deny "observer cannot veto") #f))
+      (define (ai-fixture-rx recipient direction envelope outcome)
+        (set! ai-order (cons (list 'after direction outcome) ai-order))
+        (error "observer cannot change the outcome"))
+      (define (ai-fixture-context route)
+        (ai-start "Context fixture" (lambda (cancel)
+          (ai-collect (ai-request (list (ai-message 'user "Recorded")) '()
+            (ai-backend "Context fixture" 'anthropic (string-append "${origin}" route) "fixture" #f '())
+            (list (cons 'transforms (list (ctx-extend " A") (ctx-extend " B")))) cancel)
+            (ai-destination 'value #f)))))
+      (add-hook! 'ai-before-request-hook 'ai-fixture-before)
+      (add-hook! 'ai-transport-before-hook 'ai-fixture-tx)
+      (add-hook! 'ai-transport-after-hook 'ai-fixture-rx)
+      (let ((reply (job-wait (ai-fixture-context "/ai-fixture-context"))))
+        (list (assq-ref reply 'reason) (reverse ai-order))))`);
+    assert.equal(result.value, '(done ((before send 1) (after send sent) (before receive 1) (after receive done)))', JSON.stringify(result.error));
+    assert.match(JSON.stringify(contextInput), /Recorded A B hook/);
+
+    const before = requests;
+    const denied = await c.form(`(begin
+      (define (ai-fixture-veto recipient direction envelope) '(deny "fixture"))
+      (add-hook! 'ai-transport-before-hook 'ai-fixture-veto)
+      (let ((reply (job-wait (ai-fixture-context "/ai-fixture-context"))))
+        (remove-hook! 'ai-transport-before-hook 'ai-fixture-veto)
+        (assq-ref reply 'reason)))`);
+    assert.equal(denied.value, 'error', JSON.stringify(denied.error));
+    assert.equal(requests, before);
+    const redirected = await c.form(`(assq-ref (job-wait (ai-fixture-context "/ai-fixture-redirect")) 'reason)`);
+    assert.equal(redirected.value, 'error', JSON.stringify(redirected.error));
+    assert.equal(requests, before + 1, 'the approved endpoint cannot redirect to a different path');
+  } finally {
+    await c.form(`(begin (remove-hook! 'ai-before-request-hook 'ai-fixture-before)
+                         (remove-hook! 'ai-transport-before-hook 'ai-fixture-tx)
+                         (remove-hook! 'ai-transport-after-hook 'ai-fixture-rx))`);
+    c.close();
+  }
+});
+
+test('remote disclosure matches canonical file rules and needs the initiating frame’s exact approval', { timeout: 10000 }, async () => {
+  const c = new EditClient(dir.cfg.socket, { kind: 'frame' });
+  const other = new EditClient(dir.cfg.socket, { kind: 'frame' });
+  const allowed = note('project/src/allowed.txt', 'selection');
+  const denied = note('project/src/private/denied.txt', 'private excerpt fixture');
+  const secret = note('project/src/.env', 'fixture, not a credential');
+  const project = path.join(dir.dirs.notes, 'project'), endpoint = 'https://model.invalid/chat?fixture=redact-me';
+  const q = JSON.stringify, before = requests;
+  const backend = `(ai-backend "Remote disclosure fixture" 'anthropic ${q(endpoint)} "fixture" #f
+                   '(((project . ${q(project)}) (allow "src/**") (deny "src/private/**"))))`;
+  const form = (code: string, buf = allowed) => c.request({ t: 'call', form: code, buf, ctx: {} });
+  const run = (buf: string, prompt?: string, transforms = "'()") => form(`(begin
+    (define disclosure-job
+      (let ((snap ${prompt === undefined ? '(ai-region (current-buffer) (point-min) (point-max))' : '#f'}))
+        (ai-start "Disclosure" (lambda (cancel)
+          (ai-collect (ai-request (list (ai-message 'user ${prompt === undefined ? "(assq-ref snap 'text) snap" : q(prompt)})) '() ${backend}
+                        (list (cons 'project ${q(project)}) (cons 'transforms ${transforms})) cancel)
+                      (ai-destination 'value #f))))))
+    (job? disclosure-job))`, buf);
+  const status = () => form(`(let* ((r (job-wait disclosure-job)) (c (assq-ref r 'condition)))
+    (list (assq-ref r 'reason) (and c (condition/report-string c))))`);
+  await c.connect(); await c.hello();
+  await other.connect(); await other.hello();
+  for (const name of [allowed, denied, secret]) await c.open(name);
+  try {
+    assert.equal((await form(`(begin
+      (define disclosure-envelopes '())
+      (define (ai-fixture-remote-observer recipient direction envelope)
+        (set! disclosure-envelopes (cons (list recipient direction envelope) disclosure-envelopes))
+        '(deny "record only; no network"))
+      (add-hook! 'ai-transport-before-hook 'ai-fixture-remote-observer))`)).error, undefined);
+    const protectedSource = await form(`(guard (e (else (condition/report-string e)))
+      (ai-region (current-buffer) (point-min) (point-max)))`, secret);
+    assert.match(protectedSource.value, /secret|protected|refus/i);
+    assert.equal((await run(denied)).value, '#t');
+    assert.match((await status()).value, /deny|refus/i);
+    assert.equal((await run(allowed, 'Typed',
+      `(list (lambda (ms scope) (cons (ai-message 'user "Derived without source") ms)))`)).value, '#t');
+    assert.match((await status()).value, /source|refus|typed/i);
+    const fromHistory = await form(`(let ((s (ai-session "History fixture" #f #f)))
+      (ai-append! s 'message (ai-message 'user "Old typed text is now private history"))
+      (let ((job (ai-start "History disclosure" (lambda (cancel)
+        (ai-collect (ai-request (ai-history s) '() ${backend} '() cancel)
+                    (ai-destination 'value #f))) s)))
+        (assq-ref (job-wait job) 'reason)))`);
+    assert.equal(fromHistory.value, 'error', JSON.stringify(fromHistory.error));
+    assert.equal((await form('disclosure-envelopes')).value, '()');
+
+    for (const outcome of ['denied', 'stale', 'approved']) {
+      assert.equal((await run(allowed)).value, '#t');
+      const completion = status();
+      const handoff = await Promise.race([
+        completion.then(reply => ({ error: reply.error ?? reply.value })),
+        c.next(m => m.t === 'msg' && m.text.startsWith('AI disclosure ready:')),
+      ]);
+      assert.equal(handoff.error, undefined, `The request finished before approval: ${JSON.stringify(handoff.error)}`);
+      const wrongFrame = await other.form(`(guard (e (else (condition/report-string e))) (%ai-review-disclosure))`);
+      assert.match(wrongFrame.value, /No pending/);
+      assert.equal((await form('disclosure-envelopes')).value, '()');
+      const rid = c.newRid();
+      c.send({ t: 'call', cmd: 'ai-review-disclosure', rid, ctx: {} });
+      const ask = await c.next(m => m.t === 'ask' && m.rid === rid);
+      assert.equal(ask.kind, 'ai-disclosure');
+      assert.ok(ask.preview.includes('https://model.invalid/chat'));
+      assert.ok(ask.preview.includes('allowed.txt'));
+      assert.doesNotMatch(ask.preview, /redact-me|selection/);
+      if (outcome === 'stale') await form(`(begin (goto-char (point-max)) (insert "!"))`);
+      c.send({ t: 'answer', rid, value: { review: true, approved: outcome !== 'denied' } });
+      const completed = await completion;
+      assert.match(completed.value, /^\(error /, JSON.stringify(completed.error));
+      if (outcome !== 'approved') assert.equal((await form('disclosure-envelopes')).value, '()');
+    }
+    const audited = await form('disclosure-envelopes');
+    assert.ok(audited.value.includes('"https://model.invalid/chat" send'));
+    assert.ok(audited.value.includes('source-ids'));
+    assert.doesNotMatch(audited.value, /redact-me|allowed\.txt|selection/);
+    assert.equal(requests, before);
+  } finally {
+    await form(`(remove-hook! 'ai-transport-before-hook 'ai-fixture-remote-observer)`);
+    c.close(); other.close();
+  }
+});
+
+test('the session journal survives detached values, replay, compaction and a failed sink', async () => {
+  const c = new EditClient(dir.cfg.socket);
+  await c.connect(); await c.hello();
+  try {
+    const result = await c.form(`(begin
+      (define journal '())
+      (define accept-entry #t)
+      (define (session-sink e) (and accept-entry (set! journal (cons e journal)) #t))
+      (define (summary-hook s cut summary) (string-append summary "!"))
+      (define (session-start s) (set! session-events (cons 'start session-events)))
+      (define (session-end s why) (set! session-events (cons why session-events)))
+      (define session-events '())
+      (add-hook! 'ai-compact-hook 'summary-hook)
+      (add-hook! 'ai-session-start-hook 'session-start)
+      (add-hook! 'ai-session-end-hook 'session-end)
+      (define log-session (ai-session "Journal" #f session-sink))
+      (define first (ai-message 'user "original"))
+      (define first-entry (ai-append! log-session 'message first))
+      (set-cdr! (assq 'text first) "changed outside the log")
+      (define failed (ai-append! log-session 'reply '((text . "partial reply") (reason . error))))
+      (define final (ai-append! log-session 'reply '((text . "final reply") (reason . done))))
+      (define child (ai-session "Branch" first-entry #f))
+      (define child-empty (null? (ai-history child)))
+      (define child-entry (ai-append! child 'message (ai-message 'user "alternate")))
+      (ai-compact! log-session failed "Summary")
+      (define replayed (ai-session-replay "Replay" (reverse journal)))
+      (set! accept-entry #f)
+      (list child-empty (equal? (assq-ref child-entry 'parent) (assq-ref first-entry 'id))
+            (assq-ref (assq-ref (car (ai-session-entries log-session)) 'data) 'text)
+            (length (ai-session-entries log-session))
+            (map (lambda (m) (assq-ref m 'text)) (ai-history replayed))))`);
+    assert.equal(result.value, '(#t #t "original" 4 ("Summary!" "final reply"))', JSON.stringify(result.error));
+    const reject = await c.form(`(ai-append! log-session 'message (ai-message 'user "must not commit"))`);
+    assert.match(reject.error?.report ?? '', /persistence failed/);
+    const closed = await c.form(`(begin (ai-session-close! log-session 'finished)
+      (list (length (ai-session-entries log-session)) (reverse session-events)))`);
+    assert.equal(closed.value, '(4 (start start start finished))', JSON.stringify(closed.error));
+  } finally {
+    await c.form(`(begin (remove-hook! 'ai-compact-hook 'summary-hook)
+      (remove-hook! 'ai-session-start-hook 'session-start) (remove-hook! 'ai-session-end-hook 'session-end))`);
+    c.close();
+  }
+});
+
+test('plain chat sends the session log, renders finalized turns and reopens read-only', { timeout: 8000 }, async () => {
+  const c = new EditClient(dir.cfg.socket, { kind: 'frame' });
+  await c.connect(); await c.hello();
+  try {
+    assert.equal((await c.form(`(begin
+      (define ui-chat-driver (ai-register-backend!
+        (ai-backend "Plain chat fixture" 'anthropic "${origin}/ai-fixture-chat" "fixture" #f '())))
+      (set! gptel-backend "Plain chat fixture"))`)).error, undefined);
+    const created = await c.call('ai-chat-new-view', ['Console chat']);
+    assert.equal(created.error, undefined, JSON.stringify(created.error));
+    const id = created.value;
+    const opened = await c.open(id);
+    assert.match(opened.text!, /AI chat.*Console chat/);
+    assert.ok(opened.meta?.readOnly);
+    for (const text of ['first prompt', 'second prompt']) {
+      const rid = c.newRid();
+      c.send({ t: 'call', cmd: 'ai-chat-send', rid, buf: id, ctx: {} });
+      const ask = await c.next(m => m.t === 'ask' && m.rid === rid);
+      assert.equal(ask.prompt, 'AI message: ');
+      c.send({ t: 'answer', rid, value: text });
+      assert.equal((await c.next(m => m.t === 'result' && m.rid === rid)).error, undefined);
+      await c.next(m => m.t === 'edits' && m.buf === id && m.ops.some((op: [number, string, string]) => op[2].includes('Assistant:\nHello')));
+    }
+    assert.deepEqual((await c.call('ai-chat-view-list')).value[0], id);
+    assert.equal((await c.call('ai-chat-reopen-view', [id])).value, id);
+    const rendered = await c.open(id);
+    assert.match(rendered.text!, /You:\nfirst prompt\n\nAssistant:\nHello\n\nYou:\nsecond prompt\n\nAssistant:\nHello/);
+    assert.equal((await c.edit(id, rendered.ver!, [[0, '', 'injected']])).code, 'read_only');
+    assert.match(JSON.stringify(chatInputs.at(-1)), /first prompt.*Hello.*second prompt/);
+    assert.doesNotMatch(JSON.stringify(chatInputs.at(-1)), /Assistant:|You:|pending/);
+  } finally { await c.form('(set! gptel-backend "anthropic")'); c.close(); }
+});
+
+test('closing a chat cancels its active and queued turns without logging partial output', { timeout: 8000 }, async () => {
+  const c = new EditClient(dir.cfg.socket);
+  await c.connect(); await c.hello();
+  try {
+    const created = await c.form(`(begin
+      (define closing-session (ai-session "Closing fixture" #f #f))
+      (define closing-backend (ai-backend "Closing fixture" 'anthropic "${origin}/ai-fixture-chat-stall" "fixture" #f '()))
+      (define closing-active (ai-chat-submit closing-session "active" closing-backend))
+      (define closing-queued (ai-chat-submit closing-session "queued" closing-backend))
+      (job? closing-active))`);
+    assert.equal(created.value, '#t', JSON.stringify(created.error));
+    await chatStalled.promise;
+    const closed = await c.form(`(begin
+      (ai-session-close! closing-session)
+      (list (job-status closing-active) (job-status closing-queued)
+            (map (lambda (m) (assq-ref m 'text)) (ai-history closing-session))
+            (with-current-buffer (ai-chat-view closing-session) (buffer-string))))`);
+    assert.equal(closed.value, '(cancelled cancelled ("active") "AI chat — Closing fixture\\n\\nYou:\\nactive\\n")', JSON.stringify(closed.error));
+    await chatStreamClosed.promise;
+  } finally { c.close(); }
+});
+
+test('Org chats and edwind pi logs import as local text without altering the originals', async () => {
+  const c = new EditClient(dir.cfg.socket, { kind: 'frame' });
+  await c.connect(); await c.hello();
+  try {
+    const org = '#+title: Archived\n* Prompt\n** Claude\nAnswer.\n#+begin_src text\n,* Not a prompt\n#+end_src\n* Unsent draft\n';
+    const orgName = note('archive.org', org);
+    await c.open(orgName);
+    const orgImport = await c.call('ai-chat-import-org-view', [orgName, '']);
+    assert.equal(orgImport.error, undefined, JSON.stringify(orgImport.error));
+    const view = (await c.open(orgImport.value)).text!;
+    assert.match(view, /You:\nPrompt\n\nAssistant:\nAnswer\.[\s\S]*\* Not a prompt[\s\S]*You:\nUnsent draft/);
+    assert.equal(fs.readFileSync(path.join(dir.dirs.notes, orgName), 'utf8'), org);
+
+    const piDir = path.join(dir.dirs.state, 'pi');
+    const filename = path.join(piDir, 'archive.json');
+    fs.mkdirSync(piDir, { recursive: true });
+    const saved = JSON.stringify({ name: 'archive', system: 'legacy system excluded', messages: [
+      { role: 'user', content: 'old pi prompt' },
+      { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'old pi answer' }] },
+      { role: 'assistant', stopReason: 'aborted', content: [{ type: 'text', text: 'aborted fragment' }] },
+      { role: 'toolResult', content: [{ type: 'text', text: 'tool output excluded' }] },
+    ] });
+    fs.writeFileSync(filename, saved, { mode: 0o600 });
+    const piImport = await c.call('ai-chat-import-pi-view', ['archive']);
+    assert.equal(piImport.error, undefined, JSON.stringify(piImport.error));
+    const pi = (await c.open(piImport.value)).text!;
+    assert.match(pi, /You:\nold pi prompt\n\nAssistant:\nold pi answer/);
+    assert.doesNotMatch(pi, /aborted fragment|tool output|legacy system/);
+    assert.equal(fs.readFileSync(filename, 'utf8'), saved);
   } finally { c.close(); }
 });
