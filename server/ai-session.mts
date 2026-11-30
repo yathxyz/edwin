@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { toolJsonScheme, toolSchemeJson } from './ai-tool-schema.mts';
+import type { Json, JsonObject } from './ai-tool-schema.mts';
 import type { SchemeValue, Server } from './main.mts';
+import { MAX_PROMPT_BYTES, MAX_ROUND_CALLS, MAX_TOOL_VALUE_BYTES, validToolIdentifier } from './models.mts';
+import type { ToolHistory, ToolHistoryBlock } from './models.mts';
 import type { SchemeGen, Thread } from './threads.mts';
 
 type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
@@ -7,9 +11,11 @@ type Define = (name: string, args: string, doc: string, fn: (args: SchemeValue[]
   gen?: (args: SchemeValue[]) => SchemeGen) => void;
 type Message = { role: string; text: string; source: SchemeValue };
 type Compaction = { cut: number; summary: string };
+type ToolReply = Pick<ToolHistory, 'blocks' | 'bytes' | 'text'>;
+type ToolResult = ToolHistory['results'][number] & { bytes: number };
 type Entry = Readonly<{
   id: string; parent: string | false; kind: string; data: SchemeValue;
-  message?: Message; replyReason?: string; compaction?: Compaction;
+  message?: Message; toolReply?: ToolReply; toolResult?: ToolResult; compaction?: Compaction;
 }>;
 type Session = {
   handle: SchemeValue; id: string; label: string; parent: string | false; persist: SchemeValue;
@@ -18,11 +24,19 @@ type Session = {
   closed: boolean; writing: Thread | boolean; writeDone?: PromiseWithResolvers<void>;
 };
 const REPLY_REASONS = new Set(['done', 'length', 'tools', 'cancelled', 'error']);
+const TOOL_OUTCOMES = new Set(['ok', 'denied', 'error']);
+const TOOL_APPROVAL = 'tool-approval';
+const OWNER_ENTRIES = new Set([TOOL_APPROVAL, 'procedure-proposal', 'procedure-approval', 'procedure-activation', 'procedure-revocation']);
+const toolHistorySources = new WeakMap<object, ToolHistory>();
+export const toolHistoryOf = (source: unknown): ToolHistory | undefined =>
+  source !== null && typeof source === 'object' ? toolHistorySources.get(source) : undefined;
 
 export function installAiSessions(server: Server, D: Define) {
   const { L, Ed, threads } = server, { S } = L;
   const sessions = new WeakMap<object, Session>();
   const listeners = new Set<(session: SchemeValue) => void>();
+  const projectedTools = new WeakMap<Entry, SchemeValue>();
+  const providerReplies = new WeakMap<object, ToolHistoryBlock[]>();
   const error = (msg: string) => new S.SchemeError('user-error', msg, []);
   const intern = (name: string): SchemeValue => S.intern(name);
   const importedSource = intern('ai-imported-source');
@@ -45,10 +59,10 @@ export function installAiSessions(server: Server, D: Define) {
     }
     if (value !== S.NIL) throw error(`${who}: expected a proper list`);
   }
-  function fields(value: SchemeValue, who: string) {
+  function fields(value: SchemeValue, who: string, limit = Infinity) {
     const result = new Map<string, SchemeValue>();
     for (const pair of listItems(value, who)) {
-      if (!(pair instanceof S.Pair) || !(pair.car instanceof S.Sym) || result.has(pair.car.name))
+      if (result.size >= limit || !(pair instanceof S.Pair) || !(pair.car instanceof S.Sym) || result.has(pair.car.name))
         throw error(`${who}: expected an alist with unique symbol keys`);
       result.set(pair.car.name, pair.cdr);
     }
@@ -124,15 +138,55 @@ export function installAiSessions(server: Server, D: Define) {
     const s = getSession(handle, 'ai-session-entries');
     return S.listOf(s.log.map(entry => entryValue(s, entry)));
   }
-  function history(handle: SchemeValue): SchemeValue {
+  function history(handle: SchemeValue, includeTools = true): SchemeValue {
     const s = getSession(handle, 'ai-history'), out: SchemeValue[] = [];
     if (s.compaction) out.push(messageData('system', s.compaction.summary, compactedSource));
     for (let i = (s.compaction?.cut ?? -1) + 1; i < s.log.length; i++) {
-      const m = s.log[i].message;
+      const entry = s.log[i], m = entry.message;
       if (m) out.push(messageData(m.role, m.text, m.role === 'user' && m.source === false ? historySource : m.source));
+      if (!includeTools || !entry.toolReply) continue;
+      const end = toolGroupEnd(s.log, i);
+      if (end === undefined) continue;
+      out.push(messageData('assistant', entry.toolReply.text, toolGroupSource(s.log, i, end, entry.toolReply)));
+      i = end;
     }
-    // Tool calls/results are intentionally not projected before the dispatcher owns pairing.
     return S.listOf(out);
+  }
+
+  // The group includes any interleaved owner approval audit entries. A missing,
+  // extra, substituted, or reordered result invalidates the entire group.
+  function toolGroupEnd(log: Entry[], start: number): number | undefined {
+    const reply = log[start]?.toolReply;
+    if (!reply) return undefined;
+    let at = start;
+    const advance = () => {
+      do { at++; } while (log[at]?.kind === TOOL_APPROVAL);
+      return log[at];
+    };
+    for (const block of reply.blocks) {
+      if (block.type !== 'toolCall') continue;
+      const answer = advance()?.toolResult;
+      if (!answer || answer.id !== block.id || answer.name !== block.name) return undefined;
+    }
+    const end = at;
+    return advance()?.kind === 'result' ? undefined : end;
+  }
+
+  function toolGroupSource(log: Entry[], start: number, end: number, reply: ToolReply): SchemeValue {
+    const entry = log[start], existing = projectedTools.get(entry);
+    if (existing) return existing;
+    const results: ToolResult[] = [];
+    let bytes = reply.bytes;
+    for (let i = start + 1; i <= end; i++) {
+      const result = log[i].toolResult;
+      if (!result) continue; // Owner-only approval audit entry.
+      results.push(result);
+      bytes += result.bytes;
+    }
+    const source = Object.freeze({ __print: () => '#<ai-tool-history>' });
+    toolHistorySources.set(source, { text: reply.text, blocks: reply.blocks, results, bytes });
+    projectedTools.set(entry, source);
+    return source;
   }
 
   function warnHook(name: string, client = threads.current?.client) {
@@ -169,7 +223,106 @@ export function installAiSessions(server: Server, D: Define) {
     return yield* publishSession(newSession(label, parent, persist === false ? false : S.proc(persist, who)));
   }
 
-  function normalize(kind: string, value: SchemeValue, who: string, replay = false): Pick<Entry, 'data' | 'message' | 'replyReason'> {
+  const head = (s: Session) => s.log.at(-1)?.id ?? s.parent;
+  function* fork(handle: SchemeValue, label: string): Gen<SchemeValue> {
+    const who = 'ai-fork!', parent = getSession(handle, who);
+    open(parent, who);
+    for (const hook of L.hookFns('ai-sub-agent-spawn-hook')) {
+      const decision = yield* S.applyG(L.toFn(hook), [handle, label]);
+      open(parent, who);
+      if (decision === false) continue;
+      if (decision instanceof S.Pair && decision.car === intern('deny'))
+        throw error(`${who}: child session denied by ai-sub-agent-spawn-hook`);
+      throw error(`${who}: invalid ai-sub-agent-spawn-hook decision`);
+    }
+    return yield* publishSession(newSession(label, head(parent), false));
+  }
+
+  function annotateToolReply(value: SchemeValue, blocks?: ToolHistoryBlock[]): SchemeValue {
+    if (blocks) providerReplies.set(value, blocks);
+    return value;
+  }
+
+  function normalizeToolReply(f: Map<string, SchemeValue>, text: string, provided: ToolHistoryBlock[] | undefined,
+      persisted: SchemeValue, who: string): ToolReply | undefined {
+    const calls: Extract<ToolHistoryBlock, { type: 'toolCall' }>[] = [];
+    const ids = new Set<string>();
+    let bytes = 0;
+    for (const value of listItems(f.get('calls') ?? S.NIL, who)) {
+      if (calls.length >= MAX_ROUND_CALLS) throw error(`${who}: exceeded tool call budget`);
+      const call = fields(value, who, 16), id = call.get('id'), name = call.get('name');
+      if (!validToolIdentifier(id) || !validToolIdentifier(name) || ids.has(id)) throw error(`${who}: invalid tool call ID or name`);
+      let args: JsonObject;
+      try { args = toolSchemeJson(S, call.get('arguments'), 'arguments') as JsonObject; }
+      catch { throw error(`${who}: invalid tool call arguments`); }
+      bytes += Buffer.byteLength(JSON.stringify(args)) + id.length + name.length + 64;
+      if (bytes > MAX_PROMPT_BYTES) throw error(`${who}: exceeded tool block byte budget`);
+      calls.push({ type: 'toolCall', id, name, arguments: args });
+      ids.add(id);
+    }
+    if (!calls.length && !provided && persisted === undefined) return undefined;
+    if (!calls.length) throw error(`${who}: tool layout needs a call`);
+    let layout: Iterable<SchemeValue>;
+    if (provided) {
+      let i = 0;
+      layout = provided.map(block => {
+        if (block.type === 'text') return block.text;
+        const call = calls[i++];
+        if (!call || call.id !== block.id || call.name !== block.name
+            || JSON.stringify(call.arguments) !== JSON.stringify(block.arguments))
+          throw error(`${who}: tool blocks do not match reply calls`);
+        return false;
+      });
+    } else if (persisted !== undefined) layout = listItems(persisted, who);
+    else layout = [...(text ? [text] : []), ...calls.map(() => false)];
+
+    // Only the text/call interleave needs separate persistence. The validated
+    // event arguments themselves have a lossless readable Scheme encoding.
+    const blocks: ToolHistoryBlock[] = [], saved: SchemeValue[] = [];
+    let offset = 0, i = 0;
+    for (const piece of layout) {
+      if (blocks.length >= 1024) throw error(`${who}: exceeded tool block count`);
+      if (piece === false && i < calls.length) blocks.push(calls[i++]);
+      else if (typeof piece === 'string' && text.startsWith(piece, offset)) {
+        offset += piece.length;
+        if (piece.length > MAX_PROMPT_BYTES) throw error(`${who}: exceeded tool block byte budget`);
+        bytes += Buffer.byteLength(JSON.stringify(piece)) + 32;
+        if (bytes > MAX_PROMPT_BYTES) throw error(`${who}: exceeded tool block byte budget`);
+        blocks.push({ type: 'text', text: piece });
+      } else throw error(`${who}: tool layout does not match reply text or calls`);
+      saved.push(piece);
+    }
+    if (i !== calls.length || offset !== text.length) throw error(`${who}: tool layout does not match reply text or calls`);
+    f.set('tool-layout', S.listOf(saved));
+    return { blocks, bytes, text };
+  }
+
+  function normalizeToolResult(value: SchemeValue, who: string): Pick<Entry, 'data' | 'toolResult'> {
+    const f = fields(value, who, 16), id = f.get('id'), name = f.get('name'), outcome = symbol(f.get('outcome'), who);
+    if (!validToolIdentifier(id) || !validToolIdentifier(name) || !TOOL_OUTCOMES.has(outcome))
+      throw error(`${who}: invalid tool result ID, name or outcome`);
+    const result = f.get('value') ?? false, reason = f.get('reason') ?? false, sources = f.get('sources') ?? false;
+    if (reason !== false && typeof reason !== 'string' && !(reason instanceof S.Sym))
+      throw error(`${who}: invalid tool result reason`);
+    let encoded: Json;
+    try { encoded = toolSchemeJson(S, result); }
+    catch { throw error(`${who}: invalid tool result value`); }
+    const explanation = reason instanceof S.Sym ? reason.name : reason;
+    if (typeof explanation === 'string' && (explanation.length > MAX_TOOL_VALUE_BYTES || Buffer.byteLength(explanation) > MAX_TOOL_VALUE_BYTES))
+      throw error(`${who}: exceeded tool result byte budget`);
+    const isError = outcome !== 'ok';
+    const unavailable = sources === unavailableSource;
+    const text = unavailable ? 'Source provenance is unavailable after replay.' :
+      isError ? `${outcome}${explanation ? `: ${explanation}` : ''}` : typeof result === 'string' ? result : JSON.stringify(encoded);
+    const bytes = Buffer.byteLength(JSON.stringify(text)) + id.length + name.length;
+    return {
+      data: alist([['id', id], ['name', name], ['outcome', intern(outcome)], ['value', toolJsonScheme(S, encoded)],
+        ['reason', reason], ['sources', sources === false || sources === S.NIL ? sources : unavailableSource]]),
+      toolResult: { id, name, text, isError: isError || unavailable, bytes, source: unavailable || sources === S.NIL ? false : sources },
+    };
+  }
+
+  function normalize(kind: string, value: SchemeValue, who: string, replay = false): Pick<Entry, 'data' | 'message' | 'toolReply' | 'toolResult'> {
     if (kind === 'message') {
       const m = message(value, who), { role, text, source } = m;
       // The live provenance handle is opaque and never crosses the persistence boundary.
@@ -177,17 +330,22 @@ export function installAiSessions(server: Server, D: Define) {
       const stored = source === false || source === importedSource || source === replayedSource || source === compactedSource
         || source === historySource ? source : unavailableSource;
       if (replay) m.source = source === false && role === 'user' ? replayedSource : stored;
+      else if (toolHistoryOf(source)) m.source = unavailableSource;
       return { data: messageData(role, text, stored), message: m };
     }
     if (kind === 'reply') {
       const f = fields(value, who), reason = symbol(f.get('reason'), who);
       if (!REPLY_REASONS.has(reason)) throw error(`${who}: invalid reply stop reason`);
       const text: string = S.str(f.get('text'), who);
+      const persisted = f.get('tool-layout');
+      f.delete('tool-layout');
+      const toolReply = reason === 'tools' ? normalizeToolReply(f, text, providerReplies.get(value), replay ? persisted : undefined, who) : undefined;
       // A condition can contain live continuations, transport details, or credentials.
       if (f.has('condition')) f.set('condition', f.get('condition') !== false);
-      return { data: copyDatum(alist([...f]), who), replyReason: reason,
+      return { data: copyDatum(alist([...f]), who), toolReply,
         message: reason === 'done' && text ? { role: 'assistant', text, source: false } : undefined };
     }
+    if (kind === 'result') return normalizeToolResult(value, who);
     return { data: copyDatum(value, who) };
   }
   function record(s: Session, entry: Entry) {
@@ -204,7 +362,7 @@ export function installAiSessions(server: Server, D: Define) {
   }
   function* save(s: Session, kind: string, payload: Omit<Entry, 'id' | 'parent' | 'kind'>, who: string): Gen<SchemeValue> {
     open(s, who);
-    const entry: Entry = { id: randomUUID(), parent: s.log.at(-1)?.id ?? s.parent, kind, ...payload };
+    const entry: Entry = { id: randomUUID(), parent: head(s), kind, ...payload };
     if (s.persist !== false) {
       let ok: SchemeValue;
       try { ok = yield* S.applyG(s.persist, [entryValue(s, entry)]); }
@@ -226,12 +384,10 @@ export function installAiSessions(server: Server, D: Define) {
   function cutIndex(s: Session, id: string, who: string) {
     const cut = s.index.get(id);
     if (cut === undefined || cut < (s.compaction?.cut ?? -1)) throw error(`${who}: cut is not in this session's retained range`);
-    // Treat a tools reply and its adjacent results as one group, even though Step 3 does not project them.
-    if (s.log[cut + 1]?.kind === 'result') {
-      let at = cut;
-      while (at >= 0 && s.log[at].kind === 'result') at--;
-      if (s.log[at]?.replyReason === 'tools') throw error(`${who}: cannot cut inside a tool call/result group`);
-    }
+    let start = cut;
+    while (s.log[start]?.kind === 'result' || s.log[start]?.kind === TOOL_APPROVAL) start--;
+    const end = toolGroupEnd(s.log, start);
+    if (end !== undefined && cut < end) throw error(`${who}: cannot cut inside a tool call/result group`);
     return cut;
   }
   function compactionData(id: string, summary: string) {
@@ -259,7 +415,7 @@ export function installAiSessions(server: Server, D: Define) {
       const f = fields(value, who), id = key(f.get('id'), who), sessionId = key(f.get('session-id'), who);
       const parent = f.get('parent') === false ? false : key(f.get('parent'), who), kind = symbol(f.get('kind'), who);
       s ??= newSession(label, parent, fn, sessionId);
-      if (s.id !== sessionId || id === s.parent || parent !== (s.log.at(-1)?.id ?? s.parent) || s.index.has(id))
+      if (s.id !== sessionId || id === s.parent || parent !== head(s) || s.index.has(id))
         throw error(`${who}: entries must form one session's parent chain with unique IDs`);
       const data = f.get('data');
       if (kind === 'compact') {
@@ -332,14 +488,21 @@ export function installAiSessions(server: Server, D: Define) {
   L.defvar('ai-session-end-hook', S.NIL, 'Observe (session reason) after an AI session closes and its work unwinds.');
   L.defvar('ai-compact-hook', S.NIL, 'Guard (session cut-entry summary). Return a replacement string, #f to keep it, or (deny reason).');
   L.defvar('ai-turn-end-hook', S.NIL, 'Guard (session reply). Return a user message asking the driver to continue or #f to pass.');
+  L.defvar('ai-sub-agent-spawn-hook', S.NIL, 'Guard (parent-session child-label) before a fork. Return #f to pass or (deny reason) to veto.');
   blocking('ai-session', 'label parent-entry persist', 'Create an empty session. PARENT-ENTRY is #f or a public entry to branch from; PERSIST is #f or a procedure receiving a detached entry alist. A #f result or an error fails the save.',
     function* ([label, parentEntry, persist]) { return yield* create(S.str(label, 'ai-session'), parentEntry, persist); });
+  blocking('ai-fork!', 'session label', 'Fork at the head of SESSION. The child starts empty, without inherited persistence, grants or resources.',
+    function* ([handle, label]) { return yield* fork(handle, S.str(label, 'ai-fork!')); });
   blocking('ai-session-replay', 'label entries [persist]', 'Reconstruct one session from persisted public entries in log order, without saving them again or trusting replayed text as freshly typed.',
     function* ([label, input, persist = false]) { return yield* replay(S.str(label, 'ai-session-replay'), input, persist); });
   blocking('ai-append!', 'session kind data', 'Append an entry after persistence succeeds. Concurrent or reentrant appends to the same session are rejected.',
-    function* ([handle, kind, data]) { return yield* append(handle, symbol(kind, 'ai-append!'), data); });
+    function* ([handle, input, data]) {
+      const kind = symbol(input, 'ai-append!');
+      if (OWNER_ENTRIES.has(kind)) throw error('ai-append!: entry kind is reserved for the AI owner');
+      return yield* append(handle, kind, data);
+    });
   D('ai-session-label', 'session', 'Return the label of SESSION.', ([handle]) => label(handle));
-  D('ai-history', 'session', 'Project a fresh list of messages from the log, skipping failed replies and unpaired tool traffic.', ([handle]) => history(handle));
+  D('ai-history', 'session', 'Project messages and complete tool call/result groups, omitting failed replies and incomplete tool traffic.', ([handle]) => history(handle));
   D('ai-session-entries', 'session', 'Return detached copies of all entries, including compacted history, in log order.', ([handle]) => entries(handle));
   blocking('ai-session-close!', 'session [reason]', 'Close and cancel SESSION without deleting its log. Returns #t after closing or #f if already closed or called by its own job or writer. A job closing itself requests cancellation but does not wait for itself. An in-flight save outside a cancelled job may finish before the end hooks run.',
     function* ([handle, reason = intern('closed')]) { return yield* close(handle, reason); });
@@ -348,6 +511,6 @@ export function installAiSessions(server: Server, D: Define) {
   blocking('ai-turn-next', 'session reply', 'Run the continuation guards for a successful reply. Never append or start another round.',
     function* ([handle, reply]) { return yield* turnNext(handle, reply); });
 
-  return { isSession, assertOpen, label, append, create, history, entries, bindJob, bindRunningJob,
+  return { isSession, assertOpen, label, append, create, history, entries, annotateToolReply, bindJob, bindRunningJob,
     onChange(listener: (session: SchemeValue) => void): void { listeners.add(listener); } };
 }

@@ -1,9 +1,10 @@
 // Owner-side message provenance and disclosure policy. Nothing here reads file contents.
 import fs from 'node:fs';
 import path from 'node:path';
+import { toolHistoryOf } from './ai-session.mts';
 import type { SchemeValue, Server } from './main.mts';
 import { isLoopback, MAX_PROMPT_BYTES } from './models.mts';
-import type { Backend, ChatMessage } from './models.mts';
+import type { Backend, ChatMessage, ToolHistory } from './models.mts';
 import { canonicalFilePath, pathToId, under } from './paths.mts';
 import { Aborted } from './threads.mts';
 import type { SchemeGen } from './threads.mts';
@@ -12,10 +13,10 @@ type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
 type Define = (name: string, args: string, doc: string, fn: (argv: SchemeValue[]) => SchemeValue,
   gen?: (argv: SchemeValue[]) => SchemeGen) => void;
 type Check = () => void;
-type SnapshotSource = (source: SchemeValue) => { file: string | null; valid: boolean } | null;
+type SnapshotSource = (source: SchemeValue, historical?: boolean) => { file: string | null; valid: boolean } | null;
 type Approve = (recipient: string, files: string[]) => Gen<boolean>;
 type Direction = 'send' | 'receive';
-type Message = { role: 'user' | 'assistant' | 'system'; content: string; source: SchemeValue; direct: boolean };
+type Message = { role: 'user' | 'assistant' | 'system'; content: string; source: SchemeValue; direct: boolean; toolHistory?: ToolHistory };
 type Identity = { file: string; dev: bigint; ino: bigint };
 type Project = Identity & { input: string };
 type Scope = { backend: Backend; endpoint: string; recipient: string | null; project: Project | false | null };
@@ -140,11 +141,14 @@ export function installAiContext(server: Server, D: Define) {
       });
       if (seen !== 7 || (role !== 'user' && role !== 'system' && role !== 'assistant') || typeof content !== 'string')
         throw error(`${who}: expected an ai-message with a valid role and text`);
-      bytes += Buffer.byteLength(content);
+      const toolHistory = toolHistoryOf(source);
+      if (toolHistory && (role !== 'assistant' || content !== toolHistory.text))
+        throw error(`${who}: an annotated tool history message must be kept unchanged or removed`);
+      bytes += toolHistory ? toolHistory.bytes : Buffer.byteLength(content);
       if (bytes > MAX_PROMPT_BYTES) throw error(`${who}: exceeded message byte budget`);
       const old = previous?.get(item);
       const direct = source === false && (previous ? !!old && old.role === role && old.content === content : !derived.has(item));
-      messages.push({ role, content, source, direct });
+      messages.push({ role, content, source, direct, toolHistory });
     });
     return messages;
   }
@@ -196,14 +200,23 @@ export function installAiContext(server: Server, D: Define) {
     return current;
   }
 
-  function scope(backend: Backend, project: SchemeValue, session: SchemeValue): SchemeValue {
+  function scope(backend: Backend, project: SchemeValue, session: SchemeValue, resources: SchemeValue = S.NIL): SchemeValue {
     const endpoint = backend.endpoint, recipient = recipientOf(endpoint);
     const root = typeof project === 'string' ? identity(project, true) : null;
-    const value = alist([['backend', backend.name], ['project', root?.file ?? false], ['recipient', recipient ?? false], ['session', session]]);
+    const value = alist([['backend', backend.name], ['project', root?.file ?? false], ['recipient', recipient ?? false],
+      ['session', session], ['allowed-resources', resources]]);
     scopes.set(value, { backend, endpoint, recipient, project: root ? { ...root, input: project } : L.absent(project) ? false : null });
     // The scope fields are facts, not a mechanism for rewriting the recipient or grant.
     for (let p = value; p instanceof S.Pair; p = p.cdr) { Object.freeze(p.car); Object.freeze(p); }
     return value;
+  }
+
+  function checkScope(value: SchemeValue): Scope & { recipient: string; project: Project | false } {
+    const s = scopes.get(value);
+    if (!s || s.recipient === null || s.project === null) throw refused('invalid disclosure scope');
+    if (s.endpoint !== s.backend.endpoint || (s.project && !sameIdentity(identity(s.project.input, true), s.project)))
+      throw refused('recipient or project changed');
+    return s as Scope & { recipient: string; project: Project | false };
   }
 
   const configIdentity = () => server.cfg.configFile ? identity(server.cfg.configFile, false) : null;
@@ -265,6 +278,33 @@ export function installAiContext(server: Server, D: Define) {
     return rules;
   }
 
+  function checkRules(file: string, target: Identity, project: Project | false, rules: Rule[], remote: boolean) {
+    if (project && !relative(target.file, project.file)) throw refused('context file is outside the project');
+    if (remote && !project) throw refused('remote file context needs an explicit project');
+    let granted = !remote;
+    const input = path.resolve(file);
+    const matches = (globs: string[][], name: string | null) =>
+      !!name && globs.some(glob => matchPath(glob, name.split('/')));
+    for (const rule of rules) {
+      const real = rule.canonical && relative(target.file, rule.canonical);
+      const scoped = project && project.file === rule.canonical;
+      if (rule.deny.length && (matches(rule.deny, real) || matches(rule.deny, relative(input, rule.input))
+          || (rule.canonical && matches(rule.deny, relative(input, rule.canonical)))
+          || (project && scoped && matches(rule.deny, relative(input, path.resolve(project.input))))))
+        throw refused('context file denied by backend rules');
+      if (!granted && scoped && matches(rule.allow, real)) granted = true;
+    }
+    if (!granted) throw refused('context file is not granted to this recipient');
+  }
+
+  function checkLocalToolFile(scope: SchemeValue, file: string): string {
+    const s = checkScope(scope);
+    if (!isLoopback(s.endpoint)) throw refused('editor tools require loopback');
+    const target = identifySourceFile(file, configIdentity());
+    checkRules(file, target, s.project, fileRules(s.backend.fileRules), false);
+    return target.file;
+  }
+
   function* prepare(messages: SchemeValue, transforms: SchemeValue, value: SchemeValue, backend: Backend,
       snapshotSource: SnapshotSource, check: Check, approve?: Approve): Gen<{ messages: ChatMessage[]; sourceIds: string[]; recheck(): void }> {
     let sourceIds: string[] = [];
@@ -273,17 +313,31 @@ export function installAiContext(server: Server, D: Define) {
       for (const hook of hookFns(BEFORE_REQUEST)) current = yield* stage(hook, current, value, BEFORE_REQUEST, check, true);
       if (!current.length) throw refused('no messages');
       const s = scopes.get(value), remote = !isLoopback(backend.endpoint);
-      const sources = new Map<SchemeValue, boolean>();
+      const sources = new Map<SchemeValue, { grouped: boolean; historical: boolean }>();
       const usedGroups = new Set<object>();
-      for (const message of current) {
-        if (message.source === false) continue;
-        const set = groups.get(message.source);
-        if (set) {
-          if (usedGroups.has(message.source)) continue;
-          usedGroups.add(message.source);
-          for (const member of set) sources.set(member, true);
-        } else if (!sources.has(message.source)) sources.set(message.source, false);
+      const usedToolGroups = new Set<SchemeValue>();
+      const addSource = (source: SchemeValue, historical: boolean) => {
+        if (source === false || historical && source === intern('ai-brain-memory-source')) return;
+        const set = groups.get(source);
+        if (set && !historical) {
+          if (usedGroups.has(source)) return;
+          usedGroups.add(source);
+        }
+        for (const member of set ?? [source]) {
+          const prior = sources.get(member);
+          sources.set(member, { grouped: !!set || prior?.grouped === true, historical: historical && (prior?.historical ?? true) });
+        }
         if (sources.size > MAX_SOURCES) throw refused('exceeded source budget');
+      };
+      for (const message of current) {
+        if (message.toolHistory) {
+          if (remote) throw refused('tool history is loopback-only');
+          if (usedToolGroups.has(message.source)) throw refused('duplicate tool history group');
+          usedToolGroups.add(message.source);
+          for (const result of message.toolHistory.results) addSource(result.source, true);
+          continue;
+        }
+        addSource(message.source, false);
       }
       sourceIds = [...new Set(Array.from(sources.keys(), idOf))];
       for (const message of current) {
@@ -295,43 +349,22 @@ export function installAiContext(server: Server, D: Define) {
       const validated = new Map<SchemeValue, Identity | null>();
       const verify = (recheck: boolean) => {
         check();
-        if (s.endpoint !== backend.endpoint || (project && !sameIdentity(identity(project.input, true), project)))
-          throw refused('recipient or project changed');
+        checkScope(value);
         if (!sources.size) return;
         const rules = fileRules(backend.fileRules);
         const config = configIdentity();
-        const matches = (globs: string[][], file: string | null) => {
-          if (!file || !globs.length) return false;
-          const parts = file.split('/');
-          return globs.some(glob => matchPath(glob, parts));
-        };
-        for (const [source, mustBeSnapshot] of sources) {
-          const snap = snapshotSource(source);
+        for (const [source, flags] of sources) {
+          const snap = snapshotSource(source, flags.historical);
           let target: Identity | null = null;
           if (!snap) {
-            if (mustBeSnapshot || remote || (project && source !== localHistory) || !(source instanceof S.Sym) || source === unavailable)
+            if (flags.grouped || flags.historical || remote || (project && source !== localHistory) || !(source instanceof S.Sym) || source === unavailable)
               throw refused('unknown context source');
           } else {
             if (!snap.valid) throw refused('snapshot source changed or was closed');
-            if (snap.file !== null) target = identifySourceFile(snap.file, config);
-            if (project && (!target || !relative(target.file, project.file))) throw refused('context file is outside the project');
-            if (remote && !project) throw refused('remote file context needs an explicit project');
-            if (target) {
-              let granted = !remote;
-              const input = path.resolve(snap.file!);
-              for (const rule of rules) {
-                const real = rule.canonical && relative(target.file, rule.canonical);
-                const scoped = project && project.file === rule.canonical;
-                // Denies apply to any matching path even when no project was supplied;
-                // grants use only the actual file under the explicitly selected project.
-                if (rule.deny.length && (matches(rule.deny, real) || matches(rule.deny, relative(input, rule.input))
-                    || (rule.canonical && matches(rule.deny, relative(input, rule.canonical)))
-                    || (project && scoped && matches(rule.deny, relative(input, path.resolve(project.input))))))
-                  throw refused('context file denied by backend rules');
-                if (!granted && scoped && matches(rule.allow, real)) granted = true;
-              }
-              if (!granted) throw refused('context file is not granted to this recipient');
-            }
+            if (snap.file !== null) {
+              target = identifySourceFile(snap.file, config);
+              checkRules(snap.file, target, project, rules, remote);
+            } else if (remote || project) throw refused('context source is not a file in the project');
           }
           if (recheck) {
             const prior = validated.get(source)!;
@@ -349,7 +382,7 @@ export function installAiContext(server: Server, D: Define) {
         verify(true);
       }
       audit('allow', sourceIds);
-      return { messages: current.map(({ role, content }) => ({ role, content })), sourceIds, recheck() {
+      return { messages: current.map(({ role, content, toolHistory }) => ({ role, content, toolHistory })), sourceIds, recheck() {
         try { verify(true); }
         catch (e) { audit('deny', sourceIds); throw e; }
       } };
@@ -421,7 +454,7 @@ export function installAiContext(server: Server, D: Define) {
   L.defvar(AFTER_TRANSPORT, S.NIL, 'Observe (recipient direction redacted-envelope outcome) after transport. Returns are ignored and observer errors are reported without changing the outcome.');
 
   return {
-    scope, capture, prepare, checkSourceFile,
+    scope, checkScope, capture, prepare, checkSourceFile, checkLocalToolFile,
     *transportBefore(value: SchemeValue, direction: Direction, envelope: Readonly<Record<string, unknown>>, check: Check): Gen<void> {
       yield* transport(value, direction, envelope, null, check);
     },

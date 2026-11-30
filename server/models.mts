@@ -39,6 +39,8 @@ import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
 import { fileURLToPath } from 'node:url';
+import { copyJson, isJsonObject } from './ai-tool-schema.mts';
+import type { JsonObject } from './ai-tool-schema.mts';
 import { ProtoError } from './proto.mts';
 import { Aborted, jsonToScheme } from './threads.mts';
 import type { IncomingHttpHeaders } from 'node:http';
@@ -61,7 +63,7 @@ export type Backend = EdAIBackend<EdAIHttpAdapter, Credential | false>;
 export type Tiers = Record<string, string>;
 export interface ImageInput { data: string; media_type?: string }
 /* One message of a request: role user, assistant or system. */
-export interface ChatMessage { role: string; content: string; images?: ImageInput[] }
+export interface ChatMessage { role: string; content: string; images?: ImageInput[]; toolHistory?: ToolHistory }
 export interface ToolSpec { name: string; description?: string; inputSchema?: unknown }
 /* A model request (REQ of completeG), from a sample or from gptel. */
 export interface ModelRequest {
@@ -83,7 +85,8 @@ export class RoundDelta {
 }
 export interface RoundResult {
   reason: 'done' | 'length' | 'tools';
-  calls: ToolCallRequest[];
+  calls: (Omit<ToolCallRequest, 'input'> & { input: JsonObject })[];
+  toolBlocks?: ToolHistoryBlock[];
   usage: Usage | null;
 }
 /* A model request running now (model-requests). */
@@ -123,6 +126,13 @@ type PiApi = 'anthropic-messages' | 'openai-completions';
 type PiText = { type: 'text'; text: string };
 type PiImage = { type: 'image'; data: string; mimeType: string };
 type PiToolCall = { type: 'toolCall'; id: string; name: string; arguments: Record<string, unknown>; argumentsError?: unknown };
+export type ToolHistoryBlock = PiText | { type: 'toolCall'; id: string; name: string; arguments: JsonObject };
+export interface ToolHistory {
+  text: string;
+  blocks: ToolHistoryBlock[];
+  results: { id: string; name: string; text: string; isError: boolean; source: SchemeValue }[];
+  bytes: number;
+}
 type PiUsage = { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number; cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number } };
 export interface PiAssistant {
   role: 'assistant'; content: (PiText | PiToolCall | { type: 'thinking' })[]; api: string; provider: string; model: string;
@@ -188,6 +198,8 @@ export const MAX_CONCURRENT = 4;                     // R12.13
 export const REQUEST_DEADLINE_MS = 10 * 60 * 1000;   // R12.13
 export const RETRY_ATTEMPTS = 3;                     // R12.13
 export const MAX_PROMPT_BYTES = 4 * 1024 * 1024;     // R12.7
+export const MAX_ROUND_CALLS = 64;
+export const MAX_TOOL_VALUE_BYTES = 128 * 1024;
 export const MAX_TOOL_ROUNDS = 8;
 export const USAGE_DAYS = 30;                        // R12.14
 export const DEFAULT_TIERS = { default: 'claude-opus-5-5', quick: 'claude-haiku-5-5' };   // R12.3, R12.6
@@ -236,6 +248,36 @@ export function readSecret(c: Credential): string | null {
 }
 export const originOf = (url: string): string | null => { try { return new URL(String(url)).origin; } catch (e) { return null; } };
 export const isLoopback = (url: string): boolean => { try { return LOOPBACK.has(new URL(String(url)).hostname); } catch (e) { return false; } };
+
+export const validToolIdentifier = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
+
+// Validate before reaching the SDK (which repairs unmatched calls). Both supported
+// providers require object arguments and matching, nonempty call IDs.
+function readToolBlocks(input: PiAssistant['content']): ToolHistoryBlock[] | undefined {
+  if (!Array.isArray(input) || input.length > 1024) return undefined;
+  const ids = new Set<string>(), blocks: ToolHistoryBlock[] = [];
+  let budget = MAX_PROMPT_BYTES;
+  for (const block of input) {
+    if (!block || typeof block !== 'object') return undefined;
+    if (block.type === 'thinking') continue;
+    if (block.type === 'text' && typeof block.text === 'string') {
+      if (block.text.length > budget || (budget -= Buffer.byteLength(block.text)) < 0) return undefined;
+      blocks.push({ type: 'text', text: block.text });
+      continue;
+    }
+    if (block.type !== 'toolCall') return undefined;
+    const { id, name } = block;
+    if (block.argumentsError || !validToolIdentifier(id) || !validToolIdentifier(name) || ids.has(id) || ids.size >= MAX_ROUND_CALLS)
+      return undefined;
+    let args;
+    try { args = copyJson(block.arguments); }
+    catch { return undefined; }
+    if (!isJsonObject(args) || (budget -= Buffer.byteLength(JSON.stringify(args))) < 0) return undefined;
+    ids.add(id);
+    blocks.push({ type: 'toolCall', id, name, arguments: args });
+  }
+  return ids.size ? blocks : undefined;
+}
 
 /* ---------- a gate of N slots (R12.13) ---------- */
 export class Gate {
@@ -530,26 +572,24 @@ export class Models {
 
   *singleRoundG(b: Backend, req: ModelRequest, checkSend: () => void, beginReceive: () => Gen<void>): Gen<RoundResult> {
     this.requireUsable(b, 'ai-request');
+    if (!isLoopback(b.endpoint) && (req.tools.length || req.messages.some(m => m.toolHistory)))
+      throw new this.S.SchemeError('user-error', 'AI request refused: tool specs and history are loopback-only', []);
     return yield* this.trackG(b, req, function* (self, abort, deadline, usage) {
       const flow = new RoundFlow(checkSend, beginReceive);
       const close = () => flow.close();
       abort.signal.addEventListener('abort', close, { once: true });
       try {
-        const msg = yield* self.callG(b, req, self.contextOf(b, req), abort, deadline, usage, {}, undefined, flow);
+        const msg = yield* self.callG(b, req, self.contextOf(b, req, true), abort, deadline, usage, {}, undefined, flow);
         const reason = msg.stopReason === 'toolUse' ? 'tools' : msg.stopReason === 'length' ? 'length' : 'done';
-        const calls: ToolCallRequest[] = [];
+        const calls: RoundResult['calls'] = [];
+        let toolBlocks: ToolHistoryBlock[] | undefined;
         if (reason === 'tools') {
-          const ids = new Set<string>();
-          for (const c of msg.content) {
-            if (c.type !== 'toolCall') continue;
-            if (!c.id || !c.name || c.argumentsError || ids.has(c.id) || ids.size >= 64)
-              throw new self.S.SchemeError('http-error', 'AI round returned invalid tool calls', []);
-            ids.add(c.id);
-            calls.push({ callId: c.id, name: c.name, input: c.arguments });
-          }
-          if (!calls.length) throw new self.S.SchemeError('http-error', 'AI round stopped for tools without a call', []);
+          if (!isLoopback(b.endpoint)) throw new self.S.SchemeError('http-error', 'AI remote round unexpectedly stopped for tools', []);
+          toolBlocks = readToolBlocks(msg.content);
+          if (!toolBlocks) throw new self.S.SchemeError('http-error', 'AI round returned invalid tool blocks', []);
+          for (const c of toolBlocks) if (c.type === 'toolCall') calls.push({ callId: c.id, name: c.name, input: c.arguments });
         }
-        return { reason, calls, usage: msg.usage.totalTokens || usage.input || usage.output ? usage : null };
+        return { reason, calls, toolBlocks, usage: msg.usage.totalTokens || usage.input || usage.output ? usage : null };
       } finally { abort.signal.removeEventListener('abort', close); close(); }
     }, true);
   }
@@ -749,13 +789,28 @@ export class Models {
   /* The conversation as pi-ai's context. REQ.messages are {role: user|assistant|system, content, images}: system
      messages join the system prompt; for the Messages API, turns of one role in a row join and the last turn is
      the user's. */
-  contextOf(b: Backend, req: ModelRequest): PiContext {
+  contextOf(b: Backend, req: ModelRequest, includeToolHistory = false): PiContext {
     const now = Date.now();
     const msgs: PiMessage[] = [];
     for (const m of req.messages) {
       if (m.role !== 'user' && m.role !== 'assistant') continue;
       const text = typeof m.content === 'string' ? m.content : '';
       const last = msgs[msgs.length - 1];
+      const history = includeToolHistory ? m.toolHistory : undefined;
+      if (history) {
+        const assistant: PiAssistant = { role: 'assistant', content: history.blocks, api: PI_API[b.adapter],
+          provider: b.adapter === 'anthropic' ? 'anthropic' : 'openai', model: req.model || '',
+          usage: ZERO_USAGE, stopReason: 'toolUse', timestamp: now };
+        if (b.adapter === 'anthropic' && last?.role === 'assistant') {
+          // Merge adjacent assistant text into the tool turn without changing block order.
+          assistant.content = [...last.content, ...assistant.content];
+          msgs[msgs.length - 1] = assistant;
+        } else msgs.push(assistant);
+        for (const result of history.results)
+          msgs.push({ role: 'toolResult', toolCallId: result.id, toolName: result.name,
+            content: [{ type: 'text', text: result.text }], isError: result.isError, timestamp: now });
+        continue;
+      }
       if (m.role === 'assistant') {
         if (b.adapter === 'anthropic' && last && last.role === 'assistant') { (last.content[0] as PiText).text += '\n\n' + text; continue; }
         msgs.push({ role: 'assistant', content: [{ type: 'text', text }], api: PI_API[b.adapter], provider: b.adapter === 'anthropic' ? 'anthropic' : 'openai', model: req.model || '', usage: ZERO_USAGE, stopReason: 'stop', timestamp: now });
@@ -765,7 +820,9 @@ export class Models {
       if (b.adapter === 'anthropic' && last && last.role === 'user' && typeof last.content === 'string' && !images.length) { last.content += '\n\n' + text; continue; }
       msgs.push({ role: 'user', content: images.length ? [...(text ? [{ type: 'text' as const, text }] : []), ...images] : text, timestamp: now });
     }
-    if (b.adapter === 'anthropic' && (!msgs.length || msgs[msgs.length - 1].role !== 'user')) msgs.push({ role: 'user', content: 'Continue.', timestamp: now });
+    const lastRole = msgs.at(-1)?.role;
+    if (b.adapter === 'anthropic' && lastRole !== 'user' && lastRole !== 'toolResult')
+      msgs.push({ role: 'user', content: 'Continue.', timestamp: now });
     const system = req.messages.filter(m => m.role === 'system').map(m => m.content).concat(req.system ? [req.system] : []).filter(Boolean).join('\n\n');
     const ctx: PiContext = { messages: msgs };
     if (system) ctx.systemPrompt = system;
@@ -1013,6 +1070,7 @@ export class Models {
     L.defvar('gptel-backend', DEFAULT_BACKEND, 'Name of the backend gptel uses.');
     L.evalText(fs.readFileSync(SCM_FILE, 'utf8'));
     L.evalText(fs.readFileSync(COMMANDS_FILE, 'utf8'));
+    L.evalText(fs.readFileSync(path.join(HERE, '..', 'scm', 'ai-agent.scm'), 'utf8'));
     /* The frame-side default names no server backend: point gptel at the configured one (R12.3). */
     const cur = L.get('gptel-backend');
     if (!this.backends.has(cur instanceof S.Sym ? cur.name : String(cur))) L.set('gptel-backend', DEFAULT_BACKEND);
