@@ -44,6 +44,7 @@ interface BabelCoreApi {
   parse(text: string): BabelParsed;
   resultText(id: string | null, payload: string, error: boolean, image?: boolean): string;
   expand(parsed: BabelParsed, b: BabelSourceBlock): string;
+  executionCode(parsed: BabelParsed, b: BabelSourceBlock): string;
   tangleFiles(parsed: BabelParsed, base: string): [string, string][];
   delimited(text: string, sep: string): string[][];
   markdownAttrs(s?: string): { id: string | null; classes: string[]; attrs: Record<string, BabelAttr>; vars: [string, string][] };

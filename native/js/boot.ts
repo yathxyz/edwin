@@ -44,7 +44,7 @@ if (!globalThis.EdBootAttach) {
   Ed.installAgentSessions(true);
   /* Attached frames boot separately, and must not expose a local file write to edwind's Scheme. */
   const files = host.files!;
-  let bundle: string | undefined;
+  let bundle: string | undefined, loadedStrudel = false;
   L.CMD('export-shared-html', '', '&optional FILENAME',
     'Export the current buffer as a self-contained Edwin HTML editor. Prompt for FILENAME if omitted.',
     async ([given]: SchemeValue[]) => {
@@ -69,7 +69,13 @@ if (!globalThis.EdBootAttach) {
       const modes = Ed.modeChain(b.mode);
       const mode = modes.includes('markdown-mode') ? 'markdown'
         : modes.includes('scheme-mode') || modes.includes('scheme-interaction-mode') ? 'scheme' : 'text';
-      const html = EdSharedHtml.serialize(bundle, { text: b.text, mode, keys: 'plain' });
+      const options: EdwinEmbedOptions = { text: b.text, mode, keys: 'plain' };
+      if (L.S.features.includes(L.S.intern('strudel'))) {
+        const library = L.get('strudel-library');
+        options.strudel = typeof library === 'string' ? { library } : {};
+        if (!loadedStrudel) { N.load('strudel'); loadedStrudel = true; }
+      }
+      const html = EdSharedHtml.serialize(bundle, options);
       try { files.write(path, html); }
       catch (e) { return L.signal('file-error', `Cannot write ${path}: ${e?.message || e}`); }
       Ed.message(`Wrote ${label}`);

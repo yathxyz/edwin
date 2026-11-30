@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Edwin Strudel runner</title>
+<script>
+'use strict';
+// Serve alongside a user-supplied @strudel/web classic script named strudel.js.
+// This separate document allows Strudel's evaluator without enabling eval in Edwin.
+let evaluatePattern, silence;
+const reply = (id, error) => parent.postMessage({ strudel: 'reply', id, error }, '*');
+addEventListener('message', async event => {
+  if (event.source !== parent || !event.data) return;
+  const { strudel, id, code } = event.data;
+  if (strudel === 'stop') { silence?.(); return; }
+  if (strudel !== 'evaluate' || typeof code !== 'string' || !evaluatePattern) return;
+  try { await evaluatePattern(code, true); reply(id); }
+  catch (error) { reply(id, error?.message || String(error)); }
+});
+const library = document.createElement('script');
+library.src = './strudel.js';
+library.onerror = () => reply(0, 'Cannot load strudel.js beside the runner');
+library.onload = async () => {
+  try {
+    const repl = await globalThis.initStrudel?.();
+    evaluatePattern = repl?.evaluate?.bind(repl) ?? globalThis.evaluate?.bind(globalThis);
+    silence = repl?.hush?.bind(repl) ?? repl?.stop?.bind(repl) ?? globalThis.hush?.bind(globalThis);
+    if (!evaluatePattern || !silence) throw Error('Missing Strudel evaluate/hush');
+    reply(0);
+  } catch (error) { reply(0, error?.message || String(error)); }
+};
+document.head.append(library);
+</script>

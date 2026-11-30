@@ -27,6 +27,8 @@
 - [Share a buffer as an offline HTML file](embed.md) or mount Edwin in a page.
   Shared Markdown can run Scheme offline, with inline widgets, live reruns and
   animated drawings.
+- Opt in to [Strudel](strudel.md) to play Markdown music fences in the browser,
+  including live slider edits. Edwin does not distribute the Strudel library.
 
 - Native GPTel and attached GPTel and pi check file disclosure through the same
   policy as AI chat. Approvals belong to the initiating frame. Model-supplied

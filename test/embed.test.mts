@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
@@ -13,11 +15,11 @@ const cli = fileURLToPath(new URL('../tools/export-shared-html.mts', import.meta
 const hostile = '</ScRiPt><script>globalThis.documentCodeRan = true</script><img id="injected" src="https://network.invalid/pixel">';
 const note = `# Shared Scheme\n\nHTML stays text: ${hostile}\n\n\`\`\`scheme\n(display "Answer:")\n(+ 20 22)\n\`\`\`\n`;
 
-function exportNote(dir: string, text: string, name = 'note.md') {
+function exportNote(dir: string, text: string, name = 'note.md', options: string[] = []) {
   const input = join(dir, name), output = join(dir, 'shared.html');
   writeFileSync(input, text);
   const exporter = process.env.EDWIN_EXPORT_SHARED_HTML;
-  execFileSync(exporter || process.execPath, [...(exporter ? [] : [cli]), input, output], { stdio: 'pipe' });
+  execFileSync(exporter || process.execPath, [...(exporter ? [] : [cli]), ...options, input, output], { stdio: 'pipe' });
   return output;
 }
 
@@ -38,11 +40,12 @@ test('the CLI preserves exact hostile Unicode text as inert data', t => {
   assert.match(html, /Content-Security-Policy" content="default-src 'none';/);
 });
 
-async function openBrowser(t: TestContext) {
+async function openBrowser(t: TestContext, loopback = false) {
   const dir = mkdtempSync(join(tmpdir(), 'edwin-share-browser-'));
   const chrome = spawn(process.env.CHROMIUM || 'chromium', [
     '--headless', '--disable-gpu', '--disable-background-networking', '--disable-dev-shm-usage', '--no-first-run',
-    '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND', '--remote-debugging-pipe', '--window-size=1100,900',
+    '--no-proxy-server', `--host-resolver-rules=MAP * ~NOTFOUND${loopback ? ', EXCLUDE 127.0.0.1' : ''}`,
+    '--remote-debugging-pipe', '--window-size=1100,900',
     `--user-data-dir=${dir}/profile`, ...(process.env.NO_SANDBOX === '1' ? ['--no-sandbox'] : []), 'about:blank',
   ], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env: { ...process.env, HOME: dir,
     DBUS_SESSION_BUS_ADDRESS: 'unix:path=/nonexistent', DBUS_SYSTEM_BUS_ADDRESS: 'unix:path=/nonexistent' } });
@@ -134,7 +137,7 @@ async function openBrowser(t: TestContext) {
   ({ sessionId } = await call('Target.attachToTarget', { targetId: targetInfos.find((info: { type: string }) => info.type === 'page').targetId, flatten: true }));
   await call('Runtime.enable');
   await call('Network.enable');
-  await call('Network.setBlockedURLs', { urls: ['http://*', 'https://*', 'ws://*', 'wss://*'] });
+  if (!loopback) await call('Network.setBlockedURLs', { urls: ['http://*', 'https://*', 'ws://*', 'wss://*'] });
   await call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: dir });
   return { dir, call, evaluate, until, navigate, key, point, clickAt, click, exceptions, requests };
 }
@@ -413,4 +416,149 @@ test('shared widgets edit their literals and draw live in private desktop and to
   assert.deepEqual(exceptions, []);
   assert.ok(requests.includes(pathToFileURL(file).href) && requests.includes(pathToFileURL(mobileFile).href));
   assert.deepEqual(requests.filter(url => !url.startsWith('file:') && !url.startsWith('blob:')), []);
+});
+
+const music = '```strudel live\nnote("c3").gain(slider(0.5, 0, 1))\n```\n';
+const stubLibrary = `
+  globalThis.musicCalls = [];
+  globalThis.evaluate = (code, play) => { musicCalls.push(['evaluate', code.trim(), play]); };
+  globalThis.hush = () => musicCalls.push(['stop']);
+`;
+const patternCall = (value: string) => ['evaluate', `note("c3").gain((${value}))`, true];
+
+test('only an opted-in Strudel location changes the exported policy', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'edwin-strudel-policy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const policy = (options: string[]) => readFileSync(exportNote(dir, music, 'music.md', options), 'utf8')
+    .match(/Content-Security-Policy" content="([^"]+)"/)![1];
+  const offline = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+  assert.equal(policy([]), offline);
+  assert.equal(policy(['--strudel']), offline);
+  assert.equal(policy(['--strudel-library', 'https://example.invalid;script-src/strudel.js']), offline);
+  assert.equal(policy(['--strudel-library', 'https://example.invalid:8443/path/runner.html']),
+    offline + '; frame-src https://example.invalid:8443');
+  assert.equal(policy(['--strudel-library', 'https://example.invalid:8443/path/strudel.js']),
+    offline.replace("script-src 'unsafe-inline'", "script-src 'unsafe-inline' https://example.invalid:8443") +
+    '; connect-src https://example.invalid:8443; media-src https://example.invalid:8443');
+});
+
+test('a shared Strudel fence runs from gestures and live edits, and Stop cancels live playback', { timeout: 30000 }, async t => {
+  const { dir, evaluate, until, navigate, key, point, click, clickAt, requests, exceptions } = await openBrowser(t);
+  const run = '.edwin-embed-run', stop = '.edwin-embed-stop', slider = '.ed-widget-slider';
+  const output = 'document.querySelector(".edwin-embed-block output").textContent';
+  const calls = 'JSON.stringify(globalThis.musicCalls ?? [])';
+  const waitCalls = (expected: unknown[]) => until(async () => await evaluate(calls) === JSON.stringify(expected), 'Strudel calls');
+  const library = join(dir, 'strudel.js');
+  writeFileSync(library, stubLibrary);
+  const file = exportNote(dir, music, 'music.md', ['--strudel-library', './strudel.js']);
+  await navigate(file);
+  await evaluate(`document.querySelector('${run}').click()`);
+  assert.equal(await evaluate(calls), '[]');
+  assert.ok(!requests.includes(pathToFileURL(library).href), 'no library loads on open or synthetic click');
+  await clickAt(await point(slider, 0.75));
+  await delay(350);
+  assert.equal(await evaluate(calls), '[]', 'a dormant live slider edit does not start playback');
+  await evaluate(`document.querySelector('textarea').setSelectionRange(19, 19); document.querySelector('textarea').focus()`);
+  await key('c', 'KeyC', 67, 2);
+  await key('c', 'KeyC', 67, 2);
+  const expected: unknown[] = [patternCall('0.75')];
+  await waitCalls(expected);
+  await click(run);
+  expected.push(patternCall('0.75'));
+  await waitCalls(expected);
+  await clickAt(await point(slider, 0.25));
+  expected.push(patternCall('0.25'));
+  await waitCalls(expected);
+  await click(stop);
+  expected.push(['stop']);
+  await waitCalls(expected);
+  await clickAt(await point(slider, 0.5));
+  await delay(350);
+  assert.deepEqual(JSON.parse(await evaluate(calls)), expected);
+  assert.equal(await evaluate(output), 'Stopped');
+  assert.equal(await evaluate(`document.querySelector('textarea').value`), music);
+  assert.equal(requests.filter(url => url === pathToFileURL(library).href).length, 1);
+  assert.deepEqual(exceptions, []);
+
+  for (const [options, message, name] of [
+    [['--strudel'], 'Strudel library is not configured.', 'unset'],
+    [['--strudel-library', './absent.js'], 'Could not load the Strudel library.', 'absent'],
+  ] as const) {
+    const target = join(dir, `${name}.html`);
+    copyFileSync(exportNote(dir, music, 'music.md', [...options]), target);
+    await navigate(target);
+    await click(run);
+    await until(async () => (await evaluate(output)).startsWith(message + ' Set strudel-library'), message);
+  }
+});
+
+test('the browser editor loads the Scheme module; a shared runner can evaluate without unsafe-eval in Edwin', { timeout: 30000 }, async t => {
+  const { dir, call, evaluate, until, key, click, point, clickAt, exceptions } = await openBrowser(t, true);
+  const shared = exportNote(dir, music, 'music.md', ['--strudel-library', './runner.html']);
+  const runner = new URL('../modules/strudel/runner.html', import.meta.url);
+  const server = createServer((req, res) => {
+    const path = req.url ?? '';
+    const file = path === '/shared.html' ? shared : path === '/runner.html' ? runner
+      : /^\/(?:index\.html|docs\/changes\.md|src\/[\w-]+\.js|scm\/[\w-]+\.scm)$/.test(path)
+        ? new URL('..' + path, import.meta.url) : null;
+    res.setHeader('content-type', path.endsWith('.html') ? 'text/html' : path.endsWith('.js') ? 'text/javascript' : 'text/plain');
+    if (path === '/strudel.js') {
+      res.end(stubLibrary + `
+        if (parent !== window) {
+          globalThis.evaluate = code => parent.postMessage({ testPattern: new Function('return ' + JSON.stringify(code.trim()))() }, '*');
+          globalThis.hush = () => parent.postMessage({ testPattern: 'stopped' }, '*');
+        }
+      `);
+    } else {
+      try { if (!file) res.writeHead(404).end(); else res.end(readFileSync(file)); }
+      catch { res.writeHead(404).end(); }
+    }
+  });
+  const listening = once(server, 'listening');
+  server.listen(0, '127.0.0.1');
+  await listening;
+  t.after(() => server.close());
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  assert.equal((await call('Page.navigate', { url: origin + '/index.html' })).errorText, undefined);
+  await until(() => evaluate('globalThis.Ed?.E.booted === true && !!Ed.E.frame'), 'browser boot');
+  const buttons = '.ed-widget-button', slider = '.ed-widget-slider';
+  await evaluate(`(() => {
+    const buffer = Ed.getBufferCreate('song.md');
+    buffer.text = ${JSON.stringify(music)};
+    Ed.setWindowBuffer(buffer);
+    L.call('markdown-mode', []);
+    L.call('evil-emacs-state', []);
+    Ed.E.frame.focus();
+    Ed.E.frame.setPoint(20);
+    Ed.render();
+  })()`);
+  assert.equal(await evaluate(`document.querySelectorAll('${buttons}').length`), 0);
+  await evaluate(`L.evalText("(begin (require 'strudel) (set! strudel-library \\"./strudel.js\\"))")`);
+  await until(() => evaluate(`document.querySelectorAll('${buttons}').length === 2`), 'browser Run and Stop');
+  const expected: unknown[] = [patternCall('0.5')];
+  const waitCalls = () => until(async () => await evaluate('JSON.stringify(globalThis.musicCalls)') === JSON.stringify(expected), 'browser Strudel calls');
+  await key('c', 'KeyC', 67, 2);
+  await key('c', 'KeyC', 67, 2);
+  await waitCalls();
+  await click(`${buttons}:nth-of-type(1)`);
+  expected.push(patternCall('0.5'));
+  await waitCalls();
+  await clickAt(await point(slider, 0.25));
+  expected.push(patternCall('0.25'));
+  await waitCalls();
+  assert.equal(await evaluate('Ed.E.current.text'), music.replace('0.5', '0.25'));
+  await evaluate(`L.call('strudel-stop', [])`);
+  expected.push(['stop']);
+  await waitCalls();
+
+  assert.equal((await call('Page.navigate', { url: origin + '/shared.html' })).errorText, undefined);
+  await until(() => evaluate('!!document.querySelector(".edwin-embed-run")'), 'shared runner export');
+  await evaluate(`window.addEventListener('message', e => {
+    if (e.source === document.querySelector('iframe')?.contentWindow && e.data?.testPattern) window.testPattern = e.data.testPattern;
+  })`);
+  await click('.edwin-embed-run');
+  await until(() => evaluate(`window.testPattern === ${JSON.stringify('note("c3").gain((0.5))')}`), 'runner evaluated pattern');
+  await click('.edwin-embed-stop');
+  await until(() => evaluate('window.testPattern === "stopped"'), 'runner received Stop');
+  assert.deepEqual(exceptions, []);
 });
