@@ -509,7 +509,12 @@ function buildFrame(f: Frame, root: HTMLElement, opts: EdMakeFrameOpts) {
     nav.innerHTML = '<span class="name">Edwin</span><button type="button" data-key="ESC">Esc</button><button type="button" data-cmd="evil-ex">Ex <kbd>:</kbd></button>' +
       '<button type="button" data-cmd="list-buffers">Buffers <kbd>:ls</kbd></button><button type="button" data-cmd="save-buffer">Save <kbd>:w</kbd></button>' +
       '<button type="button" data-cmd="evil-undo">Undo <kbd>u</kbd></button><button type="button" data-cmd="evil-help">Keys <kbd>:h</kbd></button>' +
-      '<button type="button" data-cmd="evil-toggle-emacs-state">Vim ⇄ Emacs <kbd>C-z</kbd></button><span class="spacer"></span>';
+      '<button type="button" data-cmd="evil-toggle-emacs-state">Vim ⇄ Emacs <kbd>C-z</kbd></button>' +
+      (host.asyncFiles ? `<button type="button" data-cmd="find-file">Find file</button><button type="button" data-cmd="dired-jump">Files</button>
+        <button type="button" data-cmd="${host.asyncFiles.supportsPicker('file') ? 'open-device-file">Open device file' : 'import-device-file">Import file'}</button>
+        ${host.asyncFiles.supportsPicker('directory') ? '<button type="button" data-cmd="open-device-folder">Open device folder</button>' : ''}
+        <button type="button" data-cmd="download-buffer">Download</button><button type="button" data-cmd="execute-extended-command">M-x</button>` : '') +
+      '<span class="spacer"></span>';
     f.parts.menubar = nav;
   }
   f.parts.windows = mk('div', 'ed-windows');
@@ -613,6 +618,7 @@ const FRAME_CSS = `
 .edwin-frame .ed-menubar button:hover { background: var(--ed-bg); border-color: var(--ed-rule); }
 .edwin-frame .ed-menubar kbd { font-family: var(--ed-font); font-size: 11px; color: var(--ed-dim); }
 .edwin-frame .ed-menubar .spacer { flex: 1; }
+@media (pointer: coarse) { .edwin-frame .ed-menubar button { min-height: 44px; min-width: 44px; } }
 .edwin-frame .ed-windows { flex: 1; min-height: 0; display: flex; flex-direction: column; min-width: 0; }
 .edwin-frame .ed-windows > * { flex: 1; min-height: 0; min-width: 0; }
 .edwin-frame .split { display: flex; min-height: 0; min-width: 0; }
@@ -2561,9 +2567,12 @@ async function readKeySeq(prompt: string) {
     }
   } finally { E.prompt = null; }
 }
-async function readChar(prompt?: string, cancel?: EdPromptCancel) {
+const charChoices = new WeakMap<object, readonly (readonly [string, string])[]>();
+async function readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[]) {
   if (cancel?.cancelled) quietQuit();
   E.prompt = prompt || '';
+  const owner = FS();
+  if (choices) charChoices.set(owner, choices);
   if (cancel) cancel.onCancel = wakeUp;
   try {
     const k = await nextKey(cancel ? { cancel } : undefined);
@@ -2573,6 +2582,7 @@ async function readChar(prompt?: string, cancel?: EdPromptCancel) {
     return L.mkchar(ch!);
   } finally {
     if (cancel) cancel.onCancel = null;
+    if (choices) charChoices.delete(owner);
     E.prompt = null;
   }
 }
@@ -3804,11 +3814,12 @@ function modelineFields(w: EdWindow, st: EdWindowState, ptLine: number): EdModel
   const cursorCount = (st.opts.cursors?.length ?? 0) + 1;
   const format = b.fileFormat, coding = format && (format.encoding !== 'utf-8' || format.bom)
     ? ` ${format.encoding}${format.encoding === 'utf-8' && format.bom ? '-bom' : ''}` : '';
+  const store = Ed.fileStoreLabel?.(b), status = hooks.modeStatus ? hooks.modeStatus(b, FS()) : '';
   return {
     tag: look.tag || '', state: look.state || '', mark: b.readOnly ? '%%' : b.modified ? '**' : '--', name: b.name,
     pos: `L${foldsOf(b) ? lineNoB(b, pt) : ptLine} C${format?.binary ? pt - b.rope.lineStart(ptLine) : column(b.rope, pt)}  ${percent(w)}`,
     mode: `(${MODE_NAMES[b.mode] || b.mode}${coding}${lighters(b)}${selected && E.isearch ? ' Isearch' : ''})${cursorCount > 1 ? `  ${cursorCount} cursors` : ''}`,
-    extra: look.extra || '', sync: hooks.modeStatus ? hooks.modeStatus(b, FS()) : '', cmd: selected ? look.showcmd || '' : '',
+    extra: look.extra || '', sync: store ? `${store}${status ? ' · ' + status : ''}` : status, cmd: selected ? look.showcmd || '' : '',
   };
 }
 /* Inline assets share their source line's buffer position. Reserve a whole number of grid rows
@@ -4156,6 +4167,8 @@ function renderOne(f: EdFrame) {
   let look: EdLook = {};
   for (const w of leaves(view)) { const l = renderWindow(f, w); if (w === E.sel) look = l; }
   const touch = f.root!.hasAttribute('data-touch');
+  const buttons = (choices: readonly (readonly [string, string])[]) => `<span class="ed-prompt-actions">${choices.map(([key, label]) =>
+    `<button type="button" data-prompt-key="${esc(key)}">${esc(label)}</button>`).join('')}</span>`;
   if (E.mini) {
     const v = miniView();
     const hl = (it: EdMiniView['items'][number]) => { let out = '', k = 0; for (const [a, z] of it.marks) { out += esc(it.label.slice(k, a)) + '<b>' + esc(it.label.slice(a, z)) + '</b>'; k = z; } return out + esc(it.label.slice(k)); };
@@ -4165,7 +4178,9 @@ function renderOne(f: EdFrame) {
     rows += '<div class="cand"> </div>'.repeat(v.pad);
     const count = v.count !== null ? `<span class="cc">${v.count}</span>` : '';
     const changed = setEcho(echo, `<div class="miniline">${count}<span class="prompt">${esc(v.prompt)}</span><span class="mb">${renderBuffer(E.minibuf, { active: E.focused, lines: false, cursorClass: 'bar' })}</span>` +
-      (v.flash ? `<span class="flash">${esc(v.flash)}</span>` : '') + `</div>` + (rows ? `<div class="cands">${rows}</div>` : ''), true);
+      (v.flash ? `<span class="flash">${esc(v.flash)}</span>` : '') + `</div>` +
+      (f.kind === 'console' || f.legacy ? buttons([['RET', 'OK'], ['C-g', 'Cancel']]) : '') +
+      (rows ? `<div class="cands">${rows}</div>` : ''), true);
     echo.classList.add('active');
     if (touch && changed) {
       const selected = echo.querySelector<HTMLElement>('.cand.sel');
@@ -4183,6 +4198,7 @@ function renderOne(f: EdFrame) {
         : look.prefixHelp;
       if (setEcho(echo, `<span class="wkp">${esc(look.showcmd || '')}-</span>${entries}`, true) && touch) echo.scrollTop = 0;
     }
+    else if (charChoices.has(f)) setEcho(echo, esc(v.text) + buttons(charChoices.get(f)!), true);
     else setEcho(echo, v.text, false);
   }
   f.root!.classList.toggle('unfocused', !f.focused);

@@ -273,7 +273,7 @@ test('detached tabs drop loaded previews and rebuild only attachments that still
     Ed.render();
     return JSON.stringify([firstWidth, detached, secondWidth, rebuilt, released, inactiveAfterRemove,
       first.view.querySelectorAll('img').length, first.view.textContent.trim()]);
-  `, false, {}, true);
+  `);
   assert.deepEqual(JSON.parse(result), [2, [false, 0], 2, 2, [1], 0, 0, '![sample](sample.png)']);
 });
 

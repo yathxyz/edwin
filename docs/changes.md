@@ -6,6 +6,9 @@
   attached frames. Bounded inventories skip dependency directories and symlink
   loops, report when results are capped, and no longer probe for a project on
   the editor thread.
+- [Browser files](standalone.md#browser-files) now save and recover unsaved edits
+  without a daemon. The browser can also open granted device files or import
+  and download copies.
 - [Markdown](markdown.md) is Edwin's only structured note format. Outline editing,
   note links, tasks, Babel, and saved chats use Markdown.
 - Standalone Edwin indexes the local Markdown corpus for backlinks, unlinked

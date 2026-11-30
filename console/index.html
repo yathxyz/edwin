@@ -49,8 +49,6 @@ body { background: var(--bg); color: var(--fg); font: 13px/1.4 var(--mono); disp
 #status .st[data-state="online"] { color: var(--syn-type); }
 #status .st[data-state="error"] { color: var(--warn); }
 #status a { color: var(--accent); }
-#notice { flex: none; display: none; padding: 4px 10px; color: var(--muted); background: var(--panel); border: 1px solid var(--dot); border-radius: 4px; font-size: 12px; }
-body.offline #notice { display: block; }
 
 /* The console follows the unzoomed visual viewport, not the keyboard-obscured layout viewport. */
 #touch-keys { display: none; }
@@ -63,7 +61,7 @@ body[data-touch] {
 html:has(body[data-touch]) { overflow: hidden; }
 body[data-touch] #status { gap: 6px; flex-wrap: wrap; }
 body[data-touch] #who { display: none; }
-body[data-compact] :is(#status, #notice, #frame .ed-menubar) { display: none; }
+body[data-compact] :is(#status, #frame .ed-menubar) { display: none; }
 #frame[data-touch] { --key-height: 44px; }
 #frame[data-touch] .ed-menubar { flex-wrap: nowrap; overflow-x: auto; white-space: nowrap; padding-block: 0; }
 #frame[data-touch] .ed-menubar button { min-height: var(--key-height); align-items: center; }
@@ -101,7 +99,6 @@ body[data-compact] :is(#status, #notice, #frame .ed-menubar) { display: none; }
 </style>
 </head>
 <body>
-<div id="notice">Local editing is available. Shared files and sync need a connection to edwind.</div>
 <div id="frame" aria-label="Edwin">
   <nav id="touch-keys" aria-label="Touch keys">
     <button type="button" data-touch-key="Escape">Esc</button>
@@ -118,7 +115,7 @@ body[data-compact] :is(#status, #notice, #frame .ed-menubar) { display: none; }
     <button type="button" data-touch-key="Enter">Enter</button>
   </nav>
 </div>
-<div id="status"><span>Edwin console</span><span class="st">Starting…</span><span id="who"></span><span style="flex:1"></span><a href="../">back to the board</a></div>
+<div id="status"><span>Edwin console</span><span class="st">Browser files</span><span id="who" hidden></span><span style="flex:1"></span><a id="board" href="../" hidden>back to the board</a></div>
 <script>
 if (navigator.maxTouchPoints > 0) {
   const body = document.body, viewport = window.visualViewport;
@@ -140,6 +137,7 @@ if (navigator.maxTouchPoints > 0) {
 </script>
 <!-- The runtime, in the order of index.html (host-browser first; ot and sync last). -->
 <script src="src/host-browser.js"></script>
+<script src="src/browser-files.js"></script>
 <script>globalThis.SCHEME_MODE = 'gen';</script>
 <script src="src/scheme.js"></script>
 <script src="src/runtime.js"></script>
@@ -171,6 +169,8 @@ if (navigator.maxTouchPoints > 0) {
 <script src="src/strudel.js"></script>
 <script src="src/strudel-browser.js"></script>
 <script src="src/dired.js"></script>
+<script src="src/browser-device.js"></script>
+<script src="src/browser-recovery.js"></script>
 <script src="src/brain.js"></script>
 <script src="src/palette.js"></script>
 <script src="src/start-screen.js"></script>
@@ -204,7 +204,13 @@ if (navigator.maxTouchPoints > 0) {
 (async () => {
   const SCM = ['emacs', 'evil', 'ai', 'init', 'notes-syntax', 'address', 'markdown', 'babel', 'strudel', 'brain', 'pi', 'gptel', 'prog', 'next-error', 'lsp', 'lispy', 'debug'];
   const st = document.querySelector('#status .st'), who = document.getElementById('who');
-  const state = s => { st.dataset.state = s; st.textContent = `Sync ${s}`; document.body.classList.toggle('offline', s !== 'online'); };
+  const state = s => {
+    st.dataset.state = s;
+    const attached = Ed.sync.ready;
+    st.textContent = !attached ? 'Browser files' : s === 'online' ? 'Server connected' : 'Server offline · Browser files available';
+    who.hidden = !attached;
+    document.getElementById('board').hidden = !attached;
+  };
   const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* in memory only */ } } };
   const session = { get(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { sessionStorage.setItem(k, v); } catch (e) { /* per tab only */ } } };
   // The same device id as the board (localStorage wb-device, R9.16) and a per-tab cid that survives a reload (R7.16).
@@ -215,18 +221,19 @@ if (navigator.maxTouchPoints > 0) {
   } catch (e) { st.textContent = 'cannot load the Scheme sources: ' + e.message; st.dataset.state = 'error'; return; }
   const transport = () => new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/edit');
   Ed.sync.on('state', state);
+  Ed.sync.on('ready', () => state(Ed.sync.state));
   Ed.sync.on('epoch', () => { session.set('wb-edwin-console-pending', JSON.stringify(Ed.sync.exportPending())); location.reload(); });
   let pending = null; try { pending = JSON.parse(session.get('wb-edwin-console-pending') || 'null'); } catch (e) { /* none */ } try { sessionStorage.removeItem('wb-edwin-console-pending'); } catch (e) { /* none */ }
   const booted = Ed.bootServed({ sources, transport, device, cid: session.get('wb-edwin-console-cid') || undefined, pending: Array.isArray(pending) && pending.length ? pending : undefined });
   session.set('wb-edwin-console-cid', Ed.sync.cid);
   who.textContent = `device ${device} · tab ${Ed.sync.cid.slice(0, 8)}`;
-  // One full-window frame with the menubar, on *scratch* (R9.4); it exists before the welcome so an edwind that is
-  // down still gives a working local editor with the offline notice (R9.18).
+  // The local editor is available before, and without, a server welcome.
   const root = document.getElementById('frame');
   const frame = Ed.makeFrame(root, { buffer: Ed.getBuffer('*scratch*'), kind: 'console', fontSize: 14 });
   if (!root.hasAttribute('data-touch')) frame.focus();
   state(Ed.sync.state);
   window.__edwin = { Ed, frame, get state() { return Ed.sync.state; } };
+  void EdBrowserRecovery.offer(true);
   booted.then(() => Ed.layouts.start(location.origin), e => { console.error(e); st.textContent = 'boot failed: ' + (e && e.message || e); });
 })();
 </script>

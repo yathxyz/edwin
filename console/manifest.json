@@ -2,6 +2,7 @@
  "api": 1,
  "files": [
   "src/host-browser.js",
+  "src/browser-files.js",
   "src/scheme.js",
   "src/runtime.js",
   "src/text.js",
@@ -32,6 +33,8 @@
   "src/strudel.js",
   "src/strudel-browser.js",
   "src/dired.js",
+  "src/browser-device.js",
+  "src/browser-recovery.js",
   "src/brain.js",
   "src/palette.js",
   "src/start-screen.js",
