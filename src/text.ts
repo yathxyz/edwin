@@ -280,7 +280,7 @@ Rope.flattens = 0;
    position counts the ops before it as applied), for applyOps. Myers costs O((N + M) D) time and O(D^2)
    space for D differing lines (lines compared as numbers, one per distinct line); past MAX_D differing lines
    or LIMIT units of work it gives up and returns the one span between the common prefix and
-   suffix, the whole replace. The same algorithm as edwind's diffOps (server/watch.mts). */
+   suffix, the whole replace. The same algorithm as edwind's diffOps (disk-merge.mts). */
 const LIMIT = 5000000, MAX_D = 1000;
 function lines(s: string) {
   const out: string[] = [];

@@ -58,7 +58,7 @@ function initOwner() {
 
 function snapshot(b: EdBuffer, base: FileBase) {
   const prev = drafts.get(b);
-  if (prev && prev.ver === b.ver && prev.file === base.file) return;
+  if (prev && prev.ver === b.ver && prev.file === base.file && prev.stamp === base.stamp) return;
   if (b.rope.length > MAX_RECORD_BYTES / 6 - 1024) throw new Error(`${H.label(base.file)} is too large for recovery`);
   const session = initOwner();
   const key = b.file ? base.file : `${base.file}\0${b.id}`;
@@ -74,16 +74,23 @@ function checkpoint() {
   timer = undefined;
   for (const b of pending) {
     try {
-      const base = bases.get(b);
+      let base = bases.get(b);
       if (!b.modified) forget(b);
-      else if (base && enabled()) snapshot(b, base);
+      else if (base && enabled()) {
+        // A successful merge advanced the disk stamp; a conflict leaves it at the draft's original base.
+        if (b.disk && b.disk.stamp !== base.stamp) {
+          base = { file: base.file, stamp: b.disk.stamp };
+          bases.set(b, base);
+        }
+        snapshot(b, base);
+      }
     } catch (e) { report(e); }
   }
   pending.clear();
 }
 
 function queue(b: EdBuffer) {
-  if (!enabled() || (Ed.E.editOrigin === 'disk' && !drafts.has(b))) return;
+  if (!enabled() || (Ed.E.editOrigin === 'disk' && !b.modified && !drafts.has(b))) return;
   const base = bases.get(b);
   if (!base || (!drafts.has(b) && b.disk && b.disk.stamp !== base.stamp)) {
     const f = fileOf(b);

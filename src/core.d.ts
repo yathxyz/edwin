@@ -896,9 +896,9 @@ interface EdBuffer extends SchemeForeign {
   _foldVer?: number;
   _foldPre?: { ver: number | undefined; n: number; pre: Int32Array };
   /* the visited file's stamp as the buffer last read or wrote it (host.files.stamp), and one a save over it
-     was allowed for, and one auto-revert could not read, and whether a look found the file gone since; absent
-     when the file is not looked at (editor-prims.ts) */
-  disk?: { stamp: string | null; ok?: string; seen?: string; gone?: boolean };
+     was allowed for, a version auto-revert could not read or merge, and whether a look found the file gone
+     since; absent when the file is not looked at (editor-prims.ts) */
+  disk?: { stamp: string | null; ok?: string; seen?: string; conflict?: string; gone?: boolean };
   /* a directory listing (dired.ts) */
   dired?: unknown;
   /* the visited file's EditorConfig properties, as last read (editorconfig.ts) */
@@ -1417,6 +1417,25 @@ interface EdState {
   [field: string]: unknown;
 }
 
+interface EdHistoryInspect { version?: number; offset?: number; time?: number; writer?: string }
+interface EdRetainedVersion {
+  version: number;
+  latest: number;
+  oldest: number;
+  at: number | null;
+  by: unknown;
+  text: string;
+  incarnation: string;
+}
+interface EdHistoryOwner {
+  title: string;
+  inspect(request: EdHistoryInspect): Promise<EdRetainedVersion>;
+  restore(version: EdRetainedVersion): Promise<void>;
+  writerLabel(by: unknown): string;
+  writers?(): string[];
+  undoWriter?(writer: string): { version: number; partial: boolean } | null;
+}
+
 /* ---------- editor: hooks (Ed.hooks) ----------
    The seams other files plug into; editor-core calls each when set. Several files chain the previous one. */
 interface EdHooks {
@@ -1431,6 +1450,8 @@ interface EdHooks {
   applied?: ((b: EdBuffer, ops: EdAppliedOp[], origin: unknown) => void) | null;
   /* A buffer's text changed; null means a replacement snapshot with no incremental delta. */
   edited?: ((b: EdBuffer, entry: EdLogEntry | null) => void) | null;
+  /* The owner of a locally retained file journal (native standalone only). */
+  retainedHistory?: (b: EdBuffer) => EdHistoryOwner | null;
   bufferKilled?: (b: EdBuffer) => void;
   /* Reject an edit before it changes the rope, e.g. a REPL's protected transcript. */
   checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
@@ -1493,6 +1514,8 @@ interface EdHooks {
   /* files made (1), changed (2) or deleted (3), by absolute path, as Ed.Store's writes, global-auto-revert-mode's
      looks and dired's listings see them; set only while a language server watches files (lsp.ts) */
   filesChanged?: ((changes: { path: string; type: 1 | 2 | 3 }[]) => void) | null;
+  /* standalone's shared three-way merge of saved, local, and incoming texts */
+  mergeDisk?: ((base: string, ours: string, theirs: string) => { text: string; conflict: false } | { text: null; conflict: true }) | null;
   /* redisplay: overlays, presence, a model frame's draw (complete.ts, stack.ts, sync.ts, display.ts) */
   renderOverlay?: ((f?: EdFrame) => void) | null;
   renderPresence?: ((f: EdFrame) => void) | null;
@@ -1738,6 +1761,7 @@ interface EdApi {
   callInteractively(cmd: SchemeValue): Promise<SchemeValue>;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
+  invalidateSaved(b: EdBuffer): void;
   clearUndo(b: EdBuffer): void;
   clearEditLog(b: EdBuffer): void;
   recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean): void;

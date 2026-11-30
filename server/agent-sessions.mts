@@ -6,7 +6,7 @@ import https from 'node:https';
 import { randomId } from './journal.mts';
 import { sha256 } from './files.mts';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
-import { diffOps } from './watch.mts';
+import { diffOps } from '../src/disk-merge.mts';
 import { Transcript, TranscriptPinLimitError } from './agent-transcript.mts';
 import type { TranscriptReply } from './agent-transcript.mts';
 import type { SchemeGen } from './threads.mts';

@@ -1645,11 +1645,11 @@ D('minor-mode-active-p', 'mode [buffer]', '#t if minor MODE is on in BUFFER.', (
 /* ---------- the visited file on disk: auto-revert and save supersession ----------
    A buffer visiting a file keeps the file's stamp (host.files.stamp: inode, modification time to the nanosecond,
    size) as it last read or wrote it, in b.disk. global-auto-revert-mode looks every auto-revert-interval seconds:
-   an unmodified buffer whose file has another stamp reads it again, including its format. Text changes use the
-   line diff (Ed.applyLineDiff, by origin disk), so point, other windows' points and marks stay on their lines;
-   the revert is one undo step. Changes involving binary data instead install a fresh read-only byte view or a
-   fresh text buffer, without retaining the old contents in undo. A modified buffer is left as it is; saving it
-   over a file that changed since asks first. Never looked at:
+   an unmodified buffer follows disk, and standalone tries a three-way merge into a modified buffer against
+   the last accepted disk text. A conflict leaves the stamp and buffer alone, so saving still asks first.
+   Text changes use Ed.applyLineDiff with origin disk, preserving point and marks in one undo step. Binary
+   changes cannot merge; on an unmodified buffer they install a fresh byte view or text, without undo.
+   Never looked at:
    SSH files, edwind's buffers (b.shared: edwind follows their files itself, server/watch.mts), any buffer of a
    --private session (host.private), and files under the system's temporary directory (host.files.temp: sops's
    decrypted copies). The first buffer to follow arms the poll, not boot: the startup snapshot holds the boot. */
@@ -1674,12 +1674,19 @@ function looksAt(path: string) {
 Ed.looksAt = looksAt;
 function diskStamp(file: string) { return looksAt(file) ? host.files!.stamp!(file) : undefined; }
 Ed.diskStamp = diskStamp;
+/* Keep the saved snapshot with its stamp. A rope fork shares immutable chunks without flattening a visit. */
+const diskBases = new WeakMap<NonNullable<EdBuffer['disk']>, { text: Rope | string; format?: EdFileFormat }>();
+function recordDisk(b: EdBuffer, stamp: string | null, text?: string, format = b.fileFormat) {
+  const state = b.disk = { stamp };
+  if (Ed.hooks.mergeDisk && !format?.binary)
+    diskBases.set(state, { text: text ?? b.rope.flat ?? b.rope.fork(), format });
+}
 /* A reader takes the stamp before it reads (STAMP): a write in between then leaves the buffer an older stamp
    than its text, and the next look reads the file again, rather than a newer stamp on older text. */
 function noteDisk(b: EdBuffer, stamp?: string | null) {
   const s = !b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file) ? undefined : stamp !== undefined ? stamp : diskStamp(b.file);
   if (s === undefined) { b.disk = undefined; return; }
-  b.disk = { stamp: s };
+  recordDisk(b, s);
   armPoll();
 }
 Ed.noteDisk = noteDisk;
@@ -1705,26 +1712,28 @@ function disarmPoll() { if (poll !== null) { clearInterval(poll); poll = null; }
    into that step, the revert would be undone with it, the buffer left with the file's new stamp and older
    text, and a save would write over the other program's version without asking. While a language server watches
    files (hooks.filesChanged) the look tells what it found: a file changed, made since it was visited, gone (once,
-   b.disk.gone), or back. A modified buffer's file is not looked at, so its change is told only by its save. */
+   b.disk.gone), or back. Hosts without a merge provider still look only at unmodified files. */
 function autoRevert() {
   if (!truthy(L.get('global-auto-revert-enabled'))) { disarmPoll(); return 0; }
   if (E.running || E.mini) return 0;
   let looked = false, n = 0;
-  const told = Ed.hooks.filesChanged, changes: { path: string; type: 1 | 2 | 3 }[] = [];
+  const merge = Ed.hooks.mergeDisk, told = Ed.hooks.filesChanged, changes: { path: string; type: 1 | 2 | 3 }[] = [];
   const tell = (b: EdBuffer, type: 1 | 2 | 3) => { if (told) changes.push({ path: host.files!.resolve(b.file!), type }); };
   for (const b of E.buffers) {
     /* A buffer that is not a file's and follows by a look of its own (a dired listing): true when it is read
        again. */
     if (b.autoRevert) { looked = true; if (b.autoRevert(b)) n++; continue; }
-    if (!b.disk || !b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) continue;
+    const state = b.disk;
+    if (!state || !b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) continue;
     looked = true;
-    if (b.modified || b.pendingUndo || (Ed.hooks.inSession && Ed.hooks.inSession(b))) continue;
+    const dirty = b.modified, base = dirty && merge ? diskBases.get(state) : undefined;
+    if ((dirty && !base) || b.pendingUndo || Ed.hooks.inSession?.(b)) continue;
     let now: string | null;
-    try { now = host.files!.stamp!(b.file!); } catch (e) { continue; }
-    if (now === null) { if (b.disk.stamp !== null && !b.disk.gone) { b.disk.gone = true; tell(b, 3); } continue; }
-    if (b.disk.gone) { delete b.disk.gone; tell(b, 1); }
-    else if (now !== b.disk.stamp && now !== b.disk.seen) tell(b, b.disk.stamp === null ? 1 : 2);
-    if (now === b.disk.stamp || now === b.disk.seen) continue;
+    try { now = host.files!.stamp!(b.file); } catch (e) { continue; }
+    if (now === null) { if (state.stamp !== null && !state.gone) { state.gone = true; tell(b, 3); } continue; }
+    if (state.gone) { delete state.gone; tell(b, 1); }
+    else if (now !== state.stamp && now !== state.seen && now !== state.conflict) tell(b, state.stamp === null ? 1 : 2);
+    if (now === state.stamp || now === state.seen || (dirty && now === state.conflict)) continue;
     /* A version that cannot be read is tried once; the stamp stays, so a save over it still asks. */
     let disk: (EdDecodedFile & { revision?: string }) | null = null, text: string | null = null;
     try {
@@ -1736,32 +1745,54 @@ function autoRevert() {
       }
       else text = Ed.Store.get(b.file);
     } catch (e) { /* below */ }
-    if (text === null || (b.fileFormat?.binary && !disk)) { b.disk.seen = now; continue; }
-    const prev = b.fileFormat, differentText = text !== b.text;
-    const differentFormat = disk && (!prev || disk.encoding !== prev.encoding || disk.bom !== prev.bom ||
-      disk.eol !== prev.eol || disk.binary !== prev.binary);
-    if (differentText || differentFormat) {
-      if (disk && (disk.binary || prev?.binary)) Ed.installDiskFile(b, disk);
-      else {
-        if (differentFormat && disk) {
-          const { encoding, bom, eol, binary } = disk;
-          b.fileFormat = { encoding, bom, eol, binary };
-        }
-        if (differentText) {
-          const before = Ed.snap(b), pin = b.pin;
-          b.pin = Math.min(pin, before.ver);
-          try {
-            Ed.applyLineDiff(b, text, 'disk');
-            Ed.recordUndo(b, before, false);
-          } finally { b.pin = pin; }
-          Ed.markSaved(b);
-        }
+    if (text === null || (b.fileFormat?.binary && !disk)) { state.seen = now; continue; }
+    const prev = b.fileFormat, ours = b.text;
+    let target = text, savedText: string | undefined;
+    if (base) {
+      savedText = base.text.toString();
+      const merged = disk?.binary || prev?.binary ? null
+        : text === savedText ? ours : ours === savedText ? text : merge!(savedText, ours, text).text;
+      if (merged === null) {
+        state.conflict = now;
+        Ed.message(`Disk change conflicts with edits in ${fileLabel(b.file)}`);
+        continue;
       }
-      b.fileCodingVersion = undefined;
-      Ed.message(`Reverted ${fileLabel(b.file)}${b.fileFormat?.binary ? ' (binary, read-only)' : ''}`);
+      target = merged;
+    }
+    // Keep an explicit local write coding; the saved baseline still describes the actual disk format.
+    const coding = base && prev && (prev.encoding !== base.format?.encoding || prev.bom !== base.format?.bom) ? prev : undefined;
+    const nextCoding = coding ?? disk;
+    const codingPending = !!coding && (!disk || coding.encoding !== disk.encoding || coding.bom !== disk.bom);
+    const codingOnly = b.fileCodingVersion === b.ver;
+    const differentText = target !== ours;
+    const differentFormat = disk && nextCoding && (!prev || nextCoding.encoding !== prev.encoding || nextCoding.bom !== prev.bom ||
+      disk.eol !== prev.eol || disk.binary !== prev.binary);
+    if (disk && (disk.binary || prev?.binary) && (differentText || differentFormat)) {
+      Ed.withOrigin('disk', () => Ed.installDiskFile(b, disk));
+    } else {
+      if (differentFormat && disk && nextCoding) b.fileFormat = { encoding: nextCoding.encoding, bom: nextCoding.bom, eol: disk.eol, binary: disk.binary };
+      if (differentText) {
+        const before = Ed.snap(b), pin = b.pin;
+        b.pin = Math.min(pin, before.ver);
+        try {
+          Ed.applyLineDiff(b, target, 'disk');
+          Ed.recordUndo(b, before, false);
+        } finally { b.pin = pin; }
+      }
+      if (target === text && !codingPending) {
+        if (dirty || differentText) Ed.markSaved(b);
+      } else if (savedText !== text) Ed.invalidateSaved(b);
+    }
+    if (!codingPending) b.fileCodingVersion = undefined;
+    else if (codingOnly) b.fileCodingVersion = b.ver;
+    recordDisk(b, now, text, disk ?? b.fileFormat);
+    // A stamp-only update can also advance a dirty edit's recovery checkpoint.
+    if (dirty && !differentText) Ed.withOrigin('disk', () => Ed.hooks.edited?.(b, null));
+    if (differentText || differentFormat || dirty !== b.modified) {
+      Ed.message(dirty ? `Merged disk changes in ${fileLabel(b.file)}`
+        : `Reverted ${fileLabel(b.file)}${b.fileFormat?.binary ? ' (binary, read-only)' : ''}`);
       n++;
     }
-    b.disk = { stamp: now };
   }
   if (changes.length) told!(changes);
   if (!looked) disarmPoll();
@@ -1769,7 +1800,7 @@ function autoRevert() {
   return n;
 }
 defineMinorMode({ name: 'global-auto-revert-mode', global: true, pretty: 'Global Auto-Revert mode',
-  doc: 'Toggle global-auto-revert-mode: unmodified buffers follow their files when something else changes them.',
+  doc: 'Toggle global-auto-revert-mode: unmodified buffers follow their files; standalone merges nonconflicting disk edits into modified buffers.',
   body: (on: boolean) => { if (!on) disarmPoll(); else if (E.buffers.some(b => b.disk || b.autoRevert)) armPoll(); } });
 D('auto-revert-buffers', '', 'Look at the visited files and the listed directories once now, as global-auto-revert-mode does every auto-revert-interval seconds. Return the number of buffers read again (0 while a command runs, M-: included).', () => autoRevert());
 /* Saving over a superseded file: writeTo refuses and queues the question, which runs as a command of its own

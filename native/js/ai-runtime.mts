@@ -9,6 +9,8 @@ import type { Backend, RoundDelta, RoundResult } from '../../server/models.mts';
 import { Aborted, jsonToScheme } from '../../server/scheme-values.mts';
 import type { WireMessage } from '../../server/proto.mts';
 import type { SchemeGen } from '../../server/threads.mts';
+import { merge3 } from '../../src/disk-merge.mts';
+import { installStandaloneHistory } from './history-runtime.mts';
 import { installStandaloneNotes } from './notes-runtime.mts';
 import { installStandaloneProcesses } from './process-runtime.mts';
 import { brainProjectionCredential, installStandaloneProjector } from './projector-runtime.mts';
@@ -100,6 +102,7 @@ function openHttp(S: typeof L.S): ModelsPlatform['open'] {
 
 function install() {
   const { Ed, L, EdNativeHost: H } = globalThis, { E } = Ed, { S } = L;
+  Ed.hooks.mergeDisk = merge3;
   const notes = installStandaloneNotes();
   const log = { error: console.error, warn: console.warn, info: console.info, debug: console.debug };
   const conditionOf: AiOwner['conditionOf'] = e => ({ condition: e instanceof S.SchemeError ? e.kind : 'error',
@@ -196,6 +199,9 @@ function install() {
   const brainTokens = [brainTokenPath(false), brainTokenPath(true)].filter((p): p is string => !!p);
   const protectedRoots = [H.STATE_DIR, config.stateDir, credentialDir, ...brainTokens, '~/.ssh', '~/.config/systemd', '~/.local/share/systemd', ...(config.refusePaths ?? [])]
     .filter((p): p is string => !!p).flatMap(p => [H.resolve(p), H.truename(p)]);
+  const protectedFile = (file: string) => protectedRoots.some(root => file === root || relative(file, root) !== null ||
+    N.windows() && file.toLowerCase() === root.toLowerCase());
+  installStandaloneHistory(file => protectedFile(file) || brainTokens.some(token => N.sameFile(file, token)));
   const brainMemory: AiOwner['brainMemory'] = {
     cancellation() {
       const signal = new AbortRound();
@@ -300,6 +306,7 @@ function install() {
   let current: AiThread | null = null;
   function spawn(body: (thread: AiThread) => SchemeGen, opts: AiThreadOptions, command = false, typed: string | null = null): AiThread {
     const client = opts.client ?? null, frame = client ? frames.get(client)! : null;
+    const writer = opts.by?.kind === 'agent' ? `agent:${opts.by.agent}` : null;
     const ts = new S.ThreadState(opts.name ?? 'AI');
     ts.canSuspend = true;
     let buffer = opts.buffer ?? E.current, done = false, pending: { error: SchemeValue } | undefined;
@@ -324,6 +331,7 @@ function install() {
       await Promise.resolve();
       const gen = body(thread);
       let resume: { value: SchemeValue } | { error: SchemeValue } = { value: undefined };
+      const advance = () => 'error' in resume ? gen.throw(resume.error) : gen.next(resume.value);
       try {
         for (;;) {
           if (pending) { resume = pending; pending = undefined; }
@@ -333,7 +341,7 @@ function install() {
           let step: IteratorResult<SchemeValue, SchemeValue>;
           try {
             L.resetOps();
-            step = 'error' in resume ? gen.throw(resume.error) : gen.next(resume.value);
+            step = writer ? Ed.withOrigin(writer, advance) : advance();
           } finally {
             if (!command) { buffer = E.current; E.current = oldBuffer; }
             current = previous;
@@ -377,7 +385,7 @@ function install() {
     },
     files: {
       identity, relative, absolute, config: configFile, resolve: H.resolve, canonical: H.truename,
-      protected: file => protectedRoots.some(root => file === root || relative(file, root) !== null || N.windows() && file.toLowerCase() === root.toLowerCase()),
+      protected: protectedFile,
       checkNamed(file) {
         // Credential files can be hard-linked out of their directory. Match by identity too.
         for (const token of brainTokens) if (N.sameFile(file, token)) throw fail('Protected AI source');

@@ -13,6 +13,8 @@
   them in `list-processes`. `call-process :size` selects a sized PTY.
 - Standalone Edwin offers to recover unsaved local file edits on restart after
   a crash. Saving the recovered buffer removes its journal.
+- Standalone `buffer-history` retains local file edits by version, time and writer.
+  Non-overlapping disk changes merge into dirty text buffers as undoable disk edits.
 - `SPC o` and `M-x brain-task-add` use the local `brain` CLI in standalone
   Edwin. No daemon is needed for capture, agenda, open tasks or Brain search.
 - A visible standalone Brain agenda follows external changes. Open tasks page

@@ -12,7 +12,8 @@ import { readText, legacyMixedText, saveAtomic, writeAtomic, fsyncDir, sha256, d
 import { Journal, readJournal, healTail, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
 import { Sequencer } from './sequencer.mts';
 import { BufferHistory } from './buffer-history.mts';
-import { Watcher, diffOps, merge3 } from './watch.mts';
+import { diffOps, merge3 } from '../src/disk-merge.mts';
+import { Watcher } from './watch.mts';
 import { restore as restoreAnchors, record as anchorsRecord, publicAnchors } from './anchors.mts';
 import { ensureNoteDir } from './notes.mts';
 import type { Ed as Edwin, EdBuffer, Lisp, Log, SchemeValue } from './main.mts';

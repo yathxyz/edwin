@@ -2737,7 +2737,8 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean) {
   const h = prior?.tree && prior.ver === before.ver ? prior : historyAt(b as Buffer, before);
   const tree = h.tree!, node = tree.current;
   let ops: EdLogEntry[];
-  if (coalesce && !node.data.cursors && h.typeRun < 20 && node.data.ops && !node.children.length && node.id !== h.saved) {
+  if (coalesce && !node.data.cursors && h.typeRun < 20 && node.data.ops && node.data.ops[0]?.o !== 'disk' &&
+      !node.children.length && node.id !== h.saved) {
     h.typeRun++;
     ops = node.data.ops;
     node.data.mark = b.mark;
@@ -2862,6 +2863,11 @@ function markSaved(b: EdBuffer) {
   if (!h) return;
   h.savedVer = b.ver;
   if (h.ver === b.ver && h.tree) h.saved = h.tree.current.id;
+}
+/* The saved revision moved on disk while the buffer stayed dirty. No existing undo node is its save point. */
+function invalidateSaved(b: EdBuffer) {
+  const h = (b as Buffer)._history;
+  if (h) { h.saved = -1; h.savedVer = -1; }
 }
 function undoStep(b: EdBuffer) {
   /* A replica retains groups while OT transforms each move through everyone else's edits. */
@@ -4279,7 +4285,7 @@ globalThis.Ed = {
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   reportError, errorText, quietQuit, QUIET, feedKey, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
-  specCodes, callInteractively, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
+  specCodes, callInteractively, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand,
   takeQueuedQuit,

@@ -4,13 +4,25 @@
 
 ## Native coverage
 
-Local file editing, Dired, disk diff and revert, undo, project search, SSH files, compilation, language servers, native modules, editor jobs, Markdown editing and reviewed Babel, Brain CLI commands, model chat, inline completion, and reviewed `ai-agent` turns do not need edwind. `buffer-history` on a local buffer uses the session's branching undo tree. `room` reports local buffer sizes, `list-threads` reports the local evaluator and worker pool, the inspector pages through large values, and a cooperative Scheme evaluation can use `future-wait`.
+Local file editing, Dired, disk diff and revert, undo, project search, SSH files, compilation, language servers, native modules, editor jobs, Markdown editing and reviewed Babel, Brain CLI commands, model chat, inline completion, and reviewed `ai-agent` turns do not need edwind. `room` reports local buffer sizes, `list-threads` reports the local evaluator and worker pool, the inspector pages through large values, and a cooperative Scheme evaluation can use `future-wait`.
 
 Standalone Edwin indexes `.md` files under `EDWIN_NOTES_DIR` (default `~/notes`; `notes-directory` in `init.scm` can override it). Modified buffers overlay saved files; saves and external file changes update the index. `M-x notes-backlinks`, `notes-tasks`, `notes-grep`, `notes-rebuild`, `markdown-unlinked-mentions`, wiki completion and unopened-note lookup use the local corpus. Attached frames still use their owner's index.
 
 On Linux, standalone Edwin owns its persistent PTYs and process list. `make-process`, `start-process` and `start-process-shell-command` start local sessions with filters, sentinels, signals and waits. `list-processes` shows their status. `call-process :size '(COLS . ROWS)` uses a sized PTY; ordinary local calls still use pipes. Sessions end with the editor. Attached frames continue to use the server's hub registry.
 
 Standalone Edwin checkpoints unsaved text in local files under its state directory (`$XDG_STATE_HOME/edwin/recovery`, default `~/.local/state/edwin/recovery`). It batches edits for about 200 ms, writes snapshots atomically, and removes them on save or deliberate discard. After a crash it offers to recover; `M-x recover-unsaved-edits` reopens the offer. If the backing file changed, recovery opens a separate buffer rather than overwriting disk. Set `local-recovery-enabled` to `#f` to opt out.
+
+Standalone `buffer-history` retains local text-file edits across sessions in
+`$XDG_STATE_HOME/edwin/file-history` (default `~/.local/state/edwin/file-history`).
+Browse by version, time or writer, and use `undo-writer` to undo a writer's last
+retained work without undoing other writers' changes. Retention is bounded; large
+or protected files and buffers without a journal still have `undo-tree-visualize`
+for session undo. Set `local-history-enabled` to `#f` to opt out.
+
+With `global-auto-revert-mode` enabled, a dirty local text buffer merges
+non-overlapping external changes against the last accepted disk text. A merge
+is a separate, undoable disk edit. Overlapping changes and binary replacements
+keep local edits intact and still require an explicit decision before overwriting disk.
 
 The native PTY command-catalog test compares standalone Edwin with real frames attached to edwind, both unconfigured and with a steered fake hub. An attached-only `M-x` name fails the test unless it is `list-clients` or `image-restart`. Catalog parity does not assert backend parity: the hub menus have the same command definitions, but local hub operations still lack a backend. Browser/embed capability policies are separate.
 
@@ -47,7 +59,6 @@ and an empty or unavailable notes directory does not trigger deletions.
 | Board endpoints and persistent anchors | The board's node/link/card/review/task/journal/append/fill wire endpoints still use edwind's notes index. `anchor-add!`, `anchor-remove!` and `buffer-anchors` need durable per-file metadata and edit relocation, not just local markers. Workbench's `open-page` card callback needs its embedding host. |
 | Scheme image management | `image-log`, `image-problems`, `image-compact`, `image-reset`, `image-save-to-init`, `image-revert-entry`, `image-checkpoint`, `image-generations` and `image-rollback` operate on the served image log. A local journal/replay and checkpoint store would let these manage one editor image. Until then use `init.scm` and version control. `declare-definitional`, `defvar-shared`, `on-server`/`on-frames` replication and fan-out naturally apply to served runtimes. |
 | Shared-state Scheme scheduling and introspection | Worker futures, local timers, the debugger and inspector work locally. `make-thread`/join/kill and the daemon thread roster, shared-state mutexes/mailboxes/timeouts/idle timers, full restart and debugger-session selection, daemon primitive registry and daemon heap statistics rely on its scheduler or image. Port reusable scheduler and instrumentation to the local owner rather than duplicating the worker pool. |
-| Retained edit history and disk merges | Standalone has session undo and unsaved-text recovery, not edwind's retained history by version/time/writer, writer-selective undo, or automatic dirty-buffer three-way merges with disk changes. Multiwriter sequencing, presence, shared buffer locals and server-targeted undo remain properties of shared buffers. |
 
 ## What attaching adds
 
