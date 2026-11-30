@@ -893,10 +893,10 @@ test('property: every edit the guard accepts, at every point of random balanced 
   assert.ok(judged >= 100000, `${judged} edits judged`);
 });
 
-/* The guard's own cost per key: the buffer's lex is brought up to date before each key, untimed, as redisplay does
-   after every command, and its time is logged apart. That incremental lex restarts at a bracket in column 0, so
-   inside one large form it costs in proportion to the form, with or without the guard. */
-test('the bracket guard adds at most 2 ms to a keystroke (median of 50) in a 10,000-line Lisp buffer, inside one large indented form too, typing and DEL', async () => {
+/* Bring the buffer lex up to date before each key, as redisplay does. Count the guard's work separately:
+   local edits must not scan the buffer, and the fallback may scan the cached classes once but must not
+   re-lex the form. */
+test('the bracket guard bounds scanning and re-lexing per key and DEL in a 10,000-line Lisp buffer', async () => {
   const form = (i: number) => `(define (f${i} x)\n  "Doc ${i}."\n  (let ([y #\\(] [z #\\"])\n    #;(old ${i})\n    (list x y z ${i})))\n`;
   let forms = ''; for (let i = 0; i < 2000; i++) forms += form(i);
   const k = forms.indexOf('(list x y z 1000)');
@@ -905,38 +905,65 @@ test('the bracket guard adds at most 2 ms to a keystroke (median of 50) in a 10,
   let quoted = "(define table\n  '((e0 \"s\" 0)"; for (let i = 1; i < 10000; i++) quoted += `\n    (e${i} "s" ${i})`; quoted += '))\n';
   let library = '(define-library (big)\n  (export f0)\n  (import (scheme base))\n  (begin\n';
   for (let i = 0; i < 3332; i++) library += `    (define (f${i} x)\n      (let ((y ${i}))\n        (+ x y)))\n`; library += '    ))\n';
-  const cases: [string, string, number][] = [
-    ['top-level forms', forms, k + 6],
-    ['entries of a list in column 0', data, data.indexOf('(e5000 ') + 3],
-    ['column-0 lists inside the entries', nested, nested.indexOf('\n2500)') + 3],
-    ['a form left open (a buffer being repaired)', forms.slice(0, k) + '(' + forms.slice(k), k + 7],
-    ['inside an entry of an indented quoted list', quoted, quoted.indexOf('(e5000 ') + 4],
-    ['between the entries of an indented quoted list', quoted, quoted.indexOf('(e5000 ') - 1],
-    ['an indented define in an R7RS library', library, library.indexOf('(f1600 x)') + 3],
-  ];
-  const median = (xs: number[]) => xs.sort((x, y) => x - y)[xs.length >> 1];
-  for (const [what, text, at] of cases) {
-    await ed.type(':e budget.scm\n');
-    const b = ed.E.current;
-    ed.Ed.deleteText(b, 0, b.text.length); ed.Ed.insertText(b, text); b.pt = at; ed.Ed.lexOf(b);
-    await ed.type('i');
-    const keys: number[] = [], dels: number[] = [], lexes: number[] = [];
-    for (let i = 0; i < 50; i++) {
-      let t0 = performance.now(); ed.Ed.lexOf(b); lexes.push(performance.now() - t0);
-      t0 = performance.now(); await ed.type(i % 2 ? 'x' : ' '); keys.push(performance.now() - t0);
+  const cases = [
+    ['top-level forms', forms, k + 6, false],
+    ['entries of a list in column 0', data, data.indexOf('(e5000 ') + 3, false],
+    ['column-0 lists inside the entries', nested, nested.indexOf('\n2500)') + 3, true],
+    ['a form left open (a buffer being repaired)', forms.slice(0, k) + '(' + forms.slice(k), k + 7, true],
+    ['inside an entry of an indented quoted list', quoted, quoted.indexOf('(e5000 ') + 4, true],
+    ['between the entries of an indented quoted list', quoted, quoted.indexOf('(e5000 ') - 1, true],
+    ['an indented define in an R7RS library', library, library.indexOf('(f1600 x)') + 3, true],
+  ] as const;
+  const Ed = ed.Ed, { balanceSpan, keepsBalance } = Ed;
+  let reads = 0, probes = 0, copied = 0, spans = 0;
+  const classes = (cls: ArrayLike<number>) => new Proxy(cls, {
+    get(target, key) {
+      if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+      return Reflect.get(target, key, target);
+    },
+  });
+  const rope = (t: object) => new Proxy(t, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        probes++;
+        const result = value.apply(target, args);
+        if (key === 'slice' || key === 'toString') copied += result.length;
+        return result;
+      };
+    },
+  });
+  Ed.balanceSpan = (t: object, cls: ArrayLike<number>, ...args: unknown[]) => {
+    spans++;
+    return balanceSpan(rope(t), classes(cls), ...args);
+  };
+  Ed.keepsBalance = (t: object, cls: ArrayLike<number>, ...args: unknown[]) =>
+    keepsBalance(rope(t), classes(cls), ...args);
+  try {
+    for (const [what, text, at, fallback] of cases) {
+      const b = await buffer('scm', text);
+      b.pt = at;
+      await ed.type('i');
+      const key = async (k: string) => {
+        Ed.lexOf(b);
+        reads = probes = copied = spans = 0;
+        await ed.keys(k);
+        const limit = fallback ? b.rope.length + 384 : 384;
+        assert.equal(spans, 1, `${what}, ${k}: guard ran`);
+        assert.ok(reads <= limit, `${what}, ${k}: ${reads} class reads, limit ${limit}`);
+        assert.ok(probes <= limit, `${what}, ${k}: ${probes} rope operations, limit ${limit}`);
+        assert.ok(copied <= 256, `${what}, ${k}: ${copied} characters copied for re-lexing`);
+      };
+      for (let i = 0; i < 50; i++) await key(i % 2 ? 'x' : 'SPC');
+      assert.equal(b.text.length, text.length + 50, `${what}: every key went in`);
+      for (let i = 0; i < 50; i++) await key('DEL');
+      await ed.keys('ESC');
+      assert.equal(b.text, text, `${what}: every DEL took one character`);
+      Ed.deleteText(b, 0, b.text.length); b.modified = false;
     }
-    assert.equal(b.text.length, text.length + 50, `${what}: every key went in`);
-    for (let i = 0; i < 50; i++) {
-      ed.Ed.lexOf(b);
-      const t0 = performance.now(); await ed.keys('DEL'); dels.push(performance.now() - t0);
-    }
-    await ed.keys('ESC');
-    assert.equal(b.text, text, `${what}: every DEL took one character`);
-    const key = median(keys), del = median(dels);
-    console.log(`bracket guard, ${what}: key median ${key.toFixed(3)} ms (max ${keys[49].toFixed(3)}), DEL median ${del.toFixed(3)} ms, the buffer's lex ${median(lexes).toFixed(3)} ms`);
-    assert.ok(key <= 2, `${what}: key median ${key} ms`);
-    assert.ok(del <= 2, `${what}: DEL median ${del} ms`);
-    ed.Ed.deleteText(b, 0, b.text.length); b.modified = false;
+  } finally {
+    Ed.balanceSpan = balanceSpan; Ed.keepsBalance = keepsBalance;
   }
 });
 

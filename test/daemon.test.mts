@@ -33,17 +33,17 @@ function user(): User {
   return u;
 }
 
-interface Run { code: number | null; out: string; err: string; ms: number }
+interface Run { code: number | null; out: string; err: string }
 /* PROGRAM (in the package's bin) with ARGS as U, to its end. */
-function run(u: User, program: string, args: string[], env: NodeJS.ProcessEnv = {}): Promise<Run> {
-  return finish(spawn(path.join(BIN, program), args, { env: { ...u.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] }));
+function launch(u: User, program: string, args: string[], env: NodeJS.ProcessEnv = {}) {
+  return spawn(path.join(BIN, program), args, { env: { ...u.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
 }
+const run = (u: User, program: string, args: string[], env?: NodeJS.ProcessEnv) => finish(launch(u, program, args, env));
 function finish(p: ChildProcess): Promise<Run> {
-  const t0 = Date.now();
   let out = '', err = '';
   p.stdout!.on('data', d => { out += d; });
   p.stderr!.on('data', d => { err += d; });
-  return new Promise(resolve => p.on('close', code => resolve({ code, out, err, ms: Date.now() - t0 })));
+  return new Promise(resolve => p.on('close', code => resolve({ code, out, err })));
 }
 
 /* Whether something accepts on SOCK now. */
@@ -70,6 +70,75 @@ function edwinds(cfg: string): number[] {
   return out;
 }
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+async function until(ok: () => boolean, what: string) {
+  const deadline = Date.now() + 20_000;
+  while (!ok()) { assert.ok(Date.now() < deadline, what); await sleep(10); }
+}
+
+// Observe the package's Node socket probe, not the daemon. Keep real socket
+// outcomes; optionally advance the probe clock by each requested retry delay.
+function probe(u: User, { virtual = false, paused = false, held = false, holdRetry = false } = {}) {
+  const preload = path.join(u.home, 'probe.cjs'), trace = path.join(u.home, 'probes'), release = path.join(u.home, 'release');
+  fs.writeFileSync(preload, `
+    const [socket, seconds] = process.argv.slice(1);
+    if (socket === process.env.EDWIN_TEST_SOCKET && /^\\d+$/.test(seconds)) {
+      const fs = require('node:fs'), net = require('node:net'), { EventEmitter } = require('node:events');
+      const append = line => fs.appendFileSync(${JSON.stringify(trace)}, line + '\\n');
+      const connect = net.connect, timer = setTimeout;
+      let elapsed = 0;
+      if (${virtual}) {
+        Date.now = () => elapsed;
+        globalThis.setTimeout = (run, ms) => {
+          const retry = () => {
+            if (${holdRetry} && !fs.existsSync(${JSON.stringify(release)})) return timer(retry, 10);
+            elapsed += ms; run();
+          };
+          return setImmediate(retry);
+        };
+      }
+      if (${paused}) Date.now = () => 0;
+      net.connect = function (...args) {
+        if (args[0] !== socket) return connect.apply(this, args);
+        append('probe ' + elapsed);
+        const result = new EventEmitter();
+        const tryConnect = () => {
+          if (${held} && !fs.existsSync(${JSON.stringify(release)})) return timer(tryConnect, 10);
+          const s = connect.apply(this, args);
+          s.once('connect', () => { append('answer'); s.destroy(); result.emit('connect'); });
+          s.once('error', err => { append('error'); result.emit('error', err); });
+        };
+        tryConnect();
+        return result;
+      };
+    }`);
+  fs.writeFileSync(trace, '');
+  fs.rmSync(release, { force: true });
+  return {
+    env: { EDWIN_TEST_SOCKET: u.sock, NODE_OPTIONS: `--require=${preload}` },
+    lines: () => fs.readFileSync(trace, 'utf8').trim().split('\n'),
+    release: () => fs.writeFileSync(release, ''),
+  };
+}
+
+const flockWaiting = (pid: number): boolean => {
+  try {
+    const children = fs.readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8').trim().split(/\s+/).filter(Boolean);
+    return children.some(child => {
+      try {
+        const [cmd, mode] = fs.readFileSync(`/proc/${child}/cmdline`, 'utf8').split('\0');
+        return path.basename(cmd) === 'flock' && mode === '-w';
+      } catch { return false; }
+    });
+  } catch { return false; }
+};
+
+function assertProbedToDeadline(observed: string[]) {
+  const probes = observed.filter(line => line.startsWith('probe ')).map(line => Number(line.slice(6)));
+  assert.equal(probes[0], 0);
+  assert.equal(probes.at(-1), WAIT_S * 1000, 'probe until the configured deadline');
+  assert.equal(probes.length, WAIT_S * 1000 / 20 + 1, 'one attempt per retry interval');
+  assert.ok(probes.every((time, i) => time === i * 20));
+}
 /* Stops every edwind with --config CFG and waits until each has exited: a stopping edwind unlinks the socket last,
    which would take a new edwind's socket away. */
 async function stop(cfg: string) {
@@ -104,9 +173,10 @@ test('edwin --daemon returns once the socket answers; edwind never holds the loc
   const again = await run(u, 'edwin', ['--daemon']);
   assert.equal(again.code, 1);
   assert.match(again.err, /an edwind already runs on /);
-  const w = await run(u, 'edwin-daemon', ['--wait']);
+  const p = probe(u, { virtual: true });
+  const w = await run(u, 'edwin-daemon', ['--wait'], p.env);
   assert.equal(w.code, 0, w.err);
-  assert.ok(w.ms < 5000, `--wait on an edwind that answers took ${w.ms} ms`);
+  assert.deepEqual(p.lines(), ['probe 0', 'answer'], '--wait accepts a listening daemon on the first probe');
   assert.equal(edwinds(u.cfg).length, 1);
   await stop(u.cfg);
 });
@@ -125,35 +195,39 @@ test('`edwin --daemon && edwinclient -e 1` succeeds 100 times in a row', async (
 test('two starts at once give one edwind and one exit with status 3', async () => {
   const u = user();
   for (let i = 0; i < 5; i++) {
-    const rs = await Promise.all([run(u, 'edwin', ['--daemon']), run(u, 'edwin', ['--daemon'])]);
-    assert.deepEqual(rs.map(r => r.code).sort(), [0, 3], rs.map(r => r.err).join(''));
-    assert.match(rs.find(r => r.code === 3)!.err, /another start started the edwind on /);
+    const gate = probe(u, { held: true });
+    const first = run(u, 'edwin', ['--daemon'], gate.env);
+    await until(() => gate.lines().includes('probe 0'), 'the first start did not reach its readiness probe');
+    const second = launch(u, 'edwin', ['--daemon']), loser = finish(second);
+    try {
+      await until(() => flockWaiting(second.pid!) || second.exitCode !== null, 'the second start did not reach the lock');
+      assert.ok(flockWaiting(second.pid!), 'the second start never waited for the held lock');
+    }
+    finally { gate.release(); }
+    const rs = await Promise.all([first, loser]);
+    assert.deepEqual(rs.map(r => r.code), [0, 3], rs.map(r => r.err).join(''));
+    assert.match(rs[1].err, /another start started the edwind on /);
     assert.ok(await answers(u.sock));
     assert.equal(edwinds(u.cfg).length, 1, `round ${i + 1}`);
     assert.ok(lockFree(u));
-    await stop(u.cfg);
-  }
-  // A second start while the first's edwind is still coming up waits on the lock rather than starting another.
-  for (const ms of [50, 150, 300]) {
-    const first = run(u, 'edwin', ['--daemon']);
-    await sleep(ms);
-    const second = await run(u, 'edwin', ['--daemon']);
-    assert.equal((await first).code, 0);
-    assert.ok(second.code === 3 || second.code === 1, `${ms} ms later: ${second.code} ${second.err}`);
-    assert.equal(edwinds(u.cfg).length, 1, `${ms} ms later`);
     await stop(u.cfg);
   }
 });
 
 test("the user service's start (--fg-daemon) and edwin --daemon give one edwind", async () => {
   const u = user();
-  const fg = spawn(path.join(BIN, 'edwin'), ['--fg-daemon'], { env: u.env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const gate = probe(u, { held: true });
+  const fg = launch(u, 'edwin', ['--fg-daemon'], gate.env);
   const ended = finish(fg);
-  // Once the service start holds the lock (a probe that takes it for an instant only delays that start).
-  const held = Date.now() + 10000;
-  while (lockFree(u)) { assert.ok(Date.now() < held, 'the service start never took the lock'); await sleep(5); }
-  const r = await run(u, 'edwin', ['--daemon']);
-  assert.ok(r.code === 3 || r.code === 1, `${r.code} ${r.err}`);
+  await until(() => gate.lines().includes('probe 0'), 'the service never reached its readiness probe');
+  const bg = launch(u, 'edwin', ['--daemon']), result = finish(bg);
+  try {
+    await until(() => flockWaiting(bg.pid!) || bg.exitCode !== null, 'the background start did not reach the lock');
+    assert.ok(flockWaiting(bg.pid!), 'the background start never waited for the held lock');
+  }
+  finally { gate.release(); }
+  const r = await result;
+  assert.equal(r.code, 3, r.err);
   assert.ok(await answers(u.sock));
   assert.deepEqual(edwinds(u.cfg), [fg.pid], 'the one edwind is the service start (exec keeps its pid)');
   assert.ok(!holds(fg.pid!, u.lock), 'the foreground edwind holds no descriptor of the lock');
@@ -164,13 +238,18 @@ test("the user service's start (--fg-daemon) and edwin --daemon give one edwind"
   assert.equal((await ended).code, 0);
 });
 
-test('--wait returns only once the socket answers', async () => {
+test('--wait returns only once the socket answers', { timeout: 30000 }, async t => {
   const u = user();
+  const p = probe(u, { paused: true });
+  const waiter = launch(u, 'edwin-daemon', ['--wait'], p.env), pending = finish(waiter);
+  t.after(() => { waiter.kill(); });
+  await until(() => p.lines().includes('error'), '--wait never checked the absent socket');
   const fg = spawn(path.join(BIN, 'edwin'), ['--fg-daemon'], { env: u.env, stdio: 'ignore' });
+  t.after(() => { fg.kill('SIGTERM'); });
   const exited = new Promise(r => fg.on('exit', r));
-  assert.ok(!(await answers(u.sock)), 'edwind does not answer the moment it is started');
-  const w = await run(u, 'edwin-daemon', ['--wait']);
+  const w = await pending;
   assert.equal(w.code, 0, w.err);
+  assert.equal(p.lines().at(-1), 'answer', 'a later socket probe succeeded before --wait returned');
   assert.ok(await answers(u.sock), 'the socket answers when --wait returns');
   fg.kill('SIGTERM');
   await exited;
@@ -182,32 +261,46 @@ test('a start and --wait fail after the timeout when edwind dies', async () => {
   for (const u of [bg, fgu]) { fs.mkdirSync(path.join(u.run, 'edwin')); fs.chmodSync(path.join(u.run, 'edwin'), 0o755); }
   const fg = spawn(path.join(BIN, 'edwin'), ['--fg-daemon'], { env: fgu.env, stdio: 'ignore' });
   const fgCode = new Promise<number | null>(r => fg.on('exit', r));
-  const [start, wait] = await Promise.all([run(bg, 'edwin', ['--daemon']), run(fgu, 'edwin-daemon', ['--wait'])]);
+  const spawning = probe(bg, { virtual: true }), waiting = probe(fgu, { virtual: true });
+  const [start, wait] = await Promise.all([run(bg, 'edwin', ['--daemon'], spawning.env), run(fgu, 'edwin-daemon', ['--wait'], waiting.env)]);
   assert.equal(start.code, 1);
   assert.match(start.err, new RegExp(`the edwind started did not answer on .* within ${WAIT_S} s \\(log: `));
-  assert.ok(start.ms >= WAIT_S * 1000 - 500, `the start gave up after ${start.ms} ms`);
+  assertProbedToDeadline(spawning.lines());
   assert.equal(wait.code, 1);
   assert.match(wait.err, new RegExp(`no edwind answered on .* within ${WAIT_S} s`));
-  assert.ok(wait.ms >= WAIT_S * 1000 - 500, `--wait gave up after ${wait.ms} ms`);
+  assertProbedToDeadline(waiting.lines());
   assert.equal(await fgCode, 1);
-  assert.equal(edwinds(bg.cfg).length, 0);
+  const log = path.join(bg.home, '.local/state/edwin/edwind.log');
+  await until(() => fs.existsSync(log) && fs.readFileSync(log, 'utf8').includes('has mode 755, not 700') && !edwinds(bg.cfg).length,
+    'the actual edwind did not exit for the bad socket directory');
   assert.ok(lockFree(bg), 'a start whose edwind died leaves the lock free');
-  assert.match(fs.readFileSync(path.join(bg.home, '.local/state/edwin/edwind.log'), 'utf8'), /has mode 755, not 700/);
+  assert.match(fs.readFileSync(log, 'utf8'), /has mode 755, not 700/);
 });
 
-test("--wait as the service's ExecStartPost fails at once when the service's edwind (MAINPID) dies", async () => {
+test("--wait as the service's ExecStartPost fails at once when the service's edwind (MAINPID) dies", { timeout: 30000 }, async t => {
   // systemd sets MAINPID for ExecStartPost; without this a crashing edwind held each start for WAIT_S and the
   // unit never reached its start limit.
   const u = user();
   fs.mkdirSync(path.join(u.run, 'edwin'));
   fs.chmodSync(path.join(u.run, 'edwin'), 0o755);
-  const fg = spawn(path.join(BIN, 'edwin'), ['--fg-daemon'], { env: u.env, stdio: 'ignore' });
+  // Keep the service PID alive until the first refusal; exec then keeps that
+  // same PID while starting a real edwind that must exit for the bad mode.
+  const fg = spawn('bash', ['-c', 'read -r _; exec "$1" --fg-daemon', 'edwin-mainpid', path.join(BIN, 'edwin')],
+    { env: u.env, stdio: ['pipe', 'ignore', 'ignore'] });
+  t.after(() => { fg.kill('SIGTERM'); });
   const fgCode = new Promise<number | null>(r => fg.on('exit', r));
-  const w = await run(u, 'edwin-daemon', ['--wait'], { MAINPID: String(fg.pid) });
+  const p = probe(u, { virtual: true, holdRetry: true });
+  const waiter = launch(u, 'edwin-daemon', ['--wait'], { ...p.env, MAINPID: String(fg.pid) }), pending = finish(waiter);
+  t.after(() => { waiter.kill(); });
+  await until(() => p.lines().includes('error'), '--wait did not find the socket absent while MAINPID was alive');
+  assert.equal(fg.exitCode, null);
+  fg.stdin.end('\n');
+  assert.equal(await fgCode, 1);
+  p.release();
+  const w = await pending;
   assert.equal(w.code, 1);
   assert.match(w.err, new RegExp(`^edwin: the service's edwind \\(pid ${fg.pid}\\) exited before it answered on `));
-  assert.ok(w.ms < 5000, `--wait gave up after ${w.ms} ms`);
-  assert.equal(await fgCode, 1);
+  assert.deepEqual(p.lines(), ['probe 0', 'error', 'probe 20', 'error'], 'stop on the first refusal after MAINPID exits');
   // A MAINPID that is alive is waited on as before: the socket answers and --wait returns 0.
   const v = user();
   const ok = spawn(path.join(BIN, 'edwin'), ['--fg-daemon'], { env: v.env, stdio: 'ignore' });

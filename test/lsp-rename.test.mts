@@ -1,7 +1,7 @@
 // Workspace edits and rename (src/lsp.ts): eglot-rename against a stand-in server that is a real child through
 // Ed.proc (fake-proc.mts). It answers textDocument/rename with what the suite wrote in its answers file (a
 // result, an error), a version of "@" put back as the version it was last told of that document (didOpen or
-// didChange), "@-1" one less, and a delay (ms) sends the answer that much later, filled when asked; it logs every
+// didChange), "@-1" one less, and a held answer is filled when asked and sent only when released; it logs every
 // message and keeps each document's text. Then nil from nixpkgs (when EDWIN_LSP_REAL names it) renaming a binding.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,7 +14,7 @@ import { fakeProc } from './fake-proc.mts';
 import type { FakeProc } from './fake-proc.mts';
 
 const proc = fakeProc();
-const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: { truename: (p: string) => string; [k: string]: unknown } };
+const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: Record<string, unknown> & { truename(p: string): string; stamp(p: string): string | null; resolve(p: string): string } };
 host.proc = proc;
 const Ed: Edwin = loadEdwin(host);
 Ed.boot({ host });
@@ -74,6 +74,7 @@ const [log, answers, capsArg] = process.argv.slice(2);
 const note = s => fs.appendFileSync(log, s + '\\n');
 const send = m => { const b = Buffer.from(JSON.stringify(m)); process.stdout.write('Content-Length: ' + b.length + '\\r\\n\\r\\n'); process.stdout.write(b); };
 const docs = new Map(), versions = new Map();
+let held;
 const fill = (x) => {
   if (Array.isArray(x)) return x.map(fill);
   if (!x || typeof x !== 'object') return x;
@@ -101,11 +102,12 @@ process.stdin.on('data', d => {
     else if (m.method === 'exit') process.exit(0);
     else if (m.method === 'textDocument/didOpen') { docs.set(p.textDocument.uri, p.textDocument.text); versions.set(p.textDocument.uri, p.textDocument.version); }
     else if (m.method === 'textDocument/didChange') { docs.set(p.textDocument.uri, p.contentChanges[p.contentChanges.length - 1].text); versions.set(p.textDocument.uri, p.textDocument.version); }
+    else if (m.method === 'test/release') { if (!held) throw new Error('no rename reply held'); send(held); held = undefined; }
     else if (m.id !== undefined && m.method) {
       const a = JSON.parse(fs.readFileSync(answers, 'utf8'))[m.method];
       if (a === 'hang') continue;
       const out = a && a.error ? { jsonrpc: '2.0', id: m.id, error: a.error } : { jsonrpc: '2.0', id: m.id, result: a ? fill(a.result) : null };
-      if (a && a.delay) setTimeout(() => send(out), a.delay); else send(out);
+      if (a && a.hold) held = out; else send(out);
     }
   }
 });
@@ -122,7 +124,8 @@ function fake(caps: Record<string, unknown> = { renameProvider: true }) {
   const lines = () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map(l => { const k = l.indexOf(' '); return { method: l.slice(0, k), rest: l.slice(k + 1) }; });
   const of = (method: string) => lines().filter(l => l.method === method).map(l => JSON.parse(l.rest));
   const answer = (a: Record<string, unknown>) => fs.writeFileSync(answers, JSON.stringify(a));
-  return { lines, of, answer };
+  const release = () => Ed.lsp.sessions().find((s: Edwin) => s.argv[2] === log).conn.notify('test/release');
+  return { lines, of, answer, release };
 }
 function project(name: string, files: Record<string, string>): Record<string, string> {
   const dir = path.join(tmp, name);
@@ -291,12 +294,13 @@ test('a buffer whose change was sent while the server worked is refused with no 
   const b = await open(pr['b.fake']);
   const a = await open(pr['a.fake']);
   const before = fileBuffers();
-  const late = { 'textDocument/rename': { delay: 400, result: { changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 5, 'thingTwo')], [uri(pr['b.fake'])]: [edit(0, 0, 0, 5, 'thingTwo')] } } } };
-  f.answer(late);
+  const result = { changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 5, 'thingTwo')], [uri(pr['b.fake'])]: [edit(0, 0, 0, 5, 'thingTwo')] } };
+  f.answer({ 'textDocument/rename': { hold: true, result } });
   const done = rename('Two');
   await until(() => f.of('textDocument/rename').length === 1, 'the request');
   b.pt = 0; Ed.insertText(b, 'XX');
   Ed.lsp.flush(b);
+  f.release();
   await done;
   assert.equal(E.echo, "The server's edit is not applied: b.fake has changed since the server made the edit");
   assert.equal(b.text, 'XXusing\n'); assert.equal(a.text, 'thing\n'); assert.equal(a.modified, false);
@@ -305,7 +309,7 @@ test('a buffer whose change was sent while the server worked is refused with no 
   assert.ok(told.indexOf('textDocument/didChange', asked) > asked, "b's change was sent after the request");
   Ed.deleteText(b, 0, 2); b.modified = false;
   Ed.lsp.flush(b);
-  f.answer(late);
+  f.answer({ 'textDocument/rename': { result } });
   await rename('Two');
   assert.equal(E.echo, 'Renamed to thingTwo: 2 edits in 2 files, not saved');
   assert.equal(a.text, 'thingTwo\n'); assert.equal(b.text, 'thingTwo\n');
@@ -319,11 +323,12 @@ test('a document closed while the server worked is refused even if reopened with
   Ed.lsp.flush(b);
   const a = await open(pr['a.fake']);
   const before = fileBuffers();
-  const late = { 'textDocument/rename': { delay: 400, result: { changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 5, 'thingTwo')], [uri(pr['b.fake'])]: [edit(0, 2, 0, 7, 'thingTwo')] } } } };
+  const late = { 'textDocument/rename': { hold: true, result: { changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 5, 'thingTwo')], [uri(pr['b.fake'])]: [edit(0, 2, 0, 7, 'thingTwo')] } } } };
   f.answer(late);
   let done = rename('Two');
   await until(() => f.of('textDocument/rename').length === 1, 'the request');
   b.modified = false; L.call('kill-buffer', [b]);
+  f.release();
   await done;
   assert.equal(E.echo, "The server's edit is not applied: b.fake was closed or reopened while the server worked");
   assert.equal(a.text, 'thing\n'); assert.equal(a.modified, false);
@@ -333,7 +338,6 @@ test('a document closed while the server worked is refused even if reopened with
   const b2 = await open(pr['b.fake']);
   b2.pt = 0; Ed.insertText(b2, 'XX'); Ed.lsp.flush(b2);
   Ed.setWindowBuffer(a);
-  f.answer({ 'textDocument/rename': { ...late['textDocument/rename'], delay: 1500 } });
   done = rename('Two');
   await until(() => f.of('textDocument/rename').length === 2, 'the second request');
   b2.modified = false; L.call('kill-buffer', [b2]);
@@ -341,6 +345,7 @@ test('a document closed while the server worked is refused even if reopened with
   b3.pt = 0; Ed.insertText(b3, 'XX'); Ed.lsp.flush(b3);
   Ed.setWindowBuffer(a);
   assert.ok(E.running > 0, 'the rename still waits for its answer');
+  f.release();
   await done;
   assert.match(E.echo, /b\.fake was closed or reopened while the server worked/);
   assert.equal(a.text, 'thing\n'); assert.equal(b3.text, 'XXthing\n');
@@ -357,13 +362,14 @@ test('B6: unopened targets are never visited by an edit, and opening one after t
   assert.equal(a.text, 'thing\n');
   assert.deepEqual(fileBuffers(), [pr['a.fake']]);
   assert.equal(f.of('textDocument/didOpen').length, 1, 'the refused edit sent no didOpen');
-  f.answer({ 'textDocument/rename': { delay: 1500, result } });
+  f.answer({ 'textDocument/rename': { hold: true, result } });
   const done = rename('Two');
   await until(() => f.of('textDocument/rename').length === 2, 'the request');
   const c = L.call('find-file', [pr['c.fake']]) as Buf;  /* while the command waits: not open(), which waits for it */
   c.pt = 0; Ed.insertText(c, 'XX'); Ed.lsp.flush(c);
   Ed.setWindowBuffer(a);
   assert.ok(E.running > 0, 'the rename still waits for its answer');
+  f.release();
   await done;
   assert.equal(E.echo, "The server's edit is not applied: c.fake was not synced to this server when it was asked");
   assert.equal(a.text, 'thing\n'); assert.equal(a.modified, false);
@@ -375,7 +381,7 @@ test('B3: a same-content replacement is not the already-synced on-disk file', as
   const f = fake();
   const pr = project('identity', { 'a.fake': 'one\n', 'b.fake': 'two\n' });
   const b = await open(pr['b.fake']), a = await open(pr['a.fake']);
-  f.answer({ 'textDocument/rename': { delay: 500, result: { changes: {
+  f.answer({ 'textDocument/rename': { hold: true, result: { changes: {
     [uri(pr['a.fake'])]: [edit(0, 0, 0, 3, 'ONE')], [uri(pr['b.fake'])]: [edit(0, 0, 0, 3, 'TWO')],
   } } } });
   const done = rename('X', true);
@@ -383,6 +389,7 @@ test('B3: a same-content replacement is not the already-synced on-disk file', as
   const replacement = pr['b.fake'] + '.new';
   fs.writeFileSync(replacement, 'two\n');
   fs.renameSync(replacement, pr['b.fake']);
+  f.release();
   await done;
   assert.match(E.echo, /b\.fake has changed on disk or no longer names the same project file/);
   assert.equal(a.text, 'one\n');
@@ -427,10 +434,11 @@ test('the answer to a rename asked from a buffer no longer current is dropped wi
   const pr = project('switched', { 'a.fake': 'thing\n', 'b.fake': 'thing\n' });
   const b = await open(pr['b.fake']);
   const a = await open(pr['a.fake']);
-  f.answer({ 'textDocument/rename': { delay: 400, result: { changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 5, 'thingTwo')], [uri(pr['b.fake'])]: [edit(0, 0, 0, 5, 'thingTwo')] } } } });
+  f.answer({ 'textDocument/rename': { hold: true, result: { changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 5, 'thingTwo')], [uri(pr['b.fake'])]: [edit(0, 0, 0, 5, 'thingTwo')] } } } });
   const done = rename('Two');
   await until(() => f.of('textDocument/rename').length === 1, 'the request');
   Ed.setWindowBuffer(b);
+  f.release();
   await done;
   assert.equal(E.echo, `Rename to thingTwo dropped: ${a.name} is no longer the current buffer`);
   assert.equal(a.text, 'thing\n'); assert.equal(b.text, 'thing\n');
@@ -544,7 +552,7 @@ test('nil: a binding renamed at both uses', { skip: !process.env.EDWIN_LSP_REAL 
   await until(() => proc.running().length === 0, 'nil ended');
 });
 
-test('at the bound: an edit of 1000 already-synced files applies within the frame budget', async () => {
+test('at the bound: editing 1000 already-synced files keeps path, disk and buffer checks bounded', { timeout: 30_000 }, async t => {
   const f = fake();
   const n = 1000, files: Record<string, string> = {};
   for (let i = 0; i < n; i++) files[`m/f${i}.fake`] = `use thing ${i}\n`;
@@ -562,15 +570,23 @@ test('at the bound: an edit of 1000 already-synced files applies within the fram
   const changes: Record<string, unknown> = {};
   for (let i = 0; i < n; i++) changes[uri(pr[`m/f${i}.fake`])] = [edit(0, 4, 0, 9, 'other')];
   f.answer({ 'textDocument/rename': { result: { changes } } });
-  const hf = host.files!, real = hf.truename; let asked = 0;
-  hf.truename = (p: string) => { asked++; return real(p); };
-  let last = performance.now(), gap = 0;
-  const tick = setInterval(() => { const t = performance.now(); gap = Math.max(gap, t - last); last = t; }, 5);
-  try { await rename('other', true); } finally { clearInterval(tick); hf.truename = real; }
+  const hf: Pick<NonNullable<typeof host.files>, 'truename' | 'stamp' | 'resolve'> = host.files!;
+  const tnames = t.mock.method(hf, 'truename');
+  const stamps = t.mock.method(hf, 'stamp');
+  const paths = t.mock.method(hf, 'resolve');
+  const buffers: Buf[] = E.buffers;
+  const includes = buffers.includes;
+  let membership = 0;
+  buffers.includes = function (this: Buf[], b: Buf, from?: number) { membership++; return includes.call(this, b, from); };
+  t.after(() => { Reflect.deleteProperty(buffers, 'includes'); });
+  await rename('other', true);
   assert.equal(E.echo, `Renamed to other: ${n} edits in ${n} files, not saved`);
   assert.equal(a.text, 'use other 0\n');
   assert.equal(fileBuffers().length, n);
-  console.log(`# the longest the loop was held: ${Math.round(gap)} ms; true names asked: ${asked}`);
-  assert.ok(asked <= 3 * n + 2, `${asked} true names asked (three per target plus the root checks)`);
-  assert.ok(gap < 2000, `the loop held ${Math.round(gap)} ms`);
+  // Preflight and commit may each check each target, but shouldn't repeat a full walk per edit.
+  const bound = (calls: number, max: number, what: string) => assert.ok(calls <= max, `${calls} ${what}, expected at most ${max}`);
+  bound(tnames.mock.callCount(), 3 * n + 2, 'true names');
+  bound(stamps.mock.callCount(), 2 * n, 'file stamp calls');
+  bound(paths.mock.callCount(), n + 16, 'path resolutions');
+  bound(membership, 2 * n + 16, 'buffer membership checks');
 });

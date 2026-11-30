@@ -105,18 +105,23 @@ test('a whole-line edit is a line edit, a changed line is changed in its differi
   assert.deepEqual(diff('a\nb', 'a\nb\nc'), [[3, 0, '\nc']]);
 });
 
-test('a large file with two changed lines costs two small ops; a diff past the budget is one span', () => {
+test('a large file with two changed lines costs two small ops; a diff past either work bound is one span', t => {
   const big = Array.from({ length: 200000 }, (_, i) => `line ${i}`).join('\n') + '\n';
   const changed = big.replace('line 10\n', 'line ten\n').replace('line 190000\n', '');
-  const t0 = performance.now();
+  // The Myers search saves one Int32Array band per edit-distance layer.
+  const bands = t.mock.method(Int32Array.prototype, 'slice');
   const ops = diff(big, changed);
-  assert.ok(performance.now() - t0 < 2000);
+  assert.ok(bands.mock.callCount() <= 4, 'two changed lines require only three line edits');
   assert.equal(ops.length, 2);
   assert.equal(apply(big, ops), changed);
-  /* every other line changed: far more than the budget's edit distance */
+  bands.mock.resetCalls();
+  /* Every other line changed: far more than the maximum edit distance. */
   const other = big.split('\n').map((l, i) => (i % 2 ? l + '!' : l)).join('\n');
-  const t1 = performance.now(), one = diff(big, other);
-  assert.ok(performance.now() - t1 < 2000);
+  const one = diff(big, other);
+  assert.ok(bands.mock.callCount() <= 1001, `${bands.mock.callCount()} search layers, including the zero-edit layer`);
   assert.equal(one.length, 1);
   assert.equal(apply(big, one), other);
+  const limited = diff(big, changed, 1000);
+  assert.equal(limited.length, 1, 'a long run of matching lines can exhaust the work limit at low edit distance');
+  assert.equal(apply(big, limited), changed);
 });

@@ -1,7 +1,7 @@
 // Hover and signature help (src/lsp.ts): K's hover and the signatures shown while typing, against a stand-in
 // server that is a real child through Ed.proc (fake-proc.mts). It answers each textDocument/* request with what
-// the suite wrote for that method in its answers file (a result, an error, nothing at all, or a result after a
-// delay), logs every message (a request with its id) and keeps each document's text, so a request's position can
+// the suite wrote for that method in its answers file (a result, an error or no answer until the test sends one),
+// logs every message (a request with its id) and keeps each document's text, so a request's position can
 // be checked against the text the server holds. Then nil from nixpkgs (when EDWIN_LSP_REAL names it): K on a
 // builtin.
 import { test, after, beforeEach } from 'node:test';
@@ -48,7 +48,8 @@ beforeEach(async () => {
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);
 });
 
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const realTimeout = setTimeout;
+const sleep = (ms: number) => new Promise(r => realTimeout(r, ms));
 const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await sleep(10); } };
 /* KEYS typed, then the command loop idle again (K waiting on its server holds it until it ends). */
 const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await until(() => E.running === 0, 'the command to end'); await Ed.whenIdle(); };
@@ -57,8 +58,8 @@ const type = async (text: string) => { for (const ch of text) Ed.feedKey(ch === 
 const messages = () => (E.buffers.find((b: { name: string }) => b.name === '*Messages*') || { text: '' }).text as string;
 
 /* The stand-in: node SCRIPT LOG ANSWERS CAPS. ANSWERS is a JSON file read at each request: by method, the result
-   ({"result": R}), the result after a delay ({"result": R, "delay": MS}), an error ({"error": {...}}) or "hang" (no
-   answer). CAPS is the capabilities it answers initialize with (whole-text sync always). Each message is logged as
+   ({"result": R}), an error ({"error": {...}}) or "hang" (no answer). A test/send notification sends its message
+   back to the client. CAPS is the capabilities it answers initialize with (whole-text sync always).
    "METHOD PARAMS", a request also as "id METHOD ID"; a request's position also as "at METHOD TEXT", TEXT what the
    document holds from that position to its line's end. */
 const FAKE = `
@@ -89,14 +90,15 @@ process.stdin.on('data', d => {
     else if (m.method === 'exit') process.exit(0);
     else if (m.method === 'textDocument/didOpen') docs.set(p.textDocument.uri, p.textDocument.text);
     else if (m.method === 'textDocument/didChange') docs.set(p.textDocument.uri, p.contentChanges[p.contentChanges.length - 1].text);
+    else if (m.method === 'test/send') send(p);
+    else if (m.method === 'test/barrier') send({ jsonrpc: '2.0', id: m.id, result: null });
     else if (m.id !== undefined && m.method) {
       note('id ' + m.method + ' ' + m.id);
       const t = docs.get(p.textDocument && p.textDocument.uri);
       if (p.position) note('at ' + m.method + ' ' + JSON.stringify(t === undefined ? null : rest(t, p.position)));
       const a = JSON.parse(fs.readFileSync(answers, 'utf8'))[m.method];
       if (a === 'hang') continue;
-      const out = a && a.error ? { jsonrpc: '2.0', id: m.id, error: a.error } : { jsonrpc: '2.0', id: m.id, result: a ? a.result : null };
-      if (a && a.delay) setTimeout(() => send(out), a.delay); else send(out);
+      send(a && a.error ? { jsonrpc: '2.0', id: m.id, error: a.error } : { jsonrpc: '2.0', id: m.id, result: a ? a.result : null });
     }
   }
 });
@@ -112,7 +114,7 @@ function fake(caps: Record<string, unknown> = ALL) {
   fs.writeFileSync(log, ''); fs.writeFileSync(answers, '{}');
   const argv = [process.execPath, script, log, answers, JSON.stringify(caps)];
   L.evalText(`(define-language-server 'fake :modes '(fake-mode) :command (list ${argv.map(a => JSON.stringify(a)).join(' ')}))`);
-  const lines = () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map(l => { const k = l.indexOf(' '); return { method: l.slice(0, k), rest: l.slice(k + 1) }; });
+  const lines = () => fs.readFileSync(log, 'utf8').split('\n').slice(0, -1).map(l => { const k = l.indexOf(' '); return { method: l.slice(0, k), rest: l.slice(k + 1) }; });
   const of = (method: string) => lines().filter(l => l.method === method).map(l => JSON.parse(l.rest));
   /* where the server was asked METHOD: the rest of the line it holds from there */
   const at = (method: string) => lines().filter(l => l.method === 'at').map(l => l.rest).filter(r => r.startsWith(method + ' ')).map(r => JSON.parse(r.slice(method.length + 1)));
@@ -120,7 +122,13 @@ function fake(caps: Record<string, unknown> = ALL) {
   const ids = (method: string) => lines().filter(l => l.method === 'id' && l.rest.startsWith(method + ' ')).map(l => Number(l.rest.slice(method.length + 1)));
   const cancels = () => of('$/cancelRequest').map((p: { id: number }) => p.id);
   const answer = (a: Record<string, unknown>) => fs.writeFileSync(answers, JSON.stringify(a));
-  return { lines, of, at, ids, cancels, answer };
+  const conn = () => Ed.lsp.sessions().find((s: Edwin) => s.argv[2] === log).conn;
+  const barrier = () => conn().request('test/barrier');
+  const reply = async (id: number, result: unknown) => {
+    conn().notify('test/send', { jsonrpc: '2.0', id, result });
+    await barrier();
+  };
+  return { lines, of, at, ids, cancels, answer, barrier, reply };
 }
 /* A project (with a .git) under NAME holding FILES (path: text) on the disk; their absolute paths. */
 function project(name: string, files: Record<string, string>): Record<string, string> {
@@ -208,9 +216,10 @@ test('K where the server gives no hover says so and asks nothing; K with no serv
   assert.equal(E.echo, 'Nothing named zzqq', 'Evil\'s K where eglot-mode is off');
 });
 
-test('K on a server that does not answer: C-g quits and cancels the request; past timing.request it says so', async () => {
+test('K on a server that does not answer: C-g quits and cancels the request; past timing.request it says so', async t => {
   const f = fake();
   const a = await open(project('hang', { 'a.fake': 'abc\n' })['a.fake']);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   f.answer({ 'textDocument/hover': 'hang' });
   Ed.feedKey('K');
   await until(() => f.ids('textDocument/hover').length === 1, 'the request');
@@ -220,36 +229,48 @@ test('K on a server that does not answer: C-g quits and cancels the request; pas
   assert.equal(E.echo, 'Quit');
   await until(() => f.cancels().includes(f.ids('textDocument/hover')[0]), 'its cancel sent');
   Ed.lsp.timing.request = 200;
-  await keys('K');
+  Ed.feedKey('K');
+  await until(() => f.ids('textDocument/hover').length === 2, 'the request waiting for its deadline');
+  t.mock.timers.tick(199);
+  await f.barrier();
+  assert.ok(E.running > 0, 'not timed out before the deadline');
+  t.mock.timers.tick(1);
+  await until(() => E.running === 0, 'the request timed out');
   assert.match(E.echo, /textDocument\/hover/);
   await until(() => f.cancels().length === 2, 'the timed-out request cancelled');
   await keys('l');
   assert.equal(a.pt, 1, 'keys work again');
 });
 
-test('typing: one signature request once the keys stop, shown with its active parameter, not logged; shown again after each key until the next answer', async () => {
+test('typing: one signature request once the keys stop, shown with its active parameter, not logged; shown again after each key until the next answer', { timeout: 30_000 }, async t => {
   const f = fake();
   const a = await open(project('sig', { 'a.fake': '😀 x\n' })['a.fake']);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   f.answer({ 'textDocument/signatureHelp': { result: SIG } });
   a.pt = a.text.indexOf('x');
   await keys('i');
+  t.mock.timers.tick(Ed.lsp.timing.eldoc);
   await until(() => f.ids('textDocument/signatureHelp').length === 1, 'entering Insert state asks');
   await until(() => E.echo === 'add(a: int, ‹b: int›) -> int', 'the signature shown');
   const logged = messages().length;
   Ed.lsp.timing.eldoc = 1000;
-  for (const ch of 'add(1, 2') { Ed.feedKey(ch === ' ' ? 'SPC' : ch); await sleep(20); }   // keys 20 ms apart, well under the debounce
-  await until(() => E.running === 0, 'the keys to end');
+  for (const ch of 'add(1, 2') { await type(ch); t.mock.timers.tick(20); }
+  t.mock.timers.tick(979);
+  await f.barrier();
+  assert.equal(f.ids('textDocument/signatureHelp').length, 1, 'no request before the debounce');
+  t.mock.timers.tick(1);
   await until(() => f.ids('textDocument/signatureHelp').length === 2, 'the request once the keys stopped');
-  await sleep(1100);
+  await f.barrier();
   assert.equal(f.ids('textDocument/signatureHelp').length, 2, 'eight keys, one request');
   assert.equal(f.of('textDocument/didChange').length, 1, 'the edits sent first, once');
   assert.deepEqual(f.at('textDocument/signatureHelp')[1], a.text.slice(a.pt, a.text.indexOf('\n')), 'the server was asked at point');
   assert.equal(messages().length, logged, 'nothing in *Messages*');
-  Ed.lsp.timing.eldoc = 1500;   // long enough that the checks below run before the next request
+  Ed.lsp.timing.eldoc = 1500;
   f.answer({ 'textDocument/signatureHelp': { result: null } });
   await type('3');
   assert.equal(E.echo, 'add(a: int, ‹b: int›) -> int', 'kept while the next request waits');
   assert.equal(f.ids('textDocument/signatureHelp').length, 2);
+  t.mock.timers.tick(Ed.lsp.timing.eldoc);
   await until(() => f.ids('textDocument/signatureHelp').length === 3, 'the next request');
   await until(() => E.echo === '', 'a null answer clears it');
   await type('4');
@@ -257,7 +278,8 @@ test('typing: one signature request once the keys stop, shown with its active pa
   await keys('ESC');
   const n = f.ids('textDocument/signatureHelp').length;
   await keys('h h l');
-  await sleep(500);
+  t.mock.timers.tick(Ed.lsp.timing.eldoc);
+  await f.barrier();
   assert.equal(f.ids('textDocument/signatureHelp').length, n, 'nothing asked in Normal state');
   assert.equal(n, 3, 'the last key\'s request was never sent: ESC came before its debounce ran out');
   assert.deepEqual(f.cancels(), []);
@@ -292,66 +314,77 @@ test('signature labels: the active signature, its own active parameter, a parame
   assert.equal(a.evilState, 'insert');
 });
 
-test('requests cancelled on movement: point moved while the answer is on its way cancels it and the late answer is not shown; the new place is asked', async () => {
+test('requests cancelled on movement: point moved while the answer is on its way cancels it and the late answer is not shown; the new place is asked', { timeout: 30_000 }, async t => {
   const f = fake();
   await open(project('move', { 'a.fake': 'abc def\n' })['a.fake']);
-  f.answer({ 'textDocument/signatureHelp': { result: SIG, delay: 2000 } });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.answer({ 'textDocument/signatureHelp': 'hang' });
   await keys('A');
+  t.mock.timers.tick(Ed.lsp.timing.eldoc);
   await until(() => f.ids('textDocument/signatureHelp').length === 1, 'the request');
   const first = f.ids('textDocument/signatureHelp')[0];
   await keys('<left>');
-  await until(() => f.cancels().includes(first), 'its cancel sent');
-  f.answer({ 'textDocument/signatureHelp': 'hang' });
+  await f.barrier();
+  assert.deepEqual(f.cancels(), [first], 'the old request cancelled');
+  t.mock.timers.tick(Ed.lsp.timing.eldoc);
   await until(() => f.ids('textDocument/signatureHelp').length === 2, 'the new place asked');
   assert.deepEqual(f.at('textDocument/signatureHelp'), ['', 'f'], 'at the end, then one to the left');
-  await sleep(2200);   // past the answer's delay
+  await f.reply(first, SIG);
   assert.equal(E.echo, '', 'the late answer is not shown');
   /* an edit, another buffer and leaving Insert state cancel it too */
   await type('Q');
   await until(() => f.cancels().length === 2, 'the edit cancelled the second');
+  t.mock.timers.tick(Ed.lsp.timing.eldoc);
   await until(() => f.ids('textDocument/signatureHelp').length === 3, 'the third');
   await keys('ESC');
   await until(() => f.cancels().length === 3, 'Normal state cancelled the third');
   assert.deepEqual(f.cancels(), f.ids('textDocument/signatureHelp'));
 });
 
-test('a request waiting while the minibuffer is open or a message shows: its answer leaves them', async () => {
+test('a request waiting while the minibuffer is open or a message shows: its answer leaves them', { timeout: 30_000 }, async t => {
   const f = fake();
   await open(project('mini', { 'a.fake': 'abc\n' })['a.fake']);
-  f.answer({ 'textDocument/signatureHelp': { result: SIG, delay: 1000 } });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.answer({ 'textDocument/signatureHelp': 'hang' });
   await keys('A');
+  t.mock.timers.tick(Ed.lsp.timing.eldoc);
   await until(() => f.ids('textDocument/signatureHelp').length === 1, 'the request');
   Ed.feedKey('M-x');
   await until(() => E.mini, 'the minibuffer');
-  await sleep(1200);   // past the answer's delay
+  await f.reply(f.ids('textDocument/signatureHelp')[0], SIG);
   assert.ok(E.mini, 'still open');
   assert.notEqual(E.echo, 'add(a: int, ‹b: int›) -> int');
   Ed.feedKey('C-g');
   await until(() => !E.mini && E.running === 0, 'the minibuffer closed');
   await type('x');
+  t.mock.timers.tick(Ed.lsp.timing.eldoc);
   await until(() => f.ids('textDocument/signatureHelp').length === 2, 'the second request');
   Ed.message('a message');
-  await sleep(1200);
+  await f.reply(f.ids('textDocument/signatureHelp')[1], SIG);
   assert.equal(E.echo, 'a message');
 });
 
-test('no signature help: typing asks nothing; the session shut down while a request waits leaves nothing behind', async () => {
+test('no signature help: typing asks nothing; the session shut down while a request waits leaves nothing behind', { timeout: 30_000 }, async t => {
   const f = fake({ hoverProvider: true });
   const pr = project('nosig', { 'a.fake': 'abc\n', 'b.fake': 'abc\n' });
   await open(pr['a.fake']);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   await keys('A');
   await type('hello');
-  await sleep(300);
+  t.mock.timers.tick(Ed.lsp.timing.eldoc);
+  await f.barrier();
   assert.equal(f.ids('textDocument/signatureHelp').length, 0);
   await keys('ESC');
   const g = fake();
   const b = await open(path.join(project('down', { 'a.fake': 'x\n' }).dir, 'a.fake'));
   g.answer({ 'textDocument/signatureHelp': 'hang' });
   await keys('A');
+  t.mock.timers.tick(Ed.lsp.timing.eldoc);
   await until(() => g.ids('textDocument/signatureHelp').length === 1, 'the request');
   await Ed.lsp.shutdown(Ed.lsp.sessionOf(b));
   await type('z');
-  await sleep(300);
+  t.mock.timers.tick(Ed.lsp.timing.eldoc);
+  assert.equal(g.ids('textDocument/signatureHelp').length, 1);
   assert.equal(E.echo, '');
   assert.equal(proc.running().length, 1, 'only the first project\'s server runs');
 });

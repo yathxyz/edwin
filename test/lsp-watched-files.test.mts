@@ -371,10 +371,13 @@ test('unregistering stops a watcher, the others stay; a server started again hol
   /* and the new child hears nothing until it registers */
   const n = told().length;
   Ed.Store.set(at('u.fake'), '3');
-  await sleep(200);
+  // The answer follows any watched-file notifications caused by the write on the same connection.
+  await ask(s, 'workspace/workspaceFolders', null);
   assert.equal(told().length, n);
   await watch(s, [{ globPattern: '**/*.fake' }]);
-  await until(() => { Ed.Store.set(at('u.fake'), String(Date.now())); return told().length > n; }, 'the new registration heard');
+  Ed.Store.set(at('u.fake'), '4');
+  await ask(s, 'workspace/workspaceFolders', null);
+  assert.deepEqual(told().slice(n), [[['u.fake', 2]]], 'the new registration heard exactly one change');
   await Ed.lsp.shutdown(s);
   assert.ok(!Ed.hooks.filesChanged, 'a shutdown drops its watchers');
 });
@@ -474,9 +477,19 @@ test('globs: *, **, ?, braces and sets, matched without backtracking', () => {
   assert.equal(m('x'.repeat(1025), 'x'), null);
   assert.equal(m('{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}', 'aaaaaaa'), null, '128 alternatives');
   assert.equal(m('{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}', 'abbaba'), true, '64 alternatives');
-  /* a pattern a backtracking matcher takes exponential time on */
-  const t0 = Date.now();
-  assert.equal(m('*a'.repeat(30) + '*b', 'a'.repeat(400)), false);
-  assert.equal(m('**/'.repeat(30) + 'b', 'a/'.repeat(400)), false);
-  assert.ok(Date.now() - t0 < 1000, `${Date.now() - t0} ms`);
+  // Both patterns are ambiguous for a backtracking matcher. Count input character reads, with a hard
+  // work stop so a recursion regression fails the assertion without wedging the test process.
+  for (const [pattern, text] of [['*a'.repeat(30) + '*b', 'a'.repeat(400)], ['**/'.repeat(30) + 'b', 'a/'.repeat(400)]]) {
+    const budget = pattern.length * (text.length + 1);
+    let reads = 0;
+    const read = () => assert.ok(++reads <= budget, `glob inspected more than ${budget} input characters`);
+    const counted = new Proxy(Object(text), {
+      get(target, key) {
+        if (key === 'charCodeAt') return (i: number) => { read(); return text.charCodeAt(i); };
+        if (typeof key === 'string' && /^\d+$/.test(key)) read();
+        return Reflect.get(target, key, target);
+      },
+    });
+    assert.equal(m(pattern, counted), false);
+  }
 });

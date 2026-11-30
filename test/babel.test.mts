@@ -214,11 +214,11 @@ test('a failing block stores the condition as a failed result; run all stops the
   assert.equal((await ctrlC(c, id, "(raise 'boom)")).msg, 'raise failed: raised boom');
   assert.equal((await ctrlC(c, id, '<b>')).error!.report, 'No executor for html blocks (babel-define-executor)');
   /* C-g (interrupt) ends the command with quit and stores nothing. */
-  note('quit.md', `${fence}scheme {#slow}\n(sleep-for 30)\n${fence}\n`);
+  note('quit.md', `${fence}scheme {#slow}\n(mailbox-receive! (make-mailbox "babel-quit"))\n${fence}\n`);
   await value(c, '(%babel-note-buffer "quit.md")');
   const rid = 'quit-1';
   c.send({ t: 'call', rid, cmd: 'babel-execute-src-block', args: [], buf: 'quit.md', ctx: { point: 20 } });
-  await new Promise(r => setTimeout(r, 200));
+  await until(async () => (await c.call('thread-list')).value.some((t: Msg) => t.rid === rid && t.state === 'blocked' && t.waiting === 'mailbox babel-quit'), 'the Babel evaluator to block');
   c.send({ t: 'interrupt', rid });
   const q = await c.next(m => m.rid === rid && m.t === 'result');
   assert.equal(q.error!.condition, 'quit');
@@ -406,26 +406,26 @@ test('tangle guards the exact replacement version and serializes writes through 
   }
 });
 
-test('a block removed while it runs leaves the result below it alone; tangle refuses the note itself and keeps name: as a file name; a plain call that cannot wait stores nothing', async () => {
+test('a block removed while it runs leaves the result below it alone; tangle refuses the note itself and keeps name: as a file name; a plain call that cannot wait stores nothing', async t => {
   const c = await client(), c2 = await client();
-  let release = () => {};
-  const gate = new Promise<void>(r => { release = r; });
-  hub.programs.set('sleep 5; echo A', async (io: any) => { await gate; io.write('A-OUTPUT\r\n'); return 0; });
-  const A = `${fence}sh {#a}\nsleep 5; echo A\n${fence}\n`, B = `${fence}scheme {#b}\n(+ 1 1)\n${fence}\n\n${fence}result {of=b}\n2\n${fence}\n`;
+  const gate = Promise.withResolvers<void>();
+  t.after(() => { gate.resolve(); hub.programs.delete('echo A'); c.close(); c2.close(); });
+  hub.programs.set('echo A', async io => { await gate.promise; io.write('A-OUTPUT\r\n'); return 0; });
+  const A = `${fence}sh {#a}\necho A\n${fence}\n`, B = `${fence}scheme {#b}\n(+ 1 1)\n${fence}\n\n${fence}result {of=b}\n2\n${fence}\n`;
   const race = note('race.md', A + B);
   await value(c, '(%babel-note-buffer "race.md")');
-  const run = ctrlC(c, race, 'sleep 5');
-  await new Promise(r => setTimeout(r, 300));
+  const run = ctrlC(c, race, 'echo A');
+  await hub.waitFor(m => m.t === 'pty.open' && m.spawn?.argv[2]?.endsWith('echo A') === true);
   await value(c2, `(with-current-buffer (%babel-note-buffer "race.md") (delete-region 1 ${A.length + 1}))`);
-  release();
-  assert.match((await run).error!.report, /a was removed while it ran/);
+  gate.resolve();
+  assert.match((await run).error?.report ?? '', /a was removed while it ran/);
   assert.equal(await textOf(c, race), B, "a's output did not land on b");
 
   note('other.md', 'precious\n');
   await value(c, '(%babel-note-buffer "other.md")');
-  const t = note('t.md', `${fence}scheme {tangle=name:other.md}\n(clobber)\n${fence}\n`);
+  const tangle = note('t.md', `${fence}scheme {tangle=name:other.md}\n(clobber)\n${fence}\n`);
   await value(c, '(%babel-note-buffer "t.md")');
-  const r = await ctrlC(c, t, '(clobber', 'babel-tangle');
+  const r = await ctrlC(c, tangle, '(clobber', 'babel-tangle');
   assert.equal(r.error, undefined, JSON.stringify(r.error));
   assert.equal(await textOf(c, 'other.md'), 'precious\n', 'the buffer named other.md is untouched');
   assert.equal(fs.readFileSync(path.join(dir.dirs.notes, 'name:other.md'), 'utf8'), '(clobber)\n', 'the file name:other.md got the text');
@@ -445,15 +445,15 @@ test('a block removed while it runs leaves the result below it alone; tangle ref
     (run-babel-synchronously))`);
   assert.equal(e.error!.condition, 'cannot-block', JSON.stringify(e.error));
   assert.equal(await textOf(c, o), plain, 'no result was stored');
-  c.close(); c2.close();
 });
 
 test('R14.15 nothing runs on open', async () => {
   const c = await client();
-  const id = note('open.md', `${fence}scheme {#x}\n(car 1)\n${fence}\n`);
-  await c.open(id);
-  await new Promise(r => setTimeout(r, 100));
-  assert.ok(!/result/.test(await textOf(c, id)), 'opening the note ran nothing');
+  const plain = `${fence}scheme {#x}\n(car 1)\n${fence}\n`;
+  const id = note('open.md', plain);
+  assert.equal((await c.open(id)).text, plain);
+  assert.ok(!(await c.call('thread-list')).value.some((t: Msg) => /babel/.test(t.name)), 'opening the note started no evaluator');
+  assert.equal(await textOf(c, id), plain, 'opening the note ran nothing');
   assert.equal(await value(c, '(featurep (quote babel))'), '#t');
   c.close();
 });

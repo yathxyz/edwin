@@ -7,7 +7,7 @@
 // Highlighting (the lexSeg syntax.ts adds), with the stand-in's query giving the captures a test sets: capture
 // names to faces, which of one node's captures wins (punctuation last), nodes inside others, a segment inside a
 // node begun above it, the cache, a failure, the size bounds (the buffer's and the shown lines'), the mode table
-// against the bundle's grammars.json (EDWIN_GRAMMARS) and the frame's side of the 2 ms budget.
+// against the bundle's grammars.json (EDWIN_GRAMMARS) and the work done for visible redraws.
 // Markdown fences use those faces over the code-block background, with one cached tree per language and body.
 // Imenu (Ed.syntax.imenu), with the stand-in's tags query: definitions paired with their names by match, a name
 // two patterns take listed once, references left out, null (the patterns of editor-prims instead) for each
@@ -36,7 +36,7 @@ type Tree = { grammar: string; text: string };
 const trees = new Map<number, Tree>();
 let next = 0;
 /* SPANS: the range of each indents query, in order. */
-const calls = { parse: 0, edit: 0, inserted: 0, query: 0, refuse: false, timeOut: false, spans: [] as [number, number][] };
+const calls = { parse: 0, edit: 0, inserted: 0, query: 0, highlighted: 0, refuse: false, timeOut: false, spans: [] as [number, number][] };
 /* What the stand-in's highlights query gives: the capture names and, for a tree's text and a segment, the
    captures as synQuery gives them (four numbers each: the name's index, start, end, pattern). */
 let hl: { names: string[]; of: (text: string, start: number, end: number) => number[] } | null = null;
@@ -72,6 +72,7 @@ const syntax = {
     if (kind === 'indents' && ind) { calls.query++; calls.spans.push([start, end]); return ind(t.text, start, end); }
     if (kind !== 'highlights' || !hl) throw new Error(`${t.grammar} has no "${kind}" query`);
     calls.query++;
+    calls.highlighted += end - start;
     return { names: hl.names, captures: hl.of(t.text, start, end) };
   },
   nodes(id: number, start: number, end: number) {
@@ -88,7 +89,7 @@ const host = createHost({ workers: false }) as NodeHost & { syntax?: typeof synt
 const Ed: Edwin = loadEdwin(host);
 const E = Ed.E;
 
-const reset = () => { calls.parse = calls.edit = calls.inserted = calls.query = 0; calls.refuse = calls.timeOut = false; calls.spans = []; };
+const reset = () => { calls.parse = calls.edit = calls.inserted = calls.query = calls.highlighted = 0; calls.refuse = calls.timeOut = false; calls.spans = []; };
 const fresh = (name: string, text: string) => {
   const b = Ed.getBufferCreate(name);
   Ed.replaceText(b, 0, b.rope.length, text);
@@ -359,10 +360,9 @@ test('the mode table is the grammar bundle\'s (grammars.json\'s modes)', { skip:
   assert.equal(Ed.syntax.grammarOf('constructor'), null, 'not an Object property');
 });
 
-test('the frame\'s side of the 2 ms budget: a keystroke in 10,000 lines redraws a window\'s faces in 2 ms (median of 50)', () => {
+test('a keystroke in 10,000 lines redraws only visible syntax faces, without a whole parse', t => {
   host.syntax = syntax; reset();
-  /* The stand-in's query costs little; what is measured is syntax.ts's and the renderer's work: a capture a
-     word of the shown lines, nested in a capture of each line. */
+  // The stand-in gives one capture per word, nested in a capture of each queried line.
   const names = ['keyword', 'variable', 'function', 'comment'];
   hl = { names, of: (t, s, e) => {
     const out: number[] = [];
@@ -377,18 +377,25 @@ test('the frame\'s side of the 2 ms budget: a keystroke in 10,000 lines redraws 
   const b = inMode('python-mode', 'def f(x, y):\n    return g(x) + h(y) * 2  # note\n'.repeat(5000));
   const mid = b.rope.indexOf('\n', b.rope.length >> 1) + 1;
   const o = { from: mid - 1500, count: 60, runs: true, html: false };
-  Ed.renderBuffer(b, o);
-  const times: number[] = [];
-  for (let i = 0; i < 50; i++) {
-    const t0 = performance.now();
-    Ed.replaceText(b, mid + i, mid + i, 'x');
-    Ed.renderBuffer(b, o);
-    times.push(performance.now() - t0);
-  }
-  times.sort((x, y) => x - y);
-  console.log(`syntax faces: median ${times[25].toFixed(3)} ms, max ${times[49].toFixed(3)} ms per keystroke and redraw of 60 lines`);
-  assert.ok(times[25] <= 2, `median ${times[25]} ms`);
+  const first = Ed.renderBuffer(b, o);
+  assert.equal(first.length, o.count);
+  assert.ok(first.some((l: Edwin) => l.runs.some((r: Edwin) => r.cls === 'kw')), 'a keyword drawn');
   assert.equal(calls.parse, 1);
+  reset();
+  const nextLine = t.mock.method(b.rope, 'indexOf');
+  const rope = b.rope.constructor, flattens = rope.flattens;
+  let shownChars = 0;
+  for (let i = 0; i < 50; i++) {
+    Ed.replaceText(b, mid + i, mid + i, 'x');
+    const rows = Ed.renderBuffer(b, o);
+    assert.equal(rows.length, o.count);
+    shownChars += rows.seg.length;
+  }
+  assert.deepEqual([calls.parse, calls.edit, calls.inserted], [0, 50, 50], 'only the one-character edits cross to the tree');
+  assert.equal(calls.query, 50, 'one query per changed viewport');
+  assert.equal(calls.highlighted, shownChars, 'only the rendered segment is queried');
+  assert.ok(nextLine.mock.callCount() <= 2 * o.count * 50, 'line searches are bounded by the viewport');
+  assert.equal(rope.flattens - flattens, 0, 'redraw does not flatten the buffer');
   hl = null;
 });
 
@@ -531,7 +538,7 @@ test('Markdown fences: timed-out edits stay plain; killing the owner clears live
   hl = null;
 });
 
-test('Markdown fences: the 2 ms budget in a note of 200 blocks (a keystroke in a block and a redraw of 60 lines, median of 50)', () => {
+test('Markdown fences: edits in a 200-block note only visit and highlight blocks near the viewport', t => {
   host.syntax = syntax; reset();
   hl = wordsQuery(['def', 'return']);
   const block = (i: number) => `## Block ${i}\n~~~python\ndef f(x, y):\n    return g(x) + h(y) * ${i}  # note\n~~~\n`;
@@ -541,17 +548,22 @@ test('Markdown fences: the 2 ms budget in a note of 200 blocks (a keystroke in a
   assert.ok(Ed.renderBuffer(b, o).some((l: Edwin) => l.runs.some((r: Edwin) => r.cls === KW)), 'a keyword drawn');
   const shown = calls.parse;
   assert.ok(shown >= 10 && shown <= 14, `${shown} blocks parsed for one window, not 200`);
-  const times: number[] = [];
+  reset();
+  const nextLine = t.mock.method(b.rope, 'indexOf');
+  const rope = b.rope.constructor, flattens = rope.flattens;
+  let shownChars = 0;
   for (let i = 0; i < 50; i++) {
-    const t0 = performance.now();
     if (i % 2 === 0) Ed.replaceText(b, mid, mid, 'z'); else Ed.replaceText(b, mid, mid + 1, '');
-    Ed.renderBuffer(b, o);
-    times.push(performance.now() - t0);
+    const rows = Ed.renderBuffer(b, o);
+    assert.equal(rows.length, o.count);
+    shownChars += rows.seg.length;
   }
-  times.sort((x, y) => x - y);
-  console.log(`Markdown fences: median ${times[25].toFixed(3)} ms, max ${times[49].toFixed(3)} ms per keystroke and redraw of 60 lines of 200 blocks`);
-  assert.ok(times[25] <= 2, `median ${times[25]} ms`);
-  assert.equal(calls.parse, shown, 'the keystrokes cross as edits');
+  assert.deepEqual([calls.parse, calls.edit, calls.inserted], [0, 50, 25], 'only the edited block sends small updates');
+  assert.ok(calls.query <= shown * 50 && calls.highlighted <= shownChars, 'only visible fence bodies are queried');
+  // Allow the visible lines, their fence openers and the few lines touched by each edit, not the preceding fences.
+  const searches = nextLine.mock.callCount(), maxSearches = 2 * o.count * 50;
+  assert.ok(searches <= maxSearches, `${searches} rope searches, limit ${maxSearches}`);
+  assert.equal(rope.flattens - flattens, 0, 'fence redraw does not flatten the note');
   hl = null;
 });
 

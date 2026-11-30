@@ -1,9 +1,9 @@
 // Code actions (src/lsp.ts): eglot-code-actions and eglot-code-action-quickfix against a stand-in server that is a
 // real child through Ed.proc (fake-proc.mts). It answers each request with what the suite wrote in its answers file
-// (a result, an error, "hang", a delay; initialize answered initDelay ms late when the capabilities name one), first sending the requests named beside it (workspace/applyEdit), each
-// only once the client has answered the one before; it publishes the diagnostics written under "publish" for each
-// document it is told of, sends the requests under "onChange" when told of a change, logs every message (the client's answers to its requests as "answer") and keeps each
-// document's text. Then nil from nixpkgs (when EDWIN_LSP_REAL names it) rewriting a string.
+// (a result, an error, "hang", or a held response; initialize can also be held), first sending any requests named
+// beside it (workspace/applyEdit), each once the client has answered the one before. It publishes diagnostics for
+// each opened document, sends the requests under "onChange" when told of an edit, logs every message, and keeps
+// each document's text. Then nil from nixpkgs (when EDWIN_LSP_REAL names it) rewriting a string.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -41,7 +41,11 @@ after(async () => {
 
 const DEFAULTS = { ...Ed.lsp.timing };
 beforeEach(async () => {
-  for (let i = 0; i < 3 && (E.mini || E.prompt); i++) { Ed.feedKey('C-g'); await sleep(20); }
+  for (let i = 0; i < 3 && (E.mini || E.prompt); i++) {
+    const { mini, prompt } = E;
+    Ed.feedKey('C-g');
+    await until(() => E.mini !== mini || E.prompt !== prompt, 'the previous prompt to close');
+  }
   await until(() => E.running === 0, 'the command before over');
   await Ed.lsp.shutdownAll();
   Ed.deleteOtherWindows();
@@ -75,14 +79,14 @@ const note = s => fs.appendFileSync(log, s + '\\n');
 const send = m => { const b = Buffer.from(JSON.stringify(m)); process.stdout.write('Content-Length: ' + b.length + '\\r\\n\\r\\n'); process.stdout.write(b); };
 const read = () => JSON.parse(fs.readFileSync(answers, 'utf8'));
 const docs = new Map(), versions = new Map();
-let ours = 0, queue = null;
+let ours = 0, queue = null, held = null;
 /* the next of the requests sent before an answer, else the answer */
 const pump = () => {
   if (!queue) return;
   const q = queue;
   if (q.requests.length) { const r = q.requests.shift(); send({ jsonrpc: '2.0', id: 'srv-' + (++ours), method: r.method, params: r.params }); return; }
   queue = null;
-  if (q.delay) setTimeout(() => send(q.out), q.delay); else send(q.out);
+  if (q.hold) held = q.out; else send(q.out);
 };
 const publish = uri => { const p = read().publish; if (p) send({ jsonrpc: '2.0', method: 'textDocument/publishDiagnostics', params: { uri, diagnostics: p } }); };
 let buf = Buffer.alloc(0);
@@ -99,14 +103,15 @@ process.stdin.on('data', d => {
     const p = m.params || {};
     if (!m.method) { pump(); continue; }
     if (m.method === 'initialize') {
-      const caps = Object.assign({ textDocumentSync: 1 }, JSON.parse(capsArg)), late = caps.initDelay;
-      delete caps.initDelay;
+      const caps = Object.assign({ textDocumentSync: 1 }, JSON.parse(capsArg)), hold = caps.holdInitialize;
+      delete caps.holdInitialize;
       const out = { jsonrpc: '2.0', id: m.id, result: { capabilities: caps } };
-      if (late) setTimeout(() => send(out), late); else send(out);
+      if (hold) held = out; else send(out);
     }
     else if (m.method === 'shutdown') send({ jsonrpc: '2.0', id: m.id, result: null });
     else if (m.method === 'exit') process.exit(0);
     else if (m.method === 'textDocument/didOpen') { docs.set(p.textDocument.uri, p.textDocument.text); versions.set(p.textDocument.uri, p.textDocument.version); publish(p.textDocument.uri); }
+    else if (m.method === 'test/release') { if (!held) throw new Error('no response held'); send(held); held = null; }
     else if (m.method === 'textDocument/didChange') {
       docs.set(p.textDocument.uri, p.contentChanges[p.contentChanges.length - 1].text); versions.set(p.textDocument.uri, p.textDocument.version);
       for (const r of read().onChange || []) send({ jsonrpc: '2.0', id: 'srv-' + (++ours), method: r.method, params: r.params });
@@ -115,7 +120,7 @@ process.stdin.on('data', d => {
       const a = read()[m.method];
       if (a === 'hang') continue;
       const out = a && a.error ? { jsonrpc: '2.0', id: m.id, error: a.error } : { jsonrpc: '2.0', id: m.id, result: a ? a.result : null };
-      queue = { requests: (a && a.requests) || [], out, delay: a && a.delay };
+      queue = { requests: (a && a.requests) || [], out, hold: a && a.hold };
       pump();
     }
   }
@@ -135,7 +140,8 @@ function fake(caps: Record<string, unknown> = { codeActionProvider: true, execut
   const of = (method: string) => lines().filter(l => l.method === method).map(l => JSON.parse(l.rest));
   /* written whole, then renamed: the stand-in reads it when told of a document, which may be while the suite writes */
   const answer = (a: Record<string, unknown>) => { fs.writeFileSync(answers + '.new', JSON.stringify(a)); fs.renameSync(answers + '.new', answers); };
-  return { lines, of, answer };
+  const release = () => Ed.lsp.sessions().find((s: Edwin) => s.argv[2] === log).conn.notify('test/release');
+  return { lines, of, answer, release };
 }
 function project(name: string, files: Record<string, string>): Record<string, string> {
   const dir = path.join(tmp, name);
@@ -449,10 +455,11 @@ test('the answer to a buffer no longer current dropped with a message; no capabi
   const pr = project('drop', { 'a.fake': 'one\n', 'b.fake': 'two\n' });
   const b = await open(pr['b.fake']);
   const a = await open(pr['a.fake']);
-  f.answer({ 'textDocument/codeAction': { delay: 400, result: [{ title: 'Fix', edit: changes(pr['a.fake'], edit(0, 0, 0, 0, 'x')) }] } });
+  f.answer({ 'textDocument/codeAction': { hold: true, result: [{ title: 'Fix', edit: changes(pr['a.fake'], edit(0, 0, 0, 0, 'x')) }] } });
   mx('eglot-code-actions');
   await until(() => f.of('textDocument/codeAction').length === 1, 'the request');
   Ed.setWindowBuffer(b);
+  f.release();
   await done();
   assert.match(E.echo, /^Code actions dropped: .*a\.fake is no longer the current buffer$/);
   assert.equal(E.mini, null);
@@ -546,7 +553,7 @@ test('titles cut at 200 and kinds at 80; a command with no name left out, bare o
 });
 
 test('asked while the server starts: the range follows an edit made meanwhile; the answer to a buffer killed meanwhile dropped silently, to one out of its server with a message', async () => {
-  const f = fake({ codeActionProvider: true, initDelay: 600 });
+  const f = fake({ codeActionProvider: true, holdInitialize: true });
   const pr = project('starting', { 'a.fake': 'one two\n', 'b.fake': 'x\n' });
   await keys('ESC');
   const a = L.call('find-file', [pr['a.fake']]) as Buf;
@@ -556,25 +563,29 @@ test('asked while the server starts: the range follows an edit made meanwhile; t
   mx('eglot-code-actions');
   await until(() => E.running > 0, 'the command waiting');
   a.pt = 0; Ed.insertText(a, 'zero ');
+  await until(() => f.of('initialize').length === 1, 'the initialize request');
+  f.release();
   await done();
   assert.equal(E.echo, 'No code actions here');
   assert.deepEqual(f.of('textDocument/codeAction')[0].range, range(0, 9, 0, 9), 'point as it was, moved on by the edit before it');
   /* killed while the server works: nothing said, nothing shown */
   const b = await open(pr['b.fake']);
-  f.answer({ 'textDocument/codeAction': { delay: 400, result: [{ title: 'Fix', edit: changes(pr['b.fake'], edit(0, 0, 0, 0, 'y')) }] } });
+  f.answer({ 'textDocument/codeAction': { hold: true, result: [{ title: 'Fix', edit: changes(pr['b.fake'], edit(0, 0, 0, 0, 'y')) }] } });
   mx('eglot-code-actions');
   await until(() => f.of('textDocument/codeAction').length === 2, 'the request');
   b.modified = false; L.call('kill-buffer', [b]);
+  f.release();
   await done();
   assert.equal(E.mini, null);
   assert.ok(!/Code actions dropped|Fix/.test(E.echo), E.echo);
   assert.ok(!fileBuffers().includes(pr['b.fake']));
   /* eglot-mode turned off while the server works */
   Ed.setWindowBuffer(a);
-  f.answer({ 'textDocument/codeAction': { delay: 400, result: [{ title: 'Fix', edit: changes(pr['a.fake'], edit(0, 0, 0, 0, 'y')) }] } });
+  f.answer({ 'textDocument/codeAction': { hold: true, result: [{ title: 'Fix', edit: changes(pr['a.fake'], edit(0, 0, 0, 0, 'y')) }] } });
   mx('eglot-code-actions');
   await until(() => f.of('textDocument/codeAction').length === 3, 'the request');
   L.call('eglot-mode', [0]);
+  f.release();
   await done();
   assert.match(E.echo, /^Code actions dropped: .*a\.fake left its language server$/);
   assert.equal(E.mini, null);

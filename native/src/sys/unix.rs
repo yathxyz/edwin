@@ -1067,20 +1067,25 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let id = sock_open(path.as_os_str(), None).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
-        let line = "x".repeat(1 << 16);
-        // 4 MB, far more than the socket buffer holds, while the peer reads nothing.
-        let t0 = std::time::Instant::now();
-        for _ in 0..64 {
-            assert!(sock_send(id, &line));
-        }
-        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
-        // The peer starts reading: the loop writes the rest as the socket takes it, whole lines in order.
+        let (allow_read, ready) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
+            // Keep the peer idle until the entire send has returned. Closing it on timeout
+            // also releases a regressed blocking writer rather than hanging the test.
+            ready.recv_timeout(std::time::Duration::from_secs(10)).expect("send blocked behind an idle peer");
             let mut v = Vec::new();
             peer.read_to_end(&mut v).unwrap();
             v
         });
+        let line = "x".repeat(1 << 16);
+        // 4 MB, far more than the socket buffer holds, while the peer reads nothing.
+        for _ in 0..64 {
+            assert!(sock_send(id, &line), "send failed before the peer started reading");
+        }
+        assert!(ST.with(|st| !st.borrow().socks[&id].outq.is_empty()), "the peer never applied backpressure");
+        allow_read.send(()).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while ST.with(|st| !st.borrow().socks[&id].outq.is_empty()) {
+            assert!(std::time::Instant::now() < end, "queued output did not drain");
             wait(100);
         }
         sock_close(id);

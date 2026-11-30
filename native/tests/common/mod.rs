@@ -2,6 +2,19 @@
 
 use std::path::Path;
 
+/// CPU consumed by this still-running child, excluding time descheduled by other jobs.
+#[cfg(target_os = "linux")]
+pub fn cpu_time(pid: libc::pid_t) -> std::time::Duration {
+    let mut clock = 0;
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: both calls write to live output variables.
+    unsafe {
+        assert_eq!(libc::clock_getcpuclockid(pid, &mut clock), 0);
+        assert_eq!(libc::clock_gettime(clock, &mut time), 0);
+    }
+    std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
 /// edwinclient for a test: a link of that name in DIR to the binary under test, as the package installs it.
 pub fn client(dir: &Path) -> String {
     let link = dir.join("edwinclient");

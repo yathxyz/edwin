@@ -12,6 +12,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
+import { afterReplay } from './vc-test-helpers.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -494,6 +495,6 @@ test('refused: a name that is not UTF-8, under the image\'s replay', async () =>
   const ps: Promise<unknown>[] = [];
   Ed.proc.replay(() => { for (const c of ['git-status-stage', 'git-status-unstage', 'git-status-discard']) ps.push(ed.L.call(c, [])); });
   for (const p of ps) { let e: unknown = null; try { await p; } catch (x) { e = x; } assert.match(String(Ed.errorText(e)), /while the image replays/); }
-  await new Promise(r => setTimeout(r, 5));
+  await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, m, 'no child started');
 });

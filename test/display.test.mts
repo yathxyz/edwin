@@ -697,12 +697,12 @@ test('one theme setting reaches every frame: the terminal\'s, the window\'s and 
   D.setTheme(frame, null);
 });
 
-test('a jump pulses its line in the terminal\'s and the window\'s frames, then the pulse clears', async () => {
+test('a jump pulses its line in the terminal\'s and the window\'s frames, then the pulse clears', async t => {
   await show('d15.scm', 'scheme-mode', 'one\ntwo\n(define x "s")\nfour\n', 0);
   ev('(set! display-line-numbers #t)');
   let wm: Model | null = null;
   const win = Ed.makeFrame(null, { backend: { gui: true, theme: 'light', size: () => size, draw: (m: Model) => { wm = m; } } });
-  const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   try {
     for (const [f, last] of [[frame, () => model!], [win, () => wm!]] as const) {
       Ed.selectFrame(f);
@@ -722,7 +722,9 @@ test('a jump pulses its line in the terminal\'s and the window\'s frames, then t
       assert.equal(faceAt(m, 11, 2).fg, D.PALETTE[m.theme].fn, 'the defined name keeps its own colour');
       assert.notEqual(faceAt(m, 3, 1).bg, pulse, 'the other lines do not pulse');
       assert.notEqual(faceAt(m, 3, 3).bg, pulse);
-      await sleep(450);   // extras.ts clears it after 350 ms and redraws
+      t.mock.timers.tick(399);
+      assert.ok(E.pulse, 'the jump still pulses before the clear timer');
+      t.mock.timers.tick(1);
       const after = last();
       assert.notEqual(after, m, 'the clearing redrew the frame');
       assert.equal(E.pulse, null);
@@ -893,13 +895,17 @@ test('a cursor class containing row metadata cannot consume the start of the row
 });
 
 test('job activity reveals slowly, preserves buffer state and stops its clock', async t => {
-  const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-  const waitFor = async (ready: () => boolean) => {
-    const end = performance.now() + 2000;
-    while (!ready() && performance.now() < end) await sleep(15);
-    assert.ok(ready(), 'job redisplay arrived');
-  };
   const b = await show('job-activity.txt', 'fundamental-mode', 'ab\n', 0);
+  // Drain any redisplay already queued by show before counting draws from these jobs.
+  await new Promise<void>(resolve => host.nextFrame(resolve));
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const tick = (ms = 0) => {
+    now += ms;
+    t.mock.timers.tick(ms);
+    t.mock.timers.tick(0);   // the activity timer can itself queue redisplay
+  };
   const jobActivity = Ed.jobActivity, at = () => jobActivity.forWindow(frame, frame.sel);
   const modeline = () => model && row(model, model.windows[0].y + model.windows[0].h - 1);
   const originalRoot = L.get('project-root');
@@ -913,35 +919,39 @@ test('job activity reveals slowly, preserves buffer state and stops its clock', 
     jobActivity.setNativeReduced(false);
   });
   const base = draw().cursor!;
-  await sleep(30);
   const idle = selectedDraws;
   assert.equal(jobActivity.timerPending, false);
   assert.equal(await Ed.jobs.start({ name: 'quick', owner: b }, () => 42).promise, 42);
   assert.equal(jobActivity.timerPending, false);
-  await sleep(340);
+  tick(300);
   assert.equal(selectedDraws, idle, 'quick jobs neither flash nor redraw');
 
   ev("(define-spinner-frames! 'fixture \"xyz\")");
   ev("(set! job-spinner-style 'fixture)");
   const before = { text: b.text, ver: b.ver, modified: b.modified, undo: b.pendingUndo, mark: b.mark };
-  let context: { progress(value: { fraction: number }): void };
+  const started = Promise.withResolvers<{ progress(value: { fraction: number }): void }>();
   const job = Ed.jobs.start({ name: 'owned work', owner: b, foreground: true, placeholder: { buffer: b, position: () => b.rope.length } },
-    (ctx: typeof context) => { context = ctx; return held.promise; });
+    (ctx: Parameters<typeof started.resolve>[0]) => { started.resolve(ctx); return held.promise; });
+  const context = await started.promise;
   assert.equal(jobActivity.timerPending, true);
   assert.equal(at().global, null);
   assert.doesNotMatch(modeline()!, /Jobs/);
-  await waitFor(() => !!modeline()?.includes('Jobs '));
+  tick(299);
+  assert.doesNotMatch(modeline()!, /Jobs/);
+  tick(1);
+  assert.match(modeline()!, /Jobs /);
   const first = at().global.text;
   assert.match(first, /^[xyz]$/);
   const marked = () => row(model!, model!.windows[0].y + 1).charAt(0);
   assert.match(marked(), /^[xyz]$/, 'a trailing empty line can hold a placeholder off point');
   assert.equal(at().owner.text, first, 'the owner and the global indicator use the same clock');
-  await waitFor(() => at().global.text !== first);
+  tick(125);
+  assert.notEqual(at().global.text, first, 'the spinner advances');
   assert.deepEqual(model!.cursor, base, 'the terminal cursor is unchanged');
 
   L.set('project-root', '/edwin/project/');
   const project = Ed.jobs.start({ name: 'project work', owner: '/edwin/project', kind: 'network' }, () => held.promise);
-  await waitFor(() => !!modeline()?.match(/Jobs 2 [xyz]/));
+  tick(300);
   assert.match(modeline()!, /Jobs 2 [xyz]/);
   assert.match(at().owner.text, /^[xyz]\+1$/, 'the selected modeline counts matching project ownership');
   L.set('project-root', '/other/');
@@ -950,8 +960,9 @@ test('job activity reveals slowly, preserves buffer state and stops its clock', 
   assert.equal(at().global.count, 2, 'the unrelated project is still counted globally');
 
   ev('(set-animations! #f)');
-  context!.progress({ fraction: 0.6 });
-  await waitFor(() => !!modeline()?.includes('Jobs 2 [===--]'));
+  context.progress({ fraction: 0.6 });
+  tick(125);
+  assert.match(modeline()!, /Jobs 2 \[===--\]/);
   assert.equal(marked(), 'x', 'reduced animation keeps a text placeholder');
   assert.equal(jobActivity.timerPending, false);
   frame.backend.gui = true;
@@ -964,7 +975,8 @@ test('job activity reveals slowly, preserves buffer state and stops its clock', 
 
   held.resolve();
   await Promise.all([job.promise, project.promise]);
-  await waitFor(() => !modeline()?.includes('Jobs '));
+  tick();
+  assert.doesNotMatch(modeline()!, /Jobs /);
   assert.equal(marked(), ' ');
   assert.deepEqual(draw().cursor, base, 'settlement restores the native cursor colour');
   assert.deepEqual({ text: b.text, ver: b.ver, modified: b.modified, undo: b.pendingUndo, mark: b.mark }, before);

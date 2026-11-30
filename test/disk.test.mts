@@ -8,6 +8,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { readText, sha256 } from '../server/files.mts';
 import { readJournal } from '../server/journal.mts';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
@@ -18,13 +19,58 @@ const windows = process.platform === 'win32';
 const windowsDirectoryRename = windows && 'Node rename cannot replace the reserved destination directory on Windows';
 
 let dir: TestDir, child: EdwindChild;
-before(async () => { dir = makeDir(); child = await startEdwind(dir); });
+before(async () => {
+  dir = makeDir();
+  const preload = path.join(dir.root, 'disk-stages.mjs');
+  fs.writeFileSync(preload, `
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import { Watcher } from ${JSON.stringify(new URL('../server/watch.mts', import.meta.url).href)};
+    const check = Watcher.prototype.check;
+    Watcher.prototype.check = function (sb) {
+      const id = sb.id;
+      let stat;
+      if (id === '~/own.md' || id === '~/mv-b.md') stat = fs.statSync(sb.file);
+      check.call(this, sb);
+      if (stat) void sb.drainFileOps().then(() => {
+        for (const c of sb.clients) c.send({ t: 'msg', level: 'info', text: 'checked ' + id + ' ' + stat.ino });
+      });
+    };
+    const rename = fs.renameSync;
+    fs.renameSync = function (from, to) {
+      if (path.basename(to) === 'atomic.md') {
+        const stage = { old: fs.readFileSync(to, 'utf8'), stagedBytes: fs.statSync(from).size };
+        fs.writeSync(2, 'atomic stage ' + JSON.stringify(stage) + '\\n');
+      }
+      // Place an external replacement immediately before the actual rename, before
+      // the watcher can consume the source event in a separate event-loop turn.
+      if (path.basename(from) === 'ext-a.md' && path.basename(to) === 'ext-b.md') {
+        const tmp = from + '.ext'; fs.writeFileSync(tmp, 'two\\n'); rename(tmp, from);
+      }
+      return rename(from, to);
+    };
+  `);
+  child = await startEdwind(dir, { env: { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` } });
+});
 after(async () => { await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); });
 
 const client = async () => { const c = new EditClient(dir.cfg.socket); await c.connect(); assert.equal((await c.hello()).t, 'welcome'); return c; };
 /* A file under the test home: {p: its path, id: its canonical buffer id (R6.1), which every message carries}. */
 const file = (name: string, text: string) => { const p = path.join(dir.dirs.home, name); fs.writeFileSync(p, text); return { p, id: '~/' + name }; };
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const checked = (c: EditClient, id: string, file: string) => {
+  const text = `checked ${id} ${fs.statSync(file).ino}`;
+  return c.next(m => m.t === 'msg' && m.text === text);
+};
+async function atomicStage() {
+  const result = () => child.logs.match(/^atomic stage (.+)$/m)?.[1];
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const stage = result();
+    if (stage) return JSON.parse(stage);
+    assert.ok(Date.now() < deadline, 'the save never reached the atomic replacement');
+    await new Promise(r => setTimeout(r, 10));
+  }
+}
 /* Write FILE from outside edwind: a different inode and mtime, as an editor or git would. */
 const externalWrite = (p: string, text: string) => { const tmp = p + '.ext'; fs.writeFileSync(tmp, text); fs.renameSync(tmp, p); };
 
@@ -290,10 +336,11 @@ test('R8.15 edwind\'s own saves never read back as disk changes; an identical ex
   const a = await client();
   await a.open(id);
   await a.edit(id, 0, [[0, '', 'all ']]);
-  await a.request({ t: 'save', buf: id });
+  assert.equal((await a.request({ t: 'save', buf: id })).value.saved, true);
+  await checked(a, id, p);
   // An external rewrite with the same content: a new inode and mtime, the same hash.
   externalWrite(p, 'all mine\n');
-  await sleep(600);
+  await checked(a, id, p);
   assert.equal(a.queue.filter(m => m.t === 'edits').length, 0, 'no disk batch');
   assert.equal(a.queue.filter(m => m.t === 'meta' && m.diskChanged).length, 0);
   const now = await a.open(id); assert.equal(now.ver, 1); assert.equal(now.meta!.modified, false);
@@ -307,21 +354,14 @@ test('R8.7 a save replaces an existing file atomically and preserves Unix mode b
   await a.open(id);
   const big = 'x'.repeat(3 * 1024 * 1024) + '\n';
   await a.edit(id, 0, [[0, '', big]]);
-  let partial = false, stop = false;
-  // On Windows even short-lived open handles may deny a replacement. That case is tested separately below.
-  const reader = windows ? null : (async () => {
-    while (!stop) {
-      const s = fs.readFileSync(p, 'utf8');
-      if (s !== 'short\n' && s !== big + 'short\n') partial = true;
-      await sleep(0);
-    }
-  })();
   try {
     assert.equal((await a.request({ t: 'save', buf: id })).value?.saved, true);
+    // At replacement the visited path still holds the old bytes, with the full
+    // new file staged alongside it. No sampling race with a concurrent reader.
+    assert.deepEqual(await atomicStage(), { old: 'short\n', stagedBytes: Buffer.byteLength(big + 'short\n') });
     assert.equal(fs.readFileSync(p, 'utf8'), big + 'short\n');
     if (!windows) assert.equal(fs.statSync(p).mode & 0o777, 0o640);
-  } finally { stop = true; await reader; a.close(); }
-  assert.equal(partial, false);
+  } finally { a.close(); }
 });
 
 test('R8.7 a reader holding the old target either sees the old file or blocks replacement without data loss', async () => {
@@ -371,15 +411,15 @@ test('R6.1 rename-file: the buffer takes the new id, attached clients get moved 
   // An edit still addressed to the old id (sent before the client read moved) lands on the moved buffer.
   const ack = await a.edit(id, 1, [[0, '', '1 ']]);
   assert.equal(ack.t, 'ack'); assert.equal(ack.buf, '~/mv-b.md'); assert.equal(ack.ver, 2);
-  const now = await b.open('~/mv-b.md');
-  assert.equal(now.text, '1 unsaved alpha\n'); assert.equal(now.ver, 2); assert.equal(now.meta!.file, dst);
-  // Past the watcher's debounce: no deletion and no disk batch for edwind's own rename (R8.15).
-  await sleep(600);
-  assert.equal(now.meta!.diskChanged, null);
+  // The watcher's check at the destination follows the rename (R8.15).
+  await Promise.all([checked(a, '~/mv-b.md', dst), checked(b, '~/mv-b.md', dst)]);
   for (const c of [a, b]) {
     assert.equal(c.queue.filter(m => m.t === 'meta' && m.diskChanged).length, 0, 'no diskChanged meta');
     assert.equal(c.queue.filter(m => m.t === 'edits' && m.by && m.by.kind === 'disk').length, 0, 'no disk batch');
   }
+  const now = await b.open('~/mv-b.md');
+  assert.equal(now.text, '1 unsaved alpha\n'); assert.equal(now.ver, 2); assert.equal(now.meta!.file, dst);
+  assert.equal(now.meta!.diskChanged, null);
   // A client opening the old id is sent on; a save writes the new path.
   const c = await client();
   assert.equal((await c.open(id)).moved, '~/mv-b.md');
@@ -418,7 +458,7 @@ test('R6.1 rename-file of a directory: buffers under it follow, ids of files not
   fs.writeFileSync(path.join(sub, 'two.md'), '# Two\n');
   const a = await client();
   const ids = async () => (await a.call('notes-nodes', [{ limit: 20000 }])).value.nodes.map((n: Msg) => n.id).filter((x: string) => /^(proj|archive)\/[^#]*$/.test(x)).sort();
-  for (let i = 0; i < 100 && (await ids()).length < 2; i++) await sleep(50);
+  assert.equal((await a.call('notes-rebuild')).t, 'result');
   assert.deepEqual(await ids(), ['proj/one.md', 'proj/two.md']);
   await a.open('proj/one.md');
   const r = await rename(a, 'proj', 'archive');
@@ -427,8 +467,13 @@ test('R6.1 rename-file of a directory: buffers under it follow, ids of files not
   assert.equal((await a.open('archive/one.md')).text, '# One\n\n[[two]]\n');
   // two.md was never loaded: its old id is sent on by the directory's record.
   assert.equal((await a.open('proj/two.md')).moved, 'archive/two.md');
-  for (let i = 0; i < 100 && (await ids()).join() !== 'archive/one.md,archive/two.md'; i++) await sleep(50);
-  assert.deepEqual(await ids(), ['archive/one.md', 'archive/two.md']);
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const nodes = await ids();
+    if (nodes.join() === 'archive/one.md,archive/two.md') break;
+    assert.ok(Date.now() < deadline, `moved notes did not reach the index: ${nodes}`);
+    await a.next(m => m.t === 'notes', Math.max(1, deadline - Date.now()));
+  }
   a.close();
 });
 
@@ -453,12 +498,10 @@ test('R6.1 a directory\'s moved record sends on only files that went with it: a 
 });
 
 test('R6.1 a write that lands just before a rename is not lost: the buffer still sees the file changed', async () => {
-  const { p, id } = file('ext-a.md', 'one\n');
+  const { id } = file('ext-a.md', 'one\n');
   const a = await client();
   await a.open(id);
-  await sleep(200);
-  externalWrite(p, 'two\n');
-  const r = await rename(a, id, '~/ext-b.md');   // before the watcher's 50 ms debounce
+  const r = await rename(a, id, '~/ext-b.md'); // the preload writes at the rename syscall boundary
   assert.equal(r.t, 'result', JSON.stringify(r));
   await a.next(m => m.t === 'moved');
   const ed = await a.next(m => m.t === 'edits' && m.buf === '~/ext-b.md', 3000);
@@ -477,9 +520,9 @@ test('R6.1 an old id after a rename: server-edit waits on the moved buffer; with
   // wb edit --wait with the old path waits for done on the buffer where the file is now.
   const rid = b.newRid();
   b.send({ t: 'call', rid, cmd: 'server-edit', args: [id], ctx: { wait: true } });
-  await sleep(300);
+  assert.equal((await b.call('buffer-list')).t, 'result'); // dispatch after the waiting call on the same connection
   assert.equal(b.queue.some(m => m.rid === rid), false, 'server-edit --wait returned before done');
-  await a.call('server-edit-done', ['~/se-b.md']);
+  assert.deepEqual((await a.call('server-edit-done', ['~/se-b.md'])).value, { buf: '~/se-b.md', exit: 0 });
   assert.deepEqual((await b.next(m => m.rid === rid)).value, { buf: '~/se-b.md', exit: 0 });
   assert.equal(fs.readFileSync(path.join(dir.dirs.home, 'se-b.md'), 'utf8'), 'UNSAVED alpha\n');
   a.seqs.set('~/se-b.md', a.seqs.get(id)!);   // the same buffer: its seqs go on

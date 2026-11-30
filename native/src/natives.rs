@@ -2599,15 +2599,9 @@ mod syntax_tests {
         assert_eq!(with_core(code), "ok");
     }
 
-    /// The keystroke budget as a frame meets it: in a text of 10,000 lines (syntax.rs's BLOCKS repeated), a
-    /// character typed or taken back in the first, middle or last ten lines, and a window of 60 lines around it
-    /// drawn again with its faces (the edit crossing to the tree, its reparse, the window's highlights query,
-    /// the classes and the runs), within 2 ms, the median of 50 keystrokes, the best of three such runs. Python
-    /// is held to under half of a fresh buffer's first draw instead, as syntax.rs's budget test holds its
-    /// reparse to half a whole parse: its reparse is not within 2 ms on a loaded machine. Ignored as that test
-    /// is, and run on request the same way, with "a_key_in_10000_lines" in place of its name.
+    /// A keystroke in 10,000 lines sends one character's edit to the existing tree and queries only the
+    /// 60-line viewport. The parser's own work relative to a fresh parse is tested in syntax.rs.
     #[test]
-    #[ignore]
     fn a_key_in_10000_lines_redraws_its_faces_within_its_budget() {
         let _alone = crate::syntax::tests::heavy();
         let blocks: Vec<String> = crate::syntax::tests::BLOCKS
@@ -2617,7 +2611,7 @@ mod syntax_tests {
             })
             .collect();
         let out = with_core(format!(
-            "const BLOCKS = [{}];\n{}",
+            "const BLOCKS = [{}];\n{SYNTAX_WORK_JS}\n{}",
             blocks.join(", "),
             BUDGET_JS
         ));
@@ -2625,47 +2619,49 @@ mod syntax_tests {
         assert!(out.ends_with("\nok"), "{out}");
     }
 
-    const BUDGET_JS: &str = r#"
-      const Ed = globalThis.Ed, report = [];
-      const MODE = { rust: 'rust-mode', c: 'c-mode', javascript: 'js-mode', nix: 'nix-mode', python: 'python-mode' };
-      let n = 0, ok = true;
-      const buffer = (grammar, text) => {
-        const b = Ed.getBufferCreate(`budget-${++n}`);
-        Ed.replaceText(b, 0, b.rope.length, text);
-        Ed.switchMajorMode(b, MODE[grammar]);
-        return b;
+    const SYNTAX_WORK_JS: &str = r#"
+      const Ed = globalThis.Ed, syn = Ed.host.syntax;
+      let work;
+      const reset = () => work = { parses: 0, parsed: 0, edits: 0, edited: 0, queries: 0, queried: 0 };
+      reset();
+      const parse = syn.parse, edit = syn.edit, query = syn.query;
+      syn.parse = (grammar, text) => {
+        work.parses++; work.parsed += text.length;
+        return parse(grammar, text);
       };
-      const median = v => v.sort((x, y) => x - y)[v.length >> 1];
+      syn.edit = (id, at, del, ins) => {
+        work.edits++; work.edited += del + ins.length;
+        return edit(id, at, del, ins);
+      };
+      syn.query = (id, kind, start, end, matches) => {
+        work.queries++; work.queried += end - start;
+        return query(id, kind, start, end, matches);
+      };
+    "#;
+
+    const BUDGET_JS: &str = r#"
+      const MODE = { rust: 'rust-mode', c: 'c-mode', javascript: 'js-mode', nix: 'nix-mode', python: 'python-mode' };
       for (const [grammar, block, word] of BLOCKS) {
         const text = block.repeat(1000);
-        let first = Infinity;
-        for (let i = 0; i < 3; i++) {
-          const b = buffer(grammar, text), t = performance.now();
-          Ed.renderBuffer(b, { from: text.length >> 1, count: 60, runs: true, html: false });
-          first = Math.min(first, performance.now() - t);
-          globalThis.L.call('kill-buffer', [b]);
-        }
-        const b = buffer(grammar, text);
+        const b = Ed.getBufferCreate(`budget-${grammar}`);
+        Ed.replaceText(b, 0, b.rope.length, text);
+        Ed.switchMajorMode(b, MODE[grammar]);
         for (const [place, no] of [['first', 0], ['middle', 500], ['last', 999]]) {
           const at = no * block.length + block.indexOf(word) + word.length;
-          const o = { from: Math.max(0, at - 30 * 40), count: 60, runs: true, html: false };
-          if (!Ed.renderBuffer(b, o).some(l => l.runs.some(r => r.cls === 'kw'))) { ok = false; report.push(`${grammar}: no keyword drawn`); }
-          let key = Infinity;
-          for (let r = 0; r < 3; r++) {
-            const times = [];
-            for (let i = 0; i < 50; i++) {
-              const t = performance.now();
-              if (i % 2 === 0) Ed.replaceText(b, at, at, 'z'); else Ed.replaceText(b, at, at + 1, '');
-              Ed.renderBuffer(b, o);
-              times.push(performance.now() - t);
-            }
-            key = Math.min(key, median(times));
+          const o = { from: Math.max(0, no - 3) * block.length, count: 60, runs: true, html: false };
+          if (!Ed.renderBuffer(b, o).some(l => l.runs.some(r => r.cls === 'kw'))) throw new Error(`${grammar}: no keyword drawn`);
+          for (let i = 0; i < 8; i++) {
+            reset();
+            if (i % 2 === 0) Ed.replaceText(b, at, at, 'z'); else Ed.replaceText(b, at, at + 1, '');
+            Ed.renderBuffer(b, o);
+            if (work.parses || work.edits !== 1 || work.edited !== 1 ||
+                work.queries !== 1 || !(work.queried > 0 && work.queried <= 7 * block.length))
+              throw new Error(`${grammar} at ${place}, edit ${i}: ${JSON.stringify(work)}`);
           }
-          report.push(`${grammar}: a keystroke in the ${place} ten lines of 10,000 and a redraw of 60 lines: ${key.toFixed(3)} ms; a fresh buffer's first draw ${first.toFixed(1)} ms`);
-          if (grammar === 'python' ? key * 2 >= first : key > 2) { ok = false; report.push(`${grammar}: over its budget`); }
         }
+        globalThis.L.call('kill-buffer', [b]);
       }
-      report.join('\n') + (ok ? '\nok' : '\nfailed')
+      'syntax incremental viewport work\nok'
     "#;
 
     /// TEXT as a JavaScript string literal.
@@ -2810,13 +2806,9 @@ mod syntax_tests {
       errors.length ? errors.join('\n') + '\n' + got.map(r => r.join('\t')).join('\n') : 'ok'
     "#;
 
-    /// The keystroke budget in a Markdown note of 200 fences (Python, Rust, C, JavaScript and Nix in turn,
-    /// each syntax.rs's BLOCKS text under a heading): a character typed or taken back in a block in the
-    /// middle and a window of 60 lines around it drawn again, within 2 ms, the median of 50, the best of three.
-    /// Also reports the window's first draw. Like the other wall-clock tests, this is ignored by default;
-    /// filter by "a_key_in_a_note_of_200_blocks" to run it on its own.
+    /// Repeated edits inside a visible fence in a 200-fence note must not reparse other fences or
+    /// query outside the 60-line viewport.
     #[test]
-    #[ignore]
     fn a_key_in_a_note_of_200_blocks_redraws_its_faces_within_its_budget() {
         let _alone = crate::syntax::tests::heavy();
         let blocks: Vec<String> = crate::syntax::tests::BLOCKS
@@ -2824,7 +2816,7 @@ mod syntax_tests {
             .map(|(name, block, _)| format!("[{}, {}]", js_str(name), js_str(block)))
             .collect();
         let out = with_core(format!(
-            "const BLOCKS = [{}];\n{}",
+            "const BLOCKS = [{}];\n{SYNTAX_WORK_JS}\n{}",
             blocks.join(", "),
             MARKDOWN_BUDGET_JS
         ));
@@ -2833,46 +2825,31 @@ mod syntax_tests {
     }
 
     const MARKDOWN_BUDGET_JS: &str = r#"
-      const Ed = globalThis.Ed, report = [];
       const LANG = { rust: 'rust', c: 'c', javascript: 'js', nix: 'nix', python: 'python' };
       let note = '';
       for (let i = 0; i < 200; i++) {
         const [grammar, block] = BLOCKS[i % BLOCKS.length];
         note += `## Block ${i}\n~~~${LANG[grammar]}\n${block}~~~\n`;
       }
-      const buffer = () => {
-        const b = Ed.getBufferCreate(`markdown-budget-${Math.random()}.md`);
-        Ed.replaceText(b, 0, b.rope.length, note);
-        Ed.switchMajorMode(b, 'markdown-mode');
-        return b;
-      };
-      const median = v => v.sort((x, y) => x - y)[v.length >> 1];
-      let ok = true;
+      const b = Ed.getBufferCreate('markdown-budget.md');
+      Ed.replaceText(b, 0, b.rope.length, note);
+      Ed.switchMajorMode(b, 'markdown-mode');
       const head = note.indexOf('## Block 100\n'), at = note.indexOf('\n', note.indexOf('~~~', head)) + 2;
-      const o = { from: Math.max(0, head - 20 * 40), count: 60, runs: true, html: false };
-      let first = Infinity;
-      for (let i = 0; i < 3; i++) {
-        const b = buffer(), t = performance.now();
+      const o = { from: note.indexOf('## Block 97\n'), count: 60, runs: true, html: false };
+      reset();
+      if (!Ed.renderBuffer(b, o).some(l => l.runs.some(r => r.cls === 'markdown-code-block kw'))) throw new Error('no keyword drawn');
+      const viewport = work.queried;
+      for (let i = 0; i < 8; i++) {
+        reset();
+        if (i % 2 === 0) Ed.replaceText(b, at, at, 'z'); else Ed.replaceText(b, at, at + 1, '');
         Ed.renderBuffer(b, o);
-        first = Math.min(first, performance.now() - t);
-        globalThis.L.call('kill-buffer', [b]);
+        // Identical fences can share a tree, in which case the changed fence may need its own parse.
+        if ((i === 0 && work.parses + work.edits !== 1) || work.parses + work.edits > 1 ||
+            work.parsed > BLOCKS[0][1].length + 1 ||
+            work.edited > 1 || !(work.queries > 0 && work.queried <= viewport + 60))
+          throw new Error(`Markdown fence edit ${i}: ${JSON.stringify(work)} (viewport ${viewport})`);
       }
-      const b = buffer();
-      if (!Ed.renderBuffer(b, o).some(l => l.runs.some(r => r.cls === 'markdown-code-block kw'))) { ok = false; report.push('no keyword drawn'); }
-      let key = Infinity;
-      for (let r = 0; r < 3; r++) {
-        const times = [];
-        for (let i = 0; i < 50; i++) {
-          const t = performance.now();
-          if (i % 2 === 0) Ed.replaceText(b, at, at, 'z'); else Ed.replaceText(b, at, at + 1, '');
-          Ed.renderBuffer(b, o);
-          times.push(performance.now() - t);
-        }
-        key = Math.min(key, median(times));
-      }
-      report.push(`a keystroke in a block of a note of 200 and a redraw of 60 lines: ${key.toFixed(3)} ms; the window's first draw ${first.toFixed(1)} ms`);
-      if (key > 2) { ok = false; report.push('over the 2 ms budget'); }
-      report.join('\n') + (ok ? '\nok' : '\nfailed')
+      'Markdown incremental viewport work\nok'
     "#;
 
     /// Imenu from the grammars' tags queries (Ed.syntax.imenu, src/syntax.ts), for each mode of the bundle

@@ -12,6 +12,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
+import { afterReplay } from './vc-test-helpers.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -390,7 +391,7 @@ test('refused: a file never committed and a repository with no commit (said in t
   const ps: Promise<unknown>[] = [];
   Ed.proc.replay(() => { try { ps.push(Promise.resolve(L('git-timemachine'))); } catch (e) { ps.push(Promise.reject(e)); } });
   assert.match(String(await errorOf(ps[0])), /while the image replays/);
-  await new Promise(r => setTimeout(r, 5));
+  await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, n, 'no child started');
   assert.equal(E.current.file, G);
 });

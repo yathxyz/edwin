@@ -12,16 +12,19 @@ import type { FakeProc } from './fake-proc.mts';
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-lsp-direnv-')));
 /* The stand-in direnv: `export json` only (anything else exits 2). The nearest .envrc from its directory up
-   decides: none prints nothing; else, after the milliseconds a .envrc.slow beside it holds, its directory's bin
-   first on PATH and the .envrc's text as LSP_FROM_DIRENV. */
+   decides: none prints nothing; else its directory's bin first on PATH and the .envrc's text as
+   LSP_FROM_DIRENV. A .hold file beside the .envrc keeps the reply back until the test removes it. */
 const FAKE_DIRENV = `#!${process.execPath}
 const fs = require('fs'), path = require('path');
 if (process.argv.slice(2).join(' ') !== 'export json') { process.stderr.write('fake direnv: only export json\\n'); process.exit(2); }
 let d = process.cwd(), rc = null;
 for (;;) { if (fs.existsSync(path.join(d, '.envrc'))) { rc = path.join(d, '.envrc'); break; } const up = path.dirname(d); if (up === d) break; d = up; }
 if (!rc) process.exit(0);
-const slow = fs.existsSync(rc + '.slow') ? Number(fs.readFileSync(rc + '.slow', 'utf8')) : 0;
-setTimeout(() => { process.stdout.write(JSON.stringify({ PATH: path.join(d, 'bin') + ':' + process.env.PATH, LSP_FROM_DIRENV: fs.readFileSync(rc, 'utf8').trim() })); process.exit(0); }, slow);
+const finish = () => { fs.writeSync(1, JSON.stringify({ PATH: path.join(d, 'bin') + ':' + process.env.PATH, LSP_FROM_DIRENV: fs.readFileSync(rc, 'utf8').trim() })); process.exit(0); };
+const hold = rc + '.hold';
+if (!fs.existsSync(hold)) finish();
+const wake = fs.watch(d, () => { if (!fs.existsSync(hold)) { wake.close(); finish(); } });
+if (!fs.existsSync(hold)) { wake.close(); finish(); }
 `;
 const fakeBin = path.join(tmp, 'fake-bin');
 fs.mkdirSync(fakeBin);
@@ -102,6 +105,8 @@ const until = async (cond: () => unknown, what: string, ms = 8000) => { const en
 const isErr = (kind: string) => (e: unknown) => L.S.conditionIs(e, kind);
 const direnvCalls = () => proc.calls.filter(c => c.argv[0] === 'direnv');
 const serverCalls = () => proc.calls.filter(c => c.argv[0] === SERVER_NAME);
+const holdReply = (envrc: string) => fs.writeFileSync(envrc + '.hold', '');
+const releaseReply = (envrc: string) => fs.rmSync(envrc + '.hold', { force: true });
 const on = (b: unknown) => L.truthy(Ed.localValue(b, 'eglot-enabled'));
 
 /* A project NAME (a .git) holding sub/a.fake, with an .envrc of ENVRC (none when null) and the server in its bin/;
@@ -222,10 +227,11 @@ test('each start asks again: a start again after a crash and eglot-reconnect aft
   assert.ok(p.log().includes('env three, longer still'));
 });
 
-test('a visit does not wait for a slow direnv: eglot-mode on at once, one session for the root, the server once direnv answers; C-g stops neither', async () => {
+test('a visit does not wait for a slow direnv: eglot-mode on at once, one session for the root, the server once direnv answers; C-g stops neither', { timeout: 30_000 }, async t => {
   const p = project('slow', 'slow');
   await approve(p.root);
-  fs.writeFileSync(p.envrc + '.slow', '600');
+  holdReply(p.envrc);
+  t.after(() => releaseReply(p.envrc));
   const m = serverCalls().length, n = direnvCalls().length;
   Ed.setWindowBuffer(p.b);
   L.call('lsp--ensure', []);
@@ -240,59 +246,69 @@ test('a visit does not wait for a slow direnv: eglot-mode on at once, one sessio
   await run('eglot-mode', b2);
   assert.equal(Ed.lsp.sessionOf(b2), s);
   /* C-g while direnv runs, no command waiting on it: direnv goes on (the key is not taken for it) */
-  await sleep(100);
+  await until(() => direnvCalls().length > n, 'the held direnv started');
   const direnv = direnvCalls().slice(n);
   assert.equal(direnv.length, 1, 'one direnv for both');
   assert.ok(proc.running().includes(direnv[0].id), 'direnv still runs');
+  const kill = t.mock.method(proc, 'kill');
   Ed.feedKey('C-g');
-  await sleep(50);
+  await Ed.whenIdle();
+  assert.ok(!kill.mock.calls.some(({ arguments: [id] }) => id === direnv[0].id), 'C-g did not signal direnv');
   assert.ok(proc.running().includes(direnv[0].id), 'C-g did not stop direnv');
+  releaseReply(p.envrc);
   await Ed.lsp.ready(s);
   assert.equal(serverCalls().length, m + 1, 'one server');
   assert.equal(serverCalls()[m].opts.env!.LSP_FROM_DIRENV, 'slow');
   assert.equal(on(p.b), true); assert.equal(on(b2), true);
 });
 
-test('M-x eglot waits for direnv, and C-g quits that wait while the start goes on', async () => {
+test('M-x eglot waits for direnv, and C-g quits that wait while the start goes on', { timeout: 30_000 }, async t => {
   const p = project('quit', 'quit');
   await approve(p.root);
-  fs.writeFileSync(p.envrc + '.slow', '600');
-  const m = serverCalls().length;
+  holdReply(p.envrc);
+  t.after(() => releaseReply(p.envrc));
+  const m = serverCalls().length, n = direnvCalls().length;
   Ed.setWindowBuffer(p.b);
   const waited = L.call('eglot', []);
   waited.catch(() => {});
-  await sleep(100);
+  await until(() => direnvCalls().length > n, 'the held direnv started');
   Ed.feedKey('C-g');
   await assert.rejects(waited, isErr('quit'), 'the command quits');
   const s = Ed.lsp.sessionOf(p.b);
-  assert.equal(s.state, 'starting');
+  assert.equal(s?.state, 'starting', 'quitting the wait did not shut down the launch');
+  releaseReply(p.envrc);
   await Ed.lsp.ready(s);
   assert.equal(serverCalls().length, m + 1, 'the server started once direnv answered');
 });
 
-test('shut down, or reconnected, while direnv runs: no server from that start', async () => {
+test('shut down, or reconnected, while direnv runs: no server from that start', { timeout: 30_000 }, async test => {
   const p = project('down', 'down');
   await approve(p.root);
-  fs.writeFileSync(p.envrc + '.slow', '300');
-  const m = serverCalls().length;
+  holdReply(p.envrc);
+  test.after(() => releaseReply(p.envrc));
+  const m = serverCalls().length, n = direnvCalls().length;
   Ed.setWindowBuffer(p.b);
   L.call('lsp--ensure', []);
   const s = Ed.lsp.sessionOf(p.b);
   assert.equal(s.state, 'starting');
+  await until(() => direnvCalls().length > n, 'the held direnv started');
   run('eglot-shutdown', p.b);
   assert.equal(on(p.b), false);
-  await until(() => direnvCalls().every(c => !proc.running().includes(c.id)), 'direnv done');
-  await sleep(50);
+  releaseReply(p.envrc);
+  await s.launching;
   assert.equal(serverCalls().length, m, 'no server started for a session shut down');
   assert.equal(s.state, 'stopped');
   assert.deepEqual(Ed.lsp.sessions(), []);
   /* a reconnect while the first start's direnv runs: one server, the reconnected session's */
+  holdReply(p.envrc);
   fs.writeFileSync(p.envrc, 'down, again\n');
   L.call('lsp--ensure', []);
   const t = Ed.lsp.sessionOf(p.b);
+  await until(() => direnvCalls().length > n + 1, 'the next held direnv started');
   const fresh = await Ed.lsp.reconnect(t);
+  releaseReply(p.envrc);
+  await t.launching;
   await Ed.lsp.ready(fresh);
-  await sleep(50);
   assert.equal(serverCalls().length, m + 1, 'only the reconnected session started a server');
   assert.equal(t.state, 'stopped');
   assert.equal(proc.running().filter(id => serverCalls().some(c => c.id === id)).length, 1);

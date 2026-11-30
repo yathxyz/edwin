@@ -1,7 +1,7 @@
 // git's log and revision buffers (src/vc-git.ts: l l, + and RET) in the headless runtime, with real git from PATH
 // through Ed.proc over fake-proc.mts's host.proc, in throwaway repositories under a throwaway HOME; host.files is
-// node:fs, as host-native.ts has it. A 1,000-commit fixture is paged through while a probe measures how long the
-// event loop is held; the commits shown are compared with `git log`'s.
+// node:fs, as host-native.ts has it. A 1,000-commit fixture is paged through with bounded Git reads and drawing
+// work; the commits shown are compared with `git log`'s.
 // One Edwin per process, so the cases run in order.
 // Run: node --test test/vc-log.test.mts
 import assert from 'node:assert/strict';
@@ -12,6 +12,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
+import { afterReplay } from './vc-test-helpers.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -75,12 +76,6 @@ const readingLine = () => /^\(reading/.test(lines().filter(l => l).at(-1) || '')
 const settled = () => until(() => !readingLine() && !proc.running().length, 'the log page');
 /* The short hashes of the log buffer's commit lines. */
 const logHashes = () => lines().slice(1).filter(l => /^[0-9a-f]{7,} /.test(l)).map(l => l.slice(0, l.indexOf(' ')));
-/* The longest the event loop is held between two ticks of a 2 ms timer, from now until the probe is stopped. */
-const probe = () => {
-  let last = performance.now(), max = 0;
-  const t = setInterval(() => { const n = performance.now(); max = Math.max(max, n - last); last = n; }, 2);
-  return () => { clearInterval(t); const n = performance.now(); return Math.max(max, n - last); };
-};
 
 /* ---------- the fixture: 1,000 commits, by one fast-import stream ---------- */
 const big = mkdir('big');
@@ -99,7 +94,25 @@ git(big, 'init', '-q', '-b', 'main');
   git(big, 'branch', 'old', 'main~300');
 }
 const allHashes = (cwd: string, rev = 'HEAD') => git(cwd, 'log', '--format=%h', rev).split('\n').filter(l => l);
-const pageReads = () => proc.calls.filter(c => c.argv.includes('log') && c.argv.some(a => a.startsWith('--skip=')));
+const isPageRead = (argv: string[]) => argv.includes('log') && argv.some(a => a.startsWith('--skip='));
+const pageReads = () => proc.calls.filter(c => isPageRead(c.argv));
+
+/* The command must return before the Git result is delivered, independent of when Git finishes. */
+async function withPageReadHeld(signal: AbortSignal, key: () => Promise<void>) {
+  const { promise, resolve } = Promise.withResolvers<void>(), spawn = proc.spawn;
+  proc.spawn = (argv, opts, on) => spawn(argv, opts, isPageRead(argv) ? (kind, data) => {
+    if (kind === 'exit') void promise.then(() => on(kind, data));
+    else on(kind, data);
+  } : on);
+  const release = () => resolve();
+  signal.addEventListener('abort', release, { once: true });
+  try { await key(); }
+  finally {
+    proc.spawn = spawn;
+    signal.removeEventListener('abort', release);
+    resolve();
+  }
+}
 const PAGE = 256;
 
 test('l l opens the log at once and reads its first page in the background: 256 commits, then a line that says more come', async () => {
@@ -134,40 +147,35 @@ test('l l opens the log at once and reads its first page in the background: 256 
   assert.deepEqual(new Set(classes(b, 1)), new Set(['git-section']));
 });
 
-test('the 1,000-commit log pages to its end without holding the event loop: + and RET on the last line, each page in the background', async () => {
-  const b = E.current, all = allHashes(big);
-  const held: number[] = [], waited: number[] = [];
-  for (let page = 1; logHashes().length < 1000; page++) {
-    const stop = probe(), t = performance.now();
-    if (page % 2) await keys('+');
-    else { goTo(lines().filter(l => l).at(-1)!); await keys('RET'); }
-    waited.push(performance.now() - t);
-    /* the command has ended; the page is still being read */
-    assert.ok(readingLine(), `page ${page} is read in the background`);
-    assert.equal(lines().filter(l => l).at(-1), `(reading the next ${PAGE}…)`);
-    await settled();
-    held.push(stop());
-    assert.deepEqual(logHashes(), all.slice(0, Math.min(1000, (page + 1) * PAGE)), `page ${page}`);
-    assert.equal(E.current, b);
-  }
+test('the 1,000-commit log pages to its end: + and RET on the last line, each page in the background with bounded drawing work', { timeout: 30_000 }, async t => {
+  const b = E.current, all = allHashes(big), log = b.gitView.log, commits = log.commits;
+  let visits = 0;
+  log.commits = new Proxy(commits, {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && /^\d+$/.test(key)) visits++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  try {
+    for (let page = 1; logHashes().length < all.length; page++) {
+      const before = commits.length, after = Math.min(all.length, before + PAGE);
+      visits = 0;
+      await withPageReadHeld(t.signal, async () => {
+        if (page % 2) await keys('+');
+        else { goTo(lines().filter(l => l).at(-1)!); await keys('RET'); }
+        assert.equal(lines().filter(l => l).at(-1), `(reading the next ${PAGE}…)`, `page ${page} is read in the background`);
+      });
+      await settled();
+      assert.ok(visits <= before + after, `page ${page}: ${visits} commit visits; at most one pass for each of the loading and loaded views (${before} + ${after})`);
+      assert.deepEqual(logHashes(), all.slice(0, after), `page ${page}`);
+      assert.equal(E.current, b);
+    }
+  } finally { log.commits = commits; }
   assert.deepEqual(logHashes(), all, 'every commit once, in git log\'s order');
   assert.ok(!lines().some(l => l.startsWith('(more')), 'no more line at the end');
   await keys('+');
   assert.equal(lastMessage(), 'No more commits');
   assert.equal(pageReads().map(c => c.argv.find(a => a.startsWith('--skip='))).slice(-4).join(' '), '--skip=0 --skip=256 --skip=512 --skip=768');
-  /* the frame deadline is 2 s (docs/edwin-architecture: frame command deadline); the loop is held far less than
-     that, measured on ex44 at a few ms a page */
-  /* the frame deadline is 2 s (a frame's command deadline): wall-clock time, so the bound is the deadline itself,
-     not what was measured (a few ms a page on ex44), which a loaded build host could pass */
-  const most = Math.max(...held);
-  /* the lexer on a segment of the 1,000-line buffer, measured (per segment, not the whole buffer) */
-  const s = Ed.lineStartB(b, 500), e = Ed.lineStartB(b, 560);
-  const t = performance.now();
-  for (let k = 0; k < 50; k++) { b._glx = undefined; Ed.hooks.lexSeg(b, s, e, b.rope.slice(s, e)); }
-  const per = (performance.now() - t) / 50;
-  console.log(`log paging: event loop held at most ${held.map(x => x.toFixed(1)).join(', ')} ms a page; keys returned in ${waited.map(x => x.toFixed(1)).join(', ')} ms; the lexer ${per.toFixed(3)} ms on 60 lines`);
-  assert.ok(most < 2000, `the event loop held ${most.toFixed(1)} ms`);
-  assert.ok(Math.max(...waited) < 2000, 'each key returns within the frame deadline');
 });
 
 test('the pages come from the commit HEAD was when the log opened; g r reads it again from HEAD, as many commits as shown', async () => {
@@ -439,7 +447,7 @@ test('refused: outside a repository, a jj workspace, an unknown revision; under 
   const ps: Promise<unknown>[] = [];
   Ed.proc.replay(() => { for (const c of ['git-log', 'git-log-more', 'git-status-visit']) { try { ps.push(Promise.resolve(L(c))); } catch (e) { ps.push(Promise.reject(e)); } } });
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
-  await new Promise(r => setTimeout(r, 5));
+  await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, k, 'no child started');
   /* an unknown revision is refused */
   const shown: Promise<unknown>[] = [];

@@ -38,9 +38,21 @@ beforeEach(async () => {
   await until(() => proc.running().length === 0, 'no child left by the test before (a KILLed one reaped)', 5000);
 });
 
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
-const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await sleep(10); } };
+const realTimeout = setTimeout;
+const sleep = (ms: number) => new Promise(r => realTimeout(r, ms));
+const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = performance.now() + ms; for (;;) { const v = cond(); if (v) return v; if (performance.now() > end) throw new Error('timeout waiting for ' + what); await sleep(10); } };
+const turn = () => new Promise<void>(r => setImmediate(r));
 const isErr = (kind: string) => (e: unknown) => L.S.conditionIs(e, kind);
+async function advanceRestarts(clock: { tick(ms: number): void }, s: Edwin, delays: number[]) {
+  for (const delay of delays) {
+    await until(() => s.state === 'restarting' || s.state === 'failed', 'the current attempt ended');
+    assert.equal(s.state, 'restarting', 'another attempt is due');
+    clock.tick(delay - 1);
+    assert.equal(s.state, 'restarting', `not before ${delay} ms`);
+    clock.tick(1);
+    assert.equal(s.state, 'starting', `retry at ${delay} ms`);
+  }
+}
 
 /* The stand-in server: node SCRIPT LOG MODE. Each message it gets is logged as "PID METHOD" (initialize also with
    its params), and its error output says it started. MODE: normal; crash (exits 2 at once); crash-after-init
@@ -74,10 +86,10 @@ process.stdin.on('data', d => {
     } else if (m.method === 'initialized') {
       initialized = true;
       send({ jsonrpc: '2.0', id: 'c1', method: 'workspace/configuration', params: { items: [{ section: 'fake' }, { section: 'other' }] } });
-      if (mode === 'crash-after-init' || crashOnce) setTimeout(() => process.exit(3), 20);
       if (mode === 'garbage') process.stdout.write('Content-Length: x\\r\\n\\r\\n{}');
     } else if (m.method === 'shutdown') send({ jsonrpc: '2.0', id: m.id, result: null });
     else if (m.method === 'exit' && mode !== 'deaf') process.exit(0);
+    else if (m.id === 'c1' && (mode === 'crash-after-init' || crashOnce)) process.exit(3);
   }
 });
 process.stdin.on('end', () => { if (mode !== 'deaf' && mode !== 'mute') process.exit(1); });
@@ -168,7 +180,7 @@ test('eglot starts the server in the project, initializes it, and answers its qu
   assert.equal(E.current.readOnly, true);
 });
 
-test('shutdown: shutdown, then exit; the child ends with 0, and none is left', async () => {
+test('shutdown: shutdown, then exit; the child ends with 0, and none is left', async t => {
   const f = fake('normal');
   const [a] = project('down');
   run('eglot', a);
@@ -192,14 +204,36 @@ test('shutdown: shutdown, then exit; the child ends with 0, and none is left', a
   const [b] = project('down2'), [c] = project('down3');
   run('eglot', b); run('eglot', c);
   await Promise.all([Ed.lsp.ready(Ed.lsp.sessionOf(b)), Ed.lsp.ready(Ed.lsp.sessionOf(c))]);
-  const t = Date.now();
-  await Ed.lsp.shutdownAll();
-  assert.ok(Date.now() - t < 1500, 'servers that answer are done within the bounds');
+  const ids = [Ed.lsp.sessionOf(b).proc.id, Ed.lsp.sessionOf(c).proc.id];
+  const pending: [number, string][] = [], write = proc.write;
+  // Neither server can answer until both shutdown requests have gone out.
+  const held = t.mock.method(proc, 'write', (id: number, text: string) => {
+    if (text.includes('"method":"shutdown"')) { pending.push([id, text]); return true; }
+    return write(id, text);
+  });
+  const down = Ed.lsp.shutdownAll();
+  try {
+    assert.deepEqual(pending.map(([id]) => id), ids, 'both shutdowns issued without waiting for the first');
+  } finally {
+    held.mock.restore();
+    for (const [id, text] of pending) write(id, text);
+    await down;
+  }
   assert.deepEqual(proc.running(), []);
   assert.equal(f.lines().filter(l => l.what === 'exit').length, 3);
 });
 
-test('a server that does not exit is KILLed within the bounds; one that does not answer shutdown too', async () => {
+test('a server that ignores shutdown or exit is KILLed at the applicable deadlines', { timeout: 30_000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const T = Ed.lsp.timing, spawn = proc.spawn, kill = proc.kill;
+  const exits: (() => void)[] = [];
+  let holdExit = true;
+  t.mock.method(proc, 'spawn', (...[argv, opts, on]: Parameters<FakeProc['spawn']>) => spawn(argv, opts, (kind, data) => {
+    if (holdExit && argv[1] === script && kind === 'exit') exits.push(() => on(kind, data));
+    else on(kind, data);
+  }));
+  const killed: [number, string | undefined][] = [];
+  t.mock.method(proc, 'kill', (id: number, signal?: string) => { killed.push([id, signal]); return kill(id, signal); });
   for (const mode of ['deaf', 'mute']) {
     const f = fake(mode);
     const [a] = project('stubborn-' + mode);
@@ -208,81 +242,102 @@ test('a server that does not exit is KILLed within the bounds; one that does not
     await Ed.lsp.ready(s);
     await until(() => f.lines().some(l => l.what.startsWith('answer')), 'the answer to workspace/configuration');
     const p = s.proc;
-    const t = Date.now();
+    killed.length = 0;
     const stopped = Ed.lsp.shutdown(s);
     assert.equal(s.state, 'stopping');
     assert.deepEqual(Ed.lsp.sessions(), []);
-    await Ed.lsp.shutdownAll();
-    assert.equal(s.state, 'stopped', 'shutdown-all waits for the already-stopping child');
+    let allDone = false;
+    const all = Ed.lsp.shutdownAll().then(() => { allDone = true; });
+    try {
+      await until(() => methods(f.lines()).includes('shutdown'), 'the server got shutdown');
+      if (mode === 'mute') {
+        t.mock.timers.tick(T.shutdown - 1);
+        assert.equal(s.conn.pending(), 1, 'shutdown still waits just before its reply deadline');
+        t.mock.timers.tick(1);
+      }
+      await until(() => methods(f.lines()).includes('exit'), 'exit sent');
+      t.mock.timers.tick(T.exitWait - 1);
+      await turn();
+      assert.deepEqual(killed, [], `${mode}: still waiting for exit`);
+      t.mock.timers.tick(1);
+      await turn();
+      assert.deepEqual(killed, [[p.id, 'KILL']], `${mode}: KILL at the exit deadline`);
+      await until(() => exits.length, 'the real child exit is ready to deliver');
+      t.mock.timers.tick(T.killWait - 1);
+      await turn();
+      assert.equal(allDone, false, 'shutdown-all waits for the already-stopping child');
+      assert.equal(s.state, 'stopping', 'still waiting just before the KILL deadline');
+      t.mock.timers.tick(1);
+      await until(() => allDone, 'shutdown and shutdown-all ended without an exit report');
+      assert.equal(s.state, 'stopped');
+    } catch (e) {
+      holdExit = false;
+      kill(p.id, 'KILL');
+      throw e;
+    } finally { exits.pop()?.(); }
     await stopped;
-    const took = Date.now() - t, T = Ed.lsp.timing;
+    await all;
     const x = await p.exit;
     assert.equal(x.signal, 'KILL', mode);
-    assert.ok(took < T.shutdown + T.exitWait + T.killWait + 300, `${mode}: ${took} ms`);
-    if (mode === 'mute') assert.ok(took >= T.shutdown, 'shutdown waited for its answer up to its bound');
-    else assert.ok(took < T.shutdown, 'shutdown was answered, only exit was ignored');
     assert.deepEqual(methods(f.lines()).slice(-3), mode === 'mute' ? ['shutdown', '$/cancelRequest', 'exit'] : ['answer', 'shutdown', 'exit']);
     assert.deepEqual(proc.running(), []);
   }
 });
 
-test('a server that ends is started again after a delay that doubles, up to the bound; then it is given up', async () => {
+test('a server that ends is retried up to the bound; then it is given up', async t => {
   Object.assign(Ed.lsp.timing, { restartDelay: 30, restartMax: 3 });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fake('crash-after-init');
   const [a] = project('crashy');
   const before = proc.calls.length;
   run('eglot', a);
   const s = Ed.lsp.sessionOf(a);
+  await advanceRestarts(t.mock.timers, s, [30, 60, 120]);
   await until(() => s.state === 'failed', 'giving up', 5000);
   assert.equal(proc.calls.length - before, 4, 'started once, and again three times');
   const pids = [...new Set(f.lines().map(l => l.pid))];
   assert.equal(pids.length, 4);
   assert.match(s.why, /exited with code 3/);
   assert.match(E.echo, /it ended 4 times in a row, so it is not started again/);
-  await sleep(30 * 8 + 200);
+  t.mock.timers.tick(30 * 8 + 200);
+  assert.equal(s.state, 'failed');
   assert.equal(proc.calls.length - before, 4, 'nothing started after it gave up');
   assert.deepEqual(proc.running(), []);
   /* eglot starts it again, the count from zero */
   run('eglot', a);
   assert.equal(s.state, 'starting');
   assert.equal(s.restarts, 0);
+  await advanceRestarts(t.mock.timers, s, [30, 60, 120]);
   await until(() => s.state === 'failed', 'giving up again', 5000);
   assert.equal(proc.calls.length - before, 8);
   await Ed.lsp.shutdown(s);
   assert.deepEqual(proc.running(), []);
 });
 
-test('the delays double: about 1, 2, 4 times restartDelay between an end and the next start', async () => {
+test('retry delays double: exactly 1, 2, 4 times restartDelay from exit to retry', async t => {
   Object.assign(Ed.lsp.timing, { restartDelay: 100, restartMax: 3 });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   fake('crash');
   const [a] = project('timed');
-  const at: number[] = [];
-  const spawn = proc.spawn;
-  /* the server's starts, not direnv's (asked first at each, this host having no stamps) */
-  proc.spawn = (...args: Parameters<FakeProc['spawn']>) => { if (args[0][0] !== 'direnv') at.push(Date.now()); return spawn(...args); };
-  let waited: Promise<void> = Promise.resolve();
-  try {
-    run('eglot', a);
-    const s = Ed.lsp.sessionOf(a);
-    waited = Ed.lsp.ready(s); waited.catch(() => {});
-    await until(() => s.state === 'failed', 'giving up', 5000);
-  } finally { proc.spawn = spawn; }
-  await assert.rejects(waited, isErr('lsp-error'), 'a wait for it ends when it gives up');
-  assert.equal(at.length, 4);
-  const gaps = at.slice(1).map((t, i) => t - at[i]);
-  for (const [i, g] of gaps.entries()) {
-    const want = 100 * 2 ** i;
-    assert.ok(g >= want && g < want + 1500, `gap ${i}: ${g} ms, want about ${want}`);
-  }
+  const before = proc.calls.length;
+  run('eglot', a);
+  const s = Ed.lsp.sessionOf(a);
+  const waited = assert.rejects(Ed.lsp.ready(s), isErr('lsp-error'), 'a wait for it ends when it gives up');
+  await advanceRestarts(t.mock.timers, s, [100, 200, 400]);
+  await until(() => s.state === 'failed', 'giving up');
+  await waited;
+  assert.equal(proc.calls.slice(before).filter(c => c.argv[1] === script).length, 4);
   assert.deepEqual(proc.running(), []);
 });
 
-test('a crash once: started again, initialized again, a new process; a healthy run starts the count again', async () => {
-  Object.assign(Ed.lsp.timing, { restartDelay: 20 });
+test('a crash once: started again, initialized again, a new process; a healthy run starts the count again', async t => {
+  Object.assign(Ed.lsp.timing, { restartDelay: 20, healthy: 100 });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   const f = fake('crash-once');
   const [a] = project('once');
   run('eglot', a);
   const s = Ed.lsp.sessionOf(a);
+  await advanceRestarts(t.mock.timers, s, [20]);
   await until(() => s.restarts === 1 && s.state === 'running', 'running again');
   const pids = [...new Set(f.lines().map(l => l.pid))];
   assert.equal(pids.length, 2);
@@ -292,20 +347,23 @@ test('a crash once: started again, initialized again, a new process; a healthy r
   assert.deepEqual(s.capabilities, { hoverProvider: true, textDocumentSync: 1 });
 
   /* killed after running past timing.healthy: a first end again */
-  Object.assign(Ed.lsp.timing, { healthy: 0 });
+  t.mock.timers.tick(Ed.lsp.timing.healthy);
   s.proc.kill('KILL');
+  await advanceRestarts(t.mock.timers, s, [20]);
   await until(() => s.state === 'running' && s.proc && s.restarts === 1 && [...new Set(f.lines().map(l => l.pid))].length === 3, 'running a third time');
   assert.match(s.why || '', /^$|killed by KILL/);
   await Ed.lsp.shutdown(s);
   assert.deepEqual(proc.running(), []);
 });
 
-test('a broken stream and an initialize past its time count as ends: the child is killed and started again', async () => {
+test('a broken stream and an initialize past its time count as ends: the child is killed and started again', async test => {
   Object.assign(Ed.lsp.timing, { restartDelay: 20, restartMax: 1 });
+  test.mock.timers.enable({ apis: ['setTimeout'] });
   const g = fake('garbage');
   const [a] = project('garbled');
   run('eglot', a);
   const s = Ed.lsp.sessionOf(a);
+  await advanceRestarts(test.mock.timers, s, [20]);
   await until(() => s.state === 'failed', 'giving up');
   assert.match(s.why, /breaks its framing: a Content-Length that is not a number/);
   assert.equal([...new Set(g.lines().map(l => l.pid))].length, 2);
@@ -317,6 +375,11 @@ test('a broken stream and an initialize past its time count as ends: the child i
   const [b] = project('hung');
   run('eglot', b);
   const t = Ed.lsp.sessionOf(b);
+  await until(() => methods(h.lines()).includes('initialize'), 'the server got initialize');
+  test.mock.timers.tick(1499);
+  await turn();
+  assert.equal(t.state, 'starting', 'initialize is still pending before the deadline');
+  test.mock.timers.tick(1);
   await until(() => t.state === 'failed', 'giving up on initialize');
   assert.match(t.why, /^initialize: no answer from the language server in 1.5 s$/);
   assert.deepEqual(methods(h.lines()), ['initialize']);
@@ -356,25 +419,28 @@ test('B11: a failed final initialization write restarts instead of marking a dea
   } finally { proc.write = write; }
 });
 
-test('a session no buffer uses stops after timing.idle; a buffer that comes back in time keeps it', async () => {
+test('a session no buffer uses stops after timing.idle; a buffer that comes back in time keeps it', async t => {
   Object.assign(Ed.lsp.timing, { idle: 150 });
   const f = fake('normal');
   const [a, b] = project('idle', ['a.fake', 'b.fake']);
   run('eglot', a);
   const s = Ed.lsp.sessionOf(a);
   await Ed.lsp.ready(s);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   L.call('kill-buffer', [a]);
   assert.equal(Ed.lsp.sessionOf(a), null);
-  await sleep(50);
+  t.mock.timers.tick(50);
   run('eglot', b);
   assert.equal(Ed.lsp.sessionOf(b), s, 'the same session, its idle stop called off');
-  await sleep(250);
+  t.mock.timers.tick(250);
   assert.equal(s.state, 'running');
   L.call('kill-buffer', [b]);
-  await sleep(100);
+  t.mock.timers.tick(149);
   assert.equal(s.state, 'running', 'not before its time');
+  t.mock.timers.tick(1);
+  assert.equal(s.state, 'stopping', 'idle shutdown starts exactly at its deadline');
   await until(() => s.state === 'stopped', 'the idle stop');
-  assert.deepEqual(methods(f.lines()).slice(-2), ['shutdown', 'exit']);
+  assert.deepEqual(methods(f.lines()).filter(method => method === 'shutdown' || method === 'exit'), ['shutdown', 'exit']);
   assert.deepEqual(Ed.lsp.sessions(), []);
   assert.deepEqual(proc.running(), []);
 });
@@ -386,7 +452,7 @@ test('eglot-reconnect: a new process, the buffers kept', async () => {
   const s = Ed.lsp.sessionOf(a);
   await Ed.lsp.ready(s);
   await assert.rejects(async () => Ed.proc.replay(() => run('eglot-reconnect', a)), isErr('process-error'), 'not while the image replays');
-  await sleep(10);
+  await until(() => !Ed.proc.refusal(), 'the replay guard cleared');
   assert.equal(s.state, 'running', 'the server left as it was');
   await run('eglot-reconnect', a);
   const n = Ed.lsp.sessionOf(a);
@@ -406,7 +472,7 @@ test('eglot-reconnect racing eglot in another buffer of the root, and a second r
   await Ed.lsp.ready(s);
   /* eglot in b while a's reconnect waits for the old server to shut down */
   const pr = run('eglot-reconnect', a);
-  await sleep(0);
+  assert.equal(s.state, 'stopping');
   run('eglot', b);
   await pr;
   const n = Ed.lsp.sessionOf(a);
@@ -429,17 +495,18 @@ test('eglot-reconnect racing eglot in another buffer of the root, and a second r
   assert.deepEqual(proc.running(), []);
 });
 
-test('a buffer killed while eglot-reconnect waits is not attached to the new session, which then stops when idle', async () => {
+test('a buffer killed while eglot-reconnect waits is not attached to the new session, which then stops when idle', async test => {
   Object.assign(Ed.lsp.timing, { idle: 150 });
   const f = fake('normal');
   const [a, b] = project('killed', ['a.fake', 'b.fake']);
   run('eglot', a); run('eglot', b);
   const s = Ed.lsp.sessionOf(a);
   await Ed.lsp.ready(s);
+  test.mock.timers.enable({ apis: ['setTimeout'] });
   /* a killed while the old server shuts down: by then the shutdown has detached it, so its kill-buffer-hook finds
      no session, and only the reconnect knows it */
   let pr = run('eglot-reconnect', a);
-  await sleep(0);
+  assert.equal(s.state, 'stopping');
   L.call('kill-buffer', [a]);
   await pr;
   const n = Ed.lsp.sessionOf(b);
@@ -447,20 +514,23 @@ test('a buffer killed while eglot-reconnect waits is not attached to the new ses
   assert.deepEqual([...n.buffers].map((x: { name: string }) => x.name), [b.name], 'the dead buffer is not on the new session');
   await Ed.lsp.ready(n);
   L.call('kill-buffer', [b]);
+  test.mock.timers.tick(150);
   await until(() => n.state === 'stopped', 'the idle stop with the dead buffer gone');
-  assert.deepEqual(methods(f.lines()).slice(-2), ['shutdown', 'exit']);
+  const shutdowns = methods(f.lines()).filter(method => method === 'shutdown' || method === 'exit');
+  assert.deepEqual(shutdowns, ['shutdown', 'exit', 'shutdown', 'exit'], 'both processes shut down, independent of outstanding configuration replies');
   /* the only buffer killed while the reconnect waits: the new session has none, and stops when idle all the same */
   const [c] = project('killed', ['c.fake']);
   run('eglot', c);
   const t = Ed.lsp.sessionOf(c);
   await Ed.lsp.ready(t);
   pr = run('eglot-reconnect', c);
-  await sleep(0);
+  assert.equal(t.state, 'stopping');
   L.call('kill-buffer', [c]);
   await pr;
   const [u] = Ed.lsp.sessions();
   assert.notEqual(u, t);
   assert.equal(u.buffers.size, 0);
+  test.mock.timers.tick(150);
   await until(() => u.state === 'stopped', 'the idle stop of a session reconnected with no buffer left');
   assert.deepEqual(Ed.lsp.sessions(), []);
   assert.deepEqual(proc.running(), []);
@@ -481,7 +551,6 @@ async function reconnectThenShutdownAll(name: string, all: (b: unknown) => unkno
   assert.equal(s.state, 'stopping');
   await all(a);
   await pr;
-  await sleep(50);
   assert.equal(proc.calls.length, spawns, 'nothing spawned after shutdown-all');
   assert.deepEqual(proc.running(), []);
   assert.deepEqual(Ed.lsp.sessions(), []);
@@ -516,7 +585,7 @@ test('the refusals: the image replaying, a web frame, no host.proc, no file here
   assert.equal(failed, null, 'no form of init.scm signals');
   assert.equal(L.evalText('lsp-test-after-declaration').name, 'ran', 'the form after the declarations ran');
   assert.match(E.echo, /define-language-server: other is not declared while the image replays/);
-  await sleep(10);
+  await until(() => !Ed.proc.refusal(), 'the replay guard cleared');
   assert.deepEqual(Ed.lsp.servers().find((s: { name: string }) => s.name === 'fake').argv.slice(-2), [f.log, 'normal'], 'the declaration is the one before');
   assert.equal(Ed.lsp.servers().some((s: { name: string }) => s.name === 'other'), false);
   /* a web frame, and a host with no processes: refused before anything */
@@ -595,21 +664,24 @@ test('a real server, nil: initialize, a KILL started again, shutdown and exit', 
   assert.deepEqual(proc.running(), []);
 });
 
-test('a server whose program has gone is given up, even after a healthy run: a refused start is no run', async () => {
+test('a server whose program has gone is given up, even after a healthy run: a refused start is no run', async t => {
   const f = fake('normal');
   const wrapper = path.join(tmp, 'wrapped-server');
   fs.writeFileSync(wrapper, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(f.log)} normal\n`, { mode: 0o755 });
   L.evalText(`(define-language-server 'wrapped :modes '(wrapped-mode) :command '(${JSON.stringify(wrapper)}))`);
   const [a] = project('gone', ['a.wrapped'], 'wrapped-mode');
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   run('eglot', a);
   const s = Ed.lsp.sessionOf(a);
   await Ed.lsp.ready(s);
   Object.assign(Ed.lsp.timing, { restartDelay: 20, restartMax: 2, healthy: 50 });
-  await sleep(80);
+  t.mock.timers.tick(Ed.lsp.timing.healthy);
   fs.rmSync(wrapper);
   const before = proc.calls.length;
   s.proc.kill('KILL');
-  await until(() => s.state === 'failed', 'giving up', 3000);
+  await advanceRestarts(t.mock.timers, s, [20, 40]);
+  await s.launching.catch(() => {});
+  assert.equal(s.state, 'failed', 'two refused retries exhaust the bound, not another healthy run');
   assert.match(s.why, /wrapped-server: no executable outside/);
   assert.equal(proc.calls.length, before, 'each start again was refused before a child');
   await Ed.lsp.shutdown(s);

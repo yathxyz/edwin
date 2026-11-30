@@ -8,16 +8,20 @@
 // change the task at point against the revision shown, say what brain replaced and what it refused;
 // a task is written in a buffer of its own, its fields in the front matter, from a selection and the note's id.
 // Held notes are fileless Markdown, saved against the exact revision read, using a notes-only token.
-import { test, before, after } from 'node:test';
+import { test, before, after, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
+import { setImmediate as ioTurn } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
-import type { TestDir, EdwindChild } from './edit-client.mts';
+import type { TestDir, EdwindChild, Msg } from './edit-client.mts';
+import { TaskFeed } from '../server/brain.mts';
+import { Credential } from '../server/models.mts';
+import type { Client } from '../server/session.mts';
 
 type EdwinCore = any; // any: Edwin's core (src) is outside this program's types
 
@@ -55,10 +59,11 @@ const byId = (i: string) => NODES.find(n => n.id === i)!;
 const row = (n: Node, alias: string | null = null) => ({ id: n.id, kind: n.kind, title: n.title, alias, tags: n.tags, path: n.path ?? null, updated_at: '2026-11-10T10:00:00Z' });
 /* brain's GET /v1/titles: the nodes whose title or an alias holds q; with no q the two changed last. The query
    "al" is answered late and wrongly, as an answer that the next letters overtake. */
-const SLOW_MS = 400;
+let releaseAl: Promise<void> | undefined;
 function titles(q: string, kind: string | null) {
   const t = q.toLowerCase();
   if (t === 'al') return [{ ...row(ALPHA), id: id(9), title: 'Alpha stale answer', path: 'stale.md' }];
+  if (t === 'meetin') return [row({ ...MEET_NOTE, id: id(8, 'c4'), title: 'Meeting minutes' }), row(MEET_NOTE), row(MEET_TASK)];
   const rows = !t ? [row(TASK), row(ALPHA)] : NODES.flatMap(n => { if (n.title.toLowerCase().includes(t)) return [row(n)]; const a = (n.aliases || []).find(x => x.toLowerCase().includes(t)); return a ? [row(n, a)] : []; });
   return rows.filter(r => !kind || r.kind === kind);
 }
@@ -187,7 +192,7 @@ let readsFail = false;
    `asked`, with how many other questions came before it. The feed has a change when a case says so
    (taskChanged), not when a task is written, so a case that counts brain's questions counts its own. A question
    with `wait` and nothing to answer is held until there is, as brain holds it. */
-const fed: { url: string; auth: string | undefined; before: number; at: number }[] = [];
+const fed: { url: string; auth: string | undefined; before: number }[] = [];
 const held = new Set<() => void>();
 /* What a change in the feed says of its task, which edwind has no use for and passes on to nobody. */
 const FEED_TITLE = 'Feed-only-title-words';
@@ -213,14 +218,19 @@ const brain = http.createServer((req, res) => {
   req.setEncoding('utf8'); req.on('data', d => { sent += d; });
   req.on('end', () => {
     const u = new URL(req.url!, 'http://brain');
-    const send = (status: number, body: unknown, ms = 0) => setTimeout(() => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); }, ms);
-    if (u.pathname === '/v1/changes') { fed.push({ url: req.url!, auth: req.headers.authorization, before: asked.length, at: Date.now() }); return feedRoute(u, req.headers.authorization, res, send); }
+    const send: Send = (status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (u.pathname === '/v1/changes') { fed.push({ url: req.url!, auth: req.headers.authorization, before: asked.length }); return feedRoute(u, req.headers.authorization, res, send); }
     asked.push({ url: req.url!, auth: req.headers.authorization });
     if (readsFail && req.method === 'GET' && (u.pathname === '/v1/agenda' || u.pathname === '/v1/tasks')) return send(503, { error: 'brain is away' });
     if (u.pathname === '/v1/agenda' || u.pathname === '/v1/tasks' || u.pathname.startsWith('/v1/tasks/')) return tasksRoute(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], sent ? JSON.parse(sent) : {}, send);
     if (req.method !== 'GET' && (u.pathname === '/v1/nodes' || u.pathname.startsWith('/v1/nodes/'))) return writeNode(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], JSON.parse(sent), send);
     if (req.method !== 'GET') return send(404, { error: 'no such route' });
-    if (u.pathname === '/v1/titles') return send(200, { results: titles(u.searchParams.get('q') || '', u.searchParams.get('kind')).slice(0, Number(u.searchParams.get('limit'))) }, u.searchParams.get('q') === 'al' ? SLOW_MS : 0);
+    if (u.pathname === '/v1/titles') {
+      const q = u.searchParams.get('q') || '', kind = u.searchParams.get('kind');
+      const answer = () => send(200, { results: titles(q, kind).slice(0, Number(u.searchParams.get('limit'))) });
+      if (q === 'al' && releaseAl) void releaseAl.then(answer); else answer();
+      return;
+    }
     const n = u.pathname.startsWith('/v1/nodes/') ? nodeOf(decodeURIComponent(u.pathname.slice('/v1/nodes/'.length))) : null;
     return n ? send(200, n) : send(404, { error: 'no such node' });
   });
@@ -248,8 +258,10 @@ const FAR_MD = '---\nid: "far-id"\ntitle: Faraway\n---\n\nThe note as edwind has
 let dir: TestDir, child: EdwindChild, creds: string, url: string, Ed: EdwinCore, E: EdwinCore, L: EdwinCore, sync: EdwinCore;
 const note = (p: string, text: string) => { fs.mkdirSync(path.dirname(path.join(dir.dirs.notes, p)), { recursive: true }); fs.writeFileSync(path.join(dir.dirs.notes, p), text); };
 const onDisk = (p: string) => { try { return fs.readFileSync(path.join(dir.dirs.notes, p), 'utf8'); } catch (e) { return null; } };
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
-async function until(pred: () => unknown, what = 'condition', ms = 8000) { const t0 = Date.now(); while (!pred()) { if (Date.now() - t0 > ms) throw new Error(`timeout waiting for ${what}`); await sleep(10); } }
+const trackCalls = (t: TestContext) => t.mock.method(sync as { call(opts: Msg): Promise<Msg> }, 'call');
+const watchdogTimer = setTimeout;
+const sleep = (ms: number) => new Promise(r => watchdogTimer(r, ms));
+async function until(pred: () => unknown, what = 'condition', ms = 8000) { const t0 = performance.now(); while (!pred()) { if (performance.now() - t0 > ms) throw new Error(`timeout waiting for ${what}`); await sleep(10); } }
 /* A WebSocket-like object over the unix socket, as frame.test.mts has it. */
 function transport(sockPath: string) {
   return () => {
@@ -342,16 +354,28 @@ test('brain’s refusal is brain-refused in its words; no token to read with and
   assert.equal(away.condition, 'brain-unavailable'); assert.match(away.report, /^brain cannot be reached/);
 });
 
-test('brain-node-find: candidates follow the typing, a late answer is dropped, and a note opens as its file on its heading', async () => {
+test('brain-node-find: candidates follow the typing, a late answer is dropped, and a note opens as its file on its heading', async t => {
   await visit('host.md');
   assert.equal(Ed.getBuffer('alpha.md'), null, 'the note’s file is not open');
   await ask('SPC n r f');
   assert.deepEqual(candidates(), ['Ship the thing', 'Alpha note'], 'with nothing typed, the nodes changed last, in brain’s order');
   assert.equal(annotation('Ship the thing'), 'task       :prv:'); assert.equal(annotation('Alpha note'), 'note       alpha.md');
-  // "al" is answered late; by then the input is "alpha" and its own answer is shown.
-  await type('al'); await sleep(200); await type('pha');
-  await until(() => asked.some(a => a.url.startsWith('/v1/titles?q=alpha&')), 'brain is asked for the input');
-  await sleep(SLOW_MS + 150);
+  const held = Promise.withResolvers<void>(), calls = trackCalls(t);
+  t.after(() => { held.resolve(); releaseAl = undefined; });
+  releaseAl = held.promise;
+  const request = (q: string) => calls.mock.calls.find(({ arguments: [opts] }) => opts.cmd === 'brain-titles' && opts.args[0].q === q);
+  // Hold "al" until the server's actual reply for "alpha" has been processed.
+  const from = asked.length;
+  await type('al');
+  await until(() => asked.slice(from).some(a => a.url.startsWith('/v1/titles?q=al&')), 'brain is asked for al');
+  await type('pha');
+  await until(() => request('alpha'), 'the alpha request');
+  assert.ok((await request('alpha')!.result)?.value);
+  await ioTurn();
+  assert.deepEqual(candidates(), ['Alpha note'], 'the current input has its answer');
+  held.resolve();
+  assert.equal((await request('al')!.result)?.value.results[0].title, 'Alpha stale answer');
+  await ioTurn();
   assert.deepEqual(candidates(), ['Alpha note'], 'the answer for "al" came after and is not shown');
   await clear(); await type('sect');
   await until(() => candidates()[0] === 'Section', 'the names for what is typed now');
@@ -424,23 +448,29 @@ test('brain’s answer is listed as brain gave it: capitals in the input, and a 
   await until(() => cur().name === '*brain: [WIP] Roadmap*', 'the link opens its node');
 });
 
-test('a highlight moved off the first name stays on its node when brain answers, and a completed name is not asked for', async () => {
+test('a highlight moved off the first name stays on its node when brain answers, and a completed name is not asked for', async t => {
   await visit('host.md');
   await ask('SPC n r f');
   await type('meeting');
   await until(() => candidates().length === 2 && candidates()[0] === 'Meeting (note)', 'both meetings');
   // The input loses a letter, and the highlight moves to the task before brain has answered for it.
-  const n = asked.length;
+  const calls = trackCalls(t);
   await feed(['DEL', 'C-n']);
-  await until(() => asked.slice(n).some(a => a.url.startsWith('/v1/titles?q=meetin&')), 'brain is asked again');
-  await sleep(100);
-  assert.deepEqual(candidates(), ['Meeting (note)', 'Meeting (task)']);
+  const request = () => calls.mock.calls.find(({ arguments: [opts] }) => opts.cmd === 'brain-titles' && opts.args[0].q === 'meetin');
+  await until(request, 'brain is asked again');
+  await request()!.result;
+  await ioTurn();
+  assert.deepEqual(candidates(), ['Meeting minutes', 'Meeting (note)', 'Meeting (task)']);
   assert.equal(candidates()[E.mini.index], 'Meeting (task)');
-  await keys('TAB');
-  assert.equal(E.minibuf.text, 'Meeting (task)');
-  const m = asked.length;
-  await sleep(300);
-  assert.ok(!asked.slice(m).some(a => a.url.startsWith('/v1/titles')), 'the name of a candidate is not a question');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const n = calls.mock.callCount();
+    await keys('TAB');
+    assert.equal(E.minibuf.text, 'Meeting (task)');
+    t.mock.timers.tick(120);
+    assert.ok(!calls.mock.calls.slice(n).some(({ arguments: [opts] }) => opts.cmd === 'brain-titles'),
+      'the name of a candidate is not a question');
+  } finally { t.mock.timers.reset(); }
   await keys('RET');
   await until(() => cur().name === '*brain: Meeting*', 'the record');
   assert.deepEqual(cur().brain, { ref: MEET_TASK.id });
@@ -1340,7 +1370,7 @@ const lineIn = (w: EdwinCore): string => body()[Ed.lineNoB(agenda(), w.pt) - 1];
 async function followed(what: () => unknown) { const was = agenda().agenda; await what(); await until(() => agenda().agenda !== was, 'the agenda follows brain'); }
 const FOLLOW = '/v1/changes?after=100&kind=task&limit=200&wait=50';
 
-test('an agenda in a window follows brain: a task changed elsewhere is in it without r, and point stays on its task', async () => {
+test('an agenda in a window follows brain: a task changed elsewhere is in it without r, and point stays on its task', async t => {
   const f = fed.length, a = asked.length;
   await showTasks('a');
   assert.equal(fed[f].url, '/v1/changes?after=now'); assert.equal(fed[f].auth, `Bearer ${TOKEN}`, 'the read token');
@@ -1367,10 +1397,23 @@ test('an agenda in a window follows brain: a task changed elsewhere is in it wit
   await keys('C-g');
   assert.equal(cur().id, 'host.md', 'and the selected window is the one it was');
   // Changes that come together are one question.
-  const m = asked.length;
-  await followed(async () => { change(taskN(6), { state: 'next' }); taskChanged(); await until(() => held.size === 1, 'edwind asks again'); change(taskN(6), { priority: 'C' }); taskChanged(); });
-  await sleep(600);
-  assert.ok(asked.length - m <= 2, `${asked.length - m} questions for two changes`);
+  const calls = trackCalls(t);
+  let notices = 0;
+  const off = sync.on('tasks', () => { notices++; });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    change(taskN(6), { state: 'next' }); taskChanged();
+    await until(() => notices === 1 && held.size === 1, 'the first notice and the next feed request');
+    t.mock.timers.tick(200);
+    change(taskN(6), { priority: 'C' }); taskChanged();
+    await until(() => notices === 2, 'the second notice');
+    const agendaCalls = () => calls.mock.calls.filter(({ arguments: [opts] }) => opts.cmd === 'brain-agenda');
+    t.mock.timers.tick(299);
+    assert.equal(agendaCalls().length, 0, 'wait for 300 ms after the latest notification');
+    await followed(() => t.mock.timers.tick(1));
+    t.mock.timers.tick(300);
+    assert.equal(agendaCalls().length, 1, 'one agenda request for both notices');
+  } finally { off(); t.mock.timers.reset(); }
   assert.ok(body().includes('  task:6    NEXT [#C] Learn the cello'));
   // The task at point is gone: point stays on its line.
   const at = Ed.lineNoB(agenda(), shown.pt);
@@ -1384,7 +1427,8 @@ test('edwind follows brain only while an agenda is shown, once for every frame t
   await until(() => held.size === 0, 'no question is held with no agenda in a window');
   // No agenda: edwind asks the feed nothing, whatever changes.
   const f = fed.length;
-  taskChanged(); await sleep(1200);
+  taskChanged();
+  assert.ok(!(await sync.call({ cmd: 'status' })).error, 'the frame has processed its post-command follow decision');
   assert.equal(fed.length, f, 'the feed is not asked');
   // Another client watches, then this frame: one follower, with one place in the feed.
   const cl = new EditClient(dir.cfg.socket); await cl.connect(); assert.equal((await cl.hello()).t, 'welcome');
@@ -1399,16 +1443,19 @@ test('edwind follows brain only while an agenda is shown, once for every frame t
   assert.equal((await cl.call('brain-tasks-follow', [false])).value, false);
   await followed(() => { change(taskN(4), { title: 'Read no paper' }); taskChanged(); });
   assert.ok(body().includes('  task:4    NEXT Read no paper  :ref:'));
+  await cl.call('status'); // a same-socket fence after the other watcher has processed the notification
+  assert.ok(!cl.queue.some(x => x.t === 'tasks'), 'the client that stopped was told nothing more');
   await until(() => held.size === 1, 'edwind asks again');
   // The agenda leaves its window: the frame stops watching, and edwind drops the question brain holds.
   await keys('q');
   await until(() => held.size === 0, 'the question is dropped');
   const g = fed.length, text = agenda().text;
-  change(taskN(4), { title: 'Unseen change' }); taskChanged(); await sleep(1200);
+  change(taskN(4), { title: 'Unseen change' }); taskChanged();
+  assert.ok(!(await sync.call({ cmd: 'status' })).error, 'the frame has processed its decision to stop following');
   assert.equal(fed.length, g); assert.equal(agenda().text, text, 'an agenda in no window is left as it is');
-  assert.ok(!cl.queue.some(x => x.t === 'tasks'), 'the client that stopped was told nothing more');
   // The last watcher leaves by disconnecting.
   assert.equal((await cl.call('brain-tasks-follow', [true])).value, true);
+  assert.equal(fed[g].url, '/v1/changes?after=now', 'the next follower starts a new feed instead of inheriting a hidden one');
   await until(() => held.size === 1, 'edwind asks what changes');
   cl.close();
   await until(() => held.size === 0, 'the question is dropped with the connection');
@@ -1426,12 +1473,51 @@ test('edwind follows brain only while an agenda is shown, once for every frame t
   await until(() => held.size === 0, 'the question is dropped');
 });
 
-test('a brain that is away is asked again more and more slowly, and what changed meanwhile is shown when it is back', async () => {
+test('the task feed backs off after a failed answer, doubling on the next failure', async t => {
+  assert.equal(held.size, 0, 'the frame left the feed');
+  const old = process.env.CREDENTIALS_DIRECTORY;
+  process.env.CREDENTIALS_DIRECTORY = creds;
+  const log = { error() {}, warn() {}, info() {}, debug() {} };
+  const feed = new TaskFeed(log, new URL(url), new Credential('brain-read-token', new URL(url).origin));
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  try {
+    assert.equal(await feed.follow({ send() {} } as unknown as Client), true);
+    t.mock.timers.tick(1000);
+    await until(() => held.size === 1, 'the feed request is held');
+    const waiting = feed.wake;
+    const n = fed.length;
+    feedIsAway(true);
+    await until(() => feed.wake !== waiting && feed.req === null, 'the first retry is armed');
+    t.mock.timers.tick(999);
+    await ioTurn();
+    assert.ok(!feed.req, 'no retry before one second');
+    assert.equal(fed.length, n);
+    const retry = feed.wake;
+    t.mock.timers.tick(1);
+    await until(() => feed.wake !== retry && feed.req === null, 'the second retry is armed');
+    assert.equal(fed.length, n + 1);
+    feedIsAway(false);
+    t.mock.timers.tick(1999);
+    await ioTurn();
+    assert.ok(!feed.req, 'no second retry before two seconds');
+    assert.equal(fed.length, n + 1);
+    t.mock.timers.tick(1);
+    await until(() => held.size === 1, 'the second retry reaches brain');
+    assert.equal(fed.length, n + 2);
+  } finally {
+    feed.stop();
+    feedAway = false;
+    if (old === undefined) delete process.env.CREDENTIALS_DIRECTORY;
+    else process.env.CREDENTIALS_DIRECTORY = old;
+    await until(() => held.size === 0, 'the task feed closed');
+  }
+});
+
+test('when brain is back, the agenda shows what changed meanwhile and reports a failed refresh only once', async t => {
   await showTasks('a');
   await until(() => held.size === 1, 'edwind asks what changes');
   const f = fed.length, warned = () => child.logs.split('\n').filter(l => l.includes('"what":"changes"') && !l.includes('"ms"')).length, w = warned();
   onTask(1);
-  const t = Date.now();
   feedIsAway(true);
   change(taskN(1), { priority: 'C' }); feedAt++;
   await until(() => fed.length === f + 1, 'another question');
@@ -1441,8 +1527,6 @@ test('a brain that is away is asked again more and more slowly, and what changed
   const again = fed.slice(f);
   assert.equal(again.length, 2, 'brain was asked twice in all');
   assert.ok(again.every(x => x.url === fed[f - 1].url), 'from the place edwind had: brain has kept what changed');
-  const gaps = [again[0].at - t, again[1].at - again[0].at];
-  assert.ok(gaps[0] >= 900 && gaps[1] >= 1900, `the wait doubles: ${gaps}`);
   assert.equal(warned(), w + 1, 'the log says once that brain did not answer');
   // The agenda's own question fails: the view is left as it is, takes no change, and that is said once.
   const text = agenda().text, from = messages().length;
@@ -1451,9 +1535,12 @@ test('a brain that is away is asked again more and more slowly, and what changed
     change(taskN(1), { title: 'Pay both invoices' });
     taskChanged();
     await until(() => agenda().agenda.stale, 'the agenda is known not to show brain’s tasks');
-    const q = asked.length;
+    const calls = trackCalls(t);
     taskChanged();
-    await until(() => asked.length > q, 'the agenda is asked for again'); await sleep(100);
+    const request = () => calls.mock.calls.find(({ arguments: [opts] }) => opts.cmd === 'brain-agenda');
+    await until(request, 'the agenda is asked for again');
+    assert.match((await request()!.result)?.error.report ?? '', /brain answered 503/);
+    await ioTurn();
     assert.equal(agenda().text, text);
     assert.equal(messages().slice(from).split('The agenda could not follow a change in brain (r asks again): brain answered 503').length, 2, 'said once');
     await saying('The agenda does not show the last change: r asks brain again', () => keys('x'));
@@ -1469,10 +1556,10 @@ test('an edwind with no brain to read follows nothing, and an agenda there is as
   try {
     const f = fed.length, cl = new EditClient(d.cfg.socket); await cl.connect(); assert.equal((await cl.hello()).t, 'welcome');
     const m = await cl.call('brain-tasks-follow', [true]);
-    assert.equal(m.error.condition, 'brain-unavailable'); assert.match(m.error.report, /no brain to read/);
     assert.equal((await cl.call('brain-tasks-follow', [false])).value, false);
-    cl.close(); await sleep(300);
+    cl.close(); await stopEdwind(c);
     assert.equal(fed.length, f, 'brain is asked nothing');
+    assert.equal(m.error?.condition, 'brain-unavailable'); assert.match(m.error.report, /no brain to read/);
   } finally { await stopEdwind(c); fs.rmSync(d.root, { recursive: true, force: true }); }
 });
 

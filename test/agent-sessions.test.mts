@@ -8,6 +8,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import https from 'node:https';
 import { isIP } from 'node:net';
 import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import { FakeAgentHub } from './fake-agent-hub.mts';
 import { EDWIN, MAIN, edwindEnv, makeDir, nodeFlags, startEdwind, stopEdwind, EditClient, transport } from './edit-client.mts';
 import type { TestDir } from './edit-client.mts';
@@ -631,9 +632,8 @@ test('AS-C2/C3: lower-head replacement incarnation wins over in-flight old trans
   await untilText(c, 'name:*Agent Sessions*', 'Replacement'); release.resolve();
   const transcript = (await c.open((await opening).value)).text!;
   assert.ok(transcript.includes('current incarnation')); assert.ok(!transcript.includes('obsolete transcript'));
-  let list = '';
-  for (let i = 0; i < 100; i++) { list = (await c.open('name:*Agent Sessions*')).text!; if (list.includes('current-model')) break; await sleep(10); }
-  assert.ok(list.includes('current-model')); assert.ok(!list.includes('old-model'));
+  const list = await untilText(c, 'name:*Agent Sessions*', 'current-model');
+  assert.ok(!list.includes('old-model'));
 });
 
 test('AS-C3: an old detail reply cannot replace a newer stream incarnation while opening', async t => {
@@ -841,12 +841,18 @@ test('a summary-only incarnation reset immediately clears stale controls while i
   assert.match((await c.open(state.bufferId)).text!, /fresh incarnation without old controls/);
 });
 
-async function reviewFixture(t: TestContext, setup?: (hub: FakeAgentHub, dir: TestDir) => void) {
+async function reviewFixture(t: TestContext, setup?: (hub: FakeAgentHub, dir: TestDir) => void, preload?: string) {
   const hub = await new FakeAgentHub().start(), dir = makeDir(), tokenFile = path.join(dir.root, 'token');
   fs.writeFileSync(tokenFile, hub.token, { mode: 0o600 });
   dir.cfg.agentHub = { url: hub.url, tokenFile, steer: true }; fs.writeFileSync(dir.file, JSON.stringify(dir.cfg));
   setup?.(hub, dir);
-  const child = await startEdwind(dir), c = new EditClient(dir.cfg.socket, { kind: 'frame' }); await c.connect(); await c.hello();
+  const nodeArgs = nodeFlags();
+  if (preload) {
+    const script = path.join(dir.root, 'agent-stages.mjs');
+    fs.writeFileSync(script, `import { AgentSessions } from ${JSON.stringify(new URL('../server/agent-sessions.mts', import.meta.url).href)};\n${preload}`);
+    nodeArgs.push('--import', pathToFileURL(script).href);
+  }
+  const child = await startEdwind(dir, { nodeArgs }), c = new EditClient(dir.cfg.socket, { kind: 'frame' }); await c.connect(); await c.hello();
   t.after(async () => { c.close(); await stopEdwind(child); await hub.stop(); fs.rmSync(dir.root, { recursive: true, force: true }); });
   return { hub, dir, child, c };
 }
@@ -1117,16 +1123,50 @@ test('review 8: a final failed journal GET catches up without another summary, a
       }
       await handle(req, res);
     };
-  });
+  }, `
+    // Only the journal retry clock is virtual; HTTP, SSE and editor work run as usual.
+    let now = 0;
+    const timers = new Set();
+    const clear = globalThis.clearTimeout;
+    globalThis.clearTimeout = timer => { if (!timers.delete(timer)) clear(timer); };
+    const defer = AgentSessions.prototype.deferRead;
+    AgentSessions.prototype.deferRead = function (...args) {
+      const timeout = globalThis.setTimeout;
+      globalThis.setTimeout = (run, ms) => {
+        const timer = { run, due: now + ms, unref() {} };
+        timers.add(timer);
+        return timer;
+      };
+      try { return defer.apply(this, args); }
+      finally { globalThis.setTimeout = timeout; }
+    };
+    const start = AgentSessions.prototype.start;
+    AgentSessions.prototype.start = function () {
+      this.server.defineCommand('test-agent-retry-clock', (_client, [elapsed]) => {
+        now += elapsed;
+        for (const timer of [...timers]) if (timer.due <= now) { timers.delete(timer); timer.run(); }
+        return { value: timers.size };
+      });
+      return start.call(this);
+    };
+  `);
   const id = (await c.call('agent-session-open', ['retry'])).value; await c.open(id);
+  const retryFailed = () => c.next(m => m.t === 'msg' && m.text?.includes('Agent retry journal read failed:'));
+  const tick = async (elapsed: number) => (await c.call('test-agent-retry-clock', [elapsed])).value;
   refuse = true; hub.append('retry', { e: 'prompt', prompt: [{ type: 'text', text: 'the final event' }] });
+  await retryFailed();
+  assert.equal(await tick(249), 1, 'the retry remains armed until backoff elapses');
+  await tick(1);
   await untilText(c, id, 'the final event');
   assert.equal(failures, 1);
   refuse = true; hub.append('retry', { e: 'prompt', prompt: [{ type: 'text', text: 'closed before retry' }] });
-  await until(() => failures === 2);
+  await retryFailed();
+  assert.equal(failures, 2);
+  assert.equal(await tick(0), 1, 'a retry is armed before closing the view');
   await c.call('kill-buffer', [id]);
   const reads = hub.calls.filter(v => v.path.includes('/retry/events?')).length;
-  await sleep(600);
+  assert.equal(await tick(0), 0, 'killing the view disarms its retry');
+  await tick(250);
   assert.equal(hub.calls.filter(v => v.path.includes('/retry/events?')).length, reads);
   assert.ok(!(await c.call('buffer-list')).value.some((v: { id: string }) => v.id === id));
 });
@@ -1198,19 +1238,49 @@ test('review 11: killed transcript/list/reported views stay killed after in-flig
       if (hold && req.url?.includes('/closed/events?')) { entered++; await release.promise; }
       await handle(req, res);
     };
-  });
+  }, `
+    let replayDone;
+    let reads = 0;
+    const replay = AgentSessions.prototype.replay, request = AgentSessions.prototype.request;
+    AgentSessions.prototype.replay = function (sid, ...args) {
+      const work = replay.call(this, sid, ...args);
+      if (sid === 'closed') replayDone = work.catch(() => {});
+      return work;
+    };
+    AgentSessions.prototype.request = function (method, route, ...args) {
+      if (route.startsWith('sessions/closed/events?') || route === 'observed/reported_closed') reads++;
+      return request.call(this, method, route, ...args);
+    };
+    const start = AgentSessions.prototype.start;
+    AgentSessions.prototype.start = function () {
+      this.server.defineCommand('test-agent-review-sync', async () => {
+        await replayDone;
+        await this.listJob;
+        return { value: reads };
+      });
+      return start.call(this);
+    };
+  `);
   const list = (await c.call('agent-sessions')).value, id = (await c.call('agent-session-open', ['closed'])).value;
   const reported = (await c.call('agent-session-open', ['reported_closed'])).value;
   for (const buffer of [list, id, reported]) await c.open(buffer);
   hold = true; hub.append('closed', { e: 'prompt', prompt: [{ type: 'text', text: 'held event' }] });
   await until(() => entered > 0);
   for (const buffer of [list, id, reported]) await c.call('kill-buffer', [buffer]);
-  release.resolve(); await sleep(100);
-  const reads = hub.calls.filter(v => v.path.includes('/closed/events?') || v.path === '/v1/observed/reported_closed').length;
+  const sync = async () => {
+    const result = await c.call('test-agent-review-sync');
+    assert.equal(result.error, undefined); assert.equal(typeof result.value, 'number');
+    return result.value;
+  };
+  release.resolve();
+  const reads = await sync(); // the held journal read has run its continuation
   hub.append('closed', { e: 'prompt', prompt: [{ type: 'text', text: 'latest event' }] });
   const observed = hub.observed.get('reported_closed')!; observed.lastAt++; hub.emit('observed', observed);
-  await c.call('agent-session-info'); await sleep(100);
-  assert.equal(hub.calls.filter(v => v.path.includes('/closed/events?') || v.path === '/v1/observed/reported_closed').length, reads);
+  // An announcement later on the same SSE stream acknowledges both prior summaries.
+  hub.add('stream_marker');
+  hub.append('stream_marker', { e: 'permission', toolCall: { title: 'End of batch' } });
+  await c.next(m => m.t === 'msg' && m.text?.includes('Agent stream_marker awaits permission'));
+  assert.equal(await sync(), reads, 'later summaries did not initiate reads for killed views');
   const buffers = (await c.call('buffer-list')).value;
   for (const buffer of [list, id, reported]) assert.ok(!buffers.some((v: { id: string }) => v.id === buffer));
   assert.equal(hub.calls.filter(v => v.method !== 'GET').length, 0, 'view teardown never cancels the underlying agent');

@@ -9,6 +9,7 @@ import path from 'node:path';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild, ClientOptions } from './edit-client.mts';
 import { OT, type EditOp } from './ot-sim.mts';
+import { check, loadConfig, makeLog, Server } from '../server/main.mts';
 
 let dir: TestDir, child: EdwindChild;
 before(async () => {
@@ -31,8 +32,8 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const sync = async (c: EditClient) => { const rid = c.newRid(); c.send({ t: 'ping', rid }); await c.next(m => m.t === 'pong' && m.rid === rid); };
 const value = async (c: EditClient, form: string) => { const r = await c.form(form); assert.equal(r.error, undefined, JSON.stringify(r.error)); return r.value; };
 const anchorsOf = async (c: EditClient, id: string) => (await c.call('anchors', [id])).value;
-/* The journal text of buffer ID (by its header line), or every journal joined when ID is omitted. */
-const journalOf = (id?: string) => { const jdir = path.join(dir.dirs.state, 'buffers'); const texts = fs.readdirSync(jdir).filter(f => f.endsWith('.jsonl')).map(f => fs.readFileSync(path.join(jdir, f), 'utf8')); if (id === undefined) return texts.join(''); const t = texts.find(x => JSON.parse(x.split('\n')[0]).id === id); assert.ok(t, `a journal for ${id}`); return t; };
+/* The journal text of buffer ID (by its header line). */
+const journalOf = (id: string, fixture = dir) => { const jdir = path.join(fixture.dirs.state, 'buffers'); const texts = fs.readdirSync(jdir).filter(f => f.endsWith('.jsonl')).map(f => fs.readFileSync(path.join(jdir, f), 'utf8')); const t = texts.find(x => JSON.parse(x.split('\n')[0]).id === id); assert.ok(t, `a journal for ${id}`); return t; };
 
 test('anchor-add, anchors, anchor-remove: ids, clamping, the result shapes, meta to the other clients with ver', async () => {
   const id = note('a1.md', 'hello world\n');
@@ -183,11 +184,13 @@ test('R8.12 after a disk revert an anchor is relocated by prefix and quote, anno
   a.close();
 });
 
-test('R9.12 anchors survive a restart, with later edits applied, and a compaction after save', async () => {
+test('R9.12 anchors survive a restart, with later edits applied, and a compaction after save', async t => {
   const d2 = makeDir();
   fs.writeFileSync(path.join(d2.dirs.notes, 'keep.md'), 'alpha beta gamma\n');
   let ch = await startEdwind(d2);
-  let a = new EditClient(d2.cfg.socket, { kind: 'frame' }); await a.connect(); await a.hello();
+  let a = new EditClient(d2.cfg.socket, { kind: 'frame' });
+  t.after(async () => { if (a.sock) a.close(); await stopEdwind(ch); fs.rmSync(d2.root, { recursive: true, force: true }); });
+  await a.connect(); await a.hello();
   await a.open('keep.md');
   await a.call('anchor-add', ['keep.md', 6, 'b', 'ink-b']);
   await a.call('anchor-add', ['keep.md', 11, 'g', 'ref-g']);
@@ -201,8 +204,8 @@ test('R9.12 anchors survive a restart, with later edits applied, and a compactio
   assert.equal(o.text, '>> alpha Bbeta gamma\n'); assert.equal(o.ver, 2);
   assert.deepEqual(o.meta!.anchors, [{ id: 'ink-b', pos: 10, label: 'b' }]);
   // A save compacts the journal: the anchors line is rewritten after the retained batches.
-  await a.request({ t: 'save', buf: 'keep.md' });
-  await sleep(100);
+  const save = await a.request({ t: 'save', buf: 'keep.md' });
+  assert.deepEqual(save.value, { buf: 'keep.md', ver: 2, saved: true }, 'save replies after compaction');
   const jdir = path.join(d2.dirs.state, 'buffers');
   const j = fs.readFileSync(path.join(jdir, fs.readdirSync(jdir).find(f => f.endsWith('.jsonl'))!), 'utf8').trim().split('\n').map(l => JSON.parse(l));
   assert.equal(j[j.length - 1].t, 'a'); assert.equal(j[j.length - 1].ver, 2);
@@ -214,9 +217,7 @@ test('R9.12 anchors survive a restart, with later edits applied, and a compactio
   assert.deepEqual(o.meta!.anchors, [{ id: 'ink-b', pos: 10, label: 'b' }]);
   // --check still passes with anchors lines in the journal.
   a.close(); await stopEdwind(ch);
-  const { check, loadConfig } = await import('../server/main.mts');
   const out: string[] = []; assert.equal(check(loadConfig(d2.file), s => out.push(s)), true, out.join('\n'));
-  fs.rmSync(d2.root, { recursive: true, force: true });
 });
 
 test('R8.5 a reloaded journal counts its anchors lines toward compaction, as the running journal does', async () => {
@@ -284,10 +285,21 @@ test('R10.9 capf-candidates wiki: titles, aliases and folders from the notes ind
   a.close();
 });
 
-test('R7.3 sel reaches the other clients with the sender\'s by, is throttled to 20 per second per client, and is never journaled', async () => {
-  const id = note('sel.md', 'abc\n');
-  const a = await client({ kind: 'frame' }), b = await client({ kind: 'frame' }), c = await client({ kind: 'cli' });
-  await a.open(id); await b.open(id); await c.open(id);
+test('R7.3 sel reaches the other clients with the sender\'s by, is throttled to 20 per second per client, and is never journaled', async t => {
+  const d = makeDir(), id = 'sel.md';
+  fs.writeFileSync(path.join(d.dirs.notes, id), 'abc\n');
+  const server = new Server(loadConfig(d.file), makeLog('error'));
+  const [a, b, c] = ['frame', 'frame', 'cli'].map(kind => new EditClient(d.cfg.socket, { kind }));
+  t.after(async () => {
+    t.mock.timers.reset();
+    for (const peer of [a, b, c]) if (peer.sock) peer.close();
+    await server.stop();
+    fs.rmSync(d.root, { recursive: true, force: true });
+  });
+  await server.start();
+  await server.listen();
+  for (const peer of [a, b, c]) { await peer.connect(); assert.equal((await peer.hello()).t, 'welcome'); await peer.open(id); }
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   for (let i = 0; i < 40; i++) a.send({ t: 'sel', buf: id, ranges: [[i % 4, i % 4]] });
   await sync(a); await sync(b); await sync(c);
   const got = b.queue.filter(m => m.t === 'sel' && m.buf === id);
@@ -299,10 +311,14 @@ test('R7.3 sel reaches the other clients with the sender\'s by, is throttled to 
   // Another client's budget is its own; the window slides.
   b.send({ t: 'sel', buf: id, ranges: [[1, 2]] });
   assert.deepEqual((await a.next(m => m.t === 'sel' && m.buf === id)).ranges, [[1, 2]]);
-  await sleep(1050);
+  t.mock.timers.tick(999);
+  a.send({ t: 'sel', buf: id, ranges: [[4, 4]] });
+  await sync(a); await sync(c);
+  assert.ok(!c.queue.some(m => m.t === 'sel' && m.ranges[0][0] === 4), 'the budget is still spent before one second');
+  t.mock.timers.tick(1);
   a.send({ t: 'sel', buf: id, ranges: [[3, 3]] });
   assert.deepEqual((await c.next(m => m.t === 'sel' && m.buf === id && m.ranges[0][0] === 3)).ranges, [[3, 3]]);
-  await sleep(50);
-  assert.equal(journalOf().includes('"sel"'), false, 'sel is presence, never journaled');
-  a.close(); b.close(); c.close();
+  // The edit acknowledgement means the journal has flushed all earlier appends.
+  assert.equal((await a.edit(id, 0, [[0, '', '!']])).t, 'ack');
+  assert.equal(journalOf(id, d).includes('"sel"'), false, 'sel is presence, never journaled');
 });

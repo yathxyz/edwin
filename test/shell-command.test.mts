@@ -3,13 +3,14 @@
 // the region on standard input and C-u M-| replacing it, :! and :{range}!, and the ! operator. A filter replaces
 // the text only when its command exits 0. C-g kills a command waited for; nothing starts while the image replays,
 // in a web frame or with no host.proc. Headless Edwin on the Node host, with the desktop program's host.proc stood
-// in by fake-proc.mts (sh, sort, printf, sleep from PATH). One Edwin per process, so the cases run in order.
+// in by fake-proc.mts (real shell tools from PATH). One Edwin per process, so the cases run in order.
 // Run: node --test test/shell-command.test.mts
-import { test, after } from 'node:test';
+import { test, after, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
@@ -30,10 +31,16 @@ host.files = { cwd: root, exists: (p: string) => fs.existsSync(p), resolve: (p: 
 after(() => { for (const id of proc.running()) proc.kill(id, 'KILL'); fs.rmSync(root, { recursive: true, force: true }); });
 
 const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await new Promise(r => setTimeout(r, 10)); } };
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const isProcErr = (e: unknown) => L.S.conditionIs(e, 'process-error');
 const lastCall = () => proc.calls[proc.calls.length - 1];
 const output = () => Ed.getBuffer('*Shell Command Output*');
+/* Pass a newline to a shell blocked in read, independent of when it gets scheduled. */
+function shellGate(t: TestContext, name: string) {
+  execFileSync('mkfifo', [path.join(root, name)]);
+  const writer = fs.openSync(path.join(root, name), 'r+');
+  t.after(() => fs.closeSync(writer));
+  return () => { fs.writeSync(writer, '\n'); };
+}
 /* A fresh buffer holding TEXT, alone in the frame, point at its start, in Normal state. */
 const fresh = (text: string) => {
   Ed.deleteOtherWindows();
@@ -89,7 +96,7 @@ test('C-u M-| replaces the region with sort\'s output, as one undo step; M-! is 
   assert.equal(E.echo, 'from normal');
 });
 
-test('a failing filter, a cut or non-UTF-8 output, a buffer changed meanwhile: the text is left as it was', async () => {
+test('a failing filter, a cut or non-UTF-8 output, a buffer changed meanwhile: the text is left as it was', async t => {
   const b = fresh('b\na\n');
   for (const [cmd, why] of [['sort; exit 3', /exited abnormally with code 3; the text is left as it was/], ['printf "\\377"', /not UTF-8.*left as it was/], ['kill -TERM $$', /terminated; the text is left as it was/], ['head -c 17000000 /dev/zero', /passed 16 MiB; the text is left as it was/]] as [string, RegExp][]) {
     const replaced = await L.evalText(`(shell-command-on-region 1 5 ${JSON.stringify(cmd)} #t)`);
@@ -105,11 +112,13 @@ test('a failing filter, a cut or non-UTF-8 output, a buffer changed meanwhile: t
   /* A command that succeeds but writes to its error: the error is shown, not put in the text. */
   await keys(':'); await type('%!sort; echo careful >&2\n'); await settled();
   assert.equal(b.text, 'a\nb\n'); assert.equal(E.echo, 'careful');
-  /* The buffer changes while the command runs (a timer's edit): nothing is replaced. */
+  /* Another callback edits the buffer before the filter is allowed to return. */
   b.text = 'b\na\n'; b.modified = false;
-  const run = L.evalText('(shell-command-on-region 1 5 "sleep 0.3; sort" #t)') as Promise<unknown>;
-  await sleep(100);
+  const release = shellGate(t, 'filter-gate');
+  const run = L.evalText('(shell-command-on-region 1 5 "read -r gate < filter-gate; sort" #t)') as Promise<unknown>;
+  await until(() => proc.running().length === 1, 'the filter');
   Ed.runCallback(() => { b.pt = b.rope.length; Ed.insertText(b, 'c\n'); });
+  release();
   assert.equal(await run, false);
   assert.equal(b.text, 'b\na\nc\n');
   assert.match(E.echo, /The buffer changed while the command ran/);
@@ -216,7 +225,7 @@ test('M-! shows one line in the echo area and more in *Shell Command Output*; C-
 
 test('C-g stops a command waited for and kills its child', async () => {
   fresh('x\n');
-  await keys('M-!'); await type('sleep 30');
+  await keys('M-!'); await type('tail -f /dev/null');
   Ed.feedKey('RET');   /* not waited for: the loop is not idle again until the command ends */
   await until(() => proc.running().length === 1, 'the child');
   const id = proc.running()[0];
@@ -229,30 +238,32 @@ test('C-g stops a command waited for and kills its child', async () => {
   assert.equal(E.echo, 'after');
 });
 
-test('M-& streams into *Async Shell Command*, leaving compile\'s error list and command alone; a trailing & in M-! does the same', async () => {
+test('M-& streams into *Async Shell Command*, leaving compile\'s error list and command alone; a trailing & in M-! does the same', async t => {
   fresh('x\n');
   L.evalText('(set! compile-command "make -k ")');
   const errorsBefore = L.evalText('next-error--errors');
-  await keys('M-&'); await type('echo first; sleep 0.4; echo second\n');
+  const release = shellGate(t, 'stream-gate'), command = 'echo first; read -r gate < stream-gate; echo second';
+  await keys('M-&'); await type(command + '\n');
   const a = () => Ed.getBuffer('*Async Shell Command*');
   await until(() => a() && a().text.includes('first\n'), 'the first line');
   assert.ok(!a().text.includes('second'), 'shown as it comes');
   assert.equal(a().mode, 'async-shell-command-mode'); assert.equal(a().readOnly, true);
   assert.equal(E.current.name, '*shell-scratch*', 'not selected');
+  release();
   await until(() => /\n\nShell command finished at /.test(a().text), 'the status line');
   assert.match(a().text, /^first\nsecond\n\nShell command finished at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d, duration \d+\.\d\d s\n$/, 'no header');
-  assert.deepEqual(lastCall().argv, ['sh', '-c', 'exec </dev/null\necho first; sleep 0.4; echo second']);
+  assert.deepEqual(lastCall().argv, ['sh', '-c', 'exec </dev/null\n' + command]);
   assert.equal(L.get('compile-command'), 'make -k ');
   assert.equal(L.evalText('next-error--errors'), errorsBefore);
   /* M-! with a trailing &. */
   await keys('M-!'); await type('echo bg &\n');
   await until(() => /^bg\n\nShell command finished/.test(a().text), 'the async run');
   /* C-c C-k in the buffer interrupts it; killing the buffer kills its child. */
-  await L.evalText('(async-shell-command "sleep 30")');
+  await L.evalText('(async-shell-command "tail -f /dev/null")');
   Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === a()));
   await keys('C-c C-k');
   await until(() => /Shell command interrupted/.test(a().text), 'interrupted');
-  await L.evalText('(async-shell-command "sleep 30")');
+  await L.evalText('(async-shell-command "tail -f /dev/null")');
   await until(() => proc.running().length === 1, 'the child');
   L.call('kill-buffer', [a()]);
   await until(() => proc.running().length === 0, 'no child left');
@@ -298,9 +309,9 @@ test('R16.15: no shell command starts while the image replays', async () => {
   }
   /* An ex line run by a replayed form (evil-ex-execute reports its error rather than raising it). */
   E.echo = '';
-  Ed.proc.replay(() => L.evalText('(evil-ex-execute "%!sort")'));
-  await until(() => /No process here/.test(E.echo), 'the refusal');
-  await sleep(50);
+  await Ed.proc.replay(() => L.evalText('(evil-ex-execute "%!sort")'));
+  assert.match(E.echo, /No process here/, 'the ex command completed with its refusal');
+  await until(() => !Ed.proc.replaying(), 'the replay guard to clear');
   assert.equal(proc.calls.length, n, 'nothing spawned');
   assert.equal(b.text, 'b\na\n');
 });

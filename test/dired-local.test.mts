@@ -26,7 +26,7 @@ put('proj/a.txt', 'ay\n'); put('proj/b.txt', 'bee\n'); put('proj/sub/in.txt', 'i
 fs.symlinkSync('a.txt', at('proj/link')); fs.symlinkSync('sub', at('proj/sublink'));
 
 /* host.files as host-native.ts shapes it, over node:fs. */
-let readdirs = 0;
+let readdirs = 0, lstats = 0;
 let localSshProbes = 0;
 const resolve = (n: string) => {
   if (n.startsWith('/ssh:')) { localSshProbes++; assert.fail(`local filesystem received SSH path ${n}`); }
@@ -48,6 +48,7 @@ const files = {
   temp: [TEMP],
   tree: {
     entry(p: string) {
+      lstats++;
       let st: fs.Stats;
       try { st = fs.lstatSync(p); } catch (e) { return null; }
       const e: { kind: string; size: number; mtime: number; mode: number; target?: string; dir?: boolean } =
@@ -312,18 +313,23 @@ test('listings under the temporary directory or of a --private session are not f
   fs.rmSync(TEMP, { recursive: true }); fs.rmSync(at('priv'), { recursive: true });
 });
 
-test('a quiet directory costs a look one lstat and no readdir; a name made in the tick of the read is still seen', async () => {
+test('a quiet directory costs a look one lstat and no readdir; a name made in the tick of the read is still seen', async t => {
   dropListings();
   const dir = at('quiet');
   put('quiet/a.txt');
-  const old = new Date(Date.now() - 60000); fs.utimesSync(dir, old, old);
+  const stamp = Math.floor(Date.now() / 1000) * 1000;
+  t.mock.method(Date, 'now', () => stamp);
+  const old = new Date(stamp - 60_000); fs.utimesSync(dir, old, old);
   await dired('quiet');
   const look = (): number => L.call('auto-revert-buffers', []);
   assert.equal(look(), 0, 'the first look reads the names, the same');
-  const n = readdirs;
+  const n = readdirs, stats = lstats;
   assert.equal(look(), 0); assert.equal(look(), 0);
   assert.equal(readdirs, n, 'the directory\'s time has not moved and is long past: no readdir');
+  assert.equal(lstats - stats, 2, 'one lstat per quiet look');
   put('quiet/b.txt');
+  const recent = new Date(stamp);
+  fs.utimesSync(dir, recent, recent);
   assert.equal(look(), 1); await Ed.whenIdle();
   assert.ok(names().includes('b.txt'));
   /* Its time is now recent: a name made with the time put back as it was (the same tick) is still caught. */
@@ -337,7 +343,7 @@ test('a quiet directory costs a look one lstat and no readdir; a name made in th
   fs.rmSync(dir, { recursive: true });
 });
 
-test('a listing of 10000 names follows its directory; one cut at 10000 is not followed', async (t) => {
+test('a listing of 10000 names follows its directory; one cut at 10000 is not followed', async () => {
   dropListings();
   const dir = at('big');
   fs.mkdirSync(dir);
@@ -346,9 +352,10 @@ test('a listing of 10000 names follows its directory; one cut at 10000 is not fo
   const b = cur(), look = (): number => L.call('auto-revert-buffers', []);
   look();
   fs.writeFileSync(path.join(dir, 'f9999'), '');
-  const t0 = performance.now(), n = look(), ms = performance.now() - t0;
-  t.diagnostic(`a look that reads 10000 names: ${ms.toFixed(1)} ms`);
-  assert.equal(n, 1); await Ed.whenIdle();
+  const reads = readdirs, stats = lstats;
+  assert.equal(look(), 1); await Ed.whenIdle();
+  assert.equal(readdirs - reads, 2, 'name check and one refreshed listing');
+  assert.equal(lstats - stats, 10001, 'one metadata lookup per name plus the directory time check');
   assert.equal(names().length, 10000);
   fs.writeFileSync(path.join(dir, 'g'), '');
   assert.equal(look(), 1, 'the 10001st name is seen'); await Ed.whenIdle();
