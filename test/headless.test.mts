@@ -215,10 +215,71 @@ test('threaded ranged substitute commits only on its original revision', async t
   });
 });
 
+test('standalone gptel sends through the registered Scheme backend, not a stale adapter of the same name', { timeout: 5000 }, async t => {
+  const name = 'backend-cutover', old = 'https://fixture.invalid/old', endpoint = 'https://fixture.invalid/new';
+  const requests: { url: string; model: string }[] = [];
+  const fetch = t.mock.method(globalThis, 'fetch', async (url: string, opts: RequestInit) => {
+    if (opts.method === 'HEAD') return new Response();
+    requests.push({ url, model: JSON.parse(String(opts.body)).model });
+    return new Response('data: {"choices":[{"delta":{"content":"recorded backend reply"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      { headers: { 'content-type': 'text/event-stream' } });
+  });
+  ed.eval(`(gptel-make-openai "${name}" :url "${old}" :key #f :models '("old"))`);
+  ed.eval(`(define cutover (ai-backend "${name}" 'openai-chat "${endpoint}" "new" #f '()))`);
+  assert.equal(ed.eval(`(assq-ref (ai-backend-info "${name}") 'endpoint)`), old, 'construction does not replace the old registration');
+  assert.equal(ed.eval(`(ai-register-backend! cutover)`), ed.eval(`(ai-backend-ref '${name})`));
+  assert.equal(fetch.mock.callCount(), 0, 'configuration does not contact any endpoint');
+  const preset = ed.L.get('gptel-preset'), backend = ed.L.get('gptel-backend');
+  try {
+    await fresh();
+    ed.L.set('gptel-preset', 'default'); ed.L.set('gptel-backend', name);
+    await ed.type('iA typed prompt');
+    await ed.keys('C-c i');
+    const job = ed.Ed.jobs.list().find((j: Edwin) => j.owner === ed.E.current && j.kind === 'ai');
+    assert.ok(job, 'the existing insert-state binding started a job');
+    await job.promise;
+    assert.match(ed.text(), /recorded backend reply/);
+    assert.deepEqual(requests, [{ url: endpoint, model: 'new' }]);
+  } finally {
+    ed.L.set('gptel-preset', preset); ed.L.set('gptel-backend', backend);
+    await ed.keys('ESC');
+  }
+});
+
+test('the standalone remember tool waits for approval before touching memory', { timeout: 5000 }, async t => {
+  const { EdAI: ai } = globalThis as Globals, file = 'test-memory.org', fact = 'A durable note.';
+  const current = ed.L.get('gptel-memory-file');
+  ed.L.set('gptel-memory-file', file);
+  try {
+    assert.equal(ai.memoryText(), '');
+    assert.equal(ed.Ed.Store.get(file), null, 'reading missing memory does not create it');
+    for (const yes of [false, true]) {
+      const entered = Promise.withResolvers<string>(), answer = Promise.withResolvers<string>();
+      const mini = t.mock.method(ed.Ed, 'readMini', (prompt: string) => { entered.resolve(prompt); return answer.promise; });
+      const saving = ai.tools.remember.execute({ fact });
+      try {
+        assert.match(await entered.promise, /"A durable note\." to "test-memory\.org"/);
+        assert.equal(ed.Ed.Store.get(file), null, 'no write while approval is unresolved');
+      } finally {
+        answer.resolve(yes ? 'yes' : 'no');
+        await saving; await ed.Ed.whenIdle();
+        mini.mock.restore();
+      }
+      if (yes) assert.match(ed.Ed.Store.get(file), /A durable note\./);
+      else assert.equal(ed.Ed.Store.get(file), null);
+    }
+  } finally {
+    ed.L.set('gptel-memory-file', current);
+    ed.Ed.Store.del(file);
+  }
+});
+
 test('gptel rewrite keeps the selected buffer and revision through confirmation', async t => {
   const { EdAI: ai } = globalThis as Globals, name = 'rewrite-fixture', preset = ed.L.get('gptel-preset');
   ai.presets[name] = { name, backend: name };
   ed.L.set('gptel-preset', name);
+  const endpoint = 'https://rewrite.invalid/v1/chat/completions';
+  ed.eval(`(ai-register-backend! (ai-backend "${name}" 'openai-chat "${endpoint}" "fixture" #f '()))`);
   try {
     for (const phase of ['instruction', 'answer', 'approval', 'closed', 'switch']) await t.test(phase, async st => {
       await fresh();
@@ -227,13 +288,13 @@ test('gptel rewrite keeps the selected buffer and revision through confirmation'
       const reading = Promise.withResolvers<void>(), instruction = Promise.withResolvers<string>();
       const requested = Promise.withResolvers<string>(), answer = Promise.withResolvers<{ text: string }>();
       const confirming = Promise.withResolvers<void>(), approval = Promise.withResolvers<string>();
-      ai.backends[name] = {
-        name, kind: 'openai', models: ['fixture'], available: () => true,
-        stream(req: { messages: { content: string }[] }) {
-          requested.resolve(req.messages.at(-1)!.content);
-          return answer.promise;
-        },
-      };
+      st.mock.method(globalThis, 'fetch', async (url: string, opts: RequestInit) => {
+        assert.equal(url, endpoint);
+        if (opts.method === 'HEAD') return new Response();
+        requested.resolve(JSON.parse(String(opts.body)).messages.at(-1).content);
+        const { text } = await answer.promise;
+        return Response.json({ choices: [{ message: { content: text }, finish_reason: 'stop' }] });
+      });
       const readMini = ed.Ed.readMini;
       st.mock.method(ed.Ed, 'readMini', (prompt: string, ...args: unknown[]) => {
         if (prompt === 'Rewrite instruction: ') { reading.resolve(); return instruction.promise; }
@@ -287,7 +348,6 @@ test('gptel rewrite keeps the selected buffer and revision through confirmation'
   } finally {
     ed.L.set('gptel-preset', preset);
     delete ai.presets[name];
-    delete ai.backends[name];
   }
 });
 

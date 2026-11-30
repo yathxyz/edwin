@@ -22,18 +22,14 @@ type AIResult = { text: string; truncated?: boolean; tier?: string; usage?: unkn
 type AISendResult = AIResult & { backend: AIBackend; model: string; tried: string[] };
 /* true, or why the backend cannot answer here */
 type AIAvail = true | string;
-type AIBackendBase = {
-  name: string; models: string[];
+type AIBackend = EdAIBackend;
+type AIPageAdapter = {
   _avail?: AIAvail | Promise<AIAvail>;
   available(): AIAvail | Promise<AIAvail>;
   stream(req: AIStreamRequest, o: AIStreamOpts): Promise<AIResult>;
 };
-type AIClaudeBackend = AIBackendBase & { kind: 'claude' };
-type AIHttpBackend = AIBackendBase & { kind: 'openai' | 'anthropic'; key?: SchemeValue; url: string; streamOn: boolean; headers: Record<string, string> };
-type AIMcpBackend = AIBackendBase & { kind: 'mcp'; server: string; tool: string };
-type AIBackend = AIClaudeBackend | AIHttpBackend | AIMcpBackend;
-/* what the gptel-make-* constructors take (the plist, keys camelCased) */
-type AIBackendOpts = { name?: string; host?: string; endpoint?: string; protocol?: string; key?: SchemeValue; models?: string[]; stream?: boolean; headers?: Record<string, string>; server?: string; tool?: string };
+type AIHttpOptions = { key: unknown; streamOn: boolean; headers: Record<string, string> };
+type AIMcpTarget = { server: string; tool: string };
 type AIPreset = {
   name: string; description: string; system: string; backend: string | null; model: string | null; modelTier: string;
   temperature: number | undefined; maxTokens: number | undefined; tools: string[]; memory: boolean;
@@ -67,6 +63,8 @@ type AIRewriteTarget = { b: EdBuffer; ver: number; s: number; e: number };
 type AIRewrite = AIRewriteTarget & { text: string; tail: number };
 type AIChatTurn = { role: 'user' | 'assistant'; label?: string; lines: string[] };
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, EC = globalThis.EvilCore;
+// Native Edwin also uses the generator evaluator for live Scheme, but owns its page-style adapters.
+const daemonImage = Ed.host.kind === 'node' && globalThis.SCHEME_MODE === 'gen';
 const { intern, signal, truthy, listOf, arr, NIL, Sym } = L;
 const { D, CMD } = L;
 const cur = () => E.current;
@@ -86,6 +84,78 @@ L.defvar('gptel-chat-directory', 'roam/chats/', 'Prefix of the files gptel chats
 L.defvar('gptel-memory-file', 'roam/chats/memory.org', 'Long-term notes sent as context with every assistant request.');
 L.defvar('gptel-max-rounds', 8, 'Most tool rounds one request may make.');
 
+/* ---------- backend data and registry, shared with edwind ---------- */
+const httpDefaults = Object.freeze({
+  'openai-chat': Object.freeze({ base: 'https://api.openai.com', path: '/v1/chat/completions' }),
+  anthropic: Object.freeze({ base: 'https://api.anthropic.com', path: '/v1/messages' }),
+});
+function endpointFor(adapter: EdAIHttpAdapter, base: string = httpDefaults[adapter].base, path: string = httpDefaults[adapter].path) {
+  return base.replace(/\/+$/, '') + '/' + path.replace(/^\/+/, '');
+}
+class Backend<A extends string, C> implements EdAIBackend<A, C> {
+  declare readonly name: string;
+  declare readonly adapter: A;
+  declare readonly endpoint: string;
+  declare readonly model: string | false;
+  declare readonly credential: C;
+  declare readonly fileRules: unknown;
+  declare readonly models: readonly string[];
+  declare readonly tiers: Readonly<Record<string, string>>;
+  constructor(name: string, adapter: A, endpoint: string, model: string | false, credential: C,
+      fileRules: unknown, models?: readonly string[], tiers: Record<string, string> = {}) {
+    if (!name || !adapter || !endpoint) signal('user-error', 'ai-backend needs a name, adapter and endpoint');
+    if (/^[a-z][a-z\d+.-]*:\/\/[^/?#]*@/i.test(endpoint)) signal('user-error', 'ai-backend: credentials do not belong in endpoint URLs');
+    this.name = name; this.adapter = adapter; this.endpoint = endpoint;
+    this.model = model; this.credential = credential; this.fileRules = fileRules;
+    this.models = Object.freeze(models ? [...models] : model === false ? [] : [model]);
+    this.tiers = Object.freeze(Object.assign(Object.create(null), tiers));
+    Object.freeze(this);
+  }
+  __print() { return `#<gptel-backend ${this.name}>`; }
+  toString() { return this.__print(); }
+  toJSON() { return this.__print(); }
+}
+const backends = new Map<string, AIBackend>();
+let backendHost: EdAIBackendHost;
+function register<B extends AIBackend>(backend: B, options: EdAIBackendOptions = {}): B {
+  backendHost.bind(backend, options);
+  backends.set(backend.name, backend);
+  return backend;
+}
+globalThis.EdAIBackends = {
+  entries: backends, httpDefaults, endpointFor, register,
+  create: (...args) => new Backend(...args),
+  is: (value): value is AIBackend => value instanceof Backend,
+  useHost: host => { backendHost = host; },
+};
+function backendRef(value: SchemeValue, who: string): AIBackend {
+  if (value instanceof Backend) return value;
+  const name = strOf(value);
+  const b = name === null ? undefined : backends.get(name);
+  if (!b) return signal('user-error', `${who}: no such backend (gptel-backends lists them)`);
+  return b;
+}
+function rulesOf(v: SchemeValue) {
+  if (!L.isList(v)) return signal('wrong-type-argument', 'ai-backend: file-rules must be a proper list');
+  return v;
+}
+D('ai-backend', 'name adapter endpoint model credential file-rules', 'Construct backend data without registering or contacting it.', ([name, adapter, endpoint, model, credential, rules]: SchemeValue[]) =>
+  new Backend(str(name), strOf(adapter) ?? str(adapter), str(endpoint), str(model), backendHost.credential(credential, false), rulesOf(rules)));
+D('ai-register-backend!', 'backend', 'Register BACKEND on this editor owner. A name replaces its previous registration.', ([b]: SchemeValue[]) => {
+  if (!(b instanceof Backend)) return signal('wrong-type-argument', 'ai-register-backend!: expected a backend');
+  return register(b);
+});
+D('ai-backend-ref', 'name', 'Look up a registered backend by NAME.', ([name]: SchemeValue[]) => backendRef(name, 'ai-backend-ref'));
+D('ai-backend-info', 'backend', 'Backend data as an alist, with no transport options or secret bytes.', ([x]: SchemeValue[]) => {
+  const b = backendRef(x, 'ai-backend-info');
+  return listOf([
+    L.cons(intern('name'), b.name), L.cons(intern('adapter'), intern(b.adapter)), L.cons(intern('endpoint'), b.endpoint),
+    L.cons(intern('model'), b.model), L.cons(intern('credential'), b.credential as SchemeValue), L.cons(intern('file-rules'), b.fileRules as SchemeValue),
+    L.cons(intern('models'), listOf([...b.models])), L.cons(intern('tiers'), listOf(Object.entries(b.tiers).map(([k, v]) => L.cons(intern(k), v)))),
+  ]);
+});
+D('gptel-backends', '', 'Names of the defined backends.', () => listOf([...backends.keys()]));
+D('gptel-backend?', 'x', '#t if X is a backend value.', ([x]: SchemeValue[]) => x instanceof Backend);
 /* ---------- errors: one shape for every provider ---------- */
 class AIError extends Error {
   declare code: string;
@@ -141,18 +211,20 @@ function migrateKeys() {
   if (Ed.host.files) return;   // a file system never held them
   for (const n of Ed.Store.list()) if (n.startsWith(KEY_PFX)) { const v = Ed.Store.get(n); if (v && !getKey(n.slice(KEY_PFX.length))) setKey(n.slice(KEY_PFX.length), v); Ed.Store.del(n); }
 }
-try { migrateKeys(); } catch (e) { console.error(e); }
+if (!daemonImage) {
+  try { migrateKeys(); } catch (e) { console.error(e); }
+}
 /* :key may be a string, a procedure returning a string, or 'store (the stored key). Absent means stored. */
-function keyOf(b: AIHttpBackend) {
-  const k = b.key;
-  if (typeof k === 'function') { const v = L.apply(k, []); return typeof v === 'string' && v ? v : null; }
+function keyOf(name: string, k: unknown) {
+  if (k === false) return null;
+  if (typeof k === 'function') { const v = L.apply(k as SchemeProcedure, []); return typeof v === 'string' && v ? v : null; }
   if (typeof k === 'string' && k !== 'store') return k;
-  return getKey(b.name);
+  return getKey(name);
 }
 
 /* ---------- helpers shared by the HTTP backends ---------- */
 const joinRounds = (a: string, b: string) => a && b ? a + '\n\n' + b : a || b;
-async function doFetch(b: AIBackend, url: string, headers: Record<string, string>, body: unknown, signal: AbortSignal | undefined) {
+async function doFetch(b: AIPageAdapter, url: string, headers: Record<string, string>, body: unknown, signal: AbortSignal | undefined) {
   let resp: Response;
   try { resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal, mode: 'cors' }); }
   catch (e) {
@@ -195,7 +267,7 @@ async function runTool(tools: AITool[] | undefined, name: string | undefined, in
 /* Probe the endpoint once per session: any HTTP answer means reachable; a TypeError inside the
    artifact means the page's CSP refused the host. Outside the artifact a failed probe does not block
    (CORS on HEAD differs from POST at some providers): the real request reports its own error. */
-function probeAvailable(b: AIBackend, url: string) {
+function probeAvailable(b: AIPageAdapter, url: string) {
   if (b._avail !== undefined) return b._avail;
   if (cspBlocked.has(hostOf(url))) return (b._avail = SANDBOX);
   b._avail = (async (): Promise<AIAvail> => {
@@ -206,16 +278,13 @@ function probeAvailable(b: AIBackend, url: string) {
 }
 
 /* ---------- backends ---------- */
-const backends: Record<string, AIBackend> = {};
-function register(b: AIBackend) { backends[b.name] = b; return b.name; }
 
 /* Sample codes that mean "not usable here or right now" (sample.d.ts): another backend may answer. */
 const SAMPLE_TRANSIENT = new Set(['tools_unavailable', 'capability_disabled', 'capability_removed', 'not_declared', 'upstream_error']);
 /* Claude through the artifact's sample capability: no system role, so instructions go in a leading
    user turn; page tools pass straight through; the tier comes from the preset or gptel-model. */
-function makeClaude(o: AIBackendOpts) {
-  const b: AIClaudeBackend = {
-    name: o.name || 'Claude', kind: 'claude', models: ['default', 'quick', 'complex'],
+function makeClaude(): AIPageAdapter {
+  return {
     async available() {
       if (!hasClaude()) return 'Claude is available in the published artifact only';
       if (!(await useCap('sample'))) return 'Claude sampling is not available in this view';
@@ -246,21 +315,18 @@ function makeClaude(o: AIBackendOpts) {
       }
     },
   };
-  return register(b);
 }
 
 /* OpenAI chat completions over fetch, with SSE streaming and the function-calling loop. Also
    covers xAI, OpenRouter, Groq, Mistral, Ollama and llama.cpp. */
-function makeOpenAI(o: AIBackendOpts & { name: string }) {
-  const host = o.host || 'api.openai.com', endpoint = o.endpoint || '/v1/chat/completions';
-  const url = /^https?:\/\//.test(host) ? host + endpoint : `${o.protocol || 'https'}://${host}${endpoint}`;
-  const b: AIHttpBackend = {
-    name: o.name, kind: 'openai', models: o.models || [], key: o.key, url, streamOn: o.stream !== false, headers: o.headers || {},
-    available() { return probeAvailable(b, url); },
+function makeOpenAI(b: AIBackend, { key, streamOn, headers: extra }: AIHttpOptions): AIPageAdapter {
+  const url = b.endpoint;
+  const transport: AIPageAdapter = {
+    available() { return probeAvailable(transport, url); },
     async stream(req, { onText, signal }) {
-      const key = keyOf(b);
-      const headers: Record<string, string> = { 'content-type': 'application/json', ...b.headers };
-      if (key) headers.authorization = 'Bearer ' + key;
+      const headers: Record<string, string> = { 'content-type': 'application/json', ...extra };
+      const secret = keyOf(b.name, key);
+      if (secret) headers.authorization = 'Bearer ' + secret;
       const msgs: AIOpenAIWireMsg[] = [];
       for (const m of req.messages) if (m.role === 'system' || m.role === 'user' || m.role === 'assistant') msgs.push({ role: m.role, content: m.content });
       const tools = req.tools && req.tools.length ? req.tools.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.inputSchema || { type: 'object', properties: {} } } })) : undefined;
@@ -272,14 +338,14 @@ function makeOpenAI(o: AIBackendOpts & { name: string }) {
       let text = '', usage: unknown;
       const maxRounds = req.maxRounds || 8;
       for (let round = 0; round < maxRounds; round++) {
-        const body: Record<string, unknown> = { model: req.model, messages: msgs, stream: b.streamOn };
+        const body: Record<string, unknown> = { model: req.model, messages: msgs, stream: streamOn };
         if (tools) body.tools = tools;
         if (req.maxTokens) body[tokensParam] = req.maxTokens;
         if (typeof req.temperature === 'number' && !reasoning) body.temperature = req.temperature;
-        const resp = await doFetch(b, url, headers, body, signal);
+        const resp = await doFetch(transport, url, headers, body, signal);
         let content = '', finish: string | null = null;
         const calls: { id: string; name: string; args: string }[] = [];
-        if (b.streamOn && /text\/event-stream/.test(resp.headers.get('content-type') || '')) {
+        if (streamOn && /text\/event-stream/.test(resp.headers.get('content-type') || '')) {
           await readSSE(resp, d => {
             const j = parseJSON(d) as AIOpenAIAnswer | null; if (!j) return;
             if (j.error) throw streamError(b.name, j.error);
@@ -319,20 +385,18 @@ function makeOpenAI(o: AIBackendOpts & { name: string }) {
       return { text, usage, truncated: true, rounds: maxRounds };
     },
   };
-  return register(b);
+  return transport;
 }
 
 /* The Anthropic Messages API: x-api-key, SSE content_block events, and the tool_use / tool_result loop. */
-function makeAnthropic(o: AIBackendOpts & { name: string }) {
-  const host = o.host || 'api.anthropic.com', endpoint = o.endpoint || '/v1/messages';
-  const url = /^https?:\/\//.test(host) ? host + endpoint : `${o.protocol || 'https'}://${host}${endpoint}`;
-  const b: AIHttpBackend = {
-    name: o.name, kind: 'anthropic', models: o.models || ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'], key: o.key, url, streamOn: o.stream !== false, headers: o.headers || {},
-    available() { return probeAvailable(b, url); },
+function makeAnthropic(b: AIBackend, { key, streamOn, headers: extra }: AIHttpOptions): AIPageAdapter {
+  const url = b.endpoint;
+  const transport: AIPageAdapter = {
+    available() { return probeAvailable(transport, url); },
     async stream(req, { onText, signal }) {
-      const key = keyOf(b);
-      const headers: Record<string, string> = { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true', ...b.headers };
-      if (key) headers['x-api-key'] = key;
+      const headers: Record<string, string> = { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true', ...extra };
+      const secret = keyOf(b.name, key);
+      if (secret) headers['x-api-key'] = secret;
       const system = req.messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
       const msgs: { role: string; content: string | unknown[] }[] = [];
       for (const m of req.messages) {
@@ -346,15 +410,15 @@ function makeAnthropic(o: AIBackendOpts & { name: string }) {
       let text = '', usage: unknown;
       const maxRounds = req.maxRounds || 8;
       for (let round = 0; round < maxRounds; round++) {
-        const body: Record<string, unknown> = { model: req.model, max_tokens: req.maxTokens || 4096, messages: msgs, stream: b.streamOn };
+        const body: Record<string, unknown> = { model: req.model, max_tokens: req.maxTokens || 4096, messages: msgs, stream: streamOn };
         if (system) body.system = system;
         if (tools) body.tools = tools;
         if (req.effort) body.output_config = { effort: req.effort };
-        const resp = await doFetch(b, url, headers, body, signal);
+        const resp = await doFetch(transport, url, headers, body, signal);
         const blocks: AIAnthropicBlock[] = [];
         let content = '', stop: string | null | undefined = null;
         const addText = (s: string | undefined) => { if (!s) return; content += s; onText(joinRounds(text, content)); };
-        if (b.streamOn && /text\/event-stream/.test(resp.headers.get('content-type') || '')) {
+        if (streamOn && /text\/event-stream/.test(resp.headers.get('content-type') || '')) {
           await readSSE(resp, d => {
             const j = parseJSON(d) as AIAnthropicEvent | null; if (!j) return;
             switch (j.type) {
@@ -400,7 +464,7 @@ function makeAnthropic(o: AIBackendOpts & { name: string }) {
       return { text, usage, truncated: true, rounds: maxRounds };
     },
   };
-  return register(b);
+  return transport;
 }
 
 /* A chat tool on one of the viewer's claude.ai connectors, through the artifact's mcp capability:
@@ -408,19 +472,18 @@ function makeAnthropic(o: AIBackendOpts & { name: string }) {
    result's text blocks. No streaming; page tools are not offered (the connector cannot call back). */
 /* Upstream throttling and outages arrive as server_unavailable (mcp.d.ts); the others mean the connector is not usable from here. */
 const MCP_TRANSIENT = new Set(['server_unavailable', 'server_not_connected', 'server_not_found', 'not_in_manifest', 'upstream_error']);
-function makeMcp(o: AIBackendOpts & { name: string; server: string }) {
-  const b: AIMcpBackend = {
-    name: o.name, kind: 'mcp', server: o.server, tool: o.tool || 'chat', models: o.models || [],
+function makeMcp(b: AIBackend, { server, tool }: AIMcpTarget): AIPageAdapter {
+  return {
     async available() {
       if (!hasClaude()) return 'Claude connectors are available in the published artifact only';
-      if (!(await useCap('mcp'))) return `the mcp capability is not available in this view: publish with capabilities {mcp: {servers: [{server: "${b.server}", tools: ["${b.tool}"]}]}}`;
+      if (!(await useCap('mcp'))) return `the mcp capability is not available in this view: publish with capabilities {mcp: {servers: [{server: "${server}", tools: ["${tool}"]}]}}`;
       return true;
     },
     async stream(req, { onText, signal }) {
       const mcp = await useCap('mcp') as AIMcp | null;
       if (!mcp) throw new AIError('unavailable', 'the mcp capability is not available in this view');
       let res: AIMcpResult;
-      try { res = await mcp.callTool(b.server, b.tool, { messages: req.messages.map(m => ({ role: m.role, content: m.content })), model: req.model }, { signal }); }
+      try { res = await mcp.callTool(server, tool, { messages: req.messages.map(m => ({ role: m.role, content: m.content })), model: req.model }, { signal }); }
       catch (e) {
         if (!e || e.code === undefined) throw e;
         if (e.code === 'cancelled') throw cancelled();
@@ -435,11 +498,40 @@ function makeMcp(o: AIBackendOpts & { name: string; server: string }) {
       return { text };
     },
   };
-  return register(b);
 }
+const pageAdapters = new WeakMap<AIBackend, AIPageAdapter>();
+function mcpTarget(endpoint: string): AIMcpTarget {
+  const k = endpoint.indexOf('/');
+  return { server: k < 0 ? endpoint : endpoint.slice(0, k), tool: k < 0 ? 'chat' : endpoint.slice(k + 1) };
+}
+const pageBackendHost: EdAIBackendHost = {
+  credential(value, legacy) {
+    if (legacy || value === false) return false;  // legacy secrets only reach the page adapter
+    return signal('wrong-type-argument', 'ai-backend: this owner accepts #f for credential');
+  },
+  bind(b, options) {
+    if (pageAdapters.has(b)) return;
+    const http = { key: options.key ?? false, streamOn: options.stream !== false, headers: options.headers ?? {} };
+    let transport: AIPageAdapter;
+    switch (b.adapter) {
+      case 'artifact-sample': transport = makeClaude(); break;
+      case 'openai-chat': transport = makeOpenAI(b, http); break;
+      case 'anthropic': transport = makeAnthropic(b, http); break;
+      case 'artifact-mcp': transport = makeMcp(b, mcpTarget(b.endpoint)); break;
+      default: return signal('user-error', `ai-register-backend!: adapter ${b.adapter} is not available here`);
+    }
+    pageAdapters.set(b, transport);
+  },
+};
+backendHost = pageBackendHost;
 function mcpManifest() {
   const servers = new Map<string, Set<string>>();
-  for (const n in backends) { const b = backends[n]; if (b.kind !== 'mcp') continue; if (!servers.has(b.server)) servers.set(b.server, new Set()); servers.get(b.server)!.add(b.tool); }
+  for (const b of backends.values()) {
+    if (b.adapter !== 'artifact-mcp') continue;
+    const { server, tool } = mcpTarget(b.endpoint);
+    if (!servers.has(server)) servers.set(server, new Set());
+    servers.get(server)!.add(tool);
+  }
   return { servers: [...servers].map(([server, tools]) => ({ server, tools: [...tools] })) };
 }
 
@@ -512,7 +604,7 @@ defTool('eval_scheme', 'Evaluate Scheme code in the editor and return the printe
   { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] },
   async ({ code }, ctx) => {
     code = String(code);
-    if (!(await confirmInLoop(`Run Scheme ${(code as string).replace(/\s+/g, ' ').slice(0, 60)}?`, ctx && ctx.signal))) return 'The user declined.';
+    if (!(await confirmInLoop(`Run Scheme ${JSON.stringify(code)}?`, ctx && ctx.signal))) return 'The user declined.';
     if (aborted(ctx)) throw new Error('request aborted');
     try { return L.write(L.evalText(code as string)); } catch (e) { throw new Error(Ed.errorText(e)); }
   });
@@ -521,20 +613,25 @@ defTool('insert_text', 'Insert text at point in a buffer (the current one unless
   async ({ text, buffer }, ctx) => {
     const b = buffer ? bufNamed(String(buffer)) : cur();
     if (!b) throw new Error('no buffer named ' + buffer);
-    if (!(await confirmInLoop(`Insert ${String(text).length} chars into ${b.name}?`, ctx && ctx.signal))) return 'The user declined.';
+    if (!(await confirmInLoop(`Insert ${JSON.stringify(text)} into ${JSON.stringify(b.name)}?`, ctx && ctx.signal))) return 'The user declined.';
     if (aborted(ctx) || !alive(b)) throw new Error('request aborted');
     Ed.insertText(b, String(text)); Ed.render(); return 'Inserted.';
   });
 defTool('write_file', 'Save CONTENT as the file NAME (replacing it). The user confirms first.',
   { type: 'object', properties: { name: { type: 'string' }, content: { type: 'string' } }, required: ['name', 'content'] },
   async ({ name, content }, ctx) => {
-    if (!(await confirmInLoop(`Write ${String(content).length} chars to ${name}?`, ctx && ctx.signal))) return 'The user declined.';
+    if (!(await confirmInLoop(`Write ${JSON.stringify(content)} to ${JSON.stringify(name)}?`, ctx && ctx.signal))) return 'The user declined.';
     if (aborted(ctx)) throw new Error('request aborted');
     writeFile(String(name), String(content)); return 'Wrote ' + name;
   });
 defTool('remember', 'Save one durable fact about the user or their preferences to long-term memory (memory.org), shown in future conversations.',
   { type: 'object', properties: { fact: { type: 'string', description: 'One self-contained sentence' } }, required: ['fact'] },
-  ({ fact }) => { remember(String(fact)); return 'Saved to memory.'; });
+  async ({ fact }, ctx) => {
+    const target = memoryFile(), text = String(fact).trim(), signal = ctx?.signal;
+    if (!(await confirmInLoop(`Save ${JSON.stringify(text)} to ${JSON.stringify(target)}?`, signal))) return 'The user declined.';
+    if (signal?.aborted || memoryFile() !== target) throw new Error('memory target changed or request aborted');
+    remember(target, text); return 'Saved to memory.';
+  });
 
 /* Save a file and keep a visiting buffer in step. */
 function writeFile(name: string, content: string) {
@@ -548,14 +645,14 @@ const today = () => new Date().toISOString().slice(0, 10);
 const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3) | 8).toString(16); }));
 const memoryFile = () => String(L.get('gptel-memory-file'));
 const chatDir = () => String(L.get('gptel-chat-directory'));
-function ensureMemory() {
-  if (Ed.Store.get(memoryFile()) === null) Ed.Store.set(memoryFile(), `:PROPERTIES:\n:ID: ${uuid()}\n:END:\n#+title: Assistant memory\n#+filetags: :memory:\n\n`);
+function ensureMemory(target = memoryFile()) {
+  if (Ed.Store.get(target) === null) Ed.Store.set(target, `:PROPERTIES:\n:ID: ${uuid()}\n:END:\n#+title: Assistant memory\n#+filetags: :memory:\n\n`);
 }
-function remember(fact: string) {
-  ensureMemory();
-  writeFile(memoryFile(), (Ed.Store.get(memoryFile()) || '') + `- [${today()}] ${fact.trim()}\n`);
+function remember(target: string, fact: string) {
+  ensureMemory(target);
+  writeFile(target, (Ed.Store.get(target) || '') + `- [${today()}] ${fact}\n`);
 }
-function memoryText() { ensureMemory(); const t = Ed.Store.get(memoryFile()) || ''; return t.length > 20000 ? t.slice(-20000) : t; }
+function memoryText() { const t = Ed.Store.get(memoryFile()) || ''; return t.length > 20000 ? t.slice(-20000) : t; }
 
 /* ---------- requests: build, send with fallback ---------- */
 function presetNamed(name: string) { const p = presets[name]; if (!p) signal('user-error', `No gptel preset named ${name}`); return p; }
@@ -566,9 +663,11 @@ function modelFor(b: AIBackend, req: AIRequest) {
   if (!m && req.presetBackend === b.name) m = req.presetModel;
   if (typeof m === 'string' && m) return m;
   const tier = req.modelTier || 'default';
-  if (b.kind === 'claude') return tier;
-  const ms = b.models || [];
-  if (!ms.length) return req.presetModel || 'default';
+  if (b.adapter === 'artifact-sample') return tier;
+  const tierModel = b.tiers[tier] ?? b.tiers.default;
+  if (tierModel) return tierModel;
+  const ms = b.models;
+  if (!ms.length) return req.presetModel || b.model || 'default';
   return tier === 'complex' ? ms[ms.length - 1] : ms[0];
 }
 /* Try the current backend, then each fallback, on exhaustion or unavailability; ONSTART tells the
@@ -579,17 +678,17 @@ async function send(req: AIRequest, { onText, signal, onStart }: { onText: (t: s
   const tried: string[] = [];
   for (const name of names) {
     if (signal?.aborted) throw cancelled();
-    const b = backends[name];
-    if (!b) { tried.push(`${name}: no such backend`); continue; }
+    const b = backends.get(name), transport = b && pageAdapters.get(b);
+    if (!b || !transport) { tried.push(`${name}: no such backend on this frame`); continue; }
     let ok: unknown;
-    try { ok = await b.available(); } catch (e) { ok = e && e.message || String(e); }
+    try { ok = await transport.available(); } catch (e) { ok = e && e.message || String(e); }
     if (signal?.aborted) throw cancelled();
     if (ok !== true) { tried.push(`${name}: ${ok}`); continue; }
     const r = { ...req, model: modelFor(b, req) };
     if (onStart) onStart(b, r.model);
     let streamed = false;
     try {
-      const res = await b.stream(r, { onText: t => { streamed = true; onText(t); }, signal });
+      const res = await transport.stream(r, { onText: t => { streamed = true; onText(t); }, signal });
       return { ...res, backend: b, model: r.model, tried };
     } catch (e) {
       if (!(e instanceof AIError)) e = new AIError('error', `${name}: ${e && e.message || e}`);
@@ -620,7 +719,7 @@ const isChat = (b: EdBuffer | null | undefined) => !!b && (b.gptel === true || b
    line is an ordinary subheading and belongs to the turn it is in. */
 function isAnswerLabel(label: string) {
   if (label === 'Claude') return true;
-  for (const n in backends) if (label === n || label.startsWith(n + ' ')) return true;
+  for (const n of backends.keys()) if (label === n || label.startsWith(n + ' ')) return true;
   return false;
 }
 /* The closing line of the block LINE opens (#+begin_x or a markdown fence), or null. */
@@ -663,7 +762,7 @@ function presetOfBuffer(b: EdBuffer) {
   if (m && presets[m[1]]) return presets[m[1]];
   return presetNamed(String(L.get('gptel-preset')));
 }
-const labelFor = (b: AIBackend, model: string) => b.kind === 'claude' ? 'Claude' : `${b.name} ${model}`;
+const labelFor = (b: AIBackend, model: string) => b.adapter === 'artifact-sample' ? 'Claude' : `${b.name} ${model}`;
 
 /* The registry is the source of truth for one active request per buffer and explicit abort. */
 const runningAnswers = () => Ed.jobs.list().filter(job => job.kind === 'ai' && job.state === 'running');
@@ -924,15 +1023,16 @@ CMD('gptel-edit-memory', '', '', 'Visit the assistant memory file.', () => { ens
 CMD('gptel-set-preset', async () => [await Ed.readMini('Preset: ', '', () => Object.keys(presets), { require: true, kind: 'gptel-preset', annotate: n => presets[n].description || '' })], 'NAME', 'Make NAME the active preset.', ([n]: SchemeValue[]) => {
   presetNamed(str(n)); L.set('gptel-preset', n); Ed.message(`gptel preset: ${n}`); return false;
 });
-const describeBackend = (n: string) => { const b = backends[n]; return b ? `${b.kind}${b.models && b.models.length ? '  ' + b.models.slice(0, 3).join(', ') + (b.models.length > 3 ? ', ...' : '') : ''}` : ''; };
-CMD('gptel-backend-select', async () => [await Ed.readMini('Backend: ', '', () => Object.keys(backends), { require: true, kind: 'gptel-backend', annotate: describeBackend })], 'NAME', 'Use backend NAME for gptel requests.', ([n]: SchemeValue[]) => {
-  if (!backends[str(n)]) signal('user-error', `No gptel backend named ${n}`);
-  L.set('gptel-backend', n); L.set('gptel-model', false);
-  Promise.resolve(backends[n as string].available()).then(ok => Ed.message(ok === true ? `gptel backend: ${n}` : `gptel backend: ${n} (${ok})`)).then(Ed.scheduleRender);
+const describeBackend = (n: string) => { const b = backends.get(n); return b ? `${b.adapter}${b.models.length ? '  ' + b.models.slice(0, 3).join(', ') + (b.models.length > 3 ? ', ...' : '') : ''}` : ''; };
+CMD('gptel-backend-select', async () => [await Ed.readMini('Backend: ', '', () => [...backends.keys()], { require: true, kind: 'gptel-backend', annotate: describeBackend })], 'NAME', 'Use backend NAME for gptel requests.', ([n]: SchemeValue[]) => {
+  const b = backendRef(n, 'gptel-backend-select');
+  L.set('gptel-backend', b.name); L.set('gptel-model', false);
+  const transport = pageAdapters.get(b);
+  if (transport) void Promise.resolve(transport.available()).then(ok => Ed.message(ok === true ? `gptel backend: ${n}` : `gptel backend: ${n} (${ok})`)).then(Ed.scheduleRender);
   return false;
 });
 CMD('gptel-model-select', async () => {
-  const b = backends[String(L.get('gptel-backend'))];
+  const b = backends.get(String(L.get('gptel-backend')));
   return [await Ed.readMini(`Model for ${b ? b.name : L.get('gptel-backend')}: `, '', () => b ? b.models.slice() : [], { kind: 'gptel-model' })];
 }, 'NAME', 'Use model NAME with the current backend (free text allowed; empty resets to the preset’s choice).', ([n]: SchemeValue[]) => {
   n = str(n).trim(); L.set('gptel-model', n || false); Ed.message(n ? `gptel model: ${n}` : 'gptel model: preset default'); return false;
@@ -964,7 +1064,7 @@ async function readSecret(prompt: string) {
   } finally { E.prompt = null; for (const [a, n] of recs) if (a.length > n) a.length = n; }
 }
 CMD('gptel-set-api-key', async () => {
-  const names = Object.keys(backends).filter(n => backends[n].kind === 'openai' || backends[n].kind === 'anthropic');
+  const names = [...backends.values()].filter(b => b.adapter === 'openai-chat' || b.adapter === 'anthropic').map(b => b.name);
   const d = String(L.get('gptel-backend'));
   const n = (await Ed.readMini(`API key for backend (default ${d}): `, '', () => names, { kind: 'gptel-backend', def: d, annotate: x => getKey(x) ? 'key stored' : 'no key' })).trim() || d;
   return [n, await readSecret(`Key for ${n} (RET to finish, empty clears): `)];
@@ -1000,30 +1100,72 @@ CMD('gptel-rewrite', async () => {
   sendRewrite(target, str(ins)); return false;
 });
 
-/* ---------- the Scheme constructors (see ai.scm for the documentation) ---------- */
-/* An alist (("X-Title" . "Edwin")) or a plist-free object of request headers. */
-function toHeaders(v: unknown) {
-  const o: Record<string, string> = {};
-  if (Array.isArray(v)) for (const p of v) { if (p instanceof L.Pair) o[String(p.car)] = String(p.cdr instanceof L.Pair ? p.cdr.car : p.cdr); }
-  else if (v && typeof v === 'object') Object.assign(o, v);
-  return o;
-}
-function plist(args: SchemeValue[], who: string) {
-  const o: Record<string, SchemeValue> = {};
-  for (let i = 0; i + 1 < args.length; i += 2) {
+/* ---------- gptel's compatibility constructors ---------- */
+function keywordArgs(args: SchemeValue[], who: string) {
+  const o: Record<string, SchemeValue> = Object.create(null);
+  for (let i = 0; i < args.length; i += 2) {
     const k = args[i];
-    if (!(k instanceof Sym) || k.name[0] !== ':') signal('wrong-type-argument', `${who}: expected a keyword, got`, k);
-    let v = args[i + 1];
-    if (v instanceof Sym) v = v.name;
-    else if (v === NIL || v instanceof L.Pair) v = arr(v).map(x => x instanceof Sym ? x.name : x);
-    o[(k as SchemeSym).name.slice(1).replace(/-([a-z])/g, (m, c) => c.toUpperCase())] = v;
+    if (!(k instanceof Sym) || k.name[0] !== ':') return signal('wrong-type-argument', `${who}: expected a keyword, got`, k);
+    if (i + 1 === args.length) return signal('wrong-number-of-arguments', `${who}: ${k.name} needs a value`);
+    o[k.name.slice(1)] = args[i + 1];
   }
   return o;
 }
-D('gptel-make-claude', '&rest PLIST', 'Define the built-in Claude backend (artifact sample capability). :name defaults to "Claude".', (a: SchemeValue[]) => makeClaude(plist(a, 'gptel-make-claude') as AIBackendOpts));
-D('gptel-make-openai', 'NAME &rest PLIST', 'Define an OpenAI-compatible backend: :host :endpoint :protocol :key :models :stream :headers.', ([n, ...a]: SchemeValue[]) => { const o = plist(a, 'gptel-make-openai') as AIBackendOpts; return makeOpenAI({ ...o, headers: toHeaders(o.headers), name: str(n) }); });
-D('gptel-make-anthropic', 'NAME &rest PLIST', 'Define an Anthropic Messages API backend: :key :models :host :stream.', ([n, ...a]: SchemeValue[]) => { const o = plist(a, 'gptel-make-anthropic') as AIBackendOpts; return makeAnthropic({ ...o, headers: toHeaders(o.headers), name: str(n) }); });
-D('gptel-make-mcp', 'NAME &rest PLIST', 'Define a backend on a claude.ai connector tool: :server :tool :models.', ([n, ...a]: SchemeValue[]) => { const o = plist(a, 'gptel-make-mcp') as AIBackendOpts; if (!o.server) signal('error', 'gptel-make-mcp needs :server'); return makeMcp({ ...o, name: str(n) } as AIBackendOpts & { name: string; server: string }); });
+function stringAlist(v: SchemeValue) {
+  const o: Record<string, string> = Object.create(null);
+  if (v === undefined || v === false) return o;
+  for (const p of arr(v)) {
+    if (!(p instanceof L.Pair)) return signal('wrong-type-argument', 'expected an alist');
+    o[strOf(p.car) ?? str(p.car)] = String(p.cdr instanceof L.Pair ? p.cdr.car : p.cdr);
+  }
+  return o;
+}
+function legacyBackend(name: string, adapter: string, endpoint: string, o: Record<string, SchemeValue>, defaultModels: string[] = []) {
+  const tiers = stringAlist(o.tiers);
+  const models = o.models === undefined || o.models === false ? defaultModels : arr(o.models).map(x => strOf(x) ?? str(x));
+  const listed = models.length ? models : Object.values(tiers);
+  const b = new Backend(name, adapter, endpoint, tiers.default ?? listed[0] ?? false,
+    backendHost.credential(o.key ?? false, true), o['file-rules'] === undefined ? NIL : rulesOf(o['file-rules']), listed, tiers);
+  register(b, { key: o.key instanceof Sym ? o.key.name : o.key ?? (adapter === 'openai-chat' || adapter === 'anthropic' ? 'store' : false), headers: stringAlist(o.headers), stream: o.stream !== false });
+  return backendHost === pageBackendHost ? name : b;
+}
+function legacyHttp(adapter: EdAIHttpAdapter, name: SchemeValue, args: SchemeValue[]) {
+  const o = keywordArgs(args, adapter === 'openai-chat' ? 'gptel-make-openai' : 'gptel-make-anthropic');
+  const defaults = httpDefaults[adapter], page = backendHost === pageBackendHost;
+  const host = strOf(o.host), protocol = strOf(o.protocol), url = strOf(o.url);
+  if (!page && adapter === 'openai-chat' && !host && !url)
+    return signal('user-error', 'gptel-make-openai: an openai backend needs :host or :url');
+  const base = host && /^https?:\/\//.test(host) ? host : host ? `${protocol || 'https'}://${host}`
+    : protocol ? defaults.base.replace(/^https/, protocol) : defaults.base;
+  const path = strOf(o.endpoint) || defaults.path;
+  // edwind historically resolved :endpoint as a URL reference; the page appended it to :host.
+  const endpoint = url || (page ? endpointFor(adapter, base, path) : new URL(path, base.replace(/\/+$/, '') + '/').href);
+  const models = page && adapter === 'anthropic' ? ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'] : [];
+  return legacyBackend(strOf(name) ?? str(name), adapter, endpoint, o, models);
+}
+function legacyClaude(args: SchemeValue[]) {
+  const o = keywordArgs(args, 'gptel-make-claude');
+  return legacyBackend(strOf(o.name) || 'Claude', 'artifact-sample', 'sample', o, ['default', 'quick', 'complex']);
+}
+D('gptel-make-claude', '&rest PLIST', 'Register the artifact sample backend. :name defaults to \"Claude\".', legacyClaude);
+D('gptel-make-openai', 'NAME &rest PLIST', 'Register an OpenAI-compatible backend: :url or :host :protocol :endpoint, :key :models :tiers :stream :headers.', ([n, ...a]: SchemeValue[]) => legacyHttp('openai-chat', n, a));
+D('gptel-make-anthropic', 'NAME &rest PLIST', 'Register an Anthropic Messages backend: same options as gptel-make-openai.', ([n, ...a]: SchemeValue[]) => legacyHttp('anthropic', n, a));
+D('gptel-make-mcp', 'NAME &rest PLIST', 'Register an artifact connector backend: :server :tool :models.', ([n, ...a]: SchemeValue[]) => {
+  const o = keywordArgs(a, 'gptel-make-mcp'), server = strOf(o.server);
+  if (!server) return signal('user-error', 'gptel-make-mcp needs :server');
+  return legacyBackend(str(n), 'artifact-mcp', `${server}/${strOf(o.tool) || 'chat'}`, o);
+});
+if (!daemonImage) legacyClaude([]);
+function plist(args: SchemeValue[], who: string) {
+  const o: Record<string, SchemeValue> = {};
+  for (const [k, value] of Object.entries(keywordArgs(args, who))) {
+    let v = value;
+    if (v instanceof Sym) v = v.name;
+    else if (v === NIL || v instanceof L.Pair) v = arr(v).map(x => x instanceof Sym ? x.name : x);
+    o[k.replace(/-([a-z])/g, (m, c) => c.toUpperCase())] = v;
+  }
+  return o;
+}
 D('gptel-make-preset', 'NAME &rest PLIST', 'Define a preset: :description :system :backend :model :model-tier :temperature :max-tokens :tools :memory.', ([n, ...a]: SchemeValue[]) => {
   const name = n instanceof Sym ? n.name : str(n);
   const o = plist(a, 'gptel-make-preset') as AIPresetPlist;
@@ -1032,9 +1174,8 @@ D('gptel-make-preset', 'NAME &rest PLIST', 'Define a preset: :description :syste
     tools: Array.isArray(o.tools) ? o.tools.map(String) : [], memory: truthy(o.memory) && o.memory !== NIL && o.memory !== undefined };
   return intern(name);
 });
-D('gptel-backends', '', 'Names of the defined backends.', () => listOf(Object.keys(backends)));
 D('gptel-presets', '', 'Names of the defined presets.', () => listOf(Object.keys(presets)));
 D('gptel-chat-buffer?', '&optional BUFFER', '#t when BUFFER is a gptel chat buffer.', ([b]: SchemeValue[]) => isChat(b === undefined ? cur() : Ed.toBuffer(b)));
 
-globalThis.EdAI = { backends, presets, tools: TOOLS, AIError, send, buildRequest, parseChat, isChat, mcpManifest, getKey, setKey, keyOf, migrateKeys, grepFiles, memoryText, remember, makeClaude, makeOpenAI, makeAnthropic, makeMcp, SANDBOX };
+globalThis.EdAI = { presets, tools: TOOLS, AIError, send, buildRequest, parseChat, isChat, mcpManifest, grepFiles, memoryText, SANDBOX };
 })();

@@ -41,6 +41,7 @@ Plain data, no live connection. `openai-chat` names the OpenAI-compatible chat
 adapter; `llama-infill` names llama.cpp's prefix/suffix adapter. Anthropic and
 artifact adapters use the same shape. `credential` is an opaque handle or `#f`,
 never a secret; `file-rules` are allow/deny rules for this recipient (see §5).
+Step 1 ships registration and lookup; see [the worked backend example](ai-backends.md).
 
 ### Request and job
 
@@ -64,12 +65,14 @@ Only a `tools` stop releases calls for dispatch. `ai-collect` forwards events an
 returns a `reply` with `text`, `calls`, `usage`, and `reason`; `ai-next` reads raw events.
 `tool-specs` carry names, descriptions, and schemas, never tool procedures.
 
-`ai-start` returns at once; its body can wait without holding the command loop.
-Jobs with the same session queue before appending any input. `(ai-job-result job)`
-is a future for the body's value. `(ai-cancel! job)` aborts waits, ends the stream
-and drops late output, but cannot take back a write. `(ai-job-active? job)` includes
-queued and waiting jobs; `#f` means no job. Bound the queue and slow the producer.
-`(ai-job-progress job)` gives the current stage, including waits for approval.
+`ai-start` submits an `ai` job to Edwin's existing registry (`M-x list-jobs`, see
+[threads.md](threads.md#visible-editor-jobs)) and returns at once. The body runs on
+the editor owner's scheduler, not `start-job`'s worker pool. Use the existing
+`job-result`, `job-wait`, `job-cancel!` and `job-progress`; do not add parallel AI
+accessors. `(ai-job-active? job)` is the convenience predicate used below: it
+includes queued and waiting jobs, and returns false for `#f`. Jobs with the same
+session queue before appending any input. Bound the queue and slow the producer.
+Cancellation aborts waits and drops late output, but cannot take back a write.
 Fallback needs fresh disclosure approval; never switch after output or tool dispatch.
 
 ### Tool
@@ -361,7 +364,7 @@ files or buffers must also go through `ai-dispatch!`. The peer runs its own loop
 ```
 
 Starting the timer opts into `brain search` for a configured account, not memory
-writes or arbitrary programs. `cancel-timer` stops ticks; `ai-cancel!` stops the run.
+writes or arbitrary programs. `cancel-timer` stops ticks; `job-cancel!` stops the run.
 If `brain` uses a remote service, approve it separately from the model recipient.
 
 ## 5. Safety
@@ -407,7 +410,7 @@ rules to the backend's endpoint as well as its name.
 | --- | --- | --- |
 | Worker threads | **Present.** `src/pool.ts`, `native/src/workers.rs`, `server/worker.mts`; `thread-run`, `future-then`, and `buffer-snapshot` are already in the checkout. Daemon `server/threads.mts` also has cooperative threads, not CPU parallelism. | Optional pure work; owner-side events and edits. |
 | Dynamic modules | **Present on native.** `load-module` in `src/scheme.ts` and `native/src/modules.rs`; `docs/modules.md` describes host limits. | Optional user extensions. Not required for any example or hot Scheme editing. |
-| Jobs, progress, cancel | **Present for pool work and in pieces elsewhere.** `EdPool.run` has progress and `.cancel()`; `%model-stream` returns a daemon thread, and `src/ai.ts` has a separate abort map. **Missing:** a shared Scheme job handle for an I/O task, progress, approval waits and cancellation. | Build on the existing delivery and cancellation paths; progress is job state, not a tool result. |
+| Jobs, progress, cancel | **Present.** `Ed.jobs.start` already tracks asynchronous owner-side producers (including legacy model requests); `list-jobs` shows them in standalone and attached editors. Scheme `start-job` currently submits to the worker pool. | Submit `ai-start` bodies to the same registry on the daemon's cooperative scheduler. Use the existing Scheme job handle and progress/cancel operations. Approval waits are job progress, not tool results. |
 | Ghost text | **Missing.** `renderOverlay` has browser popups and display passes but no Scheme ghost insertion at point across native and browser display. | One transient, revision-bound display item, never buffer text; use regular undo for inserts. |
 | Timers | **Present.** `run-with-timer`, `cancel-timer` in `src/editor-prims.ts` and `server/threads.mts`; daemon also has `run-at-time`. | Schedule triggers; keep the task out of the timer callback and don't overlap runs. |
 | Process I/O and project trust | **Partial / on its way.** `scm/brain.scm` uses native argument-vector launch; daemon `scm/process.scm` wraps terminal processes, not duplex protocol pipes. `project-trust` is in flight, not in this checkout. | Reuse process supervision; add bounded byte pipes for the external driver. No project auto-grants until trust is available. |
@@ -418,7 +421,7 @@ rules to the backend's endpoint as well as its name.
    data shape and registry per owner, one place for shared endpoint defaults.
    Import daemon config into it; leave host-specific credentials and encoders in
    adapters. Route existing `gptel` names through it without changing their keys.
-2. Add the single-round event stream and cancellable jobs. Move chat display and
+2. Add the single-round event stream and run it in the existing editor job registry. Move chat display and
    rewrites to destinations. Keep the existing tool-enabled chat working through
    its current loop while migrating provider formats one at a time. Keep the
    artifact sampling tool bridge where the host owns rounds; don't advertise it

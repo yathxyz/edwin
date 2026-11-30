@@ -125,7 +125,7 @@ export class Agents {
     const S = this.S, self = this;
     if (s.running) throw new S.SchemeError('user-error', `pi: session ${s.name} is running (pi-steer adds to it, pi-abort stops it)`, []);
     const b = this.models.requireUsable(s.backend, 'pi');
-    const { model, tier } = b.resolve(s.tier, s.model);
+    const { model, tier } = this.models.resolve(b, s.tier, s.model);
     const q = new Queue<Job>();
     const handler = S.proc(onEvent, 'pi');
     const sym = (n: string) => S.intern(n);

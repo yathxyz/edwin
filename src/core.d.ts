@@ -4,6 +4,7 @@
 /// <reference path="./job-activity.d.ts" />
 /// <reference path="./file-codec.d.ts" />
 /// <reference path="./side-diff.d.ts" />
+/// <reference path="./ai-backends.d.ts" />
 
 /* Edwin's shared types: the model the core files (src/*.ts) and desktop Edwin (native/js/*.ts)
    hand each other, and the globals one file sets and the next reads.

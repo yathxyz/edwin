@@ -27,7 +27,7 @@
                                      (message "gptel: ~a" (condition/report-string condition))
                                      (message "gptel: ~a answered (~a tokens)" (assq-ref result 'model)
                                               (+ (assq-ref result 'input-tokens 0) (assq-ref result 'output-tokens 0))))))
-      (message "gptel: asking ~a" (assq-ref (%backend-info backend) 'name)))))
+      (message "gptel: asking ~a" (assq-ref (ai-backend-info backend) 'name)))))
 
 (define-command (gptel-abort)
   "Stop the gptel request running in this buffer."
