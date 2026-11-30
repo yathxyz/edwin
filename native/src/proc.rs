@@ -930,7 +930,15 @@ mod tests {
         let root = PinTestDir::new();
         let exe = root.0.join("reviewed");
         let cwd = root.0.join("work");
-        std::fs::copy(test_shell(), &exe).unwrap();
+        // A parallel fork could inherit the writable fd from an in-process copy and
+        // hold it until exec, causing ETXTBSY even after our thread closed its copy.
+        let installed = Command::new("install")
+            .args(["-m", "700"])
+            .arg(test_shell())
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(installed.success(), "installing reviewed executable: {installed}");
         std::fs::create_dir(&cwd).unwrap();
         std::fs::write(cwd.join("marker"), b"").unwrap();
         let pin = PathStamps {
