@@ -2,7 +2,7 @@
 //! cursor, in stacking order. Glyphs share an atlas; inline images bind their own textures.
 
 use super::fades::Fades;
-use super::model::{self, ImagePlacement, Model, Rgba};
+use super::model::{self, DrawingCommand, DrawingPlacement, ImagePlacement, Model, Rgba};
 use super::motion::CursorFrame;
 use super::scroll::{Scroll, SCROLL_SLOTS};
 use super::text::{self, Text};
@@ -19,7 +19,7 @@ pub struct Inst {
     color: [f32; 4],
     kind: u32,
     motion: u32,
-    _pad: [u32; 2],
+    _pad: [u32; 2], // First word carries the f32 radius of vector lines/circles.
 }
 
 const RECT: u32 = 0;
@@ -31,6 +31,8 @@ const SELECTION_IN: u32 = 5;
 const SELECTION_OUT: u32 = 6;
 const FOCUS: u32 = 7;
 const IMAGE: u32 = 8;
+const DRAWING_LINE: u32 = 9;
+const DRAWING_CIRCLE: u32 = 10;
 const CURSOR_QUADS: usize = 5; // trail + four sides in a hollow cursor
 const CURSOR_CLIP_ONLY: u32 = 1 << 31;
 
@@ -64,11 +66,14 @@ struct In {
   @location(0) pos: vec2<f32>, @location(1) size: vec2<f32>, @location(2) uv: vec4<f32>,
   @location(3) color: vec4<f32>, @location(4) kind: u32,
   @location(5) motion: u32,
+  @location(6) radius: f32,
 };
 struct Out {
   @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32>,
   @location(2) @interpolate(flat) kind: u32,
   @location(3) @interpolate(flat) pane: u32,
+  @location(4) @interpolate(flat) shape: vec4<f32>,
+  @location(5) @interpolate(flat) radius: f32,
 };
 @vertex fn vs(i: In) -> Out {
   let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
@@ -91,6 +96,8 @@ struct Out {
   if (i.kind == 7u) { o.color = mix(i.uv, i.color, g.fades.y); }
   o.kind = i.kind;
   o.pane = pane;
+  o.shape = i.uv;
+  o.radius = i.radius;
   return o;
 }
 @fragment fn fs(o: Out) -> @location(0) vec4<f32> {
@@ -102,6 +109,18 @@ struct Out {
     // The stored pane bounds clip images even when the pane has no active scroll slot.
     if (o.pane == 0u && (any(o.p.xy < o.color.xy) || any(o.p.xy >= o.color.zw))) { discard; }
     return textureSampleLevel(tex, samp, o.uv, 0.0);
+  }
+  if (o.kind == 9u || o.kind == 10u) {
+    var px = o.p.xy;
+    if (o.pane != 0u) { px.y -= panes[o.pane - 1u].shift.x; }
+    let d = px - o.shape.xy;
+    var dist = length(d);
+    if (o.kind == 9u) {
+      let v = o.shape.zw - o.shape.xy;
+      let t = clamp(dot(d, v) / max(dot(v, v), 0.000001), 0.0, 1.0);
+      dist = length(d - t * v);
+    }
+    return vec4<f32>(o.color.rgb, o.color.a * clamp(o.radius + 0.5 - dist, 0.0, 1.0));
   }
   if (o.kind == 0u || o.kind >= 4u) { return o.color; }
   let t = textureSampleLevel(tex, samp, o.uv, 0.0);
@@ -296,7 +315,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Uint32, 5 => Uint32];
+        let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Uint32, 5 => Uint32, 6 => Float32];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("edwin"),
             layout: Some(&pl),
@@ -427,6 +446,91 @@ impl Renderer {
             motion,
             _pad: [0; 2],
         })
+    }
+
+    fn drawing(
+        &mut self, out: &mut Vec<Inst>, place: &DrawingPlacement, text: &mut Text,
+        pad: f32, pane: &model::Pane, motion: u32,
+    ) -> Result<(), Full> {
+        let (cw, ch) = (text.cell_w as f32, text.cell_h as f32);
+        let p = &place.picture;
+        let scale = (place.w as f32 * cw / p.width).min(place.h as f32 * ch / p.height);
+        if !scale.is_finite() || scale <= 0.0 {
+            return Ok(());
+        }
+        let (x, y) = (pad + place.x as f32 * cw, pad + place.y as f32 * ch);
+        let bounds = [x, y, (x + p.width * scale).min(pad + (pane.x + pane.w) as f32 * cw),
+            (y + p.height * scale).min(pad + (pane.y + pane.h - 1) as f32 * ch)];
+        let at = |[a, b]: [f32; 2]| [x + a * scale, y + b * scale];
+        let clip = |pos: [f32; 2], size: [f32; 2]| {
+            let pos_clipped = [pos[0].max(bounds[0]), pos[1].max(bounds[1])];
+            let size_clipped = [
+                (pos[0] + size[0]).min(bounds[2]) - pos_clipped[0],
+                (pos[1] + size[1]).min(bounds[3]) - pos_clipped[1],
+            ];
+            (size_clipped[0] > 0.0 && size_clipped[1] > 0.0).then_some((pos_clipped, size_clipped))
+        };
+        let instance = |pos, size, color| Inst {
+            pos, size, color, uv: [0.0; 4], kind: RECT, motion, _pad: [0; 2],
+        };
+        for cmd in &p.commands {
+            match cmd {
+                DrawingCommand::Rect(pos, [w, h], color) => {
+                    if let Some((pos, size)) = clip(at(*pos), [w * scale, h * scale]) {
+                        out.push(instance(pos, size, self.col(*color)));
+                    }
+                }
+                DrawingCommand::Circle(center, radius, color) => {
+                    let [cx, cy] = at(*center);
+                    let r = radius * scale;
+                    let edge = r + 0.5;
+                    if r > 0.0 {
+                        if let Some((pos, size)) = clip([cx - edge, cy - edge], [2.0 * edge; 2]) {
+                            out.push(Inst { kind: DRAWING_CIRCLE, uv: [cx, cy, 0.0, 0.0],
+                                _pad: [r.to_bits(), 0], ..instance(pos, size, self.col(*color)) });
+                        }
+                    }
+                }
+                DrawingCommand::Line(start, end, width, color) => {
+                    let [ax, ay] = at(*start);
+                    let [bx, by] = at(*end);
+                    let r = width * scale * 0.5;
+                    let edge = r + 0.5;
+                    let raw = [ax.min(bx) - edge, ay.min(by) - edge];
+                    let extent = [(ax - bx).abs() + edge * 2.0, (ay - by).abs() + edge * 2.0];
+                    if let Some((pos, size)) = clip(raw, extent) {
+                        out.push(Inst { kind: DRAWING_LINE, uv: [ax, ay, bx, by],
+                            _pad: [r.to_bits(), 0], ..instance(pos, size, self.col(*color)) });
+                    }
+                }
+                DrawingCommand::Text(pos, caption, px, color) => {
+                    let [x, y] = at(*pos);
+                    let scale = scale * px / text.px;
+                    if !scale.is_finite() || scale <= 0.0 {
+                        continue;
+                    }
+                    let color = self.col(*color);
+                    let shaped = text.buffer(caption, 0);
+                    for run in shaped.layout_runs() {
+                        for g in run.glyphs {
+                            let g = g.physical((0.0, 0.0), 1.0);
+                            if let Some(e) = self.glyph(text, g.cache_key)? {
+                                let pos = [x + (g.x + e.left) as f32 * scale, y + (g.y - e.top) as f32 * scale];
+                                if let Some((p, size)) = clip(pos, [e.w as f32 * scale, e.h as f32 * scale]) {
+                                    out.push(Inst {
+                                        uv: [e.u as f32 + (p[0] - pos[0]) / scale, e.v as f32 + (p[1] - pos[1]) / scale,
+                                            size[0] / scale, size[1] / scale],
+                                        kind: if e.color { COLOR } else { MASK },
+                                        ..instance(p, size, color)
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The atlas entry of a glyph, rasterized and uploaded the first time; None for one with no ink.
@@ -749,6 +853,10 @@ impl Renderer {
                 }
             }
         }
+        for drawing in &m.drawings {
+            let Some(pane) = m.windows.iter().find(|p| p.contains_text(drawing.x, drawing.y)) else { continue };
+            self.drawing(&mut all, drawing, text, pad, pane, scroll.slot_at(drawing.x, drawing.y))?;
+        }
         let cursor_at = all.len() as u32;
         if cursor.is_some() {
             all.resize(all.len() + CURSOR_QUADS, bytemuck::Zeroable::zeroed());
@@ -889,9 +997,10 @@ impl Renderer {
                         pass.set_bind_group(0, &self.images[id].bind, &[]);
                         pass.draw(0..4, i..i + 1);
                     }
-                    if scene.cursor_at < scene.len {
+                    let image_end = scene.image_at + scene.image_ids.len() as u32;
+                    if image_end < scene.len {
                         pass.set_bind_group(0, &self.bind, &[]);
-                        pass.draw(0..4, scene.cursor_at..scene.len);
+                        pass.draw(0..4, image_end..scene.len);
                     }
                 }
             }
@@ -1089,6 +1198,42 @@ fn preedit_width(c: char) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vector_picture_paints_in_command_order_and_clips_to_its_view_box() {
+        let mut text = Text::new(None, 14.0);
+        if text.empty {
+            return;
+        }
+        let (cw, ch) = (text.cell_w, text.cell_h);
+        let m: Model = serde_json::from_value(serde_json::json!({
+            "faces": [{"bg":"#000"}],
+            "windows": [{"id":1,"x":0,"y":0,"w":8,"h":6,"buffer":"drawing.md"}],
+            "drawings": [{
+                "x":1,"y":1,"w":4,"h":3,
+                "picture": {"width":4*cw,"height":3*ch,"commands":[
+                    ["r", -10, 0, 5*cw+10, ch, "#f00"],
+                    ["c", 2*cw, ch/2, 4, "#0f0"],
+                    ["l", 0, 2*ch, 4*cw, 2*ch, 4, "#00f"],
+                    ["t", 0, 3*ch-1, "text", 12, "#fff"]
+                ]}
+            }]
+        })).unwrap();
+        let (w, h) = (8 * cw, 6 * ch);
+        let px = match render_rgba(&m, &mut text, w, h) {
+            Ok(px) => px,
+            Err(e) => { eprintln!("skipping vector renderer test: {e}"); return; }
+        };
+        let at = |x, y| {
+            let i = ((y * w + x) * 4) as usize;
+            [px[i], px[i + 1], px[i + 2]]
+        };
+        assert_eq!(at(cw - 1, ch + 2), [0, 0, 0]);
+        assert_eq!(at(cw + 1, ch + 2), [255, 0, 0]);
+        assert_eq!(at(3 * cw, ch + ch / 2), [0, 255, 0]);
+        assert_eq!(at(3 * cw, 3 * ch), [0, 0, 255]);
+        assert_eq!(at(5 * cw, ch + 2), [0, 0, 0]);
+    }
 
     #[test]
     fn ghost_carets_break_ligatures_without_taking_the_active_mask() {

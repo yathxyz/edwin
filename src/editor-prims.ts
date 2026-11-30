@@ -2124,8 +2124,9 @@ function wire(f: EdFrame) {
     Ed.feedKey('<cmd:clipboard-yank>');
   });
   let dragFrom: number | null = null, dragWin: EdWindow | null = null;
+  globalThis.EdWidgets?.wire(f, root);
   on(root, 'mousedown', e => {
-    if (e.button !== 0 || e.shiftKey) return;   // Shift-drag moves the card (R9.9)
+    if (e.button !== 0 || e.shiftKey || (e.target as Element).closest('.ed-widget')) return;
     e.preventDefault(); focus();
     if (E.frames.includes(f) && E.frame !== f) Ed.selectFrame(f);
     if (E.mini) return;

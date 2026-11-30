@@ -17,17 +17,18 @@ type EcLineVal = string | EdRun[] | EcLineBoth;
 type EcLineCache = Map<string, EcLineVal> & { names?: string[] };
 type EcLine = { o: number; n: number | null; cl: boolean; html: string | undefined; pulse: boolean; runs?: EdRun[]; text?: string };
 type EcDiffLine = EcLine & { tone?: SideDiffTone };
-type EcRendered = EcLine[] & { seg?: string; cache?: Map<string, EcLineVal> | null };
+type EcRendered = EcLine[] & { seg?: string; cache?: Map<string, EcLineVal> | null; hasWidgets?: boolean };
 type EcLexSeg = { cls: ArrayLike<number>; names: string[] };
 type EcPulse = { b: EdBuffer; ls: number };
 interface EcRenderOpts extends EdRenderOpts {
   active?: boolean; numbers?: 'relative' | 'absolute' | null; cursorClass?: string; onChar?: boolean; hl?: RegExp | null;
   current?: [number, number] | null; isearch?: EdIsearch | null; avy?: Map<number, string> | null; pulse?: number; cache?: Map<string, EcLineVal> | null;
   unfolded?: boolean; phantom?: boolean; diffWords?: Map<number, readonly number[]>;
+  widgetFrame?: EdFrame;
 }
 interface EcWindowState extends EdWindowState { opts: EcRenderOpts }
 interface EcMetrics extends EdMetrics { sgen: number; ch: number; mono: boolean; padT: number; padX: number; nowrap: boolean; cw0: number; oh0: number; ow0: number; cw: number; top: number; oh: number }
-type EcView = HTMLElement & { _win?: EdWindow; _buf?: EdBuffer; _lines?: EcRendered; _hasInlineAssets?: boolean; _hasInlineGhost?: boolean };
+type EcView = HTMLElement & { _win?: EdWindow; _buf?: EdBuffer; _lines?: EcRendered; _hasInlineAssets?: boolean; _hasInlineGhost?: boolean; _hasWidgets?: boolean };
 type EcLineEl = HTMLElement & { _o?: number; _h?: string; _cn?: string; _n?: number | null };
 type EcTextEl = HTMLElement & { _t?: string; _st?: string; _hid?: boolean };
 type EcEcho = HTMLElement & { _e?: string; _eh?: boolean; _dirty?: boolean; _h?: number };
@@ -2980,6 +2981,10 @@ async function dispatch(k: string | EdQueuedClipboardCommand, cancel?: EdPromptC
     return;
   }
   if (k.startsWith('<cmd:')) { await runCommand(intern(k.slice(5, -1)), ''); return; }
+  if (E.frame && globalThis.EdWidgets) {
+    const widgetKey = EdWidgets.key(E.frame, k);
+    if (widgetKey && await widgetKey) return;
+  }
   if (hooks.beforeKey && await hooks.beforeKey(k)) return;
   if (E.uArg && /^(-|[0-9])$/.test(k)) {
     E.uDigits = (E.uDigits || '') + k;
@@ -3442,13 +3447,16 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
     const rel = lines ? ls : 0;
     const words = o.diffWords?.get(ls);
     let word = 0, emphasis = '';
+    const widgets = wantHtml && !o.avy && o.widgetFrame ? globalThis.EdWidgets?.at(b, ls) : undefined;
+    if (widgets?.length) out.hasWidgets = true;
+    let widget = 0;
     /* The keys (class, flags, depth) of the line's characters and of its end, read once. */
     const len = le - ls + 1;
     if (KBUF.length < len) KBUF = new Uint16Array(len + (len >> 1) + 1024);
     const kb = KBUF;
     for (let k = ls; k <= le; k++) kb[k - ls] = key(k);
     let ck: string | null = null;
-    if (next && len <= 8192) {
+    if (next && len <= 8192 && !widgets?.length) {
       let secondaryKey = '';
       for (let i = cursorIndex; i < cursorEnd; i++) secondaryKey += ',' + (secondaryPoints![i] - ls);
       ck = ckPre + (words ? words.join(',') : '') + '|' + (pt >= ls && pt <= le ? pt - ls : -1) + secondaryKey + '|' + (le < n ? 1 : 0) + (folds && foldEndingAt(folds, le) ? 'E' : '') + '|' + seg.slice(ls - from, le - from) + '\u0000' + String.fromCharCode.apply(null, kb.subarray(0, len) as unknown as number[]);
@@ -3465,6 +3473,11 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
     };
     let secondaryAt = cursorIndex < cursorEnd ? secondaryPoints![cursorIndex] : Infinity;
     for (let k = ls; k <= le; k++) {
+      while (widgets && widget < widgets.length && widgets[widget].end === k) {
+        flush(k);
+        html += EdWidgets.html(o.widgetFrame!, b, widgets[widget++]);
+        start = k;
+      }
       while (words && words[word] <= k - ls) { flush(k); start = k; emphasis = ++word % 2 ? ' diff-word' : ''; }
       if (o.avy && o.avy.has(k)) {
         flush(k);
@@ -3799,15 +3812,24 @@ function modelineFields(w: EdWindow, st: EdWindowState, ptLine: number): EdModel
    for each one; the actual text wrapping and preview heights are then measured together. */
 function addInlineAssets(f: EdFrame, b: EdBuffer, lines: EcRendered, width: number, rows: number, lh: number, cursors: EcRenderOpts['cursors']) {
   let found = false, used = 0;
+  const drawings = globalThis.EdDrawing;
   for (const line of lines) {
     // Leave one line of overscan. Lines after that still render as text for cursor positioning,
     // but need not start fetching images until they approach the visible part of the window.
     if (used++ > rows) break;
     const assets = Ed.inlineImages?.at(f, b, line.o);
-    if (!assets?.length) continue;
-    const cap = Math.max(1, Math.floor((rows - 1) / assets.length));
+    const picture = drawings?.at(b, line.o, f);
+    if (!assets?.length && !picture) continue;
+    const cap = Math.max(1, Math.floor((rows - 1) / ((assets?.length ?? 0) + Number(!!picture))));
     let html = '', extra = 0;
-    for (const asset of assets) {
+    if (picture && !line.cl) {
+      const scale = Math.min(1, width / picture.width, cap * lh / picture.height);
+      const w = Math.max(1, Math.floor(picture.width * scale)), h = Math.max(1, Math.floor(picture.height * scale));
+      const reserved = Math.ceil(h / lh);
+      extra += reserved;
+      html += `<div data-ed-drawing style="height:${reserved * lh}px"><div style="width:${w}px;height:${h}px">${drawings!.svg(picture)}</div></div>`;
+    }
+    if (assets) for (const asset of assets) {
       if (asset.src?.startsWith('blob:') && asset.width && asset.height) {
         const scale = Math.min(1, width / asset.width, cap * lh / asset.height);
         const w = Math.max(1, Math.floor(asset.width * scale)), h = Math.max(1, Math.floor(asset.height * scale));
@@ -3820,7 +3842,7 @@ function addInlineAssets(f: EdFrame, b: EdBuffer, lines: EcRendered, width: numb
       }
     }
     if (!html) continue;
-    let replace = !line.cl && !line.html?.includes('class="avy"') && assets.some(asset => asset.replace);
+    let replace = !line.cl && !line.html?.includes('class="avy"') && (!!picture || !!assets?.some(asset => asset.replace));
     if (replace && cursors?.length) {
       const end = eol(b.rope, line.o);
       replace = !cursors.some(c => c.pt >= line.o && c.pt <= end);
@@ -3868,11 +3890,13 @@ function renderWindow(f: EdFrame, w: EdWindow) {
       last = l.o; return { ...l, tone };
     });
     view._hasInlineAssets = false;
+    view._hasWidgets = false;
     syncLines(view, lines);
     w.lastLine = lineNoB(b, last);
     w.rows = rows;
   } else {
-  const inline = Ed.inlineImages?.active(f, b), recenter = inline && selected ? E.recenter : null;
+  const pictures = globalThis.EdDrawing?.active(b);
+  const inline = pictures || Ed.inlineImages?.active(f, b), recenter = inline && selected ? E.recenter : null;
   let startLine = scrollStart(w, b, ptLine, rows, selected), fits = false;
   const center = recenter && !E.recenter && recenter !== 'top' && recenter !== 'bottom';
   const gutter = numbers ? (Number(gw) + 2) * m.ch : 0;
@@ -3883,11 +3907,13 @@ function renderWindow(f: EdFrame, w: EdWindow) {
   // When no shown line can wrap, every line is one row of m.lh and the geometry is known without layout.
   for (let tries = 0; tries < 4; tries++) {
     w.start = vLineStart(b, startLine);
-    lines = renderBuffer(b, { ...opts, from: w.start, count: rows + 1, cache: w._lcache as Map<string, EcLineVal> | undefined }) as EcRendered;
+    lines = renderBuffer(b, { ...opts, widgetFrame: w.previewOnly ? undefined : f, from: w.start, count: rows + 1,
+      cache: w._lcache as Map<string, EcLineVal> | undefined }) as EcRendered;
     w._lcache = lines.cache;
+    view._hasWidgets = lines.hasWidgets;
     view._hasInlineAssets = !!inline && addInlineAssets(f, b, lines, imageWidth, rows, m.lh, opts.cursors);
     syncLines(view, lines, preview);
-    fits = !preview && !view._hasInlineAssets && fitsRows(lines.seg!, m, cols, nowrap);
+    fits = !preview && !view._hasInlineAssets && !view._hasWidgets && fitsRows(lines.seg!, m, cols, nowrap);
     if (fits) {
       if (ptLine <= startLine || ptLine >= startLine + lines.length) break;
       const over = m.top + (ptLine - startLine + 1) * m.lh - (m.oh + 1);
@@ -3901,7 +3927,7 @@ function renderWindow(f: EdFrame, w: EdWindow) {
     const centerY = center && view._hasInlineAssets ? vr.top + (m.top + (Math.floor(rows / 2) + 1) * m.lh) * viewScale(view) : Infinity;
     const over = cr.bottom - Math.min(vr.bottom, centerY);
     if (over <= 1 || ptLine <= startLine) break;
-    if (view._hasInlineAssets) {
+    if (view._hasInlineAssets || view._hasWidgets) {
       // One tall preview can be taller than several source lines. Don't scroll past point
       // or discard more preceding lines than needed to bring the cursor into view.
       const top = view.firstElementChild!.getBoundingClientRect().top;
@@ -3920,6 +3946,14 @@ function renderWindow(f: EdFrame, w: EdWindow) {
     /* Read every position first, then remove: a removal between reads would force a new layout. */
     const vb = view.getBoundingClientRect().bottom, kids = [...view.children], tops = kids.map(el => el.getBoundingClientRect().top);
     for (let i = 0; i < kids.length; i++) { if (tops[i] >= vb) view.removeChild(kids[i]); else lastLine++; }
+  }
+  if (pictures && view._hasInlineAssets) {
+    const vr = view.getBoundingClientRect();
+    for (const drawing of view.querySelectorAll<HTMLElement>('[data-ed-drawing]')) {
+      const r = drawing.getBoundingClientRect(), line = drawing.closest<HTMLElement>('.ln');
+      if (line && r.bottom > vr.top && r.top < vr.bottom && r.right > vr.left && r.left < vr.right)
+        EdDrawing.visible(f, b, Number(line.dataset.o));
+    }
   }
   const shown = Math.min(lastLine - startLine + 1, lines.length);
   w.lastLine = foldsOf(b) && shown > 0 ? lineNoB(b, lines[shown - 1].o) : lastLine; w.rows = rows;
@@ -4098,8 +4132,12 @@ function renderFrame(f: EdFrame) {
   if (f !== E.frame) { const k = frameKey(f); if (k === f._rkey) return; f._rkey = k; }
   else f._rkey = null; // A frame drawn while selected must redraw once when it loses selection.
   /* A model frame (no page) is laid out and drawn by display.ts, which sets hooks.renderModel. */
-  if (f.backend) { if (hooks.renderModel) withFrame(f, () => hooks.renderModel!(f)); return; }
-  withFrame(f, () => renderOne(f));
+  const drawings = globalThis.EdDrawing;
+  drawings?.begin(f);
+  try {
+    if (f.backend) { if (hooks.renderModel) withFrame(f, () => hooks.renderModel!(f)); }
+    else withFrame(f, () => renderOne(f));
+  } finally { drawings?.end(f); }
 }
 function renderOne(f: EdFrame) {
   if (Ed.tabs.dom(f)) sizeChanged();
@@ -4150,6 +4188,7 @@ function rectAt(w: EdWindow, p: number, len: number) {
   const doc = ln.ownerDocument, walker = doc.createTreeWalker(ln, 4 /* NodeFilter.SHOW_TEXT */);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (assets?.contains(node)) break;
+    if (view._hasWidgets && node.parentElement?.closest('.ed-widget')) continue;
     const n = node.nodeValue!.length;
     if (!startNode) { if (off < n || (off === n && len === 0)) { startNode = node; startOff = off; off += len; } else { off -= n; continue; } }
     if (startNode && off <= n) { const r = doc.createRange(); r.setStart(startNode, startOff); r.setEnd(node, off); const rs = r.getClientRects(); return rs.length ? rs[0] : r.getBoundingClientRect(); }
@@ -4171,7 +4210,11 @@ function posFromPoint(x: number, y: number, w?: EdWindow | null, pointGlyph?: bo
   let node: Node, off: number;
   const doc = (FS() as EdFrame).root!.ownerDocument;
   const view = w.view as EcView, t = w.buffer.rope;
-  const hit = view._hasInlineGhost || view._hasInlineAssets || pointGlyph ? doc.elementFromPoint(x, y) : null;
+  const hit = view._hasInlineGhost || view._hasInlineAssets || view._hasWidgets || pointGlyph ? doc.elementFromPoint(x, y) : null;
+  if (view._hasWidgets) {
+    const widget = hit?.closest<HTMLElement>('.ed-widget');
+    if (widget && view.contains(widget)) return posOfEl(widget, 0, t);
+  }
   if (view._hasInlineGhost) {
     const ghost = hit?.closest<HTMLElement>('.inline-ghost');
     if (ghost && view.contains(ghost)) return posOfEl(ghost, 0, t);

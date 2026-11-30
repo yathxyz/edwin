@@ -10,7 +10,7 @@ import { clientSurface } from './agent-client-surface.mts';
 
 test('unconfigured served clients: loading the three scripts adds only dormant Ed installers', async t => {
   // Explicit control inventory, not an agent-name filter applied to the subject under test.
-  const ordinary = 'scheme runtime text file-codec fuzzy undo-tree editor-core multiple-cursors editor-prims evil-core pool jobs job-activity complete extras project-grep stack ai evil-ex markdown markdown-outline notes inline-images dired brain palette start-screen proc vc vc-diff vc-git vc-jj compile lsp-rpc syntax editorconfig format lsp ot sync scheme-dev scheme-repl history-view window-tabs window-layouts display side-diff-algorithm side-diff-alignment side-diff side-diff-vc'.split(' ');
+  const ordinary = 'scheme runtime text file-codec fuzzy undo-tree editor-core multiple-cursors editor-prims evil-core pool jobs job-activity complete extras project-grep stack ai evil-ex markdown markdown-outline notes inline-images babel-core widgets-parser widgets drawing dired brain palette start-screen proc vc vc-diff vc-git vc-jj compile lsp-rpc syntax editorconfig format lsp ot sync scheme-dev scheme-repl history-view window-tabs window-layouts display side-diff-algorithm side-diff-alignment side-diff side-diff-vc'.split(' ');
   const installers = ['installAgentSessions', 'installAgentTranscript', 'installAgentPrompts'];
   // Native boot's FILES is checked against host-node's in native.test.mts. Check the pages' load order too.
   for (const page of ['index.html', 'console/index.html']) {

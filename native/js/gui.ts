@@ -181,7 +181,7 @@ function handle(json: string, frame: EdFrame, on: { close(): void; drop(path: st
     case 'resize':
       if (ev.grid !== N.guiSize()?.grid) return;
       // Native mouse coordinates use the new metrics before the next scheduled frame.
-      frame._rkey = null;
+      D.input(frame, { type: 'resize' });
       Ed.renderFrame(frame);
       return;
     case 'mouse':

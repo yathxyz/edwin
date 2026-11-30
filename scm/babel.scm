@@ -129,6 +129,7 @@ line, body, code (the body with noweb references expanded when the block asks fo
         (let ((r (babel--get blk 'result)))
           (cond ((not r) (user-error "~a has no result yet: run it first" (babel--name blk)))
                 ((babel--get r 'error) (user-error "~a failed when it last ran" (babel--name blk)))
+                ((babel--get r 'image) (%drawing-image-value (babel--get r 'text)))
                 ((and (string=? lang "scheme") (not (babel--results-output? blk))) (%babel-data 'result (babel--get r 'text)))
                 (else (%babel-data 'text (babel--get r 'text))))))))
 
@@ -146,12 +147,12 @@ line, body, code (the body with noweb references expanded when the block asks fo
 ;;;; Executors
 
 ;; Language -> (lambda (code blk bindings env) ...) returning (tag . payload): tag value (a Scheme value),
-;; output (text) or error (text, stored as a failed result). A condition the executor signals is stored as a
-;; failed result too. ENV is the note environment of BLK. babel-define-executor adds a language.
+;; image (a drawing), output (text) or error (text, stored as a failed result). A condition the executor signals
+;; is stored as a failed result too. ENV is the note environment of BLK. babel-define-executor adds a language.
 (define babel-executors '())
 
 (define (babel-define-executor lang proc)
-  "Run blocks of LANG (a string) with PROC: (PROC code blk bindings env) -> (value . v), (output . text) or (error . text)."
+  "Run blocks of LANG (a string) with PROC: (PROC code blk bindings env) -> (value . v), (image . drawing), (output . text) or (error . text)."
   (set! babel-executors (cons (cons lang proc) (filter (lambda (e) (not (string=? (car e) lang))) babel-executors)))
   lang)
 
@@ -169,7 +170,9 @@ results=output."
          (value (if #f #f))
          (out (with-output-to-string
                 (lambda () (for-each (lambda (f) (set! value (eval f env))) forms)))))
-    (if (babel--results-output? blk) (cons 'output out) (cons 'value value))))
+    (cond ((babel--results-output? blk) (cons 'output out))
+          ((drawing? value) (cons 'image value))
+          (else (cons 'value value)))))
 
 (define (babel--shell-text v)
   "V as text for a shell variable: rows as tab-separated lines, a list as lines."
@@ -241,6 +244,7 @@ as a result; a status other than 0 makes it a failed result."
     (cond ((eq? tag 'value)
            (cond ((eq? v (if #f #f)) #f)
                  (else (call-with-output-string (lambda (p) (write v p))))))
+          ((eq? tag 'image) (%drawing-image-payload v))
           (else (let ((s (babel--chomp v))) (if (and (string-null? s) (not (eq? tag 'error))) #f s))))))
 
 (define (babel--condition-text c)
@@ -252,19 +256,22 @@ as a result; a status other than 0 makes it a failed result."
   (unless (string=? (buffer-substring beg end) text)
     (save-excursion (goto-char beg) (delete-region beg end) (insert text))))
 
-(define (babel--store blk payload error?)
-  "Write PAYLOAD as BLK's result (replacing its old one), or remove the old one when PAYLOAD is #f."
+(define (babel--store blk payload error? image?)
+  "Write PAYLOAD as BLK's result, or remove it when PAYLOAD is #f. Return the new result's beginning."
   (let ((r (babel--get blk 'result)) (end (babel--get blk 'end)))
-    (cond ((not payload)
-           (when r (babel--remove-result blk)))
-          (r (babel--replace (babel--get r 'begin) (babel--get r 'end)
-                             (%babel-result-text (babel--get blk 'id) payload error?)))
-          (else
-           (save-excursion
-             (goto-char end)
-             (insert (if (and (> end 1) (not (eqv? (char-before) #\newline))) "\n\n" "\n")
-                     (%babel-result-text (babel--get blk 'id) payload error?)
-                     (if (or (>= (point) (point-max)) (eqv? (char-after) #\newline)) "" "\n")))))))
+    (if (not payload)
+        (begin (when r (babel--remove-result blk)) #f)
+        (let ((text (%babel-result-text (babel--get blk 'id) payload error? image?)))
+          (if r
+              (let ((start (babel--get r 'begin)))
+                (babel--replace start (babel--get r 'end) text)
+                start)
+              (save-excursion
+                (goto-char end)
+                (let ((gap (if (and (> end 1) (not (eqv? (char-before) #\newline))) "\n\n" "\n")))
+                  (insert gap text
+                          (if (or (>= (point) (point-max)) (eqv? (char-after) #\newline)) "" "\n"))
+                  (+ end (string-length gap)))))))))
 
 (define (babel--remove-result blk)
   (let ((r (babel--get blk 'result)) (end (babel--get blk 'end)))
@@ -311,13 +318,17 @@ when it ran without a condition, #f when its result is a failure."
                                (unless (bound? '%babel-localize) (thread-yield))
                                (exec (babel--get blk 'code) blk bindings env))))
                           (error? (eq? (car outcome) 'error))
+                          (image? (eq? (car outcome) 'image))
                           (payload (babel--payload outcome)))
                      (unless silent
                        (let ((now (babel--block-at (babel-blocks) (marker-position marker) blk)))
                          (unless now (user-error "~a was removed while it ran" (babel--name blk)))
-                         (babel--store now payload error?)))
+                         (let ((start (babel--store now payload error? image?)))
+                           (when image? (%drawing-image-register (cdr outcome) start payload)))))
                      (message (if error? "~a failed: ~a" "~a: ~a") (babel--name blk)
-                              (if payload (car (string-split payload #\newline)) "no result"))
+                              (cond (image? "drawing result")
+                                    (payload (car (string-split payload #\newline)))
+                                    (else "no result")))
                      (not error?)))
                  (lambda () (set-marker marker #f))))))))
 
@@ -327,6 +338,14 @@ when it ran without a condition, #f when its result is a failure."
   (let ((blk (babel-block-at-point)))
     (unless blk (user-error "No source block at point"))
     (babel-execute-block blk)))
+
+(define-command (%babel-execute-widget-block start source)
+  "Run the block starting at START if its source still matches SOURCE."
+  (interactive) (:where 'server)
+  (let ((blk (find (lambda (b) (= start (babel--get b 'begin))) (babel-blocks))))
+    (if (and blk (string=? source (buffer-substring start (babel--get blk 'end))))
+        (babel-execute-block blk)
+        (begin (message "The widget's block changed before it could run") #f))))
 
 (define-command (babel-execute-buffer)
   "Run every source block of the note in order from fresh note environments, storing each result; stop at
@@ -398,7 +417,7 @@ block, or only the block named ID. The results land in the note as C-c C-c leave
 
 (when (bound? '%babel-localize)
   (require 'process)
-  (for-each %babel-localize '(babel-execute-src-block babel-execute-buffer babel-tangle babel-run))
+  (for-each %babel-localize '(babel-execute-src-block %babel-execute-widget-block babel-execute-buffer babel-tangle babel-run))
   (for-each (lambda (c) (set-command-where! c 'frame)) '(babel-remove-result babel-reset-environment)))
 
 ;;;; Keys

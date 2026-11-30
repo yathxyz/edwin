@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use text::Text;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
@@ -84,6 +84,7 @@ struct App {
     theme: String,
     mods: ModifiersState,
     mouse: Option<PhysicalPosition<f64>>,
+    touch: Option<u64>,
     zoom_wheel: f32,
     buttons: u32,
     exit: bool,
@@ -123,6 +124,9 @@ impl App {
             b.grid = self.grid;
             b.max_font_px = max_font_px;
         });
+        if self.buttons & 1 != 0 || self.touch.is_some() {
+            self.cancel_pointer();
+        }
         if let Some(g) = self.gfx.as_mut() {
             let (w, h) = (size.width.max(1), size.height.max(1));
             if (g.config.width, g.config.height) != (w, h) {
@@ -272,12 +276,17 @@ impl App {
         self.events.push(ev.to_string());
     }
 
-    fn cell_at(&self, p: PhysicalPosition<f64>) -> (i32, i32) {
+    fn pointer_cell(&self, p: PhysicalPosition<f64>) -> (f64, i32) {
         let t = self.text.as_ref().unwrap();
         (
-            ((p.x as f32 - self.pad) / t.cell_w as f32).floor() as i32,
-            ((p.y as f32 - self.pad) / t.cell_h as f32).floor() as i32,
+            (p.x - f64::from(self.pad)) / f64::from(t.cell_w),
+            ((p.y - f64::from(self.pad)) / f64::from(t.cell_h)).floor() as i32,
         )
+    }
+
+    fn cell_at(&self, p: PhysicalPosition<f64>) -> (i32, i32) {
+        let (x, y) = self.pointer_cell(p);
+        (x.floor() as i32, y)
     }
 
     fn key(&mut self, ev: &KeyEvent) {
@@ -324,11 +333,27 @@ impl App {
     }
 
     fn mouse_event(&mut self, action: &str, button: u32) {
-        let Some((x, y)) = self.mouse.map(|p| self.cell_at(p)) else { return };
+        if let Some(p) = self.mouse {
+            self.pointer_event(action, button, p);
+        }
+    }
+
+    fn pointer_event(&mut self, action: &str, button: u32, p: PhysicalPosition<f64>) {
+        let (cell_x, y) = self.pointer_cell(p);
+        let x = cell_x.floor() as i32;
         let m = self.mods;
         self.push(json!({
-            "type": "mouse", "action": action, "x": x, "y": y, "button": button,
+            "type": "mouse", "action": action, "x": x, "cellX": cell_x, "y": y, "button": button,
             "shift": m.shift_key(), "ctrl": m.control_key(), "meta": m.alt_key(),
+            "grid": self.grid,
+        }));
+    }
+
+    fn cancel_pointer(&mut self) {
+        self.buttons = 0;
+        self.touch = None;
+        self.push(json!({
+            "type": "mouse", "action": "up", "button": 0, "x": -1, "y": -1, "cancel": true,
             "grid": self.grid,
         }));
     }
@@ -584,7 +609,13 @@ impl ApplicationHandler<Wake> for App {
                     self.reflow_font();
                 }
             }
-            WindowEvent::Focused(f) => self.push(json!({"type": "focus", "focused": f})),
+            WindowEvent::Focused(f) => {
+                if !f {
+                    self.buttons = 0;
+                    self.touch = None;
+                }
+                self.push(json!({"type": "focus", "focused": f}));
+            }
             WindowEvent::ModifiersChanged(m) => {
                 self.mods = m.state();
                 if !self.mods.control_key() {
@@ -626,6 +657,9 @@ impl ApplicationHandler<Wake> for App {
                     MouseButton::Right => 2,
                     _ => return,
                 };
+                if b == 0 && self.touch.is_some() {
+                    return;
+                }
                 if state == ElementState::Pressed {
                     self.buttons |= 1 << b;
                     self.mouse_event("down", b);
@@ -634,6 +668,21 @@ impl ApplicationHandler<Wake> for App {
                     self.mouse_event("up", b);
                 }
             }
+            WindowEvent::Touch(t) => match t.phase {
+                TouchPhase::Started if self.touch.is_none() && self.buttons & 1 == 0 => {
+                    self.touch = Some(t.id);
+                    self.pointer_event("down", 0, t.location);
+                }
+                TouchPhase::Moved if self.touch == Some(t.id) => {
+                    self.pointer_event("drag", 0, t.location);
+                }
+                TouchPhase::Ended if self.touch == Some(t.id) => {
+                    self.touch = None;
+                    self.pointer_event("up", 0, t.location);
+                }
+                TouchPhase::Cancelled if self.touch == Some(t.id) => self.cancel_pointer(),
+                _ => {}
+            },
             WindowEvent::MouseWheel { delta, .. } => {
                 let lines = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
@@ -827,6 +876,7 @@ impl Gui {
             theme: String::new(),
             mods: ModifiersState::empty(),
             mouse: None,
+            touch: None,
             zoom_wheel: 0.0,
             buttons: 0,
             cursor: None,

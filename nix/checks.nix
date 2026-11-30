@@ -292,7 +292,16 @@ in
   # and the face and palette tables checked against index.html's and markdown-mode's stylesheets; one theme
   # setting (load-theme) reaching the terminal's, the window's and the page's frames; the jump pulse drawn as a
   # face in both kinds of model frame and cleared again.
-  edwin-display = suite "display" [ "display.test.mts" "inline-images.test.mts" "window-layouts.test.mts" ];
+  edwin-display = suite "display" [
+    "display.test.mts"
+    "inline-images.test.mts"
+    "window-layouts.test.mts"
+    "widgets-parser.test.mts"
+    "widget-display.test.mts"
+    "widgets.test.mts"
+    "widget-live.test.mts"
+    "drawing.test.mts"
+  ];
 
   # The desktop program's JavaScript (DT1): the terminal encoder and decoder (native/js/term.ts, with the
   # colour-scheme reports, mode 2031, that a terminal frame follows), and the core's seams it uses (files on a disk, leaving with an exit status, input events). The program itself is

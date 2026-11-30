@@ -70,7 +70,7 @@ type SyncSnap = { rid?: string; ver: number; text: string; meta: SyncMeta };
 type SyncTimer = number & { unref?: () => void };
 type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null; preview?: string; launch?: FrameAiProcess };
 type SyncCtx = { point?: number; mark?: number; buffer?: string | number; prefix?: SchemeValue };
-type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown };
+type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown; frame?: EdFrame | null };
 type SyncPending = { buf: string; sver: number; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
 type SyncListener = (...args: unknown[]) => unknown;
 /* a replica's protocol state (b.sync) */
@@ -1109,9 +1109,9 @@ function retireEditorFrame(frame: EdFrame | null) {
   editorFrames.delete(frame);
   send({ t: 'editor-frame-close', frame: id });
 }
-function call({ cmd, form, args, buf, ctx }: SyncCallOpts = {}, live?: SyncLiveEval): Promise<SyncReply> {
+function call({ cmd, form, args, buf, ctx, frame = E.frame }: SyncCallOpts = {}, live?: SyncLiveEval): Promise<SyncReply> {
   if (sync.state !== 'online') return Promise.resolve({ error: { condition: 'offline', report: 'edwind is not connected' } });
-  const rid = live?.rid ?? newRid(), frame = E.frame;
+  const rid = live?.rid ?? newRid();
   if (frame) retireEditorFrame(null);
   let frameId = editorFrames.get(frame);
   if (frameId === undefined) { frameId = ++frameSequence; editorFrames.set(frame, frameId); }
@@ -1693,20 +1693,25 @@ function fileOperation(t: 'save' | 'revert' | 'set-file-coding', b: EdBuffer | s
 function save(b: EdBuffer | string | undefined) { return fileOperation('save', b); }
 function revert(b: EdBuffer | string | undefined, coding?: EdFileCoding) { return fileOperation('revert', b, coding); }
 function setFileCoding(b: EdBuffer | string | undefined, coding: EdFileCoding) { return fileOperation('set-file-coding', b, coding); }
+/* Wait only if the dependent request would pass unsent edits on the wire. */
+function waitForQueuedEdits(buffer: EdBuffer) {
+  const b = buffer as SyncBuffer;
+  if (sync.state !== 'online' || sync.buffers.get(b.id) !== b) return false;
+  if (!b.queue.length) return true;
+  const waiting = b.sync.queuedEditsSent ??= {
+    ...Promise.withResolvers<boolean | 'timeout'>(),
+    timer: setTimeout(() => finishQueuedEdits(b, 'timeout'), 30_000),
+  };
+  return waiting.promise;
+}
 /* In-flight edits are already ahead of a save on the wire. If more edits are
    still queued locally, drain the queue before marking saved or continuing :wq. */
 function saveShared(b: SyncBuffer): boolean | Promise<boolean> {
   if (b.fileFormat?.binary) { Ed.message(Ed.fileNotice(b) || 'Binary file (read-only)'); return false; }
   if (b.queue.length) {
-    const interrupted = () => signal('user-error', `${b.name}: queued edits could not be sent; not saved`);
-    if (sync.state !== 'online') return interrupted();
-    const waiting = b.sync.queuedEditsSent ??= {
-      ...Promise.withResolvers<boolean | 'timeout'>(),
-      timer: setTimeout(() => finishQueuedEdits(b, 'timeout'), 30_000),
-    };
-    return waiting.promise.then(sent => {
+    return Promise.resolve(waitForQueuedEdits(b)).then(sent => {
       if (sent === 'timeout') return signal('user-error', `${b.name}: timed out waiting for edwind to confirm edits; not saving`);
-      return sent ? saveShared(b) : interrupted();
+      return sent ? saveShared(b) : signal('user-error', `${b.name}: queued edits could not be sent; not saved`);
     });
   }
   b.modified = false;
@@ -2073,6 +2078,6 @@ function importPending(list: (SyncPending | null)[]) {
   }
 }
 
-Ed.sync = Object.assign(sync, { start, open, visit, close: closeBuffer, shutdown: close, call, save, revert, setFileCoding, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
+Ed.sync = Object.assign(sync, { start, open, visit, close: closeBuffer, shutdown: close, call, waitForQueuedEdits, save, revert, setFileCoding, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
 Ed.bootServed = bootServed;
 })();

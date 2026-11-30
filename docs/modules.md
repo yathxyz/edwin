@@ -86,6 +86,26 @@ The result vector contains status, exit code (or `#f`), UTF-8 stdout, stderr and
 string. With an output filename, a successful command saves raw stdout to a new file
 instead. `(parse-json text)` decodes JSON objects to string-keyed alists and arrays to lists.
 
+## Inline widgets
+
+Call `(define-inline-widget name parse draw edit)` from a Scheme module or a
+module primitive. `name` is a symbol or string; re-registering a name replaces
+its display definition. Register in the editor frame that will display the
+widget. This does not define the procedure used when the source runs.
+
+- `(parse syntax call)` receives `'scheme` or `'call` and the exact source text
+  of the call. Return `#f`, or `#(start end state)` with zero-based, half-open
+  UTF-16 offsets of the editable literal relative to `call`.
+- `(draw state)` returns a plain-text label, or `#(label fraction)` to draw a
+  slider with a thumb at `fraction` (between 0 and 1).
+- `(edit state action)` returns replacement source text or `#f` for no change.
+  Buttons and keys send `'activate`, `'prev` or `'next`; a slider drag sends a
+  fraction from 0 to 1.
+
+Keep callbacks synchronous and free of side effects: parsing and drawing run
+during redisplay, including on opening a buffer. They do not evaluate the
+buffer's code. See [Inline widgets and pictures](widgets.md).
+
 ## Build and load native libraries by hand
 
 Use the single [edwin-module.h](../native/include/edwin-module.h) header (`include/edwin-module.h` in the packaged desktop). Export `EDWIN_MODULE_VERSION` and `edwin_module_init(edwin_env *)`. The module must check the table size and version **inside init**, with `EDWIN_ENV_HAS(env, last_field_used)`, before using the table. Register primitives with `define_primitive` and return zero on success. Names and docstrings are UTF-8. Prefix primitive names to avoid replacing other Scheme bindings.
