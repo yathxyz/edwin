@@ -235,13 +235,21 @@ H.renderOverlay = () => {
   const c = E.corfu;
   if (!c || E.mini) { if (el && !el.hidden) el.hidden = true; return; }
   if (!el) { el = f.root!.ownerDocument.createElement('div'); el.className = 'corfu'; if (f.legacy) el.id = 'corfu'; f.root!.appendChild(el); f.parts.corfu = el; }
+  const touch = f.root!.hasAttribute('data-touch');
   const N = Math.max(3, Number(L.get('corfu-count')) || 10);
   if (c.index < c.scroll) c.scroll = c.index; if (c.index >= c.scroll + N) c.scroll = c.index - N + 1;
   const key = c.scroll + ' ' + c.index + ' ' + N + ' ' + c.prefix;
   if (el._cands !== c.cands || el._key !== key) {
-    el.innerHTML = c.cands.slice(c.scroll, c.scroll + N).map((x, i) => `<div class="cand${i + c.scroll === c.index ? ' sel' : ''}"><span class="cl"><b>${esc(x.text.slice(0, c.prefix.length))}</b>${esc(x.text.slice(c.prefix.length))}</span>${x.ann ? `<span class="ca">${esc(x.ann)}</span>` : ''}</div>`).join('');
+    const tag = touch ? 'button' : 'div';
+    el.innerHTML = c.cands.slice(c.scroll, c.scroll + N).map((x, i) => `<${tag} class="cand${i + c.scroll === c.index ? ' sel' : ''}"${touch ? ` type="button" data-pick="${i + c.scroll}"` : ''}><span class="cl"><b>${esc(x.text.slice(0, c.prefix.length))}</b>${esc(x.text.slice(c.prefix.length))}</span>${x.ann ? `<span class="ca">${esc(x.ann)}</span>` : ''}</${tag}>`).join('');
     el._cands = c.cands; el._key = key;
+    if (touch) {
+      el.hidden = false;
+      const selected = el.querySelector<HTMLElement>('.cand.sel');
+      if (selected) el.scrollTop = selected.offsetTop + selected.offsetHeight - el.clientHeight;
+    }
   }
+  if (touch) { el.hidden = false; return; }
   if (!E.sel!.view!.querySelector('.cur')) { el.hidden = true; return; }
   el.hidden = false;
   /* Inside a frame callback (a wheel scroll, a resize) a new animation frame is the next one, and

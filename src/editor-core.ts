@@ -4051,9 +4051,10 @@ function putStyle(el: HTMLElement, key: string, value: string) {
    render writes anything, and the windows' sizes are read again only when it moved: most changes
    (isearch, ex and minibuffer typing) keep it. The resize observer redraws in between. */
 function setEcho(echo: EcEcho, s: string, html: boolean) {
-  if (echo._e === s && echo._eh === html) return;
+  if (echo._e === s && echo._eh === html) return false;
   if (html) echo.innerHTML = s; else echo.textContent = s;
   echo._e = s; echo._eh = html; echo._dirty = true;
+  return true;
 }
 function echoMoved(echo: EcEcho) {
   if (!echo._dirty) return;
@@ -4151,19 +4152,34 @@ function renderOne(f: EdFrame) {
   }
   let look: EdLook = {};
   for (const w of leaves(view)) { const l = renderWindow(f, w); if (w === E.sel) look = l; }
+  const touch = f.root!.hasAttribute('data-touch');
   if (E.mini) {
     const v = miniView();
     const hl = (it: EdMiniView['items'][number]) => { let out = '', k = 0; for (const [a, z] of it.marks) { out += esc(it.label.slice(k, a)) + '<b>' + esc(it.label.slice(a, z)) + '</b>'; k = z; } return out + esc(it.label.slice(k)); };
-    let rows = v.items.map(it => `<div class="cand${it.sel ? ' sel' : ''}"><span class="cl">${hl(it)}</span>${it.ann ? `<span class="ca">${esc(it.ann)}</span>` : ''}</div>`).join('');
+    const tag = touch ? 'button' : 'div';
+    const first = E.mini.scroll;
+    let rows = v.items.map((it, i) => `<${tag} class="cand${it.sel ? ' sel' : ''}"${touch ? ` type="button" data-pick="${first + i}"` : ''}><span class="cl">${hl(it)}</span>${it.ann ? `<span class="ca">${esc(it.ann)}</span>` : ''}</${tag}>`).join('');
     rows += '<div class="cand"> </div>'.repeat(v.pad);
     const count = v.count !== null ? `<span class="cc">${v.count}</span>` : '';
-    setEcho(echo, `<div class="miniline">${count}<span class="prompt">${esc(v.prompt)}</span><span class="mb">${renderBuffer(E.minibuf, { active: E.focused, lines: false, cursorClass: 'bar' })}</span>` +
+    const changed = setEcho(echo, `<div class="miniline">${count}<span class="prompt">${esc(v.prompt)}</span><span class="mb">${renderBuffer(E.minibuf, { active: E.focused, lines: false, cursorClass: 'bar' })}</span>` +
       (v.flash ? `<span class="flash">${esc(v.flash)}</span>` : '') + `</div>` + (rows ? `<div class="cands">${rows}</div>` : ''), true);
     echo.classList.add('active');
+    if (touch && changed) {
+      const selected = echo.querySelector<HTMLElement>('.cand.sel');
+      if (selected) {
+        const list = selected.parentElement!;
+        list.scrollTop = selected.offsetTop + selected.offsetHeight - list.clientHeight;
+      }
+    }
   } else {
     echo.classList.remove('active');
     const v = echoView(look);
-    if (v.which) setEcho(echo, `<span class="wkp">${esc(look.showcmd || '')}-</span>${look.prefixHelp}`, true);
+    if (v.which) {
+      const entries = touch
+        ? look.prefixWait ? '' : (look.prefixItems as [string, string][]).map(([k, d]) => `<button type="button" class="wk" data-which-key="${esc(k)}"><kbd>${esc(k)}</kbd>${esc(d)}</button>`).join('')
+        : look.prefixHelp;
+      if (setEcho(echo, `<span class="wkp">${esc(look.showcmd || '')}-</span>${entries}`, true) && touch) echo.scrollTop = 0;
+    }
     else setEcho(echo, v.text, false);
   }
   f.root!.classList.toggle('unfocused', !f.focused);

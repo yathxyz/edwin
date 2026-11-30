@@ -27,6 +27,8 @@
 - [Share a buffer as an offline HTML file](embed.md) or mount Edwin in a page.
   Shared Markdown can run Scheme offline, with inline widgets, live reruns and
   animated drawings.
+- The [web console](touch.md) has a touch command bar above the on-screen
+  keyboard, editor gestures, and tappable command and completion lists.
 
 - Native GPTel and attached GPTel and pi check file disclosure through the same
   policy as AI chat. Approvals belong to the initiating frame. Model-supplied
