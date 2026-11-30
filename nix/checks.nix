@@ -17,6 +17,7 @@ let
     ../console
     ../tsconfig.json
     ../docs/changes.md
+    ../docs/samples/shared-widgets.md
   ]) (
     lib.fileset.unions [
       (lib.fileset.maybeMissing ../native/target)

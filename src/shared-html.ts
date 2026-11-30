@@ -21,10 +21,24 @@ ${js('shared-html')}
 })(shared);
 const { EdSharedHtml } = shared;
 const embedSources = ${json(sources)};
+const embedBabel = (function (globalThis) {
+${js('babel-core')}
+  return globalThis.EdBabelCore;
+})({});
+const { controls: embedWidgets, live: embedLive, runnable: embedRunnable, delay: embedLiveDelay } = (function (globalThis) {
+${js('widgets')}
+  return { controls: EdWidgetControls, live: edWidgetLive, runnable: edWidgetRunnable, delay: EdWidgetLiveDelay };
+})({});
+const embedDrawing = (function (globalThis) {
+${js('drawing')}
+  return EdDrawingValues;
+})({});
 function createEmbedScheme(mode) {
   const globalThis = { SCHEME_MODE: mode }, module = undefined;
 ${js('scheme')}
-  return globalThis;
+  const { Scheme } = globalThis;
+${js('widgets-parser')}
+  return Object.assign(globalThis, { widgets: EdWidgetParser });
 }
 function loadEmbedCore(globalThis, modal) {
   const document = undefined; // Do not install Markdown's page-wide pointer handler.
@@ -54,7 +68,8 @@ function serialize(bundle: string, options: EdwinEmbedOptions) {
   body { margin: 2rem auto; padding-inline: 1rem; max-width: 64rem; background: #f8f7f3; color: #202426; font: 16px system-ui, sans-serif; }
   header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; margin-bottom: 1rem; }
   h1 { font-size: 1.25rem; margin: 0; }
-  button { font: inherit; cursor: pointer; }
+  #edwin-download { min-width: 44px; min-height: 44px; font: inherit; cursor: pointer; }
+  @media (max-width: 480px) { body { margin-block: 1rem; } }
 </style>
 </head>
 <body>

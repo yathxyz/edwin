@@ -25,7 +25,8 @@
   using edwind. Both use the same [model settings and credentials](ai-backends.md)
   and the same disclosure and review rules.
 - [Share a buffer as an offline HTML file](embed.md) or mount Edwin in a page.
-  Shared Markdown includes opt-in Scheme runs and can be edited and downloaded.
+  Shared Markdown can run Scheme offline, with inline widgets, live reruns and
+  animated drawings.
 
 - Native GPTel and attached GPTel and pi check file disclosure through the same
   policy as AI chat. Approvals belong to the initiating frame. Model-supplied

@@ -14,6 +14,9 @@ interface BabelSourceBlock {
   begin: number;            // 0-based offset of the opening fence line
   end: number;              // offset after the closing line and its newline
   line: number;             // 1-based line of the opening fence
+  bodyStart: number;        // Half-open span of raw body text, before de-indenting or newline normalization
+  bodyEnd: number;
+  closed: boolean;
   body: string;
   result: BabelResult | null;
 }

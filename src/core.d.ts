@@ -3146,7 +3146,7 @@ declare var EdSharedHtml: {
   serialize(bundle: string, options: EdwinEmbedOptions): string;
 };
 /* Supplied by the embed bundle wrapper, not by the page. */
-declare function createEmbedScheme(mode?: 'gen'): typeof globalThis;
+declare function createEmbedScheme(mode?: 'gen'): typeof globalThis & { widgets: typeof EdWidgetParser };
 declare function loadEmbedCore(globals: typeof globalThis, modal: boolean): void;
 declare const embedSources: Readonly<Record<string, string>>;
 

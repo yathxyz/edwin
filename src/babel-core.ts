@@ -24,16 +24,15 @@ interface Line { text: string; start: number; next: number }
 function linesOf(text: string): Line[] {
   const out: Line[] = [];
   let pos = 0;
-  for (;;) {
-    const nl = text.indexOf('\n', pos);
-    const end = nl < 0 ? text.length : nl;
-    out.push({ text: text.slice(pos, end), start: pos, next: nl < 0 ? text.length : nl + 1 });
-    if (nl < 0) break;
-    pos = nl + 1;
+  const newline = /\r\n?|\n/g;
+  for (let m; (m = newline.exec(text));) {
+    out.push({ text: text.slice(pos, m.index), start: pos, next: newline.lastIndex });
+    pos = newline.lastIndex;
   }
+  out.push({ text: text.slice(pos), start: pos, next: text.length });
   return out;
 }
-const onlyBlank = (text: string, a: number, b: number) => a <= b && /^[ \t\n]*$/.test(text.slice(a, b));
+const onlyBlank = (text: string, a: number, b: number) => a <= b && /^[ \t\r\n]*$/.test(text.slice(a, b));
 
 /* ---------- info string attributes ---------- */
 /* Double- or single-quoted runs stay one token (quotes kept). */
@@ -116,7 +115,8 @@ function parse(text: string): Parsed {
       results.push(result);
     } else {
       const attrs = environment === null ? a.attrs : { env: environment, ...a.attrs };
-      blocks.push({ kind: DATA_LANGS.has(lang) ? 'data' : 'src', lang, id: a.id, attrs, vars: a.vars, begin: ls[i].start, end, line: i + 1, body, result: null });
+      blocks.push({ kind: DATA_LANGS.has(lang) ? 'data' : 'src', lang, id: a.id, attrs, vars: a.vars,
+        begin: ls[i].start, end, line: i + 1, bodyStart: ls[i].next, bodyEnd: closed ? ls[j].start : end, closed, body, result: null });
     }
     i = closed ? j : ls.length;
   }
