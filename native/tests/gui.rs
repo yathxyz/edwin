@@ -50,7 +50,7 @@ impl Display {
         let selected = dir.join("display");
         let log = dir.join("stderr");
         let xvfb = Command::new("Xvfb")
-            .args(["-displayfd", "1", "-screen", "0", "1920x1200x24", "-nolisten", "tcp"])
+            .args(["-displayfd", "1", "-screen", "0", "1920x1200x24", "-nolisten", "tcp", "-noreset"])
             .stdout(std::fs::File::create(&selected).unwrap())
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn();
@@ -485,7 +485,7 @@ fn children_in(dir: &Path) -> Vec<i32> {
 /// its log for its standard error, and none of the caller's other descriptors, so reading the command's output to
 /// its end, as `$(...)` does, is not held until the window closes. Nothing is left between the frame and the caller
 /// (this test is a subreaper: the frame is its child once edwinclient has returned) and nothing is left over: the
-/// frame exits 0 on :wq and is reaped. What can fail before it returns (no edwind answering, a display that does
+/// frame saves a shared edit, exits 0 and is reaped. What can fail before it returns (no edwind answering, a display that does
 /// not answer) is said with status 1, and no frame is left; what fails in the frame after (-f NAME that is no
 /// command) is in its log.
 #[cfg(target_os = "linux")]
@@ -500,7 +500,13 @@ fn edwinclient_n_returns_at_once_and_the_window_stays() {
     let Some(d) = Display::start("no-wait") else {
         return;
     };
-    let up = common::EdwindUp::start();
+    let up = common::EdwindUp::start_with_init(Some(
+        r#"(define-command (detached-frame-edit)
+             (goto-char (point-max))
+             (insert "typed without waiting\n")
+             (save-buffer))
+           (global-set-key "<f9>" 'detached-frame-edit)"#,
+    ));
     let dir = workdir("no-wait");
     let c = common::client(&dir);
     let note = format!("{}/a.md", up.notes);
@@ -555,13 +561,13 @@ fn edwinclient_n_returns_at_once_and_the_window_stays() {
     assert_eq!(children_in(&dir), Vec::<i32>::new(), "a frame was left");
 
     // A display that does not answer (a stale DISPLAY), with an edwind that does: said here, with status 1, as the
-    // display is connected to before detaching, and no frame is started. (This suite's displays are :300 to :2299.)
-    let stale = format!("{}7", d.name);
-    assert!(!Path::new(&format!("/tmp/.X11-unix/X{}", &stale[1..])).exists());
+    // display is connected to before detaching, and no frame is started.
+    let stale = ":65535";
+    assert!(!Path::new("/tmp/.X11-unix/X65535").exists());
     let o = edwinclient(
         &["-n", "-c", "--socket", &up.socket, &note],
         None,
-        &[("DISPLAY", &stale)],
+        &[("DISPLAY", stale)],
     );
     let err = String::from_utf8_lossy(&o.stderr).to_string();
     assert_eq!(o.status.code(), Some(1), "{err}");
@@ -719,10 +725,11 @@ fn edwinclient_n_returns_at_once_and_the_window_stays() {
     // The window stays, and is a frame of edwind.
     d.focus(&win);
     assert_eq!(d.xdo(&["search", "--name", "^no-wait$"]), win);
-    d.xdo(&["type", "--delay", "20", "Gotyped without waiting"]);
-    d.xdo(&["key", "Escape"]);
-    d.xdo(&["type", "--delay", "20", ":wq"]);
-    d.xdo(&["key", "Return"]);
+    d.xdo(&["key", "F9"]);
+    wait_for("the detached frame to save its edit", || {
+        std::fs::read_to_string(&note).is_ok_and(|s| s == "# Shared page\ntyped without waiting\n")
+    });
+    d.xdo(&["key", "Escape", "colon", "q", "Return"]);
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut st = 0;
     // SAFETY: as above.
