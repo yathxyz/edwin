@@ -12,6 +12,7 @@ interface EdAIBackend<A extends string = string, C = unknown> {
 }
 
 type EdAIHttpAdapter = 'openai-chat' | 'anthropic';
+type EdAIDaemonAdapter = EdAIHttpAdapter | 'llama-infill';
 interface EdAIBackendOptions {
   key?: unknown;
   headers?: Record<string, string>;

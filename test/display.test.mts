@@ -1052,9 +1052,9 @@ test('FACES mirror the page and mode stylesheets, including unified and side-by-
     const m = /\.text\.diff-pane .*?\.(diff-[\w-]+)/.exec(sel);
     if (m) add(m[1], sp);
   }
-  /* Faces with no rule of their own on the page: the default and area faces, the popup's background, the bullets
-     (drawn by ::after), the sync and job activity fields (FRAME_CSS only). */
-  const CELL_ONLY = new Set(['default', 'echo', 'corfu', 'rule', 'ml-sync', 'ml-job', 'ml-job-label', 'job-mark', 'ob1', 'ob2', 'ob3', 'ob4', 'ob5']);
+  /* The default and area faces, the popup's background, bullets (drawn by ::after), and the sync,
+     job and inline ghost faces (in frame styles outside the sheets parsed above). */
+  const CELL_ONLY = new Set(['default', 'echo', 'corfu', 'rule', 'ml-sync', 'ml-job', 'ml-job-label', 'job-mark', 'inline-ghost', 'ob1', 'ob2', 'ob3', 'ob4', 'ob5']);
   for (const [k, spec] of Object.entries(D.FACES)) {
     if (CELL_ONLY.has(k)) continue;
     assert.ok(fromCss[k], `FACES.${k} has a rule in the stylesheets`);

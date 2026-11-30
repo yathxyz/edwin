@@ -182,7 +182,8 @@ pin the version for the turn, and run each step through `ai-dispatch!`.
 renders the log and streams a pending answer without reading headings as input.
 `region` previews a diff and commits one undo group after a `done` and user
 approval. A snapshot carries `text`, buffer identity, bounds, revision and source;
-recheck at commit. `ghost` takes a point snapshot and displays without editing.
+recheck at commit. `ghost` takes an `(ai-inline-point)` snapshot in a frame's
+server command and displays an inline insertion without editing.
 `ai-chat-view` returns a read-only shared transcript and `ai-chat-submit` is
 the plain driver. The original output-only buffer target remains usable.
 Region jobs wait for `ai-review-rewrite` in the target buffer on the initiating
@@ -190,17 +191,20 @@ frame; edwind checks the revision again after approval.
 
 `(ai-complete prefix suffix context backend options cancel) -> item stream`  
 `(ai-inline backend transforms options) -> controller`  
-`(ai-inline-trigger! controller instruction)`; `(ai-inline-accept! controller part)`
+`(ai-inline-trigger! controller [instruction]) -> job or #f`  
+`(ai-inline-accept! part)` (in the initiating frame)
 
-The stream carries item updates (stable ID, insertion text, final flag) between
-start and stop. The controller snapshots bounded prefix and suffix and presents
-the chosen item via `ghost`. Accept `all`, `line` (through newline), or `word`
-(next editor word with preceding space).
-Keep the remainder after acceptance or matching typing. Other edits, point moves,
-or a new request invalidate the old stream. Empty or failed streams clear previews.
-The ordinary popup has key priority. `automatic` opts into a debounce after typing
-and a minimum interval between sends; both triggers run the suppression hook.
-Send project excerpts or a one-off instruction only if the adapter can take them.
+`ai-next` reads item updates (stable ID, insertion text, final flag) between
+start and stop, in the same `ai-start` job as other request streams. The controller
+captures bounded prefix and suffix from the synced revision and presents the item
+via `ghost`. Accept `all`, `line` (through newline), or `word` (next editor word
+with preceding space). Keep the remainder after acceptance or matching typing.
+Other edits, point moves, or a new request invalidate the preview. Empty or
+failed streams clear it. Ordinary completion retains its keys and priority.
+Set `ai-inline-automatic` in the frame to opt into debounced, rate-limited
+requests; both triggers run the suppression hook. `llama-infill` on edwind is
+loopback-only and can send supplemental context but not a one-off instruction.
+See [the worked completion example](ai-completion.md).
 
 ### External I/O and ownership
 
@@ -272,11 +276,11 @@ commands. A command that starts a job returns `#f` so keys keep working.
 ### b. Inline completion
 
 ```scheme
-(define inline (ai-inline local-fill '() '((automatic . #f))))
-(define-command (suggest-here) (ai-inline-trigger! inline #f) #f)
-(define-command (take-suggestion) (ai-inline-accept! inline 'all) #f)
-(define-command (take-suggestion-line) (ai-inline-accept! inline 'line) #f)
-(define-command (take-suggestion-word) (ai-inline-accept! inline 'word) #f)
+(set! ai-inline-controller (ai-inline local-fill '() '()))
+(define-command (suggest-here)
+  (:where 'server)
+  (ai-inline-trigger! ai-inline-controller))
+;; A frame command can call (ai-inline-accept! 'word).
 ```
 
 ### c. Chat in a buffer
@@ -408,7 +412,7 @@ external agent traffic have not moved to this boundary.
 | Worker threads | **Present.** `src/pool.ts`, `native/src/workers.rs`, `server/worker.mts`; `thread-run`, `future-then`, and `buffer-snapshot` are already in the checkout. Daemon `server/threads.mts` also has cooperative threads, not CPU parallelism. | Optional pure work; owner-side events and edits. |
 | Dynamic modules | **Present on native.** `load-module` in `src/scheme.ts` and `native/src/modules.rs`; `docs/modules.md` describes host limits. | Optional user extensions. Not required for any example or hot Scheme editing. |
 | Jobs, progress, cancel | **Present.** `Ed.jobs.start` already tracks asynchronous owner-side producers (including legacy model requests); `list-jobs` shows them in standalone and attached editors. Scheme `start-job` currently submits to the worker pool. | Submit `ai-start` bodies to the same registry on the daemon's cooperative scheduler. Use the existing Scheme job handle and progress/cancel operations. Approval waits are job progress, not tool results. |
-| Ghost text | **Missing.** `renderOverlay` has browser popups and display passes but no Scheme ghost insertion at point across native and browser display. | One transient, revision-bound display item, never buffer text; use regular undo for inserts. |
+| Ghost text | **Present after step 5.** The attached frame renders an inline item in the page or native display. | One transient, revision-bound display item, never buffer text; use regular undo for inserts. |
 | Timers | **Present.** `run-with-timer`, `cancel-timer` in `src/editor-prims.ts` and `server/threads.mts`; daemon also has `run-at-time`. | Schedule triggers; keep the task out of the timer callback and don't overlap runs. |
 | Process I/O and project trust | **Partial / on its way.** `scm/brain.scm` uses native argument-vector launch; daemon `scm/process.scm` wraps terminal processes, not duplex protocol pipes. `project-trust` is in flight, not in this checkout. | Reuse process supervision; add bounded byte pipes for the external driver. No project auto-grants until trust is available. |
 
@@ -433,6 +437,7 @@ external agent traffic have not moved to this boundary.
    legacy provider-owned loops keep their existing commands and transcripts.
 5. Ship the completion source and ghost destination, manual first. Add partial
    acceptance, suppression and opt-in automatic scheduling without changing Corfu.
+   The frame owns scheduling and insertion; edwind owns policy and the request job.
 6. Ship the external protocol driver against the same chat view and permission
    gates. Leave the existing hub viewer and chat behavior intact.
 

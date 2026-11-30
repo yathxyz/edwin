@@ -184,9 +184,9 @@ export function installAiContext(server: Server, D: Define) {
     return hook && result === false ? messages : readMessages(result, who, direct);
   }
 
-  function capture(messages: SchemeValue): SchemeValue {
+  function capture(messages: SchemeValue, who = 'ai-request'): SchemeValue {
     const handle = {};
-    try { captures.set(handle, readMessages(messages, 'ai-request')); }
+    try { captures.set(handle, readMessages(messages, who)); }
     catch (e) { audit('deny', []); throw e; }
     return handle;
   }
@@ -306,12 +306,13 @@ export function installAiContext(server: Server, D: Define) {
   }
 
   function* prepare(messages: SchemeValue, transforms: SchemeValue, value: SchemeValue, backend: Backend,
-      snapshotSource: SnapshotSource, check: Check, approve?: Approve): Gen<{ messages: ChatMessage[]; sourceIds: string[]; recheck(): void }> {
+      snapshotSource: SnapshotSource, check: Check, approve?: Approve,
+      infillSource?: SchemeValue): Gen<{ messages: ChatMessage[]; sourceIds: string[]; recheck(): void }> {
     let sourceIds: string[] = [];
     try {
       let current = yield* transform(messages, transforms, value, check);
       for (const hook of hookFns(BEFORE_REQUEST)) current = yield* stage(hook, current, value, BEFORE_REQUEST, check, true);
-      if (!current.length) throw refused('no messages');
+      if (!current.length && infillSource === undefined) throw refused('no messages');
       const s = scopes.get(value), remote = !isLoopback(backend.endpoint);
       const sources = new Map<SchemeValue, { grouped: boolean; historical: boolean }>();
       const usedGroups = new Set<object>();
@@ -329,6 +330,8 @@ export function installAiContext(server: Server, D: Define) {
         }
         if (sources.size > MAX_SOURCES) throw refused('exceeded source budget');
       };
+      // Infill prefix/suffix are outside the message transforms and retain their source.
+      if (infillSource !== undefined) addSource(infillSource, false);
       for (const message of current) {
         if (message.toolHistory) {
           if (remote) throw refused('tool history is loopback-only');

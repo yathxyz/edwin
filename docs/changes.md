@@ -7,6 +7,9 @@
   The new request path checks context before sending it to a model.
 - `M-x ai-agent` runs scoped local tools in Scheme. Review edits and opt-in
   Brain operations with `M-x ai-review-tool`. See [the worked examples](ai-tools.md).
+- Attached Edwin can [preview local inline fills](ai-completion.md) before
+  existing text. Accept a word, a line, or the rest; automatic suggestions are
+  opt-in and Corfu keeps its keys.
 
 ## 0.1.8
 
