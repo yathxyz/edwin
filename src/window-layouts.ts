@@ -170,7 +170,7 @@ async function install({ layout, refs }: DecodedLayout) {
     if (r.kind === 'buffer') continue;
     if (r.kind === 'shared' && (r.source === null || r.source !== source)) {
       const reason = !Ed.sync.started
-        ? 'Shared layout buffers belong to edwind. Start it with `edwin --daemon` and reopen the layout in `edwinclient` connected to its original daemon.'
+        ? 'Reopen this layout in a frame connected to the original owner of its shared buffers.'
         : 'Shared layout buffer belongs to an unknown or different edwind connection';
       targets.set(key, { kind: 'unavailable', name: r.name, reason });
       continue;
@@ -222,7 +222,7 @@ async function install({ layout, refs }: DecodedLayout) {
       else if (target.kind === 'shared') {
         b = liveShared(target.name);
         if (!b) {
-          if (Ed.sync.state !== 'online') why = 'Shared layout buffer needs its edwind connection. Start edwind with `edwin --daemon` if needed, then reconnect.';
+          if (Ed.sync.state !== 'online') why = 'Shared layout buffer is offline. Reconnect to its owner.';
           else if (budget === 0) why = 'layout file read budget exhausted';
           else {
             b = await Ed.sync.open(target.name, { boundedBytes: Math.min(budget, MAX_FILE) });

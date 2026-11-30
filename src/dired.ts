@@ -70,7 +70,7 @@ const shown = globalThis.Stack.displayPath;
 async function rpc(cmd: string, a: Record<string, unknown>): Promise<unknown> {
   const r = await Ed.sync.call({ cmd, args: [a] });
   if (r.error) signal('user-error', r.error.condition === 'offline'
-    ? 'This directory is served by edwind. Start it with `edwin --daemon` if needed, then reconnect.'
+    ? 'This shared directory is offline. Reconnect to its owner.'
     : r.error.report || r.error.condition);
   return r.value;
 }

@@ -7,6 +7,8 @@
 - Standalone Edwin indexes the local Markdown corpus for backlinks, unlinked
   mentions, wiki completion, reference lookup, grep and tasks. Unsaved edits
   take precedence over the saved files.
+- Frames without a notes index point to standalone desktop Edwin for unlinked
+  mentions rather than asking the user to start a daemon.
 - On Linux, standalone Edwin runs persistent processes in native PTYs and shows
   them in `list-processes`. `call-process :size` selects a sized PTY.
 - Standalone Edwin offers to recover unsaved local file edits on restart after

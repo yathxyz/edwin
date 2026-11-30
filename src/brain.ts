@@ -64,8 +64,8 @@ const useCli = () => !!Ed.host.runProgram && L.get('brain-program') !== false;
 const hasBrain = () => useCli() || attached();
 function noBrain() {
   return Ed.host.runProgram
-    ? 'Brain’s legacy transport uses edwind’s credentials. Set brain-program to "brain" for local use, or start edwind with `edwin --daemon` and open `edwinclient`.'
-    : 'This frame cannot run the Brain CLI. Use desktop `edwin`, or start edwind with `edwin --daemon` and connect to it for legacy Brain access.';
+    ? 'Brain is set to use a legacy session. Set brain-program to "brain" to use the local Brain CLI.'
+    : 'This frame cannot run the Brain CLI. Use desktop `edwin` to run it locally.';
 }
 function requireBrain() { if (!hasBrain()) signal('user-error', noBrain()); }
 
@@ -162,7 +162,7 @@ async function legacyReply(cmd: string, ...args: unknown[]): Promise<BrainReply>
   if (!r.error) return { value: r.value, legacy: true };
   const { condition, report, currentBody } = r.error;
   return { error: { condition, report: condition === 'offline'
-    ? 'Not connected to edwind for legacy Brain access. Start it with `edwin --daemon` if needed, then reconnect.'
+    ? 'The legacy Brain session is offline. Reconnect to its owner or use the local Brain CLI in desktop `edwin`.'
     : report || condition, ...(typeof currentBody === 'string' ? { currentBody } : {}) } };
 }
 

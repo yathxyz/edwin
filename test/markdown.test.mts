@@ -662,9 +662,12 @@ test('imenu lists the headings (not those inside fences); consult-imenu uses the
   assert.equal(line(), '### Three');
 });
 
-test('markdown-unlinked-mentions runs on the server (:where server); in a frame runtime it says so', () => {
-  assert.equal(ev('(command-where \'markdown-unlinked-mentions)').name, 'server');
-  assert.throws(() => ev('(markdown-unlinked-mentions)'), /requires edwind's notes index.*edwin --daemon/);
+test('unlinked mentions in a frame without an index directs the user to standalone Edwin', async () => {
+  const note = await page('# Target\n');
+  await ed.keys('C-c C-u');
+  assert.equal(ed.E.echo, 'This frame has no Markdown notes index. Open the note in standalone desktop Edwin to find unlinked mentions.');
+  assert.equal(ed.E.current, note);
+  assert.equal(ed.Ed.getBuffer('*Unlinked Mentions*'), null, 'no index is not an empty result');
 });
 
 test('an insertion at a closed subtree boundary stays visible and has Markdown faces', async () => {
@@ -786,14 +789,14 @@ test('C-c C-c on a Markdown block explains how to run it on a host without Babel
   const b = await page('```scheme {#n}\n(+ 1 2)\n```\n');
   ev('(goto-char 15)');
   await ed.keys('C-c C-c');
-  assert.match(ed.E.echo, /Use standalone desktop Edwin, or start edwind with edwin --daemon/);
+  assert.equal(ed.E.echo, 'This frame cannot run Babel blocks. Open the note in standalone desktop Edwin to run them.');
   assert.equal(b.text, '```scheme {#n}\n(+ 1 2)\n```\n', 'nothing ran');
   const text = '# H\n```scheme name=n\n(+ 1 2)\n```\n\n- [ ] item\n';
   await page(text);
   for (const p of [text.indexOf('```scheme'), text.indexOf('(+ 1'), text.lastIndexOf('```')]) {
     ev(`(goto-char ${p + 2})`); ed.E.echo = '';
     await ed.keys('C-c C-c');
-    assert.match(ed.E.echo, /Use standalone desktop Edwin, or start edwind with edwin --daemon/);
+    assert.match(ed.E.echo, /Open the note in standalone desktop Edwin/);
   }
   ev(`(goto-char ${ed.text().indexOf('item') + 1})`);
   await ed.keys('C-c C-c');

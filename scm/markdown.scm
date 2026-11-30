@@ -147,10 +147,10 @@ a URL or [label](target) as a Markdown link."
 ;;;; The index: unlinked mentions (R11.10)
 
 (define-command (markdown-unlinked-mentions)
-  "List the mentions of this page's title in other notes that are not links, from the notes index."
+  "List unlinked mentions of this note in the editor owner's Markdown index."
   (interactive) (:where 'server)
   (unless (bound? 'unlinked-mentions)
-    (user-error "No notes index in this editor"))
+    (user-error "This frame has no Markdown notes index. Open the note in standalone desktop Edwin to find unlinked mentions."))
   (let* ((file (or (buffer-file-name) (user-error "This buffer visits no file")))
          (hits (unlinked-mentions file))
          (buf (get-buffer-create "*Unlinked Mentions*")))
