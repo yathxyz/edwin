@@ -38,6 +38,7 @@ import { lookup } from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
 import { fileURLToPath } from 'node:url';
+import { TextDecoder } from 'node:util';
 import { ProtoError } from './proto.mts';
 import { Aborted, jsonToScheme } from './threads.mts';
 import type { LookupFunction } from 'node:net';

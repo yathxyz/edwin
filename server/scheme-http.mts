@@ -90,7 +90,7 @@ export function installSchemeHttp(L: Lisp, models: ProviderModels, platform: Sch
         if (Date.now() >= deadline) throw timedOut();
       };
       // Do not surface transport exceptions: they may contain request header values.
-      const wait = <T>(p: Promise<T>, action: string) => new S.Block(p.catch(() => {
+      const wait = <T,>(p: Promise<T>, action: string) => new S.Block(p.catch(() => {
         checkDeadline();
         throw error('http-error', `${who}: ${action} ${u.host} failed`);
       }), `${who} ${action} ${u.host}`);

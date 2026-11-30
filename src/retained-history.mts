@@ -5,7 +5,7 @@ const STEP = 128;
 const TIME_PAGE = 128;
 const timePage = (ver: number) => Math.floor((ver - 1) / TIME_PAGE);
 export interface HistoryStamp<Writer> { at: number | null; by: Writer | null }
-export interface HistoryBatch<Writer> { ver: number; at: number; by: Writer; bytes: number; ops: EdAppliedOp[] }
+export interface HistoryBatch<Writer> { ver: number; at: number; by: Writer; bytes: number; ops: [pos: number, del: string, ins: string][] }
 interface Checkpoint { ver: number; text: string }
 interface HistoryRope { length: number; toString(): string; splice(pos: number, del: number, ins: string): unknown }
 type BaseRope = HistoryRope & { readonly ch: readonly string[] };

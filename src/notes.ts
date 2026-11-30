@@ -33,9 +33,9 @@ const boardRequest = async ([name, json]: SchemeValue[]) => {
   if (result.error) return signal(result.error.condition, result.error.report);
   return Ed.sync.fromJSON(result.value);
 };
-const boardProcedure = D('notes-board-request', 'COMMAND [JSON-ARGUMENTS]', 'Call a board endpoint using its JSON arguments and return the result as Scheme data.', boardRequest);
-boardProcedure.gen = function* (args: SchemeValue[]) {
-  return yield new L.S.Block(boardRequest(args), 'the board request');
+const boardProcedure = D('notes-board-request', 'COMMAND [JSON-ARGUMENTS]', 'Call a board endpoint using its JSON arguments and return the result as Scheme data.', boardRequest) as SchemeProcedure;
+boardProcedure.gen = function* (args): SchemeGen {
+  return (yield new L.S.Block(boardRequest(args), 'the board request')) as SchemeValue;
 };
 const DAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const DAY_LONG = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
