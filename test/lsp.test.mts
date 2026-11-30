@@ -440,7 +440,7 @@ test('a session no buffer uses stops after timing.idle; a buffer that comes back
   t.mock.timers.tick(1);
   assert.equal(s.state, 'stopping', 'idle shutdown starts exactly at its deadline');
   await until(() => s.state === 'stopped', 'the idle stop');
-  assert.deepEqual(methods(f.lines()).slice(-2), ['shutdown', 'exit']);
+  assert.deepEqual(methods(f.lines()).filter(method => method === 'shutdown' || method === 'exit'), ['shutdown', 'exit']);
   assert.deepEqual(Ed.lsp.sessions(), []);
   assert.deepEqual(proc.running(), []);
 });

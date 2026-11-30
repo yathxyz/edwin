@@ -350,6 +350,16 @@ fn the_close_button_asks_about_changes() {
     let init = dir.join("config/edwin");
     std::fs::create_dir_all(&init).unwrap();
     std::fs::write(init.join("init.scm"), r#"
+      (define-command (fixture-make-dirty)
+        (goto-char (point-min))
+        (end-of-line)
+        (insert "two")
+        (write-region (point-min) (point-max) "dirty-checkpoint"))
+      (define (fixture-close-entered)
+        (when (eq? this-command 'save-buffers-kill-terminal)
+          (write-region #f #f "close-entered")))
+      (add-hook! 'pre-command-hook fixture-close-entered)
+      (global-set-key "<f7>" 'fixture-make-dirty)
       (define-command (fixture-checkpoint)
         (write-region #f #f "checkpoint"))
       (define-command (fixture-unexpected-q)
@@ -365,16 +375,25 @@ fn the_close_button_asks_about_changes() {
     let Some(mut e) = Edwin::open(&d, &dir, &["a.txt"], &[]) else {
         return;
     };
-    e.typed("Atwo").key("Escape");
-    e.close_button();
+    let dirty = dir.join("dirty-checkpoint");
+    e.key("F7");
+    wait_for("the edited buffer to reach its checkpoint", || dirty.is_file());
+    assert_eq!(read(&dirty), "onetwo\n");
+    let entered = dir.join("close-entered");
+    let request_close = || {
+        let _ = std::fs::remove_file(&entered);
+        e.close_button();
+        wait_for("the close command to enter the editor", || entered.is_file());
+    };
+    request_close();
     // q cancels the save prompt, not a command in the editing buffer. A following
     // command proves the frame returned to editing after consuming the answer.
-    e.typed("q").key("F8");
+    e.key("q").key("F8");
     wait_for("the checkpoint after cancelling close", || dir.join("checkpoint").is_file());
     assert!(!dir.join("unexpected-q").exists(), "close did not ask about the changed file");
     assert_eq!(read(dir.join("a.txt")), "one\n");
-    e.close_button();
-    e.typed("y");
+    request_close();
+    e.key("y");
     assert_eq!(e.exit(), 0);
     assert_eq!(read(dir.join("a.txt")), "onetwo\n");
 }
