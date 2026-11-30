@@ -45,16 +45,24 @@ impl EdwindUp {
     }
 
     pub fn start_with_init(init: Option<&str>) -> EdwindUp {
+        Self::start_configured(init, false)
+    }
+
+    pub fn start_with_agent_hub() -> EdwindUp {
+        Self::start_configured(None, true)
+    }
+
+    fn start_configured(init: Option<&str>, agent_hub: bool) -> EdwindUp {
         use std::io::BufRead;
         let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/edwind-up.mts");
+        let mut command = std::process::Command::new("node");
+        command.arg(&helper).arg(init.unwrap_or(""));
+        if agent_hub {
+            command.arg("--agent-hub");
+        }
         let mut node = Helper(
-            std::process::Command::new("node")
-                .arg(&helper)
-                .args(init)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .unwrap(),
+            command.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped()).spawn().unwrap(),
         );
         let mut lines = std::io::BufReader::new(node.0.stdout.take().unwrap()).lines();
         let info = lines.next().unwrap().unwrap();

@@ -1057,6 +1057,67 @@ fn plus_line_col_counts_characters_and_stops_at_the_line_end() {
 }
 
 #[test]
+fn attached_frame_has_no_edwind_only_editor_commands() {
+    if !have_node() {
+        return;
+    }
+    fn catalog(t: &mut Pty, dir: &Path) -> std::collections::BTreeSet<String> {
+        t.ready().keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
+        t.keys("(with-current-buffer (get-buffer-create \" *command-catalog*\") (insert (%apropos-text \"^\")) (write-region #f #f \"commands.out\"))\r");
+        let path = dir.join("commands.out");
+        let written = t.wait_until("written command catalog", |_| std::fs::read_to_string(&path).ok());
+        t.keys(":q!\r");
+        assert_eq!(t.exit(), 0);
+        written
+            .lines()
+            .filter_map(|line| {
+                let (name, rest) = line.split_once("  ")?;
+                (rest == "command" || rest.starts_with("command  ")).then(|| name.to_owned())
+            })
+            .collect()
+    }
+    // Allow only controls about the attachment itself, not features with a missing local backend.
+    const ATTACHMENT_ONLY: &[&str] = &["list-clients", "image-restart"];
+    let d = workdir("commands-standalone");
+    let standalone = catalog(&mut Pty::spawn(&d, &[], &[]), &d);
+    assert!(standalone.contains("find-file") && standalone.contains("ai-agent"));
+    for hub_enabled in [false, true] {
+        let up = if hub_enabled { EdwindUp::start_with_agent_hub() } else { EdwindUp::start() };
+        let d = workdir("commands-attached");
+        let c = client(&d);
+        let attached = catalog(&mut Pty::spawn_program(&d, &c, &["--socket", &up.socket], &[]), &d);
+        up.finish();
+        assert!(attached.contains("find-file") && attached.contains("ai-agent"));
+        assert_eq!(attached.contains("agent-session-start"), hub_enabled);
+        let missing: Vec<_> = attached.difference(&standalone)
+            .filter(|name| !ATTACHMENT_ONLY.contains(&name.as_str()))
+            .collect();
+        assert!(missing.is_empty(), "hub enabled {hub_enabled}: attached-only editor commands: {missing:?}");
+    }
+}
+
+#[test]
+fn standalone_debug_tools_page_and_wait_without_a_daemon() {
+    let d = workdir("standalone-debug-tools");
+    let mut t = Pty::spawn(&d, &[], &[]);
+    t.ready().keys_until("\x1bxroom\r", b"Local frame:");
+    t.keys_until("\x1bxlist-threads\r", b"Local Scheme evaluator:");
+    t.keys_until("\x1bxinspect-expression\r", b"Inspect expression:");
+    t.keys_until("(let ((v (make-vector 65 #f))) (vector-set! v 64 '(page-two-value)) v)\r", b"Page 1 (n for more)");
+    t.keys_until("n", b"64:  64 = (page-two-value)");
+    t.keys_until("\r", b"car = page-two-value");
+    t.keys_until("l", b"64:  64 = (page-two-value)");
+    t.keys_until("p", b"Page 1 (n for more)");
+    t.keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
+    t.keys_until(
+        "(let* ((ch (make-channel)) (f (channel-receive ch))) (guard (e ((timeout? e) #t)) (future-wait f 0) (error \"did not time out\")) (channel-send! ch 'waiting) (string-append \"receiver was still \" (symbol->string (future-wait f))))\r",
+        b"receiver was still waiting",
+    );
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
 fn edwinclient_plus_line_col_places_the_cursor() {
     if !have_node() {
         return;

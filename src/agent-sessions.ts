@@ -26,7 +26,7 @@ function onChange(b: EdBuffer, fn: (value: EdAgentSessionState) => void): () => 
 }
 function requireConnection() {
   if (!Ed.sync?.started)
-    return signal('user-error', 'Agent sessions need edwind to own the configured hub connection and session registry. Start edwind with `edwin --daemon`, then connect with `edwinclient`.');
+    return signal('user-error', 'No agent hub backend in this frame. Use M-x ai-agent for a local agent session.');
   if (Ed.sync.state !== 'online') return signal('user-error', 'Agent sessions need the edwind connection; reconnect to continue.');
 }
 async function rpc(cmd: string, args: unknown[] = []): Promise<unknown> {

@@ -1560,20 +1560,12 @@ D('gptel-presets', '', 'Names of the defined presets.', () => listOf(Object.keys
 D('gptel-chat-buffer?', '&optional BUFFER NOTES-ROOT', '#t when BUFFER is a GPTel chat buffer.', ([b, root]: SchemeValue[]) =>
   isChat(b === undefined ? cur() : Ed.toBuffer(b), typeof root === 'string' ? root : undefined));
 
-/* Native standalone boot registers local note preparation and explains the separate hub commands. */
+/* The legacy pi note itself is an ordinary local file in standalone Edwin. */
 function installStandaloneCommands() {
   D('%pi-prepare-local-note', 'FILE', 'Create the local pi note’s parent directory if it is missing.', ([file]: SchemeValue[]) => {
     ensureLocalNoteParent(str(file));
     return false;
   });
-  const unavailable = (names: string[], need: string, reason: string) => {
-    const message = `${need} ${reason}. Open them through edwinclient.`;
-    for (const name of names) CMD(name, '', '&rest ARGS', message, () => signal('user-error', message));
-  };
-  unavailable(['agent-sessions', 'agent-session-open', 'agent-session-start'],
-    'Agent hub sessions', 'use edwind’s configured agentHub connection and session registry');
-  unavailable(['agent-prompt-compose', 'agent-prompt-open', 'agent-prompt-send'],
-    'Agent hub prompts', 'use edwind’s shared drafts and agentHub delivery');
 }
 
 globalThis.EdAI = { presets, get tools() {
