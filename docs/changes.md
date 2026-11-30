@@ -15,6 +15,8 @@
   a crash. Saving the recovered buffer removes its journal.
 - `SPC o` and `M-x brain-task-add` use the local `brain` CLI in standalone
   Edwin. No daemon is needed for capture, agenda, open tasks or Brain search.
+- A visible standalone Brain agenda follows external changes. Open tasks page
+  directly through Brain, and reviewed AI memory and saved-note projection can run locally.
 - Standalone desktop Edwin runs Markdown Babel blocks locally after
   confirmation and can tangle them to reviewed files. Shared notes still use
   edwind's Babel and process hub.

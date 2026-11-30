@@ -15,6 +15,7 @@ import { MAX_PROMPT_BYTES, RoundDelta } from './ai-models.mts';
 import type { Backend, ChatMessage, InfillRequest, ModelRequest, RoundResult, ToolSpec, Usage } from './models.mts';
 import { byteLength } from './ai-owner.mts';
 import type { AiClient, AiFrame, AiModels, AiOwner, AiThread, FileIdentity } from './ai-owner.mts';
+import type { BrainMemorySignal } from './ai-brain-memory.mts';
 import { Aborted, jsonToScheme } from './scheme-values.mts';
 import type { SchemeGen } from './threads.mts';
 import type { EdBuffer, SchemeValue } from './main.mts';
@@ -169,29 +170,41 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
     log: (session, _kind, data) => sessions.append(session, 'tool-approval', data),
   });
   const editorTools = installAiEditorTools(server, tools, scope => resourceScopes.get(scope), context.checkSourceFile, context.checkLocalToolFile);
-  const planAiMemory = server.brainMemory;
-  if (planAiMemory) {
+  const memory = server.brainMemory;
+  if (memory) {
+    const memoryIO = function* <T>(state: JobState, why: string, work: (signal: BrainMemorySignal) => T | Promise<T>): Gen<T> {
+      checkJob(state);
+      const { signal, abort } = memory.cancellation();
+      state.ctx.onCancel(abort);
+      const retire = state.frame?.onClose(abort);
+      try {
+        signal.throwIfAborted();
+        const value = work(signal);
+        return value instanceof Promise ? yield new S.Block(value, why) : value;
+      } finally { retire?.(); abort(); }
+    };
     const memoryTool = (operation: 'search' | 'add', names: string[]) => {
       const keys = names.map(intern), schema = S.listOf(keys.map(k => S.cons(k, intern('string'))));
-      const run = Object.assign(() => { throw error('Brain I/O needs a Scheme job'); }, {
-        gen: function* ([args, , cancel]: SchemeValue[]): SchemeGen {
-          const state = jobState('Brain AI tool');
-          toolJob(state.session, cancel);
-          const plan = planAiMemory(operation, Object.fromEntries(readFields(args, 'Brain AI tool')));
-          const ctl = new AbortController();
-          state.ctx.onCancel(() => ctl.abort());
-          try {
-            const text = yield new S.Block(plan.run(ctl.signal), 'approved Brain access');
-            return operation === 'search' ? L.call('ai-tool-result', [text, intern('ai-brain-memory-source')]) : text;
-          } finally { ctl.abort(); }
-        },
-      });
+      const run = () => { throw error('Brain I/O needs an approved effect'); };
       return tools.make(`brain-${operation}`, operation === 'search' ? 'Search up to five titles from the configured Brain.'
-        : 'Create a held memory note in the configured Brain.', schema, intern(operation === 'search' ? 'execute' : 'write'), run,
-        args => planAiMemory(operation, args), 'edwin-brain-v1');
+        : 'Create a held memory note in the configured Brain.', schema, intern(operation === 'search' ? 'execute' : 'write'), run, {
+        *bound(args, cancel) {
+          const state = toolJob(jobState('Brain AI tool').session, cancel);
+          if (!state.frame || state.frame.closed) throw error('Brain tools need a live approving frame');
+          const plan = yield* memoryIO(state, 'identifying the Brain recipient', signal => memory.plan(operation, args, signal));
+          return {
+            preview: plan.preview,
+            *check() { yield* memoryIO(state, 'rechecking the Brain recipient', signal => plan.check(signal)); },
+            *run() {
+              const text = yield* memoryIO(state, 'approved Brain access', signal => plan.run(signal));
+              return operation === 'search' ? L.call('ai-tool-result', [text, intern('ai-brain-memory-source')]) : text;
+            },
+          };
+        },
+      }, 'edwin-brain-v1');
     };
     const brainSearch = memoryTool('search', ['query']), brainAdd = memoryTool('add', ['title', 'body']);
-    D('ai-brain-tools', '', 'Return the two opt-in Brain tools; each network operation needs live approval.', () =>
+    D('ai-brain-tools', '', 'Return the two opt-in Brain tools; each search or write needs live approval.', () =>
       S.listOf([brainSearch, brainAdd]));
   }
   installAiProcedures(server, D, {

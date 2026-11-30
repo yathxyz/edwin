@@ -66,10 +66,11 @@ full review does not fit the review budget.
 
 ## Enable Brain explicitly
 
-With edwind's Brain read adapter configured, paste this after the example above.
-It adds **search only**. Every search shows the separate Brain recipient and the
-query in `ai-review-tool`, regardless of the resolver. No executable is launched
-by edwind. To also offer creation of held memory notes, replace
+In standalone desktop Edwin, configure `BRAIN_URL` and sign in with the local Brain
+client. An attached frame can also use its owner's configured Brain adapter.
+Paste this after the example above. It adds **search only**. Every search shows the
+separate Brain recipient and the query in `ai-review-tool`. To also offer creation of
+held memory notes, replace
 `(list (car (ai-brain-tools)))` with `(ai-brain-tools)`; each note needs its own
 approval. Do not offer these tools to an unattended timer: no frame means no
 service request.

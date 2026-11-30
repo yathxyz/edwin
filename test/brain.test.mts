@@ -1575,6 +1575,6 @@ test('nothing typed or looked up reached edwind’s log, and offline the command
   await until(() => sync.state !== 'online', 'the connection is seen to be gone');
   const before = asked.length;
   await keys('SPC n r f');
-  await until(() => /Not connected to edwind/.test(messages()), 'the refusal');
+  await until(() => /Brain session is offline.*local Brain CLI/.test(messages()), 'the refusal and the local alternative');
   assert.equal(E.mini, null); assert.equal(asked.length, before);
 });

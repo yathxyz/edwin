@@ -1436,6 +1436,15 @@ fn lstat(
     }
     rv.set(o.into());
 }
+
+fn path_absent(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    let absent = std::fs::symlink_metadata(path)
+        .is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory));
+    rv.set(v8::Boolean::new(scope, absent).into());
+}
+
 /// Rename or move within a file system. A destination that exists is replaced, as rename(2) does: the
 /// caller looks first.
 fn rename(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
@@ -2464,6 +2473,7 @@ macro_rules! natives {
             "decodeUtf8" decode_utf8, "encodeUtf8" encode_utf8,
             #[cfg(unix)] "pathFromBytes" path_from_bytes,
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree,
+            "pathAbsent" path_absent,
             "treeList" tree_list, "treeRemove" tree_remove, "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,

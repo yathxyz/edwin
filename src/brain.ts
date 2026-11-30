@@ -60,12 +60,10 @@ const { bol, eol, lineNoB, lineStartB } = Ed;
 
 /* ---------- asking ---------- */
 const attached = () => !!(Ed.sync && Ed.sync.started);
-const useCli = () => !!Ed.host.runProgram && L.get('brain-program') !== false;
+const useCli = () => !!Ed.host.runProgram && (!attached() || L.get('brain-program') !== false);
 const hasBrain = () => useCli() || attached();
 function noBrain() {
-  return Ed.host.runProgram
-    ? 'Brain is set to use a legacy session. Set brain-program to "brain" to use the local Brain CLI.'
-    : 'This frame cannot run the Brain CLI. Use desktop `edwin` to run it locally.';
+  return 'This frame cannot run the Brain CLI. Use desktop `edwin` to run it locally.';
 }
 function requireBrain() { if (!hasBrain()) signal('user-error', noBrain()); }
 
@@ -568,7 +566,7 @@ type AgendaView = 'week' | 'list';
    counted in `fills`. */
 interface Agenda { view: AgendaView; lines: AgendaLine[]; win: EdWinConfig | null; own: boolean; stale: boolean; asked: number; legacy?: boolean }
 interface AgendaRows { lines: AgendaLine[]; today: number; legacy?: boolean }
-let fills = 0;
+let fills = 0, explicitFills = 0;
 interface AgendaLex { ver: number; from: number; to: number; cls: Uint8Array; names: string[] }
 const AGENDA = '*Agenda*';
 /* The open states in the order the task list shows them, and the key of each state. */
@@ -643,9 +641,28 @@ async function weekView(): Promise<AgendaRows> {
   for (const t of next) lines.push(taskLine(t, null, false, '', false));
   return { lines, today, legacy: r.legacy };
 }
-/* The CLI offers one page. The legacy daemon supports offsets in the same ordered list. */
+/* Use one reader for the entire paginated view. In particular a CLI failure on a later
+   page must not fall back to an attached owner's credentials. */
 async function listView(): Promise<AgendaRows> {
-  const first = await reply('brain-tasks', { state: 'open', limit: PAGE, offset: 0 });
+  const program = L.get('brain-program');
+  const direct = useCli() && H.brainTaskPages
+    ? H.brainTaskPages(typeof program === 'string' ? [program] : program === false ? ['brain'] : L.arr(program))
+    : undefined;
+  const read = async (limit: number, offset: number): Promise<BrainReply> => {
+    const fields = { state: 'open', limit, offset };
+    if (direct) return { value: await direct(limit, offset) };
+    if (!offset) return reply('brain-tasks', fields);
+    if (first.legacy) return legacyReply('brain-tasks', fields);
+    if (!useCli() || L.get('brain-program') !== program)
+      return signal('user-error', 'The Brain program changed while reading open tasks');
+    const result = await cliReply('brain-tasks', null, fields);
+    if (L.get('brain-program') !== program)
+      return signal('user-error', 'The Brain program changed while reading open tasks');
+    return result;
+  };
+  const first = await read(PAGE, 0);
+  if (!direct && !first.legacy && L.get('brain-program') !== program)
+    return signal('user-error', 'The Brain program changed while reading open tasks');
   const rows = (r: BrainReply) => {
     const v = replyValue(r);
     if (!isObj(v) || !Array.isArray(v.tasks)) return signal('user-error', 'Brain did not return a task list.');
@@ -653,16 +670,18 @@ async function listView(): Promise<AgendaRows> {
   };
   const page = rows(first), all = tasksOf(page);
   let more = page.length >= PAGE;
-  if (first.legacy) {
-    for (let offset = PAGE; more && offset < MOST; offset += PAGE) {
-      const next = rows(await legacyReply('brain-tasks', { state: 'open', limit: PAGE, offset }));
-      all.push(...tasksOf(next)); more = next.length >= PAGE;
-    }
-    if (more) more = rows(await legacyReply('brain-tasks', { state: 'open', limit: 1, offset: MOST })).length > 0;
+  const seen = more ? new Set(all.map(t => t.id)) : null;
+  for (let offset = PAGE; more && offset < MOST; offset += PAGE) {
+    const next = rows(await read(PAGE, offset));
+    const tasks = tasksOf(next);
+    // If tasks were inserted ahead of the offset while reading, show each task only once.
+    for (const t of tasks) if (!seen!.has(t.id)) { all.push(t); seen!.add(t.id); }
+    more = next.length >= PAGE;
   }
+  if (more) more = rows(await read(1, MOST)).length > 0;
   const groups = new Map<string, BrainTask[]>(OPEN.map(([st]) => [st, []]));
   for (const t of all) { const st = taskState(t); if (!groups.has(st)) groups.set(st, []); groups.get(st)!.push(t); }
-  const capped = more ? (first.legacy ? ', and more that are not shown' : ', CLI limit reached') : '';
+  const capped = more ? ', and more that are not shown' : '';
   const lines = [agendaLine([[`Open tasks (${all.length}${capped})`, F.TITLE]])];
   const names = new Map(OPEN);
   for (const [st, ts] of groups) {
@@ -675,8 +694,21 @@ async function listView(): Promise<AgendaRows> {
 /* Ask brain and write VIEW into the agenda buffer. brain is asked first, so a brain that cannot answer leaves
    the buffer as it was. With KEEP point stays on its task where the new view has it, else on its line; without,
    it goes to today's line, or the first task. */
-async function fillAgenda(view: AgendaView, keep: boolean) {
-  const mine = ++fills, built = view === 'list' ? await listView() : await weekView();
+async function fillAgenda(view: AgendaView, keep: boolean, polling?: { buffer: EdBuffer; agenda: Agenda }) {
+  const mine = polling ? fills : ++fills;
+  if (!polling) explicitFills++;
+  let built: AgendaRows;
+  try { built = view === 'list' ? await listView() : await weekView(); }
+  finally { if (!polling) explicitFills--; }
+  if (polling) {
+    const { buffer, agenda } = polling;
+    if (agendaShown() !== buffer || buffer.agenda !== agenda || mine !== fills) return buffer;
+    if (!agenda.stale && built.legacy === agenda.legacy && agenda.lines.length === built.lines.length &&
+        built.lines.every((l, i) => {
+          const previous = agenda.lines[i];
+          return l.text === previous.text && l.task?.id === previous.task?.id && l.task?.revision === previous.task?.revision;
+        })) return buffer;
+  }
   const b = Ed.getBufferCreate(AGENDA), old = b.mode === 'brain-agenda-mode' ? b.agenda as Agenda | undefined : undefined;
   /* The agenda can be asked for again while brain answers (it follows brain, below): an answer to an earlier
      question than the one the buffer shows is not written over it. */
@@ -709,12 +741,13 @@ async function showAgenda(view: AgendaView) {
      postCommand and refreshes once to catch any intervening change. */
   if (!useCli()) await watch(true);
   const b = await fillAgenda(view, false), ag = b.agenda as Agenda, shown = Ed.windowFor(b);
-  if (shown) { Ed.selectWindow(shown); return; }
+  if (shown) { Ed.selectWindow(shown); schedulePoll(); return; }
   const sel = E.sel!, before = Ed.windowList().length;
   ag.win = Ed.winConfig();
   let w = sel;
   if (sel.popup && before > 1) Ed.setWindowBuffer(b); else w = Ed.popToBuffer(b, true);
   ag.own = Ed.windowList().length > before || w.prev.includes(b);
+  schedulePoll();
 }
 /* The agenda that is shown, asked for again. What was done is said either way: SAID alone, or with why the
    agenda still shows what it did. Its lines are then of revisions brain has moved on from, and a change made
@@ -726,17 +759,38 @@ async function refreshed(said: string) {
   try { await fillAgenda((b.agenda as Agenda).view, true); Ed.scheduleRender(); return said; }
   catch (e) { (b.agenda as Agenda).stale = true; return `${said}; the agenda is not refreshed (r asks again): ${Ed.errorText(e)}`; }
 }
-/* The agenda follows brain. While a window shows it, edwind is asked to say when a task changed in brain
-   (brain-tasks-follow): from the CLI, a phone, another frame, or here. It says only that one did, and the
-   agenda is then asked for again as r asks, once the changes have rested for LIVE_MS: point stays on its task
-   in every window, and the selected window and the minibuffer are left alone. An agenda that cannot be asked
-   for is left as it is and takes no change until it can (STALE); that is said once. The CLI has no task
-   feed: r refreshes it, and Edwin refreshes after its own task writes. */
+/* Attached legacy readers use task notifications. Local readers poll the same visible
+   agenda, serially, and leave the window and minibuffer alone. */
 const LIVE_MS = 300;
+const POLL_MS = 5000;
 /* WATCHING: what edwind was last told. DEAF: it could not follow, and is not asked again on this connection. */
 let watching = false, deaf = false, listening = false, liveTimer: ReturnType<typeof setTimeout> | undefined;
 let asking = false, again = false, liveFailed = false;
+let pollTimer: ReturnType<typeof setTimeout> | undefined;
+let polling = false;
 const agendaShown = () => { const b = Ed.getBuffer(AGENDA); return b && b.mode === 'brain-agenda-mode' && b.agenda && Ed.windowFor(b) ? b : null; };
+function schedulePoll() {
+  const b = agendaShown();
+  if (!b || (b.agenda as Agenda).legacy) { clearTimeout(pollTimer); pollTimer = undefined; return; }
+  if (!polling && pollTimer === undefined) pollTimer = setTimeout(() => {
+    pollTimer = undefined;
+    void poll();
+  }, POLL_MS);
+}
+async function poll() {
+  const buffer = agendaShown(), agenda = buffer?.agenda as Agenda | undefined;
+  if (!buffer || !agenda || agenda.legacy) return;
+  if (explicitFills) { schedulePoll(); return; }
+  polling = true;
+  try {
+    await fillAgenda(agenda.view, true, { buffer, agenda });
+    if (buffer.agenda !== agenda) Ed.scheduleRender();
+  } catch (e) {
+    if (agendaShown() !== buffer || buffer.agenda !== agenda) return;
+    if (!agenda.stale) Ed.message(`The agenda could not refresh (r asks again): ${Ed.errorText(e)}`);
+    agenda.stale = true;
+  } finally { polling = false; schedulePoll(); }
+}
 async function live() {
   if (asking) { again = true; return; }
   asking = true;
@@ -779,6 +833,7 @@ async function watch(on: boolean): Promise<boolean> {
   const prev = H.postCommand;
   H.postCommand = (def, b, failed) => {
     if (prev) prev(def, b, failed);
+    schedulePoll();
     const shown = !!(agendaShown()?.agenda as Agenda | undefined)?.legacy;
     if (shown === watching) return;
     /* Shown some other way than asked for: what changed before edwind followed is not in it. */

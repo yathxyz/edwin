@@ -1441,6 +1441,8 @@ interface EdHooks {
   undefinedKey?: ((seq: string) => void) | null;
   preCommand?: ((def: SchemeValue, b: EdBuffer) => void) | null;
   postCommand?: ((def: SchemeValue, b: EdBuffer, failed: boolean) => void) | null;
+  /* If the standard Brain CLI identity is configured, pin it for one paginated task read. */
+  brainTaskPages?: (program: SchemeValue[]) => ((limit: number, offset: number) => Promise<unknown>) | undefined;
   localAi?: {
     call(cmd: string, args: unknown[], buffer?: EdBuffer): Promise<{ value?: unknown; error?: { report: string } }>;
     buffer(id: string): EdBuffer | null;
@@ -2939,6 +2941,8 @@ interface EdNatives extends EdNativeFileDecoder {
   mkdirs(path: string, mode?: number): void;
   /* Dired: a name with a final link not followed (null: nothing there), and descriptor-relative deletion. */
   lstat(path: string): EdFileEntry | null;
+  /* True only on a definite not-found/not-a-directory error, without following a final link. */
+  pathAbsent(path: string): boolean;
   rename(src: string, dst: string): void;
   copyTree(src: string, dst: string): void;
   treeList(dir: string): { names: string[]; identity: string | null };

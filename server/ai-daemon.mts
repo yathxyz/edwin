@@ -89,7 +89,13 @@ export function installAi(server: Server, models: Models) {
     onDisconnect: fn => server.onDisconnect(fn),
     conditionOf: e => server.conditionOf(e),
     readPiChat: name => readPiChat(server, name),
-    brainMemory: planAiMemory,
+    brainMemory: {
+      plan: planAiMemory,
+      cancellation() {
+        const ctl = new AbortController();
+        return { signal: ctl.signal, abort: () => ctl.abort() };
+      },
+    },
     installExternal: api => installAiExternal(server, api),
   };
   server.aiBoundary = installOwner(owner, models);

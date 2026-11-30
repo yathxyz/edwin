@@ -21,6 +21,8 @@ mod babel;
 mod brain_status;
 #[path = "standalone_ai/mod.rs"]
 mod standalone_ai;
+#[path = "standalone_projector/mod.rs"]
+mod standalone_projector;
 
 mod common;
 #[path = "common/remote_files.rs"]

@@ -20,7 +20,7 @@ function bufferSize(text: string) {
   return bytes;
 }
 
-class StandaloneNotes extends NotesIndex {
+export class StandaloneNotes extends NotesIndex {
   private readonly N = globalThis.__n;
   private readonly H = globalThis.EdNativeHost;
   private readonly Ed = globalThis.Ed;
@@ -39,6 +39,11 @@ class StandaloneNotes extends NotesIndex {
   private scan: Generator<void> | null = null;
   private pass = 0;
   private dirty = false;
+  private projectionListener: ((changed: boolean) => void) | null = null;
+  private projectionChanged = true;
+  private projectionReady = false;
+  private rootIdentity: { path: string; key: string } | null = null;
+  private diskCount = 0;
 
   constructor() {
     super(target => this.absoluteId(target), (source, target) => {
@@ -119,6 +124,7 @@ class StandaloneNotes extends NotesIndex {
   private flush() {
     if (!this.dirty) return;
     this.dirty = false;
+    this.projectionChanged = true;
     this.changed();
     this.L.set('notes-generation', this.gen);
     this.Ed.scheduleRender();
@@ -139,34 +145,74 @@ class StandaloneNotes extends NotesIndex {
       this.keywords = keywords;
       this.doneKeywords = done;
     }
-    if (root !== this.root || ignore !== this.ignoreSetting || newGrammar) {
+    const rootKey = root && this.projectionListener ? this.N.aiFileIdentity(root, true) : null;
+    const sourceChanged = rootKey !== (this.rootIdentity?.key ?? null);
+    if (root !== this.root || sourceChanged) this.rootIdentity = rootKey ? { path: root, key: rootKey } : null;
+    if (root !== this.root || sourceChanged || ignore !== this.ignoreSetting || newGrammar) {
       this.root = root;
       this.ignoreSetting = ignore;
       this.ignored = ignoreMatcher(this.L.arr(ignore));
       this.scan = null;
+      this.projectionReady = false;
       this.disk.clear();
+      this.diskCount = 0;
       this.overlays.clear();
       this.files.clear();
       this.dirty = true;
     }
   }
 
+  watchProjection(listener: (changed: boolean) => void) { this.projectionListener = listener; }
+  private completedScan() {
+    if (!this.projectionListener) return;
+    this.projectionReady = true;
+    const changed = this.projectionChanged;
+    this.projectionChanged = false;
+    this.projectionListener(changed);
+  }
+  projectionRoot() {
+    if (this.scan) { this.projectionChanged = true; return null; }
+    const root = this.rootIdentity;
+    return this.projectionReady && root && this.realpath(this.dir) === root.path &&
+      this.N.aiFileIdentity(root.path, true) === root.key ? root : null;
+  }
+  projectionSaved(id: string, entry: IndexEntry) { return !entry.fromBuffer && !this.overlays.has(id); }
+  private projectionModified(id: string) {
+    return this.Ed.E.buffers.some(b => b.modified && !b.shared && b.file && this.absoluteId(b.file) === id);
+  }
+  projectionCurrent(id: string, entry: IndexEntry) {
+    const disk = this.disk.get(id), path = this.path(id);
+    return !!disk && disk.entry === entry && !this.projectionModified(id) &&
+      this.canonical(path) !== null && this.N.fileStamp(path) === disk.stamp;
+  }
+  projectionAbsent(id: string) {
+    // Not even a new unsaved buffer is evidence of a populated, mounted corpus.
+    return this.diskCount > 0 && id.split('/').every(part => this.safeSegment(part)) &&
+      !this.projectionModified(id) && this.N.pathAbsent(this.path(id));
+  }
+
+  private deleteDisk(id: string) {
+    const disk = this.disk.get(id);
+    if (!disk) return;
+    this.disk.delete(id);
+    if (disk.entry) this.diskCount--;
+    this.projectionChanged = true;
+    this.publish(id);
+  }
+
   private updateDisk(id: string, seen: number) {
     const path = this.path(id), info = this.fileEntry(path);
     const stamp = info && info.size <= MAX_FILE_BYTES ? this.N.fileStamp(path) : null;
-    if (stamp === null) {
-      if (this.disk.delete(id)) this.publish(id);
-      return;
-    }
+    if (stamp === null) { this.deleteDisk(id); return; }
     const old = this.disk.get(id);
     if (old?.stamp === stamp) { old.seen = seen; return; }
     const text = this.readDisk(path);
     // Cache a known binary file, not an unreadable or concurrently replaced file.
-    if (text === undefined || this.N.fileStamp(path) !== stamp) {
-      if (this.disk.delete(id)) this.publish(id);
-      return;
-    }
-    this.disk.set(id, { stamp, seen, entry: text === null ? null : this.parse(id, text, info!.mtime, info!.size, false) });
+    if (text === undefined || this.N.fileStamp(path) !== stamp) { this.deleteDisk(id); return; }
+    const entry = text === null ? null : this.parse(id, text, info!.mtime, info!.size, false);
+    if (!!old?.entry !== !!entry) this.diskCount += entry ? 1 : -1;
+    this.disk.set(id, { stamp, seen, entry });
+    this.projectionChanged = true;
     this.publish(id);
   }
   private *walk(): Generator<void> {
@@ -189,7 +235,7 @@ class StandaloneNotes extends NotesIndex {
       }
     }
     for (const [id, entry] of this.disk) {
-      if (entry.seen !== seen) { this.disk.delete(id); this.publish(id); }
+      if (entry.seen !== seen) this.deleteDisk(id);
       yield;
     }
   }
@@ -232,6 +278,7 @@ class StandaloneNotes extends NotesIndex {
     this.updateBuffers();
     for (const _ of this.walk()) { /* drain the fresh sweep */ }
     this.flush();
+    this.completedScan();
   }
   poll() {
     if (!this.scan) {
@@ -244,6 +291,7 @@ class StandaloneNotes extends NotesIndex {
       if (this.scan.next().done) { this.scan = null; break; }
     }
     this.flush();
+    if (!this.scan) this.completedScan();
     setTimeout(() => this.poll(), this.scan ? 15 : POLL_MS);
   }
 
@@ -350,4 +398,5 @@ export function installStandaloneNotes() {
   });
   L.call('%install-local-note-commands', []);
   setTimeout(() => notes.poll(), 0);
+  return notes;
 }

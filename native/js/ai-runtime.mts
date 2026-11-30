@@ -1,8 +1,9 @@
 // The native frame owns its AI jobs. It calls the shared owner directly, not through sync or a socket.
 import { installAi } from '../../server/ai.mts';
+import { installBrainHttpMemory } from '../../server/ai-brain-memory.mts';
 import { byteLength } from '../../server/ai-owner.mts';
 import type { AiBuffer, AiClient, AiFrame, AiModels, AiOwner, AiThread, AiThreadOptions } from '../../server/ai-owner.mts';
-import { Gate, INFILL_DEADLINE_MS, MAX_CONCURRENT, ProviderModels, REQUEST_DEADLINE_MS, ROUND_RECEIVE } from '../../server/ai-models.mts';
+import { Gate, INFILL_DEADLINE_MS, isLoopbackHost, MAX_CONCURRENT, ProviderModels, REQUEST_DEADLINE_MS, ROUND_RECEIVE } from '../../server/ai-models.mts';
 import type { ModelsPlatform } from '../../server/ai-models.mts';
 import type { Backend, RoundDelta, RoundResult } from '../../server/models.mts';
 import { Aborted, jsonToScheme } from '../../server/scheme-values.mts';
@@ -10,6 +11,7 @@ import type { WireMessage } from '../../server/proto.mts';
 import type { SchemeGen } from '../../server/threads.mts';
 import { installStandaloneNotes } from './notes-runtime.mts';
 import { installStandaloneProcesses } from './process-runtime.mts';
+import { brainProjectionCredential, installStandaloneProjector } from './projector-runtime.mts';
 
 type NativeUrl = { url: string; protocol: string; hostname: string; port: string; origin: string; pathname: string; search: string };
 type HttpEvent = { status?: number; headers?: Record<string, string>; chunk?: Uint8Array; done?: boolean; error?: boolean };
@@ -23,7 +25,7 @@ interface AiNatives extends EdNatives {
 const N = globalThis.__n as AiNatives;
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-// V8 has no DOM AbortController. Only the model transport owns these signals.
+// V8 has no DOM AbortController. The native transports use this cancellation subset.
 class AbortRound {
   private reason: unknown;
   private readonly listeners = new Set<() => void>();
@@ -98,7 +100,7 @@ function openHttp(S: typeof L.S): ModelsPlatform['open'] {
 
 function install() {
   const { Ed, L, EdNativeHost: H } = globalThis, { E } = Ed, { S } = L;
-  installStandaloneNotes();
+  const notes = installStandaloneNotes();
   const log = { error: console.error, warn: console.warn, info: console.info, debug: console.debug };
   const conditionOf: AiOwner['conditionOf'] = e => ({ condition: e instanceof S.SchemeError ? e.kind : 'error',
     report: e instanceof S.SchemeError ? S.errorMessage(e) : 'AI operation failed', restarts: [], backtrace: [] });
@@ -128,7 +130,56 @@ function install() {
     if (text === null) throw fail('AI configuration is not UTF-8');
     return text;
   };
-  let config: { models?: unknown; configDir?: string; stateDir?: string; refusePaths?: string[] } = {};
+  const open = openHttp(S);
+  const brainTokenPath = (owner: boolean) => {
+    const file = H.env(owner ? 'BRAIN_OWNER_TOKEN_FILE' : 'BRAIN_TOKEN_FILE');
+    return file && (absolute(file) ? file : H.join(H.CWD, file));
+  };
+  const brainConnection = (prefix: readonly unknown[]) => {
+    const owner = prefix.at(-1) === '--owner';
+    const count = prefix.length - Number(owner), program = prefix[0], script = prefix[count - 1];
+    if (typeof program !== 'string' || !(count === 1 && /(?:^|[/\\])brain(?:\.exe)?$/i.test(program)
+      || count >= 2 && /(?:^|[/\\])python(?:3(?:\.\d+)?)?(?:\.exe)?$/i.test(program)
+        && typeof script === 'string' && /(?:^|[/\\])brain_cli\.py$/i.test(script)
+        && prefix.slice(1, count - 1).every((flag, i, flags) =>
+          flag === '-I' || flag === '-B' || flag === '-u' || flag === '-Xutf8'
+          || flag === '-X' && flags[i + 1] === 'utf8' || flag === 'utf8' && flags[i - 1] === '-X'))) return null;
+    const raw = H.env('BRAIN_URL'), file = brainTokenPath(owner);
+    const url = raw && !raw.includes('?') ? N.aiHttpUrl(raw) : null;
+    if (!url || !file || url.protocol !== 'https:' && !isLoopbackHost(url.hostname)) return null;
+    let token: string | undefined;
+    try { token = readText(file, 64 * 1024)?.trim(); } catch { /* Report only the error category. */ }
+    if (!token || !/^[!-~]+$/.test(token)) throw fail('Brain token file is not readable or is invalid');
+    return { recipient: url.origin + url.pathname.replace(/\/+$/, ''), credential: file, token, fixedLoopback: isLoopbackHost(url.hostname) };
+  };
+  Ed.hooks.brainTaskPages = prefix => {
+    // The stock CLI has no --offset. Read its documented HTTP API with the same
+    // launch identity, without forwarding a token across redirects or between pages.
+    const connection = brainConnection(prefix);
+    if (!connection) return undefined;
+    const base = `${connection.recipient}/v1/tasks`;
+    const headers = { authorization: `Bearer ${connection.token}` };
+    const timeout = Number(L.get('brain-timeout'));
+    const deadline = Date.now() + (timeout > 0 && timeout <= 3600 ? timeout * 1000 : 15_000);
+    const signal = new AbortRound();
+    return async (limit, offset) => {
+      try {
+        const reply = await open({ url: `${base}?state=open&limit=${limit}&offset=${offset}`,
+          method: 'GET', headers, body: '', deadline, maxBytes: 4 * 1024 * 1024, fixedLoopback: connection.fixedLoopback, signal });
+        try {
+          if (reply.status !== 200) throw fail(`Brain returned HTTP ${reply.status} when reading open tasks`);
+          let json = '', chunk;
+          while ((chunk = await reply.next()) !== null) json += chunk;
+          try { return JSON.parse(json); }
+          catch { throw fail('Brain returned invalid task JSON'); }
+        } finally { reply.cancel(); }
+      } catch (e) {
+        if (e instanceof S.SchemeError && e.kind === 'user-error') throw e;
+        throw fail('Brain could not be reached while reading open tasks');
+      }
+    };
+  };
+  let config: { models?: unknown; brain?: unknown; configDir?: string; stateDir?: string; refusePaths?: string[] } = {};
   let configError = '';
   try {
     const text = readText(configFile, 1024 * 1024);
@@ -142,8 +193,26 @@ function install() {
       config = obj;
     }
   } catch { configError = 'Could not read AI model settings from edit.json; check the file and restart Edwin.'; }
-  const protectedRoots = [H.STATE_DIR, config.stateDir, credentialDir, '~/.ssh', '~/.config/systemd', '~/.local/share/systemd', ...(config.refusePaths ?? [])]
+  const brainTokens = [brainTokenPath(false), brainTokenPath(true)].filter((p): p is string => !!p);
+  const protectedRoots = [H.STATE_DIR, config.stateDir, credentialDir, ...brainTokens, '~/.ssh', '~/.config/systemd', '~/.local/share/systemd', ...(config.refusePaths ?? [])]
     .filter((p): p is string => !!p).flatMap(p => [H.resolve(p), H.truename(p)]);
+  const brainMemory: AiOwner['brainMemory'] = {
+    cancellation() {
+      const signal = new AbortRound();
+      return { signal, abort: () => signal.abort(new Aborted()) };
+    },
+    plan: installBrainHttpMemory(op => {
+      const setting = L.get('brain-program');
+      const prefix = setting === false ? ['brain'] : typeof setting === 'string' ? [setting] : L.arr(setting);
+      const connection = brainConnection(prefix);
+      if (!connection) throw fail('Reviewed Brain memory needs standard Brain CLI configuration with HTTPS or loopback HTTP');
+      const tags = op === 'add' ? L.arr(L.get('brain-note-tags')) : [];
+      if (tags.some(tag => typeof tag !== 'string')) throw fail('Set brain-note-tags to a list of tag strings');
+      const seconds = L.get('brain-timeout');
+      if (typeof seconds !== 'number' || !(seconds > 0 && seconds <= 3600)) throw fail('Set brain-timeout to a positive number of seconds');
+      return { ...connection, tags: tags as string[], timeout: Math.max(1, Math.round(seconds * 1000)) };
+    }, open),
+  };
   if (config.configDir && H.env('EDWIND_CONFIG')) {
     const dir = H.resolve(config.configDir);
     Ed.host.userConfig = name => /^[a-zA-Z0-9_.-]+\.scm$/.test(name) ? Ed.host.readFile?.(H.join(dir, name)) ?? null : null;
@@ -153,8 +222,10 @@ function install() {
     try { return readText(H.join(credentialDir, name), 64 * 1024)?.trim() || null; }
     catch { return null; }
   };
+  installStandaloneProjector(notes, config.brain, config.models, config.stateDir, readCredential);
+  const projectionCredential = brainProjectionCredential(config.brain);
   const models = new ProviderModels({
-    byteLength, readCredential, open: openHttp(S),
+    byteLength, readCredential: name => name === projectionCredential ? null : readCredential(name), open,
     parseUrl(url) {
       const u = N.aiHttpUrl(url);
       return u && { ...u, href: u.url, host: u.hostname + (u.port ? ':' + u.port : ''), hash: '', username: '', password: '' };
@@ -292,6 +363,7 @@ function install() {
     Ed, L, log, sha256: N.aiSha256, randomUUID: () => crypto.randomUUID(),
     isLoopback: url => models.isLoopback(url),
     recipient(endpoint) { const u = N.aiHttpUrl(endpoint); return u ? u.origin + u.pathname : null; },
+    brainMemory,
     threads: {
       get current() { return current; }, spawn,
       *askReview(thread, kind, prompt, preview) {
@@ -308,6 +380,7 @@ function install() {
       protected: file => protectedRoots.some(root => file === root || relative(file, root) !== null || N.windows() && file.toLowerCase() === root.toLowerCase()),
       checkNamed(file) {
         // Credential files can be hard-linked out of their directory. Match by identity too.
+        for (const token of brainTokens) if (N.sameFile(file, token)) throw fail('Protected AI source');
         if (credentialDir) for (const name of models.credentials.keys())
           if (N.sameFile(file, H.join(credentialDir, name))) throw fail('Protected AI source');
       },

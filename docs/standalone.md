@@ -14,6 +14,28 @@ Standalone Edwin checkpoints unsaved text in local files under its state directo
 
 The native PTY command-catalog test compares standalone Edwin with real frames attached to edwind, both unconfigured and with a steered fake hub. An attached-only `M-x` name fails the test unless it is `list-clients` or `image-restart`. Catalog parity does not assert backend parity: the hub menus have the same command definitions, but local hub operations still lack a backend. Browser/embed capability policies are separate.
 
+## Brain
+
+The visible agenda refreshes about every five seconds when using the local client. The
+open-tasks view reads up to 2,000 tasks in pages using one identity per refresh. With the
+stock CLI, Edwin reads Brain's HTTP API directly from `BRAIN_URL` (HTTPS or loopback HTTP)
+and `BRAIN_TOKEN_FILE` (or `BRAIN_OWNER_TOKEN_FILE` for a `--owner` prefix); custom CLI
+adapters can implement `tasks --offset`. Other commands, including task writes and sign-in,
+continue to use `brain-program`. A failed refresh keeps the old display and prevents edits
+from it until the view is fresh again.
+
+The opt-in [`ai-brain-tools`](ai-tools.md#enable-brain-explicitly) use the same Brain
+URL and token-file configuration directly, without following redirects. Each query or note is reviewed separately; reads
+return at most five titles and keep their Brain-memory provenance.
+
+To publish saved Markdown metadata and links, set `brain.projector` to `"standalone"` in
+`edit.json`, with `brain.url` (HTTPS or loopback HTTP), `brain.credential` (a file name
+under `CREDENTIALS_DIRECTORY`), and optional `brain.tags`. One editor per state directory
+publishes while running; all publishers for that corpus and destination should use the
+same configuration. The separate `standalone-projector.json` ledger lives in the
+configured state directory or `$XDG_STATE_HOME/edwin`. Unsaved edits are not published,
+and an empty or unavailable notes directory does not trigger deletions.
+
 ## Remaining gaps
 
 | Surface | What standalone is missing, and what moving it would take |
@@ -22,12 +44,17 @@ The native PTY command-catalog test compares standalone Edwin with real frames a
 | Reviewed external ACP, `ai-agent-client`, `ai-program`, `ai-chat-use-external`, `ai-chat-export-to-agent` | The desktop already launches the process for an attached frame; edwind owns the protocol turn and reviews. Share the ACP driver with the local AI owner and extract the pinned launch/pipe adapter. Keep literal argv and stdin approval, cancellation, process/frame ownership, and typed-only export. |
 | Legacy Markdown pi and saved pi import | `pi` opens a note locally. `pi-send`, `pi-steer`, `pi-abort`, `pi-model`, `pi-forget`, non-GPTel Markdown send/abort bindings, saved-session lookup, and `define-pi-tool` dispatch lack the old `%pi-*` runtime. Reuse the local AI owner for note turns and add saved history and steering; replace image-specific pi tools separately. `ai-chat-import-pi` still reads only in the attached image that owns the log. Share the text-only parser and add a bounded, regular-file, identity-checked local reader; don't migrate raw tool data or promote imported text to typed provenance. |
 | Model usage, request inspection, and Scheme HTTP | Local `model-usage` counts bounded in-memory GPTel usage only; no persisted or per-model/backend/caller ledger, and no live `%model-requests`. `credential?`, `credential-name`, `credential-origin`, `credential-available?`, and legacy `gptel-tiers` are missing, not credential loading itself. Move credential metadata and accounting into the common provider/owner layers without exposing keys. General Scheme `http-request` additionally needs a host-neutral, bounded HTTP adapter with origin, redirect, cancellation, and credential checks; the local model transport is not a general Scheme API. |
-| Brain live agenda, page depth, AI memory, and saved-note projection | Ordinary capture/search/status/agenda and note updates use the local `brain` CLI. External agenda changes lack a subscription (refresh with `r`); local open tasks show the first 200. Add CLI paging and watch or bounded polling without mixing identities. Reviewed `brain-search`/`brain-add` AI tools need a local CLI planner that pins and rechecks the recipient/identity and retains provenance. The separately configured projector publishes saved Markdown metadata/links with a durable ledger; a local publisher would need single-writer ownership and the same safe-delete rules. The legacy `brain-program #f` proxy deliberately selects a daemon-held Brain identity. |
 | Board endpoints and persistent anchors | The board's node/link/card/review/task/journal/append/fill wire endpoints still use edwind's notes index. `anchor-add!`, `anchor-remove!` and `buffer-anchors` need durable per-file metadata and edit relocation, not just local markers. Workbench's `open-page` card callback needs its embedding host. |
 | Scheme image management | `image-log`, `image-problems`, `image-compact`, `image-reset`, `image-save-to-init`, `image-revert-entry`, `image-checkpoint`, `image-generations` and `image-rollback` operate on the served image log. A local journal/replay and checkpoint store would let these manage one editor image. Until then use `init.scm` and version control. `declare-definitional`, `defvar-shared`, `on-server`/`on-frames` replication and fan-out naturally apply to served runtimes. |
 | Shared-state Scheme scheduling and introspection | Worker futures, local timers, the debugger and inspector work locally. `make-thread`/join/kill and the daemon thread roster, shared-state mutexes/mailboxes/timeouts/idle timers, full restart and debugger-session selection, daemon primitive registry and daemon heap statistics rely on its scheduler or image. Port reusable scheduler and instrumentation to the local owner rather than duplicating the worker pool. |
 | Retained edit history and disk merges | Standalone has session undo and unsaved-text recovery, not edwind's retained history by version/time/writer, writer-selective undo, or automatic dirty-buffer three-way merges with disk changes. Multiwriter sequencing, presence, shared buffer locals and server-targeted undo remain properties of shared buffers. |
-| Layouts containing shared buffer references | Local layouts work; a reference into a daemon's live buffer intentionally reopens only on the original owner. Treating it as a filename could substitute stale on-disk text. A portable layout would need an explicit snapshot or saved-file export. |
+
+## What attaching adds
+
+Frames attached to the same owner can share live buffers, buffer-local state, edit
+sequencing and presence. Local layouts work without an attachment. A layout that
+references a live shared buffer can reopen that reference on its original owner;
+opening its filename instead could show older disk text.
 
 ## Actual server controls and protocols
 
