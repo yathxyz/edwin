@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Desktop windows no longer replay held keys when gaining focus. A press queued
+  behind the focus event is applied once, in order.
 - `SPC p f` streams cancellable project files on desktop, in the browser, and on
   attached frames. Bounded inventories skip dependency directories and symlink
   loops, report when results are capped, and no longer probe for a project on

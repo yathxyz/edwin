@@ -353,6 +353,46 @@ fn keys_and_clicks_edit_and_wq_leaves_zero() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_press_queued_behind_focus_is_applied_once_in_order() {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, InputFocus};
+
+    let Some(d) = Display::start("keys-after-focus") else {
+        return;
+    };
+    let dir = workdir("keys-after-focus");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "base\n").unwrap();
+    let Some(mut e) = Edwin::open(&d, &dir, &["a.txt"], &[]) else {
+        return;
+    };
+    e.typed("A");
+    // Queue a focus change and keys while the editor is stopped. At FocusIn, X11
+    // will report y as already down even though its actual press is still queued.
+    let pid = e.child.id() as libc::pid_t;
+    let mut status = 0;
+    // SAFETY: this test owns the child and only waits for it to stop.
+    unsafe {
+        assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
+        assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+    }
+    assert!(libc::WIFSTOPPED(status));
+    let (x, screen) = x11rb::connect(Some(&d.name)).unwrap();
+    for window in [x.setup().roots[screen].root, e.win.parse().unwrap()] {
+        x.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)
+            .unwrap().check().unwrap();
+    }
+    e.typed("x");
+    d.xdo(&["keydown", "y"]);
+    // SAFETY: resume the same child. Keep y down through focus handling; Xvfb has repeat disabled.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    e.key("Escape").typed(":wq").key("Return");
+    assert_eq!(e.exit(), 0, "{}", e.stderr());
+    assert_eq!(read(file), "basexy\n");
+}
+
 #[test]
 fn the_close_button_asks_about_changes() {
     let Some(d) = Display::start("close") else {
