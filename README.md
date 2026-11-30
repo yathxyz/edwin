@@ -1,10 +1,10 @@
 # Edwin
 
 Edwin is an Emacs-like editor with Evil keys and Markdown editing, scripted in its own Scheme.
-It runs in a terminal, in a window and in a web page. **edwind**, its text daemon, is one Node service
-that owns every text buffer on the host; `edwinclient` and web frames attach to it, as `emacsclient` frames attach to
-`emacs --daemon`, while `edwin` is the editor on its own, as `emacs` is. Workbench is one such page: its page
-cards are Edwin frames.
+It runs in a terminal, in a window and in a web page. `edwin` runs the editor on its own, like `emacs`.
+**edwind** is an optional Node server that owns shared buffers; `edwinclient` and web frames can attach
+to it, as `emacsclient` frames attach to `emacs --daemon`. Workbench is one such page: its page cards
+are Edwin frames. See [standalone coverage and remaining gaps](docs/standalone.md).
 
 The design and the decisions are in the doc "Edwin as Workbench's text daemon" (decided 2026-10-12): edwind
 replaces the notes index and `sample` of M5 (M5-W1, M5-W2), pages are files in `notesDir`, markdown-mode comes
@@ -33,9 +33,9 @@ Standalone `edwin` and `edwin -g` host [AI chat and scoped agent turns](docs/ai-
 and [inline completion](docs/ai-completion.md) in process. Configure the local
 [model backends and origin-bound credentials](docs/ai-backends.md). Attached
 frames use edwind's settings and run AI there, with the same disclosure and
-approval rules. The separate agent hub, saved pi imports, and reviewed ACP
-process relay still use edwind. Organising in standalone Edwin goes through
-the local `brain` command, not an AI backend or the daemon.
+approval rules. The [standalone audit](docs/standalone.md) lists separate
+legacy and hub features that still lack a native backend. Organising in
+standalone Edwin goes through the local `brain` command.
 
 Standalone desktop Edwin installs modules by name: `M-x module-install RET edwin-example RET` or
 `edwin --module-install edwin-example`. Review the URL, version and SHA-256 before approving. Modules run
