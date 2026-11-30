@@ -41,42 +41,13 @@ test('the CLI preserves exact hostile Unicode text as inert data', t => {
 });
 
 async function openBrowser(t: TestContext, loopback = false) {
-  const { dir, call, evaluate, until, exceptions, requests } = await openChromium(t, loopback);
-  async function navigate(file: string) {
+  const browser = await openChromium(t, loopback);
+  return { ...browser, async navigate(file: string) {
     const url = pathToFileURL(file).href;
-    const { errorText } = await call('Page.navigate', { url });
+    const { errorText } = await browser.call('Page.navigate', { url });
     assert.equal(errorText, undefined);
-    await until(() => evaluate(`location.href === ${JSON.stringify(url)} && !!document.querySelector('textarea.edwin-embed-surface')`), `opening ${file}`);
-  }
-  async function key(key: string, code: string, windowsVirtualKeyCode: number, modifiers = 0, text?: string) {
-    const details = { key, code, windowsVirtualKeyCode, modifiers };
-    await call('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', ...details, text });
-    await call('Input.dispatchKeyEvent', { type: 'keyUp', ...details });
-  }
-  async function point(selector: string, ratio = 0.5): Promise<{ x: number; y: number }> {
-    const target = JSON.stringify(selector);
-    const result = await evaluate(`(async () => {
-      const el = document.querySelector(${target});
-      el.scrollIntoView({block: 'nearest'});
-      // Wait for the scrolling compositor to catch up before injecting hardware input.
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      const r = el.getBoundingClientRect(), x = r.left + r.width * ${ratio}, y = r.top + r.height / 2;
-      return { x, y, hit: el.contains(document.elementFromPoint(x, y)) };
-    })()`);
-    assert.ok(result.hit, `${selector} is not clickable at (${result.x}, ${result.y})`);
-    return { x: result.x, y: result.y };
-  }
-  async function clickAt(coordinates: { x: number; y: number }) {
-    await call('Input.dispatchMouseEvent', { type: 'mousePressed', ...coordinates, button: 'left', clickCount: 1 });
-    await call('Input.dispatchMouseEvent', { type: 'mouseReleased', ...coordinates, button: 'left', clickCount: 1 });
-  }
-  async function click(selector: string) {
-    await clickAt(await point(selector));
-  }
-
-  if (!loopback) await call('Network.setBlockedURLs', { urls: ['http://*', 'https://*', 'ws://*', 'wss://*'] });
-  await call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: dir });
-  return { dir, call, evaluate, until, navigate, key, point, clickAt, click, exceptions, requests };
+    await browser.until(() => browser.evaluate(`location.href === ${JSON.stringify(url)} && !!document.querySelector('textarea.edwin-embed-surface')`), `opening ${file}`);
+  } };
 }
 
 test('private Chromium edits, runs and downloads a file-only shared buffer', { timeout: 30000 }, async t => {

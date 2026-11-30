@@ -1663,14 +1663,17 @@ function saveShared(b: SyncBuffer): boolean | Promise<boolean> {
       return sent ? saveShared(b) : signal('user-error', `${b.name}: queued edits could not be sent; not saved`);
     });
   }
-  b.modified = false;
+  if (!host.asyncFiles) b.modified = false;
   b.saving = true; b.saveError = null;
-  save(b).then(r => {
+  const committed = save(b).then(r => {
     b.saving = false;
     if (r.error) { b.modified = true; b.saveError = r.error.report; }
-    Ed.message(r.error ? `${b.name}: ${r.error.report}` : `Wrote ${b.file || b.id}`); Ed.scheduleRender();
+    Ed.scheduleRender();
+    if (r.error && host.asyncFiles) return signal('file-error', `${b.name}: ${r.error.report}`);
+    Ed.message(r.error ? `${b.name}: ${r.error.report}` : `Wrote ${b.file || b.id}`);
+    return false;
   });
-  return false;
+  return host.asyncFiles ? committed : false;
 }
 function revertShared(b: EdBuffer, coding?: EdFileCoding) {
   revert(b, coding).then(r => { Ed.message(r.error ? `${b.name}: ${r.error.report}` : Ed.fileNotice(b) || `${b.file || b.id} reloaded`); Ed.scheduleRender(); });

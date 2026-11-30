@@ -2,6 +2,19 @@
 
 `edwin` and `edwin -g` are local editors. They do not look for, start, or connect to edwind. `edwinclient` explicitly attaches a frame to an optional edwind. A feature that does not intrinsically need a shared owner should work in `edwin`; the gaps below are implementation limits, not reasons to require an attachment by design.
 
+## Browser files
+
+Build `nix build .#edwin-web` and serve the output directory over HTTPS (or HTTP on `127.0.0.1`). No edwind is needed. **Browser files** (`/browser/`) are private to the browser profile and origin. Edwin uses the origin-private filesystem (OPFS), or IndexedDB where the browser has no writable OPFS. Successful saves survive reloads; denied or full storage leaves edits unsaved and reports why. Clearing site data removes both files and drafts, and the browser may evict site data. Download important files to keep an independent copy.
+
+- Use **Find file** (`M-x find-file`), **Save** (`M-x save-buffer`), or `:e` and `:w`. An unnamed buffer asks for a filename when saved from **Save**. `M-x write-file` and `:saveas` save under another name. Relative paths in a file buffer start in its directory.
+- Use **Files** (`M-x dired-jump`) to browse the current directory. In Dired, `RET` visits, `+` creates a directory, `R` renames, and `D` deletes after confirmation. The command picker and file prompts work with [touch](touch.md). `SPC p f` finds and previews files in the current store.
+- Where supported, **Open device file** (`M-x open-device-file`) and **Open device folder** (`M-x open-device-folder`) grant Edwin access to the selected item. **Device** buffers save back to it with write permission. Grants are per tab; pick the item again after a reload. **Import file** (`M-x import-device-file`) instead makes a copy in **Browser files**, including on browsers with no writable device picker. **Download** (`M-x download-buffer`) exports a copy only after you confirm with a tap, click, or key press; it does not mark the buffer saved.
+- Edwin checkpoints unsaved local edits, including unnamed buffers, and offers them after a reload or crash. If the file changed or its device grant is unavailable, the text opens in a separate buffer without overwriting the file. `M-x recover-unsaved-edits` offers the drafts again; set `local-recovery-enabled` to `#f` to opt out. Edits made immediately before a crash may not have reached the checkpoint.
+
+An attached frame defaults to **Server** files. An existing **Browser files** or **Device** buffer stays in its own store; use explicit `/browser/` or `/device/` paths to reach those stores from an attached frame. The mode line and file prompts identify the store.
+
+The `edwin-browser-files` Nix check serves the static package to headless Chromium and tests both storage backends, write refusal, recovery, touch actions and routing with a real attached frame.
+
 ## Native coverage
 
 Local file editing, Dired, disk diff and revert, undo, project search, SSH files, compilation, language servers, native modules, editor jobs, Markdown editing and reviewed Babel, Brain CLI commands, model chat, inline completion, and reviewed `ai-agent` turns do not need edwind. `room` reports local buffer sizes, `list-threads` reports the local evaluator and worker pool, the inspector pages through large values, and a cooperative Scheme evaluation can use `future-wait`.

@@ -5,8 +5,8 @@
    rename-file in served mode (server/fs.mts, with its refusals), and the desktop program's own directories
    (host.files.tree). Attached to edwind (edwinclient), the desktop program has both: the notes directory is
    edwind's, every other one its own, and a rename or copy stays within the backend of the listing it starts
-   from. SSH listings and file operations go to their own authority (native/js/remote-files.ts). A browser that
-   keeps its files in its own storage has no directories: there find-file offers the recent files as before. */
+   from. SSH listings and file operations go to their own authority (native/js/remote-files.ts);
+   browser listings use the origin's private store or a folder explicitly granted by the user. */
 (function () {
 'use strict';
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks;
@@ -71,7 +71,7 @@ const shown = globalThis.Stack.displayPath;
 async function rpc(cmd: string, a: Record<string, unknown>): Promise<unknown> {
   const r = await Ed.sync.call({ cmd, args: [a] });
   if (r.error) signal('user-error', r.error.condition === 'offline'
-    ? 'This shared directory is offline. Reconnect to its owner.'
+    ? 'Server files are unavailable while the connection is offline.'
     : r.error.report || r.error.condition);
   return r.value;
 }
@@ -144,18 +144,51 @@ function local() {
   if (localOf !== f) { localOf = f; LOCAL = localFs(f, f.tree); }
   return LOCAL;
 }
+/* Browser operations resolve only after the host has finished its filesystem operation. */
+const browser = Ed.host.asyncFiles;
+const BROWSER: DiredFs | undefined = browser && {
+  list: dir => browser.list(dir),
+  async resolve(p) {
+    const name = browser.resolve(p), e = await browser.entry(name);
+    return { dir: !!e && isDirEntry(e), name };
+  },
+  visit: (name, display = true, background) => Ed.openLocalFile(name, display, undefined, background),
+  removeAt: (dir, identity, name, recursive) => browser.removeAt(dir, identity, name, recursive),
+  async rename(src, dst) {
+    const to = await browserLanding(src, dst);
+    await browser.rename(src, to);
+    for (const b of E.buffers) if (!b.shared && b.file && beneath(b.file, src)) {
+      const old = b.file;
+      b.file = to + old.slice(src.length);
+      if ((b.name === old || b.name === Ed.fileLabel(old)) && !Ed.getBuffer(Ed.fileLabel(b.file))) b.name = Ed.fileLabel(b.file);
+      H.wrote?.(b, b.file);
+    }
+  },
+  async copy(src, dst) { await browser.copy(src, await browserLanding(src, dst)); },
+  mkdir: path => browser.mkdir(path),
+};
+async function browserLanding(src: string, dst: string) {
+  const p = browser!.resolve(dst), d = await browser!.entry(p);
+  return d && isDirEntry(d) ? join(p, baseOf(src)) : p;
+}
+H.browserDirectory = b => {
+  const d = b.dired as Dired | undefined;
+  return d && d.fs === BROWSER ? d.dir : undefined;
+};
 /* The backend that holds PATH (null: no path, the place a buffer without a directory starts from), or null
    where there are no directories. The desktop program's own unless it is attached and PATH is edwind's. */
 function fsFor(path: string | null): DiredFs | null {
   if (H.remoteFiles?.isPath(path)) return H.remoteFiles;
+  if (BROWSER) return Ed.browserFilePath(path ?? '.') !== null ? BROWSER : SERVED;
   const here = local();
   if (!(Ed.sync && Ed.sync.started)) return here;
   return !here || (path !== null && H.servedPath && H.servedPath(path)) ? SERVED : here;
 }
-const needFs = (path: string | null) => fsFor(path) || signal('user-error', 'No directories here: this Edwin keeps its files in the browser') as never;
+const needFs = (path: string | null) => fsFor(path) || signal('user-error', 'No directories here: this host has no directory backend') as never;
 /* A listing owns ordinary paths, even where the same name exists on another machine. An explicitly
    spelled SSH path always picks SSH; replacing an SSH path with a local one leaves its connection. */
 function pathBackend(path: string, origin?: DiredFs) {
+  if (BROWSER && /^\/(?:browser|device)(?:\/|$)/.test(path)) return BROWSER;
   if (H.remoteFiles?.isPath(path)) return H.remoteFiles;
   return origin && origin !== H.remoteFiles ? origin : fsFor(path);
 }
@@ -196,7 +229,9 @@ function goLine(b: EdBuffer, line: number) { const n = (b.dired as Dired).entrie
 function draw(b: EdBuffer, at?: string | null) {
   const d = b.dired as Dired, line = lineNoB(b, b.pt);
   if (at === undefined) { const e = entryAt(b); at = e ? e.name : null; }
+  const store = Ed.fileStoreLabel(b);
   const lines = ['  ' + shown(abbr(d.dir, d.home)) + ':' + (d.filter ? '  (filter: ' + shown(d.filter) + ')' : '')
+    + (store ? `  [${store}]` : '')
     + (d.skippedNames ? '  (' + skipped(d.skippedNames) + ')' : '')];
   for (const e of d.entries) lines.push(lineOf(d, e));
   if (d.truncated) lines.push(`  (the first ${d.all.length} names; the directory has more)`);
@@ -310,7 +345,9 @@ function effective(input: string, windows: boolean) {
    a time, and RET on a directory answers the directory. The answer is absolute; a directory may end in /. */
 async function readPath(prompt: string, base: string | null, fs: DiredFs, origin?: DiredFs, originDir?: string): Promise<string> {
   const fromRemote = fs === H.remoteFiles;
-  const first = fromRemote ? undefined : await fs.list(base);
+  const first = fromRemote ? undefined : await fs.list(fs === BROWSER && base === null ? Ed.browserFilePath('.') : base);
+  if (fs === BROWSER) prompt = `[${first?.dir.startsWith('/device') ? 'Device' : 'Browser files'}] ${prompt}`;
+  else if (fs === SERVED && BROWSER) prompt = `[Server] ${prompt}`;
   if (first?.skippedNames) prompt = `[${skipped(first.skippedNames)}] ${prompt}`;
   const home = first?.home ?? '', root = first?.dir ?? base!;
   const windows = !fromRemote && (!!Ed.host.files?.tree?.windows || !!volumeRoot(root));
@@ -359,7 +396,8 @@ async function readPath(prompt: string, base: string | null, fs: DiredFs, origin
       listOrder: true, label: shown, annotate,
     });
   } finally { (pending as { cancel?: () => void } | null)?.cancel?.(); pending = null; }
-  return absolute(effective(text, windows));
+  const path = absolute(effective(text, windows));
+  return fs === BROWSER ? browser!.resolve(path) + (path.endsWith('/') ? '/' : '') : path;
 }
 H.readFileName = (prompt, start) => {
   const d = cur().dired as Dired | undefined;
@@ -371,17 +409,18 @@ H.readFileName = (prompt, start) => {
    directory, is opened by the same backend that supplied its completion candidates. */
 H.findDirectory = (name, localOnly, background) => {
   const origin = localOnly === undefined ? (cur().dired as Dired | undefined)?.fs : undefined;
-  const fs = localOnly && !H.remoteFiles?.isPath(name) ? local() : pathBackend(name, origin);
+  const fs = localOnly && !H.remoteFiles?.isPath(name) ? BROWSER || local() : pathBackend(name, origin);
   if (!fs) return null;
-  if (name.endsWith('/')) return show(stripSlash(name), null, fs);
-  if (!origin && E.buffers.some(b => b.file === name || b.shared && b.id === name)) return null;
+  const path = fs === BROWSER ? Ed.browserFilePath(name) ?? browser!.resolve(name) : name;
+  if (name.endsWith('/')) return show(stripSlash(path), null, fs);
+  if (!origin && E.buffers.some(b => b.file === path || b.shared && b.id === path)) return null;
   const finish = (r: DiredPlace) => {
-    if (r.dir) return show(name, null, fs);
-    if (!origin && fs !== SERVED) return null;
+    if (r.dir) return show(fs === BROWSER ? r.name : name, null, fs);
+    if (!origin && fs !== SERVED && fs !== BROWSER) return null;
     // A detached local visit returns null immediately; this path has already been handled.
     return fs.visit(r.name, true, background) ?? false;
   };
-  const r = fs.resolve(name);
+  const r = fs.resolve(path);
   return r instanceof Promise ? r.then(finish) : finish(r);
 };
 
@@ -396,13 +435,14 @@ CMD('dired', async () => {
     // Starting a new listing by an explicit path can leave the current tree. RET, up and
     // find-file still act on the listing's backend, including where local and served paths overlap.
     const p = stripSlash(n), d = cur().dired as Dired | undefined;
-    await show(p, null, pathBackend(p, d && beneath(p, d.dir) ? d.fs : undefined) || needFs(p)); return false;
+    const fs = pathBackend(p, d && beneath(p, d.dir) ? d.fs : undefined) || needFs(p);
+    await show(fs === BROWSER ? Ed.browserFilePath(p) ?? browser!.resolve(p) : p, null, fs); return false;
   });
 CMD('dired-jump', '', '', 'List the directory of the current buffer, with point on its file.', async () => {
   const b = cur();
   if (b.dired) { await up(b); return false; }
   const dir = directoryOf(b);
-  const fs = b.shared ? SERVED : dir !== null && !H.remoteFiles?.isPath(dir) ? local() : null;
+  const fs = b.shared ? SERVED : dir !== null && !H.remoteFiles?.isPath(dir) ? BROWSER || local() : null;
   await show(dir, b.file ? baseOf(b.file) : null, fs || needFs(dir)); return false;
 });
 CMD('dired-find-file', '', '', 'Visit the file at point, or enter the directory (RET).', async () => {
@@ -412,7 +452,8 @@ CMD('dired-find-file', '', '', 'Visit the file at point, or enter the directory 
 });
 async function up(b: EdBuffer) {
   const d = diredOf(b), parent = parentOf(d.dir);
-  if (parent === d.dir) signal('user-error', `Already at ${shown(d.dir)}`);
+  if (parent === d.dir || (d.fs === BROWSER && (d.dir === '/browser' || d.dir === '/device')))
+    signal('user-error', `Already at ${shown(d.dir)}`);
   await enter(b, parent, baseOf(d.dir));
 }
 CMD('dired-up-directory', '', '', 'List the parent directory, with point on the directory left (- or ^).', async () => { await up(cur()); return false; });

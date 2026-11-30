@@ -156,7 +156,7 @@ const label = (f: string) => (fsys() && fsys()!.label ? fsys()!.label!(f) : f);
 function placeOf(name: string, pt: number) { delete places[name]; places[name] = pt; }
 /* Keep save-place-limit files, dropping those deleted from the store and not open in a buffer. */
 const savePlaces = later(() => {
-  if (!fsys()) {
+  if (!fsys() && !host.asyncFiles) {
     const all = new Set(Ed.Store.list());
     for (const b of E.buffers) if (b.file) all.add(b.file);
     for (const f of Object.keys(places)) if (!all.has(f)) delete places[f];
@@ -198,7 +198,7 @@ H.recentVisits = (verify = true) => {
     const f = recent[i];
     if (H.remoteFiles?.isPath(f)) { names.add(f); continue; }
     const n = label(f);
-    if (!names.has(n) && (!verify || (fs?.exists?.(f) ?? (Ed.sync?.started || Ed.Store.get(n) !== null)))) names.add(n);
+    if (!names.has(n) && (!verify || (fs?.exists?.(f) ?? (host.asyncFiles || Ed.sync?.started || Ed.Store.get(n) !== null)))) names.add(n);
   }
   return [...names];
 };
@@ -398,6 +398,10 @@ function projectScope(b: EdBuffer): EdProjectScope {
   const dired = b.dired as { dir: string; served?: boolean } | undefined;
   const remoteRoot = explicit ?? dired?.dir ?? (remote?.isPath(b.file) ? remote.parent(b.file) : null);
   if (remote?.isPath(remoteRoot)) return { kind: 'ssh', root: remoteRoot };
+  if (host.asyncFiles) {
+    const root = Ed.browserFilePath(explicit ?? dired?.dir ?? '.', b);
+    if (root !== null) return { kind: 'browser', root: explicit || dired || b.file ? root : null };
+  }
   if (Ed.sync?.started) {
     const notes = L.get('notes-directory'), absolute = explicit && files?.resolve(explicit);
     const notesDir = typeof notes === 'string' && notes ? trimDir(notes) : null;
@@ -435,6 +439,36 @@ async function savedProjectFiles(root: string | null, ctx: EdJobContext, publish
   }
   if (batch.length) publish(batch, count);
   return { truncated };
+}
+
+async function browserProjectFiles(root: string | null, ctx: EdJobContext, publish: EdProjectPublish): Promise<EdProjectInventory> {
+  const files = host.asyncFiles!, dirs = [root ?? '/browser'];
+  let count = 0, work = 0, skippedDirs = 0, truncated = false;
+  for (let i = 0; i < dirs.length; i++) {
+    ctx.throwIfCancelled();
+    let listing: EdHostDirectoryListing;
+    try { listing = await files.list(dirs[i]); }
+    catch (e) { ctx.throwIfCancelled(); if (i === 0) throw e; skippedDirs++; continue; }
+    ctx.throwIfCancelled();
+    truncated ||= !!listing.truncated;
+    let batch: string[] = [];
+    for (const entry of listing.entries) {
+      if (++work > PROJECT_WORK) { truncated = true; break; }
+      if (entry.name.startsWith('.')) continue;
+      const path = `${listing.dir}/${entry.name}`;
+      if (entry.kind === 'dir') {
+        if (!Object.hasOwn(PROJECT_SKIP, entry.name)) dirs.push(path);
+      } else if (entry.kind === 'file') {
+        if (count === PROJECT_LIMIT) { truncated = true; break; }
+        batch.push(path); count++;
+        if (batch.length === PROJECT_BATCH) { publish(batch, count); batch = []; }
+      }
+    }
+    if (batch.length) publish(batch, count);
+    if (work > PROJECT_WORK || count === PROJECT_LIMIT) return { skippedDirs, truncated: truncated || i + 1 < dirs.length };
+    await tick();
+  }
+  return { truncated, skippedDirs };
 }
 
 async function servedProjectFiles(root: string | null, ctx: EdJobContext, publish: EdProjectPublish): Promise<EdProjectInventory> {
@@ -476,14 +510,18 @@ async function projectFiles(scope: EdProjectScope, ctx: EdJobContext, publish: E
   const { root, kind, discover } = scope;
   if (kind === 'ssh') return H.remoteFiles!.projectFiles(root!, publish, ctx.onCancel);
   if (kind === 'served') return servedProjectFiles(root, ctx, publish);
+  if (kind === 'browser') return browserProjectFiles(root, ctx, publish);
   if (kind === 'local') return await host.files?.projectFiles?.(root, publish, ctx.onCancel, discover) ?? {};
   return savedProjectFiles(root, ctx, publish);
 }
-const projectHome = (): EdProjectScope => ({ root: null, kind: host.files ? 'local' : Ed.sync?.started ? 'served' : 'saved' });
+const projectHome = (): EdProjectScope => ({
+  root: null, kind: host.files ? 'local' : host.asyncFiles && !Ed.sync?.ready ? 'browser' : Ed.sync?.started ? 'served' : 'saved',
+});
 function projectFolders(dirs: Set<string>, names: string[]) {
+  const browserPrefix = '/browser/';
   for (const f of names) {
-    const k = f.indexOf('/');
-    if (k > 0) dirs.add(f.slice(0, k + 1));
+    const start = f.startsWith(browserPrefix) ? browserPrefix.length : 0, k = f.indexOf('/', start);
+    if (k > start) dirs.add(f.slice(0, k + 1));
   }
 }
 D('project-folders', '', 'The top-level folders represented in the bounded project inventory.', async () => {
@@ -543,6 +581,12 @@ class GrepCancel {
 }
 
 async function readGrepFile(files: EdHostFiles | undefined, name: string, register: EdRegisterCancel): Promise<GrepFile | null> {
+  if (host.asyncFiles && /^\/(?:browser|device)\//.test(name)) {
+    const saved = await host.asyncFiles.read(name);
+    if (!saved) return null;
+    const file = EdFileCodec.decode(saved.bytes);
+    return file.binary ? null : { ...file, revision: saved.revision };
+  }
   const file = files?.readForVisit ? await files.readForVisit(name, register)
     : files?.readDisk ? files.readDisk(name) : Ed.Store.get(name);
   if (file !== null && typeof file !== 'string' && ('rope' in file ? file.format.binary : file.binary)) return null;
@@ -653,6 +697,7 @@ const grepStale = () => signal('user-error', 'Project match is stale; run projec
 function makeGrepBuffer(name: string, file: GrepFile, temporary = false) {
   const b = Ed.getBufferCreate(Ed.getBuffer(name) ? L.call('generate-new-buffer-name', [name]) as string : name);
   if (!temporary) b.file = name;
+  if (!temporary && host.asyncFiles && typeof file !== 'string' && typeof file.revision === 'string') b.browserRevision = file.revision;
   b.mode = Ed.modeFor(name);
   if (typeof file === 'string') { b.text = file; Ed.clearUndo(b); Ed.markSaved(b); }
   else Ed.installDiskFile(b, file);

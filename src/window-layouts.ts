@@ -237,6 +237,17 @@ async function install({ layout, refs }: DecodedLayout) {
           b = result.buffer;
           budget -= result.bytes;
         }
+      } else if (host.asyncFiles) {
+        b = Ed.findLocalFile(target.name);
+        if (!b) {
+          if (!budget) throw new Error('layout file read budget exhausted');
+          const disk = await host.asyncFiles.read(target.name, Math.min(budget, MAX_FILE));
+          checkFrame();
+          if (disk) {
+            budget -= disk.bytes.byteLength;
+            b = Ed.openLocalFile(target.name, false, () => ({ ...EdFileCodec.decode(disk.bytes), revision: disk.revision }));
+          }
+        }
       } else {
         b = Ed.openLocalFile(target.name, false, path => {
           const limit = Math.min(budget, MAX_FILE);

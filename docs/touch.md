@@ -2,7 +2,7 @@
 
 The full `nix build .#edwin-web` console shows a touch command bar on devices that report touch input. Tap the editor to put point and open the device keyboard. The console follows the visible viewport above the keyboard and respects screen cutouts. Pinch zoom uses the browser's normal pan and zoom without rewrapping the editor mid-gesture.
 
-**Sync offline** refers to the optional `/edit` connection, not the editor. A static copy can edit local buffers, undo, and run local commands without a daemon. `M-x find-file` and **Save** on an unnamed buffer still fail with “This shared directory is offline.” An explicit `:w filename` reports success but writes only to page memory; reloading loses that save.
+A static console shows **Browser files** and does not need a daemon. Tap **Find file** or **Files** to browse the origin's private store, and **Save** to keep changes across reloads. See [Browser files](standalone.md#browser-files) for device pickers, downloads and recovery.
 
 - **Ctrl** and **Meta** apply to the next typed key or ordinary bar key. Tap either again to disarm it. **Esc**, **M-x**, and **C-g** clear the modifiers and send their own keys.
 - **SPC** starts the Evil leader sequence in Normal state. Tap a which-key row to send that key; swipe the list to see more entries.

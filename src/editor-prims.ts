@@ -903,11 +903,31 @@ CMD('list-buffers', '', '', 'Show a list of buffers.', () => {
 });
 CMD('view-messages', '', '', 'Show the *Messages* buffer.', () => { Ed.setWindowBuffer(Ed.getBufferCreate('*Messages*')); return false; });
 
-/* ---------- files (kept in this browser's local storage) ---------- */
-/* hooks.visited(b, name, fresh) lets stack.ts keep recentf and restore the saved place (save-place). */
-/* With a file system (host.files) a buffer's file is the absolute path; its name is the name as given. */
-const fileOf = (name: string) => (host.files && host.files.resolve ? host.files.resolve(name) : name);
-const fileLabel = (f: string) => (!Ed.hooks.remoteFiles?.isPath(f) && host.files?.label ? host.files.label(f) : f);
+/* ---------- files ---------- */
+/* Once attached, ordinary paths belong to the server. An explicit browser path or a relative
+   path from a browser buffer keeps using its own store, even after the connection changes. */
+const browserRoot = /^\/(?:browser|device)(?:\/|$)/;
+function browserFilePath(name: string, b = cur()) {
+  const files = host.asyncFiles;
+  if (!files) return null;
+  if (browserRoot.test(name)) return files.resolve(name);
+  const dir = Ed.hooks.browserDirectory?.(b) ??
+    (!b.shared && b.file && browserRoot.test(b.file) ? b.file.slice(0, b.file.lastIndexOf('/')) : undefined);
+  if (name === '~' || name.startsWith('~/')) return dir || !Ed.sync?.ready ? files.resolve(name) : null;
+  if (dir && !name.startsWith('/')) return files.resolve(`${dir}/${name}`);
+  return dir || !Ed.sync?.ready ? files.resolve(name) : null;
+}
+Ed.browserFilePath = browserFilePath;
+Ed.fileStoreLabel = b => {
+  if (!host.asyncFiles) return '';
+  if (b.shared) return 'Server';
+  const path = b.file || Ed.hooks.browserDirectory?.(b);
+  return path?.startsWith('/device/') || path === '/device' ? 'Device'
+    : path && browserRoot.test(path) ? 'Browser files' : b.dired ? 'Server' : '';
+};
+const fileOf = (name: string) => host.asyncFiles?.resolve(name) ?? host.files?.resolve(name) ?? name;
+const fileLabel = (f: string) => Ed.hooks.remoteFiles?.isPath(f) ? f
+  : host.asyncFiles && browserRoot.test(f) ? host.asyncFiles.label(f) : host.files?.label(f) ?? f;
 Ed.fileLabel = fileLabel;
 /* A buffer visiting the same file under another name (a symbolic link): with host.files.truename, the buffer
    already open is the one visited, as Emacs's find-file-existing-other-name does. */
@@ -920,6 +940,8 @@ function visit(name: string, display = true, background = false) {
   const remote = Ed.hooks.remoteFiles;
   if (remote?.isPath(name)) return remote.visit(name, display, background);
   /* In served mode files are edwind's buffers: the protocol client opens the replica (sync.ts). */
+  const local = browserFilePath(name);
+  if (local !== null) return visitLocal(local, display, undefined, background);
   return Ed.hooks.visit ? Ed.hooks.visit(name, display, background) : visitLocal(name, display, undefined, background);
 }
 function findLocalFile(name: string, listed = false) {
@@ -950,14 +972,16 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     Ed.hooks.visited?.(b, file, false);
     return b;
   }
-  function install(content: string | EdDecodedFile | EdLocalFileSnapshot | null, show: boolean, stamp: string | null | undefined) {
-    const label = read ? fileLabel(file) : name;
+  function install(content: string | EdDecodedFile | EdLocalFileSnapshot | null, show: boolean, stamp: string | null | undefined, revision?: string | null) {
+    const label = read || host.asyncFiles ? fileLabel(file) : name;
     const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
     b.file = file; b.mode = Ed.modeFor(name);
+    if (host.asyncFiles) b.browserRevision = revision;
     if (typeof content === 'string' || content === null) {
       b.text = content ?? ''; Ed.clearUndo(b); Ed.markSaved(b);
     } else {
       Ed.installDiskFile(b, content);
+      if (host.asyncFiles && revision === undefined && 'revision' in content && typeof content.revision === 'string') b.browserRevision = content.revision;
       if (coding && 'revision' in content && typeof content.revision === 'string')
         localReadCoding.set(b, { coding, revision: content.revision });
     }
@@ -976,6 +1000,21 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
   if (existing) return useExisting(existing, display);
   const cannotRead = (e: unknown): never => signal('file-error', `Cannot read ${name}: ${e instanceof Error ? e.message : e}`);
   const files = host.files;
+  const browser = host.asyncFiles;
+  if (!read && browser) {
+    const opened = browser.read(file).then(snapshot => {
+      const show = destination.current(), old = findLocalFile(file);
+      const content = snapshot ? { ...EdFileCodec.decode(snapshot.bytes, coding), revision: snapshot.revision }
+        : file.startsWith('/browser/') ? shippedConfig(file.slice('/browser/'.length)) : null;
+      const b = old ? useExisting(old, show) : install(content, show, undefined, snapshot?.revision ?? null);
+      if (show && background && b !== origin) Ed.runHookSafely('window-configuration-change-hook', []);
+      Ed.scheduleRender();
+      return b;
+    }).catch(cannotRead);
+    if (!background) return opened;
+    void opened.catch(e => { Ed.reportError(e); Ed.scheduleRender(); });
+    return null;
+  }
   if (!read && files?.readForVisit) {
     let snapshot: EdLocalFileSnapshot | null = null;
     const job = Ed.jobs.start({ name: `Read ${fileLabel(file)}`, owner: origin, foreground: display && !background, quiet: true }, async ctx => {
@@ -1057,6 +1096,7 @@ function revertFile(b: EdBuffer, coding?: EdFileCoding) {
   const name = b.file;
   if (!name) return signal('user-error', 'E32: No file name');
   if (Ed.hooks.remoteFiles?.isPath(name)) return Ed.hooks.remoteFiles.revert(b, coding);
+  if (host.asyncFiles) return revertBrowserFile(b, name, coding);
   let stamp: string | null | undefined;
   try {
     stamp = diskStamp(name);
@@ -1080,6 +1120,24 @@ function revertFile(b: EdBuffer, coding?: EdFileCoding) {
   b.fileCodingVersion = undefined; b.marks = {}; b.jumps = [];
   Ed.message(Ed.fileNotice(b) ?? `"${name}" reloaded`); return false;
 }
+async function revertBrowserFile(b: EdBuffer, name: string, coding?: EdFileCoding) {
+  try {
+    const snapshot = await host.asyncFiles!.read(name);
+    if (!snapshot) return signal('file-error', `No such file: ${name}`);
+    const known = localReadCoding.get(b);
+    Ed.installDiskFile(b, EdFileCodec.decode(snapshot.bytes, coding ?? (known?.revision === snapshot.revision ? known?.coding : undefined)));
+    b.browserRevision = snapshot.revision;
+    if (coding) localReadCoding.set(b, { coding, revision: snapshot.revision });
+    else if (known?.revision !== snapshot.revision) localReadCoding.delete(b);
+    b.fileCodingVersion = undefined; b.marks = {}; b.jumps = [];
+    await globalThis.EdBrowserRecovery?.discard(b);
+    Ed.message(Ed.fileNotice(b) ?? `"${fileLabel(name)}" reloaded`);
+    return false;
+  } catch (e) {
+    if (e instanceof L.SchemeError) throw e;
+    return signal('file-error', `Cannot read ${fileLabel(name)}: ${Ed.errorText(e)}`);
+  }
+}
 CMD('revert-buffer', '', '', 'Reload the current buffer from disk, dropping changes.', () => revertFile(cur()));
 CMD('revert-buffer-with-coding-system', async () => [await readCoding()], 'CODING', 'Reload the current file using CODING, dropping changes.', ([c]) => revertFile(cur(), fileCoding(c)));
 CMD('set-buffer-file-coding-system', async () => [await readCoding()], 'CODING', 'Set the encoding used on the next save.', ([c]) => {
@@ -1087,12 +1145,13 @@ CMD('set-buffer-file-coding-system', async () => [await readCoding()], 'CODING',
   if (!b.file) return signal('user-error', 'Not visiting a file');
   if (b.fileFormat?.binary) return signal('buffer-read-only', b);
   if (b.shared && Ed.hooks.setSharedFileCoding) return Ed.hooks.setSharedFileCoding(b, coding) as SchemeValue | Promise<unknown>;
-  if (!host.files?.readDisk && !Ed.hooks.remoteFiles?.isPath(b.file) && coding !== 'utf-8')
+  if (!host.asyncFiles && !host.files?.readDisk && !Ed.hooks.remoteFiles?.isPath(b.file) && coding !== 'utf-8')
     return signal('user-error', 'This host stores files as Unicode text, not disk bytes');
   const format = EdFileCodec.withCoding(b.fileFormat, coding);
   if (b.fileFormat?.encoding !== format.encoding || b.fileFormat?.bom !== format.bom) {
     if (!b.modified) b.fileCodingVersion = b.ver;
     b.fileFormat = format; b.modified = true; Ed.scheduleRender();
+    globalThis.EdBrowserRecovery?.queue(b);
   }
   return false;
 });
@@ -1141,10 +1200,63 @@ D('visit-location', 'FILENAME LINE &optional COLUMN UNIT', 'Visit FILENAME and p
 D('location-missing?', 'FILENAME', 'True when FILENAME is known to be absent; #f for files opened by edwind or SSH.', ([n]) => {
   const name = str(n);
   if (Ed.hooks.remoteFiles?.isPath(name)) return false;
+  if (host.asyncFiles) return false; // The browser host, like a remote one, can only check asynchronously.
   if (Ed.hooks.visit && (!host.files || (Ed.hooks.servedPath && Ed.hooks.servedPath(name)))) return false;
   return bool(host.files ? !host.files.exists(name) : Ed.Store.get(name) === null);
 });
 L.defvar('require-final-newline', false, 'When true, saving a file adds a newline at its end if it has none (the terminal program sets it, as Vim does).');
+const utf8File: EdFileFormat = { encoding: 'utf-8', bom: false, eol: 'lf', binary: false };
+async function writeBrowserBytes(name: string, text: string, format = utf8File) {
+  try { return await host.asyncFiles!.write(name, EdFileCodec.encode(text, format)); }
+  catch (e) { return signal('file-error', `Cannot write ${fileLabel(name)}: ${Ed.errorText(e)}`); }
+}
+/* The server owns the target of an attached browser's save-as, and acknowledges
+   the save only after receiving the target buffer's edits. */
+async function writeServerFile(source: EdBuffer, name: string, text: string, visit: boolean) {
+  const ver = source.ver, destination = Ed.beginFileVisit(visit, false);
+  const reply = await Ed.sync.call({ cmd: 'fs-stat', args: [{ path: name }] });
+  if (reply.error) return signal('file-error', reply.error.report);
+  const stat = reply.value;
+  const id = stat && typeof stat === 'object' && 'id' in stat && typeof stat.id === 'string' ? stat.id : name;
+  const target = await Ed.sync.open(id, { create: true });
+  if (!target || target.readOnly || (target !== source && target.modified))
+    return signal('file-error', `Cannot write ${name}: the server buffer is unavailable, read-only or modified`);
+  if (target !== source && target.text !== text) Ed.replaceText(target, 0, target.rope.length, text);
+  if (await Ed.sync.waitForQueuedEdits(target) !== true) return signal('file-error', `Cannot write ${name}: server edits could not be sent`);
+  const saved = await Ed.sync.save(target);
+  if (saved.error) return signal('file-error', saved.error.report);
+  if (visit && !source.shared && !source.file && source.ver === ver) {
+    Ed.markSaved(source);
+    await globalThis.EdBrowserRecovery?.discard(source);
+  }
+  if (destination.current()) Ed.setWindowBuffer(target);
+  Ed.message(`Wrote ${name} [Server]`);
+  return false;
+}
+async function writeBrowserFile(b: EdBuffer, name: string) {
+  if (b.file === name && b.browserRevision !== undefined) {
+    const disk = await host.asyncFiles!.entry(name);
+    const revision = disk?.revision ?? (disk && (await host.asyncFiles!.read(name))?.revision) ?? null;
+    if (revision !== b.browserRevision && !await Ed.yesOrNo(`${fileLabel(name)} changed since it was read. Overwrite it?`))
+      return signal('file-error', `${fileLabel(name)} was not saved`);
+  }
+  const ver = b.ver, format = b.fileFormat;
+  const revision = await writeBrowserBytes(name, b.text, format);
+  if (E.buffers.includes(b)) {
+    if (b.shared) { await visitLocal(name, true); }
+    else {
+      b.file = name; b.browserRevision = revision;
+      if (b.ver === ver && b.fileFormat === format) {
+        Ed.markSaved(b); b.fileCodingVersion = undefined;
+        await globalThis.EdBrowserRecovery?.discard(b);
+      }
+      localReadCoding.delete(b);
+      Ed.hooks.wrote?.(b, name);
+    }
+  }
+  Ed.message(`Wrote ${fileLabel(name)} [${name.startsWith('/device/') ? 'Device' : 'Browser files'}]`);
+  return false;
+}
 function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true) {
   if (b.fileFormat?.binary) return signal('buffer-read-only', b);
   const remote = Ed.hooks.remoteFiles, ssh = remote?.isPath(given) ? remote : null;
@@ -1157,13 +1269,19 @@ function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true) {
     if (b.file === name) b.disk = undefined;
     return saved;
   });
+  if (host.asyncFiles) {
+    const path = browserFilePath(given, b);
+    if (path !== null) return writeBrowserFile(b, path);
+    return writeServerFile(b, given, b.text, true);
+  }
   let ok: boolean;
   try { ok = Ed.Store.set(name, b.text, b.fileFormat); }
   catch (e) { return signal('file-error', `Cannot write ${name}: ${e && e.message ? e.message : e}`); }
+  if (!ok) return signal('file-error', `Cannot write ${name}: storage refused the save`);
   b.file = name; Ed.markSaved(b); noteDisk(b);
   b.fileCodingVersion = undefined;
   if (Ed.hooks.wrote) Ed.hooks.wrote(b, name);
-  Ed.message(ok ? `Wrote ${fileLabel(name)}` : `Wrote ${name} (kept for this session only: browser storage is unavailable)`);
+  Ed.message(`Wrote ${fileLabel(name)}`);
   localReadCoding.delete(b);
 }
 Ed.saveLocalFile = (b, ensureFinalNewline) => {
@@ -1183,7 +1301,7 @@ CMD('save-buffer', async () => (cur().file || cur().brainNote || cur().brainBody
       return Brain.saveNote(b);
     }
     if (b.shared && Ed.hooks.saveShared) return Ed.hooks.saveShared(b);
-    if (b.file && !b.modified && n === undefined) { Ed.message('(No changes need to be saved)'); return false; }
+    if (b.file && !b.modified && b.browserRevision !== null && n === undefined) { Ed.message('(No changes need to be saved)'); return false; }
     return writeTo(b, n === undefined ? b.file! : str(n)) ?? false;
   });
 CMD('write-file', async () => [await readFileName('Write file: ')], 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
@@ -1192,13 +1310,14 @@ CMD('write-file', async () => [await readFileName('Write file: ')], 'FILENAME', 
   if (b.brainNote) signal('user-error', 'A brain note cannot be saved as a file');
   const name = str(n);
   const finish = () => {
-    if (!Ed.getBuffer(name) && !b.name.startsWith('*')) b.name = name;
+    const label = host.asyncFiles && b.file ? fileLabel(b.file) : name;
+    if (!Ed.getBuffer(label) && !b.name.startsWith('*')) b.name = label;
     const mode = Ed.modeFor(name);
     if (mode !== 'fundamental-mode' && mode !== b.mode) { b.mode = mode; turnOnVisitedMode(b); }
     return false;
   };
   const r = writeTo(b, name);
-  return r instanceof Promise ? r.then(() => E.buffers.includes(b) && b.file === name ? finish() : false) : finish();
+  return r instanceof Promise ? r.then(() => E.buffers.includes(b) && (b.file === name || b.file === browserFilePath(name, b)) ? finish() : false) : finish();
 });
 // The save and write-file commands may finish in another buffer after a shared or remote save.
 for (const name of ['save-buffer', 'write-file']) {
@@ -1220,6 +1339,7 @@ for (const name of ['save-buffer', 'write-file']) {
 D('buffer-changed-lines', '', 'The lines of the current buffer that differ from its visited file, as a list of (FIRST . LAST) line numbers, ascending; every line when the file does not exist yet; #f for a buffer with no file, one on another machine, or a file that cannot be read.', () => {
   const b = cur();
   if (!b.file || b.shared || b.fileFormat?.binary || Ed.hooks.remoteFiles?.isPath(b.file)) return false;
+  if (host.asyncFiles) return false; // A synchronous hook cannot read the browser's saved bytes.
   let old: string | null;
   try {
     if (host.files?.readDisk) {
@@ -1264,16 +1384,23 @@ D('write-region', 'START END FILENAME', 'Write the text from START to END to FIL
       try { return L.call('save-buffer', []); } finally { E.current = old; }
     }
     if (remote?.isPath(name)) return remote.writeRegion(name, b, from, to);
-    try { Ed.Store.set(name, b.rope.slice(from, to), whole ? b.fileFormat : undefined); }
+    if (host.asyncFiles) {
+      const path = browserFilePath(name, b), text = b.rope.slice(from, to);
+      if (path === null) return writeServerFile(b, name, text, false);
+      return writeBrowserBytes(path, text, whole ? b.fileFormat : undefined).then(() => { Ed.message(`Wrote ${fileLabel(path)}`); return false; });
+    }
+    try { if (!Ed.Store.set(name, b.rope.slice(from, to), whole ? b.fileFormat : undefined)) throw new Error('Storage refused the save'); }
     catch (e) { return signal('file-error', `Cannot write ${name}: ${e && e.message ? e.message : e}`); }
     Ed.message(`Wrote ${name}`); return false;
   };
   if (!file) return write(false);
+  if (host.asyncFiles && !b.shared && !remote?.isPath(name)) return write(browserFilePath(name, b) === file);
   if (file === name || (b.shared && b.id === name)) return write(true);
   if (remote?.isPath(file)) return remote.isPath(name) ? remote.sameFile(file, name).then(write) : write(false);
   if (remote?.isPath(name)) return write(false);
   if (b.shared && Ed.hooks.saveShared) {
     const target = host.files ? fileOf(name) : name;
+    if (host.asyncFiles && browserFilePath(name, b) !== null) return write(false);
     if (!host.files || Ed.hooks.servedPath?.(target)) {
       return Ed.sync.call({ cmd: 'visit-id', args: [target, b.id] }).then(reply => {
         if (reply.error && reply.error.condition !== 'no_buffer')
@@ -1286,18 +1413,50 @@ D('write-region', 'START END FILENAME', 'Write the text from START to END to FIL
   const files = host.files;
   return write(!!files && (files.truename(file) === files.truename(name) || !!files.sameFile?.(file, name)));
 });
-D('file-exists-p', 'FILENAME', 'Non-nil if FILENAME exists. An SSH path returns an asynchronous result.', ([n]) => {
+D('file-exists-p', 'FILENAME', 'Non-nil if FILENAME exists. Browser and SSH paths return an asynchronous result.', ([n]) => {
   const name = str(n), remote = Ed.hooks.remoteFiles;
+  const path = browserFilePath(name);
+  if (path !== null) return host.asyncFiles!.entry(path).then(bool);
+  if (host.asyncFiles) return Ed.sync.call({ cmd: 'fs-stat', args: [{ path: name }] }).then(r => {
+    if (r.error) return signal('file-error', r.error.report);
+    const value = r.value;
+    return !!(value && typeof value === 'object' && 'entry' in value && value.entry);
+  });
   return remote?.isPath(name) ? remote.exists(name).then(bool) : bool(host.files ? host.files.exists(name) : Ed.Store.get(name) !== null);
 });
 D('delete-file', 'FILENAME', 'Remove FILENAME.', ([n]) => {
   const name = str(n), remote = Ed.hooks.remoteFiles;
   if (remote?.isPath(name)) return remote.remove(name, false).then(() => false);
+  const path = browserFilePath(name);
+  if (path !== null) return host.asyncFiles!.remove(path).then(() => false);
+  if (host.asyncFiles) return (async () => {
+    const slash = name.lastIndexOf('/'), dir = slash < 0 ? null : name.slice(0, slash) || '/';
+    const list = await Ed.sync.call({ cmd: 'fs-list', args: [dir === null ? {} : { dir }] });
+    if (list.error) return signal('file-error', list.error.report);
+    const listing = list.value;
+    if (!listing || typeof listing !== 'object' || !('dir' in listing) || !('identity' in listing))
+      return signal('file-error', 'The server did not return a directory identity');
+    const result = await Ed.sync.call({ cmd: 'fs-delete', args: [{ dir: listing.dir, identity: listing.identity, name: name.slice(slash + 1), recursive: false }] });
+    if (result.error) return signal('file-error', result.error.report);
+    const value = result.value;
+    if (!value || typeof value !== 'object' || !('deleted' in value) || value.deleted !== true)
+      return signal('file-error', `Cannot delete ${name}: directory is not empty`);
+    return false;
+  })();
   Ed.Store.del(name); return false;
 });
 D('directory-files', '&rest ARGS', 'Names in an SSH directory, or all local saved files.', ([dir]) => {
   const remote = Ed.hooks.remoteFiles;
   if (typeof dir === 'string' && remote?.isPath(dir)) return remote.list(dir).then(r => listOf(r.entries.map(e => e.name).sort()));
+  const path = browserFilePath(typeof dir === 'string' ? dir : '.');
+  if (path !== null) return host.asyncFiles!.list(path).then(r => listOf(r.entries.map(e => e.name).sort()));
+  if (host.asyncFiles) return Ed.sync.call({ cmd: 'fs-list', args: [typeof dir === 'string' ? { dir } : {}] }).then(r => {
+    if (r.error) return signal('file-error', r.error.report);
+    const value = r.value;
+    if (!value || typeof value !== 'object' || !('entries' in value) || !Array.isArray(value.entries))
+      return signal('file-error', 'The server did not return a directory listing');
+    return listOf(value.entries.map(e => String(e.name)).sort());
+  });
   return listOf(Ed.Store.list());
 });
 D('%after-file-save', 'RESULT THEN', 'Call THEN after RESULT completes (internal).', ([r, then]) =>
@@ -1307,7 +1466,7 @@ D('%after-file-save', 'RESULT THEN', 'Call THEN after RESULT completes (internal
    A host that runs Edwin as a program sets hooks.killEmacs(code), which ends it with exit status CODE, and
    hooks.suspendFrame(), which stops it until the shell resumes it (the terminal frame: C-z, then fg). A page
    sets neither: there the commands below say how to leave instead. */
-const LEAVE_PAGE = 'Edwin runs inside this page; close the tab to quit. Unsaved buffers are lost.';
+const LEAVE_PAGE = 'Edwin runs inside this page; close the tab to quit.';
 const exitCode = (a: SchemeValue) => (a === undefined || a === false || a === NIL ? 0 : a === true ? 1 : num(a) & 255);
 const modifiedFiles = () => E.buffers.filter(b => b.file && b.modified);
 const modifiedBuffers = () => E.buffers.filter(b => b.modified);
@@ -1662,7 +1821,7 @@ D('minor-mode-active-p', 'mode [buffer]', '#t if minor MODE is on in BUFFER.', (
    decrypted copies). The first buffer to follow arms the poll, not boot: the startup snapshot holds the boot. */
 async function yesOrNo(prompt: string) {
   for (;;) {
-    const ch = L.chr(await Ed.readChar(prompt + ' (y or n) '));
+    const ch = L.chr(await Ed.readChar(prompt + ' (y or n) ', undefined, host.asyncFiles ? [['y', 'Yes'], ['n', 'No'], ['C-g', 'Cancel']] : undefined));
     if (ch === 'y' || ch === 'Y') return true;
     if (ch === 'n' || ch === 'N') return false;
     Ed.ding();
@@ -1996,12 +2155,33 @@ let servedBoot = false;
 function shippedConfig(name: string) { const c = CONFIG.find(x => x[0] === name && (x[1] || servedBoot)); return c ? shipped(name) : null; }
 /* With a file system (host.files) a config name is a path in the working directory, not a saved copy: the
    shipped files are read as they are, and their buffers visit no file. */
-const savedConfig = (name: string) => (host.files ? null : Ed.Store.get(name));
+const browserConfig = new Map<string, { text: string; revision: string }>();
+let browserConfigError: string | null = null;
+Ed.prepareBrowserConfig = async () => {
+  const files = host.asyncFiles;
+  if (!files) return;
+  try {
+    for (const [name] of CONFIG) {
+      if (shipped(name) === null) continue;
+      const saved = await files.read(`/browser/${name}`, 1024 * 1024);
+      if (!saved) continue;
+      const file = EdFileCodec.decode(saved.bytes);
+      if (file.binary) throw new Error(`${name} is not a text file`);
+      browserConfig.set(name, { text: file.text, revision: saved.revision });
+    }
+  } catch (e) { browserConfigError = `Could not read local configuration: ${Ed.errorText(e)}`; }
+};
+const savedConfig = (name: string) => host.asyncFiles ? browserConfig.get(name)?.text ?? null
+  : host.files ? null : Ed.Store.get(name);
 function loadConfig(name: string, lazy?: string | boolean) {
   const saved = savedConfig(name), orig = shipped(name);
   if (orig === null) return null;
   const text = saved ?? orig;
-  if (!lazy) { const b = Ed.getBufferCreate(name); b.text = text; b.file = host.files ? null : name; b.modified = false; b.pt = 0; }
+  if (!lazy) {
+    const b = Ed.getBufferCreate(name);
+    b.text = text; b.file = host.files ? null : fileOf(name); b.modified = false; b.pt = 0;
+    if (host.asyncFiles) b.browserRevision = browserConfig.get(name)?.revision ?? null;
+  }
   L.call('provide', [intern(name.replace(/\.scm$/, ''))]);   // Mark as loaded before evaluating the shipped file
   try { evalText(text, `edwin:scm/${name}`); return null; }
   catch (e) {
@@ -2016,16 +2196,31 @@ function loadUserInit() {
   if (text === null || text === undefined) return null;
   try { evalText(text, '~/.config/edwin/init.scm'); return null; } catch (e) { return `Error in ~/.config/edwin/init.scm: ${Ed.errorText(e)}`; }
 }
-CMD('reset-config', '', '', 'Restore the shipped emacs.scm, evil.scm and init.scm, forget saved copies, and evaluate them again.', () => {
+function resetConfig() {
   for (const [name] of CONFIG) {
     const orig = shipped(name);
     if (orig === null) continue;
-    if (!host.files) Ed.Store.del(name);
+    if (!host.files && !host.asyncFiles) Ed.Store.del(name);
     const b = Ed.getBuffer(name);
-    if (b) { b.text = orig; b.pt = 0; b.modified = false; Ed.clearUndo(b); }
+    if (b) { b.text = orig; b.pt = 0; Ed.clearUndo(b); Ed.markSaved(b); }
     evalText(orig);
   }
   Ed.message('Restored the shipped configuration'); return false;
+}
+CMD('reset-config', '', '', 'Restore the shipped emacs.scm, evil.scm and init.scm, forget saved copies, and evaluate them again.', () => {
+  const files = host.asyncFiles;
+  if (!files) return resetConfig();
+  return (async () => {
+    for (const [name] of CONFIG) {
+      if (shipped(name) === null) continue;
+      const path = `/browser/${name}`;
+      if (await files.entry(path)) await files.remove(path);
+      browserConfig.delete(name);
+      const b = Ed.findLocalFile(path);
+      if (b) { b.browserRevision = null; await globalThis.EdBrowserRecovery?.discard(b); }
+    }
+    return resetConfig();
+  })();
 });
 alias('reset-init', 'reset-config');
 
@@ -2075,6 +2270,7 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
   const msgs = Ed.getBufferCreate('*Messages*'); msgs.readOnly = true;
   const scratch = Ed.getBufferCreate('*scratch*'); scratch.text = SCRATCH; scratch.pt = 0;
   const errors = [];
+  if (browserConfigError) errors.push(browserConfigError);
   for (const [name, lazy] of CONFIG) { const err = loadConfig(name, lazy || servedBoot); if (err) errors.push(err); }
   /* The host's own settings go between the shipped files and the user's init (the terminal's keys, DT1). */
   if (Ed.hooks.beforeUserInit) { try { Ed.hooks.beforeUserInit(); } catch (e) { errors.push(`Error in the host's settings: ${Ed.errorText(e)}`); } }
@@ -2335,6 +2531,12 @@ function wire(f: EdFrame) {
   }
   on(frame, 'mousedown', e => {
     if (!root.contains(e.target as Node) && !(e.target as Element).closest(touch ? 'button, .miniline' : 'button')) { e.preventDefault(); focus(); }
+  });
+  const echo = f.el('echo')!;
+  on(echo, 'mousedown', e => { if ((e.target as Element).closest('[data-prompt-key]')) e.preventDefault(); });
+  on(echo, 'click', e => {
+    const key = (e.target as Element).closest<HTMLElement>('[data-prompt-key]')?.dataset.promptKey;
+    if (key) { focus(); Ed.feedKey(key); }
   });
   for (const btn of frame.querySelectorAll<HTMLElement>('[data-key], [data-cmd]')) {
     on(btn, 'mousedown', e => e.preventDefault());

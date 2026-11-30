@@ -885,6 +885,8 @@ interface EdBuffer extends SchemeForeign {
   sync?: EdBufferSync;
   meta?: EdBufferMeta;
   fileFormat?: EdFileFormat;
+  /* The bytes last read or written through the asynchronous browser file host; null for a new file. */
+  browserRevision?: string | null;
   fileCodingVersion?: number;
   saving?: boolean;
   saveError?: string | null;
@@ -1507,6 +1509,8 @@ interface EdHooks {
      false: handled without a buffer). */
   readFileName?: ((prompt: string, base?: string) => Promise<string> | null) | null;
   findDirectory?: ((name: string, localOnly?: boolean, background?: boolean) => EdBuffer | false | Promise<EdBuffer | false | null> | null) | null;
+  /* The selected Dired directory, when it belongs to a browser store. */
+  browserDirectory?: (b: EdBuffer) => string | undefined;
   remoteFiles?: EdRemoteFiles;
   /* edwinclient, the desktop program attached to edwind (native/js/main.ts): PATH is the notes directory or
      under it, so its files are edwind's and not the program's own */
@@ -1753,7 +1757,7 @@ interface EdApi {
   annotateBuffer(name: string): string;
   annotateFile(name: string): string;
   readKeySeq(prompt: string): Promise<string>;
-  readChar(prompt?: string, cancel?: EdPromptCancel): Promise<SchemeChar>;
+  readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[]): Promise<SchemeChar>;
   commandNames(): string[];
   functionNames(): string[];
   variableNames(): string[];
@@ -1831,10 +1835,14 @@ interface EdApi {
 
   /* set by editor-prims.ts */
   boot(opts?: { host?: EdHost; frame?: EdFrame; served?: boolean; deferUserInit?: boolean }): void;
+  prepareBrowserConfig(): Promise<void>;
   loadUserInit(): string | null;
   setLeaderKey(name: string): string;
   fileLabel(name: string): string;
+  browserFilePath(name: string, buffer?: EdBuffer): string | null;
+  fileStoreLabel(buffer: EdBuffer): string;
   visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
+  openLocalFile(name: string, display: boolean, read: (file: string) => EdDecodedFile | string | null): EdBuffer | null;
   openLocalFile(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | null | Promise<EdBuffer | null>;
   saveLocalFile(b: EdBuffer, ensureFinalNewline?: boolean): void | Promise<unknown>;
   /* Open without holding the interactive command loop. */
@@ -2072,7 +2080,7 @@ interface EdRemoteEntry extends EdFileEntry { name: string }
 interface EdDiredDeletion { deleted: boolean; identity: string }
 interface EdRemoteHit { name: string; line: number; col: number; text: string }
 type EdProjectInventory = { truncated?: boolean; skippedNames?: number; skippedDirs?: number };
-type EdProjectScope = { kind: 'local' | 'served' | 'saved' | 'ssh'; root: string | null; discover?: boolean };
+type EdProjectScope = { kind: 'local' | 'served' | 'saved' | 'ssh' | 'browser'; root: string | null; discover?: boolean };
 type EdProjectPublish = (names: string[], count: number) => void;
 interface EdRemoteFiles {
   isPath(path: string | null): path is `/ssh:${string}`;
@@ -2194,6 +2202,29 @@ interface EdHostFiles {
   /* directories, for dired (src/dired.ts); absent where the files are not a tree */
   tree?: EdHostTree;
 }
+interface EdHostDirectoryListing {
+  dir: string;
+  home: string;
+  entries: (EdFileEntry & { name: string })[];
+  identity: string;
+  truncated?: boolean;
+}
+/* The asynchronous file host: browser APIs acknowledge an actual disk write or transaction commit. */
+interface EdHostAsyncFiles {
+  resolve(name: string): string;
+  label(path: string): string;
+  read(path: string, maxBytes?: number): Promise<{ bytes: Uint8Array; revision: string } | null>;
+  write(path: string, bytes: Uint8Array): Promise<string>;
+  entry(path: string): Promise<(EdFileEntry & { revision?: string }) | null>;
+  list(dir: string | null): Promise<EdHostDirectoryListing>;
+  remove(path: string): Promise<void>;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdDiredDeletion>;
+  rename(src: string, dst: string): Promise<void>;
+  copy(src: string, dst: string): Promise<void>;
+  mkdir(path: string): Promise<void>;
+  pick(kind: 'file' | 'directory'): Promise<string | null>;
+  supportsPicker(kind: 'file' | 'directory'): boolean;
+}
 /* The Node host's job table for the worker threads (host-node.cts). */
 interface EdHostJobs {
   fns: Map<string, EdPoolJobFn>;
@@ -2250,6 +2281,7 @@ interface EdHost {
   onCspViolation(f?: unknown): void;
   idle(f: () => void): unknown;
   nextFrame(f: () => void): unknown;
+  asyncFiles?: EdHostAsyncFiles;
   /* native */
   files?: EdHostFiles;
   proc?: EdHostProc;

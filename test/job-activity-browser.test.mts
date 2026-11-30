@@ -50,7 +50,7 @@ test('browser job animation changes only the decorative layers and restores the 
       && win.getComputedStyle(cursor).getPropertyValue('--ed-cursor-paint') === baseline;
     return JSON.stringify({ hiddenInitially, active, activePaint: activePaint !== baseline, unchangedNodes, mutations,
       staticClock, restored, idle: !Ed.jobActivity.timerPending, unchangedText: b.text === originalText });
-  `, false, {}, true);
+  `);
   assert.deepEqual(JSON.parse(out), { hiddenInitially: true, active: 'writing', activePaint: true,
     unchangedNodes: true, mutations: 0, staticClock: true, restored: true, idle: true, unchangedText: true });
 });
@@ -68,6 +68,6 @@ test('ordinary browser redisplay skips the idle job clock and decorations', asyn
       Ed.render();
       return JSON.stringify({ idleClockReads, decorations, pending: activity.timerPending });
     } finally { win.performance.now = clock; activity.forWindow = windowActivity; }
-  `, false, {}, true);
+  `);
   assert.deepEqual(JSON.parse(out), { idleClockReads: 0, decorations: 0, pending: false });
 });

@@ -48,7 +48,7 @@ test('two browser editors merge choices and trim against shared history', async 
     await b('shared');
     second.contentWindow.dispatchEvent(new second.contentWindow.Event('pagehide'));
     return await thirdSaved.promise;
-  `, false, { [key]: JSON.stringify({ tick: 300, kinds: { fixture: table } }) }, true);
+  `, false, { [key]: JSON.stringify({ tick: 300, kinds: { fixture: table } }) });
 
   const { tick, kinds: { fixture } } = JSON.parse(result);
   assert.equal(tick, 305);

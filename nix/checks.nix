@@ -136,6 +136,15 @@ in
     touch $out
   '';
 
+  edwin-browser-files = pkgs.runCommand "edwin-browser-files" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+    export HOME=$TMPDIR
+    export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
+    export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
+    export EDWIN_WEB_ROOT=${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web}
+    node --test ${edwin}/edwin/test/browser-files.test.mts
+    touch $out
+  '';
+
   edwin-embed = pkgs.runCommand "edwin-embed-test" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}

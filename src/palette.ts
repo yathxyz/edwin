@@ -74,7 +74,7 @@ async function choosePalette(projectOnly: boolean, brain?: typeof globalThis.EdB
     if (backend === 'served') return sharedFiles.get(name);
     const absolute = files && !remote?.isPath(name) ? files.resolve(name) : name;
     return openFiles.get(name) ?? openFiles.get(absolute) ??
-      (backend === 'local' ? undefined : sharedFiles.get(name) ?? sharedFiles.get(absolute));
+      (backend === 'local' || backend === 'browser' ? undefined : sharedFiles.get(name) ?? sharedFiles.get(absolute));
   }
   function previewFile(name: string, label: string, current: () => boolean, backend?: EdProjectScope['kind']): PreviewData {
     const b = fileBuffer(name, backend);
@@ -83,6 +83,15 @@ async function choosePalette(projectOnly: boolean, brain?: typeof globalThis.EdB
       if (remote?.isPath(name)) {
         return remote.preview(name, cancel => { if (current()) cancelPreview = cancel; else cancel(); })
           .then(text => current() && text !== null ? textPreview(label, text) : null);
+      }
+      const browser = Ed.host.asyncFiles;
+      if (browser && (backend === 'browser' || (backend === undefined && /^\/(?:browser|device)\//.test(name)))) {
+        // A preview reads only small files; it never creates or visits a buffer.
+        return browser.read(name, 65536).then(saved => {
+          if (!current() || !saved) return null;
+          const file = EdFileCodec.decode(saved.bytes);
+          return file.binary ? null : textPreview(label, file.text);
+        }, () => null);
       }
       if (backend === 'served' || (!files && Ed.sync?.started)) {
         return Ed.sync.call({ cmd: 'fs-preview', args: [{ path: name }], frame: owner }).then(({ value }) => {
@@ -307,7 +316,7 @@ function visitPick(file: string, backend?: string) {
   // Listings already identified regular files. Avoid the synchronous Dired stat
   // and attached-frame path routing; keep visits on the listing's backend.
   if (backend === 'local') return Ed.openLocalFile(file, true, undefined, true, undefined, true);
-  if (backend === 'served' && Ed.host.files) return Ed.sync.visit(file, true, true);
+  if (backend === 'served' && (Ed.host.files || Ed.host.asyncFiles)) return Ed.sync.visit(file, true, true);
   return Ed.visitInBackground(file);
 }
 

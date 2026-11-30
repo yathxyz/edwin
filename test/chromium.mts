@@ -71,9 +71,39 @@ export async function openChromium(t: TestContext, loopback: boolean) {
     }
     assert.fail(`${description}; page errors: ${exceptions.join('\n')}`);
   }
+  async function key(key: string, code: string, windowsVirtualKeyCode: number, modifiers = 0, text?: string) {
+    const details = { key, code, windowsVirtualKeyCode, modifiers };
+    await call('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', ...details, text });
+    await call('Input.dispatchKeyEvent', { type: 'keyUp', ...details });
+  }
+  async function point(selector: string, ratio = 0.5): Promise<{ x: number; y: number }> {
+    const target = JSON.stringify(selector);
+    const result = await evaluate(`(async () => {
+      const el = document.querySelector(${target});
+      el.scrollIntoView({block: 'nearest'});
+      // Let the scrolling compositor catch up before injecting hardware input.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const r = el.getBoundingClientRect(), x = r.left + r.width * ${ratio}, y = r.top + r.height / 2;
+      return { x, y, hit: el.contains(document.elementFromPoint(x, y)) };
+    })()`);
+    assert.ok(result.hit, `${selector} is not clickable at (${result.x}, ${result.y})`);
+    return { x: result.x, y: result.y };
+  }
+  async function clickAt(coordinates: { x: number; y: number }) {
+    await call('Input.dispatchMouseEvent', { type: 'mousePressed', ...coordinates, button: 'left', clickCount: 1 });
+    await call('Input.dispatchMouseEvent', { type: 'mouseReleased', ...coordinates, button: 'left', clickCount: 1 });
+  }
+  async function click(selector: string) { await clickAt(await point(selector)); }
+  async function tap(selector: string) {
+    await call('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [await point(selector)] });
+    await call('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  }
+
   const { targetInfos } = await call('Target.getTargets');
   ({ sessionId } = await call('Target.attachToTarget', { targetId: targetInfos.find((info: { type: string }) => info.type === 'page').targetId, flatten: true }));
   await call('Runtime.enable');
   await call('Network.enable');
-  return { dir, call, evaluate, until, exceptions, requests };
+  if (!loopback) await call('Network.setBlockedURLs', { urls: ['http://*', 'https://*', 'ws://*', 'wss://*'] });
+  await call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: dir });
+  return { dir, call, evaluate, until, key, point, clickAt, click, tap, exceptions, requests };
 }
