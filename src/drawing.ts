@@ -1,9 +1,11 @@
 /// <reference path="./drawing.d.ts" />
 /// <reference path="./babel-core.d.ts" />
 /* Drawing results are data. Only explicit Babel execution in a live frame installs a callback. */
-globalThis.EdDrawing = (function () {
+type EdDrawingPlayback = { period: number; draw(now: number): EdDrawingPicture };
+type EdDrawingResult = { picture: EdDrawingPicture; animation?: EdDrawingPlayback };
+
+const EdDrawingValues = (function () {
 'use strict';
-const { Ed, L } = globalThis, { E } = Ed, { S, D, signal } = L;
 const MAX_DIMENSION = 4096, MAX_COORD = 1_000_000, MAX_COMMANDS = 1024, MAX_TEXT = 256;
 const MAX_PAYLOAD = 2 * 1024 * 1024;
 const DEFAULT_COLOR = '#808080';
@@ -18,6 +20,7 @@ const between = (x: unknown, min: number, max: number): x is number => typeof x 
 const coord = (x: unknown): x is number => between(x, -MAX_COORD, MAX_COORD);
 const size = (x: unknown): x is number => between(x, 0, MAX_COORD);
 const positive = (x: unknown, max = MAX_COORD): x is number => between(x, Number.MIN_VALUE, max);
+const dimension = (x: unknown): x is number => positive(x, MAX_DIMENSION);
 const hex = (s: unknown): s is string => typeof s === 'string' && (s.length === 4 || s.length === 7) && HEX.test(s);
 
 /* One versioned JSON array on one physical line. Fixed command tags/arity, strict colors and bounded
@@ -32,13 +35,13 @@ function validCommand(c: unknown): c is EdDrawingCommand {
     default: return false;
   }
 }
-type Stored = { payload: string; picture: EdDrawingPicture; id?: string };
+type Stored = { payload: string; picture: EdDrawingPicture & { commands: EdDrawingCommand[] }; id?: string };
 function decode(payload: string): Stored | undefined {
   if (payload.length > MAX_PAYLOAD) return;
   let data: unknown;
   try { data = JSON.parse(payload); } catch { return; }
-  if (!Array.isArray(data) || (data.length !== 4 && data.length !== 5) || data[0] !== 1 || !positive(data[1], MAX_DIMENSION) ||
-      !positive(data[2], MAX_DIMENSION) || !Array.isArray(data[3]) || data[3].length > MAX_COMMANDS ||
+  if (!Array.isArray(data) || (data.length !== 4 && data.length !== 5) || data[0] !== 1 || !dimension(data[1]) ||
+      !dimension(data[2]) || !Array.isArray(data[3]) || data[3].length > MAX_COMMANDS ||
       (data.length === 5 && (typeof data[4] !== 'string' || !/^[a-z0-9.]{1,64}$/.test(data[4])))) return;
   const commands: EdDrawingCommand[] = [];
   for (const c of data[3]) {
@@ -46,9 +49,6 @@ function decode(payload: string): Stored | undefined {
     commands.push(c[0] === 't' ? ['t', c[1], c[2], cleanText(c[3]), c[4], c[5]] : c);
   }
   return { payload, picture: { width: data[1], height: data[2], commands }, id: data[4] };
-}
-function encode(p: EdDrawingPicture, id?: string): string {
-  return JSON.stringify(id === undefined ? [1, p.width, p.height, p.commands] : [1, p.width, p.height, p.commands, id]);
 }
 
 const esc = (s: string) => s.replace(/[&<>"']/g, c => c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : c === '"' ? '&quot;' : '&#39;');
@@ -63,6 +63,123 @@ function svg(p: EdDrawingPicture): string {
     }
   }
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${p.width} ${p.height}" overflow="hidden" role="img" aria-label="Drawing">${body}</svg>`;
+}
+
+function install(S: SchemeApi, resetOps?: () => void) {
+  const { D, watchdog } = S;
+  const fail = (message: string): never => { throw new S.SchemeError('user-error', message, []); };
+
+  class Surface implements SchemeForeign {
+    readonly __type = 'drawing';
+    color = DEFAULT_COLOR;
+    commands: EdDrawingCommand[];
+    callback?: { proc: SchemeProcedure | SchemeParam; period: number };
+    readonly width: number;
+    readonly height: number;
+    constructor(width: number, height: number, commands: EdDrawingCommand[] = []) {
+      this.width = width;
+      this.height = height;
+      this.commands = commands;
+    }
+    __print() { return `#<drawing ${this.width}×${this.height}>`; }
+    add(command: EdDrawingCommand) {
+      if (this.commands.length >= MAX_COMMANDS) fail('Drawing has too many commands');
+      this.commands.push(command);
+      return this;
+    }
+  }
+
+  const surface = (v: SchemeValue, who: string): Surface => {
+    if (v instanceof Surface) return v;
+    throw S.typeErr('drawing', v, who);
+  };
+  function number(v: SchemeValue, who: string, ok: (n: unknown) => boolean): number {
+    const n = S.num(v, who);
+    if (!ok(n)) fail(`${who}: drawing number out of range`);
+    return n;
+  }
+  D('drawing', 'width height', 'Create an empty drawing of WIDTH × HEIGHT units.', ([w, h]) =>
+    new Surface(number(w, 'drawing', dimension), number(h, 'drawing', dimension)));
+  D('drawing?', 'value', 'Return #t if VALUE is a drawing.', ([v]) => v instanceof Surface);
+  D('drawing-color!', 'drawing color', 'Set the drawing color to #RGB, #RRGGBB, or a basic color name.', ([v, c]) => {
+    const who = 'drawing-color!', d = surface(v, who), name = S.str(c, who).toLowerCase();
+    const color = Object.hasOwn(COLORS, name) ? COLORS[name] : name;
+    if (!hex(color)) fail(`${who}: expected a hex color or a basic color name`);
+    d.color = color;
+    return d;
+  });
+  D('drawing-line!', 'drawing x1 y1 x2 y2 &optional width', 'Stroke a line, one unit wide by default.', ([v, x1, y1, x2, y2, w]) => {
+    const who = 'drawing-line!', d = surface(v, who);
+    return d.add(['l', number(x1, who, coord), number(y1, who, coord), number(x2, who, coord), number(y2, who, coord), w === undefined ? 1 : number(w, who, positive), d.color]);
+  });
+  D('drawing-rect!', 'drawing x y width height', 'Fill a rectangle with top left at (X, Y).', ([v, x, y, w, h]) => {
+    const who = 'drawing-rect!', d = surface(v, who);
+    return d.add(['r', number(x, who, coord), number(y, who, coord), number(w, who, size), number(h, who, size), d.color]);
+  });
+  D('drawing-circle!', 'drawing x y radius', 'Fill a circle centered at (X, Y).', ([v, x, y, r]) => {
+    const who = 'drawing-circle!', d = surface(v, who);
+    return d.add(['c', number(x, who, coord), number(y, who, coord), number(r, who, size), d.color]);
+  });
+  D('drawing-text!', 'drawing x y text &optional size', 'Draw TEXT with left baseline at (X, Y), in 12-unit monospace by default.', ([v, x, y, t, z]) => {
+    const who = 'drawing-text!', d = surface(v, who), text = S.str(t, who);
+    if (text.length > MAX_TEXT) fail(`${who}: drawing text is too long`);
+    return d.add(['t', number(x, who, coord), number(y, who, coord), cleanText(text), z === undefined ? 12 : number(z, who, positive), d.color]);
+  });
+  D('drawing-on-frame!', 'drawing proc &optional fps', 'While this result is visible in its evaluating frame, call PROC with a blank drawing and elapsed seconds. FPS defaults to 30 and is clamped to 1–30.', ([v, p, fps]) => {
+    const who = 'drawing-on-frame!', d = surface(v, who), hz = fps === undefined ? 30 : number(fps, who, n => positive(n, Number.MAX_VALUE));
+    d.callback = { proc: S.proc(p, who), period: 1000 / Math.min(30, Math.max(1, hz)) };
+    return d;
+  });
+
+  function animation(d: Surface): EdDrawingPlayback | undefined {
+    const callback = d.callback;
+    if (!callback) return;
+    const color = d.color;
+    let started: number | undefined;
+    return {
+      period: callback.period,
+      draw(now: number): EdDrawingPicture {
+        started ??= now;
+        const commands = d.commands, previousColor = d.color, previousCallback = d.callback;
+        const limit = watchdog.limitMs;
+        try {
+          d.commands = [];
+          d.color = color;
+          watchdog.limitMs = Math.min(limit, 50);
+          if (resetOps) resetOps(); else watchdog.reset();
+          // Generator-mode closures also have a synchronous entry point for callProc.
+          S.callProc(callback.proc, [d, (now - started) / 1000]);
+          return { width: d.width, height: d.height, commands: d.commands };
+        } finally {
+          watchdog.limitMs = limit;
+          d.commands = commands;
+          d.color = previousColor;
+          d.callback = previousCallback;
+        }
+      },
+    };
+  }
+  function result(value: SchemeValue): EdDrawingResult | undefined {
+    if (!(value instanceof Surface)) return;
+    const { width, height, commands } = value;
+    const picture = { width, height, commands: commands.slice() }, playback = animation(value);
+    return playback ? { picture, animation: playback } : { picture };
+  }
+  function fromPayload(payload: string) {
+    const p = decode(payload)?.picture;
+    if (!p) return fail('Invalid drawing result');
+    return new Surface(p.width, p.height, p.commands);
+  }
+  return { result, svg, decode, surface, animation, fromPayload };
+}
+
+/* The standalone share bundle only uses the value runtime. */
+if (globalThis.Ed) globalThis.EdDrawing = (function () {
+const { Ed, L } = globalThis, { E } = Ed, { S, D } = L;
+const { surface, animation, fromPayload } = install(S, L.resetOps);
+
+function encode(p: EdDrawingPicture, id?: string): string {
+  return JSON.stringify(id === undefined ? [1, p.width, p.height, p.commands] : [1, p.width, p.height, p.commands, id]);
 }
 
 const indices = new WeakMap<EdBuffer, { ver: number; rows: Map<number, Stored> }>();
@@ -84,31 +201,12 @@ function index(b: EdBuffer): Map<number, Stored> | undefined {
   return rows;
 }
 
-class Surface implements SchemeForeign {
-  readonly __type = 'drawing';
-  color = DEFAULT_COLOR;
-  commands: EdDrawingCommand[] = [];
-  callback?: { proc: SchemeProcedure | SchemeParam; period: number };
-  readonly width: number;
-  readonly height: number;
-  constructor(width: number, height: number) {
-    this.width = width;
-    this.height = height;
-  }
-  __print() { return `#<drawing ${this.width}×${this.height}>`; }
-  add(command: EdDrawingCommand) {
-    if (this.commands.length >= MAX_COMMANDS) signal('user-error', 'Drawing has too many commands');
-    this.commands.push(command);
-    return this;
-  }
-}
-
 /* A marker follows editing above the result. A matching snapshot is required before the local
    closure can run, so edited/replaced results cannot accidentally inherit another result's loop. */
 type Animation = {
   kind: 'local';
-  buffer: EdBuffer; marker: EdMarker; payload: string; surface: Surface; color: string;
-  callback: NonNullable<Surface['callback']>; next: number; started?: number; picture?: EdDrawingPicture;
+  buffer: EdBuffer; marker: EdMarker; payload: string;
+  playback: EdDrawingPlayback; next: number; picture?: EdDrawingPicture;
   id?: string; framePayload?: string;
 };
 type RemoteLoop = {
@@ -154,23 +252,8 @@ function stop(s: FrameLoops) {
 }
 
 function drawFrame(a: Animation, now: number): EdDrawingPicture {
-  const started = a.started ??= now;
-  a.next = now + a.callback.period;
-  const d = a.surface, commands = d.commands, color = d.color, callback = d.callback;
-  const watchdog = S.watchdog.limitMs;
-  try {
-    d.commands = [];
-    d.color = a.color;
-    S.watchdog.limitMs = Math.min(watchdog, 50);
-    L.resetOps();
-    L.apply(a.callback.proc, [d, (now - started) / 1000]);
-    return { width: d.width, height: d.height, commands: d.commands };
-  } finally {
-    S.watchdog.limitMs = watchdog;
-    d.commands = commands;
-    d.color = color;
-    d.callback = callback;
-  }
+  a.next = now + a.playback.period;
+  return a.playback.draw(now);
 }
 function poll(f: EdFrame, s: FrameLoops, a: RemoteLoop, now: number) {
   if (a.buffer.inflight || a.buffer.queue?.length || a.buffer.sync?.opening) {
@@ -291,16 +374,18 @@ D('%release-buffer-drawings', '', 'Release this buffer’s local drawing callbac
 });
 L.addHook('kill-buffer-hook', L.intern('%release-buffer-drawings'));
 
-function register(d: Surface, start: number, payload: string) {
+function register([v, pos, body]: SchemeValue[]): false {
+  const d = surface(v, '%drawing-image-register'), start = S.int(pos) - 1, payload = S.str(body);
   const f = E.frame, b = E.current, owner = !f && currentOwner?.();
   const row = b.rope.lineStart(b.rope.lineOf(start) + 1);
   const stored = index(b)?.get(row);
-  if (stored?.payload !== payload) return;
+  if (stored?.payload !== payload) return false;
   let s = f ? loops.get(f) : owner ? daemonLoops.get(owner) : undefined;
   let list = s && loopRows(s, b);
   const old = list?.rows.get(row);
   if (s && list && old) remove(s, list, old);
-  if (d.callback && (f || (owner && !owner.closed && stored.id))) {
+  const playback = d.callback && (f || (owner && !owner.closed && stored.id)) ? animation(d) : undefined;
+  if (playback) {
     if (f) s ??= state(f);
     else if (!s && owner) {
       const registered: Registrations = { buffers: new Map() };
@@ -310,15 +395,16 @@ function register(d: Surface, start: number, payload: string) {
         daemonLoops.delete(owner);
       });
     }
-    if (!s) return;
+    if (!s) return false;
     list = s.buffers.get(b);
     if (!list) s.buffers.set(b, list = { items: new Set(), rows: new Map(), ver: b.ver });
-    const loop: Animation = { kind: 'local', buffer: b, marker: b.marker(row, 'after'), payload, surface: d,
-      color: d.color, callback: d.callback, id: stored.id, next: 0 };
+    const loop: Animation = { kind: 'local', buffer: b, marker: b.marker(row, 'after'), payload,
+      playback, id: stored.id, next: 0 };
     list.items.add(loop);
     list.rows.set(row, loop);
   }
   if (f && (old || d.callback)) { f._rkey = null; Ed.scheduleRender(); }
+  return false;
 }
 
 /* The same transport frame that explicitly ran Babel may pull frames; no timers run in edwind.
@@ -331,7 +417,7 @@ function daemonFrame(line: number, id: string): SchemeValue {
   const now = performance.now();
   try {
     if (now >= a.next) a.framePayload = encode(drawFrame(a, now));
-    return a.framePayload ? [a.callback.period, a.framePayload] : false;
+    return a.framePayload ? [a.playback.period, a.framePayload] : false;
   } catch (e) {
     remove(s, list, a);
     Ed.reportError(e);
@@ -339,63 +425,14 @@ function daemonFrame(line: number, id: string): SchemeValue {
   }
 }
 
-const surface = (v: SchemeValue, who: string): Surface => {
-  if (v instanceof Surface) return v;
-  throw S.typeErr('drawing', v, who);
-};
-function number(v: SchemeValue, who: string, ok: (n: unknown) => boolean): number {
-  const n = S.num(v, who);
-  if (!ok(n)) signal('user-error', `${who}: drawing number out of range`);
-  return n;
-}
-const dimension = (v: SchemeValue, who: string) => number(v, who, n => positive(n, MAX_DIMENSION));
-D('drawing', 'width height', 'Create an empty drawing of WIDTH × HEIGHT units.', ([w, h]: SchemeValue[]) => new Surface(dimension(w, 'drawing'), dimension(h, 'drawing')));
-D('drawing?', 'value', 'Return #t if VALUE is a drawing.', ([v]: SchemeValue[]) => v instanceof Surface);
-D('drawing-color!', 'drawing color', 'Set the drawing color to #RGB, #RRGGBB, or a basic color name.', ([v, c]: SchemeValue[]) => {
-  const who = 'drawing-color!', d = surface(v, who), name = S.str(c, who).toLowerCase();
-  const color = Object.hasOwn(COLORS, name) ? COLORS[name] : name;
-  if (!hex(color)) signal('user-error', `${who}: expected a hex color or a basic color name`);
-  d.color = color;
-  return d;
-});
-D('drawing-line!', 'drawing x1 y1 x2 y2 &optional width', 'Stroke a line, one unit wide by default.', ([v, x1, y1, x2, y2, w]: SchemeValue[]) => {
-  const who = 'drawing-line!', d = surface(v, who);
-  return d.add(['l', number(x1, who, coord), number(y1, who, coord), number(x2, who, coord), number(y2, who, coord), w === undefined ? 1 : number(w, who, positive), d.color]);
-});
-D('drawing-rect!', 'drawing x y width height', 'Fill a rectangle with top left at (X, Y).', ([v, x, y, w, h]: SchemeValue[]) => {
-  const who = 'drawing-rect!', d = surface(v, who);
-  return d.add(['r', number(x, who, coord), number(y, who, coord), number(w, who, size), number(h, who, size), d.color]);
-});
-D('drawing-circle!', 'drawing x y radius', 'Fill a circle centered at (X, Y).', ([v, x, y, r]: SchemeValue[]) => {
-  const who = 'drawing-circle!', d = surface(v, who);
-  return d.add(['c', number(x, who, coord), number(y, who, coord), number(r, who, size), d.color]);
-});
-D('drawing-text!', 'drawing x y text &optional size', 'Draw TEXT with left baseline at (X, Y), in 12-unit monospace by default.', ([v, x, y, t, z]: SchemeValue[]) => {
-  const who = 'drawing-text!', d = surface(v, who), text = S.str(t, who);
-  if (text.length > MAX_TEXT) signal('user-error', `${who}: drawing text is too long`);
-  return d.add(['t', number(x, who, coord), number(y, who, coord), cleanText(text), z === undefined ? 12 : number(z, who, positive), d.color]);
-});
-D('drawing-on-frame!', 'drawing proc &optional fps', 'While this result is visible in its evaluating frame, call PROC with a blank drawing and elapsed seconds. FPS defaults to 30 and is clamped to 1–30.', ([v, p, fps]: SchemeValue[]) => {
-  const who = 'drawing-on-frame!', d = surface(v, who), hz = fps === undefined ? 30 : number(fps, who, n => positive(n, Number.MAX_VALUE));
-  d.callback = { proc: S.proc(p, who), period: 1000 / Math.min(30, Math.max(1, hz)) };
-  return d;
-});
 D('%drawing-image-payload', 'drawing', 'Serialize a drawing snapshot, never the procedure that animates it.', ([v]: SchemeValue[]) => {
   const d = surface(v, '%drawing-image-payload');
   const id = d.callback && currentOwner?.() ? `${daemonEpoch}.${(++serial).toString(36)}` : undefined;
   return encode(d, id);
 });
-D('%drawing-image-value', 'payload', 'Read a persisted drawing as a Scheme value, without running code.', ([v]: SchemeValue[]) => {
-  const p = decode(S.str(v, '%drawing-image-value'))?.picture;
-  if (!p) return signal('user-error', 'Invalid drawing result');
-  const d = new Surface(p.width, p.height);
-  d.commands = p.commands.slice();
-  return d;
-});
-D('%drawing-image-register', 'drawing start payload', 'Attach the drawing’s local callback to the stored Babel result.', ([v, pos, payload]: SchemeValue[]) => {
-  register(surface(v, '%drawing-image-register'), S.int(pos) - 1, S.str(payload));
-  return false;
-});
+D('%drawing-image-value', 'payload', 'Read a persisted drawing as a Scheme value, without running code.', ([v]: SchemeValue[]) =>
+  fromPayload(S.str(v, '%drawing-image-value')));
+D('%drawing-image-register', 'drawing start payload', 'Attach the drawing’s local callback to the stored Babel result.', register);
 
 return {
   active: b => !!index(b)?.size,
@@ -429,4 +466,7 @@ return {
   },
   daemonFrame,
 } satisfies EdDrawingApi;
+})();
+
+return { install, svg, decode };
 })();

@@ -10,11 +10,84 @@ declare var EdWidgets: {
   wire(f: EdFrame, root: HTMLElement): void;
 };
 
-(function () {
+// The frame and the embed resolve a DOM hit to different buffer views, but use the
+// same controls and pointer gestures. The embed has no editor frame or command loop.
+const EdWidgetControls = (() => {
+  const escape = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+  const css = (scope: string) => `
+${scope} .ed-widget {
+  font: inherit; color: inherit; display: inline-block; vertical-align: middle; touch-action: manipulation;
+  min-width: 44px; min-height: 44px; max-width: 100%; margin-inline: 3px; padding: 0 8px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  border: 1px solid var(--ed-rule, var(--dot, #9f9387)); border-radius: 6px;
+  background-color: var(--ed-menu-bg, var(--panel-2, #efe9dd)); cursor: pointer;
+}
+${scope} .ed-widget-selected,
+${scope} .ed-widget:focus-visible { outline: 2px solid var(--accent, #005e8b); outline-offset: -3px; }
+${scope} .ed-widget-slider {
+  width: 8em; touch-action: none; cursor: ew-resize;
+  background-image: linear-gradient(to right, var(--ed-region, #a0cef0) 0 var(--ed-widget-value), transparent var(--ed-widget-value));
+}
+${scope} .ed-widget-toggle[aria-pressed="true"] { background-color: var(--ed-paren, #7fdfcf); }
+`;
+  function html(widget: EdWidgetView, literal: string, attrs: string, selected = false) {
+    const { kind } = widget, label = escape(widget.text);
+    const classes = `ed-widget ed-widget-${kind}${selected ? ' ed-widget-selected' : ''}`;
+    const ratio = Math.round((widget.ratio ?? 0) * 100);
+    const state = kind === 'slider' ? ` role="slider" aria-label="Slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${ratio}" aria-valuetext="${label}" style="--ed-widget-value:${ratio}%"`
+      : kind === 'toggle' ? ` aria-pressed="${/^(?:true|#t|#true)$/i.test(literal)}"` : '';
+    return `<button type="button" class="${classes}"${attrs}${state}>${label}</button>`;
+  }
+  type Hit = { widget: EdWidgetView; el: HTMLButtonElement };
+  type Listen = <K extends keyof HTMLElementEventMap>(type: K, fn: (e: HTMLElementEventMap[K]) => void) => void;
+  function wire<T extends Hit>(root: HTMLElement, on: Listen, hit: (e: Event) => T | undefined,
+      use: (target: T, action: EdWidgetAction) => void) {
+    let drag: (T & { pointer: number; value: number; left: number; width: number }) | null = null;
+    const move = (e: PointerEvent) => {
+      if (!drag || drag.pointer !== e.pointerId) return;
+      drag.value = Math.max(0, Math.min(1, (e.clientX - drag.left) / drag.width));
+      drag.el.style.setProperty('--ed-widget-value', `${drag.value * 100}%`);
+    };
+    on('pointerdown', e => {
+      if (drag && !drag.el.isConnected) drag = null;
+      if (e.button !== 0 || !e.isPrimary || drag) return;
+      const target = hit(e);
+      if (target?.widget.kind !== 'slider') return;
+      e.preventDefault();
+      const rect = target.el.getBoundingClientRect();
+      // Capture on the stable root, not on a button redisplay can replace.
+      root.setPointerCapture(e.pointerId);
+      drag = { ...target, pointer: e.pointerId, value: 0, left: rect.left, width: Math.max(1, rect.width) };
+      move(e);
+    });
+    on('pointermove', move);
+    const finish = (e: PointerEvent, cancelled: boolean) => {
+      if (!drag || drag.pointer !== e.pointerId) return;
+      if (!cancelled) move(e);
+      const target = drag;
+      drag = null;
+      target.el.style.setProperty('--ed-widget-value', `${Math.round((target.widget.ratio ?? 0) * 100)}%`);
+      if (!cancelled) use(target, target.value);
+    };
+    on('pointerup', e => finish(e, false));
+    on('pointercancel', e => finish(e, true));
+    on('lostpointercapture', e => finish(e, true));
+    on('click', e => {
+      const target = hit(e);
+      if (target && target.widget.kind !== 'slider') use(target, 'activate');
+    });
+  }
+  return { html, css, wire, escape };
+})();
+
+const EdWidgetLiveDelay = 250;
+const edWidgetLive = (b: BabelSourceBlock) => b.attrs.live === true || b.attrs.live === 'yes' || b.attrs.live === 'true';
+const edWidgetRunnable = (b: BabelSourceBlock) => b.kind === 'src' && b.attrs.eval !== 'no' && b.attrs.eval !== 'never';
+
+if (globalThis.Ed) (function () {
 'use strict';
 const { Ed, L } = globalThis, { E } = Ed;
 const EXECUTE = '%babel-execute-widget-block';
-const LIVE_DELAY = 250;
 type Widget = EdWidgetView & { block?: BabelSourceBlock; id: number };
 type Index = { ver: number; registry: number; mode: string; executors: SchemeValue; rows: Map<number, Widget[]> };
 const index = new WeakMap<EdBuffer, Index>();
@@ -42,14 +115,8 @@ function scan(b: EdBuffer): Map<number, Widget[]> {
     const langs = new Set<string>();
     for (let p = executors; p instanceof L.Pair; p = p.cdr) if (p.car instanceof L.Pair && typeof p.car.car === 'string') langs.add(p.car.car);
     for (const block of EdBabelCore.parse(b.text).blocks) {
-      if (block.kind !== 'src' || !langs.has(block.lang) || block.attrs.eval === 'no' || block.attrs.eval === 'never') continue;
-      const from = Ed.eol(b.rope, block.begin) + 1;
-      if (from >= block.end) continue;
-      // Babel de-indents bodies for execution. Here the spans must address the raw source.
-      let to = from;
-      for (let i = -1; (i = block.body.indexOf('\n', i + 1)) >= 0;) to = Ed.eol(b.rope, to) + 1;
-      to = Math.min(block.end, Ed.eol(b.rope, to));
-      add(b.rope.slice(from, to), from, block.lang === 'scheme' ? 'scheme' : 'call', block);
+      if (edWidgetRunnable(block) && langs.has(block.lang))
+        add(b.rope.slice(block.bodyStart, block.bodyEnd), block.bodyStart, block.lang === 'scheme' ? 'scheme' : 'call', block);
     }
   } else add(b.text, 0, 'scheme');
   for (const row of rows.values()) row.sort((a, z) => a.end - z.end || a.start - z.start);
@@ -152,7 +219,7 @@ function queueRun(f: EdFrame, w: EdWindow, b: EdBuffer, block: BabelSourceBlock,
       } finally { retire(); Ed.scheduleRender(); }
     }
   });
-  if (live) run.timer = setTimeout(send, LIVE_DELAY);
+  if (live) run.timer = setTimeout(send, EdWidgetLiveDelay);
   else send();
 }
 
@@ -181,8 +248,7 @@ async function apply(f: EdFrame, w: EdWindow, view: EdWidgetView, action: EdWidg
     const end = widget.end + text.length - (widget.to - widget.from);
     const next = at(b, Ed.bol(b.rope, end - 1))?.find(x => x.start === widget.start && x.name === widget.name);
     focus(f, w, next);
-    if (next?.block && (next.block.attrs.live === true || next.block.attrs.live === 'yes' || next.block.attrs.live === 'true'))
-      queueRun(f, w, b, next.block, true);
+    if (next?.block && edWidgetLive(next.block)) queueRun(f, w, b, next.block, true);
     return true;
   }));
   Ed.scheduleRender();
@@ -222,32 +288,15 @@ function key(f: EdFrame, k: string) {
   return k === 'ESC';
 }
 
-const escape = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 if (Ed.host.kind === 'browser') Ed.host.page.addStyle('edwin-inline-decorations', `
-:where(.edwin-frame, #frame) .ed-widget {
-  font: inherit; color: inherit; display: inline-block; vertical-align: middle; touch-action: manipulation;
-  min-width: 44px; min-height: 44px; max-width: 100%; margin-inline: 3px; padding: 0 8px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  border: 1px solid var(--ed-rule, var(--dot, #9f9387)); border-radius: 6px;
-  background-color: var(--ed-menu-bg, var(--panel-2, #efe9dd)); cursor: pointer;
-}
-:where(.edwin-frame, #frame) .ed-widget-selected,
-:where(.edwin-frame, #frame) .ed-widget:focus-visible { outline: 2px solid var(--accent, #005e8b); outline-offset: -3px; }
-:where(.edwin-frame, #frame) .ed-widget-slider {
-  width: 8em; touch-action: none; cursor: ew-resize;
-  background-image: linear-gradient(to right, var(--ed-region, #a0cef0) 0 var(--ed-widget-value), transparent var(--ed-widget-value));
-}
-:where(.edwin-frame, #frame) .ed-widget-toggle[aria-pressed="true"] { background-color: var(--ed-paren, #7fdfcf); }
+${EdWidgetControls.css(':where(.edwin-frame, #frame)')}
 :where(.edwin-frame, #frame) [data-ed-drawing] svg { display: block; width: 100%; height: 100%; }
 `);
 function html(f: EdFrame, b: EdBuffer, view: EdWidgetView) {
-  const widget = view as Widget, { kind } = widget, label = escape(widget.text);
-  const classes = `ed-widget ed-widget-${kind}${selected(f, widget) ? ' ed-widget-selected' : ''}`;
-  const ratio = Math.round((widget.ratio ?? 0) * 100);
-  const state = kind === 'slider' ? ` role="slider" aria-label="Slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${ratio}" aria-valuetext="${label}" style="--ed-widget-value:${ratio}%"`
-    : kind === 'toggle' ? ` aria-pressed="${/^(?:true|#t|#true)$/i.test(b.rope.slice(widget.from, widget.to))}"` : '';
+  const widget = view as Widget;
+  const literal = widget.kind === 'toggle' ? b.rope.slice(widget.from, widget.to) : '';
   const o = widget.end - Ed.bol(b.rope, widget.end - 1);
-  return `<button type="button" tabindex="-1" class="${classes}" data-o="${o}" data-len="0" data-ed-widget="${widget.id}"${state}>${label}</button>`;
+  return EdWidgetControls.html(widget, literal, ` tabindex="-1" data-o="${o}" data-len="0" data-ed-widget="${widget.id}"`, selected(f, widget));
 }
 type ViewHit = { el: HTMLButtonElement; w: EdWindow; widget: Widget };
 function wire(f: EdFrame, root: HTMLElement) {
@@ -264,41 +313,9 @@ function wire(f: EdFrame, root: HTMLElement) {
     const widget = at(w.buffer, Number(line.dataset.o))?.find(x => x.id === Number(el.dataset.edWidget));
     return widget && { el, w, widget };
   };
-  let drag: (ViewHit & { pointer: number; value: number; left: number; width: number }) | null = null;
-  const move = (e: PointerEvent) => {
-    if (!drag || drag.pointer !== e.pointerId) return;
-    drag.value = Math.max(0, Math.min(1, (e.clientX - drag.left) / drag.width));
-    drag.el.style.setProperty('--ed-widget-value', `${drag.value * 100}%`);
-  };
-  on('pointerdown', e => {
-    if (drag && !drag.el.isConnected) drag = null;
-    if (e.button !== 0 || !e.isPrimary || drag) return;
-    const target = hit(e);
-    if (target?.widget.kind !== 'slider') return;
-    e.preventDefault();
-    const rect = target.el.getBoundingClientRect();
-    // Redisplay can replace the button mid-drag; keep capture on the frame's stable root.
-    root.setPointerCapture(e.pointerId);
-    drag = { ...target, pointer: e.pointerId, value: 0, left: rect.left, width: Math.max(1, rect.width) };
-    move(e);
-  });
-  on('pointermove', move);
-  const finish = (e: PointerEvent, cancelled: boolean) => {
-    if (!drag || drag.pointer !== e.pointerId) return;
-    if (!cancelled) move(e);
-    const { el, w, widget, value } = drag;
-    drag = null;
-    el.style.setProperty('--ed-widget-value', `${(widget.ratio ?? 0) * 100}%`);
-    if (!cancelled) { f.focus(); use(f, w, widget, value); }
-  };
-  on('pointerup', e => finish(e, false));
-  on('pointercancel', e => finish(e, true));
-  on('lostpointercapture', e => finish(e, true));
-  on('click', e => {
-    const target = hit(e);
-    if (!target || target.widget.kind === 'slider') return;
+  EdWidgetControls.wire(root, on, hit, (target, action) => {
     f.focus();
-    use(f, target.w, target.widget, 'activate');
+    use(f, target.w, target.widget, action);
   });
 }
 

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -38,7 +38,7 @@ test('the CLI preserves exact hostile Unicode text as inert data', t => {
   assert.match(html, /Content-Security-Policy" content="default-src 'none';/);
 });
 
-test('private Chromium edits, runs and downloads a file-only shared buffer', { timeout: 30000 }, async t => {
+async function openBrowser(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'edwin-share-browser-'));
   const chrome = spawn(process.env.CHROMIUM || 'chromium', [
     '--headless', '--disable-gpu', '--disable-background-networking', '--disable-dev-shm-usage', '--no-first-run',
@@ -109,13 +109,25 @@ test('private Chromium edits, runs and downloads a file-only shared buffer', { t
     await call('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', ...details, text });
     await call('Input.dispatchKeyEvent', { type: 'keyUp', ...details });
   }
-  async function click(selector: string) {
-    const [x, y] = await evaluate(`(() => {
-      const el = document.querySelector(${JSON.stringify(selector)}); el.scrollIntoView({block: 'nearest'});
-      const r = el.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2];
+  async function point(selector: string, ratio = 0.5): Promise<{ x: number; y: number }> {
+    const target = JSON.stringify(selector);
+    const result = await evaluate(`(async () => {
+      const el = document.querySelector(${target});
+      el.scrollIntoView({block: 'nearest'});
+      // Wait for the scrolling compositor to catch up before injecting hardware input.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const r = el.getBoundingClientRect(), x = r.left + r.width * ${ratio}, y = r.top + r.height / 2;
+      return { x, y, hit: el.contains(document.elementFromPoint(x, y)) };
     })()`);
-    await call('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-    await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+    assert.ok(result.hit, `${selector} is not clickable at (${result.x}, ${result.y})`);
+    return { x: result.x, y: result.y };
+  }
+  async function clickAt(coordinates: { x: number; y: number }) {
+    await call('Input.dispatchMouseEvent', { type: 'mousePressed', ...coordinates, button: 'left', clickCount: 1 });
+    await call('Input.dispatchMouseEvent', { type: 'mouseReleased', ...coordinates, button: 'left', clickCount: 1 });
+  }
+  async function click(selector: string) {
+    await clickAt(await point(selector));
   }
 
   const { targetInfos } = await call('Target.getTargets');
@@ -124,6 +136,11 @@ test('private Chromium edits, runs and downloads a file-only shared buffer', { t
   await call('Network.enable');
   await call('Network.setBlockedURLs', { urls: ['http://*', 'https://*', 'ws://*', 'wss://*'] });
   await call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: dir });
+  return { dir, call, evaluate, until, navigate, key, point, clickAt, click, exceptions, requests };
+}
+
+test('private Chromium edits, runs and downloads a file-only shared buffer', { timeout: 30000 }, async t => {
+  const { dir, call, evaluate, until, navigate, key, click, exceptions, requests } = await openBrowser(t);
   const file = exportNote(dir, note);
   const input = 'document.querySelector("textarea.edwin-embed-surface")';
   await navigate(file);
@@ -193,5 +210,207 @@ test('private Chromium edits, runs and downloads a file-only shared buffer', { t
   assert.deepEqual(exceptions, []);
   assert.ok(requests.includes(pathToFileURL(file).href));
   assert.ok(requests.includes(pathToFileURL(downloaded).href));
+  assert.deepEqual(requests.filter(url => !url.startsWith('file:') && !url.startsWith('blob:')), []);
+});
+
+test('shared widgets edit their literals and draw live in private desktop and touch Chromium', { timeout: 30000 }, async t => {
+  const { dir, call, evaluate, until, navigate, key, point, click, exceptions, requests } = await openBrowser(t);
+  const sample = readFileSync(new URL('../docs/samples/shared-widgets.md', import.meta.url), 'utf8');
+  const file = exportNote(dir, sample, 'shared-widgets.md'), mobileFile = join(dir, 'mobile.html');
+  copyFileSync(file, mobileFile);
+  const shared = '#edwin-document', mounted = '#mounted-widgets';
+  const kinds = ['button', 'slider', 'toggle', 'pick'] as const;
+  const widget = (root: string, kind: typeof kinds[number]) => `${root} .edwin-embed-block pre button.ed-widget-${kind}`;
+  const surface = (root: string) => `document.querySelector(${JSON.stringify(root + ' textarea.edwin-embed-surface')})`;
+  const expectedText = (x: number, night = false, hue = 'orange') => sample
+    .replace('(slider 72', `(slider ${x}`)
+    .replace('(toggle #f)', `(toggle ${night ? '#t' : '#f'})`)
+    .replace('(pick "orange"', `(pick "${hue}"`);
+  const readScene = `(root) => {
+    const output = root.querySelector('.edwin-embed-block output');
+    const svg = output?.querySelector('svg');
+    if (!svg || output.hidden) return null;
+    const [sun, glint] = svg.querySelectorAll('circle');
+    const sky = svg.querySelector('rect');
+    if (!sun || !glint || !sky) return null;
+    const { left, right, width, height } = svg.getBoundingClientRect();
+    return { x: Number(sun.getAttribute('cx')), sky: sky.getAttribute('fill'), hue: sun.getAttribute('fill'),
+      left, right, width, height, viewBox: svg.getAttribute('viewBox'), glintLeft: glint.getBoundingClientRect().left };
+  }`;
+  interface Scene {
+    x: number; sky: string; hue: string; left: number; right: number;
+    width: number; height: number; viewBox: string; glintLeft: number;
+  }
+  const scene = (root: string): Promise<Scene | null> =>
+    evaluate(`(${readScene})(document.querySelector(${JSON.stringify(root)}))`);
+  const day = '#e2f4ff', night = '#18294c', orange = '#ffa500', red = '#ff0000';
+
+  async function assertDormant(root: string) {
+    assert.deepEqual(await evaluate(`[
+      ${surface(root)}.value,
+      document.querySelectorAll(${JSON.stringify(root + ' .edwin-embed-block')}).length,
+      document.querySelector(${JSON.stringify(root + ' .edwin-embed-block output')}).hidden,
+      document.querySelector(${JSON.stringify(root + ' output svg')}) === null,
+      document.querySelector(${JSON.stringify(widget(root, 'toggle'))}).getAttribute('aria-pressed'),
+      ${JSON.stringify(kinds.map(kind => widget(root, kind)))}.map(sel => document.querySelector(sel)?.tabIndex)
+    ]`), [sample, 1, true, true, 'false', [0, 0, 0, 0]]);
+  }
+  async function waitForScene(root: string, x: number, sky = day, hue = orange) {
+    const picture = await until(async () => {
+      const current = await scene(root);
+      if (current?.x === x && current.sky === sky && current.hue === hue) return current;
+    }, `drawing sun at ${x} in ${sky} and ${hue}`);
+    assert.ok(picture);
+    assert.equal(picture.viewBox, '0 0 240 78');
+    assert.ok(picture.width > 0 && picture.height > 0, 'inline SVG occupies visible space');
+    return picture;
+  }
+  async function assertAnimated(root: string) {
+    await evaluate(`document.querySelector(${JSON.stringify(root + ' output svg')}).scrollIntoView({block:'nearest'})`);
+    const first = await scene(root);
+    assert.ok(first);
+    await until(async () => {
+      const current = await scene(root);
+      return current && Math.abs(current.glintLeft - first.glintLeft) > 4;
+    }, 'animated glint moves more than four CSS pixels');
+  }
+  function touch(type: 'touchStart' | 'touchMove' | 'touchEnd', at?: { x: number; y: number }) {
+    return call('Input.dispatchTouchEvent', { type, touchPoints: at ? [{ ...at, id: 1 }] : [] });
+  }
+  async function tap(selector: string) {
+    await touch('touchStart', await point(selector));
+    await touch('touchEnd');
+  }
+  async function drag(ratio: number, useTouch = false) {
+    const selector = widget(shared, 'slider');
+    const start = await point(selector), end = await point(selector, ratio);
+    if (useTouch) {
+      await touch('touchStart', start);
+      await touch('touchMove', end);
+      await touch('touchEnd');
+    } else {
+      await call('Input.dispatchMouseEvent', { type: 'mousePressed', ...start, button: 'left', clickCount: 1 });
+      await call('Input.dispatchMouseEvent', { type: 'mouseMoved', ...end, buttons: 1 });
+      await call('Input.dispatchMouseEvent', { type: 'mouseReleased', ...end, button: 'left', clickCount: 1 });
+    }
+  }
+  async function capture(device: 'desktop' | 'mobile') {
+    const prefix = process.env.EDWIN_EMBED_SCREENSHOT_PREFIX;
+    if (!prefix) return;
+    await evaluate(`document.querySelector('#edwin-document .edwin-embed-block').scrollIntoView({block:'end'})`);
+    const { data } = await call('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    writeFileSync(`${prefix}-${device}.png`, Buffer.from(data, 'base64'));
+  }
+
+  await navigate(file);
+  await delay(300); // No boot-time evaluation, even after the live-edit debounce window.
+  await assertDormant(shared);
+  await click(widget(shared, 'button'));
+  await waitForScene(shared, 72);
+  await assertAnimated(shared);
+  await drag(0.75);
+  assert.equal(await evaluate(`${surface(shared)}.value`), expectedText(168));
+  await waitForScene(shared, 168);
+  await drag(0.125);
+  assert.equal(await evaluate(`${surface(shared)}.value`), expectedText(48));
+  await waitForScene(shared, 48);
+
+  // Track only the drawing state set by the Scheme literals, not every animation tick.
+  await evaluate(`(() => {
+    const root = document.querySelector(${JSON.stringify(shared)});
+    root.querySelector('.edwin-embed-block').scrollIntoView({block:'start'});
+    const scene = ${readScene};
+    const probe = globalThis.testLiveProbe = { states: [], releases: [] };
+    const record = () => {
+      const s = scene(root);
+      if (!s) return;
+      const key = [s.x, s.sky, s.hue].join('|');
+      if (key !== probe.states.at(-1)?.key) probe.states.push({ key, at: performance.now() });
+    };
+    new MutationObserver(record).observe(root, { subtree: true, childList: true, attributes: true });
+    root.addEventListener('pointerup', event => {
+      if (event.target.closest('button.ed-widget-toggle, button.ed-widget-pick')) probe.releases.push(performance.now());
+    }, true);
+    record();
+  })()`);
+  await click(widget(shared, 'toggle'));
+  await click(widget(shared, 'pick'));
+  assert.equal(await evaluate(`${surface(shared)}.value`), expectedText(48, true, 'red'));
+  assert.equal(await evaluate(`document.querySelector(${JSON.stringify(widget(shared, 'toggle'))}).getAttribute('aria-pressed')`), 'true');
+  await waitForScene(shared, 48, night, red);
+  const { states, releases } = await evaluate('testLiveProbe');
+  assert.deepEqual(states.map(({ key }: { key: string }) => key), [`48|${day}|${orange}`, `48|${night}|${red}`]);
+  assert.equal(releases.length, 2);
+  assert.ok(states[1].at - releases[1] >= 150, 'the coalesced drawing is not published immediately after the last edit');
+  await capture('desktop');
+
+  // A fresh file navigation discards the desktop page and its animation timers.
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 740, deviceScaleFactor: 1, mobile: true });
+  await call('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+  await navigate(mobileFile);
+  await assertDormant(shared);
+  assert.deepEqual(await evaluate('[innerWidth, innerHeight, matchMedia("(pointer: coarse)").matches, navigator.maxTouchPoints]'),
+    [360, 740, true, 1]);
+  for (const kind of kinds) {
+    const [width, height] = await evaluate(`(() => {
+      const { width, height } = document.querySelector(${JSON.stringify(widget(shared, kind))}).getBoundingClientRect();
+      return [width, height];
+    })()`);
+    assert.ok(width >= 44 && height >= 44, `${kind} touch target is ${width}×${height} CSS pixels`);
+  }
+  await tap(widget(shared, 'button'));
+  await waitForScene(shared, 72);
+  await assertAnimated(shared);
+  await drag(0.625, true);
+  assert.equal(await evaluate(`${surface(shared)}.value`), expectedText(144));
+  await waitForScene(shared, 144);
+  await tap(widget(shared, 'toggle'));
+  assert.equal(await evaluate(`${surface(shared)}.value`), expectedText(144, true));
+  await waitForScene(shared, 144, night);
+  await tap(widget(shared, 'pick'));
+  assert.equal(await evaluate(`${surface(shared)}.value`), expectedText(144, true, 'red'));
+  const mobilePicture = await waitForScene(shared, 144, night, red);
+  assert.ok(mobilePicture.left >= 0 && mobilePicture.right <= 360, 'drawing fits the phone viewport');
+  assert.deepEqual(await evaluate(`(() => {
+    const pre = document.querySelector('.edwin-embed-block pre');
+    return [document.documentElement.scrollWidth, scrollX, pre.scrollWidth <= pre.clientWidth];
+  })()`), [360, 0, true]);
+  await capture('mobile');
+  await evaluate('scrollTo(0, 0)');
+  assert.ok(await evaluate('document.querySelector("output svg").getBoundingClientRect().top >= innerHeight'));
+  await delay(150); // Let the intersection observer stop an in-flight frame.
+  await evaluate('globalThis.offscreenFrame = document.querySelector("output svg")');
+  await delay(220);
+  assert.ok(await evaluate('offscreenFrame === document.querySelector("output svg")'), 'a scrolled-out drawing stops animating');
+  await assertAnimated(shared);
+
+  await call('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await call('Emulation.clearDeviceMetricsOverride');
+  await navigate(file);
+  await evaluate(`(() => {
+    const root = document.body.appendChild(document.createElement('div'));
+    root.id = 'mounted-widgets';
+    globalThis.testMounted = Edwin.mount(root, { text: ${JSON.stringify(sample)}, mode:'markdown' });
+  })()`);
+  await assertDormant(mounted);
+  assert.equal(await evaluate('testMounted.getText()'), sample);
+  await click(`${mounted} .edwin-embed-block h2 button`);
+  await waitForScene(mounted, 72);
+  const mountedToggle = `document.querySelector(${JSON.stringify(widget(mounted, 'toggle'))})`;
+  assert.equal(await evaluate(`(${mountedToggle}.focus(), document.activeElement === ${mountedToggle})`), true);
+  await key(' ', 'Space', 32);
+  assert.equal(await evaluate('testMounted.getText()'), expectedText(72, true));
+  assert.equal(await evaluate(`${surface(shared)}.value`), sample, 'the host embed is unaffected');
+  await waitForScene(mounted, 72, night);
+  await evaluate(`${surface(mounted)}.focus()`);
+  await key('z', 'KeyZ', 90, 2);
+  assert.equal(await evaluate('testMounted.getText()'), sample, 'native undo restores the widget literal');
+  await delay(300);
+  assert.equal(await scene(mounted), null, 'undo clears the old drawing without rerunning the block');
+  await evaluate('testMounted.destroy()');
+  assert.ok(!(await evaluate(`document.querySelector('${mounted} .edwin-embed')`)));
+
+  assert.deepEqual(exceptions, []);
+  assert.ok(requests.includes(pathToFileURL(file).href) && requests.includes(pathToFileURL(mobileFile).href));
   assert.deepEqual(requests.filter(url => !url.startsWith('file:') && !url.startsWith('blob:')), []);
 });
