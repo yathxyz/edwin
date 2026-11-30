@@ -27,6 +27,8 @@ mod standalone_anchors;
 mod standalone_board;
 #[path = "standalone_history/mod.rs"]
 mod standalone_history;
+#[path = "standalone_image/mod.rs"]
+mod standalone_image;
 #[path = "standalone_merge/mod.rs"]
 mod standalone_merge;
 #[path = "standalone_projector/mod.rs"]
@@ -1163,12 +1165,12 @@ fn attached_frame_has_no_edwind_only_editor_commands() {
             .collect()
     }
     // Allow only controls about the attachment itself, not features with a missing local backend.
-    const ATTACHMENT_ONLY: &[&str] = &["list-clients", "image-restart"];
+    const ATTACHMENT_ONLY: &[&str] = &["list-clients"];
     const STANDALONE_NOTES: &[&str] = &["notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild"];
     let d = workdir("commands-standalone");
     let standalone = catalog(&mut Pty::spawn(&d, &[], &[]), &d);
     assert!(standalone.contains("find-file") && standalone.contains("ai-agent"));
-    for name in ["markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes", "recover-unsaved-edits"]
+    for name in ["markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes", "recover-unsaved-edits", "image-restart"]
         .into_iter()
         .chain(STANDALONE_NOTES.iter().copied())
     {

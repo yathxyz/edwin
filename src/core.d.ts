@@ -1973,6 +1973,7 @@ interface EdSchemeDevelopment {
   send?: (req: Pick<EdSchemeRequest, 'text' | 'buf' | 'start'>) => void;
   remoteEvaluate?: (req: EdSchemeRequest) => boolean;
   remoteInterrupt?: () => boolean;
+  recordDefinitions?: (forms: SchemeValue[]) => void;
   highlight(loc: EdSchemeLocation | null): void;
   visitDefinition(loc: EdSchemeLocation): Promise<boolean>;
 }
@@ -2991,7 +2992,7 @@ interface EdNatives extends EdNativeFileDecoder {
   ttySize(): [cols: number, rows: number];
   /* stop until SIGCONT */
   suspend(): void;
-  exit(code: number): void;
+  exit(code: number, restart?: boolean): void;
   sockOpen(path: string): number;
   sockSend(id: number, s: string): void;
   /* why remote socket id closed (ssh's last line), or null */

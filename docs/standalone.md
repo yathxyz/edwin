@@ -43,7 +43,15 @@ credentialed redirects to another origin. Plain HTTP is limited to loopback.
 and groups chat, GPTel and infill usage by model, caller and backend.
 `model-requests` shows current requests.
 
-The native PTY command-catalog test compares standalone Edwin with real frames attached to edwind, both unconfigured and with a steered fake hub. An attached-only `M-x` name fails the test unless it is `list-clients` or `image-restart`. Catalog parity does not assert backend parity: the hub menus have the same command definitions, but local hub operations still lack a backend. Browser/embed capability policies are separate.
+Standalone has its own Scheme image journal and checkpoints under
+`$XDG_STATE_HOME/edwin/scheme-image`. Definitions evaluated interactively
+replay after `init.scm`. `image-log`, `image-problems`, `image-compact`,
+`image-reset`, `image-save-to-init`, `image-revert-entry`, `image-checkpoint`,
+`image-generations`, `image-rollback` and `image-restart` manage that image.
+Rollback and restart relaunch Edwin after you save or discard any modified
+buffers. Set `EDWIN_IMAGE_SAFE=1` to skip init and replay for recovery.
+
+The native PTY command-catalog test compares standalone Edwin with real frames attached to edwind, both unconfigured and with a steered fake hub. An attached-only `M-x` name fails the test unless it is `list-clients`. Catalog parity does not assert backend parity: the hub menus have the same command definitions, but local hub operations still lack a backend. Browser/embed capability policies are separate.
 
 ## Brain
 
@@ -74,8 +82,7 @@ and an empty or unavailable notes directory does not trigger deletions.
 | Agent hub (`agentHub`), `agent-sessions`, `agent-session-*`, and `agent-prompt-*` | The server owns hub credentials, session inventory/epochs, waiting and exited grouping, reported and ACP transcript views (folds, navigation, diffs, same-host locations, recall), and steering (start/cancel/remove/revive, mode/config, permission and elicitation). It also owns durable draft compose/open/preview/abandon, templates, file/buffer/region attachments, multi-target delivery and delivery receipts. Extract a hub client with local transcript publication, scoped file authority, and single-owner draft storage. `ai-agent` runs a local scoped tool turn, not a mesh session. |
 | Reviewed external ACP, `ai-agent-client`, `ai-program`, `ai-chat-use-external`, `ai-chat-export-to-agent` | The desktop already launches the process for an attached frame; edwind owns the protocol turn and reviews. Share the ACP driver with the local AI owner and extract the pinned launch/pipe adapter. Keep literal argv and stdin approval, cancellation, process/frame ownership, and typed-only export. |
 | Legacy Markdown pi and saved pi import | `pi` opens a note locally. `pi-send`, `pi-steer`, `pi-abort`, `pi-model`, `pi-forget`, non-GPTel Markdown send/abort bindings, saved-session lookup, and `define-pi-tool` dispatch lack the old `%pi-*` runtime. Reuse the local AI owner for note turns and add saved history and steering; replace image-specific pi tools separately. `ai-chat-import-pi` still reads only in the attached image that owns the log. Share the text-only parser and add a bounded, regular-file, identity-checked local reader; don't migrate raw tool data or promote imported text to typed provenance. |
-| Scheme image management | `image-log`, `image-problems`, `image-compact`, `image-reset`, `image-save-to-init`, `image-revert-entry`, `image-checkpoint`, `image-generations` and `image-rollback` operate on the served image log. A local journal/replay and checkpoint store would let these manage one editor image. Until then use `init.scm` and version control. `declare-definitional`, `defvar-shared`, `on-server`/`on-frames` replication and fan-out naturally apply to served runtimes. |
-| Shared-state Scheme scheduling and introspection | Worker futures, local timers, the debugger and inspector work locally. `make-thread`/join/kill and the daemon thread roster, shared-state mutexes/mailboxes/timeouts/idle timers, full restart and debugger-session selection, daemon primitive registry and daemon heap statistics rely on its scheduler or image. Port reusable scheduler and instrumentation to the local owner rather than duplicating the worker pool. |
+| Shared-state Scheme scheduling and introspection | Worker futures, local timers, the debugger and inspector work locally. `make-thread`/join/kill and the thread roster, shared-state mutexes/mailboxes/timeouts/idle timers, debugger-session selection, the primitive registry and heap statistics still need the same scheduler and instrumentation in the local owner. |
 
 ## What attaching adds
 
@@ -83,6 +90,9 @@ Frames attached to the same owner can share live buffers, buffer-local state, ed
 sequencing and presence. Local layouts work without an attachment. A layout that
 references a live shared buffer can reopen that reference on its original owner;
 opening its filename instead could show older disk text.
+`defvar-shared`, `on-server` and `on-frames` can replicate values and definitions
+across attached runtimes. In standalone Edwin those forms work in one image,
+with no remote frames to update.
 
 ## Actual server controls and protocols
 

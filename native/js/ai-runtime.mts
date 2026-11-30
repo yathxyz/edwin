@@ -16,6 +16,7 @@ import { merge3 } from '../../src/disk-merge.mts';
 import { installStandaloneAnchors } from './anchors-runtime.mts';
 import { installStandaloneBoard } from './board-runtime.mts';
 import { installStandaloneHistory } from './history-runtime.mts';
+import { installStandaloneImage } from './image-runtime.mts';
 import { installStandaloneNotes } from './notes-runtime.mts';
 import { standaloneUsageStorage } from './model-usage-storage.mts';
 import { installStandaloneProcesses } from './process-runtime.mts';
@@ -243,9 +244,9 @@ function install() {
       return { ...connection, tags: tags as string[], timeout: Math.max(1, Math.round(seconds * 1000)) };
     }, open),
   };
-  if (config.configDir && H.env('EDWIND_CONFIG')) {
-    const dir = H.resolve(config.configDir);
-    Ed.host.userConfig = name => /^[a-zA-Z0-9_.-]+\.scm$/.test(name) ? Ed.host.readFile?.(H.join(dir, name)) ?? null : null;
+  const configDir = config.configDir && H.env('EDWIND_CONFIG') ? H.resolve(config.configDir) : H.CONFIG_DIR;
+  if (configDir !== H.CONFIG_DIR) {
+    Ed.host.userConfig = name => /^[a-zA-Z0-9_.-]+\.scm$/.test(name) ? Ed.host.readFile?.(H.join(configDir, name)) ?? null : null;
   }
   const readCredential = (name: string) => {
     if (!credentialDir || !/^[a-z0-9-]{1,32}$/.test(name)) return null;
@@ -515,7 +516,7 @@ function install() {
       return spawn(() => S.applyG(proc, args), { client, name: L.cmdName(proc), buffer: E.current }, true, typed).done;
     },
   };
-  return configError;
+  return configDir;
 }
 
 // Use the same legacy source policy and provider as ai-request; the Scheme wrapper owns UI callbacks and markers.
@@ -589,4 +590,4 @@ function installGptel(owner: AiOwner, models: AiModels, boundary: ReturnType<typ
   };
 }
 
-Object.assign(globalThis, { EdNativeAi: { install } });
+Object.assign(globalThis, { EdNativeAi: { install, installImage: installStandaloneImage } });

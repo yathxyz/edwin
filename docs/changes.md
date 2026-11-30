@@ -20,6 +20,8 @@
   journal endpoints, plus note append and fill.
 - Standalone Scheme supports origin-pinned `http-request` and credential
   inspection. Model usage persists across launches, and running requests are inspectable.
+- Standalone Scheme definitions are journaled and replayed; image commands can
+  checkpoint, roll back, relaunch Edwin or save the local image to `init.scm`.
 - `SPC o` and `M-x brain-task-add` use the local `brain` CLI in standalone
   Edwin. No daemon is needed for capture, agenda, open tasks or Brain search.
 - A visible standalone Brain agenda follows external changes. Open tasks page

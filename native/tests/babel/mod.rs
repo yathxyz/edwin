@@ -127,16 +127,6 @@ fixture-counter
 }
 
 #[test]
-fn standalone_daemon_image_command_explains_its_gate() {
-    let d = workdir("standalone-daemon-image-gate");
-    let mut t = Pty::spawn(&d, &[], &[]);
-    t.ready().resize(128, 28);
-    t.keys_until("\x1bximage-restart\r", b"daemon lifecycle belong to edwind");
-    t.keys(":q\r");
-    assert_eq!(t.exit(), 0);
-}
-
-#[test]
 #[cfg(target_os = "linux")]
 fn standalone_babel_run_cancels_a_waiting_shell_block_without_storing_a_result() {
     let d = workdir("standalone-babel-quit");

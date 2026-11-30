@@ -1629,7 +1629,8 @@ fn suspend(
 fn exit(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let code = args.get(0).int32_value(scope).unwrap_or(0);
     sys::flush_out();
-    EXIT.with(|e| e.set(Some(code & 255)));
+    let restart = args.get(1).is_true();
+    EXIT.with(|e| e.set(Some(if restart { 256 + (code & 1) } else { code & 255 })));
 }
 fn sock_open(
     scope: &mut v8::HandleScope,

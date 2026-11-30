@@ -299,7 +299,7 @@ function leaveTerminal() {
   out(enc!.leave());
   terminalActive = false;  // The command loop can still redisplay before the native loop returns.
 }
-function finish(code: number, why?: string) {
+function finish(code: number, why?: string, restart = false) {
   if (exiting) return;
   exiting = true;
   const commits = Ed.jobs.list().filter(job => job.committing);
@@ -313,10 +313,10 @@ function finish(code: number, why?: string) {
   if (why && windows) N.eprint(why + '\n');
   void Ed.jobs.shutdown(0);
   EdPool.shutdown();
-  N.exit(code);
+  N.exit(code, restart);
 }
 /* End the program: storage flushed, the terminal given back, then exit with CODE. */
-async function quit(code: number) {
+async function quit(code: number, restart = false) {
   if (quitting) return;
   quitting = true;
   const saving = attached ? [...Ed.sync.buffers.values()].filter(b => b.saving) : [];
@@ -335,9 +335,15 @@ async function quit(code: number) {
   await jobsStopped;
   globalThis.EdNativeRecovery?.close();
   try { host.suspend!(); } catch (e) { console.error(e); }
-  finish(code, attached?.unconfirmed ? `${NAME}: edwind had not confirmed ${attached.unconfirmed} edit(s) when ${NAME} quit` : undefined);
+  finish(code, attached?.unconfirmed ? `${NAME}: edwind had not confirmed ${attached.unconfirmed} edit(s) when ${NAME} quit` : undefined, restart);
 }
 Ed.hooks.killEmacs = code => { quit(code); };
+function restartImage(check?: true) {
+  const dirty = E.buffers.find(b => b.modified && !b.readOnly);
+  if (dirty) return L.signal('user-error', `Save or discard changes in ${dirty.name} before restarting Edwin`);
+  if (Ed.jobs.list().some(job => job.committing)) return L.signal('user-error', 'Wait for pending writes before restarting Edwin');
+  if (!check) void quit(gui ? 1 : 0, true);
+}
 Ed.hooks.suspendFrame = () => {
   if (exiting) return;
   if (!gui && windows) { Ed.message('Shell suspend is not supported on Windows'); return; }
@@ -529,9 +535,12 @@ async function start() {
   } else {
     screen?.bindScaleKeys();
     (N as typeof N & { loadAi(): void }).loadAi();
-    (globalThis as typeof globalThis & { EdNativeAi: { install(): void } }).EdNativeAi.install();
+    const nativeAi = (globalThis as typeof globalThis & { EdNativeAi: {
+      install(): string; installImage(configDir: string, init: () => void, restart: (check?: true) => void): void;
+    } }).EdNativeAi;
+    const configDir = nativeAi.install();
     N.load('native/recovery');
-    Ed.loadUserInit();
+    nativeAi.installImage(configDir, () => Ed.loadUserInit(), restartImage);
   }
   screen?.restoreFont(host);
   trace('booted');
@@ -540,7 +549,7 @@ async function start() {
   if (opts.funcall !== null && !Ed.isCommand(L.intern(opts.funcall))) {
     finish(1, `${NAME}: ${opts.funcall} is not a command in this runtime; start the editor and use M-x to list its commands`); return;
   }
-  const bootMessage = edwind ? E.echo : '';
+  const bootMessage = E.echo;
   let first: EdBuffer | null = null;
   if (stdin) {
     const b = Ed.getBufferCreate('*stdin*'); b.text = stdin.text; b.pt = 0; b.modified = false; Ed.setWindowBuffer(b); first = b;
@@ -597,7 +606,7 @@ async function start() {
   if (stdin?.invalidUtf8) Ed.message('Standard input contained invalid UTF-8; replaced malformed bytes');
   if (failed.length) Ed.message(failed.join('; '));
   else if (first?.file) Ed.message(Ed.fileNotice(first) ?? (fresh.has(first) ? `"${Ed.fileLabel(first.file)}" [New]` : lineMessage(first)));
-  // The served boot logged this before the frame had its own echo area.
+  // The image owner logged this before the frame had its own echo area.
   else if (bootMessage && !view.echo) view.echo = bootMessage;
   const noFiles = !opts.files.length && !opts.stdin;
   const restored = await Ed.layouts.start(attached?.socket, noFiles);

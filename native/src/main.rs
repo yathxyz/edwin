@@ -68,7 +68,45 @@ fn main() {
         .expect("start the V8 thread")
         .join()
         .unwrap_or(70);
+    let code = if code == 256 || code == 257 { restart_image(code) } else { code };
     std::process::exit(code);
+}
+
+/// Restart standalone Edwin after restoring the old terminal and dropping the old V8 isolate.
+fn restart_image(code: i32) -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("edwin: cannot restart its Scheme image: {e}");
+            return 70;
+        }
+    };
+    let mut command = std::process::Command::new(exe);
+    command.arg(if code == 257 { "--gui" } else { "--no-window" });
+    #[cfg(unix)]
+    let error = {
+        use std::os::unix::process::CommandExt;
+        command.exec()
+    };
+    #[cfg(windows)]
+    let error = {
+        const CHILD: &str = "EDWIN_IMAGE_RESTART_CHILD";
+        // The first process holds the console's foreground command until the editor exits.
+        // Children requesting another restart return to that same parent rather than nesting.
+        if std::env::var_os(CHILD).is_some() {
+            return code;
+        }
+        command.env(CHILD, "1");
+        loop {
+            match command.status() {
+                Ok(status) if status.code() == Some(code) => {}
+                Ok(status) => return status.code().unwrap_or(1),
+                Err(e) => break e,
+            }
+        }
+    };
+    eprintln!("edwin: cannot restart its Scheme image: {error}");
+    70
 }
 
 /// Whether the program runs as edwinclient: its name, as the package's link bin/edwinclient to edwin gives it.
