@@ -5,6 +5,10 @@
    edwinclient, whose boot is edwind's, Ed.bootServed) main.ts loads this file itself.
 
    EdBootAttach set: load the core without booting it. */
+interface EdNatives {
+  shippedSource(name: string): string | null;
+}
+
 (function () {
 'use strict';
 const N = globalThis.__n;
@@ -32,6 +36,39 @@ Ed.hooks.beforeUserInit = () => L.evalText(`(begin
 if (!globalThis.EdBootAttach) {
   Ed.boot({ deferUserInit: true });
   for (const f of LATE) N.load(f);
+  /* Attached frames boot separately, and must not expose a local file write to edwind's Scheme. */
+  const files = host.files!;
+  let bundle: string | undefined;
+  L.CMD('export-shared-html', '', '&optional FILENAME',
+    'Export the current buffer as a self-contained Edwin HTML editor. Prompt for FILENAME if omitted.',
+    async ([given]: SchemeValue[]) => {
+      const b = Ed.E.current;
+      const prompt = 'Export shared HTML to: ';
+      const name = given === undefined
+        ? await (Ed.hooks.readFileName?.(prompt, files.cwd) ?? Ed.readMini(prompt))
+        : given;
+      if (typeof name !== 'string') return L.signal('wrong-type-argument', 'expected a file name string', name);
+      if (!name || Ed.hooks.remoteFiles?.isPath(name)) return L.signal('user-error', 'Give a local file name');
+      const path = files.resolve(name), label = files.label(path);
+      if (files.tree!.entry(path) && !await Ed.yesOrNo(`Overwrite ${label}?`)) {
+        Ed.message('HTML not exported');
+        return false;
+      }
+      if (bundle === undefined) {
+        N.load('shared-html');
+        bundle = EdSharedHtml.makeBundle(
+          name => N.shippedSource(name) ?? L.signal('error', `No embedded JavaScript source ${name}`),
+          name => N.shippedConfig(name) ?? L.signal('error', `No embedded Scheme source ${name}`));
+      }
+      const modes = Ed.modeChain(b.mode);
+      const mode = modes.includes('markdown-mode') ? 'markdown'
+        : modes.includes('scheme-mode') || modes.includes('scheme-interaction-mode') ? 'scheme' : 'text';
+      const html = EdSharedHtml.serialize(bundle, { text: b.text, mode, keys: 'plain' });
+      try { files.write(path, html); }
+      catch (e) { return L.signal('file-error', `Cannot write ${path}: ${e?.message || e}`); }
+      Ed.message(`Wrote ${label}`);
+      return false;
+    });
 }
 globalThis.EdBooted = globalThis.EdBootAttach ? 'loaded' : 'booted';
 globalThis.EdNativeFiles = FILES;

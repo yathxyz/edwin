@@ -417,6 +417,7 @@ interface SchemeApi {
   readAll(src: string, file?: string | null): SchemeValue[];
   reader(src: string, opts?: string | { file?: string | null } | null): SchemeReader;
   write(x: SchemeValue, display?: boolean): string;
+  writePreview(x: SchemeValue, limit?: number): string;
   display(x: SchemeValue): string;
   writeString(s: string): string;
   eqv(a: SchemeValue, b: SchemeValue): boolean;
@@ -3122,6 +3123,22 @@ interface EdClaudeRuntime {
    editor-core editor-prims evil-core pool complete extras stack ai evil-ex org markdown dired brain proc vc ot sync display,
    after host-browser.ts or the Node or native host). Module objects are typed as present: the readers that
    may run before them check globalThis.X first. */
+
+type EdwinEmbedMode = 'markdown' | 'text' | 'scheme';
+type EdwinEmbedKeys = 'plain' | 'evil' | 'emacs';
+interface EdwinEmbedOptions { text: string; mode: EdwinEmbedMode; keys: EdwinEmbedKeys }
+interface EdwinEmbedBuffer { getText(): string; destroy(): void }
+declare var Edwin: {
+  mount(element: HTMLElement, options?: Partial<EdwinEmbedOptions>): EdwinEmbedBuffer;
+};
+declare var EdSharedHtml: {
+  makeBundle(js: (basename: string) => string, scm: (filename: string) => string): string;
+  serialize(bundle: string, options: EdwinEmbedOptions): string;
+};
+/* Supplied by the embed bundle wrapper, not by the page. */
+declare function createEmbedScheme(mode?: 'gen'): typeof globalThis;
+declare function loadEmbedCore(globals: typeof globalThis, modal: boolean): void;
+declare const embedSources: Readonly<Record<string, string>>;
 
 /* scheme.ts: the Scheme object; SCHEME_MODE ('gen') and SCHEME_SHADOW_STACK (false) are read at load */
 declare var Scheme: SchemeApi;

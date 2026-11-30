@@ -189,6 +189,19 @@ fn load(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v
     }
 }
 
+fn shipped_source(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let name = arg_str(scope, &args, 0);
+    if let Some(text) = sources::js(&name) {
+        ret_str(scope, &mut rv, text);
+    } else {
+        rv.set(v8::null(scope).into());
+    }
+}
+
 fn shipped_config(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -2252,7 +2265,8 @@ fn ssh_commit_authorize(
 macro_rules! natives {
     ($m:ident) => {
         $m!(
-            "load" load, "shippedConfig" shipped_config, "args" args, "print" print,
+            "load" load, "shippedSource" shipped_source, "shippedConfig" shipped_config,
+            "args" args, "print" print,
             "eprint" eprint, "env" env, "cwd" cwd, "now" now,
             "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat,
             "fileStamp" file_stamp, "sameFile" same_file, "realpath" realpath, "readDir" read_dir,
