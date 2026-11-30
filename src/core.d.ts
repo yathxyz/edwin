@@ -2982,6 +2982,7 @@ interface EdNatives extends EdNativeFileDecoder {
      into its output. procWrite queues text for its input (false once that is closed); procKill signals its
      process group (false when it is not running) */
   procSpawn?(argv: string[], opts?: EdProcSpawnOptions): number;
+  procPid?(id: number): number | null;
   procWrite?(id: number, text: string): boolean;
   procCloseStdin?(id: number): void;
   procKill?(id: number, signal?: EdProcSignal): boolean;
@@ -3019,12 +3020,14 @@ interface EdProcSpawnOptions {
   lossy?: boolean;
   rawStdout?: boolean;   // one code unit per output byte; stderr is still text
   merge?: boolean;
+  pty?: [cols: number, rows: number];
 }
 /* How a child ended: after all of its output. code is null when a signal ended it; error says why Edwin
    stopped it (output that is not UTF-8). */
 interface EdProcExit {
   code: number | null;
   signal: string | null;
+  signalNumber?: number;
   timedOut: boolean;
   truncated: boolean;
   stdoutComplete?: boolean;

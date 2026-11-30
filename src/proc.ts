@@ -326,67 +326,6 @@ function openUrl(target: string, opts: { confirmed?: boolean } = {}): string | n
   if (globalThis.EdCursors?.replaying()) return 'Nothing opens during multiple-cursor replay';
   return Ed.host.openUrl(target, opts.confirmed === true);
 }
-/* Scheme's one-shot process helpers can use native pipes. The shared daemon process registry is
-   a different interface: its process objects represent hub PTYs, never these local children. */
-if (Ed.host.kind === 'native' && !globalThis.EdBootAttach) {
-  const S = L.S, who = 'call-process';
-  L.D<SchemeProcedure>('%local-call-process', 'command &rest :shell :cwd :env :timeout', 'Run a shell command on the desktop, with stdout and stderr collected together.', () =>
-    signal('cannot-block', 'call-process: use a command or the Scheme REPL')).gen = function* ([command, ...rest]) {
-    const input = S.str(command, who), opts = new Map<string, SchemeValue>();
-    for (let i = 0; i < rest.length; i += 2) {
-      const key = S.sym(rest[i], who).name;
-      if (i + 1 >= rest.length) signal('wrong-number-of-arguments', `${who}: ${key} needs a value`);
-      if (key === ':size') signal('user-error', `${who}: :size needs a hub PTY; start edwind with \`edwin --daemon\`, configure hubSocket, then use edwinclient`);
-      if (![':shell', ':cwd', ':env', ':timeout'].includes(key)) signal('user-error', `${who}: unknown option ${key}`);
-      opts.set(key, rest[i + 1]);
-    }
-    const option = (key: string) => opts.get(key), shell = option(':shell'), cwd = option(':cwd'), timeout = option(':timeout');
-    const program = L.absent(shell) ? 'sh' : S.str(shell, who);
-    const dir = L.absent(cwd) ? Ed.compile?.directory(Ed.E.current) : S.str(cwd, who);
-    if (dir && Ed.hooks.remoteFiles?.isPath(dir)) signal('process-error', 'Local processes cannot run in an SSH directory');
-    const limit = L.absent(timeout) ? undefined : S.num(timeout, who) * 1000;
-    if (limit !== undefined && (!Number.isFinite(limit) || limit < 0)) signal('range-error', `${who}: timeout must be finite and non-negative`);
-    const env: Env = { TERM: 'dumb' }, given = option(':env');
-    const put = (k: SchemeValue, v: SchemeValue) => { env[k instanceof S.Sym ? k.name : String(k)] = String(v); };
-    if (given instanceof Map) for (const [k, v] of given) put(k, v);
-    else if (!L.absent(given)) for (const pair of S.arr(given)) {
-      if (pair instanceof S.Pair) put(pair.car, pair.cdr);
-      else if (typeof pair === 'string' && pair.includes('=')) { const i = pair.indexOf('='); put(pair.slice(0, i), pair.slice(i + 1)); }
-      else signal('wrong-type-argument', `${who}: :env needs an alist or strings of the form NAME=value`);
-    }
-    // A synchronous Scheme evaluation must not launch a child just before its wait is refused.
-    allowed();
-    yield new S.Block(Promise.resolve(), 'a local process');
-    const out: string[] = [];
-    const p = spawn([program, '-c', input], { cwd: dir ? Ed.host.files?.resolve(dir) : undefined, env, timeout: limit,
-      merge: true, lossy: true, maxBytes: RUN_MAX_BYTES, onOut: chunk => { out.push(chunk); } });
-    let complete = false;
-    try {
-      p.closeStdin();
-      const exit = (yield new S.Block(p.exit, 'a local process')) as EdProcExit;
-      complete = true;
-      if (exit.timedOut) signal('process-error', `${who}: command timed out`);
-      if (exit.error || exit.truncated || exit.stdoutComplete === false || exit.code === null)
-        signal('process-error', `${who}: ${exit.error || (exit.truncated ? 'command output exceeded 16 MiB' : exit.signal ? `command killed by ${exit.signal}` : 'incomplete command output')}`);
-      const text = out.join('').replace(/\x1b\[[0-?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1bP[^\x1b]*(?:\x1b\\)?|\x1b[ -\/]*[0-~]?|[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/g, '')
-        .replace(/\r\n/g, '\n').replace(/\r/g, '');
-      return S.cons(exit.code, text);
-    } finally {
-      if (!complete) p.kill('KILL');
-    }
-  };
-  for (const name of [
-    'make-process', 'process-list', 'get-process', 'get-buffer-process', '%process-list-refresh', '%process-summary',
-    'process?', 'processp', 'process-name', 'process-id', 'process-sid', 'process-command', 'process-shell', 'process-cwd',
-    'process-buffer', 'set-process-buffer', 'process-mark', 'process-filter', 'set-process-filter', 'process-sentinel',
-    'set-process-sentinel', 'process-status', 'process-exit-status', 'process-live-p', 'process-live?', 'process-type',
-    'process-get', 'process-put', 'process-plist', 'process-query-on-exit-flag', 'set-process-query-on-exit-flag',
-    'process-send-string', 'process-send-eof', 'interrupt-process', 'kill-process', 'delete-process', 'accept-process-output', 'process-wait',
-  ]) L.D(name, '&rest args', 'Operate on the edwind hub PTY registry.', () =>
-    signal('server-only', name === '%process-list-refresh' ? 'list-processes' : name,
-      'the shared process registry belongs to edwind. Start it with `edwin --daemon`, configure hubSocket for PTY sessions, then attach with `edwinclient`. For local one-shot commands use call-process or M-!'));
-}
-
 
 Ed.proc = { available: () => refusal() === null, refusal, replaying: () => replays > 0, spawn, run, envFor,
   projectTrusted, requestProjectTrust, toolFor, replay };

@@ -105,11 +105,10 @@ fixture-counter
 }
 
 #[test]
-fn standalone_daemon_process_and_image_commands_explain_their_gate() {
-    let d = workdir("standalone-daemon-gates");
+fn standalone_daemon_image_command_explains_its_gate() {
+    let d = workdir("standalone-daemon-image-gate");
     let mut t = Pty::spawn(&d, &[], &[]);
     t.ready().resize(128, 28);
-    t.keys_until("\x1bxlist-processes\r", b"shared process registry belongs to edwind");
     t.keys_until("\x1bximage-restart\r", b"daemon lifecycle belong to edwind");
     t.keys(":q\r");
     assert_eq!(t.exit(), 0);

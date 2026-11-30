@@ -9,6 +9,7 @@ import { Aborted, jsonToScheme } from '../../server/scheme-values.mts';
 import type { WireMessage } from '../../server/proto.mts';
 import type { SchemeGen } from '../../server/threads.mts';
 import { installStandaloneNotes } from './notes-runtime.mts';
+import { installStandaloneProcesses } from './process-runtime.mts';
 
 type NativeUrl = { url: string; protocol: string; hostname: string; port: string; origin: string; pathname: string; search: string };
 type HttpEvent = { status?: number; headers?: Record<string, string>; chunk?: Uint8Array; done?: boolean; error?: boolean };
@@ -281,6 +282,11 @@ function install() {
     })();
     return thread;
   }
+
+  installStandaloneProcesses({
+    get current() { return current; },
+    spawn: (body, opts) => spawn(body, opts),
+  });
 
   const owner: AiOwner = {
     Ed, L, log, sha256: N.aiSha256, randomUUID: () => crypto.randomUUID(),

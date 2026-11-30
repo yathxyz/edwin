@@ -1154,7 +1154,7 @@ fn attached_frame_has_no_edwind_only_editor_commands() {
     let d = workdir("commands-standalone");
     let standalone = catalog(&mut Pty::spawn(&d, &[], &[]), &d);
     assert!(standalone.contains("find-file") && standalone.contains("ai-agent"));
-    for name in ["markdown-unlinked-mentions", "wiki-capf", "wiki-follow"]
+    for name in ["markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes"]
         .into_iter()
         .chain(STANDALONE_NOTES.iter().copied())
     {
@@ -1176,6 +1176,101 @@ fn attached_frame_has_no_edwind_only_editor_commands() {
             .collect();
         assert!(missing.is_empty(), "hub enabled {hub_enabled}: attached-only editor commands: {missing:?}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_processes_use_native_ptys_and_report_their_lifecycle() {
+    #[track_caller]
+    fn eval(t: &mut Pty, form: &str, result: &[u8]) {
+        t.keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
+        t.keys(&form.replace('\n', " "));
+        t.keys_until("\r", result);
+    }
+
+    let d = workdir("standalone-processes");
+    let mut t = Pty::spawn(&d, &[], &[]);
+    t.ready();
+    eval(
+        &mut t,
+        r#"(begin
+          (define fixture-output "")
+          (define fixture-event #f)
+          (define fixture-process
+            (make-process :name "pty-fixture" :shell "sh" :buffer "*pty-fixture*"
+              :command "stty -echo && trap 'printf final; trap - INT; kill -s INT \"$$\"' INT && printf first && IFS= read -r line && printf '%s' \"$line\" && IFS= read -r line"
+              :filter (lambda (p text) (set! fixture-output (string-append fixture-output text)))
+              :sentinel (lambda (p event)
+                (set! fixture-event event)
+                (set! fixture-output (string-append fixture-output "|sentinel")))))
+          (define (await-fixture-output expected)
+            (let loop ()
+              (unless (equal? fixture-output expected)
+                (unless (accept-process-output fixture-process 5)
+                  (error "Unexpected PTY output" fixture-output))
+                (loop))))
+          (await-fixture-output "first")
+          (list (process? fixture-process) (process-live-p fixture-process)
+                (eq? fixture-process (get-process "pty-fixture"))
+                (eq? fixture-process (get-buffer-process "*pty-fixture*"))))"#,
+        b"(#t #t #t #t)",
+    );
+
+    t.keys_until("\x1bxlist-processes\r", b"pty-fixture");
+    eval(
+        &mut t,
+        r#"(let* ((text (with-current-buffer "*Process List*" (buffer-string)))
+                  (row (cadr (string-split text #\newline)))
+                  (fields (filter (lambda (s) (not (string-null? s))) (string-split row #\space)))
+                  (pid (string->number (cadr fields))))
+             (list (equal? (car fields) (process-name fixture-process))
+                   (and (integer? pid) (> pid 0) (= pid (process-id fixture-process)))
+                   (caddr fields) (cadddr fields)))"#,
+        br#"(#t #t "run" "*pty-fixture*")"#,
+    );
+
+    // Wait for the input-driven output before Ctrl-C flushes input. The trap
+    // writes one last chunk before dying with SIGINT; the sentinel must follow it.
+    eval(
+        &mut t,
+        r#"(begin
+          (process-send-string fixture-process "second\n")
+          (await-fixture-output "firstsecond")
+          (interrupt-process fixture-process)
+          (list (process-wait fixture-process 5) (process-status fixture-process)
+                (process-exit-status fixture-process) (process-live-p fixture-process)
+                fixture-output fixture-event))"#,
+        br#"(2 signal 2 #f "firstsecondfinal|sentinel" "interrupt\n")"#,
+    );
+
+    eval(
+        &mut t,
+        r#"(let* ((p (start-process "argv-fixture" "*argv*" "sh"
+                         "-c" "printf '%s' \"$1\"; exit 7" "sh" "space 'quoted'"))
+                  (status (process-wait p 5)))
+             (list status (process-status p)
+                   (with-current-buffer "*argv*" (car (string-split (buffer-string) #\newline)))))"#,
+        br#"(7 exit "space 'quoted'")"#,
+    );
+    eval(
+        &mut t,
+        r#"(let* ((p (start-process-shell-command "kill-fixture" "*kill*" "printf ready; exec cat"))
+                  (output (accept-process-output p 5))
+                  (live (process-live-p p)))
+             (kill-process p)
+             (list output live (process-wait p 5) (process-status p)
+                   (get-process "kill-fixture") (memq p (process-list))))"#,
+        b"(#t #t 9 deleted #f #f)",
+    );
+    eval(
+        &mut t,
+        r#"(let ((status (call-process "test -t 0 && test -t 1 && stty size"
+                            :shell "sh" :size '(77 . 23) :timeout 5 :buffer "*size-fixture*")))
+             (list status (with-current-buffer "*size-fixture*" (buffer-string))))"#,
+        br#"(0 "23 77\n")"#,
+    );
+    t.keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
 }
 
 #[test]

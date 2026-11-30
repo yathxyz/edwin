@@ -1623,6 +1623,19 @@ fn proc_spec<'s>(
     if let Some(v) = get(scope, "maxBytes")? {
         spec.max_bytes = Some(amount(scope, v, "maxBytes")? as usize);
     }
+    if let Some(v) = get(scope, "pty")? {
+        let error = "procSpawn: pty must be [columns, rows], each an integer in 1..65535";
+        let size = v.try_cast::<v8::Array>().ok().filter(|a| a.length() == 2).ok_or(error)?;
+        let dimension = |scope: &mut v8::HandleScope<'s>, i| {
+            size.get_index(scope, i)
+                .and_then(|v| v.try_cast::<v8::Number>().ok())
+                .map(|v| v.value())
+                .filter(|v| (1.0..=f64::from(u16::MAX)).contains(v) && v.fract() == 0.0)
+                .map(|v| v as u16)
+                .ok_or(error)
+        };
+        spec.pty = Some([dimension(scope, 0)?, dimension(scope, 1)?]);
+    }
     spec.clear_env = get(scope, "clearEnv")?.is_some_and(|v| v.boolean_value(scope));
     spec.lossy = get(scope, "lossy")?.is_some_and(|v| v.boolean_value(scope));
     spec.raw_stdout = get(scope, "rawStdout")?.is_some_and(|v| v.boolean_value(scope));
@@ -1677,6 +1690,20 @@ fn proc_kill(
         Some(sig) => rv.set(v8::Boolean::new(scope, proc::kill(id, sig)).into()),
         None => throw(scope, &format!("procKill: no signal {name}")),
     }
+}
+
+#[cfg(target_os = "linux")]
+/// procPid(id): the OS child PID, or null once the process no longer exists.
+fn proc_pid(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    rv.set(match proc::pid(id) {
+        Some(pid) => v8::Integer::new_from_unsigned(scope, pid).into(),
+        None => v8::null(scope).into(),
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -1911,7 +1938,7 @@ fn syn_free(
 
 #[cfg(target_os = "linux")]
 /// A child's event as the arguments of __native.proc: (id, 'out' | 'err', text) or (id, 'exit', {code, signal,
-/// timedOut, truncated, stdoutComplete, error?}).
+/// signalNumber?, timedOut, truncated, stdoutComplete, error?}).
 pub fn proc_event<'s>(
     scope: &mut v8::HandleScope<'s>,
     ev: proc::Event,
@@ -1931,6 +1958,10 @@ pub fn proc_event<'s>(
                 None => v8::null(scope).into(),
             };
             set(scope, o, "signal", v);
+            if let Some(n) = x.signal_number {
+                let v = v8::Integer::new(scope, n).into();
+                set(scope, o, "signalNumber", v);
+            }
             let v = v8::Boolean::new(scope, x.timed_out).into();
             set(scope, o, "timedOut", v);
             let v = v8::Boolean::new(scope, x.truncated).into();
@@ -2313,6 +2344,7 @@ macro_rules! natives {
             #[cfg(target_os = "linux")] "procCloseStdin" proc_close_stdin,
             #[cfg(target_os = "linux")] "procKill" proc_kill,
             #[cfg(target_os = "linux")] "procList" proc_list,
+            #[cfg(target_os = "linux")] "procPid" proc_pid,
             #[cfg(target_os = "linux")] "openExternal" open_external,
             #[cfg(unix)] "synLoad" syn_load,
             #[cfg(unix)] "synParse" syn_parse,
