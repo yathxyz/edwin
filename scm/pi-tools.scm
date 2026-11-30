@@ -1,9 +1,8 @@
 ;;; pi-tools.scm --- the built-in tools of pi agents  -*- scheme -*-
 ;;
-;; Loaded by server/agent.mts into the server image only, after the %pi primitives. Each tool runs on the run's
-;; thread (the agent pi:<session>), so an edit is that agent's, undoable with undo-writer. A tool returns a string
-;; for the model; a Scheme error becomes "Error: …" for the model, not a failed run. init.scm can add tools with
-;; define-pi-tool, or replace these by defining the same name again.
+;; Loaded into the editor owner after the %pi primitives. An edit is attributed to pi:<session>
+;; and undoable with undo-writer. A Scheme error becomes an error result for the model.
+;; init.scm can add tools with define-pi-tool, or replace these by defining the same name again.
 
 (define pi-read-limit 100000)
 
@@ -99,7 +98,7 @@
            (string-append "Image entries naming it:\n"
                           (string-join (map (lambda (e) (format "#~a ~a: ~a" (pi--field e 'gen) (pi--field e 'origin) (pi--cut (pi--field e 'form) 2000))) entries) "\n")
                           "\n"))
-       (if (and loc (car loc) (cadr loc) (string-search-forward "/scm/" (car loc) 0))
+       (if (and loc (car loc) (cadr loc) (or (string-search-forward "/scm/" (car loc) 0) (string-prefix? "edwin:scm/" (car loc))))
            (string-append "Source:\n" (%edwin-source (car loc) (cadr loc) 60))
            "")))))
 
@@ -120,7 +119,7 @@
                             entries)
                        "\n")))))
 
-(define-pi-tool 'image_define "Evaluate definitional forms (define, define-command, set!, define-key, add-hook!, ...) in the server image and keep them in the image log: they are replayed at every start and sent to every frame. Checkpoint first for anything risky."
+(define-pi-tool 'image_define "Evaluate definitional forms (define, define-command, set!, define-key, add-hook!, ...) in the editor owner and keep them in its image log. Checkpoint first for anything risky."
   '((code string "One or more definitional forms"))
   (lambda (args)
     (let* ((code (pi--arg args 'code))
@@ -145,11 +144,11 @@
   '()
   (lambda (args) (image-generations-text)))
 
-(define-pi-tool 'image_rollback "Replace the image log by a generation (the current log is kept as a new generation first). Frames rebuild at once; the server image keeps its definitions until edwind restarts (M-x image-restart, which the user runs)."
+(define-pi-tool 'image_rollback "Replace the image log by a generation (the current log is kept as a new generation first). Restart the editor owner to apply the restored definitions there."
   '((id integer "The generation, as image_generations lists it"))
   (lambda (args)
     (let ((r (%image-command "image-rollback" (pi--arg args 'id) #t #f)))
-      (format "Rolled back to generation ~a (~a entries). The log before it is generation ~a. The server keeps its definitions until M-x image-restart."
+      (format "Rolled back to generation ~a (~a entries). The log before it is generation ~a. The owner keeps its definitions until M-x image-restart."
               (pi--field r 'id) (pi--field r 'entries) (pi--field r 'before))))
   ':confirm #t)
 

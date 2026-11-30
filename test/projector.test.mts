@@ -86,7 +86,7 @@ const observePasses = 'data:text/javascript,' + encodeURIComponent(`
       if (this.running || this.stopped) return run.call(this);
       const gen = this.notes.gen;
       await run.call(this);
-      this.log.info('projector-pass', { gen, files: [...this.ledger.keys()], retryMs: this.retryMs, pending: this.timer !== null });
+      this.notes.log.info('projector-pass', { gen, files: [...this.ledger.keys()], retryMs: this.retryMs, pending: this.timer !== null });
     };
     Buffers.prototype.autosaves = function (sb) { return sb.id !== 'alpha.md' && autosaves.call(this, sb); };
   }`);
@@ -270,9 +270,27 @@ test('plain http goes only to this host; a brain credential is not one Scheme ca
     [{ url, credential: 'brain-token', tags: ['two words'] }, /brain tags/],
     [{ url, credential: 'brain-token', tags: ['-off'] }, /brain tags/],
     [{ url, credential: 'brain-token', extra: 1 }, /unknown field/],
+    [{ url, credential: 'brain-token', projector: 'local' }, /brain.projector/],
+    [{ url, readCredential: 'brain-token', projector: 'standalone' }, /needs brain.credential/],
   ] as const) {
     const bad = makeDir({ brain: brainCfg, models: { credentials: { spare: { origin: 'https://example.invalid' } } } });
     assert.throws(() => loadConfig(bad.file), why);
     fs.rmSync(bad.root, { recursive: true, force: true });
   }
+});
+
+test('selecting standalone projection does not start a projector in edwind', async () => {
+  const d = makeDir({ brain: { url, credential: 'brain-token', projector: 'standalone' } });
+  fs.writeFileSync(path.join(d.dirs.notes, 'standalone-only.md'), withId('standalone-only', 'Native owner only'));
+  const e = await startProjector(d);
+  const c = new EditClient(d.cfg.socket);
+  try {
+    await c.connect();
+    assert.equal((await c.hello()).t, 'welcome');
+    assert.equal((await c.call('notes-rebuild')).t, 'result');
+    await sleep(200);
+    assert.equal(passes(e).length, 0);
+    assert.ok(!sent.some(s => s.path === 'standalone-only.md'));
+    assert.ok(!fs.existsSync(path.join(d.dirs.state, 'projector.json')));
+  } finally { c.close(); await stopEdwind(e); fs.rmSync(d.root, { recursive: true, force: true }); }
 });

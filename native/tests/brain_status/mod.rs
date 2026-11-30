@@ -3,6 +3,51 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+#[test]
+fn standalone_agenda_paginates_and_follows_external_changes() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct Fixture(Child);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = setup("brain-agenda-pages");
+    let path = brain_path(&dir);
+    let token = dir.join("brain-token");
+    fs::write(&token, "fixture-brain-task-token\n").unwrap();
+    fs::write(dir.join("tasks.mjs"), include_str!("tasks.mjs")).unwrap();
+    let mut fixture = Fixture(Command::new("node").arg("tasks.mjs").current_dir(&dir)
+        .env("HOME", &dir).stdout(Stdio::piped()).spawn().unwrap());
+    let mut url = String::new();
+    BufReader::new(fixture.0.stdout.take().unwrap()).read_line(&mut url).unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"));
+
+    let mut t = Pty::spawn(&dir, &["-nw"], &[
+        ("PATH", path.to_str().unwrap()),
+        ("BRAIN_URL", url.trim()),
+        ("BRAIN_TOKEN_FILE", token.to_str().unwrap()),
+    ]);
+    t.ready().keys_until("\x1bxbrain-agenda\r", b"all open tasks");
+    t.keys("t");
+    t.wait_for(0, b"Open tasks (201)");
+    let from = t.out.len();
+    go(&mut t, "Original page two task");
+    t.wait_for(from, b"Original page two task");
+
+    let from = t.out.len();
+    fs::write(dir.join("tasks-revised"), "").unwrap();
+    t.wait_for(from, b"Revised page two task");
+    dump(&mut t);
+    assert!(read(dir.join("row.out")).contains("NEXT Revised page two task"));
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
 fn setup(name: &str) -> PathBuf {
     let dir = workdir(name);
     fs::create_dir_all(dir.join("config/edwin")).unwrap();

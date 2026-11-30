@@ -1,4 +1,4 @@
-/* Backend data shared by the classic editor scripts and edwind's adapters. */
+/* AI interfaces shared by the classic editor scripts and module adapters. */
 interface EdAIBackend<A extends string = string, C = unknown> {
   readonly name: string;
   readonly adapter: A;
@@ -34,3 +34,10 @@ interface EdAIBackendRegistry {
 }
 
 declare var EdAIBackends: EdAIBackendRegistry;
+
+interface EdAiLaunch {
+  argv: readonly string[];
+  cwd: string;
+  recipient: string;
+  mode: 'acp' | 'program';
+}

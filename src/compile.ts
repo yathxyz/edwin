@@ -901,7 +901,7 @@ function writeRows(file: string, f: FileEdit, stamps: Map<string, string | null>
     }
     Ed.markSaved(v);
     if (v.fileFormat) v.fileFormat = { encoding: disk.encoding, bom: disk.bom, eol: disk.eol, binary: false };
-    if (v.disk && now !== null) v.disk = { stamp: now };
+    if (v.disk && now !== null) Ed.noteDisk(v, now);
   }
   return null;
 }

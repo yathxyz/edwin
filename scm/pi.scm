@@ -1,8 +1,7 @@
 ;;; pi.scm --- Edwin's AI: pi agents in chat notes  -*- scheme -*-
 ;;
-;; Loaded by server/agent.mts into the server image, and by frames, which learn the commands (all (:where 'server))
-;; and the keys from it. The agent loop is pi-agent-core's, on edwind's model layer (server/models.mts): any
-;; backend gptel-backends lists, Claude by default.
+;; Loaded into local and attached owners. Each uses its own scheduler, state and model layer;
+;; the editor commands and the chat note format below are shared.
 ;;
 ;; A chat is a markdown note. `M-x pi` visits pi/NAME.md (NAME is pi-default-session); any markdown buffer is a
 ;; chat too, its session named after the buffer. The note reads as a conversation:
@@ -23,15 +22,14 @@
 ;; and saved tool turns lack live file grants after restart. Remote recipients see a new prompt only,
 ;; subject to the shared file rules and live disclosure approval.
 ;;
-;; Tools are Scheme procedures (define-pi-tool); the built-in ones are in pi-tools.scm. Local conversation is
-;; saved in edwind's stateDir; pi-forget drops it.
+;; Tools are Scheme procedures (define-pi-tool); the built-in ones are in pi-tools.scm. Conversation is
+;; saved in the editor owner's state directory; pi-forget drops it.
 
 (define pi-default-session "chat")
 (define pi-system-prompt
   "You are pi, an assistant inside Edwin, an Emacs-like editor scripted in Scheme. The user writes in a markdown note. Use the tools to read and change the user's buffers and notes when that helps; prefer small, exact edits. Answer in markdown, briefly.")
 
-;; Tools defined before edwind's agent module is installed (init.scm runs first) wait here; agent.mts defines
-;; them once its primitives exist and sets pi--ready. In a frame they only wait: tools run in edwind.
+;; Tools declared before the owner installs its runtime wait here; it defines them after the built-ins.
 (define pi--ready #f)
 (define pi--pending-tools '())
 
@@ -59,12 +57,12 @@ model. Custom tools always require an exact live review. :confirm #t requests re
                                    (string->list base)))))
     (if (string-null? clean) "chat" (if (> (string-length clean) 64) (substring clean 0 64) clean))))
 
-(define (pi--require-edwind)
+(define (pi--require-owner)
   (unless (bound? '%pi-session)
-    (user-error "Legacy pi sessions are not available in this editor. For local Markdown chat, use gptel-send in desktop Edwin.")))
+    (user-error "Pi sessions need a local editor owner or a connection to one.")))
 
 (define (pi--session buf)
-  (pi--require-edwind)
+  (pi--require-owner)
   (%pi-session (pi--session-name buf) #f #f #f pi-system-prompt))
 
 ;; Ignore headings inside code fences. A Markdown note without a prompt heading is a single prompt.
@@ -140,7 +138,7 @@ While a tool waits for approval, open the exact review in the frame that started
 
 (define-command (pi-steer text)
   "Give the running agent of this note TEXT to consider before its next model call."
-  (interactive (begin (pi--require-edwind) "sSteer pi: ")) (:where 'server)
+  (interactive (begin (pi--require-owner) "sSteer pi: ")) (:where 'server)
   (let ((s (pi--session (current-buffer))))
     (unless (%pi-running? s) (user-error "pi: the agent is not running (C-c RET sends)"))
     (%pi-steer s text)
@@ -156,7 +154,7 @@ While a tool waits for approval, open the exact review in the frame that started
 
 (define-command (pi-model backend tier)
   "Switch this note's session to BACKEND and TIER (default, quick, …). Only loopback reuses conversation history."
-  (interactive (begin (pi--require-edwind) "sBackend (gptel-backends lists them): \nsTier (default): ")) (:where 'server)
+  (interactive (begin (pi--require-owner) "sBackend (gptel-backends lists them): \nsTier (default): ")) (:where 'server)
   (%pi-set-model (pi--session (current-buffer)) backend (if (string-null? tier) "default" tier))
   (message "pi: ~a now uses ~a ~a" (pi--session-name (current-buffer)) backend (if (string-null? tier) "default" tier)))
 

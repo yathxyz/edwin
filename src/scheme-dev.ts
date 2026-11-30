@@ -237,6 +237,7 @@ function localEvaluate(req: EdSchemeRequest, environment?: SchemeEnvironment, fo
       const pending = value as unknown as Promise<SchemeValue>;
       if (pending && typeof pending.then === 'function')
         return (yield new S.Block(Promise.resolve(pending), 'the editor operation')) as SchemeValue;
+      if (!environment && !foreground) dev.recordDefinitions?.(forms);
       return value;
     } finally { unbindErr(); unbind(); }
   }

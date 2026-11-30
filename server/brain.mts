@@ -33,6 +33,8 @@ import { Credential, isLoopback, readSecret } from './models.mts';
 import type { Server, Log } from './main.mts';
 import type { Client } from './session.mts';
 import type { CallResult } from './proto.mts';
+import { MEMORY_CREATED, MEMORY_SEARCH_LIMIT, memoryNote, memoryQuery, memoryTitles } from './ai-brain-memory.mts';
+import type { BrainMemoryOperation, BrainMemoryPlan, BrainMemorySignal } from './ai-brain-memory.mts';
 
 export interface BrainAnswer { status: number; text: string; cut: boolean }
 export interface BrainRequest {
@@ -205,7 +207,7 @@ export class BrainClient {
   /* One request to brain and its answer as a command's result. WHAT names it in the log, which holds neither
      the route's query nor the body. */
   async ask(what: string, credential: Credential, method: 'GET' | 'POST' | 'PATCH', route: string, query: Record<string, string>,
-    body?: Record<string, unknown>, signal?: AbortSignal): Promise<CallResult> {
+    body?: Record<string, unknown>, signal?: BrainMemorySignal): Promise<CallResult> {
     signal?.throwIfAborted();
     const u = new URL(route, this.base);
     for (const [k, v] of Object.entries(query)) u.searchParams.set(k, v);
@@ -312,7 +314,7 @@ export class BrainClient {
 let client: BrainClient | null = null;
 
 // Fixed operations for the AI dispatcher. Configuration (including the credential) never becomes tool data.
-export function planAiMemory(operation: 'search' | 'add', args: Readonly<Record<string, unknown>>) {
+export function planAiMemory(operation: BrainMemoryOperation, args: Readonly<Record<string, unknown>>): BrainMemoryPlan {
   const c = client, credential = operation === 'search' ? c?.read : c?.notes;
   if (!c || !credential) throw new Error('This Brain operation is not configured in edwind');
   const base = c.base.href;
@@ -326,25 +328,18 @@ export function planAiMemory(operation: 'search' | 'add', args: Readonly<Record<
   };
   let query: Record<string, string> = {}, body: Record<string, unknown> | undefined;
   if (operation === 'search') {
-    if (typeof args.query !== 'string' || !args.query.trim() || args.query.length > 200) throw new Error('Use a nonempty search of up to 200 characters');
-    query = { q: args.query, limit: '5' };
+    query = { q: memoryQuery(args), limit: String(MEMORY_SEARCH_LIMIT) };
   } else {
-    if (typeof args.title !== 'string' || !args.title.trim() || args.title.length > 200 || typeof args.body !== 'string' || args.body.length > 4096)
-      throw new Error('Use a note title of up to 200 characters and a body of up to 4096');
-    body = { kind: 'note', tags: [...c.noteTags], title: args.title, body: args.body };
+    body = { kind: 'note', tags: [...c.noteTags], ...memoryNote(args) };
   }
   return {
     preview: `Separate Brain recipient: ${url.origin}${url.pathname}\n${operation === 'search' ? 'Search memory (up to five titles)' : 'Create a held memory note'}.\n${JSON.stringify(body ?? query, null, 2)}\n`,
     check,
-    async run(signal: AbortSignal) {
+    async run(signal) {
       check();
       const reply = await c.ask(`ai-memory-${operation}`, credential, operation === 'search' ? 'GET' : 'POST', route, query, body, signal);
       if (reply.error) throw new Error('Brain did not complete the approved operation');
-      if (operation === 'add') return 'Memory note created.';
-      const value = reply.value;
-      if (!isObj(value) || !Array.isArray(value.results)) throw new Error('Brain search returned no results list');
-      const titles = value.results.slice(0, 5).flatMap(r => isObj(r) && typeof r.title === 'string' ? [r.title.slice(0, 200)] : []);
-      return titles.join('\n') || 'No matches.';
+      return operation === 'add' ? MEMORY_CREATED : memoryTitles(reply.value);
     },
   };
 }

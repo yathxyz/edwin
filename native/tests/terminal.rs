@@ -21,6 +21,22 @@ mod babel;
 mod brain_status;
 #[path = "standalone_ai/mod.rs"]
 mod standalone_ai;
+#[path = "standalone_anchors/mod.rs"]
+mod standalone_anchors;
+#[path = "standalone_board/mod.rs"]
+mod standalone_board;
+#[path = "standalone_history/mod.rs"]
+mod standalone_history;
+#[path = "standalone_image/mod.rs"]
+mod standalone_image;
+#[path = "standalone_merge/mod.rs"]
+mod standalone_merge;
+#[path = "standalone_projector/mod.rs"]
+mod standalone_projector;
+#[path = "standalone_scheme_http/mod.rs"]
+mod standalone_scheme_http;
+#[path = "standalone_usage/mod.rs"]
+mod standalone_usage;
 
 mod common;
 #[path = "common/remote_files.rs"]
@@ -97,7 +113,7 @@ impl Pty {
         argv_ptrs.push(std::ptr::null());
         let bin = &argv[0];
         let cwd = CString::new(dir.as_os_str().as_bytes()).unwrap();
-        let ws = libc::winsize {
+        let mut ws = libc::winsize {
             ws_row: 24,
             ws_col: 80,
             ws_xpixel: 0,
@@ -106,7 +122,7 @@ impl Pty {
         let mut fd: RawFd = -1;
         let spawn = PTY_SPAWN.lock().unwrap();
         // SAFETY: the child only calls chdir and execve (async-signal-safe) with data prepared before fork.
-        let pid = unsafe { libc::forkpty(&mut fd, std::ptr::null_mut(), std::ptr::null(), &ws) };
+        let pid = unsafe { libc::forkpty(&mut fd, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) };
         assert!(pid >= 0, "forkpty failed");
         if pid == 0 {
             unsafe {
@@ -1156,7 +1172,7 @@ fn plus_line_col_counts_characters_and_stops_at_the_line_end() {
 }
 
 #[test]
-fn attached_frame_has_no_edwind_only_editor_commands() {
+fn command_catalog_keeps_editor_commands_visible_in_standalone() {
     fn catalog(t: &mut Pty, dir: &Path) -> std::collections::BTreeSet<String> {
         t.ready().keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
         t.keys("(with-current-buffer (get-buffer-create \" *command-catalog*\") (insert (%apropos-text \"^\")) (write-region #f #f \"commands.out\"))\r");
@@ -1172,16 +1188,18 @@ fn attached_frame_has_no_edwind_only_editor_commands() {
             })
             .collect()
     }
-    // Allow only controls about the attachment itself, not features with a missing local backend.
-    const ATTACHMENT_ONLY: &[&str] = &["list-clients", "image-restart"];
-    const STANDALONE_NOTES: &[&str] = &["notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild"];
+    // Enumerate commands, not backends. Configured services are exercised separately.
+    const ATTACHMENT_ONLY: &[&str] = &["list-clients"];
     let d = workdir("commands-standalone");
     let standalone = catalog(&mut Pty::spawn(&d, &[], &[]), &d);
-    assert!(standalone.contains("find-file") && standalone.contains("ai-agent"));
-    for name in ["markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes", "recover-unsaved-edits"]
-        .into_iter()
-        .chain(STANDALONE_NOTES.iter().copied())
-    {
+    for name in [
+        "find-file", "ai-agent", "ai-chat-use-external", "ai-chat-export-to-agent", "ai-chat-import-pi",
+        "pi-send", "pi-steer", "pi-abort", "pi-model", "pi-forget", "brain-status",
+        "notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild",
+        "markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes",
+        "recover-unsaved-edits", "buffer-history", "undo-writer", "model-usage",
+        "image-checkpoint", "image-generations", "image-rollback", "image-restart",
+    ] {
         assert!(standalone.contains(name), "standalone command missing: {name}");
     }
     if !have_node() {
@@ -1202,7 +1220,7 @@ fn attached_frame_has_no_edwind_only_editor_commands() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn standalone_processes_use_native_ptys_and_report_their_lifecycle() {
     #[track_caller]
@@ -3418,12 +3436,13 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
     assert_eq!(t.exit(), 1);
     t.drain_output();
     let said = format!(
-        "edwinclient: no edwind answers at {} or {}/edwin/edit.sock; start one with `edwin --daemon`, or give -a",
+        "edwinclient: no edwind answers at {} or {}/edwin/edit.sock; check --socket or EDWIN_SOCKET",
         missing.display(),
         run.display()
     );
     assert!(contains(&t.out, said.as_bytes()), "{:?}", tail(&t.out));
-    assert!(contains(&t.out, b"Use `edwin` to edit without a daemon"));
+    assert!(contains(&t.out, b"Use `edwin` standalone"));
+    assert!(!contains(&t.out, b"--daemon"));
     assert!(!contains(&t.out, b"\x1b[?1049h"), "the terminal was taken");
     assert!(!d.join("a.txt").exists());
     // A socket that accepts but is no edwind (it closes each connection unanswered) does not answer either.
@@ -3445,7 +3464,7 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
         assert!(contains(&t.out, b"check --socket or EDWIN_SOCKET"));
         assert!(!contains(&t.out, b"\x1b[?1049h"), "the terminal was taken");
     }
-    // Neither socket is known: the message says how to have one.
+    // Neither socket is known: report the configuration and the standalone alternative.
     let o = std::process::Command::new(&c)
         .arg("a.txt")
         .env_remove("EDWIN_SOCKET")
@@ -3454,7 +3473,7 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
         .unwrap();
     assert_eq!(o.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&o.stderr).contains("start one with `edwin --daemon`"),
+        String::from_utf8_lossy(&o.stderr).contains("neither EDWIN_SOCKET nor XDG_RUNTIME_DIR is set"),
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );

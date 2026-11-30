@@ -8,14 +8,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Worker, MessageChannel, receiveMessageOnPort } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
-import { randomBytes } from 'node:crypto';
 import { ProtoError } from './proto.mts';
 import { writeAtomic } from './files.mts';
 import { PathError, decodePathName, pathToId, realPath, relativeFileId, under, windowsPathId } from './paths.mts';
 import { parseFile, compileGrammar, NOTE_EXT, ignoreMatcher } from '../src/notes-parse.mts';
 import type { RawGrammar, Grammar, GrepFile, GrepHit, GrepJob } from '../src/notes-parse.mts';
-import { NotesIndex, installNotesPrimitives, loadNotesGrammar, publicTask } from '../src/notes-index.mts';
-import type { PublicTask } from '../src/notes-index.mts';
+import { NotesIndex, installNotesPrimitives, loadNotesGrammar } from '../src/notes-index.mts';
+import { BOARD_READS, boardParams, boardRead } from '../src/board-endpoints.mts';
+import { BoardNoteWrites } from '../src/board-note-writes.mts';
+import { appendReviews, readReviews } from '../src/board-reviews.mts';
+import type { ReviewStorage } from '../src/board-reviews.mts';
 import type { MessagePort } from 'node:worker_threads';
 import type { Authority, ParsedId } from './paths.mts';
 import type { By, CallResult } from './proto.mts';
@@ -38,20 +40,7 @@ const SNAPSHOT_VERSION = 2;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCM_FILE = path.join(HERE, '..', 'scm', 'notes-syntax.scm');
 const PARSER = new URL('./notes-parse.mts', import.meta.url);
-const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
-const KEY_RE = /^[A-Za-z][\w-]*$/;
-/* A card id without a block anchor: path#LINE, then #fwd, #rev or #cN for the cards of one block. */
-const UNANCHORED_CARD = /^(.+)#(\d+)((?:#(?:fwd|rev|c\d+))?)$/;
-/* A new block anchor label: five base-36 characters. */
-const mintAnchor = () => { let s = ''; for (const b of randomBytes(5)) s += (b % 36).toString(36); return s; };
-/* A label from MINT that TAKEN (the file's anchors) does not hold, retried on a collision. */
-export function freeAnchor(taken: Set<string>, mint: () => string = mintAnchor, tries = 100): string {
-  for (let i = 0; i < tries; i++) { const label = mint(); if (!taken.has(label)) return label; }
-  throw new Error('no free anchor label');
-}
-
-type Params = Record<string, any>; // any: a server command's object argument (wire JSON), read field by field
-const param = (args: unknown): Params => (Array.isArray(args) && args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {});
+type Params = Record<string, unknown>;
 const bad = (msg: string) => new ProtoError('bad_request', msg);
 
 /* The directory of a new note ID (notesDir-relative, its segments already checked): a new note may sit in a
@@ -464,215 +453,74 @@ export class Notes extends NotesIndex {
     this.indexBufferNow(sb);
     return entry;
   }
-  findTask(id: unknown): PublicTask | null {
-    if (typeof id !== 'string' || !id) return null;
-    const { tasks } = this.derived();
-    const an = id.replace(/^\^/, '');
-    return tasks.find(t => t.id === id) || tasks.find(t => t.node === id) || tasks.find(t => t.node.endsWith('#^' + an)) || null;
-  }
-  /* notes-task-set: the keyword and the `key::` fields of a task, as one edit batch. */
-  async taskSet(client: Client, p: Params): Promise<CallResult> {
-    const t0 = this.findTask(p.id);
-    if (!t0) throw bad(`no task ${p.id}`);
-    const kw = p.kw === undefined || p.kw === null ? null : p.kw;
-    if (kw !== null && !this.G.kws.includes(kw)) throw bad(`unknown task keyword ${JSON.stringify(kw)}`);
-    const set: Record<string, string> = p.set && typeof p.set === 'object' && !Array.isArray(p.set) ? p.set : {};
-    for (const [k, v] of Object.entries(set)) if (!KEY_RE.test(k) || typeof v !== 'string' || /[\n\r]/.test(v)) throw bad(`bad field ${JSON.stringify(k)}`);
-    const sb = this.noteBuffer(t0.path, false);
-    const text = sb.text, lines = text.split('\n');
-    const live = parseFile(t0.path, text, this.G).tasks;
-    const t = live.find(x => x.line === t0.line && x.title === t0.title) || live.find(x => x.node === t0.node && x.title === t0.title) || live.find(x => x.line === t0.line) || live.find(x => x.title === t0.title && x.kw === t0.kw);
-    if (!t) throw bad(`task ${p.id} is not in the current text of ${t0.path}`);
-    const offsets = [0]; for (const l of lines) offsets.push(offsets[offsets.length - 1] + l.length + 1);
-    const head = lines[t.line - 1], hm = this.G.task.exec(head);
-    if (!hm) throw bad(`task ${p.id} is not in the current text of ${t0.path}`);
-    const edits: [number, string, string][] = [];
-    if (kw !== null && kw !== hm[3]) edits.push([offsets[t.line - 1] + hm[1].length + hm[2].length, hm[3], kw]);
-    const indent = hm[2].startsWith('#') ? '' : ' '.repeat(hm[1].length + 2);
-    const inserts: string[] = [];
-    for (const [k, v] of Object.entries(set)) {
-      let done = false;
-      for (let j = t.line; j < t.endLine && j < lines.length; j++) {
-        const fm = this.G.field.exec(lines[j]);
-        if (!fm || fm[1].toLowerCase() !== k.toLowerCase()) continue;
-        const start = lines[j].indexOf('::') + 2, vs = lines[j].indexOf(fm[2], start);
-        edits.push([offsets[j] + vs, fm[2], v]); done = true; break;
-      }
-      if (!done) inserts.push(`\n${indent}${k}:: ${v}`);
-    }
-    if (inserts.length) edits.push([offsets[t.line - 1] + head.length, '', inserts.join('')]);
-    if (!edits.length) return { value: publicTask(t), msg: 'nothing to change' };
-    edits.sort((a, b) => a[0] - b[0]);
-    const ops: [number, string, string][] = []; let delta = 0;
-    for (const [pos, del, ins] of edits) { ops.push([pos + delta, del, ins]); delta += ins.length - del.length; }
-    await this.editBuffer(sb, ops, this.byOf(p.by, client));
-    this.log.info('notes', { task: t.id, kw, fields: Object.keys(set) });
-    const now = this.derived().tasks.find(x => x.path === t.path && x.line === t.line) || null;
-    return { value: now };
-  }
-  /* POST /api/journal {day}: journal/<day>.md from journal-template when absent. */
-  async journal(client: Client, p: Params): Promise<CallResult> {
-    const day = p.day;
-    if (typeof day !== 'string' || !DAY_RE.test(day)) throw bad('day must be YYYY-MM-DD');
-    const id = `journal/${day}.md`;
-    const existing = this.server.buffers.byId.get(id) || this.bufferFor(id);
-    if (existing || fs.existsSync(path.join(this.root, id))) return { value: { path: id, created: false } };
-    const sb = this.noteBuffer(id, true);
-    let text: SchemeValue;
-    const tpl = this.L.get('journal-template');
-    if (typeof tpl === 'function') text = this.L.S.callProc(tpl, [day]);
-    else if (typeof tpl === 'string') text = tpl.replace(/<day>/g, day);
-    else text = `# ${day}\n\n`;
-    if (typeof text !== 'string') throw bad('journal-template did not give a string');
-    const by = this.byOf(p.by, client);
-    if (text) await this.editBuffer(sb, [[0, sb.text, text]], by);
-    await this.server.buffers.save(sb);
-    this.log.info('notes', { journal: id, created: true });
-    return { value: { path: id, created: true } };
-  }
-  /* POST /api/notes/append {path, text, by}: TEXT appended to the note as an edit, on its own lines. */
-  async append(client: Client, p: Params): Promise<CallResult> {
-    if (typeof p.text !== 'string') throw bad('text must be a string');
-    const sb = this.noteBuffer(p.path, true);
-    const cur = sb.text;
-    let ins = p.text;
-    if (cur.length && !cur.endsWith('\n')) ins = '\n' + ins;
-    if (ins.length && !ins.endsWith('\n')) ins += '\n';
-    if (ins) await this.editBuffer(sb, [[cur.length, '', ins]], this.byOf(p.by, client));
-    this.log.info('notes', { append: sb.id, chars: ins.length });
-    return { value: { path: sb.id } };
-  }
-  /* notes-fill {path, text}: the note (created if missing) gets TEXT exactly when it is empty, as one edit, and is
-     saved. The check and the edit are one step here, so two tabs migrating the same page fill it once. A path
-     renamed away is left alone. Answers {path, same}: whether the note's text is now TEXT. */
-  async fill(client: Client, p: Params): Promise<CallResult> {
-    if (typeof p.text !== 'string') throw bad('text must be a string');
-    const sb = this.noteBuffer(p.path, true);
-    if (sb.id !== p.path) return { value: { path: sb.id, same: false } };
-    if (sb.text === '' && p.text) { await this.editBuffer(sb, [[0, '', p.text]], this.byOf(p.by, client)); await this.server.buffers.save(sb); }
-    return { value: { path: sb.id, same: sb.text === p.text } };
-  }
-  /* The review log of cards: <notesDir>/.reviews/*.jsonl, one JSON object per line. */
-  reviewsDir(): string { return path.join(this.root, '.reviews'); }
-  readReviews() {
-    const dir = this.reviewsDir(), out: unknown[] = [];
-    let names: string[] = [];
-    try { names = fs.readdirSync(dir).filter(n => n.endsWith('.jsonl')).sort(); } catch (e) { return { dir, reviews: out }; }
-    for (const n of names) {
-      let text;
-      /* A symlinked log is read through the authority like any file (never a refused path). */
-      try { text = fs.readFileSync(this.server.auth.checkRead(realPath(path.join(dir, n)).real), 'utf8'); } catch (e) { continue; }
-      for (const line of text.split('\n')) { if (!line.trim()) continue; try { out.push(JSON.parse(line)); } catch (e) { /* a torn line */ } }
-    }
-    return { dir, reviews: out };
-  }
-  async appendReviews(client: Client, p: Params) {
-    const reviews = p.reviews;
-    if (!Array.isArray(reviews) || !reviews.every(r => r && typeof r === 'object')) throw bad('reviews must be a list of objects');
-    const dir = this.reviewsDir();
-    /* The write goes to the real paths: .reviews and the log resolved through the kernel, so a symlink planted in
-       notesDir cannot carry the append outside the write roots or into a refused path (R6.1, R14.8). */
-    let file: string;
-    try {
-      const d = realPath(dir);
-      if (d.symlink && !d.exists) throw new PathError('refused_path', `${dir}: a dangling symlink`);
-      this.server.auth.checkWrite(d.real);
-      if (!d.exists) fs.mkdirSync(d.real, { recursive: true, mode: 0o700 });
-      const f = realPath(path.join(d.real, `${this.server.cfg.host}.jsonl`));
-      if (f.symlink && !f.exists) throw new PathError('refused_path', `${f.real}: a dangling symlink`);
-      file = this.server.auth.checkWrite(f.real);
-    } catch (e) { throw new ProtoError('refused_path', e.message); }
-    const { lines, anchored } = await this.anchorReviews(reviews, this.byOf(p.by, client));
-    if (lines.length) fs.appendFileSync(file, lines.map(r => JSON.stringify(r) + '\n').join(''), { mode: 0o600 });
-    return Object.keys(anchored).length ? { dir, appended: lines.length, anchored } : { dir, appended: lines.length };
-  }
-  /* Stable card ids. A card without a block anchor is `path#N` (its head line), so its reviews orphan as soon as
-     a line above it is added or removed. The first review of such a card mints a block anchor on its head line
-     (` ^xxxxx`, an edit like every write here) and is logged under `path#^xxxxx`; the card's earlier reviews,
-     under the old id, are copied into this host's log under the new one (`from` names the old id; a copy already
-     made is not repeated), so its history follows it. The old lines stay and match no card. A review whose card
-     is not found in the current text is logged as given. */
-  async anchorReviews(reviews: Record<string, unknown>[], by: By): Promise<{ lines: Record<string, unknown>[]; anchored: Record<string, string> }> {
-    const out = reviews.map(r => ({ ...r })), copies: Record<string, unknown>[] = [], anchored: Record<string, string> = {};
-    const bases = new Map<string, string | null>();
-    for (const r of out) {
-      const m = typeof r.card === 'string' ? UNANCHORED_CARD.exec(r.card) : null;
-      if (!m) continue;
-      const old = `${m[1]}#${m[2]}`;
-      if (!bases.has(old)) {
-        let base: string | null = null;
-        try { base = await this.anchorCard(m[1], Number(m[2]), by); } catch (e) { this.log.warn('notes', { anchor: old, error: e.code || e.message }); }
-        bases.set(old, base);
-        if (base) { anchored[old] = base; copies.push(...this.copiedReviews(old, base)); }
-      }
-      const base = bases.get(old);
-      if (base) r.card = base + m[3];
-    }
-    return { lines: [...copies, ...out], anchored };
-  }
-  /* The anchored id (`path#^label`) of the card whose head is line LINE of the note PATH, minting the anchor when
-     it has none; null when no card starts there. */
-  async anchorCard(id: string, line: number, by: By): Promise<string | null> {
-    const sb = this.noteBuffer(id, false), text = sb.text;
-    const card = parseFile(id, text, this.G).cards.find(c => c.line === line);
-    if (!card) return null;
-    const lines = text.split('\n'), head = lines[line - 1];
-    const have = this.G.anchor.exec(head);
-    if (have) return `${id}#^${have[1]}`;
-    const taken = new Set<string>();
-    for (const l of lines) { const am = this.G.anchor.exec(l); if (am) taken.add(am[1]); }
-    const label = freeAnchor(taken);
-    const keep = head.trimEnd(), added = ` ^${label}`;
-    const am = this.G.anchor.exec(keep + added);
-    if (!am || am[1] !== label) return null;   // a grammar whose anchors this line cannot carry: leave the card as is
-    let pos = 0; for (let i = 0; i < line - 1; i++) pos += lines[i].length + 1;
-    await this.editBuffer(sb, [[pos + keep.length, head.slice(keep.length), added]], by);
-    this.log.info('notes', { anchor: `${id}#^${label}`, was: `${id}#${line}` });
-    return `${id}#^${label}`;
-  }
-  /* The logged reviews of the card OLD (and its #fwd/#rev/#cN siblings) not yet copied to BASE, as copies. */
-  copiedReviews(old: string, base: string): Record<string, unknown>[] {
-    const all = this.readReviews().reviews as Record<string, unknown>[];
-    const key = (r: Record<string, unknown>, card: unknown) => JSON.stringify([card, r.t, r.g]);
-    const done = new Set(all.filter(r => typeof r.from === 'string' && typeof r.card === 'string' && (r.card === base || r.card.startsWith(base + '#'))).map(r => key(r, r.from)));
-    const out: Record<string, unknown>[] = [];
-    for (const r of all) {
-      if (typeof r.card !== 'string' || typeof r.from === 'string') continue;
-      const m = UNANCHORED_CARD.exec(r.card);
-      if (!m || `${m[1]}#${m[2]}` !== old || done.has(key(r, r.card))) continue;
-      out.push({ ...r, card: base + m[3], from: r.card });
-    }
-    return out;
+  private reviewStorage(): ReviewStorage<string> {
+    const dir = path.join(this.root, '.reviews'), auth = this.server.auth;
+    return {
+      dir,
+      list() {
+        try { return fs.readdirSync(dir); } catch { return []; }
+      },
+      read(name) {
+        try { return fs.readFileSync(auth.checkRead(realPath(path.join(dir, name)).real), 'utf8'); }
+        catch { return null; }
+      },
+      prepareAppend(name) {
+        try {
+          const d = realPath(dir);
+          if (d.symlink && !d.exists) throw new PathError('refused_path', `${dir}: a dangling symlink`);
+          auth.checkWrite(d.real);
+          if (!d.exists) fs.mkdirSync(d.real, { recursive: true, mode: 0o700 });
+          const f = realPath(path.join(d.real, name));
+          if (f.symlink && !f.exists) throw new PathError('refused_path', `${f.real}: a dangling symlink`);
+          return auth.checkWrite(f.real);
+        } catch (e) { throw new ProtoError('refused_path', e.message); }
+      },
+      append(file, text) { fs.appendFileSync(file, text, { mode: 0o600 }); },
+    };
   }
 
   /* ---------- the server commands (§11.3) ---------- */
   defineCommands() {
     const { server } = this;
     const ready = () => this.ready.catch(() => {});
-    const def = (cmd: string, fn: CommandFn) => server.defineCommand(cmd, async (client, args, ctx, buf) => { await ready(); return fn(client, param(args), args, ctx, buf); });
-    def('notes-nodes', (c, p) => {
-      const lim = Number.isInteger(p.limit) ? p.limit : typeof p.limit === 'string' && /^\d+$/.test(p.limit) ? Number(p.limit) : Infinity;
-      return { value: { root: this.root, nodes: this.derived().nodes.slice(0, lim) } };
+    const def = (cmd: string, fn: CommandFn) => server.defineCommand(cmd, async (client, args, ctx, buf) => {
+      await ready(); return fn(client, boardParams(args), args, ctx, buf);
     });
-    def('notes-file-by-id', (_c, _p, [id]) => ({ value: typeof id === 'string' ? this.derived().byNoteId.get(id) ?? null : null }));
-    def('notes-links', () => { const d = this.derived(); return { value: { files: d.files, links: d.links, backlinks: d.backlinks, outlinks: d.outlinks } }; });
-    def('notes-cards', () => ({ value: { root: this.root, exists: this.exists(), cards: this.derived().cards } }));
-    def('notes-reviews', () => ({ value: this.readReviews() }));
-    def('notes-reviews-append', async (c, p) => ({ value: await this.appendReviews(c, p) }));
-    def('notes-tasks', () => ({ value: { host: server.cfg.host, tasks: this.derived().tasks } })); // local Markdown board, not Brain
+    const host = {
+      grammar: () => this.G,
+      tasks: () => this.derived().tasks,
+      open: (raw: unknown, create: boolean) => this.noteBuffer(raw, create),
+      id: (b: SBuf) => b.id,
+      text: (b: SBuf) => b.text,
+      exists: (id: string) => !!(server.buffers.byId.get(id) || this.bufferFor(id) || fs.existsSync(path.join(this.root, id))),
+      edit: (b: SBuf, ops: [number, string, string][], by: By) => this.editBuffer(b, ops, by),
+      save: (b: SBuf) => server.buffers.save(b),
+      template: (day: string) => {
+        const tpl = this.L.get('journal-template');
+        if (typeof tpl === 'function') return this.L.S.callProc(tpl, [day]);
+        return typeof tpl === 'string' ? tpl.replace(/<day>/g, day) : `# ${day}\n\n`;
+      },
+      bad,
+      log: (fields: Record<string, unknown>) => this.log[fields.error ? 'warn' : 'info']('notes', fields),
+    };
+    const writes = new BoardNoteWrites<SBuf, By>(host), reviews = this.reviewStorage();
+    for (const cmd of BOARD_READS) def(cmd, (_c, _p, args) =>
+      ({ value: boardRead(this, this.root, server.cfg.host, () => this.exists(), cmd, args) }));
+    def('notes-reviews', () => ({ value: readReviews(reviews) }));
+    def('notes-reviews-append', async (c, p) =>
+      ({ value: await appendReviews(host, reviews, server.cfg.host, p.reviews, () => this.byOf(p.by, c)) }));
     def('notes-task', (c, p, args) => {
       const id = typeof args[0] === 'string' ? args[0] : p.id;
-      const t = this.findTask(id);
+      const t = writes.findTask(id);
       if (!t) throw bad(`no task ${id}`);
       return { value: t };
     });
-    def('notes-task-set', (c, p) => this.taskSet(c, p));
-    def('notes-journal', (c, p) => this.journal(c, p));
-    def('notes-append', (c, p) => this.append(c, p));
-    def('notes-fill', (c, p) => this.fill(c, p));
+    def('notes-task-set', (c, p) => writes.taskSet(p, this.byOf(p.by, c)));
+    def('notes-journal', (c, p) => writes.journal(p, this.byOf(p.by, c)));
+    def('notes-append', (c, p) => writes.append(p, this.byOf(p.by, c)));
+    def('notes-fill', (c, p) => writes.fill(p, this.byOf(p.by, c)));
     def('notes-info', () => ({ value: { root: this.root, exists: this.exists(), gen: this.gen, files: this.files.size, ready: true, startup: this.startup, watch: this.recursiveWatch ? 'recursive' : 'sweep', worker: !!this.worker } }));
     def('notes-rebuild', async () => ({ value: await this.rebuild() }));
-    def('notes-ambiguous-links', () => ({ value: this.derived().ambiguous }));
     def('notes-grammar', () => ({ value: this.grammar }));
   }
 

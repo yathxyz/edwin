@@ -606,19 +606,22 @@ C-c C-k aborts the rebase."
   "#t in the server image (edwind), #f in a frame runtime."
   (if (bound? '%image-server?) (%image-server?) (not (selected-frame))))
 
+(define (image-local?)
+  "#t when this standalone Edwin owns its Scheme image."
+  (and (bound? '%image-local?) (%image-local?)))
+
 (define (edwind-required name reason)
-  "Explain why NAME needs edwind when it has no local implementation."
-  (signal 'server-only name
-          (string-append reason ". Start edwind with edwin --daemon, then attach with edwinclient.")))
+  "Report that NAME is unavailable in this runtime and explain why."
+  (signal 'server-only name reason))
 
 (define (declare-definitional head)
   "Make forms whose head is the symbol HEAD definitional (R4.14): logged and replicated like define."
-  (when (image-server?) (%declare-definitional head))
+  (when (or (image-server?) (image-local?)) (%declare-definitional head))
   head)
 
 (define-syntax on-server
   (syntax-rules ()
-    ((_ body ...) (if (image-server?) (begin body ...) #f))))
+    ((_ body ...) (if (or (image-server?) (image-local?)) (begin body ...) #f))))
 
 (define-syntax on-frames
   (syntax-rules ()
@@ -638,7 +641,7 @@ C-c C-k aborts the rebase."
 
 (define (image--require-server)
   (unless (bound? '%image-command)
-    (edwind-required "image commands" "the shared image log and daemon lifecycle belong to edwind")))
+    (edwind-required "image commands" "this runtime does not own a Scheme image")))
 
 (define (image--command . args)
   (image--require-server)
@@ -653,14 +656,15 @@ generation, time and origin, newest last."
 
 (define-command (image-compact)
   "Drop image-log entries superseded by a later definition of the same name.
-The image epoch changes, so every frame restarts its runtime."
+Attached frames reload their runtimes; standalone uses the new log on its next start."
   (interactive) (:where 'server)
   (let ((r (image--command "image-compact")))
     (message "Image compacted: ~a dropped, ~a kept" (image-result-field r 'dropped) (image-result-field r 'kept))))
 
 (define-command (image-reset confirm)
   "Move the image log aside as image.<time>.jsonl and start fresh at generation 0.
-Every frame restarts its runtime.  CONFIRM must be the string yes."
+Attached frames reload their runtimes; standalone uses the new log on its next start.
+CONFIRM must be the string yes."
   (interactive (begin (image--require-server) "sReset the image log (the old log is kept aside)? Type yes: ")) (:where 'server)
   (if (equal? confirm "yes")
       (let ((r (image--command "image-reset" #t)))
@@ -689,8 +693,8 @@ reset the log.  CONFIRM must be the string yes."
           (message "~a image entries failed at replay; see *Messages*" (length problems))))))
 
 (define-command (image-revert-entry gen)
-  "Remove the image-log entry with generation GEN; every frame rebuilds its runtime
-without it.  The server image keeps the definition until its next start."
+  "Remove the image-log entry with generation GEN. Attached frames reload.
+The image owner uses the new log on its next start."
   (interactive (begin (image--require-server) "nRevert image entry (generation): ")) (:where 'server)
   (let ((r (image--command "image-revert-entry" gen)))
     (message "Image entry ~a reverted: ~a" gen (image-result-field r 'form))))
@@ -728,22 +732,20 @@ empty).  image-rollback returns to it later."
   (%show-special "*image-generations*" (image-generations-text)))
 
 (define-command (image-rollback id confirm)
-  "Replace the image log by generation ID (the current log is kept as a new
-generation first) and restart edwind, so the server image and every frame
-rebuild from it.  CONFIRM must be the string yes."
-  (interactive (begin (image--require-server) "nRoll the image back to generation: \nsRoll back and restart edwind? Type yes: ")) (:where 'server)
+  "Replace the image log by generation ID, keeping a copy of the old log.
+Restart the image owner to load it. CONFIRM must be the string yes."
+  (interactive (begin (image--require-server) "nRoll the image back to generation: \nsRoll back and restart the Scheme image? Type yes: ")) (:where 'server)
   (if (equal? confirm "yes")
       (let ((r (image--command "image-rollback" id #t #t)))
-        (message "Image rolled back to generation ~a; edwind restarts" (image-result-field r 'id)))
+        (message "Image rolled back to generation ~a; the image owner restarts" (image-result-field r 'id)))
       (message "Image rollback cancelled")))
 
 (define-command (image-restart confirm)
-  "Restart edwind: the server image is rebuilt from the shipped Scheme, init.scm
-and the image log; unsaved buffers survive in the journals.  Leaves safe mode.
-CONFIRM must be the string yes."
-  (interactive (begin (image--require-server) "sRestart edwind? Type yes: ")) (:where 'server)
+  "Rebuild the Scheme image from the shipped Scheme, init.scm and the image log.
+Leaves safe mode. CONFIRM must be the string yes."
+  (interactive (begin (image--require-server) "sRestart the Scheme image? Type yes: ")) (:where 'server)
   (if (equal? confirm "yes")
-      (begin (image--command "image-restart" #t) (message "edwind restarts"))
+      (begin (image--command "image-restart" #t) (message "The image owner restarts"))
       (message "Restart cancelled")))
 
 ;;; emacs.scm ends here

@@ -51,6 +51,55 @@ pub(crate) fn configure_child_session(command: &mut std::process::Command, kill_
     }
 }
 
+/// Darwin has no close_range(CLOEXEC). Inspect the fork child's own descriptor table, including
+/// descriptors opened by other threads before fork and descriptors above a lowered soft limit.
+#[cfg(target_os = "macos")]
+pub(crate) fn configure_child_session(command: &mut std::process::Command) -> std::io::Result<()> {
+    use std::io::Error;
+    use std::os::unix::process::CommandExt;
+
+    // Darwin's libproc proc_pidinfo wraps the proc_info syscall. A null buffer estimates the
+    // size in bytes; allocate before fork, with room for new descriptors including Rust's
+    // exec-error pipe. The child fails closed if the table has grown past this budget.
+    let size = unsafe {
+        libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
+    };
+    if size <= 0 {
+        return Err(Error::last_os_error());
+    }
+    let entry = libc::PROC_PIDLISTFD_SIZE;
+    let count = size / entry + 32;
+    let bytes = count.checked_mul(entry).ok_or_else(|| Error::from_raw_os_error(libc::EMFILE))?;
+    let mut fds = Vec::<libc::proc_fdinfo>::with_capacity(count as usize);
+    // SAFETY: the hook uses only async-signal-safe operations and the libproc syscall wrapper
+    // with an already allocated, correctly aligned buffer. Keep Rust's own exec-error pipe
+    // open until exec (mark it CLOEXEC along with all the other non-stdio descriptors).
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(Error::last_os_error());
+            }
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            let n = libc::proc_pidinfo(
+                libc::getpid(), libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), bytes,
+            );
+            if n <= 0 {
+                return Err(Error::last_os_error());
+            }
+            if n >= bytes || n % entry != 0 {
+                return Err(Error::from_raw_os_error(libc::EMFILE));
+            }
+            for fd in std::slice::from_raw_parts(fds.as_ptr(), (n / entry) as usize) {
+                if fd.proc_fd >= 3 && libc::fcntl(fd.proc_fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+                    return Err(Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
 pub fn run_daemon(flag: &str) -> String {
     use std::os::unix::process::CommandExt;
 
@@ -88,10 +137,10 @@ pub fn user_socket() -> Option<OsString> {
 
 pub fn no_daemon(tried: &[OsString]) -> String {
     if tried.is_empty() {
-        "no edwind to attach to: neither EDWIN_SOCKET nor XDG_RUNTIME_DIR is set; give --socket PATH, or set XDG_RUNTIME_DIR and start one with `edwin --daemon`. Use `edwin` to edit without a daemon".into()
+        "no edwind to attach to: neither EDWIN_SOCKET nor XDG_RUNTIME_DIR is set; check --socket or EDWIN_SOCKET. Use `edwin` standalone".into()
     } else {
         format!(
-            "no edwind answers at {}; start one with `edwin --daemon`, or give -a. Use `edwin` to edit without a daemon",
+            "no edwind answers at {}; check --socket or EDWIN_SOCKET. Use `edwin` standalone",
             tried.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join(" or ")
         )
     }
@@ -239,14 +288,25 @@ pub fn open_for_read(p: &Path, follow_links: bool) -> std::io::Result<std::fs::F
         .open(p)
 }
 
-pub fn append_file(p: &Path, text: &[u8]) -> std::io::Result<()> {
-    std::fs::OpenOptions::new()
+pub fn require_single_link_file(file: &std::fs::File) -> std::io::Result<()> {
+    let m = file.metadata()?;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(std::io::Error::other("expected an unaliased regular file"));
+    }
+    Ok(())
+}
+
+pub fn append_file(p: &Path, text: &[u8], single_link: bool) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(p)
-        .and_then(|mut f| f.write_all(text))
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | if single_link { libc::O_NOFOLLOW } else { 0 })
+        .open(p)?;
+    if single_link {
+        require_single_link_file(&file)?;
+    }
+    file.write_all(text)
 }
 
 /// Stage an ordinary write in the same directory. Links keep their inode and take already encoded bytes.
@@ -536,12 +596,29 @@ fn handle(sig: libc::c_int, f: libc::sighandler_t) {
 }
 
 pub fn install_signals() -> Result<(), &'static str> {
-    // SAFETY: pipe2 fills the array; the descriptors live as long as the process.
-    unsafe {
-        let mut fds = [0 as RawFd; 2];
-        if libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) == 0 {
-            SIG_PIPE = fds;
+    #[cfg(not(target_os = "macos"))]
+    {
+        // SAFETY: pipe2 fills the array; the descriptors live as long as the process.
+        let mut fds = [-1; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
+            return Err("cannot open the signal pipe");
         }
+        unsafe { SIG_PIPE = fds };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::IntoRawFd;
+
+        // Darwin has no pipe2. Rust's pipe handles close-on-exec for both ends.
+        let (reader, writer) = std::io::pipe().map_err(|_| "cannot open the signal pipe")?;
+        for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
+            // SAFETY: fcntl only reads and updates the owned descriptor's status flags.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                return Err("cannot make the signal pipe nonblocking");
+            }
+        }
+        unsafe { SIG_PIPE = [reader.into_raw_fd(), writer.into_raw_fd()] };
     }
     for &s in SIGNALS {
         handle(
@@ -884,7 +961,7 @@ pub fn poll_fds() -> Vec<(RawFd, i16)> {
             (s.stream.as_raw_fd(), libc::POLLIN | out)
         }))
     });
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     crate::proc::poll_fds(|fd, events| fds.push((fd, events)));
     fds
 }
@@ -908,7 +985,7 @@ fn decode(carry: &mut Vec<u8>, bytes: &[u8]) -> OsString {
 /// child's output or exit, and collect what arrived.
 pub fn wait(timeout: i32) -> Ready {
     let mut ready = Ready::default();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let timeout = match crate::proc::until_deadline() {
         Some(d) => {
             let ms = d.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
@@ -951,7 +1028,7 @@ pub fn wait(timeout: i32) -> Ready {
                 revents: 0,
             });
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (children, tags) = {
             let children = fds.len();
             let tags = crate::proc::add_fds(&mut fds);
@@ -1049,7 +1126,7 @@ pub fn wait(timeout: i32) -> Ready {
                 ready.socket_lines.push((id, None));
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         crate::proc::service(&fds[children..], &tags, &mut ready.procs);
     });
     ready

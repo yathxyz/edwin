@@ -20,6 +20,23 @@ interface NotesApi {
 'use strict';
 const { L, Ed } = globalThis, { CMD, D, signal, intern, arr, listOf } = L;
 const { bol, eol } = Ed;
+const boardRequest = async ([name, json]: SchemeValue[]) => {
+  const command = L.S.str(name);
+  if (!command.startsWith('notes-')) return signal('user-error', 'Expected a notes board command');
+  let args: unknown = [];
+  if (json !== undefined && json !== false) {
+    try { args = JSON.parse(L.S.str(json)); }
+    catch { return signal('user-error', 'Board arguments must be a JSON array'); }
+  }
+  if (!Array.isArray(args)) return signal('user-error', 'Board arguments must be a JSON array');
+  const result = await Ed.sync.call({ cmd: command, args });
+  if (result.error) return signal(result.error.condition, result.error.report);
+  return Ed.sync.fromJSON(result.value);
+};
+const boardProcedure = D('notes-board-request', 'COMMAND [JSON-ARGUMENTS]', 'Call a board endpoint using its JSON arguments and return the result as Scheme data.', boardRequest) as SchemeProcedure;
+boardProcedure.gen = function* (args): SchemeGen {
+  return (yield new L.S.Block(boardRequest(args), 'the board request')) as SchemeValue;
+};
 const DAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const DAY_LONG = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const MONTH = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];

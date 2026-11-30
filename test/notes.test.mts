@@ -586,7 +586,7 @@ test('Stable card ids: a Markdown heading card keeps its tags and heading identi
 });
 
 test('Stable card ids: a minted label never collides with an anchor of the file', async () => {
-  const { freeAnchor } = await import('../server/notes.mts');
+  const { freeAnchor } = await import('../src/board-reviews.mts');
   const seq = ['aaaaa', 'bbbbb', 'ccccc'];
   assert.equal(freeAnchor(new Set(['aaaaa', 'bbbbb']), () => seq.shift()!), 'ccccc');
   assert.throws(() => freeAnchor(new Set(['zzzzz']), () => 'zzzzz', 5), /no free anchor label/);

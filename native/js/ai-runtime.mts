@@ -1,15 +1,29 @@
 // The native frame owns its AI jobs. It calls the shared owner directly, not through sync or a socket.
 import { installAi } from '../../server/ai.mts';
+import { installBrainHttpMemory } from '../../server/ai-brain-memory.mts';
+import { installAiExternal } from '../../server/ai-external.mts';
 import { byteLength } from '../../server/ai-owner.mts';
 import type { AiBuffer, AiClient, AiFrame, AiModels, AiOwner, AiThread, AiThreadOptions } from '../../server/ai-owner.mts';
-import { Gate, INFILL_DEADLINE_MS, MAX_CONCURRENT, ProviderModels, REQUEST_DEADLINE_MS, ROUND_RECEIVE } from '../../server/ai-models.mts';
-import type { ModelsPlatform } from '../../server/ai-models.mts';
-import type { Backend, RoundDelta, RoundResult } from '../../server/models.mts';
+import { DEFAULT_BACKEND, DEFAULT_TIERS, Gate, INFILL_DEADLINE_MS, isChatBackend, isLoopbackHost, MAX_CONCURRENT, ProviderModels, RoundDelta } from '../../server/ai-models.mts';
+import type { ModelHttpResponse, ModelURL } from '../../server/ai-models.mts';
+import type { Backend, RoundResult } from '../../server/ai-models.mts';
+import { defineModelAccounting, driveModelRoundG, legacyModelCaller, ModelAccounting } from '../../server/ai-model-accounting.mts';
+import { installSchemeHttp } from '../../server/scheme-http.mts';
+import type { SchemeHttpHop } from '../../server/scheme-http.mts';
 import { Aborted, jsonToScheme } from '../../server/scheme-values.mts';
 import type { WireMessage } from '../../server/proto.mts';
 import type { SchemeGen } from '../../server/threads.mts';
+import { merge3 } from '../../src/disk-merge.mts';
+import { installStandaloneAnchors } from './anchors-runtime.mts';
+import { standaloneExternal } from './ai-external-runtime.mts';
+import { installStandaloneBoard } from './board-runtime.mts';
+import { installStandaloneHistory } from './history-runtime.mts';
+import { installStandaloneImage } from './image-runtime.mts';
 import { installStandaloneNotes } from './notes-runtime.mts';
+import { standaloneUsageStorage } from './model-usage-storage.mts';
+import { installStandalonePi, standalonePiStorage } from './pi-runtime.mts';
 import { installStandaloneProcesses } from './process-runtime.mts';
+import { brainProjectionCredential, installStandaloneProjector } from './projector-runtime.mts';
 
 type NativeUrl = { url: string; protocol: string; hostname: string; port: string; origin: string; pathname: string; search: string };
 type HttpEvent = { status?: number; headers?: Record<string, string>; chunk?: Uint8Array; done?: boolean; error?: boolean };
@@ -18,12 +32,12 @@ interface AiNatives extends EdNatives {
   aiHttpStart(url: string, method: string, headers: Record<string, string>, body: string, deadlineMs: number, maxBytes: number): number;
   aiHttpPoll(id: number): HttpEvent | null;
   aiHttpCancel(id: number): void;
-  decodeUtf8(bytes: Uint8Array, normalize?: boolean): string | null;
+  decodeUtf8(bytes: Uint8Array, normalize?: boolean, replaceMalformed?: boolean): string | null;
 }
 const N = globalThis.__n as AiNatives;
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-// V8 has no DOM AbortController. Only the model transport owns these signals.
+// V8 has no DOM AbortController. The native transports use this cancellation subset.
 class AbortRound {
   private reason: unknown;
   private readonly listeners = new Set<() => void>();
@@ -39,14 +53,22 @@ class AbortRound {
   removeEventListener(_event: 'abort', fn: () => void) { this.listeners.delete(fn); }
 }
 
-function openHttp(S: typeof L.S): ModelsPlatform['open'] {
+function parseNativeHttpUrl(raw: string, fragments = false): ModelURL | null {
+  const at = fragments ? raw.indexOf('#') : -1;
+  const u = N.aiHttpUrl(at === -1 ? raw : raw.slice(0, at));
+  const hash = at === -1 ? '' : raw.slice(at);
+  return u && { ...u, href: u.url + hash, host: u.hostname + (u.port ? ':' + u.port : ''), hash, username: '', password: '' };
+}
+
+function openHttp(S: typeof L.S, replaceMalformed = false): (request: SchemeHttpHop) => Promise<ModelHttpResponse> {
   const fail = () => new S.SchemeError('http-error', 'AI model transport failed', []);
   return async ({ url, method, headers, body, deadline, maxBytes, signal }) => {
     signal.throwIfAborted();
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new S.SchemeError('timeout', 'AI request passed its deadline', []);
-    const id = N.aiHttpStart(url, method, headers, body ?? '', remaining, maxBytes);
-    let closed = false, tail: Uint8Array | undefined;
+    // :timeout 0 disables the Scheme deadline, not the native hop's hard upper bound.
+    const id = N.aiHttpStart(url, method, headers, body ?? '', Math.min(remaining, 24 * 60 * 60 * 1000), maxBytes);
+    let closed = false, ended = false, tail: Uint8Array | undefined;
     const cancel = () => {
       if (closed) return;
       closed = true;
@@ -68,10 +90,16 @@ function openHttp(S: typeof L.S): ModelsPlatform['open'] {
       const head = await event();
       if (head.status === undefined || !head.headers) throw fail();
       return { status: head.status, headers: head.headers, cancel, async next() {
+        if (ended) return null;
         try {
           for (;;) {
             const item = await event();
-            if (item.done) { if (tail) throw fail(); cancel(); return null; }
+            if (item.done) {
+              ended = true; cancel();
+              if (!tail) return null;
+              if (!replaceMalformed) throw fail();
+              return N.decodeUtf8(tail, false, true);
+            }
             if (!item.chunk) throw fail();
             let bytes = item.chunk;
             if (tail) {
@@ -82,11 +110,12 @@ function openHttp(S: typeof L.S): ModelsPlatform['open'] {
             let i = bytes.length - 1;
             while (i >= 0 && (bytes[i] & 0xc0) === 0x80 && bytes.length - i < 4) i--;
             if (i >= 0) {
-              const start = bytes[i], width = start < 0xc0 ? 1 : start < 0xe0 ? 2 : start < 0xf0 ? 3 : 4;
+              const start = bytes[i];
+              const width = start >= 0xc2 && start <= 0xdf ? 2 : start >= 0xe0 && start <= 0xef ? 3 : start >= 0xf0 && start <= 0xf4 ? 4 : 1;
               if (bytes.length - i < width) { tail = bytes.slice(i); bytes = bytes.subarray(0, i); }
             }
             if (!bytes.length) continue;
-            const text = N.decodeUtf8(bytes);
+            const text = N.decodeUtf8(bytes, false, replaceMalformed);
             if (text === null) throw fail();
             if (text) return text;
           }
@@ -98,7 +127,8 @@ function openHttp(S: typeof L.S): ModelsPlatform['open'] {
 
 function install() {
   const { Ed, L, EdNativeHost: H } = globalThis, { E } = Ed, { S } = L;
-  installStandaloneNotes();
+  Ed.hooks.mergeDisk = merge3;
+  const notes = installStandaloneNotes();
   const log = { error: console.error, warn: console.warn, info: console.info, debug: console.debug };
   const conditionOf: AiOwner['conditionOf'] = e => ({ condition: e instanceof S.SchemeError ? e.kind : 'error',
     report: e instanceof S.SchemeError ? S.errorMessage(e) : 'AI operation failed', restarts: [], backtrace: [] });
@@ -128,7 +158,56 @@ function install() {
     if (text === null) throw fail('AI configuration is not UTF-8');
     return text;
   };
-  let config: { models?: unknown; configDir?: string; stateDir?: string; refusePaths?: string[] } = {};
+  const open = openHttp(S);
+  const brainTokenPath = (owner: boolean) => {
+    const file = H.env(owner ? 'BRAIN_OWNER_TOKEN_FILE' : 'BRAIN_TOKEN_FILE');
+    return file && (absolute(file) ? file : H.join(H.CWD, file));
+  };
+  const brainConnection = (prefix: readonly unknown[]) => {
+    const owner = prefix.at(-1) === '--owner';
+    const count = prefix.length - Number(owner), program = prefix[0], script = prefix[count - 1];
+    if (typeof program !== 'string' || !(count === 1 && /(?:^|[/\\])brain(?:\.exe)?$/i.test(program)
+      || count >= 2 && /(?:^|[/\\])python(?:3(?:\.\d+)?)?(?:\.exe)?$/i.test(program)
+        && typeof script === 'string' && /(?:^|[/\\])brain_cli\.py$/i.test(script)
+        && prefix.slice(1, count - 1).every((flag, i, flags) =>
+          flag === '-I' || flag === '-B' || flag === '-u' || flag === '-Xutf8'
+          || flag === '-X' && flags[i + 1] === 'utf8' || flag === 'utf8' && flags[i - 1] === '-X'))) return null;
+    const raw = H.env('BRAIN_URL'), file = brainTokenPath(owner);
+    const url = raw && !raw.includes('?') ? N.aiHttpUrl(raw) : null;
+    if (!url || !file || url.protocol !== 'https:' && !isLoopbackHost(url.hostname)) return null;
+    let token: string | undefined;
+    try { token = readText(file, 64 * 1024)?.trim(); } catch { /* Report only the error category. */ }
+    if (!token || !/^[!-~]+$/.test(token)) throw fail('Brain token file is not readable or is invalid');
+    return { recipient: url.origin + url.pathname.replace(/\/+$/, ''), credential: file, token, fixedLoopback: isLoopbackHost(url.hostname) };
+  };
+  Ed.hooks.brainTaskPages = prefix => {
+    // The stock CLI has no --offset. Read its documented HTTP API with the same
+    // launch identity, without forwarding a token across redirects or between pages.
+    const connection = brainConnection(prefix);
+    if (!connection) return undefined;
+    const base = `${connection.recipient}/v1/tasks`;
+    const headers = { authorization: `Bearer ${connection.token}` };
+    const timeout = Number(L.get('brain-timeout'));
+    const deadline = Date.now() + (timeout > 0 && timeout <= 3600 ? timeout * 1000 : 15_000);
+    const signal = new AbortRound();
+    return async (limit, offset) => {
+      try {
+        const reply = await open({ url: `${base}?state=open&limit=${limit}&offset=${offset}`,
+          method: 'GET', headers, body: '', deadline, maxBytes: 4 * 1024 * 1024, fixedLoopback: connection.fixedLoopback, signal });
+        try {
+          if (reply.status !== 200) throw fail(`Brain returned HTTP ${reply.status} when reading open tasks`);
+          let json = '', chunk;
+          while ((chunk = await reply.next()) !== null) json += chunk;
+          try { return JSON.parse(json); }
+          catch { throw fail('Brain returned invalid task JSON'); }
+        } finally { reply.cancel(); }
+      } catch (e) {
+        if (e instanceof S.SchemeError && e.kind === 'user-error') throw e;
+        throw fail('Brain could not be reached while reading open tasks');
+      }
+    };
+  };
+  let config: { models?: unknown; brain?: unknown; configDir?: string; stateDir?: string; refusePaths?: string[] } = {};
   let configError = '';
   try {
     const text = readText(configFile, 1024 * 1024);
@@ -142,23 +221,51 @@ function install() {
       config = obj;
     }
   } catch { configError = 'Could not read AI model settings from edit.json; check the file and restart Edwin.'; }
-  const protectedRoots = [H.STATE_DIR, config.stateDir, credentialDir, '~/.ssh', '~/.config/systemd', '~/.local/share/systemd', ...(config.refusePaths ?? [])]
+  const brainTokens = [brainTokenPath(false), brainTokenPath(true)].filter((p): p is string => !!p);
+  const resolvedRoots = (paths: (string | null | undefined)[]) => paths
     .filter((p): p is string => !!p).flatMap(p => [H.resolve(p), H.truename(p)]);
-  if (config.configDir && H.env('EDWIND_CONFIG')) {
-    const dir = H.resolve(config.configDir);
-    Ed.host.userConfig = name => /^[a-zA-Z0-9_.-]+\.scm$/.test(name) ? Ed.host.readFile?.(H.join(dir, name)) ?? null : null;
+  const privateRoots = resolvedRoots([credentialDir, ...brainTokens, '~/.ssh', '~/.config/systemd',
+    '~/.local/share/systemd', ...(config.refusePaths ?? [])]);
+  const protectedRoots = [...privateRoots, ...resolvedRoots([H.STATE_DIR, config.stateDir])];
+  const underProtected = (file: string, roots: string[]) => roots.some(root => file === root || relative(file, root) !== null ||
+    N.windows() && file.toLowerCase() === root.toLowerCase());
+  const protectedFile = (file: string) => underProtected(file, protectedRoots);
+  const protectedStateFile = (file: string) => protectedFile(file) || brainTokens.some(token => N.sameFile(file, token));
+  installStandaloneHistory(protectedStateFile);
+  installStandaloneAnchors(protectedStateFile);
+  installStandaloneBoard(notes, protectedStateFile);
+  const brainMemory: AiOwner['brainMemory'] = {
+    cancellation() {
+      const signal = new AbortRound();
+      return { signal, abort: () => signal.abort(new Aborted()) };
+    },
+    plan: installBrainHttpMemory(op => {
+      const setting = L.get('brain-program');
+      const prefix = setting === false ? ['brain'] : typeof setting === 'string' ? [setting] : L.arr(setting);
+      const connection = brainConnection(prefix);
+      if (!connection) throw fail('Reviewed Brain memory needs standard Brain CLI configuration with HTTPS or loopback HTTP');
+      const tags = op === 'add' ? L.arr(L.get('brain-note-tags')) : [];
+      if (tags.some(tag => typeof tag !== 'string')) throw fail('Set brain-note-tags to a list of tag strings');
+      const seconds = L.get('brain-timeout');
+      if (typeof seconds !== 'number' || !(seconds > 0 && seconds <= 3600)) throw fail('Set brain-timeout to a positive number of seconds');
+      return { ...connection, tags: tags as string[], timeout: Math.max(1, Math.round(seconds * 1000)) };
+    }, open),
+  };
+  const configDir = config.configDir && H.env('EDWIND_CONFIG') ? H.resolve(config.configDir) : H.CONFIG_DIR;
+  if (configDir !== H.CONFIG_DIR) {
+    Ed.host.userConfig = name => /^[a-zA-Z0-9_.-]+\.scm$/.test(name) ? Ed.host.readFile?.(H.join(configDir, name)) ?? null : null;
   }
   const readCredential = (name: string) => {
     if (!credentialDir || !/^[a-z0-9-]{1,32}$/.test(name)) return null;
     try { return readText(H.join(credentialDir, name), 64 * 1024)?.trim() || null; }
     catch { return null; }
   };
+  installStandaloneProjector(notes, config.brain, config.models, config.stateDir, readCredential);
+  const projectionCredential = brainProjectionCredential(config.brain);
+  const readModelCredential = (name: string) => name === projectionCredential ? null : readCredential(name);
   const models = new ProviderModels({
-    byteLength, readCredential, open: openHttp(S),
-    parseUrl(url) {
-      const u = N.aiHttpUrl(url);
-      return u && { ...u, href: u.url, host: u.hostname + (u.port ? ':' + u.port : ''), hash: '', username: '', password: '' };
-    },
+    byteLength, readCredential: readModelCredential, open,
+    parseUrl: parseNativeHttpUrl,
     async sleep(ms, signal) {
       signal.throwIfAborted();
       await new Promise<void>((resolve, reject) => {
@@ -229,6 +336,7 @@ function install() {
   let current: AiThread | null = null;
   function spawn(body: (thread: AiThread) => SchemeGen, opts: AiThreadOptions, command = false, typed: string | null = null): AiThread {
     const client = opts.client ?? null, frame = client ? frames.get(client)! : null;
+    const writer = opts.by?.kind === 'agent' ? `agent:${opts.by.agent}` : null;
     const ts = new S.ThreadState(opts.name ?? 'AI');
     ts.canSuspend = true;
     let buffer = opts.buffer ?? E.current, done = false, pending: { error: SchemeValue } | undefined;
@@ -253,6 +361,7 @@ function install() {
       await Promise.resolve();
       const gen = body(thread);
       let resume: { value: SchemeValue } | { error: SchemeValue } = { value: undefined };
+      const advance = () => 'error' in resume ? gen.throw(resume.error) : gen.next(resume.value);
       try {
         for (;;) {
           if (pending) { resume = pending; pending = undefined; }
@@ -262,7 +371,7 @@ function install() {
           let step: IteratorResult<SchemeValue, SchemeValue>;
           try {
             L.resetOps();
-            step = 'error' in resume ? gen.throw(resume.error) : gen.next(resume.value);
+            step = writer ? Ed.withOrigin(writer, advance) : advance();
           } finally {
             if (!command) { buffer = E.current; E.current = oldBuffer; }
             current = previous;
@@ -287,27 +396,36 @@ function install() {
     get current() { return current; },
     spawn: (body, opts) => spawn(body, opts),
   });
+  const external = standaloneExternal();
 
   const owner: AiOwner = {
     Ed, L, log, sha256: N.aiSha256, randomUUID: () => crypto.randomUUID(),
     isLoopback: url => models.isLoopback(url),
     recipient(endpoint) { const u = N.aiHttpUrl(endpoint); return u ? u.origin + u.pathname : null; },
+    brainMemory,
+    installExternal: api => installAiExternal(owner, api, external),
     threads: {
       get current() { return current; }, spawn,
-      *askReview(thread, kind, prompt, preview) {
+      *askReview(thread, kind, prompt, preview, launch) {
         const frame = E.frame;
         if (!frame || thread.frame?.id !== frame.id || thread.frame.closed) return { review: true, approved: false };
         const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
         thread.ask = cancel;
-        try { return yield new S.Block(Ed.hooks.aiReview!(kind, prompt, preview, cancel), 'AI review'); }
+        try {
+          const review = kind === 'ai-launch' && launch
+            ? external.review(launch, preview, cancel)
+            : Ed.hooks.aiReview!(kind, prompt, preview, cancel);
+          return yield new S.Block(review, 'AI review');
+        }
         finally { thread.ask = null; cancel.cancelled = true; cancel.onCancel?.(); }
       },
     },
     files: {
       identity, relative, absolute, config: configFile, resolve: H.resolve, canonical: H.truename,
-      protected: file => protectedRoots.some(root => file === root || relative(file, root) !== null || N.windows() && file.toLowerCase() === root.toLowerCase()),
+      protected: protectedFile,
       checkNamed(file) {
         // Credential files can be hard-linked out of their directory. Match by identity too.
+        for (const token of brainTokens) if (N.sameFile(file, token)) throw fail('Protected AI source');
         if (credentialDir) for (const name of models.credentials.keys())
           if (N.sameFile(file, H.join(credentialDir, name))) throw fail('Protected AI source');
       },
@@ -341,60 +459,65 @@ function install() {
     onDisconnect: fn => { disconnects.push(fn); }, conditionOf,
   };
   const gate = new Gate(MAX_CONCURRENT);
+  const stateRoot = H.resolve(config.stateDir || H.STATE_DIR);
+  const piStorage = standalonePiStorage(owner, stateRoot, file => underProtected(file, privateRoots));
+  owner.readPiChat = name => {
+    try { return piStorage.importChat(name); }
+    // The shared importer reports only public validation errors, never reader details.
+    catch (e) { throw fail(e instanceof Error ? e.message : 'Cannot import that saved pi log'); }
+  };
+  const usagePathKey = N.windows() ? (path: string) => path.toLowerCase() : (path: string) => path;
+  const usageTokenPaths = new Set(brainTokens.map(token => usagePathKey(H.resolve(token))));
+  const accounting = new ModelAccounting(S, standaloneUsageStorage(stateRoot, file => {
+    // A configured token must not become the usage ledger even if it does not exist yet.
+    if (usageTokenPaths.has(usagePathKey(file))) throw fail('Protected AI source');
+    owner.files.checkNamed(file);
+  }), log);
   const normalized = (value: SchemeValue) => value instanceof S.Sym ? value.name : value;
-  function* round(run: (signal: AbortRound, deadline: number) => AsyncGenerator<RoundDelta | typeof ROUND_RECEIVE, RoundResult>,
-      beginReceive: () => Generator<SchemeValue, void, SchemeValue>, timeout: number): Generator<SchemeValue, RoundResult, SchemeValue> {
-    const ticket = gate.acquire(), abort = new AbortRound();
-    const deadline = Date.now() + timeout;
-    const timer = setTimeout(() => abort.abort(new S.SchemeError('timeout', 'AI request passed its deadline', [])), timeout);
-    let stream: ReturnType<typeof run> | undefined;
-    try {
-      yield new S.Block(ticket.promise, 'a model slot');
-      abort.throwIfAborted();
-      stream = run(abort, deadline);
-      for (;;) {
-        const next = yield new S.Block(stream.next(), 'AI model response');
-        abort.throwIfAborted();
-        if (next.done) return next.value;
-        if (next.value === ROUND_RECEIVE) yield* beginReceive();
-        else yield next.value;
-      }
-    } finally {
-      clearTimeout(timer); abort.abort(new Aborted());
-      void stream?.return(undefined!).catch(() => {});
-      ticket.cancel();
-    }
-  }
   const sharedModels: AiModels = {
     backendNamed: (b, who) => models.backendNamed(normalized(b), who),
     infillBackend: b => models.infillBackend(normalized(b)),
     resolve: (b, tier, model) => models.resolve(b, tier, model),
     *singleRoundG(b, req, checkSend, receive) {
-      return yield* round((signal, deadline) => models.singleRound(b, req, { signal, deadline, checkSend }), receive, REQUEST_DEADLINE_MS);
+      const signal = new AbortRound();
+      return yield* accounting.trackG(gate, b, req, error => signal.abort(error), (deadline, usage) =>
+        driveModelRoundG(S, models.singleRound(b, req, { signal, deadline, checkSend, usage }), signal, receive), true);
     },
     *infillG(b, req, checkSend, receive) {
-      return yield* round((signal, deadline) => models.infill(b, req, { signal, deadline, checkSend }), receive, INFILL_DEADLINE_MS);
+      const signal = new AbortRound();
+      return yield* accounting.trackG(gate, b, req, error => signal.abort(error), deadline =>
+        driveModelRoundG(S, models.infill(b, req, { signal, deadline, checkSend }), signal, receive), true, INFILL_DEADLINE_MS);
     },
   };
   const boundary = installAi(owner, sharedModels);
   const currentBackend = () => {
     const value = models.backends.get(String(normalized(L.get('gptel-backend'))));
-    if (value && value.adapter !== 'llama-infill') return value;
-    for (const b of models.backends.values()) if (b.adapter !== 'llama-infill') return b;
+    if (value && isChatBackend(value)) return value;
+    const fallback = models.backends.get(DEFAULT_BACKEND);
+    if (fallback && isChatBackend(fallback)) return fallback;
+    const first = models.chatBackends().next().value;
+    if (first) return first;
     throw fail(configError || 'No chat backend configured. See docs/ai-backends.md.');
   };
-  const credential = (value: SchemeValue) => models.credential(S.str(value, 'credential'));
-  L.D('credential', 'name', 'An origin-bound handle to a configured model credential, never its value.', ([value]: SchemeValue[]) => credential(value));
-  L.D('credential-names', '', 'The configured model credential names.', () => S.listOf([...models.credentials.keys()]));
+  installSchemeHttp(L, models, {
+    parseUrl: url => parseNativeHttpUrl(url, true), byteLength, readCredential: readModelCredential, open: openHttp(S, true),
+    cancellation() {
+      const signal = new AbortRound();
+      return { signal, abort: reason => signal.abort(reason) };
+    },
+  });
   L.D('%current-backend', '', 'The backend gptel-backend names, or a configured default.', currentBackend);
   L.D('%backend', 'name-or-backend', 'Resolve a named chat backend.', ([b]: SchemeValue[]) => sharedModels.backendNamed(b));
   L.D('%backend-info', 'name-or-backend', 'Describe a configured model backend.', ([b]: SchemeValue[]) => jsonToScheme(S, models.backendInfo(sharedModels.backendNamed(b))));
   L.D('%backend-usable?', 'name-or-backend', 'Whether a configured model backend can be used.', ([b]: SchemeValue[]) => models.usable(sharedModels.backendNamed(b)));
   L.D('%gptel-note-buffer?', 'buffer', 'Whether BUFFER is a GPTel chat under the notes directory.', ([b]: SchemeValue[]) =>
     L.call('gptel-chat-buffer?', [b, H.truename(H.env('EDWIN_NOTES_DIR') || H.join(H.HOME, 'notes'))]));
-  const first = [...models.backends.values()].find(b => b.adapter !== 'llama-infill');
+  const first = models.chatBackends().next().value;
   if (first) L.set('gptel-backend', first.name);
+  L.defvar('gptel-tiers', jsonToScheme(S, models.backends.get(DEFAULT_BACKEND)?.tiers || DEFAULT_TIERS), 'Alist of tier name to model for the default backend (R12.6).');
+  defineModelAccounting(S, accounting, (name, args, doc, fn) => L.D(name, args, doc, fn));
   installGptel(owner, sharedModels, boundary);
+  installStandalonePi(owner, sharedModels, boundary, piStorage, notes);
   for (const name of ['models.scm', 'gptel.scm', 'ai-agent.scm']) L.evalText(N.shippedConfig(name)!);
   Ed.hooks.localAi = {
     async call(cmd, args, buffer) {
@@ -414,7 +537,7 @@ function install() {
       return spawn(() => S.applyG(proc, args), { client, name: L.cmdName(proc), buffer: E.current }, true, typed).done;
     },
   };
-  return configError;
+  return configDir;
 }
 
 // Use the same legacy source policy and provider as ai-request; the Scheme wrapper owns UI callbacks and markers.
@@ -422,55 +545,47 @@ function installGptel(owner: AiOwner, models: AiModels, boundary: ReturnType<typ
   const { Ed, L, threads } = owner, { S } = L;
   const fields = (value: SchemeValue) => Object.fromEntries(S.arr(value).map((p: SchemeValue) => [p.car.name, p.cdr]));
   const running = new WeakMap<EdBuffer, EdJob<SchemeValue>>();
-  const stats: { at: number; input: number; output: number; error: boolean }[] = [];
   function start(backend: Backend, options: SchemeValue, onText: SchemeValue, finish: SchemeValue, fail: SchemeValue, marker?: EdMarker) {
     const b = models.backendNamed(backend, 'gptel'), request = fields(options), principal = threads.current;
     const messages = typeof request.prompt === 'string' ? [{ role: 'user', content: request.prompt, source: request.source }]
       : S.arr(request.messages ?? S.NIL).map((m: SchemeValue) => fields(m));
     if (request.system) messages.push({ role: 'system', content: request.system });
-    const { model, tier } = models.resolve(b, request.tier, request.model);
+    const name = (value: SchemeValue) => value instanceof S.Sym ? value.name : value;
+    const { model, tier } = models.resolve(b, name(request.tier), name(request.model));
+    const caller = legacyModelCaller(S, request.caller, 'gptel');
     const target = marker?.buffer ?? Ed.E.current;
     const job = Ed.jobs.start({ name: `gptel ${b.name}`, kind: 'ai', owner: target }, async (ctx: EdJobContext) => {
       const thread = threads.spawn(function* () {
-        let usage = { input: 0, output: 0 }, ok = false;
         const check = () => ctx.throwIfCancelled();
         try {
           const prepared = yield* boundary.prepareLegacy(principal, b, messages, {
             project: request.project, check, progress: message => ctx.progress({ message }),
           });
-          const stream = models.singleRoundG(b, { model, tier, caller: 'gptel', tools: [], messages: prepared.messages,
+          const stream = models.singleRoundG(b, { model, tier, caller, tools: [], messages: prepared.messages,
             maxTokens: request['max-tokens'], temperature: request.temperature, effort: request.effort }, prepared.recheck,
             function* () { yield* boundary.finishLegacy(prepared, 'sent', check); });
           let text = '', result: RoundResult;
           try {
             let value: SchemeValue;
             for (;;) {
-              let step: IteratorResult<SchemeValue, RoundResult>;
-              try { step = stream.next(value); }
-              catch (e) { throw e; }
+              const step = stream.next(value);
               if (step.done) { result = step.value; break; }
-              if (step.value instanceof S.Block) {
-                try { value = yield step.value; }
-                catch (e) { stream.throw(e); throw e; }
-              } else {
-                const delta = step.value.text;
-                text += delta; ctx.write(delta);
-                if (onText) yield* S.applyG(onText, [text]);
-                value = undefined;
-              }
+              try {
+                if (step.value instanceof RoundDelta) {
+                  text += step.value.text; ctx.write(step.value.text);
+                  if (onText) yield* S.applyG(onText, [text]);
+                  value = undefined;
+                } else value = yield step.value;
+              } catch (e) { stream.throw(e); throw e; }
             }
           } finally { stream.return(undefined!); }
-          usage = result.usage ?? usage;
-          ok = true;
+          const usage = result.usage ?? { input: 0, output: 0 };
           const answer = jsonToScheme(S, { text, model, tier, truncated: result.reason === 'length', 'input-tokens': usage.input, 'output-tokens': usage.output, rounds: 1 });
           if (finish) yield* S.applyG(finish, [answer]);
           return answer;
         } catch (e) {
           if (fail && !(e instanceof Aborted || e instanceof S.Interrupt || e instanceof S.Unwind)) yield* S.applyG(fail, [e]);
           throw e;
-        } finally {
-          stats.push({ at: Date.now(), ...usage, error: !ok });
-          if (stats.length > 1024) stats.shift();
         }
       }, { name: `gptel ${b.name}`, buffer: target });
       ctx.onCancel(() => { thread.kill(); return thread.done.then(() => {}, () => {}); });
@@ -494,15 +609,6 @@ function installGptel(owner: AiOwner, models: AiModels, boundary: ReturnType<typ
   wait.gen = function* ([b, req, delta]: SchemeValue[]) {
     return yield new S.Block(start(b, req, delta, false, false).promise, 'GPTel reply');
   };
-  L.D('%model-usage', '[days]', 'Model usage recorded this session.', ([days = 30]: SchemeValue[]) => {
-    const since = Date.now() - Number(days) * 86_400_000;
-    const sum = { days, requests: 0, errors: 0, 'input-tokens': 0, 'output-tokens': 0 };
-    for (const row of stats) if (row.at >= since) {
-      sum.requests++; if (row.error) sum.errors++;
-      sum['input-tokens'] += row.input; sum['output-tokens'] += row.output;
-    }
-    return jsonToScheme(S, sum);
-  });
 }
 
-Object.assign(globalThis, { EdNativeAi: { install } });
+Object.assign(globalThis, { EdNativeAi: { install, installImage: installStandaloneImage } });
