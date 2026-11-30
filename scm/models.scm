@@ -72,11 +72,8 @@ answer and returns the result alist. Otherwise it returns the background thread.
           (define (on-text text)
             (when on-stream (on-stream text))
             (when marker
-              (with-current-buffer buf
-                (save-excursion
-                  (goto-char (marker-position marker))
-                  (insert (substring text inserted (string-length text)))
-                  (set! inserted (string-length text))))))
+              (%ai-destination-write marker (substring text inserted (string-length text)))
+              (set! inserted (string-length text))))
           (define (finish result condition)
             (when callback (callback result condition)))
           (%model-stream backend request on-text

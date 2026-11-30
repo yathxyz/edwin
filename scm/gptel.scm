@@ -36,6 +36,11 @@
       (message "gptel: aborted")
       (message "gptel: no request is running here")))
 
+(define-command (ai-review-rewrite)
+  "Review the pending AI rewrite for this buffer on the calling frame."
+  (interactive) (:where 'server)
+  (%ai-review-rewrite))
+
 (define-command (model-usage)
   "Show the model usage of the last 30 days (requests, tokens, by model and caller)."
   (interactive) (:where 'server)

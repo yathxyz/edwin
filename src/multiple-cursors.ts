@@ -601,7 +601,7 @@ const once = new Set([
   'scheme-breakpoint', 'scheme-clear-breakpoint', 'scheme-trace', 'scheme-untrace', 'scheme-repl',
   'delete-trailing-whitespace', 'recentf-cleanup',
   'gptel', 'gptel-send', 'gptel-abort', 'gptel-resume', 'gptel-edit-memory',
-  'gptel-rewrite', 'gptel-rewrite-apply', 'gptel-chat', 'gptel-chat-open', 'brain-backlinks',
+  'gptel-rewrite', 'ai-review-rewrite', 'gptel-chat', 'gptel-chat-open', 'brain-backlinks',
   'compile', 'recompile', 'kill-compilation', 'grep', 'compilation-mode', 'grep-mode',
   'shell-command', 'shell-command-on-region', 'async-shell-command', 'evil-shell-command', 'evil-ex-shell-command',
   'format-buffer', 'eglot', 'consult-eglot-symbols', 'consult-imenu', 'next-error', 'previous-error', 'first-error',

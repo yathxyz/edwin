@@ -46,6 +46,7 @@ import type { Server, Log, Lisp, SchemeValue, ModelsConfig, ModelBackendConfig }
 import type { Client } from './session.mts';
 import type { WireMessage } from './proto.mts';
 import type { SchemeGen, Thread } from './threads.mts';
+import { installAi } from './ai.mts';
 
 /* The evaluator S of src, outside this program's types like the rest of L. */
 type Scheme = Lisp['S'];
@@ -76,6 +77,15 @@ export interface ModelHooks {
 }
 export interface Usage { input: number; output: number }
 export interface ModelResult { text: string; truncated: boolean; model: string | null; tier: string; usage: Usage; rounds: number }
+export class RoundDelta {
+  declare readonly text: string;
+  constructor(text: string) { this.text = text; }
+}
+export interface RoundResult {
+  reason: 'done' | 'length' | 'tools';
+  calls: ToolCallRequest[];
+  usage: Usage | null;
+}
 /* A model request running now (model-requests). */
 export interface RequestRecord { backend: string; model: string | null; tier: string | null; caller: string; startedAt: number }
 /* One line of usage.jsonl (R12.14). */
@@ -112,11 +122,11 @@ export interface SseParser { push(chunk: string): void; end(): void }
 type PiApi = 'anthropic-messages' | 'openai-completions';
 type PiText = { type: 'text'; text: string };
 type PiImage = { type: 'image'; data: string; mimeType: string };
-type PiToolCall = { type: 'toolCall'; id: string; name: string; arguments: Record<string, unknown> };
+type PiToolCall = { type: 'toolCall'; id: string; name: string; arguments: Record<string, unknown>; argumentsError?: unknown };
 type PiUsage = { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number; cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number } };
 export interface PiAssistant {
   role: 'assistant'; content: (PiText | PiToolCall | { type: 'thinking' })[]; api: string; provider: string; model: string;
-  usage: PiUsage; stopReason: 'stop' | 'length' | 'toolUse' | 'error' | 'aborted'; errorMessage?: string; timestamp: number;
+  usage: PiUsage; stopReason: 'stop' | 'length' | 'toolUse' | 'error' | 'aborted'; rawStopReason?: unknown; errorMessage?: string; timestamp: number;
 }
 type PiMessage =
   | { role: 'user'; content: string | (PiText | PiImage)[]; timestamp: number }
@@ -130,6 +140,42 @@ type PiStreamFn = (model: unknown, context: unknown, options: Record<string, unk
 interface CallState { failure: SchemeValue | null; status: number; text: string }
 interface GateTicket { promise: Promise<void>; cancel: () => void }
 interface WaitingTicket extends GateTicket { resolve: () => void; granted: boolean }
+
+/* The SDK decodes asynchronously. Permit body reads only while it owes the consumer an event.
+   A finite wire budget also bounds a single decoder burst. */
+class RoundFlow {
+  open = false;
+  closed = false;
+  bytes = 0;
+  wake: (() => void) | undefined;
+
+  next(it: AsyncIterator<PiEvent>): Promise<IteratorResult<PiEvent>> {
+    this.open = true;
+    this.wake?.();
+    return Promise.resolve(it.next()).finally(() => { this.open = false; });
+  }
+  wrap(res: Response, tooLarge: () => never): Response {
+    if (!res.body) return res;
+    const reader = res.body.getReader(), flow = this;
+    return new Response(new ReadableStream<Uint8Array>({
+      async pull(out) {
+        while (!flow.open && !flow.closed) {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          flow.wake = resolve; await promise;
+        }
+        flow.wake = undefined;
+        if (flow.closed) { void reader.cancel().catch(() => {}); out.close(); return; }
+        const { done, value } = await reader.read();
+        if (done) { out.close(); return; }
+        flow.bytes += value.byteLength;
+        if (flow.bytes > 8 * 1024 * 1024) { void reader.cancel().catch(() => {}); tooLarge(); }
+        out.enqueue(value);
+      },
+      cancel: () => reader.cancel(),
+    }, { highWaterMark: 0 }), { status: res.status, statusText: res.statusText, headers: res.headers });
+  }
+  close() { this.closed = true; this.wake?.(); }
+}
 
 export const name = 'models';
 export const MAX_CONCURRENT = 4;                     // R12.13
@@ -456,25 +502,15 @@ export class Models {
      between chunks, for Scheme callbacks) and toolG({callId, name, input}) (a generator returning the result
      string). Returns {text, truncated, model, tier, usage: {input, output}, rounds}. */
   *completeG(b: Backend, req: ModelRequest, hooks: ModelHooks): Gen<ModelResult> {
-    const S = this.S;
-    const abort = new AbortController();
-    const usage = { input: 0, output: 0 };
-    const startedAt = Date.now();
-    const t = this.server.threads ? this.server.threads.current : null;
-    const rec: RequestRecord = { backend: b.name, model: req.model, tier: req.tier || null, caller: req.caller || 'gptel', startedAt };
-    let text = '', truncated = false, rounds = 0, error: unknown = null;
-    const ticket = this.gate.acquire();
-    try { yield new S.Block(ticket.promise, 'a model slot'); } catch (e) { ticket.cancel(); throw e; }
-    if (t) this.requests.set(t.id, rec);
-    try {
-      const ctx = this.contextOf(b, req);
-      const deadline = startedAt + REQUEST_DEADLINE_MS;
+    return yield* this.trackG(b, req, function* (self, abort, deadline, usage) {
+      const ctx = self.contextOf(b, req);
+      let text = '', truncated = false, rounds = 0;
       for (rounds = 1; rounds <= MAX_TOOL_ROUNDS; rounds++) {
-        const msg = yield* this.callG(b, req, ctx, abort, deadline, usage, hooks, s => joinRounds(text, s));
+        const msg = yield* self.callG(b, req, ctx, abort, deadline, usage, hooks, s => joinRounds(text, s));
         text = joinRounds(text, roundText(msg));
         const calls = msg.content.filter((c): c is PiToolCall => c.type === 'toolCall');
         if (!calls.length) { truncated = msg.stopReason === 'length'; break; }
-        if (!hooks.toolG) { truncated = true; break; }
+        if (!hooks.toolG || msg.stopReason !== 'toolUse') { truncated = true; break; }
         ctx.messages.push(msg);
         for (const c of calls) {
           const result = yield* hooks.toolG({ callId: c.id, name: c.name, input: c.arguments || {} });
@@ -483,28 +519,74 @@ export class Models {
         if (rounds === MAX_TOOL_ROUNDS) truncated = true;
       }
       return { text, truncated, model: req.model, tier: req.tier, usage, rounds };
-    } catch (e) { error = e; throw e; }
-    finally {
-      abort.abort();
+    });
+  }
+
+  *singleRoundG(b: Backend, req: ModelRequest): Gen<RoundResult> {
+    this.requireUsable(b, 'ai-request');
+    return yield* this.trackG(b, req, function* (self, abort, deadline, usage) {
+      const flow = new RoundFlow();
+      const close = () => flow.close();
+      abort.signal.addEventListener('abort', close, { once: true });
+      try {
+        const msg = yield* self.callG(b, req, self.contextOf(b, req), abort, deadline, usage, {}, undefined, flow);
+        const reason = msg.stopReason === 'toolUse' ? 'tools' : msg.stopReason === 'length' ? 'length' : 'done';
+        const calls: ToolCallRequest[] = [];
+        if (reason === 'tools') {
+          const ids = new Set<string>();
+          for (const c of msg.content) {
+            if (c.type !== 'toolCall') continue;
+            if (!c.id || !c.name || c.argumentsError || ids.has(c.id) || ids.size >= 64)
+              throw new self.S.SchemeError('http-error', 'AI round returned invalid tool calls', []);
+            ids.add(c.id);
+            calls.push({ callId: c.id, name: c.name, input: c.arguments });
+          }
+          if (!calls.length) throw new self.S.SchemeError('http-error', 'AI round stopped for tools without a call', []);
+        }
+        return { reason, calls, usage: msg.usage.totalTokens || usage.input || usage.output ? usage : null };
+      } finally { abort.signal.removeEventListener('abort', close); close(); }
+    }, true);
+  }
+
+  private *trackG<T>(b: Backend, req: ModelRequest, run: (self: Models, abort: AbortController, deadline: number, usage: Usage) => Gen<T>, pull = false): Gen<T> {
+    const S = this.S, abort = new AbortController(), usage = { input: 0, output: 0 }, startedAt = Date.now();
+    const t = this.server.threads.current;
+    const rec: RequestRecord = { backend: b.name, model: req.model, tier: req.tier || null, caller: req.caller, startedAt };
+    const ticket = this.gate.acquire();
+    try { yield new S.Block(ticket.promise, 'a model slot'); } catch (e) { ticket.cancel(); throw e; }
+    if (t) this.requests.set(t.id, rec);
+    let finished = false;
+    const finish = (e?: unknown) => {
+      if (finished) return;
+      finished = true;
+      abort.abort(e);
       this.gate.release();
       if (t) this.requests.delete(t.id);
-      this.account(rec, usage, Date.now() - startedAt, error);
-    }
+      this.account(rec, usage, Date.now() - startedAt, e);
+    };
+    const deadline = startedAt + REQUEST_DEADLINE_MS;
+    // A consumer may park between ai-next calls; the slot must expire even then.
+    const timer = pull ? setTimeout(() => finish(new S.SchemeError('timeout', 'AI round passed its deadline', [])),
+      Math.max(0, deadline - Date.now())).unref() : undefined;
+    try { return yield* run(this, abort, deadline, usage); }
+    catch (e) { finish(e); throw e; }
+    finally { clearTimeout(timer); finish(); }
   }
   /* One round through pi-ai. Streamed text reaches HOOKS.onText at once and HOOKS.onTextG after each delta (a
      blocking point of the thread); FULL maps a round's text to the whole. A failed round throws Edwin's
      condition: the one fetchFor raised, else an http-error with the provider's status and message. */
-  *callG(b: Backend, req: ModelRequest, ctx: PiContext, abort: AbortController, deadline: number, usage: Usage, hooks: ModelHooks, full: (round: string) => string): Gen<PiAssistant> {
+  *callG(b: Backend, req: ModelRequest, ctx: PiContext, abort: AbortController, deadline: number, usage: Usage,
+      hooks: ModelHooks, full?: (round: string) => string, flow?: RoundFlow): Gen<PiAssistant> {
     const S = this.S;
     const pi: PiApis = yield new S.Block(loadPi(), 'loading pi-ai');
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new S.SchemeError('timeout', `the model request to ${b.name} passed its ${REQUEST_DEADLINE_MS / 60000} min deadline`, []);
     const state: CallState = { failure: null, status: 0, text: '' };
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; abort.abort(); }, remaining); timer.unref();
+    const timer = flow ? undefined : setTimeout(() => { timedOut = true; abort.abort(); }, remaining).unref();
     try {
       const options: Record<string, unknown> = {
-        apiKey: KEY_PLACEHOLDER, signal: abort.signal, fetch: this.fetchFor(b, state, deadline), maxRetries: 0,
+        apiKey: KEY_PLACEHOLDER, signal: abort.signal, fetch: this.fetchFor(b, state, deadline, flow), maxRetries: 0,
         maxTokens: req.maxTokens || 4096, headers: { ...this.headers.get(b) },
       };
       if (typeof req.temperature === 'number') options.temperature = req.temperature;
@@ -516,21 +598,31 @@ export class Models {
       const it = es[Symbol.asyncIterator]();
       let round = '';
       for (;;) {
-        const r: IteratorResult<PiEvent> = yield new S.Block(it.next(), `gptel ${b.name} ${hostOf(b.endpoint)}`);
+        if (flow) abort.signal.throwIfAborted();
+        const r: IteratorResult<PiEvent> = yield new S.Block(flow ? flow.next(it) : it.next(), `gptel ${b.name} ${hostOf(b.endpoint)}`);
+        if (flow) abort.signal.throwIfAborted();
         if (r.done) break;
         if (r.value.type !== 'text_delta' || !r.value.delta) continue;
-        round += r.value.delta;
-        const t = full(round);
-        if (hooks.onText) hooks.onText(t);
-        if (hooks.onTextG) yield* hooks.onTextG(t);
+        if (flow) yield new RoundDelta(r.value.delta);
+        else if (full && (hooks.onText || hooks.onTextG)) {
+          round += r.value.delta;
+          const t = full(round);
+          hooks.onText?.(t);
+          if (hooks.onTextG) yield* hooks.onTextG(t);
+        }
       }
       const msg: PiAssistant = yield new S.Block(es.result(), `gptel ${b.name} result`);
+      if (flow) abort.signal.throwIfAborted();
       usage.input += msg.usage.input || 0; usage.output += msg.usage.output || 0;
-      if (msg.stopReason !== 'error' && msg.stopReason !== 'aborted') return msg;
+      if (msg.stopReason !== 'error' && msg.stopReason !== 'aborted') {
+        if (flow && !msg.rawStopReason) throw new S.SchemeError('http-error', 'AI stream ended without a provider stop', []);
+        return msg;
+      }
       if (timedOut) throw new S.SchemeError('timeout', `the request to ${hostOf(b.endpoint)} passed its deadline`, []);
       if (state.failure) throw state.failure;
-      if (state.status) throw new S.SchemeError('http-error', `${b.name}: ${upstreamMessage(state.status, state.text)}`, [state.status]);
+      if (state.status) throw new S.SchemeError('http-error', flow ? `AI upstream HTTP ${state.status}` : `${b.name}: ${upstreamMessage(state.status, state.text)}`, [state.status]);
       if (msg.stopReason === 'aborted') throw new S.SchemeError('cancelled', 'the request was cancelled', []);
+      if (flow) throw new S.SchemeError('http-error', 'AI transport ended before a valid stop', []);
       throw new S.SchemeError('http-error', `${b.name}: ${String(msg.errorMessage || 'the request failed').slice(0, 300)}`, []);
     } finally { clearTimeout(timer); }
   }
@@ -539,7 +631,7 @@ export class Models {
      hop; redirects followed by hand, cross-origin ones refused while a key is attached) and R12.13 (429, 503
      and 529 retried, retry-after honoured, within DEADLINE). A refusal is recorded in STATE and thrown; a
      final non-2xx answer is recorded with its body and handed back to pi-ai unchanged. */
-  fetchFor(b: Backend, state: CallState, deadline: number): typeof fetch {
+  fetchFor(b: Backend, state: CallState, deadline: number, flow?: RoundFlow): typeof fetch {
     const S = this.S, who = `gptel ${b.name}`, cred = b.credential;
     const fail = (e: SchemeValue): never => { state.failure = e; throw e; };
     return async (_input, init = {}) => {
@@ -565,12 +657,15 @@ export class Models {
             let next: URL;
             try { next = new URL(res.headers.get('location')!, u); } catch (e) { return fail(this.http.err('http-error', `${who}: a redirect from ${u.host} named no valid location`)); }
             if (cred && next.origin !== u.origin) fail(this.http.err('credential-origin', `${who}: ${u.host} redirected to another origin (${next.host}) while ${cred.__print()} was attached; the request was not followed`, [cred]));
+            if (flow && next.origin !== u.origin) return fail(this.http.err('user-error', 'AI request refused a redirect to another recipient'));
             u = this.http.checkUrl(next.href, who);
             if ((res.status === 301 || res.status === 302 || res.status === 303) && method !== 'GET' && method !== 'HEAD') { method = 'GET'; body = undefined; }
             continue;
           }
-          if (res.ok) return res;
-          const text = await res.text();
+          if (res.ok) return flow ? flow.wrap(res, () => fail(this.http.err('http-error', 'AI round exceeded its response size limit'))) : res;
+          let text = '';
+          if (flow) await res.body?.cancel();
+          else text = await res.text();
           if (RETRY_STATUS.has(res.status) && attempt + 1 < RETRY_ATTEMPTS) {
             const wait = Math.min(retryAfterMs(res.headers.get('retry-after') ?? undefined) ?? 1000 * 2 ** attempt, Math.max(0, deadline - Date.now()));
             this.log.info('model', { backend: b.name, event: 'retry', status: res.status, attempt: attempt + 1, waitMs: wait });
@@ -895,6 +990,7 @@ export class Models {
     server.defineCommand('model-usage', (client, args) => { const d = Array.isArray(args) && Number.isInteger(args[0]) && (args[0] as number) > 0 ? args[0] as number : USAGE_DAYS; return { value: this.usage(d) }; });
     server.defineCommand('model-backends', () => ({ value: [...this.backends.values()].map(b => this.backendInfo(b)) }));
     this.definePrimitives();
+    installAi(server, this);
     L.defvar('gptel-tiers', jsonToScheme(S, this.backends.get(DEFAULT_BACKEND)?.tiers || DEFAULT_TIERS), 'Alist of tier name to model for the default backend (R12.6).');
     L.defvar('gptel-backend', DEFAULT_BACKEND, 'Name of the backend gptel uses.');
     L.evalText(fs.readFileSync(SCM_FILE, 'utf8'));

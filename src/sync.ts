@@ -38,7 +38,7 @@ type SyncEchoMsg = { t: 'msg'; text: string; level: string };
 type SyncDisplayMsg = { t: 'display'; buf: string; how: string; point?: number };
 type SyncImageMsg = { t: 'image'; gen: number; forms: string[] };
 type SyncVarMsg = { t: 'var'; name: string; value: unknown };
-type SyncAskMsg = { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown };
+type SyncAskMsg = { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown; preview?: unknown };
 type SyncSchemeOutputMsg = { t: 'scheme-output'; rid: string; text: string };
 type SyncSchemeStopMsg = { t: 'scheme-stop'; rid: string; loc: EdSchemeLocation | null; buf: string; stopped: boolean };
 type SyncSchemeSourceMsg = { t: 'scheme-source'; loc: EdSchemeLocation };
@@ -63,7 +63,7 @@ type SyncHistItem = Pick<SyncHist, 'ops' | 'cid' | 'undo' | 'by'>;
 type SyncSnap = { rid?: string; ver: number; text: string; meta: SyncMeta };
 /* a timer handle: a number, or Node's Timeout */
 type SyncTimer = number & { unref?: () => void };
-type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null };
+type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null; preview?: string };
 type SyncCtx = { point?: number; mark?: number; buffer?: string | number; prefix?: SchemeValue };
 type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown };
 type SyncPending = { buf: string; sver: number; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
@@ -1146,7 +1146,8 @@ function onError(msg: SyncErrorMsg) {
 function onAsk(msg: SyncAskMsg) {
   const c = sync.calls.get(msg.rid);
   if (!c) return;
-  sync.asks.push({ rid: msg.rid, kind: msg.kind, prompt: String(msg.prompt || ''), init: msg.init, table: Array.isArray(msg.table) ? msg.table.map(String) : null, frame: c.frame });
+  sync.asks.push({ rid: msg.rid, kind: msg.kind, prompt: String(msg.prompt || ''), init: msg.init, table: Array.isArray(msg.table) ? msg.table.map(String) : null, frame: c.frame,
+    preview: typeof msg.preview === 'string' ? msg.preview : undefined });
   pumpAsks();
 }
 function discardAsks(rid: string) {
@@ -1185,6 +1186,15 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
   let value: unknown, quit = false;
   try {
     switch (a.kind) {
+      case 'ai-rewrite': {
+        if (!a.preview) { value = false; break; }
+        const preview = Ed.aiRewritePreview(a.preview);
+        try {
+          const answer = await Ed.readMini(a.prompt, '', null, { cancel, onKey: preview.key });
+          value = { review: true, approved: answer.trim().toLowerCase() === 'yes' };
+        } finally { preview.close(); }
+        break;
+      }
       case 'completing': value = await Ed.readMini(a.prompt, a.init as string || '', () => a.table || [], { kind: 'ask', cancel }); break;
       case 'y-or-n': {
         for (;;) { const ch = L.chr(await Ed.readChar(a.prompt + '(y or n) ', cancel)); if (ch === 'y' || ch === 'Y') { value = true; break; } if (ch === 'n' || ch === 'N') { value = false; break; } Ed.ding(); }

@@ -50,6 +50,10 @@ Step 1 ships registration and lookup; see [the worked backend example](ai-backen
 `(ai-collect stream destination) -> reply`  
 `(ai-start label (lambda (cancel) ...) [session]) -> job`
 
+Step 2 ships these calls on edwind for OpenAI chat and Anthropic. See the
+[worked request and rewrite](ai-requests.md). The artifact continues to own
+its multi-round sampling bridge; it is not a single-round adapter.
+
 ```scheme
 (ai-start "Hello" (lambda (cancel)
   (ai-collect (ai-request (list (ai-message 'user "Hello")) '() local-chat '() cancel)
@@ -165,6 +169,10 @@ renders the log and streams a pending answer without reading headings as input.
 `region` previews a diff and commits one undo group after a `done` and user
 approval. A snapshot carries `text`, buffer identity, bounds, revision and source;
 recheck at commit. `ghost` takes a point snapshot and displays without editing.
+Before session logs land, the edwind `chat` destination takes a buffer and
+only renders output. The region job waits for its initiating connection to run
+`ai-review-rewrite` in the target buffer; the frame presents the diff and
+edwind checks the revision again after approval.
 
 `(ai-complete prefix suffix context backend options cancel) -> item stream`  
 `(ai-inline backend transforms options) -> controller`  

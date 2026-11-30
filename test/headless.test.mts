@@ -246,6 +246,88 @@ test('standalone gptel sends through the registered Scheme backend, not a stale 
   }
 });
 
+test('standalone Org chat maintains the tool loop and only falls back before output or dispatch', { timeout: 5000 }, async t => {
+  const { EdAI: ai, EvilCore: evil } = globalThis as Globals;
+  const primary = 'chat-primary', fallback = 'chat-fallback';
+  const primaryURL = 'https://chat.invalid/primary', fallbackURL = 'https://chat.invalid/fallback';
+  const preset = ed.L.get('gptel-preset'), fallbacks = ed.L.get('gptel-fallback-backends');
+  ed.eval(`(ai-register-backend! (ai-backend "${primary}" 'openai-chat "${primaryURL}" "fixture" #f '()))`);
+  ed.eval(`(ai-register-backend! (ai-backend "${fallback}" 'openai-chat "${fallbackURL}" "fixture" #f '()))`);
+  ai.presets[primary] = { name: primary, backend: primary, tools: ['list_buffers'] };
+  ed.L.set('gptel-preset', primary);
+  ed.L.set('gptel-fallback-backends', ed.L.listOf([fallback]));
+  try {
+    for (const phase of ['tool-loop', 'before-output', 'decline-fallback', 'after-output', 'after-tool']) await t.test(phase, async st => {
+      await ed.Ed.callInteractively(ed.L.intern('gptel'));
+      const b = ed.E.current;
+      b.text = '* Explain'; b.pt = b.rope.length;
+      const resumed = Promise.withResolvers<void>(), posts: string[] = [];
+      const insertText = ed.Ed.insertText;
+      st.mock.method(ed.Ed, 'insertText', (buffer: Edwin, text: string) => {
+        const result = insertText(buffer, text);
+        if (buffer === b && text.endsWith('* ')) resumed.resolve();
+        return result;
+      });
+      const tool = st.mock.method(ai.tools.list_buffers, 'execute', () => 'A fixture buffer.');
+      const consent = Promise.withResolvers<string>(), asked = Promise.withResolvers<string>();
+      const readMini = ed.Ed.readMini;
+      st.mock.method(ed.Ed, 'readMini', (prompt: string, ...args: unknown[]) => {
+        if (!prompt.startsWith('Send the same')) return readMini(prompt, ...args);
+        asked.resolve(prompt);
+        return consent.promise;
+      });
+      st.mock.method(globalThis, 'fetch', async (url: string, opts: RequestInit) => {
+        if (opts.method === 'HEAD') return new Response();
+        posts.push(url);
+        const { messages } = JSON.parse(String(opts.body));
+        if (url === fallbackURL) return Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'Fallback reply' } }] });
+        if (posts.length === 1) {
+          assert.deepEqual(messages, [{ role: 'user', content: 'Explain' }]);
+          if (phase !== 'before-output' && phase !== 'decline-fallback') return Response.json({ choices: [{
+            finish_reason: 'tool_calls',
+            message: {
+              content: phase === 'after-output' ? 'Partial reply' : null,
+              tool_calls: [{ id: 'call_1', function: { name: phase === 'after-output' ? 'not-a-page-tool' : 'list_buffers', arguments: '{}' } }],
+            },
+          }] });
+        } else if (phase === 'tool-loop') {
+          assert.deepEqual(messages.at(-1), { role: 'tool', tool_call_id: 'call_1', content: 'A fixture buffer.' });
+          return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '* item\n```\n* inside' } }] });
+        }
+        return new Response('rate limited', { status: 429 });
+      });
+      try {
+        await ed.Ed.callInteractively(ed.L.intern('gptel-send'));
+        const job = ed.Ed.jobs.list().find((j: Edwin) => j.kind === 'ai' && j.owner === b && j.state === 'running');
+        assert.ok(job);
+        if (phase === 'before-output' || phase === 'decline-fallback') {
+          assert.match(await asked.promise, /chat-fallback.*chat\.invalid\/fallback/);
+          assert.deepEqual(posts, [primaryURL], 'do not send to the fallback before receiving consent');
+          consent.resolve(phase === 'before-output' ? 'yes' : 'no');
+        }
+        if (phase === 'tool-loop' || phase === 'before-output') {
+          await job.promise; await resumed.promise;
+          assert.equal(b.text, phase === 'tool-loop'
+            ? `* Explain\n\n** ${primary} fixture\n- item\n\`\`\`\n,* inside\n\`\`\`\n\n* `
+            : `* Explain\n\n** ${fallback} fixture\nFallback reply\n\n* `);
+        } else {
+          await assert.rejects(job.promise, phase === 'decline-fallback' ? /fallback declined/ : /HTTP 429/);
+          assert.equal(b.text, `* Explain\n\n** ${primary} fixture\n${phase === 'after-output' ? 'Partial reply' : ''}`);
+        }
+        assert.deepEqual(posts, phase === 'decline-fallback' ? [primaryURL] : [primaryURL, phase === 'before-output' ? fallbackURL : primaryURL]);
+        assert.equal(tool.mock.callCount(), phase === 'tool-loop' || phase === 'after-tool' ? 1 : 0);
+      } finally {
+        consent.resolve('no');
+        if (evil.stateOf(b) === 'insert') await ed.keys('ESC');
+      }
+    });
+  } finally {
+    ed.L.set('gptel-preset', preset);
+    ed.L.set('gptel-fallback-backends', fallbacks);
+    delete ai.presets[primary];
+  }
+});
+
 test('the standalone remember tool waits for approval before touching memory', { timeout: 5000 }, async t => {
   const { EdAI: ai } = globalThis as Globals, file = 'test-memory.org', fact = 'A durable note.';
   const current = ed.L.get('gptel-memory-file');
@@ -274,31 +356,38 @@ test('the standalone remember tool waits for approval before touching memory', {
   }
 });
 
-test('gptel rewrite keeps the selected buffer and revision through confirmation', async t => {
+test('gptel rewrite keeps the selected buffer and revision through confirmation', { timeout: 5000 }, async t => {
   const { EdAI: ai } = globalThis as Globals, name = 'rewrite-fixture', preset = ed.L.get('gptel-preset');
   ai.presets[name] = { name, backend: name };
   ed.L.set('gptel-preset', name);
   const endpoint = 'https://rewrite.invalid/v1/chat/completions';
   ed.eval(`(ai-register-backend! (ai-backend "${name}" 'openai-chat "${endpoint}" "fixture" #f '()))`);
   try {
-    for (const phase of ['instruction', 'answer', 'approval', 'closed', 'switch']) await t.test(phase, async st => {
+    for (const phase of ['instruction', 'answer', 'approval', 'closed', 'switch', 'accept', 'deny', 'non-answer', 'truncated', 'filtered', 'missing-stop', 'error']) await t.test(phase, async st => {
       await fresh();
-      const b = ed.E.current, original = 'old\nrest', prefix = 'inserted ';
-      b.text = original; b.pt = 0; b.mark = 4; b.markActive = true;
+      const b = ed.E.current, selected = 'old \t\n', original = selected + 'rest', prefix = 'inserted ';
+      const frame = ed.E.frame ?? ed.E.implicit;
+      b.text = original; b.pt = 0; b.mark = selected.length; b.markActive = true;
+      ed.Ed.clearUndo(b);
       const reading = Promise.withResolvers<void>(), instruction = Promise.withResolvers<string>();
-      const requested = Promise.withResolvers<string>(), answer = Promise.withResolvers<{ text: string }>();
-      const confirming = Promise.withResolvers<void>(), approval = Promise.withResolvers<string>();
+      const requested = Promise.withResolvers<string>(), answer = Promise.withResolvers<void>();
+      const confirming = Promise.withResolvers<string>(), approval = Promise.withResolvers<string>();
+      let reviews = 0;
       st.mock.method(globalThis, 'fetch', async (url: string, opts: RequestInit) => {
         assert.equal(url, endpoint);
         if (opts.method === 'HEAD') return new Response();
         requested.resolve(JSON.parse(String(opts.body)).messages.at(-1).content);
-        const { text } = await answer.promise;
-        return Response.json({ choices: [{ message: { content: text }, finish_reason: 'stop' }] });
+        await answer.promise;
+        if (phase === 'error') return new Response('fixture failed', { status: 400 });
+        if (phase === 'missing-stop') return new Response('data: {"choices":[{"delta":{"content":"interrupted reply"}}]}\n\n',
+          { headers: { 'content-type': 'text/event-stream' } });
+        const finish = phase === 'truncated' ? 'length' : phase === 'filtered' ? 'content_filter' : 'stop';
+        return Response.json({ choices: [{ message: { content: 'new\n \t' }, finish_reason: finish }] });
       });
       const readMini = ed.Ed.readMini;
       st.mock.method(ed.Ed, 'readMini', (prompt: string, ...args: unknown[]) => {
         if (prompt === 'Rewrite instruction: ') { reading.resolve(); return instruction.promise; }
-        if (prompt.startsWith('Replace region with ')) { confirming.resolve(); return approval.promise; }
+        if (prompt.startsWith('Replace region with ')) { reviews++; confirming.resolve(prompt); return approval.promise; }
         return readMini(prompt, ...args);
       });
       const command: Promise<unknown> = ed.Ed.callInteractively(ed.L.intern('gptel-rewrite'));
@@ -316,32 +405,127 @@ test('gptel rewrite keeps the selected buffer and revision through confirmation'
           return;
         }
         await command;
-        assert.equal(await requested.promise, 'Instruction: tidy\n\nText:\nold\n');
+        assert.equal(await requested.promise, 'Instruction: tidy\n\nText:\n' + selected);
         const work = job();
         assert.ok(work);
         if (phase === 'answer') ed.Ed.editText(b, b.rope.length, 0, '!');
-        answer.resolve({ text: 'new' });
+        answer.resolve();
         if (phase === 'answer') {
           await assert.rejects(work.promise, /buffer changed/);
           assert.equal(b.text, original + '!');
+          assert.equal(reviews, 0);
           return;
         }
-        await confirming.promise;
+        if (phase === 'truncated' || phase === 'filtered' || phase === 'missing-stop' || phase === 'error') {
+          await assert.rejects(work.promise, /answer did not complete|HTTP 400/);
+          assert.equal(b.text, original);
+          assert.equal(reviews, 0, 'failed or incomplete replies are never reviewed');
+          assert.equal(frame.preview ?? null, null);
+          return;
+        }
+        assert.match(await confirming.promise, /proposed text/);
+        const view = frame.preview;
+        assert.ok(view?.previewOnly);
+        assert.equal(view.buffer.readOnly, true);
+        assert.equal(ed.E.buffers.includes(view.buffer), false);
+        assert.ok(view.buffer.text.includes('- old \t\n+ new \t\n'), 'review shows both sides and the preserved tail');
+        assert.equal(b.text, original, 'preview does not edit the buffer');
+        assert.equal(work.state, 'running', 'the job remains cancellable while reviewing');
         if (phase === 'approval') {
           ed.Ed.editText(b, 0, 0, prefix);
           ed.Ed.editText(b, 0, prefix.length, ''); // identical text, but a different revision
         }
         if (phase === 'closed') ed.L.call('kill-buffer', [b]);
-        approval.resolve('yes');
+        approval.resolve(phase === 'deny' ? 'n' : phase === 'non-answer' ? 'yesterday' : phase === 'accept' ? 'y' : 'yes');
+        if (phase === 'approval') await assert.rejects(work.promise, /buffer changed/);
+        else if (phase === 'closed') await assert.rejects(work.promise, /job cancelled/i);
+        else await work.promise;
         await ed.Ed.whenIdle();
-        assert.equal(b.text, phase === 'switch' ? 'new\nrest' : original);
+        const accepted = phase === 'switch' || phase === 'accept';
+        assert.equal(b.text, accepted ? 'new \t\nrest' : original);
+        assert.equal(frame.preview ?? null, null, 'each completed review dismisses its own preview');
+        if (accepted) {
+          ed.Ed.undoStep(b);
+          assert.equal(b.text, original, 'the accepted replacement is one undo unit');
+          assert.throws(() => ed.Ed.undoStep(b), /oldest change/i);
+        }
         if (other) assert.equal(other.text, 'decoy');
       } finally {
         instruction.resolve('tidy');
-        answer.resolve({ text: 'new' });
+        answer.resolve();
         approval.resolve('yes');
         await command.catch(() => {});
         await job()?.promise.catch(() => {});
+        await ed.Ed.whenIdle();
+      }
+    });
+    await t.test('concurrent proposals stay separate when one review is cancelled', async st => {
+      const select = async (text: string) => {
+        await fresh();
+        const b = ed.E.current;
+        b.text = text; b.pt = 0; b.mark = text.length; b.markActive = true;
+        return b;
+      };
+      const labels = ['first', 'second'];
+      const replies = labels.map(() => Promise.withResolvers<void>()), reached = labels.map(() => Promise.withResolvers<void>());
+      const { promise: reviewing, resolve: bothReviewing } = Promise.withResolvers<void>();
+      const stalled = Promise.withResolvers<void>(), defer = Promise.withResolvers<void>();
+      const frame = ed.E.frame ?? ed.E.implicit;
+      st.mock.method(globalThis, 'fetch', async (_url: string, opts: RequestInit) => {
+        if (opts.method === 'HEAD') return new Response();
+        const prompt = JSON.parse(String(opts.body)).messages.at(-1).content;
+        const label = labels.find(s => prompt.endsWith(s));
+        assert.ok(label);
+        await replies[labels.indexOf(label)].promise;
+        return Response.json({ choices: [{ message: { content: `${label} rewrite` }, finish_reason: 'stop' }] });
+      });
+      const readMini = ed.Ed.readMini;
+      let review = 0;
+      st.mock.method(ed.Ed, 'readMini', (prompt: string, ...args: unknown[]) => {
+        if (prompt === 'Rewrite instruction: ') return Promise.resolve('tidy');
+        if (prompt.startsWith('Replace region with ')) reached[review++]?.resolve();
+        return readMini(prompt, ...args);
+      });
+      const buffers: Edwin[] = [], jobs: Edwin[] = [];
+      const ready = (j: Edwin) => j.progress?.message === 'gptel: awaiting rewrite review';
+      const unsubscribe = ed.Ed.jobs.subscribe(() => { if (jobs.length === 2 && jobs.every(ready)) bothReviewing(); });
+      try {
+        for (const label of labels) {
+          const b = await select(label);
+          await ed.Ed.callInteractively(ed.L.intern('gptel-rewrite'));
+          const job = ed.Ed.jobs.list().find((j: Edwin) => j.owner === b && j.kind === 'ai');
+          assert.ok(job);
+          buffers.push(b); jobs.push(job);
+        }
+        // Let both proposals finish while the command loop cannot start their reviews.
+        ed.Ed.deferCommand(() => { stalled.resolve(); return defer.promise; });
+        await stalled.promise;
+        for (const gate of replies) gate.resolve();
+        await reviewing;
+        assert.equal(frame.preview ?? null, null);
+        defer.resolve();
+        await reached[0].promise;
+        const first = frame.preview;
+        const owner = jobs.findIndex((_, i) => first?.buffer.text.includes(`- ${labels[i]}\n`));
+        assert.notEqual(owner, -1);
+        const other = 1 - owner;
+        jobs[owner].cancel();
+        await assert.rejects(jobs[owner].promise, /job cancelled/i);
+        await reached[1].promise;
+        assert.notEqual(frame.preview, first);
+        const proposed = frame.preview?.buffer.text;
+        assert.ok(proposed?.includes(`- ${labels[other]}\n`) && proposed.includes(`+ ${labels[other]} rewrite\n`));
+        assert.deepEqual(buffers.map(b => b.text), labels);
+        await ed.keys('y RET');
+        await jobs[other].promise;
+        assert.equal(buffers[owner].text, labels[owner]);
+        assert.equal(buffers[other].text, `${labels[other]} rewrite`);
+        assert.equal(frame.preview ?? null, null);
+      } finally {
+        unsubscribe(); defer.resolve();
+        for (const gate of replies) gate.resolve();
+        for (const job of jobs) job.cancel();
+        await Promise.allSettled(jobs.map(job => job.promise));
         await ed.Ed.whenIdle();
       }
     });

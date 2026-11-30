@@ -1580,6 +1580,8 @@ interface EdApi {
     state(buffer: EdBuffer): EdAgentSessionState;
     onChange(buffer: EdBuffer, fn: (state: EdAgentSessionState) => void): () => void;
   };
+  aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
+  aiRewritePreview(patch: string): { key(k: string): boolean; close(): void };
   /* the lexer's source, for the workers */
   LEX_SOURCE: string;
   /* the file store: the host's files, or its storage */
