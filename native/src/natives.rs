@@ -325,6 +325,9 @@ pub(crate) fn decode_utf8<'s>(
     let normalize = args.get(1).is_true();
     let _ = with_array_bytes(scope, bytes, |scope, bytes| {
         let Ok(text) = std::str::from_utf8(bytes) else {
+            if args.get(2).is_true() {
+                return ret_str(scope, &mut rv, &String::from_utf8_lossy(bytes));
+            }
             return rv.set_null();
         };
         if normalize {
@@ -433,6 +436,11 @@ fn read_regular_file_bytes(
         }
         Err(e) => return throw(scope, &sys_msg(&e)),
     };
+    if args.get(2).is_true() {
+        if let Err(e) = sys::require_single_link_file(&file) {
+            return throw(scope, &sys_msg(&e));
+        }
+    }
     match read_regular_bytes(&file, max as u64) {
         Ok(bytes) => ret_bytes(scope, &mut rv, bytes),
         Err(e) => throw(scope, &sys_msg(&e)),
@@ -1092,7 +1100,7 @@ fn append_file(
 ) {
     let Some(p) = arg_os(scope, &args, 0) else { return };
     let t = arg_str(scope, &args, 1);
-    let r = sys::append_file(Path::new(&p), t.as_bytes());
+    let r = sys::append_file(Path::new(&p), t.as_bytes(), args.get(2).is_true());
     if let Err(e) = r {
         throw(scope, &io_msg(&p, &e));
     }

@@ -2943,7 +2943,8 @@ interface EdNatives extends EdNativeFileDecoder {
   readFileBytes(path: string): Uint8Array | null;
   readFileBytes(path: string, revision: true): [Uint8Array, string] | null;
   pathFromBytes?(bytes: Uint8Array): string | null;
-  readRegularFileBytes(path: string, maxBytes: number): Uint8Array | null;
+  /* With SINGLELINK, also refuse any hard link on the opened file. */
+  readRegularFileBytes(path: string, maxBytes: number, singleLink?: boolean): Uint8Array | null;
   previewFile(path: string, receive: (bytes: Uint8Array | null) => void): number;
   visitFile(path: string, receive: (bytes: Uint8Array | null, revision: string | null, error: string | null, stamp?: string) => void): number;
   inventoryFiles(path: string, skipBuild: boolean, receive: (names: string[] | null, count: number | null) => void): number;
@@ -2953,7 +2954,8 @@ interface EdNatives extends EdNativeFileDecoder {
   tryStateLock(path: string, create: boolean): number | null;
   releaseStateLock(token: number): void;
   writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;
-  appendFile(path: string, text: string): void;
+  /* With SINGLELINK, append only to an unaliased regular file without following a final link. */
+  appendFile(path: string, text: string, singleLink?: boolean): void;
   /* mtime in milliseconds */
   stat(path: string): { dir: boolean; size: number; mtime: number; mode: number } | null;
   /* Opaque version of the file at PATH, used by auto-revert. */

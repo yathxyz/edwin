@@ -3,9 +3,12 @@ import { installAi } from '../../server/ai.mts';
 import { installBrainHttpMemory } from '../../server/ai-brain-memory.mts';
 import { byteLength } from '../../server/ai-owner.mts';
 import type { AiBuffer, AiClient, AiFrame, AiModels, AiOwner, AiThread, AiThreadOptions } from '../../server/ai-owner.mts';
-import { Gate, INFILL_DEADLINE_MS, isLoopbackHost, MAX_CONCURRENT, ProviderModels, REQUEST_DEADLINE_MS, ROUND_RECEIVE } from '../../server/ai-models.mts';
-import type { ModelsPlatform } from '../../server/ai-models.mts';
-import type { Backend, RoundDelta, RoundResult } from '../../server/models.mts';
+import { DEFAULT_BACKEND, DEFAULT_TIERS, Gate, INFILL_DEADLINE_MS, isChatBackend, isLoopbackHost, MAX_CONCURRENT, ProviderModels, RoundDelta } from '../../server/ai-models.mts';
+import type { ModelHttpResponse, ModelURL } from '../../server/ai-models.mts';
+import type { Backend, RoundResult } from '../../server/ai-models.mts';
+import { defineModelAccounting, driveModelRoundG, legacyModelCaller, ModelAccounting } from '../../server/ai-model-accounting.mts';
+import { installSchemeHttp } from '../../server/scheme-http.mts';
+import type { SchemeHttpHop } from '../../server/scheme-http.mts';
 import { Aborted, jsonToScheme } from '../../server/scheme-values.mts';
 import type { WireMessage } from '../../server/proto.mts';
 import type { SchemeGen } from '../../server/threads.mts';
@@ -14,6 +17,7 @@ import { installStandaloneAnchors } from './anchors-runtime.mts';
 import { installStandaloneBoard } from './board-runtime.mts';
 import { installStandaloneHistory } from './history-runtime.mts';
 import { installStandaloneNotes } from './notes-runtime.mts';
+import { standaloneUsageStorage } from './model-usage-storage.mts';
 import { installStandaloneProcesses } from './process-runtime.mts';
 import { brainProjectionCredential, installStandaloneProjector } from './projector-runtime.mts';
 
@@ -24,7 +28,7 @@ interface AiNatives extends EdNatives {
   aiHttpStart(url: string, method: string, headers: Record<string, string>, body: string, deadlineMs: number, maxBytes: number): number;
   aiHttpPoll(id: number): HttpEvent | null;
   aiHttpCancel(id: number): void;
-  decodeUtf8(bytes: Uint8Array, normalize?: boolean): string | null;
+  decodeUtf8(bytes: Uint8Array, normalize?: boolean, replaceMalformed?: boolean): string | null;
 }
 const N = globalThis.__n as AiNatives;
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -45,14 +49,22 @@ class AbortRound {
   removeEventListener(_event: 'abort', fn: () => void) { this.listeners.delete(fn); }
 }
 
-function openHttp(S: typeof L.S): ModelsPlatform['open'] {
+function parseNativeHttpUrl(raw: string, fragments = false): ModelURL | null {
+  const at = fragments ? raw.indexOf('#') : -1;
+  const u = N.aiHttpUrl(at === -1 ? raw : raw.slice(0, at));
+  const hash = at === -1 ? '' : raw.slice(at);
+  return u && { ...u, href: u.url + hash, host: u.hostname + (u.port ? ':' + u.port : ''), hash, username: '', password: '' };
+}
+
+function openHttp(S: typeof L.S, replaceMalformed = false): (request: SchemeHttpHop) => Promise<ModelHttpResponse> {
   const fail = () => new S.SchemeError('http-error', 'AI model transport failed', []);
   return async ({ url, method, headers, body, deadline, maxBytes, signal }) => {
     signal.throwIfAborted();
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new S.SchemeError('timeout', 'AI request passed its deadline', []);
-    const id = N.aiHttpStart(url, method, headers, body ?? '', remaining, maxBytes);
-    let closed = false, tail: Uint8Array | undefined;
+    // :timeout 0 disables the Scheme deadline, not the native hop's hard upper bound.
+    const id = N.aiHttpStart(url, method, headers, body ?? '', Math.min(remaining, 24 * 60 * 60 * 1000), maxBytes);
+    let closed = false, ended = false, tail: Uint8Array | undefined;
     const cancel = () => {
       if (closed) return;
       closed = true;
@@ -74,10 +86,16 @@ function openHttp(S: typeof L.S): ModelsPlatform['open'] {
       const head = await event();
       if (head.status === undefined || !head.headers) throw fail();
       return { status: head.status, headers: head.headers, cancel, async next() {
+        if (ended) return null;
         try {
           for (;;) {
             const item = await event();
-            if (item.done) { if (tail) throw fail(); cancel(); return null; }
+            if (item.done) {
+              ended = true; cancel();
+              if (!tail) return null;
+              if (!replaceMalformed) throw fail();
+              return N.decodeUtf8(tail, false, true);
+            }
             if (!item.chunk) throw fail();
             let bytes = item.chunk;
             if (tail) {
@@ -88,11 +106,12 @@ function openHttp(S: typeof L.S): ModelsPlatform['open'] {
             let i = bytes.length - 1;
             while (i >= 0 && (bytes[i] & 0xc0) === 0x80 && bytes.length - i < 4) i--;
             if (i >= 0) {
-              const start = bytes[i], width = start < 0xc0 ? 1 : start < 0xe0 ? 2 : start < 0xf0 ? 3 : 4;
+              const start = bytes[i];
+              const width = start >= 0xc2 && start <= 0xdf ? 2 : start >= 0xe0 && start <= 0xef ? 3 : start >= 0xf0 && start <= 0xf4 ? 4 : 1;
               if (bytes.length - i < width) { tail = bytes.slice(i); bytes = bytes.subarray(0, i); }
             }
             if (!bytes.length) continue;
-            const text = N.decodeUtf8(bytes);
+            const text = N.decodeUtf8(bytes, false, replaceMalformed);
             if (text === null) throw fail();
             if (text) return text;
           }
@@ -235,12 +254,10 @@ function install() {
   };
   installStandaloneProjector(notes, config.brain, config.models, config.stateDir, readCredential);
   const projectionCredential = brainProjectionCredential(config.brain);
+  const readModelCredential = (name: string) => name === projectionCredential ? null : readCredential(name);
   const models = new ProviderModels({
-    byteLength, readCredential: name => name === projectionCredential ? null : readCredential(name), open,
-    parseUrl(url) {
-      const u = N.aiHttpUrl(url);
-      return u && { ...u, href: u.url, host: u.hostname + (u.port ? ':' + u.port : ''), hash: '', username: '', password: '' };
-    },
+    byteLength, readCredential: readModelCredential, open,
+    parseUrl: parseNativeHttpUrl,
     async sleep(ms, signal) {
       signal.throwIfAborted();
       await new Promise<void>((resolve, reject) => {
@@ -427,59 +444,57 @@ function install() {
     onDisconnect: fn => { disconnects.push(fn); }, conditionOf,
   };
   const gate = new Gate(MAX_CONCURRENT);
+  const stateRoot = H.resolve(config.stateDir || H.STATE_DIR);
+  const usagePathKey = N.windows() ? (path: string) => path.toLowerCase() : (path: string) => path;
+  const usageTokenPaths = new Set(brainTokens.map(token => usagePathKey(H.resolve(token))));
+  const accounting = new ModelAccounting(S, standaloneUsageStorage(stateRoot, file => {
+    // A configured token must not become the usage ledger even if it does not exist yet.
+    if (usageTokenPaths.has(usagePathKey(file))) throw fail('Protected AI source');
+    owner.files.checkNamed(file);
+  }), log);
   const normalized = (value: SchemeValue) => value instanceof S.Sym ? value.name : value;
-  function* round(run: (signal: AbortRound, deadline: number) => AsyncGenerator<RoundDelta | typeof ROUND_RECEIVE, RoundResult>,
-      beginReceive: () => Generator<SchemeValue, void, SchemeValue>, timeout: number): Generator<SchemeValue, RoundResult, SchemeValue> {
-    const ticket = gate.acquire(), abort = new AbortRound();
-    const deadline = Date.now() + timeout;
-    const timer = setTimeout(() => abort.abort(new S.SchemeError('timeout', 'AI request passed its deadline', [])), timeout);
-    let stream: ReturnType<typeof run> | undefined;
-    try {
-      yield new S.Block(ticket.promise, 'a model slot');
-      abort.throwIfAborted();
-      stream = run(abort, deadline);
-      for (;;) {
-        const next = yield new S.Block(stream.next(), 'AI model response');
-        abort.throwIfAborted();
-        if (next.done) return next.value;
-        if (next.value === ROUND_RECEIVE) yield* beginReceive();
-        else yield next.value;
-      }
-    } finally {
-      clearTimeout(timer); abort.abort(new Aborted());
-      void stream?.return(undefined!).catch(() => {});
-      ticket.cancel();
-    }
-  }
   const sharedModels: AiModels = {
     backendNamed: (b, who) => models.backendNamed(normalized(b), who),
     infillBackend: b => models.infillBackend(normalized(b)),
     resolve: (b, tier, model) => models.resolve(b, tier, model),
     *singleRoundG(b, req, checkSend, receive) {
-      return yield* round((signal, deadline) => models.singleRound(b, req, { signal, deadline, checkSend }), receive, REQUEST_DEADLINE_MS);
+      const signal = new AbortRound();
+      return yield* accounting.trackG(gate, b, req, error => signal.abort(error), (deadline, usage) =>
+        driveModelRoundG(S, models.singleRound(b, req, { signal, deadline, checkSend, usage }), signal, receive), true);
     },
     *infillG(b, req, checkSend, receive) {
-      return yield* round((signal, deadline) => models.infill(b, req, { signal, deadline, checkSend }), receive, INFILL_DEADLINE_MS);
+      const signal = new AbortRound();
+      return yield* accounting.trackG(gate, b, req, error => signal.abort(error), deadline =>
+        driveModelRoundG(S, models.infill(b, req, { signal, deadline, checkSend }), signal, receive), true, INFILL_DEADLINE_MS);
     },
   };
   const boundary = installAi(owner, sharedModels);
   const currentBackend = () => {
     const value = models.backends.get(String(normalized(L.get('gptel-backend'))));
-    if (value && value.adapter !== 'llama-infill') return value;
-    for (const b of models.backends.values()) if (b.adapter !== 'llama-infill') return b;
+    if (value && isChatBackend(value)) return value;
+    const fallback = models.backends.get(DEFAULT_BACKEND);
+    if (fallback && isChatBackend(fallback)) return fallback;
+    const first = models.chatBackends().next().value;
+    if (first) return first;
     throw fail(configError || 'No chat backend configured. See docs/ai-backends.md.');
   };
-  const credential = (value: SchemeValue) => models.credential(S.str(value, 'credential'));
-  L.D('credential', 'name', 'An origin-bound handle to a configured model credential, never its value.', ([value]: SchemeValue[]) => credential(value));
-  L.D('credential-names', '', 'The configured model credential names.', () => S.listOf([...models.credentials.keys()]));
+  installSchemeHttp(L, models, {
+    parseUrl: url => parseNativeHttpUrl(url, true), byteLength, readCredential: readModelCredential, open: openHttp(S, true),
+    cancellation() {
+      const signal = new AbortRound();
+      return { signal, abort: reason => signal.abort(reason) };
+    },
+  });
   L.D('%current-backend', '', 'The backend gptel-backend names, or a configured default.', currentBackend);
   L.D('%backend', 'name-or-backend', 'Resolve a named chat backend.', ([b]: SchemeValue[]) => sharedModels.backendNamed(b));
   L.D('%backend-info', 'name-or-backend', 'Describe a configured model backend.', ([b]: SchemeValue[]) => jsonToScheme(S, models.backendInfo(sharedModels.backendNamed(b))));
   L.D('%backend-usable?', 'name-or-backend', 'Whether a configured model backend can be used.', ([b]: SchemeValue[]) => models.usable(sharedModels.backendNamed(b)));
   L.D('%gptel-note-buffer?', 'buffer', 'Whether BUFFER is a GPTel chat under the notes directory.', ([b]: SchemeValue[]) =>
     L.call('gptel-chat-buffer?', [b, H.truename(H.env('EDWIN_NOTES_DIR') || H.join(H.HOME, 'notes'))]));
-  const first = [...models.backends.values()].find(b => b.adapter !== 'llama-infill');
+  const first = models.chatBackends().next().value;
   if (first) L.set('gptel-backend', first.name);
+  L.defvar('gptel-tiers', jsonToScheme(S, models.backends.get(DEFAULT_BACKEND)?.tiers || DEFAULT_TIERS), 'Alist of tier name to model for the default backend (R12.6).');
+  defineModelAccounting(S, accounting, (name, args, doc, fn) => L.D(name, args, doc, fn));
   installGptel(owner, sharedModels, boundary);
   for (const name of ['models.scm', 'gptel.scm', 'ai-agent.scm']) L.evalText(N.shippedConfig(name)!);
   Ed.hooks.localAi = {
@@ -508,55 +523,47 @@ function installGptel(owner: AiOwner, models: AiModels, boundary: ReturnType<typ
   const { Ed, L, threads } = owner, { S } = L;
   const fields = (value: SchemeValue) => Object.fromEntries(S.arr(value).map((p: SchemeValue) => [p.car.name, p.cdr]));
   const running = new WeakMap<EdBuffer, EdJob<SchemeValue>>();
-  const stats: { at: number; input: number; output: number; error: boolean }[] = [];
   function start(backend: Backend, options: SchemeValue, onText: SchemeValue, finish: SchemeValue, fail: SchemeValue, marker?: EdMarker) {
     const b = models.backendNamed(backend, 'gptel'), request = fields(options), principal = threads.current;
     const messages = typeof request.prompt === 'string' ? [{ role: 'user', content: request.prompt, source: request.source }]
       : S.arr(request.messages ?? S.NIL).map((m: SchemeValue) => fields(m));
     if (request.system) messages.push({ role: 'system', content: request.system });
-    const { model, tier } = models.resolve(b, request.tier, request.model);
+    const name = (value: SchemeValue) => value instanceof S.Sym ? value.name : value;
+    const { model, tier } = models.resolve(b, name(request.tier), name(request.model));
+    const caller = legacyModelCaller(S, request.caller, 'gptel');
     const target = marker?.buffer ?? Ed.E.current;
     const job = Ed.jobs.start({ name: `gptel ${b.name}`, kind: 'ai', owner: target }, async (ctx: EdJobContext) => {
       const thread = threads.spawn(function* () {
-        let usage = { input: 0, output: 0 }, ok = false;
         const check = () => ctx.throwIfCancelled();
         try {
           const prepared = yield* boundary.prepareLegacy(principal, b, messages, {
             project: request.project, check, progress: message => ctx.progress({ message }),
           });
-          const stream = models.singleRoundG(b, { model, tier, caller: 'gptel', tools: [], messages: prepared.messages,
+          const stream = models.singleRoundG(b, { model, tier, caller, tools: [], messages: prepared.messages,
             maxTokens: request['max-tokens'], temperature: request.temperature, effort: request.effort }, prepared.recheck,
             function* () { yield* boundary.finishLegacy(prepared, 'sent', check); });
           let text = '', result: RoundResult;
           try {
             let value: SchemeValue;
             for (;;) {
-              let step: IteratorResult<SchemeValue, RoundResult>;
-              try { step = stream.next(value); }
-              catch (e) { throw e; }
+              const step = stream.next(value);
               if (step.done) { result = step.value; break; }
-              if (step.value instanceof S.Block) {
-                try { value = yield step.value; }
-                catch (e) { stream.throw(e); throw e; }
-              } else {
-                const delta = step.value.text;
-                text += delta; ctx.write(delta);
-                if (onText) yield* S.applyG(onText, [text]);
-                value = undefined;
-              }
+              try {
+                if (step.value instanceof RoundDelta) {
+                  text += step.value.text; ctx.write(step.value.text);
+                  if (onText) yield* S.applyG(onText, [text]);
+                  value = undefined;
+                } else value = yield step.value;
+              } catch (e) { stream.throw(e); throw e; }
             }
           } finally { stream.return(undefined!); }
-          usage = result.usage ?? usage;
-          ok = true;
+          const usage = result.usage ?? { input: 0, output: 0 };
           const answer = jsonToScheme(S, { text, model, tier, truncated: result.reason === 'length', 'input-tokens': usage.input, 'output-tokens': usage.output, rounds: 1 });
           if (finish) yield* S.applyG(finish, [answer]);
           return answer;
         } catch (e) {
           if (fail && !(e instanceof Aborted || e instanceof S.Interrupt || e instanceof S.Unwind)) yield* S.applyG(fail, [e]);
           throw e;
-        } finally {
-          stats.push({ at: Date.now(), ...usage, error: !ok });
-          if (stats.length > 1024) stats.shift();
         }
       }, { name: `gptel ${b.name}`, buffer: target });
       ctx.onCancel(() => { thread.kill(); return thread.done.then(() => {}, () => {}); });
@@ -580,15 +587,6 @@ function installGptel(owner: AiOwner, models: AiModels, boundary: ReturnType<typ
   wait.gen = function* ([b, req, delta]: SchemeValue[]) {
     return yield new S.Block(start(b, req, delta, false, false).promise, 'GPTel reply');
   };
-  L.D('%model-usage', '[days]', 'Model usage recorded this session.', ([days = 30]: SchemeValue[]) => {
-    const since = Date.now() - Number(days) * 86_400_000;
-    const sum = { days, requests: 0, errors: 0, 'input-tokens': 0, 'output-tokens': 0 };
-    for (const row of stats) if (row.at >= since) {
-      sum.requests++; if (row.error) sum.errors++;
-      sum['input-tokens'] += row.input; sum['output-tokens'] += row.output;
-    }
-    return jsonToScheme(S, sum);
-  });
 }
 
 Object.assign(globalThis, { EdNativeAi: { install } });

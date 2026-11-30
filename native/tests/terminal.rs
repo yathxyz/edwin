@@ -31,6 +31,10 @@ mod standalone_history;
 mod standalone_merge;
 #[path = "standalone_projector/mod.rs"]
 mod standalone_projector;
+#[path = "standalone_scheme_http/mod.rs"]
+mod standalone_scheme_http;
+#[path = "standalone_usage/mod.rs"]
+mod standalone_usage;
 
 mod common;
 #[path = "common/remote_files.rs"]

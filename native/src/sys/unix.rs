@@ -239,14 +239,25 @@ pub fn open_for_read(p: &Path, follow_links: bool) -> std::io::Result<std::fs::F
         .open(p)
 }
 
-pub fn append_file(p: &Path, text: &[u8]) -> std::io::Result<()> {
-    std::fs::OpenOptions::new()
+pub fn require_single_link_file(file: &std::fs::File) -> std::io::Result<()> {
+    let m = file.metadata()?;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(std::io::Error::other("expected an unaliased regular file"));
+    }
+    Ok(())
+}
+
+pub fn append_file(p: &Path, text: &[u8], single_link: bool) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(p)
-        .and_then(|mut f| f.write_all(text))
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | if single_link { libc::O_NOFOLLOW } else { 0 })
+        .open(p)?;
+    if single_link {
+        require_single_link_file(&file)?;
+    }
+    file.write_all(text)
 }
 
 /// Stage an ordinary write in the same directory. Links keep their inode and take already encoded bytes.

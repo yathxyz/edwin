@@ -40,7 +40,6 @@ import https from 'node:https';
 import { fileURLToPath } from 'node:url';
 import { ProtoError } from './proto.mts';
 import { Aborted, jsonToScheme } from './threads.mts';
-import type { IncomingHttpHeaders } from 'node:http';
 import type { LookupFunction } from 'node:net';
 import type { Server, Log, Lisp, SchemeValue, ModelsConfig } from './main.mts';
 import type { Client } from './session.mts';
@@ -48,10 +47,13 @@ import type { WireMessage } from './proto.mts';
 import type { SchemeGen } from './threads.mts';
 import { installAi } from './ai-daemon.mts';
 import { checkModelUrl, Credential, DEFAULT_BACKEND, DEFAULT_TIERS, Gate, INFILL_DEADLINE_MS, isChatBackend,
-  isLoopbackHost, MAX_CONCURRENT, MAX_PROMPT_BYTES, MAX_TOOL_ROUNDS, modelHttpError, parseJSON, ProviderModels,
-  readCredentialSecret, REQUEST_DEADLINE_MS, RETRY_ATTEMPTS, RETRY_STATUS, retryAfterMs, ROUND_RECEIVE } from './ai-models.mts';
+  isLoopbackHost, MAX_CONCURRENT, MAX_PROMPT_BYTES, MAX_TOOL_ROUNDS, modelHttpError, ProviderModels,
+  readCredentialSecret, REQUEST_DEADLINE_MS, RETRY_ATTEMPTS, RETRY_STATUS, retryAfterMs } from './ai-models.mts';
 import type { Backend, ChatBackend, ChatMessage, InfillBackend, InfillRequest, ModelHttpRequest, ModelHttpResponse,
-  ModelRequest, ModelSignal, RoundResult, RoundStream, ToolCallRequest, Usage } from './ai-models.mts';
+  ModelRequest, ModelSignal, RoundResult, ToolCallRequest, Usage } from './ai-models.mts';
+import { defineModelAccounting, driveModelRoundG, legacyModelCaller, ModelAccounting, modelErrorCode, USAGE_DAYS, validModelCaller } from './ai-model-accounting.mts';
+import { BODY_HEADERS, installSchemeHttp, MAX_REDIRECTS, REDIRECT_STATUS } from './scheme-http.mts';
+import type { SchemeHttpHop } from './scheme-http.mts';
 
 export { CREDENTIAL_NAME, Credential, DEFAULT_BACKEND, DEFAULT_TIERS, Gate, MAX_CONCURRENT, MAX_PROMPT_BYTES,
   MAX_ROUND_CALLS, MAX_TOOL_ROUNDS, MAX_TOOL_VALUE_BYTES, REQUEST_DEADLINE_MS, RETRY_ATTEMPTS, RoundDelta,
@@ -79,15 +81,6 @@ export interface ModelHooks {
   toolG?: (call: ToolCallRequest) => Gen<string>;
 }
 export interface ModelResult { text: string; truncated: boolean; model: string | null; tier: string; usage: Usage; rounds: number }
-/* A model request running now (model-requests). */
-export interface RequestRecord { backend: string; model: string | null; tier: string | null; caller: string; startedAt: number }
-/* One line of usage.jsonl (R12.14). */
-export type UsageLine = { at: string; backend: string; model: string | null; tier: string | null; inputTokens: number; outputTokens: number; latencyMs: number; caller: string; error?: string };
-export interface UsageRow { requests: number; inputTokens: number; outputTokens: number }
-export interface UsageSummary {
-  days: number; since: string; requests: number; errors: number; inputTokens: number; outputTokens: number; latencyMs: number;
-  byModel: Record<string, UsageRow>; byCaller: Record<string, UsageRow>; byBackend: Record<string, UsageRow>;
-}
 /* A sample being streamed to a web client (§12.2). */
 export interface ToolAnswer { error?: string; result?: unknown }
 export interface SampleStream {
@@ -96,20 +89,6 @@ export interface SampleStream {
   ended: boolean; job: EdJob<ModelResult> | null;
 }
 type SampleError = { t: 'sample.error'; sid: string; code: string; message: string; text?: string };
-
-/* ---------- the HTTP engine's shapes ---------- */
-/* A body chunk handler: a plain function, or a generator function run between chunks. */
-export type ChunkHandler = (chunk: string) => Gen<unknown> | void;
-export interface HttpRequestOptions {
-  url: string; method?: string; headers?: Record<string, unknown>; body?: string;
-  credential?: Credential | null; credentialHeader?: string; credentialPrefix?: string;
-  timeoutMs?: number; ctl: Ctl; who?: string;
-}
-interface StartOptions {
-  method: string; headers: Record<string, string>; body: string | undefined; ctl: Ctl;
-}
-interface HttpStart { status: number; headers: IncomingHttpHeaders; queue: BodyQueue }
-export interface HttpResult { status: number; headers: IncomingHttpHeaders; body: string; url: string }
 
 /* ---------- pi-ai's shapes (the parts this file builds and reads) ---------- */
 type PiApi = 'anthropic-messages' | 'openai-completions';
@@ -132,9 +111,6 @@ type PiStreamFn = (model: unknown, context: unknown, options: Record<string, unk
 /* What fetchFor saw of one call, so a failed round gives Edwin's condition, not pi-ai's text. */
 interface CallState { failure: SchemeValue | null; status: number }
 export const name = 'models';
-export const USAGE_DAYS = 30;                        // R12.14
-const CALLER_RE = /^[a-z0-9-]{1,32}$/;
-export const MAX_REDIRECTS = 5;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCM_FILE = path.join(HERE, '..', 'scm', 'models.scm');
 /* gptel's commands, which frames load as well (scm/gptel.scm). */
@@ -150,10 +126,6 @@ export const loadPi = () => (piApis ??= Promise.all([
   import('@earendil-works/pi-ai/api/anthropic-messages'), import('@earendil-works/pi-ai/api/openai-completions'),
   import('@earendil-works/pi-ai/utils/transcript'),
 ]).then(([a, o, t]) => ({ stream: { anthropic: a.stream as unknown as PiStreamFn, 'openai-chat': o.stream as unknown as PiStreamFn }, normalize: t.normalizeContext as unknown as (c: PiContext) => unknown })));
-const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
-/* The headers that describe a request body (the fetch standard's request-body-header names, with the framing
-   ones): a redirect that drops the body drops them too, so the next hop never waits for a body that is not sent. */
-const BODY_HEADERS = ['content-length', 'transfer-encoding', 'content-type', 'content-encoding', 'content-language', 'content-location'];
 
 /* ---------- credentials (R14.5–R14.7) ---------- */
 export const credentialsDirectory = (): string | null => process.env.CREDENTIALS_DIRECTORY || null;
@@ -174,27 +146,11 @@ const loopbackLookup: LookupFunction = (hostname, options, callback) => {
   });
 };
 /* ---------- the HTTP engine ---------- */
-/* Body chunks of one response, consumed one promise at a time by the generator. */
-class BodyQueue {
-  declare items: string[]; declare waiter: (() => void) | null; declare ended: boolean; declare error: unknown;
-  constructor() { this.items = []; this.waiter = null; this.ended = false; this.error = null; }
-  push(x: string) { this.items.push(x); this.wake(); }
-  end() { this.ended = true; this.wake(); }
-  fail(e: unknown) { if (!this.error) this.error = e; this.ended = true; this.wake(); }
-  wake() { const w = this.waiter; if (w) { this.waiter = null; w(); } }
-  /* Resolves to a string chunk, or null at the end; rejects on a stream error. */
-  next(): Promise<string | null> {
-    if (this.items.length) return Promise.resolve(this.items.shift()!);
-    if (this.ended) return this.error ? Promise.reject(this.error) : Promise.resolve(null);
-    return new Promise<void>(r => { this.waiter = r; }).then(() => this.next());
-  }
-}
 const sleep = (ms: number) => new Promise<void>(r => { const h = setTimeout(r, ms); h.unref(); });
 const hostOf = (url: string) => { try { return new URL(url).host; } catch (e) { return '?'; } };
 /* Raw bytes are decoded incrementally and only on demand, after the receive boundary. */
 function modelResponse(r: { status: number; headers: Record<string, string | undefined> }, maxBytes: number,
-    read: () => Promise<IteratorResult<Uint8Array>>, stop: () => void): ModelHttpResponse {
-  const decoder = new TextDecoder();
+    read: () => Promise<IteratorResult<Uint8Array>>, stop: () => void, decoder = new TextDecoder()): ModelHttpResponse {
   let used = 0, ended = false;
   return { ...r,
     async next() {
@@ -211,21 +167,26 @@ function modelResponse(r: { status: number; headers: Record<string, string | und
   };
 }
 
+function openNodeHttp(r: SchemeHttpHop, u: URL, decoder?: TextDecoder): Promise<ModelHttpResponse> {
+  const mod = u.protocol === 'https:' ? https : http;
+  // The DNS loopback alias may only connect to a loopback address.
+  const lookup = r.fixedLoopback && u.hostname === 'localhost' ? loopbackLookup : undefined;
+  return new Promise((resolve, reject) => {
+    const req = mod.request(u, { method: r.method, headers: r.headers, signal: r.signal as AbortSignal, agent: false, lookup }, res => {
+      const headers = Object.fromEntries(Object.entries(res.headers).map(([k, v]) => [k, Array.isArray(v) ? v.join(', ') : v]));
+      // An error before the consumer advances the iterator is still reported by the iterator.
+      res.on('error', () => {});
+      const body = res[Symbol.asyncIterator]();
+      resolve(modelResponse({ status: res.statusCode!, headers }, r.maxBytes, () => body.next(), () => req.destroy(), decoder));
+    });
+    req.once('error', reject);
+    req.end(r.body);
+  });
+}
+
 async function openModelHttp(r: ModelHttpRequest): Promise<ModelHttpResponse> {
   const u = new URL(r.url), signal = r.signal as AbortSignal;
-  if (r.fixedLoopback && u.hostname === 'localhost') {
-    // DNS for the loopback alias must not send an approved local request off-machine.
-    const mod = u.protocol === 'https:' ? https : http;
-    return new Promise((resolve, reject) => {
-      const req = mod.request(u, { method: r.method, headers: r.headers, signal, agent: false, lookup: loopbackLookup }, res => {
-        const headers = Object.fromEntries(Object.entries(res.headers).map(([k, v]) => [k, Array.isArray(v) ? v.join(', ') : v]));
-        const body = res[Symbol.asyncIterator]();
-        resolve(modelResponse({ status: res.statusCode!, headers }, r.maxBytes, () => body.next(), () => req.destroy()));
-      });
-      req.once('error', reject);
-      req.end(r.body);
-    });
-  }
+  if (r.fixedLoopback && u.hostname === 'localhost') return openNodeHttp(r, u);
   const res = await fetch(u, { method: r.method, headers: r.headers, body: r.body, signal, redirect: 'manual' });
   const reader = res.body?.getReader();
   return modelResponse({ status: res.status, headers: Object.fromEntries(res.headers) }, r.maxBytes,
@@ -248,106 +209,6 @@ function modelRetryWait(ms: number, signal: ModelSignal): Promise<void> {
   });
 }
 
-/* The Scheme http-request primitive: never puts a header value in a condition. */
-export class Http {
-  declare S: Scheme; declare log: Log;
-  constructor(S: Scheme, log: Log) { this.S = S; this.log = log; }
-  err(kind: string, msg: string, irritants: SchemeValue[] = []): SchemeValue { return new this.S.SchemeError(kind, msg, irritants); }
-  /* Refuse what R14.4 and R15.4 forbid. */
-  checkUrl(url: string, who: string): URL {
-    return checkModelUrl(url, who, s => new URL(s), (kind, msg) => this.err(kind, msg));
-  }
-  /* Start one request; resolves to {status, headers, queue} once the response headers arrive. CTL.req holds
-     the live request so the caller can destroy it when its thread is interrupted. */
-  start(u: URL, { method, headers, body, ctl }: StartOptions): Promise<HttpStart> {
-    return new Promise((resolve, reject) => {
-      if (ctl.timedOut) { reject(this.err('timeout', `the request to ${u.host} passed its deadline`)); return; }
-      const mod = u.protocol === 'https:' ? https : http;
-      let settled = false;
-      const fail = (e: unknown) => { if (settled) return; settled = true; reject(e); };
-      /* The condition for a connection that ends early: the thread's own cancel or deadline, else an HTTP error. */
-      const reason = (what: string) => (ctl.timedOut ? this.err('timeout', `the request to ${u.host} passed its deadline`) : ctl.aborted ? this.err('cancelled', 'the request was cancelled') : this.err('http-error', what));
-      const req = mod.request(u, { method, headers }, res => {
-        settled = true;
-        const q = new BodyQueue();
-        res.setEncoding('utf8');
-        res.on('data', (d: string) => q.push(d));
-        res.on('end', () => q.end());
-        res.on('close', () => { if (!res.complete) q.fail(reason(`the connection to ${u.host} closed before the response ended`)); });
-        res.on('error', (e: NodeJS.ErrnoException) => q.fail(reason(`reading from ${u.host} failed: ${e.code || e.message}`)));
-        ctl.res = res;
-        resolve({ status: res.statusCode!, headers: res.headers, queue: q });
-      });
-      ctl.req = req;
-      req.on('error', (e: NodeJS.ErrnoException) => fail(reason(`cannot reach ${u.host}: ${e.code || e.message}`)));
-      if (body !== undefined && body !== null) req.write(body);
-      req.end();
-    });
-  }
-  /* The request as a whole: redirects, the credential rule, the body read in chunks.
-     OPTS: url, method, headers (object), body (string), credential (Credential|null), credentialHeader,
-     credentialPrefix, timeoutMs, ctl (a Ctl), who. ONCHUNK, if given, is called with each body
-     chunk as it arrives (then the returned body is ''). */
-  *requestG(opts: HttpRequestOptions, onChunk?: ChunkHandler | null): Gen<HttpResult> {
-    const S = this.S, who = opts.who || 'http-request';
-    const ctl = opts.ctl;
-    let url = String(opts.url), method = (opts.method || 'GET').toUpperCase(), body = opts.body;
-    const cred = opts.credential ?? null;
-    let u = this.checkUrl(url, who);
-    if (cred !== null) {
-      if (!(cred instanceof Credential)) throw this.err('wrong-type-argument', `${who}: expected a (credential NAME) handle`);
-      if (u.origin !== cred.origin) throw this.err('credential-origin', `${who}: ${cred.__print()} is bound to ${cred.origin}, not ${u.origin}`, [cred]);
-    }
-    if (opts.timeoutMs) ctl.arm(opts.timeoutMs);
-    try { return yield* this.hopsG(u, method, body, cred, opts, onChunk); }
-    finally { ctl.disarm(); }
-  }
-  *hopsG(u: URL, method: string, body: string | undefined, cred: Credential | null, opts: HttpRequestOptions, onChunk: ChunkHandler | null | undefined): Gen<HttpResult> {
-    const S = this.S, who = opts.who || 'http-request', ctl = opts.ctl;
-    let bodyDropped = false;
-    for (let hop = 0; ; hop++) {
-      const headers: Record<string, string> = {};
-      for (const [k, v] of Object.entries(opts.headers || {})) headers[String(k).toLowerCase()] = String(v);
-      if (bodyDropped) for (const k of BODY_HEADERS) delete headers[k];
-      if (cred) {
-        const secret = readSecret(cred);
-        if (secret === null) throw this.err('user-error', `${who}: ${cred.__print()} is not available: no readable file ${cred.name} in the credentials directory (LoadCredential)`, [cred]);
-        headers[String(opts.credentialHeader || 'authorization').toLowerCase()] = (opts.credentialPrefix === undefined ? (String(opts.credentialHeader || 'authorization').toLowerCase() === 'authorization' ? 'Bearer ' : '') : opts.credentialPrefix) + secret;
-      }
-      if (body !== undefined && body !== null && headers['content-length'] === undefined) headers['content-length'] = String(Buffer.byteLength(body));
-      const r: HttpStart = yield new S.Block(this.start(u, { method, headers, body, ctl }), `${who} ${u.host}`);
-      if (REDIRECT_STATUS.has(r.status) && r.headers.location) {
-        ctl.res!.resume();
-        if (hop >= MAX_REDIRECTS) throw this.err('http-error', `${who}: too many redirects from ${hostOf(opts.url)}`);
-        let next: URL;
-        try { next = new URL(r.headers.location, u); } catch (e) { throw this.err('http-error', `${who}: a redirect from ${u.host} named no valid location`); }
-        /* R14.4: with a credential attached a redirect may stay on the origin only. */
-        if (cred && next.origin !== u.origin) throw this.err('credential-origin', `${who}: ${u.host} redirected to another origin (${next.host}) while ${cred.__print()} was attached; the request was not followed`, [cred]);
-        u = this.checkUrl(next.href, who);
-        if (r.status === 301 || r.status === 302 || r.status === 303) { if (method !== 'GET' && method !== 'HEAD') method = 'GET'; if (body !== undefined && body !== null) bodyDropped = true; body = undefined; }
-        continue;
-      }
-      let text = '';
-      for (;;) {
-        const chunk: string | null = yield new S.Block(r.queue.next(), `${who} body from ${u.host}`);
-        if (chunk === null) break;
-        if (onChunk) { const v = onChunk(chunk); if (v && typeof v.next === 'function') yield* v; } else text += chunk;
-      }
-      ctl.req = null; ctl.res = null;
-      return { status: r.status, headers: r.headers, body: text, url: u.href };
-    }
-  }
-}
-/* The live request of one requestG, so an interrupted thread can tear it down. */
-export class Ctl {
-  declare req: http.ClientRequest | null; declare res: http.IncomingMessage | null; declare timer: NodeJS.Timeout | null;
-  declare aborted: boolean; declare timedOut: boolean;
-  constructor() { this.req = null; this.res = null; this.timer = null; this.aborted = false; this.timedOut = false; }
-  arm(ms: number) { this.disarm(); this.timer = setTimeout(() => { this.timedOut = true; if (this.req) { try { this.req.destroy(new Error('timeout')); } catch (e) { /* gone */ } } }, ms); this.timer.unref(); }
-  disarm() { if (this.timer) { clearTimeout(this.timer); this.timer = null; } }
-  destroy() { this.aborted = true; if (this.timer) { clearTimeout(this.timer); this.timer = null; } if (this.req) { try { this.req.destroy(); } catch (e) { /* gone */ } } this.req = null; this.res = null; }
-}
-
 const ZERO_USAGE: PiUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 
 /* ---------- the module ---------- */
@@ -358,10 +219,9 @@ export class Models {
   declare catalog: EdAIBackendRegistry;
   declare backends: ReadonlyMap<string, Backend>;
   declare headers: WeakMap<EdAIBackend, Record<string, string>>;
-  declare gate: Gate; declare http: Http; declare usageFile: string;
+  declare gate: Gate; declare accounting: ModelAccounting;
   declare provider: ProviderModels;
   declare streams: Map<Client, Map<string, SampleStream>>;
-  declare requests: Map<number, RequestRecord>;
   declare stopped: boolean;
   constructor(server: Server) {
     this.server = server; this.log = server.log; this.L = server.L; this.S = server.L.S;
@@ -378,20 +238,19 @@ export class Models {
     this.backends = this.provider.backends;
     this.headers = this.provider.headers;
     this.gate = new Gate(MAX_CONCURRENT);
-    this.http = new Http(this.S, this.log);
-    this.usageFile = path.join(server.cfg.stateDir, 'usage.jsonl');
+    const usageFile = path.join(server.cfg.stateDir, 'usage.jsonl');
+    this.accounting = new ModelAccounting(this.S, {
+      read() {
+        try { return fs.readFileSync(usageFile, 'utf8'); }
+        catch (e) { if (e.code !== 'ENOENT') throw e; return null; }
+      },
+      append(line) { fs.appendFileSync(usageFile, line, { mode: 0o600 }); },
+    }, this.log);
     this.streams = new Map();                           // connection -> sid -> sample stream
-    this.requests = new Map();                          // thread id -> {backend, model, tier, caller, startedAt}
     this.stopped = false;
   }
 
   /* ---------- configuration (R12.3, §15.2) ---------- */
-  /* (credential NAME): the handle, or a condition. */
-  credential(nm: SchemeValue): Credential {
-    const S = this.S;
-    if (typeof nm !== 'string') throw S.typeErr('string', nm, 'credential');
-    return this.provider.credential(nm);
-  }
   /* R12.4: a backend is usable with a readable credential, or with none on a loopback origin (a local server). */
   usable(b: Backend | null | undefined): boolean { return this.provider.usable(b); }
   backendNamed(x: SchemeValue, who = 'gptel'): ChatBackend {
@@ -414,7 +273,7 @@ export class Models {
   status() {
     const b = this.currentBackend();
     const on = this.usable(b);
-    return { sample: on, models: on ? { ...b!.tiers } : {}, modelRequests: this.requests.size, modelQueued: this.gate.queued };
+    return { sample: on, models: on ? { ...b!.tiers } : {}, modelRequests: this.accounting.running, modelQueued: this.gate.queued };
   }
 
   /* ---------- one model request (shared by sample and gptel) ---------- */
@@ -423,7 +282,8 @@ export class Models {
      between chunks, for Scheme callbacks) and toolG({callId, name, input}) (a generator returning the result
      string). Returns {text, truncated, model, tier, usage: {input, output}, rounds}. */
   *completeG(b: ChatBackend, req: ModelRequest, hooks: ModelHooks): Gen<ModelResult> {
-    return yield* this.trackG(b, req, function* (self, abort, deadline, usage) {
+    const self = this, abort = new AbortController();
+    return yield* this.accounting.trackG(this.gate, b, req, error => abort.abort(error), function* (deadline, usage) {
       const ctx = self.contextOf(b, req);
       let text = '', truncated = false, rounds = 0;
       for (rounds = 1; rounds <= MAX_TOOL_ROUNDS; rounds++) {
@@ -444,56 +304,16 @@ export class Models {
   }
 
   *singleRoundG(b: ChatBackend, req: ModelRequest, checkSend: () => void, beginReceive: () => Gen<void>): Gen<RoundResult> {
-    return yield* this.trackG(b, req, function* (self, abort, deadline, usage) {
-      return yield* self.driveRoundG(self.provider.singleRound(b, req, { checkSend, signal: abort.signal, deadline, usage }), beginReceive);
-    }, true);
+    const abort = new AbortController();
+    return yield* this.accounting.trackG(this.gate, b, req, error => abort.abort(error), (deadline, usage) =>
+      driveModelRoundG(this.S, this.provider.singleRound(b, req, { checkSend, signal: abort.signal, deadline, usage }), abort.signal, beginReceive), true);
   }
 
   *infillG(b: InfillBackend, req: InfillRequest, checkSend: () => void, beginReceive: () => Gen<void>): Gen<RoundResult> {
-    return yield* this.trackG(b, req, function* (self, abort, deadline) {
-      return yield* self.driveRoundG(self.provider.infill(b, req, { checkSend, signal: abort.signal, deadline }), beginReceive);
-    }, true, INFILL_DEADLINE_MS);
-  }
-
-  private *driveRoundG(round: RoundStream, beginReceive: () => Gen<void>): Gen<RoundResult> {
-    try {
-      for (;;) {
-        const event: Awaited<ReturnType<RoundStream['next']>> =
-          yield new this.S.Block(round.next(), 'an AI provider response');
-        if (event.done) return event.value;
-        if (event.value === ROUND_RECEIVE) yield* beginReceive();
-        else yield event.value;
-      }
-    } finally { void round.return(undefined!).catch(() => {}); }
-  }
-
-  private *trackG<T>(b: Backend, req: Pick<ModelRequest, 'model' | 'tier' | 'caller'>,
-    run: (self: Models, abort: AbortController, deadline: number, usage: Usage) => Gen<T>, pull = false,
-    deadlineMs = REQUEST_DEADLINE_MS): Gen<T> {
-    const S = this.S, abort = new AbortController(), usage = { input: 0, output: 0 }, startedAt = Date.now();
-    const t = this.server.threads.current;
-    const rec: RequestRecord = { backend: b.name, model: req.model, tier: req.tier || null, caller: req.caller, startedAt };
-    const ticket = this.gate.acquire();
-    let acquired = false;
-    try { yield new S.Block(ticket.promise, 'a model slot'); acquired = true; }
-    finally { if (!acquired) ticket.cancel(); }
-    if (t) this.requests.set(t.id, rec);
-    let finished = false;
-    const finish = (e?: unknown) => {
-      if (finished) return;
-      finished = true;
-      abort.abort(e);
-      this.gate.release();
-      if (t) this.requests.delete(t.id);
-      this.account(rec, usage, Date.now() - startedAt, e);
-    };
-    const deadline = startedAt + deadlineMs;
-    // A consumer may park between ai-next calls; the slot must expire even then.
-    const timer = pull ? setTimeout(() => finish(new S.SchemeError('timeout', 'AI request passed its deadline', [])),
-      Math.max(0, deadline - Date.now())).unref() : undefined;
-    try { return yield* run(this, abort, deadline, usage); }
-    catch (e) { finish(e); throw e; }
-    finally { clearTimeout(timer); finish(); }
+    const abort = new AbortController();
+    return yield* this.accounting.trackG(this.gate, b, req, error => abort.abort(error), deadline =>
+      driveModelRoundG(this.S, this.provider.infill(b, req, { checkSend, signal: abort.signal, deadline }), abort.signal, beginReceive),
+    true, INFILL_DEADLINE_MS);
   }
   /* One round through pi-ai. Streamed text reaches HOOKS.onText at once and HOOKS.onTextG after each delta (a
      blocking point of the thread); FULL maps a round's text to the whole. A failed round throws Edwin's
@@ -550,10 +370,12 @@ export class Models {
      only exposes its status. Neither a credentialed nor an approved request can redirect its payload. */
   fetchFor(b: Backend, state: CallState, deadline: number, checkSend?: () => void): typeof fetch {
     const S = this.S, who = `gptel ${b.name}`, cred = b.credential;
+    const error = (kind: string, message: string, irritants: SchemeValue[] = []) => new S.SchemeError(kind, message, irritants);
+    const checkUrl = (url: string) => checkModelUrl(url, who, s => new URL(s), error);
     const fail = (e: SchemeValue): never => { state.failure = e; throw e; };
     return async (_input, init = {}) => {
-      let u = this.http.checkUrl(b.endpoint, who);
-      if (cred && u.origin !== cred.origin) fail(this.http.err('credential-origin', `${who}: ${cred.__print()} is bound to ${cred.origin}, not ${u.origin}`, [cred]));
+      let u = checkUrl(b.endpoint);
+      if (cred && u.origin !== cred.origin) fail(error('credential-origin', `${who}: ${cred.__print()} is bound to ${cred.origin}, not ${u.origin}`, [cred]));
       const base = new Headers(init.headers);
       for (let attempt = 0; ; attempt++) {
         let method = (init.method || 'POST').toUpperCase(), body = init.body;
@@ -566,20 +388,20 @@ export class Models {
             const secret = readSecret(cred);
             if (secret === null) fail(new S.SchemeError('user-error', `${who}: ${cred.__print()} is not available: no readable file ${cred.name} in the credentials directory (LoadCredential)`, [cred]));
             try { headers.set(k, v.split(KEY_PLACEHOLDER).join(secret!)); }
-            catch { return fail(this.http.err('http-error', 'Model credential cannot be used as a request header')); }
+            catch { return fail(error('http-error', 'Model credential cannot be used as a request header')); }
           }
           if (body === undefined || body === null) for (const k of BODY_HEADERS) headers.delete(k);
           let res: Response;
           try { res = await fetch(u, { method, headers, body, signal: init.signal, redirect: 'manual' }); }
-          catch { return fail(this.http.err(init.signal?.aborted ? 'cancelled' : 'http-error', 'AI model transport failed')); }
+          catch { return fail(error(init.signal?.aborted ? 'cancelled' : 'http-error', 'AI model transport failed')); }
           if (REDIRECT_STATUS.has(res.status) && res.headers.get('location')) {
             await res.body?.cancel();
-            if (hop >= MAX_REDIRECTS) fail(this.http.err('http-error', `${who}: too many redirects from ${hostOf(b.endpoint)}`));
+            if (hop >= MAX_REDIRECTS) fail(error('http-error', `${who}: too many redirects from ${hostOf(b.endpoint)}`));
             let next: URL;
-            try { next = new URL(res.headers.get('location')!, u); } catch (e) { return fail(this.http.err('http-error', `${who}: a redirect from ${u.host} named no valid location`)); }
-            if (cred && next.origin !== u.origin) fail(this.http.err('credential-origin', 'Credential-bearing model request redirected to another origin and was not followed', [cred]));
-            if (cred || checkSend) return fail(this.http.err('http-error', 'AI model request refused a redirect'));
-            u = this.http.checkUrl(next.href, who);
+            try { next = new URL(res.headers.get('location')!, u); } catch (e) { return fail(error('http-error', `${who}: a redirect from ${u.host} named no valid location`)); }
+            if (cred && next.origin !== u.origin) fail(error('credential-origin', 'Credential-bearing model request redirected to another origin and was not followed', [cred]));
+            if (cred || checkSend) return fail(error('http-error', 'AI model request refused a redirect'));
+            u = checkUrl(next.href);
             if ((res.status === 301 || res.status === 302 || res.status === 303) && method !== 'GET' && method !== 'HEAD') { method = 'GET'; body = undefined; }
             continue;
           }
@@ -594,7 +416,7 @@ export class Models {
           state.status = res.status;
           return new Response(null, { status: res.status });
         }
-        u = this.http.checkUrl(b.endpoint, who);
+        u = checkUrl(b.endpoint);
       }
     };
   }
@@ -609,12 +431,9 @@ export class Models {
       const ticket = this.gate.acquire();
       await ticket.promise;
       const startedAt = Date.now(), deadline = startedAt + REQUEST_DEADLINE_MS;
-      const rec: RequestRecord = { backend: b.name, model: m.id, tier: null, caller, startedAt };
-      const key = -startedAt - Math.random();               // not a thread id: agents run outside the threads
-      this.requests.set(key, rec);
+      const end = this.accounting.start(b, { model: m.id, tier: null, caller }, startedAt);
       const state: CallState = { failure: null, status: 0 };
       const signals = [AbortSignal.timeout(REQUEST_DEADLINE_MS), ...(options.signal instanceof AbortSignal ? [options.signal] : [])];
-      const release = () => { ticket.cancel(); this.requests.delete(key); };
       const transportError = () => new this.S.SchemeError('http-error', 'AI model transport failed', []);
       let es: PiStream;
       try {
@@ -622,7 +441,11 @@ export class Models {
           ...options, apiKey: KEY_PLACEHOLDER, fetch: this.fetchFor(b, state, deadline, checkSend), maxRetries: 0,
           signal: AbortSignal.any(signals), headers: { ...this.headers.get(b) },
         });
-      } catch { release(); throw transportError(); }
+      } catch {
+        const error = transportError();
+        ticket.cancel(); end({ input: 0, output: 0 }, error);
+        throw error;
+      }
       const sanitize = (msg: PiAssistant) => {
         if (msg.stopReason === 'error')
           msg.errorMessage = state.failure instanceof this.S.SchemeError ? this.messageOf(state.failure)
@@ -631,10 +454,19 @@ export class Models {
         return msg;
       };
       let finished: Promise<PiAssistant> | null = null;
-      const finish = () => (finished ??= es.result().then(sanitize, () => { throw transportError(); }).finally(release).then(msg => {
-        this.account(rec, { input: msg.usage.input || 0, output: msg.usage.output || 0 }, Date.now() - startedAt, msg.stopReason === 'error' ? new this.S.SchemeError('http-error', msg.errorMessage || 'error', []) : msg.stopReason === 'aborted' ? new this.S.SchemeError('cancelled', 'cancelled', []) : null);
-        return msg;
-      }));
+      const finish = () => (finished ??= (async () => {
+        try {
+          const msg = sanitize(await es.result());
+          const error = msg.stopReason === 'error' ? transportError()
+            : msg.stopReason === 'aborted' ? new Aborted() : undefined;
+          end({ input: msg.usage.input || 0, output: msg.usage.output || 0 }, error);
+          return msg;
+        } catch {
+          const error = transportError();
+          end({ input: 0, output: 0 }, error);
+          throw error;
+        } finally { ticket.cancel(); }
+      })());
       return {
         async *[Symbol.asyncIterator]() {
           try {
@@ -692,45 +524,6 @@ export class Models {
     return ctx;
   }
 
-  /* ---------- accounting (R12.14, R15.10) ---------- */
-  account(rec: RequestRecord, usage: Usage, latencyMs: number, error: unknown) {
-    const line: UsageLine = { at: new Date().toISOString(), backend: rec.backend, model: rec.model, tier: rec.tier, inputTokens: usage.input, outputTokens: usage.output, latencyMs, caller: rec.caller };
-    if (error) line.error = this.codeOf(error);
-    this.log.info('model', line);
-    try { fs.appendFileSync(this.usageFile, JSON.stringify(line) + '\n', { mode: 0o600 }); } catch (e) { this.log.warn('models', { usage: 'append failed', error: e.message }); }
-  }
-  /* The last DAYS days of usage.jsonl, summed. */
-  usage(days = USAGE_DAYS): UsageSummary {
-    const since = Date.now() - days * 86400000;
-    const out: UsageSummary = { days, since: new Date(since).toISOString(), requests: 0, errors: 0, inputTokens: 0, outputTokens: 0, latencyMs: 0, byModel: {}, byCaller: {}, byBackend: {} };
-    let text = '';
-    try { text = fs.readFileSync(this.usageFile, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; return out; }
-    for (const l of text.split('\n')) {
-      if (!l) continue;
-      const j = parseJSON<UsageLine>(l); if (!j || !j.at || Date.parse(j.at) < since) continue;
-      out.requests++; if (j.error) out.errors++;
-      out.inputTokens += j.inputTokens || 0; out.outputTokens += j.outputTokens || 0; out.latencyMs += j.latencyMs || 0;
-      for (const [k, key] of [['byModel', j.model], ['byCaller', j.caller], ['byBackend', j.backend]] as const) {
-        const m = out[k][key || '?'] || (out[k][key || '?'] = { requests: 0, inputTokens: 0, outputTokens: 0 });
-        m.requests++; m.inputTokens += j.inputTokens || 0; m.outputTokens += j.outputTokens || 0;
-      }
-    }
-    return out;
-  }
-  /* A condition's code for the wire and the usage log; never its irritants. */
-  codeOf(e: any): string { // any: a condition of the evaluator, or whatever else was thrown
-    const S = this.S;
-    if (e instanceof S.Unwind) return 'cancelled';
-    if (e instanceof S.SchemeError) {
-      if (e.kind === 'cancelled' || e.kind === 'quit') return 'cancelled';
-      if (e.kind === 'timeout') return 'timeout';
-      if (e.kind === 'user-error') return 'sampling_disabled';
-      if (e.kind === 'credential-origin') return 'credential_origin';
-      if (e.kind === 'http-error') return 'upstream_error';
-      return 'error';
-    }
-    return 'error';
-  }
   messageOf(e: any): string { // any: a condition of the evaluator, or whatever else was thrown
     const S = this.S;
     if (e instanceof S.Unwind) return 'cancelled';
@@ -743,7 +536,7 @@ export class Models {
      message; CALLER labels it in the usage log (default `web`). */
   sampleRequest(b: Backend, msg: WireMessage): ModelRequest {
     const { input, images, tools, effort, caller } = msg;
-    if (caller !== undefined && (typeof caller !== 'string' || !CALLER_RE.test(caller))) throw new ProtoError('bad_request', 'sample.caller is 1 to 32 of a-z, 0-9 and -');
+    if (caller !== undefined && !validModelCaller(caller)) throw new ProtoError('bad_request', 'sample.caller is 1 to 32 of a-z, 0-9 and -');
     let messages: ChatMessage[];
     if (typeof input === 'string') messages = [{ role: 'user', content: input }];
     else if (Array.isArray(input)) messages = input.filter(m => m && typeof m === 'object' && typeof m.role === 'string').map(m => ({ role: m.role, content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '') }));
@@ -816,7 +609,7 @@ export class Models {
         return r;
       } catch (e) {
         failure = { error: e };
-        const m: SampleError = { t: 'sample.error', sid, code: self.codeOf(e), message: self.messageOf(e) };
+        const m: SampleError = { t: 'sample.error', sid, code: modelErrorCode(self.S, e), message: self.messageOf(e) };
         if (stream.text) m.text = stream.text;
         send(m);
       } finally { finish(); }
@@ -893,8 +686,7 @@ export class Models {
     if (!messages.length) throw new S.SchemeError('user-error', `${who}: nothing to send`, []);
     const { model, tier } = this.resolve(b, strOrNull(o.tier), strOrNull(o.model));
     if (typeof o.system === 'string' && o.system) messages.push({ role: 'system', content: o.system });
-    const caller = strOrNull(o.caller) || 'gptel';
-    if (!CALLER_RE.test(caller)) throw new S.SchemeError('user-error', `${who}: invalid usage caller`, []);
+    const caller = legacyModelCaller(S, o.caller, who);
     const req: ModelRequest = { model, tier, messages: [], tools: [], caller };
     if (typeof o['max-tokens'] === 'number') req.maxTokens = o['max-tokens'];
     if (typeof o.temperature === 'number') req.temperature = o.temperature;
@@ -918,7 +710,7 @@ export class Models {
     server.onDisconnect(client => this.onDisconnect(client));
     /* `call{cmd: "sample-limits"}` (§12.2): what a sample may carry. */
     server.defineCommand('sample-limits', () => ({ value: this.limits() }));
-    server.defineCommand('model-usage', (client, args) => { const d = Array.isArray(args) && Number.isInteger(args[0]) && (args[0] as number) > 0 ? args[0] as number : USAGE_DAYS; return { value: this.usage(d) }; });
+    server.defineCommand('model-usage', (_client, args) => { const d = Array.isArray(args) && Number.isInteger(args[0]) && (args[0] as number) > 0 ? args[0] as number : USAGE_DAYS; return { value: this.accounting.summary(d) }; });
     server.defineCommand('model-backends', () => ({ value: Array.from(this.chatBackends(), b => this.backendInfo(b)) }));
     this.definePrimitives();
     installAi(server, this);
@@ -937,46 +729,11 @@ export class Models {
     const { server, L, S } = this, self = this;
     const D = (nm: string, args: string, doc: string, fn: PrimFn, gen?: PrimGen) => { const f = L.D(nm, args, doc, fn); f.where = 'server'; if (gen) f.gen = gen; return f; };
     const blocking = (nm: string, args: string, doc: string, gen: PrimGen) => D(nm, args, doc, () => { throw new S.SchemeError('cannot-block', `${nm}: cannot wait here`, []); }, gen);
-    /* Keyword arguments as an object; symbol values become strings, lists arrays. */
-    const keys = (args: SchemeValue[], who: string): Record<string, SchemeValue> => {
-      const o: Record<string, SchemeValue> = {};
-      for (let i = 0; i < args.length; i += 2) {
-        const k = args[i];
-        if (!(k instanceof S.Sym) || k.name[0] !== ':') throw new S.SchemeError('wrong-type-argument', `${who}: expected a keyword, got ${S.write(k)}`, [k]);
-        if (i + 1 >= args.length) throw new S.SchemeError('wrong-number-of-arguments', `${who}: ${k.name} needs a value`, []);
-        o[k.name.slice(1)] = args[i + 1];
-      }
-      return o;
-    };
-    const alistToObj = (v: SchemeValue, who: string): Record<string, string> => { const o: Record<string, string> = {}; if (v === undefined || v === false) return o; for (const p of S.arr(v)) { if (!(p instanceof S.Pair)) throw new S.SchemeError('wrong-type-argument', `${who}: expected an alist`, [v]); o[p.car instanceof S.Sym ? p.car.name : S.str(p.car, who)] = p.cdr instanceof S.Sym ? p.cdr.name : typeof p.cdr === 'string' ? p.cdr : S.write(p.cdr); } return o; };
-
-    /* Credentials (R14.7, R16.15). */
-    D('credential', 'name', 'The opaque handle for the credential file NAME in $CREDENTIALS_DIRECTORY, bound to its backend\'s origin (R14.7). Prints as #<credential NAME>; only http-request can use it, as a request header.', ([nm]) => this.credential(nm));
-    D('credential?', 'x', '#t if X is a credential handle.', ([x]) => x instanceof Credential);
-    D('credential-name', 'credential', 'The name of CREDENTIAL (never its contents).', ([c]) => { if (!(c instanceof Credential)) throw S.typeErr('credential', c, 'credential-name'); return c.name; });
-    D('credential-origin', 'credential', 'The origin CREDENTIAL is bound to.', ([c]) => { if (!(c instanceof Credential)) throw S.typeErr('credential', c, 'credential-origin'); return c.origin; });
-    D('credential-available?', 'credential', '#t if the file behind CREDENTIAL is loaded and readable.', ([c]) => { if (!(c instanceof Credential)) throw S.typeErr('credential', c, 'credential-available?'); return readSecret(c) !== null; });
-    D('credential-names', '', 'The configured credential names.', () => S.listOf([...this.credentials.keys()]));
-
-    /* http-request (R14.4). */
-    blocking('http-request', 'url [:method m] [:headers alist] [:body string] [:credential c] [:credential-header name] [:timeout secs] [:on-chunk proc]',
-      'An HTTPS request (plain http to loopback only); an alist ((status . n) (headers . alist) (body . string) (url . final-url)). A credential is sent only to its own origin, as the header :credential-header (default authorization, with Bearer); a cross-origin redirect fails the request while a credential is attached. With :on-chunk, PROC gets each body chunk as it arrives and body is "".',
-      function* ([url, ...rest]: SchemeValue[]) {
-        const o = keys(rest, 'http-request');
-        const ctl = new Ctl();
-        const onChunk = o['on-chunk'] !== undefined && o['on-chunk'] !== false ? S.proc(o['on-chunk'], 'http-request') : null;
-        const timeout = o.timeout === undefined || o.timeout === false ? REQUEST_DEADLINE_MS : S.num(o.timeout, 'http-request') * 1000;
-        try {
-          const r = yield* self.http.requestG({
-            url: S.str(url, 'http-request'), method: o.method === undefined ? 'GET' : (o.method instanceof S.Sym ? o.method.name : S.str(o.method, 'http-request')),
-            headers: alistToObj(o.headers, 'http-request'), body: o.body === undefined || o.body === false ? undefined : S.str(o.body, 'http-request'),
-            credential: o.credential === undefined || o.credential === false ? null : o.credential,
-            credentialHeader: o['credential-header'] === undefined ? undefined : S.str(o['credential-header'], 'http-request'),
-            timeoutMs: timeout, ctl, who: 'http-request',
-          }, onChunk ? function* (chunk: string) { yield* S.applyG(onChunk, [chunk]); } : null);
-          return S.listOf([S.cons(S.intern('status'), r.status), S.cons(S.intern('headers'), S.listOf(Object.entries(r.headers).map(([k, v]) => S.cons(k, Array.isArray(v) ? v.join(', ') : String(v))))), S.cons(S.intern('body'), r.body), S.cons(S.intern('url'), r.url)]);
-        } finally { ctl.destroy(); }
-      });
+    installSchemeHttp(L, this.provider, {
+      parseUrl: s => new URL(s), byteLength: Buffer.byteLength, readCredential: readCredentialFile,
+      cancellation: () => new AbortController(),
+      open: async r => openNodeHttp(r, new URL(r.url), new TextDecoder('utf-8', { ignoreBOM: true })),
+    }, 'server');
 
     /* Legacy daemon selection and status; constructor and registry are shared with the frame. */
     D('gptel-backends', '', 'Names of the defined chat backends.', () => S.listOf(Array.from(this.chatBackends(), b => b.name)));
@@ -1076,11 +833,7 @@ export class Models {
       if (marker && !(marker instanceof server.Ed.Marker)) throw S.typeErr('marker', marker, '%model-stream');
       return gptelThread(b, req, marker?.buffer || null, marker, cb, done, fail).thread;
     });
-    /* The usage summary with Scheme-style keys: ((days . 30) (requests . n) (input-tokens . n) (by-model . ((name . ((requests . n) ...)))) ...). */
-    const kebab = (k: string) => k.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
-    const usageAlist = (u: UsageSummary) => { const o: Record<string, unknown> = {}; for (const [k, v] of Object.entries(u)) { if (k.startsWith('by')) { const g: Record<string, Record<string, unknown>> = {}; for (const [nm, row] of Object.entries(v as Record<string, UsageRow>)) { const r: Record<string, unknown> = {}; for (const [rk, rv] of Object.entries(row)) r[kebab(rk)] = rv; g[nm] = r; } o[kebab(k)] = g; } else o[kebab(k)] = v; } return jsonToScheme(S, o); };
-    D('%model-usage', '[days]', 'The usage of the last DAYS days (default 30) as an alist (R12.14): days since requests errors input-tokens output-tokens latency-ms by-model by-caller by-backend.', ([d]: SchemeValue[]) => usageAlist(this.usage(d === undefined || d === false ? USAGE_DAYS : S.num(d, 'model-usage'))));
-    D('%model-requests', '', 'The model requests running now, as alists.', () => S.listOf([...this.requests.values()].map(r => jsonToScheme(S, { ...r, runningMs: Date.now() - r.startedAt }))));
+    defineModelAccounting(S, this.accounting, D);
   }
   shutdown() {
     this.stopped = true;
