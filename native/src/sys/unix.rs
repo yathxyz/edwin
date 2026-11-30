@@ -88,10 +88,10 @@ pub fn user_socket() -> Option<OsString> {
 
 pub fn no_daemon(tried: &[OsString]) -> String {
     if tried.is_empty() {
-        "no edwind to attach to: neither EDWIN_SOCKET nor XDG_RUNTIME_DIR is set; give --socket PATH, or set XDG_RUNTIME_DIR and start one with `edwin --daemon`. Use `edwin` to edit without a daemon".into()
+        "no edwind to attach to: neither EDWIN_SOCKET nor XDG_RUNTIME_DIR is set; check --socket or EDWIN_SOCKET. Use `edwin` standalone".into()
     } else {
         format!(
-            "no edwind answers at {}; start one with `edwin --daemon`, or give -a. Use `edwin` to edit without a daemon",
+            "no edwind answers at {}; check --socket or EDWIN_SOCKET. Use `edwin` standalone",
             tried.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join(" or ")
         )
     }

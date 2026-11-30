@@ -3284,12 +3284,13 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
     assert_eq!(t.exit(), 1);
     t.drain_output();
     let said = format!(
-        "edwinclient: no edwind answers at {} or {}/edwin/edit.sock; start one with `edwin --daemon`, or give -a",
+        "edwinclient: no edwind answers at {} or {}/edwin/edit.sock; check --socket or EDWIN_SOCKET",
         missing.display(),
         run.display()
     );
     assert!(contains(&t.out, said.as_bytes()), "{:?}", tail(&t.out));
-    assert!(contains(&t.out, b"Use `edwin` to edit without a daemon"));
+    assert!(contains(&t.out, b"Use `edwin` standalone"));
+    assert!(!contains(&t.out, b"--daemon"));
     assert!(!contains(&t.out, b"\x1b[?1049h"), "the terminal was taken");
     assert!(!d.join("a.txt").exists());
     // A socket that accepts but is no edwind (it closes each connection unanswered) does not answer either.
@@ -3311,7 +3312,7 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
         assert!(contains(&t.out, b"check --socket or EDWIN_SOCKET"));
         assert!(!contains(&t.out, b"\x1b[?1049h"), "the terminal was taken");
     }
-    // Neither socket is known: the message says how to have one.
+    // Neither socket is known: report the configuration and the standalone alternative.
     let o = std::process::Command::new(&c)
         .arg("a.txt")
         .env_remove("EDWIN_SOCKET")
@@ -3320,7 +3321,7 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
         .unwrap();
     assert_eq!(o.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&o.stderr).contains("start one with `edwin --daemon`"),
+        String::from_utf8_lossy(&o.stderr).contains("neither EDWIN_SOCKET nor XDG_RUNTIME_DIR is set"),
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );

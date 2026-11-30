@@ -271,11 +271,9 @@ fn attach(a: &Args) -> Result<(OsString, u32), String> {
     };
     let named_failure = |p: &OsStr, reason: String| {
         if sys::ssh_spec(p).is_some() {
-            format!("{reason}; start edwind on the remote host and check its socket path")
-        } else if cfg!(windows) {
-            format!("{reason}; start edwind separately and check --socket or EDWIN_SOCKET")
+            format!("{reason}; check the socket path on the remote host")
         } else {
-            format!("{reason}; start edwind with `edwin --daemon` and check --socket or EDWIN_SOCKET")
+            format!("{reason}; check --socket or EDWIN_SOCKET")
         }
     };
     if let Some(p) = &a.named {

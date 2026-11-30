@@ -129,7 +129,7 @@ export class Hub extends EventEmitter<HubEvents> {
   unreachable(): HubError {
     return this.path
       ? new HubError('unavailable', `hub unreachable at ${this.path}; check that the Workbench hub is running and hubSocket points to it`)
-      : new HubError('unconfigured', 'no hub configured; set hubSocket in the active edwind configuration and restart edwind');
+      : new HubError('unconfigured', 'no hub configured; set hubSocket in edit.json');
   }
   connect() {
     if (this.stopped) return;

@@ -189,7 +189,7 @@ if (opts.version) { N.print(VERSION + '\n'); N.exit(0); return; }
 /* main.rs opened the initial connection before taking the terminal. */
 const edwind = N.edwind();
 if (client && !edwind) {
-  N.eprint(`edwinclient: no edwind was attached; ${windows ? 'start edwind separately' : 'start one with edwin --daemon'}, or use edwin to edit without a daemon\n`);
+  N.eprint('edwinclient: no edwind was attached; check --socket or EDWIN_SOCKET, or use edwin standalone\n');
   N.exit(70); return;
 }
 if (opts.eval) { evaluate(opts.files, edwind!); return; }
