@@ -47,9 +47,9 @@ body { background: var(--bg); color: var(--fg); font: 13px/1.4 var(--mono); disp
 #status { flex: none; display: flex; gap: 12px; align-items: center; font-size: 12px; color: var(--muted); padding: 0 4px; }
 #status .st { font-weight: 600; }
 #status .st[data-state="online"] { color: var(--syn-type); }
-#status .st[data-state="offline"], #status .st[data-state="connecting"] { color: var(--warn); }
+#status .st[data-state="error"] { color: var(--warn); }
 #status a { color: var(--accent); }
-#notice { flex: none; display: none; padding: 4px 10px; color: var(--warn); background: var(--warn-bg); border: 1px solid var(--warn); border-radius: 4px; font-size: 12px; }
+#notice { flex: none; display: none; padding: 4px 10px; color: var(--muted); background: var(--panel); border: 1px solid var(--dot); border-radius: 4px; font-size: 12px; }
 body.offline #notice { display: block; }
 
 /* The console follows the unzoomed visual viewport, not the keyboard-obscured layout viewport. */
@@ -101,7 +101,7 @@ body[data-compact] :is(#status, #notice, #frame .ed-menubar) { display: none; }
 </style>
 </head>
 <body>
-<div id="notice">Editing is off: edwind is not running. The console keeps working locally and reconnects by itself.</div>
+<div id="notice">Local editing is available. Shared files and sync need a connection to edwind.</div>
 <div id="frame" aria-label="Edwin">
   <nav id="touch-keys" aria-label="Touch keys">
     <button type="button" data-touch-key="Escape">Esc</button>
@@ -118,7 +118,7 @@ body[data-compact] :is(#status, #notice, #frame .ed-menubar) { display: none; }
     <button type="button" data-touch-key="Enter">Enter</button>
   </nav>
 </div>
-<div id="status"><span>Edwin console</span><span class="st" data-state="connecting">connecting</span><span id="who"></span><span style="flex:1"></span><a href="../">back to the board</a></div>
+<div id="status"><span>Edwin console</span><span class="st">Starting…</span><span id="who"></span><span style="flex:1"></span><a href="../">back to the board</a></div>
 <script>
 if (navigator.maxTouchPoints > 0) {
   const body = document.body, viewport = window.visualViewport;
@@ -204,7 +204,7 @@ if (navigator.maxTouchPoints > 0) {
 (async () => {
   const SCM = ['emacs', 'evil', 'ai', 'init', 'notes-syntax', 'address', 'markdown', 'babel', 'strudel', 'brain', 'pi', 'gptel', 'prog', 'next-error', 'lsp', 'lispy', 'debug'];
   const st = document.querySelector('#status .st'), who = document.getElementById('who');
-  const state = s => { st.dataset.state = s; st.textContent = s; document.body.classList.toggle('offline', s !== 'online'); };
+  const state = s => { st.dataset.state = s; st.textContent = `Sync ${s}`; document.body.classList.toggle('offline', s !== 'online'); };
   const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* in memory only */ } } };
   const session = { get(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { sessionStorage.setItem(k, v); } catch (e) { /* per tab only */ } } };
   // The same device id as the board (localStorage wb-device, R9.16) and a per-tab cid that survives a reload (R7.16).
@@ -212,7 +212,7 @@ if (navigator.maxTouchPoints > 0) {
   const sources = {};
   try {
     await Promise.all(SCM.map(async name => { const r = await fetch(`scm/${name}.scm`, { cache: 'no-cache' }); if (!r.ok) throw new Error(`scm/${name}.scm: HTTP ${r.status}`); sources[name + '.scm'] = await r.text(); }));
-  } catch (e) { st.textContent = 'cannot load the Scheme sources: ' + e.message; st.dataset.state = 'offline'; return; }
+  } catch (e) { st.textContent = 'cannot load the Scheme sources: ' + e.message; st.dataset.state = 'error'; return; }
   const transport = () => new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/edit');
   Ed.sync.on('state', state);
   Ed.sync.on('epoch', () => { session.set('wb-edwin-console-pending', JSON.stringify(Ed.sync.exportPending())); location.reload(); });

@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openChromium } from './chromium.mts';
 
-test('packaged web console works with desktop keys and 360×740 touch input', { timeout: 35_000 }, async t => {
+test('packaged web console works without edwind, with desktop keys and 360×740 touch input', { timeout: 35_000 }, async t => {
   const web = process.env.EDWIN_WEB;
   assert.ok(web, 'Set EDWIN_WEB to the edwin-web build output');
   const server = createServer((req, res) => {
@@ -23,11 +23,14 @@ test('packaged web console works with desktop keys and 360×740 touch input', { 
   t.after(() => { server.close(); });
   await once(server, 'listening');
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
-  const { call: cdp, evaluate, until: waitFor } = await openChromium(t, true);
+  const { call: cdp, evaluate, until: waitFor, requests } = await openChromium(t, true);
+  // Only serve static files; even a retried WebSocket cannot connect to a daemon.
+  await cdp('Network.setBlockedURLs', { urls: ['ws://*', 'wss://*'] });
   const until = (expression: string) => waitFor(() => evaluate(expression), expression);
   const open = async (query: string) => {
     await cdp('Page.navigate', { url: url + query });
     await until(`location.search === ${JSON.stringify(query)} && window.__edwin && document.querySelector('.ln')`);
+    await until('__edwin.state === "offline" && document.querySelector("#status .st").textContent === "Sync offline"');
   };
   const keyboard = async (key: string, modifiers: number) => {
     for (const type of ['keyDown', 'keyUp']) await cdp('Input.dispatchKeyEvent', { type, key, code: 'Key' + key.toUpperCase(), modifiers });
@@ -46,6 +49,7 @@ test('packaged web console works with desktop keys and 360×740 touch input', { 
   const sample = async (name: string) => {
     const dir = process.env.EDWIN_TOUCH_SAMPLES;
     if (!dir) return;
+    await until('__edwin.state === "offline" && visualViewport.width === 360 && visualViewport.height === 740');
     const { data } = await cdp<{ data: string }>('Page.captureScreenshot', { format: 'png' });
     writeFileSync(join(dir, `touch-${name}.png`), Buffer.from(data, 'base64'));
   };
@@ -65,11 +69,23 @@ test('packaged web console works with desktop keys and 360×740 touch input', { 
   await open('?touch');
   assert.ok(await evaluate(`innerWidth === 360 && visualViewport.height === 740 && document.documentElement.scrollWidth === 360 &&
     [...document.querySelectorAll('#touch-keys button')].every(e => e.offsetWidth >= 44 && e.offsetHeight >= 44)`));
-  await sample('editor');
+  assert.match(await evaluate<string>('document.querySelector("#notice").textContent'), /^Local editing is available\./);
 
   // Tap the text (not the modeline), then use a one-shot Ctrl chord through the IME input path.
   await tap('.text .ln:nth-child(3)', 0.35);
   await until(`${b}.pt > 2 && document.activeElement.matches('.ed-input')`);
+  const original = await evaluate<string>(`${b}.text`);
+  const atPoint = await evaluate<number>(`${b}.pt`);
+  const inserted = 'Edited locally ';
+  await text('i');
+  await text(inserted);
+  assert.equal(await evaluate(`${b}.text`), original.slice(0, atPoint) + inserted + original.slice(atPoint));
+  assert.ok(await evaluate(`document.querySelector('.text').textContent.includes(${JSON.stringify(inserted)})`));
+  await key('Escape');
+  await text('u');
+  assert.equal(await evaluate(`${b}.text`), original);
+  assert.ok(requests.every(request => request.startsWith(url)), 'all page resources came from the static loopback server');
+  await sample('editor');
   await tap(ctrl);
   assert.equal(await evaluate(`document.querySelector('${ctrl}').getAttribute('aria-pressed')`), 'true');
   await text('z');
