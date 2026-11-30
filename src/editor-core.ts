@@ -511,8 +511,9 @@ function buildFrame(f: Frame, root: HTMLElement, opts: EdMakeFrameOpts) {
       '<button type="button" data-cmd="evil-undo">Undo <kbd>u</kbd></button><button type="button" data-cmd="evil-help">Keys <kbd>:h</kbd></button>' +
       '<button type="button" data-cmd="evil-toggle-emacs-state">Vim ⇄ Emacs <kbd>C-z</kbd></button>' +
       (host.asyncFiles ? `<button type="button" data-cmd="find-file">Find file</button><button type="button" data-cmd="dired-jump">Files</button>
-        <button type="button" data-cmd="${host.asyncFiles.supportsPicker('file') ? 'open-device-file">Open device file' : 'import-device-file">Import file'}</button>
+        ${host.asyncFiles.supportsPicker('file') ? '<button type="button" data-cmd="open-device-file">Open device file</button>' : ''}
         ${host.asyncFiles.supportsPicker('directory') ? '<button type="button" data-cmd="open-device-folder">Open device folder</button>' : ''}
+        <button type="button" data-cmd="import-device-file">Import file</button>
         <button type="button" data-cmd="download-buffer">Download</button><button type="button" data-cmd="execute-extended-command">M-x</button>` : '') +
       '<span class="spacer"></span>';
     f.parts.menubar = nav;
@@ -4179,7 +4180,7 @@ function renderOne(f: EdFrame) {
     const count = v.count !== null ? `<span class="cc">${v.count}</span>` : '';
     const changed = setEcho(echo, `<div class="miniline">${count}<span class="prompt">${esc(v.prompt)}</span><span class="mb">${renderBuffer(E.minibuf, { active: E.focused, lines: false, cursorClass: 'bar' })}</span>` +
       (v.flash ? `<span class="flash">${esc(v.flash)}</span>` : '') + `</div>` +
-      (f.kind === 'console' || f.legacy ? buttons([['RET', 'OK'], ['C-g', 'Cancel']]) : '') +
+      (host.asyncFiles && (f.kind === 'console' || f.legacy) ? buttons([['RET', 'OK'], ['C-g', 'Cancel']]) : '') +
       (rows ? `<div class="cands">${rows}</div>` : ''), true);
     echo.classList.add('active');
     if (touch && changed) {

@@ -608,8 +608,7 @@ C-c C-k aborts the rebase."
 
 (define (edwind-required name reason)
   "Explain why NAME needs edwind when it has no local implementation."
-  (signal 'server-only name
-          (string-append reason ". Start edwind with edwin --daemon, then attach with edwinclient.")))
+  (signal 'server-only name reason))
 
 (define (declare-definitional head)
   "Make forms whose head is the symbol HEAD definitional (R4.14): logged and replicated like define."

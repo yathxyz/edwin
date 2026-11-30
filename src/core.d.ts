@@ -2044,7 +2044,7 @@ interface EdRemoteEntry extends EdFileEntry { name: string }
 interface EdDiredDeletion { deleted: boolean; identity: string }
 interface EdRemoteHit { name: string; line: number; col: number; text: string }
 type EdProjectInventory = { truncated?: boolean; skippedNames?: number; skippedDirs?: number };
-type EdProjectScope = { kind: 'local' | 'served' | 'saved' | 'ssh'; root: string | null; discover?: boolean };
+type EdProjectScope = { kind: 'local' | 'served' | 'saved' | 'ssh' | 'browser'; root: string | null; discover?: boolean };
 type EdProjectPublish = (names: string[], count: number) => void;
 interface EdRemoteFiles {
   isPath(path: string | null): path is `/ssh:${string}`;
@@ -2165,6 +2165,13 @@ interface EdHostFiles {
   /* directories, for dired (src/dired.ts); absent where the files are not a tree */
   tree?: EdHostTree;
 }
+interface EdHostDirectoryListing {
+  dir: string;
+  home: string;
+  entries: (EdFileEntry & { name: string })[];
+  identity: string;
+  truncated?: boolean;
+}
 /* The asynchronous file host: browser APIs acknowledge an actual disk write or transaction commit. */
 interface EdHostAsyncFiles {
   resolve(name: string): string;
@@ -2172,7 +2179,7 @@ interface EdHostAsyncFiles {
   read(path: string, maxBytes?: number): Promise<{ bytes: Uint8Array; revision: string } | null>;
   write(path: string, bytes: Uint8Array): Promise<string>;
   entry(path: string): Promise<(EdFileEntry & { revision?: string }) | null>;
-  list(dir: string | null): Promise<{ dir: string; home: string; entries: (EdFileEntry & { name: string })[]; identity: string; truncated?: boolean }>;
+  list(dir: string | null): Promise<EdHostDirectoryListing>;
   remove(path: string): Promise<void>;
   removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdDiredDeletion>;
   rename(src: string, dst: string): Promise<void>;

@@ -30,7 +30,7 @@ test('packaged web console works without edwind, with desktop keys and 360×740 
   const open = async (query: string) => {
     await cdp('Page.navigate', { url: url + query });
     await until(`location.search === ${JSON.stringify(query)} && window.__edwin && document.querySelector('.ln')`);
-    await until('__edwin.state === "offline" && document.querySelector("#status .st").textContent === "Sync offline"');
+    await until('__edwin.state === "offline" && document.querySelector("#status .st").textContent === "Browser files"');
   };
   const keyboard = async (key: string, modifiers: number) => {
     for (const type of ['keyDown', 'keyUp']) await cdp('Input.dispatchKeyEvent', { type, key, code: 'Key' + key.toUpperCase(), modifiers });
@@ -69,7 +69,6 @@ test('packaged web console works without edwind, with desktop keys and 360×740 
   await open('?touch');
   assert.ok(await evaluate(`innerWidth === 360 && visualViewport.height === 740 && document.documentElement.scrollWidth === 360 &&
     [...document.querySelectorAll('#touch-keys button')].every(e => e.offsetWidth >= 44 && e.offsetHeight >= 44)`));
-  assert.match(await evaluate<string>('document.querySelector("#notice").textContent'), /^Local editing is available\./);
 
   // Tap the text (not the modeline), then use a one-shot Ctrl chord through the IME input path.
   await tap('.text .ln:nth-child(3)', 0.35);

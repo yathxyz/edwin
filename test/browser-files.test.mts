@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openChromium } from './chromium.mts';
+import { makeDir, startEdwind, stopEdwind } from './edit-client.mts';
+import { start, type FrontConfig } from '../server/front.mts';
 
 const web = process.env.EDWIN_WEB_ROOT;
 const ok = '[data-prompt-key="RET"]', yes = '[data-prompt-key="y"]';
 const button = (cmd: string) => `button[data-cmd="${cmd}"]`;
 
-async function editor(t: TestContext, fallback = false) {
+async function staticUrl(t: TestContext) {
   const server = createServer((request, response) => {
     const path = request.url === '/' ? '/index.html' : request.url ?? '';
     if (!/^\/(index\.html|src\/[\w-]+\.js|scm\/[\w-]+\.scm)$/.test(path)) { response.writeHead(404).end(); return; }
@@ -23,20 +25,26 @@ async function editor(t: TestContext, fallback = false) {
   server.listen(0, '127.0.0.1', listening.resolve);
   await listening.promise;
   t.after(() => server.close());
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+}
+
+async function editor(t: TestContext, fallback = false, front?: { url: string; secret: string }) {
+  const url = front?.url ?? await staticUrl(t);
   const b = await openChromium(t, true);
   const { call, evaluate, until, tap } = b;
   await call('Page.enable');
   await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
   await call('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+  if (front) await call('Network.setExtraHTTPHeaders', { headers: { 'x-edwin-proxy-secret': front.secret } });
   if (fallback) await call('Page.addScriptToEvaluateOnNewDocument', { source: `
     Object.defineProperties(window, { showOpenFilePicker: { value: undefined }, showDirectoryPicker: { value: undefined } });
     Object.defineProperty(navigator.storage, 'getDirectory', { value: undefined });
   ` });
-  const ready = () => until(() => evaluate('!!window.__edwin && !Ed.sync.ready'), 'standalone browser boot');
+  const status = front ? 'Server connected' : 'Browser files';
+  const ready = () => until(() => evaluate(`!!window.__edwin && Ed.sync.ready === ${!!front}`), `${status} boot`);
   assert.equal((await call('Page.navigate', { url })).errorText, undefined);
   await ready();
-  assert.deepEqual(await evaluate('[innerWidth, navigator.maxTouchPoints, document.querySelector("#status .st").textContent]'), [390, 1, 'Browser files']);
+  assert.deepEqual(await evaluate('[innerWidth, navigator.maxTouchPoints, document.querySelector("#status .st").textContent]'), [390, 1, status]);
   assert.equal(await evaluate('typeof navigator.storage.getDirectory'), fallback ? 'undefined' : 'function');
   if (fallback) assert.equal(await evaluate('typeof showOpenFilePicker'), 'undefined');
 
@@ -45,9 +53,14 @@ async function editor(t: TestContext, fallback = false) {
   async function ex(line: string) {
     await tap(button('evil-ex')); await prompt(':'); await text(line); await tap(ok);
   }
+  async function mx(name: string) {
+    await tap(button('execute-extended-command')); await prompt('M-x'); await text(name); await tap(ok);
+  }
+  async function findPath(name: string) {
+    await mx('find-file'); await prompt('Find file'); await text(name); await tap(ok);
+  }
   async function find(name: string) {
-    await tap(button('execute-extended-command')); await prompt('M-x'); await text('find-file'); await tap(ok);
-    await prompt('Find file'); await text(name); await tap(ok);
+    await findPath(name);
     await buffer(name);
   }
   const buffer = (name: string) => until(() => evaluate(`Ed.E.current.file === ${JSON.stringify('/browser/' + name)} && !Ed.E.mini`), `opened ${name}`);
@@ -58,7 +71,7 @@ async function editor(t: TestContext, fallback = false) {
     await until(() => evaluate(`performance.timeOrigin !== ${then} && !!window.__edwin`), 'reloaded page');
     await ready();
   }
-  return { ...b, buffer, echo, ex, find, prompt, reload, text };
+  return { ...b, buffer, echo, ex, find, findPath, mx, prompt, reload, text };
 }
 
 for (const fallback of [false, true]) test(`daemon-free static files (${fallback ? 'IndexedDB' : 'OPFS'})`, { timeout: 30000, skip: !web }, async t => {
@@ -86,7 +99,13 @@ for (const fallback of [false, true]) test(`daemon-free static files (${fallback
   await echo(/Renamed renamed\.txt/);
   assert.match(await evaluate('Ed.E.current.text'), /moved\.txt/);
   assert.doesNotMatch(await evaluate('Ed.E.current.text'), /renamed\.txt/);
-  await reload(); await find('moved.txt');
+  await reload();
+  await b.mx('project-find-file');
+  await prompt('Find file');
+  await text('moved.txt');
+  await until(() => evaluate('document.querySelector(".cand.sel .cl")?.textContent.endsWith("/moved.txt")'), 'browser project candidate');
+  await until(() => evaluate('[...document.querySelectorAll(".text")].some(view => view.textContent.includes("Reliable"))'), 'browser project file preview');
+  await tap(ok); await buffer('moved.txt');
   assert.equal(await evaluate('Ed.E.current.text'), contents);
   await tap(button('dired-jump'));
   await until(() => evaluate('Ed.E.current.mode === "dired-mode"'), 'renamed file in Dired');
@@ -160,4 +179,83 @@ test('phone import and confirmed download use real gestures', { timeout: 30000, 
   await tap(confirm);
   await until(() => existsSync(downloaded), 'device download');
   assert.equal(readFileSync(downloaded, 'utf8'), contents);
+});
+
+test('touch pickers visit and write through granted browser handles', { timeout: 30000, skip: !web }, async t => {
+  const { evaluate, until, tap, key, text, echo } = await editor(t);
+  // Headless Chromium cannot drive the OS picker. Supply real Chromium filesystem handles
+  // at that boundary, and require the command to reach the picker with an active gesture.
+  await evaluate(`(async () => {
+    const root = await navigator.storage.getDirectory();
+    const dir = await root.getDirectoryHandle('picked-folder', {create: true});
+    const file = await dir.getFileHandle('picked.txt', {create: true});
+    const writer = await file.createWritable();
+    await writer.write('Original');
+    await writer.close();
+    window.fixture = file;
+    window.showOpenFilePicker = () => {
+      if (!navigator.userActivation.isActive) throw new DOMException('No activation', 'NotAllowedError');
+      return Promise.resolve([file]);
+    };
+    window.showDirectoryPicker = ({mode}) => {
+      if (!navigator.userActivation.isActive || mode !== 'readwrite') throw new DOMException('No write grant', 'NotAllowedError');
+      return Promise.resolve(dir);
+    };
+  })()`);
+  await tap(button('open-device-file'));
+  await until(() => evaluate('Ed.E.current.file?.startsWith("/device/") && document.querySelector(".ml-sync").textContent === "Device"'), 'Device file buffer');
+  assert.equal(await evaluate('Ed.E.current.text'), 'Original');
+  await key('A', 'KeyA', 65, 8, 'A'); await text(' edit'); await key('Escape', 'Escape', 27);
+  await tap(button('save-buffer'));
+  await echo(/Wrote picked\.txt \[Device\]/);
+  assert.equal(await evaluate('(async () => (await fixture.getFile()).text())()'), 'Original edit');
+  await tap(button('open-device-folder'));
+  await until(() => evaluate('Ed.E.current.mode === "dired-mode" && Ed.E.current.text.includes("picked.txt")'), 'Device folder listing');
+  assert.equal(await evaluate('document.querySelector(".ml-sync").textContent'), 'Device');
+  await key('Enter', 'Enter', 13);
+  await until(() => evaluate('Ed.E.current.file?.endsWith("/picked.txt")'), 'file opened from the granted folder');
+  assert.equal(await evaluate('Ed.E.current.text'), 'Original edit');
+});
+
+test('attached console uses real edwind files and keeps browser files separate', { timeout: 30000, skip: !web }, async t => {
+  const fixture = makeDir();
+  const disk = join(fixture.dirs.notes, 'same.txt'), copy = join(fixture.dirs.notes, 'copy.txt');
+  writeFileSync(disk, 'Server contents\n');
+  const starting = startEdwind(fixture);
+  t.after(async () => {
+    const daemon = await starting.catch(() => null);
+    if (daemon) await stopEdwind(daemon);
+    rmSync(fixture.root, { recursive: true, force: true });
+  });
+  await starting;
+  const secret = 'local-test-proxy-secret-for-edwin-front';
+  const cfg: FrontConfig = {
+    listen: { host: '127.0.0.1', port: 0 }, publicOrigin: '', host: '', trustedProxy: '127.0.0.1',
+    secret: Buffer.from(secret), webRoot: web!, editSocket: fixture.cfg.socket,
+  };
+  const front = await start(cfg, () => {});
+  t.after(() => front.stop());
+  cfg.host = `127.0.0.1:${(front.server.address() as AddressInfo).port}`;
+  cfg.publicOrigin = `http://${cfg.host}`;
+  const { evaluate, until, tap, key, text, prompt, echo, ex, findPath, buffer } = await editor(t, false, { url: cfg.publicOrigin, secret });
+  await findPath('same.txt');
+  await until(() => evaluate('Ed.E.current.shared && Ed.E.current.text === "Server contents\\n" && document.querySelector(".ml-sync").textContent === "Server"'), 'server file and store label');
+  await key('A', 'KeyA', 65, 8, 'A'); await text(' edit'); await key('Escape', 'Escape', 27);
+  await tap(button('save-buffer'));
+  await echo(/Wrote .*same\.txt/);
+  assert.equal(readFileSync(disk, 'utf8'), 'Server contents edit\n');
+  assert.equal(await evaluate('Ed.E.current.modified'), false);
+  await ex('w copy.txt');
+  await echo(/Wrote copy\.txt \[Server\]/);
+  assert.equal(readFileSync(copy, 'utf8'), 'Server contents edit\n');
+
+  await ex('enew');
+  await until(() => evaluate('!Ed.E.current.shared && !Ed.E.current.file'), 'unnamed local buffer');
+  await key('i', 'KeyI', 73, 0, 'i'); await text('Browser contents'); await key('Escape', 'Escape', 27);
+  await tap(button('save-buffer')); await prompt('[Server]');
+  await text('/browser/same.txt'); await tap(ok);
+  await echo(/Wrote same\.txt \[Browser files\]/);
+  await buffer('same.txt');
+  assert.equal(readFileSync(disk, 'utf8'), 'Server contents edit\n');
+  assert.equal(await evaluate('Ed.E.current.text'), 'Browser contents');
 });

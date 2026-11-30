@@ -43,9 +43,12 @@ function report(error: unknown) {
 async function openJournal() {
   const { promise, resolve, reject } = Promise.withResolvers<IDBDatabase>();
   const request = indexedDB.open('edwin-recovery', 1);
+  let blocked = false;
+  request.onblocked = () => { blocked = true; reject(new Error('Recovery storage is blocked; close other Edwin tabs and try again')); };
   request.onupgradeneeded = () => request.result.createObjectStore(STORE, { keyPath: ['owner', 'buffer'] });
   request.onsuccess = () => {
     const db = request.result;
+    if (blocked) { db.close(); return; }
     db.onversionchange = () => db.close();
     resolve(db);
   };
@@ -66,7 +69,7 @@ function connect() {
       await promise;
     } catch (e) { db.close(); throw e; }
     return backend = { db, owner, locks };
-  })();
+  })().catch(error => { opening = undefined; throw error; });
 }
 async function read<T>(db: IDBDatabase, fn: (store: IDBObjectStore) => IDBRequest<T>) {
   const { promise, resolve, reject } = Promise.withResolvers<T>();
@@ -115,7 +118,7 @@ async function checkpoint() {
   clearTimeout(timer);
   timer = undefined;
   if (!pending.size || !enabled() || !available()) {
-    try { await committing; } catch (e) { report(e); }
+    if (committing) try { await committing; } catch (e) { report(e); }
     return;
   }
   try {
@@ -141,7 +144,8 @@ async function checkpoint() {
   } catch (e) { report(e); }
 }
 function queue(b: EdBuffer) {
-  if (!enabled() || !available() || (!eligible(b) && !journaled.has(b))) return;
+  if (!enabled() || (!eligible(b) && !journaled.has(b))) return;
+  if (!available()) { report('Browser recovery storage is unavailable'); return; }
   const origin = Ed.E.editOrigin;
   if ((origin === 'disk' || origin === 'remote' || origin === 'server') && !journaled.has(b)) return;
   pending.add(b);

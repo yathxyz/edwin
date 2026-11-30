@@ -57,6 +57,9 @@ test('the browser project picker streams saved files to the rendered minibuffer'
     await Ed.whenIdle();
     for (const k of 'feature') key(k);
     await Ed.whenIdle();
+    const deadline = win.performance.now() + 3000;
+    while (win.performance.now() < deadline && !doc.querySelector('#windows').innerText.includes('PROJECT PREVIEW'))
+      await new Promise(resolve => win.setTimeout(resolve, 10));
     Ed.render();
     const mini = Ed.miniView();
     const excerpt = doc.querySelector('#windows').innerText;
@@ -68,7 +71,7 @@ test('the browser project picker streams saved files to the rendered minibuffer'
     'lmacs:file:node_modules/feature.txt': 'DEPENDENCY PREVIEW',
   });
   const [names, excerpt, cancelled] = JSON.parse(result);
-  assert.deepEqual(names, ['src/feature.txt']);
+  assert.deepEqual(names, ['/browser/src/feature.txt']);
   assert.match(excerpt, /PROJECT PREVIEW/);
   assert.equal(cancelled, true);
 });
