@@ -5,20 +5,17 @@ A request does not edit text or run tools; the caller decides what happens next.
 
 ## 1. What exists today
 
-This is the main-based checkout, including the native module and worker changes.
-`edwind` is the daemon; an attached frame is a view of its editor state.
+Standalone native Edwin owns its AI jobs and buffers in process. A frame
+attached to edwind instead uses the daemon as its editor owner.
 
-| File | What it does now | What is duplicated or tied to a front end |
-| --- | --- | --- |
-| `scm/ai.scm` | Registers the artifact's `Claude` backend, presets (including the assistant), and keys. Documents other backend constructors. | Does **not** define the shared constructors. Its presets and keys assume the page-side `gptel` commands. The other backends in its header are examples, not registrations. |
-| `scm/models.scm` | Daemon-only Scheme constructors and `gptel-request`, wrapping `%make-backend`, `%model-request`, and `%model-stream`. Returns a result or a background thread; callbacks receive cumulative text. | Optional buffer insertion and a buffer-to-thread table are mixed into the request wrapper. This file alone defines the daemon Scheme versions of `gptel-make-openai` and `gptel-make-anthropic`. |
-| `src/ai.ts` | Page-side and standalone editor implementation: registry, provider calls, fallback, presets, tools, abort, Markdown chat notes, one-shot insert, and rewrite. | The other implementations of `gptel-make-openai`, `gptel-make-anthropic`, and `gptel-backends` are **here**, not in `scm/ai.scm`. Browser key storage and artifact capabilities belong to this host; Markdown turn parsing, buffer markers, minibuffer approval, and tool rounds are mixed into this implementation. |
-| `server/models.mts`, `scm/gptel.scm`, `src/sync.ts` | A second registry and provider path: daemon config in `edit.json`, origin-bound `credential` handles, two provider formats via `pi-ai`, limits, and usage. Attached frames replace `gptel-send` and `gptel-abort` with daemon commands. | The daemon commands send the current note draft, selection, or text before point; they don't send other turns from the note. The daemon's `sample` path can round-trip client tools; Scheme `gptel-request` does not expose that tool loop. |
-| `src/complete.ts`, `src/pool.ts` | `completion-at-point` and the `corfu-*` popup: paths, buffer words, and Scheme names, with worker-backed word indexes. | Candidate lookup and popup control are internal. `Ed.hooks.beforeKey`, `postCommand`, and `renderOverlay` drive the popup. No model completion, ghost text, or partial accept. Keep ordinary completion independent. |
-| `server/agent.mts`, `scm/pi.scm`, `scm/pi-tools.scm` | The daemon already has an agent: `pi-agent-core` runs the loop, Scheme supplies tools and renders events, `:confirm` uses a mailbox, and messages are saved per session. | `pi--session-name` follows the buffer name. Tools such as `read_buffer` and `eval_scheme` overlap with `src/ai.ts`; approval and event shapes differ. `agent-sessions` is a separate hub transcript/steering surface, not the Agent Client Protocol. |
-
-Share the backend value and request contract. Keep distinct host adapters where the
-credential or transport really differs. Do not make the artifact pretend to be a daemon.
+| Code | Responsibility |
+| --- | --- |
+| `server/ai.mts`, `server/ai-context.mts`, `server/ai-tools.mts` | Shared jobs, provenance, disclosure and narrow tool dispatch. |
+| `server/ai-session.mts`, `server/ai-chat.mts`, `server/ai-inline.mts` | Shared transcript, approval decisions, and completion controller. |
+| `server/ai-models.mts`, `server/ai-provider-chat.mts` | Same catalog, origin-bound credentials, and HTTP provider rounds on both owners. |
+| `server/ai-daemon.mts`, `native/js/ai-runtime.mts` | Owner-specific frame I/O, cooperative evaluation, and file identity. Native V8 loads the shared modules in process and uses native HTTP(S); edwind uses its journal and frame protocol. |
+| `src/ai.ts`, `src/sync.ts` | Shared editor commands, review windows and ghosts. The browser-only GPTel adapter and published artifact continue to have their own capabilities and key storage. |
+| `server/models.mts`, `server/agent.mts`, `server/ai-external.mts` | Daemon-specific `sample`, saved legacy pi, and the attached ACP process relay. `agent-sessions` is a separate hub transcript and steering surface. |
 
 ## 2. Building blocks
 
@@ -50,7 +47,7 @@ Step 1 ships registration and lookup; see [the worked backend example](ai-backen
 `(ai-collect stream destination) -> reply`  
 `(ai-start label (lambda (cancel) ...) [session]) -> job`
 
-Step 2 ships these calls on edwind for OpenAI chat and Anthropic. See the
+These calls run on either editor owner for OpenAI chat and Anthropic. See the
 [worked request and rewrite](ai-requests.md). The artifact continues to own
 its multi-round sampling bridge; it is not a single-round adapter.
 
@@ -112,7 +109,7 @@ revalidates and resolves approval once. Hard limits win over `allow`. `ask` park
 the job and shows final arguments and effects. No eligible frame, cancellation,
 or changed target means no run. Log the decision; return call ID, outcome, value
 or denial reason, and sources.
-Step 4 ships this on the edwind Scheme path: `M-x ai-review-tool` opens the review
+`M-x ai-review-tool` opens the same review in standalone and attached Edwin,
 on the initiating frame. Write and execute are live approvals even with `allow`.
 See [the worked tool and Brain examples](ai-tools.md).
 
@@ -130,7 +127,7 @@ See [the worked tool and Brain examples](ai-tools.md).
 Apply left to right to messages, not a prompt string. A transform may add a
 selection, project excerpts, summary or one-off instruction from approved
 snapshots. Preserve sources; don't change the log. Check disclosure after hooks.
-Step 3 implements this in edwind. Use the `transforms` request option or call
+Use the `transforms` request option or call
 `ai-context` directly. Keep unchanged prompt objects; label derived file text
 with its `ai-region` snapshot or use `ai-sources` for multiple snapshots.
 See [the worked context and chat example](ai-sessions.md).
@@ -184,10 +181,10 @@ renders the log and streams a pending answer without reading headings as input.
 approval. A snapshot carries `text`, buffer identity, bounds, revision and source;
 recheck at commit. `ghost` takes an `(ai-inline-point)` snapshot in a frame's
 server command and displays an inline insertion without editing.
-`ai-chat-view` returns a read-only shared transcript and `ai-chat-submit` is
+`ai-chat-view` returns a read-only transcript and `ai-chat-submit` is
 the plain driver. The original output-only buffer target remains usable.
 Region jobs wait for `ai-review-rewrite` in the target buffer on the initiating
-frame; edwind checks the revision again after approval.
+frame; the editor owner checks the revision again after approval.
 
 `(ai-complete prefix suffix context backend options cancel) -> item stream`  
 `(ai-inline backend transforms options) -> controller`  
@@ -196,13 +193,13 @@ frame; edwind checks the revision again after approval.
 
 `ai-next` reads item updates (stable ID, insertion text, final flag) between
 start and stop, in the same `ai-start` job as other request streams. The controller
-captures bounded prefix and suffix from the synced revision and presents the item
+captures bounded prefix and suffix from the live buffer revision and presents the item
 via `ghost`. Accept `all`, `line` (through newline), or `word` (next editor word
 with preceding space). Keep the remainder after acceptance or matching typing.
 Other edits, point moves, or a new request invalidate the preview. Empty or
 failed streams clear it. Ordinary completion retains its keys and priority.
 Set `ai-inline-automatic` in the frame to opt into debounced, rate-limited
-requests; both triggers run the suppression hook. `llama-infill` on edwind is
+requests; both triggers run the suppression hook. `llama-infill` is
 loopback-only and can send supplemental context but not a one-off instruction.
 See [the worked completion example](ai-completion.md).
 
@@ -398,11 +395,10 @@ a send. Log decisions and source IDs, never credentials; protect transcripts.
 Edwin cannot promise what a service retains or forwards.
 For example, allow `src/**` in one project but deny `src/private/**`; bind those
 rules to the backend's endpoint as well as its name.
-Attached gptel, pi and the single-round API use the daemon's context policy
-and backend credential handles. Remote file sends need `M-x
-ai-review-disclosure` on the initiating logical frame. Plain chat and remote
-pi do not send saved history. A standalone gptel session cannot apply the
-daemon's file rules; it identifies this boundary and asks before sending.
+Native GPTel, attached GPTel and pi, and the single-round API use the editor
+owner's context policy and backend credential handles. Remote file sends
+need `M-x ai-review-disclosure` on the initiating frame. Plain chat and remote
+pi do not send saved history. Browser-only GPTel shows a separate send review.
 External agent turns do not carry file or tool capabilities; an explicit
 export includes only messages actually entered at an interactive chat prompt.
 
@@ -412,8 +408,8 @@ export includes only messages actually entered at an interactive chat prompt.
 | --- | --- | --- |
 | Worker threads | **Present.** `src/pool.ts`, `native/src/workers.rs`, `server/worker.mts`; `thread-run`, `future-then`, and `buffer-snapshot` are already in the checkout. Daemon `server/threads.mts` also has cooperative threads, not CPU parallelism. | Optional pure work; owner-side events and edits. |
 | Dynamic modules | **Present on native.** `load-module` in `src/scheme.ts` and `native/src/modules.rs`; `docs/modules.md` describes host limits. | Optional user extensions. Not required for any example or hot Scheme editing. |
-| Jobs, progress, cancel | **Present.** `Ed.jobs.start` already tracks asynchronous owner-side producers (including legacy model requests); `list-jobs` shows them in standalone and attached editors. Scheme `start-job` currently submits to the worker pool. | Submit `ai-start` bodies to the same registry on the daemon's cooperative scheduler. Use the existing Scheme job handle and progress/cancel operations. Approval waits are job progress, not tool results. |
-| Ghost text | **Present after step 5.** The attached frame renders an inline item in the page or native display. | One transient, revision-bound display item, never buffer text; use regular undo for inserts. |
+| Jobs, progress, cancel | `Ed.jobs.start` tracks owner-side jobs; `list-jobs` shows them. | `ai-start` runs bodies on the editor owner's cooperative evaluator. Approval waits are job progress, not tool results. |
+| Ghost text | The frame renders inline items in native windows, terminals and attached web views. | One transient, revision-bound display item, never buffer text; use regular undo for inserts. |
 | Timers | **Present.** `run-with-timer`, `cancel-timer` in `src/editor-prims.ts` and `server/threads.mts`; daemon also has `run-at-time`. | Schedule triggers; keep the task out of the timer callback and don't overlap runs. |
 | Process I/O and project trust | **Present on the desktop.** `Ed.proc` owns native argv pipes. `project-trust` does not waive AI approval. | Relay bounded pipes from the initiating desktop through live approval; no subprocesses in edwind or the browser, no inherited environment or automatic project grants. |
 
@@ -421,8 +417,8 @@ export includes only messages actually entered at an interactive chat prompt.
 
 1. Remove duplicate backend declarations and constructor contracts: one Scheme
    data shape and registry per owner, one place for shared endpoint defaults.
-   Import daemon config into it; leave host-specific credentials and encoders in
-   adapters. Route existing `gptel` names through it without changing their keys.
+   Import model settings from `edit.json`; leave host-specific credential reads
+   and HTTP I/O in adapters.
 2. Add the single-round event stream and run it in the existing editor job registry. Move chat display and
    rewrites to destinations. Keep the existing tool-enabled chat working through
    its current loop while migrating provider formats one at a time. Keep the
@@ -434,11 +430,11 @@ export includes only messages actually entered at an interactive chat prompt.
 4. Ship the sole dispatcher, approval, and the Scheme loop; move local tools and
    compatible presets across together. Then add child sessions, versioned
    procedures and the `brain` example. Keep old-format transcripts readable.
-   The attached `ai-agent` uses the shared preset catalog and scoped tools;
+   `ai-agent` uses the shared preset catalog and scoped tools;
    legacy provider-owned loops keep their existing commands and transcripts.
 5. Ship the completion source and ghost destination, manual first. Add partial
    acceptance, suppression and opt-in automatic scheduling without changing Corfu.
-   The frame owns scheduling and insertion; edwind owns policy and the request job.
+   The frame owns scheduling and insertion; the editor owner runs policy and the request job.
 6. Ship the external protocol driver against the same chat view and permission
    gates. Leave the existing hub viewer and chat behavior intact.
    The attached desktop provides the reviewed stdio transport; edwind remains the owner.
@@ -454,5 +450,5 @@ export includes only messages actually entered at an interactive chat prompt.
 4. Carry history to an external agent on switch? **No.** Keep the same view and
    offer a separate, reviewed export if the user wants continuity.
 5. Where should the first general I/O jobs run? **On the editor owner's scheduler.**
-   Use workers only for measured pure work; start with the daemon and keep the
-   standalone chat path until its nonblocking adapter is ready.
+   Use workers only for measured pure work or nonblocking transport; keep live
+   Scheme objects on the editor owner.

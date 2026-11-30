@@ -32,7 +32,7 @@ jobs:
       - name: Install daemon runtime dependencies
         working-directory: server
         run: npm ci --omit=dev --ignore-scripts --no-bin-links
-      - name: Strip JavaScript sources
+      - name: Strip JavaScript sources and embed standalone AI modules
         run: node tools/strip.mts --in-place src native/js
       - name: Build GUI editor
         run: cargo build --manifest-path native/Cargo.toml --locked --target x86_64-pc-windows-msvc --release --features gui

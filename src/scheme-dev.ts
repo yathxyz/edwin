@@ -146,30 +146,58 @@ function renderDebug(show = true) {
   if (p >= 0) b.pt = Ed.lineStartB(b, p + 1);
 }
 
-let inspecting: SchemeValue[] = [], parts: [string, SchemeValue][] = [];
-function renderInspector() {
-  const target = inspecting.at(-1);
-  parts = [];
-  if (target instanceof S.Pair) parts.push(['car', target.car], ['cdr', target.cdr]);
-  else if (Array.isArray(target)) for (let i = 0; i < Math.min(target.length, 500); ++i) parts.push([String(i), target[i]]);
-  else if (target instanceof S.Record) for (const [i, name] of target.type.fieldNames.entries()) parts.push([name, target.fields[i]]);
-  else if (target instanceof Map) for (const [k, v] of target) {
-    parts.push([S.writePreview(k, 48), v]);
-    if (parts.length >= 500) break;
+const INSPECT_PAGE_SIZE = 64;
+let inspecting: { value: SchemeValue; page: number }[] = [], parts: [string, SchemeValue][] = [];
+let moreParts = false;
+function* inspectorParts(target: SchemeValue): IterableIterator<[string, SchemeValue]> {
+  if (target instanceof S.Pair) { yield ['car', target.car]; yield ['cdr', target.cdr]; }
+  else if (target instanceof S.Record) {
+    for (const [i, name] of target.type.fieldNames.entries()) yield [name, target.fields[i]];
+  } else if (target instanceof Map) {
+    for (const [k, v] of target) yield [S.writePreview(k, 48), v];
   }
-  const lines = parts.map(([k, v], i) => `  ${i}:  ${k} = ${S.writePreview(v, 96)}`);
-  const b = special('*Inspector*', 'inspector-mode', `Inspector: ${S.writePreview(target)}\n\nRET enters a part; l returns to its parent.\n\n${lines.join('\n')}\n`);
+}
+function renderInspector() {
+  const { value: target, page } = inspecting.at(-1) ?? { value: false, page: 0 };
+  const offset = page * INSPECT_PAGE_SIZE;
+  parts = [];
+  moreParts = false;
+  if (Array.isArray(target)) { // Random access; don't walk preceding vector pages.
+    for (let i = offset; i < Math.min(target.length, offset + INSPECT_PAGE_SIZE); i++) parts.push([String(i), target[i]]);
+    moreParts = target.length > offset + parts.length;
+  } else {
+    let i = 0;
+    for (const part of inspectorParts(target)) {
+      if (i++ < offset) continue;
+      if (parts.length === INSPECT_PAGE_SIZE) { moreParts = true; break; }
+      parts.push(part);
+    }
+  }
+  const lines = parts.map(([k, v], i) => `  ${offset + i}:  ${k} = ${S.writePreview(v, 96)}`);
+  const b = special('*Inspector*', 'inspector-mode', `Inspector: ${S.writePreview(target)}\n\nPage ${page + 1}${moreParts ? ' (n for more)' : ''}; p previous, RET enters a part, l returns to its parent.\n\n${lines.join('\n')}\n`);
   if (lines.length) b.pt = Ed.lineStartB(b, 5);
 }
-function inspect(v: SchemeValue) { inspecting = [v]; renderInspector(); }
+function inspect(v: SchemeValue) { inspecting = [{ value: v, page: 0 }]; renderInspector(); }
 D('inspect', 'OBJECT', 'Inspect OBJECT without printing it in full.', ([x]: SchemeValue[]) => { inspect(x); return S.UNSPEC; });
 D('%inspect-nth', 'N', 'Enter part N of the inspector.', ([n]: SchemeValue[]) => {
-  const part = parts[Number(n)]; if (!part) return signal('user-error', 'No such inspector part');
-  inspecting.push(part[1]); renderInspector(); return S.UNSPEC;
+  const view = inspecting.at(-1), part = view && parts[Number(n) - view.page * INSPECT_PAGE_SIZE];
+  if (!part) return signal('user-error', 'No such inspector part');
+  inspecting.push({ value: part[1], page: 0 }); renderInspector(); return S.UNSPEC;
 });
 D('%inspect-pop', '', 'Return to the parent object.', () => {
   if (inspecting.length > 1) inspecting.pop(); renderInspector(); return S.UNSPEC;
 });
+function inspectorPage(direction: 1 | -1) {
+  const view = inspecting.at(-1);
+  if (view && (direction === 1 ? moreParts : view.page > 0)) {
+    view.page += direction;
+    renderInspector();
+  }
+  return S.UNSPEC;
+}
+D('%inspect-next', '', 'Show the next inspector page.', () => inspectorPage(1));
+D('%inspect-prev', '', 'Show the previous inspector page.', () => inspectorPage(-1));
+D('inspector-object', '', 'The object the inspector shows, or #f.', () => inspecting.length ? inspecting.at(-1)!.value : false);
 
 interface Evaluation {
   req: EdSchemeRequest;
@@ -351,6 +379,16 @@ D('debugger-invoke-restart', 'INDEX', 'Aborts the paused evaluation for index ze
   if (n !== 0) return signal('user-error', 'No such restart'); resume('abort'); return intern('abort');
 });
 D('%debugger-refresh', '', 'Refresh the current debugger view.', () => { renderDebug(false); return S.UNSPEC; });
+D('%threads-text', '', 'The status of the local evaluator and its worker pool.', () => {
+  const { alive, size, busy, queued } = globalThis.EdPool.stats();
+  return `Local Scheme evaluator: ${running?.pause ? 'paused' : running ? 'active' : 'idle'}\n` +
+    `Worker pool: ${alive}/${size} workers, ${queued} jobs queued\n` +
+    (Array.isArray(busy) && busy.length ? `Busy worker slots: ${busy.join(', ')}\n` : '');
+});
+D('room-internal', '', 'Buffer count and text size in this frame.', () => S.listOf([
+  S.cons(intern('buffers'), E.buffers.length),
+  S.cons(intern('chars'), E.buffers.reduce((n, b) => n + b.rope.length, 0)),
+]));
 
 /* Commands return to the input loop as soon as the first slice runs. No command awaits a
    runaway computation, so the ordinary keyboard queue can still deliver C-g. */

@@ -1,12 +1,11 @@
 // Owner-side message provenance and disclosure policy. Nothing here reads file contents.
-import fs from 'node:fs';
-import path from 'node:path';
 import { toolHistoryOf } from './ai-session.mts';
-import type { SchemeValue, Server } from './main.mts';
-import { isLoopback, MAX_PROMPT_BYTES } from './models.mts';
+import type { SchemeValue } from './main.mts';
+import { MAX_PROMPT_BYTES } from './ai-models.mts';
 import type { Backend, ChatMessage, ToolHistory } from './models.mts';
-import { canonicalFilePath, pathToId, under } from './paths.mts';
-import { Aborted } from './threads.mts';
+import { byteLength } from './ai-owner.mts';
+import type { AiOwner, FileIdentity } from './ai-owner.mts';
+import { Aborted } from './scheme-values.mts';
 import type { SchemeGen } from './threads.mts';
 
 type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
@@ -17,8 +16,7 @@ type SnapshotSource = (source: SchemeValue, historical?: boolean) => { file: str
 type Approve = (recipient: string, files: string[]) => Gen<boolean>;
 type Direction = 'send' | 'receive';
 type Message = { role: 'user' | 'assistant' | 'system'; content: string; source: SchemeValue; direct: boolean; toolHistory?: ToolHistory };
-type Identity = { file: string; dev: bigint; ino: bigint };
-type Project = Identity & { input: string };
+type Project = FileIdentity & { input: string };
 type Scope = { backend: Backend; endpoint: string; recipient: string | null; project: Project | false | null };
 type Rule = { input: string; canonical: string | null; allow: string[][]; deny: string[][] };
 
@@ -27,27 +25,6 @@ const SECRET_NAME = /^(?:\.env(?:\..*)?|\.ssh|\.gnupg|\.git|\.aws|\.azure|\.kube
 const SECRET_SUFFIX = /(?:\.(?:pem|key|p12|pfx|pkcs12|keystore|jks|tfstate)|[_-]credentials\.json)$/i;
 const SOURCE_ID = /^source-[1-9]\d*$/;
 const BEFORE_REQUEST = 'ai-before-request-hook', BEFORE_TRANSPORT = 'ai-transport-before-hook', AFTER_TRANSPORT = 'ai-transport-after-hook';
-
-function recipientOf(endpoint: string): string | null {
-  try {
-    const url = new URL(endpoint);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-    url.username = url.password = url.search = url.hash = '';
-    return url.href;
-  } catch { return null; }
-}
-
-function identity(input: string, directory: boolean): Identity | null {
-  if (!path.isAbsolute(input)) return null;
-  try {
-    const file = canonicalFilePath(input), st = fs.statSync(file, { bigint: true });
-    if (directory ? !st.isDirectory() : !st.isFile()) return null;
-    return { file, dev: st.dev, ino: st.ino };
-  } catch { return null; }
-}
-
-const sameIdentity = (a: Identity | null, b: Identity) => a !== null && a.file === b.file && a.dev === b.dev && a.ino === b.ino;
-const relative = (file: string, root: string) => under(file, root) ? pathToId(path.relative(root, file)) || null : null;
 
 // Project-relative globs: * and ? match within a component; a ** component spans
 // zero or more components. The same grammar matches dotfiles for allows and denies.
@@ -75,8 +52,10 @@ function matchPath(pattern: string[], value: string[]): boolean {
   return p === pattern.length;
 }
 
-export function installAiContext(server: Server, D: Define) {
-  const { L } = server, { S } = L;
+export function installAiContext(server: AiOwner, D: Define) {
+  const { L, files, isLoopback, recipient: recipientOf } = server, { S } = L;
+  const { identity, relative } = files;
+  const sameIdentity = (a: FileIdentity | null, b: FileIdentity) => a !== null && a.file === b.file && a.key === b.key;
   const intern = (name: string) => S.intern(name);
   const alist = (rows: [string, SchemeValue][]) => S.listOf(rows.map(([key, value]) => S.cons(intern(key), value)));
   const error = (message: string) => new S.SchemeError('user-error', message, []);
@@ -145,7 +124,7 @@ export function installAiContext(server: Server, D: Define) {
       const toolHistory = toolHistoryOf(source);
       if (toolHistory && (role !== 'assistant' || content !== toolHistory.text))
         throw error(`${who}: an annotated tool history message must be kept unchanged or removed`);
-      bytes += toolHistory ? toolHistory.bytes : Buffer.byteLength(content);
+      bytes += toolHistory ? toolHistory.bytes : byteLength(content);
       if (bytes > MAX_PROMPT_BYTES) throw error(`${who}: exceeded message byte budget`);
       const old = previous?.get(item);
       const direct = source === false && (previous ? !!old && old.role === role && old.content === content : !derived.has(item));
@@ -244,21 +223,21 @@ export function installAiContext(server: Server, D: Define) {
     return s as Scope & { recipient: string; project: Project | false };
   }
 
-  const configIdentity = () => server.cfg.configFile ? identity(server.cfg.configFile, false) : null;
-  function identifySourceFile(file: string, config: Identity | null): Identity {
+  const configIdentity = () => files.config ? identity(files.config, false) : null;
+  function identifySourceFile(file: string, config: FileIdentity | null): FileIdentity {
     const protectedPath = (p: string) => /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(p)
       || p.split(/[/\\]/).some(part => SECRET_NAME.test(part) || SECRET_SUFFIX.test(part))
-      || server.auth.inRefused(p) || server.auth.inState(p);
-    if (!path.isAbsolute(file)) throw refused('context source is not an absolute local file');
-    const absolute = path.resolve(file);
+      || files.protected(p);
+    if (!files.absolute(file)) throw refused('context source is not an absolute local file');
+    const absolute = files.resolve(file);
     if (protectedPath(file) || absolute !== file && protectedPath(absolute)) throw refused('context source is a protected file');
     const target = identity(file, false);
     if (!target) throw refused('context source is not an existing local file');
     if (target.file !== absolute && target.file !== file && protectedPath(target.file))
       throw refused('context source is a protected file');
-    try { server.auth.agent?.checkNamed(target.file); }
+    try { files.checkNamed(target.file); }
     catch { throw refused('context source is a protected file'); }
-    if (config && (config.file === target.file || config.dev === target.dev && config.ino === target.ino))
+    if (config && (config.file === target.file || config.key === target.key))
       throw refused('context source is a protected file');
     return target;
   }
@@ -288,14 +267,14 @@ export function installAiContext(server: Server, D: Define) {
       };
       list(item, 'AI file rule', 3, field => {
         if (!(field instanceof S.Pair)) throw bad();
-        if (field.car === intern('project') && root === undefined && typeof field.cdr === 'string' && path.isAbsolute(field.cdr)) root = field.cdr;
+        if (field.car === intern('project') && root === undefined && typeof field.cdr === 'string' && files.absolute(field.cdr)) root = field.cdr;
         else if (field.car === intern('allow') && a === undefined) a = patterns(field.cdr);
         else if (field.car === intern('deny') && d === undefined) d = patterns(field.cdr);
         else throw bad();
       });
       if (root === undefined) throw bad();
       if (a?.length || d?.length) {
-        const input = path.resolve(root), canonical = identity(root, true)?.file ?? null;
+        const input = files.resolve(root), canonical = identity(root, true)?.file ?? null;
         // A rule's alias can only restrict grants, not move them.
         rules.push({ input, canonical, allow: input === canonical ? a ?? [] : [], deny: d ?? [] });
       }
@@ -315,11 +294,11 @@ export function installAiContext(server: Server, D: Define) {
     return best;
   }
 
-  function checkRules(file: string, target: Identity, project: Project | false, rules: Rule[], remote: boolean) {
+  function checkRules(file: string, target: FileIdentity, project: Project | false, rules: Rule[], remote: boolean) {
     if (project && !relative(target.file, project.file)) throw refused('context file is outside the project');
     if (remote && !project) throw refused('remote file context needs an explicit project');
     let granted = !remote;
-    const input = path.resolve(file);
+    const input = files.resolve(file);
     const matches = (globs: string[][], name: string | null) =>
       !!name && globs.some(glob => matchPath(glob, name.split('/')));
     for (const rule of rules) {
@@ -327,7 +306,7 @@ export function installAiContext(server: Server, D: Define) {
       const scoped = project && project.file === rule.canonical;
       if (rule.deny.length && (matches(rule.deny, real) || matches(rule.deny, relative(input, rule.input))
           || (rule.canonical && matches(rule.deny, relative(input, rule.canonical)))
-          || (project && scoped && matches(rule.deny, relative(input, path.resolve(project.input))))))
+          || (project && scoped && matches(rule.deny, relative(input, files.resolve(project.input))))))
         throw refused('context file denied by backend rules');
       if (!granted && scoped && matches(rule.allow, real)) granted = true;
     }
@@ -386,7 +365,7 @@ export function installAiContext(server: Server, D: Define) {
       }
       if (!s || s.backend !== backend || s.recipient === null || s.project === null) throw refused('invalid disclosure scope');
       const { project, recipient } = s;
-      const validated = new Map<SchemeValue, Identity | null>();
+      const validated = new Map<SchemeValue, FileIdentity | null>();
       const verify = (recheck: boolean) => {
         check();
         checkScope(value);
@@ -395,7 +374,7 @@ export function installAiContext(server: Server, D: Define) {
         const config = configIdentity();
         for (const [source, flags] of sources) {
           const snap = snapshotSource(source, flags.historical);
-          let target: Identity | null = null;
+          let target: FileIdentity | null = null;
           if (!snap) {
             if (flags.grouped || flags.historical || remote || (project && source !== localHistory) || !(source instanceof S.Sym) || source === unavailable)
               throw refused('unknown context source');

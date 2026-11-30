@@ -1,14 +1,15 @@
 // Only the owner-side driver may attach authority to a call. Scheme tool specs
 // are ordinary alists; merely reproducing one does not advertise a live tool.
-import { createHash, randomUUID } from 'node:crypto';
+import { byteLength } from './ai-owner.mts';
+import type { AiOwner } from './ai-owner.mts';
 import {
   canonicalJson, compileToolSchema, copyJson, isFieldType, isJsonObject, newJsonObject,
   ToolDataError, toolJsonScheme, toolSchemeJson,
 } from './ai-tool-schema.mts';
 import type { Json, JsonObject } from './ai-tool-schema.mts';
-import type { SchemeValue, Server } from './main.mts';
+import type { SchemeValue } from './main.mts';
 import type { ToolSpec } from './models.mts';
-import { Aborted } from './threads.mts';
+import { Aborted } from './scheme-values.mts';
 import type { SchemeGen } from './threads.mts';
 
 type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
@@ -51,7 +52,7 @@ class OwnershipLost {
   constructor(cause: unknown) { this.cause = cause; }
 }
 
-export function installAiTools(server: Server, D: Define, host: Host) {
+export function installAiTools(server: AiOwner, D: Define, host: Host) {
   const { L, threads } = server, { S } = L;
   const intern = (name: string): SchemeValue => S.intern(name);
   const apply = (proc: SchemeValue, args: SchemeValue[]): SchemeGen => S.applyG(proc, args);
@@ -116,7 +117,7 @@ export function installAiTools(server: Server, D: Define, host: Host) {
       prepare?: Prepare, implementationVersion?: string): object {
     name = text(name); tier = text(tier);
     if (typeof name !== 'string' || !NAME.test(name)) throw error('ai-tool: invalid tool name');
-    if (typeof description !== 'string' || description.length > 4096 || Buffer.byteLength(description) > 4096)
+    if (typeof description !== 'string' || description.length > 4096 || byteLength(description) > 4096)
       throw error('ai-tool: expected a bounded description string');
     if (tier !== 'read' && tier !== 'write' && tier !== 'execute') throw error('ai-tool: expected read, write, or execute tier');
     try {
@@ -127,8 +128,8 @@ export function installAiTools(server: Server, D: Define, host: Host) {
       const wire = Object.freeze({ name, description, inputSchema: shape.schema });
       // Only trusted builtins can claim a cross-process code version. A Scheme
       // closure may depend on mutable bindings that are not in its printed code.
-      const key = implementationVersion === undefined ? `live:${randomUUID()}` : `sha256:${createHash('sha256')
-        .update(JSON.stringify([name, description, tier, implementationVersion, canonicalJson(shape.schema)])).digest('hex')}`;
+      const key = implementationVersion === undefined ? `live:${server.randomUUID()}` : `sha256:${server.sha256(
+        JSON.stringify([name, description, tier, implementationVersion, canonicalJson(shape.schema)]))}`;
       tools.set(handle, { ...shape, handle, name, description, tier, run: proc, prepare, wire, key });
       return handle;
     } catch (e) {
@@ -254,7 +255,7 @@ export function installAiTools(server: Server, D: Define, host: Host) {
       + (note ? `Policy: ${JSON.stringify(note)}\n` : '')
       + (plan?.preview ? `\nEffect:\n${plan.preview}\n` : '')
       + `\nFinal arguments:\n${JSON.stringify(args, null, 2)}\n`);
-    if (Buffer.byteLength(shown) > MAX_PREVIEW) throw new Denied('Tool review exceeded its size limit');
+    if (byteLength(shown) > MAX_PREVIEW) throw new Denied('Tool review exceeded its size limit');
     return shown;
   }
   const failed = (outcome: 'denied' | 'error', reason: string): Result => ({ outcome, reason, value: false, sources: false });

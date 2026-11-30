@@ -1,6 +1,7 @@
 // A bounded, offline JSON Schema vocabulary for tool inputs. Unsupported keywords
 // fail at registration; in particular there is no reference, format or regex evaluator.
 import type { Lisp, SchemeValue } from './main.mts';
+import { byteLength } from './ai-owner.mts';
 
 export type Json = null | boolean | number | string | JsonObject | readonly Json[];
 export type JsonObject = { readonly [key: string]: Json };
@@ -31,7 +32,7 @@ export class JsonBudget {
   }
   text(value: string) {
     if (value.length > MAX_BYTES - this.bytes) throw tooLarge();
-    this.add(Buffer.byteLength(JSON.stringify(value)));
+    this.add(byteLength(JSON.stringify(value)));
     return value;
   }
   atom(value: unknown) {

@@ -22,7 +22,7 @@ globalThis.SCHEME_MODE = 'gen';
    belong in the snapshot; the buffers and parsers they create still start on demand. */
 const LATE = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'vc-jj', 'lsp-rpc', 'syntax', 'editorconfig', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts', 'display', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
 for (const f of FILES) {
-  if (globalThis.EdBootAttach || (!f.startsWith('agent-') && !LATE.includes(f))) N.load(f);
+  if (globalThis.EdBootAttach || !LATE.includes(f)) N.load(f);
 }
 const Ed = globalThis.Ed, L = globalThis.L;
 
@@ -41,6 +41,8 @@ if (!globalThis.EdBootAttach) {
   installAiCommands();
   Ed.boot({ deferUserInit: true });
   for (const f of LATE) N.load(f);
+  // Register the hub UI in a local frame too; it checks backend availability before sending requests.
+  Ed.installAgentSessions(true);
   /* Attached frames boot separately, and must not expose a local file write to edwind's Scheme. */
   const files = host.files!;
   let bundle: string | undefined;

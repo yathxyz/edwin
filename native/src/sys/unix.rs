@@ -157,6 +157,11 @@ pub fn directory_stamp(p: &Path) -> Option<String> {
     m.is_dir().then(|| stamp(&m))
 }
 
+pub fn ai_file_identity(path: &Path, directory: bool) -> Option<String> {
+    let m = std::fs::metadata(path).ok()?;
+    (if directory { m.is_dir() } else { m.is_file() }).then(|| format!("{}:{}", m.dev(), m.ino()))
+}
+
 fn stamp(m: &std::fs::Metadata) -> String {
     format!("{}:{}:{}:{}:{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
 }

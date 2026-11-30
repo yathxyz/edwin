@@ -125,20 +125,18 @@
   (%inspect-pop))
 
 (define-command (inspector-next-page)
-  "Show the next page of the server inspector."
+  "Show the next inspector page."
   (interactive) (:where 'server)
-  (if (bound? '%inspect-next) (%inspect-next) (user-error "No next page")))
+  (%inspect-next))
 
 (define-command (inspector-previous-page)
-  "Show the previous page of the server inspector."
+  "Show the previous inspector page."
   (interactive) (:where 'server)
-  (if (bound? '%inspect-prev) (%inspect-prev) (user-error "No previous page")))
+  (%inspect-prev))
 
 (define-command (list-threads)
-  "Show every thread of the server image in *Threads* (R4.37)."
+  "Show evaluator and worker status in *Threads*; in edwind, list the shared image's threads."
   (interactive) (:where 'server)
-  (unless (bound? '%threads-text)
-    (edwind-required "list-threads" "the shared evaluator thread list belongs to edwind"))
   (%show-special "*Threads*" (%threads-text)))
 
 (define-command (list-clients)
@@ -168,12 +166,14 @@
           (else (message "%s is a %s without a recorded location" name (list-ref loc 2)) loc))))
 
 (define-command (room)
-  "Report the heap, the buffers and the journal sizes (R4.50)."
+  "Report buffer sizes; in edwind also report the heap, journals and threads."
   (interactive) (:where 'server)
   (let ((r (room-internal)))
-    (message "Heap %s of %s MiB; %s buffers, %s chars; journals %s KiB; %s threads"
-             (cdr (assq 'heapUsedMiB r)) (cdr (assq 'heapTotalMiB r)) (cdr (assq 'buffers r))
-             (cdr (assq 'chars r)) (quotient (cdr (assq 'journalBytes r)) 1024) (cdr (assq 'threads r)))
+    (if (assq 'heapUsedMiB r)
+        (message "Heap %s of %s MiB; %s buffers, %s chars; journals %s KiB; %s threads"
+                 (cdr (assq 'heapUsedMiB r)) (cdr (assq 'heapTotalMiB r)) (cdr (assq 'buffers r))
+                 (cdr (assq 'chars r)) (quotient (cdr (assq 'journalBytes r)) 1024) (cdr (assq 'threads r)))
+        (message "Local frame: %s buffers, %s chars" (cdr (assq 'buffers r)) (cdr (assq 'chars r))))
     r))
 
 (provide 'debug)

@@ -1,5 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import type { SchemeValue, Server } from './main.mts';
+import { byteLength } from './ai-owner.mts';
+import type { AiOwner } from './ai-owner.mts';
+import type { SchemeValue } from './main.mts';
 import type { SchemeGen } from './threads.mts';
 
 type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
@@ -41,7 +42,7 @@ const NAME = /^[A-Za-z0-9_-]{1,64}$/;
 const VERSION = /^[A-Za-z0-9_.:-]{1,128}$/;
 const JOURNAL = 'AI procedure journal';
 
-export function installAiProcedures(server: Server, D: Define, host: Host) {
+export function installAiProcedures(server: AiOwner, D: Define, host: Host) {
   const { S } = server.L;
   const sym = (name: string): SchemeValue => S.intern(name);
   const alist = (rows: [string, SchemeValue][]): SchemeValue => S.listOf(rows.map(([key, value]) => S.cons(sym(key), value)));
@@ -87,7 +88,7 @@ export function installAiProcedures(server: Server, D: Define, host: Host) {
   const optionalId = (value: SchemeValue, who: string): Ref => value === false ? false : idOf(value, who);
   function authorOf(value: SchemeValue, who: string): string | false {
     if (value === false || value === sym('model')) return false;
-    if (typeof value !== 'string' || !value || Buffer.byteLength(value) > 512) throw error(`${who}: invalid initiating user identity`);
+    if (typeof value !== 'string' || !value || byteLength(value) > 512) throw error(`${who}: invalid initiating user identity`);
     return value;
   }
 
@@ -98,7 +99,7 @@ export function installAiProcedures(server: Server, D: Define, host: Host) {
       if (depth > MAX_DEPTH || ++nodes > MAX_NODES) throw error(`${who}: literal data is too complex`);
       if (value === S.NIL || typeof value === 'boolean' || typeof value === 'number' && Number.isFinite(value)) return value;
       if (typeof value === 'string' || value instanceof S.Sym) {
-        bytes += Buffer.byteLength(typeof value === 'string' ? value : value.name);
+        bytes += byteLength(typeof value === 'string' ? value : value.name);
         if (bytes > MAX_BYTES) throw error(`${who}: literal data exceeds its size limit`);
         return value;
       }
@@ -123,7 +124,7 @@ export function installAiProcedures(server: Server, D: Define, host: Host) {
       for (const arg of items(s.get('arguments'), MAX_ARGS, who)) {
         const spec = [...items(arg, 3, who)];
         const [key, kind, target] = spec;
-        if (spec.length !== 3 || !(key instanceof S.Sym) || !key.name || Buffer.byteLength(key.name) > 128 || names.has(key.name))
+        if (spec.length !== 3 || !(key instanceof S.Sym) || !key.name || byteLength(key.name) > 128 || names.has(key.name))
           throw error(`${who}: expected unique bindings (field literal datum) or (field result step-number)`);
         names.add(key.name);
         if (kind === sym('literal')) args.push({ field: key.name, kind: 'literal', value: copy(target) });
@@ -270,7 +271,7 @@ export function installAiProcedures(server: Server, D: Define, host: Host) {
       '--- Previously active', ...(prior ? full(prior.proposal.definition, '-') : ['- (none)']),
       '+++ Proposed definition', ...full(d, '+'),
     ].join('\n');
-    if (Buffer.byteLength(text) > MAX_REVIEW) throw error('AI procedure: the full version diff exceeds the review size limit');
+    if (byteLength(text) > MAX_REVIEW) throw error('AI procedure: the full version diff exceeds the review size limit');
     return text;
   }
   function* propose(session: SchemeValue, value: SchemeValue): Gen<SchemeValue> {
@@ -310,7 +311,7 @@ export function installAiProcedures(server: Server, D: Define, host: Host) {
   }
 
   function* run(session: SchemeValue, input: SchemeValue, tools: SchemeValue, resolver: SchemeValue, cancel: SchemeValue): Gen<SchemeValue> {
-    const who = 'ai-procedure-run!', name = nameOf(input, who), id = randomUUID();
+    const who = 'ai-procedure-run!', name = nameOf(input, who), id = server.randomUUID();
     const result = (outcome: SchemeValue, value: SchemeValue, reason: SchemeValue, sources: SchemeValue) =>
       alist([['id', id], ['name', name], ['outcome', outcome], ['value', value], ['reason', reason], ['sources', sources]]);
     host.check(session, cancel);
@@ -335,7 +336,7 @@ export function installAiProcedures(server: Server, D: Define, host: Host) {
           for (const source of prior.sources) sources.add(source);
           return [arg.field, prior.value];
         }));
-        const call = alist([['kind', sym('tool-call')], ['id', randomUUID()], ['name', step.name], ['version', step.version], ['arguments', args]]);
+        const call = alist([['kind', sym('tool-call')], ['id', server.randomUUID()], ['name', step.name], ['version', step.version], ['arguments', args]]);
         const leaf = fields(yield* host.dispatch(session, tools, call, resolver, cancel, check, S.listOf([...sources])), who);
         host.check(session, cancel);
         // The dispatcher's provenance is opaque, including pair-valued snapshot handles.

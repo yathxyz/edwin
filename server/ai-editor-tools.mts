@@ -1,16 +1,15 @@
 // Only buffers explicitly supplied by the Scheme caller enter this tool scope.
-import fs from 'node:fs';
-import { canonicalFilePath, under } from './paths.mts';
-import type { EdBuffer, SchemeValue, Server } from './main.mts';
+import type { AiOwner } from './ai-owner.mts';
+import type { EdBuffer, SchemeValue } from './main.mts';
 import type { installAiTools } from './ai-tools.mts';
 
 type Tools = ReturnType<typeof installAiTools>;
-export type CapturedBuffer = { buffer: EdBuffer; file: string; name: string; dev: bigint; ino: bigint };
+export type CapturedBuffer = { buffer: EdBuffer; file: string; name: string; key: string };
 const READ_LIMIT = 30_000, CHANGE_LIMIT = 4096;
 
-export function installAiEditorTools(server: Server, tools: Tools, resources: (scope: SchemeValue) => Map<string, CapturedBuffer> | undefined,
+export function installAiEditorTools(server: AiOwner, tools: Tools, resources: (scope: SchemeValue) => Map<string, CapturedBuffer> | undefined,
   checkSourceFile: (file: string) => string | null, checkLocalToolFile: (scope: SchemeValue, file: string) => string) {
-  const { Ed, L } = server, { S } = L;
+  const { Ed, L, files } = server, { S } = L;
   const sym = (name: string) => S.intern(name);
   const field = (args: SchemeValue, name: string) => S.arr(args).find((p: SchemeValue) => p.car === sym(name))?.cdr;
   const error = (text: string) => new S.SchemeError('user-error', text, []);
@@ -18,25 +17,25 @@ export function installAiEditorTools(server: Server, tools: Tools, resources: (s
   const capture = (buffers: SchemeValue, project: SchemeValue) => {
     const found = new Map<string, CapturedBuffer>();
     let n = 0, node = buffers;
-    const root = typeof project === 'string' ? canonicalFilePath(project) : null;
+    const root = typeof project === 'string' ? files.canonical(project) : null;
     while (node instanceof S.Pair) {
       if (++n > 8) throw error('AI tool scope takes at most eight buffers');
       const b = Ed.toBuffer(node.car);
       if (!Ed.E.buffers.includes(b) || !b.file || b.fileFormat?.binary) throw error('AI tools take live file buffers only');
       const file = checkSourceFile(b.file);
-      if (!file || file !== b.file || root && !under(file, root)) throw error('AI tool buffer is outside its canonical scope');
-      const { dev, ino } = fs.statSync(file, { bigint: true });
-      found.set(b.name, { buffer: b, file, name: b.name, dev, ino }); node = node.cdr;
+      const identity = file && files.identity(file, false);
+      if (!identity || identity.file !== b.file || root && !files.relative(file!, root))
+        throw error('AI tool buffer is outside its canonical scope');
+      found.set(b.name, { buffer: b, file: identity.file, name: b.name, key: identity.key }); node = node.cdr;
     }
     if (node !== S.NIL) throw error('AI tool resources must be a list of buffers');
     return found;
   };
-  const live = (scope: SchemeValue, { buffer, file, name, dev, ino }: CapturedBuffer) => {
+  const live = (scope: SchemeValue, { buffer, file, name, key }: CapturedBuffer) => {
     if (!Ed.E.buffers.includes(buffer) || buffer.name !== name || buffer.file !== file || buffer.fileFormat?.binary) return false;
     try {
       if (checkLocalToolFile(scope, file) !== file) return false;
-      const current = fs.statSync(file, { bigint: true });
-      return current.dev === dev && current.ino === ino;
+      return files.identity(file, false)?.key === key;
     } catch { return false; }
   };
   const select = (scope: SchemeValue, name: unknown) => {

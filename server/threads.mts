@@ -22,6 +22,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CLIENT_QUEUE_CAP, ProtoError } from './proto.mts';
 import { DEADLINE_FRAME_MS, DEADLINE_CLI_MS } from './session.mts';
+import { Aborted, jsonToScheme } from './scheme-values.mts';
+export { Aborted, jsonToScheme } from './scheme-values.mts';
 import type { AskMsg, By, CallCtx, CallResult, Condition, Op, SchemeEvaluation, WireMessage } from './proto.mts';
 import type { Client, EditorFrame } from './session.mts';
 import type { SBuf } from './buffers.mts';
@@ -95,8 +97,6 @@ const clip = (s: string, limit: number) => s.length > limit ? s.slice(0, limit -
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCM_FILE = path.join(HERE, '..', 'scm', 'threads.scm');
 const ABORTED = { toString() { return '#<aborted>'; } };
-/* The end of a thread whose abort restart was invoked (R4.37): the call's result is the aborted condition. */
-export class Aborted extends Error { constructor() { super('Aborted'); } }
 
 let nextId = 1;
 
@@ -671,13 +671,6 @@ export class Scheduler {
   }
 }
 
-/* JSON from the wire as Scheme values: objects become alists with symbol keys, arrays lists. */
-export function jsonToScheme(S: Scheme, v: unknown): SchemeValue {
-  if (v === null || v === undefined) return false;
-  if (Array.isArray(v)) return S.listOf(v.map(x => jsonToScheme(S, x)));
-  if (typeof v === 'object') return S.listOf(Object.entries(v).map(([k, x]) => S.cons(S.intern(k), jsonToScheme(S, x))));
-  return v;
-}
 /* Scheme values as JSON for the wire: symbols as strings, alists with symbol keys as objects, other lists as arrays. */
 export function schemeToJson(S: Scheme, v: SchemeValue, depth: number = 0): unknown {
   if (depth > 64) return null;

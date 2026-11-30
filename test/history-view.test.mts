@@ -80,6 +80,22 @@ test('undo tree previews another branch without touching the source, then explic
   assert.ok(!E.buffers.includes(side) && !E.buffers.includes(p));
 });
 
+test('buffer history on a local buffer opens its session undo tree', async () => {
+  const source = use(Ed.getBufferCreate('buffer-history-local.txt'));
+  await type('iLocal'); await keys('ESC');
+  await keys('g H');
+  const side = E.current, p = preview();
+  assert.match(side.text, /^Undo Tree: buffer-history-local.txt/);
+  assert.equal(p.text, 'Local');
+  await keys('[');
+  await until(() => p.text === '', 'local history parent preview');
+  await keys('H');
+  assert.equal(E.current, side); assert.equal(preview(), p);
+  assert.equal(p.text, ''); assert.equal(source.text, 'Local');
+  await keys('q');
+  assert.equal(E.current, source);
+});
+
 test('counted Emacs navigation crosses a page boundary in the retained tree', async t => {
   const source = use(Ed.getBufferCreate('history-long.txt'));
   const add = L.intern('history-view-test-insert');

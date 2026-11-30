@@ -4,11 +4,13 @@
 #[path = "os_string.rs"]
 pub mod os_string;
 
+use crate::ai_http::{http_cancel, http_poll, http_start, http_url};
 use crate::module_jobs::{
     cancel as module_manage_cancel, installed_dir as module_installed_dir, poll as module_manage_poll,
     start as module_manage_start,
 };
 use crate::modules::{module_load, module_path, module_suffix};
+use crate::sources::load_ai;
 use crate::workers::{
     count as worker_count, create as worker_create, post as worker_post, terminate as worker_terminate,
 };
@@ -1142,6 +1144,21 @@ fn stat(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv
         Err(_) => rv.set(v8::null(scope).into()),
     }
 }
+
+fn ai_file_identity(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    match sys::ai_file_identity(Path::new(&path), args.get(1).is_true()) {
+        Some(key) => ret_str(scope, &mut rv, &key),
+        None => rv.set_null(),
+    }
+}
+
+fn ai_sha256(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let Some(text) = args.get(0).to_string(scope) else { return };
+    let bytes = os_string::js_utf8(scope, text, true);
+    ret_str(scope, &mut rv, &crate::module_manager::sha256(&bytes));
+}
+
 /// An opaque version stamp for a regular file (or a directory when requested).
 fn file_stamp(
     scope: &mut v8::HandleScope,
@@ -2266,10 +2283,13 @@ macro_rules! natives {
     ($m:ident) => {
         $m!(
             "load" load, "shippedSource" shipped_source, "shippedConfig" shipped_config,
+            "loadAi" load_ai,
+            "aiHttpStart" http_start, "aiHttpPoll" http_poll, "aiHttpCancel" http_cancel, "aiHttpUrl" http_url,
             "args" args, "print" print,
             "eprint" eprint, "env" env, "cwd" cwd, "now" now,
             "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat,
             "fileStamp" file_stamp, "sameFile" same_file, "realpath" realpath, "readDir" read_dir,
+            "aiFileIdentity" ai_file_identity, "aiSha256" ai_sha256,
             "previewFile" preview_file, "visitFile" visit_file, "inventoryFiles" inventory_files, "cancelFileIo" cancel_file_io,
             "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
             "decodeUtf8" decode_utf8, "encodeUtf8" encode_utf8,

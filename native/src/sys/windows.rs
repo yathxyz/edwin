@@ -169,6 +169,18 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+pub fn ai_file_identity(path: &Path, directory: bool) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    let mut opts = OpenOptions::new();
+    opts.access_mode(0).custom_flags(if directory { FILE_FLAG_BACKUP_SEMANTICS } else { 0 });
+    let file = open_disk_file(path, &opts).ok()?;
+    let info = file_info(&file).ok()?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory {
+        return None;
+    }
+    Some(format!("{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+
 pub fn file_revision(file: &File) -> io::Result<String> {
     Ok(revision(&file_info(file)?))
 }

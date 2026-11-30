@@ -1,0 +1,425 @@
+/// <reference path="../src/ai-backends.d.ts" />
+// Registry, credentials and the owner-approved streaming transport shared by edwind and native Edwin.
+import { chatBody, ChatStream, parseJSON, validToolIdentifier } from './ai-provider-chat.mts';
+import type { JsonObject } from './ai-tool-schema.mts';
+import type { ModelBackendConfig, ModelsConfig } from './main.mts';
+
+export { parseJSON, validToolIdentifier };
+export const MAX_CONCURRENT = 4;                     // R12.13
+export const REQUEST_DEADLINE_MS = 10 * 60 * 1000;   // R12.13
+export const RETRY_ATTEMPTS = 3;                     // R12.13
+export const MAX_PROMPT_BYTES = 4 * 1024 * 1024;     // R12.7
+export const MAX_ROUND_CALLS = 64;
+export const MAX_TOOL_VALUE_BYTES = 128 * 1024;
+export const MAX_TOOL_ROUNDS = 8;
+export const INFILL_DEADLINE_MS = 30_000;
+export const DEFAULT_TIERS = { default: 'claude-opus-5-5', quick: 'claude-haiku-5-5' }; // R12.3, R12.6
+export const DEFAULT_BACKEND = 'anthropic';
+export const CREDENTIAL_NAME = /^[a-z0-9-]{1,32}$/;   // the names nix/module.nix accepts
+const INFILL_TOKENS = 256, INFILL_OUTPUT_BYTES = 8 * 1024, INFILL_WIRE_BYTES = 256 * 1024;
+const CHAT_WIRE_BYTES = 8 * 1024 * 1024;
+export const RETRY_STATUS = new Set([429, 503, 529]);
+export const modelHttpError = (status: number) => `AI upstream HTTP ${status}`;
+export const retryAfterMs = (h: string | undefined): number | null => {
+  if (!h) return null;
+  const n = Number(h); if (Number.isFinite(n)) return Math.max(0, n * 1000);
+  const d = Date.parse(h); return Number.isFinite(d) ? Math.max(0, d - Date.now()) : null;
+};
+
+export type Backend = EdAIBackend<EdAIDaemonAdapter, Credential | false>;
+export type ChatBackend = EdAIBackend<EdAIHttpAdapter, Credential | false>;
+export type InfillBackend = EdAIBackend<'llama-infill', Credential | false>;
+export type Tiers = Record<string, string>;
+export interface ImageInput { data: string; media_type?: string }
+export interface ChatMessage { role: string; content: string; images?: ImageInput[]; toolHistory?: ToolHistory }
+export interface ToolSpec { name: string; description?: string; inputSchema?: unknown }
+export interface ModelRequest {
+  model: string | null; tier: string; system?: string; messages: ChatMessage[]; tools: ToolSpec[];
+  maxTokens?: number; effort?: string | null; temperature?: number; caller: string;
+}
+export interface InfillRequest {
+  model: string | null; tier: string; caller: string;
+  prefix: string; suffix: string; context: ChatMessage[];
+  maxTokens?: number; temperature?: number;
+}
+export interface ToolCallRequest { callId: string; name: string; input: unknown }
+export interface ToolHistory {
+  text: string;
+  blocks: ToolHistoryBlock[];
+  results: { id: string; name: string; text: string; isError: boolean; source: unknown }[];
+  bytes: number;
+}
+export type ToolHistoryBlock = { type: 'text'; text: string } | { type: 'toolCall'; id: string; name: string; arguments: JsonObject };
+export interface Usage { input: number; output: number }
+export interface RoundResult {
+  reason: 'done' | 'length' | 'tools';
+  calls: (Omit<ToolCallRequest, 'input'> & { input: JsonObject })[];
+  toolBlocks?: ToolHistoryBlock[];
+  usage: Usage | null;
+}
+export class RoundDelta {
+  declare readonly text: string;
+  constructor(text: string) { this.text = text; }
+}
+// Headers were accepted. The owner must recheck its receive boundary before pulling again.
+export const ROUND_RECEIVE = Symbol('ai-round-receive');
+export type RoundStream = AsyncGenerator<RoundDelta | typeof ROUND_RECEIVE, RoundResult>;
+
+/** An opaque handle: only the file name and its exact origin, never the key. */
+export class Credential {
+  declare readonly name: string; declare readonly origin: string | null;
+  constructor(name: string, origin: string | null) { this.name = name; this.origin = origin; Object.freeze(this); }
+  __print() { return `#<credential ${this.name}>`; }
+  toString() { return this.__print(); }
+  toJSON() { return this.__print(); }
+  [Symbol.for('nodejs.util.inspect.custom')]() { return this.__print(); }
+}
+export function readCredentialSecret(name: string, read: (name: string) => string | null): string | null {
+  if (!CREDENTIAL_NAME.test(name)) return null;
+  try { return read(name)?.trim() || null; } catch { return null; }
+}
+export const isLoopbackHost = (hostname: string) => hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1';
+export const isChatBackend = (b: EdAIBackend): b is ChatBackend => b.adapter === 'anthropic' || b.adapter === 'openai-chat';
+
+export interface ModelURL {
+  href: string; origin: string; host: string; hostname: string; protocol: string;
+  pathname: string; search: string; hash: string; username: string; password: string;
+}
+export interface ModelSignal {
+  readonly aborted: boolean;
+  throwIfAborted(): void;
+  addEventListener(type: 'abort', fn: () => void, options: { once: true }): void;
+  removeEventListener(type: 'abort', fn: () => void): void;
+}
+export interface ModelHttpRequest {
+  url: string; method: string; headers: Record<string, string>; body: string;
+  deadline: number; maxBytes: number; fixedLoopback: boolean; signal: ModelSignal;
+}
+export interface ModelHttpResponse {
+  status: number;
+  headers: Record<string, string | undefined>;
+  next(): Promise<string | null>;
+  cancel(): void;
+}
+export interface ModelsPlatform {
+  parseUrl(url: string): ModelURL | null;
+  byteLength(text: string): number;
+  readCredential(name: string): string | null;
+  // One request only; never follow redirects. Return headers without consuming the response and
+  // interrupt even a pending open or read on abort. Deliver bounded, incrementally decoded UTF-8.
+  open(request: ModelHttpRequest): Promise<ModelHttpResponse>;
+  sleep(ms: number, signal: ModelSignal): Promise<void>;
+  error(kind: string, message: string, irritants?: unknown[]): unknown;
+  warn?(backend: string, reason: string): void;
+  retry?(backend: string, status: number, attempt: number, waitMs: number): void;
+}
+export interface ModelRoundOptions {
+  checkSend(): void;
+  signal: ModelSignal;
+  deadline: number;
+  usage?: Usage;
+}
+
+export function checkModelUrl<U extends ModelURL>(url: string, who: string, parse: (url: string) => U | null, error: ModelsPlatform['error']): U {
+  if (!/^https?:\/\/[^/?#\\]/i.test(url) || /[\\\p{Cc}\p{Cf}\p{Cs}\s]/u.test(url))
+    throw error('http-error', `${who}: expected an absolute HTTP(S) URL without whitespace or user information`);
+  if (/^https?:\/\/[^/?#]*@/i.test(url)) throw error('http-error', `${who}: credentials do not belong in URLs`);
+  let u: U | null;
+  try { u = parse(url); } catch { u = null; }
+  if (!u) throw error('http-error', `${who}: invalid URL`);
+  if (u.username || u.password) throw error('http-error', `${who}: credentials do not belong in URLs`);
+  if (u.protocol === 'http:') {
+    if (!isLoopbackHost(u.hostname)) throw error('http-error', `${who}: plain http is allowed to loopback only (${u.host})`);
+  } else if (u.protocol !== 'https:') throw error('http-error', `${who}: ${u.protocol} is not http or https`);
+  return u;
+}
+
+interface GateTicket { promise: Promise<void>; cancel: () => void }
+interface WaitingTicket extends GateTicket { resolve: () => void; granted: boolean }
+export class Gate {
+  busy = 0;
+  private readonly waiters: WaitingTicket[] = [];
+  private readonly n: number;
+  constructor(n: number) { this.n = n; }
+  // cancel() withdraws a waiter, or returns a granted slot the holder will not use.
+  acquire(): GateTicket {
+    if (this.busy < this.n) { this.busy++; let held = true; return { promise: Promise.resolve(), cancel: () => { if (held) { held = false; this.release(); } } }; }
+    const t = {} as WaitingTicket; t.granted = false; t.promise = new Promise<void>(r => { t.resolve = r; }); this.waiters.push(t);
+    t.cancel = () => { const i = this.waiters.indexOf(t); if (i >= 0) this.waiters.splice(i, 1); else if (t.granted) { t.granted = false; this.release(); } };
+    return t;
+  }
+  release() { const w = this.waiters.shift(); if (w) { w.granted = true; w.resolve(); } else this.busy = Math.max(0, this.busy - 1); }
+  get queued() { return this.waiters.length; }
+}
+
+/* SSE lines and records can cross chunks, including between a CR and LF. */
+class SseParser {
+  private readonly parts: string[] = [];
+  private readonly data: string[] = [];
+  private skipLF = false;
+
+  *push(chunk: string): Generator<string> {
+    let at = this.skipLF && chunk.startsWith('\n') ? 1 : 0;
+    const breaks = /\r\n|[\r\n]/g;
+    this.skipLF = false;
+    breaks.lastIndex = at;
+    for (let br; (br = breaks.exec(chunk));) {
+      const piece = chunk.slice(at, br.index);
+      at = breaks.lastIndex;
+      let line = piece;
+      if (this.parts.length) {
+        this.parts.push(piece);
+        line = this.parts.join('');
+        this.parts.length = 0;
+      }
+      if (!line) {
+        if (this.data.length) {
+          const event = this.data.join('\n');
+          this.data.length = 0;
+          yield event;
+        }
+      } else if (line === 'data') this.data.push('');
+      else if (line.startsWith('data:')) this.data.push(line.slice(line[5] === ' ' ? 6 : 5));
+      this.skipLF = at === chunk.length && br[0] === '\r';
+    }
+    if (at < chunk.length) this.parts.push(chunk.slice(at));
+  }
+}
+
+// Keep line breaks/indentation but do not render terminal, bidi or other format controls.
+const safeInsertion = (s: string) => s.replace(/(?![\n\t])[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, '');
+const badHeaderValue = /[^\t\x20-\x7e\x80-\xff]/;
+
+export class ProviderModels {
+  readonly credentials = new Map<string, string>();
+  readonly backends: ReadonlyMap<string, Backend>;
+  readonly headers = new WeakMap<EdAIBackend, Record<string, string>>();
+  private readonly registered = new WeakSet<EdAIBackend>();
+
+  private readonly platform: ModelsPlatform;
+  readonly catalog: EdAIBackendRegistry;
+  private readonly nil: unknown;
+  constructor(platform: ModelsPlatform, catalog: EdAIBackendRegistry, nil: unknown) {
+    this.platform = platform; this.catalog = catalog; this.nil = nil;
+    this.backends = catalog.entries as ReadonlyMap<string, Backend>;
+  }
+  private error(kind: string, message: string, irritants?: unknown[]): never { throw this.platform.error(kind, message, irritants); }
+  private checkUrl(url: string, who: string): ModelURL { return checkModelUrl(url, who, u => this.platform.parseUrl(u), (k, m) => this.platform.error(k, m)); }
+  originOf(url: string): string | null { try { return this.platform.parseUrl(url)?.origin ?? null; } catch { return null; } }
+  isLoopback(url: string): boolean { try { return isLoopbackHost(this.platform.parseUrl(url)?.hostname ?? ''); } catch { return false; } }
+  private readSecret(c: Credential): string | null { return readCredentialSecret(c.name, name => this.platform.readCredential(name)); }
+  readonly host: EdAIBackendHost = {
+    credential: (value, legacy) => {
+      if (value === false || value instanceof Credential) return value;
+      if (legacy && typeof value === 'string') return this.error('user-error', ':key takes a (credential NAME) handle, never a string (R12.2)');
+      return this.error('wrong-type-argument', 'expected a (credential NAME) handle or #f');
+    },
+    bind: (b, options) => {
+      if (!isChatBackend(b) && b.adapter !== 'llama-infill') return this.error('user-error', `ai-register-backend!: adapter ${b.adapter} is not available on this editor owner`);
+      const url = this.checkUrl(b.endpoint, 'ai-register-backend!');
+      if (b.adapter === 'llama-infill' && !isLoopbackHost(url.hostname))
+        return this.error('user-error', 'ai-register-backend!: llama-infill needs a loopback URL without user information');
+      const cred = b.credential;
+      if (cred !== false && !(cred instanceof Credential)) return this.error('wrong-type-argument', 'expected a (credential NAME) handle or #f');
+      if (cred && cred.origin !== url.origin)
+        return this.error('credential-origin', `${cred.__print()} is bound to ${cred.origin}, not ${url.origin}`, [cred]);
+      if (options.headers) this.headers.set(b, { ...options.headers });
+      this.registered.add(b);
+    },
+  };
+  configure(config: ModelsConfig) {
+    const tiers: Tiers = config.tiers && typeof config.tiers === 'object' && Object.keys(config.tiers).length ? { ...config.tiers } : { ...DEFAULT_TIERS };
+    this.bindBackend(DEFAULT_BACKEND, 'anthropic', config.anthropic ?? {}, tiers);
+    if (config.openai?.baseUrl) this.bindBackend('openai', 'openai-chat', config.openai, tiers);
+    for (const [name, entry] of Object.entries(config.credentials && typeof config.credentials === 'object' ? config.credentials : {})) {
+      if (!CREDENTIAL_NAME.test(name) || !entry) this.error('user-error', 'Invalid configured model credential');
+      const u = this.checkUrl(entry.origin, 'models.credentials');
+      if (!/^https?:\/\/[^/?#%]+\/?$/i.test(entry.origin) || u.pathname !== '/' || u.search || u.hash)
+        this.error('user-error', 'Model credential configuration requires an exact origin, not a URL path');
+      this.bindCredentialOrigin(name, u.origin);
+    }
+  }
+  private bindCredentialOrigin(name: string, origin: string) {
+    if (this.credentials.has(name) && this.credentials.get(name) !== origin)
+      this.error('credential-origin', 'A model credential cannot be bound to multiple origins');
+    this.credentials.set(name, origin);
+  }
+  bindBackend(name: string, adapter: EdAIHttpAdapter, config: ModelBackendConfig, tiers: Tiers) {
+    const endpoint = this.catalog.endpointFor(adapter, config.baseUrl);
+    let credential: Credential | false = false;
+    if (config.credential) {
+      const key = String(config.credential);
+      if (!CREDENTIAL_NAME.test(key)) this.platform.warn?.(name, 'bad name');
+      else {
+        const origin = this.checkUrl(endpoint, 'models').origin;
+        this.bindCredentialOrigin(key, origin);
+        credential = new Credential(key, origin);
+      }
+    }
+    const models = [...new Set(Object.values(tiers).map(String))];
+    this.catalog.register(this.catalog.create(name, adapter, endpoint, tiers.default ?? models[0] ?? false, credential, this.nil, models, tiers));
+  }
+  credential(name: string): Credential {
+    const origin = this.credentials.get(name);
+    if (!origin) return this.error('user-error', `credential: no credential named ${JSON.stringify(name)} is configured (edit.json models.credentials)`);
+    return new Credential(name, origin);
+  }
+  credentialAvailable(c: Credential): boolean { return this.readSecret(c) !== null; }
+  usable(b: Backend | null | undefined): boolean { return !!b && (b.credential ? this.credentialAvailable(b.credential) : this.isLoopback(b.endpoint)); }
+  requireUsable<B extends Backend>(b: B, who: string, usable = this.usable(b)): B {
+    if (usable) return b;
+    if (b.credential) return this.error('user-error', `${who}: backend ${b.name} has no usable credential: ${b.credential.__print()} is not loaded (LoadCredential)`);
+    return this.error('user-error', `${who}: backend ${b.name} at ${this.originOf(b.endpoint)} has no credential and is not local`);
+  }
+  backendNamed(value: unknown, who = 'gptel', print: (value: unknown) => string = String): ChatBackend {
+    const b = this.catalog.is(value) ? value : typeof value === 'string' ? this.backends.get(value) : undefined;
+    if (b && isChatBackend(b)) return b;
+    if (b) return this.error('user-error', `${who}: adapter ${b.adapter} is not a chat backend`);
+    return this.error('user-error', `${who}: no backend named ${typeof value === 'string' ? JSON.stringify(value) : print(value)} (gptel-backends lists them)`);
+  }
+  infillBackend(value: unknown): InfillBackend {
+    const b = this.catalog.is(value) ? value : typeof value === 'string' ? this.backends.get(value) : undefined;
+    if (b?.adapter !== 'llama-infill' || this.backends.get(b.name) !== b)
+      return this.error('user-error', 'ai-complete: expected a registered llama-infill backend');
+    return b as InfillBackend;
+  }
+  *chatBackends(): IterableIterator<ChatBackend> { for (const b of this.backends.values()) if (isChatBackend(b)) yield b; }
+  backendInfo(b: Backend, usable = this.usable(b)) {
+    return { name: b.name, kind: b.adapter === 'openai-chat' ? 'openai' : b.adapter, url: b.endpoint,
+      origin: this.originOf(b.endpoint), credential: b.credential ? b.credential.name : null,
+      models: b.models, tiers: b.tiers, usable };
+  }
+  resolve(b: Backend, requestedTier: unknown, model: unknown): { model: string | null; tier: string } {
+    const tier = typeof requestedTier === 'string' && b.tiers[requestedTier] ? requestedTier : 'default';
+    return { tier, model: typeof model === 'string' && model && b.models.includes(model) ? model : b.tiers[tier] || b.model || null };
+  }
+
+  private headersFor(b: Backend, u: ModelURL, who: string): Record<string, string> {
+    const headers: Record<string, string> = Object.create(null);
+    for (const [name, v] of Object.entries(this.headers.get(b) ?? {})) {
+      const k = name.toLowerCase();
+      // Do not let extra headers change the checked authority, transport framing or content decoding.
+      if (!k.startsWith('proxy-') && !['host', 'content-length', 'transfer-encoding', 'connection', 'expect', 'upgrade', 'accept-encoding'].includes(k))
+        headers[k] = v;
+    }
+    headers['content-type'] = 'application/json';
+    headers.accept = 'text/event-stream';
+    if (b.adapter === 'anthropic') headers['anthropic-version'] ??= '2023-06-01';
+    const cred = b.credential;
+    if (cred) {
+      if (u.origin !== cred.origin)
+        this.error('credential-origin', `${who}: ${cred.__print()} is bound to ${cred.origin}, not ${u.origin}`, [cred]);
+      const secret = this.readSecret(cred);
+      if (secret === null) this.error('user-error', `${who}: ${cred.__print()} is not available: no readable file ${cred.name} in the credentials directory (LoadCredential)`, [cred]);
+      if (badHeaderValue.test(secret)) this.error('http-error', 'Model credential cannot be used as a request header');
+      if (b.adapter === 'anthropic') headers['x-api-key'] = secret;
+      else headers.authorization = `Bearer ${secret}`;
+    }
+    return headers;
+  }
+  private async open(b: Backend, u: ModelURL, body: string, who: string, options: ModelRoundOptions, maxBytes: number, retry: boolean): Promise<ModelHttpResponse> {
+    const { signal, deadline } = options;
+    for (let attempt = 0; ; attempt++) {
+      signal.throwIfAborted();
+      options.checkSend(); // At the actual send, after the host grants a gate slot, and again on every retry.
+      if (Date.now() >= deadline) this.error('timeout', 'AI request passed its deadline');
+      if (this.registered.has(b) && this.backends.get(b.name) !== b)
+        this.error('user-error', 'AI backend changed before sending');
+      const headers = this.headersFor(b, u, who);
+      let response: ModelHttpResponse;
+      try { response = await this.platform.open({ url: u.href, method: 'POST', headers, body, deadline, maxBytes, fixedLoopback: isLoopbackHost(u.hostname), signal }); }
+      catch { signal.throwIfAborted(); return this.error('http-error', `${who}: transport failed`); }
+      if (!signal.aborted && response.status >= 200 && response.status < 300) return response;
+      response.cancel();
+      signal.throwIfAborted();
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.location?.trim();
+        if (b.adapter !== 'llama-infill' && b.credential && location && /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(location)) {
+          const next = this.originOf(location.startsWith('//') ? u.protocol + location : location);
+          if (next && next !== u.origin)
+            this.error('credential-origin', 'Credential-bearing model request redirected to another origin and was not followed', [b.credential]);
+        }
+        this.error('http-error', `${who}: redirects are not allowed`);
+      }
+      if (!retry || !RETRY_STATUS.has(response.status) || attempt + 1 >= RETRY_ATTEMPTS)
+        this.error('http-error', b.adapter === 'llama-infill' ? `${who}: upstream HTTP ${response.status}` : modelHttpError(response.status), [response.status]);
+      const wait = Math.min(retryAfterMs(response.headers['retry-after']) ?? 1000 * 2 ** attempt, Math.max(0, deadline - Date.now()));
+      this.platform.retry?.(b.name, response.status, attempt + 1, wait);
+      await this.platform.sleep(wait, signal);
+    }
+  }
+  private async *events(response: ModelHttpResponse, signal: ModelSignal, who: string): AsyncGenerator<string> {
+    signal.throwIfAborted();
+    if (response.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'text/event-stream')
+      this.error('http-error', `${who}: expected an event stream`);
+    const parser = new SseParser();
+    for (;;) {
+      signal.throwIfAborted();
+      let chunk: string | null;
+      try { chunk = await response.next(); }
+      catch { signal.throwIfAborted(); return this.error('http-error', `${who}: response stream failed`); }
+      signal.throwIfAborted();
+      if (chunk === null) return;
+      if (!chunk) continue;
+      for (const event of parser.push(chunk)) {
+        signal.throwIfAborted();
+        yield event;
+      }
+    }
+  }
+
+  async *singleRound(b: ChatBackend, req: ModelRequest, options: ModelRoundOptions): RoundStream {
+    const who = 'ai-request', u = this.checkUrl(b.endpoint, who), local = isLoopbackHost(u.hostname);
+    this.requireUsable(b, who);
+    if (!local && (req.tools.length || req.messages.some(m => m.toolHistory)))
+      this.error('user-error', 'AI request refused: tool specs and history are loopback-only');
+    const body = JSON.stringify(chatBody(b, u.origin, req, MAX_ROUND_CALLS, m => this.error('user-error', `${who}: ${m}`)));
+    if (this.platform.byteLength(body) > MAX_PROMPT_BYTES) this.error('user-error', `${who}: exceeded prompt byte budget`);
+    const resp = await this.open(b, u, body, who, options, CHAT_WIRE_BYTES, true);
+    try {
+      yield ROUND_RECEIVE;
+      const stream = new ChatStream(b.adapter === 'anthropic', local, options.usage ?? { input: 0, output: 0 },
+        MAX_ROUND_CALLS, MAX_TOOL_VALUE_BYTES, s => this.platform.byteLength(s), m => this.error('http-error', m));
+      for await (const data of this.events(resp, options.signal, who)) {
+        const text = stream.push(data);
+        if (text) yield new RoundDelta(text);
+        if (stream.complete) break;
+      }
+      return stream.result(MAX_PROMPT_BYTES);
+    } finally { resp.cancel(); }
+  }
+  async *infill(b: InfillBackend, req: InfillRequest, options: ModelRoundOptions): RoundStream {
+    const who = 'ai-complete', u = this.checkUrl(b.endpoint, who);
+    if (!isLoopbackHost(u.hostname)) this.error('http-error', `${who}: expected a loopback URL without user information`);
+    this.infillBackend(b);
+    const size = (s: string) => this.platform.byteLength(s);
+    const promptTooLarge = () => this.error('user-error', `${who}: exceeded prompt byte budget`);
+    let remaining = MAX_PROMPT_BYTES - size(req.prefix) - size(req.suffix);
+    if (remaining < 0) promptTooLarge();
+    for (const { content } of req.context) if ((remaining -= size(content)) < 0) promptTooLarge();
+    const body = JSON.stringify({ input_prefix: req.prefix, input_suffix: req.suffix,
+      input_extra: req.context.map(({ content }, i) => ({ filename: `context-${i + 1}`, text: content })),
+      model: req.model ?? undefined, stream: true, n_predict: Math.min(req.maxTokens ?? INFILL_TOKENS, INFILL_TOKENS), temperature: req.temperature });
+    if (size(body) > MAX_PROMPT_BYTES) promptTooLarge();
+    const resp = await this.open(b, u, body, who, options, INFILL_WIRE_BYTES, false);
+    try {
+      yield ROUND_RECEIVE;
+      const fail = (reason: string) => this.error('http-error', `${who}: ${reason}`);
+      let stopped = false, length = false, bytes = 0;
+      for await (const data of this.events(resp, options.signal, who)) {
+        if (stopped && data === '[DONE]') continue;
+        const event = parseJSON<{ content?: unknown; stop?: unknown; stop_type?: unknown; error?: unknown }>(data);
+        if (stopped || !event || event.error !== undefined || (event.content !== undefined && typeof event.content !== 'string')
+            || (event.stop !== undefined && typeof event.stop !== 'boolean') || (event.content === undefined && event.stop !== true))
+          return fail('invalid completion stream event');
+        if (event.stop === true) { stopped = true; length = event.stop_type === 'limit'; }
+        const text = typeof event.content === 'string' ? safeInsertion(event.content) : '';
+        if (!text) continue;
+        if ((bytes += size(text)) > INFILL_OUTPUT_BYTES) fail('completion exceeded its output size limit');
+        yield new RoundDelta(text);
+      }
+      if (!stopped) fail('completion stream ended without a provider stop');
+      return { reason: length ? 'length' : 'done', calls: [], usage: null };
+    } finally { resp.cancel(); }
+  }
+}

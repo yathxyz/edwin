@@ -1,7 +1,6 @@
 // The owner captures source text, runs policy and owns the job; the frame owns point and insertion.
-import type { SBuf } from './buffers.mts';
-import type { EdBuffer, SchemeValue, Server } from './main.mts';
-import type { Client } from './session.mts';
+import type { AiBuffer, AiClient, AiOwner } from './ai-owner.mts';
+import type { EdBuffer, SchemeValue } from './main.mts';
 import type { SchemeGen } from './threads.mts';
 
 type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
@@ -14,27 +13,27 @@ interface Source {
   collect(stream: SchemeValue, ghost: InlineGhost): Gen<SchemeValue>;
   region(buffer: EdBuffer, from: number, to: number): SchemeValue;
 }
-type Point = { client: Client; buf: SBuf; point: number; ver: number; revision: number; rid: string | null; value: SchemeValue };
+type Point = { client: AiClient; buf: AiBuffer; point: number; ver: number; revision: number; rid: string | null; value: SchemeValue };
 type Controller = { backend: SchemeValue; options: Map<string, SchemeValue> };
 export type InlineGhost = { anchor: Point; ticket: string; item?: Item; job?: EdJob<SchemeValue> };
 const SUPPRESS = 'ai-completion-suppress-hook', ACCEPT = 'ai-completion-accept-hook';
 const PREFIX = 4096, SUFFIX = 1024;
 
-export function installAiInline(server: Server, { D, start, complete, collect, region }: Source) {
+export function installAiInline(server: AiOwner, { D, start, complete, collect, region }: Source) {
   const { Ed, L, threads } = server, { S } = L;
   const controllers = new WeakMap<object, Controller>(), points = new WeakMap<object, Point>();
-  const active = new Map<Client, InlineGhost>();
+  const active = new Map<AiClient, InlineGhost>();
   let sequence = 0;
   const sym = (name: string) => S.intern(name);
   const error = (message: string) => new S.SchemeError('user-error', message, []);
   const alist = (rows: [string, SchemeValue][]) => S.listOf(rows.map(([key, value]) => Object.freeze(S.cons(sym(key), value))));
   const blocked = (name: string, args: string, doc: string, run: (argv: SchemeValue[]) => SchemeGen) =>
     D(name, args, doc, () => { throw error(`${name}: cannot wait here`); }, run);
-  L.defvar('ai-inline-controller', false, 'Default attached inline completion controller, or #f to disable requests.');
+  L.defvar('ai-inline-controller', false, 'Default inline completion controller, or #f to disable requests.');
   L.defvar(SUPPRESS, S.NIL, 'Suppress an inline request before gathering text. Each hook gets the point snapshot and manual or automatic.');
   L.defvar(ACCEPT, S.NIL, 'Veto an inline insertion with (deny reason). Each hook gets the point snapshot, item, exact slice and all, line or word.');
 
-  function capture(client: Client | null | undefined, buf: SBuf | null | undefined, point: unknown, rid: string | null): Point {
+  function capture(client: AiClient | null | undefined, buf: AiBuffer | null | undefined, point: unknown, rid: string | null): Point {
     if (!client || client.kind !== 'frame' || client.closed || !buf?.file || !client.buffers.has(buf)
       || buf.readOnly || buf.ed.readOnly || buf.ed.fileFormat?.binary || typeof point !== 'number'
       || !Number.isSafeInteger(point) || point < 0 || point > buf.ed.rope.length)
@@ -84,7 +83,7 @@ export function installAiInline(server: Server, { D, start, complete, collect, r
       if (active.get(anchor.client) !== ghost) return false;
       if (!controller) {
         if (reason === 'automatic') { clear(ghost); return false; }
-        throw error('Inline completion has no model controller. Set `ai-inline-controller` in edwind’s init.scm with a registered llama-infill backend (see docs/ai-completion.md).');
+        throw error('Inline completion has no model controller. Set `ai-inline-controller` in the editor owner’s init.scm with a registered llama-infill backend (see docs/ai-completion.md).');
       }
       if (!L.absent(instruction)) throw error('llama-infill does not accept a one-off instruction');
       for (const hook of L.hookFns(SUPPRESS)) {
@@ -117,7 +116,7 @@ export function installAiInline(server: Server, { D, start, complete, collect, r
     } catch (e) { clear(ghost); throw e; }
   }
 
-  D('ai-inline', 'backend transforms options', 'Build an attached inline controller for a llama-infill backend. No request is sent.', ([backend, transforms, options]) => {
+  D('ai-inline', 'backend transforms options', 'Build an inline controller for a llama-infill backend. No request is sent.', ([backend, transforms, options]) => {
     const fields = new Map<string, SchemeValue>();
     for (const entry of S.arr(options)) {
       const key = entry instanceof S.Pair && entry.car instanceof S.Sym && entry.car.name;
@@ -132,7 +131,7 @@ export function installAiInline(server: Server, { D, start, complete, collect, r
     controllers.set(handle, { backend, options: fields });
     return handle;
   });
-  D('ai-inline-point', '', 'Capture the current attached file buffer and point for a ghost destination.', () => pointHere().value);
+  D('ai-inline-point', '', 'Capture the current file buffer and point for a ghost destination.', () => pointHere().value);
   blocked('ai-inline-trigger!', 'controller [instruction]', 'Trigger a manual completion in the calling frame. Return its job or #f when suppressed.',
     function* ([controller, instruction]) { return yield* trigger(controllers.get(controller), pointHere(), 'manual', instruction); });
 
@@ -147,7 +146,7 @@ export function installAiInline(server: Server, { D, start, complete, collect, r
     const thread = threads.spawn(function* () {
       const job = yield* trigger(controllers.get(L.get('ai-inline-controller')), anchor, reason, false, ghost);
       return !!job;
-    }, { client, buffer: anchor.buf.ed, name: 'Inline completion trigger', deadlineMs: threads.deadlineFor(client), debugOnError: false });
+    }, { client, buffer: anchor.buf.ed, name: 'Inline completion trigger', debugOnError: false });
     return thread.done.then(value => ({ value }), e => ({ error: server.conditionOf(e) }));
   });
   server.onMessage('ai-inline-cancel', (client, msg) => {
@@ -182,7 +181,7 @@ export function installAiInline(server: Server, { D, start, complete, collect, r
         if (answer !== false || !valid()) return false;
       }
       return valid();
-    }, { client, buffer: buf.ed, name: 'Inline completion acceptance', deadlineMs: threads.deadlineFor(client), debugOnError: false });
+    }, { client, buffer: buf.ed, name: 'Inline completion acceptance', debugOnError: false });
     return thread.done.then(value => ({ value }), e => ({ error: server.conditionOf(e) }));
   });
 

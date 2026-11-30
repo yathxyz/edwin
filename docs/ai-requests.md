@@ -1,8 +1,8 @@
 # Read a model round from Scheme
 
-In **attached Edwin**, open `M-x scheme-repl` and evaluate this form. Change the
-port, path, and model to match a loopback backend you run. `ai-start` returns an
-ordinary editor job immediately; it does not run the body in a worker.
+In standalone native or attached Edwin, open `M-x scheme-repl` and evaluate
+this form. Change the port, path, and model to match a loopback backend you run.
+`ai-start` returns an editor job immediately; the editor owner runs the body.
 
 ```scheme
 (begin
@@ -37,18 +37,16 @@ alists with `kind` and `request-id`. `start` has `backend` and `model`; `text` h
 `ai-next` returns `#f`. `ai-collect` returns `text`, `calls`, `usage`, `reason`,
 `condition`, and `applied`. Calls are data, not executed: the collector returns
 them only when `reason` is `tools`. Anthropic and OpenAI chat support this API;
-standalone `gptel` and artifact sampling still use their existing adapters and
-tool loops.
+browser-only GPTel and artifact sampling have separate adapters and tool loops.
 
-Attached `gptel-send` snapshots its buffer prompt before sending it. Remote
+Native and attached `gptel-send` snapshot the buffer prompt before sending it. Remote
 recipients require an allowed canonical file and approval from the initiating
 frame through `M-x ai-review-disclosure`. A stale or declined snapshot sends
 nothing and inserts no separator. For a Scheme `gptel-request`, pass
 `:source snap` with `(assq-ref snap 'text)` when the string came from a buffer,
 or include a `source` field in each structured message with buffer provenance;
 `:project` supplies the project root when needed. Unsourced system and
-assistant history are loopback-only. For standalone behavior see
-[reviewing standalone sends](ai-backends.md#reviewing-standalone-sends).
+assistant history are loopback-only.
 
 To observe text, evaluate `(add-hook! 'ai-chunk-hook 'my-chunk)` after defining
 `(my-chunk request-id delta scope)`. The scope includes `recipient` and `session`.
@@ -57,8 +55,8 @@ the chunk. Use `(remove-hook! 'ai-chunk-hook 'my-chunk)` to remove it.
 
 ## Try a region destination
 
-Evaluate this definition in attached Edwin. Select text in a shared buffer and
-run `M-x demo-rewrite`.
+Evaluate this definition in the editor owner's REPL. Select text in a local
+file in standalone Edwin or a shared buffer in an attached frame and run `M-x demo-rewrite`.
 
 ```scheme
 (define-command (demo-rewrite)
@@ -76,11 +74,10 @@ run `M-x demo-rewrite`.
 ```
 
 When prompted that the rewrite is ready, run `M-x ai-review-rewrite` in the
-same buffer and attached frame. Read the diff (`C-v`/`M-v` or `PgDn`/`PgUp` to
-scroll). Type `yes` and `RET` to commit a single replacement. Editing or closing
-the target invalidates the proposal. Declining, cancelling, or a truncated answer
-leaves the region alone. Standalone `M-x gptel-rewrite` opens the same diff
-preview automatically after the answer.
+same buffer and initiating frame. Read the diff (`C-v`/`M-v` or `PgDn`/`PgUp`
+to scroll). Type `yes` and `RET` to apply one replacement. Editing or closing
+the target invalidates the proposal. Declining, cancelling, or a truncated
+answer leaves the region alone.
 
 To render a session log, pass `(ai-destination 'chat (cons session buffer))`
 and run the job on that session's queue. The output-only `(ai-destination 'chat

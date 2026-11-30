@@ -1,13 +1,11 @@
-;;; gptel.scm --- gptel's commands, run in edwind  -*- scheme -*-
+;;; gptel.scm --- gptel commands on the editor owner  -*- scheme -*-
 ;;
-;; Loaded by server/models.mts into the server image after models.scm, and by a served frame after its own
-;; files (src/sync.ts), which learns the commands from it: all are (:where 'server), so a key bound to
-;; gptel-send in a frame runs it in edwind, on edwind's backends and credentials. A frame's own gptel-send
-;; (src/ai.ts) needs the artifact runtime or a key kept in the browser, and a served frame has neither (R12.2).
+;; Loaded after models.scm in standalone native Edwin and edwind. An attached frame instead
+;; routes these (:where 'server) commands to edwind, which owns its models and credentials.
 ;;
 ;; gptel-send streams a reply to the selection or text before point. In a GPTel
 ;; note it uses only the current Markdown draft and writes the next turn heading.
-;; gptel-abort stops the running request. model-usage sums recent daemon usage (R12.14).
+;; gptel-abort stops the running request. model-usage sums recent model usage (R12.14).
 
 (define-command (gptel-send)
   "Send the Markdown note draft, region, or text before point to the current backend."
@@ -94,7 +92,7 @@
   "Select the configured external agent for this chat without sending its history."
   (interactive) (:where 'server)
   (unless ai-chat-external-driver
-    (user-error "Configure `ai-chat-external-driver` with `ai-agent-client` in edwind's init.scm (see docs/ai-external.md)"))
+    (user-error "External ACP needs a configured driver and the attached desktop process relay (see docs/ai-external.md)"))
   (%ai-chat-driver ai-chat-external-driver)
   (message "External AI selected; the next message starts a fresh agent session"))
 

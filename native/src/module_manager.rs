@@ -624,7 +624,7 @@ fn check_payload(name: &str, payload: &Path) -> Result<()> {
     Err(format!("Module {name} has no top-level {name}.scm or platform library"))
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut hex = String::with_capacity(64);
     for b in Sha256::digest(bytes) {

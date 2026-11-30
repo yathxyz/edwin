@@ -70,7 +70,7 @@ jobs:
 
       - name: Install stable Rust (MSVC)
         run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
-      - name: Strip JavaScript sources
+      - name: Strip JavaScript sources and embed standalone AI modules
         run: node tools/strip.mts --in-place src native/js
 
       - name: Build Rust desktop (MSVC)
@@ -138,7 +138,7 @@ jobs:
           $report
           $report >> $env:GITHUB_STEP_SUMMARY
 
-      - name: Test Windows console logic and native modules
+      - name: Test Windows console logic, embedded sources and native modules
         working-directory: native
         run: |
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'

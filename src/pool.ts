@@ -1843,13 +1843,33 @@ D('future-catch', 'F ON-ERROR', 'Call ON-ERROR with the condition when F fails. 
 D('future-finally', 'F THUNK', 'Call THUNK when F settles either way. Returns F.', ([f, t]: SchemeValue[]) => addHandler(fut(f), { onFinally: t }));
 D('future-progress', 'F ON-PROGRESS', 'Call ON-PROGRESS with each value the job reports with thread-report, before the value. Returns F.', ([f, h]: SchemeValue[]) => { fut(f).progressH.push(h); return f; });
 D('future-value', 'F [DEFAULT]', 'The value of F when it is done, DEFAULT (#f) while it runs; a failure is signalled again. Never waits.', ([f, d]: SchemeValue[]) => { fut(f); if ((f as Future).status === 'done') return (f as Future).value; if ((f as Future).status === 'failed' || (f as Future).status === 'cancelled') throw (f as Future).error; return d === undefined ? false : d; });
-D('future-wait', 'F [TIMEOUT]', 'The value of F, waiting for it to settle; a failure is signalled here. Only an edwind thread can wait (there TIMEOUT seconds give the timeout condition); elsewhere a future still running signals cannot-block: return it from the command, which the command loop awaits, or use future-then.', ([f]: SchemeValue[]) => {
+L.D<SchemeProcedure>('future-wait', 'F [TIMEOUT]', 'Wait cooperatively for F and return its value or re-signal its failure. TIMEOUT seconds give the timeout condition without cancelling F. Synchronous contexts can only read a ready result.', ([f]: SchemeValue[]) => {
   fut(f);
   if ((f as Future).localQueued) runLocalNow(f as Future);
   if ((f as Future).status === 'done') return (f as Future).value;
   if ((f as Future).settled) throw copyError((f as Future).error!);
   throw new SchemeError('cannot-block', 'future-wait: cannot wait here for ' + (f as Future).__print() + ': return the future from the command, or use future-then', [f]);
-});
+}).gen = function* ([value, timeout]: SchemeValue[]) {
+  const f = fut(value) as Future;
+  const seconds = L.absent(timeout) ? undefined : S.num(timeout, 'future-wait');
+  if (seconds !== undefined && (!Number.isFinite(seconds) || seconds < 0))
+    throw new SchemeError('range-error', 'future-wait: timeout must be finite and non-negative', [timeout]);
+  if (f.localQueued) runLocalNow(f);
+  if (f.status === 'done') return f.value;
+  if (f.settled) throw copyError(f.error!);
+  f.awaited = true;
+  const wait = Promise.withResolvers<SchemeValue>();
+  const wake = () => { if (f.status === 'done') wait.resolve(f.value); else wait.reject(copyError(f.error!)); };
+  f.waiters.push(wake);
+  const timer = seconds === undefined ? undefined : setTimeout(() => wait.reject(
+    new SchemeError('timeout', `future-wait: ${f.__print()} did not settle in time`, [f])), seconds * 1000);
+  try { return (yield new S.Block(wait.promise, f.__print())) as SchemeValue; }
+  finally {
+    clearTimeout(timer);
+    const i = f.waiters.indexOf(wake);
+    if (i !== -1) f.waiters.splice(i, 1);
+  }
+};
 D('future-error', 'F', 'The condition F failed with, or #f.', ([f]: SchemeValue[]) => fut(f).error || false);
 D('future-versions', 'F', 'An alist ((BUFFER . VERSION) ...) of the buffer mirrors the job of F read.', ([f]: SchemeValue[]) => listOf([...fut(f).versions].map(([id, v]) => new Pair(bufferById(id) || id, v))));
 function cancelFuture(f: Future) {

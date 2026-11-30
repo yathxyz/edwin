@@ -1,10 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { byteLength } from './ai-owner.mts';
+import type { AiOwner, AiThread } from './ai-owner.mts';
 import { toolJsonScheme, toolSchemeJson } from './ai-tool-schema.mts';
 import type { Json, JsonObject } from './ai-tool-schema.mts';
-import type { SchemeValue, Server } from './main.mts';
-import { MAX_PROMPT_BYTES, MAX_ROUND_CALLS, MAX_TOOL_VALUE_BYTES, validToolIdentifier } from './models.mts';
+import type { SchemeValue } from './main.mts';
+import { MAX_PROMPT_BYTES, MAX_ROUND_CALLS, MAX_TOOL_VALUE_BYTES, validToolIdentifier } from './ai-models.mts';
 import type { ToolHistory, ToolHistoryBlock } from './models.mts';
-import type { SchemeGen, Thread } from './threads.mts';
+import type { SchemeGen } from './threads.mts';
 
 type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
 type Define = (name: string, args: string, doc: string, fn: (args: SchemeValue[]) => SchemeValue,
@@ -21,8 +22,8 @@ type Entry = Readonly<{
 type Session = {
   handle: SchemeValue; id: string; label: string; parent: string | false; persist: SchemeValue;
   log: Entry[]; index: Map<string, number>; compaction?: Compaction;
-  jobs: Map<EdJob<SchemeValue>, Thread | undefined>;
-  closed: boolean; writing: Thread | boolean; writeDone?: PromiseWithResolvers<void>;
+  jobs: Map<EdJob<SchemeValue>, AiThread | undefined>;
+  closed: boolean; writing: AiThread | boolean; writeDone?: PromiseWithResolvers<void>;
 };
 const REPLY_REASONS = new Set(['done', 'length', 'tools', 'cancelled', 'error']);
 const TOOL_OUTCOMES = new Set(['ok', 'denied', 'error']);
@@ -33,8 +34,8 @@ const toolHistorySources = new WeakMap<object, ToolHistory>();
 export const toolHistoryOf = (source: unknown): ToolHistory | undefined =>
   source !== null && typeof source === 'object' ? toolHistorySources.get(source) : undefined;
 
-export function installAiSessions(server: Server, D: Define) {
-  const { L, Ed, threads } = server, { S } = L;
+export function installAiSessions(server: AiOwner, D: Define) {
+  const { Ed, L, threads, randomUUID } = server, { S } = L;
   const sessions = new WeakMap<object, Session>();
   const listeners = new Set<(session: SchemeValue) => void>();
   const projectedTools = new WeakMap<Entry, SchemeValue>();
@@ -161,7 +162,7 @@ export function installAiSessions(server: Server, D: Define) {
     open(s, 'AI history export');
     const parts: string[] = [], ids: string[] = [];
     const heading = '# Earlier messages typed by the user (explicit export)\n\n';
-    let bytes = Buffer.byteLength(heading);
+    let bytes = byteLength(heading);
     for (const entry of s.log) {
       const m = entry.message;
       if (!entry.typed || entry.kind !== 'message' || m?.role !== 'user' || m.source !== false) continue;
@@ -169,7 +170,7 @@ export function installAiSessions(server: Server, D: Define) {
       for (const run of m.text.matchAll(/^ {0,3}(~{3,})/gm)) fenceLength = Math.max(fenceLength, run[1].length + 1);
       const fence = '~'.repeat(fenceLength);
       const part = `## Message ${ids.length + 1}\n\n${fence}text\n${m.text}${m.text.endsWith('\n') ? '' : '\n'}${fence}`;
-      bytes += Buffer.byteLength(part) + (parts.length ? 2 : 0);
+      bytes += byteLength(part) + (parts.length ? 2 : 0);
       if (bytes > 8 * 1024) throw error('Typed history exceeds the export limit; type a shorter summary instead');
       parts.push(part); ids.push(entry.id);
     }
@@ -279,7 +280,7 @@ export function installAiSessions(server: Server, D: Define) {
       let args: JsonObject;
       try { args = toolSchemeJson(S, call.get('arguments'), 'arguments') as JsonObject; }
       catch { throw error(`${who}: invalid tool call arguments`); }
-      bytes += Buffer.byteLength(JSON.stringify(args)) + id.length + name.length + 64;
+      bytes += byteLength(JSON.stringify(args)) + id.length + name.length + 64;
       if (bytes > MAX_PROMPT_BYTES) throw error(`${who}: exceeded tool block byte budget`);
       calls.push({ type: 'toolCall', id, name, arguments: args });
       ids.add(id);
@@ -310,7 +311,7 @@ export function installAiSessions(server: Server, D: Define) {
       else if (typeof piece === 'string' && text.startsWith(piece, offset)) {
         offset += piece.length;
         if (piece.length > MAX_PROMPT_BYTES) throw error(`${who}: exceeded tool block byte budget`);
-        bytes += Buffer.byteLength(JSON.stringify(piece)) + 32;
+        bytes += byteLength(JSON.stringify(piece)) + 32;
         if (bytes > MAX_PROMPT_BYTES) throw error(`${who}: exceeded tool block byte budget`);
         blocks.push({ type: 'text', text: piece });
       } else throw error(`${who}: tool layout does not match reply text or calls`);
@@ -332,13 +333,13 @@ export function installAiSessions(server: Server, D: Define) {
     try { encoded = toolSchemeJson(S, result); }
     catch { throw error(`${who}: invalid tool result value`); }
     const explanation = reason instanceof S.Sym ? reason.name : reason;
-    if (typeof explanation === 'string' && (explanation.length > MAX_TOOL_VALUE_BYTES || Buffer.byteLength(explanation) > MAX_TOOL_VALUE_BYTES))
+    if (typeof explanation === 'string' && (explanation.length > MAX_TOOL_VALUE_BYTES || byteLength(explanation) > MAX_TOOL_VALUE_BYTES))
       throw error(`${who}: exceeded tool result byte budget`);
     const isError = outcome !== 'ok';
     const unavailable = sources === unavailableSource;
     const text = unavailable ? 'Source provenance is unavailable after replay.' :
       isError ? `${outcome}${explanation ? `: ${explanation}` : ''}` : typeof result === 'string' ? result : JSON.stringify(encoded);
-    const bytes = Buffer.byteLength(JSON.stringify(text)) + id.length + name.length;
+    const bytes = byteLength(JSON.stringify(text)) + id.length + name.length;
     return {
       data: alist([['id', id], ['name', name], ['outcome', intern(outcome)], ['value', toolJsonScheme(S, encoded)],
         ['reason', reason], ['sources', sources === false || sources === S.NIL ? sources : unavailableSource]]),
