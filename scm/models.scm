@@ -61,6 +61,9 @@ with the first nonempty answer text), :stream (lambda (text) ...)
 (the cumulative text as it arrives), :callback (lambda (result) ...) (the result alist when done, or #f on
 error, with the condition as the second argument). Without :buffer, :stream or :callback it waits for the
 answer and returns the result alist. Otherwise it returns the background thread."
+  (gptel--request prompt keys #f))
+
+(define (gptel--request prompt keys finish-in-buffer)
   (let* ((backend (or (gptel--plist-get keys ':backend) (%current-backend)))
          (request (gptel--request-alist prompt keys))
          (buffer (gptel--plist-get keys ':buffer))
@@ -73,14 +76,18 @@ answer and returns the result alist. Otherwise it returns the background thread.
         (let* ((buf (and buffer (if (bufferp buffer) buffer (get-buffer-create buffer))))
                (marker (and buf (with-current-buffer buf
                                   (copy-marker (if position (if (number? position) position (marker-position position)) (point)) #t))))
-               (inserted 0))
+               (inserted 0)
+               (inserted-text ""))
           (define (on-text text)
             (when on-stream (on-stream text))
             (when (and marker (> (string-length text) inserted))
               (let ((delta (substring text inserted (string-length text))))
                 (%ai-destination-write marker (if (= inserted 0) (string-append separator delta) delta)))
-              (set! inserted (string-length text))))
+              (set! inserted (string-length text))
+              (when finish-in-buffer (set! inserted-text text))))
           (define (finish result condition)
+            (when (and marker finish-in-buffer (> inserted 0))
+              (finish-in-buffer marker inserted-text condition))
             (when callback (callback result condition)))
           (%model-stream backend request on-text
                          (lambda (result) (finish result #f))

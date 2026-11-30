@@ -260,7 +260,7 @@ E.OpDone = OpDone;
 function isTextObject(cmd: SchemeValue) { return truthy(get(cmd, 'evil-text-object')); }
 function motionType(cmd: SchemeValue) { const t = get(cmd, 'evil-motion-type'); return t instanceof Sym ? t.name : 'exclusive'; }
 function firstNonBlank(t: EdText, p: number) { let k = bol(t, p); for (let c = t.charAt(k); c === ' ' || c === '\t'; c = t.charAt(++k)); return k; }
-/* A folded line (org.ts keeps b.folds) counts with its hidden part: in Vim an operator takes a closed
+/* A folded line (markdown-outline.ts keeps b.folds) counts with its hidden part: in Vim an operator takes a closed
    fold as a whole, whether it comes from dd, a motion (dj) or Visual-line (Vd). */
 const lineEndWithFold = (b: EdBuffer, e: number) => H.foldEnd && b.folds && b.folds.length ? H.foldEnd(b, e) : e;
 function lineRange(b: EdBuffer, count: number | null): EdRange {
@@ -791,7 +791,7 @@ D('evil--line-move', 'COUNT &optional NOERROR', 'Move COUNT lines down (up if ne
   if (E.thisCommand === intern('evil-end-of-line')) E.goalCol = Infinity;
   const curLine = lineNo(t, b.pt), lastLine = lineNo(t, lastLineStart(t));
   let target = curLine + c;
-  /* Folded lines (org.ts keeps b.folds) are stepped over, as line-move-ignore-invisible does. */
+  /* Folded lines (markdown-outline.ts keeps b.folds) are stepped over, as line-move-ignore-invisible does. */
   if (H.lineTarget && b.folds && b.folds.length) {
     target = H.lineTarget(b, curLine, c) as number;
     if (target === curLine && c !== 0) { if (truthy(noerr)) return false; signal(c > 0 ? 'end-of-buffer' : 'beginning-of-buffer'); }
@@ -1091,7 +1091,7 @@ function paste(text: string, type: string, n: SchemeValue, aft: boolean) {
     let body = text.endsWith('\n') ? text : text + '\n'; body = body.repeat(count);
     let start;
     if (aft) {
-      /* Below a closed fold (org.ts keeps b.folds), not into its hidden lines, as in Vim. */
+      /* Below a closed fold (markdown-outline.ts keeps b.folds), not into its hidden lines, as in Vim. */
       let e = eol(t, b.pt); if (H.foldEnd && b.folds && b.folds.length) e = H.foldEnd(b, e);
       if (e >= t.length) { b.pt = t.length; Ed.insertText(b, '\n' + body.slice(0, -1)); start = e + 1; }
       else { b.pt = e + 1; Ed.insertText(b, body); start = e + 1; }

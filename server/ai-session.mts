@@ -160,14 +160,18 @@ export function installAiSessions(server: Server, D: Define) {
     const s = getSession(handle, 'AI history export');
     open(s, 'AI history export');
     const parts: string[] = [], ids: string[] = [];
-    const heading = 'Earlier messages typed by the user (explicit export):\n\n';
+    const heading = '# Earlier messages typed by the user (explicit export)\n\n';
     let bytes = Buffer.byteLength(heading);
     for (const entry of s.log) {
       const m = entry.message;
       if (!entry.typed || entry.kind !== 'message' || m?.role !== 'user' || m.source !== false) continue;
-      bytes += Buffer.byteLength(m.text) + 2;
+      let fenceLength = 3;
+      for (const run of m.text.matchAll(/^ {0,3}(~{3,})/gm)) fenceLength = Math.max(fenceLength, run[1].length + 1);
+      const fence = '~'.repeat(fenceLength);
+      const part = `## Message ${ids.length + 1}\n\n${fence}text\n${m.text}${m.text.endsWith('\n') ? '' : '\n'}${fence}`;
+      bytes += Buffer.byteLength(part) + (parts.length ? 2 : 0);
       if (bytes > 8 * 1024) throw error('Typed history exceeds the export limit; type a shorter summary instead');
-      parts.push(m.text); ids.push(entry.id);
+      parts.push(part); ids.push(entry.id);
     }
     if (!ids.length) throw error('There are no original typed messages to export');
     return { text: heading + parts.join('\n\n'), ids };

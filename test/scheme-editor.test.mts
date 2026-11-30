@@ -13,7 +13,7 @@ const configDir = mkdtempSync(join(tmpdir(), 'edwin-config-'));
 mkdirSync(join(configDir, 'lisp'));
 writeFileSync(join(configDir, 'init.scm'), `
 (define user-init-saw-evil (procedure? evil-mode))
-(define user-init-saw-org (command? 'org-todo))
+(define user-init-saw-markdown (command? 'markdown-todo-cycle))
 (defvar user-init-loaded #t "Set by the user's init.scm.")
 `);
 writeFileSync(join(configDir, 'lisp', 'greet.scm'), `(define (greet who) (string-append "hello " who)) (provide 'greet)`);
@@ -30,7 +30,7 @@ async function fresh(text = '') {
 test("the user's init.scm runs after every shipped file", () => {
   assert.equal(ev('user-init-loaded'), true);
   assert.equal(ev('user-init-saw-evil'), true);
-  assert.equal(ev('user-init-saw-org'), true);
+  assert.equal(ev('user-init-saw-markdown'), true);
 });
 
 test('bounded literal search and replacement across a text chunk boundary', async () => {
@@ -382,7 +382,7 @@ test('define-derived-mode: parent keymap, hooks parent first, derived-mode-p', a
       (notes-mode)`);
   assert.equal(ed.E.current.mode, 'notes-mode');
   assert.equal(ed.L.write(ev('(reverse order)')), '(body text notes)');
-  assert.equal(sym(ev(`(derived-mode-p 'org-mode 'text-mode)`)), 'text-mode');
+  assert.equal(sym(ev(`(derived-mode-p 'markdown-mode 'text-mode)`)), 'text-mode');
   await ed.keys('C-c t');
   assert.equal(ed.text(), 'from-text');
   assert.equal(ed.Ed.MODE_NAMES['notes-mode'], 'Notes');
@@ -401,7 +401,7 @@ test('frames: a headless runtime has none', () => {
 });
 
 test('require loads a feature from ~/.config/edwin/lisp; the shipped files are features (R4.10)', () => {
-  assert.equal(ev(`(featurep 'org)`), true);
+  assert.equal(ev(`(featurep 'markdown)`), true);
   assert.equal(ev(`(featurep 'greet)`), false);
   assert.equal(sym(ev(`(require 'greet)`)), 'greet');
   assert.equal(ev('(greet "edwin")'), 'hello edwin');

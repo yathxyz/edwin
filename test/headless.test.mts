@@ -96,10 +96,10 @@ test('forward word motion inside a fold at EOF stays on the last visible line', 
 });
 
 for (const mixed of [false, true]) {
-  test(`w in a native Org EOF fold still reaches EOF ${mixed ? 'alongside an owner fold' : 'without owner ranges'}`, async () => {
-    await fresh('org');
+  test(`w in a native Markdown EOF fold still reaches EOF ${mixed ? 'alongside an owner fold' : 'without owner ranges'}`, async () => {
+    await fresh('md');
     const b = ed.E.current, prefix = mixed ? 'call\nout\n' : '';
-    b.text = prefix + '* H\none two\n\n'; b.pt = prefix.length;
+    b.text = prefix + '# H\none two\n\n'; b.pt = prefix.length;
     const owner = mixed ? [{ s: 4, e: 8 }] : [];
     if (mixed) ed.Ed.setBufferFolds(b, owner);
     await ed.type('zc');
@@ -112,12 +112,12 @@ for (const mixed of [false, true]) {
   });
 }
 
-test('backward word motion into a closed Org subtree lands on the last character of its headline', async () => {
-  await fresh('org');
+test('backward word motion into a closed Markdown subtree lands on the last character of its headline', async () => {
+  await fresh('md');
   const b = ed.E.current;
-  b.text = '* Heading\nhidden words\n* End\n'; b.pt = 0;
+  b.text = '# Heading\nhidden words\n# End\n'; b.pt = 0;
   await ed.type('zc');
-  b.pt = b.text.indexOf('* End');
+  b.pt = b.text.indexOf('# End');
   await ed.type('b');
   assert.equal(b.pt, b.text.indexOf('\n') - 1);
   assert.deepEqual(ed.Ed.getBufferFolds(b), [bodyFold(b.text, 'hidden words')]);
@@ -373,7 +373,7 @@ test('standalone Scheme is hidden by default and each opted-in invocation review
   }
 });
 
-test('standalone Org chat maintains the tool loop and only falls back before output or dispatch', { timeout: 5000 }, async t => {
+test('standalone Markdown chat maintains the tool loop and only falls back before output or dispatch', { timeout: 5000 }, async t => {
   const { EdAI: ai, EvilCore: evil } = globalThis as Globals;
   const primary = 'chat-primary', fallback = 'chat-fallback';
   const primaryURL = 'https://chat.invalid/primary', fallbackURL = 'https://chat.invalid/fallback';
@@ -387,12 +387,13 @@ test('standalone Org chat maintains the tool loop and only falls back before out
     for (const phase of ['tool-loop', 'before-output', 'decline-fallback', 'after-output', 'after-tool']) await t.test(phase, async st => {
       await ed.Ed.callInteractively(ed.L.intern('gptel'));
       const b = ed.E.current;
-      b.text = '* Explain'; b.pt = b.rope.length;
+      assert.equal(b.mode, 'markdown-mode');
+      b.text = '## You\n\nExplain'; b.pt = b.rope.length;
       const resumed = Promise.withResolvers<void>(), posts: string[] = [];
       const insertText = ed.Ed.insertText;
       st.mock.method(ed.Ed, 'insertText', (buffer: Edwin, text: string) => {
         const result = insertText(buffer, text);
-        if (buffer === b && text.endsWith('* ')) resumed.resolve();
+        if (buffer === b && text.endsWith('## You\n\n')) resumed.resolve();
         return result;
       });
       const tool = st.mock.method(ai.tools.list_buffers, 'execute', () => 'A fixture buffer.');
@@ -420,7 +421,9 @@ test('standalone Org chat maintains the tool loop and only falls back before out
           }] });
         } else if (phase === 'tool-loop') {
           assert.deepEqual(messages.at(-1), { role: 'tool', tool_call_id: 'call_1', content: 'A fixture buffer.' });
-          return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '* item\n```\n* inside' } }] });
+          return Response.json({ choices: [{ finish_reason: 'stop', message: {
+            content: '## Details\n\n* item\n\n## You\n\n```md\n## Assistant — example\n* inside',
+          } }] });
         }
         return new Response('rate limited', { status: 429 });
       });
@@ -436,11 +439,18 @@ test('standalone Org chat maintains the tool loop and only falls back before out
         if (phase === 'tool-loop' || phase === 'before-output') {
           await job.promise; await resumed.promise;
           assert.equal(b.text, phase === 'tool-loop'
-            ? `* Explain\n\n** ${primary} fixture\n- item\n\`\`\`\n,* inside\n\`\`\`\n\n* `
-            : `* Explain\n\n** ${fallback} fixture\nFallback reply\n\n* `);
+            ? `## You\n\nExplain\n\n## Assistant — ${primary} fixture\n\n## Details\n\n* item\n\n\\## You\n\n\`\`\`md\n## Assistant — example\n* inside\n\`\`\`\n\n## You\n\n`
+            : `## You\n\nExplain\n\n## Assistant — ${fallback} fixture\n\nFallback reply\n\n## You\n\n`);
+          if (phase === 'tool-loop') {
+            assert.deepEqual(ai.parseChat(b.text + 'Follow up'), [
+              { role: 'user', content: 'Explain' },
+              { role: 'assistant', content: '## Details\n\n* item\n\n\\## You\n\n```md\n## Assistant — example\n* inside\n```' },
+              { role: 'user', content: 'Follow up' },
+            ]);
+          }
         } else {
           await assert.rejects(job.promise, phase === 'decline-fallback' ? /fallback declined/ : /HTTP 429/);
-          assert.equal(b.text, `* Explain\n\n** ${primary} fixture\n${phase === 'after-output' ? 'Partial reply' : ''}`);
+          assert.equal(b.text, `## You\n\nExplain\n\n## Assistant — ${primary} fixture\n\n${phase === 'after-output' ? 'Partial reply' : ''}`);
         }
         assert.deepEqual(posts, phase === 'decline-fallback' ? [primaryURL] : [primaryURL, phase === 'before-output' ? fallbackURL : primaryURL]);
         assert.equal(tool.mock.callCount(), phase === 'tool-loop' || phase === 'after-tool' ? 1 : 0);
@@ -457,7 +467,7 @@ test('standalone Org chat maintains the tool loop and only falls back before out
 });
 
 test('the standalone remember tool waits for approval before touching memory', { timeout: 5000 }, async t => {
-  const { EdAI: ai } = globalThis as Globals, file = 'test-memory.org', fact = 'A durable note.';
+  const { EdAI: ai } = globalThis as Globals, file = 'test-memory.md', fact = 'A durable note.';
   const current = ed.L.get('gptel-memory-file');
   ed.L.set('gptel-memory-file', file);
   try {
@@ -470,7 +480,7 @@ test('the standalone remember tool waits for approval before touching memory', {
       const saving = ai.tools.remember.execute({ fact });
       try {
         assert.match(await entered.promise, /Save the reviewed memory entry/);
-        assert.match(view(), /"test-memory\.org"[\s\S]*"A durable note\."/);
+        assert.match(view(), /"test-memory\.md"[\s\S]*"A durable note\."/);
         assert.equal(ed.Ed.Store.get(file), null, 'no write while approval is unresolved');
       } finally {
         answer.resolve(yes ? 'yes' : 'no');
@@ -677,35 +687,35 @@ function bodyFold(text: string, body: string) {
   return { s, e: s + body.length + 1 };
 }
 
-test(':%s shifts unchanged Org folds, opens changed ones, and does not retain owner ranges', async () => {
+test(':%s shifts unchanged Markdown folds, opens changed ones, and does not retain owner ranges', async () => {
   for (const mixed of [false, true]) {
-    await fresh('org');
+    await fresh('md');
     const b = ed.E.current;
-    b.text = 'hit\n* Keep\nunchanged\n* Open\nhit again\n* Source\nowned\n* End\n';
+    b.text = 'hit\n# Keep\nunchanged\n# Open\nhit again\n# Source\nowned\n# End\n';
     const owner = mixed ? [bodyFold(b.text, 'owned')] : [];
     if (mixed) ed.Ed.setBufferFolds(b, owner);
-    for (const h of ['* Keep', '* Open']) { b.pt = b.text.indexOf(h); await ed.type('zc'); }
+    for (const h of ['# Keep', '# Open']) { b.pt = b.text.indexOf(h); await ed.type('zc'); }
     assert.deepEqual(ed.Ed.getBufferFolds(b), [bodyFold(b.text, 'unchanged'), bodyFold(b.text, 'hit again'), ...owner]);
     await ed.type(':%s/hit/longer/\n');
-    assert.equal(b.text, 'longer\n* Keep\nunchanged\n* Open\nlonger again\n* Source\nowned\n* End\n');
+    assert.equal(b.text, 'longer\n# Keep\nunchanged\n# Open\nlonger again\n# Source\nowned\n# End\n');
     assert.deepEqual(ed.Ed.getBufferFolds(b), [bodyFold(b.text, 'unchanged')]);
   }
 });
 
 for (const [command, expected] of [
-  ['org-promote-subtree', '* Parent\n* Target\n** Keep\nkept\n** Source\nowned\n** Peer\npeer\n* End\n'],
-  ['org-move-subtree-down', '* Parent\n** Peer\npeer\n** Target\n*** Keep\nkept\n*** Source\nowned\n* End\n'],
+  ['markdown-promote-subtree', '# Parent\n# Target\n## Keep\nkept\n## Source\nowned\n## Peer\npeer\n# End\n'],
+  ['markdown-move-subtree-down', '# Parent\n## Peer\npeer\n## Target\n### Keep\nkept\n### Source\nowned\n# End\n'],
 ]) {
   test(`${command} keeps the native folds attached to their headings and discards owner ranges`, async () => {
     for (const mixed of [false, true]) {
-      await fresh('org');
+      await fresh('md');
       const b = ed.E.current;
-      b.text = '* Parent\n** Target\n*** Keep\nkept\n*** Source\nowned\n** Peer\npeer\n* End\n';
+      b.text = '# Parent\n## Target\n### Keep\nkept\n### Source\nowned\n## Peer\npeer\n# End\n';
       const owner = mixed ? [bodyFold(b.text, 'owned')] : [];
       if (mixed) ed.Ed.setBufferFolds(b, owner);
-      for (const h of ['*** Keep', '** Peer']) { b.pt = b.text.indexOf(h); await ed.type('zc'); }
+      for (const h of ['### Keep', '## Peer']) { b.pt = b.text.indexOf(h); await ed.type('zc'); }
       assert.deepEqual(ed.Ed.getBufferFolds(b), [bodyFold(b.text, 'kept'), ...owner, bodyFold(b.text, 'peer')]);
-      b.pt = b.text.indexOf('** Target');
+      b.pt = b.text.indexOf('## Target');
       ed.eval(`(${command})`);
       assert.equal(b.text, expected);
       const native = ['kept', 'peer'].map(body => bodyFold(b.text, body));
@@ -912,11 +922,11 @@ test('line numbers cycle once even when called through a command alias', async (
   }
 });
 
-test('Org global folding advances only one step with multiple cursors', async () => {
-  await fresh('org');
+test('Markdown global folding advances only one step with multiple cursors', async () => {
+  await fresh('md');
   const b = ed.E.current;
-  b.text = '* First\nbody\n* Second\nbody\n';
-  ed.eval(`(goto-char 1) (add-cursor ${b.text.indexOf('* Second') + 1})`);
+  b.text = '# First\nbody\n# Second\nbody\n';
+  ed.eval(`(goto-char 1) (add-cursor ${b.text.indexOf('# Second') + 1})`);
   await ed.keys('S-TAB S-TAB');
   assert.equal(ed.Ed.getBufferFolds(b).length, 2, 'the second key hides entry bodies, not shows all');
   await ed.keys('S-TAB');
@@ -949,14 +959,14 @@ test('undoing past a save leaves the buffer modified, and undoing back to it doe
   assert.equal(ed.E.current.modified, false);
 });
 
-test('Org: a heading, a TODO state from the minibuffer and a demote', async () => {
-  await fresh('org');
-  assert.equal(ed.E.current.mode, 'org-mode');
-  await ed.type('i* task'); await ed.keys('ESC');
-  await ed.keys('C-c C-t'); await ed.type('TODO\n');
-  assert.match(ed.text(), /^\* TODO task/);
+test('Markdown: insert a heading, cycle its TODO state and demote it', async () => {
+  await fresh('md');
+  assert.equal(ed.E.current.mode, 'markdown-mode');
+  await ed.type('i# task'); await ed.keys('ESC');
+  await ed.keys('C-c C-t');
+  assert.match(ed.text(), /^# TODO task/);
   await ed.keys('M-<right>');
-  assert.match(ed.text(), /^\*\* TODO task/);
+  assert.match(ed.text(), /^## TODO task/);
 });
 
 test('no page objects exist in this process: the core reached none to boot (R4.1)', () => {
@@ -968,8 +978,8 @@ test('no page objects exist in this process: the core reached none to boot (R4.1
   assert.equal(ed.eval('(selected-frame)'), false);
 });
 
-test('Org commands exist after boot (R9.1: boot runs after every file)', () => {
-  for (const c of ['org-todo', 'org-schedule', 'brain-agenda', 'brain-task-add', 'dailies-goto-today', 'brain-node-find', 'org-cycle'])
+test('Markdown and Brain commands exist after boot (R9.1: boot runs after every file)', () => {
+  for (const c of ['markdown-todo-cycle', 'brain-task-schedule', 'brain-agenda', 'brain-task-add', 'dailies-goto-today', 'brain-node-find', 'markdown-cycle'])
     assert.ok(ed.L.isCommand(ed.L.intern(c)), c);
 });
 
@@ -977,35 +987,40 @@ test('without a local process runner or edwind, Brain reports its transport opti
   const messages = (): string => ed.Ed.getBuffer('*Messages*').text;
   const said = async (what: string) => { for (let i = 0; i < 200 && !messages().includes(what); i++) await new Promise(r => setTimeout(r, 5)); assert.ok(messages().includes(what), what); };
   const lineAt = () => ed.text().split('\n')[ed.Ed.lineNoB(ed.E.current, ed.point()) - 1];
-  ed.Ed.Store.set('held.org', ':PROPERTIES:\n:ID: file-id\n:END:\n#+title: Held\n\n* Entry\n:PROPERTIES:\n:ID: entry-id\n:END:\ntext\n');
-  await fresh('org');
-  await ed.type('i[[id:entry-id][there]] [[id:nowhere][lost]]'); await ed.keys('ESC');
+  ed.Ed.Store.set('held.md', '---\nid: file-id\n---\n\n# Held\n## Entry {#entry-id}\ntext\n## File Destination\n');
+  await fresh('md');
   const from = ed.E.current;
+  from.text = '[there](brain:markdown-id:entry-id) [lost](brain:markdown-id:nowhere) [file](held.md#file-destination)\n';
   for (const k of ['SPC n r f', 'SPC n r i']) { await ed.keys(k); assert.equal(ed.E.mini, null, 'nothing is asked for'); }
   const unavailable = 'This frame cannot run the Brain CLI';
   await said(`${unavailable}. Use desktop \`edwin\``);
-  await ed.keys('SPC n r b'); await said('No note at point');
+  await ed.keys('SPC n r b'); await said('No identified Markdown note at point');
   from.pt = from.text.indexOf('nowhere');
-  await assert.rejects(ed.Ed.callInteractively(ed.L.intern('org-open-at-point')), /Cannot find entry with ID "nowhere"/);
-  from.pt = 3;
-  await ed.Ed.callInteractively(ed.L.intern('org-open-at-point'));
-  assert.equal(ed.E.current.name, 'held.org'); assert.equal(lineAt(), '* Entry');
+  await assert.rejects(ed.Ed.callInteractively(ed.L.intern('wiki-follow')), /Cannot find Markdown note ID "nowhere"/);
+  from.pt = from.text.indexOf('entry-id');
+  await ed.keys('C-c C-o');
+  assert.equal(ed.E.current.name, 'held.md'); assert.equal(lineAt(), '## Entry {#entry-id}');
   const count = () => messages().split(unavailable).length, before = count();
   await ed.keys('SPC n r b');
   for (let i = 0; i < 200 && count() === before; i++) await new Promise(r => setTimeout(r, 5));
   assert.equal(count(), before + 1, 'a note at point, and still no Brain transport');
+  ed.Ed.setWindowBuffer(from);
+  from.pt = from.text.indexOf('held.md');
+  await ed.keys('RET');
+  assert.equal(ed.E.current.name, 'held.md'); assert.equal(lineAt(), '## File Destination');
   const d = new Date(), day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const daily = `daily/${day}.md`;
   await ed.keys('SPC n r d t');
-  for (let i = 0; i < 200 && ed.E.current.name === 'held.org'; i++) await new Promise(r => setTimeout(r, 5));
-  assert.match(ed.Ed.Store.get(`daily/${day}.org`), new RegExp(`^:PROPERTIES:\\n:ID: [0-9a-f-]{36}\\n:END:\\n#\\+title: ${day}\\n\\* \\d\\d:\\d\\d \\n$`));
-  assert.match(lineAt(), /^\* \d\d:\d\d $/);
+  for (let i = 0; i < 200 && ed.E.current.name === 'held.md'; i++) await new Promise(r => setTimeout(r, 5));
+  const dailyText = ed.Ed.Store.get(daily);
+  assert.match(dailyText, new RegExp(`^---\\nid: [0-9a-f-]{36}\\ntitle: "${day}"\\ncreated: "[^"\\n]+"\\ntags: \\[\\]\\n---\\n\\n## \\d\\d:\\d\\d\\n\\n$`));
+  assert.equal(ed.E.current.name, daily); assert.equal(ed.point(), dailyText.length - 1);
   const n = count();
   await ed.keys('SPC m a a');
   for (let i = 0; i < 200 && count() === n; i++) await new Promise(r => setTimeout(r, 5));
   assert.equal(count(), n + 1); assert.equal(ed.Ed.getBuffer('*Agenda*'), null);
   await ed.keys('SPC o');
   assert.equal(ed.Ed.getBuffer('*Task*'), null); assert.equal(count(), n + 2);
-  for (const c of ['org-agenda', 'org-capture', 'org-todo-list', 'org-capture-finalize']) assert.ok(!ed.L.isCommand(ed.L.intern(c)), `${c} is gone`);
 });
 
 test('index.html fetches the shipped Scheme from scm/ and carries none of its own', async () => {
@@ -1013,7 +1028,7 @@ test('index.html fetches the shipped Scheme from scm/ and carries none of its ow
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.ok(!html.includes('text/x-scheme'));
   const page = JSON.parse(/const SCM = (\[[^\]]*\])/.exec(html)![1].replace(/'/g, '"'));
-  for (const name of ['emacs', 'evil', 'org', 'ai', 'init', 'notes-syntax', 'address', 'markdown', 'babel', 'brain', 'pi', 'prog', 'next-error', 'lsp', 'lispy']) assert.ok(page.includes(name), name);
+  for (const name of ['emacs', 'evil', 'ai', 'init', 'notes-syntax', 'address', 'markdown', 'babel', 'brain', 'pi', 'prog', 'next-error', 'lsp', 'lispy']) assert.ok(page.includes(name), name);
   for (const name of page) assert.ok(existsSync(new URL(`../scm/${name}.scm`, import.meta.url)), name + '.scm');
 });
 

@@ -1,8 +1,8 @@
 ;;; babel.scm --- the block engine of notes (hypernotes H1, docs/HYPERNOTES.md; spec R10.8, R14.15)  -*- scheme -*-
 ;;
-;; One engine for both syntaxes of a note: Org's #+begin_src LANG :k v with #+name: and #+RESULTS:, and
-;; markdown's ```LANG {#id k=v} with ```result {of=id}. src/babel-core.ts supplies the reader and result
-;; writer; this file holds the executors, note environments, commands and keys.
+;; Markdown source fences carry info-string attributes (```scheme name=example in=data). Results use
+;; ```result {of=example} fences. src/babel-core.ts supplies the reader and writer; this file holds the
+;; executors, note environments, commands and keys.
 ;;
 ;; A block runs only on an explicit command or Scheme call, never on open, save or export (R14.15).
 ;; Attached frames keep sending commands to edwind, where shell blocks run in a card-less hub PTY.
@@ -20,28 +20,31 @@
   (let ((p (assq key alist))) (and p (cdr p))))
 
 (define (babel-block-attr blk name)
-  "The header argument NAME (a string) of BLK: a string, #t for a bare flag, or #f."
+  "The info-string attribute NAME (a string) of BLK: a string, #t for a bare flag, or #f."
   (let ((p (assoc name (babel--get blk 'attrs)))) (and p (cdr p))))
 
 (define (babel--attr-words blk name)
-  "The words of BLK's header argument NAME (results=value, :results output silent)."
+  "The words of BLK's attribute NAME, for example results=\"output silent\"."
   (let ((v (babel-block-attr blk name)))
     (if (string? v) (filter (lambda (w) (not (string-null? w))) (string-split v #\space)) '())))
-
-(define (babel-syntax)
-  "The block syntax of the current buffer: org for Org files and org-mode, else markdown."
-  (let ((f (buffer-file-name)))
-    (if (or (derived-mode-p 'org-mode) (and f (string-suffix? ".org" f))) 'org 'markdown)))
 
 (define (babel--check)
   (unless (or (bound? '%babel-localize) (and (bound? '%image-server?) (%image-server?)))
     (user-error "Blocks run in edwind; this Edwin has no server. Use standalone desktop Edwin, or start edwind with edwin --daemon and attach with edwinclient.")))
 
-(define (babel-blocks)
-  "The blocks of the current buffer, in order, as alists: kind (src, data or table), lang, id, begin, end,
-line, body, code (the body with noweb references expanded when the block asks for it), attrs, vars, result."
+(define (babel--check-document)
   (babel--check)
-  (%babel-blocks (buffer-string) (babel-syntax)))
+  (unless (derived-mode-p 'markdown-mode)
+    (user-error "Babel runs in Markdown buffers")))
+
+(define (babel--document)
+  (babel--check-document)
+  (%babel-document (buffer-string)))
+
+(define (babel-blocks)
+  "The fenced blocks of the current Markdown buffer, as alists: kind (src or data), lang, id, begin, end,
+line, body, code (the body with noweb references expanded when the block asks for it), attrs, vars, result."
+  (cdr (babel--document)))
 
 (define (babel--find blocks id)
   "The block of BLOCKS named ID, or #f."
@@ -54,9 +57,12 @@ line, body, code (the body with noweb references expanded when the block asks fo
   (and x (<= (babel--get x 'begin) pos) (< pos (babel--get x 'end))))
 
 (define (babel-block-at-point)
-  "The block at point: point is on its lines (the #+name: line included) or in its result. #f when none."
+  "The block whose source or result fence contains point, or #f."
+  (babel--block-at-point (babel-blocks)))
+
+(define (babel--block-at-point blocks)
   (let ((p (point)))
-    (let loop ((bs (babel-blocks)))
+    (let loop ((bs blocks))
       (cond ((null? bs) #f)
             ((or (babel--within? (car bs) p) (babel--within? (babel--get (car bs) 'result) p)) (car bs))
             (else (loop (cdr bs)))))))
@@ -80,14 +86,16 @@ line, body, code (the body with noweb references expanded when the block asks fo
 
 ;;;; Note environments
 
-;; Environment name -> environment. A note's blocks share one environment: env= (markdown, also env: in the
-;; front matter) or :session (Org) names it, else the note's file name.
+;; Environment name -> environment. env= on a fence overrides the document's front matter env:;
+;; otherwise, blocks share an environment named by the file or buffer.
 (define babel-environments (make-equal-hash-table))
 
 (define (babel-environment-name blk)
   "The name of the environment BLK runs in."
-  (let ((e (babel-block-attr blk "env")))
-    (if (and (string? e) (not (string=? e "none"))) e (or (buffer-file-name) (buffer-name)))))
+  (babel--environment-name (babel-block-attr blk "env")))
+
+(define (babel--environment-name e)
+  (if (and (string? e) (not (string=? e "none"))) e (or (buffer-file-name) (buffer-name))))
 
 (define (babel-environment name)
   "The note environment NAME, made on first use as a child of the global environment."
@@ -100,7 +108,7 @@ line, body, code (the body with noweb references expanded when the block asks fo
   "Drop the note environment NAME; the next block that runs in it starts from an empty one."
   (hash-table-delete! babel-environments name))
 
-;;;; Values: in= and :var
+;;;; Values: in=
 
 (define (babel--literal ref)
   "REF as a literal value when it is one (a number, a \"string\", a 'datum), else #f wrapped in a list."
@@ -114,20 +122,18 @@ line, body, code (the body with noweb references expanded when the block asks fo
   (and (member "output" (babel--attr-words blk "results")) #t))
 
 (define (babel-block-value blk)
-  "The value BLK gives a block that names it in in= or :var: its data, its table, or its stored result."
-  (let ((kind (babel--get blk 'kind)) (lang (babel--get blk 'lang)))
-    (cond ((eq? kind 'data) (%babel-data (string->symbol lang) (babel--get blk 'body)))
-          ((eq? kind 'table) (%babel-data 'table (babel--get blk 'body)))
-          (else
-           (let ((r (babel--get blk 'result)))
-             (cond ((not r) (user-error "~a has no result yet: run it first" (babel--name blk)))
-                   ((babel--get r 'error) (user-error "~a failed when it last ran" (babel--name blk)))
-                   ((eq? (babel--get r 'form) 'table) (%babel-data 'table (babel--get r 'text)))
-                   ((and (string=? lang "scheme") (not (babel--results-output? blk))) (%babel-data 'result (babel--get r 'text)))
-                   (else (%babel-data 'text (babel--get r 'text)))))))))
+  "The value BLK gives a block that names it in in=: its data or its stored result."
+  (let ((lang (babel--get blk 'lang)))
+    (if (eq? (babel--get blk 'kind) 'data)
+        (%babel-data (string->symbol lang) (babel--get blk 'body))
+        (let ((r (babel--get blk 'result)))
+          (cond ((not r) (user-error "~a has no result yet: run it first" (babel--name blk)))
+                ((babel--get r 'error) (user-error "~a failed when it last ran" (babel--name blk)))
+                ((and (string=? lang "scheme") (not (babel--results-output? blk))) (%babel-data 'result (babel--get r 'text)))
+                (else (%babel-data 'text (babel--get r 'text))))))))
 
 (define (babel--bindings blk blocks)
-  "BLK's in= or :var bindings as (name . value)."
+  "BLK's in= bindings as (name . value)."
   (map (lambda (v)
          (let ((lit (babel--literal (cdr v))))
            (cons (car v)
@@ -185,7 +191,7 @@ results=output."
         (else (user-error "~a is relative, and this buffer visits no file" p))))
 
 (define (babel-block-directory blk)
-  "The directory a shell block runs in: its dir= (:dir) relative to the note, else the note's directory."
+  "The directory a shell block runs in: its dir= relative to the note, else the note's directory."
   (let ((d (babel-block-attr blk "dir")))
     (if (bound? '%babel-local-directory)
         (%babel-local-directory (and (string? d) d))
@@ -229,15 +235,11 @@ as a result; a status other than 0 makes it a failed result."
   (let loop ((n (string-length s)))
     (if (and (> n 0) (memv (string-ref s (- n 1)) '(#\newline #\return))) (loop (- n 1)) (substring s 0 n))))
 
-(define (babel--rows? v)
-  (and (list? v) (pair? v) (every (lambda (r) (and (list? r) (every (lambda (c) (not (pair? c))) r))) v)))
-
 (define (babel--payload outcome)
-  "What OUTCOME of an executor stores: a string, rows (an Org table) or #f for nothing."
+  "What OUTCOME of an executor stores: a string or #f for nothing."
   (let ((tag (car outcome)) (v (cdr outcome)))
     (cond ((eq? tag 'value)
            (cond ((eq? v (if #f #f)) #f)
-                 ((and (eq? (babel-syntax) 'org) (babel--rows? v)) v)
                  (else (call-with-output-string (lambda (p) (write v p))))))
           (else (let ((s (babel--chomp v))) (if (and (string-null? s) (not (eq? tag 'error))) #f s))))))
 
@@ -256,18 +258,19 @@ as a result; a status other than 0 makes it a failed result."
     (cond ((not payload)
            (when r (babel--remove-result blk)))
           (r (babel--replace (babel--get r 'begin) (babel--get r 'end)
-                             (%babel-result-text (babel-syntax) (babel--get blk 'id) payload error?)))
+                             (%babel-result-text (babel--get blk 'id) payload error?)))
           (else
            (save-excursion
              (goto-char end)
              (insert (if (and (> end 1) (not (eqv? (char-before) #\newline))) "\n\n" "\n")
-                     (%babel-result-text (babel-syntax) (babel--get blk 'id) payload error?)
+                     (%babel-result-text (babel--get blk 'id) payload error?)
                      (if (or (>= (point) (point-max)) (eqv? (char-after) #\newline)) "" "\n")))))))
 
 (define (babel--remove-result blk)
   (let ((r (babel--get blk 'result)) (end (babel--get blk 'end)))
     (when r
-      (let ((beg (if (string-null? (string-trim (buffer-substring end (babel--get r 'begin)))) end (babel--get r 'begin))))
+      (let* ((start (babel--get r 'begin))
+             (beg (if (and (<= end start) (string-null? (string-trim (buffer-substring end start)))) end start)))
         (delete-region beg (babel--get r 'end))))))
 
 ;;;; Running
@@ -283,7 +286,7 @@ when it ran without a condition, #f when its result is a failure."
   (babel--execute-block blk #t))
 
 (define (babel--execute-block blk ask?)
-  (babel--check)
+  (babel--check-document)
   (let ((exec (babel--executor blk)))
     (unless (eq? (babel--get blk 'kind) 'src)
       (user-error "~a is data: nothing runs it" (babel--name blk)))
@@ -314,8 +317,7 @@ when it ran without a condition, #f when its result is a failure."
                          (unless now (user-error "~a was removed while it ran" (babel--name blk)))
                          (babel--store now payload error?)))
                      (message (if error? "~a failed: ~a" "~a: ~a") (babel--name blk)
-                              (let ((s (if (string? payload) payload (if payload "a table" "no result"))))
-                                (car (string-split s #\newline))))
+                              (if payload (car (string-split payload #\newline)) "no result"))
                      (not error?)))
                  (lambda () (set-marker marker #f))))))))
 
@@ -360,9 +362,9 @@ the first that fails (C-c C-v b)."
 (define-command (babel-reset-environment)
   "Forget the note environment of the block at point (or of the note), so its next run starts empty (C-c C-v r)."
   (interactive) (:where 'server)
-  (babel--check)
-  (let* ((blk (babel-block-at-point))
-         (name (if blk (babel-environment-name blk) (or (buffer-file-name) (buffer-name)))))
+  (let* ((doc (babel--document))
+         (blk (babel--block-at-point (cdr doc)))
+         (name (if blk (babel-environment-name blk) (babel--environment-name (car doc)))))
     (babel-forget-environment name)
     (message "Environment ~a is empty now" name)
     name))
@@ -374,18 +376,18 @@ the first that fails (C-c C-v b)."
     (if (and j (> j 1)) (substring f 0 (- j 1)) f)))
 
 (define-command (babel-tangle)
-  "Write the blocks that have tangle= (:tangle) to files relative to the note (C-c C-v t). Return their paths."
+  "Write the blocks that have tangle= to files relative to the Markdown note (C-c C-v t). Return their paths."
   (interactive) (:where 'server)
-  (babel--check)
+  (babel--check-document)
   (let* ((file (or (buffer-file-name) (user-error "This buffer visits no file to tangle relative to")))
          (dir (babel--directory-of file))
-         (ids (%babel-tangle (buffer-string) (babel-syntax) (babel--base-name file) dir file)))
+         (ids (%babel-tangle (buffer-string) (babel--base-name file) dir file)))
     (if ids (message "Tangled ~a" (string-join ids ", ")) (message "Babel tangle cancelled"))
     ids))
 
 (define (babel-run file . id)
-  "Run the note FILE (a local path in standalone Edwin, or a daemon note path in edwind): every block, or
-only the block named ID. The results land in the note as C-c C-c leaves them."
+  "Run the Markdown note FILE (a local path in standalone Edwin, or a daemon note path in edwind): every
+block, or only the block named ID. The results land in the note as C-c C-c leaves them."
   (babel--check)
   (with-current-buffer (%babel-note-buffer file)
     (if (and (pair? id) (car id))
@@ -401,16 +403,20 @@ only the block named ID. The results land in the note as C-c C-c leaves them."
 
 ;;;; Keys
 
-(define-key markdown-mode-map "C-c C-c" 'babel-execute-src-block)
-(for-each (lambda (m)
-            (define-key m "C-c C-v e" 'babel-execute-src-block)
-            (define-key m "C-c C-v b" 'babel-execute-buffer)
-            (define-key m "C-c C-v t" 'babel-tangle)
-            (define-key m "C-c C-v k" 'babel-remove-result)
-            (define-key m "C-c C-v r" 'babel-reset-environment))
-          (list markdown-mode-map org-mode-map))
+(define-command (markdown-ctrl-c-ctrl-c)
+  "Toggle the Markdown checkbox on this line, or run the source block at point (C-c C-c)."
+  (interactive) (:where 'frame)
+  (or (%markdown-toggle-checkbox)
+      (call-interactively 'babel-execute-src-block)))
+
+(define-key markdown-mode-map "C-c C-c" 'markdown-ctrl-c-ctrl-c)
+(define-key markdown-mode-map "C-c C-v e" 'babel-execute-src-block)
+(define-key markdown-mode-map "C-c C-v b" 'babel-execute-buffer)
+(define-key markdown-mode-map "C-c C-v t" 'babel-tangle)
+(define-key markdown-mode-map "C-c C-v k" 'babel-remove-result)
+(define-key markdown-mode-map "C-c C-v r" 'babel-reset-environment)
 (for-each (lambda (c) (put c 'evil-repeat 'abort))
-          '(babel-execute-src-block babel-execute-buffer babel-remove-result babel-reset-environment babel-tangle))
+          '(markdown-ctrl-c-ctrl-c babel-execute-src-block babel-execute-buffer babel-remove-result babel-reset-environment babel-tangle))
 
 (provide 'babel)
 ;;; babel.scm ends here

@@ -33,8 +33,8 @@
   "chosen": "alpha.md"
  },
  {
-  "src": "gamma/delta.org",
-  "srcFile": "gamma/delta.org",
+  "src": "gamma/delta.md",
+  "srcFile": "gamma/delta.md",
   "dst": "Alpha",
   "line": 8,
   "candidates": [
@@ -44,10 +44,10 @@
   "chosen": "alpha.md"
  },
  {
-  "src": "gamma/delta.org#11",
-  "srcFile": "gamma/delta.org",
+  "src": "gamma/delta.md#11",
+  "srcFile": "gamma/delta.md",
   "dst": "Alpha#^links",
-  "line": 16,
+  "line": 15,
   "candidates": [
    "alpha.md",
    "sub/alpha.md"

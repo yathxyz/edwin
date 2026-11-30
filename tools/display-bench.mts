@@ -21,7 +21,7 @@ import { strip } from './strip.mts';
 const root = path.resolve(process.env.EDWIN_ROOT || path.join(import.meta.dirname, '..'));
 const warmup = Number(process.env.WARMUP ?? 20), samples = Number(process.env.SAMPLES ?? 100);
 if (!Number.isSafeInteger(warmup) || warmup < 0 || !Number.isSafeInteger(samples) || samples < 1) throw Error('invalid WARMUP or SAMPLES');
-const scenarios = ['many-type', 'many-motion', 'long-type', 'split-markdown-type', 'folded-org-motion', 'small-type', 'stream-reader-motion'].filter(s => s.includes(process.env.SCENARIO || ''));
+const scenarios = ['many-type', 'many-motion', 'long-type', 'split-markdown-type', 'folded-outline-motion', 'small-type', 'stream-reader-motion'].filter(s => s.includes(process.env.SCENARIO || ''));
 if (!scenarios.length) throw Error('SCENARIO matched nothing');
 const manifest = JSON.parse(readFileSync(path.join(root, 'console/manifest.json'), 'utf8'));
 const server = createServer((req, res) => {
@@ -77,16 +77,16 @@ async function prepare(scenario: string) {
   const { Ed, L } = globalThis as any, E = Ed.E;
   await Ed.whenIdle(); Ed.deleteOtherWindows();
   const b = Ed.getBufferCreate('bench-' + scenario); Ed.setWindowBuffer(b);
-  const md = scenario.includes('markdown'), org = scenario.includes('org'), long = scenario.includes('long');
-  L.evalText(`(${md ? 'markdown' : org ? 'org' : 'fundamental'}-mode) (evil-emacs-state) (set! truncate-lines #t)`);
+  const md = scenario.includes('markdown'), outline = scenario.includes('outline'), long = scenario.includes('long');
+  L.evalText(`(${md ? 'markdown' : outline ? 'markdown' : 'fundamental'}-mode) (evil-emacs-state) (set! truncate-lines #t)`);
   const paragraph = 'Measurements use a stable sentence for each section.\n';
-  const lines = long ? 256 : md ? 16000 : org ? 160 : scenario === 'small-type' ? 24 : scenario === 'stream-reader-motion' ? 10000 : 40000;
-  b.text = Array.from({ length: lines }, (_, i) => org ? `* Section ${i}\n` + paragraph.repeat(128) : md ? `- [ ] TODO ${i} **bold** [[A page]] and \`code\` #tag\n` : `${i} ${long ? 'abc def '.repeat(1536) : paragraph.trimEnd()}\n`).join('');
-  if (org) L.evalText('(org-overview)');
+  const lines = long ? 256 : md ? 16000 : outline ? 160 : scenario === 'small-type' ? 24 : scenario === 'stream-reader-motion' ? 10000 : 40000;
+  b.text = Array.from({ length: lines }, (_, i) => outline ? `# Section ${i}\n` + paragraph.repeat(128) : md ? `- [ ] TODO ${i} **bold** [[A page]] and \`code\` #tag\n` : `${i} ${long ? 'abc def '.repeat(1536) : paragraph.trimEnd()}\n`).join('');
+  if (outline) L.evalText('(markdown-overview)');
   const split = md ? Ed.splitWindow(E.sel, 'below') : null;
   if (split) split.pt = split.start = Ed.lineStartB(b, Math.floor(lines / 4));
-  b.pt = org ? b.folds[Math.floor(lines / 2)].s - 3 : Ed.lineStartB(b, Math.floor(lines / 2)) + (long ? 6000 : 5);
-  E.sel.start = org ? Ed.bol(b.rope, b.pt) : scenario === 'small-type' ? 0 : Ed.lineStartB(b, Math.floor(lines / 2) - 2);
+  b.pt = outline ? b.folds[Math.floor(lines / 2)].s - 3 : Ed.lineStartB(b, Math.floor(lines / 2)) + (long ? 6000 : 5);
+  E.sel.start = outline ? Ed.bol(b.rope, b.pt) : scenario === 'small-type' ? 0 : Ed.lineStartB(b, Math.floor(lines / 2) - 2);
   // Start motion at the bottom so normal next-line keys scroll the viewport.
   E.frame.focus(); Ed.render();
   if (scenario === 'many-motion') { b.pt = Ed.lineStartB(b, E.sel.lastLine) + 5; Ed.render(); }

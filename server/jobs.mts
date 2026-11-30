@@ -111,10 +111,10 @@ export function grep(it: { text?: string; id?: string; from?: number; to?: numbe
   return { hits: Int32Array.from(hits), truncated: n >= ctx.args.max };
 }
 
-/* Jobs the core's browser files define by source (evil-ex.ts subst, org.ts org-parse, ai.ts gptel-grep)
+/* Jobs the core's browser files define by source (evil-ex.ts subst, ai.ts gptel-grep)
    and no file here provides: in edwind they run on the main thread, as when the pool is off. To move
    one to the threads, export a worker implementation and take its name off this list. */
-export const LOCAL_ONLY = ['subst', 'org-parse', 'gptel-grep'];
+export const LOCAL_ONLY = ['subst', 'gptel-grep'];
 
 /* Jobs of other server modules, one line each, added by their owners:
    export * from './notes-job.mts'; */

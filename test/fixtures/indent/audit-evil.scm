@@ -993,7 +993,6 @@ line-local finds.  With ARG, on when it is positive."
   "The comment marker for the current buffer."
   (case (major-mode)
     ((scheme-mode scheme-interaction-mode) ";; ")
-    ((org-mode) "# ")
     (else "# ")))
 
 (evil-define-operator (evil-comment-operator beg end type)

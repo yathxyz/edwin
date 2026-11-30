@@ -94,7 +94,7 @@ test('browser marker taps and double taps fold only structural transcript spans'
   const f = Ed.makeFrame(el, { buffer: b, kind: 'card' }); Ed.render();
   const root = f.el('windows') as FakeElement;
   try {
-    const marker = f.sel.view.querySelector('.oe') as FakeElement;
+    const marker = f.sel.view.querySelector('.fold-ellipsis') as FakeElement;
     assert.ok(marker, 'the fold hit target is the renderer ellipsis, not header syntax');
     doc.hit = marker;
     b.pt = forged;
@@ -106,7 +106,7 @@ test('browser marker taps and double taps fold only structural transcript spans'
     touch(root, 'touchstart', 20, 5, 500); touch(root, 'touchend', 20, 5, 520);
     assert.deepEqual(b.folds, [], 'one tap on an unfolded structural line just moves point');
     touch(root, 'touchstart', 20, 5, 650); touch(root, 'touchend', 20, 5, 670);
-    assert.ok(f.sel.view.querySelector('.oe'));
+    assert.ok(f.sel.view.querySelector('.fold-ellipsis'));
     assert.ok(!f.sel.view.textContent.includes('hidden one'), 'the double tap actually hides the retained body');
     doc.hit = f.sel.view.querySelector(`.ln[data-o="${forged}"]`);
     assert.ok(doc.hit);

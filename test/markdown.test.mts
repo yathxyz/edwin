@@ -1,5 +1,5 @@
 // markdown-mode (spec §10.1 parity table, R10.1-R10.5) in the headless runtime: faces at positions, the
-// ((reference)) overlays, folding, every command of the table, the task keyword table shared with Org,
+// ((reference)) overlays, folding, every command of the table, the task keyword table used by the notes index,
 // journal-today's file name and the font-lock budget (a keystroke in a 10,000-line page re-fontifies in
 // 2 ms, never over the whole buffer). One Edwin per process, so the cases run in order on fresh buffers.
 // Run: node --test test/markdown.test.mts
@@ -34,19 +34,19 @@ const faceOf = (needle: string, off = 0) => { const i = ed.text().indexOf(needle
 const posOf = (needle: string, off = 0) => { const i = ed.text().indexOf(needle); assert.ok(i >= 0, needle); return i + off; };
 const line = () => { const t = ed.text(), p = ed.point(); return t.slice(t.lastIndexOf('\n', p - 1) + 1, t.indexOf('\n', p) < 0 ? t.length : t.indexOf('\n', p)); };
 
-test('markdown.js loads after org.js in both hosts', () => {
+test('the Markdown runtime precedes its outline and notes modules', () => {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const tags = [...html.matchAll(/<script src="src\/([\w-]+)\.js"><\/script>/g)].map(m => m[1]);
-  assert.equal(tags.indexOf('markdown'), tags.indexOf('org') + 1);
-  assert.equal(FILES.indexOf('markdown'), FILES.indexOf('org') + 1);
+  assert.equal(tags.indexOf('markdown-outline'), tags.indexOf('markdown') + 1);
+  assert.equal(FILES.indexOf('markdown-outline'), FILES.indexOf('markdown') + 1);
 });
 
 test('boot: markdown.scm, notes-syntax.scm and address.scm are loaded through require with no error', () => {
   const feats = ev('(features)');
   const names = (globalThis as Globals).L.arr(feats).map((s: Edwin) => s.name);
-  for (const f of ['markdown', 'notes-syntax', 'address', 'org']) assert.ok(names.includes(f), f);
+  for (const f of ['markdown', 'notes-syntax', 'address', 'brain']) assert.ok(names.includes(f), f);
   assert.doesNotMatch(ed.Ed.getBuffer('*Messages*').text, /Error in/);
-  for (const c of ['markdown-mode', 'markdown-outline-enter', 'markdown-demote', 'markdown-promote', 'markdown-todo-cycle', 'markdown-todo-cycle-backward',
+  for (const c of ['markdown-mode', 'markdown-outline-enter', 'markdown-demote', 'markdown-outdent-list', 'markdown-todo-cycle', 'markdown-todo-cycle-backward',
     'wiki-follow', 'wiki-copy-ref', 'wiki-capf', 'journal-today', 'markdown-unlinked-mentions', 'markdown-ret', 'markdown-tab', 'markdown-follow-ref', 'consult-imenu'])
     assert.ok(ed.L.isCommand(ed.L.intern(c)), c);
   assert.equal(ev('(command-where \'markdown-unlinked-mentions)').name, 'server');
@@ -60,8 +60,6 @@ test('R10.1 .md files open in markdown-mode through auto-mode-alist; the mode de
   assert.equal(ed.E.current.mode, 'markdown-mode');
   assert.equal(ev('(derived-mode-p \'text-mode)').name, 'text-mode');
   assert.equal(ed.Ed.MODE_NAMES['markdown-mode'], 'Markdown');
-  await ed.type(':e notes/c.org\n');
-  assert.equal(ed.E.current.mode, 'org-mode');
   await ed.type(':e notes/d.txt\n');
   assert.notEqual(ed.E.current.mode, 'markdown-mode');
 });
@@ -70,7 +68,7 @@ test('R10.1 faces: headings (ATX and Setext), lists, tasks, emphasis, code, link
   await page([
     '---', 'title: A page', 'tags: [x]', '---', '# Heading one', '## Heading two ^h2', '### Three', 'Setext one', '=====', 'Setext two', '---',
     '- plain item', '1. numbered', '- [ ] open box', '- [x] done box', '- TODO write **bold** and *italic* and ~~gone~~ and `code`',
-    '- DONE finished thing', '- NEXT [#A] urgent', '- WAITING on #tag', 'key:: value', '- field:: in item', 'SCHEDULED: <2026-10-11 Sat>',
+    '- DONE finished thing', '- NEXT urgent', '- WAITING on #tag', 'key:: value', '- field:: in item', 'scheduled:: 2026-10-11',
     'See [label](https://example.org/x) and <https://example.org/y> and https://example.org/z', '![alt text](img.png)',
     '> a quote', '| a | b |', '|---|:-:|', '| 1 | 2 |', '***', '```js', '# not a heading', 'code();', '```', 'after the fence',
   ].join('\n') + '\n');
@@ -99,16 +97,14 @@ test('R10.1 faces: headings (ATX and Setext), lists, tasks, emphasis, code, link
   assert.equal(faceOf('code`'), 'markdown-code');
   assert.equal(faceOf('DONE finished'), 'markdown-task-done');
   assert.equal(faceOf('finished thing'), 'markdown-task-done-text');
-  assert.equal(faceOf('NEXT [#A]'), 'markdown-task-next');
-  assert.equal(faceOf('[#A]'), 'markdown-priority');
+  assert.equal(faceOf('NEXT urgent'), 'markdown-task-next');
   assert.equal(faceOf('WAITING on'), 'markdown-task-waiting');
   assert.equal(faceOf('#tag'), 'markdown-tag');
   assert.equal(faceOf('key:: value'), 'markdown-field-key');
   assert.equal(faceOf(':: value'), 'markdown-markup');
   assert.equal(faceOf('value'), null);
   assert.equal(faceOf('field:: in item'), 'markdown-field-key');
-  assert.equal(faceOf('SCHEDULED:'), 'markdown-planning');
-  assert.equal(faceOf('<2026-10-11 Sat>'), 'markdown-date');
+  assert.equal(faceOf('scheduled::'), 'markdown-field-key');
   assert.equal(faceOf('label](https'), 'markdown-link');
   assert.equal(faceOf('https://example.org/x'), 'markdown-url');
   assert.equal(faceOf('<https://example.org/y>'), 'markdown-url');
@@ -124,7 +120,7 @@ test('R10.1 faces: headings (ATX and Setext), lists, tasks, emphasis, code, link
   assert.equal(faceOf('after the fence'), null);
   const faces = (globalThis as Globals).L.arr(ev('(markdown-faces)')).map((s: Edwin) => s.name);
   for (const f of ['markdown-heading-1', 'markdown-heading-6', 'markdown-bold', 'markdown-italic', 'markdown-code', 'markdown-link', 'markdown-wiki-link', 'markdown-block-ref',
-    'markdown-task-todo', 'markdown-task-done', 'markdown-field-key', 'markdown-priority', 'markdown-anchor']) assert.ok(faces.includes(f), f);
+    'markdown-task-todo', 'markdown-task-done', 'markdown-field-key', 'markdown-anchor']) assert.ok(faces.includes(f), f);
   assert.ok(faces.every((f: string) => f.startsWith('markdown-')));
 });
 
@@ -386,30 +382,30 @@ test('markdown-todo-cycle: C-c C-t and S-<right>/S-<left> step TODO, NEXT, WAITI
   assert.equal(ev('todo-hook-ran'), 1);
 });
 
-test('R10.3 folding by heading: TAB on a heading folds, S-TAB cycles the buffer, zc zo za fold (the Org overlay code)', async () => {
+test('R10.3 folding by heading: TAB on a heading folds, S-TAB cycles the buffer, zc zo za fold', async () => {
   await page('# One\n\nbody one\n\n## Two\n\nbody two\n\n# Three\n\nbody three\n');
   const b = ed.E.current;
   await ed.keys('TAB');
   assert.equal(ed.Ed.getBufferFolds(b).length, 1, 'folded');
-  assert.equal(ev(`(org-fold-hidden-p ${posOf('body one') + 1})`), true);
-  assert.equal(ev(`(org-fold-hidden-p ${posOf('body three') + 1})`), false);
+  assert.equal(ev(`(fold-hidden-p ${posOf('body one') + 1})`), true);
+  assert.equal(ev(`(fold-hidden-p ${posOf('body three') + 1})`), false);
   await ed.keys('TAB');   // children
-  assert.equal(ev(`(org-fold-hidden-p ${posOf('body one') + 1})`), false);
-  assert.equal(ev(`(org-fold-hidden-p ${posOf('body two') + 1})`), true);
+  assert.equal(ev(`(fold-hidden-p ${posOf('body one') + 1})`), false);
+  assert.equal(ev(`(fold-hidden-p ${posOf('body two') + 1})`), true);
   await ed.keys('TAB');   // subtree
   assert.deepEqual(ed.Ed.getBufferFolds(b), []);
   await ed.keys('S-TAB'); // overview
   assert.equal(ed.Ed.getBufferFolds(b).length, 2);
-  assert.equal(ev(`(org-fold-hidden-p ${posOf('body three') + 1})`), true);
+  assert.equal(ev(`(fold-hidden-p ${posOf('body three') + 1})`), true);
   await ed.keys('S-TAB'); // contents
-  assert.equal(ev(`(org-fold-hidden-p ${posOf('## Two') + 1})`), false);
-  assert.equal(ev(`(org-fold-hidden-p ${posOf('body two') + 1})`), true);
+  assert.equal(ev(`(fold-hidden-p ${posOf('## Two') + 1})`), false);
+  assert.equal(ev(`(fold-hidden-p ${posOf('body two') + 1})`), true);
   await ed.keys('S-TAB'); // show all
   assert.deepEqual(ed.Ed.getBufferFolds(b), []);
-  await ed.type('zc'); assert.equal(ev(`(org-fold-hidden-p ${posOf('body one') + 1})`), true);
-  await ed.type('zo'); assert.equal(ev(`(org-fold-hidden-p ${posOf('body one') + 1})`), false);
-  await ed.type('za'); assert.equal(ev(`(org-fold-hidden-p ${posOf('body one') + 1})`), true);
-  await ed.type('za'); assert.equal(ev(`(org-fold-hidden-p ${posOf('body one') + 1})`), false);
+  await ed.type('zc'); assert.equal(ev(`(fold-hidden-p ${posOf('body one') + 1})`), true);
+  await ed.type('zo'); assert.equal(ev(`(fold-hidden-p ${posOf('body one') + 1})`), false);
+  await ed.type('za'); assert.equal(ev(`(fold-hidden-p ${posOf('body one') + 1})`), true);
+  await ed.type('za'); assert.equal(ev(`(fold-hidden-p ${posOf('body one') + 1})`), false);
   // Folded lines are skipped by the lexer: the shown segment has no classes for hidden text.
   await ed.type('zc');
   const faces = MK.facesOf(b, 0, b.rope.length);
@@ -482,27 +478,25 @@ for (const key of ['zo', 'zO']) test(`Markdown ${key} opens a native subtree ove
   assert.deepEqual(ed.Ed.getBufferFolds(b), key === 'zo' ? [{ s: posOf('\ninside'), e: end }] : []);
 });
 
-for (const key of ['zo', 'zO']) test(`Org ${key} opens the current native heading inside an open owner target`, async () => {
-  const b = await page('* P\nhandle\n** C\nshort\nrest\n*** G\ninner\n* Q\n');
-  ev('(org-mode)');
-  const owner = { s: posOf('\n** C'), e: posOf('\nrest') }, end = posOf('\n* Q');
+for (const key of ['zo', 'zO']) test(`Markdown ${key} opens the current native heading inside an open owner target`, async () => {
+  const b = await page('# P\nhandle\n## C\nshort\nrest\n### G\ninner\n# Q\n');
+  const owner = { s: posOf('\n## C'), e: posOf('\nrest') }, end = posOf('\n# Q');
   ed.Ed.setBufferFolds(b, [owner]);
   b.pt = posOf('rest');
   await ed.type('zc');
-  assert.equal(b.pt, posOf('** C'));
+  assert.equal(b.pt, posOf('## C'));
   assert.deepEqual(ed.Ed.getBufferFolds(b), [{ s: posOf('\nshort'), e: end }]);
   await ed.type(key);
   assert.deepEqual(ed.Ed.getBufferFolds(b), key === 'zo' ? [{ s: posOf('\ninner'), e: end }] : []);
 });
 
-test('Org zo opens a native child with the same bounds as an owner target one level at a time', async () => {
-  const b = await page('* P\npreface\n** C\nshort\n*** G\ninner\n* Q\n');
-  ev('(org-mode)');
-  const child = { s: posOf('\nshort'), e: posOf('\n* Q') };
+test('Markdown zo opens a native child with the same bounds as an owner target one level at a time', async () => {
+  const b = await page('# P\npreface\n## C\nshort\n### G\ninner\n# Q\n');
+  const child = { s: posOf('\nshort'), e: posOf('\n# Q') };
   ed.Ed.setBufferFolds(b, [child]);
   await ed.type('zczo'); // Opening P creates a native fold for C, superseding the owner fold.
   assert.deepEqual(ed.Ed.getBufferFolds(b), [child]);
-  b.pt = posOf('** C');
+  b.pt = posOf('## C');
   await ed.type('zo');
   assert.deepEqual(ed.Ed.getBufferFolds(b), [{ s: posOf('\ninner'), e: child.e }]);
 });
@@ -552,36 +546,26 @@ test('R10.4 motions: ]] and [[ move by heading, gj and gk by visual line', async
   await ed.type('gk'); assert.equal(line(), 'line a');
 });
 
-test('R10.2 one task keyword table: notes-syntax.scm feeds both Org and markdown-mode, and a change reaches both', async () => {
+test('R10.2 one task keyword table: notes-syntax.scm drives Markdown highlighting', async () => {
   assert.deepEqual((globalThis as Globals).L.arr(ev('notes-task-keywords')), ['TODO', 'NEXT', 'WAITING', 'HOLD', 'SOMEDAY', 'DONE', 'CANCELLED', 'DOING', 'NOW', 'LATER']);
   assert.deepEqual((globalThis as Globals).L.arr(ev('notes-done-keywords')), ['DONE', 'CANCELLED']);
-  assert.deepEqual((globalThis as Globals).L.arr((globalThis as Globals).L.arr(ev('org-todo-keywords'))[0]).map((x: Edwin) => x.name || x),
-    ['sequence', 'TODO(t)', 'NEXT(n)', 'WAITING(w@/!)', 'HOLD(h@/!)', 'SOMEDAY(s)', '|', 'DONE(d!)', 'CANCELLED(c@/!)']);
   assert.equal(ev('(notes-task-keyword-base "DOING")'), 'NEXT');
   const saved = ev('notes-task-keyword-table');
   try {
-    ev('(notes-set-task-keywords! \'(("TODO" "t" #f #f) ("BLOCKED" "b" #f #f) ("DONE" "d" #t #f) ("SHIPPED" "s" #t #f) ("NOW" #f #f "TODO")))');
+    ev('(notes-set-task-keywords! \'(("TODO" #f #f) ("BLOCKED" #f #f) ("DONE" #t #f) ("SHIPPED" #t #f) ("NOW" #f "TODO")))');
     assert.deepEqual((globalThis as Globals).L.arr(ev('notes-task-keywords')), ['TODO', 'BLOCKED', 'DONE', 'SHIPPED', 'NOW']);
     assert.deepEqual((globalThis as Globals).L.arr(ev('notes-done-keywords')), ['DONE', 'SHIPPED']);
-    assert.deepEqual((globalThis as Globals).L.arr((globalThis as Globals).L.arr(ev('org-todo-keywords'))[0]).map((x: Edwin) => x.name || x), ['sequence', 'TODO(t)', 'BLOCKED(b)', '|', 'DONE(d)', 'SHIPPED(s)']);
     // Markdown reads the new set at once.
     await page('- BLOCKED by x\n- SHIPPED done\n- WAITING gone\n');
     assert.equal(faceOf('BLOCKED'), 'markdown-task-other');
     assert.equal(faceOf('SHIPPED'), 'markdown-task-other-done');
     assert.equal(faceOf('done'), 'markdown-task-done-text');
     assert.equal(faceOf('WAITING'), null);
-    // Org cycles through the new set in an .org buffer.
-    await ed.type(':e kw.org\n');
-    ev('(insert "* TODO task\\n") (goto-char 1)');
-    ev('(org-todo)'); assert.match(ed.text(), /^\* BLOCKED task/);
-    ev('(org-todo)'); assert.match(ed.text(), /^\* DONE task/);
-    ev('(org-todo)'); assert.match(ed.text(), /^\* SHIPPED task/);
   } finally {
     (globalThis as Globals).L.set('saved-task-table', saved);
     ev('(notes-set-task-keywords! saved-task-table)');
   }
   assert.deepEqual((globalThis as Globals).L.arr(ev('notes-task-keywords')), ['TODO', 'NEXT', 'WAITING', 'HOLD', 'SOMEDAY', 'DONE', 'CANCELLED', 'DOING', 'NOW', 'LATER']);
-  assert.ok((globalThis as Globals).L.arr((globalThis as Globals).L.arr(ev('org-todo-keywords'))[0]).includes('WAITING(w@/!)'));
   const g = Object.fromEntries((globalThis as Globals).L.arr(ev('(notes-grammar)')).map((p: Edwin) => [p.car.name, p.cdr]));
   assert.deepEqual((globalThis as Globals).L.arr(g['task-keywords']), ['TODO', 'NEXT', 'WAITING', 'HOLD', 'SOMEDAY', 'DONE', 'CANCELLED', 'DOING', 'NOW', 'LATER']);
   assert.equal(g['task-keyword-table'], undefined);   // the grammar keeps the index's keys; the table is notes-task-keyword-table
@@ -650,7 +634,7 @@ test('wiki-capf: a host adds names through the linkNames hook (the board\'s card
   } finally { H.linkNames = null; }
 });
 
-test('journal-today opens notes-directory/journal/YYYY-MM-DD.md, or .org when journal-format is org', async () => {
+test('journal-today opens notes-directory/journal/YYYY-MM-DD.md', async () => {
   const today = ev('(journal-day-string)');
   assert.match(today, /^\d{4}-\d{2}-\d{2}$/);
   const d = new Date(); assert.equal(today, `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`);
@@ -660,11 +644,7 @@ test('journal-today opens notes-directory/journal/YYYY-MM-DD.md, or .org when jo
   assert.equal(ev('(journal-file-name "2026-10-14")'), '/home/u/roam/journal/2026-10-14.md');
   ev('(set! notes-directory "/home/u/roam/")');
   assert.equal(ev('(journal-file-name "2026-10-14")'), '/home/u/roam/journal/2026-10-14.md');
-  ev('(set! journal-format \'org)');
-  assert.equal(ev('(journal-file-name "2026-10-14")'), '/home/u/roam/journal/2026-10-14.org');
-  ev('(set! journal-format "org")');
-  assert.equal(ev('(journal-file-name "2026-10-14")'), '/home/u/roam/journal/2026-10-14.org');
-  ev('(set! journal-format "md") (set! notes-directory "")');
+  ev('(set! notes-directory "")');
   await ed.keys('C-c C-j');
   assert.equal(ed.E.current.file, `journal/${today}.md`);
   assert.equal(ed.E.current.mode, 'markdown-mode');
@@ -688,52 +668,27 @@ test('markdown-unlinked-mentions runs on the server (:where server); in a frame 
   assert.throws(() => ev('(markdown-unlinked-mentions)'), /requires edwind's notes index.*edwin --daemon/);
 });
 
-test('Org: a native fold skips the hidden block opener after an edit at its end', async () => {
-  await ed.type(':e native-fold-edit.org\n');
-  ev('(insert "* H\\n#+begin_src\\nhidden\\n* Next\\n") (goto-char 1)');
-  const b = ed.E.current, native = { s: posOf('\n#+begin_src'), e: posOf('\n* Next') };
+test('an insertion at a closed subtree boundary stays visible and has Markdown faces', async () => {
+  const b = await page('# H\n```text\nhidden\n```\n# Next\n');
+  const fold = { s: posOf('\n```text'), e: posOf('\n# Next') };
   await ed.type('zc');
-  assert.deepEqual(ed.Ed.getBufferFolds(b), [native]);
-  ed.Ed.replaceText(b, native.e, native.e, '\n:PROPERTIES:\n#+end_src');
-  assert.deepEqual(ed.Ed.getBufferFolds(b), [native], 'the inserted lines are outside the native fold');
-  const rows = ed.Ed.renderBuffer(b, { from: 0, active: false, runs: true });
-  assert.deepEqual(rows.find((r: Edwin) => r.text === ':PROPERTIES:').runs.map((r: Edwin) => r.cls), ['odr']);
+  assert.deepEqual(ed.Ed.getBufferFolds(b), [fold]);
+  ed.Ed.replaceText(b, fold.e, fold.e, '\n**visible**');
+  assert.deepEqual(ed.Ed.getBufferFolds(b), [fold]);
+  assert.equal(faceOf('visible'), 'markdown-bold');
 });
 
-test('Org: mixed folds skip native delimiters but carry owner delimiters', async () => {
-  await ed.type(':e mixed-fold-delimiters.org\n');
-  ev('(insert "* H\\n#+begin_src\\nhidden\\n\\n  \\n* Next\\n#+begin_quote\\nquoted\\n#+end_quote\\n") (goto-char 1)');
-  const b = ed.E.current, native = { s: posOf('\n#+begin_src'), e: posOf('\n  ') };
-  const owner = { s: posOf('\n#+begin_quote'), e: posOf('\nquoted') };
+test('native and owner folds leave visible Markdown fence context unchanged', async () => {
+  const b = await page('# H\n```text\nhidden\n```\n\n\n# Next\n~~~text\nshown code\n~~~\n');
+  const owner = { s: posOf('\n~~~text'), e: posOf('\nshown code') };
   ed.Ed.setBufferFolds(b, [owner]);
   await ed.type('zc');
-  assert.deepEqual(ed.Ed.getBufferFolds(b), [native, owner]);
-  const lx = ed.Ed.hooks.lexSeg(b, 0, b.rope.length, ed.text()), face = (at: number) => lx.names[lx.cls[at]];
-  assert.equal(face(posOf('  \n* Next')), '', 'the visible separator line is not source code');
-  assert.equal(face(posOf('quoted')), 'oqb', 'the visible quote body inherits the owner-hidden opener');
+  assert.equal(ed.Ed.getBufferFolds(b).length, 2);
+  const rows = ed.Ed.renderBuffer(b, { from: 0, runs: true });
+  assert.deepEqual(rows.find((row: Edwin) => row.text === 'shown code').runs.map((run: Edwin) => run.cls), ['markdown-code-block']);
+  assert.ok(rows.find((row: Edwin) => row.text === '# Next').runs.some((run: Edwin) => run.cls === 'markdown-heading-1'));
 });
 
-for (const [mode, heading, opener, closer, next] of [
-  ['Markdown', '# H', '```', '```', '# Next'],
-  ['Org', '* H', '#+begin_src', '#+end_src', '* Next'],
-]) test(`${mode}: the Org lexer carries block state across a folded opener`, async () => {
-  const text = [heading, opener, 'code', closer, next, ''].join('\n');
-  if (mode === 'Markdown') await page(text);
-  else { await ed.type(':e folded-opener.org\n'); ev(`(insert ${JSON.stringify(text)})`); }
-  const b = ed.E.current, body = posOf('code'), close = text.indexOf(closer, body);
-  ed.Ed.setBufferFolds(b, [{ s: heading.length, e: body - 1 }]); // Hide only the opening delimiter.
-  // Call Org's installed lexer directly: markdown.ts subsequently installs its own fence-indexed lexer.
-  const classes = (from: number) => {
-    const lx = (globalThis as Globals & { Org: Edwin }).Org.lexSeg(b, from, text.length, text.slice(from));
-    return Array.from(lx.cls as Uint8Array, c => lx.names[c]);
-  };
-  const inside = classes(body), whole = classes(0);
-  assert.equal(inside[0], 'osb', 'shown body is code');
-  assert.equal(inside[close - body], 'obd', 'shown delimiter closes the block');
-  assert.equal(inside[posOf('Next') - body], 'ol1', 'the following heading is outside the block');
-  assert.equal(whole[heading.length + 1], '', 'folded delimiter is not painted');
-  assert.deepEqual(whole.slice(body), inside, 'scrolling past the fold must not change visible classes');
-});
 
 test('the shipped Markdown renderer keeps visible faces across a folded opener', async () => {
   const b = await page('# H\n```\ncode\n```\n# Next\n');
@@ -834,20 +789,72 @@ test('R10.5 font-lock is incremental: a keystroke in a 10,000-line page re-fonti
 const Ed_bol = (b: Edwin, p: number) => (globalThis as Globals).Ed.bol(b.rope, p), Ed_eol = (b: Edwin, p: number) => (globalThis as Globals).Ed.eol(b.rope, p);
 const stats = () => Object.fromEntries((globalThis as Globals).L.arr(ev('(markdown-stats)')).map((p: Edwin) => [p.car.name, p.cdr]));
 
-test('C-c C-c on a Markdown or Org block explains how to run it on a host without Babel', async () => {
+test('C-c C-c on a Markdown block explains how to run it on a host without Babel', async () => {
   const b = await page('```scheme {#n}\n(+ 1 2)\n```\n');
   ev('(goto-char 15)');
   await ed.keys('C-c C-c');
   assert.match(ed.E.echo, /Use standalone desktop Edwin, or start edwind with edwin --daemon/);
   assert.equal(b.text, '```scheme {#n}\n(+ 1 2)\n```\n', 'nothing ran');
-  await ed.type(':e babel.org\n');
-  ev('(insert "* H\\n#+name: n\\n#+begin_src scheme\\n(+ 1 2)\\n#+end_src\\n\\n- [ ] item\\n")');
-  for (const p of ['#+name', '(+ 1', '#+end_src']) {
-    ev(`(goto-char ${ed.text().indexOf(p) + 2})`); ed.E.echo = '';
+  const text = '# H\n```scheme name=n\n(+ 1 2)\n```\n\n- [ ] item\n';
+  await page(text);
+  for (const p of [text.indexOf('```scheme'), text.indexOf('(+ 1'), text.lastIndexOf('```')]) {
+    ev(`(goto-char ${p + 2})`); ed.E.echo = '';
     await ed.keys('C-c C-c');
-    assert.match(ed.E.echo, /Use standalone desktop Edwin, or start edwind with edwin --daemon/, p);
+    assert.match(ed.E.echo, /Use standalone desktop Edwin, or start edwind with edwin --daemon/);
   }
   ev(`(goto-char ${ed.text().indexOf('item') + 1})`);
   await ed.keys('C-c C-c');
-  assert.match(ed.text(), /- \[X\] item/, 'after the block, C-c C-c toggles the checkbox as before');
+  assert.match(ed.text(), /- \[x\] item/, 'after the block, C-c C-c toggles the checkbox');
+});
+
+test('fenced blocks fold from the body and reopen at their delimiter', async () => {
+  const b = await page('# H\n~~~~scheme\n# literal\n~~~\n(+ 1 2)\n~~~~\nAfter');
+  b.pt = posOf('(+ 1 2)'); await ed.type('zc');
+  const rows = () => ed.Ed.renderBuffer(b, {from: 0, runs: true}).map((row: Edwin) => row.text);
+  assert.deepEqual(rows(), ['# H', '~~~~scheme', 'After']);
+  await ed.keys('TAB');
+  assert.deepEqual(rows(), ['# H', '~~~~scheme', '# literal', '~~~', '(+ 1 2)', '~~~~', 'After']);
+});
+
+test('subtree narrowing restricts display and edits without truncating the file', async () => {
+  const b = await page('# Before\nno\n# Keep\nyes\n## Child\nalso\n# After\nno\n');
+  b.pt = posOf('# Keep'); await ed.keys('C-x n s');
+  const visible = () => ed.Ed.renderBuffer(b, {from: 0, runs: true}).map((row: Edwin) => row.text);
+  assert.deepEqual(visible(), ['# Keep', 'yes', '## Child', 'also']);
+  assert.equal(ev('(point-min)'), posOf('# Keep') + 1);
+  assert.equal(ev('(point-max)'), posOf('\n# After') + 1);
+  ev('(goto-char 1)'); assert.equal(b.pt, posOf('# Keep'));
+  assert.throws(() => ed.Ed.replaceText(b, 0, 1, 'oops'), /Outside the narrowed buffer/);
+  b.pt = posOf('also') + 4; ev('(insert "!")');
+  assert.deepEqual(visible(), ['# Keep', 'yes', '## Child', 'also!']);
+  await ed.keys('C-x n w');
+  assert.equal(ed.text(), '# Before\nno\n# Keep\nyes\n## Child\nalso!\n# After\nno\n');
+  assert.equal(visible()[0], '# Before');
+});
+
+test('checkbox keys count direct children and leave a fence literal', async () => {
+  const b = await page('- Plan\n  - [ ] a\n    - [x] grandchild\n  - [x] b\n\n~~~text\n- [ ] code\n~~~');
+  b.pt = posOf('] a') + 2; await ed.keys('C-c C-c');
+  assert.match(ed.text(), /^- Plan \(2\/2\)\n  - \[x\] a/);
+  await ed.keys('C-c C-x C-b');
+  assert.match(ed.text(), /^- Plan \(1\/2\)\n  - \[ \] a/);
+  b.pt = posOf('code'); await ed.keys('C-c C-x C-b');
+  assert.match(ed.text(), /- \[ \] code/);
+});
+
+test('Tab aligns a Markdown table without rewriting alignment markers or escaped pipes', async () => {
+  const b = await page('Name | Count\n:---|---:\nA\\|B|2\nLong name|100\n');
+  b.pt = posOf('100'); await ed.keys('TAB');
+  const expected = '| Name      | Count |\n| :-------- | ----: |\n| A\\|B      |     2 |\n| Long name |   100 |\n';
+  assert.equal(ed.text(), expected);
+  await ed.keys('TAB'); assert.equal(ed.text(), expected);
+});
+
+test('Markdown follows relative file links to explicit and slugged headings', async () => {
+  ed.Ed.Store.set('nested/two.md', '# Another heading\n\n## An explicit heading {#here}\n\n[back](#another-heading)\n');
+  const b = await page('# One\n\n[other](two.md#here)\n', 'nested/one');
+  b.pt = posOf('other'); await ed.keys('C-c C-o');
+  assert.equal(ed.E.current.file, 'nested/two.md'); assert.equal(line(), '## An explicit heading {#here}');
+  ed.E.current.pt = posOf('[back]') + 1; await ed.keys('C-c C-o');
+  assert.equal(line(), '# Another heading');
 });

@@ -278,25 +278,25 @@ test('a column in unit screen counts display cells (a tab to the next multiple o
 test('in a served page a note is not looked for in the store: the visit goes to edwind, which may wait or refuse', async () => {
   const saved = ed.Ed.hooks.visit;
   const asked: string[] = [];
-  const text: Record<string, string> = { 'notes/todo.org': '* one\n* two words\n' };
+  const text: Record<string, string> = { 'notes/todo.md': '# one\n# two words\n' };
   /* edwind's visit as sync.ts answers it: a buffer 20 ms later, or false (it has shown why) for a note it cannot open. */
   ed.Ed.hooks.visit = (name: string) => { asked.push(name); return new Promise(resolve => setTimeout(() => {
     if (!(name in text)) { ed.Ed.message(`no file ${name}`); resolve(false); return; }
-    const b = ed.Ed.getBufferCreate('todo.org'); b.text = text[name]; b.file = name; b.pt = 0;
+    const b = ed.Ed.getBufferCreate('todo.md'); b.text = text[name]; b.file = name; b.pt = 0;
     ed.Ed.setWindowBuffer(b); resolve(b);
   }, 20)); };
   try {
-    assert.equal(ed.Ed.Store.get('notes/todo.org'), null, 'the note is not a stored file');
-    ev(`(next-error-set-list! '(("notes/todo.org" 2 3 "a note") ("notes/gone.org" 1)))`);
+    assert.equal(ed.Ed.Store.get('notes/todo.md'), null, 'the note is not a stored file');
+    ev(`(next-error-set-list! '(("notes/todo.md" 2 3 "a note") ("notes/gone.md" 1)))`);
     ed.Ed.setWindowBuffer(ed.Ed.getBufferCreate('*ne-scratch*'));
     await from('M-g n');
-    assert.deepEqual(asked, ['notes/todo.org']);
-    assert.deepEqual(here(), ['notes/todo.org', 2, 3]);
+    assert.deepEqual(asked, ['notes/todo.md']);
+    assert.deepEqual(here(), ['notes/todo.md', 2, 3]);
     assert.equal(lastMessage(), '(1 of 2) a note');
     await from('M-g n');
-    assert.deepEqual(asked, ['notes/todo.org', 'notes/gone.org']);
-    assert.equal(lastMessage(), 'no file notes/gone.org');
-    assert.deepEqual(here(), ['notes/todo.org', 2, 3], 'a refused visit leaves point');
+    assert.deepEqual(asked, ['notes/todo.md', 'notes/gone.md']);
+    assert.equal(lastMessage(), 'no file notes/gone.md');
+    assert.deepEqual(here(), ['notes/todo.md', 2, 3], 'a refused visit leaves point');
   } finally { ed.Ed.hooks.visit = saved; }
 });
 
@@ -320,10 +320,10 @@ test('the desktop program attached to edwind: a note goes to edwind unasked, its
   };
   ed.Ed.hooks.visit = hook;
   try {
-    ev(`(next-error-set-list! '(("notes/gone.org" 1) ("ne-there.rs" 1) ("ne-here.rs" 2 4)))`);
+    ev(`(next-error-set-list! '(("notes/gone.md" 1) ("ne-there.rs" 1) ("ne-here.rs" 2 4)))`);
     ed.Ed.setWindowBuffer(ed.Ed.getBufferCreate('*ne-scratch*'));
     await from('M-g n');
-    assert.deepEqual(asked, ['notes/gone.org'], 'the note went to edwind without being looked for here');
+    assert.deepEqual(asked, ['notes/gone.md'], 'the note went to edwind without being looked for here');
     await from('M-g n');
     assert.equal(lastMessage(), '(2 of 3) ne-there.rs: no such file');
     assert.equal(reads, 0, 'whether it exists was asked, the file not read');

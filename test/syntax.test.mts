@@ -8,6 +8,7 @@
 // names to faces, which of one node's captures wins (punctuation last), nodes inside others, a segment inside a
 // node begun above it, the cache, a failure, the size bounds (the buffer's and the shown lines'), the mode table
 // against the bundle's grammars.json (EDWIN_GRAMMARS) and the frame's side of the 2 ms budget.
+// Markdown fences use those faces over the code-block background, with one cached tree per language and body.
 // Imenu (Ed.syntax.imenu), with the stand-in's tags query: definitions paired with their names by match, a name
 // two patterns take listed once, references left out, null (the patterns of editor-prims instead) for each
 // reason, and consult-imenu using it. Expreg (Ed.syntax.nodes, SPC v and SPC V), with the stand-in's nodes: the
@@ -338,8 +339,8 @@ test('without host.syntax, in a mode with no grammar, after a failure and past t
   assert.equal(faces(lb, 0, nl), null); assert.equal(calls.query, q1, 'the long line is not queried');
   assert.deepEqual(faces(lb, nl, long.length), [['nu', '1']]);
   assert.equal(faces(lb, 0, 64 * 1024)!.length, 10922, 'a segment of 64 Ki characters is');
-  // The lexers before it still answer for their modes: Org's.
-  assert.ok(faces(inMode('org-mode', '* A heading\n'))!.length > 0);
+  // The Markdown lexer still answers for its mode.
+  assert.ok(faces(inMode('markdown-mode', '# A heading\n'))!.some(([c]) => c === 'markdown-heading-1'));
   hl = null;
 });
 
@@ -391,7 +392,7 @@ test('the frame\'s side of the 2 ms budget: a keystroke in 10,000 lines redraws 
   hl = null;
 });
 
-/* ---------- Org source blocks: each body highlighted with its language's grammar ---------- */
+/* ---------- Markdown fences: each body highlighted with its language's grammar ---------- */
 /* A highlights query giving each word of WORDS a keyword and each "string" a string, wherever they are in a
    tree's text (the stand-in does not parse). */
 const KW_ST = ['keyword', 'string'];
@@ -407,82 +408,86 @@ const wordsQuery = (words: string[]) => ({
     return out;
   },
 });
-/* The runs of B's FROM..TO that a block's grammar gave a face ('osb kw', 'osb st', ...). */
-const blockFaces = (b: Edwin, from = 0, to = b.rope.length) => faces(b, from, to)!.filter(([c]) => c.startsWith('osb '));
+const CODE = 'markdown-code-block', KW = CODE + ' kw', ST = CODE + ' st';
+/* The runs of B's FROM..TO that a block's grammar gave a face, over the code-block background. */
+const blockFaces = (b: Edwin, from = 0, to = b.rope.length) => faces(b, from, to)!.filter(([c]) => c.startsWith(CODE + ' '));
 /* The block trees the stand-in holds now: their grammars and texts. */
 const liveTrees = () => [...trees.values()];
-const NOTE = '* Notes\n#+begin_src python\ndef f(x):\n    return "s"\n#+end_src\nText def "t"\n'
-  + '#+begin_src elisp\n(def g ())\n#+end_src\n#+begin_src nosuch\ndef\n#+end_src\n#+begin_src\ndef\n#+end_src\n'
-  + '#+BEGIN_SRC sh :results output\necho "hi"\n#+END_SRC\n- item\n  #+begin_src js\n  return "x"\n  #+end_src\n';
+const NOTE = '# Notes\n```python\ndef f(x):\n    return "s"\n```\nText def "t"\n'
+  + '```elisp\n(def g ())\n```\n```nosuch\ndef unknown\n```\n```\ndef unnamed\n```\n'
+  + '~~~SH options\necho "hi"\n~~~~\n- item\n  ```js\n  return "x"\n  ```\n';
 
-test('Org source blocks: a body in its language\'s grammar\'s faces over the block\'s background, its text alone parsed', () => {
+test('Markdown fences: a body in its language\'s grammar\'s faces over the block\'s background, its text alone parsed', () => {
   host.syntax = syntax; reset();
   hl = wordsQuery(['def', 'return', 'echo']);
-  const b = inMode('org-mode', NOTE);
+  const b = inMode('markdown-mode', NOTE);
   const before = new Set(trees.keys());
-  assert.deepEqual(blockFaces(b), [['osb kw', 'def'], ['osb kw', 'return'], ['osb st', '"s"'], ['osb kw', 'echo'], ['osb st', '"hi"'],
-    ['osb kw', 'return'], ['osb st', '"x"']]);
-  // The block's other characters keep the background; text outside blocks, the elisp block (no grammar: Lisp has
-  // Edwin's own lexer), an unknown language and a block with none are as before (the runs above are all there are).
+  assert.deepEqual(blockFaces(b), [[KW, 'def'], [KW, 'return'], [ST, '"s"'], [KW, 'echo'], [ST, '"hi"'],
+    [KW, 'return'], [ST, '"x"']]);
+  // Uncaptured characters keep the background, as do the bodies of fences with elisp (no grammar), an
+  // unknown language or no language.
   const all = faces(b)!;
-  assert.ok(all.some(([c, t]) => c === 'osb' && t === ' f(x):'));
-  for (const t of ['(def g ())', 'def']) assert.ok(all.some(([c, s]) => c === 'osb' && s === t), t);
-  // One tree a block, of its body's text only, by the grammar its language names (sh: bash, js: javascript).
+  assert.ok(all.some(([c, t]) => c === CODE && t === ' f(x):'));
+  for (const t of ['(def g ())', 'def unknown', 'def unnamed']) assert.ok(all.some(([c, s]) => c === CODE && s === t), t);
+  for (const t of ['```python', '~~~SH options', '~~~~']) assert.ok(all.some(([c, s]) => c === 'markdown-fence' && s === t), t);
+  // One tree per block, of its body's text only, by the grammar its language names (sh: bash, js: javascript).
   const made = [...trees.entries()].filter(([id]) => !before.has(id)).map(([, t]) => [t.grammar, t.text]);
   assert.deepEqual(made, [['python', 'def f(x):\n    return "s"\n'], ['bash', 'echo "hi"\n'], ['javascript', '  return "x"\n']]);
   assert.equal(calls.parse, 3);
   hl = null;
 });
 
-test('Org source blocks: a window beginning or ending inside a block has the faces of the whole block\'s tree', () => {
+test('Markdown fences: a window beginning or ending inside a block has the faces of the whole block\'s tree', () => {
   host.syntax = syntax; reset();
   const asked: [number, number][] = [];
   hl = { names: KW_ST, of: (t, s, e) => { asked.push([s, e]); return t.startsWith('a = """') ? [1, 4, t.indexOf('"""', 7) + 3, 0] : []; } };
-  const text = '* H\n#+begin_src python\na = """one\ntwo\nthree"""\n#+end_src\n';
-  const b = inMode('org-mode', text);
+  const text = '# H\n```python\na = """one\ntwo\nthree"""\n```\n';
+  const b = inMode('markdown-mode', text);
   const two = text.indexOf('two'), three = text.indexOf('three');
-  assert.deepEqual(blockFaces(b, two, three), [['osb st', 'two']], 'begun above the window');
+  assert.deepEqual(blockFaces(b, two, three), [[ST, 'two']], 'begun above the window');
   assert.deepEqual(asked.at(-1), [two - text.indexOf('a = '), three - text.indexOf('a = ')], 'only the shown part is queried');
-  assert.deepEqual(blockFaces(b, 0, two), [['osb st', '"""one']], 'ended below it');
+  assert.deepEqual(blockFaces(b, 0, two), [[ST, '"""one']], 'ended below it');
   assert.equal(calls.parse, 1, 'one tree for both windows');
-  // A headline ends a block left open; so does the buffer's end.
-  const open = inMode('org-mode', '#+begin_src python\na = """x"""\n* Next\n');
-  assert.deepEqual(blockFaces(open), [['osb st', '"""x"""']]);
-  assert.equal(liveTrees().at(-1)!.text, 'a = """x"""\n');
-  const tail = inMode('org-mode', '#+begin_src python\na = """y"""');
-  assert.deepEqual(blockFaces(tail, tail.rope.indexOf('a')), [['osb st', '"""y"""']]);
+  // A heading-looking line does not close a fence; it runs to EOF even without a final newline.
+  const open = inMode('markdown-mode', '```python\na = """x"""\n# Not a heading\n');
+  assert.deepEqual(blockFaces(open), [[ST, '"""x"""']]);
+  assert.ok(faces(open)!.some(([c, t]) => c === CODE && t === '# Not a heading'));
+  assert.equal(liveTrees().at(-1)!.text, 'a = """x"""\n# Not a heading\n');
+  const tail = inMode('markdown-mode', '```python\na = """y"""');
+  assert.deepEqual(blockFaces(tail, tail.rope.indexOf('a = ')), [[ST, '"""y"""']]);
+  assert.equal(liveTrees().at(-1)!.text, 'a = """y"""');
   hl = null;
 });
 
-test('Org source blocks: no tree-sitter, a failed query or a body past 32 Ki characters leave the block as it was drawn before', () => {
+test('Markdown fences: no tree-sitter, a failed query or a body past 32 Ki characters leave the block as it was drawn before', () => {
   /* Each character's class, a block grammar's taken back to the block's background. */
-  const chars = (b: Edwin) => { const lx = Ed.hooks.lexSeg(b, 0, b.rope.length, b.rope.toString()); return Array.from(lx.cls as Uint8Array, c => lx.names[c].replace(/^osb .*/, 'osb')); };
+  const chars = (b: Edwin) => { const lx = Ed.hooks.lexSeg(b, 0, b.rope.length, b.rope.toString()); return Array.from(lx.cls as Uint8Array, c => lx.names[c].startsWith(CODE + ' ') ? CODE : lx.names[c]); };
   host.syntax = undefined;
-  const b = inMode('org-mode', NOTE), before = faces(b), beforeChars = chars(b);
-  assert.ok(!before!.some(([c]) => c.startsWith('osb ')));
+  const b = inMode('markdown-mode', NOTE), before = faces(b), beforeChars = chars(b);
+  assert.deepEqual(blockFaces(b), []);
   host.syntax = syntax; reset();
   hl = null; // the stand-in's highlights query fails
-  assert.deepEqual(faces(inMode('org-mode', NOTE)), before, 'a failure');
+  assert.deepEqual(faces(inMode('markdown-mode', NOTE)), before, 'a failure');
   hl = wordsQuery(['def']);
-  const lit = inMode('org-mode', NOTE);
+  const lit = inMode('markdown-mode', NOTE);
   assert.ok(blockFaces(lit).length > 0);
   assert.deepEqual(chars(lit), beforeChars, 'only the faces are added');
-  const big = inMode('org-mode', `#+begin_src python\n${'def x\n'.repeat(6000)}#+end_src\n* After\n`);
+  const big = inMode('markdown-mode', `~~~python\n${'def x\n'.repeat(6000)}~~~\n# After\n`);
   const q = calls.parse;
   assert.deepEqual(blockFaces(big, 0, 200), [], 'past the bound');
   assert.equal(calls.parse, q);
   hl = null;
 });
 
-test('Org source blocks: an edit in a block crosses to its tree; a block moved or shown again is not parsed again; at most 32 trees are kept', () => {
+test('Markdown fences: an edit in a block crosses to its tree; a block moved or shown again is not parsed again; at most 32 trees are kept', () => {
   host.syntax = syntax; reset();
   hl = wordsQuery(['def', 'return']);
-  const b = inMode('org-mode', '* A\n#+begin_src python\ndef f():\n    return 1\n#+end_src\n');
+  const b = inMode('markdown-mode', '# A\n```python\ndef f():\n    return 1\n```\n');
   blockFaces(b);
   assert.equal(calls.parse, 1);
   const at = b.rope.indexOf('return');
   Ed.replaceText(b, at, at, 'x = 2\n    ');
-  assert.deepEqual(blockFaces(b), [['osb kw', 'def'], ['osb kw', 'return']]);
+  assert.deepEqual(blockFaces(b), [[KW, 'def'], [KW, 'return']]);
   assert.deepEqual([calls.parse, calls.edit], [1, 1], 'the edit crossed, no parse');
   assert.equal(liveTrees().filter(t => t.grammar === 'python' && t.text.includes('x = 2')).length, 1);
   // A line typed above moves the block: its tree is found by its text.
@@ -490,7 +495,7 @@ test('Org source blocks: an edit in a block crosses to its tree; a block moved o
   blockFaces(b);
   assert.deepEqual([calls.parse, calls.edit], [1, 1]);
   // Many blocks shown one window after another: the trees kept stay at 32, the oldest freed.
-  const many = inMode('org-mode', Array.from({ length: 100 }, (_, i) => `#+begin_src python\ndef f${i}():\n    return ${i}\n#+end_src\n`).join(''));
+  const many = inMode('markdown-mode', Array.from({ length: 100 }, (_, i) => `~~~python\ndef f${i}():\n    return ${i}\n~~~\n`).join(''));
   const held = trees.size;
   for (let p = 0; p < many.rope.length; p = Ed.eol(many.rope, p) + 1) blockFaces(many, p, Math.min(many.rope.length, p + 200));
   assert.equal(calls.parse, 101);
@@ -498,12 +503,12 @@ test('Org source blocks: an edit in a block crosses to its tree; a block moved o
   hl = null;
 });
 
-test('Org source blocks: timed-out edits stay plain; killing the owner clears live and failed entries', () => {
+test('Markdown fences: timed-out edits stay plain; killing the owner clears live and failed entries', () => {
   host.syntax = syntax; reset();
   hl = wordsQuery(['def']);
-  const b = inMode('org-mode', '#+begin_src python\ndef retirement_test(): pass\n#+end_src\n');
+  const b = inMode('markdown-mode', '```python\ndef retirement_test(): pass\n```\n');
   const before = new Set(trees.keys());
-  assert.deepEqual(blockFaces(b), [['osb kw', 'def']]);
+  assert.deepEqual(blockFaces(b), [[KW, 'def']]);
   const id = [...trees.keys()].find(id => !before.has(id))!;
   assert.ok(id);
   const at = b.rope.indexOf('retirement_test');
@@ -517,23 +522,23 @@ test('Org source blocks: timed-out edits stay plain; killing the owner clears li
   assert.deepEqual(blockFaces(b, b.rope.indexOf('def ')), []);
   assert.equal(calls.parse, 1, 'a second view of the same body did not retry either');
   Ed.replaceText(b, at, at, 'b_');
-  assert.deepEqual(blockFaces(b), [['osb kw', 'def']]);
+  assert.deepEqual(blockFaces(b), [[KW, 'def']]);
   const live = [...trees.keys()].find(id => !before.has(id))!;
   assert.ok(live);
   L().call('kill-buffer', [b]);
   assert.equal(trees.has(live), false, 'the live block tree was retired without a later parse');
-  assert.deepEqual(blockFaces(inMode('org-mode', failed)), [['osb kw', 'def']], 'the failed entry was retired as well');
+  assert.deepEqual(blockFaces(inMode('markdown-mode', failed)), [[KW, 'def']], 'the failed entry was retired as well');
   hl = null;
 });
 
-test('Org source blocks: the 2 ms budget in a note of 200 blocks (a keystroke in a block and a redraw of 60 lines, median of 50)', () => {
+test('Markdown fences: the 2 ms budget in a note of 200 blocks (a keystroke in a block and a redraw of 60 lines, median of 50)', () => {
   host.syntax = syntax; reset();
   hl = wordsQuery(['def', 'return']);
-  const block = (i: number) => `** Block ${i}\n#+begin_src python\ndef f(x, y):\n    return g(x) + h(y) * ${i}  # note\n#+end_src\n`;
-  const b = inMode('org-mode', Array.from({ length: 200 }, (_, i) => block(i)).join(''));
-  const mid = b.rope.indexOf('return', b.rope.indexOf('** Block 100\n'));
+  const block = (i: number) => `## Block ${i}\n~~~python\ndef f(x, y):\n    return g(x) + h(y) * ${i}  # note\n~~~\n`;
+  const b = inMode('markdown-mode', Array.from({ length: 200 }, (_, i) => block(i)).join(''));
+  const mid = b.rope.indexOf('return', b.rope.indexOf('## Block 100\n'));
   const o = { from: Ed.bol(b.rope, mid) - 30 * 30, count: 60, runs: true, html: false };
-  assert.ok(Ed.renderBuffer(b, o).some((l: Edwin) => l.runs.some((r: Edwin) => r.cls === 'osb kw')), 'a keyword drawn');
+  assert.ok(Ed.renderBuffer(b, o).some((l: Edwin) => l.runs.some((r: Edwin) => r.cls === KW)), 'a keyword drawn');
   const shown = calls.parse;
   assert.ok(shown >= 10 && shown <= 14, `${shown} blocks parsed for one window, not 200`);
   const times: number[] = [];
@@ -544,7 +549,7 @@ test('Org source blocks: the 2 ms budget in a note of 200 blocks (a keystroke in
     times.push(performance.now() - t0);
   }
   times.sort((x, y) => x - y);
-  console.log(`org source blocks: median ${times[25].toFixed(3)} ms, max ${times[49].toFixed(3)} ms per keystroke and redraw of 60 lines of 200 blocks`);
+  console.log(`Markdown fences: median ${times[25].toFixed(3)} ms, max ${times[49].toFixed(3)} ms per keystroke and redraw of 60 lines of 200 blocks`);
   assert.ok(times[25] <= 2, `median ${times[25]} ms`);
   assert.equal(calls.parse, shown, 'the keystrokes cross as edits');
   hl = null;

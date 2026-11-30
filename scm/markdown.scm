@@ -1,10 +1,6 @@
 ;;; markdown.scm: markdown-mode for the pages of the board (spec §10.1, R10.1-R10.5).
 ;;;
-;;; The grammar is notes-syntax.scm (wiki links, block refs, anchors, the task keyword table shared with
-;;; Org, key:: fields, priorities); the lexer, the display overlays and the editing primitives (%markdown-*)
-;;; are in src/markdown.ts, which loads after org.ts. This file defines the variables the runtimes
-;;; bind, the mode, its commands and its keys. org.scm requires it after Org and before init.scm, so the
-;;; user's init.scm can change everything here.
+;;; Grammar lives in notes-syntax.scm; the editor primitives are in markdown.ts and markdown-outline.ts.
 
 (require 'notes-syntax)
 (require 'address)
@@ -13,8 +9,7 @@
 
 ;; Files open in the mode: (REGEXP . MODE) pairs, regexps in the JavaScript dialect, tried in order on the
 ;; file name before the built-in rules.
-(define auto-mode-alist
-  '(("\\.(md|markdown|mdown)$" . markdown-mode) ("\\.org$" . org-mode)))
+(define auto-mode-alist '(("\\.(md|markdown|mdown)$" . markdown-mode)))
 ;; The notes directory of the server (notesDir, R11.1): journal-today opens journal/YYYY-MM-DD.md under it.
 ;; Empty: file names are relative to the store, as in the browser-only Edwin.
 (define notes-directory "")
@@ -43,8 +38,8 @@
 
 (define-derived-mode markdown-mode text-mode "Markdown"
   "Edit Markdown source with syntax faces for headings, lists and tasks, emphasis, code, links and tables.
-Markup stays editable; headings fold as in Org. Also supports [[wiki links]], ((block references)),
-^anchors, key:: fields and [#A] priorities."
+Markup stays editable and headings and fences fold. Also supports [[wiki links]], ((block references)),
+^anchors and key:: fields."
   #f)
 
 ;; Markdown has no line comment: gc and M-; wrap each line in an HTML comment, as markdown-mode does.
@@ -59,23 +54,24 @@ empty item outdent it or end the list; elsewhere a plain newline."
   (unless (%markdown-outline-enter)
     (if (evil-insert-state?) (evil-newline-and-indent) (newline))))
 
-(define-command (markdown-demote)
-  "TAB: indent the list item at point (or the lines of the region) by two spaces; elsewhere indent-for-tab-command."
+(define-command (markdown-insert-tab)
+  "Align a table, indent a list item, or use ordinary indentation."
   (interactive)
-  (unless (%markdown-shift-lines 1) (indent-for-tab-command)))
+  (unless (or (%markdown-table-align) (%markdown-shift-lines 1))
+    (indent-for-tab-command)))
 
-(define-command (markdown-promote)
+(define-command (markdown-outdent-list)
   "S-TAB: dedent the list item at point (or the lines of the region) by up to two spaces."
   (interactive)
   (%markdown-shift-lines -1))
 
 (define-command (markdown-tab)
-  "TAB in Normal state: toggle an owner fold, cycle a heading, indent a list item, else reveal."
+  "Align a table, toggle an owner range, cycle a heading or fence, or indent a list item."
   (interactive)
-  (unless (and %owner-folds-present (%toggle-owner-fold))
-    (when (or (org-at-heading-p) (not (%markdown-shift-lines 1)))
-      (set! this-command 'org-cycle)          ; org-cycle's TAB sequence (folded, children, subtree) reads last-command
-      (org-cycle))))
+  (unless (or (%markdown-table-align) (and %owner-folds-present (%toggle-owner-fold)))
+    (when (or (markdown-at-heading-p) (not (%markdown-shift-lines 1)))
+      (set! this-command 'markdown-cycle)
+      (markdown-cycle))))
 
 (define-command (markdown-todo-cycle)
   "Step the task at point to the next state of markdown-todo-cycle-order (C-c C-t, S-<right>)."
@@ -90,14 +86,13 @@ empty item outdent it or end the list; elsewhere a plain newline."
 ;;;; Links and references
 
 (define (markdown-default-wiki-follow target)
-  "Switch to the open page named TARGET, else say that no page opener is installed."
+  "Switch to an open page named TARGET, or resolve the title or alias through brain."
   (let ((b (markdown-find-page target)))
-    (if b (switch-to-buffer b)
-        (message "No page opener for [[~a]] (set wiki-follow-function)" target))))
+    (if b (switch-to-buffer b) (%markdown-open-note-title target))))
 
 (define-command (wiki-follow)
   "Follow the link at point: a [[wiki link]] through wiki-follow-function, a ((reference)) to its block,
-a URL or [label](target) through the same target opener as Org."
+a URL or [label](target) as a Markdown link."
   (interactive)
   (let ((lk (markdown-link-at)))
     (unless lk (user-error "No link at point"))
@@ -139,15 +134,14 @@ a URL or [label](target) through the same target opener as Org."
 ;;;; Journal
 
 (define (journal-file-name day)
-  "The journal page of DAY (YYYY-MM-DD) under notes-directory, .md or .org after journal-format."
+  "The Markdown journal page of DAY (YYYY-MM-DD) under notes-directory."
   (let ((dir (cond ((string-null? notes-directory) "")
                    ((string-suffix? "/" notes-directory) notes-directory)
-                   (else (string-append notes-directory "/"))))
-        (ext (if (or (eq? journal-format 'org) (equal? journal-format "org")) "org" "md")))
-    (string-append dir "journal/" day "." ext)))
+                   (else (string-append notes-directory "/")))))
+    (string-append dir "journal/" day ".md")))
 
 (define-command (journal-today)
-  "Open today's journal page, journal/YYYY-MM-DD.md under notes-directory (or .org when journal-format is org)."
+  "Open today’s journal page, journal/YYYY-MM-DD.md under notes-directory."
   (interactive)
   (find-file (journal-file-name (journal-day-string))))
 
@@ -173,26 +167,51 @@ a URL or [label](target) through the same target opener as Org."
 
 ;;;; Keys
 
-;; Insert and Emacs state: the outliner's RET and TAB, as the CodeMirror page keymap had them.
-(evil-define-key '(insert emacs) 'markdown-mode
+(evil-define-key '(insert) 'markdown-mode
   "RET" 'markdown-outline-enter
-  "TAB" 'markdown-demote
-  "S-TAB" 'markdown-promote)
-;; Normal state: folding on headings, links on RET, evil-markdown's motions, task cycling on S-<arrows>;
-;; z a, z c and z o fold as org.scm binds them for markdown-mode.
+  "TAB" 'markdown-insert-tab
+  "S-TAB" 'markdown-outdent-list)
+(evil-define-key 'emacs 'markdown-mode
+  "RET" 'markdown-outline-enter
+  "TAB" 'markdown-tab
+  "S-TAB" 'markdown-global-cycle)
 (evil-define-key '(normal motion) 'markdown-mode
   "RET" 'markdown-ret
   "TAB" 'markdown-tab
-  "S-TAB" 'org-global-cycle
-  "] ]" 'org-next-visible-heading
-  "[ [" 'org-previous-visible-heading
+  "S-TAB" 'markdown-global-cycle
+  "] ]" 'markdown-next-visible-heading
+  "[ [" 'markdown-previous-visible-heading
+  "g h" 'outline-up-heading
+  "g l" 'markdown-next-visible-heading
   "g j" 'evil-next-visual-line
   "g k" 'evil-previous-visual-line
   "S-<right>" 'markdown-todo-cycle
-  "S-<left>" 'markdown-todo-cycle-backward)
+  "S-<left>" 'markdown-todo-cycle-backward
+  "z a" 'evil-toggle-fold "z c" 'evil-close-fold "z o" 'evil-open-fold "z O" 'evil-open-fold-rec
+  "z m" 'evil-close-folds "z M" 'evil-close-folds "z r" 'evil-open-folds "z R" 'evil-open-folds)
+(evil-define-key '(normal insert visual) 'markdown-mode
+  "M-h" 'markdown-promote-subtree "M-l" 'markdown-demote-subtree
+  "M-k" 'markdown-move-subtree-up "M-j" 'markdown-move-subtree-down)
+(evil-define-key '(normal visual) 'markdown-mode
+  ">" 'evil-markdown-demote "<" 'evil-markdown-promote)
 (evil-define-key 'visual 'markdown-mode
-  "TAB" 'markdown-demote
-  "S-TAB" 'markdown-promote)
+  "TAB" 'markdown-insert-tab "S-TAB" 'markdown-outdent-list)
+(define owner-fold-map (make-sparse-keymap "owner-fold-map"))
+(define-key owner-fold-map "z a" 'evil-toggle-fold)
+(define-key markdown-mode-map "M-RET" 'markdown-meta-return)
+(define-key markdown-mode-map "C-RET" 'markdown-meta-return)
+(define-key markdown-mode-map "M-<left>" 'markdown-promote-subtree)
+(define-key markdown-mode-map "M-<right>" 'markdown-demote-subtree)
+(define-key markdown-mode-map "M-<up>" 'markdown-move-subtree-up)
+(define-key markdown-mode-map "M-<down>" 'markdown-move-subtree-down)
+(define-key markdown-mode-map "C-c C-n" 'markdown-next-visible-heading)
+(define-key markdown-mode-map "C-c C-p" 'markdown-previous-visible-heading)
+(define-key markdown-mode-map "C-x n s" 'markdown-narrow-to-subtree)
+(define-key markdown-mode-map "C-x n w" 'widen)
+(define-key markdown-mode-map "C-c C-x C-b" 'markdown-toggle-checkbox)
+(define-key markdown-mode-map "C-c C-l" 'markdown-insert-link)
+(define-key markdown-mode-map "C-c n l" 'brain-backlinks)
+(define-key markdown-mode-map "C-c n i" 'brain-node-insert)
 (define-key markdown-mode-map "C-c C-t" 'markdown-todo-cycle)
 (define-key markdown-mode-map "C-c C-w" 'wiki-copy-ref)
 (define-key markdown-mode-map "C-c C-f" 'wiki-follow)
@@ -206,7 +225,7 @@ a URL or [label](target) through the same target opener as Org."
 
 (provide 'markdown)
 
-;; Source blocks in notes, for markdown and Org alike (babel.scm, hypernotes H1).
+(require 'brain)
 (require 'babel)
 
 ;; Chat notes with pi agents (pi.scm).

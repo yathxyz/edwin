@@ -33,12 +33,11 @@ test('derived-mode-all-parents gives a mode and its ancestors, nearest first', (
   assert.deepEqual(names(ev("(derived-mode-all-parents 'scheme-mode)")), ['scheme-mode']);
 });
 
-test('the shipped modes: Scheme ;;, Org and Fundamental #, Markdown <!-- -->; text-mode falls back to Fundamental', async () => {
+test('the shipped modes: Scheme ;;, Nix and Fundamental #, Markdown <!-- -->; text-mode falls back to Fundamental', async () => {
   const syntax = (ext: string, mode?: string) => buffer(ext, '', mode).then(() => {
     const d = ev('(comment-delimiters)'); return [d.car, d.cdr];
   });
   assert.deepEqual(await syntax('scm'), [';;', '']);
-  assert.deepEqual(await syntax('org'), ['#', '']);
   assert.deepEqual(await syntax('nix'), ['#', '']);
   assert.deepEqual(await syntax('md'), ['<!--', '-->']);
   assert.deepEqual(await syntax('txt', 'text-mode'), ['#', '']);
@@ -88,13 +87,13 @@ test('gcc and gc in Scheme: ;; at the indentation, back again, blank lines left 
   assert.equal(ed.text(), '(a)\n\n;; (b)\n');
 });
 
-test('gcc in a .nix buffer (Nix) and in Org: #', async () => {
+test('gcc in Nix uses # and in Markdown uses <!-- -->', async () => {
   await buffer('nix', 'x = 1;\n');
   await ed.type('gcc');
   assert.equal(ed.text(), '# x = 1;\n');
-  await buffer('org', 'text\n');
+  await buffer('md', 'text\n');
   await ed.type('gcc');
-  assert.equal(ed.text(), '# text\n');
+  assert.equal(ed.text(), '<!-- text -->\n');
   await ed.type('gcc');
   assert.equal(ed.text(), 'text\n');
 });
@@ -181,7 +180,7 @@ const PATHS: [string, string][] = [
 ];
 /* Names that must not be taken by a language. */
 const OTHERS: [string, string][] = [
-  ['notes.md', 'markdown-mode'], ['todo.org', 'org-mode'], ['init.scm', 'scheme-mode'], ['x.ss', 'scheme-mode'], ['x.sld', 'scheme-mode'],
+  ['notes.md', 'markdown-mode'], ['init.scm', 'scheme-mode'], ['x.ss', 'scheme-mode'], ['x.sld', 'scheme-mode'],
   ['notes.txt', 'fundamental-mode'], ['site.conf', 'fundamental-mode'], ['myjustfile.txt', 'fundamental-mode'],
   ['x.json.bak', 'fundamental-mode'], ['a.ts.orig', 'fundamental-mode'], ['README', 'fundamental-mode'],
   // Case-sensitive, unlike Emacs's auto-mode-case-fold (docs/steps.md).
@@ -269,7 +268,7 @@ test('declaring a language again replaces it: its file patterns, comment syntax 
   await buffer('csc', 'a\n');
   await ed.type('gcc');
   assert.equal(ed.text(), '# a\n');
-  // The earlier entries stay ahead of a language's: Markdown and Org are not taken over.
+  // The earlier entries stay ahead of a language's: Markdown is not taken over.
   const al = ed.L.arr(ev('auto-mode-alist'));
   assert.equal(al[0].cdr.name, 'markdown-mode');
   assert.equal(names(ev("(map car languages)")).filter((m: string) => m === 'cs-again-mode').length, 1);
@@ -387,7 +386,7 @@ test('ws-butler: off with ws-butler-mode #f, and never in a mode that is not a p
     await ed.type(':w\n');
     assert.equal(saved('ws5.nix'), '# top  \n' + DIRTY);
   } finally { ev('(set! ws-butler-mode #t)'); }
-  for (const name of ['ws5.txt', 'ws5.org', 'ws5.md']) {
+  for (const name of ['ws5.txt', 'ws5.md']) {
     await visit(name, 'one  \n');
     ev('(insert "two  \\n")');
     await ed.type(':w\n');

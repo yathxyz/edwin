@@ -1,5 +1,6 @@
 // Scheme-facing single rounds on edwind's cooperative scheduler and editor job registry.
 import fs from 'node:fs';
+import path from 'node:path';
 import { installAiChat } from './ai-chat.mts';
 import { installAiContext } from './ai-context.mts';
 import { installAiSessions } from './ai-session.mts';
@@ -121,7 +122,24 @@ export function installAi(server: Server, models: Models) {
   const blocking = (name: string, args: string, doc: string, gen: (argv: SchemeValue[]) => SchemeGen) => D(name, args, doc, () => { throw error(`${name}: cannot wait here`); }, gen);
   const context = installAiContext(server, D);
   const sessions = installAiSessions(server, D);
-  const chat = installAiChat(server, sessions, () => Array.from(models.chatBackends(), b => b.name), context.checkSourceFile);
+  const chat = installAiChat(server, sessions);
+  D('%gptel-note-buffer?', 'buffer', '#t if BUFFER is a GPTel chat under the configured notes root.', ([buf]) =>
+    L.call('gptel-chat-buffer?', [buf, server.auth.realNotesDir()]));
+  server.defineCommand('gptel-note-files', () => {
+    const root = server.auth.realNotesDir();
+    const base = path.relative(root, path.resolve(root, String(L.get('gptel-chat-directory')))).split(path.sep).join('/');
+    const memory = path.relative(root, path.resolve(root, String(L.get('gptel-memory-file')))).split(path.sep).join('/');
+    const rows = server.notes?.query({ kind: 'file', path: base }) ?? [];
+    const files = new Map<string, string>();
+    for (const row of rows) if (row.path && row.path !== memory) files.set(row.path, row.title || row.path);
+    // A newly created chat may still be waiting to enter the index.
+    const prefix = base ? base + '/' : '';
+    for (const sb of server.buffers.byId.values()) {
+      if (!sb.file || !sb.id.startsWith(prefix) || sb.id === memory || !/\.(?:md|markdown|mdown)$/i.test(sb.id)) continue;
+      files.set(sb.id, /^# (.+)$/m.exec(sb.ed.rope.slice(0, 2000))?.[1].trim() || sb.id);
+    }
+    return { value: [...files].sort(([a], [b]) => b.localeCompare(a)) };
+  });
   const checkTarget = (snap: Snapshot) => {
     if (!alive(snap.buffer) || snap.buffer.ver !== snap.revision || (snap.buffer.file || null) !== snap.file)
       throw error('AI rewrite discarded: the buffer changed or was closed');

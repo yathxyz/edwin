@@ -7,6 +7,45 @@
   "Seconds to wait for a Brain command. Browser-based login gets at least five minutes.")
 (defvar brain-note-tags '()
   "Tags for notes created by the CLI. No tags by default; set hiding tags before saving private notes.")
+(defvar brain-task-tags ""
+  "Space-separated tags initially assigned to a task created by brain-task-add or brain-task-capture.")
+
+(define-derived-mode brain-mode markdown-mode "Brain"
+  "Read a Brain record or backlinks."
+  (set-buffer-read-only! #t))
+(define-derived-mode brain-agenda-mode markdown-mode "Agenda"
+  "View and change tasks stored by Brain."
+  (set-buffer-read-only! #t))
+(set! evil-motion-state-modes (append evil-motion-state-modes '(brain-agenda-mode brain-mode brain-status-mode)))
+
+(evil-define-key 'motion 'brain-agenda-mode
+  "C-u" 'universal-argument
+  "RET" 'brain-task-edit
+  "o" 'brain-agenda-open
+  "t" 'brain-task-state
+  "x" 'brain-task-done
+  "s" 'brain-task-schedule
+  "d" 'brain-task-due
+  "p" 'brain-task-priority
+  "e" 'brain-task-title
+  ":" 'brain-task-tag
+  "a" 'brain-task-capture
+  "r" 'brain-agenda-redo
+  "g r" 'brain-agenda-redo
+  "q" 'brain-agenda-quit)
+(evil-define-key 'motion 'brain-mode
+  "RET" 'brain-follow
+  "q" 'quit-window)
+
+;; Draft-specific keys take priority over the Markdown map.
+(define brain-capture-mode-map (make-sparse-keymap "brain-capture-mode-map"))
+(define-key brain-capture-mode-map "C-c C-c" 'brain-capture-finalize)
+(define-key brain-capture-mode-map "C-c C-k" 'brain-capture-kill)
+(define-key brain-capture-mode-map "C-c C-t" 'brain-capture-state)
+(define-key brain-capture-mode-map "C-c ," 'brain-capture-priority)
+(define-key brain-capture-mode-map "C-c C-s" 'brain-capture-schedule)
+(define-key brain-capture-mode-map "C-c C-d" 'brain-capture-due)
+(define-key brain-capture-mode-map "C-c C-q" 'brain-capture-tags)
 
 (define (%brain-run args input output cancel #!optional max-ms)
   "Run brain with ARGS and INPUT (#f for EOF). OUTPUT receives chunks; CANCEL receives the cancellation procedure."

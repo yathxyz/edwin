@@ -210,7 +210,7 @@ CMD('image-remove', 'P', '[all]', 'Remove images on this line, or with ALL (C-u)
   if (changed) redraw(f);
   return changed;
 });
-CMD('image-toggle-inline', 'P', '[all]', 'Toggle the Markdown or Org image link at point; with ALL (C-u), toggle all image links in this buffer in this frame.', ([all]: SchemeValue[]) => {
+CMD('image-toggle-inline', 'P', '[all]', 'Toggle the Markdown image link at point; with ALL (C-u), toggle all image links in this buffer in this frame.', ([all]: SchemeValue[]) => {
   const c = context(); if (!c) return false;
   const { f, b, s } = c, every = truthy(all);
   const link = every ? undefined : links(b, false).next().value;

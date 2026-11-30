@@ -1,5 +1,5 @@
 {
-  description = "Edwin: an Emacs-like editor with Evil keys and Org, scripted in its own Scheme, and edwind, its text daemon";
+  description = "Edwin: an Emacs-like editor with Evil keys and Markdown, scripted in its own Scheme, and edwind, its text daemon";
 
   inputs.nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
 

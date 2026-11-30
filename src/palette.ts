@@ -187,7 +187,7 @@ async function choosePalette(projectOnly: boolean, brain?: typeof globalThis.EdB
     switch (pick.kind) {
       case 'b': return live(pick.buffer);
       case 'r': case 'f': return previewFile(pick.file, pick.label, current);
-      case 'n': case 't': return brain!.preview(pick.row.id).then(text => current() ? textPreview(`*${pick.label}*`, text, 'org-mode') : null);
+      case 'n': case 't': return brain!.preview(pick.row.id).then(text => current() ? textPreview(`*${pick.label}*`, text, 'markdown-mode') : null);
       case 'c': {
         const command = L.intern(pick.label), fn = L.fnOrNull(command), keys = Ed.whereIs(command);
         const docs = fn && Ed.hooks.loadPrimitiveDocs?.(fn);

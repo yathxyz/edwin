@@ -2725,34 +2725,34 @@ mod syntax_tests {
       errors.length ? errors.join('\n\n') : 'ok'
     "#;
 
-    /// Org's source blocks highlighted with the real grammars (Ed.syntax.blockClasses, org.ts's lexer): a note
-    /// with Python, Nix, Rust, shell and JavaScript blocks (a JavaScript and a Python one under list items, their
-    /// lines indented) draws each block's keywords, strings and comments in their faces over the block's
-    /// background ('osb kw'), the text around them and a Scheme block as before; each line drawn alone has the
-    /// classes it has in the whole; and after a line typed into a block a character at a time and taken back, the
-    /// runs are a fresh buffer's.
+    /// Markdown's fenced code highlighted with the real grammars (Ed.syntax.blockClasses, markdown.ts's
+    /// lexer): Python, Nix, Rust, shell and JavaScript, including fences under list items and an unclosed
+    /// fence. Keywords, strings and comments keep the code-block background; the surrounding text and a
+    /// Scheme fence keep their Markdown faces. Each line drawn alone has the same classes as in the whole,
+    /// and after a line is typed into a block and taken back, the runs are a fresh buffer's.
     #[test]
-    fn the_core_highlights_org_source_blocks_with_their_grammars() {
-        assert_eq!(with_core(ORG_BLOCKS_JS.to_string()), "ok");
+    fn the_core_highlights_markdown_fences_with_their_grammars() {
+        assert_eq!(with_core(MARKDOWN_FENCES_JS.to_string()), "ok");
     }
 
-    const ORG_BLOCKS_JS: &str = r#"
+    const MARKDOWN_FENCES_JS: &str = r#"
       const Ed = globalThis.Ed;
       const NOTE = [
-        '* Blocks', 'Plain def text.',
-        '#+begin_src python', 'def f(x):', '    """Doc', '    string."""', '    return x  # note', '#+end_src',
-        '#+begin_src nix', '{ pkgs, ... }: let a = "b"; in a', '#+end_src',
-        '#+BEGIN_SRC rust :results silent', 'fn main() { let v = 1; }', '#+END_SRC',
-        '#+begin_src sh', 'if true; then echo "x"; fi', '#+end_src',
-        '- an item', '  #+begin_src js', '  const y = "z";', '  #+end_src',
-        '- another', '  #+begin_src python', '  def h():', '      return "w"', '  #+end_src',
-        '#+begin_src scheme', '(define (g) 1)', '#+end_src', '',
+        '# Blocks', 'Plain def text.',
+        '```python', '# Inside the fence', 'def f(x):', '    """Doc', '    string."""', '    return x  # note', '```',
+        '```nix', '{ pkgs, ... }: let a = "b"; in a', '```',
+        '~~~RUST options', 'fn main() { let v = 1; }', '~~~~',
+        '```sh', 'if true; then echo "x"; fi', '```',
+        '- an item', '  ```js', '  const y = "z";', '  ```',
+        '- another', '  ```python', '  def h():', '      return "w"', '  ```',
+        '```scheme', '(define (g) 1)', '```',
+        '~~~python', '# Not a heading', 'answer = "tail"',
       ].join('\n');
       let n = 0;
       const buffer = text => {
-        const b = Ed.getBufferCreate(`org-blocks-${++n}.org`);
+        const b = Ed.getBufferCreate(`markdown-fences-${++n}.md`);
         Ed.replaceText(b, 0, b.rope.length, text);
-        Ed.switchMajorMode(b, 'org-mode');
+        Ed.switchMajorMode(b, 'markdown-mode');
         return b;
       };
       const runs = (b, from = 0, count = 100000) => {
@@ -2761,38 +2761,40 @@ mod syntax_tests {
           for (const r of l.runs) if (!r.k && r.cls) out.push([r.cls, l.text.slice(r.s, r.e)]);
         return out;
       };
+      const code = 'markdown-code-block', face = name => `${code} ${name}`;
       const errors = [];
       const b = buffer(NOTE), got = runs(b), has = (cls, text) => got.some(([c, t]) => c === cls && t === text);
-      for (const [cls, text] of [['osb kw', 'def'], ['osb fn', 'f'], ['osb kw', 'return'], ['osb cm', '# note'],
-        ['osb kw', 'let'], ['osb kw', 'in'], ['osb st', '"b"'], ['osb kw', 'fn'], ['osb fn', 'main'],
-        ['osb kw', 'if'], ['osb kw', 'fi'], ['osb kw', 'const'], ['osb st', '"z"']])
-        if (!has(cls, text)) errors.push(`no ${cls} ${text}`);
-      if (!got.some(([c, t]) => c.startsWith('osb ') && t.includes('Doc'))) errors.push('the docstring has no face');
-      if (got.some(([c, t]) => c.startsWith('osb ') && /Plain|define|item/.test(t))) errors.push('a face outside a grammar\'s block');
-      if (!has('osb', '(define (g) 1)')) errors.push('the scheme block is not plain');
-      /* The indented Python block (under a list item): its lines' faces as they come. */
+      for (const [name, text] of [['kw', 'def'], ['fn', 'f'], ['kw', 'return'], ['cm', '# note'],
+        ['cm', '# Inside the fence'], ['kw', 'let'], ['kw', 'in'], ['st', '"b"'], ['kw', 'fn'], ['fn', 'main'],
+        ['kw', 'if'], ['kw', 'fi'], ['kw', 'const'], ['st', '"z"'], ['cm', '# Not a heading'], ['st', '"tail"']])
+        if (!has(face(name), text)) errors.push(`no ${face(name)} ${text}`);
+      if (!got.some(([c, t]) => c.startsWith(code + ' ') && t.includes('Doc'))) errors.push('the docstring has no face');
+      if (got.some(([c, t]) => c.startsWith(code + ' ') && /Plain|define|item/.test(t))) errors.push('a face outside a grammar\'s block');
+      if (!has(code, '(define (g) 1)')) errors.push('the scheme block is not plain');
+      /* The indented Python fence (under a list item): its lines' faces as they come. */
       const ind = NOTE.indexOf('  def h');
-      const indented = runs(b, ind, 2).filter(([c]) => c.startsWith('osb '));
-      if (JSON.stringify(indented) !== JSON.stringify([['osb kw', 'def'], ['osb fn', 'h'], ['osb kw', 'return'], ['osb st', '"w"']]))
+      const indented = runs(b, ind, 2).filter(([c]) => c.startsWith(code + ' '));
+      const expected = [['kw', 'def'], ['fn', 'h'], ['kw', 'return'], ['st', '"w"']].map(([c, t]) => [face(c), t]);
+      if (JSON.stringify(indented) !== JSON.stringify(expected))
         errors.push('the indented python block: ' + JSON.stringify(indented));
       for (const l of Ed.renderBuffer(b, { from: 0, count: 100000, runs: true, html: false })) {
         const alone = Ed.renderBuffer(b, { from: l.o, count: 1, runs: true, html: false })[0];
         if (JSON.stringify(alone.runs) !== JSON.stringify(l.runs)) errors.push(`the line at ${l.o} drawn alone differs`);
       }
-      const at = NOTE.indexOf('    return');
-      for (const ch of '    y = [1, "2"]\n') { Ed.replaceText(b, at, at, ch); runs(b, 0, 12); }
-      if (!runs(b).some(([c, t]) => c === 'osb st' && t === '"2"')) errors.push('the typed string has no face');
-      Ed.replaceText(b, at, at + 17, '');
+      const at = NOTE.indexOf('    return'), typed = '    y = [1, "2"]\n';
+      for (let i = 0; i < typed.length; i++) { Ed.replaceText(b, at + i, at + i, typed[i]); runs(b, 0, 12); }
+      if (!runs(b).some(([c, t]) => c === face('st') && t === '"2"')) errors.push('the typed string has no face');
+      Ed.replaceText(b, at, at + typed.length, '');
       if (b.rope.toString() !== NOTE) errors.push('the edits did not give the text back');
       if (JSON.stringify(runs(b)) !== JSON.stringify(runs(buffer(NOTE)))) errors.push('after edits the runs differ from a fresh buffer\'s');
       errors.length ? errors.join('\n') + '\n' + got.map(r => r.join('\t')).join('\n') : 'ok'
     "#;
 
-    /// The keystroke budget in a note of 200 source blocks (Python, Rust, C, JavaScript and Nix in turn, each
-    /// syntax.rs's BLOCKS text under a headline): a character typed or taken back in a block in the middle and a
-    /// window of 60 lines around it drawn again, within 2 ms, the median of 50, the best of three; and the
-    /// window's first draw, which parses the blocks it shows (not the other 190). Ignored as the other wall-clock
-    /// tests are; run it with "a_key_in_a_note_of_200_blocks" in place of its name.
+    /// The keystroke budget in a Markdown note of 200 fences (Python, Rust, C, JavaScript and Nix in turn,
+    /// each syntax.rs's BLOCKS text under a heading): a character typed or taken back in a block in the
+    /// middle and a window of 60 lines around it drawn again, within 2 ms, the median of 50, the best of three.
+    /// Also reports the window's first draw. Like the other wall-clock tests, this is ignored by default;
+    /// filter by "a_key_in_a_note_of_200_blocks" to run it on its own.
     #[test]
     #[ignore]
     fn a_key_in_a_note_of_200_blocks_redraws_its_faces_within_its_budget() {
@@ -2804,29 +2806,29 @@ mod syntax_tests {
         let out = with_core(format!(
             "const BLOCKS = [{}];\n{}",
             blocks.join(", "),
-            ORG_BUDGET_JS
+            MARKDOWN_BUDGET_JS
         ));
         eprintln!("{out}");
         assert!(out.ends_with("\nok"), "{out}");
     }
 
-    const ORG_BUDGET_JS: &str = r#"
+    const MARKDOWN_BUDGET_JS: &str = r#"
       const Ed = globalThis.Ed, report = [];
       const LANG = { rust: 'rust', c: 'c', javascript: 'js', nix: 'nix', python: 'python' };
       let note = '';
       for (let i = 0; i < 200; i++) {
         const [grammar, block] = BLOCKS[i % BLOCKS.length];
-        note += `** Block ${i}\n#+begin_src ${LANG[grammar]}\n${block}#+end_src\n`;
+        note += `## Block ${i}\n~~~${LANG[grammar]}\n${block}~~~\n`;
       }
       const buffer = () => {
-        const b = Ed.getBufferCreate(`org-budget-${Math.random()}.org`);
+        const b = Ed.getBufferCreate(`markdown-budget-${Math.random()}.md`);
         Ed.replaceText(b, 0, b.rope.length, note);
-        Ed.switchMajorMode(b, 'org-mode');
+        Ed.switchMajorMode(b, 'markdown-mode');
         return b;
       };
       const median = v => v.sort((x, y) => x - y)[v.length >> 1];
       let ok = true;
-      const head = note.indexOf('** Block 100\n'), at = note.indexOf('\n', note.indexOf('#+begin_src', head)) + 2;
+      const head = note.indexOf('## Block 100\n'), at = note.indexOf('\n', note.indexOf('~~~', head)) + 2;
       const o = { from: Math.max(0, head - 20 * 40), count: 60, runs: true, html: false };
       let first = Infinity;
       for (let i = 0; i < 3; i++) {
@@ -2836,7 +2838,7 @@ mod syntax_tests {
         globalThis.L.call('kill-buffer', [b]);
       }
       const b = buffer();
-      if (!Ed.renderBuffer(b, o).some(l => l.runs.some(r => r.cls === 'osb kw'))) { ok = false; report.push('no keyword drawn'); }
+      if (!Ed.renderBuffer(b, o).some(l => l.runs.some(r => r.cls === 'markdown-code-block kw'))) { ok = false; report.push('no keyword drawn'); }
       let key = Infinity;
       for (let r = 0; r < 3; r++) {
         const times = [];

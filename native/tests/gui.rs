@@ -379,8 +379,8 @@ fn edwinclient_c_is_a_frame_of_edwind_in_a_window() {
     let dir = workdir("client");
     let c = common::client(&dir);
     let note = format!("{}/a.md", up.notes);
-    let args = ["--title", "org-scratch", "--socket", &up.socket, &note];
-    let Some(mut e) = Edwin::open_program(&d, &dir, &c, "-c", &args, &[], "^org-scratch$") else {
+    let args = ["--title", "notes-scratch", "--socket", &up.socket, &note];
+    let Some(mut e) = Edwin::open_program(&d, &dir, &c, "-c", &args, &[], "^notes-scratch$") else {
         return;
     };
     assert_eq!(d.prop(&e.win, "WM_CLASS"), WM_CLASS);
@@ -389,7 +389,7 @@ fn edwinclient_c_is_a_frame_of_edwind_in_a_window() {
     e.settle();
     assert_eq!(
         d.prop(&e.win, "_NET_WM_NAME"),
-        r#"_NET_WM_NAME(UTF8_STRING) = "org-scratch""#
+        r#"_NET_WM_NAME(UTF8_STRING) = "notes-scratch""#
     );
     e.typed(":wq").key("Return");
     assert_eq!(e.exit(), 0, "{}", e.stderr());
@@ -730,11 +730,11 @@ fn the_window_is_edwin_and_title_names_it_for_good() {
     e.typed(":q").key("Return");
     assert_eq!(e.exit(), 0, "{}", e.stderr());
     for flag in [
-        &["--title", "org-scratch"][..],
-        &["--title=org-scratch"][..],
+        &["--title", "notes-scratch"][..],
+        &["--title=notes-scratch"][..],
     ] {
         let args = [flag, &["a.txt"]].concat();
-        let Some(mut e) = Edwin::open_program(&d, &dir, BIN, "--gui", &args, &[], "^org-scratch$")
+        let Some(mut e) = Edwin::open_program(&d, &dir, BIN, "--gui", &args, &[], "^notes-scratch$")
         else {
             return;
         };
@@ -745,9 +745,9 @@ fn the_window_is_edwin_and_title_names_it_for_good() {
         for (prop, value) in [
             (
                 "_NET_WM_NAME",
-                r#"_NET_WM_NAME(UTF8_STRING) = "org-scratch""#,
+                r#"_NET_WM_NAME(UTF8_STRING) = "notes-scratch""#,
             ),
-            ("WM_NAME", r#"WM_NAME(STRING) = "org-scratch""#),
+            ("WM_NAME", r#"WM_NAME(STRING) = "notes-scratch""#),
         ] {
             assert_eq!(d.prop(&e.win, prop), value, "{flag:?}");
         }

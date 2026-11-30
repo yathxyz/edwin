@@ -12,9 +12,9 @@
    "title": "Vocabulary",
    "path": "cards/vocab.md"
   },
-  "gamma/delta.org": {
+  "gamma/delta.md": {
    "title": "Delta",
-   "path": "gamma/delta.org"
+   "path": "gamma/delta.md"
   },
   "journal/2026-10-01.md": {
    "title": "2026-10-01",
@@ -54,7 +54,7 @@
    "src": "alpha.md#5",
    "srcFile": "alpha.md",
    "dst": "gamma/delta",
-   "dstFile": "gamma/delta.org",
+   "dstFile": "gamma/delta.md",
    "kind": "wiki",
    "label": null,
    "line": 7,
@@ -64,7 +64,7 @@
    "src": "alpha.md#5",
    "srcFile": "alpha.md",
    "dst": "Big Delta",
-   "dstFile": "gamma/delta.org",
+   "dstFile": "gamma/delta.md",
    "kind": "wiki",
    "label": null,
    "line": 7,
@@ -103,7 +103,7 @@
   {
    "src": "alpha.md#5",
    "srcFile": "alpha.md",
-   "dst": "https://example.org/docs",
+   "dst": "https://example.net/docs",
    "dstFile": null,
    "kind": "url",
    "label": "docs",
@@ -137,7 +137,7 @@
    "dstFile": "beta.md",
    "kind": "wiki",
    "label": null,
-   "line": 19,
+   "line": 20,
    "path": "alpha.md"
   },
   {
@@ -171,54 +171,54 @@
    "path": "cards/vocab.md"
   },
   {
-   "src": "gamma/delta.org",
-   "srcFile": "gamma/delta.org",
+   "src": "gamma/delta.md",
+   "srcFile": "gamma/delta.md",
    "dst": "Alpha",
    "dstFile": "alpha.md",
    "kind": "wiki",
    "label": null,
    "line": 8,
-   "path": "gamma/delta.org"
+   "path": "gamma/delta.md"
   },
   {
-   "src": "gamma/delta.org",
-   "srcFile": "gamma/delta.org",
-   "dst": "id:7d3e5c10-0000-4000-8000-000000000002",
+   "src": "gamma/delta.md",
+   "srcFile": "gamma/delta.md",
+   "dst": "brain:markdown-id:7d3e5c10-0000-4000-8000-000000000002",
    "dstFile": "beta.md",
-   "kind": "title",
+   "kind": "brain",
    "label": "see beta",
    "line": 8,
-   "path": "gamma/delta.org"
+   "path": "gamma/delta.md"
   },
   {
-   "src": "gamma/delta.org",
-   "srcFile": "gamma/delta.org",
-   "dst": "file:../beta.md",
+   "src": "gamma/delta.md",
+   "srcFile": "gamma/delta.md",
+   "dst": "../beta.md",
    "dstFile": "beta.md",
    "kind": "file",
-   "label": null,
+   "label": "Beta",
    "line": 9,
-   "path": "gamma/delta.org"
+   "path": "gamma/delta.md"
   },
   {
-   "src": "gamma/delta.org",
-   "srcFile": "gamma/delta.org",
-   "dst": "https://example.org",
+   "src": "gamma/delta.md",
+   "srcFile": "gamma/delta.md",
+   "dst": "https://example.net",
    "dstFile": null,
    "kind": "url",
    "label": "a site",
    "line": 9,
-   "path": "gamma/delta.org"
+   "path": "gamma/delta.md"
   },
   {
-   "src": "gamma/delta.org#11",
-   "srcFile": "gamma/delta.org",
+   "src": "gamma/delta.md#11",
+   "srcFile": "gamma/delta.md",
    "dst": "Alpha#^links",
    "dstFile": "alpha.md",
    "kind": "ref",
    "label": null,
-   "line": 16,
-   "path": "gamma/delta.org"
+   "line": 15,
+   "path": "gamma/delta.md"
   },
   {
    "src": "journal/2026-10-01.md#1",
@@ -241,13 +241,23 @@
    "path": "journal/2026-10-01.md"
   },
   {
+   "src": "journal/2026-10-01.md#1",
+   "srcFile": "journal/2026-10-01.md",
+   "dst": "../alpha.md",
+   "dstFile": "alpha.md",
+   "kind": "file",
+   "label": "Alpha",
+   "line": 4,
+   "path": "journal/2026-10-01.md"
+  },
+  {
    "src": "tasks.md#1",
    "srcFile": "tasks.md",
    "dst": "Beta",
    "dstFile": "beta.md",
    "kind": "wiki",
    "label": null,
-   "line": 7,
+   "line": 8,
    "path": "tasks.md"
   },
   {
@@ -257,22 +267,22 @@
    "dstFile": "beta.md",
    "kind": "wiki",
    "label": null,
-   "line": 13,
+   "line": 14,
    "path": "tasks.md"
   }
  ],
  "backlinks": {
   "beta.md": 10,
-  "gamma/delta.org": 2,
+  "gamma/delta.md": 2,
   "sub/alpha.md": 1,
-  "alpha.md": 6
+  "alpha.md": 7
  },
  "outlinks": {
   "alpha.md": 8,
   "beta.md": 2,
   "cards/vocab.md": 1,
-  "gamma/delta.org": 4,
-  "journal/2026-10-01.md": 2,
+  "gamma/delta.md": 4,
+  "journal/2026-10-01.md": 3,
   "tasks.md": 2
  }
 }

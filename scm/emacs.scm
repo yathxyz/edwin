@@ -315,7 +315,6 @@ itself. gc and M-; both use this."
 (set-comment-syntax! 'fundamental-mode "#")
 (set-comment-syntax! 'scheme-mode ";;")
 (set-comment-syntax! 'scheme-interaction-mode ";;")
-(set-comment-syntax! 'org-mode "#")
 
 (define-command (comment-line n)
   "Toggle a comment, in the mode's comment syntax, on the current line and the N-1 after it, or on the lines of

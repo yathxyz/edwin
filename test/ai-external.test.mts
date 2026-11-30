@@ -266,7 +266,8 @@ test('share the chat view without replay; mediate exact one-shot permissions and
   await redraw('AI disclosure ready: M-x ai-review-disclosure', signal);
   await review('disclosure', 'Send these sources to the recipient?', true, signal, text => assert.match(text, /First external prompt/));
   const exported = await p.next(); assert.equal(exported.method, 'session/prompt');
-  assert.match(exported.params.prompt[0].text, /First external prompt/);
+  assert.equal(exported.params.prompt[0].text,
+    '# Earlier messages typed by the user (explicit export)\n\n## Message 1\n\n~~~text\nFirst external prompt\n~~~');
   assert.doesNotMatch(exported.params.prompt[0].text, /Scheme generated|Imported private|Recorded prefix/);
   reply(p, exported, 'Export received.');
   await redraw(s => s.includes('Export received.') && !s.includes('pending):'), signal);

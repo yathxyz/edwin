@@ -465,9 +465,9 @@ test('R4.11 served boot: no frame, the shipped Scheme loaded, nothing read from 
 test('E3 H3 gap 4: served boot evaluates the shipped Scheme without buffers; the buffer list is *scratch* and *Messages*', () => {
   assert.deepEqual(E.buffers.map((b: EdwinCore) => b.name).sort(), ['*Messages*', '*scratch*']);
   assert.equal(Number(L.evalText('(length (buffer-list))')), 2);
-  /* The sources were evaluated all the same: emacs.scm, evil.scm, org.scm, markdown.scm (through org's require) and init.scm. */
-  for (const f of ['emacs', 'evil', 'org', 'markdown', 'notes-syntax', 'address', 'ai', 'init']) assert.equal(L.truthy(L.evalText(`(featurep '${f})`)), true, `(provide '${f})`);
-  assert.ok(L.isCommand(L.intern('markdown-todo-cycle')) && L.isCommand(L.intern('evil-normal-state')) && L.isCommand(L.intern('org-todo')));
+  /* The shipped Scheme and init.scm were evaluated without visiting them. */
+  for (const f of ['emacs', 'evil', 'markdown', 'notes-syntax', 'address', 'ai', 'init']) assert.equal(L.truthy(L.evalText(`(featurep '${f})`)), true, `(provide '${f})`);
+  assert.ok(L.isCommand(L.intern('markdown-todo-cycle')) && L.isCommand(L.intern('evil-normal-state')));
   assert.equal(Ed.getBuffer('emacs.scm'), null); assert.equal(Ed.getBuffer('init.scm'), null);
 });
 
@@ -902,13 +902,13 @@ test('R4.27, R4.28 a :where server command runs on edwind; its edits come back a
   c.close();
 });
 
-test('hypernotes H1: C-c C-c in a frame runs the block in edwind, in Org and markdown; the result arrives as this frame\'s edit', async () => {
-  const id = note('h1.org', '#+begin_src scheme\n(* 6 7)\n#+end_src\n');
+test('hypernotes H1: C-c C-c runs a Markdown block in edwind; the result arrives as this frame\'s edit', async () => {
+  const id = note('h1-unnamed.md', '```scheme\n(* 6 7)\n```\n');
   const b = await sync.open(id); show(b);
   b.pt = b.text.indexOf('(* 6');
   await keys('C-c C-c');
-  await until(() => /#\+RESULTS:\n: 42\n/.test(b.text), 'the Org result');
-  assert.equal(b.text, '#+begin_src scheme\n(* 6 7)\n#+end_src\n\n#+RESULTS:\n: 42\n');
+  const expected = '```scheme\n(* 6 7)\n```\n\n```result\n42\n```\n';
+  await until(() => b.text === expected, 'the unnamed block result');
   assert.equal(b.hist[b.hist.length - 1].cid, sync.cid, 'the result is this frame\'s edit');
   assert.equal(await serverText(id), b.text);
   const md = await sync.open(note('h1.md', '```scheme {#a}\n(define h1-x (string-append "x" "y"))\nh1-x\n```\n')); show(md);

@@ -16,11 +16,12 @@
    "line": 15,
    "fields": {
     "session": "tmux:agent-1",
-    "target": "@devbox"
+    "target": "@devbox",
+    "priority": "B"
    }
   },
   {
-   "id": "alpha.md:19",
+   "id": "alpha.md:20",
    "node": "alpha.md#13",
    "kw": "DONE",
    "title": "Read [[Beta]] again",
@@ -31,14 +32,14 @@
    "tags": [],
    "prompt": "",
    "path": "alpha.md",
-   "line": 19,
+   "line": 20,
    "fields": {}
   },
   {
-   "id": "gamma/delta.org:11",
-   "node": "gamma/delta.org#11",
+   "id": "gamma/delta.md:11",
+   "node": "gamma/delta.md#11",
    "kw": "TODO",
-   "title": "Write the Org section",
+   "title": "Write the Markdown section #work",
    "priority": "A",
    "scheduled": "2026-10-20",
    "deadline": "2026-10-25",
@@ -46,16 +47,18 @@
    "tags": [
     "work"
    ],
-   "prompt": "Body of the Org task, which refers to ((Alpha#^links)).",
-   "path": "gamma/delta.org",
+   "prompt": "Body of the task, which refers to ((Alpha#^links)).",
+   "path": "gamma/delta.md",
    "line": 11,
    "fields": {
-    "id": "22222222-2222-4333-8444-555555555555"
+    "priority": "A",
+    "scheduled": "2026-10-20",
+    "deadline": "2026-10-25"
    }
   },
   {
-   "id": "gamma/delta.org:17",
-   "node": "gamma/delta.org#17",
+   "id": "gamma/delta.md:17",
+   "node": "gamma/delta.md#17",
    "kw": "DONE",
    "title": "A finished subtask",
    "priority": null,
@@ -64,9 +67,11 @@
    "closed": "2026-10-02",
    "tags": [],
    "prompt": "",
-   "path": "gamma/delta.org",
+   "path": "gamma/delta.md",
    "line": 17,
-   "fields": {}
+   "fields": {
+    "closed": "2026-10-02"
+   }
   },
   {
    "id": "journal/2026-10-01.md:3",
@@ -99,11 +104,12 @@
    "fields": {
     "session": "tmux:agent-x",
     "dispatched": "2026-10-01T10:00",
-    "target": "@devbox"
+    "target": "@devbox",
+    "priority": "B"
    }
   },
   {
-   "id": "tasks.md:8",
+   "id": "tasks.md:9",
    "node": "tasks.md#1",
    "kw": "NEXT",
    "title": "Follow up with the team #urgent",
@@ -116,11 +122,14 @@
    ],
    "prompt": "",
    "path": "tasks.md",
-   "line": 8,
-   "fields": {}
+   "line": 9,
+   "fields": {
+    "scheduled": "2026-10-20",
+    "deadline": "2026-10-25"
+   }
   },
   {
-   "id": "tasks.md:11",
+   "id": "tasks.md:12",
    "node": "tasks.md#1",
    "kw": "DOING",
    "title": "Something happening now",
@@ -131,29 +140,14 @@
    "tags": [],
    "prompt": "- a child bullet with detail",
    "path": "tasks.md",
-   "line": 11,
-   "fields": {}
-  },
-  {
-   "id": "tasks.md:13",
-   "node": "tasks.md#1",
-   "kw": "WAITING",
-   "title": "on [[Beta]] to answer",
-   "priority": null,
-   "scheduled": null,
-   "deadline": null,
-   "closed": null,
-   "tags": [],
-   "prompt": "",
-   "path": "tasks.md",
-   "line": 13,
+   "line": 12,
    "fields": {}
   },
   {
    "id": "tasks.md:14",
    "node": "tasks.md#1",
-   "kw": "DONE",
-   "title": "Finished long ago",
+   "kw": "WAITING",
+   "title": "on [[Beta]] to answer",
    "priority": null,
    "scheduled": null,
    "deadline": null,
@@ -167,8 +161,8 @@
   {
    "id": "tasks.md:15",
    "node": "tasks.md#1",
-   "kw": "CANCELLED",
-   "title": "Not doing this",
+   "kw": "DONE",
+   "title": "Finished long ago",
    "priority": null,
    "scheduled": null,
    "deadline": null,
@@ -180,8 +174,23 @@
    "fields": {}
   },
   {
-   "id": "tasks.md:17",
-   "node": "tasks.md#17",
+   "id": "tasks.md:16",
+   "node": "tasks.md#1",
+   "kw": "CANCELLED",
+   "title": "Not doing this",
+   "priority": null,
+   "scheduled": null,
+   "deadline": null,
+   "closed": null,
+   "tags": [],
+   "prompt": "",
+   "path": "tasks.md",
+   "line": 16,
+   "fields": {}
+  },
+  {
+   "id": "tasks.md:18",
+   "node": "tasks.md#18",
    "kw": "LATER",
    "title": "A heading task",
    "priority": null,
@@ -191,11 +200,11 @@
    "tags": [],
    "prompt": "",
    "path": "tasks.md",
-   "line": 17,
+   "line": 18,
    "fields": {}
   },
   {
-   "id": "tasks.md:21",
+   "id": "tasks.md:22",
    "node": "tasks.md#^hold-1",
    "kw": "HOLD",
    "title": "Another heading task",
@@ -206,7 +215,7 @@
    "tags": [],
    "prompt": "",
    "path": "tasks.md",
-   "line": 21,
+   "line": 22,
    "fields": {}
   }
  ]

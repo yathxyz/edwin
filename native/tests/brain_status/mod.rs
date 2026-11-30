@@ -23,7 +23,7 @@ fn setup(name: &str) -> PathBuf {
 (define-command (fixture-dates)
   (let ((b (get-buffer-create " *fixture dates*")))
     (with-current-buffer b
-      (insert (org-parse-date "+3d") "\n" (org-parse-date "mon") "\n")
+      (insert (notes-parse-date "+3d") "\n" (notes-parse-date "mon") "\n")
       (write-region #f #f "dates.out"))
     (kill-buffer b)))
 (define-command (fixture-normal)
@@ -214,7 +214,17 @@ fn actions_confirm_argv_and_rollback_without_blocking_terminal_input() {
     let before = calls(&dir, show);
     action(&mut t, "l", b"Incoming note");
     assert_eq!(calls(&dir, show), before + 1, "backlinks must fetch the selected task");
+    dump(&mut t);
+    let backlinks = read(dir.join("status.out"));
+    assert!(backlinks.contains("# Show backlinks: Renamed task"), "{backlinks}");
+    assert!(backlinks.contains("- [Incoming note](brain:back-id) · note"), "{backlinks}");
     t.keys("q");
+    go(&mut t, "Renamed task");
+    action(&mut t, "l", b"Incoming note");
+    go(&mut t, "Incoming note");
+    action(&mut t, "\r", b"The incoming note body");
+    argv(&dir, r#"["--json","show","--","back-id"]"#);
+    action(&mut t, "\x18B", b"Renamed task");
     go(&mut t, "Renamed task");
     action(&mut t, "o", b"Linked body opened");
     argv(&dir, r#"["--json","show","--","linked-id"]"#);

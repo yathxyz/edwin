@@ -173,8 +173,8 @@ async function formatBuffer(b: EdBuffer): Promise<boolean> {
 }
 
 /* ---------- format-on-save-mode: the formatter runs before a save the user typed ----------
-   Saving is synchronous (save-buffer, and the callers that save and go straight on: vc's offer to save, org's
-   autosave, C-x C-c's !), and a formatter is a child to wait for. So the formatting is done before a command
+   Saving is synchronous (save-buffer, and the callers that save and go straight on: vc's offer to save,
+   C-x C-c's !), and a formatter is a child to wait for. So the formatting is done before a command
    that saves runs, when the command loop calls it (Ed.callInteractively asks hooks.formatOnSave, below): the
    current buffer for SPC f s, C-x C-s and M-x save-buffer, :w without a file name, :wq, :x and ZZ; every buffer
    they save for :wa, :wqa and :xa. A save from code formats nothing. A buffer is formatted when

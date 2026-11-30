@@ -12,8 +12,8 @@ import type { By } from './proto.mts';
 
 import '../src/babel-core.ts';
 
-const { install: installReader, syntaxArg } = globalThis.EdBabelCore;
-export const { parse, resultText, expand, tangleFiles, delimited, orgTable, markdownAttrs, orgArgs, babelTanglePlan } = globalThis.EdBabelCore;
+const { install: installReader } = globalThis.EdBabelCore;
+export const { parse, resultText, expand, tangleFiles, delimited, markdownAttrs, babelTanglePlan } = globalThis.EdBabelCore;
 
 export const name = 'babel';
 export async function install(srv: Server): Promise<void> {
@@ -27,10 +27,10 @@ export async function install(srv: Server): Promise<void> {
   /* The shared buffer of a note (an id as wb and the board name it: notes-relative, ~/… or absolute), for
      babel-run; the file is opened when no buffer has it. */
   D('%babel-note-buffer', 'file', 'The shared buffer of FILE (a notes-relative, ~/ or absolute path), opened when needed.', ([file]) => sbufOf(S.str(file, '%babel-note-buffer'), false).ed);
-  D('%babel-tangle', 'text syntax base directory note', 'Tangle TEXT relative to NOTE through the shared buffers, as one tracked job. Return the files written.', () => {
+  D('%babel-tangle', 'text base directory note', 'Tangle Markdown TEXT relative to NOTE through the shared buffers, as one tracked job. Return the files written.', () => {
     throw new S.SchemeError('cannot-block', '%babel-tangle: cannot wait here', []);
-  }, function* ([text, syn, base, dir, note]) {
-    const args = { text: S.str(text, '%babel-tangle'), syntax: syntaxArg(S, syn, '%babel-tangle'), base: S.str(base, '%babel-tangle') };
+  }, function* ([text, base, dir, note]) {
+    const args = { text: S.str(text, '%babel-tangle'), base: S.str(base, '%babel-tangle') };
     const directory = dir === false ? null : S.str(dir, '%babel-tangle'), source = S.str(note, '%babel-tangle');
     const cur = srv.threads?.current, by: By = cur ? cur.by : { kind: 'server', thread: 'babel-tangle' };
     const owner = srv.Ed.E.current;

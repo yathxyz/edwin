@@ -41,10 +41,10 @@ Object.assign(host, {
   },
 });
 const Ed = loadEdwin(host), E = Ed.E;
-const { L, Org, EdStartScreen } = globalThis as typeof globalThis & { L: Edwin; Org: Edwin; EdStartScreen: Edwin };
+const { L, Notes, EdStartScreen } = globalThis as typeof globalThis & { L: Edwin; Notes: Edwin; EdStartScreen: Edwin };
 Ed.boot({ host, deferUserInit: true });
 await Ed.whenIdle();
-Org.ORG.now = () => new Date(2026, 10, 10, 9);
+Notes.now = () => new Date(2026, 10, 10, 9);
 
 function show(recent: string[]) {
   host.storage.set('edwin:recentf', JSON.stringify(recent));

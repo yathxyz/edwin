@@ -582,7 +582,7 @@ function substitutionFolds(b: EdBuffer, owners: EdFold[]) {
   return native.length ? native : null;
 }
 /* Put OUT, the :s result for SEG (the text from S to E), in the buffer: one replacement of the range,
-   one log entry, one undo step. Org unfolds what an edit overlaps, so with folds the lines are
+   one log entry, one undo step. Outline folding unfolds what an edit overlaps, so with folds the lines are
    compared first: a fold the replacement overlaps though no changed line does (a folded subtree with
    no match) is put back after it, moved by the changes before it. Its hidden text is the same. */
 function replaceSubstituted(b: EdBuffer, s: number, e: number, out: string, seg?: string) {

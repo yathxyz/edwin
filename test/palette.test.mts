@@ -31,7 +31,7 @@ async function withBrain(overrides: Partial<Brain>, use: () => Promise<void>) {
   try { await use(); } finally { globals.EdBrainPicker = before; }
 }
 
-const note = { id: 'fixture-note', kind: 'note', title: 'Palette fixture needle', annotation: 'notes/needle.org' };
+const note = { id: 'fixture-note', kind: 'note', title: 'Palette fixture needle', annotation: 'notes/needle.md' };
 const task = { id: 'fixture-task', kind: 'task', title: 'Palette fixture needle', annotation: 'open' };
 
 test('both keymaps open one palette with six grouped sources and active command bindings', async () => {
