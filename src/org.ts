@@ -1353,7 +1353,7 @@ async function makeFile(rel: string, text: string) {
     Ed.Store.set(rel, text); indexDirty();
     return true;
   }
-  if (Ed.sync.state !== 'online') signal('user-error', 'Not connected to edwind');
+  if (Ed.sync.state !== 'online') signal('user-error', 'These notes are stored by edwind. Start it with `edwin --daemon` if needed, then reconnect.');
   const b = await Ed.sync.open(rel, { create: true }).catch(e => signal('file-error', `Cannot make ${rel}: ${e && e.message ? e.message : e}`) as never);
   if (!b || b.rope.length) return false;
   Ed.replaceText(b, 0, 0, text);

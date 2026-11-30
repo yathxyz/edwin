@@ -59,7 +59,13 @@ model. Custom tools always require an exact live review. :confirm #t requests re
                                    (string->list base)))))
     (if (string-null? clean) "chat" (if (> (string-length clean) 64) (substring clean 0 64) clean))))
 
-(define (pi--session buf) (%pi-session (pi--session-name buf) #f #f #f pi-system-prompt))
+(define (pi--require-edwind)
+  (unless (bound? '%pi-session)
+    (user-error "pi agent turns need edwind for the saved session, model backend and tool approval. Start edwind with `edwin --daemon`, then connect with `edwinclient`.")))
+
+(define (pi--session buf)
+  (pi--require-edwind)
+  (%pi-session (pi--session-name buf) #f #f #f pi-system-prompt))
 
 ;; The prompt: the text after the last "## You" line, or the whole note when it has none.
 (define (pi--prompt-start)
@@ -101,7 +107,9 @@ model. Custom tools always require an exact live review. :confirm #t requests re
 (define-command (pi)
   "Visit the chat note pi/NAME.md of the default session (pi-default-session)."
   (interactive)
-  (find-file (string-append "pi/" pi-default-session ".md")))
+  (let ((file (string-append "pi/" pi-default-session ".md")))
+    (when (bound? '%pi-prepare-local-note) (%pi-prepare-local-note file))
+    (find-file file)))
 
 ;; A chat note under pi/ opens ready to type in: an empty one gets its first heading, and point goes to the
 ;; end. This is a find-file-hook, not the end of the command, because in a served frame find-file returns
@@ -129,7 +137,7 @@ While a tool waits for approval, open the exact review in the frame that started
 
 (define-command (pi-steer text)
   "Give the running agent of this note TEXT to consider before its next model call."
-  (interactive "sSteer pi: ") (:where 'server)
+  (interactive (begin (pi--require-edwind) "sSteer pi: ")) (:where 'server)
   (let ((s (pi--session (current-buffer))))
     (unless (%pi-running? s) (user-error "pi: the agent is not running (C-c RET sends)"))
     (%pi-steer s text)
@@ -145,7 +153,7 @@ While a tool waits for approval, open the exact review in the frame that started
 
 (define-command (pi-model backend tier)
   "Switch this note's session to BACKEND and TIER (default, quick, …). Only loopback reuses conversation history."
-  (interactive "sBackend (gptel-backends lists them): \nsTier (default): ") (:where 'server)
+  (interactive (begin (pi--require-edwind) "sBackend (gptel-backends lists them): \nsTier (default): ")) (:where 'server)
   (%pi-set-model (pi--session (current-buffer)) backend (if (string-null? tier) "default" tier))
   (message "pi: ~a now uses ~a ~a" (pi--session-name (current-buffer)) backend (if (string-null? tier) "default" tier)))
 

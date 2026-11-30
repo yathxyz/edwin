@@ -538,15 +538,16 @@ function currentView() {
   return v && alive(v) ? v : fail('This is not an open history view');
 }
 
+const JOURNAL_NEEDS_EDWIND = 'Buffer history reads the journal edwind keeps for shared buffers. Start edwind with `edwin --daemon`, then open the file with `edwinclient`. For local edits use M-x undo-tree-visualize.';
 function open(kind: 'tree' | 'journal') {
   let b = E.current, w = E.sel!;
   const old = ofBuffer.get(b);
   if (old && alive(old)) {
     if (old.state.kind === kind) { Ed.selectWindow(old.sideWin); return false; }
-    if (kind === 'journal' && !old.source.shared) return fail('This buffer is not shared with edwind');
+    if (kind === 'journal' && !old.source.shared) return fail(JOURNAL_NEEDS_EDWIND);
     close(old, true); b = E.current; w = E.sel!;
   }
-  if (kind === 'journal' && !b.shared) return fail('This buffer is not shared with edwind');
+  if (kind === 'journal' && !b.shared) return fail(JOURNAL_NEEDS_EDWIND);
   if (!w || w.buffer !== b || b.minibuf) return fail('Open history from a window showing the source buffer');
   const state = kind === 'tree' ? makeTree(b) : { kind, wanted: null, shown: null, running: false, restoring: false };
   const opening = b.text, sourceStart = w.start;

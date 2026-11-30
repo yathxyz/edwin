@@ -1792,8 +1792,12 @@ function newInline(frame: EdFrame, buffer: SyncBuffer, ticket: string, manual: b
 }
 function triggerInline(manual: boolean) {
   const f = E.frame, b = f?.sel?.buffer as SyncBuffer | undefined;
-  if (!f || !b?.shared || !b.file || sync.state !== 'online') {
-    if (manual) signal('user-error', 'Inline completion needs a writable file buffer attached to edwind');
+  if (!sync.started || sync.state !== 'online' || !f || !b?.shared || !b.file) {
+    if (manual) {
+      if (!sync.started) signal('user-error', 'Inline AI completion needs edwind for the configured model controller and source disclosure policy. Start edwind with `edwin --daemon`, then connect with `edwinclient`.');
+      if (sync.state !== 'online') signal('user-error', 'Inline AI completion needs the edwind connection; reconnect to continue.');
+      signal('user-error', 'Inline completion needs a writable file buffer attached to edwind');
+    }
     return;
   }
   clearInlineTimer();
@@ -1931,7 +1935,7 @@ function defineStubs(entries: SyncBootstrapReadyMsg['stubs']) {
   const stubs = new Map<string, SchemeProcedure>();
   for (const [name, args] of entries) {
     if (L.get(name) !== undefined) continue;
-    const f = L.D<SchemeProcedure>(name, args, SERVER_DOC_SUFFIX, () => signal('server-only', name, `runs in edwind: declare the command (:where 'server)`));
+    const f = L.D<SchemeProcedure>(name, args, SERVER_DOC_SUFFIX, () => signal('server-only', name, `runs in edwind, not in this frame: use edwinclient -e, or declare the command (:where 'server)`));
     f.where = 'server'; stubs.set(name, f);
   }
   if (stubs.size) undocumentedStubs = stubs;

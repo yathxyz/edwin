@@ -973,7 +973,7 @@ test('Org commands exist after boot (R9.1: boot runs after every file)', () => {
     assert.ok(ed.L.isCommand(ed.L.intern(c)), c);
 });
 
-test('with no edwind there is no brain: its commands say so, and id: links and dailies stay in the file store', async () => {
+test('without a local process runner or edwind, Brain reports its transport options and local notes still work', async () => {
   const messages = (): string => ed.Ed.getBuffer('*Messages*').text;
   const said = async (what: string) => { for (let i = 0; i < 200 && !messages().includes(what); i++) await new Promise(r => setTimeout(r, 5)); assert.ok(messages().includes(what), what); };
   const lineAt = () => ed.text().split('\n')[ed.Ed.lineNoB(ed.E.current, ed.point()) - 1];
@@ -982,29 +982,29 @@ test('with no edwind there is no brain: its commands say so, and id: links and d
   await ed.type('i[[id:entry-id][there]] [[id:nowhere][lost]]'); await ed.keys('ESC');
   const from = ed.E.current;
   for (const k of ['SPC n r f', 'SPC n r i']) { await ed.keys(k); assert.equal(ed.E.mini, null, 'nothing is asked for'); }
-  await said('No brain here: this Edwin is not attached to edwind');
+  const unavailable = 'This frame cannot run the Brain CLI';
+  await said(`${unavailable}. Use desktop \`edwin\``);
   await ed.keys('SPC n r b'); await said('No note at point');
   from.pt = from.text.indexOf('nowhere');
   await assert.rejects(ed.Ed.callInteractively(ed.L.intern('org-open-at-point')), /Cannot find entry with ID "nowhere"/);
   from.pt = 3;
   await ed.Ed.callInteractively(ed.L.intern('org-open-at-point'));
   assert.equal(ed.E.current.name, 'held.org'); assert.equal(lineAt(), '* Entry');
-  const before = messages().split('No brain here').length;
+  const count = () => messages().split(unavailable).length, before = count();
   await ed.keys('SPC n r b');
-  for (let i = 0; i < 200 && messages().split('No brain here').length === before; i++) await new Promise(r => setTimeout(r, 5));
-  assert.equal(messages().split('No brain here').length, before + 1, 'a note at point, and still no brain to ask');
+  for (let i = 0; i < 200 && count() === before; i++) await new Promise(r => setTimeout(r, 5));
+  assert.equal(count(), before + 1, 'a note at point, and still no Brain transport');
   const d = new Date(), day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   await ed.keys('SPC n r d t');
   for (let i = 0; i < 200 && ed.E.current.name === 'held.org'; i++) await new Promise(r => setTimeout(r, 5));
   assert.match(ed.Ed.Store.get(`daily/${day}.org`), new RegExp(`^:PROPERTIES:\\n:ID: [0-9a-f-]{36}\\n:END:\\n#\\+title: ${day}\\n\\* \\d\\d:\\d\\d \\n$`));
   assert.match(lineAt(), /^\* \d\d:\d\d $/);
-  // Tasks are brain's alone: no agenda is made, and no title is asked for.
-  const count = () => messages().split('No brain here').length, n = count();
+  const n = count();
   await ed.keys('SPC m a a');
   for (let i = 0; i < 200 && count() === n; i++) await new Promise(r => setTimeout(r, 5));
   assert.equal(count(), n + 1); assert.equal(ed.Ed.getBuffer('*Agenda*'), null);
   await ed.keys('SPC o');
-  assert.equal(ed.E.mini, null, 'no title is asked for'); assert.equal(count(), n + 2);
+  assert.equal(ed.Ed.getBuffer('*Task*'), null); assert.equal(count(), n + 2);
   for (const c of ['org-agenda', 'org-capture', 'org-todo-list', 'org-capture-finalize']) assert.ok(!ed.L.isCommand(ed.L.intern(c)), `${c} is gone`);
 });
 

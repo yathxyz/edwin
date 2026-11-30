@@ -685,7 +685,7 @@ test('imenu lists the headings (not those inside fences); consult-imenu uses the
 
 test('markdown-unlinked-mentions runs on the server (:where server); in a frame runtime it says so', () => {
   assert.equal(ev('(command-where \'markdown-unlinked-mentions)').name, 'server');
-  assert.throws(() => ev('(markdown-unlinked-mentions)'), /needs the notes index of the server/);
+  assert.throws(() => ev('(markdown-unlinked-mentions)'), /requires edwind's notes index.*edwin --daemon/);
 });
 
 test('Org: a native fold skips the hidden block opener after an edit at its end', async () => {
@@ -834,18 +834,18 @@ test('R10.5 font-lock is incremental: a keystroke in a 10,000-line page re-fonti
 const Ed_bol = (b: Edwin, p: number) => (globalThis as Globals).Ed.bol(b.rope, p), Ed_eol = (b: Edwin, p: number) => (globalThis as Globals).Ed.eol(b.rope, p);
 const stats = () => Object.fromEntries((globalThis as Globals).L.arr(ev('(markdown-stats)')).map((p: Edwin) => [p.car.name, p.cdr]));
 
-test('hypernotes H1: C-c C-c on a source block reaches babel-execute-src-block in markdown and Org; without edwind it says where blocks run', async () => {
+test('C-c C-c on a Markdown or Org block explains how to run it on a host without Babel', async () => {
   const b = await page('```scheme {#n}\n(+ 1 2)\n```\n');
   ev('(goto-char 15)');
   await ed.keys('C-c C-c');
-  assert.equal(ed.E.echo, 'Blocks run in edwind; this Edwin has no server');
+  assert.match(ed.E.echo, /Use standalone desktop Edwin, or start edwind with edwin --daemon/);
   assert.equal(b.text, '```scheme {#n}\n(+ 1 2)\n```\n', 'nothing ran');
   await ed.type(':e babel.org\n');
   ev('(insert "* H\\n#+name: n\\n#+begin_src scheme\\n(+ 1 2)\\n#+end_src\\n\\n- [ ] item\\n")');
   for (const p of ['#+name', '(+ 1', '#+end_src']) {
     ev(`(goto-char ${ed.text().indexOf(p) + 2})`); ed.E.echo = '';
     await ed.keys('C-c C-c');
-    assert.equal(ed.E.echo, 'Blocks run in edwind; this Edwin has no server', p);
+    assert.match(ed.E.echo, /Use standalone desktop Edwin, or start edwind with edwin --daemon/, p);
   }
   ev(`(goto-char ${ed.text().indexOf('item') + 1})`);
   await ed.keys('C-c C-c');

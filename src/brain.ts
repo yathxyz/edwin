@@ -70,8 +70,14 @@ const { bol, eol, lineNoB, lineStartB } = Ed;
 
 /* ---------- asking ---------- */
 const attached = () => !!(Ed.sync && Ed.sync.started);
-const NO_EDWIND = 'No brain here: this Edwin is not attached to edwind';
 const useCli = () => !!Ed.host.runProgram && L.get('brain-program') !== false;
+const hasBrain = () => useCli() || attached();
+function noBrain() {
+  return Ed.host.runProgram
+    ? 'Brain’s legacy transport uses edwind’s credentials. Set brain-program to "brain" for local use, or start edwind with `edwin --daemon` and open `edwinclient`.'
+    : 'This frame cannot run the Brain CLI. Use desktop `edwin`, or start edwind with `edwin --daemon` and connect to it for legacy Brain access.';
+}
+function requireBrain() { if (!hasBrain()) signal('user-error', noBrain()); }
 
 /* The native process primitive: strings and argv go in, a Scheme vector of status and text comes out. */
 if (Ed.host.kind === 'native') L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT CANCEL',
@@ -161,11 +167,13 @@ async function cliReply(cmd: string, ref: unknown, fields: unknown, onCancel?: (
 
 /* One question to the legacy daemon; file operations are unrelated to Brain transport. */
 async function legacyReply(cmd: string, ...args: unknown[]): Promise<BrainReply> {
-  if (!attached()) return { error: { condition: 'brain-unavailable', report: NO_EDWIND } };
+  if (!attached()) return { error: { condition: 'brain-unavailable', report: noBrain() } };
   const r = await Ed.sync.call({ cmd, args });
   if (!r.error) return { value: r.value, legacy: true };
   const { condition, report, currentBody } = r.error;
-  return { error: { condition, report: condition === 'offline' ? 'Not connected to edwind' : report || condition, ...(typeof currentBody === 'string' ? { currentBody } : {}) } };
+  return { error: { condition, report: condition === 'offline'
+    ? 'Not connected to edwind for legacy Brain access. Start it with `edwin --daemon` if needed, then reconnect.'
+    : report || condition, ...(typeof currentBody === 'string' ? { currentBody } : {}) } };
 }
 
 const heldNote = (n: unknown): n is Record<string, unknown> => isObj(n) && n.kind === 'note' && !(isObj(n.props) && Object.hasOwn(n.props, 'sources'));
@@ -231,7 +239,7 @@ const linksOf = (n: { links?: unknown }): BrainLink[] =>
   (Array.isArray(n.links) ? n.links : []).filter((l): l is BrainLink => isObj(l) && typeof l.rel === 'string' && typeof l.id === 'string' && typeof l.title === 'string');
 const orgId = (n: BrainNode) => { const i = n.identifiers.find(x => x.scheme === 'org-id'); return i && typeof i.value === 'string' ? i.value : null; };
 /* Only Brain knows the notes by title. With no desktop runner or daemon there is nothing to ask. */
-async function noteTitled(title: string) { const r = useCli() || attached() ? await titled(title, 'note') : null; return r ? r.id : null; }
+async function noteTitled(title: string) { return hasBrain() ? (await titled(title, 'note'))?.id ?? null : null; }
 
 /* ---------- reading a node in the minibuffer ---------- */
 /* A title on one line: a line break or a control character would break a candidate or a heading, and one that
@@ -416,10 +424,10 @@ async function open(ref: string, active?: () => boolean): Promise<EdBuffer | fal
 const refOf = (x: SchemeValue) => (typeof x === 'string' && x.trim() ? x.trim() : null);
 const titleOf = (x: SchemeValue) => { const t = typeof x === 'string' ? x.trim() : ''; if (!t) signal('user-error', 'No title'); return t; };
 CMD('brain-new-note', async () => {
-  if (!useCli() && !attached()) signal('user-error', NO_EDWIND);
+  requireBrain();
   return [await Ed.readMini('Note title: ', '')];
 }, 'TITLE', 'Open an empty Markdown buffer titled TITLE, creating a note in brain on its first save.', ([title]: SchemeValue[]) => {
-  if (!useCli() && !attached()) signal('user-error', NO_EDWIND);
+  requireBrain();
   noteBuffer(titleOf(title), '', null, 0);
   return false;
 });
@@ -679,8 +687,8 @@ async function refreshed(said: string) {
    (brain-tasks-follow): from the CLI, a phone, another frame, or here. It says only that one did, and the
    agenda is then asked for again as r asks, once the changes have rested for LIVE_MS: point stays on its task
    in every window, and the selected window and the minibuffer are left alone. An agenda that cannot be asked
-   for is left as it is and takes no change until it can (STALE); that is said once. Without an edwind, or with
-   one that has no brain to read, nothing follows and r asks again, as before. */
+   for is left as it is and takes no change until it can (STALE); that is said once. The CLI has no task
+   feed: r refreshes it, and Edwin refreshes after its own task writes. */
 const LIVE_MS = 300;
 /* WATCHING: what edwind was last told. DEAF: it could not follow, and is not asked again on this connection. */
 let watching = false, deaf = false, listening = false, liveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -866,7 +874,7 @@ function about(b: EdBuffer) {
 const addedText = (t: BrainTask) => `${refOfTask(t)} added${tagText(t.tags) ? ' ' + tagText(t.tags) : ''}${['scheduled', 'due'].map(k => (prop(t, k) ? `, ${k} ${prop(t, k).replace('T', ' ')}` : '')).join('')}`;
 CMD('brain-task-add', async () => {
   /* Before a title is typed for a task that cannot be added. */
-  if (!attached()) signal('user-error', NO_EDWIND);
+  requireBrain();
   const body = about(cur());
   return [await Ed.readMini('Task: ', ''), body || false];
 }, 'TITLE &optional BODY', 'Add a task titled TITLE to brain, with the tags of brain-task-tags and the text BODY. Interactively the title is read in the minibuffer, and the body is the Visual selection, then a link to the note at point when it has an Org id. brain-task-capture (SPC o) writes a task with its other fields.',
@@ -1013,7 +1021,7 @@ function writeTask(values: Record<string, string>, text: string, task?: Edited) 
 }
 CMD('brain-task-capture', '', '', 'Write a task for brain in a buffer of its own: Markdown, with its title and state in the front matter and its text below; a priority, a date and tags have a line there when a key sets them or they are typed. It starts with the tags of brain-task-tags and, as its text, the Visual selection, then a link to the note at point when it has an Org id. C-c C-c adds the task and C-c C-k drops it; one task is written at a time (SPC o, a in the agenda).', () => {
   /* Before a task is written that cannot be added. */
-  if (!attached()) signal('user-error', NO_EDWIND);
+  requireBrain();
   if (resumed()) return false;
   const from = cur(), tags = namedTags(), text = about(from);
   if (EC.stateOf(from) === 'visual') EC.setState(from, 'normal');
@@ -1065,7 +1073,7 @@ for (const n of ['brain-new-note', 'brain-node-find', 'brain-node-insert', 'brai
 
 globalThis.EdBrainPicker = {
   async search(query = '') {
-    if (!useCli() && !attached()) return [];
+    if (!hasBrain()) return [];
     const kinds = ['note', 'task'];
     const rows = (await Promise.all(kinds.map(kind => titles(query, kind, undefined, 200).catch(() => [])))).flat();
     return rows.filter(r => kinds.includes(r.kind)).map(r => ({

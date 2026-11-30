@@ -184,7 +184,7 @@ interface Evaluation {
   output: string;
 }
 let running: Evaluation | null = null;
-function localEvaluate(req: EdSchemeRequest, environment?: SchemeEnvironment, foreground = false, dynamics?: SchemeThreadState) {
+function localEvaluate(req: EdSchemeRequest, environment?: SchemeEnvironment, foreground = false, dynamics?: SchemeThreadState, invoke?: () => SchemeGen) {
   const parent = running;
   if (parent && (!environment || !parent.pause)) return false;
   const ts = new S.ThreadState('interactive Scheme');
@@ -202,6 +202,7 @@ function localEvaluate(req: EdSchemeRequest, environment?: SchemeEnvironment, fo
     }, 'live Scheme evaluation');
     const unbind = S.bindDyn(S.currentOutputPort, port), unbindErr = S.bindDyn(S.currentErrorPort, port);
     try {
+      if (invoke) return yield* invoke();
       const forms = S.readAll(req.text, req.buf ? origin(req.buf, req.start ?? 0) : {});
       let value: SchemeValue = S.UNSPEC;
       for (const expr of forms) value = yield* S.evalInG(expr, environment);
@@ -366,6 +367,16 @@ const dev: EdSchemeDevelopment = {
         req.onResult(result);
       },
     });
+  },
+  callLocally(proc, args) {
+    const { promise, resolve, reject } = Promise.withResolvers<SchemeValue>();
+    const started = localEvaluate({ text: '', onResult(r) {
+      if (r.quit) reject(new S.SchemeError('quit', 'Quit', []));
+      else if (r.error !== undefined) reject(new S.SchemeError('user-error', r.error, []));
+      else resolve(r.value);
+    } }, undefined, true, undefined, () => S.applyG(proc, args));
+    if (!started) signal('user-error', 'A Scheme evaluation is already running');
+    return promise;
   },
   interrupt, highlight, visitDefinition,
 };

@@ -188,7 +188,10 @@ if (opts.help) { N.print(USAGE); N.exit(0); return; }
 if (opts.version) { N.print(VERSION + '\n'); N.exit(0); return; }
 /* main.rs opened the initial connection before taking the terminal. */
 const edwind = N.edwind();
-if (client && !edwind) { N.eprint('edwinclient: no edwind was attached\n'); N.exit(70); return; }
+if (client && !edwind) {
+  N.eprint(`edwinclient: no edwind was attached; ${windows ? 'start edwind separately' : 'start one with edwin --daemon'}, or use edwin to edit without a daemon\n`);
+  N.exit(70); return;
+}
 if (opts.eval) { evaluate(opts.files, edwind!); return; }
 
 /* Only the first hello is a startup wait; after welcome a frame keeps the usual reconnect policy. */
@@ -528,7 +531,7 @@ async function start() {
   /* -f's name, checked once the init files (edwind's, or the user's own) have defined their commands, and before
      a file is visited: a name that is no command changes nothing. The name is only interned, never read. */
   if (opts.funcall !== null && !Ed.isCommand(L.intern(opts.funcall))) {
-    finish(1, `${NAME}: ${opts.funcall} is not a command`); return;
+    finish(1, `${NAME}: ${opts.funcall} is not a command in this runtime; start the editor and use M-x to list its commands`); return;
   }
   const bootMessage = edwind ? E.echo : '';
   let first: EdBuffer | null = null;

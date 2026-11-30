@@ -19,6 +19,7 @@ async function sessions(): Promise<Target[]> {
 }
 async function readSession(prompt = 'Agent session: '): Promise<Target> {
   const targets = await sessions(), labels = targets.map(t => `${t.sid} (${t.epoch})`);
+  if (!targets.length) return signal('user-error', 'The configured agent hub has no ACP sessions to target. Start one on the hub first.');
   const selected = await Ed.readMini(prompt, '', () => labels, { require: true });
   return targets[labels.indexOf(selected)];
 }

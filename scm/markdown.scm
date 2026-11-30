@@ -156,7 +156,8 @@ a URL or [label](target) through the same target opener as Org."
 (define-command (markdown-unlinked-mentions)
   "List the mentions of this page's title in other notes that are not links, from the notes index."
   (interactive) (:where 'server)
-  (unless (bound? 'unlinked-mentions) (user-error "unlinked-mentions needs the notes index of the server"))
+  (unless (bound? 'unlinked-mentions)
+    (edwind-required "markdown-unlinked-mentions" "finding mentions requires edwind's notes index"))
   (let* ((file (or (buffer-file-name) (user-error "This buffer visits no file")))
          (hits (unlinked-mentions file))
          (buf (get-buffer-create "*Unlinked Mentions*")))

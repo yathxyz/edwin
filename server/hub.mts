@@ -126,7 +126,11 @@ export class Hub extends EventEmitter<HubEvents> {
   }
   get up() { return this.status === 'up'; }
   /* What a request meets while the hub is not up. */
-  unreachable(): HubError { return this.path ? new HubError('unavailable', 'hub unreachable') : new HubError('unconfigured', 'no hub configured (edit.json has no hubSocket)'); }
+  unreachable(): HubError {
+    return this.path
+      ? new HubError('unavailable', `hub unreachable at ${this.path}; check that the Workbench hub is running and hubSocket points to it`)
+      : new HubError('unconfigured', 'no hub configured; set hubSocket in the active edwind configuration and restart edwind');
+  }
   connect() {
     if (this.stopped) return;
     const sock = net.connect(this.path!);

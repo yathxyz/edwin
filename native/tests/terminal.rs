@@ -15,6 +15,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[path = "babel/mod.rs"]
+mod babel;
 #[path = "brain_status/mod.rs"]
 mod brain_status;
 
@@ -2504,6 +2506,44 @@ fn standalone_backend_registration_keeps_the_artifact_default() {
     assert_eq!(t.exit(), 0);
 }
 
+#[test]
+fn standalone_gptel_creates_saved_notes_in_a_fresh_workspace() {
+    let d = workdir("gptel-saved-notes");
+    let root = d.join("roam/chats");
+    assert!(!root.exists());
+
+    let mut t = Pty::spawn(&d, &["-nw", "-f", "gptel-chat"], &[]);
+    t.wait_for(0, b"Chat topic:");
+    let from = t.out.len();
+    t.keys("Offline fixture\r");
+    t.wait_for(from, b"GPTEL_PRESET");
+
+    let chat = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with("-offline_fixture.org"))
+        .unwrap();
+    assert!(read(chat).contains("#+title: Offline fixture\n"));
+    assert!(read(root.join("memory.org")).contains("#+title: Assistant memory\n"));
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn standalone_pi_note_can_be_saved_without_a_daemon() {
+    let d = workdir("pi-local-note");
+    let note = d.join("pi/chat.md");
+    assert!(!note.exists());
+
+    let mut t = Pty::spawn(&d, &["-nw", "-f", "pi"], &[]);
+    t.wait_for(0, b"chat.md");
+    t.keys("\x18\x13");
+    let text = t.wait_until("saved local pi note", |_| std::fs::read_to_string(&note).ok());
+    assert_eq!(text, "## You\n\n");
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
 /// A local CLI with a space in its name. Keep the argv and stdin as seen by the process, not as displayed by
 /// Edwin. The fixture makes no network requests.
 fn brain_fixture(name: &str, init: &str) -> PathBuf {
@@ -2952,6 +2992,7 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
         run.display()
     );
     assert!(contains(&t.out, said.as_bytes()), "{:?}", tail(&t.out));
+    assert!(contains(&t.out, b"Use `edwin` to edit without a daemon"));
     assert!(!contains(&t.out, b"\x1b[?1049h"), "the terminal was taken");
     assert!(!d.join("a.txt").exists());
     // A socket that accepts but is no edwind (it closes each connection unanswered) does not answer either.
@@ -2970,6 +3011,7 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
             "edwinclient: cannot attach to edwind at {mute}: it closed the connection without answering"
         );
         assert!(contains(&t.out, said.as_bytes()), "{:?}", tail(&t.out));
+        assert!(contains(&t.out, b"check --socket or EDWIN_SOCKET"));
         assert!(!contains(&t.out, b"\x1b[?1049h"), "the terminal was taken");
     }
     // Neither socket is known: the message says how to have one.

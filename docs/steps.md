@@ -9159,10 +9159,11 @@ backends, which a later step makes a client of edwind.
 
 ## Hypernotes H1: source blocks in notes (done)
 
-Step H1 of `docs/HYPERNOTES.md`: one block engine in edwind for Org and markdown notes (R10.8 widened to
-markdown). `server/babel.mts` reads and writes block text; `scm/babel.scm` is the engine, loaded in every runtime
-(markdown.scm requires it) so frames know its commands run in edwind. Suite: `test/babel.test.mts` (flake check
-`edit-babel`), plus a frame case in `frame.test.mts` and the frame-less case in `markdown.test.mts`.
+Step H1 of `docs/HYPERNOTES.md`: one block engine for Org and Markdown notes (R10.8 widened to Markdown).
+`src/babel-core.ts` reads and writes block text; `scm/babel.scm` runs the blocks. Attached frames still
+send commands to edwind; standalone desktop Edwin supplies local file and process adapters. Suites:
+`test/babel.test.mts` (flake check `edit-babel`), the native terminal Babel tests, and the frame cases
+in `frame.test.mts` and `markdown.test.mts`.
 
 | Key (markdown-mode, org-mode) | Command | Does |
 |---|---|---|
@@ -9186,23 +9187,28 @@ markdown). `server/babel.mts` reads and writes block text; `scm/babel.scm` is th
 - **Note environments (the R4.15 amendment).** A scheme block's forms run with `eval` in its note environment,
   a child of the global one, named by `env=`/`:session`, else the note's file. They are not top-level forms of a
   call, so they never enter the image log or reach frames, and their definitions never reach the global
-  environment. An environment lasts until edwind restarts; `babel-execute-buffer` forgets the note's
+  environment. An environment lasts until the evaluating process exits; `babel-execute-buffer` forgets the note's
   environments first. The block runs with the note as its current buffer, as Org babel runs Emacs Lisp: Edwin's
   `newline` inserts there, `display` goes to the result.
-- **Running.** Commands are server commands; a frame's `call-interactively` now sends any server command to
-  edwind (R4.27; the fast path for simple specs used to call it locally). Before the code runs, the command
-  passes a blocking point (`thread-yield`), so a long block does not hold the note (R4.41); a marker and the id
-  find the block again to store the result. A condition (or a raised object) becomes a failed result with its
-  report; quit and the frame deadline are not results. `sh`, `bash`, `zsh` blocks run through `call-process`
+- **Running.** In attached frames `call-interactively` sends Babel commands to edwind (R4.27). Before the
+  daemon runs code, the command passes a blocking point (`thread-yield`), so a long block does not hold the
+  note (R4.41); a marker and the id find the block again to store the result. A condition (or a raised object)
+  becomes a failed result with its report; quit and the frame deadline are not results. `sh`, `bash`,
+  `zsh` blocks run through `call-process`
   in a hub PTY (R4.44) in the note's directory (`dir=` relative to it), with `in=` bindings as shell
   variables; a non-zero status is a failed result ending in `[exit N]`. `babel-define-executor` adds languages
   (the slot H1k's kernels would use).
-- **Tangle** plans its source blocks on a worker, then writes through the shared buffer of each file:
+  Standalone desktop Edwin asks before running note code, uses native pipes with no terminal for shell
+  blocks, and kills a waiting child on `C-g` without storing a result. It does not run any block on
+  open or save. Only run note code you trust: these executors are not a sandbox.
+- **Tangle** in edwind plans its source blocks on a worker, then writes through the shared buffer of each file:
   the text is replaced as one batch. Canonical targets serialize; if a later edit changes
   the replacement version before save admission, the tangle reports a conflict instead of
   saving that edit. `C-g` leaves the job running; explicit cancellation stops before the next file.
   `tangle=yes` names the file after the note (`.scm`, `.sh`, …). Noweb `<<name>>` repeats the reference's
   line prefix and joins every block whose id or `noweb-ref` is `name`; a cycle or a missing name is an error.
+  Standalone desktop Edwin lists and confirms the local destinations first. It refuses to overwrite
+  the source note (including an alias) or a target buffer with unsaved changes.
 - **Agents** run notes with `wb eval '(babel-run "notes/x.md")'` (or `(babel-run FILE ID)` for one block);
   results land in the note as C-c C-c leaves them, and autosave writes the file.
 - **Not in H1:** stale marks (a `src` hash), rich results and the display layer (H1d), kernels for other

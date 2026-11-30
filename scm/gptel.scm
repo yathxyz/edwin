@@ -53,19 +53,20 @@
 
 (define-command (ai-agent text)
   "Run a scoped local tool turn. From a file buffer, only that buffer is shared."
-  (interactive "sAI agent message: ") (:where 'server)
+  (interactive (begin (%ai-agent-preset ai-agent-preset) "sAI agent message: ")) (:where 'server)
   (ai-agent--submit text))
 
 (define-command (ai-chat-send text)
   "Submit TEXT to the selected driver in this plain chat view."
-  (interactive "sAI message: ") (:where 'server)
+  (interactive (begin (%ai-chat-send-ready) "sAI message: ")) (:where 'server)
   (%ai-chat-send text)
   #f)
 
 (define-command (ai-chat-use-external)
   "Select the configured external agent for this chat without sending its history."
   (interactive) (:where 'server)
-  (unless ai-chat-external-driver (user-error "Configure ai-chat-external-driver first"))
+  (unless ai-chat-external-driver
+    (user-error "Configure `ai-chat-external-driver` with `ai-agent-client` in edwind's init.scm (see docs/ai-external.md)"))
   (%ai-chat-driver ai-chat-external-driver)
   (message "External AI selected; the next message starts a fresh agent session"))
 

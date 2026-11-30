@@ -149,13 +149,13 @@ export class AgentSessions implements AgentBackend {
     return value;
   }
   token(): string {
-    if (!this.config) throw new Error('No agent hub configured');
+    if (!this.config) throw new Error('Agent sessions need an `agentHub` connection configured in edwind’s `edit.json`');
     let token: string; try { token = this.server.auth.agent!.readCredential().trimEnd(); } catch { throw new Error('Agent hub token file is not readable'); }
     if (!/^[a-f0-9]{64}$/.test(token)) throw new Error('Agent hub token file must contain 64 lowercase hexadecimal characters');
     this.#secrets.add(token); return token;
   }
   private apiURL(route: string): URL {
-    if (!this.config) throw new Error('No agent hub configured');
+    if (!this.config) throw new Error('Agent sessions need an `agentHub` connection configured in edwind’s `edit.json`');
     // Inspect the spelling before URL normalization: encoded separators, dot segments, absolute
     // addresses and fragments are never part of this API. Check the resolved destination too.
     const guarded = epochRoute.exec(route);

@@ -822,7 +822,7 @@ export function installAi(server: Server, models: Models) {
     }> } }).EdAI;
     if (!Object.hasOwn(all, name)) throw error('No such gptel preset');
     const preset = all[name], backend = models.backendNamed(preset.backend ?? L.call('%current-backend', []), 'ai-agent');
-    if (!isLoopback(backend.endpoint)) throw error('This tool driver needs an edwind loopback backend; use ai-chat for a remote prompt');
+    if (!isLoopback(backend.endpoint)) throw error('The Scheme AI agent needs an edwind loopback model for scoped tool turns; configure a local backend or use M-x ai-chat for a remote prompt');
     // The legacy assistant includes global file/grep/memory access. Here only explicit local capabilities travel.
     const names = name === 'assistant' ? ['list_buffers', 'read_buffer', 'edit_buffer', 'insert_text'] : preset.tools;
     const chosen = names.map(n => {
@@ -888,6 +888,12 @@ export function installAi(server: Server, models: Models) {
     if (session === false) throw error('Open a session first with M-x ai-chat');
     return session;
   };
+  D('%ai-chat-send-ready', '', 'Check the chat and its external process capability before reading a prompt.', () => {
+    const session = selectedChat();
+    sessions.assertOpen(session);
+    external.checkSubmit(session);
+    return S.UNSPEC;
+  });
   D('%ai-chat-send', 'text', 'Submit a turn from the selected view to its driver.', ([text]) => {
     const session = selectedChat();
     const input = S.str(text, 'AI message'), typed = threads.current?.takePromptedText(input) === true;
@@ -905,7 +911,7 @@ export function installAi(server: Server, models: Models) {
     return S.UNSPEC;
   });
   D('%ai-chat-export-to-agent', '', 'Queue a separate, reviewed export of original typed messages to the selected external driver.', () => {
-    if (!external.submit(selectedChat(), false)) throw error('Select an external driver first');
+    if (!external.submit(selectedChat(), false)) throw error('Select an external driver first with M-x ai-chat-use-external');
     return S.UNSPEC;
   });
   blocking('%ai-chat-close-session', '', 'Close the session of the current chat view without deleting its history.', function* () {

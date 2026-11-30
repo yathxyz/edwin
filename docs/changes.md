@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `SPC o` and `M-x brain-task-add` use the local `brain` CLI in standalone
+  Edwin. No daemon is needed for capture, agenda, open tasks or Brain search.
+- Standalone desktop Edwin runs Org and Markdown Babel blocks locally after
+  confirmation and can tangle them to reviewed files. Shared notes still use
+  edwind's Babel and process hub.
+- Saved gptel and pi notes work in a fresh standalone workspace. AI requests
+  that use edwind's session and disclosure policy explain how to connect.
 - [Share a buffer as an offline HTML file](embed.md) or mount Edwin in a page.
   Shared Markdown includes opt-in Scheme runs and can be edited and downloaded.
 

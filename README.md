@@ -454,7 +454,8 @@ UTF-8 stdout are refused. A non-authentication timeout includes a short stderr e
 `SPC n r f` finds and opens nodes, `SPC n r i` inserts links, and `SPC n r b` shows backlinks.
 `M-x brain-new-note` opens a fileless Markdown draft; saving creates or updates the held note.
 `SPC m a` opens the agenda or open tasks, `SPC o` captures a task, and `M-x brain-task-add` adds
-one directly. The agenda and capture keys are unchanged. CLI note creation uses `brain-note-tags`:
+one directly. All three work in standalone `edwin` and in attached frames; `C-c C-c` submits
+the capture and `C-c C-k` discards it. CLI note creation uses `brain-note-tags`:
 no tags by default, which leaves a note open to all Brain clients. The CLI's interactive `new`
 defaults and edwind's `noteTags` do not apply to `add note`.
 
