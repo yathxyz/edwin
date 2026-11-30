@@ -38,6 +38,7 @@ interface DiredFs {
    ('*' marked, 'D' flagged for deletion). version, mtime and quiet describe the last look (follow). */
 interface Dired {
   fs: DiredFs; dir: string; home: string; all: DiredEntry[]; entries: DiredEntry[]; filter: string;
+  served: boolean;
   identity?: string | null; marks: Map<string, string>; truncated: boolean; skippedNames: number;
   version?: string; mtime?: number; quiet?: boolean;
 }
@@ -235,7 +236,7 @@ async function show(path: string | null, at: string | null = null, fs = needFs(p
     const name = shown(abbr(l.dir, l.home)) + (l.dir.endsWith('/') ? '' : '/');
     b = Ed.getBufferCreate(Ed.getBuffer(name) ? L.call('generate-new-buffer-name', [name]) as string : name);
     b.mode = 'dired-mode'; b.readOnly = true; b.evilState = 'motion';
-    b.dired = { fs, dir: l.dir, home: l.home, all: [], entries: [], filter: '', marks: new Map(), truncated: false, skippedNames: 0 } as Dired;
+    b.dired = { fs, served: fs === SERVED, dir: l.dir, home: l.home, all: [], entries: [], filter: '', marks: new Map(), truncated: false, skippedNames: 0 } as Dired;
   }
   (b.dired as Dired).filter = '';
   fill(b, l); b.pt = 0; draw(b, at);

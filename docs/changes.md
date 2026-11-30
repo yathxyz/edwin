@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `SPC p f` streams cancellable project files on desktop, in the browser, and on
+  attached frames. Bounded inventories skip dependency directories and symlink
+  loops, report when results are capped, and no longer probe for a project on
+  the editor thread.
 - [Markdown](markdown.md) is Edwin's only structured note format. Outline editing,
   note links, tasks, Babel, and saved chats use Markdown.
 - Standalone Edwin indexes the local Markdown corpus for backlinks, unlinked
@@ -38,6 +42,10 @@
 - [Share a buffer as an offline HTML file](embed.md) or mount Edwin in a page.
   Shared Markdown can run Scheme offline, with inline widgets, live reruns and
   animated drawings.
+- The [web console](touch.md) has a touch command bar above the on-screen
+  keyboard, editor gestures, and tappable command and completion lists.
+- Opt in to [Strudel](strudel.md) to play Markdown music fences in the browser,
+  including live slider edits. Edwin does not distribute the Strudel library.
 
 - Native GPTel and attached GPTel and pi check file disclosure through the same
   policy as AI chat. Approvals belong to the initiating frame. Model-supplied

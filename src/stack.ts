@@ -191,12 +191,14 @@ H.visited = (b, name, fresh) => {
 };
 H.wrote = (b, name) => touchRecent(name);
 /* Only saved visits, in MRU order. On a filesystem host do not enumerate the working tree for these. */
-H.recentVisits = () => {
-  const fs = fsys(), saved = fs?.exists ? null : new Set(Ed.Store.list()), names = new Set<string>();
-  for (const f of recent) {
+H.recentVisits = (verify = true) => {
+  const fs = fsys(), names = new Set<string>();
+  const max = Math.min(5000, Math.max(0, Number(L.get('recentf-max-saved-items')) || 300));
+  for (let i = 0; i < recent.length && i < max; i++) {
+    const f = recent[i];
     if (H.remoteFiles?.isPath(f)) { names.add(f); continue; }
     const n = label(f);
-    if (!names.has(n) && (fs?.exists?.(f) ?? (Ed.sync?.started || saved?.has(n)))) names.add(n);
+    if (!names.has(n) && (!verify || (fs?.exists?.(f) ?? (Ed.sync?.started || Ed.Store.get(n) !== null)))) names.add(n);
   }
   return [...names];
 };
@@ -212,7 +214,7 @@ H.recentFiles = () => {
   for (const f of all) if (left.has(f)) out.push(f);
   return out;
 };
-D('recentf-list', '', 'The recently visited files, most recent first.', () => listOf(H.recentFiles!()));
+D('recentf-list', '', 'The recently visited files, most recent first.', () => listOf(H.recentVisits!(false)));
 CMD('recentf-cleanup', '', '', 'Forget recent files that no longer exist.', () => {
   if (fsys() && fsys()!.exists) recent = recent.filter(f => H.remoteFiles?.isPath(f) || fsys()!.exists!(f));
   else { const all = new Set(Ed.Store.list()); recent = recent.filter(f => all.has(f)); }
@@ -374,55 +376,146 @@ CMD('disable-theme', '', '', 'Let each frame follow its terminal, window or page
 D('custom-enabled-themes', '', 'The theme in effect, as a one-element list.', () => listOf([intern(currentTheme())]));
 
 /* ---------- project files ---------- */
-L.defvar('project-root', false, 'The root for project file picks and searches; #f uses the Dired directory when in Dired.');
-function projectDirectory(b: EdBuffer): string | null {
-  const configured = L.get('project-root');
-  if (typeof configured === 'string' && configured) return configured;
-  const dir = (b.dired as { dir: string } | undefined)?.dir;
-  const remote = H.remoteFiles;
-  return dir ?? (remote?.isPath(b.file) ? remote.parent(b.file) : null)
-    ?? (b.mode === 'edwin-start-screen-mode' && Ed.host.files ? Vc.repo(Ed.host.files.cwd)?.root ?? null : null);
+L.defvar('project-root', false, 'The root for project file picks and searches; #f uses the current project or directory.');
+const PROJECT_LIMIT = 5000, PROJECT_WORK = 50_000, PROJECT_BATCH = 128;
+const PROJECT_SKIP: Record<string, true> = { node_modules: true, target: true, result: true, __pycache__: true, dist: true, build: true, vendor: true };
+const trimDir = (p: string) => p.replace(/\/+$/, '') || '/';
+const dirOf = (p: string) => {
+  const k = p.lastIndexOf('/');
+  return k < 0 ? null : p.slice(0, k) + (k === 0 || /^[a-z]:$/i.test(p.slice(0, k)) ? '/' : '');
+};
+function tick() {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setTimeout(resolve, 0);
+  return promise;
 }
-const PROJECT_LIMIT = 5000;
-function projectFiles(dir: string | null) {
-  const files = host.files, tree = files?.tree;
-  if (!dir) return Ed.Store.list();
-  if (!files || !tree) {
-    const prefix = (files ? files.resolve(dir) : dir).replace(/\/?$/, '/');
-    if (!files && prefix === '/') return Ed.Store.list();
-    return Ed.Store.list().filter(name => (files ? files.resolve(name) : name).startsWith(prefix));
-  }
-  // The root can be outside the host's CWD inventory. Don't descend through directory symlinks.
-  const found: string[] = [], dirs = [files.truename(dir)];
-  for (let i = 0; i < dirs.length && found.length < PROJECT_LIMIT; i++) {
-    const parent = dirs[i].replace(/\/?$/, '/');
-    let names: string[];
-    try { names = tree.names(dirs[i]).sort(); } catch (e) { if (i === 0) throw e; continue; }
-    for (const name of names) {
-      if (name.startsWith('.')) continue;
-      const path = parent + name;
-      let entry: EdFileEntry | null;
-      try { entry = tree.entry(path); } catch { continue; }
-      if (entry?.kind === 'dir') { if (dirs.length < PROJECT_LIMIT) dirs.push(path); }
-      else if (entry?.kind === 'file' || (entry?.kind === 'link' && !entry.dir)) {
-        found.push(files.label(path));
-        if (found.length === PROJECT_LIMIT) break;
-      }
+
+/* Purely lexical on the editor thread. In particular don't probe .git/.jj or call servedPath,
+   which canonicalizes a local name on attached native frames. */
+function projectScope(b: EdBuffer): EdProjectScope {
+  const files = host.files, remote = H.remoteFiles;
+  const configured = L.get('project-root'), explicit = typeof configured === 'string' && configured ? configured : null;
+  const dired = b.dired as { dir: string; served?: boolean } | undefined;
+  const remoteRoot = explicit ?? dired?.dir ?? (remote?.isPath(b.file) ? remote.parent(b.file) : null);
+  if (remote?.isPath(remoteRoot)) return { kind: 'ssh', root: remoteRoot };
+  if (Ed.sync?.started) {
+    const notes = L.get('notes-directory'), absolute = explicit && files?.resolve(explicit);
+    const notesDir = typeof notes === 'string' && notes ? trimDir(notes) : null;
+    if (!files || dired?.served || (!explicit && b.shared)
+        || (notesDir && absolute && (absolute === notesDir || absolute.startsWith(notesDir === '/' ? '/' : notesDir + '/')))) {
+      return { kind: 'served', root: explicit ?? dired?.dir ?? (b.shared && b.file ? dirOf(b.file) : null) };
     }
   }
-  return found;
+  if (!files) return { kind: 'saved', root: explicit ?? dired?.dir ?? null };
+  if (explicit || dired) return { kind: 'local', root: explicit ?? dired!.dir };
+  const dir = b.file ? dirOf(files.resolve(b.file)) : null;
+  return { kind: 'local', root: dir === files.cwd ? null : dir, discover: true };
 }
-function folders() {
-  const out = new Set<string>();
-  for (const f of Ed.Store.list()) { const k = f.indexOf('/'); if (k > 0) out.add(f.slice(0, k + 1)); }
-  return [...out].sort();
+
+async function savedProjectFiles(root: string | null, ctx: EdJobContext, publish: EdProjectPublish): Promise<EdProjectInventory> {
+  const storage = host.storage, prefix = root && root !== '/' ? trimDir(root) + '/' : '';
+  const seen = new Set<string>();
+  let batch: string[] = [], count = 0, work = 0, deadline = performance.now() + 6, truncated = false;
+  for (const key of storage.iterKeys?.() ?? storage.keys()) {
+    if (performance.now() >= deadline) {
+      if (batch.length) { publish(batch, count); batch = []; }
+      await tick();
+      ctx.throwIfCancelled();
+      deadline = performance.now() + 6;
+    }
+    if (++work > PROJECT_WORK) { truncated = true; break; }
+    const name = Ed.Store.savedName(key);
+    if (!name || !name.startsWith(prefix) || seen.has(name)) continue;
+    const parts = name.slice(prefix.length).split('/');
+    if (parts.some((part, i) => part.startsWith('.') || (i < parts.length - 1 && Object.hasOwn(PROJECT_SKIP, part)))) continue;
+    if (count === PROJECT_LIMIT) { truncated = true; break; }
+    seen.add(name);
+    batch.push(name); count++;
+    if (batch.length === PROJECT_BATCH) { publish(batch, count); batch = []; }
+  }
+  if (batch.length) publish(batch, count);
+  return { truncated };
 }
-D('project-folders', '', 'The top-level folders of the saved files.', () => listOf(folders()));
+
+async function servedProjectFiles(root: string | null, ctx: EdJobContext, publish: EdProjectPublish): Promise<EdProjectInventory> {
+  type Page = EdProjectInventory & { names: string[]; cursor?: string };
+  const sync = Ed.sync, frame = E.frame;
+  let cursor: string | undefined, stopped: string | undefined, count = 0;
+  const stop = () => {
+    if (cursor === undefined) return;
+    const id = cursor;
+    cursor = undefined;
+    if (id === stopped) return;
+    stopped = id;
+    void sync.call({ cmd: 'fs-project-files-cancel', args: [{ cursor: id }], frame }).catch(() => {});
+  };
+  ctx.onCancel(stop);
+  try {
+    do {
+      const { error, value } = await sync.call({ cmd: 'fs-project-files', frame,
+        args: [cursor !== undefined ? { cursor } : root ? { dir: trimDir(root) } : {}] });
+      const page = value as Page | undefined;
+      if (typeof page?.cursor === 'string') cursor = page.cursor;
+      ctx.throwIfCancelled();
+      if (error || !Array.isArray(page?.names))
+        throw new L.SchemeError('file-error', `Cannot list project: ${error?.report || error?.condition || 'invalid directory listing'}`, []);
+      cursor = page.cursor;
+      const batch = page.names.slice(0, PROJECT_LIMIT - count);
+      if (batch.length) { count += batch.length; publish(batch, count); }
+      if (page.names.length > batch.length) return { ...page, truncated: true };
+      if (!cursor) return page;
+      await tick();
+      ctx.throwIfCancelled();
+    } while (cursor !== undefined);
+    return {};
+  } finally { stop(); }
+}
+
+async function projectFiles(scope: EdProjectScope, ctx: EdJobContext, publish: EdProjectPublish): Promise<EdProjectInventory> {
+  ctx.throwIfCancelled();
+  const { root, kind, discover } = scope;
+  if (kind === 'ssh') return H.remoteFiles!.projectFiles(root!, publish, ctx.onCancel);
+  if (kind === 'served') return servedProjectFiles(root, ctx, publish);
+  if (kind === 'local') return await host.files?.projectFiles?.(root, publish, ctx.onCancel, discover) ?? {};
+  return savedProjectFiles(root, ctx, publish);
+}
+const projectHome = (): EdProjectScope => ({ root: null, kind: host.files ? 'local' : Ed.sync?.started ? 'served' : 'saved' });
+function projectFolders(dirs: Set<string>, names: string[]) {
+  for (const f of names) {
+    const k = f.indexOf('/');
+    if (k > 0) dirs.add(f.slice(0, k + 1));
+  }
+}
+D('project-folders', '', 'The top-level folders represented in the bounded project inventory.', async () => {
+  const dirs = new Set<string>();
+  const job = Ed.jobs.start({ name: 'Project folders', foreground: true }, ctx =>
+    projectFiles(projectHome(), ctx, names => projectFolders(dirs, names)));
+  await Ed.jobs.wait(job);
+  return listOf([...dirs].sort());
+});
 CMD('project-switch-project', async () => {
-  const fs = folders();
-  if (!fs.length) signal('user-error', 'No folders among the saved files: name a file folder/name to make one');
-  return [await Ed.readMini('Switch to project: ', '', () => ['/', ...fs], { kind: 'project', require: true, annotate: d => (d === '/' ? 'every saved file' : `${Ed.Store.list().filter(f => f.startsWith(d)).length} files`) })];
-}, 'DIR', 'Switch to a project (/ for all files), opening a file picker unless its project tab already exists (SPC p p).', async ([d]: SchemeValue[]) => {
+  const found = new Set<string>(), frame = E.frame || E.implicit;
+  let dirs = ['/'], job: EdJob<void> | undefined;
+  const opts: EdMiniOpts = { kind: 'project', require: true, incrementalRank: true, keepOrder: true,
+    annotate: d => d === '/' ? 'default project' : '', onExit: () => job?.cancel() };
+  const answer = Ed.readMini('Switch to project: ', '', () => dirs, opts);
+  const scope = projectHome(), active = () => frame.mini?.opts === opts && !frame.mini.done;
+  job = Ed.jobs.start({ name: 'Project folders', quiet: true }, async ctx => {
+    const status = await projectFiles(scope, ctx, names => {
+      const before = found.size;
+      projectFolders(found, names);
+      if (before === found.size || !active()) return;
+      dirs = ['/', ...found];
+      Ed.withFrame(frame, Ed.refreshMini);
+    });
+    if (status.truncated && active()) {
+      frame.mini!.status = ` [Showing first ${dirs.length - 1} project folders found]`;
+      Ed.scheduleRender();
+    }
+  });
+  void job.promise.catch(error => { if (active() && !L.isQuit(error)) Ed.withFrame(frame, () => { Ed.reportError(error); Ed.scheduleRender(); }); });
+  return [await answer];
+}, 'DIR', 'Switch to a project (/ for the default workspace), opening a file picker unless its project tab already exists (SPC p p).', async ([d]: SchemeValue[]) => {
   if (Ed.tabs.switchProject(d === '/' ? null : str(d))) return false;
   await Ed.callInteractively(intern('project-find-file'));
   return false;
@@ -458,11 +551,10 @@ async function readGrepFile(files: EdHostFiles | undefined, name: string, regist
 const grepText = (file: GrepFile) => typeof file === 'string' ? file : 'rope' in file ? file.rope.toString() : file.text;
 const grepRevision = (file: GrepFile) => typeof file === 'string' ? EdOT.hash(file) : file.revision ?? EdOT.hash(grepText(file));
 
-async function grepAll(r: string | null, pat: string, ctx: EdJobContext): Promise<GrepMatch[]> {
-  const { src, flags } = patternOf(pat), max = 2000, files = host.files;
-  // On the native host even a realpath could block on the same slow volume as the inventory.
-  const path = (name: string) => !files ? name : files.projectFiles ? files.resolve(name) : files.truename(name);
-  const prefix = r && path(r).replace(/\/?$/, '/');
+async function grepAll(scope: EdProjectScope, pat: string, ctx: EdJobContext): Promise<GrepMatch[]> {
+  const { src, flags, literal } = patternOf(pat), max = 2000, files = host.files;
+  const path = (name: string) => files ? files.resolve(name) : name;
+  const prefix = scope.root && path(scope.root).replace(/\/?$/, '/');
   const bufs = E.buffers.filter(b => !b.name.startsWith(' ') && b.mode !== 'special-mode' && !b.dired && !b.fileFormat?.binary
     && !H.remoteFiles?.isPath(b.file) && (!prefix || b.file && path(b.file).startsWith(prefix)));
   const open = new Set(bufs.flatMap(b => b.file ? [files ? files.resolve(b.file) : b.file] : []));
@@ -474,14 +566,15 @@ async function grepAll(r: string | null, pat: string, ctx: EdJobContext): Promis
       if (!open.has(name)) targets.push(name);
     }
   };
-  if (files?.projectFiles) {
-    ctx.progress({ message: 'Indexing project files' });
-    await files.projectFiles(r, addNames, ctx.onCancel);
-  } else addNames(projectFiles(r));
+  ctx.progress({ message: 'Indexing project files' });
+  // Browser grep searches open buffers and the browser store, not unopened daemon files.
+  await projectFiles(scope.kind === 'served' ? { kind: 'saved', root: scope.root } : scope, ctx, addNames);
   ctx.throwIfCancelled();
 
   const total = targets.length, hits: GrepMatch[] = [], running = new Set<GrepCancel>();
-  let count = 0, useWorkers = EdPool.ok, deadline = performance.now() + 8;
+  let count = 0, deadline = performance.now() + 8;
+  const useWorkers = EdPool.ok;
+  if (!useWorkers && !literal) signal('user-error', 'Regular expressions require a search worker; literal project search is available');
   const progress = () => ctx.progress({ count, total, message: `${count}/${total} files` });
   // Remove queued native reads before cancelling the active visit, so it cannot hand off to one of ours.
   const cancelReads = () => { for (const task of [...running].reverse()) task.cancel(); };
@@ -508,8 +601,7 @@ async function grepAll(r: string | null, pat: string, ctx: EdJobContext): Promis
         const item: EdProjectGrepItem = b ? { name, id: b.id, src, flags, max } : { name, text: text!, src, flags, max };
         const work = EdPool.run<EdProjectGrepBatch>('project-grep', item, { buffers: b ? [b] : undefined });
         task.register(() => work.cancel?.({ hard: true }));
-        try { result = await work; }
-        catch (e) { ctx.throwIfCancelled(); useWorkers = false; }
+        result = await work;
       }
       ctx.throwIfCancelled();
       if (!result) result = { version: b?.ver, hits: grepLines(name, text ?? b!.text, src, flags, max) };
@@ -545,7 +637,9 @@ async function grepAll(r: string | null, pat: string, ctx: EdJobContext): Promis
 /* A pattern is a JS regexp, case-insensitive unless it has a capital; one that does not parse is literal. */
 function patternOf(pat: string) {
   const ci = pat === pat.toLowerCase() ? 'i' : '';
-  try { new RegExp(pat, 'u'); return { src: pat, flags: 'u' + ci }; } catch (e) { return { src: pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags: 'u' + ci }; }
+  const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  try { new RegExp(pat, 'u'); return { src: pat, flags: 'u' + ci, literal: pat === escape(pat) }; }
+  catch { return { src: escape(pat), flags: 'u' + ci, literal: true }; }
 }
 /* Quote paths so a colon in a file name cannot be mistaken for the line or text delimiter. */
 const quoteGrepField = (s: string) => JSON.stringify(s).replace(/[\u007f-\u009f\u2028\u2029]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
@@ -571,7 +665,7 @@ function showGrepHit(b: EdBuffer, x: { line: number; col: number }, w = E.sel!) 
 }
 
 CMD('project-find-regexp', async () => {
-  const dir = projectDirectory(cur()), remote = H.remoteFiles;
+  const scope = projectScope(cur()), dir = scope.root, remote = H.remoteFiles;
   const at = dir && quoteGrepField(dir);
   const pat = await Ed.readMini(`Find regexp${at ? ' in ' + at : ''}: `, '', null, { kind: 'grep' });
   if (!pat.trim()) signal('user-error', 'No pattern');
@@ -586,7 +680,7 @@ CMD('project-find-regexp', async () => {
     const x = hits.get(picked)!;
     return [x.name, x.line, x.col, origin, pt];
   }
-  const job = Ed.jobs.start({ name: 'Project search', owner: dir, foreground: true }, ctx => grepAll(dir, pat, ctx));
+  const job = Ed.jobs.start({ name: 'Project search', owner: dir, foreground: true }, ctx => grepAll(scope, pat, ctx));
   const results = await Ed.jobs.wait(job);
   if (!results.length) signal('user-error', `No matches for ${pat}`);
   const byLabel = new Map<string, GrepMatch>();
@@ -677,7 +771,7 @@ CMD('project-find-regexp', async () => {
 });
 L.put(intern('project-find-regexp'), 'evil-jump', true);
 L.addHook('post-command-pulse', intern('project-find-regexp'));
-globalThis.Stack = { grepLines, calcEval, Meta, places: () => places, recent: () => recent, projectDirectory, projectFiles, displayPath };
+globalThis.Stack = { grepLines, calcEval, Meta, places: () => places, recent: () => recent, projectScope, projectFiles, displayPath };
 
 /* ---------- the echo area: which-key waits, the root carries the Evil state, snipe matches are boxed ---------- */
 /* The bindings of a pending prefix are rendered at once (the echo text is what it always was) and

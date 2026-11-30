@@ -61,6 +61,7 @@ const Store = {
     if (told && had) told([{ path: host.files.resolve(n), type: 3 }]);
   },
   list() { return host.files ? host.files.list() : host.storage.keys().filter(k => k.startsWith(PFX)).map(k => k.slice(PFX.length)).sort(); },
+  savedName(key: string) { return key.startsWith(PFX) ? key.slice(PFX.length) : null; },
 };
 
 /* ---------- buffers ---------- */
@@ -2437,7 +2438,7 @@ function miniCandidates(): string[] {
     miniSelect(m, out);
     return out;
   };
-  if (sourceOrder && !query.trim() && !usage && m.opts.def === undefined && !m.opts.group) return install(all);
+  if (sourceOrder && !query.trim() && (m.opts.incrementalRank || !usage) && m.opts.def === undefined && !m.opts.group) return install(all);
   if (m.rankKeys !== all) {
     if (m.rankList) globalThis.EdPool?.unlist(m.rankList);
     const label = m.opts.match || m.opts.label;
@@ -2456,7 +2457,8 @@ function miniCandidates(): string[] {
     return install(out, result);
   };
   const p = m.rankLarge ? globalThis.EdPool?.rankAsync(list, options) : null;
-  if (!p) return ranked(EdFuzzy.rankWithMarks(list, options));
+  const incremental = !p && m.opts.incrementalRank && (m.rankLarge || !m.opts.group && all.length >= 512);
+  if (!p && !incremental) return ranked(EdFuzzy.rankWithMarks(list, options));
   const waiting: string[] = [];
   m.cache = waiting; m.cacheKey = q;
   const publish = (result: FuzzyRanks | null) => {
@@ -2472,7 +2474,8 @@ function miniCandidates(): string[] {
     wakeUp();
     scheduleRender();
   };
-  m.pending = p.then(publish, () => publish(null));
+  const current = () => owner.mini === m && !m.done && owner.minibuf.text === q && m.cache === waiting;
+  m.pending = (p ?? EdFuzzy.rankIncremental(list, options, current)).then(publish, () => publish(null));
   return waiting;
 }
 function requestMiniAction(kind: EdMiniAction) {
@@ -4057,9 +4060,10 @@ function putStyle(el: HTMLElement, key: string, value: string) {
    render writes anything, and the windows' sizes are read again only when it moved: most changes
    (isearch, ex and minibuffer typing) keep it. The resize observer redraws in between. */
 function setEcho(echo: EcEcho, s: string, html: boolean) {
-  if (echo._e === s && echo._eh === html) return;
+  if (echo._e === s && echo._eh === html) return false;
   if (html) echo.innerHTML = s; else echo.textContent = s;
   echo._e = s; echo._eh = html; echo._dirty = true;
+  return true;
 }
 function echoMoved(echo: EcEcho) {
   if (!echo._dirty) return;
@@ -4085,7 +4089,7 @@ function miniView(): EdMiniView {
     return { label: String(label(c)), ann: annotate ? String(annotate(c) || '') : '', sel: row === m.index, marks };
   });
   const pad = items.length && !truthy(L.get('vertico-resize')) ? Math.max(0, N - items.length) : 0;
-  return { count: m.completer ? (cands.length ? (m.index + 1) + '/' + cands.length : '0') : null, prompt: m.prompt, flash: E.miniFlash || '', items, pad };
+  return { count: m.completer ? (cands.length ? (m.index + 1) + '/' + cands.length : '0') : null, prompt: m.prompt, flash: (m.status ?? '') + E.miniFlash, items, pad };
 }
 /* The echo area outside the minibuffer, for the page and display.ts: TEXT (a message, the isearch line, a key
    prompt, else Evil's state line), or WHICH when a prefix key is pending and its bindings are shown instead. */
@@ -4157,19 +4161,34 @@ function renderOne(f: EdFrame) {
   }
   let look: EdLook = {};
   for (const w of leaves(view)) { const l = renderWindow(f, w); if (w === E.sel) look = l; }
+  const touch = f.root!.hasAttribute('data-touch');
   if (E.mini) {
     const v = miniView();
     const hl = (it: EdMiniView['items'][number]) => { let out = '', k = 0; for (const [a, z] of it.marks) { out += esc(it.label.slice(k, a)) + '<b>' + esc(it.label.slice(a, z)) + '</b>'; k = z; } return out + esc(it.label.slice(k)); };
-    let rows = v.items.map(it => `<div class="cand${it.sel ? ' sel' : ''}"><span class="cl">${hl(it)}</span>${it.ann ? `<span class="ca">${esc(it.ann)}</span>` : ''}</div>`).join('');
+    const tag = touch ? 'button' : 'div';
+    const first = E.mini.scroll;
+    let rows = v.items.map((it, i) => `<${tag} class="cand${it.sel ? ' sel' : ''}"${touch ? ` type="button" data-pick="${first + i}"` : ''}><span class="cl">${hl(it)}</span>${it.ann ? `<span class="ca">${esc(it.ann)}</span>` : ''}</${tag}>`).join('');
     rows += '<div class="cand"> </div>'.repeat(v.pad);
     const count = v.count !== null ? `<span class="cc">${v.count}</span>` : '';
-    setEcho(echo, `<div class="miniline">${count}<span class="prompt">${esc(v.prompt)}</span><span class="mb">${renderBuffer(E.minibuf, { active: E.focused, lines: false, cursorClass: 'bar' })}</span>` +
+    const changed = setEcho(echo, `<div class="miniline">${count}<span class="prompt">${esc(v.prompt)}</span><span class="mb">${renderBuffer(E.minibuf, { active: E.focused, lines: false, cursorClass: 'bar' })}</span>` +
       (v.flash ? `<span class="flash">${esc(v.flash)}</span>` : '') + `</div>` + (rows ? `<div class="cands">${rows}</div>` : ''), true);
     echo.classList.add('active');
+    if (touch && changed) {
+      const selected = echo.querySelector<HTMLElement>('.cand.sel');
+      if (selected) {
+        const list = selected.parentElement!;
+        list.scrollTop = selected.offsetTop + selected.offsetHeight - list.clientHeight;
+      }
+    }
   } else {
     echo.classList.remove('active');
     const v = echoView(look);
-    if (v.which) setEcho(echo, `<span class="wkp">${esc(look.showcmd || '')}-</span>${look.prefixHelp}`, true);
+    if (v.which) {
+      const entries = touch
+        ? look.prefixWait ? '' : (look.prefixItems as [string, string][]).map(([k, d]) => `<button type="button" class="wk" data-which-key="${esc(k)}"><kbd>${esc(k)}</kbd>${esc(d)}</button>`).join('')
+        : look.prefixHelp;
+      if (setEcho(echo, `<span class="wkp">${esc(look.showcmd || '')}-</span>${entries}`, true) && touch) echo.scrollTop = 0;
+    }
     else setEcho(echo, v.text, false);
   }
   f.root!.classList.toggle('unfocused', !f.focused);

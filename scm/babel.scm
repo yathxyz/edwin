@@ -5,7 +5,8 @@
 ;; executors, note environments, commands and keys.
 ;;
 ;; A block runs only on an explicit command or Scheme call, never on open, save or export (R14.15).
-;; Attached frames keep sending commands to edwind, where shell blocks run in a card-less hub PTY.
+;; Attached frames send commands to edwind, where shell blocks run in a card-less hub PTY.
+;; Registered browser-frame executors handle their languages locally without writing a Babel result.
 ;; Standalone desktop Edwin confirms before running note code locally and uses native pipes for shell blocks.
 ;;
 ;; Note environments (decision 4 of HYPERNOTES.md, the R4.15 amendment): the forms of a scheme block are
@@ -155,6 +156,14 @@ line, body, code (the body with noweb references expanded when the block asks fo
   "Run blocks of LANG (a string) with PROC: (PROC code blk bindings env) -> (value . v), (image . drawing), (output . text) or (error . text)."
   (set! babel-executors (cons (cons lang proc) (filter (lambda (e) (not (string=? (car e) lang))) babel-executors)))
   lang)
+
+(define (babel-define-frame-executor lang run stop)
+  "Register a browser-frame executor for LANG (a string), without changing the note executor.
+RUN receives the block's code, whether this is a live update, and the 1-based position of the opening fence.
+STOP is called with no arguments. Neither procedure stores a Babel result."
+  (unless (bound? '%babel-register-frame-executor)
+    (user-error "Frame Babel executors require a browser frame"))
+  (%babel-register-frame-executor lang run stop))
 
 (define (babel--read-all code)
   (let ((p (open-input-string code)))
@@ -426,6 +435,8 @@ block, or only the block named ID. The results land in the note as C-c C-c leave
   "Toggle the Markdown checkbox on this line, or run the source block at point (C-c C-c)."
   (interactive) (:where 'frame)
   (or (%markdown-toggle-checkbox)
+      (and (bound? '%babel-execute-frame-block-at-point)
+           (%babel-execute-frame-block-at-point))
       (call-interactively 'babel-execute-src-block)))
 
 (define-key markdown-mode-map "C-c C-c" 'markdown-ctrl-c-ctrl-c)

@@ -583,6 +583,30 @@ fn export_shared_html_uses_the_live_buffer_without_saving_it() {
 }
 
 #[test]
+fn terminal_strudel_can_export_but_cannot_play() {
+    let d = workdir("shared-strudel");
+    std::fs::create_dir_all(d.join("config/edwin")).unwrap();
+    std::fs::write(
+        d.join("config/edwin/init.scm"),
+        "(require 'strudel)\n(set! strudel-library \"https://music.example.test/runner.html\")\n",
+    )
+    .unwrap();
+    std::fs::write(d.join("song.md"), "```strudel\nnote(\"c3\")\n```\n").unwrap();
+    let mut t = Pty::spawn(&d, &["song.md"], &[]);
+    t.ready();
+    t.keys_until("\x1bxstrudel-stop\r", b"Strudel sound needs the browser");
+    t.keys_until("\x1bxexport-shared-html\r", b"Export shared HTML to:");
+    t.keys_until("song.html\r", b"Wrote song.html");
+    let html = read(d.join("song.html"));
+    let policy = html.split_once("Content-Security-Policy\" content=\"").unwrap().1
+        .split_once('"').unwrap().0;
+    assert!(policy.ends_with("; frame-src https://music.example.test"));
+    assert!(!policy.contains("unsafe-eval"));
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
 fn standalone_notes_backlinks_use_disk_and_unsaved_markdown() {
     let d = workdir("standalone-notes-backlinks");
     let notes = d.join("corpus");
@@ -2344,33 +2368,153 @@ fn draw_containing(t: &mut Pty, needle: &[u8]) -> String {
     draw
 }
 
+#[track_caller]
+fn project_picker_key(t: &mut Pty, key: &str, rendered: &[u8]) {
+    let start = Instant::now();
+    t.keys_until(key, rendered);
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_millis(100), "project picker key {key:?}: {elapsed:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn project_file_finder_cancels_while_the_project_marker_syscall_is_blocked() {
+    let d = workdir("project-file-slow-marker");
+    let cwd = d.join("work");
+    std::fs::create_dir(&cwd).unwrap();
+    let lib = d.join("stall.so");
+    let source = d.join("stall.c");
+    std::fs::write(&source, r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static void stall(const char *p) {
+    const char *arm = getenv("EDWIN_TEST_STALL_ARM");
+    if (!arm || !p) return;
+    size_t n = strlen(p);
+    if (n >= 4 && !strcmp(p + n - 4, "/.jj") && access(arm, F_OK) == 0) {
+        write(2, "PROJECT MARKER BLOCKED\n", 23);
+        sleep(2);
+    }
+}
+int lstat64(const char *p, struct stat64 *s) {
+    stall(p);
+    return ((int (*)(const char *, struct stat64 *))dlsym(RTLD_NEXT, "lstat64"))(p, s);
+}
+int statx(int f, const char *p, int flags, unsigned mask, struct statx *s) {
+    stall(p);
+    return ((int (*)(int, const char *, int, unsigned, struct statx *))dlsym(RTLD_NEXT, "statx"))(f, p, flags, mask, s);
+}
+"#).unwrap();
+    assert!(std::process::Command::new("cc").args(["-shared", "-fPIC"])
+        .arg(&source).arg("-o").arg(&lib).arg("-ldl").status().unwrap().success());
+    let arm = d.join("arm");
+    let mut t = Pty::spawn(&cwd, &[], &[
+        ("HOME", d.to_str().unwrap()),
+        ("LD_PRELOAD", lib.to_str().unwrap()),
+        ("EDWIN_TEST_STALL_ARM", arm.to_str().unwrap()),
+    ]);
+    t.ready();
+    std::fs::write(&arm, "").unwrap();
+    t.keys_until(" pf", b"PROJECT MARKER BLOCKED");
+    project_picker_key(&mut t, "%", b"%");
+    project_picker_key(&mut t, "\x07", b"Quit");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 #[test]
 fn project_file_finder_previews_regular_files_and_skips_unsafe_descendants() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let d = workdir("project-file-finder");
-    let denied = d.join("denied");
+    let project = d.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let denied = project.join("denied");
     std::fs::create_dir(&denied).unwrap();
     std::fs::write(denied.join("hidden.txt"), "must not preview\n").unwrap();
     std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0)).unwrap();
     let unreadable = std::fs::read_dir(&denied).is_err();
-    symlink(".", d.join("again")).unwrap();
-    std::fs::write(d.join("00-alpha.txt"), "ALPHA EXCERPT\n").unwrap();
-    std::fs::write(d.join("01-beta.txt"), "BETA EXCERPT\n").unwrap();
-    std::fs::write(d.join("origin.txt"), "ORIGIN TEXT\n").unwrap();
-    let mut t = Pty::spawn(&d, &["origin.txt"], &[]);
+    symlink(".", project.join("again")).unwrap();
+    std::fs::write(project.join("00-alpha.txt"), "ALPHA EXCERPT\n").unwrap();
+    std::fs::write(project.join("01-beta.txt"), "BETA EXCERPT\n").unwrap();
+    std::fs::write(project.join("origin.txt"), "ORIGIN TEXT\n").unwrap();
+    std::fs::write(project.join(OsStr::from_bytes(b"raw-probe-\xff.txt")), "RAW PATH EXCERPT\n").unwrap();
+    let mut t = Pty::spawn(&project, &["origin.txt"], &[("HOME", d.to_str().unwrap())]);
     t.ready().wait_for(0, b"ORIGIN TEXT");
     t.keys_until(" pf", b"Find file:");
-    t.wait_for(0, b"ALPHA EXCERPT");
-    t.keys_until("\x0e", b"BETA EXCERPT");
+    t.keys_until("alpha", b"ALPHA EXCERPT");
+    t.keys_until("\x07", b"Quit");
+    t.keys_until(" pf", b"Find file:");
+    t.keys_until("beta", b"BETA EXCERPT");
+    t.keys_until("\x07", b"Quit");
+    t.keys_until(" pf", b"Find file:");
+    t.keys_until("raw-probe", b"RAW PATH EXCERPT");
     assert!(!contains(&t.out, b"again/"));
     if unreadable {
         assert!(!contains(&t.out, b"hidden.txt"));
     }
-    t.keys_until("\x07", b"Quit");
+    project_picker_key(&mut t, "%", b"%");
+    project_picker_key(&mut t, "\x07", b"Quit");
     t.keys(":q!\r");
     assert_eq!(t.exit(), 0);
     std::fs::set_permissions(denied, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn project_file_finder_falls_back_to_the_current_directory_not_home_or_its_parent() {
+    let d = workdir("project-file-no-root");
+    let home = d.join("home");
+    let cwd = home.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir(home.join(".git")).unwrap();
+    std::fs::create_dir(d.join(".jj")).unwrap();
+    std::fs::write(cwd.join("work-local.txt"), "FALLBACK EXCERPT\n").unwrap();
+    std::fs::write(home.join("home-sentinel.txt"), "MUST NOT READ HOME\n").unwrap();
+    std::fs::write(d.join("parent-sentinel.txt"), "MUST NOT READ PARENT\n").unwrap();
+    let mut t = Pty::spawn(&cwd, &[], &[("HOME", home.to_str().unwrap())]);
+    t.ready();
+    t.keys_until(" pf", b"Find file:");
+    t.keys_until("work", b"FALLBACK EXCERPT");
+    t.keys_until("\x7f\x7f\x7f\x7fsentinel\r", b"No match");
+    assert!(!contains(&t.out, b"home-sentinel.txt"));
+    assert!(!contains(&t.out, b"parent-sentinel.txt"));
+    project_picker_key(&mut t, "%", b"%");
+    project_picker_key(&mut t, "\x07", b"Quit");
+    t.keys(":q!\r");
+    assert_eq!(t.exit(), 0);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn project_file_finder_limits_a_flat_200k_entry_directory_and_keeps_keys_responsive() {
+    struct RemoveTree(PathBuf);
+    impl Drop for RemoveTree {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    let d = RemoveTree(workdir("project-file-large-flat"));
+    let project = d.0.join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(project.join(".git")).unwrap();
+    for i in 0..200_000 {
+        std::fs::File::create(project.join(format!("bulk-{i:06}.txt"))).unwrap();
+    }
+    let mut t = Pty::spawn(&project, &[], &[("HOME", d.0.to_str().unwrap())]);
+    t.ready();
+    t.keys_until(" pf", b"Find file:");
+    t.wait_for(0, b"bulk-"); // The picker is on screen and has received a batch.
+    project_picker_key(&mut t, "%", b"%");
+    project_picker_key(&mut t, "\x07", b"Quit");
+
+    t.keys_until(" pf", b"Find file:");
+    t.wait_for(0, b"Showing first 5000 files");
+    t.keys_until("\x07", b"Quit");
+    t.keys(":q!\r");
+    assert_eq!(t.exit(), 0);
 }
 
 #[test]

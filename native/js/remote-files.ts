@@ -72,11 +72,42 @@ const writeToken = (meta: unknown): meta is { token: string } => !!meta && typeo
   'token' in meta && typeof meta.token === 'string' && Object.keys(meta).length === 1;
 
 const SSH_HEADER_LIMIT = 64 << 10;
+const SEARCH_FRAME = 16 << 10, SEARCH_BATCH = 64, SEARCH_LIMIT = 5000;
+const searchPath = (name: unknown): name is string =>
+  typeof name === 'string' && name.startsWith('/') && !/[\0\ud800-\udc7f\udd00-\udfff]/u.test(name);
+
+function searchReader(id: string, op: string, receive: (rows: unknown[], count: number) => void, ctx: EdJobContext) {
+  let tail = '', count = 0, status: EdProjectInventory | undefined;
+  return {
+    push(text: string) {
+      for (let at = 0; at < text.length && !ctx.cancelled;) {
+        const cut = text.indexOf('\n', at), end = cut < 0 ? text.length : cut;
+        if (status || tail.length + end - at >= SEARCH_FRAME) return false;
+        tail += text.slice(at, end);
+        if (cut < 0) break;
+        const meta = replyMeta(tail, id, op);
+        tail = '';
+        at = cut + 1;
+        if (Array.isArray(meta)) {
+          if (!meta.length || meta.length > SEARCH_BATCH || count + meta.length > SEARCH_LIMIT) return false;
+          count += meta.length;
+          receive(meta, count);
+        } else if (meta && typeof meta === 'object' && 'truncated' in meta && typeof meta.truncated === 'boolean' &&
+            'skippedNames' in meta && typeof meta.skippedNames === 'number' && Number.isSafeInteger(meta.skippedNames) && meta.skippedNames >= 0 &&
+            'skippedDirs' in meta && typeof meta.skippedDirs === 'number' && Number.isSafeInteger(meta.skippedDirs) && meta.skippedDirs >= 0) {
+          status = { truncated: meta.truncated, skippedNames: meta.skippedNames, skippedDirs: meta.skippedDirs };
+        } else return false;
+      }
+      return true;
+    },
+    get result() { return tail === '' ? status : undefined; },
+  };
+}
 
 /* Serial per destination: otherwise two simultaneous first uses can both try to become master.
    Keep the queue behind the native child's reap, not behind the possibly abandoned editor wait. */
 function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[] = [], input: number | null = null,
-    retry = false): Promise<{ meta: T; data?: Uint8Array }> {
+    retry = false, receive?: (rows: unknown[], count: number) => void): Promise<{ meta: T; data?: Uint8Array }> {
   const a = address(name), c = connection(a);
   const supervised = op === 'grep' || op === 'project-files';
   const raw = op === 'read' || op === 'preview';
@@ -94,8 +125,16 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
       let authorize: (() => void) | undefined;
       let releaseCommit: (() => void) | undefined;
       let prelude = '', sawPrelude = false, invalidPrelude = false;
+      const search = receive && searchReader(id, op, receive, ctx);
+      let streamFailure: { error: unknown } | undefined;
       const r = await globalThis.EdNativeHost.runSsh(a.dest, a.port, cmd, input, c.generation, text => {
         if (!text || ctx.cancelled) return;
+        if (search) {
+          if (invalidPrelude || streamFailure) return;
+          try { invalidPrelude = !search.push(text); }
+          catch (error) { streamFailure = { error }; }
+          if (invalidPrelude || streamFailure) { stop?.(); return; }
+        }
         if (stagedWrite) {
           if (sawPrelude) return;
           const cut = text.indexOf('\n'), end = cut < 0 ? text.length : cut;
@@ -122,7 +161,7 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
           lastProgress = now;
           ctx.progress({ count: received, message: `${Math.ceil(received / 1024)} ${raw ? 'KiB' : 'Ki chars'} received` });
         }
-      }, (cancel, commit) => { stop = cancel; authorize = commit; }, supervised, raw, stagedWrite);
+      }, (cancel, commit) => { stop = cancel; authorize = commit; }, supervised, raw, stagedWrite, !!search);
       stop = undefined;
       if (!r.sshCommitSent) releaseCommit?.();
       const disconnected = r.status === 'exited' && r.code === 255;
@@ -139,6 +178,7 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
       };
       if (!r.sshCommitSent) {
         ctx.throwIfCancelled();
+        if (streamFailure) throw streamFailure.error;
         if (invalidPrelude) return invalid();
         if (r.status === 'cancelled') return L.quit();
         if (disconnected) {
@@ -150,8 +190,9 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
       }
       if (r.stdoutTruncated) return r.sshCommitSent ? invalid() : signal('file-error', 'Remote output exceeds 64 MiB');
       if (r.stdoutInvalidUtf8) return r.sshCommitSent ? invalid() : signal('file-error', `SSH ${op} returned non-UTF-8 text`);
+      if (search) return search.result === undefined ? invalid() : { meta: search.result as T };
       const chunks = r.stdoutChunks ?? [];
-      const limit = op === 'list' || supervised ? 64 << 20 : SSH_HEADER_LIMIT;
+      const limit = op === 'list' ? 64 << 20 : SSH_HEADER_LIMIT;
       let i = 0, bytes = r.stdoutBytes!;
       const nextEnvelope = () => {
         let header = '';
@@ -478,17 +519,38 @@ const fs: EdRemoteFiles = {
     if (r.token === null) return signal('file-error', `No such remote file: ${printable(name)}`);
     const p = b.pt; Ed.insertText(b, r.file.text); b.pt = p; return r.file.text.length;
   },
-  async grep(dir, pattern) {
-    const a = address(dir);
-    const rows = await describe<EdRemoteHit[]>(dir, 'grep', [pattern], false, undefined, dir);
-    for (const row of rows) row.name = a.authority + row.name;
-    return rows;
+  grep(dir, pattern) {
+    const { authority } = address(dir), hits: EdRemoteHit[] = [];
+    const job = remoteJob(`SSH grep ${printable(dir)}`, dir, true, async ctx => {
+      await request<EdProjectInventory>(ctx, dir, 'grep', [pattern], null, false, rows => {
+        for (const row of rows) {
+          const hit = row as EdRemoteHit;
+          if (!hit || !searchPath(hit.name) || !Number.isSafeInteger(hit.line) || hit.line < 1 ||
+              !Number.isSafeInteger(hit.col) || hit.col < 0 || typeof hit.text !== 'string')
+            signal('file-error', 'Invalid SSH grep reply');
+          hit.name = authority + hit.name;
+          hits.push(hit);
+        }
+      });
+      return hits;
+    });
+    return Ed.jobs.wait(job);
   },
-  async projectFiles(dir, register) {
+  projectFiles(dir, publish, register) {
     const { authority } = address(dir);
-    const names = await describe<string[]>(dir, 'project-files', [], true, register, dir);
-    for (let i = 0; i < names.length; i++) names[i] = authority + names[i];
-    return names;
+    const job = remoteJob(`SSH project-files ${printable(dir)}`, dir, false, async ctx => {
+      const { meta } = await request<EdProjectInventory>(ctx, dir, 'project-files', [], null, false, (rows, count) => {
+        for (let i = 0; i < rows.length; i++) {
+          const name = rows[i];
+          if (!searchPath(name)) signal('file-error', 'Invalid SSH project file name');
+          rows[i] = authority + name;
+        }
+        publish(rows as string[], count);
+      });
+      return meta;
+    });
+    register(() => job.cancel());
+    return job.promise;
   },
   preview(name, register) {
     const job = remoteJob(`Previewing ${printable(name)}`, parent(name), false, async ctx => {

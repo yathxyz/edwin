@@ -15,6 +15,7 @@ let
     ../native
     ../index.html
     ../console
+    ../modules/strudel/runner.html
     ../tsconfig.json
     ../docs/changes.md
     ../docs/samples/shared-widgets.md
@@ -122,6 +123,16 @@ in
     node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts \
       ${edwin}/edwin/test/prescient-browser.test.mts ${edwin}/edwin/test/browser-image.test.mts \
       ${edwin}/edwin/test/job-activity-browser.test.mts
+    touch $out
+  '';
+
+  # The packaged console with trusted Chromium touch input and a 360×740 mobile viewport.
+  edwin-web-touch = pkgs.runCommand "edwin-web-touch" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+    export HOME=$TMPDIR
+    export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
+    export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
+    export EDWIN_WEB=${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web}
+    node --test ${edwin}/edwin/test/console-touch.test.mts
     touch $out
   '';
 

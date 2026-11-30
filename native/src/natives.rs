@@ -503,124 +503,403 @@ fn read_visit(path: &Path, cancelled: &AtomicBool) -> std::io::Result<Option<Vis
 
 const PROJECT_LIMIT: usize = 5_000;
 const INVENTORY_BATCH: usize = 128;
-const CACHE_ENTRIES: usize = 4 * PROJECT_LIMIT;
-const CACHE_TTL: Duration = Duration::from_secs(3);
-
-struct Directory {
-    modified: Option<std::time::SystemTime>,
-    checked: Instant,
-    entries: Vec<(OsString, bool)>,
-}
+const INVENTORY_RAW_LIMIT: usize = 32_768;
+const INVENTORY_DIR_LIMIT: usize = 4_096;
+const INVENTORY_DEPTH_LIMIT: usize = 64;
 
 #[derive(Default)]
-struct Inventory {
-    dirs: HashMap<PathBuf, Directory>,
-    entries: usize,
+struct ProjectInventory {
+    truncated: bool,
+    skipped_dirs: u32,
 }
 
-impl Inventory {
-    fn directory(&mut self, path: &Path, cancelled: &AtomicBool) -> Option<&[(OsString, bool)]> {
-        let modified = std::fs::metadata(path).ok()?.modified().ok();
-        if !self.dirs.get(path).is_some_and(|d| {
-            modified.is_some() && d.modified == modified && d.checked.elapsed() < CACHE_TTL
-        }) {
-            let mut entries = Vec::new();
-            for entry in std::fs::read_dir(path).ok()?.flatten() {
-                if cancelled.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let name = entry.file_name();
-                if name.as_encoded_bytes().starts_with(b".") {
-                    continue;
-                }
-                if let Ok(kind) = entry.file_type() {
-                    if kind.is_dir()
-                        || kind.is_file()
-                        || (kind.is_symlink() && !entry.path().is_dir())
-                    {
-                        entries.push((name, kind.is_dir()));
-                    }
-                }
-            }
-            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            if let Some(old) = self.dirs.remove(path) {
-                self.entries -= old.entries.len();
-            }
-            if self.dirs.len() >= 2 * PROJECT_LIMIT || self.entries + entries.len() > CACHE_ENTRIES {
-                self.dirs.clear();
-                self.entries = 0;
-            }
-            self.entries += entries.len();
-            self.dirs.insert(path.to_owned(), Directory { modified, checked: Instant::now(), entries });
+fn project_root<'a>(start: &'a Path, home: &Path, cancelled: &AtomicBool) -> std::io::Result<Option<&'a Path>> {
+    // Never infer a project at home, above home, or at the volume root. With no marker, only
+    // the logical starting directory is a possible fallback.
+    for dir in start.ancestors().take(INVENTORY_DEPTH_LIMIT) {
+        if dir.parent().is_none() || home.starts_with(dir) {
+            break;
         }
-        Some(&self.dirs.get(path)?.entries)
-    }
-
-    fn scan(
-        &mut self,
-        root: PathBuf,
-        skip_build: bool,
-        cancelled: &AtomicBool,
-        mut publish: impl FnMut(Vec<PathBuf>, usize) -> bool,
-    ) {
-        let mut dirs = VecDeque::from([root]);
-        let mut batch = Vec::new();
-        let (mut count, mut visited) = (0, 0);
-        while let Some(path) = dirs.pop_front() {
-            if cancelled.load(Ordering::Relaxed) {
-                return;
+        for marker in [".git", ".jj"] {
+            check_read_cancelled(cancelled)?;
+            // A worktree or submodule can have a .git file rather than a directory.
+            if std::fs::symlink_metadata(dir.join(marker)).is_ok_and(|m| m.is_dir() || m.is_file()) {
+                return Ok(Some(dir));
             }
-            visited += 1;
-            if let Some(entries) = self.directory(&path, cancelled) {
-                for (name, dir) in entries {
-                    if cancelled.load(Ordering::Relaxed) {
-                        return;
+        }
+    }
+    Ok((start.parent().is_some() && start != home).then_some(start))
+}
+
+fn project_dependency_dir(name: &OsStr) -> bool {
+    matches!(name.as_encoded_bytes(),
+        b"node_modules" | b"target" | b"result" | b"__pycache__" | b"dist" | b"build" | b"vendor" | b"venv")
+}
+
+const INVENTORY_IGNORE_BYTES: usize = 256 * 1024;
+const INVENTORY_IGNORE_FILE_BYTES: usize = 32 * 1024;
+const INVENTORY_IGNORE_MATCH_WORK: usize = 4_000_000;
+
+struct InventoryIgnore {
+    base_len: usize,
+    pattern: Box<[u8]>,
+    relative: bool,
+    directory: bool,
+    include: bool,
+}
+
+struct InventoryIgnores {
+    rules: Vec<InventoryIgnore>,
+    bytes_left: usize,
+    matches_left: usize,
+}
+
+impl Default for InventoryIgnores {
+    fn default() -> Self {
+        Self { rules: Vec::new(), bytes_left: INVENTORY_IGNORE_BYTES, matches_left: INVENTORY_IGNORE_MATCH_WORK }
+    }
+}
+
+fn project_separator(byte: u8) -> bool {
+    byte == b'/' || (cfg!(windows) && byte == b'\\')
+}
+
+fn ignore_class(pattern: &[u8], byte: u8) -> Option<(usize, bool)> {
+    let negated = matches!(pattern.first(), Some(b'!' | b'^'));
+    let first = usize::from(negated);
+    let end = first + 1 + pattern.get(first + 1..)?.iter().position(|&b| b == b']')?;
+    let mut matched = false;
+    let mut i = first;
+    while i < end {
+        let low = pattern[i];
+        if i + 2 < end && pattern[i + 1] == b'-' {
+            matched |= (low..=pattern[i + 2]).contains(&byte);
+            i += 3;
+        } else {
+            matched |= byte == low;
+            i += 1;
+        }
+    }
+    Some((end + 1, matched != negated))
+}
+
+// Git-style wildcards on encoded OS bytes. The scan shares a work budget across patterns so
+// adversarial wildcards cannot turn the directory/entry bounds into an unbounded match.
+fn inventory_glob(mut pattern: &[u8], mut name: &[u8], work: &mut usize) -> Option<bool> {
+    let mut component_start = true;
+    while let Some((&p, rest)) = pattern.split_first() {
+        *work = work.checked_sub(1)?;
+        if p == b'*' {
+            let extra = rest.iter().take_while(|&&b| b == b'*').count();
+            let next = &rest[extra..];
+            let globstar = component_start && extra > 0 && (next.is_empty() || next.starts_with(b"/"));
+            if globstar && next.is_empty() {
+                return Some(true);
+            }
+            if globstar {
+                // **/ matches zero or more whole components.
+                let next = &next[1..];
+                if inventory_glob(next, name, work)? {
+                    return Some(true);
+                }
+                for (i, &b) in name.iter().enumerate() {
+                    *work = work.checked_sub(1)?;
+                    if project_separator(b) && inventory_glob(next, &name[i + 1..], work)? {
+                        return Some(true);
                     }
-                    if *dir {
-                        if visited + dirs.len() < PROJECT_LIMIT
-                            && !(skip_build && matches!(
-                                name.to_str(),
-                                Some("node_modules" | "target" | "result" | "__pycache__" | "dist" | "build")
-                            ))
-                        {
-                            dirs.push_back(path.join(name));
-                        }
-                        continue;
-                    }
-                    if batch.is_empty() {
-                        batch.reserve_exact(INVENTORY_BATCH);
-                    }
-                    batch.push(path.join(name));
-                    count += 1;
-                    if batch.len() == INVENTORY_BATCH && !publish(std::mem::take(&mut batch), count) {
-                        return;
-                    }
-                    if count == PROJECT_LIMIT {
+                }
+                return Some(false);
+            }
+            for i in 0..=name.len() {
+                *work = work.checked_sub(1)?;
+                if inventory_glob(next, &name[i..], work)? {
+                    return Some(true);
+                }
+                if name.get(i).is_some_and(|&b| project_separator(b)) {
+                    break;
+                }
+            }
+            return Some(false);
+        }
+        let Some((&b, tail)) = name.split_first() else { return Some(false) };
+        pattern = rest;
+        let matched = match p {
+            b'/' => project_separator(b),
+            b'?' => !project_separator(b),
+            b'[' if !project_separator(b) => {
+                if let Some((consumed, matched)) = ignore_class(rest, b) {
+                    *work = work.checked_sub(consumed)?;
+                    pattern = &rest[consumed..];
+                    matched
+                } else {
+                    b == b'['
+                }
+            }
+            b'\\' => {
+                let Some((&literal, next)) = rest.split_first() else { return Some(false) };
+                pattern = next;
+                b == literal
+            }
+            _ => b == p,
+        };
+        if !matched {
+            return Some(false);
+        }
+        component_start = p == b'/';
+        name = tail;
+    }
+    Some(name.is_empty())
+}
+
+impl InventoryIgnores {
+    fn read(&mut self, dir: &Path, cancelled: &AtomicBool, status: &mut ProjectInventory) -> std::io::Result<bool> {
+        for file in [".gitignore", ".ignore"] {
+            check_read_cancelled(cancelled)?;
+            let path = dir.join(file);
+            let file = match sys::open_for_read(&path, false) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                // Git does not follow symlinked ignore files.
+                Err(_) if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) => continue,
+                Err(_) => {
+                    status.skipped_dirs += 1;
+                    return Ok(false);
+                }
+            };
+            check_read_cancelled(cancelled)?;
+            let limit = self.bytes_left.min(INVENTORY_IGNORE_FILE_BYTES);
+            let metadata = match file.metadata() {
+                Ok(m) if m.is_file() => m,
+                Ok(_) => continue,
+                Err(_) => {
+                    status.skipped_dirs += 1;
+                    return Ok(false);
+                }
+            };
+            if metadata.len() > limit as u64 {
+                status.truncated = true;
+                return Ok(false);
+            }
+            check_read_cancelled(cancelled)?;
+            let mut data = Vec::new();
+            if file.take(limit as u64 + 1).read_to_end(&mut data).is_err() {
+                status.skipped_dirs += 1;
+                return Ok(false);
+            }
+            if data.len() > limit {
+                status.truncated = true;
+                return Ok(false);
+            }
+            self.bytes_left -= data.len();
+            let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
+            for line in data.split(|&b| b == b'\n') {
+                let mut pattern = line.strip_suffix(b"\r").unwrap_or(line);
+                while let Some(body) = pattern.strip_suffix(b" ") {
+                    if body.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1 {
                         break;
                     }
+                    pattern = body;
                 }
+                if pattern.starts_with(b"#") {
+                    continue;
+                }
+                let include = pattern.starts_with(b"!");
+                if include { pattern = &pattern[1..]; }
+                let directory = pattern.ends_with(b"/");
+                if directory { pattern = &pattern[..pattern.len() - 1]; }
+                let relative = pattern.contains(&b'/');
+                if pattern.starts_with(b"/") { pattern = &pattern[1..]; }
+                if pattern.is_empty() { continue; }
+                if self.rules.len() == 512 || pattern.len() > 256 {
+                    status.truncated = true;
+                    return Ok(false);
+                }
+                self.rules.push(InventoryIgnore {
+                    base_len: dir.as_os_str().as_encoded_bytes().len(),
+                    pattern: pattern.into(), relative, directory, include,
+                });
             }
-            if count == PROJECT_LIMIT {
+        }
+        Ok(true)
+    }
+
+    fn ignored(&mut self, path: &Path, leaf: &OsStr, directory: bool) -> Option<bool> {
+        for rule in self.rules.iter().rev() {
+            if rule.directory && !directory {
+                continue;
+            }
+            let name = if rule.relative {
+                let name = &path.as_os_str().as_encoded_bytes()[rule.base_len..];
+                if name.first().is_some_and(|&b| project_separator(b)) { &name[1..] } else { name }
+            } else {
+                leaf.as_encoded_bytes()
+            };
+            if inventory_glob(&rule.pattern, name, &mut self.matches_left)? {
+                return Some(!rule.include);
+            }
+        }
+        Some(false)
+    }
+}
+
+struct InventoryDir {
+    entries: std::fs::ReadDir,
+    rule_start: usize,
+}
+
+fn scan_inventory(
+    start: &Path,
+    home: &Path,
+    discover: bool,
+    cancelled: &AtomicBool,
+    mut publish: impl FnMut(Vec<PathBuf>, usize) -> bool,
+) -> std::io::Result<ProjectInventory> {
+    let mut status = ProjectInventory::default();
+    if discover {
+        // A lexical parent of the visited file can be a symlink to home or to a volume root.
+        // Inspect the target here, not on the input thread; keep lexical labels for the scan.
+        let real = std::fs::canonicalize(start)?;
+        check_read_cancelled(cancelled)?;
+        if real.parent().is_none()
+            || real == home
+            || std::fs::canonicalize(home).is_ok_and(|home| real == home)
+        {
+            return Ok(status);
+        }
+    }
+    let Some(root) = (if discover { project_root(start, home, cancelled)? } else { Some(start) }) else {
+        return Ok(status);
+    };
+    check_read_cancelled(cancelled)?;
+    let mut ignores = InventoryIgnores::default();
+    let mut dirs = vec![InventoryDir { entries: std::fs::read_dir(root)?, rule_start: 0 }];
+    if !ignores.read(root, cancelled, &mut status)? {
+        return Ok(status);
+    }
+    let mut batch = Vec::new();
+    let (mut count, mut raw, mut visited) = (0, 0, 1);
+    let mut last_publish = Instant::now();
+    while let Some(dir) = dirs.last_mut() {
+        check_read_cancelled(cancelled)?;
+        let Some(entry) = dir.entries.next() else {
+            ignores.rules.truncate(dir.rule_start);
+            dirs.pop();
+            continue;
+        };
+        if raw == INVENTORY_RAW_LIMIT {
+            status.truncated = true;
+            break;
+        }
+        raw += 1;
+        if !batch.is_empty() && last_publish.elapsed() >= Duration::from_millis(8) {
+            if !publish(std::mem::take(&mut batch), count) {
+                return Ok(status);
+            }
+            last_publish = Instant::now();
+        }
+        let Ok(entry) = entry else {
+            status.skipped_dirs += 1;
+            ignores.rules.truncate(dir.rule_start);
+            dirs.pop();
+            continue;
+        };
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() && project_dependency_dir(&name) {
+            continue;
+        }
+        if !kind.is_dir() && !kind.is_file() && !kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        match ignores.ignored(&path, &name, kind.is_dir()) {
+            Some(false) => {}
+            Some(true) => continue,
+            None => {
+                status.truncated = true;
                 break;
             }
         }
-        if !batch.is_empty() && !cancelled.load(Ordering::Relaxed) {
-            publish(batch, count);
+        if kind.is_dir() {
+            if visited == INVENTORY_DIR_LIMIT || dirs.len() == INVENTORY_DEPTH_LIMIT {
+                status.truncated = true;
+                continue;
+            }
+            visited += 1;
+            // Make discoveries visible before a descendant can block in the kernel.
+            if !batch.is_empty() && (count == batch.len() || last_publish.elapsed() >= Duration::from_millis(8)) {
+                if !publish(std::mem::take(&mut batch), count) {
+                    return Ok(status);
+                }
+                last_publish = Instant::now();
+            }
+            check_read_cancelled(cancelled)?;
+            let Ok(entries) = std::fs::read_dir(&path) else {
+                status.skipped_dirs += 1;
+                continue;
+            };
+            let rule_start = ignores.rules.len();
+            if ignores.read(&path, cancelled, &mut status)? {
+                dirs.push(InventoryDir { entries, rule_start });
+            } else {
+                ignores.rules.truncate(rule_start);
+            }
+            continue;
+        }
+        // Keep links to files, not links to directories or special files. Never descend a link.
+        if kind.is_symlink() {
+            check_read_cancelled(cancelled)?;
+            if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+        }
+        if count == PROJECT_LIMIT {
+            status.truncated = true;
+            break;
+        }
+        if batch.is_empty() {
+            batch.reserve_exact(INVENTORY_BATCH);
+        }
+        batch.push(path);
+        count += 1;
+        if batch.len() == INVENTORY_BATCH {
+            if !publish(std::mem::take(&mut batch), count) {
+                return Ok(status);
+            }
+            last_publish = Instant::now();
         }
     }
+    check_read_cancelled(cancelled)?;
+    if !batch.is_empty() {
+        publish(batch, count);
+    }
+    Ok(status)
 }
 
 enum FileWork {
     Preview(PathBuf),
     Visit(PathBuf),
-    Inventory(PathBuf, bool),
+    Inventory { start: PathBuf, home: PathBuf, discover: bool },
+}
+
+impl FileWork {
+    fn failed(&self, error: String) -> FileReply {
+        match self {
+            Self::Preview(_) => FileReply::Preview(None),
+            Self::Visit(_) => FileReply::Visit(Err(error)),
+            Self::Inventory { .. } => FileReply::InventoryDone(Err(error)),
+        }
+    }
 }
 
 enum FileReply {
     Preview(Option<Vec<u8>>),
     Visit(Result<Option<VisitSnapshot>, String>),
     Names(Vec<PathBuf>, usize),
-    InventoryDone,
+    InventoryDone(Result<ProjectInventory, String>),
 }
 
 struct FileRequest {
@@ -634,9 +913,17 @@ type FileReplies = mpsc::Sender<(u32, FileReply)>;
 fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<FileRequest>> {
     let (requests, work) = mpsc::channel::<FileRequest>();
     std::thread::Builder::new().name(name.into()).spawn(move || {
-        let mut inventory = Inventory::default();
         while let Ok(FileRequest { id, work, cancelled }) = work.recv() {
-            if cancelled.load(Ordering::Relaxed) && !matches!(&work, FileWork::Visit(_)) {
+            if cancelled.load(Ordering::Relaxed) {
+                // Even a request cancelled before it starts has to free the lane.
+                let completion = match &work {
+                    FileWork::Visit(_) => Some(FileReply::Visit(Ok(None))),
+                    FileWork::Inventory { .. } => Some(FileReply::InventoryDone(Ok(ProjectInventory::default()))),
+                    FileWork::Preview(_) => None,
+                };
+                if let Some(event) = completion {
+                    let _ = reply.send((id, event));
+                }
                 continue;
             }
             let send = |event| !cancelled.load(Ordering::Relaxed) && reply.send((id, event)).is_ok();
@@ -652,9 +939,11 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                     };
                     let _ = reply.send((id, FileReply::Visit(result)));
                 }
-                FileWork::Inventory(path, skip_build) => {
-                    inventory.scan(path, skip_build, &cancelled, |batch, count| send(FileReply::Names(batch, count)));
-                    send(FileReply::InventoryDone);
+                FileWork::Inventory { start, home, discover } => {
+                    let result = scan_inventory(&start, &home, discover, &cancelled, |batch, count| {
+                        send(FileReply::Names(batch, count))
+                    });
+                    let _ = reply.send((id, FileReply::InventoryDone(result.map_err(|e| sys_msg(&e)))));
                 }
             }
         }
@@ -662,20 +951,30 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
     Ok(requests)
 }
 
-const VISIT_WORKERS: usize = 3;
+const FILE_LANE_WORKERS: usize = 3;
+const INVENTORY_QUEUE_LIMIT: usize = 16;
 
-struct VisitWorker {
+struct FileWorker {
     requests: mpsc::Sender<FileRequest>,
     active: Option<(u32, Arc<AtomicBool>)>,
 }
 
-#[derive(Default)]
-struct VisitLane {
-    workers: [Option<VisitWorker>; VISIT_WORKERS],
+struct FileLane {
+    name: &'static str,
+    workers: [Option<FileWorker>; FILE_LANE_WORKERS],
     queued: VecDeque<FileRequest>,
 }
 
-impl VisitLane {
+impl FileLane {
+    fn new(name: &'static str) -> Self {
+        Self { name, workers: Default::default(), queued: VecDeque::new() }
+    }
+
+    fn cancel(&mut self, id: u32, reply: &FileReplies) {
+        self.queued.retain(|request| request.id != id);
+        self.dispatch(reply);
+    }
+
     fn active(&self, id: u32) -> bool {
         self.workers.iter().flatten().any(|w| w.active.as_ref().is_some_and(|(n, _)| *n == id))
     }
@@ -690,8 +989,8 @@ impl VisitLane {
     }
 
     fn dispatch(&mut self, reply: &FileReplies) {
-        // Run one live visit at a time. If its OS call outlives cancellation, leave that worker
-        // occupied, but let a free worker take the next request, up to the fixed lane capacity.
+        // Run one live request at a time per lane. If its OS call outlives cancellation, leave
+        // that worker occupied, but let a free worker take the next request.
         if self.workers.iter().flatten().any(|w| {
             w.active.as_ref().is_some_and(|(_, cancel)| !cancel.load(Ordering::Relaxed))
         }) {
@@ -704,21 +1003,25 @@ impl VisitLane {
             let request = self.queued.pop_front().unwrap();
             let (id, cancelled) = (request.id, request.cancelled.clone());
             if slot.is_none() {
-                match file_worker("edwin-file-read", reply.clone()) {
-                    Ok(requests) => *slot = Some(VisitWorker { requests, active: None }),
+                match file_worker(self.name, reply.clone()) {
+                    Ok(requests) => *slot = Some(FileWorker { requests, active: None }),
                     Err(e) => {
-                        let _ = reply.send((id, FileReply::Visit(Err(sys_msg(&e)))));
+                        let _ = reply.send((id, request.work.failed(sys_msg(&e))));
                         continue;
                     }
                 }
             }
             let worker = slot.as_mut().unwrap();
-            if worker.requests.send(request).is_ok() {
-                worker.active = Some((id, cancelled));
-                return;
+            match worker.requests.send(request) {
+                Ok(()) => {
+                    worker.active = Some((id, cancelled));
+                    return;
+                }
+                Err(e) => {
+                    *slot = None;
+                    let _ = reply.send((id, e.0.work.failed("file I/O worker stopped".into())));
+                }
             }
-            *slot = None;
-            let _ = reply.send((id, FileReply::Visit(Err("file I/O worker stopped".into()))));
         }
     }
 }
@@ -736,8 +1039,8 @@ impl Drop for PendingFile {
 
 struct FileIo {
     preview: Option<mpsc::Sender<FileRequest>>,
-    inventory: Option<mpsc::Sender<FileRequest>>,
-    visits: VisitLane,
+    inventory: FileLane,
+    visits: FileLane,
     reply: FileReplies,
     replies: mpsc::Receiver<(u32, FileReply)>,
     pending: HashMap<u32, PendingFile>,
@@ -749,8 +1052,8 @@ impl FileIo {
         let (reply, replies) = mpsc::channel();
         Self {
             preview: None,
-            inventory: None,
-            visits: VisitLane::default(),
+            inventory: FileLane::new("edwin-file-inventory"),
+            visits: FileLane::new("edwin-file-read"),
             reply,
             replies,
             pending: HashMap::new(),
@@ -760,29 +1063,34 @@ impl FileIo {
 
     fn queue(&mut self, work: FileWork, receive: v8::Global<v8::Function>) -> std::io::Result<u32> {
         self.seq = self.seq.wrapping_add(1);
-        while self.pending.contains_key(&self.seq) || self.visits.active(self.seq) {
+        while self.pending.contains_key(&self.seq) || self.visits.active(self.seq) || self.inventory.active(self.seq) {
             self.seq = self.seq.wrapping_add(1);
         }
         let id = self.seq;
         let cancelled = Arc::new(AtomicBool::new(false));
         let request = FileRequest { id, work, cancelled: cancelled.clone() };
         // An inventory or slow volume must not starve the bounded preview lane.
-        let (slot, name) = match &request.work {
+        match &request.work {
             FileWork::Visit(_) => {
                 self.visits.queued.push_back(request);
                 self.visits.dispatch(&self.reply);
-                self.pending.insert(id, PendingFile { receive, cancelled });
-                return Ok(id);
             }
-            FileWork::Preview(_) => (&mut self.preview, "edwin-file-preview"),
-            FileWork::Inventory(..) => (&mut self.inventory, "edwin-file-inventory"),
-        };
-        if slot.is_none() {
-            *slot = Some(file_worker(name, self.reply.clone())?);
-        }
-        if slot.as_ref().unwrap().send(request).is_err() {
-            *slot = None;
-            return Err(std::io::Error::other("file I/O worker stopped"));
+            FileWork::Inventory { .. } => {
+                if self.inventory.queued.len() == INVENTORY_QUEUE_LIMIT {
+                    return Err(std::io::Error::other("project inventory queue is full"));
+                }
+                self.inventory.queued.push_back(request);
+                self.inventory.dispatch(&self.reply);
+            }
+            FileWork::Preview(_) => {
+                if self.preview.is_none() {
+                    self.preview = Some(file_worker("edwin-file-preview", self.reply.clone())?);
+                }
+                if self.preview.as_ref().unwrap().send(request).is_err() {
+                    self.preview = None;
+                    return Err(std::io::Error::other("file I/O worker stopped"));
+                }
+            }
         }
         self.pending.insert(id, PendingFile { receive, cancelled });
         Ok(id)
@@ -791,8 +1099,8 @@ impl FileIo {
     fn cancel(&mut self, id: u32) {
         let Some(pending) = self.pending.remove(&id) else { return };
         drop(pending); // Set the flag before the lane looks for a replacement.
-        self.visits.queued.retain(|request| request.id != id);
-        self.visits.dispatch(&self.reply);
+        self.visits.cancel(id, &self.reply);
+        self.inventory.cancel(id, &self.reply);
     }
 }
 
@@ -832,9 +1140,10 @@ fn visit_file(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, 
 }
 
 fn inventory_files(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue) {
-    let Some(path) = arg_os(scope, &args, 0) else { return };
-    let skip_build = args.get(1).boolean_value(scope);
-    queue_file(scope, args.get(2), rv, FileWork::Inventory(path.into(), skip_build));
+    let Some(start) = arg_os(scope, &args, 0) else { return };
+    let Some(home) = arg_os(scope, &args, 1) else { return };
+    let discover = args.get(2).boolean_value(scope);
+    queue_file(scope, args.get(3), rv, FileWork::Inventory { start: start.into(), home: home.into(), discover });
 }
 
 fn cancel_file_io(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
@@ -872,9 +1181,14 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
             let io = io.as_mut()?;
             while Instant::now() < deadline {
                 let (id, reply) = io.replies.try_recv().ok()?;
-                if matches!(&reply, FileReply::Visit(_)) {
-                    io.visits.completed(id);
-                    io.visits.dispatch(&io.reply);
+                let lane = match &reply {
+                    FileReply::Visit(_) => Some(&mut io.visits),
+                    FileReply::InventoryDone(_) => Some(&mut io.inventory),
+                    _ => None,
+                };
+                if let Some(lane) = lane {
+                    lane.completed(id);
+                    lane.dispatch(&io.reply);
                 }
                 let Some(pending) = io.pending.get(&id) else { continue };
                 let receive = v8::Local::new(tc, &pending.receive);
@@ -921,7 +1235,26 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                 args[1] = v8::Integer::new_from_unsigned(tc, count as u32).into();
                 2
             }
-            FileReply::InventoryDone => 2,
+            FileReply::InventoryDone(result) => {
+                match result {
+                    Ok(status) => {
+                        let value = v8::Object::new(tc);
+                        if status.truncated {
+                            let key = v8::String::new(tc, "truncated").unwrap().into();
+                            let yes = v8::Boolean::new(tc, true).into();
+                            value.set(tc, key, yes);
+                        }
+                        if status.skipped_dirs > 0 {
+                            let key = v8::String::new(tc, "skippedDirs").unwrap().into();
+                            let count = v8::Integer::new_from_unsigned(tc, status.skipped_dirs).into();
+                            value.set(tc, key, count);
+                        }
+                        args[2] = value.into();
+                    }
+                    Err(error) => args[3] = v8::String::new(tc, &error).unwrap().into(),
+                }
+                4
+            }
         };
         let recv = v8::undefined(tc).into();
         receive.call(tc, recv, &args[..argc]);
@@ -1019,44 +1352,136 @@ mod file_io_tests {
 
     #[cfg(unix)]
     #[test]
-    fn inventory_reuses_unchanged_directories_and_refreshes_one_changed_directory() {
-        use std::fs::{File, create_dir_all, remove_dir_all, write};
+    fn inventory_preserves_raw_paths_and_applies_ignore_rules() {
+        use std::fs::{create_dir_all, remove_dir_all, write};
         use std::os::unix::{ffi::OsStrExt, fs::symlink};
-        use std::time::SystemTime;
 
         let root = std::env::temp_dir().join(format!("edwin-incremental-inventory-{}", std::process::id()));
-        let changed = root.join("a");
-        let stable_name = Path::new(OsStr::from_bytes(b"b\xff"));
-        let stable = root.join(stable_name);
-        let stable_file = stable_name.join("stable.txt");
-        create_dir_all(&changed).unwrap();
-        create_dir_all(&stable).unwrap();
-        write(changed.join("first.txt"), "").unwrap();
-        write(stable.join("stable.txt"), "").unwrap();
-        write(stable.join(".hide"), "").unwrap();
-        symlink(&stable, root.join("same-directory")).unwrap();
-        symlink(stable.join("stable.txt"), root.join("file-link")).unwrap();
-        let mut inventory = Inventory::default();
+        let raw = Path::new(OsStr::from_bytes(b"b\xff"));
+        let stable_file = raw.join("stable.txt");
+        create_dir_all(root.join(raw)).unwrap();
+        create_dir_all(root.join("a/node_modules")).unwrap();
+        create_dir_all(root.join("vendor")).unwrap();
+        write(root.join(".gitignore"), "*.txt\n!**/stable.txt\n!a/first.txt\n/a/raw[0-9]\n").unwrap();
+        write(root.join("a/.gitignore"), "!keep.txt\n").unwrap();
+        write(root.join("a/first.txt"), "").unwrap();
+        write(root.join("a/keep.txt"), "").unwrap();
+        write(root.join("a/raw7"), "").unwrap();
+        write(root.join("a/node_modules/stable.txt"), "").unwrap();
+        write(root.join("vendor/stable.txt"), "").unwrap();
+        write(root.join("ignored.txt"), "").unwrap();
+        write(root.join(raw).join(".hide"), "").unwrap();
+        write(root.join(&stable_file), "").unwrap();
+        symlink(root.join(raw), root.join("same-directory")).unwrap();
+        symlink(root.join(&stable_file), root.join("file-link")).unwrap();
         let cancelled = AtomicBool::new(false);
-        let scan = |inventory: &mut Inventory| {
+        let scan = || {
             let mut files = Vec::new();
-            inventory.scan(root.clone(), false, &cancelled, |batch, count| {
+            let status = scan_inventory(&root, &root, false, &cancelled, |batch, count| {
+                assert!(batch.len() <= INVENTORY_BATCH);
                 files.extend(batch.into_iter().map(|path| path.strip_prefix(&root).unwrap().to_owned()));
                 assert_eq!(files.len(), count);
                 true
-            });
+            }).unwrap();
+            assert!(!status.truncated);
+            assert_eq!(status.skipped_dirs, 0);
+            files.sort_unstable();
             files
         };
-        assert_eq!(scan(&mut inventory), [PathBuf::from("file-link"), PathBuf::from("a/first.txt"), stable_file.clone()]);
-        let stable_checked = inventory.dirs[&stable].checked;
-        write(changed.join("new.txt"), "").unwrap();
-        // Force a different stamp even on mounts whose mtime resolution is coarse.
-        File::open(&changed).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
-        assert_eq!(scan(&mut inventory), [
-            PathBuf::from("file-link"), PathBuf::from("a/first.txt"), PathBuf::from("a/new.txt"), stable_file,
+        assert_eq!(scan(), [
+            PathBuf::from("a/first.txt"), PathBuf::from("a/keep.txt"), stable_file.clone(), PathBuf::from("file-link"),
         ]);
-        assert_eq!(inventory.dirs[&stable].checked, stable_checked);
+        write(root.join("a/new"), "").unwrap();
+        assert_eq!(scan(), [
+            PathBuf::from("a/first.txt"), PathBuf::from("a/keep.txt"), PathBuf::from("a/new"), stable_file,
+            PathBuf::from("file-link"),
+        ]);
         remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_root_chooses_nearest_marker_and_never_uses_home_or_volume() {
+        use std::fs::{create_dir, create_dir_all, remove_dir_all, write};
+
+        let parent = std::env::temp_dir().join(format!("edwin-inventory-discovery-{}", std::process::id()));
+        let home = parent.join("home");
+        let repo = home.join("repo");
+        let nearest = repo.join("nested");
+        let start = nearest.join("deep");
+        create_dir_all(&start).unwrap();
+        create_dir(parent.join(".jj")).unwrap();
+        create_dir(home.join(".git")).unwrap();
+        write(repo.join(".git"), "gitdir: ../metadata\n").unwrap();
+        create_dir(nearest.join(".jj")).unwrap();
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(project_root(&start, &home, &cancelled).unwrap(), Some(nearest.as_path()));
+        assert_eq!(project_root(&repo, &home, &cancelled).unwrap(), Some(repo.as_path()));
+        remove_dir_all(nearest.join(".jj")).unwrap();
+        std::fs::remove_file(repo.join(".git")).unwrap();
+        assert_eq!(project_root(&start, &home, &cancelled).unwrap(), Some(start.as_path()));
+        assert_eq!(project_root(&home, &home, &cancelled).unwrap(), None);
+        let volume = parent.ancestors().last().unwrap();
+        assert_eq!(project_root(volume, &home, &cancelled).unwrap(), None);
+        remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn inventory_detects_the_first_match_beyond_the_limit_and_honors_cancel() {
+        use std::fs::{File, create_dir, remove_dir_all};
+
+        let root = std::env::temp_dir().join(format!("edwin-inventory-limit-{}", std::process::id()));
+        create_dir(&root).unwrap();
+        for i in 0..PROJECT_LIMIT {
+            File::create(root.join(i.to_string())).unwrap();
+        }
+        let cancelled = AtomicBool::new(false);
+        let scan = || {
+            let mut seen = 0;
+            let status = scan_inventory(&root, &root, false, &cancelled, |batch, count| {
+                assert!(batch.len() <= INVENTORY_BATCH);
+                seen += batch.len();
+                assert_eq!(seen, count);
+                true
+            }).unwrap();
+            assert_eq!(seen, PROJECT_LIMIT);
+            status.truncated
+        };
+        assert!(!scan(), "exactly the limit is not partial");
+        File::create(root.join("extra")).unwrap();
+        assert!(scan(), "one more match means the visible inventory is partial");
+        let result = scan_inventory(&root, &root, false, &cancelled, |batch, _| {
+            assert!(!batch.is_empty() && batch.len() <= INVENTORY_BATCH);
+            cancelled.store(true, Ordering::Relaxed);
+            true
+        });
+        assert!(matches!(result, Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted));
+        remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inventory_lane_can_run_again_while_a_cancelled_worker_stays_occupied() {
+        let mut lane = FileLane::new("edwin-test-inventory");
+        let (reply, completion) = mpsc::channel();
+        let (blocked_requests, _blocked_worker) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        lane.workers[0] = Some(FileWorker { requests: blocked_requests, active: Some((1, cancelled.clone())) });
+        let home = std::env::temp_dir();
+        lane.queued.push_back(FileRequest {
+            id: 2,
+            work: FileWork::Inventory { start: home.clone(), home, discover: true },
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        lane.dispatch(&reply);
+        assert!(!lane.active(2));
+        cancelled.store(true, Ordering::Relaxed);
+        lane.cancel(1, &reply);
+        assert!(lane.active(1));
+        assert!(lane.active(2));
+        let (id, event) = completion.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(id, 2);
+        assert!(matches!(event, FileReply::InventoryDone(Ok(_))));
+        lane.completed(id);
+        assert!(!lane.active(2));
     }
 }
 
@@ -3714,14 +4139,14 @@ mod visit_cancellation_tests {
     #[test]
     fn cancelled_visit_releases_the_queue_but_not_the_worker_slot() {
         // Receiving the work without publishing completion represents a worker stuck in an OS call.
-        let mut visits = VisitLane::default();
+        let mut visits = FileLane::new("test-file-read");
         let lanes = visits.workers.each_mut().map(|slot| {
             let (requests, work) = mpsc::channel();
-            *slot = Some(VisitWorker { requests, active: None });
+            *slot = Some(FileWorker { requests, active: None });
             work
         });
         let (reply, _) = mpsc::channel();
-        for id in 1..=VISIT_WORKERS as u32 + 1 {
+        for id in 1..=FILE_LANE_WORKERS as u32 + 1 {
             visits.queued.push_back(FileRequest {
                 id,
                 work: FileWork::Visit(PathBuf::new()),
@@ -3729,19 +4154,19 @@ mod visit_cancellation_tests {
             });
         }
         visits.dispatch(&reply);
-        assert_eq!(visits.queued.len(), VISIT_WORKERS);
+        assert_eq!(visits.queued.len(), FILE_LANE_WORKERS);
         for (i, lane) in lanes.iter().enumerate() {
             let active = lane.try_recv().unwrap();
             assert_eq!(active.id, i as u32 + 1);
             visits.dispatch(&reply);
-            assert_eq!(visits.queued.len(), VISIT_WORKERS - i);
+            assert_eq!(visits.queued.len(), FILE_LANE_WORKERS - i);
             active.cancelled.store(true, Ordering::Relaxed);
             visits.dispatch(&reply);
         }
         assert_eq!(visits.queued.len(), 1, "no fourth thread can be created");
         visits.completed(1);
         visits.dispatch(&reply);
-        assert_eq!(lanes[0].try_recv().unwrap().id, VISIT_WORKERS as u32 + 1);
+        assert_eq!(lanes[0].try_recv().unwrap().id, FILE_LANE_WORKERS as u32 + 1);
         assert!(visits.queued.is_empty());
     }
 

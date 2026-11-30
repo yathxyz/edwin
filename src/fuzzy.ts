@@ -154,7 +154,7 @@ function fuzzyPackRow(row: FuzzySpan[], spans: number[], multipleTerms: boolean)
   }
   spans.push(start, end);
 }
-function fuzzyRankWithMarks(list: FuzzyList, opts: FuzzyQuery, cached?: FuzzyWorkerList, highlight = !!opts.highlight): FuzzyRanks {
+function* fuzzyRankSteps(list: FuzzyList, opts: FuzzyQuery, cached: FuzzyWorkerList | undefined, highlight: boolean, slice = false): Generator<void, FuzzyRanks> {
   const { labels, keys = labels, groups, display } = list;
   const { query, usage, def, sourceOrder, exact } = opts;
   const terms = fuzzyTerms(query), fold = terms.some(t => t.fold);
@@ -164,7 +164,12 @@ function fuzzyRankWithMarks(list: FuzzyList, opts: FuzzyQuery, cached?: FuzzyWor
     marks: { pool: [], row: [] } as FuzzyMarks,
     offsets: new Int32Array(labels.length + 1), spans: [] as number[],
   } : undefined;
+  let deadline = slice ? performance.now() + 6 : Infinity;
   for (let i = 0; i < labels.length; i++) {
+    if (slice && (i & 15) === 0 && performance.now() >= deadline) {
+      yield;
+      deadline = performance.now() + 6;
+    }
     if (packed) { packed.offsets[i] = packed.spans.length; packed.marks.row.length = 0; }
     const label = labels[i], view = packed ? display?.[i] ?? label : label, key = keys[i];
     const exactMatch = exact && key === exact, same = view === label;
@@ -204,6 +209,21 @@ function fuzzyRankWithMarks(list: FuzzyList, opts: FuzzyQuery, cached?: FuzzyWor
   offsets[indices.length] = next;
   return { indices, offsets, spans };
 }
+function fuzzyRankWithMarks(list: FuzzyList, opts: FuzzyQuery, cached?: FuzzyWorkerList, highlight = !!opts.highlight): FuzzyRanks {
+  const result = fuzzyRankSteps(list, opts, cached, highlight).next();
+  return result.value as FuzzyRanks; // Without slicing the generator never yields.
+}
+async function fuzzyRankIncremental(list: FuzzyList, opts: FuzzyQuery, current: () => boolean): Promise<FuzzyRanks | null> {
+  const rows = fuzzyRankSteps(list, opts, undefined, !!opts.highlight, true);
+  while (current()) {
+    const result = rows.next();
+    if (result.done) return result.value;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, 0);
+    await promise;
+  }
+  return null;
+}
 function fuzzyRank(list: FuzzyList, opts: FuzzyQuery): Int32Array {
   return fuzzyRankWithMarks(list, opts, undefined, false).indices;
 }
@@ -220,6 +240,6 @@ function fuzzyRankJob(args: FuzzyQuery & { key: number }, ctx: { state: Map<stri
   if (!cached) throw new Error('No candidate list for fuzzy rank');
   return fuzzyRankWithMarks(cached.list, args, cached);
 }
-globalThis.EdFuzzy = { rank: fuzzyRank, rankWithMarks: fuzzyRankWithMarks, listJob: fuzzyListJob, unlistJob: fuzzyUnlistJob, rankJob: fuzzyRankJob,
-  deps: [fuzzyRankWithMarks, fuzzyTerms, fuzzyFold, fuzzyBoundary, fuzzyBegin, fuzzyStep, fuzzyStart, fuzzyMark, fuzzyCapture, fuzzyTerm, fuzzyByStart, fuzzyPackRow] };
+globalThis.EdFuzzy = { rank: fuzzyRank, rankWithMarks: fuzzyRankWithMarks, rankIncremental: fuzzyRankIncremental, listJob: fuzzyListJob, unlistJob: fuzzyUnlistJob, rankJob: fuzzyRankJob,
+  deps: [fuzzyRankWithMarks, fuzzyRankSteps, fuzzyTerms, fuzzyFold, fuzzyBoundary, fuzzyBegin, fuzzyStep, fuzzyStart, fuzzyMark, fuzzyCapture, fuzzyTerm, fuzzyByStart, fuzzyPackRow] };
 })();

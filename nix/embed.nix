@@ -26,7 +26,7 @@ runCommand "edwin-embed" {
   node --no-warnings=ExperimentalWarning ${source}/tools/export-shared-html.mts --bundle "$out/share/edwin/edwin-embed.js"
 
   install -Dm444 -t "$out/libexec/edwin" ${source}/tools/{export-shared-html,strip}.mts
-  node ${source}/tools/strip.mts "$out/libexec/edwin" ${source}/src/shared-html.ts
+  node ${source}/tools/strip.mts "$out/libexec/edwin" ${source}/src/{shared-html,strudel}.ts
   cat > "$out/bin/export-shared-html" <<EOF
   #!${stdenv.shell}
   exec ${nodejs}/bin/node "$out/libexec/edwin/export-shared-html.mts" "\$@"
