@@ -514,7 +514,7 @@ export class Scheduler {
 
   /* ---------- ask (R4.29, §7.4) ---------- */
   /* Ask the frame of thread T for input; the thread blocks until answer{rid, value|quit}. */
-  *askG(t: Thread | null, kind: string, prompt: string, init?: unknown, table?: string[] | null): SchemeGen {
+  *askG(t: Thread | null, kind: string, prompt: string, init?: unknown, table?: string[] | null, preview?: string): SchemeGen {
     const S = this.S;
     if (!t) throw new S.SchemeError('user-error', `Cannot read input here: ${prompt}`, []);
     if (t.ts.unwinding && t.client?.closed) return false;
@@ -524,6 +524,7 @@ export class Scheduler {
     const msg: AskMsg = { t: 'ask', rid: t.rid, kind, prompt };
     if (init !== undefined && init !== false && init !== null) msg.init = init;
     if (table !== undefined && table !== null) msg.table = table;
+    if (preview !== undefined) msg.preview = preview;
     const p = new Promise((resolve, reject) => { t.ask = { resolve, reject, kind }; });
     t.client.send(msg);
     try { return yield new S.Block(p, 'an answer'); }

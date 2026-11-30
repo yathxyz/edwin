@@ -194,7 +194,7 @@ export interface VarMsg { t: 'var'; name: string; value: unknown }
 export interface NotesMsg { t: 'notes'; gen: number }
 /* A task changed in brain (brain.mts, brain-tasks-follow): that one did, and nothing of which or how. */
 export interface TasksMsg { t: 'tasks' }
-export interface AskMsg { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown }
+export interface AskMsg { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown; preview?: string }
 export interface SchemeOutputMsg { t: 'scheme-output'; rid: string; text: string }
 export interface SchemeStopMsg { t: 'scheme-stop'; rid: string; stopped: boolean; loc: SchemeLocation | null; buf: string }
 export interface SchemeSourceMsg { t: 'scheme-source'; loc: SchemeLocation }

@@ -17,8 +17,8 @@ type AIRequest = {
 };
 /* the request a backend streams: send has chosen the model */
 type AIStreamRequest = AIRequest & { model: string };
-type AIStreamOpts = { onText: (text: string) => void; signal?: AbortSignal };
-type AIResult = { text: string; truncated?: boolean; tier?: string; usage?: unknown; rounds?: number };
+type AIStreamOpts = { onText: (text: string) => void; onToolDispatch: () => void; signal?: AbortSignal };
+type AIResult = { text: string; complete: boolean; truncated?: boolean; tier?: string; usage?: unknown; rounds?: number };
 type AISendResult = AIResult & { backend: AIBackend; model: string; tried: string[] };
 /* true, or why the backend cannot answer here */
 type AIAvail = true | string;
@@ -44,7 +44,7 @@ type AISampleOpts = {
   tools?: { name: string; description: string; inputSchema: object; execute: (input: Record<string, unknown>, ctx?: AIToolCtx) => unknown }[];
 };
 type AISample = (turns: { role: string; content: string }[], opts: AISampleOpts) => Promise<{ text: string; truncated?: boolean; modelTierApplied?: string }>;
-type AIMcpResult = { payload?: unknown; content?: unknown };
+type AIMcpResult = { payload?: unknown; content?: unknown; isError?: boolean };
 type AIMcp = { callTool(server: string, tool: string, args: unknown, opts: { signal?: AbortSignal }): Promise<AIMcpResult> };
 /* OpenAI chat completions: a streamed chunk or the whole answer */
 type AIOpenAIToolCall = { index?: number; id?: string; function?: { name?: string; arguments?: string } };
@@ -60,7 +60,6 @@ type AIAnthropicAnswer = { type: string; error?: AIErrorBody; stop_reason: strin
 type AIAnthropicBlock = { type: string; id?: string; name?: string; text?: string; json?: string };
 type AIRegion = { readonly s: number; readonly e: number; set(text: string): void; reset(pos: number): void; release(): void };
 type AIRewriteTarget = { b: EdBuffer; ver: number; s: number; e: number };
-type AIRewrite = AIRewriteTarget & { text: string; tail: number };
 type AIChatTurn = { role: 'user' | 'assistant'; label?: string; lines: string[] };
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, EC = globalThis.EvilCore;
 // Native Edwin also uses the generator evaluator for live Scheme, but owns its page-style adapters.
@@ -253,12 +252,13 @@ async function readSSE(resp: Response, onData: (d: string) => void) {
 }
 const parseJSON = (s: string): unknown => { try { return JSON.parse(s); } catch (e) { return null; } };
 /* Run one page tool for a provider: the result is a string (an error becomes "Error: ..." so the model carries on). */
-async function runTool(tools: AITool[] | undefined, name: string | undefined, input: unknown, signal: AbortSignal | undefined) {
+async function runTool(tools: AITool[] | undefined, name: string | undefined, input: unknown, { signal, onToolDispatch }: AIStreamOpts) {
   const t = (tools || []).find(x => x.name === name);
   if (!t) return `Error: unknown tool ${name}`;
   if (typeof input === 'string') input = input.trim() ? parseJSON(input) : {};
   if (!input || typeof input !== 'object') return 'Error: tool input is not a JSON object';
   try {
+    onToolDispatch();
     const r = await t.execute(input as Record<string, unknown>, { signal });
     const s = typeof r === 'string' ? r : JSON.stringify(r === undefined ? null : r);
     return s.length > 32000 ? s.slice(0, 32000) + '\n[truncated]' : s;
@@ -290,7 +290,7 @@ function makeClaude(): AIPageAdapter {
       if (!(await useCap('sample'))) return 'Claude sampling is not available in this view';
       return true;
     },
-    async stream(req, { onText, signal }) {
+    async stream(req, { onText, onToolDispatch, signal }) {
       const sample = await useCap('sample') as AISample | null;
       if (!sample) throw new AIError('unavailable', 'Claude sampling is not available in this view');
       const sys = req.messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
@@ -303,10 +303,13 @@ function makeClaude(): AIPageAdapter {
       opts.modelTier = tier;
       if (req.model && req.model !== tier) opts.model = req.model;
       if (req.effort) opts.effort = req.effort;
-      if (req.tools && req.tools.length) opts.tools = req.tools.map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema, execute: (input, ctx) => t.execute(input, ctx) }));
+      if (req.tools && req.tools.length) opts.tools = req.tools.map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema, execute: (input, ctx) => {
+        onToolDispatch();
+        return t.execute(input, ctx);
+      } }));
       try {
         const r = await sample(turns, opts);
-        return { text: r.text, truncated: !!r.truncated, tier: r.modelTierApplied };
+        return { text: r.text, complete: !r.truncated, truncated: !!r.truncated, tier: r.modelTierApplied };
       } catch (e) {
         if (!e || e.code === undefined) throw e;
         if (e.code === 'cancelled') throw cancelled(e.text);
@@ -323,7 +326,8 @@ function makeOpenAI(b: AIBackend, { key, streamOn, headers: extra }: AIHttpOptio
   const url = b.endpoint;
   const transport: AIPageAdapter = {
     available() { return probeAvailable(transport, url); },
-    async stream(req, { onText, signal }) {
+    async stream(req, opts) {
+      const { onText, signal } = opts;
       const headers: Record<string, string> = { 'content-type': 'application/json', ...extra };
       const secret = keyOf(b.name, key);
       if (secret) headers.authorization = 'Bearer ' + secret;
@@ -373,16 +377,16 @@ function makeOpenAI(b: AIBackend, { key, streamOn, headers: extra }: AIHttpOptio
         }
         text = joinRounds(text, content);
         const live = calls.filter(Boolean);
-        if (!live.length) return { text, usage, truncated: finish === 'length' };
+        if (!live.length) return { text, usage, complete: finish === 'stop', truncated: finish === 'length' };
         msgs.push({ role: 'assistant', content: content || null, tool_calls: live.map((c, i) => ({ id: c.id || 'call_' + i, type: 'function', function: { name: c.name, arguments: c.args || '{}' } })) });
         for (let i = 0; i < live.length; i++) {
           if (signal && signal.aborted) throw cancelled(text);
-          const r = await runTool(req.tools, live[i].name, live[i].args, signal);
+          const r = await runTool(req.tools, live[i].name, live[i].args, opts);
           msgs.push({ role: 'tool', tool_call_id: live[i].id || 'call_' + i, content: r });
         }
       }
       /* Still asking for tools after the last allowed round: say so instead of passing this off as the answer. */
-      return { text, usage, truncated: true, rounds: maxRounds };
+      return { text, usage, complete: false, truncated: true, rounds: maxRounds };
     },
   };
   return transport;
@@ -393,7 +397,8 @@ function makeAnthropic(b: AIBackend, { key, streamOn, headers: extra }: AIHttpOp
   const url = b.endpoint;
   const transport: AIPageAdapter = {
     available() { return probeAvailable(transport, url); },
-    async stream(req, { onText, signal }) {
+    async stream(req, opts) {
+      const { onText, signal } = opts;
       const headers: Record<string, string> = { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true', ...extra };
       const secret = keyOf(b.name, key);
       if (secret) headers['x-api-key'] = secret;
@@ -446,7 +451,7 @@ function makeAnthropic(b: AIBackend, { key, streamOn, headers: extra }: AIHttpOp
         }
         text = joinRounds(text, content);
         const uses = blocks.filter(x => x && x.type === 'tool_use');
-        if (!uses.length || stop !== 'tool_use') return { text, usage, truncated: stop === 'max_tokens' };
+        if (!uses.length || stop !== 'tool_use') return { text, usage, complete: stop === 'end_turn' || stop === 'stop_sequence', truncated: stop === 'max_tokens' };
         const assistant: { type: string; text?: string; id?: string; name?: string; input?: unknown }[] = [];
         for (const x of blocks) {
           if (!x) continue;
@@ -457,11 +462,11 @@ function makeAnthropic(b: AIBackend, { key, streamOn, headers: extra }: AIHttpOp
         const results: { type: string; tool_use_id: string | undefined; content: string }[] = [];
         for (const u of uses) {
           if (signal && signal.aborted) throw cancelled(text);
-          results.push({ type: 'tool_result', tool_use_id: u.id, content: await runTool(req.tools, u.name, parseJSON(u.json || '{}') || {}, signal) });
+          results.push({ type: 'tool_result', tool_use_id: u.id, content: await runTool(req.tools, u.name, parseJSON(u.json || '{}') || {}, opts) });
         }
         msgs.push({ role: 'user', content: results });
       }
-      return { text, usage, truncated: true, rounds: maxRounds };
+      return { text, usage, complete: false, truncated: true, rounds: maxRounds };
     },
   };
   return transport;
@@ -470,8 +475,6 @@ function makeAnthropic(b: AIBackend, { key, streamOn, headers: extra }: AIHttpOp
 /* A chat tool on one of the viewer's claude.ai connectors, through the artifact's mcp capability:
    callTool(server, tool, {messages, model}); the answer is payload.text, payload.content, or the
    result's text blocks. No streaming; page tools are not offered (the connector cannot call back). */
-/* Upstream throttling and outages arrive as server_unavailable (mcp.d.ts); the others mean the connector is not usable from here. */
-const MCP_TRANSIENT = new Set(['server_unavailable', 'server_not_connected', 'server_not_found', 'not_in_manifest', 'upstream_error']);
 function makeMcp(b: AIBackend, { server, tool }: AIMcpTarget): AIPageAdapter {
   return {
     async available() {
@@ -479,23 +482,25 @@ function makeMcp(b: AIBackend, { server, tool }: AIMcpTarget): AIPageAdapter {
       if (!(await useCap('mcp'))) return `the mcp capability is not available in this view: publish with capabilities {mcp: {servers: [{server: "${server}", tools: ["${tool}"]}]}}`;
       return true;
     },
-    async stream(req, { onText, signal }) {
+    async stream(req, { onText, onToolDispatch, signal }) {
       const mcp = await useCap('mcp') as AIMcp | null;
       if (!mcp) throw new AIError('unavailable', 'the mcp capability is not available in this view');
       let res: AIMcpResult;
+      // The connector call itself is a dispatch; a failed response does not prove it had no effects.
+      onToolDispatch();
       try { res = await mcp.callTool(server, tool, { messages: req.messages.map(m => ({ role: m.role, content: m.content })), model: req.model }, { signal }); }
       catch (e) {
         if (!e || e.code === undefined) throw e;
         if (e.code === 'cancelled') throw cancelled();
-        throw new AIError(e.code, `${b.name}: ${e.message || e.code}`, { exhausted: e.code === 'rate_limited', transient: !!e.retryable || MCP_TRANSIENT.has(e.code) });
+        throw new AIError(e.code, `${b.name}: ${e.message || e.code}`);
       }
-      const p = (res && res.payload) as string | { text?: unknown; content?: unknown } | null | undefined;
+      const p = res?.payload as string | { text?: unknown; content?: unknown; isError?: boolean } | null | undefined;
       const blocksText = (c: unknown) => Array.isArray(c) ? c.filter(x => x && x.type === 'text').map(x => x.text).join('') : typeof c === 'string' ? c : '';
       let text = typeof p === 'string' ? p : p && typeof p.text === 'string' ? p.text : p && p.content !== undefined ? blocksText(p.content) : blocksText(res && res.content);
       text = String(text || '');
       if (!text) throw new AIError('empty', `${b.name}: empty answer`);
       onText(text);
-      return { text };
+      return { text, complete: res?.isError !== true && !(p && typeof p === 'object' && p.isError) };
     },
   };
 }
@@ -550,22 +555,29 @@ function feedAtTopLevel(name: string) {
 /* Confirmations run inside the command loop (the minibuffer is a recursive edit there): the tool
    queues its question and feeds a command key; gptel-confirm asks and answers the promise. An aborted
    request withdraws its question and counts as declined. */
-const confirms: { prompt: string; resolve: (ok: boolean) => void }[] = [];
+const confirms: { prompt: string; cancel: EdPromptCancel; settle(ok: boolean): void }[] = [];
 function confirmInLoop(prompt: string, signal: AbortSignal | undefined) {
-  if (signal && signal.aborted) return Promise.resolve(false);
-  return new Promise<boolean>(resolve => {
-    const c = { prompt, resolve };
-    confirms.push(c);
-    if (signal) signal.addEventListener('abort', () => { const i = confirms.indexOf(c); if (i >= 0) { confirms.splice(i, 1); resolve(false); } }, { once: true });
-    feedAtTopLevel('gptel-confirm');
-  });
+  if (signal?.aborted) return Promise.resolve(false);
+  const { promise, resolve } = Promise.withResolvers<boolean>();
+  const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
+  const c = { prompt, cancel, settle(ok: boolean) { signal?.removeEventListener('abort', abort); resolve(ok); } };
+  const abort = () => {
+    const i = confirms.indexOf(c);
+    if (i >= 0) confirms.splice(i, 1);
+    cancel.cancelled = true; cancel.onCancel?.(); c.settle(false);
+  };
+  confirms.push(c);
+  signal?.addEventListener('abort', abort, { once: true });
+  feedAtTopLevel('gptel-confirm');
+  return promise;
 }
 const aborted = (ctx: AIToolCtx | undefined) => !!(ctx && ctx.signal && ctx.signal.aborted);
 CMD('gptel-confirm', async () => {
   const c = confirms.shift();
   if (!c) return [];
   let ok = false;
-  try { ok = /^y/i.test((await Ed.readMini(c.prompt + ' (y or n) ', '')).trim()); } finally { c.resolve(ok); }
+  try { ok = /^(?:y|yes)$/i.test((await Ed.readMini(c.prompt + ' (y or n) ', '', null, { cancel: c.cancel })).trim()); }
+  finally { c.settle(ok && !c.cancel.cancelled); }
   return [];
 }, '', 'Answer a pending tool confirmation (used by gptel tools; not for M-x).', () => false);
 const bufNamed = (name: string) => E.buffers.find(b => b.name === name) || E.buffers.find(b => b.file === name);
@@ -670,8 +682,7 @@ function modelFor(b: AIBackend, req: AIRequest) {
   if (!ms.length) return req.presetModel || b.model || 'default';
   return tier === 'complex' ? ms[ms.length - 1] : ms[0];
 }
-/* Try the current backend, then each fallback, on exhaustion or unavailability; ONSTART tells the
-   caller which backend is about to answer so the chat heading can name it. */
+/* Try the current backend, then explicitly approved fallbacks, only before any output or tool dispatch. */
 async function send(req: AIRequest, { onText, signal, onStart }: { onText: (t: string) => void; signal?: AbortSignal; onStart?: (b: AIBackend, model: string) => void }): Promise<AISendResult> {
   const primary = req.backend || String(L.get('gptel-backend'));
   const names = [primary, ...arr(L.get('gptel-fallback-backends')).map(x => x instanceof Sym ? x.name : String(x))].filter((n, i, a) => a.indexOf(n) === i);
@@ -684,16 +695,29 @@ async function send(req: AIRequest, { onText, signal, onStart }: { onText: (t: s
     try { ok = await transport.available(); } catch (e) { ok = e && e.message || String(e); }
     if (signal?.aborted) throw cancelled();
     if (ok !== true) { tried.push(`${name}: ${ok}`); continue; }
+    if (name !== primary) {
+      const scope = `${req.messages.length} message${req.messages.length === 1 ? '' : 's'} and ${req.tools.length} tool spec${req.tools.length === 1 ? '' : 's'}`;
+      const recipient = b.endpoint.split(/[?#]/, 1)[0];
+      if (!await confirmInLoop(`Send the same ${scope} to ${JSON.stringify(b.name)} (${JSON.stringify(recipient)}) instead?`, signal)) {
+        tried.push(`${name}: fallback declined`); continue;
+      }
+      if (signal?.aborted) throw cancelled();
+      if (backends.get(name) !== b) throw new AIError('unavailable', 'Fallback backend changed during approval');
+    }
     const r = { ...req, model: modelFor(b, req) };
     if (onStart) onStart(b, r.model);
-    let streamed = false;
+    let committed = false;
     try {
-      const res = await transport.stream(r, { onText: t => { streamed = true; onText(t); }, signal });
+      const res = await transport.stream(r, {
+        onText(t) { if (t) committed = true; onText(t); },
+        onToolDispatch() { committed = true; },
+        signal,
+      });
       return { ...res, backend: b, model: r.model, tried };
     } catch (e) {
       if (!(e instanceof AIError)) e = new AIError('error', `${name}: ${e && e.message || e}`);
-      /* A transient failure after text began is reported, not retried elsewhere: the answer would restart. */
-      if (e.code === 'cancelled' || !(e.exhausted || (e.transient && !streamed))) throw e;
+      /* Never restart after output or a page tool dispatch, even for exhaustion. */
+      if (e.code === 'cancelled' || committed || e.text || !(e.exhausted || e.transient)) throw e;
       tried.push(`${name}: ${e.message}`);
     }
   }
@@ -717,9 +741,9 @@ function systemFor(preset: AIPreset) {
 const isChat = (b: EdBuffer | null | undefined) => !!b && (b.gptel === true || b.name === '*gptel*' || (!!b.file && b.file.startsWith(chatDir()) && b.file !== memoryFile()));
 /* An answer heading is one sendChat writes: "** Claude" or "** <backend> <model>". Any other "** "
    line is an ordinary subheading and belongs to the turn it is in. */
-function isAnswerLabel(label: string) {
+function isAnswerLabel(label: string, names: Iterable<string>) {
   if (label === 'Claude') return true;
-  for (const n of backends.keys()) if (label === n || label.startsWith(n + ' ')) return true;
+  for (const n of names) if (label === n || label.startsWith(n + ' ')) return true;
   return false;
 }
 /* The closing line of the block LINE opens (#+begin_x or a markdown fence), or null. */
@@ -742,13 +766,15 @@ function orgSafe(text: string, final?: boolean) {
   }).join('\n');
   return final && end ? out + (out.endsWith('\n') ? '' : '\n') + close : out;
 }
-function parseChat(text: string) {
+function parseChat(text: string, names: Iterable<string> = backends.keys()) {
+  // Materialize iterators: each answer line is checked against the complete catalog.
+  const labels = [...names];
   const turns: AIChatTurn[] = [];
   let t: AIChatTurn | null = null, drawer = false, block: RegExp | null = null;
   for (const line of text.split('\n')) {
     if (block) { if (block.test(line)) block = null; if (t) t.lines.push(line.replace(/^,(?=\*|#\+)/, '')); continue; }
     if (line.startsWith('* ') || line === '*') { t = { role: 'user', lines: [line.slice(2)] }; turns.push(t); drawer = false; }
-    else if ((line.startsWith('** ') || line === '**') && isAnswerLabel(line.slice(3).trim())) { t = { role: 'assistant', label: line.slice(3), lines: [] }; turns.push(t); drawer = false; }
+    else if ((line.startsWith('** ') || line === '**') && isAnswerLabel(line.slice(3).trim(), labels)) { t = { role: 'assistant', label: line.slice(3), lines: [] }; turns.push(t); drawer = false; }
     else if (!t) continue;
     else if (/^:PROPERTIES:\s*$/.test(line)) drawer = true;
     else if (drawer) { if (/^:END:\s*$/.test(line)) drawer = false; }
@@ -756,6 +782,7 @@ function parseChat(text: string) {
   }
   return turns.map(x => ({ role: x.role, content: x.lines.join('\n').trim() })).filter(x => x.content);
 }
+Ed.parseGptelOrgChat = parseChat;
 function presetOfBuffer(b: EdBuffer) {
   const head = b.rope.slice(0, Math.min(b.rope.length, 2000));
   const m = /^:GPTEL_PRESET:\s*(\S+)/m.exec(head);
@@ -766,23 +793,33 @@ const labelFor = (b: AIBackend, model: string) => b.adapter === 'artifact-sample
 
 /* The registry is the source of truth for one active request per buffer and explicit abort. */
 const runningAnswers = () => Ed.jobs.list().filter(job => job.kind === 'ai' && job.state === 'running');
-type SendOptions = Parameters<typeof send>[1];
-function startAnswer(b: EdBuffer, req: AIRequest, position: (() => number) | null, release: (() => void) | null,
-    work: (stream: (opts: Omit<SendOptions, 'signal'>) => Promise<AISendResult>, ctx: EdJobContext) => Promise<AISendResult>) {
+/* Legacy transports (including artifact sampling) still own their tool loops and send cumulative text. */
+type AnswerDestination = {
+  position?(): number;
+  start?(backend: AIBackend, model: string): void;
+  text?(cumulative: string): void;
+  finish(result: AISendResult, ctx: EdJobContext): void | Promise<void>;
+  failed?(error: unknown): void;
+  cancelled?(): void;
+  release?(): void;
+};
+function startAnswer(b: EdBuffer, req: AIRequest, dest: AnswerDestination) {
   const job = Ed.jobs.start({
-    name: 'gptel', owner: b, kind: 'ai', quiet: true, placeholder: position ? { buffer: b, position } : undefined,
-  }, ctx => {
+    name: 'gptel', owner: b, kind: 'ai', quiet: true,
+    placeholder: dest.position ? { buffer: b, position: dest.position } : undefined,
+  }, async ctx => {
     const ctl = new AbortController();
     ctx.onCancel(() => ctl.abort());
     let backend = req.backend || String(L.get('gptel-backend')), size = 0;
     ctx.progress({ message: `${backend}: thinking` });
-    return work(opts => send(req, {
+    const result = await send(req, {
       signal: ctl.signal,
       onStart(be, model) {
         ctx.throwIfCancelled();
         backend = be.name; size = 0;
         ctx.progress({ message: `${backend}: thinking` });
-        opts.onStart?.(be, model);
+        dest.start?.(be, model);
+        Ed.scheduleRender();
       },
       onText(text) {
         if (ctx.cancelled || !alive(b)) return;
@@ -790,12 +827,22 @@ function startAnswer(b: EdBuffer, req: AIRequest, position: (() => number) | nul
         size = text.length;
         if (delta) ctx.write(delta);
         ctx.progress({ message: `${backend}: writing` });
-        opts.onText(text);
+        dest.text?.(text);
         Ed.scheduleRender();
       },
-    }), ctx);
+    });
+    ctx.throwIfCancelled();
+    await dest.finish(result, ctx);
+    return result;
   });
-  void job.promise.then(release, e => { release?.(); if (alive(b)) fail(e, job.state === 'cancelled'); });
+  void job.promise.then(() => dest.release?.(), e => {
+    const cancelled = job.state === 'cancelled';
+    try {
+      if (cancelled) dest.cancelled?.();
+      else dest.failed?.(e);
+    } finally { dest.release?.(); }
+    if (alive(b)) fail(e, cancelled);
+  }).catch(Ed.reportError);
 }
 const alive = (b: EdBuffer) => E.buffers.includes(b);
 /* A growing answer region [s, e) that follows the user's other edits through a temp marker. SET edits
@@ -845,55 +892,53 @@ function sendChat(b: EdBuffer) {
   const preset = presetOfBuffer(b);
   const sys = systemFor(preset);
   const messages: AIMessage[] = sys ? [{ role: 'system', content: sys }, ...turns] : turns;
-  const req = buildRequest(preset, messages);
+  startAnswer(b, buildRequest(preset, messages), chatDestination(b));
+}
+function chatDestination(b: EdBuffer): AnswerDestination {
   let reg: AIRegion | null = null, last = '';
-  startAnswer(b, req, () => reg?.e ?? b.rope.length, () => reg?.release(), async (stream, ctx) => {
-    const keepPartial = (text: string) => { if (alive(b) && reg && text) reg.set(orgSafe(text, true)); };
-    ctx.onCancel(() => keepPartial(last));
-    try {
-      const res = await stream({
-        onStart(be, model) {
-          last = '';
-          if (!alive(b)) return;
-          const heading = `** ${labelFor(be, model)}\n`;
-          if (!reg) {
-            const len = b.rope.length, tail = len ? b.rope.slice(Math.max(0, len - 2)) : '\n\n';
-            const pad = tail.endsWith('\n\n') ? '' : tail.endsWith('\n') ? '\n' : '\n\n';
-            /* Point stays where it was (before the heading even when it was at the end): text typed
-               while the answer streams goes into the prompt, never onto the answer's last line. */
-            const pt = b.pt; b.pt = len; Ed.insertText(b, pad + heading); b.pt = pt;
-            reg = region(b, b.rope.length);
-          } else { const ls = bol(b.rope, Math.max(0, reg.s - 1)); Ed.replaceText(b, ls, reg.e, heading); reg.reset(ls + heading.length); }
-          Ed.scheduleRender();
-        },
-        onText(text) {
-          last = text; reg!.set(orgSafe(text));
-        },
-      });
-      ctx.throwIfCancelled();
-      if (alive(b)) {
-        reg!.set(orgSafe(res.text, true) || (res.rounds ? `[no answer: stopped after ${res.rounds} tool rounds]` : ''));
-        resume.set(b, describe(res)); feedAtTopLevel('gptel-resume');
+  const keepPartial = (text: string) => { if (alive(b) && reg && text) reg.set(orgSafe(text, true)); };
+  return {
+    position: () => reg?.e ?? b.rope.length,
+    start(be, model) {
+      last = '';
+      const heading = `** ${labelFor(be, model)}\n`;
+      if (!reg) {
+        const len = b.rope.length, tail = len ? b.rope.slice(Math.max(0, len - 2)) : '\n\n';
+        const pad = tail.endsWith('\n\n') ? '' : tail.endsWith('\n') ? '\n' : '\n\n';
+        /* Keep the point at the prompt so typing never goes onto the answer's last line. */
+        const pt = b.pt; b.pt = len; Ed.insertText(b, pad + heading); b.pt = pt;
+        reg = region(b, b.rope.length);
+      } else {
+        const ls = bol(b.rope, Math.max(0, reg.s - 1));
+        Ed.replaceText(b, ls, reg.e, heading); reg.reset(ls + heading.length);
       }
-      return res;
-    } catch (e) {
-      if (!ctx.cancelled && e instanceof AIError) keepPartial(e.text && reg?.e === reg?.s ? e.text : last);
-      throw e;
-    }
-  });
+    },
+    text(text) { last = text; reg!.set(orgSafe(text)); },
+    finish(res) {
+      reg!.set(orgSafe(res.text, true) || (res.rounds ? `[no answer: stopped after ${res.rounds} tool rounds]` : ''));
+      resume.set(b, describe(res));
+      Ed.deferCommand(() => Ed.runCommand(intern('gptel-resume')));
+    },
+    failed(e) { if (e instanceof AIError) keepPartial(e.text && reg?.e === reg?.s ? e.text : last); },
+    cancelled() { keepPartial(last); },
+    release() { reg?.release(); },
+  };
 }
 /* After an answer: a fresh "* " heading at the end, point there in insert state, the file saved. */
 const resume = new Map<EdBuffer, string>();
 CMD('gptel-resume', '', '', 'Continue a chat after its answer (used by gptel-send; not for M-x).', () => {
-  const b = [...resume.keys()].find(alive), why = b && resume.get(b); resume.clear();
-  if (!b) return false;
+  const next = resume.entries().next();
+  if (next.done) return false;
+  const [b, why] = next.value;
+  resume.delete(b);
+  if (!alive(b)) return false;
   const tail = b.rope.length ? b.rope.slice(Math.max(0, b.rope.length - 2)) : '\n\n';
   b.pt = b.rope.length;
   Ed.insertText(b, (tail.endsWith('\n\n') ? '' : tail.endsWith('\n') ? '\n' : '\n\n') + '* ');
   b.pt = b.rope.length;
   if (b.file) { Ed.Store.set(b.file, b.text, b.fileFormat); Ed.markSaved(b); }
   if (b === cur() && !E.mini && E.evil && EC.stateOf(b) && EC.stateOf(b) !== 'insert') EC.enterInsert(b, 1, false);
-  Ed.message(why!);
+  Ed.message(why);
   return false;
 });
 
@@ -921,20 +966,23 @@ function sendOneShot(b: EdBuffer) {
   const preset = presetNamed(String(L.get('gptel-preset')));
   const sys = preset.system || '';
   const req = buildRequest(preset, sys ? [{ role: 'system', content: sys }, { role: 'user', content: prompt }] : [{ role: 'user', content: prompt }], { tools: [] });
+  startAnswer(b, req, insertionDestination(b, at));
+}
+function insertionDestination(b: EdBuffer, at: number): AnswerDestination {
   const reg = region(b, at);
   const prefix = at > 0 && b.rope.at(at - 1) !== '\n' ? '\n' : '';
   const suffix = at < b.rope.length && b.rope.at(at) !== '\n' ? '\n' : ''; // the rest of the line goes below the answer
-  startAnswer(b, req, () => reg.e - Math.min(suffix.length, reg.e - reg.s), reg.release, async (stream, ctx) => {
-    const res = await stream({ onStart() { if (alive(b)) reg.set(''); }, onText(text) { reg.set(prefix + text + suffix); } });
-    ctx.throwIfCancelled();
-    if (alive(b)) {
+  return {
+    position: () => reg.e - Math.min(suffix.length, reg.e - reg.s),
+    start() { reg.set(''); },
+    text(text) { reg.set(prefix + text + suffix); },
+    finish(res) {
       reg.set(prefix + res.text + suffix); b.pt = reg.e - suffix.length;
       Ed.message(describe(res));
-    }
-    return res;
-  });
+    },
+    release: reg.release,
+  };
 }
-let rewrite: AIRewrite | null = null;
 function checkRewriteTarget({ b, ver }: AIRewriteTarget) {
   if (!alive(b) || b.ver !== ver) signal('user-error', 'gptel: rewrite discarded because the buffer changed or was closed');
 }
@@ -947,30 +995,92 @@ function sendRewrite(target: AIRewriteTarget, instruction: string) {
   const req = buildRequest(preset, [
     { role: 'system', content: 'You rewrite text. Reply with only the rewritten text: no commentary, no quotes, no code fence.' },
     { role: 'user', content: `Instruction: ${instruction}\n\nText:\n${text}` }], { tools: [] });
-  startAnswer(b, req, null, null, async (stream, ctx) => {
-    const res = await stream({ onText() {} });
-    ctx.throwIfCancelled();
-    checkRewriteTarget(target);
-    /* The region's own trailing whitespace stays (a linewise selection ends with its newline). */
-    const tail = /\s*$/.exec(text)![0];
-    rewrite = { ...target, text: res.text.replace(/\s+$/, '') + tail, tail: tail.length };
-    Ed.message(describe(res));
-    feedAtTopLevel('gptel-rewrite-apply');
-    return res;
-  });
+  startAnswer(b, req, rewriteDestination(target, text));
 }
-CMD('gptel-rewrite-apply', async () => {
-  const r = rewrite; rewrite = null;
-  if (!r) return [false];
-  checkRewriteTarget(r);
-  const shown = r.text.trim(), preview = shown.replace(/\s+/g, ' ').slice(0, 50);
-  return [(await Ed.readMini(`Replace region with "${preview}${shown.length > 50 ? '...' : ''}"? (y or n) `, '')).trim(), r];
-}, '', 'Apply a finished rewrite after confirmation (used by gptel-rewrite; not for M-x).', ([ans, r]: [SchemeValue, AIRewrite | null | undefined]) => {
-  if (!r || !/^y/i.test(String(ans || ''))) { if (r) Ed.message('gptel: rewrite discarded'); return false; }
-  checkRewriteTarget(r);
-  Ed.replaceText(r.b, r.s, r.e, r.text); r.b.pt = r.s + r.text.length - r.tail; r.b.markActive = false;
-  Ed.message('gptel: region rewritten'); return false;
-});
+/* One contiguous, exact replacement, shared by the standalone and attached review paths. */
+Ed.aiRewriteDiff = (name, old, proposed, offset) => {
+  const visible = (s: string) => s.replace(/[\\\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,
+    c => c === '\\' ? '\\\\' : `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  const lines = (prefix: string, text: string) => text ? prefix + visible(text).replace(/\n(?=[\s\S])/g, `\n${prefix}`)
+    + (text.endsWith('\n') ? '' : '\n\\ No newline at end of selection\n') : '';
+  return `--- Original: ${visible(name).replace(/\n/g, '\\n')}\n+++ Proposed\n@@ offset ${offset + 1} @@\n${lines('- ', old)}${lines('+ ', proposed)}`;
+};
+Ed.aiRewritePreview = (patch, name) => {
+  const buffer = new Ed.Buffer(name ?? '*AI Rewrite Preview*');
+  buffer.rope = new globalThis.Rope(patch);
+  buffer.readOnly = true; buffer.mode = name ? 'special-mode' : 'diff-mode';
+  const view = new Ed.Window(buffer), frame = E.frame ?? E.implicit, previous = frame.preview ?? null;
+  const positions = Ed.windowList().map(w => [w, w.buffer, w.start, w._hs] as const);
+  Ed.setWindowPreview(view);
+  return {
+    key(k: string) {
+      if (k !== '<next>' && k !== '<prior>' && k !== 'C-v' && k !== 'M-v') return false;
+      const line = buffer.rope.lineOf(view.start), step = Math.max(1, view.lastLine - line);
+      view.pt = view.start = buffer.rope.lineStart(line + (k === '<next>' || k === 'C-v' ? step : -step));
+      Ed.scheduleRender();
+      return true;
+    },
+    close() {
+      if (frame.preview !== view) return;
+      Ed.withFrame(frame, () => Ed.setWindowPreview(previous));
+      for (const [w, b, start, hs] of positions) if (w.buffer === b) { w.start = start; w._hs = hs; }
+    },
+  };
+};
+function applyRewrite({ b, s, e }: AIRewriteTarget, text: string, point: number) {
+  Ed.checkRO(b);
+  if (!b.shared) Ed.flushPendingUndo(b);
+  const before = b.shared ? null : Ed.snap(b), pin = b.pin;
+  if (before) b.pin = Math.min(pin, before.ver);
+  try {
+    Ed.editText(b, s, e - s, text); b.modified = true;
+    b.pt = point; b.markActive = false;
+    if (before) Ed.recordUndo(b, before, false);
+  } finally { b.pin = pin; }
+}
+function rewriteDestination(target: AIRewriteTarget, original: string): AnswerDestination {
+  const prompt: EdPromptCancel = { cancelled: false, onCancel: null };
+  let dismiss: (() => void) | undefined;
+  return {
+    finish(res, ctx) {
+      checkRewriteTarget(target);
+      if (!res.complete || res.truncated || res.rounds || !res.text.trim()) throw new AIError('incomplete', 'rewrite discarded because the answer did not complete');
+      /* Preserve the selection's own trailing whitespace, including a linewise selection's newline. */
+      const body = res.text.trimEnd();
+      const proposed = body + /\s*$/.exec(original)![0];
+      if (proposed === original) { Ed.message('gptel: rewrite made no changes'); return; }
+      const done = Promise.withResolvers<void>();
+      ctx.progress({ message: 'gptel: awaiting rewrite review' });
+      Ed.deferCommand(async () => {
+        try {
+          ctx.throwIfCancelled();
+          checkRewriteTarget(target);
+          const preview = Ed.aiRewritePreview(Ed.aiRewriteDiff(target.b.name, original, proposed, target.s));
+          dismiss = () => { preview.close(); done.resolve(); };
+          try {
+            const answer = await Ed.readMini('Replace region with the proposed text? (y or n; PgUp/PgDn to review) ', '', null,
+              { cancel: prompt, onKey: preview.key });
+            ctx.throwIfCancelled();
+            checkRewriteTarget(target);
+            if (/^(?:y|yes)$/i.test(answer.trim())) {
+              applyRewrite(target, proposed, target.s + body.length);
+              Ed.message('gptel: region rewritten');
+            } else Ed.message('gptel: rewrite discarded');
+          } finally { preview.close(); }
+          done.resolve();
+        } catch (e) { done.reject(e); }
+        finally { dismiss = undefined; }
+      });
+      dismiss = () => done.resolve();
+      return done.promise;
+    },
+    cancelled() {
+      prompt.cancelled = true;
+      prompt.onCancel?.();
+      dismiss?.();
+    },
+  };
+}
 
 /* ---------- commands ---------- */
 CMD('gptel-send', '', '', 'Send the chat up to point (in a gptel buffer) or the region / text before point (elsewhere) and insert the answer.', () => {
@@ -1019,6 +1129,36 @@ CMD('gptel-chat-open', async () => {
   const pick = await Ed.readMini('Chat: ', '', () => [...byTitle.keys()], { require: true, kind: 'gptel-chat', keepOrder: true });
   return [byTitle.get(pick) || pick];
 }, 'FILE', 'Open a saved chat by title.', ([n]: SchemeValue[]) => visitChat(str(n)));
+
+/* The attached plain chat is backed by the daemon log; legacy gptel Org chats still open as files. */
+async function chatRpc(cmd: string, args: unknown[] = []): Promise<unknown> {
+  if (!Ed.sync?.started) return signal('user-error', 'Plain AI chat requires attached Edwin');
+  const result = await Ed.sync.call({ cmd, args });
+  if (result.error) return signal('user-error', result.error.report);
+  return result.value;
+}
+async function openChatView(cmd: string, ...args: unknown[]) {
+  const id = await chatRpc(cmd, args) as string;
+  const b = await Ed.sync.open(id);
+  if (!b) return signal('user-error', 'Could not open the AI chat view');
+  Ed.setWindowBuffer(b); E.current = b; Ed.scheduleRender();
+  return false;
+}
+CMD('ai-chat', async () => [await Ed.readMini('AI chat topic: ', '')], 'TOPIC',
+  'Start a plain, log-backed chat in attached Edwin.', ([topic]: SchemeValue[]) => openChatView('ai-chat-new-view', str(topic)));
+CMD('ai-chat-open', async () => {
+  const ids = await chatRpc('ai-chat-view-list') as string[];
+  if (!ids.length) signal('user-error', 'No AI chats; use M-x ai-chat or import one');
+  const names = new Map(ids.map(id => [id.slice(5), id]));
+  const name = await Ed.readMini('AI chat: ', '', () => [...names.keys()], { require: true, kind: 'ai-chat', keepOrder: true });
+  return [names.get(name)];
+}, 'NAME', 'Reopen a plain chat without changing its history.', ([id]: SchemeValue[]) => openChatView('ai-chat-reopen-view', str(id)));
+CMD('ai-chat-import-org', async () => [await Ed.readMini('Extra Org answer label (optional): ', '')], 'LABEL',
+  'Read the current Org chat into a new local session without altering the Org file.', ([label]: SchemeValue[]) =>
+    openChatView('ai-chat-import-org-view', E.current.id, str(label)));
+CMD('ai-chat-import-pi', async () => [await Ed.readMini('Saved pi session name: ', '')], 'NAME',
+  'Read a saved edwind pi log into a new local session; it remains available to pi.', ([name]: SchemeValue[]) =>
+    openChatView('ai-chat-import-pi-view', str(name)));
 CMD('gptel-edit-memory', '', '', 'Visit the assistant memory file.', () => { ensureMemory(); return visitChat(memoryFile()); });
 CMD('gptel-set-preset', async () => [await Ed.readMini('Preset: ', '', () => Object.keys(presets), { require: true, kind: 'gptel-preset', annotate: n => presets[n].description || '' })], 'NAME', 'Make NAME the active preset.', ([n]: SchemeValue[]) => {
   presetNamed(str(n)); L.set('gptel-preset', n); Ed.message(`gptel preset: ${n}`); return false;

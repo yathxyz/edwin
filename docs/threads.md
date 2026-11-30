@@ -65,6 +65,10 @@ on the returned handle. `job-wait` is an explicit foreground wait: `C-g` abandon
 cancelling the work. To accept keys during work, return immediately instead. A buffer-owned
 Scheme job discards a result after its owner's revision changes.
 
+In edwind, [`ai-start`](ai-requests.md) also returns this job handle. Its
+producer runs on the cooperative owner scheduler; it can use owner-side
+Scheme values and wait for I/O without a worker or a second job registry.
+
 TypeScript uses `Ed.jobs.start({ name, owner, kind }, ctx => …)`, then `job.promise` or, for
 an interactive wait, `Ed.jobs.wait(job)`. Register the worker's termination or I/O's abort
 with `ctx.onCancel`, call `ctx.progress` and `ctx.write` to supply feedback, and pass

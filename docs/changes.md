@@ -1,5 +1,11 @@
 # Edwin release highlights
 
+## Unreleased
+
+- Attached Edwin has [plain AI chat and Scheme sessions](ai-sessions.md).
+  Import an Org chat or saved edwind pi log without changing the original.
+  The new request path checks context before sending it to a model.
+
 ## 0.1.8
 
 - Language servers, tree-sitter and editable project search.

@@ -1580,6 +1580,9 @@ interface EdApi {
     state(buffer: EdBuffer): EdAgentSessionState;
     onChange(buffer: EdBuffer, fn: (state: EdAgentSessionState) => void): () => void;
   };
+  aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
+  aiRewritePreview(patch: string, name?: string): { key(k: string): boolean; close(): void };
+  parseGptelOrgChat(text: string, labels?: Iterable<string>): { role: 'user' | 'assistant'; content: string }[];
   /* the lexer's source, for the workers */
   LEX_SOURCE: string;
   /* the file store: the host's files, or its storage */
@@ -2884,7 +2887,7 @@ type EdModuleBridge = (...args:
   | ['define', string, number, number, string, (args: SchemeValue[]) => SchemeValue]
   | ['makeUser', unknown]
 ) => unknown;
-interface EdNatives {
+interface EdNatives extends EdNativeFileDecoder {
   moduleSuffix(): string | null;
   modulePath(path: string): string | null;
   moduleLoad(canonical: string, bridge: EdModuleBridge): void;
@@ -2910,8 +2913,6 @@ interface EdNatives {
   visitFile(path: string, receive: (bytes: Uint8Array | null, revision: string | null, error: string | null, stamp?: string) => void): number;
   inventoryFiles(path: string, skipBuild: boolean, receive: (names: string[] | null, count: number | null) => void): number;
   cancelFileIo(id: number): void;
-  decodeUtf8(bytes: Uint8Array): string | null;
-  decodeUtf8(bytes: Uint8Array, normalizeCRLF: true): string | [string] | null;
   encodeUtf8(text: string): Uint8Array;
   withStorageLock(path: string, update: () => void): void;
   writeFile(path: string, text: string | Uint8Array): void;

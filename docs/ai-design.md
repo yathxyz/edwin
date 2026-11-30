@@ -50,6 +50,10 @@ Step 1 ships registration and lookup; see [the worked backend example](ai-backen
 `(ai-collect stream destination) -> reply`  
 `(ai-start label (lambda (cancel) ...) [session]) -> job`
 
+Step 2 ships these calls on edwind for OpenAI chat and Anthropic. See the
+[worked request and rewrite](ai-requests.md). The artifact continues to own
+its multi-round sampling bridge; it is not a single-round adapter.
+
 ```scheme
 (ai-start "Hello" (lambda (cancel)
   (ai-collect (ai-request (list (ai-message 'user "Hello")) '() local-chat '() cancel)
@@ -115,13 +119,17 @@ or denial reason, and sources.
 
 ```scheme
 (define (brief messages scope)
-  (cons (ai-message 'system "Answer in two sentences.") messages))
+  (cons (ai-message 'system "Answer in two sentences." 'user-instruction) messages))
 (ai-context (list (ai-message 'user "What changed?")) (list brief) '())
 ```
 
 Apply left to right to messages, not a prompt string. A transform may add a
 selection, project excerpts, summary or one-off instruction from approved
 snapshots. Preserve sources; don't change the log. Check disclosure after hooks.
+Step 3 implements this in edwind. Use the `transforms` request option or call
+`ai-context` directly. Keep unchanged prompt objects; label derived file text
+with its `ai-region` snapshot or use `ai-sources` for multiple snapshots.
+See [the worked context and chat example](ai-sessions.md).
 
 ### Session
 
@@ -136,14 +144,18 @@ snapshots. Preserve sources; don't change the log. Check disclosure after hooks.
 ```
 
 Entries have an ID, parent ID, kind, and data. `persist` is `#f` for memory or
-`(lambda (entry) ...)`, given each entry with its session ID for replay. Report
-failed saves. `ai-history` projects `message`, `reply` and paired `result` entries,
-not partial replies from failed turns. Closing a view has no effect;
-`(ai-session-close! session)` cancels work, not the log.
+`(lambda (entry) ...)`, given each detached entry with its session ID for replay.
+A failed save does not advance the log. Inspect all entries with
+`ai-session-entries`; reconstruct them with `ai-session-replay`. `ai-history`
+projects messages and finished replies, not partial replies from failed turns.
+Paired tool results join the projection when the dispatcher lands.
+Closing a view has no effect; `(ai-session-close! session)` cancels work, not the log.
 
 Compaction summarizes through `cut`, keeps the suffix and retains old entries
 for inspection and forks. Never cut inside a call/result pair. `ai-fork!` links to
 the parent head but starts with empty history and no grants; pass context explicitly.
+Step 3 can create an empty branch via `ai-session` with an explicit parent
+entry. The automatic parent-head helper and child hook arrive with step 4.
 
 A stored procedure is versioned data: steps name approved tools and bind inputs
 from literals or earlier results. Record the author, review activation diffs,
@@ -165,6 +177,10 @@ renders the log and streams a pending answer without reading headings as input.
 `region` previews a diff and commits one undo group after a `done` and user
 approval. A snapshot carries `text`, buffer identity, bounds, revision and source;
 recheck at commit. `ghost` takes a point snapshot and displays without editing.
+`ai-chat-view` returns a read-only shared transcript and `ai-chat-submit` is
+the plain driver. The original output-only buffer target remains usable.
+Region jobs wait for `ai-review-rewrite` in the target buffer on the initiating
+frame; edwind checks the revision again after approval.
 
 `(ai-complete prefix suffix context backend options cancel) -> item stream`  
 `(ai-inline backend transforms options) -> controller`  
@@ -403,6 +419,10 @@ a send. Log decisions and source IDs, never credentials; protect transcripts.
 Edwin cannot promise what a service retains or forwards.
 For example, allow `src/**` in one project but deny `src/private/**`; bind those
 rules to the backend's endpoint as well as its name.
+Step 3 applies these file rules to the single-round path. Remote file sends
+also need `M-x ai-review-disclosure` on the initiating frame. The plain chat
+never replays a remote transcript by default. Legacy provider loops and
+external agent traffic have not moved to this boundary.
 
 ## 6. What Edwin must supply
 
