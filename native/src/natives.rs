@@ -1115,14 +1115,23 @@ fn stat(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv
         Err(_) => rv.set(v8::null(scope).into()),
     }
 }
-/// An opaque version stamp for a regular file: changes after an edit or replacement.
+/// An opaque version stamp for a regular file (or a directory when requested).
 fn file_stamp(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
     let Some(path) = arg_os(scope, &args, 0) else { return };
-    match sys::file_stamp(Path::new(&path)) {
+    let path = Path::new(&path);
+    #[cfg(target_os = "linux")]
+    let stamp = if args.get(1).is_true() {
+        sys::directory_stamp(path)
+    } else {
+        sys::file_stamp(path)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let stamp = sys::file_stamp(path);
+    match stamp {
         Some(stamp) => ret_str(scope, &mut rv, &stamp),
         None => rv.set_null(),
     }

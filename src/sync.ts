@@ -45,11 +45,13 @@ type SyncSchemeSourceMsg = { t: 'scheme-source'; loc: EdSchemeLocation };
 type SyncInlineMsg = { t: 'ai.inline'; phase: 'open'; ticket: string; buf: string; point: number; ver: number; rid: string | null }
   | { t: 'ai.inline'; phase: 'item'; ticket: string; id: string; text: string; final: boolean }
   | { t: 'ai.inline'; phase: 'clear'; ticket: string };
+type SyncAiProcMsg = { t: 'ai.proc'; id: string; phase: 'launch' | 'close' | 'eof' | 'read' }
+  | { t: 'ai.proc'; id: string; phase: 'write'; text: string };
 /* A task changed in brain (edwind's brain-tasks-follow; brain.ts asks for it and listens). */
 type SyncTasksMsg = { t: 'tasks' };
 type SyncServerMsg = SyncWelcomeMsg | SyncBootstrapInitMsg | SyncBootstrapReadyMsg | SyncPingMsg | SyncErrorMsg | SyncResultMsg | SyncOpenedMsg | SyncSnapMsg | SyncChunkMsg | SyncMetaMsg | SyncMovedMsg
   | SyncKilledMsg | SyncAckMsg | SyncEditsMsg | SyncSelMsg | SyncEchoMsg | SyncDisplayMsg | SyncImageMsg | SyncVarMsg | SyncAskMsg | SyncTasksMsg
-  | SyncSchemeOutputMsg | SyncSchemeStopMsg | SyncSchemeSourceMsg | SyncInlineMsg
+  | SyncSchemeOutputMsg | SyncSchemeStopMsg | SyncSchemeSourceMsg | SyncInlineMsg | SyncAiProcMsg
   | { t: 'editor-jobs'; rows: EdJobWire[]; retired?: EdJobWire[] };
 /* a message to edwind */
 type SyncOut = { t: string; [k: string]: unknown };
@@ -66,7 +68,7 @@ type SyncHistItem = Pick<SyncHist, 'ops' | 'cid' | 'undo' | 'by'>;
 type SyncSnap = { rid?: string; ver: number; text: string; meta: SyncMeta };
 /* a timer handle: a number, or Node's Timeout */
 type SyncTimer = number & { unref?: () => void };
-type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null; preview?: string };
+type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null; preview?: string; launch?: FrameAiProcess };
 type SyncCtx = { point?: number; mark?: number; buffer?: string | number; prefix?: SchemeValue };
 type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown };
 type SyncPending = { buf: string; sver: number; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
@@ -239,7 +241,8 @@ function connect() {
   s.onopen = () => {
     if (sync.sock !== s) return;
     sync.sockOpen = true;
-    send({ t: 'hello', proto: 1, cid: sync.cid, kind: 'frame', device: sync.device, caps: { boundedOpen: true, editorJobs: true, ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
+    send({ t: 'hello', proto: 1, cid: sync.cid, kind: 'frame', device: sync.device, caps: { boundedOpen: true, editorJobs: true,
+      ...(aiProcessAvailable() ? { aiProcess: true } : {}), ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
   };
   s.onmessage = ev => { if (sync.sock === s) onLine(typeof ev === 'string' ? ev : ev.data); };
   s.onclose = () => onClose(s);
@@ -248,6 +251,7 @@ function connect() {
 function onClose(s: EdTransport) {
   if (sync.sock !== s) return;
   sync.sock = null; sync.sockOpen = false;
+  dropAiProcesses();
   setState('offline');
   dropInline(false); clearInlineTimer();
   Ed.jobs.disconnectPeer(jobPeer);
@@ -266,7 +270,11 @@ function scheduleReconnect() {
   sync.reconnectTimer = setTimeout(connect, wait);
   if (sync.reconnectTimer.unref) sync.reconnectTimer.unref();
 }
-function close() { sync.closing = true; if (sync.reconnectTimer) clearTimeout(sync.reconnectTimer); if (sync.sock) { try { sync.sock.close!(); } catch (e) { /* closing */ } } }
+function close() {
+  sync.closing = true; if (sync.reconnectTimer) clearTimeout(sync.reconnectTimer);
+  dropAiProcesses();
+  if (sync.sock) { try { sync.sock.close!(); } catch (e) { /* closing */ } }
+}
 function failBootstrap(message: string) {
   bootstrap?.reject(new Error(message));
   bootstrap = undefined;
@@ -305,6 +313,7 @@ function dispatch(msg: SyncServerMsg) {
     case 'scheme-stop': return onSchemeStop(msg);
     case 'scheme-source': return void globalThis.EdSchemeDev?.visitDefinition(msg.loc).catch(e => Ed.message(Ed.errorText(e)));
     case 'ai.inline': return onInline(msg);
+    case 'ai.proc': return onAiProc(msg);
     case 'ask': return onAsk(msg);
     case 'msg': Ed.message(String(msg.text)); Ed.scheduleRender(); return;
     case 'var': try { L.set(String(msg.name), fromJSON(msg.value)); } catch (e) { Ed.message(`var ${msg.name}: ${Ed.errorText(e)}`); } return;
@@ -328,7 +337,7 @@ function onWelcome(msg: SyncWelcomeMsg) {
   sync.welcome = msg;
   if (sync.epoch && (msg.imageEpoch !== sync.epoch || previousAgent?.steer !== msg.caps.agentHub?.steer)) {
     /* Either the image or the installed command surface changed; start a fresh frame runtime. */
-    sync.epochChanged = true; sync.emit('epoch', { epoch: msg.imageEpoch, was: sync.epoch });
+    sync.epochChanged = true; dropAiProcesses(true); sync.emit('epoch', { epoch: msg.imageEpoch, was: sync.epoch });
     if (bootstrap) failBootstrap('The edwind image or command surface changed during frame attach. Reopen the frame.');
     return;
   }
@@ -1150,18 +1159,288 @@ function onError(msg: SyncErrorMsg) {
   Ed.scheduleRender();
 }
 
+/* ---------- attached AI process relay ---------- */
+const AI_REVIEW_MS = 120_000, AI_CONSENT_MS = 10_000, AI_ACK_MS = 5_000;
+const AI_RUN_MS = { acp: 30 * 60_000, program: 30_000 };
+const AI_OUTPUT_MAX = 1 << 20, AI_INPUT_MAX = 8 << 20, AI_STDIN_REVIEW_MAX = 1 << 20, AI_CHUNK = 16 << 10;
+const AI_PROC_ID = /^[0-9a-f]{32}$/;
+const AI_UNSAFE_TEXT = /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u;
+type AiPath = { name: string; real: string; stamp: string };
+type AiProcessExit = { code: number | null; signal: string | null; reason: string | null };
+type FrameAiProcess = {
+  id: string; rid: string; socket: EdTransport; frame: EdFrame | null;
+  mode: keyof typeof AI_RUN_MS; recipient: string; argv: string[]; cwd: string; stdin: string | null;
+  inputAt: number; inputBytes: number; eof: boolean;
+  approved: boolean; started: boolean; cancel?: EdPromptCancel; executable?: AiPath; directory?: AiPath;
+  proc?: EdProc; status?: AiProcessExit; timer?: SyncTimer; ack?: SyncTimer; outputBytes: number; output: string[];
+};
+const aiProcesses = new Map<string, FrameAiProcess>();
+const aiProcessAvailable = () => Ed.host.kind === 'native' && Ed.proc?.available() === true;
+const awakeAiProcess = (p: FrameAiProcess) => aiProcesses.get(p.id) === p && sync.sock === p.socket && !sync.closing && !sync.epochChanged;
+const aiFramePresent = (frame: EdFrame | null) => frame ? E.frames.includes(frame) : E.frame === null;
+
+function aiByteLength(text: string) {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x80) bytes++;
+    else if (c < 0x800) bytes += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) { bytes += 4; i++; }
+    else bytes += 3;
+  }
+  return bytes;
+}
+function aiAbsolute(name: unknown): name is string {
+  return typeof name === 'string' && name.startsWith('/') && !name.includes('//') &&
+    !/(?:^|\/)\.{1,2}(?:\/|$)/.test(name) && !AI_UNSAFE_TEXT.test(name) && name.length <= 4096 && aiByteLength(name) <= 4096;
+}
+function aiPath(name: string, kind: 'file' | 'dir'): AiPath {
+  const files = Ed.host.files;
+  if (!files?.stamp) throw new Error('File identity unavailable');
+  const real = files.truename(name);
+  if (!aiAbsolute(real) || real !== name) throw new Error('Use the canonical local path');
+  if (files.tree) {
+    const info = files.tree.entry(real);
+    if (!info || info.kind !== kind || (kind === 'file' && !(info.mode & 0o111))) throw new Error('Invalid file kind or mode');
+  }
+  const stamp = files.stamp(real, kind === 'dir');
+  if (!stamp || files.truename(name) !== real || files.truename(real) !== real) throw new Error('Cannot pin local path');
+  return { name, real, stamp };
+}
+function stillAiPath(pin: AiPath, kind: 'file' | 'dir') {
+  const current = aiPath(pin.name, kind);
+  return current.real === pin.real && current.stamp === pin.stamp;
+}
+function setAiTimer(p: FrameAiProcess, ms: number, expire: () => void) {
+  clearTimeout(p.timer);
+  p.timer = setTimeout(expire, ms);
+  p.timer.unref?.();
+}
+function queueAiReview(msg: SyncAskMsg, frame: EdFrame | null): FrameAiProcess | undefined {
+  const socket = sync.sock, x = msg.init;
+  if (!socket || !aiProcessAvailable() || aiProcesses.size >= 8 || !aiFramePresent(frame) ||
+      !x || typeof x !== 'object' || Object.keys(x).length !== 5) return;
+  const { id, mode, argv, cwd, recipient } = x as Record<string, unknown>;
+  if (typeof id !== 'string' || !AI_PROC_ID.test(id) || aiProcesses.has(id) || (mode !== 'acp' && mode !== 'program') ||
+      !Array.isArray(argv) || !argv.length || argv.length > 64 || !aiAbsolute(argv[0]) || argv[0].endsWith('/') ||
+      !aiAbsolute(cwd) || typeof recipient !== 'string' || !recipient.trim() || recipient.length > 512 ||
+      AI_UNSAFE_TEXT.test(recipient) || aiByteLength(recipient) > 512) return;
+  let total = 0;
+  for (const arg of argv) {
+    if (typeof arg !== 'string' || arg.length > 4096 || AI_UNSAFE_TEXT.test(arg)) return;
+    const bytes = aiByteLength(arg);
+    if (bytes > 4096 || (total += bytes) > 16_384) return;
+  }
+  let stdin: string | null = null;
+  if (mode === 'program' && msg.preview !== undefined) {
+    const prefix = 'Stdin (literal): ';
+    if (typeof msg.preview !== 'string' || !msg.preview.startsWith(prefix) || msg.preview.length > 6 * AI_STDIN_REVIEW_MAX + prefix.length + 2) return;
+    const json = msg.preview.slice(prefix.length);
+    try {
+      const text: unknown = JSON.parse(json);
+      if (typeof text !== 'string' || /\p{Cs}/u.test(text) || aiByteLength(text) > AI_STDIN_REVIEW_MAX || JSON.stringify(text) !== json) return;
+      stdin = text;
+    } catch { return; }
+  }
+  const p: FrameAiProcess = { id, rid: msg.rid, socket, frame, mode, argv, cwd, recipient, stdin, inputAt: 0,
+    inputBytes: 0, eof: false, approved: false, started: false, outputBytes: 0, output: [] };
+  aiProcesses.set(id, p);
+  setAiTimer(p, AI_REVIEW_MS, () => stopAiProcess(p, 'timeout'));
+  return p;
+}
+function aiProcSend(p: FrameAiProcess, phase: string, fields?: object) {
+  return sync.sock === p.socket && send({ t: 'ai.proc', id: p.id, phase, ...fields });
+}
+function forgetAiProcess(p: FrameAiProcess) {
+  aiProcesses.delete(p.id);
+  clearTimeout(p.timer);
+  clearTimeout(p.ack);
+}
+function stopAiProcess(p: FrameAiProcess, reason: string, notify = true) {
+  if (aiProcesses.get(p.id) !== p) return;
+  forgetAiProcess(p);
+  p.output.length = 0;
+  try { p.proc?.kill('KILL'); } catch { /* process already closed */ }
+  if (!p.approved && !p.started) {
+    const i = sync.asks.findIndex(a => a.launch === p);
+    if (i >= 0) sync.asks.splice(i, 1);
+    if (p.cancel) { p.cancel.cancelled = true; p.cancel.onCancel?.(); }
+    if (notify && sync.sock === p.socket && sync.calls.has(p.rid)) send({ t: 'answer', rid: p.rid, quit: true });
+  } else if (notify && p.started) aiProcSend(p, 'exit', { code: null, signal: null, reason });
+}
+function dropAiProcesses(notify = false) {
+  for (const p of aiProcesses.values()) stopAiProcess(p, 'disconnected', notify);
+}
+Ed.onFrameEvent(({ type, frame }) => {
+  if (type === 'blur' && frame && !E.frames.includes(frame))
+    for (const p of aiProcesses.values()) if (p.frame === frame) stopAiProcess(p, 'frame-closed');
+});
+
+function aiReviewField(label: string, text: string) {
+  // Escape layout/spoofing characters, including those JSON leaves literal. Wrap even in truncate-lines mode.
+  const escaped = JSON.stringify(text).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, c => {
+    const n = c.codePointAt(0)!;
+    return n > 0xffff ? `\\u{${n.toString(16)}}` : `\\u${n.toString(16).padStart(4, '0')}`;
+  });
+  return `${label}\n  ${escaped.match(/.{1,66}/gu)!.join('\n  ')}`;
+}
+async function reviewAiLaunch(p: FrameAiProcess, cancel: EdPromptCancel) {
+  let approved = false;
+  try {
+    if (!awakeAiProcess(p) || !aiProcessAvailable()) return { review: true, approved, id: p.id };
+    try {
+      p.executable = aiPath(p.argv[0], 'file');
+      p.directory = aiPath(p.cwd, 'dir');
+    } catch { return { review: true, approved, id: p.id }; }
+    const details = [
+      'Start a local process once. This is NOT a sandbox: the program runs with your OS permissions.',
+      'The process inherits no environment. Its stdin and stdout are relayed through edwind.',
+      'Quoted values below are literal; indented continuation lines only wrap the display.',
+      `Mode: ${p.mode}`,
+      aiReviewField('Recipient:', p.recipient),
+      aiReviewField('Working directory:', p.directory.real),
+      aiReviewField('Executable (argv[0]):', p.executable.real),
+      ...p.argv.slice(1).map((arg, i) => aiReviewField(`argv[${i + 1}]:`, arg)),
+    ];
+    if (p.mode === 'program') details.push(p.stdin === null ? 'Stdin: none' : aiReviewField('Stdin (literal):', p.stdin));
+    const preview = Ed.aiRewritePreview(details.join('\n'), '*AI Launch Review*');
+    p.cancel = cancel;
+    try {
+      const answer = await Ed.readMini('Type yes to start this local process once: ', '', null, { cancel, onKey: preview.key });
+      if (!cancel.cancelled && answer.trim().toLowerCase() === 'yes' && awakeAiProcess(p) && aiFramePresent(p.frame) && aiProcessAvailable()) {
+        try { approved = stillAiPath(p.executable, 'file') && stillAiPath(p.directory, 'dir'); }
+        catch { /* replacement or disappearance while reviewing */ }
+      }
+    } finally { p.cancel = undefined; preview.close(); }
+    if (approved) {
+      p.approved = true;
+      setAiTimer(p, AI_CONSENT_MS, () => stopAiProcess(p, 'timeout'));
+    }
+    return { review: true, approved, id: p.id };
+  } finally {
+    if (!p.approved) stopAiProcess(p, 'not-approved', false);
+  }
+}
+
+function pumpAiOutput(p: FrameAiProcess) {
+  if (!awakeAiProcess(p) || !p.proc || p.ack !== undefined) return;
+  const text = p.output.shift();
+  if (text !== undefined) {
+    p.ack = setTimeout(() => stopAiProcess(p, 'timeout'), AI_ACK_MS);
+    p.ack.unref?.();
+    if (!aiProcSend(p, 'out', { text })) stopAiProcess(p, 'disconnected', false);
+  } else if (p.status) {
+    forgetAiProcess(p);
+    aiProcSend(p, 'exit', p.status);
+  }
+}
+function aiOutput(p: FrameAiProcess, text: string, stderr: boolean) {
+  if (!awakeAiProcess(p)) return;
+  if (text.length > AI_OUTPUT_MAX - p.outputBytes || (p.outputBytes += aiByteLength(text)) > AI_OUTPUT_MAX)
+    return stopAiProcess(p, 'output-limit');
+  if (stderr) return; // Never forward or log stderr.
+  for (let start = 0; start < text.length;) {
+    const tail = p.output.at(-1), room = AI_CHUNK - (tail?.length ?? 0);
+    const end = Math.min(text.length, start + (room > 1 ? room : AI_CHUNK));
+    const last = text.charCodeAt(end - 1), next = text.charCodeAt(end);
+    const to = last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff ? end - 1 : end;
+    if (tail !== undefined && room > 1) p.output[p.output.length - 1] = tail + text.slice(start, to);
+    else p.output.push(text.slice(start, to));
+    start = to;
+  }
+  pumpAiOutput(p);
+}
+function startAiProcess(p: FrameAiProcess) {
+  // Consume the authorization before checking paths, even if the subsequent spawn fails.
+  p.started = true;
+  if (!p.approved || !awakeAiProcess(p) || !aiFramePresent(p.frame) || !sync.calls.has(p.rid) || !aiProcessAvailable())
+    return stopAiProcess(p, 'not-approved');
+  const { executable, directory } = p;
+  try {
+    if (!executable || !directory || !stillAiPath(executable, 'file') || !stillAiPath(directory, 'dir'))
+      return stopAiProcess(p, 'launch-changed');
+  } catch { return stopAiProcess(p, 'launch-changed'); }
+  try {
+    const proc = Ed.proc.spawn([executable.real, ...p.argv.slice(1)], { cwd: directory.real, env: {}, clearEnv: true,
+      timeout: AI_RUN_MS[p.mode], maxBytes: AI_OUTPUT_MAX,
+      onOut: text => aiOutput(p, text, false), onErr: text => aiOutput(p, text, true) });
+    if (!awakeAiProcess(p)) { proc.kill('KILL'); return; }
+    p.proc = proc;
+    setAiTimer(p, AI_RUN_MS[p.mode], () => stopAiProcess(p, 'timeout'));
+    if (!aiProcSend(p, 'opened')) { stopAiProcess(p, 'disconnected', false); return; }
+    void proc.exit.then(e => {
+      if (!awakeAiProcess(p)) return;
+      p.status = { code: e.code ?? null, signal: e.signal ?? null, reason: e.timedOut ? 'timeout' : e.truncated ? 'output-limit' :
+        e.error || e.stdoutComplete === false ? 'output-invalid' : null };
+      pumpAiOutput(p);
+    }, () => stopAiProcess(p, 'launch-failed'));
+    pumpAiOutput(p);
+  } catch { stopAiProcess(p, 'launch-failed'); }
+}
+function onAiProc(msg: SyncAiProcMsg) {
+  if (typeof msg.id !== 'string' || !AI_PROC_ID.test(msg.id)) return;
+  const p = aiProcesses.get(msg.id), fields = Object.keys(msg).length;
+  if (msg.phase === 'launch') {
+    if (p?.started) return;
+    if (!p || fields !== 3 || !p.approved) {
+      if (p) stopAiProcess(p, 'not-approved');
+      if (aiProcessAvailable()) send({ t: 'ai.proc', id: msg.id, phase: 'exit', code: null, signal: null, reason: 'not-approved' });
+      return;
+    }
+    startAiProcess(p);
+    return;
+  }
+  if (!p || !awakeAiProcess(p)) return;
+  if (msg.phase === 'close' && fields === 3) return stopAiProcess(p, 'disconnected');
+  if (!p.proc) return;
+  if (msg.phase === 'read' && fields === 3 && p.ack !== undefined) {
+    clearTimeout(p.ack); p.ack = undefined;
+    pumpAiOutput(p);
+    return;
+  }
+  if (p.status && (msg.phase === 'write' || msg.phase === 'eof')) return;
+  try {
+    if (msg.phase === 'eof' && fields === 3 && !p.eof) {
+      if (p.mode === 'program' && p.inputAt !== (p.stdin?.length ?? 0)) return stopAiProcess(p, 'input-changed');
+      p.eof = true;
+      p.proc.closeStdin();
+      return;
+    }
+    if (msg.phase === 'write' && fields === 4 && !p.eof && typeof msg.text === 'string' && msg.text && msg.text.length <= AI_CHUNK &&
+        !/\p{Cs}/u.test(msg.text)) {
+      const bytes = aiByteLength(msg.text);
+      if (bytes > AI_INPUT_MAX - p.inputBytes) return stopAiProcess(p, 'input-limit');
+      if (p.mode === 'program' && !p.stdin?.startsWith(msg.text, p.inputAt)) return stopAiProcess(p, 'input-changed');
+      p.inputAt += msg.text.length;
+      p.inputBytes += bytes;
+      if (!p.proc.write(msg.text)) return stopAiProcess(p, 'input-closed');
+      if (!aiProcSend(p, 'written')) stopAiProcess(p, 'disconnected', false);
+      return;
+    }
+  } catch { return stopAiProcess(p, 'input-closed'); }
+  stopAiProcess(p, 'bad-frame');
+}
+
 /* ---------- ask (R4.29, R10.10) ---------- */
 function onAsk(msg: SyncAskMsg) {
   const c = sync.calls.get(msg.rid);
   if (!c) return;
+  if (msg.kind === 'ai-launch') {
+    const launch = queueAiReview(msg, c.frame);
+    if (!launch) { send({ t: 'answer', rid: msg.rid, value: false }); return; }
+    sync.asks.push({ rid: msg.rid, kind: msg.kind, prompt: '', init: null, table: null, frame: c.frame, launch });
+    pumpAsks();
+    return;
+  }
   sync.asks.push({ rid: msg.rid, kind: msg.kind, prompt: String(msg.prompt || ''), init: msg.init, table: Array.isArray(msg.table) ? msg.table.map(String) : null, frame: c.frame,
     preview: typeof msg.preview === 'string' ? msg.preview : undefined });
   pumpAsks();
 }
 function discardAsks(rid: string) {
+  for (const p of aiProcesses.values()) if (!p.started && p.rid === rid) stopAiProcess(p, 'not-approved', false);
   for (let i = sync.asks.length - 1; i >= 0; --i) if (sync.asks[i].rid === rid) sync.asks.splice(i, 1);
   const active = sync.activeAsk;
-  if (active?.rid === rid) {
+  if (active?.rid === rid && !active.cancel.cancelled) {
     active.cancel.cancelled = true;
     active.cancel.onCancel?.();
   }
@@ -1183,7 +1462,8 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
   if (askBlocked(a)) { pumpAsks(); return false; }
   sync.asks.shift();
   if (!sync.calls.has(a.rid)) { pumpAsks(); return false; }
-  if (a.frame ? !E.frames.includes(a.frame) : E.frame !== null) {
+  if (!aiFramePresent(a.frame)) {
+    if (a.launch) stopAiProcess(a.launch, 'frame-closed', false);
     send({ t: 'answer', rid: a.rid, quit: true });
     pumpAsks();
     return false;
@@ -1194,6 +1474,7 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
   let value: unknown, quit = false;
   try {
     switch (a.kind) {
+      case 'ai-launch': value = a.launch ? await reviewAiLaunch(a.launch, cancel) : false; break;
       case 'ai-tool':
       case 'ai-disclosure':
       case 'ai-rewrite': {
@@ -1224,7 +1505,7 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
   }
   if (!cancel.cancelled) {
     if (quit) { send({ t: 'answer', rid: a.rid, quit: true }); E.echo = 'Quit'; }
-    else send({ t: 'answer', rid: a.rid, value });
+    else if (!send({ t: 'answer', rid: a.rid, value }) && a.launch) stopAiProcess(a.launch, 'disconnected', false);
   }
   return false;
 });
@@ -1234,6 +1515,7 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
   H.beforeKey = async k => {
     // A live evaluation is targeted by the development hook and an active ask answers quit itself.
     if (k === 'C-g' && sync.liveRid === null && !sync.activeAsk && sync.state === 'online') {
+      for (const p of aiProcesses.values()) if (!p.started) stopAiProcess(p, 'not-approved', false);
       for (const c of sync.calls.values()) send({ t: 'interrupt', rid: c.rid });
     }
     return prev ? prev(k) : false;

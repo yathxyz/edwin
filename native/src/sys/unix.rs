@@ -152,6 +152,11 @@ pub fn file_stamp(p: &Path) -> Option<String> {
     m.is_file().then(|| stamp(&m))
 }
 
+pub fn directory_stamp(p: &Path) -> Option<String> {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    m.is_dir().then(|| stamp(&m))
+}
+
 fn stamp(m: &std::fs::Metadata) -> String {
     format!("{}:{}:{}:{}:{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
 }

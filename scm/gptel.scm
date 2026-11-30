@@ -57,9 +57,28 @@
   (ai-agent--submit text))
 
 (define-command (ai-chat-send text)
-  "Submit TEXT to the current backend from this plain chat view."
+  "Submit TEXT to the selected driver in this plain chat view."
   (interactive "sAI message: ") (:where 'server)
-  (%ai-chat-send text (%current-backend))
+  (%ai-chat-send text)
+  #f)
+
+(define-command (ai-chat-use-external)
+  "Select the configured external agent for this chat without sending its history."
+  (interactive) (:where 'server)
+  (unless ai-chat-external-driver (user-error "Configure ai-chat-external-driver first"))
+  (%ai-chat-driver ai-chat-external-driver)
+  (message "External AI selected; the next message starts a fresh agent session"))
+
+(define-command (ai-chat-use-local)
+  "Return this chat to its model backend without replaying the external conversation."
+  (interactive) (:where 'server)
+  (%ai-chat-driver #f)
+  (message "Local AI driver selected"))
+
+(define-command (ai-chat-export-to-agent)
+  "Review and send original typed messages as a separate external agent turn."
+  (interactive) (:where 'server)
+  (%ai-chat-export-to-agent)
   #f)
 
 (define-command (ai-chat-close-session)

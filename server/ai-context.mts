@@ -82,6 +82,7 @@ export function installAiContext(server: Server, D: Define) {
   const error = (message: string) => new S.SchemeError('user-error', message, []);
   const refused = (reason: string) => error(`AI request refused: ${reason}`);
   const scopes = new WeakMap<object, Scope>();
+  const externalRecipients = new WeakMap<object, string>();
   const groups = new WeakMap<object, SchemeValue[]>();
   const derived = new WeakSet<object>();
   const ids = new WeakMap<object, string>();
@@ -198,6 +199,30 @@ export function installAiContext(server: Server, D: Define) {
     if (transforms !== false && transforms !== undefined) list(transforms, 'ai-context transforms', MAX_HOOKS, x => procs.push(x));
     for (const proc of procs) current = yield* stage(proc, current, scope, 'ai-context', check, false);
     return current;
+  }
+
+  function externalScope(recipient: string, session: SchemeValue) {
+    const value = alist([['backend', 'external'], ['recipient', recipient], ['session', session],
+      ['project', false], ['allowed-resources', S.NIL]]);
+    for (let p = value; p instanceof S.Pair; p = p.cdr) { Object.freeze(p.car); Object.freeze(p); }
+    externalRecipients.set(value, recipient);
+    return value;
+  }
+
+  // ACP has no Edwin file capabilities. The only input is the exact typed turn
+  // or an independently reviewed export; a request hook can remove/veto, not add to it.
+  function* prepareExternal(message: SchemeValue, scope: SchemeValue, check: Check): Gen<string> {
+    try {
+      let current = readMessages(S.listOf([message]), 'external AI prompt');
+      const original = current[0];
+      if (original.role !== 'user' || !original.direct || !original.content.trim())
+        throw refused('external agents need a newly typed text prompt');
+      for (const hook of hookFns(BEFORE_REQUEST)) current = yield* stage(hook, current, scope, BEFORE_REQUEST, check, true);
+      if (current.length !== 1 || current[0].role !== 'user' || !current[0].direct || current[0].content !== original.content)
+        throw refused('external agents only receive the exact authorized text');
+      audit('allow', []);
+      return original.content;
+    } catch (e) { audit('deny', []); throw e; }
   }
 
   function scope(backend: Backend, project: SchemeValue, session: SchemeValue, resources: SchemeValue = S.NIL): SchemeValue {
@@ -408,7 +433,7 @@ export function installAiContext(server: Server, D: Define) {
       outcome: string | null, check: Check): Gen<void> {
     const name = outcome === null ? BEFORE_TRANSPORT : AFTER_TRANSPORT;
     const guard = outcome === null && direction === 'send';
-    const recipient = scopes.get(value)?.recipient;
+    const recipient = scopes.get(value)?.recipient ?? externalRecipients.get(value);
     const observerFailed = () => {
       server.log.warn('ai', { event: 'transport hook failed', hook: name, direction });
       const client = server.threads.current?.client;
@@ -457,7 +482,7 @@ export function installAiContext(server: Server, D: Define) {
   L.defvar(AFTER_TRANSPORT, S.NIL, 'Observe (recipient direction redacted-envelope outcome) after transport. Returns are ignored and observer errors are reported without changing the outcome.');
 
   return {
-    scope, checkScope, capture, prepare, checkSourceFile, checkLocalToolFile,
+    scope, checkScope, capture, prepare, externalScope, prepareExternal, checkSourceFile, checkLocalToolFile,
     *transportBefore(value: SchemeValue, direction: Direction, envelope: Readonly<Record<string, unknown>>, check: Check): Gen<void> {
       yield* transport(value, direction, envelope, null, check);
     },

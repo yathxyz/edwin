@@ -162,7 +162,7 @@ function rename(src: string, dst: string) {
 }
 const files: EdHostFiles = {
   /* An opaque stamp, changed by an edit in place or an atomic replacement. */
-  stamp: name => N.fileStamp(resolve(name)),
+  stamp: (name, directory) => N.fileStamp(resolve(name), directory),
   get temp() { return TEMP; },
   read, readDisk, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
   write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },

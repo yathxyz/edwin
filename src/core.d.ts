@@ -2127,7 +2127,7 @@ interface EdHostFiles {
   readonly cwd: string;
   /* what tells two versions of a file apart (auto-revert: inode, modification time, size), null when there is no
      file; absent where nothing else writes the files */
-  stamp?(name: string): string | null;
+  stamp?(name: string, directory?: boolean): string | null;
   /* the true names of the temporary directories, whose files are never looked at again (sops's decrypted copies) */
   readonly temp?: string[];
   /* directories, for dired (src/dired.ts); absent where the files are not a tree */
@@ -2923,7 +2923,7 @@ interface EdNatives extends EdNativeFileDecoder {
   /* mtime in milliseconds */
   stat(path: string): { dir: boolean; size: number; mtime: number; mode: number } | null;
   /* Opaque version of the file at PATH, used by auto-revert. */
-  fileStamp(path: string): string | null;
+  fileStamp(path: string, directory?: boolean): string | null;
   sameFile(a: string, b: string): boolean;
   realpath(path: string): string | null;
   readDir(path: string): [name: string, dir: boolean][];
