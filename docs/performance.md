@@ -176,3 +176,41 @@ startup snapshot was worse: five interleaved pairs of the packaged baseline `edw
 4 KiB file in an 80×24 PTY measured **45.4 vs 62.1 MiB** RSS 1.5 seconds after first draw and
 **68 vs 258 ms** from spawn to the first draw containing file text (snapshot vs cold boot, medians).
 No change to notes index initialization or cache budgets; those affect live work, not just launch.
+
+## Desktop startup and file opening
+
+Compared the start-screen commit `d83464db44` with the startup and UTF-8 changes on one
+Linux i5-13500 workstation. No concurrent benchmark, build or test was launched during
+sampling. Fresh editor processes and state directories; warm filesystem cache, private tmux
+socket and Xvfb with lavapipe. A fake signed-out Brain was first on PATH.
+
+Two runs per build, in before/after/after/before order. The first-frame terminal measurement is
+the `EDWIN_TRACE` first-draw marker used in the terminal latency test; native startup is
+spawn to the first nonblank window pixels. File opens time `RET` on `:e` through selection
+and redraw, with exact-size BOM/UTF-8/CRLF fixtures. Typing, scrolling and the last key of
+each picker use `EDWIN_GUI_LATENCY_LOG`, as in the native latency test. Typing and scrolling
+use a 200×50 window on a highlighted 10,000-line TypeScript file. Picker latency ends at
+the first present, not completion of the asynchronous palette inventory; both pickers use
+the same configured project with 100,000 files.
+
+| Scenario | N/build | p50 ms, before → after | p95 ms, before → after | RSS MiB, before → after |
+|---|---:|---:|---:|---:|
+| Terminal first frame | 14 | 62.5 → 44.8 | 69.4 → 55.0 | 61.3 → 60.7 |
+| Native first frame | 14 | 186.7 → 173.1 | 207.8 → 194.1 | 175.2 → 174.3 |
+| Open 1 MiB | 14 | 46.3 → 63.2 | 79.7 → 69.5 | 213.0 → 210.7 |
+| Open 16 MiB | 14 | 183.7 → 147.4 | 213.4 → 175.5 | 390.7 → 345.9 |
+| TypeScript typing | 260 | 14.6 → 14.6 | 22.2 → 24.3 | 298.6 → 299.5 |
+| TypeScript scrolling | 120 | 9.0 → 6.8 | 19.2 → 18.3 | 319.9 → 320.4 |
+| `SPC SPC` | 14 | 18.0 → 17.1 | 23.9 → 24.7 | 184.4 → 184.5 |
+| `SPC p f` | 14 | 20.9 → 24.9 | 29.3 → 46.3 | 185.8 → 184.8 |
+
+The short-open and project-picker slowdowns did not reproduce in 16 additional interleaved
+pairs (median paired deltas −0.1 ms and −3.9 ms respectively). Do not attribute the
+typing, scrolling or picker variation to these changes; their code is unchanged.
+
+The desktop snapshot now holds the previously late-loaded renderer and view declarations,
+still installed after shipped Scheme. Buffer and parser creation stay on demand. In a
+separate 16 MiB baseline probe, changing one CRLF to a lone LF reduced the median open
+from 186.3 ms to 131.4 ms. Edwin now normalizes uniform CRLF directly in validated native
+UTF-8 rather than allocating and rewriting a full V8 string. Mixed endings remain literal.
+The median process high-water mark for the 16 MiB open fell from 418.8 to 373.6 MiB.

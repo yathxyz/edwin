@@ -307,9 +307,34 @@ pub(crate) fn decode_utf8<'s>(
     let Ok(bytes) = args.get(0).try_cast::<v8::Uint8Array>() else {
         return throw(scope, "decodeUtf8 requires a Uint8Array");
     };
-    let _ = with_array_bytes(scope, bytes, |scope, bytes| match std::str::from_utf8(bytes) {
-        Ok(text) => ret_str(scope, &mut rv, text),
-        Err(_) => rv.set_null(),
+    let normalize = args.get(1).is_true();
+    let _ = with_array_bytes(scope, bytes, |scope, bytes| {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return rv.set_null();
+        };
+        if normalize {
+            // Keep mixed endings literal. Find each LF in the original UTF-8, not a wide V8 string.
+            let mut count = 0;
+            let all_crlf = text.match_indices('\n').all(|(at, _)| {
+                count += 1;
+                at > 0 && bytes[at - 1] == b'\r'
+            });
+            if all_crlf && count != 0 {
+                let mut out = Vec::with_capacity(bytes.len() - count);
+                let mut start = 0;
+                for (at, _) in text.match_indices('\n') {
+                    out.extend_from_slice(&bytes[start..at - 1]);
+                    start = at;
+                }
+                out.extend_from_slice(&bytes[start..]);
+                // Removing ASCII CR from validated UTF-8 preserves validity.
+                let Some(value) = v8::String::new_from_utf8(scope, &out, v8::NewStringType::Normal) else {
+                    return throw(scope, "string too long for V8");
+                };
+                return rv.set(v8::Array::new_with_elements(scope, &[value.into()]).into());
+            }
+        }
+        ret_str(scope, &mut rv, text);
     });
 }
 
