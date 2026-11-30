@@ -1192,17 +1192,16 @@ const AI_RUN_MS = { acp: 30 * 60_000, program: 30_000 };
 const AI_OUTPUT_MAX = 1 << 20, AI_INPUT_MAX = 8 << 20, AI_STDIN_REVIEW_MAX = 1 << 20, AI_CHUNK = 16 << 10;
 const AI_PROC_ID = /^[0-9a-f]{32}$/;
 const AI_UNSAFE_TEXT = /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u;
-type AiPath = { name: string; real: string; stamp: string };
 type AiProcessExit = { code: number | null; signal: string | null; reason: string | null };
 type FrameAiProcess = {
   id: string; rid: string; socket: EdTransport; frame: EdFrame | null;
   mode: keyof typeof AI_RUN_MS; recipient: string; argv: string[]; cwd: string; stdin: string | null;
   inputAt: number; inputBytes: number; eof: boolean;
-  approved: boolean; started: boolean; cancel?: EdPromptCancel; executable?: AiPath; directory?: AiPath;
+  approved: boolean; started: boolean; cancel?: EdPromptCancel; launch?: EdReviewedAiLaunch;
   proc?: EdProc; status?: AiProcessExit; timer?: SyncTimer; ack?: SyncTimer; outputBytes: number; output: string[];
 };
 const aiProcesses = new Map<string, FrameAiProcess>();
-const aiProcessAvailable = () => Ed.host.kind === 'native' && Ed.proc?.available() === true;
+const aiProcessAvailable = () => Ed.proc?.reviewedAiLaunchAvailable() === true;
 const awakeAiProcess = (p: FrameAiProcess) => aiProcesses.get(p.id) === p && sync.sock === p.socket && !sync.closing && !sync.epochChanged;
 const aiFramePresent = (frame: EdFrame | null) => frame ? E.frames.includes(frame) : E.frame === null;
 
@@ -1220,23 +1219,6 @@ function aiByteLength(text: string) {
 function aiAbsolute(name: unknown): name is string {
   return typeof name === 'string' && name.startsWith('/') && !name.includes('//') &&
     !/(?:^|\/)\.{1,2}(?:\/|$)/.test(name) && !AI_UNSAFE_TEXT.test(name) && name.length <= 4096 && aiByteLength(name) <= 4096;
-}
-function aiPath(name: string, kind: 'file' | 'dir'): AiPath {
-  const files = Ed.host.files;
-  if (!files?.stamp) throw new Error('File identity unavailable');
-  const real = files.truename(name);
-  if (!aiAbsolute(real) || real !== name) throw new Error('Use the canonical local path');
-  if (files.tree) {
-    const info = files.tree.entry(real);
-    if (!info || info.kind !== kind || (kind === 'file' && !(info.mode & 0o111))) throw new Error('Invalid file kind or mode');
-  }
-  const stamp = files.stamp(real, kind === 'dir');
-  if (!stamp || files.truename(name) !== real || files.truename(real) !== real) throw new Error('Cannot pin local path');
-  return { name, real, stamp };
-}
-function stillAiPath(pin: AiPath, kind: 'file' | 'dir') {
-  const current = aiPath(pin.name, kind);
-  return current.real === pin.real && current.stamp === pin.stamp;
 }
 function setAiTimer(p: FrameAiProcess, ms: number, expire: () => void) {
   clearTimeout(p.timer);
@@ -1305,48 +1287,19 @@ Ed.onFrameEvent(({ type, frame }) => {
   }
 });
 
-function aiReviewField(label: string, text: string) {
-  // Escape layout/spoofing characters, including those JSON leaves literal. Wrap even in truncate-lines mode.
-  const escaped = JSON.stringify(text).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, c => {
-    const n = c.codePointAt(0)!;
-    return n > 0xffff ? `\\u{${n.toString(16)}}` : `\\u${n.toString(16).padStart(4, '0')}`;
-  });
-  return `${label}\n  ${escaped.match(/.{1,66}/gu)!.join('\n  ')}`;
-}
 async function reviewAiLaunch(p: FrameAiProcess, cancel: EdPromptCancel) {
-  let approved = false;
   try {
-    if (!awakeAiProcess(p) || !aiProcessAvailable()) return { review: true, approved, id: p.id };
-    try {
-      p.executable = aiPath(p.argv[0], 'file');
-      p.directory = aiPath(p.cwd, 'dir');
-    } catch { return { review: true, approved, id: p.id }; }
-    const details = [
-      'Start a local process once. This is NOT a sandbox: the program runs with your OS permissions.',
-      'The process inherits no environment. Its stdin and stdout are relayed through edwind.',
-      'Quoted values below are literal; indented continuation lines only wrap the display.',
-      `Mode: ${p.mode}`,
-      aiReviewField('Recipient:', p.recipient),
-      aiReviewField('Working directory:', p.directory.real),
-      aiReviewField('Executable (argv[0]):', p.executable.real),
-      ...p.argv.slice(1).map((arg, i) => aiReviewField(`argv[${i + 1}]:`, arg)),
-    ];
-    if (p.mode === 'program') details.push(p.stdin === null ? 'Stdin: none' : aiReviewField('Stdin (literal):', p.stdin));
-    const preview = Ed.aiRewritePreview(details.join('\n'), '*AI Launch Review*', true);
     p.cancel = cancel;
-    try {
-      const answer = await Ed.readMini('Type yes to start this local process once: ', '', null, { cancel, onKey: preview.key });
-      if (!cancel.cancelled && answer.trim().toLowerCase() === 'yes' && awakeAiProcess(p) && aiFramePresent(p.frame) && aiProcessAvailable()) {
-        try { approved = stillAiPath(p.executable, 'file') && stillAiPath(p.directory, 'dir'); }
-        catch { /* replacement or disappearance while reviewing */ }
-      }
-    } finally { p.cancel = undefined; preview.close(); }
+    p.launch = Ed.proc.reviewedAiLaunch(p, p.stdin,
+      () => awakeAiProcess(p) && aiFramePresent(p.frame) && sync.calls.has(p.rid), true);
+    const approved = await p.launch.approve(cancel);
     if (approved) {
       p.approved = true;
       setAiTimer(p, AI_CONSENT_MS, () => stopAiProcess(p, 'timeout'));
     }
     return { review: true, approved, id: p.id };
   } finally {
+    p.cancel = undefined;
     if (!p.approved) stopAiProcess(p, 'not-approved', false);
   }
 }
@@ -1384,17 +1337,9 @@ function startAiProcess(p: FrameAiProcess) {
   p.started = true;
   if (!p.approved || !awakeAiProcess(p) || !aiFramePresent(p.frame) || !sync.calls.has(p.rid) || !aiProcessAvailable())
     return stopAiProcess(p, 'not-approved');
-  const { executable, directory } = p;
-  // Refuse a visible change early; only native spawn can verify the objects it will actually use.
   try {
-    if (!executable || !directory || !stillAiPath(executable, 'file') || !stillAiPath(directory, 'dir'))
-      return stopAiProcess(p, 'launch-changed');
-  } catch { return stopAiProcess(p, 'launch-changed'); }
-  try {
-    const proc = Ed.proc.spawn(p.argv, { cwd: directory.real, env: {}, clearEnv: true,
-      pin: { executable: executable.stamp, cwd: directory.stamp },
-      timeout: AI_RUN_MS[p.mode], maxBytes: AI_OUTPUT_MAX,
-      onOut: text => aiOutput(p, text, false), onErr: text => aiOutput(p, text, true) });
+    const proc = p.launch?.start({ onOut: text => aiOutput(p, text, false), onErr: text => aiOutput(p, text, true) });
+    if (!proc || typeof proc === 'string') return stopAiProcess(p, proc ?? 'not-approved');
     if (!awakeAiProcess(p)) { proc.kill('KILL'); return; }
     p.proc = proc;
     setAiTimer(p, AI_RUN_MS[p.mode], () => stopAiProcess(p, 'timeout'));

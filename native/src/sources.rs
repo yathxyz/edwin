@@ -179,6 +179,7 @@ pub const SCM: &[(&str, &str)] = &[
         include_str!("../../scm/notes-syntax.scm"),
     ),
     ("pi.scm", include_str!("../../scm/pi.scm")),
+    ("pi-tools.scm", include_str!("../../scm/pi-tools.scm")),
     ("process.scm", include_str!("../../scm/process.scm")),
     ("prog.scm", include_str!("../../scm/prog.scm")),
     ("strudel.scm", include_str!("../../scm/strudel.scm")),
@@ -186,7 +187,12 @@ pub const SCM: &[(&str, &str)] = &[
 ];
 
 pub fn js(name: &str) -> Option<&'static str> {
-    JS.iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
+    JS.iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, s)| *s)
+        .or_else(|| {
+            AI_MODULES.iter().find(|module| module.path == name).map(|module| module.source)
+        })
 }
 
 #[cfg(test)]

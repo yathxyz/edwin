@@ -9,7 +9,7 @@ import { installAiProcedures } from './ai-procedures.mts';
 import { installAiEditorTools } from './ai-editor-tools.mts';
 import { installAiInline } from './ai-inline.mts';
 import type { InlineGhost } from './ai-inline.mts';
-import type { ExternalJob, ExternalReview } from './ai-external.mts';
+import type { ExternalReview } from './ai-external.mts';
 import type { CapturedBuffer } from './ai-editor-tools.mts';
 import { MAX_PROMPT_BYTES, RoundDelta } from './ai-models.mts';
 import type { Backend, ChatMessage, InfillRequest, ModelRequest, RoundResult, ToolSpec, Usage } from './models.mts';
@@ -856,7 +856,7 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
       const state = jobState('External AI');
       if (state.token !== cancel || state.stream) throw error('External AI requires the active job’s cancel value and no active request stream');
       return {
-        frame: state.frame as ExternalJob['frame'], job: state.job, session: state.session, check: () => checkJob(state),
+        frame: state.frame, job: state.job, session: state.session, check: () => checkJob(state),
         *output(delta, id, scope) {
           state.ctx.write(delta); state.ctx.progress({ message: 'Writing' });
           yield* notifyChunk(state, id, delta, scope);

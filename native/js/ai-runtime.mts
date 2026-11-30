@@ -1,6 +1,7 @@
 // The native frame owns its AI jobs. It calls the shared owner directly, not through sync or a socket.
 import { installAi } from '../../server/ai.mts';
 import { installBrainHttpMemory } from '../../server/ai-brain-memory.mts';
+import { installAiExternal } from '../../server/ai-external.mts';
 import { byteLength } from '../../server/ai-owner.mts';
 import type { AiBuffer, AiClient, AiFrame, AiModels, AiOwner, AiThread, AiThreadOptions } from '../../server/ai-owner.mts';
 import { DEFAULT_BACKEND, DEFAULT_TIERS, Gate, INFILL_DEADLINE_MS, isChatBackend, isLoopbackHost, MAX_CONCURRENT, ProviderModels, RoundDelta } from '../../server/ai-models.mts';
@@ -14,11 +15,13 @@ import type { WireMessage } from '../../server/proto.mts';
 import type { SchemeGen } from '../../server/threads.mts';
 import { merge3 } from '../../src/disk-merge.mts';
 import { installStandaloneAnchors } from './anchors-runtime.mts';
+import { standaloneExternal } from './ai-external-runtime.mts';
 import { installStandaloneBoard } from './board-runtime.mts';
 import { installStandaloneHistory } from './history-runtime.mts';
 import { installStandaloneImage } from './image-runtime.mts';
 import { installStandaloneNotes } from './notes-runtime.mts';
 import { standaloneUsageStorage } from './model-usage-storage.mts';
+import { installStandalonePi, standalonePiStorage } from './pi-runtime.mts';
 import { installStandaloneProcesses } from './process-runtime.mts';
 import { brainProjectionCredential, installStandaloneProjector } from './projector-runtime.mts';
 
@@ -219,10 +222,14 @@ function install() {
     }
   } catch { configError = 'Could not read AI model settings from edit.json; check the file and restart Edwin.'; }
   const brainTokens = [brainTokenPath(false), brainTokenPath(true)].filter((p): p is string => !!p);
-  const protectedRoots = [H.STATE_DIR, config.stateDir, credentialDir, ...brainTokens, '~/.ssh', '~/.config/systemd', '~/.local/share/systemd', ...(config.refusePaths ?? [])]
+  const resolvedRoots = (paths: (string | null | undefined)[]) => paths
     .filter((p): p is string => !!p).flatMap(p => [H.resolve(p), H.truename(p)]);
-  const protectedFile = (file: string) => protectedRoots.some(root => file === root || relative(file, root) !== null ||
+  const privateRoots = resolvedRoots([credentialDir, ...brainTokens, '~/.ssh', '~/.config/systemd',
+    '~/.local/share/systemd', ...(config.refusePaths ?? [])]);
+  const protectedRoots = [...privateRoots, ...resolvedRoots([H.STATE_DIR, config.stateDir])];
+  const underProtected = (file: string, roots: string[]) => roots.some(root => file === root || relative(file, root) !== null ||
     N.windows() && file.toLowerCase() === root.toLowerCase());
+  const protectedFile = (file: string) => underProtected(file, protectedRoots);
   const protectedStateFile = (file: string) => protectedFile(file) || brainTokens.some(token => N.sameFile(file, token));
   installStandaloneHistory(protectedStateFile);
   installStandaloneAnchors(protectedStateFile);
@@ -389,20 +396,27 @@ function install() {
     get current() { return current; },
     spawn: (body, opts) => spawn(body, opts),
   });
+  const external = standaloneExternal();
 
   const owner: AiOwner = {
     Ed, L, log, sha256: N.aiSha256, randomUUID: () => crypto.randomUUID(),
     isLoopback: url => models.isLoopback(url),
     recipient(endpoint) { const u = N.aiHttpUrl(endpoint); return u ? u.origin + u.pathname : null; },
     brainMemory,
+    installExternal: api => installAiExternal(owner, api, external),
     threads: {
       get current() { return current; }, spawn,
-      *askReview(thread, kind, prompt, preview) {
+      *askReview(thread, kind, prompt, preview, launch) {
         const frame = E.frame;
         if (!frame || thread.frame?.id !== frame.id || thread.frame.closed) return { review: true, approved: false };
         const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
         thread.ask = cancel;
-        try { return yield new S.Block(Ed.hooks.aiReview!(kind, prompt, preview, cancel), 'AI review'); }
+        try {
+          const review = kind === 'ai-launch' && launch
+            ? external.review(launch, preview, cancel)
+            : Ed.hooks.aiReview!(kind, prompt, preview, cancel);
+          return yield new S.Block(review, 'AI review');
+        }
         finally { thread.ask = null; cancel.cancelled = true; cancel.onCancel?.(); }
       },
     },
@@ -446,6 +460,12 @@ function install() {
   };
   const gate = new Gate(MAX_CONCURRENT);
   const stateRoot = H.resolve(config.stateDir || H.STATE_DIR);
+  const piStorage = standalonePiStorage(owner, stateRoot, file => underProtected(file, privateRoots));
+  owner.readPiChat = name => {
+    try { return piStorage.importChat(name); }
+    // The shared importer reports only public validation errors, never reader details.
+    catch (e) { throw fail(e instanceof Error ? e.message : 'Cannot import that saved pi log'); }
+  };
   const usagePathKey = N.windows() ? (path: string) => path.toLowerCase() : (path: string) => path;
   const usageTokenPaths = new Set(brainTokens.map(token => usagePathKey(H.resolve(token))));
   const accounting = new ModelAccounting(S, standaloneUsageStorage(stateRoot, file => {
@@ -497,6 +517,7 @@ function install() {
   L.defvar('gptel-tiers', jsonToScheme(S, models.backends.get(DEFAULT_BACKEND)?.tiers || DEFAULT_TIERS), 'Alist of tier name to model for the default backend (R12.6).');
   defineModelAccounting(S, accounting, (name, args, doc, fn) => L.D(name, args, doc, fn));
   installGptel(owner, sharedModels, boundary);
+  installStandalonePi(owner, sharedModels, boundary, piStorage, notes);
   for (const name of ['models.scm', 'gptel.scm', 'ai-agent.scm']) L.evalText(N.shippedConfig(name)!);
   Ed.hooks.localAi = {
     async call(cmd, args, buffer) {

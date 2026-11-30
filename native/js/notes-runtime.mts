@@ -348,8 +348,10 @@ export class StandaloneNotes extends NotesIndex {
     const path = this.path(id);
     return this.fileEntry(path) ? this.readDisk(path) ?? null : null;
   }
-  grep(source: string, flags: string | null) {
-    return grepNotes(this.grepJob(source, flags), this.grammar, id => this.text(id));
+  grep(source: string, flags: string | null, allows?: (file: string) => boolean) {
+    const job = this.grepJob(source, flags);
+    if (allows) job.files = job.files.filter(({ id }) => allows(this.path(id)));
+    return grepNotes(job, this.grammar, id => this.text(id));
   }
   mentions(file: unknown) {
     const job = this.mentionsJob(file);

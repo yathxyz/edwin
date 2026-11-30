@@ -2684,11 +2684,15 @@ async function callInteractively(cmd: SchemeValue) {
      and the command loop goes on without waiting. */
   if (f.where === 'server' && hooks.serverCommand) return hooks.serverCommand(L.cmdName(cmd), f) as SchemeValue;
   const localAi = f.where === 'server' ? hooks.localAi : undefined;
+  const initiatingFrame = localAi && E.frame;
   let typed: string | null = null;
   let args: SchemeValue[];
   if (typeof spec === 'function' && (spec as SchemeProcedure).jsSpec) args = await (spec as () => Promise<SchemeValue[]>)();
   else {
-    if (typeof spec === 'function') { spec = L.callProc(spec, []); if (spec && typeof (spec as Promise<SchemeValue>).then === 'function') spec = await spec; }
+    if (typeof spec === 'function') {
+      spec = localAi ? localAi.run(spec as SchemeProcedure, [], null) : L.callProc(spec, []);
+      if (spec && typeof (spec as Promise<SchemeValue>).then === 'function') spec = await spec;
+    }
     if (typeof spec === 'string') args = await specArgs(spec, localAi && (text => { typed = text; }));
     else if (spec === false || spec === undefined || spec === L.UNSPEC) args = [];
     else args = arr(spec);
@@ -2697,6 +2701,8 @@ async function callInteractively(cmd: SchemeValue) {
      came to is said after it. Null, at once, for every other command. */
   const fos = hooks.formatOnSave ? hooks.formatOnSave(L.cmdName(cmd), args) : null;
   const said = fos ? await fos : null;
+  if (localAi && (E.frame !== initiatingFrame || !initiatingFrame || !E.frames.includes(initiatingFrame)))
+    signal('quit', 'The calling editor frame closed or changed');
   L.resetOps();
   const r = localAi ? localAi.run(f, args, typed) : L.prop(f, 'cooperative-command') ? runCooperativeCommand(f, args) : L.callProc(f, args);
   const v = r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;

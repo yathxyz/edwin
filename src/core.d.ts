@@ -1930,6 +1930,10 @@ interface EdProcResult extends EdProcExit {
   out: string;
   err: string;
 }
+interface EdReviewedAiLaunch {
+  approve(cancel: EdPromptCancel): Promise<boolean>;
+  start(output: { onOut(text: string): void; onErr(text: string): void }): EdProc | 'not-approved' | 'launch-changed' | 'launch-failed';
+}
 interface EdProcApi {
   /* true where a child can start now: in the desktop program, and not while the image replays */
   available(): boolean;
@@ -1937,6 +1941,8 @@ interface EdProcApi {
   refusal(): string | null;
   spawn(argv: string[], opts?: EdProcOptions): EdProc;
   run(argv: string[], opts?: EdProcSpawnOptions & { input?: string }): Promise<EdProcResult>;
+  reviewedAiLaunchAvailable(): boolean;
+  reviewedAiLaunch(launch: EdAiLaunch, stdin: string | null, alive: () => boolean, relay: boolean): EdReviewedAiLaunch;
   /* the environment changes a child run in DIR gets: what direnv exports for an allowed .envrc above it; C-g
      stops the wait and direnv, unless QUIT is false */
   envFor(dir: string, opts?: { quit?: boolean }): Promise<Record<string, string | null>>;
@@ -2109,6 +2115,7 @@ type EdHostProcHandler = (kind: 'out' | 'err' | 'exit', data: string | EdProcExi
 /* native: child processes (host-native.ts, over the natives of native/src/proc.rs). The core reaches them
    through Ed.proc only (proc.ts), which refuses what this does not. spawn throws when the child cannot run. */
 interface EdHostProc {
+  pinnedLaunches?: boolean;
   environment?(key: string): string | null | undefined;
   executable?(path: string): string | null;
   spawn(argv: string[], opts: EdProcSpawnOptions, on: EdHostProcHandler): number;
@@ -2942,6 +2949,7 @@ interface EdNatives extends EdNativeFileDecoder {
   /* run an embedded source (native/js/NAME or a core file) */
   load(name: string): void;
   shippedConfig(name: string): string | null;
+  shippedSource(name: string): string | null;
   args(): string[];
   print(s: string): void;
   eprint(s: string): void;
@@ -2953,7 +2961,7 @@ interface EdNatives extends EdNativeFileDecoder {
   readFileBytes(path: string, revision: true): [Uint8Array, string] | null;
   pathFromBytes?(bytes: Uint8Array): string | null;
   /* With SINGLELINK, also refuse any hard link on the opened file. */
-  readRegularFileBytes(path: string, maxBytes: number, singleLink?: boolean): Uint8Array | null;
+  readRegularFileBytes(path: string, maxBytes: number, singleLink?: boolean, stamp?: string): Uint8Array | null;
   previewFile(path: string, receive: (bytes: Uint8Array | null) => void): number;
   visitFile(path: string, receive: (bytes: Uint8Array | null, revision: string | null, error: string | null, stamp?: string) => void): number;
   inventoryFiles(path: string, home: string, discover: boolean, receive: (names: string[] | null, count: number | null, status?: EdProjectInventory | null, error?: string | null) => void): number;
@@ -3027,6 +3035,7 @@ interface EdNatives extends EdNativeFileDecoder {
      into its output. procWrite queues text for its input (false once that is closed); procKill signals its
      process group (false when it is not running) */
   procSpawn?(argv: string[], opts?: EdProcSpawnOptions): number;
+  procPinsAvailable?(): boolean;
   procPid?(id: number): number | null;
   procWrite?(id: number, text: string): boolean;
   procCloseStdin?(id: number): void;

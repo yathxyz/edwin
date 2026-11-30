@@ -441,7 +441,26 @@ fn read_regular_file_bytes(
             return throw(scope, &sys_msg(&e));
         }
     }
-    match read_regular_bytes(&file, max as u64) {
+    let expected = args.get(3);
+    let result = (|| {
+        if expected.is_undefined() {
+            return read_regular_bytes(&file, max as u64);
+        }
+        let expected = expected.try_cast::<v8::String>()
+            .map_err(|_| std::io::Error::other("invalid expected file stamp"))?
+            .to_rust_string_lossy(scope);
+        let changed = || std::io::Error::other("file changed before or during read");
+        let revision = sys::file_revision(&file)?;
+        if sys::file_stamp_if_revision(&file, &revision)?.as_deref() != Some(&expected) {
+            return Err(changed());
+        }
+        let bytes = read_regular_bytes(&file, max as u64)?;
+        if sys::file_revision(&file)? != revision {
+            return Err(changed());
+        }
+        Ok(bytes)
+    })();
+    match result {
         Ok(bytes) => ret_bytes(scope, &mut rv, bytes),
         Err(e) => throw(scope, &sys_msg(&e)),
     }
@@ -1730,6 +1749,15 @@ fn ai_sha256(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, m
     ret_str(scope, &mut rv, &crate::module_manager::sha256(&bytes));
 }
 
+#[cfg(target_os = "linux")]
+fn proc_pins_available(
+    scope: &mut v8::HandleScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    rv.set(v8::Boolean::new(scope, true).into());
+}
+
 /// An opaque version stamp for a regular file (or a directory when requested).
 fn file_stamp(
     scope: &mut v8::HandleScope,
@@ -2902,6 +2930,7 @@ macro_rules! natives {
             "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat,
             "fileStamp" file_stamp, "sameFile" same_file, "realpath" realpath, "readDir" read_dir,
             "aiFileIdentity" ai_file_identity, "aiSha256" ai_sha256,
+            #[cfg(target_os = "linux")] "procPinsAvailable" proc_pins_available,
             "previewFile" preview_file, "visitFile" visit_file, "inventoryFiles" inventory_files, "cancelFileIo" cancel_file_io,
             "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
             "decodeUtf8" decode_utf8, "encodeUtf8" encode_utf8,

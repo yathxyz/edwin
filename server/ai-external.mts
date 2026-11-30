@@ -1,21 +1,37 @@
-// The daemon owns ACP turns, journal and approvals. Only the consenting desktop owns the child.
+/// <reference path="../src/ai-backends.d.ts" />
+// The editor owner runs ACP turns and reviews. Only the consenting native frame owns the child.
 import { ACP_PROTOCOL_VERSION, AcpPeer, acpPermissionPreview } from './ai-acp-protocol.mts';
 import type { AcpPermissionRequest } from './ai-acp-protocol.mts';
-import { installAcpPipe } from './ai-acp-pipe.mts';
-import type { Pipe } from './ai-acp-pipe.mts';
-import type { EditorFrame } from './session.mts';
-import type { SchemeValue, Server } from './main.mts';
-import { Aborted } from './threads.mts';
+import type { SchemeValue } from './main.mts';
+import { byteLength } from './ai-owner.mts';
+import type { AiFrame, AiOwner } from './ai-owner.mts';
+import { Aborted } from './scheme-values.mts';
 import type { SchemeGen } from './threads.mts';
 
 type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
 type Define = (name: string, args: string, doc: string, fn: (argv: SchemeValue[]) => SchemeValue, gen?: (argv: SchemeValue[]) => SchemeGen) => void;
 type Delivery = { write(text: string): void; close(): void };
 type Envelope = { requestId: number; messageCount: number; toolCount: number; sourceIds: string[] };
+export type PipeExit = { code: number | null; signal: string | null; reason: string | null };
+export interface Pipe {
+  readonly review: EdAiLaunch & { id: string };
+  readonly exit: Promise<PipeExit>;
+  start(): Promise<void>;
+  write(text: string): void;
+  closeStdin(): void;
+  close(): void;
+  next(): Promise<string | null>;
+}
+export interface ExternalTransport {
+  available(frame: AiFrame): boolean;
+  unavailable: string;
+  recipient(input: string): string | null;
+  prepare(frame: AiFrame, launch: EdAiLaunch, stdin?: string): Pipe;
+}
 export type ExternalReview = { kind: 'ai-tool' | 'ai-disclosure'; preview: string }
   | { kind: 'ai-launch'; preview: string; launch: Pipe['review']; open(): Promise<void> };
 export interface ExternalJob {
-  frame: EditorFrame | null;
+  frame: AiFrame | null;
   job: EdJob<SchemeValue>;
   session: SchemeValue;
   check(): void;
@@ -46,19 +62,18 @@ interface ExternalApi {
   };
 }
 type Config = { argv: string[]; cwd: string; recipient: string; resolver: SchemeValue };
-type Remote = { config: Config; owner: EditorFrame; unwatch?: () => void; peer?: AcpPeer; id?: string; canLoad: boolean; job?: EdJob<SchemeValue> };
+type Remote = { config: Config; owner: AiFrame; unwatch?: () => void; peer?: AcpPeer; id?: string; canLoad: boolean; job?: EdJob<SchemeValue> };
 type Lane = { selected: Config | null; cut: number; generation: number; remote?: Remote };
 const TURN_MS = 180_000, LAUNCH_MS = 15_000, CANCEL_GRACE_MS = 200;
 const PROMPT_BYTES = 64 * 1024, PROGRAM_INPUT = 2048;
 const unsafe = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 
-export function installAiExternal(server: Server, api: ExternalApi) {
+export function installAiExternal(server: AiOwner, api: ExternalApi, pipes: ExternalTransport) {
   const { L } = server, { S } = L;
   const { D, sessions, context } = api;
-  const pipes = installAcpPipe(server);
   const configs = new WeakMap<object, Config>();
   const lanes = new WeakMap<object, Lane>();
-  const live = new Map<EditorFrame, Set<Remote>>();
+  const live = new Map<AiFrame, Set<Remote>>();
   const localJobs = new WeakMap<object, Set<EdJob<SchemeValue>>>();
   const error = (text: string) => new S.SchemeError('user-error', text, []);
   const sym = (name: string) => S.intern(name);
@@ -67,7 +82,7 @@ export function installAiExternal(server: Server, api: ExternalApi) {
   const blocked = (name: string, args: string, doc: string, gen: (argv: SchemeValue[]) => SchemeGen) =>
     D(name, args, doc, () => { throw error(`${name}: cannot wait here`); }, gen);
   const readString = (value: SchemeValue, label: string) => {
-    if (typeof value !== 'string' || !value || unsafe.test(value) || Buffer.byteLength(value) > 2048)
+    if (typeof value !== 'string' || !value || unsafe.test(value) || byteLength(value) > 2048)
       throw error(`Invalid ${label}`);
     return value;
   };
@@ -77,7 +92,7 @@ export function installAiExternal(server: Server, api: ExternalApi) {
       if (argv.length === 32) throw error('AI executable argument count exceeded');
       argv.push(value.car === '' && argv.length ? '' : readString(value.car, 'AI executable argument'));
     }
-    if (value !== S.NIL || !argv[0]?.startsWith('/') || Buffer.byteLength(JSON.stringify(argv)) > 4096)
+    if (value !== S.NIL || !argv[0]?.startsWith('/') || byteLength(JSON.stringify(argv)) > 4096)
       throw error('Use a bounded argv list with an absolute executable');
     return argv;
   }
@@ -89,11 +104,9 @@ export function installAiExternal(server: Server, api: ExternalApi) {
   function nameRecipient(value: SchemeValue) {
     const input = readString(value, 'external agent recipient');
     if (input === 'local-only') return input;
-    let url: URL;
-    try { url = new URL(input); } catch { throw error('Use an HTTPS recipient URL or "local-only"'); }
-    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash)
-      throw error('Use an HTTPS recipient URL without credentials, query, or fragment');
-    return url.href;
+    const recipient = pipes.recipient(input);
+    if (!recipient) throw error('Use an HTTPS recipient URL without credentials, query, or fragment');
+    return recipient;
   }
   function lane(session: SchemeValue) {
     let s = lanes.get(session);
@@ -111,7 +124,7 @@ export function installAiExternal(server: Server, api: ExternalApi) {
   function switchTo(session: SchemeValue, driver: SchemeValue) {
     sessions.assertOpen(session);
     const next = driver === false ? null : configs.get(driver);
-    if (next === undefined) throw error('Configure an `ai-agent-client` driver in edwind’s init.scm (see docs/ai-external.md)');
+    if (next === undefined) throw error('Configure an `ai-agent-client` driver in the editor owner’s init.scm (see docs/ai-external.md)');
     const s = lane(session);
     if (s.selected !== next || s.remote) {
       for (const job of localJobs.get(session) ?? []) job.cancel();
@@ -137,12 +150,11 @@ export function installAiExternal(server: Server, api: ExternalApi) {
     try { return (yield new S.Block(Promise.race([promise, timesOut.promise]), why)) as T; }
     finally { clearTimeout(timer); }
   }
-  function requireProcessFrame(frame: EditorFrame | null | undefined): EditorFrame {
-    if (!frame || frame.closed || frame.client.caps.aiProcess !== true)
-      throw error('External AI requires a live attached desktop frame with local process support for reviewed ACP launches. Connect locally with `edwinclient`; browser and SSH frames cannot launch these processes.');
+  function requireProcessFrame(frame: AiFrame | null | undefined): AiFrame {
+    if (!frame || frame.closed || !pipes.available(frame)) throw error(pipes.unavailable);
     return frame;
   }
-  function assertOwner(job: ExternalJob): EditorFrame {
+  function assertOwner(job: ExternalJob): AiFrame {
     job.check();
     return requireProcessFrame(job.frame);
   }
@@ -180,7 +192,7 @@ export function installAiExternal(server: Server, api: ExternalApi) {
     if (remote.peer === peer) remote.peer = undefined;
     if (!cancel || !remote.id) { peer.close(); return; }
     try { peer.cancel(remote.id); } catch { peer.close(); return; }
-    setTimeout(() => peer.close(), CANCEL_GRACE_MS).unref();
+    setTimeout(() => peer.close(), CANCEL_GRACE_MS).unref?.();
   }
   function* run(config: Config, session: SchemeValue, input: SchemeValue, destination: SchemeValue, cancel: SchemeValue,
       exported?: { text: string; ids: string[] }, checkMode?: () => void): Gen<SchemeValue> {
@@ -197,7 +209,7 @@ export function installAiExternal(server: Server, api: ExternalApi) {
     const envelope = { requestId: id, messageCount: 1, toolCount: 0, sourceIds: [] };
     check();
     const text = yield* context.prepareExternal(input, scope, check);
-    if (Buffer.byteLength(text) > PROMPT_BYTES) throw error('External AI prompt exceeds its byte limit');
+    if (byteLength(text) > PROMPT_BYTES) throw error('External AI prompt exceeds its byte limit');
     const existing = s.remote;
     if (existing && existing.config === config && existing.owner !== owner && !existing.owner.closed)
       throw error('This external session belongs to a different live desktop frame');
@@ -230,13 +242,18 @@ export function installAiExternal(server: Server, api: ExternalApi) {
     let sent = false, success = false, activePrompt = false;
     try {
       if (!peer) {
-        pipe = pipes.prepare(owner.client, { argv: config.argv, cwd: config.cwd, recipient: config.recipient, mode: 'acp' });
+        pipe = pipes.prepare(owner, { argv: config.argv, cwd: config.cwd, recipient: config.recipient, mode: 'acp' });
         yield* launch(job, pipe);
         check();
         peer = new AcpPeer(pipe);
         remote.peer = peer;
         const locked = peer, instance = remote;
-        void pipe.exit.then(() => { if (instance.peer === locked) { instance.peer = undefined; locked.close(); } });
+        void pipe.exit.then(status => {
+          if (instance.peer !== locked) return;
+          instance.peer = undefined;
+          // A clean child can send its final reply and exit in the same native poll.
+          if (!instance.job || status.reason || status.code !== 0) locked.close();
+        });
         const init = yield* wait(peer.call('initialize', { protocolVersion: ACP_PROTOCOL_VERSION, clientCapabilities: {} }).next(),
           Date.now() + LAUNCH_MS, 'ACP initialization');
         if (!init.done) throw error('ACP agent sent an update before initialization');
@@ -326,17 +343,17 @@ export function installAiExternal(server: Server, api: ExternalApi) {
     configs.set(driver, config);
     return driver;
   });
-  blocked('ai-program', 'argv input cancel [directory]', 'Run literal argv in a consenting attached desktop, with bounded stdin/stdout. Never invokes a shell.',
+  blocked('ai-program', 'argv input cancel [directory]', 'Run literal argv on a consenting desktop, with bounded stdin/stdout. Invokes no shell.',
     function* ([argv, value, cancel, dir = '/']) {
       const job = api.job(cancel), owner = assertOwner(job);
       const input = S.str(value, 'ai-program');
-      if (Buffer.byteLength(input) > PROGRAM_INPUT || /[\p{Cf}\p{Cs}\p{Zl}\p{Zp}\x7f-\x9f]/u.test(input))
+      if (byteLength(input) > PROGRAM_INPUT || /[\p{Cf}\p{Cs}\p{Zl}\p{Zp}\x7f-\x9f]/u.test(input))
         throw error('AI program stdin exceeds the review limit or contains invisible controls');
       const command = readArgv(argv), scope = context.externalScope('local-program', job.session);
       const envelope = { requestId: api.requestId(), messageCount: input ? 1 : 0, toolCount: 0, sourceIds: [] };
       const check = () => { assertOwner(job); };
       yield* context.transportBefore(scope, 'send', envelope, check);
-      const pipe = pipes.prepare(owner.client, { argv: command, cwd: absolute(dir), recipient: 'local-program', mode: 'program' });
+      const pipe = pipes.prepare(owner, { argv: command, cwd: absolute(dir), recipient: 'local-program', mode: 'program' }, input);
       try {
         yield* launch(job, pipe, `Stdin (literal): ${JSON.stringify(input)}`);
         if (input) pipe.write(input);

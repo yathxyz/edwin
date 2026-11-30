@@ -28,7 +28,8 @@ def reply(body, call_id, gate):
 
     last = body["messages"][-1]
     names = {tool["function"]["name"] for tool in (body.get("tools") or [])}
-    if last["role"] == "tool":
+    has_pi_fixture = "pi_fixture" in names
+    if last["role"] == "tool" or (has_pi_fixture and last["content"] != "\nRun the legacy Pi fixture"):
         yield event({"role": "assistant", "content": "Tool round completed."})
     elif body.get("tools"):
         yield event({"role": "assistant"})
@@ -43,6 +44,8 @@ def reply(body, call_id, gate):
                     "Cancel reviewed Brain": "wait-fixture",
                     "Redirect reviewed Brain": "redirect-fixture",
                 }.get(prompt, "--literal fixture search")}
+        elif has_pi_fixture:
+            name, args = "pi_fixture", {"literal": "reviewed Pi argument"}
         else:
             name = "edit_buffer"
             args = {"name": "tool.txt", "old": "before-fixture", "new": "after-fixture"}

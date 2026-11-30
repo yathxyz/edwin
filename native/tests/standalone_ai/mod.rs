@@ -338,3 +338,6 @@ fn standalone_ai_brain_cancellation_closes_the_request() {
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
 }
+
+#[path = "../standalone_external_pi/mod.rs"]
+mod standalone_external_pi;

@@ -5,7 +5,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { installAi as installOwner } from './ai.mts';
 import type { AiOwner } from './ai-owner.mts';
 import { installAiExternal } from './ai-external.mts';
-import { readPiChat } from './ai-import.mts';
+import { installAcpPipe } from './ai-acp-pipe.mts';
+import { MAX_PI_IMPORT, PI_SESSION_DIR, readPiChat } from './ai-import.mts';
+import { readText } from './files.mts';
 import { planAiMemory } from './brain.mts';
 import { canonicalFilePath, pathToId, under } from './paths.mts';
 import { isLoopback } from './models.mts';
@@ -88,7 +90,21 @@ export function installAi(server: Server, models: Models) {
     onMessage: (name, fn) => server.onMessage(name, fn),
     onDisconnect: fn => server.onDisconnect(fn),
     conditionOf: e => server.conditionOf(e),
-    readPiChat: name => readPiChat(server, name),
+    readPiChat: name => readPiChat(name, session => {
+      const file = path.join(canonicalFilePath(server.cfg.stateDir), PI_SESSION_DIR, session + '.json');
+      const checkPath = () => {
+        if (canonicalFilePath(file) !== file) throw new Error('Legacy pi log must not be a symlink');
+        server.auth.checkRead(file);
+        server.auth.agent?.checkNamed(file);
+      };
+      checkPath();
+      const disk = readText(file, { limit: MAX_PI_IMPORT, check: fd => {
+        checkPath();
+        const named = fs.statSync(file), opened = fs.fstatSync(fd);
+        if (named.dev !== opened.dev || named.ino !== opened.ino) throw new Error('Legacy pi log changed during open');
+      } });
+      return disk.disk.format.binary ? null : disk.text;
+    }),
     brainMemory: {
       plan: planAiMemory,
       cancellation() {
@@ -96,8 +112,9 @@ export function installAi(server: Server, models: Models) {
         return { signal: ctl.signal, abort: () => ctl.abort() };
       },
     },
-    installExternal: api => installAiExternal(server, api),
+    installExternal: api => installAiExternal(owner, api, external),
   };
+  const external = installAcpPipe(server);
   server.aiBoundary = installOwner(owner, models);
   const noteBuffer = L.D('%gptel-note-buffer?', 'buffer', '#t if BUFFER is a GPTel chat under the configured notes root.',
     ([buf]: unknown[]) => L.call('gptel-chat-buffer?', [buf, auth.realNotesDir()]));
