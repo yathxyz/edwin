@@ -212,6 +212,9 @@ test('idle and jobs shorter than the reveal delay do not animate or redraw the m
     },
   } });
   t.after(() => frame.destroy());
+  // Selecting the first frame wakes the input loop for a direct redraw, outside nextFrame.
+  view.feedKey('<cmd:ignore>');
+  await view.whenIdle();
   draw();
   const idleDraws = draws;
   assert.equal(view.jobActivity.timerPending, false);
