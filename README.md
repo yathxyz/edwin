@@ -27,6 +27,16 @@ See [Markdown editing and notes](docs/markdown.md) for outline commands, links, 
 See [performance measurements](docs/performance.md) for the private text, redisplay, startup and replication benchmarks, baseline distributions and trade-offs.
 See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revisioned edits, and multicore benchmarks.
 
+## AI in native Edwin
+
+Standalone `edwin` and `edwin -g` host [AI chat and scoped agent turns](docs/ai-sessions.md)
+and [inline completion](docs/ai-completion.md) in process. Configure the local
+[model backends and origin-bound credentials](docs/ai-backends.md). Attached
+frames use edwind's settings and run AI there, with the same disclosure and
+approval rules. The separate agent hub, saved pi imports, and reviewed ACP
+process relay still use edwind. Organising in standalone Edwin goes through
+the local `brain` command, not an AI backend or the daemon.
+
 Standalone desktop Edwin installs modules by name: `M-x module-install RET edwin-example RET` or
 `edwin --module-install edwin-example`. Review the URL, version and SHA-256 before approving. Modules run
 with your rights. For fetched metadata, the index over HTTPS is the trust root: a compromised index can
@@ -364,6 +374,9 @@ stale `.js`) and the nix packages all strip first. In a checkout:
 
 `host-node.cts` loads a `.js` only when it is at least as new as its `.ts`, and strips the `.ts` itself otherwise,
 so edwind and the suites need no step. `src/host-node.cts` is checked with the server (`tsc -p .`).
+
+The strip step also prepares the shared AI modules for native V8. Direct Cargo
+builds on Unix need the libcurl linker library; Windows uses system WinHTTP.
 
 ## Rust desktop on Windows
 

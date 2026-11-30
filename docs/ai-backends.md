@@ -26,41 +26,42 @@ chat; `SPC g j` and insert-state `C-c i` also send in other buffers.
 
 `ai-backend` constructs data; `ai-register-backend!` binds it to an adapter on
 that editor owner and registers it by name. `ai-backend-info` also accepts a
-backend name. In attached Edwin, file rules apply at send time. No AI
-hooks run on registration.
+backend name. File rules apply at send time. No AI hooks run on registration.
 
-Existing `gptel-make-openai`, `gptel-make-anthropic` and artifact constructors
-register in the same catalog. edwind imports `models` from `edit.json` there too.
-Do not put secrets in Scheme forms, headers, or URLs. HTTP model endpoints
-must be absolute URLs without embedded credentials or fragments. Standalone
-endpoints cannot have a query string; edwind permits non-secret query options.
-Use either `:url` or the legacy host/path options, not both. edwind accepts
-only an opaque `credential` handle or `#f`; a configured credential is bound
-to one exact origin. Credential-bearing model calls do not follow redirects.
+Native Edwin and edwind use the same OpenAI-compatible chat, Anthropic Messages,
+and llama.cpp infill backends. Standalone `edwin` and `edwin -g` use the local
+settings; `edwinclient` uses the daemon's settings, even when it runs on a
+different host. Both accept `models` in `edit.json`. Standalone reads
+`$EDWIND_CONFIG` if set, otherwise `$EDWIND_CONFIG_EXTRA` if set (the settings
+file used by `edwin --daemon`), otherwise `$XDG_CONFIG_HOME/edwin/edit.json`
+(`~/.config/edwin/edit.json` by default). The `init.scm` of the editor owner
+can register additional backends and set `gptel-backend` and `gptel-model`.
 
-For standalone HTTP backends, use `gptel-make-openai` or
-`gptel-make-anthropic` with `:key 'store` (the default), or use `:key #f`
-for unauthenticated requests. `M-x gptel-set-api-key` reads the key with
-masked input and stores it outside the editor file namespace for the selected
-backend name and its exact scheme, host, and port. Renaming a backend or
-moving it to another origin does not transfer its key. Name-only keys from
-older versions are not reused or migrated: enter the key again for the new
-origin-bound store. Direct standalone HTTP requests do not follow redirects,
-and a key-bearing request cannot fall back to a backend on another origin.
+Put a credential *name*, not its value, in the backend's `credential` field.
+The owner reads that name from the directory specified by
+`CREDENTIALS_DIRECTORY` (systemd's `LoadCredential` also sets it). In Scheme
+use `(credential "name")` or `#f` for a loopback backend without a key.
+`models.credentials.NAME.origin` can bind a name to an origin for Scheme
+registrations. The value never appears in Scheme, logs, or reviews. Do not
+put it in Scheme forms, headers, or URLs. Model endpoints must be absolute
+HTTP(S) URLs without embedded credentials or fragments; plain HTTP is
+loopback-only. Credential-bearing model calls do not follow redirects.
 
-## Reviewing standalone sends
+## Browser and published artifact
 
-Standalone Edwin and the published artifact do not have edwind's canonical
-project and file identities or its initiating-frame approval channel. Their
-legacy `gptel-send` and `gptel-rewrite` are **outside the edwind source-rules
-and approval guarantee**. Before every send they show the recipient, model,
-message text (including chat history or memory if included), and applicable
-tool specs in a read-only review. `PgDn`/`PgUp` or `C-v`/`M-v` scroll it; type
-`yes` to send exactly the reviewed messages to that recipient. An available
-fallback needs a separate review. Commands and bindings remain the same.
+Direct browser HTTP backends can use `:key 'store` and
+`M-x gptel-set-api-key`. The key is stored separately from editor files,
+bound to the backend name and exact origin. A browser fallback cannot carry
+it to another origin. These commands are not the native credential setup.
+
+Browser-only GPTel has no canonical file identities or initiating-frame
+approval channel. Its legacy `gptel-send` and `gptel-rewrite` are outside the
+native and daemon source-rules guarantee. They show a separate send review.
+Read the recipient, model, messages, and tool specs before typing `yes`.
+`PgDn`/`PgUp` or `C-v`/`M-v` scroll the review. A fallback requires a separate review.
 
 Read and write tools require their own approval. Model-proposed Scheme is
 absent from standalone tool lists unless `(set! ai-allow-model-scheme #t)`
-explicitly enables it and the active preset includes `eval_scheme`. Every
+explicitly enables it and the active browser preset includes `eval_scheme`. Every
 invocation opens a full code review. Approval is for that code once; it runs
 with your editor permissions, not in a sandbox.

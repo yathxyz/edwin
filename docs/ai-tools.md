@@ -1,14 +1,15 @@
-# Tools in attached Edwin
+# Scoped AI tools in Edwin
 
-With edwind's current backend set to a loopback model, visit a file buffer and
-run `M-x ai-agent`. Only that buffer is in scope. When an edit is proposed, run
+In standalone Edwin or an attached frame, set the editor owner's current
+backend to a loopback model, visit a file buffer and run `M-x ai-agent`.
+Only that buffer is in scope. When an edit is proposed, run
 `M-x ai-review-tool` on the initiating frame. Review the exact arguments and
 buffer diff, then type `yes` to apply one attributed edit, or `no` to decline.
 Nothing saves the file. `M-x list-jobs` shows progress (`c` cancels). Reopen the
 transcript with `M-x ai-chat-open`; `M-x ai-agent` there continues the session.
 
 The tool driver uses the shared gptel preset catalog (`ai-agent-preset` selects
-one; default `assistant`). The attached assistant advertises only scoped
+one; default `assistant`). This assistant advertises only scoped
 `list_buffers`, `read_buffer`, `edit_buffer`, and `insert_text`, not the legacy
 assistant's whole-store access or automatic memory. The `default`, `quick-lookup`
 and `complex` presets retain their tier and sampling options. Existing gptel and
@@ -56,7 +57,7 @@ prepare a preview and target recheck, not perform the effect.
 
 **Dangerous opt-in:** `ai-allow-model-scheme` is `#f` by default. When set to
 `#t` in your user configuration, legacy pi can offer `eval_scheme` and
-`image_define`, and standalone gptel can offer `eval_scheme`. The code runs
+`image_define`, and browser GPTel can offer `eval_scheme`. The code runs
 with the editor's permissions. It can change your editor, write files, or
 send data over the network. `image_define` can persist changes across
 restarts. Turning the setting on does not approve a call: read the complete
