@@ -511,7 +511,23 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     init() {
       readDirs(); listCache = null;
       globalThis.EdPool.setSize(N.workerCount());
-      if (localPrograms) this.runProgram = runProgram;
+      if (localPrograms) this.runProgram = async (program, args, input, timeout, output, register, file) => {
+        if (file === undefined) return runProgram(program, args, input, timeout, output, register);
+        const result = await runProgram(program, args, input, timeout, undefined, register, undefined, true);
+        const raw = result.stdout;
+        result.stdout = '';
+        if (result.status === 'exited' && result.code === 0 && !result.stdoutTruncated) {
+          try {
+            const bytes = new Uint8Array(raw.length);
+            for (let i = 0; i < bytes.length; i++) bytes[i] = raw.charCodeAt(i);
+            N.writeFile(resolve(file), bytes, true);
+          } catch (e) {
+            result.status = 'error';
+            result.error = `${file}: ${String(e instanceof Error ? e.message : e)}`;
+          }
+        }
+        return result;
+      };
       if (storage.open) storage.open(join(STATE_DIR, 'storage.json'));
     },
   };

@@ -2625,6 +2625,29 @@ async function specArgs(spec: string) {
   }
   return out;
 }
+/* A waiting command must release Scheme's globals while the UI reads input. */
+async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[]): Promise<SchemeValue> {
+  const S = L.S, state = new S.ThreadState(L.cmdName(f)), gen = S.applyG(f, args);
+  state.canSuspend = true;
+  let value: unknown, rejected = false;
+  for (;;) {
+    const previous = S.switchTo(state);
+    let step: IteratorResult<unknown, SchemeValue>;
+    try { step = rejected ? gen.throw(value) : gen.next(value); }
+    finally { S.switchTo(previous); }
+    if (step.done) return step.value;
+    if (step.value === S.PREEMPT) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 0);
+      await promise;
+      value = undefined; rejected = false;
+    } else if (step.value instanceof S.Block) {
+      try { value = await step.value.promise; rejected = false; }
+      catch (error) { value = error; rejected = true; }
+    } else signal('error', 'Unexpected suspension in a cooperative command');
+  }
+}
+
 async function callInteractively(cmd: SchemeValue) {
   const f = L.toFn(cmd);
   let spec = f.interactive as SchemeValue;
@@ -2645,7 +2668,7 @@ async function callInteractively(cmd: SchemeValue) {
   const fos = hooks.formatOnSave ? hooks.formatOnSave(L.cmdName(cmd), args) : null;
   const said = fos ? await fos : null;
   L.resetOps();
-  const r = L.callProc(f, args);
+  const r = L.prop(f, 'cooperative-command') ? runCooperativeCommand(f, args) : L.callProc(f, args);
   const v = r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;
   if (said) said();
   return v;

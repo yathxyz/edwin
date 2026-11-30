@@ -2199,7 +2199,7 @@ interface EdHost {
   /* Literal argv, no shell. Output updates are incremental; the result contains the captured totals. */
   runProgram?(program: string, args: string[], input: string | null, timeoutMs: number,
     onOutput?: (stdout: string, stderr: string) => void,
-    onCancel?: (cancel: () => void) => void): Promise<EdProgramResult>;
+    onCancel?: (cancel: () => void) => void, outputFile?: string): Promise<EdProgramResult>;
   readonly dirs?: { home: string; cwd: string; config: string; state: string };
   init?(): void;
   /* node: worker threads for the pool (host-node.cts) */
@@ -2919,7 +2919,7 @@ interface EdNatives extends EdNativeFileDecoder {
   cancelFileIo(id: number): void;
   encodeUtf8(text: string): Uint8Array;
   withStorageLock(path: string, update: () => void): void;
-  writeFile(path: string, text: string | Uint8Array): void;
+  writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;
   appendFile(path: string, text: string): void;
   /* mtime in milliseconds */
   stat(path: string): { dir: boolean; size: number; mtime: number; mode: number } | null;

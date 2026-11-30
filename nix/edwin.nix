@@ -207,7 +207,8 @@ rustPlatform.buildRustPackage {
       ../server
       ../test
       ../native
-      ../modules
+      ../modules/index.json
+      ../modules/example
       ../docs/changes.md
     ]) (
       lib.fileset.unions [

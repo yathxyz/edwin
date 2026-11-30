@@ -672,6 +672,18 @@ in
         touch $out
       '';
 
+  # Standalone Scheme mail UI against an isolated notmuch index and a file-only sendmail.
+  edwin-notmuch =
+    pkgs.runCommand "edwin-notmuch"
+      {
+        nativeBuildInputs = [ pkgs.notmuch pkgs.python3 pkgs.tmux ];
+      }
+      ''
+        module=${../modules/notmuch/1.0.0}
+        python3 "$module/tests/integration.py" ${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin}/bin/edwin "$module"
+        touch "$out"
+      '';
+
   # Hub HTTP/SSE agent sessions, with no real agents or credentials.
   edit-agent-sessions = suite "agent-sessions" [ "agent-off-parity.test.mts" "agent-frame.test.mts" "agent-sessions.test.mts" "agent-transcript.test.mts" "agent-transcript-integration.test.mts" "agent-prompts.test.mts" "agent-capabilities.test.mts" ];
 

@@ -605,6 +605,42 @@ D('message', 'FORMAT . ARGS', 'Show a formatted message in the echo area and log
 D('beep', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
 const noWait = () => signal('error', 'Lisp code cannot stop and wait for input here; read arguments with an (interactive "s…") spec instead');
 for (const n of ['read-string', 'read-from-minibuffer', 'y-or-n-p', 'yes-or-no-p', 'read-char', 'read-key', 'completing-read']) D(n, '&rest ARGS', 'Not available: commands read input through their interactive spec.', noWait);
+D('set-command-cooperative!', 'COMMAND', 'Run COMMAND using the cooperative Scheme evaluator, so its body can wait for editor I/O.',
+  ([command]) => {
+    if (!L.isCommand(command)) return signal('wrong-type-argument', 'expected an interactive command', command);
+    if (L.S.mode !== 'gen') return signal('user-error', 'Cooperative commands require the generator evaluator');
+    L.put(command, 'cooperative-command', true);
+    return command;
+  });
+
+function blockingEditorPrimitive(name: string, args: string, doc: string, run: (args: SchemeValue[]) => Promise<SchemeValue>) {
+  const cannotWait = () => signal('cannot-block', `${name}: use a cooperative command or a suspending Scheme evaluation`);
+  const fn = D(name, args, doc, cannotWait) as SchemeProcedure;
+  fn.gen = function* (args): SchemeGen {
+    if (!L.S.threadState?.canSuspend) return cannotWait();
+    return (yield new L.S.Block(run(args), name)) as SchemeValue;
+  };
+}
+
+blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL]', 'Read a string in the current frame’s minibuffer without saving history. C-g quits.',
+  ([prompt, initial]) => {
+    if (!E.frame) return signal('user-error', 'There is no frame for minibuffer input');
+    return Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), null, { history: [] });
+  });
+
+blockingEditorPrimitive('local-process-run', 'ARGV [INPUT [OUTPUT-FILE]]',
+  'Run literal ARGV with no shell in standalone desktop Edwin. INPUT is UTF-8 or #f for EOF. Return a vector of status symbol, exit code or #f, UTF-8 stdout, stderr and an error string. With OUTPUT-FILE, save raw stdout only on success; the destination must not exist.',
+  async ([argv, input, file]) => {
+    if (!host.runProgram || Ed.sync?.started || Ed.proc.replaying())
+      return signal('user-error', 'Local processes require standalone desktop Edwin');
+    const [program, ...args] = arr(argv).map(str);
+    if (!program) return signal('user-error', 'ARGV must name a program');
+    const r = await host.runProgram(program, args, L.absent(input) ? null : str(input), 120_000,
+      undefined, undefined, L.absent(file) ? undefined : str(file));
+    return r.stdoutTruncated
+      ? [intern('error'), r.code ?? false, '', r.stderr, 'Process output was truncated']
+      : [intern(r.status), r.code ?? false, r.stdout, r.stderr, r.error ?? ''];
+  });
 D('run-with-timer', 'SECS REPEAT FUNCTION &rest ARGS', 'Call FUNCTION after SECS seconds, then every REPEAT seconds if REPEAT is a number.', ([s, rep, f, ...a]) => {
   const id = Symbol('timer'), tick = () => {
     try { L.resetOps(); L.apply(f, a); } catch (e) { Ed.reportError(e); clearInterval(h); E.timers.delete(id); }
