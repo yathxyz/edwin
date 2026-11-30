@@ -2567,6 +2567,9 @@ interface CompleteSource {
 /* A completion candidate: its text, its score and an annotation shown beside it; APPLY, when given, inserts it
    instead of the text (a language server's item and its other edits). */
 interface EdCompletion { text: string; score: number; ann: string; apply?: (b: EdBuffer) => void }
+
+/* Display-only suggestion from the attached command controller. Empty means no item at this window's point. */
+declare var EdInline: { ghost(w: EdWindow): string } | undefined;
 /* stack.ts: snippets. */
 interface YasApi {
   keyAt(b: EdBuffer): { start: number; snippet: { template: string; [k: string]: unknown }; [k: string]: unknown } | null;

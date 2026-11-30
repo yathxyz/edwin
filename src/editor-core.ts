@@ -27,7 +27,7 @@ interface EcRenderOpts extends EdRenderOpts {
 }
 interface EcWindowState extends EdWindowState { opts: EcRenderOpts }
 interface EcMetrics extends EdMetrics { sgen: number; ch: number; mono: boolean; padT: number; padX: number; nowrap: boolean; cw0: number; oh0: number; ow0: number; cw: number; top: number; oh: number }
-type EcView = HTMLElement & { _win?: EdWindow; _buf?: EdBuffer; _lines?: EcRendered; _hasInlineAssets?: boolean };
+type EcView = HTMLElement & { _win?: EdWindow; _buf?: EdBuffer; _lines?: EcRendered; _hasInlineAssets?: boolean; _hasInlineGhost?: boolean };
 type EcLineEl = HTMLElement & { _o?: number; _h?: string; _cn?: string; _n?: number | null };
 type EcTextEl = HTMLElement & { _t?: string; _st?: string; _hid?: boolean };
 type EcEcho = HTMLElement & { _e?: string; _eh?: boolean; _dirty?: boolean; _h?: number };
@@ -3477,23 +3477,46 @@ function completeOwnerIndicators(out: EcRendered, folds: EdFold[], from: number,
   add(pt);
   if (avy) for (const p of avy.keys()) if (p !== pt) add(p);
 }
-function syncLines(view: EcView, lines: EcDiffLine[]) {
+let inlineGhostStyled = false;
+function inlineGhostLine(ghost: string, cursorClass: string) {
+  if (!inlineGhostStyled) {
+    host.page.addStyle('edwin-inline-ghost-style', `
+:where(.edwin-frame, #frame) .inline-ghost { color: var(--ed-dim, var(--dim, #595959)); }
+:where(.edwin-frame, #frame) .inline-ghost [data-ghost] { unicode-bidi: isolate; }
+:where(.edwin-frame, #frame) .inline-ghost [data-ghost]::before { content: attr(data-ghost); }
+`);
+    inlineGhostStyled = true;
+  }
+  // Generated content takes up space but contributes no text nodes to buffer ranges or selections.
+  // Give the cursor its own glyph at the start of the preview, not on the displaced real suffix.
+  const first = String.fromCodePoint(ghost.codePointAt(0)!);
+  const head = esc(first === '\n' ? ' ' : first);
+  const tail = esc((first === '\n' ? ghost : ghost.slice(first.length)) + (ghost.endsWith('\n') ? '\u200b' : ''));
+  const visual = `<span class="cur ${cursorClass}" data-ghost="${head}"></span>${tail ? `<span data-ghost="${tail}"></span>` : ''}`;
+  return (html: string) => html.replace(/<span class="cur ([^"]*)" data-o="(\d+)" data-len="(\d+)">([^<]*)<\/span>/,
+    (_match, classes: string, offset: string, length: string, text: string) => {
+      const suffix = length === '0' ? '' : `<span class="${classes.slice(cursorClass.length).trim()}" data-o="${offset}" data-len="${length}">${text}</span>`;
+      return `<span class="inline-ghost" aria-hidden="true" data-o="${offset}" data-len="0">${visual}</span>${suffix}`;
+    });
+}
+function syncLines(view: EcView, lines: EcDiffLine[], preview?: (html: string) => string) {
   const kids = view.children as HTMLCollectionOf<EcLineEl>;
   /* When the window scrolls, the line at index i is the one that was at i+1 (or i-1): its element
      is moved into place rather than refilled, since parsing innerHTML costs more than the rest. */
   let byO: Map<number | undefined, EcLineEl> | null = null;
   for (let i = 0; i < lines.length; i++) {
     const L0 = lines[i];
+    const html = preview && L0.cl && L0.html ? preview(L0.html) : L0.html;
     let el = kids[i];
     if (!el || el._o !== L0.o) {
       /* Only the elements from this index on are candidates: the earlier ones hold their lines. */
       if (byO === null) { byO = new Map(); for (let j = i; j < kids.length; j++) byO.set(kids[j]._o, kids[j]); }
       const m = byO.get(L0.o);
-      if (m && m !== el && m._h === L0.html) { view.insertBefore(m, el || null); el = m; }
+      if (m && m !== el && m._h === html) { view.insertBefore(m, el || null); el = m; }
       else if (!el) { el = view.ownerDocument.createElement('div'); view.appendChild(el); }
     }
     if (byO !== null) byO.delete(el._o);
-    if (el._h !== L0.html) { el.innerHTML = L0.html!; el._h = L0.html; }
+    if (el._h !== html) { el.innerHTML = html!; el._h = html; }
     /* Compare against values kept on the element: reading className and dataset costs more. */
     const cn = (L0.cl ? 'ln cl' : 'ln') + (L0.pulse ? ' pulse' : '') + (L0.tone ? ' ' + L0.tone : '');
     if (el._cn !== cn) { el.className = cn; el._cn = cn; }
@@ -3759,6 +3782,9 @@ function renderWindow(f: EdFrame, w: EdWindow) {
   /* Line numbers here count shown lines (folds hide some); w.lastLine stays a real line number. */
   const ptLine = vLineNo(b, pt);
   const diff = globalThis.EdSideDiff?.viewport(w, rows);
+  const ghost = st.active && !diff && !b.fileFormat?.binary && globalThis.EdInline?.ghost(w);
+  const preview = ghost ? inlineGhostLine(ghost, opts.cursorClass || '') : undefined;
+  if (preview || view._hasInlineGhost) view._hasInlineGhost = !!preview;
   let lines!: EcRendered;
   if (diff) {
     w.start = diff.from;
@@ -3790,8 +3816,8 @@ function renderWindow(f: EdFrame, w: EdWindow) {
     lines = renderBuffer(b, { ...opts, from: w.start, count: rows + 1, cache: w._lcache as Map<string, EcLineVal> | undefined }) as EcRendered;
     w._lcache = lines.cache;
     view._hasInlineAssets = !!inline && addInlineAssets(f, b, lines, imageWidth, rows, m.lh, opts.cursors);
-    syncLines(view, lines);
-    fits = !view._hasInlineAssets && fitsRows(lines.seg!, m, cols, nowrap);
+    syncLines(view, lines, preview);
+    fits = !preview && !view._hasInlineAssets && fitsRows(lines.seg!, m, cols, nowrap);
     if (fits) {
       if (ptLine <= startLine || ptLine >= startLine + lines.length) break;
       const over = m.top + (ptLine - startLine + 1) * m.lh - (m.oh + 1);
@@ -4040,9 +4066,13 @@ function renderOne(f: EdFrame) {
 /* The client rect of LEN characters at buffer position P in window W, from the drawn lines (null when
    the line is not drawn). Overlays (snipe, presence) place themselves with it. */
 function rectAt(w: EdWindow, p: number, len: number) {
-  const view = w.view;
+  const view = w.view as EcView | null;
   if (!view?.isConnected) return null;
   const t = w.buffer.rope, ls = bol(t, p);
+  if (len === 0 && view._hasInlineGhost && p === w.buffer.pt) {
+    const cursor = view.querySelector('.inline-ghost .cur');
+    if (cursor) { const r = cursor.getBoundingClientRect(); return new DOMRect(r.left, r.top, 0, r.height); }
+  }
   const ln = view.querySelector(`.ln[data-o="${ls}"]`);
   if (!ln) return null;
   const end = ln.lastElementChild, assets = end?.classList.contains('inline-assets') ? end : null;
@@ -4071,7 +4101,11 @@ function posFromPoint(x: number, y: number, w?: EdWindow | null, pointGlyph?: bo
   let node: Node, off: number;
   const doc = (FS() as EdFrame).root!.ownerDocument;
   const view = w.view as EcView, t = w.buffer.rope;
-  const hit = view._hasInlineAssets || pointGlyph ? doc.elementFromPoint(x, y) : null;
+  const hit = view._hasInlineGhost || view._hasInlineAssets || pointGlyph ? doc.elementFromPoint(x, y) : null;
+  if (view._hasInlineGhost) {
+    const ghost = hit?.closest<HTMLElement>('.inline-ghost');
+    if (ghost && view.contains(ghost)) return posOfEl(ghost, 0, t);
+  }
   if (view._hasInlineAssets) {
     const line = hit?.closest('.inline-assets')?.parentElement;
     if (line?.parentElement === view) return Number(line.dataset.o);

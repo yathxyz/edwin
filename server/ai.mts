@@ -8,11 +8,13 @@ import { toolJsonScheme } from './ai-tool-schema.mts';
 import type { JsonObject } from './ai-tool-schema.mts';
 import { installAiProcedures } from './ai-procedures.mts';
 import { installAiEditorTools } from './ai-editor-tools.mts';
+import { installAiInline } from './ai-inline.mts';
+import type { InlineGhost } from './ai-inline.mts';
 import type { CapturedBuffer } from './ai-editor-tools.mts';
 import { planAiMemory } from './brain.mts';
 import { canonicalFilePath } from './paths.mts';
-import { RoundDelta, isLoopback } from './models.mts';
-import type { Backend, ModelRequest, Models, RoundResult, ToolSpec, Usage } from './models.mts';
+import { MAX_PROMPT_BYTES, RoundDelta, isLoopback } from './models.mts';
+import type { Backend, InfillRequest, ModelRequest, Models, RoundResult, ToolSpec, Usage } from './models.mts';
 import { Aborted, jsonToScheme } from './threads.mts';
 import type { SchemeGen, Thread } from './threads.mts';
 import type { Client } from './session.mts';
@@ -22,13 +24,15 @@ type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
 type DestinationMarker = { buffer: EdBuffer | null; pos: number | null; release(): void };
 type Snapshot = { buffer: EdBuffer; start: number; end: number; revision: number; text: string; file: string | null;
   canonical: string | null; identity: { dev: bigint; ino: bigint } | null };
-type Destination = { kind: 'value' } | { kind: 'chat'; buffer: EdBuffer } | { kind: 'session-chat'; view: ChatView } | { kind: 'region'; snapshot: Snapshot };
+type Destination = { kind: 'value' } | { kind: 'chat'; buffer: EdBuffer } | { kind: 'session-chat'; view: ChatView }
+  | { kind: 'region'; snapshot: Snapshot } | { kind: 'ghost'; ghost: InlineGhost };
 type ChatView = ReturnType<ReturnType<typeof installAiChat>['viewFor']>;
-type Event = { kind: 'start' } | { kind: 'text'; delta: string } | { kind: 'tool-call'; id: string; name: string; args: JsonObject }
+type Item = { kind: 'item'; id: string; text: string; final: boolean };
+type Event = { kind: 'start' } | { kind: 'text'; delta: string } | Item | { kind: 'tool-call'; id: string; name: string; args: JsonObject }
   | { kind: 'usage'; usage: Usage } | { kind: 'stop'; reason: RoundResult['reason'] | 'cancelled' | 'error'; toolBlocks?: RoundResult['toolBlocks']; condition?: SchemeValue };
 type Stop = Extract<Event, { kind: 'stop' }>;
 type Ticket = PromiseWithResolvers<void>;
-type JobState = { token: object; client: Client | null; ctx: EdJobContext; stream: Stream | null; session: unknown;
+type JobState = { token: object; client: Client | null; job: EdJob<SchemeValue>; ctx: EdJobContext; stream: Stream | null; session: unknown;
   round: Stream | null; reviewed: boolean; author: string | false };
 type IssuedCall = { stream: Stream; id: string; name: string; args: JsonObject; spent: boolean };
 type Approval = { decision: PromiseWithResolvers<boolean>; reviewer: Thread | null };
@@ -40,16 +44,20 @@ class Stream {
   readonly backend: Backend;
   readonly model: string | false;
   readonly scope: SchemeValue;
-  readonly versions: ReadonlyMap<string, object>;
+  readonly versions: ReadonlyMap<string, object> | null;
+  readonly itemId: string;
   producer: Gen<RoundResult> | null;
   started = false;
   reading = false;
   tail: Event[] = [];
+  itemText = '';
+  beforeSend?: () => void;
   tailAt = 0;
   constructor(id: number, state: JobState, backend: Backend, model: string | false, scope: SchemeValue,
-    versions: ReadonlyMap<string, object>, producer: Gen<RoundResult>) {
+    versions: ReadonlyMap<string, object> | null, producer: Gen<RoundResult>) {
     this.id = id; this.state = state; this.backend = backend; this.model = model;
     this.scope = scope; this.versions = versions; this.producer = producer;
+    this.itemId = backend.adapter === 'llama-infill' ? String(id) : '';
   }
   __print() { return `#<ai-stream ${this.id}>`; }
   close() {
@@ -96,7 +104,7 @@ export function installAi(server: Server, models: Models) {
   const blocking = (name: string, args: string, doc: string, gen: (argv: SchemeValue[]) => SchemeGen) => D(name, args, doc, () => { throw error(`${name}: cannot wait here`); }, gen);
   const context = installAiContext(server, D);
   const sessions = installAiSessions(server, D);
-  const chat = installAiChat(server, sessions, () => [...models.backends.keys()], context.checkSourceFile);
+  const chat = installAiChat(server, sessions, () => Array.from(models.chatBackends(), b => b.name), context.checkSourceFile);
   const checkTarget = (snap: Snapshot) => {
     if (!alive(snap.buffer) || snap.buffer.ver !== snap.revision) throw error('AI rewrite discarded: the buffer changed or was closed');
     Ed.checkRO(snap.buffer);
@@ -134,7 +142,7 @@ export function installAi(server: Server, models: Models) {
       bound.spent = true;
       const stream = bound.stream;
       return {
-        id: bound.id, name: bound.name, args: bound.args, scope: stream.scope, version: stream.versions.get(bound.name) ?? null,
+        id: bound.id, name: bound.name, args: bound.args, scope: stream.scope, version: stream.versions?.get(bound.name) ?? null,
         check() {
           toolJob(session, cancel);
           if (state.round !== stream || state.stream) throw error('Tool call’s approved round changed');
@@ -249,7 +257,7 @@ export function installAi(server: Server, models: Models) {
           }
           ctx.throwIfCancelled();
           ctx.progress({ message: 'Running' });
-          const state: JobState = { token: cancelToken(), ctx, client, stream: null, session: key,
+          const state: JobState = { token: cancelToken(), job, ctx, client, stream: null, session: key,
             round: null, reviewed: false, author: parent?.client?.device ?? false };
           const thread = threads.spawn(function* (t) {
             current.set(t, state);
@@ -290,7 +298,11 @@ export function installAi(server: Server, models: Models) {
           const { text } = step.value;
           stream.state.ctx.write(text); stream.state.ctx.progress({ message: 'Writing' });
           yield* notifyChunk(stream, text);
-          stream.state.ctx.throwIfCancelled();
+          checkJob(stream.state);
+          if (stream.backend.adapter === 'llama-infill') {
+            stream.itemText += text;
+            return itemEvent(stream, false);
+          }
           return { kind: 'text', delta: text };
         }
         let value;
@@ -300,13 +312,14 @@ export function installAi(server: Server, models: Models) {
       }
       stream.producer = null;
       const { calls, reason, usage, toolBlocks } = step.value;
+      if (stream.backend.adapter === 'llama-infill') stream.tail.push(itemEvent(stream, true));
       for (const call of calls) stream.tail.push({ kind: 'tool-call', id: call.callId, name: call.name, args: call.input });
       if (usage) stream.tail.push({ kind: 'usage', usage });
       stream.tail.push({ kind: 'stop', reason, toolBlocks });
-      stream.state.round = stream;
+      if (stream.backend.adapter !== 'llama-infill') stream.state.round = stream;
       return stream.tail[stream.tailAt++];
     } catch (e) {
-      if (stream.state.ctx.cancelled || e instanceof S.Unwind || e instanceof S.Interrupt) throw e;
+      if (stream.state.ctx.cancelled || e instanceof Aborted || e instanceof S.Unwind || e instanceof S.Interrupt) throw e;
       producer.return(undefined!);
       stream.producer = null;
       stream.state.stream = null;
@@ -315,11 +328,16 @@ export function installAi(server: Server, models: Models) {
     } finally { stream.reading = false; }
   }
 
+  function itemEvent(stream: Stream, final: boolean): Item {
+    return { kind: 'item', id: stream.itemId, text: stream.itemText, final };
+  }
+
   function eventValue(stream: Stream, event: Event) {
     const fields: [string, SchemeValue][] = [['kind', intern(event.kind)], ['request-id', stream.id]];
     switch (event.kind) {
       case 'start': fields.push(['backend', stream.backend.name], ['model', stream.model]); break;
       case 'text': fields.push(['delta', event.delta]); break;
+      case 'item': fields.push(['id', event.id], ['text', event.text], ['final', event.final]); break;
       case 'tool-call': fields.push(['id', event.id], ['name', event.name], ['arguments', toolJsonScheme(S, event.args, true)]); break;
       case 'usage': fields.push(['usage', jsonToScheme(S, event.usage)]); break;
       case 'stop': fields.push(['reason', intern(event.reason)], ['condition', event.condition ?? false]); break;
@@ -327,6 +345,30 @@ export function installAi(server: Server, models: Models) {
     const value = alist(fields);
     if (event.kind === 'tool-call') issued.set(value, { stream, id: event.id, name: event.name, args: event.args, spent: false });
     return value;
+  }
+
+  const disclosure = (state: JobState) => (recipient: string, files: string[]) => approval(state, 'ai-disclosure',
+    `Recipient: ${JSON.stringify(recipient)}\n\nFile sources:\n${files.map(p => `- ${JSON.stringify(p)}`).join('\n')}\n`);
+
+  function* transport(state: JobState, scope: SchemeValue, id: number, messageCount: number, toolCount: number,
+    sourceIds: string[], run: (beginReceive: () => Gen<void>) => Gen<RoundResult>): Gen<RoundResult> {
+    const envelope = { requestId: id, messageCount, toolCount, sourceIds }, check = () => checkJob(state);
+    yield* context.transportBefore(scope, 'send', envelope, check);
+    let received = false;
+    let result: RoundResult;
+    try {
+      result = yield* run(function* () {
+        received = true;
+        yield* context.transportAfter(scope, 'send', envelope, 'sent', check);
+        yield* context.transportBefore(scope, 'receive', envelope, check);
+      });
+    } catch (e) {
+      if (!state.ctx.cancelled && !(e instanceof Aborted) && !(e instanceof S.Unwind) && !(e instanceof S.Interrupt))
+        yield* context.transportAfter(scope, received ? 'receive' : 'send', envelope, 'error', check);
+      throw e;
+    }
+    yield* context.transportAfter(scope, 'receive', envelope, result.reason, check);
+    return result;
   }
 
   function request(messages: SchemeValue, specs: SchemeValue, backend: SchemeValue, options: SchemeValue, token: SchemeValue) {
@@ -389,31 +431,46 @@ export function installAi(server: Server, models: Models) {
     const input = context.capture(messages);
     const check = () => checkJob(state);
     const producer = function* (): Gen<RoundResult> {
-      const prepared = yield* context.prepare(input, fields.get('transforms') ?? S.NIL, scope, b, snapshotSource, check,
-        (recipient, files) => approval(state, 'ai-disclosure',
-          `Recipient: ${JSON.stringify(recipient)}\n\nFile sources:\n${files.map(p => `- ${JSON.stringify(p)}`).join('\n')}\n`));
+      const prepared = yield* context.prepare(input, fields.get('transforms') ?? S.NIL, scope, b, snapshotSource, check, disclosure(state));
       req.messages = prepared.messages;
-      const envelope = { requestId: id, messageCount: req.messages.length, toolCount: specsForRound.length, sourceIds: prepared.sourceIds };
-      yield* context.transportBefore(scope, 'send', envelope, check);
-      let received = false;
-      let result: RoundResult;
-      try {
-        result = yield* models.singleRoundG(b, req, () => { check(); prepared.recheck(); }, function* () {
-          received = true;
-          yield* context.transportAfter(scope, 'send', envelope, 'sent', check);
-          yield* context.transportBefore(scope, 'receive', envelope, check);
-        });
-      } catch (e) {
-        if (!state.ctx.cancelled && !(e instanceof S.Unwind) && !(e instanceof S.Interrupt)) {
-          if (!received) yield* context.transportAfter(scope, 'send', envelope, 'error', check);
-          else yield* context.transportAfter(scope, 'receive', envelope, 'error', check);
-        }
-        throw e;
-      }
-      yield* context.transportAfter(scope, 'receive', envelope, result.reason, check);
-      return result;
+      return yield* transport(state, scope, id, req.messages.length, specsForRound.length, prepared.sourceIds,
+        beginReceive => models.singleRoundG(b, req, prepared.recheck, beginReceive));
     };
     const stream = new Stream(id, state, b, model ?? false, scope, versions, producer());
+    state.round = null;
+    state.stream = stream;
+    state.ctx.progress({ message: 'Thinking' });
+    return stream;
+  }
+
+  function complete(prefix: SchemeValue, suffix: SchemeValue, messages: SchemeValue, backend: SchemeValue,
+    options: SchemeValue, token: SchemeValue): Stream {
+    const state = jobState('ai-complete');
+    if (token !== state.token || state.stream) throw error('ai-complete: use this job’s cancel value and finish its current round first');
+    const b = models.infillBackend(backend), fields = readFields(options, 'ai-complete options');
+    if (fields.has('instruction') && fields.get('instruction') !== false)
+      throw error('ai-complete: llama-infill does not accept instructions');
+    const source = fields.get('source') ?? false;
+    if (source !== false && !snapshots.has(source)) throw error('ai-complete: source must be an ai-region snapshot or #f');
+    const p = S.str(prefix, 'ai-complete'), s = S.str(suffix, 'ai-complete');
+    if (Buffer.byteLength(p) + Buffer.byteLength(s) > MAX_PROMPT_BYTES) throw error('ai-complete: exceeded prompt byte budget');
+    const choice = fields.get('tier'), selected = fields.get('model');
+    const { model, tier } = models.resolve(b, choice instanceof S.Sym ? choice.name : choice, selected instanceof S.Sym ? selected.name : selected);
+    const req: InfillRequest = { model, tier, prefix: p, suffix: s, context: [], caller: 'ai-complete' };
+    const tokens = fields.get('max-tokens'), temperature = fields.get('temperature');
+    if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0) req.maxTokens = tokens;
+    if (typeof temperature === 'number' && Number.isFinite(temperature)) req.temperature = temperature;
+    const session = fields.get('session') ?? state.session;
+    if (sessions.isSession(session) && session !== state.session) throw error('ai-complete: run this session on its own ai-start queue');
+    const scope = context.scope(b, fields.get('project') ?? false, session), id = ++requestId;
+    const input = context.capture(messages, 'ai-complete'), check = () => checkJob(state);
+    const producer = function* (): Gen<RoundResult> {
+      const prepared = yield* context.prepare(input, fields.get('transforms') ?? S.NIL, scope, b, snapshotSource, check, disclosure(state), source);
+      req.context = prepared.messages;
+      return yield* transport(state, scope, id, req.context.length, 0, prepared.sourceIds,
+        beginReceive => models.infillG(b, req, () => { stream.beforeSend?.(); prepared.recheck(); }, beginReceive));
+    };
+    const stream = new Stream(id, state, b, model ?? false, scope, null, producer());
     state.round = null;
     state.stream = stream;
     state.ctx.progress({ message: 'Thinking' });
@@ -491,9 +548,13 @@ export function installAi(server: Server, models: Models) {
 
   function* collect(stream: Stream, dest: Destination): Gen<SchemeValue> {
     if (stream.started) throw error('ai-collect needs a stream that has not been read');
+    if (stream.backend.adapter === 'llama-infill' ? dest.kind !== 'value' && dest.kind !== 'ghost' : dest.kind === 'ghost')
+      throw error('ai-collect: completions need a value or ghost destination; chat rounds cannot write ghosts');
     if (dest.kind === 'region') checkTarget(dest.snapshot);
+    if (dest.kind === 'ghost') stream.beforeSend = inline.bindGhost(dest.ghost, stream.state.job);
     const fragments: string[] = [], calls: SchemeValue[] = [];
     let usage: SchemeValue = false, stop: Stop | undefined, applied = false;
+    let item: Item | undefined, keepGhost = false;
     const state = stream.state, legacyChat = dest.kind === 'chat' ? dest.buffer : null;
     let marker: DestinationMarker | null = null;
     const sessionView = dest.kind === 'session-chat' ? dest.view : null;
@@ -522,18 +583,24 @@ export function installAi(server: Server, models: Models) {
             pendingText?.write(event.delta);
             break;
           }
+          case 'item':
+            item = event;
+            if (dest.kind === 'ghost') inline.showGhost(dest.ghost, event);
+            break;
           case 'tool-call': calls.push(eventValue(stream, event)); break;
           case 'usage': usage = jsonToScheme(S, event.usage); break;
           case 'stop': stop = event; break;
         }
       }
       if (!stop) throw error('AI stream ended without a stop');
-      const text = fragments.join('');
+      const text = item?.text ?? fragments.join('');
+      keepGhost = item?.final === true && text.length > 0 && (stop.reason === 'done' || stop.reason === 'length');
       if (dest.kind === 'region' && stop.reason === 'done' && text.length) applied = yield* review(state, dest.snapshot, text);
       const reply = alist([['text', text], ['calls', S.listOf(stop.reason === 'tools' ? calls : [])], ['usage', usage],
         ['reason', intern(stop.reason)], ['condition', stop.condition ?? false], ['applied', applied]]);
       return stop.toolBlocks ? sessions.annotateToolReply(reply, stop.toolBlocks) : reply;
     } finally {
+      if (dest.kind === 'ghost' && !keepGhost) inline.clearGhost(dest.ghost);
       pendingText?.close();
       if (legacyChat) { marker?.release(); chatWriters.delete(legacyChat); }
       if (state.stream === stream) { stream.close(); state.stream = null; }
@@ -565,6 +632,9 @@ export function installAi(server: Server, models: Models) {
     return yield new S.Block(job.promise, 'an editor job');
   };
   D('ai-request', 'messages tool-specs backend options cancel', 'Make a pull stream for one model round. Read it with ai-next in the same ai-start job.', ([msg, specs, b, opts, token]) => request(msg, specs, b, opts, token));
+  D('ai-complete', 'prefix suffix context backend options cancel',
+    'Make a pull stream of insertion items from a registered llama-infill backend. Read it with ai-next in the same ai-start job.',
+    ([prefix, suffix, messages, b, opts, token]) => complete(prefix, suffix, messages, b, opts, token));
   blocking('ai-next', 'stream', 'Read the next event alist, or #f after the stop event.', function* ([value]) {
     if (!(value instanceof Stream)) throw error('ai-next: expected an AI stream');
     const event = yield* next(value);
@@ -575,8 +645,8 @@ export function installAi(server: Server, models: Models) {
     if (!(stream instanceof Stream) || !d) throw error('ai-collect: expected a stream and a destination');
     return yield* collect(stream, d);
   });
-  D('ai-region', 'buffer start end', 'Snapshot a live BUFFER at one-based offsets [START, END).', ([buf, from, to]) => {
-    const buffer = Ed.toBuffer(buf), start = S.num(from, 'ai-region') - 1, end = S.num(to, 'ai-region') - 1;
+  function region(buffer: EdBuffer, from: number, to: number): SchemeValue {
+    const start = from - 1, end = to - 1;
     if (!alive(buffer) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > buffer.rope.length) throw error('ai-region: invalid live buffer range');
     const file: string | null = buffer.file || null, canonical = context.checkSourceFile(file);
     const identity = canonical ? fs.statSync(canonical, { bigint: true }) : null;
@@ -584,8 +654,20 @@ export function installAi(server: Server, models: Models) {
     const snapshot = alist([['text', text], ['buffer', buffer], ['start', from], ['end', to], ['revision', revision], ['source', file || buffer.name]]);
     snapshots.set(snapshot, { buffer, start, end, revision, text, file, canonical, identity });
     return snapshot;
+  }
+  D('ai-region', 'buffer start end', 'Snapshot a live BUFFER at one-based offsets [START, END).', ([buf, from, to]) =>
+    region(Ed.toBuffer(buf), S.num(from, 'ai-region'), S.num(to, 'ai-region')));
+  const inline = installAiInline(server, { D, start, complete, region,
+    *collect(stream, ghost) {
+      if (!(stream instanceof Stream)) throw error('Inline completion needs a stream');
+      const reply = yield* collect(stream, { kind: 'ghost', ghost });
+      const fields = readFields(reply, 'Inline completion');
+      const reason = fields.get('reason');
+      if (reason !== intern('done') && reason !== intern('length')) throw fields.get('condition') || error('Inline completion did not finish');
+      return reply;
+    },
   });
-  D('ai-destination', 'kind target', 'Make a value (#f), chat ((session . buffer) or legacy buffer), or region (ai-region snapshot) destination.', ([kind, target]) => {
+  D('ai-destination', 'kind target', 'Make a value (#f), chat ((session . buffer) or legacy buffer), region (ai-region snapshot), or ghost (frame point snapshot) destination.', ([kind, target]) => {
     const handle = Object.freeze({ __print: () => '#<ai-destination>' });
     if (kind === intern('value') && target === false) destinations.set(handle, { kind: 'value' });
     else if (kind === intern('chat') && target instanceof S.Pair && sessions.isSession(target.car)) {
@@ -593,7 +675,8 @@ export function installAi(server: Server, models: Models) {
     }
     else if (kind === intern('chat')) destinations.set(handle, { kind: 'chat', buffer: Ed.toBuffer(target) });
     else if (kind === intern('region') && snapshots.has(target)) destinations.set(handle, { kind: 'region', snapshot: snapshots.get(target)! });
-    else throw error('ai-destination: expected value, chat or region with its corresponding target');
+    else if (kind === intern('ghost')) destinations.set(handle, { kind: 'ghost', ghost: inline.makeGhost(target) });
+    else throw error('ai-destination: expected value, chat, region or ghost with its corresponding target');
     return handle;
   });
   D('ai-chat-view', 'session', 'Return the shared, read-only chat buffer for SESSION.', ([session]) => chat.viewFor(session).buffer!.ed);

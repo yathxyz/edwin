@@ -37,7 +37,7 @@ type DispFaceSpec = { fg?: string | string[]; bg?: string | string[]; a?: number
 type DispGlyph = EdGlyph & { kd?: string; kc?: string };
 /* The minibuffer's glyphs: a line break between its lines has no cur. */
 type DispEchoGlyph = Omit<EdGlyph, 'cur'> & { cur?: boolean };
-/* A text row of a window as drawn: the buffer position of each cell (-1: none), the end of its text. */
+/* A text row: each cell's buffer position (-1: none, -p-2: preview at p) and the end of its text. */
 interface DispRow { y: number; pos: Int32Array; end: number; endX: number }
 /* A window's rectangle and the buffer/view state its cell-to-position map was drawn from. */
 interface DispRect {
@@ -115,6 +115,7 @@ const FACES: Record<string, DispFaceSpec> = {
   avy: { bg: 'avy-bg', fg: 'avy-fg', w: 700, p: 4 },
   ln: { fg: 'gutter' }, 'ln.cl': { fg: 'fg', w: 500, bg: 'hl', p: 2 }, rule: { fg: 'rule' },
   'inline-image-note': { fg: 'dim' },
+  'inline-ghost': { fg: 'dim' },
   modeline: { fg: 'ml-fg', bg: 'ml-bg', p: 0 }, 'modeline.inactive': { fg: 'ml-dim', bg: 'ml-inactive', p: 0.5 },
   'ml-tag': { fg: 's-fg', bg: 's-normal', w: 600 },
   'ml-tag.insert': { bg: 's-insert', p: 2 }, 'ml-tag.visual': { bg: 's-visual', p: 2 }, 'ml-tag.replace': { bg: 's-replace', p: 2 },
@@ -334,8 +335,9 @@ function glyphsOf(line: EdRenderedLine) {
   glyphCache.set(line.runs!, out);
   return out;
 }
-function glyphsOf1(line: EdRenderedLine) {
-  const text = line.text!, out: DispGlyph[] = [];
+function glyphsOf1(line: EdRenderedLine, preview?: { text: string; lines: DispGlyph[][] }) {
+  const text = line.text!;
+  let out: DispGlyph[] = [];
   let col = 0, pos = 0;
   const push = (t: string, w: number, p: number, k: string, cur: boolean) => { out.push({ t, w, p, k, cur }); col += w; };
   for (const r of line.runs!) {
@@ -343,6 +345,27 @@ function glyphsOf1(line: EdRenderedLine) {
     const isPoint = isCur || r.k === 'secondary';
     const k = isCur ? r.cls.split(' ').filter(c => c && !CURSOR_CLS.has(c)).join(' ') : r.cls;
     if (r.k === 'eol' || r.k === 'ell' || r.k === 'virtual') { for (const ch of r.t!) push(ch, charWidth(ch.codePointAt(0)!), r.s, k, false); continue; }
+    if (isCur && preview) {
+      let cur = true;
+      for (const ch of preview.text) {
+        const cp = ch.codePointAt(0)!;
+        if (cp === 10) {
+          if (cur) push(' ', 1, r.s, 'inline-ghost', true);
+          preview.lines.push(out); out = []; col = 0; cur = false;
+          continue;
+        }
+        let t = ch, w = charWidth(cp);
+        if (cp === 9) { w = 8 - (col % 8); t = ' '.repeat(w); }
+        else if (cp < 0x20 || cp === 0x7f) { t = '^' + String.fromCharCode(cp ^ 0x40); w = 2; }
+        if (!w) {
+          const previous = out[out.length - 1];
+          if (previous?.k === 'inline-ghost') { previous.t += t; continue; }
+          t = '◌' + t; w = 1;
+        }
+        push(t, w, r.s, 'inline-ghost', cur); cur = false;
+      }
+      if (r.e === r.s) continue; // the preview already supplies the cursor's end-of-line glyph
+    }
     if (isPoint && r.e === r.s) { push(' ', 1, r.s, k, isCur); continue; }
     if (r.k === 'avy') { let p = r.s; for (const ch of r.t!) { push(ch, charWidth(ch.codePointAt(0)!), p, k, false); p += ch.length; } pos = Math.max(pos, r.e); continue; }
     const sp = special(k);
@@ -354,7 +377,7 @@ function glyphsOf1(line: EdRenderedLine) {
       else { t = String.fromCodePoint(cp); w = charWidth(cp); }
       if (sp && !isCur) { if (sp.hide && !isPoint) { t = ''; w = 0; } else if (sp.glyph) { t = sp.glyph; w = charWidth(sp.glyph.codePointAt(0)!); } }
       if (w === 0 && t && out.length && !isCur) out[out.length - 1].t += t;
-      else push(t || '', w, i, k, isCur);
+      else push(t || '', w, i, k, isCur && !preview);
       i += n; pos = i;
     }
   }
@@ -379,6 +402,15 @@ function wrap<G extends EdGlyph>(g: G[], cols: number, nowrap?: boolean) {
   }
   rows.push(row);
   return rows;
+}
+
+/* Rebuild only the point line, bypassing the glyph cache. Hard preview breaks make additional
+   visual rows of that line; the real suffix and its tab stops continue on the last one. */
+function previewRows(line: EdRenderedLine, text: string, cols: number, nowrap: boolean): DispGlyph[][] {
+  const lines: DispGlyph[][] = [];
+  const tail = glyphsOf1(line, { text, lines });
+  lines.push(tail);
+  return nowrap ? lines : lines.flatMap(gl => wrap(gl, cols));
 }
 
 /* ---------- laying out a frame ---------- */
@@ -481,6 +513,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   let x0 = r.x + gw, cols = r.w - gw;
   if (centered) { const cap = Math.max(1, Math.floor(Number(host.page.getVar('center-cols')) || 100)); if (cols > cap) { x0 += Math.floor((cols - cap) / 2); cols = cap; } }
   const ptLine = Ed.vLineNo(b, pt), diff = globalThis.EdSideDiff?.viewport(w, textRows);
+  const ghost = st.active && !diff && !b.fileFormat?.binary && globalThis.EdInline?.ghost(w);
   // Images consume variable-height rows; comparisons show the source instead.
   const hasImages = !diff && gui && Ed.inlineImages.active(f, b);
   const ptStart = hasImages ? Ed.bol(b.rope, pt) : -1;
@@ -510,7 +543,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
     laid = lines.map(l => {
       const gl = glyphsOf(l), previews = hasImages ? Ed.inlineImages.at(f, b, l.o) : undefined;
       const replace = previews && l.o !== ptStart && previews.some(im => im.replace) && !l.runs?.some(run => run.k === 'secondary');
-      const rows = replace ? [] : wrap(gl, cols, nowrap);
+      const rows = replace ? [] : ghost && l.cl && gl.some(glyph => glyph.cur) ? previewRows(l, ghost, cols, nowrap) : wrap(gl, cols, nowrap);
       let height = rows.length;
       let pics: DispImage[] | undefined;
       if (previews?.length) {
@@ -543,35 +576,39 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
      view: the rows above it are skipped. */
   let skip = textRows > 0 && curRow >= textRows ? curRow - textRows + 1 : 0;
   r.start = w.start; r.horizontal = w._hs;
-  const keys: EdDisplayScroll['keys'] | null = gui ? [] : null;
+  // Preview rows do not have stable scroll keys across updates.
+  const keys: EdDisplayScroll['keys'] | null = gui && !ghost ? [] : null;
   if (keys && !diff) r.scroll = { bufferId: String(b.id), version: r.version, folds: r.folds ?? 0, textX: x0, textW: cols, horizontal: hs, keys };
   const imageHit = hasImages ? new Int32Array(r.w).fill(-1) : null;
   let y = r.y, shownLines = 0, cursor: { x: number; y: number } | null = null;
   for (const x of laid) {
     if (y >= r.y + textRows) break;
     const l = x.line, cl = l.cl && selected, pl = l.pulse ? ' pulse' : '';
+    const preview = ghost && l.cl;
     const rowBase = (x.tone ? 'default ' + x.tone : cl ? 'default cl' : 'default') + pl;
     if (!x.gap) shownLines++;
-    x.rows.forEach((rw, i) => {
-      if (skip > 0) { skip--; return; }
-      if (y >= r.y + textRows) return;
+    for (let i = 0; i < x.rows.length && y < r.y + textRows; i++) {
+      if (skip > 0) { skip--; continue; }
+      const rw = x.rows[i];
       keys?.push([l.o, i]);
       g.fill(r.x, y, r.w, 'default');
       if (gw && i === 0 && l.n !== null && l.n !== undefined) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), cl ? 'default ln cl' : 'default ln', r.x + gw);
       g.fill(x0, y, Math.min(cols, r.x + r.w - x0), rowBase);
       if (x.message || x.gap && x.tone === 'diff-gap') g.text(x0, y, x.message ?? '·', rowBase, x0 + cols);
       const pos = new Int32Array(r.w).fill(-1);
-      let cx = -hs, lastP = l.o;
+      let cx = -hs, lastP = preview ? pt : l.o;
       for (const gl of rw) {
         const sx = x0 + cx;
+        const p = l.o + gl.p;
         if (gl.w && cx >= 0 && cx + gl.w <= cols) {
           /* Cache classes on the two plain row bases, not on diff tones or a transient pulse. */
           const k = !gl.k ? rowBase : x.tone || pl ? rowBase + ' ' + gl.k : cl ? gl.kc || (gl.kc = 'default cl ' + gl.k) : gl.kd || (gl.kd = 'default ' + gl.k);
           g.put(sx, y, gl.t, gl.w, k, x0 + cols);
-          for (let j = 0; j < gl.w; j++) pos[sx - r.x + j] = l.o + gl.p;
-        } else if (gl.w && cx < cols && cx + gl.w > 0) g.put(sx, y, ' ', 1, rowBase, x0 + cols);
+          const hit = preview && gl.k === 'inline-ghost' ? -p - 2 : p;
+          for (let j = 0; j < gl.w; j++) pos[sx - r.x + j] = hit;
+        } else if (gl.w && cx < cols && cx + gl.w > 0) g.put(Math.max(x0, sx), y, ' ', 1, rowBase, x0 + cols);
         if (gl.cur && cx >= 0 && cx < cols) cursor = { x: sx, y };
-        lastP = l.o + gl.p;
+        lastP = p;
         cx += gl.w;
       }
       const last = i === x.rows.length - 1;
@@ -580,9 +617,11 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
         if (i < 0 && last && mark.pos === l.o + l.text!.length && cx >= 0 && cx < cols) i = x0 - r.x + cx;
         if (i >= 0) g.put(r.x + i, y, mark.glyph, 1, rowBase + ' job-mark', x0 + cols);
       }
-      r.map.push({ y, pos, end: last ? l.o + l.text!.length : lastP, endX: Math.max(0, Math.min(r.w - 1, x0 - r.x + cx)) });
+      const endX = !last && preview && (!rw.length || rw[rw.length - 1].k === 'inline-ghost')
+        ? -1 : Math.max(0, Math.min(r.w - 1, x0 - r.x + cx));
+      r.map.push({ y, pos, end: last ? l.o + l.text!.length : lastP, endX });
       y++;
-    });
+    }
     if (x.images) {
       // Distinct from the wrapped text indices; stable when a replacement reveals its source line.
       let i = 0;
@@ -885,9 +924,10 @@ function posAt(f: EdFrame, x: number, y: number): EdDisplayHit {
     const row = r.map.find(m => m.y === y);
     if (!row) return { area: 'text', window: w, pos: r.b.rope.length };
     const i = x - r.x, p = row.pos[i];
-    if (p >= 0) return { area: 'text', window: w, pos: p };
-    const before = i > 0 && row.pos.slice(0, i).some(q => q >= 0);
-    return { area: 'text', window: w, pos: before ? row.end : Math.max(0, row.pos.find(q => q >= 0) ?? row.end) };
+    if (p !== -1) return { area: 'text', window: w, pos: p < -1 ? -p - 2 : p };
+    const before = i > 0 && row.pos.slice(0, i).some(q => q !== -1);
+    const first = before ? row.end : row.pos.find(q => q !== -1) ?? row.end;
+    return { area: 'text', window: w, pos: first < -1 ? -first - 2 : first };
   }
   return { area: 'divider' };
 }

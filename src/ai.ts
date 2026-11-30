@@ -1164,8 +1164,9 @@ CMD('gptel-set-preset', async () => [await Ed.readMini('Preset: ', '', () => Obj
   presetNamed(str(n)); L.set('gptel-preset', n); Ed.message(`gptel preset: ${n}`); return false;
 });
 const describeBackend = (n: string) => { const b = backends.get(n); return b ? `${b.adapter}${b.models.length ? '  ' + b.models.slice(0, 3).join(', ') + (b.models.length > 3 ? ', ...' : '') : ''}` : ''; };
-CMD('gptel-backend-select', async () => [await Ed.readMini('Backend: ', '', () => [...backends.keys()], { require: true, kind: 'gptel-backend', annotate: describeBackend })], 'NAME', 'Use backend NAME for gptel requests.', ([n]: SchemeValue[]) => {
+CMD('gptel-backend-select', async () => [await Ed.readMini('Backend: ', '', () => arr(L.call('gptel-backends', [])).map(String), { require: true, kind: 'gptel-backend', annotate: describeBackend })], 'NAME', 'Use backend NAME for gptel requests.', ([n]: SchemeValue[]) => {
   const b = backendRef(n, 'gptel-backend-select');
+  if (b.adapter === 'llama-infill') return signal('user-error', 'Use an inline completion controller for llama-infill');
   L.set('gptel-backend', b.name); L.set('gptel-model', false);
   const transport = pageAdapters.get(b);
   if (transport) void Promise.resolve(transport.available()).then(ok => Ed.message(ok === true ? `gptel backend: ${n}` : `gptel backend: ${n} (${ok})`)).then(Ed.scheduleRender);

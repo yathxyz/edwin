@@ -33,8 +33,8 @@
   (when (string-null? (string-trim text)) (user-error "Enter an AI message first"))
   (let ((dest (ai-destination 'chat (cons session (ai-chat-view session)))))
     (ai-start "AI agent" (lambda (cancel)
-      (let ((r (ai-run-turn session (ai-message 'user text) tools backend options resolver dest cancel)))
-        (let ((c (assq-ref r 'condition))) (if c (user-error (condition/report-string c)) r)))) session)))
+                           (let ((r (ai-run-turn session (ai-message 'user text) tools backend options resolver dest cancel)))
+                             (let ((c (assq-ref r 'condition))) (if c (user-error (condition/report-string c)) r)))) session)))
 
 (define (ai-agent--submit text)
   (let* ((buffer (current-buffer))
@@ -48,9 +48,9 @@
                    (list (cons 'resources buffers))
                    (if (string-null? system) '()
                        (list (cons 'transforms (list (lambda (messages scope)
-                          (cons (ai-message 'system system 'preset-instruction) messages)))))))))
+                                                       (cons (ai-message 'system system 'preset-instruction) messages)))))))))
     (ai-agent-submit session text (assq-ref preset 'tools) (assq-ref preset 'backend) options
-      (lambda (tool args scope) '(allow)))
+                     (lambda (tool args scope) '(allow)))
     (message "AI agent: M-x ai-chat-open shows the transcript; M-x list-jobs shows progress")
     #f))
 

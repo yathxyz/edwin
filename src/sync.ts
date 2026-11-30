@@ -42,18 +42,21 @@ type SyncAskMsg = { t: 'ask'; rid: string; kind: string; prompt: string; init?: 
 type SyncSchemeOutputMsg = { t: 'scheme-output'; rid: string; text: string };
 type SyncSchemeStopMsg = { t: 'scheme-stop'; rid: string; loc: EdSchemeLocation | null; buf: string; stopped: boolean };
 type SyncSchemeSourceMsg = { t: 'scheme-source'; loc: EdSchemeLocation };
+type SyncInlineMsg = { t: 'ai.inline'; phase: 'open'; ticket: string; buf: string; point: number; ver: number; rid: string | null }
+  | { t: 'ai.inline'; phase: 'item'; ticket: string; id: string; text: string; final: boolean }
+  | { t: 'ai.inline'; phase: 'clear'; ticket: string };
 /* A task changed in brain (edwind's brain-tasks-follow; brain.ts asks for it and listens). */
 type SyncTasksMsg = { t: 'tasks' };
 type SyncServerMsg = SyncWelcomeMsg | SyncBootstrapInitMsg | SyncBootstrapReadyMsg | SyncPingMsg | SyncErrorMsg | SyncResultMsg | SyncOpenedMsg | SyncSnapMsg | SyncChunkMsg | SyncMetaMsg | SyncMovedMsg
   | SyncKilledMsg | SyncAckMsg | SyncEditsMsg | SyncSelMsg | SyncEchoMsg | SyncDisplayMsg | SyncImageMsg | SyncVarMsg | SyncAskMsg | SyncTasksMsg
-  | SyncSchemeOutputMsg | SyncSchemeStopMsg | SyncSchemeSourceMsg
+  | SyncSchemeOutputMsg | SyncSchemeStopMsg | SyncSchemeSourceMsg | SyncInlineMsg
   | { t: 'editor-jobs'; rows: EdJobWire[]; retired?: EdJobWire[] };
 /* a message to edwind */
 type SyncOut = { t: string; [k: string]: unknown };
 /* the answer to a call, save or revert: the result frame without t and rid */
 type SyncReply = { value?: unknown; error?: SyncCondition; msg?: string; out?: string };
 type SyncLiveEval = { rid: string; evaluation: { source?: EdSchemeLocation; step?: boolean; repl?: true }; output?: (text: string) => void };
-type SyncCall = { resolve: (r: SyncReply) => void; frame: EdFrame | null; at: number; rid: string; live?: SyncLiveEval };
+type SyncCall = { resolve: (r: SyncReply) => void; frame: EdFrame | null; at: number; rid: string; live?: SyncLiveEval; inlineEpoch?: number };
 /* an undo group (R6.15), a batch queued and in flight, and a sequenced batch of b.hist */
 type SyncUndo = { g: string | number; of?: string | number; ofCid?: string | null };
 type SyncBatch = { ops: EdOTOp[]; undo: SyncUndo };
@@ -246,6 +249,7 @@ function onClose(s: EdTransport) {
   if (sync.sock !== s) return;
   sync.sock = null; sync.sockOpen = false;
   setState('offline');
+  dropInline(false); clearInlineTimer();
   Ed.jobs.disconnectPeer(jobPeer);
   for (const c of sync.calls.values()) settleCall(c, { error: { condition: 'disconnected', report: 'the connection to edwind closed' } });
   for (const b of sync.buffers.values()) {
@@ -300,6 +304,7 @@ function dispatch(msg: SyncServerMsg) {
     case 'scheme-output': return sync.calls.get(msg.rid)?.live?.output?.(msg.text);
     case 'scheme-stop': return onSchemeStop(msg);
     case 'scheme-source': return void globalThis.EdSchemeDev?.visitDefinition(msg.loc).catch(e => Ed.message(Ed.errorText(e)));
+    case 'ai.inline': return onInline(msg);
     case 'ask': return onAsk(msg);
     case 'msg': Ed.message(String(msg.text)); Ed.scheduleRender(); return;
     case 'var': try { L.set(String(msg.name), fromJSON(msg.value)); } catch (e) { Ed.message(`var ${msg.name}: ${Ed.errorText(e)}`); } return;
@@ -510,7 +515,8 @@ function finishQueuedEdits(b: SyncBuffer, sent: boolean | 'timeout') {
 }
 function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) {
   const s = b.sync;
-  const u = undo || { g: groupFor(b) };
+  const u = undo || { g: inlineInsertion === b ? ++s.gCount : groupFor(b) };
+  if (inlineInsertion === b) s.g = undefined;
   if (!undo) recordShared(b, u.g);
   if (!b.inflight) { b.inflight = { seq: ++s.seq, base: b.sver, ops: ops.slice(), undo: u }; sendEdit(b); }
   else if (b.queue.length && b.queue[b.queue.length - 1].undo.g === u.g) b.queue[b.queue.length - 1].ops = b.queue[b.queue.length - 1].ops.concat(ops);
@@ -518,6 +524,7 @@ function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) 
   for (const f of E.frames) if (f.sel && f.sel.buffer === b) Ed.frameEvent('status', f, b);
 }
 H.applied = (b, ops, origin) => {
+  inlineEdited(b, ops, origin);
   if (!sync.started || !b.shared || sync.applying === b) return;
   if (origin !== 'local') return;
   const replica = b as SyncBuffer, u = replica.sync.pendingUndo;
@@ -612,6 +619,7 @@ function onAck(msg: SyncAckMsg) {
   if (!b.inflight) finishQueuedEdits(b, true);
   anchorsChanged(b);
   for (const fr of E.frames) if (fr.sel && fr.sel.buffer === b) Ed.frameEvent('status', fr, b);
+  driveInline();
   Ed.scheduleRender();
 }
 const HIST_MAX = 10000, HIST_UNITS = 16 * 1024 * 1024;
@@ -1083,7 +1091,7 @@ function call({ cmd, form, args, buf, ctx }: SyncCallOpts = {}, live?: SyncLiveE
   if (bid) m.buf = bid;
   return new Promise(resolve => {
     if (live) sync.liveRid = rid;
-    sync.calls.set(rid, { resolve, frame: E.frame, at: Date.now(), rid, live });
+    sync.calls.set(rid, { resolve, frame: E.frame, at: Date.now(), rid, live, inlineEpoch });
     if (!send(m)) onError({ t: 'error', rid, code: 'disconnected', msg: 'could not send to edwind' });
   });
 }
@@ -1434,8 +1442,168 @@ H.statusKey = () => (sync.started ? sync.state : '');
     const f = E.frame, fb = f && f.sel ? f.sel.buffer : E.current;
     if (fb && fb.shared) maybeSendSel(fb as SyncBuffer);
     if (f && fb) { const k = fb.pt + ':' + fb.id; if (f._lastPoint !== k) { f._lastPoint = k; Ed.frameEvent('point', f, fb); } }
+    afterInlineCommand(def, b, failed);
   };
 }
+
+/* Inline fills are separate from CAPF. The frame owns the only visible item and never moves it
+   across intervening revisions except for an exact matching insertion at its anchor. */
+type InlinePart = 'all' | 'line' | 'word';
+type InlinePending = { frame: EdFrame; window: EdWindow; buffer: SyncBuffer; ticket: string; point: number;
+  revision: number; offset: number; manual: boolean; sent: boolean; opened: boolean;
+  item?: { id: string; text: string; final: boolean }; accepting?: InlinePart; withdrawn?: boolean };
+let inline: InlinePending | null = null, inlineInsertion: SyncBuffer | null = null;
+let inlineEpoch = 0, inlineTicket = 0, lastInlineSend = -Infinity;
+let inlineTimer: ReturnType<typeof setTimeout> | undefined;
+const INLINE_DEBOUNCE = 350, INLINE_INTERVAL = 1000;
+L.defvar('ai-inline-automatic', false, 'Schedule an attached fill after typing. For local opt-in set this buffer-locally.');
+const inlinePlace = (p: InlinePending) => p.frame === E.frame && p.frame.sel === p.window && p.window.buffer === p.buffer
+  && sync.state === 'online' && p.buffer.shared && !p.buffer.readOnly && !p.buffer.fileFormat?.binary
+  && p.buffer.ver === p.revision && p.buffer.pt === p.point + p.offset;
+const inlineVisible = (p: InlinePending) => inlinePlace(p) && !E.mini && !E.corfu && !E.isearch
+  && !p.buffer.markActive && !p.buffer.visual && (globalThis.EdCursors?.count(p.window) ?? 1) === 1;
+globalThis.EdInline = { ghost(w) {
+  const p = inline;
+  return p && p.window === w && p.item && inlineVisible(p) ? p.item.text.slice(p.offset) : '';
+} };
+function clearInlineTimer() { if (inlineTimer !== undefined) { clearTimeout(inlineTimer); inlineTimer = undefined; } }
+function dropInline(notify = true) {
+  const p = inline;
+  if (!p) return;
+  inline = null;
+  if (notify && p.sent && sync.state === 'online') send({ t: 'ai-inline-cancel', ticket: p.ticket });
+  Ed.scheduleRender();
+}
+function newInline(frame: EdFrame, buffer: SyncBuffer, ticket: string, manual: boolean): InlinePending {
+  return { frame, window: frame.sel!, buffer, ticket, point: buffer.pt, revision: buffer.ver, offset: 0, manual, sent: false, opened: false };
+}
+function triggerInline(manual: boolean) {
+  const f = E.frame, b = f?.sel?.buffer as SyncBuffer | undefined;
+  if (!f || !b?.shared || !b.file || sync.state !== 'online') {
+    if (manual) signal('user-error', 'Inline completion needs a writable file buffer attached to edwind');
+    return;
+  }
+  clearInlineTimer();
+  dropInline();
+  const p = newInline(f, b, `f${++inlineTicket}`, manual);
+  if (!inlineVisible(p)) {
+    if (manual && !E.corfu) signal('user-error', 'Inline completion needs one point in a writable file buffer');
+    return;
+  }
+  inline = p; driveInline();
+}
+function driveInline() {
+  const p = inline;
+  if (!p) return;
+  if (!inlinePlace(p)) { dropInline(); return; }
+  if (p.buffer.inflight || p.buffer.queue.length || p.buffer.sync.opening) return;
+  if (p.accepting && p.item) { sendInlineAccept(p); return; }
+  if (p.sent) return;
+  if (!inlineVisible(p)) { dropInline(); return; }
+  const b = p.buffer;
+  p.sent = true; lastInlineSend = performance.now();
+  void call({ cmd: 'ai-inline-start', buf: b, ctx: {}, args: [p.ticket, b.sver, p.point, p.manual ? 'manual' : 'automatic'] }).then(r => {
+    if (r.error && p.manual && (inline === p || !inline && p.withdrawn && inlinePlace(p))) Ed.message(r.error.report);
+    if (inline === p && (r.error || !r.value)) dropInline();
+  });
+}
+function onInline(msg: SyncInlineMsg) {
+  if (msg.phase === 'open') {
+    const frame = msg.rid ? sync.calls.get(msg.rid) : undefined, p = inline;
+    const b = sync.buffers.get(msg.buf), f = frame?.frame;
+    const same = p?.ticket === msg.ticket && inlinePlace(p) && p.buffer === b && p.point === msg.point && b.sver === msg.ver;
+    if (!same) {
+      if (!b || !f || f !== E.frame || f.sel?.buffer !== b || b.pt !== msg.point || b.sver !== msg.ver
+        || b.inflight || b.queue.length || frame?.inlineEpoch !== inlineEpoch || !msg.ticket.startsWith('s')) {
+        send({ t: 'ai-inline-cancel', ticket: msg.ticket });
+        return;
+      }
+      dropInline();
+      inline = newInline(f, b, msg.ticket, true);
+      inline.sent = true;
+    }
+    inline!.opened = true;
+    return;
+  }
+  const p = inline;
+  if (!p || p.ticket !== msg.ticket) return;
+  if (msg.phase === 'clear') { p.withdrawn = true; dropInline(false); return; }
+  if (!p.opened || !inlinePlace(p) || (p.item && (p.item.id !== msg.id || !msg.text.startsWith(p.item.text)))) { dropInline(); return; }
+  p.item = { id: msg.id, text: msg.text, final: msg.final };
+  if (msg.final && msg.text.length === p.offset) dropInline();
+  else Ed.scheduleRender();
+}
+function inlineEdited(b: EdBuffer, ops: EdAppliedOp[], origin: unknown) {
+  inlineEpoch++;
+  const p = inline;
+  if (!p || p.buffer !== b) return;
+  const [op] = ops;
+  if (origin !== 'local' || ops.length !== 1 || op[0] !== p.point + p.offset || op[1] || !op[2]
+    || !p.item?.text.startsWith(op[2], p.offset) || b.ver !== p.revision + 1
+    || (inlineInsertion !== b && E.thisCommand !== intern('self-insert-command'))) { dropInline(); return; }
+  p.offset += op[2].length; p.revision = b.ver; p.accepting = undefined;
+  if (p.item.final && p.offset === p.item.text.length) dropInline();
+}
+function afterInlineCommand(def: SchemeValue, b: EdBuffer, failed: boolean) {
+  clearInlineTimer();
+  if (inline && !inlinePlace(inline)) dropInline();
+  if (inline || failed || E.depth > 0 || E.mini || E.corfu || E.isearch || b !== E.current || !b.shared || !b.file || b.readOnly
+    || sync.state !== 'online' || L.cmdSym(def) !== intern('self-insert-command') || !truthy(L.get('ai-inline-automatic'))) return;
+  const f = E.frame, pt = b.pt, ver = b.ver;
+  inlineTimer = setTimeout(() => {
+    inlineTimer = undefined;
+    if (!inline && f === E.frame && f?.sel?.buffer === b && b.pt === pt && b.ver === ver && !E.pendingKeys
+      && !E.mini && !E.corfu && truthy(L.get('ai-inline-automatic'))) triggerInline(false);
+  }, Math.max(INLINE_DEBOUNCE, lastInlineSend + INLINE_INTERVAL - performance.now()));
+}
+Ed.onFrameEvent(({ type, frame, buffer }) => {
+  if (type === 'point' || type === 'blur') {
+    inlineEpoch++;
+    if (inline?.frame === frame && (type === 'blur' || !inlinePlace(inline))) dropInline();
+  } else if (type === 'edited' && inline?.buffer === buffer && !inlinePlace(inline)) dropInline();
+});
+function inlineSlice(text: string, part: InlinePart) {
+  if (part === 'all') return text;
+  if (part === 'line') { const end = text.indexOf('\n'); return end < 0 ? text : text.slice(0, end + 1); }
+  let at = 0, word = false;
+  for (const ch of text) {
+    if (truthy(L.call('word-char?', [L.mkchar(ch)]))) word = true;
+    else if (word) break;
+    at += ch.length;
+  }
+  return text.slice(0, at);
+}
+function acceptInline(part: SchemeValue) {
+  const name = part instanceof Sym ? part.name : typeof part === 'string' ? part : '';
+  if (name !== 'all' && name !== 'line' && name !== 'word') return signal('user-error', 'ai-inline-accept!: expected all, line or word');
+  if (inline?.item && inlineVisible(inline) && inline.item.text.length > inline.offset) {
+    inline.accepting = name;
+    driveInline();
+  }
+  return false;
+}
+function sendInlineAccept(p: InlinePending) {
+  const part = p.accepting!, b = p.buffer, item = p.item!, offset = p.offset, revision = p.revision;
+  p.accepting = undefined;
+  if (!inlineVisible(p)) return;
+  const slice = inlineSlice(item.text.slice(offset), part);
+  if (!slice) return;
+  void call({ cmd: 'ai-inline-accept', buf: b, ctx: {}, args: [p.ticket, item.id, offset, slice, part, b.sver] }).then(r => {
+    if (inline !== p || !inlineVisible(p) || p.offset !== offset || p.revision !== revision || !p.item?.text.startsWith(slice, offset)) return;
+    if (r.error || typeof r.value === 'string') { Ed.message(r.error?.report ?? String(r.value)); return; }
+    if (r.value !== true) return;
+    Ed.runCallback(() => {
+      inlineInsertion = b;
+      try { Ed.insertText(b, slice); } finally { inlineInsertion = null; }
+      if (part === 'all') dropInline();
+    });
+  }).catch(Ed.reportError);
+}
+L.CMD('ai-inline-complete', '', '', 'Request an inline completion from the default edwind controller.', () => { triggerInline(true); return false; });
+L.CMD('ai-inline-dismiss', '', '', 'Dismiss the inline preview and cancel its request.', () => { clearInlineTimer(); dropInline(); return false; });
+L.D('ai-inline-accept!', 'part', 'Accept all, line or word of the current frame’s inline item, after its hook allows it.', ([part]: SchemeValue[]) => acceptInline(part));
+for (const part of ['all', 'line', 'word'] as const)
+  L.CMD(part === 'all' ? 'ai-inline-accept' : `ai-inline-accept-${part}`, '', '', `Accept ${part} from the inline preview.`, () => acceptInline(part));
 
 /* ---------- served-mode boot (R4.11, R4.12, R9.1) ---------- */
 function memoryStorage(): EdHostStorage {

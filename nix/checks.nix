@@ -649,6 +649,7 @@ in
   # pi agents in chat notes (server/agent.mts, scm/pi.scm): the agent loop, a tool after a yes, a no, the saved
   # session, and a switch of provider mid-session.
   edit-agent = suite "agent" [ "agent.test.mts" "ai-tools.test.mts" ];
+  edit-ai-completion = suite "ai-completion" [ "ai-completion.test.mts" ];
 
   # edwin --daemon from the package (test/daemon.test.mts): a start returns once the socket answers, two starts at
   # once give one edwind and one exit with status 3, `edwin --daemon && edwinclient -e 1` 100 times, --wait, and
