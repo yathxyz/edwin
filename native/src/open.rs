@@ -50,8 +50,16 @@ pub fn open(target: &OsStr, confirmed: bool) -> Result<(), String> {
 
 /// As open, with PROGRAM as the opener (the tests' fake).
 fn open_with(program: &str, target: &OsStr, confirmed: bool) -> Result<(), String> {
+    open_checked(target, confirmed, |arg| launch(program, arg))
+}
+
+fn open_checked(
+    target: &OsStr,
+    confirmed: bool,
+    launch: impl FnOnce(&OsStr) -> Result<(), String>,
+) -> Result<(), String> {
     let mut target = check(target, confirmed)?;
-    launch(program, target.arg())?;
+    launch(target.arg())?;
     if let Target::File { stage, .. } = &mut target {
         stage.handed_off = true;
     }
@@ -413,13 +421,11 @@ mod tests {
         ] {
             assert!(check(OsStr::new(t), true).is_err(), "{t:?} was not refused");
         }
-        let d = tmp("refused");
-        let prog = fake(&d);
-        assert!(open_with(&prog, OsStr::new("javascript:alert(1)"), true).is_err());
-        assert!(open_with(&prog, OsStr::new("-x"), true).is_err());
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(!d.join("argv").exists(), "a refused target ran the opener");
-        std::fs::remove_dir_all(&d).unwrap();
+        for target in ["javascript:alert(1)", "-x"] {
+            assert!(open_checked(OsStr::new(target), true, |_| {
+                panic!("a refused target reached the opener: {target}")
+            }).is_err());
+        }
     }
 
     #[test]

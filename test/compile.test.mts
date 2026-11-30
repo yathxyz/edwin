@@ -12,7 +12,8 @@ import path from 'node:path';
 import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
-import type { FakeProc } from './fake-proc.mts';
+import type { FakeProc, ProcHandler } from './fake-proc.mts';
+import { assertCpuScaling } from './work-cost.mts';
 
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: unknown };
@@ -29,32 +30,58 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-compile-'));
 after(() => { for (const id of proc.running()) proc.kill(id, 'KILL'); fs.rmSync(root, { recursive: true, force: true }); });
 
 const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await new Promise(r => setTimeout(r, 10)); } };
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+/* Deliver exact host chunks and exit independently, without relying on shell or pipe scheduling. */
+async function controlledRun(start: () => Promise<Edwin>) {
+  const spawn = proc.spawn;
+  let event!: ProcHandler;
+  proc.spawn = (argv, opts, on) => {
+    if (argv[0] !== 'sh') return spawn(argv, opts, on);
+    event = on;
+    return -1;
+  };
+  try {
+    const run = await start();
+    return {
+      run,
+      chunk: (s: string) => event('out', s),
+      finish: () => { event('exit', { code: 0, signal: null, timedOut: false, truncated: false }); return run.exit; },
+    };
+  } finally { proc.spawn = spawn; }
+}
 const buf = () => Ed.getBuffer('*compilation*');
 const text = (): string => buf().text;
 /* The output: what lies between the header (four lines) and the status line. */
 const output = () => text().split('\n').slice(4).join('\n');
+const shellCallsSince = (n: number) => proc.calls.slice(n).filter(call => call.argv[0] === 'sh');
 const STATUS = (what: string) => new RegExp(`\\n\\n${what} at \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d, duration \\d+\\.\\d\\d s\\n$`);
 const isProcErr = (e: unknown) => L.S.conditionIs(e, 'process-error');
 const scratch = () => { Ed.deleteOtherWindows(); Ed.setWindowBuffer(Ed.getBufferCreate('*compile-scratch*')); };
+/* The test explicitly releases the second write after seeing the first. */
+const gate = (name: string) => {
+  const file = path.join(root, name);
+  return { wait: `while [ ! -e '${file}' ]; do sleep 0.01; done`, open: () => fs.writeFileSync(file, '') };
+};
 
 test('the output streams into *compilation* as it comes; the last line says it finished', async () => {
   scratch();
-  const c = await Ed.compile.start('echo one; sleep 0.4; echo two >&2', root);
+  const second = gate('second');
+  const command = `echo one; ${second.wait}; echo two >&2`;
+  const c = await Ed.compile.start(command, root);
   const call = proc.calls[proc.calls.length - 1];
-  assert.deepEqual(call.argv, ['sh', '-c', 'echo one; sleep 0.4; echo two >&2'], 'a shell line, run by sh');
+  assert.deepEqual(call.argv, ['sh', '-c', command], 'a shell line, run by sh');
   assert.equal(call.opts.cwd, root);
   assert.equal(call.opts.merge, true); assert.equal(call.opts.lossy, true); assert.equal(call.opts.env!.TERM, 'dumb');
   assert.equal(call.opts.maxBytes, undefined, 'a long build is not killed for its output');
   await until(() => text().includes('one\n'), 'the first line');
   assert.ok(Ed.compile.running() && proc.running().length === 1, 'the first line is shown while the command still runs');
   assert.ok(!output().includes('two'));
+  second.open();
   const x = await c.exit;
   assert.equal(x.code, 0);
   const lines = text().split('\n');
   assert.equal(lines[0], `-*- mode: compilation; default-directory: "${root}/" -*-`);
   assert.match(lines[1], /^Compilation started at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/);
-  assert.equal(lines[2], ''); assert.equal(lines[3], 'echo one; sleep 0.4; echo two >&2');
+  assert.equal(lines[2], ''); assert.equal(lines[3], command);
   assert.match(output(), /^one\ntwo\n/, 'the error is in the output, in order');
   assert.match(text(), STATUS('Compilation finished'));
   assert.equal(E.echo, 'Compilation finished');
@@ -62,7 +89,7 @@ test('the output streams into *compilation* as it comes; the last line says it f
   assert.equal(b.mode, 'compilation-mode'); assert.equal(b.readOnly, true); assert.equal(b.modified, false);
   assert.equal(E.current.name, '*compile-scratch*', 'shown in another window, not selected');
   assert.ok(Ed.windowList().some((w: { buffer: unknown }) => w.buffer === b));
-  assert.deepEqual(b.compile, { command: 'echo one; sleep 0.4; echo two >&2', dir: root });
+  assert.deepEqual(b.compile, { command, dir: root });
   assert.equal(Ed.compile.running(), false); assert.equal(c.kill(), false, 'an ended compilation takes no signal');
 });
 
@@ -82,9 +109,8 @@ test('SPC c c reads the command, offering the last one; g r runs it again in the
   const n = proc.calls.length;
   Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === buf()));
   await keys('g r');
-  await until(() => proc.calls.length === n + 1 && !Ed.compile.running() && /Compilation exited abnormally/.test(text()), 'the rerun');
-  const again = proc.calls[n];
-  assert.deepEqual(again.argv, first.argv); assert.equal(again.opts.cwd, first.opts.cwd);
+  await until(() => shellCallsSince(n).length > 0 && !Ed.compile.running() && /Compilation exited abnormally/.test(text()), 'the rerun');
+  assert.deepEqual(shellCallsSince(n).map(c => [c.argv, c.opts.cwd]), [[first.argv, first.opts.cwd]], 'one rerun in the same directory');
   assert.equal(output().match(/built/g)!.length, 1, 'the buffer starts again');
   /* RET on an output line changes nothing; q leaves it, as in special-mode buffers. */
   const shown = text();
@@ -138,8 +164,8 @@ test('compile and local grep refuse SSH file, Dired, run and explicit directorie
 
 test('kill-compilation (C-c C-k) interrupts it; the last line says so', async () => {
   scratch();
-  await Ed.compile.start('echo started; sleep 10', root);
-  await until(() => text().includes('started'), 'the output');
+  await Ed.compile.start('echo started; exec sleep infinity', root);
+  await until(() => output().startsWith('started\n'), 'the child output');
   Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === buf()));
   await keys('C-c C-k');
   await until(() => !Ed.compile.running(), 'the end');
@@ -150,12 +176,14 @@ test('kill-compilation (C-c C-k) interrupts it; the last line says so', async ()
 
 test('a new compilation replaces a running one: the old child is killed and its late output never shows', async () => {
   scratch();
-  await Ed.compile.start('sleep 0.3; echo OLD', root);
-  const old = proc.calls[proc.calls.length - 1].id;
-  const c = await Ed.compile.start('echo NEW', root);
-  await c.exit;
-  await until(() => !proc.running().includes(old), 'the old child gone');
-  await sleep(500);
+  const old = await controlledRun(() => Ed.compile.start('old build', root));
+  let killed: string | undefined;
+  const kill = proc.kill;
+  proc.kill = (id, signal) => id === -1 ? (killed = signal, true) : kill(id, signal);
+  try { await (await Ed.compile.start('echo NEW', root)).exit; } finally { proc.kill = kill; }
+  assert.equal(killed, 'KILL');
+  old.chunk('OLD\n');
+  await old.finish();
   assert.ok(text().includes('NEW')); assert.ok(!text().includes('OLD'));
   assert.equal(text().match(/^Compilation /gm)!.length, 2, 'one started line and one status line');
   assert.match(text(), STATUS('Compilation finished'));
@@ -220,7 +248,7 @@ for (const selected of [false, true]) test(`a flood keeps the edit log bounded (
   if (selected) assert.equal(E.current, buf());
 });
 
-test('escapes are dropped, a carriage return starts its line again, bytes that are not UTF-8 shown as U+FFFD, stdin closed', async () => {
+test('escapes are dropped, a carriage return starts its line again, bytes that are not UTF-8 shown as U+FFFD, stdin closed', async t => {
   scratch();
   const c = await Ed.compile.start("printf '\\033[1;31merror\\033[0m: \\377 bad\\r\\n'; printf '\\033]0;title\\007ok\\n'; cat; echo after-stdin", root);
   assert.equal((await c.exit).code, 0);
@@ -231,41 +259,54 @@ test('escapes are dropped, a carriage return starts its line again, bytes that a
   };
   await shows("printf '10%%\\r50%%\\r100%%\\n'; echo next", '100%\nnext');
   /* A \r in a later batch starts the line already shown again; a \r\n split between batches is a newline. */
-  await shows("printf 'a\\n10%%\\r'; sleep 0.1; printf '100%%\\n'", 'a\n100%');
-  await shows("printf 'ok\\r'; sleep 0.1; printf '\\nnext\\n'", 'ok\nnext');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const [first, second, want] of [['a\n10%\r', '100%\n', 'a\n100%'], ['ok\r', '\nnext\n', 'ok\nnext']]) {
+    const child = await controlledRun(() => Ed.compile.start('progress', root));
+    child.chunk(first);
+    t.mock.timers.tick(30);
+    assert.equal(output(), first.slice(0, -1), 'the first chunk was displayed before sending the second');
+    child.chunk(second);
+    await child.finish();
+    assert.equal(output().split('\n\n')[0], want);
+  }
+  t.mock.timers.reset();
   await shows("printf 'last\\r'", 'last');
   await shows("printf 'a\\r\\r\\r\\nb\\r\\rc\\n'", 'a\nc');
 });
 
-/* A long run of \r (a binary file on stdout) is taken in linear time: the frame never stalls on it. */
-test('a run of 400000 carriage returns does not stall the frame', async () => {
+test('a run of 400000 carriage returns is processed in linear work', async t => {
   scratch();
-  let stall = 0, at = Date.now();
-  const tick = setInterval(() => { const now = Date.now(); stall = Math.max(stall, now - at); at = now; }, 5);
-  const t0 = Date.now();
-  try {
-    const c = await Ed.compile.start("printf 'before\\n'; head -c 400000 /dev/zero | tr '\\0' '\\r'; echo x; head -c 400000 /dev/zero | tr '\\0' '\\r'", root);
-    assert.equal((await c.exit).code, 0);
-  } finally { clearInterval(tick); }
+  const child = await controlledRun(() => Ed.compile.start('carriage returns', root));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const work = (n: number) => {
+    const chunk = '\r'.repeat(n) + 'x\n';
+    return () => { child.chunk(chunk); t.mock.timers.tick(30); };
+  };
+  // A modest input catches quadratic regexp backtracking before feeding the very long run.
+  assertCpuScaling(work(250), work(4000), 28, '16× carriage return run', 8);
+  assertCpuScaling(work(25000), work(400000), 28, '16× long carriage return run');
+  await child.finish();
+  const final = await controlledRun(() => Ed.compile.start('final carriage return run', root));
+  final.chunk('before\n' + '\r'.repeat(400000) + 'x\n' + '\r'.repeat(400000));
+  assert.equal((await final.finish()).code, 0);
   assert.equal(output().split('\n\n')[0], 'before\nx');
-  assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
-  assert.ok(stall < 1000, `the frame stalled ${stall} ms`);
 });
 
 /* A progress line that only replaces the last line never cuts: its edits do not pile up in the log either,
    even with *compilation* selected after a command (whose version is a floor of the log). */
-test('a progress line keeps the edit log empty', async () => {
+test('a progress line keeps the edit log empty', async t => {
   scratch();
-  await (await Ed.compile.start('true', root)).exit;
+  const child = await controlledRun(() => Ed.compile.start('progress log', root));
   Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === buf())); await keys('G');
-  let most = 0;
-  const watch = setInterval(() => { if (buf()) most = Math.max(most, buf().log.length); }, 5);
-  try {
-    const c = await Ed.compile.start("i=0; while [ $i -lt 100 ]; do printf '\\r%s %0200d' $i 0; sleep 0.01; i=$((i+1)); done; echo", root);
-    assert.equal((await c.exit).code, 0);
-  } finally { clearInterval(watch); }
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (let i = 0; i < 100; i++) {
+    child.chunk(`\r${i} ${'0'.repeat(200)}`);
+    t.mock.timers.tick(30);
+    assert.ok(buf().log.length <= 2, `progress update ${i}: ${buf().log.length} retained edits`);
+  }
+  child.chunk('\n');
+  assert.equal((await child.finish()).code, 0);
   assert.match(output(), /^99 0{200}\n\n/);
-  assert.ok(most <= 2, `the log held ${most} entries`);
 });
 
 test('the header quotes the directory', async () => {
@@ -278,7 +319,7 @@ test('the header quotes the directory', async () => {
 
 test('killing *compilation* kills its child', async () => {
   scratch();
-  await Ed.compile.start('sleep 10', root);
+  await Ed.compile.start('exec sleep infinity', root);
   assert.equal(proc.running().length, 1);
   L.call('kill-buffer', [buf()]);
   await until(() => proc.running().length === 0, 'the child gone');
@@ -295,7 +336,7 @@ test('a command that cannot start says so in the buffer and signals process-erro
 
 test('R16.15: a replayed form starts no compilation and leaves the running one alone', async () => {
   scratch();
-  const running = await Ed.compile.start('sleep 10', root);
+  const running = await Ed.compile.start('exec sleep infinity', root);
   const n = proc.calls.length, before = text();
   await assert.rejects(Ed.proc.replay(() => Ed.compile.start('echo replayed', root)), (e: unknown) => isProcErr(e) && /while the image replays/.test(Ed.errorText(e)));
   await assert.rejects(Ed.proc.replay(() => Ed.compile.recompile()), isProcErr);
@@ -305,7 +346,7 @@ test('R16.15: a replayed form starts no compilation and leaves the running one a
     try { r = Ed.proc.replay(() => L.evalText(form)); } catch (e) { r = e; }
     if (r instanceof Promise) await r.catch(() => {});
   }
-  await sleep(20);
+  await until(() => !Ed.proc.replaying(), 'replay to release the process guard');
   assert.equal(proc.calls.length, n, 'nothing spawned');
   assert.equal(Ed.compile.running(), true, 'the running compilation was not killed');
   assert.equal(text(), before);
@@ -396,12 +437,21 @@ test('the header and the status line are not output: a command that looks like a
   assert.match(text(), /Compilation exited abnormally/);
 });
 
-test('a place split across two batches is read once it is whole; the last line needs no newline', async () => {
+test('a place split across two batches is read once it is whole; the last line needs no newline', async t => {
   scratch();
-  assert.deepEqual(await compileShows("printf 'src/a.c:1'; sleep 0.15; printf '2:3: error: split\\nb.c:4:5: error: last'"), [
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const split = async (first: string, second: string) => {
+    const child = await controlledRun(() => Ed.compile.start('split locations', root));
+    child.chunk(first);
+    t.mock.timers.tick(30);
+    assert.deepEqual(errorList(), [], 'the first batch has no complete diagnostic');
+    child.chunk(second);
+    await child.finish();
+    return errorList();
+  };
+  assert.deepEqual(await split('src/a.c:1', '2:3: error: split\nb.c:4:5: error: last'), [
     [`${root}/src/a.c`, 12, 3, 'src/a.c:12:3: error: split'], [`${root}/b.c`, 4, 5, 'b.c:4:5: error: last']]);
-  /* A line a carriage return starts again is read as it ends. */
-  assert.deepEqual(await compileShows("printf 'q.c:1:1: error: old\\r'; sleep 0.15; printf 'q.c:9:9: error: new\\n'"), [[`${root}/q.c`, 9, 9, 'q.c:9:9: error: new']]);
+  assert.deepEqual(await split('q.c:1:1: error: old\r', 'q.c:9:9: error: new\n'), [[`${root}/q.c`, 9, 9, 'q.c:9:9: error: new']]);
 });
 
 test('lines that only look like places are none: line 0, times, versions, URLs, hosts, pseudo-files, huge numbers', async () => {
@@ -419,11 +469,13 @@ test('M-g n during the build keeps its place as more errors come; a list another
   const D = path.join(root, 'tool'); fs.mkdirSync(D, { recursive: true });
   Ed.Store.set(`${D}/src/main.rs`, 'fn main() {\n    let unused = 1;\n    println!("{}", missing);\n    let s: u32 = "text";\n}\n');
   Ed.Store.set(`${D}/a.ts`, 'const n: number = "text";\nfunction f(x: string) { return x; }\nf(3);\n');
-  const c = await Ed.compile.start(`cat '${path.join(FIXTURES, 'rustc.log')}'; sleep 0.5; cat '${path.join(FIXTURES, 'tsc.log')}'`, D);
+  const more = gate('more-errors');
+  const c = await Ed.compile.start(`cat '${path.join(FIXTURES, 'rustc.log')}'; ${more.wait}; cat '${path.join(FIXTURES, 'tsc.log')}'`, D);
   await until(() => errorList().length === 2, 'the first errors');
   assert.equal(Ed.compile.running(), true);
   await keys('M-g n');
   assert.deepEqual([E.current.file, L.evalText('(line-number-at-pos)')], [`${D}/src/main.rs`, 3]);
+  more.open();
   await c.exit;
   assert.equal(errorList().length, 4, 'the later errors are added');
   assert.equal(L.evalText('next-error--index'), 0, 'the place stepped to is kept');
@@ -431,12 +483,14 @@ test('M-g n during the build keeps its place as more errors come; a list another
   assert.deepEqual([E.current.file, L.evalText('(line-number-at-pos)')], [`${D}/a.ts`, 1]);
   /* Another producer's list, set while a compilation runs, gets none of its errors. */
   scratch();
-  const d = await Ed.compile.start(`sleep 0.3; cat '${path.join(FIXTURES, 'tsc.log')}'`, D);
+  const other = gate('other-producer');
+  const d = await Ed.compile.start(`${other.wait}; cat '${path.join(FIXTURES, 'tsc.log')}'`, D);
   L.evalText(`(next-error-set-list! '(("x.rs" 1)))`);
+  other.open();
   await d.exit;
   assert.deepEqual(errorList(), [['x.rs', 1, false, false]]);
   /* A new compilation takes the list over at once, empty until its output names places. */
-  const e = await Ed.compile.start('sleep 0.2', D);
+  const e = await Ed.compile.start('true', D);
   assert.deepEqual(errorList(), []);
   await e.exit;
 });
@@ -513,10 +567,12 @@ test('a refused hand-over to the error list loses no output; a refused new list 
     L.evalText('(set! next-error-add-to-list! compile-test--add)');
     L.evalText('(set! next-error-set-list! (lambda args (error "refused")))');
     /* The refusal is reported (*Messages*), not thrown: the caller gets the run and *compilation* is shown. */
-    const c = await Ed.compile.start("sleep 0.1; printf 'late\\n'", root);
+    const late = gate('late-error-list');
+    const c = await Ed.compile.start(`${late.wait}; printf 'late\\n'`, root);
     assert.equal(c.buffer, buf()); assert.equal(Ed.compile.running(), true);
     assert.ok(Ed.windowList().some((w: { buffer: unknown }) => w.buffer === c.buffer), '*compilation* is shown');
     assert.match(Ed.getBuffer('*Messages*').text, /refused/);
+    late.open();
     await c.exit;
     await until(() => STATUS('Compilation finished').test(text()), 'the status line');
     assert.match(output(), /^late\n/);
@@ -526,47 +582,65 @@ test('a refused hand-over to the error list loses no output; a refused new list 
   }
 });
 
-test('at most 20000 errors are kept, the first ones; handing them over does not stall the frame', async () => {
+/* A maximum-size flush fits one raw host chunk. Count the work of copying the Scheme vector, not
+   scheduling gaps: appending each reported row separately would copy 200,010,000 elements. */
+async function handOver(start: () => Promise<Edwin>, output: string) {
+  const child = await controlledRun(start);
+  L.evalText(`(define compile-test--append vector-append)
+              (define compile-test--copies 0)
+              (set! vector-append (lambda vs
+                (for-each (lambda (v) (set! compile-test--copies (+ compile-test--copies (vector-length v)))) vs)
+                (when (> compile-test--copies 20000) (error "a flush copied too many error rows"))
+                (apply compile-test--append vs)))`);
+  try {
+    child.chunk(output);
+    assert.equal((await child.finish()).code, 0);
+    const copied = L.get('compile-test--copies');
+    assert.ok(copied <= 20000, `${copied} vector elements copied to deliver 20000 places`);
+    return errorList();
+  } finally { L.evalText('(set! vector-append compile-test--append)'); }
+}
+
+test('at most 20000 errors are kept, the first ones; handing them over copies the rows at most once', async () => {
   scratch();
-  let stall = 0, at = Date.now();
-  const tick = setInterval(() => { const now = Date.now(); stall = Math.max(stall, now - at); at = now; }, 5);
-  let list: Row[];
-  try { list = await compileShows("printf 'a.c:1:1: error: x%s\\n' $(seq 1 30000)"); } finally { clearInterval(tick); }
-  assert.ok(stall < 250, `the frame stalled ${stall} ms`);
-  console.log(`# 30000 error lines: the longest stall ${stall} ms`);
+  const rows = Array.from({ length: 30000 }, (_, i) => `a.c:1:1: error: x${i + 1}\n`).join('');
+  const list = await handOver(() => Ed.compile.start('build', root), rows);
   assert.equal(list.length, 20000);
   assert.deepEqual(list[0], [`${root}/a.c`, 1, 1, 'a.c:1:1: error: x1']);
   assert.equal(list[19999][3], 'a.c:1:1: error: x20000');
 });
 
-/* The budget: 10,000 lines of mixed output (every tool's log, and plain build noise) are read in under 20 ms, and
-   lines past SCAN characters cost no more than SCAN does, whatever they hold. Best of five, on a busy machine. */
-test('reading 10,000 lines stays within 20 ms; long lines are read in their first 4096 characters only', () => {
+test('parsing and handing over 10,000 lines scales linearly; only the first 4096 characters are matched', t => {
   const logs = fs.readdirSync(FIXTURES).map(f => fs.readFileSync(path.join(FIXTURES, f), 'utf8').replace(/\x1b\[[0-9;]*m/g, '')).join('');
   const noise = '   Compiling serde v1.0.200\nbuilding \'/nix/store/abc-x.drv\'...\n[ 42%] Building C object src/foo.o\n';
   let mixed = '';
   while (mixed.split('\n').length < 10000) mixed += logs + noise;
   mixed = mixed.split('\n').slice(0, 10000).join('\n') + '\n';
-  const best = (text: string) => { let t = Infinity; for (let i = 0; i < 5; i++) { const t0 = performance.now(); Ed.compile.errors(text, '/w'); t = Math.min(t, performance.now() - t0); } return t; };
-  const mixedMs = best(mixed);
-  assert.ok(Ed.compile.errors(mixed, '/w').length > 1000);
-  assert.ok(mixedMs < 20, `10,000 mixed lines took ${mixedMs.toFixed(2)} ms`);
-  /* And what the frame pays to hand them to the error list: the rows into Scheme, checked and appended. */
-  const handMs = (() => { let t = Infinity; for (let i = 0; i < 5; i++) {
-    L.evalText(`(next-error-set-list! '() "budget")`);
-    const t0 = performance.now(), rows = Ed.compile.errors(mixed, '/w');
-    L.call('next-error-add-to-list!', ['budget', L.listOf(rows.map(([f, l, c, m, u]: [string, number, number | null, string | null, string | null]) => L.list(f, l, c ?? false, m ?? false, u === null ? false : L.intern(u))))]);
-    t = Math.min(t, performance.now() - t0);
-  } return t; })();
-  assert.ok(handMs < 50, `10,000 mixed lines read and handed over in ${handMs.toFixed(2)} ms`);
+  const fewer = mixed.slice(0, mixed.split('\n', 1250).join('\n').length + 1);
+  const parse = (text: string) => Ed.compile.errors(text, '/w');
+  assert.ok(parse(mixed).length > 1000);
+  assertCpuScaling(() => parse(fewer), () => parse(mixed), 15, '8× mixed lines');
+  const hand = (text: string) => {
+    L.call('next-error-set-list!', [L.list(), 'budget']);
+    const rows = parse(text);
+    return L.call('next-error-add-to-list!', ['budget', L.listOf(rows.map(([f, l, c, m, u]: [string, number, number | null, string | null, string | null]) => L.list(f, l, c ?? false, m ?? false, u === null ? false : L.intern(u))))]);
+  };
+  assert.equal(hand(mixed), parse(mixed).length);
+  assertCpuScaling(() => hand(fewer), () => hand(mixed), 15, '8× mixed lines, including hand-over');
   /* Near misses as long as they come: colons, digits and parentheses all along the line. */
   const longs = ['a'.repeat(100000) + ':1:1: x', ('a:1' + ' ').repeat(25000), 'x('.repeat(50000) + '1,1): error x', ' --> ' + 'b:'.repeat(50000), ':9'.repeat(50000), '  File "' + '"'.repeat(100000)];
   let long = '';
   for (let i = 0; i < 1000; i++) long += longs[i % longs.length] + '\n';
-  const longMs = best(long);
-  assert.deepEqual(Ed.compile.errors(long, '/w'), []);
-  assert.ok(longMs < 100, `1,000 lines of 100,000 characters took ${longMs.toFixed(2)} ms`);
-  console.log(`# parse: 10,000 mixed lines ${mixedMs.toFixed(2)} ms (${Ed.compile.errors(mixed, '/w').length} places), handed over ${handMs.toFixed(2)} ms; 1,000 long lines ${longMs.toFixed(2)} ms`);
+  let widest = 0;
+  const exec = RegExp.prototype.exec;
+  const spy = t.mock.method(RegExp.prototype, 'exec', function (this: RegExp, input: string) {
+    widest = Math.max(widest, input.length);
+    return exec.call(this, input);
+  });
+  let parsed: unknown;
+  try { parsed = parse(long); } finally { spy.mock.restore(); }
+  assert.deepEqual(parsed, []);
+  assert.ok(widest <= 4096, `a location pattern scanned ${widest} characters of one line`);
 });
 
 /* ---- grep with ripgrep (proc-grep) ----
@@ -645,7 +719,7 @@ test('no match is no failure; a bad pattern exits abnormally; without --column a
   assert.deepEqual((await grepShows('rg -nSH --no-heading --column needle ./src')).map(r => r[0]), [`${G}/src/beta.rs`]);
 });
 
-test('a bare \\r in a matched line is a character of it, not a terminal\'s restart; \\r\\n is a newline', async () => {
+test('a bare \\r in a matched line is a character of it, not a terminal\'s restart; \\r\\n is a newline', async t => {
   scratch();
   const d = path.join(root, 'grep-cr'); fs.mkdirSync(d);
   fs.writeFileSync(path.join(d, 'cr file.txt'), 'abc\rneedle cr\n');
@@ -657,7 +731,14 @@ test('a bare \\r in a matched line is a character of it, not a terminal\'s resta
   await keys('M-g n');
   assert.deepEqual([E.current.file, L.evalText('(buffer-substring (point) (+ (point) 6))')], [path.join(d, 'cr file.txt'), 'needle']);
   /* A \r\n cut between two batches is one newline still. */
-  const c = await Ed.compile.grep("printf 'a.txt:1:x\\r'; sleep 0.1; printf '\\na.txt:2:y\\r\\n'", d); await c.exit;
+  const child = await controlledRun(() => Ed.compile.grep('grep', d));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  child.chunk('a.txt:1:x\r');
+  t.mock.timers.tick(30);
+  assert.match(gtext(), /\na\.txt:1:x$/);
+  child.chunk('\na.txt:2:y\r\n');
+  const c = child.run;
+  await child.finish();
   assert.deepEqual(errorList(), [[`${d}/a.txt`, 1, false, 'x'], [`${d}/a.txt`, 2, false, 'y']]);
   assert.match(gtext(), /\na\.txt:1:x\na\.txt:2:y\n/);
   assert.equal(c.buffer.grepRows, undefined, 'shell output can be navigated but has no editable preimages');
@@ -675,14 +756,10 @@ test('M-s g from *grep* searches the directory that grep ran in, not the program
   assert.deepEqual(errorList().map(r => r[0]), [`${G}/src/beta.rs`]);
 });
 
-test('30000 rows keep the first 20000; handing them over does not stall the frame', async () => {
+test('30000 rows keep the first 20000; handing them over copies the rows at most once', async () => {
   scratch();
-  let stall = 0, at = Date.now();
-  const tick = setInterval(() => { const now = Date.now(); stall = Math.max(stall, now - at); at = now; }, 5);
-  let list: Row[];
-  try { list = await grepShows("printf 'a.txt:%s:x\\n' $(seq 1 30000)"); } finally { clearInterval(tick); }
-  assert.ok(stall < 250, `the frame stalled ${stall} ms`);
-  console.log(`# 30000 grep rows: the longest stall ${stall} ms`);
+  const rows = Array.from({ length: 30000 }, (_, i) => `a.txt:${i + 1}:x\n`).join('');
+  const list = await handOver(() => Ed.compile.grep('grep', G), rows);
   assert.equal(list.length, 20000);
   assert.deepEqual(list[0], [`${G}/a.txt`, 1, false, 'x']);
   assert.deepEqual(list[19999], [`${G}/a.txt`, 20000, false, 'x']);
@@ -703,22 +780,22 @@ test('rg not on PATH: the last line and the echo area say so', async () => {
 
 test('a grep and a compilation run side by side; g r, C-c C-k and killing the buffer act on the one it shows', async () => {
   scratch();
-  const build = await Ed.compile.start('sleep 10', root);
+  const build = await Ed.compile.start('exec sleep infinity', root);
   const buildId = proc.calls[proc.calls.length - 1].id;
-  await grepShows('sleep 0.2; rg -nSH --no-heading --column --sort=path needle');
+  await grepShows('rg -nSH --no-heading --column --sort=path needle');
   assert.equal(Ed.compile.running(), true, 'the grep did not kill the compilation');
   assert.deepEqual(errorList(), ROWS, 'the error list is the grep\'s, the last one started');
   /* g r in *grep* runs the grep again, in its directory, and asks nothing: no grep runs. */
   const n = proc.calls.length;
   Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === gbuf()));
   await keys('g r');
-  await until(() => proc.calls.length === n + 1 && !Ed.compile.grepping() && /Grep finished/.test(gtext()), 'the grep again');
-  assert.deepEqual(proc.calls[n].argv, proc.calls[n - 1].argv); assert.equal(proc.calls[n].opts.cwd, G);
+  await until(() => shellCallsSince(n).length > 0 && !Ed.compile.grepping() && /Grep finished/.test(gtext()), 'the grep again');
+  assert.deepEqual(shellCallsSince(n).map(c => [c.argv, c.opts.cwd]), [[proc.calls[n - 1].argv, G]], 'one grep in the same directory');
   assert.equal(Ed.compile.running(), true);
   /* C-c C-k in *grep* interrupts the grep only. */
   scratch();
-  await Ed.compile.grep('echo started; sleep 10', G);
-  await until(() => gtext().includes('started'), 'the output');
+  await Ed.compile.grep('echo started; exec sleep infinity', G);
+  await until(() => gtext().split('\n')[4] === 'started', 'the child output');
   Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === gbuf()));
   await keys('C-c C-k');
   await until(() => !Ed.compile.grepping(), 'the end');
@@ -726,7 +803,7 @@ test('a grep and a compilation run side by side; g r, C-c C-k and killing the bu
   assert.equal(Ed.compile.running(), true);
   /* Killing *grep* kills its child only. */
   scratch();
-  await Ed.compile.grep('sleep 10', G);
+  await Ed.compile.grep('exec sleep infinity', G);
   const grepId = proc.calls[proc.calls.length - 1].id;
   L.call('kill-buffer', [gbuf()]);
   await until(() => !proc.running().includes(grepId), 'the grep gone');
@@ -735,7 +812,7 @@ test('a grep and a compilation run side by side; g r, C-c C-k and killing the bu
   /* recompile from *compilation* runs the compilation again, not the grep. */
   const m = proc.calls.length;
   const c = await Ed.compile.recompile();
-  assert.deepEqual(proc.calls[m].argv, ['sh', '-c', 'sleep 10']);
+  assert.deepEqual(shellCallsSince(m).map(c => c.argv), [['sh', '-c', 'exec sleep infinity']]);
   assert.equal(build.kill(), false, 'the old compilation was replaced');
   c.kill('KILL'); await c.exit;
   await until(() => proc.running().length === 0, 'no child left');
@@ -749,7 +826,7 @@ test('R16.15 and the web frame: no grep starts while the image replays, nor wher
   let r: unknown;
   try { r = Ed.proc.replay(() => L.evalText('(grep "rg needle")')); } catch (e) { r = e; }
   if (r instanceof Promise) await r.catch(() => {});
-  await sleep(20);
+  await until(() => !Ed.proc.replaying(), 'replay to release the process guard');
   assert.equal(proc.calls.length, n, 'nothing spawned');
   Ed.host.kind = 'browser';
   try {
@@ -795,12 +872,12 @@ test('recompile starts once with several cursors; an explicitly replayed tool st
   const n = proc.calls.length;
   try {
     await keys('M-x'); await type('recompile\n');
-    await until(() => proc.calls.length > n && !Ed.compile.running(), 'recompile to finish');
-    assert.equal(proc.calls.length, n + 1);
+    await until(() => shellCallsSince(n).length > 0 && !Ed.compile.running(), 'recompile to finish');
+    assert.deepEqual(shellCallsSince(n).map(c => c.argv), [['sh', '-c', 'printf cursor-build']], 'one recompile');
     assert.match(setup.buffer.text, /cursor-build/);
     await assert.rejects(async () => L.evalText('(for-each-cursor (lambda () (compile "printf unexpected")))'),
       (e: unknown) => /No process starts during multiple-cursor replay/.test(Ed.errorText(e)));
-    assert.equal(proc.calls.length, n + 1);
+    assert.equal(shellCallsSince(n).length, 1);
     assert.equal(L.arr(L.call('cursors', [])).length, 2);
   } finally {
     await keys('C-g');

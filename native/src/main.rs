@@ -760,7 +760,7 @@ fn gui_loop(
 mod tests {
     /// Restoring the startup snapshot costs time and memory at every start. The 12 MiB budget
     /// accommodates the booted language and version-control features on Windows too. Measure
-    /// first draw (`tests/terminal.rs`, `the_first_draw_is_within_40_ms`) before raising it again.
+    /// first draw (`tests/terminal.rs`, `the_snapshot_reduces_first_draw_work`) before raising it again.
     const SNAPSHOT_MAX: usize = 12 << 20;
 
     #[test]

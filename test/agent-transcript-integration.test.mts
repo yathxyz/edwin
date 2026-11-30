@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import type { ClientRequest, IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:http';
 import { FakeAgentHub } from './fake-agent-hub.mts';
 import { makeDir, startEdwind, stopEdwind, EditClient, transport } from './edit-client.mts';
 import { transcriptFixture } from './agent-render-fixture.mts';
@@ -28,6 +29,24 @@ function scaleTimers(t: TestContext, delay: (ms: number) => number) {
   t.mock.method(globalThis, 'setTimeout', new Proxy(setTimeout, {
     apply(original, self, args) { return Reflect.apply(original, self, [args[0], delay(args[1]), ...args.slice(2)]); }
   }));
+}
+
+function holdTimers(t: TestContext, matches: (ms: number) => boolean) {
+  const active = new Map<NodeJS.Timeout, { ms: number; refreshes: number; fire: () => void }>(), scheduled: { ms: number; fire: () => void }[] = [];
+  const cancel = clearTimeout;
+  t.mock.method(globalThis, 'setTimeout', new Proxy(setTimeout, {
+    apply(original, self, args) {
+      if (!matches(args[1])) return Reflect.apply(original, self, args);
+      const handle = Reflect.apply(original, self, [() => {}, 60_000]).unref();
+      const timer = { ms: args[1], refreshes: 0, fire() { if (active.delete(handle)) { cancel(handle); args[0](...args.slice(2)); } } };
+      handle.refresh = () => { timer.refreshes++; return handle; };
+      active.set(handle, timer); scheduled.push(timer);
+      return handle;
+    }
+  }));
+  t.mock.method(globalThis, 'clearTimeout', (handle: NodeJS.Timeout) => { active.delete(handle); cancel(handle); });
+  t.after(() => { for (const handle of active.keys()) cancel(handle); });
+  return { active, scheduled };
 }
 
 function viewFixture(t: TestContext) {
@@ -169,27 +188,43 @@ test('resource bounds: a saturated journal queue refuses excess readers before s
   assert.equal(stub.calls.length, results.length - refused.length); assert.equal(backend.journalActive, 0);
 });
 
-for (const stream of [false, true]) test(`resource bounds: drip cannot prolong the absolute ${stream ? 'snapshot' : 'journal request'} deadline`, async t => {
+for (const stream of [false, true]) test(`resource bounds: drip cannot prolong the absolute ${stream ? 'snapshot' : 'journal request'} deadline`, { timeout: 15000 }, async t => {
   const { backend, stub } = await boundsFixture(t);
-  scaleTimers(t, ms => ms >= 10000 ? 100 : ms);
-  const handle = stub.handle.bind(stub); let drips = 0;
+  const { active } = holdTimers(t, ms => ms === (stream ? 40000 : 45000));
+  const handle = stub.handle.bind(stub), entered = Promise.withResolvers<ServerResponse>(), closed = Promise.withResolvers<void>();
   stub.handle = async (req, res) => {
     if (!(stream ? req.url === '/v1/stream' : req.url?.includes('/events?'))) return handle(req, res);
     res.writeHead(200, { 'content-type': stream ? 'text/event-stream' : 'application/json' }); res.flushHeaders();
-    const drip = setInterval(() => {
-      drips++; res.write(stream ? ': heartbeat\n\n' : ' ');
-      if (drips === 40) { clearInterval(drip); res.end(stream ? 'event: ready\ndata: {}\n\n' : '{}'); }
-    }, 10);
-    res.on('close', () => clearInterval(drip));
+    res.on('close', closed.resolve);
+    entered.resolve(res);
   };
-  if (stream) {
-    await backend.follow(backend.generation);
-    assert.match(backend.status, /snapshot.*deadline/i);
-  } else {
-    await assert.rejects(backend.readEvents('slow', 0, () => true), /deadline/i);
-    assert.equal(backend.journalActive, 0);
+  // Observe delivery on the client side after the response's production handler.
+  const transport = backend as unknown as {
+    connect(u: URL, method: string, headers: OutgoingHttpHeaders, receive: (res: IncomingMessage) => void, timeout?: number): ClientRequest;
+  };
+  const connect = transport.connect.bind(transport);
+  let received = 0;
+  t.mock.method(transport, 'connect', (u: URL, method: string, headers: OutgoingHttpHeaders, receive: (res: IncomingMessage) => void, timeout?: number) => connect(u, method, headers, res => {
+    receive(res);
+    if (stream ? u.pathname.endsWith('/stream') : u.pathname.endsWith('/events')) res.on('data', () => { received++; });
+  }, timeout));
+  const result = stream ? backend.follow(backend.generation) : assert.rejects(backend.readEvents('slow', 0, () => true), /deadline/i);
+  void result.catch(() => {});
+  const response = await entered.promise;
+  const original = [...active.values()];
+  assert.equal(original.length, 1, 'one absolute deadline when the response arrives');
+  for (let n = 1; n <= 2; n++) {
+    response.write(stream ? ': heartbeat\n\n' : ' ');
+    await until(() => received === n);
+    assert.strictEqual([...active.values()][0], original[0], 'partial input left the original deadline armed');
+    assert.equal(active.size, 1);
+    assert.equal(original[0].refreshes, 0, 'partial input did not renew the timeout');
   }
-  assert.ok(drips > 0 && drips < 40, 'stop the ongoing response, not just the caller');
+  original[0].fire();
+  await result;
+  await closed.promise;
+  if (stream) assert.match(backend.status, /snapshot.*deadline/i);
+  else assert.equal(backend.journalActive, 0);
 });
 
 for (const facts of [false, true]) test(`resource bounds: ${facts ? 'facts' : 'replay'} disagreement backs off, then recovers without a new summary`, async t => {
@@ -203,19 +238,31 @@ for (const facts of [false, true]) test(`resource bounds: ${facts ? 'facts' : 'r
   };
   backend.sessions.set(s.sid, s);
   backend.queueList = async () => {};
-  if (facts) { backend.listOpened = true; void backend.refreshFacts(s.sid).catch(() => {}); }
+  const { scheduled: retries } = holdTimers(t, ms => ms >= 250 && ms <= 5000);
+  const queue = facts ? backend.factRetries : backend.retries;
+  if (facts) backend.listOpened = true;
   else {
     backend.transcripts.set(s.sid, new Transcript(s.sid)); backend.views.set(`name:*Agent: ${s.sid}*`, { opened: true, opening: 0 });
     backend.publish = async () => ({} as Awaited<ReturnType<AgentSessions['publish']>>);
-    void backend.replay(s.sid).catch(() => {});
   }
-  await until(() => reads >= 2);
-  await sleep(65); const immediate = reads;
-  // Repeated equivalent summaries must not defeat the retry timer.
+  const read = () => facts ? backend.refreshFacts(s.sid) : backend.replay(s.sid);
+  await assert.rejects(read(), /epoch/i);
+  assert.equal(reads, 3, 'only two immediate retries on a mismatched epoch');
+  assert.deepEqual(retries.map(r => r.ms), [250], 'arm the first backoff before waiting');
+  retries[0].fire();
+  await until(() => retries.length === 2);
+  assert.deepEqual(retries.map(r => r.ms), [250, 500], 'repeated disagreement increases the backoff');
+  const pending = queue.get(s.sid), calls = stub.calls.length;
+  assert.ok(pending);
+  // Repeated summaries must not replace a pending backoff or start a new read.
   for (let n = 0; n < 20; n++) backend.event('session', s);
-  await sleep(40); const flooded = reads;
+  assert.equal(queue.get(s.sid), pending);
+  if (facts) await read();
+  else await assert.rejects(read(), /backing off/);
+  assert.equal(stub.calls.length, calls);
+  assert.equal(reads, 6);
   disagrees = false;
-  assert.ok(immediate <= 3 && flooded === immediate, `backoff allowed ${immediate} then ${flooded} GETs`);
+  retries[1].fire();
   await until(() => facts ? backend.facts.get(s.sid)?.head === 1 : backend.transcripts.get(s.sid)?.head === 1);
 });
 

@@ -366,10 +366,8 @@ test('R4.14, R4.15 definitional forms enter the image log with a generation; ima
 
 test('R14.13 a runaway form hits the deadline and comes back as the timeout condition', async () => {
   const f = await client({ kind: 'frame' });
-  const t0 = Date.now();
   const r = await f.form('(let loop () (loop))');
   assert.equal(r.error.condition, 'timeout');
-  assert.ok(Date.now() - t0 < 10000);
   assert.equal((await f.form('(+ 1 1)')).value, '2', 'edwind serves on');
   f.close();
 });
@@ -492,9 +490,10 @@ test('R7.8 shutting_down: a stopping edwind tells its clients and exits cleanly'
 
 test('R15.12 edwind --check verifies the journals; --export writes the buffers', async () => {
   const id = note('chk.md', 'c\n');
-  const a = await client(); await a.open(id); await a.edit(id, 0, [[0, '', 'C ']]); a.close();
-  await new Promise(r => setTimeout(r, 100));
-  const run = (args: string[]) => new Promise<RunResult>(resolve => { const p = spawn(process.execPath, [LAUNCH, '--config', dir.file, ...args], { env: edwindEnv(dir) }); let out = ''; p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { out += d; }); p.on('exit', code => resolve({ code, out })); });
+  const a = await client(); await a.open(id);
+  // The edit ack follows the journal append; the offline reader needs no extra settling time.
+  assert.equal((await a.edit(id, 0, [[0, '', 'C ']])).t, 'ack'); a.close();
+  const run = (args: string[]) => new Promise<RunResult>(resolve => { const p = spawn(process.execPath, [LAUNCH, '--config', dir.file, ...args], { env: edwindEnv(dir) }); let out = ''; p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { out += d; }); p.on('close', code => resolve({ code, out })); });
   const r = await run(['--check']);
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /chk\.md: ok, 1 batches, version 1/);

@@ -12,6 +12,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
+import { afterReplay } from './vc-test-helpers.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -206,12 +207,16 @@ test('a commit a hook refuses: git\'s words said, the message kept for the next 
   write(path.join(work, 'a.txt'), 'A4\n'); git(work, 'add', 'a.txt');
   await keys('g r');
   await keys('c c');
-  assert.ok((await messageBuffer(NAME)).text.startsWith('\n\n# Committing'));
+  const fresh = await messageBuffer(NAME);
+  assert.ok(fresh.text.startsWith('\n\n# Committing'));
+  const pending = fresh.vcMessage, reply = pending.done;
+  let aborted: string | null | undefined;
+  pending.done = (msg: string | null) => { aborted = msg; reply(msg); };
   const m = commits().length;
   await keys('C-c C-k');
   assert.equal(lastMessage(), 'Message aborted');
   assert.equal(Ed.getBuffer(NAME), null);
-  await new Promise(r => setTimeout(r, 20));
+  assert.equal(aborted, null, 'C-c C-k hands back no commit message');
   assert.equal(commits().length, m, 'C-c C-k: no commit started');
   git(work, 'reset', '-q');
 });
@@ -321,7 +326,7 @@ test('refused before any message is written: nothing staged, a conflict, no comm
   const ps: Promise<unknown>[] = [];
   Ed.proc.replay(() => { for (const c of ['git-commit', 'git-commit-amend', 'git-commit-reword', 'git-commit-fixup']) ps.push(ed.L.call(c, [])); });
   for (const p of ps) { let e: unknown = null; try { await p; } catch (x) { e = x; } assert.match(String(Ed.errorText(e)), /while the image replays/); }
-  await new Promise(r => setTimeout(r, 5));
+  await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, m, 'no child started');
 });
 

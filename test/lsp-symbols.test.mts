@@ -1,7 +1,7 @@
 // Symbols (src/lsp.ts): consult-imenu listing the server's document symbols, and consult-eglot-symbols asking for the
 // workspace's, against a stand-in server that is a real child through Ed.proc (fake-proc.mts). It answers each
-// request with what the suite wrote in its answers file (a result, an error, "hang", a delay; initialize answered
-// initDelay ms late when the capabilities name one) and logs every message. Then nil from nixpkgs (when
+// request with what the suite wrote in its answers file (a result, an error, "hang", or a held response;
+// initialize can also be held) and logs every message. Then nil from nixpkgs (when
 // EDWIN_LSP_REAL names it) listing a Nix file's attributes.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -45,7 +45,11 @@ after(async () => {
 
 const DEFAULTS = { ...Ed.lsp.timing };
 beforeEach(async () => {
-  for (let i = 0; i < 3 && (E.mini || E.prompt); i++) { Ed.feedKey('C-g'); await sleep(20); }
+  for (let i = 0; i < 3 && (E.mini || E.prompt); i++) {
+    const { mini, prompt } = E;
+    Ed.feedKey('C-g');
+    await until(() => E.mini !== mini || E.prompt !== prompt, 'the previous prompt to close');
+  }
   await until(() => E.running === 0, 'the command before over');
   await Ed.lsp.shutdownAll();
   Ed.deleteOtherWindows();
@@ -55,7 +59,8 @@ beforeEach(async () => {
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);
 });
 
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const realTimeout = setTimeout;
+const sleep = (ms: number) => new Promise(r => realTimeout(r, ms));
 const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await sleep(10); } };
 const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await until(() => E.running === 0, 'the command to end'); await Ed.whenIdle(); };
 const type = (s: string) => { for (const ch of s) Ed.feedKey(ch === ' ' ? 'SPC' : ch); };
@@ -77,6 +82,7 @@ const note = s => fs.appendFileSync(log, s + '\\n');
 const send = m => { const b = Buffer.from(JSON.stringify(m)); process.stdout.write('Content-Length: ' + b.length + '\\r\\n\\r\\n'); process.stdout.write(b); };
 const read = () => JSON.parse(fs.readFileSync(answers, 'utf8'));
 let buf = Buffer.alloc(0);
+let held = null;
 process.stdin.on('data', d => {
   buf = Buffer.concat([buf, d]);
   for (;;) {
@@ -89,18 +95,20 @@ process.stdin.on('data', d => {
     note((m.method || 'answer') + ' ' + JSON.stringify(m.method ? (m.params === undefined ? null : m.params) : { id: m.id, result: m.result, error: m.error }));
     if (!m.method) continue;
     if (m.method === 'initialize') {
-      const caps = Object.assign({ textDocumentSync: 1 }, JSON.parse(capsArg)), late = caps.initDelay;
-      delete caps.initDelay;
+      const caps = Object.assign({ textDocumentSync: 1 }, JSON.parse(capsArg)), hold = caps.holdInitialize;
+      delete caps.holdInitialize;
       const out = { jsonrpc: '2.0', id: m.id, result: { capabilities: caps } };
-      if (late) setTimeout(() => send(out), late); else send(out);
+      if (hold) held = out; else send(out);
     }
     else if (m.method === 'shutdown') send({ jsonrpc: '2.0', id: m.id, result: null });
     else if (m.method === 'exit') process.exit(0);
+    else if (m.method === 'test/release') { if (!held) throw new Error('no response held'); send(held); held = null; }
+    else if (m.method === 'test/barrier') send({ jsonrpc: '2.0', id: m.id, result: null });
     else if (m.id !== undefined) {
       const a = read()[m.method];
       if (a === 'hang') continue;
       const out = a && a.error ? { jsonrpc: '2.0', id: m.id, error: a.error } : { jsonrpc: '2.0', id: m.id, result: a ? a.result : null };
-      if (a && a.delay) setTimeout(() => send(out), a.delay); else send(out);
+      if (a && a.hold) held = out; else send(out);
     }
   }
 });
@@ -118,7 +126,10 @@ function fake(caps: Record<string, unknown> = { documentSymbolProvider: true, wo
   const of = (method: string) => lines().filter(l => l.method === method).map(l => JSON.parse(l.rest));
   /* written whole, then renamed: the stand-in may read it while the suite writes */
   const answer = (a: Record<string, unknown>) => { fs.writeFileSync(answers + '.new', JSON.stringify(a)); fs.renameSync(answers + '.new', answers); };
-  return { lines, of, answer };
+  const conn = () => Ed.lsp.sessions().find((s: Edwin) => s.argv[2] === log).conn;
+  const release = () => conn().notify('test/release');
+  const barrier = () => conn().request('test/barrier');
+  return { lines, of, answer, release, barrier };
 }
 function project(name: string, files: Record<string, string>): Record<string, string> {
   const dir = path.join(tmp, name);
@@ -218,7 +229,7 @@ test("SymbolInformation: those of this file, named under their container; anothe
   assert.equal(a.pt, 0);
 });
 
-test("consult-imenu falls back to the buffer's own definitions: no server, no capability (not asked), a server not yet running (not asked), an error, no answer in time, no symbol of this file, the text changed while asked", async () => {
+test("consult-imenu falls back to the buffer's own definitions: no server, no capability (not asked), a server not yet running (not asked), an error, no answer in time, no symbol of this file, the text changed while asked", { timeout: 30_000 }, async t => {
   const own = async (what: string) => {
     const { cands } = await picker('Go to definition: ');
     assert.deepEqual(cands, ['Alpha', 'Beta'], what);
@@ -236,24 +247,34 @@ test("consult-imenu falls back to the buffer's own definitions: no server, no ca
   assert.equal(f.of('textDocument/documentSymbol').length, 0);
   /* the server still starting: not waited for, not asked */
   await Ed.lsp.shutdownAll();
-  f = fake({ documentSymbolProvider: true, initDelay: 800 });
+  f = fake({ documentSymbolProvider: true, holdInitialize: true });
   await keys('ESC');
   const s0 = L.call('find-file', [project('starting', { 'a.fake': OWN })['a.fake']]) as Buf;
   assert.equal(Ed.lsp.sessionOf(s0).state, 'starting');
   mx('consult-imenu'); await own('starting');
   assert.equal(f.of('textDocument/documentSymbol').length, 0);
+  await until(() => f.of('initialize').length === 1, 'the initialize request');
+  f.release();
   await Ed.lsp.ready(Ed.lsp.sessionOf(s0));
   await Ed.lsp.shutdownAll();
   f = fake();
   const pr = project('fallback', { 'a.fake': OWN, 'b.fake': 'x\n' });
   const a = await open(pr['a.fake']);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   /* an error answer */
   f.answer({ 'textDocument/documentSymbol': { error: { code: -32603, message: 'broken' } } });
   mx('consult-imenu'); await own('an error');
   /* no answer in time */
   Ed.lsp.timing.request = 300;
   f.answer({ 'textDocument/documentSymbol': 'hang' });
-  mx('consult-imenu'); await own('no answer');
+  const pending = f.of('textDocument/documentSymbol').length + 1;
+  mx('consult-imenu');
+  await until(() => f.of('textDocument/documentSymbol').length === pending, 'the request waiting for its deadline');
+  t.mock.timers.tick(299);
+  await f.barrier();
+  assert.equal(E.mini, null, 'the fallback has not opened before the deadline');
+  t.mock.timers.tick(1);
+  await own('no answer');
   Ed.lsp.timing.request = DEFAULTS.request;
   /* empty, null, or only another file's */
   for (const result of [[], null, [symInfo('elsewhere', 12, uri(pr['b.fake']), 0, 0)]]) {
@@ -261,32 +282,37 @@ test("consult-imenu falls back to the buffer's own definitions: no server, no ca
     mx('consult-imenu'); await own(JSON.stringify(result));
   }
   /* the text changed while the server answered: its places would be of another text */
-  f.answer({ 'textDocument/documentSymbol': { delay: 400, result: [docSym('Alpha', 12, 2, 0)] } });
+  const result = [docSym('Alpha', 12, 2, 0)];
+  f.answer({ 'textDocument/documentSymbol': { hold: true, result } });
   const n = f.of('textDocument/documentSymbol').length;
   mx('consult-imenu');
   await until(() => f.of('textDocument/documentSymbol').length === n + 1, 'the request');
   a.pt = 0; Ed.insertText(a, 'y');
+  f.release();
   await own('changed');
   /* unchanged, the server's */
+  f.answer({ 'textDocument/documentSymbol': { result } });
   mx('consult-imenu');
   assert.deepEqual((await picker('Go to symbol: ')).cands, ['Alpha']);
 });
 
-test('consult-imenu: the answer to a buffer no longer current or killed dropped; C-g quits the wait, cancelling the request', async () => {
+test('consult-imenu: the answer to a buffer no longer current or killed dropped; C-g quits the wait, cancelling the request', { timeout: 30_000 }, async () => {
   const f = fake();
   const pr = project('drop', { 'a.fake': OWN, 'b.fake': OWN });
   const a = await open(pr['a.fake']);
   const b = await open(pr['b.fake']);
-  f.answer({ 'textDocument/documentSymbol': { delay: 400, result: [docSym('Alpha', 12, 2, 0)] } });
+  f.answer({ 'textDocument/documentSymbol': { hold: true, result: [docSym('Alpha', 12, 2, 0)] } });
   mx('consult-imenu');
   await until(() => f.of('textDocument/documentSymbol').length === 1, 'the request');
   Ed.setWindowBuffer(a);
+  f.release();
   await done();
   assert.equal(E.mini, null);
   assert.match(E.echo, /^Symbols dropped: .*b\.fake is no longer the current buffer$/);
   mx('consult-imenu');
   await until(() => f.of('textDocument/documentSymbol').length === 2, 'the request');
   a.modified = false; L.call('kill-buffer', [a]);
+  f.release();
   await done();
   assert.equal(E.mini, null);
   assert.match(E.echo, /^Symbols dropped: .*a\.fake is no longer the current buffer$/);
@@ -344,10 +370,12 @@ test('names cut at 200 characters, containers at 80, a name under others past 20
   assert.equal(ws.anns[0], `function  in ${'c'.repeat(80)}…  a.fake:1`);
 });
 
-test("consult-eglot-symbols asks for what is typed once the keys stop, lists the server's answer in its order, numbered and annotated; the one chosen visited, M-, comes back", async () => {
+test("consult-eglot-symbols asks for what is typed once the keys stop, lists the server's answer in its order, numbered and annotated; the one chosen visited, M-, comes back", { timeout: 30_000 }, async t => {
   const f = fake();
   const pr = project('ws', { 'a.fake': 'here\n', 'lib/b.fake': '😀 thing\nthings\n' });
   const a = await open(pr['a.fake']);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const settleInput = async () => { await Ed.whenIdle(); t.mock.timers.tick(Ed.lsp.timing.symbols); };
   a.pt = 2;
   const b = uri(pr['lib/b.fake']);
   f.answer({ 'workspace/symbol': { result: [
@@ -364,6 +392,11 @@ test("consult-eglot-symbols asks for what is typed once the keys stop, lists the
   await picker('Workspace symbol: ');
   assert.equal(Ed.miniCandidates(true).length, 0, 'nothing before anything is typed');
   type('thi');
+  await Ed.whenIdle();
+  t.mock.timers.tick(Ed.lsp.timing.symbols - 1);
+  await f.barrier();
+  assert.equal(f.of('workspace/symbol').length, 0, 'no request before the debounce');
+  t.mock.timers.tick(1);
   await until(() => Ed.miniCandidates(true).length, 'the answer');
   /* asked once, for the input as the keys stopped */
   assert.deepEqual(f.of('workspace/symbol'), [{ query: 'thi' }]);
@@ -374,15 +407,18 @@ test("consult-eglot-symbols asks for what is typed once the keys stop, lists the
   Ed.lsp.timing.symbols = 300;
   type('n'); Ed.feedKey('C-n');
   await until(() => E.mini.index === 1, 'the highlight moved');
+  await settleInput();
   await until(() => f.of('workspace/symbol').length === 2, 'thin asked');
   await until(() => E.mini.index === 0, 'the first highlighted');
   Ed.feedKey('DEL');
   Ed.lsp.timing.symbols = 50;
+  await settleInput();
   await until(() => f.of('workspace/symbol').length === 3, 'thi asked again');
   await until(() => Ed.miniCandidates(true).includes('workspace symbol'), 'the answer for thi');
   /* back to the input answered: not asked again */
   type('n'); Ed.feedKey('DEL');
-  await sleep(200);
+  await settleInput();
+  await f.barrier();
   assert.equal(f.of('workspace/symbol').length, 3, 'thi not asked again');
   /* the second chosen: at its place, after the 😀 (two UTF-16 units) */
   Ed.feedKey('C-n'); Ed.feedKey('RET');
@@ -399,37 +435,46 @@ test("consult-eglot-symbols asks for what is typed once the keys stop, lists the
   await picker('Workspace symbol: ');
   Ed.lsp.timing.symbols = 50;
   type('thi');
+  await settleInput();
   await until(() => Ed.miniCandidates(true).length, 'the answer');
   Ed.lsp.timing.symbols = 5000;
   type('ngs'); Ed.feedKey('RET');
   await done();
+  await settleInput();
+  await f.barrier();
   assert.equal(current().pt, v.text.indexOf('things'));
   assert.equal(f.of('workspace/symbol').length, 4, 'thin, thing and things not asked');
 });
 
-test('consult-eglot-symbols: a blank input not asked, an answer for an input no longer shown dropped, an error flashed, C-g cancels what is pending', async () => {
+test('consult-eglot-symbols: a blank input not asked, an answer for an input no longer shown dropped, an error flashed, C-g cancels what is pending', { timeout: 30_000 }, async t => {
   const f = fake();
   const pr = project('ws2', { 'a.fake': 'x\n', 'b.fake': 'one\ntwo\n' });
   await open(pr['a.fake']);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const settleInput = async () => { await Ed.whenIdle(); t.mock.timers.tick(Ed.lsp.timing.symbols); };
   const b = uri(pr['b.fake']);
   mx('consult-eglot-symbols');
   await picker('Workspace symbol: ');
   type('   ');
-  await sleep(200);
+  await settleInput();
+  await f.barrier();
   assert.equal(f.of('workspace/symbol').length, 0, 'a blank input not asked');
   Ed.feedKey('C-g'); await done();
   /* an answer that comes once the input changed: dropped, the new input's shown */
-  f.answer({ 'workspace/symbol': { delay: 300, result: [symInfo('one', 12, b, 0, 0)] } });
+  f.answer({ 'workspace/symbol': { hold: true, result: [symInfo('one', 12, b, 0, 0)] } });
   mx('consult-eglot-symbols');
   await picker('Workspace symbol: ');
   type('o');
+  await settleInput();
   await until(() => f.of('workspace/symbol').length === 1, 'the first request');
   f.answer({ 'workspace/symbol': { result: [symInfo('two', 12, b, 1, 0)] } });
   type('x');
+  await settleInput();
   await until(() => f.of('workspace/symbol').length === 2, 'the second request');
   assert.deepEqual(f.of('$/cancelRequest').length, 1, 'the first cancelled');
   await until(() => Ed.miniCandidates(true).length, 'the second answer');
-  await sleep(400);
+  f.release();
+  await f.barrier();
   assert.deepEqual(Ed.miniCandidates(true), ['two'], 'the answer for ox, unfiltered; the late one for o dropped');
   assert.equal(E.miniFlash, '', 'the cancelled request not flashed');
   Ed.feedKey('C-g'); await done();
@@ -438,6 +483,7 @@ test('consult-eglot-symbols: a blank input not asked, an answer for an input no 
   mx('consult-eglot-symbols');
   await picker('Workspace symbol: ');
   type('t');
+  await settleInput();
   await until(() => /index not ready/.test(E.miniFlash || ''), 'the error flashed');
   Ed.feedKey('C-g'); await done();
   /* C-g while a request waits: cancelled */
@@ -446,6 +492,7 @@ test('consult-eglot-symbols: a blank input not asked, an answer for an input no 
   mx('consult-eglot-symbols');
   await picker('Workspace symbol: ');
   type('t');
+  await settleInput();
   await until(() => f.of('workspace/symbol').length === 4, 'the request');
   Ed.feedKey('C-g'); await done();
   await until(() => f.of('$/cancelRequest').length === cancels + 1, 'the request cancelled');
@@ -455,7 +502,8 @@ test('consult-eglot-symbols: a blank input not asked, an answer for an input no 
   await picker('Workspace symbol: ');
   type('t');
   Ed.feedKey('C-g'); await done();
-  await sleep(500);
+  await settleInput();
+  await f.barrier();
   assert.equal(f.of('workspace/symbol').length, 4, 'nothing asked after C-g');
   /* the server gone while the list is open: nothing asked, nothing thrown */
   Ed.lsp.timing.symbols = 50;
@@ -463,7 +511,7 @@ test('consult-eglot-symbols: a blank input not asked, an answer for an input no 
   await picker('Workspace symbol: ');
   await Ed.lsp.shutdownAll();
   type('t');
-  await sleep(200);
+  await settleInput();
   assert.equal(f.of('workspace/symbol').length, 4);
   Ed.feedKey('C-g'); await done();
 });

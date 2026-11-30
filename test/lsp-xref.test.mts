@@ -59,7 +59,8 @@ beforeEach(async () => {
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);
 });
 
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const realTimeout = setTimeout;
+const sleep = (ms: number) => new Promise(r => realTimeout(r, ms));
 const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await sleep(10); } };
 /* KEYS typed, then the command loop idle again (a find that waits on its server holds it until it ends). */
 const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await until(() => E.running === 0, 'the command to end'); await Ed.whenIdle(); };
@@ -419,10 +420,18 @@ test('implementation, type definition and declaration ask their methods; a posit
   assert.deepEqual(lineCol(a), [1, 0]);
 });
 
-test('a server that does not answer: C-g quits and cancels the request; past timing.request it says so; the frame takes keys again', async () => {
+test('a server that does not answer: C-g quits and cancels the request; past timing.request it says so; the frame takes keys again', async t => {
   const f = fake();
   const pr = project('hang', { 'a.fake': 'abc\n' });
   const a = await open(pr['a.fake']);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const expire = async () => {
+    t.mock.timers.tick(199);
+    await new Promise<void>(r => setImmediate(r));
+    assert.ok(E.running > 0, 'the command is still waiting before its deadline');
+    t.mock.timers.tick(1);
+    await until(() => E.running === 0, 'the command timed out');
+  };
   f.answer({ 'textDocument/definition': 'hang' });
   Ed.feedKey('g'); Ed.feedKey('d');
   await until(() => f.of('textDocument/definition').length === 1, 'the request');
@@ -432,7 +441,9 @@ test('a server that does not answer: C-g quits and cancels the request; past tim
   assert.equal(E.echo, 'Quit');
   await until(() => f.lines().some(l => l.method === '$/cancelRequest'), 'the cancel sent');
   Ed.lsp.timing.request = 200;
-  await keys('g d');
+  Ed.feedKey('g'); Ed.feedKey('d');
+  await until(() => f.of('textDocument/definition').length === 2, 'the request waiting for its deadline');
+  await expire();
   assert.match(E.echo, /textDocument\/definition/);
   await until(() => f.lines().filter(l => l.method === '$/cancelRequest').length === 2, 'the timed-out request cancelled');
   await keys('l');
@@ -440,8 +451,11 @@ test('a server that does not answer: C-g quits and cancels the request; past tim
   /* a server that never answers initialize: waited for at most timing.request */
   L.evalText(`(define-language-server 'slow :modes '(fake-mode) :command (list ${JSON.stringify(process.execPath)} "-e" "setInterval(() => {}, 1000)"))`);
   const b = L.call('find-file', [path.join(project('hang2', { 'b.fake': 'x\n' }).dir, 'b.fake')]);
-  assert.equal(Ed.lsp.sessionOf(b).state, 'starting');
-  await keys('g d');
+  const slow = Ed.lsp.sessionOf(b);
+  assert.equal(slow.state, 'starting');
+  Ed.feedKey('g'); Ed.feedKey('d');
+  await until(() => slow.waiters.length > 0, 'the definition waiting for initialize');
+  await expire();
   assert.match(E.echo, /^slow in .*hang2: not ready after 0\.2 s$/);
   assert.equal(E.current, b);
 });

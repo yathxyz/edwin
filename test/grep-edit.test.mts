@@ -14,7 +14,7 @@ import path from 'node:path';
 import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
-import type { FakeProc } from './fake-proc.mts';
+import type { FakeProc, ProcHandler } from './fake-proc.mts';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-grep-edit-')));
 const T = path.join(root, 'tree');
@@ -23,7 +23,7 @@ after(() => { L.evalText('(global-auto-revert-mode 0)'); for (const id of proc.r
 const resolve = (n: string) => (n.startsWith('/') ? path.normalize(n) : path.resolve(T, n));
 const writes: string[] = [];
 let stampFor: ((p: string) => string | null) | null = null;
-let truenames = 0, writeDelay = 0;
+let truenames = 0, onWrite: (() => void) | null = null;
 /* A single escaped byte in the fixture, as native Unix paths would represent it. */
 const rawName = (p: string) => p.includes('\udcff') ? Buffer.concat(p.split('\udcff').flatMap((s, i) => i ? [Buffer.from([0xff]), Buffer.from(s)] : [Buffer.from(s)])) : p;
 let pathFromBytes: ((bytes: Uint8Array) => string) | undefined;
@@ -42,8 +42,7 @@ const files = {
     const p = resolve(n);
     const content = format ? EdFileCodec.encode(text, format) : text;
     writes.push(p); fs.writeFileSync(rawName(p + '.new'), content); fs.renameSync(rawName(p + '.new'), rawName(p));
-    /* As a native write's fsync on a slow disk: the thread held for writeDelay ms. */
-    const end = performance.now() + writeDelay; while (performance.now() < end);
+    onWrite?.();
   },
   remove(n: string) { fs.rmSync(resolve(n), { force: true }); },
   list: () => [] as string[],
@@ -130,21 +129,28 @@ test('C-c C-p makes *grep* editable; C-c C-c writes the changed rows of three fi
   await keys('C-c C-k');
 });
 
-test('stamping the files of a grep as its rows come does not stall the frame', async () => {
-  fs.rmSync(T, { recursive: true, force: true });
-  for (let d = 0; d < 30; d++) {
-    fs.mkdirSync(at(`d${d}`), { recursive: true });
-    for (let i = 0; i < 100; i++) fs.writeFileSync(at(`d${d}/f${i}.txt`), 'a needle\n');
-  }
-  let stalled = 0, stamps = 0, last = Date.now();
-  const tick = setInterval(() => { const now = Date.now(); stalled = Math.max(stalled, now - last); last = now; }, 5);
-  /* envFor's look for an .envrc above the search stamps too: only the rows' files count */
-  stampFor = (p: string) => { if (!p.endsWith('/.envrc')) stamps++; return realStamp(p); };
-  try { await grep(); } finally { clearInterval(tick); stampFor = null; }
-  assert.equal(stamps, 3000, 'each file once');
-  assert.equal(gbuf().grepRows.stamps.size, 3000);
-  assert.ok(stalled < 250, `the frame stalled ${stalled} ms`);
-  console.log(`# 3000 files stamped as their rows came: the longest stall ${stalled} ms`);
+test('stamping 3000 grep files does one stamp per file as each batch arrives', async t => {
+  const paths = Array.from({ length: 3000 }, (_, i) => `f${i}.txt`);
+  const chunk = (names: string[]) => names.flatMap(name => [1, 2].map(line =>
+    JSON.stringify({ type: 'match', data: { path: { text: name }, lines: { text: 'a needle\n' }, line_number: line, submatches: [{ start: 2, end: 8 }] } }))).join('\n') + '\n';
+  let event!: ProcHandler, stamps = 0;
+  const spawn = t.mock.method(proc, 'spawn', (_argv: string[], _opts: unknown, on: ProcHandler) => { event = on; return -1; });
+  stampFor = p => p.endsWith('/.envrc') ? null : `stamp-${++stamps}`;
+  try {
+    const run = await Ed.compile.grep(CMD, T);
+    spawn.mock.restore();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    event('out', chunk(paths.slice(0, 1500)));
+    t.mock.timers.tick(30);
+    assert.equal(stamps, 1500, 'the first batch stamped its files once, before exit');
+    event('out', chunk(paths.slice(1500)) + '{"type":"summary"}\n');
+    t.mock.timers.tick(30);
+    assert.equal(stamps, 3000, 'the second batch did not restamp any file');
+    event('exit', { code: 0, signal: null, timedOut: false, truncated: false });
+    await run.exit;
+    assert.equal(stamps, 3000, 'exit does no further stamping');
+    assert.equal(gbuf().grepRows.stamps.size, 3000);
+  } finally { stampFor = null; }
 });
 
 test('a file changed since the search is refused and nothing of it is written; the others are; C-c C-k gives its rows back', async () => {
@@ -461,7 +467,7 @@ test('shell pipelines and incomplete structured searches remain read-only', asyn
   assert.equal(bytes('alpha.txt'), 'first line\nold needle one\nmiddle\nold needle two\nlast\n');
 });
 
-test('C-c C-c over many slow files writes them in slices: the frame is never held long, and *grep* is read-only until the last', async () => {
+test('C-c C-c over many slow files bounds the writes per turn; *grep* is read-only until the last', async t => {
   fs.rmSync(T, { recursive: true, force: true });
   fs.mkdirSync(T, { recursive: true });
   const N = 600;
@@ -469,13 +475,19 @@ test('C-c C-c over many slow files writes them in slices: the frame is never hel
   await grep();
   await keys('C-c C-p');
   const b = gbuf(); Ed.applyLineDiff(b, b.text.split('\n').map((l: string) => (/^f\d+\.txt:/.test(l) ? l.replace('needle', 'pin') : l)).join('\n'));
-  /* Each write as slow as an fsync on a slow disk: all of them together take well over the frame deadline. */
-  writeDelay = 3; writes.length = 0;
-  let stalled = 0, last = Date.now();
-  const tick = setInterval(() => { const now = Date.now(); stalled = Math.max(stalled, now - last); last = now; }, 5);
-  const began = Date.now();
+  // A deterministic 3 ms per write against the 5 ms slice: no more than two writes before yielding.
+  let now = 0, largest = 0;
+  const clock = t.mock.method(performance, 'now', () => now);
+  onWrite = () => { now += 3; };
+  writes.length = 0;
+  const call = Ed.runCallback;
+  Ed.runCallback = (fn: () => unknown) => {
+    const before = writes.length;
+    try { return call(fn); } finally { largest = Math.max(largest, writes.length - before); }
+  };
   try {
     for (const k of Ed.kbd('C-c C-c').split(' ')) Ed.feedKey(k); await Ed.whenIdle();
+    assert.ok(writes.length <= 2, `the first slice wrote ${writes.length} files`);
     assert.ok(b.grepEdit && b.grepEdit.writing, 'the command returned before the last slice');
     assert.match(E.echo, /^Writing the rows of \*grep\*: \d+ of 600 files$/);
     assert.ok(b.readOnly, '*grep* is read-only while its rows are written');
@@ -485,15 +497,12 @@ test('C-c C-c over many slow files writes them in slices: the frame is never hel
     const n = proc.calls.length; Ed.feedKey('g'); Ed.feedKey('r'); await Ed.whenIdle();
     assert.equal(proc.calls.length, n, 'no grep ran'); assert.match(E.echo, /being written/);
     await written();
-  } finally { clearInterval(tick); writeDelay = 0; }
-  const took = Date.now() - began;
-  assert.ok(took >= 1500, `the whole write took only ${took} ms: the stall meter saw no long write`);
-  assert.ok(stalled < 250, `the frame stalled ${stalled} ms`);
+  } finally { clock.mock.restore(); onWrite = null; Ed.runCallback = call; }
+  assert.ok(largest <= 2, `a scheduled slice wrote ${largest} files`);
   assert.equal(writes.length, N, 'each file once');
   assert.equal(E.echo, `Wrote ${N} lines in ${N} files`);
   assert.equal(bytes('f000.txt'), 'a pin\n'); assert.equal(bytes('f599.txt'), 'a pin\n');
   assert.ok(!b.grepEdit && b.readOnly, 'read-only, the editing over');
-  console.log(`# ${N} files of ${took} ms written in slices: the longest stall ${stalled} ms`);
 });
 
 test('rerunning a grep preserves unsaved rows in its old buffer', async () => {

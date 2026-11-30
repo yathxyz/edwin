@@ -150,13 +150,18 @@ struct Closing {
 #[cfg(unix)]
 fn wait_for_exits(exits: &mut [Closing]) {
     let deadline = Instant::now() + Duration::from_millis(500);
+    wait_for_exits_until(exits, || Instant::now() >= deadline);
+}
+
+#[cfg(unix)]
+fn wait_for_exits_until(exits: &mut [Closing], mut expired: impl FnMut() -> bool) {
     loop {
         let mut running = false;
         for exit in exits.iter_mut() {
             let Some(child) = exit.child.as_mut() else { continue };
             match child.try_wait() {
                 Ok(Some(_)) => (),
-                Ok(None) if Instant::now() < deadline => {
+                Ok(None) if !expired() => {
                     running = true;
                     continue;
                 }
@@ -292,10 +297,6 @@ shift
 if [ "$op" = exit ]; then
     [ "$#" = 1 ] && [ -e "$socket" ] || exit 5
     printf '%s %s %s %s\n' "$label" "$1" "$port" "$socket" >> "$log"
-    if [ "$label" = stall ]; then
-        printf '%s\n' "$$" >> "$log"
-        exec sleep 30
-    fi
 else
     [ "$#" = 2 ] && [ "$2" = 'helper 0' ] || exit 6
     : > "$socket"
@@ -370,16 +371,29 @@ fi
 
     #[test]
     fn stuck_control_command_is_bounded_killed_and_reaped() {
-        let controls = Controls::default();
-        let f = Fixture::new(&controls);
-        let socket = f.transfer("stall", "2222", 10);
-        let started = Instant::now();
-        f.controls.cleanup();
-        assert!((Duration::from_millis(400)..Duration::from_secs(5)).contains(&started.elapsed()));
-        let log = f.log();
-        let mut lines = log.lines();
-        assert_eq!(lines.next().unwrap(), format!("stall host 2222 {socket}"));
-        let pid = lines.next().unwrap().parse::<libc::pid_t>().unwrap();
+        let mut state = ControlState::default();
+        let socket = state.control_path().unwrap();
+        fs::write(&socket, "").unwrap();
+        let mut child = platform::ssh_command("/bin/sh").unwrap()
+            .args(["-c", "read -r line"]).stdin(Stdio::piped()).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let (finished, done) = std::sync::mpsc::channel();
+        let watchdog = thread::spawn(move || {
+            let timed_out = done.recv_timeout(Duration::from_secs(10)).is_err();
+            drop(stdin); // let a regressed wait finish
+            timed_out
+        });
+        let mut checks = 0;
+        wait_for_exits_until(&mut [Closing { child: Some(child), socket: socket.clone() }], || {
+            checks += 1;
+            checks == 3
+        });
+        let _ = finished.send(());
+        assert!(!watchdog.join().unwrap(), "cleanup waited for the stalled command to exit");
+        assert_eq!(checks, 3, "cleanup must give the command a chance to exit until its deadline");
+        assert!(!socket.exists());
+        fs::remove_dir(state.dir.unwrap()).unwrap();
         // SAFETY: signal zero only tests whether the fake control process still exists.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));

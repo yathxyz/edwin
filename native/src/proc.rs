@@ -1100,11 +1100,10 @@ mod tests {
         let _g = serial();
         let id = run(&["cat"], |_| {});
         assert!(write(id, b"line one\n").unwrap());
-        // 8 MiB, far more than a pipe holds, queued at once while cat has read nothing: no write blocks.
+        // Queue the entire write without flushing bytes to a pipe. The event loop will drain it.
         let big = vec![b'x'; 8 << 20];
-        let t0 = Instant::now();
         assert!(write(id, &big).unwrap());
-        assert!(t0.elapsed() < Duration::from_secs(1));
+        ST.with(|st| assert_eq!(st.borrow().procs[&id].inq.len(), 9 + big.len()));
         close_stdin(id);
         assert!(!write(id, b"late").unwrap());
         let (out, _, x) = finish(id, LONG);
@@ -1171,24 +1170,28 @@ mod tests {
     #[test]
     fn the_timeout_fires_and_kill_follows_a_child_that_ignores_term() {
         let _g = serial();
-        let t0 = Instant::now();
         let id = run(&["sleep", "30"], |s| {
             s.timeout = Some(Duration::from_millis(200))
         });
+        assert!(until_deadline().is_some(), "the child timeout must wake the event loop");
         let (_, _, x) = finish(id, LONG);
         assert!(x.timed_out);
         assert_eq!(x.signal.as_deref(), Some("TERM"));
-        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
-        // The loop slept until the deadline by itself: nothing else woke it.
-        let t0 = Instant::now();
-        let id = run(
-            &["sh", "-c", "trap '' TERM; while :; do sleep 0.05; done"],
-            |s| s.timeout = Some(Duration::from_millis(100)),
-        );
+        // Arm this deadline only after the child installed its TERM handler.
+        let id = run(&["sh", "-c", "trap '' TERM; printf '%s\\n' $$; exec sleep 30"], |_| {});
+        read_pid(id);
+        let deadline = Instant::now();
+        ST.with(|st| st.borrow_mut().procs.get_mut(&id).unwrap().deadline = Some(deadline));
+        service(&[], &[], &mut Vec::new());
+        ST.with(|st| {
+            let st = st.borrow();
+            let p = &st.procs[&id];
+            assert!(p.terminating && p.timed_out, "the timeout must first send TERM");
+            assert!(p.deadline.is_some_and(|d| d >= deadline + GRACE), "no grace period before KILL");
+        });
         let (_, _, x) = finish(id, LONG);
         assert!(x.timed_out);
         assert_eq!(x.signal.as_deref(), Some("KILL"));
-        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
     }
 
     #[test]
@@ -1286,20 +1289,26 @@ mod tests {
 
     #[test]
     fn kill_all_ends_every_child_within_its_bound() {
-        let _g = serial();
-        run(&["sleep", "30"], |_| {});
-        run(
-            &["sh", "-c", "trap '' TERM; while :; do sleep 0.05; done"],
-            |_| {},
-        );
-        let group = run(&["sh", "-c", GROUP_WITH_TERM_IGNORED], |_| {});
-        let grandchild = read_pid(group);
-        let pids: Vec<u32> = list().iter().map(|l| l.1).collect();
-        let t0 = Instant::now();
-        kill_all();
-        assert!(t0.elapsed() < Duration::from_secs(2));
-        assert_eq!(count(), 0);
-        assert!(pids.iter().all(|&p| reaped(p)));
-        assert_stopped(grandchild);
+        let worker = std::thread::spawn(|| {
+            let _g = serial();
+            run(&["sleep", "30"], |_| {});
+            run(
+                &["sh", "-c", "trap '' TERM; while :; do sleep 0.05; done"],
+                |_| {},
+            );
+            let group = run(&["sh", "-c", GROUP_WITH_TERM_IGNORED], |_| {});
+            let grandchild = read_pid(group);
+            let pids: Vec<u32> = list().iter().map(|l| l.1).collect();
+            kill_all();
+            assert_eq!(count(), 0);
+            assert!(pids.iter().all(|&p| reaped(p)));
+            assert_stopped(grandchild);
+        });
+        let end = Instant::now() + LONG;
+        while !worker.is_finished() {
+            assert!(Instant::now() < end, "shutdown did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        worker.join().unwrap();
     }
 }

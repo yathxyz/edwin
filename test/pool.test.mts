@@ -47,7 +47,7 @@ test('the thread count is min(6, CPUs - 1), at least 1 (R4.47)', () => {
 test('only demand boots an isolate; its Scheme base is available on the first job', async () => {
   assert.equal(ed.host.workers, true);
   assert.equal(P.ok, true);
-  await sleep(40);
+  assert.ok(P._slots.every((slot: { w: unknown } | undefined) => !slot?.w), 'boot has not started a worker');
   assert.equal(P.alive, 0);
   const first = await ed.eval(`(thread-run (lambda () (list #\\λ (+ 9007199254740992 1) (vector 'name "💡"))))`);
   assert.equal(ed.L.write(first), '(#\\λ 9007199254740993 #(name "💡"))');

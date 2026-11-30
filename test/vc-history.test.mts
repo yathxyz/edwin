@@ -12,6 +12,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
+import { afterReplay } from './vc-test-helpers.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -762,7 +763,7 @@ test('refused: a jj workspace, and every operation under the image\'s replay, no
     'git-stash', 'git-stash-index', 'git-stash-apply', 'git-stash-pop', 'git-stash-drop', 'git-tag-create', 'git-tag-delete'];
   Ed.proc.replay(() => { for (const c of all) { try { ps.push(Promise.resolve(L(c))); } catch (e) { ps.push(Promise.reject(e)); } } });
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
-  await new Promise(r => setTimeout(r, 5));
+  await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, k, 'no child started');
 });
 

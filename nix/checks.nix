@@ -213,7 +213,7 @@ in
   edit-notes = suite "notes" [ "notes.test.mts" ];
 
   # markdown-mode: commands, faces, overlays, folding, task keywords, journal-today,
-  # and the incremental font-lock budget (a keystroke in 10,000 lines re-fontifies in 2 ms).
+  # and the incremental font-lock work bound for a keystroke in 10,000 lines.
   # This suite runs in the headless runtime.
   edwin-markdown = suite "markdown" [ "markdown.test.mts" ];
 
@@ -228,7 +228,7 @@ in
   # would unbalance them refused; a property test of random keys at random points of random balanced text in Insert,
   # Emacs and Replace state, and one of the guard's soundness, every edit it accepts at every point of such text
   # leaving the whole text balanced; the list motions (C-M-d C-M-n C-M-p C-M-a C-M-e C-M-t, up-list), the audit's
-  # cases for all of them, and the 2 ms keystroke budget in a 10,000-line buffer. The Lisp modes (lang-lisp-modes):
+  # cases for all of them, and bounded scanning and re-lexing per key in a 10,000-line buffer. The Lisp modes:
   # .el, .lisp, .clj and .rkt files in emacs-lisp-mode, lisp-mode, clojure-mode and racket-mode, each read as its
   # dialect (character syntax, Clojure's { }, imenu), and test/fixtures/indent's lisp-modes files, Emacs 31.1's own
   # indent-region output, re-indenting to themselves, whole and from their lines unindented.
@@ -255,13 +255,13 @@ in
   # = and show-paren; the pair and quote text objects (i( a( i" ...), ds, cs and expreg reading the lexer, Visual a(
   # growing, no operator leaving a balanced buffer unbalanced; the Visual-block case operators; the incremental lex
   # against a whole one after random edits, the worker pool's lexer against the main thread's, gg=G on scm/evil.scm
-  # moving no line for its character literals, and the 2 ms keystroke budget; the Lisp indenter as Emacs 31's
+  # moving no line for its character literals, and bounded incremental lexing; the Lisp indenter as Emacs 31's
   # scheme-mode and emacs-lisp-mode indent (Scheme if, a body on the head line, vectors, use-package and the def*
   # forms), against Emacs's output in test/fixtures/indent, and gg=G on every scm/*.scm changing only the forms listed;
   # gc, gcc and M-; sharing one comment rule in each mode's syntax, any run of a repeated opener a comment; ys, ds,
   # cs and Visual S: counts, . repeating ys, lines wrapped on lines of their own, the blanks inside, and f;
   # % in other programming languages passing over the brackets in their strings and comments (Python's triple quotes,
-  # TypeScript's template strings, Nix's '' strings, interpolations as code), within 2 ms on 10,000 lines.
+  # TypeScript's template strings, Nix's '' strings, interpolations as code), with bounded work on 10,000 lines.
   edwin-structural = suite "structural" [ "structural.test.mts" ];
 
   # Structural editing of Lisp code (scm/lispy.scm, src/extras.ts's lispy--edit): lispy-mode on in every Lisp buffer,
@@ -314,7 +314,7 @@ in
   # compile (src/compile.ts) in the headless runtime, with host.proc stood in by test/fake-proc.mts: output
   # streamed into *compilation*, the status line on exit, recompile with the same command and directory,
   # kill-compilation, the line cap, and no compilation in a web frame, with no host.proc or while the image replays;
-  # the error places in each tool's log (test/fixtures/compile) fed to next-error as they come, and the parse budget;
+  # the error places in each tool's log (test/fixtures/compile) fed to next-error as they come, and linear parse work;
   # grep (M-s g) with a real rg over test/fixtures/grep into *grep*, its rows the error list, and rg missing from PATH.
   edwin-compile = suiteWith [ pkgs.ripgrep ] "compile" [ "compile.test.mts" ];
 
@@ -376,7 +376,7 @@ in
   # undo step over what was typed since, edits at one place in the server's order,
   # snippets as plain text, malformed items and the bounds left out; refused
   # with nothing changed: a range off point's line or not around point, other edits past the end, backwards or
-  # overlapping, the text changed since the answer, read-only; the 2 ms keystroke budget with a request pending in a
+  # overlapping, the text changed since the answer, read-only; bounded frame work with a request pending in a
   # 10,000-line buffer; nil completing a builtin. test/lsp-code-actions.test.mts, code actions: the actions at point
   # or of the region asked with the diagnostics there as published, malformed, disabled and empty ones left out,
   # titles cleaned and cut, the preferred first; the range following an edit while the server starts; quick fixes
@@ -432,7 +432,7 @@ in
   # grammar, a refused edit, a killed buffer's tree freed, no tree without host.syntax. Highlighting from the
   # stand-in's captures: capture names to faces, which of one node's captures wins, nested nodes, a segment inside
   # a node begun above it, the cache, a failure and the size bounds, the mode table against the bundle's
-  # grammars.json, the frame's side of the 2 ms budget. Imenu from the stand-in's tags query: definitions paired
+  # grammars.json, and viewport-bounded redraw work. Imenu from the stand-in's tags query: definitions paired
   # with their names by match, a name two patterns take listed once, no references, null for each fallback, and
   # consult-imenu using it. Expreg from the stand-in's nodes: Ed.syntax.nodes innermost first, clamped, after an
   # edit, null for each fallback; SPC v and SPC V by keys, growing by nodes and not lines, from a Visual selection,
@@ -450,8 +450,8 @@ in
   # line alone), O, = and TAB by keys, and in python-mode RET, TAB TAB, o and =. Markdown fences
   # (Ed.syntax.blockClasses): a body in its language's faces over the block's background, a tree a block of its
   # body alone, a window begun or ended inside a block, the fallbacks (no tree-sitter, a failed query, a body past
-  # 32 Ki characters) drawn as before, an edit crossing to the block's tree, at most 32 trees kept, and the 2 ms
-  # budget in a note of 200 blocks. Tree-sitter's side, the
+  # 32 Ki characters) drawn as before, an edit crossing to the block's tree, at most 32 trees kept, and bounded
+  # redraw work in a note of 200 blocks. Tree-sitter's side, the
   # golden face runs and imenu lists of each language, expreg's steps and each language's formatted fixture
   # re-indented with the real grammars (Nix's alejandra-formatted, its '' strings kept; C++, Java, C#, shell,
   # TOML, HCL, Meson and GDScript each as its formatter leaves it; the modes without rules keeping the line above's

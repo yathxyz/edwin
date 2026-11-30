@@ -98,7 +98,7 @@ process.stdin.on('data', d => {
     else if (m.method === 'textDocument/didOpen') { vers.set(p.textDocument.uri, p.textDocument.version); last = p.textDocument.uri; pub(last); }
     else if (m.method === 'textDocument/didChange') { vers.set(p.textDocument.uri, p.textDocument.version); last = p.textDocument.uri; pub(last); }
     else if (m.method === 'textDocument/didSave') pub(p.textDocument.uri);
-    else if (m.method === 'test/publish') pub(last);
+    else if (m.method === 'test/publish') { pub(last); if (m.id !== undefined) send({ jsonrpc: '2.0', id: m.id, result: null }); }
     else if (m.id !== undefined && m.method) send({ jsonrpc: '2.0', id: m.id, result: null });
   }
 });
@@ -230,8 +230,8 @@ test('placed diagnostics follow the edits until the next publish; an edit not ye
   const th = b.text.indexOf('three');
   assert.deepEqual(placedOf(b), [[th, th + 5, 2, 'fresh']]);
   f.publish([{ version: 0, diagnostics: [diag(0, 0, 0, 1, 'stale', 1)] }]);
-  Ed.lsp.sessionOf(b).conn.notify('test/publish', {});
-  await sleep(300);
+  // The reply is framed after the stale publish, so the client has already handled it.
+  await Ed.lsp.sessionOf(b).conn.request('test/publish', {}, { timeout: 30_000 });
   assert.deepEqual(placedOf(b), [[th, th + 5, 2, 'fresh']], 'the stale publish dropped');
   /* an edit not yet sent inside a range: the range holds it */
   f.publish([{ diagnostics: [diag(1, 0, 1, 3, 'across', 2)] }]);
@@ -311,7 +311,7 @@ test('flymake-show-project-diagnostics lists every file the server published for
   f.publish([{ diagnostics: [diag(0, 0, 0, 1, 'in a', 2)] }, { uri: Ed.lsp.uri(pr['lib/b.fake']), diagnostics: [diag(1, 1, 1, 2, 'in b', 1)] }]);
   const a = await open(pr['a.fake']);
   await until(() => Ed.lsp.diagnostics(a).length === 1, 'the diagnostics');
-  await sleep(100);
+  await Ed.lsp.sessionOf(a).conn.request('test/barrier', null, { timeout: 30_000 });
   await mx('flymake-show-project-diagnostics');
   assert.equal(E.current.name, `*Flymake diagnostics for project ${pr.dir}*`);
   assert.equal(listText(), 'a.fake\n  1:1  warning  in a\nlib/b.fake\n  2:2  error    in b\n');

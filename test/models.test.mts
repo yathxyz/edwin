@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
@@ -18,6 +19,7 @@ interface BackendRequest { method: string | undefined; path: string | undefined;
 /* The loopback Messages API backend and its controls; origin and other are set once it listens. */
 interface Backend {
   requests: BackendRequest[]; sawKey: number; failNext: boolean; holds: Release[]; slow: Release[]; holdOff: boolean; aborted: number;
+  resumeGptel?: Promise<void>;
   origin: string | null; other: Other | null; server: http.Server;
 }
 interface Other { requests: { path: string | undefined; hasKey: boolean; keyValue: boolean }[]; origin?: string; server: http.Server }
@@ -85,7 +87,10 @@ function makeBackend() {
     const answer = toolResult ? `Tool said: ${toolResult.content}` : lastText.includes('slow') ? 'He' : 'Hello';
     ev('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
     const parts = answer === 'Hello' ? ['Hel', 'lo'] : [answer];
-    for (const p of parts) { ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text: p } }); await sleep(10); }
+    for (const p of parts) {
+      ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text: p } });
+      if (p === 'Hel' && lastText.includes('Say hi')) await A.resumeGptel;
+    }
     if (lastText.includes('slow')) {
       /* Stay open until the client cancels (R12.8) or the test releases it. */
       if (!closed) await new Promise(r => { A.slow.push(r); res.on('close', r); });
@@ -187,7 +192,7 @@ test('R14.7, R16.15: credential handles print as their name and never give up, c
   assert.equal((await failure(c, '(credential "no-such-key")')).condition, 'user-error');
   assert.equal((await failure(c, '(credential "../etc/passwd")')).condition, 'user-error');
   assert.equal(await value(c, '(define my-cred (credential "anthropic-api-key")) my-cred'), '#<credential anthropic-api-key>');
-  await sleep(100);
+  // The call result follows the synchronous image append.
   const image = fs.readFileSync(path.join(dir.dirs.state, 'image.jsonl'), 'utf8');
   assert.match(image, /\(define my-cred \(credential \\"anthropic-api-key\\"\)\)/); assert.ok(!image.includes(KEY));
   /* R16.15: no js-eval-like escape exists; nothing returns the secret. */
@@ -409,12 +414,20 @@ test('R12.8, R12.13: cancel aborts the HTTP request; rate limits are retried; fo
   assert.equal(A.requests.filter(r => r.path === '/v1/messages').length, n + 2);
   /* At most four model requests at once; the fifth waits for a slot. */
   const before = A.requests.filter(r => r.path === '/v1/messages').length;
-  for (let i = 1; i <= 5; i++) web.send({ t: 'sample', sid: 'h' + i, tab: 't', input: 'hold ' + i });
-  for (let i = 0; i < 50 && A.holds.length < 4; i++) await sleep(20);
-  await sleep(150);
-  assert.equal(A.holds.length, 4); assert.equal(A.requests.filter(r => r.path === '/v1/messages').length, before + 4);
-  const st = (await web.call('status')).value; assert.equal(st.modelRequests, 4); assert.equal(st.modelQueued, 1);
-  await fetch(A.origin + '/release');
+  try {
+    for (let i = 1; i <= 5; i++) web.send({ t: 'sample', sid: 'h' + i, tab: 't', input: 'hold ' + i });
+    const deadline = Date.now() + 5000;
+    let st: Msg;
+    do {
+      st = (await web.call('status')).value;
+      if (st.modelRequests + st.modelQueued === 5 && A.holds.length >= 4) break;
+      await sleep(20);
+    } while (Date.now() < deadline);
+    assert.equal(st.modelRequests, 4); assert.equal(st.modelQueued, 1);
+    assert.equal(A.holds.length, 4); assert.equal(A.requests.filter(r => r.path === '/v1/messages').length, before + 4);
+  } finally {
+    await fetch(A.origin + '/release');
+  }
   const dones: Msg[] = [];
   for (let i = 1; i <= 5; i++) dones.push(await web.next(m => m.sid === 'h' + i && (m.t === 'sample.done' || m.t === 'sample.error')));
   assert.ok(dones.every(d => d.t === 'sample.done' && d.text === 'Hello'), JSON.stringify(dones));
@@ -432,7 +445,7 @@ test('R12.13: a model slot granted to a request whose thread is interrupted befo
   b.cancel();                                // b's thread was interrupted before it took the slot up
   assert.equal(g.busy, 0, 'the slot is free again');
   const c = g.acquire(); let got = false; c.promise.then(() => { got = true; });
-  await sleep(0); assert.equal(got, true, 'the next request runs at once');
+  await Promise.resolve(); assert.equal(got, true, 'the next request runs at once');
   /* A slot granted at once, cancelled the same way; a cancel twice gives back one slot only. */
   c.cancel(); c.cancel(); assert.equal(g.busy, 0);
   const d = g.acquire(), e = g.acquire(); assert.equal(g.queued, 1);
@@ -440,7 +453,9 @@ test('R12.13: a model slot granted to a request whose thread is interrupted befo
   d.cancel(); assert.equal(g.busy, 0);
 });
 
-test('R12.9, R12.14: gptel-send streams into the buffer as the agent gptel:<backend>; usage is accounted', async () => {
+test('R12.9, R12.14: gptel-send streams into the buffer as the agent gptel:<backend>; usage is accounted', async t => {
+  const resume = Promise.withResolvers<void>(); A.resumeGptel = resume.promise;
+  t.after(() => { resume.resolve(); delete A.resumeGptel; });
   const id = note('chat.md', 'Say hi');
   const f = await client({ kind: 'frame' }), w = await client();
   const o = await f.open(id); assert.equal(o.text, 'Say hi');
@@ -449,7 +464,16 @@ test('R12.9, R12.14: gptel-send streams into the buffer as the agent gptel:<back
   assert.equal(r.error, undefined, JSON.stringify(r.error)); assert.match(r.msg || '', /asking anthropic/);
   let text = 'Say hi'; const bys: Msg[] = [];
   const apply = (t: string, ops: [number, string, string][]) => { for (const [pos, del, ins] of ops) t = t.slice(0, pos) + ins + t.slice(pos + del.length); return t; };
-  for (let i = 0; i < 40 && !text.endsWith('Hello'); i++) { const e = await w.next(m => m.t === 'edits' && m.buf === id); text = apply(text, e.ops); bys.push(e.by); }
+  while (!text.endsWith('Hel')) {
+    const e = await w.next(m => m.t === 'edits' && m.buf === id);
+    text = apply(text, e.ops); bys.push(e.by);
+    assert.ok(!text.endsWith('Hello'), 'the first delta is visible before the backend can finish');
+  }
+  resume.resolve();
+  while (!text.endsWith('Hello')) {
+    const e = await w.next(m => m.t === 'edits' && m.buf === id);
+    text = apply(text, e.ops); bys.push(e.by);
+  }
   assert.equal(text, 'Say hi\n\nHello');
   assert.ok(bys.every(b => b.kind === 'agent' && b.agent === 'gptel:anthropic'), 'the separator and response belong to the agent');
   assert.equal((await w.request({ t: 'call', form: '(buffer-string)', ctx: {}, buf: id })).value, '"Say hi\\n\\nHello"');
@@ -461,7 +485,7 @@ test('R12.9, R12.14: gptel-send streams into the buffer as the agent gptel:<back
   for (let i = 0; i < 50 && (await w.request({ t: 'call', form: '(%gptel-running? (current-buffer))', ctx: {}, buf: id })).value !== '#f'; i++) await sleep(20);
   assert.equal((await w.request({ t: 'call', form: '(gptel-abort)', ctx: {}, buf: id })).msg, 'gptel: no request is running here');
   /* Accounting: one line per request, never the prompt or the key; model-usage sums them. */
-  await sleep(50);
+  // The request is no longer running, so its usage has already been appended.
   const usage = fs.readFileSync(path.join(dir.dirs.state, 'usage.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
   assert.ok(usage.length >= 10, String(usage.length));
   const gp = usage.find(l => l.caller === 'gptel' && l.backend === 'anthropic');
@@ -549,7 +573,8 @@ test('R16.19: the key appears in no log line, journal, image entry, usage line o
   const c = await client();
   await value(c, '(credential "anthropic-api-key")');
   c.close();
-  await sleep(100);
+  const closed = once(child, 'close');
+  await stopEdwind(child); await closed; // drain the logs and close the journals before scanning
   const files: string[] = [];
   const walk = (d: string) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.isFile()) files.push(p); } };
   walk(dir.dirs.state); walk(dir.dirs.notes); walk(dir.dirs.config);
@@ -615,7 +640,7 @@ test('R4.11: a backend init.scm declares with a LoadCredential name is listed, c
     /* The agent's sessions start on it too. */
     assert.equal(await value(c, '(assq-ref (%pi-session-info (%pi-session "init-backend")) (quote backend))'), '"local"');
     /* The usage line names it. */
-    await sleep(50);
+    // The request result follows usage accounting.
     const usage = fs.readFileSync(path.join(d.dirs.state, 'usage.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
     assert.ok(usage.some(l => l.backend === 'local' && l.caller === 'init-test' && l.model === 'm-init'), JSON.stringify(usage));
     assert.doesNotMatch(e.logs, /init_error/);

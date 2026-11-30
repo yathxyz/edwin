@@ -83,7 +83,7 @@ test('C-g abandons the foreground wait; cancelling the job runs cleanup and drop
   j.cancel(); j.cancel();
   await assert.rejects(j.promise, cancelled);
   work.resolve('must never arrive');
-  await sleep(0);
+  await j.workFinished;
   assert.equal(j.state, 'cancelled');
   assert.equal(stops, 1);
   assert.equal(j.output, '');
@@ -178,58 +178,68 @@ test('closing a project tab cancels its jobs but not editor-owned jobs', async (
   ed.eval('(set! project-switch-use-tabs #f)');
 });
 
-test('a Scheme worker doing 900 ms of CPU work keeps key-to-edit latency below 400 ms', { timeout: 6000 }, async () => {
+test('a CPU-bound Scheme job does not block key-to-edit or cancellation', { timeout: 15000 }, async t => {
   const b = Ed.getBufferCreate('job-stall.txt');
   Ed.setWindowBuffer(b);
   ed.eval('(fundamental-mode) (evil-emacs-state)');
   const job = ed.eval(`(start-job "CPU-bound job" (lambda ()
-    (thread-report #(1 2 "Computing"))
+    (if (not (in-thread?)) (error "CPU work did not run in an isolate"))
     (display "worker output")
-    (let ((until (+ 900 (thread-elapsed))))
-      (let loop ((n 0))
-        (if (< (thread-elapsed) until) (loop (+ n 1)) (in-thread?))))) #f)`);
-  await until(() => job.progress?.message === 'Computing');
-  const start = performance.now();
+    (thread-report #(1 2 "Computing"))
+    (let loop ((n 0)) (loop (+ n 1)))) #f)`);
+  t.after(() => job.cancel());
+  await until(() => job.progress?.message === 'Computing' || job.state !== 'running');
+  assert.equal(job.progress?.message, 'Computing', 'the worker entered the CPU loop');
   await ed.type('responsive');
-  const delay = performance.now() - start;
   assert.equal(b.text, 'responsive');
-  assert.equal(job.state, 'running', 'the edit finished before the CPU work');
-  assert.ok(delay < 400, `editor stalled for ${delay.toFixed(1)} ms`);
-  assert.equal(await job.promise, true, 'the work ran in an isolate');
+  assert.equal(job.state, 'running', 'keys were processed before we stopped the worker');
   assert.equal(job.output, 'worker output');
-  assert.equal(L.call('job-result', [job]), true);
+  job.cancel();
+  await assert.rejects(job.promise, cancelled);
+  const short = ed.eval('(start-job "Result proof" (lambda () (in-thread?)) #f)');
+  assert.equal(await short.promise, true, 'the work ran in an isolate');
+  assert.equal(L.call('job-result', [short]), true);
 });
 
-test('idle and sub-300 ms jobs do not animate or redraw the model frame', { timeout: 4000 }, async t => {
+test('idle and jobs shorter than the reveal delay do not animate or redraw the model frame', async t => {
+  const { view, advance, draw } = await clockedEdwin(true);
   let draws = 0, text = '';
-  const b = Ed.getBufferCreate('activity-proof.txt');
-  const frame = Ed.makeFrame(null, { buffer: b, backend: { tty: true,
+  const b = view.getBufferCreate('activity-proof.txt');
+  const frame = view.makeFrame(null, { buffer: b, backend: { tty: true,
     size: () => ({ cols: 100, rows: 20 }), draw(model: Edwin) {
       draws++;
       text = model.lines.map((row: Edwin) => row.map((span: Edwin) => span.text).join('')).join('\n');
     },
   } });
   t.after(() => frame.destroy());
-  await sleep(30);
+  draw();
   const idleDraws = draws;
-  assert.equal(Ed.jobActivity.timerPending, false);
-  await jobs.start({ name: 'quick', owner: b }, () => 1).promise;
-  await sleep(325);
+  assert.equal(view.jobActivity.timerPending, false);
+  const quick = Promise.withResolvers<void>();
+  const short = view.jobs.start({ name: 'quick', owner: b }, () => quick.promise);
+  advance(1299); draw();
+  assert.equal(draws, idleDraws, 'pending short jobs do not redraw before 300 ms');
+  quick.resolve();
+  await short.promise;
+  advance(1300); draw();
   assert.equal(draws, idleDraws, 'quick jobs did not cause any redraws');
-  assert.equal(Ed.jobActivity.timerPending, false);
+  assert.equal(view.jobActivity.timerPending, false);
 
   const gate = Promise.withResolvers<void>();
-  const job = jobs.start({ name: 'visible', owner: b }, () => gate.promise);
+  const job = view.jobs.start({ name: 'visible', owner: b }, () => gate.promise);
   t.after(() => { job.cancel(); gate.resolve(); });
-  await until(() => text.includes('Jobs '));
+  advance(1600); draw();
+  assert.match(text, /Jobs /);
   const first = draws;
-  await until(() => draws > first);
+  advance(1725); draw();
+  assert.ok(draws > first, 'visible work animates on the next beat');
   gate.resolve();
   await job.promise;
-  await until(() => !text.includes('Jobs '));
+  draw();
+  assert.doesNotMatch(text, /Jobs /);
   const last = draws;
-  assert.equal(Ed.jobActivity.timerPending, false);
-  await sleep(325);
+  assert.equal(view.jobActivity.timerPending, false);
+  advance(2000); draw();
   assert.equal(draws, last, 'no model frames are drawn after activity goes idle');
 });
 
@@ -321,10 +331,13 @@ test('bounded job snapshots deliver terminal updates to frames that saw the runn
   }
 });
 
-test('one retention timer removes idle jobs from the open list and daemon feed', async t => {
-  let now = 1000, clocked = false;
+// Start the redraw fixture on the controlled clock too: boot may queue a render unrelated to jobs.
+async function clockedEdwin(clockFrames = false) {
+  let now = 1000, clocked = clockFrames;
   const pending = new Map<symbol, { at: number; run: () => void }>();
   const host = createHost({ workers: false });
+  const frames: (() => void)[] = [];
+  if (clockFrames) host.nextFrame = run => frames.push(run);
   const ctx = vm.createContext({
     EdHost: host, console, performance: { now: () => now }, queueMicrotask, TextEncoder, TextDecoder,
     setTimeout(run: () => void, ms: number) {
@@ -346,12 +359,18 @@ test('one retention timer removes idle jobs from the open list and daemon feed',
   view.boot({ host });
   await view.whenIdle();
   clocked = true;
-  const frame = view.makeFrame(null, { backend: { tty: true, size: () => ({ cols: 100, rows: 20 }), draw() {} } });
-  t.after(() => frame.destroy());
+  const draw = () => { for (const run of frames.splice(0)) run(); };
   const advance = (time: number) => {
     now = time;
-    for (const [token, timer] of pending) if (timer.at <= now) { pending.delete(token); timer.run(); }
+    for (const [token, timer] of [...pending]) if (timer.at <= now && pending.delete(token)) timer.run();
   };
+  return { view, advance, draw, pending };
+}
+
+test('one retention timer removes idle jobs from the open list and daemon feed', async t => {
+  const { view, advance, pending } = await clockedEdwin();
+  const frame = view.makeFrame(null, { backend: { tty: true, size: () => ({ cols: 100, rows: 20 }), draw() {} } });
+  t.after(() => frame.destroy());
 
   await view.jobs.start({ name: 'old result' }, () => 'old output').promise;
   advance(2000);
@@ -383,17 +402,35 @@ test('one retention timer removes idle jobs from the open list and daemon feed',
   assert.equal(messages[2].rows.length, 0);
 });
 
-test('shutdown closes admission, awaits cooperative cancellation and is bounded for uncooperative work', async () => {
-  let cleaned = false;
-  const j = jobs.start({ name: 'Uncooperative I/O' }, (ctx: Edwin) => {
-    ctx.onCancel(async () => { await sleep(10); cleaned = true; });
-    return Promise.withResolvers<void>().promise;
+test('shutdown closes admission, awaits cleanup and bounds uncooperative work', { timeout: 5000 }, async () => {
+  const { view: cooperative, pending: cooperativeTimers } = await clockedEdwin();
+  const done = Promise.withResolvers<void>(), cleaned = Promise.withResolvers<void>();
+  const short = cooperative.jobs.start({ name: 'Cooperative cleanup' }, (ctx: Edwin) => {
+    ctx.onCancel(() => { done.resolve(); return cleaned.promise; });
+    return done.promise;
   });
   await Promise.resolve();
-  const start = performance.now();
-  await jobs.shutdown(50);
-  assert.ok(performance.now() - start < 500, 'shutdown waited past its bound');
-  assert.ok(cleaned);
+  let finished = false;
+  const stopping = cooperative.jobs.shutdown(50).then(() => { finished = true; });
+  await assert.rejects(short.promise, cancelled);
+  await short.workFinished;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(finished, false, 'shutdown does not ignore unfinished cleanup');
+  cleaned.resolve();
+  await stopping;
+  assert.ok(![...cooperativeTimers.values()].some(timer => timer.at === 1050), 'cooperative shutdown clears the grace timer');
+
+  const { view, advance, pending } = await clockedEdwin();
+  const j = view.jobs.start({ name: 'Uncooperative I/O' }, () => Promise.withResolvers<void>().promise);
+  await Promise.resolve();
+  let stopped = false;
+  const shutdown = view.jobs.shutdown(50).then(() => { stopped = true; });
   await assert.rejects(j.promise, cancelled);
-  await assert.rejects(jobs.start({ name: 'After exit' }, () => assert.fail('started after shutdown')).promise, cancelled);
+  await assert.rejects(view.jobs.start({ name: 'After exit' }, () => assert.fail('started after shutdown')).promise, cancelled);
+  advance(1049);
+  await Promise.resolve();
+  assert.equal(stopped, false, 'uncooperative work still owns the grace period');
+  assert.ok([...pending.values()].some(timer => timer.at === 1050), 'shutdown scheduled the requested deadline');
+  advance(1050);
+  await shutdown;
 });

@@ -18,6 +18,7 @@
 // One Edwin per process, so the cases run in order on fresh buffers.
 // Run: node --test test/structural.test.mts
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -53,6 +54,16 @@ async function press(keys: string[]) {
     else await ed.type(k);
 }
 const C = Ed.C;
+/* Count overlapping class writes as work, not just the size of the resulting array. */
+function lexFillWork(t: TestContext) {
+  let filled = 0;
+  const fill = Uint8Array.prototype.fill;
+  t.mock.method(Uint8Array.prototype, 'fill', function (this: Uint8Array, value: number, from = 0, to = this.length) {
+    filled += to - from;
+    return fill.call(this, value, from, to);
+  });
+  return () => filled;
+}
 const classes = (t: string) => Array.from(Ed.lex(t) as Uint8Array);
 /* The class of each character of T from FROM to TO, as one string of class numbers. */
 const span = (t: string, cls: number[], from: number, to: number) => cls.slice(from, to).join('');
@@ -165,7 +176,7 @@ test('B4: [ ] are brackets for the motions, up-list, the depths and %', async ()
   assert.equal(ed.text(), '(a X[b c] d)\n', 'from inside, % goes to the next bracket on the line, ], and on to its [');
 });
 
-test('B5: #; comments out the next datum: a list, a vector, an atom, a string, a quoted datum, a character literal, over lines', () => {
+test('B5: #; comments out the next datum: a list, a vector, an atom, a string, a quoted datum, a character literal, over lines', ctx => {
   const t = '(a #;(b) c)', cls = classes(t);
   assert.equal(span(t, cls, 3, 8), all(C.CMT, 5));
   assert.equal(cls[10], C.PAR);
@@ -184,10 +195,11 @@ test('B5: #; comments out the next datum: a list, a vector, an atom, a string, a
     assert.notEqual(c[end + 1], C.CMT, `${JSON.stringify(u)}: the datum after it is code`);
     assert.equal(Ed.forwardSexp(u, c, from), from === 0 ? u.length : end + 2, `${JSON.stringify(u)}: C-M-f crosses the comment and the next datum`);
   }
-  // A run of #; is lexed in linear time: each character is filled once (the quadratic fill took about 1.2 s).
-  const run = '#;'.repeat(200000) + 'x '.repeat(200000), t0 = performance.now(), rc = Ed.lex(run) as Uint8Array, ms = performance.now() - t0;
+  // A run of #; must not fill ranges that overlap: at most one comment paint and one atom paint.
+  const count = 4096, run = '#;'.repeat(count) + 'x '.repeat(count), filled = lexFillWork(ctx);
+  const rc = Ed.lex(run) as Uint8Array;
   assert.ok(rc.every((k: number, q: number) => k === C.CMT || run[q] === ' '));
-  assert.ok(ms < 600, `${ms.toFixed(0)} ms for 200,000 #; and their data`);
+  assert.ok(filled() <= run.length + count, `${filled()} class writes for ${run.length} characters`);
   // Two in a row comment out the two data after them; the third stays.
   const two = '#;#;a b c', tc = classes(two);
   assert.equal(span(two, tc, 0, 7), '1111111');
@@ -292,25 +304,26 @@ test('gg=G on scm/evil.scm: its character literals no longer move any line', asy
   assert.deepEqual(real, neutral);
 });
 
-test('a keystroke in a 10,000-line Scheme buffer re-lexes in 2 ms (median of 50)', async () => {
+test('a local Scheme edit re-lexes only nearby forms in a 10,000-line buffer', async t => {
   const form = (i: number) => `(define (f${i} x)\n  "Doc ${i}."\n  (let ([y #\\(] [z #\\"])\n    #;(old ${i})\n    (list x y z ${i})))\n`;
   let text = ''; for (let i = 0; i < 2000; i++) text += form(i);
   const b = await buffer('scm', text);
   assert.equal(text.split('\n').length - 1, 10000);
   Ed.lexOf(b);
-  ed.eval(`(goto-char ${text.indexOf('(list x y z 1000)') + 6})`);
-  await ed.type('i');
-  const times = [];
+  const at = text.indexOf('(list x y z 1000)') + '(list x y z '.length;
+  // Grow the class arrays once, then alternate a number and an identifier with one-character edits.
+  Ed.replaceText(b, at, at, 'x');
+  Ed.lexOf(b);
+  const filled = lexFillWork(t), rope = b.rope.constructor, flattens = rope.flattens;
+  const maxWrites = 4 * form(1000).length; // up to two forms' classes and their depth resets
   for (let i = 0; i < 50; i++) {
-    const t0 = performance.now();
-    await ed.type(i % 2 ? 'x' : ' ');
-    Ed.lexOf(b);
-    times.push(performance.now() - t0);
+    const before = filled();
+    Ed.replaceText(b, at, at + 1, i % 2 ? 'x' : ' ');
+    const cls = Ed.lexOf(b);
+    assert.ok(filled() - before <= maxWrites, `${filled() - before} class and depth writes, limit ${maxWrites}`);
+    assert.equal(cls[at + 1], i % 2 ? C.PLAIN : C.NUM, `lex follows edit ${i}`);
   }
-  await ed.keys('ESC');
-  times.sort((a, c) => a - c);
-  console.log(`Lisp lex: median ${times[25].toFixed(3)} ms per keystroke, max ${times[49].toFixed(3)} ms`);
-  assert.ok(times[25] <= 2, `median ${times[25]} ms`);
+  assert.equal(rope.flattens - flattens, 0, 'incremental lex does not flatten the buffer');
 });
 
 /* se-pair-objects: the delimiter text objects (i( a( i[ i{ i" ...), ds and cs, and expreg read the lexer in Lisp
@@ -777,11 +790,18 @@ test('B6: M-; on a region of mixed lines comments them all, as gc; on a blank li
   assert.equal(ed.text(), '\n');
 });
 
-test('B6: M-; with a negative count takes the lines above, none on the first line, and returns at once', async () => {
-  // C-u - M-; on a commented last line: comment-toggle-lines once counted up to -1 and ran into the 8 s limit.
+test('B6: M-; with a negative count takes the lines above and does no line work on the first line', async () => {
+  // C-u - M-; on a commented last line: comment-toggle-lines once tried to count up to -1.
   await buffer('scm', ';; a\n');
   ed.eval('(evil-emacs-state)');
-  const t0 = Date.now();
+  const forwardLine = ed.L.get('forward-line');
+  let steps = 0;
+  ed.L.set('forward-line', new Proxy(forwardLine, {
+    apply(target, self, args) {
+      assert.ok(++steps <= 8, 'a negative count must not loop over lines at the end of the buffer');
+      return Reflect.apply(target, self, args);
+    },
+  }));
   try {
     await ed.keys('C-u');
     await ed.keys('-');
@@ -791,8 +811,11 @@ test('B6: M-; with a negative count takes the lines above, none on the first lin
     ed.eval('(comment-line -1)');
     ed.eval('(comment-toggle-lines (point) -1)');
     assert.equal(ed.text(), ';; a\n');
-  } finally { ed.eval('(evil-normal-state)'); }
-  assert.ok(Date.now() - t0 < 4000, `${Date.now() - t0} ms`);
+    assert.ok(steps <= 8, `${steps} line motions for a negative count on the first line`);
+  } finally {
+    ed.L.set('forward-line', forwardLine);
+    ed.eval('(evil-normal-state)');
+  }
   // From the third line, -2 comments the two above and -5 stops at the first line.
   await buffer('scm', 'a\nb\nc\n');
   ed.eval('(begin (forward-line 2) (comment-line -2))');
@@ -1134,13 +1157,13 @@ test('B11: relexing across a multiline interpolation does not reuse code in a di
   assert.deepEqual(classes(), before);
 });
 
-test('B11: % after a keystroke in a 10,000-line Python, TypeScript or Nix buffer within 2 ms (median of 50)', async () => {
-  const BLOCKS: [string, (i: number) => string][] = [
-    ['py', i => `def f${i}(x):\n    """Doc (${i}."""\n    s = "]" + '['  # )\n    return [x, {${i}: (s)}]\n\n`],
-    ['ts', i => `function f${i}(x: number) {\n  const s = "}" + '{'; // )\n  return \`\${x}(\${[${i}]}\`;\n}\n/* ( */\n`],
-    ['nix', i => `{ a${i} = "}\${toString ${i}}";\n  b = ''\n    { ''\${x} ]\n  ''; # (\n}\n`],
-  ];
-  for (const [ext, block] of BLOCKS) {
+const matchingBlocks: [string, (i: number) => string][] = [
+  ['py', i => `def f${i}(x):\n    """Doc (${i}."""\n    s = "]" + '['  # )\n    return [x, {${i}: (s)}]\n\n`],
+  ['ts', i => `function f${i}(x: number) {\n  const s = "}" + '{'; // )\n  return \`\${x}(\${[${i}]}\`;\n}\n/* ( */\n`],
+  ['nix', i => `{ a${i} = "}\${toString ${i}}";\n  b = ''\n    { ''\${x} ]\n  ''; # (\n}\n`],
+];
+for (const [ext, block] of matchingBlocks) {
+  test(`B11: % after a keystroke reuses lexical checkpoints in a 10,000-line ${ext} buffer`, async t => {
     let text = ''; for (let i = 0; i < 2000; i++) text += block(i);
     assert.equal(text.split('\n').length - 1, 10000, ext);
     const b = await buffer(ext, text);
@@ -1150,17 +1173,15 @@ test('B11: % after a keystroke in a 10,000-line Python, TypeScript or Nix buffer
     b.pt = at;
     await ed.type('%');
     assert.equal(ed.point(), want, `${ext}: % on the first line of a block`);
-    const times = [];
+    const filled = lexFillWork(t);
+    const maxWrites = 8192; // room for several 1 KiB checkpoints, not a whole file of quotes and comments
     for (let i = 0; i < 50; i++) {
       if (i % 2) Ed.replaceText(b, end - 1, end, ''); else Ed.replaceText(b, end - 1, end - 1, ' ');
       b.pt = at;
-      const t0 = performance.now();
+      const before = filled();
       await ed.type('%');
-      times.push(performance.now() - t0);
+      assert.ok(filled() - before <= maxWrites, `${ext}: ${filled() - before} class writes, limit ${maxWrites}`);
       assert.equal(ed.point(), want, `${ext}: % after keystroke ${i}`);
     }
-    times.sort((x, y) => x - y);
-    console.log(`${ext}: % after a keystroke in 10,000 lines: median ${times[25].toFixed(3)} ms, max ${times[49].toFixed(3)} ms`);
-    assert.ok(times[25] <= 2, `${ext}: median ${times[25]} ms`);
-  }
-});
+  });
+}

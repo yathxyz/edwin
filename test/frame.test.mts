@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { setImmediate as ioTurn } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import { makeDir, startEdwind, stopEdwind, EditClient, EDWIN, transport } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild, ClientOptions, FakeSocket } from './edit-client.mts';
@@ -549,7 +550,7 @@ test('randomised convergence: 200 interleaved steps of frame and writer edits en
     const k = r.int(0, 9);
     if (k < 4) { const op = randOp(r, b.text); if (op) Ed.applyOps(b, [op], 'local'); }
     else if (k < 8) { const op = randOp(r, w.text); if (op) w.local([op]); }
-    else await sleep(r.int(0, 3));
+    else await ioTurn(); // let either replica receive replies without imposing a delay
   }
   await settled(b); await w.settled();
   await until(() => b.sver === w.sver, 'both replicas at the same version');
@@ -674,7 +675,9 @@ test('R6.15-R6.18 undo by group: u takes a whole group back, C-r redoes, a parti
   assert.match(messages(), /Undo \(partial/);
   assert.equal(await serverText(id), 'abc\n');
   /* Nothing of ours left to undo locally: the server fallback answers. */
-  await keys('u'); await sleep(200);
+  const before = messages().length;
+  await keys('u');
+  await until(() => /^(Undo(?: \(partial.*\))?|No further undo information)$/m.test(messages().slice(before)), 'the server undo reply');
   assert.ok(b.text === 'abc\n' || b.text === 'PQabc\n');
   w.close();
 });
@@ -917,7 +920,8 @@ test('hypernotes H1: C-c C-c runs a Markdown block in edwind; the result arrives
   await until(() => /```result \{of=a\}\n"xy"\n```\n$/.test(md.text), 'the markdown result');
   await until(() => /a: "xy"/.test(messages()), 'the message');
   /* The note's definition stayed in edwind's note environment: no image message brought it to this frame. */
-  await sleep(100);
+  assert.equal((await sync.call({ form: '(define h1-image-barrier #t)' })).error, undefined);
+  await until(() => L.get('h1-image-barrier') === true, 'a subsequent image entry');
   assert.equal(L.get('h1-x'), undefined);
 });
 

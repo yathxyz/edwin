@@ -824,41 +824,66 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn query_stdin_probe() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let Some(gate) = std::env::var_os("EDWIN_TEST_PROGRAM_STDIN_GATE") else { return };
+        let mut gate = UnixStream::connect(gate).unwrap();
+        println!("probe-ready");
+        gate.read_exact(&mut [0]).unwrap();
+        let stdin = io::stdin();
+        let mut p = libc::pollfd { fd: stdin.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: poll reads and updates one live stdin descriptor.
+        let n = unsafe { libc::poll(&mut p, 1, 0) };
+        assert!(n >= 0);
+        println!("{}", if n == 0 { "probe-open" } else { "probe-eof" });
+        assert_eq!(stdin.read_line(&mut String::new()).unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn query_stdin_stays_open_until_cancellation() {
+        use std::os::unix::net::UnixListener;
+
+        let gate = std::env::temp_dir().join(format!("edwin-stdin-{}", std::process::id()));
+        let _ = std::fs::remove_file(&gate);
+        let listener = UnixListener::bind(&gate).unwrap();
+        let probe = format!("{}::query_stdin_probe", module_path!().split_once("::").unwrap().1);
         for keep_stdin in [false, true] {
             let mut state = Shared::default();
-            let ready = std::cell::Cell::new(None::<Instant>);
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let released = std::cell::Cell::new(false);
+            let deadline = Instant::now() + Duration::from_secs(10);
             let remaining = || {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(Status::Timeout);
+                let output = &state.pending.lock().unwrap().output[0];
+                let has = |mark: &[u8]| output.windows(mark.len()).any(|w| w == mark);
+                if !released.get() && has(b"probe-ready\n") {
+                    listener.accept().unwrap().0.write_all(b"!").unwrap();
+                    released.set(true);
                 }
-                if keep_stdin && state.pending.lock().unwrap().output[0].starts_with(b"ready") {
-                    let ready_at = ready.get().unwrap_or_else(|| {
-                        ready.set(Some(now));
-                        now
-                    });
-                    if now - ready_at >= Duration::from_millis(100) {
-                        return Err(Status::Cancelled);
-                    }
+                if keep_stdin && has(b"probe-open\n") {
+                    return Err(Status::Cancelled);
                 }
-                Ok(deadline - now)
+                deadline.checked_duration_since(Instant::now()).ok_or(Status::Timeout)
             };
-            let command = platform::ssh_command("/bin/sh").map(|mut command| {
-                command.args(["-c", "printf ready; read -r line; printf eof"]);
-                command
-            });
+            let command = platform::ssh_command(std::env::current_exe().unwrap().to_str().unwrap())
+                .map(|mut command| {
+                    command.args(["--exact", &probe, "--nocapture"])
+                        .env("EDWIN_TEST_PROGRAM_STDIN_GATE", &gate);
+                    command
+                });
             let mode = if keep_stdin { Stdin::KeepOpen } else { Stdin::CloseAfterInput };
             let status = run_command(command, Upload::default(), mode, &remaining, &state);
             let stdout = &state.pending.get_mut().unwrap().output[0];
+            let stdout = String::from_utf8_lossy(stdout);
             if keep_stdin {
-                assert!(matches!(status, Status::Cancelled));
-                assert!(stdout.starts_with(b"ready"));
+                assert!(matches!(status, Status::Cancelled), "stdin did not stay open: {stdout:?}");
+                assert!(stdout.lines().any(|line| line == "probe-open"), "{stdout:?}");
             } else {
-                assert!(matches!(status, Status::Exited(Some(0))));
-                assert_eq!(stdout.as_slice(), b"readyeof");
+                assert!(matches!(status, Status::Exited(Some(0))), "stdin did not reach EOF: {stdout:?}");
+                assert!(stdout.lines().any(|line| line == "probe-eof"), "{stdout:?}");
             }
         }
+        std::fs::remove_file(gate).unwrap();
     }
 }

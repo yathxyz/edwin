@@ -9,6 +9,7 @@
 // kill, a crash and start again), the sync kinds a server may ask for, the refusals, and nil from nixpkgs (when
 // EDWIN_LSP_REAL names it) finding a definition after edits around astral characters.
 import { test, after, beforeEach } from 'node:test';
+import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -54,7 +55,8 @@ beforeEach(async () => {
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);
 });
 
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const realTimeout = setTimeout;
+const sleep = (ms: number) => new Promise(r => realTimeout(r, ms));
 const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await sleep(10); } };
 
 /* The stand-in: node SCRIPT LOG SYNC. SYNC is the textDocumentSync it answers, as JSON ("absent" for none). Each
@@ -88,7 +90,7 @@ function apply(m) {
   if (m.method === 'textDocument/didOpen') {
     if (docs.has(td.uri)) note('error opened twice ' + td.uri);
     docs.set(td.uri, { text: td.text, version: td.version, languageId: td.languageId });
-    if (crashNow) setTimeout(() => process.exit(3), 20);
+    if (crashNow) process.exit(3);
   } else if (m.method === 'textDocument/didChange') {
     const d = docs.get(td.uri);
     if (!d) return note('error change to a document not open ' + td.uri);
@@ -160,9 +162,9 @@ const visit = (p: string) => L.call('find-file', [p]) as EdBufferLike;
 type EdBufferLike = { text: string; ver: number; file: string | null; mode: string; pt: number; mark: number | null; modified: boolean; name: string };
 const uriOf = (p: string) => Ed.lsp.uri(p);
 const on = (b: EdBufferLike) => L.truthy(Ed.localValue(b, 'eglot-enabled'));
-/* What the server holds of B, once B's changes are sent. */
-async function held(b: EdBufferLike) {
-  Ed.lsp.flush(b);
+/* What the server holds of B; normally send B's pending changes first. */
+async function held(b: EdBufferLike, flush = true) {
+  if (flush) Ed.lsp.flush(b);
   const s = Ed.lsp.sessionOf(b);
   return await s.conn.request('fake/text', { uri: uriOf(b.file!) }) as { text: string; version: number; languageId: string } | null;
 }
@@ -194,7 +196,7 @@ test('visiting a file whose mode has a server turns eglot-mode on; didOpen once 
   assert.equal(Ed.lsp.languageId('nix-mode'), 'nix');
 });
 
-test('known answers: incremental ranges in UTF-16 units, across an astral character, a combining mark, \\r\\n and a lone \\r', async () => {
+test('known answers: incremental ranges in UTF-16 units, across an astral character, a combining mark, \\r\\n and a lone \\r', async t => {
   const f = fake({ openClose: true, change: 2 });
   const p = project('known', 'k.fake', 'a😀b\r\nxy\rz\né!');
   const b = visit(p);
@@ -222,12 +224,16 @@ test('known answers: incremental ranges in UTF-16 units, across an astral charac
 
   /* two edits within timing.change: one didChange, sent once the time has passed */
   Ed.lsp.timing.change = 80;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const k = f.of('textDocument/didChange').length;
   b.pt = 0; Ed.insertText(b, '1'); Ed.insertText(b, '2');
-  await sleep(30);
+  t.mock.timers.tick(79);
+  await held(b, false);
   assert.equal(f.of('textDocument/didChange').length, k, 'nothing sent before the idle time');
-  await until(() => f.of('textDocument/didChange').length === k + 1, 'the change after the idle time');
-  await sleep(120);
+  t.mock.timers.tick(1);
+  assert.equal((await held(b, false))!.text, b.text, 'the change was sent at the idle deadline');
+  t.mock.timers.tick(80);
+  await held(b, false);
   assert.equal(f.of('textDocument/didChange').length, k + 1, 'one change for both edits');
   assert.deepEqual(last(), [{ range: { start: at(0, 0), end: at(0, 0) }, text: '12' }]);
   assert.equal((await held(b))!.text, b.text);
@@ -250,12 +256,13 @@ const op = fc.oneof(
 );
 type Op = { k: 'ins'; at: number; s: string } | { k: 'del'; at: number; n: number } | { k: 'rep'; at: number; n: number; s: string } | { k: 'set'; s: string } | { k: 'forget' } | { k: 'flush' } | { k: 'save' } | { k: 'undo' } | { k: 'redo' };
 const whole = (t: string, p: number) => (p > 0 && p < t.length && (t.charCodeAt(p) & 0xfc00) === 0xdc00 ? p - 1 : p);
-async function randomRuns(sync: unknown, dir: string) {
+async function randomRuns(test: TestContext, sync: unknown, dir: string) {
   const f = fake(sync);
   const p = project(dir, 'r.fake', 'start\n');
   const b = visit(p);
   await Ed.lsp.ready(Ed.lsp.sessionOf(b));
   Ed.lsp.timing.change = 5;
+  test.mock.timers.enable({ apis: ['setTimeout'] });
   let runs = 0, undos = 0;
   await fc.assert(fc.asyncProperty(fc.string({ maxLength: 20 }).map((s: string) => s.replace(/[\ud800-\udfff]/g, 'u')), fc.array(op, { maxLength: 25 }), fc.boolean(), async (init: string, ops: Op[], idle: boolean) => {
     runs++;
@@ -270,17 +277,16 @@ async function randomRuns(sync: unknown, dir: string) {
       else if (o.k === 'set') b.text = o.s;
       else if (o.k === 'forget') { Ed.clearEditLog(b); Ed.clearUndo(b); }
       else if (o.k === 'flush') Ed.lsp.flush(b);
-      else if (o.k === 'save') { run('save-buffer', b); }
+      else if (o.k === 'save') { await run('save-buffer', b); }
       else if (o.k === 'undo' || o.k === 'redo') {
         const current = history.current(b), node = history.nodes(b).find((n: { id: number }) => n.id === current);
         if (o.k === 'undo' && node.parent !== null) { Ed.undoStep(b); undos++; }
         else if (o.k === 'redo' && node.preferred !== null) { Ed.redoStep(b); undos++; }
       }
       if (before && Ed.changedSince(b, before.ver)) Ed.recordUndo(b, before, false);
-      if (o.k === 'flush' || o.k === 'save') await sleep(0);
     }
-    if (idle) await sleep(10);   // sent by the idle timer, else by the flush below
-    const got = await held(b);
+    if (idle) test.mock.timers.tick(Ed.lsp.timing.change);
+    const got = await held(b, !idle);
     assert.equal(got!.text, b.text);
     assert.ok(got!.version <= b.ver, 'a version the buffer had (an edit undone by another sends nothing)');
   }), { numRuns: Number(process.env.LSP_DOC_RUNS || 60) });
@@ -290,14 +296,14 @@ async function randomRuns(sync: unknown, dir: string) {
   return f;
 }
 
-test('fast-check, incremental sync: the server\'s text is the buffer\'s after random edits', async () => {
-  const f = await randomRuns({ openClose: true, change: 2, save: { includeText: true } }, 'random-inc');
+test('fast-check, incremental sync: the server\'s text is the buffer\'s after random edits', async t => {
+  const f = await randomRuns(t, { openClose: true, change: 2, save: { includeText: true } }, 'random-inc');
   assert.ok(f.of('textDocument/didChange').every(c => c.contentChanges!.length === 1 && c.contentChanges![0].range), 'every change is one range');
   assert.ok(f.of('textDocument/didSave').length > 0 && f.of('textDocument/didSave').every(s => typeof s.text === 'string'), 'saves told, with the text the server asked for');
 });
 
-test('fast-check, whole-text sync: the server\'s text is the buffer\'s after random edits', async () => {
-  const f = await randomRuns(1, 'random-full');
+test('fast-check, whole-text sync: the server\'s text is the buffer\'s after random edits', async t => {
+  const f = await randomRuns(t, 1, 'random-full');
   assert.ok(f.of('textDocument/didChange').every(c => c.contentChanges!.length === 1 && !c.contentChanges![0].range), 'every change is the whole text');
   assert.ok(f.of('textDocument/didSave').length > 0 && f.of('textDocument/didSave').every(s => s.text === undefined), 'a number asks for saves without the text');
 });
@@ -393,8 +399,9 @@ test('eglot-mode off and on, a major mode changed, a kill: didClose, and didOpen
   assert.deepEqual(g.errors(), []);
 });
 
-test('a crash: the new process gets didOpen with the text as it is then, edits made while it was down included', async () => {
+test('a crash: the new process gets didOpen with the text as it is then, edits made while it was down included', async t => {
   Ed.lsp.timing.restartDelay = 100;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fake(2, { crash: 'crash-once' });
   const p = project('crash', 'a.fake', 'before\n');
   const b = visit(p);
@@ -404,6 +411,7 @@ test('a crash: the new process gets didOpen with the text as it is then, edits m
   await until(() => s.state === 'restarting', 'the crash');
   b.pt = 0; Ed.insertText(b, 'while down ');
   Ed.lsp.flush(b);   // nothing to send to: dropped, no error
+  t.mock.timers.tick(Ed.lsp.timing.restartDelay);
   await until(() => s.state === 'running' && s.proc !== first, 'the start again');
   await until(() => f.of('textDocument/didOpen').length === 2, 'the new process logged its didOpen');   // its log is written as it reads
   const opens = f.of('textDocument/didOpen');
@@ -452,7 +460,7 @@ test('eglot-mode turns on by itself only where a server can start: no server for
   /* while the image replays: nothing started, no error, off */
   const p = project('refuse', 'b.fake', 'x');
   const b = Ed.proc.replay(() => visit(p));
-  await sleep(5);   // the replay's window closes on the loop's next turn
+  await until(() => !Ed.proc.refusal(), 'the replay guard cleared');
   assert.equal(b.file, p);
   assert.equal(on(b), false);
   assert.equal(proc.calls.length, before);

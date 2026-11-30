@@ -12,6 +12,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
+import { afterReplay } from './vc-test-helpers.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -20,8 +21,8 @@ const { EdHistory: history } = globalThis as unknown as { EdHistory: Edwin };
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
 const PENDING = Symbol('pending');
-/* What P has given by now, or PENDING. */
-const settled = async (p: Promise<unknown>) => { await Ed.whenIdle(); return Promise.race([p, new Promise(r => setTimeout(() => r(PENDING), 20))]); };
+/* Once the command loop is idle, an already-given answer wins over the sentinel in the same microtask turn. */
+const settled = async (p: Promise<unknown>) => { await Ed.whenIdle(); return Promise.race([p, PENDING]); };
 /* The class of each character of buffer B from FROM to TO, as the mode's lexer gives it. */
 const classes = (b: Edwin, from = 0, to = b.text.length) => { const lx = Ed.hooks.lexSeg(b, from, to, b.rope.slice(from, to)); return [...lx.cls].map((c: number) => lx.names[c]); };
 const home = () => { const b = Ed.getBufferCreate('*vc-home*'); Ed.setWindowBuffer(b); return b; };
@@ -809,11 +810,11 @@ test('nothing starts while the image replays, at once or after awaits in the sam
     ps.push((async () => { await null; await Promise.resolve(); return Vc.run(g, ['log']); })());
   });
   for (const p of ps) await assert.rejects(p, (e: unknown) => /while the image replays/.test(Ed.errorText(e)));
+  await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, n, 'no child started');
   host.proc = undefined;
   try { await assert.rejects(Vc.run(g, ['status']), (e: unknown) => /No processes here/.test(Ed.errorText(e))); }
   finally { host.proc = proc; }
-  await new Promise(r => setTimeout(r, 5));
   assert.equal((await Vc.run(g, ['status'], T)).code, 0, 'after the replay, it runs');
 });
 

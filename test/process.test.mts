@@ -9,7 +9,7 @@ import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts'
 import type { TestDir, EdwindChild, ClientOptions } from './edit-client.mts';
 import { FakeHub } from './fake-hub.mts';
 import type { PtySession } from './fake-hub.mts';
-import { inputFrames, PTY_INPUT_FRAME } from '../server/hub.mts';
+import { Hub, inputFrames, PTY_INPUT_FRAME } from '../server/hub.mts';
 import { COLLECT_MAX_BYTES, stripAnsi, newSid, exitEvent } from '../server/process.mts';
 
 let dir: TestDir, child: EdwindChild, hub: FakeHub, hubPath: string;
@@ -294,17 +294,19 @@ test('hub down: hub-error, then reconnect with backoff and re-attach to the live
   c.close();
 });
 
-test('no hubSocket: edwind dials no hub, and a process is hub-error at once', async () => {
+test('no hubSocket: reject before allocating a pending reply or attempting a connection', async t => {
+  const hub = new Hub({ log: { info() {} } } as unknown as ConstructorParameters<typeof Hub>[0], null);
+  const wait = t.mock.method(hub, 'expect');
+  await assert.rejects(hub.request({ t: 'pty.open' }), /no hub configured/);
+  assert.equal(wait.mock.callCount(), 0, 'no reply timeout was scheduled');
   const d = makeDir({ logLevel: 'debug' });
   const e = await startEdwind(d);
   try {
     const c = new EditClient(d.cfg.socket); await c.connect(); assert.equal((await c.hello()).t, 'welcome');
     assert.equal(await value(c, '(hub-status)'), 'down');
-    const t0 = Date.now();
     const r = await c.form('(make-process :name "nohub" :command "true")');
     assert.equal(r.error.condition, 'hub-error');
     assert.match(r.error.report, /no hub configured/);
-    assert.ok(Date.now() - t0 < 1000, 'no wait for a hub that cannot come');
     assert.match(e.logs, /none configured/);
     assert.doesNotMatch(e.logs, /not reachable|connect timeout/, 'no connection was attempted');
     c.close();

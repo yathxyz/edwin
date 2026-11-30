@@ -4,6 +4,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { Scheduler } from '../server/threads.mts';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild, ClientOptions } from './edit-client.mts';
@@ -16,7 +17,6 @@ after(async () => { await stopEdwind(child); fs.rmSync(dir.root, { recursive: tr
 const client = async (opts?: ClientOptions) => { const c = new EditClient(dir.cfg.socket, opts); await c.connect(); const w = await c.hello(); assert.equal(w.t, 'welcome'); return c; };
 const note = (name: string, text: string) => { fs.writeFileSync(path.join(dir.dirs.notes, name), text); return name; };
 const value = async (c: EditClient, form: string) => { const r = await c.form(form); assert.equal(r.error, undefined, JSON.stringify(r.error)); return r.value; };
-const spin = (ms: number) => `(let ((end (+ (current-time) ${ms / 1000}))) (let loop () (if (< (current-time) end) (loop))))`;
 
 test('R4.40 a waiter that times out or is killed leaves the queue: the next unlock or send wakes the live waiter', async () => {
   const c = await client();
@@ -31,20 +31,29 @@ test('R4.40 a waiter that times out or is killed leaves the queue: the next unlo
 
 test('R4.40 a thread that ends holding a mutex releases it and wakes the next waiter', async () => {
   const c = await client();
-  const t0 = Date.now();
-  assert.equal(await value(c, '(define m3 (make-mutex)) (define holder (make-thread (lambda () (mutex-lock! m3) (thread-sleep! 0.05) (quote held)) "holder")) (thread-yield) (define waiter (make-thread (lambda () (mutex-lock! m3 3)) "waiter")) (list (thread-join holder 2) (thread-join waiter 5) (mutex-owner m3))'), '(held #t #f)');
-  assert.ok(Date.now() - t0 < 2000, 'the waiter was woken, not timed out');
+  assert.equal(await value(c, `
+    (define m3 (make-mutex))
+    (define release (make-mailbox))
+    (define holder (make-thread (lambda () (mutex-lock! m3) (mailbox-receive! release) 'held) "holder"))
+    (thread-yield)
+    (define waiter (make-thread (lambda () (mutex-lock! m3)) "waiter"))
+    (thread-yield)
+    (define waiting (thread-state waiter))
+    (mailbox-send! release #t)
+    (list waiting (thread-join holder) (thread-join waiter) (mutex-owner m3))`), '(blocked held #t #f)');
   assert.equal(await value(c, '(+ 1 2)'), '3', 'the scheduler still runs');
   c.close();
 });
 
 test('R4.40 make-thread, mailboxes and thread-join; a background thread is preempted and killed', async () => {
   const c = await client();
-  assert.equal(await value(c, '(define mb (make-mailbox)) (define t1 (make-thread (lambda () (thread-sleep! 0.05) (mailbox-send! mb (quote hi)) 42) "t1")) (list (mailbox-receive! mb 1) (thread-join t1) (thread-alive? t1))'), '(hi 42 #f)');
-  assert.equal(await value(c, '(define spinner (make-thread (lambda () (let loop () (loop))) "spinner")) (thread-name spinner)'), '"spinner"');
-  const t0 = Date.now();
-  assert.equal(await value(c, '(+ 1 2)'), '3');
-  assert.ok(Date.now() - t0 < 1000, 'a spinning background thread does not block a command');
+  assert.equal(await value(c, '(define mb (make-mailbox)) (define t1 (make-thread (lambda () (mailbox-send! mb (quote hi)) 42) "t1")) (list (mailbox-receive! mb) (thread-join t1) (thread-alive? t1))'), '(hi 42 #f)');
+  assert.equal(await value(c, `
+    (define started (make-mailbox))
+    (define spinner (make-thread (lambda () (mailbox-send! started #t) (let loop () (loop))) "spinner"))
+    (mailbox-receive! started)
+    (thread-name spinner)`), '"spinner"');
+  assert.equal(await value(c, '(list (+ 1 2) (thread-alive? spinner))'), '(3 #t)', 'the command ran while the spinner was still working');
   assert.equal(await value(c, '(thread-kill spinner) (thread-yield) (list (thread-alive? spinner) (memq spinner (all-threads)))'), '(#f #f)');
   assert.equal((await c.form('(thread-join (make-thread (lambda () (error "bg boom"))))')).error.condition, 'thread-died');
   assert.equal(await value(c, '(define m (make-mutex)) (mutex-lock! m) (define t2 (make-thread (lambda () (mutex-lock! m) (quote got)))) (thread-yield) (define st (thread-state t2)) (mutex-unlock! m) (list st (thread-join t2))'), '(blocked got)');
@@ -79,16 +88,17 @@ test('an edwind command can wait for a worker channel and join its sender', asyn
   } finally { c.close(); }
 });
 
-test('R4.39, R4.42 a command that blocks does not block other clients; the deadline is runnable time', async () => {
-  const a = await client(), b = await client();
-  const t0 = Date.now();
-  const pa = a.form('(sleep-for 0.3) (quote slept)');
-  const rb = await b.form('(quote quick)');
-  assert.equal(rb.value, 'quick'); assert.ok(Date.now() - t0 < 250, 'the other client is served while the first sleeps');
-  assert.equal((await pa).value, 'slept');
-  const r = await a.form('(sleep-for 2.5) (quote late)');
-  assert.equal(r.value, 'late', 'sleeping does not count toward the 30 s deadline, and 2.5 s is under it anyway');
-  a.close(); b.close();
+test('R4.39 a command that blocks does not block other clients', async () => {
+  const a = await client({ kind: 'frame' }), b = await client();
+  try {
+    const rid = a.newRid();
+    a.send({ t: 'call', rid, form: '(read-string "Release the blocked command: ")', ctx: {} });
+    await a.next(m => m.t === 'ask' && m.rid === rid);
+    assert.equal((await b.form("'quick")).value, 'quick');
+    assert.ok(!a.queue.some(m => m.t === 'result' && m.rid === rid), 'the first command is still waiting');
+    a.send({ t: 'answer', rid, value: 'released' });
+    assert.equal((await a.next(m => m.t === 'result' && m.rid === rid)).value, '"released"');
+  } finally { a.close(); b.close(); }
 });
 
 test('R4.41, R4.28 edits by a command thread are sequenced as one batch with the caller as writer; client edits wait for the hold', async () => {
@@ -108,20 +118,26 @@ test('R4.41, R4.28 edits by a command thread are sequenced as one batch with the
   assert.equal(e.by.kind, 'frame'); assert.equal(e.by.cid, f.cid); assert.equal(e.by.via, 'server');
   const e2 = await w.next(m => m.t === 'edits' && m.buf === id); assert.deepEqual(e2.ops, [[4, '', 'XY']]);
   /* A thread that edits and keeps running holds the buffer: W's edit waits and lands after the batch. */
-  const p = w.request({ t: 'call', form: `(goto-char (point-min)) (insert "1") ${spin(120)} (quote held)`, ctx: {}, buf: id });
-  await new Promise(r => setTimeout(r, 30));
-  const ack = await w.edit(id, 1, [[0, '', 'w']]);
+  const heldRid = w.newRid(), listRid = w.newRid();
+  // One read of these messages enters the call and its hold before handling the edit.
+  w.sock.write([
+    { t: 'call', rid: heldRid, form: '(goto-char (point-min)) (insert "1") (quote held)', ctx: {}, buf: id },
+    { t: 'call', rid: listRid, cmd: 'thread-list', ctx: {} },
+    { t: 'edit', buf: id, base: 1, seq: 1, ops: [[0, '', 'w']] },
+  ].map(msg => JSON.stringify(msg) + '\n').join(''));
+  const listed = await w.next(m => m.rid === listRid);
+  assert.deepEqual(listed.value.find((t: Msg) => t.rid === heldRid)?.held, [id], 'the command had the buffer before handling the edit');
+  const ack = await w.next(m => m.buf === id && m.seq === 1 && (m.t === 'ack' || m.t === 'error'));
   assert.equal(ack.t, 'ack'); assert.equal(ack.ver, 3, 'the held edit is sequenced after the thread batch');
-  assert.equal((await p).value, 'held');
+  assert.equal((await w.next(m => m.rid === heldRid)).value, 'held');
   const e3 = await f.next(m => m.t === 'edits' && m.buf === id && m.ver === 2);
   assert.deepEqual(e3.ops, [[0, '', '1']]); assert.equal(e3.by.kind, 'cli'); assert.equal(e3.by.via, 'server');
   const e4 = await f.next(m => m.t === 'edits' && m.buf === id && m.ver === 3);
   assert.deepEqual(e4.ops, [[1, '', 'w']], 'rebased through the thread batch: the sequenced insert goes left (R7.9)');
   assert.equal((await w.request({ t: 'call', form: '(buffer-string)', ctx: {}, buf: id })).value, '"1wabc\\nXY"');
   /* Holding past 250 ms of runnable time is the timeout condition; the edits made so far are still sequenced. */
-  const t0 = Date.now();
   const rt = await w.request({ t: 'call', form: '(goto-char (point-max)) (insert "Z") (let loop () (loop))', ctx: {}, buf: id });
-  assert.equal(rt.error.condition, 'timeout'); assert.ok(Date.now() - t0 < 1500, 'the hold timeout, not the 30 s deadline');
+  assert.equal(rt.error.condition, 'timeout');
   const e5 = await f.next(m => m.t === 'edits' && m.buf === id && m.ver === 4);
   assert.deepEqual(e5.ops, [[8, '', 'Z']]);
   f.close(); w.close();
@@ -168,12 +184,11 @@ test('R4.29 read-string, completing-read and y-or-n-p ask the calling frame; qui
 test('R4.36 interrupt{rid} stops a running command with quit; the thread is gone', async () => {
   const f = await client({ kind: 'frame' });
   const rid = f.newRid();
-  f.send({ t: 'call', rid, form: '(let loop () (loop))', ctx: {} });
-  await new Promise(r => setTimeout(r, 50));
+  f.send({ t: 'call', rid, form: '(display "entered") (let loop () (loop))', evaluation: {}, ctx: {} });
+  assert.equal((await f.next(m => m.t === 'scheme-output' && m.rid === rid)).text, 'entered');
   f.send({ t: 'interrupt', rid });
-  const t0 = Date.now();
   const r = await f.next(m => m.rid === rid && m.t === 'result');
-  assert.equal(r.error.condition, 'quit'); assert.ok(Date.now() - t0 < 1000);
+  assert.equal(r.error.condition, 'quit');
   const threads = (await f.call('thread-list')).value;
   assert.equal(threads.filter((t: Msg) => t.client === f.cid).length, 0, 'the interrupted thread is gone');
   f.close();
@@ -181,10 +196,31 @@ test('R4.36 interrupt{rid} stops a running command with quit; the thread is gone
 
 test('R4.46 timers run as background threads: run-with-timer, repeat, cancel-timer, run-with-idle-timer', async () => {
   const c = await client();
-  assert.equal(await value(c, '(define hits 0) (define tm (run-with-timer 0.03 0.03 (lambda () (set! hits (+ hits 1))))) (sleep-for 0.1) (cancel-timer tm) (define seen hits) (sleep-for 0.08) (list (>= seen 2) (= hits seen) (timerp tm))'), '(#t #t #t)');
-  assert.equal(await value(c, '(define idle 0) (run-with-idle-timer 0.1 #f (lambda () (set! idle (+ idle 1)))) (sleep-for 0.25) idle'), '1');
-  assert.equal(await value(c, '(define at 0) (run-at-time "0.05 sec" #f (lambda (x) (set! at x)) 7) (sleep-for 0.12) at'), '7');
+  assert.equal(await value(c, `
+    (define ticks (make-mailbox))
+    (define tm (run-with-timer 0.03 0.03 (lambda () (mailbox-send! ticks 'tick))))
+    (define first (mailbox-receive! ticks))
+    (define second (mailbox-receive! ticks))
+    (list first second (begin (cancel-timer tm) (timerp tm)))`), '(tick tick #t)');
+  assert.equal(await value(c, "(define idle-tick (make-mailbox)) (run-with-idle-timer 0.1 #f (lambda () (mailbox-send! idle-tick 'idle))) (mailbox-receive! idle-tick)"), 'idle');
+  assert.equal(await value(c, '(define at-tick (make-mailbox)) (run-at-time "0.05 sec" #f (lambda (x) (mailbox-send! at-tick x)) 7) (mailbox-receive! at-tick)'), '7');
   c.close();
+});
+
+test('R4.46 cancel-timer clears a pending repeat', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const S = loadSchemeIn(SCHEME_SOURCE) as any;
+  const log = { error() {}, warn() {}, info() {}, debug() {} };
+  const sched = new Scheduler({ log, L: { S, resetOps() {} }, Ed: { message() {} } } as unknown as Server);
+  t.after(() => sched.lag.disable());
+  let hits = 0;
+  sched.fireTimer = () => { hits++; };
+  const timer = sched.makeTimer(() => {}, [], { at: 30, repeat: 0.03 });
+  t.mock.timers.tick(30); assert.equal(hits, 1);
+  t.mock.timers.tick(30); assert.equal(hits, 2);
+  assert.equal(sched.cancelTimer(timer), true);
+  t.mock.timers.tick(90);
+  assert.equal(hits, 2, 'a cancelled timer does not fire on another interval');
 });
 
 test('R4.27 a command declared :where server runs on the server; its interactive spec reads through ask', async () => {
@@ -213,6 +249,38 @@ test('R15.11 status carries the event-loop lag and ack percentiles and the threa
   const s = (await c.call('status')).value;
   assert.ok('loopLagP95Ms' in s); assert.ok('ackP95Ms' in s); assert.equal(typeof s.threads, 'number');
   c.close();
+});
+
+test('R4.41, R4.42 scheduler deadlines charge runnable time and use the shorter hold budget', async t => {
+  let now = 1000;
+  t.mock.method(performance, 'now', () => now);
+  const S = loadSchemeIn(SCHEME_SOURCE) as any;
+  const log = { error() {}, warn() {}, info() {}, debug() {} };
+  const buffers = { seq: { drainHeld() {} } };
+  const sched = new Scheduler({ log, L: { S, resetOps() {} }, Ed: { message() {} }, buffers } as unknown as Server);
+  sched.stopping = true;
+  t.after(() => sched.lag.disable());
+  const gate = Promise.withResolvers<void>();
+  const command = sched.spawn(function* (thread) {
+    now += 5;
+    yield new S.Block(gate.promise, 'a test gate');
+    return thread.ts.deadlineAt;
+  }, { kind: 'command', deadlineMs: 30_000 });
+  sched.step(command);
+  assert.equal(command.remainingMs, 29_995);
+  now += 40_000;
+  gate.resolve();
+  await Promise.resolve();
+  assert.equal(command.state, 'runnable');
+  sched.step(command);
+  assert.equal(command.result, now + 29_995, 'waiting did not consume runnable budget');
+
+  const held = sched.spawn(function* (thread) { return thread.ts.deadlineAt; }, { kind: 'command', deadlineMs: 30_000 });
+  const buffer = {} as Parameters<Scheduler['hold']>[1];
+  sched.hold(held, buffer);
+  held.runnableMs = 200;
+  sched.step(held);
+  assert.equal(held.result, now + 50, 'only 50 ms of the 250 ms hold budget remains');
 });
 
 test('R4.35 a thread suspended with no debugger, or whose debugger fails, is resumed by the scheduler', () => {

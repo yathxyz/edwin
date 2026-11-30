@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
+import { makeDir, nodeFlags, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { TestDir, EdwindChild } from './edit-client.mts';
 
 const TOKEN = 'projector-token-for-the-tests-0123456789';
@@ -74,6 +74,37 @@ let dir: TestDir, child: EdwindChild, creds: string, url: string;
 const note = (p: string, text: string) => { fs.mkdirSync(path.dirname(path.join(dir.dirs.notes, p)), { recursive: true }); fs.writeFileSync(path.join(dir.dirs.notes, p), text); };
 const withId = (id: string, title: string, more = '') => `---\nid: ${id}\ntitle: ${JSON.stringify(title)}\n---\n${more}`;
 
+// Observe whole passes, including empty ones. Keep the explicit-save fixture
+// unsaved until the test's save request, even if the test process is descheduled.
+const observePasses = 'data:text/javascript,' + encodeURIComponent(`
+  import { isMainThread, workerData } from 'node:worker_threads';
+  if (workerData?.mode === 'run' || (isMainThread && process.env.EDWIND_NO_THREAD)) {
+    const { Projector } = await import(${JSON.stringify(new URL('../server/projector.mts', import.meta.url).href)});
+    const { Buffers } = await import(${JSON.stringify(new URL('../server/buffers.mts', import.meta.url).href)});
+    const run = Projector.prototype.run, autosaves = Buffers.prototype.autosaves;
+    Projector.prototype.run = async function () {
+      if (this.running || this.stopped) return run.call(this);
+      const gen = this.notes.gen;
+      await run.call(this);
+      this.log.info('projector-pass', { gen, files: [...this.ledger.keys()], retryMs: this.retryMs, pending: this.timer !== null });
+    };
+    Buffers.prototype.autosaves = function (sb) { return sb.id !== 'alpha.md' && autosaves.call(this, sb); };
+  }`);
+const startProjector = (d: TestDir) => startEdwind(d, {
+  env: { CREDENTIALS_DIRECTORY: creds, ...ENV }, nodeArgs: [...nodeFlags(), '--import', observePasses],
+});
+interface Pass { gen: number; files: string[]; retryMs: number; pending: boolean }
+const passes = (e: EdwindChild): Pass[] => [...e.logs.matchAll(/^info projector-pass (.*)$/gm)].map(m => JSON.parse(m[1]));
+async function completed(e: EdwindChild, after = 0, match: (p: Pass) => boolean = () => true): Promise<Pass> {
+  const until = Date.now() + 20000;
+  for (;;) {
+    const p = passes(e).slice(after).find(match);
+    if (p) return p;
+    assert.ok(Date.now() < until, `no matching projector pass: ${e.logs}`);
+    await sleep(20);
+  }
+}
+
 before(async () => {
   url = await new Promise<string>(r => brain.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${(brain.address() as AddressInfo).port}`)));
   dir = makeDir({ brain: { url, credential: 'brain-token', tags: ['roam'] } });
@@ -84,7 +115,7 @@ before(async () => {
   note('journal/2026-11-10.md', '# Morning\nNo ids here, only [Alpha](brain:markdown-id:a-file).\n');
   note('area/side.md', withId('s-file', 'Side'));
   note('alpha.sync-conflict-20261110-101010-ABCDEFG.md', ALPHA);
-  child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: creds, ...ENV } });
+  child = await startProjector(dir);
 });
 after(async () => { await stopEdwind(child); brain.close(); brain.closeAllConnections(); fs.rmSync(dir.root, { recursive: true, force: true }); });
 
@@ -93,7 +124,7 @@ test('at start every note file is sent once: ids, titles, aliases, tags and link
   assert.deepEqual(alpha, { path: 'alpha.md', tags: ['roam'], notes: ALPHA_NOTES });
   assert.deepEqual(await records('journal/2026-11-10.md', 1), [{ path: 'journal/2026-11-10.md', tags: ['roam'], notes: [] }], 'a file without ids is an empty record');
   assert.deepEqual(await records('area/side.md', 1), [{ path: 'area/side.md', tags: ['roam'], notes: [{ id: 's-file', title: 'Side' }] }]);
-  await sleep(300);
+  await completed(child);
   assert.equal(sent.length, 3, 'once each, and no copy of a sync conflict');
   assert.ok(auth.every(a => a === `Bearer ${TOKEN}`));
   assert.ok(!JSON.stringify(sent).includes('The text of the note'));
@@ -103,13 +134,18 @@ test('an edit is projected when it is saved, not before', async () => {
   const c = new EditClient(dir.cfg.socket); await c.connect(); assert.equal((await c.hello()).t, 'welcome');
   const o = await c.open('alpha.md');
   const direct = 'brain:d01ce000-0000-4000-8000-123456789abc';
+  const gen = (await c.call('notes-info')).value.gen;
   const ack = await c.edit('alpha.md', o.ver!, [[o.text!.length, '', `[D](${direct})\n`]]);
   assert.equal(ack.t, 'ack', JSON.stringify(ack));
-  await sleep(700);
+  const indexed = await c.next(m => m.t === 'notes' && m.gen > gen);
+  await completed(child, 0, p => p.gen >= indexed.gen);
   assert.equal(sent.filter(s => s.path === 'alpha.md').length, 1, 'unsaved text stays here');
+  assert.equal(fs.readFileSync(path.join(dir.dirs.notes, 'alpha.md'), 'utf8'), ALPHA);
+  const beforeSave = passes(child).length;
   assert.equal((await c.request({ t: 'save', buf: 'alpha.md' })).t, 'result');
   const [, saved] = await records('alpha.md', 2);
   assert.deepEqual(saved.notes[1].links, [...ALPHA_NOTES[1].links, direct]);
+  await completed(child, beforeSave);
   c.close();
 });
 
@@ -120,18 +156,25 @@ test('a file that goes sends an empty record; a renamed one is sent under its ne
 });
 
 test('a failed request is retried; a refused record waits for the file to change', async () => {
+  const beforeRetry = passes(child).length;
   answers.push(500, 401);
   note('retry.md', withId('r-file', 'Retried'));
   const tries = await records('retry.md', 3);
   assert.deepEqual(tries[0], tries[2]);
+  await completed(child, beforeRetry, p => p.retryMs === 0);
+  const beforeRefusal = passes(child).length;
   answers.push(400);
   note('refused.md', withId('x-file', 'Refused'));
   await records('refused.md', 1);
-  await sleep(500);
+  const refused = await completed(child, beforeRefusal);
+  assert.equal(refused.retryMs, 0, 'refusal does not schedule another attempt');
+  assert.equal(refused.pending, false);
   assert.equal(sent.filter(s => s.path === 'refused.md').length, 1, 'not sent again as it is');
   const changed = 'Refused: then changed to "quotes" and a \\';
   note('refused.md', withId('x-file', changed));
+  const beforeChange = passes(child).length;
   assert.equal((await records('refused.md', 2))[1].notes[0].title, changed);
+  await completed(child, beforeChange);
 });
 
 test('after a restart only what changed meanwhile is sent; the token is in no log and not in the ledger', async () => {
@@ -139,10 +182,10 @@ test('after a restart only what changed meanwhile is sent; the token is in no lo
   const before = sent.length;
   note('retry.md', withId('r-file', 'Changed while edwind was down'));
   fs.rmSync(path.join(dir.dirs.notes, 'refused.md'));
-  child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: creds, ...ENV } });
+  child = await startProjector(dir);
   assert.equal((await records('retry.md', 4))[3].notes[0].title, 'Changed while edwind was down');
   assert.deepEqual((await records('refused.md', 3))[2].notes, []);
-  await sleep(400);
+  await completed(child);
   assert.equal(sent.length, before + 2);
   const ledger = fs.readFileSync(path.join(dir.dirs.state, 'projector.json'), 'utf8');
   assert.deepEqual(Object.keys(JSON.parse(ledger).files).sort(), ['alpha.md', 'area/moved.md', 'journal/2026-11-10.md', 'retry.md']);
@@ -160,15 +203,20 @@ test('only brain\'s own refusal parks a record; one file it cannot take does not
   note('zz-after.md', withId('z-file', 'After'));
   await records('zz-after.md', 1);
   const tries = (await records('stuck.md', 3)).length;
+  const beforeRecovery = passes(child).length;
   broken.delete('stuck.md');
   await records('stuck.md', tries + 1);
-  await sleep(300);
+  const recovered = await completed(child, beforeRecovery, p => p.files.includes('stuck.md'));
+  assert.equal(recovered.retryMs, 0, 'successful retry clears the backoff');
+  assert.equal(recovered.pending, false, 'successful retry does not arm another timer');
   assert.equal(sent.filter(s => s.path === 'stuck.md').length, tries + 1, 'taken, and not sent again');
 });
 
-test('a file the index leaves out is not a deleted one; an empty notes directory deletes nothing', async () => {
+test('a file the index leaves out is not a deleted one; an empty notes directory deletes nothing', async context => {
+  const beforeBig = passes(child).length;
   note('big.md', withId('g-file', 'Big'));
   await records('big.md', 1);
+  await completed(child, beforeBig);
   /* Over the index's 4 MiB limit: the index drops it, and brain keeps what it was told. */
   note('big.md', withId('g-file', 'Big', 'x'.repeat(4 * 1024 * 1024 + 1)));
   const c = new EditClient(dir.cfg.socket); await c.connect(); assert.equal((await c.hello()).t, 'welcome');
@@ -182,8 +230,9 @@ test('a file the index leaves out is not a deleted one; an empty notes directory
     if (Date.now() - t > 20000) throw new Error('big.md is still indexed');
     await sleep(50);
   }
+  const indexGen = (await c.call('notes-info')).value.gen;
   c.close();
-  await sleep(400);
+  await completed(child, 0, p => p.gen >= indexGen);
   assert.equal(sent.filter(s => s.path === 'big.md').length, 1, 'still on disk: nothing sent');
   /* Gone for good: seen at the next pass, which any change to the index starts. */
   fs.rmSync(path.join(dir.dirs.notes, 'big.md'));
@@ -192,12 +241,14 @@ test('a file the index leaves out is not a deleted one; an empty notes directory
 
   const d = makeDir({ brain: { url, credential: 'brain-token' } });
   fs.writeFileSync(path.join(d.dirs.notes, 'only.md'), withId('o-file', 'The only note'));
-  let e = await startEdwind(d, { env: { CREDENTIALS_DIRECTORY: creds, ...ENV } });
+  let e = await startProjector(d);
+  context.after(async () => { await stopEdwind(e); fs.rmSync(d.root, { recursive: true, force: true }); });
   assert.deepEqual((await records('only.md', 1))[0].tags, [], 'without brain.tags a note carries only its own');
+  await completed(e);
   await stopEdwind(e);
   fs.rmSync(path.join(d.dirs.notes, 'only.md'));
-  e = await startEdwind(d, { env: { CREDENTIALS_DIRECTORY: creds, ...ENV } });
-  await sleep(600);
+  e = await startProjector(d);
+  await completed(e);
   assert.equal(sent.filter(s => s.path === 'only.md').length, 1, 'an empty directory is taken for a failed mount');
   await stopEdwind(e);
   fs.rmSync(d.root, { recursive: true, force: true });

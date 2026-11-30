@@ -940,14 +940,17 @@ mod tests {
 
         assert!(query_gnome_motion(
             Command::new("bash").args(["-c", "printf 'false\\n'"]),
-            Instant::now() + Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(10),
         ));
-        let start = Instant::now();
-        assert!(!query_gnome_motion(
-            Command::new("sleep").arg("30"),
-            start + Duration::from_millis(100),
-        ));
-        assert!(start.elapsed() < Duration::from_secs(5), "hung process delayed the result");
+        let (send, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = query_gnome_motion(
+                Command::new("sleep").arg("30"),
+                Instant::now() + Duration::from_millis(100),
+            );
+            let _ = send.send(result);
+        });
+        assert!(!done.recv_timeout(Duration::from_secs(10)).expect("hung process delayed the result"));
     }
 
     fn sample() -> Model {

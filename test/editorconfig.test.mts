@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startEdwin } from './headless.mts';
+import { assertCpuScaling } from './work-cost.mts';
 
 const ed = await startEdwin();
 const ev = (src: string) => ed.eval(src);
@@ -104,10 +105,12 @@ test('globs: a leading **/ or /**/ matches in the directory itself too, as the c
 });
 
 test('globs: a hostile pattern against a long path costs its length times the path\'s, not a backtracking search', () => {
-  const glob = '*a'.repeat(2000) + 'b', rel = 'a'.repeat(4000);
-  let t = performance.now();
-  assert.equal(EC.matches(glob, rel), false);
-  assert.ok(performance.now() - t < 2000, `matches took ${performance.now() - t} ms`);
+  const hostile = (stars: number, length: number, end = 'b') => EC.matches('*a'.repeat(stars) + end, 'a'.repeat(length));
+  // A small failing input exposes exponential backtracking before trying the 4,000-character path.
+  assertCpuScaling(() => hostile(12, 24, 'a'), () => hostile(12, 24), 6, 'failed vs successful hostile glob', 8);
+  assert.equal(hostile(2000, 4000), false);
+  assertCpuScaling(() => hostile(500, 4000), () => hostile(2000, 4000), 7, '4× pattern length');
+  assertCpuScaling(() => hostile(2000, 1000), () => hostile(2000, 4000), 7, '4× path length');
   // Such sections up to the bound on section names in a .editorconfig in each of 20 directories, for a file
   // 4000 characters deep: the files past the bound are not read.
   const section = `[${'{a,*a}'.repeat(40)}b]\nk=v\n`, globLength = section.indexOf(']') - 1;
@@ -115,24 +118,24 @@ test('globs: a hostile pattern against a long path costs its length times the pa
   const dirs = Array.from({ length: 20 }, (_, k) => '/h' + '/d'.repeat(k));
   const file = dirs[19] + '/' + 'a'.repeat(4000);
   const read: string[] = [];
-  t = performance.now();
   assert.equal(EC.properties(file, p => { read.push(p); return p.endsWith('/.editorconfig') ? text : null; }).size, 0);
-  assert.ok(performance.now() - t < 2000, `properties took ${performance.now() - t} ms`);
+  const properties = (nameLength: number, conf: string, dir = '/h') =>
+    EC.properties(dir + '/' + 'a'.repeat(nameLength), () => conf);
+  assertCpuScaling(() => properties(1000, text, dirs[19]), () => properties(4000, text, dirs[19]), 7, '4× path with alternatives');
   assert.deepEqual(read, [dirs[19] + '/.editorconfig', dirs[18] + '/.editorconfig']);
   // Many short sections cost their nodes, not only their names: a whole file of empty and one-character ones, in
   // each of 20 directories, the same.
   for (const one of ['[]\nk=v\n', '[a]\nk=v\n']) {
     const many = one.repeat(Math.floor(EC.MAX_FILE / one.length));
     read.length = 0;
-    t = performance.now();
     assert.equal(EC.properties(file, p => { read.push(p); return p.endsWith('/.editorconfig') ? many : null; }).size, 0);
-    assert.ok(performance.now() - t < 2000, `properties of ${JSON.stringify(one)} took ${performance.now() - t} ms`);
+    assertCpuScaling(() => properties(1, many), () => properties(4000, many), 3, 'oversized config never matches its sections');
     assert.deepEqual(read, [dirs[19] + '/.editorconfig'], 'the first file is past the bound already');
   }
   const fits = '[a]\nk=v\n'.repeat(Math.floor(EC.MAX_GLOBS / (1 + EC.SECTION_COST)));
-  t = performance.now();
-  assert.equal(EC.properties('/h/' + 'a'.repeat(4000), p => (p === '/h/.editorconfig' ? fits : null)).size, 0);
-  assert.ok(performance.now() - t < 2000, `properties of short sections up to the bound took ${performance.now() - t} ms`);
+  assert.equal(properties(4000, fits).size, 0);
+  const quarter = '[a]\nk=v\n'.repeat(Math.floor(EC.MAX_GLOBS / (4 * (1 + EC.SECTION_COST))));
+  assertCpuScaling(() => properties(4000, quarter), () => properties(4000, fits), 7, '4× short sections within the bound');
   // Within the bound the search goes on up; past the size bound a file is skipped, as if absent.
   assert.deepEqual([...EC.properties('/h/d/x', p => (p === '/h/d/.editorconfig' ? `[${'x'.repeat(EC.MAX_GLOBS - 2 * EC.SECTION_COST - 1)}]\nk=1\n` : p === '/h/.editorconfig' ? '[*]\nk=2\nj=2\n' : null))], [['k', '2'], ['j', '2']]);
   assert.deepEqual([...EC.properties('/h/d/x', p => (p === '/h/d/.editorconfig' ? `[${'x'.repeat(EC.MAX_GLOBS - 2 * EC.SECTION_COST)}]\nk=1\n` : p === '/h/.editorconfig' ? '[*]\nk=2\nj=2\n' : null))], []);

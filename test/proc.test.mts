@@ -7,6 +7,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setImmediate as turn } from 'node:timers/promises';
 import { createHost, loadEdwin, memoryStorage } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { makeDir, startEdwind, stopEdwind, EditClient, transport } from './edit-client.mts';
@@ -19,7 +20,6 @@ const proc = fakeProc();
 /* What the frame-side procedures below saw, in order: [tag, 'ran', output] or [tag, 'refused', report]. */
 const seen: [string, string, string][] = [];
 const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await new Promise(r => setTimeout(r, 10)); } };
-const turn = () => new Promise(r => setTimeout(r, 5));
 
 /* Frame-side procedures a replayed form can call, as a command of compile or git would be called: one starts its
    child at once, one after awaits that settle in the same turn. No Scheme primitive of Edwin's reaches Ed.proc. */
@@ -33,16 +33,18 @@ function defineProbes() {
    .envrc from its directory up decides: none prints nothing; allowed (a .envrc.allowed marker beside it) prints
    its directory's bin first on PATH, a variable of its own and an unset; garbage (.envrc.garbage) prints no JSON;
    failing (.envrc.failing) is the .envrc's own error output with no direnv error line, exit 1; else it is blocked,
-   as direnv 2.38 says it: its DIRENV_ variables on the output, the error in colour, exit 1. A .envrc.slow beside
-   it holds how many milliseconds it takes first, as nix-direnv building a shell does. */
+   as direnv 2.38 says it: its DIRENV_ variables on the output, the error in colour, exit 1. A .envrc.hold
+   marker blocks the child until the test releases it or the editor kills it. */
 const FAKE_DIRENV = `#!${process.execPath}
 const fs = require('fs'), path = require('path');
 if (process.argv.slice(2).join(' ') !== 'export json') { process.stderr.write('fake direnv: only export json\\n'); process.exit(2); }
 let d = process.cwd(), rc = null;
 for (;;) { if (fs.existsSync(path.join(d, '.envrc'))) { rc = path.join(d, '.envrc'); break; } const up = path.dirname(d); if (up === d) break; d = up; }
 if (!rc) process.exit(0);
-const slow = fs.existsSync(rc + '.slow') ? Number(fs.readFileSync(rc + '.slow', 'utf8')) : 0;
-setTimeout(() => answer(rc, d), slow);
+const hold = rc + '.hold';
+if (fs.existsSync(hold)) {
+  const wait = setInterval(() => { if (!fs.existsSync(hold)) { clearInterval(wait); answer(rc, d); } }, 10);
+} else answer(rc, d);
 function answer(rc, d) {
 if (fs.existsSync(rc + '.failing')) { process.stderr.write('direnv: loading ' + rc + '\\nTOKEN=from-the-envrc\\n'); process.exit(1); }
 if (fs.existsSync(rc + '.garbage')) { process.stdout.write('not json'); process.exit(0); }
@@ -90,7 +92,7 @@ test('run returns the output, the error and the exit status; the argv is never a
   assert.deepEqual(last.argv, ['sh', '-c', 'echo a; echo b >&2']);
   assert.equal(last.opts.cwd, dir.root); assert.deepEqual(last.opts.env, { X: 'y' }); assert.equal(last.opts.merge, true);
   assert.equal(last.opts.maxBytes, 16 * 1024 * 1024, 'run bounds what it keeps');
-  const timed = await Ed.proc.run(['sleep', '10'], { timeout: 100 });
+  const timed = await Ed.proc.run(['sleep', 'infinity'], { timeout: 100 });
   assert.equal(timed.timedOut, true); assert.equal(timed.signal, 'TERM'); assert.equal(timed.code, null);
 });
 
@@ -270,7 +272,7 @@ test('envFor: no direnv on PATH gives the plain environment; it refuses where sp
     const n = proc.calls.length;
     await assert.rejects(Ed.proc.replay(() => Ed.proc.envFor(p.deep)), (e: unknown) => L.S.conditionIs(e, 'process-error') && /while the image replays/.test(Ed.errorText(e)));
     assert.equal(proc.calls.length, n, 'no direnv while the image replays');
-    await turn();
+    await until(() => !Ed.proc.replaying(), 'replay to release the process guard');
   });
 });
 
@@ -293,49 +295,51 @@ test('envFor with the real direnv: a blocked .envrc reports and gives the plain 
   });
 });
 
-/* Every direnv spawned while FN runs is given TIMEOUT ms instead of the 120 s envFor asks, so a timeout is seen. */
-async function direnvTimeout(timeout: number, fn: (asked: number[]) => Promise<void>) {
-  const spawn = proc.spawn, asked: number[] = [];
-  proc.spawn = (argv, opts, on) => { if (argv[0] === 'direnv' && opts.timeout) { asked.push(opts.timeout); opts = { ...opts, timeout }; } return spawn(argv, opts, on); };
-  try { await fn(asked); } finally { proc.spawn = spawn; }
-}
 const direnvRunning = () => direnvCalls().filter(c => proc.running().includes(c.id));
 
-test('envFor: a load past a second says it loads, and the note goes when it is done; one past the timeout is said, killed and not kept', async () => {
+test('envFor: loading note and timeout are scheduled; after killing the timed-out child a retry is not cached', async t => {
   await withFiles(async () => {
     const p = project('slow', true), rc = path.join(p.root, '.envrc');
-    fs.writeFileSync(rc + '.slow', '1600');
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    fs.writeFileSync(rc + '.hold', '');
     Ed.message('');
     const n = direnvCalls().length;
     const env = Ed.proc.envFor(p.deep);
-    await until(() => Ed.E.echo === `direnv: loading ${rc}`, 'the loading note');
+    t.mock.timers.tick(999);
+    assert.equal(Ed.E.echo, '', 'no note before one second');
+    t.mock.timers.tick(1);
+    assert.equal(Ed.E.echo, `direnv: loading ${rc}`);
+    fs.rmSync(rc + '.hold');
     assert.equal((await env).FROM_ENVRC, 'PATH_add bin # slow');
     assert.equal(Ed.E.echo, '', 'the note is gone once the load is done');
     /* a fast load says nothing */
-    fs.writeFileSync(rc, 'PATH_add bin # slow, edited\n'); fs.rmSync(rc + '.slow');
-    const later = new Date(Date.now() + 5000); fs.utimesSync(rc, later, later);
+    fs.writeFileSync(rc, 'PATH_add bin # slow, edited\n');
     Ed.message('before');
     assert.equal((await Ed.proc.envFor(p.deep)).FROM_ENVRC, 'PATH_add bin # slow, edited');
     assert.equal(Ed.E.echo, 'before');
     assert.equal(direnvCalls().length, n + 2);
     /* past the timeout: killed, said, the plain environment, and asked again next time */
-    fs.writeFileSync(rc + '.slow', '30000');
-    fs.writeFileSync(rc, 'PATH_add bin # slow, timed out\n'); fs.utimesSync(rc, new Date(Date.now() + 9000), new Date(Date.now() + 9000));
-    await direnvTimeout(300, async asked => {
-      assert.deepEqual(await Ed.proc.envFor(p.deep), {});
-      assert.deepEqual(asked, [120_000], 'envFor gives direnv 120 s');
-      assert.equal(Ed.E.echo, `direnv took longer than 120 s for ${rc}; the plain environment is used`);
-      assert.deepEqual(direnvRunning(), [], 'killed');
-      fs.rmSync(rc + '.slow');
-      assert.equal((await Ed.proc.envFor(p.deep)).FROM_ENVRC, 'PATH_add bin # slow, timed out', 'a timeout is not kept');
-      assert.equal(direnvCalls().length, n + 4);
-    });
+    fs.writeFileSync(rc + '.hold', '');
+    fs.writeFileSync(rc, 'PATH_add bin # slow, timed out\n');
+    Ed.message('');
+    const timed = Ed.proc.envFor(p.deep);
+    assert.equal(direnvCalls().at(-1)?.opts.timeout, 120_000, 'envFor gives direnv 120 s');
+    t.mock.timers.tick(119_999);
+    assert.equal(direnvRunning().length, 1);
+    assert.equal(Ed.E.echo, `direnv: loading ${rc}`);
+    t.mock.timers.tick(1);
+    assert.deepEqual(await timed, {});
+    assert.equal(Ed.E.echo, `direnv took longer than 120 s for ${rc}; the plain environment is used`);
+    assert.deepEqual(direnvRunning(), [], 'killed');
+    fs.rmSync(rc + '.hold');
+    assert.equal((await Ed.proc.envFor(p.deep)).FROM_ENVRC, 'PATH_add bin # slow, timed out', 'the same .envrc is retried after timeout');
+    assert.equal(direnvCalls().length, n + 4);
   });
 });
 
 test('envFor: C-g stops a slow direnv and quits, through M-! as well; nothing is kept, and the frame takes keys again', async () => {
   const p = project('hung', true), rc = path.join(p.root, '.envrc');
-  fs.writeFileSync(rc + '.slow', '60000');
+  fs.writeFileSync(rc + '.hold', '');
   await withFiles(async () => {
     let n = direnvCalls().length;
     const env = Ed.proc.envFor(p.deep);
@@ -364,7 +368,7 @@ test('envFor: C-g stops a slow direnv and quits, through M-! as well; nothing is
     assert.equal(direnvCalls().length, n + 2);
     assert.ok(!proc.calls.slice(-1)[0].argv.includes('sh'), 'the shell command never started');
     /* nothing was kept: once direnv is quick again it is asked, and M-! runs in its environment */
-    fs.rmSync(rc + '.slow');
+    fs.rmSync(rc + '.hold');
     keys('M-!'); for (const ch of 'only-in-hung') Ed.feedKey(ch === ' ' ? 'SPC' : ch);
     Ed.feedKey('RET');
     await until(() => Ed.E.running === 0 && /^ran from hung/.test(Ed.E.echo), 'M-! in the .envrc\'s environment');
@@ -414,7 +418,7 @@ test('R16.15: a replayed image starts no process, at once or after an await; the
   for (const t of ['image-now', 'image-later', 'image-define']) assert.deepEqual(seen.find(s => s[0] === t), [t, 'refused', 'process-error: No process starts while the image replays'], t);
   assert.equal(proc.calls.length, before, 'the replay spawned nothing');
   /* Once the replay's turn is over, the same procedures are the user's: they run. */
-  await turn();
+  await until(() => !Ed.proc.replaying(), 'replay to release the process guard');
   assert.equal(Ed.proc.available(), true);
   L.evalText('(proc-probe-now "typed-now")'); L.evalText('(proc-probe-later "typed-later")');
   await until(() => seen.filter(s => s[0].startsWith('typed-')).length === 2, 'the typed probes');

@@ -12,6 +12,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
+import { afterReplay } from './vc-test-helpers.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -316,14 +317,28 @@ test('a frame no editor waits for: an exec line\'s frame for the todo opens no s
   const m = marked(), n = proc.calls.length;
   await rebaseFrom('c2');
   const todo = gitPath(work, 'rebase-merge/git-rebase-todo'), msg = gitPath(work, 'COMMIT_EDITMSG');
-  /* each exec prints a frame as an editor shell would, with its own process id, then lingers so that the step git
-     is at when Edwin looks at the frame is the exec itself; the last one's id is no number */
-  const frame = (file: string, id = '"$$"') => `exec printf '\\000edwin-edit\\000%s\\000%s\\000' ${id} ${file}; sleep 2`;
-  E.current.text = `${stepOf('c2')}\n${frame(todo)}\n${frame(msg)}\n${frame(msg, 'x')}\n${stepOf('c3').replace(/^pick/, 'reword')}\n`;
-  await keys('Z Z');
-  /* the exec's frame for COMMIT_EDITMSG got an answer nobody read (the exec's own id): the reword's editor must skip
-     it and get its own, so its message buffer opens */
-  await messageBuffer();
+  const fakePid = path.join(root, 'exec-editor-pid'), gate = path.join(root, 'exec-editor-answered');
+  const frame = (file: string, id = '"$$"') => `printf '\\000edwin-edit\\000%s\\000%s\\000' ${id} '${file}'`;
+  /* Keep Git on the fake message editor's exec step until Edwin has queued that process's answer. The exec
+     must not read it: the real editor launched by reword has to skip it in the shared response pipe. */
+  const exec = `exec printf '%s\\n' "$$" > '${fakePid}'; ${frame(msg)}; while [ ! -e '${gate}' ]; do sleep 0.05; done`;
+  E.current.text = `${stepOf('c2')}\nexec ${frame(todo)}\n${exec}\nexec ${frame(msg, 'x')}\n${stepOf('c3').replace(/^pick/, 'reword')}\n`;
+  const rebase = callOf('rebase').id, send = proc.write, replies: string[] = [];
+  proc.write = (id, text) => { if (id === rebase) replies.push(text); return send(id, text); };
+  const openedEditor = () => E.current.mode === 'vc-message-mode' || E.current.mode === 'git-rebase-todo-mode';
+  let pid = '';
+  try {
+    await keys('Z Z');
+    await until(() => {
+      if (fs.existsSync(fakePid)) pid = fs.readFileSync(fakePid, 'utf8').trim();
+      return openedEditor() || !proc.running().includes(rebase) || (!!pid && replies.some(line => line.startsWith(pid + ' ')));
+    }, 'the fake editor\'s answer');
+    assert.ok(!openedEditor(), 'no second todo or message buffer opened for the execs');
+    assert.ok(pid && replies.includes(`${pid} done\n`), 'the answer belongs to the fake process');
+  } finally { proc.write = send; write(gate, ''); }
+  await until(() => openedEditor() || !proc.running().includes(rebase), 'the real reword editor');
+  assert.equal(E.current.mode, 'vc-message-mode', 'the real editor skips the fake reply and still waits for its own');
+  assert.equal(E.current.name, '*git-rebase-message: work*');
   assert.equal(E.current.text.split('\n')[0], 'c3');
   assert.ok(!E.buffers.some((b: { mode: string }) => b.mode === 'git-rebase-todo-mode'), 'no second todo buffer');
   E.current.text = 'c3 reworded\n';
@@ -438,7 +453,7 @@ test('refused: a commit not in HEAD\'s history, a rebase in progress, the todo k
   let p: Promise<unknown> = Promise.resolve();
   Ed.proc.replay(() => { try { p = Promise.resolve(L('git-rebase-interactive')); } catch (e) { p = Promise.reject(e); } });
   assert.match(String(await errorOf(p)), /while the image replays/);
-  await new Promise(r => setTimeout(r, 5));
+  await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, j, 'no child started');
 });
 

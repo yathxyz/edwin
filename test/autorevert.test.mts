@@ -211,17 +211,23 @@ test('a --private session and the temporary directory are never looked at', asyn
   for (const x of [t, s]) { x.modified = false; L.call('kill-buffer', [x]); }
 });
 
-test('with the mode off nothing follows the disk; on again, the timer looks every auto-revert-interval seconds', async () => {
+test('with the mode off nothing follows the disk; on again, the timer looks every auto-revert-interval seconds', async t => {
   const b = visit(at('t.txt'), 'tick\n');
   ev('(global-auto-revert-mode 0)');
+  t.mock.timers.enable({ apis: ['setInterval'] });
   replace(at('t.txt'), 'tock\n');
   assert.equal(look(), 0);
   assert.equal(b.text, 'tick\n');
   ev('(set! auto-revert-interval 1)');
   ev('(global-auto-revert-mode 1)');
-  await new Promise(r => setTimeout(r, 1500));
+  t.mock.timers.tick(999);
+  assert.equal(b.text, 'tick\n', 'the first interval has not elapsed');
+  t.mock.timers.tick(1);
   await Ed.whenIdle();
   assert.equal(b.text, 'tock\n');
+  replace(at('t.txt'), 'tick again\n');
+  t.mock.timers.tick(1000);
+  assert.equal(b.text, 'tick again\n', 'the timer is periodic');
   ev('(global-auto-revert-mode 0)');
   L.call('kill-buffer', [b]);
 });

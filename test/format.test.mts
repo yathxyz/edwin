@@ -205,12 +205,17 @@ test('a failing formatter leaves text, point, the mark, undo and the modified fl
   assert.match(E.echo, /cannot run edwin-no-such-formatter/);
 });
 
-test('a buffer changed while its formatter ran, or killed, is left alone', async () => {
-  L.evalText(`(define-formatter 'fmt-test-mode '("sh" "-c" "sleep 0.3; tr a-z A-Z"))`);
+test('a buffer changed while its formatter ran, or killed, is left alone', async t => {
+  const gate = path.join(root, 'formatter-gate');
+  execFileSync('mkfifo', [gate]);
+  const writer = fs.openSync(gate, 'r+');
+  t.after(() => fs.closeSync(writer));
+  L.evalText(`(define-formatter 'fmt-test-mode '("sh" "-c" "read -r gate < \\"$1\\"; tr a-z A-Z" "sh" ${JSON.stringify(gate)}))`);
   const b = visit('t/y.txt', 'fmt-test-mode', 'abc\n');
   await keys('SPC b'); Ed.feedKey('f');
   await until(() => proc.running().length === 1, 'the formatter');
   Ed.replaceText(b, 0, 0, 'z');   /* as an edit from elsewhere would */
+  fs.writeSync(writer, '\n');
   await settled();
   assert.equal(b.text, 'zabc\n');
   assert.match(E.echo, /changed while sh ran; the buffer is left as it was/);
@@ -218,12 +223,13 @@ test('a buffer changed while its formatter ran, or killed, is left alone', async
   await keys('SPC b'); Ed.feedKey('f');
   await until(() => proc.running().length === 1, 'the formatter');
   L.call('kill-buffer', [k]);
+  fs.writeSync(writer, '\n');
   await settled();
   assert.match(E.echo, /was killed while sh ran/);
 });
 
 test('C-g kills a formatter that hangs and leaves the text; the frame takes keys again', async () => {
-  L.evalText(`(define-formatter 'fmt-test-mode '("sh" "-c" "sleep 30"))`);
+  L.evalText(`(define-formatter 'fmt-test-mode '("tail" "-f" "/dev/null"))`);
   const b = visit('t/w.txt', 'fmt-test-mode', 'abc\n');
   await keys('SPC b');
   Ed.feedKey('f');   /* not waited for: the loop is idle again only once the command ends */
@@ -284,17 +290,16 @@ test('R16.15: a declaration while the image replays is skipped, and format-buffe
   L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
   Ed.proc.replay(() => L.evalText(`(define-formatter 'fmt-test-mode '("sh" "-c" "echo replayed"))`));
   assert.match(E.echo, /define-formatter: fmt-test-mode is not declared while the image replays/);
-  await new Promise(r => setTimeout(r, 5));
+  await until(() => !Ed.proc.replaying(), 'the replay guard to clear');
   const b = visit('t/s.txt', 'fmt-test-mode', 'abc\n');
   await format();
   assert.equal(b.text, 'ABC\n', 'the declaration made outside the replay stands');
   assert.deepEqual(lastCall().argv, ['tr', 'a-z', 'A-Z']);
   const c = visit('t/s2.txt', 'fmt-test-mode', 'abc\n');
   const calls = proc.calls.length;
-  let r: unknown;
-  try { r = Ed.proc.replay(() => L.evalText('(format-buffer)')); } catch (e) { r = e; }
-  if (r instanceof Promise) await r.catch(() => {});
-  await new Promise(r => setTimeout(r, 20));
+  await assert.rejects(async () => Ed.proc.replay(() => L.evalText('(format-buffer)')),
+    (e: unknown) => L.S.conditionIs(e, 'process-error') && /while the image replays/.test(Ed.errorText(e)));
+  await until(() => !Ed.proc.replaying(), 'the replay guard to clear');
   Ed.host.kind = 'browser';
   try { await format(); assert.match(E.echo, /No processes in a web frame/); } finally { Ed.host.kind = 'node'; }
   delete host.proc;
@@ -413,7 +418,7 @@ test(':wa formats each changed buffer in format-on-save-mode, and saves the othe
 
 test('C-g while the formatter of a save runs quits the save: nothing written, the text as typed', async () => {
   L.evalText("(set! format-on-save-modes '(fmt-test-mode))");
-  L.evalText(`(define-formatter 'fmt-test-mode '("sh" "-c" "sleep 30"))`);
+  L.evalText(`(define-formatter 'fmt-test-mode '("tail" "-f" "/dev/null"))`);
   const b = typed('fos/hang.txt', 'fmt-test-mode', 'abc\n');
   await keys('SPC f');
   Ed.feedKey('s');
@@ -434,7 +439,7 @@ test('R16.15: no formatter starts on save while the image replays, in a web fram
   Ed.proc.replay(() => { r = Ed.callInteractively(L.S.intern('save-buffer')); });
   await r;
   assert.equal(saved(a), 'abc\n');
-  await new Promise(res => setTimeout(res, 5));
+  await until(() => !Ed.proc.replaying(), 'the replay guard to clear');
   const b = typed('fos/r2.txt', 'fmt-test-mode', 'abc\n');
   Ed.host.kind = 'browser';
   try { await keys('SPC f s'); } finally { Ed.host.kind = 'node'; }

@@ -172,7 +172,8 @@ test('requests are matched by id in any order; an error answer rejects with its 
   assert.equal(c.pending(), 0);
 });
 
-test('cancel and a timeout reject the request, tell the server, and drop its late answer', async () => {
+test('cancel and a timeout reject the request, tell the server, and drop its late answer', async test => {
+  test.mock.timers.enable({ apis: ['setTimeout'] });
   const { c, sent, answer } = pair();
   const r = c.request('slow');
   r.cancel();
@@ -182,18 +183,23 @@ test('cancel and a timeout reject the request, tell the server, and drop its lat
   r.cancel();   // a second cancel says nothing more
   assert.equal(sent.filter(m => m.method === '$/cancelRequest').length, 1);
   const t = c.request('slower', null, { timeout: 20 });
-  await assert.rejects(t, (e: unknown) => kind(e) === 'timeout' && /slower: no answer from the language server in 0.02 s/.test(Ed.errorText(e)));
+  const expired = assert.rejects(t, (e: unknown) => kind(e) === 'timeout' && /slower: no answer from the language server in 0.02 s/.test(Ed.errorText(e)));
+  test.mock.timers.tick(19);
+  assert.equal(c.pending(), 1, 'still pending just before the timeout');
+  test.mock.timers.tick(1);
+  assert.equal(c.pending(), 0, 'expires exactly at its timeout');
+  await expired;
   assert.deepEqual(sent.at(-1), { jsonrpc: '2.0', method: '$/cancelRequest', params: { id: t.id } });
   answer({ jsonrpc: '2.0', id: t.id, result: 'late' });
   /* answered in time: its timer is gone, and no cancel is sent */
   const q = c.request('quick', null, { timeout: 20 });
   answer({ jsonrpc: '2.0', id: q.id, result: 1 });
   assert.equal(await q, 1);
-  await new Promise(r => setTimeout(r, 40));
+  test.mock.timers.tick(40);
   assert.equal(sent.filter(m => m.method === '$/cancelRequest').length, 2);
   /* none: 0, and a time past setTimeout's 2^31 - 1 ms, which the hosts would fire at once */
   const z = c.request('long', null, { timeout: 0 }), y = c.request('longer', null, { timeout: 3e9 });
-  await new Promise(r => setTimeout(r, 30));
+  test.mock.timers.tick(3e9);
   assert.equal(c.pending(), 2);
   z.cancel(); y.cancel();
   await assert.rejects(z); await assert.rejects(y, /longer: cancelled/);

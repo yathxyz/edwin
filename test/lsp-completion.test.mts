@@ -1,6 +1,6 @@
 // Completion (src/lsp.ts, src/complete.ts): the server's items in the completion popup, against a stand-in server
 // that is a real child through Ed.proc (fake-proc.mts). It answers textDocument/completion with what the suite
-// wrote in its answers file (a result, an error, nothing at all, or a result after a delay), logs every message (a
+// wrote in its answers file (a result, an error, or no answer until the test sends one), logs every message (a
 // request with its id) and keeps each document's text, so a request's position can be checked against the text
 // the server holds. Then nil from nixpkgs (when EDWIN_LSP_REAL names it): a builtin completed.
 import { test, after, beforeEach } from 'node:test';
@@ -48,7 +48,8 @@ beforeEach(async () => {
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);
 });
 
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const realTimeout = setTimeout;
+const sleep = (ms: number) => new Promise(r => realTimeout(r, ms));
 const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await sleep(10); } };
 /* KEYS typed, then the command loop idle again (a command waiting on its server holds it until it ends). */
 const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await until(() => E.running === 0, 'the command to end'); await Ed.whenIdle(); };
@@ -58,8 +59,8 @@ const popup = () => (E.corfu ? E.corfu.cands.map((c: { text: string }) => c.text
 const anns = () => (E.corfu ? E.corfu.cands.map((c: { ann: string }) => c.ann) : null);
 
 /* The stand-in: node SCRIPT LOG ANSWERS CAPS. ANSWERS is a JSON file read at each request: by method, the result
-   ({"result": R}), the result after a delay ({"result": R, "delay": MS}), an error ({"error": {...}}) or "hang" (no
-   answer). CAPS is the capabilities it answers initialize with (whole-text sync always). Each message is logged as
+   ({"result": R}), an error ({"error": {...}}) or "hang" (no answer). A test/send notification sends its message
+   back to the client. CAPS is the capabilities it answers initialize with (whole-text sync always).
    "METHOD PARAMS", a request also as "id METHOD ID"; a request's position also as "at METHOD TEXT", TEXT what the
    document holds from that position to its line's end. */
 const FAKE = `
@@ -83,21 +84,21 @@ process.stdin.on('data', d => {
     if (buf.length < end + 4 + n) return;
     const m = JSON.parse(buf.subarray(end + 4, end + 4 + n).toString('utf8'));
     buf = buf.subarray(end + 4 + n);
-    note((m.method || 'answer') + ' ' + JSON.stringify(m.params === undefined ? null : m.params));
+    note(m.method ? m.method + ' ' + JSON.stringify(m.params === undefined ? null : m.params) : 'answer ' + JSON.stringify(m.id));
     const p = m.params || {};
     if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { capabilities: Object.assign({ textDocumentSync: 1 }, JSON.parse(capsArg)) } });
     else if (m.method === 'shutdown') send({ jsonrpc: '2.0', id: m.id, result: null });
     else if (m.method === 'exit') process.exit(0);
     else if (m.method === 'textDocument/didOpen') docs.set(p.textDocument.uri, p.textDocument.text);
     else if (m.method === 'textDocument/didChange') docs.set(p.textDocument.uri, p.contentChanges[p.contentChanges.length - 1].text);
+    else if (m.method === 'test/send') send(p);
     else if (m.id !== undefined && m.method) {
       note('id ' + m.method + ' ' + m.id);
       const t = docs.get(p.textDocument && p.textDocument.uri);
       if (p.position) note('at ' + m.method + ' ' + JSON.stringify(t === undefined ? null : rest(t, p.position)));
       const a = JSON.parse(fs.readFileSync(answers, 'utf8'))[m.method];
       if (a === 'hang') continue;
-      const out = a && a.error ? { jsonrpc: '2.0', id: m.id, error: a.error } : { jsonrpc: '2.0', id: m.id, result: a ? a.result : null };
-      if (a && a.delay) setTimeout(() => send(out), a.delay); else send(out);
+      send(a && a.error ? { jsonrpc: '2.0', id: m.id, error: a.error } : { jsonrpc: '2.0', id: m.id, result: a ? a.result : null });
     }
   }
 });
@@ -113,7 +114,7 @@ function fake(caps: Record<string, unknown> = ALL) {
   fs.writeFileSync(log, ''); fs.writeFileSync(answers, '{}');
   const argv = [process.execPath, script, log, answers, JSON.stringify(caps)];
   L.evalText(`(define-language-server 'fake :modes '(fake-mode) :command (list ${argv.map(a => JSON.stringify(a)).join(' ')}))`);
-  const lines = () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map(l => { const k = l.indexOf(' '); return { method: l.slice(0, k), rest: l.slice(k + 1) }; });
+  const lines = () => fs.readFileSync(log, 'utf8').split('\n').slice(0, -1).map(l => { const k = l.indexOf(' '); return { method: l.slice(0, k), rest: l.slice(k + 1) }; });
   const of = (method: string) => lines().filter(l => l.method === method).map(l => JSON.parse(l.rest));
   /* where the server was asked METHOD: the rest of the line it holds from there */
   const at = (method: string) => lines().filter(l => l.method === 'at').map(l => l.rest).filter(r => r.startsWith(method + ' ')).map(r => JSON.parse(r.slice(method.length + 1)));
@@ -122,7 +123,21 @@ function fake(caps: Record<string, unknown> = ALL) {
   const cancels = () => of('$/cancelRequest').map((p: { id: number }) => p.id);
   const answer = (a: Record<string, unknown>) => fs.writeFileSync(answers, JSON.stringify(a));
   const asked = () => ids('textDocument/completion').length;
-  return { lines, of, at, ids, cancels, answer, asked };
+  const send = (msg: unknown) => Ed.lsp.sessions().find((s: Edwin) => s.argv[2] === log).conn.notify('test/send', msg);
+  let barriers = 0;
+  // A round trip follows both the requests sent by the editor and any late reply injected by the test.
+  const barrier = async () => {
+    const id = `barrier-${++barriers}`;
+    send({ jsonrpc: '2.0', method: 'workspace/workspaceFolders', id });
+    await until(() => lines().some(({ method, rest }) => method === 'answer' && rest === JSON.stringify(id)), `barrier ${id}`);
+  };
+  const reply = async (i: number, result: unknown) => {
+    const id = ids('textDocument/completion')[i];
+    assert.ok(id !== undefined, `completion request ${i}`);
+    send({ jsonrpc: '2.0', id, result });
+    await barrier();
+  };
+  return { lines, of, at, ids, cancels, answer, asked, barrier, reply };
 }
 /* A project (with a .git) under NAME holding FILES (path: text) on the disk; their absolute paths. */
 function project(name: string, files: Record<string, string>): Record<string, string> {
@@ -144,7 +159,8 @@ async function open(p: string): Promise<Buf> {
 }
 const pos = (line: number, character: number) => ({ line, character });
 const range = (l1: number, c1: number, l2: number, c2: number) => ({ start: pos(l1, c1), end: pos(l2, c2) });
-const items = (list: unknown, extra: Record<string, unknown> = {}) => ({ 'textDocument/completion': { result: list, ...extra } });
+const items = (list: unknown) => ({ 'textDocument/completion': { result: list } });
+const HANG = { 'textDocument/completion': 'hang' };
 
 test('initialize says what the client asks for: completion, no snippets, the context', async () => {
   const f = fake();
@@ -154,9 +170,10 @@ test('initialize says what the client asks for: completion, no snippets, the con
   assert.ok(td.hover && td.rename, 'the other requests are still asked for');
 });
 
-test('typing: one request once the keys stop, the server\'s items in the popup (not the words), filtered as the word grows without asking again; the item goes in with its edit and its import, one undo step', async () => {
+test('typing: one request once the keys stop, the server\'s items in the popup (not the words), filtered as the word grows without asking again; the item goes in with its edit and its import, one undo step', async t => {
   const f = fake();
   const a = await open(project('auto', { 'a.fake': '😀 header\nprivate printer\n\n' })['a.fake']);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   f.answer(items([
     { label: 'print', kind: 3, detail: 'fn(s: str)', textEdit: { range: range(2, 0, 2, 3), newText: 'print' }, additionalTextEdits: [{ range: range(0, 0, 0, 0), newText: 'import io\n' }] },
     { label: 'printf', kind: 3, sortText: '0' },
@@ -168,6 +185,10 @@ test('typing: one request once the keys stop, the server\'s items in the popup (
   a.pt = a.text.indexOf('\n\n') + 1;
   await keys('i');
   await type('pri');
+  t.mock.timers.tick(Ed.lsp.timing.completion - 1);
+  await f.barrier();
+  assert.equal(f.asked(), 0, 'no request before the debounce');
+  t.mock.timers.tick(1);
   await until(() => popup(), 'the popup');
   assert.equal(f.asked(), 1, 'three keys, one request');
   assert.deepEqual(f.at('textDocument/completion'), [''], 'asked at point, the typed word sent first');
@@ -176,7 +197,8 @@ test('typing: one request once the keys stop, the server\'s items in the popup (
   assert.deepEqual(anns(), ['function', 'fn(s: str)', 'variable', 'function', 'keyword'], 'the detail, else the kind');
   await type('n');
   assert.deepEqual(popup(), ['printf', 'print', 'sprint'], 'filtered again at once');
-  await sleep(200);
+  t.mock.timers.tick(Ed.lsp.timing.completion);
+  await f.barrier();
   assert.equal(f.asked(), 1, 'a complete answer is not asked again');
   await keys('C-n');
   await keys('RET');
@@ -226,33 +248,39 @@ test('the answer kept is asked again for another word, a word changed before whe
   await until(() => f.asked() === 7, 'asked in b.fake');
 });
 
-test('an incomplete answer is asked again as the word grows (triggerKind 3), its candidates shown meanwhile', async () => {
+test('an incomplete answer is asked again as the word grows (triggerKind 3), its candidates shown meanwhile', async t => {
   const f = fake();
   await open(project('incomplete', { 'a.fake': '\n' })['a.fake']);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   f.answer(items({ isIncomplete: true, items: [{ label: 'alpha' }, { label: 'alps' }] }));
   await keys('i');
   await type('alp');
+  t.mock.timers.tick(Ed.lsp.timing.completion);
   await until(() => popup(), 'the popup');
   f.answer(items({ isIncomplete: false, items: [{ label: 'alphabet' }] }));
   await type('h');
   assert.deepEqual(popup(), ['alpha'], 'the kept answer filtered meanwhile');
+  t.mock.timers.tick(Ed.lsp.timing.completion);
   await until(() => f.asked() === 2, 'asked again');
   assert.deepEqual(f.of('textDocument/completion')[1].context, { triggerKind: 3 });
   await until(() => popup()?.[0] === 'alphabet', 'the new answer shown');
   await type('a');
-  await sleep(200);
+  t.mock.timers.tick(Ed.lsp.timing.completion);
+  await f.barrier();
   assert.equal(f.asked(), 2, 'that answer was complete');
   assert.deepEqual(popup(), ['alphabet']);
 });
 
-test('no server items: the words of the buffers instead (an empty answer, a server with no completion, a word too short)', async () => {
+test('no server items: the words of the buffers instead (an empty answer, a server with no completion, a word too short)', async t => {
   const f = fake();
   const pr = project('fallback', { 'a.fake': 'qwzzy qwzzing\n\n' });
   const a = await open(pr['a.fake']);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   f.answer(items([]));
   a.pt = a.text.length - 1;
   await keys('i');
   await type('qwz');
+  t.mock.timers.tick(Ed.lsp.timing.completion);
   await until(() => f.asked() === 1 && popup(), 'asked, then the words');
   assert.deepEqual(popup(), ['qwzzing', 'qwzzy']);
   f.answer(items([{ label: 'nothing' }]));
@@ -260,7 +288,8 @@ test('no server items: the words of the buffers instead (an empty answer, a serv
   assert.deepEqual(popup(), ['qwzzing', 'qwzzy'], 'the kept answer matches nothing: the words');
   await keys('ESC o');
   await type('qw');
-  await sleep(200);
+  t.mock.timers.tick(Ed.lsp.timing.completion);
+  await f.barrier();
   assert.equal(f.asked(), 1, 'a word of two characters asks nothing');
   assert.equal(popup(), null);
   await keys('ESC');
@@ -270,11 +299,13 @@ test('no server items: the words of the buffers instead (an empty answer, a serv
   await keys('i');
   await type('xkc');
   assert.deepEqual(popup(), ['xkcding', 'xkcdy'], 'at once: the server is not asked');
-  await sleep(200);
+  t.mock.timers.tick(Ed.lsp.timing.completion);
+  await g.barrier();
   assert.equal(g.asked(), 0);
   await keys('ESC o');
   await type('qw');
-  await sleep(200);
+  t.mock.timers.tick(Ed.lsp.timing.completion);
+  await g.barrier();
   assert.equal(g.asked(), 0);
   assert.equal(popup(), null, 'two characters open nothing');
 });
@@ -345,9 +376,10 @@ test('snippets go in as their plain text; labels are made fit for the popup', as
   assert.equal(a.text, 'a $1 b\n', 'plain text stays as it is');
 });
 
-test('malformed items and items past the bounds are left out', async () => {
+test('malformed items and items past the bounds are left out', async t => {
   const f = fake();
   await open(project('malformed', { 'a.fake': '\n' })['a.fake']);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const edit = { range: range(0, 0, 0, 0), newText: 'x' };
   f.answer(items([
     { label: 'kept1' },
@@ -367,6 +399,7 @@ test('malformed items and items past the bounds are left out', async () => {
   ]));
   await keys('i');
   await type('kep');
+  t.mock.timers.tick(Ed.lsp.timing.completion);
   await until(() => popup(), 'the popup');
   assert.deepEqual(popup(), ['kept1', 'kept2', 'kept3'], 'a snippet over 10,000 characters left out before it is read, the rest of the answer kept');
   assert.deepEqual(anns(), ['', '', ''], 'an unknown kind is no annotation');
@@ -378,36 +411,46 @@ test('malformed items and items past the bounds are left out', async () => {
     { label: 'bulkLast' },
   ]));
   await type('bul');
+  t.mock.timers.tick(Ed.lsp.timing.completion);
   await until(() => popup(), 'the popup');
   assert.equal(popup()!.length, 200);
   assert.equal(popup()![0], 'bulk' + 'L'.repeat(196) + '…');
   assert.equal(anns()[0], 'D'.repeat(80) + '…');
   await type('kLa');
-  await sleep(200);
+  t.mock.timers.tick(Ed.lsp.timing.completion);
+  await f.barrier();
   assert.equal(f.asked(), 2, 'filtered again, not asked');
   assert.equal(popup(), null, 'the 5001st item was left out');
 });
 
-test('an answer of snippets each a run of choices that never close, or never close before the end (3 MB), holds the loop under a second', async () => {
+test('an answer of malformed snippet choices only searches each snippet once for its missing terminator', { timeout: 30_000 }, async t => {
   const f = fake();
   const a = await open(project('choices', { 'a.fake': '\n' })['a.fake']);
-  f.answer(items(Array.from({ length: 300 }, (_, i) => ({ label: `pri${String(i).padStart(3, '0')}`, insertTextFormat: 2, insertText: i % 2 ? '${1|'.repeat(2500) : '${1|a,'.repeat(1666) }))));
+  const snippets = Array.from({ length: 300 }, (_, i) => ({ label: `pri${String(i).padStart(3, '0')}`, insertTextFormat: 2, insertText: i % 2 ? '${1|'.repeat(2500) : '${1|a,'.repeat(1666) }));
+  f.answer(items(snippets));
+  // Count suffixes offered to indexOf, not just calls: a failed search inspects the whole suffix.
+  let searched = 0;
+  const indexOf = String.prototype.indexOf;
+  t.after(() => { String.prototype.indexOf = indexOf; });
+  String.prototype.indexOf = function (this: string, needle: string, start?: number) {
+    if (needle === '|}') searched += this.length - (start ?? 0);
+    return indexOf.call(this, needle, start);
+  };
   await keys('i');
   await type('pri');
-  let last = Date.now(), stall = 0;
-  await until(() => { const now = Date.now(); stall = Math.max(stall, now - last); last = now; return popup(); }, 'the popup', 30_000);
-  console.log(`300 snippets of choices that never close: the loop held for at most ${stall} ms`);
-  assert.ok(stall < 1000, `the answer held the loop for ${stall} ms`);
+  await until(() => popup(), 'the popup', 30_000);
+  assert.ok(searched <= snippets.reduce((sum, s) => sum + s.insertText.length, 0), `${searched} code units searched for choice terminators`);
   assert.equal(popup()!.length, 200, 'every item kept, 200 shown');
   await keys('RET');
   assert.equal(a.text, '${1|a,'.repeat(1666) + '\n', 'a choice that never closes is kept as written');
   await keys('ESC');
 });
 
-test('C-SPC and TAB ask and wait: one item goes in at once; after a trigger character with no word; C-g quits; past timing.request it says so; TAB with nothing to complete inserts its tab', async () => {
+test('C-SPC and TAB ask and wait: one item goes in at once; after a trigger character with no word; C-g quits; past timing.request it says so; TAB with nothing to complete inserts its tab', async t => {
   const f = fake();
   const a = await open(project('explicit', { 'a.fake': 'obj\n' })['a.fake']);
   L.evalText('(set! corfu-auto #f)');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   f.answer(items([{ label: 'object', textEdit: { range: range(0, 0, 0, 2), newText: 'object' } }]));
   a.pt = 2;
   await keys('i C-SPC');
@@ -425,7 +468,7 @@ test('C-SPC and TAB ask and wait: one item goes in at once; after a trigger char
   await type(' ');
   await keys('TAB');
   assert.equal(f.asked(), 2, 'no word and no trigger: the server is not asked');
-  f.answer({ 'textDocument/completion': 'hang' });
+  f.answer(HANG);
   await type('ca');
   Ed.feedKey('C-SPC');
   await until(() => f.asked() === 3, 'the request');
@@ -435,15 +478,22 @@ test('C-SPC and TAB ask and wait: one item goes in at once; after a trigger char
   assert.equal(E.echo, 'Quit');
   await until(() => f.cancels().includes(f.ids('textDocument/completion')[2]), 'its cancel sent');
   Ed.lsp.timing.request = 200;
-  await keys('C-SPC');
+  Ed.feedKey('C-SPC');
+  await until(() => f.asked() === 4, 'the request waiting for its deadline');
+  t.mock.timers.tick(199);
+  await f.barrier();
+  assert.ok(E.running > 0, 'not timed out before the deadline');
+  t.mock.timers.tick(1);
+  await until(() => E.running === 0, 'the request timed out');
   assert.match(E.echo, /textDocument\/completion/);
   /* the text changed while C-SPC waited (by no command): its answer is dropped, nothing said */
   Ed.lsp.timing.request = DEFAULTS.request;
-  f.answer(items([{ label: 'cart' }, { label: 'carp' }], { delay: 300 }));
+  f.answer(HANG);
   Ed.feedKey('C-SPC');
   await until(() => f.asked() === 5, 'the request');
   Ed.applyOps(a, [[0, 0, 'W']]);
   const changed = a.text;
+  await f.reply(4, [{ label: 'cart' }, { label: 'carp' }]);
   await until(() => E.running === 0, 'the command over');
   assert.equal(popup(), null);
   assert.equal(a.text, changed, 'nothing inserted: neither the items nor the words');
@@ -460,51 +510,62 @@ test('C-SPC and TAB ask and wait: one item goes in at once; after a trigger char
   assert.equal(a.pt, text.length - 1);
 });
 
-test('a request is cancelled when point moves, the text changes or Insert state ends; a late answer is not shown', async () => {
+test('a request is cancelled when point moves, the text changes or Insert state ends; a late answer is not shown', async t => {
   const f = fake();
   await open(project('move', { 'a.fake': 'abc def\n' })['a.fake']);
-  f.answer(items([{ label: 'abcdef' }], { delay: 1500 }));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.answer(HANG);
   await keys('A');
   await type('abc');
+  t.mock.timers.tick(Ed.lsp.timing.completion);
   await until(() => f.asked() === 1, 'the request');
   await keys('<left>');
-  await until(() => f.cancels().length === 1, 'moving cancelled it');
-  await sleep(1700);
+  await f.barrier();
+  assert.equal(f.cancels().length, 1, 'moving cancelled it');
+  await f.reply(0, [{ label: 'abcdef' }]);
   assert.equal(popup(), null, 'the late answer is not shown');
   await keys('<right>');
   await type('d');
+  t.mock.timers.tick(Ed.lsp.timing.completion);
   await until(() => f.asked() === 2, 'the second');
   await type('e');
-  await until(() => f.cancels().length === 2, 'typing cancelled the second');
+  await f.barrier();
+  assert.equal(f.cancels().length, 2, 'typing cancelled the second');
+  t.mock.timers.tick(Ed.lsp.timing.completion);
   await until(() => f.asked() === 3, 'the third');
   await keys('ESC');
-  await until(() => f.cancels().length === 3, 'Normal state cancelled the third');
+  await f.barrier();
+  assert.equal(f.cancels().length, 3, 'Normal state cancelled the third');
   assert.deepEqual(f.cancels(), f.ids('textDocument/completion'));
-  await sleep(1700);
+  await f.reply(1, [{ label: 'abcdef' }]);
+  await f.reply(2, [{ label: 'abcdef' }]);
   assert.equal(popup(), null);
 });
 
-test('an edit by no command (a process, auto-revert) while the keys rest or the answer is on its way: nothing asked or shown; the minibuffer open when it comes: not shown', async () => {
+test('an edit by no command (a process, auto-revert) while the keys rest or the answer is on its way: nothing asked or shown; the minibuffer open when it comes: not shown', async t => {
   const f = fake();
   const a = await open(project('quiet', { 'a.fake': 'abc def\n' })['a.fake']);
-  Ed.lsp.timing.completion = 300;
-  f.answer(items([{ label: 'defghijklm' }], { delay: 500 }));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.answer(HANG);
   await keys('A');
   await type('ghi');
   Ed.applyOps(a, [[0, 0, 'Z']]);
-  await sleep(500);
+  t.mock.timers.tick(Ed.lsp.timing.completion);
+  await f.barrier();
   assert.equal(f.asked(), 0, 'the debounce found the text changed');
   await type('j');
+  t.mock.timers.tick(Ed.lsp.timing.completion);
   await until(() => f.asked() === 1, 'the request');
   Ed.applyOps(a, [[0, 0, 'Y']]);
-  await sleep(700);
+  await f.reply(0, [{ label: 'defghijklm' }]);
   assert.equal(popup(), null, 'the answer came for another text');
   assert.deepEqual(f.cancels(), [], 'no command cancelled it');
   await type('k');
+  t.mock.timers.tick(Ed.lsp.timing.completion);
   await until(() => f.asked() === 2, 'the second request');
   Ed.feedKey('M-x');
   await until(() => E.mini, 'the minibuffer');
-  await sleep(700);
+  await f.reply(1, [{ label: 'defghijklm' }]);
   assert.equal(E.corfu, null, 'not shown over the minibuffer');
   Ed.feedKey('C-g');
   await until(() => !E.mini && E.running === 0, 'the minibuffer closed');
@@ -634,28 +695,50 @@ test('other edits at one place go in in the server\'s order, an insertion before
   assert.equal(a.pt, a.text.indexOf('twelve') + 6);
 });
 
-test('the keystroke budget holds while a request is pending: 2 ms a key (median of 50) in a 10,000-line buffer', async () => {
+test('a key with a completion request pending processes only the local word before the next debounce', { timeout: 30_000 }, async t => {
   const f = fake();
   let text = '';
   for (let i = 0; i < 10000; i++) text += `line ${i} with some words alpha${i % 97} beta${i % 89}\n`;
   const a = await open(project('budget', { 'a.fake': text })['a.fake']);
-  f.answer({ 'textDocument/completion': 'hang' });
-  a.pt = text.indexOf('\n', text.length >> 1);
-  await keys('i');
-  await type('wor');
-  await until(() => f.asked() === 1, 'the first request');
-  const times: number[] = [];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.answer(HANG);
+  const rope = (a as Buf & { rope: { slice(s: number, e?: number): string; toString(): string } }).rope;
+  let units = 0;
+  const slice = rope.slice, toString = rope.toString;
+  t.mock.method(rope, 'slice', function (this: typeof rope, s: number, e?: number) {
+    const part = slice.call(this, s, e); units += part.length; return part;
+  });
+  t.mock.method(rope, 'toString', function (this: typeof rope) {
+    const text = toString.call(this); units += text.length; return text;
+  });
+  const enterWord = async () => {
+    a.text = text;
+    a.pt = text.indexOf('\n', text.length >> 1);
+    await keys('i');
+    await type('wor');
+  };
+  // Same command/render work and same text, with automatic completion turned off for the control.
+  L.evalText('(set! corfu-auto #f)');
+  await enterWord();
+  const baseline: number[] = [];
   for (let i = 0; i < 50; i++) {
-    const t0 = performance.now();
-    Ed.feedKey('x');
-    await Ed.whenIdle();
-    times.push(performance.now() - t0);
+    units = 0;
+    await type('x');
+    baseline.push(units);
+  }
+  await keys('ESC');
+  L.evalText('(set! corfu-auto #t)');
+  await enterWord();
+  t.mock.timers.tick(Ed.lsp.timing.completion);
+  await until(() => f.asked() === 1, 'the first request');
+  for (let i = 0; i < baseline.length; i++) {
+    units = 0;
+    await type('x');
+    assert.ok(units <= baseline[i] + 128, `key ${i + 1}: ${units - baseline[i]} extra code units read`);
+    t.mock.timers.tick(Ed.lsp.timing.completion);
     await until(() => f.asked() === i + 2, 'the next request out');
   }
-  times.sort((x, y) => x - y);
-  console.log(`a key with a completion request pending: median ${times[25].toFixed(3)} ms, max ${times[49].toFixed(3)} ms`);
-  assert.ok(times[25] <= 2, `median ${times[25]} ms`);
-  await until(() => f.cancels().length === 50, 'each key cancelling the request pending');
+  assert.deepEqual(f.cancels(), f.ids('textDocument/completion').slice(0, 50), 'each key cancels the request pending');
   await keys('ESC');
 });
 
@@ -669,7 +752,6 @@ test('the session shut down while a request waits leaves nothing behind; the buf
   await until(() => f.asked() === 1, 'the request');
   await Ed.lsp.shutdown(Ed.lsp.sessionOf(a));
   await type('r');
-  await sleep(200);
   assert.deepEqual(popup(), ['zebra'], 'no server: the words');
   assert.equal(proc.running().length, 0);
 });

@@ -13,6 +13,7 @@ import type { AddressInfo } from 'node:net';
 import { execFile, execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
+import { afterReplay } from './vc-test-helpers.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -453,12 +454,14 @@ test('credentials: the user\'s helpers are asked, never the repository\'s helper
     git(HOME, 'config', '--global', urlKey, '!' + marker('user-url-cred'));
     try {
       await status(httpRepo);
-      const m = marked(), t = Date.now();
+      const m = marked(), n = proc.calls.length;
       await keys('f u');
       await asked('Fetch from remote (origin): ');
       await answer('');
+      await until(() => ran(n, 'fetch'), 'git fetch to start');
+      const fetch = proc.calls.slice(n).find(c => c.argv[0] === 'git' && c.argv.includes('fetch'))!;
+      assert.equal(fetch.opts.env?.GIT_TERMINAL_PROMPT, '0', 'git cannot prompt for terminal input');
       await done(m);
-      assert.ok(Date.now() - t < 20000, 'it ended at once, with no prompt waiting');
       assert.equal(lastMessage(), `process-error: Not fetched from origin: could not read Username for 'http://127.0.0.1:${port}': terminal prompts disabled; git asks no credentials here: they come from your credential helper or ssh agent (see *vc-process*)`);
       assert.ok(asks > 0, 'the server was asked');
       assert.ok(marked_('user-cred'), 'the user\'s helper was asked');
@@ -519,6 +522,6 @@ test('refused: a detached HEAD, p f with no upstream, a local upstream, a second
   const k = proc.calls.length, ps: Promise<unknown>[] = [];
   Ed.proc.replay(() => { for (const c of ['git-fetch', 'git-fetch-all', 'git-pull', 'git-push', 'git-push-force']) { try { ps.push(Promise.resolve(L(c))); } catch (e) { ps.push(Promise.reject(e)); } } });
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
-  await new Promise(r => setTimeout(r, 5));
+  await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, k, 'no child started');
 });

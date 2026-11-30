@@ -794,31 +794,50 @@ mod tests {
 
     #[test]
     fn stalled_transfer_child() {
-        if std::env::var_os("EDWIN_TEST_STALLED_TRANSFER_CHILD").is_some() {
-            thread::sleep(Duration::from_secs(60));
+        if let Some(ready) = std::env::var_os("EDWIN_TEST_STALLED_TRANSFER_CHILD") {
+            // Filling the stdout pipe proves the supervisor started draining it before cancellation.
+            io::stdout().write_all(&vec![b'x'; 1 << 20]).unwrap();
+            fs::write(ready, "").unwrap();
+            io::copy(&mut io::stdin(), &mut io::sink()).unwrap();
         }
     }
 
     #[test]
     fn cancellation_kills_and_reaps_the_stalled_direct_process() {
         let (_, module) = module_path!().split_once("::").unwrap();
+        let scratch = Scratch::new();
+        let ready = scratch.0.join("started");
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("{module}::stalled_transfer_child")])
-            .env("EDWIN_TEST_STALLED_TRANSFER_CHILD", "1")
-            .stdin(Stdio::null())
+            .env("EDWIN_TEST_STALLED_TRANSFER_CHILD", &ready)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let stdin = child.stdin.take().unwrap();
         let cancelled = AtomicBool::new(false);
-        let result = thread::scope(|scope| {
-            scope.spawn(|| {
-                thread::sleep(Duration::from_millis(100));
+        let (done, finished) = std::sync::mpsc::channel();
+        let (result, started) = thread::scope(|scope| {
+            let cancelled = &cancelled;
+            let cancel = scope.spawn(move || {
+                let end = Instant::now() + Duration::from_secs(10);
+                while !ready.exists() && Instant::now() < end {
+                    thread::sleep(POLL_INTERVAL);
+                }
+                let started = ready.exists();
                 cancelled.store(true, Ordering::Release);
+                // Release a regressed supervisor that failed to kill the child.
+                let _ = finished.recv_timeout(Duration::from_secs(10));
+                drop(stdin);
+                started
             });
-            supervise_download(&mut child, 1024, &cancelled)
+            let result = supervise_download(&mut child, 2 << 20, &cancelled);
+            let _ = done.send(());
+            (result, cancel.join().unwrap())
         });
+        assert!(started, "the transfer never started draining stdout");
         assert!(result.unwrap_err().contains("cancelled"));
-        assert!(child.try_wait().unwrap().is_some());
+        assert!(!child.try_wait().unwrap().expect("transfer was not reaped").success());
     }
 }
