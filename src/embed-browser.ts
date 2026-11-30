@@ -25,7 +25,8 @@ const CSS = `
   border-radius: .4rem; background: #fff; }
 .edwin-embed .edwin-embed-block h2 { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
   gap: .5rem; margin: 0; font: 600 14px system-ui, sans-serif; }
-.edwin-embed .edwin-embed-run { min-width: 44px; min-height: 44px; font: inherit; cursor: pointer; }
+.edwin-embed .edwin-embed-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.edwin-embed :is(.edwin-embed-run, .edwin-embed-stop) { min-width: 44px; min-height: 44px; font: inherit; cursor: pointer; }
 .edwin-embed .edwin-embed-block pre, .edwin-embed .edwin-embed-block output { white-space: pre-wrap;
   overflow-wrap: anywhere; font: 14px/1.5 ui-monospace, monospace; }
 .edwin-embed .edwin-embed-block pre { margin: .5rem 0 0; }
@@ -134,19 +135,24 @@ function playDrawing(element: HTMLElement, animation: EdDrawingPlayback, error: 
   return stop;
 }
 
+type CardLanguage = 'scheme' | 'strudel';
+
 interface BlockCard {
-  from: number; source: string; code: string; live: boolean; saved?: string; widgets: EdWidgetView[];
+  lang: CardLanguage; begin: number; end: number; from: number; source: string; code: string;
+  live: boolean; saved?: string; widgets: EdWidgetView[];
   element: HTMLElement; pre: HTMLPreElement; output: HTMLOutputElement; label: Text;
-  timer?: number; stopDrawing?: () => void;
+  timer?: number; stopDrawing?: () => void; epoch: number;
 }
 
-function stopCard(card: BlockCard) {
+const playing = new WeakMap<Document, BlockCard>();
+
+function stopEffects(card: BlockCard) {
   clearTimeout(card.timer); card.timer = undefined;
   card.stopDrawing?.(); card.stopDrawing = undefined;
 }
 
-function clearCard(card: BlockCard) {
-  stopCard(card);
+function clearOutput(card: BlockCard) {
+  if (card.output.hidden) return;
   card.output.replaceChildren();
   card.output.hidden = true;
 }
@@ -166,11 +172,6 @@ function showResult(card: BlockCard, { text, drawing }: SchemeResult) {
   card.output.hidden = false;
 }
 
-function runCard(card: BlockCard, offset?: number) {
-  clearCard(card);
-  showResult(card, runScheme(card.code, offset));
-}
-
 function renderSource(card: BlockCard) {
   const { source, widgets, pre } = card;
   if (!widgets.length) { pre.textContent = source; return; }
@@ -183,7 +184,7 @@ function renderSource(card: BlockCard) {
   pre.innerHTML = html + embedWidgets.escape(source.slice(start));
 }
 
-function mount(element: HTMLElement, { text = '', mode = 'text', keys = 'plain' }: Partial<EdwinEmbedOptions> = {}): EdwinEmbedBuffer {
+function mount(element: HTMLElement, { text = '', mode = 'text', keys = 'plain', strudel }: Partial<EdwinEmbedOptions> = {}): EdwinEmbedBuffer {
   if (!['text', 'markdown', 'scheme'].includes(mode) || !['plain', 'evil', 'emacs'].includes(keys))
     throw new TypeError('Edwin.mount: unsupported mode or keys');
   const doc = element.ownerDocument, box = doc.createElement('div'), controller = new AbortController();
@@ -199,14 +200,61 @@ function mount(element: HTMLElement, { text = '', mode = 'text', keys = 'plain' 
   box.append(surface);
   host.page.addStyle('embed', CSS);
   const markdown = mode === 'markdown';
+  const player = markdown && strudel ? EdStrudel.create(doc) : undefined;
+  const library = strudel?.library;
   const input = modal ? null : surface as HTMLTextAreaElement;
   const list = mode === 'text' ? null : doc.createElement('div'), cards: BlockCard[] = [];
   const byElement = new WeakMap<Element, BlockCard>();
   let widgetEdit: BlockCard | undefined;
   const { signal } = controller;
-  function syncCard(index: number, labelText: string, from: number, source: string, code: string,
-      live: boolean, saved?: string, widgets?: EdWidgetView[]) {
-    let card = cards[index];
+  function resetCard(card: BlockCard) {
+    stopEffects(card);
+    if (card.lang === 'strudel') {
+      const stopped = player?.stop(card), previous = playing.get(doc);
+      if (stopped || previous === card) {
+        if (previous && previous !== card) clearOutput(previous);
+        playing.delete(doc);
+      }
+      card.epoch++;
+    }
+    clearOutput(card);
+  }
+  function runCard(card: BlockCard, offset?: number, live = false) {
+    stopEffects(card);
+    if (card.lang === 'scheme') {
+      clearOutput(card);
+      showResult(card, runScheme(card.code, offset));
+      return;
+    }
+    const epoch = card.epoch;
+    const code = EdStrudel.source(card.code, globals.widgets.scan(card.code, 'call'));
+    void player?.run(library, code, card, live).then(text => {
+      if (text === undefined || card.epoch !== epoch) return;
+      const previous = playing.get(doc);
+      if (previous && previous !== card) clearOutput(previous);
+      if (text === 'Playing') playing.set(doc, card);
+      else playing.delete(doc);
+      clearOutput(card);
+      showResult(card, { text });
+    });
+  }
+  function invalidateStrudel(from: number, to = from) {
+    if (!player || widgetEdit) return;
+    for (const card of cards)
+      if (card.lang === 'strudel' && from < card.end && (from >= card.begin || to > card.begin)) resetCard(card);
+  }
+  function bufferPosition(point: number, source: string) {
+    // Textareas normalize CRLF to one code unit; the backing buffer need not.
+    for (let at = source.indexOf('\r\n'); at >= 0 && at < point; at = source.indexOf('\r\n', at + 2)) point++;
+    return point;
+  }
+  function syncCard(index: number, lang: CardLanguage, labelText: string, begin: number, end: number,
+      from: number, source: string, code: string, live: boolean, saved?: string, widgets?: EdWidgetView[]) {
+    let card: BlockCard | undefined = cards[index];
+    if (card && card.lang !== lang) {
+      resetCard(card); card.element.remove();
+      card = undefined;
+    }
     if (!card) {
       const element = doc.createElement('section'), heading = doc.createElement('h2'), label = doc.createTextNode('');
       const pre = doc.createElement('pre'), output = doc.createElement('output');
@@ -214,28 +262,37 @@ function mount(element: HTMLElement, { text = '', mode = 'text', keys = 'plain' 
       heading.append(label);
       if (markdown) {
         const run = doc.createElement('button');
-        run.className = 'edwin-embed-run'; run.type = 'button'; run.textContent = 'Run Scheme';
-        heading.append(run);
+        run.className = 'edwin-embed-run'; run.type = 'button';
+        run.textContent = lang === 'scheme' ? 'Run Scheme' : 'Run Strudel';
+        if (lang === 'strudel') {
+          const actions = doc.createElement('span'), stop = doc.createElement('button');
+          actions.className = 'edwin-embed-actions';
+          stop.className = 'edwin-embed-stop'; stop.type = 'button'; stop.textContent = 'Stop Strudel';
+          actions.append(run, stop); heading.append(actions);
+        } else heading.append(run);
       }
-      element.append(heading, pre, output); list!.append(element);
+      element.append(heading, pre, output); list!.insertBefore(element, list!.children[index] ?? null);
       output.hidden = true;
-      card = { from, source: '', code: '', live, widgets: [], element, pre, output, label };
-      cards.push(card); byElement.set(element, card);
+      card = { lang, begin, end, from, source: '', code: '', live, widgets: [], element, pre, output, label, epoch: 0 };
+      cards[index] = card; byElement.set(element, card);
     }
     card.label.data = labelText;
-    card.from = from; card.live = live;
+    const invalidated = lang === 'strudel' && !widgetEdit &&
+      (card.begin !== begin || card.end !== end || card.from !== from || card.live !== live);
+    card.begin = begin; card.end = end; card.from = from; card.live = live;
     if (!live) { clearTimeout(card.timer); card.timer = undefined; }
     const changed = card.source !== source || card.code !== code;
     const savedChanged = card.saved !== saved;
-    if (changed || savedChanged) {
+    if (changed || savedChanged || invalidated) {
       // Keep the last still visible during a live edit. Hiding it can move controls
       // under the user's finger at the bottom of the page between consecutive edits.
-      if (card === widgetEdit && live && !savedChanged) stopCard(card);
-      else clearCard(card);
+      if (card === widgetEdit && live && !savedChanged) stopEffects(card);
+      else resetCard(card);
     }
     if (changed) {
       card.source = source; card.code = code;
-      card.widgets = (widgets ?? globals.widgets.scan(source, 'scheme')).sort((a, b) => a.end - b.end || a.start - b.start);
+      card.widgets = (widgets ?? globals.widgets.scan(source, lang === 'scheme' ? 'scheme' : 'call'))
+        .sort((a, b) => a.end - b.end || a.start - b.start);
       renderSource(card);
     }
     if (savedChanged) {
@@ -250,23 +307,32 @@ function mount(element: HTMLElement, { text = '', mode = 'text', keys = 'plain' 
     let count = 0;
     if (markdown) {
       for (const block of embedBabel.parse(text).blocks) {
-        if (block.lang !== 'scheme' || !block.closed || !embedRunnable(block)) continue;
-        const saved = block.result?.bodyStart !== undefined ? block.result.text : undefined;
-        syncCard(count++, `Scheme · line ${block.line}`, block.bodyStart, text.slice(block.bodyStart, block.bodyEnd),
+        const { lang } = block;
+        if ((lang !== 'scheme' && !(lang === 'strudel' && player)) || !block.closed || !embedRunnable(block)) continue;
+        const saved = lang === 'scheme' && block.result?.bodyStart !== undefined ? block.result.text : undefined;
+        syncCard(count++, lang, `${lang === 'scheme' ? 'Scheme' : 'Strudel'} · line ${block.line}`,
+          block.begin, block.end, block.bodyStart, text.slice(block.bodyStart, block.bodyEnd),
           block.body, embedLive(block), saved);
       }
     } else {
       const widgets = cards[0]?.source === text ? cards[0].widgets : globals.widgets.scan(text, 'scheme');
-      if (widgets.length) syncCard(count++, 'Scheme source', 0, text, text, false, undefined, widgets);
+      if (widgets.length) syncCard(count++, 'scheme', 'Scheme source', 0, text.length, 0, text, text, false, undefined, widgets);
     }
     while (cards.length > count) {
       const card = cards.pop()!;
-      clearCard(card); card.element.remove();
+      resetCard(card); card.element.remove();
     }
     list.hidden = !count;
   }
-  function inputChanged() {
-    if (input && buffer.text !== input.value) { buffer.text = input.value; refresh(); }
+  function inputChanged(event?: Event) {
+    if (!input) return;
+    const old = buffer.text, next = input.value;
+    if (old === next) return;
+    // Positions/content alone cannot distinguish removing the first of two identical
+    // cards from removing the second. Invalidate the card at the edit before reuse.
+    if (event?.isTrusted) invalidateStrudel(bufferPosition(input.selectionStart, old));
+    else invalidateStrudel(0, old.length);
+    buffer.text = next; refresh();
   }
   if (list) {
     list.className = 'edwin-embed-blocks'; box.append(list);
@@ -277,6 +343,7 @@ function mount(element: HTMLElement, { text = '', mode = 'text', keys = 'plain' 
     function hit(e: Event) {
       const el = (e.target as Element | null)?.closest?.<HTMLButtonElement>('.ed-widget');
       const card = el && findCard(el), index = Number(el?.dataset.edWidget), widget = card?.widgets[index];
+      if (card?.lang === 'strudel' && widget?.kind === 'button' && !e.isTrusted) return;
       return el && card && widget ? { el, card, widget, index } : undefined;
     }
     function use({ el, card, widget, index }: NonNullable<ReturnType<typeof hit>>, action: EdWidgetAction) {
@@ -320,7 +387,8 @@ function mount(element: HTMLElement, { text = '', mode = 'text', keys = 'plain' 
         else if (input && active !== input) (active as HTMLElement | null)?.focus({ preventScroll: true });
         if (input) input.inputMode = inputMode!;
       }
-      if (card.live && buffer.ver !== ver) card.timer = window.setTimeout(() => runCard(card), embedLiveDelay);
+      if (card.live && card.element.isConnected && buffer.ver !== ver)
+        card.timer = window.setTimeout(() => runCard(card, undefined, true), embedLiveDelay);
     }
     embedWidgets.wire(list, (type, fn) => list.addEventListener(type, fn as EventListener, { signal }), hit, use);
     list.addEventListener('keydown', e => {
@@ -331,9 +399,14 @@ function mount(element: HTMLElement, { text = '', mode = 'text', keys = 'plain' 
       if (action) { e.preventDefault(); use(target, action); }
     }, { signal });
     list.addEventListener('click', e => {
-      const run = (e.target as Element | null)?.closest?.('.edwin-embed-run');
-      const card = run && findCard(run);
-      if (card) runCard(card);
+      const button = (e.target as Element | null)?.closest?.('.edwin-embed-run, .edwin-embed-stop');
+      if (!button) return;
+      const card = findCard(button);
+      if (!card) return;
+      if (button.classList.contains('edwin-embed-stop')) {
+        resetCard(card);
+        showResult(card, { text: 'Stopped' });
+      } else if (card.lang === 'scheme' || e.isTrusted) runCard(card);
     }, { signal });
   }
   let frame: EdFrame | undefined;
@@ -348,7 +421,11 @@ function mount(element: HTMLElement, { text = '', mode = 'text', keys = 'plain' 
   }
   Ed.resetLocalText(buffer, new Rope(text)); buffer.pt = 0;
   if (modal) {
-    if (list) Ed.hooks.applied = changed => { if (changed === buffer) refresh(); };
+    if (list) Ed.hooks.applied = (changed, ops) => {
+      if (changed !== buffer) return;
+      for (const [from, deleted] of ops) invalidateStrudel(from, from + deleted.length);
+      refresh();
+    };
     frame = Ed.makeFrame(surface, { kind: 'card', buffer });
   } else {
     // Browser-owned selection, clipboard, IME and undo; use the textarea only as a view of the buffer.
@@ -360,6 +437,24 @@ function mount(element: HTMLElement, { text = '', mode = 'text', keys = 'plain' 
     input.setAttribute('autocomplete', 'off');
     input.addEventListener('input', inputChanged, { signal });
     input.addEventListener('drop', event => { if (event.dataTransfer?.files.length) event.preventDefault(); }, { signal });
+    if (player) {
+      let first: { card: BlockCard; time: number } | undefined;
+      input.addEventListener('keydown', e => {
+        if (!e.isTrusted || e.isComposing || e.repeat) return;
+        if (!(e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && e.key === 'c')) {
+          if (e.key !== 'Control') first = undefined;
+          return;
+        }
+        const point = bufferPosition(input.selectionStart, buffer.text);
+        const card = cards.find(c => c.lang === 'strudel' && c.begin <= point && point < c.end);
+        if (card && first?.card === card && e.timeStamp - first.time < 1000) {
+          e.preventDefault();
+          first = undefined;
+          runCard(card);
+        } else first = card ? { card, time: e.timeStamp } : undefined;
+      }, { signal });
+      input.addEventListener('blur', () => { first = undefined; }, { signal });
+    }
   }
   refresh();
   element.append(box);
@@ -367,7 +462,7 @@ function mount(element: HTMLElement, { text = '', mode = 'text', keys = 'plain' 
     getText: () => buffer.text,
     destroy() {
       controller.abort();
-      for (const card of cards) clearCard(card);
+      for (const card of cards) resetCard(card);
       cards.length = 0;
       frame?.destroy(); frame = undefined;
       for (const timer of Ed.E.timers.values()) clearTimeout(timer);

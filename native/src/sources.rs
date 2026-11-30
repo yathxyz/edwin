@@ -65,6 +65,7 @@ pub const JS: &[(&str, &str)] = &[
     ("side-diff-vc", include_str!("../../src/side-diff-vc.js")),
     ("shared-html", include_str!("../../src/shared-html.js")),
     ("embed-browser", include_str!("../../src/embed-browser.js")),
+    ("strudel", include_str!("../../src/strudel.js")),
     ("native/prelude", include_str!("../js/prelude.js")),
     ("native/host-native", include_str!("../js/host-native.js")),
     ("native/babel", include_str!("../js/babel.js")),
@@ -180,6 +181,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("pi.scm", include_str!("../../scm/pi.scm")),
     ("process.scm", include_str!("../../scm/process.scm")),
     ("prog.scm", include_str!("../../scm/prog.scm")),
+    ("strudel.scm", include_str!("../../scm/strudel.scm")),
     ("threads.scm", include_str!("../../scm/threads.scm")),
 ];
 

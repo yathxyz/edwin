@@ -15,6 +15,7 @@ let
     ../native
     ../index.html
     ../console
+    ../modules/strudel/runner.html
     ../tsconfig.json
     ../docs/changes.md
     ../docs/samples/shared-widgets.md

@@ -3136,7 +3136,12 @@ interface EdClaudeRuntime {
 
 type EdwinEmbedMode = 'markdown' | 'text' | 'scheme';
 type EdwinEmbedKeys = 'plain' | 'evil' | 'emacs';
-interface EdwinEmbedOptions { text: string; mode: EdwinEmbedMode; keys: EdwinEmbedKeys }
+interface EdwinEmbedOptions {
+  text: string;
+  mode: EdwinEmbedMode;
+  keys: EdwinEmbedKeys;
+  strudel?: { library?: string };
+}
 interface EdwinEmbedBuffer { getText(): string; destroy(): void }
 declare var Edwin: {
   mount(element: HTMLElement, options?: Partial<EdwinEmbedOptions>): EdwinEmbedBuffer;
