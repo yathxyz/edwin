@@ -567,6 +567,30 @@ fn export_shared_html_uses_the_live_buffer_without_saving_it() {
 }
 
 #[test]
+fn terminal_strudel_can_export_but_cannot_play() {
+    let d = workdir("shared-strudel");
+    std::fs::create_dir_all(d.join("config/edwin")).unwrap();
+    std::fs::write(
+        d.join("config/edwin/init.scm"),
+        "(require 'strudel)\n(set! strudel-library \"https://music.example.test/runner.html\")\n",
+    )
+    .unwrap();
+    std::fs::write(d.join("song.md"), "```strudel\nnote(\"c3\")\n```\n").unwrap();
+    let mut t = Pty::spawn(&d, &["song.md"], &[]);
+    t.ready();
+    t.keys_until("\x1bxstrudel-stop\r", b"Strudel sound needs the browser");
+    t.keys_until("\x1bxexport-shared-html\r", b"Export shared HTML to:");
+    t.keys_until("song.html\r", b"Wrote song.html");
+    let html = read(d.join("song.html"));
+    let policy = html.split_once("Content-Security-Policy\" content=\"").unwrap().1
+        .split_once('"').unwrap().0;
+    assert!(policy.ends_with("; frame-src https://music.example.test"));
+    assert!(!policy.contains("unsafe-eval"));
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
 fn standalone_notes_backlinks_use_disk_and_unsaved_markdown() {
     let d = workdir("standalone-notes-backlinks");
     let notes = d.join("corpus");

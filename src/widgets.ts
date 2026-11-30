@@ -88,44 +88,106 @@ if (globalThis.Ed) (function () {
 'use strict';
 const { Ed, L } = globalThis, { E } = Ed;
 const EXECUTE = '%babel-execute-widget-block';
-type Widget = EdWidgetView & { block?: BabelSourceBlock; id: number };
-type Index = { ver: number; registry: number; mode: string; executors: SchemeValue; rows: Map<number, Widget[]> };
+type FrameExecutor = { run: SchemeProcedure | SchemeParam; stop: SchemeProcedure | SchemeParam };
+const frameExecutors = new Map<string, FrameExecutor>();
+let frameRegistry = 0;
+type Widget = EdWidgetView & { block?: BabelSourceBlock; stop?: FrameExecutor['stop']; id: number };
+type Index = { ver: number; registry: number; frameRegistry: number; mode: string; executors: SchemeValue; rows: Map<number, Widget[]> };
 const index = new WeakMap<EdBuffer, Index>();
 let nextId = 0;
 const emptyRows = new Map<number, Widget[]>();
 
+function frameAccessible(b: EdBuffer, block: BabelSourceBlock) {
+  const q = b.restriction;
+  return !q || (block.begin >= q.s && block.end <= q.e);
+}
+
+function runFrame(parsed: BabelParsed, block: BabelSourceBlock, executor: FrameExecutor, live: boolean) {
+  let code: string;
+  try { code = EdBabelCore.executionCode(parsed, block); }
+  catch (e) { return L.signal('user-error', L.errorMessage(e)); }
+  // An executor may load a library before playing. Keep the command loop available to Stop.
+  const result = L.callProc(executor.run, [code, live, block.begin + 1]) as SchemeValue | Promise<SchemeValue>;
+  if (result instanceof Promise) void result.catch(Ed.reportError);
+  return true;
+}
+
+if (Ed.host.kind === 'browser') {
+  L.D('%babel-register-frame-executor', 'lang run stop', 'Register a local browser executor for a fence language.',
+    ([lang, run, stop]: SchemeValue[]) => {
+      const key = L.S.str(lang, 'babel-define-frame-executor');
+      frameExecutors.set(key, { run: L.S.proc(run), stop: L.S.proc(stop) });
+      frameRegistry++;
+      for (const f of E.frames) f._rkey = null;
+      Ed.scheduleRender();
+      return key;
+    });
+  L.D('%babel-execute-frame-block-at-point', '', 'Run the registered frame executor at point, or return #f to use normal Babel.',
+    () => {
+      const b = E.current;
+      if (!frameExecutors.size || !Ed.modeChain(b.mode).includes('markdown-mode')) return false;
+      const parsed = EdBabelCore.parse(b.text);
+      const point = b.pt;
+      const block = parsed.blocks.find(({ begin, end, result }) => (begin <= point && point < end) ||
+        (result && result.begin <= point && point < result.end));
+      const executor = block && frameExecutors.get(block.lang);
+      if (!block || !executor) return false;
+      const reason = block.kind !== 'src' ? 'is data: nothing runs it'
+        : !block.closed ? 'is not closed'
+        : !edWidgetRunnable(block) ? 'says eval=no'
+        : !frameAccessible(b, block) ? 'is outside the accessible buffer' : null;
+      if (reason) return L.signal('user-error', `${block.id ?? `the block at line ${block.line}`} ${reason}`);
+      cancelRuns(scheduled.get(b), block.begin);
+      return runFrame(parsed, block, executor, false);
+    });
+}
+
 function scan(b: EdBuffer): Map<number, Widget[]> {
   const mode = b.mode, registry = EdWidgetParser.version;
   const executors = L.get('babel-executors'), old = index.get(b);
-  if (old && old.ver === b.ver && old.mode === mode && old.registry === registry && old.executors === executors) return old.rows;
+  if (old && old.ver === b.ver && old.mode === mode && old.registry === registry &&
+      old.executors === executors && old.frameRegistry === frameRegistry) return old.rows;
   const modes = Ed.modeChain(mode), markdown = modes.includes('markdown-mode');
   const scheme = modes.includes('scheme-mode') || modes.includes('scheme-interaction-mode');
   const rows = markdown || scheme ? new Map<number, Widget[]>() : emptyRows;
-  index.set(b, { ver: b.ver, registry, mode, executors, rows });
+  index.set(b, { ver: b.ver, registry, frameRegistry, mode, executors, rows });
   if (rows === emptyRows) return rows;
+  const addWidget = (widget: Widget) => {
+    const line = Ed.bol(b.rope, widget.end - 1), row = rows.get(line);
+    if (row) row.push(widget); else rows.set(line, [widget]);
+  };
   const add = (text: string, offset: number, syntax: 'scheme' | 'call', block?: BabelSourceBlock) => {
     for (const view of EdWidgetParser.scan(text, syntax)) {
-      const widget: Widget = { ...view, start: offset + view.start, end: offset + view.end,
-        from: offset + view.from, to: offset + view.to, block, id: ++nextId };
-      const line = Ed.bol(b.rope, widget.end - 1), row = rows.get(line);
-      if (row) row.push(widget); else rows.set(line, [widget]);
+      addWidget({ ...view, start: offset + view.start, end: offset + view.end,
+        from: offset + view.from, to: offset + view.to, block, id: ++nextId });
     }
   };
   if (markdown) {
     const langs = new Set<string>();
     for (let p = executors; p instanceof L.Pair; p = p.cdr) if (p.car instanceof L.Pair && typeof p.car.car === 'string') langs.add(p.car.car);
     for (const block of EdBabelCore.parse(b.text).blocks) {
-      if (edWidgetRunnable(block) && langs.has(block.lang))
+      if (!edWidgetRunnable(block)) continue;
+      const local = frameExecutors.get(block.lang);
+      if (local && block.closed) {
+        const end = Ed.eol(b.rope, block.begin);
+        addWidget({ kind: 'button', text: 'Run', name: 'babel-frame-run', block,
+          start: block.begin, end, from: end, to: end, id: ++nextId, update: noWidgetEdit });
+        addWidget({ kind: 'button', text: 'Stop', name: 'babel-frame-stop', block, stop: local.stop,
+          start: block.begin, end, from: end, to: end, id: ++nextId, update: noWidgetEdit });
+      }
+      if (local ? block.closed : langs.has(block.lang))
         add(b.rope.slice(block.bodyStart, block.bodyEnd), block.bodyStart, block.lang === 'scheme' ? 'scheme' : 'call', block);
     }
   } else add(b.text, 0, 'scheme');
   for (const row of rows.values()) row.sort((a, z) => a.end - z.end || a.start - z.start);
   return rows;
 }
+const noWidgetEdit = () => null;
 
 function shown(b: EdBuffer, widget: Widget) {
   const q = b.restriction;
   if (q && (widget.start < q.s || widget.end > q.e)) return false;
+  if (widget.block && frameExecutors.has(widget.block.lang) && !frameAccessible(b, widget.block)) return false;
   const folds = Ed.foldsOf(b);
   if (!folds) return true;
   // Even if the final row is shown, never expose a literal in a folded part of a multiline call.
@@ -168,19 +230,25 @@ function take(f: EdFrame, w: EdWindow) {
 
 type Run = { marker: EdMarker; expected: string; timer?: ReturnType<typeof setTimeout> };
 const scheduled = new WeakMap<EdBuffer, Set<Run>>();
+function cancelRuns(pending: Set<Run> | undefined, start: number) {
+  if (!pending) return;
+  for (const entry of pending) if (entry.marker.pos === start) {
+    clearTimeout(entry.timer);
+    entry.marker.release();
+    pending.delete(entry);
+  }
+}
+
 function queueRun(f: EdFrame, w: EdWindow, b: EdBuffer, block: BabelSourceBlock, live: boolean) {
-  if (!Ed.hooks.serverCommand && !L.get('%babel-localize')) {
+  const executor = frameExecutors.get(block.lang);
+  if (!executor && !Ed.hooks.serverCommand && !L.get('%babel-localize')) {
     Ed.message('Running this block requires standalone desktop Edwin or an edwind connection');
     Ed.scheduleRender();
     return;
   }
   let pending = scheduled.get(b);
   if (!pending) scheduled.set(b, pending = new Set());
-  for (const entry of pending) if (entry.marker.pos === block.begin) {
-    clearTimeout(entry.timer);
-    entry.marker.release();
-    pending.delete(entry);
-  }
+  cancelRuns(pending, block.begin);
   const run: Run = { marker: new Ed.Marker(null, null, 'after').set(b, block.begin), expected: b.rope.slice(block.begin, block.end) };
   pending.add(run);
   const begin = () => {
@@ -191,7 +259,7 @@ function queueRun(f: EdFrame, w: EdWindow, b: EdBuffer, block: BabelSourceBlock,
   const retire = () => { pending.delete(run); run.marker.release(); };
   const send = () => Ed.deferCommand(async () => {
     if (begin() === null) { retire(); return; }
-    if (b.shared && Ed.hooks.serverCommand) {
+    if (!executor && b.shared && Ed.hooks.serverCommand) {
       // A previously queued replica edit may not be on the wire yet. Do not hold the input loop while it drains.
       void (async () => {
         try {
@@ -210,9 +278,15 @@ function queueRun(f: EdFrame, w: EdWindow, b: EdBuffer, block: BabelSourceBlock,
       })();
     } else {
       try {
-        await Ed.runCommand(command(EXECUTE, () => {
+        await Ed.runCommand(command(executor ? 'inline-babel-frame-run' : EXECUTE, () => {
           const p = begin();
           if (p === null) return false;
+          if (executor) {
+            const parsed = EdBabelCore.parse(b.text);
+            const now = parsed.blocks.find(x => x.begin === p && x.end === p + run.expected.length);
+            return now?.closed && edWidgetRunnable(now) && frameAccessible(b, now)
+              ? runFrame(parsed, now, executor, live) : false;
+          }
           if (!L.get('%babel-localize')) return L.signal('user-error', 'The block must be in a shared note to run in edwind');
           return L.call(EXECUTE, [p + 1, run.expected]);
         }));
@@ -231,7 +305,13 @@ async function apply(f: EdFrame, w: EdWindow, view: EdWidgetView, action: EdWidg
   focus(f, w, widget);
   if (widget.kind === 'button') {
     if (action === 'activate') {
-      if (widget.block) queueRun(f, w, b, widget.block, false);
+      if (widget.block && widget.stop) {
+        const { block, stop } = widget;
+        await Ed.runCommand(command('inline-babel-frame-stop', () => {
+          cancelRuns(scheduled.get(b), block.begin);
+          return L.callProc(stop, []);
+        }));
+      } else if (widget.block) queueRun(f, w, b, widget.block, false);
       else await Ed.runCommand(command('inline-widget-evaluate', () => E.current === b && current(b, view)
         ? L.call('%eval-widget-form', [widget.start + 1]) : false));
     }

@@ -4,6 +4,8 @@ Modules run **with Edwin's full rights**. Install and load only code, indexes an
 Native libraries can also run OS constructors before Edwin checks their ABI.
 
 The separately licensed [notmuch mail module](notmuch.md) is available for hand-placed loading.
+The optional [Strudel module](strudel.md) plays Markdown music in browser hosts
+using a library you supply.
 
 ## Install by name
 

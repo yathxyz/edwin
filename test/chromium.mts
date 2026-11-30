@@ -9,11 +9,12 @@ import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 // A fresh Chromium and a private DevTools pipe, never a user browser or a debugging port.
-export async function openChromium(t: TestContext) {
+export async function openChromium(t: TestContext, loopback: boolean) {
   const dir = mkdtempSync(join(tmpdir(), 'edwin-chromium-'));
   const chrome = spawn(process.env.CHROMIUM || 'chromium', [
     '--headless', '--disable-gpu', '--disable-background-networking', '--disable-dev-shm-usage', '--no-first-run',
-    '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--remote-debugging-pipe', '--window-size=1100,900',
+    '--no-proxy-server', `--host-resolver-rules=MAP * ~NOTFOUND${loopback ? ', EXCLUDE 127.0.0.1' : ''}`,
+    '--remote-debugging-pipe', '--window-size=1100,900',
     `--user-data-dir=${dir}/profile`, ...(process.env.NO_SANDBOX === '1' ? ['--no-sandbox'] : []), 'about:blank',
   ], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env: { ...process.env, HOME: dir,
     DBUS_SESSION_BUS_ADDRESS: 'unix:path=/nonexistent', DBUS_SYSTEM_BUS_ADDRESS: 'unix:path=/nonexistent' } });

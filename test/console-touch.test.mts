@@ -23,7 +23,7 @@ test('packaged web console works with desktop keys and 360×740 touch input', { 
   t.after(() => { server.close(); });
   await once(server, 'listening');
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
-  const { call: cdp, evaluate, until: waitFor } = await openChromium(t);
+  const { call: cdp, evaluate, until: waitFor } = await openChromium(t, true);
   const until = (expression: string) => waitFor(() => evaluate(expression), expression);
   const open = async (query: string) => {
     await cdp('Page.navigate', { url: url + query });

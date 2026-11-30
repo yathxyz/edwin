@@ -161,6 +161,7 @@ function expand(parsed: Parsed, b: Block, depth = 0, seen: Set<Block> = new Set(
   } finally { seen.delete(b); }
 }
 const nowebOn = (b: Block, set: Set<string>) => { const v = b.attrs.noweb; return v === true || (typeof v === 'string' && set.has(v.toLowerCase())); };
+const executionCode = (parsed: Parsed, b: Block) => b.kind === 'src' && nowebOn(b, NOWEB_EVAL) ? expand(parsed, b) : b.body;
 
 /* ---------- data ---------- */
 const NUMBER = /^[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?$/;
@@ -233,8 +234,9 @@ function babelTanglePlan({ text, base }: BabelTangleArgs): BabelTanglePlan {
 /* ---------- Scheme ---------- */
 function blockToScheme<V>(S: BabelScheme<V>, parsed: Parsed, b: Block): V {
   const pair = (k: string, v: BabelValue<V>) => S.cons(S.intern(k), v);
-  let code: string | false = b.body, codeError: string | false = false;
-  if (b.kind === 'src' && nowebOn(b, NOWEB_EVAL)) { try { code = expand(parsed, b); } catch (e) { if (!(e instanceof BabelError)) throw e; code = false; codeError = e.message; } }
+  let code: string | false, codeError: string | false = false;
+  try { code = executionCode(parsed, b); }
+  catch (e) { if (!(e instanceof BabelError)) throw e; code = false; codeError = e.message; }
   const r = b.result;
   const result = r ? S.listOf([pair('begin', r.begin + 1), pair('end', r.end + 1), pair('text', r.text), pair('error', r.error), pair('image', !!r.image)]) : false;
   return S.listOf([
@@ -262,5 +264,5 @@ function install<V>(L: BabelLisp<V>, where?: 'server') {
     resultText(L.absent(id) ? null : S.str(id, '%babel-result-text'), S.str(payload, '%babel-result-text'), S.truthy(error), !L.absent(image) && S.truthy(image)));
 }
 
-return { parse, resultText, expand, tangleFiles, delimited, markdownAttrs, babelTanglePlan, install };
+return { parse, resultText, expand, executionCode, tangleFiles, delimited, markdownAttrs, babelTanglePlan, install };
 })();

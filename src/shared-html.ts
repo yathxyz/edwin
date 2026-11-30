@@ -16,6 +16,7 @@ function makeBundle(js: (name: string) => string, scm: (name: string) => string)
   return `;(function () {
 'use strict';
 const shared = {};
+${js('strudel')}
 (function (globalThis) {
 ${js('shared-html')}
 })(shared);
@@ -57,11 +58,15 @@ ${js('embed-browser')}
 function serialize(bundle: string, options: EdwinEmbedOptions) {
   // A newly added trusted source must not alter the HTML tokenizer's script state either.
   if (/<(?:!--|\/script\b)/i.test(bundle)) throw new Error('Unsafe delimiter in the Edwin embed bundle');
+  const setting = options.strudel && EdStrudel.librarySetting(options.strudel.library);
+  let policy = `default-src 'none'; script-src 'unsafe-inline'${setting && !setting.runner ? ' ' + setting.source : ''}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`;
+  if (setting) policy += setting.runner ? `; frame-src ${setting.source}`
+    : `; connect-src ${setting.source}; media-src ${setting.source}`;
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="${policy}">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Edwin shared buffer</title>
 <style>
