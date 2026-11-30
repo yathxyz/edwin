@@ -5,6 +5,8 @@
 - Attached Edwin has [plain AI chat and Scheme sessions](ai-sessions.md).
   Import an Org chat or saved edwind pi log without changing the original.
   The new request path checks context before sending it to a model.
+- `M-x ai-agent` runs scoped local tools in Scheme. Review edits and opt-in
+  Brain operations with `M-x ai-review-tool`. See [the worked examples](ai-tools.md).
 
 ## 0.1.8
 

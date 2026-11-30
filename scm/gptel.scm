@@ -46,6 +46,16 @@
   (interactive) (:where 'server)
   (%ai-review-disclosure))
 
+(define-command (ai-review-tool)
+  "Review the exact tool operation or procedure awaiting approval on this frame."
+  (interactive) (:where 'server)
+  (%ai-review-tool))
+
+(define-command (ai-agent text)
+  "Run a scoped local tool turn. From a file buffer, only that buffer is shared."
+  (interactive "sAI agent message: ") (:where 'server)
+  (ai-agent--submit text))
+
 (define-command (ai-chat-send text)
   "Submit TEXT to the current backend from this plain chat view."
   (interactive "sAI message: ") (:where 'server)

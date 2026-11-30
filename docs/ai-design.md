@@ -90,7 +90,8 @@ Fallback needs fresh disclosure approval; never switch after output or tool disp
 (ai-tool-spec word-count)
 ```
 
-The shorthand schema requires a `string` field; full schemas use JSON Schema.
+Shorthand schemas declare required fields. Full schemas use a bounded structural
+subset of JSON Schema (no `$ref` or regular-expression validation).
 `run` gets validated arguments, a scope (session, canonical project, recipient,
 allowed resources) and cancellation. A change to code, schema or tier invalidates
 grants. Tiers (`read`, `write`, `execute`) describe effects, not disclosure rights.
@@ -111,6 +112,9 @@ revalidates and resolves approval once. Hard limits win over `allow`. `ask` park
 the job and shows final arguments and effects. No eligible frame, cancellation,
 or changed target means no run. Log the decision; return call ID, outcome, value
 or denial reason, and sources.
+Step 4 ships this on the edwind Scheme path: `M-x ai-review-tool` opens the review
+on the initiating frame. Write and execute are live approvals even with `allow`.
+See [the worked tool and Brain examples](ai-tools.md).
 
 ### Context
 
@@ -148,18 +152,20 @@ Entries have an ID, parent ID, kind, and data. `persist` is `#f` for memory or
 A failed save does not advance the log. Inspect all entries with
 `ai-session-entries`; reconstruct them with `ai-session-replay`. `ai-history`
 projects messages and finished replies, not partial replies from failed turns.
-Paired tool results join the projection when the dispatcher lands.
+Only complete call/result groups join the projection. Replayed results without
+live source provenance retain the call ID, but not the lost source's payload.
 Closing a view has no effect; `(ai-session-close! session)` cancels work, not the log.
 
 Compaction summarizes through `cut`, keeps the suffix and retains old entries
 for inspection and forks. Never cut inside a call/result pair. `ai-fork!` links to
 the parent head but starts with empty history and no grants; pass context explicitly.
-Step 3 can create an empty branch via `ai-session` with an explicit parent
-entry. The automatic parent-head helper and child hook arrive with step 4.
+`ai-sub-agent-spawn-hook` can veto before creation.
 
 A stored procedure is versioned data: steps name approved tools and bind inputs
 from literals or earlier results. Record the author, review activation diffs,
 pin the version for the turn, and run each step through `ai-dispatch!`.
+`ai-procedure-propose!`, `ai-procedure-activate!`, `ai-procedure-run!` and
+`ai-procedure-revoke!` operate on the session's journal, not the global tool catalog.
 
 ### Destination and completion
 
@@ -298,28 +304,14 @@ commands. A command that starts a job returns `#f` so keys keep working.
   (ai-tool 'day-number "Give the day number in a seven-day cycle" '((day . integer)) 'read
     (lambda (args scope cancel) (modulo (assq-ref args 'day) 7))))
 (define (run-agent s prompt tools resolver dest cancel)
-  (ai-append! s 'message prompt)
-  (let loop ((left 8))
-    (let* ((stream (ai-request (ai-history s) (map ai-tool-spec tools) local-chat '() cancel))
-           (r (ai-collect stream dest)) (why (assq-ref r 'reason)))
-      (ai-append! s 'reply r)
-      (cond ((and (> left 1) (eq? why 'tools))
-             (for-each (lambda (call)
-                         (ai-append! s 'result (ai-dispatch! s tools call resolver cancel)))
-                       (assq-ref r 'calls))
-             (loop (- left 1)))
-            ((eq? why 'done)
-             (let ((next (ai-turn-next s r)))
-               (if (and next (> left 1))
-                   (begin (ai-append! s 'message next) (loop (- left 1))) r)))
-            ((eq? why 'tools) (ai-append! s 'note "Tool round limit; no further calls run") r)
-            (else r)))))
+  (ai-run-turn s prompt tools local-chat '() resolver dest cancel))
 (define-command (ask-agent text)
   (interactive "sAsk agent: ")
+  (:where 'server)
   (let ((s (ai-session "Agent" #f #f)))
     (ai-start "Agent" (lambda (cancel)
       (run-agent s (ai-message 'user text) (list word-count day-number) ask-first
-                 (ai-destination 'chat (cons s (get-buffer-create "*AI agent*"))) cancel)) s))
+                 (ai-destination 'chat (cons s (ai-chat-view s))) cancel)) s))
   #f)
 ```
 
@@ -329,13 +321,12 @@ valid call/result pairs. When cancelled, dispatch refuses any remaining calls.
 ### e. A child that returns a value
 
 ```scheme
-(define (ask-child parent text cancel)
+(define (ask-child parent text)
   (let ((child (ai-fork! parent "Copy editor")))
-    (dynamic-wind (lambda () #f)
-      (lambda () (run-agent child (ai-message 'user text) (list word-count)
-                            ask-first value-target cancel))
-      (lambda () (ai-session-close! child)))))
-(ai-start "Ask child" (lambda (cancel) (ask-child chat-log "Count the words in this sentence." cancel)))
+    (ai-start "Ask child" (lambda (cancel)
+      (run-agent child (ai-message 'user text) (list word-count)
+                 ask-first (ai-destination 'value #f) cancel)) child)))
+(ask-child chat-log "Count the words in this sentence.")
 ```
 
 ### f. An external agent in the same buffer
@@ -351,37 +342,23 @@ The next `chat-send` still uses `chat-log` and `*AI chat*`. A peer permission
 request is mediated by the approval resolver; a peer operation against Edwin's
 files or buffers must also go through `ai-dispatch!`. The peer runs its own loop.
 
-### g. An assistant from a key or a timer
+### g. An assistant with opt-in Brain memory
+
+edwind never launches local processes (R4.45). Its Step 4 example uses the
+existing Brain service adapter, not `ai-program`. Both fixed operations show
+the Brain recipient and exact inputs through `ai-review-tool`. A timer has no
+live initiating frame and cannot authorize service access.
 
 ```scheme
-(define memory-search
-  (ai-tool 'brain-search "Search memory" '((query . string)) 'read
-    (lambda (args scope cancel)
-      (ai-program (list "brain" "--json" "search" "--limit=5" "--" (assq-ref args 'query)) #f cancel))))
-(define memory-add
-  (ai-tool 'brain-add "Save a memory note" '((title . string) (body . string)) 'write
-    (lambda (args scope cancel)
-      (ai-program (list "brain" "--json" "add" "--body-file=-" "--" "note" (assq-ref args 'title))
-                  (assq-ref args 'body) cancel))))
-(define assistant-job #f)
 (define assistant-log (ai-session "Assistant" #f #f))
-(define (assistant-run text scheduled?)
-  (unless (ai-job-active? assistant-job)
-    (set! assistant-job (ai-start "Assistant" (lambda (cancel)
-      (run-agent assistant-log (ai-message 'user text)
-        (if scheduled? (list memory-search) (list memory-search memory-add))
-        (if scheduled? (lambda (tool args scope) '(allow)) ask-first)
-        (ai-destination 'chat (cons assistant-log (get-buffer-create "*AI assistant*"))) cancel)) assistant-log))))
 (define-command (ask-assistant text)
-  (interactive "sAssistant: ") (assistant-run text #f) #f)
-(global-set-key "C-c A" 'ask-assistant)
-(define assistant-timer (run-with-timer 3600 3600
-  (lambda () (assistant-run "Search memory for today's reminders and list them." #t))))
+  (interactive "sAssistant: ") (:where 'server)
+  (ai-agent-submit assistant-log text (list (car (ai-brain-tools))) local-chat '() ask-first)
+  #f)
 ```
 
-Starting the timer opts into `brain search` for a configured account, not memory
-writes or arbitrary programs. `cancel-timer` stops ticks; `job-cancel!` stops the run.
-If `brain` uses a remote service, approve it separately from the model recipient.
+This advertises search only. See [the worked example](ai-tools.md) for explicitly
+adding held-note creation. Neither operation is part of the default preset.
 
 ## 5. Safety
 
@@ -452,6 +429,8 @@ external agent traffic have not moved to this boundary.
 4. Ship the sole dispatcher, approval, and the Scheme loop; move local tools and
    compatible presets across together. Then add child sessions, versioned
    procedures and the `brain` example. Keep old-format transcripts readable.
+   The attached `ai-agent` uses the shared preset catalog and scoped tools;
+   legacy provider-owned loops keep their existing commands and transcripts.
 5. Ship the completion source and ghost destination, manual first. Add partial
    acceptance, suppression and opt-in automatic scheduling without changing Corfu.
 6. Ship the external protocol driver against the same chat view and permission

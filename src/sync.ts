@@ -1186,10 +1186,12 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
   let value: unknown, quit = false;
   try {
     switch (a.kind) {
+      case 'ai-tool':
       case 'ai-disclosure':
       case 'ai-rewrite': {
         if (!a.preview) { value = false; break; }
-        const preview = Ed.aiRewritePreview(a.preview, a.kind === 'ai-disclosure' ? '*AI Disclosure Review*' : undefined);
+        const title = a.kind === 'ai-disclosure' ? '*AI Disclosure Review*' : a.kind === 'ai-tool' ? '*AI Tool Review*' : undefined;
+        const preview = Ed.aiRewritePreview(a.preview, title);
         try {
           const answer = await Ed.readMini(a.prompt, '', null, { cancel, onKey: preview.key });
           value = { review: true, approved: answer.trim().toLowerCase() === 'yes' };

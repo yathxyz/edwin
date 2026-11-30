@@ -42,6 +42,7 @@ export interface BrainRequest {
   session?: string;
   /* How much of the answer is kept; `cut` says there was more. */
   maxBytes: number;
+  redactCredential?: boolean;
   /* Told the request while it is in flight and null when it is over, so its owner can abandon it. */
   track?: (req: http.ClientRequest | null) => void;
 }
@@ -62,7 +63,11 @@ export function brainRequest(u: URL, credential: Credential, o: BrainRequest): P
       const chunks: Buffer[] = [];
       let size = 0, cut = false;
       res.on('data', (d: Buffer) => { if (size < o.maxBytes) { chunks.push(d); size += d.length; } else cut = true; });
-      res.on('end', () => { track(null); resolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).subarray(0, o.maxBytes).toString(), cut: cut || size > o.maxBytes }); });
+    res.on('end', () => {
+      track(null);
+      const text = Buffer.concat(chunks).subarray(0, o.maxBytes).toString();
+      resolve({ status: res.statusCode || 0, text: o.redactCredential ? text.replaceAll(token, '[redacted]') : text, cut: cut || size > o.maxBytes });
+    });
       res.on('error', e => { track(null); reject(e); });
     });
     track(req);
@@ -200,20 +205,26 @@ export class BrainClient {
   }
   /* One request to brain and its answer as a command's result. WHAT names it in the log, which holds neither
      the route's query nor the body. */
-  async ask(what: string, credential: Credential, method: 'GET' | 'POST' | 'PATCH', route: string, query: Record<string, string>, body?: Record<string, unknown>): Promise<CallResult> {
+  async ask(what: string, credential: Credential, method: 'GET' | 'POST' | 'PATCH', route: string, query: Record<string, string>,
+    body?: Record<string, unknown>, signal?: AbortSignal): Promise<CallResult> {
+    signal?.throwIfAborted();
     const u = new URL(route, this.base);
     for (const [k, v] of Object.entries(query)) u.searchParams.set(k, v);
     const event = method === 'GET' ? 'brain-read' : 'brain-write', t = Date.now();
     let mine: http.ClientRequest | null = null;
+    const abort = () => mine?.destroy();
+    signal?.addEventListener('abort', abort, { once: true });
     let a: BrainAnswer;
     try {
       a = await brainRequest(u, credential, { method, timeoutMs: TIMEOUT_MS, maxBytes: ANSWER_BYTES,
+        redactCredential: signal !== undefined,
         ...(body ? { body: Buffer.from(JSON.stringify(body)), session: SESSION } : {}),
         track: r => { if (r) { mine = r; this.open.add(r); } else if (mine) this.open.delete(mine); } });
     } catch (e) {
       this.log.warn(event, { what, error: String((e as Error).message || e) });
       return failed('brain-unavailable', `brain cannot be reached: ${(e as Error).message || e}`);
     }
+    finally { signal?.removeEventListener('abort', abort); }
     this.log.debug(event, { what, status: a.status, ms: Date.now() - t });
     let answer: unknown = null;
     if (!a.cut) try { answer = JSON.parse(a.text); } catch (e) { /* not brain's JSON */ }
@@ -300,6 +311,44 @@ export class BrainClient {
 }
 
 let client: BrainClient | null = null;
+
+// Fixed operations for the AI dispatcher. Configuration (including the credential) never becomes tool data.
+export function planAiMemory(operation: 'search' | 'add', args: Readonly<Record<string, unknown>>) {
+  const c = client, credential = operation === 'search' ? c?.read : c?.notes;
+  if (!c || !credential) throw new Error('This Brain operation is not configured in edwind');
+  const base = c.base.href;
+  const route = operation === 'search' ? 'v1/titles' : 'v1/nodes';
+  const url = new URL(route, c.base);
+  const tags = operation === 'add' ? JSON.stringify(c.noteTags) : null;
+  const check = () => {
+    if (client !== c || c.base.href !== base || (operation === 'search' ? c.read : c.notes) !== credential
+      || tags !== null && JSON.stringify(c.noteTags) !== tags)
+      throw new Error('The approved Brain recipient changed');
+  };
+  let query: Record<string, string> = {}, body: Record<string, unknown> | undefined;
+  if (operation === 'search') {
+    if (typeof args.query !== 'string' || !args.query.trim() || args.query.length > 200) throw new Error('Use a nonempty search of up to 200 characters');
+    query = { q: args.query, limit: '5' };
+  } else {
+    if (typeof args.title !== 'string' || !args.title.trim() || args.title.length > 200 || typeof args.body !== 'string' || args.body.length > 4096)
+      throw new Error('Use a note title of up to 200 characters and a body of up to 4096');
+    body = { kind: 'note', tags: [...c.noteTags], title: args.title, body: args.body };
+  }
+  return {
+    preview: `Separate Brain recipient: ${url.origin}${url.pathname}\n${operation === 'search' ? 'Search memory (up to five titles)' : 'Create a held memory note'}.\n${JSON.stringify(body ?? query, null, 2)}\n`,
+    check,
+    async run(signal: AbortSignal) {
+      check();
+      const reply = await c.ask(`ai-memory-${operation}`, credential, operation === 'search' ? 'GET' : 'POST', route, query, body, signal);
+      if (reply.error) throw new Error('Brain did not complete the approved operation');
+      if (operation === 'add') return 'Memory note created.';
+      const value = reply.value;
+      if (!isObj(value) || !Array.isArray(value.results)) throw new Error('Brain search returned no results list');
+      const titles = value.results.slice(0, 5).flatMap(r => isObj(r) && typeof r.title === 'string' ? [r.title.slice(0, 200)] : []);
+      return titles.join('\n') || 'No matches.';
+    },
+  };
+}
 export async function install(server: Server): Promise<void> {
   const c = client = new BrainClient(server);
   const fields = (x: unknown) => (isObj(x) ? x : {});
