@@ -565,6 +565,7 @@ CMD('markdown-meta-return', '', '', 'Insert a new headline or list item after th
 D('markdown-at-heading-p', '', '#t on an outline heading.', () => { const b = cur(); return !!levelAt(b, bol(b.rope, b.pt)); });
 CMD('markdown-narrow-to-subtree', '', '', 'Restrict editing and display to the current Markdown subtree.', () => {
   const b = cur(), s = headlineOrError(b);
-  Ed.restrictBuffer(b, s, subtreeEnd(b, s)); return false;
+  const end = subtreeEnd(b, s);
+  Ed.revealFold(b, s); Ed.restrictBuffer(b, s, end); return false;
 });
 })();

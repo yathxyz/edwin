@@ -17,7 +17,7 @@
          (end (cond (chat? (point-max)) ((region-active-p) (region-end)) (else (point))))
          (draft (and chat? (%ai-note-prompt-start (buffer-substring (point-min) end) #f)))
          (start (cond (chat? (if draft (+ (point-min) draft)
-                                (user-error "gptel: type a prompt under \"## You\"")))
+                                 (user-error "gptel: type a prompt under \"## You\"")))
                       ((region-active-p) (region-beginning))
                       (else (point-min))))
          (source (ai-region buf start end))

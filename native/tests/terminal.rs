@@ -46,6 +46,17 @@ struct Pty {
 fn cstr(s: &str) -> CString {
     CString::new(s).unwrap()
 }
+// Keep the writable descriptor out of the harness: a concurrent fork could otherwise
+// hold it until exec, leaving this freshly staged executable temporarily ETXTBSY.
+fn install_test_binary(path: &Path) {
+    let status = std::process::Command::new("install")
+        .args(["-m", "700", BIN])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "installing test binary: {status}");
+}
+
 
 impl Pty {
     fn spawn(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Pty {
@@ -3470,7 +3481,7 @@ fn dash_a_starts_the_daemon_and_attaches() {
     let d = workdir("dash-a");
     let bin = d.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(BIN, bin.join("edwin")).unwrap();
+    install_test_binary(&bin.join("edwin"));
     std::os::unix::fs::symlink("edwin", bin.join("edwinclient")).unwrap();
     let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/edwind-at.mts");
     let (run, notes, pidfile) = (d.join("run"), d.join("notes"), d.join("edwind.pid"));
@@ -3808,7 +3819,7 @@ fn the_first_draw_is_within_40_ms() {
     std::fs::create_dir_all(d.join("prog/bin")).unwrap();
     std::fs::create_dir_all(d.join("prog/share/edwin")).unwrap();
     let bin = d.join("prog/bin/edwin");
-    std::fs::copy(BIN, &bin).unwrap();
+    install_test_binary(&bin);
     std::os::unix::fs::symlink(&grammars, d.join("prog/share/edwin/grammars")).unwrap();
     let mut blocks = String::from("# Blocks\n");
     for i in 0..40 {

@@ -159,13 +159,14 @@ test('SPC g j, C-c i and the Markdown chat key run gptel-send in edwind', async 
 test('attached gptel saves and lists its Markdown chat notes', async () => {
   const b = await L.call('gptel-chat', ['Saved console chat']);
   assert.equal(b.mode, 'markdown-mode');
-  assert.match(b.file, /^roam\/chats\/\d+-saved_console_chat\.md$/);
+  assert.match(b.id, /^roam\/chats\/\d+-saved_console_chat\.md$/);
   assert.match(b.text, /^# Saved console chat\n[\s\S]*gptel-preset:: assistant\n[\s\S]*## You\n\n$/);
-  const filename = path.join(dir.dirs.notes, b.file);
+  const filename = path.join(dir.dirs.notes, b.id);
+  assert.equal(b.file, filename);
   await until(() => fs.existsSync(filename) && fs.readFileSync(filename, 'utf8') === b.text, 'the Markdown draft on disk');
   const listed = await sync.call({ cmd: 'gptel-note-files', args: [] });
   assert.equal(listed.error, undefined);
-  assert.ok(listed.value.some(([file, title]: string[]) => file === b.file && title === 'Saved console chat'));
+  assert.ok(listed.value.some(([file, title]: string[]) => file === b.id && title === 'Saved console chat'));
   await keys('ESC');
 });
 

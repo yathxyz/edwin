@@ -266,7 +266,7 @@ const lineEndWithFold = (b: EdBuffer, e: number) => H.foldEnd && b.folds && b.fo
 function lineRange(b: EdBuffer, count: number | null): EdRange {
   const t = b.rope, beg = bol(t, b.pt);
   let end = beg;
-  for (let i = 0; i < (count || 1); i++) { const e = lineEndWithFold(b, eol(t, end)); end = e < t.length ? e + 1 : e; if (e >= t.length) break; }
+  for (let i = 0; i < (count || 1); i++) { const e = lineEndWithFold(b, eol(t, end)); end = Ed.clampPoint(b, e < t.length ? e + 1 : e); if (e >= (b.restriction?.e ?? t.length)) break; }
   return [beg, end, 'line'];
 }
 function normalize(b: EdBuffer, s: number, e: number, type: string): EdRange {
@@ -279,7 +279,7 @@ function normalize(b: EdBuffer, s: number, e: number, type: string): EdRange {
   }
   if (type === 'line') { beg = bol(t, beg); const le = lineEndWithFold(b, eol(t, end)); end = le < t.length ? le + 1 : le; }
   if (type === 'block') end = Math.min(t.length, end + 1);
-  return [beg, end, type];
+  return [Ed.clampPoint(b, beg), Ed.clampPoint(b, end), type];
 }
 async function readRange(): Promise<EdRange> {
   const b = cur(), st = stateOf(b);
@@ -789,25 +789,25 @@ D('evil--line-move', 'COUNT &optional NOERROR', 'Move COUNT lines down (up if ne
   if (last === 'evil-end-of-line') E.goalCol = Infinity;
   else if (!vert.includes(last) || E.goalCol === null) E.goalCol = column(t, b.pt);
   if (E.thisCommand === intern('evil-end-of-line')) E.goalCol = Infinity;
-  const curLine = lineNo(t, b.pt), lastLine = lineNo(t, lastLineStart(t));
+  const q = b.restriction, curLine = lineNo(t, b.pt), first = q ? lineNo(t, q.s) : 1, lastLine = lineNo(t, q?.e ?? lastLineStart(t));
   let target = curLine + c;
   /* Folded lines (markdown-outline.ts keeps b.folds) are stepped over, as line-move-ignore-invisible does. */
   if (H.lineTarget && b.folds && b.folds.length) {
     target = H.lineTarget(b, curLine, c) as number;
     if (target === curLine && c !== 0) { if (truthy(noerr)) return false; signal(c > 0 ? 'end-of-buffer' : 'beginning-of-buffer'); }
-  } else if (target < 1 || target > lastLine) {
-    if ((c > 0 && curLine >= lastLine) || (c < 0 && curLine <= 1)) { if (truthy(noerr)) return false; signal(c > 0 ? 'end-of-buffer' : 'beginning-of-buffer'); }
-    target = Math.max(1, Math.min(lastLine, target));
+  } else if (target < first || target > lastLine) {
+    if ((c > 0 && curLine >= lastLine) || (c < 0 && curLine <= first)) { if (truthy(noerr)) return false; signal(c > 0 ? 'end-of-buffer' : 'beginning-of-buffer'); }
+    target = Math.max(first, Math.min(lastLine, target));
   }
   const ls = lineStartOf(t, target), le = eol(t, ls);
   let p = E.goalCol === Infinity ? le : posAtColumn(t, ls, E.goalCol);
   const st = stateOf(b);
   if ((st === 'normal' || st === 'motion' || st === 'visual' && E.goalCol !== Infinity) && p >= le && le > ls) p = le - 1;
   if (st === 'visual' && E.goalCol === Infinity) p = le;
-  b.pt = p;
+  b.pt = Ed.clampPoint(b, p);
   return false;
 });
-D('evil--last-line-position', '', 'Start of the last line that holds text.', () => lastLineStart(cur().rope) + 1);
+D('evil--last-line-position', '', 'Start of the last line that holds text.', () => bol(cur().rope, cur().restriction?.e ?? lastLineStart(cur().rope)) + 1);
 D('evil--find-char', 'COUNT CHAR FORWARD TILL &optional REPEAT', 'Position of the COUNTth CHAR on this line for f, F, t and T, or nil.', ([n, c, fwd, till, rep]: SchemeValue[]) => {
   const b = cur(), t = b.rope, ch = chr(c), ls = bol(t, b.pt), le = eol(t, b.pt);
   let p = b.pt, cnt = optNum(n, 1);

@@ -552,10 +552,11 @@ test('Stable card ids: the first review of an unanchored card mints a block anch
 
 test('Stable card ids: a Markdown heading card keeps its tags and heading identifier when a block anchor is minted', async () => {
   const a = await client();
-  const note = 'cards/minted.md';
+  const note = 'cards/minted-heading.md';
   await value(a, 'notes-append', [{ path: note, text: '## What is mkIf? #nixos {#mkif}\ncard:: basic\nback:: a guard\n' }]);
   const r = await value(a, 'notes-reviews-append', [{ reviews: [{ card: `${note}#1`, g: 3, t: '2026-10-14T10:00:00.000Z' }] }]);
-  const id = r.anchored[`${note}#1`];
+  const id = r.anchored?.[`${note}#1`];
+  assert.match(id, /^cards\/minted-heading\.md#\^[a-z0-9]{5}$/);
   const card = (await value(a, 'notes-cards')).cards.find((c: Msg) => c.id === id);
   assert.equal(card.title, 'What is mkIf? #nixos');
   const heading = (await value(a, 'notes-nodes', [{}])).nodes.find((n: Msg) => n.path === note && n.kind === 'heading');

@@ -79,7 +79,7 @@ model. Custom tools always require an exact live review. :confirm #t requests re
   (with-current-buffer buf
     (let ((fence (%ai-note-close-fence (buffer-substring (point-min) (point-max)))))
       (pi--append buf (string-append (if (string-null? fence) "" (string-append "\n" fence))
-                                    "\n\n" heading "\n\n")))))
+                                     "\n\n" heading "\n\n")))))
 (define (pi--clip s n) (if (> (string-length s) n) (string-append (substring s 0 n) "…") s))
 
 ;; The handler of one run: what the agent does shows up at the end of the note, written by the run's thread

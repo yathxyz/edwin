@@ -93,6 +93,9 @@ const HR_RE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const TABLE_DELIM_RE = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
 const PUNCT = /[\p{P}\p{S}]/u, SPACE = /\s/;
 const CLOSE_HEADING = /[ \t]+(#+)[ \t\r]*$/;
+/* Stable IDs may precede a block anchor or ATX closer. */
+const HEADING_ID = /[ \t]+\{#([\w-]+)\}(?:[ \t]+\^[\w-]+)?(?:[ \t]+#+)?[ \t]*\r?$/;
+const headingIdentifier = (line: string) => HEADING_ID.exec(line)?.[1] ?? null;
 const CHECKBOX = /^\[([ xX-])\](?:[ \t]+|$)/;
 function escaped(s: string, i: number) {
   let n = i; while (n > 0 && s[n - 1] === '\\') n--;
@@ -344,6 +347,29 @@ function headingLevel(b: EdBuffer, ls: number) {
   const line = r.slice(ls, Math.min(eol(r, ls), ls + 8)), m = /^#{1,6}(?=[ \t]|$)/.exec(line);
   return m && !inFence(b, ls) ? m[0].length : 0;
 }
+function setextLevel(line: string, under: string | null, setext: RegExp, item: RegExp, fence: RegExp) {
+  if (!under || !setext.test(under) || !/\S/.test(line) || item.test(line) || /^\s*[>|#]/.test(line)
+      || HR_RE.test(line) || fence.test(line) || setext.test(line)) return 0;
+  return under[0] === '=' ? 1 : 2;
+}
+/* The level of a title line (not a Setext underline), outside fenced code.
+   Callers skip front matter using the metadata boundary appropriate to the lookup. */
+function headingOnLine(b: MdFenceBuffer, ls: number, le: number, line: string) {
+  const atx = /^ {0,3}(#{1,6})[ \t]+/.exec(line);
+  const next = le + 1, r = b.rope;
+  const level = atx ? atx[1].length : next < r.length
+    ? setextLevel(line, r.slice(next, eol(r, next)), rx('notes-md-setext-regexp'), rx('notes-list-item-regexp'), rx('notes-fence-regexp')) : 0;
+  return level && !inFence(b, ls) ? level : 0;
+}
+function headingIdPosition(b: MdFenceBuffer, start: number, id: string) {
+  const r = b.rope;
+  for (let at = r.indexOf(id, start); at >= 0;) {
+    const ls = bol(r, at), le = eol(r, at), line = r.slice(ls, le);
+    if (headingIdentifier(line) === id && headingOnLine(b, ls, le, line)) return ls;
+    at = r.indexOf(id, le + 1);
+  }
+  return -1;
+}
 /* Front matter: a --- line at the top closed by the next --- line (within 200 lines); its end offset or -1. */
 function frontMatterEnd(b: MdFenceBuffer) {
   const c = b._mdfm as MdFrontMatter | undefined; if (c && c.ver === b.ver) return c.end;
@@ -484,7 +510,7 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
   /* The text of the line after LE (a segment offset), from the rope: Setext underlines sit on it. */
   const nextLine = (le: number) => { const p = from + le + 1; if (p >= r.length) return null; return r.slice(p, eol(r, p)); };
   const prevLine = (ls: number) => { const p = from + ls; if (p === 0) return null; const q = bol(r, p - 1); return r.slice(q, p - 1); };
-  const setextOf = (line: string, under: string | null) => !!under && SETEXT.test(under) && /\S/.test(line) && !ITEM.test(line) && !/^\s*[>|#]/.test(line) && !HR_RE.test(line) && !FENCE.test(line) && !SETEXT.test(line);
+  const setextOf = (line: string, under: string | null) => setextLevel(line, under, SETEXT, ITEM, FENCE);
   const pipeRow = (line: string) => tablePipe(line) >= 0 && !HEAD.test(line) && !ITEM.test(line) && !/^\s*>/.test(line) && !FENCE.test(line);
   /* Recover context past the viewport or a fold. Cache it for all visited positions, so another
      viewport starting in the same pipe-row run can stop as soon as it meets a known prefix. */
@@ -540,7 +566,8 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
       return;
     }
     const following = nextLine(le);
-    if (setextOf(line, following)) { inline(line, ls, ls, le, following![0] === '=' ? F['heading-1'] : F['heading-2']); return; }
+    const level = setextOf(line, following);
+    if (level) { inline(line, ls, ls, le, F['heading-' + level]); return; }
     if (SETEXT.test(line) && line.length) { const pl = prevLine(ls); if (pl !== null && setextOf(pl, line)) { fill(ls, le, F.markup); return; } }
     if (HR_RE.test(line)) { fill(ls, le, F.hr); return; }
     if (/^\s*>/.test(line)) { const k = line.indexOf('>') + 1; fill(ls, ls + k, F.markup); inline(line, ls, ls + k, le, F.quote); return; }
@@ -824,7 +851,7 @@ function shiftTarget(b: EdBuffer) {
 D('%markdown-shift-lines', 'DIR', 'Indent (DIR 1) or dedent (DIR -1) by two spaces the list item at point, or every line of the region, as shiftLines of the page cards. #f when there is no region and point is not in a list item.', ([dir]: SchemeValue[]) => {
   const b = cur(), d = num(dir) > 0 ? 1 : -1, ITEM = rx('notes-list-item-regexp');
   const { lines, region } = shiftTarget(b);
-  if (!region && !ITEM.test(b.rope.slice(lines[0], eol(b.rope, lines[0])))) return false;
+  if (!region && (inFence(b, lines[0]) || !ITEM.test(b.rope.slice(lines[0], eol(b.rope, lines[0]))))) return false;
   for (let i = lines.length - 1; i >= 0; i--) {
     const ls = lines[i], r = b.rope;
     if (d > 0) Ed.replaceText(b, ls, ls, '  ');
@@ -867,8 +894,8 @@ function headingSlug(title: string) {
 function gotoHeading(b: EdBuffer, id: string) {
   const seen = new Set<string>();
   for (const item of imenuItems(b)) {
-    const name = item.name.trim(), explicit = /\s+\{#([\w-]+)\}$/.exec(name);
-    let key = explicit?.[1];
+    const name = item.name.trim();
+    let key = headingIdentifier(name);
     if (!key) {
       const base = headingSlug(name); key = base;
       for (let i = 1; seen.has(key); i++) key = base + '-' + i;
@@ -876,6 +903,8 @@ function gotoHeading(b: EdBuffer, id: string) {
     seen.add(key);
     if (id === key) { b.pt = item.pos; Ed.revealFold(b, item.pos); return; }
   }
+  const pos = headingIdPosition(b, frontMatterEnd(b) + 1, id);
+  if (pos >= 0) { b.pt = pos; Ed.revealFold(b, pos); return; }
   signal('user-error', 'No heading with anchor #' + id);
 }
 async function openLink(target: string) {
@@ -1095,7 +1124,7 @@ const CSS = `
 `;
 Ed.host.page.addStyle('markdown-css', CSS);
 
-globalThis.Markdown = { MD, reveal: Ed.revealFold, openLink, headingLevel, fenceBounds, isMarkdown: isMd, FACES, lexSeg: H.lexSeg, faceAt, linkAt, resolveRef, resolveLocal, pageName, findPage, imenuItems, inFence, fenceIndex, refsIn, displayText, taskKeywords, imagesInLine,
+globalThis.Markdown = { MD, reveal: Ed.revealFold, openLink, headingLevel, headingOnLine, headingIdPosition, headingIdentifier, fenceBounds, isMarkdown: isMd, FACES, lexSeg: H.lexSeg, faceAt, linkAt, resolveRef, resolveLocal, pageName, findPage, imenuItems, inFence, fenceIndex, refsIn, displayText, taskKeywords, imagesInLine,
   /* The face names of the characters FROM..TO of B, for tests. */
   facesOf(b: EdBuffer, from: number, to: number) { const seg = b.rope.slice(from, to); const r = H.lexSeg!(b, from, to, seg) as MdLex | null; return r ? Array.from(r.cls, c => FACES[c]) : null; } };
 interface MdKeywords { src: SchemeValue; dsrc: SchemeValue; all: string[]; done: string[] }

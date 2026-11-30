@@ -851,9 +851,16 @@ function isChat(b: EdBuffer | null | undefined, notesRoot?: string) {
   if (!b) return false;
   if (b.gptel === true || b.name === '*gptel*') return true;
   if (!b.file || !MARKDOWN_FILE.test(b.file)) return false;
-  const names = (name: string) => notesRoot && !/^(?:\/|[A-Za-z]:\/)/.test(name)
-    ? notesRoot.replace(/\/$/, '') + '/' + name
-    : Ed.host.files?.resolve(name) ?? name;
+  const root = notesRoot ?? (b.shared ? String(L.get('notes-directory') || '') : '');
+  const windows = /^[A-Za-z]:[/\\]/.test(root);
+  const slashes = (name: string) => windows ? name.replace(/\\/g, '/') : name;
+  const prefix = slashes(root).replace(/\/$/, '');
+  const names = (name: string) => {
+    const path = slashes(name);
+    return root && !/^(?:\/|[A-Za-z]:\/)/.test(path)
+      ? `${prefix}/${path}`
+      : slashes(Ed.host.files?.resolve(name) ?? name);
+  };
   const file = names(b.file), dir = names(chatDir()).replace(/\/$/, '') + '/';
   return file.startsWith(dir) && file !== names(memoryFile());
 }

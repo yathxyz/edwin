@@ -640,6 +640,23 @@ test('an identified note on edwind takes priority over a local copy; a local-onl
   } finally { Ed.Store.del('copy.md'); Ed.Store.del('own.md'); }
 });
 
+test('Setext explicit IDs resolve in local files, ignoring fenced examples', async () => {
+  Ed.Store.set('local-setext.md', '~~~markdown\nExample {#local-section}\n---\n~~~\n\nLocal section {#local-section} ^block\n---\n\n[Section](#local-section)\n');
+  note('setext-link.md', '# Local link\n\n[Section](brain:markdown-id:local-section)\n');
+  try {
+    const link = await visit('setext-link.md');
+    link.pt = link.text.indexOf('[Section]') + 2;
+    await Ed.callInteractively(L.intern('wiki-follow'));
+    await until(() => cur().name === 'local-setext.md', 'the local Setext heading');
+    const b = cur();
+    assert.equal(lineAt(), 'Local section {#local-section} ^block');
+    b.pt = b.text.indexOf('[Section]') + 2;
+    assert.equal(runtime.Notes.idAtPoint(b), 'local-section', 'the section ID is available to backlinks');
+    await Ed.callInteractively(L.intern('wiki-follow'));
+    assert.equal(lineAt(), 'Local section {#local-section} ^block', 'a local Markdown fragment reaches the same heading');
+  } finally { Ed.Store.del('local-setext.md'); }
+});
+
 test('a note whose file is gone is not made again, empty: opening it says the file is not there', async () => {
   const b = await visit('host.md'), buffers = E.buffers.length;
   for (const [n, where] of [[VANISHED, 'vanished.md'], [MISLAID, 'nowhere/mislaid.md']] as [Node, string][]) {
@@ -650,14 +667,16 @@ test('a note whose file is gone is not made again, empty: opening it says the fi
   assert.ok(!fs.existsSync(path.join(dir.dirs.notes, 'nowhere')), 'nor its directory');
 });
 
-test('a daily is made on disk through edwind and visited; a second visit makes nothing', async () => {
+test('a daily is made on disk through edwind and visited; a second visit makes nothing', async t => {
   await visit('host.md');
-  const d = new Date(), day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`, file = `daily/${day}.md`;
+  t.mock.method(runtime.Notes, 'now', () => new Date(2026, 0, 1, 9, 30));
+  const day = '2026-01-01', file = `daily/${day}.md`;
+  assert.ok(!fs.existsSync(path.join(dir.dirs.notes, 'daily')), 'the daily directory does not exist yet');
   assert.equal(onDisk(file), null);
   await keys('SPC n r d t');
   await until(() => cur().id === file, 'the daily');
-  assert.match(cur().text, new RegExp(`^---\\nid: [0-9a-f-]{36}\\ntitle: "${day}"\\ncreated: "${day}T[^"]+"\\ntags: \\[\\]\\n---\\n\\n## \\d\\d:\\d\\d\\n\\n$`));
-  assert.equal(cur().pt, cur().text.length, 'point is after the entry the template made');
+  assert.match(cur().text, new RegExp(`^---\\nid: [0-9a-f-]{36}\\ntitle: "${day}"\\ncreated: "${day}T[^"]+"\\ntags: \\[\\]\\n---\\n\\n## 09:30\\n\\n$`));
+  assert.equal(cur().pt, cur().text.length - 1, 'point is on the final blank line after the entry the template made');
   await until(() => onDisk(file) === cur().text, 'the daily is saved');
   const text = cur().text;
   await visit('host.md'); await keys('SPC n r d t');
@@ -666,6 +685,11 @@ test('a daily is made on disk through edwind and visited; a second visit makes n
   await L.call('dailies-goto-date', ['2026-01-02']);
   assert.equal(cur().id, 'daily/2026-01-02.md');
   await until(() => (onDisk('daily/2026-01-02.md') || '').includes('title: "2026-01-02"\n'), 'the daily of the date is saved');
+  note('daily/2026-01-03.md', '');
+  await L.call('dailies-goto-date', ['2026-01-03']);
+  assert.equal(cur().id, 'daily/2026-01-03.md');
+  assert.equal(cur().text, '', 'an existing empty daily is not filled from the template');
+  assert.equal(onDisk(cur().id), '');
 });
 
 test('Markdown identifiers live in front matter; requesting an ID twice keeps it', async () => {
@@ -679,14 +703,17 @@ test('Markdown identifiers live in front matter; requesting an ID twice keeps it
   assert.equal(L.call('note-id-get-create', []), id);
   assert.equal(b.text, `---\nid: ${id}\ntitle: "New ID"\n---\n\n# Existing heading\n\nText.\n`);
   assert.equal(lineAt(), 'Text.', 'the current text stays under point');
+  assert.doesNotMatch(onDisk('identified.md')!, /^id:/m, 'assigning an ID does not save the buffer');
   await L.call('save-buffer', []);
-  assert.equal(onDisk('identified.md'), b.text);
+  await until(() => onDisk('identified.md') === b.text, 'the ID is saved through edwind');
 });
 
 test('the shared calendar parser accepts offsets and rejects impossible dates and times', () => {
   const notes = runtime.Notes, date = new Date(2026, 10, 10, 9);
   assert.equal(notes.strftime('%F', notes.parseDate('+3d', date).date), '2026-11-13');
   assert.equal(notes.strftime('%FT%H:%M', notes.parseDate('Monday 08:30', date).date), '2026-11-16T08:30');
+  const rolled = notes.parseDate('2026-11-13 24:30', date);
+  assert.equal(notes.strftime('%F', rolled.date) + 'T' + rolled.time, '2026-11-14T00:30');
   for (const invalid of ['2026-02-30', '2026-03-12T24:30', 'tom 9:99', '2026-03-12 or so'])
     assert.equal(notes.parseDate(invalid, date), null, invalid);
 });

@@ -3097,17 +3097,18 @@ function isearchFind(next: boolean) {
   const fold = s.str === s.str.toLowerCase();
   const needle = s.str;
   const re = fold ? new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
-  let i: number;
+  let i: number; const q = b.restriction, min = q?.s ?? 0, max = q?.e ?? b.rope.length;
   if (s.dir > 0) {
-    const from = s.failing && next ? 0 : next ? b.pt : (s.match ? s.match[0] : s.origin);
+    const from = s.failing && next ? min : next ? b.pt : (s.match ? s.match[0] : s.origin);
     if (s.failing && next) s.wrapped = true;
     i = isearchIndex(b, re, needle, from, 1);
-    if (i >= 0) { s.match = [i, i + needle.length]; b.pt = s.match[1]; s.failing = false; } else s.failing = true;
+    if (i >= 0 && (!q || i >= min && i + needle.length <= max)) { s.match = [i, i + needle.length]; b.pt = s.match[1]; s.failing = false; } else s.failing = true;
   } else {
-    const from = s.failing && next ? b.rope.length : next ? (s.match ? s.match[0] - 1 : b.pt - 1) : (s.match ? s.match[0] : s.origin);
+    const from = s.failing && next ? (q ? max - needle.length : max) : next ? (s.match ? s.match[0] - 1 : b.pt - 1) : (s.match ? s.match[0] : s.origin);
     if (s.failing && next) s.wrapped = true;
-    i = from < 0 ? -1 : isearchIndex(b, re, needle, from, -1);
-    if (i >= 0) { s.match = [i, i + needle.length]; b.pt = i; s.failing = false; } else s.failing = true;
+    const start = q ? Math.min(from, max - needle.length) : from;
+    i = start < min ? -1 : isearchIndex(b, re, needle, start, -1);
+    if (i >= 0 && (!q || i >= min && i + needle.length <= max)) { s.match = [i, i + needle.length]; b.pt = i; s.failing = false; } else s.failing = true;
   }
 }
 function isearchExit() {
@@ -3135,8 +3136,8 @@ function isearchKey(k: string) {
   if (k === 'DEL') { const p = s.stack.pop() as EcIsearchFrame | undefined; if (p) { Object.assign(s, p); b.pt = p.pt; } else ding(); return true; }
   if (k === 'RET') { isearchExit(); return true; }
   if (k === 'C-w') {
-    const end = s.match ? s.match[1] : b.pt; let e = end; while (e < b.rope.length && /\w/.test(b.rope.at(e)!)) e++;
-    if (e === end && e < b.rope.length) e++;
+    const end = s.match ? s.match[1] : b.pt; const max = b.restriction?.e ?? b.rope.length; let e = end; while (e < max && /\w/.test(b.rope.at(e)!)) e++;
+    if (e === end && e < max) e++;
     save(); s.str += b.rope.slice(end, e); isearchFind(false); return true;
   }
   const ch = keyChar(k);

@@ -53,8 +53,10 @@ function parseDate(input: string, base = Notes.now()): NotesDate | null {
   let s = input.trim().toLowerCase(), time: string | null = null;
   const tm = /(?:^|\s|(?<=\d)t)(\d{1,2}):(\d{2})$/.exec(s);
   if (tm) {
-    if (+tm[1] > 23 || +tm[2] > 59) return null;
-    time = `${p2(+tm[1])}:${tm[2]}`; s = s.slice(0, tm.index).trim();
+    const hour = +tm[1];
+    /* A calendar shorthand can name the hour after midnight; an ISO time cannot. */
+    if (hour > 24 || (hour === 24 && s[tm.index] === 't') || +tm[2] > 59) return null;
+    time = `${p2(hour % 24)}:${tm[2]}`; s = s.slice(0, tm.index).trim();
   }
   const y = base.getFullYear(), month = base.getMonth(), day = base.getDate();
   let d: Date | null = localDate(y, month, day), m: RegExpExecArray | null;
@@ -131,18 +133,16 @@ function frontMatter(rope: Rope) {
   }
   return null;
 }
-const HEADING = /^ {0,3}(#{1,6})[ \t]+/;
-const HEADING_ID = /[ \t]+\{#([\w-]+)\}(?:[ \t]+\^[\w-]+)?(?:[ \t]+#+)?[ \t]*\r?$/;
 function idAtPoint(b: EdBuffer): string | null {
   if (!Markdown.isMarkdown(b)) return null;
   const rope = b.rope, fm = frontMatter(rope);
   let level = 7;
   for (let pos = bol(rope, b.pt); pos > (fm?.end ?? -1);) {
-    const line = rope.slice(pos, eol(rope, pos)), m = HEADING.exec(line);
-    if (m && m[1].length < level && !Markdown.inFence(b, pos)) {
-      const id = HEADING_ID.exec(line)?.[1];
+    const end = eol(rope, pos), line = rope.slice(pos, end), heading = Markdown.headingOnLine(b, pos, end, line);
+    if (heading && heading < level) {
+      const id = Markdown.headingIdentifier(line);
       if (id) return id;
-      level = m[1].length;
+      level = heading;
       if (level === 1) break;
     }
     if (!pos) break;
@@ -154,12 +154,7 @@ function idAtPoint(b: EdBuffer): string | null {
 function idPosition(view: { rope: Rope; ver?: number }, id: string) {
   const r = view.rope, fm = frontMatter(r);
   if (fm?.id === id) return 0;
-  for (let p = fm ? fm.end + 1 : 0; p < r.length;) {
-    const end = eol(r, p), text = r.slice(p, end);
-    if (HEADING.test(text) && HEADING_ID.exec(text)?.[1] === id && !Markdown.inFence(view, p)) return p;
-    p = end + 1;
-  }
-  return -1;
+  return Markdown.headingIdPosition(view, fm ? fm.end + 1 : 0, id);
 }
 function gotoId(b: EdBuffer, id: string | null) {
   const pos = id ? idPosition(b, id) : 0;
@@ -237,12 +232,20 @@ async function makeFile(file: string, text: string) {
     return true;
   }
   if (Ed.sync.state !== 'online') return signal('user-error', 'Reconnect to edwind to create a note.');
-  const existing = await Ed.sync.call({ cmd: 'fs-stat', args: [{ path: file }] });
-  if (existing.error) return signal('file-error', `Cannot check ${file}: ${existing.error.report}`);
-  const stat = existing.value;
-  if (stat && typeof stat === 'object' && 'entry' in stat && stat.entry) return false;
+  const stat = { cmd: 'fs-stat', args: [{ path: file }] };
+  let existing = await Ed.sync.call(stat);
+  if (existing.error && existing.error.condition !== 'bad_request')
+    return signal('file-error', `Cannot check ${file}: ${existing.error.report}`);
+  if ((existing.value as { entry?: unknown } | undefined)?.entry) return false;
   const b = await Ed.sync.open(file, { create: true }).catch(e => signal('file-error', `Cannot create ${file}: ${Ed.errorText(e)}`));
   if (!b || b.rope.length) return false;
+  /* fs-stat needs an existing parent. A notes-relative open may have just made it.
+     Still check for an existing empty file before inserting the template. */
+  if (existing.error) {
+    existing = await Ed.sync.call(stat);
+    if (existing.error) return signal('file-error', `Cannot check ${file}: ${existing.error.report}`);
+    if ((existing.value as { entry?: unknown } | undefined)?.entry || b.rope.length) return false;
+  }
   Ed.replaceText(b, 0, 0, text);
   const r = await Ed.sync.save(b);
   if (r.error) return signal('file-error', `Cannot save ${file}: ${r.error.report}`);

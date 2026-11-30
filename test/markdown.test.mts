@@ -824,6 +824,9 @@ test('subtree narrowing restricts display and edits without truncating the file'
   assert.equal(ev('(point-min)'), posOf('# Keep') + 1);
   assert.equal(ev('(point-max)'), posOf('\n# After') + 1);
   ev('(goto-char 1)'); assert.equal(b.pt, posOf('# Keep'));
+  assert.equal(ev('(buffer-string)'), '# Keep\nyes\n## Child\nalso');
+  assert.equal(ev('(search-forward "After" #f #t)'), false);
+  await ed.type('/After\n'); assert.match(ed.E.echo, /Pattern not found/);
   assert.throws(() => ed.Ed.replaceText(b, 0, 1, 'oops'), /Outside the narrowed buffer/);
   b.pt = posOf('also') + 4; ev('(insert "!")');
   assert.deepEqual(visible(), ['# Keep', 'yes', '## Child', 'also!']);

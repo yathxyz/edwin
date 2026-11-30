@@ -16,7 +16,7 @@ const num = (x: SchemeValue): number => {
 const str = (x: SchemeValue): string => { if (typeof x !== 'string') signal('wrong-type-argument', 'expected a string, got', x); return x as string; };
 const optNum = (x: SchemeValue, d: number) => L.absent(x) ? d : num(x);
 const clampPos = Ed.clampPoint;
-function pos(b: EdBuffer, x: SchemeValue) { const p = num(x) - 1; if (p < 0 || p > b.rope.length) signal('args-out-of-range', x); return p; }
+function pos(b: EdBuffer, x: SchemeValue) { const p = num(x) - 1; if (p !== clampPos(b, p)) signal('args-out-of-range', x); return p; }
 function region(b: EdBuffer, s: SchemeValue, e: SchemeValue) { let a = pos(b, s), z = pos(b, e); return a <= z ? [a, z] : [z, a]; }
 
 /* D: plain function.  CMD: interactive command (spec is a string, a JS async function, or '' for none). */
@@ -64,12 +64,12 @@ D('point', '', 'Current position of point (1-based).', () => cur().pt + 1);
 D('point-min', '', 'Minimum accessible position in the buffer.', () => (cur().restriction?.s ?? 0) + 1);
 D('point-max', '', 'Maximum accessible position in the buffer.', () => (cur().restriction?.e ?? cur().rope.length) + 1);
 CMD('widen', '', '', 'Make the entire buffer accessible again.', () => { Ed.restrictBuffer(cur()); return false; });
-D('buffer-size', '&optional BUFFER', 'Number of characters in BUFFER.', ([b]) => Ed.toBuffer(b).rope.length);
+D('buffer-size', '&optional BUFFER', 'Number of accessible characters in BUFFER.', ([bb]) => { const b = Ed.toBuffer(bb); return b.restriction ? b.restriction.e - b.restriction.s : b.rope.length; });
 D('goto-char', 'POSITION', 'Set point to POSITION, clamped to the buffer.', ([p]) => { const b = cur(); b.pt = clampPos(b, num(p) - 1); return p; });
-D('char-after', '&optional POS', 'Character at POS (default point), or nil at the end.', ([p]) => { const b = cur(); const k = L.absent(p) ? b.pt : num(p) - 1; return k >= 0 && k < b.rope.length ? L.mkchar(b.rope.codePointAt(k)!) : false; });
-D('char-before', '&optional POS', 'Character before POS (default point), or nil at the start.', ([p]) => { const b = cur(); const k = (L.absent(p) ? b.pt : num(p) - 1) - 1; return k >= 0 && k < b.rope.length ? L.mkchar(b.rope.codePointAt(k)!) : false; });
-D('following-char', '', 'Character after point, or #f.', () => { const b = cur(); return b.pt < b.rope.length ? L.mkchar(b.rope.codePointAt(b.pt)!) : false; });
-D('preceding-char', '', 'Character before point, or #f.', () => { const b = cur(); return b.pt > 0 ? L.mkchar(b.rope.codePointAt(b.pt - 1)!) : false; });
+D('char-after', '&optional POS', 'Character at POS (default point), or nil at the end.', ([p]) => { const b = cur(); const k = L.absent(p) ? b.pt : num(p) - 1; return k >= (b.restriction?.s ?? 0) && k < (b.restriction?.e ?? b.rope.length) ? L.mkchar(b.rope.codePointAt(k)!) : false; });
+D('char-before', '&optional POS', 'Character before POS (default point), or nil at the start.', ([p]) => { const b = cur(); const k = (L.absent(p) ? b.pt : num(p) - 1) - 1; return k >= (b.restriction?.s ?? 0) && k < (b.restriction?.e ?? b.rope.length) ? L.mkchar(b.rope.codePointAt(k)!) : false; });
+D('following-char', '', 'Character after point, or #f.', () => { const b = cur(); return b.pt < (b.restriction?.e ?? b.rope.length) ? L.mkchar(b.rope.codePointAt(b.pt)!) : false; });
+D('preceding-char', '', 'Character before point, or #f.', () => { const b = cur(); return b.pt > (b.restriction?.s ?? 0) ? L.mkchar(b.rope.codePointAt(b.pt - 1)!) : false; });
 D('bobp', '', 'Non-nil at the beginning of the buffer.', () => bool(cur().pt === (cur().restriction?.s ?? 0)));
 D('eobp', '', 'Non-nil at the end of the buffer.', () => bool(cur().pt === (cur().restriction?.e ?? cur().rope.length)));
 D('bolp', '', 'Non-nil at the beginning of a line.', () => { const b = cur(); return bool(b.pt === 0 || b.rope.at(b.pt - 1) === '\n'); });
@@ -144,8 +144,8 @@ CMD('delete-char', '*p', 'N', 'Delete the N characters after point (before point
 });
 D('buffer-substring', 'START END', 'Text between START and END.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); return b.rope.slice(a, z); });
 alias('buffer-substring-no-properties', 'buffer-substring');
-D('buffer-string', '', 'The whole text of the current buffer.', () => cur().text);
-D('erase-buffer', '', 'Delete the entire contents of the current buffer.', () => { const b = cur(); Ed.deleteText(b, 0, b.rope.length); return false; });
+D('buffer-string', '', 'The accessible text of the current buffer.', () => { const b = cur(), q = b.restriction; return q ? b.rope.slice(q.s, q.e) : b.text; });
+D('erase-buffer', '', 'Delete the entire contents of the current buffer.', () => { const b = cur(); Ed.deleteText(b, b.restriction?.s ?? 0, b.restriction?.e ?? b.rope.length); return false; });
 CMD('self-insert-command', '*p', 'N', 'Insert the character you typed, N times.', ([n]) => {
   const c = L.chr(L.get('last-command-event'));
   if (c === null || c === undefined) return false;
@@ -243,7 +243,7 @@ function searchStr(s: SchemeValue, bound: SchemeValue, noerr: SchemeValue, count
   const fold = truthy(L.get('case-fold-search')) && needle === needle.toLowerCase();
   /* Keep whole-string lowercasing: Unicode can expand, affecting the existing match offsets. */
   const folded = fold ? b.text.toLowerCase() : null;
-  const lim = L.absent(bound) ? null : clampPos(b, num(bound) - 1);
+  const lim = L.absent(bound) ? (b.restriction ? dir > 0 ? b.restriction.e : b.restriction.s : null) : clampPos(b, num(bound) - 1);
   let p = b.pt, n = optNum(count, 1); if (n < 0) { dir = -dir; n = -n; }
   for (let k = 0; k < n; k++) {
     const start = dir > 0 ? p : p - needle.length;
@@ -258,7 +258,7 @@ function searchStr(s: SchemeValue, bound: SchemeValue, noerr: SchemeValue, count
 }
 function failSearch(b: EdBuffer, noerr: SchemeValue, lim: number | null, dir: number, what: SchemeValue) {
   if (!truthy(noerr)) signal('search-failed', what);
-  if (noerr !== T) b.pt = lim !== null ? lim : (dir > 0 ? b.rope.length : 0);
+  if (noerr !== T) b.pt = lim !== null ? lim : (dir > 0 ? b.restriction?.e ?? b.rope.length : b.restriction?.s ?? 0);
   return false;
 }
 function reSearch(re: SchemeValue, bound: SchemeValue, noerr: SchemeValue, count: SchemeValue, dir: number) {
@@ -266,7 +266,7 @@ function reSearch(re: SchemeValue, bound: SchemeValue, noerr: SchemeValue, count
   const src = emacsRe(str(re))!.source;
   const fold = truthy(L.get('case-fold-search')) && re === (re as string).toLowerCase();
   const rx = new RegExp(src, 'gmud' + (fold ? 'i' : ''));
-  const lim = L.absent(bound) ? null : clampPos(b, num(bound) - 1);
+  const lim = L.absent(bound) ? (b.restriction ? dir > 0 ? b.restriction.e : b.restriction.s : null) : clampPos(b, num(bound) - 1);
   let n = optNum(count, 1), p = b.pt;
   for (let k = 0; k < n; k++) {
     let m: RegExpExecArray | null = null;

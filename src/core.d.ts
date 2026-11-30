@@ -3167,6 +3167,9 @@ declare var Markdown: EdModuleExports & {
   openLink(target: string): Promise<void>;
   isMarkdown(b: EdBuffer | null | undefined): boolean;
   headingLevel(b: EdBuffer, lineStart: number): number;
+  headingOnLine(b: { rope: Rope; ver?: number }, lineStart: number, lineEnd: number, line: string): number;
+  headingIdPosition(b: { rope: Rope; ver?: number }, start: number, id: string): number;
+  headingIdentifier(line: string): string | null;
   reveal(b: EdBuffer, pos: number): boolean;
   fenceBounds(b: EdBuffer, lineStart: number): { start: number; end: number } | null;
   inFence(b: { rope: Rope; ver?: number; _mdf?: unknown; _mdfm?: unknown }, lineStart: number): boolean;

@@ -89,7 +89,7 @@ test('saved visits render immediately without a directory scan; Enter and digits
   Ed.setWindowBuffer(screen);
   await key('6');
   assert.equal(E.current.mode, 'brain-mode');
-  assert.match(E.current.text, /^#\+title: Pay the invoice\n[\s\S]*Due today\./);
+  assert.match(E.current.text, /^# Pay the invoice\n[\s\S]*Due today\./);
   assert.deepEqual(calls.at(-1)?.args, ['--json', 'show', '--', TASK.id]);
 });
 
