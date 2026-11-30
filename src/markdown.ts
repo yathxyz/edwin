@@ -655,9 +655,9 @@ function pageName(b: EdBuffer) {
 }
 function findPage(name: SchemeValue) { name = String(name).trim().toLowerCase(); return mdBuffers().find(b => pageName(b).toLowerCase() === name) || null; }
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-/* Where the anchor LABEL is in B: a server anchor of that label (meta.anchors, R9.12), else the line that ends in ^LABEL. */
+/* Resolve a persistent owner anchor first, then a literal ^LABEL in the text. */
 function anchorPos(b: EdBuffer, label: string) {
-  const anchors: { label?: unknown; pos?: unknown }[] = b.meta && Array.isArray(b.meta.anchors) ? b.meta.anchors : [];
+  const anchors = b.meta && Array.isArray(b.meta.anchors) ? b.meta.anchors : H.localAnchors?.(b) ?? [];
   for (const a of anchors) if (a && a.label === label && typeof a.pos === 'number') return Math.min(a.pos, b.rope.length);
   const m = new RegExp('(?:^|[ \\t])\\^' + esc(label) + '[ \\t]*$', 'm').exec(b.text);
   return m ? bol(b.rope, m.index + m[0].length - 1) : null;

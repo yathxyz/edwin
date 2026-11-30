@@ -23,7 +23,7 @@ import type { Hold } from './threads.mts';
 import type { By, Meta, Op, Undo } from './proto.mts';
 import type { DiskFormat, DiskState, FileState, TextFile } from './files.mts';
 import type { BatchLine, IndexEntry, MovedRecord } from './journal.mts';
-import type { Anchor } from './anchors.mts';
+import type { Anchor } from '../src/anchors-core.mts';
 
 const require = createRequire(import.meta.url);
 const OT = require('../src/ot.ts');

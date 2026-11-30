@@ -21,6 +21,8 @@ mod babel;
 mod brain_status;
 #[path = "standalone_ai/mod.rs"]
 mod standalone_ai;
+#[path = "standalone_anchors/mod.rs"]
+mod standalone_anchors;
 #[path = "standalone_history/mod.rs"]
 mod standalone_history;
 #[path = "standalone_merge/mod.rs"]

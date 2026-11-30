@@ -1443,6 +1443,7 @@ interface EdHooks {
   modeFor?: ((name: string) => string | null | undefined) | null;
   /* Versioned non-text special-buffer structure, installed after shared metadata. */
   bufferMeta?: ((b: EdBuffer, locals: Record<string, unknown>, ver: number) => void) | null;
+  localAnchors?: (b: EdBuffer) => readonly { id: string; pos: number; label?: string }[];
   /* Only installed by the served agent UI: pending draft acks and touch-scrolled viewports. */
   syncBufferState?: (m: { t: string; buf?: string; msg?: string }) => void;
   keepWindowStart?: (w: EdWindow, selected: boolean) => boolean;
@@ -3212,6 +3213,7 @@ declare var Stack: EdModuleExports & { projectDirectory(b: EdBuffer): string | n
 declare var EdAI: EdModuleExports;
 declare var Notes: NotesApi;
 declare var Markdown: EdModuleExports & {
+  MD: { gen: number };
   linkAt(b: EdBuffer, p: number): { kind: string; s: number; e: number; target: string } | null;
   openLink(target: string): Promise<void>;
   isMarkdown(b: EdBuffer | null | undefined): boolean;

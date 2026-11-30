@@ -10,6 +10,7 @@ import { Aborted, jsonToScheme } from '../../server/scheme-values.mts';
 import type { WireMessage } from '../../server/proto.mts';
 import type { SchemeGen } from '../../server/threads.mts';
 import { merge3 } from '../../src/disk-merge.mts';
+import { installStandaloneAnchors } from './anchors-runtime.mts';
 import { installStandaloneHistory } from './history-runtime.mts';
 import { installStandaloneNotes } from './notes-runtime.mts';
 import { installStandaloneProcesses } from './process-runtime.mts';
@@ -201,7 +202,9 @@ function install() {
     .filter((p): p is string => !!p).flatMap(p => [H.resolve(p), H.truename(p)]);
   const protectedFile = (file: string) => protectedRoots.some(root => file === root || relative(file, root) !== null ||
     N.windows() && file.toLowerCase() === root.toLowerCase());
-  installStandaloneHistory(file => protectedFile(file) || brainTokens.some(token => N.sameFile(file, token)));
+  const protectedStateFile = (file: string) => protectedFile(file) || brainTokens.some(token => N.sameFile(file, token));
+  installStandaloneHistory(protectedStateFile);
+  installStandaloneAnchors(protectedStateFile);
   const brainMemory: AiOwner['brainMemory'] = {
     cancellation() {
       const signal = new AbortRound();
