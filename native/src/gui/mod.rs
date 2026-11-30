@@ -622,7 +622,9 @@ impl ApplicationHandler<Wake> for App {
                     self.zoom_wheel = 0.0;
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } => self.key(&event),
+            // Focus snapshots report keys currently held, not new presses. On X11 a
+            // snapshot can include a press that is still queued behind FocusIn.
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => self.key(&event),
             WindowEvent::Ime(ime) => match ime {
                 Ime::Enabled | Ime::Disabled => {}
                 Ime::Preedit(s, _) => {
