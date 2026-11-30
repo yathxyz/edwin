@@ -320,7 +320,7 @@ in
         default = null;
         description = ''
           Root-readable file holding the projector's brain token. When set, edwind tells brain what each
-          note file holds (its Org ids, titles and links, never its text) as the file changes. One edwind
+          Markdown note file holds (its ids, titles and links, never its text) as the file changes. One edwind
           projects a notes directory.
         '';
       };
@@ -363,7 +363,7 @@ in
         type = types.listOf types.str;
         default = [ ];
         example = [ "roam" ];
-        description = "The brain tags of every note projected, beside each note's own Org tags: a tag brain hides keeps the notes to the tokens cleared for it. With none, every client of brain can read the notes' titles and links.";
+        description = "The brain tags of every note projected, beside each note's own Markdown tags: a tag brain hides keeps the notes to the tokens cleared for it. With none, every client of brain can read the notes' titles and links.";
       };
     };
 

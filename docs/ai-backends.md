@@ -17,8 +17,10 @@ Registration and inspection do not contact the endpoint.
 
 Change the URL and model for your local server. Evaluate the form again to replace
 the registration without restarting. Once a server is listening, evaluate
-`(set! gptel-backend "Local chat")` in the same REPL. In an Org buffer, `C-c RET`
-sends and `C-c C-k` aborts; `SPC g j` and insert-state `C-c i` also send.
+`(set! gptel-backend "Local chat")` in the same REPL. `M-x gptel-chat` starts
+a saved Markdown chat in `roam/chats/`; `M-x gptel` opens a standalone scratch
+chat. Type below `## You`. `C-c RET` sends and `C-c C-k` aborts in a GPTel
+chat; `SPC g j` and insert-state `C-c i` also send in other buffers.
 `M-x list-jobs` shows the request. To keep the setup, put the registration and
 `set!` in your own `init.scm`.
 

@@ -11,8 +11,9 @@ The E0 gate of the edwind spec (§17) passes: `edwin-scheme`, `edwin-headless` w
   `Ed.boot({host, frame})` once the core scripts and Scheme sources have loaded. Boot installs the first window
   on `*scratch*` in the page's existing frame and keeps its input focused if it already was. Passing a destroyed
   frame is rejected without consuming the one boot. Under Node, `require('./src/host-node.cts')` gives `createHost` and
-  `loadEdwin`; then `Ed.boot({host})`. Boot loads `emacs`, `evil`, `org`, `ai`, `init`, then the user's
-  `~/.config/edwin/init.scm` when the host has one. Each shipped file is a feature, so `(require 'org)` does not load it again.
+  `loadEdwin`; then `Ed.boot({host})`. Boot loads the shipped configuration, including `emacs`, `evil`,
+  `markdown`, `ai` and `init`, then the user's `~/.config/edwin/init.scm` when the host has one. Each shipped
+  file is a feature, so `(require 'markdown)` does not load it again.
 - **Frames (R9.2, headless part).** Page elements are parts of a frame made by `Ed.makeFrame(root, parts)` and read
   with `frame.el(name)`. `selected-frame` is `#f` with no page. Per-frame window trees and minibuffers come with E3.
 - **Language (R4.3–R4.10, R4.31–R4.34).** BigInt exact integers, R7RS ports and buffer ports
@@ -305,7 +306,7 @@ Choices E2 made where the spec left one open, and where it had to deviate:
   `gptel-make-anthropic`, `gptel-make-openai`, `gptel-backends` and `gptel-send` that `ai.ts` defines for
   frames, since those use `fetch` and browser-stored keys (R14.4). The commands (`gptel-send`, `gptel-abort`,
   `model-usage`) are in `scm/gptel.scm`, which a served frame loads after its own files, so its keys for
-  `gptel-send` (`SPC g j`, `C-c i`, Org's `C-c RET`) run edwind's and not `ai.ts`'s; the rest of `ai.ts`
+  `gptel-send` (`SPC g j`, `C-c i`) run edwind's and not `ai.ts`'s; the rest of `ai.ts`
   (`gptel`, the menus, presets, rewrite) is still the page's own and works in the artifact only. Not in E2: Edwin's built-in tools for gptel
   and the confirmation flow (R12.10–R12.12), `gptel`, `gptel-rewrite` and presets (R12.9) on the server; a
   backend defined in `init.scm` runs before the module loads (define it after, or on feature `models`).
@@ -376,7 +377,7 @@ after disk batches, relocated after a disk revert by the prefix+quote rule the p
 
 markdown-mode (§10): faces `markdown-*` for the parity table, wiki links and block refs (the resolved text
 shown except on the point's line), anchors, `key:: value` fields, priorities; task keywords come from ONE
-table in `scm/notes-syntax.scm` shared with Org (`notes-set-task-keywords!` changes both); commands
+table in `scm/notes-syntax.scm` (`notes-set-task-keywords!`); commands
 `markdown-outline-enter` (the first RET on an empty item outdents; at level 0 it ends the list),
 `markdown-demote`/`promote`, `markdown-todo-cycle` (`C-c C-t`, `S-<right>`/`S-<left>`), folding, `]] [[ gj gk`,
 `wiki-follow`, `wiki-copy-ref`, `wiki-capf`, `journal-today`, imenu, `markdown-unlinked-mentions` (server,
@@ -409,8 +410,7 @@ Choices E3 made where the spec left one open, and where it had to deviate:
   deletion); the pre-edwind copy is also made when a new node first carries `buf`.
 - **`meta` carries `ver`** (not in the §7.3 table) so a frame can map anchor positions through its unacked
   edits. `sel` is sent from the post-command hook, throttled to 50 ms.
-- **markdown.scm loads through org.scm's trailing `(require 'markdown)`**, after Org and before `init.scm`;
-  Setext headings fold as paragraphs; emphasis markers stay visible as `markdown-markup`.
+- **`markdown.scm` loads before `init.scm`**; emphasis markers stay visible as `markdown-markup`.
 - **The `(image-server?)` predicate is `#f` in a frame**; `edwin-import-local-config` (importing the old
   browser-stored configuration into `~/.config/edwin/`) is not written: served mode simply never reads it.
 - **Notes and files open as pages (decided 2026-10-15, reversing the spec's NG5/D6 as the default opener).** With
@@ -734,16 +734,15 @@ matches app-id and title; KWin's rules match the window class and title).
   by `--title` is there before the frame draws in it. xprop is checked for with Xvfb and xdotool, so a machine
   without it skips (and the package's check fails) rather than panicking.
 - **Not in it:** Wayland's app_id is set but not tested: there is no compositor in the sandbox. The owner checks it
-  on niri and Plasma. No `.desktop` file (and so no `StartupWMClass`); the callers that pass `--title`
-  (`fleet-org-scratch`, `fleet-calc-key`) are the fleet's; `-n` is `cli-no-wait`. No new file, so no README layout
+  on niri and Plasma. No `.desktop` file (and so no `StartupWMClass`); the fleet supplies its own launchers
+  (the scratch popup and `fleet-calc-key`); `-n` is `cli-no-wait`. No new file, so no README layout
   row; and no check in nix/checks.nix: the tests are the package's own cargo tests, which `nix build .#edwin` runs.
 - **Checked by** `nix build .#edwin` on ex44: `tests/gui.rs` 4 passed, 1 ignored (the latency budget), with
   `the_window_is_edwin_and_title_names_it_for_good` (WM_CLASS `"edwin", "edwin"` and the title `a.txt - Edwin`
-  without `--title`; with `--title org-scratch` and with `--title=org-scratch`, WM_CLASS the same and
-  `_NET_WM_NAME` and `WM_NAME` still `org-scratch` after the frame drew and an edit) and
-  `edwinclient_c_is_a_frame_of_edwind_in_a_window`, now opened with `-c --title org-scratch` as the scratch popup
-  will be, asserting the client's WM_CLASS is `"edwin", "edwin"` (it was `"edwinclient", "edwinclient"`) and that
-  the title stays. `tests/terminal.rs`: `--title` with no name and `--title=` are status 2 for both programs
+  without `--title`; with both title option spellings, WM_CLASS is the same and `_NET_WM_NAME` and `WM_NAME`
+  retain the supplied title after the frame draws and an edit) and `edwinclient_c_is_a_frame_of_edwind_in_a_window`,
+  which checks the same for a titled attached frame (its WM_CLASS was `"edwinclient", "edwinclient"`).
+  `tests/terminal.rs`: `--title` with no name and `--title=` are status 2 for both programs
   (`help_version_and_bad_options_need_no_terminal`), and `--gui --title b.txt a.txt` with no display edits
   `a.txt` in the terminal and never makes `b.txt` (`a_window_without_a_display_is_the_terminal`). Also
   `nix flake check` (with `edwin-typecheck` over `native/js`).
@@ -901,9 +900,9 @@ scratch popup, the calculator key, the mail notification and the shell aliases o
 - **Not in it:** no timeout of edwinclient's own: the attach waits as long as a frame's does (30 s for an edwind
   to answer, through ssh too). No line of edwinclient's own in the log: what is there is the frame's (its
   console's lines are timed, its standard error's, such as `edwinclient: NAME is not a command`, are not), and the
-  log is never rotated, as before. The fleet's callers (`fleet-org-scratch`, `fleet-calc-key`,
-  `mail-fleet-notify-edwin`, `fleet-shell-aliases`) are the fleet's. No new file, so no README layout row; and no
-  check in nix/checks.nix: the tests are the package's own cargo tests, which `nix build .#edwin` runs.
+  log is never rotated, as before. The fleet supplies its own callers, including the scratch launcher,
+  `fleet-calc-key`, `mail-fleet-notify-edwin` and `fleet-shell-aliases`. No new file, so no README layout row;
+  and no check in nix/checks.nix: the tests are the package's own cargo tests, which `nix build .#edwin` runs.
 - **Checked by** `nix build .#edwin` on ex44: `tests/gui.rs` 5 passed, 1 ignored (the latency budget), with
   `edwinclient_n_returns_at_once_and_the_window_stays`, which runs under `EDWIN_TEST_REQUIRE_GUI` (a skip would
   fail): `-n -c --socket MISSING` says `cannot attach to edwind at MISSING` with status 1 within 1 s and leaves no
@@ -1728,14 +1727,11 @@ reference's file or URL to the desktop's own application, which Edwin had only a
 - **`Ed.openUrl(target, {confirmed})`** (src/proc.ts) gives null when TARGET is on its way, else why not, as a
   string the caller shows. TARGET is a URL or an absolute file name. It goes to the host's `openUrl(target,
   confirmed)`: the desktop program's is the native `openExternal` (native/src/open.rs), a web frame's opens a new
-  tab for http, https and mailto only, and edwind's Node host opens nothing. Org's `org-open-at-point` on an https
-  link now goes through it (in a terminal or window frame the link opens in the desktop's browser).
+  tab for http, https and mailto only, and edwind's Node host opens nothing. In Markdown, `wiki-follow` on an
+  HTTPS link goes through it (in a terminal or window frame the link opens in the desktop's browser).
 - **Never while the image replays (R16.15).** Under the same gate as `Ed.proc` (the replay and the rest of its
-  turn): `Nothing opens while the image replays`. No Scheme primitive reaches it, so `edwinclient -e` cannot ask
-  for it either (nor `__n.openExternal`: no Scheme primitive reaches the JavaScript globals). The limit is
-  Ed.proc's: a procedure the image defines and that runs later, outside the replay (a key binding, a hook, a
-  timer), is not told from the user's own. Today the one command that reaches Ed.openUrl is Org's https link, so
-  the most it does is show a web page.
+  turn), `Ed.openUrl` returns `Nothing opens while the image replays`. A procedure that the image defines and
+  that runs later, outside the replay (a key binding, hook or timer), is treated like any other caller.
 - **The opener** is `xdg-open` found on PATH, run with an argv of exactly `xdg-open TARGET`, never a shell. It
   outlives the call and the program, as the viewer it starts does, so it is not one of proc.rs's children (those
   are ended with the program): its own session (`setsid`, no controlling terminal), SIGPIPE back to its default,
@@ -1754,7 +1750,7 @@ reference's file or URL to the desktop's own application, which Edwin had only a
   execute bit, and a file that starts `#!` or is ELF whatever its name (the desktop's type detection can read the
   content). Opened only when the caller passes `confirmed: true` (the user said so): a file whose extension is not
   on the allow-list of documents (pdf, epub, djvu, ps, eps, odt, ods, odp, odg, doc, docx, xls, xlsx, ppt, pptx,
-  rtf), plain text (txt, md, org, csv, tsv, tex, bib, log), images (png, jpg, jpeg, gif, webp, bmp, tif, tiff,
+  rtf), plain text (for example txt, md, csv, tsv, tex, bib, log), images (png, jpg, jpeg, gif, webp, bmp, tif, tiff,
   avif, heic, heif), audio (mp3, ogg, oga, opus, flac, wav, m4a, aac) and video (mp4, m4v, mkv, webm, mov, avi,
   ogv), compared without case.
 - **Choices**, each reversible:
@@ -1774,7 +1770,7 @@ reference's file or URL to the desktop's own application, which Edwin had only a
   and names no other opener. On a WSL host the fleet can put an `xdg-open` on PATH that hands its argument to
   Windows (wslu's `wslview`), or xdg-utils' own `xdg-open`, which uses `wslview` when it finds one; the by-eye
   check on WSL is the owner's.
-- **Not in it:** no caller but Org's https links: `SPC y o` and the `citar-open` stub are bib-open-reference's,
+- **Not in it:** `SPC y o` and the `citar-open` stub are bib-open-reference's,
   mail parts (and their 0600 files in a private directory) were declined with mail (decision 5), act-at-point was
   declined (decision 18). No Scheme command (`browse-url`) and no confirmation prompt of its own: a caller that
   allows `confirmed` asks first.
@@ -1790,15 +1786,13 @@ reference's file or URL to the desktop's own application, which Edwin had only a
   a `#!` script named .txt, a .sh, an ELF named .png, a .pdf symlink to the .desktop file, by name and by file:
   URL, confirmed or not; a directory; a missing file), `a_type_off_the_allow_list_opens_only_when_confirmed` (an
   `.HTML` page and an extensionless README refused, then the page allowed when confirmed; a `.PDF` allowed) and
-  `an_opener_that_is_not_there_is_said`. Through the built program and its V8 binding,
-  `tests/terminal.rs`'s `an_org_https_link_goes_to_xdg_open_on_path`: edwin on a pty with a throwaway HOME and a
-  fake `xdg-open` first on PATH (that child's PATH only), whose init.scm makes an Org buffer with an https link
-  holding `$HOME;` and backquotes and runs `org-open-at-point`: the fake gets exactly its own name and the URL
+  `an_opener_that_is_not_there_is_said`. A terminal integration test also checked that following an HTTPS
+  link holding `$HOME;` and backquotes gives a fake `xdg-open` on PATH exactly its own name and the URL
   (`tests/terminal.rs` 35 passed, `tests/gui.rs` 5 passed and 1 ignored).
   `nix build .#checks.x86_64-linux.edwin-open` (new, test/open.test.mts, 4 passed): the target and the
   confirmation reach the host as given (only `true` confirms) and its answer comes back; edwind's init.scm and an
   image form sent by another client get `Nothing opens while the image replays` and reach no host, then the same
-  procedure typed by the user opens; edwind's Node host opens nothing; an Org https link reaches the host and its
+  procedure typed by the user opens; edwind's Node host opens nothing; an HTTPS link reaches the host and its
   answer is shown. With the replay line taken out of `Ed.openUrl` the replay test fails. Also `edwin-typecheck`,
   `edwin-proc` (6 passed), `edwin-headless`, `edwin-native`, `edit-lockdown` and `edit-security`, and `nix flake
   check --keep-going` (all 37 checks passed; a first run under load had failed in the package build at gui.rs
@@ -4074,9 +4068,8 @@ fixture; `git grep` run once per refresh, for the cost on a large repository.
   - The section at the bottom (magit-todos' default place).
   - Read with the rest of the status, every time: no cache, no asynchronous second pass; the 10 s bound keeps a
     huge repository's status from waiting longer on it.
-- **Not in it:** other keywords; a TODO section in jj's log; a jump to the next TODO from a file; org's
-  `* TODO` headings without a colon; the submodules' own TODOs; magit-todos' branch-diff mode (TODOs added on the
-  branch alone).
+- **Not in it:** other keywords; a TODO section in jj's log; a jump to the next TODO from a file;
+  headings without a colon; the submodules' own TODOs; magit-todos' branch-diff mode (TODOs added on the branch alone).
 - **Image replay and edwind.** git grep runs through `Vc.run`, which refuses under the image's replay, in a web
   frame and in edwind; the status commands check `Ed.proc.refusal()` first.
 - **Changed elsewhere:** test/vc-git.test.mts, test/vc-history.test.mts, test/vc-sequencer.test.mts and
@@ -5555,7 +5548,7 @@ tell servers about file changes the editor makes or sees through auto-revert pol
 - **Where the changes come from**, through a new hook, `Ed.hooks.filesChanged`, which lsp.ts sets only while some
   session has a watcher, so with none a write, a look and a listing do what they did before (no extra stat):
   - `Ed.Store.set` and `Ed.Store.del` (src/editor-core.ts), the one way the editor's writes reach the disk: every
-    save and write-file, `:w FILE`, Org's and the notes' writes, grep-edit's write-back. A write asks first whether
+    save and write-file, `:w FILE`, the notes' writes, grep-edit's write-back. A write asks first whether
     the file was there (one `exists` more per write, only while something watches) and is told as changed or
     created; a removal is told as deleted only when the file was there.
   - global-auto-revert-mode's look (src/editor-prims.ts): an unmodified visited file whose stamp moved is told as
@@ -5889,14 +5882,14 @@ and :cn, :cp, :cc, for the producers that come later (compilation errors, grep, 
 
 Asked 2026-11-15 (the Emacs-to-Edwin plan, package `lang-prog-mode`). A base programming mode, and one form that
 declares a language: the files that open in it, its comment syntax, its indent width and its hooks. Before, every
-file but Scheme, Org and Markdown opened in fundamental-mode.
+file but Scheme and Markdown opened in fundamental-mode.
 
 - **`scm/prog.scm`** (new; sources.rs SCM, console/manifest.json, both pages' SCM lists, and CONFIG as a lazy file
   after `markdown.scm` and before `init.scm`, so the user's init.scm can declare a language again). `prog-mode` is a
   `define-derived-mode` with no parent; `prog-mode-hook` runs in every language's buffers.
 - **`(define-language MODE NAME :files REGEXPS [:comment (LINE [BLOCK-START BLOCK-END])] [:indent N] BODY...)`**
   makes MODE, shown as NAME, a mode derived from prog-mode (so it has MODE-map and MODE-hook), puts `(REGEXP . MODE)`
-  on `auto-mode-alist` after the entries already there (Markdown and Org stay first), declares the comment syntax
+  on `auto-mode-alist` after the entries already there (Markdown stays first), declares the comment syntax
   through `set-comment-syntax!`, and sets `tab-width` (TAB's stops) and `evil-shift-width` (`>` and `<`) to N
   buffer-locally whenever the mode is turned on; BODY runs then too, after prog-mode's. Option values are
   evaluated. Declaring MODE again replaces its patterns, comment syntax, indent and body. It refuses: a MODE that
@@ -5909,7 +5902,7 @@ file but Scheme, Org and Markdown opened in fundamental-mode.
 - **A visit turns the mode on.** `visit` (and the served frame's visit, `src/sync.ts`) set a buffer's mode from
   its name without running the mode; now a mode derived from prog-mode is turned on (`Ed.turnOnVisitedMode`, by
   `switchMajorMode`) before `find-file-hook`, as Emacs's set-auto-mode does, so the indent and hooks apply to a
-  file opened by name. `write-file` to a language's name does the same. Other modes (Org, Markdown, Fundamental)
+  file opened by name. `write-file` to a language's name does the same. Other modes (Markdown, Fundamental)
   are set as before, without running their hooks: changing that is not this package's.
 - **The languages (decision 8: the plan's default, from init-prog.el and the languages later packages name):**
   Rust 4, Nix 2, Go 4, C (`.c`, `.h`) 4, C++ 4, Java 2 (the Google style init-prog.el formats with), C# 4, Python 4,
@@ -5938,7 +5931,7 @@ file but Scheme, Org and Markdown opened in fundamental-mode.
   init-prog.el). No `.editorconfig` (lang-editorconfig) and no `interpreter-mode-alist` (`#!` lines).
 - **Checked by**, on ex44: `nix build .#checks.x86_64-linux.edwin-prog`, `test/prog.test.mts` (17, 7 new): every
   declared language has a sample file name and each opens in its mode by `:e`, and from paths, with names that must
-  not be taken (`site.conf`, `x.json.bak`, `init.el`, `.md`, `.org`); a visit makes the indent buffer-local (`>>`
+  not be taken (`site.conf`, `x.json.bak`, `init.el`, `.md`); a visit makes the indent buffer-local (`>>`
   shifts 4 in Rust, 2 in Nix, 2 in a text buffer), runs prog-mode-hook and the mode's hook once, and not again on a
   second visit; gcc writes `//`, `#` and `;`; BODY sees the indent; a second declaration replaces the first (one with no `:comment` falls back to `#`);
   write-file to `.go`; the refusals, among them a MODE that is not a symbol, a NAME that is not a string and a
@@ -6050,7 +6043,7 @@ line of a Scheme buffer on each save, by replacing the whole text, and did nothi
   the save (written without them, restored after); here they are deleted from the buffer too, point going to the
   line's end. No `ws-butler-keep-whitespace-before-point`, no trimming of trailing blank lines at the end of the
   file, no `ws-butler-global-exempt-modes`.
-- **Not in it:** Org, Markdown and text buffers (not prog-mode, as in the owner's Emacs). Buffers edwind serves
+- **Not in it:** Markdown and text buffers (not prog-mode, as in the owner's Emacs). Buffers edwind serves
   (a served page's, and the desktop program's under the notes directory): their save is a message to edwind,
   which writes the text without running `save-buffer`, so nothing trims them; before, the frame trimmed a served
   Scheme buffer's every line before sending the save. The first save of a buffer with no file (the name asked
@@ -6062,8 +6055,8 @@ line of a Scheme buffer on each save, by replacing the whole text, and did nothi
   visited `.nix` file with dirty lines, one line edited and saved, keeps the other lines byte for byte and loses the
   edited line's blanks; an edit at a line's start, an added line and a joined line are trimmed, the lines around a
   deleted line are not; a new `.scm` and a new `.py` file are trimmed throughout (as the headless case still checks); saving an
-  unmodified buffer, and one changed and changed back, leaves the file as it was; `ws-butler-mode` `#f`, and `.txt`,
-  `.org` and `.md` buffers, trim nothing; point and the mark keep their line and column, point among the trimmed
+  unmodified buffer, and one changed and changed back, leaves the file as it was; `ws-butler-mode` `#f`, and
+  `.txt` and `.md` buffers, trim nothing; point and the mark keep their line and column, point among the trimmed
   blanks goes to the line's end; `buffer-changed-lines` on a visited, a new and a fileless buffer, and
   `Rope.changedLines` with the limit forced to 0 (the one-range fallback); `delete-trailing-blanks` on given lines, a
   last line with no newline, a range past the end, and refused in a read-only buffer. With every line trimmed instead (what a
@@ -6359,7 +6352,7 @@ plan's default (answer 8) is taken: off in every language.
   `prog-mode-hook` a buffer whose major mode is listed turns the mode on, as in `(set! format-on-save-modes
   '(nix-mode rust-mode))` in init.scm. Buffers already open keep their state.
 - **Which saves.** Saving is synchronous (`save-buffer`, and its callers that save and go straight on: vc's offer
-  to save, org's autosave, `C-x C-c`'s `!`), and a formatter is a child to wait for, which frame Scheme cannot
+  to save and `C-x C-c`'s `!`), and a formatter is a child to wait for, which frame Scheme cannot
   do. So the formatting happens before the saving command runs, when the command loop calls it:
   `Ed.callInteractively` (src/editor-core.ts) asks `Ed.hooks.formatOnSave(NAME, ARGS)` after reading the
   arguments, waits for what it gives, runs the command, then says what the formatting came to. Formatted: the
@@ -6392,7 +6385,7 @@ plan's default (answer 8) is taken: off in every language.
     end the program right after saving, which would drop an after-save result, and one write is what file
     watchers and auto-revert see.
   - A save from code (`(save-buffer)` in Scheme or `L.call('save-buffer')`: vc's offer to save before a commit,
-    org's autosave, `C-x C-c`'s `!`, `:wa`'s loop when called from code) formats nothing: those callers go on
+    `C-x C-c`'s `!`, `:wa`'s loop when called from code) formats nothing: those callers go on
     straight after the save returns. `:w FILE` writes a copy and formats nothing.
   - The commands that format are a table in src/format.ts by name (`save-buffer`, `evil-write`,
     `evil-save-and-quit`, `evil-save-modified-and-close`, `evil-write-all`, `evil-save-and-quit-all`).
@@ -6590,15 +6583,13 @@ and gg=G on `scm/evil.scm` changed 303 lines once its literals were made neutral
 - **Lines left alone**: a line that starts inside a string, a `#| |#` comment or a `#;` datum, and a `;;;` line,
   as `lisp-indent-line` leaves them. An empty line stays empty under `=` (`indent-region`,
   `src/editor-prims.ts`), as in Emacs.
-- **Edwin's own Scheme files** are not reformatted here. gg=G on the 18 `scm/*.scm` changes 22 lines, each the
-  way scheme-mode indents it (checked form by form with Emacs 31.1); the test names each form:
-  - `org.scm`, 17 lines: `(define note-capture-templates` and `(define dailies-capture-templates`, whose value
-    on the next line goes to +2 (a `define` is a defun), not the file's +6.
+- **Edwin's own Scheme files** were not reformatted. The suite compares gg=G with Emacs 31.1, form by form.
+  Examples from that comparison:
   - `evil.scm`, `init.scm` and `markdown.scm`, 1 line each: the second line of a quoted list of symbols
     (`'(dired-mode …`, the modes for `evil-define-key`, `evil-repeat`) goes under the list's second element, as
     for a call, where the file put it under the first.
   - `pi.scm`, 2 lines: `dynamic-wind`'s second and third thunks at +4 (method 3).
-  - Every other file is unchanged.
+  - Most other files were unchanged.
 - **Choices** (where Edwin differs from Emacs 31.1, written down in the test):
   - Edwin's own forms have methods that scheme-mode lacks, so `(with-current-buffer b` puts its body at +2 where
     scheme-mode puts it under `b`.
@@ -6616,7 +6607,7 @@ and gg=G on `scm/evil.scm` changed 303 lines once its literals were made neutral
     line is at top level, and Emacs 31.1 indents it to the same text as Edwin, byte for byte; the test asserts
     that text. The whole form (`=G-idem-jump-item`) keeps its lines.
   - `=G-nix`, `RET-nix` and `RET-py` belong to lang-syntax-indent-*, `=G-rkt` to lang-lisp-modes (`.rkt` is not
-    a Lisp buffer), `ysiwf-function` to se-surround, and the org `M-RET` cases to se-org-meta-return.
+    a Lisp buffer), and `ysiwf-function` to se-surround.
   - `RET-indent` and `RET-indent-2` fail at 77557e9 and here alike. Insert-state `RET` (`evil-newline-and-indent`)
     indents the new line right but leaves the blank before point at the end of the line it splits
     (`(define (f x) ⏎  (g x))`), which Emacs's `newline-and-indent` drops. That is not an indenter rule.
@@ -6686,9 +6677,8 @@ became `; Header` and `; foo` became `;; ; foo`, while `M-;` stripped any run of
 - **Choices** (where Edwin differs from Emacs): `M-;` with a count leaves point where it was; Emacs's
   `comment-line` moves it past the lines. `gca(` on lines of a list comments those whole lines (gc is linewise);
   the audit gave `gca(-multiline` no expected text, and it is not in the suite.
-- **Not in it**: in Org, `gc` and `M-;` on `#+TITLE` still strip the `#` (Emacs's `comment-start-skip` needs a
-  blank after it), as before. Nothing reads strings or the lexer, so a `#` inside a string at the start of a line
-  counts; no `comment-dwim`, `comment-region` or end-of-line comments.
+- **Not in it**: Nothing reads strings or the lexer, so a `#` inside a string at the start of a line counts.
+  No `comment-dwim`, `comment-region` or end-of-line comments.
 - **Checked by**, on ex44: `nix build .#checks.x86_64-linux.edwin-structural`; `test/structural.test.mts` now has
   150 tests (26 new):
   - The audit's 8 comment cases that failed at 73d9f03, driven by keys: `gcc-js`, `gcc-md`, `gcc-uncomment-;;;`,
@@ -6786,47 +6776,6 @@ Expected behaviour was checked against evil-surround's own source (evil-surround
   `edit-conformance` (29), `edit-lockdown` (6), `edit-security` (21) and `nix build .#edwin` (unit 30 and 1 ignored, `tests/gui.rs` 5 and 1 ignored, `tests/terminal.rs` 36). `nix flake check` was
   not run.
 
-## Org M-RET and the subtree docstrings (done)
-
-Asked 2026-11-17 (the Emacs-to-Edwin plan, package `se-org-meta-return`): B8 and B12 of the structural-editing
-audit (`docs/emacs-to-edwin/structural-editing-audit.md` in the fleet repository). Before, `M-RET` on a list item
-(`- foo`, `1. foo`, `- [ ] foo`) or a plain line made the new item but left point at the start of the line after
-it, so `M-RET bar` gave `- foo`, an empty `- ` and `bar`; and on the last headline of a buffer ending in a newline
-it put a blank line before the new headline. The docstrings of `org-promote-subtree` and `org-demote-subtree`
-named `<<` and `>>`, which act on the headline alone.
-
-- **Point on the new item** (`org-meta-return`, `src/org.ts`): `Ed.replaceText` moves point past text inserted at
-  point, and the item and plain-line branches then added the inserted length a second time. They now place point
-  from where it was before the edit, so the text typed goes on the new item, from Normal state (`M-RET`, `M-x
-  org-meta-return`), from Insert state at the end of the line, and when splitting a line in the middle.
-- **No blank line after the last headline**: the new headline goes before the newline that ends the entry, as it
-  already did before the next headline; `* A` then `M-RET B` gives `* A`, `* B`. The same in Markdown (`# A`) and
-  for `org-insert-todo-heading`, which goes through `org-meta-return`.
-- **Docstrings (B12)**: `org-promote-subtree` names `M-h` and `M-<left>`, `org-demote-subtree` `M-l` and
-  `M-<right>`, the keys bound to them, and each says that `<<` or `>>` changes the headline alone. The docstrings
-  are those of the commands in `src/org.ts`, where both are defined; no scm file holds them.
-- **Choices**: blank lines already at the end of the entry stay above the new headline, and none is added
-  (`* A`, blank, then `M-RET B` gives `* A`, blank, `* B`); Org's `org-blank-before-new-entry` is not modelled.
-- **Not in it**: the audit's other failing Org and Markdown cases, which are list-structure and Markdown features,
-  not B8: `M-l` and `M-j` on a list item (`org-M-l-item`, `org-M-j-item`), `o` continuing a list item
-  (`org-o-item`) and `M-l` demoting a Markdown heading (`md-M-l`).
-- **Checked by**, on ex44: `nix build .#checks.x86_64-linux.edwin-structural`; `test/structural.test.mts` now has
-  188 tests (16 new):
-  - The audit's 8 `M-RET` cases that failed at 73d9f03 and still at 6608209 (se-surround), driven by keys:
-    `org-M-RET-heading`, `org-M-RET-item`, `org-M-RET-numbered`, `org-M-RET-checkbox`, `org-M-x-meta-return-last`,
-    `org-M-RET-item-middle`, `org-M-x-meta-return-item-last`, `org-M-RET-item-insert-eol`.
-  - 5 audit cases that passed there and still must: `org-M-RET-middle`, `org-M-l`, `org-M-h`, `org->>`, `org-<<`.
-  - The last headline with a body, at level 2, with no final newline, with a trailing blank line, before a next
-    headline after a blank line, and in Markdown; items indented, with `+`, `1)` and a checked box (the new one is
-    `[ ]`); a plain line under a headline from Normal state and from the end of the line in Insert state; splitting
-    an item and a headline mid-line; `org-insert-todo-heading` on the last headline; the two docstrings, the
-    `M-<left>` and `M-<right>` bindings, and `M-l` `M-h` against `>>` on a subtree.
-
-  On 6608209 (se-surround), 11 of the 16 new tests fail: the 8 audit cases and the 3 behaviour tests. Also passed
-  on the final code, each exit 0: `edwin-typecheck`, `edwin-headless` (21), `edwin-markdown` (20), `edit-notes` (18)
-  and `edwin-scheme` (38), and `nix build .#edwin` (unit 30 and 1 ignored, `tests/gui.rs` 5 and 1 ignored,
-  `tests/terminal.rs` 36). `nix flake check` was not run.
-
 ## % outside Lisp passes over strings and comments (done)
 
 Asked 2026-11-18 (the Emacs-to-Edwin plan, package `se-match-nonlisp`): B11 of the structural-editing audit
@@ -6872,7 +6821,7 @@ or a TypeScript string ended a call.
     web frame and edwind alike (the last two have no tree), and that the headless suite can prove.
   - A bracket in a string or a comment is never matched, even with point on it. Vim's matchit matches inside the
     string then; Edwin goes on to the next bracket of code on the line, as its Lisp `%` already did.
-  - Text that is not a program (Fundamental, Text, Org, Markdown) still counts every bracket, since quotes and
+  - Text that is not a program (Fundamental, Text, Markdown) still counts every bracket, since quotes and
     `#` mean nothing there.
 - **Not in it**: Python's f-string `{…}` and shell's `$(…)` inside `"…"` are string, not code. JavaScript's
   regexp literals (`/\(/`) are code. Rust's raw strings and char literals are not read (Rust's `'` is not a quote,
@@ -7321,10 +7270,9 @@ indentation). Nothing draws from the trees yet: lang-syntax-highlight is the fir
   (native/js/host-native.ts); in a web frame and in edwind `tree` gives null. Nothing of it is reachable from
   Scheme, and it starts no process and reads no file: a grammar is named, and the native side loads it from the
   program's own bundle.
-- **Choices:** the edits are read from the log when a tree is asked for, not pushed on each change (the core's
-  one `edited` hook belongs to org.ts and markdown.ts), so a run of keystrokes costs one reparse when the tree is
-  next wanted; a run of edits crosses as one span, so a reparse is one `Tree::edit` and one parse; the edit and
-  its reparse are one native call (no tree is kept edited but not reparsed); the changed ranges of a reparse are
+- **Choices:** the edits are read from the log when a tree is asked for, not pushed on each change, so a run
+  of keystrokes costs one reparse when the tree is next wanted; a run of edits crosses as one span, so a reparse
+  is one `Tree::edit` and one parse in one native call (no tree is kept edited but not reparsed). The changed ranges are
   not returned (lang-syntax-highlight adds them if it needs them).
 - **The keystroke budget, measured.** On 10,000 lines (ten-line functions repeated), the median of 50 keystrokes,
   best of three runs, on ex44 under load: Rust about 1.7 to 1.9 ms, C 0.6 ms, JavaScript 1.0 to 1.4 ms, Nix 0.1 to
@@ -7338,7 +7286,7 @@ indentation). Nothing draws from the trees yet: lang-syntax-highlight is the fir
   indent packages cannot put a Python reparse on the 2 ms path: they should draw from the last tree and reparse
   after the key.
 - **Not in it:** highlighting, faces, queries from `Ed` (lang-syntax-highlight), the changed ranges, a tree for
-  the region of an Org source block (lang-src-block-highlight), tree-sitter in web frames or edwind.
+  a fenced region, or tree-sitter in web frames or edwind.
 - **Checked by** `nix build .#edwin` on ex44 (the build's check sets `EDWIN_TEST_GRAMMARS` to the bundle: unit
   tests 30 passed and 1 ignored (the keystroke budget), 2 of them new, `tests/gui.rs` 5 passed and 1 ignored, `tests/terminal.rs` 35 passed), check
   `edwin-syntax` (new, 6 tests), `nix flake check` (exit 0; it builds `edwin-typecheck`, `edwin-headless`,
@@ -7430,8 +7378,7 @@ types, builtins and properties added.
   2.5 ms in the middle and the last (its reparse, as lang-syntax-incremental found); the test holds Python to half a fresh
   buffer's first draw. A run at a load near 22 measured everything about twice as slow (Rust 2.5 ms), which is
   why the test is ignored in the package build. Opening a file draws after its whole parse: a 10,000-line file
-  adds those 20 to 36 ms to the draw that shows it. The program's first draw (no file, or a Scheme or Org one,
-  none of which is highlighted from a tree) was not measured again.
+  adds those 20 to 36 ms to the draw that shows it. Startup without a grammar-backed buffer was not measured in that run.
 - **Choices where the plan left one open:**
   - the golden face runs are a cargo test in the package build (`nix build .#edwin`), not in check
     `edwin-syntax` as the plan says: only the desktop program has tree-sitter, and a check that built the program
@@ -7455,7 +7402,7 @@ types, builtins and properties added.
 - **Not in it:** web frames and edwind (no tree-sitter: their lexers as before; a Lisp buffer keeps the Scheme
   lexer, which comes before any lexSeg); the injections queries (a language inside another, e.g. a Just recipe's
   shell); the locals queries (a parameter coloured where it is used); `#set!` priorities; markup.bold and
-  markup.italic (no face for them); Org source blocks (lang-src-block-highlight). Where a query's own patterns
+  markup.italic (no face for them); code embedded in notes. Where a query's own patterns
   disagree with Emacs (TSX's `function Hi` is a constructor, `ty`, as any capitalised name; Go's `len` is a
   function, not a builtin; TOML's pair capture tints the blanks around `=`), the query is kept.
 - **Checked by** check `edwin-syntax` (13 passed, 7 new: capture names to faces, which capture wins and
@@ -7496,7 +7443,7 @@ language's buffer, for jumping to, from its tree-sitter tree.
   JavaScript's (`nix/grammars.nix`).
 - **`consult-imenu`** (`M-g i`, `M-s i`, `SPC i`) lists these with their kind when the buffer has them
   (`imenuItems` in `src/editor-prims.ts` asks `Ed.syntax.imenu` first): the same prompt, live preview and jump
-  as before. It lists its own patterns as before (Lisp definitions, Org headings, paragraphs) when there is no tree
+  as before. It lists its own patterns as before (Lisp definitions, paragraphs) when there is no tree
   (a web frame, edwind), the mode has no grammar, the buffer is over highlighting's 4 Mi-character bound
   (`MAX_CHARS`), the grammar has no tags query, or the query fails (its 1 s bound). A grammar with a tags query
   and a buffer with no definitions gives no items ("No definitions found"), not the paragraph patterns. A failed
@@ -8232,100 +8179,17 @@ bundle's language set.
   passed (`edwin-prog` failed a keystroke budget once at load 19 and passed rebuilt alone). Not run: `gg=G` over
   the owner's own shell, TOML or Terraform files.
 
-## Org source blocks highlighted with their grammars (done)
+## Startup and redisplay budgets
 
-Asked 2026-11-18 (the Emacs-to-Edwin plan, package `lang-src-block-highlight`): source blocks in notes are
-highlighted with the block's grammar. The package is owner-gated; the owner's answer 8 (the plan's default,
-tree-sitter grammars and highlighting included) covers it.
+The native startup snapshot test (`the_snapshot_stays_within_its_size`) caps it at 8 MiB.
+During development the snapshot reached 7,773,870 bytes. The merged snapshot keeps the
+booted editor state and leaves V8 to compile function code on demand. Agent session,
+transcript and prompt installers load only for attached native frames.
 
-- **An Org source block's body is drawn in its language's faces** over the block's background: keywords,
-  strings, comments, functions and the rest as the same text in a buffer of that language's mode is drawn
-  ("Highlighting from the grammar"), the background (`osb`) kept under them. org.ts's lexer still classifies the
-  shown lines; where it gives a block's body `osb`, `Ed.syntax.blockClasses` (src/syntax.ts) lays the grammar's
-  classes over it, as the combined classes `osb kw`, `osb st` and so on (appended to org.ts's class table `ON`;
-  display.ts draws each class of the name as a layer, the page's CSS does the same).
-- **The block's language** is the word after `#+begin_src` (any case), looked up as Org's `org-src-lang-modes`
-  does: `LANG-mode`, or the mode of an alias (`sh`, `bash`, `shell` and `zsh` to sh-mode, `js` to js-mode, `ts` to
-  typescript-mode, `cpp` and `c++` to c++-mode, `csharp` and `c#` to csharp-mode, `hcl` and `tf` to terraform-mode,
-  `yml` to yaml-mode, `jsonc` to json-mode, `py` to python-mode). The mode's grammar is the one its buffers use
-  (`grammarOf`). The note's word only looks these tables up: it never reaches the native side as a grammar's
-  name. Header arguments after the language (`:results output`) do not matter.
-- **One tree each block, of its body alone**, never of the rest of the note: the whole body (the lines between
-  `#+begin_src` and `#+end_src`, or a headline, or the buffer's end, which also end a block in org.ts's lexer), so
-  a window beginning or ending inside a block still sees a string begun above it; only the shown part is queried.
-  Only blocks the window shows are parsed: a note of 200 blocks parses the dozen in view.
-- **The block trees** (at most 32, across all buffers; the native side keeps 256 trees in all) are found by
-  grammar and text, so a block moved by an edit above it, or shown again, or the same in another buffer, is not
-  parsed again; the least recently drawn is freed first. A block edited in place (the same buffer, its body at the
-  same position) tells its old tree of the edit, as a buffer's own tree is told: typing in a block is an edit
-  and a reparse from the old tree, not a whole parse.
-- **Drawn as before** wherever a block cannot be highlighted: no tree-sitter (a web frame, edwind), a language
-  with no grammar, a block with no language, a body over 32 Ki characters, a failed parse (kept as failed until
-  the block is pushed out, so not tried on every draw) or a failed query. A failure in one block leaves the rest of
-  the note, and the note's other blocks, as they were.
-- **Two tests the phase 4 gate names, added here** (the plan gives them to the package that touches drawing):
-  - `the_first_draw_is_within_40_ms` (native/tests/terminal.rs, ignored as the other wall-clock tests are): edwin
-    started from its snapshot in an 80x24 terminal (DT1 measured 200x50), as the package lays it out (a copy of
-    the binary beside the bundle `EDWIN_TEST_GRAMMARS` names), the best of five starts each: no file and a plain
-    Org note within 40 ms; a note of 40 source blocks in Python, Nix and Rust is printed, not held to it (below).
-  - `the_snapshot_stays_within_its_size` (native/src/main.rs): the startup snapshot is capped at 8 MiB.
-    It was 7,773,870 bytes before the main merge. The merged snapshot keeps the booted editor state but
-    leaves V8 to compile function code on demand, instead of bundling its build-time function code.
-    Agent session, transcript and prompt installers are loaded for attached native frames only; standalone
-    startup does not put their code in the snapshot.
-- **Choices where the plan left one open:**
-  - Org only, as the package's title says (below).
-  - A block's own tree, not tree-sitter injections into a tree of the note: the bundle has no Org grammar.
-  - The bounds (32 trees, 32 Ki characters a body) are guesses at a note's size, generous for notes and well
-    inside the native side's 256 trees. A keystroke in a block reparses from its old tree (0.25 ms with the real
-    grammars in a note of 200 small blocks); a whole parse of a 32 Ki-character body was not timed.
-  - The package touches `src/syntax.ts`, `src/org.ts`, `src/core.d.ts`, `test/syntax.test.mts`,
-    `native/src/natives.rs`, `native/src/main.rs`, `native/tests/terminal.rs`, `nix/checks.nix` (the
-    `edwin-syntax` comment) and the README; no new `src/*.ts` or `.scm` file, so the touch lists are unchanged.
-- **Not in it, and where Edwin differs from Emacs:**
-  - **The first draw that shows a block in a language not yet used in the process** loads that grammar and
-    compiles its highlights query, as opening a file in that language does: measured on ex44 (load 1.4, 80x24,
-    best of five), Python adds about 5 ms, Nix about 3 and Rust about 15 to a start's first draw of 23 to 25 ms, so
-    a note showing blocks of all three draws first at 46 to 48 ms, past the 40 ms DT1 measured with no file. A
-    plain note, a note whose blocks are in languages already loaded or without a grammar, and every later draw
-    are not slowed (a window of 60 lines of blocks drew in 0.5 ms once loaded). Drawing such blocks plain first
-    and highlighting them on a later draw was not built: it needs a redraw the core does not ask for today.
-  - Markdown fences (```` ```lang ````) are not highlighted: markdown.ts's lexer is untouched.
-  - Lisp blocks (`scheme`, `emacs-lisp`, `elisp`) stay plain: Lisp has no grammar in the bundle (Edwin's own lexer
-    highlights Lisp buffers), and that lexer works on a whole buffer.
-  - Bodies over 32 Ki characters are plain.
-  - Emacs's `org-src-fontify-natively` fontifies with the language's major mode's font-lock; here it is the
-    grammar's highlights query, which is what that language's buffers in Edwin get too.
-  - A block's lines indented under a list item are parsed with their indentation; Python's parse took the
-    indented `def` and `return` in the test, but a body whose indentation confuses its grammar may come out
-    partly plain.
-- **Checked by** check `edwin-syntax` (34 passed, 5 new), with the stand-in host: a body's faces over its
-  background, one tree a block of its body alone, the grammar by alias (`sh` to bash, `js` to javascript), the
-  elisp, unknown-language and language-less blocks plain; a window begun or ended inside a block (only its part
-  queried), a block ended by a headline or by the buffer's end; no tree-sitter, a failed query and a 36,000-
-  character body drawn exactly as before; an edit in a block crossing to its tree (no parse), a block moved
-  not parsed again, 100 blocks shown in turn keeping 32 trees; and the 2 ms budget in a note of 200 blocks (a
-  keystroke in a block and a redraw of 60 lines: median 0.11 ms with the stand-in's query; the keystrokes cross
-  as edits, and one window parses its dozen blocks, not 200). Checks `edwin-typecheck`, `edwin-headless` (21),
-  `edwin-markdown` (20), `edwin-display` (20), `edit-notes` (18), `edwin-prog` (65) and `edwin-structural` (188),
-  `edit-lockdown` (6) and `edit-security` (21) passed.
-
-  `nix build .#edwin` passed: unit tests 41 passed and 3 ignored (2 new and 1 new ignored), `tests/gui.rs` 5 passed
-  and 1 ignored, `tests/terminal.rs` 37 passed and 1 ignored (the new first-draw test). The new cargo tests:
-  `the_core_highlights_org_source_blocks_with_their_grammars`
-  (Python, Nix, Rust, shell and JavaScript blocks with the real grammars, a Python and a JavaScript block indented
-  under list items, a Scheme block plain, each line drawn alone as in the whole, a line typed into a block and
-  taken back giving a fresh buffer's runs) and `the_snapshot_stays_within_its_size`. Run on their own (a release
-  build of the committed sources, the bundle from `nix build .#edwin-grammars`, a throwaway HOME and
-  XDG_RUNTIME_DIR, at a load of 2 to 10): the ignored
-  `a_key_in_a_note_of_200_blocks_redraws_its_faces_within_its_budget` (the real grammars, Rust, C, JavaScript, Nix
-  and Python blocks in turn: a keystroke in a block and a redraw of 60 lines
-  0.26 ms; the window's first draw, grammars loaded, 0.5 ms), `the_first_draw_is_within_40_ms` (no file 24.1 ms,
-  a plain Org note 28.0, a note of source blocks 45.6) and `a_key_in_10000_lines_redraws_its_faces_within_its_budget`
-  again (highlight's capture sort moved into `paint`): Rust 0.76 ms, C 0.44 to 0.46, JavaScript 0.65 to
-  0.75, Nix 0.29 to 0.97, Python 1.16 to 2.08 (held to half its fresh draw of 21.1 ms), all passed.
-
-  Not run: `nix flake check` as a whole.
+On ex44, the historical first-draw measurement with no file was 24.1 ms in an 80×24
+terminal. A separate run of `a_key_in_10000_lines_redraws_its_faces_within_its_budget`
+measured Rust 0.76 ms, C 0.44–0.46 ms, JavaScript 0.65–0.75 ms, Nix 0.29–0.97 ms and
+Python 1.16–2.08 ms (against a fresh draw of 21.1 ms).
 
 ## Comment syntax per mode (done)
 
@@ -8348,20 +8212,19 @@ and `M-;` (`comment-line`) always wrote `;; `, so a Markdown line became a headi
   `M-;` treats a line as commented when it starts with the opener and ends with the closer, as `gc` does (so
   `<!-- a` is wrapped again, not stripped), and strips any run of an opener made of one repeated character
   (`;;; Header` and `; x` both uncomment).
-- **Declared:** scheme-mode and scheme-interaction-mode `;;`; org-mode and fundamental-mode `#`; markdown-mode
+- **Declared:** scheme-mode and scheme-interaction-mode `;;`; fundamental-mode `#`; markdown-mode
   `<!--` `-->` (in `scm/markdown.scm`, beside the mode). text-mode, and every mode with no entry and no
   ancestor's, take fundamental-mode's `#`, as `gc` did before; Emacs instead refuses where a mode has no
   comment syntax. .nix, .js and the other languages open in fundamental-mode until lang-prog-mode declares
   their own through this table.
 - **Not in it (left for se-comment, B6 of docs/emacs-to-edwin/structural-editing-audit.md):** `gc` and `M-;`
   differed on runs (`gc` on `;;; Header` gave `; Header`) until se-comment ("One comment rule for gc and M-;")
-  gave them one rule; in Org, `gc` and `M-;` on `#+TITLE` strip the `#`, as `gc` did before
-  (Emacs's `comment-start-skip` would not); nothing looks at strings or the lexer, and no `comment-dwim`,
-  `comment-region` or end-of-line comments. No buffer-local override of a mode's syntax.
+  gave them one rule. Nothing looks at strings or the lexer, and there is no `comment-dwim`, `comment-region`
+  or end-of-line comments. No buffer-local override of a mode's syntax.
 - **Checked by**, on ex44: `nix build .#checks.x86_64-linux.edwin-prog`, the new `test/prog.test.mts` (10): the
   lookup through `derived-mode-all-parents` (a derived mode's own entry beats a newer entry of its parent, one with
   none takes its parent's), the refusals (no comment, an empty or non-string delimiter, a block with one string),
-  and `gcc`, Visual `gc`, `gcip` and `M-;` driven by keys in Scheme, .nix, Org, Markdown and a block-only mode,
+  and `gcc`, Visual `gc`, `gcip` and `M-;` driven by keys in Scheme, .nix, Markdown and a block-only mode,
   with `M-;` still stripping `;;; Header` and `; x` and wrapping an unclosed `<!-- a` again. Also passed:
   `edwin-markdown` (20), `edwin-headless` (21), `edwin-scheme` (38), `edwin-typecheck`, `edit-lockdown` (6),
   `edit-security` (21), `nix build .#edwin` (unit 17, `tests/gui.rs` 5 and 1 ignored, `tests/terminal.rs` 31) and
@@ -8565,9 +8428,8 @@ temporary directory are never polled.
   stamp is not the buffer's (and the file is still there), and queues `ask-user-about-supersession-threat`, a
   command of its own: `FILE changed on disk; save anyway? (y or n)`. y saves the buffer over that version of the
   file (a further change asks again), n says `FILE not saved` and leaves the disk and the buffer as they are. So
-  `:w`, `:wq`, `:x`, `:wa`, C-x C-s, SPC f s, C-x C-c's saves and Org's saves after its commands all ask.
-  After an n, each later Org command that saves its buffer meets the refusal and asks again, until the buffer is
-  saved (y) or read again (`revert-buffer`).
+  `:w`, `:wq`, `:x`, `:wa`, C-x C-s, SPC f s and C-x C-c's saves all ask. After an n, a later save asks again
+  until the buffer is saved (y) or read again (`revert-buffer`).
 - **Polling cost.** One stat per buffer with a stamp each interval; a file is read only when its stamp changed,
   and the diff is bounded by the line diff's whole-replace fallback. A version that cannot be read (not UTF-8,
   unreadable) is tried once, not on every look, and a save over it still asks.
@@ -8809,10 +8671,10 @@ memories and references. This step is the feed: edwind tells brain what each not
 commands ask brain since the next step, "Nodes from brain".
 
 - **One record per note file (`server/projector.mts`).** `POST <brain>/v1/projection` with `{path, tags, notes}`.
-  A note is an entry with an Org id, the file or a heading: `{id, title, aliases, tags, parent, links}`. `parent` is
-  the nearest id above it; `links` are the link names written under it (`id:…`, and scheme names such as `task:12`),
-  as written, and brain resolves them. No text is sent. A file without ids sends an empty record, and so does a
-  file that is gone; brain drops what the path listed before (a note goes when no path lists its id any more), and
+  A note is an entry with an ID in Markdown front matter (`id:`) or a heading (`{#id}`):
+  `{id, title, aliases, tags, parent, links}`. `parent` is the nearest id above it; `links` are the
+  `brain:` link targets under it. No text is sent. A file without ids or one that was deleted
+  sends an empty record; Brain drops what the path listed before (a note goes when no path lists its id), and
   a rename keeps a note's identity because its id moves with it.
 - **Gone means gone from disk.** A file is reported gone only when it is in neither the index nor the directory,
   and never while the index is empty. A file the index leaves out (over 4 MiB, unreadable) keeps what brain was
@@ -8830,7 +8692,7 @@ commands ask brain since the next step, "Nodes from brain".
   like a secret) is logged with its path and waits until the file changes; the same status from anything else
   (an error page) is a failure and is retried.
 - **Tags** (brain 0.9, 2026-11-11: brain has no scopes). `brain.tags` is a list of tags brain puts on every
-  note projected, beside the note's own Org tags; none by default. A record is open to every client of brain
+  note projected, beside the note's own Markdown tags; none by default. A record is open to every client of brain
   unless one of its tags hides it, so the notes are kept to the tokens cleared for a tag by naming that tag
   here (`["roam"]`). The list is the same for every file: no line in a file changes it.
 - **Config.** `edit.json` `brain: {url, credential, tags}`; in NixOS `services.edwind.brain.{url, tokenFile,
@@ -8844,7 +8706,7 @@ commands ask brain since the next step, "Nodes from brain".
   compares the whole index with the ledger then (hashes are cached per parse), so it needs no per-file event and
   cannot miss one.
 
-Not in it: files without an id (they are not in brain; give a file an `:ID:` and it is), file and URL links,
+Not in it: files without an id (they are not in brain; give the Markdown file a front matter `id:`), file and URL links,
 Syncthing's conflict copies (skipped: they carry the ids of the file they copy), and a status line for what is
 owed (the log has `projector` lines: sent, refused, errors).
 
@@ -8852,12 +8714,11 @@ owed (the log has `projector` lines: sent, refused, errors).
 
 Asked 2026-11-10: the commands that found, linked and listed notes read an index the frame built from its own
 file store, which is empty in the served browser. They ask brain now, through edwind, and what they find is
-every node brain holds, not only notes. The `org-roam-*` commands and variables are gone, with no aliases:
-Emacs's names for this are not kept.
+every node brain holds, not only notes.
 
 - **edwind reads for the frame (`server/brain.mts`).** `brain-titles {q, kind?, limit?}` is brain's
   `GET /v1/titles` and `brain-node REF` its `GET /v1/nodes/REF` (a node id, or `scheme:value` such as
-  `org-id:<id>`). The token is `brain.readCredential` (`services.edwind.brain.readTokenFile`), one brain takes
+  `markdown-id:<id>`). The token is `brain.readCredential` (`services.edwind.brain.readTokenFile`), one brain takes
   on its reading routes only and not the projector's; no frame holds it. Without it, or with brain out of
   reach, the answer is the condition `brain-unavailable`; what brain itself refuses is `brain-refused` in
   brain's words. The log has the route and the status, never the query.
@@ -8869,48 +8730,38 @@ Emacs's names for this are not kept.
   moved off the first candidate stays on its candidate. `RET` typed ahead of the answer takes nothing from the
   names of an earlier input: brain is asked for what was typed, and the node is the one titled exactly so,
   else brain's first. A candidate is the alias that matched, else the title, annotated with the kind and then the file of
-  a note (and `→ Title` after an alias) or the tags of anything else, as Org writes them (`:a:b:`). Two nodes with one name take their kind,
+  a note (and `→ Title` after an alias) or the tags of anything else (`:a:b:`). Two nodes with one name take their kind,
   and the end of their id when the kind is shared too.
 - **Opening a node.** A projected note is its file (`props.sources[0]`), visited through edwind and waited for,
-  with point on the entry that holds its `:ID:`, unfolded. A note with no `props.sources` is held in brain;
+  with point at its identified heading when it has one. A note with no `props.sources` is held in brain;
   its body opens as editable Markdown (see "Notes held in brain"). Anything else is a record: `*brain: Title*`
-  in `brain-mode`, read only and in Motion state, written as Org (title, kind · `:tags:` · trust, the plain
+  in `brain-mode`, read only and in Motion state, written as Markdown (title, kind · `:tags:` · trust, the plain
   props, the body, the links under a heading per relation), so `RET` (`brain-follow`) opens a link and `q` leaves.
-- **`brain-node-insert` (`SPC n r i`, `C-c n i`).** `[[id:ORG-ID][Title]]` to a note, `[[brain:UUID][Title]]` to
-  anything else; `[Title](id:ORG-ID)` and `[Title](brain:UUID)` in Markdown. A Visual selection is what is
+- **`brain-node-insert` (`SPC n r i`, `C-c n i`).** `[Title](brain:UUID)` links to a Brain node;
+  `[Title](brain:markdown-id:NOTE-ID)` links to a newly captured Markdown note. A Visual selection is what is
   looked for and stays as the description. The description is on one line with `(` `)` for `[` `]`, which
   would end the link or start another: titles are anyone's who writes to brain.
 - **A name brain has no node for makes a note.** Find and insert make it from `note-capture-templates` under
-  `note-directory` (the notes root by default), with a new `:ID:`. Where the notes are edwind's the file is
+  `note-directory` (the notes root by default), with a new front matter `id:`. Where the notes are edwind's the file is
   made through edwind (opened with create, filled, saved), so it is on disk and the projector sends it; the
   file store of a served browser is memory edwind never sees. `dailies-goto-today` and `dailies-goto-date`
   (`SPC n r d t`, `SPC n r d d`; `dailies-directory`, `dailies-capture-templates`) make a daily the same way.
-- **`brain-backlinks` (`SPC n r b`, `C-c n l`).** A window on the right with what `brain-node org-id:<id>` says
-  of the note at point (the nearest heading at or above point with an `:ID:` in its property drawer, else the
-  file's, or the `id:` of a Markdown file's front matter): its title, `* Backlinks (n)` with a line per `linked from` link, then a
+- **`brain-backlinks` (`SPC n r b`, `C-c n l`).** A window on the right with what `brain-node` says
+  of the note at point (a held note's Brain ID, else the nearest containing heading's `{#id}` or the file's
+  front matter `id:`): its title, a Backlinks heading with a line per `linked from` link, then a
   heading per other relation. It follows point into another note 200 ms after point rests. A note brain does
   not know, and a brain that does not answer, are said in that window and not signalled, or every cursor move
   through such a note would be an error.
-- **Links (`openLink` in `src/org.ts`).** `brain:UUID` opens that node. `id:ID`: `org.ts` keeps id to file
-  for the buffers and the local store. Where there is no edwind, a file there with the id is followed. Where
-  the notes are edwind's, an id in one of edwind's buffers that is open is followed at once, and any other is
-  asked of brain as `org-id:ID`, also when a file of the frame's own machine holds it (changed 2026-11-11):
-  the desktop program attached to an edwind indexes its own files too, and one of them may be a copy of a
-  note, or edwind's path of a note, which is no file there. Only when brain has no such note, or cannot be
-  asked, is the file there followed, and the echo area says why. `roam:Title` and a bare `[[Title]]` are the
-  note whose title or alias is that text, whatever the case, as brain has it: with no brain they find nothing.
+- **Links.** `[Title](brain:UUID)` opens that node. `[Title](brain:markdown-id:NOTE-ID)` first looks for the
+  identified note through `Notes` in `src/notes.ts`: open Markdown buffers on the appropriate host, then the
+  notes index if attached or the local store otherwise. If the lookup misses, Brain is asked for `markdown-id:NOTE-ID`.
+  An attached frame falls back to its local store if Brain cannot resolve the ID and reports the fallback.
+  For heading links that don't need an ID in Brain, use `[Title](file.md#slug)`.
 - **A note whose file is gone** (added 2026-11-11). brain has a note until the projector has read that its
   file is gone. Opening one asked edwind for the file, which made it again as an empty buffer. Edwin now asks
   edwind first whether the file is there (`fs-stat`) and says that it is not, naming the note and the file.
-- **Where there is no brain** (a plain browser, an edwind with no `readCredential`, offline) the three commands
-  say so in a sentence and do nothing else; `id:` links to files the frame holds and the dailies work. The directories moved with the names: new notes go to the notes root where they went to `roam/`, and
-  dailies to `daily/` where they went to `roam/daily/`, as the notes are laid out on disk; a file store from
-  before keeps its old files where they are.
-- **What went.** `org-roam-node-find`, `-insert` and `-random`, `org-roam-buffer-toggle`, the `org-roam-backlinks`
-  primitive, `org-roam-mode`, the `org-roam-dailies-*` names, and the frame's index of nodes, titles and links;
-  it keeps tags and ids, which tag completion and `id:` links need. `org-roam-directory` is
-  `note-directory` and `org-roam-capture-templates` is `note-capture-templates`; an init file that names the
-  old ones has to be changed.
+- **Where there is no brain**, Markdown ID links to files the frame holds and the dailies still work. New notes
+  go to the notes root and dailies to `daily/`; existing files stay where they are.
 
 Not in it: a Markdown `[[wiki link]]` still goes to `wiki-follow-function` (the page's opener), not to brain;
 a random node; or completing a link's title while typing it. A note made from a template is in brain once
@@ -8918,9 +8769,8 @@ the projector has sent its file, a moment after the save, so it is not a candida
 
 ## Tasks from brain (done)
 
-Asked 2026-11-10: the tasks are brain's, so that the phone, the agents and Edwin work on one list. Edwin's
-agenda was built from the TODO headlines of Org files and its capture wrote new ones into them; both are gone,
-and the agenda and a new task are brain's (`brain/docs/API.md` §5), through edwind. Emacs's names are not kept.
+Asked 2026-11-10: the tasks are brain's, so that the phone, the agents and Edwin work on one list. The
+agenda and new tasks use the Brain service (`brain/docs/API.md` §5), through edwind.
 
 - **edwind asks for the frame (`server/brain.mts`).** Two commands read, with the read token
   (`brain.readCredential`): `brain-agenda {from, days?}` is brain's `GET /v1/agenda` (`from` a day, `days` 1 to
@@ -8952,7 +8802,7 @@ and the agenda and a new task are brain's (`brain/docs/API.md` §5), through edw
   back, so a title cannot colour itself as something else.
 - **Keys there**, each on the task at point: `RET` changes it in a buffer (below) and `o` opens its record,
   read only, with its links and who wrote it; `t` sets the state (then `t n w h s d c`);
-  `x` is done; `s` schedules and `d` sets when it is due (the date reader of `org-schedule`: nothing typed is
+  `x` is done; `s` schedules and `d` sets when it is due (nothing typed is
   today, a typed time is kept; `C-u s` and `C-u d` clear the date, so `C-u` is the prefix argument in this
   buffer and not a scroll); `p` sets the priority (`a b c`, space for none); `e` edits the title; `:` changes its
   tags (it reads `Tags (+a -b): `: `+a` or `a` adds the tag `a`, `-b` removes `b`, and the echo area says the
@@ -8980,12 +8830,12 @@ and the agenda and a new task are brain's (`brain/docs/API.md` §5), through edw
 
   The front matter has a field a line, named as brain names them, and the text under it is the task's body.
   It starts with the two a task always has; `priority`, `scheduled`, `due` and `tags` have a line when they
-  have a value, as an Org entry has a `SCHEDULED:` line when it is scheduled (asked 2026-11-16: the empty
+  have a value (asked 2026-11-16: the empty
   lines of fields that are not needed were in the way). A key that sets one writes its line, in the order
   above, and clearing one takes the line away.
   `tags` starts with those of `brain-task-tags`, when there are any, a string of tags with spaces between (`""` by default: no
   tags, a task every client of brain can read). A Visual selection is the body, and when the note at point has
-  an Org id the body ends with `[[id:ORG-ID]]`: the id alone, since a tag may hide the note's title from those
+  an ID the body ends with a Brain link labeled only with that ID: a tag may hide the note's title from those
   who can read the task. The minor mode `brain-capture-mode` is on there (`brain-capture-mode-map`, ahead of
   markdown-mode's keys): `C-c C-c` adds the task (`brain-capture-finalize`) and `C-c C-k` drops it
   (`brain-capture-kill`); either kills the buffer and puts the windows back as they were. `C-c C-t` sets the
@@ -8994,7 +8844,7 @@ and the agenda and a new task are brain's (`brain/docs/API.md` §5), through edw
   `-tags`, which take the value as an argument; `#f` is no date or no priority, and its line goes).
 - **What is typed there is read as the keys write it.** A state in any case, a priority `a` to `c`, tags with
   spaces or commas between or as a list (`[a, b]`), and a date as brain takes one (`2026-11-20`,
-  `2026-11-20T17:00`) or as `org-read-date` reads one (`fri 17:00`, `+2d`), sent as the day it names. `recur`
+  `2026-11-20T17:00`) or as Edwin's note date reader accepts (`fri 17:00`, `+2d`), sent as the day it names. `recur`
   and `waiting_on` are taken when a line names them. A field left empty is not sent, so brain's default
   stands. Nothing is dropped without a word: a line that is no field of a task, a field twice, a value brain
   could not take (`Line 3: Later is not a state (…)`), no title, or no front matter is a user error, and so is
@@ -9039,13 +8889,6 @@ and the agenda and a new task are brain's (`brain/docs/API.md` §5), through edw
   until it has been asked for again (by `r`, or by the next change). A change made here comes back through
   the feed too, so the agenda is asked for a second time after it. A frame that is not attached, and one whose
   edwind has no read token, follow nothing: `r` asks again.
-- **What went.** The agenda built from files (`org-agenda`, `org-agenda-list`, `org-todo-list`, the
-  `org-agenda-*` commands and `org-agenda-mode`, `org-agenda-files`, `org-agenda-start-on-weekday`,
-  `org-deadline-warning-days`, `org-super-agenda-groups`), capture into files (`org-capture`,
-  `org-capture-finalize`, `org-capture-kill`, `org-capture-templates`, `org-capture-after-finalize-hook`,
-  `org-directory`), and what the frame's index kept for them: the headlines of every file with their TODO
-  states and dates. The index keeps ids and tags. A headline's TODO keyword, `SCHEDULED:` and `DEADLINE:` are
-  still edited in a file (`org-todo`, `org-schedule`, `org-deadline`); they are text there, not tasks.
 
 Not in it: an agenda in no window does not follow brain: it is as brain was when it was last shown or asked
 for. No task under a tag the task token is not cleared for.
@@ -9159,37 +9002,34 @@ backends, which a later step makes a client of edwind.
 
 ## Hypernotes H1: source blocks in notes (done)
 
-Step H1 of `docs/HYPERNOTES.md`: one block engine for Org and Markdown notes (R10.8 widened to Markdown).
+Hypernotes H1 provides a block engine for Markdown notes (R10.8).
 `src/babel-core.ts` reads and writes block text; `scm/babel.scm` runs the blocks. Attached frames still
 send commands to edwind; standalone desktop Edwin supplies local file and process adapters. Suites:
 `test/babel.test.mts` (flake check `edit-babel`), the native terminal Babel tests, and the frame cases
 in `frame.test.mts` and `markdown.test.mts`.
 
-| Key (markdown-mode, org-mode) | Command | Does |
+| Key in markdown-mode | Command | Does |
 |---|---|---|
-| `C-c C-c` (Org: through `org-ctrl-c-ctrl-c`), `C-c C-v e` | `babel-execute-src-block` | run the block at point (its lines, its `#+name:` line or its result) and store the result |
+| `C-c C-c`, `C-c C-v e` | `babel-execute-src-block` | run the block at point (its lines or its result) and store the result |
 | `C-c C-v b` | `babel-execute-buffer` | run every block in order from fresh note environments; stop at the first failure |
 | `C-c C-v t` | `babel-tangle` | write `tangle=` blocks to their files, relative to the note |
 | `C-c C-v k`, `C-c C-v r` | `babel-remove-result`, `babel-reset-environment` | drop the result at point; empty the note's environment |
 
-- **Syntax.** Markdown: ```` ```lang {#id k=v flag} ```` (backticks or tildes; `{.lang #id}` also names the
-  language), results ```` ```result {of=id} ```` (`error` marks a failure); a result without `of=` belongs to the
-  block right above it. Org: `#+name:`, `#+header:`, `#+begin_src lang :k v`, `#+RESULTS: id` followed by `:`
-  lines, a `#+begin_…` block (`#+begin_error` for a failure) or a table; `#+PROPERTY: header-args[:lang]` sets
-  defaults, `:session` is `env`. Both read `in=a,x=b` / `:var x=b`, `results=value|output|silent` (Org `table`
-  too), `env=`, `noweb`, `noweb-ref`, `tangle`, `eval=no`, `dir`. A markdown front matter `env:` names the
-  note's environment.
-- **Values.** A value result is the value as `write` prints it, so it reads back exactly; a list of lists is an
-  Org table. `in=` gives a block a data fence's value (json as `jsonToScheme` makes it: objects as alists with
-  symbol keys, arrays as lists, null as `#f`; csv and tsv as rows with numbers converted; sexp as its datum), a
-  named Org table's rows, another block's stored result (never a rerun: "run it first"), or a literal (`n=3`,
-  `s="x"`). An unspecified value removes the stale result; `silent` writes nothing.
+- **Syntax.** ```` ```lang {#id k=v flag} ```` (backticks or tildes; `{.lang #id}` also names the language),
+  results ```` ```result {of=id} ```` (`error` marks a failure); a result without `of=` belongs to the block
+  right above it. Options include `in=a,x=b`, `results=value|output|silent`, `env=`, `noweb`, `noweb-ref`,
+  `tangle`, `eval=no`, and `dir`. A Markdown front matter `env:` names the note's environment.
+- **Values.** A value result is the value as `write` prints it, so it reads back exactly. `in=` gives a block
+  a data fence's value (JSON as `jsonToScheme` makes it: objects as alists with symbol keys, arrays as lists,
+  null as `#f`; CSV and TSV as rows with numbers converted; sexp as its datum), another block's stored result
+  (never a rerun: "run it first"), or a literal (`n=3`, `s="x"`). An unspecified value removes the stale result;
+  `silent` writes nothing.
 - **Note environments (the R4.15 amendment).** A scheme block's forms run with `eval` in its note environment,
-  a child of the global one, named by `env=`/`:session`, else the note's file. They are not top-level forms of a
-  call, so they never enter the image log or reach frames, and their definitions never reach the global
+  a child of the global one, named by `env=` or front matter `env:`, else the note's file. They are not top-level
+  forms of a call, so they never enter the image log or reach frames, and their definitions never reach the global
   environment. An environment lasts until the evaluating process exits; `babel-execute-buffer` forgets the note's
-  environments first. The block runs with the note as its current buffer, as Org babel runs Emacs Lisp: Edwin's
-  `newline` inserts there, `display` goes to the result.
+  environments first. The block runs with the note as its current buffer: Edwin's `newline` inserts there,
+  `display` goes to the result.
 - **Running.** In attached frames `call-interactively` sends Babel commands to edwind (R4.27). Before the
   daemon runs code, the command passes a blocking point (`thread-yield`), so a long block does not hold the
   note (R4.41); a marker and the id find the block again to store the result. A condition (or a raised object)
@@ -9422,10 +9262,10 @@ on the page.
   and `echoView` in `editor-core.ts`, so scrolling, the modeline, the minibuffer and the echo area cannot drift
   apart. `evil-ex.ts` gives the which-key bindings as data (`prefixItems`) besides the html, and `stack.ts` says
   when they wait (`prefixWait`).
-- **Faces as data.** `FACES` maps every class the renderer, Org and markdown-mode emit, and the modeline and echo
+- **Faces as data.** `FACES` maps every class the renderer and markdown-mode emit, and the modeline and echo
   parts, to a spec in palette tokens with the page's fallback chains. `PALETTE` holds `index.html`'s light and dark
   values. A token set with `set-face-color!` wins, as on the page. `display.test.mts` parses `index.html`, the
-  markdown-mode and the Org stylesheets and fails when a face and its rule disagree, or when a class has no face.
+  markdown-mode stylesheet and fails when a face and its rule disagree, or when a class has no face.
 
 Choices made in DT0:
 

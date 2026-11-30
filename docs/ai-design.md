@@ -12,8 +12,8 @@ This is the main-based checkout, including the native module and worker changes.
 | --- | --- | --- |
 | `scm/ai.scm` | Registers the artifact's `Claude` backend, presets (including the assistant), and keys. Documents other backend constructors. | Does **not** define the shared constructors. Its presets and keys assume the page-side `gptel` commands. The other backends in its header are examples, not registrations. |
 | `scm/models.scm` | Daemon-only Scheme constructors and `gptel-request`, wrapping `%make-backend`, `%model-request`, and `%model-stream`. Returns a result or a background thread; callbacks receive cumulative text. | Optional buffer insertion and a buffer-to-thread table are mixed into the request wrapper. This file alone defines the daemon Scheme versions of `gptel-make-openai` and `gptel-make-anthropic`. |
-| `src/ai.ts` | Page-side and standalone editor implementation: registry, provider calls, fallback, presets, tools, abort, Org chat, one-shot insert, and rewrite. | The other implementations of `gptel-make-openai`, `gptel-make-anthropic`, and `gptel-backends` are **here**, not in `scm/ai.scm`. Browser key storage and artifact capabilities belong to this host; Org parsing, buffer markers, minibuffer approval, and tool rounds are mixed into this implementation. |
-| `server/models.mts`, `scm/gptel.scm`, `src/sync.ts` | A second registry and provider path: daemon config in `edit.json`, origin-bound `credential` handles, two provider formats via `pi-ai`, limits, and usage. Attached frames replace `gptel-send` and `gptel-abort` with daemon commands. | The daemon commands send a selection or text before point; they do not implement the page's Org turn parser. The daemon's `sample` path can round-trip client tools; Scheme `gptel-request` does not expose that tool loop. |
+| `src/ai.ts` | Page-side and standalone editor implementation: registry, provider calls, fallback, presets, tools, abort, Markdown chat notes, one-shot insert, and rewrite. | The other implementations of `gptel-make-openai`, `gptel-make-anthropic`, and `gptel-backends` are **here**, not in `scm/ai.scm`. Browser key storage and artifact capabilities belong to this host; Markdown turn parsing, buffer markers, minibuffer approval, and tool rounds are mixed into this implementation. |
+| `server/models.mts`, `scm/gptel.scm`, `src/sync.ts` | A second registry and provider path: daemon config in `edit.json`, origin-bound `credential` handles, two provider formats via `pi-ai`, limits, and usage. Attached frames replace `gptel-send` and `gptel-abort` with daemon commands. | The daemon commands send the current note draft, selection, or text before point; they don't send other turns from the note. The daemon's `sample` path can round-trip client tools; Scheme `gptel-request` does not expose that tool loop. |
 | `src/complete.ts`, `src/pool.ts` | `completion-at-point` and the `corfu-*` popup: paths, buffer words, and Scheme names, with worker-backed word indexes. | Candidate lookup and popup control are internal. `Ed.hooks.beforeKey`, `postCommand`, and `renderOverlay` drive the popup. No model completion, ghost text, or partial accept. Keep ordinary completion independent. |
 | `server/agent.mts`, `scm/pi.scm`, `scm/pi-tools.scm` | The daemon already has an agent: `pi-agent-core` runs the loop, Scheme supplies tools and renders events, `:confirm` uses a mailbox, and messages are saved per session. | `pi--session-name` follows the buffer name. Tools such as `read_buffer` and `eval_scheme` overlap with `src/ai.ts`; approval and event shapes differ. `agent-sessions` is a separate hub transcript/steering surface, not the Agent Client Protocol. |
 
@@ -340,8 +340,8 @@ valid call/result pairs. When cancelled, dispatch refuses any remaining calls.
 Set `ai-chat-external-driver` to a configured `ai-agent-client`, then use
 `M-x ai-chat-use-external` and `M-x ai-chat-send` in the same chat view.
 `M-x ai-chat-use-local` switches back. Neither switch sends old history;
-`M-x ai-chat-export-to-agent` can send a separately reviewed export of original
-typed prompts. Peer permissions use `M-x ai-review-tool`. Peer operations are
+`M-x ai-chat-export-to-agent` can send a separately reviewed Markdown export of
+original typed prompts. Peer permissions use `M-x ai-review-tool`. Peer operations are
 never dispatched to Edwin's tools, files or terminal.
 
 ### g. An assistant with opt-in Brain memory
@@ -429,7 +429,7 @@ export includes only messages actually entered at an interactive chat prompt.
    artifact sampling tool bridge where the host owns rounds; don't advertise it
    as supporting a Scheme-driven tool loop unless it can expose single rounds.
 3. Add context, disclosure rules, and the append-only session, with an importer
-   for old Org chats and daemon pi logs. Keep their commands and original files.
+   for daemon pi logs. Keep pi's commands and original files.
    Ship a plain chat on the new path before moving tool-enabled presets.
 4. Ship the sole dispatcher, approval, and the Scheme loop; move local tools and
    compatible presets across together. Then add child sessions, versioned

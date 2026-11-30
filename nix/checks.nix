@@ -212,9 +212,9 @@ in
   ];
   edit-notes = suite "notes" [ "notes.test.mts" ];
 
-  # markdown-mode (E3, §10.1, R10.1-R10.5): the parity table's commands, faces, overlays, folding, the keyword
-  # table shared with Org, journal-today, and the incremental font-lock budget (a keystroke in 10,000 lines
-  # re-fontifies in 2 ms), in the headless runtime.
+  # markdown-mode: commands, faces, overlays, folding, task keywords, journal-today,
+  # and the incremental font-lock budget (a keystroke in 10,000 lines re-fontifies in 2 ms).
+  # This suite runs in the headless runtime.
   edwin-markdown = suite "markdown" [ "markdown.test.mts" ];
 
   # Programming modes in the headless runtime: define-language (scm/prog.scm), each declared file name selecting its
@@ -259,8 +259,7 @@ in
   # scheme-mode and emacs-lisp-mode indent (Scheme if, a body on the head line, vectors, use-package and the def*
   # forms), against Emacs's output in test/fixtures/indent, and gg=G on every scm/*.scm changing only the forms listed;
   # gc, gcc and M-; sharing one comment rule in each mode's syntax, any run of a repeated opener a comment; ys, ds,
-  # cs and Visual S: counts, . repeating ys, lines wrapped on lines of their own, the blanks inside, and f; Org M-RET
-  # leaving point on the new item and no blank line after the last headline, and the subtree commands' docstrings;
+  # cs and Visual S: counts, . repeating ys, lines wrapped on lines of their own, the blanks inside, and f;
   # % in other programming languages passing over the brackets in their strings and comments (Python's triple quotes,
   # TypeScript's template strings, Nix's '' strings, interpolations as code), within 2 ms on 10,000 lines.
   edwin-structural = suite "structural" [ "structural.test.mts" ];
@@ -290,7 +289,7 @@ in
   edwin-next-error = suite "next-error" [ "next-error.test.mts" ];
 
   # The display seam (DT0 of desktop Edwin): model frames laid out on a cell grid for a backend that is not a page,
-  # and the face and palette tables checked against index.html's, markdown-mode's and Org's stylesheets; one theme
+  # and the face and palette tables checked against index.html's and markdown-mode's stylesheets; one theme
   # setting (load-theme) reaching the terminal's, the window's and the page's frames; the jump pulse drawn as a
   # face in both kinds of model frame and cleared again.
   edwin-display = suite "display" [ "display.test.mts" "inline-images.test.mts" "window-layouts.test.mts" ];
@@ -448,7 +447,7 @@ in
   # an ERROR's pairs of brackets and of let/in and =/;; @indent.twice two levels in (Java's continuation
   # lines); @either keeping a @dedent line a level in and @align after a `:` (shell's comments before an elif, C++'s
   # constructor initializers); booted, RET (between { and its }), o (leaving its
-  # line alone), O, = and TAB by keys, and in python-mode RET, TAB TAB, o and =. Org's source blocks
+  # line alone), O, = and TAB by keys, and in python-mode RET, TAB TAB, o and =. Markdown fences
   # (Ed.syntax.blockClasses): a body in its language's faces over the block's background, a tree a block of its
   # body alone, a window begun or ended inside a block, the fallbacks (no tree-sitter, a failed query, a body past
   # 32 Ki characters) drawn as before, an edit crossing to the block's tree, at most 32 trees kept, and the 2 ms
@@ -468,7 +467,7 @@ in
 
   # Ed.openUrl (src/proc.ts): a URL or a file in the desktop's application, through the host, in a served frame
   # against a real edwind: what reaches the host, nothing while the image replays (R16.15), nothing from edwind's
-  # Node host, an Org https link. The opener's own checks and argv (native/src/open.rs) are cargo tests, which
+  # Node host, a Markdown HTTPS link. The opener's own checks and argv (native/src/open.rs) are cargo tests, which
   # `nix build .#edwin` runs.
   edwin-open = suite "open" [ "open.test.mts" ];
 
@@ -625,7 +624,7 @@ in
   edit-front = suite "front" [ "front.test.mts" ];
 
   # Source blocks in notes (hypernotes H1: scm/babel.scm, server/babel.mts): the reader and writer, then the
-  # engine against a real edwind and the fake hub, for markdown and Org.
+  # engine against a real edwind and the fake hub, for Markdown.
   edit-babel = suite "babel" [ "babel.test.mts" ];
 
   # The Scheme boundary (R16.15, R4.52) and the credential rules (R16.19, in models.test.mts).
