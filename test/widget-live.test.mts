@@ -48,6 +48,7 @@ test('a shared live block sees both widget edits and runs once; its button can r
 
   const begin = source.indexOf('```scheme') + 1;
   const stale = await sync.call({ cmd: '%babel-execute-widget-block', args: [begin, source.slice(begin - 1)], buf: id, ctx: { point: begin } });
-  assert.match(stale.error.report, /changed before it could run/);
+  assert.equal(stale.value, '#f');
+  assert.match(stale.msg, /changed before it could run/);
   assert.match(b.text, /```result \{of=gain\}\n\(2 0\)/);
 });

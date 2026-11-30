@@ -339,13 +339,13 @@ when it ran without a condition, #f when its result is a failure."
     (unless blk (user-error "No source block at point"))
     (babel-execute-block blk)))
 
-(define-command (%babel-execute-widget-block begin source)
-  "Run the block starting at BEGIN if its source still matches SOURCE."
+(define-command (%babel-execute-widget-block start source)
+  "Run the block starting at START if its source still matches SOURCE."
   (interactive) (:where 'server)
-  (let ((blk (find (lambda (b) (= begin (babel--get b 'begin))) (babel-blocks))))
-    (unless (and blk (string=? source (buffer-substring begin (babel--get blk 'end))))
-      (user-error "The widget's block changed before it could run"))
-    (babel-execute-block blk)))
+  (let ((blk (find (lambda (b) (= start (babel--get b 'begin))) (babel-blocks))))
+    (if (and blk (string=? source (buffer-substring start (babel--get blk 'end))))
+        (babel-execute-block blk)
+        (begin (message "The widget's block changed before it could run") #f))))
 
 (define-command (babel-execute-buffer)
   "Run every source block of the note in order from fresh note environments, storing each result; stop at
