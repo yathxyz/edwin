@@ -2,6 +2,7 @@ use super::{read, workdir, Pty};
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -680,6 +681,42 @@ fn ssh_palette_previews_a_recent_file_after_its_buffer_is_killed() {
     t.wait_for(from, b"Fresh recent visit from SSH");
     ex(&mut t, &format!("(string=? (buffer-file-name) {name:?})"), "#t");
     assert_eq!(f.calls("read some-user@fake ").len(), 2);
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
+fn ssh_project_finder_streams_and_handles_keys_before_inventory_finishes() {
+    let f = Fixture::new("ssh-project-finder-stalled");
+    let origin = f.name("fake", "anchor.txt");
+    let visible = f.file("stream-visible.txt");
+    fs::write(f.file("anchor.txt"), "Stalled project finder origin\n").unwrap();
+    fs::write(&visible, "Remote stream target\n").unwrap();
+    fs::write(f.0.join(".stall-project-files"), f.file("").to_str().unwrap()).unwrap();
+    fs::write(f.0.join(".frame-project-files"), visible.to_str().unwrap()).unwrap();
+    let mut t = f.start_palette(&origin, "");
+    t.ready().resize(120, 32);
+    t.wait_for(0, b"Stalled project finder origin");
+
+    let from = t.out.len();
+    t.keys(" pf");
+    let pid = palette_stall(&mut t, &f, "project-files");
+    t.wait_for(from, b"stream-visible.txt");
+    // Both observations start only after the child is in its gate and the
+    // editor has rendered the streamed result while the gate is still closed.
+    let key = Instant::now();
+    t.keys_until("%", b"%");
+    let key_delay = key.elapsed();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "inventory finished during ordinary input");
+    let quit = Instant::now();
+    t.keys_until("\x07", b"Quit");
+    let quit_delay = quit.elapsed();
+
+    wait_for_cancelled_ssh(&mut t, pid);
+    let reap_delay = quit.elapsed();
+    assert!(reap_delay <= Duration::from_secs(1), "SSH transport reap: {reap_delay:?}");
+    let budget = Duration::from_millis(100);
+    assert!(key_delay < budget && quit_delay < budget, "ordinary key: {key_delay:?}, C-g: {quit_delay:?}");
+    eprintln!("stalled SSH inventory: ordinary key {key_delay:?}, C-g {quit_delay:?}, transport reap {reap_delay:?}");
     assert_eq!(t.keys(":q!\r").exit(), 0);
 }
 

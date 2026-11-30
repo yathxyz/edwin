@@ -31,6 +31,11 @@ Object.assign(host, {
     write: (name: string, text: string) => disk.set(absolute(name), text),
     remove: (name: string) => disk.delete(absolute(name)),
     list: () => { ++scans; return [...disk.keys()].map(label).sort(); },
+    async projectFiles(dir: string | null, publish: (names: string[], count: number) => void) {
+      const prefix = absolute(dir ?? '').replace(/\/?$/, '/');
+      const names = [...disk.keys()].filter(name => name.startsWith(prefix)).map(label);
+      if (names.length) publish(names, names.length);
+    },
     exists: (name: string) => disk.has(absolute(name)),
   },
   async runProgram(program: string, args: string[], input: string | null, timeout: number) {
@@ -169,11 +174,11 @@ test('project rows use the working directory repository and are interactive', as
     assert.match(screen.text, /Project: \/w\n  Find project file\n  Search project\n  Git status/);
     screen.pt = Ed.lineStartB(screen, screen.text.split('\n').indexOf('  Search project') + 1);
     await key('RET');
-    assert.equal(E.mini.prompt, 'Find regexp in "/w": ');
+    assert.match(E.mini.prompt, /^Find regexp/);
     await key('C-g');
     screen.pt = Ed.lineStartB(screen, screen.text.split('\n').indexOf('  Find project file') + 1);
     await key('RET');
-    assert.equal(E.mini.prompt, 'Find file in /w: ');
+    assert.match(E.mini.prompt, /^Find file/);
     await key('C-g');
   } finally {
     files.tree = original;

@@ -1,14 +1,20 @@
 /* One invocation per operation. Requests are JSON in one shell-quoted argv word; file bodies
    are raw bytes, separate from the ASCII JSON response header. No remote installation. */
 const edwinRemoteHelper = String.raw`
-import codecs, ctypes, errno, fcntl, json, os, re, secrets, select, shutil, signal, stat, sys, time
-from contextlib import contextmanager
+import codecs, ctypes, errno, fcntl, json, os, re, secrets, select, shutil, signal, stat, subprocess, sys, time
+from contextlib import closing, contextmanager
 
 DIR = os.O_RDONLY | os.O_DIRECTORY
 REG = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
 PREVIEW_BYTES = 64 * 1024
 PROJECT_LIMIT = 5000
 PROJECT_WORK = 50000
+PROJECT_DIRS = 5000
+PROJECT_DEPTH = 64
+SEARCH_BATCH = 64
+SEARCH_FRAME = 16 << 10
+SEARCH_WIRE = 8 << 20
+PROJECT_SKIP = {'node_modules', 'target', 'result', '__pycache__', 'dist', 'build', 'vendor'}
 GREP_FILE_BYTES = 64 << 20  # SSH read transport ceiling; leave larger files unsearched.
 WRITE_WAIT_SECONDS = 30
 
@@ -416,8 +422,8 @@ def search_text(data):
         text = text.replace('\r\n', '\n')
     return text
 
-def grep_file(full, rx):
-    with locate(full) as entry, entry.regular(buffering=0) as f:
+def grep_file(fd, name, full, rx):
+    with Entry(fd, name).regular(buffering=0) as f:
         size = os.fstat(f.fileno()).st_size
         if size > GREP_FILE_BYTES:
             return
@@ -440,75 +446,187 @@ def grep_file(full, rx):
             yield dict(name=full, line=line, col=col, text=excerpt[:200])
         start, line = end + 1, line + 1
 
-def grep(path, pattern):
+@contextmanager
+def ignore_rules(path):
+    """Ask Git its real ignore rules, including negation, nested and local excludes.
+
+    On hosts without Git, or outside a worktree, enumerate without Git exclusions.
+    Exchange one bounded record at a time; no directory-sized path list or child output.
+    """
+    try:
+        git = subprocess.Popen(
+            ('git', '-c', 'core.fsmonitor=false', 'check-ignore', '-vnz', '--stdin'), cwd=path,
+            env=dict(os.environ, GIT_FLUSH='1'),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, bufsize=0,
+        )
+    except OSError:
+        yield lambda _name: False
+        return
+
+    available = True
+
+    def ignored(name):
+        nonlocal available
+        if not available:
+            return False
+        # A leading ./ keeps a filename beginning with ':' from being pathspec magic.
+        raw = os.fsencode('./' + name)
+        try:
+            git.stdin.write(raw + b'\0')
+            git.stdin.flush()
+            record = bytearray()
+            while record.count(0) < 4 and len(record) < SEARCH_FRAME:
+                data = os.read(git.stdout.fileno(), min(4096, SEARCH_FRAME - len(record)))
+                if not data:
+                    break
+                record.extend(data)
+            fields = record.split(b'\0')
+            if len(fields) == 5 and not fields[4] and fields[3] == raw:
+                return bool(fields[2]) and not fields[2].startswith(b'!')
+        except OSError:
+            pass
+        available = False
+        return False
+
+    try:
+        yield ignored
+    finally:
+        try:
+            git.kill()
+        finally:
+            git.wait()
+            git.stdin.close()
+            git.stdout.close()
+
+def project_entries(path, status):
+    real = os.path.realpath(path)
+    if real == os.path.dirname(real) or real == os.path.realpath(os.path.expanduser('~')):
+        return
+    dirs_left, entries_left, exhausted = PROJECT_DIRS - 1, PROJECT_WORK, False
+
+    def walk(fd, relative, depth, ignored):
+        nonlocal dirs_left, entries_left, exhausted
+        with os.scandir(fd) as listing:
+            for entry in listing:
+                if not entries_left:
+                    status['truncated'] = True
+                    exhausted = True
+                    return
+                entries_left -= 1
+                name = entry.name
+                if name.startswith('.'):
+                    continue
+                rel = os.path.join(relative, name)
+                directory = False
+                try:
+                    directory = entry.is_dir(follow_symlinks=False)
+                    if directory:
+                        if name in PROJECT_SKIP or ignored(rel + '/'):
+                            continue
+                        if not dirs_left or depth >= PROJECT_DEPTH:
+                            status['truncated'] = True
+                            continue
+                        dirs_left -= 1
+                        child = os.open(name, DIR | os.O_NOFOLLOW, dir_fd=fd)
+                        try:
+                            yield from walk(child, rel, depth + 1, ignored)
+                        finally:
+                            os.close(child)
+                        if exhausted:
+                            return
+                    elif entry.is_file(follow_symlinks=False) and not ignored(rel):
+                        yield fd, name, os.path.join(path, rel)
+                except OSError:
+                    if directory:
+                        status['skippedDirs'] += 1
+
+    fd = os.open(path, DIR)
+    try:
+        with ignore_rules(path) as ignored:
+            yield from walk(fd, '', 0, ignored)
+    finally:
+        os.close(fd)
+
+class SearchFrames:
+    def __init__(self):
+        self.status = dict(truncated=False, skippedNames=0, skippedDirs=0)
+        self.prefix = json.dumps([request_id, op])[:-1] + ',['
+        self.batch = []
+        self.size = len(self.prefix) + 3  # closing brackets and newline
+        self.wire = 0
+        self.count = 0
+        self.sent_at = None
+
+    def flush(self):
+        if self.batch:
+            sys.stdout.write(self.prefix + ','.join(self.batch) + ']]\n')
+            sys.stdout.flush()
+            self.wire += self.size
+            self.batch.clear()
+            self.size = len(self.prefix) + 3
+            self.sent_at = time.monotonic()
+
+    def add(self, value):
+        if self.count == PROJECT_LIMIT:
+            self.status['truncated'] = True
+            return False
+        encoded = json.dumps(value, separators=(',', ':'))
+        if len(encoded) + len(self.prefix) + 3 > SEARCH_FRAME:
+            self.status['truncated'] = True
+            return True
+        if self.size + len(encoded) + 1 > SEARCH_FRAME:
+            self.flush()
+        cost = len(encoded) + bool(self.batch)
+        if self.wire + self.size + cost > SEARCH_WIRE:
+            self.status['truncated'] = True
+            return False
+        self.batch.append(encoded)
+        self.size += cost
+        self.count += 1
+        if (len(self.batch) == SEARCH_BATCH or self.sent_at is None
+                or time.monotonic() - self.sent_at >= 0.02):
+            self.flush()
+        return True
+
+    def finish(self):
+        self.flush()
+        reply(self.status)
+
+def grep(path, pattern, status):
     try:
         rx = re.compile(pattern, re.I if pattern == pattern.lower() else 0)
     except re.error:
         rx = re.compile(re.escape(pattern), re.I if pattern == pattern.lower() else 0)
-    rows = []
-    for root, dirs, names in os.walk(path):
-        dirs[:] = sorted(d for d in dirs if not d.startswith('.'))
-        for name in sorted(names):
-            if name.startswith('.'):
-                continue
-            full = os.path.join(root, name)
+    with closing(project_entries(path, status)) as entries:
+        for fd, name, full in entries:
             try:
-                for hit in grep_file(full, rx):
-                    rows.append(hit)
-                    if len(rows) == 5000:
-                        return rows
+                yield from grep_file(fd, name, full, rx)
             except (OSError, ValueError):
                 continue
-    return rows
 
-def project_files(path):
-    rows = []
-    dirs_left, entries_left = PROJECT_LIMIT - 1, PROJECT_WORK
-    # Reserve space for the reply envelope; the transport caps output at 64 MiB.
-    wire_left = (64 << 20) - 256
-
-    def walk(fd, root, depth):
-        nonlocal dirs_left, entries_left, wire_left
-        with os.scandir(fd) as listing:
-            while entries_left and len(rows) < PROJECT_LIMIT:
-                e = next(listing, None)
-                if e is None:
+def write_search(path, pattern=None):
+    frames = SearchFrames()
+    if pattern is None:
+        with closing(project_entries(path, frames.status)) as entries:
+            for _, _, full in entries:
+                if not frames.add(full):
                     break
-                entries_left -= 1
-                name = e.name
-                if name.startswith('.'):
-                    continue
-                try:
-                    if e.is_dir(follow_symlinks=False):
-                        # Keep the number of open directory descriptors bounded too.
-                        if dirs_left and depth < 64:
-                            dirs_left -= 1
-                            child = os.open(name, DIR | os.O_NOFOLLOW, dir_fd=fd)
-                            try:
-                                walk(child, os.path.join(root, name), depth + 1)
-                            finally:
-                                os.close(child)
-                    elif e.is_file(follow_symlinks=False):
-                        full = os.path.join(root, name)
-                        cost = 6 * len(os.fsencode(full)) + 4  # worst-case ASCII JSON escaping
-                        if cost <= wire_left:
-                            wire_left -= cost
-                            rows.append(full)
-                except OSError:
-                    continue  # ignore inaccessible or concurrently removed children
-
-    fd = os.open(path, DIR)
-    try:
-        walk(fd, path, 0)
-    finally:
-        os.close(fd)
-    return sorted(rows)
+    else:
+        # Preserve grep's canonical spelling and pathname resolution, inside the worker.
+        os.chdir(path)
+        with closing(grep(os.getcwd(), pattern, frames.status)) as rows:
+            for hit in rows:
+                if not frames.add(hit):
+                    break
+    frames.finish()
 
 def supervise_search(fn, seconds=30):
     # The client intentionally leaves stdin open. EOF means that its channel went away.
     # The supervisor can kill a child stuck in regex evaluation or filesystem traversal.
     pid = os.fork()
     if pid == 0:
+        os.setpgid(0, 0)
         try:
             fn()
             sys.stdout.flush()
@@ -521,6 +639,10 @@ def supervise_search(fn, seconds=30):
     end = time.monotonic() + seconds
     reaped = False
     try:
+        try:
+            os.setpgid(pid, pid)
+        except ProcessLookupError:
+            pass
         while True:
             done, status = os.waitpid(pid, os.WNOHANG)
             if done:
@@ -536,9 +658,12 @@ def supervise_search(fn, seconds=30):
     finally:
         if not reaped:
             try:
-                os.kill(pid, signal.SIGKILL)
+                os.killpg(pid, signal.SIGKILL)
             except ProcessLookupError:
-                pass
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             os.waitpid(pid, 0)
 
 def interrupted(_signum, _frame):
@@ -683,10 +808,9 @@ def main():
             os.fsync(target.fd)
         reply(dst)
     elif op == 'grep':
-        os.chdir(path)
-        supervise_search(lambda: reply(grep(os.getcwd(), args[0])))
+        supervise_search(lambda: write_search(path, args[0]))
     elif op == 'project-files':
-        supervise_search(lambda: reply(project_files(path)))
+        supervise_search(lambda: write_search(path))
     else:
         raise ValueError('Unknown remote file operation')
 

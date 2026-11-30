@@ -49,6 +49,30 @@ test('the standalone start screen uses Emacs keys and opens the file picker with
   assert.match(prompt, /Find file/);
 });
 
+test('the browser project picker streams saved files to the rendered minibuffer', async t => {
+  const result = await inStandalonePage(t, `
+    const key = (key, ctrlKey = false) => doc.activeElement.dispatchEvent(new win.KeyboardEvent(
+      'keydown', { key, ctrlKey, bubbles: true, cancelable: true }));
+    for (const k of [' ', 'p', 'f']) key(k);
+    await Ed.whenIdle();
+    for (const k of 'feature') key(k);
+    await Ed.whenIdle();
+    Ed.render();
+    const mini = Ed.miniView();
+    const excerpt = doc.querySelector('#windows').innerText;
+    key('g', true);
+    await Ed.whenIdle();
+    return JSON.stringify([mini.items.map(row => row.label), excerpt, Ed.E.mini === null]);
+  `, false, {
+    'lmacs:file:src/feature.txt': 'PROJECT PREVIEW',
+    'lmacs:file:node_modules/feature.txt': 'DEPENDENCY PREVIEW',
+  });
+  const [names, excerpt, cancelled] = JSON.parse(result);
+  assert.deepEqual(names, ['src/feature.txt']);
+  assert.match(excerpt, /PROJECT PREVIEW/);
+  assert.equal(cancelled, true);
+});
+
 test('side-by-side diff paints filler, word changes, and matching DOM rows', async t => {
   const result = await inStandalonePage(t, `
     const left = Ed.getBufferCreate('left.txt'), right = Ed.getBufferCreate('right.txt');

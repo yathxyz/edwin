@@ -921,9 +921,9 @@ function visit(name: string, display = true, background = false) {
   /* In served mode files are edwind's buffers: the protocol client opens the replica (sync.ts). */
   return Ed.hooks.visit ? Ed.hooks.visit(name, display, background) : visitLocal(name, display, undefined, background);
 }
-function findLocalFile(name: string) {
+function findLocalFile(name: string, listed = false) {
   const file = fileOf(name);
-  return E.buffers.find(b => !b.shared && b.file === file) || sameFile(file);
+  return E.buffers.find(b => !b.shared && b.file === file) || (listed ? null : sameFile(file));
 }
 const visits = new WeakMap<EdWindow, object>();
 Ed.beginFileVisit = (display, background) => {
@@ -938,8 +938,8 @@ Ed.beginFileVisit = (display, background) => {
 };
 /* READ is supplied by layout restore: use the bounded host reader and never create missing files. */
 function visitLocal(name: string, display: boolean, read: (file: string) => EdDecodedFile | string | null): EdBuffer | null;
-function visitLocal(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding): EdBuffer | Promise<EdBuffer> | null;
-function visitLocal(name: string, display: boolean, read?: (file: string) => EdDecodedFile | string | null, background = false, coding?: EdFileCoding) {
+function visitLocal(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | Promise<EdBuffer> | null;
+function visitLocal(name: string, display: boolean, read?: (file: string) => EdDecodedFile | string | null, background = false, coding?: EdFileCoding, listed = false) {
   const file = fileOf(name), destination = Ed.beginFileVisit(display, background), { origin } = destination;
   function useExisting(b: EdBuffer, show: boolean) {
     if (show) {
@@ -971,7 +971,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     runFileVisitHooks(b);
     return b;
   }
-  const existing = findLocalFile(file);
+  const existing = findLocalFile(file, listed);
   if (existing) return useExisting(existing, display);
   const cannotRead = (e: unknown): never => signal('file-error', `Cannot read ${name}: ${e instanceof Error ? e.message : e}`);
   const files = host.files;
@@ -985,7 +985,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     const openedFile = (display && !background ? Ed.jobs.wait(job) : job.promise).then(() => {
       const show = destination.current();
       // Another visit can have opened this file while the worker was busy. Use its live buffer.
-      const opened = findLocalFile(file);
+      const opened = findLocalFile(file, listed);
       const stamp = !opened && looksAt(file) ? (snapshot === null ? null : snapshot.diskStamp) : undefined;
       const b = opened ? useExisting(opened, show) : install(snapshot, show, stamp);
       if (show && background && b !== origin) {
@@ -1416,9 +1416,11 @@ CMD('consult-imenu', async () => {
   return [items[names.indexOf(v)].pos + 1];
 }, 'position', 'Jump to a definition or heading in this buffer, with live preview (SPC s i).', ([p]) => { const b = cur(); EvilCore.pushJump(b, b.pt); b.pt = (p as number) - 1; E.recenter = 'top'; return false; });
 CMD('consult-recent-file', async () => {
-  const files = Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list();
-  return [await Ed.readMini('Recent file: ', '', () => files, { kind: 'file', require: true, annotate: Ed.annotateFile, label: Stack.displayPath, keepOrder: true })];
-}, 'file', 'Visit a saved file, with fuzzy matching and recentf order among ties (SPC f r).', ([f]) => Ed.visitInBackground(f as string));
+  const files = Ed.hooks.recentVisits?.(false) ?? [];
+  return [await Ed.readMini('Recent file: ', '', () => files, {
+    kind: 'file', require: true, label: Stack.displayPath, keepOrder: true, incrementalRank: true,
+  })];
+}, 'file', 'Visit a recently opened file (SPC f r).', ([f]) => Ed.visitInBackground(f as string));
 CMD('kill-current-buffer', '', '', 'Kill the current buffer without asking (SPC b k).', () => L.call('kill-buffer', [cur()]));
 
 /* ---------- Scheme-style names for the Emacs predicates ---------- */

@@ -1173,6 +1173,8 @@ interface EdMiniOpts {
   def?: string;
   keepOrder?: boolean;
   listOrder?: boolean;
+  /* Keep large rankings interruptible on hosts without a matching worker. */
+  incrementalRank?: boolean;
   query?: (input: string) => string;
   group?: (cand: string) => number;
   match?: (cand: string) => string;
@@ -1187,6 +1189,7 @@ interface EdMiniOpts {
 type EdMiniAction = 'accept' | 'literal' | 'insert' | 'complete';
 interface EdMini {
   prompt: string;
+  status?: string;
   completer: EdCompleter | null;
   opts: EdMiniOpts;
   histIdx: number;
@@ -1485,7 +1488,7 @@ interface EdHooks {
   servedPath?: ((path: string) => boolean) | null;
   /* the files offered by find-file, and the file visits (stack.ts) */
   recentFiles?: (() => string[]) | null;
-  recentVisits?: (() => string[]) | null;
+  recentVisits?: ((verify?: boolean) => string[]) | null;
   visited?: ((b: EdBuffer, name: string, fresh: boolean) => void) | null;
   wrote?: ((b: EdBuffer, name: string) => void) | null;
   /* files made (1), changed (2) or deleted (3), by absolute path, as Ed.Store's writes, global-auto-revert-mode's
@@ -1601,6 +1604,7 @@ interface EdApi {
     set(n: string, v: string, format?: EdFileFormat): boolean;
     del(n: string): void;
     list(): string[];
+    savedName(key: string): string | null;
   };
   /* buffers */
   Buffer: EdBufferConstructor;
@@ -1803,7 +1807,7 @@ interface EdApi {
   setLeaderKey(name: string): string;
   fileLabel(name: string): string;
   visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
-  openLocalFile(name: string, display: boolean): EdBuffer | null | Promise<EdBuffer | null>;
+  openLocalFile(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | null | Promise<EdBuffer | null>;
   /* Open without holding the interactive command loop. */
   visitInBackground(name: string): EdBuffer | null | Promise<EdBuffer | null | false>;
   beginFileVisit(display: boolean, background: boolean): { origin: EdBuffer | undefined; current(): boolean };
@@ -1980,7 +1984,7 @@ interface EdSyncApi {
   visit(id: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | false>;
   close(id: string): unknown;
   shutdown(): void;
-  call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown; frame?: EdFrame }): Promise<EdServerReply>;
+  call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown; frame?: EdFrame | null }): Promise<EdServerReply>;
   waitForQueuedEdits(b: EdBuffer): boolean | Promise<boolean | 'timeout'>;
   /* FN is called on EV: 'state' with the new state, 'welcome' on receipt, 'tasks' when a task changed in brain. The result removes it. */
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;
@@ -2007,6 +2011,7 @@ interface EdHostStorage {
   set(k: string, v: unknown): boolean;
   remove(k: string): void;
   keys(): string[];
+  iterKeys?(): Iterable<string>;
   update?(k: string, update: (value: string | null) => string): void | Promise<void>;
   /* native: write the storage file now, open it (init) */
   flush?(): void;
@@ -2030,6 +2035,9 @@ interface EdFileEntry { kind: 'dir' | 'file' | 'link' | 'other'; size: number; m
 interface EdRemoteEntry extends EdFileEntry { name: string }
 interface EdDiredDeletion { deleted: boolean; identity: string }
 interface EdRemoteHit { name: string; line: number; col: number; text: string }
+type EdProjectInventory = { truncated?: boolean; skippedNames?: number; skippedDirs?: number };
+type EdProjectScope = { kind: 'local' | 'served' | 'saved' | 'ssh'; root: string | null; discover?: boolean };
+type EdProjectPublish = (names: string[], count: number) => void;
 interface EdRemoteFiles {
   isPath(path: string | null): path is `/ssh:${string}`;
   parent(path: string): string;
@@ -2043,7 +2051,7 @@ interface EdRemoteFiles {
   insertFile(b: EdBuffer, path: string): Promise<number>;
   writeRegion(path: string, b: EdBuffer, from: number, to: number): Promise<boolean>;
   list(dir: string | null, background?: boolean, register?: (cancel: () => void) => void): Promise<{ dir: string; home: string; entries: EdRemoteEntry[]; truncated: boolean; identity: string }>;
-  projectFiles(dir: string, register?: (cancel: () => void) => void): Promise<string[]>;
+  projectFiles(dir: string, publish: EdProjectPublish, register: EdRegisterCancel): Promise<EdProjectInventory>;
   preview(path: string, register?: (cancel: () => void) => void): Promise<string | null>;
   resolve(path: string): Promise<{ dir: boolean; name: string }>;
   remove(path: string, recursive: boolean): Promise<boolean>;
@@ -2134,7 +2142,7 @@ interface EdHostFiles {
   pathFromBytes?(bytes: Uint8Array): string | null;
   remove(name: string): void;
   list(): string[];
-  projectFiles?(root: string | null, publish: (names: string[], count: number) => void, register: EdRegisterCancel): Promise<void>;
+  projectFiles?(root: string | null, publish: EdProjectPublish, register: EdRegisterCancel, discover?: boolean): Promise<EdProjectInventory | void>;
   resolve(name: string): string;
   label(path: string): string;
   truename(name: string): string;
@@ -2917,7 +2925,7 @@ interface EdNatives extends EdNativeFileDecoder {
   readRegularFileBytes(path: string, maxBytes: number): Uint8Array | null;
   previewFile(path: string, receive: (bytes: Uint8Array | null) => void): number;
   visitFile(path: string, receive: (bytes: Uint8Array | null, revision: string | null, error: string | null, stamp?: string) => void): number;
-  inventoryFiles(path: string, skipBuild: boolean, receive: (names: string[] | null, count: number | null) => void): number;
+  inventoryFiles(path: string, home: string, discover: boolean, receive: (names: string[] | null, count: number | null, status?: EdProjectInventory | null, error?: string | null) => void): number;
   cancelFileIo(id: number): void;
   encodeUtf8(text: string): Uint8Array;
   withStorageLock(path: string, update: () => void): void;
@@ -3063,7 +3071,7 @@ interface EdNativeHostModule {
   createHost(opts?: { storage?: EdHostStorage; dark?: boolean }): EdHost;
   runSsh(dest: string, port: string, command: string, input: number | null, generation: number,
     onOutput: (stdout: string) => void, register: (cancel: () => void, authorizeCommit?: () => void) => void,
-    keepInput: boolean, rawStdout?: boolean, stagedWrite?: boolean): Promise<EdProgramResult>;
+    keepInput: boolean, rawStdout?: boolean, stagedWrite?: boolean, streamStdout?: boolean): Promise<EdProgramResult>;
   resolve(name: string): string;
   truename(name: string): string;
   label(p: string): string;
@@ -3184,7 +3192,11 @@ declare var EdPoolWorker: object;   // server/worker.mts consumes it across the 
 /* complete.ts, stack.ts */
 declare var Complete: CompleteApi;
 declare var Yas: YasApi;
-declare var Stack: EdModuleExports & { projectDirectory(b: EdBuffer): string | null; projectFiles(dir: string | null): string[]; displayPath(path: string): string };
+declare var Stack: EdModuleExports & {
+  projectScope(b: EdBuffer): EdProjectScope;
+  projectFiles(scope: EdProjectScope, ctx: EdJobContext, publish: EdProjectPublish): Promise<EdProjectInventory>;
+  displayPath(path: string): string;
+};
 /* ai.ts, markdown.ts, brain.ts */
 declare var EdAI: EdModuleExports;
 declare var Notes: NotesApi;

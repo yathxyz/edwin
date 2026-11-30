@@ -43,6 +43,9 @@ def publish_pid(marker):
 if op in ('project-files', 'preview'):
     stall = root / f'.stall-{op}'
     if stall.exists() and Path(stall.read_text()) == Path(path):
+        frame = root / f'.frame-{op}'
+        if frame.exists():
+            print(json.dumps([request, op, [frame.read_text()]]), flush=True)
         publish_pid(f'.{op}-pid')
         deadline = time.monotonic() + 60
         while stall.exists() and time.monotonic() < deadline:

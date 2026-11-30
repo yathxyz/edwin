@@ -12,6 +12,7 @@ const { Ed, E, L, host, keys, type, eval: scheme } = await startEdwin({ workers:
 const { Rope } = globalThis as typeof globalThis & { Rope: new (text: string) => { toString(): string } };
 type GrepSnapshot = { rope: InstanceType<typeof Rope>; format: EdFileFormat; revision: string };
 type RegisterCancel = (cancel: () => void) => void;
+type ProjectPublish = (names: string[], count: number) => void;
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 const candidates = () => Ed.miniCandidates() as string[];
 afterEach(async () => { if (E.mini) await keys('C-g'); });
@@ -300,7 +301,7 @@ test('palette preview stays out of split tabs, saved layouts and reopened tabs',
 
 test('a configured native project can be outside the host working directory', async () => {
   const before = Ed.host.files;
-  const table = new Map([['/cwd', ['outside.txt']], ['/work/proj', ['sub']], ['/work/proj/sub', ['body.txt']]]);
+  const table = new Map([['/work/proj', ['/work/proj/sub/body.txt']]]);
   const resolve = (p: string) => posix.resolve('/cwd', p);
   const path = '/work/proj/sub/body.txt';
   Ed.host.files = {
@@ -308,9 +309,8 @@ test('a configured native project can be outside the host working directory', as
     label: (p: string) => p.startsWith('/cwd/') ? p.slice(5) : p,
     list: () => ['outside.txt'], read: (p: string) => resolve(p) === path ? 'native contents' : null,
     preview: async (p: string) => resolve(p) === path ? 'native contents' : null,
-    tree: {
-      names: (p: string) => [...(table.get(p) ?? [])],
-      entry: (p: string) => table.has(p) ? { kind: 'dir' } : p === path ? { kind: 'file' } : null,
+    async projectFiles(dir: string, publish: ProjectPublish) {
+      for (const name of table.get(dir) ?? []) publish([name], 1);
     },
   };
   scheme('(set! project-root "/work/proj")');
@@ -409,9 +409,9 @@ test('an attached browser lists daemon project files and previews them without v
     Ed.sync = {
       started: true,
       async call({ cmd, args: [arg] }: { cmd: string; args: [{ dir?: string; path?: string }] }) {
-        if (cmd === 'fs-list') {
+        if (cmd === 'fs-project-files') {
           assert.equal(arg.dir, 'remote');
-          return { value: { entries: [{ kind: 'file', name: 'quick-start.txt' }] } };
+          return { value: { names: ['remote/quick-start.txt'] } };
         }
         assert.equal(cmd, 'fs-preview');
         assert.equal(arg.path, 'remote/quick-start.txt');
@@ -433,6 +433,37 @@ test('an attached browser lists daemon project files and previews them without v
       assert.equal(E.win, main);
     });
   } finally { Ed.sync = sync; L.set('project-root', root); Ed.visit = visit; }
+});
+
+test('attached project picker releases a paged inventory while the next page is stalled', async () => {
+  const main = show('shared-project-origin', 'unchanged'), before = Ed.sync;
+  const page = Promise.withResolvers<{ value: { names: string[]; cursor: string } }>(),
+    reading = Promise.withResolvers<void>();
+  const cancelled: string[] = [];
+  Ed.sync = {
+    started: true,
+    async call({ cmd, args: [arg] }: { cmd: string; args: [{ cursor?: string }] }) {
+      if (cmd === 'fs-project-files-cancel') { cancelled.push(arg.cursor!); return {}; }
+      if (cmd === 'fs-preview') return {};
+      assert.equal(cmd, 'fs-project-files');
+      if (!arg.cursor) return { value: { cursor: 'inventory', names: ['alpha.txt'] } };
+      reading.resolve();
+      return page.promise;
+    },
+  };
+  try {
+    await keys('SPC p f');
+    await reading.promise;
+    await type('alp');
+    assert.deepEqual(candidates(), ['alpha.txt']);
+    await keys('C-g');
+    assert.deepEqual(cancelled, ['inventory']);
+    assert.equal(E.current, main);
+    page.resolve({ value: { cursor: 'inventory', names: ['late.txt'] } });
+    await flush();
+    assert.equal(E.mini, null);
+    assert.deepEqual(cancelled, ['inventory']);
+  } finally { Ed.sync = before; }
 });
 
 test('a worker-ranked Brain refresh keeps the highlighted command on RET', { timeout: 5000 }, async () => {
@@ -483,7 +514,12 @@ test('SSH candidates keep their paths, bypass local files, and drop a superseded
     list: () => { localCalls.push('inventory'); return []; } };
   Ed.hooks.remoteFiles = {
     isPath: (name: string | null) => name?.startsWith('/ssh:') ?? false,
-    projectFiles: (name: string) => { listed.push(name); return listing.promise; },
+    async projectFiles(name: string, publish: ProjectPublish) {
+      listed.push(name);
+      const batch = await listing.promise;
+      publish(batch, batch.length);
+      return {};
+    },
     preview: (name: string, register: (cancel: () => void) => void) => {
       register(() => cancelled.push(name));
       return name === recent ? late.promise : Promise.resolve('a bounded SSH excerpt');

@@ -48,6 +48,7 @@ function embedHost(box: HTMLElement): EdHost {
       get: key => storage.get(key) ?? null,
       set(key, value) { storage.set(key, String(value)); return true; },
       remove(key) { storage.delete(key); }, keys: () => [...storage.keys()],
+      iterKeys: () => storage.keys(),
     },
     config: name => Object.hasOwn(embedSources, name) ? embedSources[name] : null,
     userConfig: () => null, readFile: () => null,

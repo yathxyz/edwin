@@ -18,6 +18,7 @@ mod remote_ssh;
 
 const SSH_OUTPUT_LIMIT: usize = 64 << 20;
 const SSH_POLL_LIMIT: usize = 64 << 10;
+const SSH_CLOSE_GRACE: Duration = Duration::from_millis(25);
 const SSH_ACK_WAIT: Duration = Duration::from_secs(20);
 const OUTPUT_LIMIT: usize = 4 << 20; // raw bytes per stream, retained from the beginning
 const CHUNK: usize = 8192;
@@ -383,7 +384,22 @@ fn run_command(
     let status = match outcome {
         Ok(status) => Status::Exited(status.code()),
         Err(status) => {
-            platform::terminate(&mut child, &group);
+            // Give a supervised remote search a chance to see channel EOF before
+            // force-killing the transport. This wait is on the program worker only.
+            let closed = if matches!(stdin, Stdin::KeepOpen) {
+                let until = Instant::now() + SSH_CLOSE_GRACE;
+                loop {
+                    if matches!(child.try_wait(), Ok(Some(_))) { break true; }
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() { break false; }
+                    thread::sleep(left.min(Duration::from_millis(5)));
+                }
+            } else {
+                false
+            };
+            if !closed {
+                platform::terminate(&mut child, &group);
+            }
             match child.wait() {
                 Ok(_) => status,
                 Err(err) => Status::Error(err),

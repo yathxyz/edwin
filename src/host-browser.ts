@@ -33,11 +33,17 @@ const storage: EdHostStorage = {
   },
   set(k, v) { v = String(v); volatile.delete(k); mem.set(k, v as string); try { localStorage.setItem(k, v as string); return true; } catch (e) { return false; } },
   remove(k) { volatile.delete(k); mem.delete(k); try { localStorage.removeItem(k); } catch (e) { /* in memory only */ } },
-  keys() {
-    const s = new Set(mem.keys());
-    for (const k of volatile.keys()) s.add(k);
-    try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k !== null) s.add(k); } } catch (e) { /* in memory only */ }
-    return [...s];
+  keys() { return [...new Set(this.iterKeys!())]; },
+  *iterKeys() {
+    yield* mem.keys();
+    yield* volatile.keys();
+    try {
+      const end = localStorage.length;
+      for (let i = 0; i < end; i++) {
+        const k = localStorage.key(i);
+        if (k !== null) yield k;
+      }
+    } catch { /* in memory only */ }
   },
   async update(k, update) {
     let db: IDBDatabase;

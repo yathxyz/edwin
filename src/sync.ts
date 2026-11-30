@@ -1942,7 +1942,7 @@ for (const part of ['all', 'line', 'word'] as const)
 /* ---------- served-mode boot (R4.11, R4.12, R9.1) ---------- */
 function memoryStorage(): EdHostStorage {
   const map = new Map<string, string>();
-  return { get: k => (map.has(k) ? map.get(k)! : null), set: (k, v) => { map.set(k, String(v)); return true; }, remove: k => { map.delete(k); }, keys: () => [...map.keys()] };
+  return { get: k => (map.has(k) ? map.get(k)! : null), set: (k, v) => { map.set(k, String(v)); return true; }, remove: k => { map.delete(k); }, keys: () => [...map.keys()], iterKeys: () => map.keys() };
 }
 /* A server-only stub must be callable (and signal with its hint) without fetching help. */
 const SERVER_DOC_SUFFIX = '(runs in edwind only)';

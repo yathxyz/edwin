@@ -23,7 +23,7 @@ const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 
 
 /* The host's shape, as src/core.d.ts has it (EdHost and its parts) for the Node host; core.d.ts is not part of
    this program, so the names here are this file's own. */
-interface NodeHostStorage { get(k: string): string | null; set(k: string, v: unknown): boolean; remove(k: string): void; keys(): string[]; flush?(): void }
+interface NodeHostStorage { get(k: string): string | null; set(k: string, v: unknown): boolean; remove(k: string): void; keys(): string[]; iterKeys?(): Iterable<string>; flush?(): void }
 interface NodeHostPage {
   getAttr(name: string): unknown; setAttr(name: string, v: unknown): void; getVar(name: string): string; setVar(name: string, v: unknown): void;
   prefersDark(): boolean; addStyle(id: string, css: string): void; onResize(f: () => void): void; onMedia(query: string, f: () => void): void; onFontsLoaded(f: () => void): void;
@@ -52,6 +52,7 @@ function memoryStorage(map = new Map<string, string>()): NodeHostStorage {
     set: (k, v) => { map.set(k, String(v)); return true; },
     remove: k => { map.delete(k); },
     keys: () => [...map.keys()],
+    iterKeys: () => map.keys(),
   };
 }
 const readText = (p: string) => { try { return fs.readFileSync(p, 'utf8'); } catch (e) { return null; } };

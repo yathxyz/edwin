@@ -61,6 +61,7 @@ const Store = {
     if (told && had) told([{ path: host.files.resolve(n), type: 3 }]);
   },
   list() { return host.files ? host.files.list() : host.storage.keys().filter(k => k.startsWith(PFX)).map(k => k.slice(PFX.length)).sort(); },
+  savedName(key: string) { return key.startsWith(PFX) ? key.slice(PFX.length) : null; },
 };
 
 /* ---------- buffers ---------- */
@@ -2437,7 +2438,7 @@ function miniCandidates(): string[] {
     miniSelect(m, out);
     return out;
   };
-  if (sourceOrder && !query.trim() && !usage && m.opts.def === undefined && !m.opts.group) return install(all);
+  if (sourceOrder && !query.trim() && (m.opts.incrementalRank || !usage) && m.opts.def === undefined && !m.opts.group) return install(all);
   if (m.rankKeys !== all) {
     if (m.rankList) globalThis.EdPool?.unlist(m.rankList);
     const label = m.opts.match || m.opts.label;
@@ -2456,7 +2457,8 @@ function miniCandidates(): string[] {
     return install(out, result);
   };
   const p = m.rankLarge ? globalThis.EdPool?.rankAsync(list, options) : null;
-  if (!p) return ranked(EdFuzzy.rankWithMarks(list, options));
+  const incremental = !p && m.opts.incrementalRank && (m.rankLarge || !m.opts.group && all.length >= 512);
+  if (!p && !incremental) return ranked(EdFuzzy.rankWithMarks(list, options));
   const waiting: string[] = [];
   m.cache = waiting; m.cacheKey = q;
   const publish = (result: FuzzyRanks | null) => {
@@ -2472,7 +2474,8 @@ function miniCandidates(): string[] {
     wakeUp();
     scheduleRender();
   };
-  m.pending = p.then(publish, () => publish(null));
+  const current = () => owner.mini === m && !m.done && owner.minibuf.text === q && m.cache === waiting;
+  m.pending = (p ?? EdFuzzy.rankIncremental(list, options, current)).then(publish, () => publish(null));
   return waiting;
 }
 function requestMiniAction(kind: EdMiniAction) {
@@ -4080,7 +4083,7 @@ function miniView(): EdMiniView {
     return { label: String(label(c)), ann: annotate ? String(annotate(c) || '') : '', sel: row === m.index, marks };
   });
   const pad = items.length && !truthy(L.get('vertico-resize')) ? Math.max(0, N - items.length) : 0;
-  return { count: m.completer ? (cands.length ? (m.index + 1) + '/' + cands.length : '0') : null, prompt: m.prompt, flash: E.miniFlash || '', items, pad };
+  return { count: m.completer ? (cands.length ? (m.index + 1) + '/' + cands.length : '0') : null, prompt: m.prompt, flash: (m.status ?? '') + E.miniFlash, items, pad };
 }
 /* The echo area outside the minibuffer, for the page and display.ts: TEXT (a message, the isearch line, a key
    prompt, else Evil's state line), or WHICH when a prefix key is pending and its bindings are shown instead. */
