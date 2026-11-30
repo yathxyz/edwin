@@ -210,15 +210,17 @@ See [the worked completion example](ai-completion.md).
 
 `(ai-agent-client argv rules resolver) -> driver`  
 `(driver session user-message destination cancel) -> reply`  
-`(ai-program argv input cancel) -> stdout or condition`
+`(ai-program argv input cancel [directory]) -> stdout or condition`
 
-The Agent Client Protocol uses JSON-RPC (remote procedure calls encoded as JSON)
-over the child's input/output pipes. The driver handles initialization, sessions,
-updates, permissions and cancel, writing the same log and destination as local chat.
-On switch, keep the view but start fresh remote context. Resume only if the peer
-supports it. Reject unknown requests; peer tool updates are not local invocations.
-`ai-program` is for trusted tools: literal arguments, separate input, bounded time
-and output, nonzero status as an error, no shell.
+The Agent Client Protocol uses JSON-RPC over the child's input/output pipes.
+edwind owns the driver, session log, policy and job; the initiating attached
+desktop owns the pipes and requires a live, one-time launch review. edwind
+still never starts a process (R4.45). The driver sends fresh typed text, streams
+agent text, and mediates once-only permissions. It resumes only when supported
+by the same peer, and rejects peer requests for editor file or terminal access.
+`ai-program` is for trusted tools: approved literal arguments and separate
+stdin, bounded stdout and time, nonzero status as an error, no shell.
+See [the external agent walkthrough](ai-external.md).
 
 The editor owner runs Scheme tasks, policy, hooks, log writes and buffer effects.
 In attached Edwin the daemon owns shared state; the frame owns prompts and ghost
@@ -335,16 +337,12 @@ valid call/result pairs. When cancelled, dispatch refuses any remaining calls.
 
 ### f. An external agent in the same buffer
 
-```scheme
-(define-command (chat-use-external executable)
-  (interactive "sPath to an Agent Client Protocol executable: ")
-  (set! chat-driver (ai-agent-client (list executable) '() ask-first)) #f)
-(define-command (chat-use-local) (set! chat-driver chat-model))
-```
-
-The next `chat-send` still uses `chat-log` and `*AI chat*`. A peer permission
-request is mediated by the approval resolver; a peer operation against Edwin's
-files or buffers must also go through `ai-dispatch!`. The peer runs its own loop.
+Set `ai-chat-external-driver` to a configured `ai-agent-client`, then use
+`M-x ai-chat-use-external` and `M-x ai-chat-send` in the same chat view.
+`M-x ai-chat-use-local` switches back. Neither switch sends old history;
+`M-x ai-chat-export-to-agent` can send a separately reviewed export of original
+typed prompts. Peer permissions use `M-x ai-review-tool`. Peer operations are
+never dispatched to Edwin's tools, files or terminal.
 
 ### g. An assistant with opt-in Brain memory
 
@@ -402,8 +400,9 @@ For example, allow `src/**` in one project but deny `src/private/**`; bind those
 rules to the backend's endpoint as well as its name.
 Step 3 applies these file rules to the single-round path. Remote file sends
 also need `M-x ai-review-disclosure` on the initiating frame. The plain chat
-never replays a remote transcript by default. Legacy provider loops and
-external agent traffic have not moved to this boundary.
+never replays a remote transcript by default. External agent turns are typed
+text or separately reviewed typed exports; no file or tool capabilities are
+given to the peer. Legacy provider loops have not moved to this boundary.
 
 ## 6. What Edwin must supply
 
@@ -414,7 +413,7 @@ external agent traffic have not moved to this boundary.
 | Jobs, progress, cancel | **Present.** `Ed.jobs.start` already tracks asynchronous owner-side producers (including legacy model requests); `list-jobs` shows them in standalone and attached editors. Scheme `start-job` currently submits to the worker pool. | Submit `ai-start` bodies to the same registry on the daemon's cooperative scheduler. Use the existing Scheme job handle and progress/cancel operations. Approval waits are job progress, not tool results. |
 | Ghost text | **Present after step 5.** The attached frame renders an inline item in the page or native display. | One transient, revision-bound display item, never buffer text; use regular undo for inserts. |
 | Timers | **Present.** `run-with-timer`, `cancel-timer` in `src/editor-prims.ts` and `server/threads.mts`; daemon also has `run-at-time`. | Schedule triggers; keep the task out of the timer callback and don't overlap runs. |
-| Process I/O and project trust | **Partial / on its way.** `scm/brain.scm` uses native argument-vector launch; daemon `scm/process.scm` wraps terminal processes, not duplex protocol pipes. `project-trust` is in flight, not in this checkout. | Reuse process supervision; add bounded byte pipes for the external driver. No project auto-grants until trust is available. |
+| Process I/O and project trust | **Present on the desktop.** `Ed.proc` owns native argv pipes. `project-trust` does not waive AI approval. | Relay bounded pipes from the initiating desktop through live approval; no subprocesses in edwind or the browser, no inherited environment or automatic project grants. |
 
 ## 7. Build order
 
@@ -440,6 +439,7 @@ external agent traffic have not moved to this boundary.
    The frame owns scheduling and insertion; edwind owns policy and the request job.
 6. Ship the external protocol driver against the same chat view and permission
    gates. Leave the existing hub viewer and chat behavior intact.
+   The attached desktop provides the reviewed stdio transport; edwind remains the owner.
 
 ## 8. Questions for the author
 

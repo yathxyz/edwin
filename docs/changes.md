@@ -10,6 +10,8 @@
 - Attached Edwin can [preview local inline fills](ai-completion.md) before
   existing text. Accept a word, a line, or the rest; automatic suggestions are
   opt-in and Corfu keeps its keys.
+- In attached desktop Edwin, [use a reviewed ACP agent in the same AI chat](ai-external.md).
+  Switching drivers keeps the transcript without replaying it.
 
 ## 0.1.8
 

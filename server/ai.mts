@@ -10,6 +10,8 @@ import { installAiProcedures } from './ai-procedures.mts';
 import { installAiEditorTools } from './ai-editor-tools.mts';
 import { installAiInline } from './ai-inline.mts';
 import type { InlineGhost } from './ai-inline.mts';
+import { installAiExternal } from './ai-external.mts';
+import type { ExternalReview } from './ai-external.mts';
 import type { CapturedBuffer } from './ai-editor-tools.mts';
 import { planAiMemory } from './brain.mts';
 import { canonicalFilePath } from './paths.mts';
@@ -37,7 +39,7 @@ type JobState = { token: object; client: Client | null; job: EdJob<SchemeValue>;
 type IssuedCall = { stream: Stream; id: string; name: string; args: JsonObject; spent: boolean };
 type Approval = { decision: PromiseWithResolvers<boolean>; reviewer: Thread | null };
 type Review = Approval & { client: Client; patch: string; snapshot: Snapshot };
-type RequestReview = Approval & { kind: 'ai-disclosure' | 'ai-tool'; preview: string };
+type RequestReview = Approval & ExternalReview;
 class Stream {
   readonly id: number;
   readonly state: JobState;
@@ -204,20 +206,20 @@ export function installAi(server: Server, models: Models) {
       });
     },
   });
-  const notifyChunk = function* (stream: Stream, delta: string): Gen<void> {
+  const notifyChunk = function* (state: JobState, id: number, delta: string, scope: SchemeValue): Gen<void> {
     try {
       for (const hook of L.hookFns('ai-chunk-hook')) {
-        try { yield* S.applyG(L.toFn(hook), [stream.id, delta, stream.scope]); }
+        try { yield* S.applyG(L.toFn(hook), [id, delta, scope]); }
         catch (e) {
-          if (stream.state.ctx.cancelled || e instanceof S.Unwind || e instanceof S.Interrupt) throw e;
-          server.log.warn('ai', { event: 'chunk hook failed', request: stream.id });
-          stream.state.client?.send({ t: 'msg', level: 'warn', text: 'ai-chunk-hook failed; the reply was not changed' });
+          if (state.ctx.cancelled || e instanceof S.Unwind || e instanceof S.Interrupt) throw e;
+          server.log.warn('ai', { event: 'chunk hook failed', request: id });
+          state.client?.send({ t: 'msg', level: 'warn', text: 'ai-chunk-hook failed; the reply was not changed' });
         }
       }
     } catch (e) {
-      if (stream.state.ctx.cancelled || e instanceof S.Unwind || e instanceof S.Interrupt) throw e;
-      server.log.warn('ai', { event: 'invalid chunk hook list', request: stream.id });
-      stream.state.client?.send({ t: 'msg', level: 'warn', text: 'Invalid ai-chunk-hook; the reply was not changed' });
+      if (state.ctx.cancelled || e instanceof S.Unwind || e instanceof S.Interrupt) throw e;
+      server.log.warn('ai', { event: 'invalid chunk hook list', request: id });
+      state.client?.send({ t: 'msg', level: 'warn', text: 'Invalid ai-chunk-hook; the reply was not changed' });
     }
   };
 
@@ -297,7 +299,7 @@ export function installAi(server: Server, models: Models) {
         if (step.value instanceof RoundDelta) {
           const { text } = step.value;
           stream.state.ctx.write(text); stream.state.ctx.progress({ message: 'Writing' });
-          yield* notifyChunk(stream, text);
+          yield* notifyChunk(stream.state, stream.id, text, stream.scope);
           checkJob(stream.state);
           if (stream.backend.adapter === 'llama-infill') {
             stream.itemText += text;
@@ -490,8 +492,11 @@ export function installAi(server: Server, models: Models) {
     return { file: snap.file, valid };
   }
 
-  function* approval(state: JobState, kind: RequestReview['kind'], preview: string): Gen<boolean> {
-    const client = state.client;
+  function* approval(state: JobState, kind: 'ai-disclosure' | 'ai-tool', preview: string): Gen<boolean> {
+    return yield* reviewRequest(state, { kind, preview });
+  }
+  function* reviewRequest(state: JobState, request: ExternalReview, timeout?: number): Gen<boolean> {
+    const client = state.client, { kind, preview } = request;
     const disclosure = kind === 'ai-disclosure';
     if (!client || client.closed || approvals.has(client)) {
       if (disclosure) throw error('AI disclosure needs the live initiating frame without another pending review');
@@ -499,25 +504,27 @@ export function installAi(server: Server, models: Models) {
     }
     if (Buffer.byteLength(preview) > (disclosure ? 128 * 1024 : REVIEW_LIMIT)) return false;
     const decision = Promise.withResolvers<boolean>();
-    const proposal: RequestReview = { kind, preview, decision, reviewer: null };
+    const proposal: RequestReview = { ...request, decision, reviewer: null };
     const cmd = disclosure ? 'ai-review-disclosure' : 'ai-review-tool';
     approvals.set(client, proposal);
     state.ctx.progress({ message: `Awaiting M-x ${cmd}` });
     client.send({ t: 'msg', level: 'info', text: `AI ${disclosure ? 'disclosure' : 'tool'} ready: M-x ${cmd}` });
+    const timer = timeout === undefined ? undefined : setTimeout(() => decision.resolve(false), timeout);
     try {
       const yes = (yield new S.Block(decision.promise, 'AI approval')) === true && !client.closed;
       if (yes) state.reviewed = true;
       return yes;
     } finally {
+      clearTimeout(timer);
       approvals.delete(client);
       if (proposal.reviewer?.ask) proposal.reviewer.interrupt(new S.SchemeError('quit', 'AI approval withdrawn', []));
     }
   }
 
-  function* acceptReview(thread: Thread, kind: string, prompt: string, preview: string): Gen<boolean> {
-    const answer: unknown = yield* threads.askG(thread, kind, prompt, undefined, undefined, preview);
+  function* acceptReview(thread: Thread, kind: string, prompt: string, preview: string, launch?: { id: string }): Gen<boolean> {
+    const answer: unknown = yield* threads.askG(thread, kind, prompt, launch, undefined, preview);
     return !!answer && typeof answer === 'object' && 'review' in answer && answer.review === true
-      && 'approved' in answer && answer.approved === true;
+      && 'approved' in answer && answer.approved === true && (!launch || ('id' in answer && answer.id === launch.id));
   }
 
   function* review(state: JobState, snapshot: Snapshot, replacement: string): Gen<boolean> {
@@ -716,28 +723,67 @@ export function installAi(server: Server, models: Models) {
       ['options', alist([['tier', preset.modelTier], ['model', model], ['temperature', preset.temperature ?? false],
         ['max-tokens', preset.maxTokens ?? false]])]]);
   });
+  const external = installAiExternal(server, {
+    D, start, context, sessions, requestId: () => ++requestId,
+    job(cancel) {
+      const state = jobState('External AI');
+      if (state.token !== cancel || state.stream) throw error('External AI requires the active job’s cancel value and no active request stream');
+      return {
+        client: state.client, job: state.job, session: state.session, check: () => checkJob(state),
+        *output(delta, id, scope) {
+          state.ctx.write(delta); state.ctx.progress({ message: 'Writing' });
+          yield* notifyChunk(state, id, delta, scope);
+        },
+        review: request => reviewRequest(state, request, 60_000),
+      };
+    },
+    chatDestination: session => L.call('ai-destination', [intern('chat'), S.cons(session, chat.viewFor(session).buffer!.ed)]),
+    destination(value, session) {
+      const dest = destinations.get(value);
+      if (dest?.kind === 'value') return () => null;
+      if (dest?.kind === 'session-chat' && dest.view.session === session) return () => chat.begin(dest.view, 'External agent');
+      throw error('External AI needs a value destination or the same session’s chat view');
+    },
+    message: text => message(intern('user'), text),
+  });
   function submit(session: SchemeValue, value: SchemeValue, backend: SchemeValue, opts = S.NIL) {
     sessions.assertOpen(session);
     const text = S.str(value, 'ai-chat-submit'), recipient = models.backendNamed(backend, 'ai-chat-submit');
     if (!text.trim()) throw error('Enter a chat message first');
     const view = chat.viewFor(session), input = message(intern('user'), text);
-    return start('AI chat', function* (cancel) {
+    const cut = external.cut(session);
+    const job = start('AI chat', function* (cancel) {
       yield* sessions.append(session, 'message', input);
       // A remote chat sends only the freshly entered prompt, not a replay of the visible transcript.
-      const prompt = isLoopback(recipient.endpoint) ? sessions.history(session, false) : S.listOf([input]);
+      const prompt = isLoopback(recipient.endpoint) ? sessions.history(session, false, cut) : S.listOf([input]);
       const reply = yield* collect(request(prompt, S.NIL, recipient, opts, cancel), { kind: 'session-chat', view });
       const result = readFields(reply, 'AI reply');
       if (result.get('reason') === intern('done')) yield* sessions.append(session, 'reply', reply);
       else throw result.get('condition') || error(`AI chat ended without a final reply (${textName(result.get('reason'), 'AI reply')})`);
       return reply;
     }, session);
+    external.bindLocal(session, job);
+    return job;
   }
   D('ai-chat-submit', 'session text backend [options]', 'Append a prompt and submit a plain chat turn as an editor job.', ([session, text, backend, opts]) =>
     submit(session, text, backend, opts));
-  D('%ai-chat-send', 'text backend', 'Submit a plain chat turn from the selected session view.', ([text, backend]) => {
+  const selectedChat = () => {
     const session = chat.sessionAt(Ed.E.current);
     if (session === false) throw error('Open a session first with M-x ai-chat');
-    submit(session, text, backend);
+    return session;
+  };
+  D('%ai-chat-send', 'text', 'Submit a turn from the selected view to its driver.', ([text]) => {
+    const session = selectedChat();
+    if (!external.submit(session, S.str(text, 'AI message'))) submit(session, text, L.call('%current-backend', []));
+    return S.UNSPEC;
+  });
+  L.defvar('ai-chat-external-driver', false, 'The user-configured driver selected by M-x ai-chat-use-external.');
+  D('%ai-chat-driver', 'driver', 'Select an external driver or #f for local in the current chat.', ([driver]) => {
+    external.switchTo(selectedChat(), driver);
+    return S.UNSPEC;
+  });
+  D('%ai-chat-export-to-agent', '', 'Queue a separate, reviewed export of original typed messages to the selected external driver.', () => {
+    if (!external.submit(selectedChat(), false)) throw error('Select an external driver first');
     return S.UNSPEC;
   });
   blocking('%ai-chat-close-session', '', 'Close the session of the current chat view without deleting its history.', function* () {
@@ -745,15 +791,20 @@ export function installAi(server: Server, models: Models) {
     if (session === false) throw error('Open a session first with M-x ai-chat');
     return yield* S.applyG(L.toFn(intern('ai-session-close!')), [session]);
   });
-  function* takeApproval(kind: RequestReview['kind']): Gen<boolean> {
+  function* takeApproval(kind: 'ai-disclosure' | 'ai-tool'): Gen<boolean> {
     const thread = threads.current, client = thread?.client, proposal = client && approvals.get(client);
     const what = kind === 'ai-disclosure' ? 'disclosure' : 'tool review';
-    if (!client || !proposal || proposal.kind !== kind || proposal.reviewer) throw error(`No pending AI ${what} for this frame`);
+    if (!client || !proposal || (proposal.kind !== kind && !(kind === 'ai-tool' && proposal.kind === 'ai-launch')) || proposal.reviewer)
+      throw error(`No pending AI ${what} for this frame`);
     proposal.reviewer = thread;
     let approved = false;
     try {
-      const question = kind === 'ai-disclosure' ? 'Send these sources to the recipient?' : 'Approve this exact AI operation?';
-      const yes = yield* acceptReview(thread!, kind, `${question} (yes or no; C-v/M-v scroll) `, proposal.preview);
+      const launch = proposal.kind === 'ai-launch' ? proposal.launch : undefined;
+      const question = launch ? 'Launch this exact external process?' : kind === 'ai-disclosure'
+        ? 'Send these sources to the recipient?' : 'Approve this exact AI operation?';
+      const yes = yield* acceptReview(thread!, proposal.kind, `${question} (yes or no; C-v/M-v scroll) `, proposal.preview, launch);
+      if (yes && approvals.get(client) === proposal && !client.closed && proposal.kind === 'ai-launch')
+        yield new S.Block(proposal.open(), 'approved external process launch');
       approved = yes && approvals.get(client) === proposal && !client.closed;
     } finally { proposal.decision.resolve(approved); }
     return approved;

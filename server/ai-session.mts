@@ -26,7 +26,8 @@ type Session = {
 const REPLY_REASONS = new Set(['done', 'length', 'tools', 'cancelled', 'error']);
 const TOOL_OUTCOMES = new Set(['ok', 'denied', 'error']);
 const TOOL_APPROVAL = 'tool-approval';
-const OWNER_ENTRIES = new Set([TOOL_APPROVAL, 'procedure-proposal', 'procedure-approval', 'procedure-activation', 'procedure-revocation']);
+const OWNER_ENTRIES = new Set([TOOL_APPROVAL, 'procedure-proposal', 'procedure-approval', 'procedure-activation', 'procedure-revocation',
+  'external-permission', 'external-disclosure']);
 const toolHistorySources = new WeakMap<object, ToolHistory>();
 export const toolHistoryOf = (source: unknown): ToolHistory | undefined =>
   source !== null && typeof source === 'object' ? toolHistorySources.get(source) : undefined;
@@ -138,10 +139,10 @@ export function installAiSessions(server: Server, D: Define) {
     const s = getSession(handle, 'ai-session-entries');
     return S.listOf(s.log.map(entry => entryValue(s, entry)));
   }
-  function history(handle: SchemeValue, includeTools = true): SchemeValue {
+  function history(handle: SchemeValue, includeTools = true, from = 0): SchemeValue {
     const s = getSession(handle, 'ai-history'), out: SchemeValue[] = [];
-    if (s.compaction) out.push(messageData('system', s.compaction.summary, compactedSource));
-    for (let i = (s.compaction?.cut ?? -1) + 1; i < s.log.length; i++) {
+    if (s.compaction && from === 0) out.push(messageData('system', s.compaction.summary, compactedSource));
+    for (let i = Math.max(from, (s.compaction?.cut ?? -1) + 1); i < s.log.length; i++) {
       const entry = s.log[i], m = entry.message;
       if (m) out.push(messageData(m.role, m.text, m.role === 'user' && m.source === false ? historySource : m.source));
       if (!includeTools || !entry.toolReply) continue;
@@ -151,6 +152,23 @@ export function installAiSessions(server: Server, D: Define) {
       i = end;
     }
     return S.listOf(out);
+  }
+
+  function typedExport(handle: SchemeValue) {
+    const s = getSession(handle, 'AI history export');
+    open(s, 'AI history export');
+    const parts: string[] = [], ids: string[] = [];
+    const heading = 'Earlier messages typed by the user (explicit export):\n\n';
+    let bytes = Buffer.byteLength(heading);
+    for (const entry of s.log) {
+      const m = entry.message;
+      if (entry.kind !== 'message' || m?.role !== 'user' || m.source !== false) continue;
+      bytes += Buffer.byteLength(m.text) + 2;
+      if (bytes > 8 * 1024) throw error('Typed history exceeds the export limit; type a shorter summary instead');
+      parts.push(m.text); ids.push(entry.id);
+    }
+    if (!ids.length) throw error('There are no original typed messages to export');
+    return { text: heading + parts.join('\n\n'), ids };
   }
 
   // The group includes any interleaved owner approval audit entries. A missing,
@@ -511,6 +529,8 @@ export function installAiSessions(server: Server, D: Define) {
   blocking('ai-turn-next', 'session reply', 'Run the continuation guards for a successful reply. Never append or start another round.',
     function* ([handle, reply]) { return yield* turnNext(handle, reply); });
 
-  return { isSession, assertOpen, label, append, create, history, entries, annotateToolReply, bindJob, bindRunningJob,
+  return { isSession, assertOpen, label, append, create, history, entries, annotateToolReply, bindJob, bindRunningJob, typedExport,
+    isClosed: (handle: SchemeValue) => getSession(handle, 'AI session').closed,
+    cursor: (handle: SchemeValue) => getSession(handle, 'AI session').log.length,
     onChange(listener: (session: SchemeValue) => void): void { listeners.add(listener); } };
 }
