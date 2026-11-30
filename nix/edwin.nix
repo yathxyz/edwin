@@ -10,6 +10,7 @@
   writeShellScript,
   nodejs,
   python3,
+  git,
   curl,
   cacert,
   makeFontsConf,
@@ -247,12 +248,13 @@ rustPlatform.buildRustPackage {
   '';
 
   # Both variants run the native unit tests and pseudo-terminal suite (Node for edwinclient, Python
-  # for the fake SSH and remote helper tests). The default package also runs the offscreen renders
+  # and git for the fake SSH and remote helper tests). The default package also runs the offscreen renders
   # and the window tests under Xvfb; EDWIN_TEST_REQUIRE_GUI makes those fail rather than skip.
   nativeCheckInputs = [
     nodejs
     bash
     python3
+    git
   ] ++ lib.optionals withGui [
     xvfb
     xclip
