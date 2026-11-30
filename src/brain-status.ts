@@ -1,7 +1,7 @@
 /* Native Brain dashboard. Reads replace snapshots; writes overlay only their own rows until Brain replies. */
 (function () {
 'use strict';
-const { Ed, L, Org, EvilCore: Evil, Brain } = globalThis;
+const { Ed, L, Notes, EvilCore: Evil, Brain } = globalThis;
 const { E } = Ed, { CMD, intern, signal } = L;
 const cli = Brain.status;
 const NAME = '*Brain Status*', MODE = 'brain-status-mode';
@@ -133,7 +133,7 @@ function resumeRefresh(s: Status) {
 }
 
 async function loadSnapshot(s: Status) {
-  const generation = ++s.refresh, day = Org.strftime('%F', Org.ORG.now());
+  const generation = ++s.refresh, day = Notes.strftime('%F', Notes.now());
   s.loading = true;
   render(s);
   const failed = (err: unknown, ...group: Section[]) => {
@@ -558,8 +558,7 @@ Ed.defineKey(linksMap, 'q', intern('quit-window'));
 CMD('brain-status-follow-link', '', '', 'Follow the link on this row of a Brain status link list.', () => {
   const b = E.current, w = E.sel;
   if (!linkBuffers.has(b)) return signal('user-error', 'Not in a Brain status link list');
-  const row = Ed.bol(b.rope, b.pt), col = b.rope.slice(row, Ed.eol(b.rope, row)).indexOf('[[');
-  const link = col < 0 ? null : Org.linkAt(b, row + col);
+  const link = cli.linkOnLine(b);
   if (!link?.target.startsWith('brain:')) return signal('user-error', 'No Brain link on this line');
   return start('Brain link', async () => {
     await Brain.open(link.target.slice(6), () => E.sel === w && w?.buffer === b && !E.mini);
@@ -588,7 +587,7 @@ CMD('brain-status', '', '', 'Open the local Brain CLI dashboard.', () => {
   if (!s || b.mode !== MODE) {
     Ed.switchMajorMode(b, MODE);
     b.evilState = 'motion'; b.readOnly = true;
-    s = { b, identity: 'Identity not loaded', day: Org.strftime('%F', Org.ORG.now()), folded: new Set(),
+    s = { b, identity: 'Identity not loaded', day: Notes.strftime('%F', Notes.now()), folded: new Set(),
       rows: { agenda: [], next: [], waiting: [], notes: [], done: [] }, items: new Map(), lines: [], errors: {}, pending: new Map(),
       refresh: 0, loading: false, reading: null, regionEpoch: 0, reselect: false, refreshQueued: false, undo: [], undoNote: 'Nothing to undo' };
     models.set(b, s);
@@ -636,22 +635,20 @@ function editTask(key: string, name: string, label: string, read: (tasks: BrainT
 editTask('x', 'done', 'Mark done', () => ({ state: 'done' }));
 editTask('t', 'state', 'Change state', async () => {
   const states: Record<string, string> = { t: 'todo', n: 'next', w: 'waiting', h: 'hold', s: 'someday', c: 'cancelled' };
-  const key = await Org.keyOf('State: [t]odo [n]ext [w]aiting [h]old [s]omeday [c]ancelled ', Object.keys(states));
+  const key = await Notes.keyOf('State: [t]odo [n]ext [w]aiting [h]old [s]omeday [c]ancelled ', Object.keys(states));
   return { state: states[key] };
 });
 editTask('p', 'priority', 'Set priority', async () => {
-  const key = await Org.keyOf('Priority: [a] [b] [c]; SPC clears ', ['a', 'b', 'c', 'A', 'B', 'C', ' ']);
+  const key = await Notes.keyOf('Priority: [a] [b] [c]; SPC clears ', ['a', 'b', 'c', 'A', 'B', 'C', ' ']);
   return { priority: key === ' ' ? null : key.toUpperCase() };
 });
 for (const [key, name, field] of [['d', 'due', 'due'], ['s', 'schedule', 'scheduled']]) {
   editTask(key, name, `Set or clear ${field} date`, async () => {
-    const value = (await Ed.readMini(`${field}: +3d, mon, YYYY-MM-DD; blank clears: `, '', null, { kind: 'org-date' })).trim();
+    const value = (await Ed.readMini(`${field}: +3d, mon, YYYY-MM-DD; blank clears: `, '', null, { kind: 'notes-date' })).trim();
     if (!value) return { [field]: null };
-    const date = Org.parseDate(value);
+    const date = Notes.parseDate(value);
     if (!date) return signal('user-error', `Not a date: ${value}`);
-    const day = Org.strftime('%F', date.date);
-    if (/^\d{4}-\d{2}-\d{2}$/.test(value) && value !== day) return signal('user-error', `Not a date: ${value}`);
-    return { [field]: day + (date.time ? `T${date.time}` : '') };
+    return { [field]: Notes.strftime(date.time ? '%FT%H:%M' : '%F', date.date) };
   });
 }
 editTask(':', 'tag', 'Add or remove tags', async () => {

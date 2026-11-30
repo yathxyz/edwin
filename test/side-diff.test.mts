@@ -167,11 +167,11 @@ test('replacing, removing, or killing a compared pane cannot push into an old bu
   }
 });
 
-test('Org motion and change jumps use displayed physical lines without opening folds', async () => {
-  const text = '* Heading\nfirst line\nold inside\nlast line\n* Next heading\n';
-  const a = buffer('folded.org', text), b = buffer('other.org', text.replace('old inside', 'new inside'));
+test('Markdown motion and change jumps use displayed physical lines without opening folds', async () => {
+  const text = '# Heading\nfirst line\nold inside\nlast line\n# Next heading\n';
+  const a = buffer('folded.md', text), b = buffer('other.md', text.replace('old inside', 'new inside'));
   Ed.setWindowBuffer(a);
-  await L.call('org-mode', []);
+  await L.call('markdown-mode', []);
   await keys('TAB');
   assert.ok(a.folds?.length);
   const folds = a.folds;

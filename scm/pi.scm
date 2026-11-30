@@ -67,18 +67,19 @@ model. Custom tools always require an exact live review. :confirm #t requests re
   (pi--require-edwind)
   (%pi-session (pi--session-name buf) #f #f #f pi-system-prompt))
 
-;; The prompt: the text after the last "## You" line, or the whole note when it has none.
+;; Ignore headings inside code fences. A Markdown note without a prompt heading is a single prompt.
 (define (pi--prompt-start)
-  (save-excursion
-    (goto-char (point-max))
-    (if (re-search-backward "^## You[ \t]*$" #f #t)
-        (begin (forward-line 1) (point))
-        (point-min))))
+  (+ (point-min) (%ai-note-prompt-start (buffer-substring (point-min) (point-max)) #t)))
 
 (define (pi--append buf text)
   (with-current-buffer buf
     (save-excursion (goto-char (point-max)) (insert text))))
 
+(define (pi--append-heading buf heading)
+  (with-current-buffer buf
+    (let ((fence (%ai-note-close-fence (buffer-substring (point-min) (point-max)))))
+      (pi--append buf (string-append (if (string-null? fence) "" (string-append "\n" fence))
+                                     "\n\n" heading "\n\n")))))
 (define (pi--clip s n) (if (> (string-length s) n) (string-append (substring s 0 n) "…") s))
 
 ;; The handler of one run: what the agent does shows up at the end of the note, written by the run's thread
@@ -86,7 +87,7 @@ model. Custom tools always require an exact live review. :confirm #t requests re
 (define (pi--handler buf)
   (lambda (kind data)
     (case kind
-      ((begin) (pi--append buf "\n\n## pi\n\n"))
+      ((begin) (pi--append-heading buf "## pi"))
       ((text) (pi--append buf (assq-ref data 'delta "")))
       ((tool-start)
        (pi--append buf (string-append "\n\n> tool `" (assq-ref data 'name "?") "`\n\n")))
@@ -94,11 +95,12 @@ model. Custom tools always require an exact live review. :confirm #t requests re
        (when (assq-ref data 'error #f)
          (pi--append buf (string-append "> → " (pi--clip (assq-ref data 'result "") 300) "\n\n"))))
       ((done)
-       (pi--append buf "\n\n## You\n\n")
+       (pi--append-heading buf "## You")
        (message "pi: ~a answered (~a tokens)" (assq-ref data 'model "?")
                 (+ (assq-ref data 'input-tokens 0) (assq-ref data 'output-tokens 0))))
       ((error)
-       (pi--append buf (string-append "\n\n> error: " (condition/report-string data) "\n\n## You\n\n"))
+       (pi--append-heading buf (string-append "> error: " (condition/report-string data)))
+       (pi--append-heading buf "## You")
        (message "pi: ~a" (condition/report-string data)))
       (else #f))))
 
@@ -125,6 +127,7 @@ model. Custom tools always require an exact live review. :confirm #t requests re
   "Send the text after the last \"## You\" heading to this note's pi session; the answer streams in below it.
 While a tool waits for approval, open the exact review in the frame that started this run."
   (interactive) (:where 'server)
+  (unless (derived-mode-p 'markdown-mode) (user-error "pi-send needs a Markdown buffer"))
   (let* ((buf (current-buffer)) (s (pi--session buf)))
     (cond ((%pi-reviewing? s) (%ai-review-tool))
           ((%pi-running? s) (user-error "pi: the agent is running (pi-steer adds to it, C-c C-k stops it)"))
@@ -163,8 +166,18 @@ While a tool waits for approval, open the exact review in the frame that started
   (%pi-forget (pi--session (current-buffer)))
   (message "pi: forgot ~a" (pi--session-name (current-buffer))))
 
-(define-key markdown-mode-map "C-c RET" 'pi-send)
-(define-key markdown-mode-map "C-c C-k" 'pi-abort)
+(define-command (markdown-chat-send)
+  "Send a GPTel chat with GPTel, or another Markdown note with pi."
+  (interactive)
+  (call-interactively (if (gptel-chat-buffer?) 'gptel-send 'pi-send)))
+
+(define-command (markdown-chat-abort)
+  "Abort the GPTel or pi turn in this Markdown note."
+  (interactive)
+  (call-interactively (if (gptel-chat-buffer?) 'gptel-abort 'pi-abort)))
+
+(define-key markdown-mode-map "C-c RET" 'markdown-chat-send)
+(define-key markdown-mode-map "C-c C-k" 'markdown-chat-abort)
 
 (provide 'pi)
 ;;; pi.scm ends here

@@ -1,4 +1,4 @@
-/* gptel for Edwin: chat with a language model from an Org buffer, one-shot answers and rewrites in
+/* gptel for Edwin: chat with a language model from a Markdown buffer, one-shot answers and rewrites in
    any buffer, through a provider-agnostic backend layer. The first backend is the artifact's Claude
    'sample' capability; OpenAI-compatible servers (OpenRouter, xAI, Groq, Mistral, Ollama, llama.cpp),
    the Anthropic Messages API and a Claude connector reached through the artifact's 'mcp' capability
@@ -61,7 +61,7 @@ type AIAnthropicAnswer = { type: string; error?: AIErrorBody; stop_reason: strin
 type AIAnthropicBlock = { type: string; id?: string; name?: string; text?: string; json?: string };
 type AIRegion = { readonly s: number; readonly e: number; set(text: string): void; reset(pos: number): void; release(): void };
 type AIRewriteTarget = { b: EdBuffer; ver: number; s: number; e: number };
-type AIChatTurn = { role: 'user' | 'assistant'; label?: string; lines: string[] };
+type AIChatTurn = { role: 'user' | 'assistant'; lines: string[] };
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, EC = globalThis.EvilCore;
 // Native Edwin also uses the generator evaluator for live Scheme, but owns its page-style adapters.
 const daemonImage = Ed.host.kind === 'node' && globalThis.SCHEME_MODE === 'gen';
@@ -93,7 +93,7 @@ L.defvar('gptel-preset', 'default', 'Name of the active preset (see gptel-preset
 L.defvar('gptel-effort', false, 'Thinking effort for Claude backends: "low", "medium", "high" or #f.');
 L.defvar('gptel-system-prompt', 'Short, direct answers. Skip extra context unless it changes correctness.', 'The default system prompt.');
 L.defvar('gptel-chat-directory', 'roam/chats/', 'Prefix of the files gptel chats are saved in.');
-L.defvar('gptel-memory-file', 'roam/chats/memory.org', 'Long-term notes sent as context with every assistant request.');
+L.defvar('gptel-memory-file', 'roam/chats/memory.md', 'Long-term notes sent as context with every assistant request.');
 L.defvar('gptel-max-rounds', 8, 'Most tool rounds one request may make.');
 L.defvar('ai-allow-model-scheme', false, 'Enable model-proposed Scheme only with a full per-invocation review. Exactly #t opts in.');
 
@@ -703,7 +703,7 @@ defTool('write_file', 'Save CONTENT as the file NAME (replacing it). The user co
     if (aborted(ctx)) throw new Error('request aborted');
     writeFile(target, text); return 'Wrote ' + target;
   });
-defTool('remember', 'Save one durable fact about the user or their preferences to long-term memory (memory.org), shown in future conversations.',
+defTool('remember', 'Save one durable fact about the user or their preferences to long-term memory, shown in future conversations.',
   { type: 'object', properties: { fact: { type: 'string', description: 'One self-contained sentence' } }, required: ['fact'] },
   async ({ fact }, ctx) => {
     const target = memoryFile(), text = String(fact).trim(), signal = ctx?.signal;
@@ -722,9 +722,9 @@ function writeFile(name: string, content: string) {
   if (b) { const pt = b.pt; Ed.replaceText(b, 0, b.rope.length, content); b.pt = Math.min(pt, b.rope.length); b.modified = false; }
 }
 const today = () => new Date().toISOString().slice(0, 10);
-const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3) | 8).toString(16); }));
 const memoryFile = () => String(L.get('gptel-memory-file'));
 const chatDir = () => String(L.get('gptel-chat-directory'));
+const MEMORY_HEADING = '# Assistant memory\n\n#memory\n\n';
 function ensureLocalNoteParent(name: string) {
   const files = Ed.host.files;
   if (files?.tree && !Ed.sync?.started) {
@@ -737,7 +737,7 @@ function saveNewChatFile(name: string, content: string) {
   Ed.Store.set(name, content);
 }
 function ensureMemory(target = memoryFile()) {
-  if (Ed.Store.get(target) === null) saveNewChatFile(target, `:PROPERTIES:\n:ID: ${uuid()}\n:END:\n#+title: Assistant memory\n#+filetags: :memory:\n\n`);
+  if (Ed.Store.get(target) === null) saveNewChatFile(target, MEMORY_HEADING);
 }
 function remember(target: string, fact: string) {
   ensureMemory(target);
@@ -838,59 +838,90 @@ function buildRequest(preset: AIPreset, messages: AIMessage[], opts?: Partial<AI
 }
 function systemFor(preset: AIPreset) {
   let s = preset.system || '';
-  if (preset.memory) s = (s ? s + '\n\n' : '') + 'Long-term memory about the user (memory.org):\n' + memoryText();
+  if (preset.memory) s = (s ? s + '\n\n' : '') + 'Long-term memory about the user:\n' + memoryText();
   return s;
 }
 
-/* ---------- chat buffers: Org, * prompts and ** answers ---------- */
-const isChat = (b: EdBuffer | null | undefined) => !!b && (b.gptel === true || b.name === '*gptel*' || (!!b.file && b.file.startsWith(chatDir()) && b.file !== memoryFile()));
-/* An answer heading is one sendChat writes: "** Claude" or "** <backend> <model>". Any other "** "
-   line is an ordinary subheading and belongs to the turn it is in. */
-function isAnswerLabel(label: string, names: Iterable<string>) {
-  if (label === 'Claude') return true;
-  for (const n of names) if (label === n || label.startsWith(n + ' ')) return true;
-  return false;
+/* ---------- Markdown chat notes ---------- */
+const MARKDOWN_FILE = /\.(?:md|markdown|mdown)$/i;
+const USER_HEADING = '## You';
+const NEW_PROMPT = USER_HEADING + '\n\n';
+const chatRole = (line: string) => /^## You[ \t]*$/.test(line) ? 'user' : /^## Assistant(?: — .+)?[ \t]*$/.test(line) ? 'assistant' : null;
+function isChat(b: EdBuffer | null | undefined, notesRoot?: string) {
+  if (!b) return false;
+  if (b.gptel === true || b.name === '*gptel*') return true;
+  if (!b.file || !MARKDOWN_FILE.test(b.file)) return false;
+  const root = notesRoot ?? (b.shared ? String(L.get('notes-directory') || '') : '');
+  const windows = /^[A-Za-z]:[/\\]/.test(root);
+  const slashes = (name: string) => windows ? name.replace(/\\/g, '/') : name;
+  const prefix = slashes(root).replace(/\/$/, '');
+  const names = (name: string) => {
+    const path = slashes(name);
+    return root && !/^(?:\/|[A-Za-z]:\/)/.test(path)
+      ? `${prefix}/${path}`
+      : slashes(Ed.host.files?.resolve(name) ?? name);
+  };
+  const file = names(b.file), dir = names(chatDir()).replace(/\/$/, '') + '/';
+  return file.startsWith(dir) && file !== names(memoryFile());
 }
-/* The closing line of the block LINE opens (#+begin_x or a markdown fence), or null. */
-function blockEnd(line: string) {
-  let m = /^\s*#\+begin_(\S+)/i.exec(line);
-  if (m) return new RegExp('^\\s*#\\+end_' + m[1].replace(/[^\w-]/g, '') + '\\b', 'i');
-  m = /^\s*(`{3,}|~{3,})/.exec(line);
-  return m ? new RegExp('^\\s*' + (m[1][0] === '`' ? '`' : '~') + '{' + m[1].length + ',}\\s*$') : null;
+function nextFence(line: string, open: string | null) {
+  const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!match) return open;
+  const [, run, info] = match;
+  if (open) return run.startsWith(open) && !info.trim() ? null : open;
+  return run[0] !== '`' || !info.includes('`') ? run : null;
 }
-/* Keep an answer from adding Org headings, as gptel's markdown conversion does: a "* item" bullet at
-   column 0 becomes "- item", and a line starting with * inside a block gets Org's comma escape. With
-   FINAL, a block the answer left open is closed, so it cannot swallow the next prompt. */
-function orgSafe(text: string, final?: boolean) {
-  if (!/(^|\n)(\*|\s*```|\s*~~~|\s*#\+begin_)/i.test(text)) return text;
-  let end: RegExp | null = null, close = '';
-  const out = text.split('\n').map(line => {
-    if (end) { if (end.test(line)) { end = null; return line; } return line[0] === '*' ? ',' + line : line; }
-    if ((end = blockEnd(line))) { const m = /^\s*#\+begin_(\S+)/i.exec(line); close = m ? '#+end_' + m[1] : /^\s*([`~]+)/.exec(line)![1]; return line; }
-    return /^\*+( |$)/.test(line) ? line.replace(/^\*+ ?/, '- ') : line;
-  }).join('\n');
-  return final && end ? out + (out.endsWith('\n') ? '' : '\n') + close : out;
+function openFence(text: string) {
+  let fence: string | null = null;
+  for (const line of text.split('\n')) fence = nextFence(line, fence);
+  return fence || '';
 }
-function parseChat(text: string, names: Iterable<string> = backends.keys()) {
-  // Materialize iterators: each answer line is checked against the complete catalog.
-  const labels = [...names];
+/* Keep arbitrary Markdown intact. Escape only reserved turn headings outside code; on completion
+   close any unfinished fence so the next prompt is not swallowed. */
+function chatMarkdown(text: string, final: boolean) {
+  let fence: string | null = null;
+  const out = text.replace(/^.*$/gm, line => {
+    const previous = fence;
+    fence = nextFence(line, fence);
+    return !previous && !fence && chatRole(line) ? '\\' + line : line;
+  });
+  return final && fence ? out + (out.endsWith('\n') ? '' : '\n') + fence : out;
+}
+function parseChat(text: string) {
   const turns: AIChatTurn[] = [];
-  let t: AIChatTurn | null = null, drawer = false, block: RegExp | null = null;
+  let turn: AIChatTurn | null = null, fence: string | null = null;
   for (const line of text.split('\n')) {
-    if (block) { if (block.test(line)) block = null; if (t) t.lines.push(line.replace(/^,(?=\*|#\+)/, '')); continue; }
-    if (line.startsWith('* ') || line === '*') { t = { role: 'user', lines: [line.slice(2)] }; turns.push(t); drawer = false; }
-    else if ((line.startsWith('** ') || line === '**') && isAnswerLabel(line.slice(3).trim(), labels)) { t = { role: 'assistant', label: line.slice(3), lines: [] }; turns.push(t); drawer = false; }
-    else if (!t) continue;
-    else if (/^:PROPERTIES:\s*$/.test(line)) drawer = true;
-    else if (drawer) { if (/^:END:\s*$/.test(line)) drawer = false; }
-    else { t.lines.push(line); block = blockEnd(line); }
+    const role = !fence && chatRole(line);
+    if (role) { turn = { role, lines: [] }; turns.push(turn); }
+    else { turn?.lines.push(line); fence = nextFence(line, fence); }
   }
-  return turns.map(x => ({ role: x.role, content: x.lines.join('\n').trim() })).filter(x => x.content);
+  return turns.map(t => ({ role: t.role, content: t.lines.join('\n').trim() })).filter(t => t.content);
 }
-Ed.parseGptelOrgChat = parseChat;
+/* The source range must still refer to the exact buffer text for daemon disclosure.
+   Both callers ignore headings inside fences; pi otherwise allows a note without a heading. */
+function promptStart(text: string, pi: boolean) {
+  let start: number | false = pi ? 0 : false, offset = 0, fence: string | null = null;
+  for (const line of text.split('\n')) {
+    const end = offset + line.length;
+    if (!fence) {
+      const role = chatRole(line);
+      if (role === 'user') start = Math.min(end + 1, text.length);
+      else if (role === 'assistant' && !pi) start = false;
+    }
+    fence = nextFence(line, fence);
+    offset = end + 1;
+  }
+  return start;
+}
+D('%ai-note-prompt-start', 'text pi?', 'Find the zero-based beginning of the current Markdown note draft.', ([text, pi]: SchemeValue[]) =>
+  promptStart(str(text), pi === true));
+D('%ai-chat-markdown', 'text final?', 'Keep streamed Markdown from creating another chat turn.', ([text, final]: SchemeValue[]) =>
+  chatMarkdown(str(text), final === true));
+D('%ai-note-close-fence', 'text', 'The closing fence for the unmatched Markdown fence in TEXT, or an empty string.', ([text]: SchemeValue[]) =>
+  openFence(str(text)));
 function presetOfBuffer(b: EdBuffer) {
-  const head = b.rope.slice(0, Math.min(b.rope.length, 2000));
-  const m = /^:GPTEL_PRESET:\s*(\S+)/m.exec(head);
+  const head = b.rope.slice(0, Math.min(b.rope.length, 2000)).split(/^## You[ \t]*$/m, 1)[0];
+  const m = /^gptel-preset::[ \t]*(\S+)/m.exec(head);
   if (m && presets[m[1]]) return presets[m[1]];
   return presetNamed(String(L.get('gptel-preset')));
 }
@@ -994,7 +1025,7 @@ function sendChat(b: EdBuffer) {
   busy(b);
   const upto = eol(b.rope, b.pt);
   const turns = parseChat(b.rope.slice(0, upto));
-  if (!turns.length || turns[turns.length - 1].role !== 'user') signal('user-error', 'gptel: nothing to send; type your prompt under a "* " heading');
+  if (!turns.length || turns[turns.length - 1].role !== 'user') signal('user-error', `gptel: nothing to send; type your prompt under "${USER_HEADING}"`);
   const preset = presetOfBuffer(b);
   const sys = systemFor(preset);
   const messages: AIMessage[] = sys ? [{ role: 'system', content: sys }, ...turns] : turns;
@@ -1002,26 +1033,29 @@ function sendChat(b: EdBuffer) {
 }
 function chatDestination(b: EdBuffer): AnswerDestination {
   let reg: AIRegion | null = null, last = '';
-  const keepPartial = (text: string) => { if (alive(b) && reg && text) reg.set(orgSafe(text, true)); };
+  const keepPartial = (text: string) => { if (alive(b) && reg && text) reg.set(chatMarkdown(text, true)); };
   return {
     position: () => reg?.e ?? b.rope.length,
     start(be, model) {
       last = '';
-      const heading = `** ${labelFor(be, model)}\n`;
+      const heading = `## Assistant — ${labelFor(be, model).replace(/[\r\n]/g, ' ')}\n\n`;
       if (!reg) {
         const len = b.rope.length, tail = len ? b.rope.slice(Math.max(0, len - 2)) : '\n\n';
         const pad = tail.endsWith('\n\n') ? '' : tail.endsWith('\n') ? '\n' : '\n\n';
-        /* Keep the point at the prompt so typing never goes onto the answer's last line. */
-        const pt = b.pt; b.pt = len; Ed.insertText(b, pad + heading); b.pt = pt;
+        const fence = openFence(b.text);
+        /* Keep point at the prompt so typing never goes onto the answer's last line. */
+        const pt = b.pt; b.pt = len;
+        Ed.insertText(b, (fence ? '\n' + fence + '\n\n' : pad) + heading);
+        b.pt = pt;
         reg = region(b, b.rope.length);
       } else {
-        const ls = bol(b.rope, Math.max(0, reg.s - 1));
+        const ls = bol(b.rope, Math.max(0, reg.s - 2));
         Ed.replaceText(b, ls, reg.e, heading); reg.reset(ls + heading.length);
       }
     },
-    text(text) { last = text; reg!.set(orgSafe(text)); },
+    text(text) { last = text; reg!.set(chatMarkdown(text, false)); },
     finish(res) {
-      reg!.set(orgSafe(res.text, true) || (res.rounds ? `[no answer: stopped after ${res.rounds} tool rounds]` : ''));
+      reg!.set(chatMarkdown(res.text, true) || (res.rounds ? `[no answer: stopped after ${res.rounds} tool rounds]` : ''));
       resume.set(b, describe(res));
       Ed.deferCommand(() => Ed.runCommand(intern('gptel-resume')));
     },
@@ -1030,7 +1064,7 @@ function chatDestination(b: EdBuffer): AnswerDestination {
     release() { reg?.release(); },
   };
 }
-/* After an answer: a fresh "* " heading at the end, point there in insert state, the file saved. */
+/* After an answer: a fresh prompt at the end, point there in insert state, the file saved. */
 const resume = new Map<EdBuffer, string>();
 CMD('gptel-resume', '', '', 'Continue a chat after its answer (used by gptel-send; not for M-x).', () => {
   const next = resume.entries().next();
@@ -1040,7 +1074,7 @@ CMD('gptel-resume', '', '', 'Continue a chat after its answer (used by gptel-sen
   if (!alive(b)) return false;
   const tail = b.rope.length ? b.rope.slice(Math.max(0, b.rope.length - 2)) : '\n\n';
   b.pt = b.rope.length;
-  Ed.insertText(b, (tail.endsWith('\n\n') ? '' : tail.endsWith('\n') ? '\n' : '\n\n') + '* ');
+  Ed.insertText(b, (tail.endsWith('\n\n') ? '' : tail.endsWith('\n') ? '\n' : '\n\n') + NEW_PROMPT);
   b.pt = b.rope.length;
   if (b.file) { Ed.Store.set(b.file, b.text, b.fileFormat); Ed.markSaved(b); }
   if (b === cur() && !E.mini && E.evil && EC.stateOf(b) && EC.stateOf(b) !== 'insert') EC.enterInsert(b, 1, false);
@@ -1238,43 +1272,52 @@ CMD('gptel-abort', '', '', 'Abort the gptel request running in this buffer (or a
   if (!job) { Ed.message('gptel: nothing to abort'); return false; }
   job.cancel(); return false;
 });
-CMD('gptel', '', '', 'Open the *gptel* chat buffer (an Org buffer that is not file-backed).', () => {
+CMD('gptel', '', '', 'Open the *gptel* Markdown chat buffer (not file-backed).', () => {
   const b = Ed.getBufferCreate('*gptel*');
-  b.mode = 'org-mode'; b.gptel = true;
-  if (!b.rope.length) { b.text = '* '; b.modified = false; }
+  b.mode = 'markdown-mode'; b.gptel = true;
+  if (!b.rope.length) { b.text = NEW_PROMPT; b.modified = false; }
   Ed.setWindowBuffer(b); b.pt = b.rope.length;
   if (E.evil && EC.stateOf(b) && EC.stateOf(b) !== 'insert') EC.enterInsert(b, 1, false);
   return false;
 });
 const slug = (s: string) => s.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'chat';
 const stamp = () => { const d = new Date(), p = (n: number) => String(n).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`; };
-const orgNow = () => { const d = new Date(), p = (n: number) => String(n).padStart(2, '0'); return `[${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()]} ${p(d.getHours())}:${p(d.getMinutes())}]`; };
-async function visitChat(name: string) {
+async function visitGptelNote(name: string, initial: string) {
+  if (!Ed.sync?.started) {
+    if (Ed.Store.get(name) === null) saveNewChatFile(name, initial);
+    return Ed.visit(name);
+  }
   const b = await Ed.visit(name);
-  if (b) b.mode = 'org-mode';
+  if (b && b.shared && !b.rope.length) {
+    Ed.replaceText(b, 0, 0, initial);
+    await Ed.hooks.saveShared?.(b);
+  }
   return b;
 }
 CMD('gptel-chat', async () => [await Ed.readMini('Chat topic: ', '')], 'TOPIC', 'Start a saved assistant chat about TOPIC in roam/chats/.', async ([topic]: SchemeValue[]) => {
-  topic = str(topic).trim(); if (!topic) signal('user-error', 'No topic given');
-  ensureMemory();
-  const name = `${chatDir()}${stamp()}-${slug(topic as string)}.org`;
-  saveNewChatFile(name, `:PROPERTIES:\n:ID: ${uuid()}\n:GPTEL_PRESET: assistant\n:END:\n#+title: ${topic}\n#+created: ${orgNow()}\n#+filetags: :chat:\n\n* `);
-  const b = await visitChat(name);
+  topic = str(topic).replace(/[\r\n]+/g, ' ').trim(); if (!topic) signal('user-error', 'No topic given');
+  if (!Ed.sync?.started) ensureMemory();
+  const name = `${chatDir()}${stamp()}-${slug(topic as string)}.md`;
+  const b = await visitGptelNote(name, `# ${topic}\n\ncreated:: ${today()}\ngptel-preset:: assistant\n\n#chat\n\n${NEW_PROMPT}`);
   if (!b) return false;
   b.pt = b.rope.length;
   if (E.evil && EC.stateOf(b) && EC.stateOf(b) !== 'insert') EC.enterInsert(b, 1, false);
   return b;
 });
-function chatFiles() { return Ed.Store.list().filter(n => n.startsWith(chatDir()) && n !== memoryFile() && n.endsWith('.org')).sort().reverse(); }
-function chatTitle(n: string) { const m = /^#\+title:\s*(.*)$/mi.exec((Ed.Store.get(n) || '').slice(0, 2000)); return m ? m[1].trim() : n; }
+type ChatFile = [path: string, title: string];
+async function chatFiles(): Promise<ChatFile[]> {
+  if (Ed.sync?.started) return await chatRpc('gptel-note-files') as ChatFile[];
+  return Ed.Store.list().filter(n => n.startsWith(chatDir()) && n !== memoryFile() && MARKDOWN_FILE.test(n)).sort().reverse().map(n =>
+    [n, /^# (.+)$/m.exec((Ed.Store.get(n) || '').slice(0, 2000))?.[1].trim() || n]);
+}
 CMD('gptel-chat-open', async () => {
-  const files = chatFiles(); if (!files.length) signal('user-error', 'No saved chats yet (gptel-chat starts one)');
-  const byTitle = new Map(files.map((n): [string, string] => [`${chatTitle(n)}  (${n.slice(chatDir().length)})`, n]));
+  const files = await chatFiles(); if (!files.length) signal('user-error', 'No saved chats yet (gptel-chat starts one)');
+  const byTitle = new Map(files.map(([n, title]): [string, string] => [`${title}  (${n})`, n]));
   const pick = await Ed.readMini('Chat: ', '', () => [...byTitle.keys()], { require: true, kind: 'gptel-chat', keepOrder: true });
   return [byTitle.get(pick) || pick];
-}, 'FILE', 'Open a saved chat by title.', ([n]: SchemeValue[]) => visitChat(str(n)));
+}, 'FILE', 'Open a saved Markdown chat by title.', ([n]: SchemeValue[]) => Ed.visit(str(n)));
 
-/* The attached plain chat is backed by the daemon log; legacy gptel Org chats still open as files. */
+/* The attached plain chat is backed by the daemon log, not a draft file. */
 function requireChatConnection() {
   if (!Ed.sync?.started)
     return signal('user-error', `Plain AI chat needs edwind to keep its session log and enforce model disclosure policy. ${START_EDWIND}`);
@@ -1299,6 +1342,15 @@ async function openChatView(cmd: string, ...args: unknown[]) {
 }
 CMD('ai-chat', chatInput('AI chat topic: '), 'TOPIC',
   'Start a plain, log-backed chat in attached Edwin.', ([topic]: SchemeValue[]) => openChatView('ai-chat-new-view', str(topic)));
+CMD('ai-chat-export', '', '', 'Open an editable Markdown copy of the finalized AI chat; use write-file to save it.', async () => {
+  const source = cur();
+  const text = await chatRpc('ai-chat-export-markdown', [source.id]) as string;
+  const draft = Ed.getBufferCreate(L.call('generate-new-buffer-name', [`${source.name.slice(1, -1)}.md`]) as string);
+  draft.mode = 'markdown-mode';
+  draft.text = text;
+  Ed.setWindowBuffer(draft);
+  return false;
+});
 CMD('ai-chat-open', async () => {
   const ids = await chatRpc('ai-chat-view-list') as string[];
   if (!ids.length) signal('user-error', 'No AI chats; use M-x ai-chat or import one');
@@ -1306,13 +1358,10 @@ CMD('ai-chat-open', async () => {
   const name = await Ed.readMini('AI chat: ', '', () => [...names.keys()], { require: true, kind: 'ai-chat', keepOrder: true });
   return [names.get(name)];
 }, 'NAME', 'Reopen a plain chat without changing its history.', ([id]: SchemeValue[]) => openChatView('ai-chat-reopen-view', str(id)));
-CMD('ai-chat-import-org', chatInput('Extra Org answer label (optional): '), 'LABEL',
-  'Read the current Org chat into a new local session without altering the Org file.', ([label]: SchemeValue[]) =>
-    openChatView('ai-chat-import-org-view', E.current.id, str(label)));
 CMD('ai-chat-import-pi', chatInput('Saved pi session name: '), 'NAME',
   'Read a saved edwind pi log into a new local session; it remains available to pi.', ([name]: SchemeValue[]) =>
     openChatView('ai-chat-import-pi-view', str(name)));
-CMD('gptel-edit-memory', '', '', 'Visit the assistant memory file.', () => { ensureMemory(); return visitChat(memoryFile()); });
+CMD('gptel-edit-memory', '', '', 'Visit the assistant memory file.', () => visitGptelNote(memoryFile(), MEMORY_HEADING));
 CMD('gptel-set-preset', async () => [await Ed.readMini('Preset: ', '', () => Object.keys(presets), { require: true, kind: 'gptel-preset', annotate: n => presets[n].description || '' })], 'NAME', 'Make NAME the active preset.', ([n]: SchemeValue[]) => {
   presetNamed(str(n)); L.set('gptel-preset', n); Ed.message(`gptel preset: ${n}`); return false;
 });
@@ -1505,7 +1554,8 @@ D('gptel-make-preset', 'NAME &rest PLIST', 'Define a preset: :description :syste
   return intern(name);
 });
 D('gptel-presets', '', 'Names of the defined presets.', () => listOf(Object.keys(presets)));
-D('gptel-chat-buffer?', '&optional BUFFER', '#t when BUFFER is a gptel chat buffer.', ([b]: SchemeValue[]) => isChat(b === undefined ? cur() : Ed.toBuffer(b)));
+D('gptel-chat-buffer?', '&optional BUFFER NOTES-ROOT', '#t when BUFFER is a GPTel chat buffer.', ([b, root]: SchemeValue[]) =>
+  isChat(b === undefined ? cur() : Ed.toBuffer(b), typeof root === 'string' ? root : undefined));
 
 /* Native standalone boot calls this for entry points otherwise installed only by edwind.
    Do not advertise agent hub or steering capabilities to attached frames that lack them. */

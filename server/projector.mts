@@ -1,8 +1,8 @@
 // The note projector: edwind tells brain what each note file holds (brain's docs/API.md, POST /v1/projection), so
 // brain knows the notes, their ids and their links while the text stays in the files. One record per file: the
-// entries that have an Org id (the file, a heading) with title, aliases, tags, the id above and the link names
-// written under them. A file without ids sends an empty record, as a file that is gone does; brain drops what
-// the path listed before.
+// entries that have a Markdown id (in front matter or on a heading) with title, aliases, tags, the id above
+// and the Brain links written under them. A file without ids sends an empty record, as a file that is gone does;
+// brain drops what the path listed before.
 //
 // Only saved text is projected: a file open in a buffer with unsaved changes waits for its save. A ledger in
 // stateDir (path -> hash of the record brain last took) says what is owed, so a restart sends only what changed
@@ -26,6 +26,7 @@ import { Credential } from './models.mts';
 import { brainRequest } from './brain.mts';
 import type { Server, Log } from './main.mts';
 import type { Notes, IndexEntry } from './notes.mts';
+import { NOTE_EXT } from './notes-parse.mts';
 import type { ParseResult } from './notes-parse.mts';
 
 export const name = 'projector';
@@ -40,8 +41,6 @@ const ANSWER_BYTES = 64 * 1024;
 const MAX_ID = 200, MAX_TITLE = 1000, MAX_NAME = 1000, MAX_LINK = 2048;
 /* A tag as brain takes one: up to 64 characters, none of them white space or one of " ( ) , : and the first not + - or a dot. */
 export const TAG = /^[^\s"(),:+.\-][^\s"(),:]{0,63}$/u;
-/* A link target that names something by a scheme (task:12, doi:…); `id:` links are the index's kind 'title'. */
-const SCHEMED = /^[a-z][a-z0-9-]*:\S/i;
 /* Syncthing's copies of a conflicting edit carry the ids of the file they copy. */
 const CONFLICT = /\.sync-conflict-/;
 const REFUSED = new Set([400, 409, 413]);
@@ -62,30 +61,29 @@ export function recordOf(id: string, rec: ParseResult | null, tags: string[]): P
   if (!rec) return out;
   const byId = new Map<string, ProjectedNote>();
   const strings = (xs: string[]) => xs.filter(x => x.length <= MAX_NAME);
-  const note = (orgId: string | null, title: string, tags: string[], aliases: string[], parent: string | null): string | null => {
-    const oid = (orgId || '').trim();
-    if (!oid || oid.length > MAX_ID) return null;
-    if (byId.has(oid)) return oid;   // a copied heading: the first entry with the id is the note
-    const n: ProjectedNote = { id: oid, title: cut(title, MAX_TITLE) };
+  const note = (noteId: string | null, title: string, tags: string[], aliases: string[], parent: string | null): string | null => {
+    if (!noteId || noteId.length > MAX_ID) return null;
+    if (byId.has(noteId)) return noteId;   // a copied heading: the first entry with the id is the note
+    const n: ProjectedNote = { id: noteId, title: cut(title, MAX_TITLE) };
     if (aliases.length) n.aliases = strings(aliases);
     if (tags.length) n.tags = strings(tags);
-    if (parent && parent !== oid) n.parent = parent;
-    byId.set(oid, n); out.notes.push(n);
-    return oid;
+    if (parent && parent !== noteId) n.parent = parent;
+    byId.set(noteId, n); out.notes.push(n);
+    return noteId;
   };
-  const fileId = note(rec.file.orgId, rec.file.title ?? id, rec.file.tags, rec.file.aliases, null);
+  const fileId = note(rec.file.noteId, rec.file.title ?? id, rec.file.tags, rec.file.aliases, null);
   /* owners[i] is the note the text under heading i belongs to: its own id, else that of the nearest heading
      above that has one, else the file's. */
   const stack: { level: number; owner: string | null }[] = [], owners: { line: number; owner: string | null }[] = [];
   for (const h of rec.headings) {
     while (stack.length && stack[stack.length - 1].level >= h.level) stack.pop();
     const above = stack.length ? stack[stack.length - 1].owner : fileId;
-    const owner = note(h.orgId, h.title, h.tags, [], above) ?? above;
+    const owner = note(h.noteId, h.title, h.tags, [], above) ?? above;
     stack.push({ level: h.level, owner }); owners.push({ line: h.line, owner });
   }
   let at = -1;
   for (const l of rec.links) {
-    if (!(l.kind === 'title' || (l.kind === 'wiki' && SCHEMED.test(l.dst))) || l.dst.length > MAX_LINK) continue;
+    if (l.kind !== 'brain' || l.dst.length > MAX_LINK) continue;
     if (at >= 0 && owners[at].line > l.line) at = -1;
     while (at + 1 < owners.length && owners[at + 1].line <= l.line) at++;
     const owner = at >= 0 ? owners[at].owner : fileId;
@@ -125,7 +123,7 @@ export class Projector {
     try { saved = JSON.parse(fs.readFileSync(this.ledgerFile, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') this.log.warn('projector', { ledger: 'unreadable', error: e.message }); return; }
     /* A ledger kept for another brain says nothing about this one. */
     if (!saved || saved.v !== 1 || saved.to !== this.url.origin || !saved.files || typeof saved.files !== 'object') return;
-    for (const [id, h] of Object.entries(saved.files)) if (typeof h === 'string') this.ledger.set(id, h);
+    for (const [id, h] of Object.entries(saved.files)) if (NOTE_EXT.test(id) && typeof h === 'string') this.ledger.set(id, h);
   }
   save() {
     if (!this.dirty) return;

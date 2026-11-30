@@ -892,6 +892,7 @@ interface EdBuffer extends SchemeForeign {
   /* Closed folds, owner-supplied toggle targets, and the shared hidden-line prefix cache. */
   folds?: EdFold[] | null;
   _ownerFolds?: EdFold[];
+  restriction?: { s: number; e: number };
   _foldVer?: number;
   _foldPre?: { ver: number | undefined; n: number; pre: Int32Array };
   /* the visited file's stamp as the buffer last read or wrote it (host.files.stamp), and one a save over it
@@ -1419,7 +1420,7 @@ interface EdState {
 /* ---------- editor: hooks (Ed.hooks) ----------
    The seams other files plug into; editor-core calls each when set. Several files chain the previous one. */
 interface EdHooks {
-  /* the major mode for a buffer name (org.ts, markdown.ts) */
+  /* the major mode for a buffer name (markdown.ts) */
   modeFor?: ((name: string) => string | null | undefined) | null;
   /* Versioned non-text special-buffer structure, installed after shared metadata. */
   bufferMeta?: ((b: EdBuffer, locals: Record<string, unknown>, ver: number) => void) | null;
@@ -1455,9 +1456,9 @@ interface EdHooks {
   logFloor?: ((b: EdBuffer) => number) | null;
   /* the look of window W on B */
   look?: ((b: EdBuffer, w?: EdWindow) => EdLook) | null;
-  /* the lexer for a segment: classes and names for markdown/org text */
+  /* the lexer for a segment: classes and names for Markdown text */
   lexSeg?: ((b: EdBuffer, from: number, to: number, seg: unknown) => unknown) | null;
-  /* folding (org.ts) */
+  /* folding (markdown-outline.ts) */
   ellipsis?: ((b?: EdBuffer) => string) | null;
   foldEnd?: ((b: EdBuffer, e: number) => number) | null;
   lineTarget?: ((b: EdBuffer, line: number, c: unknown) => unknown) | null;
@@ -1584,7 +1585,6 @@ interface EdApi {
   };
   aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
   aiRewritePreview(patch: string, name?: string, review?: boolean): { key(k: string): boolean; close(): void };
-  parseGptelOrgChat(text: string, labels?: Iterable<string>): { role: 'user' | 'assistant'; content: string }[];
   /* the lexer's source, for the workers */
   LEX_SOURCE: string;
   /* the file store: the host's files, or its storage */
@@ -1611,6 +1611,9 @@ interface EdApi {
   deleteText(b: EdBuffer, s: number, e: number): string;
   replaceText(b: EdBuffer, s: number, e: number, str: string): void;
   resetLocalText(b: EdBuffer, rope: Rope): void;
+  restrictBuffer(b: EdBuffer, start?: number, end?: number): void;
+  revealFold(b: EdBuffer, pos: number): boolean;
+  clampPoint(b: EdBuffer, p: number): number;
   installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot): void;
   fileNotice(b: EdBuffer): string | null;
   applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;
@@ -1792,6 +1795,7 @@ interface EdApi {
   setLeaderKey(name: string): string;
   fileLabel(name: string): string;
   visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
+  openLocalFile(name: string, display: boolean): EdBuffer | null | Promise<EdBuffer | null>;
   /* Open without holding the interactive command loop. */
   visitInBackground(name: string): EdBuffer | null | Promise<EdBuffer | null | false>;
   beginFileVisit(display: boolean, background: boolean): { origin: EdBuffer | undefined; current(): boolean };
@@ -2579,27 +2583,11 @@ interface YasApi {
   expand(b: EdBuffer): Promise<boolean>;
   snippets: unknown;
 }
-/* stack.ts, org.ts, markdown.ts and ai.ts export more for the tests; the core reads none of it. */
+/* stack.ts, markdown.ts and ai.ts export more for the tests; the core reads none of it. */
 interface EdModuleExports {
   [name: string]: unknown;
 }
-/* org.ts, as brain.ts uses it: links, the Org id around point and the entry of one, new notes from a template. */
-interface OrgApi extends EdModuleExports {
-  linkAt(b: EdBuffer, p: number): { s: number; e: number; target: string; desc?: string } | null;
-  openLink(target: string): Promise<void>;
-  idAtPoint(b: EdBuffer): string | null;
-  gotoId(b: EdBuffer, id: string | null): void;
-  createNote(title: string): Promise<{ id: string; file: string; cursor: number }>;
-  visitNote(rel: string): EdBuffer | null | Promise<EdBuffer | null | false>;
-  /* the clock (a test sets it), dates as text, a date and a key read in the minibuffer */
-  ORG: { now(): Date };
-  strftime(format: string, d: Date): string;
-  /* org-read-date's reading of INPUT, from the day of BASE (now when absent); null for what is no date */
-  parseDate(input: string, base?: Date): { date: Date; time: string | null } | null;
-  readDate(prompt: string, def?: string): Promise<{ date: Date; time: string | null }>;
-  keyOf(prompt: string, keys: string[]): Promise<string>;
-}
-/* brain.ts, as org.ts follows links with it: open a node of brain by its reference, and the reference of the
+/* brain.ts, as Markdown follows links with it: open a node of brain by its reference, and the reference of the
    note with a title or alias (null with none, and where there is no edwind to ask). */
 interface BrainApi {
   open(ref: string, active?: () => boolean): Promise<EdBuffer | false>;
@@ -3121,7 +3109,7 @@ interface EdClaudeRuntime {
 
 /* ---------- globals ----------
    Set by the file named; read by the files after it in the load order (README: scheme runtime text
-   editor-core editor-prims evil-core pool complete extras stack ai evil-ex org markdown dired brain proc vc ot sync display,
+   editor-core editor-prims evil-core pool complete extras stack ai evil-ex markdown markdown-outline notes dired brain proc vc ot sync display,
    after host-browser.ts or the Node or native host). Module objects are typed as present: the readers that
    may run before them check globalThis.X first. */
 
@@ -3171,10 +3159,19 @@ declare var EdPoolWorker: object;   // server/worker.mts consumes it across the 
 declare var Complete: CompleteApi;
 declare var Yas: YasApi;
 declare var Stack: EdModuleExports & { projectDirectory(b: EdBuffer): string | null; projectFiles(dir: string | null): string[]; displayPath(path: string): string };
-/* ai.ts, org.ts, markdown.ts, brain.ts */
+/* ai.ts, markdown.ts, brain.ts */
 declare var EdAI: EdModuleExports;
-declare var Org: OrgApi;
+declare var Notes: NotesApi;
 declare var Markdown: EdModuleExports & {
+  linkAt(b: EdBuffer, p: number): { kind: string; s: number; e: number; target: string } | null;
+  openLink(target: string): Promise<void>;
+  isMarkdown(b: EdBuffer | null | undefined): boolean;
+  headingLevel(b: EdBuffer, lineStart: number): number;
+  headingOnLine(b: { rope: Rope; ver?: number }, lineStart: number, lineEnd: number, line: string): number;
+  headingIdPosition(b: { rope: Rope; ver?: number }, start: number, id: string): number;
+  headingIdentifier(line: string): string | null;
+  reveal(b: EdBuffer, pos: number): boolean;
+  fenceBounds(b: EdBuffer, lineStart: number): { start: number; end: number } | null;
   inFence(b: { rope: Rope; ver?: number; _mdf?: unknown; _mdfm?: unknown }, lineStart: number): boolean;
 };
 declare var Brain: BrainApi;

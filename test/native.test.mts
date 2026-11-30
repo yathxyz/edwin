@@ -165,33 +165,33 @@ test('host-native.ts routes previews through the native response callback withou
     readFile: () => assert.fail('preview must not use the synchronous full-file read'),
     readFileBytes: () => assert.fail('preview must not use the synchronous full-file read'),
     previewFile: (path: string, done: (bytes: Uint8Array | null) => void) => {
-      assert.equal(path, '/work/notes/sample.org');
+      assert.equal(path, '/work/notes/sample.md');
       replies.push(done);
     },
   } });
   for (const name of ['prelude', 'host-native']) vm.runInContext(coreSource(name, NATIVE_JS).text, ctx);
   vm.runInContext(coreSource('file-codec').text, ctx);
   const files: HostFiles = ctx.EdNativeHost.createHost().files;
-  const first = files.preview('./notes/sample.org');
-  const second = files.preview('notes/sample.org');
+  const first = files.preview('./notes/sample.md');
+  const second = files.preview('notes/sample.md');
   assert.equal(replies.length, 2);
   replies[1](null);
   assert.equal(await second, null);
   replies[0](new TextEncoder().encode('\uFEFFone\r\ntwo\r\n'));
   assert.equal(await first, 'one\ntwo\n');
-  const latin = files.preview('notes/sample.org');
+  const latin = files.preview('notes/sample.md');
   replies[2](new Uint8Array([0x63, 0x61, 0x66, 0xe9]));
   assert.equal(await latin, 'café');
-  const binary = files.preview('notes/sample.org');
+  const binary = files.preview('notes/sample.md');
   replies[3](new Uint8Array([0x61, 0, 0x62]));
   assert.equal(await binary, null);
-  const capped = files.preview('notes/sample.org');
+  const capped = files.preview('notes/sample.md');
   const prefix = new Uint8Array(65537).fill(0x61);
   prefix[65535] = 0xc3;
   prefix[65536] = 0xa9;
   replies[4](prefix);
   assert.equal(await capped, 'a'.repeat(65535), 'the lookahead is not part of the preview');
-  const exact = files.preview('notes/sample.org');
+  const exact = files.preview('notes/sample.md');
   replies[5](new Uint8Array(65536).fill(0x61));
   assert.equal(await exact, 'a'.repeat(65536), 'an exact-fit file is not truncated');
 });

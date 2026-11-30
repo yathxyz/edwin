@@ -22,7 +22,7 @@ interface Model {
 /* A rule's declarations as the face tables spell them. */
 type Spec = { fg?: string[]; bg?: string[]; w?: number; i?: number; u?: number; s?: number; box?: number; hide?: number; a?: number };
 
-/* Boot with a host that keeps the stylesheets the modes register (markdown.ts, org.ts), for the face checks. */
+/* Boot with a host that keeps the stylesheets the modes register, for the face checks. */
 const host = createHost({ workers: false });
 const sheets: Record<string, string> = {};
 host.page.addStyle = (id, css) => { sheets[id] = css; };
@@ -179,7 +179,7 @@ test('gj and gk move a folded visual selection between visible buffer lines in a
     const m = draw();
     expectSelection(pt);
     assert.deepEqual(rows(m).slice(0, 4).map(s => s.trimEnd()), [
-      head.slice(0, 60), head.slice(60) + ev('org-ellipsis'), tail.slice(0, 60), tail.slice(60),
+      head.slice(0, 60), head.slice(60) + ev('fold-ellipsis'), tail.slice(0, 60), tail.slice(60),
     ], 'the hidden selection has not exposed a body row');
     // The plain-buffer gj/gk bindings move by logical line, retaining column 64 on the second screen row.
     for (const [motion, dest, y] of [['gj', fold.e + 1 + 64, 3], ['gk', 64, 1]] as const) {
@@ -301,7 +301,7 @@ test('setting and clearing folds redisplays every window, including a cached fra
   try {
     await nextFrame(); // Finish setup's queued draw so it cannot mask a missing redisplay.
     expectRows(lines);
-    const before = draws, ellipsis = ev('org-ellipsis');
+    const before = draws, ellipsis = ev('fold-ellipsis');
     Ed.setBufferFolds(b, [{ s: 4, e: 11 }, { s: 19, e: 27 }]);
     await nextFrame(); // No keys, explicit render or focus change.
     expectRows(['call' + ellipsis, 'thought' + ellipsis, 'last']);
@@ -316,8 +316,8 @@ test('setting and clearing folds redisplays every window, including a cached fra
   }
 });
 
-test('empty-to-empty replacement preserves the Org visibility cycle and schedules no draw', async () => {
-  const b = await show('*empty outline*', 'org-mode', '* A\n* B\n');
+test('empty-to-empty replacement preserves the Markdown visibility cycle and schedules no draw', async () => {
+  const b = await show('*empty outline*', 'markdown-mode', '# A\n# B\n');
   await keys('S-TAB');
   assert.equal(E.echo, 'OVERVIEW');
   assert.deepEqual(Ed.getBufferFolds(b), []);
@@ -327,7 +327,7 @@ test('empty-to-empty replacement preserves the Org visibility cycle and schedule
 });
 
 test('native show-all with nothing folded does not redraw an unchanged passive frame', async () => {
-  const b = await show('*native passive*', 'org-mode', '* H\nbody');
+  const b = await show('*native passive*', 'markdown-mode', '# H\nbody');
   let draws = 0;
   const other = Ed.makeFrame(null, { buffer: b, backend: { size: backend.size, draw() { draws++; } } });
   try {
@@ -350,12 +350,12 @@ async function drawsDuring(action: () => void | Promise<void>) {
 }
 
 test('keyboard undo, redo and zR draw once each without owner folds', async () => {
-  const b = await show('*native keyboard draws*', 'org-mode', '* heading\nbody\n* next');
+  const b = await show('*native keyboard draws*', 'markdown-mode', '# heading\nbody\n# next');
   await type('A!'); await keys('ESC');
   const undo = await drawsDuring(() => keys('u'));
-  assert.equal(b.text, '* heading\nbody\n* next');
+  assert.equal(b.text, '# heading\nbody\n# next');
   const redo = await drawsDuring(() => keys('C-r'));
-  assert.equal(b.text, '* heading!\nbody\n* next');
+  assert.equal(b.text, '# heading!\nbody\n# next');
   await type('zM');
   assert.notEqual(row(model!, 1).trimEnd(), 'body');
   const open = await drawsDuring(() => type('zR'));
@@ -364,12 +364,12 @@ test('keyboard undo, redo and zR draw once each without owner folds', async () =
 });
 
 test('off-loop native folding and undo do not schedule draws without owner folds', async () => {
-  const b = await show('*native idle draws*', 'org-mode', '* heading\nbody\n* next');
+  const b = await show('*native idle draws*', 'markdown-mode', '# heading\nbody\n# next');
   await type('A!'); await keys('ESC');
   const fold = await drawsDuring(() => { ev('(evil-close-fold)'); });
   assert.ok(b.folds.length);
   const undo = await drawsDuring(() => { Ed.undoStep(b); });
-  assert.equal(b.text, '* heading\nbody\n* next');
+  assert.equal(b.text, '# heading\nbody\n# next');
   assert.deepEqual({ fold, undo }, { fold: 0, undo: 0 });
 });
 
@@ -390,32 +390,32 @@ test('a cursor on a folded empty heading leaves its ellipsis in both HTML and mo
   Ed.setBufferFolds(b, [{ s: 0, e: 5 }]);
   const lines = Ed.renderBuffer(b, { active: true, runs: true });
   assert.deepEqual(lines.map((l: Edwin) => l.text), ['', 'next']);
-  assert.deepEqual([lines[0].html.includes(`<span class="oe">${ev('org-ellipsis')}</span>`),
-    lines[0].runs.find((r: Edwin) => r.k === 'ell')?.t], [true, ev('org-ellipsis')]);
+  assert.deepEqual([lines[0].html.includes(`<span class="fold-ellipsis">${ev('fold-ellipsis')}</span>`),
+    lines[0].runs.find((r: Edwin) => r.k === 'ell')?.t], [true, ev('fold-ellipsis')]);
   assert.equal(draw().cursor!.x, 0);
 });
 
 test('native fold display at the heading newline keeps the pre-owner cursor behavior', async () => {
-  const b = await show('*native heading newline*', 'org-mode', '* H\nbody\n* Next');
+  const b = await show('*native heading newline*', 'markdown-mode', '# H\nbody\n# Next');
   await type('zc');
   b.pt = 3;
   const lines = Ed.renderBuffer(b, { active: true, runs: true });
-  assert.deepEqual(lines.map((l: Edwin) => l.text), ['* H', '* Next']);
-  assert.deepEqual([lines[0].html.includes('class="oe"'), lines[0].runs.some((r: Edwin) => r.k === 'ell')], [false, false]);
+  assert.deepEqual(lines.map((l: Edwin) => l.text), ['# H', '# Next']);
+  assert.deepEqual([lines[0].html.includes('class="fold-ellipsis"'), lines[0].runs.some((r: Edwin) => r.k === 'ell')], [false, false]);
 });
 
 test('Avy labels on heading newlines retain only owner fold indicators', async () => {
-  const b = await show('*Avy outlines*', 'org-mode', '* A\none\n* B\ntwo\n* C');
+  const b = await show('*Avy outlines*', 'markdown-mode', '# A\none\n# B\ntwo\n# C');
   Ed.setBufferFolds(b, [{ s: 3, e: 7 }]);
   b.pt = 8;
   await type('zc');
   const lines = Ed.renderBuffer(b, { active: true, runs: true, avy: new Map([[3, 'a'], [11, 'b']]) });
-  assert.deepEqual(lines.map((l: Edwin) => l.text), ['* A', '* B', '* C']);
+  assert.deepEqual(lines.map((l: Edwin) => l.text), ['# A', '# B', '# C']);
   for (const [i, label] of ['a', 'b'].entries()) {
     assert.ok(lines[i].html.includes(`>${label}</span>`));
-    assert.equal(lines[i].html.includes('class="oe"'), i === 0);
+    assert.equal(lines[i].html.includes('class="fold-ellipsis"'), i === 0);
     assert.deepEqual(lines[i].runs.filter((r: Edwin) => r.k === 'ell').map((r: Edwin) => r.t),
-      i === 0 ? [ev('org-ellipsis')] : []);
+      i === 0 ? [ev('fold-ellipsis')] : []);
   }
 });
 
@@ -503,7 +503,7 @@ test('appending and reinstalling owner folds in one task draws only the folded r
     Ed.setBufferFolds(b, both);
     assert.deepEqual(Ed.getBufferFolds(b), both);
     await nextDraw();
-    const header = 'call' + ev('org-ellipsis');
+    const header = 'call' + ev('fold-ellipsis');
     assert.deepEqual(draws, [[header, header]]);
   } finally { backend.draw = original; }
 });
@@ -629,7 +629,7 @@ test('model hit maps expire when a live split changes its geometry in place', as
   } finally { Ed.deleteOtherWindows(left); }
 });
 
-test('themes, set-face-color!, markdown and Org faces resolve to colours', async () => {
+test('themes, set-face-color! and Markdown faces resolve to colours', async () => {
   await show('d11.md', 'markdown-mode', '# Title\n\nsome *it* text\n', 12);
   let m = draw();
   assert.equal(faceAt(m, 2, 0).weight, 700);
@@ -644,9 +644,7 @@ test('themes, set-face-color!, markdown and Org faces resolve to colours', async
   D.setTheme(frame, 'light');
   const f = D.resolveFace('default markdown-code', 'light');
   assert.equal(f.bg, '#ece9e2', 'rgb(127 127 127 / 0.12) over the background');
-  assert.equal(D.resolveFace('default ohs', 'light').fg, D.PALETTE.light.bg, 'transparent text shows the background');
-  assert.deepEqual(D.glyphsOf({ text: '* h', runs: [{ s: 0, e: 1, cls: 'ob1' }, { s: 1, e: 3, cls: 'ol1' }] }).map((g: Edwin) => g.t), ['◉', ' ', 'h']);
-  assert.deepEqual(D.glyphsOf({ text: '*b*', runs: [{ s: 0, e: 1, cls: 'oh' }, { s: 1, e: 2, cls: 'obb' }, { s: 2, e: 3, cls: 'oh' }] }).map((g: Edwin) => g.w), [0, 1, 0]);
+  assert.ok(faceAt(draw(), 6, 2).italic, 'Markdown emphasis uses the italic face');
 });
 
 test('one theme setting reaches every frame: the terminal\'s, the window\'s and the page\'s', async () => {
@@ -1043,18 +1041,18 @@ test('FACES mirror the page and mode stylesheets, including unified and side-by-
   const fromCss: Record<string, Spec> = {};
   const add = (k: string, sp: Spec) => { fromCss[k] = Object.assign(fromCss[k] || {}, sp); };
   for (const [sel, sp] of rules(style)) if (SEL[sel]) add(SEL[sel], sp);
-  for (const id of ['markdown-css', 'org-css', 'dired-css', 'brain-css', 'vc-css', 'vc-git-css']) {
+  for (const id of ['markdown-css', 'dired-css', 'brain-css', 'vc-css', 'vc-git-css']) {
     assert.ok(sheets[id], id + ' was registered');
-    for (const [sel, sp] of rules(sheets[id])) { const m = /^\.text \.([\w-]+)$/.exec(sel); if (m) add(m[1], sp); }
+    for (const [sel, sp] of rules(sheets[id])) { const m = /^(?:\.text|:where\(\.text\)) \.([\w-]+)$/.exec(sel); if (m) add(m[1], sp); }
   }
   assert.ok(sheets['edwin-side-diff'], 'diff stylesheet was registered');
   for (const [sel, sp] of rules(sheets['edwin-side-diff'])) {
     const m = /\.text\.diff-pane .*?\.(diff-[\w-]+)/.exec(sel);
     if (m) add(m[1], sp);
   }
-  /* The default and area faces, the popup's background, bullets (drawn by ::after), and the sync,
-     job and inline ghost faces (in frame styles outside the sheets parsed above). */
-  const CELL_ONLY = new Set(['default', 'echo', 'corfu', 'rule', 'ml-sync', 'ml-job', 'ml-job-label', 'job-mark', 'inline-ghost', 'ob1', 'ob2', 'ob3', 'ob4', 'ob5']);
+  /* The default and area faces, the popup's background, and the sync, job and inline ghost
+     faces (in frame styles outside the sheets parsed above). */
+  const CELL_ONLY = new Set(['default', 'echo', 'corfu', 'rule', 'ml-sync', 'ml-job', 'ml-job-label', 'job-mark', 'inline-ghost']);
   for (const [k, spec] of Object.entries(D.FACES)) {
     if (CELL_ONLY.has(k)) continue;
     assert.ok(fromCss[k], `FACES.${k} has a rule in the stylesheets`);
@@ -1062,6 +1060,4 @@ test('FACES mirror the page and mode stylesheets, including unified and side-by-
     assert.deepEqual(mine, css, `FACES.${k}`);
   }
   for (const k of Object.keys(fromCss)) assert.ok(D.FACES[k], `the class ${k} has a face`);
-  /* The bullets' glyphs are the ::after content. */
-  for (let n = 1; n <= 5; n++) { const m = new RegExp(`\\.text \\.ob${n}::after \\{ content: "(.)"; \\}`).exec(sheets['org-css']); assert.equal(D.FACES['ob' + n].glyph, m![1]); }
 });

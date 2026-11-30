@@ -70,22 +70,36 @@ exit 2
 }
 
 #[test]
-fn standalone_babel_org_keys_remove_results_and_reset_note_environment() {
-    let d = workdir("standalone-babel-org");
-    let note = d.join("fixture.org");
+fn standalone_babel_markdown_keys_replace_remove_results_and_reset_session() {
+    let d = workdir("standalone-babel-keys");
+    let note = d.join("fixture.md");
     // A named environment keeps the reset message independent of the sandbox's absolute path.
-    let text = "#+name: example\n#+begin_src scheme :session org-test\n(list 1 2 3)\n#+end_src\n";
+    let text = r#"# Local blocks
+
+```scheme name=example env=key-test
+(if (environment-bound? (the-environment) 'fixture-counter)
+    (set! fixture-counter (+ fixture-counter 1))
+    (eval '(define fixture-counter 1) (the-environment)))
+fixture-counter
+```
+"#;
     std::fs::write(&note, text).unwrap();
-    let mut t = Pty::spawn(&d, &["+3", "fixture.org"], &[]);
+    let mut t = Pty::spawn(&d, &["+4", "fixture.md"], &[]);
     t.ready();
     t.keys_until("\x03\x03", b"Run example");
-    t.keys_until("y", b"example: (1 2 3)");
+    t.keys_until("y", b"example: 1");
+    t.keys_until("\x03\x03", b"Run example");
+    t.keys_until("y", b"example: 2");
     t.keys(":w\r");
-    t.wait_until("a saved Org result", |_| {
-        read(&note).contains("#+RESULTS: example\n: (1 2 3)\n").then_some(())
+    t.wait_until("exactly one saved result for the second run", |_| {
+        let saved = read(&note);
+        (saved.matches("```result").count() == 1 && saved.contains("```result {of=example}\n2\n```"))
+            .then_some(())
     });
-    t.keys_until("\x1bxbabel-reset-environment\r", b"Environment org-test is empty now");
-    t.keys("\x1bxbabel-remove-result\r:wq\r");
+    t.keys_until("\x03\x16r", b"Environment key-test is empty now");
+    t.keys_until("\x03\x16e", b"Run example");
+    t.keys_until("y", b"example: 1");
+    t.keys("\x03\x16k:wq\r");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(&note), text);
 }

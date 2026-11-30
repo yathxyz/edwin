@@ -137,7 +137,7 @@ function modeFor(name: string): string {
   if (/^\*(Help|Buffer List|Messages|Registers|Marks)\*$/.test(name)) return 'special-mode';
   return 'fundamental-mode';
 }
-const MODE_NAMES: Record<string, string> = { 'scheme-interaction-mode': 'Scheme Interaction', 'scheme-mode': 'Scheme', 'fundamental-mode': 'Fundamental', 'special-mode': 'Special', 'minibuffer-mode': 'Minibuffer', 'org-mode': 'Org', 'text-mode': 'Text' };
+const MODE_NAMES: Record<string, string> = { 'scheme-interaction-mode': 'Scheme Interaction', 'scheme-mode': 'Scheme', 'fundamental-mode': 'Fundamental', 'special-mode': 'Special', 'minibuffer-mode': 'Minibuffer', 'text-mode': 'Text' };
 /* The Lisp dialect of a buffer, by its major mode or the nearest mode it derives from: the lexer, the bracket
    guard, the list motions and the indenter read Lisp code in these and in no other buffer. Racket is read as Scheme.
    The modes besides Scheme's are scm/prog.scm's. */
@@ -743,6 +743,11 @@ function logEdit(b: Buffer, pos: number, del: string, ins: string, silent = fals
     } else if (!silent && log.length > 512 && (log.length & 127) === 0) trimLog(b);
   }
   // Owner offsets describe exactly one version of the text. Mode folds still follow the edit.
+  if (b.restriction) {
+    const end = pos + del.length, d = ins.length - del.length, q = b.restriction;
+    q.s = q.s <= pos ? q.s : q.s >= end ? q.s + d : pos;
+    q.e = q.e < pos ? q.e : q.e >= end ? q.e + d : pos + ins.length;
+  }
   if (b._ownerFolds) {
     b.folds = b.folds === b._ownerFolds ? [] : b.folds?.filter(f => !f.owner);
     b._ownerFolds = undefined;
@@ -1076,6 +1081,7 @@ function applyLineDiff(b: EdBuffer, text: string, origin?: string, limit?: numbe
 function resetLocalText(b: EdBuffer, rope: Rope) {
   globalThis.EdPool?.release(b);
   b.rope = rope;
+  b.restriction = undefined;
   b.ver++;
   clearEditLog(b); clearUndo(b);
   b.pt = Math.min(b.pt, rope.length);
@@ -1137,9 +1143,21 @@ function changedSince(b: EdBuffer, ver: number) {
   for (let j = log.length - 1; j > k; j--) { const e = log[j], a = e.pos - pre; then = then.slice(0, a) + e.del + then.slice(a + e.ins.length); }
   return then !== now;
 }
+function checkRestriction(b: EdBuffer, s: number, e: number) {
+  const q = b.restriction;
+  if (q && (s < q.s || e > q.e)) signal('args-out-of-range', 'Outside the narrowed buffer');
+}
+const clampPoint = (b: EdBuffer, p: number) => Math.max(b.restriction?.s ?? 0, Math.min(b.restriction?.e ?? b.rope.length, p));
+function restrictBuffer(b: EdBuffer, s?: number, e?: number) {
+  b.restriction = s === undefined || e === undefined ? undefined : { s, e };
+  b.pt = clampPoint(b, b.pt);
+  for (const w of allWindows()) if (w.buffer === b) { w.pt = clampPoint(b, w.pt); w.start = clampPoint(b, w.start); }
+  scheduleRender();
+}
 function insertText(b: EdBuffer, s: string) {
   if (!s) return;
   checkRO(b);
+  checkRestriction(b, b.pt, b.pt);
   editText(b, b.pt, 0, s);
   b.modified = true;
 }
@@ -1148,6 +1166,7 @@ function deleteText(b: EdBuffer, s: number, e: number) {
   s = Math.max(0, s); e = Math.min(b.rope.length, e);
   if (s === e) return '';
   checkRO(b);
+  checkRestriction(b, s, e);
   const gone = editText(b, s, e - s, '');
   b.modified = true;
   return gone;
@@ -1156,6 +1175,7 @@ function deleteText(b: EdBuffer, s: number, e: number) {
    read-only buffer refuses before point moves. */
 function replaceText(b: EdBuffer, s: number, e: number, str: string) {
   if (s !== e || str) checkRO(b);
+  checkRestriction(b, s, e);
   const pt = b.pt;
   b.pt = s; deleteText(b, s, e); b.pt = s; insertText(b, str);
   b.pt = pt >= e ? pt - (e - s) + str.length : Math.min(pt, s + str.length);
@@ -1767,7 +1787,7 @@ const ELISP_INDENT: Record<string, IndentMethod> = {
   'evil-define-command': 'defun', 'evil-define-motion': 'defun', 'evil-define-operator': 'defun', 'evil-define-text-object': 'defun',
   'transient-define-prefix': 'defun', 'transient-define-suffix': 'defun', 'transient-define-infix': 'defun',
   'transient-define-argument': 'defun', 'general-def': 'defun', 'evil-with-state': 'defun', 'gptel-make-openai': 1,
-  'gptel-make-preset': 1, 'org-with-remote-undo': 1 };
+  'gptel-make-preset': 1 };
 /* Common Lisp's forms as Emacs 31's lisp-mode indents them (common-lisp-indent-function, cl-indent.el), each spec
    reduced to its number of distinguished arguments: cl-indent puts each of those at +4 and the first body form at +2,
    and the rest under the line before. cond's spec, (&rest (&whole 2 &rest 1)), is 0 here: its first clause at +2 and
@@ -2930,6 +2950,7 @@ async function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedC
     E.lastCommand = E.thisCommand;
     if (!E.keepPrefix) { E.prefixArg = null; E.uArg = false; E.uDigits = null; }
     try { if (hooks.postCommand) hooks.postCommand(def, b, failed); } catch (e) { reportError(e); }
+    if (E.win?.restriction) E.win.pt = clampPoint(E.win, E.win.pt);
     try { L.resetOps(); L.runHook('post-command-hook'); } catch (e) { reportError(e); }
     if (windowLayout() !== layout) try { L.resetOps(); L.runHook('window-configuration-change-hook'); } catch (e) { reportError(e); }
   }
@@ -3076,17 +3097,18 @@ function isearchFind(next: boolean) {
   const fold = s.str === s.str.toLowerCase();
   const needle = s.str;
   const re = fold ? new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
-  let i: number;
+  let i: number; const q = b.restriction, min = q?.s ?? 0, max = q?.e ?? b.rope.length;
   if (s.dir > 0) {
-    const from = s.failing && next ? 0 : next ? b.pt : (s.match ? s.match[0] : s.origin);
+    const from = s.failing && next ? min : next ? b.pt : (s.match ? s.match[0] : s.origin);
     if (s.failing && next) s.wrapped = true;
     i = isearchIndex(b, re, needle, from, 1);
-    if (i >= 0) { s.match = [i, i + needle.length]; b.pt = s.match[1]; s.failing = false; } else s.failing = true;
+    if (i >= 0 && (!q || i >= min && i + needle.length <= max)) { s.match = [i, i + needle.length]; b.pt = s.match[1]; s.failing = false; } else s.failing = true;
   } else {
-    const from = s.failing && next ? b.rope.length : next ? (s.match ? s.match[0] - 1 : b.pt - 1) : (s.match ? s.match[0] : s.origin);
+    const from = s.failing && next ? (q ? max - needle.length : max) : next ? (s.match ? s.match[0] - 1 : b.pt - 1) : (s.match ? s.match[0] : s.origin);
     if (s.failing && next) s.wrapped = true;
-    i = from < 0 ? -1 : isearchIndex(b, re, needle, from, -1);
-    if (i >= 0) { s.match = [i, i + needle.length]; b.pt = i; s.failing = false; } else s.failing = true;
+    const start = q ? Math.min(from, max - needle.length) : from;
+    i = start < min ? -1 : isearchIndex(b, re, needle, start, -1);
+    if (i >= 0 && (!q || i >= min && i + needle.length <= max)) { s.match = [i, i + needle.length]; b.pt = i; s.failing = false; } else s.failing = true;
   }
 }
 function isearchExit() {
@@ -3114,8 +3136,8 @@ function isearchKey(k: string) {
   if (k === 'DEL') { const p = s.stack.pop() as EcIsearchFrame | undefined; if (p) { Object.assign(s, p); b.pt = p.pt; } else ding(); return true; }
   if (k === 'RET') { isearchExit(); return true; }
   if (k === 'C-w') {
-    const end = s.match ? s.match[1] : b.pt; let e = end; while (e < b.rope.length && /\w/.test(b.rope.at(e)!)) e++;
-    if (e === end && e < b.rope.length) e++;
+    const end = s.match ? s.match[1] : b.pt; const max = b.restriction?.e ?? b.rope.length; let e = end; while (e < max && /\w/.test(b.rope.at(e)!)) e++;
+    if (e === end && e < max) e++;
     save(); s.str += b.rope.slice(end, e); isearchFind(false); return true;
   }
   const ch = keyChar(k);
@@ -3216,6 +3238,12 @@ function foldEndingAt(folds: EdFold[], le: number) {
   return null;
 }
 const foldsOf = (b: EdBuffer) => b.folds && b.folds.length ? b.folds : null;
+function revealFold(b: EdBuffer, p: number) {
+  const folds = foldsOf(b), f = folds && foldAt(folds, bol(b.rope, p));
+  if (!f) return false;
+  b.folds = folds!.filter(x => x !== f); b._foldVer = (b._foldVer || 0) + 1;
+  scheduleRender(); return true;
+}
 function clearFoldWindowCaches(b: EdBuffer, f: EdFrame | null) {
   for (const w of leaves((f || E.implicit).wroot)) if (w.buffer === b) {
     w._lcache = w._mcache = null;
@@ -3267,7 +3295,7 @@ function foldPrefix(b: EdBuffer, F: EdFold[]) {
   return c.pre;
 }
 /* Line numbers that count shown lines only: the line of P, or of the headline that hides it. */
-function vLineNo(b: EdBuffer, p: number) {
+function visibleLineNo(b: EdBuffer, p: number) {
   const F = foldsOf(b); if (!F) return lineNoB(b, p);
   const pre = foldPrefix(b, F);
   let lo = 0, hi = F.length;
@@ -3276,14 +3304,24 @@ function vLineNo(b: EdBuffer, p: number) {
   return lineNoB(b, p) - pre[lo];
 }
 /* Start of the Nth shown line. */
-function vLineStart(b: EdBuffer, n: number) {
+function visibleLineStart(b: EdBuffer, n: number) {
   const F = foldsOf(b); if (!F) return lineStartB(b, n);
   const pre = foldPrefix(b, F);
   let lo = 0, hi = F.length;
   while (lo < hi) { const mid = (lo + hi) >> 1; if (lineNoB(b, F[mid].s) - pre[mid] < n) lo = mid + 1; else hi = mid; }
   return lineStartB(b, n + pre[lo]);
 }
-function vLineCount(b: EdBuffer) { const F = foldsOf(b); if (!F) return lineCountB(b); return lineCountB(b) - foldPrefix(b, F)[F.length]; }
+function vLineNo(b: EdBuffer, p: number) {
+  return visibleLineNo(b, p) - (b.restriction ? visibleLineNo(b, b.restriction.s) - 1 : 0);
+}
+function vLineStart(b: EdBuffer, n: number) {
+  const q = b.restriction;
+  return q ? Math.min(bol(b.rope, q.e), visibleLineStart(b, n + visibleLineNo(b, q.s) - 1)) : visibleLineStart(b, n);
+}
+function vLineCount(b: EdBuffer) {
+  if (b.restriction) return vLineNo(b, b.restriction.e);
+  const F = foldsOf(b); if (!F) return lineCountB(b); return lineCountB(b) - foldPrefix(b, F)[F.length];
+}
 const BYTE_CLASS_COUNT = 256;
 // Compare by index: array iteration methods such as every() skip sparse slots.
 function sameClassNames(a: string[], b: string[]) {
@@ -3336,12 +3374,11 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts & { runs: true }): EcRendered
 function renderBuffer(b: EdBuffer, o: EcRenderOpts): EcRendered | string;
 function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
   if (b.fileFormat?.binary) return renderBinary(b, o);
-  const r = b.rope, n = r.length;
-  const lines = o.lines !== false;
-  const pt = o.pt === undefined ? b.pt : o.pt;
+  const r = b.rope, lines = o.lines !== false, q = lines ? b.restriction : undefined;
+  const n = q?.e ?? r.length, pt = o.pt === undefined ? b.pt : o.pt;
   const curLine = lines ? lineNoB(b, pt) : 1;
   const folds = lines && !o.unfolded ? foldsOf(b) : null;
-  let ls = lines ? bol(r, Math.max(0, Math.min(o.from || 0, n))) : 0;
+  let ls = lines ? bol(r, Math.max(q?.s ?? 0, Math.min(o.from || 0, n))) : 0;
   if (folds) { const f = foldAt(folds, ls); if (f) ls = Math.min(n, f.e + 1); }
   const count = lines ? (o.count || 1e9) : 1e9;
   let endPos = ls, cnt = 0;
@@ -3356,13 +3393,13 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
   const t = { charAt: (k: number) => seg.charAt(k - from), slice: (a: number, z: number) => seg.slice(a - from, z - from) };
   const eolS = (p: number) => { const q = seg.indexOf('\n', p - from); return q < 0 ? to : q + from; };
   const cls = isLisp(b) && !b.minibuf ? lexOf(b, true) : null;
-  /* A mode's own lexer (hooks.lexSeg, org.ts) classifies the shown segment: ECLS is indexed from FROM
+  /* A mode's own lexer (hooks.lexSeg) classifies the shown segment: ECLS is indexed from FROM
      and named by its own table. */
   const ext = !cls && lines && hooks.lexSeg ? hooks.lexSeg(b, from, to, seg) as EcLexSeg : null;
   const ecls = ext ? ext.cls : null, names = ext ? ext.names : CLS_NAMES;
   const ellT = folds ? String(hooks.ellipsis ? hooks.ellipsis(b) : '...') : '';
   const adornments = lines ? hooks.lineAdornments?.(b) : undefined;
-  const ell = folds ? `<span class="oe">${esc(ellT)}</span>` : '';
+  const ell = folds ? `<span class="fold-ellipsis">${esc(ellT)}</span>` : '';
   const flags = computeFlags(b, o, from, to, seg);
   if (cls && o.active) parenFlags(b, cls, flags, o.onChar, from, to);
   const depths = cls && b._ld && truthy(L.get('rainbow-delimiters-enabled')) ? b._ld as Uint8Array : null;
@@ -3463,7 +3500,7 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
       if (k === le) {
         flush(k);
         if (!secondary && le < n && (flags[le - from] & FLAG.REGION)) { if (R) R.push({ s: le - ls, e: le - ls, cls: 'rg eolsel', k: 'eol', t: ' ' }); if (wantHtml) html += `<span class="rg eolsel" data-o="${le - rel}"> </span>`; }
-        if (folds && foldEndingAt(folds, le)) { if (R) R.push({ s: le - ls, e: le - ls, cls: 'oe', k: 'ell', t: ellT }); if (wantHtml) html += ell; }
+        if (folds && foldEndingAt(folds, le)) { if (R) R.push({ s: le - ls, e: le - ls, cls: 'fold-ellipsis', k: 'ell', t: ellT }); if (wantHtml) html += ell; }
         break;
       }
       if (k > start && kb[k - ls] !== kb[start - ls]) { flush(k); start = k; }
@@ -3499,7 +3536,7 @@ function completeOwnerIndicators(out: EcRendered, folds: EdFold[], from: number,
     // Closed folds are disjoint: a heading newline in the rendered interval belongs to a visible row.
     const line = out.findLast(row => row.o <= p)!;
     if (line.html !== undefined) line.html += html;
-    if (line.runs) line.runs = line.runs.concat({ s: p - line.o, e: p - line.o, cls: 'oe', k: 'ell', t: text });
+    if (line.runs) line.runs = line.runs.concat({ s: p - line.o, e: p - line.o, cls: 'fold-ellipsis', k: 'ell', t: text });
   }
   add(pt);
   if (avy) for (const p of avy.keys()) if (p !== pt) add(p);
@@ -4182,11 +4219,12 @@ ${markDocstrings}
 ${forwardSexp}
 ${parenDepths}`;
 globalThis.Ed = {
+  clampPoint, restrictBuffer,
   E, hooks, host, Frame, FrameState, makeFrame, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
   applyCursorEdits,
-  setBufferFolds, getBufferFolds,
+  setBufferFolds, getBufferFolds, revealFold,
   applyBackgroundEdit, applyBackgroundEdits,
   resetLocalText, installDiskFile, fileNotice,
   localized, localize, makeLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,

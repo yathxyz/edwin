@@ -293,11 +293,15 @@ test('inline completion sends a bounded current-file window and only explicitly 
   }
 });
 
-test('an imported Org turn stays out of the next remote prompt', async t => {
+test('an imported pi turn stays out of the next remote prompt', async t => {
   const frame = await connect(t, 'frame');
-  fs.writeFileSync(note('archived.org'), '* Archived question\n** Fixture\nArchived answer.\n');
-  assert.equal((await frame.open('archived.org')).error, null);
-  const id = value(await frame.call('ai-chat-import-org-view', ['archived.org', 'Fixture']));
+  const piDir = path.join(dir.dirs.state, 'pi');
+  fs.mkdirSync(piDir, { recursive: true });
+  fs.writeFileSync(path.join(piDir, 'archived.json'), q({ messages: [
+    { role: 'user', content: 'Archived question' },
+    { role: 'assistant', content: 'Archived answer.' },
+  ] }), { mode: 0o600 });
+  const id = value(await frame.call('ai-chat-import-pi-view', ['archived']));
   assert.match((await frame.open(id)).text!, /Archived question[\s\S]*Archived answer/);
   assert.equal(await form(frame, `(assq-ref (job-wait (ai-chat-submit (ai-chat-session)
     "Fresh question" ${backend('after-import')})) 'reason)`, id), 'done');

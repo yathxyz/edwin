@@ -3,7 +3,7 @@
 
    The core files are classic scripts that keep their state in globals, so loadEdwin runs them in this
    process's global scope, once per process. With no page the core is headless: redisplay is skipped and
-   no frame exists; buffers, keymaps, the command loop, Evil, ex, Org, Scheme and undo run unchanged.
+   no frame exists; buffers, keymaps, the command loop, Evil, ex, Markdown, Scheme and undo run unchanged.
 
    Storage is in memory unless a store is passed in. config reads the shipped Scheme from scm/;
    userConfig and readFile read the user's files (CONFIG_DIR/init.scm, and files for load and require). */
@@ -19,7 +19,7 @@ const ROOT = path.join(SRC, '..');
 const WORKER_FILE = path.join(ROOT, 'server', 'worker.mts');
 const JOBS_FILE = path.join(ROOT, 'server', 'jobs.mts');
 /* The core, in load order: the order of the script tags in index.html. */
-const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core', 'multiple-cursors', 'editor-prims', 'evil-core', 'pool', 'jobs', 'job-activity', 'complete', 'extras', 'project-grep', 'stack', 'ai', 'evil-ex', 'org', 'markdown', 'inline-images', 'dired', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'proc', 'vc', 'vc-diff', 'vc-git', 'vc-jj', 'compile', 'lsp-rpc', 'syntax', 'editorconfig', 'format', 'lsp', 'ot', 'sync', 'scheme-dev', 'scheme-repl', 'history-view', 'window-tabs', 'window-layouts', 'display', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
+const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core', 'multiple-cursors', 'editor-prims', 'evil-core', 'pool', 'jobs', 'job-activity', 'complete', 'extras', 'project-grep', 'stack', 'ai', 'evil-ex', 'markdown', 'markdown-outline', 'notes', 'inline-images', 'dired', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'proc', 'vc', 'vc-diff', 'vc-git', 'vc-jj', 'compile', 'lsp-rpc', 'syntax', 'editorconfig', 'format', 'lsp', 'ot', 'sync', 'scheme-dev', 'scheme-repl', 'history-view', 'window-tabs', 'window-layouts', 'display', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
 
 /* The host's shape, as src/core.d.ts has it (EdHost and its parts) for the Node host; core.d.ts is not part of
    this program, so the names here are this file's own. */

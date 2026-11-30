@@ -26,8 +26,9 @@ for a peer you've configured to stay local.
    do not launch another process. A peer that needs permission pauses at the
    same review command; `yes` grants the displayed **once-only** option. A
    resolver may deny a request but may not skip live review.
-3. `M-x ai-chat-export-to-agent` is a separate turn. It sends only original
-   typed user messages, after `M-x ai-review-disclosure` shows the exact text.
+3. `M-x ai-chat-export-to-agent` is a separate turn. It sends a Markdown
+   document containing only original typed user messages, after
+   `M-x ai-review-disclosure` shows the exact text.
    Scheme-supplied prompts (including hook continuations), imports, replays,
    replies, files and tool results are not exported.
    For any other continuity, type a summary you have reviewed yourself.

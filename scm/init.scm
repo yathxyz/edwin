@@ -120,14 +120,13 @@
 (desktop-only citar-open "SPC y o" "citar: open a reference")
 (desktop-only embark-act "SPC e a" "embark-act")
 (desktop-only devdocs-lookup "SPC h d" "devdocs")
-(desktop-only org-journal-new-entry "SPC n j j" "org-journal")
 
 ;;;; Leader keys (general.el)
 
 ;; SPC, then the group letter, as in init-evil.el; pause after SPC to see
 ;; what comes next.  Edwin adds groups of its own where they do not
 ;; collide: w windows, t toggles, b buffers, f files, h help, m eval.
-;; Brain, Org and gptel commands come from their shipped modules.  Normal and Visual state only, as
+;; Brain, Markdown and gptel commands come from their shipped modules.  Normal and Visual state only, as
 ;; general.el's :states; after an operator SPC is a motion again (d SPC).
 (evil-define-key '(normal visual) 'global
   ;; files and buffers
@@ -170,8 +169,8 @@
   "SPC n r b" 'brain-backlinks
   "SPC n r d t" 'dailies-goto-today
   "SPC n r d d" 'dailies-goto-date
-  "SPC n j j" 'org-journal-new-entry ; desktop only
-  "SPC m I" 'org-id-get-create
+  "SPC n j j" 'journal-today
+  "SPC m I" 'note-id-get-create
   "SPC m a" 'brain-agenda
   "SPC o"   'brain-task-capture
   ;; eval
@@ -248,9 +247,9 @@
 ;;;; Snippets (yasnippet)
 
 ;; TAB after the key expands it; ${1:name} is asked for in the minibuffer,
-;; $0 is where point ends.  The org src block is the desktop's one snippet.
-(define-snippet 'org-mode "src" "#+begin_src ${1:language}\n$0\n#+end_src" "source block")
-(define-snippet 'org-mode "jjs" "#+begin_src ${1:language}\n$0\n#+end_src" "source block (desktop key)")
+;; $0 is where point ends.
+(define-snippet 'markdown-mode "src" "```${1:language}\n$0\n```" "source block")
+(define-snippet 'markdown-mode "jjs" "```${1:language}\n$0\n```" "source block (desktop key)")
 (define-snippet 'scheme-mode "scm" "(define (${1:name} ${2:args})\n  $0)" "procedure")
 ;; Scheme only, and a key no word starts with: el would take TAB from else.
 (define-snippet 'scheme-mode "defcmd" "(define-command (${1:name})\n  \"${2:doc}\"\n  (interactive)\n  $0)" "command")

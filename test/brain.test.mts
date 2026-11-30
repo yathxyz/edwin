@@ -1,9 +1,9 @@
 // Nodes and tasks from brain (src/brain.ts, server/brain.mts) in a served Edwin against a real edwind and a
 // loopback stand-in for brain: edwind sends the read token and logs neither it nor what was asked; brain's
 // refusal and an edwind with no brain to read are told apart; brain-node-find names nodes as they are typed and
-// opens a note as its file and anything else as a record; brain-node-insert links by id: or brain:, in Org and
-// Markdown, and makes the note a new title names; brain-backlinks follows point; id: and title links find
-// what only brain knows; a daily is made on disk through edwind. Tasks: edwind reads with the read token and
+// opens a note as its file and anything else as a Markdown record. brain-node-insert links to Brain IDs and
+// creates Markdown notes; backlinks follow point and Markdown ID links prefer indexed notes. A daily is
+// made on disk through edwind. Tasks: edwind reads with the read token and
 // writes with the task token, a task's fields only; the agenda shows the week and every open task; its keys
 // change the task at point against the revision shown, say what brain replaced and what it refused;
 // a task is written in a buffer of its own, its fields in the front matter, from a selection and the note's id.
@@ -23,17 +23,18 @@ type EdwinCore = any; // any: Edwin's core (src) is outside this program's types
 
 const require = createRequire(import.meta.url);
 const { createHost, loadEdwin, memoryStorage } = require('../src/host-node.cts');
+const runtime = globalThis as unknown as { L: EdwinCore; Notes: EdwinCore };
 
 const TOKEN = 'brain-read-token-for-the-tests-0123456789', TASK_TOKEN = 'brain-task-token-for-the-tests-9876543210';
 const NOTES_TOKEN = 'brain-notes-token-for-the-tests-1204987653';
-interface Node { id: string; kind: string; title: string; aliases?: string[]; tags: string[]; org_id?: string; path?: string; body?: string; props?: Record<string, unknown>; links?: string[][]; revision?: number }
+interface Node { id: string; kind: string; title: string; aliases?: string[]; tags: string[]; noteId?: string; path?: string; body?: string; props?: Record<string, unknown>; links?: string[][]; revision?: number }
 const id = (n: number, tail = '') => `${String(n).repeat(8)}-0000-4000-8000-${(tail || String(n).repeat(12)).padStart(12, '0')}`;
-const ALPHA: Node = { id: id(1), kind: 'note', title: 'Alpha note', aliases: ['First letter'], tags: ['roam'], org_id: 'a-file', path: 'alpha.org' };
-const SECTION: Node = { id: id(2), kind: 'note', title: 'Section', tags: ['roam'], org_id: 'a-section', path: 'alpha.org' };
-const BETA: Node = { id: id(3), kind: 'note', title: 'Beta', tags: ['roam'], org_id: 'b-file', path: 'sub/beta.md' };
-const DEEP: Node = { id: id(4), kind: 'note', title: 'Deep heading', tags: ['roam'], org_id: 'deep-id', path: 'deep/only.org' };
+const ALPHA: Node = { id: id(1), kind: 'note', title: 'Alpha note', aliases: ['First letter'], tags: ['roam'], noteId: 'a-file', path: 'alpha.md' };
+const SECTION: Node = { id: id(2), kind: 'note', title: 'Section', tags: ['roam'], noteId: 'a-section', path: 'alpha.md' };
+const BETA: Node = { id: id(3), kind: 'note', title: 'Beta', tags: ['roam'], noteId: 'b-file', path: 'sub/beta.md' };
+const DEEP: Node = { id: id(4), kind: 'note', title: 'Deep heading', tags: ['roam'], noteId: 'deep-id', path: 'deep/only.md' };
 const TASK: Node = { id: id(5), kind: 'task', title: 'Ship the thing', tags: ['prv'], body: 'Do it.\n* a star line of the body\n', props: { status: 'open', priority: 2, nested: { x: 1 } } };
-const MEET_NOTE: Node = { id: id(6), kind: 'note', title: 'Meeting', tags: ['roam'], org_id: 'm-file', path: 'meeting.org' };
+const MEET_NOTE: Node = { id: id(6), kind: 'note', title: 'Meeting', tags: ['roam'], noteId: 'm-file', path: 'meeting.md' };
 const MEET_TASK: Node = { id: id(7), kind: 'task', title: 'Meeting', tags: ['prv'] };
 const STAND_1: Node = { id: id(8, 'a1'), kind: 'memory', title: 'Standup', tags: ['own'] };
 const STAND_2: Node = { id: id(8, 'a2'), kind: 'memory', title: 'Standup', tags: ['own'] };
@@ -41,9 +42,9 @@ const EXACT: Node = { id: id(8, 'b1'), kind: 'reference', title: 'Note', tags: [
 const WIP: Node = { id: id(8, 'b2'), kind: 'reference', title: '[WIP] Roadmap', tags: [] };
 /* FAR is a note no case opens before the one that follows a link to it; brain still has VANISHED and MISLAID,
    whose file and directory are gone. */
-const FAR: Node = { id: id(8, 'c1'), kind: 'note', title: 'Faraway', tags: ['roam'], org_id: 'far-id', path: 'far/away.org' };
-const VANISHED: Node = { id: id(8, 'c2'), kind: 'note', title: 'Vanished', tags: ['roam'], org_id: 'vanished-id', path: 'vanished.org' };
-const MISLAID: Node = { id: id(8, 'c3'), kind: 'note', title: 'Mislaid', tags: ['roam'], org_id: 'mislaid-id', path: 'nowhere/mislaid.org' };
+const FAR: Node = { id: id(8, 'c1'), kind: 'note', title: 'Faraway', tags: ['roam'], noteId: 'far-id', path: 'far/away.md' };
+const VANISHED: Node = { id: id(8, 'c2'), kind: 'note', title: 'Vanished', tags: ['roam'], noteId: 'vanished-id', path: 'vanished.md' };
+const MISLAID: Node = { id: id(8, 'c3'), kind: 'note', title: 'Mislaid', tags: ['roam'], noteId: 'mislaid-id', path: 'nowhere/mislaid.md' };
 const HELD: Node = { id: id(9, 'a1'), kind: 'note', title: 'Held note', tags: ['own'], body: '# Markdown\n\nExact text  \n', revision: 4 };
 const STALE: Node = { id: id(9, 'a2'), kind: 'note', title: 'Stale note', tags: [], body: 'Old text', revision: 6 };
 const TOMBSTONE: Node = { id: id(9, 'a3'), kind: 'note', title: 'Tombstone', tags: [], props: { sources: [] } };
@@ -51,22 +52,22 @@ const NODES = [ALPHA, SECTION, BETA, DEEP, TASK, MEET_NOTE, MEET_TASK, STAND_1, 
 ALPHA.links = [['linked from', BETA.id], ['linked from', TASK.id], ['links_to', SECTION.id]];
 TASK.links = [['about', ALPHA.id]];
 const byId = (i: string) => NODES.find(n => n.id === i)!;
-const row = (n: Node, alias: string | null = null) => ({ id: n.id, kind: n.kind, title: n.title, alias, tags: n.tags, org_id: n.org_id ?? null, path: n.path ?? null, updated_at: '2026-11-10T10:00:00Z' });
+const row = (n: Node, alias: string | null = null) => ({ id: n.id, kind: n.kind, title: n.title, alias, tags: n.tags, path: n.path ?? null, updated_at: '2026-11-10T10:00:00Z' });
 /* brain's GET /v1/titles: the nodes whose title or an alias holds q; with no q the two changed last. The query
    "al" is answered late and wrongly, as an answer that the next letters overtake. */
 const SLOW_MS = 400;
 function titles(q: string, kind: string | null) {
   const t = q.toLowerCase();
-  if (t === 'al') return [{ ...row(ALPHA), id: id(9), title: 'Alpha stale answer', org_id: 'stale', path: 'stale.org' }];
+  if (t === 'al') return [{ ...row(ALPHA), id: id(9), title: 'Alpha stale answer', path: 'stale.md' }];
   const rows = !t ? [row(TASK), row(ALPHA)] : NODES.flatMap(n => { if (n.title.toLowerCase().includes(t)) return [row(n)]; const a = (n.aliases || []).find(x => x.toLowerCase().includes(t)); return a ? [row(n, a)] : []; });
   return rows.filter(r => !kind || r.kind === kind);
 }
 function nodeOf(ref: string) {
-  const n = NODES.find(x => x.id === ref || (x.org_id && 'org-id:' + x.org_id === ref)), t = TASKS.find(x => x.id === ref);
+  const n = NODES.find(x => x.id === ref || (x.noteId && 'markdown-id:' + x.noteId === ref)), t = TASKS.find(x => x.id === ref);
   if (t) return { ...taskView(t), identifiers: [], links: [] };
   if (!n) return null;
   return { id: n.id, kind: n.kind, title: n.title, body: n.body ?? null, props: n.path ? { sources: [n.path] } : n.props ?? {}, tags: n.tags, trust: 'owner', revision: n.revision ?? 1, updated_at: '2026-11-10T10:00:00Z',
-    identifiers: n.org_id ? [{ scheme: 'org-id', value: n.org_id }] : [],
+    identifiers: n.noteId ? [{ scheme: 'markdown-id', value: n.noteId }] : [],
     links: (n.links || []).map(([rel, to], i) => ({ rel, forward: rel !== 'linked from', edge_id: `e${i}`, id: to, kind: byId(to).kind, title: byId(to).title, tags: byId(to).tags })) };
 }
 
@@ -225,29 +226,24 @@ const brain = http.createServer((req, res) => {
   });
 });
 
-const ALPHA_ORG = `:PROPERTIES:
-:ID:       a-file
-:ROAM_ALIASES: "First letter"
-:END:
-#+title: Alpha note
+const ALPHA_MD = `---
+id: a-file
+title: Alpha note
+aliases: ["First letter"]
+---
 
-Some text, and the id of the section quoted where no entry holds it:
-#+begin_example
-:ID:       a-section
-#+end_example
+Some text, and a heading example that does not name an entry:
 
-* Section
-:PROPERTIES:
-:ID:       a-section
-:END:
+~~~markdown
+# Quoted section {#a-section}
+~~~
+
+# Section {#a-section}
 Under the section.
-* Unknown to brain
-:PROPERTIES:
-:ID:       not-in-brain
-:END:
+# Unknown to brain {#not-in-brain}
 `;
-const DEEP_ORG = '#+title: Deep file\n\n* First\n** Deep heading\n:PROPERTIES:\n:ID: deep-id\n:END:\nDown here.\n* Last\n';
-const FAR_ORG = ':PROPERTIES:\n:ID: far-id\n:END:\n#+title: Faraway\n\nThe note as edwind has it.\n';
+const DEEP_MD = '# Deep file\n\n## First\n### Deep heading {#deep-id}\nDown here.\n## Last\n';
+const FAR_MD = '---\nid: "far-id"\ntitle: Faraway\n---\n\nThe note as edwind has it.\n';
 
 let dir: TestDir, child: EdwindChild, creds: string, url: string, Ed: EdwinCore, E: EdwinCore, L: EdwinCore, sync: EdwinCore;
 const note = (p: string, text: string) => { fs.mkdirSync(path.dirname(path.join(dir.dirs.notes, p)), { recursive: true }); fs.writeFileSync(path.join(dir.dirs.notes, p), text); };
@@ -300,15 +296,15 @@ before(async () => {
   url = await new Promise<string>(r => brain.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${(brain.address() as AddressInfo).port}`)));
   dir = makeDir({ brain: { url, readCredential: 'brain-read-token', taskCredential: 'brain-task-token', notesCredential: 'brain-notes-token', noteTags: ['prv'] }, logLevel: 'debug' });
   creds = makeCreds(dir);
-  note('alpha.org', ALPHA_ORG);
-  note('sub/beta.md', '---\nid: b-file\ntitle: Beta\n---\n\nSee [Alpha](id:a-file).\n');
-  note('deep/only.org', DEEP_ORG);
-  note('host.org', '#+title: Host\n\n');
-  note('far/away.org', FAR_ORG);
+  note('alpha.md', ALPHA_MD);
+  note('sub/beta.md', '---\nid: b-file\ntitle: Beta\n---\n\nSee [Alpha](brain:markdown-id:a-file).\n');
+  note('deep/only.md', DEEP_MD);
+  note('host.md', '# Host\n\n');
+  note('far/away.md', FAR_MD);
   note('page.md', '# Page\n\n');
   child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: creds } });
   const host = createHost({ storage: memoryStorage(), workers: false });
-  Ed = loadEdwin(host); E = Ed.E; L = (globalThis as unknown as { L: EdwinCore }).L;
+  Ed = loadEdwin(host); E = Ed.E; L = runtime.L;
   sync = await Ed.bootServed({ transport: transport(dir.cfg.socket), device: 'brain-test' });
   await Ed.whenIdle();
 });
@@ -320,16 +316,16 @@ test('edwind asks brain with the read token, and logs neither the token nor what
   const last = asked[asked.length - 1];
   assert.equal(last.auth, `Bearer ${TOKEN}`);
   assert.equal(last.url, '/v1/titles?q=zebra-query-text&limit=7&kind=note');
-  const n = await sync.call({ cmd: 'brain-node', args: ['org-id:a-file'] });
-  assert.equal(n.value.id, ALPHA.id); assert.deepEqual(n.value.props, { sources: ['alpha.org'] });
-  assert.equal(asked[asked.length - 1].url, '/v1/nodes/org-id%3Aa-file');
+  const n = await sync.call({ cmd: 'brain-node', args: ['markdown-id:a-file'] });
+  assert.equal(n.value.id, ALPHA.id); assert.deepEqual(n.value.props, { sources: ['alpha.md'] });
+  assert.equal(asked[asked.length - 1].url, '/v1/nodes/markdown-id%3Aa-file');
   assert.match(child.logs, /brain-read/, 'the request is logged');
   assert.ok(!child.logs.includes(TOKEN), 'no token in the log');
   assert.ok(!child.logs.includes('zebra-query-text') && !child.logs.includes('a-file'), 'nothing asked for in the log');
 });
 
 test('brain’s refusal is brain-refused in its words; no token to read with and no brain to reach are brain-unavailable', async () => {
-  const r = await sync.call({ cmd: 'brain-node', args: ['org-id:nobody'] });
+  const r = await sync.call({ cmd: 'brain-node', args: ['markdown-id:nobody'] });
   assert.equal(r.error.condition, 'brain-refused'); assert.equal(r.error.report, 'brain: no such node');
   const errorOf = async (extra: Record<string, unknown>) => {
     const d = makeDir(extra), c = await startEdwind(d, { env: { CREDENTIALS_DIRECTORY: makeCreds(d) } });
@@ -347,11 +343,11 @@ test('brain’s refusal is brain-refused in its words; no token to read with and
 });
 
 test('brain-node-find: candidates follow the typing, a late answer is dropped, and a note opens as its file on its heading', async () => {
-  await visit('host.org');
-  assert.equal(Ed.getBuffer('alpha.org'), null, 'the note’s file is not open');
+  await visit('host.md');
+  assert.equal(Ed.getBuffer('alpha.md'), null, 'the note’s file is not open');
   await ask('SPC n r f');
   assert.deepEqual(candidates(), ['Ship the thing', 'Alpha note'], 'with nothing typed, the nodes changed last, in brain’s order');
-  assert.equal(annotation('Ship the thing'), 'task       :prv:'); assert.equal(annotation('Alpha note'), 'note       alpha.org');
+  assert.equal(annotation('Ship the thing'), 'task       :prv:'); assert.equal(annotation('Alpha note'), 'note       alpha.md');
   // "al" is answered late; by then the input is "alpha" and its own answer is shown.
   await type('al'); await sleep(200); await type('pha');
   await until(() => asked.some(a => a.url.startsWith('/v1/titles?q=alpha&')), 'brain is asked for the input');
@@ -361,30 +357,30 @@ test('brain-node-find: candidates follow the typing, a late answer is dropped, a
   await until(() => candidates()[0] === 'Section', 'the names for what is typed now');
   assert.deepEqual(candidates(), ['Section']);
   await keys('RET');
-  await until(() => cur().id === 'alpha.org', 'the note’s file');
-  assert.equal(cur().shared, true); assert.equal(lineAt(), '* Section', 'point is on the entry that holds the id');
+  await until(() => cur().id === 'alpha.md', 'the note’s file');
+  assert.equal(cur().shared, true); assert.equal(lineAt(), '# Section {#a-section}', 'point is on the heading that holds the ID');
   assert.equal(E.mini, null);
 });
 
 test('an alias names its note; a file-level note opens at the top', async () => {
-  await visit('host.org');
+  await visit('host.md');
   await ask('SPC n r f');
   await type('first');
   await until(() => candidates()[0] === 'First letter', 'the alias');
   assert.deepEqual(candidates(), ['First letter']);
-  assert.equal(annotation('First letter'), 'note       alpha.org  → Alpha note');
+  assert.equal(annotation('First letter'), 'note       alpha.md  → Alpha note');
   await keys('RET');
-  await until(() => cur().id === 'alpha.org', 'the note’s file');
+  await until(() => cur().id === 'alpha.md', 'the note’s file');
   assert.equal(cur().pt, 0);
 });
 
 test('nodes with one title are told apart by kind, then by the end of their id', async () => {
-  await visit('host.org');
+  await visit('host.md');
   await ask('SPC n r f');
   await type('meeting');
   await until(() => candidates().length === 2 && candidates()[0].startsWith('Meeting'), 'both meetings');
   assert.deepEqual(candidates(), ['Meeting (note)', 'Meeting (task)']);
-  assert.equal(annotation('Meeting (note)'), 'note       meeting.org'); assert.equal(annotation('Meeting (task)'), 'task       :prv:');
+  assert.equal(annotation('Meeting (note)'), 'note       meeting.md'); assert.equal(annotation('Meeting (task)'), 'task       :prv:');
   await clear(); await type('standup');
   await until(() => candidates().length === 2 && candidates()[0].startsWith('Standup'), 'both standups');
   assert.deepEqual(candidates(), ['Standup (memory 000000a1)', 'Standup (memory 000000a2)']);
@@ -394,25 +390,25 @@ test('nodes with one title are told apart by kind, then by the end of their id',
 });
 
 test('RET typed ahead of brain’s answer takes brain’s node for what was typed: not an earlier name, not a new note', async () => {
-  await visit('host.org');
+  await visit('host.md');
   await ask('SPC n r f');
   // "Alpha note", a name of the empty input, holds "note"; brain's answer for it has a node titled just so.
   await feed(['n', 'o', 't', 'e', 'RET']);
   await until(() => cur().name === '*brain: Note*', 'the node titled as typed');
   assert.deepEqual(cur().brain, { ref: EXACT.id });
-  await visit('host.org');
+  await visit('host.md');
   const made = messages().split('New note').length;
   await ask('SPC n r f');
   // No earlier name holds "sect" and no node is titled so: brain's first node for it.
   await feed(['s', 'e', 'c', 't', 'RET']);
-  await until(() => cur().id === 'alpha.org', 'brain’s first node for what was typed');
-  assert.equal(lineAt(), '* Section', 'on the entry whose drawer holds the id, not where a block quotes it');
+  await until(() => cur().id === 'alpha.md', 'brain’s first node for what was typed');
+  assert.equal(lineAt(), '# Section {#a-section}', 'on the heading whose ID is not quoted in a fence');
   assert.equal(messages().split('New note').length, made, 'no note was made');
 });
 
 test('brain’s answer is listed as brain gave it: capitals in the input, and a title with brackets links', async () => {
-  note('brackets.org', '#+title: Brackets\n\n');
-  const b = await visit('brackets.org');
+  note('brackets.md', '# Brackets\n\n');
+  const b = await visit('brackets.md');
   await ask('SPC n r f');
   await type('Thing');
   await until(() => candidates().length === 1, 'the node brain found, whatever the case');
@@ -422,14 +418,14 @@ test('brain’s answer is listed as brain gave it: capitals in the input, and a 
   await ask('SPC n r i');
   await type('roadmap'); await until(() => candidates()[0] === '[WIP] Roadmap', 'the title as it is');
   await keys('RET');
-  await until(() => b.text.includes(`[[brain:${WIP.id}][(WIP) Roadmap]]`), 'a description that cannot end the link');
+  await until(() => b.text.includes(`[(WIP) Roadmap](brain:${WIP.id})`), 'a description that cannot end the link');
   b.pt = b.text.indexOf('(WIP)');
-  await Ed.callInteractively(L.intern('org-open-at-point'));
+  await Ed.callInteractively(L.intern('wiki-follow'));
   await until(() => cur().name === '*brain: [WIP] Roadmap*', 'the link opens its node');
 });
 
 test('a highlight moved off the first name stays on its node when brain answers, and a completed name is not asked for', async () => {
-  await visit('host.org');
+  await visit('host.md');
   await ask('SPC n r f');
   await type('meeting');
   await until(() => candidates().length === 2 && candidates()[0] === 'Meeting (note)', 'both meetings');
@@ -451,26 +447,28 @@ test('a highlight moved off the first name stays on its node when brain answers,
 });
 
 test('a node that is not a note opens as a record: read only, in Motion state, RET follows a link, q leaves', async () => {
-  await visit('host.org');
+  await visit('host.md');
   await L.call('brain-node-find', [TASK.id]);
   const b = cur();
   assert.equal(b.name, '*brain: Ship the thing*'); assert.equal(b.mode, 'brain-mode'); assert.equal(b.readOnly, true); assert.equal(b.evilState, 'motion');
-  assert.equal(b.text, `#+title: Ship the thing\ntask · :prv: · owner\n\nstatus: open\npriority: 2\n\nDo it.\n * a star line of the body\n\n* about (1)\n** [[brain:${ALPHA.id}][Alpha note]] · note\n`);
-  b.pt = b.text.indexOf('** [[brain:'); await keys('RET');
-  await until(() => cur().id === 'alpha.org', 'the note the record links to');
+  assert.equal(b.text, `# Ship the thing\n\ntask · :prv: · owner\n\nstatus: open\npriority: 2\n\nDo it.\n* a star line of the body\n\n## about (1)\n- [Alpha note](brain:${ALPHA.id}) · note\n`);
+  assert.equal(classAt(b, 2), 'markdown-heading-1');
+  b.pt = b.text.indexOf('- [Alpha note]'); await keys('RET');
+  await until(() => cur().id === 'alpha.md', 'the note the record links to');
   await L.call('brain-node-find', [TASK.id]);
   assert.equal(cur().name, '*brain: Ship the thing*');
   await keys('q');
-  assert.equal(cur().id, 'alpha.org');
+  assert.equal(cur().id, 'alpha.md');
 });
 
-test('brain-node-insert in Org: id: to a note, brain: to anything else, and a selection is the description', async () => {
-  const b = await visit('host.org');
+test('brain-node-insert writes Markdown links and uses a visual selection as the label', async () => {
+  note('links.md', '# Links\n\n');
+  const b = await visit('links.md');
   b.pt = b.text.length;
   await ask('SPC n r i');
   await type('alpha note'); await until(() => candidates()[0] === 'Alpha note', 'the note');
   await keys('RET');
-  await until(() => b.text.includes('[[id:a-file][Alpha note]]'), 'the link to the note');
+  await until(() => b.text.includes(`[Alpha note](brain:${ALPHA.id})`), 'the link to the note');
   assert.equal(cur(), b, 'the buffer stays');
   await keys('o'); await type('see Ship the thing here'); await keys('ESC');
   b.pt = b.text.indexOf('Ship'); await keys('v e e e');
@@ -478,189 +476,257 @@ test('brain-node-insert in Org: id: to a note, brain: to anything else, and a se
   assert.equal(E.minibuf.text, 'Ship the thing', 'the selection is what is looked for');
   assert.deepEqual(candidates(), ['Ship the thing']);
   await keys('RET');
-  await until(() => b.text.includes('[[brain:'), 'the link to the task');
-  assert.equal(b.text, `#+title: Host\n\n[[id:a-file][Alpha note]]\nsee [[brain:${TASK.id}][Ship the thing]] here`);
+  await until(() => b.text.includes(`(brain:${TASK.id})`), 'the link to the task');
+  assert.equal(b.text, `# Links\n\n[Alpha note](brain:${ALPHA.id})\nsee [Ship the thing](brain:${TASK.id}) here`);
 });
 
-test('brain-node-insert in Markdown writes [title](id:…) and [title](brain:…), and the links open their nodes', async () => {
+test('Markdown Brain links open graph nodes and source files', async () => {
   const b = await visit('page.md');
   b.pt = b.text.length;
   await L.call('brain-node-insert', [ALPHA.id]);
   Ed.insertText(b, '\n');
   await L.call('brain-node-insert', [TASK.id]);
-  assert.equal(b.text, `# Page\n\n[Alpha note](id:a-file)\n[Ship the thing](brain:${TASK.id})`);
+  assert.equal(b.text, `# Page\n\n[Alpha note](brain:${ALPHA.id})\n[Ship the thing](brain:${TASK.id})`);
   b.pt = b.text.indexOf('[Ship') + 2;
   await Ed.callInteractively(L.intern('wiki-follow'));
   await until(() => cur().name === '*brain: Ship the thing*', 'the task’s record');
   await visit('page.md');
   b.pt = b.text.indexOf('[Alpha') + 2;
   await Ed.callInteractively(L.intern('wiki-follow'));
-  await until(() => cur().id === 'alpha.org', 'the note’s file');
+  await until(() => cur().id === 'alpha.md', 'the note’s file');
 });
 
-test('a title brain has no node for makes a note file through edwind, with an :ID: the link names', async () => {
-  const b = await visit('host.org');
-  b.pt = b.text.length; Ed.insertText(b, '\n');
+test('a new title captures a Markdown note on edwind with a link to its front matter ID', async () => {
+  note('capture.md', '# Capture\n\n');
+  const b = await visit('capture.md');
+  b.pt = b.text.length;
   await ask('SPC n r i');
   await type('Brand new idea');
   await until(() => candidates().length === 0, 'no candidate');
   await keys('RET');
   await until(() => /Capture template/.test(E.prompt || ''), 'the template is asked for');
   await type('n');
-  await until(() => /\[\[id:[0-9a-f-]{36}\]\[Brand new idea\]\]$/.test(b.text), 'the link to the new note');
+  const link = /\[Brand new idea\]\(brain:markdown-id:([0-9a-f-]{36})\)$/;
+  await until(() => link.test(b.text), 'the link to the new note');
   assert.equal(cur(), b, 'the new note is not shown');
-  const newId = /\[\[id:([0-9a-f-]{36})\]\[Brand new idea\]\]$/.exec(b.text)![1];
-  const file = fs.readdirSync(dir.dirs.notes).find(f => /^\d{14}-brand_new_idea\.org$/.test(f));
+  const newId = link.exec(b.text)![1];
+  const file = fs.readdirSync(dir.dirs.notes).find(f => /^\d{14}-brand_new_idea\.md$/.test(f));
   assert.ok(file, `the note’s file is in the notes directory: ${fs.readdirSync(dir.dirs.notes)}`);
-  await until(() => (onDisk(file!) || '').includes('#+title'), 'the file is saved');
-  assert.match(onDisk(file!)!, new RegExp(`^:PROPERTIES:\\n:ID: ${newId}\\n:END:\\n#\\+title: Brand new idea\\n#\\+created: \\[[^\\]]+\\]\\n\\n$`));
-  // The same from brain-node-find, which visits the note; a Markdown template carries the id in its front matter.
+  await until(() => (onDisk(file!) || '').includes('title: "Brand new idea"'), 'the file is saved');
+  assert.match(onDisk(file!)!, new RegExp(`^---\\nid: ${newId}\\ntitle: "Brand new idea"\\ncreated: "[^"]+"\\ntags: \\[\\]\\n---\\n\\n$`));
+  const n = asked.length;
+  b.pt = b.text.indexOf('[Brand new idea]'); await Ed.callInteractively(L.intern('wiki-follow'));
+  await until(() => cur().id === file, 'the captured file opens from its ID before projection');
+  assert.equal(asked.length, n, 'the new link needs no Brain query');
+  await visit('capture.md');
+  // Capturing from brain-node-find visits the note and respects the selected Markdown template.
   await ask('SPC n r f');
   await type('Other new idea'); await until(() => candidates().length === 0, 'no candidate');
   await keys('RET');
   await until(() => /Capture template/.test(E.prompt || ''), 'the template is asked for');
-  await type('m');
+  await type('c');
   await until(() => /-other_new_idea\.md$/.test(cur().id || ''), 'the new note is visited');
-  assert.match(cur().text, /^---\nid: [0-9a-f-]{36}\ntitle: Other new idea\n/);
-  assert.ok(cur().pt >= cur().text.length - 1, 'point is where the template’s %? was, at the end');
+  assert.match(cur().text, /^---\nid: [0-9a-f-]{36}\ntitle: "Other new idea"\n/);
+  assert.match(cur().text, /tags: \["concept"\]\n---\n\n## Claim\n\n\n## Context\n\n## Links\n$/);
+  assert.equal(cur().pt, cur().text.indexOf('## Claim\n') + '## Claim\n'.length, 'point is where the template’s %? was');
   await until(() => (onDisk(cur().id) || '').startsWith('---\nid: '), 'the file is saved');
   assert.match(messages(), /New note \d{14}-other_new_idea\.md/);
 });
 
 test('brain-backlinks: a side window with what links to the note at point, following point; RET opens a link, q closes', async () => {
-  const b = await visit('alpha.org');
+  const b = await visit('alpha.md');
   b.pt = 0;
   await keys('SPC n r b');
   await until(() => Ed.getBuffer('*brain-backlinks*') && Ed.windowFor(Ed.getBuffer('*brain-backlinks*')), 'the backlinks window');
   const rb = Ed.getBuffer('*brain-backlinks*');
   assert.equal(cur(), b, 'the note keeps the selection'); assert.equal(Ed.windowList().length, 2);
   assert.equal(rb.mode, 'brain-mode'); assert.equal(rb.readOnly, true);
-  assert.equal(rb.text, `#+title: Alpha note\n\n* Backlinks (2)\n** [[brain:${BETA.id}][Beta]] · note\n** [[brain:${TASK.id}][Ship the thing]] · task\n* links to (1)\n** [[brain:${SECTION.id}][Section]] · note\n`);
+  assert.equal(rb.text, `# Alpha note\n\n## Backlinks (2)\n- [Beta](brain:${BETA.id}) · note\n- [Ship the thing](brain:${TASK.id}) · task\n\n## links to (1)\n- [Section](brain:${SECTION.id}) · note\n`);
   // Point moves into the section, a note of its own with nothing linking to it.
   b.pt = b.text.indexOf('Under the section'); await keys('l');
-  await until(() => rb.text.startsWith('#+title: Section\n'), 'the section’s backlinks');
-  assert.equal(rb.text, '#+title: Section\n\n* Backlinks (0)\n');
+  await until(() => rb.text.startsWith('# Section\n'), 'the section’s backlinks');
+  assert.equal(rb.text, '# Section\n\n## Backlinks (0)\n');
   // A note brain does not know is said in the window, and nothing is signalled.
   const before = messages();
-  b.pt = b.text.indexOf('* Unknown to brain'); await keys('l');
+  b.pt = b.text.indexOf('# Unknown to brain'); await keys('l');
   await until(() => rb.text.includes('no such node'), 'brain’s answer');
-  assert.equal(rb.text, '#+title: not-in-brain\n\nbrain: no such node\n');
+  assert.equal(rb.text, '# markdown-id:not-in-brain\n\nbrain: no such node\n');
   assert.equal(messages(), before, 'no error for it');
   b.pt = 0; await keys('l');
-  await until(() => rb.text.startsWith('#+title: Alpha note\n'), 'the file’s backlinks again');
+  await until(() => rb.text.startsWith('# Alpha note\n'), 'the file’s backlinks again');
   // RET on a backlink opens it in the note's window.
-  Ed.selectWindow(Ed.windowFor(rb)); rb.pt = rb.text.indexOf('** [[brain:'); await keys('RET');
+  Ed.selectWindow(Ed.windowFor(rb)); rb.pt = rb.text.indexOf('- [Beta]'); await keys('RET');
   await until(() => cur().id === 'sub/beta.md', 'the note that links here');
   assert.equal(Ed.windowList().length, 2); assert.ok(Ed.windowFor(rb), 'the backlinks stay');
   assert.equal(cur().pt, 0);
   Ed.selectWindow(Ed.windowFor(rb)); await keys('q');
   assert.equal(Ed.windowList().length, 1); assert.equal(Ed.windowFor(rb), null);
   // The command toggles.
-  await visit('alpha.org'); await keys('SPC n r b');
+  await visit('alpha.md'); await keys('SPC n r b');
   await until(() => Ed.windowFor(rb), 'the window again');
   await keys('SPC n r b'); await Ed.whenIdle();
   assert.equal(Ed.windowFor(rb), null);
   // A buffer with no note in it has none.
   E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current);
   await keys('SPC n r b');
-  await until(() => /No note at point/.test(messages()), 'the refusal');
+  await until(() => /No identified Markdown note at point/.test(messages()), 'the refusal');
 });
 
-test('an id: link opens a file here at once, and one only brain knows through brain; a title link finds its note', async () => {
-  const b = await visit('host.org');
-  b.pt = b.text.length; Ed.insertText(b, '\n[[id:deep-id][Deep]] [[First letter]] [[roam:beta]] [[roam:No such title]]\n');
-  assert.equal(Ed.getBuffer('deep/only.org'), null, 'no buffer holds the id');
+test('a Markdown ID link reaches an indexed or open note without asking Brain', async () => {
+  note('id-links.md', '# ID links\n\n[Deep](brain:markdown-id:deep-id) [Section](brain:markdown-id:a-section)\n');
+  const b = await visit('id-links.md');
+  assert.equal(Ed.getBuffer('deep/only.md'), null, 'no buffer holds the ID');
   const count = asked.length;
-  b.pt = b.text.indexOf('[[id:deep-id') + 3;
-  await Ed.callInteractively(L.intern('org-open-at-point'));
-  await until(() => cur().id === 'deep/only.org', 'the file that holds the id');
-  assert.equal(lineAt(), '** Deep heading');
-  assert.equal(asked[asked.length - 1].url, '/v1/nodes/org-id%3Adeep-id');
-  // alpha.org is open: its ids are known here and brain is not asked.
-  assert.ok(Ed.getBuffer('alpha.org'));
-  const known = asked.length; assert.ok(known > count);
-  await visit('host.org'); b.pt = b.text.length; Ed.insertText(b, '[[id:a-section][S]]'); b.pt -= 3;
-  await Ed.callInteractively(L.intern('org-open-at-point'));
-  await until(() => cur().id === 'alpha.org', 'the open file');
-  assert.equal(lineAt(), '* Section'); assert.equal(asked.length, known, 'brain is not asked for an id a file here holds');
-  // A bare title is an alias of the note; roam: takes a title whatever its case.
-  await visit('host.org'); b.pt = b.text.indexOf('[[First letter') + 3;
-  Ed.getBuffer('alpha.org').pt = 40;
-  await Ed.callInteractively(L.intern('org-open-at-point'));
-  await until(() => cur().id === 'alpha.org', 'the note of the alias');
-  assert.equal(cur().pt, 0);
-  await visit('host.org'); b.pt = b.text.indexOf('[[roam:beta') + 3;
-  await Ed.callInteractively(L.intern('org-open-at-point'));
-  await until(() => cur().id === 'sub/beta.md', 'the note of the title');
-  await visit('host.org'); b.pt = b.text.indexOf('[[roam:No such') + 3;
-  await assert.rejects(Ed.callInteractively(L.intern('org-open-at-point')), /No note titled "No such title"/);
+  b.pt = b.text.indexOf('[Deep]') + 2;
+  await Ed.callInteractively(L.intern('wiki-follow'));
+  await until(() => cur().id === 'deep/only.md', 'the indexed file holding the ID');
+  assert.equal(lineAt(), '### Deep heading {#deep-id}');
+  assert.equal(asked.length, count, 'Brain is not asked for a daemon-indexed ID');
+  const deep = cur(); deep.pt = deep.text.indexOf('## First');
+  await keys('TAB');
+  assert.equal(deep.folds.length, 1, 'the target is initially hidden under a fold');
+  await visit('id-links.md'); b.pt = b.text.indexOf('[Deep]') + 2;
+  await Ed.callInteractively(L.intern('wiki-follow'));
+  assert.equal(cur(), deep); assert.equal(lineAt(), '### Deep heading {#deep-id}');
+  assert.equal(deep.folds.length, 0, 'opening the note reveals the target');
+  assert.ok(Ed.getBuffer('alpha.md'));
+  await visit('id-links.md'); b.pt = b.text.indexOf('[Section]') + 2;
+  await Ed.callInteractively(L.intern('wiki-follow'));
+  await until(() => cur().id === 'alpha.md', 'the open file');
+  assert.equal(lineAt(), '# Section {#a-section}');
+  assert.equal(asked.length, count, 'Brain is not asked for an open note ID');
 });
 
-test('an id: link to a note opens edwind’s file though a file of this frame holds the id; that file is followed when brain has no such note', async () => {
-  // This frame's own store has a copy of a note, and a file of its own: the index finds both ids here.
-  Ed.Store.set('copy.org', FAR_ORG.replace('as edwind has it', 'as a copy has it'));
-  Ed.Store.set('own.org', ':PROPERTIES:\n:ID: only-here\n:END:\n#+title: Own\n');
+test('Markdown wiki links resolve a note title or alias in Brain when no page opener is installed', async () => {
+  note('wiki-links.md', '# Wiki links\n\n[[First letter]] [[alpha note]] [[No such title]]\n');
+  const b = await visit('wiki-links.md'), follow = L.get('wiki-follow-function');
+  L.set('wiki-follow-function', false);
   try {
-    const b = await visit('host.org');
-    b.pt = b.text.length; Ed.insertText(b, '\n[[id:far-id][Far]] [[id:only-here][Own]]\n');
-    assert.equal(Ed.getBuffer('far/away.org'), null, 'no buffer of edwind’s holds the id');
-    b.pt = b.text.indexOf('[[id:far-id') + 3;
-    await Ed.callInteractively(L.intern('org-open-at-point'));
-    await until(() => cur().id === 'far/away.org', 'edwind’s file of the note');
-    assert.equal(asked[asked.length - 1].url, '/v1/nodes/org-id%3Afar-id');
-    assert.match(cur().text, /as edwind has it/); assert.equal(Ed.getBuffer('copy.org'), null, 'the copy is not opened');
-    // Open, it is followed at once: brain is not asked again.
+    for (const label of ['First letter', 'alpha note']) {
+      await visit('wiki-links.md'); b.pt = b.text.indexOf(`[[${label}]]`) + 2;
+      Ed.getBuffer('alpha.md').pt = 40;
+      await Ed.callInteractively(L.intern('wiki-follow'));
+      await until(() => cur().id === 'alpha.md', 'the note named by the wiki link');
+      assert.equal(cur().pt, 0);
+    }
+    await visit('wiki-links.md'); b.pt = b.text.indexOf('[[No such title]]') + 2;
+    await saying('No page opener for [[No such title]]', () => Ed.callInteractively(L.intern('wiki-follow')));
+  } finally { L.set('wiki-follow-function', follow); }
+});
+
+test('an identified note on edwind takes priority over a local copy; a local-only note works after a Brain miss', async () => {
+  Ed.Store.set('copy.md', FAR_MD.replace('as edwind has it', 'as a copy has it'));
+  Ed.Store.set('own.md', '---\nid: only-here\ntitle: Own\n---\n');
+  note('local-links.md', '# Local links\n\n[Far](brain:markdown-id:far-id) [Own](brain:markdown-id:only-here)\n');
+  try {
+    const b = await visit('local-links.md');
+    assert.equal(Ed.getBuffer('far/away.md'), null, 'no buffer of edwind’s holds the ID');
     const known = asked.length;
-    await visit('host.org'); b.pt = b.text.indexOf('[[id:far-id') + 3;
-    await Ed.callInteractively(L.intern('org-open-at-point'));
-    await until(() => cur().id === 'far/away.org', 'the open file');
-    assert.equal(asked.length, known);
-    // An id brain has no note for is followed in the file here that holds it, and the echo area says so.
-    await visit('host.org'); b.pt = b.text.indexOf('[[id:only-here') + 3;
-    await Ed.callInteractively(L.intern('org-open-at-point'));
-    await until(() => cur().id === 'own.org', 'the file here');
-    assert.equal(asked[asked.length - 1].url, '/v1/nodes/org-id%3Aonly-here');
-    assert.match(messages(), /brain: .*: following the id in own\.org/);
-  } finally { Ed.Store.del('copy.org'); Ed.Store.del('own.org'); }
+    b.pt = b.text.indexOf('[Far]') + 2;
+    await Ed.callInteractively(L.intern('wiki-follow'));
+    await until(() => cur().id === 'far/away.md', 'edwind’s file of the note');
+    assert.match(cur().text, /as edwind has it/); assert.equal(Ed.getBuffer('copy.md'), null, 'the copy is not opened');
+    assert.equal(asked.length, known, 'Brain is not asked for a daemon-indexed ID');
+    await visit('local-links.md'); b.pt = b.text.indexOf('[Far]') + 2;
+    await Ed.callInteractively(L.intern('wiki-follow'));
+    await until(() => cur().id === 'far/away.md', 'the open file');
+    assert.equal(asked.length, known, 'Brain is not asked for an open note ID');
+    await visit('local-links.md'); b.pt = b.text.indexOf('[Own]') + 2;
+    await Ed.callInteractively(L.intern('wiki-follow'));
+    await until(() => cur().name === 'own.md', 'the local file');
+    assert.ok(!cur().shared, 'the file is not opened on edwind');
+    assert.equal(asked[asked.length - 1].url, '/v1/nodes/markdown-id%3Aonly-here');
+    assert.match(messages(), /brain: .*: following the ID in own\.md/);
+  } finally { Ed.Store.del('copy.md'); Ed.Store.del('own.md'); }
+});
+
+test('Setext explicit IDs resolve in local files, ignoring fenced examples', async () => {
+  Ed.Store.set('local-setext.md', '~~~markdown\nExample {#local-section}\n---\n~~~\n\nLocal section {#local-section} ^block\n---\n\n[Section](#local-section)\n');
+  note('setext-link.md', '# Local link\n\n[Section](brain:markdown-id:local-section)\n');
+  try {
+    const link = await visit('setext-link.md');
+    link.pt = link.text.indexOf('[Section]') + 2;
+    await Ed.callInteractively(L.intern('wiki-follow'));
+    await until(() => cur().name === 'local-setext.md', 'the local Setext heading');
+    const b = cur();
+    assert.equal(lineAt(), 'Local section {#local-section} ^block');
+    b.pt = b.text.indexOf('[Section]') + 2;
+    assert.equal(runtime.Notes.idAtPoint(b), 'local-section', 'the section ID is available to backlinks');
+    await Ed.callInteractively(L.intern('wiki-follow'));
+    assert.equal(lineAt(), 'Local section {#local-section} ^block', 'a local Markdown fragment reaches the same heading');
+  } finally { Ed.Store.del('local-setext.md'); }
 });
 
 test('a note whose file is gone is not made again, empty: opening it says the file is not there', async () => {
-  const b = await visit('host.org'), buffers = E.buffers.length;
-  for (const [n, where] of [[VANISHED, 'vanished.org'], [MISLAID, 'nowhere/mislaid.org']] as [Node, string][]) {
-    await assert.rejects(async () => L.call('brain-node-find', [n.id]), new RegExp(`brain has the note "${n.title}" in ${where.replace('.', '\\.')}, and that file is not there`));
+  const b = await visit('host.md'), buffers = E.buffers.length;
+  for (const [n, where] of [[VANISHED, 'vanished.md'], [MISLAID, 'nowhere/mislaid.md']] as [Node, string][]) {
+    await assert.rejects(async () => L.call('brain-node-find', [`markdown-id:${n.noteId}`]), new RegExp(`brain has the note "${n.title}" in ${where.replace('.', '\\.')}, and that file is not there`));
     assert.equal(cur(), b); assert.equal(E.buffers.length, buffers, 'no buffer is made');
     assert.ok(!fs.existsSync(path.join(dir.dirs.notes, where)));
   }
   assert.ok(!fs.existsSync(path.join(dir.dirs.notes, 'nowhere')), 'nor its directory');
 });
 
-test('a daily is made on disk through edwind and visited; a second visit makes nothing', async () => {
-  await visit('host.org');
-  const d = new Date(), day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`, file = `daily/${day}.org`;
+test('a daily is made on disk through edwind and visited; a second visit makes nothing', async t => {
+  await visit('host.md');
+  t.mock.method(runtime.Notes, 'now', () => new Date(2026, 0, 1, 9, 30));
+  const day = '2026-01-01', file = `daily/${day}.md`;
+  assert.ok(!fs.existsSync(path.join(dir.dirs.notes, 'daily')), 'the daily directory does not exist yet');
   assert.equal(onDisk(file), null);
   await keys('SPC n r d t');
   await until(() => cur().id === file, 'the daily');
-  assert.match(cur().text, new RegExp(`^:PROPERTIES:\\n:ID: [0-9a-f-]{36}\\n:END:\\n#\\+title: ${day}\\n\\* \\d\\d:\\d\\d \\n$`));
-  assert.match(lineAt(), /^\* \d\d:\d\d $/, 'point is on the entry the template made');
+  assert.match(cur().text, new RegExp(`^---\\nid: [0-9a-f-]{36}\\ntitle: "${day}"\\ncreated: "${day}T[^"]+"\\ntags: \\[\\]\\n---\\n\\n## 09:30\\n\\n$`));
+  assert.equal(cur().pt, cur().text.length - 1, 'point is on the final blank line after the entry the template made');
   await until(() => onDisk(file) === cur().text, 'the daily is saved');
   const text = cur().text;
-  await visit('host.org'); await keys('SPC n r d t');
+  await visit('host.md'); await keys('SPC n r d t');
   await until(() => cur().id === file, 'the daily again');
   assert.equal(cur().text, text);
   await L.call('dailies-goto-date', ['2026-01-02']);
-  assert.equal(cur().id, 'daily/2026-01-02.org');
-  await until(() => (onDisk('daily/2026-01-02.org') || '').includes('#+title: 2026-01-02\n'), 'the daily of the date is saved');
+  assert.equal(cur().id, 'daily/2026-01-02.md');
+  await until(() => (onDisk('daily/2026-01-02.md') || '').includes('title: "2026-01-02"\n'), 'the daily of the date is saved');
+  note('daily/2026-01-03.md', '');
+  await L.call('dailies-goto-date', ['2026-01-03']);
+  assert.equal(cur().id, 'daily/2026-01-03.md');
+  assert.equal(cur().text, '', 'an existing empty daily is not filled from the template');
+  assert.equal(onDisk(cur().id), '');
+});
+
+test('Markdown identifiers live in front matter; requesting an ID twice keeps it', async () => {
+  note('identified.md', '---\ntitle: "New ID"\n---\n\n# Existing heading\n\nText.\n');
+  const b = await visit('identified.md');
+  b.pt = b.text.indexOf('Text.');
+  assert.equal(L.call('note-id-get', []), false);
+  const id = L.call('note-id-get-create', []);
+  assert.match(id, /^[0-9a-f-]{36}$/);
+  assert.equal(L.call('note-id-get', []), id);
+  assert.equal(L.call('note-id-get-create', []), id);
+  assert.equal(b.text, `---\nid: ${id}\ntitle: "New ID"\n---\n\n# Existing heading\n\nText.\n`);
+  assert.equal(lineAt(), 'Text.', 'the current text stays under point');
+  assert.doesNotMatch(onDisk('identified.md')!, /^id:/m, 'assigning an ID does not save the buffer');
+  await L.call('save-buffer', []);
+  await until(() => onDisk('identified.md') === b.text, 'the ID is saved through edwind');
+});
+
+test('the shared calendar parser accepts offsets and rejects impossible dates and times', () => {
+  const notes = runtime.Notes, date = new Date(2026, 10, 10, 9);
+  assert.equal(notes.strftime('%F', notes.parseDate('+3d', date).date), '2026-11-13');
+  assert.equal(notes.strftime('%FT%H:%M', notes.parseDate('Monday 08:30', date).date), '2026-11-16T08:30');
+  const rolled = notes.parseDate('2026-11-13 24:30', date);
+  assert.equal(notes.strftime('%F', rolled.date) + 'T' + rolled.time, '2026-11-14T00:30');
+  for (const invalid of ['2026-02-30', '2026-03-12T24:30', 'tom 9:99', '2026-03-12 or so'])
+    assert.equal(notes.parseDate(invalid, date), null, invalid);
 });
 
 /* ---------- tasks ---------- */
-const OrgCore = (): EdwinCore => (globalThis as unknown as { Org: EdwinCore }).Org;
+const NotesCore = (): EdwinCore => runtime.Notes;
 const agenda = (): EdwinCore => Ed.getBuffer('*Agenda*');
 const body = (): string[] => agenda().text.split('\n');
-/* The agenda (a) or the task list (t) from host.org, with brain's tasks as new and today a Tuesday. */
+/* The agenda (a) or the task list (t) from host.md, with Brain's tasks as new and today a Tuesday. */
 async function showTasks(k: 'a' | 't') {
-  OrgCore().ORG.now = () => new Date(2026, 10, 10, 9, 0);
+  NotesCore().now = () => new Date(2026, 10, 10, 9, 0);
   resetTasks();
-  await visit('host.org');
+  await visit('host.md');
   const was = agenda() && agenda().agenda;
   await keys('SPC m a'); await until(() => E.prompt, 'the key prompt'); await keys(k);
   await until(() => cur().name === '*Agenda*' && cur().agenda !== was, 'the agenda');
@@ -677,7 +743,7 @@ const lastWrite = () => written[written.length - 1];
 const classAt = (b: EdwinCore, at: number): string => { const r = Ed.hooks.lexSeg(b, 0, b.text.length, b.text); return r.names[r.cls[at]]; };
 
 test('held notes open as fileless Markdown and successive saves use successive revisions', async () => {
-  await visit('host.org');
+  await visit('host.md');
   await L.call('brain-node-find', [HELD.id]);
   const b = cur(), original = HELD.body!;
   assert.equal(b.mode, 'markdown-mode'); assert.equal(b.file, null); assert.equal(b.readOnly, false);
@@ -690,12 +756,12 @@ test('held notes open as fileless Markdown and successive saves use successive r
   await saying('Saved brain note: Held note', () => answer(':', 'w'));
   assert.deepEqual(lastWrite().body, { body: b.text, expect_revision: 5 });
   assert.equal(HELD.revision, 6); assert.equal(b.modified, false); assert.equal(b.file, null);
-  b.pt = 0; Ed.insertText(b, '[Attachment](file:relative.png)\n'); b.pt = 0;
-  await saying('no directory for relative file links', () => Ed.runCommand(L.intern('org-open-at-point')));
+  b.pt = 0; Ed.insertText(b, '[Attachment](relative.png)\n'); b.pt = 0;
+  await saying('no directory for relative file links', () => Ed.runCommand(L.intern('wiki-follow')));
 });
 
 test('a stale save and quit leaves the draft unsaved and shows the current Markdown separately', async () => {
-  await visit('host.org');
+  await visit('host.md');
   await L.call('brain-node-find', [STALE.id]);
   const b = cur();
   await keys('i'); await type('My edit: '); await keys('ESC');
@@ -710,7 +776,7 @@ test('a stale save and quit leaves the draft unsaved and shows the current Markd
 });
 
 test('brain-new-note accepts a title, creates on first save and patches on the next', async () => {
-  await visit('host.org');
+  await visit('host.md');
   const writes = written.length;
   await keys('M-x'); await type('brain-new-note\n');
   await until(() => E.mini?.prompt === 'Note title: ', 'title prompt');
@@ -851,7 +917,7 @@ test('SPC m a a: the week from today, what is overdue first and the undated next
   await saying('No task on this line', () => keys('x'));
   assert.equal(written.length, 0);
   await keys('q');
-  assert.equal(cur().id, 'host.org'); assert.equal(Ed.windowList().length, 1);
+  assert.equal(cur().id, 'host.md'); assert.equal(Ed.windowList().length, 1);
 });
 
 test('SPC m a t: every open task by state, in brain’s order, asked for a page at a time', async () => {
@@ -897,7 +963,7 @@ test('o opens the task’s record; t, x, s, d and p change the task at point aga
   await showTasks('a');
   onTask(1); await keys('o');
   await until(() => cur().name === '*brain: Pay the invoice*', 'the record');
-  assert.match(cur().text, /^#\+title: Pay the invoice\ntask · :prv: · owner\n\nstate: todo\npriority: A\ndue: 2026-11-07\n/);
+  assert.match(cur().text, /^# Pay the invoice\n\ntask · :prv: · owner\n\nstate: todo\npriority: A\ndue: 2026-11-07\n/);
   await showTasks('a');
 
   onTask(1); await saying('task:1: next', () => pick('t', 'n'));
@@ -1030,7 +1096,7 @@ test('after a change the agenda could not show, it takes no change until it is a
 });
 
 test('q closes a window made for the agenda, and gives a window the agenda took back what it showed', async () => {
-  await visit('host.org');
+  await visit('host.md');
   // One window that is not a popup: the one left from an earlier case may have been made as one.
   Ed.deleteOtherWindows(); E.sel.popup = false;
   await showTasks('a');
@@ -1042,17 +1108,17 @@ test('q closes a window made for the agenda, and gives a window the agenda took 
   assert.equal(Ed.windowList().length, 2);
   await keys('q');
   assert.equal(Ed.windowList().length, 1, 'its own window is closed');
-  assert.equal(cur().id, 'host.org');
+  assert.equal(cur().id, 'host.md');
 
   // A popup window that shows something else: the agenda takes it, and q gives it back.
-  const side = Ed.popToBuffer(Ed.getBuffer('alpha.org'), false);
+  const side = Ed.popToBuffer(Ed.getBuffer('alpha.md'), false);
   assert.ok(side.popup); assert.equal(Ed.windowList().length, 2);
   await keys('SPC m a'); await until(() => E.prompt, 'the key prompt'); await keys('a');
   await until(() => cur().name === '*Agenda*', 'the agenda');
   assert.equal(E.sel, side, 'the agenda is in the window that was there');
   await keys('q');
-  assert.deepEqual(Ed.windowList().map((w: EdwinCore) => [w.buffer.id, w.popup]), [['host.org', false], ['alpha.org', true]], 'the window is not closed, and shows what it did');
-  assert.equal(cur().id, 'host.org');
+  assert.deepEqual(Ed.windowList().map((w: EdwinCore) => [w.buffer.id, w.popup]), [['host.md', false], ['alpha.md', true]], 'the window is not closed, and shows what it did');
+  assert.equal(cur().id, 'host.md');
   Ed.deleteOtherWindows();
 });
 
@@ -1064,7 +1130,7 @@ const fieldLine = (key: string) => Ed.getBuffer(TASK_BUFFER).text.split('\n').fi
 
 test('SPC o writes a task in a buffer of its own: Markdown with its fields in the front matter; C-c C-c adds it, C-c C-k drops it', async () => {
   resetTasks();
-  const host = await visit('host.org');
+  const host = await visit('host.md');
   const b = await capture();
   assert.equal(b.mode, 'markdown-mode'); assert.equal(L.call('minor-mode-active-p', [L.intern('brain-capture-mode')]), true);
   assert.equal(b.text, BLANK);
@@ -1089,15 +1155,15 @@ test('SPC o writes a task in a buffer of its own: Markdown with its fields in th
 });
 
 test('a task starts with the tags of brain-task-tags, the selection and the id of the note at point; its keys set its fields', async () => {
-  OrgCore().ORG.now = () => new Date(2026, 10, 10, 9, 0);
+  NotesCore().now = () => new Date(2026, 10, 10, 9, 0);
   resetTasks();
-  const note = await visit('alpha.org');
+  const note = await visit('alpha.md');
   note.pt = note.text.indexOf('Under the section.');
   await keys('V');
   L.set('brain-task-tags', 'prv  Home');
   let b: EdwinCore;
   try { b = await capture(); } finally { L.set('brain-task-tags', ''); }
-  assert.equal(b.text, BLANK.replace('---\n\n', 'tags: prv Home\n---\n\n') + 'Under the section.\n\n[[id:a-section]]\n', 'a field has a line when it has a value');
+  assert.equal(b.text, BLANK.replace('---\n\n', 'tags: prv Home\n---\n\n') + 'Under the section.\n\n[markdown-id:a-section](brain:markdown-id:a-section)\n', 'a field has a line when it has a value');
   assert.notEqual(evilState(note), 'visual', 'the selection is over');
   await type('Follow this up');
   await saying('state: next', () => pick('C-c C-t', 'n'));
@@ -1109,7 +1175,7 @@ test('a task starts with the tags of brain-task-tags, the selection and the id o
   await keys('C-c C-q'); await until(() => E.mini, 'the minibuffer');
   assert.equal(E.mini.prompt, 'Tags: '); assert.equal(E.minibuf.text, 'prv Home');
   await saying('tags: prv Home work', () => type(' work\n'));
-  assert.equal(b.text, '---\ntitle: Follow this up\nstate: next\npriority: A\nscheduled: 2026-11-18\ndue: 2026-11-13T17:00\ntags: prv Home work\n---\n\nUnder the section.\n\n[[id:a-section]]\n');
+  assert.equal(b.text, '---\ntitle: Follow this up\nstate: next\npriority: A\nscheduled: 2026-11-18\ndue: 2026-11-13T17:00\ntags: prv Home work\n---\n\nUnder the section.\n\n[markdown-id:a-section](brain:markdown-id:a-section)\n');
   // #f clears a date, space a priority: the line goes. Clearing a field that has no line changes nothing.
   await saying('No scheduled', () => L.call('brain-capture-schedule', [false]));
   await saying('No priority', () => pick('C-c ,', 'SPC'));
@@ -1120,14 +1186,14 @@ test('a task starts with the tags of brain-task-tags, the selection and the id o
   await saying('scheduled: 2026-11-12T08:30', () => L.call('brain-capture-schedule', ['+2d 8:30']));
   assert.ok(b.text.includes('state: next\nscheduled: 2026-11-12T08:30\ndue: 2026-11-13T17:00\ntags: prv Home work\n---\n'));
   await saying('task:8 added :home:prv:work:, scheduled 2026-11-12 08:30, due 2026-11-13 17:00', () => keys('C-c C-c'));
-  assert.deepEqual(lastWrite().body, { title: 'Follow this up', state: 'next', scheduled: '2026-11-12T08:30', due: '2026-11-13T17:00', tags: ['prv', 'Home', 'work'], body: 'Under the section.\n\n[[id:a-section]]' });
+  assert.deepEqual(lastWrite().body, { title: 'Follow this up', state: 'next', scheduled: '2026-11-12T08:30', due: '2026-11-13T17:00', tags: ['prv', 'Home', 'work'], body: 'Under the section.\n\n[markdown-id:a-section](brain:markdown-id:a-section)' });
   assert.equal(cur(), note);
 });
 
 test('fields typed by hand are read as the keys write them; a line brain cannot take is said by its number, and the buffer stays', async () => {
-  OrgCore().ORG.now = () => new Date(2026, 10, 10, 9, 0);
+  NotesCore().now = () => new Date(2026, 10, 10, 9, 0);
   resetTasks();
-  await visit('host.org');
+  await visit('host.md');
   const b = await capture(); await keys('ESC');
   const refused = async (text: string, said: string) => { b.text = text; await saying(said, () => keys('C-c C-c')); assert.equal(cur(), b); assert.equal(b.text, text); };
   await refused('---\ntitle: Typed\nstate: Later\n---\n', 'Line 3: Later is not a state (todo, next, waiting, hold, someday, done, cancelled)');
@@ -1229,7 +1295,7 @@ test('RET in the agenda changes the task at point in such a buffer: it starts as
 
 test('brain-task-add adds a task from Scheme with the tags of brain-task-tags, and M-x reads its title', async () => {
   resetTasks();
-  await visit('host.org');
+  await visit('host.md');
   await saying('task:8 added', () => L.call('brain-task-add', ['From Scheme', 'Its body']));
   assert.deepEqual(lastWrite().body, { title: 'From Scheme', body: 'Its body' });
   await keys('M-x'); await type('brain-task-add\n'); await until(() => E.mini && E.mini.prompt === 'Task: ', 'the title prompt');
@@ -1253,13 +1319,13 @@ test('a in the agenda writes a task, and an agenda that is shown follows a task 
   onTask(6);
   const shown = Ed.windowFor(agenda()), other = Ed.windowList().find((w: EdwinCore) => w.buffer !== agenda());
   Ed.selectWindow(other);
-  assert.equal(cur().id, 'host.org');
+  assert.equal(cur().id, 'host.md');
   await saying('task:9 added', () => L.call('brain-task-add', ['Post the letter']));
   assert.ok(body().includes('  task:9    TODO Post the letter'));
   assert.equal(body()[Ed.lineNoB(agenda(), shown.pt) - 1], '  task:6    SOMEDAY Learn the cello', 'the agenda’s window is not the selected one, and its point is on its task still');
   await saying('task:6: next', () => L.call('brain-task-state', ['next', taskN(6).id]));
   assert.equal(body()[Ed.lineNoB(agenda(), shown.pt) - 1], '  task:6    NEXT Learn the cello', 'and when its line moves to another place, the window’s point goes with it');
-  assert.equal(cur().id, 'host.org', 'the window that added it stays selected');
+  assert.equal(cur().id, 'host.md', 'the window that added it stays selected');
   // An agenda in no window is left as it is.
   Ed.selectWindow(Ed.windowFor(agenda())); await keys('q');
   const text = agenda().text;
@@ -1299,7 +1365,7 @@ test('an agenda in a window follows brain: a task changed elsewhere is in it wit
   assert.ok(body().includes('  task:4    NEXT Read the other paper  :ref:'));
   assert.equal(E.mini, mini, 'the minibuffer reads on');
   await keys('C-g');
-  assert.equal(cur().id, 'host.org', 'and the selected window is the one it was');
+  assert.equal(cur().id, 'host.md', 'and the selected window is the one it was');
   // Changes that come together are one question.
   const m = asked.length;
   await followed(async () => { change(taskN(6), { state: 'next' }); taskChanged(); await until(() => held.size === 1, 'edwind asks again'); change(taskN(6), { priority: 'C' }); taskChanged(); });
@@ -1314,7 +1380,7 @@ test('an agenda in a window follows brain: a task changed elsewhere is in it wit
 });
 
 test('edwind follows brain only while an agenda is shown, once for every frame that shows one', async () => {
-  await visit('host.org');
+  await visit('host.md');
   await until(() => held.size === 0, 'no question is held with no agenda in a window');
   // No agenda: edwind asks the feed nothing, whatever changes.
   const f = fed.length;
@@ -1417,7 +1483,7 @@ test('nothing typed or looked up reached edwind’s log, and offline the command
   for (const fromFeed of [FEED_TITLE, 'after=', 'wait=', taskN(1).id]) assert.ok(!child.logs.includes(fromFeed), `${fromFeed} is not in the log`);
   for (const typed of ['Brand new idea', 'Other new idea', 'standup', 'meeting', 'First letter', 'deep-id', 'zebra-query-text', 'Buy milk', 'Follow this up', 'Under the section', 'invoice', 'plumber', 'twice', '2026-11-13'])
     assert.ok(!child.logs.includes(typed), `${typed} is not in the log`);
-  await visit('host.org');
+  await visit('host.md');
   await stopEdwind(child);
   await until(() => sync.state !== 'online', 'the connection is seen to be gone');
   const before = asked.length;

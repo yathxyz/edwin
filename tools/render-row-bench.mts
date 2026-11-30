@@ -31,12 +31,12 @@ if (group === 'plain') for (const width of [54, 128, 512, 2048, 8191, 8192, 1228
   console.log(JSON.stringify({ width, count, mainThreadUsPerDraw: (used.user + used.system) / count }));
 }
 
-if (group === 'styled') for (const mode of ['markdown', 'org']) {
+if (group === 'styled') for (const mode of ['markdown', 'outline']) {
   const md = mode === 'markdown', n = md ? 16000 : 160;
   b.text = Array.from({ length: n }, (_, i) => md ? `- [ ] TODO ${i} **bold** [[A page]] and \`code\` #tag\n`
-    : `* Section ${i}\n` + 'Measurements use a stable sentence for each section.\n'.repeat(128)).join('');
-  ed.eval(`(${mode}-mode)`);
-  if (!md) ed.eval('(org-overview)');
+    : `# Section ${i}\n` + 'Measurements use a stable sentence for each section.\n'.repeat(128)).join('');
+  ed.eval(`(markdown-mode)`);
+  if (!md) ed.eval('(markdown-overview)');
   const from = md ? ed.Ed.lineStartB(b, n / 2) : ed.Ed.bol(b.rope, b.folds[n / 2].s - 3);
   const views = [{ active: true, from, count: md ? 15 : 33, pt: from + 4, cache: null }];
   if (md) views.push({ active: false, from: ed.Ed.lineStartB(b, n / 4), count: 15, pt: ed.Ed.lineStartB(b, n / 4), cache: null });

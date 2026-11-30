@@ -43,7 +43,7 @@ function fixtureDir(extra?: Record<string, unknown>) {
   fs.symlinkSync(outside, path.join(dir.dirs.notes, 'linkout'));
   return dir;
 }
-const EXPECTED_FILES = ['alpha.md', 'beta.md', 'cards/vocab.md', 'gamma/delta.org', 'journal/2026-10-01.md', 'sub/alpha.md', 'tasks.md'];
+const EXPECTED_FILES = ['alpha.md', 'beta.md', 'cards/vocab.md', 'gamma/delta.md', 'journal/2026-10-01.md', 'sub/alpha.md', 'tasks.md'];
 
 let dir: TestDir, child: EdwindChild;
 /* Every edwind and directory a test starts on its own, so a failing test leaks nothing (an open child would
@@ -100,7 +100,7 @@ function assertGolden(name: string, actual: unknown) {
   diff(got, want, '');
 }
 
-test('R11.1 the index covers *.md and *.org, skips dot-directories, ignore patterns, big files and symlinks out', async () => {
+test('R11.1 the index covers Markdown only, skips dot-directories, ignore patterns, big files and symlinks out', async () => {
   const c = await client();
   const i = await info(c);
   assert.equal(i.exists, true); assert.equal(i.ready, true);
@@ -115,7 +115,7 @@ test('R11.1 the index covers *.md and *.org, skips dot-directories, ignore patte
 test('notes parse Latin-1 and BOM UTF-16 text without treating binary files as notes', async t => {
   const d = makeDir(); tmpRoots.push(d.root);
   fs.writeFileSync(path.join(d.dirs.notes, 'latin.md'), Buffer.from('# Café\n', 'latin1'));
-  fs.writeFileSync(path.join(d.dirs.notes, 'wide.org'), Buffer.from('\ufeff#+title: Wide café\r\n* Heading\r\n', 'utf16le'));
+  fs.writeFileSync(path.join(d.dirs.notes, 'wide.md'), Buffer.from('\ufeff---\r\ntitle: Wide café\r\n---\r\n# Heading\r\n', 'utf16le'));
   fs.writeFileSync(path.join(d.dirs.notes, 'binary.md'), Buffer.from('# Not a note\n\0'));
   const daemon = await start(d);
   const c = await client({ kind: 'web' }, d.cfg.socket);
@@ -158,8 +158,8 @@ test('R11.2 record shapes: file, heading, block, task and card fields the fronte
   const b = nodes.find((n: Msg) => n.id === 'beta.md#^b1');
   assert.deepEqual(b, { id: 'beta.md#^b1', title: 'First block', kind: 'block', line: 10, path: 'beta.md' });
   assert.equal(nodes.find((n: Msg) => n.id === 'beta.md#18').title, 'Setext heading');
-  const delta = nodes.find((n: Msg) => n.id === 'gamma/delta.org');
-  assert.equal(delta.title, 'Delta'); assert.deepEqual(delta.tags, ['org', 'x']); assert.deepEqual(delta.aliases, ['Big Delta', 'dd']);
+  const delta = nodes.find((n: Msg) => n.id === 'gamma/delta.md');
+  assert.equal(delta.title, 'Delta'); assert.deepEqual(delta.tags, ['notes', 'x', 'work']); assert.deepEqual(delta.aliases, ['Big Delta', 'dd']);
   assert.equal(nodes.find((n: Msg) => n.id === 'sub/alpha.md').title, 'Alpha');
   assert.equal(nodes.find((n: Msg) => n.id === 'journal/2026-10-01.md').title, '2026-10-01');
   /* Nothing inside a code fence is a heading or a block. */
@@ -167,14 +167,14 @@ test('R11.2 record shapes: file, heading, block, task and card fields the fronte
   const tasks = (await value(c, 'notes-tasks')).tasks;
   const ship = tasks.find((t: Msg) => t.id === 'tasks.md:3');
   assert.equal(ship.kw, 'TODO'); assert.equal(ship.title, 'Ship it'); assert.equal(ship.priority, 'B'); assert.equal(ship.node, 'tasks.md#^t1');
-  assert.deepEqual(ship.fields, { session: 'tmux:agent-x', dispatched: '2026-10-01T10:00', target: '@devbox' }, 'every key:: field, by its lowercased key');
+  assert.deepEqual(ship.fields, { session: 'tmux:agent-x', dispatched: '2026-10-01T10:00', target: '@devbox', priority: 'B' }, 'every key:: field, by its lowercased key');
   assert.equal(ship.prompt, 'Ship the thing, then tell [[Beta]].'); assert.equal(ship.path, 'tasks.md'); assert.equal(ship.line, 3);
-  const follow = tasks.find((t: Msg) => t.id === 'tasks.md:8');
+  const follow = tasks.find((t: Msg) => t.id === 'tasks.md:9');
   assert.equal(follow.scheduled, '2026-10-20'); assert.equal(follow.deadline, '2026-10-25'); assert.deepEqual(follow.tags, ['urgent']); assert.equal(follow.node, 'tasks.md#1');
-  const org = tasks.find((t: Msg) => t.id === 'gamma/delta.org:11');
-  assert.equal(org.kw, 'TODO'); assert.equal(org.priority, 'A'); assert.equal(org.title, 'Write the Org section'); assert.deepEqual(org.tags, ['work']);
-  assert.equal(org.scheduled, '2026-10-20'); assert.equal(org.deadline, '2026-10-25');
-  assert.equal(tasks.find((t: Msg) => t.id === 'gamma/delta.org:17').closed, '2026-10-02');
+  const section = tasks.find((t: Msg) => t.id === 'gamma/delta.md:11');
+  assert.equal(section.kw, 'TODO'); assert.equal(section.priority, 'A'); assert.equal(section.title, 'Write the Markdown section #work'); assert.deepEqual(section.tags, ['work']);
+  assert.equal(section.scheduled, '2026-10-20'); assert.equal(section.deadline, '2026-10-25');
+  assert.equal(tasks.find((t: Msg) => t.id === 'gamma/delta.md:17').closed, '2026-10-02');
   assert.deepEqual(tasks.map((t: Msg) => t.kw).filter((k: string, i: number, a: string[]) => a.indexOf(k) === i).sort(), ['CANCELLED', 'DOING', 'DONE', 'HOLD', 'LATER', 'NEXT', 'TODO', 'WAITING']);
   const cards = (await value(c, 'notes-cards')).cards;
   assert.deepEqual(cards.map((x: Msg) => x.id), ['cards/vocab.md#^k3m9x2#fwd', 'cards/vocab.md#^k3m9x2#rev', 'cards/vocab.md#^p01x7', 'cards/vocab.md#^a0r1s', 'cards/vocab.md#^nx0m1#c1', 'cards/vocab.md#^nx0m1#c2', 'cards/vocab.md#^old01']);
@@ -188,26 +188,27 @@ test('R11.2 record shapes: file, heading, block, task and card fields the fronte
   c.close();
 });
 
-test('R11.3 link resolution: title, alias, path, case, id:, file:, anchors; the shortest path wins an ambiguity', async () => {
+test('R11.3 link resolution: title, alias, path, case, Brain IDs and anchors; the shortest path wins an ambiguity', async () => {
   const c = await client();
   const { files, links, backlinks } = await value(c, 'notes-links');
   assert.deepEqual(Object.keys(files).sort(), EXPECTED_FILES);
-  assert.equal(files['gamma/delta.org'].title, 'Delta');
+  assert.equal(files['gamma/delta.md'].title, 'Delta');
   const from = (src: string, dst: string) => links.find((l: Msg) => l.srcFile === src && l.dst === dst);
   assert.equal(from('alpha.md', 'Beta').dstFile, 'beta.md');
   assert.equal(from('alpha.md', 'Beta').kind, 'wiki');
   assert.equal(links.find((l: Msg) => l.srcFile === 'alpha.md' && l.label === 'the b').dstFile, 'beta.md', 'a [[name|label]] link');
-  assert.equal(from('alpha.md', 'gamma/delta').dstFile, 'gamma/delta.org', 'by path without extension');
-  assert.equal(from('alpha.md', 'Big Delta').dstFile, 'gamma/delta.org', 'by alias');
+  assert.equal(from('alpha.md', 'gamma/delta').dstFile, 'gamma/delta.md', 'by path without extension');
+  assert.equal(from('alpha.md', 'Big Delta').dstFile, 'gamma/delta.md', 'by alias');
   assert.equal(from('alpha.md', 'Missing note').dstFile, null);
   assert.equal(from('beta.md', 'alpha').dstFile, 'alpha.md', 'case-insensitive');
   assert.equal(from('alpha.md', 'Beta#^b1').kind, 'ref'); assert.equal(from('alpha.md', 'Beta#^b1').dstFile, 'beta.md');
   assert.equal(from('alpha.md', '^b2').dstFile, 'beta.md', 'a bare anchor finds its file');
-  assert.equal(from('alpha.md', 'https://example.org/docs').kind, 'url'); assert.equal(from('alpha.md', 'https://example.org/docs').dstFile, null);
+  assert.equal(from('alpha.md', 'https://example.net/docs').kind, 'url'); assert.equal(from('alpha.md', 'https://example.net/docs').dstFile, null);
   assert.equal(from('alpha.md', 'sub/alpha.md').kind, 'file'); assert.equal(from('alpha.md', 'sub/alpha.md').dstFile, 'sub/alpha.md');
-  assert.equal(from('gamma/delta.org', 'id:7d3e5c10-0000-4000-8000-000000000002').dstFile, 'beta.md', 'an Org id: link to a Markdown front matter id');
-  assert.equal(from('gamma/delta.org', 'file:../beta.md').dstFile, 'beta.md');
-  assert.equal(from('gamma/delta.org', 'Alpha#^links').dstFile, 'alpha.md');
+  const beta = from('gamma/delta.md', 'brain:markdown-id:7d3e5c10-0000-4000-8000-000000000002');
+  assert.equal(beta.kind, 'brain'); assert.equal(beta.dstFile, 'beta.md', 'a Brain link to a Markdown front matter id');
+  assert.equal(from('gamma/delta.md', '../beta.md').dstFile, 'beta.md');
+  assert.equal(from('gamma/delta.md', 'Alpha#^links').dstFile, 'alpha.md');
   assert.equal(from('cards/vocab.md', 'Beta#^b1').dstFile, 'beta.md');
   /* Two notes titled Alpha: alpha.md is shorter than sub/alpha.md. */
   assert.equal(from('alpha.md', 'Alpha').dstFile, 'alpha.md');
@@ -226,6 +227,14 @@ test('R11.3 link resolution: title, alias, path, case, id:, file:, anchors; the 
   c.close();
 });
 
+test('Markdown front matter and explicit heading ids locate their notes', async () => {
+  const c = await client();
+  assert.deepEqual(await value(c, 'notes-file-by-id', ['11111111-2222-4333-8444-555555555555']), { path: 'gamma/delta.md', line: 1 });
+  assert.deepEqual(await value(c, 'notes-file-by-id', ['22222222-2222-4333-8444-555555555555']), { path: 'gamma/delta.md', line: 11 });
+  assert.equal(await value(c, 'notes-file-by-id', ['not-present']), null);
+  c.close();
+});
+
 test('R11.4, R11.7 a buffer edit re-indexes the live text 300 ms later and every client gets notes{gen}', async () => {
   const a = await client(), b = await client({ kind: 'frame' });
   const gen0 = (await info(a)).gen;
@@ -240,8 +249,8 @@ test('R11.4, R11.7 a buffer edit re-indexes the live text 300 ms later and every
   assert.ok(dt >= 250 && dt < 5000, `re-indexed after ${dt} ms`);
   const tasks = (await value(a, 'notes-tasks')).tasks;
   const fresh = tasks.find((t: Msg) => t.title === 'A brand new task #fresh');
-  assert.ok(fresh, 'the new task is indexed'); assert.equal(fresh.kw, 'SOMEDAY'); assert.deepEqual(fresh.tags, ['fresh']); assert.equal(fresh.id, 'tasks.md:8');
-  assert.equal(tasks.find((t: Msg) => t.title === 'Follow up with the team #urgent').line, 9, 'later tasks moved down a line');
+  assert.ok(fresh, 'the new task is indexed'); assert.equal(fresh.kw, 'SOMEDAY'); assert.deepEqual(fresh.tags, ['fresh']); assert.equal(fresh.id, 'tasks.md:9');
+  assert.equal(tasks.find((t: Msg) => t.title === 'Follow up with the team #urgent').line, 10, 'later tasks moved down a line');
   /* The index came from the buffer, not from the disk: the file has not been autosaved yet (2 s). */
   if (dt < 1800) assert.ok(!fs.readFileSync(path.join(dir.dirs.notes, 'tasks.md'), 'utf8').includes('brand new'), 'unsaved text is indexed');
   assert.equal((await info(a)).gen, ma.gen);
@@ -272,11 +281,11 @@ test('R11.4 files written, changed and removed outside edwind reach the index (f
   /* A new directory with a note inside. */
   const gen1 = (await info(c)).gen;
   fs.mkdirSync(path.join(dir.dirs.notes, 'newdir'));
-  fs.writeFileSync(path.join(dir.dirs.notes, 'newdir', 'inner.org'), '#+title: Inner\n\n* TODO Inner task\n');
+  fs.writeFileSync(path.join(dir.dirs.notes, 'newdir', 'inner.md'), '# Inner\n\n- TODO Inner task\n');
   await nextGen(c, gen1, 15000);
   const deadline = Date.now() + 15000;
-  while (!(await value(c, 'notes-tasks')).tasks.some((t: Msg) => t.id === 'newdir/inner.org:3') && Date.now() < deadline) await sleep(200);
-  assert.ok((await value(c, 'notes-tasks')).tasks.some((t: Msg) => t.id === 'newdir/inner.org:3' && t.title === 'Inner task'));
+  while (!(await value(c, 'notes-tasks')).tasks.some((t: Msg) => t.id === 'newdir/inner.md:3') && Date.now() < deadline) await sleep(200);
+  assert.ok((await value(c, 'notes-tasks')).tasks.some((t: Msg) => t.id === 'newdir/inner.md:3' && t.title === 'Inner task'));
   /* Changed. */
   const gen2 = (await info(c)).gen;
   await sleep(20);
@@ -291,9 +300,9 @@ test('R11.4 files written, changed and removed outside edwind reach the index (f
   fs.rmSync(path.join(dir.dirs.notes, 'newdir'), { recursive: true });
   await nextGen(c, gen3, 15000);
   const until = Date.now() + 15000;
-  while ((await value(c, 'notes-nodes', [{}])).nodes.some((n: Msg) => n.path === 'fresh.md' || n.path === 'newdir/inner.org') && Date.now() < until) await sleep(200);
+  while ((await value(c, 'notes-nodes', [{}])).nodes.some((n: Msg) => n.path === 'fresh.md' || n.path === 'newdir/inner.md') && Date.now() < until) await sleep(200);
   nodes = (await value(c, 'notes-nodes', [{}])).nodes;
-  assert.ok(!nodes.some((n: Msg) => n.path === 'fresh.md' || n.path === 'newdir/inner.org'));
+  assert.ok(!nodes.some((n: Msg) => n.path === 'fresh.md' || n.path === 'newdir/inner.md'));
   c.close();
 });
 
@@ -307,7 +316,7 @@ test('§11.3 notes-task-set edits the task line and its fields as one edit batch
   assert.deepEqual(ed.by, { kind: 'agent', agent: 'tester' });
   assert.equal(ed.ver, ver0! + 1, 'one batch');
   const now = (await b.open('tasks.md')).text!;
-  assert.match(now, /^- NEXT Ship it \[#B\] \^t1\n  session:: tmux:agent-9\n  dispatched:: 2026-10-14T10:00\n  target:: @devbox\n/m, 'existing fields are replaced in place');
+  assert.match(now, /^- NEXT Ship it \^t1\n  session:: tmux:agent-9\n  dispatched:: 2026-10-14T10:00\n  target:: @devbox\n  priority:: B\n/m, 'existing fields are replaced in place');
   /* A task without the fields gets them inserted under its line, indented; the keyword alone also works. */
   const follow = (await value(a, 'notes-tasks')).tasks.find((t: Msg) => t.title === 'Follow up with the team #urgent');
   const r2 = await value(a, 'notes-task-set', [{ id: follow.id, kw: 'DONE', set: { session: 'tmux:x' } }]);
@@ -315,14 +324,14 @@ test('§11.3 notes-task-set edits the task line and its fields as one edit batch
   const ed2 = await b.next(m => m.t === 'edits' && m.buf === 'tasks.md');
   assert.deepEqual(ed2.by, { kind: 'web', cid: a.cid, device: a.device }, 'without a by of its own, the caller is the writer');
   const text2 = (await b.open('tasks.md')).text!;
-  assert.match(text2, /^- DONE Follow up with the team #urgent\n  session:: tmux:x\n  SCHEDULED: <2026-10-20 Tue>\n/m);
-  /* Setting the same field twice does not duplicate it; an Org heading task takes a keyword too. */
+  assert.match(text2, /^- DONE Follow up with the team #urgent\n  session:: tmux:x\n  scheduled:: 2026-10-20\n/m);
+  /* Setting the same field twice does not duplicate it; a heading task takes a keyword too. */
   await value(a, 'notes-task-set', [{ id: follow.id, set: { session: 'tmux:y' } }]);
   const text3 = (await b.open('tasks.md')).text!;
   assert.equal((text3.match(/session:: tmux:[xy]/g) || []).length, 1); assert.ok(text3.includes('session:: tmux:y'));
-  const org = await value(a, 'notes-task-set', [{ id: 'gamma/delta.org:11', kw: 'DONE' }]);
-  assert.equal(org.kw, 'DONE');
-  assert.match((await b.open('gamma/delta.org')).text!, /^\* DONE \[#A\] Write the Org section/m);
+  const section = await value(a, 'notes-task-set', [{ id: 'gamma/delta.md:11', kw: 'DONE' }]);
+  assert.equal(section.kw, 'DONE');
+  assert.match((await b.open('gamma/delta.md')).text!, /^## DONE Write the Markdown section #work \{#22222222-2222-4333-8444-555555555555\}/m);
   /* Refusals. */
   let e = await a.call('notes-task-set', [{ id: 'nope:1', kw: 'DONE' }]);
   assert.equal(e.t, 'error'); assert.equal(e.code, 'bad_request'); assert.match(e.msg, /no task nope:1/);
@@ -378,10 +387,11 @@ test('§11.3 notes-append appends as an edit to the buffer, creating the file; p
   const until = Date.now() + 6000;
   while (!fs.existsSync(path.join(dir.dirs.notes, 'inbox', 'cards.md')) && Date.now() < until) await sleep(100);
   assert.ok(fs.readFileSync(path.join(dir.dirs.notes, 'inbox', 'cards.md'), 'utf8').includes('^zz10'));
-  for (const p of ['../x.md', '/etc/passwd', '~/x.md', 'name:*scratch*', 'a/../../x.md', '', 'linkout/secret.md']) {
+  for (const p of ['../x.md', '/etc/passwd', '~/x.md', 'name:*scratch*', 'a/../../x.md', '', 'linkout/secret.md', 'non-note/notes.txt']) {
     const e = await a.call('notes-append', [{ path: p, text: 'x' }]);
     assert.equal(e.t, 'error', p); assert.equal(e.code, 'bad_request', p);
   }
+  assert.equal(fs.existsSync(path.join(dir.dirs.notes, 'non-note')), false, 'no directory for a non-note path');
   assert.equal(fs.readFileSync(path.join(dir.root, 'outside', 'secret.md'), 'utf8'), '# Secret\n');
   /* A new note under a symlinked or dangling directory: refused before any directory is made (R14.8). */
   fs.symlinkSync(path.join(dir.dirs.home, '.ssh'), path.join(dir.dirs.notes, 'linkssh'));
@@ -540,23 +550,25 @@ test('Stable card ids: the first review of an unanchored card mints a block anch
   a.close(); b.close();
 });
 
-test('Stable card ids: an org heading card keeps its tags when an anchor is minted after them', async () => {
+test('Stable card ids: a Markdown heading card keeps its tags and heading identifier when a block anchor is minted', async () => {
   const a = await client();
-  const note = 'cards/minted.org';
-  await value(a, 'notes-append', [{ path: note, text: '* What is mkIf? :nixos:\ncard:: basic\nback:: a guard\n' }]);
+  const note = 'cards/minted-heading.md';
+  await value(a, 'notes-append', [{ path: note, text: '## What is mkIf? #nixos {#mkif}\ncard:: basic\nback:: a guard\n' }]);
   const r = await value(a, 'notes-reviews-append', [{ reviews: [{ card: `${note}#1`, g: 3, t: '2026-10-14T10:00:00.000Z' }] }]);
-  const id = r.anchored[`${note}#1`];
+  const id = r.anchored?.[`${note}#1`];
+  assert.match(id, /^cards\/minted-heading\.md#\^[a-z0-9]{5}$/);
   const card = (await value(a, 'notes-cards')).cards.find((c: Msg) => c.id === id);
-  assert.equal(card.title, 'What is mkIf?');
+  assert.equal(card.title, 'What is mkIf? #nixos');
   const heading = (await value(a, 'notes-nodes', [{}])).nodes.find((n: Msg) => n.path === note && n.kind === 'heading');
-  assert.deepEqual([heading.title, heading.tags], ['What is mkIf?', ['nixos']]);
+  assert.deepEqual([heading.title, heading.tags], ['What is mkIf? #nixos', ['nixos']]);
+  assert.deepEqual(await value(a, 'notes-file-by-id', ['mkif']), { path: note, line: 1 });
   // A card head that is also a task keeps its task title and tags too.
-  const todo = 'cards/minted-todo.org';
-  await value(a, 'notes-append', [{ path: todo, text: '* TODO Learn mkMerge :nixos:\ncard:: basic\nback:: merges\n' }]);
+  const todo = 'cards/minted-todo.md';
+  await value(a, 'notes-append', [{ path: todo, text: '## TODO Learn mkMerge #nixos\ncard:: basic\nback:: merges\n' }]);
   const r2 = await value(a, 'notes-reviews-append', [{ reviews: [{ card: `${todo}#1`, g: 3, t: '2026-10-14T10:00:00.000Z' }] }]);
   assert.ok(r2.anchored[`${todo}#1`]);
   const task = (await value(a, 'notes-tasks')).tasks.find((t: Msg) => t.path === todo);
-  assert.deepEqual([task.title, task.tags], ['Learn mkMerge', ['nixos']]);
+  assert.deepEqual([task.title, task.tags], ['Learn mkMerge #nixos', ['nixos']]);
   a.close();
 });
 
@@ -577,23 +589,23 @@ test('R11.10 from Lisp: notes-query, notes-backlinks, notes-file, notes-tasks, n
   assert.equal(await ev('(length (notes-query))'), String((await value(a, 'notes-nodes', [{}])).nodes.length));
   assert.equal(await ev('(map (lambda (r) (cdr (assq (quote id) r))) (notes-query :kind "file" :tag "proj"))'), '("beta.md")');
   assert.equal(await ev('(map (lambda (r) (cdr (assq (quote id) r))) (notes-query :kind "heading" :text "under a setext"))'), '("beta.md#18")');
-  assert.equal(await ev('(map (lambda (r) (cdr (assq (quote id) r))) (notes-query :kind "file" :path "gamma"))'), '("gamma/delta.org")');
+  assert.equal(await ev('(map (lambda (r) (cdr (assq (quote id) r))) (notes-query :kind "file" :path "gamma"))'), '("gamma/delta.md")');
   /* :path is the file or a directory above it, by whole segments: a prefix of a name is not its directory. */
-  assert.equal(await ev('(map (lambda (r) (cdr (assq (quote id) r))) (notes-query :kind "file" :path "gamma/"))'), '("gamma/delta.org")');
-  assert.equal(await ev('(map (lambda (r) (cdr (assq (quote id) r))) (notes-query :kind "file" :path "gamma/delta.org"))'), '("gamma/delta.org")');
+  assert.equal(await ev('(map (lambda (r) (cdr (assq (quote id) r))) (notes-query :kind "file" :path "gamma/"))'), '("gamma/delta.md")');
+  assert.equal(await ev('(map (lambda (r) (cdr (assq (quote id) r))) (notes-query :kind "file" :path "gamma/delta.md"))'), '("gamma/delta.md")');
   assert.equal(await ev('(notes-query :kind "file" :path "gam")'), '()');
   assert.equal(await ev('(notes-query :kind "file" :path "gamma/delta")'), '()');
   assert.equal(await ev('(map (lambda (r) (cdr (assq (quote id) r))) (notes-query :kind "file" :linked-from "Delta"))'), '("alpha.md" "beta.md")');
   assert.equal(await ev('(map (lambda (r) (cdr (assq (quote id) r))) (notes-query :kind "file" :linked-to "sub/alpha"))'), '("alpha.md")');
   assert.equal(await ev('(map (lambda (r) (cdr (assq (quote title) r))) (notes-query :task-kw "WAITING"))'), '("on [[Beta]] to answer")');
   const due = await ev('(map (lambda (r) (cdr (assq (quote id) r))) (notes-tasks :due-before "2026-10-22"))');
-  assert.ok(due.includes('"gamma/delta.org:11"'), due);
+  assert.ok(due.includes('"gamma/delta.md:11"'), due);
   assert.equal(await ev('(notes-tasks :due-before "2026-10-20")'), '()');
   assert.equal(await ev('(length (notes-tasks :task-kw (quote ("TODO" "NEXT"))))'), String((await value(a, 'notes-tasks')).tasks.filter((t: Msg) => t.kw === 'TODO' || t.kw === 'NEXT').length));
   assert.equal(await ev('(map (lambda (l) (cdr (assq (quote srcFile) l))) (notes-backlinks "sub/alpha.md"))'), '("alpha.md")');
   assert.equal(await ev('(length (notes-backlinks "B"))'), String((await value(a, 'notes-links')).backlinks['beta.md']), 'by alias');
   assert.equal(await ev('(cdr (assq (quote title) (notes-file "gamma/delta")))'), '"Delta"');
-  assert.equal(await ev('(cdr (assq (quote path) (notes-file "Big Delta")))'), '"gamma/delta.org"');
+  assert.equal(await ev('(cdr (assq (quote path) (notes-file "Big Delta")))'), '"gamma/delta.md"');
   assert.equal(await ev('(notes-file "nothing here")'), '#f');
   assert.equal(await ev('(length (notes-cards "grc/vocab"))'), '4');
   assert.equal(await ev('(length (notes-cards))'), String((await value(a, 'notes-cards')).cards.length));
@@ -626,7 +638,7 @@ test('R11.6 snapshot at shutdown: a restart re-parses only the files that change
   c.close();
   await stop(ch);
   const snap = JSON.parse(fs.readFileSync(path.join(d2.dirs.state, 'notes-index', 'index.json'), 'utf8'));
-  assert.equal(snap.v, 1); assert.equal(snap.files.length, EXPECTED_FILES.length); assert.equal(snap.gen, gen1);
+  assert.equal(snap.v, 2); assert.equal(snap.files.length, EXPECTED_FILES.length); assert.equal(snap.gen, gen1);
   await sleep(20);
   fs.writeFileSync(path.join(d2.dirs.notes, 'sub', 'alpha.md'), '# Alpha Two\n\nRenamed on disk while edwind was down.\n');
   fs.unlinkSync(path.join(d2.dirs.notes, 'journal', '2026-10-01.md'));
@@ -655,11 +667,10 @@ test('R11.5 a full rebuild of 10,000 files fits the budget and never stops the s
   for (let i = 0; i < 10000; i++) {
     const sub = path.join(d3.dirs.notes, 'd' + (i % 50));
     if (i < 50) fs.mkdirSync(sub, { recursive: true });
-    const org = i % 10 === 0;
-    const text = org
-      ? `#+title: Note ${i}\n#+filetags: :gen:\n\n* TODO Task ${i} :work:\nSCHEDULED: <2026-11-01 Sun>\nLinks to [[Note ${(i + 1) % 10000}]] and ((^a${(i + 1) % 10000})).\n`
-      : `# Note ${i}\n\nA generated note #gen linking [[Note ${(i + 1) % 10000}]] and [[Note ${(i + 7) % 10000}|seven]].\n\n## Section ^a${i}\n\n- TODO Task ${i} [#B]\n  session:: tmux:${i}\n- DONE Old ${i}\n\n## Card ^c${i}\ncard:: basic\ndeck:: gen\nback:: ${i}\n`;
-    fs.writeFileSync(path.join(sub, `note-${i}.${org ? 'org' : 'md'}`), text);
+    const text = i % 10 === 0
+      ? `---\ntitle: Note ${i}\ntags: [gen]\n---\n\n## TODO Task ${i} #work\nscheduled:: 2026-11-01\nLinks to [[Note ${(i + 1) % 10000}]] and ((^a${(i + 1) % 10000})).\n`
+      : `# Note ${i}\n\nA generated note #gen linking [[Note ${(i + 1) % 10000}]] and [[Note ${(i + 7) % 10000}|seven]].\n\n## Section ^a${i}\n\n- TODO Task ${i}\n  priority:: B\n  session:: tmux:${i}\n- DONE Old ${i}\n\n## Card ^c${i}\ncard:: basic\ndeck:: gen\nback:: ${i}\n`;
+    fs.writeFileSync(path.join(sub, `note-${i}.md`), text);
   }
   const written = Date.now() - t0;
   const ch = await start(d3);

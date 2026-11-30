@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- [Markdown](markdown.md) is Edwin's only structured note format. Outline editing,
+  note links, tasks, Babel, and saved chats use Markdown.
 - `SPC o` and `M-x brain-task-add` use the local `brain` CLI in standalone
   Edwin. No daemon is needed for capture, agenda, open tasks or Brain search.
-- Standalone desktop Edwin runs Org and Markdown Babel blocks locally after
+- Standalone desktop Edwin runs Markdown Babel blocks locally after
   confirmation and can tangle them to reviewed files. Shared notes still use
   edwind's Babel and process hub.
 - Saved gptel and pi notes work in a fresh standalone workspace. AI requests
@@ -19,7 +21,7 @@
   omit Scheme-generated prompts, and approved rewrites wait for the journal.
 
 - Attached Edwin has [plain AI chat and Scheme sessions](ai-sessions.md).
-  Import an Org chat or saved edwind pi log without changing the original.
+  Import a saved edwind pi log without changing the original.
   The new request path checks context before sending it to a model.
 - `M-x ai-agent` runs scoped local tools in Scheme. Review edits and opt-in
   Brain operations with `M-x ai-review-tool`. See [the worked examples](ai-tools.md).

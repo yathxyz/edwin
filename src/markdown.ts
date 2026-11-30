@@ -1,8 +1,6 @@
 /* markdown-mode for Edwin (spec §10.1, R10.1-R10.5): the lexer that gives every shown character a face,
    the display overlays that show a ((block reference)) as the text it names, and the primitives behind
-   the commands of scm/markdown.scm. The grammar is scm/notes-syntax.scm, read through the Scheme variables
-   it defines (the regexp sources and the task keyword table shared with Org), so the mode, the notes index
-   and Org agree on what a link, a task or a field is.
+   the commands of scm/markdown.scm. The mode and the notes index read the same grammar from scm/notes-syntax.scm.
 
    Font-lock classifies only the displayed segment. Fence context comes from a sparse per-buffer index
    updated from edited lines (hooks.edited); starting inside a table reuses the context of preceding rows.
@@ -29,8 +27,7 @@ const mdBuffers = () => E.buffers.filter(isMd);
 
 /* ---------- the shipped Scheme through require ----------
    load-path gets a last entry, edwin:scm, whose files are the shipped Scheme the host carries (the page's
-   files fetched from scm/ in a browser, read from scm/ under Node). org.scm ends with (require 'markdown), which loads
-   notes-syntax.scm, address.scm and markdown.scm this way, after Org and before init.scm. */
+   files fetched from scm/ in a browser, read from scm/ under Node). Markdown loads them before init.scm.
 const SHIPPED = 'edwin:scm';
 {
   const prev = L.S.hooks.readFile;
@@ -45,13 +42,11 @@ const SHIPPED = 'edwin:scm';
 
 /* ---------- the grammar: notes-syntax.scm's regexps and keywords, compiled once per value ---------- */
 const DEFAULTS: Record<string, string> = {
-  'notes-wiki-link-regexp': '\\[\\[([^\\[\\]\\n|]+?)(?:\\|([^\\[\\]\\n]*)|\\]\\[([^\\]\\n]*))?\\]\\]',
+  'notes-wiki-link-regexp': '\\[\\[([^\\[\\]\\n|]+?)(?:\\|([^\\[\\]\\n]*))?\\]\\]',
   'notes-block-ref-regexp': '\\(\\(([^()\\n]+?)\\)\\)',
   'notes-inline-link-regexp': '(?<!!)\\[([^\\]\\n]*)\\]\\(([^)\\s]+)\\)',
   'notes-anchor-regexp': '(?:^|\\s)\\^([A-Za-z0-9_-]+)\\s*$',
   'notes-field-regexp': '^\\s*(?:[-*+]\\s+)?([A-Za-z][\\w-]*)::\\s*(.*?)\\s*$',
-  'notes-priority-regexp': '\\[#([A-Z0-9])\\]',
-  'notes-planning-regexp': '(SCHEDULED|DEADLINE|CLOSED):\\s*[<\\[](\\d{4}-\\d{2}-\\d{2})[^>\\]\\n]*[>\\]]',
   'notes-md-heading-regexp': '^(#{1,6})[ \\t]+(.*?)[ \\t]*$',
   'notes-md-setext-regexp': '^(=+|-+)[ \\t]*$',
   'notes-list-item-regexp': '^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$',
@@ -90,15 +85,17 @@ const FACES = ['', 'markdown-heading-1', 'markdown-heading-2', 'markdown-heading
   'markdown-link', 'markdown-url', 'markdown-image', 'markdown-wiki-link', 'markdown-block-ref', 'markdown-block-ref-display',
   'markdown-anchor', 'markdown-tag', 'markdown-list', 'markdown-checkbox', 'markdown-checkbox-done',
   ...DEFAULT_KWS.map(k => 'markdown-task-' + k), 'markdown-task-other', 'markdown-task-other-done', 'markdown-task-done-text',
-  'markdown-field-key', 'markdown-priority', 'markdown-planning', 'markdown-date', 'markdown-quote', 'markdown-table', 'markdown-table-delimiter',
+  'markdown-field-key', 'markdown-quote', 'markdown-table', 'markdown-table-delimiter',
   'markdown-hr', 'markdown-front-matter'];
 const F: Record<string, number> = {}; FACES.forEach((nm, i) => { if (nm) F[nm.replace(/^markdown-/, '')] = i; });
 const taskFace = (w: string, kw: MdKeywords) => { const i = FACES.indexOf('markdown-task-' + w.toLowerCase()); return i > 0 ? i : kw.done.includes(w) ? F['task-other-done'] : F['task-other']; };
-const TS_RE = /[<[]\d{4}-\d{2}-\d{2}(?: [^\s>\]]{1,3}\.?)?(?: \d{1,2}:\d{2}(?:-\d{1,2}:\d{2})?)?(?: [+.]+\d+[hdwmy])?(?: -\d+[hdwmy])?[>\]]/g;
 const HR_RE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const TABLE_DELIM_RE = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
 const PUNCT = /[\p{P}\p{S}]/u, SPACE = /\s/;
 const CLOSE_HEADING = /[ \t]+(#+)[ \t\r]*$/;
+/* Stable IDs may precede a block anchor or ATX closer. */
+const HEADING_ID = /[ \t]+\{#([\w-]+)\}(?:[ \t]+\^[\w-]+)?(?:[ \t]+#+)?[ \t]*\r?$/;
+const headingIdentifier = (line: string) => HEADING_ID.exec(line)?.[1] ?? null;
 const CHECKBOX = /^\[([ xX-])\](?:[ \t]+|$)/;
 function escaped(s: string, i: number) {
   let n = i; while (n > 0 && s[n - 1] === '\\') n--;
@@ -205,16 +202,6 @@ function imageTokens(s: string, free: (start: number, end: number) => boolean,
     if (end < 0 || a === z || !free(i, end + 1)) continue;
     visit(i, end + 1, a, z, angle);
     i = end - 1;
-  }
-}
-
-// Org links are also accepted by the preview commands in Markdown and plain buffers.
-function orgImageTokens(s: string, free: (start: number, end: number) => boolean, add: (start: number, end: number, path: string) => void) {
-  const org = /\[\[file:([^\]\n]+)\](?:\[[^\]\n]*\])?\]/gi;
-  let m;
-  while ((m = org.exec(s))) {
-    const i = m.index, end = org.lastIndex;
-    if (!escaped(s, i) && free(i, end)) add(i, end, m[1].trim());
   }
 }
 
@@ -348,6 +335,41 @@ function inFence(b: MdFenceBuffer, ls: number) {
   const list = fenceIndex(b), i = fencesBefore(list, ls);
   return !!(i & 1) && list[i] !== ls;
 }
+/** Effective fence containing the line, including both delimiter lines. */
+function fenceBounds(b: MdFenceBuffer, ls: number) {
+  const list = fenceIndex(b), i = fencesBefore(list, ls);
+  const opener = (i & 1) ? i - 1 : list[i] === ls ? i : -1;
+  return opener < 0 ? null : { start: list[opener], end: opener + 1 < list.length ? eol(b.rope, list[opener + 1]) : b.rope.length };
+}
+function headingLevel(b: EdBuffer, ls: number) {
+  const r = b.rope;
+  if (ls <= frontMatterEnd(b) || !isMd(b)) return 0;
+  const line = r.slice(ls, Math.min(eol(r, ls), ls + 8)), m = /^#{1,6}(?=[ \t]|$)/.exec(line);
+  return m && !inFence(b, ls) ? m[0].length : 0;
+}
+function setextLevel(line: string, under: string | null, setext: RegExp, item: RegExp, fence: RegExp) {
+  if (!under || !setext.test(under) || !/\S/.test(line) || item.test(line) || /^\s*[>|#]/.test(line)
+      || HR_RE.test(line) || fence.test(line) || setext.test(line)) return 0;
+  return under[0] === '=' ? 1 : 2;
+}
+/* The level of a title line (not a Setext underline), outside fenced code.
+   Callers skip front matter using the metadata boundary appropriate to the lookup. */
+function headingOnLine(b: MdFenceBuffer, ls: number, le: number, line: string) {
+  const atx = /^ {0,3}(#{1,6})[ \t]+/.exec(line);
+  const next = le + 1, r = b.rope;
+  const level = atx ? atx[1].length : next < r.length
+    ? setextLevel(line, r.slice(next, eol(r, next)), rx('notes-md-setext-regexp'), rx('notes-list-item-regexp'), rx('notes-fence-regexp')) : 0;
+  return level && !inFence(b, ls) ? level : 0;
+}
+function headingIdPosition(b: MdFenceBuffer, start: number, id: string) {
+  const r = b.rope;
+  for (let at = r.indexOf(id, start); at >= 0;) {
+    const ls = bol(r, at), le = eol(r, at), line = r.slice(ls, le);
+    if (headingIdentifier(line) === id && headingOnLine(b, ls, le, line)) return ls;
+    at = r.indexOf(id, le + 1);
+  }
+  return -1;
+}
 /* Front matter: a --- line at the top closed by the next --- line (within 200 lines); its end offset or -1. */
 function frontMatterEnd(b: MdFenceBuffer) {
   const c = b._mdfm as MdFrontMatter | undefined; if (c && c.ver === b.ver) return c.end;
@@ -391,12 +413,30 @@ H.edited = (b, ed) => {
   c.list = delimiters(candidates, frontMatterEnd(b)); c.candidates = candidates; c.ver = b.ver; MD.stats.fenceUpdates++;
 };
 
+const grammarFaces = ['kw', 'fn', 'st', 'dc', 'cm', 'co', 'nu', 'ty', 'bi', 'pr', 'pa'];
+const grammarClass = new Map(grammarFaces.map((face, i) => [face, FACES.length + i]));
+FACES.push(...grammarFaces.map(face => 'markdown-code-block ' + face));
+function highlightCode(b: EdBuffer, from: number, to: number, cls: Uint8Array) {
+  const syn = Ed.syntax;
+  if (!syn) return;
+  const r = b.rope, fences = fenceIndex(b), i = fencesBefore(fences, from);
+  for (let j = i - (i & 1); j < fences.length && fences[j] < to; j += 2) {
+    const open = fences[j], le = eol(r, open), end = fences[j + 1] ?? r.length, body = le + 1;
+    if (body >= to || end <= from || end <= body) continue;
+    const lang = /^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:\{\.)?([\w+#.-]+)/.exec(r.slice(open, le))?.[1];
+    if (!lang || lang === 'result') continue;
+    const x = syn.blockClasses(b, lang, body, end, from, to);
+    if (!x) continue;
+    const map = x.names.map(name => grammarClass.get(name) || F['code-block']), at = Math.max(from, body) - from;
+    for (let k = 0; k < x.cls.length; k++) if (x.cls[k] && cls[at + k] === F['code-block']) cls[at + k] = map[x.cls[k]];
+  }
+}
 /* ---------- the lexer ---------- */
 function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: number, query?: MdLinkQuery, images?: MdImage[]) {
   const n = seg.length, cls = new Uint8Array(n), r = b.rope, kw = taskKeywords(), folds = !images && b.folds && b.folds.length ? b.folds : null;
   const fences = fenceIndex(b), fm = frontMatterEnd(b), refs: MdRef[] = [];
   const WIKI = rx('notes-wiki-link-regexp', 'g'), REF = rx('notes-block-ref-regexp', 'g'), INLINE = rx('notes-inline-link-regexp', 'g');
-  const ANCHOR = rx('notes-anchor-regexp'), FIELD = rx('notes-field-regexp'), PRIO = rx('notes-priority-regexp', 'g'), PLAN = rx('notes-planning-regexp', 'g');
+  const ANCHOR = rx('notes-anchor-regexp'), FIELD = rx('notes-field-regexp');
   const HEAD = rx('notes-md-heading-regexp'), SETEXT = rx('notes-md-setext-regexp'), ITEM = rx('notes-list-item-regexp'), TAG = rx('notes-inline-tag-regexp', 'g'), FENCE = rx('notes-fence-regexp');
   if (!images) { MD.stats.lexed += n; MD.stats.lexCalls++; }
   const fill = (a: number, z: number, c: number) => { for (let k = a; k < z; k++) cls[k] = c; };
@@ -418,7 +458,6 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
       if (images) images.push({ s: bp + i, e: bp + end, path: imageDestination(s, a, z, angle) });
     });
     if (images) {
-      if (/\[\[file:/i.test(s)) orgImageTokens(s, free, (i, end, path) => images.push({ s: bp + i, e: bp + end, path }));
       return;
     }
     WIKI.lastIndex = 0;
@@ -428,7 +467,6 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
       const t = m[1].length; fill(off + i + 2, off + i + 2 + t, F['wiki-link']);
       let k = i + 2 + t;
       if (m[2] !== undefined) { cls[off + k] = F.markup; fill(off + k + 1, off + k + 1 + m[2].length, F['wiki-link']); k += 1 + m[2].length; }
-      else if (m[3] !== undefined) { fill(off + k, off + k + 2, F.markup); fill(off + k + 2, off + k + 2 + m[3].length, F['wiki-link']); k += 2 + m[3].length; }
       fill(off + k, off + e, F.markup);
       link?.('wiki', m[1].trim(), bp + i, bp + e);
     }
@@ -463,10 +501,6 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
       fill(off + i, off + e, F.url);
       link?.('url', target, bp + i, bp + e);
     }
-    TS_RE.lastIndex = 0;
-    while ((m = TS_RE.exec(s))) if (free(m.index, m.index + m[0].length)) fill(off + m.index, off + m.index + m[0].length, F.date);
-    PRIO.lastIndex = 0;
-    while ((m = PRIO.exec(s))) if (free(m.index, m.index + m[0].length)) fill(off + m.index, off + m.index + m[0].length, F.priority);
     const an = ANCHOR.exec(s);
     if (an) { const i = an.index + an[0].indexOf('^'); if (free(i, i + 1 + an[1].length)) fill(off + i, off + i + 1 + an[1].length, F.anchor); }
     TAG.lastIndex = 0;
@@ -476,7 +510,7 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
   /* The text of the line after LE (a segment offset), from the rope: Setext underlines sit on it. */
   const nextLine = (le: number) => { const p = from + le + 1; if (p >= r.length) return null; return r.slice(p, eol(r, p)); };
   const prevLine = (ls: number) => { const p = from + ls; if (p === 0) return null; const q = bol(r, p - 1); return r.slice(q, p - 1); };
-  const setextOf = (line: string, under: string | null) => !!under && SETEXT.test(under) && /\S/.test(line) && !ITEM.test(line) && !/^\s*[>|#]/.test(line) && !HR_RE.test(line) && !FENCE.test(line) && !SETEXT.test(line);
+  const setextOf = (line: string, under: string | null) => setextLevel(line, under, SETEXT, ITEM, FENCE);
   const pipeRow = (line: string) => tablePipe(line) >= 0 && !HEAD.test(line) && !ITEM.test(line) && !/^\s*>/.test(line) && !FENCE.test(line);
   /* Recover context past the viewport or a fold. Cache it for all visited positions, so another
      viewport starting in the same pipe-row run can stop as soon as it meets a known prefix. */
@@ -532,7 +566,8 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
       return;
     }
     const following = nextLine(le);
-    if (setextOf(line, following)) { inline(line, ls, ls, le, following![0] === '=' ? F['heading-1'] : F['heading-2']); return; }
+    const level = setextOf(line, following);
+    if (level) { inline(line, ls, ls, le, F['heading-' + level]); return; }
     if (SETEXT.test(line) && line.length) { const pl = prevLine(ls); if (pl !== null && setextOf(pl, line)) { fill(ls, le, F.markup); return; } }
     if (HR_RE.test(line)) { fill(ls, le, F.hr); return; }
     if (/^\s*>/.test(line)) { const k = line.indexOf('>') + 1; fill(ls, ls + k, F.markup); inline(line, ls, ls + k, le, F.quote); return; }
@@ -565,11 +600,6 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
       inline(line, ls, ls + k, le, base); return;
     }
     if ((m = FIELD.exec(line))) { const ks = line.indexOf(m[1]); fill(ls, ls + ks, 0); fill(ls + ks, ls + ks + m[1].length, F['field-key']); fill(ls + ks + m[1].length, ls + ks + m[1].length + 2, F.markup); inline(line, ls, ls + ks + m[1].length + 2, le, 0); return; }
-    if (/^\s*(SCHEDULED|DEADLINE|CLOSED):/.test(line)) {
-      fill(ls, le, 0); PLAN.lastIndex = 0;
-      while ((m = PLAN.exec(line))) { fill(ls + m.index, ls + m.index + m[1].length + 1, F.planning); fill(ls + m.index + m[1].length + 1, ls + m.index + m[0].length, F.date); }
-      return;
-    }
     inline(line, ls, ls, le, 0);
   };
   let ls = 0;
@@ -595,10 +625,7 @@ function imagesInLine(b: EdBuffer, line: string, ls: number): MdImage[] {
       return k >= codes.length || end <= codes[k];
     };
     if (line.includes('![')) imageTokens(line, free, (i, end, a, z, angle) => images.push({ s: ls + i, e: ls + end, path: imageDestination(line, a, z, angle) }));
-    k = 0;
-    if (/\[\[file:/i.test(line)) orgImageTokens(line, free, (i, end, path) => images.push({ s: ls + i, e: ls + end, path }));
   }
-  if (images.length > 1 && line.includes('![') && /\[\[file:/i.test(line)) images.sort((a, z) => a.s - z.s);
   return images;
 }
 const prevLexSeg = H.lexSeg;
@@ -606,7 +633,9 @@ H.lexSeg = (b, from, to, seg) => {
   if (!isMd(b)) return prevLexSeg ? prevLexSeg(b, from, to, seg) : null;
   const ptl = bol(b.rope, b.pt), fv = b._foldVer || 0, kw = L.get('notes-task-keywords'), c = b._mlx as MdLex | undefined;
   if (c && c.ver === b.ver && c.from === from && c.to === to && c.fv === fv && c.ptl === ptl && c.kw === kw) return c;
+  // Apply the body grammar once per intersecting block, independent of the viewport's first line.
   const { cls, refs } = lexMdSeg(b, from, to, seg as string, ptl);
+  highlightCode(b, from, to, cls);
   return b._mlx = { ver: b.ver, from, to, fv, ptl, kw, cls, names: FACES, refs };
 };
 /* The face of the character at buffer position P (0-based), lexing its line with the buffer's context. */
@@ -717,6 +746,98 @@ D('%markdown-outline-enter', '', 'RET in a list item, as outlineEnter of the pag
   Ed.replaceText(b, p, p, ins); b.pt = p + ins.length;
   return true;
 });
+/* Count direct Markdown task-list children, not descendants of those children. */
+const LIST_BOX = /^([ \t]*)(?:[-+*]|\d+[.)])[ \t]+(?:(\[[ xX]\])(?:[ \t]+|$))?/;
+const CHECK_COUNT = / \(\d+\/\d+\)(?=[ \t]*$)/;
+function toggleCheckbox(b: EdBuffer, ls: number, add: boolean) {
+  const r = b.rope, line = (p: number) => r.slice(p, eol(r, p));
+  if (ls <= frontMatterEnd(b) || inFence(b, ls)) return false;
+  const item = LIST_BOX.exec(line(ls));
+  if (!item || (!item[2] && !add)) return false;
+  let parent = ls, parentIndent = -1;
+  const indent = item[1].length;
+  while (parent > (b.restriction?.s ?? 0)) {
+    parent = bol(r, parent - 1);
+    const text = line(parent), candidate = LIST_BOX.exec(text);
+    if (!text.trim() || !candidate && !/^[ \t]/.test(text) || inFence(b, parent)) break;
+    if (candidate && candidate[1].length < indent) { parentIndent = candidate[1].length; break; }
+  }
+  const at = ls + (item[2] ? item[0].indexOf('[') : item[0].length);
+  Ed.replaceText(b, at, at + (item[2] ? 3 : 0), item[2] === '[ ]' ? '[x]' : item[2] ? '[ ]' : '[ ] ');
+  if (parentIndent < 0) return true;
+  let depth = Infinity, done = 0, total = 0;
+  const end = b.restriction?.e ?? r.length;
+  for (let p = eol(r, parent) + 1; p < end; p = eol(r, p) + 1) {
+    const text = line(p), child = LIST_BOX.exec(text);
+    if (!child) { if (!text.trim() || !/^[ \t]/.test(text)) break; continue; }
+    const n = child[1].length;
+    if (n <= parentIndent) break;
+    if (inFence(b, p)) continue;
+    if (n < depth) { depth = n; done = total = 0; }
+    if (n === depth && child[2]) { total++; if (child[2] !== '[ ]') done++; }
+  }
+  const text = line(parent), existing = CHECK_COUNT.exec(text), start = parent + (existing?.index ?? text.trimEnd().length);
+  Ed.replaceText(b, start, start + (existing?.[0].length ?? 0), ' (' + done + '/' + total + ')');
+  return true;
+}
+D('%markdown-toggle-checkbox', '[add]', 'Toggle the Markdown checkbox at point; with ADD, create one if missing.', ([add]: SchemeValue[]) => {
+  const b = cur(); return toggleCheckbox(b, bol(b.rope, b.pt), truthy(add));
+});
+CMD('markdown-toggle-checkbox', '', '', 'Toggle the task-list checkbox at point or on the selected list items.', () => {
+  const b = cur(), r = b.rope;
+  if (EC.stateOf(b) === 'visual' && b.mark !== null) {
+    const [s, e] = EC.visualRange(b, true), targets: EdMarker[] = [];
+    for (let ls = bol(r, s); ls < e; ls = eol(r, ls) + 1) targets.push(b.marker(ls));
+    try { for (const target of targets) toggleCheckbox(b, target.pos!, true); }
+    finally { for (const target of targets) b.markers.delete(target); }
+  } else if (!toggleCheckbox(b, bol(r, b.pt), true)) signal('user-error', 'Not on a Markdown list item');
+  return false;
+});
+function tableCells(line: string) {
+  const text = line.trim(), cells: string[] = [];
+  let p = text.startsWith('|') ? 1 : 0, i = tablePipe(text, p);
+  if (i < 0 && p === 0) return [];
+  for (; i >= 0; i = tablePipe(text, p)) { cells.push(text.slice(p, i).trim()); p = i + 1; }
+  if (p < text.length) cells.push(text.slice(p).trim());
+  return cells;
+}
+D('%markdown-table-align', '', 'Align the Markdown table at point; #f when point is not in a table.', () => {
+  const b = cur(), r = b.rope, ls = bol(r, b.pt), lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? r.length;
+  const row = (p: number) => {
+    if (p <= frontMatterEnd(b) || inFence(b, p)) return [];
+    const t = r.slice(p, eol(r, p));
+    return /^\s*(?:>|#{1,6}\s)|^\s*(?:[-*+]|\d+[.)])\s/.test(t) ? [] : tableCells(t);
+  };
+  if (!row(ls).length) return false;
+  let start = ls;
+  while (start > lo) { const p = bol(r, start - 1); if (!row(p).length) break; start = p; }
+  const rows: string[][] = [];
+  let end = start;
+  for (let p = start; p <= hi; p = end + 1) {
+    const cells = row(p); if (!cells.length) break;
+    rows.push(cells); end = eol(r, p);
+  }
+  const separator = rows.findIndex(a => a.every(c => /^:?-+:?$/.test(c)));
+  if (separator !== 1 || rows[0].length !== rows[1].length) return false;
+  const widths = rows[1].map(c => 3 + Number(c.startsWith(':')) + Number(c.endsWith(':')));
+  const width = (s: string) => {
+    let n = 0; for (const c of s) n += Ed.display?.charWidth(c.codePointAt(0)!) ?? 1; return n;
+  };
+  for (let j = 0; j < rows.length; j++) if (j !== 1)
+    for (let i = 0; i < widths.length; i++) widths[i] = Math.max(widths[i], width(rows[j][i] ?? ''));
+  const indent = /^[ \t]*/.exec(r.slice(start, eol(r, start)))![0];
+  const text = rows.map((a, j) => indent + '| ' + widths.map((n, i) => {
+    const c = a[i] ?? '', align = rows[1][i];
+    const left = align.startsWith(':'), right = align.endsWith(':');
+    if (j === 1) return (left ? ':' : '') + '-'.repeat(n - Number(left) - Number(right)) + (right ? ':' : '');
+    const pad = n - width(c), before = right ? left ? pad >> 1 : pad : 0;
+    return ' '.repeat(before) + c + ' '.repeat(pad - before);
+  }).concat(a.slice(widths.length)).join(' | ') + ' |').join('\n');
+  const ln = lineNoB(b, ls), col = b.pt - ls;
+  if (r.slice(start, end) !== text) Ed.replaceText(b, start, end, text);
+  const pos = lineStartB(b, ln); b.pt = Math.min(eol(b.rope, pos), pos + col);
+  return true;
+});
 /* The lines a shift applies to: the region's lines in Visual state or with an active mark, else the line of point. */
 function shiftTarget(b: EdBuffer) {
   const r = b.rope;
@@ -730,7 +851,7 @@ function shiftTarget(b: EdBuffer) {
 D('%markdown-shift-lines', 'DIR', 'Indent (DIR 1) or dedent (DIR -1) by two spaces the list item at point, or every line of the region, as shiftLines of the page cards. #f when there is no region and point is not in a list item.', ([dir]: SchemeValue[]) => {
   const b = cur(), d = num(dir) > 0 ? 1 : -1, ITEM = rx('notes-list-item-regexp');
   const { lines, region } = shiftTarget(b);
-  if (!region && !ITEM.test(b.rope.slice(lines[0], eol(b.rope, lines[0])))) return false;
+  if (!region && (inFence(b, lines[0]) || !ITEM.test(b.rope.slice(lines[0], eol(b.rope, lines[0]))))) return false;
   for (let i = lines.length - 1; i >= 0; i--) {
     const ls = lines[i], r = b.rope;
     if (d > 0) Ed.replaceText(b, ls, ls, '  ');
@@ -767,8 +888,71 @@ D('markdown-link-at', '[pos]', 'The link at POS (default point): #(kind target s
   const b = cur(), lk = linkAt(b, L.absent(p) ? b.pt : num(p) - 1);
   return lk ? [intern(lk.kind), lk.target, lk.s + 1, lk.e + 1] : false;
 });
+function headingSlug(title: string) {
+  return title.toLowerCase().replace(/[^\p{L}\p{N}\p{M}_\s-]/gu, '').replace(/\s+/g, '-');
+}
+function gotoHeading(b: EdBuffer, id: string) {
+  const seen = new Set<string>();
+  for (const item of imenuItems(b)) {
+    const name = item.name.trim();
+    let key = headingIdentifier(name);
+    if (!key) {
+      const base = headingSlug(name); key = base;
+      for (let i = 1; seen.has(key); i++) key = base + '-' + i;
+    }
+    seen.add(key);
+    if (id === key) { b.pt = item.pos; Ed.revealFold(b, item.pos); return; }
+  }
+  const pos = headingIdPosition(b, frontMatterEnd(b) + 1, id);
+  if (pos >= 0) { b.pt = pos; Ed.revealFold(b, pos); return; }
+  signal('user-error', 'No heading with anchor #' + id);
+}
+async function openLink(target: string) {
+  if (/^brain:/i.test(target)) { await Brain.open(decodeURIComponent(target.slice(6))); return; }
+  if (/^(?:https?|mailto|ftp):/i.test(target)) { Ed.message(Ed.openUrl(target) || 'Opened ' + target); return; }
+  const hash = target.indexOf('#'), b = cur();
+  const anchor = hash < 0 ? null : decodeURIComponent(target.slice(hash + 1));
+  const dest = decodeURIComponent(hash < 0 ? target : target.slice(0, hash));
+  let visited: unknown = b;
+  if (dest) {
+    const file = b.file, remote = H.remoteFiles;
+    let name = dest;
+    if (!/^(?:\/|~\/|[A-Za-z]:[\\/])/.test(dest) && !remote?.isPath(dest)) {
+      if (!file && b.brainNote) signal('user-error', 'This note has no directory for relative file links');
+      const dir = file ? remote?.isPath(file) ? remote.parent(file).replace(/\/$/, '') + '/' : file.slice(0, Math.max(file.lastIndexOf('/'), file.lastIndexOf('\\')) + 1) : '';
+      name = dir + dest;
+      if (!Ed.host.files && !remote?.isPath(file)) {
+        const parts: string[] = [];
+        for (const p of name.split('/')) if (p === '..' && parts.length) parts.pop(); else if (p && p !== '.') parts.push(p);
+        name = parts.join('/');
+      }
+    }
+    visited = await L.call('find-file', [name]);
+  }
+  if (anchor && visited instanceof Ed.Buffer) gotoHeading(visited, anchor);
+}
+const linkHistory: string[] = [];
+CMD('markdown-insert-link', async () => {
+  const b = cur(), visual = EC.stateOf(b) === 'visual' && b.mark !== null;
+  const [s, e] = visual ? EC.visualRange(b, true) : b.markActive && b.mark !== null ? [Math.min(b.pt, b.mark), Math.max(b.pt, b.mark)] : [b.pt, b.pt];
+  const target = await Ed.readMini('Link: ', '', () => [...linkHistory, ...Ed.Store.list()], { kind: 'markdown-link', history: linkHistory });
+  const label = await Ed.readMini('Description: ', b.rope.slice(s, e), null, { kind: 'markdown-link-label' });
+  return [target, label, s + 1, e + 1];
+}, 'TARGET LABEL [BEG END]', 'Insert a Markdown link, replacing the selected text when given.', ([target, label, beg, end]: SchemeValue[]) => {
+  const b = cur(), t = str(target), s = L.absent(beg) ? b.pt : num(beg) - 1, e = L.absent(end) ? s : num(end) - 1;
+  const out = '[' + String(label || t).replace(/[\[\]\\]/g, '\\$&') + '](' + t.replace(/[\s()]/g, c => '%' + c.charCodeAt(0).toString(16).padStart(2, '0')) + ')';
+  if (EC.stateOf(b) === 'visual') EC.exitVisual(b);
+  Ed.replaceText(b, s, e, out); b.pt = s + out.length; b.markActive = false;
+  return false;
+});
+D('%markdown-open-note-title', 'title', 'Open the note with TITLE or alias through brain.', async ([title]: SchemeValue[]) => {
+  const ref = await Brain.noteTitled(str(title));
+  if (ref) await Brain.open(ref);
+  else Ed.message('No page opener for [[' + title + ']] (set wiki-follow-function)');
+  return false;
+});
 D('%markdown-open-link', 'target', 'Open an inline Markdown link or URL at its already parsed target.', async ([target]: SchemeValue[]) => {
-  await Org.openLink(str(target)); return false;
+  await openLink(str(target)); return false;
 });
 D('markdown-page-name', '[buffer]', 'The page name of BUFFER: its buffer-local page-name, else its file name without directory and extension.', ([bb]: SchemeValue[]) => pageName(Ed.toBuffer(bb === undefined ? false : bb)));
 D('markdown-find-page', 'name', 'The open Markdown buffer whose page name is NAME (ignoring case), or #f.', ([n]: SchemeValue[]) => findPage(str(n)) || false);
@@ -904,45 +1088,43 @@ D('%wiki-capf', '', 'Open the completion popup for the [[link before point: #t w
 
 /* ---------- the look: faces as classes; --md-* first (the frame runtime sets them from the board's --syn-* tokens), then Edwin's own variables ---------- */
 const CSS = `
-.text .markdown-heading-1 { color: var(--md-heading, var(--org-l1, var(--kw))); font-weight: 700; }
-.text .markdown-heading-2 { color: var(--md-heading, var(--org-l2, var(--fn))); font-weight: 700; }
-.text .markdown-heading-3 { color: var(--md-heading, var(--org-l3, var(--st))); font-weight: 600; }
-.text .markdown-heading-4, .text .markdown-heading-5, .text .markdown-heading-6 { color: var(--md-heading, var(--org-l4, var(--dc))); font-weight: 600; }
+.text .markdown-heading-1 { color: var(--md-heading, var(--kw)); font-weight: 700; }
+.text .markdown-heading-2 { color: var(--md-heading, var(--fn)); font-weight: 700; }
+.text .markdown-heading-3 { color: var(--md-heading, var(--st)); font-weight: 600; }
+.text .markdown-heading-4, .text .markdown-heading-5, .text .markdown-heading-6 { color: var(--md-heading, var(--dc)); font-weight: 600; }
 .text .markdown-markup { color: var(--md-markup, var(--dim)); }
 .text .markdown-bold { font-weight: 700; }
 .text .markdown-italic { font-style: italic; }
 .text .markdown-bold-italic { font-weight: 700; font-style: italic; }
 .text .markdown-strike { text-decoration: line-through; color: var(--md-markup, var(--dim)); }
-.text .markdown-code, .text .markdown-code-block { color: var(--md-code, var(--st)); background: var(--md-code-bg, var(--org-code-bg, rgb(127 127 127 / 0.12))); border-radius: 3px; }
-.text .markdown-fence { color: var(--md-markup, var(--dim)); background: var(--md-code-bg, var(--org-code-bg, rgb(127 127 127 / 0.12))); }
+.text .markdown-code, :where(.text) .markdown-code-block { color: var(--md-code, var(--st)); background: var(--md-code-bg, rgb(127 127 127 / 0.12)); border-radius: 3px; }
+.text .markdown-fence { color: var(--md-markup, var(--dim)); background: var(--md-code-bg, rgb(127 127 127 / 0.12)); }
 .text .markdown-link, .text .markdown-wiki-link { color: var(--md-link, var(--st)); text-decoration: underline; cursor: pointer; }
 .text .markdown-url { color: var(--md-link, var(--st)); }
 .text .markdown-image { color: var(--md-image, var(--dc)); }
 .text .markdown-block-ref { color: var(--md-ref, var(--co)); }
 .text .markdown-block-ref-display { color: var(--md-ref, var(--co)); background: var(--md-ref-bg, rgb(127 127 127 / 0.1)); border-radius: 3px; cursor: pointer; }
-.text .markdown-anchor { color: var(--md-anchor, var(--dim)); background: var(--md-tag-bg, var(--org-tag-bg, rgb(127 127 127 / 0.12))); border-radius: 3px; font-size: 0.85em; }
-.text .markdown-tag { color: var(--md-tag, var(--co)); background: var(--md-tag-bg, var(--org-tag-bg, rgb(127 127 127 / 0.12))); border-radius: 3px; }
+.text .markdown-anchor { color: var(--md-anchor, var(--dim)); background: var(--md-tag-bg, rgb(127 127 127 / 0.12)); border-radius: 3px; font-size: 0.85em; }
+.text .markdown-tag { color: var(--md-tag, var(--co)); background: var(--md-tag-bg, rgb(127 127 127 / 0.12)); border-radius: 3px; }
 .text .markdown-list { color: var(--md-list, var(--kw)); font-weight: 700; }
 .text .markdown-checkbox { color: var(--md-checkbox, var(--co)); font-weight: 600; }
 .text .markdown-checkbox-done { color: var(--md-markup, var(--dim)); }
-.text .markdown-task-todo, .text .markdown-task-someday, .text .markdown-task-later, .text .markdown-task-other { color: var(--md-task-todo, var(--org-todo, var(--rb1))); font-weight: 700; box-shadow: inset 0 0 0 1px currentColor; border-radius: 3px; }
+.text .markdown-task-todo, .text .markdown-task-someday, .text .markdown-task-later, .text .markdown-task-other { color: var(--md-task-todo, var(--rb1)); font-weight: 700; box-shadow: inset 0 0 0 1px currentColor; border-radius: 3px; }
 .text .markdown-task-next, .text .markdown-task-doing, .text .markdown-task-now { color: var(--md-task-next, var(--rb2)); font-weight: 700; box-shadow: inset 0 0 0 1px currentColor; border-radius: 3px; }
 .text .markdown-task-waiting, .text .markdown-task-hold { color: var(--md-task-waiting, var(--rb3)); font-weight: 700; box-shadow: inset 0 0 0 1px currentColor; border-radius: 3px; }
 .text .markdown-task-done, .text .markdown-task-cancelled, .text .markdown-task-other-done { color: var(--md-task-done, var(--dim)); font-weight: 600; box-shadow: inset 0 0 0 1px currentColor; border-radius: 3px; }
 .text .markdown-task-done-text { color: var(--md-task-done, var(--dim)); text-decoration: line-through; }
 .text .markdown-field-key { color: var(--md-field, var(--fn)); }
-.text .markdown-priority { color: var(--md-priority, var(--rb1)); font-weight: 700; }
-.text .markdown-planning { color: var(--md-markup, var(--dim)); font-weight: 600; }
-.text .markdown-date { color: var(--md-date, var(--co)); background: var(--md-tag-bg, var(--org-tag-bg, rgb(127 127 127 / 0.12))); border-radius: 3px; }
 .text .markdown-quote { font-style: italic; color: var(--md-quote, var(--dim)); }
 .text .markdown-table { color: var(--md-table, var(--co)); }
 .text .markdown-table-delimiter { color: var(--md-markup, var(--dim)); }
 .text .markdown-hr { color: var(--md-markup, var(--rule)); }
 .text .markdown-front-matter { color: var(--md-meta, var(--dim)); }
+.text .fold-ellipsis { color: var(--dim); }
 `;
 Ed.host.page.addStyle('markdown-css', CSS);
 
-globalThis.Markdown = { MD, FACES, lexSeg: H.lexSeg, faceAt, linkAt, resolveRef, resolveLocal, pageName, findPage, imenuItems, inFence, fenceIndex, refsIn, displayText, taskKeywords, imagesInLine,
+globalThis.Markdown = { MD, reveal: Ed.revealFold, openLink, headingLevel, headingOnLine, headingIdPosition, headingIdentifier, fenceBounds, isMarkdown: isMd, FACES, lexSeg: H.lexSeg, faceAt, linkAt, resolveRef, resolveLocal, pageName, findPage, imenuItems, inFence, fenceIndex, refsIn, displayText, taskKeywords, imagesInLine,
   /* The face names of the characters FROM..TO of B, for tests. */
   facesOf(b: EdBuffer, from: number, to: number) { const seg = b.rope.slice(from, to); const r = H.lexSeg!(b, from, to, seg) as MdLex | null; return r ? Array.from(r.cls, c => FACES[c]) : null; } };
 interface MdKeywords { src: SchemeValue; dsrc: SchemeValue; all: string[]; done: string[] }

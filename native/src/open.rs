@@ -34,7 +34,7 @@ const ALLOWED: &[&str] = &[
     "pdf", "epub", "djvu", "djv", "ps", "eps", "odt", "ods", "odp", "odg", "doc", "docx", "xls",
     "xlsx", "ppt", "pptx", "rtf",
     // plain text
-    "txt", "md", "org", "csv", "tsv", "tex", "bib", "log",
+    "txt", "md", "csv", "tsv", "tex", "bib", "log",
     // images
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "avif", "heic", "heif",
     // audio

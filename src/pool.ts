@@ -1299,7 +1299,7 @@ function shipForm(x: SchemeValue, ren: Map<SchemeAlias, SchemeSym>): SchemeValue
 function mapList(x: SchemePair, f: (y: SchemeValue) => SchemeValue) { const out: SchemeValue[] = []; let c: SchemeValue = x; while (c instanceof Pair) { out.push(f(c.car)); c = c.cdr; } return listOf(out, c === NIL ? NIL : f(c)); }
 /* Which globals a fresh thread has its own version of that the main thread still uses: the values
    at load (after this file's own definitions) and whatever the shipped config (emacs.scm, evil.scm,
-   org.scm, ai.scm) defined over them, which is the editor's version of a name (newline, with-current-buffer).
+   markdown.scm, ai.scm) defined over them, which is the editor's version of a name (newline, with-current-buffer).
    A later redefinition (init.scm, the user) is shipped. */
 const RESTORED = {};                 // s.have value of a global given back its thread version
 const shippedOver = new Set<string>();       // globals a thread has that a job shipped a redefinition of

@@ -13,7 +13,7 @@ import { readProtected, type FileExclusions } from './agent-files.mts';
 import { PathError, canonicalFilePath, decodePathName, directoryNames, under } from './paths.mts';
 
 export const MAX_FILE_BYTES = 4 * 1024 * 1024;
-export const NOTE_EXT = /\.(md|org)$/i;
+export const NOTE_EXT = /\.md$/i;
 
 /* ---------- the grammar ---------- */
 
@@ -25,9 +25,8 @@ export type Grammar = {
   kws: string[]; done: Set<string>;
   task: RegExp;
   wiki: RegExp; ref: RegExp; inline: RegExp;
-  anchor: RegExp; field: RegExp; priority: RegExp; planning: RegExp;
-  mdHeading: RegExp; orgHeading: RegExp; setext: RegExp; listItem: RegExp;
-  orgKeyword: RegExp; drawerBegin: RegExp; drawerEnd: RegExp; orgProperty: RegExp; orgTags: RegExp;
+  anchor: RegExp; field: RegExp; headingId: RegExp;
+  mdHeading: RegExp; setext: RegExp; listItem: RegExp;
   inlineTag: RegExp; frontMatter: RegExp; frontKeys: Set<string>;
   fence: RegExp; cardField: string; cardKinds: Set<string>; cloze: RegExp;
   journalPath: RegExp; url: RegExp;
@@ -45,12 +44,11 @@ export function compileGrammar(g: RawGrammar): Grammar {
   return {
     compiled: true, source: g,
     kws, done: new Set(list('done-keywords')),
-    /* A task line: indentation, a bullet (with an optional checkbox), stars or hashes, the keyword, the rest. */
-    task: new RegExp(`^(\\s*)((?:[-*+]|\\d+[.)])\\s+(?:\\[[ xX-]\\]\\s+)?|\\*+\\s+|#{1,6}\\s+)(${kws.map(escapeRe).join('|')})(?:\\s+|$)(.*)$`),
+    /* A board task: indentation, a list marker (possibly with a checkbox) or a heading marker, then its keyword. */
+    task: new RegExp(`^(\\s*)((?:[-*+]|\\d+[.)])\\s+(?:\\[[ xX-]\\]\\s+)?|#{1,6}\\s+)(${kws.map(escapeRe).join('|')})(?:\\s+|$)(.*)$`),
     wiki: re('wiki-link', 'g'), ref: re('block-ref', 'g'), inline: re('inline-link', 'g'),
-    anchor: re('anchor'), field: re('field'), priority: re('priority'), planning: re('planning', 'g'),
-    mdHeading: re('md-heading'), orgHeading: re('org-heading'), setext: re('md-setext'), listItem: re('list-item'),
-    orgKeyword: re('org-keyword'), drawerBegin: re('org-drawer-begin'), drawerEnd: re('org-drawer-end'), orgProperty: re('org-property'), orgTags: re('org-tags'),
+    anchor: re('anchor'), field: re('field'), headingId: re('heading-id'),
+    mdHeading: re('md-heading'), setext: re('md-setext'), listItem: re('list-item'),
     inlineTag: re('inline-tag', 'g'), frontMatter: re('front-matter'), frontKeys: new Set(list('front-matter-keys')),
     fence: re('fence'), cardField: String(g['card-field'] || 'card'), cardKinds: new Set(list('card-kinds')), cloze: re('cloze', 'g'),
     journalPath: re('journal-path'), url: re('url'),
@@ -61,17 +59,22 @@ export function compileGrammar(g: RawGrammar): Grammar {
 
 const indentOf = (l: string) => l.match(/^\s*/)![0].length;
 const stripAnchor = (s: string, G: Grammar) => s.replace(G.anchor, '').trimEnd();
+/* The scalar subset used by notes: bare text, JSON double quotes, or YAML single quotes. */
+function frontScalar(s: string): string {
+  if (s.startsWith('"') && s.endsWith('"')) {
+    try { const value = JSON.parse(s); if (typeof value === 'string') return value; } catch (e) { /* leave malformed text as written */ }
+  }
+  if (s.startsWith("'") && s.endsWith("'")) return s.slice(1, -1).replace(/''/g, "'");
+  return s;
+}
 /* Values of a YAML-ish list: `[a, "b c"]`, `a, b`, `a b`. */
 function splitList(s: string): string[] {
+  if (s.startsWith('[')) {
+    try { const value = JSON.parse(s); if (Array.isArray(value) && value.every(x => typeof x === 'string')) return value.filter(Boolean); } catch (e) { /* a YAML list may have unquoted entries */ }
+  }
   const body = String(s).trim().replace(/^\[|\]$/g, '');
   if (/["']/.test(body)) { const out: string[] = []; const re = /"([^"]*)"|'([^']*)'|([^,\s][^,]*)/g; let m; while ((m = re.exec(body))) out.push((m[1] ?? m[2] ?? m[3]).trim()); return out.filter(Boolean); }
   return body.split(body.includes(',') ? ',' : /\s+/).map(x => x.trim()).filter(Boolean);
-}
-/* Org :ROAM_ALIASES: value: words, or quoted strings with spaces. */
-function splitAliases(s: string): string[] {
-  const out: string[] = []; const re = /"([^"]*)"|'([^']*)'|(\S+)/g; let m;
-  while ((m = re.exec(s))) out.push(m[1] ?? m[2] ?? m[3]);
-  return out;
 }
 const pushUniq = <T,>(arr: T[], x: T) => { if (x && !arr.includes(x)) arr.push(x); };
 const trimBlank = (lines: string[]) => { const out = lines.slice(); while (out.length && !out[out.length - 1].trim()) out.pop(); while (out.length && !out[0].trim()) out.shift(); return out; };
@@ -80,18 +83,18 @@ const trimBlank = (lines: string[]) => { const out = lines.slice(); while (out.l
 
 export interface FileRec {
   id: string; path: string; title: string | null; kind: 'file'; tags: string[]; aliases: string[];
-  props: Record<string, string>; body: string; mtime: number | null; line: number; orgId: string | null;
+  props: Record<string, string>; body: string; mtime: number | null; noteId: string | null;
 }
 export interface HeadingRec {
-  id: string; title: string; level: number; kind: 'heading'; tags: string[]; body: string; line: number; path: string; orgId: string | null;
+  id: string; title: string; level: number; kind: 'heading'; tags: string[]; body: string; line: number; path: string; noteId: string | null;
 }
 export interface BlockRec { id: string; title: string; kind: 'block'; line: number; path: string }
-export type LinkKind = 'wiki' | 'title' | 'file' | 'url' | 'ref';
+export type LinkKind = 'wiki' | 'brain' | 'file' | 'url' | 'ref';
 export interface LinkRec {
   src: string; srcFile: string; dst: string; dstFile: string | null; kind: LinkKind; label: string | null; line: number; path: string;
 }
-/* The planning keys of a task line (the grammar's planning regexp names them; group 1, lowercased). */
-export type PlanningKey = 'scheduled' | 'deadline' | 'closed';
+const NOTE_ID = /^[A-Za-z0-9_-]+$/;
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
 export interface TaskRec {
   id: string; node: string; kw: string; title: string; priority: string | null;
   scheduled: string | null; deadline: string | null; closed: string | null;
@@ -108,12 +111,11 @@ export interface ClozeCard extends CardCommon { id: string; kind: 'cloze'; text:
 export type CardRec = FrontBackCard | ClozeCard;
 export interface ParseResult { file: FileRec; headings: HeadingRec[]; blocks: BlockRec[]; links: LinkRec[]; tasks: TaskRec[]; cards: CardRec[] }
 
-/* A Markdown inline link to a node rather than a file or an address: [Title](id:ORG-ID), [Title](brain:NODE-ID). */
-const NODE_LINK = /^(?:id|brain):\S/i;
-/* Classify a link target as the index knows it (R11.2): wiki, title (an id: link), file, url. */
+/* The Markdown scheme wraps the reference passed to Brain (including a node's own UUID). */
+const BRAIN_LINK = /^brain:\S+$/i;
+export const MARKDOWN_REF = /^brain:markdown-id:([A-Za-z0-9_-]+)$/i;
 function linkKind(target: string, G: Grammar): LinkKind {
-  if (/^id:/i.test(target)) return 'title';
-  if (/^file:/i.test(target)) return 'file';
+  if (BRAIN_LINK.test(target)) return 'brain';
   if (G.url.test(target)) return 'url';
   if (NOTE_EXT.test(target.split('#')[0])) return 'file';
   return 'wiki';
@@ -125,20 +127,19 @@ function linkKind(target: string, G: Grammar): LinkKind {
    {file, headings, blocks, links, tasks, cards}; every id is built from ID as R11.2 says. */
 export function parseFile(id: string, text: string, grammar: RawGrammar): ParseResult {
   const G = compileGrammar(grammar);
-  const isOrg = /\.org$/i.test(id);
   const lines = text.split('\n');
   const n = lines.length;
   const base = path.basename(id).replace(/\.[^.]+$/, '');
-  const file: FileRec = { id, path: id, title: null, kind: 'file', tags: [], aliases: [], props: {}, body: trimBlank(lines.slice(0, 12)).join('\n'), mtime: null, line: 1, orgId: null };
+  const file: FileRec = { id, path: id, title: null, kind: 'file', tags: [], aliases: [], props: {}, body: trimBlank(lines.slice(0, 12)).join('\n'), mtime: null, noteId: null };
   const headings: HeadingRec[] = [], blocks: BlockRec[] = [], links: LinkRec[] = [], tasks: TaskRec[] = [], cards: CardRec[] = [];
-  const fenced = new Set<number>();
-  let inFront = false, inFence = false, inDrawer = false, cur: HeadingRec | null = null, firstHeadingTitle: string | null = null;
+  const ignored = new Set<number>();
+  const frontEnd = G.frontMatter.test(lines[0]) ? lines.findIndex((line, i) => i > 0 && G.frontMatter.test(line)) : -1;
+  let frontList: string | null = null, fence: string | null = null;
+  let cur: HeadingRec | null = null, firstHeadingTitle: string | null = null;
   let taskUntil = -1;   // the last line (index) of the task whose continuation we are inside
 
   const headingOf = (line: string, i: number): { level: number; text: string; setext: boolean } | null => {
-    let m;
-    if (isOrg) { m = G.orgHeading.exec(line); return m ? { level: m[1].length, text: m[2], setext: false } : null; }
-    m = G.mdHeading.exec(line);
+    const m = G.mdHeading.exec(line);
     if (m) return { level: m[1].length, text: m[2], setext: false };
     /* Setext: a text line over === or --- (not a list item, not blank). */
     if (i + 1 < n && line.trim() && !G.listItem.test(line) && !G.field.test(line) && G.setext.test(lines[i + 1]) && lines[i + 1].trim().length >= 3 && !/^\s/.test(line)) return { level: lines[i + 1].trim()[0] === '=' ? 1 : 2, text: line.trim(), setext: true };
@@ -151,31 +152,24 @@ export function parseFile(id: string, text: string, grammar: RawGrammar): ParseR
 
   /* The task at line I with head match M; scans its continuation. */
   const makeTask = (i: number, m: RegExpExecArray, node: string, headingTags: string[] | null): TaskRec => {
-    const ln = i + 1, indent = m[1].length, isBullet = !(isOrg && /^\*+\s/.test(m[2])) && /^(?:[-*+]|\d+[.)])\s/.test(m[2]);
-    let rest = m[4];
-    let priority = null, pm = G.priority.exec(rest);
-    if (pm) { priority = pm[1]; rest = (rest.slice(0, pm.index) + rest.slice(pm.index + pm[0].length)).trim(); }
-    // The anchor follows any tags (anchorCard appends it), so it goes first.
-    rest = stripAnchor(rest, G);
-    const tm = G.orgTags.exec(rest); if (tm) rest = rest.slice(0, tm.index);
-    rest = rest.trim();
-    const t: TaskRec = { id: `${id}:${ln}`, node, kw: m[3], title: rest, priority, scheduled: null, deadline: null, closed: null, tags: [], prompt: '', path: id, line: ln, endLine: ln, fields: {} };
+    const ln = i + 1, indent = m[1].length, isBullet = !m[2].startsWith('#');
+    const head = stripAnchor(m[4], G);
+    const rest = (isBullet ? head : head.replace(G.headingId, '')).trim();
+    const t: TaskRec = { id: `${id}:${ln}`, node, kw: m[3], title: rest, priority: null, scheduled: null, deadline: null, closed: null, tags: [], prompt: '', path: id, line: ln, endLine: ln, fields: {} };
     for (const x of headingTags || []) addTag(t, x);
-    if (tm) for (const x of tm[1].split(':').filter(Boolean)) addTag(t, x);
-    inlineTags(m[4], t);
+    inlineTags(rest, t);
     const body: string[] = [];
     for (let j = i + 1; j < n; j++) {
       const l = lines[j];
-      if (!l.trim() || fenced.has(j) || isHeadingLine(l, j) || G.task.test(l)) break;
+      if (!l.trim() || G.fence.test(l) || isHeadingLine(l, j) || G.task.test(l)) break;
       if (isBullet && indentOf(l) <= indent) break;
-      let pm2; G.planning.lastIndex = 0; let planned = false;
-      while ((pm2 = G.planning.exec(l))) { t[pm2[1].toLowerCase() as PlanningKey] = pm2[2]; planned = true; }
-      if (planned) { t.endLine = j + 1; continue; }
-      if (isOrg && (G.drawerBegin.test(l) || G.drawerEnd.test(l))) { t.endLine = j + 1; continue; }
-      let fm;
-      if ((fm = G.field.exec(l))) t.fields[fm[1].toLowerCase()] = fm[2];
-      else if (isOrg && (fm = G.orgProperty.exec(l))) t.fields[fm[1].toLowerCase()] = fm[2];
-      else body.push(l.trim());
+      const fm = G.field.exec(l);
+      if (fm) {
+        const key = fm[1].toLowerCase(), value = fm[2];
+        t.fields[key] = value;
+        if (key === 'priority' && /^[A-Z0-9]$/.test(value)) t.priority = value;
+        if ((key === 'scheduled' || key === 'deadline' || key === 'closed') && DAY.test(value)) t[key] = value;
+      } else body.push(l.trim());
       t.endLine = j + 1;
     }
     t.prompt = body.join('\n');
@@ -185,62 +179,49 @@ export function parseFile(id: string, text: string, grammar: RawGrammar): ParseR
   for (let i = 0; i < n; i++) {
     const line = lines[i], ln = i + 1;
     let m;
-    if (i === 0 && !isOrg && G.frontMatter.test(line)) { inFront = true; continue; }
-    if (inFront) {
-      if (G.frontMatter.test(line)) { inFront = false; continue; }
-      if ((m = /^([A-Za-z_][\w-]*):\s*(.*?)\s*$/.exec(line)) && G.frontKeys.has(m[1].toLowerCase())) {
-        const key = m[1].toLowerCase(), val = m[2];
-        if (key === 'title') file.title = val.replace(/^["']|["']$/g, '');
+    if (i <= frontEnd) {
+      ignored.add(i);
+      if (i === 0 || i === frontEnd) continue;
+      if ((m = /^([A-Za-z_][\w-]*):\s*(.*?)\s*$/.exec(line))) {
+        const key = m[1].toLowerCase(), val = m[2], scalar = frontScalar(val);
+        frontList = val ? null : key;
+        if (!G.frontKeys.has(key)) continue;
+        if (key === 'title') file.title = scalar;
         else if (key === 'tags') for (const t of splitList(val)) addTag(file, t);
         else if (key === 'aliases' || key === 'alias') for (const a of splitList(val)) pushUniq(file.aliases, a);
-        else if (key === 'id') file.orgId = val;
-        file.props[key] = val;
+        else if (key === 'id') file.noteId = NOTE_ID.test(scalar) ? scalar : null;
+        file.props[key] = scalar;
       } else if ((m = /^\s*-\s+(.+?)\s*$/.exec(line))) {
-        /* A YAML block list under tags: or aliases:. */
-        const prev = Object.keys(file.props).pop();
-        if (prev === 'tags') addTag(file, m[1].replace(/^["']|["']$/g, ''));
-        else if (prev === 'aliases' || prev === 'alias') pushUniq(file.aliases, m[1].replace(/^["']|["']$/g, ''));
+        if (frontList === 'tags') addTag(file, frontScalar(m[1]));
+        else if (frontList === 'aliases' || frontList === 'alias') pushUniq(file.aliases, frontScalar(m[1]));
       }
       continue;
     }
-    if (G.fence.test(line)) { inFence = !inFence; fenced.add(i); continue; }
-    if (inFence) { fenced.add(i); continue; }
-    if (isOrg) {
-      if (G.drawerBegin.test(line)) { inDrawer = true; continue; }
-      if (inDrawer) {
-        if (G.drawerEnd.test(line)) { inDrawer = false; continue; }
-        if ((m = G.orgProperty.exec(line))) {
-          const owner = cur || file, key = m[1], val = m[2];
-          if (key.toUpperCase() === 'ROAM_ALIASES') { if (owner === file) for (const a of splitAliases(val)) pushUniq(file.aliases, a); }
-          else if (key.toUpperCase() === 'ID') owner.orgId = val;
-          if (owner === file) file.props[key.toLowerCase()] = val;
-        }
-        continue;
-      }
-      if (!cur && (m = G.orgKeyword.exec(line))) {
-        const key = m[1].toLowerCase(), val = m[2];
-        if (key === 'title') file.title = val;
-        else if (key === 'filetags') for (const t of val.split(':').filter(Boolean)) addTag(file, t);
-        else if (key === 'alias' || key === 'roam_alias' || key === 'roam_aliases') for (const a of splitAliases(val)) pushUniq(file.aliases, a);
-        else file.props[key] = val;
-        continue;
-      }
+    if (ignored.has(i)) continue;
+    const delimiter = G.fence.exec(line);
+    if (fence) {
+      if (delimiter && delimiter[1][0] === fence[0] && delimiter[1].length >= fence.length && !line.slice(delimiter[0].length).trim()) fence = null;
+      ignored.add(i);
+      continue;
+    }
+    if (delimiter && (delimiter[1][0] === '~' || !line.slice(delimiter[0].length).includes('`'))) {
+      fence = delimiter[1];
+      ignored.add(i);
+      continue;
     }
     const am = G.anchor.exec(line);
     const anchor = am ? am[1] : null;
     const h = headingOf(line, i);
     let srcId = cur ? cur.id : id;
     if (h) {
-      /* The anchor ends the line, after any org tags. */
-      let text = stripAnchor(h.text, G), tags: string[] = [];
-      const tm = G.orgTags.exec(text); if (tm) { tags = tm[1].split(':').filter(Boolean); text = text.slice(0, tm.index); }
-      text = text.trim();
-      const rec: HeadingRec = { id: `${id}#${ln}`, title: text, level: h.level, kind: 'heading', tags, body: trimBlank(lines.slice(i + (h.setext ? 2 : 1), i + (h.setext ? 2 : 1) + 5)).join('\n'), line: ln, path: id, orgId: null };
-      inlineTags(h.text, rec);
+      const withoutAnchor = stripAnchor(h.text, G), ident = G.headingId.exec(withoutAnchor);
+      const text = (ident ? withoutAnchor.slice(0, ident.index) : withoutAnchor).trim();
+      const rec: HeadingRec = { id: `${id}#${ln}`, title: text, level: h.level, kind: 'heading', tags: [], body: trimBlank(lines.slice(i + (h.setext ? 2 : 1), i + (h.setext ? 2 : 1) + 5)).join('\n'), line: ln, path: id, noteId: ident?.[1] ?? null };
+      inlineTags(text, rec);
       headings.push(rec); cur = rec; srcId = rec.id;
       if (firstHeadingTitle === null) firstHeadingTitle = text.replace(new RegExp(`^(?:${G.kws.map(escapeRe).join('|')})\\s+`), '') || text;
       if (anchor) { srcId = `${id}#^${anchor}`; blocks.push({ id: srcId, title: text, kind: 'block', line: ln, path: id }); }
-      if (h.setext) fenced.add(i + 1);   // the underline is not content
+      if (h.setext) ignored.add(i + 1);   // the underline is not content
     } else if (anchor) {
       let text = line.trim();
       const lm = G.listItem.exec(line); if (lm) text = lm[3];
@@ -268,35 +249,33 @@ export function parseFile(id: string, text: string, grammar: RawGrammar): ParseR
     while ((m = G.wiki.exec(line))) {
       const target = m[1].trim();
       if (!target) continue;
-      links.push({ src: srcId, srcFile: id, dst: target, dstFile: null, kind: linkKind(target, G), label: (m[2] ?? m[3] ?? null), line: ln, path: id });
+      links.push({ src: srcId, srcFile: id, dst: target, dstFile: null, kind: linkKind(target, G), label: m[2] ?? null, line: ln, path: id });
     }
     G.ref.lastIndex = 0;
     while ((m = G.ref.exec(line))) links.push({ src: srcId, srcFile: id, dst: m[1].trim(), dstFile: null, kind: 'ref', label: null, line: ln, path: id });
     G.inline.lastIndex = 0;
     while ((m = G.inline.exec(line))) {
-      const target = m[2];
-      if (G.url.test(target)) links.push({ src: srcId, srcFile: id, dst: target, dstFile: null, kind: 'url', label: m[1] || null, line: ln, path: id });
-      else if (NOTE_EXT.test(target.split('#')[0])) links.push({ src: srcId, srcFile: id, dst: target, dstFile: null, kind: 'file', label: m[1] || null, line: ln, path: id });
-      else if (NODE_LINK.test(target)) links.push({ src: srcId, srcFile: id, dst: target, dstFile: null, kind: linkKind(target, G), label: m[1] || null, line: ln, path: id });
+      const target = m[2], kind = target.startsWith('#') ? 'file' : linkKind(target, G);
+      if (kind !== 'wiki') links.push({ src: srcId, srcFile: id, dst: target, dstFile: null, kind, label: m[1] || null, line: ln, path: id });
     }
   }
-  if (!file.title) file.title = (!isOrg && firstHeadingTitle) || base;
+  if (!file.title) file.title = firstHeadingTitle || base;
 
   /* Flashcards: a block whose fields hold `card:: kind` (the deck syntax of web/app.ts). */
   for (let i = 0; i < n; i++) {
-    if (fenced.has(i)) continue;
+    if (ignored.has(i)) continue;
     const fm = G.field.exec(lines[i]);
     if (!fm || fm[1].toLowerCase() !== G.cardField) continue;
     let j = i - 1;
     while (j >= 0 && G.field.test(lines[j]) && lines[j].trim()) j--;
-    if (j < 0 || !lines[j].trim() || fenced.has(j)) continue;
+    if (j < 0 || !lines[j].trim() || ignored.has(j)) continue;
     const head = lines[j], hh = headingOf(head, j), lm = hh ? null : G.listItem.exec(head), headIndent = indentOf(head);
     let end = j + 1;
-    while (end < n && lines[end].trim() && !fenced.has(end) && !isHeadingLine(lines[end], end) && (!lm || indentOf(lines[end]) > headIndent)) end++;
+    while (end < n && lines[end].trim() && !ignored.has(end) && !isHeadingLine(lines[end], end) && (!lm || indentOf(lines[end]) > headIndent)) end++;
     const props: Record<string, string> = {}, body: string[] = [];
     for (let k = j + 1; k < end; k++) { const f = G.field.exec(lines[k]); if (f) props[f[1].toLowerCase()] = f[2]; else body.push(lines[k].trim()); }
     let title = stripAnchor(hh ? hh.text : lm ? lm[3] : head.trim(), G);
-    const tm = G.orgTags.exec(title); if (tm) title = title.slice(0, tm.index);
+    if (hh) title = title.replace(G.headingId, '');
     const am = G.anchor.exec(head);
     title = title.trim();
     const km = G.task.exec(head); if (km) title = title.replace(new RegExp(`^${escapeRe(km[3])}\\s+`), '');
@@ -359,7 +338,7 @@ export function ignoreMatcher(patterns: readonly unknown[] | null | undefined): 
   return (rel, isDir = false) => tests.some(t => t(rel, isDir));
 }
 
-/* Every *.md and *.org under ROOT (R11.1): no dot-directories, no symlinks out of ROOT, no file over 4 MiB,
+/* Every *.md under ROOT (R11.1): no dot-directories, no symlinks out of ROOT, no file over 4 MiB,
    nothing matching IGNORE. Returns notesDir-relative file ids and a count of names it cannot address. */
 export interface ScanEntry { id: string; mtimeMs: number; size: number }
 export interface ScanResult { files: ScanEntry[]; skippedNames: number }
@@ -400,10 +379,10 @@ export function scanTree(root: string, ignorePatterns: readonly unknown[] | null
 }
 
 /* Grep TEXT of note ID with RE (global): hits as [path, line, column, text]. With EXCLUDELINKS, matches inside
-   [[...]] and ((...)) do not count (unlinked mentions). */
+   link spans do not count (unlinked mentions). */
 export type GrepHit = [path: string, line: number, column: number, text: string];
-export interface GrepOptions { excludeLinks?: boolean; wiki?: RegExp | null; ref?: RegExp | null; max?: number }
-export function grepText(id: string, text: string, re: RegExp, { excludeLinks = false, wiki = null, ref = null, max = Infinity }: GrepOptions = {}, out: GrepHit[] = []): GrepHit[] {
+export interface GrepOptions { linkPatterns?: RegExp[]; max?: number }
+export function grepText(id: string, text: string, re: RegExp, { linkPatterns, max = Infinity }: GrepOptions = {}, out: GrepHit[] = []): GrepHit[] {
   const lines = text.split('\n');
   for (let i = 0; i < lines.length && out.length < max; i++) {
     const line = lines[i];
@@ -412,8 +391,8 @@ export function grepText(id: string, text: string, re: RegExp, { excludeLinks = 
     let spans: Array<[number, number]> | null = null;
     while ((m = re.exec(line))) {
       if (m[0] === '') { re.lastIndex++; continue; }
-      if (excludeLinks && wiki) {
-        if (!spans) { spans = []; for (const rx of [wiki, ref]) { if (!rx) continue; rx.lastIndex = 0; let w; while ((w = rx.exec(line))) spans.push([w.index, w.index + w[0].length]); } }
+      if (linkPatterns) {
+        if (!spans) { spans = []; for (const rx of linkPatterns) { rx.lastIndex = 0; let w; while ((w = rx.exec(line))) spans.push([w.index, w.index + w[0].length]); } }
         if (spans.some(([a, b]) => m!.index >= a && m!.index < b)) continue;
       }
       out.push([id, i + 1, m.index, line]);
@@ -470,11 +449,12 @@ if (!isMainThread && workerData && workerData.notesWorker) {
   const grepJob = (msg: GrepJob) => {
     const re = new RegExp(msg.source, msg.flags.includes('g') ? msg.flags : msg.flags + 'g');
     const out: GrepHit[] = [];
+    const options = { linkPatterns: msg.excludeLinks ? [G.wiki, G.ref, G.inline] : undefined, max: msg.max };
     for (const f of msg.files) {
       if (out.length >= msg.max) break;
       const text = typeof f.text === 'string' ? f.text : (() => { const r = readNote(f.file!, exclusions); return r.skipped ? null : r.text; })();
       if (text === null) continue;
-      grepText(f.id, text, re, { excludeLinks: msg.excludeLinks, wiki: G.wiki, ref: G.ref, max: msg.max }, out);
+      grepText(f.id, text, re, options, out);
     }
     return out;
   };

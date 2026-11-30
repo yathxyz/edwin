@@ -1,6 +1,6 @@
 // A plain chat is a view of a session log plus one transient stream. It is never a prompt buffer.
 import { randomUUID } from 'node:crypto';
-import { readOrgChat, readPiChat } from './ai-import.mts';
+import { readPiChat } from './ai-import.mts';
 import type { LegacyChat } from './ai-import.mts';
 import type { installAiSessions } from './ai-session.mts';
 import type { SBuf } from './buffers.mts';
@@ -10,8 +10,7 @@ import type { SchemeGen } from './threads.mts';
 type View = { id: string; name: string; label: string; session: SchemeValue; buffer: SBuf | null; pending: string[] | null };
 const BATCH_CHARS = 64 * 1024;
 
-export function installAiChat(server: Server, sessions: ReturnType<typeof installAiSessions>, labels: () => string[],
-  checkSourceFile: (file: string) => string | null) {
+export function installAiChat(server: Server, sessions: ReturnType<typeof installAiSessions>) {
   const { Ed, L, threads, buffers } = server, { S } = L;
   const views = new Map<SchemeValue, View>(), byId = new Map<string, View>();
   const error = (text: string) => new S.SchemeError('user-error', text, []);
@@ -27,6 +26,15 @@ export function installAiChat(server: Server, sessions: ReturnType<typeof instal
     }
     if (view.pending) for (const part of view.pending) parts.push(part);
     return parts.join('');
+  }
+  function exportMarkdown(view: View): string {
+    const parts = [`# AI chat — ${view.label.replace(/[\\`*_[\]<>#]/g, '\\$&')}`];
+    for (const message of S.arr(sessions.history(view.session))) {
+      const role = field(message, 'role')?.name;
+      const heading = role === 'user' ? 'You' : role === 'assistant' ? 'Assistant' : 'Context';
+      parts.push(`## ${heading}\n\n${L.call('%ai-chat-markdown', [field(message, 'text'), true])}`);
+    }
+    return parts.join('\n\n') + '\n';
   }
   function edit(sb: SBuf, start: number, remove: number, text: string) {
     for (let at = 0; at < remove;) {
@@ -119,14 +127,10 @@ export function installAiChat(server: Server, sessions: ReturnType<typeof instal
     if (!view) throw error('No such AI chat');
     return { value: viewFor(view.session).id };
   });
-  server.defineCommand('ai-chat-import-org-view', async (client, [id, extraLabel]) => {
-    const sb = typeof id === 'string' ? buffers.byId.get(id) : undefined;
-    if (!sb?.file || !client.buffers.has(sb)) throw error('Visit a saved Org chat before importing it');
-    checkSourceFile(sb.file);
-    const known = labels();
-    if (typeof extraLabel === 'string' && extraLabel.trim()) known.push(extraLabel.trim());
-    const parsed = readOrgChat(server, sb.ed, known);
-    return { value: await inThread('Import Org chat', () => imported(parsed)) };
+  server.defineCommand('ai-chat-export-markdown', (client, [id]) => {
+    const view = typeof id === 'string' && byId.get(id);
+    if (!view || !view.buffer || !client.buffers.has(view.buffer)) throw error('Open an AI chat view before exporting it');
+    return { value: exportMarkdown(view) };
   });
   server.defineCommand('ai-chat-import-pi-view', async (_, [name]) => {
     const parsed = readPiChat(server, S.str(name, 'ai-chat-import-pi'));

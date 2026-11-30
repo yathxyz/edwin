@@ -55,34 +55,35 @@ test('links are opt-in, reserve rows in each split, and never request a URL or l
 });
 
 test('replacement always reveals the editable source on the point line and follows edits', async t => {
-  const b = Ed.getBufferCreate('inline-replace.org');
-  b.text = 'start\n[[file:local.png]]\nend';
+  const b = Ed.getBufferCreate('inline-replace.md');
+  b.text = 'start\n![sample](local.png)\nend';
   const f = Ed.makeFrame(null, { backend, buffer: b });
   t.after(() => f.destroy());
   Ed.selectFrame(f); E.current = b;
+  ev('(markdown-mode)');
   f.setPoint(8);
   assert.equal(ev('(image-display #f #t)'), true);
   await redraw();
-  assert.match(rowText(f), /file:local\.png/);
+  assert.match(rowText(f), /local\.png/);
   const below = f.lastModel.images[0].y;
   f.setPoint(0);
   Ed.render();
-  assert.doesNotMatch(rowText(f), /file:local\.png/);
+  assert.doesNotMatch(rowText(f), /local\.png/);
   assert.equal(f.lastModel.images[0].y, below - 1);
   ev('(add-cursor 9)');
   Ed.render();
-  assert.match(rowText(f), /file:local\.png/, 'a secondary cursor also reveals the editable source');
+  assert.match(rowText(f), /local\.png/, 'a secondary cursor also reveals the editable source');
   assert.equal(f.lastModel.images[0].y, below);
   ev('(remove-cursor 9)');
   Ed.insertText(b, 0, 'new\n');
   f.setPoint(0);
   Ed.render();
   const moved = f.lastModel.images[0];
-  assert.equal(Ed.display.posAt(f, moved.x, moved.y).pos, b.text.indexOf('[[file:'));
+  assert.equal(Ed.display.posAt(f, moved.x, moved.y).pos, b.text.indexOf('!['));
   Ed.replaceText(b, b.text.indexOf('local.png'), b.text.indexOf('local.png') + 9, 'else.png');
   Ed.render();
   assert.equal(f.lastModel.images, undefined, 'editing the source link cannot leave a stale preview');
-  assert.match(rowText(f), /file:else\.png/);
+  assert.match(rowText(f), /else\.png/);
 });
 
 test('Markdown previews share image token bounds with font-lock for point and toggle-all', async t => {
@@ -92,10 +93,9 @@ test('Markdown previews share image token bounds with font-lock for point and to
     `# ![plot](${balanced}) ###`,
     String.raw`![escaped \] in the label](<${angle}> "caption (copy)")`,
     String.raw`\![escaped](ignored.png)`, '`![inline code](code.png)`', '``x ` ![long span](code2.png)``',
-    String.raw`\[[file:escaped-org.png]]`, '`[[file:org-code.png]]`',
     '````md', '```', '![fenced](fence.png)', '````',
     '![unbalanced](bad(1.png)', String.raw`![escaped parens](literal\(1\).png)`,
-    '[[file:ignored.txt]] [[FILE:org.jpeg][description]]',
+    '[ordinary link](ignored.png) ![description](photo.jpeg)',
   ].join('\n');
   const b = Ed.getBufferCreate('syntax-links.md');
   b.file = 'notes/syntax-links.md'; b.text = source;
@@ -114,7 +114,7 @@ test('Markdown previews share image token bounds with font-lock for point and to
   const next = requests.length;
   assert.equal(ev('(image-toggle-inline #t)'), true);
   await redraw(); await redraw(); await redraw();
-  assert.deepEqual(requests.slice(next), [`notes/${balanced}`, `notes/${angle}`, 'notes/literal(1).png', 'notes/org.jpeg']);
+  assert.deepEqual(requests.slice(next), [`notes/${balanced}`, `notes/${angle}`, 'notes/literal(1).png', 'notes/photo.jpeg']);
   assert.equal(b.text, source);
 });
 

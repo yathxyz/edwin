@@ -14,8 +14,8 @@
    changes only their leading blanks; nothing here starts a process or reads a file: the grammar is named, and the
    native side loads it from the program's own bundle. What uses the trees: highlighting (lexSeg), imenu
    (consult-imenu's definitions, from the grammar's tags query), expreg (the nodes a selection grows by),
-   indentation (TAB, =, RET, o and O, from the grammar's indents query) and Org's source blocks (blockClasses: a
-   tree each block, for org.ts's lexer). */
+   indentation (TAB, =, RET, o and O, from the grammar's indents query) and fenced Markdown code (blockClasses:
+   a tree for each block, for markdown.ts's lexer). */
 (function () {
 'use strict';
 const L = globalThis.L, Ed = globalThis.Ed;
@@ -167,11 +167,11 @@ function paint(syn: EdHostSyntax, id: number, grammar: string, from: number, to:
   return cls;
 }
 
-/* ---------- source blocks: an Org block's body highlighted with its language's grammar ---------- */
-/* A block's language (the word after #+begin_src) names a mode as Org's org-src-lang-modes does: LANG-mode, or
-   the mode of one of these aliases; the mode's grammar (GRAMMARS) is the block's. A language with no such mode,
-   or a mode with no grammar (Lisp's, highlighted by Edwin's own lexer), leaves the block plain. The note's word
-   only ever looks up these tables: it never reaches the host as a grammar's name. */
+/* ---------- fenced code: a Markdown block's body highlighted with its language's grammar ---------- */
+/* A fence's language (the first word after the opening delimiter) names LANG-mode or the mode of one of
+   these aliases; the mode's grammar (GRAMMARS) is the block's. A language with no such mode, or a mode with
+   no grammar (Lisp's, highlighted by Edwin's own lexer), leaves the block plain. The note's word only ever
+   looks up these tables: it never reaches the host as a grammar's name. */
 const LANG_MODES: Record<string, string> = {
   sh: 'sh-mode', bash: 'sh-mode', shell: 'sh-mode', zsh: 'sh-mode', js: 'js-mode', javascript: 'js-mode',
   ts: 'typescript-mode', cpp: 'c++-mode', 'c++': 'c++-mode', csharp: 'csharp-mode', 'c#': 'csharp-mode',
@@ -227,12 +227,12 @@ function blockTree(syn: EdHostSyntax, b: EdBuffer, body: number, grammar: string
   }
   return k.tree;
 }
-/* The classes of the text FROM..TO of B's source block in language LANG whose body is BODY..END (the lines
-   between its #+begin_src and #+end_src lines), from the block's own tree: the classes and their names (as
-   lexSeg gives them), the first class that of max(FROM, BODY). null when the host parses nothing, LANG has no
-   grammar, the body is past BLOCK_MAX, or its parse or query failed: the block is drawn plain then. Only the
-   body is parsed, never the rest of the buffer, and the whole body, so a string begun above the window is still
-   a string. */
+/* The classes of the text FROM..TO of B's fenced code in language LANG whose body is BODY..END (between
+   its opening and closing delimiters, or up to EOF if unclosed), from the block's own tree: the classes
+   and their names (as lexSeg gives them), the first class that of max(FROM, BODY). null when the host
+   parses nothing, LANG has no grammar, the body is past BLOCK_MAX, or its parse or query failed: the
+   block is drawn plain then. Only the body is parsed, never the rest of the buffer, and the whole body,
+   so a string begun above the window is still a string. */
 function blockClasses(b: EdBuffer, lang: string, body: number, end: number, from: number, to: number) {
   const syn = Ed.host.syntax, grammar = syn ? langGrammar(lang) : null;
   const s = Math.max(from, body), e = Math.min(to, end);
@@ -251,7 +251,7 @@ function retire(b: EdBuffer) {
   if (k) forget(b, k);
   for (const [key, block] of blocks) if (block.b === b) forgetBlock(key, block);
   timedOut.delete(b);
-  b._sxl = b._olx = undefined;
+  b._sxl = b._mlx = undefined;
 }
 
 /* ---------- imenu: the definitions the grammar's tags query names ---------- */

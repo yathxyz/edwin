@@ -1,4 +1,4 @@
-// The notes index (spec §11): every *.md and *.org under notesDir parsed under the grammar of
+// The notes index (spec §11): every *.md under notesDir parsed under the grammar of
 // scm/notes-syntax.scm into file, heading, block, link, task and card records (R11.1–R11.3), kept fresh
 // from buffer edits (300 ms after the last one, from the live text), from file system events and a 10 s sweep
 // (R11.4), parsed in a worker thread (R11.5), snapshotted to <stateDir>/notes-index/index.json (R11.6), and
@@ -12,7 +12,7 @@ import { randomBytes } from 'node:crypto';
 import { ProtoError } from './proto.mts';
 import { writeAtomic } from './files.mts';
 import { PathError, decodePathName, pathToId, realPath, relativeFileId, under, windowsPathId } from './paths.mts';
-import { parseFile, compileGrammar, NOTE_EXT, ignoreMatcher } from './notes-parse.mts';
+import { parseFile, compileGrammar, NOTE_EXT, MARKDOWN_REF, ignoreMatcher } from './notes-parse.mts';
 import type { MessagePort } from 'node:worker_threads';
 import type { Authority, ParsedId } from './paths.mts';
 import type { By, CallResult } from './proto.mts';
@@ -33,6 +33,7 @@ export const SNAPSHOT_MS = 60000;
 export const PARSE_CHUNK = 64;
 export const GREP_MAX = 5000;
 const SYNC_TIMEOUT_MS = 30000;
+const SNAPSHOT_VERSION = 2;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCM_FILE = path.join(HERE, '..', 'scm', 'notes-syntax.scm');
 const PARSER = new URL('./notes-parse.mts', import.meta.url);
@@ -80,18 +81,19 @@ export function ensureNoteDir(id: string, realRoot: string, auth: Authority): st
 const shortest = (ids: Iterable<string>) => [...ids].sort((a, b) => a.length - b.length || byPath(a, b))[0];
 const stripExt = (p: string) => p.replace(/\.[^./]+$/, '');
 const publicTask = (t: TaskRec): PublicTask => { const { endLine, ...rest } = t; return rest; };
-const publicFile = (f: FileRec): PublicFile => { const { orgId, line, ...rest } = f; return rest; };
-const publicHeading = (h: HeadingRec): PublicHeading => { const { orgId, ...rest } = h; return rest; };
+const publicFile = (f: FileRec): PublicFile => { const { noteId, ...rest } = f; return rest; };
+const publicHeading = (h: HeadingRec): PublicHeading => { const { noteId, ...rest } = h; return rest; };
 
 /* The records as the index serves them (§11.3): without the parser's internal fields. */
 export type PublicTask = Omit<TaskRec, 'endLine'>;
-export type PublicFile = Omit<FileRec, 'orgId' | 'line'>;
-export type PublicHeading = Omit<HeadingRec, 'orgId'>;
+export type PublicFile = Omit<FileRec, 'noteId'>;
+export type PublicHeading = Omit<HeadingRec, 'noteId'>;
 export type NodeRow = PublicFile | PublicHeading | BlockRec;
 /* One file of the index (and of the snapshot): the parse and the disk state it was made from. */
 export interface IndexEntry { id: string; mtimeMs: number; size: number; rec: ParseResult; fromBuffer: boolean }
 export interface AmbiguousLink { src: string; srcFile: string; dst: string; line: number; candidates: string[]; chosen: string }
 /* The derived views of the index (derived()). */
+interface NoteLocation { path: string; line: number }
 export interface Derived {
   ids: string[];
   files: Record<string, { title: string | null; path: string }>;
@@ -100,6 +102,7 @@ export interface Derived {
   ambiguous: AmbiguousLink[];
   resolveName: (name: string) => string | null;
   byAnchor: Map<string, Set<string>>;
+  byNoteId: Map<string, NoteLocation>;
 }
 /* The fields of a row that notes-query filters on: every kind of row has some of them. */
 export interface QueryRow {
@@ -287,15 +290,20 @@ export class Notes {
   derived() {
     if (this.cache) return this.cache;
     const ids = [...this.files.keys()].sort(byPath);
-    const byTitle = new Map<string, Set<string>>(), byAlias = new Map<string, Set<string>>(), byPathNoExt = new Map<string, string>(), byAnchor = new Map<string, Set<string>>(), byOrgId = new Map<string, string>();
+    const byTitle = new Map<string, Set<string>>(), byAlias = new Map<string, Set<string>>(), byPathNoExt = new Map<string, string>(), byAnchor = new Map<string, Set<string>>(), byNoteId = new Map<string, NoteLocation>();
     const add = (m: Map<string, Set<string>>, k: string | null, v: string) => { if (!k) return; k = k.toLowerCase(); let s = m.get(k); if (!s) { s = new Set(); m.set(k, s); } s.add(v); };
+    const addNote = (noteId: string | null, path: string, line: number) => {
+      if (!noteId) return;
+      const old = byNoteId.get(noteId);
+      if (!old || path.length < old.path.length) byNoteId.set(noteId, { path, line });
+    };
     for (const id of ids) {
       const { rec } = this.files.get(id)!, f = rec.file;
       add(byTitle, f.title, id);
       for (const a of f.aliases) add(byAlias, a, id);
       byPathNoExt.set(stripExt(id).toLowerCase(), id);
-      if (f.orgId) byOrgId.set(f.orgId, id);
-      for (const h of rec.headings) if (h.orgId) byOrgId.set(h.orgId, id);
+      addNote(f.noteId, id, 1);
+      for (const h of rec.headings) addNote(h.noteId, id, h.line);
       for (const b of rec.blocks) { const an = b.id.slice(b.id.lastIndexOf('#^') + 2); add(byAnchor, an, id); }
     }
     const ambiguous: AmbiguousLink[] = [];
@@ -318,9 +326,15 @@ export class Notes {
       const t = l.dst;
       switch (l.kind) {
         case 'url': return null;
-        case 'title': return byOrgId.get(t.replace(/^id:/i, '').trim()) || null;
+        case 'brain': {
+          const ref = MARKDOWN_REF.exec(t);
+          return ref ? byNoteId.get(ref[1])?.path ?? null : null;
+        }
         case 'file': {
-          let rel = pathToId(t.replace(/^file:/i, '').split('#')[0].trim());
+          let rel = t.split('#', 1)[0];
+          if (!rel) return l.srcFile;
+          try { rel = decodeURIComponent(rel); } catch (e) { return null; }
+          rel = pathToId(rel);
           if (rel.startsWith('/') || (windows && path.win32.isAbsolute(rel))) {
             const native = windows ? path.normalize(rel) : rel;
             const id = relativeFileId(native, this.realRoot) ?? relativeFileId(native, this.root);
@@ -356,7 +370,7 @@ export class Notes {
         if (l.dstFile && l.dstFile !== l.srcFile) { backlinks[l.dstFile] = (backlinks[l.dstFile] || 0) + 1; outlinks[l.srcFile] = (outlinks[l.srcFile] || 0) + 1; }
       }
     }
-    this.cache = { ids, files, nodes, tasks, cards, links, backlinks, outlinks, ambiguous, resolveName: (n: string) => resolveName(n, null), byAnchor };
+    this.cache = { ids, files, nodes, tasks, cards, links, backlinks, outlinks, ambiguous, resolveName: (n: string) => resolveName(n, null), byAnchor, byNoteId };
     return this.cache;
   }
   /* The file id named by X: an id, a path without extension, a title or an alias. */
@@ -511,15 +525,15 @@ export class Notes {
   loadSnapshot() {
     let snap: any; // any: the snapshot file, checked below
     try { snap = JSON.parse(fs.readFileSync(this.stateFile, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') this.log.warn('notes', { snapshot: 'unreadable', error: e.message }); return; }
-    if (!snap || snap.v !== 1 || !Array.isArray(snap.files)) { this.log.warn('notes', { snapshot: 'ignored', reason: 'unknown format' }); return; }
-    for (const e of snap.files) if (e && typeof e.id === 'string' && e.rec && e.rec.file) this.files.set(e.id, { id: e.id, mtimeMs: e.mtimeMs, size: e.size, rec: e.rec, fromBuffer: !!e.fromBuffer });
+    if (!snap || snap.v !== SNAPSHOT_VERSION || !Array.isArray(snap.files)) { this.log.warn('notes', { snapshot: 'ignored', reason: 'unknown format' }); return; }
+    for (const e of snap.files) if (e && typeof e.id === 'string' && NOTE_EXT.test(e.id) && e.rec && e.rec.file) this.files.set(e.id, { id: e.id, mtimeMs: e.mtimeMs, size: e.size, rec: e.rec, fromBuffer: !!e.fromBuffer });
     this.gen = Number.isInteger(snap.gen) ? snap.gen : 0;
   }
   snapshot(): boolean {
     if (!this.dirty) return false;
     try {
       fs.mkdirSync(path.dirname(this.stateFile), { recursive: true, mode: 0o700 });
-      writeAtomic(this.stateFile, JSON.stringify({ v: 1, gen: this.gen, at: Date.now(), files: [...this.files.values()] }));
+      writeAtomic(this.stateFile, JSON.stringify({ v: SNAPSHOT_VERSION, gen: this.gen, at: Date.now(), files: [...this.files.values()] }));
       this.dirty = false;
       return true;
     } catch (e) { this.log.warn('notes', { snapshot: 'failed', error: e.message }); return false; }
@@ -583,6 +597,7 @@ export class Notes {
     if (id.startsWith('/') || id.startsWith('~') || id.startsWith('name:') || id.includes('\0')) throw bad(`path must be relative to the notes directory: ${JSON.stringify(id)}`);
     const segs = id.split('/');
     if (segs.some(s => s === '' || s === '.' || s === '..')) throw bad(`bad relative path ${JSON.stringify(id)}`);
+    if (!NOTE_EXT.test(id)) throw bad('a note path must end in .md');
     if (create) ensureNoteDir(id, this.realRoot, this.server.auth);
     let p: Extract<ParsedId, { kind: 'file' }>;
     try { p = this.server.auth.parseId(id) as Extract<ParsedId, { kind: 'file' }>; } catch (e) { if (e instanceof PathError) throw bad(`${id}: ${e.message}`); throw e; }
@@ -624,8 +639,7 @@ export class Notes {
     if (!hm) throw bad(`task ${p.id} is not in the current text of ${t0.path}`);
     const edits: [number, string, string][] = [];
     if (kw !== null && kw !== hm[3]) edits.push([offsets[t.line - 1] + hm[1].length + hm[2].length, hm[3], kw]);
-    const isBullet = !(/\.org$/i.test(t.path) && /^\*+\s/.test(hm[2])) && /^(?:[-*+]|\d+[.)])\s/.test(hm[2]);
-    const indent = isBullet ? ' '.repeat(hm[1].length + 2) : (hm[2].trim() ? '' : hm[1]);
+    const indent = hm[2].startsWith('#') ? '' : ' '.repeat(hm[1].length + 2);
     const inserts: string[] = [];
     for (const [k, v] of Object.entries(set)) {
       let done = false;
@@ -651,9 +665,7 @@ export class Notes {
   async journal(client: Client, p: Params): Promise<CallResult> {
     const day = p.day;
     if (typeof day !== 'string' || !DAY_RE.test(day)) throw bad('day must be YYYY-MM-DD');
-    let ext = 'md';
-    try { const f = this.L.get('journal-format'); if (f === 'org' || (f instanceof this.S.Sym && f.name === 'org')) ext = 'org'; } catch (e) { /* default */ }
-    const id = `journal/${day}.${ext}`;
+    const id = `journal/${day}.md`;
     const existing = this.server.buffers.byId.get(id) || this.bufferFor(id);
     if (existing || fs.existsSync(path.join(this.root, id))) return { value: { path: id, created: false } };
     const sb = this.noteBuffer(id, true);
@@ -661,7 +673,7 @@ export class Notes {
     const tpl = this.L.get('journal-template');
     if (typeof tpl === 'function') text = this.S.callProc(tpl, [day]);
     else if (typeof tpl === 'string') text = tpl.replace(/<day>/g, day);
-    else text = ext === 'org' ? `#+title: ${day}\n\n` : `# ${day}\n\n`;
+    else text = `# ${day}\n\n`;
     if (typeof text !== 'string') throw bad('journal-template did not give a string');
     const by = this.byOf(p.by, client);
     if (text) await this.editBuffer(sb, [[0, sb.text, text]], by);
@@ -793,11 +805,12 @@ export class Notes {
       const lim = Number.isInteger(p.limit) ? p.limit : typeof p.limit === 'string' && /^\d+$/.test(p.limit) ? Number(p.limit) : Infinity;
       return { value: { root: this.root, nodes: this.derived().nodes.slice(0, lim) } };
     });
+    def('notes-file-by-id', (_c, _p, [id]) => ({ value: typeof id === 'string' ? this.derived().byNoteId.get(id) ?? null : null }));
     def('notes-links', () => { const d = this.derived(); return { value: { files: d.files, links: d.links, backlinks: d.backlinks, outlinks: d.outlinks } }; });
     def('notes-cards', () => ({ value: { root: this.root, exists: this.exists(), cards: this.derived().cards } }));
     def('notes-reviews', () => ({ value: this.readReviews() }));
     def('notes-reviews-append', async (c, p) => ({ value: await this.appendReviews(c, p) }));
-    def('notes-tasks', () => ({ value: { host: server.cfg.host, tasks: this.derived().tasks } }));
+    def('notes-tasks', () => ({ value: { host: server.cfg.host, tasks: this.derived().tasks } })); // local Markdown board, not Brain
     def('notes-task', (c, p, args) => {
       const id = typeof args[0] === 'string' ? args[0] : p.id;
       const t = this.findTask(id);

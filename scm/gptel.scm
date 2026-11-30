@@ -5,29 +5,57 @@
 ;; gptel-send in a frame runs it in edwind, on edwind's backends and credentials. A frame's own gptel-send
 ;; (src/ai.ts) needs the artifact runtime or a key kept in the browser, and a served frame has neither (R12.2).
 ;;
-;; gptel-send: the region, or the text before point, is the prompt and the answer streams in after it.
-;; gptel-abort stops the request running in the buffer. model-usage sums the last 30 days of usage.jsonl
-;; (R12.14).
+;; gptel-send streams a reply to the selection or text before point. In a GPTel
+;; note it uses only the current Markdown draft and writes the next turn heading.
+;; gptel-abort stops the running request. model-usage sums recent daemon usage (R12.14).
 
 (define-command (gptel-send)
-  "Send the region, or the text before point, to the current backend; the answer streams in after it."
+  "Send the Markdown note draft, region, or text before point to the current backend."
   (interactive) (:where 'server)
   (let* ((buf (current-buffer))
-         (start (if (region-active-p) (region-beginning) (point-min)))
-         (end (if (region-active-p) (region-end) (point)))
+         (chat? (%gptel-note-buffer? buf))
+         (end (cond (chat? (point-max)) ((region-active-p) (region-end)) (else (point))))
+         (draft (and chat? (%ai-note-prompt-start (buffer-substring (point-min) end) #f)))
+         (start (cond (chat? (if draft (+ (point-min) draft)
+                                 (user-error "gptel: type a prompt under \"## You\"")))
+                      ((region-active-p) (region-beginning))
+                      (else (point-min))))
          (source (ai-region buf start end))
          (prompt (assq-ref source 'text)))
     (when (string-null? (string-trim prompt)) (signal 'user-error "gptel: nothing to send"))
     (when (%gptel-running? buf) (signal 'user-error "gptel: a request is already running in this buffer (gptel-abort stops it)"))
     (when (buffer-read-only? buf) (signal 'buffer-read-only buf))
-    (let ((backend (%current-backend)))
-      (gptel-request prompt :source source :buffer buf :position end :separator "\n\n"
-                     :callback (lambda (result condition)
-                                 (if condition
-                                     (message "gptel: ~a" (condition/report-string condition))
-                                     (message "gptel: ~a answered (~a tokens)" (assq-ref result 'model)
-                                              (+ (assq-ref result 'input-tokens 0) (assq-ref result 'output-tokens 0))))))
-      (message "gptel: asking ~a" (assq-ref (ai-backend-info backend) 'name)))))
+    (let* ((backend (%current-backend))
+           (name (assq-ref (ai-backend-info backend) 'name))
+           (fence (and chat? (%ai-note-close-fence prompt)))
+           (separator (if chat?
+                          (string-append (if (string-null? fence) "" (string-append "\n" fence))
+                                         "\n\n## Assistant — " name "\n\n")
+                          "\n\n")))
+      (define (finish-note mark streamed condition)
+        ;; Do not overwrite edits made while the response was streaming.
+        (when (marker-position mark)
+          (with-current-buffer buf
+            (save-excursion
+              (let* ((end (marker-position mark)) (start (- end (string-length streamed))))
+                (when (and (>= start (point-min))
+                           (string=? (buffer-substring start end) streamed))
+                  (let ((text (%ai-chat-markdown streamed #t)))
+                    (unless (string=? text streamed)
+                      (delete-region start end)
+                      (goto-char start)
+                      (insert text))
+                    (unless condition
+                      (goto-char (marker-position mark))
+                      (insert "\n\n## You\n\n")))))))))
+      (define (finish result condition)
+        (if condition
+            (message "gptel: ~a" (condition/report-string condition))
+            (message "gptel: ~a answered (~a tokens)" (assq-ref result 'model)
+                     (+ (assq-ref result 'input-tokens 0) (assq-ref result 'output-tokens 0)))))
+      (gptel--request prompt (list :source source :buffer buf :position end :separator separator :callback finish)
+                      (and chat? finish-note))
+      (message "gptel: asking ~a" name))))
 
 (define-command (gptel-abort)
   "Stop the gptel request running in this buffer."

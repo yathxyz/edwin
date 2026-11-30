@@ -17,7 +17,7 @@
      ghosts   [{x, y}], the cursors of the windows that do not have the keyboard
      presence [{x, y, label, color}], other writers' cursors (their cells are tinted too)
      windows  [{id, x, y, w, h, selected, buffer, start, lastLine}], h counting the modeline row
-   Faces are data here too: FACES gives each class the renderer emits (renderBuffer's runs, Org and markdown-mode
+   Faces are data here too: FACES gives each class the renderer emits (renderBuffer's runs, Markdown mode
    classes, the modeline and echo parts) a spec in palette tokens, and PALETTE gives the tokens the values of
    index.html in its light and dark themes. A token set with set-face-color! (host.page vars) wins, as it
    does on the page. test/display.test.mts checks both tables against the stylesheets they mirror.
@@ -97,7 +97,7 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
    takes no cell; glyph: shown instead of the character. p orders the layers: 0 the area (echo, modeline,
    current line), 1 the text's own class, 2 the combinations (pa.d3, cand.sel), 3 the highlights, 4 avy, 5 the
    colours of other writers. A key "a.b" applies when a cell has both classes. */
-const TAG_BG = 'rgb(127 127 127 / 0.12)', BLOCK_BG = 'rgb(127 127 127 / 0.08)';
+const TAG_BG = 'rgb(127 127 127 / 0.12)';
 const FACES: Record<string, DispFaceSpec> = {
   default: { fg: 'fg', bg: 'bg', p: 0 }, cl: { bg: 'hl', p: 0 }, pulse: { bg: 'pulse', p: 0.5 },
   'diff-add': { bg: 'rgb(72 149 81 / 0.25)', p: 0.5 }, 'diff-remove': { bg: 'rgb(201 81 85 / 0.25)', p: 0.5 },
@@ -129,46 +129,35 @@ const FACES: Record<string, DispFaceSpec> = {
   /* The completion popup has a border and a shadow on the page; in cells it is told apart by its background. */
   corfu: { fg: 'fg', bg: 'menu-bg', p: 0 },
   /* markdown-mode (markdown.ts CSS) */
-  'markdown-heading-1': { fg: ['md-heading', 'org-l1', 'kw'], w: 700 }, 'markdown-heading-2': { fg: ['md-heading', 'org-l2', 'fn'], w: 700 },
-  'markdown-heading-3': { fg: ['md-heading', 'org-l3', 'st'], w: 600 }, 'markdown-heading-4': { fg: ['md-heading', 'org-l4', 'dc'], w: 600 },
-  'markdown-heading-5': { fg: ['md-heading', 'org-l4', 'dc'], w: 600 }, 'markdown-heading-6': { fg: ['md-heading', 'org-l4', 'dc'], w: 600 },
+  'markdown-heading-1': { fg: ['md-heading', 'kw'], w: 700 }, 'markdown-heading-2': { fg: ['md-heading', 'fn'], w: 700 },
+  'markdown-heading-3': { fg: ['md-heading', 'st'], w: 600 }, 'markdown-heading-4': { fg: ['md-heading', 'dc'], w: 600 },
+  'markdown-heading-5': { fg: ['md-heading', 'dc'], w: 600 }, 'markdown-heading-6': { fg: ['md-heading', 'dc'], w: 600 },
   'markdown-markup': { fg: ['md-markup', 'dim'] }, 'markdown-bold': { w: 700 }, 'markdown-italic': { i: 1 },
   'markdown-bold-italic': { w: 700, i: 1 },
   'markdown-strike': { s: 1, fg: ['md-markup', 'dim'] },
-  'markdown-code': { fg: ['md-code', 'st'], bg: ['md-code-bg', 'org-code-bg', TAG_BG] }, 'markdown-code-block': { fg: ['md-code', 'st'], bg: ['md-code-bg', 'org-code-bg', TAG_BG] },
-  'markdown-fence': { fg: ['md-markup', 'dim'], bg: ['md-code-bg', 'org-code-bg', TAG_BG] },
+  'markdown-code': { fg: ['md-code', 'st'], bg: ['md-code-bg', TAG_BG] }, 'markdown-code-block': { fg: ['md-code', 'st'], bg: ['md-code-bg', TAG_BG] },
+  'markdown-fence': { fg: ['md-markup', 'dim'], bg: ['md-code-bg', TAG_BG] },
   'markdown-link': { fg: ['md-link', 'st'], u: 1 }, 'markdown-wiki-link': { fg: ['md-link', 'st'], u: 1 }, 'markdown-url': { fg: ['md-link', 'st'] },
   'markdown-image': { fg: ['md-image', 'dc'] }, 'markdown-block-ref': { fg: ['md-ref', 'co'] },
   'markdown-block-ref-display': { fg: ['md-ref', 'co'], bg: ['md-ref-bg', 'rgb(127 127 127 / 0.1)'] },
-  'markdown-anchor': { fg: ['md-anchor', 'dim'], bg: ['md-tag-bg', 'org-tag-bg', TAG_BG] }, 'markdown-tag': { fg: ['md-tag', 'co'], bg: ['md-tag-bg', 'org-tag-bg', TAG_BG] },
+  'markdown-anchor': { fg: ['md-anchor', 'dim'], bg: ['md-tag-bg', TAG_BG] }, 'markdown-tag': { fg: ['md-tag', 'co'], bg: ['md-tag-bg', TAG_BG] },
   'markdown-list': { fg: ['md-list', 'kw'], w: 700 }, 'markdown-checkbox': { fg: ['md-checkbox', 'co'], w: 600 }, 'markdown-checkbox-done': { fg: ['md-markup', 'dim'] },
-  'markdown-task-todo': { fg: ['md-task-todo', 'org-todo', 'rb1'], w: 700, box: 1 }, 'markdown-task-someday': { fg: ['md-task-todo', 'org-todo', 'rb1'], w: 700, box: 1 },
-  'markdown-task-later': { fg: ['md-task-todo', 'org-todo', 'rb1'], w: 700, box: 1 }, 'markdown-task-other': { fg: ['md-task-todo', 'org-todo', 'rb1'], w: 700, box: 1 },
+  'markdown-task-todo': { fg: ['md-task-todo', 'rb1'], w: 700, box: 1 }, 'markdown-task-someday': { fg: ['md-task-todo', 'rb1'], w: 700, box: 1 },
+  'markdown-task-later': { fg: ['md-task-todo', 'rb1'], w: 700, box: 1 }, 'markdown-task-other': { fg: ['md-task-todo', 'rb1'], w: 700, box: 1 },
   'markdown-task-next': { fg: ['md-task-next', 'rb2'], w: 700, box: 1 }, 'markdown-task-doing': { fg: ['md-task-next', 'rb2'], w: 700, box: 1 }, 'markdown-task-now': { fg: ['md-task-next', 'rb2'], w: 700, box: 1 },
   'markdown-task-waiting': { fg: ['md-task-waiting', 'rb3'], w: 700, box: 1 }, 'markdown-task-hold': { fg: ['md-task-waiting', 'rb3'], w: 700, box: 1 },
   'markdown-task-done': { fg: ['md-task-done', 'dim'], w: 600, box: 1 }, 'markdown-task-cancelled': { fg: ['md-task-done', 'dim'], w: 600, box: 1 }, 'markdown-task-other-done': { fg: ['md-task-done', 'dim'], w: 600, box: 1 },
-  'markdown-task-done-text': { fg: ['md-task-done', 'dim'], s: 1 }, 'markdown-field-key': { fg: ['md-field', 'fn'] }, 'markdown-priority': { fg: ['md-priority', 'rb1'], w: 700 },
-  'markdown-planning': { fg: ['md-markup', 'dim'], w: 600 }, 'markdown-date': { fg: ['md-date', 'co'], bg: ['md-tag-bg', 'org-tag-bg', TAG_BG] },
+  'markdown-task-done-text': { fg: ['md-task-done', 'dim'], s: 1 }, 'markdown-field-key': { fg: ['md-field', 'fn'] },
   'markdown-quote': { i: 1, fg: ['md-quote', 'dim'] }, 'markdown-table': { fg: ['md-table', 'co'] }, 'markdown-table-delimiter': { fg: ['md-markup', 'dim'] },
   'markdown-hr': { fg: ['md-markup', 'rule'] }, 'markdown-front-matter': { fg: ['md-meta', 'dim'] },
-  /* Org (org.ts CSS): hidden markup, hidden leading stars, bullets drawn as glyphs */
-  oh: { hide: 1 }, ohs: { fg: 'transparent' },
-  ob1: { fg: ['org-star', 'kw'], glyph: '◉' }, ob2: { fg: ['org-star', 'kw'], glyph: '○' }, ob3: { fg: ['org-star', 'kw'], glyph: '◈' }, ob4: { fg: ['org-star', 'kw'], glyph: '◇' }, ob5: { fg: ['org-star', 'kw'], glyph: '✳' },
-  ol1: { fg: ['org-l1', 'kw'], w: 700 }, ol2: { fg: ['org-l2', 'fn'], w: 700 }, ol3: { fg: ['org-l3', 'st'], w: 600 }, ol4: { fg: ['org-l4', 'dc'], w: 600 }, ol5: { fg: ['org-l5', 'rb3'], w: 600 },
-  ox: { fg: 'dim' }, ot: { fg: ['org-todo', 'rb1'], w: 700, box: 1 }, od: { fg: 'dim', w: 600, s: 1, box: 1 },
-  og: { fg: 'dim', bg: ['org-tag-bg', TAG_BG] }, ots: { fg: 'co', bg: ['org-tag-bg', TAG_BG] }, osd: { fg: 'dim', w: 600 },
-  obb: { w: 700 }, oit: { i: 1 }, oul: { u: 1 }, ost: { s: 1, fg: 'dim' },
-  ocd: { fg: 'st', bg: ['org-code-bg', TAG_BG] }, ovb: { fg: 'st', bg: ['org-code-bg', TAG_BG] },
-  okw: { fg: 'dim' }, oti: { fg: 'fg', w: 700 }, obd: { fg: 'dim' }, osb: { bg: ['org-block-bg', BLOCK_BG] }, oqb: { i: 1, fg: 'dim', bg: ['org-block-bg', BLOCK_BG] },
-  olk: { fg: 'st', u: 1 }, ocb: { fg: 'co', w: 600 }, ocx: { fg: 'dim' }, odr: { fg: 'dim' }, opr: { fg: 'rb1', w: 700 }, ocm: { fg: 'cm', i: 1 },
-  oli: { fg: 'kw', w: 700 }, otb: { fg: 'co' }, ohr: { fg: 'rule' }, oe: { fg: 'dim' },
+  'fold-ellipsis': { fg: 'dim' },
   /* Dired (dired.ts CSS) */
   'dired-header': { w: 700, fg: 'fg' }, 'dired-dim': { fg: 'dim' }, 'dired-dir': { fg: 'fn', w: 600 }, 'dired-link': { fg: 'st' },
   'dired-mark': { fg: 'co', w: 700 }, 'dired-marked': { fg: 'co', w: 600 }, 'dired-flag': { fg: 'rb1', w: 700 }, 'dired-flagged': { fg: 'rb1', w: 600 },
   /* The agenda of brain's tasks (brain.ts CSS) */
   'ba-title': { w: 700, fg: 'fn' }, 'ba-head': { w: 700, fg: 'fg' }, 'ba-today': { w: 700, fg: 'kw' }, 'ba-ref': { fg: 'dim' }, 'ba-dim': { fg: 'dim' },
-  'ba-label': { fg: 'co' }, 'ba-time': { fg: 'co' }, 'ba-over': { fg: 'rb1', w: 600 }, 'ba-state': { fg: ['org-todo', 'rb1'], w: 700 }, 'ba-pri': { fg: 'kw', w: 600 },
-  'ba-tags': { fg: 'dim', bg: ['org-tag-bg', TAG_BG] },
+  'ba-label': { fg: 'co' }, 'ba-time': { fg: 'co' }, 'ba-over': { fg: 'rb1', w: 600 }, 'ba-state': { fg: ['rb1'], w: 700 }, 'ba-pri': { fg: 'kw', w: 600 },
+  'ba-tags': { fg: 'dim', bg: [TAG_BG] },
   /* A commit message (vc.ts CSS); its comment lines are cm */
   'vc-message-summary': { fg: 'fn', w: 600 }, 'vc-message-warning': { fg: 'rb1', u: 1 },
   /* git's status buffer (vc-git.ts CSS) */
@@ -239,7 +228,7 @@ function resolveFace(key: string, theme: DispTheme): EdFace {
   }
   return { fg: fgT ? toHex(bg) : toHex(fg), bg: toHex(bg), ...out, bold: out.weight >= 600 };
 }
-/* The spec of the hiding and glyph classes of a cell (Org's hidden markup and bullets), or null. */
+/* The spec of the hiding and glyph classes of a cell or null. */
 const specials = new Map<string, DispFaceSpec | null>();
 function special(cls: string) {
   let r = specials.get(cls);

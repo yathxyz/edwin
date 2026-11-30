@@ -176,7 +176,7 @@ function wireTouch(f: EdFrame) {
     if (!w?.view || !el || !w.view.contains(el)) return null;
     const locals = w.buffer.meta?.locals;
     if (!locals?.agentSession && !locals?.agentList && !locals?.agentPrompt && !presentations.has(w.buffer)) return null;
-    const line = el.closest('.oe')?.closest<HTMLElement>('.ln');
+    const line = el.closest('.fold-ellipsis')?.closest<HTMLElement>('.ln');
     const pos = line ? Ed.eol(w.buffer.rope, +line.dataset.o!) : Ed.posFromPoint(x, y, w);
     return pos === null ? null : { w, pos, marker: !!line };
   });

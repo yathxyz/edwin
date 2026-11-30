@@ -12,7 +12,7 @@ type ReadCoding = { coding: Coding; revision: string };
 type ReadForVisit = (name: string, register: (cancel: () => void) => void, coding?: Coding, known?: ReadCoding) => Promise<Snapshot | null>;
 const format = { encoding: 'utf-16le', bom: true, eol: 'crlf', binary: false } as const;
 
-const file = 'local-preview.txt', source = 'projected-preview.org';
+const file = 'local-preview.txt', source = 'projected-preview.md';
 const note = { id: '10000000-0000-4000-8000-000000000001', kind: 'note', title: 'Projected note', tags: [], path: source };
 const oldFile = Promise.withResolvers<string>(), oldNote = Promise.withResolvers<string>();
 const pending = new Map([[file, [oldFile.promise]], [source, [oldNote.promise, Promise.resolve('current Brain excerpt')]]]);
@@ -40,7 +40,7 @@ const host = Object.assign(createHost({ workers: false }), {
     const json = (value: unknown) => ({ status: 'exited', code: 0, stdout: JSON.stringify(value), stderr: '' });
     if (cmd === 'recent') return json({ results: argv.includes('--kind=note') ? [note] : [] });
     assert.deepEqual(argv, ['--json', 'show', '--', note.id]);
-    return json({ ...note, props: { sources: [source] }, body: 'fallback note body', revision: 1 });
+    return json({ ...note, identifiers: [{ scheme: 'markdown-id', value: note.id }], props: { sources: [source] }, body: 'fallback note body', revision: 1 });
   },
 });
 const Ed = loadEdwin(host), E = Ed.E, { L } = globalThis as typeof globalThis & { L: Edwin };
@@ -269,12 +269,12 @@ test('a saved assistant chat is configured after its asynchronous native visit',
   try {
     const chat = L.call('gptel-chat', ['async fixture']);
     const name = await reading.promise;
-    assert.match(name, /async_fixture\.org$/);
-    const text = '* a saved chat\n';
+    assert.match(name, /async_fixture\.md$/);
+    const text = '# A saved chat\n\n## You\n\n';
     opened.resolve({ rope: new Rope(text), format, revision: 'async-chat:1' });
     const b = await chat;
     assert.equal(E.win, b);
-    assert.equal(b.mode, 'org-mode');
+    assert.equal(b.mode, 'markdown-mode');
     assert.equal(b.pt, text.length);
   } finally {
     delete files.readForVisit;

@@ -2,7 +2,7 @@
 // Node host, attached to a real edwind, with the desktop program's host.openUrl (native/src/open.rs, whose checks
 // and argv are its cargo tests) stood in by a recorder: what reaches the host and what comes back; nothing while
 // the image replays (R16.15), through the image edwind sends and edwind's init.scm; edwind's own Node host opens
-// nothing; an Org https link goes through it.
+// nothing; a Markdown https link goes through it.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -71,15 +71,15 @@ test('edwind\'s Node host opens nothing', () => {
   assert.match(String(plain.openUrl('https://example.org', false)), /^Nothing opens here/);
 });
 
-test('an Org https link is opened through it, and what the host says is shown', async () => {
+test('a Markdown https link is opened through it, and what the host says is shown', async () => {
   const messages = (): string => Ed.getBuffer('*Messages*').text;
-  L.evalText('(switch-to-buffer "links.org") (org-mode) (insert "[[https://example.org/paper][paper]]") (goto-char 3)');
+  L.evalText('(switch-to-buffer "links.md") (markdown-mode) (insert "[paper](https://example.org/paper)") (goto-char 3)');
   const n = calls.length;
-  await Ed.callInteractively(L.intern('org-open-at-point'));
+  await Ed.callInteractively(L.intern('wiki-follow'));
   assert.deepEqual(calls.slice(n), [['https://example.org/paper', false]]);
   assert.ok(messages().includes('Opened https://example.org/paper'), messages());
   answer = 'Cannot run xdg-open: No such file or directory';
-  await Ed.callInteractively(L.intern('org-open-at-point'));
+  await Ed.callInteractively(L.intern('wiki-follow'));
   answer = null;
   assert.ok(messages().includes('Cannot run xdg-open: No such file or directory'), messages());
 });

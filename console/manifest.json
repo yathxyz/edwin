@@ -21,8 +21,9 @@
   "src/stack.js",
   "src/ai.js",
   "src/evil-ex.js",
-  "src/org.js",
   "src/markdown.js",
+  "src/markdown-outline.js",
+  "src/notes.js",
   "src/inline-images.js",
   "src/dired.js",
   "src/brain.js",
@@ -58,7 +59,6 @@
  "scm": [
   "scm/emacs.scm",
   "scm/evil.scm",
-  "scm/org.scm",
   "scm/ai.scm",
   "scm/init.scm",
   "scm/notes-syntax.scm",

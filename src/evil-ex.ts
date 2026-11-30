@@ -153,6 +153,12 @@ function findMatch(t: EdText, re: RegExp, from: number, dir: number, wrap?: bool
   if (wrap && lastAll) return { s: lastAll.index, e: lastAll.index + lastAll[0].length, wrapped: true };
   return null;
 }
+function findBufferMatch(b: EdBuffer, re: RegExp, from: number, dir: number, wrap: boolean) {
+  const q = b.restriction;
+  if (!q) return findMatch(b.rope, re, from, dir, wrap);
+  const m = findMatch(b.rope.slice(q.s, q.e), re, Math.max(0, from - q.s), dir, wrap);
+  return m && { s: m.s + q.s, e: m.e + q.s, wrapped: m.wrapped };
+}
 /* First match at or after FROM, in windows of whole lines. */
 /* After a few windows without a match the rope is joined (once, cached): a long scan is then faster
    on one string than on copied pieces. */
@@ -195,7 +201,7 @@ function searchMotion(b: EdBuffer, pattern: string, dir: number, count: number) 
   const re = vimRegex(pattern);
   let pos = b.pt, wrapped = false;
   for (let i = 0; i < count; i++) {
-    const m = findMatch(b.rope, re, dir > 0 ? pos + 1 : pos, dir, truthy(L.get('evil-search-wrap')));
+    const m = findBufferMatch(b, re, dir > 0 ? pos + 1 : pos, dir, truthy(L.get('evil-search-wrap')));
     if (!m) signal('user-error', `E486: Pattern not found: ${pattern}`);
     if (m!.wrapped) wrapped = true;
     pos = m!.s;
@@ -213,7 +219,7 @@ async function readSearch(dir: number) {
         E.preview = null;
         if (!text) return;
         let re; try { re = vimRegex(text); } catch (e) { return; }
-        const m = findMatch(b.rope, re, dir > 0 ? origin + 1 : origin, dir, true);
+        const m = findBufferMatch(b, re, dir > 0 ? origin + 1 : origin, dir, true);
         E.preview = { re, match: m ? [m.s, m.e] : null, b };
       },
     });
@@ -284,7 +290,7 @@ function parseAddress(b: EdBuffer, s: string, i: number, curLine: number): { lin
   const c = s[i];
   if (/[0-9]/.test(c)) { let j = i; while (/[0-9]/.test(s[j])) j++; line = +s.slice(i, j); i = j; }
   else if (c === '.') { line = curLine; i++; }
-  else if (c === '$') { line = lastLine(t); i++; }
+  else if (c === '$') { line = lastAccessibleLine(b); i++; }
   else if (c === "'") {
     const mk = s[i + 1]; i += 2;
     const pos = b.marks[mk === "'" ? '`' : mk];
@@ -297,7 +303,7 @@ function parseAddress(b: EdBuffer, s: string, i: number, curLine: number): { lin
     if (!pat) pat = E.search.pattern || '';
     const re = vimRegex(pat);
     const from = c === '/' ? Math.min(t.length, eol(t, lineStartOf(t, curLine)) + 1) : lineStartOf(t, curLine);
-    const m = findMatch(t, re, from, c === '/' ? 1 : -1, true);
+    const m = findBufferMatch(b, re, from, c === '/' ? 1 : -1, true);
     if (!m) signal('user-error', `E486: Pattern not found: ${pat}`);
     line = lineNo(t, m!.s);
   } else if (c === '+' || c === '-') line = curLine;
@@ -313,7 +319,7 @@ function parseRange(b: EdBuffer, s: string): { lines: [number, number] | null; i
   const t = b.rope;
   let i = 0, curLine = lineNo(t, b.pt);
   while (s[i] === ' ' || s[i] === ':') i++;
-  if (s[i] === '%') return { lines: [1, lastLine(t)], i: i + 1 };
+  if (s[i] === '%') return { lines: [b.restriction ? lineNo(t, b.restriction.s) : 1, lastAccessibleLine(b)], i: i + 1 };
   const a = parseAddress(b, s, i, curLine);
   if (!a) return { lines: null, i };
   i = a.i;
@@ -325,22 +331,23 @@ function parseRange(b: EdBuffer, s: string): { lines: [number, number] | null; i
   }
   return { lines: [a.line, a.line], i };
 }
-function checkLines(t: EdText, lines: [number, number]): [number, number] {
+function lastAccessibleLine(b: EdBuffer) { return b.restriction ? lineNo(b.rope, b.restriction.e) : lastLine(b.rope); }
+function checkLines(b: EdBuffer, lines: [number, number]): [number, number] {
   let [l1, l2] = lines;
   if (l1 > l2) [l1, l2] = [l2, l1];
-  const last = lastLine(t);
-  if (l1 < 0 || l2 > last) signal('user-error', 'E16: Invalid range');
+  const last = lastAccessibleLine(b);
+  if (l1 < (b.restriction ? lineNo(b.rope, b.restriction.s) : 0) || l2 > last) signal('user-error', 'E16: Invalid range');
   return [Math.max(1, l1), Math.max(1, l2)];
 }
 async function exExecute(line: string) {
   const s = line.replace(/^[\s:]+/, '');
   if (!s) return;
   if (s[0] === '(') { await L.call('%eval-scheme-in-frame', [s]); return; }
-  const b = cur(), t = b.rope;
+  const b = cur();
   const r = parseRange(b, s);
   const command = s.slice(r.i).replace(/^\s+/, '');
   if (!command || command === '|') {
-    const lines = r.lines && checkLines(t, r.lines);
+    const lines = r.lines && checkLines(b, r.lines);
     if (!lines) return;
     EC.pushJump(b, b.pt);
     b.pt = firstNonBlank(b.rope, lineStartOf(b.rope, lines[1] === 0 ? 1 : lines[1]));
@@ -365,7 +372,7 @@ async function exExecute(line: string) {
       arg = number;
       lines = null;
     } else if (address === intern('none')) signal('user-error', 'E481: No range allowed');
-    else lines = checkLines(t, lines);
+    else lines = checkLines(b, lines);
   }
   if (!e) signal('user-error', `E492: Not an editor command: ${line}`);
   const saved = E.ex;
@@ -582,7 +589,7 @@ function substitutionFolds(b: EdBuffer, owners: EdFold[]) {
   return native.length ? native : null;
 }
 /* Put OUT, the :s result for SEG (the text from S to E), in the buffer: one replacement of the range,
-   one log entry, one undo step. Org unfolds what an edit overlaps, so with folds the lines are
+   one log entry, one undo step. Outline folding unfolds what an edit overlaps, so with folds the lines are
    compared first: a fold the replacement overlaps though no changed line does (a folded subtree with
    no match) is put back after it, moved by the changes before it. Its hidden text is the same. */
 function replaceSubstituted(b: EdBuffer, s: number, e: number, out: string, seg?: string) {

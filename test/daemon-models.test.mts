@@ -70,7 +70,7 @@ before(async () => {
   fs.writeFileSync(u.env.EDWIND_CONFIG_EXTRA, JSON.stringify({ ...FRAGMENT, refusePaths }));
   /* A symlink in the notes to a credential, and an init.scm that is one. */
   fs.mkdirSync(path.join(u.home, 'notes'));
-  fs.symlinkSync(path.join(u.creds, 'anthropic-api-key'), path.join(u.home, 'notes', 'leak.org'));
+  fs.symlinkSync(path.join(u.creds, 'anthropic-api-key'), path.join(u.home, 'notes', 'leak.md'));
   fs.mkdirSync(path.join(u.home, '.config/edwin'), { recursive: true });
   fs.symlinkSync(path.join(u.creds, 'anthropic-api-key'), path.join(u.home, '.config/edwin/init.scm'));
   d = daemon(u);
@@ -108,7 +108,7 @@ test('no form and no frame request gets a credential\'s bytes', async () => {
     `(require 'anthropic-api-key ${q})`,
     `(begin (set! load-path (cons ${dirq} load-path)) (require 'anthropic-api-key))`,
     `(begin (find-file ${q}) (buffer-string))`,
-    `(begin (find-file "leak.org") (buffer-string))`,
+    `(begin (find-file "leak.md") (buffer-string))`,
     `(credential "anthropic-api-key")`,
     `(credential "brain-read-token")`,
     `(gptel-backend-info)`,
@@ -120,7 +120,7 @@ test('no form and no frame request gets a credential\'s bytes', async () => {
   assert.match(out[7], /no credential named/, 'brain\'s token is no handle Scheme can name');
   assert.equal((await s.form('(credential-available? (credential "anthropic-api-key"))')).value, '#t');
   /* The symlink by its absolute path is refused as its target is; by its notes-relative id it escapes the notes. */
-  for (const [id, code] of [[key, 'refused_path'], [path.join(u.home, 'notes/leak.org'), 'refused_path'], ['leak.org', 'bad_id']]) {
+  for (const [id, code] of [[key, 'refused_path'], [path.join(u.home, 'notes/leak.md'), 'refused_path'], ['leak.md', 'bad_id']]) {
     const o = await f.open(id);
     assert.equal(o.error?.code, code, `${id}: ${JSON.stringify(o.error)}`); assert.equal(o.text, null);
     out.push(JSON.stringify(o), JSON.stringify(await f.call('visit-id', [id])));

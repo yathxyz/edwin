@@ -565,7 +565,7 @@ function each(w: EdWindow, s: SetOfCursors, invoke: () => SchemeValue, command: 
 }
 
 /* Commands with one target per buffer, window, or editor. Keep point-relative motions and edits
-   replayable (e.g. evil-window-top, org-cycle). A minibuffer read can also make a command run once. */
+   replayable (e.g. evil-window-top, markdown-cycle). A minibuffer read can also make a command run once. */
 const once = new Set([
   'undo', 'undo-only', 'undo-redo', 'redo', 'evil-undo', 'evil-redo', 'undo-tree-visualize', 'buffer-history',
   'execute-extended-command', 'command-palette', 'evil-ex', 'isearch-forward', 'isearch-backward',
@@ -593,8 +593,8 @@ const once = new Set([
   'load-theme', 'disable-theme', 'modus-themes-select', 'modus-themes-toggle', 'reset-config',
   'evil-mode', 'read-only-mode', 'completion-at-point',
   'fundamental-mode', 'scheme-mode', 'scheme-interaction-mode', 'special-mode', 'text-mode',
-  'org-mode', 'markdown-mode', 'brain-mode',
-  'org-global-cycle', 'org-overview', 'org-content', 'org-show-all', 'evil-close-folds', 'evil-open-folds',
+  'markdown-mode', 'brain-mode',
+  'markdown-global-cycle', 'markdown-overview', 'markdown-content', 'markdown-show-all', 'evil-close-folds', 'evil-open-folds',
   'eval-buffer', 'eval-expression', 'eval-in-frame', 'evil-source',
   'eval-last-sexp', 'eval-print-last-sexp', 'eval-defun', 'eval-region', 'scheme-step-form',
   'scheme-send-form', 'scheme-debug-last-error', 'scheme-help-at-point', 'scheme-find-definition-at-point',

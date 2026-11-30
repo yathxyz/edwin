@@ -1,22 +1,14 @@
-// Legacy files stay authoritative for their old commands; import only conversation text as local provenance.
+// Import only the finished conversation from a saved pi log.
 import fs from 'node:fs';
 import path from 'node:path';
 import { SESSION_DIR } from './agent.mts';
 import { readText } from './files.mts';
-import type { EdBuffer, Server } from './main.mts';
+import type { Server } from './main.mts';
 import { canonicalFilePath } from './paths.mts';
 
 const MAX_IMPORT = 4 * 1024 * 1024;
 
 export type LegacyChat = { label: string; messages: { role: 'user' | 'assistant'; content: string }[] };
-
-export function readOrgChat(server: Server, buffer: EdBuffer, knownLabels: string[]): LegacyChat {
-  if (!buffer.file || !/\.org$/i.test(buffer.file)) throw new Error('Visit a saved Org chat before importing it');
-  if (buffer.rope.length > MAX_IMPORT) throw new Error('Org chat exceeds the import size limit');
-  const text: string = buffer.rope.toString();
-  const label = /^#\+title:[ \t]*([^\n]+)/im.exec(text.slice(0, 4096))?.[1].trim() || buffer.name;
-  return { label, messages: server.Ed.parseGptelOrgChat(text, knownLabels) };
-}
 
 function textContent(content: unknown): string {
   if (typeof content === 'string') return content;

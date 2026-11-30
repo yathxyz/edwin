@@ -105,10 +105,10 @@ function tangleTarget(source: string, named: string) {
   if (b) Ed.checkRO(b);
   return { target, b };
 }
-blocking('%babel-tangle', 'text syntax base directory note', 'Confirm and write the tangled files on the desktop. Return the written paths.', function* ([text, syntax, base, _dir, note]) {
+blocking('%babel-tangle', 'text base directory note', 'Confirm and write the tangled files on the desktop. Return the written paths.', function* ([text, base, _dir, note]) {
   const b = localBuffer(), source = localPath(S.str(note));
   noReplay();
-  const plan = EdBabelCore.babelTanglePlan({ text: S.str(text), syntax: EdBabelCore.syntaxArg(S, syntax, '%babel-tangle'), base: S.str(base) });
+  const plan = EdBabelCore.babelTanglePlan({ text: S.str(text), base: S.str(base) });
   if ('error' in plan) return signal('user-error', `babel-tangle: ${plan.error}`);
   if (!plan.files.length) return signal('user-error', 'No block of this note has tangle=');
   const targets = plan.files.map(([name]) => files.truename(tangleTarget(source, name).target));

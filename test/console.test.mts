@@ -21,6 +21,7 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 /* The provider: the Messages API, answering every request "Hello" and counting them. */
 let requests = 0;
 let lastRequest: { path: string; model: string } | undefined;
+let lastModelMessages: unknown;
 const stalled = Promise.withResolvers<void>(), streamClosed = Promise.withResolvers<void>();
 const chatStalled = Promise.withResolvers<void>(), chatStreamClosed = Promise.withResolvers<void>();
 let openAIProviderCalls = 0;
@@ -34,6 +35,7 @@ const provider = http.createServer((req, res) => {
     requests++;
     const input = JSON.parse(body), model: string = input.model;
     lastRequest = { path: req.url!, model };
+    lastModelMessages = input.messages;
     if (req.url === '/ai-fixture-context') contextInput = input;
     if (req.url === '/ai-fixture-chat') chatInputs.push(input);
     if (req.url === '/ai-fixture-redirect') { res.writeHead(307, { location: '/ai-fixture-context' }); res.end(); return; }
@@ -107,13 +109,16 @@ test('the page boots with the files it fetches: no load error, and the AI comman
 });
 
 test('C-c RET in a markdown note sends the chat to a pi agent in edwind, and C-c C-u lists unlinked mentions', async () => {
-  const b = await visit(note('pi/t.md', '## You\n\nhello\n'));
-  assert.equal(bound('C-c RET', b), 'pi-send'); assert.equal(bound('C-c C-m', b), 'pi-send', 'C-c C-m is C-c RET');
-  assert.equal(bound('C-c C-k', b), 'pi-abort'); assert.equal(bound('C-c C-u', b), 'markdown-unlinked-mentions');
+  const b = await visit(note('pi/t.md', '## You\n\nhello\n\n```md\n## You\ninside the example\n```\n'));
+  assert.equal(bound('C-c RET', b), 'markdown-chat-send');
+  assert.equal(bound('C-c C-m', b), 'markdown-chat-send', 'C-c C-m is C-c RET');
+  assert.equal(bound('C-c C-k', b), 'markdown-chat-abort');
+  assert.equal(bound('C-c C-u', b), 'markdown-unlinked-mentions');
   const before = requests;
   await keys('C-c RET');
   await until(() => /## pi\n\nHello[\s\S]*## You\n\n$/.test(b.text), 'the answer in the chat');
   assert.equal(requests, before + 1);
+  assert.match(JSON.stringify(lastModelMessages), /hello.*inside the example/);
 });
 
 test('M-x pi visits the chat note of the default session', async () => {
@@ -124,7 +129,7 @@ test('M-x pi visits the chat note of the default session', async () => {
   await until(() => b.text === '## You\n\n' && b.pt >= 7, `the first heading, with point under it; the note is ${JSON.stringify(b.text)} and point ${b.pt}`);
 });
 
-test('SPC g j, C-c i and Org\'s C-c RET run gptel-send in edwind: the answer streams in after the text', async () => {
+test('SPC g j, C-c i and the Markdown chat key run gptel-send in edwind', async () => {
   const md = await visit(note('plain.md', 'Say hello.\n'));
   let before = requests;
   await keys('SPC g j');
@@ -138,13 +143,31 @@ test('SPC g j, C-c i and Org\'s C-c RET run gptel-send in edwind: the answer str
   assert.equal(requests, before + 1);
   await keys('ESC');
 
-  const org = await visit(note('o.org', '* Ask\nSay hello.\n'));
-  assert.equal(bound('C-c RET', org), 'gptel-send'); assert.equal(bound('C-c C-k', org), 'gptel-abort');
+  const chat = await visit(note('roam/chats/key.md', '# Key fixture\n\n## You\n\nEarlier prompt.\n\n## Assistant — earlier\n\nEarlier answer.\n\n## You\n\nSay hello.\n'));
+  assert.equal(chat.mode, 'markdown-mode');
+  assert.equal(bound('C-c RET', chat), 'markdown-chat-send');
+  assert.equal(bound('C-c C-k', chat), 'markdown-chat-abort');
   before = requests;
   await keys('C-c RET');
-  await until(() => org.text.includes('Hello'), 'the answer after C-c RET in Org');
+  await until(() => /## Assistant — anthropic\n\nHello\n\n## You\n\n$/.test(chat.text), 'the answer and next Markdown draft');
+  assert.match(JSON.stringify(lastModelMessages), /Say hello/);
+  assert.doesNotMatch(JSON.stringify(lastModelMessages), /Earlier prompt|Earlier answer/);
   assert.equal(requests, before + 1);
   assert.doesNotMatch(messages(), /published artifact|server-only/);
+});
+
+test('attached gptel saves and lists its Markdown chat notes', async () => {
+  const b = await L.call('gptel-chat', ['Saved console chat']);
+  assert.equal(b.mode, 'markdown-mode');
+  assert.match(b.id, /^roam\/chats\/\d+-saved_console_chat\.md$/);
+  assert.match(b.text, /^# Saved console chat\n[\s\S]*gptel-preset:: assistant\n[\s\S]*## You\n\n$/);
+  const filename = path.join(dir.dirs.notes, b.id);
+  assert.equal(b.file, filename);
+  await until(() => fs.existsSync(filename) && fs.readFileSync(filename, 'utf8') === b.text, 'the Markdown draft on disk');
+  const listed = await sync.call({ cmd: 'gptel-note-files', args: [] });
+  assert.equal(listed.error, undefined);
+  assert.ok(listed.value.some(([file, title]: string[]) => file === b.id && title === 'Saved console chat'));
+  await keys('ESC');
 });
 
 test('edwind imports config into the Scheme registry and sends the registered replacement from an attached frame', { timeout: 8000 }, async () => {
@@ -162,7 +185,7 @@ test('edwind imports config into the Scheme registry and sends the registered re
     assert.equal(replaced.value, '("anthropic")');
     assert.equal(requests, before);
 
-    const b = await visit(note('registered.org', '* Ask\nUse the registered backend.\n'));
+    const b = await visit(note('roam/chats/registered.md', '# Ask\n\n## You\n\nUse the registered backend.\n'));
     const drawn = Promise.withResolvers<void>();
     const frame = Ed.makeFrame(null, { buffer: b, backend: {
       size: () => ({ cols: 80, rows: 24 }),
@@ -177,7 +200,7 @@ test('edwind imports config into the Scheme registry and sends the registered re
       await drawn.promise;
       assert.equal(requests, before + 1);
       assert.deepEqual(lastRequest, { path: '/replacement', model: 'fixture' });
-      assert.match(b.text, /Use the registered backend\.\n+Hello/);
+      assert.match(b.text, /Use the registered backend\.\n+## Assistant — anthropic\n\nHello/);
     } finally { Ed.deleteFrame(frame); }
     const legacy = await c.form(`(assq-ref (ai-backend-info
       (gptel-make-openai "legacy" :host "${origin}/proxy" :endpoint "/old" :models '("m")))
@@ -534,6 +557,14 @@ test('plain chat sends the session log, renders finalized turns and reopens read
     assert.equal((await c.edit(id, rendered.ver!, [[0, '', 'injected']])).code, 'read_only');
     assert.match(JSON.stringify(chatInputs.at(-1)), /first prompt.*Hello.*second prompt/);
     assert.doesNotMatch(JSON.stringify(chatInputs.at(-1)), /Assistant:|You:|pending/);
+    const exported = await c.call('ai-chat-export-markdown', [id]);
+    assert.equal(exported.error, undefined, JSON.stringify(exported.error));
+    assert.equal(exported.value, '# AI chat — Console chat\n\n## You\n\nfirst prompt\n\n## Assistant\n\nHello\n\n## You\n\nsecond prompt\n\n## Assistant\n\nHello\n');
+    await visit(id);
+    await Ed.runCommand(L.intern('ai-chat-export')); await Ed.whenIdle();
+    assert.equal(E.current.mode, 'markdown-mode');
+    assert.equal(E.current.text, exported.value);
+    assert.equal(!!E.current.readOnly, false);
   } finally { await c.form('(set! gptel-backend "anthropic")'); c.close(); }
 });
 
@@ -559,19 +590,10 @@ test('closing a chat cancels its active and queued turns without logging partial
   } finally { c.close(); }
 });
 
-test('Org chats and edwind pi logs import as local text without altering the originals', async () => {
+test('edwind pi logs import as local text without altering the original', async () => {
   const c = new EditClient(dir.cfg.socket, { kind: 'frame' });
   await c.connect(); await c.hello();
   try {
-    const org = '#+title: Archived\n* Prompt\n** Claude\nAnswer.\n#+begin_src text\n,* Not a prompt\n#+end_src\n* Unsent draft\n';
-    const orgName = note('archive.org', org);
-    await c.open(orgName);
-    const orgImport = await c.call('ai-chat-import-org-view', [orgName, '']);
-    assert.equal(orgImport.error, undefined, JSON.stringify(orgImport.error));
-    const view = (await c.open(orgImport.value)).text!;
-    assert.match(view, /You:\nPrompt\n\nAssistant:\nAnswer\.[\s\S]*\* Not a prompt[\s\S]*You:\nUnsent draft/);
-    assert.equal(fs.readFileSync(path.join(dir.dirs.notes, orgName), 'utf8'), org);
-
     const piDir = path.join(dir.dirs.state, 'pi');
     const filename = path.join(piDir, 'archive.json');
     fs.mkdirSync(piDir, { recursive: true });

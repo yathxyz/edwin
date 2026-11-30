@@ -15,8 +15,8 @@ const num = (x: SchemeValue): number => {
 };
 const str = (x: SchemeValue): string => { if (typeof x !== 'string') signal('wrong-type-argument', 'expected a string, got', x); return x as string; };
 const optNum = (x: SchemeValue, d: number) => L.absent(x) ? d : num(x);
-const clampPos = (b: EdBuffer, p: number) => Math.max(0, Math.min(b.rope.length, p));
-function pos(b: EdBuffer, x: SchemeValue) { const p = num(x) - 1; if (p < 0 || p > b.rope.length) signal('args-out-of-range', x); return p; }
+const clampPos = Ed.clampPoint;
+function pos(b: EdBuffer, x: SchemeValue) { const p = num(x) - 1; if (p !== clampPos(b, p)) signal('args-out-of-range', x); return p; }
 function region(b: EdBuffer, s: SchemeValue, e: SchemeValue) { let a = pos(b, s), z = pos(b, e); return a <= z ? [a, z] : [z, a]; }
 
 /* D: plain function.  CMD: interactive command (spec is a string, a JS async function, or '' for none). */
@@ -61,16 +61,17 @@ D('alias!', 'new old', 'Make NEW name the same procedure as OLD.', ([a, b]) => {
 
 /* ---------- position and motion ---------- */
 D('point', '', 'Current position of point (1-based).', () => cur().pt + 1);
-D('point-min', '', 'Minimum position in the buffer, always 1.', () => 1);
-D('point-max', '', 'Maximum position in the buffer.', () => cur().rope.length + 1);
-D('buffer-size', '&optional BUFFER', 'Number of characters in BUFFER.', ([b]) => Ed.toBuffer(b).rope.length);
+D('point-min', '', 'Minimum accessible position in the buffer.', () => (cur().restriction?.s ?? 0) + 1);
+D('point-max', '', 'Maximum accessible position in the buffer.', () => (cur().restriction?.e ?? cur().rope.length) + 1);
+CMD('widen', '', '', 'Make the entire buffer accessible again.', () => { Ed.restrictBuffer(cur()); return false; });
+D('buffer-size', '&optional BUFFER', 'Number of accessible characters in BUFFER.', ([bb]) => { const b = Ed.toBuffer(bb); return b.restriction ? b.restriction.e - b.restriction.s : b.rope.length; });
 D('goto-char', 'POSITION', 'Set point to POSITION, clamped to the buffer.', ([p]) => { const b = cur(); b.pt = clampPos(b, num(p) - 1); return p; });
-D('char-after', '&optional POS', 'Character at POS (default point), or nil at the end.', ([p]) => { const b = cur(); const k = L.absent(p) ? b.pt : num(p) - 1; return k >= 0 && k < b.rope.length ? L.mkchar(b.rope.codePointAt(k)!) : false; });
-D('char-before', '&optional POS', 'Character before POS (default point), or nil at the start.', ([p]) => { const b = cur(); const k = (L.absent(p) ? b.pt : num(p) - 1) - 1; return k >= 0 && k < b.rope.length ? L.mkchar(b.rope.codePointAt(k)!) : false; });
-D('following-char', '', 'Character after point, or #f.', () => { const b = cur(); return b.pt < b.rope.length ? L.mkchar(b.rope.codePointAt(b.pt)!) : false; });
-D('preceding-char', '', 'Character before point, or #f.', () => { const b = cur(); return b.pt > 0 ? L.mkchar(b.rope.codePointAt(b.pt - 1)!) : false; });
-D('bobp', '', 'Non-nil at the beginning of the buffer.', () => bool(cur().pt === 0));
-D('eobp', '', 'Non-nil at the end of the buffer.', () => bool(cur().pt === cur().rope.length));
+D('char-after', '&optional POS', 'Character at POS (default point), or nil at the end.', ([p]) => { const b = cur(); const k = L.absent(p) ? b.pt : num(p) - 1; return k >= (b.restriction?.s ?? 0) && k < (b.restriction?.e ?? b.rope.length) ? L.mkchar(b.rope.codePointAt(k)!) : false; });
+D('char-before', '&optional POS', 'Character before POS (default point), or nil at the start.', ([p]) => { const b = cur(); const k = (L.absent(p) ? b.pt : num(p) - 1) - 1; return k >= (b.restriction?.s ?? 0) && k < (b.restriction?.e ?? b.rope.length) ? L.mkchar(b.rope.codePointAt(k)!) : false; });
+D('following-char', '', 'Character after point, or #f.', () => { const b = cur(); return b.pt < (b.restriction?.e ?? b.rope.length) ? L.mkchar(b.rope.codePointAt(b.pt)!) : false; });
+D('preceding-char', '', 'Character before point, or #f.', () => { const b = cur(); return b.pt > (b.restriction?.s ?? 0) ? L.mkchar(b.rope.codePointAt(b.pt - 1)!) : false; });
+D('bobp', '', 'Non-nil at the beginning of the buffer.', () => bool(cur().pt === (cur().restriction?.s ?? 0)));
+D('eobp', '', 'Non-nil at the end of the buffer.', () => bool(cur().pt === (cur().restriction?.e ?? cur().rope.length)));
 D('bolp', '', 'Non-nil at the beginning of a line.', () => { const b = cur(); return bool(b.pt === 0 || b.rope.at(b.pt - 1) === '\n'); });
 D('eolp', '', 'Non-nil at the end of a line.', () => { const b = cur(); return bool(b.pt === b.rope.length || b.rope.at(b.pt) === '\n'); });
 D('line-beginning-position', '&optional N', 'Position of the start of the line (N-1 lines away).', ([n]) => { const b = cur(), save = b.pt; forwardLine(b, optNum(n, 1) - 1); const r = Ed.bol(b.rope, b.pt) + 1; b.pt = save; return r; });
@@ -90,12 +91,12 @@ function forwardLine(b: EdBuffer, n: number) {
   const t = b.rope; let p = b.pt, short = 0;
   if (n > 0) { for (let k = 0; k < n; k++) { const e = t.indexOf('\n', p); if (e < 0) { p = t.length; short = n - k; break; } p = e + 1; } }
   else { p = Ed.bol(t, p); for (let k = 0; k < -n; k++) { if (p === 0) { short = -n - k; break; } p = Ed.bol(t, p - 1); } }
-  b.pt = p; return n > 0 && short && p === t.length && t.at(t.length - 1) !== '\n' ? short : (n > 0 ? short : -short);
+  b.pt = clampPos(b, p); return n > 0 && short && p === t.length && t.at(t.length - 1) !== '\n' ? short : (n > 0 ? short : -short);
 }
 CMD('forward-char', '^p', '&optional N', 'Move point N characters forward.', ([n]) => {
   const b = cur(), p = b.pt + optNum(n, 1);
-  if (p > b.rope.length) { b.pt = b.rope.length; signal('end-of-buffer'); }
-  if (p < 0) { b.pt = 0; signal('beginning-of-buffer'); }
+  if (p > (b.restriction?.e ?? b.rope.length)) { b.pt = (b.restriction?.e ?? b.rope.length); signal('end-of-buffer'); }
+  if (p < (b.restriction?.s ?? 0)) { b.pt = (b.restriction?.s ?? 0); signal('beginning-of-buffer'); }
   b.pt = p; return false;
 });
 CMD('backward-char', '^p', '&optional N', 'Move point N characters backward.', ([n]) => L.call('forward-char', [-optNum(n, 1)]));
@@ -143,8 +144,8 @@ CMD('delete-char', '*p', 'N', 'Delete the N characters after point (before point
 });
 D('buffer-substring', 'START END', 'Text between START and END.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); return b.rope.slice(a, z); });
 alias('buffer-substring-no-properties', 'buffer-substring');
-D('buffer-string', '', 'The whole text of the current buffer.', () => cur().text);
-D('erase-buffer', '', 'Delete the entire contents of the current buffer.', () => { const b = cur(); Ed.deleteText(b, 0, b.rope.length); return false; });
+D('buffer-string', '', 'The accessible text of the current buffer.', () => { const b = cur(), q = b.restriction; return q ? b.rope.slice(q.s, q.e) : b.text; });
+D('erase-buffer', '', 'Delete the entire contents of the current buffer.', () => { const b = cur(); Ed.deleteText(b, b.restriction?.s ?? 0, b.restriction?.e ?? b.rope.length); return false; });
 CMD('self-insert-command', '*p', 'N', 'Insert the character you typed, N times.', ([n]) => {
   const c = L.chr(L.get('last-command-event'));
   if (c === null || c === undefined) return false;
@@ -158,7 +159,7 @@ function skipChars(set: SchemeValue, lim: SchemeValue, dir: number) {
   if (body[0] === '^') { neg = true; body = body.slice(1); }
   const re = new RegExp('[' + body.replace(/[\]\\[]/g, '\\$&') + ']', 'u');
   const ok = (c: string | undefined) => c !== undefined && re.test(c) !== neg;
-  const stop = L.absent(lim) ? (dir > 0 ? b.rope.length : 0) : clampPos(b, num(lim) - 1);
+  const stop = L.absent(lim) ? (dir > 0 ? b.restriction?.e ?? b.rope.length : b.restriction?.s ?? 0) : clampPos(b, num(lim) - 1);
   const start = b.pt;
   if (dir > 0) while (b.pt < stop && ok(b.rope.at(b.pt))) b.pt++;
   else while (b.pt > stop && ok(b.rope.at(b.pt - 1))) b.pt--;
@@ -242,7 +243,7 @@ function searchStr(s: SchemeValue, bound: SchemeValue, noerr: SchemeValue, count
   const fold = truthy(L.get('case-fold-search')) && needle === needle.toLowerCase();
   /* Keep whole-string lowercasing: Unicode can expand, affecting the existing match offsets. */
   const folded = fold ? b.text.toLowerCase() : null;
-  const lim = L.absent(bound) ? null : clampPos(b, num(bound) - 1);
+  const lim = L.absent(bound) ? (b.restriction ? dir > 0 ? b.restriction.e : b.restriction.s : null) : clampPos(b, num(bound) - 1);
   let p = b.pt, n = optNum(count, 1); if (n < 0) { dir = -dir; n = -n; }
   for (let k = 0; k < n; k++) {
     const start = dir > 0 ? p : p - needle.length;
@@ -257,7 +258,7 @@ function searchStr(s: SchemeValue, bound: SchemeValue, noerr: SchemeValue, count
 }
 function failSearch(b: EdBuffer, noerr: SchemeValue, lim: number | null, dir: number, what: SchemeValue) {
   if (!truthy(noerr)) signal('search-failed', what);
-  if (noerr !== T) b.pt = lim !== null ? lim : (dir > 0 ? b.rope.length : 0);
+  if (noerr !== T) b.pt = lim !== null ? lim : (dir > 0 ? b.restriction?.e ?? b.rope.length : b.restriction?.s ?? 0);
   return false;
 }
 function reSearch(re: SchemeValue, bound: SchemeValue, noerr: SchemeValue, count: SchemeValue, dir: number) {
@@ -265,7 +266,7 @@ function reSearch(re: SchemeValue, bound: SchemeValue, noerr: SchemeValue, count
   const src = emacsRe(str(re))!.source;
   const fold = truthy(L.get('case-fold-search')) && re === (re as string).toLowerCase();
   const rx = new RegExp(src, 'gmud' + (fold ? 'i' : ''));
-  const lim = L.absent(bound) ? null : clampPos(b, num(bound) - 1);
+  const lim = L.absent(bound) ? (b.restriction ? dir > 0 ? b.restriction.e : b.restriction.s : null) : clampPos(b, num(bound) - 1);
   let n = optNum(count, 1), p = b.pt;
   for (let k = 0; k < n; k++) {
     let m: RegExpExecArray | null = null;
@@ -449,7 +450,7 @@ CMD('quit-window', '', '', 'Stop showing this buffer: close its window if it was
   const prev = w.prev.find(x => E.buffers.includes(x) && x !== w.buffer) || Ed.otherBuffer();
   Ed.setWindowBuffer(prev); return false;
 });
-for (const mode of ['fundamental-mode', 'scheme-mode', 'scheme-interaction-mode', 'special-mode', 'text-mode', 'org-mode'])
+for (const mode of ['fundamental-mode', 'scheme-mode', 'scheme-interaction-mode', 'special-mode', 'text-mode'])
   CMD(mode, '', '', `Switch the current buffer to ${Ed.MODE_NAMES[mode]} mode.`, () => Ed.switchMajorMode(cur(), mode));
 D('%save-excursion', 'thunk', 'Call THUNK, then restore the current buffer and point.', ([f]) => {
   const b = cur(), p = b.pt, w = E.current;
@@ -1149,7 +1150,7 @@ function writeTo(b: EdBuffer, given: string) {
   const name = ssh ? given : fileOf(given);
   if (!ssh && name === b.file && superseded(b)) askSupersession(b);
   if (b.modified && b.fileCodingVersion !== b.ver && truthy(L.get('require-final-newline')) && b.rope.length && b.rope.charCodeAt(b.rope.length - 1) !== 10) {
-    const pt = b.pt; b.pt = b.rope.length; Ed.insertText(b, '\n'); b.pt = Math.min(pt, b.rope.length);
+    Ed.editText(b, b.rope.length, 0, '\n');
   }
   if (ssh) return ssh.save(b, name).then(saved => {
     if (b.file === name) b.disk = undefined;
@@ -1194,6 +1195,20 @@ CMD('write-file', async () => [await readFileName('Write file: ')], 'FILENAME', 
   const r = writeTo(b, name);
   return r instanceof Promise ? r.then(() => E.buffers.includes(b) && b.file === name ? finish() : false) : finish();
 });
+// The save and write-file commands may finish in another buffer after a shared or remote save.
+for (const name of ['save-buffer', 'write-file']) {
+  const original = L.toFn(intern(name));
+  const command: SchemeProcedure = L.CMD(name, original.interactive as string, original.params as string, original.doc as string, (args: SchemeValue[]) => {
+    const b = cur(), result = original(args);
+    const after = () => {
+      const previous = E.current; E.current = b;
+      try { L.runHook('after-save-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = previous; }
+    };
+    if (result instanceof Promise) return result.then(value => { after(); return value; });
+    after(); return result;
+  });
+  if (original.props) command.props = new Map(original.props);
+}
 
 /* The lines a save would change in the visited file (Rope.changedLines of the file's text and the buffer's),
    which ws-butler trims (scm/prog.scm). Read from the store, so the file as it is now, not as it was visited. */
@@ -1381,9 +1396,6 @@ function imenuItems(b: EdBuffer) {
     const heads = Ed.lispDefiners[dialect].map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
     const re = new RegExp(`^\\((${heads})\\s+(?:'|\\^[^\\s()[\\]{}"]+\\s+)*\\(?([^\\s()[\\]{}"']+)`, 'gm'); let m: RegExpExecArray | null;
     while ((m = re.exec(t))) out.push({ name: m[2], kind: m[1], pos: m.index });
-  } else if (b.mode === 'org-mode') {
-    const re = /^(\*+)\s+(.*)$/gm; let m: RegExpExecArray | null;
-    while ((m = re.exec(t))) out.push({ name: '  '.repeat(m[1].length - 1) + m[2], kind: 'heading', pos: m.index });
   } else {
     const re = /^(\S.{0,60})$/gm; let m: RegExpExecArray | null;
     while ((m = re.exec(t))) if (/^[A-Z#*]/.test(m[1]) && m.index > 0 && t[m.index - 1] === '\n' && (m.index < 2 || t[m.index - 2] === '\n')) out.push({ name: m[1], kind: 'paragraph', pos: m.index });
@@ -1934,11 +1946,11 @@ CMD('describe-browser-keys', '', '', 'List the keys the browser keeps for itself
   return false;
 });
 
-/* ---------- configuration files: emacs.scm, evil.scm, org.scm, ai.scm and init.scm ---------- */
-/* A lazy config (org.scm) is evaluated at boot without a buffer; :e org.scm then shows the shipped text.
+/* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
+/* A lazy config (markdown.scm) is evaluated at boot without a buffer; :e markdown.scm then shows the shipped text.
    The host reads the shipped files (R4.1): the page's Scheme blocks in a browser, scm/ under Node. */
 /* markdown.scm is loaded when the host has it (package E of E3); the standalone page may not carry it. */
-const CONFIG = [['emacs.scm'], ['evil.scm'], ['org.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['evil.scm'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
 const shipped = (name: string) => host.config(name);
 /* In served mode (Ed.bootServed) every shipped file is evaluated lazily: the sources are edwind's files, not
    buffers of this runtime, so the buffer list and the completion word set hold only what the page opened. */
@@ -1952,7 +1964,7 @@ function loadConfig(name: string, lazy?: string | boolean) {
   if (orig === null) return null;
   const text = saved ?? orig;
   if (!lazy) { const b = Ed.getBufferCreate(name); b.text = text; b.file = host.files ? null : name; b.modified = false; b.pt = 0; }
-  L.call('provide', [intern(name.replace(/\.scm$/, ''))]);   // (require 'org) does not load the shipped file again
+  L.call('provide', [intern(name.replace(/\.scm$/, ''))]);   // Mark as loaded before evaluating the shipped file
   try { evalText(text, `edwin:scm/${name}`); return null; }
   catch (e) {
     const why = Ed.errorText(e);
@@ -2017,7 +2029,7 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
   if (opts.host && opts.host !== host) throw new Error('Ed.boot: a different host from the one Edwin loaded with');
   if (opts.frame && !E.frames.includes(opts.frame)) signal('wrong-type-argument', 'not a live frame', opts.frame);
   booted = true; E.booted = true; servedBoot = !!opts.served;
-  for (const n of ['global-map', 'minibuffer-local-map', 'scheme-mode-map', 'scheme-interaction-mode-map', 'special-mode-map', 'fundamental-mode-map', 'org-mode-map', 'text-mode-map'])
+  for (const n of ['global-map', 'minibuffer-local-map', 'scheme-mode-map', 'scheme-interaction-mode-map', 'special-mode-map', 'fundamental-mode-map', 'text-mode-map'])
     L.set(n, new Ed.Keymap(n));
   (L.get('scheme-interaction-mode-map') as EdKeymap).parent = L.get('scheme-mode-map') as EdKeymap;
   if (Ed.hooks.setup) Ed.hooks.setup();

@@ -1,6 +1,6 @@
-// Babel, the block engine of notes (hypernotes H1, docs/HYPERNOTES.md; spec R10.8, R14.15, the R4.15
+// Babel, the block engine of Markdown notes (spec R10.8, R14.15, the R4.15
 // amendment): the reader and writer of server/babel.mts as functions, then scm/babel.scm against a real
-// edwind and the fake hub, for markdown and Org notes.
+// edwind and the fake hub.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -9,7 +9,7 @@ import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts'
 import type { TestDir, EdwindChild, Msg } from './edit-client.mts';
 import { FakeHub } from './fake-hub.mts';
 import { loadConfig, makeLog, Server } from '../server/main.mts';
-import { parse, resultText, expand, tangleFiles, delimited, orgTable, markdownAttrs, orgArgs } from '../server/babel.mts';
+import { parse, resultText, expand, tangleFiles, delimited, markdownAttrs } from '../server/babel.mts';
 
 const fence = '```';
 
@@ -23,13 +23,14 @@ test('markdown: fences with attributes, data kinds, results by of= and by place,
     `${fence}result`, 'hi', fence, '',
     `${fence}json {#cfg}`, '{"a": [1, 2]}', fence,
     `${fence}{.scheme #cls in=cfg,n=3}`, '(car x)', fence,
-    `  ${fence}scheme {#ind}`, '  (indented)', '  ```',
+    `  ${fence}scheme {#ind env=local}`, '  (indented)', '  ```',
     `${fence}result {of=ind error}`, 'car: expected pair', fence,
     `${fence}scheme {#open}`, 'unclosed',
   ].join('\n');
-  const p = parse(text, 'markdown');
+  const p = parse(text);
   assert.deepEqual(p.blocks.map(b => [b.kind, b.lang, b.id]), [['src', 'scheme', 'files'], ['src', 'sh', null], ['data', 'json', 'cfg'], ['src', 'scheme', 'cls'], ['src', 'scheme', 'ind'], ['src', 'scheme', 'open']]);
   const [files, sh, , cls, ind, open] = p.blocks;
+  assert.equal(p.environment, 'demo');
   assert.equal(files.attrs.env, 'demo', 'front matter env: is a default of every block');
   assert.equal(files.attrs.results, 'output'); assert.equal(files.attrs.noweb, true);
   assert.equal(files.body, '(define x 1)');
@@ -37,68 +38,45 @@ test('markdown: fences with attributes, data kinds, results by of= and by place,
   assert.equal(sh.result!.text, 'hi', 'a result without of= belongs to the block right above it');
   assert.deepEqual(cls.vars, [['cfg', 'cfg'], ['n', '3']], 'in=a,b=c');
   assert.equal(ind.body, '(indented)', 'the opening fence\'s indentation comes off the body');
+  assert.equal(ind.attrs.env, 'local', 'a block can override the document environment');
   assert.equal(ind.result!.error, true);
   assert.equal(open.body, 'unclosed'); assert.equal(open.end, text.length, 'an unclosed fence runs to the end');
   assert.equal(text.slice(files.begin, files.end), `${fence}scheme {#files results=output noweb}\n(define x 1)\n${fence}\n`);
   assert.equal(files.line, 6);
   assert.deepEqual(markdownAttrs('#a k="x y" flag in=p'), { id: 'a', classes: [], attrs: { k: 'x y', flag: true }, vars: [['p', 'p']] });
   /* A result after a paragraph is nobody's; a result for an unknown id is nobody's. */
-  const q = parse(`${fence}scheme\n1\n${fence}\ntext\n${fence}result\n1\n${fence}\n${fence}result {of=zz}\n2\n${fence}\n`, 'markdown');
+  const q = parse(`${fence}scheme\n1\n${fence}\ntext\n${fence}result\n1\n${fence}\n${fence}result {of=zz}\n2\n${fence}\n`);
   assert.equal(q.blocks[0].result, null); assert.equal(q.results.length, 2);
 });
 
-test('Org: #+name, header arguments, #+PROPERTY defaults, escaped lines, named tables, every #+RESULTS form', () => {
+test('fence-shaped text inside another fence is not a source block', () => {
   const text = [
-    '#+PROPERTY: header-args :session shared', '#+property: header-args:sh :dir /tmp', '#+property: header-args:scheme :var w=4',
-    '* Heading',
-    '#+name: sum', '#+begin_src scheme :var x=data y=3 :results value', '  (+ (length x) y)', '  ,* not a heading', '#+end_src', '',
-    '#+RESULTS: sum', ': 5', '',
-    '#+name: data', '| a | b |', '|---+---|', '| 1 | x |', '',
-    '#+begin_src sh :var z="q r"', 'echo $z', '#+END_SRC', '',
-    '#+RESULTS:', '#+begin_example', 'q r', ',* line', '#+end_example', '',
-    '#+begin_src scheme', '(car 1)', '#+end_src', '',
-    '#+RESULTS:', '#+begin_error', 'car: expected pair', '#+end_error',
-    '#+begin_src scheme :results table', "'((1 2))", '#+end_src', '#+RESULTS:', '| 1 | 2 |',
-    '#+begin_src scheme', '(if #f #f)', '#+end_src', '', '#+RESULTS:', 'Text.',
-    '#+begin_quote', '#+begin_src scheme', 'inside a quote', '#+end_src', '#+end_quote',
+    '````', `${fence}scheme name=example`, 'inside a code sample', fence, '````', '',
+    `${fence}scheme name=first results=output`, '(display "")', fence, '',
+    `${fence}result of=first`, fence, '',
+    `${fence}scheme name=second in=x=first`, 'x', fence,
   ].join('\n');
-  const p = parse(text, 'org');
-  assert.deepEqual(p.blocks.map(b => [b.kind, b.lang, b.id]), [['src', 'scheme', 'sum'], ['table', 'table', 'data'], ['src', 'sh', null], ['src', 'scheme', null], ['src', 'scheme', null], ['src', 'scheme', null]], 'a block inside another block is not read');
-  const [sum, data, sh, bad, table, empty] = p.blocks;
-  assert.equal(text.slice(sum.begin, sum.begin + 10), '#+name: su', 'the #+name: line belongs to the block');
-  assert.deepEqual(sum.vars, [['w', '4'], ['x', 'data'], ['y', '3']], 'header-args:scheme :var applies to scheme blocks');
-  assert.equal(sum.attrs.env, 'shared', ':session from #+PROPERTY: header-args'); assert.equal(sum.attrs.results, 'value');
-  assert.equal(sum.body, '(+ (length x) y)\n* not a heading', 'commas come off escaped lines, the shared indentation comes off');
-  assert.equal(sum.result!.text, '5'); assert.equal(sum.result!.form, 'lines');
-  assert.deepEqual(orgTable(data.body), [['a', 'b'], ['1', 'x']]);
-  assert.equal(sh.attrs.dir, '/tmp', 'header-args:sh applies to sh blocks only'); assert.equal(sum.attrs.dir, undefined);
-  assert.deepEqual(sh.vars, [['z', '"q r"']], 'and not to sh blocks');
-  const plus = parse('#+property: header-args:scheme+ :results output\n#+begin_src scheme\n1\n#+end_src\n', 'org').blocks[0];
-  assert.equal(plus.attrs.results, 'output', 'header-args:LANG+ is LANG');
-  const two = parse('#+begin_src scheme\n1\n#+end_src\n#+RESULTS:\n#+begin_src scheme\n2\n#+end_src\n', 'org');
-  assert.equal(two.blocks.length, 2, 'a #+begin_src below an empty #+RESULTS: is the next block');
-  assert.equal(two.blocks[0].result!.form, 'empty');
-  assert.equal(sh.result!.text, 'q r\n* line'); assert.equal(sh.result!.form, 'block');
-  assert.equal(bad.result!.error, true);
-  assert.equal(table.result!.form, 'table');
-  assert.equal(empty.result!.form, 'empty'); assert.equal(text.slice(empty.result!.begin, empty.result!.end), '#+RESULTS:\n', 'a paragraph after #+RESULTS: is not the result');
-  assert.deepEqual(orgArgs('-n :var a=1, b=c :noweb yes :tangle "x y.scm"'), { attrs: { noweb: 'yes', tangle: 'x y.scm' }, vars: [['a', '1'], ['b', 'c']] });
+  const p = parse(text);
+  assert.deepEqual(p.blocks.map(b => b.id), ['first', 'second']);
+  assert.equal(p.blocks[0].attrs.results, 'output');
+  assert.equal(p.blocks[0].result!.text, '', 'an empty result fence does not consume the next source block');
+  assert.deepEqual(p.blocks[1].vars, [['x', 'first']]);
 });
 
-test('results as text: markdown fences grow past backticks inside; Org lines, examples, errors and tables', () => {
-  assert.equal(resultText('markdown', 'a', '42', false), `${fence}result {of=a}\n42\n${fence}\n`);
-  assert.equal(resultText('markdown', null, 'x\n', true), `${fence}result {error}\nx\n${fence}\n`);
-  assert.equal(resultText('markdown', 'a', 'see\n````\nend', false), '`````result {of=a}\nsee\n````\nend\n`````\n');
-  assert.equal(resultText('org', 'a', 'one\n\ntwo', false), '#+RESULTS: a\n: one\n:\n: two\n');
-  const long = Array.from({ length: 10 }, (_, i) => (i === 3 ? '* star' : `l${i}`)).join('\n');
-  assert.equal(resultText('org', null, long, false), '#+RESULTS:\n#+begin_example\nl0\nl1\nl2\n,* star\nl4\nl5\nl6\nl7\nl8\nl9\n#+end_example\n');
-  assert.equal(resultText('org', 'e', 'bad', true), '#+RESULTS: e\n#+begin_error\nbad\n#+end_error\n');
-  assert.equal(resultText('org', 't', [['1', 'abc'], ['22', 'x']], false), '#+RESULTS: t\n| 1  | abc |\n| 22 | x   |\n');
-  /* What is written reads back as the same result. */
-  for (const [syn, payload] of [['markdown', 'a ``` b\n```'], ['org', 'x\n#+end_example'], ['org', Array(12).fill('#+begin_src').join('\n')]] as const) {
-    const body = syn === 'org' ? '#+begin_src scheme\n1\n#+end_src\n\n' : `${fence}scheme\n1\n${fence}\n\n`;
-    const p = parse(body + resultText(syn, null, payload, false), syn);
-    assert.equal(p.blocks[0].result!.text, payload, `${syn} round trip`);
+test('result text: fences grow past inner backticks and round-trip empty, multiline, or long output', () => {
+  assert.equal(resultText('a', '42', false), `${fence}result {of=a}\n42\n${fence}\n`);
+  assert.equal(resultText(null, 'x\n', true), `${fence}result {error}\nx\n${fence}\n`);
+  assert.equal(resultText('a', 'see\n````\nend', false), '`````result {of=a}\nsee\n````\nend\n`````\n');
+  const body = `${fence}scheme\n1\n${fence}\n\n`;
+  for (const payload of ['', 'one\n\ntwo', 'a ``` b\n```', Array(12).fill('````').join('\n')]) {
+    assert.equal(parse(body + resultText(null, payload, false)).blocks[0].result!.text, payload);
+  }
+  for (const id of ['with spaces', 'with "quotes" and }', 'with `backticks`']) {
+    const code = `~~~scheme name=${JSON.stringify(id)}\n1\n~~~\n\n`;
+    const result = parse(code + resultText(id, '~~~~', true)).blocks[0].result!;
+    assert.equal(result.of, id);
+    assert.equal(result.text, '~~~~');
+    assert.equal(result.error, true);
   }
 });
 
@@ -112,12 +90,13 @@ test('noweb: references expand with their line prefix, noweb-ref joins blocks, c
     `${fence}scheme {#one}`, '1', fence,
     `${fence}scheme {#pair noweb}`, '(+ <<one>> <<one>>)', '(list <<one>> <<body>>)', fence,
   ].join('\n');
-  const p = parse(text, 'markdown');
+  const p = parse(text);
   assert.equal(expand(p, p.blocks[0]), '(define (f)\n  (display 1)\n  (display 2)\n  (display 3))');
   assert.throws(() => expand(p, p.blocks[3]), /cycle/);
   assert.throws(() => expand(p, p.blocks[4]), /no block named nowhere/);
   const chain = Array.from({ length: 40 }, (_, k) => [`${fence}scheme {#n${k} noweb}`, k < 39 ? `<<n${k + 1}>> <<n${k + 1}>>` : 'x', fence]).flat().join('\n');
-  assert.throws(() => expand(parse(chain, 'markdown'), parse(chain, 'markdown').blocks[0]), /expands past/, 'a doubling chain stops at the size cap, fast');
+  const doubling = parse(chain);
+  assert.throws(() => expand(doubling, doubling.blocks[0]), /expands past/, 'a doubling chain stops at the size cap, fast');
   assert.equal(expand(p, p.blocks[6]), '(+ 1 1)\n(list 1 (display 1)\n(list <<one>> (display 2)\n(list <<one>> (display 3))',
     'every reference on a line expands; a later one repeats the line as written before it');
   assert.deepEqual(tangleFiles(p, 'note'), [['out/main.scm', '(define (f)\n  (display 1)\n  (display 2)\n  (display 3))\n'], ['note.scm', '(display 3)\n']]);
@@ -168,7 +147,14 @@ test('R10.8 C-c C-c runs a scheme block in edwind and stores its result under it
 
 test('the R4.15 amendment: a note\'s definitions stay in its environment, out of the image log and the global one', async () => {
   const c = await client();
-  const id = note('env.md', [`${fence}scheme {#a}`, '(define counter 0)', '(define-record-type pt (mk x) pt? (x px))', fence, `${fence}scheme {#b}`, '(set! counter (+ counter 1))', 'counter', fence, `${fence}scheme {#c env=other}`, '(environment-bound? (the-environment) (quote counter))', fence, ''].join('\n'));
+  const id = note('env.md', [
+    '---', 'env: babel-test-session', '---', '', '# Session', '',
+    `${fence}scheme {#a}`, '(define counter 0)', '(define-record-type pt (mk x) pt? (x px))', fence,
+    `${fence}scheme {#b}`, '(set! counter (+ counter 1))', 'counter', fence,
+    `${fence}scheme {#c env=other}`, '(environment-bound? (the-environment) (quote counter))', fence, '',
+  ].join('\n'));
+  const probe = "(environment-bound? (the-environment) 'counter)";
+  const peer = note('env-peer.md', `${fence}scheme name=peer env=babel-test-session\n${probe}\n${fence}\n`);
   await value(c, `(%babel-note-buffer "env.md")`);
   const status = async () => (await c.request({ t: 'call', cmd: 'status', args: [] })).value as { imageGen: number };
   const before = (await status()).imageGen;
@@ -182,6 +168,9 @@ test('the R4.15 amendment: a note\'s definitions stay in its environment, out of
   const r = await c.form(`(babel-run "env.md")`);
   assert.equal(r.value, '3'); assert.equal(r.msg, 'Ran 3 blocks');
   assert.match(await textOf(c, id), /```result \{of=b\}\n1\n```/);
+  assert.equal((await ctrlC(c, peer, probe)).msg, 'peer: #t', 'an explicitly named environment is shared');
+  assert.equal((await ctrlC(c, id, '# Session', 'babel-reset-environment')).msg, 'Environment babel-test-session is empty now');
+  assert.equal((await ctrlC(c, peer, probe)).msg, 'peer: #f', 'reset at prose clears the front matter environment');
   c.close();
 });
 
@@ -237,13 +226,34 @@ test('a failing block stores the condition as a failed result; run all stops the
   c.close();
 });
 
-test('Org: C-c C-c writes #+RESULTS:, :var reads a named table, a list of lists becomes a table, :results output', async () => {
+test('named TSV rows feed Scheme; nested list results feed another block; unnamed multiline output gets its own fence', async () => {
   const c = await client();
-  const id = note('o.org', ['* Data', '#+name: t', '| x | y |', '|---+---|', '| 1 | 2 |', '| 3 | 4 |', '', '#+name: sums', '#+begin_src scheme :var t=t', '(map (lambda (r) (list (car r) (apply + r))) (cdr t))', '#+end_src', '', '#+begin_src scheme :results output', '(display "a\\n\\nb")', '#+end_src', '', 'Text.', ''].join('\n'));
-  await value(c, '(%babel-note-buffer "o.org")');
-  assert.equal((await ctrlC(c, id, '#+begin_src scheme :var')).msg, 'sums: a table');
-  assert.equal((await ctrlC(c, id, '(display')).msg, 'the block at line 17: a', 'the first result moved it down');
-  assert.equal(await textOf(c, id), ['* Data', '#+name: t', '| x | y |', '|---+---|', '| 1 | 2 |', '| 3 | 4 |', '', '#+name: sums', '#+begin_src scheme :var t=t', '(map (lambda (r) (list (car r) (apply + r))) (cdr t))', '#+end_src', '', '#+RESULTS: sums', '| 1 | 3 |', '| 3 | 7 |', '', '#+begin_src scheme :results output', '(display "a\\n\\nb")', '#+end_src', '', '#+RESULTS:', ': a', ':', ': b', '', 'Text.', ''].join('\n'));
+  const data = ['# Data', `${fence}tsv name=t`, 'x\ty', '1\t2', '3\t4', fence, ''].join('\n');
+  const sums = [`${fence}scheme name=sums in=t`, '(map (lambda (r) (list (car r) (apply + r))) (cdr t))', fence, ''].join('\n');
+  const use = [`${fence}scheme name=use in=sums`, '(apply + (map cadr sums))', fence, ''].join('\n');
+  const output = [`${fence}scheme results=output`, '(display "a\\n\\nb")', fence, ''].join('\n');
+  const prose = 'Text.\n';
+  const id = note('rows.md', [data, sums, use, output, prose].join('\n'));
+  assert.equal((await ctrlC(c, id, 'name=sums')).msg, 'sums: ((1 3) (3 7))');
+  assert.equal((await ctrlC(c, id, 'name=use')).msg, 'use: 10');
+  assert.equal((await ctrlC(c, id, '(display')).msg, 'the block at line 24: a', 'the preceding results moved the unnamed block down');
+  assert.equal(await textOf(c, id), [
+    data, sums, `${fence}result {of=sums}\n((1 3) (3 7))\n${fence}\n`,
+    use, `${fence}result {of=use}\n10\n${fence}\n`,
+    output, `${fence}result\na\n\nb\n${fence}\n`, prose,
+  ].join('\n'));
+  c.close();
+});
+
+test('a loose result is removed at its own fence; Markdown-looking text in a plain buffer is not runnable', async () => {
+  const c = await client();
+  const code = `# Run\n\n${fence}scheme name=n\n(* 6 7)\n${fence}\n`;
+  const id = note('loose.md', `${fence}result {of=n}\n42\n${fence}\n` + code);
+  assert.equal((await ctrlC(c, id, '42', 'babel-remove-result')).value, '#t');
+  assert.equal(await textOf(c, id), code);
+  const plain = note('plain.txt', code);
+  assert.equal((await ctrlC(c, plain, '(* 6')).error!.report, 'Babel runs in Markdown buffers');
+  assert.equal(await textOf(c, plain), code);
   c.close();
 });
 
@@ -426,10 +436,15 @@ test('a block removed while it runs leaves the result below it alone; tangle ref
   assert.equal(s.error!.condition, 'file-error'); assert.match(s.error!.report, /cannot tangle onto itself/);
   assert.match(await textOf(c, self), /^# Prose/);
 
-  const o = note('plain.org', '#+begin_src scheme\n(+ 1 2)\n#+end_src\n');
-  const e = await c.form('(with-current-buffer (%babel-note-buffer "plain.org") (goto-char 20) (org-ctrl-c-ctrl-c))');
+  const plain = `${fence}scheme\n(+ 1 2)\n${fence}\n`;
+  const o = note('plain.md', plain);
+  // A macro transformer runs synchronously even when invoked from a cooperative evaluation.
+  const e = await c.form(`(let ()
+    (define-macro (run-babel-synchronously)
+      (with-current-buffer (%babel-note-buffer "plain.md") (goto-char (point-min)) (babel-execute-src-block)))
+    (run-babel-synchronously))`);
   assert.equal(e.error!.condition, 'cannot-block', JSON.stringify(e.error));
-  assert.equal(await textOf(c, o), '#+begin_src scheme\n(+ 1 2)\n#+end_src\n', 'no result was stored');
+  assert.equal(await textOf(c, o), plain, 'no result was stored');
   c.close(); c2.close();
 });
 

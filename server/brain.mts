@@ -5,8 +5,7 @@
 // The commands here are how a frame reads brain and writes its tasks and held notes: Edwin finds a node by name,
 // opens it, lists what links to it, shows the agenda and writes by asking edwind, which holds the tokens,
 // so no frame ever does.
-//   brain-titles {q, kind?, limit?}    -> brain's GET /v1/titles answer: {results: [{id, kind, title, alias, tags,
-//                                         org_id, path, updated_at}]}
+//   brain-titles {q, kind?, limit?}    -> brain's GET /v1/titles answer: matching nodes and aliases
 //   brain-node REF                     -> brain's GET /v1/nodes/REF answer: the node, its identifiers and its links
 //   brain-agenda {from, days?}         -> brain's GET /v1/agenda answer: {from, days, overdue, dated, next}
 //   brain-tasks {state?, q?, tag?, limit?, offset?} -> brain's GET /v1/tasks answer: {tasks}

@@ -6,6 +6,9 @@ or tools. `M-x list-jobs` shows the turn (`c` cancels). `M-x ai-chat-open`
 reopens an existing transcript. Killing the view does not cancel the turn;
 `M-x ai-chat-close-session` cancels active and queued turns and retains the log.
 These commands do not replace gptel or pi.
+`M-x ai-chat-export` opens an editable Markdown copy of the finalized history
+in the current transcript. Use `M-x write-file` to save it as a `.md` file.
+This export is local and never sends anything to a model.
 
 ## Paste into `M-x scheme-repl`
 
@@ -89,13 +92,10 @@ a summary; `ai-session-start-hook` and `ai-session-end-hook` observe lifecycle.
 `ai-turn-end-hook` is consulted only when a custom driver calls `ai-turn-next`;
 plain chat never continues on its own.
 
-## Bring over an old chat
+## Bring over a saved pi chat
 
-- Visit an Org chat and run `M-x ai-chat-import-org`. If it used a backend that
-  is no longer registered, enter its old answer label (e.g. `Old backend`).
-- Run `M-x ai-chat-import-pi` and enter the saved edwind pi session name. The
-  importer uses finished conversation text, not tool traffic, provider metadata
-  or incomplete replies.
-
-Both open a new session with local-only provenance, with the original files and
-commands unchanged. Imported turns do not count as newly typed prompts.
+Run `M-x ai-chat-import-pi` and enter the saved edwind pi session name. The
+importer uses finished conversation text, not tool traffic, provider metadata
+or incomplete replies. It opens a new session with local-only provenance and
+leaves the original log unchanged. Imported turns do not count as newly typed
+prompts.

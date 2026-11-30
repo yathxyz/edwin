@@ -64,7 +64,7 @@ At `409a0fc8`, process CPU through GET p50 was 137.1 → 135.7 ms; peak RSS p50 
 
 ## Browser, replica and daemon
 
-[Browser measurements](performance-display.md) cover all seven display cases, including the split syntax-highlighted buffer, folded Org, and the reader whose buffer receives remote appends. [Replica measurements](performance-replica.md) cover private daemon startup, file open/attach, outgoing key → durable ack + peer fanout, incoming edit → applied frame, reconnect/replay, many open buffers and multiple subscribers.
+[Browser measurements](performance-display.md) cover all seven historical display cases, including the split syntax-highlighted buffer, motion in folds of the retired outline mode, and the reader whose buffer receives remote appends. [Replica measurements](performance-replica.md) cover private daemon startup, file open/attach, outgoing key → durable ack + peer fanout, incoming edit → applied frame, reconnect/replay, many open buffers and multiple subscribers.
 
 |Optimization commit|Affected path|Before → after|
 |---|---|---|
@@ -78,13 +78,13 @@ No change to the wire, journal or FS durability contract. Three production optim
 
 The [browser report](performance-display.md) preserves the per-block measurements for all seven workloads. Each comparison below had ten interleaved blocks, 100 measured keys per browser and scenario, 20 warmup. `A` = baseline, `H` = `d8c8a65`, `R` = H minus both display commits. **R is the renderer that ships.** The long-only candidate `G` and the guard-only candidates `F` and `V` are historical measurements.
 
-1. **There is an attributable ordinary cost.** Split Markdown: H−A DOM p99 +0.45 ms (higher/tied/lower 9/1/0), R−A 0 (4/2/4). H−R renderer CPU +50 ms/100 keys (9/1/0), layout +6.33 ms (9/0/1). Folded H−R p99 +0.50 ms (7/1/2). In contrast, H−R small-type CPU was tied at the paired median (5/0/5); many-motion CPU also split 5/0/5. Those comparisons do not reproduce the previously reported +260 and +350 ms/100 as causal effects.
+1. **There is an attributable ordinary cost.** Split Markdown: H−A DOM p99 +0.45 ms (higher/tied/lower 9/1/0), R−A 0 (4/2/4). H−R renderer CPU +50 ms/100 keys (9/1/0), layout +6.33 ms (9/0/1). Legacy outline motion H−R p99 +0.50 ms (7/1/2). In contrast, H−R small-type CPU was tied at the paired median (5/0/5); many-motion CPU also split 5/0/5. Those comparisons do not reproduce the previously reported +260 and +350 ms/100 as causal effects.
 2. **The other optimizations did not do the work.** Separate CDP block coverage during eight measured keys in each scenario: 112 `renderBuffer` calls, no `searchStr`, `foldedIsearch` or `applyToShadow` calls. The rope's `indexOf`/`lastIndexOf` were called 3,648/536 times, but both returned before the changed long-needle branch in every call. Test with `COVERAGE_DIR=./coverage WARMUP=4 SAMPLES=8 EDWIN_ROOT=... CHROMIUM=... node tools/display-bench.mts`; coverage starts before script compilation, resets after warmup. Do not time that run.
 3. **The machine can move those metrics without a source change.** Same `A`, ten alternating P-first/E-first pairs, two physical CPUs of one kind for the entire private browser and driver (`taskset -c 8,10` or `16,18`). Per-run median renderer CPU: small-type 525 vs 590 ms/100 (E higher 10/10); many-motion 870 vs 1,065 (9/10). Many-motion DOM p99 10.95 vs 15.30 ms (8/10); small-type layout time moved the *other* way, 100.1 vs 79.4 ms (E higher 2/10). These two-core calibration runs are not directly comparable to unrestricted runs. They establish sensitivity to placement/contention, **not** where an earlier unpinned process ran or a complete explanation of its tails.
 4. **Restricting the shortcut was not enough.** `G` skipped only unstyled rows whose text length was at least 8,192 UTF-16 units: the actual cache boundary, where the next row is no longer cached and the isolated saving is large (table below). The short-row/classified builder again filled the old per-character keys and scanned spans; cache identity still had to distinguish mode faces and arbitrary text. Long-type DOM p50 improved by a paired median 5.05 ms; all four ordinary DOM p99 ranges overlapped baseline. But many-motion rAF p95 was **higher in 8/10** (one tie, median +0.55 ms), and the fixed-core 512- and 8,191-unit rows below cost more in **10/10**. Do not trade these costs for uncommon long lines.
 5. **Remove the cache guards too.** `270691ef` (`V`) restored the baseline row builder but retained a lexer-name snapshot and new key fields. Small typing p99 and renderer CPU were higher in 7/10 pairs (table below). The experiment did not isolate the snapshot as the cause. The reported shortcut-key collision does not occur with the base keys. Independent wrong renders on baseline belong in [separate correctness issues](performance-display.md#baseline-cache-issues-to-file-separately), not in this performance patch.
 
-**Separating editor CPU from layout.** `taskset -c 19 node tools/render-row-bench.mts TREE plain` or `styled` on this host. Ten fresh A/candidate pairs per column, alternating order, Node 24, main-thread CPU via `process.threadCpuUsage()`, no browser. Plain: move point in a 40-row cached view, one cursor row changes per draw. Styled: edit and render two 15-row Markdown views, or move and render 33 folded Org rows. Median **µs per iteration**; `(n)` = candidate slower in n/10 pairs. Each cell has its **own contemporaneous baseline**. This is attribution, not a key-to-DOM measurement.
+**Separating editor CPU from layout.** `taskset -c 19 node tools/render-row-bench.mts TREE plain` or `styled` on this host, using the driver from the measured revisions. Ten fresh A/candidate pairs per column, alternating order, Node 24, main-thread CPU via `process.threadCpuUsage()`, no browser. Plain: move point in a 40-row cached view, one cursor row changes per draw. Styled: edit and render two 15-row Markdown views, or move and render 33 folded rows in the retired outline mode (`legacy-outline` in the CSV; not Markdown). Median **µs per iteration**; `(n)` = candidate slower in n/10 pairs. Each cell has its **own contemporaneous baseline**. This is attribution, not a key-to-DOM measurement.
 
 [Individual CPU attribution and same-binary placement control pairs (CSV)](performance-cpu-controls.csv). `P-E` columns compare the same source on P then E cores, not two revisions; `order` is the actual order of the two invocations.
 
@@ -96,7 +96,7 @@ The [browser report](performance-display.md) preserves the per-block measurement
 |8,192-unit rows|3844 → 42 (0)|3824 → 41 (0)|3824 → 3948 (10)|
 |12,288-unit rows|5774 → 78 (0)|5715 → 62 (0)|5735 → 5881 (10)|
 |Split Markdown|248.5 → 259.9 (9)|247.4 → 251.0 (8)|250.5 → 249.7 (4)|
-|Folded Org|227.4 → 233.6 (6)|218.5 → 209.9 (2)|225.2 → 222.4 (4)|
+|Legacy outline|227.4 → 233.6 (6)|218.5 → 209.9 (2)|225.2 → 222.4 (4)|
 
 In `V`, measured CPU at 512 units was +5.5 µs per **40-row draw**, and the uncached 8,192/12,288-unit rows were slower than pristine baseline in all ten pairs. The table measures the whole render call, not the isolated cost of a single guard. `F`'s split Markdown control was 251.0 → 260.0 µs (9/10 higher), vs 4/10 with `V`.
 
@@ -107,7 +107,7 @@ In `V`, measured CPU at 512 units was +5.5 µs per **40-row draw**, and the unca
 |Small typing|+0.15 (7/0/3)|+25 (7/0/3)|
 |Many-line motion|−0.30 (2/0/8)|−40 (1/1/8)|
 |Split Markdown typing|+0.10 (6/1/3)|+20 (6/0/4)|
-|Folded Org motion|−0.10 (4/0/6)|−20 (1/2/7)|
+|Legacy outline motion|−0.10 (4/0/6)|−20 (1/2/7)|
 |Long-line typing|+0.15 (6/0/4)|−5 (4/1/5)|
 
 Next investigations: measure scroll reconciliation independently of layout; test wrapped mega-lines on an actual display; profile repeated **far** case-insensitive misses with Unicode offsets before introducing another search algorithm. Measure concurrent durable writers and slow receivers separately before changing journal batching or transport. The serialized latency measurements include queueing but do not isolate lock wait; process RSS and sampled GC are not exact object-allocation counts.
