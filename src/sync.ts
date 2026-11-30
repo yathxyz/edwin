@@ -1110,6 +1110,10 @@ function retireEditorFrame(frame: EdFrame | null) {
   send({ t: 'editor-frame-close', frame: id });
 }
 function call({ cmd, form, args, buf, ctx, frame = E.frame }: SyncCallOpts = {}, live?: SyncLiveEval): Promise<SyncReply> {
+  if (!sync.started && !live && form === undefined && typeof cmd === 'string') {
+    const local = H.localBoard?.(cmd, args ?? []);
+    if (local) return local;
+  }
   if (sync.state !== 'online') return Promise.resolve({ error: { condition: 'offline', report: 'edwind is not connected' } });
   const rid = live?.rid ?? newRid();
   if (frame) retireEditorFrame(null);

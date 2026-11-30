@@ -1144,12 +1144,12 @@ D('location-missing?', 'FILENAME', 'True when FILENAME is known to be absent; #f
   return bool(host.files ? !host.files.exists(name) : Ed.Store.get(name) === null);
 });
 L.defvar('require-final-newline', false, 'When true, saving a file adds a newline at its end if it has none (the terminal program sets it, as Vim does).');
-function writeTo(b: EdBuffer, given: string) {
+function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true) {
   if (b.fileFormat?.binary) return signal('buffer-read-only', b);
   const remote = Ed.hooks.remoteFiles, ssh = remote?.isPath(given) ? remote : null;
   const name = ssh ? given : fileOf(given);
   if (!ssh && name === b.file && superseded(b)) askSupersession(b);
-  if (b.modified && b.fileCodingVersion !== b.ver && truthy(L.get('require-final-newline')) && b.rope.length && b.rope.charCodeAt(b.rope.length - 1) !== 10) {
+  if (ensureFinalNewline && b.modified && b.fileCodingVersion !== b.ver && truthy(L.get('require-final-newline')) && b.rope.length && b.rope.charCodeAt(b.rope.length - 1) !== 10) {
     Ed.editText(b, b.rope.length, 0, '\n');
   }
   if (ssh) return ssh.save(b, name).then(saved => {
@@ -1165,6 +1165,10 @@ function writeTo(b: EdBuffer, given: string) {
   Ed.message(ok ? `Wrote ${fileLabel(name)}` : `Wrote ${name} (kept for this session only: browser storage is unavailable)`);
   localReadCoding.delete(b);
 }
+Ed.saveLocalFile = (b, ensureFinalNewline) => {
+  if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) return signal('user-error', 'Not a local file buffer');
+  return writeTo(b, b.file, ensureFinalNewline);
+};
 CMD('save-buffer', async () => (cur().file || cur().brainNote || cur().brainBody ? [] : [await (Ed.hooks.readFileName?.('File to save in: ') ||
   Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))]),
   '&optional FILENAME', 'Save the current buffer. A buffer without a save target asks for a file name.', ([n]) => {

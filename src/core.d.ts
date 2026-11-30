@@ -1465,6 +1465,7 @@ interface EdHooks {
   postCommand?: ((def: SchemeValue, b: EdBuffer, failed: boolean) => void) | null;
   /* If the standard Brain CLI identity is configured, pin it for one paginated task read. */
   brainTaskPages?: (program: SchemeValue[]) => ((limit: number, offset: number) => Promise<unknown>) | undefined;
+  localBoard?: (command: string, args: unknown[]) => Promise<EdServerReply> | undefined;
   localAi?: {
     call(cmd: string, args: unknown[], buffer?: EdBuffer): Promise<{ value?: unknown; error?: { report: string } }>;
     buffer(id: string): EdBuffer | null;
@@ -1831,6 +1832,7 @@ interface EdApi {
   fileLabel(name: string): string;
   visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
   openLocalFile(name: string, display: boolean): EdBuffer | null | Promise<EdBuffer | null>;
+  saveLocalFile(b: EdBuffer, ensureFinalNewline?: boolean): void | Promise<unknown>;
   /* Open without holding the interactive command loop. */
   visitInBackground(name: string): EdBuffer | null | Promise<EdBuffer | null | false>;
   beginFileVisit(display: boolean, background: boolean): { origin: EdBuffer | undefined; current(): boolean };

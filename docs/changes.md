@@ -16,6 +16,8 @@
 - Standalone `buffer-history` retains local file edits by version, time and writer.
   Non-overlapping disk changes merge into dirty text buffers as undoable disk edits.
 - Persistent anchors follow edits and external file changes in standalone Edwin.
+- Standalone notes support the board's node, link, card, review, task and
+  journal endpoints, plus note append and fill.
 - `SPC o` and `M-x brain-task-add` use the local `brain` CLI in standalone
   Edwin. No daemon is needed for capture, agenda, open tasks or Brain search.
 - A visible standalone Brain agenda follows external changes. Open tasks page

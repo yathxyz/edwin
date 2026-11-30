@@ -11,6 +11,7 @@ import type { WireMessage } from '../../server/proto.mts';
 import type { SchemeGen } from '../../server/threads.mts';
 import { merge3 } from '../../src/disk-merge.mts';
 import { installStandaloneAnchors } from './anchors-runtime.mts';
+import { installStandaloneBoard } from './board-runtime.mts';
 import { installStandaloneHistory } from './history-runtime.mts';
 import { installStandaloneNotes } from './notes-runtime.mts';
 import { installStandaloneProcesses } from './process-runtime.mts';
@@ -205,6 +206,7 @@ function install() {
   const protectedStateFile = (file: string) => protectedFile(file) || brainTokens.some(token => N.sameFile(file, token));
   installStandaloneHistory(protectedStateFile);
   installStandaloneAnchors(protectedStateFile);
+  installStandaloneBoard(notes, protectedStateFile);
   const brainMemory: AiOwner['brainMemory'] = {
     cancellation() {
       const signal = new AbortRound();

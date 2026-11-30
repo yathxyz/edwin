@@ -280,6 +280,43 @@ export class StandaloneNotes extends NotesIndex {
     this.flush();
     this.completedScan();
   }
+
+  boardRoot(create = false) {
+    this.configure(false);
+    if (!this.root && create && this.dir && this.N.pathAbsent(this.dir)) {
+      this.N.mkdirs(this.dir, 0o700);
+      this.configure(false);
+    }
+    return this.root || this.dir;
+  }
+
+  boardHasDirectory() { return !!this.root; }
+  boardGrammar() { return this.grammar; }
+
+  boardPath(raw: unknown, create: boolean) {
+    const bad = (message: string): never => { throw Object.assign(new Error(message), { code: 'bad_request' }); };
+    if (typeof raw !== 'string' || !raw) return bad('path is required');
+    const id = this.slashes(raw), parts = id.split('/');
+    if (id.startsWith('~') || id.startsWith('name:') || parts.some(p => !p || p === '.' || p === '..' ||
+        /[\0\ud800-\udfff]/u.test(p) || this.windows && (/[:]/.test(p) || /[. ]$/.test(p) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p))))
+      return bad(`bad relative path ${JSON.stringify(raw)}`);
+    if (!NOTE_EXT.test(id)) return bad('a note path must end in .md');
+    const root = this.boardRoot(create);
+    if (!this.root) return null;
+    let path = root;
+    for (let i = 0; i < parts.length; i++) {
+      path = this.H.join(path, parts[i]);
+      const leaf = i === parts.length - 1;
+      if (this.N.pathAbsent(path)) {
+        if (leaf) break;
+        if (!create) return null;
+        this.N.mkdirs(path, 0o700);
+      }
+      if (this.N.lstat(path)?.kind !== (leaf ? 'file' : 'dir') || this.canonical(path) === null)
+        return bad(`${id} is not a regular path in the notes directory`);
+    }
+    return { id, path, root };
+  }
   poll() {
     if (!this.scan) {
       this.configure(false);

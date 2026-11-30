@@ -23,6 +23,8 @@ mod brain_status;
 mod standalone_ai;
 #[path = "standalone_anchors/mod.rs"]
 mod standalone_anchors;
+#[path = "standalone_board/mod.rs"]
+mod standalone_board;
 #[path = "standalone_history/mod.rs"]
 mod standalone_history;
 #[path = "standalone_merge/mod.rs"]
