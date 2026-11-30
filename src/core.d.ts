@@ -2920,6 +2920,8 @@ interface EdNatives extends EdNativeFileDecoder {
   cancelFileIo(id: number): void;
   encodeUtf8(text: string): Uint8Array;
   withStorageLock(path: string, update: () => void): void;
+  tryStateLock(path: string, create: boolean): number | null;
+  releaseStateLock(token: number): void;
   writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;
   appendFile(path: string, text: string): void;
   /* mtime in milliseconds */

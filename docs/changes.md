@@ -9,6 +9,8 @@
   take precedence over the saved files.
 - On Linux, standalone Edwin runs persistent processes in native PTYs and shows
   them in `list-processes`. `call-process :size` selects a sized PTY.
+- Standalone Edwin offers to recover unsaved local file edits on restart after
+  a crash. Saving the recovered buffer removes its journal.
 - `SPC o` and `M-x brain-task-add` use the local `brain` CLI in standalone
   Edwin. No daemon is needed for capture, agenda, open tasks or Brain search.
 - Standalone desktop Edwin runs Markdown Babel blocks locally after

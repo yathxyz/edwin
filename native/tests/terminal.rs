@@ -1154,7 +1154,7 @@ fn attached_frame_has_no_edwind_only_editor_commands() {
     let d = workdir("commands-standalone");
     let standalone = catalog(&mut Pty::spawn(&d, &[], &[]), &d);
     assert!(standalone.contains("find-file") && standalone.contains("ai-agent"));
-    for name in ["markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes"]
+    for name in ["markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes", "recover-unsaved-edits"]
         .into_iter()
         .chain(STANDALONE_NOTES.iter().copied())
     {
@@ -2115,6 +2115,55 @@ fn module_approval_shows_provenance_and_pages_through_a_long_url() {
     assert_eq!(t.exit(), 0);
 }
 
+fn recovery_records(d: &Path) -> Vec<PathBuf> {
+    let entries = match std::fs::read_dir(d.join("state/edwin/recovery")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => panic!("reading recovery journal: {e}"),
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension() == Some(OsStr::new("json")))
+        .collect()
+}
+
+#[test]
+fn sigkill_recovers_unsaved_edits_on_standalone_startup() {
+    const BEFORE: &str = "original\n";
+    const AFTER: &str = "original recovered\n";
+    let d = workdir("standalone-recovery");
+    let file = d.join("note.txt");
+    std::fs::write(&file, BEFORE).unwrap();
+    let file = file.canonicalize().unwrap();
+
+    let mut t = Pty::spawn(&d, &["note.txt"], &[]);
+    t.ready().keys("A recovered");
+    let record = t.wait_until("published recovery record with the complete edit", |_| {
+        let records = recovery_records(&d);
+        let [path] = records.as_slice() else { return None; };
+        let record: serde_json::Value = serde_json::from_str(&read(path)).unwrap();
+        (record["text"].as_str() == Some(AFTER)).then_some(record)
+    });
+    assert_eq!(record["file"].as_str(), file.to_str());
+    assert!(record.get("stamp").is_some(), "missing stamp in {record}");
+    t.signal(libc::SIGKILL);
+    assert_eq!(t.exit(), 128 + libc::SIGKILL);
+    assert_eq!(std::fs::read(&file).unwrap(), BEFORE.as_bytes());
+
+    // Reuse HOME without asking startup to visit the affected file.
+    let mut t = Pty::spawn(&d, &[], &[]);
+    t.wait_for(0, b"Recover unsaved edits for");
+    let from = t.out.len();
+    t.keys_until("y", b"Recovered unsaved edits for note.txt");
+    t.wait_for(from, AFTER.strip_suffix('\n').unwrap().as_bytes());
+    t.keys_until(":w\r", b"Wrote note.txt");
+    assert_eq!(std::fs::read(&file).unwrap(), AFTER.as_bytes());
+    t.wait_until("no recovery records after saving", |_| {
+        recovery_records(&d).is_empty().then_some(())
+    });
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
 fn terminal_loss_rescues_changes(name: &str, sig: Option<libc::c_int>, code: i32) {
     let d = workdir(name);
     std::fs::write(d.join("r.txt"), "r\n").unwrap();
@@ -2130,12 +2179,10 @@ fn terminal_loss_rescues_changes(name: &str, sig: Option<libc::c_int>, code: i32
         assert_eq!(t.exit(), code);
     }
     assert_eq!(read(d.join("r.txt")), "r\n");
-    let rescue: Vec<_> = std::fs::read_dir(d.join("state/edwin/rescue"))
-        .unwrap()
-        .flatten()
-        .collect();
-    assert_eq!(rescue.len(), 1);
-    assert_eq!(read(rescue[0].path()), "rrescued\n");
+    let records = recovery_records(&d);
+    assert_eq!(records.len(), 1, "recovery records: {records:?}");
+    let record: serde_json::Value = serde_json::from_str(&read(&records[0])).unwrap();
+    assert_eq!(record["text"].as_str(), Some("rrescued\n"));
 }
 
 #[test]

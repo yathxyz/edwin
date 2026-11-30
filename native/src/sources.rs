@@ -68,6 +68,7 @@ pub const JS: &[(&str, &str)] = &[
     ("native/remote-helper", include_str!("../js/remote-helper.js")),
     ("native/remote-files", include_str!("../js/remote-files.js")),
     ("native/module-manager", include_str!("../js/module-manager.js")),
+    ("native/recovery", include_str!("../js/recovery.js")),
     ("native/boot", include_str!("../js/boot.js")),
     ("native/term", include_str!("../js/term.js")),
     ("native/gui", include_str!("../js/gui.js")),
