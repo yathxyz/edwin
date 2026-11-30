@@ -1,0 +1,9 @@
+From: Other Sender <other@example.invalid>
+To: Fixture User <fixture-user@example.invalid>
+Date: Thu, 13 Mar 2025 10:00:00 +0000
+Message-ID: <edwin-unrelated@example.invalid>
+Subject: Unrelated fixture thread
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+This unrelated message must not match the subject search.

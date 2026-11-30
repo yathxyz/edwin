@@ -1058,12 +1058,26 @@ fn write_file<'s>(
     let Some(p) = arg_os(scope, &args, 0) else { return };
     let value = args.get(1);
     let path = Path::new(&p);
+    let exclusive = args.get(2).is_true();
+    let write = |bytes: &[u8]| {
+        if !exclusive {
+            return sys::write_file(path, bytes);
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(path)?.write_all(bytes)
+    };
     let result = if let Ok(bytes) = value.try_cast::<v8::Uint8Array>() {
-        let Some(written) = with_array_bytes(scope, bytes, |_, bytes| sys::write_file(path, bytes)) else { return };
+        let Some(written) = with_array_bytes(scope, bytes, |_, bytes| write(bytes)) else { return };
         written
     } else {
         let Some(text) = value.to_string(scope) else { return };
-        sys::write_file(path, &os_string::js_utf8(scope, text, true))
+        write(&os_string::js_utf8(scope, text, true))
     };
     if let Err(e) = result {
         throw(scope, &sys_msg(&e));

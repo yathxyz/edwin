@@ -3,6 +3,8 @@
 Modules run **with Edwin's full rights**. Install and load only code, indexes and dependencies you trust.
 Native libraries can also run OS constructors before Edwin checks their ABI.
 
+The separately licensed [notmuch mail module](notmuch.md) is available for hand-placed loading.
+
 ## Install by name
 
 In standalone desktop Edwin, `M-x module-install RET edwin-example RET` looks up the first-party example.
@@ -73,6 +75,16 @@ on `load-path`. Restart Edwin to use a new version if the feature has already be
 On Unix, Edwin flushes staged files and directories before publication and makes the version durable
 before changing the active pointer. Managed-store changes are unavailable on Windows because Edwin
 cannot guarantee durable directory publication there. Listing and hand-placed loading still work.
+
+## Waiting for local I/O from Scheme
+
+Standalone desktop commands can opt in with `(set-command-cooperative! 'my-command)`
+after `define-command`. Their bodies can wait for `(read-minibuffer-string prompt [initial])`
+without recording input history, or `(local-process-run argv [input [output-file]])`
+without blocking redisplay. `argv` is a list of literal strings; no shell is involved.
+The result vector contains status, exit code (or `#f`), UTF-8 stdout, stderr and an error
+string. With an output filename, a successful command saves raw stdout to a new file
+instead. `(parse-json text)` decodes JSON objects to string-keyed alists and arrays to lists.
 
 ## Build and load native libraries by hand
 

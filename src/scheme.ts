@@ -3409,6 +3409,18 @@ D('newline', '[port]', 'Print a newline.', ([p]) => { outPort(p, 'newline').put(
 D('write-line', 'obj [port]', 'Print OBJ and a newline.', ([x, p]) => { outPort(p, 'write-line').put(write(x) + '\n'); return UNSPEC; });
 D('pp', 'obj [port]', 'Print OBJ.', ([x, p]) => { outPort(p, 'pp').put(write(x) + '\n'); return UNSPEC; });
 D('read-from-string', 'string [start]', 'Read one datum from STRING; return it and the end index as two values.', ([s, st]) => { const r = reader(str(s)); r.pos = opt(st, 0) as number; const v = r.form(); return new Values([v, r.pos]); });
+D('parse-json', 'string', 'Parse JSON as Scheme data. Objects are alists with string keys, arrays are lists, and null and false are #f.', ([s]) => {
+  const text = str(s, 'parse-json');
+  let data: unknown;
+  try { data = JSON.parse(text); } catch { throw err('parse-json: invalid JSON'); }
+  const convert = (v: unknown): SchemeValue => {
+    if (v === null) return false;
+    if (Array.isArray(v)) return listOf(v.map(convert));
+    if (typeof v === 'object') return listOf(Object.entries(v).map(([k, value]) => cons(k, convert(value))));
+    return v as string | number | boolean;
+  };
+  return convert(data);
+});
 D('read-all', 'string [file]', 'Read every datum from STRING as a list.', ([s, f]) => listOf(readAll(str(s), f === undefined || f === false ? null : str(f, 'read-all'))));
 pred('eof-object?', x => x === EOF);
 D('eof-object', '', 'The end-of-file object.', () => EOF);
