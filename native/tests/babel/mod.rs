@@ -73,7 +73,8 @@ exit 2
 fn standalone_babel_org_keys_remove_results_and_reset_note_environment() {
     let d = workdir("standalone-babel-org");
     let note = d.join("fixture.org");
-    let text = "#+name: example\n#+begin_src scheme\n(list 1 2 3)\n#+end_src\n";
+    // A named environment keeps the reset message independent of the sandbox's absolute path.
+    let text = "#+name: example\n#+begin_src scheme :session org-test\n(list 1 2 3)\n#+end_src\n";
     std::fs::write(&note, text).unwrap();
     let mut t = Pty::spawn(&d, &["+3", "fixture.org"], &[]);
     t.ready();
@@ -83,7 +84,7 @@ fn standalone_babel_org_keys_remove_results_and_reset_note_environment() {
     t.wait_until("a saved Org result", |_| {
         read(&note).contains("#+RESULTS: example\n: (1 2 3)\n").then_some(())
     });
-    t.keys_until("\x1bxbabel-reset-environment\r", b"is empty now");
+    t.keys_until("\x1bxbabel-reset-environment\r", b"Environment org-test is empty now");
     t.keys("\x1bxbabel-remove-result\r:wq\r");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(&note), text);
