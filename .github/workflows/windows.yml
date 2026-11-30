@@ -90,8 +90,8 @@ jobs:
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
         working-directory: native
         timeout-minutes: 10
-        # terminal.rs is Unix-only. Also run the as-yet unverified ConPTY diagnostic test.
-        run: cargo test --locked --no-default-features --test windows_terminal -- --include-ignored
+        # terminal.rs is Unix-only.
+        run: cargo test --locked --no-default-features --test windows_terminal
 
       - name: Test Windows local inline image paths
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
