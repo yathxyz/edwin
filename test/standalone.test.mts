@@ -4,15 +4,21 @@ import { test } from 'node:test';
 import { inStandalonePage } from './standalone.mts';
 
 test('the standalone page opens the start screen, with an editable *scratch* one key away', async t => {
-  const firstLine = await inStandalonePage(t, `
+  const result = await inStandalonePage(t, `
     if (Ed.E.current.name !== '*Edwin*') throw Error('Expected the start screen: ' + Ed.E.current.name);
+    const start = doc.querySelector('#windows').innerText;
+    const keys = Ed.E.current.text;
     for (const key of ['q', 'i', 'X', 'Y', 'Z', 'Escape']) {
       const ev = new win.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
       if (doc.activeElement.dispatchEvent(ev)) throw Error('Key not handled: ' + key);
     }
     await Ed.whenIdle();
-    return doc.querySelector('#windows .ln').textContent;
+    return JSON.stringify([start, keys, doc.querySelector('#windows .ln').textContent]);
   `);
+  const [start, keys, firstLine] = JSON.parse(result);
+  assert.match(start, /Edwin 0\.1\.8/);
+  assert.match(start, /Brain agenda unavailable\./);
+  assert.match(keys, /Command palette — SPC SPC/);
   assert.match(firstLine, /XYZ;; Edwin/);
 });
 
@@ -21,6 +27,26 @@ test('the standalone page honors the saved init opting out of the start screen',
     'lmacs:file:init.scm': '(set! edwin-start-screen #f)',
   });
   assert.equal(name, '*scratch*');
+});
+
+test('the standalone start screen uses Emacs keys and opens the file picker without a leader', async t => {
+  const result = await inStandalonePage(t, `
+    const start = Ed.E.current.text;
+    for (const key of ['x', 'f']) {
+      doc.activeElement.dispatchEvent(new win.KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true, cancelable: true }));
+    }
+    await Ed.whenIdle();
+    return JSON.stringify([start, Ed.E.mini?.prompt]);
+  `, false, {
+    'lmacs:file:init.scm': '(set! evil-emacs-state-modes (list (quote edwin-start-screen-mode)))',
+  });
+  const [start, prompt] = JSON.parse(result);
+  assert.match(start, /Find file — C-x C-f/);
+  assert.match(start, /Project search — C-x p g/);
+  assert.match(start, /Command palette — C-\]/);
+  assert.match(start, /What's new\n  Language servers/);
+  assert.doesNotMatch(start, /SPC SPC/);
+  assert.match(prompt, /Find file/);
 });
 
 test('side-by-side diff paints filler, word changes, and matching DOM rows', async t => {

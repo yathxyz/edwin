@@ -17,6 +17,7 @@ let
     ../index.html
     ../console
     ../tsconfig.json
+    ../docs/changes.md
   ]) (
     lib.fileset.unions [
       (lib.fileset.maybeMissing ../native/target)

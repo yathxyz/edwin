@@ -475,6 +475,7 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
    ("M-," . xref-go-back)
    ("C-x C-b" . list-buffers)
    ("C-x C-f" . find-file)           ("C-x C-s" . save-buffer)
+   ("C-x p f" . project-find-file)   ("C-x p g" . project-find-regexp)
    ("C-x d" . dired)                 ("C-x C-j" . dired-jump)
    ("C-x C-w" . write-file)          ("C-x C-q" . read-only-mode)
    ("C-x =" . what-cursor-position)  ("M-=" . count-words-region)

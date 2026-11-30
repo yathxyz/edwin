@@ -279,8 +279,6 @@ let firstId: number | null = edwind ? edwind[1] : null;
 
 /* ---------- the core: in the startup snapshot already (boot.ts, edwin's), or loaded now (edwinclient's) ---------- */
 if (!globalThis.EdBooted) { globalThis.EdBootAttach = !!edwind; N.load('native/boot'); trace('core loaded'); }
-/* Load the renderer, views and SSH backend after snapshot restore but before user init. */
-if (!edwind) for (const f of globalThis.EdNativeLateFiles) N.load(f);
 N.load('brain-status');
 N.load('native/module-manager');
 /* A remote edwind supplies Scheme code: don't let it initiate SSH from this machine. */

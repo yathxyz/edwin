@@ -12,7 +12,6 @@ const magic = [
 ];
 type Decoder = new (label: string, options: { fatal: boolean; ignoreBOM: boolean }) => { decode(bytes: Uint8Array): string };
 const { TextDecoder: Decoder } = globalThis as { TextDecoder?: Decoder };
-const native = globalThis as { __n?: { decodeUtf8(bytes: Uint8Array): string | null } };
 const starts = (bytes: Uint8Array, prefix: number[]) => prefix.every((b, i) => bytes[i] === b);
 function latin(bytes: Uint8Array) {
   let text = '';
@@ -62,7 +61,7 @@ function utf16(bytes: Uint8Array, le: boolean) {
 }
 let decoder: InstanceType<Decoder> | undefined;
 function utf8(bytes: Uint8Array): string | null {
-  if (!Decoder) return native.__n!.decodeUtf8(bytes);
+  if (!Decoder) return globalThis.__n.decodeUtf8(bytes);
   decoder ??= new Decoder('utf-8', { fatal: true, ignoreBOM: true });
   try { return decoder.decode(bytes); } catch { return null; }
 }
@@ -74,7 +73,13 @@ function decode(bytes: Uint8Array, coding?: EdFileCoding): EdDecodedFile {
   if (binaryMagic(bytes)) return binary();
   const body = bom ? bytes.subarray(encoding === 'utf-8' ? 3 : 2) : bytes;
   if ((encoding === 'utf-8' || encoding === 'latin-1') && body.includes(0)) return binary();
-  let text = encoding === 'utf-8' ? utf8(body) : encoding === 'latin-1' ? latin(body) : utf16(body, encoding === 'utf-16le');
+  // Native Edwin validates and normalizes UTF-8 before allocating its V8 string.
+  const nativeUtf8 = encoding === 'utf-8' && !Decoder;
+  const decoded = nativeUtf8 ? globalThis.__n.decodeUtf8(body, true)
+    : encoding === 'utf-8' ? utf8(body) : encoding === 'latin-1' ? latin(body) : utf16(body, encoding === 'utf-16le');
+  if (Array.isArray(decoded)) return { text: decoded[0], encoding, bom, eol: 'crlf', binary: false };
+  if (nativeUtf8 && decoded !== null) return { text: decoded, encoding, bom, eol: 'lf', binary: false };
+  let text = decoded;
   if (text === null) {
     if (bytes.includes(0)) return binary();
     if (coding) throw new Error(`File is not valid ${coding}`);

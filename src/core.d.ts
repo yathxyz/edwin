@@ -2911,6 +2911,7 @@ interface EdNatives {
   inventoryFiles(path: string, skipBuild: boolean, receive: (names: string[] | null, count: number | null) => void): number;
   cancelFileIo(id: number): void;
   decodeUtf8(bytes: Uint8Array): string | null;
+  decodeUtf8(bytes: Uint8Array, normalizeCRLF: true): string | [string] | null;
   encodeUtf8(text: string): Uint8Array;
   withStorageLock(path: string, update: () => void): void;
   writeFile(path: string, text: string | Uint8Array): void;

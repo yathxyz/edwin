@@ -8,7 +8,7 @@
 (defvar brain-note-tags '()
   "Tags for notes created by the CLI. No tags by default; set hiding tags before saving private notes.")
 
-(define (%brain-run args input output cancel)
+(define (%brain-run args input output cancel #!optional max-ms)
   "Run brain with ARGS and INPUT (#f for EOF). OUTPUT receives chunks; CANCEL receives the cancellation procedure."
   (let ((prefix (cond ((not brain-program) '("brain"))
                       ((string? brain-program) (list brain-program))
@@ -18,8 +18,9 @@
       (user-error "Set brain-program to an executable name or a list of an executable and arguments"))
     (unless (and (real? brain-timeout) (> brain-timeout 0) (<= brain-timeout 3600))
       (user-error "Set brain-timeout to a positive number of seconds (at most 3600)"))
-    (%brain-spawn (car prefix) (append (cdr prefix) args) input
-                  (* 1000 (if output (max 300 brain-timeout) brain-timeout)) output cancel)))
+    (let ((ms (* 1000 (if output (max 300 brain-timeout) brain-timeout))))
+      (%brain-spawn (car prefix) (append (cdr prefix) args) input
+                    (if (number? max-ms) (min ms max-ms) ms) output cancel))))
 
 (define (%brain-option name value)
   (string-append "--" name "=" (if (string? value) value (number->string value))))
@@ -44,7 +45,7 @@
    (%brain-tags "tag" (or (assoc-ref fields "tags") (assoc-ref fields "add-tags") '()))
    (%brain-tags "untag" (or (assoc-ref fields "remove-tags") '()))))
 
-(define (%brain-request operation ref fields cancel)
+(define (%brain-request operation ref fields cancel #!optional max-ms)
   "Build and run one of the editor's Brain JSON requests."
   (let* ((body (assoc "body" fields))
          (body-args (if body '("--body-file=-") '()))
@@ -71,7 +72,7 @@
             ((brain-note-set)
              (append '("edit") (%brain-options fields '("expect-revision")) body-args (list "--" ref)))
             (else (user-error "Unknown Brain operation: ~a" operation)))))
-    (%brain-run (cons "--json" args) (if body (or (cdr body) "") #f) #f cancel)))
+    (%brain-run (cons "--json" args) (if body (or (cdr body) "") #f) #f cancel max-ms)))
 
 (define brain--unsigned
   (regexp "not (signed|logged) in|BRAIN_(OWNER_)?TOKEN_FILE is not set|cannot read the token|HTTP 401" "i"))

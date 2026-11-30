@@ -5,8 +5,6 @@
    edwinclient, whose boot is edwind's, Ed.bootServed) main.ts loads this file itself.
 
    EdBootAttach set: load the core without booting it. */
-declare var EdNativeLateFiles: string[];
-
 (function () {
 'use strict';
 const N = globalThis.__n;
@@ -16,8 +14,8 @@ const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'gen';
-/* Keep on-demand views, parsers and the served protocol out of the snapshot. Main loads these
-   before user init. The shipped Scheme needs Brain, the grep/Git maps, and declarations for tools. */
+/* Install these after shipped Scheme, as before user init on a live host. Their declarations
+   belong in the snapshot; the buffers and parsers they create still start on demand. */
 const LATE = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'vc-jj', 'lsp-rpc', 'syntax', 'editorconfig', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts', 'display', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
 for (const f of FILES) {
   if (globalThis.EdBootAttach || (!f.startsWith('agent-') && !LATE.includes(f))) N.load(f);
@@ -31,8 +29,10 @@ Ed.hooks.beforeUserInit = () => L.evalText(`(begin
   (for-each (lambda (m) (define-key m "C-z" 'suspend-frame)) (list evil-normal-state-map evil-motion-state-map evil-visual-state-map evil-insert-state-map))
   (global-set-key "C-x C-z" 'suspend-frame)
   (set! require-final-newline #t))`);
-if (!globalThis.EdBootAttach) Ed.boot({ deferUserInit: true });
+if (!globalThis.EdBootAttach) {
+  Ed.boot({ deferUserInit: true });
+  for (const f of LATE) N.load(f);
+}
 globalThis.EdBooted = globalThis.EdBootAttach ? 'loaded' : 'booted';
 globalThis.EdNativeFiles = FILES;
-globalThis.EdNativeLateFiles = LATE;
 })();

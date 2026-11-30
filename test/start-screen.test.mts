@@ -8,10 +8,11 @@ import type { Edwin } from './headless.mts';
 interface ProgramResult { status: 'exited' | 'missing'; code?: number; stdout: string; stderr: string }
 const json = (body: unknown): ProgramResult => ({ status: 'exited', code: 0, stdout: JSON.stringify(body), stderr: '' });
 const missing: ProgramResult = { status: 'missing', stdout: '', stderr: '' };
-const calls: { program: string; args: string[]; input: string | null }[] = [];
+const calls: { program: string; args: string[]; input: string | null; timeout: number }[] = [];
 let agenda: Promise<ProgramResult> = Promise.resolve(missing), init: string | null = null;
 const HOST_DATE = '2026-11-10';
 const TASK = { id: '00000000-0000-4000-8000-000000000001', kind: 'task', title: 'Pay the invoice', revision: 1, number: 1, body: 'Due today.\n', props: { state: 'todo', due: HOST_DATE }, tags: [], trust: 'owner' };
+const NEXT = { ...TASK, id: '00000000-0000-4000-8000-000000000002', title: 'Prepare tomorrow', number: 2, props: { state: 'next' } };
 const disk = new Map<string, string>([
   ['/w/alpha/deep/first.txt', 'First file\n'], ['/w/alpha/older.txt', 'Older file\n'],
   ['/w/beta/last.txt', 'Last file\n'], ['/w/unvisited/new.txt', 'Not visited\n'],
@@ -32,8 +33,8 @@ Object.assign(host, {
     list: () => { ++scans; return [...disk.keys()].map(label).sort(); },
     exists: (name: string) => disk.has(absolute(name)),
   },
-  async runProgram(program: string, args: string[], input: string | null) {
-    calls.push({ program, args, input });
+  async runProgram(program: string, args: string[], input: string | null, timeout: number) {
+    calls.push({ program, args, input, timeout });
     if (args[1] === 'agenda') return agenda;
     if (args[1] === 'show' && args[3] === TASK.id) return json(TASK);
     throw new Error('Unexpected Brain argv: ' + JSON.stringify(args));
@@ -66,7 +67,8 @@ test('saved visits render immediately without a directory scan; Enter and digits
   assert.equal(screen.modified, false);
   assert.match(screen.text, /Recent files\n  1\. alpha\/deep\/first\.txt\n  2\. alpha\/older\.txt\n  3\. beta\/last\.txt/);
   assert.match(screen.text, /Recent projects\n  4\. alpha\/\n  5\. beta\//);
-  assert.doesNotMatch(screen.text, /deleted|unvisited|agenda/);
+  assert.doesNotMatch(screen.text, /deleted|unvisited|Today's Brain/);
+  assert.match(screen.text, /Brain agenda unavailable\./);
   const point = screen.pt;
   await key('RET');
   assert.equal(E.current.file, '/w/alpha/deep/first.txt');
@@ -76,12 +78,14 @@ test('saved visits render immediately without a directory scan; Enter and digits
   assert.equal(E.current.file, '/w/alpha/older.txt');
   assert.equal(E.current.text, 'Older file\n');
 
-  pending.resolve(json({ from: HOST_DATE, days: 1, dated: [{ date: HOST_DATE, tasks: [TASK] }], overdue: [], next: [] }));
+  pending.resolve(json({ from: HOST_DATE, days: 1, dated: [{ date: HOST_DATE, tasks: [TASK] }], overdue: [], next: [TASK, NEXT] }));
   await setImmediate();
   assert.equal(E.current.file, '/w/alpha/older.txt', 'a late agenda must not steal focus');
   assert.equal(screen.pt, point);
   assert.match(screen.text, /Today's Brain agenda\n  6\. Pay the invoice/);
-  assert.deepEqual(calls.slice(from), [{ program: 'brain', args: ['--json', 'agenda', '--from=' + HOST_DATE, '--days=1'], input: null }]);
+  assert.match(screen.text, /Next Brain tasks\n  7\. Prepare tomorrow/);
+  assert.equal(screen.text.match(/Pay the invoice/g)?.length, 1);
+  assert.deepEqual(calls.slice(from), [{ program: 'brain', args: ['--json', 'agenda', '--from=' + HOST_DATE, '--days=1'], input: null, timeout: 1000 }]);
   Ed.setWindowBuffer(screen);
   await key('6');
   assert.equal(E.current.mode, 'brain-mode');
@@ -104,7 +108,8 @@ test('Enter on a recent project opens the scoped project picker and visits the s
   assert.equal(E.current.file, '/w/beta/last.txt');
   assert.equal(E.current.text, 'Last file\n');
   await setImmediate();
-  assert.doesNotMatch(screen.text, /Brain agenda/);
+  assert.match(screen.text, /^Brain agenda unavailable\.$/m);
+  assert.doesNotMatch(screen.text, /Today's Brain agenda|Next Brain tasks/);
   L.set('project-root', false);
 });
 
@@ -150,4 +155,45 @@ test('recent projects open their own tabs and reuse a project tab without reopen
   assert.equal(E.sel, project);
   assert.equal(E.current.file, '/w/beta/last.txt');
   assert.equal(E.mini, null);
+});
+
+test('project rows use the working directory repository and are interactive', async () => {
+  const files = Ed.host.files, original = files.tree;
+  files.tree = {
+    entry: (name: string) => name === '/w/.git' ? { kind: 'dir' } : null,
+    names: () => [],
+  };
+  L.set('project-root', false);
+  try {
+    const screen = show([]);
+    assert.match(screen.text, /Project: \/w\n  Find project file\n  Search project\n  Git status/);
+    screen.pt = Ed.lineStartB(screen, screen.text.split('\n').indexOf('  Search project') + 1);
+    await key('RET');
+    assert.equal(E.mini.prompt, 'Find regexp in "/w": ');
+    await key('C-g');
+    screen.pt = Ed.lineStartB(screen, screen.text.split('\n').indexOf('  Find project file') + 1);
+    await key('RET');
+    assert.equal(E.mini.prompt, 'Find file in /w: ');
+    await key('C-g');
+  } finally {
+    files.tree = original;
+  }
+});
+
+test('Scheme sections can move Brain above a custom command without moving point off that command', async () => {
+  const original = L.get('edwin-start-screen-sections'), pending = Promise.withResolvers<ProgramResult>();
+  agenda = pending.promise;
+  L.evalText(`(set! edwin-start-screen-sections '(brain ("Workspace" ("Scratch" edwin-start-screen-scratch)) keys))`);
+  try {
+    const screen = show([]);
+    assert.match(screen.text, /Brain agenda unavailable\.\n\nWorkspace\n  Scratch\n\nKeys/);
+    assert.doesNotMatch(screen.text, /Recent files/);
+    pending.resolve(json({ from: HOST_DATE, dated: [], next: [NEXT] }));
+    await setImmediate();
+    assert.match(screen.text, /Next Brain tasks\n  1\. Prepare tomorrow\n\nWorkspace/);
+    await key('RET');
+    assert.equal(E.current.name, '*scratch*');
+  } finally {
+    L.set('edwin-start-screen-sections', original);
+  }
 });

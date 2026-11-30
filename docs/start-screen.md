@@ -1,0 +1,18 @@
+# Start screen
+
+Standalone Edwin opens `*Edwin*` with no file, directory, piped input or restored session. `RET` runs the command on the current line, `1`–`9` open the numbered entries, and `q` opens `*scratch*`. The screen shows the keys for your key scheme. Opening a file replaces the screen in the selected window.
+
+Recent projects are inferred from recent visits, using repository roots where available. A configured `project-root` takes precedence for file finding and project search. Git status uses the Git repository around the working directory. On desktop, Edwin asks the configured `brain` program for today's agenda and next tasks in the background, with a one-second maximum. Missing, signed-out and timed-out Brain clients show only `Brain agenda unavailable.`
+
+Paste this into `init.scm` to move the project actions to the top, add a section of your own and omit Brain:
+
+```scheme
+(set! edwin-start-screen-sections
+      '(project
+        ("My workspace"
+         ("Open a directory" dired)
+         ("Evaluate Scheme" eval-expression))
+        files projects keys changes))
+```
+
+The built-in sections are `files`, `projects`, `project`, `brain`, `keys`, and `changes`. A custom section is `(TITLE (LABEL COMMAND) ...)`: labels and titles are strings; commands are the same interactive commands you can run with `M-x`. You can use commands defined earlier in your init. Put `(set! edwin-start-screen #f)` in your init to start in scratch instead.

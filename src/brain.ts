@@ -13,11 +13,12 @@
    in legacy mode it follows edwind's task feed. A new task is written
    in a Markdown buffer of its own, its fields in the front matter (brain-task-capture). */
 interface BrainPickerRow { id: string; kind: string; title: string; annotation: string }
+interface BrainStartTask { id: string; title: string }
 declare var EdBrainPicker: {
   search(query?: string): Promise<readonly BrainPickerRow[]>;
   preview(id: string): Promise<string>;
   open(id: string): Promise<EdBuffer | false>;
-  today(): Promise<readonly { id: string; title: string }[] | null>;
+  startAgenda(): Promise<{ today: BrainStartTask[]; next: BrainStartTask[] } | null>;
 };
 
 /* A row of brain-titles: ALIAS is the alias that matched when the title did not, ORG_ID the node's Org id when
@@ -146,12 +147,12 @@ if (Ed.host.kind === 'native') L.D('%brain-auth', 'COMMAND', 'Run a Brain authen
 
 const whoami = () => L.call('%brain-run', [L.listOf(['--json', 'whoami']), false, false, false]);
 
-async function cliReply(cmd: string, ref: unknown, fields: unknown, onCancel?: (cancel: () => void) => void): Promise<BrainReply> {
+async function cliReply(cmd: string, ref: unknown, fields: unknown, onCancel?: (cancel: () => void) => void, maxMs?: number): Promise<BrainReply> {
   try {
     const entries = Object.entries(isObj(fields) ? fields : {}).map(([key, v]) =>
       L.S.cons(key.replace(/_/g, '-'), Array.isArray(v) ? L.listOf(v) : v === null ? false : v as SchemeValue));
     const cancel = onCancel ? ([fn]: SchemeValue[]) => { onCancel(() => { L.apply(fn); }); return false; } : false;
-    const result = await L.call('%brain-request', [intern(cmd), typeof ref === 'string' ? ref : false, L.listOf(entries), cancel]);
+    const result = await L.call('%brain-request', [intern(cmd), typeof ref === 'string' ? ref : false, L.listOf(entries), cancel, maxMs ?? false]);
     return jsonReply(result);
   } catch (e) {
     return { error: { condition: 'brain-unavailable', report: Ed.errorText(e) } };
@@ -1093,16 +1094,23 @@ globalThis.EdBrainPicker = {
     return n.body ?? oneLine(n.title);
   },
   open,
-  async today() {
-    if (!useCli() && !attached()) return null;
+  async startAgenda() {
+    if (!useCli()) return null;
     const from = Org.strftime('%F', Org.ORG.now());
-    const { value } = await reply('brain-agenda', { from, days: 1 });
-    if (!isObj(value) || !Array.isArray(value.dated)) return null;
-    const unique = new Map<string, { id: string; title: string }>();
-    for (const d of value.dated) if (isObj(d) && d.date === from) {
-      for (const t of tasksOf(d.tasks)) unique.set(t.id, { id: t.id, title: oneLine(t.title) || refOfTask(t) });
-    }
-    return [...unique.values()];
+    // Startup only probes the local CLI; never falls back to a daemon or displays its diagnostics.
+    const { value } = await cliReply('brain-agenda', null, { from, days: 1 }, undefined, 1000);
+    if (!isObj(value) || !Array.isArray(value.dated) || !Array.isArray(value.next)) return null;
+    const today: BrainStartTask[] = [], next: BrainStartTask[] = [], seen = new Set<string>();
+    const add = (rows: BrainStartTask[], tasks: unknown) => {
+      for (const t of tasksOf(tasks)) {
+        if (seen.has(t.id)) continue;
+        seen.add(t.id);
+        rows.push({ id: t.id, title: oneLine(t.title) || refOfTask(t) });
+      }
+    };
+    for (const d of value.dated) if (isObj(d) && d.date === from) add(today, d.tasks);
+    add(next, value.next);
+    return { today, next };
   },
 };
 globalThis.Brain = {
