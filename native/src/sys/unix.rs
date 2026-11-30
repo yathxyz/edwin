@@ -161,6 +161,40 @@ fn stamp(m: &std::fs::Metadata) -> String {
     format!("{}:{}:{}:{}:{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
 }
 
+/// Open without reading, then compare the stamp of the actual object that will be used by the child.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_process_path(
+    path: &Path,
+    expected: &str,
+    directory: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::FromRawFd;
+
+    if !path.is_absolute() {
+        return Err(Error::new(ErrorKind::InvalidInput, "expected an absolute path"));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | if directory { libc::O_DIRECTORY } else { 0 })
+        .open(path)?;
+    let st = file.metadata()?;
+    let expected_kind = if directory { st.is_dir() } else { st.is_file() && st.mode() & 0o111 != 0 };
+    if !expected_kind || stamp(&st) != expected {
+        return Err(Error::new(ErrorKind::InvalidData, "reviewed path changed"));
+    }
+    if file.as_raw_fd() >= 3 {
+        return Ok(file);
+    }
+    // Do not let Command's child-side standard I/O setup overwrite the pinned descriptor.
+    // SAFETY: fcntl duplicates the live descriptor; on success the new descriptor is ours.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
 pub fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::metadata(a), std::fs::metadata(b)) {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),

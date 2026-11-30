@@ -3,7 +3,7 @@ import { ACP_PROTOCOL_VERSION, AcpPeer, acpPermissionPreview } from './ai-acp-pr
 import type { AcpPermissionRequest } from './ai-acp-protocol.mts';
 import { installAcpPipe } from './ai-acp-pipe.mts';
 import type { Pipe } from './ai-acp-pipe.mts';
-import type { Client } from './session.mts';
+import type { EditorFrame } from './session.mts';
 import type { SchemeValue, Server } from './main.mts';
 import { Aborted } from './threads.mts';
 import type { SchemeGen } from './threads.mts';
@@ -15,7 +15,7 @@ type Envelope = { requestId: number; messageCount: number; toolCount: number; so
 export type ExternalReview = { kind: 'ai-tool' | 'ai-disclosure'; preview: string }
   | { kind: 'ai-launch'; preview: string; launch: Pipe['review']; open(): Promise<void> };
 export interface ExternalJob {
-  client: Client | null;
+  frame: EditorFrame | null;
   job: EdJob<SchemeValue>;
   session: SchemeValue;
   check(): void;
@@ -28,7 +28,7 @@ interface ExternalApi {
   start(name: string, run: (cancel: object) => SchemeGen, session: SchemeValue): EdJob<SchemeValue>;
   destination(value: SchemeValue, session: SchemeValue): () => Delivery | null;
   chatDestination(session: SchemeValue): SchemeValue;
-  message(text: string): SchemeValue;
+  message(text: string, typed?: boolean): SchemeValue;
   requestId(): number;
   sessions: {
     assertOpen(s: SchemeValue): void;
@@ -46,7 +46,7 @@ interface ExternalApi {
   };
 }
 type Config = { argv: string[]; cwd: string; recipient: string; resolver: SchemeValue };
-type Remote = { config: Config; owner: Client; peer?: AcpPeer; id?: string; canLoad: boolean; job?: EdJob<SchemeValue> };
+type Remote = { config: Config; owner: EditorFrame; unwatch?: () => void; peer?: AcpPeer; id?: string; canLoad: boolean; job?: EdJob<SchemeValue> };
 type Lane = { selected: Config | null; cut: number; generation: number; remote?: Remote };
 const TURN_MS = 180_000, LAUNCH_MS = 15_000, CANCEL_GRACE_MS = 200;
 const PROMPT_BYTES = 64 * 1024, PROGRAM_INPUT = 2048;
@@ -58,7 +58,7 @@ export function installAiExternal(server: Server, api: ExternalApi) {
   const pipes = installAcpPipe(server);
   const configs = new WeakMap<object, Config>();
   const lanes = new WeakMap<object, Lane>();
-  const live = new Map<Client, Set<Remote>>();
+  const live = new Map<EditorFrame, Set<Remote>>();
   const localJobs = new WeakMap<object, Set<EdJob<SchemeValue>>>();
   const error = (text: string) => new S.SchemeError('user-error', text, []);
   const sym = (name: string) => S.intern(name);
@@ -101,6 +101,7 @@ export function installAiExternal(server: Server, api: ExternalApi) {
     return s;
   }
   function detach(remote: Remote) {
+    remote.unwatch?.();
     remote.job?.cancel();
     if (!remote.job) remote.peer?.close();
     const owned = live.get(remote.owner);
@@ -128,10 +129,7 @@ export function installAiExternal(server: Server, api: ExternalApi) {
       lanes.delete(session);
     }
   });
-  server.onDisconnect(client => {
-    const owned = live.get(client);
-    if (owned) for (const remote of owned) detach(remote);
-  });
+  // Individual logical frames retire their own children on close.
 
   function* wait<T>(promise: Promise<T>, deadline: number, why: string): Gen<T> {
     const timesOut = Promise.withResolvers<never>();
@@ -139,10 +137,10 @@ export function installAiExternal(server: Server, api: ExternalApi) {
     try { return (yield new S.Block(Promise.race([promise, timesOut.promise]), why)) as T; }
     finally { clearTimeout(timer); }
   }
-  function assertOwner(job: ExternalJob): Client {
+  function assertOwner(job: ExternalJob): EditorFrame {
     job.check();
-    const owner = job.client;
-    if (!owner || owner.closed || owner.caps.aiProcess !== true) throw error('External AI requires a live attached desktop frame');
+    const owner = job.frame;
+    if (!owner || owner.closed || owner.client.caps.aiProcess !== true) throw error('External AI requires a live attached desktop frame');
     return owner;
   }
   function* launch(job: ExternalJob, pipe: Pipe, preview = ''): Gen<void> {
@@ -221,13 +219,15 @@ export function installAiExternal(server: Server, api: ExternalApi) {
       if (owned.size >= 4) throw error('Too many external sessions on this frame; close one before starting another');
       s.remote = remote = { config, owner, canLoad: false };
       owned.add(remote);
+      const connection = remote;
+      remote.unwatch = owner.onClose(() => detach(connection));
     }
     remote.job = job.job;
     let pipe: Pipe | undefined, peer = remote.peer, delivery: Delivery | null = null;
     let sent = false, success = false, activePrompt = false;
     try {
       if (!peer) {
-        pipe = pipes.prepare(owner, { argv: config.argv, cwd: config.cwd, recipient: config.recipient, mode: 'acp' });
+        pipe = pipes.prepare(owner.client, { argv: config.argv, cwd: config.cwd, recipient: config.recipient, mode: 'acp' });
         yield* launch(job, pipe);
         check();
         peer = new AcpPeer(pipe);
@@ -256,7 +256,7 @@ export function installAiExternal(server: Server, api: ExternalApi) {
       }
       check();
       if (!remote.id) throw error('ACP agent did not open a session');
-      if (!exported) yield* sessions.append(session, 'message', api.message(text));
+      if (!exported) yield* sessions.append(session, 'message', input);
       check();
       delivery = begin();
       const stream = peer.call('session/prompt', { sessionId: remote.id, prompt: [{ type: 'text', text }] });
@@ -333,7 +333,7 @@ export function installAiExternal(server: Server, api: ExternalApi) {
       const envelope = { requestId: api.requestId(), messageCount: input ? 1 : 0, toolCount: 0, sourceIds: [] };
       const check = () => { assertOwner(job); };
       yield* context.transportBefore(scope, 'send', envelope, check);
-      const pipe = pipes.prepare(owner, { argv: command, cwd: absolute(dir), recipient: 'local-program', mode: 'program' });
+      const pipe = pipes.prepare(owner.client, { argv: command, cwd: absolute(dir), recipient: 'local-program', mode: 'program' });
       try {
         yield* launch(job, pipe, `Stdin (literal): ${JSON.stringify(input)}`);
         if (input) pipe.write(input);
@@ -367,13 +367,13 @@ export function installAiExternal(server: Server, api: ExternalApi) {
       };
       void job.promise.then(retire, retire);
     },
-    submit(session: SchemeValue, text: string | false) {
+    submit(session: SchemeValue, text: string | false, typed = false) {
       const s = lanes.get(session), config = s?.selected;
       if (!config) return false;
-      const caller = server.threads.current?.client;
-      if (!caller || caller.kind !== 'frame' || caller.caps.aiProcess !== true) throw error('External AI requires a live attached desktop frame');
+      const caller = server.threads.current?.frame;
+      if (!caller || caller.closed || caller.client.caps.aiProcess !== true) throw error('External AI requires a live attached desktop frame');
       const exportData = text === false ? sessions.typedExport(session) : undefined;
-      const message = api.message(exportData?.text ?? String(text)), dest = api.chatDestination(session);
+      const message = api.message(exportData?.text ?? String(text), typed && !exportData), dest = api.chatDestination(session);
       const generation = s.generation;
       return api.start('AI external agent', cancel => run(config, session, message, dest, cancel, exportData, () => {
         if (s.selected !== config || s.generation !== generation) throw error('The AI chat driver changed before this turn finished');

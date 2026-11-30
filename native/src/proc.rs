@@ -13,13 +13,15 @@
 //! reaches what it started too; it inherits no descriptor but its three.
 
 use crate::program::Pipes;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
 use std::process::{Child as StdChild, Command};
 use std::time::{Duration, Instant};
 
@@ -42,6 +44,8 @@ const WRITE_CALLS: usize = 16;
 pub struct Spec {
     pub argv: Vec<OsString>,
     pub cwd: Option<OsString>,
+    /// Both are required for a reviewed launch; argv[0] and cwd are the paths to open and check.
+    pub pin: Option<PathStamps>,
     /// Changes to the inherited environment: a value set, None removed.
     pub env: Vec<(OsString, Option<OsString>)>,
     /// Apply env to an initially empty environment instead of inheriting the editor's environment.
@@ -57,6 +61,11 @@ pub struct Spec {
     pub raw_stdout: bool,
     /// Standard error into the output pipe, interleaved as written (compile).
     pub merge: bool,
+}
+
+pub struct PathStamps {
+    pub executable: String,
+    pub cwd: String,
 }
 
 /// How a child ended.
@@ -134,6 +143,93 @@ fn os_msg(e: &std::io::Error) -> String {
     m.split(" (os error").next().unwrap_or(&m).to_string()
 }
 
+struct PinnedPaths {
+    executable: std::fs::File,
+    cwd: std::fs::File,
+}
+
+impl PinnedPaths {
+    fn open(program: &OsStr, cwd: Option<&OsStr>, stamps: &PathStamps) -> Result<Self, String> {
+        let cwd = cwd.ok_or("a reviewed process requires a working directory")?;
+        let open = |path: &OsStr, stamp: &str, directory| {
+            crate::sys::open_process_path(Path::new(path), stamp, directory)
+                .map_err(|e| format!("cannot pin {}: {}", path.to_string_lossy(), os_msg(&e)))
+        };
+        Ok(Self {
+            executable: open(program, &stamps.executable, false)?,
+            cwd: open(cwd, &stamps.cwd, true)?,
+        })
+    }
+
+    fn configure(self, cmd: &mut Command, spec: &Spec) -> io::Result<()> {
+        let argv = ExecStrings::new(
+            spec.argv.iter().map(|a| CString::new(a.as_bytes())).collect::<Result<_, _>>()?,
+        );
+        // Command's pre-exec hooks run before it installs the requested environment.
+        let mut env = BTreeMap::new();
+        if !spec.clear_env {
+            env.extend(std::env::vars_os().map(|(k, v)| (Cow::Owned(k), Cow::Owned(v))));
+        }
+        for (k, v) in &spec.env {
+            if let Some(v) = v {
+                env.insert(Cow::Borrowed(k.as_os_str()), Cow::Borrowed(v.as_os_str()));
+            } else {
+                env.remove(k.as_os_str());
+            }
+        }
+        let envp = ExecStrings::new(
+            env.into_iter().map(|(k, v)| {
+                let mut kv = Vec::with_capacity(k.len() + v.len() + 2);
+                kv.extend_from_slice(k.as_bytes());
+                kv.push(b'=');
+                kv.extend_from_slice(v.as_bytes());
+                CString::new(kv)
+            }).collect::<Result<_, _>>()?,
+        );
+        // SAFETY: no allocations after fork. The files and C strings stay live in the hook;
+        // both pinned descriptors are CLOEXEC, as are all the non-stdio descriptors marked in
+        // the session hook. Always return an error if exec fails; never fall back to a pathname.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fchdir(self.cwd.as_raw_fd()) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                libc::syscall(
+                    libc::SYS_execveat, self.executable.as_raw_fd(), c"".as_ptr(),
+                    argv.as_ptr(), envp.as_ptr(), libc::AT_EMPTY_PATH,
+                );
+                // Linux refuses shebang scripts at a CLOEXEC fd, since their interpreter would
+                // need the descriptor after exec. Do not clear CLOEXEC to make them run.
+                Err(io::Error::last_os_error())
+            });
+        }
+        Ok(())
+    }
+}
+
+struct ExecStrings {
+    _strings: Vec<CString>,
+    pointers: Vec<*const libc::c_char>,
+}
+
+impl ExecStrings {
+    fn new(strings: Vec<CString>) -> Self {
+        let mut pointers = Vec::with_capacity(strings.len() + 1);
+        pointers.extend(strings.iter().map(|s| s.as_ptr()));
+        pointers.push(std::ptr::null());
+        Self { _strings: strings, pointers }
+    }
+
+    fn as_ptr(&self) -> *const *const libc::c_char {
+        self.pointers.as_ptr()
+    }
+}
+
+// SAFETY: each pointer refers to immutable bytes owned by this struct; moving a CString does
+// not move its allocation, and the pointer array is neither modified nor exposed to safe code.
+unsafe impl Send for ExecStrings {}
+unsafe impl Sync for ExecStrings {}
+
 /// Start ARGV. Err says why it could not run (no such program, a directory that is not there, too many).
 pub fn spawn(spec: Spec) -> Result<u32, String> {
     let Some(program) = spec.argv.first() else {
@@ -150,25 +246,48 @@ pub fn spawn(spec: Spec) -> Result<u32, String> {
             return Err(format!("not an environment variable's name: {k:?}"));
         }
     }
-    let err = |e: std::io::Error| format!("cannot run {}: {}", program.to_string_lossy(), os_msg(&e));
-    let mut cmd = Command::new(program);
-    cmd.args(&spec.argv[1..]);
-    if let Some(d) = &spec.cwd {
-        cmd.current_dir(d);
-    }
-    if spec.clear_env {
-        cmd.env_clear();
-    }
-    for (k, v) in &spec.env {
-        match v {
-            Some(v) => cmd.env(k, v),
-            None => cmd.env_remove(k),
-        };
+    let pinned = spec.pin.as_ref()
+        .map(|stamps| PinnedPaths::open(program, spec.cwd.as_deref(), stamps))
+        .transpose()?;
+    spawn_opened(spec, pinned)
+}
+
+fn spawn_opened(spec: Spec, pinned: Option<PinnedPaths>) -> Result<u32, String> {
+    let program = &spec.argv[0];
+    let err = |e: io::Error| format!("cannot run {}: {}", program.to_string_lossy(), os_msg(&e));
+    // The hook will always exec by descriptor or report an error, never invoke a dummy program.
+    let mut cmd = Command::new(if pinned.is_some() { OsStr::new("/") } else { program });
+    let reviewed = pinned.is_some();
+    if !reviewed {
+        cmd.args(&spec.argv[1..]);
+        if let Some(d) = &spec.cwd {
+            cmd.current_dir(d);
+        }
+        if spec.clear_env {
+            cmd.env_clear();
+        }
+        for (k, v) in &spec.env {
+            match v {
+                Some(v) => cmd.env(k, v),
+                None => cmd.env_remove(k),
+            };
+        }
     }
     let Pipes { stdin, output: [out, err_out] } =
         Pipes::new(&mut cmd, true, spec.merge).map_err(err)?;
     crate::sys::configure_child_session(&mut cmd, true);
-    let child = cmd.spawn().map_err(err)?;
+    if let Some(paths) = pinned {
+        paths.configure(&mut cmd, &spec).map_err(err)?;
+    }
+    let child = cmd.spawn().map_err(|e| {
+        if reviewed && e.raw_os_error() == Some(libc::ENOENT) {
+            format!("cannot run {}: pinned launch needs a native executable with an available loader; \
+                for a script, approve its native interpreter and pass the script as an argument",
+                program.to_string_lossy())
+        } else {
+            err(e)
+        }
+    })?;
     // The child's ends, which the parent must not hold (or no EOF ever comes), go with the command.
     drop(cmd);
     let p = Proc {
@@ -646,6 +765,7 @@ pub fn kill_all() {
 mod tests {
     use super::*;
     use crate::sys;
+    use std::os::unix::fs::PermissionsExt;
 
     /// The tests share the signal pipe (one per process): one at a time, so none takes another's wake-up.
     pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -775,6 +895,103 @@ mod tests {
         assert_eq!(finish(id, LONG).0, "$HOME; touch x `id`\n");
     }
 
+    struct PinTestDir(std::path::PathBuf);
+
+    impl PinTestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join("edwin-proc-pin.XXXXXXXX");
+            let mut name = path.as_os_str().as_bytes().to_vec();
+            name.push(0);
+            // SAFETY: mkdtemp writes the suffix of this private, writable C string.
+            let dir = unsafe { libc::mkdtemp(name.as_mut_ptr().cast()) };
+            assert!(!dir.is_null(), "{}", io::Error::last_os_error());
+            Self(OsStr::from_bytes(&name[..name.len() - 1]).into())
+        }
+    }
+
+    impl Drop for PinTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_shell() -> std::path::PathBuf {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("sh"))
+            .find(|path| path.is_file())
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+    }
+
+    #[test]
+    fn reviewed_launch_uses_the_opened_executable_and_cwd_after_replace() {
+        let _g = serial();
+        let root = PinTestDir::new();
+        let exe = root.0.join("reviewed");
+        let cwd = root.0.join("work");
+        std::fs::copy(test_shell(), &exe).unwrap();
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(cwd.join("marker"), b"").unwrap();
+        let pin = PathStamps {
+            executable: sys::file_stamp(&exe).unwrap(),
+            cwd: sys::directory_stamp(&cwd).unwrap(),
+        };
+        let opened = PinnedPaths::open(exe.as_os_str(), Some(cwd.as_os_str()), &pin).unwrap();
+
+        std::fs::rename(&cwd, root.0.join("original-work")).unwrap();
+        std::fs::create_dir(&cwd).unwrap();
+        assert!(PinnedPaths::open(exe.as_os_str(), Some(cwd.as_os_str()), &pin).is_err());
+        std::fs::rename(&exe, root.0.join("original-executable")).unwrap();
+        std::fs::write(&exe, b"\0").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(sys::open_process_path(&exe, &pin.executable, false).is_err());
+
+        let command = format!(
+            r#"test -f marker && test ! -e /proc/self/fd/{} && test ! -e /proc/self/fd/{} && printf '%s\n' "$0" "$EDWIN_PIN_TEST""#,
+            opened.executable.as_raw_fd(), opened.cwd.as_raw_fd(),
+        );
+        let id = spawn_opened(
+            Spec {
+                argv: vec![exe.clone().into_os_string(), "-c".into(), command.into()],
+                cwd: Some(cwd.into_os_string()),
+                pin: Some(pin),
+                clear_env: true,
+                env: vec![("EDWIN_PIN_TEST".into(), Some("literal value".into()))],
+                timeout: Some(LONG),
+                ..Spec::default()
+            },
+            Some(opened),
+        )
+        .unwrap();
+        let (out, err, exit) = finish(id, LONG);
+        assert_eq!(exit.code, Some(0), "{err}");
+        assert_eq!(out, format!("{}\nliteral value\n", exe.display()));
+    }
+
+    #[test]
+    fn reviewed_launch_refuses_shebang_instead_of_leaking_descriptors() {
+        let _g = serial();
+        let root = PinTestDir::new();
+        let exe = root.0.join("script");
+        let shell = test_shell();
+        std::fs::write(&exe, format!("#!{}\nexit 0\n", shell.display())).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = spawn(Spec {
+            argv: vec![exe.clone().into_os_string()],
+            cwd: Some(root.0.clone().into_os_string()),
+            pin: Some(PathStamps {
+                executable: sys::file_stamp(&exe).unwrap(),
+                cwd: sys::directory_stamp(&root.0).unwrap(),
+            }),
+            ..Spec::default()
+        }).unwrap_err();
+        assert!(error.contains("approve its native interpreter"), "{error}");
+        assert_eq!(count(), 0);
+        let id = run(&[exe.to_str().unwrap()], |_| {});
+        assert_eq!(finish(id, LONG).2.code, Some(0));
+    }
+
     #[test]
     fn error_status_cwd_env_and_merge() {
         let _g = serial();
@@ -817,13 +1034,7 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         let _g = serial();
-        let path = std::env::var_os("PATH").unwrap();
-        let sh = std::env::split_paths(&path)
-            .map(|dir| dir.join("sh"))
-            .find(|path| path.is_file())
-            .unwrap()
-            .canonicalize()
-            .unwrap();
+        let sh = test_shell();
         let root = std::env::temp_dir().join(format!("edwin-proc-raw-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let cwd = root.join(std::ffi::OsStr::from_bytes(b"cwd-\xff"));

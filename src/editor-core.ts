@@ -3688,10 +3688,10 @@ function windowState(w: EdWindow): EcWindowState {
   const b = w.buffer, selected = w === E.sel && FS() === (E.frame || E.implicit);
   const look: EdLook = hooks.look ? hooks.look(b, w) : {};
   const nums = L.get('display-line-numbers');
-  const numbers = nums === intern('relative') ? 'relative' : truthy(nums) && nums !== NIL ? 'absolute' : null;
+  const numbers = w.previewLayout ? null : nums === intern('relative') ? 'relative' : truthy(nums) && nums !== NIL ? 'absolute' : null;
   const comparison = globalThis.EdSideDiff?.active(w);
-  const centered = !comparison && truthy(localValue(b, 'centered-view-enabled'));
-  const nowrap = !!comparison || !!b.fileFormat?.binary || (truthy(L.get('truncate-lines')) && !truthy(localValue(b, 'visual-line-enabled')));
+  const centered = !w.previewLayout && !comparison && truthy(localValue(b, 'centered-view-enabled'));
+  const nowrap = !w.previewLayout && (!!comparison || !!b.fileFormat?.binary || (truthy(L.get('truncate-lines')) && !truthy(localValue(b, 'visual-line-enabled'))));
   const active = selected && !E.mini && E.focused;
   const cursors = globalThis.EdCursors, primaryRegion = cursors?.primaryRegion(w);
   const pt = selected ? b.pt : Math.min(primaryRegion?.pt ?? w.pt, b.rope.length);
@@ -3768,6 +3768,10 @@ function addInlineAssets(f: EdFrame, b: EdBuffer, lines: EcRendered, width: numb
   return found;
 }
 function renderWindow(f: EdFrame, w: EdWindow) {
+  if (w.previewLayout) {
+    const m = metrics(w);
+    w.previewLayout(Math.floor(m.cw / m.ch));
+  }
   const st = windowState(w), { b, selected, look, numbers, centered, nowrap, pt, opts } = st, view = w.view as EcView;
   const total = lineCountB(b);
   /* Style and class writes only when they change: each one dirties style and layout. */

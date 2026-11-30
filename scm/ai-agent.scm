@@ -31,9 +31,10 @@
   "Queue TEXT on a loopback SESSION. TOOLS are explicit and OPTIONS may scope file buffers."
   (unless (%ai-loopback-backend? backend) (user-error "AI tool turns require a loopback backend"))
   (when (string-null? (string-trim text)) (user-error "Enter an AI message first"))
-  (let ((dest (ai-destination 'chat (cons session (ai-chat-view session)))))
+  (let ((dest (ai-destination 'chat (cons session (ai-chat-view session))))
+        (prompt (%ai-interactive-message text)))
     (ai-start "AI agent" (lambda (cancel)
-                           (let ((r (ai-run-turn session (ai-message 'user text) tools backend options resolver dest cancel)))
+                           (let ((r (ai-run-turn session prompt tools backend options resolver dest cancel)))
                              (let ((c (assq-ref r 'condition))) (if c (user-error (condition/report-string c)) r)))) session)))
 
 (define (ai-agent--submit text)

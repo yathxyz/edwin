@@ -151,7 +151,9 @@ export class EditClient {
     if (i >= 0) { const [w] = this.waiters.splice(i, 1); w.resolve(msg); } else this.queue.push(msg);
   }
   sendRaw(obj: Msg): void { this.sock.write(JSON.stringify(obj) + '\n'); }
-  send(obj: Msg): void { this.sendRaw(obj); }
+  send(obj: Msg): void {
+    this.sendRaw((obj.t === 'call' || obj.t === 'answer') && this.kind === 'frame' && !Object.hasOwn(obj, 'frame') ? { ...obj, frame: 1 } : obj);
+  }
   /* The next message matching PRED (queued or future). */
   next(pred: (m: Msg) => boolean = () => true, timeout = 10000): Promise<Msg> {
     const i = this.queue.findIndex(pred);

@@ -215,6 +215,14 @@ test('threaded ranged substitute commits only on its original revision', async t
   });
 });
 
+async function standalonePrompt(prefix: string, masked = false) {
+  const deadline = Date.now() + 2500;
+  while (!(masked ? ed.E.prompt : ed.E.mini?.prompt)?.startsWith(prefix)) {
+    if (Date.now() >= deadline) assert.fail(`Missing prompt: ${prefix}`);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+}
+
 test('standalone gptel sends through the registered Scheme backend, not a stale adapter of the same name', { timeout: 5000 }, async t => {
   const name = 'backend-cutover', old = 'https://fixture.invalid/old', endpoint = 'https://fixture.invalid/new';
   const requests: { url: string; model: string }[] = [];
@@ -230,19 +238,138 @@ test('standalone gptel sends through the registered Scheme backend, not a stale 
   assert.equal(ed.eval(`(ai-register-backend! cutover)`), ed.eval(`(ai-backend-ref '${name})`));
   assert.equal(fetch.mock.callCount(), 0, 'configuration does not contact any endpoint');
   const preset = ed.L.get('gptel-preset'), backend = ed.L.get('gptel-backend');
+  const frame = ed.E.frame ?? ed.E.implicit;
   try {
     await fresh();
     ed.L.set('gptel-preset', 'default'); ed.L.set('gptel-backend', name);
     await ed.type('iA typed prompt');
-    await ed.keys('C-c i');
-    const job = ed.Ed.jobs.list().find((j: Edwin) => j.owner === ed.E.current && j.kind === 'ai');
+    const b = ed.E.current;
+    for (const key of ['C-c', 'i']) ed.Ed.feedKey(key);
+    await standalonePrompt('Send the reviewed request?');
+    const job = ed.Ed.jobs.list().find((j: Edwin) => j.owner === b && j.kind === 'ai');
     assert.ok(job, 'the existing insert-state binding started a job');
+    assert.match(frame.preview.buffer.text, /outside the edwind source rules.*new[\s\S]*A typed prompt/s);
+    assert.deepEqual(requests, [], 'no transport before review');
+    await ed.type('yes\n');
     await job.promise;
     assert.match(ed.text(), /recorded backend reply/);
     assert.deepEqual(requests, [{ url: endpoint, model: 'new' }]);
   } finally {
     ed.L.set('gptel-preset', preset); ed.L.set('gptel-backend', backend);
     await ed.keys('ESC');
+  }
+});
+
+test('standalone credentials stay with the selected origin and failures do not disclose provider text', { timeout: 5000 }, async t => {
+  const { EdAI: ai } = globalThis as Globals, name = 'origin-fixture', fallback = 'origin-fallback';
+  const origin = 'https://old-origin.invalid', other = 'https://other-origin.invalid';
+  const key = 'recorded-key-fixture', oldSlot = 'lmacs:secret:gptel/' + name;
+  const backend = ed.L.get('gptel-backend'), fallbacks = ed.L.get('gptel-fallback-backends');
+  const register = (n: string, url: string) => ed.eval(`(gptel-make-openai "${n}" :url ${JSON.stringify(url)} :models '("fixture"))`);
+  const posts: Array<{ url: string; key: boolean; redirect: RequestInit['redirect'] }> = [];
+  let status = 200;
+  t.mock.method(globalThis, 'fetch', async (url: string, opts: RequestInit) => {
+    posts.push({ url, key: new Headers(opts.headers).get('authorization') === `Bearer ${key}`, redirect: opts.redirect });
+    if (status === 307) return new Response(null, { status, headers: { location: other + '/redirected' } });
+    if (status !== 200) return Response.json({ error: { message: `upstream echoed ${key}` } }, { status });
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] });
+  });
+  const request = async (accept = true) => {
+    const result: Promise<Edwin> = ai.send(ai.buildRequest({ backend: name }, [{ role: 'user', content: 'synthetic prompt' }]), { onText() {} });
+    void result.catch(() => {});
+    await standalonePrompt('Send the reviewed request?');
+    await ed.type(accept ? 'yes\n' : 'no\n');
+    return result;
+  };
+  try {
+    for (const url of [' https://fixture.invalid/x', 'https:fixture.invalid/x', 'https://fake-user:fake-pass@fixture.invalid/x',
+      'https://fake-user:fake-pass\\@fixture.invalid/x', 'https:///fixture.invalid/x', 'https://fixture.invalid/x?key=fake-pass']) {
+      assert.throws(() => register(name, url), e => /absolute HTTP\(S\)/.test(ed.Ed.errorText(e)) && !ed.Ed.errorText(e).includes('fake-pass'));
+    }
+    for (const invalid of ['"fake-pass"', '(lambda () "fake-pass")'])
+      assert.throws(() => ed.eval(`(gptel-make-openai "${name}" :url "${origin}/v1" :key ${invalid})`),
+        e => /gptel-set-api-key/.test(ed.Ed.errorText(e)) && !ed.Ed.errorText(e).includes('fake-pass'));
+    register(name, origin + '/v1');
+    ed.L.set('gptel-backend', name);
+    ed.host.storage.set(oldSlot, key);
+    await request();
+    assert.equal(posts.at(-1)?.key, false, 'name-only storage is not read');
+    await assert.rejects(request(false), /request declined/);
+    assert.equal(posts.length, 1);
+
+    ed.Ed.feedKey('<cmd:gptel-set-api-key>');
+    await standalonePrompt('API key for backend');
+    await ed.keys('RET');
+    await standalonePrompt(`Key for ${name} at ${origin}`, true);
+    await ed.type(`${key}\n`);
+    register(name, origin + '/same-origin');
+    await request();
+    assert.deepEqual(posts.at(-1), { url: origin + '/same-origin', key: true, redirect: 'error' });
+    status = 307;
+    await assert.rejects(request(), /refused a redirect/);
+    assert.equal(posts.length, 3);
+    status = 429;
+    register(fallback, other + '/fallback');
+    ed.L.set('gptel-fallback-backends', ed.L.listOf([fallback]));
+    await assert.rejects(request(), e => /HTTP 429.*cannot fall back.*another origin/.test(String(e)) && !String(e).includes(key));
+    assert.equal(posts.length, 4);
+    status = 200;
+    register(name, other + '/same-name');
+    await request();
+    assert.deepEqual(posts.at(-1), { url: other + '/same-name', key: false, redirect: 'error' });
+  } finally {
+    ed.host.storage.remove(oldSlot);
+    ed.host.storage.remove('lmacs:secret:gptel-origin/' + encodeURIComponent(JSON.stringify([name, origin])));
+    ed.L.set('gptel-backend', backend);
+    ed.L.set('gptel-fallback-backends', fallbacks);
+  }
+});
+
+test('standalone Scheme is hidden by default and each opted-in invocation reviews all code in a narrow frame', { timeout: 5000 }, async () => {
+  const { EdAI: ai } = globalThis as Globals, flag = 'ai-allow-model-scheme';
+  const value = ed.L.get(flag), truncation = ed.L.get('truncate-lines');
+  const source = `; long review \u2060${'x'.repeat(520)}\n;TAIL\n(set! standalone-review-count (+ standalone-review-count 1))`;
+  const preset = { tools: ['eval_scheme'] };
+  let rendered: Edwin;
+  const frame = ed.Ed.makeFrame(null, { backend: { size: () => ({ cols: 44, rows: 8 }), draw: (m: Edwin) => { rendered = m; } } });
+  ed.eval('(define standalone-review-count 0)');
+  try {
+    assert.equal(value, false);
+    ed.L.set('truncate-lines', true);
+    assert.equal(Object.hasOwn(ai.tools, 'eval_scheme'), false);
+    assert.deepEqual(ai.buildRequest(preset, []).tools, []);
+    ed.L.set(flag, true);
+    const tool = ai.tools.eval_scheme;
+    assert.equal(ai.buildRequest(preset, []).tools[0], tool);
+    const denied = tool.execute({ code: source });
+    await standalonePrompt('Run the reviewed Scheme code once?');
+    ed.Ed.render();
+    assert.ok(rendered.windows.some((w: Edwin) => w.buffer === '*Standalone AI Review*'));
+    assert.doesNotMatch(frame.preview.buffer.text, /\u2060/);
+    assert.ok(frame.preview.buffer.text.replaceAll('\n', '').includes('\\u2060'));
+    assert.equal(ed.eval('standalone-review-count'), 0, 'not executed while the prompt is pending');
+    let sawTail = false;
+    for (let i = 0; i < 30 && !sawTail; i++) {
+      sawTail = rendered.lines.some((line: Edwin[]) => line.map(s => s.text).join('').includes(';TAIL'));
+      if (!sawTail) { await ed.keys('C-v'); ed.Ed.render(); }
+    }
+    assert.ok(sawTail, 'the long logical line can be paged through without clipping the suffix');
+    await ed.type('no\n');
+    assert.match(await denied, /declined/i);
+    const approved = tool.execute({ code: source });
+    await standalonePrompt('Run the reviewed Scheme code once?');
+    await ed.type('yes\n');
+    await approved;
+    assert.equal(ed.eval('standalone-review-count'), 1);
+    ed.L.set(flag, 1);
+    assert.equal(Object.hasOwn(ai.tools, 'eval_scheme'), false, 'only #t opts in');
+    assert.match(await tool.execute({ code: source }), /disabled/);
+    assert.equal(ed.eval('standalone-review-count'), 1, 'a retained tool cannot bypass the opt-in');
+  } finally {
+    if (ed.E.mini) await ed.keys('C-g');
+    frame.destroy();
+    ed.L.set(flag, value);
+    ed.L.set('truncate-lines', truncation);
   }
 });
 
@@ -272,8 +399,9 @@ test('standalone Org chat maintains the tool loop and only falls back before out
       const consent = Promise.withResolvers<string>(), asked = Promise.withResolvers<string>();
       const readMini = ed.Ed.readMini;
       st.mock.method(ed.Ed, 'readMini', (prompt: string, ...args: unknown[]) => {
-        if (!prompt.startsWith('Send the same')) return readMini(prompt, ...args);
-        asked.resolve(prompt);
+        if (prompt.startsWith('Send the reviewed request?')) return Promise.resolve('yes');
+        if (!prompt.startsWith('Send the reviewed request to the fallback?')) return readMini(prompt, ...args);
+        asked.resolve((ed.E.frame ?? ed.E.implicit).preview.buffer.text);
         return consent.promise;
       });
       st.mock.method(globalThis, 'fetch', async (url: string, opts: RequestInit) => {
@@ -338,9 +466,11 @@ test('the standalone remember tool waits for approval before touching memory', {
     for (const yes of [false, true]) {
       const entered = Promise.withResolvers<string>(), answer = Promise.withResolvers<string>();
       const mini = t.mock.method(ed.Ed, 'readMini', (prompt: string) => { entered.resolve(prompt); return answer.promise; });
+      const view = () => (ed.E.frame ?? ed.E.implicit).preview?.buffer.text;
       const saving = ai.tools.remember.execute({ fact });
       try {
-        assert.match(await entered.promise, /"A durable note\." to "test-memory\.org"/);
+        assert.match(await entered.promise, /Save the reviewed memory entry/);
+        assert.match(view(), /"test-memory\.org"[\s\S]*"A durable note\."/);
         assert.equal(ed.Ed.Store.get(file), null, 'no write while approval is unresolved');
       } finally {
         answer.resolve(yes ? 'yes' : 'no');
@@ -387,6 +517,7 @@ test('gptel rewrite keeps the selected buffer and revision through confirmation'
       const readMini = ed.Ed.readMini;
       st.mock.method(ed.Ed, 'readMini', (prompt: string, ...args: unknown[]) => {
         if (prompt === 'Rewrite instruction: ') { reading.resolve(); return instruction.promise; }
+        if (prompt.startsWith('Send the reviewed request?')) return Promise.resolve('yes');
         if (prompt.startsWith('Replace region with ')) { reviews++; confirming.resolve(prompt); return approval.promise; }
         return readMini(prompt, ...args);
       });
@@ -468,6 +599,7 @@ test('gptel rewrite keeps the selected buffer and revision through confirmation'
       };
       const labels = ['first', 'second'];
       const replies = labels.map(() => Promise.withResolvers<void>()), reached = labels.map(() => Promise.withResolvers<void>());
+      const posted = labels.map(() => Promise.withResolvers<void>());
       const { promise: reviewing, resolve: bothReviewing } = Promise.withResolvers<void>();
       const stalled = Promise.withResolvers<void>(), defer = Promise.withResolvers<void>();
       const frame = ed.E.frame ?? ed.E.implicit;
@@ -476,6 +608,7 @@ test('gptel rewrite keeps the selected buffer and revision through confirmation'
         const prompt = JSON.parse(String(opts.body)).messages.at(-1).content;
         const label = labels.find(s => prompt.endsWith(s));
         assert.ok(label);
+        posted[labels.indexOf(label)].resolve();
         await replies[labels.indexOf(label)].promise;
         return Response.json({ choices: [{ message: { content: `${label} rewrite` }, finish_reason: 'stop' }] });
       });
@@ -483,6 +616,7 @@ test('gptel rewrite keeps the selected buffer and revision through confirmation'
       let review = 0;
       st.mock.method(ed.Ed, 'readMini', (prompt: string, ...args: unknown[]) => {
         if (prompt === 'Rewrite instruction: ') return Promise.resolve('tidy');
+        if (prompt.startsWith('Send the reviewed request?')) return Promise.resolve('yes');
         if (prompt.startsWith('Replace region with ')) reached[review++]?.resolve();
         return readMini(prompt, ...args);
       });
@@ -497,6 +631,7 @@ test('gptel rewrite keeps the selected buffer and revision through confirmation'
           assert.ok(job);
           buffers.push(b); jobs.push(job);
         }
+        await Promise.all(posted.map(p => p.promise));
         // Let both proposals finish while the command loop cannot start their reviews.
         ed.Ed.deferCommand(() => { stalled.resolve(); return defer.promise; });
         await stalled.promise;

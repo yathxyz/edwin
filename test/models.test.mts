@@ -7,6 +7,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
+import { pathToFileURL } from 'node:url';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import { Gate } from '../server/models.mts';
 import type { Msg, TestDir, EdwindChild, ClientOptions } from './edit-client.mts';
@@ -45,9 +46,16 @@ function makeBackend() {
     if (u.pathname === '/redir-same') { res.writeHead(302, { location: '/echo' }); return res.end(); }
     if (u.pathname === '/redir-303' || u.pathname === '/redir-302') { res.writeHead(Number(u.pathname.slice(-3)), { location: '/method' }); return res.end(); }
     if (u.pathname === '/method') return json(200, { method: req.method, length: req.headers['content-length'] ?? null, type: req.headers['content-type'] ?? null, body: text });
+    if (u.pathname === '/model-redir-same') { res.writeHead(307, { location: '/v1/messages' }); return res.end(); }
     if (u.pathname === '/redir-cross') { res.writeHead(302, { location: A.other!.origin + '/echo' }); return res.end(); }
     if (u.pathname === '/fail-next') { A.failNext = true; return json(200, { ok: true }); }
     if (u.pathname === '/release') { A.holdOff = true; for (const h of [...A.holds.splice(0), ...A.slow.splice(0)]) h(); return json(200, { ok: true }); }
+    if (u.pathname === '/provider-failure') return json(422, { error: { message: `opaque fixture text: ${req.headers['x-api-key']}` } });
+    if (u.pathname === '/provider-stream-failure') {
+      const error = { type: 'error', error: { type: 'api_error', message: `opaque fixture text: ${req.headers['x-api-key']}` } };
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      return res.end(`event: error\ndata: ${JSON.stringify(error)}\n\n`);
+    }
     if (u.pathname === '/v1/chat/completions') {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const ev = (o: unknown) => res.write('data: ' + JSON.stringify(o) + '\n\n');
@@ -101,6 +109,8 @@ function makeOther() {
 }
 
 let dir: TestDir, child: EdwindChild, A: Backend, B: Other, creds: string;
+let remoteTrace: string;
+const REMOTE = 'https://example.invalid';
 const received: string[] = [];                                     // every message edwind sent to any client of this run
 before(async () => {
   A = makeBackend(); B = makeOther();
@@ -110,7 +120,22 @@ before(async () => {
   fs.mkdirSync(creds, { mode: 0o700 });
   fs.writeFileSync(path.join(creds, 'anthropic-api-key'), KEY + '\n', { mode: 0o400 });
   fs.writeFileSync(path.join(creds, 'spare-key'), KEY2, { mode: 0o400 });
-  child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: creds } });
+  remoteTrace = path.join(dir.root, 'legacy-remote.jsonl');
+  fs.writeFileSync(remoteTrace, '');
+  const recorded = path.join(dir.root, 'recorded-legacy.mjs');
+  fs.writeFileSync(recorded, `
+    import fs from 'node:fs';
+    const actual = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(input);
+      if (url.origin === ${JSON.stringify(A.origin)} || url.origin === ${JSON.stringify(B.origin)}) return actual(input, init);
+      if (url.origin !== ${JSON.stringify(REMOTE)}) throw new Error('unexpected model destination');
+      fs.appendFileSync(${JSON.stringify(remoteTrace)}, JSON.stringify({ route: url.pathname, ...JSON.parse(init.body) }) + '\\n');
+      return new Response(
+        'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Recorded legacy answer"},"finish_reason":"stop"}]}\\n\\ndata: [DONE]\\n\\n',
+        { headers: { 'content-type': 'text/event-stream' } });
+    };`);
+  child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: creds, NODE_OPTIONS: `--import=${pathToFileURL(recorded).href}` } });
 });
 after(async () => {
   await stopEdwind(child);
@@ -233,6 +258,20 @@ test('R12.1, R12.2: Scheme defines backends with credential handles only; a loca
   const c = await client();
   let e = await failure(c, `(gptel-make-anthropic "typed" :key "${'sk-literal'}")`);
   assert.equal(e.condition, 'user-error'); assert.match(e.report, /credential NAME/);
+  assert.doesNotMatch(e.report, /sk-literal/);
+  e = await failure(c, '(gptel-make-anthropic "typed" :key (lambda () "scheme-procedure-fixture"))');
+  assert.equal(e.condition, 'wrong-type-argument');
+  assert.doesNotMatch(e.report, /scheme-procedure-fixture/);
+  for (const endpoint of [' https://fixture.invalid/v1', 'https:fixture.invalid/v1', 'https://user:fake-pass@fixture.invalid/v1',
+    'https://user:fake-pass\\@fixture.invalid/v1', 'https://@fixture.invalid/v1', 'https:///fixture.invalid/v1',
+    'https://fixture.invalid/v1#fragment', 'https://fixture.invalid/v1?credential=fake-pass',
+    'https://fixture.invalid/v1?access%5Ftoken=fake-pass']) {
+    e = await failure(c, `(gptel-make-anthropic "bad" :url ${JSON.stringify(endpoint)})`);
+    assert.equal(e.condition, 'user-error');
+    assert.doesNotMatch(e.report, /fake-pass|fixture\.invalid/);
+  }
+  e = await failure(c, `(gptel-make-anthropic "bad" :host "${A.origin}" :endpoint "//unreviewed.invalid/v1")`);
+  assert.equal(e.condition, 'user-error');
   e = await failure(c, `(gptel-make-anthropic "wrong" :host "${A.origin}" :key (credential "spare-key"))`);
   assert.equal(e.condition, 'credential-origin');
   assert.equal(await value(c, `(gptel-make-openai "local" :host "${A.origin}" :models (quote ("m1" "m2")) :tiers (quote ((default . "m1"))))`), '#<gptel-backend local>');
@@ -250,7 +289,7 @@ test('R12.1, R12.2: Scheme defines backends with credential handles only; a loca
   c.close();
 });
 
-test('R14.4, R12.13: a model call follows the credential rules of http-request and names the provider error', async () => {
+test('R14.4, R12.13: credentialed model calls refuse redirects and report host-owned errors', async () => {
   const c = await client();
   /* pi-ai builds the request, Edwin's fetch sends it: a cross-origin redirect with the key attached is refused. */
   await value(c, `(gptel-make-anthropic "hop" :host "${A.origin}" :endpoint "/redir-cross" :key (credential "anthropic-api-key") :tiers gptel-tiers)`);
@@ -258,10 +297,18 @@ test('R14.4, R12.13: a model call follows the credential rules of http-request a
   let e = await failure(c, '(gptel-request "hello" :backend "hop")');
   assert.equal(e.condition, 'credential-origin', JSON.stringify(e));
   assert.equal(B.requests.length, seen, 'the other origin saw no request');
-  /* A final non-2xx answer is an http-error with the status and the provider's message, not pi-ai's text. */
-  await value(c, `(gptel-make-anthropic "gone" :host "${A.origin}" :endpoint "/nowhere" :key (credential "anthropic-api-key") :tiers gptel-tiers)`);
-  e = await failure(c, '(gptel-request "hello" :backend "gone")');
-  assert.equal(e.condition, 'http-error'); assert.match(e.report, /HTTP 404/);
+  await value(c, `(gptel-make-anthropic "same-hop" :host "${A.origin}" :endpoint "/model-redir-same" :key (credential "anthropic-api-key") :tiers gptel-tiers)`);
+  const n = A.requests.length;
+  e = await failure(c, '(gptel-request "hello" :backend "same-hop")');
+  assert.equal(e.condition, 'http-error');
+  assert.deepEqual(A.requests.slice(n).map(r => r.path), ['/model-redir-same']);
+  for (const [endpoint, report] of [['provider-failure', /HTTP 422/], ['provider-stream-failure', /before a valid stop|model transport failed/]] as const) {
+    await value(c, `(gptel-make-anthropic "failed" :host "${A.origin}" :endpoint "/${endpoint}" :key (credential "anthropic-api-key") :tiers gptel-tiers)`);
+    e = await failure(c, '(gptel-request "hello" :backend "failed")');
+    assert.equal(e.condition, 'http-error');
+    assert.match(e.report, report);
+    assert.doesNotMatch(e.report, /opaque fixture text|sk-test-/);
+  }
   c.close();
 });
 
@@ -404,8 +451,7 @@ test('R12.9, R12.14: gptel-send streams into the buffer as the agent gptel:<back
   const apply = (t: string, ops: [number, string, string][]) => { for (const [pos, del, ins] of ops) t = t.slice(0, pos) + ins + t.slice(pos + del.length); return t; };
   for (let i = 0; i < 40 && !text.endsWith('Hello'); i++) { const e = await w.next(m => m.t === 'edits' && m.buf === id); text = apply(text, e.ops); bys.push(e.by); }
   assert.equal(text, 'Say hi\n\nHello');
-  assert.ok(bys.some(b => b.kind === 'frame' && b.via === 'server'), 'the separator comes from the command thread for the frame');
-  assert.ok(bys.some(b => b.kind === 'agent' && b.agent === 'gptel:anthropic'), JSON.stringify(bys));
+  assert.ok(bys.every(b => b.kind === 'agent' && b.agent === 'gptel:anthropic'), 'the separator and response belong to the agent');
   assert.equal((await w.request({ t: 'call', form: '(buffer-string)', ctx: {}, buf: id })).value, '"Say hi\\n\\nHello"');
   /* The agent is a writer of the buffer (R6.21: undo-writer picks it once thread batches carry undo groups). */
   const writers = (await w.call('list-writers', [], {}, id)).value;
@@ -429,6 +475,53 @@ test('R12.9, R12.14: gptel-send streams into the buffer as the agent gptel:<back
   assert.match(scm.msg, /^Model usage, 30 days: \d+ requests/); assert.match(scm.value, /\(by-model/);
   assert.match(await value(w, '(assq-ref (model-usage-summary 30) (quote requests))'), /^\d+$/);
   f.close(); w.close();
+});
+
+test('legacy gptel uses the selected snapshot and will not send denied or stale file text', { timeout: 10000 }, async () => {
+  const f = await client({ kind: 'frame' }), cli = await client();
+  const records = () => fs.readFileSync(remoteTrace, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+  const register = (file: string, allowed: boolean) => value(cli, `(begin
+    (ai-register-backend! (ai-backend "legacy-disclosure" 'openai-chat "${REMOTE}/legacy-disclosure"
+      "fixture" (credential "spare-key")
+      '(((project . ${JSON.stringify(dir.dirs.notes)}) (allow ${allowed ? JSON.stringify(file) : ''}) (deny)))))
+    (set! gptel-backend "legacy-disclosure"))`);
+  const inBuffer = (form: string, buf: string) => cli.request({ t: 'call', form, ctx: {}, buf });
+  try {
+    for (const decision of ['not-allowed', 'decline', 'stale', 'allow']) {
+      const id = note(`legacy-${decision}.txt`, 'left CHOSEN right');
+      assert.equal((await f.open(id)).text, 'left CHOSEN right');
+      await cli.open(id);
+      await register(id, decision !== 'not-allowed');
+      const sent = records().length;
+      const submitted = await f.request({ t: 'call', cmd: 'gptel-send', buf: id, ctx: { point: 12, mark: 6 } });
+      assert.equal(submitted.error, undefined, JSON.stringify(submitted.error));
+      if (decision !== 'not-allowed') {
+        await f.next(m => m.t === 'msg' && m.text.startsWith('AI disclosure ready:'));
+        const rid = f.newRid();
+        f.send({ t: 'call', cmd: 'ai-review-disclosure', rid, ctx: {}, buf: id });
+        const ask = await f.next(m => m.t === 'ask' && m.rid === rid);
+        assert.equal(ask.kind, 'ai-disclosure');
+        assert.ok(ask.preview.includes(id));
+        assert.equal((await inBuffer('(buffer-string)', id)).value, '"left CHOSEN right"');
+        assert.equal(records().length, sent);
+        if (decision === 'stale') assert.equal((await inBuffer('(begin (goto-char (point-max)) (insert "!"))', id)).error, undefined);
+        f.send({ t: 'answer', rid, value: { review: true, approved: decision !== 'decline' } });
+      }
+      let running: Msg;
+      do { running = await inBuffer('(%gptel-running? (current-buffer))', id); } while (running.value === '#t');
+      assert.equal(running.value, '#f');
+      assert.deepEqual(records().slice(sent).map(r => r.messages), decision === 'allow' ? [[{ role: 'user', content: 'CHOSEN' }]] : []);
+      const expected = decision === 'allow' ? 'left CHOSEN\n\nRecorded legacy answer right' : 'left CHOSEN right' + (decision === 'stale' ? '!' : '');
+      assert.equal((await inBuffer('(buffer-string)', id)).value, JSON.stringify(expected));
+    }
+    const before = records().length;
+    const refused = await failure(cli, '(gptel-request "typed" :backend "legacy-disclosure" :system "not a verified source")');
+    assert.match(refused.report, /context source|unsourced/);
+    assert.equal(records().length, before);
+  } finally {
+    await value(cli, '(set! gptel-backend "anthropic")');
+    f.close(); cli.close();
+  }
 });
 
 test('R12.4: without a usable credential sample is off, models is empty and gptel names the missing credential', async () => {

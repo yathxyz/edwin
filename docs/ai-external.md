@@ -28,7 +28,8 @@ for a peer you've configured to stay local.
    resolver may deny a request but may not skip live review.
 3. `M-x ai-chat-export-to-agent` is a separate turn. It sends only original
    typed user messages, after `M-x ai-review-disclosure` shows the exact text.
-   Imported or replayed text, replies, files and tool results are not exported.
+   Scheme-supplied prompts (including hook continuations), imports, replays,
+   replies, files and tool results are not exported.
    For any other continuity, type a summary you have reviewed yourself.
 4. `M-x ai-chat-use-local` switches back in place. Neither switch replays the
    other driver's context; the transcript remains visible. `M-x list-jobs`
@@ -42,7 +43,12 @@ The daemon owns the chat log, hooks and job. The approving desktop owns the
 process and the bounded stdio pipes; web frames cannot launch one and edwind
 never does. No shell, inherited environment, MCP servers or Edwin file/terminal
 capabilities are passed to the peer. Peer tool updates do not invoke Edwin
-commands. **This is not a sandbox.** The executable has the desktop user's own
+commands. Reviewed Linux launches bind the executable and working directory
+by descriptor. For a script, approve the compiled interpreter as the
+executable; reviewed direct shebang launch is refused. Pinning does not freeze
+the contents of the executable or other files.
+
+**This is not a sandbox.** The executable has the desktop user's own
 filesystem and network rights; the declared recipient is what you approve, not
 an enforced network allowlist. Use a separately isolated peer if you do not
 want it to have those rights. Do not put credentials in argv, stdin or chat.

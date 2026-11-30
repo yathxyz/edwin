@@ -303,6 +303,18 @@ export function installAiContext(server: Server, D: Define) {
     return rules;
   }
 
+  // Legacy interactive commands have no separate project argument. A
+  // canonical allow rule can supply it; a directory prefix alone cannot.
+  function legacyProject(backend: Backend, file: string): string | false {
+    let best: string | false = false;
+    for (const { canonical, allow } of fileRules(backend.fileRules)) {
+      if (!canonical || !allow.length || best && best.length >= canonical.length) continue;
+      const name = relative(file, canonical);
+      if (name && allow.some(glob => matchPath(glob, name.split('/')))) best = canonical;
+    }
+    return best;
+  }
+
   function checkRules(file: string, target: Identity, project: Project | false, rules: Rule[], remote: boolean) {
     if (project && !relative(target.file, project.file)) throw refused('context file is outside the project');
     if (remote && !project) throw refused('remote file context needs an explicit project');
@@ -482,7 +494,7 @@ export function installAiContext(server: Server, D: Define) {
   L.defvar(AFTER_TRANSPORT, S.NIL, 'Observe (recipient direction redacted-envelope outcome) after transport. Returns are ignored and observer errors are reported without changing the outcome.');
 
   return {
-    scope, checkScope, capture, prepare, externalScope, prepareExternal, checkSourceFile, checkLocalToolFile,
+    scope, checkScope, capture, prepare, externalScope, prepareExternal, checkSourceFile, checkLocalToolFile, legacyProject,
     *transportBefore(value: SchemeValue, direction: Direction, envelope: Readonly<Record<string, unknown>>, check: Check): Gen<void> {
       yield* transport(value, direction, envelope, null, check);
     },

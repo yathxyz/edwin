@@ -125,8 +125,8 @@ function permission(id: AcpRequestId, sessionId: string, params: unknown): AcpPe
 /** The full opaque tool call is for the approval UI, not a transcript or a tool dispatcher. */
 export function acpPermissionPreview(request: AcpPermissionRequest, selectedOptionId?: string): string {
   return JSON.stringify({ selectedOptionId, toolCall: request.toolCall, options: request.options }, null, 2)
-    .replace(/[\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
-      c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+    .replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu,
+      c => c === '\n' ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`);
 }
 
 // Escape sequences may span ACP text chunks, so keep the escape state for the

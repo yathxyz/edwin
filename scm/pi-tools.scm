@@ -15,9 +15,14 @@
 (define-pi-tool 'list_buffers "List the open buffers: one name per line, with the file it visits."
   '()
   (lambda (args)
-    (string-join (map (lambda (b) (let ((f (buffer-file-name b))) (if f (string-append (buffer-name b) "  " f) (buffer-name b))))
-                      (buffer-list))
-                 "\n")))
+    (string-join
+     (filter-map (lambda (b)
+                   (let ((f (buffer-file-name b)))
+                     (cond ((not f) (buffer-name b))
+                           ((%pi-file-allowed? f) (string-append (buffer-name b) "  " f))
+                           (else #f))))
+                 (buffer-list))
+     "\n")))
 
 (define-pi-tool 'read_buffer "Read the whole text of an open buffer (cut at 100,000 characters)."
   '((name string "The buffer name, as list_buffers gives it"))
@@ -48,7 +53,7 @@
 (define-pi-tool 'grep_notes "Search every note for a JavaScript regular expression: one match per line as path:line: text (at most 200)."
   '((regexp string "The regular expression"))
   (lambda (args)
-    (let* ((hits (notes-grep (pi--arg args 'regexp)))
+    (let* ((hits (%pi-grep (pi--arg args 'regexp)))
            (lines (map (lambda (v) (format "~a:~a: ~a" (vector-ref v 0) (vector-ref v 1) (vector-ref v 3))) hits)))
       (cond ((null? lines) "No match.")
             ((> (length lines) 200) (string-append (string-join (list-head lines 200) "\n") (format "\n[~a more]" (- (length lines) 200))))
@@ -57,14 +62,17 @@
 (define-pi-tool 'eval_scheme "Evaluate one Edwin Scheme expression in the server image and return what it printed and its value. Exploratory: a definition made here lives in the server image only, is not sent to frames and is gone at the next restart; image_define keeps one."
   '((code string "One Scheme expression"))
   (lambda (args)
-    (let* ((form (read (open-input-string (pi--arg args 'code))))
-           (value #f)
-           (out (with-output-to-string (lambda () (set! value (eval form (interaction-environment)))))))
-      (string-append out (call-with-output-string (lambda (p) (write value p))))))
+    (let* ((port (open-input-string (pi--arg args 'code)))
+           (form (read port)))
+      (when (or (eof-object? form) (not (eof-object? (read port))))
+        (user-error "Expected exactly one Scheme expression"))
+      (let* ((value #f)
+             (out (with-output-to-string (lambda () (set! value (eval form (interaction-environment)))))))
+        (string-append out (call-with-output-string (lambda (p) (write value p)))))))
   ':confirm #t)
 
 ;; Working on the Lisp image itself (server/image.mts): look before changing, keep changes in the image log, and
-;; checkpoint so a bad change can be rolled back.  image_define and image_rollback ask first.
+;; checkpoint so a bad change can be rolled back. All three operations that change the image log need approval.
 
 (define (pi--cut text n) (if (> (string-length text) n) (string-append (substring text 0 n) "...") text))
 (define (pi--field r key) (let ((p (and (pair? r) (assq key r)))) (and p (cdr p))))
@@ -130,7 +138,8 @@
   '((label string "A short label: what is about to change"))
   (lambda (args)
     (let ((r (%image-command "image-checkpoint" (pi--arg args 'label))))
-      (format "Generation ~a: ~a entries." (pi--field r 'id) (pi--field r 'entries)))))
+      (format "Generation ~a: ~a entries." (pi--field r 'id) (pi--field r 'entries))))
+  ':confirm #t)
 
 (define-pi-tool 'image_generations "List the image generations (copies of the image log), newest first."
   '()

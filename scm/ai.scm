@@ -32,9 +32,9 @@
 ;;   ;; (EdAI.mcpManifest() in the browser console prints that list for your config).
 ;;   (gptel-make-mcp "yath.xyz" :server "yath.xyz" :tool "chat" :models '("default"))
 ;;
-;; :key may be a string, a procedure returning a string, or 'store (the default).  Keys never
-;; belong in this file: M-x gptel-set-api-key (k in the preset menu) reads one with masked
-;; input and keeps it in this browser's storage.  :models are listed cheapest first: the
+;; In standalone Edwin :key is 'store (the default) or #f. M-x gptel-set-api-key
+;; reads the key with masked input and stores it for this backend and exact origin.
+;; Never put keys in Scheme or URLs. :models are listed cheapest first: the
 ;; quick-lookup and default presets use the first, complex the last.
 ;;
 ;; In the published artifact the page may only fetch from the CDN allowlist, so the openai and

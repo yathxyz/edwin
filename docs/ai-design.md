@@ -398,11 +398,13 @@ a send. Log decisions and source IDs, never credentials; protect transcripts.
 Edwin cannot promise what a service retains or forwards.
 For example, allow `src/**` in one project but deny `src/private/**`; bind those
 rules to the backend's endpoint as well as its name.
-Step 3 applies these file rules to the single-round path. Remote file sends
-also need `M-x ai-review-disclosure` on the initiating frame. The plain chat
-never replays a remote transcript by default. External agent turns are typed
-text or separately reviewed typed exports; no file or tool capabilities are
-given to the peer. Legacy provider loops have not moved to this boundary.
+Attached gptel, pi and the single-round API use the daemon's context policy
+and backend credential handles. Remote file sends need `M-x
+ai-review-disclosure` on the initiating logical frame. Plain chat and remote
+pi do not send saved history. A standalone gptel session cannot apply the
+daemon's file rules; it identifies this boundary and asks before sending.
+External agent turns do not carry file or tool capabilities; an explicit
+export includes only messages actually entered at an interactive chat prompt.
 
 ## 6. What Edwin must supply
 

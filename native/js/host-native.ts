@@ -287,6 +287,7 @@ const proc: EdHostProc = {
   },
   spawn(argv, opts, on) {
     globalThis.__native.handlers.proc = deliver;
+    // Forward review stamps unchanged: the native must check the opened descriptors, not these pathnames.
     const id = N.procSpawn!(argv, opts);
     children.set(id, on);
     return id;

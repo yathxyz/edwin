@@ -1475,7 +1475,7 @@ fn sock_close(
 
 /* ---------- child processes (proc.rs): argv only, never a shell ---------- */
 #[cfg(target_os = "linux")]
-/// procSpawn(argv, {cwd, env, clearEnv, timeout, maxBytes, lossy, rawStdout, merge}): the child's id; throws on failure.
+/// procSpawn(argv, options): the child's id; throws on failure.
 fn proc_spawn(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -1539,6 +1539,19 @@ fn proc_spec<'s>(
     let get = |scope: &mut v8::HandleScope<'s>, k: &str| opt(scope, opts, k);
     if let Some(v) = get(scope, "cwd")? {
         spec.cwd = Some(proc_arg(scope, v).ok_or("procSpawn: invalid cwd")?);
+    }
+    if let Some(v) = get(scope, "pin")? {
+        let pin = v.try_cast::<v8::Object>().map_err(|_| "procSpawn: invalid pin")?;
+        let stamp = |scope: &mut v8::HandleScope<'s>, key: &str| -> Result<String, String> {
+            let text = opt(scope, pin, key)?
+                .and_then(|v| v.try_cast::<v8::String>().ok())
+                .ok_or_else(|| format!("procSpawn: invalid pin.{key}"))?;
+            Ok(text.to_rust_string_lossy(scope))
+        };
+        spec.pin = Some(proc::PathStamps {
+            executable: stamp(scope, "executable")?,
+            cwd: stamp(scope, "cwd")?,
+        });
     }
     if let Some(v) = get(scope, "env")? {
         let env =
@@ -2371,6 +2384,8 @@ mod tests {
                   { get env() { fail(); } },
                   { env: { get EDWIN_TEST() { fail(); } } },
                   { env: { EDWIN_TEST: { toString: fail } } },
+                  { get pin() { fail(); } },
+                  { pin: { executable: 'test stamp', get cwd() { fail(); } } },
                 ].every(opts => {
                   try { __n.procSpawn(['/bin/true'], opts); }
                   catch (caught) { return caught === exception && __n.procList().length === before; }

@@ -671,13 +671,12 @@ for (const ext of ['scm', 'el'] as const)
 /* The top-level forms gg=G changes lines of in Edwin's own Scheme files, by the form's first 40 characters, with the
    number of its lines changed. Each is as scheme-mode indents it (checked form by form with Emacs 31.1): a define
    whose value goes on the next line at +2, not +6 (org.scm), a quoted list of symbols under its second element
-   (evil.scm, init.scm, markdown.scm), dynamic-wind's thunks at +4 (pi.scm). The files are not reformatted here. */
+   (evil.scm, init.scm, markdown.scm). The files are not reformatted here. */
 const SCM_CHANGES: Record<string, Record<string, number>> = {
   'evil.scm': { '(set! evil-motion-state-modes (append ev': 1 },
   'init.scm': { '(for-each (lambda (mode) (evil-define-ke': 1 },
   'markdown.scm': { "(for-each (lambda (c) (put c 'evil-repea": 1 },
   'org.scm': { '(define note-capture-templates': 15, '(define dailies-capture-templates': 2 },
-  'pi.scm': { '(define (pi--handler buf)': 2 },
 };
 test('gg=G on every scm/*.scm file changes only the forms written down', async () => {
   const dir = new URL('../scm/', import.meta.url);
