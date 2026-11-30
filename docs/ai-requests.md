@@ -40,6 +40,16 @@ them only when `reason` is `tools`. Anthropic and OpenAI chat support this API;
 standalone `gptel` and artifact sampling still use their existing adapters and
 tool loops.
 
+Attached `gptel-send` snapshots its buffer prompt before sending it. Remote
+recipients require an allowed canonical file and approval from the initiating
+frame through `M-x ai-review-disclosure`. A stale or declined snapshot sends
+nothing and inserts no separator. For a Scheme `gptel-request`, pass
+`:source snap` with `(assq-ref snap 'text)` when the string came from a buffer,
+or include a `source` field in each structured message with buffer provenance;
+`:project` supplies the project root when needed. Unsourced system and
+assistant history are loopback-only. For standalone behavior see
+[reviewing standalone sends](ai-backends.md#reviewing-standalone-sends).
+
 To observe text, evaluate `(add-hook! 'ai-chunk-hook 'my-chunk)` after defining
 `(my-chunk request-id delta scope)`. The scope includes `recipient` and `session`.
 A hook's return cannot change the reply. Its errors are reported without dropping

@@ -970,6 +970,7 @@ interface EdWindow extends SchemeForeign {
   popup: boolean;
   dedicated: boolean;
   previewOnly?: boolean;
+  previewLayout?(cols: number): void;
   parent: EdSplit | null;
   el: HTMLElement | null;
   view: HTMLElement | null;
@@ -1581,7 +1582,7 @@ interface EdApi {
     onChange(buffer: EdBuffer, fn: (state: EdAgentSessionState) => void): () => void;
   };
   aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
-  aiRewritePreview(patch: string, name?: string): { key(k: string): boolean; close(): void };
+  aiRewritePreview(patch: string, name?: string, review?: boolean): { key(k: string): boolean; close(): void };
   parseGptelOrgChat(text: string, labels?: Iterable<string>): { role: 'user' | 'assistant'; content: string }[];
   /* the lexer's source, for the workers */
   LEX_SOURCE: string;
@@ -3007,6 +3008,7 @@ interface EdNatives extends EdNativeFileDecoder {
 type EdProcSignal = 'TERM' | 'KILL' | 'INT' | 'HUP' | 'QUIT' | 'STOP' | 'CONT' | 'USR1' | 'USR2';
 interface EdProcSpawnOptions {
   cwd?: string;
+  pin?: { executable: string; cwd: string };
   env?: Record<string, string | null>;
   clearEnv?: boolean;
   timeout?: number;

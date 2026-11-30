@@ -52,8 +52,16 @@ an authentic, unspent call and its advertised tool version, not an alist from a
 model reply pasted into Scheme. A resolver returns `(allow)`, `(ask reason)`, or
 `(deny reason)`. Write and execute effects always need live approval, even if the
 resolver says `allow`. A trusted tool's optional preparation callback must only
-prepare a preview and target recheck, not perform the effect. Artifacts and old
-pi transcripts still use their own legacy provider loops.
+prepare a preview and target recheck, not perform the effect.
+
+**Dangerous opt-in:** `ai-allow-model-scheme` is `#f` by default. When set to
+`#t` in your user configuration, legacy pi can offer `eval_scheme` and
+`image_define`, and standalone gptel can offer `eval_scheme`. The code runs
+with the editor's permissions. It can change your editor, write files, or
+send data over the network. `image_define` can persist changes across
+restarts. Turning the setting on does not approve a call: read the complete
+code in the review and decline if you do not trust it. No tool runs when the
+full review does not fit the review budget.
 
 ## Enable Brain explicitly
 

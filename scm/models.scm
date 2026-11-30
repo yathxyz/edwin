@@ -36,6 +36,8 @@
   (let ((alist '()))
     (define (put! name value) (if value (set! alist (cons (cons name value) alist))))
     (if (string? prompt) (put! 'prompt prompt) (put! 'messages prompt))
+    (put! 'source (gptel--plist-get keys ':source))
+    (put! 'project (gptel--plist-get keys ':project))
     (put! 'system (gptel--plist-get keys ':system))
     (put! 'model (gptel--plist-get keys ':model))
     (put! 'tier (gptel--plist-get keys ':tier))
@@ -53,7 +55,9 @@
 (define (gptel-request prompt . keys)
   "Send PROMPT (a string, or a list of ((role . \"user\") (content . \"...\")) alists) to the current backend.
 Keys: :backend NAME, :model, :tier, :system, :max-tokens, :effort, :temperature, :caller,
-:buffer B and :position P (a marker or position: the answer streams in there), :stream (lambda (text) ...)
+:source (the ai-region snapshot for a string prompt), :project (canonical source root),
+:buffer B and :position P (a marker or position: the answer streams in there), :separator (inserted
+with the first nonempty answer text), :stream (lambda (text) ...)
 (the cumulative text as it arrives), :callback (lambda (result) ...) (the result alist when done, or #f on
 error, with the condition as the second argument). Without :buffer, :stream or :callback it waits for the
 answer and returns the result alist. Otherwise it returns the background thread."
@@ -61,6 +65,7 @@ answer and returns the result alist. Otherwise it returns the background thread.
          (request (gptel--request-alist prompt keys))
          (buffer (gptel--plist-get keys ':buffer))
          (position (gptel--plist-get keys ':position))
+         (separator (gptel--plist-get keys ':separator ""))
          (on-stream (gptel--plist-get keys ':stream))
          (callback (gptel--plist-get keys ':callback)))
     (if (and (not buffer) (not on-stream) (not callback))
@@ -71,8 +76,9 @@ answer and returns the result alist. Otherwise it returns the background thread.
                (inserted 0))
           (define (on-text text)
             (when on-stream (on-stream text))
-            (when marker
-              (%ai-destination-write marker (substring text inserted (string-length text)))
+            (when (and marker (> (string-length text) inserted))
+              (let ((delta (substring text inserted (string-length text))))
+                (%ai-destination-write marker (if (= inserted 0) (string-append separator delta) delta)))
               (set! inserted (string-length text))))
           (define (finish result condition)
             (when callback (callback result condition)))

@@ -24,6 +24,7 @@ export type ToolDispatchContext = {
   args?: unknown;
   check(): void;
   approve(preview: string): Gen<boolean>;
+  recordApproval?(data: SchemeValue): Gen<SchemeValue>;
 };
 type Host = {
   current(session: SchemeValue, call: SchemeValue, cancel: SchemeValue): ToolDispatchContext;
@@ -42,8 +43,8 @@ type Policy = { decision: 'allow' | 'deny' | 'ask'; reason: string | false };
 const BEFORE = 'ai-before-tool-hook', AFTER = 'ai-after-tool-hook';
 const NAME = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_TOOLS = 64, MAX_HOOKS = 256, MAX_PREVIEW = 16 * 1024;
-const DISPLAY_CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g;
-const safeDisplay = (text: string) => text.replace(DISPLAY_CONTROLS, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+const DISPLAY_CONTROLS = /[\x00-\x09\x0b-\x1f\x7f-\x9f\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu;
+const safeDisplay = (text: string) => text.replace(DISPLAY_CONTROLS, c => `\\u{${c.codePointAt(0)!.toString(16)}}`);
 class Denied extends Error {}
 class OwnershipLost {
   readonly cause: unknown;
@@ -328,8 +329,9 @@ export function installAiTools(server: Server, D: Define, host: Host) {
       try {
         // Approval persists metadata only, never arguments, preview, result or
         // a free-text reason supplied by a hook, a resolver, or an exception.
-        yield* checked(host.log(session, 'approval', alist([['id', id], ['name', tool?.name ?? false],
-          ['tier', tool ? intern(tool.tier) : false], ['decision', intern(denial === undefined ? 'allow' : 'deny')], ['mode', intern(mode)]])), check);
+        const decision = alist([['id', id], ['name', tool?.name ?? false], ['tier', tool ? intern(tool.tier) : false],
+          ['decision', intern(denial === undefined ? 'allow' : 'deny')], ['mode', intern(mode)]]);
+        yield* checked(context.recordApproval ? context.recordApproval(decision) : host.log(session, 'approval', decision), check);
       } catch (e) {
         if (control(e)) throw e;
         result = failed('error', 'Tool approval could not be recorded');

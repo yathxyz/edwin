@@ -15,6 +15,7 @@ type ToolReply = Pick<ToolHistory, 'blocks' | 'bytes' | 'text'>;
 type ToolResult = ToolHistory['results'][number] & { bytes: number };
 type Entry = Readonly<{
   id: string; parent: string | false; kind: string; data: SchemeValue;
+  typed?: true;
   message?: Message; toolReply?: ToolReply; toolResult?: ToolResult; compaction?: Compaction;
 }>;
 type Session = {
@@ -38,6 +39,7 @@ export function installAiSessions(server: Server, D: Define) {
   const listeners = new Set<(session: SchemeValue) => void>();
   const projectedTools = new WeakMap<Entry, SchemeValue>();
   const providerReplies = new WeakMap<object, ToolHistoryBlock[]>();
+  const typedPrompts = new WeakMap<object, string>();
   const error = (msg: string) => new S.SchemeError('user-error', msg, []);
   const intern = (name: string): SchemeValue => S.intern(name);
   const importedSource = intern('ai-imported-source');
@@ -162,7 +164,7 @@ export function installAiSessions(server: Server, D: Define) {
     let bytes = Buffer.byteLength(heading);
     for (const entry of s.log) {
       const m = entry.message;
-      if (entry.kind !== 'message' || m?.role !== 'user' || m.source !== false) continue;
+      if (!entry.typed || entry.kind !== 'message' || m?.role !== 'user' || m.source !== false) continue;
       bytes += Buffer.byteLength(m.text) + 2;
       if (bytes > 8 * 1024) throw error('Typed history exceeds the export limit; type a shorter summary instead');
       parts.push(m.text); ids.push(entry.id);
@@ -394,10 +396,20 @@ export function installAiSessions(server: Server, D: Define) {
     changed(s);
     return entryValue(s, entry);
   }
+  function markTyped(value: SchemeValue, text: string) {
+    typedPrompts.set(value, text);
+    return value;
+  }
   function* append(handle: SchemeValue, kind: string, data: SchemeValue): Gen<SchemeValue> {
     const who = 'ai-append!', s = getSession(handle, who);
     if (kind === 'compact') throw error(`${who}: append compactions with ai-compact!`);
-    return yield* write(s, who, function* () { return yield* save(s, kind, normalize(kind, data, who), who); });
+    return yield* write(s, who, function* () {
+      const payload = normalize(kind, data, who);
+      const typed = kind === 'message' && payload.message?.role === 'user' && payload.message.source === false
+        && typedPrompts.get(data) === payload.message.text;
+      if (typed) typedPrompts.delete(data);
+      return yield* save(s, kind, typed ? { ...payload, typed: true } : payload, who);
+    });
   }
   function cutIndex(s: Session, id: string, who: string) {
     const cut = s.index.get(id);
@@ -529,7 +541,7 @@ export function installAiSessions(server: Server, D: Define) {
   blocking('ai-turn-next', 'session reply', 'Run the continuation guards for a successful reply. Never append or start another round.',
     function* ([handle, reply]) { return yield* turnNext(handle, reply); });
 
-  return { isSession, assertOpen, label, append, create, history, entries, annotateToolReply, bindJob, bindRunningJob, typedExport,
+  return { isSession, assertOpen, label, append, create, history, entries, annotateToolReply, bindJob, bindRunningJob, typedExport, markTyped,
     isClosed: (handle: SchemeValue) => getSession(handle, 'AI session').closed,
     cursor: (handle: SchemeValue) => getSession(handle, 'AI session').log.length,
     onChange(listener: (session: SchemeValue) => void): void { listeners.add(listener); } };

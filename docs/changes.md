@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Attached gptel and pi check file disclosure through the same policy as AI
+  chat. Approvals belong to the initiating editor frame. Model-supplied
+  Scheme is hidden by default; enabling it requires full-code review per call.
+- ACP launches bind the reviewed executable and directory. Explicit exports
+  omit Scheme-generated prompts, and approved rewrites wait for the journal.
+
 - Attached Edwin has [plain AI chat and Scheme sessions](ai-sessions.md).
   Import an Org chat or saved edwind pi log without changing the original.
   The new request path checks context before sending it to a model.

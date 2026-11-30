@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { CLIENT_QUEUE_CAP, ProtoError } from './proto.mts';
 import { DEADLINE_FRAME_MS, DEADLINE_CLI_MS } from './session.mts';
 import type { AskMsg, By, CallCtx, CallResult, Condition, Op, SchemeEvaluation, WireMessage } from './proto.mts';
-import type { Client } from './session.mts';
+import type { Client, EditorFrame } from './session.mts';
 import type { SBuf } from './buffers.mts';
 import type { Ed as Edwin, EdBuffer, Lisp, Log, SchemeValue, Server } from './main.mts';
 
@@ -57,6 +57,7 @@ export interface ThreadOptions {
   name?: string;
   kind?: ThreadKind;
   client?: Client | null;
+  frame?: EditorFrame | null;
   rid?: string | null;
   by?: By;
   buffer?: EdBuffer | null;
@@ -105,6 +106,8 @@ export class Thread {
   declare name: string;
   declare kind: ThreadKind;
   declare client: Client | null;
+  readonly frame: EditorFrame | null;
+  private editorInput: string | null = null;
   declare rid: string | null;
   readonly requestBuffer: string | undefined;
   declare by: By;
@@ -142,6 +145,7 @@ export class Thread {
     this.name = opts.name || ('thread-' + this.id);
     this.kind = opts.kind || 'background';           // command | background
     this.client = opts.client || null;                 // the client the command runs for, if any
+    this.frame = opts.frame ?? null;
     this.rid = opts.rid === undefined ? null : opts.rid;
     this.by = opts.by || { kind: 'server', thread: this.name };
     this.ts = new sched.S.ThreadState(this.name);
@@ -160,6 +164,12 @@ export class Thread {
     this.done = new Promise((resolve, reject) => { this.resolveDone = resolve; this.rejectDone = reject; });
     this.done.catch(() => {});                          // joiners see the error through thread-join
     this.ask = null;                                    // the pending ask {resolve, reject}, if any
+  }
+  promptedText(text: string) { if (this.frame && !this.frame.closed) this.editorInput = text; }
+  takePromptedText(text: string) {
+    if (!this.frame || this.frame.closed || this.editorInput !== text) return false;
+    this.editorInput = null;
+    return true;
   }
   toString() { return `#<thread ${this.id} ${this.name}>`; }
   __print() { return this.toString(); }
@@ -235,6 +245,10 @@ export class Scheduler {
     })();
     this.threads.set(t.id, t);
     this.ready(t);
+    if (t.frame) {
+      const stop = t.frame.onClose(() => t.interrupt(new S.SchemeError('quit', 'The calling editor frame closed', [])));
+      void t.done.then(stop, stop);
+    }
     return t;
   }
   /* Queue T. A command thread whose event-loop break is over goes first (FRONT: nothing else runs while a
@@ -414,7 +428,7 @@ export class Scheduler {
         for (const f of (forms ??= S.readAll(text, evaluation?.source))) v = yield* S.evalFormG(f);
         return v;
       } finally { undo(); }
-    }, { kind: 'command', client, rid, name: nm || 'call', by: this.byFor(client),
+    }, { kind: 'command', client, frame: ctx.editorFrame, rid, name: nm || 'call', by: this.byFor(client),
       deadlineMs: deadlineMs === undefined ? this.deadlineFor(client) : deadlineMs, buffer: this.bufferFor(buf),
       requestBuffer: buf, evaluation: !!evaluation, debugOnError: evaluation ? false : undefined });
     this.applyCtx(t, ctx);
@@ -453,7 +467,7 @@ export class Scheduler {
         if (!sargs.length && f.interactive !== undefined && f.interactive !== '') return yield* self.callInteractivelyG(f);
         return yield* S.applyG(f, sargs);
       } finally { undo(); }
-    }, { kind: 'command', client, rid: ctx.rid, name: cmd, by: this.byFor(client), deadlineMs: this.deadlineFor(client), buffer: this.bufferFor(buf),
+    }, { kind: 'command', client, frame: ctx.editorFrame, rid: ctx.rid, name: cmd, by: this.byFor(client), deadlineMs: this.deadlineFor(client), buffer: this.bufferFor(buf),
       requestBuffer: buf, debugOnError: debugUI ? false : undefined });
     this.applyCtx(t, ctx);
     this.holdCurrent(t);
@@ -518,7 +532,7 @@ export class Scheduler {
     const S = this.S;
     if (!t) throw new S.SchemeError('user-error', `Cannot read input here: ${prompt}`, []);
     if (t.ts.unwinding && t.client?.closed) return false;
-    if (!t.client || t.client.closed || t.client.kind !== 'frame') throw new S.SchemeError('user-error', `No frame to ask: ${prompt}`, []);
+    if (!t.client || t.client.closed || t.client.kind !== 'frame' || t.frame?.closed) throw new S.SchemeError('user-error', `No frame to ask: ${prompt}`, []);
     if (t.rid === null) throw new S.SchemeError('user-error', `No call to ask through: ${prompt}`, []);
     if (t.ask) throw new S.SchemeError('error', 'Command attempted to use minibuffer while in minibuffer', []);
     const msg: AskMsg = { t: 'ask', rid: t.rid, kind, prompt };
@@ -533,7 +547,7 @@ export class Scheduler {
   onAnswer(client: Client, msg: WireMessage): void {
     const S = this.S;
     const t = this.threadOfCall(client, msg.rid);
-    if (!t || !t.ask) return;
+    if (!t || !t.ask || t.frame && (t.frame.closed || msg.frame !== t.frame.id)) return;
     if (msg.quit === true && t.evaluation && t.interrupt(new S.Interrupt())) return;
     const a = t.ask; t.ask = null;
     if (msg.quit === true && !t.ts.unwinding) a.reject(new S.SchemeError('quit', 'Quit', []));
@@ -575,7 +589,12 @@ export class Scheduler {
         case 'd': out.push(E.current.pt + 1); break;
         case 'm': if (E.current.mark === null) throw new S.SchemeError('error', 'The mark is not set now', []); out.push(E.current.mark + 1); break;
         case 'i': out.push(false); break;
-        case 's': case 'M': out.push(String(yield* str('string', prompt, ''))); break;
+        case 's': case 'M': {
+          const text = String(yield* str('string', prompt, ''));
+          t?.promptedText(text);
+          out.push(text);
+          break;
+        }
         case 'n': { const v = String(yield* str('number', prompt, '')); const n = Number(v); if (v.trim() === '' || isNaN(n)) throw new S.SchemeError('error', 'Please enter a number.', []); out.push(n); break; }
         case 'N': if (t && t.prefix !== undefined && t.prefix !== null) out.push(Ed.prefixNumeric(t.prefix)); else { const v = String(yield* str('number', prompt, '')); out.push(Number(v) || 0); } break;
         case 'x': out.push(L.read(String(yield* str('string', prompt, '')))); break;

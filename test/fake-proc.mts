@@ -10,7 +10,7 @@ import path from 'node:path';
 
 export type ProcExit = { code: number | null; signal: string | null; timedOut: boolean; truncated: boolean; stdoutComplete?: boolean; error?: string };
 export type ProcHandler = (kind: 'out' | 'err' | 'exit', data: string | ProcExit) => void;
-export interface SpawnOptions { cwd?: string; env?: Record<string, string | null>; clearEnv?: boolean; timeout?: number; maxBytes?: number; lossy?: boolean; rawStdout?: boolean; merge?: boolean }
+export interface SpawnOptions { cwd?: string; pin?: { executable: string; cwd: string }; env?: Record<string, string | null>; clearEnv?: boolean; timeout?: number; maxBytes?: number; lossy?: boolean; rawStdout?: boolean; merge?: boolean }
 export interface FakeProc {
   environment(key: string): string | undefined;
   executable(file: string): string | null;
@@ -42,6 +42,7 @@ export function fakeProc(): FakeProc {
     executable: file => runnable(file) ? realpathSync(file) : null,
     running: () => [...kids.keys()],
     spawn(argv, opts, on) {
+      if (opts.pin) throw new Error('The pathname-based test host cannot launch pinned processes');
       const env: Record<string, string> = opts.clearEnv ? {} : { ...process.env } as Record<string, string>;
       for (const [k, v] of Object.entries(opts.env || {})) { if (v === null) delete env[k]; else env[k] = v; }
       /* As the natives say it, at once: a program or a directory that is not there. */

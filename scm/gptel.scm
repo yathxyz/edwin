@@ -15,13 +15,13 @@
   (let* ((buf (current-buffer))
          (start (if (region-active-p) (region-beginning) (point-min)))
          (end (if (region-active-p) (region-end) (point)))
-         (prompt (buffer-substring start end)))
+         (source (ai-region buf start end))
+         (prompt (assq-ref source 'text)))
     (when (string-null? (string-trim prompt)) (signal 'user-error "gptel: nothing to send"))
     (when (%gptel-running? buf) (signal 'user-error "gptel: a request is already running in this buffer (gptel-abort stops it)"))
-    (goto-char end)
-    (insert "\n\n")
+    (when (buffer-read-only? buf) (signal 'buffer-read-only buf))
     (let ((backend (%current-backend)))
-      (gptel-request prompt :buffer buf :position (point)
+      (gptel-request prompt :source source :buffer buf :position end :separator "\n\n"
                      :callback (lambda (result condition)
                                  (if condition
                                      (message "gptel: ~a" (condition/report-string condition))

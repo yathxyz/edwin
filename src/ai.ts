@@ -8,7 +8,7 @@
 'use strict';
 /* the neutral request every backend takes, and what it answers */
 type AIMessage = { role: 'system' | 'user' | 'assistant'; content: string };
-type AIToolCtx = { signal?: AbortSignal };
+type AIToolCtx = { signal?: AbortSignal; buffer?: EdBuffer };
 /* a page tool: INPUT is the model's JSON object */
 type AITool = { name: string; description: string; inputSchema: object; execute: (input: Record<string, unknown>, ctx?: AIToolCtx) => unknown };
 type AIRequest = {
@@ -17,18 +17,19 @@ type AIRequest = {
 };
 /* the request a backend streams: send has chosen the model */
 type AIStreamRequest = AIRequest & { model: string };
-type AIStreamOpts = { onText: (text: string) => void; onToolDispatch: () => void; signal?: AbortSignal };
+type AIStreamOpts = { onText: (text: string) => void; onToolDispatch: () => void; signal?: AbortSignal; buffer?: EdBuffer };
 type AIResult = { text: string; complete: boolean; truncated?: boolean; tier?: string; usage?: unknown; rounds?: number };
 type AISendResult = AIResult & { backend: AIBackend; model: string; tried: string[] };
 /* true, or why the backend cannot answer here */
 type AIAvail = true | string;
 type AIBackend = EdAIBackend;
 type AIPageAdapter = {
+  readonly storedKey?: boolean;
   _avail?: AIAvail | Promise<AIAvail>;
   available(): AIAvail | Promise<AIAvail>;
   stream(req: AIStreamRequest, o: AIStreamOpts): Promise<AIResult>;
 };
-type AIHttpOptions = { key: unknown; streamOn: boolean; headers: Record<string, string> };
+type AIHttpOptions = { storedKey: boolean; streamOn: boolean; headers: Record<string, string> };
 type AIMcpTarget = { server: string; tool: string };
 type AIPreset = {
   name: string; description: string; system: string; backend: string | null; model: string | null; modelTier: string;
@@ -69,8 +70,8 @@ const { D, CMD } = L;
 const cur = () => E.current;
 const { bol, eol } = Ed;
 const str = (x: SchemeValue): string => { if (typeof x !== 'string') signal('wrong-type-argument', 'expected a string, got', x); return x as string; };
-const KEY_PFX = 'gptel/keys/';          // where older versions kept keys, as files (migrated at load)
-const SECRET_PFX = 'lmacs:secret:gptel/'; // storage prefix outside the file namespace
+const OLD_KEY_FILE_PFX = 'gptel/keys/';
+const SECRET_PFX = 'lmacs:secret:gptel-origin/'; // not Ed.Store, and never read old name-only keys
 const SANDBOX = 'blocked by the artifact sandbox: run Edwin from your own host, or use an mcp backend';
 
 L.defvar('gptel-backend', 'Claude', 'Name of the backend gptel-send uses (see gptel-backends).');
@@ -82,13 +83,57 @@ L.defvar('gptel-system-prompt', 'Short, direct answers. Skip extra context unles
 L.defvar('gptel-chat-directory', 'roam/chats/', 'Prefix of the files gptel chats are saved in.');
 L.defvar('gptel-memory-file', 'roam/chats/memory.org', 'Long-term notes sent as context with every assistant request.');
 L.defvar('gptel-max-rounds', 8, 'Most tool rounds one request may make.');
+L.defvar('ai-allow-model-scheme', false, 'Enable model-proposed Scheme only with a full per-invocation review. Exactly #t opts in.');
 
 /* ---------- backend data and registry, shared with edwind ---------- */
 const httpDefaults = Object.freeze({
   'openai-chat': Object.freeze({ base: 'https://api.openai.com', path: '/v1/chat/completions' }),
   anthropic: Object.freeze({ base: 'https://api.anthropic.com', path: '/v1/messages' }),
 });
+function httpEndpoint(endpoint: string, allowQuery = false): Pick<URL, 'protocol' | 'host' | 'hostname' | 'origin'> {
+  // URL normalizes inputs such as `https:host`, backslashes and embedded newlines. Validate the input
+  // as well as the parsed userinfo so no displayed spelling can conceal where a key would be sent.
+  const fail = () => signal('user-error', 'AI endpoint must be an absolute HTTP(S) URL without credentials, whitespace or fragment');
+  const match = /^(https?):\/\/(\[[a-f\d:]+\]|[a-z\d.-]+)(?::(\d+))?(?=\/|\?|$)/i.exec(endpoint);
+  const query = endpoint.indexOf('?');
+  if (!match || match[2].endsWith('.') || /[\\#\s\p{Cc}\p{Cf}\p{Cs}]/u.test(endpoint) || query !== -1 && !allowQuery) return fail();
+  const pathname = endpoint.slice(match[0].length, query === -1 ? undefined : query) || '/';
+  if (!/^(?:[a-z\d._~!$&'()*+,;=:@/-]|%[a-f\d]{2})+$/i.test(pathname) ||
+      pathname.split('/').some(part => /^(\.|%2e){1,2}$/i.test(part))) return fail();
+  const hostname = match[2].toLowerCase();
+  if (typeof URL === 'function') {
+    let url: URL;
+    try { url = new URL(endpoint); } catch { return fail(); }
+    if (url.username || url.password || url.hostname !== hostname || url.pathname !== pathname) return fail();
+    for (const name of url.searchParams.keys()) {
+      const key = name.toLowerCase().replace(/[^a-z]/g, '');
+      if (/^(?:key|apikey|xapikey|token|accesstoken|refreshtoken|bearertoken|secret|clientsecret|credentials?|auth|authorization|password|passwd|sig|signature|xamz.+|xgoog.+)$/.test(key))
+        return fail();
+    }
+    return url;
+  }
+  // The native V8 host has no Web URL or fetch API. Validate the canonical ASCII endpoint
+  // syntax for registration and compute its origin without depending on browser globals.
+  if (hostname.startsWith('[')) {
+    const halves = hostname.slice(1, -1).split('::');
+    const groups = halves.flatMap(part => part ? part.split(':') : []);
+    if (halves.length > 2 || (halves.length === 1 ? groups.length !== 8 : groups.length >= 8)
+        || groups.some(group => !/^[a-f\d]{1,4}$/.test(group))) return fail();
+  } else {
+    const labels = hostname.split('.');
+    if (labels.some(label => !/^[a-z\d](?:[a-z\d-]*[a-z\d])?$/.test(label))) return fail();
+    if (/^(?:\d+|0x[a-f\d]*)$/.test(labels[labels.length - 1]) &&
+        (labels.length !== 4 || labels.some(label => !/^(0|[1-9]\d{0,2})$/.test(label) || Number(label) > 255))) return fail();
+  }
+  const protocol = match[1].toLowerCase() + ':', port = match[3] === undefined ? null : Number(match[3]);
+  if (port !== null && port > 65535) return fail();
+  const host = port === null || port === (protocol === 'https:' ? 443 : 80) ? hostname : `${hostname}:${port}`;
+  return { protocol, host, hostname, origin: `${protocol}//${host}` };
+}
 function endpointFor(adapter: EdAIHttpAdapter, base: string = httpDefaults[adapter].base, path: string = httpDefaults[adapter].path) {
+  httpEndpoint(base);
+  if (!path || path.startsWith('//') || /^[a-z][a-z\d+.-]*:/i.test(path))
+    return signal('user-error', 'AI endpoint path must not name a different authority');
   return base.replace(/\/+$/, '') + '/' + path.replace(/^\/+/, '');
 }
 class Backend<A extends string, C> implements EdAIBackend<A, C> {
@@ -103,7 +148,7 @@ class Backend<A extends string, C> implements EdAIBackend<A, C> {
   constructor(name: string, adapter: A, endpoint: string, model: string | false, credential: C,
       fileRules: unknown, models?: readonly string[], tiers: Record<string, string> = {}) {
     if (!name || !adapter || !endpoint) signal('user-error', 'ai-backend needs a name, adapter and endpoint');
-    if (/^[a-z][a-z\d+.-]*:\/\/[^/?#]*@/i.test(endpoint)) signal('user-error', 'ai-backend: credentials do not belong in endpoint URLs');
+    if (adapter === 'openai-chat' || adapter === 'anthropic' || adapter === 'llama-infill') httpEndpoint(endpoint, daemonImage);
     this.name = name; this.adapter = adapter; this.endpoint = endpoint;
     this.model = model; this.credential = credential; this.fileRules = fileRules;
     this.models = Object.freeze(models ? [...models] : model === false ? [] : [model]);
@@ -175,11 +220,11 @@ function httpError(status: number, bodyText: string, url: string) {
   msg = String(msg || '').replace(/\s+/g, ' ').slice(0, 300);
   const exhausted = status === 429 || ((status === 402 || status === 403) && QUOTA_RE.test(msg));
   const hint = status === 401 ? ' (set a key with M-x gptel-set-api-key)' : '';
-  return new AIError(exhausted ? 'rate_limited' : 'http', `HTTP ${status} from ${hostOf(url)}: ${msg}${hint}`, { exhausted, status, transient: status >= 500 || status === 408 });
+  return new AIError(exhausted ? 'rate_limited' : 'http', `HTTP ${status} from ${hostOf(url)}${hint}`, { exhausted, status, transient: status >= 500 || status === 408 });
 }
-const hostOf = (url: string) => { try { return new URL(url).host; } catch (e) { return url; } };
+const hostOf = (url: string) => { try { return new URL(url).host; } catch { return '?'; } };
 /* An error event inside a stream: overloaded or server-side errors are transient. */
-const streamError = (name: string, err: AIErrorBody | null | undefined) => new AIError('http', `${name}: ${err && err.message || (err ? JSON.stringify(err) : 'error')}`, { transient: /overload|server|api_error|unavailable|timeout/i.test(String(err && (err.type || err.code) || '')) });
+const streamError = (name: string, err: AIErrorBody | null | undefined) => new AIError('http', `${name}: upstream stream error`, { transient: /overload|server|api_error|unavailable|timeout/i.test(String(err && (err.type || err.code) || '')) });
 
 /* ---------- the artifact runtime: window.claude and its capabilities ---------- */
 const hasClaude = () => typeof claude !== 'undefined' && claude && typeof claude.use === 'function';
@@ -197,40 +242,29 @@ Ed.host.onCspViolation((e: { blockedURI?: string }) => { if (e.blockedURI) cspBl
 /* Keys live under their own storage prefix, not in Ed.Store: the Store is the file namespace that
    grep, find-file, recent files and project search list, and the model's grep tool reads it. */
 const secretMem = new Map<string, string>();
-function getKey(name: string) {
-  try { const v = Ed.host.storage.get(SECRET_PFX + name); if (v !== null) return v; } catch (e) { /* no storage */ }
-  return secretMem.has(name) ? secretMem.get(name) : null;
+const keySlot = (b: AIBackend) => SECRET_PFX + encodeURIComponent(JSON.stringify([b.name, httpEndpoint(b.endpoint).origin]));
+function getKey(b: AIBackend) {
+  const slot = keySlot(b);
+  try { const v = Ed.host.storage.get(slot); if (v !== null) return v; } catch { /* no storage */ }
+  return secretMem.get(slot) ?? null;
 }
-function setKey(name: string, key: string | null | undefined) {
-  if (key) { secretMem.set(name, key); try { Ed.host.storage.set(SECRET_PFX + name, key); } catch (e) { /* memory only */ } }
-  else { secretMem.delete(name); try { Ed.host.storage.remove(SECRET_PFX + name); } catch (e) { /* memory only */ } }
-}
-/* Move keys saved as gptel/keys/<backend> files by older versions out of the file Store. */
-function migrateKeys() {
-  if (Ed.host.files) return;   // a file system never held them
-  for (const n of Ed.Store.list()) if (n.startsWith(KEY_PFX)) { const v = Ed.Store.get(n); if (v && !getKey(n.slice(KEY_PFX.length))) setKey(n.slice(KEY_PFX.length), v); Ed.Store.del(n); }
-}
-if (!daemonImage) {
-  try { migrateKeys(); } catch (e) { console.error(e); }
-}
-/* :key may be a string, a procedure returning a string, or 'store (the stored key). Absent means stored. */
-function keyOf(name: string, k: unknown) {
-  if (k === false) return null;
-  if (typeof k === 'function') { const v = L.apply(k as SchemeProcedure, []); return typeof v === 'string' && v ? v : null; }
-  if (typeof k === 'string' && k !== 'store') return k;
-  return getKey(name);
+function setKey(b: AIBackend, key: string) {
+  const slot = keySlot(b);
+  if (key) { secretMem.set(slot, key); try { Ed.host.storage.set(slot, key); } catch { /* memory only */ } }
+  else { secretMem.delete(slot); try { Ed.host.storage.remove(slot); } catch { /* memory only */ } }
 }
 
 /* ---------- helpers shared by the HTTP backends ---------- */
 const joinRounds = (a: string, b: string) => a && b ? a + '\n\n' + b : a || b;
 async function doFetch(b: AIPageAdapter, url: string, headers: Record<string, string>, body: unknown, signal: AbortSignal | undefined) {
   let resp: Response;
-  try { resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal, mode: 'cors' }); }
+  try { resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal, mode: 'cors', redirect: 'error', credentials: 'omit' }); }
   catch (e) {
     if (isAbort(e)) throw cancelled();
     if (hasClaude() || cspBlocked.has(hostOf(url))) { b._avail = SANDBOX; throw new AIError('blocked', SANDBOX); }
-    throw new AIError('network', `cannot reach ${hostOf(url)}: ${e.message}`, { transient: true });
+    throw new AIError('network', `cannot reach ${hostOf(url)} or its response redirected`, { transient: true });
   }
+  if (resp.status >= 300 && resp.status < 400 || resp.redirected) throw new AIError('http', 'Model request refused a redirect');
   if (!resp.ok) { let t = ''; try { t = await resp.text(); } catch (e) { /* empty */ } throw httpError(resp.status, t, url); }
   return resp;
 }
@@ -252,29 +286,17 @@ async function readSSE(resp: Response, onData: (d: string) => void) {
 }
 const parseJSON = (s: string): unknown => { try { return JSON.parse(s); } catch (e) { return null; } };
 /* Run one page tool for a provider: the result is a string (an error becomes "Error: ..." so the model carries on). */
-async function runTool(tools: AITool[] | undefined, name: string | undefined, input: unknown, { signal, onToolDispatch }: AIStreamOpts) {
+async function runTool(tools: AITool[] | undefined, name: string | undefined, input: unknown, { signal, buffer, onToolDispatch }: AIStreamOpts) {
   const t = (tools || []).find(x => x.name === name);
   if (!t) return `Error: unknown tool ${name}`;
   if (typeof input === 'string') input = input.trim() ? parseJSON(input) : {};
   if (!input || typeof input !== 'object') return 'Error: tool input is not a JSON object';
   try {
     onToolDispatch();
-    const r = await t.execute(input as Record<string, unknown>, { signal });
+    const r = await t.execute(input as Record<string, unknown>, { signal, buffer });
     const s = typeof r === 'string' ? r : JSON.stringify(r === undefined ? null : r);
     return s.length > 32000 ? s.slice(0, 32000) + '\n[truncated]' : s;
   } catch (e) { return 'Error: ' + (e && e.message || String(e)); }
-}
-/* Probe the endpoint once per session: any HTTP answer means reachable; a TypeError inside the
-   artifact means the page's CSP refused the host. Outside the artifact a failed probe does not block
-   (CORS on HEAD differs from POST at some providers): the real request reports its own error. */
-function probeAvailable(b: AIPageAdapter, url: string) {
-  if (b._avail !== undefined) return b._avail;
-  if (cspBlocked.has(hostOf(url))) return (b._avail = SANDBOX);
-  b._avail = (async (): Promise<AIAvail> => {
-    try { await fetch(url, { method: 'HEAD', mode: 'cors', signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined }); return true; }
-    catch (e) { if (hasClaude() || cspBlocked.has(hostOf(url))) return SANDBOX; return true; }
-  })().then(v => (b._avail = v));
-  return b._avail;
 }
 
 /* ---------- backends ---------- */
@@ -290,7 +312,7 @@ function makeClaude(): AIPageAdapter {
       if (!(await useCap('sample'))) return 'Claude sampling is not available in this view';
       return true;
     },
-    async stream(req, { onText, onToolDispatch, signal }) {
+    async stream(req, { onText, onToolDispatch, signal, buffer }) {
       const sample = await useCap('sample') as AISample | null;
       if (!sample) throw new AIError('unavailable', 'Claude sampling is not available in this view');
       const sys = req.messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
@@ -305,16 +327,15 @@ function makeClaude(): AIPageAdapter {
       if (req.effort) opts.effort = req.effort;
       if (req.tools && req.tools.length) opts.tools = req.tools.map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema, execute: (input, ctx) => {
         onToolDispatch();
-        return t.execute(input, ctx);
+        return t.execute(input, { signal: ctx?.signal ?? signal, buffer });
       } }));
       try {
         const r = await sample(turns, opts);
         return { text: r.text, complete: !r.truncated, truncated: !!r.truncated, tier: r.modelTierApplied };
       } catch (e) {
-        if (!e || e.code === undefined) throw e;
-        if (e.code === 'cancelled') throw cancelled(e.text);
-        const exhausted = e.code === 'rate_limited' || e.code === 'not_granted' || e.code === 'sampling_disabled';
-        throw new AIError(e.code, `Claude: ${e.message || e.code}`, { exhausted, transient: SAMPLE_TRANSIENT.has(e.code), text: e.text });
+        if (isAbort(e)) throw cancelled();
+        const exhausted = e?.code === 'rate_limited' || e?.code === 'not_granted' || e?.code === 'sampling_disabled';
+        throw new AIError('http', 'Claude sampling failed', { exhausted, transient: SAMPLE_TRANSIENT.has(e?.code) });
       }
     },
   };
@@ -322,14 +343,15 @@ function makeClaude(): AIPageAdapter {
 
 /* OpenAI chat completions over fetch, with SSE streaming and the function-calling loop. Also
    covers xAI, OpenRouter, Groq, Mistral, Ollama and llama.cpp. */
-function makeOpenAI(b: AIBackend, { key, streamOn, headers: extra }: AIHttpOptions): AIPageAdapter {
+function makeOpenAI(b: AIBackend, { storedKey, streamOn, headers: extra }: AIHttpOptions): AIPageAdapter {
   const url = b.endpoint;
   const transport: AIPageAdapter = {
-    available() { return probeAvailable(transport, url); },
+    storedKey,
+    available() { return transport._avail ?? (cspBlocked.has(hostOf(url)) ? SANDBOX : true); },
     async stream(req, opts) {
       const { onText, signal } = opts;
       const headers: Record<string, string> = { 'content-type': 'application/json', ...extra };
-      const secret = keyOf(b.name, key);
+      const secret = storedKey ? getKey(b) : null;
       if (secret) headers.authorization = 'Bearer ' + secret;
       const msgs: AIOpenAIWireMsg[] = [];
       for (const m of req.messages) if (m.role === 'system' || m.role === 'user' || m.role === 'assistant') msgs.push({ role: m.role, content: m.content });
@@ -368,7 +390,7 @@ function makeOpenAI(b: AIBackend, { key, streamOn, headers: extra }: AIHttpOptio
         } else {
           const j = parseJSON(await resp.text()) as AIOpenAIAnswer | null;
           if (!j) throw new AIError('http', `${b.name}: unreadable answer`);
-          if (j.error) throw new AIError('http', `${b.name}: ${j.error.message || JSON.stringify(j.error)}`);
+          if (j.error) throw streamError(b.name, j.error);
           usage = j.usage;
           finish = j.choices && j.choices[0] && j.choices[0].finish_reason || null;
           const m: AIOpenAIMsg = j.choices && j.choices[0] && j.choices[0].message || {};
@@ -393,14 +415,15 @@ function makeOpenAI(b: AIBackend, { key, streamOn, headers: extra }: AIHttpOptio
 }
 
 /* The Anthropic Messages API: x-api-key, SSE content_block events, and the tool_use / tool_result loop. */
-function makeAnthropic(b: AIBackend, { key, streamOn, headers: extra }: AIHttpOptions): AIPageAdapter {
+function makeAnthropic(b: AIBackend, { storedKey, streamOn, headers: extra }: AIHttpOptions): AIPageAdapter {
   const url = b.endpoint;
   const transport: AIPageAdapter = {
-    available() { return probeAvailable(transport, url); },
+    storedKey,
+    available() { return transport._avail ?? (cspBlocked.has(hostOf(url)) ? SANDBOX : true); },
     async stream(req, opts) {
       const { onText, signal } = opts;
       const headers: Record<string, string> = { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true', ...extra };
-      const secret = keyOf(b.name, key);
+      const secret = storedKey ? getKey(b) : null;
       if (secret) headers['x-api-key'] = secret;
       const system = req.messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
       const msgs: { role: string; content: string | unknown[] }[] = [];
@@ -442,7 +465,7 @@ function makeAnthropic(b: AIBackend, { key, streamOn, headers: extra }: AIHttpOp
         } else {
           const j = parseJSON(await resp.text()) as AIAnthropicAnswer | null;
           if (!j) throw new AIError('http', `${b.name}: unreadable answer`);
-          if (j.type === 'error') throw new AIError('http', `${b.name}: ${j.error && j.error.message || 'error'}`);
+          if (j.type === 'error') throw streamError(b.name, j.error);
           stop = j.stop_reason; usage = j.usage;
           for (const c of j.content || []) {
             if (c.type === 'text') { blocks.push({ type: 'text', text: c.text }); addText(c.text); }
@@ -490,9 +513,8 @@ function makeMcp(b: AIBackend, { server, tool }: AIMcpTarget): AIPageAdapter {
       onToolDispatch();
       try { res = await mcp.callTool(server, tool, { messages: req.messages.map(m => ({ role: m.role, content: m.content })), model: req.model }, { signal }); }
       catch (e) {
-        if (!e || e.code === undefined) throw e;
-        if (e.code === 'cancelled') throw cancelled();
-        throw new AIError(e.code, `${b.name}: ${e.message || e.code}`);
+        if (isAbort(e)) throw cancelled();
+        throw new AIError('http', `${b.name}: connector request failed`);
       }
       const p = res?.payload as string | { text?: unknown; content?: unknown; isError?: boolean } | null | undefined;
       const blocksText = (c: unknown) => Array.isArray(c) ? c.filter(x => x && x.type === 'text').map(x => x.text).join('') : typeof c === 'string' ? c : '';
@@ -511,12 +533,12 @@ function mcpTarget(endpoint: string): AIMcpTarget {
 }
 const pageBackendHost: EdAIBackendHost = {
   credential(value, legacy) {
-    if (legacy || value === false) return false;  // legacy secrets only reach the page adapter
-    return signal('wrong-type-argument', 'ai-backend: this owner accepts #f for credential');
+    if (value === false || (legacy && value instanceof Sym && value.name === 'store')) return false;
+    return signal('wrong-type-argument', 'AI credentials must be set with M-x gptel-set-api-key, not passed from Scheme');
   },
   bind(b, options) {
     if (pageAdapters.has(b)) return;
-    const http = { key: options.key ?? false, streamOn: options.stream !== false, headers: options.headers ?? {} };
+    const http = { storedKey: options.key === 'store', streamOn: options.stream !== false, headers: options.headers ?? {} };
     let transport: AIPageAdapter;
     switch (b.adapter) {
       case 'artifact-sample': transport = makeClaude(); break;
@@ -542,7 +564,8 @@ function mcpManifest() {
 
 /* ---------- presets and tools, in the neutral form ---------- */
 const presets: Record<string, AIPreset> = {};
-const TOOLS: Record<string, AITool> = {};
+const TOOLS: Record<string, AITool> = Object.create(null);
+const modelSchemeEnabled = () => L.get('ai-allow-model-scheme') === true;
 function defTool(name: string, description: string, inputSchema: object, execute: AITool['execute']) { TOOLS[name] = { name, description, inputSchema, execute }; }
 /* Feed the key of command NAME at the next safe point: the command loop parked at top level with no
    operator, prefix key, register name or minibuffer waiting for a key. A key fed earlier would be read
@@ -555,12 +578,12 @@ function feedAtTopLevel(name: string) {
 /* Confirmations run inside the command loop (the minibuffer is a recursive edit there): the tool
    queues its question and feeds a command key; gptel-confirm asks and answers the promise. An aborted
    request withdraws its question and counts as declined. */
-const confirms: { prompt: string; cancel: EdPromptCancel; settle(ok: boolean): void }[] = [];
-function confirmInLoop(prompt: string, signal: AbortSignal | undefined) {
+const confirms: { prompt: string; preview: string; cancel: EdPromptCancel; settle(ok: boolean): void }[] = [];
+function confirmInLoop(prompt: string, signal: AbortSignal | undefined, preview: string) {
   if (signal?.aborted) return Promise.resolve(false);
   const { promise, resolve } = Promise.withResolvers<boolean>();
   const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
-  const c = { prompt, cancel, settle(ok: boolean) { signal?.removeEventListener('abort', abort); resolve(ok); } };
+  const c = { prompt, preview, cancel, settle(ok: boolean) { signal?.removeEventListener('abort', abort); resolve(ok); } };
   const abort = () => {
     const i = confirms.indexOf(c);
     if (i >= 0) confirms.splice(i, 1);
@@ -576,16 +599,30 @@ CMD('gptel-confirm', async () => {
   const c = confirms.shift();
   if (!c) return [];
   let ok = false;
-  try { ok = /^(?:y|yes)$/i.test((await Ed.readMini(c.prompt + ' (y or n) ', '', null, { cancel: c.cancel })).trim()); }
-  finally { c.settle(ok && !c.cancel.cancelled); }
+  let preview: { key(k: string): boolean; close(): void } | undefined;
+  try {
+    preview = Ed.aiRewritePreview(c.preview, '*Standalone AI Review*', true);
+    ok = (await Ed.readMini(c.prompt + ' (type yes; PgUp/PgDn to review) ', '', null,
+      { cancel: c.cancel, onKey: preview.key })).trim().toLowerCase() === 'yes';
+  } finally { preview?.close(); c.settle(ok && !c.cancel.cancelled); }
   return [];
 }, '', 'Answer a pending tool confirmation (used by gptel tools; not for M-x).', () => false);
 const bufNamed = (name: string) => E.buffers.find(b => b.name === name) || E.buffers.find(b => b.file === name);
 defTool('list_buffers', 'List the open buffers: name, mode, size and file. Returns one line per buffer.', { type: 'object', properties: {} },
-  () => E.buffers.filter(b => !b.minibuf).map(b => `${b.name}\t${b.mode}\t${b.rope.length} chars${b.file ? '\t' + b.file : ''}`).join('\n'));
+  async (_, ctx) => {
+    const text = E.buffers.filter(b => !b.minibuf && !b.file?.startsWith(OLD_KEY_FILE_PFX))
+      .map(b => `${b.name}\t${b.mode}\t${b.rope.length} chars${b.file ? '\t' + b.file : ''}`).join('\n');
+    return await confirmInLoop('Share the listed buffers with the model?', ctx?.signal, JSON.stringify(text)) ? text : 'The user declined.';
+  });
 defTool('read_buffer', 'Return the text of an open buffer by name (the first 30000 characters). Use list_buffers for the names.',
   { type: 'object', properties: { name: { type: 'string', description: 'Buffer name' } }, required: ['name'] },
-  ({ name }) => { const b = bufNamed(String(name)); if (!b) throw new Error('no buffer named ' + name); const t = b.rope.slice(0, 30000); return b.rope.length > 30000 ? t + '\n[truncated]' : t; });
+  async ({ name }, ctx) => {
+    const b = bufNamed(String(name));
+    if (!b || b.file?.startsWith(OLD_KEY_FILE_PFX) || b.name.startsWith(OLD_KEY_FILE_PFX)) return 'No such shareable buffer.';
+    const t = b.rope.slice(0, 30000), text = b.rope.length > 30000 ? t + '\n[truncated]' : t;
+    const preview = `Buffer: ${JSON.stringify(b.name)}\nContent: ${JSON.stringify(text)}`;
+    return await confirmInLoop('Share the reviewed buffer text with the model?', ctx?.signal, preview) ? text : 'The user declined.';
+  });
 /* Pure so it can run in a worker: FILES is [[name, text], ...]. */
 function grepFiles(a: { regex: string; flags?: string; files: [name: string, text: string][]; max: number }) {
   const re = new RegExp(a.regex, 'i' + (a.flags || '')), out: string[] = [];
@@ -604,43 +641,58 @@ function grepFiles(a: { regex: string; flags?: string; files: [name: string, tex
 if (globalThis.EdPool && typeof EdPool.define === 'function') { try { EdPool.define('gptel-grep', grepFiles); } catch (e) { /* main thread */ } }
 defTool('grep', 'Search the saved files (and, optionally, only those whose name contains FILE) for a regular expression. Returns file:line: text, at most 200 matches.',
   { type: 'object', properties: { regex: { type: 'string' }, file: { type: 'string', description: 'Only files whose name contains this' } }, required: ['regex'] },
-  async ({ regex, file }) => {
+  async ({ regex, file }, ctx) => {
     try { new RegExp(String(regex)); } catch (e) { throw new Error('bad regex: ' + e.message); }
-    const names = Ed.Store.list().filter(n => !file || n.includes(String(file)));
+    const names = Ed.Store.list().filter(n => !n.startsWith(OLD_KEY_FILE_PFX) && (!file || n.includes(String(file))));
     const files = names.map((n): [string, string] => [n, Ed.Store.get(n) || '']);
     const args = { regex: String(regex), files, max: 200 };
-    if (globalThis.EdPool && EdPool.ok && typeof EdPool.run === 'function') { try { return await EdPool.run<string>('gptel-grep', args); } catch (e) { /* fall through */ } }
-    return grepFiles(args) || '(no matches)';
+    let result: string | undefined;
+    if (globalThis.EdPool && EdPool.ok && typeof EdPool.run === 'function') { try { result = await EdPool.run<string>('gptel-grep', args); } catch { /* fall through */ } }
+    const text = (result ?? grepFiles(args)) || '(no matches)';
+    return await confirmInLoop('Share the reviewed search results with the model?', ctx?.signal, JSON.stringify(text)) ? text : 'The user declined.';
   });
 defTool('eval_scheme', 'Evaluate Scheme code in the editor and return the printed result. The user confirms first.',
   { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] },
   async ({ code }, ctx) => {
-    code = String(code);
-    if (!(await confirmInLoop(`Run Scheme ${JSON.stringify(code)}?`, ctx && ctx.signal))) return 'The user declined.';
-    if (aborted(ctx)) throw new Error('request aborted');
-    try { return L.write(L.evalText(code as string)); } catch (e) { throw new Error(Ed.errorText(e)); }
+    if (!modelSchemeEnabled()) return 'Scheme is disabled.';
+    if (typeof code !== 'string') return 'Expected Scheme code as a string.';
+    const b = ctx?.buffer ?? cur(), signal = ctx?.signal;
+    const preview = `Run this Scheme code once in buffer ${JSON.stringify(b.name)}? This is NOT a sandbox.\n`
+      + 'The code has your editor permissions; its result is sent to the model. Backslashes in the display are escaped.\n\n'
+      + code.replaceAll('\\', '\\\\');
+    if (!await confirmInLoop('Run the reviewed Scheme code once?', signal, preview)) return 'The user declined.';
+    if (!modelSchemeEnabled() || signal?.aborted || !alive(b)) return 'Scheme invocation was withdrawn.';
+    const previous = E.current;
+    try { E.current = b; return L.write(L.evalText(code)); }
+    catch (e) { throw new Error(Ed.errorText(e)); }
+    finally { E.current = previous; }
   });
 defTool('insert_text', 'Insert text at point in a buffer (the current one unless BUFFER is given). The user confirms first.',
   { type: 'object', properties: { text: { type: 'string' }, buffer: { type: 'string' } }, required: ['text'] },
   async ({ text, buffer }, ctx) => {
-    const b = buffer ? bufNamed(String(buffer)) : cur();
+    const b = buffer ? bufNamed(String(buffer)) : ctx?.buffer ?? cur();
     if (!b) throw new Error('no buffer named ' + buffer);
-    if (!(await confirmInLoop(`Insert ${JSON.stringify(text)} into ${JSON.stringify(b.name)}?`, ctx && ctx.signal))) return 'The user declined.';
-    if (aborted(ctx) || !alive(b)) throw new Error('request aborted');
-    Ed.insertText(b, String(text)); Ed.render(); return 'Inserted.';
+    const content = String(text), pos = b.pt, ver = b.ver;
+    if (!await confirmInLoop('Insert the reviewed text?', ctx?.signal,
+      `Buffer: ${JSON.stringify(b.name)}\nOffset: ${pos + 1}\nText: ${JSON.stringify(content)}`)) return 'The user declined.';
+    if (aborted(ctx) || !alive(b) || b.pt !== pos || b.ver !== ver) return 'Insertion target changed or request aborted.';
+    Ed.insertText(b, content); Ed.render(); return 'Inserted.';
   });
 defTool('write_file', 'Save CONTENT as the file NAME (replacing it). The user confirms first.',
   { type: 'object', properties: { name: { type: 'string' }, content: { type: 'string' } }, required: ['name', 'content'] },
   async ({ name, content }, ctx) => {
-    if (!(await confirmInLoop(`Write ${JSON.stringify(content)} to ${JSON.stringify(name)}?`, ctx && ctx.signal))) return 'The user declined.';
+    const target = String(name), text = String(content);
+    if (!await confirmInLoop('Replace the reviewed file?', ctx?.signal,
+      `File: ${JSON.stringify(target)}\nNew content: ${JSON.stringify(text)}`)) return 'The user declined.';
     if (aborted(ctx)) throw new Error('request aborted');
-    writeFile(String(name), String(content)); return 'Wrote ' + name;
+    writeFile(target, text); return 'Wrote ' + target;
   });
 defTool('remember', 'Save one durable fact about the user or their preferences to long-term memory (memory.org), shown in future conversations.',
   { type: 'object', properties: { fact: { type: 'string', description: 'One self-contained sentence' } }, required: ['fact'] },
   async ({ fact }, ctx) => {
     const target = memoryFile(), text = String(fact).trim(), signal = ctx?.signal;
-    if (!(await confirmInLoop(`Save ${JSON.stringify(text)} to ${JSON.stringify(target)}?`, signal))) return 'The user declined.';
+    if (!await confirmInLoop('Save the reviewed memory entry?', signal,
+      `File: ${JSON.stringify(target)}\nNew entry: ${JSON.stringify(text)}`)) return 'The user declined.';
     if (signal?.aborted || memoryFile() !== target) throw new Error('memory target changed or request aborted');
     remember(target, text); return 'Saved to memory.';
   });
@@ -683,28 +735,51 @@ function modelFor(b: AIBackend, req: AIRequest) {
   return tier === 'complex' ? ms[ms.length - 1] : ms[0];
 }
 /* Try the current backend, then explicitly approved fallbacks, only before any output or tool dispatch. */
-async function send(req: AIRequest, { onText, signal, onStart }: { onText: (t: string) => void; signal?: AbortSignal; onStart?: (b: AIBackend, model: string) => void }): Promise<AISendResult> {
+async function send(req: AIRequest, { onText, signal, onStart, buffer }: {
+  onText: (t: string) => void; signal?: AbortSignal; onStart?: (b: AIBackend, model: string) => void; buffer?: EdBuffer;
+}): Promise<AISendResult> {
+  req = { ...req, messages: req.messages.map(({ role, content }) => ({ role, content })),
+    tools: req.tools.flatMap(t => t.name !== 'eval_scheme' ? [t] : modelSchemeEnabled() ? [TOOLS.eval_scheme] : []) };
   const primary = req.backend || String(L.get('gptel-backend'));
   const names = [primary, ...arr(L.get('gptel-fallback-backends')).map(x => x instanceof Sym ? x.name : String(x))].filter((n, i, a) => a.indexOf(n) === i);
   const tried: string[] = [];
+  const first = backends.get(primary), firstTransport = first && pageAdapters.get(first);
+  const firstOrigin = first && (first.adapter === 'openai-chat' || first.adapter === 'anthropic') ? httpEndpoint(first.endpoint).origin : null;
+  const initiallyKeyed = !!(first && firstTransport?.storedKey && getKey(first));
   for (const name of names) {
     if (signal?.aborted) throw cancelled();
     const b = backends.get(name), transport = b && pageAdapters.get(b);
     if (!b || !transport) { tried.push(`${name}: no such backend on this frame`); continue; }
+    const origin = b.adapter === 'openai-chat' || b.adapter === 'anthropic' ? httpEndpoint(b.endpoint).origin : null;
+    const keyed = !!(transport.storedKey && getKey(b));
+    if (name !== primary && origin !== firstOrigin && (initiallyKeyed || keyed)) {
+      tried.push(`${name}: credential-bound request cannot fall back to another origin`); continue;
+    }
     let ok: unknown;
-    try { ok = await transport.available(); } catch (e) { ok = e && e.message || String(e); }
+    try { ok = await transport.available(); } catch { ok = 'unavailable'; }
     if (signal?.aborted) throw cancelled();
     if (ok !== true) { tried.push(`${name}: ${ok}`); continue; }
-    if (name !== primary) {
-      const scope = `${req.messages.length} message${req.messages.length === 1 ? '' : 's'} and ${req.tools.length} tool spec${req.tools.length === 1 ? '' : 's'}`;
-      const recipient = b.endpoint.split(/[?#]/, 1)[0];
-      if (!await confirmInLoop(`Send the same ${scope} to ${JSON.stringify(b.name)} (${JSON.stringify(recipient)}) instead?`, signal)) {
-        tried.push(`${name}: fallback declined`); continue;
-      }
-      if (signal?.aborted) throw cancelled();
-      if (backends.get(name) !== b) throw new AIError('unavailable', 'Fallback backend changed during approval');
-    }
     const r = { ...req, model: modelFor(b, req) };
+    const intent = name === primary ? 'Send the reviewed request?' : 'Send the reviewed request to the fallback?';
+    const review = [
+      'Standalone AI: outside the edwind source rules and approval guarantee.',
+      'Messages below are exact. Quoted strings use JSON escapes. Lines may wrap.',
+      `Recipient: ${JSON.stringify(b.name)} (${JSON.stringify(b.endpoint)})`,
+      `Model: ${JSON.stringify(r.model)}`,
+      `Tools: ${JSON.stringify(r.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })))}`,
+      ...r.messages.map(({ role, content }) => `${role}: ${JSON.stringify(content)}`),
+    ].join('\n\n');
+    if (!await confirmInLoop(intent, signal, review)) {
+      if (signal?.aborted) throw cancelled();
+      if (name === primary) throw new AIError('unavailable', 'request declined');
+      tried.push(`${name}: fallback declined`); continue;
+    }
+    if (signal?.aborted) throw cancelled();
+    if (backends.get(name) !== b || (buffer && !alive(buffer))) throw new AIError('unavailable', 'Request target changed during approval');
+    if (keyed !== !!(transport.storedKey && getKey(b)))
+      throw new AIError('unavailable', 'Credential availability changed during approval');
+    if (r.tools.some(t => t.name === 'eval_scheme') && !modelSchemeEnabled())
+      throw new AIError('unavailable', 'Scheme was disabled during approval');
     if (onStart) onStart(b, r.model);
     let committed = false;
     try {
@@ -712,10 +787,11 @@ async function send(req: AIRequest, { onText, signal, onStart }: { onText: (t: s
         onText(t) { if (t) committed = true; onText(t); },
         onToolDispatch() { committed = true; },
         signal,
+        buffer,
       });
       return { ...res, backend: b, model: r.model, tried };
     } catch (e) {
-      if (!(e instanceof AIError)) e = new AIError('error', `${name}: ${e && e.message || e}`);
+      if (!(e instanceof AIError)) e = isAbort(e) ? cancelled() : new AIError('error', `${name}: model transport failed`);
       /* Never restart after output or a page tool dispatch, even for exhaustion. */
       if (e.code === 'cancelled' || committed || e.text || !(e.exhausted || e.transient)) throw e;
       tried.push(`${name}: ${e.message}`);
@@ -728,8 +804,10 @@ function buildRequest(preset: AIPreset, messages: AIMessage[], opts?: Partial<AI
   if (preset.temperature !== undefined) req.temperature = preset.temperature;
   if (preset.maxTokens) req.maxTokens = preset.maxTokens;
   const effort = L.get('gptel-effort'); if (typeof effort === 'string') req.effort = effort;
-  for (const n of preset.tools || []) { const t = TOOLS[n]; if (t) req.tools.push(t); }
-  return Object.assign(req, opts || {});
+  for (const n of preset.tools || []) { const t = TOOLS[n]; if (t && (n !== 'eval_scheme' || modelSchemeEnabled())) req.tools.push(t); }
+  const result = Object.assign(req, opts || {});
+  if (opts?.tools && !modelSchemeEnabled()) result.tools = opts.tools.filter(t => t.name !== 'eval_scheme');
+  return result;
 }
 function systemFor(preset: AIPreset) {
   let s = preset.system || '';
@@ -814,6 +892,7 @@ function startAnswer(b: EdBuffer, req: AIRequest, dest: AnswerDestination) {
     ctx.progress({ message: `${backend}: thinking` });
     const result = await send(req, {
       signal: ctl.signal,
+      buffer: b,
       onStart(be, model) {
         ctx.throwIfCancelled();
         backend = be.name; size = 0;
@@ -1005,11 +1084,47 @@ Ed.aiRewriteDiff = (name, old, proposed, offset) => {
     + (text.endsWith('\n') ? '' : '\n\\ No newline at end of selection\n') : '';
   return `--- Original: ${visible(name).replace(/\n/g, '\\n')}\n+++ Proposed\n@@ offset ${offset + 1} @@\n${lines('- ', old)}${lines('+ ', proposed)}`;
 };
-Ed.aiRewritePreview = (patch, name) => {
+Ed.aiRewritePreview = (patch, name, review) => {
   const buffer = new Ed.Buffer(name ?? '*AI Rewrite Preview*');
-  buffer.rope = new globalThis.Rope(patch);
+  const visible = review ? patch.replace(/(?!\n)[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu, ch => {
+    const cp = ch.codePointAt(0)!;
+    return cp > 0xffff ? `\\u{${cp.toString(16)}}` : `\\u${cp.toString(16).padStart(4, '0')}`;
+  }) : patch;
+  buffer.rope = new globalThis.Rope(visible);
   buffer.readOnly = true; buffer.mode = name ? 'special-mode' : 'diff-mode';
   const view = new Ed.Window(buffer), frame = E.frame ?? E.implicit, previous = frame.preview ?? null;
+  // Display-only hard wraps make every continuation reachable with PgDn, even if a single logical
+  // line spans several screens. Neither the approved proposal nor the rewrite diff is altered.
+  if (review) {
+    let cols = 0, starts = [0];
+    view.previewLayout = width => {
+      const nextCols = Math.max(1, Math.floor(width));
+      if (nextCols === cols) return;
+      cols = nextCols;
+      const anchor = starts[buffer.rope.lineOf(view.start) - 1] ?? 0;
+      let used = 0, offset = 0, begin = 0, index = 0;
+      const lines: string[] = [], offsets = [0];
+      for (const ch of visible) {
+        if (ch === '\n') {
+          lines.push(visible.slice(begin, offset));
+          begin = ++offset; used = 0; offsets.push(begin);
+          continue;
+        }
+        const w = Ed.display.charWidth(ch.codePointAt(0)!);
+        if (used && used + w > cols) {
+          lines.push(visible.slice(begin, offset));
+          begin = offset; used = 0; offsets.push(begin);
+        }
+        used += w; offset += ch.length;
+      }
+      lines.push(visible.slice(begin));
+      while (index + 1 < offsets.length && offsets[index + 1] <= anchor) index++;
+      starts = offsets;
+      buffer.rope = new globalThis.Rope(lines.join('\n'));
+      view._lcache = view._mcache = null;
+      view.pt = view.start = buffer.rope.lineStart(index + 1);
+    };
+  }
   const positions = Ed.windowList().map(w => [w, w.buffer, w.start, w._hs] as const);
   Ed.setWindowPreview(view);
   return {
@@ -1042,6 +1157,7 @@ function rewriteDestination(target: AIRewriteTarget, original: string): AnswerDe
   const prompt: EdPromptCancel = { cancelled: false, onCancel: null };
   let dismiss: (() => void) | undefined;
   return {
+    start() { checkRewriteTarget(target); },
     finish(res, ctx) {
       checkRewriteTarget(target);
       if (!res.complete || res.truncated || res.rounds || !res.text.trim()) throw new AIError('incomplete', 'rewrite discarded because the answer did not complete');
@@ -1204,14 +1320,30 @@ async function readSecret(prompt: string) {
     }
   } finally { E.prompt = null; for (const [a, n] of recs) if (a.length > n) a.length = n; }
 }
+const keyEntry = {};
 CMD('gptel-set-api-key', async () => {
-  const names = [...backends.values()].filter(b => b.adapter === 'openai-chat' || b.adapter === 'anthropic').map(b => b.name);
+  const available = [...backends.values()].filter(b => pageAdapters.get(b)?.storedKey);
   const d = String(L.get('gptel-backend'));
-  const n = (await Ed.readMini(`API key for backend (default ${d}): `, '', () => names, { kind: 'gptel-backend', def: d, annotate: x => getKey(x) ? 'key stored' : 'no key' })).trim() || d;
-  return [n, await readSecret(`Key for ${n} (RET to finish, empty clears): `)];
-}, 'BACKEND KEY', 'Store the API key for BACKEND in this browser (never in init.scm).', ([n, key]: SchemeValue[]) => {
-  setKey(str(n), String(key || '').trim());
-  Ed.message(key ? `gptel: key stored for ${n}` : `gptel: key cleared for ${n}`); return false;
+  const n = (await Ed.readMini(`API key for backend (default ${d}): `, '', () => available.map(b => b.name), {
+    kind: 'gptel-backend', def: d, annotate: x => {
+      const b = available.find(b => b.name === x);
+      return b && getKey(b) ? 'key stored' : 'no key';
+    },
+  })).trim() || d;
+  const b = backends.get(n);
+  if (!b || !pageAdapters.get(b)?.storedKey) return signal('user-error', 'Select a standalone HTTP backend using stored credentials');
+  const u = httpEndpoint(b.endpoint);
+  if (u.protocol !== 'https:' && !['127.0.0.1', '[::1]', 'localhost'].includes(u.hostname))
+    return signal('user-error', 'Stored credentials require HTTPS or a loopback address');
+  const key = (await readSecret(`Key for ${n} at ${u.origin} (RET to finish, empty clears): `)).trim();
+  if (backends.get(n) !== b) return signal('user-error', 'Backend changed; key was not stored');
+  if (/[^\x21-\x7e]/.test(key)) return signal('user-error', 'API key contains invalid header characters');
+  setKey(b, key);
+  Ed.message(key ? `gptel: key stored for ${n}` : `gptel: key cleared for ${n}`);
+  return [keyEntry];
+}, '&rest unused', 'Interactively store the key for this backend and exact origin outside the file store.', ([entry]: SchemeValue[]) => {
+  if (entry !== keyEntry) return signal('user-error', 'Use M-x gptel-set-api-key to enter a key interactively');
+  return false;
 });
 async function pickMenu(title: string, items: string[][]) {
   const labels = items.map(([k, label]) => `${k}  ${label}`);
@@ -1252,12 +1384,15 @@ function keywordArgs(args: SchemeValue[], who: string) {
   }
   return o;
 }
-function stringAlist(v: SchemeValue) {
+function stringAlist(v: SchemeValue, headers = false) {
   const o: Record<string, string> = Object.create(null);
   if (v === undefined || v === false) return o;
   for (const p of arr(v)) {
     if (!(p instanceof L.Pair)) return signal('wrong-type-argument', 'expected an alist');
-    o[strOf(p.car) ?? str(p.car)] = String(p.cdr instanceof L.Pair ? p.cdr.car : p.cdr);
+    const name = strOf(p.car);
+    if (headers && (!name || /(?:authorization|cookie|credential|secret|token|api[-_]?key|(?:^|[-_])key(?:$|[-_])|^host$)/i.test(name)))
+      return signal('user-error', 'Credential and host headers cannot be configured from Scheme');
+    o[name ?? str(p.car)] = String(p.cdr instanceof L.Pair ? p.cdr.car : p.cdr);
   }
   return o;
 }
@@ -1267,20 +1402,30 @@ function legacyBackend(name: string, adapter: string, endpoint: string, o: Recor
   const listed = models.length ? models : Object.values(tiers);
   const b = new Backend(name, adapter, endpoint, tiers.default ?? listed[0] ?? false,
     backendHost.credential(o.key ?? false, true), o['file-rules'] === undefined ? NIL : rulesOf(o['file-rules']), listed, tiers);
-  register(b, { key: o.key instanceof Sym ? o.key.name : o.key ?? (adapter === 'openai-chat' || adapter === 'anthropic' ? 'store' : false), headers: stringAlist(o.headers), stream: o.stream !== false });
+  register(b, { key: o.key instanceof Sym ? o.key.name : o.key ?? (adapter === 'openai-chat' || adapter === 'anthropic' ? 'store' : false), headers: stringAlist(o.headers, true), stream: o.stream !== false });
   return backendHost === pageBackendHost ? name : b;
 }
 function legacyHttp(adapter: EdAIHttpAdapter, name: SchemeValue, args: SchemeValue[]) {
   const o = keywordArgs(args, adapter === 'openai-chat' ? 'gptel-make-openai' : 'gptel-make-anthropic');
   const defaults = httpDefaults[adapter], page = backendHost === pageBackendHost;
+  for (const k of ['host', 'protocol', 'url', 'endpoint']) {
+    if (Object.hasOwn(o, k) && !strOf(o[k])) return signal('user-error', 'AI backend URL options must be nonempty strings or symbols');
+  }
   const host = strOf(o.host), protocol = strOf(o.protocol), url = strOf(o.url);
+  if ((url && (host || protocol || o.endpoint)) || (protocol && !/^https?$/.test(protocol)) || (protocol && host?.includes('://')))
+    return signal('user-error', 'AI backend URL options specify conflicting recipients');
   if (!page && adapter === 'openai-chat' && !host && !url)
     return signal('user-error', 'gptel-make-openai: an openai backend needs :host or :url');
-  const base = host && /^https?:\/\//.test(host) ? host : host ? `${protocol || 'https'}://${host}`
+  const base = host && /^https?:\/\//i.test(host) ? host : host ? `${protocol || 'https'}://${host}`
     : protocol ? defaults.base.replace(/^https/, protocol) : defaults.base;
   const path = strOf(o.endpoint) || defaults.path;
-  // edwind historically resolved :endpoint as a URL reference; the page appended it to :host.
-  const endpoint = url || (page ? endpointFor(adapter, base, path) : new URL(path, base.replace(/\/+$/, '') + '/').href);
+  let endpoint = url;
+  if (!endpoint) {
+    // edwind historically resolved an absolute path to the origin; the page appended it to :host.
+    const appended = endpointFor(adapter, base, path);
+    httpEndpoint(appended);
+    endpoint = page ? appended : new URL(path, base.replace(/\/+$/, '') + '/').href;
+  }
   const models = page && adapter === 'anthropic' ? ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'] : [];
   return legacyBackend(strOf(name) ?? str(name), adapter, endpoint, o, models);
 }
@@ -1318,5 +1463,9 @@ D('gptel-make-preset', 'NAME &rest PLIST', 'Define a preset: :description :syste
 D('gptel-presets', '', 'Names of the defined presets.', () => listOf(Object.keys(presets)));
 D('gptel-chat-buffer?', '&optional BUFFER', '#t when BUFFER is a gptel chat buffer.', ([b]: SchemeValue[]) => isChat(b === undefined ? cur() : Ed.toBuffer(b)));
 
-globalThis.EdAI = { presets, tools: TOOLS, AIError, send, buildRequest, parseChat, isChat, mcpManifest, grepFiles, memoryText, SANDBOX };
+globalThis.EdAI = { presets, get tools() {
+  const tools = { ...TOOLS };
+  if (!modelSchemeEnabled()) delete tools.eval_scheme;
+  return tools;
+}, AIError, send, buildRequest, parseChat, isChat, mcpManifest, grepFiles, memoryText, SANDBOX };
 })();

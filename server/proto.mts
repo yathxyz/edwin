@@ -1,6 +1,7 @@
 // The edit protocol's framing and shapes (spec §7.1, §7.8): newline-delimited JSON with `t`, lines no
 // longer than MAX_LINE, requests with a `rid` of at most 64 bytes, and the error codes.
 import { Buffer } from 'node:buffer';
+import type { EditorFrame } from './session.mts';
 
 export const PROTO = 1;
 /* The longest line of edit.sock: 16 MiB, newline excluded. */
@@ -138,7 +139,7 @@ export type CallResult =
   | { value: unknown; error?: never; msg?: string; out?: string }
   | { error: Condition; value?: never; msg?: string; out?: string };
 /* ctx of call (§7.4): the client's object with the request's rid added. */
-export interface CallCtx { rid?: string; wait?: unknown; [k: string]: unknown }
+export interface CallCtx { rid?: string; wait?: unknown; editorFrame?: EditorFrame | null; [k: string]: unknown }
 /* Source origins for live editor evaluation (one-based line, zero-based UTF-16 column). */
 export interface SchemeLocation { file: string | null; line: number; col?: number; end?: number }
 export interface SchemeEvaluation { source?: SchemeLocation; step?: boolean; repl?: boolean }
@@ -168,7 +169,7 @@ export interface CloseMsg { t: 'close'; buf: string }
 export interface EditMsg { t: 'edit'; buf: string; base: number; seq: number; ops: Op[]; undo?: Undo }
 export interface SelMsg { t: 'sel'; buf: string; ranges: unknown[] }
 export interface SaveMsg { t: 'save' | 'revert' | 'set-file-coding'; rid?: string; buf: string; coding?: EdFileCoding }
-export interface CallMsg { t: 'call'; rid: string; cmd?: string; form?: string; args?: unknown[]; ctx?: Record<string, unknown>; buf?: string; evaluation?: SchemeEvaluation }
+export interface CallMsg { t: 'call'; rid: string; frame?: number; cmd?: string; form?: string; args?: unknown[]; ctx?: Record<string, unknown>; buf?: string; evaluation?: SchemeEvaluation }
 export interface ImageQueryMsg { t: 'image?'; rid?: string; from: number }
 export type ClientMessage = HelloMsg | PingMsg | PongMsg | OpenMsg | CloseMsg | EditMsg | SelMsg | SaveMsg | CallMsg | ImageQueryMsg;
 
@@ -187,7 +188,7 @@ export interface KilledMsg { t: 'killed'; buf: string }
 export interface AckMsg { t: 'ack'; buf: string; seq: number | null; ver: number; h?: number }
 export interface EditsMsg { t: 'edits'; buf: string; ver: number; ops: Op[]; by: By; undo?: Undo & { ofCid?: string | null }; h?: number }
 export interface SelOutMsg { t: 'sel'; buf: string; by: By; ranges: unknown[] }
-export interface EchoMsg { t: 'msg'; text: string; level: string }
+export interface EchoMsg { t: 'msg'; text: string; level: string; frame?: number }
 export interface DisplayMsg { t: 'display'; buf: string; how: string; point?: number }
 export interface ImageMsg { t: 'image'; gen: number; forms: string[] }
 export interface VarMsg { t: 'var'; name: string; value: unknown }

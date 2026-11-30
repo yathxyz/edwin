@@ -103,6 +103,13 @@ async function accept(yes: boolean) {
   for (const char of yes ? 'yes' : 'no') Ed.feedKey(char);
   Ed.feedKey('RET'); await Ed.whenIdle();
 }
+async function typedChat(text: string, signal: AbortSignal) {
+  const reply = call('ai-chat-send');
+  await redraw('AI message:', signal);
+  for (const char of text) Ed.feedKey(char === ' ' ? 'SPC' : char);
+  Ed.feedKey('RET'); await Ed.whenIdle();
+  ok(await reply);
+}
 function nextToolNotice(signal: AbortSignal) {
   // A closed minibuffer can leave the previous ready echo visible.
   const notice = Promise.withResolvers<void>();
@@ -112,12 +119,12 @@ function nextToolNotice(signal: AbortSignal) {
     toolNotices.delete(notice.resolve); signal.removeEventListener('abort', abort);
   });
 }
-async function review(kind: 'tool' | 'disclosure', prompt: string, yes: boolean, signal: AbortSignal, inspect?: (s: string) => void) {
+async function review(kind: 'tool' | 'disclosure', prompt: string, yes: boolean, signal: AbortSignal, inspect?: (s: string) => void | Promise<void>) {
   const result = call(`ai-review-${kind}`);
   const displayed = await Promise.race([redraw(prompt, signal), result.then(r => {
     ok(r); throw new Error(`Review ended before displaying ${prompt}`);
   })]);
-  inspect?.(displayed);
+  await inspect?.(displayed);
   await accept(yes); return ok(await result);
 }
 const fixturePrompt = (p: Recorded, text: string, sessionId = 'recorded-session') => p.next().then(r => {
@@ -146,8 +153,8 @@ async function launch(signal: AbortSignal, load = false) {
   p.reply(session.id, load ? {} : { sessionId: 'recorded-session' });
   return p;
 }
-const permission = (p: Recorded, id: number) => p.emit({ id, method: 'session/request_permission', params: {
-  sessionId: 'recorded-session', toolCall: { toolCallId: `call-${id}`, title: 'Recorded operation', kind: 'edit', rawInput: { value: 'literal preview' } },
+const permission = (p: Recorded, id: number, value = 'literal preview') => p.emit({ id, method: 'session/request_permission', params: {
+  sessionId: 'recorded-session', toolCall: { toolCallId: `call-${id}`, title: 'Recorded operation', kind: 'edit', rawInput: { value } },
   options: [{ optionId: 'persistent', name: 'Always', kind: 'allow_always' }, { optionId: 'once', name: 'This time', kind: 'allow_once' }],
 } });
 function reply(p: Recorded, prompt: Msg, text: string) {
@@ -203,8 +210,12 @@ after(async () => {
 
 test('share the chat view without replay; mediate exact one-shot permissions and separate reviewed export', { timeout: 15000 }, async ({ signal }) => {
   const b = await chat('Recorded switching');
-  await form(`(let ((s (ai-chat-session)))
-    (ai-append! s 'message (ai-message 'user "Earlier typed"))
+  await form(`(let ((s (ai-chat-session))
+                   (continuation (lambda (session reply) (ai-message 'user "Scheme generated"))))
+    (add-hook! 'ai-turn-end-hook continuation)
+    (dynamic-wind (lambda () #f)
+      (lambda () (ai-append! s 'message (ai-turn-next s '((reason . done)))))
+      (lambda () (remove-hook! 'ai-turn-end-hook continuation)))
     (ai-append! s 'message (ai-message 'user "Imported private" 'ai-imported-source)))`, b);
   const firstBase = serial;
   ok(await call('ai-chat-use-external')); assert.equal(serial, firstBase);
@@ -216,7 +227,7 @@ test('share the chat view without replay; mediate exact one-shot permissions and
       form: `(guard (e (else (condition/report-string e))) (%ai-chat-send "Must not launch"))`, ctx: {} });
     assert.match(String(refused.value), /requires a live attached desktop frame/);
   } finally { web.close(); }
-  ok(await call('ai-chat-send', ['First external prompt']));
+  await typedChat('First external prompt', signal);
   const p = await launch(signal);
   const request = await fixturePrompt(p, 'First external prompt');
   p.update('recorded-session', 'agent_thought_chunk', 'Never in the chat');
@@ -227,10 +238,17 @@ test('share the chat view without replay; mediate exact one-shot permissions and
   p.update('recorded-session', 'agent_message_chunk', 'Recorded prefix.');
   await redraw('Recorded prefix.', signal);
   assert.match(b.text, /pending\):/);
-  permission(p, 72);
+  permission(p, 72, `literal preview \u200b ${'x'.repeat(4500)}REVIEW-END`);
   await redraw('AI tool ready: M-x ai-review-tool', signal);
   assert.match(ok(await cli.form(`(guard (e (else (condition/report-string e))) (%ai-review-tool))`)), /No pending/);
-  await review('tool', 'Approve this exact AI operation?', false, signal, shown => assert.match(shown, /literal preview/));
+  await review('tool', 'Approve this exact AI operation?', false, signal, async shown => {
+    assert.match(shown, /literal preview \\u\{200b\}/);
+    assert.doesNotMatch(shown, /REVIEW-END/);
+    for (let page = 0; page < 8 && !screen.includes('REVIEW-END'); page++) {
+      Ed.feedKey('C-v'); await Ed.whenIdle(); Ed.render();
+    }
+    assert.match(screen, /REVIEW-END/);
+  });
   assert.deepEqual(await p.next(), { jsonrpc: '2.0', id: 72, result: { outcome: { outcome: 'cancelled' } } });
   const secondPermission = nextToolNotice(signal);
   permission(p, 73);
@@ -239,17 +257,17 @@ test('share the chat view without replay; mediate exact one-shot permissions and
   assert.deepEqual(await p.next(), { jsonrpc: '2.0', id: 73, result: { outcome: { outcome: 'selected', optionId: 'once' } } });
   reply(p, request, ' Finished.');
   await redraw(s => s.includes('Recorded prefix. Finished.') && !s.includes('pending):'), signal);
-  assert.equal(current(), b); assert.match(b.text, /Earlier typed/);
+  assert.equal(current(), b); assert.match(b.text, /Scheme generated/);
   assert.doesNotMatch(b.text, /Never in the chat|literal preview|Not display text|\u001b/);
   const kinds = await form(`(map (lambda (e) (assq-ref e 'kind)) (ai-session-entries (ai-chat-session)))`, b);
   assert.equal(kinds, '(message message message external-permission external-permission reply)');
 
   ok(await call('ai-chat-export-to-agent'));
   await redraw('AI disclosure ready: M-x ai-review-disclosure', signal);
-  await review('disclosure', 'Send these sources to the recipient?', true, signal, text => assert.match(text, /Earlier typed/));
+  await review('disclosure', 'Send these sources to the recipient?', true, signal, text => assert.match(text, /First external prompt/));
   const exported = await p.next(); assert.equal(exported.method, 'session/prompt');
-  assert.match(exported.params.prompt[0].text, /Earlier typed[\s\S]*First external prompt/);
-  assert.doesNotMatch(exported.params.prompt[0].text, /Imported private|Recorded prefix/);
+  assert.match(exported.params.prompt[0].text, /First external prompt/);
+  assert.doesNotMatch(exported.params.prompt[0].text, /Scheme generated|Imported private|Recorded prefix/);
   reply(p, exported, 'Export received.');
   await redraw(s => s.includes('Export received.') && !s.includes('pending):'), signal);
   ok(await call('ai-chat-use-local')); await p.closed.promise;
@@ -259,7 +277,7 @@ test('share the chat view without replay; mediate exact one-shot permissions and
   assert.deepEqual(wire.messages.map((m: Msg) => ({ role: m.role, text: m.content.map((p: Msg) => p.text) })),
     [{ role: 'user', text: ['Fresh local prompt'] }]);
   await redraw(s => s.includes('Recorded local answer.') && !s.includes('pending):'), signal);
-  assert.match(b.text, /Earlier typed[\s\S]*Recorded prefix[\s\S]*Fresh local prompt/);
+  assert.match(b.text, /Scheme generated[\s\S]*Recorded prefix[\s\S]*Fresh local prompt/);
 });
 
 test('cancel at a permission prompt, close the child, and resume only via advertised session/load', { timeout: 15000 }, async ({ signal }) => {

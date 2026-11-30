@@ -33,9 +33,11 @@ The sink below collects detached journal entries without writing a file.
 ```
 
 After `(job-wait chat-demo-job)`, open **Pairs** with `M-x ai-chat-open`. Try
-`(ai-history chat-demo)` or, from the transcript, `(ai-history (ai-chat-session))`:
-the context instruction and unfinished replies are not history. Another
-`ai-chat-submit` on this session queues before appending its input. Use
+`(ai-history chat-demo)` or, from the transcript, `(ai-history (ai-chat-session))`.
+The context instruction is not history. If a turn fails or is cancelled after
+its prompt was appended, the prompt stays in the log and replayed history;
+any partial assistant reply is dropped. Another `ai-chat-submit` on this
+session queues before appending its input. Use
 `(ai-session-entries chat-demo)` to inspect the full log, including compacted
 entries. `(ai-session-replay "Copy" (reverse chat-demo-entries))` reconstructs
 it without calling the sink again. A real persistence procedure controls where
@@ -71,7 +73,12 @@ exclusions win. When notified, run `M-x ai-review-disclosure` on the initiating
 frame. Read the endpoint and paths, then type `yes` or decline. Changing or
 closing the source while reviewing invalidates the approval. A redirect to a
 different endpoint is not followed. No message provenance is encoded as model
-input. These checks cover the new single-round path, not legacy presets.
+input. Attached `gptel-send` and `pi-send` also use this check for their
+buffer input. Remote pi does not replay saved messages or tool results.
+Loopback pi may reuse live tool history only while its file sources still pass
+policy. Tool history loaded from disk has no live file grants and is not resent.
+Standalone gptel cannot enforce the daemon's file rules; its send prompt says
+so and shows what it is about to send.
 
 `ai-before-request-hook` chains message replacements (`#f` keeps them).
 `ai-transport-before-hook` can veto a send with `(deny reason)`;

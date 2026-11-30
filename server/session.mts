@@ -20,6 +20,28 @@ export const DEADLINE_CLI_MS = 30000;
 /* R4.14 definitional heads, for the image log (image.mts extends the set). */
 export const DEFINITIONAL = new Set(['define', 'define-command', 'define-record-type', 'define-syntax', 'define-macro', 'define-minor-mode', 'define-derived-mode', 'defvar', 'defvar-local', 'defcustom', 'defface', 'set!', 'setq', 'setq-default', 'add-hook!', 'remove-hook!', 'advice-add', 'advice-remove', 'define-key', 'keymap-set', 'global-set-key', 'evil-define-key', 'evil-ex-define-cmd', 'define-snippet', 'put', 'provide', 'require']);
 
+/** A logical editor frame, never shared with another frame or a reattached connection. */
+export class EditorFrame {
+  private readonly closing = new Set<() => void>();
+  private retired = false;
+  readonly client: Client;
+  readonly id: number;
+  constructor(client: Client, id: number) { this.client = client; this.id = id; }
+  get closed() { return this.retired || this.client.closed; }
+  onClose(fn: () => void) {
+    if (this.closed) fn();
+    else this.closing.add(fn);
+    return () => this.closing.delete(fn);
+  }
+  close() {
+    if (this.retired) return;
+    this.retired = true;
+    const fns = [...this.closing];
+    this.closing.clear();
+    for (const fn of fns) fn();
+  }
+}
+
 export class Client {
   declare server: Server;
   declare socket: net.Socket;
@@ -40,6 +62,8 @@ export class Client {
   declare bulk: string[];
   declare selTimes: number[];
   private readonly calls = new Set<string>();
+  private readonly frames = new Map<number, EditorFrame>();
+  private frameHigh = 0;
   private liveRid: string | null = null;
   declare reader: LineReader;
   declare helloTimer: NodeJS.Timeout;
@@ -101,6 +125,8 @@ export class Client {
   destroy(): void { if (this.closed) return; this.closed = true; try { this.socket.end(); } catch (e) { /* closing */ } setTimeout(() => this.socket.destroy(), 100).unref(); }
   onClose(): void {
     this.closed = true; clearTimeout(this.helloTimer); clearInterval(this.pinger);
+    for (const frame of this.frames.values()) frame.close();
+    this.frames.clear();
     this.server.buffers.detachAll(this);
     this.server.clients.delete(this);
     for (const fn of this.server.disconnects) { try { fn(this); } catch (e) { this.log.error('client', { cid: this.cid, error: String((e as Error).stack || e) }); } }
@@ -139,6 +165,12 @@ export class Client {
         case 'sel': return this.onSel(msg);
         case 'save': case 'revert': case 'set-file-coding': return this.onFileOperation(msg);
         case 'call': return this.onCall(msg);
+        case 'editor-frame-close': {
+          const id = int(msg, 'frame');
+          const frame = this.frames.get(id);
+          if (frame) { this.frames.delete(id); frame.close(); }
+          return;
+        }
         case 'image?': return this.onImageQuery(msg);
         default: {
           /* The E2 modules' message types (sample, tool_result, answer, interrupt, …); an unknown t is
@@ -228,12 +260,26 @@ export class Client {
     this.send({ t: 'result', rid, value });
   }
 
+  private callingFrame(id: unknown): EditorFrame | null {
+    if (id === undefined || this.kind !== 'frame') return null;
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1)
+      throw new ProtoError('bad_request', 'call.frame must be a positive integer');
+    const have = this.frames.get(id);
+    if (have) return have;
+    if (this.closed || id <= this.frameHigh || this.frames.size >= 64)
+      throw new ProtoError('bad_request', 'logical editor frame is closed or unavailable');
+    const frame = new EditorFrame(this, id);
+    this.frameHigh = id;
+    this.frames.set(id, frame);
+    return frame;
+  }
+
   /* ---------- call (§7.4) ---------- */
   async onCall(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg);
     if (rid === undefined) throw new ProtoError('bad_request', 'call needs a rid');
     if (this.calls.has(rid)) throw new ProtoError('bad_request', 'call rid is already in use');
-    const ctx = isObj(msg.ctx) ? { ...msg.ctx, rid } : { rid };
+    const ctx = { ...(isObj(msg.ctx) ? msg.ctx : {}), rid, editorFrame: this.callingFrame(msg.frame) };
     const args = Array.isArray(msg.args) ? msg.args : [];
     const buf = str(msg, 'buf', true);
     if (buf) this.server.debugger?.checkViewAccess(this, buf);

@@ -464,6 +464,7 @@ function drawTabStrip(g: Grid, items: EdTabItem[]) {
   return hits;
 }
 function windowRect(win: EdWindow, x: number, y: number, w: number, h: number): DispRect {
+  win.previewLayout?.(w);
   const b = win.buffer;
   return { win, x, y, w, h, b, version: b.ver, folds: b._foldVer, start: win.start, horizontal: win._hs, map: [] };
 }

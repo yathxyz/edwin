@@ -16,14 +16,29 @@ import type { CapturedBuffer } from './ai-editor-tools.mts';
 import { planAiMemory } from './brain.mts';
 import { canonicalFilePath } from './paths.mts';
 import { MAX_PROMPT_BYTES, RoundDelta, isLoopback } from './models.mts';
-import type { Backend, InfillRequest, ModelRequest, Models, RoundResult, ToolSpec, Usage } from './models.mts';
+import type { Backend, ChatMessage, InfillRequest, ModelRequest, Models, RoundResult, ToolSpec, Usage } from './models.mts';
 import { Aborted, jsonToScheme } from './threads.mts';
 import type { SchemeGen, Thread } from './threads.mts';
-import type { Client } from './session.mts';
+import type { Client, EditorFrame } from './session.mts';
 import type { EdBuffer, SchemeValue, Server } from './main.mts';
 
 type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
 type DestinationMarker = { buffer: EdBuffer | null; pos: number | null; release(): void };
+type LegacyReviewOptions = { check?: () => void; progress?: (message: string) => void; key?: object };
+type LegacyInput = { role: string; content: string; source?: SchemeValue };
+type LegacySendOptions = LegacyReviewOptions & { project?: SchemeValue; historical?: boolean; toolCount?: number };
+type Envelope = { requestId: number; messageCount: number; toolCount: number; sourceIds: string[] };
+type PreparedLegacy = { messages: ChatMessage[]; sourceIds: string[]; recheck(): void; scope: SchemeValue; envelope: Envelope };
+export interface AiBoundary {
+  prepareLegacy(owner: Thread | null, backend: Backend, messages: readonly LegacyInput[], options?: LegacySendOptions): Gen<PreparedLegacy>;
+  reviewLegacy(owner: Thread | null, kind: 'ai-tool' | 'ai-disclosure', preview: string, options?: LegacyReviewOptions): Gen<boolean>;
+  dispatchLegacyCode(owner: Thread | null, scope: SchemeValue, name: string, code: string, proc: SchemeValue,
+    options?: LegacyReviewOptions & { id?: string }): Gen<{ text: string; error: boolean }>;
+  finishLegacy(prepared: PreparedLegacy, reason: string, check?: () => void): Gen<void>;
+  checkLocalToolFile(scope: SchemeValue, file: string): string;
+  hasLegacyReview(owner: Thread | null, key: object): boolean;
+  denyLegacy(owner: Thread | null, key: object): boolean;
+}
 type Snapshot = { buffer: EdBuffer; start: number; end: number; revision: number; text: string; file: string | null;
   canonical: string | null; identity: { dev: bigint; ino: bigint } | null };
 type Destination = { kind: 'value' } | { kind: 'chat'; buffer: EdBuffer } | { kind: 'session-chat'; view: ChatView }
@@ -35,11 +50,11 @@ type Event = { kind: 'start' } | { kind: 'text'; delta: string } | Item | { kind
 type Stop = Extract<Event, { kind: 'stop' }>;
 type Ticket = PromiseWithResolvers<void>;
 type JobState = { token: object; client: Client | null; job: EdJob<SchemeValue>; ctx: EdJobContext; stream: Stream | null; session: unknown;
-  round: Stream | null; reviewed: boolean; author: string | false };
+  round: Stream | null; frame: EditorFrame | null; reviewed: boolean; author: string | false };
 type IssuedCall = { stream: Stream; id: string; name: string; args: JsonObject; spent: boolean };
 type Approval = { decision: PromiseWithResolvers<boolean>; reviewer: Thread | null };
-type Review = Approval & { client: Client; patch: string; snapshot: Snapshot };
-type RequestReview = Approval & ExternalReview;
+type Review = Approval & { frame: EditorFrame; patch: string; snapshot: Snapshot };
+type RequestReview = Approval & ExternalReview & { key?: object };
 class Stream {
   readonly id: number;
   readonly state: JobState;
@@ -82,7 +97,7 @@ export function installAi(server: Server, models: Models) {
   const destinations = new WeakMap<object, Destination>();
   const chatWriters = new WeakSet<EdBuffer>();
   const reviews = new Map<EdBuffer, Review>();
-  const approvals = new Map<Client, RequestReview>();
+  const approvals = new Map<EditorFrame, RequestReview>();
   const issued = new WeakMap<object, IssuedCall>();
   const resourceScopes = new WeakMap<object, Map<string, CapturedBuffer>>();
   let pending = 0, requestId = 0;
@@ -108,7 +123,8 @@ export function installAi(server: Server, models: Models) {
   const sessions = installAiSessions(server, D);
   const chat = installAiChat(server, sessions, () => Array.from(models.chatBackends(), b => b.name), context.checkSourceFile);
   const checkTarget = (snap: Snapshot) => {
-    if (!alive(snap.buffer) || snap.buffer.ver !== snap.revision) throw error('AI rewrite discarded: the buffer changed or was closed');
+    if (!alive(snap.buffer) || snap.buffer.ver !== snap.revision || (snap.buffer.file || null) !== snap.file)
+      throw error('AI rewrite discarded: the buffer changed or was closed');
     Ed.checkRO(snap.buffer);
   };
   const readFields = (value: SchemeValue, who: string): Map<string, SchemeValue> => {
@@ -121,7 +137,7 @@ export function installAi(server: Server, models: Models) {
   };
   const checkJob = (state: JobState) => {
     state.ctx.throwIfCancelled();
-    if (state.reviewed && state.client?.closed) throw error('The approving frame disconnected');
+    if (state.reviewed && (!state.frame || state.frame.closed)) throw error('The approving frame closed');
   };
   const jobState = (who: string) => {
     const t = threads.current;
@@ -224,7 +240,7 @@ export function installAi(server: Server, models: Models) {
   };
 
   function start(name: string, fn: (token: object) => SchemeGen, key: unknown) {
-    const parent = threads.current, client = parent?.client?.kind === 'frame' ? parent.client : null;
+    const parent = threads.current, frame = parent?.frame ?? null, client = frame?.client ?? null;
     const logged = sessions.isSession(key);
     if (logged) sessions.assertOpen(key);
     const buffer = Ed.E.current;
@@ -260,7 +276,7 @@ export function installAi(server: Server, models: Models) {
           ctx.throwIfCancelled();
           ctx.progress({ message: 'Running' });
           const state: JobState = { token: cancelToken(), job, ctx, client, stream: null, session: key,
-            round: null, reviewed: false, author: parent?.client?.device ?? false };
+            round: null, frame, reviewed: false, author: parent?.client?.device ?? false };
           const thread = threads.spawn(function* (t) {
             current.set(t, state);
             if (logged) sessions.bindRunningJob(key, job);
@@ -349,8 +365,10 @@ export function installAi(server: Server, models: Models) {
     return value;
   }
 
-  const disclosure = (state: JobState) => (recipient: string, files: string[]) => approval(state, 'ai-disclosure',
-    `Recipient: ${JSON.stringify(recipient)}\n\nFile sources:\n${files.map(p => `- ${JSON.stringify(p)}`).join('\n')}\n`);
+  const fileDisclosurePreview = (recipient: string, files: string[]) =>
+    `Recipient: ${JSON.stringify(recipient)}\n\nFile sources:\n${files.map(p => `- ${JSON.stringify(p)}`).join('\n')}\n`;
+  const disclosure = (state: JobState) => (recipient: string, files: string[]) =>
+    approval(state, 'ai-disclosure', fileDisclosurePreview(recipient, files));
 
   function* transport(state: JobState, scope: SchemeValue, id: number, messageCount: number, toolCount: number,
     sourceIds: string[], run: (beginReceive: () => Gen<void>) => Gen<RoundResult>): Gen<RoundResult> {
@@ -496,27 +514,32 @@ export function installAi(server: Server, models: Models) {
     return yield* reviewRequest(state, { kind, preview });
   }
   function* reviewRequest(state: JobState, request: ExternalReview, timeout?: number): Gen<boolean> {
-    const client = state.client, { kind, preview } = request;
+    const yes = yield* reviewFor(state.frame, request, message => state.ctx.progress({ message }), timeout);
+    if (yes) state.reviewed = true;
+    return yes;
+  }
+  function* reviewFor(frame: EditorFrame | null, request: ExternalReview, progress?: (message: string) => void,
+      timeout?: number, key?: object): Gen<boolean> {
+    const { kind, preview } = request;
     const disclosure = kind === 'ai-disclosure';
-    if (!client || client.closed || approvals.has(client)) {
+    if (!frame || frame.closed || approvals.has(frame)) {
       if (disclosure) throw error('AI disclosure needs the live initiating frame without another pending review');
       return false;
     }
     if (Buffer.byteLength(preview) > (disclosure ? 128 * 1024 : REVIEW_LIMIT)) return false;
     const decision = Promise.withResolvers<boolean>();
-    const proposal: RequestReview = { ...request, decision, reviewer: null };
+    const proposal: RequestReview = { ...request, decision, reviewer: null, key };
     const cmd = disclosure ? 'ai-review-disclosure' : 'ai-review-tool';
-    approvals.set(client, proposal);
-    state.ctx.progress({ message: `Awaiting M-x ${cmd}` });
-    client.send({ t: 'msg', level: 'info', text: `AI ${disclosure ? 'disclosure' : 'tool'} ready: M-x ${cmd}` });
+    approvals.set(frame, proposal);
+    const retired = frame.onClose(() => decision.resolve(false));
+    progress?.(`Awaiting M-x ${cmd}`);
+    frame.client.send({ t: 'msg', frame: frame.id, level: 'info', text: `AI ${disclosure ? 'disclosure' : 'tool'} ready: M-x ${cmd}` });
     const timer = timeout === undefined ? undefined : setTimeout(() => decision.resolve(false), timeout);
-    try {
-      const yes = (yield new S.Block(decision.promise, 'AI approval')) === true && !client.closed;
-      if (yes) state.reviewed = true;
-      return yes;
-    } finally {
+    try { return (yield new S.Block(decision.promise, 'AI approval')) === true && !frame.closed; }
+    finally {
       clearTimeout(timer);
-      approvals.delete(client);
+      retired();
+      approvals.delete(frame);
       if (proposal.reviewer?.ask) proposal.reviewer.interrupt(new S.SchemeError('quit', 'AI approval withdrawn', []));
     }
   }
@@ -529,25 +552,37 @@ export function installAi(server: Server, models: Models) {
 
   function* review(state: JobState, snapshot: Snapshot, replacement: string): Gen<boolean> {
     checkTarget(snapshot);
-    const b = snapshot.buffer, client = state.client;
-    if (!client || client.closed) throw error('AI rewrite needs a live calling frame');
+    const b = snapshot.buffer, frame = state.frame;
+    if (!frame || frame.closed) throw error('AI rewrite needs a live calling frame');
     if (snapshot.text === replacement) return false;
     if (reviews.has(b)) throw error('An AI rewrite is already awaiting review in this buffer');
     if (snapshot.text.length + replacement.length > REVIEW_LIMIT) throw error('AI rewrite exceeded the review size limit');
     const patch: string = Ed.aiRewriteDiff(b.name, snapshot.text, replacement, snapshot.start);
     const decision = Promise.withResolvers<boolean>();
-    const proposal: Review = { client, patch, snapshot, decision, reviewer: null };
+    const proposal: Review = { frame, patch, snapshot, decision, reviewer: null };
     reviews.set(b, proposal);
     state.ctx.progress({ message: 'Awaiting M-x ai-review-rewrite' });
-    client.send({ t: 'msg', level: 'info', text: 'AI rewrite ready: M-x ai-review-rewrite in the target buffer' });
+    const retired = frame.onClose(() => decision.resolve(false));
+    frame.client.send({ t: 'msg', frame: frame.id, level: 'info', text: 'AI rewrite ready: M-x ai-review-rewrite in the target buffer' });
     try {
       const approved = yield new S.Block(decision.promise, 'AI rewrite approval');
-      if (approved !== true) return false;
+      if (approved !== true || frame.closed) return false;
       state.ctx.throwIfCancelled();
       checkTarget(snapshot);
-      Ed.applyBackgroundEdit(b, snapshot.start, snapshot.end, replacement);
-      return true;
+      // This synchronous boundary admits exactly one checked edit. Once its
+      // journal append starts, cancellation cannot mean that it did not happen.
+      const committed = state.ctx.beginCommit();
+      try {
+        Ed.applyBackgroundEdit(b, snapshot.start, snapshot.end, replacement);
+        const shared = server.buffers.ofEd(b), flush = shared && threads.flush(shared);
+        if (flush) {
+          const failure = yield new S.Block(flush, 'AI rewrite journal commit');
+          if (failure) throw failure;
+        }
+        return true;
+      } finally { committed(); }
     } finally {
+      retired();
       reviews.delete(b);
       if (proposal.reviewer?.ask) proposal.reviewer.interrupt(new S.SchemeError('quit', 'AI rewrite withdrawn', []));
     }
@@ -662,6 +697,86 @@ export function installAi(server: Server, models: Models) {
     snapshots.set(snapshot, { buffer, start, end, revision, text, file, canonical, identity });
     return snapshot;
   }
+  server.aiBoundary = {
+    checkLocalToolFile: context.checkLocalToolFile,
+    *prepareLegacy(owner, backend, messages, options = {}) {
+      let project = options.project ?? false;
+      const check = () => {
+        options.check?.();
+        if (owner?.frame?.closed) throw error('The initiating editor frame closed');
+      };
+      const inputs = messages.map(({ role, content, source }) => {
+        const snap = source ? snapshots.get(source) : undefined;
+        if (snap) {
+          if (snap.text !== content) throw error('AI prompt differs from its buffer snapshot');
+          if (project === false && options.project === undefined && snap.canonical && !isLoopback(backend.endpoint))
+            project = context.legacyProject(backend, snap.canonical);
+        }
+        return message(intern(role), content, source === undefined && role !== 'user' ? intern('ai-history-source') : source);
+      });
+      const scope = context.scope(backend, project, false);
+      const prepared = yield* context.prepare(S.listOf(inputs), S.NIL, scope, backend,
+        (source, historical) => snapshotSource(source, historical || options.historical === true), check,
+        (recipient, files) => server.aiBoundary.reviewLegacy(owner, 'ai-disclosure', fileDisclosurePreview(recipient, files), options));
+      const envelope = { requestId: ++requestId, messageCount: prepared.messages.length,
+        toolCount: options.toolCount ?? 0, sourceIds: prepared.sourceIds };
+      yield* context.transportBefore(scope, 'send', envelope, check);
+      prepared.recheck();
+      return { ...prepared, scope, envelope };
+    },
+    *reviewLegacy(owner, kind, preview, options = {}) {
+      options.check?.();
+      const frame = owner?.frame ?? null;
+      const yes = yield* reviewFor(frame, { kind, preview }, options.progress, 60_000, options.key);
+      options.check?.();
+      return yes && !frame?.closed;
+    },
+    *dispatchLegacyCode(owner, scope, name, code, proc, options = {}) {
+      const check = () => {
+        options.check?.();
+        if (L.get('ai-allow-model-scheme') !== true || !owner?.frame || owner.frame.closed)
+          throw error('Model-supplied Scheme is disabled or the initiating editor frame closed');
+      };
+      check();
+      const run = Object.assign(() => { throw error('Legacy Scheme tool needs an AI job'); }, {
+        *gen([args]: SchemeValue[]): SchemeGen { return yield* S.applyG(proc, [args]); },
+      });
+      const tool = tools.make(name, 'Run model-supplied Scheme with your editor permissions. It may change the image, edit files, or make network requests.',
+        { type: 'object', properties: { code: { type: 'string' } }, required: ['code'], additionalProperties: false },
+        intern('execute'), run, args => {
+          if (args.code !== code) throw error('Model-supplied Scheme arguments changed before review');
+          return undefined;
+        });
+      const resolver = () => S.listOf([intern('ask'), 'Run model-supplied Scheme only if you trust all the displayed code']);
+      const answer = yield* tools.dispatch(false, S.listOf([tool]), false, resolver, false, {
+        id: options.id ?? 'pi-code', name, args: { code }, version: tool, scope, check,
+        approve: preview => server.aiBoundary.reviewLegacy(owner, 'ai-tool', preview, options),
+        *recordApproval(decision) {
+          const fields = readFields(decision, 'AI tool decision');
+          server.log.info('ai', { event: 'legacy Scheme tool review', name, allowed: fields.get('decision') === intern('allow') });
+          return true;
+        },
+      });
+      const result = readFields(answer, 'AI tool result');
+      if (result.get('outcome') !== intern('ok')) return { text: String(result.get('reason') || 'Tool did not run'), error: true };
+      const value = result.get('value');
+      return { text: typeof value === 'string' ? value : S.write(value), error: false };
+    },
+    *finishLegacy(prepared, reason, check = () => {}) {
+      yield* context.transportAfter(prepared.scope, 'send', prepared.envelope, reason, check);
+    },
+    hasLegacyReview(owner, key) {
+      const frame = owner?.frame;
+      return !!frame && !frame.closed && approvals.get(frame)?.key === key;
+    },
+    denyLegacy(owner, key) {
+      const frame = owner?.frame, request = frame && approvals.get(frame);
+      if (!frame || frame.closed || request?.key !== key) return false;
+      request.decision.resolve(false);
+      if (request.reviewer?.ask) request.reviewer.interrupt(new S.SchemeError('quit', 'AI approval withdrawn', []));
+      return true;
+    },
+  };
   D('ai-region', 'buffer start end', 'Snapshot a live BUFFER at one-based offsets [START, END).', ([buf, from, to]) =>
     region(Ed.toBuffer(buf), S.num(from, 'ai-region'), S.num(to, 'ai-region')));
   const inline = installAiInline(server, { D, start, complete, region,
@@ -729,7 +844,7 @@ export function installAi(server: Server, models: Models) {
       const state = jobState('External AI');
       if (state.token !== cancel || state.stream) throw error('External AI requires the active job’s cancel value and no active request stream');
       return {
-        client: state.client, job: state.job, session: state.session, check: () => checkJob(state),
+        frame: state.frame, job: state.job, session: state.session, check: () => checkJob(state),
         *output(delta, id, scope) {
           state.ctx.write(delta); state.ctx.progress({ message: 'Writing' });
           yield* notifyChunk(state, id, delta, scope);
@@ -744,13 +859,14 @@ export function installAi(server: Server, models: Models) {
       if (dest?.kind === 'session-chat' && dest.view.session === session) return () => chat.begin(dest.view, 'External agent');
       throw error('External AI needs a value destination or the same session’s chat view');
     },
-    message: text => message(intern('user'), text),
+    message: (text, typed) => typed ? sessions.markTyped(message(intern('user'), text), text) : message(intern('user'), text),
   });
-  function submit(session: SchemeValue, value: SchemeValue, backend: SchemeValue, opts = S.NIL) {
+  function submit(session: SchemeValue, value: SchemeValue, backend: SchemeValue, opts = S.NIL, typed = false) {
     sessions.assertOpen(session);
     const text = S.str(value, 'ai-chat-submit'), recipient = models.backendNamed(backend, 'ai-chat-submit');
     if (!text.trim()) throw error('Enter a chat message first');
     const view = chat.viewFor(session), input = message(intern('user'), text);
+    if (typed) sessions.markTyped(input, text);
     const cut = external.cut(session);
     const job = start('AI chat', function* (cancel) {
       yield* sessions.append(session, 'message', input);
@@ -774,8 +890,14 @@ export function installAi(server: Server, models: Models) {
   };
   D('%ai-chat-send', 'text', 'Submit a turn from the selected view to its driver.', ([text]) => {
     const session = selectedChat();
-    if (!external.submit(session, S.str(text, 'AI message'))) submit(session, text, L.call('%current-backend', []));
+    const input = S.str(text, 'AI message'), typed = threads.current?.takePromptedText(input) === true;
+    if (!external.submit(session, input, typed)) submit(session, input, L.call('%current-backend', []), S.NIL, typed);
     return S.UNSPEC;
+  });
+  L.defvar('ai-allow-model-scheme', false, 'DANGEROUS: advertise model-supplied Scheme tools and allow them only after live full-code review.');
+  D('%ai-interactive-message', 'text', 'Make a user message with typed provenance only after this command read the exact text from the editor.', ([text]) => {
+    const value = S.str(text, '%ai-interactive-message'), input = message(intern('user'), value);
+    return threads.current?.takePromptedText(value) ? sessions.markTyped(input, value) : input;
   });
   L.defvar('ai-chat-external-driver', false, 'The user-configured driver selected by M-x ai-chat-use-external.');
   D('%ai-chat-driver', 'driver', 'Select an external driver or #f for local in the current chat.', ([driver]) => {
@@ -792,9 +914,9 @@ export function installAi(server: Server, models: Models) {
     return yield* S.applyG(L.toFn(intern('ai-session-close!')), [session]);
   });
   function* takeApproval(kind: 'ai-disclosure' | 'ai-tool'): Gen<boolean> {
-    const thread = threads.current, client = thread?.client, proposal = client && approvals.get(client);
+    const thread = threads.current, frame = thread?.frame, proposal = frame && approvals.get(frame);
     const what = kind === 'ai-disclosure' ? 'disclosure' : 'tool review';
-    if (!client || !proposal || (proposal.kind !== kind && !(kind === 'ai-tool' && proposal.kind === 'ai-launch')) || proposal.reviewer)
+    if (!frame || frame.closed || !proposal || (proposal.kind !== kind && !(kind === 'ai-tool' && proposal.kind === 'ai-launch')) || proposal.reviewer)
       throw error(`No pending AI ${what} for this frame`);
     proposal.reviewer = thread;
     let approved = false;
@@ -803,9 +925,9 @@ export function installAi(server: Server, models: Models) {
       const question = launch ? 'Launch this exact external process?' : kind === 'ai-disclosure'
         ? 'Send these sources to the recipient?' : 'Approve this exact AI operation?';
       const yes = yield* acceptReview(thread!, proposal.kind, `${question} (yes or no; C-v/M-v scroll) `, proposal.preview, launch);
-      if (yes && approvals.get(client) === proposal && !client.closed && proposal.kind === 'ai-launch')
+      if (yes && approvals.get(frame) === proposal && !frame.closed && proposal.kind === 'ai-launch')
         yield new S.Block(proposal.open(), 'approved external process launch');
-      approved = yes && approvals.get(client) === proposal && !client.closed;
+      approved = yes && approvals.get(frame) === proposal && !frame.closed;
     } finally { proposal.decision.resolve(approved); }
     return approved;
   }
@@ -813,18 +935,15 @@ export function installAi(server: Server, models: Models) {
   blocking('%ai-review-tool', '', 'Review the calling frame’s pending tool or procedure operation.', () => takeApproval('ai-tool'));
   blocking('%ai-review-rewrite', '', 'Review a pending AI rewrite from this frame in its target buffer.', function* () {
     const thread = threads.current, b = Ed.E.current, proposal = reviews.get(b);
-    if (!proposal || !thread?.client || proposal.client !== thread.client || proposal.reviewer) throw error('No pending AI rewrite for this frame and buffer');
+    if (!proposal || !thread?.frame || proposal.frame !== thread.frame || proposal.frame.closed || proposal.reviewer)
+      throw error('No pending AI rewrite for this frame and buffer');
     proposal.reviewer = thread;
     let approved = false;
     try {
       checkTarget(proposal.snapshot);
       const yes = yield* acceptReview(thread, 'ai-rewrite', 'Apply this AI rewrite? (yes or no; C-v/M-v scroll) ', proposal.patch);
-      approved = yes && reviews.get(b) === proposal;
+      approved = yes && !proposal.frame.closed && reviews.get(b) === proposal;
     } finally { proposal.decision.resolve(approved); }
     return approved;
-  });
-  server.onDisconnect(client => {
-    approvals.get(client)?.decision.resolve(false);
-    for (const proposal of reviews.values()) if (proposal.client === client) proposal.decision.resolve(false);
   });
 }

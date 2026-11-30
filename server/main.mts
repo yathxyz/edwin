@@ -50,6 +50,7 @@ import type { Scheduler } from './threads.mts';
 import type { Debugger } from './debug.mts';
 import type { Notes } from './notes.mts';
 import type { Models } from './models.mts';
+import type { AiBoundary } from './ai.mts';
 import type { Agents } from './agent.mts';
 import type { Hub } from './hub.mts';
 import type { Processes } from './process.mts';
@@ -224,6 +225,7 @@ export class Server {
   declare debugger: Debugger;
   declare notes: Notes | null;
   declare models: Models;
+  declare aiBoundary: AiBoundary;
   declare agents: Agents;
   declare hub: Hub;
   declare processes: Processes;
