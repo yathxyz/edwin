@@ -2462,6 +2462,23 @@ fn scheme_repl_reads_multiline_forms_streams_and_recalls_history() {
     assert_eq!(t.exit(), 0);
 }
 
+#[test]
+fn standalone_backend_registration_keeps_the_artifact_default() {
+    let d = workdir("ai-backends");
+    let mut t = Pty::spawn(&d, &["-f", "scheme-repl"], &[]);
+    t.wait_for(0, b"scheme>");
+    let from = t.out.len();
+    t.keys(concat!(
+        "(begin (ai-register-backend! (ai-backend \"Fixture\" 'openai-chat ",
+        "\"http://127.0.0.1:8080/v1/chat/completions\" \"m\" #f '())) ",
+        "(and (equal? (gptel-backends) '(\"Claude\" \"Fixture\")) (+ 1234 4567)))\r"
+    ));
+    // An evaluated number is a single syntax-colored segment, unlike a printed list.
+    t.wait_for(from, b"5801");
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
 /// A local CLI with a space in its name. Keep the argv and stdin as seen by the process, not as displayed by
 /// Edwin. The fixture makes no network requests.
 fn brain_fixture(name: &str, init: &str) -> PathBuf {

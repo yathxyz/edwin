@@ -1,7 +1,7 @@
 ;;; models.scm --- gptel in the server image: backends, requests and streaming (spec §12.3)  -*- scheme -*-
 ;;
 ;; Loaded by server/models.mts into the server image only. The primitives it wraps are server-only
-;; (R4.49): credential, http-request, %make-backend, %model-request, %model-stream, %model-usage.
+;; (R4.49): credential, http-request, %model-request, %model-stream, %model-usage.
 ;;
 ;; Backends are objects (R12.1). The module defines `anthropic` from edit.json `models` (R12.3); edwind loads
 ;; init.scm after this file (it provides the feature `models`), so init.scm may add more and change gptel-backend.
@@ -21,18 +21,6 @@
 ;; gptel-request sends a prompt and streams the answer into a buffer or to a callback on a background thread
 ;; attributed to the agent gptel:<backend> (R12.9), so every frame sees it stream and undo-writer undoes it.
 ;; The commands on top of it (gptel-send, gptel-abort, model-usage) are in gptel.scm, which frames load too.
-
-(define (gptel-make-anthropic name . keys)
-  "Define a Messages API backend NAME (the kind the spec names anthropic): :key (a credential handle) :host :protocol :endpoint :models :tiers :headers :stream."
-  (apply %make-backend name 'anthropic keys))
-
-(define (gptel-make-openai name . keys)
-  "Define an OpenAI-compatible backend NAME: :key (a credential handle or #f) :host :protocol :endpoint :url :models :tiers :headers :stream."
-  (apply %make-backend name 'openai keys))
-
-(define (gptel-backends)
-  "Names of the defined backends."
-  (%backends))
 
 (define (gptel-backend-info . backend)
   "An alist describing BACKEND (default the current one): name kind url origin credential models tiers usable."

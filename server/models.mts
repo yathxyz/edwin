@@ -1,11 +1,10 @@
+/// <reference path="../src/ai-backends.d.ts" />
 // The model layer (spec §12, §14.3, R14.4–R14.7, R12.13–R12.14, R16.15, R16.19): edwind holds the provider
 // keys and runs every model call, for `sample` (a completion streamed to a web client, §12.2) and for gptel
 // in the server image (§12.3).
 //
-// Backends are objects in the gptel style (R12.1): a name, a kind (the two kinds the spec names,
-// `anthropic` for the Messages API and `openai` for any compatible chat-completions endpoint), an endpoint
-// URL, the models it lists, its tiers and, optionally, a credential. The default backend `anthropic` comes
-// from edit.json `models` (R12.3, §15.2); scm/models.scm adds the Scheme constructors and gptel-request, scm/gptel.scm the commands.
+// This adapter imports edit.json `models` into the editor owner's shared backend registry (src/ai.ts).
+// scm/models.scm and scm/gptel.scm keep the legacy request and command surfaces.
 //
 // The wire formats are pi-ai's (@earendil-works/pi-ai, server/package.json): each kind maps to one of its
 // APIs (PI_API), loaded on the first request. Edwin keeps what is its own: backends, tiers, the gate, the
@@ -56,15 +55,9 @@ type PrimFn = (args: SchemeValue[]) => SchemeValue;
 type PrimGen = (args: SchemeValue[]) => SchemeGen;
 
 /* ---------- backends and requests ---------- */
-export type BackendKind = 'anthropic' | 'openai';
+export type Backend = EdAIBackend<EdAIHttpAdapter, Credential | false>;
 /* Tier name -> model (R12.6). */
 export type Tiers = Record<string, string>;
-interface KindInfo { endpoint: string; images: boolean }
-export interface BackendOptions {
-  name: string; kind: BackendKind; baseUrl?: string; url?: string | null; endpoint?: string;
-  credential?: Credential | null; models?: string[]; tiers?: Tiers | null; headers?: Record<string, string>; stream?: boolean;
-}
-export interface BackendInfo { name: string; kind: BackendKind; url: string; origin: string | null; credential: string | null; models: string[]; tiers: Tiers }
 export interface ImageInput { data: string; media_type?: string }
 /* One message of a request: role user, assistant or system. */
 export interface ChatMessage { role: string; content: string; images?: ImageInput[] }
@@ -146,7 +139,6 @@ export const MAX_PROMPT_BYTES = 4 * 1024 * 1024;     // R12.7
 export const MAX_TOOL_ROUNDS = 8;
 export const USAGE_DAYS = 30;                        // R12.14
 export const DEFAULT_TIERS = { default: 'claude-opus-5-5', quick: 'claude-haiku-5-5' };   // R12.3, R12.6
-export const DEFAULT_BASE_URL = 'https://api.anthropic.com';                              // R12.3
 export const DEFAULT_BACKEND = 'anthropic';
 const CALLER_RE = /^[a-z0-9-]{1,32}$/;
 export const MAX_REDIRECTS = 5;
@@ -156,24 +148,18 @@ const SCM_FILE = path.join(HERE, '..', 'scm', 'models.scm');
 /* gptel's commands, which frames load as well (scm/gptel.scm). */
 const COMMANDS_FILE = path.join(HERE, '..', 'scm', 'gptel.scm');
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
-const KINDS: Record<BackendKind, KindInfo> = {
-  anthropic: { endpoint: '/v1/messages', images: true },
-  openai: { endpoint: '/v1/chat/completions', images: true },
-};
-const PI_API: Record<BackendKind, PiApi> = { anthropic: 'anthropic-messages', openai: 'openai-completions' };
+const PI_API: Record<EdAIHttpAdapter, PiApi> = { anthropic: 'anthropic-messages', 'openai-chat': 'openai-completions' };
 /* The apiKey pi-ai is given; fetchFor puts the key in its place on the credential's origin, else drops the header. */
 export const KEY_PLACEHOLDER = 'edwin-credential-placeholder';
-interface PiApis { stream: Record<BackendKind, PiStreamFn>; normalize: (c: PiContext) => unknown }
+interface PiApis { stream: Record<EdAIHttpAdapter, PiStreamFn>; normalize: (c: PiContext) => unknown }
 let piApis: Promise<PiApis> | null = null;
 /* pi-ai's two APIs and its context normalizer (system prompt and tools become the leading system message of
    the transcript), imported once: about 80 ms and 35 MiB, so not at startup. */
 export const loadPi = () => (piApis ??= Promise.all([
   import('@earendil-works/pi-ai/api/anthropic-messages'), import('@earendil-works/pi-ai/api/openai-completions'),
   import('@earendil-works/pi-ai/utils/transcript'),
-]).then(([a, o, t]) => ({ stream: { anthropic: a.stream as unknown as PiStreamFn, openai: o.stream as unknown as PiStreamFn }, normalize: t.normalizeContext as unknown as (c: PiContext) => unknown })));
+]).then(([a, o, t]) => ({ stream: { anthropic: a.stream as unknown as PiStreamFn, 'openai-chat': o.stream as unknown as PiStreamFn }, normalize: t.normalizeContext as unknown as (c: PiContext) => unknown })));
 const RETRY_STATUS = new Set([429, 503, 529]);
-/* BASE plus the path ENDPOINT, keeping any path of BASE (a proxy prefix). */
-export const joinUrl = (base: string, endpoint: string): string => new URL(String(endpoint).replace(/^\/+/, ''), String(base).endsWith('/') ? String(base) : String(base) + '/').href;
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 /* The headers that describe a request body (the fetch standard's request-body-header names, with the framing
    ones): a redirect that drops the body drops them too, so the next hop never waits for a body that is not sent. */
@@ -198,42 +184,6 @@ export function readSecret(c: Credential): string | null {
 }
 export const originOf = (url: string): string | null => { try { return new URL(String(url)).origin; } catch (e) { return null; } };
 export const isLoopback = (url: string): boolean => { try { return LOOPBACK.has(new URL(String(url)).hostname); } catch (e) { return false; } };
-
-/* ---------- backends ---------- */
-export class Backend {
-  declare name: string; declare kind: BackendKind; declare url: string; declare origin: string | null;
-  declare credential: Credential | null; declare models: string[]; declare tiers: Tiers | null;
-  declare headers: Record<string, string>; declare stream: boolean; declare images: boolean;
-  constructor(o: BackendOptions) {
-    this.name = o.name; this.kind = o.kind;
-    const k = KINDS[o.kind];
-    const base = o.baseUrl || DEFAULT_BASE_URL;
-    this.url = o.url || joinUrl(base, o.endpoint || k.endpoint);
-    this.origin = originOf(this.url);
-    this.credential = o.credential || null;            // a Credential or null
-    this.models = Array.isArray(o.models) ? o.models.map(String) : [];
-    this.tiers = o.tiers && typeof o.tiers === 'object' ? { ...o.tiers } : null;
-    this.headers = o.headers || {};
-    this.stream = o.stream !== false;
-    this.images = k.images;
-  }
-  __print() { return `#<gptel-backend ${this.name}>`; }
-  toString() { return this.__print(); }
-  toJSON() { return this.__print(); }
-  /* The model for TIER (R12.6): the tier's model, else the default tier's, else the first model listed. */
-  modelForTier(tier: string): string | null {
-    const t = this.tiers || {};
-    return t[tier] || t.default || this.models[0] || null;
-  }
-  /* R12.6: MODEL overrides when the backend lists it, else the tier applies. */
-  resolve(modelTier: unknown, model: unknown): { model: string | null; tier: string } {
-    const tier = typeof modelTier === 'string' && this.tiers && this.tiers[modelTier] ? modelTier : 'default';
-    if (typeof model === 'string' && model && this.models.includes(model)) return { model, tier };
-    return { model: this.modelForTier(tier), tier };
-  }
-  /* A safe description: never the key. */
-  info(): BackendInfo { return { name: this.name, kind: this.kind, url: this.url, origin: this.origin, credential: this.credential ? this.credential.name : null, models: this.models, tiers: this.tiers || {} }; }
-}
 
 /* ---------- a gate of N slots (R12.13) ---------- */
 export class Gate {
@@ -397,7 +347,9 @@ export class Models {
   declare server: Server; declare log: Log; declare L: Lisp; declare S: Scheme;
   declare cfg: ModelsConfig;
   declare credentials: Map<string, string | null>;
-  declare backends: Map<string, Backend>;
+  declare catalog: EdAIBackendRegistry;
+  declare backends: ReadonlyMap<string, Backend>;
+  declare headers: WeakMap<EdAIBackend, Record<string, string>>;
   declare gate: Gate; declare http: Http; declare usageFile: string;
   declare streams: Map<Client, Map<string, SampleStream>>;
   declare requests: Map<number, RequestRecord>;
@@ -406,7 +358,9 @@ export class Models {
     this.server = server; this.log = server.log; this.L = server.L; this.S = server.L.S;
     this.cfg = server.cfg.models && typeof server.cfg.models === 'object' ? server.cfg.models : {};
     this.credentials = new Map();                       // name -> origin (R14.4 binding)
-    this.backends = new Map();                          // name -> Backend
+    this.catalog = globalThis.EdAIBackends;
+    this.backends = this.catalog.entries as ReadonlyMap<string, Backend>; // only the two daemon adapters can register here
+    this.headers = new WeakMap();
     this.gate = new Gate(MAX_CONCURRENT);
     this.http = new Http(this.S, this.log);
     this.usageFile = path.join(server.cfg.stateDir, 'usage.jsonl');
@@ -419,12 +373,9 @@ export class Models {
   configure() {
     const c = this.cfg;
     const tiers: Tiers = c.tiers && typeof c.tiers === 'object' && Object.keys(c.tiers).length ? { ...c.tiers } : { ...DEFAULT_TIERS };
-    for (const [bname, kind] of [['anthropic', 'anthropic'], ['openai', 'openai']] as const) {
-      const b = c[bname];
-      if (!b || typeof b !== 'object') { if (bname === 'anthropic') this.bindBackend(DEFAULT_BACKEND, kind, { baseUrl: DEFAULT_BASE_URL }, tiers); continue; }
-      if (bname === 'openai' && !b.baseUrl) continue;      // unset means no such backend (§15.2)
-      this.bindBackend(bname, kind, b, tiers);
-    }
+    this.bindBackend(DEFAULT_BACKEND, 'anthropic', c.anthropic ?? {}, tiers);
+    if (c.openai?.baseUrl) this.bindBackend('openai', 'openai-chat', c.openai, tiers);
+
     /* edit.credentials: more LoadCredential entries, each bound to an origin (R14.4). */
     for (const [nm, e] of Object.entries(c.credentials && typeof c.credentials === 'object' ? c.credentials : {})) {
       const origin = e && originOf(e.origin);
@@ -432,15 +383,20 @@ export class Models {
       else this.log.warn('models', { credential: nm, event: 'ignored', reason: 'bad name or origin' });
     }
   }
-  bindBackend(bname: string, kind: BackendKind, b: ModelBackendConfig, tiers: Tiers) {
-    const baseUrl = b.baseUrl || DEFAULT_BASE_URL;
+  bindBackend(bname: string, adapter: EdAIHttpAdapter, b: ModelBackendConfig, tiers: Tiers) {
+    const endpoint = this.catalog.endpointFor(adapter, b.baseUrl);
     let credential = null;
     if (b.credential) {
       if (!CREDENTIAL_NAME.test(String(b.credential))) { this.log.warn('models', { backend: bname, event: 'ignored credential', reason: 'bad name' }); }
-      else { this.credentials.set(String(b.credential), originOf(baseUrl)); credential = new Credential(String(b.credential), originOf(baseUrl)); }
+      else {
+        const origin = originOf(endpoint);
+        this.credentials.set(String(b.credential), origin);
+        credential = new Credential(String(b.credential), origin);
+      }
     }
     const models = [...new Set(Object.values(tiers).map(String))];
-    this.backends.set(bname, new Backend({ name: bname, kind, baseUrl, credential, models, tiers }));
+    this.catalog.register(this.catalog.create(bname, adapter, endpoint, tiers.default ?? models[0] ?? false,
+      credential ?? false, this.S.NIL, models, tiers));
   }
   /* (credential NAME): the handle, or a condition. */
   credential(nm: SchemeValue): Credential {
@@ -454,10 +410,13 @@ export class Models {
   usable(b: Backend | null | undefined): boolean {
     if (!b) return false;
     if (b.credential) return readSecret(b.credential) !== null;
-    return isLoopback(b.url);
+    return isLoopback(b.endpoint);
   }
   backendNamed(x: SchemeValue, who = 'gptel'): Backend {
-    if (x instanceof Backend) return x;
+    if (this.catalog.is(x)) {
+      if (x.adapter === 'anthropic' || x.adapter === 'openai-chat') return x as Backend;
+      throw new this.S.SchemeError('user-error', `${who}: adapter ${x.adapter} is not available in edwind`, []);
+    }
     const nm = x instanceof this.S.Sym ? x.name : typeof x === 'string' ? x : null;
     const b = nm ? this.backends.get(nm) : null;
     if (!b) throw new this.S.SchemeError('user-error', `${who}: no backend named ${nm === null ? this.S.write(x) : JSON.stringify(nm)} (gptel-backends lists them)`, []);
@@ -466,19 +425,29 @@ export class Models {
   currentBackend(): Backend | null {
     let nm: string | null = null;
     try { const v = this.L.get('gptel-backend'); nm = v instanceof this.S.Sym ? v.name : typeof v === 'string' ? v : null; } catch (e) { /* unbound */ }
-    return (nm && this.backends.get(nm)) || this.backends.get(DEFAULT_BACKEND) || [...this.backends.values()][0] || null;
+    return (nm && this.backends.get(nm)) || this.backends.get(DEFAULT_BACKEND) || this.backends.values().next().value || null;
   }
   /* The backend a request may use now: the current one when usable, else a user-error naming what is missing (R12.4). */
   requireUsable(b: Backend, who: string): Backend {
     if (this.usable(b)) return b;
     const S = this.S;
     if (b.credential) throw new S.SchemeError('user-error', `${who}: backend ${b.name} has no usable credential: ${b.credential.__print()} is not loaded (LoadCredential)`, []);
-    throw new S.SchemeError('user-error', `${who}: backend ${b.name} at ${b.origin} has no credential and is not local`, []);
+    throw new S.SchemeError('user-error', `${who}: backend ${b.name} at ${originOf(b.endpoint)} has no credential and is not local`, []);
+  }
+  backendInfo(b: Backend) {
+    return { name: b.name, kind: b.adapter === 'openai-chat' ? 'openai' : b.adapter, url: b.endpoint,
+      origin: originOf(b.endpoint), credential: b.credential ? b.credential.name : null,
+      models: b.models, tiers: b.tiers, usable: this.usable(b) };
+  }
+  /* R12.6: a listed model overrides the requested tier, then the configured default. */
+  resolve(b: Backend, requestedTier: unknown, model: unknown): { model: string | null; tier: string } {
+    const tier = typeof requestedTier === 'string' && b.tiers[requestedTier] ? requestedTier : 'default';
+    return { tier, model: typeof model === 'string' && model && b.models.includes(model) ? model : b.tiers[tier] || b.model || null };
   }
   status() {
     const b = this.currentBackend();
     const on = this.usable(b);
-    return { sample: on, models: on && b!.tiers ? { ...b!.tiers } : {}, modelRequests: this.requests.size, modelQueued: this.gate.queued };
+    return { sample: on, models: on ? { ...b!.tiers } : {}, modelRequests: this.requests.size, modelQueued: this.gate.queued };
   }
 
   /* ---------- one model request (shared by sample and gptel) ---------- */
@@ -536,18 +505,18 @@ export class Models {
     try {
       const options: Record<string, unknown> = {
         apiKey: KEY_PLACEHOLDER, signal: abort.signal, fetch: this.fetchFor(b, state, deadline), maxRetries: 0,
-        maxTokens: req.maxTokens || 4096, headers: { ...b.headers },
+        maxTokens: req.maxTokens || 4096, headers: { ...this.headers.get(b) },
       };
       if (typeof req.temperature === 'number') options.temperature = req.temperature;
       if (req.effort) {
-        if (b.kind === 'anthropic') { options.thinkingEnabled = true; options.effort = req.effort; }
+        if (b.adapter === 'anthropic') { options.thinkingEnabled = true; options.effort = req.effort; }
         else options.reasoningEffort = req.effort;
       }
-      const es = pi.stream[b.kind](this.modelOf(b, req), pi.normalize(ctx), options);
+      const es = pi.stream[b.adapter](this.modelOf(b, req), pi.normalize(ctx), options);
       const it = es[Symbol.asyncIterator]();
       let round = '';
       for (;;) {
-        const r: IteratorResult<PiEvent> = yield new S.Block(it.next(), `gptel ${b.name} ${hostOf(b.url)}`);
+        const r: IteratorResult<PiEvent> = yield new S.Block(it.next(), `gptel ${b.name} ${hostOf(b.endpoint)}`);
         if (r.done) break;
         if (r.value.type !== 'text_delta' || !r.value.delta) continue;
         round += r.value.delta;
@@ -558,14 +527,14 @@ export class Models {
       const msg: PiAssistant = yield new S.Block(es.result(), `gptel ${b.name} result`);
       usage.input += msg.usage.input || 0; usage.output += msg.usage.output || 0;
       if (msg.stopReason !== 'error' && msg.stopReason !== 'aborted') return msg;
-      if (timedOut) throw new S.SchemeError('timeout', `the request to ${hostOf(b.url)} passed its deadline`, []);
+      if (timedOut) throw new S.SchemeError('timeout', `the request to ${hostOf(b.endpoint)} passed its deadline`, []);
       if (state.failure) throw state.failure;
       if (state.status) throw new S.SchemeError('http-error', `${b.name}: ${upstreamMessage(state.status, state.text)}`, [state.status]);
       if (msg.stopReason === 'aborted') throw new S.SchemeError('cancelled', 'the request was cancelled', []);
       throw new S.SchemeError('http-error', `${b.name}: ${String(msg.errorMessage || 'the request failed').slice(0, 300)}`, []);
     } finally { clearTimeout(timer); }
   }
-  /* pi-ai's fetch for backend B: every request goes to B.url (pi-ai builds the body, Edwin the destination),
+  /* pi-ai's fetch for backend B: every request goes to B.endpoint (pi-ai builds the body, Edwin the destination),
      under R14.4 (https, or http to loopback; the key on the credential's origin only, read from its file per
      hop; redirects followed by hand, cross-origin ones refused while a key is attached) and R12.13 (429, 503
      and 529 retried, retry-after honoured, within DEADLINE). A refusal is recorded in STATE and thrown; a
@@ -574,7 +543,7 @@ export class Models {
     const S = this.S, who = `gptel ${b.name}`, cred = b.credential;
     const fail = (e: SchemeValue): never => { state.failure = e; throw e; };
     return async (_input, init = {}) => {
-      let u = this.http.checkUrl(b.url, who);
+      let u = this.http.checkUrl(b.endpoint, who);
       if (cred && u.origin !== cred.origin) fail(this.http.err('credential-origin', `${who}: ${cred.__print()} is bound to ${cred.origin}, not ${u.origin}`, [cred]));
       const base = new Headers(init.headers);
       for (let attempt = 0; ; attempt++) {
@@ -592,7 +561,7 @@ export class Models {
           const res = await fetch(u, { method, headers, body, signal: init.signal, redirect: 'manual' });
           if (REDIRECT_STATUS.has(res.status) && res.headers.get('location')) {
             await res.body?.cancel();
-            if (hop >= MAX_REDIRECTS) fail(this.http.err('http-error', `${who}: too many redirects from ${hostOf(b.url)}`));
+            if (hop >= MAX_REDIRECTS) fail(this.http.err('http-error', `${who}: too many redirects from ${hostOf(b.endpoint)}`));
             let next: URL;
             try { next = new URL(res.headers.get('location')!, u); } catch (e) { return fail(this.http.err('http-error', `${who}: a redirect from ${u.host} named no valid location`)); }
             if (cred && next.origin !== u.origin) fail(this.http.err('credential-origin', `${who}: ${u.host} redirected to another origin (${next.host}) while ${cred.__print()} was attached; the request was not followed`, [cred]));
@@ -611,7 +580,7 @@ export class Models {
           state.status = res.status; state.text = text;
           return new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers });
         }
-        u = this.http.checkUrl(b.url, who);
+        u = this.http.checkUrl(b.endpoint, who);
       }
     };
   }
@@ -630,8 +599,8 @@ export class Models {
       this.requests.set(key, rec);
       const state: CallState = { failure: null, status: 0, text: '' };
       const signals = [AbortSignal.timeout(REQUEST_DEADLINE_MS), ...(options.signal instanceof AbortSignal ? [options.signal] : [])];
-      const es = pi.stream[b.kind](model, context, {
-        ...options, apiKey: KEY_PLACEHOLDER, fetch: this.fetchFor(b, state, deadline), maxRetries: 0, signal: AbortSignal.any(signals), headers: { ...b.headers },
+      const es = pi.stream[b.adapter](model, context, {
+        ...options, apiKey: KEY_PLACEHOLDER, fetch: this.fetchFor(b, state, deadline), maxRetries: 0, signal: AbortSignal.any(signals), headers: { ...this.headers.get(b) },
       });
       let finished: Promise<PiAssistant> | null = null;
       const finish = () => (finished ??= es.result().then(msg => {
@@ -653,15 +622,15 @@ export class Models {
     };
   }
   /* pi-ai's model for REQ on B. Edwin's tiers name the model; pi-ai's base URL only steers its per-host
-     compatibility choices (fetchFor posts to B.url whatever the SDK builds). Effort asks for reasoning. */
+     compatibility choices (fetchFor posts to B.endpoint whatever the SDK builds). Effort asks for reasoning. */
   modelOf(b: Backend, req: ModelRequest): Record<string, unknown> {
-    const endpoint = KINDS[b.kind].endpoint, root = b.url.endsWith(endpoint) ? b.url.slice(0, -endpoint.length) : (b.origin || b.url);
-    const host = hostOf(b.url);
+    const defaults = this.catalog.httpDefaults[b.adapter], endpoint = b.endpoint, origin = originOf(endpoint);
+    const root = endpoint.endsWith(defaults.path) ? endpoint.slice(0, -defaults.path.length) : (origin || endpoint);
     return {
-      id: req.model, name: req.model, api: PI_API[b.kind], provider: b.kind === 'anthropic' ? 'anthropic' : host === 'api.openai.com' ? 'openai' : b.name,
-      baseUrl: b.kind === 'anthropic' ? root : root + '/v1', reasoning: !!req.effort, input: ['text', 'image'],
+      id: req.model, name: req.model, api: PI_API[b.adapter], provider: b.adapter === 'anthropic' ? 'anthropic' : origin === defaults.base ? 'openai' : b.name,
+      baseUrl: b.adapter === 'anthropic' ? root : root + '/v1', reasoning: !!req.effort, input: ['text', 'image'],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1_000_000, maxTokens: req.maxTokens || 4096,
-      ...(b.kind === 'anthropic' && req.effort ? { compat: { forceAdaptiveThinking: true } } : {}),
+      ...(b.adapter === 'anthropic' && req.effort ? { compat: { forceAdaptiveThinking: true } } : {}),
     };
   }
   /* The conversation as pi-ai's context. REQ.messages are {role: user|assistant|system, content, images}: system
@@ -675,15 +644,15 @@ export class Models {
       const text = typeof m.content === 'string' ? m.content : '';
       const last = msgs[msgs.length - 1];
       if (m.role === 'assistant') {
-        if (b.kind === 'anthropic' && last && last.role === 'assistant') { (last.content[0] as PiText).text += '\n\n' + text; continue; }
-        msgs.push({ role: 'assistant', content: [{ type: 'text', text }], api: PI_API[b.kind], provider: b.kind, model: req.model || '', usage: ZERO_USAGE, stopReason: 'stop', timestamp: now });
+        if (b.adapter === 'anthropic' && last && last.role === 'assistant') { (last.content[0] as PiText).text += '\n\n' + text; continue; }
+        msgs.push({ role: 'assistant', content: [{ type: 'text', text }], api: PI_API[b.adapter], provider: b.adapter === 'anthropic' ? 'anthropic' : 'openai', model: req.model || '', usage: ZERO_USAGE, stopReason: 'stop', timestamp: now });
         continue;
       }
       const images: PiImage[] = (m.images || []).filter(im => im && typeof im.data === 'string').map(im => ({ type: 'image', data: im.data, mimeType: typeof im.media_type === 'string' ? im.media_type : 'image/png' }));
-      if (b.kind === 'anthropic' && last && last.role === 'user' && typeof last.content === 'string' && !images.length) { last.content += '\n\n' + text; continue; }
+      if (b.adapter === 'anthropic' && last && last.role === 'user' && typeof last.content === 'string' && !images.length) { last.content += '\n\n' + text; continue; }
       msgs.push({ role: 'user', content: images.length ? [...(text ? [{ type: 'text' as const, text }] : []), ...images] : text, timestamp: now });
     }
-    if (b.kind === 'anthropic' && (!msgs.length || msgs[msgs.length - 1].role !== 'user')) msgs.push({ role: 'user', content: 'Continue.', timestamp: now });
+    if (b.adapter === 'anthropic' && (!msgs.length || msgs[msgs.length - 1].role !== 'user')) msgs.push({ role: 'user', content: 'Continue.', timestamp: now });
     const system = req.messages.filter(m => m.role === 'system').map(m => m.content).concat(req.system ? [req.system] : []).filter(Boolean).join('\n\n');
     const ctx: PiContext = { messages: msgs };
     if (system) ctx.systemPrompt = system;
@@ -753,7 +722,7 @@ export class Models {
       if (i < 0) { messages.push({ role: 'user', content: '' }); i = messages.length - 1; }
       messages[i] = { ...messages[i], images: images.filter(x => x && typeof x === 'object' && typeof x.data === 'string') };
     }
-    const { model, tier } = b.resolve(msg.modelTier, msg.model);
+    const { model, tier } = this.resolve(b, msg.modelTier, msg.model);
     return { model, tier, messages, tools: Array.isArray(tools) ? tools.filter(t => t && typeof t.name === 'string') : [], effort: typeof effort === 'string' && effort ? effort : null, caller: caller || 'web' };
   }
   onSample(client: Client, msg: WireMessage) {
@@ -862,7 +831,7 @@ export class Models {
     const streams = this.streams.get(client);
     if (streams) for (const stream of streams.values()) stream.job?.cancel();
   }
-  limits() { const b = this.currentBackend(); return { maxPromptBytes: MAX_PROMPT_BYTES, images: !!(b && b.images), tools: true }; }
+  limits() { return { maxPromptBytes: MAX_PROMPT_BYTES, images: !!this.currentBackend(), tools: true }; }
 
   /* ---------- Scheme (models.scm builds on these) ---------- */
   /* A request alist from Scheme: ((prompt . "…") | (messages . (((role . "user") (content . "…")) …))
@@ -882,7 +851,7 @@ export class Models {
       }
     }
     if (!messages.length) throw new S.SchemeError('user-error', `${who}: nothing to send`, []);
-    const { model, tier } = b.resolve(strOrNull(o.tier) || 'default', strOrNull(o.model));
+    const { model, tier } = this.resolve(b, strOrNull(o.tier), strOrNull(o.model));
     const req: ModelRequest = { model, tier, messages, tools: [], caller: strOrNull(o.caller) || 'gptel' };
     if (typeof o.system === 'string' && o.system) req.system = o.system;
     if (typeof o['max-tokens'] === 'number') req.maxTokens = o['max-tokens'];
@@ -897,6 +866,23 @@ export class Models {
   /* ---------- install ---------- */
   install() {
     const { server, L, S } = this;
+    this.catalog.useHost({
+      credential(value, legacy) {
+        if (value === false || value instanceof Credential) return value;
+        if (legacy && typeof value === 'string') throw new S.SchemeError('user-error', ':key takes a (credential NAME) handle, never a string (R12.2)', []);
+        throw new S.SchemeError('wrong-type-argument', 'expected a (credential NAME) handle or #f', []);
+      },
+      bind: (b, options) => {
+        if (b.adapter !== 'anthropic' && b.adapter !== 'openai-chat')
+          throw new S.SchemeError('user-error', `ai-register-backend!: adapter ${b.adapter} is not available in edwind`, []);
+        const url = this.http.checkUrl(b.endpoint, 'ai-register-backend!');
+        const cred = b.credential;
+        if (cred !== false && !(cred instanceof Credential)) throw new S.SchemeError('wrong-type-argument', 'expected a (credential NAME) handle or #f', []);
+        if (cred && cred.origin !== url.origin)
+          throw new S.SchemeError('credential-origin', `${cred.__print()} is bound to ${cred.origin}, not ${url.origin}`, [cred]);
+        if (options.headers) this.headers.set(b, options.headers);
+      },
+    });
     this.configure();
     server.statusProviders.push(() => this.status());
     server.onMessage('sample', (client, msg) => this.onSample(client, msg));
@@ -907,9 +893,9 @@ export class Models {
     /* `call{cmd: "sample-limits"}` (§12.2): what a sample may carry. */
     server.defineCommand('sample-limits', () => ({ value: this.limits() }));
     server.defineCommand('model-usage', (client, args) => { const d = Array.isArray(args) && Number.isInteger(args[0]) && (args[0] as number) > 0 ? args[0] as number : USAGE_DAYS; return { value: this.usage(d) }; });
-    server.defineCommand('model-backends', () => ({ value: [...this.backends.values()].map(b => ({ ...b.info(), usable: this.usable(b) })) }));
+    server.defineCommand('model-backends', () => ({ value: [...this.backends.values()].map(b => this.backendInfo(b)) }));
     this.definePrimitives();
-    L.defvar('gptel-tiers', jsonToScheme(S, (this.backends.get(DEFAULT_BACKEND) || { tiers: DEFAULT_TIERS }).tiers || DEFAULT_TIERS), 'Alist of tier name to model for the default backend (R12.6).');
+    L.defvar('gptel-tiers', jsonToScheme(S, this.backends.get(DEFAULT_BACKEND)?.tiers || DEFAULT_TIERS), 'Alist of tier name to model for the default backend (R12.6).');
     L.defvar('gptel-backend', DEFAULT_BACKEND, 'Name of the backend gptel uses.');
     L.evalText(fs.readFileSync(SCM_FILE, 'utf8'));
     L.evalText(fs.readFileSync(COMMANDS_FILE, 'utf8'));
@@ -963,38 +949,9 @@ export class Models {
         } finally { ctl.destroy(); }
       });
 
-    /* Backends. */
-    D('%make-backend', 'name kind . keys', 'Define backend NAME of KIND (anthropic or openai): :key (a credential or #f) :host :protocol :endpoint :url :models :tiers :headers :stream. Returns the backend.', ([nm, kind, ...rest]: SchemeValue[]) => {
-      const who = 'gptel-make-backend';
-      const bname = nm instanceof S.Sym ? nm.name : S.str(nm, who);
-      const k = kind instanceof S.Sym ? kind.name : S.str(kind, who);
-      if (!KINDS[k as BackendKind]) throw new S.SchemeError('user-error', `${who}: kind is anthropic or openai, not ${k}`, []);
-      const o = keys(rest, who);
-      let url: string | null = typeof o.url === 'string' ? o.url : null;
-      if (!url) {
-        const host = typeof o.host === 'string' && o.host ? o.host : (k === 'anthropic' ? new URL(DEFAULT_BASE_URL).host : null);
-        if (!host) throw new S.SchemeError('user-error', `${who}: an openai backend needs :host or :url`, []);
-        const base = /^https?:\/\//.test(host) ? host : `${typeof o.protocol === 'string' ? o.protocol : (o.protocol instanceof S.Sym ? o.protocol.name : 'https')}://${host}`;
-        url = new URL(typeof o.endpoint === 'string' ? o.endpoint : KINDS[k as BackendKind].endpoint, base.endsWith('/') ? base : base + '/').href;
-      }
-      self.http.checkUrl(url, who);
-      let credential: Credential | null = null;
-      if (o.key !== undefined && o.key !== false) {
-        if (typeof o.key === 'string') throw new S.SchemeError('user-error', `${who}: :key takes a (credential NAME) handle, never a string (R12.2)`, []);
-        if (!(o.key instanceof Credential)) throw S.typeErr('credential', o.key, who);
-        if (o.key.origin !== originOf(url)) throw new S.SchemeError('credential-origin', `${who}: ${o.key.__print()} is bound to ${o.key.origin}, not ${originOf(url)}`, [o.key]);
-        credential = o.key;
-      }
-      const models = o.models === undefined || o.models === false ? [] : S.arr(o.models).map((x: SchemeValue) => x instanceof S.Sym ? x.name : S.str(x, who));
-      const tiers = o.tiers === undefined || o.tiers === false ? null : alistToObj(o.tiers, who);
-      const b = new Backend({ name: bname, kind: k, url, credential, models: models.length ? models : Object.values(tiers || {}), tiers, headers: alistToObj(o.headers, who), stream: o.stream === undefined ? true : S.truthy(o.stream) });
-      self.backends.set(bname, b);
-      return b;
-    });
+    /* Legacy daemon selection and status; constructor and registry are shared with the frame. */
     D('%backend', 'name-or-backend', 'The backend named NAME, or a user-error.', ([x]) => this.backendNamed(x));
-    D('%backends', '', 'The names of the defined backends.', () => S.listOf([...this.backends.keys()]));
-    D('gptel-backend?', 'x', '#t if X is a backend object.', ([x]) => x instanceof Backend);
-    D('%backend-info', 'name-or-backend', 'An alist describing the backend: name kind url origin credential (its name) models tiers usable.', ([x]) => { const b = this.backendNamed(x); return jsonToScheme(S, { ...b.info(), usable: this.usable(b) }); });
+    D('%backend-info', 'name-or-backend', 'An alist describing the backend: name kind url origin credential (its name) models tiers usable.', ([x]) => jsonToScheme(S, this.backendInfo(this.backendNamed(x))));
     D('%backend-usable?', 'name-or-backend', '#t when the backend can be used now (R12.4).', ([x]) => this.usable(this.backendNamed(x)));
     D('%current-backend', '', 'The backend gptel-backend names, or the default.', () => this.currentBackend() || false);
 

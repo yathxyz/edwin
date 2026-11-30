@@ -7,10 +7,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
-import { makeDir, startEdwind, stopEdwind, EDWIN, transport } from './edit-client.mts';
+import { EditClient, makeDir, startEdwind, stopEdwind, EDWIN, transport } from './edit-client.mts';
 import type { TestDir, EdwindChild } from './edit-client.mts';
 
 type EdwinCore = any; // any: Edwin's core (src) is outside this program's types
@@ -18,15 +17,15 @@ type EdwinCore = any; // any: Edwin's core (src) is outside this program's types
 const require = createRequire(import.meta.url);
 const { createHost, loadEdwin, memoryStorage } = require('../src/host-node.cts');
 
-const KEY = 'sk-test-' + randomBytes(12).toString('hex');
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 /* The provider: the Messages API, answering every request "Hello" and counting them. */
 let requests = 0;
+let lastRequest: { path: string; model: string } | undefined;
 const provider = http.createServer((req, res) => {
   let body = ''; req.setEncoding('utf8'); req.on('data', d => { body += d; });
   req.on('end', () => {
-    if (req.headers['x-api-key'] !== KEY) { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"type":"error","error":{"message":"bad key"}}'); return; }
     requests++;
+    lastRequest = { path: req.url!, model: JSON.parse(body).model };
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const ev = (type: string, o: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...o })}\n\n`);
     ev('message_start', { message: { id: 'm', type: 'message', role: 'assistant', model: JSON.parse(body).model, content: [], stop_reason: null, usage: { input_tokens: 9, output_tokens: 0 } } });
@@ -38,7 +37,7 @@ const provider = http.createServer((req, res) => {
   });
 });
 
-let dir: TestDir, child: EdwindChild, Ed: EdwinCore, E: EdwinCore, L: EdwinCore, sync: EdwinCore;
+let dir: TestDir, child: EdwindChild, Ed: EdwinCore, E: EdwinCore, L: EdwinCore, sync: EdwinCore, origin: string;
 async function until(pred: () => unknown, what: string, ms = 8000) { const t0 = Date.now(); while (!pred()) { if (Date.now() - t0 > ms) throw new Error(`timeout waiting for ${what}; *Messages*: ${messages().slice(-600)}`); await sleep(10); } }
 const note = (name: string, text: string) => { fs.mkdirSync(path.dirname(path.join(dir.dirs.notes, name)), { recursive: true }); fs.writeFileSync(path.join(dir.dirs.notes, name), text); return name; };
 const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await Ed.whenIdle(); };
@@ -48,11 +47,9 @@ const bound = (key: string, b: EdwinCore): string => { const f = Ed.lookupKey(Ed
 async function visit(name: string) { const b = await sync.open(name); Ed.setWindowBuffer(b); E.current = b; b.pt = b.text.length; await Ed.whenIdle(); return b; }
 
 before(async () => {
-  const origin = await new Promise<string>(r => provider.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${(provider.address() as AddressInfo).port}`)));
-  dir = makeDir({ models: { anthropic: { baseUrl: origin, credential: 'anthropic-api-key' }, tiers: { default: 'tier-default', quick: 'tier-quick' } } });
-  const creds = path.join(dir.root, 'creds');
-  fs.mkdirSync(creds, { mode: 0o700 }); fs.writeFileSync(path.join(creds, 'anthropic-api-key'), KEY, { mode: 0o400 });
-  child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: creds } });
+  origin = await new Promise<string>(r => provider.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${(provider.address() as AddressInfo).port}`)));
+  dir = makeDir({ models: { anthropic: { baseUrl: origin }, tiers: { default: 'tier-default', quick: 'tier-quick' } } });
+  child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: undefined } });
   /* What the page does: fetch the files of its SCM list, and boot served with them as the only sources. */
   const html = fs.readFileSync(path.join(EDWIN, 'console/index.html'), 'utf8');
   const names: string[] = JSON.parse(/const SCM = (\[[^\]]*\])/.exec(html)![1].replace(/'/g, '"'));
@@ -114,4 +111,43 @@ test('SPC g j, C-c i and Org\'s C-c RET run gptel-send in edwind: the answer str
   await until(() => org.text.includes('Hello'), 'the answer after C-c RET in Org');
   assert.equal(requests, before + 1);
   assert.doesNotMatch(messages(), /published artifact|server-only/);
+});
+
+test('edwind imports config into the Scheme registry and sends the registered replacement from an attached frame', { timeout: 8000 }, async () => {
+  const c = new EditClient(dir.cfg.socket);
+  await c.connect();
+  assert.equal((await c.hello()).t, 'welcome');
+  try {
+    const existing = await c.form(`(let ((info (ai-backend-info (ai-backend-ref 'anthropic))))
+      (list (assq-ref info 'adapter) (assq-ref info 'endpoint) (assq-ref info 'model)))`);
+    assert.equal(existing.value, `(anthropic "${origin}/v1/messages" "tier-default")`);
+    const before = requests;
+    const replaced = await c.form(`(begin
+      (ai-register-backend! (ai-backend "anthropic" 'anthropic "${origin}/replacement" "fixture" #f '()))
+      (gptel-backends))`);
+    assert.equal(replaced.value, '("anthropic")');
+    assert.equal(requests, before);
+
+    const b = await visit(note('registered.org', '* Ask\nUse the registered backend.\n'));
+    const drawn = Promise.withResolvers<void>();
+    const frame = Ed.makeFrame(null, { buffer: b, backend: {
+      size: () => ({ cols: 80, rows: 24 }),
+      draw: (m: { lines: { text: string }[][] }) => {
+        if (m.lines.some(row => row.map(s => s.text).join('').includes('Hello'))) drawn.resolve();
+      },
+    } });
+    try {
+      Ed.selectFrame(frame);
+      b.pt = b.text.length;
+      await keys('C-c RET');
+      await drawn.promise;
+      assert.equal(requests, before + 1);
+      assert.deepEqual(lastRequest, { path: '/replacement', model: 'fixture' });
+      assert.match(b.text, /Use the registered backend\.\n+Hello/);
+    } finally { Ed.deleteFrame(frame); }
+    const legacy = await c.form(`(assq-ref (ai-backend-info
+      (gptel-make-openai "legacy" :host "${origin}/proxy" :endpoint "/old" :models '("m")))
+      'endpoint)`);
+    assert.equal(legacy.value, `"${origin}/old"`, 'edwind still resolves legacy :endpoint as a URL reference');
+  } finally { c.close(); }
 });
