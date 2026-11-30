@@ -2072,6 +2072,8 @@ function wire(f: EdFrame) {
   const ta = f.el('input') as HTMLTextAreaElement, frame = f.root!, root = f.el('windows')!, doc = frame.ownerDocument, win = doc.defaultView!;
   const on = <K extends keyof HTMLElementEventMap>(el: EventTarget, type: K, fn: (e: HTMLElementEventMap[K]) => void, o?: AddEventListenerOptions) => { el.addEventListener(type, fn as EventListener, o); f.listeners.push([el, type, fn, o]); };
   const focus = () => { if (doc.activeElement !== ta) ta.focus({ preventScroll: true }); };
+  const bar = frame.querySelector<HTMLElement>('#touch-keys');
+  const touch = frame.hasAttribute('data-touch');
   const focusHook = (name: string) => { try { L.resetOps(); L.runHook(name); } catch (e) { Ed.reportError(e); } };
   const onFocus = () => {
     /* Focus follows the textarea: the frame becomes the selected one, and a minibuffer left open in another
@@ -2084,25 +2086,48 @@ function wire(f: EdFrame) {
   on(ta, 'focus', onFocus);
   on(ta, 'blur', () => { f.focused = false; focusHook('focus-out-hook'); Ed.frameEvent('blur', f); Ed.render(); });
   let composing = false, leaderSaid = false;
-  on(ta, 'keydown', e => {
-    if (composing || e.isComposing) return;
-    const k = Ed.keyName(e);
-    if (!k) return;
+  const ctrl = touch ? bar?.querySelector<HTMLButtonElement>('[data-modifier="ctrl"]') : null;
+  const meta = touch ? bar?.querySelector<HTMLButtonElement>('[data-modifier="meta"]') : null;
+  const pressed = (btn: HTMLButtonElement | null | undefined) => btn?.getAttribute('aria-pressed') === 'true';
+  const clearModifiers = () => { ctrl?.setAttribute('aria-pressed', 'false'); meta?.setAttribute('aria-pressed', 'false'); };
+  const send = (e: EdKeyEvent, event?: Event) => {
+    const stickyCtrl = pressed(ctrl), stickyMeta = pressed(meta);
+    const k = Ed.keyName(stickyCtrl || stickyMeta ? {
+      key: e.key, code: e.code || (/^[a-z]$/i.test(e.key) ? 'Key' + e.key.toUpperCase() : undefined),
+      ctrlKey: e.ctrlKey || stickyCtrl, altKey: e.altKey || stickyMeta, shiftKey: e.shiftKey, metaKey: e.metaKey,
+      getModifierState: e.getModifierState?.bind(e),
+    } : e);
+    if (!k) return false;
+    if (stickyCtrl || stickyMeta) clearModifiers();
     if (k === E.leaderKey) {
       if (!leaderSaid && k === 'C-SPC' && !E.mini) { leaderSaid = true; Ed.message('C-SPC is the board leader; C-@ sets the mark'); Ed.render(); }
-      return;   // released: not handled, not prevented (R9.7)
+      return true;   // released: not handled, not prevented (R9.7)
     }
-    if (k === 'C-v' && Ed.hooks.nativePaste && Ed.hooks.nativePaste()) return;
-    e.preventDefault();
+    if (k === 'C-v' && Ed.hooks.nativePaste && Ed.hooks.nativePaste()) return true;
+    event?.preventDefault();
     Ed.feedKey(k);
+    return true;
+  };
+  const softKey = (key: string, ctrlKey = false, altKey = false) => send({ key, ctrlKey, altKey, shiftKey: /^[A-Z]$/.test(key), metaKey: false });
+  on(ta, 'keydown', e => {
+    if (!composing && !e.isComposing) send(e, e);
   });
   on(ta, 'beforeinput', e => {
     if (composing || e.isComposing) return;
-    if (e.inputType === 'deleteContentBackward') { e.preventDefault(); Ed.feedKey('DEL'); }
-    else if (e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph') { e.preventDefault(); Ed.feedKey('RET'); }
+    const key = e.inputType === 'deleteContentBackward' ? 'Backspace' :
+      e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph' ? 'Enter' : null;
+    if (!key) return;
+    e.preventDefault();
+    if (pressed(ctrl) || pressed(meta)) softKey(key);
+    else Ed.feedKey(key === 'Backspace' ? 'DEL' : 'RET');
   });
   let warnedClipboardEncoding = false;
-  const feedText = (v: string) => { for (const ch of v) Ed.feedKey(ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch === '\t' ? 'TAB' : ch); };
+  const feedText = (v: string) => {
+    for (const ch of v) {
+      if ((pressed(ctrl) || pressed(meta)) && softKey(ch === '\n' ? 'Enter' : ch === '\t' ? 'Tab' : ch)) continue;
+      Ed.feedKey(ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch === '\t' ? 'TAB' : ch);
+    }
+  };
   /* IME composition (Q5): the intermediate values stay in the textarea; the composed text is fed once at
      compositionend. */
   on(ta, 'compositionstart', () => { composing = true; ta.value = ''; });
@@ -2125,9 +2150,8 @@ function wire(f: EdFrame) {
   });
   let dragFrom: number | null = null, dragWin: EdWindow | null = null;
   globalThis.EdWidgets?.wire(f, root);
-  on(root, 'mousedown', e => {
-    if (e.button !== 0 || e.shiftKey || (e.target as Element).closest('.ed-widget')) return;
-    e.preventDefault(); focus();
+  const pointAt = (e: MouseEvent, takeFocus: boolean) => {
+    if (takeFocus) focus();
     if (E.frames.includes(f) && E.frame !== f) Ed.selectFrame(f);
     if (E.mini) return;
     const w = Ed.windowAt(e.clientX, e.clientY);
@@ -2139,25 +2163,141 @@ function wire(f: EdFrame) {
     const b = w.buffer;
     if (E.isearch) E.isearch = null;
     if (cursors) {
-      dragFrom = null; dragWin = null;
       cursors.toggle(w, p); Ed.render(); return;
     }
     /* The hook gets the event too (modifier keys, the button); older two-argument hooks ignore it. */
     if (Ed.hooks.mouseDown) Ed.hooks.mouseDown(b, p, e);
     else { b.pt = p; b.markActive = false; }
-    dragFrom = p; dragWin = w; Ed.frameEvent('point', f, b); Ed.render();
+    Ed.frameEvent('point', f, b); Ed.render();
+    return { w, p };
+  };
+  const selectTo = (w: EdWindow, from: number, p: number) => {
+    const b = w.buffer;
+    if (Ed.hooks.mouseDrag) Ed.hooks.mouseDrag(b, from, p);
+    else { b.mark = from; b.pt = p; b.markActive = p !== from; }
+    Ed.render();
+  };
+  on(root, 'mousedown', e => {
+    if (e.button !== 0 || e.shiftKey || (e.target as Element).closest('.ed-widget')) return;
+    e.preventDefault();
+    const hit = pointAt(e, true);
+    dragFrom = hit?.p ?? null; dragWin = hit?.w ?? null;
   });
   on(win, 'mousemove', e => {
     if (dragFrom === null || !(e.buttons & 1) || dragWin !== E.sel || E.frame !== f) return;
     const p = Ed.posFromPoint(e.clientX, e.clientY, dragWin!);
-    if (p === null) return;
-    const b = dragWin!.buffer;
-    if (Ed.hooks.mouseDrag) Ed.hooks.mouseDrag(b, dragFrom, p);
-    else { b.mark = dragFrom; b.pt = p; b.markActive = p !== dragFrom; }
-    Ed.render();
+    if (p !== null) selectTo(dragWin!, dragFrom, p);
   });
   on(win, 'mouseup', () => { dragFrom = null; dragWin = null; });
-  on(frame, 'mousedown', e => { if (!root.contains(e.target as Node) && !(e.target as Element).closest('button')) { e.preventDefault(); focus(); } });
+  if (touch) {
+    type Gesture = { id: number; x: number; y: number; w: EdWindow; b: EdBuffer; mode: 'tap' | 'scroll' | 'select'; anchor: number; timer: number };
+    let gesture: Gesture | null = null;
+    const cancelGesture = () => { if (gesture) win.clearTimeout(gesture.timer); gesture = null; };
+    // A second finger can land anywhere. Don't commit a pending tap or start a selection during a pinch.
+    on(win, 'pointerdown', e => { if (e.pointerType === 'touch' && !e.isPrimary) cancelGesture(); }, { capture: true });
+    on(root, 'pointerdown', e => {
+      if (e.pointerType !== 'touch' || !e.isPrimary || (e.target as Element).closest('.ed-widget')) return;
+      if (!(e.target as Element).closest('.text')) return;
+      const w = Ed.windowAt(e.clientX, e.clientY);
+      if (!w) return;
+      e.preventDefault(); // No compatibility mousedown (which would focus the input during a drag).
+      root.setPointerCapture(e.pointerId);
+      cancelGesture();
+      const g: Gesture = { id: e.pointerId, x: e.clientX, y: e.clientY, w, b: w.buffer, mode: 'tap', anchor: 0, timer: 0 };
+      gesture = g;
+      g.timer = win.setTimeout(() => {
+        if (E.frame !== f || E.mini || g.w.buffer !== g.b) return;
+        const hit = pointAt(e, false);
+        if (!hit || hit.w !== g.w || !g.b.rope.length) return;
+        g.mode = 'select'; g.anchor = g.b.pt;
+        // Evil's Visual region includes point. Ordinary regions end before point.
+        selectTo(g.w, g.anchor, g.anchor);
+        if (!g.b.markActive) {
+          const next = g.anchor + ((g.b.rope.codePointAt(g.anchor) ?? 0) > 0xffff ? 2 : 1);
+          if (next <= g.b.rope.length) selectTo(g.w, g.anchor, next);
+          else if (g.anchor) {
+            const prev = g.anchor - 1;
+            selectTo(g.w, g.anchor, prev > 0 && /^[\uDC00-\uDFFF]$/.test(g.b.rope.charAt(prev)) ? prev - 1 : prev);
+          }
+        }
+      }, 500);
+    });
+    on(root, 'pointermove', e => {
+      const g = gesture;
+      if (!g || g.id !== e.pointerId) return;
+      if (g.w.buffer !== g.b || E.frame !== f) { cancelGesture(); return; }
+      if (g.mode === 'tap') {
+        if (Math.hypot(e.clientX - g.x, e.clientY - g.y) < 8) return;
+        win.clearTimeout(g.timer); g.mode = 'scroll';
+      }
+      if (g.mode === 'select') {
+        if (E.mini || E.sel !== g.w) { cancelGesture(); return; }
+        const r = g.w.view!.getBoundingClientRect();
+        const p = Ed.posFromPoint(Math.max(r.left, Math.min(e.clientX, r.right - 1)), Math.max(r.top, Math.min(e.clientY, r.bottom - 1)), g.w);
+        if (p !== null) selectTo(g.w, g.anchor, p);
+      } else {
+        const lh = Ed.metrics(g.w).lh, lines = Math.trunc((g.y - e.clientY) / lh);
+        if (lines) { g.y -= lines * lh; scrollBrowserWindow(g.w, lines); }
+        if (g.w.view!.classList.contains('nowrap')) g.w.view!.scrollLeft += g.x - e.clientX;
+        g.x = e.clientX;
+      }
+    });
+    on(root, 'pointerup', e => {
+      const g = gesture;
+      if (!g || e.pointerId !== g.id) return;
+      cancelGesture();
+      if (g.mode === 'tap') pointAt(e, true);
+    });
+    for (const type of ['pointercancel', 'lostpointercapture'] as const) {
+      on(root, type, e => { if (gesture?.id === e.pointerId) cancelGesture(); });
+    }
+    on(root, 'contextmenu', e => {
+      if (!(e.target as Element).closest('.ed-widget') && (gesture || ('pointerType' in e && e.pointerType === 'touch'))) e.preventDefault();
+    });
+
+    if (bar) on(bar, 'click', e => {
+      const btn = (e.target as Element).closest<HTMLButtonElement>('button');
+      if (!btn) return;
+      focus();
+      if (btn === ctrl || btn === meta) { btn.setAttribute('aria-pressed', String(!pressed(btn))); return; }
+      const key = btn.dataset.touchKey, chord = btn.dataset.chord;
+      if (!key) return;
+      if (chord || key === 'Escape') clearModifiers();
+      softKey(key, chord === 'ctrl', chord === 'meta');
+    });
+    on(frame, 'mousedown', e => {
+      if ((e.target as Element).closest('#touch-keys, .miniline, button.cand, button.wk')) e.preventDefault();
+    });
+    on(frame, 'click', e => {
+      const target = e.target as Element;
+      const row = target.closest<HTMLButtonElement>('button[data-pick]');
+      if (row) {
+        const list = row.closest('.corfu') ? E.corfu : E.mini;
+        if (!list || E.frame !== f) return;
+        list.index = Number(row.dataset.pick);
+        focus(); Ed.feedKey('RET');
+        return;
+      }
+      const key = target.closest<HTMLButtonElement>('button.wk')?.dataset.whichKey;
+      if (key !== undefined) { focus(); Ed.feedKey(key); return; }
+      const line = target.closest('.miniline');
+      if (!line || !E.mini) return;
+      const mb = line.querySelector('.mb')!;
+      const caret = doc.caretPositionFromPoint?.(e.clientX, e.clientY);
+      const range = caret ? null : doc.caretRangeFromPoint?.(e.clientX, e.clientY);
+      const node = caret?.offsetNode ?? range?.startContainer;
+      const off = caret?.offset ?? range?.startOffset ?? 0;
+      const span = (node?.nodeType === 3 ? node.parentElement : node as Element | undefined)?.closest<HTMLElement>('[data-o]');
+      if (span && mb.contains(span)) {
+        const b = E.minibuf;
+        b.pt = Math.min(b.rope.length, Number(span.dataset.o) + (node?.nodeType === 3 ? Math.min(off, Number(span.dataset.len ?? off)) : 0));
+      }
+      focus(); Ed.render();
+    });
+  }
+  on(frame, 'mousedown', e => {
+    if (!root.contains(e.target as Node) && !(e.target as Element).closest(touch ? 'button, .miniline' : 'button')) { e.preventDefault(); focus(); }
+  });
   for (const btn of frame.querySelectorAll<HTMLElement>('[data-key], [data-cmd]')) {
     on(btn, 'mousedown', e => e.preventDefault());
     on(btn, 'click', () => {
@@ -2172,6 +2312,15 @@ function wire(f: EdFrame) {
   }
 }
 Ed.hooks.wireFrame = wire;
+function scrollBrowserWindow(w: EdWindow, lines: number) {
+  if (!globalThis.EdSideDiff?.scroll(w, lines)) {
+    Ed.scrollWindow(w, lines);
+    const sel = E.frame && E.frame.sel === w;
+    const b = w.buffer, l = Ed.lineNoB(b, sel ? b.pt : w.pt), l1 = Ed.lineNoB(b, w.start), l2 = l1 + (w.rows || 20) - 1;
+    if (sel && !E.mini && (l < l1 || l > l2)) { b.pt = Ed.lineStartB(b, l < l1 ? l1 : l2); if (Ed.hooks.clampPoint) Ed.hooks.clampPoint(b); }
+  }
+  Ed.frameRender();
+}
 /* Wheel scrolling of a window, wired once per window element when it is made (every frame). */
 Ed.hooks.wireWindow = w => {
   let acc = 0, queued = false;
@@ -2180,12 +2329,7 @@ Ed.hooks.wireWindow = w => {
     acc += e.deltaMode === 1 ? e.deltaY * 20 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
     if (!queued) { queued = true; host.nextFrame(() => {
       queued = false; const lh = Ed.metrics(w).lh; const lines = Math.trunc(acc / lh); if (!lines) return; acc -= lines * lh;
-      if (globalThis.EdSideDiff?.scroll(w, lines)) { Ed.frameRender(); return; }
-      Ed.scrollWindow(w, lines);
-      const sel = E.frame && E.frame.sel === w;
-      const b = w.buffer, l = Ed.lineNoB(b, sel ? b.pt : w.pt), l1 = Ed.lineNoB(b, w.start), l2 = l1 + (w.rows || 20) - 1;
-      if (sel && !E.mini && (l < l1 || l > l2)) { b.pt = Ed.lineStartB(b, l < l1 ? l1 : l2); if (Ed.hooks.clampPoint) Ed.hooks.clampPoint(b); }
-      Ed.frameRender();
+      scrollBrowserWindow(w, lines);
     }); }
   }, { passive: false });
 };

@@ -47,16 +47,97 @@ body { background: var(--bg); color: var(--fg); font: 13px/1.4 var(--mono); disp
 #status { flex: none; display: flex; gap: 12px; align-items: center; font-size: 12px; color: var(--muted); padding: 0 4px; }
 #status .st { font-weight: 600; }
 #status .st[data-state="online"] { color: var(--syn-type); }
-#status .st[data-state="offline"], #status .st[data-state="connecting"] { color: var(--warn); }
+#status .st[data-state="error"] { color: var(--warn); }
 #status a { color: var(--accent); }
-#notice { flex: none; display: none; padding: 4px 10px; color: var(--warn); background: var(--warn-bg); border: 1px solid var(--warn); border-radius: 4px; font-size: 12px; }
+#notice { flex: none; display: none; padding: 4px 10px; color: var(--muted); background: var(--panel); border: 1px solid var(--dot); border-radius: 4px; font-size: 12px; }
 body.offline #notice { display: block; }
+
+/* The console follows the unzoomed visual viewport, not the keyboard-obscured layout viewport. */
+#touch-keys { display: none; }
+body[data-touch] {
+  position: absolute; inset: var(--viewport-top, 0px) 0 auto; height: var(--viewport-height, 100dvh);
+  overflow: hidden;
+  padding: max(4px, env(safe-area-inset-top)) max(4px, env(safe-area-inset-right))
+           max(4px, env(safe-area-inset-bottom)) max(4px, env(safe-area-inset-left));
+}
+html:has(body[data-touch]) { overflow: hidden; }
+body[data-touch] #status { gap: 6px; flex-wrap: wrap; }
+body[data-touch] #who { display: none; }
+body[data-compact] :is(#status, #notice, #frame .ed-menubar) { display: none; }
+#frame[data-touch] { --key-height: 44px; }
+#frame[data-touch] .ed-menubar { flex-wrap: nowrap; overflow-x: auto; white-space: nowrap; padding-block: 0; }
+#frame[data-touch] .ed-menubar button { min-height: var(--key-height); align-items: center; }
+#frame[data-touch] .text { touch-action: pinch-zoom; -webkit-touch-callout: none; }
+#frame[data-touch] .modeline { gap: 0 0.75ch; padding-block: 0; overflow: hidden; }
+#frame[data-touch] .ed-input { bottom: calc(2 * var(--key-height) + 10px); }
+#frame[data-touch] .ed-echo { overscroll-behavior: contain; }
+#frame[data-touch] .ed-echo.active {
+  display: flex; flex-direction: column; min-height: var(--key-height); max-height: max(96px, 50%); overflow: hidden;
+}
+#frame[data-touch] :is(.miniline, button.cand, button.wk) { min-height: var(--key-height); align-items: center; }
+#frame[data-touch] .miniline { flex: none; flex-wrap: wrap; column-gap: 0.5ch; }
+#frame[data-touch] .cc { min-width: 0; }
+#frame[data-touch] .cands { position: relative; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+#frame[data-touch] .corfu {
+  position: relative; flex: 0 1 auto; min-height: 0; max-height: max(var(--key-height), 45%); max-width: none;
+  overflow-y: auto; overscroll-behavior: contain;
+}
+#frame[data-touch] :is(button.cand, button.wk) {
+  display: flex; width: 100%; margin: 0; border: 0; font: inherit; color: inherit;
+  background: transparent; text-align: left; touch-action: manipulation;
+}
+#frame[data-touch] .cand.sel { background: var(--ed-region); }
+#frame[data-touch] .cand .cl { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#frame[data-touch] button.wk { padding: 0 6px; white-space: normal; border-bottom: 1px solid var(--ed-rule); }
+#frame[data-touch].edwin-frame #touch-keys {
+  order: 1; flex: none; display: grid; grid-template-columns: repeat(6, minmax(var(--key-height), 1fr)); gap: 2px;
+  padding: 3px; border-top: 1px solid var(--ed-rule); background: var(--ed-menu-bg);
+}
+#touch-keys button {
+  min-width: var(--key-height); min-height: var(--key-height); padding: 0; font: inherit; color: inherit;
+  background: var(--ed-bg); border: 1px solid var(--ed-rule); border-radius: 4px; touch-action: manipulation;
+}
+#touch-keys button[aria-pressed="true"], #touch-keys button:active { background: var(--accent-soft); }
 </style>
 </head>
 <body>
-<div id="notice">Editing is off: edwind is not running. The console keeps working locally and reconnects by itself.</div>
-<div id="frame" aria-label="Edwin"></div>
-<div id="status"><span>Edwin console</span><span class="st" data-state="connecting">connecting</span><span id="who"></span><span style="flex:1"></span><a href="../">back to the board</a></div>
+<div id="notice">Local editing is available. Shared files and sync need a connection to edwind.</div>
+<div id="frame" aria-label="Edwin">
+  <nav id="touch-keys" aria-label="Touch keys">
+    <button type="button" data-touch-key="Escape">Esc</button>
+    <button type="button" data-modifier="ctrl" aria-pressed="false">Ctrl</button>
+    <button type="button" data-modifier="meta" aria-pressed="false">Meta</button>
+    <button type="button" data-touch-key="Tab">Tab</button>
+    <button type="button" data-touch-key="x" data-chord="meta">M-x</button>
+    <button type="button" data-touch-key="g" data-chord="ctrl">C-g</button>
+    <button type="button" data-touch-key="ArrowLeft" aria-label="Left arrow">←</button>
+    <button type="button" data-touch-key="ArrowDown" aria-label="Down arrow">↓</button>
+    <button type="button" data-touch-key="ArrowUp" aria-label="Up arrow">↑</button>
+    <button type="button" data-touch-key="ArrowRight" aria-label="Right arrow">→</button>
+    <button type="button" data-touch-key=" " aria-label="Space (leader in Normal state)">SPC</button>
+    <button type="button" data-touch-key="Enter">Enter</button>
+  </nav>
+</div>
+<div id="status"><span>Edwin console</span><span class="st">Starting…</span><span id="who"></span><span style="flex:1"></span><a href="../">back to the board</a></div>
+<script>
+if (navigator.maxTouchPoints > 0) {
+  const body = document.body, viewport = window.visualViewport;
+  body.toggleAttribute('data-touch', true);
+  document.getElementById('frame').toggleAttribute('data-touch', true);
+  if (viewport) {
+    const fit = () => {
+      // Let the browser pan/zoom the existing layout during a pinch, rather than reflowing with every move.
+      if (Math.abs(viewport.scale - 1) > 0.01) return;
+      body.style.setProperty('--viewport-top', `${viewport.pageTop}px`);
+      body.style.setProperty('--viewport-height', `${viewport.height}px`);
+      body.toggleAttribute('data-compact', viewport.height < 440);
+    };
+    viewport.addEventListener('resize', fit);
+    viewport.addEventListener('scroll', fit);
+    fit();
+  }
+}
+</script>
 <!-- The runtime, in the order of index.html (host-browser first; ot and sync last). -->
 <script src="src/host-browser.js"></script>
 <script>globalThis.SCHEME_MODE = 'gen';</script>
@@ -123,7 +204,7 @@ body.offline #notice { display: block; }
 (async () => {
   const SCM = ['emacs', 'evil', 'ai', 'init', 'notes-syntax', 'address', 'markdown', 'babel', 'strudel', 'brain', 'pi', 'gptel', 'prog', 'next-error', 'lsp', 'lispy', 'debug'];
   const st = document.querySelector('#status .st'), who = document.getElementById('who');
-  const state = s => { st.dataset.state = s; st.textContent = s; document.body.classList.toggle('offline', s !== 'online'); };
+  const state = s => { st.dataset.state = s; st.textContent = `Sync ${s}`; document.body.classList.toggle('offline', s !== 'online'); };
   const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* in memory only */ } } };
   const session = { get(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { sessionStorage.setItem(k, v); } catch (e) { /* per tab only */ } } };
   // The same device id as the board (localStorage wb-device, R9.16) and a per-tab cid that survives a reload (R7.16).
@@ -131,7 +212,7 @@ body.offline #notice { display: block; }
   const sources = {};
   try {
     await Promise.all(SCM.map(async name => { const r = await fetch(`scm/${name}.scm`, { cache: 'no-cache' }); if (!r.ok) throw new Error(`scm/${name}.scm: HTTP ${r.status}`); sources[name + '.scm'] = await r.text(); }));
-  } catch (e) { st.textContent = 'cannot load the Scheme sources: ' + e.message; st.dataset.state = 'offline'; return; }
+  } catch (e) { st.textContent = 'cannot load the Scheme sources: ' + e.message; st.dataset.state = 'error'; return; }
   const transport = () => new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/edit');
   Ed.sync.on('state', state);
   Ed.sync.on('epoch', () => { session.set('wb-edwin-console-pending', JSON.stringify(Ed.sync.exportPending())); location.reload(); });
@@ -141,8 +222,9 @@ body.offline #notice { display: block; }
   who.textContent = `device ${device} · tab ${Ed.sync.cid.slice(0, 8)}`;
   // One full-window frame with the menubar, on *scratch* (R9.4); it exists before the welcome so an edwind that is
   // down still gives a working local editor with the offline notice (R9.18).
-  const frame = Ed.makeFrame(document.getElementById('frame'), { buffer: Ed.getBuffer('*scratch*'), kind: 'console', fontSize: 14 });
-  frame.focus();
+  const root = document.getElementById('frame');
+  const frame = Ed.makeFrame(root, { buffer: Ed.getBuffer('*scratch*'), kind: 'console', fontSize: 14 });
+  if (!root.hasAttribute('data-touch')) frame.focus();
   state(Ed.sync.state);
   window.__edwin = { Ed, frame, get state() { return Ed.sync.state; } };
   booted.then(() => Ed.layouts.start(location.origin), e => { console.error(e); st.textContent = 'boot failed: ' + (e && e.message || e); });

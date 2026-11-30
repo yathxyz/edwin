@@ -126,6 +126,16 @@ in
     touch $out
   '';
 
+  # The packaged console with trusted Chromium touch input and a 360×740 mobile viewport.
+  edwin-web-touch = pkgs.runCommand "edwin-web-touch" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+    export HOME=$TMPDIR
+    export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
+    export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
+    export EDWIN_WEB=${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web}
+    node --test ${edwin}/edwin/test/console-touch.test.mts
+    touch $out
+  '';
+
   edwin-embed = pkgs.runCommand "edwin-embed-test" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
