@@ -14,6 +14,9 @@ Open a fence with a language and optional attributes, for example:
 
 `in=other` binds the stored result of `name=other`; `in=x=other` binds it as `x`. Run the producer first. Edwin writes a fenced `result` immediately below its source, replaces it on rerun, and can remove it without changing the source. `env` selects a reusable session; `tangle=path` writes code beside the note (or to the specified path). Execution and tangling use the host’s confirmation rules.
 
+[Inline widgets and pictures](widgets.md) are available in runnable blocks. Add `live`
+to rerun after a widget edits a literal; normal execution approval still applies.
+
 | Keys | Action |
 | --- | --- |
 | `C-c C-c` / `C-c C-v e` | Run block; the first key also toggles an existing checkbox |

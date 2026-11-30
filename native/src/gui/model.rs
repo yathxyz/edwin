@@ -1,6 +1,6 @@
 //! The model a frame draws (src/display.ts builds it; its header has the format), as the window reads it.
 
-use serde::Deserialize;
+use serde::{de, Deserialize, Deserializer};
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -15,6 +15,7 @@ pub struct Model {
     pub lines: Vec<Vec<Seg>>,
     pub ligatures: Option<bool>,
     pub images: Vec<ImagePlacement>,
+    pub drawings: Vec<DrawingPlacement>,
     pub cursor: Option<Cursor>,
     pub ghosts: Vec<Pt>,
     pub presence: Vec<Presence>,
@@ -30,6 +31,94 @@ pub struct ImagePlacement {
     pub y: i32,
     pub w: u32,
     pub h: u32,
+}
+
+#[derive(Deserialize)]
+pub struct DrawingPlacement {
+    pub picture: DrawingPicture,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[derive(Deserialize)]
+pub struct DrawingPicture {
+    pub width: f32,
+    pub height: f32,
+    pub commands: Vec<DrawingCommand>,
+}
+
+pub enum DrawingCommand {
+    Line([f32; 2], [f32; 2], f32, Rgba),
+    Rect([f32; 2], [f32; 2], Rgba),
+    Circle([f32; 2], f32, Rgba),
+    Text([f32; 2], String, f32, Rgba),
+}
+
+#[derive(Deserialize)]
+enum DrawingOp {
+    #[serde(rename = "l")]
+    Line,
+    #[serde(rename = "r")]
+    Rect,
+    #[serde(rename = "c")]
+    Circle,
+    #[serde(rename = "t")]
+    Text,
+}
+
+impl<'de> Deserialize<'de> for DrawingCommand {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Command;
+        impl<'de> de::Visitor<'de> for Command {
+            type Value = DrawingCommand;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a vector drawing command")
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                fn arg<'input, T: Deserialize<'input>, A: de::SeqAccess<'input>>(seq: &mut A) -> Result<T, A::Error> {
+                    seq.next_element()?.ok_or_else(|| de::Error::custom("missing vector drawing argument"))
+                }
+                let op: DrawingOp = arg(&mut seq)?;
+                let at = [arg(&mut seq)?, arg(&mut seq)?];
+                let cmd = match op {
+                    DrawingOp::Line => {
+                        let end = [arg(&mut seq)?, arg(&mut seq)?];
+                        DrawingCommand::Line(at, end, arg(&mut seq)?, arg::<DrawingColor, _>(&mut seq)?.0)
+                    }
+                    DrawingOp::Rect => {
+                        let size = [arg(&mut seq)?, arg(&mut seq)?];
+                        DrawingCommand::Rect(at, size, arg::<DrawingColor, _>(&mut seq)?.0)
+                    }
+                    DrawingOp::Circle => DrawingCommand::Circle(at, arg(&mut seq)?, arg::<DrawingColor, _>(&mut seq)?.0),
+                    DrawingOp::Text => DrawingCommand::Text(at, arg(&mut seq)?, arg(&mut seq)?, arg::<DrawingColor, _>(&mut seq)?.0),
+                };
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom("extra vector drawing argument"));
+                }
+                Ok(cmd)
+            }
+        }
+        d.deserialize_seq(Command)
+    }
+}
+
+struct DrawingColor(Rgba);
+impl<'de> Deserialize<'de> for DrawingColor {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Color;
+        impl de::Visitor<'_> for Color {
+            type Value = DrawingColor;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a #RGB or #RRGGBB drawing color")
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                color(Some(value)).map(DrawingColor).ok_or_else(|| de::Error::custom("invalid drawing color"))
+            }
+        }
+        d.deserialize_str(Color)
+    }
 }
 
 #[derive(Deserialize)]
@@ -168,6 +257,9 @@ pub type Rgba = [f32; 4];
 /// '#rrggbb' or '#rgb' to a colour; anything else is None.
 pub fn color(s: Option<&str>) -> Option<Rgba> {
     let h = s?.strip_prefix('#')?;
+    if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let v = |i: usize, n: usize| u8::from_str_radix(&h[i..i + n], 16).ok();
     let (r, g, b) = match h.len() {
         6 => (v(0, 2)?, v(2, 2)?, v(4, 2)?),

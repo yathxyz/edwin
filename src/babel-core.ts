@@ -107,7 +107,13 @@ function parse(text: string): Parsed {
     const deindent = indent ? new RegExp(`^ {0,${indent}}`) : null;
     const body = ls.slice(i + 1, j).map(l => deindent ? l.text.replace(deindent, '') : l.text).join('\n');
     if (lang === 'result') {
-      results.push({ begin: ls[i].start, end, text: body, error: a.attrs.error !== undefined, of: typeof a.attrs.of === 'string' ? a.attrs.of : null });
+      const error = a.attrs.error !== undefined;
+      const result: Result = { begin: ls[i].start, end, text: body, error, of: typeof a.attrs.of === 'string' ? a.attrs.of : null };
+      if (!error && a.attrs.image === true) {
+        result.image = true;
+        if (closed && j === i + 2) result.bodyStart = ls[i + 1].start;
+      }
+      results.push(result);
     } else {
       const attrs = environment === null ? a.attrs : { env: environment, ...a.attrs };
       blocks.push({ kind: DATA_LANGS.has(lang) ? 'data' : 'src', lang, id: a.id, attrs, vars: a.vars, begin: ls[i].start, end, line: i + 1, body, result: null });
@@ -195,13 +201,13 @@ function dataValue<V>(S: BabelScheme<V>, L: BabelLisp<V>, kind: string, text: st
 
 /* ---------- results ---------- */
 /* A result fence with a delimiter longer than any possible closing fence in the payload. */
-function resultText(id: string | null, text: string, error: boolean): string {
+function resultText(id: string | null, text: string, error: boolean, image = false): string {
   const marker = id?.includes('`') ? '~' : '`';
   let run = 2;
   for (const m of text.matchAll(marker === '`' ? /^ {0,3}(`+)/gm : /^ {0,3}(~+)/gm)) run = Math.max(run, m[1].length);
   const fence = marker.repeat(run + 1);
   const of = !id ? '' : `of=${/[\s{}"'\\]/.test(id) ? '"' + id.replace(/["\\]/g, '\\$&') + '"' : id}`;
-  const attrs = [of, error ? 'error' : ''].filter(Boolean).join(' ');
+  const attrs = [of, error ? 'error' : image ? 'image' : ''].filter(Boolean).join(' ');
   return `${fence}result${attrs ? ` {${attrs}}` : ''}\n${text}${text === '' || text.endsWith('\n') ? '' : '\n'}${fence}\n`;
 }
 
@@ -230,7 +236,7 @@ function blockToScheme<V>(S: BabelScheme<V>, parsed: Parsed, b: Block): V {
   let code: string | false = b.body, codeError: string | false = false;
   if (b.kind === 'src' && nowebOn(b, NOWEB_EVAL)) { try { code = expand(parsed, b); } catch (e) { if (!(e instanceof BabelError)) throw e; code = false; codeError = e.message; } }
   const r = b.result;
-  const result = r ? S.listOf([pair('begin', r.begin + 1), pair('end', r.end + 1), pair('text', r.text), pair('error', r.error)]) : false;
+  const result = r ? S.listOf([pair('begin', r.begin + 1), pair('end', r.end + 1), pair('text', r.text), pair('error', r.error), pair('image', !!r.image)]) : false;
   return S.listOf([
     pair('kind', S.intern(b.kind)), pair('lang', b.lang), pair('id', b.id === null ? false : b.id),
     pair('begin', b.begin + 1), pair('end', b.end + 1), pair('line', b.line),
@@ -252,8 +258,8 @@ function install<V>(L: BabelLisp<V>, where?: 'server') {
   });
   D('%babel-data', 'kind text', 'TEXT as Scheme data: KIND json, csv, tsv, sexp, result (a written value read back when it is one datum) or text.', ([kind, text]) =>
     dataValue(S, L, kind instanceof S.Sym ? kind.name : S.str(kind, '%babel-data'), S.str(text, '%babel-data')));
-  D('%babel-result-text', 'id payload error', 'A Markdown result fence for ID (#f: none) with the string PAYLOAD.', ([id, payload, error]) =>
-    resultText(L.absent(id) ? null : S.str(id, '%babel-result-text'), S.str(payload, '%babel-result-text'), S.truthy(error)));
+  D('%babel-result-text', 'id payload error &optional image', 'A Markdown result fence for ID (#f: none) with the string PAYLOAD.', ([id, payload, error, image]) =>
+    resultText(L.absent(id) ? null : S.str(id, '%babel-result-text'), S.str(payload, '%babel-result-text'), S.truthy(error), !L.absent(image) && S.truthy(image)));
 }
 
 return { parse, resultText, expand, tangleFiles, delimited, markdownAttrs, babelTanglePlan, install };

@@ -431,16 +431,16 @@ function lastSexp(b: EdBuffer): Source {
   if (start === null || start === end) return signal('scan-error', 'No expression before point');
   return { buf: b, start, end };
 }
-function topLevel(b: EdBuffer): Source {
+function topLevel(b: EdBuffer, point = b.pt): Source {
   const r = S.reader(b.text); let last: Source | undefined;
   while (!r.done) {
     const start = r.pos;
     r.form();
     const end = r.pos;
-    if (b.pt <= end) return { buf: b, start, end };
+    if (point <= end) return { buf: b, start, end };
     last = { buf: b, start, end };
   }
-  if (last && /^\s*$/.test(b.rope.slice(last.end, b.pt))) return last;
+  if (last && /^\s*$/.test(b.rope.slice(last.end, point))) return last;
   return signal('scan-error', 'No top-level form at or after point');
 }
 function annotate(b: EdBuffer, start: number, end: number, anchor: number, text: string, error = false) {
@@ -484,6 +484,8 @@ function sourceEval(b: EdBuffer, range: () => Source, insert?: 'inline' | 'line'
 CMD('eval-last-sexp', 'P', '[INSERT]', 'Evaluate the expression before point. With a prefix, insert its value.', ([ins]: SchemeValue[]) => sourceEval(E.current, () => lastSexp(E.current), L.truthy(ins) ? 'inline' : undefined));
 CMD('eval-print-last-sexp', '*', '', 'Evaluate the expression before point and insert its value on a fresh line.', () => sourceEval(E.current, () => lastSexp(E.current), 'line'));
 CMD('eval-defun', 'P', '[INSERT]', 'Evaluate the top-level form at point. With a prefix, insert its value.', ([ins]: SchemeValue[]) => sourceEval(E.current, () => topLevel(E.current), L.truthy(ins) ? 'inline' : undefined));
+D('%eval-widget-form', 'offset', 'Evaluate the top-level Scheme form containing the widget at OFFSET.', ([offset]: SchemeValue[]) =>
+  sourceEval(E.current, () => topLevel(E.current, S.int(offset))));
 CMD('eval-region', 'r\nP', 'START END [INSERT]', 'Evaluate every form in the region. With a prefix, insert its final value.', ([a, z, ins]: SchemeValue[]) => {
   const b = E.current, n = b.rope.length;
   const p = Math.max(0, Math.min(n, S.int(a) - 1)), q = Math.max(0, Math.min(n, S.int(z) - 1));

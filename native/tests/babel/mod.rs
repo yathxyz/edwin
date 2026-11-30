@@ -70,6 +70,28 @@ exit 2
 }
 
 #[test]
+fn standalone_widgets_edit_source_and_live_run_requires_confirmation() {
+    let d = workdir("standalone-widgets");
+    let note = d.join("widgets.md");
+    std::fs::write(&note, "# Widgets\n\n```scheme live name=gain\n(slider -0.5 -1 1 0.25)\n```\n").unwrap();
+    let mut t = Pty::spawn(&d, &["widgets.md"], &[]);
+    t.ready();
+    t.keys_until("\x1b[17~\x1b[C\x1b[C", b"Run gain from");
+    t.keys_until("n", b"Babel execution cancelled");
+    t.keys_until(":w\r", b"Wrote");
+    assert_eq!(read(&note), "# Widgets\n\n```scheme live name=gain\n(slider 0 -1 1 0.25)\n```\n");
+
+    t.keys_until("\x1b[17~\x1b[D", b"Run gain from");
+    t.keys_until("y", b"gain: -0.25");
+    t.keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(
+        read(&note),
+        "# Widgets\n\n```scheme live name=gain\n(slider -0.25 -1 1 0.25)\n```\n\n```result {of=gain}\n-0.25\n```\n"
+    );
+}
+
+#[test]
 fn standalone_babel_markdown_keys_replace_remove_results_and_reset_session() {
     let d = workdir("standalone-babel-keys");
     let note = d.join("fixture.md");
