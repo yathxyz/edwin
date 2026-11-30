@@ -78,9 +78,9 @@ exclusions win. When notified, run `M-x ai-review-disclosure` on the initiating
 frame. Read the endpoint and paths, then type `yes` or decline. Changing or
 closing the source while reviewing invalidates the approval. A redirect to a
 different endpoint is not followed. No message provenance is encoded as model
-input. Native standalone and attached `gptel-send` also use this check for
-buffer input. Attached `pi-send` uses it too. Remote pi does not replay saved
-messages or tool results. Loopback pi may reuse live tool history only while
+input. Standalone and attached `gptel-send` and `pi-send` use this check for
+buffer input. Remote pi does not replay saved messages or tool results.
+Loopback pi may reuse live tool history only while
 its file sources still pass policy. Tool history loaded from disk has no live
 file grants and is not resent.
 
@@ -93,10 +93,11 @@ a summary; `ai-session-start-hook` and `ai-session-end-hook` observe lifecycle.
 `ai-turn-end-hook` is consulted only when a custom driver calls `ai-turn-next`;
 plain chat never continues on its own.
 
-## Bring over a saved pi chat from edwind
+## Bring over a saved pi chat
 
-In a frame attached to the daemon that owns the log, run `M-x ai-chat-import-pi`
-and enter the saved pi session name. The importer uses finished conversation text, not tool traffic, provider metadata
-or incomplete replies. It opens a new session with local-only provenance and
-leaves the original log unchanged. Imported turns do not count as newly typed
-prompts.
+Run `M-x ai-chat-import-pi` and enter the saved pi session name. Standalone
+reads the `pi/` directory under its state directory; attached frames read the
+daemon owner's `pi/` directory. The importer uses finished conversation text,
+not tool traffic, provider metadata, or incomplete replies. It opens a new
+session with local-only provenance and leaves the original log unchanged.
+Imported turns do not count as newly typed prompts.

@@ -390,6 +390,10 @@ so edwind and the suites need no step. `src/host-node.cts` is checked with the s
 The strip step also prepares the shared AI modules for native V8. Direct Cargo
 builds on Unix need the libcurl linker library; Windows uses system WinHTTP.
 
+On macOS, use `cargo build --locked --no-default-features` from `native/` for
+the terminal editor. This build supports local pipes and PTYs; the Unix GUI
+host uses Linux window-system interfaces.
+
 ## Rust desktop on Windows
 
 The snapshot builder and the desktop binary share the platform host in `native/src/sys/`.
@@ -402,9 +406,10 @@ CRT for the snapshot builder as well as the executable.
 Run `edwind` separately. `edwinclient.exe` can target a running local daemon at
 `\\.\pipe\edwin-USERNAME-edit`, or at a named pipe selected with `EDWIN_SOCKET` or `--socket`.
 
-The branch's streaming child-process backend is Linux-only. LSP, Git/Jujutsu buffers, compile, grep,
-shell commands, and formatters require that backend; the interactive Git editor bridge also uses POSIX
-shell and file-descriptor conventions. Tree-sitter's grammar bundle currently uses Unix `.so` libraries,
+The streaming child-process backend is available on Linux and in the terminal-only macOS build.
+LSP, Git/Jujutsu buffers, compile, grep, shell commands, and formatters require that backend;
+the interactive Git editor bridge also uses POSIX shell and file-descriptor conventions.
+Tree-sitter's grammar bundle currently uses Unix `.so` libraries,
 and the external opener requires `xdg-open`. Those paths are disabled on Windows; Brain still uses the
 cross-platform argv runner.
 

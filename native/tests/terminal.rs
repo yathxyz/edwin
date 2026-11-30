@@ -1172,7 +1172,7 @@ fn plus_line_col_counts_characters_and_stops_at_the_line_end() {
 }
 
 #[test]
-fn attached_frame_has_no_edwind_only_editor_commands() {
+fn command_catalog_keeps_editor_commands_visible_in_standalone() {
     fn catalog(t: &mut Pty, dir: &Path) -> std::collections::BTreeSet<String> {
         t.ready().keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
         t.keys("(with-current-buffer (get-buffer-create \" *command-catalog*\") (insert (%apropos-text \"^\")) (write-region #f #f \"commands.out\"))\r");
@@ -1188,16 +1188,18 @@ fn attached_frame_has_no_edwind_only_editor_commands() {
             })
             .collect()
     }
-    // Allow only controls about the attachment itself, not features with a missing local backend.
+    // Enumerate commands, not backends. Configured services are exercised separately.
     const ATTACHMENT_ONLY: &[&str] = &["list-clients"];
-    const STANDALONE_NOTES: &[&str] = &["notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild"];
     let d = workdir("commands-standalone");
     let standalone = catalog(&mut Pty::spawn(&d, &[], &[]), &d);
-    assert!(standalone.contains("find-file") && standalone.contains("ai-agent"));
-    for name in ["markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes", "recover-unsaved-edits", "image-restart"]
-        .into_iter()
-        .chain(STANDALONE_NOTES.iter().copied())
-    {
+    for name in [
+        "find-file", "ai-agent", "ai-chat-use-external", "ai-chat-export-to-agent", "ai-chat-import-pi",
+        "pi-send", "pi-steer", "pi-abort", "pi-model", "pi-forget", "brain-status",
+        "notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild",
+        "markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes",
+        "recover-unsaved-edits", "buffer-history", "undo-writer", "model-usage",
+        "image-checkpoint", "image-generations", "image-rollback", "image-restart",
+    ] {
         assert!(standalone.contains(name), "standalone command missing: {name}");
     }
     if !have_node() {

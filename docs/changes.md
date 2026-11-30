@@ -13,8 +13,9 @@
   take precedence over the saved files.
 - Frames without a notes index point to standalone desktop Edwin for unlinked
   mentions rather than asking the user to start a daemon.
-- On Linux, standalone Edwin runs persistent processes in native PTYs and shows
-  them in `list-processes`. `call-process :size` selects a sized PTY.
+- On Linux and in the terminal-only macOS build, standalone Edwin runs
+  persistent processes in native PTYs and shows them in `list-processes`.
+  `call-process :size` selects a sized PTY.
 - Standalone Edwin offers to recover unsaved local file edits on restart after
   a crash. Saving the recovered buffer removes its journal.
 - Standalone `buffer-history` retains local file edits by version, time and writer.
@@ -47,21 +48,21 @@
 - Opt in to [Strudel](strudel.md) to play Markdown music fences in the browser,
   including live slider edits. Edwin does not distribute the Strudel library.
 
-- Native GPTel and attached GPTel and pi check file disclosure through the same
+- Standalone and attached GPTel and pi check file disclosure through the same
   policy as AI chat. Approvals belong to the initiating frame. Model-supplied
   Scheme is hidden by default; enabling it requires full-code review per call.
 - ACP launches bind the reviewed executable and directory. Explicit exports
   omit Scheme-generated prompts, and approved rewrites wait for the journal.
 
-- Plain AI chat keeps a local session log on the editor owner. Attached frames
-  can import a saved edwind pi log without changing the original.
+- Plain AI chat keeps a local session log on the editor owner. Both owners
+  can import finished text from their saved pi sessions without changing the original.
 - `M-x ai-agent` runs scoped local tools in Scheme. Review edits and opt-in
   Brain operations with `M-x ai-review-tool`. See [the worked examples](ai-tools.md).
 - Edwin can [preview local inline fills](ai-completion.md) before
   existing text. Accept a word, a line, or the rest; automatic suggestions are
   opt-in and Corfu keeps its keys.
-- In attached desktop Edwin, [use a reviewed ACP agent in the same AI chat](ai-external.md).
-  Switching drivers keeps the transcript without replaying it.
+- Standalone and attached Linux desktop Edwin can [use a reviewed ACP agent in the same AI chat](ai-external.md).
+  Standalone talks directly to the peer. Switching drivers keeps the transcript without replaying it.
 
 ## 0.1.8
 

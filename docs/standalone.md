@@ -15,7 +15,13 @@ appends and card anchoring update live buffers; fill and journal creation also
 save. Review records live under the notes root in `.reviews/`. Workbench's
 `open-page` card callback is provided by its embedding host, not by edwind.
 
-On Linux, standalone Edwin owns its persistent PTYs and process list. `make-process`, `start-process` and `start-process-shell-command` start local sessions with filters, sentinels, signals and waits. `list-processes` shows their status. `call-process :size '(COLS . ROWS)` uses a sized PTY; ordinary local calls still use pipes. Sessions end with the editor. Attached frames continue to use the server's hub registry.
+On Linux and in the terminal-only macOS build, standalone Edwin owns its
+persistent PTYs and process list. `make-process`, `start-process` and
+`start-process-shell-command` start local sessions with filters, sentinels,
+signals and waits. `list-processes` shows their status. `call-process :size
+'(COLS . ROWS)` uses a sized PTY; ordinary local calls still use pipes. Edwin
+cleans up its sessions when it exits normally. Attached frames use the
+server's hub registry for these Scheme process commands.
 
 Standalone Edwin checkpoints unsaved text in local files under its state directory (`$XDG_STATE_HOME/edwin/recovery`, default `~/.local/state/edwin/recovery`). It batches edits for about 200 ms, writes snapshots atomically, and removes them on save or deliberate discard. After a crash it offers to recover; `M-x recover-unsaved-edits` reopens the offer. If the backing file changed, recovery opens a separate buffer rather than overwriting disk. Set `local-recovery-enabled` to `#f` to opt out.
 
@@ -51,7 +57,24 @@ replay after `init.scm`. `image-log`, `image-problems`, `image-compact`,
 Rollback and restart relaunch Edwin after you save or discard any modified
 buffers. Set `EDWIN_IMAGE_SAFE=1` to skip init and replay for recovery.
 
-The native PTY command-catalog test compares standalone Edwin with real frames attached to edwind, both unconfigured and with a steered fake hub. An attached-only `M-x` name fails the test unless it is `list-clients`. Catalog parity does not assert backend parity: the hub menus have the same command definitions, but local hub operations still lack a backend. Browser/embed capability policies are separate.
+On Linux, [reviewed external ACP agents](ai-external.md) connect directly to
+standalone Edwin over the approved child's stdio. The initiating frame reviews
+the pinned executable, directory and literal arguments, plus stdin for
+`ai-program`. ACP permissions are once-only and chat export is typed-only.
+Platforms without executable pinning cannot launch these reviewed children.
+
+Markdown `pi` runs in the local AI owner. `pi-send`, `pi-steer`, `pi-abort`,
+`pi-model`, `pi-forget`, and non-GPTel Markdown chat bindings use the local
+session. `define-pi-tool` registers reviewed tools for loopback models.
+Finished session text is saved in `pi/` under the configured state directory
+or `$XDG_STATE_HOME/edwin`. `ai-chat-import-pi` reads that local saved text;
+it does not import tool traffic or grant typed provenance.
+
+The native PTY command-catalog test checks that standalone exposes core editor,
+notes, history, image, model, and agent commands. It compares actual attached
+frames, both unconfigured and with a steered loopback fake hub, and allows only
+`list-clients` as an attached-only `M-x` name. A command in the catalog is not
+proof that its backend works locally. Browser/embed capability policies are separate.
 
 ## Brain
 
@@ -79,9 +102,7 @@ and an empty or unavailable notes directory does not trigger deletions.
 
 | Surface | What standalone is missing, and what moving it would take |
 | --- | --- |
-| Agent hub (`agentHub`), `agent-sessions`, `agent-session-*`, and `agent-prompt-*` | The server owns hub credentials, session inventory/epochs, waiting and exited grouping, reported and ACP transcript views (folds, navigation, diffs, same-host locations, recall), and steering (start/cancel/remove/revive, mode/config, permission and elicitation). It also owns durable draft compose/open/preview/abandon, templates, file/buffer/region attachments, multi-target delivery and delivery receipts. Extract a hub client with local transcript publication, scoped file authority, and single-owner draft storage. `ai-agent` runs a local scoped tool turn, not a mesh session. |
-| Reviewed external ACP, `ai-agent-client`, `ai-program`, `ai-chat-use-external`, `ai-chat-export-to-agent` | The desktop already launches the process for an attached frame; edwind owns the protocol turn and reviews. Share the ACP driver with the local AI owner and extract the pinned launch/pipe adapter. Keep literal argv and stdin approval, cancellation, process/frame ownership, and typed-only export. |
-| Legacy Markdown pi and saved pi import | `pi` opens a note locally. `pi-send`, `pi-steer`, `pi-abort`, `pi-model`, `pi-forget`, non-GPTel Markdown send/abort bindings, saved-session lookup, and `define-pi-tool` dispatch lack the old `%pi-*` runtime. Reuse the local AI owner for note turns and add saved history and steering; replace image-specific pi tools separately. `ai-chat-import-pi` still reads only in the attached image that owns the log. Share the text-only parser and add a bounded, regular-file, identity-checked local reader; don't migrate raw tool data or promote imported text to typed provenance. |
+| Agent hub (`agentHub`), `agent-sessions`, `agent-session-*`, and `agent-prompt-*` | The standalone catalog has the UI but no direct mesh HTTP client. A complete local owner also needs a private, single-writer draft store that commits delivery intent before sending and prevents duplicate sends after an ambiguous reply. The list, transcript, steering, and draft operations have not moved. `ai-agent` runs a scoped tool turn, not a mesh session. |
 | Shared-state Scheme scheduling and introspection | Worker futures, local timers, the debugger and inspector work locally. `make-thread`/join/kill and the thread roster, shared-state mutexes/mailboxes/timeouts/idle timers, debugger-session selection, the primitive registry and heap statistics still need the same scheduler and instrumentation in the local owner. |
 
 ## What attaching adds
