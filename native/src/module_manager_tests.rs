@@ -100,6 +100,21 @@ fn install_update_remove_the_managed_versions_only() {
 
 #[cfg(unix)]
 #[test]
+fn writer_can_reacquire_store_lock_while_inherited_descriptor_is_open() {
+    let tmp = Stage::new(&std::env::temp_dir()).unwrap();
+    let m = Manager::new(tmp.0.clone());
+    let lock = m.lock().unwrap();
+    // dup shares the open file description, just like a child before exec.
+    let inherited = lock.0.try_clone().unwrap();
+    let refresh = || m.refresh(&|_, _, _| Ok(b"{}".to_vec()), &Job::default());
+    assert!(refresh().unwrap_err().contains("cannot lock the module store:"));
+    drop(lock);
+    assert_eq!(refresh().unwrap(), 0);
+    drop(inherited);
+}
+
+#[cfg(unix)]
+#[test]
 fn additional_index_is_used_only_on_lookup_and_pinned_for_update() {
     let tmp = Stage::new(&std::env::temp_dir()).unwrap();
     let m = Manager::new(tmp.0.clone());
