@@ -37,8 +37,9 @@ fn edwin_path() -> PathBuf {
     let path = std::env::var_os("EDWIN_TEST_EXE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(BIN));
-    path.canonicalize()
-        .unwrap_or_else(|e| panic!("cannot locate test editor {}: {e}", path.display()))
+    // Keep a normal Win32 path for the diagnostic test's cmd launcher.
+    std::path::absolute(&path)
+        .unwrap_or_else(|e| panic!("cannot make test editor path {} absolute: {e}", path.display()))
 }
 
 struct PseudoConsole(HPCON);
@@ -390,12 +391,25 @@ fn remote_ssh_draws_a_note_reconnects_and_quits() {
 #[test]
 fn remote_ssh_reports_stderr_without_entering_alternate_screen() {
     let cwd = ssh_workdir("ssh-fail");
+    // Use a batch file instead of passing nested quotes and redirections in /c.
+    // Save Edwin's status before waiting for the parent to observe the diagnostic.
+    std::fs::write(
+        cwd.0.join("edwin-console.cmd"),
+        concat!(
+            "@echo off\r\n",
+            "\"%EDWIN_TEST_EXE%\" -nw 2>CON\r\n",
+            "set \"EDWIN_TEST_STATUS=%ERRORLEVEL%\"\r\n",
+            "pause <CON >NUL\r\n",
+            "exit /b %EDWIN_TEST_STATUS%\r\n",
+        ),
+    )
+    .expect("write ConPTY launcher");
     let mut tty = Terminal::open(120);
     // Explicitly bind stderr to the attached console: the Actions runner's
     // standard error can otherwise receive the diagnostic instead of ConPTY.
-    // Keep cmd attached until the diagnostic has been painted, then return Edwin's status.
     let cmd = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
-        .join("System32/cmd.exe");
+        .join("System32")
+        .join("cmd.exe");
     let exe = edwin_path();
     let env = [FAILED_SSH[0], FAILED_SSH[1], ("EDWIN_TEST_EXE", exe.to_str().unwrap())];
     let child = Process(
@@ -403,7 +417,7 @@ fn remote_ssh_reports_stderr_without_entering_alternate_screen() {
             &tty.console,
             &cmd,
             &cwd.0,
-            r#"/d /s /v:on /c ""!EDWIN_TEST_EXE!" -nw 2>CON & set "EDWIN_TEST_STATUS=!errorlevel!" & pause <CON >NUL & exit /b !EDWIN_TEST_STATUS!""#,
+            r"/d /v:off /c .\edwin-console.cmd",
             &env,
         )
         .expect("launch Edwin with console stderr"),
