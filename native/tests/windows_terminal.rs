@@ -37,8 +37,9 @@ fn edwin_path() -> PathBuf {
     let path = std::env::var_os("EDWIN_TEST_EXE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(BIN));
-    path.canonicalize()
-        .unwrap_or_else(|e| panic!("cannot locate test editor {}: {e}", path.display()))
+    // Keep a normal Win32 path for the diagnostic test's cmd launcher.
+    std::path::absolute(&path)
+        .unwrap_or_else(|e| panic!("cannot make test editor path {} absolute: {e}", path.display()))
 }
 
 struct PseudoConsole(HPCON);
@@ -70,13 +71,13 @@ fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain([0]).collect()
 }
 
-fn spawn_edwin(
+fn spawn_in_console(
     console: &PseudoConsole,
+    program: &Path,
     cwd: &Path,
     args: &str,
     extra_env: &[(&str, &str)],
 ) -> io::Result<OwnedHandle> {
-    let program = edwin_path();
     let bin = wide(program.as_os_str());
     let mut command = vec![b'"' as u16];
     command.extend(program.as_os_str().encode_wide());
@@ -107,7 +108,7 @@ fn spawn_edwin(
     env.push(0);
     let mut info = STARTUPINFOEXW::default();
     info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    // No STARTF_USESTDHANDLES and no inheritance: the child uses this console.
+    // Attach to ConPTY without explicitly redirecting any of the standard handles.
     let mut child = PROCESS_INFORMATION::default();
 
     // SAFETY: query the attribute-list size first, supply aligned storage for it,
@@ -262,7 +263,8 @@ impl Terminal {
 
     fn edwin(&self, cwd: &Workdir, args: &str, env: &[(&str, &str)]) -> Process {
         Process(
-            spawn_edwin(&self.console, &cwd.0, args, env).expect("launch Edwin attached to ConPTY"),
+            spawn_in_console(&self.console, &edwin_path(), &cwd.0, args, env)
+                .expect("launch Edwin attached to ConPTY"),
         )
     }
 
@@ -324,6 +326,8 @@ fn conpty_draws_accepts_input_and_quits() {
     tty.input.write_all(b"\x1b").unwrap();
     tty.see(&child, "NORMAL"); // Wait for the new frame, not the initial Normal mode.
     tty.input.write_all(b"\x18\x03").unwrap(); // C-x C-c: Ctrl-C must reach the editor as a key.
+    tty.see(&child, "Modified buffers exist; exit anyway?");
+    tty.input.write_all(b"yes\r").unwrap();
     tty.finish(child, 0);
 }
 
@@ -385,17 +389,42 @@ fn remote_ssh_draws_a_note_reconnects_and_quits() {
 }
 
 #[test]
-#[ignore = "Console rendering of the diagnostic is unverified on Windows; the redirected-stderr test verifies the message is produced."]
 fn remote_ssh_reports_stderr_without_entering_alternate_screen() {
     let cwd = ssh_workdir("ssh-fail");
-    let tty = Terminal::open(120);
-    let child = tty.edwin(&cwd, "-nw", &FAILED_SSH);
-    let output = tty.finish(child, 1);
-    assert!(
-        contains(&output, SSH_DIAGNOSTIC),
-        "Edwin exited 1 without the SSH diagnostic; full output: {:?}",
-        String::from_utf8_lossy(&output),
+    // Use a batch file instead of passing nested quotes and redirections in /c.
+    // Save Edwin's status before waiting for the parent to observe the diagnostic.
+    std::fs::write(
+        cwd.0.join("edwin-console.cmd"),
+        concat!(
+            "@echo off\r\n",
+            "\"%EDWIN_TEST_EXE%\" -nw 2>CON\r\n",
+            "set \"EDWIN_TEST_STATUS=%ERRORLEVEL%\"\r\n",
+            "pause <CON >NUL\r\n",
+            "exit /b %EDWIN_TEST_STATUS%\r\n",
+        ),
+    )
+    .expect("write ConPTY launcher");
+    let mut tty = Terminal::open(120);
+    // Explicitly bind stderr to the attached console: the Actions runner's
+    // standard error can otherwise receive the diagnostic instead of ConPTY.
+    let cmd = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+        .join("System32")
+        .join("cmd.exe");
+    let exe = edwin_path();
+    let env = [FAILED_SSH[0], FAILED_SSH[1], ("EDWIN_TEST_EXE", exe.to_str().unwrap())];
+    let child = Process(
+        spawn_in_console(
+            &tty.console,
+            &cmd,
+            &cwd.0,
+            r"/d /v:off /c .\edwin-console.cmd",
+            &env,
+        )
+        .expect("launch Edwin with console stderr"),
     );
+    tty.see(&child, SSH_DIAGNOSTIC);
+    tty.input.write_all(b"\r").unwrap(); // Release cmd's pause.
+    let output = tty.finish(child, 1);
     assert!(
         !contains(&output, "\x1b[?1049h"),
         "Edwin exited 1 but entered the alternate screen; full output: {:?}",
