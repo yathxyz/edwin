@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- On Unix, a subprocess starting in the background no longer keeps the managed
+  module store locked after a write finishes.
 - Standalone [agent hub sessions](standalone.md#agent-hub-sessions) list and follow
   transcripts, answer permissions, and stop sessions without edwind. Prompt
   delivery uses a restart-safe outbox and requires hub idempotency receipts.

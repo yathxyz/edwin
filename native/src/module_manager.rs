@@ -299,6 +299,16 @@ impl Drop for Stage {
     }
 }
 
+struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // A fork can inherit the descriptor even with CLOEXEC. Closing our
+        // copy alone can leave the lock held until the child execs or exits.
+        let _ = self.0.unlock();
+    }
+}
+
 struct Manager {
     data: PathBuf,
     root: PathBuf,
@@ -600,7 +610,7 @@ impl Manager {
 
     // All writers cooperate across Edwin processes. Readers see only complete versions; reading the old
     // pointer during an update is safe because a previously published version is retained until removal.
-    fn lock(&self) -> Result<File> {
+    fn lock(&self) -> Result<StoreLock> {
         directory(&self.root)?;
         ensure_dir(&self.root)?;
         let path = self.root.join(".lock");
@@ -608,7 +618,7 @@ impl Manager {
         let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| io_at(&path, e))?;
         // No uncancellable waits on other Edwin processes.
         f.try_lock().map_err(|e| format!("{}: cannot lock the module store: {e}", path.display()))?;
-        Ok(f)
+        Ok(StoreLock(f))
     }
 }
 
