@@ -9463,15 +9463,16 @@ For a particular unselected card, pass `frame.point()` as the position and apply
 | `agent-session-cancel` / `agent-session-remove` / `agent-session-revive` | `[sid, {epoch}]` | Hub JSON acknowledgement (remove ends the session; cancel only cancels its turn). |
 | `agent-session-mode` | `[sid, {epoch, modeId}]` | Hub JSON acknowledgement; choose from the shown `modes.availableModes`. |
 | `agent-session-config` | `[sid, {epoch, id:optionId, value}]` | Hub JSON acknowledgement; choose from the shown `configOptions`. An old hub's 404/405/501 rejects with an explicit unsupported-config explanation. |
-| `agent-session-prompt` | `[sid, {epoch, text, submissionId}]` | Hub JSON acknowledgement. Sends text without opening a draft buffer. `submissionId` identifies one logical submission; it is not sent to the hub. |
+| `agent-session-prompt` | `[sid, {epoch, text, submissionId}]` | Hub JSON acknowledgement. Sends text without opening a draft buffer. `submissionId` identifies one logical submission; it stays local on legacy hubs. |
 
 For a direct prompt, generate `submissionId` once when the user chooses Send (for example,
 `crypto.randomUUID()`; 1–64 ASCII letters, digits, `_` or `-`). **Persist the id with the displayed
 sid, epoch and text before calling the RPC.** Keep that tuple across lost replies, page reloads and
-reconnections. A definite refusal such as “busy” permits resubmitting that same tuple. Edwin refuses
-replays of acknowledged or possibly-sent submissions, even after daemon restart. If delivery is
-uncertain, inspect the session before intentionally creating another submission. Never generate a new
-id for a retry. A deliberate new send, even of identical text, needs its own id.
+reconnections. With the [receipt capability](standalone.md#agent-hub-sessions),
+retry with the same id; Edwin checks the receipt and uses the original body. Without it, edwind
+allows retry after a definite refusal such as “busy”, but refuses replays of acknowledged or
+possibly-sent submissions even after restart. Never generate a new id for a retry. A deliberate
+new send, even of identical text, needs its own id.
 
 RPC failure rejects with Edwin's `user-error` condition and its redacted report. Permission/elicitation
 answers require the `requestKey` captured with the exact request the user saw. The daemon rereads the
@@ -9748,10 +9749,10 @@ agent-live stub smoke: 9 checks passed; 25 HTTP calls, all GET; token/header out
   request version. A same-incarnation replacement after Edwin's check can receive the answer. Other
   routes may ignore even the epoch. These races require atomic preconditions at the hub, not another
   client-side GET.
-- **Receipt durability:** delivery can be ambiguous, including a crash just after recording intent but
-  before transmitting. Edwin reports “possibly sent” rather than risking a duplicate. Without hub
-  idempotency or reconciliation, it cannot infer a definitive outcome. Receipts are per draft and
-  incarnation; they cannot reconstruct sends made before durable receipts were introduced.
+- **Receipt durability:** on legacy hubs, delivery can be ambiguous, including a crash just after
+  recording intent but before transmitting. edwind reports “possibly sent” rather than risking a
+  duplicate. On [hubs with receipts](standalone.md#agent-hub-sessions), Edwin can reconcile a lost
+  reply. Receipts cannot reconstruct sends made before durable receipts were introduced.
 - **Config in flight:** the supplied `sessions.rs` has no config route. Send the specified new endpoint and
   explain unsupported responses; never pretend that changing a local model label steered the agent.
 - **Transport:** require HTTPS for non-loopback addresses unless `allowCleartext: true` explicitly

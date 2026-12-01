@@ -15,6 +15,7 @@ import type { WireMessage } from '../../server/proto.mts';
 import type { SchemeGen } from '../../server/threads.mts';
 import { merge3 } from '../../src/disk-merge.mts';
 import { installStandaloneAnchors } from './anchors-runtime.mts';
+import { installStandaloneAgentHub } from './agent-hub-runtime.mts';
 import { standaloneExternal } from './ai-external-runtime.mts';
 import { installStandaloneBoard } from './board-runtime.mts';
 import { installStandaloneHistory } from './history-runtime.mts';
@@ -29,7 +30,8 @@ type NativeUrl = { url: string; protocol: string; hostname: string; port: string
 type HttpEvent = { status?: number; headers?: Record<string, string>; chunk?: Uint8Array; done?: boolean; error?: boolean };
 interface AiNatives extends EdNatives {
   aiHttpUrl(url: string): NativeUrl | null;
-  aiHttpStart(url: string, method: string, headers: Record<string, string>, body: string, deadlineMs: number, maxBytes: number): number;
+  aiHttpStart(url: string, method: string, headers: Record<string, string>, body: string, deadlineMs: number, maxBytes: number,
+    allowCleartext?: boolean): number;
   aiHttpPoll(id: number): HttpEvent | null;
   aiHttpCancel(id: number): void;
   decodeUtf8(bytes: Uint8Array, normalize?: boolean, replaceMalformed?: boolean): string | null;
@@ -60,14 +62,14 @@ function parseNativeHttpUrl(raw: string, fragments = false): ModelURL | null {
   return u && { ...u, href: u.url + hash, host: u.hostname + (u.port ? ':' + u.port : ''), hash, username: '', password: '' };
 }
 
-function openHttp(S: typeof L.S, replaceMalformed = false): (request: SchemeHttpHop) => Promise<ModelHttpResponse> {
+function openHttp(S: typeof L.S, replaceMalformed = false, allowCleartext = false): (request: SchemeHttpHop) => Promise<ModelHttpResponse> {
   const fail = () => new S.SchemeError('http-error', 'AI model transport failed', []);
   return async ({ url, method, headers, body, deadline, maxBytes, signal }) => {
     signal.throwIfAborted();
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new S.SchemeError('timeout', 'AI request passed its deadline', []);
     // :timeout 0 disables the Scheme deadline, not the native hop's hard upper bound.
-    const id = N.aiHttpStart(url, method, headers, body ?? '', Math.min(remaining, 24 * 60 * 60 * 1000), maxBytes);
+    const id = N.aiHttpStart(url, method, headers, body ?? '', Math.min(remaining, 24 * 60 * 60 * 1000), maxBytes, allowCleartext);
     let closed = false, ended = false, tail: Uint8Array | undefined;
     const cancel = () => {
       if (closed) return;
@@ -174,7 +176,7 @@ function install() {
           || flag === '-X' && flags[i + 1] === 'utf8' || flag === 'utf8' && flags[i - 1] === '-X'))) return null;
     const raw = H.env('BRAIN_URL'), file = brainTokenPath(owner);
     const url = raw && !raw.includes('?') ? N.aiHttpUrl(raw) : null;
-    if (!url || !file || url.protocol !== 'https:' && !isLoopbackHost(url.hostname)) return null;
+    if (!url || !file || H.isAgentCredential(file) || url.protocol !== 'https:' && !isLoopbackHost(url.hostname)) return null;
     let token: string | undefined;
     try { token = readText(file, 64 * 1024)?.trim(); } catch { /* Report only the error category. */ }
     if (!token || !/^[!-~]+$/.test(token)) throw fail('Brain token file is not readable or is invalid');
@@ -207,7 +209,7 @@ function install() {
       }
     };
   };
-  let config: { models?: unknown; brain?: unknown; configDir?: string; stateDir?: string; refusePaths?: string[] } = {};
+  let config: { agentHub?: unknown; host?: string; models?: unknown; brain?: unknown; configDir?: string; stateDir?: string; refusePaths?: string[] } = {};
   let configError = '';
   try {
     const text = readText(configFile, 1024 * 1024);
@@ -221,6 +223,18 @@ function install() {
       config = obj;
     }
   } catch { configError = 'Could not read AI model settings from edit.json; check the file and restart Edwin.'; }
+  installStandaloneAgentHub(config.agentHub, config.stateDir, config.host ?? H.env('HOSTNAME') ?? H.env('COMPUTERNAME') ?? undefined,
+    raw => N.aiHttpUrl(raw), allowCleartext => {
+      const openHub = openHttp(S, true, allowCleartext);
+      return { open(url, method, headers, body, { stream, timeoutMs, maxBytes }) {
+        const signal = new AbortRound();
+        // The owner sets the shorter SSE handshake and event limits. These cap one native hop.
+        const deadline = Date.now() + (stream ? 24 * 60 * 60 * 1000 : timeoutMs);
+        const response = openHub({ url, method, headers, body, signal, deadline, fixedLoopback: false,
+          maxBytes: stream ? 256 * 1024 * 1024 : maxBytes });
+        return { response, cancel: () => signal.abort(new Aborted()) };
+      } };
+    });
   const brainTokens = [brainTokenPath(false), brainTokenPath(true)].filter((p): p is string => !!p);
   const resolvedRoots = (paths: (string | null | undefined)[]) => paths
     .filter((p): p is string => !!p).flatMap(p => [H.resolve(p), H.truename(p)]);
@@ -229,7 +243,7 @@ function install() {
   const protectedRoots = [...privateRoots, ...resolvedRoots([H.STATE_DIR, config.stateDir])];
   const underProtected = (file: string, roots: string[]) => roots.some(root => file === root || relative(file, root) !== null ||
     N.windows() && file.toLowerCase() === root.toLowerCase());
-  const protectedFile = (file: string) => underProtected(file, protectedRoots);
+  const protectedFile = (file: string) => underProtected(file, protectedRoots) || H.isAgentCredential(file);
   const protectedStateFile = (file: string) => protectedFile(file) || brainTokens.some(token => N.sameFile(file, token));
   installStandaloneHistory(protectedStateFile);
   installStandaloneAnchors(protectedStateFile);
@@ -257,7 +271,9 @@ function install() {
   }
   const readCredential = (name: string) => {
     if (!credentialDir || !/^[a-z0-9-]{1,32}$/.test(name)) return null;
-    try { return readText(H.join(credentialDir, name), 64 * 1024)?.trim() || null; }
+    const file = H.join(credentialDir, name);
+    if (H.isAgentCredential(file)) return null;
+    try { return readText(file, 64 * 1024)?.trim() || null; }
     catch { return null; }
   };
   installStandaloneProjector(notes, config.brain, config.models, config.stateDir, readCredential);

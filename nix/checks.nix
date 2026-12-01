@@ -723,7 +723,7 @@ in
       '';
 
   # Hub HTTP/SSE agent sessions, with no real agents or credentials.
-  edit-agent-sessions = suite "agent-sessions" [ "agent-off-parity.test.mts" "agent-frame.test.mts" "agent-sessions.test.mts" "agent-transcript.test.mts" "agent-transcript-integration.test.mts" "agent-prompts.test.mts" "agent-capabilities.test.mts" ];
+  edit-agent-sessions = suite "agent-sessions" [ "agent-off-parity.test.mts" "agent-frame.test.mts" "agent-sessions.test.mts" "agent-transcript.test.mts" "agent-transcript-integration.test.mts" "agent-prompts.test.mts" "agent-prompt-owner.test.mts" "agent-capabilities.test.mts" ];
 
   # programs.edwin (nix/edwin-module.nix) evaluates into a system: the user unit runs `edwin --fg-daemon` from the
   # package, is ready once `edwin-daemon --wait` returns and is not restarted after status 3, as the unit file

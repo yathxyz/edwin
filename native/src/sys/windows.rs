@@ -25,6 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_EXISTING,
     SECURITY_IDENTIFICATION,
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::JobObjects::{
@@ -205,6 +206,14 @@ fn revision(info: &BY_HANDLE_FILE_INFORMATION) -> String {
 }
 
 pub fn write_file(path: &Path, text: &[u8]) -> io::Result<()> {
+    write_file_inner(path, text, false)
+}
+
+pub fn write_private_state(path: &Path, text: &[u8]) -> io::Result<()> {
+    write_file_inner(path, text, true)
+}
+
+fn write_file_inner(path: &Path, text: &[u8], private: bool) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) => {
             let linked = if m.file_type().is_symlink() {
@@ -215,6 +224,9 @@ pub fn write_file(path: &Path, text: &[u8]) -> io::Result<()> {
                 return Err(io::Error::other("not a regular file"));
             };
             if linked {
+                if private {
+                    return Err(io::Error::other("private state must be an unaliased file"));
+                }
                 let mut file = OpenOptions::new().write(true).create(m.file_type().is_symlink()).open(path)?;
                 if !file.metadata()?.is_file() {
                     return Err(io::Error::other("not a regular file"));
@@ -238,7 +250,18 @@ pub fn write_file(path: &Path, text: &[u8]) -> io::Result<()> {
     let written = file.write_all(text).and_then(|()| file.sync_all());
     drop(file);
 
-    let result = written.and_then(|()| fs::rename(&tmp, path));
+    let result = written.and_then(|()| {
+        if !private {
+            return fs::rename(&tmp, path);
+        }
+        let src: Vec<_> = tmp.as_os_str().encode_wide().chain([0]).collect();
+        let dst: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        // The atomic private state replacement must be on disk before a send can start.
+        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    });
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }

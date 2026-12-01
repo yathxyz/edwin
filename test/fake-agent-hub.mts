@@ -17,6 +17,9 @@ export class FakeAgentHub {
   server = http.createServer((req, res) => void this.handle(req, res));
   configSupported = true;
   sessionActionEpoch = true;
+  promptDelivery = false;
+  dropPromptReply = new Map<string, 'accepted' | 'absent'>();
+  receipts = new Map<string, string>();
   refusal: { status: number; body: unknown } | null = null;
   truncated = false;
   async start(): Promise<this> {
@@ -52,7 +55,7 @@ export class FakeAgentHub {
     this.calls.push({ method, path: target, body });
     if (body !== undefined && (!body || typeof body !== 'object' || Array.isArray(body))) return badBody();
     if (this.refusal) { reply(this.refusal.status, this.refusal.body); return; }
-    if (method === 'GET' && target === '/v1/info') { reply(200, { host: 'test', hub: { status: 'up' }, agents: [{ name: 'stub', label: 'Stub' }], hosts: [{ name: 'remote', agents: [{ name: 'stub', label: 'Remote stub' }] }] }); return; }
+    if (method === 'GET' && target === '/v1/info') { reply(200, { host: 'test', hub: { status: 'up' }, agents: [{ name: 'stub', label: 'Stub' }], hosts: [{ name: 'remote', agents: [{ name: 'stub', label: 'Remote stub' }] }], ...(this.promptDelivery ? { promptDelivery: 'idempotency-key-v1' } : {}) }); return; }
     if (method === 'GET' && target === '/v1/stream') {
       res.writeHead(200, { 'content-type': 'text/event-stream' }); this.streams.add(res); res.on('close', () => this.streams.delete(res));
       res.write('event: hub\ndata: {"status":"up"}\n\n');
@@ -88,6 +91,11 @@ export class FakeAgentHub {
       reply(200, { sid, epoch: s.createdAt, head: s.acp.headSeq, from: reset ? events[0]?.seq || 1 : since + 1, reset, truncated: this.truncated, events }); return;
     }
     if (method === 'GET' && !action && !query) return reply(200, s);
+    const receipt = /^\/epochs\/(\d+)\/prompt_receipts\/([A-Za-z0-9_-]{1,64})$/.exec(action);
+    if (receipt && method === 'GET' && this.promptDelivery && !query) {
+      if (Number(receipt[1]) !== s.createdAt) return reply(409, { code: 'stale' });
+      return reply(200, { accepted: this.receipts.has(`${sid}/${s.createdAt}/${receipt[2]}`) });
+    }
     if (method === 'POST' && (action === '/permission' || action === '/elicitation')) {
       if (query) return badQuery();
       if (!body) return badBody();
@@ -109,8 +117,12 @@ export class FakeAgentHub {
       if (method !== 'POST') return notFound();
       switch (action) {
         case '/prompt':
-          if (!body || !(actionFields(body, 'text') && typeof body.text === 'string' ||
-                         actionFields(body, 'blocks') && Array.isArray(body.blocks))) return badBody();
+          if (!body) return badBody();
+          {
+            const fields = this.promptDelivery && typeof body.submissionId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(body.submissionId) ? ['submissionId'] : [];
+            if (!(actionFields(body, 'text', ...fields) && typeof body.text === 'string' ||
+                  actionFields(body, 'blocks', ...fields) && Array.isArray(body.blocks))) return badBody();
+          }
           break;
         case '/mode':
           if (!body || !actionFields(body, 'modeId') || typeof body.modeId !== 'string') return badBody();
@@ -130,9 +142,20 @@ export class FakeAgentHub {
       if (!this.sessionActionEpoch) return reply(400, { code: 'bad_request', error: 'sessionActionEpoch is not supported' });
       if (epoch !== s.createdAt) return reply(409, { error: 'stale incarnation', code: 'stale' });
     }
+    let drop: 'accepted' | 'absent' | undefined;
+    if (action === '/prompt' && this.promptDelivery && body!.submissionId) {
+      const key = `${sid}/${s.createdAt}/${body!.submissionId}`, content = JSON.stringify(body!.blocks ?? body!.text);
+      if (this.receipts.has(key)) return this.receipts.get(key) === content ? reply(200, {}) : reply(409, { code: 'id_conflict' });
+      const prompt = body!.text ?? body!.blocks?.[0]?.text;
+      drop = this.dropPromptReply.get(prompt);
+      this.dropPromptReply.delete(prompt);
+      if (drop === 'absent') { res.destroy(); return; }
+      this.receipts.set(key, content);
+    }
     this.forwarded.push({ sid, epoch: s.createdAt, action: remove ? 'remove' : endpoint.slice(1) });
     if (remove) { this.sessions.delete(sid); this.emit('gone', { sid, epoch: s.createdAt }); }
     if (action === '/prompt') this.append(sid, { e: 'prompt', prompt: body!.blocks || [{ type: 'text', text: body!.text }] });
+    if (drop === 'accepted') { res.destroy(); return; }
     reply(200, {});
   }
 }

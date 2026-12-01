@@ -1,11 +1,11 @@
-/* Mesh session UI. Text and registries belong to edwind; frames hold no API token (Step AS1). */
+/* Mesh session UI: both attached and standalone frames use the same commands and metadata. */
 globalThis.Ed.installAgentSessions = function (steer: boolean) {
 'use strict';
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E, H = Ed.hooks;
 const { CMD, signal, intern } = L;
 type Row = { sid?: string; epoch?: number; observedId?: string; waiting?: boolean; line: number };
 type List = { rows: Row[]; status: string; exited: { expanded: boolean; total: number; hidden: number; line: number | null } };
-/* Presentation commands run in this replica; mutations still go through edwind. */
+/* Presentation commands run in the frame that owns the view. */
 const presentationCommands: Record<string, true> = {
   'agent-session-toggle-fold': true, 'agent-session-open-folds': true, 'agent-session-close-folds': true,
   'agent-session-next-prompt': true, 'agent-session-previous-prompt': true,
@@ -25,13 +25,18 @@ function onChange(b: EdBuffer, fn: (value: EdAgentSessionState) => void): () => 
   return () => { list!.delete(fn); };
 }
 function requireConnection() {
+  if (H.localAgentSessions) return;
   if (!Ed.sync?.started)
-    return signal('user-error', 'No agent hub backend in this frame. Use M-x ai-agent for a local agent session.');
+    return signal('user-error', 'Configure agentHub in edit.json to use agent sessions');
   if (Ed.sync.state !== 'online') return signal('user-error', 'Agent sessions need the edwind connection; reconnect to continue.');
 }
 async function rpc(cmd: string, args: unknown[] = []): Promise<unknown> {
   if (Object.hasOwn(presentationCommands, cmd)) return L.call(cmd, args as SchemeValue[]);
   requireConnection();
+  if (H.localAgentSessions) {
+    try { return await H.localAgentSessions.call(cmd, args); }
+    catch (e) { return signal('user-error', e instanceof Error ? e.message : 'Agent hub operation failed'); }
+  }
   const r = await Ed.sync.call({ cmd, args });
   if (r.error) {
     if (!steer && cmd === 'agent-prompt-send' && r.error.condition === 'bad_request')
@@ -44,7 +49,8 @@ async function rpc(cmd: string, args: unknown[] = []): Promise<unknown> {
   return r.value;
 }
 async function show(id: string): Promise<EdBuffer> {
-  const b = (await Ed.sync.open(id))!; Ed.setWindowBuffer(b); E.current = b; Ed.scheduleRender(); return b;
+  const b = H.localAgentSessions ? await H.localAgentSessions.open(id) : (await Ed.sync.open(id))!;
+  Ed.setWindowBuffer(b); E.current = b; Ed.scheduleRender(); return b;
 }
 async function open(sid: string, epoch?: number): Promise<EdBuffer> { return show(await rpc('agent-session-open', epoch === undefined ? [sid] : [sid, epoch]) as string); }
 function row(): Row | undefined {
@@ -76,7 +82,7 @@ CMD('agent-sessions', '', '', 'List hub-run and reported agent sessions, waiting
 CMD('agent-session-open', async () => {
   requireConnection();
   return [await Ed.readMini('Session: ', '', null)];
-}, 'SID', 'Show the session journal in its stable shared buffer.', async ([sid]: SchemeValue[]) => {
+}, 'SID', 'Show the session journal in its transcript buffer.', async ([sid]: SchemeValue[]) => {
   const r = row(); await open(typeof sid === 'string' && sid ? sid : r?.sid || r?.observedId || selected()); return false;
 });
 CMD('agent-session-open-row', '', '', 'Open the session incarnation on this list row.', async () => { const r = row(); if (!r) signal('user-error', 'No session on this line'); await open((r!.sid || r!.observedId)!, r!.epoch); return false; });

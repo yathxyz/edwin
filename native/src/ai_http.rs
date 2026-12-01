@@ -135,7 +135,9 @@ impl Url {
     fn origin(&self) -> &str { &self.text[..self.path.start] }
     fn target(&self) -> &str { &self.text[self.path.start..] }
     fn port(&self) -> u16 { self.explicit_port.unwrap_or_else(|| default_port(self.secure)) }
-    fn loopback(&self) -> bool { matches!(self.host(), "localhost" | "127.0.0.1" | "[::1]") }
+    fn loopback(&self) -> bool {
+        matches!(self.host(), "localhost" | "[::1]") || self.host().parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+    }
 }
 
 enum Host<'a> { V4(Ipv4Addr), V6(Ipv6Addr), Name(&'a str) }
@@ -353,7 +355,8 @@ fn js_string(scope: &mut v8::HandleScope, value: v8::Local<v8::Value>, max_bytes
 
 fn js_request(scope: &mut v8::HandleScope, args: &v8::FunctionCallbackArguments) -> Option<Request> {
     let url = Url::parse(&js_string(scope, args.get(0), URL_BYTES)?)?;
-    if !url.secure && !url.loopback() {
+    // Only the hub adapter supplies this opt-in, from validated edit.json settings.
+    if !url.secure && !url.loopback() && !args.get(6).is_true() {
         return None;
     }
     let method = js_string(scope, args.get(1), 64)?;

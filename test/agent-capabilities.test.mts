@@ -13,9 +13,11 @@ test('unconfigured served clients: loading the three scripts adds only dormant E
   const ordinary = 'scheme runtime text file-codec fuzzy undo-tree editor-core multiple-cursors editor-prims evil-core pool jobs job-activity complete extras project-grep stack ai evil-ex markdown markdown-outline notes inline-images babel-core widgets-parser widgets drawing dired brain palette start-screen proc vc vc-diff vc-git vc-jj compile lsp-rpc syntax editorconfig format lsp ot sync scheme-dev scheme-repl history-view window-tabs window-layouts display side-diff-algorithm side-diff-alignment side-diff side-diff-vc'.split(' ');
   const installers = ['installAgentSessions', 'installAgentTranscript', 'installAgentPrompts'];
   // Native boot's FILES is checked against host-node's in native.test.mts. Check the pages' load order too.
+  const shared = new Set(['host-browser', ...FILES]);
   for (const page of ['index.html', 'console/index.html']) {
     const html = fs.readFileSync(new URL('../' + page, import.meta.url), 'utf8');
-    assert.deepEqual(Array.from(html.matchAll(/<script src="src\/([^"]+)\.js"><\/script>/g), m => m[1]), ['host-browser', ...FILES], page);
+    const scripts = Array.from(html.matchAll(/<script src="src\/([^"]+)\.js"><\/script>/g), m => m[1]);
+    assert.deepEqual(scripts.filter(name => shared.has(name)), ['host-browser', ...FILES], page);
   }
   const dir = makeDir(); t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
   const daemon = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: undefined } });

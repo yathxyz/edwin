@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 mod babel;
 #[path = "brain_status/mod.rs"]
 mod brain_status;
+#[path = "standalone_agent_hub/mod.rs"]
+mod standalone_agent_hub;
 #[path = "standalone_ai/mod.rs"]
 mod standalone_ai;
 #[path = "standalone_anchors/mod.rs"]
@@ -1199,6 +1201,8 @@ fn command_catalog_keeps_editor_commands_visible_in_standalone() {
         "markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes",
         "recover-unsaved-edits", "buffer-history", "undo-writer", "model-usage",
         "image-checkpoint", "image-generations", "image-rollback", "image-restart",
+        "agent-sessions", "agent-session-open", "agent-session-answer", "agent-session-cancel",
+        "agent-session-remove", "agent-prompt-compose", "agent-prompt-open", "agent-prompt-send",
     ] {
         assert!(standalone.contains(name), "standalone command missing: {name}");
     }

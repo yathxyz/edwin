@@ -11,6 +11,7 @@ const rpc = (cmd: string, args: unknown[] = []) => api().rpc(cmd, args);
 const cur = () => E.current;
 const metadata = (b: EdBuffer): Json | null => { const m = b.meta?.locals?.agentPrompt; return object(m) ? m : null; };
 const sendWarning = (targets?: Target[]) => targets?.length ? ` Possibly sent to ${targets.map(t => `${t.sid}@${t.epoch}`).join(', ')}; will not resend.` : '';
+const receiptWarning = (targets?: Target[]) => targets?.length ? ` Unconfirmed: ${targets.map(t => `${t.sid}@${t.epoch}`).join(', ')}; send checks the hub receipt first.` : '';
 const windows = new Map<string, EdWinConfig>();
 async function sessions(): Promise<Target[]> {
   const v = await rpc('agent-session-list');
@@ -43,7 +44,7 @@ async function chooseDraft(given?: unknown): Promise<string> {
   const list = await rpc('agent-prompt-drafts') as Json[];
   if (!list.length) signal('user-error', 'No prompt drafts; use agent-prompt-compose first');
   if (list.length === 1) return list[0].id;
-  const labels = list.map(d => `${d.id}  ${d.name || d.targets.map((t: Json) => `${t.sid} (${t.epoch ?? 'unbound'})`).join(', ')}${sendWarning(d.possiblySent)}`);
+  const labels = list.map(d => `${d.id}  ${d.name || d.targets.map((t: Json) => `${t.sid} (${t.epoch ?? 'unbound'})`).join(', ')}${sendWarning(d.possiblySent)}${receiptWarning(d.pending)}`);
   const picked = await Ed.readMini('Prompt draft: ', '', () => labels, { require: true });
   return list[labels.indexOf(picked)].id;
 }
@@ -55,6 +56,7 @@ H.syncBufferState = m => {
   if (checks) for (const check of checks) check(m.t === 'error' ? m.msg || 'edwind refused the buffer edit' : undefined);
 };
 async function synced(id: string): Promise<EdBuffer> {
+  if (H.localAgentSessions) return H.localAgentSessions.open(id);
   const sync = Ed.sync, b = E.buffers.find(b => b.shared && b.id === id) || (await sync.open(id))!;
   const { promise, resolve, reject } = Promise.withResolvers<EdBuffer>();
   const checks = pending.get(id) || new Set<(error?: string) => void>(); pending.set(id, checks);
@@ -76,7 +78,8 @@ async function showDraft(id: string) {
   Ed.makeLocal(b, 'agent-prompt-enabled'); b.locals!.set('agent-prompt-enabled', true);
   if (E.evil) globalThis.EvilCore.enterInsert(b, 1, false);
   const send = L.isCommand(intern('agent-prompt-send')) ? 'C-c C-c sends; ' : '';
-  Ed.message(`${send}C-c C-k leaves this durable draft; C-c C-p previews exact blocks.${sendWarning(metadata(b)?.possiblySent)}`);
+  const meta = metadata(b);
+  Ed.message(`${send}C-c C-k leaves this durable draft; C-c C-p previews exact blocks.${sendWarning(meta?.possiblySent)}${receiptWarning(meta?.pending)}`);
   return b;
 }
 function leave(id: string) {
@@ -109,7 +112,7 @@ H.bufferMeta = (b, locals, ver) => {
 }
 
 // Steering stage: durable compose, exact preview, and globally reachable pending answers.
-CMD('agent-prompt-compose', '', '&optional SID', 'Compose in a shared Markdown draft for SID; no existing journal text is changed.', async ([sid]: SchemeValue[]) => {
+CMD('agent-prompt-compose', '', '&optional SID', 'Compose in a durable Markdown draft for SID; no existing journal text is changed.', async ([sid]: SchemeValue[]) => {
   const target = await targetOrRead(sid);
   await showDraft(await rpc('agent-prompt-create', [target]) as string); return false;
 });
@@ -205,7 +208,11 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
     } finally { Ed.restoreWinConfig(previous); }
   } else if (kind === 'elicitation') {
     const q = request.request || request.event?.request || request;
-    if (q.url) { jsonView('*Agent Elicitation URL*', { message: q.message, url: q.url, origin: new URL(q.url).origin }); Ed.message(`Agent URL (not opened): ${q.url}`); }
+    if (q.url) {
+      const origin = H.localAgentSessions ? H.localAgentSessions.origin(q.url) : new URL(q.url).origin;
+      jsonView('*Agent Elicitation URL*', { message: q.message, url: q.url, origin });
+      Ed.message(`Agent URL (not opened): ${q.url}`);
+    }
     const action = await Ed.readMini(`${q.message || 'Elicitation'} (accept/decline/cancel): `, '', () => ['accept', 'decline', 'cancel'], { require: true });
     const response: Json = { action };
     if (action === 'accept' && !q.url) {
