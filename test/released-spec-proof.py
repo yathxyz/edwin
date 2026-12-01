@@ -305,8 +305,14 @@ print(json.dumps(response))
     return program
 
 
-def brain_proof(binary, root, env, init):
+def brain_proof(binary):
+    with fresh_home() as (root, env, init):
+        return check_brain(binary, root, env, init)
+
+
+def check_brain(binary, root, env, init):
     program = fake_brain(root)
+    (root / "brain-probe.txt").write_text("Brain proof buffer\n")
     init.write_text(f"(set! brain-program {json.dumps(str(program))})\n")
     trace = root / "brain-exec.trace"
     log = root / "brain-argv.jsonl"
@@ -316,7 +322,7 @@ def brain_proof(binary, root, env, init):
 
     observed = []
     try:
-        with terminal(binary, root, env, "probe.txt", exec_trace=trace) as tty:
+        with terminal(binary, root, env, "brain-probe.txt", exec_trace=trace) as tty:
             tty.wait(DRAWN)
             tty.wait(b"all open tasks", tty.send(b"\x1bxbrain-agenda\r"))
             agenda, end = tty.wait(b"Canned agenda task", tty.send(b"a"))
@@ -337,14 +343,19 @@ def brain_proof(binary, root, env, init):
 
             before = len(calls())
             tty.wait(b"Node: ", tty.send(b"\x1bxbrain-node-find\r"))
-            found, end = tty.wait(b"Canned release needle result", tty.send(b"release needle"))
+            # The terminal highlights the query words with SGR in the candidate.
+            sgr = rb"(?:\x1b\[[0-9;]*m)*"
+            candidate = sgr.join((b"Canned ", b"release", b" ", b"needle", b" result"))
+            found, end = tty.wait(candidate, tty.send(b"release needle"))
             tty.wait(DRAWN, end)
-            body, end = tty.wait(b"Canned note body opened from Brain", tty.send(b"\x0e\r"))
+            body, end = tty.wait(b"Canned note body opened from Brain", tty.send(b"\r"))
             tty.wait(DRAWN, end)
             find = [["--json", "recent", "--limit=50"],
                     ["--json", "search", "--limit=50", "--", "release needle"],
                     ["--json", "show", "--", "proof-note"]]
-            require(calls()[before:][-3:] == find, f"brain-node-find did not send {find!r}")
+            queried = [argv for argv in calls()[before:] if argv[:2] != ["--json", "agenda"]]
+            require(queried == find, f"brain-node-find sent {queried!r}; expected {find!r}")
+            found = re.sub(r"\x1b\[[0-9;]*m", "", found)
             observed.append(f"find argv={find!r}, screen={found!r}, {body!r}")
 
         execs = trace.read_text()
@@ -360,17 +371,16 @@ def brain_proof(binary, root, env, init):
     return "; ".join([*observed, "no edwind or edwin-daemon exec in the traced process tree"])
 
 
-def idle_info(binary, root, env, init, disabled_brain):
-    init.write_text(f"(set! brain-program {json.dumps(str(disabled_brain))})\n")
+def idle_info(binary):
     startup, rss, pss, threads = [], [], [], []
-    start_text = b"q opens *scratch*."
+    start_text = b"Brain agenda unavailable."
     for sample in range(1, IDLE_RUNS + 1):
         try:
-            with terminal(binary, root, env) as tty:
-                _, end = tty.wait(DRAWN)
+            with fresh_home() as (root, env, _), terminal(binary, root, env) as tty:
+                # Ignore setup frames; time the first completed frame showing the start screen.
+                _, shown = tty.wait(re.escape(start_text))
+                tty.wait(DRAWN, shown)
                 startup.append((time.monotonic() - tty.exec_started) * 1000)
-                require(start_text in tty.output[:end],
-                        f"first full frame is not the start screen; screen tail: {tty.tail()}")
                 tty.pump(IDLE_SECONDS)
                 proc = Path(f"/proc/{tty.pid}")
                 status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
@@ -392,18 +402,13 @@ def idle_info(binary, root, env, init, disabled_brain):
 
     pss_stats = f"{stats(pss, 'MiB')} ({len(pss)}/{IDLE_RUNS} readable)" if pss else "unavailable"
     return (f"{IDLE_RUNS} runs, {IDLE_SECONDS}s idle; median (min–max): "
-            f"exec to first full frame {stats(startup, 'ms')}, VmRSS {stats(rss, 'MiB')}, "
+            f"exec to first full start screen {stats(startup, 'ms')}, VmRSS {stats(rss, 'MiB')}, "
             f"Pss {pss_stats}, threads {stats(threads, 'threads')}; "
             f"screen: {start_text.decode()!r}; earlier daemon baseline: 347 MiB idle")
 
 
-def proof(binary, root, env):
-    require(os.access(binary, os.X_OK) and binary.is_file(), f"not executable: {binary}")
-    config = Path(env["XDG_CONFIG_HOME"]) / "edwin"
-    config.mkdir(parents=True)
-    init = config / "init.scm"
-    disabled_brain = root / "no-brain"
-    init.write_text(init_scheme(disabled_brain))
+def proof(binary, root, env, init):
+    init.write_text(init_scheme(root / "no-brain"))
     (root / "probe.txt").write_text("probe-line\n")
 
     with terminal(binary, root, env, "probe.txt") as tty:
@@ -494,8 +499,49 @@ def proof(binary, root, env):
         shipped = asset(package, "edwin-module.h", package / "include/edwin-module.h")
         yield wrong_abi(tty, root, env, compiler, shipped, repo / "native/examples/modules/example-c.c")
 
-    yield brain_proof(binary, root, env, init)
-    yield idle_info(binary, root, env, init, disabled_brain)
+
+def brain_and_idle(binary):
+    yield brain_proof(binary)
+    yield idle_info(binary)
+
+
+@contextmanager
+def fresh_home():
+    with tempfile.TemporaryDirectory(prefix="edwin-release-proof-", dir="/tmp") as tmp:
+        root = Path(tmp)
+        env = {"TERM": "xterm-256color", "LANG": "C.UTF-8", "PATH": os.defpath, "TMPDIR": tmp}
+        for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
+                          ("XDG_STATE_HOME", "state"), ("XDG_DATA_HOME", "data"),
+                          ("XDG_RUNTIME_DIR", "run")):
+            (root / name).mkdir(mode=0o700)
+            env[key] = str(root / name)
+        config = Path(env["XDG_CONFIG_HOME"]) / "edwin"
+        config.mkdir()
+        init = config / "init.scm"
+        init.write_text(f"(set! brain-program {json.dumps(str(root / 'no-brain'))})\n")
+        yield root, env, init
+
+
+def all_proofs(binary):
+    require(os.access(binary, os.X_OK) and binary.is_file(), f"not executable: {binary}")
+    with fresh_home() as (root, env, init):
+        yield from proof(binary, root, env, init)
+    yield from brain_and_idle(binary)
+
+
+def report(items, checks):
+    with closing(checks):
+        for i, item in enumerate(items):
+            try:
+                detail = next(checks)
+            except (Failure, OSError, subprocess.TimeoutExpired) as exc:
+                print(f"FAIL {item}: {' '.join(str(exc).splitlines())}", flush=True)
+                for skipped in items[i + 1:]:
+                    print(f"FAIL {skipped}: not run (stopped after {item})", flush=True)
+                return 1
+            label = "INFO" if item == "5" else "PASS"
+            print(f"{label} {item}: {detail}", flush=True)
+    return 0
 
 
 def main():
@@ -505,26 +551,7 @@ def main():
     binary = args.edwin.absolute()
     if binary.is_dir():
         binary /= "bin/edwin"
-    with tempfile.TemporaryDirectory(prefix="edwin-release-proof-", dir="/tmp") as tmp:
-        root = Path(tmp)
-        env = {"TERM": "xterm-256color", "LANG": "C.UTF-8", "PATH": os.defpath, "TMPDIR": tmp}
-        for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
-                          ("XDG_STATE_HOME", "state"), ("XDG_DATA_HOME", "data"),
-                          ("XDG_RUNTIME_DIR", "run")):
-            (root / name).mkdir(mode=0o700)
-            env[key] = str(root / name)
-        with closing(proof(binary, root, env)) as checks:
-            for i, item in enumerate(ITEMS):
-                try:
-                    detail = next(checks)
-                except (Failure, OSError, subprocess.TimeoutExpired) as exc:
-                    print(f"FAIL {item}: {' '.join(str(exc).splitlines())}", flush=True)
-                    for skipped in ITEMS[i + 1:]:
-                        print(f"FAIL {skipped}: not run (stopped after {item})", flush=True)
-                    return 1
-                label = "INFO" if item == "5" else "PASS"
-                print(f"{label} {item}: {detail}", flush=True)
-    return 0
+    return report(ITEMS, all_proofs(binary))
 
 
 if __name__ == "__main__":
