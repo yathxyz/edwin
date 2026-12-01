@@ -1288,10 +1288,11 @@ Ed.saveLocalFile = (b, ensureFinalNewline) => {
   if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) return signal('user-error', 'Not a local file buffer');
   return writeTo(b, b.file, ensureFinalNewline);
 };
-CMD('save-buffer', async () => (cur().file || cur().brainNote || cur().brainBody ? [] : [await (Ed.hooks.readFileName?.('File to save in: ') ||
+CMD('save-buffer', async () => (cur().file || cur().brainNote || cur().brainBody || cur().saveLocalBuffer ? [] : [await (Ed.hooks.readFileName?.('File to save in: ') ||
   Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))]),
   '&optional FILENAME', 'Save the current buffer. A buffer without a save target asks for a file name.', ([n]) => {
     const b = cur();
+    if (b.saveLocalBuffer && n === undefined) { b.saveLocalBuffer(); return false; }
     if (b.brainBody) {
       if (n !== undefined) signal('user-error', 'A Brain body cannot be saved as a file');
       return b.brainBody.save();

@@ -40,8 +40,6 @@ if (!globalThis.EdBootAttach) {
   installAiCommands();
   Ed.boot({ deferUserInit: true });
   for (const f of LATE) N.load(f);
-  // Register the hub UI in a local frame too; it checks backend availability before sending requests.
-  Ed.installAgentSessions(true);
   /* Attached frames boot separately, and must not expose a local file write to edwind's Scheme. */
   const files = host.files!;
   let bundle: string | undefined, loadedStrudel = false;

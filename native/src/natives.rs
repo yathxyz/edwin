@@ -1539,6 +1539,18 @@ fn write_file<'s>(
         throw(scope, &sys_msg(&e));
     }
 }
+fn write_private_state(
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    let text = arg_str(scope, &args, 1);
+    if sys::write_private_state(Path::new(&path), text.as_bytes()).is_err() {
+        throw(scope, "Cannot commit private state");
+    }
+}
+
 fn append_file(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -2936,6 +2948,7 @@ macro_rules! natives {
             "args" args, "print" print,
             "eprint" eprint, "env" env, "cwd" cwd, "now" now,
             "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat,
+            "writePrivateState" write_private_state,
             "fileStamp" file_stamp, "sameFile" same_file, "realpath" realpath, "readDir" read_dir,
             "aiFileIdentity" ai_file_identity, "aiSha256" ai_sha256,
             #[cfg(target_os = "linux")] "procPinsAvailable" proc_pins_available,

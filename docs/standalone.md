@@ -83,6 +83,43 @@ Finished session text is saved in `pi/` under the configured state directory
 or `$XDG_STATE_HOME/edwin`. `ai-chat-import-pi` reads that local saved text;
 it does not import tool traffic or grant typed provenance.
 
+### Agent hub sessions
+
+Standalone `edwin` and `edwin -g` connect directly to Workbench with the same
+`agentHub` settings as edwind: `url`, an absolute `tokenFile`, and optional
+`steer: true`. Use `edit.json` in Edwin's config directory or the existing
+`EDWIND_CONFIG` / `EDWIND_CONFIG_EXTRA` override. Use HTTPS beyond loopback
+unless `allowCleartext: true` explicitly permits HTTP inside an encrypted
+private network. The client does not follow redirects with the credential.
+
+`M-x agent-sessions` lists sessions; `RET` opens a transcript that follows the
+hub's updates. With steering enabled, `agent-session-answer` handles pending
+requests, `agent-session-cancel` stops a turn, and `agent-session-remove` ends
+and forgets a session after confirmation. Use `agent-prompt-compose` or
+`agent-session-quick-prompt` to send. Reported sessions are read-only.
+
+Pending deliveries live in a private, single-writer directory per hub URL under
+`stateDir` (default `$XDG_STATE_HOME/edwin`, or `~/.local/state/edwin`). Edwin
+records the submission ID, session incarnation, and exact content before
+sending. If the reply is lost, reopen the draft with `agent-prompt-open` and
+run `agent-prompt-send` again, including after a crash. Edwin checks the hub's
+receipt first. It sends nothing if already accepted, and otherwise resubmits
+the original content with the same ID only after an authoritative negative
+receipt. A missing or unreadable receipt response does not trigger a resend.
+
+Safe prompt delivery requires the hub to advertise
+`promptDelivery: "idempotency-key-v1"` from `GET /v1/info`. It must accept
+`submissionId` on `POST /v1/sessions/:sid/prompt`, atomically deduplicate
+delivery by `(sid, epoch, submissionId)`, and report a durable
+`{ "accepted": boolean }` from
+`GET /v1/sessions/:sid/epochs/:epoch/prompt_receipts/:submissionId`. A hub
+must not report an expired or unknown receipt history as a negative. Older
+hubs still support listing, transcripts, and steering; standalone refuses to
+send prompts without this capability. Attached frames retain edwind's
+conservative “possibly sent; do not retry” behavior on older hubs.
+
+### Command catalog
+
 The native PTY command-catalog test checks that standalone exposes core editor,
 notes, history, image, model, and agent commands. It compares actual attached
 frames, both unconfigured and with a steered loopback fake hub, and allows only
@@ -115,7 +152,6 @@ and an empty or unavailable notes directory does not trigger deletions.
 
 | Surface | What standalone is missing, and what moving it would take |
 | --- | --- |
-| Agent hub (`agentHub`), `agent-sessions`, `agent-session-*`, and `agent-prompt-*` | The standalone catalog has the UI but no direct mesh HTTP client. A complete local owner also needs a private, single-writer draft store that commits delivery intent before sending and prevents duplicate sends after an ambiguous reply. The list, transcript, steering, and draft operations have not moved. `ai-agent` runs a scoped tool turn, not a mesh session. |
 | Shared-state Scheme scheduling and introspection | Worker futures, local timers, the debugger and inspector work locally. `make-thread`/join/kill and the thread roster, shared-state mutexes/mailboxes/timeouts/idle timers, debugger-session selection, the primitive registry and heap statistics still need the same scheduler and instrumentation in the local owner. |
 
 ## What attaching adds

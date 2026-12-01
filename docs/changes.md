@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Standalone [agent hub sessions](standalone.md#agent-hub-sessions) list and follow
+  transcripts, answer permissions, and stop sessions without edwind. Prompt
+  delivery uses a restart-safe outbox and requires hub idempotency receipts.
 - Desktop windows no longer replay held keys when gaining focus. A press queued
   behind the focus event is applied once, in order.
 - `SPC p f` streams cancellable project files on desktop, in the browser, and on

@@ -311,12 +311,23 @@ pub fn append_file(p: &Path, text: &[u8], single_link: bool) -> std::io::Result<
 
 /// Stage an ordinary write in the same directory. Links keep their inode and take already encoded bytes.
 pub fn write_file(path: &Path, text: &[u8]) -> std::io::Result<()> {
+    write_file_inner(path, text, false)
+}
+
+pub fn write_private_state(path: &Path, text: &[u8]) -> std::io::Result<()> {
+    write_file_inner(path, text, true)
+}
+
+fn write_file_inner(path: &Path, text: &[u8], private: bool) -> std::io::Result<()> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => Some(m),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
     let in_place = meta.as_ref().is_some_and(|m| m.file_type().is_symlink() || m.nlink() > 1);
+    if private && in_place {
+        return Err(std::io::Error::other("private state must be an unaliased file"));
+    }
     let write_in_place = || -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
@@ -344,7 +355,7 @@ pub fn write_file(path: &Path, text: &[u8]) -> std::io::Result<()> {
     temp_name.push(path.file_name().unwrap_or_default());
     temp_name.push(format!(".edwin-{}~", std::process::id()));
     let tmp = dir.join(temp_name);
-    let mode = meta.as_ref().map(|m| m.permissions().mode() & 0o7777);
+    let mode = if private { Some(0o600) } else { meta.as_ref().map(|m| m.permissions().mode() & 0o7777) };
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true)
         .create_new(true)
@@ -361,6 +372,9 @@ pub fn write_file(path: &Path, text: &[u8]) -> std::io::Result<()> {
     if done.is_err() {
         let _ = std::fs::remove_file(&tmp);
         return done;
+    }
+    if private {
+        return std::fs::File::open(dir)?.sync_all();
     }
     if let Ok(d) = std::fs::File::open(dir) {
         let _ = d.sync_all();

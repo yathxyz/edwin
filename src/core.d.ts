@@ -843,6 +843,7 @@ interface EdBuffer extends SchemeForeign {
   readOnly: boolean;
   pendingUndo: EdSnap | null;
   scroll: number;
+  saveLocalBuffer?: () => void;
   /* Evil */
   visual: 'char' | 'line' | 'block' | null;
   evilState: EdEvilState | undefined;
@@ -1471,6 +1472,11 @@ interface EdHooks {
   /* If the standard Brain CLI identity is configured, pin it for one paginated task read. */
   brainTaskPages?: (program: SchemeValue[]) => ((limit: number, offset: number) => Promise<unknown>) | undefined;
   localBoard?: (command: string, args: unknown[]) => Promise<EdServerReply> | undefined;
+  localAgentSessions?: {
+    call(cmd: string, args: unknown[]): Promise<unknown>;
+    open(id: string): EdBuffer | Promise<EdBuffer>;
+    origin(url: string): string | null;
+  };
   localAi?: {
     call(cmd: string, args: unknown[], buffer?: EdBuffer): Promise<{ value?: unknown; error?: { report: string } }>;
     buffer(id: string): EdBuffer | null;
@@ -3003,6 +3009,7 @@ interface EdNatives extends EdNativeFileDecoder {
   tryStateLock(path: string, create: boolean): number | null;
   releaseStateLock(token: number): void;
   writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;
+  writePrivateState(path: string, text: string): void;
   /* With SINGLELINK, append only to an unaliased regular file without following a final link. */
   appendFile(path: string, text: string, singleLink?: boolean): void;
   /* mtime in milliseconds */
@@ -3152,6 +3159,8 @@ interface EdNativeHostModule {
   label(p: string): string;
   env(k: string): string | null;
   join(a: string, b: string): string;
+  protectAgentCredential(path: string): void;
+  isAgentCredential(path: string): boolean;
   dirname(p: string): string;
   readonly HOME: string;
   readonly CONFIG_DIR: string;

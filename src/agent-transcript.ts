@@ -97,7 +97,7 @@ function navigate(b: EdBuffer, direction: number, pos = b.pt) {
 }
 CMD('agent-session-next-prompt', '', '&optional BUFFER POSITION', 'Go to the next structural prompt from POSITION in BUFFER (] ]).', ([id, pos]: SchemeValue[]) => { const b = target(id); return navigate(b, 1, position(b, pos)); });
 CMD('agent-session-previous-prompt', '', '&optional BUFFER POSITION', 'Go to the previous structural prompt from POSITION in BUFFER ([ [).', ([id, pos]: SchemeValue[]) => { const b = target(id); return navigate(b, -1, position(b, pos)); });
-CMD('agent-session-visit-location', '', '', 'Visit a tool’s structural file location through edwind’s filesystem authority (RET). Remote-agent paths are not local files.', async () => {
+CMD('agent-session-visit-location', '', '', 'Visit a tool’s structural file location (RET). Remote-agent paths are not local files.', async () => {
   const b = E.current, m = needMeta(b), s = spanAt(b);
   const locations = s?.kind === 'tool' && Array.isArray(s.locations) ? s.locations.filter(l => object(l) && typeof l.path === 'string') : [];
   if (!locations.length) return signal('user-error', 'No tool file location here');
@@ -109,7 +109,7 @@ CMD('agent-session-visit-location', '', '', 'Visit a tool’s structural file lo
   }
   const value = await Ed.agentSessions.rpc('agent-session-location', [{ sid: m.sid, epoch: m.epoch, seq: s!.seq, location }]);
   const id = typeof value === 'string' ? value : object(value) && typeof value.id === 'string' ? value.id : null;
-  if (!id) return signal('user-error', 'edwind returned no file for this tool location');
+  if (!id) return signal('user-error', 'No file returned for this tool location');
   const target = await Ed.agentSessions.show(id);
   const n = typeof location.line === 'number' ? Math.max(1, Math.trunc(location.line)) : 1;
   target.pt = Ed.lineStartB(target, n);
@@ -133,7 +133,7 @@ CMD('agent-session-recall', '', '', 'Recall the immutable journal prompt at or b
   const b = E.current, m = needMeta(b), s = m.spans.findLast(s => s.kind === 'prompt' && s.start <= b.pt);
   if (!s || !s.hasBlocks) return signal('user-error', 'No earlier prompt to recall');
   const id = await Ed.agentSessions.rpc('agent-session-recall', [m.sid, s.seq, m.epoch]);
-  if (typeof id !== 'string') return signal('user-error', 'edwind returned no recalled prompt draft');
+  if (typeof id !== 'string') return signal('user-error', 'No recalled prompt draft returned');
   await Ed.agentSessions.show(id); return false;
 });
 

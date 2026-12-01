@@ -61,19 +61,31 @@ function readDirs() {
   TEMP = tmp ? [truename(tmp)] : [];
 }
 readDirs();
+let agentCredential: string | undefined;
+function isAgentCredential(path: string) {
+  if (!agentCredential) return false;
+  const file = resolve(path);
+  return (windows ? file.toLowerCase() === agentCredential.toLowerCase() : file === agentCredential)
+    || N.sameFile(file, agentCredential);
+}
+function checkedPath(path: string) {
+  if (isAgentCredential(path)) throw new Error('Private file: access refused');
+  return path;
+}
 
 /* Buffer-local file format is set by the editor; other callers read and write plain text. */
 function readDisk(name: string, coding?: EdFileCoding, known?: EdReadCoding) {
+  const path = checkedPath(resolve(name));
   if (!coding && !known) {
-    const bytes = N.readFileBytes(resolve(name));
+    const bytes = N.readFileBytes(path);
     return bytes === null ? null : EdFileCodec.decode(bytes);
   }
-  const snapshot = N.readFileBytes(resolve(name), true);
+  const snapshot = N.readFileBytes(path, true);
   if (snapshot === null) return null;
   const [bytes, revision] = snapshot;
   return { ...EdFileCodec.decode(bytes, coding ?? (known?.revision === revision ? known.coding : undefined)), revision };
 }
-const readRegularBytes = (name: string, maxBytes: number) => N.readRegularFileBytes(resolve(name), maxBytes);
+const readRegularBytes = (name: string, maxBytes: number) => N.readRegularFileBytes(checkedPath(resolve(name)), maxBytes);
 function readRegularDisk(name: string, maxBytes: number) {
   const bytes = readRegularBytes(name, maxBytes);
   return bytes === null ? null : { ...EdFileCodec.decode(bytes), bytes: bytes.length };
@@ -100,7 +112,7 @@ function installFileVisitWorker() {
   visitWorkerInstalled = true;
 }
 async function readForVisit(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | null> {
-  const path = resolve(name);
+  const path = checkedPath(resolve(name));
   const snapshot = await fileIo<{ bytes: Uint8Array; revision: string; diskStamp?: string } | null>((done, fail) => N.visitFile(path, (bytes, revision, error, diskStamp) => {
     if (error !== null) return fail(new Error(error));
     done(bytes === null ? null : { bytes, revision: revision!, diskStamp });
@@ -123,7 +135,7 @@ async function readForVisit(name: string, register: EdRegisterCancel, coding?: E
   return { rope, format, revision, diskStamp };
 }
 function write(name: string, text: string, format?: EdFileFormat) {
-  N.writeFile(resolve(name), format ? EdFileCodec.encode(text, format) : text);
+  N.writeFile(checkedPath(resolve(name)), format ? EdFileCodec.encode(text, format) : text);
   listCache = null;
 }
 const relativeLabel = (path: string) => path === '~' || path.startsWith('~/') ? './' + path : path;
@@ -170,7 +182,8 @@ const files: EdHostFiles = {
   sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),
   readForVisit,
   async preview(name, register) {
-    const bytes = await fileIo<Uint8Array | null>(done => N.previewFile(resolve(name), done), register);
+    const path = checkedPath(resolve(name));
+    const bytes = await fileIo<Uint8Array | null>(done => N.previewFile(path, done), register);
     if (!bytes) return null;
     const capped = bytes.length > 65536;
     return EdFileCodec.preview(capped ? bytes.subarray(0, 65536) : bytes, capped);
@@ -545,6 +558,7 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
 }
 
 globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname,
+  protectAgentCredential: path => { agentCredential = resolve(path); }, isAgentCredential,
   runSsh: (dest, port, command, input, generation, output, register, keepInput, rawStdout, stagedWrite, streamStdout) =>
     runProgram(dest, stagedWrite ? [port, command, 'ssh-write'] : keepInput ? [port, command, 'keep-stdin'] : [port, command],
       input, 120_000, output, register, generation, rawStdout, stagedWrite, streamStdout),
