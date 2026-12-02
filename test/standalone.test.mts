@@ -16,7 +16,7 @@ test('the standalone page opens the start screen, with an editable *scratch* one
     return JSON.stringify([start, keys, doc.querySelector('#windows .ln').textContent]);
   `);
   const [start, keys, firstLine] = JSON.parse(result);
-  assert.match(start, /Edwin 0\.1\.8/);
+  assert.match(start, /Edwin \d+\.\d+\.\d+/);
   assert.match(start, /Brain agenda unavailable\./);
   assert.match(keys, /Command palette — SPC SPC/);
   assert.match(firstLine, /XYZ;; Edwin/);
@@ -44,7 +44,6 @@ test('the standalone start screen uses Emacs keys and opens the file picker with
   assert.match(start, /Find file — C-x C-f/);
   assert.match(start, /Project search — C-x p g/);
   assert.match(start, /Command palette — C-\]/);
-  assert.match(start, /What's new\n  Language servers/);
   assert.doesNotMatch(start, /SPC SPC/);
   assert.match(prompt, /Find file/);
 });

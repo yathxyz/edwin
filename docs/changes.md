@@ -1,6 +1,11 @@
 # Edwin release highlights
 
-## Unreleased
+## 0.6.0
+
+- Scheme views can style text, attach data to ranges and fold lines using the editor’s existing display.
+- Scheme commands can stream process output and act on completion without waiting in the command loop.
+- Inspect Scheme command bodies with `procedure-source` and redefine them on attached frames.
+- Press `C-g` to interrupt a running Scheme command. Its `dynamic-wind` cleanup still runs.
 
 - Brain agendas, task edits, and the dashboard show Brain 0.15's UTC task
   references (`task:20261201-151207`) and still work with legacy numeric references.

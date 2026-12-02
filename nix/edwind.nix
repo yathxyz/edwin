@@ -24,7 +24,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "edwind";
-  version = "0.5.5";
+  version = "0.6.0";
   inherit src;
   # edwind's identity for welcome.build (R15.14): the hash part of the store path of what bin/edwind runs.
   passthru.build = builtins.substring 11 32 (toString src);
