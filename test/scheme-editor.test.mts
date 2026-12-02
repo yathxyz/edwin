@@ -270,8 +270,12 @@ test('an active mode dispatches redefined global key and hook procedures', async
       (add-hook! 'live-mode-hook live-hook)
       (define-key live-mode-map "C-c 7" live-key)`);
   await ed.keys('C-c 7');
+  ev(`(set-car! (car (cddr (procedure-source live-key))) 'error)`);
+  assert.equal(ev(`(equal? (procedure-source live-key) '(lambda () (run-hooks 'live-mode-hook) (insert "old")))`), true);
+  assert.equal(ev(`(procedure-source command?)`), false, 'host primitives have no lambda source');
   ev(`(define (live-hook) (set! live-edits (cons 'new-hook live-edits)))
       (define-command (live-key) (run-hooks 'live-mode-hook) (goto-char (point-max)) (insert " new"))`);
+  assert.equal(ev(`(equal? (procedure-source live-key) '(lambda () (run-hooks 'live-mode-hook) (goto-char (point-max)) (insert " new")))`), true);
   await ed.keys('C-c 7');
   assert.equal(ed.text(), 'old new');
   assert.equal(ev('(equal? live-edits (quote (new-hook old-hook)))'), true);

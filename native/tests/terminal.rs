@@ -3748,6 +3748,54 @@ fn eval_prints_values_and_stops_at_an_error() {
     up.finish();
 }
 
+/// An attached terminal dispatches its existing binding against the live image, without reconnecting.
+#[test]
+fn cli_redefines_a_command_in_attached_terminals() {
+    if !have_node() {
+        return;
+    }
+    let up = EdwindUp::start();
+    let d = workdir("live-image");
+    let c = client(&d);
+    let eval = |forms: &[&str]| {
+        let out = std::process::Command::new(&c)
+            .args(["--socket", &up.socket, "-e"])
+            .args(forms)
+            .current_dir(&d)
+            .env("HOME", &d)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    eval(&[
+        r#"(define-command (pty-image-key) (message "first-body"))"#,
+        r#"(define-key global-map "C-c 7" pty-image-key)"#,
+    ]);
+    let frame = || {
+        let mut t = Pty::spawn_program(&d, &c, &["--socket", &up.socket], &[]);
+        t.ready().keys_until("\x037", b"first-body");
+        t
+    };
+    let mut frames = [frame(), frame()];
+    assert_eq!(
+        eval(&[
+            r#"(map car (filter (lambda (row) (eq? (cadr row) 'command)) (apropos-internal "^pty-image-key$")))"#,
+            "(where-is-internal 'pty-image-key)",
+            "(procedure-source pty-image-key)",
+            r#"(define-command (pty-image-key) (message "second-body"))"#,
+        ]),
+        "(pty-image-key)\n(\"C-c 7\")\n(lambda () (message \"first-body\"))\npty-image-key\n"
+    );
+    for t in &mut frames {
+        t.wait_for(0, b"Image changed by cli@edwinclient");
+        t.keys_until("\x037", b"second-body");
+        t.keys(":q!\r");
+        assert_eq!(t.exit(), 0);
+    }
+    up.finish();
+}
+
 /// Attaching to edwind needs Node and edwind's test harness (test/edit-client.mts); skipped without node.
 #[test]
 fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {

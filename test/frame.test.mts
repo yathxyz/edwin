@@ -887,6 +887,35 @@ test('R4.15-R4.18 the image replicates: definitions arrive, on-server forms are 
   c.close();
 });
 
+test('a CLI image redefinition changes the same key in already attached frames', async t => {
+  const peer = await attachScheme(t);
+  const cli = await client({ kind: 'cli' });
+  t.after(() => cli.close());
+  const form = async (text: string) => {
+    const r = await cli.form(text);
+    assert.equal(r.error, undefined, JSON.stringify(r));
+    return r.value;
+  };
+  const dispatchBoth = async (expected: string) => {
+    const gen = (await cli.call('status')).value.imageGen;
+    await until(() => sync.gen >= gen && peer.replica.gen >= gen, `both frames at image generation ${gen}`);
+    await keys('C-c 7');
+    await peer.feed('C-c', '7');
+    assert.equal(L.get('image-key-result'), expected);
+    assert.equal(peer.l.get('image-key-result'), expected);
+    assert.equal(await form('image-key-result'), '#f', 'both commands ran locally, not in the daemon');
+  };
+  await form('(defvar image-key-result #f)');
+  await form('(define-command (image-key-probe) (set! image-key-result "first"))');
+  await form('(define-key global-map "C-c 7" image-key-probe)');
+  assert.equal(await form(`(map (lambda (row) (list (car row) (cadr row) (where-is-internal (car row))))
+                               (apropos-internal "^image-key-probe$"))`), '((image-key-probe command ("C-c 7")))');
+  assert.equal(await form('(procedure-source image-key-probe)'), '(lambda () (set! image-key-result "first"))');
+  await dispatchBoth('first');
+  await form('(define-command (image-key-probe) (set! image-key-result "second"))');
+  await dispatchBoth('second');
+});
+
 test('R4.27, R4.28 a :where server command runs on edwind; its edits come back as this frame\'s own and undo', async () => {
   const id = note('s.md', 'abc\n');
   const b = await sync.open(id); show(b);

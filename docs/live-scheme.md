@@ -58,6 +58,30 @@ Re-enter the mode to apply new buffer-local setup.
 Update existing maps with `define-key`; if you replace a map object, re-evaluate definitions
 that inherited the previous object.
 
+From a shell, `edwinclient -e` inspects the daemon image, not the private state of a particular
+frame. This example installs a demo command, lists its bindings, inspects it, then replaces it:
+
+```sh
+edwinclient -e '(define-command (demo-greet) (message "Hello"))' \
+               '(define-key global-map "C-c 7" demo-greet)'
+edwinclient -e '(map (lambda (row) (list (car row) (where-is-internal (car row))))
+                     (filter (lambda (row) (eq? (cadr row) (quote command)))
+                             (apropos-internal "^demo-")))'
+edwinclient -e '(procedure-source demo-greet)'
+edwinclient -e '(define-command (demo-greet) (message "Hello again"))'
+```
+
+`apropos-internal` takes a regexp; `""` matches all names. `where-is-internal` reports the
+bindings in the daemon's selected buffer; `lookup-key` queries a particular keymap.
+`procedure-source` takes a procedure and returns its retained lambda as data, or `#f` when
+there is no Scheme source. It does not reconstruct comments, a docstring, the interactive
+spec or captured values. Use `procedure-documentation` for the docstring and
+`find-definition-location` for a recorded file and line.
+
+Edwind journals successful top-level `define-command` and `define-key` forms and sends them
+in order to attached frames. The next local key dispatch uses the new definition; later
+frames replay it on attach. A `begin` mixing definitions with ordinary calls is not journaled.
+
 Redefinition does not rewrite an active stack frame, a captured lexical binding, a saved procedure
 object, a procedure copied into another binding, or a macro expansion in code already compiled.
 Re-evaluate callers after modifying a macro, and re-register anonymous callbacks when replacing

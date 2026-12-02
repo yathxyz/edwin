@@ -3281,6 +3281,10 @@ D('require', 'feature [filename]', 'Load FEATURE unless provided. Search load-pa
 });
 D('procedure-name', 'f', 'Name of the procedure, or #f.', ([f]) => (proc(f, 'procedure-name') as SchemeProcedure).procName || false);
 D('procedure-documentation', 'f', 'Docstring of the procedure, or #f.', ([f]) => (proc(f, 'procedure-documentation') as SchemeProcedure).doc || false);
+D('procedure-source', 'f', 'Return the retained lambda form of F as Scheme data, or #f if unavailable. Docstrings and interactive declarations are not part of this form.', ([f]) => {
+  const src = (proc(f, 'procedure-source') as SchemeProcedure).src;
+  return src === undefined ? false : strip(src);
+});
 D('procedure-arity', 'f', 'Required argument count.', ([f]) => (proc(f) as SchemeProcedure).arity === undefined ? false : (f as SchemeProcedure).arity!);
 D('procedure-property', 'f key [default]', 'Property KEY of procedure F.', ([f, k, d]) => { const p = (proc(f, 'procedure-property') as SchemeProcedure).props; const v = p && p.get(k as Sym); return v === undefined ? opt(d, false) : v; });
 D('set-procedure-property!', 'f key value', 'Set property KEY of procedure F.', ([f, k, v]) => { proc(f, 'set-procedure-property!'); if (!(f as SchemeProcedure).props) (f as SchemeProcedure).props = new Map(); (f as SchemeProcedure).props!.set(k as Sym, v); return UNSPEC; });
