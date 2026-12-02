@@ -303,6 +303,8 @@ interface SchemeProcedure {
   /* generator mode: the closure's generator body and generator primitive */
   gbody?: unknown;
   gen?: (args: SchemeValue[]) => Generator<unknown, SchemeValue, unknown>;
+  /* The generator passes control into more Scheme, rather than opting a caller into blocking I/O. */
+  slicesCalls?: boolean;
   /* direct-mode compiled node */
   d?: unknown;
   /* a promise (delay, make-promise) */
@@ -350,6 +352,7 @@ interface SchemeThreadState {
   name: string | null;
   data: unknown;
   canSuspend: boolean;
+  liveEvaluation?: boolean;
   deadlineAt?: number;
 }
 /* Generator mode: a value a generator yields to wait for PROMISE. */
@@ -544,6 +547,8 @@ interface SchemeApi {
   withRestartsG(specs: (SchemeRestart | SchemeRestartSpec)[], run: () => SchemeGen): SchemeGen;
   unwoundG(e: unknown, s: number): SchemeGen<never>;
   driveSync<T>(it: Generator<unknown, T, unknown>): T;
+  /* A synchronous host callback cannot suspend even on a cooperative outer thread. */
+  canSuspendHere(): boolean;
   ThreadState: SchemeClass<SchemeThreadState>;
   /* the state that was running */
   switchTo(ts: SchemeThreadState): SchemeThreadState;
@@ -735,6 +740,9 @@ interface EdTempMarker {
   dead?: boolean;
 }
 
+/* Sorted, disjoint half-open UTF-16 ranges for one property. Scheme values stay in their owner. */
+interface EdTextSpan { s: number; e: number; value: SchemeValue }
+
 /* Zero-based UTF-16 offsets of the heading newline and the last hidden newline. */
 interface EdFoldRange {
   s: number;
@@ -837,6 +845,9 @@ interface EdBuffer extends SchemeForeign {
   jumpIdx: number;
   /* buffer-local variables */
   locals: Map<string, SchemeValue> | null;
+  textProperties?: Map<string, EdTextSpan[]>;
+  serverFaces?: EdTextSpan[];
+  textFaceTick?: number;
   mode: string;
   file: string | null;
   modified: boolean;
@@ -902,8 +913,8 @@ interface EdBuffer extends SchemeForeign {
      was allowed for, a version auto-revert could not read or merge, and whether a look found the file gone
      since; absent when the file is not looked at (editor-prims.ts) */
   disk?: { stamp: string | null; ok?: string; seen?: string; conflict?: string; gone?: boolean };
-  /* a directory listing (dired.ts) */
-  dired?: unknown;
+  /* The filesystem authority and directory associated with a directory view. */
+  directory?: EdDirectoryContext;
   /* the visited file's EditorConfig properties, as last read (editorconfig.ts) */
   editorconfig?: Map<string, string>;
   /* *compilation* and *grep*: the command it shows and its directory (compile.ts) */
@@ -920,7 +931,6 @@ interface EdBuffer extends SchemeForeign {
   _tab?: { ver: number; ls: number };
   _olx?: unknown;
   _mlx?: unknown;
-  _dlx?: unknown;
   _vlx?: unknown;
   /* the highlighting of the shown segment (syntax.ts) */
   _sxl?: unknown;
@@ -1352,7 +1362,7 @@ interface EdState {
   goalCol: number | null;
   inhibitRO: boolean;
   pasteText: string;
-  /* run-at-time's timers: the timer's id to its timeout or interval */
+  /* Frame Scheme timers: retain the timeout handle until its callback runs or is cancelled. */
   timers: Map<unknown, number>;
   suppressUndo: boolean;
   noUndo: boolean;
@@ -1450,6 +1460,7 @@ interface EdHooks {
   /* Versioned non-text special-buffer structure, installed after shared metadata. */
   bufferMeta?: ((b: EdBuffer, locals: Record<string, unknown>, ver: number) => void) | null;
   localAnchors?: (b: EdBuffer) => readonly { id: string; pos: number; label?: string }[];
+  textFacesChanged?: (b: EdBuffer) => void;
   /* Only installed by the served agent UI: pending draft acks and touch-scrolled viewports. */
   syncBufferState?: (m: { t: string; buf?: string; msg?: string }) => void;
   keepWindowStart?: (w: EdWindow, selected: boolean) => boolean;
@@ -1463,6 +1474,9 @@ interface EdHooks {
   /* Reject an edit before it changes the rope, e.g. a REPL's protected transcript. */
   checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
   interruptEvaluation?: () => void;
+  /* Only edwind installs this. The work goes through its configured process hub, not host.runProgram. */
+  hubProgram?: (argv: string[], timeoutMs: number, output?: (stream: 'stdout' | 'stderr', text: string) => void) =>
+    { result: Promise<[number | false, string, string]>; cancel(): void };
   /* before a key is dispatched: true when the hook consumed it */
   beforeKey?: ((k: string) => Promise<boolean | void> | boolean | void) | null;
   recordKey?: ((it: EdQueuedKey) => void) | null;
@@ -1510,11 +1524,10 @@ interface EdHooks {
   mouseDown?: ((b: EdBuffer, pos: number, ev?: { button?: number; shiftKey?: boolean; ctrlKey?: boolean; altKey?: boolean; detail?: number }) => void) | null;
   mouseDrag?: ((b: EdBuffer, from: number, p: number) => void) | null;
   miniExit?: ((m: EdMini) => void) | null;
-  /* directories (dired.ts): read a path with the names of its directory as candidates (null: this Edwin has no
-     directories), and open NAME as a directory or through its owning backend (null: fall through to normal visit,
-     false: handled without a buffer). */
+  /* file-tree.ts: read a path with directory completion, or resolve a visit without starting it.
+     The visit target is Dired's arguments, a backend-specific file opener or null for a normal visit. */
   readFileName?: ((prompt: string, base?: string) => Promise<string> | null) | null;
-  findDirectory?: ((name: string, localOnly?: boolean, background?: boolean) => EdBuffer | false | Promise<EdBuffer | false | null> | null) | null;
+  findDirectory?: ((name: string, localOnly?: boolean, background?: boolean) => EdFileTarget | Promise<EdFileTarget>) | null;
   /* The selected Dired directory, when it belongs to a browser store. */
   browserDirectory?: (b: EdBuffer) => string | undefined;
   remoteFiles?: EdRemoteFiles;
@@ -1663,6 +1676,10 @@ interface EdApi {
   restrictBuffer(b: EdBuffer, start?: number, end?: number): void;
   revealFold(b: EdBuffer, pos: number): boolean;
   clampPoint(b: EdBuffer, p: number): number;
+  validTextFace(name: string): boolean;
+  getTextProperty(b: EdBuffer, p: number, name: string): SchemeValue;
+  setTextProperty(b: EdBuffer, s: number, e: number, name: string, value: SchemeValue, remove: boolean): boolean;
+  shiftTextSpans(spans: EdTextSpan[], pos: number, del: number, ins: number): void;
   installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot): void;
   fileNotice(b: EdBuffer): string | null;
   applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;
@@ -1775,6 +1792,11 @@ interface EdApi {
   /* handlers for <code> items of an interactive spec */
   specCodes: Record<string, () => Promise<SchemeValue[]>>;
   callInteractively(cmd: SchemeValue): Promise<SchemeValue>;
+  callWithEditorIO(proc: SchemeValue, args: SchemeValue[]): Promise<SchemeValue>;
+  blockingEditorPrimitive(name: string, args: string, doc: string, run: (args: SchemeValue[]) => Promise<SchemeValue>): SchemeProcedure;
+  /* Yield a foreground CPU slice to host input, then check for C-g immediately before resuming. */
+  yieldCommand(): Promise<void>;
+  takeCommandInterrupt(state: SchemeThreadState): SchemeError | undefined;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
   invalidateSaved(b: EdBuffer): void;
@@ -1837,7 +1859,9 @@ interface EdApi {
   leaves(node: EdWindowNode | null, out?: EdWindow[]): EdWindow[];
   readonly queueLength: number;
   runCallback<T>(fn: () => T): T | undefined;
-  deferCommand(fn: () => Promise<void>): void;
+  deferCommand(fn: () => void | Promise<void>): void;
+  runTimer(fn: () => void): boolean;
+  readonly timerActive: boolean;
 
   /* set by editor-prims.ts */
   boot(opts?: { host?: EdHost; frame?: EdFrame; served?: boolean; deferUserInit?: boolean }): void;
@@ -2082,8 +2106,9 @@ interface EdHostPage {
 /* What a name in a directory is, a final symbolic link not followed: target is a link's as written, and dir is
    set on a link that leads to a directory. mtime is in milliseconds, mode the permission bits. */
 interface EdFileEntry { kind: 'dir' | 'file' | 'link' | 'other'; size: number; mtime: number; mode: number; target?: string; dir?: boolean }
+interface EdDirectoryContext { dir: string; served: boolean }
 interface EdRemoteEntry extends EdFileEntry { name: string }
-interface EdDiredDeletion { deleted: boolean; identity: string }
+interface EdFileDeletion { deleted: boolean; identity: string }
 interface EdRemoteHit { name: string; line: number; col: number; text: string }
 type EdProjectInventory = { truncated?: boolean; skippedNames?: number; skippedDirs?: number };
 type EdProjectScope = { kind: 'local' | 'served' | 'saved' | 'ssh' | 'browser'; root: string | null; discover?: boolean };
@@ -2105,7 +2130,7 @@ interface EdRemoteFiles {
   preview(path: string, register?: (cancel: () => void) => void): Promise<string | null>;
   resolve(path: string): Promise<{ dir: boolean; name: string }>;
   remove(path: string, recursive: boolean): Promise<boolean>;
-  removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdDiredDeletion>;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdFileDeletion>;
   rename(src: string, dst: string): Promise<unknown>;
   copy(src: string, dst: string): Promise<unknown>;
   mkdir(path: string): Promise<unknown>;
@@ -2120,7 +2145,7 @@ interface EdHostTree {
   list(dir: string): { names: string[]; identity: string | null };
   rename(src: string, dst: string): void;
   copy(src: string, dst: string): void;
-  removeAt(dir: string, identity: string, name: string, recursive: boolean): EdDiredDeletion;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean): EdFileDeletion;
   mkdir(path: string): void;
 }
 type EdRegisterCancel = (cancel: () => void) => void;
@@ -2205,7 +2230,7 @@ interface EdHostFiles {
   stamp?(name: string, directory?: boolean): string | null;
   /* the true names of the temporary directories, whose files are never looked at again (sops's decrypted copies) */
   readonly temp?: string[];
-  /* directories, for dired (src/dired.ts); absent where the files are not a tree */
+  /* Directory operations; absent where the files are not a tree. */
   tree?: EdHostTree;
 }
 interface EdHostDirectoryListing {
@@ -2224,7 +2249,7 @@ interface EdHostAsyncFiles {
   entry(path: string): Promise<(EdFileEntry & { revision?: string }) | null>;
   list(dir: string | null): Promise<EdHostDirectoryListing>;
   remove(path: string): Promise<void>;
-  removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdDiredDeletion>;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdFileDeletion>;
   rename(src: string, dst: string): Promise<void>;
   copy(src: string, dst: string): Promise<void>;
   mkdir(path: string): Promise<void>;
@@ -2239,6 +2264,7 @@ interface EdHostJobs {
 interface EdProgramResult {
   status: 'exited' | 'missing' | 'timeout' | 'cancelled' | 'error';
   stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
   stdoutInvalidUtf8?: boolean;
   stderrInvalidUtf8?: boolean;
   stdoutChunks?: string[];
@@ -3031,7 +3057,7 @@ interface EdNatives extends EdNativeFileDecoder {
   rename(src: string, dst: string): void;
   copyTree(src: string, dst: string): void;
   treeList(dir: string): { names: string[]; identity: string | null };
-  treeRemove(dir: string, identity: string, name: string, recursive: boolean): EdDiredDeletion;
+  treeRemove(dir: string, identity: string, name: string, recursive: boolean): EdFileDeletion;
   readStdin(): { text: string; invalidUtf8: boolean };
   programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number): number;
   programPoll(id: number, rawStdout?: boolean): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status']; stdoutBytes: number }) | null;
@@ -3322,3 +3348,5 @@ declare var EdBooted: 'loaded' | 'booted' | undefined;
 declare var EdBootAttach: boolean | undefined;
 declare var EdNativeFiles: string[] | undefined;
 
+type EdDirectoryArgs = [SchemeValue, string, false];
+type EdFileTarget = EdDirectoryArgs | (() => EdBuffer | Promise<EdBuffer | false | null> | false | null) | null;

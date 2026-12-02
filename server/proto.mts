@@ -156,6 +156,7 @@ export interface Meta {
   eol: 'lf' | 'crlf';
   fileFormat: EdFileFormat | null;
   anchors: WireAnchor[];
+  textFaces?: [start: number, end: number, face: string][];
   locals: Record<string, unknown>;
   ver: number;
 }

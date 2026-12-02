@@ -931,7 +931,7 @@ async function openLink(target: string) {
         name = parts.join('/');
       }
     }
-    visited = await L.call('find-file', [name]);
+    visited = await Ed.callWithEditorIO(intern('find-file'), [name]);
   }
   if (anchor && visited instanceof Ed.Buffer) gotoHeading(visited, anchor);
 }
@@ -954,7 +954,7 @@ D('%markdown-open-note-title', 'title', 'Open the note with TITLE or alias from 
   if (L.fnOrNull(intern('%local-notes-path'))) {
     const path = L.call('%local-notes-path', [name]);
     if (typeof path === 'string') {
-      const b = await L.call('find-file', [path]);
+      const b = await Ed.callWithEditorIO(intern('find-file'), [path]);
       if (anchor && b instanceof Ed.Buffer) gotoHeading(b, anchor);
       return false;
     }
@@ -979,7 +979,7 @@ D('%markdown-follow-index-ref', 'address', 'Visit the local indexed note and lin
   const hit = L.fnOrNull(intern('%local-notes-reference')) && L.call('%local-notes-reference', [a, true]);
   if (!Array.isArray(hit) || typeof hit[0] !== 'string' || typeof hit[1] !== 'number')
     return signal('user-error', `((${str(a)})) is not found`);
-  const b = await L.call('find-file', [hit[0]]);
+  const b = await Ed.callWithEditorIO(intern('find-file'), [hit[0]]);
   if (b instanceof Ed.Buffer) { b.pt = lineStartB(b, hit[1]); Ed.revealFold(b, b.pt); }
   return false;
 });

@@ -2908,6 +2908,8 @@ fn program_poll(
         set_text(scope, obj, "status", status);
         let truncated = v8::Boolean::new(scope, update.stdout_truncated).into();
         set(scope, obj, "stdoutTruncated", truncated);
+        let truncated = v8::Boolean::new(scope, update.stderr_truncated).into();
+        set(scope, obj, "stderrTruncated", truncated);
         if update.ssh_commit_sent {
             let sent = v8::Boolean::new(scope, true).into();
             set(scope, obj, "sshCommitSent", sent);

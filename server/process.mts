@@ -18,6 +18,7 @@ import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { sha256 } from './files.mts';
 import { HubError, KILL_TIMEOUT_MS } from './hub.mts';
+import { HubPipe, type PipeStream } from './hub-pipe.mts';
 import { jsonToScheme } from './threads.mts';
 import type { Server, Log, EdBuffer, SchemeValue } from './main.mts';
 import type { Hub, HubMessage, HubRequest, Summary } from './hub.mts';
@@ -31,7 +32,7 @@ import type { ExitInfo, ProcessInit, ProcessStatus, SpawnOptions } from '../src/
 export interface PtyExitMsg { t?: string; sid?: string; code?: number | null; signal?: number | null; reason?: string }
 /* The spawn of pty.open. */
 interface SpawnPty { argv: string[]; shell: string; cwd?: string; env?: Record<string, string> }
-interface HubSpawnOptions extends SpawnOptions { owner?: EdBuffer | null; collect?: boolean }
+interface HubSpawnOptions extends SpawnOptions { owner?: EdBuffer | null; collect?: boolean; pipe?: HubPipe }
 interface Collection {
   text: string;
   bytes: number;
@@ -63,12 +64,14 @@ class HubProcess extends Process {
   stream: number | null = null;
   out = 0;
   readonly collect: Collection | null;
+  readonly pipe?: HubPipe;
   job!: EdJob<number>;
   jobContext: EdJobContext | null = null;
   opening: Promise<HubProcess> | null = null;
   killing: Promise<void> | null = null;
-  constructor(o: ProcessInit & Pick<HubSpawnOptions, 'collect'>) {
+  constructor(o: ProcessInit & Pick<HubSpawnOptions, 'collect' | 'pipe'>) {
     super(o);
+    this.pipe = o.pipe;
     this.collect = o.collect ? { text: '', bytes: 0, done: Promise.withResolvers<void>(), overflowed: false, status: null } : null;
     void this.collect?.done.promise.catch(() => {});
   }
@@ -121,7 +124,9 @@ export class Processes extends ProcessRegistry<HubProcess> {
         this.scheduleList();
         return p;
       }, e => {
-        this.byId.delete(sid); p.status = 'failed'; p.exited = true; p.exit.resolve();
+        // A dropped spawn acknowledgement does not prove that the hub didn't start it.
+        if (!p.pipe || !(e instanceof HubError && (e.code === 'unavailable' || e.code === 'timeout'))) this.byId.delete(sid);
+        p.status = 'failed'; p.exited = true; p.exit.resolve();
         this.discardCallbacks(p);
         p.setBuffer(null);
         this.log.info('process', { event: 'refused', sid, code: e.code || null });
@@ -138,7 +143,7 @@ export class Processes extends ProcessRegistry<HubProcess> {
         ctx.throwIfCancelled();
         ready.resolve(p);
         ctx.progress({ message: 'Running' });
-        const done = collect?.done.promise ?? p.exit.promise;
+        const done = p.pipe?.done.promise ?? collect?.done.promise ?? p.exit.promise;
         if (timeout !== null) {
           const expired = Promise.withResolvers<never>();
           timer = setTimeout(() => expired.reject(new S.SchemeError('timeout', `${o.who}: the command did not finish in ${timeout} s`, [p])), timeout * 1000);
@@ -146,6 +151,7 @@ export class Processes extends ProcessRegistry<HubProcess> {
           await Promise.race([done, expired.promise]);
         } else await done;
         ctx.throwIfCancelled();
+        if (p.pipe) await p.callbacksDone.promise;
         const status = this.exitStatusOf(p);
         if (collect) collect.status = status;
         if (status !== 0 || p.exitReason !== 'exited') {
@@ -155,12 +161,12 @@ export class Processes extends ProcessRegistry<HubProcess> {
       } finally {
         clearTimeout(timer);
         p.jobContext = null;
-        if (collect) {
-          if (collect.status === null) collect.text = '';
+        if (collect || p.pipe) {
+          if (collect?.status === null) collect.text = '';
           try { await this.kill(p); }
           catch (e) {
-            // Retain an overflowing PTY for another kill attempt if the hub reconnects.
-            if (!collect.overflowed) { this.byId.delete(sid); p.deleted = true; }
+            // A disconnected pipe or overflowing PTY still needs forgetting on reconnect.
+            if (!p.pipe && !collect?.overflowed) { this.byId.delete(sid); p.deleted = true; }
           }
         }
       }
@@ -172,7 +178,7 @@ export class Processes extends ProcessRegistry<HubProcess> {
   kill(p: HubProcess): Promise<void> {
     if (p.killing) return p.killing;
     p.killing = (async () => {
-      try { await p.opening; } catch (e) { return; }
+      try { await p.opening; } catch { if (!p.pipe || !this.byId.has(p.sid)) return; }
       if (p.deleted) return;
       try { await this.hub.request({ t: 'pty.kill', sid: p.sid, forget: true }, KILL_TIMEOUT_MS); }
       catch (e) { if (!(e instanceof HubError && e.code === 'not_found')) throw e; }
@@ -192,6 +198,7 @@ export class Processes extends ProcessRegistry<HubProcess> {
   }
   override deliver(p: HubProcess, d: string | undefined): void {
     if (typeof d !== 'string' || !d) return;
+    if (p.pipe) { p.pipe.feed(d); return; }
     const { collect } = p;
     if (collect) {
       if (collect.overflowed || p.exited) return;
@@ -226,7 +233,7 @@ export class Processes extends ProcessRegistry<HubProcess> {
   /* The hub came back: re-attach to every live process, resuming its stream where we left it. */
   onUp(): void {
     for (const p of this.byId.values()) {
-      if (p.job.state === 'cancelled' || p.collect?.overflowed) {
+      if (p.job.state === 'cancelled' || p.collect?.overflowed || p.pipe?.ended) {
         void this.kill(p).catch(e => { this.log.warn('process', { event: 'cancel', sid: p.sid, code: e.code || null }); });
         continue;
       }
@@ -247,6 +254,7 @@ export class Processes extends ProcessRegistry<HubProcess> {
   }
   override finish(p: HubProcess, ex: ExitInfo): void {
     if (p.exited) return;
+    p.pipe?.finish(ex.reason === 'exited' && ex.code === 0);
     super.finish(p, ex);
     p.collect?.done.resolve();
     this.log.info('process', { event: 'exit', sid: p.sid, code: p.exitCode, signal: p.exitSignal, reason: p.exitReason });
@@ -323,6 +331,10 @@ export async function install(server: Server): Promise<void> {
   hub.on('session', s => P.onSession(s));
   hub.on('gone', m => P.onGone(m));
   hub.on('up', () => P.onUp());
+  hub.on('down', () => {
+    // A snapshot on reconnect cannot certify that no pipe frames were lost.
+    for (const p of P.byId.values()) p.pipe?.fail('hub-error', 'Lost the process hub connection');
+  });
   server.statusProviders.push(() => ({ processes: P.byId.size }));
   /* A killed shared buffer leaves its processes without one; output to a buffer Edwin no longer lists is
      discarded (insertAtMark checks), as Emacs discards output to a killed buffer. */
@@ -350,6 +362,27 @@ export async function install(server: Server): Promise<void> {
   const stop = L.D('%stop-dead-process-callbacks', '', 'Stop process callbacks whose owner was killed.', () => { P.stopDeadCallbacks(); return S.UNSPEC; });
   stop.where = 'server';
   L.addHook('buffer-list-update-hook', stop);
+  Ed.hooks.hubProgram = (argv: string[], ms: number, output?: (stream: PipeStream, text: string) => void) => {
+    const who = 'process-run-async';
+    const pipe: HubPipe = new HubPipe((kind, message) => new S.SchemeError(kind, `${who}: ${message}`, []),
+      output && ((stream, text) => P.enqueue(p, 'out', function* () { output(stream, text); })));
+    const shell = hub.defaultShell();
+    // No program arguments in shell syntax, even for Nu. Use the same Node and adapter as the
+    // daemon, not a project-controlled executable from PATH. stdin of the actual target is EOF.
+    const command = shell === 'nu' ? 'exec $env.EDWIN_PIPE_NODE $env.EDWIN_PIPE_ADAPTER'
+      : 'exec "$EDWIN_PIPE_NODE" "$EDWIN_PIPE_ADAPTER"';
+    // A literal-argv run belongs to its future, not the current buffer.
+    const { p } = P.start({ who, name: who, shell, command, cols: 120, rows: 40, pipe,
+      env: { EDWIN_PIPE_NODE: process.execPath, EDWIN_PIPE_ADAPTER: path.join(HERE, 'hub-pipe-runner.mts'),
+        EDWIN_PIPE_REQUEST: JSON.stringify([argv, Date.now() + ms]) } });
+    // Also cover a lost start/exit frame or a hub too busy to schedule its child. The adapter
+    // independently enforces this deadline, including while the connection is unavailable.
+    const timer = setTimeout(() => pipe.fail('timeout', `${who}: process timed out`), ms);
+    timer.unref();
+    const result = Promise.all([pipe.done.promise, p.job.promise]).then(([v]) => v).finally(() => clearTimeout(timer));
+    void p.job.promise.catch(() => pipe.fail('process-error', 'Process job stopped'));
+    return { result, cancel: () => p.job.cancel() };
+  };
   /* (%call-process command . opts) -> (status . output): a PTY run to completion (R4.44). */
   blocking('%call-process', 'command &rest :shell :cwd :env :size :timeout', `Run COMMAND to completion in a hub PTY; (exit-status . output) with ANSI sequences stripped. Signals process-error if raw output exceeds ${COLLECT_MAX_BYTES} bytes.`, function* ([command, ...rest]) {
     const who = 'call-process';

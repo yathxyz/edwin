@@ -73,9 +73,9 @@ const require = createRequire(import.meta.url);
 export const { FILES, createHost, loadEdwin, memoryStorage, coreSource } = require('../src/host-node.cts') as HostNode;
 
 // Load and boot Edwin (once per process: it keeps its state in globals) and give back a driver.
-export async function startEdwin(opts: HostOptions = {}): Promise<HeadlessEdwin> {
+export async function startEdwin(opts: HostOptions & { mode?: 'direct' | 'gen' } = {}): Promise<HeadlessEdwin> {
   const host = createHost(opts);
-  const Ed = loadEdwin(host);
+  const Ed = loadEdwin(host, { mode: opts.mode });
   Ed.boot({ host });
   await Ed.whenIdle();
   const feed = async (keys: string[]) => { for (const k of keys) Ed.feedKey(k); await Ed.whenIdle(); };

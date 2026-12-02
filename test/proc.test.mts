@@ -405,6 +405,15 @@ test('no process in a web frame, nor where the host gives none (edwind\'s Node h
   assert.equal(Ed.proc.available(), true);
 });
 
+test('an attached desktop evaluating process-run-async in-frame never runs the target locally', () => {
+  const host = Ed.host, kind = host.kind;
+  assert.ok(Ed.sync.started);
+  host.kind = 'native';
+  host.runProgram = () => assert.fail('an attached frame cannot substitute its local process host');
+  try { assert.throws(() => L.evalText(`(process-run-async '("true"))`), /evaluate on edwind with M-:/); }
+  finally { delete host.runProgram; host.kind = kind; }
+});
+
 test('R16.15: a replayed image starts no process, at once or after an await; the same call outside it does', async () => {
   /* edwind's init.scm ran in the frame at boot, as the image does: refused. */
   await until(() => seen.some(s => s[0] === 'from-init'), 'the init.scm probe');

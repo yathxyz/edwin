@@ -1,4 +1,4 @@
-// Dired on the desktop program's own files (src/dired.ts's local backend over host.files.tree): the Node host
+// Scheme Dired on the desktop program's own files (host.files.tree): the Node host
 // with a stand-in for host-native.ts's files over a real directory. The natives themselves are tested by
 // native/tests.
 import { test, after } from 'node:test';
@@ -90,7 +90,8 @@ const files = {
 const host = createHost({ storage: memoryStorage(), workers: false });
 host.files = files;
 host.dirs = { home: HOME, cwd: CWD, config: path.join(HOME, '.config/edwin'), state: path.join(HOME, '.local/state/edwin') };
-const Ed: EdwinCore = loadEdwin(host);
+const mode = process.env.EDWIN_DIRED_TEST_MODE === 'gen' ? 'gen' : 'direct';
+const Ed: EdwinCore = loadEdwin(host, { mode });
 Ed.boot({ host });
 await Ed.whenIdle();
 const E = Ed.E, L = (globalThis as unknown as { L: EdwinCore }).L;
@@ -105,6 +106,7 @@ const keys = (s: string) => feed(Ed.kbd(s).split(' '));
 const type = (s: string) => feed([...s].map(ch => (ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch)));
 const messages = (): string => Ed.getBuffer('*Messages*').text;
 const cur = () => E.current;
+const listedDir = () => L.call('buffer-directory', [cur()]);
 const NAME = 38;
 const names = (): string[] => cur().text.split('\n').slice(1, -1).map((l: string) => l.slice(NAME));
 const goTo = (name: string) => { const b = cur(), i = names().indexOf(name); assert.ok(i >= 0, `${name} is listed: ${names()}`); b.pt = Ed.lineStartB(b, i + 2) + NAME; };
@@ -134,7 +136,7 @@ test('find-file answers a file with its buffer at once, and lists a directory', 
   assert.equal(b.file, at('proj/a.txt'), 'a buffer, not a promise: callers set its mode and point');
   const fresh = L.call('find-file', ['~/other/new.txt']);
   assert.equal(fresh.file, at('other/new.txt')); assert.equal(fresh.text, '');
-  await L.call('find-file', ['sub']);
+  assert.equal(L.call('find-file', ['sub']), L.UNSPEC);
   await Ed.whenIdle();
   assert.equal(cur().mode, 'dired-mode'); assert.equal(cur().name, '~/proj/sub/');
   E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current);
@@ -144,6 +146,71 @@ test('find-file answers a file with its buffer at once, and lists a directory', 
   assert.equal(E.minibuf.text, '~/proj/sub/');
   await type('in.txt'); await keys('RET');
   assert.equal(cur().file, at('proj/sub/in.txt'));
+});
+
+for (const [caller, body] of [
+  ['ordinary command', '(test-open-directory)'],
+  ['call-interactively', "(call-interactively 'dired-jump)"],
+  ['frame timer', '(test-open-directory)'],
+  ['find-file-hook', '(test-open-directory)'],
+]) {
+  test(`${mode}: ${caller} defers Dired until the caller returns`, { timeout: 5000 }, async () => {
+    const delivered = Promise.withResolvers<void>();
+    L.D('test-dired-delivered', '', '', () => { delivered.resolve(); return false; });
+    ev(`(define test-dired-return #f)
+        (define test-dired-before #f)
+        (define test-dired-after #f)
+        (define (test-open-directory) (dired ${JSON.stringify(CWD)}))
+        (define-command (test-dired-caller)
+          (unwind-protect
+            (begin
+              (set! test-dired-before (current-buffer))
+              (set! test-dired-return ${body})
+              (set! test-dired-after (current-buffer)))
+            (test-dired-delivered)))
+        (global-set-key "<f16>" 'test-dired-caller)`);
+    try {
+      Ed.setWindowBuffer(L.call('find-file', ['a.txt']));
+      if (caller === 'frame timer') {
+        ev('(run-with-timer 0 #f test-dired-caller)');
+        await delivered.promise;
+      } else if (caller === 'find-file-hook') {
+        put('proj/test-hook.txt');
+        ev("(add-hook! 'find-file-hook test-dired-caller)");
+        L.call('find-file', ['test-hook.txt']);
+      } else Ed.feedKey('<f16>');
+      await Ed.whenIdle();
+      assert.equal(cur().mode, 'dired-mode', E.echo);
+      assert.equal(listedDir(), CWD);
+      assert.equal(ev('test-dired-return'), L.UNSPEC);
+      assert.equal(ev('test-dired-before'), ev('test-dired-after'));
+    } finally {
+      ev("(remove-hook! 'find-file-hook test-dired-caller)");
+      if (caller === 'find-file-hook') fs.rmSync(at('proj/test-hook.txt'));
+    }
+  });
+}
+
+test('find-file reports unreadable directories without returning a Promise', async () => {
+  const directory = at('other/unreadable'), list = files.tree.list;
+  fs.mkdirSync(directory);
+  // Inject EACCES at readdir, not stat, so this also tests correctly as root.
+  files.tree.list = function (p) {
+    if (p === directory) throw new Error('EACCES: cannot list unreadable directory');
+    return list.call(this, p);
+  };
+  try {
+    const form = `(find-file ${JSON.stringify(directory)})`;
+    const result = ev(form);
+    if (result instanceof Promise) await result.catch(() => {}); // Keep the red test isolated.
+    await Ed.whenIdle();
+    assert.equal(result, L.UNSPEC);
+    assert.match(E.echo, /EACCES: cannot list unreadable directory/);
+    ev(`(define-command (test-wait-find-directory)
+          (guard (e (else (error-message e))) ${form} "not caught"))
+        (set-command-cooperative! 'test-wait-find-directory)`);
+    assert.match(await Ed.callInteractively(L.intern('test-wait-find-directory')), /EACCES: cannot list unreadable directory/);
+  } finally { files.tree.list = list; }
 });
 
 test('delete: a file after y, a directory with contents after a typed yes', async () => {
@@ -203,15 +270,15 @@ test('Windows native true names and Dired preserve drive and share roots; Unix b
   Ed.host.files = nativeHost.files; Ed.host.dirs = nativeHost.dirs;
   try {
     E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current);
-    await L.call('dired', ['C:/work/']);
-    await keys('^'); assert.equal(cur().dired.dir, 'C:/');
+    await Ed.callWithEditorIO(L.intern('dired'), ['C:/work/']);
+    await keys('^'); assert.equal(listedDir(), 'C:/');
     await keys('SPC f f'); assert.equal(E.minibuf.text, 'C:/'); assert.deepEqual(Ed.miniCandidates(), ['work/']);
-    await keys('RET'); assert.equal(cur().dired.dir, 'C:/');
-    goTo('work'); await keys('RET'); assert.equal(cur().dired.dir, 'C:/work');
-    await L.call('dired', ['//box/share/room/']);
-    await keys('^'); assert.equal(cur().dired.dir, '//box/share/');
+    await keys('RET'); assert.equal(listedDir(), 'C:/');
+    goTo('work'); await keys('RET'); assert.equal(listedDir(), 'C:/work');
+    await Ed.callWithEditorIO(L.intern('dired'), ['//box/share/room/']);
+    await keys('^'); assert.equal(listedDir(), '//box/share/');
     await keys('SPC f f'); assert.equal(E.minibuf.text, '//box/share/'); assert.deepEqual(Ed.miniCandidates(), ['room/']);
-    await keys('RET'); assert.equal(cur().dired.dir, '//box/share/');
+    await keys('RET'); assert.equal(listedDir(), '//box/share/');
     await keys('^'); assert.match(messages(), /Already at \/\/box\/share\//);
   } finally {
     Ed.host.files = originalFiles; Ed.host.dirs = originalDirs;
@@ -261,24 +328,45 @@ test('a host whose files are not a tree has no directories', async () => {
 });
 
 /* The earlier tests' listings are followed too: gone, the looks count only these. */
-const dropListings = () => { for (const x of [...E.buffers]) if (x.dired) L.call('kill-buffer', [x]); };
+const dropListings = () => { for (const x of [...E.buffers]) if (x.mode === 'dired-mode') L.call('kill-buffer', [x]); };
 
 test('a listing follows its directory: a name made or gone elsewhere shows at the next look, marks and point kept', async () => {
   dropListings();
-  for (const n of ['a', 'b', 'c', 'd']) put(`watched/${n}.txt`);
+  for (const n of ['a', 'b', 'c']) put(`watched/${n}.txt`);
   await dired('watched');
   const b = cur();
-  assert.equal(typeof b.autoRevert, 'function', 'the desktop program\'s own directory is followed');
+  const look = (): number => L.call('auto-revert-buffers', []);
+  await keys('M-x');
+  put('watched/d.txt');
+  assert.equal(look(), 0, 'a look first attempted inside a prompt is skipped');
+  await keys('C-g');
+  assert.deepEqual(names(), ['a.txt', 'b.txt', 'c.txt'], 'closing the prompt did not schedule that skipped look');
+  assert.equal(look(), 1, 'a newly opened listing already follows its directory');
+  await Ed.whenIdle();
+  assert.deepEqual(names(), ['a.txt', 'b.txt', 'c.txt', 'd.txt']);
   goTo('a.txt'); await keys('m');
   goTo('b.txt'); await keys('d');
   goTo('d.txt'); await keys('m');
   goTo('c.txt');
-  const look = (): number => L.call('auto-revert-buffers', []);
   assert.equal(look(), 0, 'nothing changed');
+  const before = b.text;
+  // Input already in the queue takes priority over a refresh requested by this look.
+  Ed.feedKey('M-x');
   put('watched/aa.txt');
-  fs.rmSync(at('watched/d.txt'));
   assert.equal(look(), 1);
   await Ed.whenIdle();
+  await type('find-fi');
+  const prompt = E.mini;
+  assert.ok(prompt);
+  fs.rmSync(at('watched/d.txt'));
+  assert.equal(look(), 0, 'a new look is skipped inside the prompt');
+  await Ed.whenIdle();
+  assert.equal(E.mini, prompt);
+  assert.equal(E.minibuf.text, 'find-fi');
+  assert.equal(b.text, before, 'the pending refresh did not run inside the prompt');
+  await keys('C-g');
+  assert.equal(E.mini, null);
+  assert.equal(cur(), b);
   assert.deepEqual(names(), ['a.txt', 'aa.txt', 'b.txt', 'c.txt']);
   const line = (n: string) => cur().text.split('\n')[names().indexOf(n) + 1];
   assert.equal(line('a.txt')[0], '*'); assert.equal(line('b.txt')[0], 'D'); assert.equal(line('aa.txt')[0], ' ');
@@ -303,21 +391,29 @@ test('listings under the temporary directory or of a --private session are not f
   dropListings();
   fs.mkdirSync(TEMP, { recursive: true });
   await dired('tmpdir');
-  assert.equal(cur().autoRevert, undefined, 'the temporary directory');
+  put('tmpdir/unseen.txt');
+  assert.equal(L.call('auto-revert-buffers', []), 0, 'the temporary directory');
+  await Ed.whenIdle();
+  assert.deepEqual(names(), []);
   L.call('kill-buffer', [cur()]);
   fs.mkdirSync(at('priv'), { recursive: true });
   host.private = true;
-  try { await dired('priv'); assert.equal(cur().autoRevert, undefined, 'a --private session'); }
-  finally { host.private = false; }
+  try { await dired('priv'); } finally { host.private = false; }
+  put('priv/unseen.txt');
+  assert.equal(L.call('auto-revert-buffers', []), 0, 'a listing opened in a --private session is not followed');
+  await Ed.whenIdle();
+  assert.deepEqual(names(), []);
   L.call('kill-buffer', [cur()]);
   await dired('priv');
   const b = cur();
   ev('(global-auto-revert-mode 0)');
   put('priv/new.txt');
   assert.equal(L.call('auto-revert-buffers', []), 0, 'the mode off');
+  await Ed.whenIdle();
+  assert.deepEqual(names(), ['unseen.txt'], 'the new file is not displayed while the mode is off');
   ev('(global-auto-revert-mode 1)');
   assert.equal(L.call('auto-revert-buffers', []), 1); await Ed.whenIdle();
-  assert.ok(names().includes('new.txt'));
+  assert.deepEqual(names(), ['new.txt', 'unseen.txt']);
   L.call('kill-buffer', [b]);
   fs.rmSync(TEMP, { recursive: true }); fs.rmSync(at('priv'), { recursive: true });
 });
@@ -368,9 +464,12 @@ test('a listing of 10000 names follows its directory; one cut at 10000 is not fo
   assert.equal(names().length, 10000);
   fs.writeFileSync(path.join(dir, 'g'), '');
   assert.equal(look(), 1, 'the 10001st name is seen'); await Ed.whenIdle();
-  assert.equal((b.dired as { truncated: boolean }).truncated, true);
+  assert.match(b.text, /the first 10000 names; the directory has more/);
+  const cut = b.text;
   fs.writeFileSync(path.join(dir, 'h'), '');
   assert.equal(look(), 0, 'a cut listing is not followed');
+  await Ed.whenIdle();
+  assert.ok(b.text === cut, 'polling leaves the displayed subset unchanged');
   L.call('kill-buffer', [b]);
   fs.rmSync(dir, { recursive: true });
 });
@@ -382,8 +481,7 @@ test('Dired escapes directory headers and visits the raw file on each displayed 
     ['name\\n.txt', String.raw`name\\n.txt`],
   ] as const;
   for (const [raw] of rows) put(`${dir}/${raw}`, raw);
-  await L.call('dired', [at(dir)]);
-  await Ed.whenIdle();
+  await Ed.callWithEditorIO(L.intern('dired'), [at(dir)]);
   const listing = cur();
   assert.equal(listing.text.split('\n')[0], String.raw`  ~/other/display\npath:`);
   assert.deepEqual(names(), rows.map(([, display]) => display));
@@ -490,7 +588,7 @@ test('write-file to SSH leaves local file tracking behind and turns on the new m
 test('Dired starts on the first name, filters by typing and keeps raw paths for navigation', async () => {
   put('other/filter /alpha.txt', 'first\n');
   put('other/filter /beta.txt ', 'trailing blank\n');
-  const b = await L.call('find-file', [at('other/filter /')]);
+  const b = await Ed.callWithEditorIO(L.intern('find-file'), [at('other/filter /')]);
   assert.equal(b.mode, 'dired-mode');
   assert.equal(b.pt, Ed.lineStartB(b, 2) + NAME);
   assert.deepEqual(names(), ['alpha.txt', 'beta.txt ']);

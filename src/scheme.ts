@@ -132,7 +132,13 @@ interface Restart {
 class Restart { constructor(name: SchemeValue, report: SchemeValue | ((r: Restart) => string), interactive: SchemeValue | ((r: Restart) => SchemeValue[]), fn: SchemeValue | ((...args: SchemeValue[]) => SchemeValue), tag: object, js: boolean) { this.name = (name || false) as Sym | false; this.report = report || false; this.interactive = interactive || false; this.fn = fn; this.tag = tag; this.js = !!js; } }
 /* Unwinding to a guard or a restart: not an Error, so nothing but its target catches it. */
 interface Unwind { tag: object; a: SchemeValue; b: SchemeValue[] }
-class Unwind { constructor(tag: object, a: SchemeValue, b: SchemeValue[]) { this.tag = tag; this.a = a; this.b = b; } }
+class Unwind {
+  declare readonly commandQuit?: true;
+  constructor(tag: object, a: SchemeValue, b: SchemeValue[]) {
+    this.tag = tag; this.a = a; this.b = b;
+    if (TS.handlingCommandQuit) this.commandQuit = true;
+  }
+}
 /* A condition type: conditions are SchemeErrors whose KIND names one. */
 interface ConditionType { name: string; parent: ConditionType | null; reporter: SchemeValue | null }
 class ConditionType {
@@ -232,7 +238,13 @@ class SchemeError extends Error {
 interface Raise extends Omit<SchemeRaise, 'shadow'> { shadow?: SchSnapshot; debugged?: boolean }
 class Raise extends Error { constructor(obj: SchemeValue, continuable: boolean) { super('raised'); this.obj = obj; this.continuable = continuable; } }
 interface Escape extends SchemeEscape {}
-class Escape { constructor(tag: object, vals: SchemeValue[]) { this.tag = tag; this.vals = vals; } }
+class Escape {
+  declare readonly commandQuit?: true;
+  constructor(tag: object, vals: SchemeValue[]) {
+    this.tag = tag; this.vals = vals;
+    if (TS.handlingCommandQuit) this.commandQuit = true;
+  }
+}
 const writeIrritant = (value: SchemeValue) => TS.liveEvaluation ? writePreview(value) : write(value);
 function typeErr(expected: string, got: SchemeValue, who?: string) { return new SchemeError('wrong-type-argument', `${who ? who + ': ' : ''}expected ${expected}, got ${writeIrritant(got)}`, [got]); }
 function err(msg: string, ...irritants: SchemeValue[]) { return new SchemeError('error', msg, irritants); }
@@ -290,6 +302,7 @@ function reportWith(r: SchemeValue, c: SchemeValue) { if (typeof r === 'string')
 function conditionIs(e: unknown, kind: string | Sym) { return e instanceof SchemeError && conditionType(e.kind).isa(kind instanceof Sym ? kind.name : kind); }
 const isErrorCondition = (e: unknown) => e instanceof SchemeError && conditionType(e.kind).isa('error');
 defineConditionType('error', null); defineConditionType('quit', null); defineConditionType('scheme-interrupt', null);
+defineConditionType('command-interrupted', 'quit');
 for (const k of ['user-error', 'wrong-type-argument', 'unbound-variable', 'range-error', 'file-error', 'process-error', 'module-error', 'server-only', 'edit-conflict', 'timeout',
   'http-error', 'wrong-number-of-arguments', 'divide-by-zero', 'syntax-error', 'read-error', 'assertion-failed', 'recursion-depth', 'control-error',
   'buffer-read-only', 'search-failed', 'beginning-of-buffer', 'end-of-buffer', 'beginning-of-line', 'end-of-line', 'scan-error', 'void-function',
@@ -309,11 +322,14 @@ const DECLINE = { toString() { return '#<decline>'; } };
 let handlers: SchHandler | null = null;
 let restarts: SchRestartLink | null = null;                 // innermost first: { r: Restart, next }
 const isPassive = (o: unknown) => (hooks.isQuit && hooks.isQuit(o)) || (o instanceof SchemeError && (o.kind === 'scheme-interrupt' || o.kind === 'quit'));
+const isCommandQuit = (e: unknown) => e instanceof SchemeError && e.kind === 'command-interrupted';
 function signal(obj: SchemeValue, continuable: boolean): SchemeValue {
   const top = handlers;
   if (obj instanceof SchemeError) { obj.signalled = true; if (top !== null && obj.shadow === undefined) obj.shadow = snapshot(); }
   if (top !== null) {
     const passive = isPassive(obj);
+    const outerQuit = TS.handlingCommandQuit;
+    if (isCommandQuit(obj)) TS.handlingCommandQuit = true;
     try {
       for (let n: SchHandler | null = top; n !== null; n = n.next) {
         if (passive && !n.js) continue;
@@ -325,7 +341,7 @@ function signal(obj: SchemeValue, continuable: boolean): SchemeValue {
         if (continuable) return v;
         signal(new SchemeError('error', 'Exception handler returned from a non-continuable raise of ' + (obj instanceof SchemeError ? errorMessage(obj) : write(obj)), [obj]), false);
       }
-    } finally { handlers = top; }
+    } finally { handlers = top; TS.handlingCommandQuit = outerQuit; }
   }
   if (obj instanceof SchemeError) throw obj;
   const r = new Raise(obj, continuable); r.signalled = true; r.shadow = top !== null ? snapshot() : undefined;
@@ -769,12 +785,16 @@ function resetStack() { sp = 1; depthLimit = MAX_DEPTH; site = null; siteProc = 
 interface ThreadState extends SchemeThreadState {
   name: string | null; ST: unknown[]; sp: number; site: SrcLoc | null; siteProc: SchemeValue; depthLimit: number;
   handlers: SchHandler | null; restarts: SchRestartLink | null; dyn: SchemeValue[]; sliceEnd: number; deadlineAt: number; canSuspend: boolean; data: unknown;
+  syncDepth: number;
   liveStack: unknown[]; callSerial: number; level: number;
+  // Handlers can turn a command interrupt into a jump to a guard, restart, or call/ec.
+  handlingCommandQuit?: boolean;
 }
 class ThreadState {
   constructor(name?: string | null) {
     this.name = name || null; this.ST = [null, null, null]; this.sp = 1; this.site = null; this.siteProc = null; this.depthLimit = MAX_DEPTH;
     this.handlers = null; this.restarts = null; this.dyn = []; this.sliceEnd = Infinity; this.deadlineAt = Infinity; this.canSuspend = false; this.data = null;
+    this.syncDepth = 0;
     this.liveStack = []; this.callSerial = 0; this.level = 0; this.unwinding = false;
   }
 }
@@ -1562,6 +1582,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
         };
         const f = (args: SchemeValue[]) => pick(args)(args);
         f.gen = function* (args: SchemeValue[]) { return yield* applyG(pick(args), args); };
+        f.slicesCalls = true;
         return f;
       };
     }
@@ -1571,10 +1592,10 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
   throw new SchemeError('syntax-error', 'Unknown special form ' + name);
 }
 /* ---------- generator mode (R4.38) ---------- */
-/* In generator mode (edwind) the compiler emits generator closures. A compiled node is a generator
+/* In generator mode the compiler emits generator closures. A compiled node is a generator
    function of the frame, run with yield*, unless it can call no compound procedure: constants,
-   variable references, lambda, and calls to a global bound to a primitive when compiled, with such
-   nodes as arguments, stay plain closures flagged .d (consumers test the flag and call them). A
+   variable references, lambda, and calls to core primitives with such nodes as arguments stay
+   plain closures flagged .d (consumers test the flag and call them). A
    compound procedure compiled in this mode carries gbody, the generator node of its body, and its
    plain JS entry drives that body to completion (driveSync) for callers that cannot yield: JS
    primitives without a generator variant, and direct-mode code. There a blocking primitive signals
@@ -1589,7 +1610,7 @@ interface Suspend extends SchemeSuspend {}
 class Suspend { constructor(condition: SchemeValue, continuable: boolean) { this.condition = condition; this.continuable = continuable; } }
 const PREEMPT = { toString() { return '#<preempt>'; } };
 const D1 = (f: SchNode): SchDNode => { (f as SchDNode).d = true; return f as SchDNode; };
-let syncDepth = 0;
+const canSuspendHere = () => TS.canSuspend && TS.syncDepth === 0;
 /* An editor cancellation is a host unwind, not a Scheme condition. */
 class Interrupt extends Error { constructor() { super('Evaluation interrupted'); this.name = 'SchemeInterrupt'; } }
 function checkInterrupt() {
@@ -1661,9 +1682,9 @@ class Stepper implements SchemeStepper {
   }
 }
 function createStepper(mode: SchemeStepMode = 'into') { return new Stepper(mode); }
-const activeStepper = () => syncDepth === 0 && !TS.unwinding && TS.canSuspend && TS.stepper instanceof Stepper ? TS.stepper : null;
+const activeStepper = () => canSuspendHere() && !TS.unwinding && TS.stepper instanceof Stepper ? TS.stepper : null;
 function breakpointStepper() {
-  if (syncDepth || TS.unwinding || !TS.liveEvaluation || !TS.canSuspend) return null;
+  if (!canSuspendHere() || TS.unwinding || !TS.liveEvaluation) return null;
   return activeStepper() ?? (TS.stepper = createStepper('continue'));
 }
 function* pauseLive(stepper: Stepper, reason: SchemeStopReason, loc: SrcLoc | null, scope: Scope | null, frame: SchFrame | null) {
@@ -1730,6 +1751,13 @@ function liveBody(f: SchClosure, body: LiveBody, instrument: boolean): LiveCode 
   if (instrument) body.stepped = code; else body.plain = code;
   return code;
 }
+// Pure Scheme control and higher-order primitives propagate slices. Host primitives
+// keep their ordinary entry in a non-waiting command (it can itself return a promise,
+// e.g. job-wait installs its foreground quit handler there rather than in .gen).
+function primitiveGenerator(p: SchemeProcedure) {
+  const gen = p.gen;
+  return gen && TS.slicesOnly && !p.slicesCalls ? undefined : gen;
+}
 /* Live dispatch is cooperative independently of debugging. Plain live bodies contain no step
    nodes; select a stepped body only for an explicit step or a procedure with a breakpoint. */
 function* applyLiveG(f: SchemeValue, args: SchemeValue[], loc: SrcLoc | null,
@@ -1770,7 +1798,8 @@ function* applyLiveG(f: SchemeValue, args: SchemeValue[], loc: SrcLoc | null,
             yield* pauseLive(namedBreak, 'breakpoint', loc, null, null);
             stack.length = top;
           }
-          r = p.gen ? yield* p.gen(args) : p(args) as SchemeValue;
+          const gen = primitiveGenerator(p);
+          r = gen ? yield* gen(args) : p(args) as SchemeValue;
         }
       } else if (f instanceof Param && args.length && f.converter) {
         f.value = yield* applyLiveG(f.converter, [args[0]], loc); r = UNSPEC;
@@ -1797,7 +1826,8 @@ const isPrimitive = (v: SchemeValue) => typeof v === 'function' && (v as SchemeP
 const cannotBlock = (what: string | null) => new SchemeError('cannot-block', `Cannot wait here${what ? ' for ' + what : ''}: this code runs where its thread cannot be suspended`, []);
 /* Run the generator IT to completion here: slices are ignored, a wait is refused. */
 function driveSync<T>(it: Generator<unknown, T, unknown>): T {
-  syncDepth++;
+  const thread = TS;
+  thread.syncDepth++;
   try {
     let r = it.next();
     while (!r.done) {
@@ -1806,7 +1836,7 @@ function driveSync<T>(it: Generator<unknown, T, unknown>): T {
       else r = it.throw(cannotBlock(y instanceof Block ? y.what : y instanceof Suspend ? 'the debugger' : null));
     }
     return r.value;
-  } finally { syncDepth--; }
+  } finally { thread.syncDepth--; }
 }
 const syncNode = (c: SchGNode, env: SchFrame | null) => c.d ? c(env) : driveSync(c(env));
 /* Bind the parameter P to V for the current thread until the returned function is called. */
@@ -1874,7 +1904,9 @@ function runD(f: SchClosure, args: SchemeValue[], l: SrcLoc | null) {
 function* applyG(f: SchemeValue, args: SchemeValue[], loc?: SrcLoc | null,
                  callerScope?: Scope | null, callerFrame?: SchFrame | null): SchemeGen {
   const s = sp; let l = loc === undefined ? (s === 1 ? null : site) : loc;
-  if (TS.liveEvaluation || tracedNames.size) return yield* applyLiveG(f, args, l, callerScope, callerFrame);
+  // An explicitly cooperative direct-mode command can reuse the lazy generator bodies;
+  // its ordinary synchronous entry stays direct, with no scheduler checks on calls.
+  if (TS.liveEvaluation || tracedNames.size || !GEN && TS.canSuspend) return yield* applyLiveG(f, args, l, callerScope, callerFrame);
   try {
     for (;;) {
       let r: SchemeValue;
@@ -1892,7 +1924,8 @@ function* applyG(f: SchemeValue, args: SchemeValue[], loc?: SrcLoc | null,
           }
         } else {
           if (SHADOW) { site = l; siteProc = f; }
-          r = (f as SchemeProcedure).gen !== undefined ? yield* (f as SchemeProcedure).gen!(args) : (f as SchemeProcedure)(args);
+          const p = f as SchemeProcedure, gen = primitiveGenerator(p);
+          r = gen ? yield* gen(args) : p(args);
         }
       } else r = callProc(f, args);
       if (!(r instanceof TailCall)) return r;
@@ -1904,7 +1937,7 @@ function* applyG(f: SchemeValue, args: SchemeValue[], loc?: SrcLoc | null,
    thread the scheduler can hold; it returns {value} to continue a continuable condition, undefined
    to let the condition propagate, or throws (an Unwind to a restart). */
 function* debugG(r: SchemeError | Raise, continuable: boolean): SchemeGen<{ value: SchemeValue } | undefined> {
-  if (r.debugged || syncDepth !== 0 || TS.unwinding || !TS.canSuspend || !hooks.debugG) return undefined;
+  if (r.debugged || !canSuspendHere() || TS.unwinding || !hooks.debugG) return undefined;
   if (isPassive(r instanceof Raise ? r.obj : r)) return undefined;
   r.debugged = true;
   return yield* hooks.debugG(r, continuable);
@@ -1924,6 +1957,8 @@ function* signalG(obj: SchemeValue, continuable: boolean): SchemeGen {
   if (obj instanceof SchemeError) { obj.signalled = true; if (obj.shadow === undefined) obj.shadow = snapshot(); }
   if (top !== null) {
     const passive = isPassive(obj);
+    const outerQuit = TS.handlingCommandQuit;
+    if (isCommandQuit(obj)) TS.handlingCommandQuit = true;
     try {
       for (let n: SchHandler | null = top; n !== null; n = n.next) {
         if (passive && !n.js) continue;
@@ -1935,7 +1970,7 @@ function* signalG(obj: SchemeValue, continuable: boolean): SchemeGen {
         if (continuable) return v;
         yield* signalG(new SchemeError('error', 'Exception handler returned from a non-continuable raise of ' + (obj instanceof SchemeError ? errorMessage(obj) : write(obj)), [obj]), false);
       }
-    } finally { handlers = top; }
+    } finally { handlers = top; TS.handlingCommandQuit = outerQuit; }
   }
   let r = obj as SchemeError | Raise;
   if (!(obj instanceof SchemeError)) { r = new Raise(obj, continuable); r.signalled = true; r.shadow = snapshot(); }
@@ -2043,25 +2078,17 @@ function compCallG(form: Pair, scope: Scope | null, tail: boolean): SchGNode {
       if (n === 3) return D1(env => new TailCall(fc(env), [a0(env), a1(env), a2(env)], loc));
       return D1(env => { const f = fc(env), args = []; for (let i = 0; i < n; i++) args.push(argcs[i](env)); return new TailCall(f, args, loc); });
     }
-    const box = livePass?.cooperative ? undefined : fc.gbox;
+    const box = cooperative ? undefined : fc.gbox;
     if (box !== undefined && isPrimitive(box.value)) {
-      /* A call to a primitive runs in place; if the global is rebound to a compound procedure later,
-         the call still works but cannot hold the thread. */
-      const prim = box.value;
+      // An inlined synchronous primitive can be rebound. An already compiled
+      // caller still uses its synchronous entry until that caller is recompiled.
+      const call = makeCall(loc);
       const [a0, a1, a2] = argcs;
-      const evalArgs: (env: SchFrame | null) => SchemeValue[] = n === 0 ? () => [] : n === 1 ? env => [a0(env)] : n === 2 ? env => [a0(env), a1(env)] : n === 3 ? env => [a0(env), a1(env), a2(env)]
-        : env => { const args = new Array(n); for (let i = 0; i < n; i++) args[i] = argcs[i](env); return args; };
-      return D1(env => {
-        const f = box.value, args = evalArgs(env);
-        if (f !== prim) return callProc(f, args);
-        /* With a handler installed, an error the primitive throws reaches it here, before anything
-           unwinds (R4.31); that handler runs in place and cannot hold the thread. */
-        if (handlers !== null) return callGuarded(f as SchemeProcedure, args, loc);
-        if (SHADOW) { site = loc; siteProc = f; }
-        let r = (f as SchemeProcedure)(args);
-        while (r instanceof TailCall) r = callProc(r.f, r.args);
-        return r;
-      });
+      if (n === 0) return D1(env => call(box.value, []));
+      if (n === 1) return D1(env => call(box.value, [a0(env)]));
+      if (n === 2) return D1(env => call(box.value, [a0(env), a1(env)]));
+      if (n === 3) return D1(env => call(box.value, [a0(env), a1(env), a2(env)]));
+      return D1(env => { const f = box.value, args = []; for (const c of argcs) args.push(c(env)); return call(f, args); });
     }
   }
   const hbox = fc.box, hname = fc.vname;
@@ -2110,7 +2137,8 @@ function compCallG(form: Pair, scope: Scope | null, tail: boolean): SchGNode {
             }
           } else {
             if (SHADOW) { site = l; siteProc = f; }
-            r = (f as SchemeProcedure).gen !== undefined ? yield* (f as SchemeProcedure).gen!(args) : (f as SchemeProcedure)(args);
+            const p = f as SchemeProcedure, gen = primitiveGenerator(p);
+            r = gen ? yield* gen(args) : p(args);
           }
         } else r = callProc(f, args);
         if (!(r instanceof TailCall)) return r;
@@ -2264,7 +2292,20 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         return { test: compG(c[0], scope, false), run: c.length > 1 ? bodyG((cl as Pair).cdr, scope, tail) : null };
       });
       const allD = clauses.every(cl => (!cl.els || cl.els.d) && (!cl.test || cl.test.d) && (!cl.run || cl.run.d) && !cl.arrow);
-      if (allD) return D1(env => { for (const cl of clauses) { if (cl.els) return cl.els(env); const v = cl.test(env); if (v !== false) return cl.run ? cl.run(env) : v; } return UNSPEC; });
+      if (allD) {
+        // Keep the unconditional arm out of the test loop. The other arms have
+        // identical layout (test, run); a successful test-only arm returns its value.
+        const end = clauses.findIndex(cl => cl.els);
+        const n = end < 0 ? clauses.length : end;
+        const fallback = end < 0 ? K(UNSPEC) : clauses[end].els!;
+        return D1(env => {
+          for (let i = 0; i < n; i++) {
+            const cl = clauses[i], v = cl.test!(env);
+            if (v !== false) return cl.run ? cl.run(env) : v;
+          }
+          return fallback(env);
+        });
+      }
       const lexical = livePass?.cooperative ? stepScope(scope) : undefined;
       return function* (env) {
         for (const cl of clauses) {
@@ -2550,6 +2591,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         const pick = (args: SchemeValue[]) => { for (const g of fs) if (args.length === g.arity || (g.rest && args.length >= g.arity) || (args.length >= g.arity && args.length <= g.arity + (g.optional || 0))) return g; throw new SchemeError('wrong-number-of-arguments', 'case-lambda: no clause for ' + args.length + ' arguments'); };
         const f = (args: SchemeValue[]) => pick(args)(args);
         f.gen = function* (args: SchemeValue[]) { return yield* applyG(pick(args), args); };
+        f.slicesCalls = true;
         return f;
       });
     }
@@ -2587,7 +2629,7 @@ function evalIn(form: SchemeValue, env?: SchemeValue): SchemeValue {
 }
 /* The same as generators, for a thread (generator mode). */
 function compileEvalG(form: SchemeValue, env?: Environment) {
-  const stepper = activeStepper(), cooperative = !!TS.liveEvaluation || tracedNames.size > 0;
+  const stepper = activeStepper(), cooperative = !!TS.liveEvaluation || tracedNames.size > 0 || !GEN && TS.canSuspend;
   const instrument = !!stepper && stepper.mode !== 'continue';
   const build = () => env ? bodyG(new Pair(form, NIL), env.scope, false) : compG(form, null, false);
   if (!cooperative) return build();
@@ -2610,9 +2652,8 @@ function* loadFileG(path: string, env?: SchemeValue): SchemeGen {
   for (const f of readAll(readFileText(path), path)) yield* evalInG(f, env);
   return true;
 }
-/* Switch the compiler between 'direct' (frames) and 'gen' (edwind); the prelude is recompiled so its
-   procedures are of the new kind. Direct-mode source procedures also keep working in live
-   evaluation: their cooperative bodies are compiled lazily from their original forms. */
+/* Switching modes recompiles the prelude. Direct closures can still run under an explicitly
+   cooperative command or live evaluation using lazy generator bodies from their original forms. */
 function setMode(mode: string) {
   if (mode !== 'gen' && mode !== 'direct') throw new Error('Scheme.setMode: unknown mode ' + mode);
   const was = GEN;
@@ -3128,7 +3169,7 @@ D('access-condition', 'condition field', 'Field FIELD of CONDITION: message, irr
   throw new SchemeError('wrong-type-argument', 'access-condition: no field ' + (f as Sym).name, [f]);
 });
 D('condition/backtrace', 'condition', 'The stack when CONDITION was signalled (before unwinding), innermost first, as stack frames.', ([c]) => stackFrames(conditionBacktrace(c)));
-for (const k of ['user-error', 'wrong-type-argument', 'unbound-variable', 'range-error', 'file-error', 'module-error', 'quit', 'server-only', 'edit-conflict', 'timeout',
+for (const k of ['user-error', 'wrong-type-argument', 'unbound-variable', 'range-error', 'file-error', 'module-error', 'quit', 'server-only', 'edit-conflict', 'timeout', 'command-interrupted',
   'http-error', 'scheme-interrupt', 'read-error', 'syntax-error', 'divide-by-zero', 'wrong-number-of-arguments', 'assertion-failed', 'recursion-depth', 'control-error'])
   pred(k + '?', x => conditionIs(x, k), `#t if X is a ${k} condition (or of a type descended from ${k}).`);
 for (const t of ctypes.values()) gdef('condition-type:' + t.name, t);
@@ -3281,6 +3322,10 @@ D('require', 'feature [filename]', 'Load FEATURE unless provided. Search load-pa
 });
 D('procedure-name', 'f', 'Name of the procedure, or #f.', ([f]) => (proc(f, 'procedure-name') as SchemeProcedure).procName || false);
 D('procedure-documentation', 'f', 'Docstring of the procedure, or #f.', ([f]) => (proc(f, 'procedure-documentation') as SchemeProcedure).doc || false);
+D('procedure-source', 'f', 'Return the retained lambda form of F as Scheme data, or #f if unavailable. Docstrings and interactive declarations are not part of this form.', ([f]) => {
+  const src = (proc(f, 'procedure-source') as SchemeProcedure).src;
+  return src === undefined ? false : strip(src);
+});
 D('procedure-arity', 'f', 'Required argument count.', ([f]) => (proc(f) as SchemeProcedure).arity === undefined ? false : (f as SchemeProcedure).arity!);
 D('procedure-property', 'f key [default]', 'Property KEY of procedure F.', ([f, k, d]) => { const p = (proc(f, 'procedure-property') as SchemeProcedure).props; const v = p && p.get(k as Sym); return v === undefined ? opt(d, false) : v; });
 D('set-procedure-property!', 'f key value', 'Set property KEY of procedure F.', ([f, k, v]) => { proc(f, 'set-procedure-property!'); if (!(f as SchemeProcedure).props) (f as SchemeProcedure).props = new Map(); (f as SchemeProcedure).props!.set(k as Sym, v); return UNSPEC; });
@@ -3443,17 +3488,48 @@ D('regexp-quote', 's', 'S with regexp metacharacters escaped.', ([s]) => str(s).
 /* In generator mode a primitive that calls a procedure runs its .gen variant, so the procedure can
    hold the thread. Primitives without one (sort's comparator, assoc's equality, regexp-replace's
    procedure) call back into Scheme in place; such a callback cannot block. */
-const G = (name: string, gen: (args: SchemeValue[]) => SchemeGen) => { (gref(name) as SchemeProcedure).gen = gen; };
+const G = (name: string, gen: (args: SchemeValue[]) => SchemeGen) => {
+  const p = gref(name) as SchemeProcedure; p.gen = gen; p.slicesCalls = true;
+};
 const minLen = (as: SchemeValue[][]) => as.length ? Math.min(...as.map(a => a.length)) : 0;
-G('map', function* ([f, ...ls]) { const as = ls.map(l => arr(l)); const n = minLen(as); const out = new Array(n); for (let i = 0; i < n; i++) out[i] = yield* applyG(f, as.map(a => a[i])); return listOf(out); });
+G('map', function* ([f, ...ls]) {
+  if (ls.length === 1) {
+    const out = arr(ls[0]);
+    for (let i = 0; i < out.length; i++) out[i] = yield* applyG(f, [out[i]]);
+    return listOf(out);
+  }
+  const as = ls.map(l => arr(l)), n = minLen(as), out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = yield* applyG(f, as.map(a => a[i]));
+  return listOf(out);
+});
 G('for-each', function* ([f, ...ls]) { const as = ls.map(l => arr(l)); const n = minLen(as); for (let i = 0; i < n; i++) yield* applyG(f, as.map(a => a[i])); return UNSPEC; });
 G('append-map', function* ([f, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) out.push(...arr(yield* applyG(f, [x]))); return listOf(out); });
 G('filter-map', function* ([f, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) { const v = yield* applyG(f, [x]); if (v !== false) out.push(v); } return listOf(out); });
-G('filter', function* ([p, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) if ((yield* applyG(p, [x])) !== false) out.push(x); return listOf(out); });
-G('remove', function* ([p, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) if ((yield* applyG(p, [x])) === false) out.push(x); return listOf(out); });
+for (const name of ['filter', 'remove']) {
+  const keepTrue = name === 'filter';
+  G(name, function* ([p, l]) {
+    const items = arr(l); // snapshot before calling user code; compact that copy in place
+    let kept = 0;
+    for (let i = 0; i < items.length; i++) {
+      const x = items[i];
+      if (((yield* applyG(p, [x])) !== false) === keepTrue) items[kept++] = x;
+    }
+    items.length = kept;
+    return listOf(items);
+  });
+}
 G('partition', function* ([p, l]) { const a: SchemeValue[] = [], b: SchemeValue[] = []; for (const x of arr(l)) ((yield* applyG(p, [x])) !== false ? a : b).push(x); return new Values([listOf(a), listOf(b)]); });
 G('reduce', function* ([f, init, l]) { const a = arr(l); if (!a.length) return init; let acc = a[0]; for (let i = 1; i < a.length; i++) acc = yield* applyG(f, [a[i], acc]); return acc; });
-G('fold', function* ([f, init, ...ls]) { const as = ls.map(l => arr(l)); const n = minLen(as); let acc = init; for (let i = 0; i < n; i++) acc = yield* applyG(f, [...as.map(a => a[i]), acc]); return acc; });
+G('fold', function* ([f, init, ...ls]) {
+  let acc = init;
+  if (ls.length === 1) {
+    for (const x of arr(ls[0])) acc = yield* applyG(f, [x, acc]);
+  } else {
+    const as = ls.map(l => arr(l)), n = minLen(as);
+    for (let i = 0; i < n; i++) acc = yield* applyG(f, [...as.map(a => a[i]), acc]);
+  }
+  return acc;
+});
 G('fold-left', function* ([f, init, l]) { let acc = init; for (const x of arr(l)) acc = yield* applyG(f, [acc, x]); return acc; });
 G('fold-right', function* ([f, init, l]) { let acc = init; const a = arr(l); for (let i = a.length - 1; i >= 0; i--) acc = yield* applyG(f, [a[i], acc]); return acc; });
 G('find', function* ([p, l]) { for (const x of arr(l)) if ((yield* applyG(p, [x])) !== false) return x; return false; });
@@ -3479,7 +3555,22 @@ G('call/ec', function* ([f]) {
   const s = sp;
   try { return yield* applyG(f, [k]); } catch (e) { if (e instanceof Escape && e.tag === tag) { sp = s; return e.vals.length === 1 ? e.vals[0] : new Values(e.vals); } throw e; }
 });
-G('dynamic-wind', function* ([b, t, a]) { yield* applyG(b, []); try { return yield* applyG(t, []); } finally { yield* applyG(a, []); } });
+G('dynamic-wind', function* ([b, t, a]) {
+  yield* applyG(b, []);
+  let value: SchemeValue;
+  try { value = yield* applyG(t, []); }
+  catch (e) {
+    // A matched guard unwinds with its private jump; an uncaught condition unwinds as itself.
+    const outer = TS.inCommandQuitCleanup;
+    if (!outer && (isCommandQuit(e) || ((e instanceof Unwind || e instanceof Escape) && e.commandQuit))) {
+      TS.inCommandQuitCleanup = true;
+      try { yield* applyG(a, []); } finally { TS.inCommandQuitCleanup = outer; }
+    } else yield* applyG(a, []);
+    throw e;
+  }
+  yield* applyG(a, []);
+  return value;
+});
 G('force', function* ([p]) { if (typeof p === 'function' && (p as SchemeProcedure).isPromise) return (p as SchemeProcedure).gen ? yield* ((p as SchemeProcedure).gen as () => SchemeGen)() : (p as () => SchemeValue)(); return p; });
 G('with-exception-handler', function* ([h, t]) { proc(h, 'with-exception-handler'); const saved = handlers; handlers = { h, js: false, next: saved }; try { return yield* applyG(t, []); } finally { handlers = saved; } });
 G('error', function* ([m, ...irr]) { return yield* signalG(m instanceof SchemeError ? m : new SchemeError('error', typeof m === 'string' ? m : TS.liveEvaluation ? writePreview(m) : write(m), irr), false); });
@@ -3607,6 +3698,7 @@ const Scheme = {
   // generator mode and threads (R4.38-R4.40)
   setMode, get mode() { return GEN ? 'gen' : 'direct'; }, Block, Suspend, PREEMPT, applyG, evalFormG, evalInG, loadFileG, signalG, establishG, withRestartsG, unwoundG,
   driveSync, ThreadState, switchTo, get threadState() { return TS; }, bindDyn, withDynG, withThreadDynamics, isPrimitive, tick,
+  canSuspendHere,
   createStepper, StepPause, Interrupt, liveErrorMessage, setBreakpoint, setTrace,
 };
 g.Scheme = Scheme;

@@ -1,6 +1,29 @@
 # Edwin release highlights
 
-## Unreleased
+## 0.6.1
+
+- Dired is a Scheme mode. Inspect its commands with `procedure-source` and redefine one with
+  `edwinclient -e`; the next key in an already open listing uses the new definition.
+- Dired and `find-file` on a directory finish on the calling Scheme thread when it can wait.
+  From a synchronous command, hook or frame timer they run between commands instead, return
+  an unspecified value, and report errors in the echo area. `call-interactively` likewise
+  defers a cooperative command when the caller cannot wait.
+- Ordinary direct Scheme uses the synchronous compiler again. The regression gate compares
+  key dispatch and plain evaluation in both modes against 0.5.5, including `call/cc` with
+  `dynamic-wind`, on elapsed and evaluator-thread CPU time.
+- `C-g` interrupts a frame command during a cooperative I/O wait without waiting for the
+  result. A command that catches `command-interrupted` can be interrupted again. Quits
+  received during its unwind stay queued; cleanup is not cut short.
+- A followed Dired listing waits for an open minibuffer prompt to finish before
+  applying a directory refresh.
+
+## 0.6.0
+
+- Scheme views can style text, attach data to ranges and fold lines. Folds belong to the image that creates them; daemon folds do not appear in attached frames.
+- Scheme commands can stream process output and act on completion without waiting in the command loop. Killing the launch buffer does not cancel an edwind process future or drop its output callbacks.
+- Inspect Scheme command bodies with `procedure-source` and redefine them on attached frames.
+- In browser and desktop frames, press `C-g` to interrupt a running Scheme command. Ordinary generator-mode commands use their compiled bodies, not the live debugger. `command-interrupted` is a catchable `quit`, not an `error`. Direct-mode headless commands have a watchdog, not interactive interruption.
+- Frame timers run between commands, with their own undo groups. A yielding command is not atomic: it can see peer edits and immediate host callbacks. See [timers and shared buffers](threads.md#timers-and-shared-buffers) for the undo and position limits.
 
 - Brain agendas, task edits, and the dashboard show Brain 0.15's UTC task
   references (`task:20261201-151207`) and still work with legacy numeric references.

@@ -240,7 +240,7 @@ export class StandaloneNotes extends NotesIndex {
     }
   }
   private bufferId(b: EdBuffer) {
-    if (!b.modified || !b.file || b.shared || b.minibuf || b.dired || b.mode === 'special-mode') return null;
+    if (!b.modified || !b.file || b.shared || b.minibuf || b.directory || b.mode === 'special-mode') return null;
     const id = this.absoluteId(b.file);
     if (!id || !this.indexable(id)) return null;
     const path = this.path(id), info = this.N.lstat(path);

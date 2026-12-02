@@ -283,6 +283,30 @@ test('splits: side by side windows have a divider, stacked ones share the height
   Ed.deleteOtherWindows();
 });
 
+test('Scheme folds and the outline keys operate on the same display ranges', async () => {
+  const b = await show('*Scheme folds*', 'fundamental-mode', 'H1\none\nH2\ntwo\nend', 0);
+  const visible = () => rows(draw()).slice(0, 3).map(s => s.trimEnd());
+  ev('(define f2 (make-fold 10 14)) (define f1 (make-fold 3 7))');
+  const ell = ev('fold-ellipsis');
+  assert.deepEqual(visible(), ['H1' + ell, 'H2' + ell, 'end']);
+  assert.equal(ev('(fold-hidden-p 3)'), false);
+  assert.equal(ev('(fold-hidden-p 7)'), true);
+  assert.equal(ev('(fold-hidden-p 8)'), false);
+  assert.throws(() => ev('(make-fold 3 10)'), /disjoint/);
+  assert.throws(() => ev('(make-fold 1 7)'), /newlines/);
+  ev('(fold-open f1)');
+  assert.deepEqual(visible(), ['H1', 'one', 'H2' + ell]);
+  await type('za');
+  assert.equal(ev('(fold-hidden-p 4)'), true);
+  ev('(fold-toggle f1) (fold-close f1) (delete-fold f2)');
+  assert.deepEqual(visible(), ['H1' + ell, 'H2', 'two']);
+  assert.throws(() => ev('(fold-close f2)'), /no longer live/);
+  ev('(goto-char 1) (insert "!")');
+  assert.throws(() => ev('(fold-close f1)'), /no longer live/);
+  assert.equal(ev('(fold-hidden-p 5)'), false);
+  assert.equal(b.text, '!H1\none\nH2\ntwo\nend');
+});
+
 test('setting and clearing folds redisplays every window, including a cached frame, on the next draw', async () => {
   const lines = ['call', 'secret', 'thought', 'private', 'last'];
   const b = await show('*transcript*', 'fundamental-mode', lines.join('\n'));
@@ -627,6 +651,22 @@ test('model hit maps expire when a live split changes its geometry in place', as
     draw();
     assert.equal(D.posAt(frame, x, y).window, middle);
   } finally { Ed.deleteOtherWindows(left); }
+});
+
+test('a Scheme face overrides syntax on the page, grid and terminal; removing it reveals syntax', async () => {
+  const b = await show('property-draw.scm', 'scheme-mode', '(define x 1)', 11);
+  const html = () => Ed.renderBuffer(b, { count: 1 })[0].html;
+  assert.equal(faceAt(draw(), 4, 0).fg, D.PALETTE.light.kw);
+  ev(`(put-text-property 3 6 'face 'git-section)`);
+  assert.match(html(), /class="git-section" data-o="2">efi</);
+  const m = draw(), face = faceAt(m, 4, 0);
+  assert.equal(face.fg, D.PALETTE.light.fn);
+  assert.equal(face.weight, 700);
+  const T = createRequire(import.meta.url)('../native/js/term.ts') as { encoder(o: { color: string }): { draw(m: Model): string } };
+  assert.match(T.encoder({ color: 'truecolor' }).draw(m), /\x1b\[0;1;38;2;[\d;]+mefi/);
+  ev(`(remove-text-property 3 6 'face)`);
+  assert.doesNotMatch(html(), /git-section/);
+  assert.equal(faceAt(draw(), 4, 0).fg, D.PALETTE.light.kw);
 });
 
 test('themes, set-face-color! and Markdown faces resolve to colours', async () => {

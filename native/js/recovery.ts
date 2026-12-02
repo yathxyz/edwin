@@ -35,7 +35,7 @@ function report(error: unknown) {
 
 function enabled() { return !Ed.host.private && L.truthy(L.get('local-recovery-enabled')); }
 function fileOf(b: EdBuffer) {
-  return b.file && !b.shared && !b.dired && !b.fileFormat?.binary && !Ed.hooks.remoteFiles?.isPath(b.file) ? b.file : null;
+  return b.file && !b.shared && !b.directory && !b.fileFormat?.binary && !Ed.hooks.remoteFiles?.isPath(b.file) ? b.file : null;
 }
 
 function forget(b: EdBuffer) {

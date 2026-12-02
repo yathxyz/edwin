@@ -244,9 +244,9 @@ export class ImageLog extends ImageStore {
     this.attach(server);
     const { L, Ed, log } = server;
     if (this.safe) { log.warn('image', { event: 'safe_mode', reason: this.safe.reason, entries: this.entries.length, gen: this.gen }); return; }
-    const failed = this.replayEntries(form => {
+    const failed = Ed.proc.replay(() => this.replayEntries(form => {
       try { L.resetOps(); L.evalText(form); } finally { L.resetOps(); L.S.resetStack(); }
-    }, Ed.errorText, (entry, error) => log.warn('image', { event: 'replay_failed', gen: entry.gen, error }));
+    }, Ed.errorText, (entry, error) => log.warn('image', { event: 'replay_failed', gen: entry.gen, error })));
     log.info('image', { event: 'replay', entries: this.entries.length, failed, epoch: this.epoch, gen: this.gen });
     if (!failed && this.entries.length) { try { this.checkpoint({ reason: 'start' }); } catch (e) { log.warn('image', { event: 'checkpoint', error: e.message }); } }
   }

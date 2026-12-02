@@ -43,6 +43,79 @@ For example, an interactive command can compute an edit without holding point, c
 
 `(apply-buffer-edit-proposal! snapshot start end text)` accepts one replacement at one-based offsets `[start, end)`. It returns `#f` on a stale or killed buffer. Even an intervening edit followed by undo invalidates a proposal. Hooks, read-only checks, markers and undo stay on the owner.
 
+### Timers and shared buffers
+
+In a frame (browser or desktop, standalone or attached), `(run-with-timer secs repeat proc arg ...)`
+calls `proc` between commands, not at a command's CPU slice or while it is waiting for input.
+Keep callbacks synchronous. The callback sees the buffer current **at delivery**, and its text edits have their own undo group.
+Use `#f` for a one-shot timer. A positive repeat interval starts after the callback returns;
+missed intervals do not accumulate. `(cancel-timer timer)` also cancels a call that is due but
+has not run. In edwind itself, timer callbacks instead run as background Scheme threads.
+Calling a cooperative command with `call-interactively` from a frame timer queues
+it to run between commands, as does opening a directory with `dired` or `find-file`.
+The callback does not wait for the result.
+
+A yielding command owns key dispatch, **not an atomic view of the buffers**. Ordinary
+future deliveries and frame timers wait. Host callbacks need not: compile/grep writes,
+live Scheme result insertion, embedded widget edits, AI inline acceptance and pool
+callbacks requested with `:now` can change text or point during a CPU slice or I/O wait.
+An attached frame also rebases incoming peer edits against pending local edits before
+the command resumes.
+
+`Ed.runCallback` captures the buffer current when it starts, clears `E.noUndo` and finishes
+an undo group on that buffer when it returns. If the callback runs inside a suspended
+command, do not count on the command's undo suppression surviving or its edits forming
+one undo step. Some callers deliberately deliver immediately or temporarily select
+a buffer around the call; queuing just `runCallback` would change those semantics.
+After a wait, check that the buffer is live and revalidate integer positions, or keep
+markers that track edits. Use `buffer-snapshot` with `apply-buffer-edit-proposal!` when
+a change must apply only to the exact version you read.
+
+`C-g` throws `command-interrupted` into a frame command waiting on cooperative I/O.
+An open prompt handles `C-g` itself. Outside a prompt, the command abandons the
+pending result; the underlying request need not stop. Cleanup thunks still run.
+
+### Asynchronous processes
+
+`(process-run-async argv [:timeout seconds] [:on-output proc])` starts a program with
+literal string arguments and closed stdin, and returns a future immediately. No pool worker is
+needed. Each callback receives `'stdout` or `'stderr` and a chunk of UTF-8 text (not necessarily
+a line). Use short synchronous callbacks as with `future-then`. On ordinary exit, including a
+nonzero code, the value is `#(exit-code stdout stderr)`; the code is `#f` on signal. Capture
+is bounded to 4 MiB per stream; overflow is a `process-error`, not a successful partial result.
+The run and its `:on-output` callbacks belong to the future, not the buffer
+that was current at launch. Killing that buffer neither stops the program nor
+discards later chunks. A callback that edits a particular buffer should check
+that the buffer is still live.
+
+```scheme
+(define-command (list-worktree)
+  (interactive) (:where 'server) ; choose edwind when attached
+  (future-then (process-run-async '("git" "status" "--short") :timeout 10
+                 :on-output (lambda (stream chunk) (message "~a: ~a" stream chunk)))
+    (lambda (result) (message "git exited ~a" (vector-ref result 0))))
+  #f) ; leave the command loop available for keys
+```
+
+`(future-cancel f)` stops the run and `touch` raises `thread-cancelled`. The **process**
+timeout (120 seconds by default) stops the program and fails the future with `timeout`;
+`(touch f seconds)` only limits the **wait**. Standalone native `local-process-run` already
+supervised the child on a Rust thread and polled asynchronously. It suspends the calling
+Scheme command until completion; it does not block the V8/editor thread for 120 seconds.
+A nonsuspending caller cannot wait there.
+`make-process`/`start-process` already stream through filters and report exit via a sentinel,
+but their PTY combines stdout and stderr and their handle isn't a future.
+
+Run this primitive in trusted foreground Scheme, not during image or multiple-cursor replay.
+Standalone desktop Edwin uses its existing local program host. In attached frames evaluate
+on the daemon (ordinary `M-:` or `edwinclient -e`), **not** `eval-in-frame`. A browser alone
+has no process authority. Edwind requires its configured [hub](hub-protocol.md); it never
+spawns the program itself. The hub's shell runs the packaged `server/hub-pipe-runner.mts`
+with edwind's absolute Node executable, so both paths must be accessible to the hub. The
+adapter launches the supplied argv as data and frames the two pipes through the PTY, with an
+independent deadline on the hub. Losing the connection fails the run rather than returning
+partial output; a kill/forget is retried when the hub reconnects.
+
 ### Visible editor jobs
 
 Use `(start-job NAME THUNK [OWNER KIND])` for Scheme work that should appear in `list-jobs`.

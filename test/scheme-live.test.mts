@@ -29,6 +29,7 @@ interface LiveScheme extends Omit<Scheme, 'readAll'> {
   Interrupt: new () => Error;
   ThreadState: new (name?: string) => Thread;
   switchTo(thread: Thread): Thread;
+  canSuspendHere(): boolean;
   PREEMPT: object;
   writePreview(value: SchemeValue, limit?: number): string;
   readInput(text: string): { complete: boolean; empty?: boolean; error?: unknown };
@@ -298,6 +299,22 @@ test('a stopped caller frame retains shadowed locals and a debugger child can re
     assert.equal(S.evalString('(p)'), 0);
   } finally { S.switchTo(old); }
   live.end(99);
+});
+
+test('a synchronous callback cannot block, but its host can enter a separate waiting thread', () => {
+  const S = setup(), caller = new S.ThreadState('caller'), nested = new S.ThreadState('nested host entry');
+  caller.canSuspend = nested.canSuspend = true;
+  S.def('test-enter-other-thread', () => {
+    assert.equal(S.canSuspendHere(), false);
+    const saved = S.switchTo(nested);
+    try { return S.canSuspendHere(); }
+    finally { S.switchTo(saved); assert.equal(S.canSuspendHere(), false); }
+  });
+  const original = S.switchTo(caller);
+  try {
+    assert.equal(S.evalString('(test-enter-other-thread)'), true);
+    assert.equal(S.canSuspendHere(), true, 'the synchronous callback returned');
+  } finally { S.switchTo(original); }
 });
 
 test('live reporting shortens cyclic conditions without calling a reporter', () => {

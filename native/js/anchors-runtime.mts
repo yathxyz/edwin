@@ -23,7 +23,7 @@ export function installStandaloneAnchors(protectedPath: (file: string) => boolea
   const records = new WeakMap<EdBuffer, Sidecar>();
   const fail = (message: string): never => L.signal('user-error', message);
   function eligible(b: EdBuffer) {
-    if (!b.file || b.shared || b.dired || b.fileFormat?.binary || Ed.host.private || hooks.remoteFiles?.isPath(b.file)) return null;
+    if (!b.file || b.shared || b.directory || b.fileFormat?.binary || Ed.host.private || hooks.remoteFiles?.isPath(b.file)) return null;
     const file = H.truename(b.file);
     return protectedPath(file) ? null : file;
   }

@@ -350,6 +350,18 @@ fn read(p: impl AsRef<Path>) -> String {
     std::fs::read_to_string(p).unwrap()
 }
 
+#[test]
+fn scheme_fold_hides_and_reveals_terminal_rows() {
+    let d = workdir("scheme-fold");
+    std::fs::write(d.join("view.txt"), "header\nsecret detail\nvisible\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "view.txt"], &[]);
+    t.ready();
+    t.keys_until(":(make-fold 7 21)\r", b"[...]");
+    t.keys_until("za", b"secret detail");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+}
+
 fn quit_leaves_terminal(name: &str, keys: &str) {
     let d = workdir(name);
     std::fs::write(d.join("a.txt"), "first line\n").unwrap();
@@ -357,6 +369,41 @@ fn quit_leaves_terminal(name: &str, keys: &str) {
     t.ready().keys(keys);
     assert_eq!(t.exit(), 0);
     t.assert_final_leave(1);
+}
+
+#[test]
+fn keyboard_quit_unwinds_a_running_scheme_command() {
+    let d = workdir("scheme-command-interrupt");
+    std::fs::create_dir_all(d.join("config/edwin")).unwrap();
+    std::fs::write(d.join("config/edwin/init.scm"), r#"
+        (define (spin-until-key)
+          (guard (e ((command-interrupted? e) (write-region #f #f "caught")))
+            (dynamic-wind (lambda () #f)
+              (lambda () (write-region #f #f "entered") (do () (#f)))
+              (lambda () (insert "cleaned")))))
+        (define (spin-three-times)
+          (do ((i 0 (+ i 1))) ((= i 3)) (spin-until-key)))
+        (define-command (spin-here) (spin-three-times))
+        (define-command (spin-as-owner) (:where 'server) (spin-three-times))
+        (global-set-key "C-x J" 'spin-here)
+        (global-set-key "C-x K" 'spin-as-owner)
+    "#).unwrap();
+    std::fs::write(d.join("sample.txt"), "end\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "sample.txt"], &[]);
+    t.ready();
+    for key in ["\x18J", "\x18K"] {
+        t.keys(key);
+        for _ in 0..3 {
+            t.wait_until("command entered its dynamic extent", |_| d.join("entered").exists().then_some(()));
+            std::fs::remove_file(d.join("entered")).unwrap();
+            t.keys("\x07");
+            t.wait_until("Scheme guard caught the keyboard interrupt", |_| d.join("caught").exists().then_some(()));
+            std::fs::remove_file(d.join("caught")).unwrap();
+        }
+    }
+    t.keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(d.join("sample.txt")), format!("{}end\n", "cleaned".repeat(6)));
 }
 
 #[test]
@@ -1317,6 +1364,38 @@ fn standalone_processes_use_native_ptys_and_report_their_lifecycle() {
     );
     t.keys(":qa!\r");
     assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn standalone_argv_future_streams_while_the_editor_accepts_keys() {
+    let d = workdir("argv-future");
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("init.scm"), r#"
+(define-command (start-pipe-fixture)
+  (interactive)
+  (let ((f (process-run-async
+             '("sh" "-c" "printf '%s' \"$1\"; printf ready >&2; while [ ! -f release ]; do sleep 0.02; done; exit 7"
+               "fixture" "$var; 'quoted'")
+             :on-output (lambda (stream text)
+                          (when (and (eq? stream 'stderr) (equal? text "ready"))
+                            (message "Pipe is streaming"))))))
+    (future-then f (lambda (v)
+      (when (equal? v #(7 "$var; 'quoted'" "ready")) (message "Pipe finished with both streams")))))
+  #f)
+(define-key evil-normal-state-map "Q" 'start-pipe-fixture)
+"#).unwrap();
+    std::fs::write(d.join("during.txt"), "before\n").unwrap();
+    let mut t = Pty::spawn(&d, &["during.txt"], &[]);
+    t.ready().keys_until("Q", b"Pipe is streaming");
+    t.keys_until("Aduring-run", b"during-run");
+    t.esc();
+    let from = t.out.len();
+    std::fs::write(d.join("release"), "").unwrap();
+    t.wait_for(from, b"Pipe finished with both streams");
+    t.keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    assert!(read(d.join("during.txt")).contains("during-run"));
 }
 
 #[test]
@@ -3713,6 +3792,54 @@ fn eval_prints_values_and_stops_at_an_error() {
         err.starts_with("edwinclient: ") && err.lines().count() == 1,
         "{err:?}"
     );
+    up.finish();
+}
+
+/// An attached terminal dispatches its existing binding against the live image, without reconnecting.
+#[test]
+fn cli_redefines_a_command_in_attached_terminals() {
+    if !have_node() {
+        return;
+    }
+    let up = EdwindUp::start();
+    let d = workdir("live-image");
+    let c = client(&d);
+    let eval = |forms: &[&str]| {
+        let out = std::process::Command::new(&c)
+            .args(["--socket", &up.socket, "-e"])
+            .args(forms)
+            .current_dir(&d)
+            .env("HOME", &d)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    eval(&[
+        r#"(define-command (pty-image-key) (message "first-body"))"#,
+        r#"(define-key global-map "C-c 7" pty-image-key)"#,
+    ]);
+    let frame = || {
+        let mut t = Pty::spawn_program(&d, &c, &["--socket", &up.socket], &[]);
+        t.ready().keys_until("\x037", b"first-body");
+        t
+    };
+    let mut frames = [frame(), frame()];
+    assert_eq!(
+        eval(&[
+            r#"(map car (filter (lambda (row) (eq? (cadr row) 'command)) (apropos-internal "^pty-image-key$")))"#,
+            "(where-is-internal 'pty-image-key)",
+            "(procedure-source pty-image-key)",
+            r#"(define-command (pty-image-key) (message "second-body"))"#,
+        ]),
+        "(pty-image-key)\n(\"C-c 7\")\n(lambda () (message \"first-body\"))\npty-image-key\n"
+    );
+    for t in &mut frames {
+        t.wait_for(0, b"Image changed by cli@edwinclient");
+        t.keys_until("\x037", b"second-body");
+        t.keys(":q!\r");
+        assert_eq!(t.exit(), 0);
+    }
     up.finish();
 }
 

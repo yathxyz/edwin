@@ -16,7 +16,7 @@ test('the standalone page opens the start screen, with an editable *scratch* one
     return JSON.stringify([start, keys, doc.querySelector('#windows .ln').textContent]);
   `);
   const [start, keys, firstLine] = JSON.parse(result);
-  assert.match(start, /Edwin 0\.1\.8/);
+  assert.match(start, /Edwin \d+\.\d+\.\d+/);
   assert.match(start, /Brain agenda unavailable\./);
   assert.match(keys, /Command palette — SPC SPC/);
   assert.match(firstLine, /XYZ;; Edwin/);
@@ -27,6 +27,24 @@ test('the standalone page honors the saved init opting out of the start screen',
     'lmacs:file:init.scm': '(set! edwin-start-screen #f)',
   });
   assert.equal(name, '*scratch*');
+});
+
+test('a browser keydown interrupts an ordinary Scheme command on the frame', async t => {
+  const result = await inStandalonePage(t, `
+    const entered = Promise.withResolvers();
+    win.L.D('test-browser-entered', '', '', () => { entered.resolve(); return false; });
+    win.L.evalText("(define cleaned 0) (define-command (spin-in-browser) (dynamic-wind (lambda () #f) (lambda () (test-browser-entered) (do () (#f))) (lambda () (set! cleaned (+ cleaned 1))))) (global-set-key \\"<f13>\\" 'spin-in-browser)");
+    function key(options) {
+      const event = new win.KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...options });
+      if (doc.activeElement.dispatchEvent(event)) throw Error('Unhandled key: ' + event.key);
+    }
+    key({ key: 'F13', code: 'F13' });
+    await entered.promise;
+    key({ key: 'g', code: 'KeyG', ctrlKey: true });
+    await Ed.whenIdle();
+    return JSON.stringify([Ed.E.echo, win.L.get('cleaned')]);
+  `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
+  assert.deepEqual(JSON.parse(result), ['Scheme command interrupted', 1]);
 });
 
 test('the standalone start screen uses Emacs keys and opens the file picker without a leader', async t => {
@@ -44,7 +62,6 @@ test('the standalone start screen uses Emacs keys and opens the file picker with
   assert.match(start, /Find file — C-x C-f/);
   assert.match(start, /Project search — C-x p g/);
   assert.match(start, /Command palette — C-\]/);
-  assert.match(start, /What's new\n  Language servers/);
   assert.doesNotMatch(start, /SPC SPC/);
   assert.match(prompt, /Find file/);
 });

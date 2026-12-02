@@ -887,6 +887,35 @@ test('R4.15-R4.18 the image replicates: definitions arrive, on-server forms are 
   c.close();
 });
 
+test('a CLI image redefinition changes the same key in already attached frames', async t => {
+  const peer = await attachScheme(t);
+  const cli = await client({ kind: 'cli' });
+  t.after(() => cli.close());
+  const form = async (text: string) => {
+    const r = await cli.form(text);
+    assert.equal(r.error, undefined, JSON.stringify(r));
+    return r.value;
+  };
+  const dispatchBoth = async (expected: string) => {
+    const gen = (await cli.call('status')).value.imageGen;
+    await until(() => sync.gen >= gen && peer.replica.gen >= gen, `both frames at image generation ${gen}`);
+    await keys('C-c 7');
+    await peer.feed('C-c', '7');
+    assert.equal(L.get('image-key-result'), expected);
+    assert.equal(peer.l.get('image-key-result'), expected);
+    assert.equal(await form('image-key-result'), '#f', 'both commands ran locally, not in the daemon');
+  };
+  await form('(defvar image-key-result #f)');
+  await form('(define-command (image-key-probe) (set! image-key-result "first"))');
+  await form('(define-key global-map "C-c 7" image-key-probe)');
+  assert.equal(await form(`(map (lambda (row) (list (car row) (cadr row) (where-is-internal (car row))))
+                               (apropos-internal "^image-key-probe$"))`), '((image-key-probe command ("C-c 7")))');
+  assert.equal(await form('(procedure-source image-key-probe)'), '(lambda () (set! image-key-result "first"))');
+  await dispatchBoth('first');
+  await form('(define-command (image-key-probe) (set! image-key-result "second"))');
+  await dispatchBoth('second');
+});
+
 test('R4.27, R4.28 a :where server command runs on edwind; its edits come back as this frame\'s own and undo', async () => {
   const id = note('s.md', 'abc\n');
   const b = await sync.open(id); show(b);
@@ -1148,6 +1177,36 @@ test('R7.14, R7.17 bad_edit and stale_base recover: the buffer reopens and match
   assert.equal(b.text, await serverText(id));
   await type('iok'); await keys('ESC'); await settled(b);
   assert.match(b.text, /ok/); assert.equal(await serverText(id), b.text);
+});
+
+test('a daemon text face reaches late and live frames, but arbitrary Scheme data stays with the owner', async () => {
+  const id = note('styled-view.txt', 'abcdef'), c = await client();
+  try {
+    await c.open(id);
+    const run = async (form: string) => {
+      const r = await c.request({ t: 'call', buf: id, form, ctx: {} });
+      assert.equal(r.error, undefined, JSON.stringify(r.error));
+      return r.value;
+    };
+    await run(`(put-text-property 2 5 'target (lambda () 42)) (put-text-property 2 5 'face 'git-section)`);
+    const b = await sync.open(id); show(b);
+    const html = () => Ed.renderBuffer(b, { count: 1 })[0].html;
+    assert.match(html(), /class="git-section" data-o="1">bcd</, 'initial snapshot');
+    assert.equal(L.evalText(`(get-text-property 2 'target)`), false);
+    Ed.applyOps(b, [[0, '', '!']], 'local');
+    assert.match(html(), /class="git-section" data-o="2">bcd</, 'unacknowledged frame edit');
+    await settled(b);
+    assert.equal(await run(`((get-text-property 3 'target))`), '42');
+    await run(`(goto-char 1) (insert "?") (put-text-property 4 7 'face 'git-added)`);
+    await until(() => /class="git-added" data-o="3">bcd</.test(html()), 'versioned face after a daemon edit');
+    const meta = (ver: number, textFaces: unknown[]) => sync.sock.onmessage({ data: JSON.stringify({ t: 'meta', buf: id, ver, textFaces }) });
+    meta(b.sver, [[0, b.rope.length + 1, 'git-removed']]);
+    assert.match(html(), /class="git-added"/, 'out-of-bounds remote metadata cannot replace a valid projection');
+    await run(`(remove-text-property 4 7 'face)`);
+    await until(() => !html().includes('git-added'), 'face removed in attached frame');
+    meta(0, [[1, 4, 'git-removed']]);
+    assert.doesNotMatch(html(), /git-removed/, 'superseded metadata cannot resurrect a removed face');
+  } finally { c.close(); }
 });
 
 test('R9.12 anchors arrive in meta, move with local and remote edits, and anchor-add returns the id', async () => {

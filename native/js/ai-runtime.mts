@@ -387,6 +387,7 @@ function install() {
           let step: IteratorResult<SchemeValue, SchemeValue>;
           try {
             L.resetOps();
+            if (command) ts.sliceEnd = performance.now() + 8;
             step = writer ? Ed.withOrigin(writer, advance) : advance();
           } finally {
             if (!command) { buffer = E.current; E.current = oldBuffer; }
@@ -396,6 +397,15 @@ function install() {
           }
           if (step.done) { result.resolve(step.value); return; }
           if (step.value !== S.PREEMPT && !(step.value instanceof S.Block)) throw fail('Unexpected suspension in an AI job');
+          if (step.value === S.PREEMPT && command) {
+            await Ed.yieldCommand();
+            // External interruption takes priority. Don't consume a key for a resume it supersedes.
+            if (!pending) {
+              const error = Ed.takeCommandInterrupt(ts);
+              resume = error ? { error } : { value: undefined };
+            }
+            continue;
+          }
           const wait = step.value === S.PREEMPT ? delay(0) : step.value.promise;
           const interrupted = Promise.withResolvers<{ error: SchemeValue }>();
           cancelWait = interrupted.resolve;

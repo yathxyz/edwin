@@ -19,6 +19,7 @@ export interface PtySession {
   summary: PtySummary;
   ring: string; out: number; stream: number; inputs: string[]; program: null; inputFn: ((d: string) => void) | null;
   pendingInputs?: string[]; lastCode?: number; spawn?: HubMsg; shell?: string; cols?: number; rows?: number;
+  onKill?: () => void; // an integration fixture with a real child can terminate its PTY group
 }
 /* What a scripted program gets: write output, read input, wait. */
 export interface ProgramIO { write(d: string): void; input(fn: (d: string) => void): void; delay(ms: number): Promise<void>; sess: PtySession }
@@ -210,6 +211,7 @@ export class FakeHub {
       case 'pty.resize': return;
       case 'pty.kill': {
         if (!sess) return this.err(conn, rid, 'not_found', `no session ${sid}`);
+        if (sess.summary.alive) sess.onKill?.();
         if (sess.summary.alive) this.exitSession(sid, { code: null, signal: 1, reason: 'killed' });
         if (req.forget) { const epoch = sess.summary.createdAt; this.sessions.delete(sid); ok({}); this.gone(sid, epoch); return; }
         return ok({});

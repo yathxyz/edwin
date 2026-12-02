@@ -141,24 +141,32 @@ test('the project is the nearest directory up with a .git or a .jj, else the fil
 test('compile and local grep refuse SSH file, Dired, run and explicit directories', async () => {
   scratch();
   const b = E.current, remote = '/ssh:host:/project', n = proc.calls.length, accesses: string[] = [];
-  Ed.hooks.remoteFiles = { isPath: (p: string | null) => p?.startsWith('/ssh:'), parent: () => remote };
+  Ed.hooks.remoteFiles = {
+    isPath: (p: string | null) => p?.startsWith('/ssh:'), parent: () => remote,
+    list: async (dir: string) => ({ dir, home: '', entries: [] }),
+  };
   host.files = {
     cwd: root, resolve: (p: string) => { accesses.push(p); return p; },
     exists: (p: string) => { accesses.push(p); return false; },
   };
   const denied = (e: unknown) => isProcErr(e) && /SSH directory/.test(Ed.errorText(e));
+  let listing: Edwin;
   try {
     b.file = `${remote}/source`;
     await assert.rejects(Ed.compile.start('true'), denied);
-    b.file = null; b.dired = { dir: remote };
+    b.file = null;
+    await Ed.callWithEditorIO(L.intern('dired'), [remote]);
+    listing = E.current;
+    assert.equal(listing.mode, 'dired-mode');
     await assert.rejects(Ed.compile.grep('true'), denied);
-    delete b.dired; b.compile = { dir: remote };
+    Ed.setWindowBuffer(b); b.compile = { dir: remote };
     await assert.rejects(Ed.compile.start('true'), denied);
     await assert.rejects(Ed.compile.grep('true', remote), denied);
     assert.deepEqual(accesses, [], 'SSH paths never reach the local file system');
     assert.equal(proc.calls.length, n, 'no local command started');
   } finally {
-    b.file = null; delete b.dired; delete b.compile; delete Ed.hooks.remoteFiles; delete host.files;
+    if (listing) L.call('kill-buffer', [listing]);
+    b.file = null; delete b.compile; delete Ed.hooks.remoteFiles; delete host.files;
   }
 });
 
@@ -545,13 +553,23 @@ test('oversized resolved directories are not retained or used for relative diagn
   ]);
   assert.deepEqual(Ed.compile.errors('ignored.c:1:1: error: x\n', tooLong), []);
   const n = proc.calls.length;
-  host.files = { cwd: root, resolve: () => tooLong, exists: () => assert.fail('should not probe an oversized directory') };
+  const dir = fs.mkdtempSync(path.join(root, 'long-resolution-'));
+  const files = {
+    cwd: dir, truename: fs.realpathSync, resolve: (p: string) => path.resolve(dir, p),
+    exists: () => assert.fail('should not probe an oversized directory'),
+    tree: { list: (p: string) => ({ names: fs.readdirSync(p), identity: null }) },
+  };
+  host.files = files;
   const denied = (e: unknown) => isProcErr(e) && /directory path is too long/.test(Ed.errorText(e));
+  let listing: Edwin;
   try {
-    E.current.dired = { dir: root };
+    await Ed.callWithEditorIO(L.intern('dired'), [dir]);
+    listing = E.current;
+    assert.equal(listing.mode, 'dired-mode');
+    files.resolve = () => tooLong;
     await assert.rejects(Ed.compile.start('true'), denied);
     await assert.rejects(Ed.compile.grep('rg needle', tooLong), denied);
-  } finally { delete E.current.dired; delete host.files; }
+  } finally { if (listing) L.call('kill-buffer', [listing]); delete host.files; }
   assert.equal(proc.calls.length, n);
 });
 

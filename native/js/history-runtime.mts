@@ -90,7 +90,7 @@ export function installStandaloneHistory(protectedPath: (file: string) => boolea
   let timer: number | undefined;
   const fail = (message: string): never => L.signal('user-error', message);
   const enabled = () => !Ed.host.private && L.truthy(L.get('local-history-enabled'));
-  const eligible = (b: EdBuffer) => b.file && !b.shared && !b.dired && !b.fileFormat?.binary && !hooks.remoteFiles?.isPath(b.file);
+  const eligible = (b: EdBuffer) => b.file && !b.shared && !b.directory && !b.fileFormat?.binary && !hooks.remoteFiles?.isPath(b.file);
   const fileKey = (file: string) => H.truename(file);
   const localRename = (s: Tracked, b: EdBuffer) => s.name !== b.file;
   const unavailable = () => new Error('This buffer has no retained local file history');

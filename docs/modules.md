@@ -78,6 +78,25 @@ On Unix, Edwin flushes staged files and directories before publication and makes
 before changing the active pointer. Managed-store changes are unavailable on Windows because Edwin
 cannot guarantee durable directory publication there. Listing and hand-placed loading still work.
 
+## Folding lines in a view
+
+`(make-fold start end [buffer])` returns a closed fold. Both positions count UTF-16
+code units from one and must point **at newlines**: the end of the visible heading,
+and the end of the last hidden line. Supplied ranges must be disjoint, even when open.
+For example, in `"H\nbody\nend"`, `(make-fold 2 7)` leaves `H` and `end` visible.
+
+Use `(fold-open fold)`, `(fold-close fold)`, `(fold-toggle fold)` and `(delete-fold fold)`.
+The existing `(fold-hidden-p [pos])` tests the current buffer, and `(fold-ranges [buffer])`
+lists the closed ranges. The outline keys use the same targets. As in a TypeScript
+transcript view, an edit invalidates all supplied folds, including open ones. Create
+fresh handles after redrawing the text; a stale handle signals an error rather than
+affecting a new range at the old offsets. Folds do not change the text or enter undo.
+
+`make-fold` affects only the editor image that evaluates it. Folds created on
+edwind (`edwinclient -e` or ordinary `M-:`) are **not displayed in attached
+frames**, even when the buffer is shared. To fold the text in an attached frame,
+evaluate `make-fold` in that frame (for example with `M-x eval-in-frame`).
+
 ## Waiting for local I/O from Scheme
 
 Standalone desktop commands can opt in with `(set-command-cooperative! 'my-command)`
@@ -87,6 +106,63 @@ without blocking redisplay. `argv` is a list of literal strings; no shell is inv
 The result vector contains status, exit code (or `#f`), UTF-8 stdout, stderr and an error
 string. With an output filename, a successful command saves raw stdout to a new file
 instead. `(parse-json text)` decodes JSON objects to string-keyed alists and arrays to lists.
+For a call that **returns immediately** in an ordinary command, see
+[`process-run-async`](threads.md#asynchronous-processes). It also works in daemon Scheme.
+
+In a frame, Dired is a Scheme caller of these blocking file and prompt operations.
+Mark the **outer command**, not just the command it calls:
+
+```scheme
+(define-command (visit-project-files)
+  (dired "~/src/")
+  (message "Directory listing ready"))
+(set-command-cooperative! 'visit-project-files)
+```
+
+In a suspending evaluation, `(call-with-editor-io proc arg ...)` runs `proc`
+on the caller's thread and returns its value or signals its error. It does not
+start a background task; a synchronous caller still gets `cannot-block` from it
+and from raw blocking primitives such as `file-list-directory`.
+
+From an ordinary command, synchronous frame hook or frame timer, `(dired dir)`,
+`(find-file dir)` and `(call-interactively 'dired-jump)` return an unspecified value
+and open the listing between commands. In general, `call-interactively` defers a
+cooperative command when the caller cannot wait. Errors from deferred work go to
+the echo area, not to the caller. Mark the outer command if it needs the result
+before continuing; marking a hook or timer procedure does not make its delivery
+cooperative.
+
+## Styling buffer text and attaching data
+
+`(put-text-property start end property value [buffer])` sets a symbol-named
+property on the half-open range `[start, end)` and returns `value`. Positions
+count UTF-16 code units from one, as for `buffer-substring`. The default buffer
+is current. `(get-text-property pos property [buffer])` returns the value on
+the character at `pos`, or `#f` if absent. `(remove-text-property start end
+property [buffer])` returns `#t` if it removed any part of that property.
+
+```scheme
+(put-text-property 1 8 'face 'git-section)
+(put-text-property 1 8 'target (vector 'commit "84adff2"))
+(get-text-property (point) 'target)
+```
+
+`face` takes a built-in face name (symbol or string), e.g. `git-section`,
+`git-added`, `git-removed`, `diff-word`, `dired-dir` or `kw`. It replaces the
+syntax face without covering the selection or cursor. Other keys accept any
+Scheme value by reference, including procedures. Overwriting or removing part
+of a range preserves both flanks and other keys. An insertion inside a range
+extends it; one at either boundary stays outside. Deleting the covered text
+drops the property. Properties are not saved to files or copied as text, and
+setting them does not mark a buffer modified or enter text undo.
+There can be up to 32,768 face runs per buffer so their display metadata fits
+on the frame connection; this limit does not apply to other properties.
+
+In a shared buffer, a daemon-side face (set with `edwinclient -e` or normal
+`M-:`) is displayed in attached frames. Only the face name and positions
+cross the connection, not the associated Scheme objects: read those in the
+image that owns them. `M-x eval-in-frame` sets a frame-local face which takes
+precedence in that frame. Remove a property in the image that set it.
 
 ## Inline widgets
 

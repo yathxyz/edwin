@@ -10,7 +10,7 @@ async function openDevice(kind: 'file' | 'directory') {
     : 'This browser cannot open device folders. Use import-device-file for an individual file.');
   const path = await files!.pick(kind);
   if (path === null) return false;
-  return kind === 'file' ? Ed.openLocalFile(path, true) : L.call('dired', [path]);
+  return kind === 'file' ? Ed.openLocalFile(path, true) : Ed.callWithEditorIO(L.intern('dired'), [path]);
 }
 L.CMD('open-device-file', '', '', 'Open a device file with permission to save changes back to it.', () => openDevice('file'));
 L.CMD('open-device-folder', '', '', 'Open a device folder in Dired, with permission to edit its files.', () => openDevice('directory'));
@@ -41,7 +41,7 @@ L.CMD('import-device-file', '', '', 'Copy a device file into Browser files and v
 /* The confirmation click, not a command, macro, timer or window load, starts a download. */
 L.CMD('download-buffer', '', '', 'Offer to download the current text buffer to the device.', () => {
   const b = Ed.E.current, owner = Ed.E.frame;
-  if (b.fileFormat?.binary || b.dired) return L.signal('user-error', 'This buffer is not an editable text file');
+  if (b.fileFormat?.binary || b.directory) return L.signal('user-error', 'This buffer is not an editable text file');
   const doc = owner?.root?.ownerDocument ?? document;
   const dialog = doc.createElement('dialog'), form = doc.createElement('form');
   const title = doc.createElement('p'), save = doc.createElement('button'), cancel = doc.createElement('button');

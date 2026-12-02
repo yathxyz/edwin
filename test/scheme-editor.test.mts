@@ -17,7 +17,7 @@ writeFileSync(join(configDir, 'init.scm'), `
 (defvar user-init-loaded #t "Set by the user's init.scm.")
 `);
 writeFileSync(join(configDir, 'lisp', 'greet.scm'), `(define (greet who) (string-append "hello " who)) (provide 'greet)`);
-const ed = await startEdwin({ configDir });
+const ed = await startEdwin({ configDir, mode: 'gen' });
 const ev = (src: string) => ed.eval(src);
 const sym = (v: SchemeValue) => (v && v.name !== undefined ? v.name : v);
 let n = 0;
@@ -72,6 +72,33 @@ test('exact search preserves string offsets beyond the int32 range', async t => 
     assert.equal(ev(`(search-${dir} "A" #f #t)`), result);
     assert.equal(b.pt, result === false ? point : result - 1);
   });
+});
+
+test('text properties split and follow edits without copying Scheme values', async () => {
+  await fresh('abcdef');
+  const b = ed.E.current, ver = b.ver;
+  ev(`(define target (vector 'commit (lambda () 42)))
+      (put-text-property 2 6 'target target)
+      (put-text-property 3 5 'face 'git-section)
+      (put-text-property 4 5 'target 'other)`);
+  assert.equal(ev(`(eq? (get-text-property 2 'target) target)`), true);
+  assert.equal(sym(ev(`(get-text-property 4 'target)`)), 'other');
+  assert.equal(ev(`((vector-ref (get-text-property 5 'target) 1))`), 42);
+  assert.equal(ev(`(get-text-property 6 'target)`), false);
+  assert.equal(b.ver, ver, 'display and data are not text edits');
+  assert.equal(ev(`(remove-text-property 3 4 'target)`), true);
+  assert.equal(ev(`(remove-text-property 3 4 'target)`), false);
+  assert.equal(sym(ev(`(get-text-property 3 'face)`)), 'git-section');
+  ev(`(goto-char 3) (insert "!") (goto-char 5) (insert "?") (goto-char 7) (insert ".")`);
+  assert.equal(ed.text(), 'ab!c?d.ef');
+  for (const p of [3, 7, 8]) assert.equal(ev(`(get-text-property ${p} 'face)`), false);
+  for (const p of [4, 5, 6]) assert.equal(sym(ev(`(get-text-property ${p} 'face)`)), 'git-section');
+  ev(`(delete-region 3 6)`);
+  assert.equal(sym(ev(`(get-text-property 3 'face)`)), 'git-section');
+  ev(`(delete-region 3 4) (goto-char 3) (insert "d")`);
+  assert.equal(ev(`(get-text-property 3 'face)`), false, 'a completely deleted run stays gone');
+  assert.throws(() => ev(`(put-text-property 0 2 'face 'git-added)`));
+  assert.throws(() => ev(`(put-text-property 1 2 'face "git-section\\" onclick=\\"")`));
 });
 
 test('markers: before and after insertion types, point is an after marker (R6.11)', async () => {
@@ -270,8 +297,12 @@ test('an active mode dispatches redefined global key and hook procedures', async
       (add-hook! 'live-mode-hook live-hook)
       (define-key live-mode-map "C-c 7" live-key)`);
   await ed.keys('C-c 7');
+  ev(`(set-car! (car (cddr (procedure-source live-key))) 'error)`);
+  assert.equal(ev(`(equal? (procedure-source live-key) '(lambda () (run-hooks 'live-mode-hook) (insert "old")))`), true);
+  assert.equal(ev(`(procedure-source command?)`), false, 'host primitives have no lambda source');
   ev(`(define (live-hook) (set! live-edits (cons 'new-hook live-edits)))
       (define-command (live-key) (run-hooks 'live-mode-hook) (goto-char (point-max)) (insert " new"))`);
+  assert.equal(ev(`(equal? (procedure-source live-key) '(lambda () (run-hooks 'live-mode-hook) (goto-char (point-max)) (insert " new")))`), true);
   await ed.keys('C-c 7');
   assert.equal(ed.text(), 'old new');
   assert.equal(ev('(equal? live-edits (quote (new-hook old-hook)))'), true);
@@ -398,6 +429,19 @@ test('define-derived-mode: parent keymap, hooks parent first, derived-mode-p', a
 test('frames: a headless runtime has none', () => {
   assert.equal(ev('(selected-frame)'), false);
   assert.equal(ev('(frame-list)'), ed.L.NIL);
+});
+
+test('process-run-async refuses browser execution, image replay and per-cursor replay before launch', async () => {
+  const form = `(process-run-async '("unexpected-process"))`;
+  const host = ed.Ed.host, kind = host.kind;
+  await fresh('two');
+  ev('(goto-char 1) (add-cursor 2)');
+  try {
+    host.kind = 'browser';
+    assert.throws(() => ev(form), /web frame cannot start a process/);
+    await assert.rejects(async () => ev(`(for-each-cursor (lambda () ${form}))`), /cannot start a process during replay/);
+    assert.throws(() => ed.Ed.proc.replay(() => ev(form)), /cannot start a process during replay/);
+  } finally { host.kind = kind; ev('(remove-cursor 2)'); }
 });
 
 test('require loads a feature from ~/.config/edwin/lisp; the shipped files are features (R4.10)', () => {
@@ -532,6 +576,199 @@ test('local REPL settles a failed value preview and accepts the next form', () =
     submitRepl(b, '(+ 31900 27)');
     assert.match(b.text, /\n31927\nscheme> $/);
   } finally { ed.L.call('kill-buffer', [b]); }
+});
+
+test('a Scheme command sequences two minibuffer waits and receives live input changes', async () => {
+  await fresh();
+  ev(`(define input-changes '())
+      (define input-result #f)
+      (define io-context (make-parameter "outside"))
+      (define-command (test-editor-io)
+        (parameterize ((io-context "inside:"))
+          (set! input-result
+            (call-with-editor-io
+              (lambda ()
+                (let ((text (read-minibuffer-string "New text: " "a"
+                              (lambda (s) (set! input-changes (cons s input-changes))))))
+                  (and (y-or-n-p "Apply?") (string-append (io-context) text))))))))
+      (set-command-cooperative! 'test-editor-io)
+      (global-set-key "<f13>" 'test-editor-io)`);
+  await ed.keys('<f13>');
+  await ed.keys('b RET y');
+  assert.equal(ev('input-result'), 'inside:ab');
+  assert.equal(ev(`(equal? input-changes '("ab" "a"))`), true);
+});
+
+test('ordinary interactive Scheme type errors print the full irritant', async () => {
+  const text = 'long irritant '.repeat(40);
+  ev(`(define-command (test-command-type-error) (car ${JSON.stringify(text)}))`);
+  await assert.rejects(ed.Ed.callInteractively(ed.L.intern('test-command-type-error')),
+    (e: Error) => e.message.includes(text));
+});
+
+test('resuming a command operand preserves its operator and evaluates each argument once', async () => {
+  const entered = Promise.withResolvers<void>();
+  let release = false;
+  ed.L.D('test-slice-ready?', '', '', () => { entered.resolve(); return release; });
+  ev(`(define (test-slice-value) 0)
+      (define test-arg-log '())
+      (define (test-arg x) (set! test-arg-log (cons x test-arg-log)) x)
+      (define test-combine list)
+      (define-command (test-sliced-operands)
+        (test-combine (test-arg 1) (test-slice-value) (test-arg 3)))
+      (define (test-slice-value)
+        (do () ((test-slice-ready?)))
+        (set! test-combine +)
+        (test-arg 2))`);
+  const result = ed.Ed.callInteractively(ed.L.intern('test-sliced-operands'));
+  await entered.promise;
+  release = true;
+  assert.equal(ed.L.S.write(await result), '(1 2 3)');
+  assert.equal(ed.L.S.write(ev('test-arg-log')), '(3 2 1)');
+});
+
+test('a real C-g interrupts a generator-compiled interactive body and runs Scheme cleanup', { timeout: 2000 }, async () => {
+  await fresh();
+  const entered = Promise.withResolvers<void>();
+  ed.L.D('test-enter-command-loop', '', '', () => { entered.resolve(); return false; });
+  ev(`(define test-spin-cleanups 0)
+      (define test-spin-condition #f)
+      (define-command (test-spin-inner)
+        (dynamic-wind (lambda () #f)
+          (lambda () (test-enter-command-loop) (let loop () (loop)))
+          (lambda () (set! test-spin-cleanups (+ 1 test-spin-cleanups)))))
+      (define-command (test-spin-outer)
+        (guard (e ((error? e) (set! test-spin-condition 'error))
+                  ((command-interrupted? e) (set! test-spin-condition (quit? e))))
+          (call-interactively 'test-spin-inner)))
+      (global-set-key "<f13>" 'test-spin-outer)`);
+  assert.equal(ed.L.S.mode, 'gen');
+  ed.Ed.feedKey('<f13>');
+  await entered.promise;
+  // The body has started; this key was not already in the queue when it was called.
+  ed.Ed.feedKey('C-g');
+  await ed.Ed.whenIdle();
+  assert.equal(ev('test-spin-condition'), true, 'C-g bypasses error? but is a catchable quit');
+  assert.equal(ev('test-spin-cleanups'), 1);
+  assert.equal(ed.E.lastCommand.name, 'test-spin-outer', 'the quit key did not run a second command');
+});
+
+// Yield one real host input turn at a known program point. Even a swallowed key lets the
+// command finish, so these regressions fail an assertion rather than leaving a spinning editor.
+function commandCheckpoints(name: string, count: number) {
+  const entered = Array.from({ length: count }, () => Promise.withResolvers<void>());
+  const proc = ed.L.D(name, 'INDEX', '', () => assert.fail('command checkpoint ran synchronously'));
+  proc.slicesCalls = true;
+  proc.gen = function* ([index]: [number]) { entered[index].resolve(); yield ed.L.S.PREEMPT; return false; };
+  return entered.map(x => x.promise);
+}
+
+test('a command catches three separately delivered C-g keys', { timeout: 2000 }, async () => {
+  const turns = commandCheckpoints('test-repeat-quit-turn', 3);
+  ev(`(define test-caught-keys '())
+      (define-command (test-repeat-quit)
+        (do ((i 0 (+ i 1))) ((= i 3))
+          (guard (e ((command-interrupted? e) (set! test-caught-keys (cons i test-caught-keys))))
+            (test-repeat-quit-turn i))))
+      (global-set-key "<f15>" 'test-repeat-quit)`);
+  ed.Ed.feedKey('<f15>');
+  for (const entered of turns) { await entered; ed.Ed.feedKey('C-g'); }
+  await ed.Ed.whenIdle();
+  assert.equal(ed.L.S.write(ev('test-caught-keys')), '(2 1 0)');
+  assert.equal(ed.E.lastCommand.name, 'test-repeat-quit');
+});
+
+for (const target of ['guard', 'escape', 'uncaught'] as const) {
+  test(`C-g queued during ${target} interrupt cleanup is delivered after unwind`, { timeout: 2000 }, async () => {
+    const [body, cleanup] = commandCheckpoints('test-wind-turn', 3);
+    const wind = `(unwind-protect (test-wind-turn 0)
+                    (guard (e (else #f)) (error "caught inside cleanup"))
+                    (test-wind-turn 1)
+                    (set! test-quit-cleaned #t))`;
+    const protectedBody = target === 'guard' ? `(guard (e ((command-interrupted? e) #f)) ${wind})`
+      : target === 'escape' ? `(call/ec (lambda (k) (with-exception-handler k (lambda () ${wind}))))` : wind;
+    ev(`(define test-quit-cleaned #f)
+        (define test-quit-after #f)
+        (define-command (test-wind-command)
+          ${protectedBody}
+          (guard (e ((command-interrupted? e) (set! test-quit-after #t))) (test-wind-turn 2)))
+        (global-set-key "<f15>" 'test-wind-command)`);
+    ed.Ed.feedKey('<f15>');
+    await body;
+    ed.Ed.feedKey('C-g');
+    await cleanup;
+    if (target === 'uncaught') ed.Ed.feedKey('C-x');
+    ed.Ed.feedKey('C-g');
+    await ed.Ed.whenIdle();
+    assert.equal(ev('test-quit-cleaned'), true);
+    if (target === 'uncaught') {
+      assert.equal(ev('test-quit-after'), false);
+      assert.equal(ed.E.pendingKeys, '', 'the command loop received C-x followed by its queued C-g');
+      assert.equal(ed.E.echo, 'Quit');
+    } else assert.equal(ev('test-quit-after'), true, 'the resumed command received the queued key');
+  });
+}
+
+test('a normal dynamic-wind after-thunk is still interruptible', { timeout: 2000 }, async () => {
+  const [after] = commandCheckpoints('test-normal-after-turn', 1);
+  ev(`(define test-normal-after #f)
+      (define-command (test-normal-wind)
+        (guard (e ((command-interrupted? e) (set! test-normal-after 'interrupted)))
+          (unwind-protect #t (test-normal-after-turn 0) (set! test-normal-after 'finished))))
+      (global-set-key "<f15>" 'test-normal-wind)`);
+  ed.Ed.feedKey('<f15>');
+  await after;
+  ed.Ed.feedKey('C-g');
+  await ed.Ed.whenIdle();
+  assert.equal(sym(ev('test-normal-after')), 'interrupted');
+});
+
+test('C-g throws into an endless cooperative I/O wait and runs cleanup', { timeout: 2000 }, async () => {
+  const entered = Promise.withResolvers<void>(), pending = Promise.withResolvers<void>();
+  ed.L.D('test-endless-io', '', '', () => { entered.resolve(); return pending.promise; });
+  ev(`(define test-wait-cleaned #f)
+      (define test-wait-quit #f)
+      (define-command (test-endless-command)
+        (guard (e ((command-interrupted? e) (set! test-wait-quit #t)))
+          (unwind-protect (call-with-editor-io test-endless-io)
+            (set! test-wait-cleaned #t))))
+      (set-command-cooperative! 'test-endless-command)
+      (global-set-key "<f14>" 'test-endless-command)`);
+  ed.Ed.feedKey('<f14>');
+  await entered.promise;
+  ed.Ed.feedKey('C-g');
+  // Never finish the I/O on the success path; release a broken runner after a bounded wait.
+  const timeout = setTimeout(pending.resolve, 200);
+  try {
+    await ed.Ed.whenIdle();
+    assert.equal(ev('test-wait-quit'), true);
+    assert.equal(ev('test-wait-cleaned'), true);
+    assert.equal(ed.E.lastCommand.name, 'test-endless-command');
+  } finally { clearTimeout(timeout); }
+});
+
+test('a Scheme command returning a foreground wait gets quit before an unrelated live evaluation', { timeout: 2000 }, async () => {
+  await fresh();
+  const live = Promise.withResolvers<void>(), work = Promise.withResolvers<void>(), waiting = Promise.withResolvers<void>();
+  liveBlock('test-other-live-evaluation', live.promise);
+  const evaluation = evaluateLive('(begin (test-other-live-evaluation) 42)');
+  const wait = ed.L.D('test-foreground-wait', '', '', () => {
+    const result = ed.Ed.jobs.waitFor(work.promise);
+    waiting.resolve();
+    return result;
+  });
+  // Like native job-wait, this primitive has a different entry in suspending evaluators.
+  wait.gen = function* (): Generator<unknown, unknown, unknown> { return yield new ed.L.S.Block(work.promise, 'the cooperative job'); };
+  ev(`(define-command (test-wait-on-owner) (test-foreground-wait))
+      (global-set-key "<f14>" 'test-wait-on-owner)`);
+  ed.Ed.feedKey('<f14>');
+  await waiting.promise;
+  ed.Ed.feedKey('C-g');
+  await ed.Ed.whenIdle();
+  assert.equal(ed.E.echo, 'Quit');
+  work.resolve();
+  live.resolve();
+  assert.equal((await evaluation).value, 42);
 });
 
 test('C-g interrupts live Scheme without swallowing a pending prefix', { timeout: 2000 }, async () => {

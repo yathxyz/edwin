@@ -58,12 +58,63 @@ Re-enter the mode to apply new buffer-local setup.
 Update existing maps with `define-key`; if you replace a map object, re-evaluate definitions
 that inherited the previous object.
 
+From a shell, `edwinclient -e` inspects the daemon image, not the private state of a particular
+frame. This example installs a demo command, lists its bindings, inspects it, then replaces it:
+
+```sh
+edwinclient -e '(define-command (demo-greet) (message "Hello"))' \
+               '(define-key global-map "C-c 7" demo-greet)'
+edwinclient -e '(map (lambda (row) (list (car row) (where-is-internal (car row))))
+                     (filter (lambda (row) (eq? (cadr row) (quote command)))
+                             (apropos-internal "^demo-")))'
+edwinclient -e '(procedure-source demo-greet)'
+edwinclient -e '(define-command (demo-greet) (message "Hello again"))'
+```
+
+`apropos-internal` takes a regexp; `""` matches all names. `where-is-internal` reports the
+bindings in the daemon's selected buffer; `lookup-key` queries a particular keymap.
+`procedure-source` takes a procedure and returns its retained lambda as data, or `#f` when
+there is no Scheme source. It does not reconstruct comments, a docstring, the interactive
+spec or captured values. Use `procedure-documentation` for the docstring and
+`find-definition-location` for a recorded file and line.
+
+Edwind journals successful top-level `define-command` and `define-key` forms and sends them
+in order to attached frames. The next local key dispatch uses the new definition; later
+frames replay it on attach. A `begin` mixing definitions with ordinary calls is not journaled.
+
 Redefinition does not rewrite an active stack frame, a captured lexical binding, a saved procedure
 object, a procedure copied into another binding, or a macro expansion in code already compiled.
 Re-evaluate callers after modifying a macro, and re-register anonymous callbacks when replacing
 them. `defvar` and `defcustom` keep existing values; use `set!` to change one. Existing record
 instances keep their original type. Host primitives and native modules are not hot-replaced by
 editing their implementation source.
+
+## Where new behaviour goes
+
+Start new editor behaviour in Scheme: commands, modes, bindings, prompts, view layout and face selection.
+Keep mechanisms in TypeScript/Rust: storage, rendering, protocols, filesystem authority and measured hot loops.
+When Scheme needs a mechanism, expose a general operation and test it independently of the mode.
+
+For example, `scm/dired.scm` decides which entries a command acts on and when deletion needs a second
+confirmation. `scm/dired-view.scm` chooses the sort, mark column, file details, link annotation and faces.
+The host supplies raw directory snapshots, anchored file operations, path completion and a bulk table writer.
+Neither visiting nor deleting parses a displayed filename. In an attached listing, try
+`edwinclient -e '(procedure-source dired-mark)'`; a replacement `define-command` reaches the open frame.
+
+Measured on Linux x86-64 (Core i5-13500), release terminal build, 3,000 empty files in a temporary
+directory, warm filesystem. Each sample starts a fresh frame and presses `RET` on the directory in
+its parent listing. The endpoint is the first 80×24 terminal draw showing the entries. Attached runs
+use a real edwind over a Unix socket. Medians of nine pairs, alternating which version runs first:
+
+| Frame | RET to draw, 0.6.0 → 0.6.1 | Longest non-poll interval on frame thread |
+|---|---:|---:|
+| Standalone | 15.94 → 15.44 ms | 15.46 → 15.10 ms |
+| Attached | 19.57 → 18.41 ms | 9.65 → 8.56 ms |
+
+The initial Scheme view took 20.85 and 26.67 ms respectively. The general table operations now
+format repeated metadata once, broadcast uniform columns and install text and face ranges in one
+edit. Slow local metadata scans give the event loop a turn between batches. These measurements
+are not a bound on a cold or remote filesystem.
 
 ## Stepping and interruption
 
@@ -82,8 +133,42 @@ and returns during Scheme evaluation, with indentation by call depth. `M-x schem
 Tail calls replace their caller's stack frame, so stepping out follows the actual stack. The trace
 logs a tail transfer (`↪`) immediately rather than retaining a pending return for a dead frame.
 
-The Scheme scheduler runs evaluation in bounded generator slices. It yields at evaluator safe
-points to let the editor process input, then unwinds the evaluator on `C-g`; the editor and any
-changes already made stay in place. In daemon mode the frame sends an interrupt for the pending
-request. Cleanup continues cooperatively without stopping at breakpoints. Interrupting Scheme
-is not forced preemption of a synchronous host or native primitive.
+**Source evaluation and the REPL** use bounded generator slices. `C-g` aborts the
+live evaluation (an attached frame sends an interrupt for its pending request).
+Cleanup continues cooperatively without stopping at breakpoints. Changes made to
+the editor before the interrupt remain in effect.
+
+**Interactive commands** keep ownership of key dispatch. Browser, native standalone
+and attached frames use the generator evaluator. Their ordinary Scheme commands
+use compiled bodies, not the live debugger. Short commands need no timer turn;
+long commands yield at Scheme safe points so the host can receive `C-g`. `C-g`
+does not interrupt the cleanup of an interrupt already being unwound. A key
+received then stays queued. Once a handler finishes normally, a later safe point
+can deliver the next interrupt. A prompt or foreground job wait has its own quit
+behavior. `init.scm` commands need no cooperative-I/O opt-in for interruption.
+
+The default headless editor uses the direct evaluator, as do Scheme pool workers.
+An ordinary direct command runs synchronously: it retains the evaluator watchdog
+but does **not** poll for `C-g` while running. See [threads](threads.md#timers-and-shared-buffers)
+for edits that can arrive during a generator command's yield.
+
+`command-interrupted` is a subtype of `quit`, not `error`. An `error?` guard lets
+it through. A `command-interrupted?`, `quit?`, or catch-all (`else` or `#t`)
+clause still catches it; re-raise it if the command should stop.
+
+**In edwind**, `C-g` in the calling frame requests the existing daemon `quit`
+condition. A separate `edwinclient -e` can instead deliver `command-interrupted`
+to the command on its owner thread. Inspect `(map (lambda (t) (list (thread-number t)
+(thread-name t))) (all-threads))`, then, for example, interrupt thread 17 if
+it is still running:
+
+```scheme
+(let ((t (find (lambda (t) (= (thread-number t) 17)) (all-threads))))
+  (and t (thread-interrupt t (make-condition 'command-interrupted "Interrupted by client"))))
+```
+
+These are Scheme safe points, not forced preemption inside a synchronous host
+or native primitive (including Scheme callbacks it invokes synchronously).
+This includes an already compiled call that inlined a synchronous primitive: if
+you redefine that primitive as a Scheme procedure that must suspend, re-evaluate
+the calling definition too.
