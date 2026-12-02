@@ -96,26 +96,28 @@
       (format "~a ~a" (length es) plural)))
 (define (dired--delete es)
   (let ((buf (current-buffer)) (fs dired-backend) (dir (dired--dir))
-        (identity (vector-ref dired-listing 3)) (done 0))
+        (identity (vector-ref dired-listing 3)) (done 0) (finished? #f))
     (unless identity (user-error "This listing cannot safely delete files"))
     (if (not (y-or-n-p (format "Delete ~a?" (dired--describe-targets es "files"))))
         (message "Nothing deleted")
         (begin
           ;; A successful removal changes the directory identity. Don't obtain a new
           ;; one by pathname between files, or after asking the recursive question.
-          (guard (err (else (when (> done 0) (guard (ignored (else #f)) (dired--refresh buf #f)))
-                            (raise err)))
-            (for-each
-             (lambda (e)
-               (let* ((name (vector-ref e 0)) (r (file-remove-at! fs dir identity name #f)))
-                 (when (and (not (vector-ref r 0))
-                            (string=? "yes" (string-trim (read-minibuffer-string
-                                                          (format "~a is not empty. Delete it and everything in it? (yes or no) " (file-path-display name))
-                                                          "" #f #t))))
-                   (set! r (file-remove-at! fs dir identity name #t)))
-                 (when (vector-ref r 0) (set! identity (vector-ref r 1)) (set! done (+ done 1)))))
-             es))
-          (dired--refresh buf #f)
+          (unwind-protect
+           (begin
+             (for-each
+              (lambda (e)
+                (let* ((name (vector-ref e 0)) (r (file-remove-at! fs dir identity name #f)))
+                  (when (and (not (vector-ref r 0))
+                             (string=? "yes" (string-trim (read-minibuffer-string
+                                                           (format "~a is not empty. Delete it and everything in it? (yes or no) " (file-path-display name))
+                                                           "" #f #t))))
+                    (set! r (file-remove-at! fs dir identity name #t)))
+                  (when (vector-ref r 0) (set! identity (vector-ref r 1)) (set! done (+ done 1)))))
+              es)
+             (set! finished? #t))
+           (if finished? (dired--refresh buf #f)
+               (when (> done 0) (ignore-errors (dired--refresh buf #f)))))
           (message "Deleted ~a of ~a" done (length es))))
     #f))
 (define-command (dired-do-delete)
@@ -138,9 +140,9 @@
       (user-error "Cannot transfer between local and SSH directories"))
     (unless (or single? (file-directory? fs dst))
       (user-error "~a is not a directory" (file-path-abbreviate dst home)))
-    (guard (err (else (dired--refresh buf at) (raise err)))
-      (for-each (lambda (e) (operation fs (file-path-join dir (vector-ref e 0)) dst)) es))
-    (dired--refresh buf at)
+    (unwind-protect
+     (for-each (lambda (e) (operation fs (file-path-join dir (vector-ref e 0)) dst)) es)
+     (dired--refresh buf at))
     (message "~a ~a to ~a" past subject (file-path-abbreviate dst home))
     #f))
 (define-command (dired-do-rename)
@@ -154,12 +156,12 @@
   (dired--require-listing)
   (call-with-editor-io
    (lambda ()
-     (let* ((dir (dired--dir)) (prefix (file-path-join dir ""))
-            (p (file-path-strip-slash (read-directory-path "Create directory: " dir dired-backend dired-backend))))
+     (let* ((buf (current-buffer)) (fs dired-backend) (dir (dired--dir)) (prefix (file-path-join dir ""))
+            (p (file-path-strip-slash (read-directory-path "Create directory: " dir fs fs))))
        (unless (eq? (file-path-remote? p) (file-path-remote? dir))
          (user-error "Cannot switch between local and SSH directories"))
-       (file-mkdir! dired-backend p)
-       (dired--refresh (current-buffer)
+       (file-mkdir! fs p)
+       (dired--refresh buf
                        (and (string-prefix? prefix p)
                             (car (string-split (substring p (string-length prefix) (string-length p)) #\/))))))))
 (define-command (dired-copy-filename-as-kill)

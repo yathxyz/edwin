@@ -140,6 +140,16 @@ test('D deletes after y; a directory that is not empty takes a typed yes; d and 
   assert.match(messages(), /Deleted 1 of 1/);
 });
 
+test('quitting a recursive confirmation refreshes entries already deleted in the same batch', async () => {
+  fs.mkdirSync(at('partial/empty'), { recursive: true }); put('partial/full/keep.txt');
+  await dired('partial');
+  goTo('empty'); await keys('m m D'); await type('y');
+  assert.match(E.mini.prompt, /full is not empty/);
+  await keys('C-g');
+  assert.deepEqual(names(), ['full']);
+  assert.ok(fs.existsSync(at('partial/full/keep.txt')));
+});
+
 test('recursive confirmation never deletes from a directory substituted for the served listing', async () => {
   put('stale/inbox/full/report.md', 'listed\n');
   put('stale/archive/full/report.md', 'not listed\n');
