@@ -487,6 +487,8 @@ use Brain's paginated HTTP API directly, with `BRAIN_URL` (HTTPS or loopback HTT
 `tasks --offset` instead. See [standalone Brain configuration](docs/standalone.md#brain).
 
 `SPC n r f` finds and opens nodes, `SPC n r i` inserts links, and `SPC n r b` shows backlinks.
+The Node prompt also accepts Brain task references such as `task:20261201-151207`
+and legacy references such as `task:45`.
 `M-x brain-new-note` opens a fileless Markdown draft; saving creates or updates the held note.
 `SPC m a` opens the agenda or open tasks, `SPC o` captures a task, and `M-x brain-task-add` adds
 one directly. All three work in standalone `edwin` and in attached frames; `C-c C-c` submits

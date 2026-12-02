@@ -43,7 +43,7 @@ fn standalone_agenda_paginates_and_follows_external_changes() {
     fs::write(dir.join("tasks-revised"), "").unwrap();
     t.wait_for(from, b"Revised page two task");
     dump(&mut t);
-    assert!(read(dir.join("row.out")).contains("NEXT Revised page two task"));
+    assert!(read(dir.join("row.out")).contains("task:20261201-151208 NEXT Revised page two task"));
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
 }
@@ -202,6 +202,10 @@ fn standalone_capture_and_minibuffer_add_use_brain_on_path() {
 fn actions_confirm_argv_and_rollback_without_blocking_terminal_input() {
     let (dir, mut t) = fixture("brain-status-actions");
     go(&mut t, "Alpha next task");
+    dump(&mut t);
+    let status = read(dir.join("status.out"));
+    assert!(status.contains("task:20261201-151207  NEXT  Alpha next task"), "{status}");
+    assert!(status.contains("task:3  NEXT  Beta next task"), "{status}");
     let saved = b"Saved 1/1 Brain item(s)";
     action(&mut t, "d2026-12-04\r", saved);
     argv(&dir, r#"["--json","task","set","--due=2026-12-04","--base-revision=1","--","alpha-id"]"#);

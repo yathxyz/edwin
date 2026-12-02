@@ -57,7 +57,7 @@ The text of the note, with [B](brain:markdown-id:b-file), [the web](https://exam
 \`\`\`\`
 
 ## Section #sec {#a-section}
-A link to [a task](brain:task:12).
+A link to [a task](brain:task:20261201-151207).
 ### Deeper, without an id
 [Part](brain:markdown-id:b-part) and [Part](brain:markdown-id:b-part) once more.
 ## Loose end
@@ -67,7 +67,7 @@ A link to [a task](brain:task:12).
 `;
 const ALPHA_NOTES = [
   { id: 'a-file', title: 'Alpha note', aliases: ['Alpha', 'Second name'], tags: ['one', 'two', 'sec'], links: ['brain:markdown-id:b-file', 'brain:markdown-id:c-file'] },
-  { id: 'a-section', title: 'Section #sec', tags: ['sec'], parent: 'a-file', links: ['brain:task:12', 'brain:markdown-id:b-part', 'brain:attachment:fig.png'] },
+  { id: 'a-section', title: 'Section #sec', tags: ['sec'], parent: 'a-file', links: ['brain:task:20261201-151207', 'brain:markdown-id:b-part', 'brain:attachment:fig.png'] },
 ];
 
 let dir: TestDir, child: EdwindChild, creds: string, url: string;

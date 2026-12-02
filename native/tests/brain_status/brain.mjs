@@ -15,7 +15,7 @@ const task = (id, number, title, props, body = null) => ({ id, kind: 'task', num
 const note = (id, title, body) => ({ id, kind: 'note', title, body, props: {}, revision: 1, tags: [], links: [] });
 const initial = [
   task('agenda-id', 1, 'Overdue agenda task', { state: 'todo', due: '2000-01-01' }),
-  task('alpha-id', 2, 'Alpha next task', { state: 'next' }, 'Original task body'),
+  task('alpha-id', '20261201-151207', 'Alpha next task', { state: 'next' }, 'Original task body'),
   task('beta-id', 3, 'Beta next task', { state: 'next' }),
   task('waiting-id', 4, 'Waiting task body', { state: 'waiting' }),
   task('old-done-id', 5, 'Earlier done task', { state: 'done', closed: '2026-11-02T08:00:00Z' }),

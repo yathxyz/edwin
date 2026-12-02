@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Brain agendas, task edits, and the dashboard show Brain 0.15's UTC task
+  references (`task:20261201-151207`) and still work with legacy numeric references.
 - On Unix, a subprocess starting in the background no longer keeps the managed
   module store locked after a write finishes.
 - Standalone [agent hub sessions](standalone.md#agent-hub-sessions) list and follow

@@ -15,7 +15,7 @@ const server = http.createServer((req, res) => {
   const tasks = [];
   for (let i = offset; i < Math.min(offset + limit, 201); i++) {
     const last = i === 200;
-    tasks.push({ id: `row-${i}`, number: i + 1, revision: last && revised ? 2 : 1,
+    tasks.push({ id: `row-${i}`, number: last ? '20261201-151208' : i + 1, revision: last && revised ? 2 : 1,
       title: last ? (revised ? 'Revised page two task' : 'Original page two task') : `Page one task ${i + 1}`,
       tags: [], trust: 'owner', props: { state: last && revised ? 'next' : 'todo' } });
   }
