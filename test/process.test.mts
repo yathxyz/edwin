@@ -8,7 +8,7 @@ import path from 'node:path';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
-import type { TestDir, EdwindChild, ClientOptions } from './edit-client.mts';
+import type { TestDir, EdwindChild, ClientOptions, Msg } from './edit-client.mts';
 import { FakeHub } from './fake-hub.mts';
 import type { PtySession } from './fake-hub.mts';
 import { Hub, inputFrames, PTY_INPUT_FRAME } from '../server/hub.mts';
@@ -26,7 +26,8 @@ before(async () => {
 });
 after(async () => { await stopEdwind(child); await hub.stop(); fs.rmSync(dir.root, { recursive: true, force: true }); });
 const client = async (opts?: ClientOptions) => { const c = new EditClient(dir.cfg.socket, opts); await c.connect(); const w = await c.hello(); assert.equal(w.t, 'welcome'); return c; };
-const value = async (c: EditClient, form: string) => { const r = await c.form(form); assert.equal(r.error, undefined, JSON.stringify(r.error)); return r.value; };
+const resultValue = (r: Msg) => { assert.equal(r.error, undefined, JSON.stringify(r.error)); return r.value; };
+const value = (c: EditClient, form: string) => c.form(form).then(resultValue);
 const until = async (fn: () => unknown, what: string, ms = 10000) => { const end = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await new Promise(r => setTimeout(r, 25)); } };
 const hubUp = (c: EditClient) => until(async () => (await value(c, '(hub-status)')) === 'up', 'the hub to be up');
 
@@ -83,7 +84,10 @@ test('R4.43 make-process spawns through the hub: bash -c, the ed- sid, 120x40, o
 test('literal argv future over the hub: live stdout/stderr, touch, completion, cancellation and deadline', {
   skip: process.platform === 'win32' && 'The Workbench process hub runs POSIX PTYs',
 }, async () => {
-  const c = await client({ kind: 'frame' }); await hubUp(c); // the call{form} path used by attached M-:
+  const c = await client({ kind: 'frame' }); await hubUp(c);
+  // Attached M-: sends a live evaluation. A plain frame call suspends in the debugger on an unhandled condition.
+  const evaluate = (form: string) => c.request({ t: 'call', form, evaluation: {} });
+  const evalValue = (form: string) => evaluate(form).then(resultValue);
   const command = 'exec "$EDWIN_PIPE_NODE" "$EDWIN_PIPE_ADAPTER"';
   const live = new Set<number>();
   const gate = path.join(dir.root, 'release-argv-process');
@@ -108,42 +112,42 @@ test('literal argv future over the hub: live stdout/stderr, touch, completion, c
       clearInterval(timer); process.stderr.write('last'); process.exitCode=7; }},10);`;
   const form = (args: string[]) => `(list ${args.map(s => JSON.stringify(s)).join(' ')})`;
   try {
-    assert.equal(await value(c, `(define pipe-out "") (define pipe-err "") (define pipe-then #f)
+    assert.equal(await evalValue(`(define pipe-out "") (define pipe-err "") (define pipe-then #f)
       (define pipe-task (process-run-async ${form([process.execPath, '-e', code, gate, literal])}
         :on-output (lambda (stream text)
           (if (eq? stream 'stdout) (set! pipe-out (string-append pipe-out text))
             (set! pipe-err (string-append pipe-err text))))))
       (future-then pipe-task (lambda (r) (set! pipe-then r))) (future? pipe-task)`), '#t');
-    await until(async () => await value(c, `(and (equal? pipe-out ${JSON.stringify(literal)})
+    await until(async () => await evalValue(`(and (equal? pipe-out ${JSON.stringify(literal)})
       (equal? pipe-err "first🦉") (future-running? pipe-task))`) === '#t', 'both output channels before exit');
-    assert.equal((await c.form('(touch pipe-task 0.01)')).error.condition, 'timeout');
+    assert.equal((await evaluate('(touch pipe-task 0.01)')).error.condition, 'timeout');
     fs.writeFileSync(gate, '');
-    assert.equal(await value(c, `(let ((r (touch pipe-task 5)))
+    assert.equal(await evalValue(`(let ((r (touch pipe-task 5)))
       (and (equal? r pipe-then) (equal? r (vector 7 ${JSON.stringify(literal)} "first🦉last"))))`), '#t');
     const running = form(['sleep', '30']);
-    assert.equal(await value(c, `(define pipe-cancel (process-run-async ${running})) (future? pipe-cancel)`), '#t');
+    assert.equal(await evalValue(`(define pipe-cancel (process-run-async ${running})) (future? pipe-cancel)`), '#t');
     const requests = await hub.waitFor(r => r.t === 'pty.open' && r.spawn?.argv[2] === command, 2);
     await until(() => live.size, 'adapter start');
-    assert.equal(await value(c, '(and (future-cancel pipe-cancel) (future-cancelled? pipe-cancel))'), '#t');
-    assert.equal((await c.form('(touch pipe-cancel)')).error.condition, 'thread-cancelled');
+    assert.equal(await evalValue('(and (future-cancel pipe-cancel) (future-cancelled? pipe-cancel))'), '#t');
+    assert.equal((await evaluate('(touch pipe-cancel)')).error.condition, 'thread-cancelled');
     await hub.waitFor(r => r.t === 'pty.kill' && r.sid === requests[1].sid && r.forget);
     await until(() => live.size === 0, 'cancelled adapter to exit');
-    assert.equal((await c.form(`(touch (process-run-async ${running} :timeout 0.2) 5)`)).error.condition, 'timeout');
+    assert.equal((await evaluate(`(touch (process-run-async ${running} :timeout 0.2) 5)`)).error.condition, 'timeout');
     await until(() => live.size === 0, 'timed-out adapter to exit');
     // A disconnected hub can't receive edwind's kill. The adapter has the same deadline on
     // its side: even a target ignoring HUP/TERM must not be left listening after the deadline.
     const listener = `const s=require('node:net').createServer(c=>c.end());
       process.on('SIGHUP',()=>{});process.on('SIGTERM',()=>{});
       s.listen(0,'127.0.0.1',()=>process.stdout.write(String(s.address().port)))`;
-    assert.equal(await value(c, `(define pipe-port "")
+    assert.equal(await evalValue(`(define pipe-port "")
       (define lost-pipe (process-run-async ${form([process.execPath, '-e', listener])}
         :timeout 2 :on-output (lambda (stream text) (set! pipe-port (string-append pipe-port text)))))
       (future? lost-pipe)`), '#t');
     let port = 0;
-    await until(async () => port = Number(JSON.parse(await value(c, 'pipe-port'))), 'listening target');
+    await until(async () => port = Number(JSON.parse(await evalValue('pipe-port'))), 'listening target');
     await hub.stop();
     try {
-      assert.equal((await c.form('(touch lost-pipe)')).error.condition, 'hub-error');
+      assert.equal((await evaluate('(touch lost-pipe)')).error.condition, 'hub-error');
       await until(() => live.size === 0, 'hub-side deadline without a connection');
       await assert.rejects(new Promise<void>((resolve, reject) => {
         const socket = net.connect(port, '127.0.0.1', () => { socket.destroy(); resolve(); });
