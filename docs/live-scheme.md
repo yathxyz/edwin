@@ -108,8 +108,8 @@ use a real edwind over a Unix socket. Medians of nine pairs, alternating which v
 
 | Frame | RET to draw, 0.6.0 → 0.6.1 | Longest non-poll interval on frame thread |
 |---|---:|---:|
-| Standalone | 15.83 → 15.27 ms | 15.66 → 14.97 ms |
-| Attached | 19.28 → 18.15 ms | 9.68 → 8.35 ms |
+| Standalone | 15.94 → 15.44 ms | 15.46 → 15.10 ms |
+| Attached | 19.57 → 18.41 ms | 9.65 → 8.56 ms |
 
 The initial Scheme view took 20.85 and 26.67 ms respectively. The general table operations now
 format repeated metadata once, broadcast uniform columns and install text and face ranges in one

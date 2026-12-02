@@ -89,10 +89,12 @@ function localFs(f: EdHostFiles, t: EdHostTree): EdFileTree {
      listing would leave it as it was. */
   const version = (names: string[]) => names.sort().join('\0');
   return {
-    async list(dir) {
+    async list(dir, _background, register) {
       const d = f.truename(dir === null ? f.cwd : dir);
       const { names, identity } = io(() => t.list(d)), truncated = names.length > MAX_ENTRIES;
       const entries: EdRemoteEntry[] = [], count = Math.min(names.length, MAX_ENTRIES);
+      let cancelled = false;
+      register?.(() => { cancelled = true; });
       let deadline = count > 128 ? performance.now() + 4 : 0;
       for (let i = 0; i < count; i++) {
         // Avoid a clock read per lstat. Only a slow metadata scan needs another event-loop turn.
@@ -100,6 +102,7 @@ function localFs(f: EdHostFiles, t: EdHostTree): EdFileTree {
           const { promise, resolve } = Promise.withResolvers<void>();
           setTimeout(resolve, 0);
           await promise;
+          if (cancelled) throw new Error('Directory scan cancelled');
           deadline = performance.now() + 4;
         }
         const name = names[i], e = t.entry(join(d, name));
