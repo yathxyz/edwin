@@ -52,11 +52,21 @@ Use `#f` for a one-shot timer. A positive repeat interval starts after the callb
 missed intervals do not accumulate. `(cancel-timer timer)` also cancels a call that is due but
 has not run. In edwind itself, timer callbacks instead run as background Scheme threads.
 
-An attached frame's shared buffer is **not a snapshot** for the duration of a command.
-When the command yields to the host, a peer's edits can arrive: the frame rebases them against
-pending local edits and applies them before the command resumes. Use markers for positions
-that should track edits, or use `buffer-snapshot` with `apply-buffer-edit-proposal!` above
-when an edit must apply only to the exact text you read.
+A yielding command owns key dispatch, **not an atomic view of the buffers**. Ordinary
+future deliveries and frame timers wait. Host callbacks need not: compile/grep writes,
+live Scheme result insertion, embedded widget edits, AI inline acceptance and pool
+callbacks requested with `:now` can change text or point during a CPU slice or I/O wait.
+An attached frame also rebases incoming peer edits against pending local edits before
+the command resumes.
+
+`Ed.runCallback` captures the buffer current when it starts, clears `E.noUndo` and finishes
+an undo group on that buffer when it returns. If the callback runs inside a suspended
+command, do not count on the command's undo suppression surviving or its edits forming
+one undo step. Some callers deliberately deliver immediately or temporarily select
+a buffer around the call; queuing just `runCallback` would change those semantics.
+After a wait, check that the buffer is live and revalidate integer positions, or keep
+markers that track edits. Use `buffer-snapshot` with `apply-buffer-edit-proposal!` when
+a change must apply only to the exact version you read.
 
 ### Asynchronous processes
 

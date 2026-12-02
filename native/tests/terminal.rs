@@ -381,8 +381,10 @@ fn keyboard_quit_unwinds_a_running_scheme_command() {
             (dynamic-wind (lambda () #f)
               (lambda () (write-region #f #f "entered") (do () (#f)))
               (lambda () (insert "cleaned")))))
-        (define-command (spin-here) (spin-until-key))
-        (define-command (spin-as-owner) (:where 'server) (spin-until-key))
+        (define (spin-three-times)
+          (do ((i 0 (+ i 1))) ((= i 3)) (spin-until-key)))
+        (define-command (spin-here) (spin-three-times))
+        (define-command (spin-as-owner) (:where 'server) (spin-three-times))
         (global-set-key "C-x J" 'spin-here)
         (global-set-key "C-x K" 'spin-as-owner)
     "#).unwrap();
@@ -391,15 +393,17 @@ fn keyboard_quit_unwinds_a_running_scheme_command() {
     t.ready();
     for key in ["\x18J", "\x18K"] {
         t.keys(key);
-        t.wait_until("command entered its dynamic extent", |_| d.join("entered").exists().then_some(()));
-        std::fs::remove_file(d.join("entered")).unwrap();
-        t.keys("\x07");
-        t.wait_until("Scheme guard caught the keyboard interrupt", |_| d.join("caught").exists().then_some(()));
-        std::fs::remove_file(d.join("caught")).unwrap();
+        for _ in 0..3 {
+            t.wait_until("command entered its dynamic extent", |_| d.join("entered").exists().then_some(()));
+            std::fs::remove_file(d.join("entered")).unwrap();
+            t.keys("\x07");
+            t.wait_until("Scheme guard caught the keyboard interrupt", |_| d.join("caught").exists().then_some(()));
+            std::fs::remove_file(d.join("caught")).unwrap();
+        }
     }
     t.keys(":wq\r");
     assert_eq!(t.exit(), 0);
-    assert_eq!(read(d.join("sample.txt")), "cleanedcleanedend\n");
+    assert_eq!(read(d.join("sample.txt")), format!("{}end\n", "cleaned".repeat(6)));
 }
 
 #[test]

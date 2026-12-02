@@ -155,7 +155,7 @@ test('compile and local grep refuse SSH file, Dired, run and explicit directorie
     b.file = `${remote}/source`;
     await assert.rejects(Ed.compile.start('true'), denied);
     b.file = null;
-    await L.call('dired', [remote]);
+    await Ed.callWithEditorIO(L.intern('dired'), [remote]);
     listing = E.current;
     assert.equal(listing.mode, 'dired-mode');
     await assert.rejects(Ed.compile.grep('true'), denied);
@@ -563,7 +563,7 @@ test('oversized resolved directories are not retained or used for relative diagn
   const denied = (e: unknown) => isProcErr(e) && /directory path is too long/.test(Ed.errorText(e));
   let listing: Edwin;
   try {
-    await L.call('dired', [dir]);
+    await Ed.callWithEditorIO(L.intern('dired'), [dir]);
     listing = E.current;
     assert.equal(listing.mode, 'dired-mode');
     files.resolve = () => tooLong;

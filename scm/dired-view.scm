@@ -149,14 +149,11 @@
                        (set! dired--filter-text text)
                        (dired--apply-filter!)
                        (dired--draw! at 0))))))
-    (call-with-editor-io
-     (lambda ()
-       (dynamic-wind
-           (lambda () #f)
-           (lambda ()
-             (read-minibuffer-string "Filter file names: " previous (lambda (text) (apply! text #f)) "dired-filter")
-             (set! accepted? #t)
-             #f)
-           (lambda () (unless accepted? (apply! previous (and entry (vector-ref entry 0))))))))))
+    (unwind-protect
+     (begin
+       (read-minibuffer-string "Filter file names: " previous (lambda (text) (apply! text #f)) "dired-filter")
+       (set! accepted? #t)
+       #f)
+     (unless accepted? (apply! previous (and entry (vector-ref entry 0)))))))
 
 (provide 'dired-view)

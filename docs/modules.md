@@ -109,6 +109,23 @@ instead. `(parse-json text)` decodes JSON objects to string-keyed alists and arr
 For a call that **returns immediately** in an ordinary command, see
 [`process-run-async`](threads.md#asynchronous-processes). It also works in daemon Scheme.
 
+In a frame, Dired is a Scheme caller of these blocking file and prompt operations.
+Mark the **outer command**, not just the command it calls:
+
+```scheme
+(define-command (visit-project-files)
+  (dired "~/src/")
+  (message "Directory listing ready"))
+(set-command-cooperative! 'visit-project-files)
+```
+
+In a suspending evaluation, `(call-with-editor-io proc arg ...)` runs `proc`
+on the caller's thread and returns its value or signals its error. It does not
+start a background task. An ordinary (unmarked) command, synchronous frame hook
+or frame timer that tries to enter Dired I/O signals `cannot-block` instead.
+Marking the procedure used as a hook or timer does not make hook or timer delivery
+cooperative. Move the operation to a cooperative command.
+
 ## Styling buffer text and attaching data
 
 `(put-text-property start end property value [buffer])` sets a symbol-named

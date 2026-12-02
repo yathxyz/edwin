@@ -67,7 +67,7 @@ test('local shell commands do not run from SSH buffers or pipe their text to a l
     await assert.rejects(L.call('shell-command-on-region', [1, b.rope.length + 1, 'cat', true]), denied);
     assert.equal(b.text, 'remote text\n');
     b.file = null;
-    await L.call('dired', [remote]);
+    await Ed.callWithEditorIO(L.intern('dired'), [remote]);
     listing = E.current;
     assert.equal(listing.mode, 'dired-mode');
     await assert.rejects(L.call('shell-command', ['true']), denied);

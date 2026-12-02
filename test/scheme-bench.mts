@@ -5,16 +5,17 @@
 // edwind's evaluator, R4.38), and, for information, on the evaluator before the shadow stack (the
 // newest commit whose scheme.js has none). Every evaluator is loaded into its own contexts.
 // Prints a table and exits 1 when the shadow stack costs more than 10% or generator mode
-// more than 3x direct mode (geometric means of median paired CPU-time ratios). The command gate
-// also dispatches real keys in this tree and in Edwin 0.5.5 (git archive, or EDWIN_SCHEME_BASELINE
-// pointing at the extracted release). --commands runs just that gate.
+// more than 3x direct mode (geometric means of median paired CPU-time ratios). The editor gate
+// compares key dispatch and plain eval, in both modes, against Edwin 0.5.5 (git archive, or
+// EDWIN_SCHEME_BASELINE pointing at that checkout). Each CPU and elapsed median has a 10% limit.
 import { stripTypeScriptTypes } from 'node:module';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import v8 from 'node:v8';
 import vm from 'node:vm';
 import { ROOT, SCHEME_SOURCE, loadSchemeIn } from './scheme-load.mts';
@@ -24,7 +25,8 @@ import type { Scheme, SchemeValue } from './scheme-load.mts';
 interface Variant { name: string; load: () => Scheme }
 interface Row { name: string; times: number[]; shadow: number; gen: number; original?: number; info: boolean }
 
-const REPS = Number(process.argv[2] ?? 9);
+const args = process.argv.slice(2);
+const REPS = Number(args[0]?.startsWith('--') ? 9 : args.shift() ?? 9);
 if (!Number.isSafeInteger(REPS) || REPS < 1) throw new Error('repetitions must be a positive integer');
 const LIMIT = 0.10;
 const GEN_LIMIT = 3.0;
@@ -32,40 +34,60 @@ const GEN_LIMIT = 3.0;
 // Compare the entire command path, not evalForm or the Lisp call-interactively primitive (which
 // can bypass editor dispatch). The release and the candidate each boot their own real editor.
 const RELEASE = '097eb432e3e6fabdfead47b91b88dae8bd0429b8'; // v0.5.5
-const COMMANDS = [
+const WORKLOADS = [
+  // Long enough to cross the frame's initial 64 ms CPU slice on the reference machine.
+  { name: 'let loop', expr: `(let loop ((i 1000000) (s 0))
+      (if (= i 0) s (let ((next (- i 1)) (total (+ s i))) (loop next total))))`, result: 1000000 * 1000001 / 2 },
+  { name: 'cond loop', expr: `(let loop ((i 100000) (s 0))
+      (cond ((= i 0) s) ((< i 0) #f) (else (loop (- i 1) (+ s i)))))`, result: 100000 * 100001 / 2 },
+  { name: 'for-each', expr: `(let ((s 0)) (do ((n 0 (+ n 1))) ((= n 200) s)
+      (for-each (lambda (x) (set! s (+ s x))) bench-items)))`, result: 200 * 999 * 1000 / 2 },
+  { name: 'filter', expr: `(do ((n 0 (+ n 1)) (s 0 (+ s (length (filter (lambda (x) (< x 500)) bench-items)))))
+      ((= n 200) s))`, result: 200 * 500 },
   { name: 'fib 22', expr: '(bench-fib 22)', result: 17711 },
   { name: 'do loop 3e5', expr: '(do ((i 0 (+ i 1)) (s 0 (+ s i))) ((= i 300000) s))', result: 300000 * 299999 / 2 },
   { name: 'map/fold', expr: `(let loop ((n 40) (s 0))
       (if (= n 0) s (loop (- n 1) (+ s (fold + 0 (map (lambda (x) (* x x)) bench-items))))))`,
     result: 40 * 999 * 1000 * 1999 / 6 },
+  { name: 'editor primitive', expr: `(do ((i 0 (+ i 1)) (s 0 (+ (point) s))) ((= i 300000) s))`, result: 300000 },
 ];
 
-async function commandSamples(root: string) {
-  const harness: typeof import('./headless.mts') = await import(pathToFileURL(join(root, 'test/headless.mts')).href);
-  const ed = await harness.startEdwin({ workers: false });
-  assert.equal(ed.L.S.mode, 'direct');
-  ed.eval(`(define (bench-fib n) (if (< n 2) n (+ (bench-fib (- n 1)) (bench-fib (- n 2)))))
-           (define bench-items (iota 1000)) (define bench-result #f)`);
-  const rows: number[][] = [];
-  for (const [i, cmd] of COMMANDS.entries()) {
-    const name = `bench-command-${i}`;
-    ed.eval(`(define-command (${name}) (set! bench-result ${cmd.expr})) (global-set-key "<f13>" '${name})`);
-    const times: number[] = [];
-    for (let rep = -4; rep < REPS; rep++) {
-      ed.L.S.gset('bench-result', false);
-      const start = process.threadCpuUsage();
-      ed.Ed.feedKey('<f13>');
-      await ed.Ed.whenIdle();
-      const cpu = process.threadCpuUsage(start);
-      assert.equal(ed.L.S.gref('bench-result'), cmd.result, `${name} did not finish: ${ed.E.echo}`);
-      if (rep >= 0) times.push((cpu.user + cpu.system) / 1000);
+const MODES = ['direct', 'gen'] as const;
+const PATHS = ['command', 'eval'] as const;
+const INSTANCES = 2; // independent V8 heaps/code layouts for each evaluator
+type Sample = [cpu: number, wall: number];
+
+async function* editorSamples(root: string, mode: typeof MODES[number]): AsyncGenerator<Sample> {
+  const { createHost, loadEdwin }: typeof import('./headless.mts') = await import(pathToFileURL(join(root, 'test/headless.mts')).href);
+  const host = createHost({ workers: false }), Ed = loadEdwin(host, { mode });
+  Ed.boot({ host });
+  await Ed.whenIdle();
+  const { L } = globalThis as unknown as { L: typeof Ed.L };
+  assert.equal(L.S.mode, mode);
+  L.evalText(`(define (bench-fib n) (if (< n 2) n (+ (bench-fib (- n 1)) (bench-fib (- n 2)))))
+              (define bench-items (iota 1000)) (define bench-result #f)`);
+  for (const [i, work] of WORKLOADS.entries()) {
+    const proc = `bench-work-${i}`, cmd = `bench-command-${i}`;
+    L.evalText(`(define (${proc}) ${work.expr})
+                (define-command (${cmd}) (set! bench-result (${proc}))) (global-set-key "<f13>" '${cmd})`);
+    const expr = `(${proc})`;
+    for (const path of PATHS) {
+      for (let rep = -4; rep < REPS; rep++) {
+        L.resetOps();
+        L.S.gset('bench-result', false);
+        const start = process.threadCpuUsage(), t = performance.now();
+        let value;
+        if (path === 'command') { Ed.feedKey('<f13>'); await Ed.whenIdle(); }
+        else value = L.evalText(expr);
+        const wall = performance.now() - t, cpu = process.threadCpuUsage(start);
+        assert.equal(path === 'command' ? L.S.gref('bench-result') : value, work.result, `${cmd}/${path}: ${Ed.E.echo}`);
+        yield [(cpu.user + cpu.system) / 1000, wall];
+      }
     }
-    rows.push(times);
   }
-  return rows;
 }
 
-function commandGate(): boolean {
+async function commandGate(): Promise<boolean> {
   const provided = process.env.EDWIN_SCHEME_BASELINE;
   const temp = provided ? null : mkdtempSync(join(tmpdir(), 'edwin-bench-'));
   try {
@@ -75,39 +97,61 @@ function commandGate(): boolean {
       execFileSync('tar', ['xf', archive, '-C', temp]);
     }
     const roots = [ROOT, temp ?? resolve(provided!)];
-    const samples = roots.map(() => COMMANDS.map(() => [] as number[]));
-    // Alternate which checkout goes first; pair each warmed sample with the same repetition
-    // in the other editor. Neither boot, TypeScript stripping nor command definition is timed.
-    for (const order of [[0, 1], [1, 0]]) {
-      for (const v of order) {
-        const stdout = execFileSync(process.execPath, [...process.execArgv, import.meta.filename,
-          String(REPS), '--command-child', roots[v]], { encoding: 'utf8' });
-        const rows: number[][] = JSON.parse(stdout.trim().split('\n').at(-1)!);
-        rows.forEach((xs, i) => samples[v][i].push(...xs));
-      }
+    let ok = true;
+    for (const mode of MODES) {
+      // Separate processes isolate the editors' globals. Time adjacent samples, alternating
+      // who goes first, so a change in CPU frequency doesn't penalize an entire checkout.
+      const editors = Array.from({ length: INSTANCES }, () => roots.map(root => {
+        const child = spawn(process.execPath, [...process.execArgv, import.meta.filename,
+          String(REPS), '--command-child', root, mode], { stdio: ['pipe', 'pipe', 'inherit'] });
+        const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+        return { child, async sample(): Promise<Sample> {
+          child.stdin.write('\n');
+          const line = await lines.next();
+          if (line.done) throw new Error(`benchmark child exited: ${root}, ${mode}`);
+          return JSON.parse(line.value);
+        } };
+      }));
+      console.log(`${mode} Scheme editor, ${INSTANCES * REPS} samples per median (ms); limit +${100 * LIMIT}% per cell`);
+      console.log('workload               path       CPU: 0.5.5  current    ratio     wall: 0.5.5  current    ratio');
+      try {
+        for (const work of WORKLOADS) for (const path of PATHS) {
+          const samples: Sample[][] = [[], []];
+          for (let rep = -4; rep < REPS; rep++) for (const [i, pair] of editors.entries()) {
+            for (const v of ((rep + i) & 1) ? [1, 0] : [0, 1]) {
+              const s = await pair[v].sample();
+              if (rep >= 0) samples[v].push(s);
+            }
+          }
+          const [cur, release] = samples, metrics: string[] = [];
+          let pass = true;
+          for (const k of [0, 1]) {
+            const base = median(release.map(s => s[k])), now = median(cur.map(s => s[k])), ratio = now / base;
+            metrics.push(`${base.toFixed(2).padStart(9)} ${now.toFixed(2).padStart(8)} ${ratio.toFixed(3).padStart(8)}x`);
+            if (ratio > 1 + LIMIT) pass = false;
+          }
+          console.log(`${work.name.padEnd(22)} ${path.padEnd(8)} ${metrics.join('     ')}${pass ? '' : ' FAIL'}`);
+          if (!pass) ok = false;
+        }
+      } finally { for (const pair of editors) for (const { child } of pair) child.stdin.end(); }
     }
-    console.log(`direct Scheme command (key to idle, ${REPS * 2} evaluator-thread CPU samples, ms)`);
-    console.log('command                 current     0.5.5   current / 0.5.5');
-    const ratios = COMMANDS.map((cmd, i) => {
-      const cur = samples[0][i], release = samples[1][i];
-      const ratio = median(cur.map((ms, j) => ms / release[j]));
-      console.log(`${cmd.name.padEnd(22)} ${median(cur).toFixed(2).padStart(8)}  ${median(release).toFixed(2).padStart(8)}   ${ratio.toFixed(3)}x`);
-      return ratio;
-    });
-    const cost = geomean(ratios) - 1;
-    console.log(`command overhead vs 0.5.5 (geometric mean): ${(cost * 100).toFixed(1)}%  (limit ${LIMIT * 100}%)`);
-    if (cost > LIMIT) console.log('FAIL: ordinary Scheme commands cost more than the limit');
-    return cost <= LIMIT;
+    return ok;
   } finally { if (temp) rmSync(temp, { recursive: true, force: true }); }
 }
 
-const mode = process.argv[3];
+const [mode, root, childMode] = args;
 if (mode === '--command-child') {
-  console.log(JSON.stringify(await commandSamples(process.argv[4])));
+  if (childMode !== 'direct' && childMode !== 'gen') throw new Error('expected editor mode');
+  const samples = editorSamples(root, childMode);
+  for await (const _ of createInterface({ input: process.stdin })) {
+    const sample = await samples.next();
+    assert.ok(!sample.done);
+    console.log(JSON.stringify(sample.value));
+  }
   process.exit(0);
 }
 if (mode && mode !== '--commands') throw new Error('expected [repetitions] [--commands]');
-const commandsOk = commandGate();
+const commandsOk = await commandGate();
 if (mode === '--commands') process.exit(commandsOk ? 0 : 1);
 
 const BENCHES: [name: string, setup: string, expr: string][] = [
@@ -155,7 +199,6 @@ function baselineSource(): { src: string; commit: string } | null {
 // descheduling and CPU used by other Node threads are not overhead of the evaluator.
 v8.setFlagsFromString('--expose-gc');
 const gc = vm.runInNewContext('gc') as () => void;
-const INSTANCES = 2;
 const current = SCHEME_SOURCE;
 const base = baselineSource();
 const variants: Variant[] = [

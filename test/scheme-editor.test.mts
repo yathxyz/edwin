@@ -17,7 +17,7 @@ writeFileSync(join(configDir, 'init.scm'), `
 (defvar user-init-loaded #t "Set by the user's init.scm.")
 `);
 writeFileSync(join(configDir, 'lisp', 'greet.scm'), `(define (greet who) (string-append "hello " who)) (provide 'greet)`);
-const ed = await startEdwin({ configDir });
+const ed = await startEdwin({ configDir, mode: 'gen' });
 const ev = (src: string) => ed.eval(src);
 const sym = (v: SchemeValue) => (v && v.name !== undefined ? v.name : v);
 let n = 0;
@@ -582,16 +582,20 @@ test('a Scheme command sequences two minibuffer waits and receives live input ch
   await fresh();
   ev(`(define input-changes '())
       (define input-result #f)
+      (define io-context (make-parameter "outside"))
       (define-command (test-editor-io)
-        (call-with-editor-io
-          (lambda ()
-            (let ((text (read-minibuffer-string "New text: " "a"
-                          (lambda (s) (set! input-changes (cons s input-changes))))))
-              (when (y-or-n-p "Apply?") (set! input-result text))))))
+        (parameterize ((io-context "inside:"))
+          (set! input-result
+            (call-with-editor-io
+              (lambda ()
+                (let ((text (read-minibuffer-string "New text: " "a"
+                              (lambda (s) (set! input-changes (cons s input-changes))))))
+                  (and (y-or-n-p "Apply?") (string-append (io-context) text))))))))
+      (set-command-cooperative! 'test-editor-io)
       (global-set-key "<f13>" 'test-editor-io)`);
   await ed.keys('<f13>');
   await ed.keys('b RET y');
-  assert.equal(ev('input-result'), 'ab');
+  assert.equal(ev('input-result'), 'inside:ab');
   assert.equal(ev(`(equal? input-changes '("ab" "a"))`), true);
 });
 
@@ -606,9 +610,8 @@ test('resuming a command operand preserves its operator and evaluates each argum
   const entered = Promise.withResolvers<void>();
   let release = false;
   ed.L.D('test-slice-ready?', '', '', () => { entered.resolve(); return release; });
-  // Compile the caller against a primitive; replace it with a long Scheme procedure.
-  ed.L.D('test-slice-value', '', '', () => 0);
-  ev(`(define test-arg-log '())
+  ev(`(define (test-slice-value) 0)
+      (define test-arg-log '())
       (define (test-arg x) (set! test-arg-log (cons x test-arg-log)) x)
       (define test-combine list)
       (define-command (test-sliced-operands)
@@ -624,7 +627,7 @@ test('resuming a command operand preserves its operator and evaluates each argum
   assert.equal(ed.L.S.write(ev('test-arg-log')), '(3 2 1)');
 });
 
-test('a real C-g interrupts a directly compiled interactive body and runs Scheme cleanup', { timeout: 2000 }, async () => {
+test('a real C-g interrupts a generator-compiled interactive body and runs Scheme cleanup', { timeout: 2000 }, async () => {
   await fresh();
   const entered = Promise.withResolvers<void>();
   ed.L.D('test-enter-command-loop', '', '', () => { entered.resolve(); return false; });
@@ -639,7 +642,7 @@ test('a real C-g interrupts a directly compiled interactive body and runs Scheme
                   ((command-interrupted? e) (set! test-spin-condition (quit? e))))
           (call-interactively 'test-spin-inner)))
       (global-set-key "<f13>" 'test-spin-outer)`);
-  assert.equal(ed.L.S.mode, 'direct');
+  assert.equal(ed.L.S.mode, 'gen');
   ed.Ed.feedKey('<f13>');
   await entered.promise;
   // The body has started; this key was not already in the queue when it was called.
@@ -650,28 +653,74 @@ test('a real C-g interrupts a directly compiled interactive body and runs Scheme
   assert.equal(ed.E.lastCommand.name, 'test-spin-outer', 'the quit key did not run a second command');
 });
 
-test('a second C-g during command cleanup does not interrupt the after-thunk', { timeout: 3000 }, async () => {
-  const body = Promise.withResolvers<void>(), after = Promise.withResolvers<void>();
-  let finish = false;
-  ed.L.D('test-signal-body', '', '', () => { body.resolve(); return false; });
-  ed.L.D('test-signal-after', '', '', () => { after.resolve(); return false; });
-  ed.L.D('test-finish-after?', '', '', () => finish);
-  ev(`(define test-cleanup-finished #f)
-      (define-command (test-quit-twice)
-        (guard (e (else 'caught))
-          (unwind-protect (begin (test-signal-body) (do () (#f)))
-            (test-signal-after)
-            (do () ((test-finish-after?)))
-            (set! test-cleanup-finished #t))))
-      (global-set-key "<f15>" 'test-quit-twice)`);
+// Yield one real host input turn at a known program point. Even a swallowed key lets the
+// command finish, so these regressions fail an assertion rather than leaving a spinning editor.
+function commandCheckpoints(name: string, count: number) {
+  const entered = Array.from({ length: count }, () => Promise.withResolvers<void>());
+  const proc = ed.L.D(name, 'INDEX', '', () => assert.fail('command checkpoint ran synchronously'));
+  proc.slicesCalls = true;
+  proc.gen = function* ([index]: [number]) { entered[index].resolve(); yield ed.L.S.PREEMPT; return false; };
+  return entered.map(x => x.promise);
+}
+
+test('a command catches three separately delivered C-g keys', { timeout: 2000 }, async () => {
+  const turns = commandCheckpoints('test-repeat-quit-turn', 3);
+  ev(`(define test-caught-keys '())
+      (define-command (test-repeat-quit)
+        (do ((i 0 (+ i 1))) ((= i 3))
+          (guard (e ((command-interrupted? e) (set! test-caught-keys (cons i test-caught-keys))))
+            (test-repeat-quit-turn i))))
+      (global-set-key "<f15>" 'test-repeat-quit)`);
   ed.Ed.feedKey('<f15>');
-  await body.promise;
-  ed.Ed.feedKey('C-g');
-  await after.promise;
-  ed.Ed.feedKey('C-g');
-  finish = true;
+  for (const entered of turns) { await entered; ed.Ed.feedKey('C-g'); }
   await ed.Ed.whenIdle();
-  assert.equal(ev('test-cleanup-finished'), true);
+  assert.equal(ed.L.S.write(ev('test-caught-keys')), '(2 1 0)');
+  assert.equal(ed.E.lastCommand.name, 'test-repeat-quit');
+});
+
+for (const target of ['guard', 'escape', 'uncaught'] as const) {
+  test(`C-g queued during ${target} interrupt cleanup is delivered after unwind`, { timeout: 2000 }, async () => {
+    const [body, cleanup] = commandCheckpoints('test-wind-turn', 3);
+    const wind = `(unwind-protect (test-wind-turn 0)
+                    (guard (e (else #f)) (error "caught inside cleanup"))
+                    (test-wind-turn 1)
+                    (set! test-quit-cleaned #t))`;
+    const protectedBody = target === 'guard' ? `(guard (e ((command-interrupted? e) #f)) ${wind})`
+      : target === 'escape' ? `(call/ec (lambda (k) (with-exception-handler k (lambda () ${wind}))))` : wind;
+    ev(`(define test-quit-cleaned #f)
+        (define test-quit-after #f)
+        (define-command (test-wind-command)
+          ${protectedBody}
+          (guard (e ((command-interrupted? e) (set! test-quit-after #t))) (test-wind-turn 2)))
+        (global-set-key "<f15>" 'test-wind-command)`);
+    ed.Ed.feedKey('<f15>');
+    await body;
+    ed.Ed.feedKey('C-g');
+    await cleanup;
+    if (target === 'uncaught') ed.Ed.feedKey('C-x');
+    ed.Ed.feedKey('C-g');
+    await ed.Ed.whenIdle();
+    assert.equal(ev('test-quit-cleaned'), true);
+    if (target === 'uncaught') {
+      assert.equal(ev('test-quit-after'), false);
+      assert.equal(ed.E.pendingKeys, '', 'the command loop received C-x followed by its queued C-g');
+      assert.equal(ed.E.echo, 'Quit');
+    } else assert.equal(ev('test-quit-after'), true, 'the resumed command received the queued key');
+  });
+}
+
+test('a normal dynamic-wind after-thunk is still interruptible', { timeout: 2000 }, async () => {
+  const [after] = commandCheckpoints('test-normal-after-turn', 1);
+  ev(`(define test-normal-after #f)
+      (define-command (test-normal-wind)
+        (guard (e ((command-interrupted? e) (set! test-normal-after 'interrupted)))
+          (unwind-protect #t (test-normal-after-turn 0) (set! test-normal-after 'finished))))
+      (global-set-key "<f15>" 'test-normal-wind)`);
+  ed.Ed.feedKey('<f15>');
+  await after;
+  ed.Ed.feedKey('C-g');
+  await ed.Ed.whenIdle();
+  assert.equal(sym(ev('test-normal-after')), 'interrupted');
 });
 
 test('a Scheme command returning a foreground wait gets quit before an unrelated live evaluation', { timeout: 2000 }, async () => {

@@ -247,12 +247,14 @@ test('a note starts find-file and dired-jump in its own directory under the note
   assert.equal(here(), 'next.md');
 });
 
-test('an explicit native listing and an edwind listing can own the same pathname', async () => {
+test('find-file lists the same pathname on the local machine or edwind according to its origin', async () => {
   const named = at('split/notes'), disk = at('native-side/notes');
   put('split/notes/report.md', 'served copy\n');
   put('split/notes/kids/served-only.md');
+  put('split/notes/served.txt');
   put('native-side/notes/report.md', 'native copy\n');
   put('native-side/notes/kids/native-only.md', 'native child\n');
+  put('native-side/notes/native.txt');
   const files = Ed.host.files, dirs = Ed.host.dirs, { servedPath, visit } = Ed.hooks;
   const routed = (name: string) => name === named || name.startsWith(named + '/');
   // Map the client machine's path to separate fixture files but keep its displayed names unchanged.
@@ -272,8 +274,13 @@ test('an explicit native listing and an edwind listing can own the same pathname
   Ed.hooks.servedPath = routed;
   Ed.hooks.visit = (name: string, display = true) => routed(name) ? visit(name.slice(named.length + 1), display) : Ed.openLocalFile(name, display);
   try {
-    const native = L.call('file-backend', [false]);
-    await L.call('dired-show', [native, named, false]);
+    Ed.setWindowBuffer(Ed.getBuffer('*scratch*'));
+    // Outside edwind's routed subtree the parent is local. find-file from that
+    // listing must keep its authority even when the child normally routes to edwind.
+    await L.call('find-file', [path.dirname(named) + '/']);
+    await L.call('find-file', [named + '/']);
+    assert.equal(listedDir(), named);
+    assert.deepEqual(names(), ['kids', 'native.txt', 'report.md']);
     goTo('kids'); await keys('RET');
     assert.deepEqual(names(), ['native-only.md'], 'RET descends on the native machine');
     await keys('^');
@@ -281,15 +288,21 @@ test('an explicit native listing and an edwind listing can own the same pathname
     goTo('report.md'); await keys('RET');
     assert.equal(cur().file, named + '/report.md'); assert.equal(cur().text, 'native copy\n'); assert.ok(!cur().shared);
     const nativeReport = cur();
-    await L.call('dired-show', [native, named, false]);
+    await keys('C-x C-j');
+    const nativeListing = cur();
+    assert.deepEqual(names(), ['kids', 'native.txt', 'report.md']);
     await keys('SPC f f'); await type('kids/');
     await until(() => Ed.miniCandidates().includes('native-only.md'), 'native completion');
     assert.deepEqual(Ed.miniCandidates(), ['native-only.md']);
     await type('native-only.md\n');
     assert.equal(cur().file, named + '/kids/native-only.md'); assert.equal(cur().text, 'native child\n'); assert.ok(!cur().shared);
 
-    await L.call('dired-show', [L.call('file-backend', [named]), named, false]);
-    assert.notEqual(L.evalText('dired-backend'), native);
+    // From a file, not a local listing, the identical directory argument follows the ordinary route.
+    await L.call('find-file', [named + '/']);
+    assert.equal(listedDir(), named);
+    assert.notEqual(cur(), nativeListing);
+    assert.ok(E.buffers.includes(nativeListing), 'the local listing still exists');
+    assert.deepEqual(names(), ['kids', 'report.md', 'served.txt']);
     goTo('kids'); await keys('RET'); assert.deepEqual(names(), ['served-only.md']);
     await keys('^'); assert.equal(listedDir(), named);
     goTo('report.md'); await keys('RET');

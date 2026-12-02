@@ -50,6 +50,13 @@ non-overlapping external changes against the last accepted disk text. A merge
 is a separate, undoable disk edit. Overlapping changes and binary replacements
 keep local edits intact and still require an explicit decision before overwriting disk.
 
+A followed Dired listing queues one refresh when polling detects changed directory names.
+It reads the directory again at the next top-level command boundary, after queued keys.
+While a minibuffer prompt is open the listing keeps its old contents; dismissing or
+completing the prompt lets an **already queued** refresh run. A poll first attempted
+inside the prompt skips the lookup; the next poll must detect the change. Watched-file
+notifications derived from differences between complete listings wait for the read too.
+
 `anchor-add!`, `anchor-remove!`, and `buffer-anchors` work on local text-file buffers.
 Anchor metadata is stored under `$XDG_STATE_HOME/edwin/anchors` (default
 `~/.local/state/edwin/anchors`). Anchors follow edits and use nearby text to

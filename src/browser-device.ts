@@ -10,7 +10,7 @@ async function openDevice(kind: 'file' | 'directory') {
     : 'This browser cannot open device folders. Use import-device-file for an individual file.');
   const path = await files!.pick(kind);
   if (path === null) return false;
-  return kind === 'file' ? Ed.openLocalFile(path, true) : L.call('dired', [path]);
+  return kind === 'file' ? Ed.openLocalFile(path, true) : Ed.callWithEditorIO(L.intern('dired'), [path]);
 }
 L.CMD('open-device-file', '', '', 'Open a device file with permission to save changes back to it.', () => openDevice('file'));
 L.CMD('open-device-folder', '', '', 'Open a device folder in Dired, with permission to edit its files.', () => openDevice('directory'));

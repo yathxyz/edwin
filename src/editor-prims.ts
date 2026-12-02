@@ -583,12 +583,17 @@ function immediateSpec(f: SchemeProcedure) {
 }
 const interactiveCall = D<SchemeProcedure>('call-interactively', 'COMMAND', 'Call COMMAND, reading its arguments as if invoked by a key.', ([c]) => {
   const f = L.toFn(c), args = immediateSpec(f);
+  if (!args && L.prop(f, 'cooperative-command')) return cannotBlock(L.cmdName(c));
   return args ? L.callProc(f, args) : Ed.callInteractively(c);
 });
 interactiveCall.slicesCalls = true;
 interactiveCall.gen = function* ([c]) {
   const f = L.toFn(c), args = immediateSpec(f);
-  if (!args) return Ed.callInteractively(c);
+  if (!args) {
+    if (!L.prop(f, 'cooperative-command')) return Ed.callInteractively(c);
+    if (!L.S.canSuspendHere()) return cannotBlock(L.cmdName(c));
+    return (yield new L.S.Block(Ed.callInteractively(c), L.cmdName(c))) as SchemeValue;
+  }
   // Host commands keep their direct entry: it may own an asynchronous request
   // (e.g. launching Babel). Only a Scheme callee needs this caller's safe points.
   return f.scope || f.slicesCalls ? yield* L.S.applyG(f, args) : L.callProc(f, args);
@@ -638,19 +643,31 @@ D('message', 'FORMAT . ARGS', 'Show a formatted message in the echo area and log
 D('beep', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
 const noWait = () => signal('error', 'Lisp code cannot stop and wait for input here; read arguments with an (interactive "s…") spec instead');
 for (const n of ['read-string', 'read-from-minibuffer', 'yes-or-no-p', 'read-char', 'read-key', 'completing-read']) D(n, '&rest ARGS', 'Not available: commands read input through their interactive spec.', noWait);
-D('set-command-cooperative!', 'COMMAND', 'Allow COMMAND to wait for editor I/O in its body. A CPU-bound Scheme command can be interrupted with C-g without this opt-in.',
+D('set-command-cooperative!', 'COMMAND', 'Allow the interactive spec and body of COMMAND to wait for editor I/O. Nested Scheme calls use their caller’s permission to wait.',
   ([command]) => {
     if (!L.isCommand(command)) return signal('wrong-type-argument', 'expected an interactive command', command);
-    if (L.S.mode !== 'gen') return signal('user-error', 'Cooperative commands require the generator evaluator');
     L.put(command, 'cooperative-command', true);
     return command;
   });
 
+function cannotBlock(name: string): never {
+  return signal('cannot-block', `${name}: cannot wait here; use (set-command-cooperative! 'my-command) on the calling command, or use a suspending Scheme evaluation`);
+}
+const editorIO = D<SchemeProcedure>('call-with-editor-io', 'PROCEDURE . ARGS',
+  'Call PROCEDURE on this suspending Scheme thread and wait for its result. A synchronous caller signals cannot-block without starting it.',
+  () => cannotBlock('call-with-editor-io'));
+editorIO.gen = function* ([proc, ...args]) {
+  if (!L.S.canSuspendHere()) return cannotBlock('call-with-editor-io');
+  const value = yield* L.S.applyG(L.toFn(proc), args);
+  const pending = value as unknown as Promise<SchemeValue>;
+  return pending && typeof pending.then === 'function'
+    ? (yield new L.S.Block(Promise.resolve(pending), L.cmdName(proc))) as SchemeValue : value;
+};
+
 function blockingEditorPrimitive(name: string, args: string, doc: string, run: (args: SchemeValue[]) => Promise<SchemeValue>) {
-  const cannotWait = () => signal('cannot-block', `${name}: use a cooperative command or a suspending Scheme evaluation`);
-  const fn = D(name, args, doc, cannotWait) as SchemeProcedure;
+  const fn = D<SchemeProcedure>(name, args, doc, () => cannotBlock(name));
   fn.gen = function* (args): SchemeGen {
-    if (!L.S.threadState?.canSuspend) return cannotWait();
+    if (!L.S.canSuspendHere()) return cannotBlock(name);
     return (yield new L.S.Block(run(args), name)) as SchemeValue;
   };
 }

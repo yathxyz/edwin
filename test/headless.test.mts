@@ -18,6 +18,20 @@ test('boots into *scratch* in Normal state with the shipped config loaded', () =
   for (const b of ['emacs.scm', 'evil.scm', 'init.scm']) assert.ok(ed.Ed.getBuffer(b), b);
 });
 
+test('ordinary headless commands use the direct evaluator and its watchdog', async () => {
+  const { L, Ed } = ed, S = L.S, owner = S.threadState;
+  assert.equal(S.mode, 'direct');
+  L.D('test-headless-owner?', '', '', () => S.threadState === owner);
+  ed.eval(`(define-command (test-direct-command) (test-headless-owner?))
+           (define-command (test-direct-runaway) (let loop () (loop)))`);
+  assert.equal(L.get('test-direct-command').gbody, undefined);
+  assert.equal(await Ed.callInteractively(L.intern('test-direct-command')), true);
+  const limit = S.watchdog.limitMs;
+  S.watchdog.limitMs = 0;
+  try { await assert.rejects(Ed.callInteractively(L.intern('test-direct-runaway')), { kind: 'scheme-interrupt' }); }
+  finally { S.watchdog.limitMs = limit; S.watchdog.reset(); }
+});
+
 test('isearch finds full literals on either side of the near-search boundary', async t => {
   await fresh();
   const b = ed.E.current;

@@ -138,14 +138,19 @@ live evaluation (an attached frame sends an interrupt for its pending request).
 Cleanup continues cooperatively without stopping at breakpoints. Changes made to
 the editor before the interrupt remain in effect.
 
-**Interactive commands** keep ownership of the command loop. Ordinary frame commands
-use their compiled bodies, not the live debugger. Short commands need no timer turn;
-long commands give the host turns at Scheme safe points so it can receive `C-g`.
-Other editing commands wait. A frame injects `command-interrupted` at most once
-per running command, so pressing `C-g` again does not abort its `dynamic-wind`
-or `unwind-protect` cleanup. This includes commands loaded by `init.scm`; no
-cooperative-I/O opt-in is needed. A minibuffer prompt or job wait retains its
-own quit behavior.
+**Interactive commands** keep ownership of key dispatch. Browser, native standalone
+and attached frames use the generator evaluator. Their ordinary Scheme commands
+use compiled bodies, not the live debugger. Short commands need no timer turn;
+long commands yield at Scheme safe points so the host can receive `C-g`. `C-g`
+does not interrupt the cleanup of an interrupt already being unwound. A key
+received then stays queued. Once a handler finishes normally, a later safe point
+can deliver the next interrupt. A prompt or foreground job wait has its own quit
+behavior. `init.scm` commands need no cooperative-I/O opt-in for interruption.
+
+The default headless editor uses the direct evaluator, as do Scheme pool workers.
+An ordinary direct command runs synchronously: it retains the evaluator watchdog
+but does **not** poll for `C-g` while running. See [threads](threads.md#timers-and-shared-buffers)
+for edits that can arrive during a generator command's yield.
 
 `command-interrupted` is a subtype of `quit`, not `error`. An `error?` guard lets
 it through. A `command-interrupted?`, `quit?`, or catch-all (`else` or `#t`)
@@ -164,3 +169,6 @@ it is still running:
 
 These are Scheme safe points, not forced preemption inside a synchronous host
 or native primitive (including Scheme callbacks it invokes synchronously).
+This includes an already compiled call that inlined a synchronous primitive: if
+you redefine that primitive as a Scheme procedure that must suspend, re-evaluate
+the calling definition too.

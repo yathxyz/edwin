@@ -216,8 +216,10 @@ function localEvaluate(req: EdSchemeRequest, environment?: SchemeEnvironment, fo
   const parent = running;
   if (parent && (!environment || !parent.pause)) return false;
   const ts = new S.ThreadState('interactive Scheme');
-  ts.canSuspend = !environment && !foreground;
-  ts.liveEvaluation = true;
+  // Ex forms and foreground calls can wait for I/O, but own the command loop:
+  // they cannot stop at a breakpoint that needs another command to continue.
+  ts.canSuspend = !environment;
+  ts.liveEvaluation = !foreground;
   if (ts.canSuspend && req.step) ts.stepper = S.createStepper('into');
   const job: Evaluation = {
     req, ts, parent, gen: dynamics ? S.withThreadDynamics(dynamics, evaluateForms) : evaluateForms(),

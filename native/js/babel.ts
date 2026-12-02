@@ -65,8 +65,9 @@ function* confirm(prompt: string, b: EdBuffer): SchemeGen<boolean> {
   };
   try {
     let pending: Promise<boolean>;
-    if (S.threadState?.canSuspend) {
-      // Live evaluation yields to the command loop, so ask there rather than having two key readers.
+    if (S.threadState?.liveEvaluation && S.threadState.canSuspend) {
+      // A background live evaluation doesn't own the key reader. A foreground call
+      // does: deferring its prompt until the command returns would deadlock it.
       const { promise, resolve, reject } = Promise.withResolvers<boolean>();
       Ed.deferCommand(async () => {
         if (cancel.cancelled) return;

@@ -916,7 +916,7 @@ CMD('git-status-visit', '', '', 'Show or visit what is at point (RET): a commit,
   const rel = r!.visit!.path, p = join(v.repo.root, rel);
   if (rel.startsWith('/') || rel.split('/').includes('..')) signal('user-error', `${shown(rel)} is not in the work tree`);
   if (!Ed.host.files || !Ed.host.files.exists(p.replace(/\/$/, ''))) signal('user-error', `${shown(r!.visit!.path)} is not in the work tree`);
-  if (p.endsWith('/')) return L.call('dired', [p.slice(0, -1)]);
+  if (p.endsWith('/')) return Ed.callWithEditorIO(intern('dired'), [p.slice(0, -1)]);
   return L.call('visit-location', [p, r!.visit!.line]);
 });
 

@@ -352,6 +352,7 @@ interface SchemeThreadState {
   name: string | null;
   data: unknown;
   canSuspend: boolean;
+  liveEvaluation?: boolean;
   deadlineAt?: number;
 }
 /* Generator mode: a value a generator yields to wait for PROMISE. */
@@ -546,6 +547,8 @@ interface SchemeApi {
   withRestartsG(specs: (SchemeRestart | SchemeRestartSpec)[], run: () => SchemeGen): SchemeGen;
   unwoundG(e: unknown, s: number): SchemeGen<never>;
   driveSync<T>(it: Generator<unknown, T, unknown>): T;
+  /* A synchronous host callback cannot suspend even on a cooperative outer thread. */
+  canSuspendHere(): boolean;
   ThreadState: SchemeClass<SchemeThreadState>;
   /* the state that was running */
   switchTo(ts: SchemeThreadState): SchemeThreadState;
@@ -1790,9 +1793,11 @@ interface EdApi {
   /* handlers for <code> items of an interactive spec */
   specCodes: Record<string, () => Promise<SchemeValue[]>>;
   callInteractively(cmd: SchemeValue): Promise<SchemeValue>;
+  callWithEditorIO(proc: SchemeValue, args: SchemeValue[]): Promise<SchemeValue>;
   blockingEditorPrimitive(name: string, args: string, doc: string, run: (args: SchemeValue[]) => Promise<SchemeValue>): void;
-  /* Yield a foreground CPU slice to host input; C-g rejects with command-interrupted. */
-  yieldCommand(state: SchemeThreadState): Promise<void>;
+  /* Yield a foreground CPU slice to host input, then check for C-g immediately before resuming. */
+  yieldCommand(): Promise<void>;
+  takeCommandInterrupt(state: SchemeThreadState): SchemeError | undefined;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
   invalidateSaved(b: EdBuffer): void;

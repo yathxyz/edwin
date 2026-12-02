@@ -204,14 +204,12 @@ test('Windows native true names and Dired preserve drive and share roots; Unix b
   Ed.host.files = nativeHost.files; Ed.host.dirs = nativeHost.dirs;
   try {
     E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current);
-    const opening = L.call('dired', ['C:/work/']);
-    assert.equal(typeof opening?.then, 'function', 'Scheme callers can wait for the listing');
-    await opening;
+    await Ed.callWithEditorIO(L.intern('dired'), ['C:/work/']);
     await keys('^'); assert.equal(listedDir(), 'C:/');
     await keys('SPC f f'); assert.equal(E.minibuf.text, 'C:/'); assert.deepEqual(Ed.miniCandidates(), ['work/']);
     await keys('RET'); assert.equal(listedDir(), 'C:/');
     goTo('work'); await keys('RET'); assert.equal(listedDir(), 'C:/work');
-    await L.call('dired', ['//box/share/room/']);
+    await Ed.callWithEditorIO(L.intern('dired'), ['//box/share/room/']);
     await keys('^'); assert.equal(listedDir(), '//box/share/');
     await keys('SPC f f'); assert.equal(E.minibuf.text, '//box/share/'); assert.deepEqual(Ed.miniCandidates(), ['room/']);
     await keys('RET'); assert.equal(listedDir(), '//box/share/');
@@ -268,19 +266,41 @@ const dropListings = () => { for (const x of [...E.buffers]) if (x.mode === 'dir
 
 test('a listing follows its directory: a name made or gone elsewhere shows at the next look, marks and point kept', async () => {
   dropListings();
-  for (const n of ['a', 'b', 'c', 'd']) put(`watched/${n}.txt`);
+  for (const n of ['a', 'b', 'c']) put(`watched/${n}.txt`);
   await dired('watched');
   const b = cur();
+  const look = (): number => L.call('auto-revert-buffers', []);
+  await keys('M-x');
+  put('watched/d.txt');
+  assert.equal(look(), 0, 'a look first attempted inside a prompt is skipped');
+  await keys('C-g');
+  assert.deepEqual(names(), ['a.txt', 'b.txt', 'c.txt'], 'closing the prompt did not schedule that skipped look');
+  assert.equal(look(), 1, 'a newly opened listing already follows its directory');
+  await Ed.whenIdle();
+  assert.deepEqual(names(), ['a.txt', 'b.txt', 'c.txt', 'd.txt']);
   goTo('a.txt'); await keys('m');
   goTo('b.txt'); await keys('d');
   goTo('d.txt'); await keys('m');
   goTo('c.txt');
-  const look = (): number => L.call('auto-revert-buffers', []);
   assert.equal(look(), 0, 'nothing changed');
+  const before = b.text;
+  // Input already in the queue takes priority over a refresh requested by this look.
+  Ed.feedKey('M-x');
   put('watched/aa.txt');
-  fs.rmSync(at('watched/d.txt'));
   assert.equal(look(), 1);
   await Ed.whenIdle();
+  await type('find-fi');
+  const prompt = E.mini;
+  assert.ok(prompt);
+  fs.rmSync(at('watched/d.txt'));
+  assert.equal(look(), 0, 'a new look is skipped inside the prompt');
+  await Ed.whenIdle();
+  assert.equal(E.mini, prompt);
+  assert.equal(E.minibuf.text, 'find-fi');
+  assert.equal(b.text, before, 'the pending refresh did not run inside the prompt');
+  await keys('C-g');
+  assert.equal(E.mini, null);
+  assert.equal(cur(), b);
   assert.deepEqual(names(), ['a.txt', 'aa.txt', 'b.txt', 'c.txt']);
   const line = (n: string) => cur().text.split('\n')[names().indexOf(n) + 1];
   assert.equal(line('a.txt')[0], '*'); assert.equal(line('b.txt')[0], 'D'); assert.equal(line('aa.txt')[0], ' ');
@@ -307,6 +327,7 @@ test('listings under the temporary directory or of a --private session are not f
   await dired('tmpdir');
   put('tmpdir/unseen.txt');
   assert.equal(L.call('auto-revert-buffers', []), 0, 'the temporary directory');
+  await Ed.whenIdle();
   assert.deepEqual(names(), []);
   L.call('kill-buffer', [cur()]);
   fs.mkdirSync(at('priv'), { recursive: true });
@@ -314,6 +335,7 @@ test('listings under the temporary directory or of a --private session are not f
   try { await dired('priv'); } finally { host.private = false; }
   put('priv/unseen.txt');
   assert.equal(L.call('auto-revert-buffers', []), 0, 'a listing opened in a --private session is not followed');
+  await Ed.whenIdle();
   assert.deepEqual(names(), []);
   L.call('kill-buffer', [cur()]);
   await dired('priv');
@@ -321,9 +343,11 @@ test('listings under the temporary directory or of a --private session are not f
   ev('(global-auto-revert-mode 0)');
   put('priv/new.txt');
   assert.equal(L.call('auto-revert-buffers', []), 0, 'the mode off');
+  await Ed.whenIdle();
+  assert.deepEqual(names(), ['unseen.txt'], 'the new file is not displayed while the mode is off');
   ev('(global-auto-revert-mode 1)');
   assert.equal(L.call('auto-revert-buffers', []), 1); await Ed.whenIdle();
-  assert.ok(names().includes('new.txt'));
+  assert.deepEqual(names(), ['new.txt', 'unseen.txt']);
   L.call('kill-buffer', [b]);
   fs.rmSync(TEMP, { recursive: true }); fs.rmSync(at('priv'), { recursive: true });
 });
@@ -374,9 +398,12 @@ test('a listing of 10000 names follows its directory; one cut at 10000 is not fo
   assert.equal(names().length, 10000);
   fs.writeFileSync(path.join(dir, 'g'), '');
   assert.equal(look(), 1, 'the 10001st name is seen'); await Ed.whenIdle();
-  assert.equal(ev('(vector-ref dired-listing 4)'), true);
+  assert.match(b.text, /the first 10000 names; the directory has more/);
+  const cut = b.text;
   fs.writeFileSync(path.join(dir, 'h'), '');
   assert.equal(look(), 0, 'a cut listing is not followed');
+  await Ed.whenIdle();
+  assert.ok(b.text === cut, 'polling leaves the displayed subset unchanged');
   L.call('kill-buffer', [b]);
   fs.rmSync(dir, { recursive: true });
 });
@@ -388,8 +415,7 @@ test('Dired escapes directory headers and visits the raw file on each displayed 
     ['name\\n.txt', String.raw`name\\n.txt`],
   ] as const;
   for (const [raw] of rows) put(`${dir}/${raw}`, raw);
-  await L.call('dired', [at(dir)]);
-  await Ed.whenIdle();
+  await Ed.callWithEditorIO(L.intern('dired'), [at(dir)]);
   const listing = cur();
   assert.equal(listing.text.split('\n')[0], String.raw`  ~/other/display\npath:`);
   assert.deepEqual(names(), rows.map(([, display]) => display));

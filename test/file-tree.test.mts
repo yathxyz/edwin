@@ -9,13 +9,13 @@ import { makeDir, startEdwind, stopEdwind, transport, type EdwindChild } from '.
 const dir = makeDir(), root = path.join(dir.dirs.home, 'tree'), raw = 'a\nraw.txt';
 let child: EdwindChild, Ed: Edwin, L: Edwin, server: Edwin;
 const call = (name: string, ...args: unknown[]) => L.call(name, args);
-const io = (name: string, ...args: unknown[]): Promise<Edwin> => call('call-with-editor-io', L.get(name), ...args);
+const io = (name: string, ...args: unknown[]): Promise<Edwin> => Ed.callWithEditorIO(L.intern(name), args);
 before(async () => {
   fs.mkdirSync(path.join(root, 'folder'), { recursive: true });
   fs.writeFileSync(path.join(root, raw), 'hello\n', { mode: 0o640 });
   fs.symlinkSync('folder', path.join(root, 'link'));
   child = await startEdwind(dir);
-  Ed = loadEdwin(createHost({ storage: memoryStorage(), workers: false }));
+  Ed = loadEdwin(createHost({ storage: memoryStorage(), workers: false }), { mode: 'gen' });
   const image = globalThis as typeof globalThis & { L: Edwin }; // loadEdwin installs the image's globals
   L = image.L;
   await Ed.bootServed({ transport: transport(dir.cfg.socket), device: 'file-tree-test' });
@@ -67,10 +67,9 @@ test('directory-path reader starts in its base, completes on that backend and re
   L.set('test-path-base', root);
   L.evalText(`(define test-read-path-result #f)
     (define-command (test-read-path)
-      (call-with-editor-io
-        (lambda ()
-          (set! test-read-path-result
-                (read-directory-path "Test path: " test-path-base (file-backend test-path-base) #f)))))
+      (set! test-read-path-result
+            (read-directory-path "Test path: " test-path-base (file-backend test-path-base) #f)))
+    (set-command-cooperative! 'test-read-path)
     (global-set-key "<f16>" 'test-read-path)`);
   Ed.feedKey('<f16>'); await Ed.whenIdle();
   assert.ok(Ed.E.mini); assert.equal(Ed.E.minibuf.text, '~/tree/');
@@ -129,4 +128,95 @@ test('directory following compares backend snapshots, not the rows Scheme choose
     call('global-auto-revert-mode', 0); call('kill-buffer', b);
     Ed.host.files = old; Ed.hooks.filesChanged = oldChanged;
   }
+});
+
+test('ordinary commands, synchronous hooks and frame timers reject Dired before starting I/O', { timeout: 5000 }, async () => {
+  const result = Promise.withResolvers<Edwin>();
+  L.D('test-report-io-timer', 'result', '', ([value]: Edwin[]) => { result.resolve(value); return false; });
+  L.set('test-io-path', root);
+  L.evalText(`(define (test-catch-io thunk)
+                (guard (e (else (vector (error-kind e) (error-message e)))) (thunk) 'returned))
+              (define-command (test-ordinary-open) (test-catch-io (lambda () (dired test-io-path))))
+              (define-command (test-ordinary-prompt) (test-catch-io (lambda () (call-interactively 'dired))))
+              (define test-io-hook '())
+              (define test-hook-result #f)
+              (add-hook! 'test-io-hook (lambda () (set! test-hook-result (test-ordinary-open))))
+              (define-command (test-outer-cooperative) (run-hooks 'test-io-hook))
+              (set-command-cooperative! 'test-outer-cooperative)`);
+  const rpc = Ed.sync.call;
+  let requests = 0;
+  Ed.sync.call = (m: { cmd: string }) => { if (m.cmd === 'fs-list') requests++; return rpc(m); };
+  const refused = (value: Edwin) => {
+    assert.equal(value[0], L.intern('cannot-block')); assert.match(value[1], /set-command-cooperative!/);
+  };
+  try {
+    refused(await Ed.callInteractively(L.intern('test-ordinary-open')));
+    refused(await Ed.callInteractively(L.intern('test-ordinary-prompt')));
+    await Ed.callInteractively(L.intern('test-outer-cooperative'));
+    refused(L.get('test-hook-result'));
+    L.evalText('(run-with-timer 0 #f (lambda () (test-report-io-timer (test-ordinary-open))))');
+    refused(await result.promise);
+    L.evalText('(define test-started #f)');
+    refused(L.evalText('(test-catch-io (lambda () (call-with-editor-io (lambda () (set! test-started #t)))))'));
+    assert.equal(L.get('test-started'), false);
+    assert.equal(requests, 0); assert.equal(Ed.E.mini, null);
+  } finally { Ed.sync.call = rpc; }
+});
+
+test('nested Dired operations finish before the next form and the post-command hook', async () => {
+  const file = 'nested-visit.txt';
+  fs.writeFileSync(path.join(root, file), 'actual file\n');
+  L.set('test-nested-path', root);
+  L.evalText(`(define test-dired-steps #f)
+              (define test-post-dir #f)
+              (define-command (test-wait-open)
+                (let* ((opened (dired test-nested-path))
+                       (listing (current-buffer))
+                       (pointed (dired-show dired-backend test-nested-path "${file}"))
+                       (visited (dired-find-file))
+                       (jumped (dired-jump))
+                       (refreshed (dired-refresh-buffer (current-buffer)))
+                       (reverted (dired-revert)))
+                  (set! test-dired-steps
+                        (vector opened (eq? listing pointed) (and (bufferp visited) (buffer-name visited)) jumped
+                                refreshed reverted (eq? listing (current-buffer))))))
+              (set-command-cooperative! 'test-wait-open)
+              (define (test-observe-dir)
+                (when (eq? this-command 'test-wait-open) (set! test-post-dir (buffer-directory (current-buffer)))))
+              (add-hook! 'post-command-hook test-observe-dir)`);
+  try {
+    await Ed.runCommand(L.intern('test-wait-open'));
+    const steps = L.get('test-dired-steps');
+    assert.match(steps[2], /nested-visit\.txt$/);
+    assert.deepEqual(steps, [false, true, steps[2], false, false, false, true]);
+    assert.equal(L.get('test-post-dir'), root);
+  } finally { L.evalText("(remove-hook! 'post-command-hook test-observe-dir)"); }
+});
+
+test('foreground Evil Ex evaluates the form after Dired on the finished listing', { timeout: 5000 }, async () => {
+  L.set('test-ex-directory', path.join(root, 'folder'));
+  await call('evil-ex-execute', '(define test-ex-result (begin (dired test-ex-directory) (buffer-directory (current-buffer))))');
+  assert.equal(L.get('test-ex-result'), path.join(root, 'folder'));
+});
+
+test('a cooperative Scheme guard catches a failed directory read at the calling form', async () => {
+  L.set('test-missing-directory', path.join(root, 'does-not-exist'));
+  L.evalText(`(define-command (test-failed-directory)
+                (guard (e (else (error-kind e))) (dired test-missing-directory) 'returned))
+              (set-command-cooperative! 'test-failed-directory)`);
+  assert.equal(await Ed.callInteractively(L.intern('test-failed-directory')), L.intern('user-error'));
+});
+
+test('call-with-editor-io waits for a host procedure returning a promise', async () => {
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<number>();
+  L.D('test-pending-host-value', '', '', () => { started.resolve(); return finish.promise; });
+  L.evalText(`(define test-wait-value #f)
+              (define-command (test-wait-host)
+                (set! test-wait-value (+ (call-with-editor-io test-pending-host-value) 1)))
+              (set-command-cooperative! 'test-wait-host)`);
+  const command = Ed.callInteractively(L.intern('test-wait-host'));
+  try { await started.promise; assert.equal(L.get('test-wait-value'), false); }
+  finally { finish.resolve(41); }
+  await command;
+  assert.equal(L.get('test-wait-value'), 42);
 });

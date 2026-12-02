@@ -283,7 +283,7 @@ function follow(b: EdBuffer) {
     Ed.deferCommand(async () => {
       try {
         if (b.directory !== d || b.autoRevert !== follow || d.version === now || !E.buffers.includes(b)) return;
-        await L.apply(d.refresh, [b]);
+        await Ed.callWithEditorIO(d.refresh, [b]);
         Ed.scheduleRender();
       } catch { d.quiet = false; } // the directory can disappear between the look and the read
       finally { d.refreshing = false; }
@@ -293,7 +293,7 @@ function follow(b: EdBuffer) {
 }
 /* Scheme's directory visitor returns the actual buffer to find-file's caller. */
 function show(fs: EdFileTree, path: string): Promise<EdBuffer> {
-  return L.call('dired-show', [handle(fs), path, false]) as unknown as Promise<EdBuffer>;
+  return Ed.callWithEditorIO(intern('dired-show'), [handle(fs), path, false]) as Promise<EdBuffer>;
 }
 /* The directory of buffer B: of its listing or its file; null when it has none. A served buffer's file is its
    path once edwind has told it; before that, and after a rename, it is the id, for a note its path under the
@@ -428,10 +428,10 @@ D('set-buffer-directory!', 'BUFFER FS LISTING REFRESH', 'Associate BUFFER with L
   ([b, fs, listing, refresh]: SchemeValue[]) => setDirectory(buffer(b), backend(fs), listing, refresh));
 block('read-directory-path', 'PROMPT BASE FS ORIGIN [ORIGIN-DIR]', 'Read a path with per-directory completion. Use #f for the backend default BASE or for no ORIGIN.',
   ([prompt, base, fs, origin, dir]) => readPath(str(prompt), nullablePath(base), backend(fs), optBackend(origin), L.absent(dir) ? undefined : str(dir)));
-block('file-visit', 'FS PATH', 'Visit PATH on FS; return its buffer, or #f for a detached visit.',
+block('file-visit', 'FS PATH', 'Visit PATH on FS and wait for its buffer.',
   async ([fs, path]) => {
     const f = backend(fs);
-    return await f.visit((await f.resolve(str(path))).name, true, true) || false;
+    return await f.visit((await f.resolve(str(path))).name, true) || false;
   });
 block('file-directory?', 'FS PATH', 'Whether PATH on FS names a directory, following a final symlink.',
   async ([fs, path]) => (await backend(fs).resolve(str(path))).dir);

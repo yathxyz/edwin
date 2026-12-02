@@ -19,10 +19,9 @@ interface SchemeStepper {
 }
 interface SchemeThreadState {
   stepper?: SchemeStepper;
-  liveEvaluation?: boolean;
   /* A foreground command yields for input but uses ordinary host primitives, not blocking variants. */
   slicesOnly?: boolean;
-  commandQuit?: boolean; // C-g has already been delivered in this foreground command
+  inCommandQuitCleanup?: boolean; // only during after-thunks unwinding a command-interrupted
   sliceEnd: number;
   interrupted?: boolean;
   unwinding: boolean;

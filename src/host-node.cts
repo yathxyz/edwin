@@ -160,8 +160,8 @@ function createHost(opts: NodeHostOpts = {}): NodeHost {
 }
 
 /* Run the core files in this process with HOST, and give back Ed. Ed.boot({host}) starts it. MODE is the
-   evaluator's mode (R4.38): 'gen' for the server image (threads, blocking calls, deadlines), 'direct' for
-   frames and workers. */
+   evaluator's mode (R4.38): 'gen' for edwind and tests of interactive frames; the default
+   headless editor uses the synchronous 'direct' compiler, as do the pool's Scheme workers. */
 function loadEdwin(host = createHost(), { mode = 'direct' }: { mode?: 'direct' | 'gen' } = {}) {
   if ((globalThis as NodeHostGlobals).Ed) throw new Error('Edwin is already loaded in this process');
   (globalThis as NodeHostGlobals).EdHost = host;

@@ -158,8 +158,8 @@ in
   # minor modes and their Evil keys, buffer-locals, markers) and the shadow-stack cost bound (R4.34, at most 10%).
   edwin-scheme = suite "scheme" [ "scheme*.test.mts" ];
 
-  # Evaluator budgets and direct-mode key dispatch against the pinned 0.5.5 editor. The build tree
-  # has no Git history. Deep recursion in the evaluator benchmarks needs more stack than Node's default.
+  # Evaluator budgets and per-workload CPU/wall limits for key dispatch and eval in both modes.
+  # The build tree has no Git history. Deep recursion needs more stack than Node's default.
   edwin-bench = pkgs.runCommand "edwin-bench" {
     nativeBuildInputs = [ pkgs.nodejs ];
     EDWIN_SCHEME_BASELINE = pkgs.fetchFromGitHub {
